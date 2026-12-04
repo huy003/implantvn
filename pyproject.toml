@@ -1,0 +1,8 @@
+[project]
+name = "implantvn"
+version = "0.0.1"
+description = "ImplantVN — internal research prototype for single-tooth implant planning. Not for clinical use."
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

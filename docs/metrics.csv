@@ -1,0 +1,4 @@
+wp,owner_model,start,end,agent_sessions,human_minutes,review_rounds,defects_contract,defects_cross_review,defects_real_case,status
+WP-01a,claude,2026-12-01,2026-12-04,2,0,2,0,3,,done-synth
+WP-10,claude,2026-12-01,2026-12-01,1,0,1,0,0,,done-synth
+WP-11a,claude,2026-12-01,2026-12-04,2,0,2,1,1,,done-synth
