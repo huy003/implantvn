@@ -125,7 +125,7 @@ def bone_fn(x, y, z):
 def mucosa_fn(x, y, z, mucosa_thickness_mm: float = 0.0):
     """Thickened Schneiderian mucosa sitting on top of the bony sinus floor."""
     if mucosa_thickness_mm <= 0.0:
-        return np.zeros_like(np.asarray(z, dtype=float), dtype=bool)
+        return np.zeros(np.broadcast(x, y, z).shape, dtype=bool)
     floor = sinus_floor_z(x, y)
     return sinus_cavity_fn(x, y, z) & (np.asarray(z, dtype=float) <= floor + mucosa_thickness_mm)
 
@@ -136,9 +136,11 @@ def air_fn(x, y, z, mucosa_thickness_mm: float = 0.0):
 
 
 def make_grid(row_dir, col_dir, spacing):
-    """Build right-handed voxel->LPS affine and [k, j, i] shape covering BOX_MIN..BOX_MAX."""
+    """Build axis-aligned right-handed voxel->LPS affine and [k, j, i] shape covering BOX_MIN..BOX_MAX."""
     row_dir = np.asarray(row_dir, dtype=float)
     col_dir = np.asarray(col_dir, dtype=float)
+    if row_dir.shape != (3,) or col_dir.shape != (3,):
+        raise ValueError("row_dir and col_dir must be 3-element vectors")
     if not (np.all(np.isfinite(row_dir)) and np.all(np.isfinite(col_dir))):
         raise ValueError("row_dir and col_dir must be finite")
     if abs(np.linalg.norm(row_dir) - 1.0) > 1e-6 or abs(np.linalg.norm(col_dir) - 1.0) > 1e-6:
@@ -146,9 +148,16 @@ def make_grid(row_dir, col_dir, spacing):
     if abs(float(np.dot(row_dir, col_dir))) > 1e-6:
         raise ValueError("row_dir and col_dir must be orthogonal")
     normal = np.cross(row_dir, col_dir)
-    sx, sy, sz = (float(v) for v in spacing)
-    if sx <= 0 or sy <= 0 or sz <= 0:
-        raise ValueError(f"spacing must be positive, got {spacing}")
+    for name, v in (("row_dir", row_dir), ("col_dir", col_dir), ("normal", normal)):
+        ax = int(np.argmax(np.abs(v)))
+        expected = np.zeros(3, dtype=float)
+        expected[ax] = np.sign(v[ax])
+        if not np.allclose(v, expected, atol=1e-6):
+            raise ValueError(f"{name} must be axis-aligned for make_grid, got {v.tolist()}")
+    spacing_arr = np.asarray(spacing, dtype=float)
+    if spacing_arr.shape != (3,) or not np.all(np.isfinite(spacing_arr)) or np.any(spacing_arr <= 0):
+        raise ValueError(f"spacing must be 3 finite positive numbers, got {spacing}")
+    sx, sy, sz = (float(spacing_arr[0]), float(spacing_arr[1]), float(spacing_arr[2]))
 
     origin = BOX_MIN.copy()
     for v in (row_dir, col_dir, normal):

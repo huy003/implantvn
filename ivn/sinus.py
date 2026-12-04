@@ -13,13 +13,19 @@ Core geometric and clinical-safety invariants:
    ``residual_bone_height`` must trace along ``axis_lps`` from ``site_lps``
    through ``bone_mask`` from the crestal bone surface to the bony sinus floor
    cortical surface facing ``sinus_floor_or_cavity_mask``.
-3. **No hardcoded clinical thresholds or error budgets:** ``bone_threshold``,
+3. **Grid & affine integrity:** Both masks must match ``vol.data.shape`` and
+   ``dtype == bool`` AND share the exact ``vol.affine`` (checked via explicit
+   ``bone_affine`` / ``sinus_affine`` or ``LabelMap``-style ``.data`` +
+   ``.affine`` attributes). Same-shape masks with a different affine (e.g.
+   flipped orientation or half-voxel shift) MUST raise ``SinusError``.
+4. **No hardcoded clinical thresholds or error budgets:** ``bone_threshold``,
    ``air_threshold``, and ``error_budget_mm`` are mandatory caller-supplied
    parameters sourced from clinician-approved config (CBCT gray values are not
    calibrated HU).
-4. **Fail closed:** Raise ``SinusError`` on ROI outside FOV, empty masks, grid
-   mismatch, non-unit axis, missing/invalid thresholds, or unmeasurable rays.
-   Never return ``0.0`` or a false-safe result when unmeasurable.
+5. **Fail closed:** Raise ``SinusError`` on ROI completely or partially outside
+   FOV, empty masks, grid/affine mismatch, non-unit axis, missing/invalid
+   thresholds, or unmeasurable rays (e.g. bone wall without sinus, reversed
+   axis away from sinus). Never return ``0.0`` or a false-safe result.
 """
 from __future__ import annotations
 
@@ -41,11 +47,12 @@ class SinusSegmentationResult:
 
     Attributes:
         bone_mask: Boolean ``[k, j, i]`` mask matching ``vol.data.shape`` for bone
-            inside the ROI (voxels classified as mineralized bone).
+            inside ``roi_lps`` (zero outside ``roi_lps``, disjoint from ``air_mask``).
         air_mask: Boolean ``[k, j, i]`` mask matching ``vol.data.shape`` for the
-            air-filled maxillary sinus lumen inside the ROI. Thickened mucosa
-            with intermediate soft-tissue intensities MUST NOT be included in
-            ``bone_mask`` (and stays excluded from ``air_mask``).
+            air-filled maxillary sinus lumen inside ``roi_lps``. Thickened mucosa
+            with intermediate soft-tissue intensities and background outside the
+            sinus cavity MUST NOT be included in ``air_mask`` or ``bone_mask``.
+        affine: ``4x4`` float64 voxel->LPS affine matrix matching ``vol.affine``.
         roi_lps: Axis-aligned LPS bounding box ``((xmin, ymin, zmin), (xmax, ymax, zmax))``
             in mm used to restrict segmentation.
         bone_threshold: Caller-supplied threshold used to separate bone.
@@ -56,6 +63,7 @@ class SinusSegmentationResult:
 
     bone_mask: np.ndarray
     air_mask: np.ndarray
+    affine: np.ndarray
     roi_lps: tuple[tuple[float, float, float], tuple[float, float, float]]
     bone_threshold: float
     air_threshold: float
@@ -109,32 +117,36 @@ def segment_sinus_roi(
     Parameters:
         vol: Input CBCT ``Volume`` in ``CBCT_LPS`` (mm).
         roi_lps: Bounding box ``((xmin, ymin, zmin), (xmax, ymax, zmax))`` in
-            ``CBCT_LPS`` (mm). Must lie within ``vol`` FOV with ``min < max`` on
-            every axis.
+            ``CBCT_LPS`` (mm). Must lie strictly within ``vol`` FOV (both
+            completely and partially outside FOV must raise ``SinusError``) with
+            ``min < max`` on every axis.
         bone_threshold: Mandatory gray-value lower threshold for bone (no default).
         air_threshold: Mandatory gray-value upper threshold for sinus air (no default).
 
     Returns:
-        ``SinusSegmentationResult`` containing boolean ``bone_mask`` and
-        ``air_mask`` on the exact grid of ``vol``.
+        ``SinusSegmentationResult`` containing pairwise-disjoint boolean
+        ``bone_mask`` and ``air_mask`` restricted strictly to voxels inside
+        ``roi_lps`` (zero outside ``roi_lps``), plus ``affine`` matching ``vol.affine``.
 
     Raises:
-        SinusError: Fail closed if ``roi_lps`` is outside FOV or malformed, if
-            ``bone_threshold`` / ``air_threshold`` are missing, non-finite, or
-            ``bone_threshold <= air_threshold``, or if either segmented bone or
-            sinus air mask within the ROI is empty.
+        SinusError: Fail closed if ``roi_lps`` is completely/partially outside FOV
+            or malformed, if ``bone_threshold`` / ``air_threshold`` are missing,
+            ``None``, ``bool``, non-finite, or ``bone_threshold <= air_threshold``,
+            or if either segmented bone or sinus air mask within the ROI is empty.
     """
     raise NotImplementedError("A2-04 not implemented yet")
 
 
 def residual_bone_height(
-    bone_mask: np.ndarray,
-    sinus_floor_or_cavity_mask: np.ndarray,
+    bone_mask: np.ndarray | Any,
+    sinus_floor_or_cavity_mask: np.ndarray | Any,
     vol: Volume,
     *,
     site_lps: tuple[float, float, float],
     axis_lps: tuple[float, float, float],
     error_budget_mm: float,
+    bone_affine: np.ndarray | None = None,
+    sinus_affine: np.ndarray | None = None,
 ) -> ResidualBoneHeightResult:
     """Measure Residual Bone Height (RBH) beneath the maxillary sinus along ``axis_lps``.
 
@@ -147,24 +159,35 @@ def residual_bone_height(
     bony sinus floor exit of ``bone_mask``.
 
     Parameters:
-        bone_mask: Boolean ``[k, j, i]`` bone mask matching ``vol.data.shape``.
+        bone_mask: Boolean ``[k, j, i]`` bone mask matching ``vol.data.shape``,
+            or an object carrying ``.data`` (boolean ndarray) and ``.affine``
+            (4x4 voxel->LPS matrix, e.g. ``ivn.geom.grid.LabelMap``).
         sinus_floor_or_cavity_mask: Boolean ``[k, j, i]`` mask of the sinus
-            floor or sinus cavity/air lumen matching ``vol.data.shape``. Used to
-            verify that the measured bone exit along ``axis_lps`` faces the sinus.
+            floor or sinus cavity/air lumen matching ``vol.data.shape``, or an
+            object carrying ``.data`` and ``.affine`` (e.g. ``LabelMap``). Used
+            to verify that the measured bone exit along ``axis_lps`` faces the sinus.
         vol: Reference CBCT ``Volume`` providing voxel->LPS affine and spacing.
         site_lps: Site coordinate ``(x, y, z)`` in ``CBCT_LPS`` (mm) near/on the
             alveolar crest.
         axis_lps: Unit direction vector ``(dx, dy, dz)`` in ``CBCT_LPS`` pointing
             from crestal bone toward the maxillary sinus.
         error_budget_mm: Mandatory non-negative error budget in mm (no default).
+        bone_affine: Optional explicit 4x4 affine for ``bone_mask`` when passed as
+            a bare ``np.ndarray``. If provided (or carried on ``.affine``), MUST
+            match ``vol.affine`` (and must not conflict with ``.affine``).
+        sinus_affine: Optional explicit 4x4 affine for ``sinus_floor_or_cavity_mask``
+            when passed as a bare ``np.ndarray``. If provided (or carried on
+            ``.affine``), MUST match ``vol.affine`` (and must not conflict with ``.affine``).
 
     Returns:
         ``ResidualBoneHeightResult`` in ``CBCT_LPS`` (mm).
 
     Raises:
-        SinusError: Fail closed if either mask is empty or mismatches ``vol`` shape/dtype,
-            if ``site_lps`` is outside FOV or the ray does not traverse bone into
-            the sinus mask, if ``axis_lps`` is non-unit or non-finite, or if
-            ``error_budget_mm`` is missing, non-finite, or negative.
+        SinusError: Fail closed if either mask is empty, has wrong shape/dtype, or
+            has a mismatched affine (including same-shape masks with flipped or
+            shifted affines), if ``site_lps`` is outside FOV or the ray traverses
+            bone without reaching ``sinus_floor_or_cavity_mask``, if ``axis_lps``
+            is ``None``, non-unit, or non-finite, or if ``error_budget_mm`` is
+            missing, ``None``, ``bool``, non-finite, or negative.
     """
     raise NotImplementedError("A2-04 not implemented yet")
