@@ -71,21 +71,49 @@ _ALLOWED_FIELDS = _REQUIRED_FIELDS | frozenset({"indicators"})
 # (vd: "chủ", "hướng", "thử", "dự", "như", "đủ", "thủ", "dùng", "phẫu thuật"),
 # nhưng vẫn bắt được "HU", "650 HU", "800HU", "hu_mean", "mean_hu", "hu=400".
 _NOT_LETTER_BEFORE = r"(?<![^\W\d_])"
+_NOT_ALNUM_BEFORE = r"(?<![^\W_])"
 _NOT_LETTER_AFTER = r"(?![^\W\d_])"
 _NOT_ALNUM_AFTER = r"(?![^\W\d_0-9])"
 
+# Bảng ánh xạ homoglyph Cyrillic/Greek phổ biến về ASCII để chặn lách luật
+_CONFUSABLE_MAP = str.maketrans({
+    # Cyrillic uppercase
+    "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
+    "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
+    "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
+    "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+    # Cyrillic lowercase
+    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+    "\u04bb": "h", "\u0456": "i", "\u0439": "i", "\u043a": "k",
+    "\u043c": "m", "\u043e": "o", "\u0440": "p", "\u0455": "s",
+    "\u0442": "t", "\u0443": "y", "\u0445": "x", "\u0458": "j",
+    # Greek uppercase
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+    "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+    "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+    "\u03a5": "Y", "\u03a7": "X",
+    # Greek lowercase
+    "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u",
+    "\u03c7": "x",
+})
+
 _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("HU", re.compile(rf"{_NOT_LETTER_BEFORE}hu{_NOT_LETTER_AFTER}", re.IGNORECASE)),
-    ("HU (camelCase)", re.compile(rf"(?<=[a-z])HU{_NOT_LETTER_AFTER}")),
-    ("HU (camelCase)", re.compile(rf"{_NOT_LETTER_BEFORE}hu(?=[A-Z])")),
+    ("H.U.", re.compile(rf"{_NOT_LETTER_BEFORE}h[./]u\.?{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("HU (camelCase)", re.compile(r"(?<=[a-z])HU")),
+    ("Hu (camelCase)", re.compile(rf"(?<=[a-z])Hu{_NOT_LETTER_AFTER}(?![a-z])")),
+    ("hu (camelCase)", re.compile(rf"{_NOT_LETTER_BEFORE}hu(?=[A-Z0-9])")),
     ("Hounsfield", re.compile(r"hounsfield", re.IGNORECASE)),
-    ("D1-D4", re.compile(rf"{_NOT_LETTER_BEFORE}d[1-4]{_NOT_ALNUM_AFTER}", re.IGNORECASE)),
+    ("D1-D4", re.compile(rf"{_NOT_ALNUM_BEFORE}d[\s_-]?[1-4]{_NOT_ALNUM_AFTER}", re.IGNORECASE)),
+    ("D1-D4 (camelCase)", re.compile(rf"(?<=[a-z])D[\s_-]?[1-4]{_NOT_ALNUM_AFTER}")),
     ("Misch", re.compile(rf"{_NOT_LETTER_BEFORE}misch{_NOT_LETTER_AFTER}", re.IGNORECASE)),
-    ("Lekholm-Zarb", re.compile(rf"{_NOT_LETTER_BEFORE}lekholm{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("Lekholm-Zarb", re.compile(rf"{_NOT_LETTER_BEFORE}(?:lekholm|zarb){_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("Q&B", re.compile(rf"{_NOT_LETTER_BEFORE}q\s*&\s*b{_NOT_LETTER_AFTER}", re.IGNORECASE)),
     (
-        "bone_type_1-4",
+        "bone/density class/type 1-4",
         re.compile(
-            rf"{_NOT_LETTER_BEFORE}bone[_\s-]+type[_\s-]*(?:[1-4]|i{{1,3}}|iv){_NOT_ALNUM_AFTER}",
+            rf"{_NOT_LETTER_BEFORE}(?:bone|density|quality|misch|lekholm|zarb)[_\s-]+(?:class|type|grade)[_\s-]*(?:[1-4]|i{{1,3}}|iv){_NOT_ALNUM_AFTER}",
             re.IGNORECASE,
         ),
     ),
@@ -96,20 +124,33 @@ _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "gray/grey value",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}(?:gr[ae]y[_\s-]+values?|(?:mean[_\s-]+)?gr[ae]y\s*[:=~]\s*[-+]?\d){_NOT_LETTER_AFTER}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "quantitative density value",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}(?:(?:bone|cbct|voxel|quantitative|mean)[_\s-]+)*density(?:\s*[:=~]\s*|\s+)[-+]?\d+(?:[.,]\d+)?",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "mật độ định lượng số",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}mật\s+độ(?:\s+xương|\s+định\s+lượng)?\s*(?:[:=~]|là)\s*[-+]?\d+",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
-_FORBIDDEN_QUANTITATIVE_KEYS = frozenset({
-    "bone_density",
-    "quantitative_density",
-    "density_score",
-    "density_value",
-    "gray_value",
-    "grey_value",
-    "mean_gray",
-    "mean_gray_value",
-    "voxel_density",
-    "cbct_density",
-})
+_FORBIDDEN_KEY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("gray/grey key", re.compile(rf"{_NOT_LETTER_BEFORE}gr[ae]y{_NOT_LETTER_AFTER}|gr[ae]y[_\s-]*value", re.IGNORECASE)),
+    ("density key", re.compile(r"density", re.IGNORECASE)),
+)
 
 _AI_ASSESSOR_TOKENS = re.compile(
     rf"{_NOT_LETTER_BEFORE}(?:ai|agent|llm|gemini|claude|auto|bot|gpt|chatgpt|openai|anthropic|copilot|system){_NOT_LETTER_AFTER}",
@@ -122,8 +163,15 @@ _ISO_UTC_RE = re.compile(
 
 
 def _normalize_text(text: str) -> str:
-    """Chuẩn hóa NFKC để gom dấu tiếng Việt (tránh NFD tách 'ủ' thành 'u'+dấu) và fullwidth."""
-    return unicodedata.normalize("NFKC", text)
+    """Loại ký tự ẩn (Cf), ánh xạ homoglyph, chuẩn hóa NFKC rồi bỏ dấu tổ hợp dư thừa (Mn).
+
+    Giữ nguyên chữ tiếng Việt hợp lệ đã gom thành NFC (vd 'chủ', 'hướng', 'BS. Ái'),
+    đồng thời chặn bypass kiểu 'H\\u200bU', '\\u041dU', 'H\\u0301U', 'D\\u200b1', 'a\\u200bi'.
+    """
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    mapped = no_cf.translate(_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    return "".join(ch for ch in nfkc if unicodedata.category(ch) != "Mn")
 
 
 def _check_string_for_quantitative(text: str, *, path: str) -> None:
@@ -139,8 +187,10 @@ def _check_string_for_quantitative(text: str, *, path: str) -> None:
 def _check_key_for_quantitative(key: str, *, path: str) -> None:
     norm = _normalize_text(key)
     lowered = norm.strip().lower()
-    if lowered in _FORBIDDEN_QUANTITATIVE_KEYS:
-        raise BoneQualityError(f"Cấm khóa mật độ định lượng tại {path}: {key!r}")
+    if lowered != "quantitative_density_status":
+        for label, pattern in _FORBIDDEN_KEY_PATTERNS:
+            if pattern.search(norm) is not None:
+                raise BoneQualityError(f"Cấm khóa mật độ/gray value ({label}) tại {path}: {key!r}")
     _check_string_for_quantitative(norm, path=path)
 
 
@@ -159,6 +209,10 @@ def reject_quantitative_density(payload: object, *, _path: str = "root") -> None
     if isinstance(payload, str):
         _check_string_for_quantitative(payload, path=_path)
         return
+    if isinstance(payload, (bytes, bytearray)):
+        decoded = bytes(payload).decode("utf-8", errors="replace")
+        _check_string_for_quantitative(decoded, path=_path)
+        return
     if isinstance(payload, Mapping):
         for raw_key, value in payload.items():
             key_str = raw_key if isinstance(raw_key, str) else str(raw_key)
@@ -166,7 +220,7 @@ def reject_quantitative_density(payload: object, *, _path: str = "root") -> None
             _check_key_for_quantitative(key_str, path=key_path)
             reject_quantitative_density(value, _path=key_path)
         return
-    if isinstance(payload, Sequence) and not isinstance(payload, (bytes, bytearray)):
+    if isinstance(payload, Sequence):
         for idx, item in enumerate(payload):
             reject_quantitative_density(item, _path=f"{_path}[{idx}]")
         return
@@ -266,6 +320,9 @@ def from_dict(data: dict[str, object]) -> BoneQualityAssessment:
     """Khởi tạo BoneQualityAssessment từ dict; từ chối khóa lạ và mọi dữ liệu HU/D1–D4."""
     if not isinstance(data, dict):
         raise BoneQualityError("Dữ liệu đầu vào phải là dict")
+    non_str_keys = [k for k in data.keys() if not isinstance(k, str)]
+    if non_str_keys:
+        raise BoneQualityError(f"Mọi khóa phải là chuỗi str, nhận: {non_str_keys!r}")
     reject_quantitative_density(data)
 
     extra = sorted(set(data.keys()) - _ALLOWED_FIELDS)

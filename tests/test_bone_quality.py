@@ -79,11 +79,13 @@ def test_controlled_vocabularies_all_accepted():
 
 def test_vietnamese_clinical_notes_no_false_positives():
     notes = (
+        "Mào xương hàm dưới đủ dày, hướng trục thuận lợi, chủ yếu xương vỏ. "
         "Chủ yếu xương xốp trung bình, đủ chiều rộng tại khu vực R46. "
         "Hướng đặt implant thuận lợi cho phẫu thuật; thử đánh giá hình thái "
         "và dự kiến thủ thuật nâng xoang kín nếu dùng màng sinh học, như đã trao đổi. "
         "Tiền sử tiểu đường type 2 ổn định; đo torque và ISQ khi cấy thật. "
-        "Hình ảnh CBCT 3D rõ nét, mã hồ sơ ID1."
+        "Khớp cắn Angle Class I, sống hàm Kennedy Class II; hình ảnh CBCT 3D rõ nét, "
+        "hình 3D 1 răng, mã hồ sơ ID1."
     )
     # Cả dạng NFC lẫn NFD (phổ biến trên macOS) đều không được báo nhầm "hu"
     for form in ("NFC", "NFD"):
@@ -116,6 +118,14 @@ def test_vietnamese_clinical_notes_no_false_positives():
         "bone_type_1",
         "bone_density",
         "gray_value",
+        "mean_grey",
+        "mean_grey_value",
+        "roi_gray_value",
+        "density",
+        "gray-value",
+        "grey value",
+        "bone_density_score",
+        "cbct_density",
     ],
 )
 def test_rejects_quantitative_keys(bad_key: str):
@@ -166,6 +176,40 @@ def test_rejects_quantitative_keys(bad_key: str):
         "xương loại 2",
         "ＨＵ ６５０",
         "loại Ｄ２",
+        # I012C regression: format chars (Cf), homoglyphs, combining marks, gray/density, camelCase, Zarb/Q&B/class
+        "H\u200bU 500",
+        "H\u200cU 500",
+        "H\u200dU 500",
+        "H\u00adU 500",
+        "\ufeffHU 500",
+        "D\u200b1",
+        "D\u200d2",
+        "\u041dU 500",
+        "\u0397U 500",
+        "H\u0301U 500",
+        "D\u03011",
+        "grey value",
+        "gray value",
+        "gray_value=700",
+        "density=800",
+        "bone density 800",
+        "cbct_density=700",
+        "D-1",
+        "D-4",
+        "D 1",
+        "D 3",
+        "meanHUvalue",
+        "meanHu",
+        "typeD2",
+        "densityD1",
+        "H.U.",
+        "500 H.U.",
+        "H/U",
+        "Zarb",
+        "Q&B 2",
+        "Q&B type II",
+        "bone class II",
+        "density class 3",
     ],
 )
 def test_rejects_quantitative_values_and_notes(bad_text: str):
@@ -199,6 +243,11 @@ def test_rejects_quantitative_values_and_notes(bad_text: str):
         "auto",
         "auto-generated",
         "system",
+        "a\u200bi",
+        "a\u200di",
+        "\u0430i",
+        "\u0410I",
+        "g\u200bemini",
     ],
 )
 def test_rejects_ai_and_empty_assessor(bad_assessor: str):
@@ -207,7 +256,7 @@ def test_rejects_ai_and_empty_assessor(bad_assessor: str):
 
 
 def test_accepts_human_assessors_containing_ai_substring():
-    for name in ("BS. Mai", "BS. Hai", "Dr. Thai", "clinician_01"):
+    for name in ("BS. Mai", "BS. Hai", "BS. Ái", "Dr. Thai", "clinician_01"):
         item = BoneQualityAssessment(**_valid_kwargs(assessor=name))
         assert item.assessor == name
 
@@ -280,3 +329,15 @@ def test_rejects_indicator_override_and_extra_or_missing_keys():
 
     with pytest.raises(BoneQualityError):
         from_dict(["not", "a", "dict"])  # type: ignore[arg-type]
+
+    # Khóa không phải str (kể cả trộn int và str) phải raise BoneQualityError chứ không TypeError
+    with pytest.raises(BoneQualityError):
+        from_dict({1: "x", "cortical": "thick"})  # type: ignore[dict-item]
+
+
+def test_rejects_quantitative_bytes_and_bytearray():
+    with pytest.raises(BoneQualityError):
+        reject_quantitative_density({"raw": b"500 HU"})
+    with pytest.raises(BoneQualityError):
+        reject_quantitative_density(bytearray(b"type D2"))
+    reject_quantitative_density({"raw": b"thick cortical bone"})
