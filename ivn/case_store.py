@@ -27,6 +27,25 @@ PANO_SOURCES = ("radiograph", "cbct_reconstruction")
 _CASE_ID_RE = re.compile(r"^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*$")
 _CASE_SUBDIRS = ("raw", "derived", "plan", "exports")
 _HASH_CHUNK_BYTES = 1 << 20
+_COMPOUND_EXTS = (".nii.gz", ".tar.gz")
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,16}$")
+
+# Quy ước tên file/thư mục DICOM hợp lệ (không chứa họ tên/định danh bệnh nhân).
+_DICOM_ALLOWED_EXTS = frozenset({"", ".dcm", ".dicom", ".ima"})
+_DICOM_NUMERIC_UID_RE = re.compile(r"^\d+(?:[_.-]\d+)*$")
+_DICOM_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{16,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
+_DICOM_PREFIX_INDEX_RE = re.compile(
+    r"^(?:im|img|image|ct|cbct|mr|dcm|dicom|slice|sl|frame|f|i|s)(?:[_-]?\d+)+$",
+    re.IGNORECASE,
+)
+_DICOM_COMPOUND_INDEX_RE = re.compile(
+    r"^(?:ser|series|study|st|s)[_-]?\d+[_-]+(?:im|img|image|slice|sl|frame|i)[_-]?\d+$",
+    re.IGNORECASE,
+)
+_DICOM_DIR_CANONICAL_RE = re.compile(
+    r"^(?:dicom|dcm|cbct|ct|mr|series|ser|slices|slice|images|imgs|img|raw|data)(?:[_-]?\d+)*$",
+    re.IGNORECASE,
+)
 
 # Thẻ DICOM chỉ được phép rỗng hoặc khớp chính xác case_id ẩn danh.
 _CASE_ID_MATCH_TAGS = frozenset({"PatientName", "PatientID"})
@@ -121,6 +140,54 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _safe_ext(path: Path) -> str:
+    """Trả phần mở rộng chữ thường an toàn (rỗng nếu không có hoặc chứa ký tự lạ)."""
+    name_lower = path.name.lower()
+    for compound in _COMPOUND_EXTS:
+        if name_lower.endswith(compound):
+            return compound
+    ext = path.suffix.lower()
+    if _SAFE_EXT_RE.fullmatch(ext):
+        return ext
+    return ""
+
+
+def _is_canonical_dicom_dirname(name: str) -> bool:
+    if not name or not name.isascii() or any(ch.isspace() for ch in name):
+        return False
+    return bool(
+        _DICOM_NUMERIC_UID_RE.fullmatch(name)
+        or _DICOM_HEX_RE.fullmatch(name)
+        or _DICOM_DIR_CANONICAL_RE.fullmatch(name)
+    )
+
+
+def _is_canonical_dicom_filename(name: str) -> bool:
+    if not name or not name.isascii() or any(ch.isspace() for ch in name):
+        return False
+    if name.upper() == "DICOMDIR":
+        return True
+    if _DICOM_NUMERIC_UID_RE.fullmatch(name):
+        return True
+    p = Path(name)
+    ext = p.suffix.lower()
+    if ext not in _DICOM_ALLOWED_EXTS:
+        return False
+    stem = p.stem if ext else name
+    if not stem:
+        return False
+    return bool(
+        _DICOM_NUMERIC_UID_RE.fullmatch(stem)
+        or _DICOM_HEX_RE.fullmatch(stem)
+        or _DICOM_PREFIX_INDEX_RE.fullmatch(stem)
+        or _DICOM_COMPOUND_INDEX_RE.fullmatch(stem)
+    )
+
+
 def _resolve_inside(base_dir: Path, rel_path: str) -> Path:
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise CaseError(f"stored_path không hợp lệ: {rel_path!r}")
@@ -174,14 +241,19 @@ def create_case(root: Path, case_id: str) -> Path:
     return case_dir
 
 
-def _copy_directory_source(src_dir: Path, dest_dir: Path) -> tuple[list[dict], str, int]:
+def _copy_directory_source(src_dir: Path, dest_dir: Path) -> tuple[list[dict], str, int, int]:
     if dest_dir.exists():
         raise CaseError(f"Thư mục nguồn đã tồn tại trong raw/, từ chối ghi đè: {dest_dir.name}")
     src_files: list[Path] = []
+    suspicious_dirs: set[str] = set()
     for p in sorted(src_dir.rglob("*")):
         if p.is_symlink():
-            raise CaseError(f"Từ chối symlink trong thư mục nguồn: {p.name}")
-        if p.is_file():
+            raise CaseError("Từ chối symlink trong thư mục nguồn")
+        if p.is_dir():
+            rel_dir = p.relative_to(src_dir)
+            if any(not _is_canonical_dicom_dirname(part) for part in rel_dir.parts):
+                suspicious_dirs.add(rel_dir.as_posix())
+        elif p.is_file():
             src_files.append(p)
     if not src_files:
         raise CaseError("Thư mục nguồn rỗng — không có file nào để đăng ký")
@@ -189,29 +261,39 @@ def _copy_directory_source(src_dir: Path, dest_dir: Path) -> tuple[list[dict], s
     dest_dir.mkdir(parents=True, exist_ok=False)
     file_records: list[dict] = []
     total_size = 0
-    for src_file in src_files:
+    suspicious_files = 0
+    for idx, src_file in enumerate(src_files, start=1):
         rel = src_file.relative_to(src_dir)
-        dst_file = dest_dir / rel
-        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        ext = _safe_ext(src_file)
+        dst_name = f"slice_{idx:04d}{ext}"
+        dst_file = dest_dir / dst_name
         shutil.copy2(src_file, dst_file)
         file_hash = _sha256_file(dst_file)
         size = dst_file.stat().st_size
         total_size += size
+
+        bad_file = not _is_canonical_dicom_filename(src_file.name)
+        if bad_file:
+            suspicious_files += 1
+        bad_dir = any(not _is_canonical_dicom_dirname(part) for part in rel.parts[:-1])
         file_records.append({
-            "rel_path": rel.as_posix(),
+            "rel_path": dst_name,
             "sha256": file_hash,
             "size_bytes": size,
+            "original_name_sha256": _sha256_text(src_file.name),
+            "filename_warning": bad_file or bad_dir,
         })
 
     file_records.sort(key=lambda r: r["rel_path"])
     agg = hashlib.sha256()
     for item in file_records:
         agg.update(f"{item['rel_path']}:{item['sha256']}\n".encode("utf-8"))
-    return file_records, agg.hexdigest(), total_size
+    filename_warnings = len(suspicious_dirs) + suspicious_files
+    return file_records, agg.hexdigest(), total_size, filename_warnings
 
 
 def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | None = None) -> dict:
-    """Copy nguồn bất biến vào raw/<kind>/, tính SHA-256, ghi raw/manifest.json và audit.log."""
+    """Copy nguồn bất biến vào raw/<kind>/ theo tên chuẩn hóa, tính SHA-256, ghi raw/manifest.json và audit.log."""
     cdir = Path(case_dir)
     if not cdir.is_dir() or not (cdir / "raw").is_dir():
         raise CaseError(f"Thư mục ca không hợp lệ: {cdir}")
@@ -226,16 +308,17 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
 
     src_path = Path(src)
     if not src_path.exists():
-        raise CaseError(f"File/thư mục nguồn không tồn tại: {src_path.name}")
+        raise CaseError("File/thư mục nguồn không tồn tại")
     if src_path.is_symlink():
-        raise CaseError(f"Từ chối đăng ký symlink làm nguồn gốc: {src_path.name}")
+        raise CaseError("Từ chối đăng ký symlink làm nguồn gốc")
 
     manifest = _load_manifest(cdir)
     kind_dir = cdir / "raw" / kind
     registered_at = _utc_now_iso()
+    orig_name_sha256 = _sha256_text(src_path.name)
 
     if src_path.is_dir():
-        file_records, agg_sha256, total_size = _copy_directory_source(src_path, kind_dir)
+        file_records, agg_sha256, total_size, filename_warnings = _copy_directory_source(src_path, kind_dir)
         stored_rel = kind_dir.relative_to(cdir).as_posix()
         record: dict = {
             "kind": kind,
@@ -245,14 +328,25 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
             "size_bytes": total_size,
             "file_count": len(file_records),
             "files": file_records,
+            "original_name_sha256": orig_name_sha256,
+            "filename_warnings": filename_warnings,
             "pano_source": pano_source,
             "registered_at": registered_at,
         }
     elif src_path.is_file():
+        if kind_dir.exists() and not kind_dir.is_dir():
+            raise CaseError(f"Đích raw/{kind} không phải thư mục hợp lệ")
         kind_dir.mkdir(parents=True, exist_ok=True)
-        dest_file = kind_dir / src_path.name
+        ext = _safe_ext(src_path)
+        dest_file = kind_dir / f"{kind}{ext}"
         if dest_file.exists():
-            raise CaseError(f"File nguồn đã tồn tại trong raw/{kind}/, từ chối ghi đè: {src_path.name}")
+            n = 2
+            while True:
+                candidate = kind_dir / f"{kind}_{n}{ext}"
+                if not candidate.exists():
+                    dest_file = candidate
+                    break
+                n += 1
         shutil.copy2(src_path, dest_file)
         file_sha256 = _sha256_file(dest_file)
         stored_rel = dest_file.relative_to(cdir).as_posix()
@@ -262,25 +356,26 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
             "is_dir": False,
             "sha256": file_sha256,
             "size_bytes": dest_file.stat().st_size,
+            "original_name_sha256": orig_name_sha256,
             "pano_source": pano_source,
             "registered_at": registered_at,
         }
     else:
-        raise CaseError(f"Nguồn không phải file thường hay thư mục: {src_path.name}")
+        raise CaseError("Nguồn không phải file thường hay thư mục")
 
     manifest["sources"].append(record)
     _atomic_write_json(cdir / "raw" / "manifest.json", manifest)
-    _append_audit(
-        cdir,
-        "register_source",
-        {
-            "kind": kind,
-            "stored_path": record["stored_path"],
-            "sha256": record["sha256"],
-            "is_dir": record["is_dir"],
-            "pano_source": pano_source,
-        },
-    )
+    audit_payload: dict = {
+        "kind": kind,
+        "stored_path": record["stored_path"],
+        "sha256": record["sha256"],
+        "original_name_sha256": orig_name_sha256,
+        "is_dir": record["is_dir"],
+        "pano_source": pano_source,
+    }
+    if record["is_dir"]:
+        audit_payload["filename_warnings"] = record["filename_warnings"]
+    _append_audit(cdir, "register_source", audit_payload)
     return dict(record)
 
 
@@ -403,12 +498,23 @@ def scan_dicom_identifiers(folder: Path, case_id: str) -> list[dict]:
 
     findings: list[dict] = []
     for path in files:
-        rel_name = path.relative_to(dir_path).as_posix()
+        rel = path.relative_to(dir_path)
+        rel_name = rel.as_posix()
+        bad_name = (not _is_canonical_dicom_filename(path.name)) or any(
+            not _is_canonical_dicom_dirname(part) for part in rel.parts[:-1]
+        )
+        file_label = f"sha256:{_sha256_text(rel_name)}" if bad_name else rel_name
+        if bad_name:
+            findings.append({
+                "file": file_label,
+                "tag": "Filename",
+                "reason": "Tên file/thư mục có dấu hiệu chứa thông tin định danh (không chuẩn DICOM)",
+            })
         try:
             ds = pydicom.dcmread(path, stop_before_pixels=True)
         except Exception as exc:  # noqa: BLE001
-            raise CaseError(f"Không đọc được file DICOM {rel_name}: {exc}") from exc
-        _scan_dataset(ds, rel_name, case_id.strip(), findings)
+            raise CaseError(f"Không đọc được file DICOM {file_label}: {exc}") from exc
+        _scan_dataset(ds, file_label, case_id.strip(), findings)
     return findings
 
 
