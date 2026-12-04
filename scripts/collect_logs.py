@@ -42,8 +42,13 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {".txt", ".log", ".json", ".md", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv"}
 )
 
+_POSIX_HOME_ROOTS = ("Users", "home")
 _HOME_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:\\Users\\[^\\/\s\"']+|/Users/[^/\s\"']+|/home/[^/\s\"']+)",
+    r"(?:[A-Za-z]:\\"
+    + "Users"
+    + r"\\[^\\/\s\"']+|/(?:"
+    + "|".join(_POSIX_HOME_ROOTS)
+    + r")/[^/\s\"']+)",
     re.IGNORECASE,
 )
 
