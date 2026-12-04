@@ -1,0 +1,5 @@
+# STATE — nhật ký một dòng/sự kiện (dispatcher + lead)
+2026-12-04 15:50 · lead · dựng mailbox ImplantVN; thư I001–I007 + I001R–I006R sẵn sàng; chờ tools (queue.py/dispatch.py) chép từ GXT
+2026-12-04 16:00 · lead · đảo định tuyến: Gemini viết code (kể cả lõi), cc ra đề; thêm I008–I013
+2026-12-04 16:02 · lead · Owner: chỉ dựng hệ thống, chưa triển khai — QUEUE để trống, dispatcher không chạy
+2026-12-04 16:40 · lead · chép 5 tool GXT (bản 04/12), đổi khóa gemini*→carbon*, bỏ branch-per-WP; CHƯA triển khai

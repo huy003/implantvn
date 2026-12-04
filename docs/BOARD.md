@@ -1,5 +1,7 @@
 # BOARD.md — bảng điều phối Claude ↔ Gemini
 
+> **ĐÃ THAY THẾ (04/12/2026):** phối hợp chuyển sang mailbox kiểu GXT tại `outputs/agent_mailbox/` (QUEUE.jsonl + dispatcher). Bảng lane bên dưới chỉ còn để tham khảo; nguồn sự thật là `QUEUE.jsonl`, `ARCHITECT_TASK.md`, `DECISIONS.md`.
+
 > File này là **nguồn sự thật duy nhất** về ai đang làm gì. Trước khi bắt đầu một WP: sửa dòng của WP đó (owner, branch, status) rồi mới code.
 > Status: `todo` · `in-progress` · `review` · `changes-requested` · `merged` · `blocked`
 

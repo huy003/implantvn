@@ -48,7 +48,7 @@ Luồng code: Mac → git repo private → máy trạm `git pull` → chạy. Lu
 
 ## Đo tốc độ multi-agent (bắt buộc từ ngày 1)
 
-`docs/metrics.csv`, mỗi WP một dòng. Cột:
+`docs/metrics.csv` (chỉ Lead ghi, lấy từ `tools/metrics.py` + thư DONE/kiểm), mỗi việc một dòng. Cột:
 `wp, owner_model, start, end, agent_sessions, human_minutes, review_rounds, defects_contract, defects_cross_review, defects_real_case, status`
 
 Ba con số quyết định có đi tiếp được theo mô hình 100% agent hay không:

@@ -1,5 +1,7 @@
 # GEMINI_START.md — Brief cho Gemini (Neon / Antigravity) trong repo ImplantVN
 
+> **ĐÃ THAY (04/12):** việc được giao qua dispatcher + `outputs/agent_mailbox/` — không dùng branch. File này chỉ còn để tham khảo khi Owner mở Antigravity làm tay; khi đó vẫn tuân `AGENTS.md` và KHÔNG chạy cùng lúc với dispatcher.
+
 **Đây là workspace ImplantVN — KHÔNG phải dự án `neon-company`.** Lệnh trong `NEON_ANTIGRAVITY_48H_COMPANY.md` ở folder cha không áp dụng ở đây.
 
 ## Vai trò

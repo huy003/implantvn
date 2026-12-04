@@ -8,3 +8,6 @@ cases/
 workstation_report.json
 .venv/
 .sync/
+outputs/agent_mailbox/logs/
+outputs/agent_mailbox/QUOTA/
+outputs/agent_mailbox/tools/seen.json

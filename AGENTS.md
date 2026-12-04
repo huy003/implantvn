@@ -1,6 +1,6 @@
 # AGENTS.md — Luật cho mọi AI agent làm việc trong repo ImplantVN
 
-> Đọc file này TRƯỚC khi viết dòng code đầu tiên. Vi phạm mục "Luật cứng" → Technical Lead revert, không thương lượng.
+> Đọc file này TRƯỚC khi viết dòng code đầu tiên. Phối hợp và giao việc: `outputs/agent_mailbox/` (đọc `PROJECT_BRIEF.md`, `PROTOCOL.md`). Vi phạm mục "Luật cứng" → Technical Lead revert, không thương lượng.
 > Dự án: prototype nội bộ hỗ trợ lập kế hoạch implant một răng, dùng dưới giám sát của chuyên gia. **Không dùng điều trị thật.**
 
 ## 1. Vai trò
@@ -8,8 +8,8 @@
 | Vai | Ai | Quyền | Không được |
 |---|---|---|---|
 | **Technical Lead** | Claude | Kiến trúc, contract test, review, merge vào `main`, sở hữu `ivn/frames.py`, `ivn/geom/`, `ivn/review.py`, `ivn/report_guard.py`, `tests/contracts/` | Tự duyệt artifact lâm sàng |
-| **Implementation Lead** | Gemini | Chia work package (WP) cho sub-agent, gom kết quả, mở PR | Merge vào `main`; sửa file contract/test của WP mình đang làm |
-| **Sub-agent** | Gemini sub-agents | Implement đúng 1 WP trên branch `wp/<id>` | Đụng file ngoài phạm vi WP đã khai báo |
+| **Implementation** | Gemini Neon/Carbon (chính), cc/Sol/Astra | Viết code theo contract; Carbon viết cả code lõi | Merge/commit; sửa contract của việc mình đang làm |
+| **Agent (dispatcher)** | cc, Neon, Carbon, Sol, Astra… chạy headless | Làm đúng 1 việc trong hàng đợi, chỉ sửa file trong phạm vi | Chạy lệnh git ghi; đụng file ngoài phạm vi |
 | **Product / điều phối** | Huy | Ưu tiên WP, chạy smoke test trên máy trạm, quyết định khi bất đồng | — |
 | **Clinical tester** | Bác sĩ (bạn của Huy) | Chạy ca trên máy trạm, đo tay đối chiếu, duyệt mask/kế hoạch | — |
 | **Clinical validator** | Chuyên gia implant | Kiểm định khi demo đạt yêu cầu, ký ngưỡng lâm sàng | — |
@@ -27,16 +27,16 @@
 9. **Không thêm dependency** khi chưa ghi vào `THIRD_PARTY.md` (tên, version/commit, license code, license weights/data). Được dùng code/weights license nghiên cứu cho mục đích nội bộ, nhưng phải ghi lại.
 10. **Chạy được trên Windows** (máy trạm) và macOS (dev): dùng `pathlib`, không hardcode `/`, không shell-only script.
 
-## 3. Quy trình một WP
+## 3. Quy trình một việc (mailbox kiểu GXT)
 
-1. Technical Lead tạo WP trong `docs/WORK_PACKAGES.md`: phạm vi file, interface, contract test (`tests/contracts/test_wp<ID>_*.py`, đánh dấu `xfail(strict=True)`), definition of done.
-2. Sub-agent tạo branch `wp/<ID>`, chỉ sửa file trong phạm vi, chạy `pytest -q`.
-3. Xong: gỡ marker `xfail` của contract test, toàn bộ test pass, cập nhật `docs/metrics.csv`.
-4. **Cross-review** bởi model khác (Claude review code Gemini viết, và ngược lại): kiểm tra đơn vị, trục, fail-closed, test có đáp án thật không.
-5. Technical Lead merge. WP đụng `geom`/`reg`/`frames` → bắt buộc thêm bước **xác nhận trên ca thật**: bác sĩ đo tay trên máy trạm và ghi kết quả.
+1. Lead viết thư việc + dòng phạm vi trong `outputs/agent_mailbox/ARCHITECT_TASK.md` + đưa vào `QUEUE.jsonl` kèm việc kiểm (khác hãng) chạy sau.
+2. Dispatcher giao việc cho agent rảnh theo thứ tự `prefer`. Agent **không chạy lệnh git ghi**, chỉ sửa file trong phạm vi, chạy `pytest -q`.
+3. Xong: gỡ xfail contract của chính việc đó (nếu thư cho phép), ghi thư DONE ≤15 dòng, `queue.py done`.
+4. Việc kiểm tự bật: người kiểm đọc `git diff -- <file trong phạm vi>`, chạy pytest, ghi PASS / CHANGES-REQUESTED.
+5. Lead chấm ở mốc, commit vào `main`. Đụng `geom`/`reg`/`frames` → bắt buộc thêm xác nhận trên ca thật (bác sĩ đo tay trên máy trạm).
 
 ## 4. Đầu ra WP phải có
 - Code + test pass (dán output `pytest -q`).
-- Một dòng trong `docs/metrics.csv`.
+- Số liệu quy trình: Lead lấy từ `outputs/agent_mailbox/tools/metrics.py` + ghi `docs/metrics.csv` (agent không sửa file này).
 - Nếu đụng hình học: bảng "đáp án giải tích vs đo được".
 - Ghi rõ: **synthetic** hay **đã chạy trên ca thật (máy trạm, ngày, ai xác nhận)**. Không đánh đồng hai loại.

@@ -1,0 +1,231 @@
+{
+ "_doc": "Lệnh headless cho từng agent. {prompt} thay bằng prompt việc. 'effort' = mức suy luận (ghi để đọc; cờ thật nằm trong cmd/env). Cú pháp cờ effort của từng CLI cần xác nhận ở lần chạy đầu (xem log); sai thì lead sửa file này. ImplantVN: lệnh cmd giữ nguyên bản đã chạy được ở GXT (04/12); chỉ đổi tên khóa gemini*→carbon* (cùng model gemini-4-carbon-high).",
+ "cc": {
+  "enabled": true,
+  "max_minutes": 240,
+  "effort": "high",
+  "env": {
+   "CLAUDE_CODE_EFFORT_LEVEL": "high"
+  },
+  "cmd": [
+   "claude",
+   "-p",
+   "{prompt}",
+   "--model",
+   "claude-opus-5-5",
+   "--effort",
+   "high",
+   "--permission-mode",
+   "acceptEdits",
+   "--allowedTools",
+   "Bash,Read,Edit,Write,Glob,Grep"
+  ]
+ },
+ "fable": {
+  "enabled": true,
+  "max_minutes": 180,
+  "effort": "high",
+  "env": {
+   "CLAUDE_CODE_EFFORT_LEVEL": "high"
+  },
+  "cmd": [
+   "claude",
+   "-p",
+   "{prompt}",
+   "--model",
+   "claude-fable-5-2",
+   "--effort",
+   "high",
+   "--permission-mode",
+   "acceptEdits",
+   "--allowedTools",
+   "Bash,Read,Glob,Grep,Write"
+  ],
+  "_note": "Owner 04/12 10:08: Fable tốn quota → chỉ lead giao việc THẬT SỰ KHÓ (phân xử bế tắc, review cuối trước thi, lỗi không ai giải được). Không agent nào được mở Q- cho fable."
+ },
+ "sol": {
+  "enabled": true,
+  "max_minutes": 240,
+  "effort": "high",
+  "cmd": [
+   "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+   "exec",
+   "--model",
+   "gpt-6.2-sol",
+   "-c",
+   "model_reasoning_effort=high",
+   "--sandbox",
+   "workspace-write",
+   "{prompt}"
+  ],
+  "_note": "binary codex trong ChatGPT.app 0.173.0-alpha (có gpt-6.2-*), Owner test OK 04/12 10:58"
+ },
+ "astra": {
+  "enabled": true,
+  "max_minutes": 240,
+  "effort": "high",
+  "cmd": [
+   "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+   "exec",
+   "--model",
+   "gpt-6.2-astra",
+   "-c",
+   "model_reasoning_effort=high",
+   "--sandbox",
+   "workspace-write",
+   "{prompt}"
+  ],
+  "_note": "binary codex trong ChatGPT.app 0.173.0-alpha (có gpt-6.2-*), Owner test OK 04/12 10:58"
+ },
+ "carbon": {
+  "enabled": true,
+  "max_minutes": 180,
+  "effort": "high",
+  "cmd": [
+   "script",
+   "-q",
+   "/dev/null",
+   "agy",
+   "-p",
+   "{prompt}",
+   "--dangerously-skip-permissions",
+   "--print-timeout",
+   "240m",
+   "--model",
+   "gemini-4-carbon-high"
+  ],
+  "_effort": "high (Owner 04/12 05:30)",
+  "_note": "Gemini CLI bị Google cắt cho tài khoản cá nhân/Ultra từ 18/06/2026 → dùng Antigravity CLI (agy). script -q /dev/null cấp pty vì agy -p không in ra khi không có TTY (issue #76). Chờ slug thật từ `agy models`.",
+  "_status": "04/12 11:05 Owner test agy OK → bật lại",
+  "_renamed_from_gxt": "gemini"
+ },
+ "neon": {
+  "enabled": true,
+  "max_minutes": 180,
+  "effort": "high",
+  "cmd": [
+   "script",
+   "-q",
+   "/dev/null",
+   "agy",
+   "-p",
+   "{prompt}",
+   "--dangerously-skip-permissions",
+   "--print-timeout",
+   "240m",
+   "--model",
+   "gemini-4-neon-xhigh"
+  ],
+  "_effort": "xhigh (Owner 04/12 05:30)",
+  "_note": "Gemini CLI bị Google cắt cho tài khoản cá nhân/Ultra từ 18/06/2026 → dùng Antigravity CLI (agy). script -q /dev/null cấp pty vì agy -p không in ra khi không có TTY (issue #76). Chờ slug thật từ `agy models`.",
+  "_status": "04/12 11:05 Owner test agy OK → bật lại"
+ },
+ "sonnet": {
+  "enabled": true,
+  "max_minutes": 240,
+  "effort": "high",
+  "env": {
+   "CLAUDE_CODE_EFFORT_LEVEL": "high"
+  },
+  "cmd": [
+   "claude",
+   "-p",
+   "{prompt}",
+   "--model",
+   "claude-sonnet-5-5",
+   "--effort",
+   "high",
+   "--permission-mode",
+   "acceptEdits",
+   "--allowedTools",
+   "Bash,Read,Edit,Write,Glob,Grep"
+  ],
+  "_note": "Owner 04/12 11:09: không giao code lõi cho sonnet (suy luận kém); chỉ việc nhẹ/dự phòng"
+ },
+ "neon2": {
+  "enabled": true,
+  "max_minutes": 180,
+  "effort": "high",
+  "cmd": [
+   "script",
+   "-q",
+   "/dev/null",
+   "agy",
+   "-p",
+   "{prompt}",
+   "--dangerously-skip-permissions",
+   "--print-timeout",
+   "240m",
+   "--model",
+   "gemini-4-neon-xhigh"
+  ],
+  "_note": "Gemini CLI bị Google cắt cho tài khoản cá nhân/Ultra từ 18/06/2026 → dùng Antigravity CLI (agy). script -q /dev/null cấp pty vì agy -p không in ra khi không có TTY (issue #76). Chờ slug thật từ `agy models`.",
+  "_effort": "xhigh (Owner 04/12 05:30)",
+  "_status": "04/12 11:05 Owner test agy OK → bật lại"
+ },
+ "carbon2": {
+  "enabled": true,
+  "max_minutes": 180,
+  "effort": "high",
+  "cmd": [
+   "script",
+   "-q",
+   "/dev/null",
+   "agy",
+   "-p",
+   "{prompt}",
+   "--dangerously-skip-permissions",
+   "--print-timeout",
+   "240m",
+   "--model",
+   "gemini-4-carbon-high"
+  ],
+  "_note": "Gemini CLI bị Google cắt cho tài khoản cá nhân/Ultra từ 18/06/2026 → dùng Antigravity CLI (agy). script -q /dev/null cấp pty vì agy -p không in ra khi không có TTY (issue #76). Chờ slug thật từ `agy models`.",
+  "_effort": "high (Owner 04/12 05:30)",
+  "_status": "04/12 11:05 Owner test agy OK → bật lại",
+  "_renamed_from_gxt": "gemini2"
+ },
+ "neon3": {
+  "enabled": true,
+  "max_minutes": 180,
+  "effort": "high",
+  "cmd": [
+   "script",
+   "-q",
+   "/dev/null",
+   "agy",
+   "-p",
+   "{prompt}",
+   "--dangerously-skip-permissions",
+   "--print-timeout",
+   "240m",
+   "--model",
+   "gemini-4-neon-xhigh"
+  ],
+  "_effort": "xhigh (Owner 04/12 05:30)",
+  "_note": "bản sao thứ 3 của neon (Owner 04/12 10:24: tận dụng Gemini tối đa); nếu log báo 429/quota thì lead tắt",
+  "_status": "04/12 11:05 Owner test agy OK → bật lại"
+ },
+ "carbon3": {
+  "enabled": true,
+  "max_minutes": 180,
+  "effort": "high",
+  "cmd": [
+   "script",
+   "-q",
+   "/dev/null",
+   "agy",
+   "-p",
+   "{prompt}",
+   "--dangerously-skip-permissions",
+   "--print-timeout",
+   "240m",
+   "--model",
+   "gemini-4-carbon-high"
+  ],
+  "_effort": "high (Owner 04/12 05:30)",
+  "_note": "bản sao thứ 3 của gemini (Owner 04/12 10:24: tận dụng Gemini tối đa); nếu log báo 429/quota thì lead tắt",
+  "_status": "04/12 11:05 Owner test agy OK → bật lại",
+  "_renamed_from_gxt": "gemini3"
+ }
+}
