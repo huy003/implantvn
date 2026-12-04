@@ -1,12 +1,11 @@
-# I004R DONE — Kiểm chéo A3-02 / I004 (Neon XHigh)
-- Kết luận: **CHANGES-REQUESTED** · Branch: `wp/A3-02` · Model: `inherit` (Neon XHigh) · Diff: `50a7bec...8db721a` (4 file).
-- Đạt: `ivn/reg.py` đúng stub (`NotImplementedError`), 8 ngưỡng `THAM_SO_MO` bắt buộc không default, không hack `* -1` LPS↔RAS; `T_gt` SE(3) (`assert_rigid`), `eval_landmarks` tách biệt (TRE `<1e-9` mm), cung răng bất đối xứng gương, `reflect`/`scale_factor`/`metal_artifact` đúng GT; cross-platform Win/Py3.10+ sạch (`pathlib`, không lib chỉ-Mac, không `datetime.UTC`).
-- `tests/contracts/test_wp07_reg.py:227-293,413-433` — Kabsch thuần chỉ dùng `fit_landmarks` (bỏ qua hoàn toàn mesh, DICOM, ICP, `metal_artifact`, `invert_winding`) vẫn qua 11/11 contract test do nhiễu landmark chỉ `0.05 mm` (TRE Kabsch `0.04–0.06 mm ≪ 0.50`); mọi test dương đều truyền `eval_landmarks_*` nên không chặn rò rỉ `eval` vào fit và không kiểm `heldout_tre_mm is None` khi bỏ trống `eval_landmarks_*` — chặn
-- `tests/contracts/test_wp07_reg.py:475-491` — `evaluate_registration_gates` gộp `det_rotation=-1.0` cùng các metric `None` và chỉ assert `len(failed_gates) >= 1`, nên code chỉ kiểm `det <= 0` vẫn pass; thiếu test độc lập từng cổng, đặc biệt ca `surface_rms_mm` thấp nhưng `heldout_tre_mm > max` phải fail — chặn
-- `ivn/geom/phantom_ios.py:139-154,406-413` — Các răng hàm sau giao cắt sâu (148 đỉnh chồng lấn, `r/rho` xuống `0.36`), khiến `fit_landmarks_cbct[5]` nằm bên trong răng 10 (`r/rho=0.65`) và đẩy RMS GT mesh→biên men DICOM sạch lên `0.397 mm` (max `2.605 mm`) dù không nhiễu — chặn
-- `tests/contracts/test_wp07_reg.py:436-472` — Chưa kiểm lệch số cặp `fit_landmarks`, truyền lẻ 1 phía `eval_landmarks_*`, `cbct_surface` rỗng/NaN, và `RegistrationConfig` âm/NaN — nên sửa
-- `ivn/reg.py:110-111,149-150` — Chưa chốt chiều tỷ số `estimated_scale` (`d_cbct/d_ios` hay `d_ios/d_cbct`), gây lệch biên bất đối xứng `|s - 1|` — ghi chú
-- `ivn/geom/phantom_ios.py:180-183` — Nếu nhánh đảo `buccal` kích hoạt thì `occlusal = cross(buccal, tangent)` sẽ lật sang `-Z` (hiện không kích hoạt trên 12 răng) — ghi chú
+# I004R DONE — Kiểm lại A3-02 / I004 sau commit `d23254a` (Neon XHigh)
+- Kết luận: **CHANGES-REQUESTED** (còn 1 lỗi chặn mới phát sinh từ `d23254a`) · Branch: `wp/A3-02` · Model: `inherit` (Neon XHigh).
+- Đã khắc phục sạch 3 lỗi chặn + 3 ghi chú vòng 1:
+  - `phantom_ios.py`: 0 đỉnh giao cắt (`min r/rho=1.3059`, khe `1.09 mm`), mọi fit/eval landmark nằm ngoài tuyệt đối, GT→DICOM sạch half-max RMS `0.072 mm` (voxel `[1275,3200]` RMS `0.237 mm`, max `0.420 mm`), nhánh `buccal`/`occlusal` an toàn.
+  - `test_wp07_reg.py`: cheat Kabsch thuần + cổng `det`-only bị chặn **13/13** (Kabsch TRE `1.14–1.65 mm > 1.0`, có test bỏ `eval_landmarks_*` kiểm `heldout_tre_mm is None`, 30 test cổng cô lập gồm RMS thấp/TRE cao, đủ test input/config lỗi).
+  - `ivn/reg.py`: vẫn đúng stub (`NotImplementedError`), 8 ngưỡng `THAM_SO_MO` không default, chốt `estimated_scale = d_cbct/d_ios` + biên đối xứng; cross-platform Win/Py3.10+ sạch.
+- `tests/contracts/test_wp07_reg.py:57,375-414,451-478` — Lỗi mới phát sinh: `COARSE_INIT_REG_CONFIG` nới `max_landmark_drift_mm=2.5` nhưng giữ nguyên `max_scale_deviation=0.02`, trong khi `landmark_noise_sd_mm=1.5` trên 6 điểm làm scale Umeyama (theo `ivn/reg.py:111-115,211`) lệch `2.55%` (`seed=1`: `s=1.0255`, `s_rms=1.0293`) và `4.00%` (`seed=8`: `s=0.9615`, `s_rms=0.9644`) > `0.02` → implementation A3-03 đúng hợp đồng không thể qua 3/4 test khởi tạo thô (`coarse[False/True]`, `invert_winding`) — chặn
+- `tests/contracts/test_wp07_reg.py:375-414` — Có thể kiểm thêm bất biến `transform_ios_to_cbct` khi có/không truyền `eval_landmarks_*` trên ca khởi tạo thô (theo `ivn/reg.py:208-209`) để chặn cả cheat rò rỉ `eval` có điều kiện — ghi chú
 - Lệnh kiểm: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A3-02 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q`
-- Kết quả pytest: `95 passed, 11 xfailed in 2.93s`
-TIẾP: Carbon sửa 3 lỗi chặn trên `wp/A3-02` (thêm ca landmark nhiễu/outlier buộc ICP + test không truyền `eval_landmarks_*`, tách test cổng `evaluate_registration_gates` gồm RMS thấp/TRE cao, hết giao cắt răng trong `phantom_ios.py`), rồi Neon kiểm lại trước khi Lead duyệt và mở A3-03.
+- Kết quả pytest: `96 passed, 44 xfailed in 3.92s`
+TIẾP: Carbon sửa `COARSE_INIT_REG_CONFIG` (`test_wp07_reg.py:57`, vd `max_scale_deviation=0.06` hoặc `0.08`, vẫn chặn mạnh `1.15×`), rồi Neon kiểm nhanh để chốt `PASS` trước khi Lead duyệt và mở A3-03.
