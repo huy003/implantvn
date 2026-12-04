@@ -52,9 +52,16 @@ SYNTH_REG_CONFIG = RegistrationConfig(
     min_reference_teeth=THAM_SO_MO_MIN_REFERENCE_TEETH,
 )
 
-# Cấu hình cho ca khởi tạo landmark thô (landmark_noise_sd_mm=1.5 mm) — cho phép
-# ICP kéo toàn cung răng > 1 mm từ điểm khởi tạo thô về đúng bề mặt CBCT.
-COARSE_INIT_REG_CONFIG = dataclasses.replace(SYNTH_REG_CONFIG, max_landmark_drift_mm=2.5)
+# Cấu hình cho ca khởi tạo landmark thô (landmark_noise_sd_mm=1.5 mm):
+# - Nới max_landmark_drift_mm=2.5 để cho phép ICP kéo cung răng từ mốc thô về bề mặt CBCT.
+# - Nới max_scale_deviation=0.08 (8%) để dung nạp sai số lấy mẫu scale Umeyama (~2.6%–4.0%)
+#   gây bởi nhiễu landmark 1.5 mm, trong khi vẫn chặn dứt khoát lệch tỷ lệ 15% (gấp ~2x biên).
+#   Cấu hình chuẩn SYNTH_REG_CONFIG vẫn giữ nguyên max_scale_deviation=0.02.
+COARSE_INIT_REG_CONFIG = dataclasses.replace(
+    SYNTH_REG_CONFIG,
+    max_landmark_drift_mm=2.5,
+    max_scale_deviation=0.08,
+)
 
 _XFAIL_A3_03 = pytest.mark.xfail(
     strict=True,
@@ -401,8 +408,19 @@ def test_contract_coarse_landmark_noise_requires_icp_on_surface_and_volume(tmp_p
         reference_tooth_count=p["tooth_count"],
         config=COARSE_INIT_REG_CONFIG,
     )
+    res_without_eval = register_ios_to_cbct(
+        p["ios_vertices"],
+        p["ios_faces"],
+        cbct_input,
+        fit_landmarks_ios=p["fit_landmarks_ios"],
+        fit_landmarks_cbct=p["fit_landmarks_cbct"],
+        reference_tooth_count=p["tooth_count"],
+        config=COARSE_INIT_REG_CONFIG,
+    )
 
     assert_rigid(res.transform_ios_to_cbct, name="res.transform_ios_to_cbct")
+    assert res_without_eval.heldout_tre_mm is None
+    assert np.allclose(res.transform_ios_to_cbct, res_without_eval.transform_ios_to_cbct, atol=1e-9)
     assert res.gate.passed is True
     assert res.gate.failed_gates == ()
     assert res.surface_rms_mm is not None and 0.0 < res.surface_rms_mm <= THAM_SO_MO_MAX_SURFACE_RMS_MM
