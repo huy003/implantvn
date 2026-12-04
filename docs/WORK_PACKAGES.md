@@ -1,3 +1,5 @@
+> **LỖI THỜI (05/12/2026):** Thay bằng `TASK_BOARD.md` (nhóm A1–A10); bảng dưới vẫn đúng về phạm vi F của từng WP. Nguồn chính thức: `PROJECT_CONTEXT.md`, `TASK_BOARD.md`, `CURRENT_STATE.md`. Giữ file này để tra cứu lịch sử.
+
 # WORK_PACKAGES.md
 
 Kiến trúc tổng: `docs/ARCHITECTURE.md`.

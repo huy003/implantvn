@@ -1,3 +1,5 @@
+> **LỖI THỜI (05/12/2026):** Thay bằng `TASK_BOARD.md`. Nguồn chính thức: `PROJECT_CONTEXT.md`, `TASK_BOARD.md`, `CURRENT_STATE.md`. Giữ file này để tra cứu lịch sử.
+
 # BOARD.md — bảng điều phối Claude ↔ Gemini
 
 > **ĐÃ THAY THẾ (04/12/2026):** phối hợp chuyển sang mailbox kiểu GXT tại `outputs/agent_mailbox/` (QUEUE.jsonl + dispatcher). Bảng lane bên dưới chỉ còn để tham khảo; nguồn sự thật là `QUEUE.jsonl`, `ARCHITECT_TASK.md`, `DECISIONS.md`.

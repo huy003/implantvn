@@ -1,15 +1,15 @@
 # AGENTS.md — Luật cho mọi AI agent làm việc trong repo ImplantVN
 
-> Đọc file này TRƯỚC khi viết dòng code đầu tiên. Phối hợp và giao việc: `outputs/agent_mailbox/` (đọc `PROJECT_BRIEF.md`, `PROTOCOL.md`). Vi phạm mục "Luật cứng" → Technical Lead revert, không thương lượng.
+> Đọc theo thứ tự TRƯỚC khi viết dòng code đầu tiên: `PROJECT_CONTEXT.md` → file này → `ENVIRONMENT.md` → `docs/ARCHITECTURE.md` → `TASK_BOARD.md` → `CURRENT_STATE.md` → `HANDOFF.md` → thư việc của mình. Vi phạm mục "Luật cứng" → Technical Lead revert, không thương lượng.
 > Dự án: prototype nội bộ hỗ trợ lập kế hoạch implant một răng, dùng dưới giám sát của chuyên gia. **Không dùng điều trị thật.**
 
 ## 1. Vai trò
 
 | Vai | Ai | Quyền | Không được |
 |---|---|---|---|
-| **Technical Lead** | Claude | Kiến trúc, chia việc, tiêu chí nghiệm thu, kiểm khác hãng, merge vào `main`, sở hữu `ivn/frames.py`, `ivn/geom/`, `ivn/review.py`, `ivn/report_guard.py`, `tests/contracts/` | Tự duyệt artifact lâm sàng |
-| **Implementation** | theo định tuyến `outputs/agent_mailbox/PROTOCOL.md` §3 (chỉ Gemini: Neon nghiên cứu + implement; Carbon contract/phantom, SPEC, kiểm sơ bộ, chạy/đo) | Làm đúng việc được giao | Merge/commit; sửa contract của việc mình đang làm |
-| **Agent (dispatcher)** | Neon, Carbon (Gemini) chạy headless | Làm đúng 1 việc trong hàng đợi, chỉ sửa file trong phạm vi | Chạy lệnh git ghi; đụng file ngoài phạm vi |
+| **Technical Lead** | Claude (`CLAUDE.md`) | Kiến trúc, chia việc, tiêu chí nghiệm thu, kiểm khác hãng, merge vào `main`, sở hữu `ivn/frames.py`, `ivn/geom/`, `ivn/review.py`, `ivn/report_guard.py`, `tests/contracts/` | Tự duyệt artifact lâm sàng |
+| **Implementation** | Gemini / Antigravity (Neon, Carbon, Hydrogen, Orchestrator, sub-agent) — model theo `TASK_BOARD.md` | Làm đúng WP được giao trong worktree riêng, commit trên nhánh `wp/<ID>` | Merge vào `main`; push; sửa contract của việc mình đang làm |
+| **Agent (dispatcher, tùy chọn)** | Neon, Carbon chạy headless qua `agy -p` (chưa từng chạy) | Làm đúng 1 việc trong hàng đợi, chỉ sửa file trong phạm vi | Chạy lệnh git ghi (dispatcher dùng thư mục chung); đụng file ngoài phạm vi |
 | **Product / điều phối** | Huy | Ưu tiên WP, chạy smoke test trên máy trạm, quyết định khi bất đồng | — |
 | **Clinical tester** | Bác sĩ (bạn của Huy) | Chạy ca trên máy trạm, đo tay đối chiếu, duyệt mask/kế hoạch | — |
 | **Clinical validator** | Chuyên gia implant | Kiểm định khi demo đạt yêu cầu, ký ngưỡng lâm sàng | — |
@@ -27,13 +27,14 @@
 9. **Không thêm dependency** khi chưa ghi vào `THIRD_PARTY.md` (tên, version/commit, license code, license weights/data). Được dùng code/weights license nghiên cứu cho mục đích nội bộ, nhưng phải ghi lại.
 10. **Chạy được trên Windows** (máy trạm) và macOS (dev): dùng `pathlib`, không hardcode `/`, không shell-only script.
 
-## 3. Quy trình một việc (mailbox kiểu GXT)
+## 3. Quy trình một việc (worktree, Owner 05/12)
 
-1. Lead viết thư việc + dòng phạm vi trong `outputs/agent_mailbox/ARCHITECT_TASK.md` + đưa vào `QUEUE.jsonl` kèm việc kiểm (khác hãng) chạy sau.
-2. Dispatcher giao việc cho agent rảnh theo thứ tự `prefer`. Agent **không chạy lệnh git ghi**, chỉ sửa file trong phạm vi, chạy `pytest -q`.
-3. Xong: gỡ xfail contract của chính việc đó (nếu thư cho phép), ghi thư DONE ≤15 dòng, `queue.py done`.
-4. Việc kiểm tự bật: người kiểm đọc `git diff -- <file trong phạm vi>`, chạy pytest, ghi PASS / CHANGES-REQUESTED.
-5. Lead chấm ở mốc, commit vào `main`. Đụng `geom`/`reg`/`frames` → bắt buộc thêm xác nhận trên ca thật (bác sĩ đo tay trên máy trạm).
+1. Lấy WP trạng thái `ready` trong `TASK_BOARD.md`. Tạo worktree riêng: `git worktree add ../implantvn-wt/<ID> -b wp/<ID> main`.
+2. Chỉ sửa file trong cột "File" của WP. Commit trên nhánh `wp/<ID>` (được phép). **Không merge/rebase `main`, không push, không đụng nhánh agent khác.**
+3. `python -m pytest -q` toàn bộ pass. Gỡ dòng xfail contract của chính WP nếu thư cho phép.
+4. Ghi `outputs/agent_mailbox/to_claude/<ID>_DONE.md` (≤15 dòng) trong nhánh; báo Huy.
+5. Module không lõi: Carbon kiểm sơ bộ. Code lõi (`geom`, `frames`, `reg`, `decision`, `knowledge`, planner, sinus): Lead kiểm từng dòng. Lead merge. Đụng `geom`/`reg`/`frames` → còn phải xác nhận trên máy trạm trước khi coi là xong ca thật.
+6. Cross-platform: tuân `ENVIRONMENT.md` §2 (code viết trên Mac, chạy thật trên Windows).
 
 ## 4. Đầu ra WP phải có
 - Code + test pass (dán output `pytest -q`).

@@ -1,3 +1,5 @@
+> **LỖI THỜI (05/12/2026):** Thay bằng `CLAUDE.md` + `CURRENT_STATE.md`. Nguồn chính thức: `PROJECT_CONTEXT.md`, `TASK_BOARD.md`, `CURRENT_STATE.md`. Giữ file này để tra cứu lịch sử.
+
 # LEAD_HANDOFF — bối cảnh cho Lead (Claude) khi mở chat mới
 
 Đọc file này + `PROJECT_BRIEF.md` + `PROTOCOL.md` + `DECISIONS.md` + 30 dòng cuối `STATE.md` là đủ để tiếp quản; không cần kéo lịch sử chat.

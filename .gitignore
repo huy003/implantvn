@@ -11,3 +11,5 @@ workstation_report.json
 outputs/agent_mailbox/logs/
 outputs/agent_mailbox/QUOTA/
 outputs/agent_mailbox/tools/seen.json
+inbox/
+logs/

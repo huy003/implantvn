@@ -1,3 +1,5 @@
+> **LỖI THỜI (05/12/2026):** Thay bằng `PROJECT_CONTEXT.md`. Nguồn chính thức: `PROJECT_CONTEXT.md`, `TASK_BOARD.md`, `CURRENT_STATE.md`. Giữ file này để tra cứu lịch sử.
+
 # PROJECT_BRIEF — ImplantVN (1 trang, agent đọc trước mỗi việc)
 
 **Đích:** Demo V1 nội bộ, đủ F01–F14, hỗ trợ lập kế hoạch implant **một răng** theo phục hình. Dùng dưới giám sát chuyên gia implant, **không dùng điều trị thật**. Hướng dài hạn: hệ thống AI hỗ trợ ra quyết định điều trị cá thể hóa — sinh và so sánh nhiều phương án (giải phẫu, phục hình, mức can thiệp, chi phí), lưu hiệu chỉnh của chuyên gia làm dữ liệu cải tiến AI.

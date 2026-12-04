@@ -1,0 +1,44 @@
+# ENVIRONMENT.md — phát triển trên Mac, vận hành trên Windows, Colab bổ sung
+
+**Mọi agent phải biết ngay từ đầu: code viết trên macOS ARM64, đích vận hành chính là Windows x64 (máy trạm phòng khám).**
+
+## 1. Ba môi trường
+
+| | MacBook Pro M1 16 GB | Máy trạm Windows (phòng khám) | Google Colab |
+|---|---|---|---|
+| Vai | Phát triển | Vận hành + kiểm thử chính | GPU bổ sung |
+| Làm | Claude, Antigravity, code, git, unit test, phantom synthetic, logic Python/geometry/interface, UI trong phạm vi hỗ trợ | 3D Slicer, DentalSegmentator + pretrained model, CUDA nếu có, CBCT thật, registration, hình học nặng, workflow tích hợp, chuyên gia kiểm | Thử model, benchmark, fine-tune khi cần, dữ liệu public/synthetic |
+| Không | Inference GPU chính; tối ưu riêng cho Apple Silicon; dữ liệu bệnh nhân | Agent truy cập từ xa vào dữ liệu thật | Bất kỳ file bệnh nhân nào; là điều kiện bắt buộc để hệ thống chạy |
+| Cấu hình | Đã biết | **CHƯA XÁC NHẬN** (GPU, VRAM, RAM, phiên bản Slicer) → chờ `workstation_report.json` | Theo gói của Huy |
+
+## 2. Luật cross-platform (agent nào vi phạm → reject)
+1. `pathlib.Path` cho mọi đường dẫn; không hardcode `/Users/...`, `~/Desktop`, `C:\...` trong `ivn/`; không giả định phân biệt hoa/thường.
+2. Mở file văn bản luôn `encoding="utf-8"`; JSON `ensure_ascii=False`; không dựa vào `\n` của hệ.
+3. Không dùng thư viện chỉ có trên Mac (vd `pyobjc`, Metal/MPS bắt buộc) trong module chạy trên Windows. MPS chỉ là backend tùy chọn khi dev.
+4. **Backend tính toán tách lớp:** module AI nhận `device` từ config (`"cpu" | "cuda" | "mps"`), mặc định chọn theo phát hiện thực tế (`torch.cuda.is_available()`), không giả định GPU. Code hình học chỉ dùng numpy/scipy (CPU, chạy cả hai nền).
+5. **Phiên bản Python:** code phải chạy được trên Python 3.10+ (đã kiểm `compileall` với 3.10.12 ngày 05/12). Code chạy bên trong Slicer dùng **Python của Slicer** — phiên bản và numpy đi kèm phải đọc từ `workstation_report.json` (CHƯA XÁC MINH); không cài đè numpy của Slicer. `requirements.txt` hiện ghi `numpy>=2.0` cho venv dev; module chạy trong Slicer không được yêu cầu cứng numpy 2 cho tới khi xác minh.
+6. Không script chỉ-bash cho việc phải chạy trên Windows: script vận hành viết bằng Python (gọi được bằng Python của Slicer) hoặc có bản `.ps1`/`.bat`.
+7. Không chép `.venv` từ Mac sang Windows. Mỗi máy tự tạo môi trường từ `requirements*.txt`.
+8. Bộ nhớ: CBCT thật ~10⁸ voxel. Không cấp phát mảng float toàn volume khi chỉ cần một vùng (crop theo ROI/bbox). Mục tiêu chạy được trên máy 16 GB.
+
+## 3. Script (trạng thái 05/12)
+| Script | Nền | Trạng thái |
+|---|---|---|
+| `scripts/setup_mac.sh` | macOS | có — tạo `.venv`, cài requirements, chạy pytest |
+| `scripts/workstation_check.py` | Windows (Python hoặc Python của Slicer) | có — thu cấu hình máy, KHÔNG đọc dữ liệu bệnh nhân; chưa được chạy |
+| `scripts/setup_windows.ps1`, `scripts/run_tests_windows.bat` | Windows | **chưa có** → A10-01 |
+| `scripts/collect_logs.py` (gói log không PHI: commit, pip freeze, workstation report, pytest output, traceback) | Windows/Mac | **chưa có** → A10-01 |
+| `scripts/make_snapshot.py` (zip mã nguồn kèm hash commit, khi chưa có git remote) | Mac | **chưa có** → A10-01 |
+| `scripts/check_portability.py` (quét hardcode path, encoding, thư viện chỉ-Mac) | cả hai | **chưa có** → A10-02 |
+
+## 4. Đồng bộ code Mac → Windows
+- **Khuyến nghị:** repo GitHub private (hiện repo chỉ có local, chưa có remote) → máy trạm `git pull` một commit cụ thể. Cần Huy quyết (xem `CURRENT_STATE.md` §thông tin thiếu).
+- Dự phòng: `scripts/make_snapshot.py` tạo `implantvn-<commit>.zip`; chép bằng USB/Drive; máy trạm ghi lại hash commit trong log.
+
+## 5. Log Windows → Mac (để agent phân tích, sửa)
+1. Trên máy trạm: `python scripts\collect_logs.py --out logs\` → `logs/<yyyymmdd-hhmm>-<commit>.zip` gồm: commit, `pip freeze`/phiên bản Slicer, `workstation_report.json`, output pytest hoặc lệnh lỗi, traceback, config đã dùng (không đường dẫn chứa tên người), **không ảnh/DICOM/mesh bệnh nhân**.
+2. Huy chép zip vào `~/Desktop/implant/implantvn/inbox/windows_logs/` (gitignore) và báo Lead/Gemini.
+3. Tái lập lỗi = (commit, input synthetic hoặc mô tả input thật đã ẩn danh, config, phiên bản dependency). Lỗi chỉ lộ trên ca thật → ghi `defects_real_case` trong `docs/metrics.csv`.
+
+## 6. Dữ liệu bệnh nhân
+Chỉ nằm trên máy trạm (`cases/` đã gitignore). Không vào repo, prompt, log, Colab, ảnh trong PR. Tên file gốc có thể chứa tên bệnh nhân → đổi tên khi nhập (A1-02).

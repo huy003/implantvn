@@ -1,3 +1,5 @@
+> **LỖI THỜI (05/12/2026):** Chỉ dùng nếu bật dispatcher (tùy chọn, `HANDOFF.md` §4); hôm nay giao việc bằng `ANTIGRAVITY_PROMPTS.md`. Nguồn chính thức: `PROJECT_CONTEXT.md`, `TASK_BOARD.md`, `CURRENT_STATE.md`. Giữ file này để tra cứu lịch sử.
+
 # QUEUE_SEED — lệnh nạp hàng đợi (chạy sau khi đã chép tools từ GXT)
 
 > **CHƯA TRIỂN KHAI (Owner, 04/12):** không chạy các lệnh dưới đây cho tới khi Owner ra lệnh bắt đầu.

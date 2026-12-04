@@ -1,3 +1,5 @@
+> **LỖI THỜI (05/12/2026):** Lịch cổng D10/D25/D45/D60 vẫn là giả thuyết tham khảo; bảng 'Trạng thái hiện tại' đã cũ — xem `CURRENT_STATE.md`. Nguồn chính thức: `PROJECT_CONTEXT.md`, `TASK_BOARD.md`, `CURRENT_STATE.md`. Giữ file này để tra cứu lịch sử.
+
 # PLAN_60D.md — ImplantVN Demo V1, mô hình agent-first
 
 > Mục tiêu: **một Demo V1 đủ F01–F14** để kiểm thử và dùng nội bộ dưới giám sát chuyên gia.

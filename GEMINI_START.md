@@ -1,3 +1,5 @@
+> **LỖI THỜI (05/12/2026):** Thay bằng `ANTIGRAVITY_PROMPTS.md` + `AGENTS.md`. Số test và danh sách WP dưới đây đã cũ (WP-13/01b/01c đã merge). Nguồn chính thức: `PROJECT_CONTEXT.md`, `TASK_BOARD.md`, `CURRENT_STATE.md`. Giữ file này để tra cứu lịch sử.
+
 # GEMINI_START.md — Brief cho Gemini (Neon / Antigravity) trong repo ImplantVN
 
 > **ĐÃ THAY (04/12):** việc được giao qua dispatcher + `outputs/agent_mailbox/` — không dùng branch. File này chỉ còn để tham khảo khi Owner mở Antigravity làm tay; khi đó vẫn tuân `AGENTS.md` và KHÔNG chạy cùng lúc với dispatcher.
