@@ -4,8 +4,6 @@ import pytest
 
 from ivn.mesh_qc import MeshError, check_mesh, check_units
 
-pytestmark = pytest.mark.xfail(strict=True, reason="WP-01b chưa implement")
-
 
 def _arch(scale=1.0):
     t = np.linspace(0, np.pi, 400)

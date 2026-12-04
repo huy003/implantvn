@@ -1,18 +1,157 @@
-"""F01 — QC mesh IOS/bite. WP-01b (giao implementation agent). Hợp đồng: tests/contracts/test_wp01b_mesh_qc.py."""
+"""F01 — QC mesh IOS/bite. WP-01b (giao implementation agent). Hợp đồng: tests/contracts/test_wp01b_mesh_qc.py.
+
+Ngưỡng kích thước cung răng cho phát hiện sai đơn vị (`MIN_ARCH_EXTENT_MM`, `MAX_ARCH_EXTENT_MM`)
+được đánh dấu ``THAM_SO_MO``:
+- Cơ sở hình học/giải phẫu tham chiếu: cung răng người trưởng thành điển hình rộng ~45–65 mm,
+  dài ~40–60 mm (quét một phần cung/quadrant IOS thường ≥ 20 mm; toàn hàm kèm nền mẫu ≤ 150 mm).
+  Ngược lại, dữ liệu xuất nhầm đơn vị rơi xa khoảng này: mét (~0.05), inch (~2.0), cm (~5.0),
+  micromet (~50000).
+- ``THAM_SO_MO``: biên chính xác [15.0, 200.0] mm chưa được hiệu chuẩn trên bộ máy scan IOS của
+  phòng khám (đặc biệt với ca quét cục bộ rất nhỏ 1–2 răng); cho phép truyền tham số biên tường
+  minh khi đã có cấu hình được duyệt.
+
+Không tự sửa hoặc tự nhân hệ số đơn vị — chỉ kiểm tra và fail closed bằng ``MeshError``.
+"""
 from __future__ import annotations
 
 import numpy as np
+
+# THAM_SO_MO: biên phát hiện đơn vị cung răng IOS/bite (mm), cần hiệu chuẩn trên máy scan phòng khám.
+MIN_ARCH_EXTENT_MM: float = 15.0
+MAX_ARCH_EXTENT_MM: float = 200.0
+DEFAULT_AREA_TOL_MM2: float = 1e-12
 
 
 class MeshError(Exception):
     pass
 
 
-def check_units(vertices: np.ndarray) -> str:
-    """Trả 'mm' nếu kích thước cung răng hợp lý; raise MeshError nếu nghi mét/inch. Không tự sửa."""
-    raise NotImplementedError("WP-01b")
+def _validate_vertices(vertices: np.ndarray, *, min_count: int = 1) -> np.ndarray:
+    raw = np.asarray(vertices)
+    if raw.dtype == bool:
+        raise MeshError("vertices không được có kiểu bool")
+    try:
+        v = np.asarray(raw, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise MeshError(f"vertices không thể chuyển sang mảng số thực: {exc}") from exc
+    if v.ndim != 2 or v.shape[1] != 3:
+        raise MeshError(f"vertices phải có shape (N, 3), nhận {v.shape}")
+    if len(v) < min_count:
+        raise MeshError(f"Mesh cần ít nhất {min_count} đỉnh, nhận {len(v)}")
+    if not np.all(np.isfinite(v)):
+        raise MeshError("vertices chứa giá trị NaN hoặc vô cực")
+    return v
 
 
-def check_mesh(vertices: np.ndarray, faces: np.ndarray) -> dict:
-    """Trả {'n_vertices','n_faces','degenerate_faces','non_manifold_edges','bbox_mm','ok'}."""
-    raise NotImplementedError("WP-01b")
+def _validate_faces(faces: np.ndarray, n_vertices: int) -> np.ndarray:
+    f = np.asarray(faces)
+    if f.ndim != 2 or f.shape[1] != 3:
+        raise MeshError(f"faces phải có shape (M, 3), nhận {f.shape}")
+    if len(f) == 0:
+        raise MeshError("Mesh rỗng: không có tam giác (faces)")
+    if f.dtype == bool or not np.issubdtype(f.dtype, np.integer):
+        raise MeshError(f"faces phải có kiểu số nguyên, nhận dtype={f.dtype}")
+    if int(f.min()) < 0 or int(f.max()) >= n_vertices:
+        raise MeshError(f"Chỉ số đỉnh trong faces nằm ngoài khoảng [0, {n_vertices - 1}]")
+    return f.astype(np.int64, copy=False)
+
+
+def _count_non_manifold_edges(faces: np.ndarray, n_vertices: int) -> int:
+    """Đếm số cạnh vô hướng được chia sẻ bởi > 2 tam giác có 3 đỉnh phân biệt."""
+    distinct = (faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])
+    valid_faces = faces[distinct]
+    if len(valid_faces) == 0:
+        return 0
+    e01 = valid_faces[:, [0, 1]]
+    e12 = valid_faces[:, [1, 2]]
+    e20 = valid_faces[:, [2, 0]]
+    edges = np.concatenate((e01, e12, e20), axis=0)
+    edges = np.sort(edges, axis=1)
+    if n_vertices < (1 << 32):
+        keys = (edges[:, 0].astype(np.uint64) << np.uint64(32)) | edges[:, 1].astype(np.uint64)
+        _, counts = np.unique(keys, return_counts=True)
+    else:
+        _, counts = np.unique(edges, axis=0, return_counts=True)
+    return int(np.sum(counts > 2))
+
+
+def check_units(
+    vertices: np.ndarray,
+    *,
+    min_extent_mm: float = MIN_ARCH_EXTENT_MM,
+    max_extent_mm: float = MAX_ARCH_EXTENT_MM,
+) -> str:
+    """Trả 'mm' nếu kích thước cung răng hợp lý; raise MeshError nếu nghi mét/inch/cm/µm. Không tự sửa.
+
+    Biên mặc định (`MIN_ARCH_EXTENT_MM`, `MAX_ARCH_EXTENT_MM`) là ``THAM_SO_MO`` (xem docstring module).
+    """
+    if not (np.isfinite(min_extent_mm) and np.isfinite(max_extent_mm) and 0 < min_extent_mm < max_extent_mm):
+        raise MeshError(f"Biên kiểm tra đơn vị không hợp lệ: [{min_extent_mm}, {max_extent_mm}]")
+    v = _validate_vertices(vertices, min_count=2)
+    extents = v.max(axis=0) - v.min(axis=0)
+    max_extent = float(extents.max())
+    if max_extent <= 0.0:
+        raise MeshError("Mesh suy biến về một điểm (kích thước = 0) — không thể xác minh đơn vị")
+    if max_extent < min_extent_mm:
+        raise MeshError(
+            f"Kích thước tối đa {max_extent:.4g} < {min_extent_mm:g} mm cho cung răng — nghi sai đơn vị (mét/inch/cm)"
+        )
+    if max_extent > max_extent_mm:
+        raise MeshError(
+            f"Kích thước tối đa {max_extent:.4g} > {max_extent_mm:g} mm cho cung răng — nghi sai đơn vị (micromet)"
+        )
+    return "mm"
+
+
+def check_mesh(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    area_tol_mm2: float = DEFAULT_AREA_TOL_MM2,
+) -> dict:
+    """Kiểm tra hình học/tô-pô lưới tam giác (thuần numpy, không tự sửa).
+
+    Trả dict:
+        {
+            'n_vertices': int,
+            'n_faces': int,
+            'degenerate_faces': int,
+            'non_manifold_edges': int,
+            'bbox_mm': {'min': [x, y, z], 'max': [x, y, z], 'size': [dx, dy, dz]},
+            'ok': bool,
+        }
+    """
+    if not (np.isfinite(area_tol_mm2) and area_tol_mm2 >= 0):
+        raise MeshError(f"area_tol_mm2 phải >= 0 và hữu hạn, nhận {area_tol_mm2!r}")
+
+    v = _validate_vertices(vertices, min_count=3)
+    f = _validate_faces(faces, len(v))
+
+    # Mặt suy biến: trùng chỉ số đỉnh hoặc diện tích tam giác <= area_tol_mm2
+    dup_idx = (f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2])
+    v0 = v[f[:, 0]]
+    v1 = v[f[:, 1]]
+    v2 = v[f[:, 2]]
+    areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+    degenerate_faces = int(np.sum(dup_idx | (areas <= area_tol_mm2)))
+
+    non_manifold_edges = _count_non_manifold_edges(f, len(v))
+
+    v_min = v.min(axis=0)
+    v_max = v.max(axis=0)
+    v_size = v_max - v_min
+    bbox_mm = {
+        "min": [float(x) for x in v_min],
+        "max": [float(x) for x in v_max],
+        "size": [float(x) for x in v_size],
+    }
+
+    ok = (degenerate_faces == 0) and (non_manifold_edges == 0)
+    return {
+        "n_vertices": int(len(v)),
+        "n_faces": int(len(f)),
+        "degenerate_faces": degenerate_faces,
+        "non_manifold_edges": non_manifold_edges,
+        "bbox_mm": bbox_mm,
+        "ok": ok,
+    }

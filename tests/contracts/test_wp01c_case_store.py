@@ -8,7 +8,6 @@ from ivn.case_store import (CaseError, assert_purpose, create_case, register_sou
                             verify_integrity)
 from ivn.geom import phantom as P
 
-pytestmark = pytest.mark.xfail(strict=True, reason="WP-01c chưa implement")
 CID = "IVN-SYNTH-001"
 
 

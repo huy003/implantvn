@@ -2,3 +2,7 @@ wp,owner_model,start,end,agent_sessions,human_minutes,review_rounds,defects_cont
 WP-01a,claude,2026-12-01,2026-12-04,2,0,2,0,3,,done-synth
 WP-10,claude,2026-12-01,2026-12-01,1,0,1,0,0,,done-synth
 WP-11a,claude,2026-12-01,2026-12-04,2,0,2,1,1,,done-synth
+WP-13,gemini-4-neon,2026-12-04,2026-12-05,1,0,1,0,0,,merged-synth
+WP-01b,gemini-4-neon,2026-12-04,2026-12-05,1,0,1,0,0,,merged-synth
+WP-01c,gemini-4-neon,2026-12-04,2026-12-05,1,0,1,0,1,,merged-synth
+WP-16/17,claude-lead-draft,2026-12-05,,1,0,0,0,0,,draft-review

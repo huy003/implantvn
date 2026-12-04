@@ -4,7 +4,6 @@ import pytest
 
 from ivn.cost import CostError, load_price_catalog, present_options, price_option
 
-pytestmark = pytest.mark.xfail(strict=True, reason="WP-13 chưa implement")
 
 RAW = {"version": "SYNTHETIC-2026-12", "currency": "VND", "valid_from": "2026-12-01", "valid_to": "2026-12-31",
        "items": {"implant_fixture": 12000000, "abutment": 3000000, "crown_zirconia": 5000000,
