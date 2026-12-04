@@ -18,13 +18,14 @@
 ## 3. Định tuyến
 | Agent | Làm |
 |---|---|
-| Gemini **Neon** (agy, xhigh) | Nghiên cứu: đọc repo/code ngoài, tài liệu, API; gắn nhãn khi có (chỉ dữ liệu synthetic/public) |
+| Gemini **Neon** (agy, xhigh) | Nghiên cứu: đọc repo/code ngoài, tài liệu, API; **module không lõi có contract** (cost, mesh_qc, case_store, schema, form…) — Sol kiểm khác hãng |
 | Gemini **Carbon** (agy, high) | Review, chạy script, đo, benchmark |
 | GPT-6.2 **Sol** | Đọc nguồn, SPEC, luật chấm, kiểm khác hãng |
-| **Opus (cc)** | Code lõi + contract test/phantom |
+| **Opus (cc)** | CHỈ code lõi (geom/frames/reg/planner) + contract test/phantom. Dự phòng cuối khi Gemini bị chặn |
 | **Fable + Astra** | Chỉ việc thật sự khó, review code lõi |
 | **Sonnet** | Việc nhẹ / dự phòng — không code lõi |
 
+- Mục tiêu quota (Owner 04/12 17:11): tận dụng triệt để Gemini, tiết kiệm Claude — cc không nhận module không lõi, không làm người kiểm khi đã có Carbon/Astra/Sol.
 - Codex chạy bằng `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` (bản npm không có 6.2).
 - Gemini CLI đã bị cắt cho tài khoản cá nhân → `script -q /dev/null agy -p … --model …`.
 

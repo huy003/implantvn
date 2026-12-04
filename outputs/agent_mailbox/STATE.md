@@ -4,3 +4,4 @@
 2026-12-04 16:02 · lead · Owner: chỉ dựng hệ thống, chưa triển khai — QUEUE để trống, dispatcher không chạy
 2026-12-04 16:40 · lead · chép 5 tool GXT (bản 04/12), đổi khóa gemini*→carbon*, bỏ branch-per-WP; CHƯA triển khai
 2026-12-04 17:00 · lead · áp quy trình chuẩn Owner gửi 16:56: định tuyến lại (cc code lõi, Carbon review/đo, Sol SPEC, Neon nghiên cứu); thêm LEAD_HANDOFF, MEETING_TEMPLATE, trials.jsonl; không đụng code, không chạy
+2026-12-04 17:15 · lead · Owner: dồn Gemini, tiết kiệm Claude → module không lõi về Neon, Sol kiểm; cc chỉ code lõi

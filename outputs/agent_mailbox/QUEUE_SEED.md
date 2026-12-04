@@ -19,19 +19,18 @@ $Q add --task I009  --letter to_neon/I009.md    --role READ  --prefer neon,neon2
 # Sol — SPEC (Carbon kiểm)
 $Q add --task I005  --letter to_sol/I005.md     --role READ  --prefer sol,astra
 $Q add --task I007  --letter to_sol/I007.md     --role READ  --prefer sol,astra
-# cc — code (module) ; Carbon kiểm khác hãng ; Astra lấy mẫu
-$Q add --task I001  --letter to_cc/I001.md      --role FIX   --prefer cc,sonnet
-$Q add --task I002  --letter to_cc/I002.md      --role FIX   --prefer cc,sonnet
-$Q add --task I003  --letter to_cc/I003.md      --role FIX   --prefer cc,sonnet
-$Q add --task I011  --letter to_cc/I011.md      --role FIX   --prefer cc,sonnet
-$Q add --task I012  --letter to_cc/I012.md      --role FIX   --prefer cc,sonnet
-$Q add --task I001R --letter to_carbon/I001R.md --role AUDIT --prefer carbon,carbon2,sol --forbid cc,sonnet,fable --after I001
-$Q add --task I002R --letter to_carbon/I002R.md --role AUDIT --prefer carbon,carbon2,sol --forbid cc,sonnet,fable --after I002
-$Q add --task I003R --letter to_carbon/I003R.md --role AUDIT --prefer carbon,carbon2,sol --forbid cc,sonnet,fable --after I003
-$Q add --task I011R --letter to_carbon/I011R.md --role AUDIT --prefer carbon,carbon2,sol --forbid cc,sonnet,fable --after I011
-$Q add --task I012R --letter to_carbon/I012R.md --role AUDIT --prefer carbon,carbon2,sol --forbid cc,sonnet,fable --after I012
-$Q add --task I001X --letter to_astra/I001X.md  --role AUDIT --prefer astra,sol --forbid cc,sonnet,fable --after I001
-$Q add --task I003X --letter to_astra/I003X.md  --role AUDIT --prefer astra,sol --forbid cc,sonnet,fable --after I003
+# Neon — module không lõi (cc chỉ là dự phòng cuối khi Gemini bị chặn) ; Sol kiểm khác hãng ; Astra thêm cho việc đụng tiền
+$Q add --task I001  --letter to_neon/I001.md    --role FIX   --prefer neon,neon2,neon3,cc
+$Q add --task I002  --letter to_neon/I002.md    --role FIX   --prefer neon,neon2,neon3,cc
+$Q add --task I003  --letter to_neon/I003.md    --role FIX   --prefer neon,neon2,neon3,cc
+$Q add --task I011  --letter to_neon/I011.md    --role FIX   --prefer neon,neon2,neon3,cc
+$Q add --task I012  --letter to_neon/I012.md    --role FIX   --prefer neon,neon2,neon3,cc
+$Q add --task I001R --letter to_sol/I001R.md    --role AUDIT --prefer sol,astra --forbid neon,neon2,neon3,carbon,carbon2,carbon3 --after I001
+$Q add --task I002R --letter to_sol/I002R.md    --role AUDIT --prefer sol,astra --forbid neon,neon2,neon3,carbon,carbon2,carbon3 --after I002
+$Q add --task I003R --letter to_sol/I003R.md    --role AUDIT --prefer sol,astra --forbid neon,neon2,neon3,carbon,carbon2,carbon3 --after I003
+$Q add --task I011R --letter to_sol/I011R.md    --role AUDIT --prefer sol,astra --forbid neon,neon2,neon3,carbon,carbon2,carbon3 --after I011
+$Q add --task I012R --letter to_sol/I012R.md    --role AUDIT --prefer sol,astra --forbid neon,neon2,neon3,carbon,carbon2,carbon3 --after I012
+$Q add --task I001X --letter to_astra/I001X.md  --role AUDIT --prefer astra,sol --forbid neon,neon2,neon3,carbon,carbon2,carbon3 --after I001
 # cc — code lõi: contract/phantom rồi registration; 2 người kiểm khác hãng
 $Q add --task I004  --letter to_cc/I004.md      --role FIX   --prefer cc --after I008
 $Q add --task I004R --letter to_carbon/I004R.md --role AUDIT --prefer carbon,carbon2 --forbid cc,sonnet,fable --after I004

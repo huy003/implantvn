@@ -19,7 +19,9 @@ ImplantVN — prototype nội bộ hỗ trợ lập kế hoạch implant một r
 - Ngày 04/12 một commit + 10 file ghi lúc 15:50 bị mất sau khi Mac mất kết nối → luôn đối chiếu hash sau mỗi lần ghi.
 - Agent không chạy lệnh git ghi (chung thư mục làm việc). Lead commit sau khi việc kiểm PASS.
 
+## Phân việc hiện tại
+cc CHỈ code lõi (I004, I006, I013) + dự phòng cuối. Neon: nghiên cứu (I008, I009) + module không lõi (I001–I003, I011, I012), Sol kiểm. Carbon: review code lõi (cùng Astra), chạy/đo (I010 chờ duyệt tải). Sol: SPEC (I005, I007) + kiểm khác hãng việc của Neon.
+
 ## Câu hỏi đang mở với Owner
-- Module không lõi (cost, mesh_qc, case_store, schema, form) giao cc như hiện tại, hay cho Neon làm để tận dụng quota Gemini (Carbon kiểm thay bằng Sol/Astra cho đúng luật khác hãng)?
 - Phòng khám: có ít nhất 1 ca hàm dưới đủ CBCT + IOS + bite cùng giai đoạn? Định dạng IOS?
 - Cấu hình máy trạm (`scripts/workstation_check.py`).

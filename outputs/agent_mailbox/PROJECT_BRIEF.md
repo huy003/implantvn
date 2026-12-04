@@ -13,8 +13,8 @@
 |---|---|
 | Đích, luật cứng, duyệt việc tốn tiền/tải file | Owner (Huy) |
 | Giao việc, chấm ở mốc, chốt bất đồng, commit `main` | Lead (Claude, phiên chat chính) |
-| Code lõi + contract test/phantom | cc (Opus) — 2 người kiểm khác hãng (Carbon + Astra) |
-| Nghiên cứu repo/API/tài liệu | Gemini Neon |
+| CHỈ code lõi + contract test/phantom | cc (Opus) — 2 người kiểm khác hãng (Carbon + Astra) |
+| Nghiên cứu repo/API/tài liệu; module không lõi có contract | Gemini Neon — Sol kiểm khác hãng |
 | Review, chạy script, đo | Gemini Carbon |
 | Đọc nguồn, SPEC, luật chấm, kiểm khác hãng | Sol |
 | Việc thật sự khó, review lõi | Fable + Astra |
