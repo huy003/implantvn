@@ -10,7 +10,7 @@ ImplantVN — prototype nội bộ hỗ trợ lập kế hoạch implant một r
 
 ## Trạng thái vận hành (04/12/2026)
 - Quy trình đội agent (mẫu GXT) đã triển khai **về mặt tài liệu**; tools chép từ GXT `~/Documents/Codex/ORVWAP_GXT_INTEGRATION/outputs/agent_mailbox/tools` (bản 04/12).
-- **CHƯA TRIỂN KHAI:** `QUEUE.jsonl` trống, dispatcher chưa chạy, chưa agent nào nhận việc. Owner dặn: chưa đụng code.
+- **CHƯA TRIỂN KHAI:** `QUEUE.jsonl` trống, dispatcher chưa chạy, chưa agent nào nhận việc. Owner làm cầu nối: đưa thư `to_neon/`, `to_carbon/` cho Gemini, Gemini ghi DONE vào `to_claude/`.
 - Thư việc sẵn: I001–I013 (+ việc kiểm R/X). Lệnh nạp hàng đợi: `QUEUE_SEED.md` (kèm checklist trước triển khai).
 - Còn chặn triển khai: Owner ra lệnh; thống nhất lịch xen kẽ với dispatcher GXT; thêm `.claude/hooks/guard.py` (chép từ GXT) — `run_team.sh` từ chối chạy nếu thiếu.
 
@@ -19,8 +19,9 @@ ImplantVN — prototype nội bộ hỗ trợ lập kế hoạch implant một r
 - Ngày 04/12 một commit + 10 file ghi lúc 15:50 bị mất sau khi Mac mất kết nối → luôn đối chiếu hash sau mỗi lần ghi.
 - Agent không chạy lệnh git ghi (chung thư mục làm việc). Lead commit sau khi việc kiểm PASS.
 
-## Phân việc hiện tại
-cc CHỈ code lõi (I004, I006, I013) + dự phòng cuối. Neon: nghiên cứu (I008, I009) + module không lõi (I001–I003, I011, I012); Carbon kiểm sơ bộ (I00xC), Sol kiểm khác hãng (I00xR). Carbon: review code lõi (cùng Astra), chạy/đo (I010 chờ duyệt tải). Sol: SPEC (I005, I007) + kiểm khác hãng việc của Neon.
+## Phân việc hiện tại (05/12)
+Chỉ Lead + Gemini. Carbon: contract/phantom (I004, I006, I019), SPEC (I005, I007, I017), kiểm sơ bộ việc Neon (I00xC, I013R, I015C), kiểm nháp DE (I014R), đo (I010). Neon: nghiên cứu (I008, I009, I016), implement (I001–I003, I011, I012, I013, I015), kiểm chéo việc Carbon (I004R, I006R, I019R), kiểm nháp DE (I014N). Lead kiểm cuối mọi việc code rồi commit.
+Decision Engine + Knowledge Base: nháp của Lead ở `ivn/decision/`, `ivn/knowledge/`, contract `tests/contracts/test_de01_*`, `test_de02_*`; kiến trúc `docs/ARCHITECTURE.md`. Chưa ai kiểm.
 
 ## Câu hỏi đang mở với Owner
 - Phòng khám: có ít nhất 1 ca hàm dưới đủ CBCT + IOS + bite cùng giai đoạn? Định dạng IOS?

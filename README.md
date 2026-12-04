@@ -4,7 +4,7 @@ Agent-first repo. Gemini: đọc `GEMINI_START.md` trước. Thứ tự chung: `
 
 ```bash
 pip install -r requirements.txt
-pytest -q                         # 23 passed, 12 xfailed (contract WP-13, WP-01b, WP-01c chờ implement)
+pytest -q                         # 54 passed, 12 xfailed (contract WP-13, WP-01b, WP-01c chờ implement; DE-01/02 = nháp Decision Engine chờ kiểm)
 python3 -I scripts/run_poe.py poe_out   # PoE hình học trên phantom SYNTHETIC
 ```
 

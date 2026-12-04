@@ -4,7 +4,7 @@
 
 **Luồng:** CBCT DICOM + IOS hai hàm + bite (+ pano) → phân đoạn xương/răng/ống thần kinh/xoang → đo xương → ghép IOS–CBCT → mão theo khớp cắn tĩnh → implant từ catalog thật → thiếu xương → mô phỏng ghép/nâng xoang 3D khi bác sĩ chỉ định → so sánh phương án + chi phí → PDF/JSON/ảnh.
 
-**Đang ở đâu (04/12/2026):** repo `implantvn/`, nhánh `main`. Đã có lõi hình học `ivn/geom` (ingest DICOM fail-closed, clearance, width, deficit, thể tích ghép), `ivn/frames`, `ivn/review`, `ivn/report_guard`; 23 test pass, 12 xfail là contract chờ implement. **Mọi kết quả đều synthetic. Chưa chạy ca thật nào.**
+**Đang ở đâu (04/12/2026):** repo `implantvn/`, nhánh `main`. Đã có lõi hình học `ivn/geom`; nháp Decision Engine `ivn/decision` + Expert Knowledge Base `ivn/knowledge` (Lead viết, chờ kiểm I014R/I014N, xem `docs/ARCHITECTURE.md`) (ingest DICOM fail-closed, clearance, width, deficit, thể tích ghép), `ivn/frames`, `ivn/review`, `ivn/report_guard`; 23 test pass, 12 xfail là contract chờ implement. **Mọi kết quả đều synthetic. Chưa chạy ca thật nào.**
 
 **Kiến trúc đã chốt:** một extension 3D Slicer (desktop, một UI). Logic trong package Python thuần `ivn/` test được ngoài Slicer. Frame chuẩn `CBCT_LPS` (mm). Đọc `docs/reference/` khi cần bối cảnh y khoa.
 
@@ -12,12 +12,9 @@
 | Phần | Chủ |
 |---|---|
 | Đích, luật cứng, duyệt việc tốn tiền/tải file | Owner (Huy) |
-| Giao việc, chấm ở mốc, chốt bất đồng, commit `main` | Lead (Claude, phiên chat chính) |
-| CHỈ code lõi + contract test/phantom | cc (Opus) — 2 người kiểm khác hãng (Carbon + Astra) |
-| Nghiên cứu repo/API/tài liệu; module không lõi có contract | Gemini Neon — Sol kiểm khác hãng |
-| Review, chạy script, đo | Gemini Carbon |
-| Đọc nguồn, SPEC, luật chấm, kiểm khác hãng | Sol |
-| Việc thật sự khó, review lõi | Fable + Astra |
+| Kiến trúc, giao việc, kiểm khác hãng mọi việc code, commit `main` | Lead (Claude, phiên chat chính) |
+| Nghiên cứu; implement module (theo contract) | Gemini Neon |
+| Contract test + phantom, SPEC, kiểm sơ bộ, chạy/đo | Gemini Carbon |
 | Kiểm chứng ca thật trên máy trạm, đo tay | Bác sĩ (người) |
 
 **Luật cứng (không agent nào được đổi):**

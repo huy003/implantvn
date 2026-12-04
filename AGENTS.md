@@ -7,9 +7,9 @@
 
 | Vai | Ai | Quyền | Không được |
 |---|---|---|---|
-| **Technical Lead** | Claude | Kiến trúc, contract test, review, merge vào `main`, sở hữu `ivn/frames.py`, `ivn/geom/`, `ivn/review.py`, `ivn/report_guard.py`, `tests/contracts/` | Tự duyệt artifact lâm sàng |
-| **Implementation** | theo định tuyến `outputs/agent_mailbox/PROTOCOL.md` §3 (cc code lõi; Neon nghiên cứu; Carbon review/chạy/đo; Sol SPEC) | Làm đúng việc được giao | Merge/commit; sửa contract của việc mình đang làm |
-| **Agent (dispatcher)** | cc, Neon, Carbon, Sol, Astra… chạy headless | Làm đúng 1 việc trong hàng đợi, chỉ sửa file trong phạm vi | Chạy lệnh git ghi; đụng file ngoài phạm vi |
+| **Technical Lead** | Claude | Kiến trúc, chia việc, tiêu chí nghiệm thu, kiểm khác hãng, merge vào `main`, sở hữu `ivn/frames.py`, `ivn/geom/`, `ivn/review.py`, `ivn/report_guard.py`, `tests/contracts/` | Tự duyệt artifact lâm sàng |
+| **Implementation** | theo định tuyến `outputs/agent_mailbox/PROTOCOL.md` §3 (chỉ Gemini: Neon nghiên cứu + implement; Carbon contract/phantom, SPEC, kiểm sơ bộ, chạy/đo) | Làm đúng việc được giao | Merge/commit; sửa contract của việc mình đang làm |
+| **Agent (dispatcher)** | Neon, Carbon (Gemini) chạy headless | Làm đúng 1 việc trong hàng đợi, chỉ sửa file trong phạm vi | Chạy lệnh git ghi; đụng file ngoài phạm vi |
 | **Product / điều phối** | Huy | Ưu tiên WP, chạy smoke test trên máy trạm, quyết định khi bất đồng | — |
 | **Clinical tester** | Bác sĩ (bạn của Huy) | Chạy ca trên máy trạm, đo tay đối chiếu, duyệt mask/kế hoạch | — |
 | **Clinical validator** | Chuyên gia implant | Kiểm định khi demo đạt yêu cầu, ký ngưỡng lâm sàng | — |

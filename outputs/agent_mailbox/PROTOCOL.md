@@ -4,7 +4,7 @@
 
 ## 1. Vai
 - **Owner (Huy):** đặt đích + luật cứng (secrets, commit, vùng cấm sửa); duyệt tải file / tốn tiền; ủy quyền Lead quyết kỹ thuật.
-- **Lead (Claude, phiên chat chính):** viết thư việc, đưa vào hàng đợi, chấm ở mốc, chốt khi agent bất đồng; báo Owner NGAY khi có bước tiếp hoặc cần quyết (kèm câu hỏi), không đợi Owner hỏi. Lưu bối cảnh vào `LEAD_HANDOFF.md` để mở chat mới không phải kéo lịch sử dài.
+- **Lead (Claude, phiên chat chính):** kiến trúc, viết thư việc, kiểm khác hãng mọi việc code, đưa vào hàng đợi, chấm ở mốc, chốt khi agent bất đồng; báo Owner NGAY khi có bước tiếp hoặc cần quyết (kèm câu hỏi), không đợi Owner hỏi. Lưu bối cảnh vào `LEAD_HANDOFF.md` để mở chat mới không phải kéo lịch sử dài.
 - **Agent:** CLI chạy nền trong repo trên Mac. Không ai tự chấm việc của mình.
 
 ## 2. Hạ tầng (`outputs/agent_mailbox/`, tools chép từ GXT bản 04/12)
@@ -15,22 +15,21 @@
 - Thư việc `to_<agent>/<VIỆC>.md`. Agent ghi `to_claude/<VIỆC>_DONE.md` ≤15 dòng (có lệnh kiểm, dòng cuối `TIẾP: <ai> làm <gì>`) hoặc `<VIỆC>_ASK.md`.
 - Agent dùng chung một thư mục làm việc → **không lệnh git ghi** (chỉ status/diff/log), phạm vi file các việc song song không chồng nhau, Lead commit sau khi việc kiểm PASS.
 
-## 3. Định tuyến
-| Agent | Làm |
+## 3. Định tuyến (Owner 05/12: bỏ Sol, Astra, cc, Fable, Sonnet — chỉ Lead + Gemini)
+| Ai | Làm |
 |---|---|
-| Gemini **Neon** (agy, xhigh) | Nghiên cứu: đọc repo/code ngoài, tài liệu, API; **module không lõi có contract** (cost, mesh_qc, case_store, schema, form…) — Carbon kiểm sơ bộ (cùng hãng, lớp lọc), rồi Sol kiểm khác hãng (bắt buộc) |
-| Gemini **Carbon** (agy, high) | Review, chạy script, đo, benchmark |
-| GPT-6.2 **Sol** | Đọc nguồn, SPEC, luật chấm, kiểm khác hãng |
-| **Opus (cc)** | CHỈ code lõi (geom/frames/reg/planner) + contract test/phantom. Dự phòng cuối khi Gemini bị chặn |
-| **Fable + Astra** | Chỉ việc thật sự khó, review code lõi |
-| **Sonnet** | Việc nhẹ / dự phòng — không code lõi |
+| **Lead (Claude, phiên chat chính)** | Kiến trúc, chia việc, interface + tiêu chí nghiệm thu, **kiểm khác hãng bắt buộc mọi việc code** (thay Sol/Astra), quản lý git, commit `main`. Chỉ tự viết code khi Gemini không giải được (ghi DECISIONS) |
+| Gemini **Neon** (agy, xhigh) | Nghiên cứu repo/tài liệu/API; implement module (không lõi + lõi theo contract đã duyệt); kiểm chéo việc của Carbon |
+| Gemini **Carbon** (agy, high) | Contract test + phantom (code lõi), SPEC, kiểm sơ bộ việc của Neon, chạy script, đo, benchmark |
 
-- Mục tiêu quota (Owner 04/12 17:11): tận dụng triệt để Gemini, tiết kiệm Claude — cc không nhận module không lõi, không làm người kiểm khi đã có Carbon/Astra/Sol.
-- Codex chạy bằng `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` (bản npm không có 6.2).
+- Người viết contract ≠ người implement: Carbon viết contract/phantom → Neon implement → Carbon kiểm sơ bộ → Lead kiểm (khác hãng). Việc của Carbon → Neon kiểm chéo → Lead kiểm.
+- Việc do Lead viết (vd nháp Decision Engine) → Carbon + Neon kiểm (khác hãng với Lead); Lead không tự kiểm việc mình.
+- Bước kiểm của Lead KHÔNG nạp vào hàng đợi: Lead làm khi có thư DONE của bước kiểm Gemini cuối cùng.
+- `tools/agents.json` còn mục cc/sol/astra/fable/sonnet nhưng không danh sách `--prefer` nào gọi tới. Khi tài khoản Gemini bị chặn: việc chờ, Lead báo Owner (không tự chuyển sang Claude).
 - Gemini CLI đã bị cắt cho tài khoản cá nhân → `script -q /dev/null agy -p … --model …`.
 
 ## 4. Luật chất lượng
-1. Người làm ≠ người kiểm, **KHÁC HÃNG**. Code lõi qua **2 người kiểm khác hãng** (ở GXT: Carbon sót, Astra bắt được).
+1. Người làm ≠ người kiểm. Mọi việc code qua **Lead kiểm (khác hãng)**; code lõi qua thêm một agent Gemini kiểm trước (ở GXT một người kiểm sót ngưỡng không nguồn, người thứ hai mới bắt được).
 2. Không bịa số: ngưỡng không nguồn chỉ là số đo (`THAM_SO_MO`), không thành điều kiện chặn; trích dẫn có `file:dòng` / URL.
 3. Khoá sha256 code + luật chấm + dự đoán TRƯỚC khi chạy; nhìn rồi sửa = trial mới (ghi `trials.jsonl`, in cả số cũ và mới).
 4. Dữ liệu sạch dùng một lần (ca thật dùng để báo cáo, không để chỉnh rồi báo lại trên chính nó); dừng trước bước chạy nếu code còn lỗi. Thiếu dữ liệu → `KHÔNG ĐỦ`, không nới luật. Synthetic ≠ lâm sàng.
@@ -47,4 +46,4 @@ Thư họp (đích, số liệu hiện tại, nút thắt, 6 câu hỏi: đườ
 
 ## 7. Đừng
 - Chạy 2 dispatcher; chạy song song với dispatcher GXT (chung tài khoản → giành quota, Gemini dễ bị chặn).
-- Giao việc thiếu dòng phạm vi; kết luận khi chưa kiểm; giao Fable chạy máy; giao Sonnet code lõi.
+- Giao việc thiếu dòng phạm vi; kết luận khi chưa kiểm; Lead tự implement thay Gemini khi chưa ghi lý do vào DECISIONS.
