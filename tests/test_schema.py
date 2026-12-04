@@ -356,6 +356,10 @@ def test_schema_file_is_valid_draft_2020_12():
                 pat = node["pattern"]
                 assert "(?i)" not in pat, "Không dùng (?i) để tương thích ECMA-262 JSON Schema"
                 re.compile(pat)
+            if "patternProperties" in node:
+                for pat_key in node["patternProperties"]:
+                    assert "(?i)" not in pat_key, "Không dùng (?i) trong patternProperties"
+                    re.compile(pat_key)
             for v in node.values():
                 walk_schema(v)
         elif isinstance(node, list):
@@ -936,3 +940,293 @@ def test_optional_jsonschema_validator_hook(monkeypatch: pytest.MonkeyPatch):
         validate_case(make_valid_approved_case())
     assert "$.measurements[0].value_mm: err-int" in exc_info.value.errors
     assert "$.measurements.meta: err-str" in exc_info.value.errors
+
+
+# ---------------------------------------------------------------------------
+# 10. Regression tests cho các phát hiện I011C (6 mục)
+# ---------------------------------------------------------------------------
+def test_regression_1_measurement_cannot_have_both_value_mm_and_value_deg_or_bad_unit():
+    # Cả value_mm và value_deg cùng tồn tại (kể cả một là None) -> cấm
+    for val_mm, val_deg, unit in (
+        (4.5, 5.0, "mm"),
+        (4.5, None, "cm3"),
+        (4.5, None, "mm"),
+        (None, 5.0, "deg"),
+        (None, None, "mm"),
+    ):
+        c = make_unstarted_case()
+        c["review_status"] = "draft_ai"
+        c["measurements"] = [
+            {
+                "type": "clearance_mandibular_canal",
+                "review_status": "draft_ai",
+                "unit": unit,
+                "value_mm": val_mm,
+                "value_deg": val_deg,
+            }
+        ]
+        with pytest.raises(SchemaValidationError):
+            validate_case(c)
+
+    # Đơn vị lệch với trường value đơn lẻ -> cấm
+    c_mm = make_valid_approved_case()
+    c_mm["measurements"][0]["unit"] = "deg"
+    with pytest.raises(SchemaValidationError):
+        validate_case(c_mm)
+
+    c_deg = make_unstarted_case()
+    c_deg["review_status"] = "draft_ai"
+    c_deg["measurements"] = [
+        {"type": "implant_axis_deviation", "review_status": "draft_ai", "unit": "mm", "value_deg": 3.0}
+    ]
+    with pytest.raises(SchemaValidationError):
+        validate_case(c_deg)
+
+
+@pytest.mark.parametrize(
+    "bad_metric_pair",
+    [
+        ("density_unit", "HU"),
+        ("length_unit", "cm"),
+        ("lengthUnit", "in"),
+        ("volumeUnits", "ml"),
+        ("cost_currency", "USD"),
+        ("bone_note", "850 HU"),
+        ("bone_label", "D2"),
+        ("density_text", "Hounsfield 700"),
+    ],
+)
+def test_regression_1_metrics_map_rejects_bad_unit_keys_and_hu_d1_d4_values(bad_metric_pair: tuple[str, str]):
+    k, v = bad_metric_pair
+    case = make_valid_approved_case()
+    case["options"][0]["metrics"][k] = v
+    with pytest.raises(SchemaValidationError):
+        validate_case(case)
+
+    # Đơn vị chuẩn trong *_unit vẫn được chấp nhận
+    ok_case = make_valid_approved_case()
+    ok_case["options"][0]["metrics"]["length_unit"] = "mm"
+    validate_case(ok_case)
+
+
+def test_regression_2_width_profile_zero_and_inherited_unmeasured_and_null_deficit():
+    # width_mm=0.0 khi axis_in_bone=True -> cấm (exclusiveMinimum: 0)
+    c1 = make_valid_approved_case()
+    c1["width_before"][0]["width_mm"] = 0.0
+    with pytest.raises(SchemaValidationError):
+        validate_case(c1)
+
+    # width_mm=None nhưng deficit_mm=0.0 khi axis_in_bone=True -> cấm; None -> pass trên draft
+    c2 = make_unstarted_case()
+    c2["review_status"] = "draft_ai"
+    c2["width_before"] = [{"depth_mm": 0.0, "axis_in_bone": True, "width_mm": None, "deficit_mm": 0.0}]
+    with pytest.raises(SchemaValidationError) as exc_d:
+        validate_case(c2)
+    assert any("giá trị đo = 0 ở trường chưa đo (phải là null)" in e for e in exc_d.value.errors)
+    c2["width_before"][0]["deficit_mm"] = None
+    validate_case(c2)
+
+    # Ca not_started, dòng width_before bỏ trống review_status mà có số đo -> kế thừa chưa đo -> cấm
+    c3 = make_unstarted_case()
+    c3["width_before"] = [{"depth_mm": 0.0, "axis_in_bone": True, "width_mm": 4.1, "deficit_mm": 2.9}]
+    with pytest.raises(SchemaValidationError):
+        validate_case(c3)
+    c3["width_before"] = [{"depth_mm": 0.0, "axis_in_bone": True, "width_mm": None, "deficit_mm": None}]
+    validate_case(c3)
+
+
+@pytest.mark.parametrize("status", ["draft_ai", "under_review", "edited_by_clinician"])
+def test_regression_3_null_value_mm_forbids_derived_numeric_fields_even_in_draft(status: str):
+    for bad_field, bad_val in (
+        ("value_after_budget_mm", 0.0),
+        ("discretization_mm", 0.0),
+        ("collision", False),
+    ):
+        case = make_unstarted_case()
+        case["review_status"] = status
+        case["measurements"] = [
+            {
+                "type": "clearance_mandibular_canal",
+                "review_status": status,
+                "value_mm": None,
+                bad_field: bad_val,
+            }
+        ]
+        with pytest.raises(SchemaValidationError):
+            validate_case(case)
+
+    # Khi mọi trường suy dẫn đều None -> pass
+    ok = make_unstarted_case()
+    ok["review_status"] = status
+    ok["measurements"] = [
+        {
+            "type": "clearance_mandibular_canal",
+            "review_status": status,
+            "value_mm": None,
+            "value_after_budget_mm": None,
+            "discretization_mm": None,
+            "collision": None,
+        }
+    ]
+    validate_case(ok)
+
+
+def test_regression_4_cost_and_top_level_approved_consistency():
+    # cost approved nhưng total_vnd=None -> cấm
+    c1 = make_valid_approved_case()
+    c1["cost"]["total_vnd"] = None
+    c1["cost"]["components"] = []
+    with pytest.raises(SchemaValidationError):
+        validate_case(c1)
+
+    # cost approved nhưng approved=False hoặc thiếu approved -> cấm
+    c2 = make_valid_approved_case()
+    c2["cost"]["approved"] = False
+    with pytest.raises(SchemaValidationError):
+        validate_case(c2)
+    del c2["cost"]["approved"]
+    with pytest.raises(SchemaValidationError):
+        validate_case(c2)
+
+    # cost not_started nhưng approved=True -> cấm
+    c3 = make_unstarted_case()
+    c3["cost"]["approved"] = True
+    with pytest.raises(SchemaValidationError):
+        validate_case(c3)
+
+    # cost draft_ai với total_vnd=None nhưng approved=True -> cấm
+    c4 = make_unstarted_case()
+    c4["review_status"] = "draft_ai"
+    c4["cost"] = {"review_status": "draft_ai", "currency": "VND", "total_vnd": None, "approved": True}
+    with pytest.raises(SchemaValidationError):
+        validate_case(c4)
+
+    # Ca approved nhưng một mục con ở trạng thái rejected hoặc not_started -> cấm
+    for bad_status in ("rejected", "not_started"):
+        for section, key in (
+            ("cost", "review_status"),
+            ("decision", "review_status"),
+            ("bone_quality", "review_status"),
+            ("anatomy", "segmentation_review_status"),
+            ("augmentation", "review_status"),
+        ):
+            cx = make_valid_approved_case()
+            cx[section][key] = bad_status
+            with pytest.raises(SchemaValidationError):
+                validate_case(cx)
+
+    c_art = make_valid_approved_case()
+    c_art["artifacts"][2]["state"] = "rejected"
+    with pytest.raises(SchemaValidationError):
+        validate_case(c_art)
+
+
+@pytest.mark.parametrize(
+    "ai_actor",
+    [
+        "gemini-4",
+        "gemini4",
+        "gemini_pro",
+        "geminiPro",
+        "claude-3.5",
+        "claude_opus",
+        "gpt-4o",
+        "gpt5",
+        "system-auto",
+        "system_01",
+        "llm-v2",
+        "bot-1",
+        "botHelper",
+        "subagent-1",
+        "agent_neon",
+        "ai-v1",
+        "ai_engine",
+        "ai 2",
+        "auto-approve",
+        "auto_plan",
+        "dr_ai",
+        "review_bot",
+    ],
+)
+def test_regression_5_extended_ai_identities_blocked(ai_actor: str):
+    case = make_valid_approved_case()
+    case["clinician_approval"]["approved_by"] = ai_actor
+    with pytest.raises(SchemaValidationError):
+        validate_case(case)
+
+
+@pytest.mark.parametrize(
+    "human_name",
+    [
+        "Mai",
+        "Hai",
+        "Thai",
+        "dr_mai",
+        "bs_hai",
+        "dr_thai",
+        "Nguyen Thi Mai",
+        "BS. Le Hoang Hai",
+        "Dr. Pham Thai",
+        "dr_abbot",
+        "dr_claire",
+        "dr_aiden",
+    ],
+)
+def test_regression_5_human_names_not_false_positived_as_ai(human_name: str):
+    case = make_valid_approved_case()
+    case["clinician_approval"]["approved_by"] = human_name
+    case["bone_quality"]["evaluated_by"] = human_name
+    case["decision"]["config_approved_by"] = human_name
+    case["decision"]["selected_by"] = human_name
+    validate_case(case)
+
+
+@pytest.mark.parametrize(
+    "bad_camel_key",
+    ["huValue", "meanHu", "densityHu", "HUValue", "boneTypeD2", "d2Class", "D1Bone", "mischClass", "lekholmZarb", "hounsfieldMean"],
+)
+def test_regression_5_camelcase_bone_density_keys_and_decision_hu_blocked(bad_camel_key: str):
+    c1 = make_valid_approved_case()
+    c1["bone_quality"][bad_camel_key] = 750
+    with pytest.raises(SchemaValidationError):
+        validate_case(c1)
+
+    c2 = make_valid_approved_case()
+    c2["options"][0]["metrics"][bad_camel_key] = 750
+    with pytest.raises(SchemaValidationError):
+        validate_case(c2)
+
+    # Key 'hu' trong decision.rejected / dominated_by KHÔNG được miễn trừ
+    c3 = make_valid_approved_case()
+    c3["decision"]["rejected"] = {"hu": ["invalid"]}
+    with pytest.raises(SchemaValidationError):
+        validate_case(c3)
+
+
+def test_regression_6_standalone_json_schema_parity_for_qc_and_implant():
+    import ivn.schema_validate as sv
+
+    schema = load_schema()
+
+    # 1) qc bỏ trống registration_ok nhưng vẫn gán registration_tre_mm=0.0 -> fail cả schema thuần lẫn validate_case
+    c_qc = make_unstarted_case()
+    c_qc["qc"] = {"registration_tre_mm": 0.0}
+    schema_errs: list[str] = []
+    sv._validate_against_schema(c_qc, schema, schema, "$", schema_errs)
+    assert schema_errs, "JSON Schema thuần phải chặn qc bỏ trống registration_ok với registration_tre_mm=0.0"
+    with pytest.raises(SchemaValidationError):
+        validate_case(c_qc)
+
+    # 2) implant_section graft_type='none' nhưng graft_volume_mm3=0.0 -> fail cả schema thuần lẫn validate_case
+    c_imp = make_valid_approved_case()
+    c_imp["implant"]["graft_type"] = "none"
+    c_imp["implant"]["graft_volume_mm3"] = 0.0
+    schema_errs_imp: list[str] = []
+    sv._validate_against_schema(c_imp, schema, schema, "$", schema_errs_imp)
+    assert schema_errs_imp, "JSON Schema thuần phải chặn implant_section graft_type='none' với graft_volume_mm3=0.0"
+    with pytest.raises(SchemaValidationError) as exc_imp:
+        validate_case(c_imp)
+    assert any("giá trị đo = 0 ở trường chưa đo (phải là null)" in e for e in exc_imp.value.errors)
+
+    c_imp["implant"]["graft_volume_mm3"] = None
+    validate_case(c_imp)

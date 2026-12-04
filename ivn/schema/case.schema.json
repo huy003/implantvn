@@ -170,39 +170,191 @@
       ]
     }
   },
-  "if": {
-    "properties": {
-      "review_status": {
-        "const": "approved"
-      }
-    },
-    "required": [
-      "review_status"
-    ]
-  },
-  "then": {
-    "properties": {
-      "clinician_approval": {
+  "allOf": [
+    {
+      "if": {
         "properties": {
-          "status": {
+          "review_status": {
             "const": "approved"
-          },
-          "approved_by": {
-            "type": "string",
-            "minLength": 1
-          },
-          "approved_at": {
-            "$ref": "#/$defs/iso_datetime"
           }
         },
         "required": [
-          "status",
-          "approved_by",
-          "approved_at"
+          "review_status"
         ]
+      },
+      "then": {
+        "properties": {
+          "clinician_approval": {
+            "properties": {
+              "status": {
+                "const": "approved"
+              },
+              "approved_by": {
+                "type": "string",
+                "minLength": 1
+              },
+              "approved_at": {
+                "$ref": "#/$defs/iso_datetime"
+              }
+            },
+            "required": [
+              "status",
+              "approved_by",
+              "approved_at"
+            ]
+          },
+          "measurements": {
+            "items": {
+              "properties": {
+                "review_status": {
+                  "const": "approved"
+                }
+              }
+            }
+          },
+          "implant": {
+            "if": {
+              "type": "object"
+            },
+            "then": {
+              "properties": {
+                "review_status": {
+                  "const": "approved"
+                }
+              },
+              "required": [
+                "review_status"
+              ]
+            }
+          },
+          "augmentation": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              }
+            }
+          },
+          "bone_quality": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              }
+            }
+          },
+          "decision": {
+            "if": {
+              "type": "object"
+            },
+            "then": {
+              "properties": {
+                "review_status": {
+                  "const": "approved"
+                }
+              },
+              "required": [
+                "review_status"
+              ]
+            }
+          },
+          "cost": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              }
+            }
+          },
+          "anatomy": {
+            "properties": {
+              "segmentation_review_status": {
+                "const": "approved"
+              }
+            }
+          },
+          "segmentation": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              }
+            }
+          },
+          "prosthetic_plan": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              }
+            }
+          },
+          "artifacts": {
+            "items": {
+              "properties": {
+                "state": {
+                  "const": "approved"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "review_status": {
+            "$ref": "#/$defs/unmeasured_review_status"
+          }
+        },
+        "required": [
+          "review_status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "width_before": {
+            "items": {
+              "if": {
+                "not": {
+                  "required": [
+                    "review_status"
+                  ]
+                }
+              },
+              "then": {
+                "properties": {
+                  "width_mm": {
+                    "type": "null"
+                  },
+                  "deficit_mm": {
+                    "type": "null"
+                  }
+                }
+              }
+            }
+          },
+          "width_after_target": {
+            "items": {
+              "if": {
+                "not": {
+                  "required": [
+                    "review_status"
+                  ]
+                }
+              },
+              "then": {
+                "properties": {
+                  "width_mm": {
+                    "type": "null"
+                  },
+                  "deficit_mm": {
+                    "type": "null"
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
-  },
+  ],
   "$defs": {
     "iso_datetime": {
       "type": "string",
@@ -420,14 +572,16 @@
         }
       },
       "if": {
-        "properties": {
-          "registration_ok": {
-            "type": "null"
-          }
-        },
-        "required": [
-          "registration_ok"
-        ]
+        "not": {
+          "properties": {
+            "registration_ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "registration_ok"
+          ]
+        }
       },
       "then": {
         "properties": {
@@ -596,8 +750,6 @@
         "unit": {
           "enum": [
             "mm",
-            "mm3",
-            "cm3",
             "deg"
           ]
         },
@@ -683,7 +835,7 @@
       },
       "allOf": [
         {
-          "anyOf": [
+          "oneOf": [
             {
               "required": [
                 "value_mm"
@@ -695,6 +847,68 @@
               ]
             }
           ]
+        },
+        {
+          "if": {
+            "required": [
+              "value_mm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "mm"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "value_deg"
+            ]
+          },
+          "then": {
+            "properties": {
+              "unit": {
+                "const": "deg"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "value_mm": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "value_mm"
+            ]
+          },
+          "then": {
+            "properties": {
+              "value_after_budget_mm": {
+                "type": "null"
+              },
+              "discretization_mm": {
+                "type": "null"
+              },
+              "collision": {
+                "type": "null"
+              },
+              "interior_overlap": {
+                "type": "null"
+              },
+              "contact_within_discretization": {
+                "type": "null"
+              },
+              "closest_implant_point_lps": {
+                "type": "null"
+              }
+            }
+          }
         },
         {
           "if": {
@@ -795,7 +1009,7 @@
             "number",
             "null"
           ],
-          "minimum": 0
+          "exclusiveMinimum": 0
         },
         "required_mm": {
           "type": [
@@ -832,6 +1046,25 @@
               "width_mm": {
                 "type": "null"
               },
+              "deficit_mm": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "width_mm": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "width_mm"
+            ]
+          },
+          "then": {
+            "properties": {
               "deficit_mm": {
                 "type": "null"
               }
@@ -1059,6 +1292,25 @@
         {
           "if": {
             "properties": {
+              "graft_type": {
+                "const": "none"
+              }
+            },
+            "required": [
+              "graft_type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "graft_volume_mm3": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "review_status": {
                 "const": "approved"
               }
@@ -1237,6 +1489,30 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              },
+              "clinician_indicated": {
+                "const": true
+              }
+            },
+            "required": [
+              "review_status",
+              "clinician_indicated"
+            ]
+          },
+          "then": {
+            "properties": {
+              "planned_volume_mm3": {
+                "type": "number",
+                "minimum": 0
+              }
+            }
+          }
         }
       ]
     },
@@ -1345,7 +1621,19 @@
       "propertyNames": {
         "minLength": 1,
         "not": {
-          "pattern": "^(?:[Hh][Uu]|[Hh][Oo][Uu][Nn][Ss][Ff][Ii][Ee][Ll][Dd].*|.*_[Hh][Uu]|[Hh][Uu]_.*|[Dd][1-4]|.*_[Dd][1-4]|[Dd][1-4]_.*|[Mm][Ii][Ss][Cc][Hh].*|[Ll][Ee][Kk][Hh][Oo][Ll][Mm].*|[Pp][Aa][Tt][Ii][Ee][Nn][Tt]_?[Nn][Aa][Mm][Ee]|[Hh][Oo]_?[Tt][Ee][Nn]|[Dd][Oo][Bb]|[Nn][Gg][Aa][Yy]_?[Ss][Ii][Nn][Hh]|[Pp][Hh][Oo][Nn][Ee]|[Ss][Dd][Tt]|[Dd][Ii][Ee][Nn]_?[Tt][Hh][Oo][Aa][Ii]|[Aa][Dd][Dd][Rr][Ee][Ss][Ss]|[Dd][Ii][Aa]_?[Cc][Hh][Ii]|[Cc][Cc][Cc][Dd]|[Cc][Mm][Nn][Dd]|[Ee][Mm][Aa][Ii][Ll]|[Nn][Aa][Tt][Ii][Oo][Nn][Aa][Ll]_?[Ii][Dd]|[Pp][Aa][Tt][Ii][Ee][Nn][Tt]_?[Ii][Dd]|[Mm][Aa]_?[Bb][Ee][Nn][Hh]_?[Nn][Hh][Aa][Nn])$"
+          "pattern": "(?:^|_)[Hh][Uu](?:$|_)|^[Hh][Uu][A-Z]|[a-z0-9][Hh][Uu](?:$|_|[A-Z])|(?:^|_)[Dd][1-4](?:$|_)|^[Dd][1-4][A-Z]|[a-z][Dd][1-4](?:$|_|[A-Z])|[Hh][Oo][Uu][Nn][Ss][Ff][Ii][Ee][Ll][Dd]|[Mm][Ii][Ss][Cc][Hh]|[Ll][Ee][Kk][Hh][Oo][Ll][Mm]|^(?:[Pp][Aa][Tt][Ii][Ee][Nn][Tt]_?[Nn][Aa][Mm][Ee]|[Hh][Oo]_?[Tt][Ee][Nn]|[Dd][Oo][Bb]|[Nn][Gg][Aa][Yy]_?[Ss][Ii][Nn][Hh]|[Pp][Hh][Oo][Nn][Ee]|[Ss][Dd][Tt]|[Dd][Ii][Ee][Nn]_?[Tt][Hh][Oo][Aa][Ii]|[Aa][Dd][Dd][Rr][Ee][Ss][Ss]|[Dd][Ii][Aa]_?[Cc][Hh][Ii]|[Cc][Cc][Cc][Dd]|[Cc][Mm][Nn][Dd]|[Ee][Mm][Aa][Ii][Ll]|[Nn][Aa][Tt][Ii][Oo][Nn][Aa][Ll]_?[Ii][Dd]|[Pp][Aa][Tt][Ii][Ee][Nn][Tt]_?[Ii][Dd]|[Mm][Aa]_?[Bb][Ee][Nn][Hh]_?[Nn][Hh][Aa][Nn])$"
+        }
+      },
+      "patternProperties": {
+        "^(?:.*_[Uu]nits?|.*Units?|[Uu]nits?|.*_[Cc]urrency|.*Currency|[Cc]urrency)$": {
+          "enum": [
+            "mm",
+            "mm3",
+            "cm3",
+            "deg",
+            "VND",
+            null
+          ]
         }
       },
       "additionalProperties": {
@@ -1354,7 +1642,11 @@
           "boolean",
           "string",
           "null"
-        ]
+        ],
+        "not": {
+          "type": "string",
+          "pattern": "(?:^|[^A-Za-z0-9_])[Dd][1-4](?:$|[^A-Za-z0-9_])|(?:^|[^A-Za-z_])[Hh][Uu](?:$|[^A-Za-z0-9_])|[Hh][Oo][Uu][Nn][Ss][Ff][Ii][Ee][Ll][Dd]"
+        }
       }
     },
     "candidate_spec": {
@@ -1747,32 +2039,116 @@
           }
         }
       },
-      "if": {
-        "properties": {
-          "review_status": {
-            "$ref": "#/$defs/unmeasured_review_status"
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "$ref": "#/$defs/unmeasured_review_status"
+              }
+            },
+            "required": [
+              "review_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "total_vnd": {
+                "type": "null"
+              },
+              "approved": {
+                "enum": [
+                  false,
+                  null
+                ]
+              },
+              "has_uncertain_components": {
+                "type": "null"
+              },
+              "within_budget": {
+                "type": "null"
+              },
+              "components": {
+                "maxItems": 0
+              }
+            }
           }
         },
-        "required": [
-          "review_status"
-        ]
-      },
-      "then": {
-        "properties": {
-          "total_vnd": {
-            "type": "null"
+        {
+          "if": {
+            "properties": {
+              "total_vnd": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "total_vnd"
+            ]
           },
-          "has_uncertain_components": {
-            "type": "null"
+          "then": {
+            "properties": {
+              "approved": {
+                "enum": [
+                  false,
+                  null
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "enum": [
+                  "rejected",
+                  "superseded"
+                ]
+              }
+            },
+            "required": [
+              "review_status"
+            ]
           },
-          "within_budget": {
-            "type": "null"
+          "then": {
+            "properties": {
+              "approved": {
+                "enum": [
+                  false,
+                  null
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              }
+            },
+            "required": [
+              "review_status"
+            ]
           },
-          "components": {
-            "maxItems": 0
+          "then": {
+            "required": [
+              "total_vnd",
+              "approved"
+            ],
+            "properties": {
+              "total_vnd": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "approved": {
+                "const": true
+              }
+            }
           }
         }
-      }
+      ]
     },
     "clinician_approval_spec": {
       "type": "object",

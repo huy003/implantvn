@@ -40,7 +40,7 @@ COORDINATE_FRAME: str = "CBCT_LPS"
 
 ALLOWED_UNITS: frozenset[str] = frozenset({"mm", "mm3", "cm3", "deg", "VND"})
 ALLOWED_VOLUME_UNITS: frozenset[str] = frozenset({"mm3", "cm3"})
-ALLOWED_MEASUREMENT_UNITS: frozenset[str] = frozenset({"mm", "mm3", "cm3", "deg"})
+ALLOWED_MEASUREMENT_UNITS: frozenset[str] = frozenset({"mm", "deg"})
 
 UNMEASURED_STATUSES: frozenset[str] = frozenset({
     "not_started",
@@ -118,7 +118,7 @@ _FORBIDDEN_PHI_KEYS_NORMALIZED: frozenset[str] = frozenset({
 })
 
 # Khóa định lượng mật độ xương / HU / D1-D4 bị cấm theo F06 (CBCT gray value ≠ HU chuẩn).
-_FORBIDDEN_BONE_DENSITY_KEYS_NORMALIZED: frozenset[str] = frozenset({
+_FORBIDDEN_HU_KEYS_NORMALIZED: frozenset[str] = frozenset({
     "hu",
     "hounsfield",
     "hounsfieldunit",
@@ -135,12 +135,6 @@ _FORBIDDEN_BONE_DENSITY_KEYS_NORMALIZED: frozenset[str] = frozenset({
     "grayvaluehu",
     "quantitativehu",
     "quantitativedensity",
-    "d1",
-    "d2",
-    "d3",
-    "d4",
-    "d1d4",
-    "boneclassd1d4",
     "mischclass",
     "mischdensity",
     "lekholmzarb",
@@ -148,9 +142,29 @@ _FORBIDDEN_BONE_DENSITY_KEYS_NORMALIZED: frozenset[str] = frozenset({
     "bonedensityclass",
     "bonedensitygrade",
 })
-_FORBIDDEN_BONE_KEY_RE = re.compile(
-    r"(?:^|_)(?:hu|hounsfield|d[1-4]|misch|lekholm)(?:$|_)", re.IGNORECASE
+_FORBIDDEN_D_CLASS_KEYS_NORMALIZED: frozenset[str] = frozenset({
+    "d1",
+    "d2",
+    "d3",
+    "d4",
+    "d1d4",
+    "boneclassd1d4",
+})
+_FORBIDDEN_HU_TOKENS: frozenset[str] = frozenset({
+    "hu",
+    "hounsfield",
+    "hounsfieldunit",
+    "hounsfieldunits",
+    "misch",
+    "lekholm",
+    "lekholmzarb",
+})
+_FORBIDDEN_D_CLASS_TOKENS: frozenset[str] = frozenset({"d1", "d2", "d3", "d4", "d1d4"})
+_IDENTIFIER_SPLIT_RE = re.compile(
+    r"[\s_\-]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
 )
+_UNIT_KEY_RE = re.compile(r"(?:^|_)(?:units?|currency)$|(?:Units?|Currency)$")
+_CANDIDATE_D_ID_RE = re.compile(r"^[dD][1-4]\Z")
 _FORBIDDEN_BONE_VALUE_RE = re.compile(
     r"(?:\bD[1-4]\b|\bHounsfield\b|(?:\b|\d)HU\b)", re.IGNORECASE
 )
@@ -159,20 +173,38 @@ _CANDIDATE_ID_MAP_PATHS: frozenset[str] = frozenset({
     "$.decision.dominated_by",
 })
 
-_AI_IDENTITIES: frozenset[str] = frozenset({
+_AI_EXACT_TOKENS: frozenset[str] = frozenset({
     "ai",
     "agent",
+    "subagent",
     "claude",
     "gemini",
-    "system",
-    "llm",
-    "bot",
     "gpt",
+    "chatgpt",
     "openai",
     "anthropic",
     "antigravity",
+    "system",
+    "llm",
+    "bot",
+    "auto",
+    "automated",
 })
-_AI_PREFIXES: tuple[str, ...] = ("agent", "ai-", "ai_", "llm-", "llm_", "bot-", "bot_")
+_AI_LONG_PREFIXES: tuple[str, ...] = (
+    "gemini",
+    "claude",
+    "gpt",
+    "chatgpt",
+    "openai",
+    "anthropic",
+    "antigravity",
+    "system",
+    "llm",
+    "subagent",
+    "agent",
+)
+_AI_SHORT_PREFIX_RE = re.compile(r"^(?:ai|auto|bot)(?:[\s_\-./:\d]|$)", re.IGNORECASE)
+_AI_SHORT_CAMEL_RE = re.compile(r"^(?:ai|auto|bot)[A-Z]")
 
 
 class SchemaValidationError(Exception):
@@ -213,9 +245,40 @@ def _is_zero_number(value: Any) -> bool:
     return _is_finite_number(value) and float(value) == 0.0
 
 
+def _split_identifier_tokens(key: str) -> list[str]:
+    return [tok.lower() for tok in _IDENTIFIER_SPLIT_RE.split(key.strip()) if tok]
+
+
+def _is_forbidden_bone_key(raw_key: str, parent_path: str) -> bool:
+    norm = _normalize_key(raw_key)
+    tokens = _split_identifier_tokens(raw_key)
+    # HU / Hounsfield / Misch / Lekholm bị cấm ở MỌI nơi (không miễn trừ kể cả trong decision maps).
+    if norm in _FORBIDDEN_HU_KEYS_NORMALIZED or any(t in _FORBIDDEN_HU_TOKENS for t in tokens):
+        return True
+    # Chỉ miễn trừ mã ứng viên ngắn dạng 'd1'..'d4' trong decision.rejected / dominated_by.
+    if parent_path in _CANDIDATE_ID_MAP_PATHS and _CANDIDATE_D_ID_RE.fullmatch(raw_key):
+        return False
+    return norm in _FORBIDDEN_D_CLASS_KEYS_NORMALIZED or any(t in _FORBIDDEN_D_CLASS_TOKENS for t in tokens)
+
+
 def _is_ai_identity(who: str | None) -> bool:
-    w = (who or "").strip().lower()
-    return (not w) or (w in _AI_IDENTITIES) or w.startswith(_AI_PREFIXES)
+    raw = (who or "").strip()
+    if not raw:
+        return True
+    w = raw.lower()
+    if w in _AI_EXACT_TOKENS or w.startswith(_AI_LONG_PREFIXES):
+        return True
+    if _AI_SHORT_PREFIX_RE.match(w) or _AI_SHORT_CAMEL_RE.match(raw):
+        return True
+    for raw_tok in re.split(r"[\s_\-./:]+", raw):
+        if not raw_tok:
+            continue
+        low_tok = raw_tok.lower()
+        if low_tok in _AI_EXACT_TOKENS or low_tok.startswith(_AI_LONG_PREFIXES):
+            return True
+        if _AI_SHORT_PREFIX_RE.match(low_tok) or _AI_SHORT_CAMEL_RE.match(raw_tok):
+            return True
+    return False
 
 
 def _is_valid_iso_datetime(value: Any) -> bool:
@@ -364,6 +427,7 @@ def _validate_against_schema(
                 errors.append(f"{path}.{req_key}: thiếu trường bắt buộc {req_key!r}")
 
         props = schema.get("properties", {})
+        pat_props = schema.get("patternProperties", {})
         addl = schema.get("additionalProperties", True)
         prop_names_schema = schema.get("propertyNames")
 
@@ -371,12 +435,19 @@ def _validate_against_schema(
             child_path = f"{path}.{k}"
             if prop_names_schema is not None:
                 _validate_against_schema(k, prop_names_schema, root_schema, f"{child_path}(key)", errors)
+            matched_schema = False
             if k in props:
                 _validate_against_schema(v, props[k], root_schema, child_path, errors)
-            elif addl is False:
-                errors.append(f"{child_path}: khóa không được phép trong schema ({k!r})")
-            elif isinstance(addl, dict):
-                _validate_against_schema(v, addl, root_schema, child_path, errors)
+                matched_schema = True
+            for pat, pat_schema in pat_props.items():
+                if re.search(pat, k) is not None:
+                    _validate_against_schema(v, pat_schema, root_schema, child_path, errors)
+                    matched_schema = True
+            if not matched_schema:
+                if addl is False:
+                    errors.append(f"{child_path}: khóa không được phép trong schema ({k!r})")
+                elif isinstance(addl, dict):
+                    _validate_against_schema(v, addl, root_schema, child_path, errors)
 
     if "allOf" in schema:
         for sub in schema["allOf"]:
@@ -440,20 +511,12 @@ def _walk_global_guards(obj: Any, path: str, errors: list[str]) -> None:
             if norm in _FORBIDDEN_PHI_KEYS_NORMALIZED:
                 errors.append(f"{child_path}: khóa định danh bệnh nhân (PHI) bị cấm: {raw_key!r}")
 
-            if path not in _CANDIDATE_ID_MAP_PATHS and (
-                norm in _FORBIDDEN_BONE_DENSITY_KEYS_NORMALIZED or _FORBIDDEN_BONE_KEY_RE.search(raw_key)
-            ):
+            if _is_forbidden_bone_key(raw_key, path):
                 errors.append(
                     f"{child_path}: khóa định lượng HU/D1–D4 bị cấm (CBCT gray value ≠ HU chuẩn): {raw_key!r}"
                 )
 
-            if raw_key in {"unit", "currency"} and isinstance(val, str):
-                if val not in ALLOWED_UNITS:
-                    errors.append(
-                        f"{child_path}: đơn vị không được hỗ trợ {val!r} "
-                        f"(chỉ chấp nhận {sorted(ALLOWED_UNITS)})"
-                    )
-            elif raw_key == "units":
+            if _UNIT_KEY_RE.search(raw_key):
                 if isinstance(val, str):
                     if val not in ALLOWED_UNITS:
                         errors.append(
@@ -467,6 +530,11 @@ def _walk_global_guards(obj: Any, path: str, errors: list[str]) -> None:
                                 f"{child_path}.{u_key}: đơn vị không được hỗ trợ {u_val!r} "
                                 f"(chỉ chấp nhận {sorted(ALLOWED_UNITS)})"
                             )
+
+            if path.endswith(".metrics") and isinstance(val, str) and _FORBIDDEN_BONE_VALUE_RE.search(val):
+                errors.append(
+                    f"{child_path}: giá trị định lượng HU/D1–D4 bị cấm trong metrics ({val!r})"
+                )
 
             _walk_global_guards(val, child_path, errors)
     elif isinstance(obj, (list, tuple)):
@@ -548,23 +616,28 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         if source.get("pano") is None and source.get("pano_source") is not None:
             errors.append("$.source.pano_source: không có nguồn pano nhưng lại khai báo pano_source")
 
-    # 3. QC: nếu registration_ok là null thì registration_tre_mm không được là 0 hay số
+    # 3. QC: nếu registration_ok là null hoặc bị bỏ trống thì registration_tre_mm không được là 0 hay số
     qc = data.get("qc")
-    if isinstance(qc, dict) and qc.get("registration_ok") is None:
+    if isinstance(qc, dict) and not isinstance(qc.get("registration_ok"), bool):
         tre = qc.get("registration_tre_mm")
         if tre is not None:
             if _is_zero_number(tre):
                 errors.append("$.qc.registration_tre_mm: giá trị đo = 0 ở trường chưa đo (phải là null)")
             else:
-                errors.append("$.qc.registration_tre_mm: registration_ok=null nên TRE phải là null")
+                errors.append("$.qc.registration_tre_mm: registration_ok chưa xác nhận nên TRE phải là null")
 
-    # 4. Measurements: null != 0, đơn vị khớp trường, và tính nhất quán error budget
+    # 4. Measurements: null != 0, đơn vị khớp trường, trường suy dẫn phải null khi value_mm=null
     measurements = data.get("measurements")
     if isinstance(measurements, list):
         for idx, m in enumerate(measurements):
             mpath = f"$.measurements[{idx}]"
             if not isinstance(m, dict):
                 continue
+            has_mm = "value_mm" in m
+            has_deg = "value_deg" in m
+            if has_mm and has_deg:
+                errors.append(f"{mpath}: một phép đo không được chứa đồng thời cả 'value_mm' và 'value_deg'")
+
             mstatus = m.get("review_status")
             if mstatus in UNMEASURED_STATUSES:
                 _check_unmeasured_fields(
@@ -584,12 +657,36 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 if m.get("value_mm") is None and m.get("value_deg") is None:
                     errors.append(f"{mpath}: không thể duyệt (approved) phép đo khi giá trị còn null")
 
-            # Kiểm tra unit khớp kiểu value
+            # Bất kể review_status (kể cả draft_ai/under_review): khi giá trị đo là null thì các trường suy dẫn phải null
+            if (
+                ((has_mm and m.get("value_mm") is None) or (has_deg and m.get("value_deg") is None))
+                and mstatus not in UNMEASURED_STATUSES
+            ):
+                _check_unmeasured_fields(
+                    m,
+                    mpath,
+                    numeric_fields=("value_after_budget_mm", "discretization_mm"),
+                    extra_null_fields=(
+                        "collision",
+                        "interior_overlap",
+                        "contact_within_discretization",
+                        "closest_implant_point_lps",
+                    ),
+                    errors=errors,
+                    reason_status="value=null",
+                )
+
+            # Kiểm tra unit khớp kiểu value (chặt chẽ: mm <-> value_mm, deg <-> value_deg)
             m_unit = m.get("unit")
             if isinstance(m_unit, str):
-                if "value_mm" in m and "value_deg" not in m and m_unit != "mm":
+                if m_unit not in ALLOWED_MEASUREMENT_UNITS:
+                    errors.append(
+                        f"{mpath}.unit: đơn vị phép đo không hợp lệ {m_unit!r} "
+                        f"(chỉ chấp nhận {sorted(ALLOWED_MEASUREMENT_UNITS)})"
+                    )
+                elif has_mm and not has_deg and m_unit != "mm":
                     errors.append(f"{mpath}.unit: phép đo dùng value_mm phải có unit='mm', nhận {m_unit!r}")
-                elif "value_deg" in m and "value_mm" not in m and m_unit != "deg":
+                elif has_deg and not has_mm and m_unit != "deg":
                     errors.append(f"{mpath}.unit: phép đo dùng value_deg phải có unit='deg', nhận {m_unit!r}")
 
             # Kiểm tra value_after_budget_mm = value_mm - error_budget_mm
@@ -603,7 +700,12 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                         f"({v_mm} - {eb} != {v_after})"
                     )
 
-    # 5. Width profile rows (width_before / width_after_target): axis_in_bone=False -> width_mm phải là null
+    # 5. Width profile rows (width_before / width_after_target):
+    #    - axis_in_bone=False -> width_mm, deficit_mm phải null
+    #    - width_mm phải > 0 khi khác null (cấm 0.0)
+    #    - width_mm=null -> deficit_mm phải null
+    #    - kế thừa trạng thái chưa đo từ case.review_status nếu dòng bỏ trống review_status
+    top_unmeasured = data.get("review_status") in UNMEASURED_STATUSES
     for wkey in ("width_before", "width_after_target"):
         rows = data.get(wkey)
         if not isinstance(rows, list):
@@ -612,6 +714,17 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             rpath = f"$.{wkey}[{idx}]"
             if not isinstance(row, dict):
                 continue
+            rstatus = row.get("review_status")
+            effective_unmeasured = (rstatus in UNMEASURED_STATUSES) or (rstatus is None and top_unmeasured)
+            if effective_unmeasured:
+                _check_unmeasured_fields(
+                    row,
+                    rpath,
+                    numeric_fields=("width_mm", "deficit_mm"),
+                    extra_null_fields=(),
+                    errors=errors,
+                    reason_status=str(rstatus or data.get("review_status")),
+                )
             if row.get("axis_in_bone") is False:
                 for fld in ("width_mm", "deficit_mm"):
                     val = row.get(fld)
@@ -622,16 +735,19 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                             )
                         else:
                             errors.append(f"{rpath}.{fld}: phải là null khi axis_in_bone=False")
-            rstatus = row.get("review_status")
-            if rstatus in UNMEASURED_STATUSES:
-                _check_unmeasured_fields(
-                    row,
-                    rpath,
-                    numeric_fields=("width_mm", "deficit_mm"),
-                    extra_null_fields=(),
-                    errors=errors,
-                    reason_status=str(rstatus),
+            w_val = row.get("width_mm")
+            if _is_zero_number(w_val):
+                errors.append(
+                    f"{rpath}.width_mm: giá trị đo = 0 ở trường chưa đo (phải là null hoặc > 0 khi axis_in_bone=True)"
                 )
+            if w_val is None and row.get("deficit_mm") is not None:
+                d_val = row.get("deficit_mm")
+                if _is_zero_number(d_val):
+                    errors.append(
+                        f"{rpath}.deficit_mm: giá trị đo = 0 ở trường chưa đo (phải là null) khi width_mm=null"
+                    )
+                else:
+                    errors.append(f"{rpath}.deficit_mm: phải là null khi width_mm=null")
 
     # 6. Implant
     implant = data.get("implant")
@@ -652,7 +768,13 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if norm < 1e-9:
                 errors.append("$.implant.axis_lps: vector trục implant suy biến (độ dài = 0)")
         if implant.get("graft_type") == "none" and implant.get("graft_volume_mm3") is not None:
-            errors.append("$.implant.graft_volume_mm3: graft_type='none' nên graft_volume_mm3 phải là null")
+            gv = implant.get("graft_volume_mm3")
+            if _is_zero_number(gv):
+                errors.append(
+                    "$.implant.graft_volume_mm3: giá trị đo = 0 ở trường chưa đo (phải là null) khi graft_type='none'"
+                )
+            else:
+                errors.append("$.implant.graft_volume_mm3: graft_type='none' nên graft_volume_mm3 phải là null")
 
     # 7. Augmentation
     aug = data.get("augmentation")
@@ -752,10 +874,11 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
         if who is not None and _is_ai_identity(who if isinstance(who, str) else None):
             errors.append(f"$.config.approved_by: cấu hình ngưỡng phải do người duyệt, không phải AI/agent ({who!r})")
 
-    # 11. Cost: null != 0 + khớp tổng cấu phần
+    # 11. Cost: null != 0 + nhất quán trạng thái duyệt + khớp tổng cấu phần
     cost = data.get("cost")
     if isinstance(cost, dict):
         cstatus = cost.get("review_status")
+        total = cost.get("total_vnd")
         if cstatus in UNMEASURED_STATUSES:
             _check_unmeasured_fields(
                 cost,
@@ -765,8 +888,20 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 errors=errors,
                 reason_status=str(cstatus),
             )
+        if cstatus == "approved":
+            if total is None:
+                errors.append("$.cost.total_vnd: cost ở trạng thái 'approved' bắt buộc có total_vnd (không được null)")
+            if cost.get("approved") is not True:
+                errors.append("$.cost.approved: cost ở trạng thái 'approved' bắt buộc có approved=True")
+        if (
+            cstatus in UNMEASURED_STATUSES
+            or cstatus in {"rejected", "superseded"}
+            or total is None
+        ) and cost.get("approved") is True:
+            errors.append(
+                f"$.cost.approved: không được đặt approved=True khi review_status={cstatus!r} hoặc total_vnd=null"
+            )
         comps = cost.get("components")
-        total = cost.get("total_vnd")
         if isinstance(comps, list) and comps and _is_strict_int(total):
             _check_components_sum(comps, total, "$.cost", errors)
         priced_opts = cost.get("options")
@@ -804,16 +939,31 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
                 f"$.implant.review_status: ca đã duyệt (approved) "
                 f"nhưng implant có trạng thái {implant.get('review_status')!r}"
             )
-        if isinstance(aug, dict) and aug.get("clinician_indicated") is True:
+        if isinstance(aug, dict):
             if aug.get("review_status") != "approved":
                 errors.append(
-                    f"$.augmentation.review_status: ca đã duyệt với chỉ định ghép xương "
+                    f"$.augmentation.review_status: ca đã duyệt (approved) "
                     f"nhưng augmentation có trạng thái {aug.get('review_status')!r}"
                 )
-            if aug.get("planned_volume_mm3") is None:
+            if aug.get("clinician_indicated") is True and aug.get("planned_volume_mm3") is None:
                 errors.append(
                     "$.augmentation.planned_volume_mm3: ca đã duyệt với chỉ định ghép xương không được để null"
                 )
+        for sec_name, sec_obj, status_key in (
+            ("cost", cost, "review_status"),
+            ("decision", decision, "review_status"),
+            ("bone_quality", bq, "review_status"),
+            ("anatomy", data.get("anatomy"), "segmentation_review_status"),
+            ("segmentation", data.get("segmentation"), "review_status"),
+            ("prosthetic_plan", data.get("prosthetic_plan"), "review_status"),
+        ):
+            if isinstance(sec_obj, dict) and status_key in sec_obj:
+                sec_status = sec_obj.get(status_key)
+                if sec_status != "approved":
+                    errors.append(
+                        f"$.{sec_name}.{status_key}: ca đã duyệt (approved) "
+                        f"nhưng mục {sec_name} có trạng thái {sec_status!r}"
+                    )
 
     # 13. Artifacts DAG consistency với ivn.review
     artifacts = data.get("artifacts")
@@ -831,6 +981,10 @@ def _check_semantic_rules(data: dict[str, Any], errors: list[str]) -> None:
             if not isinstance(art, dict):
                 continue
             apath = f"$.artifacts[{idx}]"
+            if data.get("review_status") == "approved" and art.get("state") != "approved":
+                errors.append(
+                    f"{apath}.state: ca đã duyệt (approved) nhưng artifact có trạng thái {art.get('state')!r}"
+                )
             deps = art.get("depends_on")
             if not isinstance(deps, list):
                 continue
