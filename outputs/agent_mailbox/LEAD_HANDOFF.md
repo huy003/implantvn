@@ -20,7 +20,7 @@ ImplantVN — prototype nội bộ hỗ trợ lập kế hoạch implant một r
 - Agent không chạy lệnh git ghi (chung thư mục làm việc). Lead commit sau khi việc kiểm PASS.
 
 ## Phân việc hiện tại
-cc CHỈ code lõi (I004, I006, I013) + dự phòng cuối. Neon: nghiên cứu (I008, I009) + module không lõi (I001–I003, I011, I012), Sol kiểm. Carbon: review code lõi (cùng Astra), chạy/đo (I010 chờ duyệt tải). Sol: SPEC (I005, I007) + kiểm khác hãng việc của Neon.
+cc CHỈ code lõi (I004, I006, I013) + dự phòng cuối. Neon: nghiên cứu (I008, I009) + module không lõi (I001–I003, I011, I012); Carbon kiểm sơ bộ (I00xC), Sol kiểm khác hãng (I00xR). Carbon: review code lõi (cùng Astra), chạy/đo (I010 chờ duyệt tải). Sol: SPEC (I005, I007) + kiểm khác hãng việc của Neon.
 
 ## Câu hỏi đang mở với Owner
 - Phòng khám: có ít nhất 1 ca hàm dưới đủ CBCT + IOS + bite cùng giai đoạn? Định dạng IOS?

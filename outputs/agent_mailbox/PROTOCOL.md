@@ -18,7 +18,7 @@
 ## 3. Định tuyến
 | Agent | Làm |
 |---|---|
-| Gemini **Neon** (agy, xhigh) | Nghiên cứu: đọc repo/code ngoài, tài liệu, API; **module không lõi có contract** (cost, mesh_qc, case_store, schema, form…) — Sol kiểm khác hãng |
+| Gemini **Neon** (agy, xhigh) | Nghiên cứu: đọc repo/code ngoài, tài liệu, API; **module không lõi có contract** (cost, mesh_qc, case_store, schema, form…) — Carbon kiểm sơ bộ (cùng hãng, lớp lọc), rồi Sol kiểm khác hãng (bắt buộc) |
 | Gemini **Carbon** (agy, high) | Review, chạy script, đo, benchmark |
 | GPT-6.2 **Sol** | Đọc nguồn, SPEC, luật chấm, kiểm khác hãng |
 | **Opus (cc)** | CHỈ code lõi (geom/frames/reg/planner) + contract test/phantom. Dự phòng cuối khi Gemini bị chặn |
