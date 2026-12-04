@@ -10,6 +10,21 @@
 4. Không sửa file trong `tests/contracts/` của WP mình đang làm. Thấy contract sai → viết handoff cho Claude.
 5. Không đưa dữ liệu bệnh nhân vào folder này. Chỉ phantom synthetic / dữ liệu public.
 
+## 7 lane cho sub-agent Gemini (mỗi lane một sub-agent, không đụng file lane khác)
+
+| Lane | Việc / WP | Model gợi ý | Mở khi |
+|---|---|---|---|
+| L1 | Ingest & hồ sơ ca — WP-01b, WP-01c | Neon (Orchestrator: Neon plan + Hydrogen execute) | **Mở ngay** |
+| L2 | Chi phí + báo cáo — WP-13 → WP-14a/b/c | Hydrogen | **Mở ngay** (WP-13) |
+| L3 | Slicer UI shell — WP-03, WP-02, WP-06 | Neon | **Mở ngay** (theo spec, chưa có contract tự động) |
+| L4 | Phân đoạn — WP-04a, WP-04b | Neon | Khi Claude xong WP-04bc |
+| L5 | Registration IOS–CBCT — WP-07 | **Carbon** | Khi Claude xong WP-07c |
+| L6 | Mão răng — WP-08 | Neon | Khi có contract WP-08 |
+| L7 | Planner + phương án — WP-09, WP-12 | **Carbon** | Khi Claude xong WP-09c |
+| Review | Cross-review diff lane khác trước khi gửi Claude | **Carbon** | Luôn — không review code của chính lane mình |
+
+Lane chưa "mở" thì **không bật sub-agent** — code khi chưa có contract sẽ phải làm lại.
+
 ## Work packages
 
 | WP | Việc | Owner | Branch | Status | Ghi chú |
