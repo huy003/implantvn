@@ -1,0 +1,12 @@
+# I006R DONE — Neon XHigh cross-review of A2-03 (I006)
+- Verdict: `CHANGES-REQUESTED` | Branch: `wp/A2-03` (`85a0606`) | Model/Role: `inherit`/Neon XHigh
+- Verified OK: `phantom_sinus.py` geometry exact (`10+0.05x^2+0.02y^2`, `CREST_Z=5`, `GT_RBH=5/5.8`), enclosed cavity, DICOM `PixelSpacing=[sy,sx]`, flipped `row_dir=(-1,0,0)` ok, no `*-1`; `ivn/sinus.py` strict stub & no default clinical thresholds; Win/Py3.10+ ok; RBH air-boundary bug blocked by `res_gt` (`mucosa=4.0`).
+- `ivn/sinus.py:57-63,130-138` & `tests/contracts/test_wp04b_sinus.py:431-452` — Không kiểm affine mismatch cho mask cùng shape (vd `sinus_flipped` mask + `vol_std` đều `(91,161,134)` nhưng ngược `z`); `SinusSegmentationResult` thiếu `affine`, `residual_bone_height` thiếu `mask_affine`/`LabelMap`, và test chưa kiểm `sinus_floor_or_cavity_mask` lệch shape/dtype — **chặn**
+- `tests/contracts/test_wp04b_sinus.py:203-276,366-384` — Không kiểm chất lượng `segment_sinus_roi`: chưa assert `seg.air_mask` loại trừ `mucosa_mask`/background, rời `seg.bone_mask`, nằm gọn trong `roi_lps` (code giả `air_mask=~bone_mask` vẫn pass); thiếu test ROI rỗng bone/air và ROI cắt một phần ngoài FOV — **chặn**
+- `tests/contracts/test_wp04b_sinus.py:318-339` — Thiếu test tia đi qua xương nhưng KHÔNG gặp xoang (vd `site=(0,14.5,5)` có 60 voxel xương, 0 xoang, hoặc `axis=(0,0,-1)`): code bỏ qua `sinus_floor_or_cavity_mask` sau `.any()` vẫn pass — **chặn**
+- `tests/contracts/test_wp04b_sinus.py:226-275,386-428` — Chưa assert `crest_point_lps`/`sinus_floor_point_lps` (`z≈5`/`z≈10`, không phải `14`), `error_budget_mm`, và thiếu case `bone_threshold==air_threshold`, `air_threshold`/`error_budget_mm`/`axis` là `NaN`/`inf`/`None` — **nên sửa**
+- `ivn/geom/phantom_sinus.py:127-128,138-151` — `make_grid` không kiểm `isfinite(spacing)`, `shape==(3,)`, hay ghi chú/chặn hướng xiên; `mucosa_fn` khi `<=0` không broadcast với `x,y` — **ghi chú**
+- Diff: `git diff 50a7bec...HEAD --stat` -> 4 files (`phantom_sinus.py`, `sinus.py`, `test_wp04b_sinus.py`, `I006_DONE.md`), +896 lines.
+- Command: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A2-03 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q`
+- Pytest: `91 passed, 9 xfailed in 3.36s`
+TIẾP: Carbon sửa 3 lỗi chặn trên `wp/A2-03` (affine check, ràng buộc `segment_sinus_roi`, tia xương không gặp xoang), sau đó Neon tái kiểm I006R trước khi Lead duyệt mở A2-04
