@@ -1,0 +1,1864 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://implantvn.local/schemas/case.schema.json",
+  "title": "ImplantVN Case Schema",
+  "description": "Single source of truth schema for an anonymized ImplantVN single-tooth implant planning case (CBCT_LPS, mm/mm3/cm3/deg/VND, fail-closed null != 0, no PHI, qualitative-only bone quality).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "case_id",
+    "created_at",
+    "site_fdi",
+    "units",
+    "coordinate_frame",
+    "review_status",
+    "source",
+    "measurements",
+    "implant",
+    "augmentation",
+    "bone_quality",
+    "options",
+    "decision",
+    "cost",
+    "clinician_approval"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+      "description": "Semantic version of the ImplantVN case schema (e.g. '1.0.0')."
+    },
+    "case_id": {
+      "type": "string",
+      "pattern": "^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*$",
+      "description": "Anonymized case identifier matching ivn.case_store convention. Must never contain patient PII."
+    },
+    "created_at": {
+      "$ref": "#/$defs/iso_datetime"
+    },
+    "updated_at": {
+      "$ref": "#/$defs/nullable_iso_datetime"
+    },
+    "data_kind": {
+      "enum": [
+        "SYNTHETIC_PHANTOM",
+        "PUBLIC_DATASET",
+        "CLINICAL_INTERNAL"
+      ]
+    },
+    "site_fdi": {
+      "$ref": "#/$defs/site_fdi"
+    },
+    "units": {
+      "$ref": "#/$defs/units_spec"
+    },
+    "coordinate_frame": {
+      "const": "CBCT_LPS",
+      "description": "Standard physical coordinate frame of ImplantVN (DICOM LPS in mm)."
+    },
+    "review_status": {
+      "$ref": "#/$defs/case_review_status"
+    },
+    "source": {
+      "$ref": "#/$defs/source_spec"
+    },
+    "qc": {
+      "$ref": "#/$defs/qc_spec"
+    },
+    "anatomy": {
+      "$ref": "#/$defs/anatomy_spec"
+    },
+    "volume": {
+      "$ref": "#/$defs/volume_spec"
+    },
+    "segmentation": {
+      "$ref": "#/$defs/segmentation_spec"
+    },
+    "config": {
+      "$ref": "#/$defs/config_spec"
+    },
+    "measurements": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/measurement_item"
+      }
+    },
+    "width_before": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/width_profile_row"
+      }
+    },
+    "width_after_target": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/width_profile_row"
+      }
+    },
+    "prosthetic_plan": {
+      "$ref": "#/$defs/prosthetic_plan_spec"
+    },
+    "implant": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/implant_section"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "augmentation": {
+      "$ref": "#/$defs/augmentation_spec"
+    },
+    "bone_quality": {
+      "$ref": "#/$defs/bone_quality_spec"
+    },
+    "implant_candidates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/candidate_spec"
+      }
+    },
+    "options": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/option_item"
+      }
+    },
+    "decision": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/decision_spec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cost": {
+      "$ref": "#/$defs/cost_spec"
+    },
+    "clinician_approval": {
+      "$ref": "#/$defs/clinician_approval_spec"
+    },
+    "price_catalog_version": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "report_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/review_artifact_spec"
+      }
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "if": {
+    "properties": {
+      "review_status": {
+        "const": "approved"
+      }
+    },
+    "required": [
+      "review_status"
+    ]
+  },
+  "then": {
+    "properties": {
+      "clinician_approval": {
+        "properties": {
+          "status": {
+            "const": "approved"
+          },
+          "approved_by": {
+            "type": "string",
+            "minLength": 1
+          },
+          "approved_at": {
+            "$ref": "#/$defs/iso_datetime"
+          }
+        },
+        "required": [
+          "status",
+          "approved_by",
+          "approved_at"
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "iso_datetime": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "nullable_iso_datetime": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/iso_datetime"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "vec3": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "nullable_vec3": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/vec3"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "site_fdi": {
+      "enum": [
+        11, 12, 13, 14, 15, 16, 17, 18,
+        21, 22, 23, 24, 25, 26, 27, 28,
+        31, 32, 33, 34, 35, 36, 37, 38,
+        41, 42, 43, 44, 45, 46, 47, 48,
+        null
+      ],
+      "description": "FDI two-digit permanent tooth number, or null if not yet assigned (never 0)."
+    },
+    "unmeasured_review_status": {
+      "enum": [
+        "not_started",
+        "unmeasured",
+        "pending",
+        "failed",
+        "unavailable"
+      ]
+    },
+    "artifact_review_status": {
+      "enum": [
+        "draft_ai",
+        "edited_by_clinician",
+        "under_review",
+        "approved",
+        "rejected",
+        "superseded"
+      ],
+      "description": "Exact artifact states from ivn.review.ALLOWED."
+    },
+    "case_review_status": {
+      "enum": [
+        "not_started",
+        "pending",
+        "draft_ai",
+        "edited_by_clinician",
+        "under_review",
+        "approved",
+        "rejected",
+        "superseded"
+      ]
+    },
+    "measurement_review_status": {
+      "enum": [
+        "not_started",
+        "unmeasured",
+        "pending",
+        "failed",
+        "unavailable",
+        "draft_ai",
+        "edited_by_clinician",
+        "under_review",
+        "approved",
+        "rejected",
+        "superseded"
+      ]
+    },
+    "units_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "length",
+        "volume",
+        "angle",
+        "currency"
+      ],
+      "properties": {
+        "length": {
+          "const": "mm"
+        },
+        "volume": {
+          "enum": [
+            "mm3",
+            "cm3"
+          ]
+        },
+        "angle": {
+          "const": "deg"
+        },
+        "currency": {
+          "const": "VND"
+        }
+      }
+    },
+    "source_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cbct"
+      ],
+      "properties": {
+        "cbct": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "pano": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "pano_source": {
+          "enum": [
+            "radiograph",
+            "cbct_reconstruction",
+            null
+          ]
+        },
+        "ios_upper": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "ios_lower": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "bite": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "manifest_sha256": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "qc_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "input_ok": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "registration_ok": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "risk_structures_reviewed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "registration_tre_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "mesh_qc_ok": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "registration_ok": {
+            "type": "null"
+          }
+        },
+        "required": [
+          "registration_ok"
+        ]
+      },
+      "then": {
+        "properties": {
+          "registration_tre_mm": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    "anatomy_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bone_segmentation_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "canal_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "sinus_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "segmentation_review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        }
+      }
+    },
+    "volume_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spacing_mm",
+        "shape_kji"
+      ],
+      "properties": {
+        "spacing_mm": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "shape_kji": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "n_slices": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "frame": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sorted_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gray_values": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "segmentation_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "version",
+        "review_status"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        },
+        "model_hash": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      }
+    },
+    "config_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_wall_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "error_budget_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "config_source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approved_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      }
+    },
+    "measurement_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "review_status"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        },
+        "unit": {
+          "enum": [
+            "mm",
+            "mm3",
+            "cm3",
+            "deg"
+          ]
+        },
+        "value_mm": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "value_deg": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "value_after_budget_mm": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "error_budget_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "discretization_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "collision": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "interior_overlap": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "contact_within_discretization": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "closest_implant_point_lps": {
+          "$ref": "#/$defs/nullable_vec3"
+        },
+        "definition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site_plane_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "source_segmentation_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "required": [
+                "value_mm"
+              ]
+            },
+            {
+              "required": [
+                "value_deg"
+              ]
+            }
+          ]
+        },
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "$ref": "#/$defs/unmeasured_review_status"
+              }
+            },
+            "required": [
+              "review_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "value_mm": {
+                "type": "null"
+              },
+              "value_deg": {
+                "type": "null"
+              },
+              "value_after_budget_mm": {
+                "type": "null"
+              },
+              "discretization_mm": {
+                "type": "null"
+              },
+              "collision": {
+                "type": "null"
+              },
+              "interior_overlap": {
+                "type": "null"
+              },
+              "contact_within_discretization": {
+                "type": "null"
+              },
+              "closest_implant_point_lps": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              }
+            },
+            "required": [
+              "review_status"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "properties": {
+                  "value_mm": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "value_mm"
+                ]
+              },
+              {
+                "properties": {
+                  "value_deg": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "value_deg"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "width_profile_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "depth_mm",
+        "axis_in_bone",
+        "width_mm"
+      ],
+      "properties": {
+        "depth_mm": {
+          "type": "number",
+          "minimum": 0
+        },
+        "axis_in_bone": {
+          "type": "boolean"
+        },
+        "width_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "required_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "deficit_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "axis_in_bone": {
+                "const": false
+              }
+            },
+            "required": [
+              "axis_in_bone"
+            ]
+          },
+          "then": {
+            "properties": {
+              "width_mm": {
+                "type": "null"
+              },
+              "deficit_mm": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "$ref": "#/$defs/unmeasured_review_status"
+              }
+            },
+            "required": [
+              "review_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "width_mm": {
+                "type": "null"
+              },
+              "deficit_mm": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "prosthetic_plan_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "crown_mesh_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "static_occlusion_reviewed": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        }
+      }
+    },
+    "implant_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "implant_kind",
+        "diameter_mm",
+        "length_mm",
+        "platform_lps",
+        "axis_lps",
+        "graft_type"
+      ],
+      "properties": {
+        "implant_kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "diameter_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "length_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "platform_lps": {
+          "$ref": "#/$defs/vec3"
+        },
+        "axis_lps": {
+          "$ref": "#/$defs/vec3"
+        },
+        "graft_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "graft_volume_mm3": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "catalog_ref": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "if": {
+        "properties": {
+          "graft_type": {
+            "const": "none"
+          }
+        },
+        "required": [
+          "graft_type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "graft_volume_mm3": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    "implant_section": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "review_status",
+        "diameter_mm",
+        "length_mm"
+      ],
+      "properties": {
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        },
+        "catalog_ref": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "implant_kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "diameter_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "length_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "entry_lps": {
+          "$ref": "#/$defs/nullable_vec3"
+        },
+        "platform_lps": {
+          "$ref": "#/$defs/nullable_vec3"
+        },
+        "apex_lps": {
+          "$ref": "#/$defs/nullable_vec3"
+        },
+        "axis_lps": {
+          "$ref": "#/$defs/nullable_vec3"
+        },
+        "graft_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "graft_volume_mm3": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "$ref": "#/$defs/unmeasured_review_status"
+              }
+            },
+            "required": [
+              "review_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "diameter_mm": {
+                "type": "null"
+              },
+              "length_mm": {
+                "type": "null"
+              },
+              "entry_lps": {
+                "type": "null"
+              },
+              "platform_lps": {
+                "type": "null"
+              },
+              "apex_lps": {
+                "type": "null"
+              },
+              "axis_lps": {
+                "type": "null"
+              },
+              "graft_volume_mm3": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "const": "approved"
+              }
+            },
+            "required": [
+              "review_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "diameter_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "length_mm": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "augmentation_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "review_status",
+        "clinician_indicated",
+        "planned_volume_mm3",
+        "not_a_biological_prediction"
+      ],
+      "properties": {
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        },
+        "clinician_indicated": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "type": {
+          "enum": [
+            "none",
+            "gbr",
+            "sinus_lift_crestal",
+            "sinus_lift_lateral",
+            "ridge_split",
+            "block_graft",
+            "other",
+            null
+          ]
+        },
+        "target_bone_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "planned_volume_mm3": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "planned_volume_cm3": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "discretization_uncertainty_mm3": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "voxel_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "voxel_volume_mm3": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "target_removes_existing_bone_voxels": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "not_a_biological_prediction": {
+          "const": true
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "review_status": {
+                "$ref": "#/$defs/unmeasured_review_status"
+              }
+            },
+            "required": [
+              "review_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "planned_volume_mm3": {
+                "type": "null"
+              },
+              "planned_volume_cm3": {
+                "type": "null"
+              },
+              "discretization_uncertainty_mm3": {
+                "type": "null"
+              },
+              "voxel_count": {
+                "type": "null"
+              },
+              "voxel_volume_mm3": {
+                "type": "null"
+              },
+              "target_removes_existing_bone_voxels": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "clinician_indicated": {
+                "enum": [
+                  false,
+                  null
+                ]
+              }
+            },
+            "required": [
+              "clinician_indicated"
+            ]
+          },
+          "then": {
+            "properties": {
+              "planned_volume_mm3": {
+                "type": "null"
+              },
+              "planned_volume_cm3": {
+                "type": "null"
+              },
+              "discretization_uncertainty_mm3": {
+                "type": "null"
+              },
+              "voxel_count": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "bone_quality_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "review_status",
+        "indicators"
+      ],
+      "description": "Qualitative clinician bone assessment only. CBCT gray values are not calibrated HU; D1-D4 and HU keys/claims are strictly forbidden.",
+      "properties": {
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        },
+        "indicators": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "morphology_assessable",
+            "quantitative_density_validated",
+            "primary_stability_claimed_from_image"
+          ],
+          "properties": {
+            "morphology_assessable": {
+              "type": "boolean"
+            },
+            "quantitative_density_validated": {
+              "const": false
+            },
+            "primary_stability_claimed_from_image": {
+              "const": false
+            }
+          }
+        },
+        "cortical": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "trabecular": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "defect": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evaluated_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "evaluated_at": {
+          "$ref": "#/$defs/nullable_iso_datetime"
+        }
+      },
+      "if": {
+        "properties": {
+          "review_status": {
+            "$ref": "#/$defs/unmeasured_review_status"
+          }
+        },
+        "required": [
+          "review_status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "cortical": {
+            "type": "null"
+          },
+          "trabecular": {
+            "type": "null"
+          },
+          "defect": {
+            "type": "null"
+          },
+          "evaluated_by": {
+            "type": "null"
+          },
+          "evaluated_at": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    "metrics_map": {
+      "type": "object",
+      "propertyNames": {
+        "minLength": 1,
+        "not": {
+          "pattern": "^(?:[Hh][Uu]|[Hh][Oo][Uu][Nn][Ss][Ff][Ii][Ee][Ll][Dd].*|.*_[Hh][Uu]|[Hh][Uu]_.*|[Dd][1-4]|.*_[Dd][1-4]|[Dd][1-4]_.*|[Mm][Ii][Ss][Cc][Hh].*|[Ll][Ee][Kk][Hh][Oo][Ll][Mm].*|[Pp][Aa][Tt][Ii][Ee][Nn][Tt]_?[Nn][Aa][Mm][Ee]|[Hh][Oo]_?[Tt][Ee][Nn]|[Dd][Oo][Bb]|[Nn][Gg][Aa][Yy]_?[Ss][Ii][Nn][Hh]|[Pp][Hh][Oo][Nn][Ee]|[Ss][Dd][Tt]|[Dd][Ii][Ee][Nn]_?[Tt][Hh][Oo][Aa][Ii]|[Aa][Dd][Dd][Rr][Ee][Ss][Ss]|[Dd][Ii][Aa]_?[Cc][Hh][Ii]|[Cc][Cc][Cc][Dd]|[Cc][Mm][Nn][Dd]|[Ee][Mm][Aa][Ii][Ll]|[Nn][Aa][Tt][Ii][Oo][Nn][Aa][Ll]_?[Ii][Dd]|[Pp][Aa][Tt][Ii][Ee][Nn][Tt]_?[Ii][Dd]|[Mm][Aa]_?[Bb][Ee][Nn][Hh]_?[Nn][Hh][Aa][Nn])$"
+        }
+      },
+      "additionalProperties": {
+        "type": [
+          "number",
+          "boolean",
+          "string",
+          "null"
+        ]
+      }
+    },
+    "candidate_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "plan",
+        "metrics"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "plan": {
+          "$ref": "#/$defs/implant_plan"
+        },
+        "metrics": {
+          "$ref": "#/$defs/metrics_map"
+        }
+      }
+    },
+    "cost_component": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "item",
+        "quantity",
+        "unit_price_vnd",
+        "subtotal_vnd",
+        "is_estimate"
+      ],
+      "properties": {
+        "item": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quantity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unit_price_vnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "subtotal_vnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "is_estimate": {
+          "type": "boolean"
+        },
+        "planned_graft_volume_cm3": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "unit_size_cm3": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "priced_option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "approved",
+        "catalog_version",
+        "currency",
+        "components",
+        "total_vnd",
+        "has_uncertain_components"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approved": {
+          "const": true
+        },
+        "catalog_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "currency": {
+          "const": "VND"
+        },
+        "components": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/cost_component"
+          }
+        },
+        "total_vnd": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "has_uncertain_components": {
+          "type": "boolean"
+        },
+        "within_budget": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "option_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "review_status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review_status": {
+          "$ref": "#/$defs/case_review_status"
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "plan": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/implant_plan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metrics": {
+          "$ref": "#/$defs/metrics_map"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "graft_volume_cm3": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "cost_summary": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/priced_option"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "approved": {
+            "const": true
+          }
+        },
+        "required": [
+          "approved"
+        ]
+      },
+      "then": {
+        "properties": {
+          "review_status": {
+            "const": "approved"
+          }
+        }
+      }
+    },
+    "objective_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metric",
+        "sense"
+      ],
+      "properties": {
+        "metric": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sense": {
+          "enum": [
+            "min",
+            "max"
+          ]
+        },
+        "label": {
+          "type": "string"
+        }
+      }
+    },
+    "decision_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "review_status",
+        "engine_version",
+        "config_version",
+        "rejected",
+        "fronts",
+        "dominated_by",
+        "presented"
+      ],
+      "properties": {
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        },
+        "engine_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "config_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "config_approved_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "ordering_rule": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "objectives": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/objective_spec"
+          }
+        },
+        "rejected": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "fronts": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "dominated_by": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "presented": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "selected_option_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "selected_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      }
+    },
+    "cost_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "review_status",
+        "currency",
+        "total_vnd"
+      ],
+      "properties": {
+        "review_status": {
+          "$ref": "#/$defs/measurement_review_status"
+        },
+        "currency": {
+          "const": "VND"
+        },
+        "catalog_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "option_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "approved": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "components": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cost_component"
+          }
+        },
+        "total_vnd": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "has_uncertain_components": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "budget_vnd": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "within_budget": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/priced_option"
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "review_status": {
+            "$ref": "#/$defs/unmeasured_review_status"
+          }
+        },
+        "required": [
+          "review_status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "total_vnd": {
+            "type": "null"
+          },
+          "has_uncertain_components": {
+            "type": "null"
+          },
+          "within_budget": {
+            "type": "null"
+          },
+          "components": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    "clinician_approval_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "approved_by",
+        "approved_at"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/case_review_status"
+        },
+        "approved_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "approved_at": {
+          "$ref": "#/$defs/nullable_iso_datetime"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "const": "approved"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "approved_by": {
+            "type": "string",
+            "minLength": 1
+          },
+          "approved_at": {
+            "$ref": "#/$defs/iso_datetime"
+          }
+        }
+      }
+    },
+    "review_artifact_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "version",
+        "state",
+        "depends_on"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "$ref": "#/$defs/artifact_review_status"
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}
