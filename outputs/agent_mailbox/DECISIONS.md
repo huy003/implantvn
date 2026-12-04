@@ -15,3 +15,4 @@
 - 2026-12-04 · Lead · Bỏ mô hình branch-per-WP: dispatcher chạy mọi agent trong cùng một thư mục → agent không chạy lệnh git ghi; phạm vi file không chồng nhau; requirements/THIRD_PARTY/metrics chỉ Lead sửa; Lead commit sau khi kiểm PASS.
 - 2026-12-04 · Lead · Code lõi do Carbon viết vẫn bắt buộc cc + Astra kiểm (ở GXT Carbon review vẫn lọt một ngưỡng không nguồn, Astra mới bắt được). Không bỏ bước này.
 - 2026-12-04 · Lead · Trước khi triển khai phải có `.claude/hooks/guard.py` (chặn commit/push/xoá cho Claude headless) — `run_team.sh` từ chối chạy nếu thiếu.
+- 2026-12-04 16:56 · Owner · Chốt quy trình đội agent chuẩn (mẫu GXT) cho ImplantVN — xem PROTOCOL.md. Định tuyến: Neon nghiên cứu; Carbon review/chạy/đo; Sol SPEC + kiểm khác hãng; cc code lõi; Fable+Astra việc khó + review lõi; Sonnet việc nhẹ. **Thay thế quyết định 04/12 16:00 (Gemini viết cả code lõi).** Giai đoạn này chỉ triển khai quy trình, không đụng code, không chạy.

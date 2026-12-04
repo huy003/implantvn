@@ -12,11 +12,12 @@
 | Phần | Chủ |
 |---|---|
 | Đích, luật cứng, duyệt việc tốn tiền/tải file | Owner (Huy) |
-| Giao việc, chấm ở mốc, chốt bất đồng, merge `main` | Lead (Claude, phiên chat chính) |
-| Contract test + phantom có đáp án, `ivn/frames.py` | cc (Claude Code, Opus) |
-| Code lõi `ivn/reg.py`, `ivn/planner.py`, mở rộng `ivn/geom/` (theo contract của cc) | Gemini Carbon — kiểm bởi cc + Astra |
-| Module khối lượng, UI Slicer, nghiên cứu repo/API | Gemini Neon — Carbon kiểm |
-| SPEC, đo, benchmark, review | Gemini Carbon — Sol kiểm SPEC |
+| Giao việc, chấm ở mốc, chốt bất đồng, commit `main` | Lead (Claude, phiên chat chính) |
+| Code lõi + contract test/phantom | cc (Opus) — 2 người kiểm khác hãng (Carbon + Astra) |
+| Nghiên cứu repo/API/tài liệu | Gemini Neon |
+| Review, chạy script, đo | Gemini Carbon |
+| Đọc nguồn, SPEC, luật chấm, kiểm khác hãng | Sol |
+| Việc thật sự khó, review lõi | Fable + Astra |
 | Kiểm chứng ca thật trên máy trạm, đo tay | Bác sĩ (người) |
 
 **Luật cứng (không agent nào được đổi):**
