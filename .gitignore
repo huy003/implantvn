@@ -6,3 +6,5 @@ cases/
 *.nrrd
 *.nii*
 workstation_report.json
+.venv/
+.sync/
