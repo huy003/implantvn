@@ -68,9 +68,10 @@ class RegistrationConfig:
             khuyến nghị ≥ 4 khi có lọc ngoại lai).
         min_landmark_spread_ratio: Tỷ số độ trải SVD tối thiểu (``σ₂ / σ₁``) của
             tập landmark nhằm phát hiện bộ điểm gần thẳng hàng / suy biến.
-        max_scale_deviation: Độ lệch tỷ lệ đẳng hướng tối đa cho phép so với ``1.0``
-            (tức từ chối nếu ``|estimated_scale - 1.0| > max_scale_deviation``),
-            chặn cả sai đơn vị (×1000, ÷25.4) lẫn méo tỷ lệ (vd 1.15×).
+        max_scale_deviation: Độ lệch tỷ lệ đẳng hướng đối xứng tối đa so với ``1.0``
+            theo công thức ``max(estimated_scale, 1.0 / estimated_scale) - 1.0 <= max_scale_deviation``
+            (với ``estimated_scale = d_cbct / d_ios``), chặn đồng thời sai đơn vị
+            (vd m/mm ``~1000``, inch/mm ``~25.4``, µm/mm ``~0.001``) lẫn méo tỷ lệ (``1.15×``).
         min_reference_teeth: Số răng tham chiếu tối thiểu có mặt trên cung hàm
             để cho phép đăng ký tự động an toàn.
     """
@@ -107,8 +108,11 @@ class RegistrationResult:
             nếu không tính được.
         icp_fitness: Tỷ lệ điểm khớp hợp lệ (``[0, 1]``), hoặc ``None`` nếu không tính được.
         landmark_drift_mm: Độ thay đổi/trôi RMS landmark sau ICP (mm), hoặc ``None``.
-        estimated_scale: Tỷ lệ kích thước ước lượng giữa cặp landmark/hình học
-            CBCT và IOS (kỳ vọng ``≈ 1.0``), hoặc ``None`` nếu không tính được.
+        estimated_scale: Tỷ lệ kích thước ước lượng theo chiều **CBCT / IOS**
+            (``s = d_cbct / d_ios``, hệ số Umeyama ``p_cbct ≈ s * R @ p_ios + t``;
+            kỳ vọng ``≈ 1.0``; nếu IOS theo mét còn CBCT theo mm thì ``s ≈ 1000.0``,
+            nếu IOS nhân ``1.15`` thì ``s ≈ 1/1.15 ≈ 0.8696``), hoặc ``None`` nếu
+            không tính được.
         det_rotation: Định thức phép xoay trực giao không ràng buộc từ cặp landmark
             (kỳ vọng ``+1.0``; giá trị âm ``≈ -1.0`` phát hiện phản chiếu gương).
         gate: Báo cáo chi tiết các cổng kiểm định an toàn (:class:`GateReport`).
@@ -144,20 +148,30 @@ def evaluate_registration_gates(
     """Đánh giá toàn bộ cổng chất lượng registration theo chính sách fail-closed.
 
     Hợp đồng kiểm tra cho WP A3-03:
-    - Kiểm tra tính hợp lệ của ``config`` (ngưỡng hữu hạn, đúng dấu).
-    - Chặn phản chiếu / mất trực chuẩn: ``det_rotation <= 0`` hoặc ``|det - 1| > 1e-4``.
-    - Chặn sai tỷ lệ / sai đơn vị: ``estimated_scale is None`` hoặc không hữu hạn
-      hoặc ``|estimated_scale - 1.0| > config.max_scale_deviation``.
+    - Kiểm tra tính hợp lệ của ``config`` (không nhận ``bool``, mọi ngưỡng hữu hạn,
+      không âm, ``0 < min_icp_fitness <= 1``, ``min_landmark_pairs >= 3``,
+      ``0 < min_landmark_spread_ratio <= 1``, ``min_reference_teeth >= 1``) -> sai
+      raise :class:`RegistrationError`.
+    - Chặn phản chiếu / mất trực chuẩn: ``det_rotation`` phải hữu hạn và thỏa
+      ``det_rotation > 0`` và ``|det_rotation - 1| <= 1e-4``.
+    - Chặn sai tỷ lệ / sai đơn vị (đối xứng theo chiều ``s = d_cbct / d_ios``):
+      ``estimated_scale is None`` hoặc không hữu hạn hoặc ``estimated_scale <= 0``
+      hoặc ``max(estimated_scale, 1.0 / estimated_scale) - 1.0 > config.max_scale_deviation``.
     - Chặn thiếu landmark hoặc thẳng hàng: ``landmark_pairs < config.min_landmark_pairs``
-      hoặc ``landmark_spread_ratio is None`` hoặc ``< config.min_landmark_spread_ratio``.
+      hoặc ``landmark_spread_ratio is None`` hoặc không hữu hạn hoặc
+      ``landmark_spread_ratio < config.min_landmark_spread_ratio``.
     - Chặn thiếu răng tham chiếu: khi ``reference_tooth_count is not None`` và
       ``reference_tooth_count < config.min_reference_teeth``.
     - Chặn ICP kém chất lượng / trôi landmark / không hội tụ: kiểm tra
-      ``icp_fitness >= config.min_icp_fitness``, ``surface_rms_mm <= config.max_surface_rms_mm``,
-      ``landmark_drift_mm <= config.max_landmark_drift_mm``, và ``icp_converged`` nếu có.
+      ``icp_fitness`` hữu hạn và ``>= config.min_icp_fitness``,
+      ``surface_rms_mm`` hữu hạn và ``<= config.max_surface_rms_mm``,
+      ``landmark_drift_mm`` hữu hạn và ``<= config.max_landmark_drift_mm``,
+      và ``icp_converged`` khác ``False`` (nếu truyền).
     - Chặn TRE trên landmark giữ lại: khi ``heldout_tre_mm is not None`` thì phải
-      ``<= config.max_heldout_tre_mm``; nếu ``require_heldout_tre=True`` mà
+      hữu hạn và ``<= config.max_heldout_tre_mm`` (KHÔNG cho phép ``surface_rms_mm``
+      thấp che lấp ``heldout_tre_mm`` cao); nếu ``require_heldout_tre=True`` mà
       ``heldout_tre_mm is None`` thì fail closed.
+    - Mọi tham số ``None`` / ``NaN`` / ``Inf`` trên các metric bắt buộc đều fail closed.
     """
     raise NotImplementedError("WP A3-03 (ivn/reg.py) not implemented yet")
 
@@ -182,11 +196,17 @@ def register_ios_to_cbct(
       :class:`RegistrationError`.
     - ``cbct_volume_or_surface``: chấp nhận :class:`ivn.geom.dicom_io.Volume`
       (đã ở hệ ``CBCT_LPS`` mm) hoặc tuple ``(cbct_vertices, cbct_faces)`` trong
-      ``CBCT_LPS`` (mm). Nếu là ``Volume``, phải cắt ROI trước khi trích bề mặt
-      (tuân thủ ENVIRONMENT.md §2.8) và chống nhiễu kim loại (>3000 HU).
+      ``CBCT_LPS`` (mm). Nếu rỗng, ``NaN``/``Inf``, sai shape hoặc chỉ số đỉnh vượt
+      biên -> raise :class:`RegistrationError`. Nếu là ``Volume``, phải cắt ROI trước
+      khi trích bề mặt (tuân thủ ENVIRONMENT.md §2.8) và chống nhiễu kim loại (>3000 HU).
     - ``fit_landmarks_ios``, ``fit_landmarks_cbct``: các mảng ``(K, 3)`` hữu hạn,
-      cùng số điểm ``K`` và cùng thứ tự cặp; nếu chỉ truyền một trong hai mảng
-      ``eval_landmarks_*`` hoặc lệch số điểm -> raise :class:`RegistrationError`.
+      cùng số điểm ``K`` và cùng thứ tự cặp; lệch shape/số cặp hoặc cấu hình ``config``
+      không hợp lệ -> raise :class:`RegistrationError`.
+    - ``eval_landmarks_ios``, ``eval_landmarks_cbct``: phải cùng là ``None`` hoặc cùng
+      được truyền với shape ``(K_eval, 3)`` khớp nhau và hữu hạn; chỉ truyền một phía
+      hoặc lệch số điểm -> raise :class:`RegistrationError`. TUYỆT ĐỐI không dùng
+      ``eval_landmarks_*`` trong tối ưu/fitting (kết quả ``transform_ios_to_cbct``
+      phải bất biến khi bỏ trống ``eval_landmarks_*``).
     - Quy trình tối thiểu khi implement (A3-03):
       1. Ước lượng ``estimated_scale`` và kiểm định phản chiếu (``det_rotation``
          từ căn chỉnh trực giao không ràng buộc) + độ trải SVD của landmark.

@@ -120,13 +120,13 @@ def _build_icosphere(subdivisions: int = 2) -> tuple[np.ndarray, np.ndarray]:
 
 def _arch_centerline(u: float) -> tuple[np.ndarray, np.ndarray]:
     """Đường tâm cung răng hàm dưới bất đối xứng trong CBCT_LPS (mm) và vector tiếp tuyến."""
-    angle = 1.48 * u
-    x = 25.5 * np.sin(angle) + 0.90 * (u ** 2)
-    y = -21.0 + 46.0 * (1.0 - np.cos(angle)) * 0.65 + 1.40 * u
+    angle = 1.50 * u
+    x = 27.5 * np.sin(angle) + 0.90 * (u ** 2)
+    y = -21.5 + 48.0 * (1.0 - np.cos(angle)) * 0.68 + 1.45 * u
     z = -17.0 + 1.5 * u + 1.2 * (u ** 2)
 
-    dx = 25.5 * 1.48 * np.cos(angle) + 1.80 * u
-    dy = 46.0 * 0.65 * 1.48 * np.sin(angle) + 1.40
+    dx = 27.5 * 1.50 * np.cos(angle) + 1.80 * u
+    dy = 48.0 * 0.68 * 1.50 * np.sin(angle) + 1.45
     dz = 1.5 + 2.4 * u
     tangent = np.array([dx, dy, dz], dtype=np.float64)
     tangent /= np.linalg.norm(tangent)
@@ -134,38 +134,38 @@ def _arch_centerline(u: float) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _build_arch_specs() -> list[_ToothSpec]:
-    """Định nghĩa 12 răng bất đối xứng dọc cung hàm dưới (chỉ số 0..11)."""
-    # Khoảng cách u không đối xứng hai bên cung răng
-    u_vals = (-0.98, -0.82, -0.65, -0.47, -0.29, -0.10, 0.11, 0.30, 0.48, 0.66, 0.83, 1.00)
-    # Kích thước (buccolingual, mesiodistal, occlusal_half_height) khác nhau từng răng & từng bên
+    """Định nghĩa 12 răng bất đối xứng dọc cung hàm dưới (chỉ số 0..11), tuyệt đối không giao cắt."""
+    # Khoảng cách u không đối xứng hai bên cung răng (đảm bảo khe hở giữa mọi cặp răng kề)
+    u_vals = (-0.98, -0.81, -0.64, -0.47, -0.29, -0.10, 0.10, 0.29, 0.47, 0.65, 0.82, 1.00)
+    # Kích thước (buccolingual, mesiodistal, occlusal_half_height) thực tế, không chồng lấn
     semi_axes_table = (
-        (4.6, 4.9, 4.1),  # 0: răng cối lớn bên phải
-        (4.8, 5.1, 4.3),  # 1: răng cối lớn kế (cũng dùng cho metal_artifact khi bật)
-        (4.0, 3.8, 4.5),  # 2: tiền cối 2 phải
-        (3.8, 3.5, 4.7),  # 3: tiền cối 1 phải
-        (3.5, 3.4, 5.2),  # 4: nanh phải
-        (2.9, 3.1, 4.8),  # 5: cửa phải
-        (3.1, 3.2, 4.6),  # 6: vùng mất răng mặc định (missing_teeth=(6,))
-        (3.7, 3.5, 5.0),  # 7: nanh trái
-        (4.1, 3.7, 4.5),  # 8: tiền cối 1 trái
-        (4.3, 4.0, 4.4),  # 9: tiền cối 2 trái
-        (5.1, 5.3, 4.0),  # 10: cối lớn 1 trái
-        (4.9, 4.8, 3.8),  # 11: cối lớn 2 trái
+        (4.1, 3.4, 3.9),  # 0: răng cối lớn bên phải
+        (4.3, 3.5, 4.1),  # 1: răng cối lớn kế (cũng dùng cho metal_artifact khi bật)
+        (3.6, 2.9, 4.3),  # 2: tiền cối 2 phải
+        (3.4, 2.7, 4.5),  # 3: tiền cối 1 phải
+        (3.1, 2.6, 4.9),  # 4: nanh phải
+        (2.6, 2.3, 4.5),  # 5: cửa phải
+        (2.8, 2.4, 4.4),  # 6: vùng mất răng mặc định (missing_teeth=(6,))
+        (3.3, 2.7, 4.7),  # 7: nanh trái
+        (3.6, 2.9, 4.3),  # 8: tiền cối 1 trái
+        (3.8, 3.0, 4.2),  # 9: tiền cối 2 trái
+        (4.4, 3.6, 3.8),  # 10: cối lớn 1 trái
+        (4.2, 3.4, 3.6),  # 11: cối lớn 2 trái
     )
     # Hệ số điều biến múi răng bất đối xứng (a1..a4) cho từng răng
     cusp_table = (
-        (0.20, 0.12, -0.09, 0.14),
-        (0.22, -0.10, 0.11, -0.15),
-        (0.18, 0.15, 0.08, 0.12),
-        (0.16, 0.14, -0.10, -0.11),
-        (0.10, 0.18, 0.06, 0.13),
-        (0.08, 0.12, -0.07, -0.09),
-        (0.09, -0.14, 0.09, 0.12),
-        (0.12, -0.16, -0.08, -0.14),
-        (0.19, -0.13, 0.11, 0.13),
-        (0.21, 0.11, -0.12, -0.12),
-        (0.24, -0.15, 0.10, 0.16),
-        (0.21, 0.13, 0.12, -0.14),
+        (0.18, 0.11, -0.08, 0.12),
+        (0.20, -0.10, 0.09, -0.13),
+        (0.16, 0.13, 0.07, 0.11),
+        (0.15, 0.12, -0.09, -0.10),
+        (0.10, 0.16, 0.06, 0.12),
+        (0.08, 0.11, -0.06, -0.08),
+        (0.09, -0.13, 0.08, 0.11),
+        (0.12, -0.15, -0.07, -0.12),
+        (0.17, -0.12, 0.09, 0.12),
+        (0.19, 0.10, -0.10, -0.11),
+        (0.21, -0.14, 0.09, 0.14),
+        (0.19, 0.12, 0.10, -0.13),
     )
 
     specs: list[_ToothSpec] = []
@@ -176,16 +176,16 @@ def _build_arch_specs() -> list[_ToothSpec]:
         up_approx /= np.linalg.norm(up_approx)
         buccal = np.cross(tangent, up_approx)
         buccal /= np.linalg.norm(buccal)
-        # Đảo dấu nếu vector chỉ vào tâm cung (0, 2, -17)
+        # Đảo dấu nếu vector chỉ vào tâm cung; nếu cần đảo cả tangent để occlusal luôn hướng +Z
         if np.dot(buccal[:2], center[:2] - np.array([0.0, 2.0])) < 0.0:
             buccal = -buccal
+        if np.dot(np.cross(buccal, tangent), up_approx) < 0.0:
+            tangent = -tangent
         occlusal = np.cross(buccal, tangent)
         occlusal /= np.linalg.norm(occlusal)
         tangent = np.cross(occlusal, buccal)
         tangent /= np.linalg.norm(tangent)
         rot = np.column_stack([buccal, tangent, occlusal])
-        if np.linalg.det(rot) < 0.0:
-            rot[:, 1] = -rot[:, 1]
         specs.append(
             _ToothSpec(
                 tooth_id=idx,
@@ -342,10 +342,20 @@ def _write_cbct_dicom_series(
         safe_r = np.maximum(r, 1e-12)
         u_dir = q / safe_r[..., None]
         rho = _tooth_radial_scale(u_dir, spec.cusp_coeffs)
-        inside = r <= rho
-        val = METAL_CORE_INTENSITY if (metal_tooth_id is not None and spec.tooth_id == metal_tooth_id) else ENAMEL_INTENSITY
+        # Chuyển r - rho về khoảng cách xuyên tâm xấp xỉ theo mm để tạo chuyển tiếp partial-volume
+        # đúng tại biên r == rho -> mức nửa cực đại 0.5*(ENAMEL + SOFT_TISSUE) nằm chính xác trên mặt răng.
+        ray_scale = np.sqrt((rx * u_dir[..., 0]) ** 2 + (ry * u_dir[..., 1]) ** 2 + (rz * u_dir[..., 2]) ** 2)
+        radial_diff_mm = (r - rho) * ray_scale
+        half_band_mm = 0.35
+        alpha = np.clip(0.5 - 0.5 * radial_diff_mm / half_band_mm, 0.0, 1.0).astype(np.float32)
+        target_val = (
+            METAL_CORE_INTENSITY
+            if (metal_tooth_id is not None and spec.tooth_id == metal_tooth_id)
+            else ENAMEL_INTENSITY
+        )
         sub = img[k_min:k_max, j_min:j_max, i_min:i_max]
-        sub[inside] = val
+        mask = alpha > 0.0
+        sub[mask] = np.maximum(sub[mask], sub[mask] + alpha[mask] * (float(target_val) - sub[mask]))
 
     # Nhiễu kim loại dạng tia sáng/tối xuyên tâm quanh răng mang mão kim loại
     if metal_tooth_id is not None:
@@ -456,6 +466,7 @@ def make_ios_cbct_phantom(
     rotation_deg: tuple[float, float, float] = (12.0, -8.0, 25.0),
     translation_mm: tuple[float, float, float] = (15.0, -10.0, 8.0),
     noise_sd_mm: float = 0.05,
+    landmark_noise_sd_mm: float | None = None,
     missing_teeth: tuple[int, ...] = (6,),
     reflect: bool = False,
     scale_factor: float = 1.0,
@@ -469,7 +480,9 @@ def make_ios_cbct_phantom(
     biến điểm từ hệ IOS về hệ ``CBCT_LPS``: ``p_cbct = apply(gt_transform_ios_to_cbct, p_ios)``.
     Theo đó (trong ca chuẩn ``reflect=False, scale_factor=1.0``):
     - ``eval_landmarks_ios`` KHÔNG cộng nhiễu để kiểm tra TRE giải tích chính xác (< 1e-9 mm).
-    - ``fit_landmarks_ios`` và ``ios_vertices`` có nhiễu Gaussian theo ``noise_sd_mm``.
+    - ``ios_vertices`` có nhiễu bề mặt Gaussian theo ``noise_sd_mm``.
+    - ``fit_landmarks_ios`` có nhiễu Gaussian theo ``landmark_noise_sd_mm`` (mặc định
+      bằng ``noise_sd_mm`` nếu ``None``; đặt 1.2–1.5 mm để buộc tinh chỉnh ICP).
     - Khi ``reflect=True``, hình học IOS bị lật gương theo trục X cục bộ (chiếu phản xạ
       có ``det = -1``), trong khi ``gt_transform_ios_to_cbct`` vẫn là ma trận SE(3) chuẩn.
     - Khi ``scale_factor != 1.0``, toàn bộ tọa độ IOS (đỉnh và landmark) bị nhân hệ số
@@ -479,6 +492,9 @@ def make_ios_cbct_phantom(
         raise ValueError(f"scale_factor phải hữu hạn và > 0, nhận {scale_factor!r}")
     if noise_sd_mm < 0.0 or not np.isfinite(noise_sd_mm):
         raise ValueError(f"noise_sd_mm phải hữu hạn và >= 0, nhận {noise_sd_mm!r}")
+    eff_lm_noise_mm = float(noise_sd_mm) if landmark_noise_sd_mm is None else float(landmark_noise_sd_mm)
+    if eff_lm_noise_mm < 0.0 or not np.isfinite(eff_lm_noise_mm):
+        raise ValueError(f"landmark_noise_sd_mm phải hữu hạn và >= 0, nhận {landmark_noise_sd_mm!r}")
 
     missing_set = {int(t) for t in missing_teeth}
     valid_ids = {s.tooth_id for s in _ARCH_SPECS}
@@ -526,9 +542,12 @@ def make_ios_cbct_phantom(
     if noise_sd_mm > 0.0:
         surf_noise = rng.normal(0.0, noise_sd_mm, size=(len(ios_verts_clean), 1)) * ios_normals_clean
         ios_vertices = ios_verts_clean + surf_noise
-        fit_noise = rng.normal(0.0, noise_sd_mm, size=fit_cbct.shape)
     else:
         ios_vertices = ios_verts_clean.copy()
+
+    if eff_lm_noise_mm > 0.0:
+        fit_noise = rng.normal(0.0, eff_lm_noise_mm, size=fit_cbct.shape)
+    else:
         fit_noise = np.zeros_like(fit_cbct)
 
     fit_ios = apply(inv_gt, fit_cbct) + fit_noise
@@ -597,6 +616,7 @@ def make_ios_cbct_phantom(
             "rotation_deg": tuple(float(x) for x in rotation_deg),
             "translation_mm": tuple(float(x) for x in translation_mm),
             "noise_sd_mm": float(noise_sd_mm),
+            "landmark_noise_sd_mm": float(eff_lm_noise_mm),
             "reflect": bool(reflect),
             "scale_factor": float(scale_factor),
             "metal_artifact": bool(metal_artifact),

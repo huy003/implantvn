@@ -10,10 +10,12 @@ import dataclasses
 
 import numpy as np
 import pytest
+from scipy.ndimage import map_coordinates
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from ivn.frames import apply, assert_rigid
+from ivn.geom import phantom_ios as P
 from ivn.geom.dicom_io import load_series
 from ivn.geom.phantom_ios import _compute_vertex_normals, make_ios_cbct_phantom
 from ivn.mesh_qc import check_mesh, check_units
@@ -33,7 +35,7 @@ from ivn.reg import (
 THAM_SO_MO_MAX_TRE_MM = 0.50
 THAM_SO_MO_MAX_SURFACE_RMS_MM = 0.50
 THAM_SO_MO_MIN_ICP_FITNESS = 0.40
-THAM_SO_MO_MAX_LANDMARK_DRIFT_MM = 0.50
+THAM_SO_MO_MAX_LANDMARK_DRIFT_MM = 1.00
 THAM_SO_MO_MIN_LANDMARK_PAIRS = 4
 THAM_SO_MO_MIN_LANDMARK_SPREAD_RATIO = 0.10
 THAM_SO_MO_MAX_SCALE_DEVIATION = 0.02
@@ -49,6 +51,10 @@ SYNTH_REG_CONFIG = RegistrationConfig(
     max_scale_deviation=THAM_SO_MO_MAX_SCALE_DEVIATION,
     min_reference_teeth=THAM_SO_MO_MIN_REFERENCE_TEETH,
 )
+
+# Cấu hình cho ca khởi tạo landmark thô (landmark_noise_sd_mm=1.5 mm) — cho phép
+# ICP kéo toàn cung răng > 1 mm từ điểm khởi tạo thô về đúng bề mặt CBCT.
+COARSE_INIT_REG_CONFIG = dataclasses.replace(SYNTH_REG_CONFIG, max_landmark_drift_mm=2.5)
 
 _XFAIL_A3_03 = pytest.mark.xfail(
     strict=True,
@@ -67,6 +73,20 @@ def _unconstrained_orthogonal_det(src: np.ndarray, dst: np.ndarray) -> float:
     return float(np.linalg.det(r))
 
 
+def _kabsch_se3(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Căn chỉnh cứng SE(3) thuần landmark (Kabsch) dùng để chứng minh khởi tạo thô chưa đủ."""
+    sc = src.mean(axis=0)
+    dc = dst.mean(axis=0)
+    u, _, vt = np.linalg.svd((src - sc).T @ (dst - dc))
+    d = np.linalg.det(vt.T @ u.T)
+    r = vt.T @ np.diag([1.0, 1.0, -1.0 if d < 0.0 else 1.0]) @ u.T
+    t = dc - r @ sc
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = r
+    mat[:3, 3] = t
+    return mat
+
+
 def _signed_mesh_volume(vertices: np.ndarray, faces: np.ndarray) -> float:
     v0 = vertices[faces[:, 0]]
     v1 = vertices[faces[:, 1]]
@@ -81,6 +101,23 @@ def _rms_tre(pred: np.ndarray, target: np.ndarray) -> float:
 def _rotation_error_deg(r_est: np.ndarray, r_gt: np.ndarray) -> float:
     rel = Rotation.from_matrix(r_est @ r_gt.T)
     return float(np.degrees(rel.magnitude()))
+
+
+def _passing_gate_kwargs() -> dict:
+    return dict(
+        config=SYNTH_REG_CONFIG,
+        det_rotation=1.0,
+        estimated_scale=1.0,
+        landmark_pairs=6,
+        landmark_spread_ratio=0.40,
+        icp_fitness=0.95,
+        surface_rms_mm=0.06,
+        landmark_drift_mm=0.05,
+        heldout_tre_mm=0.08,
+        reference_tooth_count=11,
+        require_heldout_tre=True,
+        icp_converged=True,
+    )
 
 
 # ===========================================================================
@@ -107,11 +144,78 @@ def test_phantom_arch_has_at_least_8_teeth_and_valid_meshes():
     assert _signed_mesh_volume(p_missing["cbct_surface_vertices"], p_missing["cbct_surface_faces"]) > 0.0
 
 
+def test_phantom_zero_tooth_interpenetration_and_clean_surface_to_dicom(tmp_path):
+    p = make_ios_cbct_phantom(out_dir=tmp_path / "clean_zero", missing_teeth=(), noise_sd_mm=0.0, seed=0)
+    verts = p["cbct_surface_vertices"]
+    specs = P._ARCH_SPECS
+    n_per = len(verts) // len(specs)
+
+    # 1. Không răng nào giao cắt răng khác (mọi đỉnh của răng t nằm ngoài mọi răng s != t)
+    min_other_ratio = float("inf")
+    min_inter_dist = float("inf")
+    for t, _ in enumerate(specs):
+        v_t = verts[t * n_per : (t + 1) * n_per]
+        for u_idx, s_other in enumerate(specs):
+            if u_idx == t:
+                continue
+            v_o = verts[u_idx * n_per : (u_idx + 1) * n_per]
+            min_inter_dist = min(min_inter_dist, float(cKDTree(v_o).query(v_t)[0].min()))
+            loc = (v_t - s_other.center_lps[None, :]) @ s_other.axes_local_to_lps
+            rx, ry, rz = s_other.semi_axes_mm
+            q = np.column_stack([loc[:, 0] / rx, loc[:, 1] / ry, loc[:, 2] / rz])
+            r = np.linalg.norm(q, axis=1)
+            rho = P._tooth_radial_scale(q / np.maximum(r[:, None], 1e-12), s_other.cusp_coeffs)
+            min_other_ratio = min(min_other_ratio, float((r / rho).min()))
+        assert np.linalg.det(specs[t].axes_local_to_lps) == pytest.approx(1.0, abs=1e-12)
+        assert specs[t].axes_local_to_lps[2, 2] > 0.8
+
+    assert min_other_ratio > 1.05
+    assert min_inter_dist > 0.50
+
+    # 2. Mọi fit/eval landmark nằm đúng trên bề mặt ngoài của một răng (không chui vào răng khác)
+    for lm_key in ("fit_landmarks_cbct", "eval_landmarks_cbct"):
+        for pt in p[lm_key]:
+            ratios = []
+            for s in specs:
+                loc = (pt - s.center_lps) @ s.axes_local_to_lps
+                rx, ry, rz = s.semi_axes_mm
+                q = np.array([loc[0] / rx, loc[1] / ry, loc[2] / rz])
+                r = float(np.linalg.norm(q))
+                rho = float(P._tooth_radial_scale(q / max(r, 1e-12), s.cusp_coeffs))
+                ratios.append(r / rho)
+            ratios.sort()
+            assert ratios[0] == pytest.approx(1.0, abs=1e-6)
+            assert ratios[1] > 1.2
+
+    # 3. GT mesh khớp biên nửa cực đại trên volume CBCT sạch trong sai số sub-voxel
+    vol = load_series(p["cbct_dicom_dir"])
+    half_max = 0.5 * (P.ENAMEL_INTENSITY + P.SOFT_TISSUE_INTENSITY)
+    norms = p["cbct_surface_normals"]
+    offsets = np.linspace(-0.8, 0.8, 33)
+    errs = []
+    for idx_v in range(len(verts)):
+        pts_line = verts[idx_v][None, :] + offsets[:, None] * norms[idx_v][None, :]
+        ijk_line = vol.lps_to_index(pts_line)
+        vals_line = map_coordinates(vol.data, [ijk_line[:, 2], ijk_line[:, 1], ijk_line[:, 0]], order=1)
+        diff = vals_line - half_max
+        crossings = []
+        for m in range(len(offsets) - 1):
+            if (diff[m] >= 0 and diff[m + 1] <= 0) or (diff[m] <= 0 and diff[m + 1] >= 0):
+                if abs(diff[m + 1] - diff[m]) > 1e-6:
+                    frac = -diff[m] / (diff[m + 1] - diff[m])
+                    crossings.append(abs(offsets[m] + frac * (offsets[m + 1] - offsets[m])))
+        errs.append(min(crossings) if crossings else 0.8)
+    errs_arr = np.asarray(errs)
+    assert float(np.sqrt(np.mean(errs_arr ** 2))) < 0.20
+    assert float(errs_arr.max()) < 0.60
+
+
 def test_phantom_ground_truth_transform_is_rigid_and_exact_on_heldout_eval():
     p = make_ios_cbct_phantom(
         rotation_deg=(18.5, -11.0, 32.0),
         translation_mm=(14.0, -9.5, 6.2),
         noise_sd_mm=0.05,
+        landmark_noise_sd_mm=1.5,
         missing_teeth=(6,),
         seed=42,
     )
@@ -125,6 +229,10 @@ def test_phantom_ground_truth_transform_is_rigid_and_exact_on_heldout_eval():
     # Tập fit và tập eval phải tách biệt hoàn toàn
     dists, _ = cKDTree(p["fit_landmarks_cbct"]).query(p["eval_landmarks_cbct"])
     assert float(dists.min()) > 1.0
+
+    # Nhiễu landmark thô 1.5 mm làm Kabsch thuần bị lệch > 1.0 mm (bắt buộc ICP phải chạy)
+    t_kabsch = _kabsch_se3(p["fit_landmarks_ios"], p["fit_landmarks_cbct"])
+    assert _rms_tre(apply(t_kabsch, p["eval_landmarks_ios"]), p["eval_landmarks_cbct"]) > 1.0
 
 
 def test_phantom_arch_has_no_bilateral_mirror_symmetry():
@@ -220,12 +328,12 @@ def test_registration_config_has_no_hidden_clinical_defaults():
 
 
 # ===========================================================================
-# Phần 2: Contract tests (XFAIL STRICT) cho WP A3-03 (ivn/reg.py)
+# Phần 2: Contract tests (XFAIL STRICT) cho register_ios_to_cbct (WP A3-03)
 # ===========================================================================
 
 
 @_XFAIL_A3_03
-def test_contract_clean_rigid_recovery_passes_heldout_tre_and_assert_rigid():
+def test_contract_clean_recovery_without_eval_landmarks_proves_zero_leakage():
     p = make_ios_cbct_phantom(
         rotation_deg=(12.0, -8.0, 25.0),
         translation_mm=(15.0, -10.0, 8.0),
@@ -233,22 +341,71 @@ def test_contract_clean_rigid_recovery_passes_heldout_tre_and_assert_rigid():
         missing_teeth=(),
         seed=1,
     )
+    # KHÔNG truyền eval_landmarks_* -> chứng minh không rò rỉ eval vào tối ưu
     res = register_ios_to_cbct(
         p["ios_vertices"],
         p["ios_faces"],
         (p["cbct_surface_vertices"], p["cbct_surface_faces"]),
         fit_landmarks_ios=p["fit_landmarks_ios"],
         fit_landmarks_cbct=p["fit_landmarks_cbct"],
-        eval_landmarks_ios=p["eval_landmarks_ios"],
-        eval_landmarks_cbct=p["eval_landmarks_cbct"],
         reference_tooth_count=p["tooth_count"],
         config=SYNTH_REG_CONFIG,
     )
 
     assert_rigid(res.transform_ios_to_cbct, name="res.transform_ios_to_cbct")
     assert res.frame == "CBCT_LPS"
+    assert res.heldout_tre_mm is None  # thiếu eval landmarks phải trả None, không bao giờ 0.0
+    assert res.surface_rms_mm is not None
+    assert 0.0 < res.surface_rms_mm <= THAM_SO_MO_MAX_SURFACE_RMS_MM
     assert res.gate.passed is True
     assert res.gate.failed_gates == ()
+
+    # Đo TRE giữ lại bên ngoài bằng transform đã khôi phục
+    pred_eval = apply(res.transform_ios_to_cbct, p["eval_landmarks_ios"])
+    true_tre = _rms_tre(pred_eval, p["eval_landmarks_cbct"])
+    assert true_tre <= THAM_SO_MO_MAX_TRE_MM
+
+    gt = p["gt_transform_ios_to_cbct"]
+    assert float(np.linalg.norm(res.transform_ios_to_cbct[:3, 3] - gt[:3, 3])) <= 0.50
+    assert _rotation_error_deg(res.transform_ios_to_cbct[:3, :3], gt[:3, :3]) <= 1.0
+
+
+@_XFAIL_A3_03
+@pytest.mark.parametrize("use_dicom_volume", [False, True])
+def test_contract_coarse_landmark_noise_requires_icp_on_surface_and_volume(tmp_path, use_dicom_volume: bool):
+    p = make_ios_cbct_phantom(
+        out_dir=(tmp_path / "cbct_coarse") if use_dicom_volume else None,
+        noise_sd_mm=0.05,
+        landmark_noise_sd_mm=1.5,
+        missing_teeth=(),
+        seed=1,
+    )
+    # Khẳng định Kabsch thuần từ fit_landmarks cho TRE > 1.0 mm (không thể đạt cổng <= 0.50 nếu thiếu ICP)
+    t_kabsch = _kabsch_se3(p["fit_landmarks_ios"], p["fit_landmarks_cbct"])
+    kabsch_tre = _rms_tre(apply(t_kabsch, p["eval_landmarks_ios"]), p["eval_landmarks_cbct"])
+    assert kabsch_tre > 1.0
+
+    cbct_input = (
+        load_series(p["cbct_dicom_dir"])
+        if use_dicom_volume
+        else (p["cbct_surface_vertices"], p["cbct_surface_faces"])
+    )
+    res = register_ios_to_cbct(
+        p["ios_vertices"],
+        p["ios_faces"],
+        cbct_input,
+        fit_landmarks_ios=p["fit_landmarks_ios"],
+        fit_landmarks_cbct=p["fit_landmarks_cbct"],
+        eval_landmarks_ios=p["eval_landmarks_ios"],
+        eval_landmarks_cbct=p["eval_landmarks_cbct"],
+        reference_tooth_count=p["tooth_count"],
+        config=COARSE_INIT_REG_CONFIG,
+    )
+
+    assert_rigid(res.transform_ios_to_cbct, name="res.transform_ios_to_cbct")
+    assert res.gate.passed is True
+    assert res.gate.failed_gates == ()
+    assert res.surface_rms_mm is not None and 0.0 < res.surface_rms_mm <= THAM_SO_MO_MAX_SURFACE_RMS_MM
     assert res.heldout_tre_mm is not None
 
     pred_eval = apply(res.transform_ios_to_cbct, p["eval_landmarks_ios"])
@@ -256,22 +413,20 @@ def test_contract_clean_rigid_recovery_passes_heldout_tre_and_assert_rigid():
     assert true_tre <= THAM_SO_MO_MAX_TRE_MM
     assert res.heldout_tre_mm == pytest.approx(true_tre, abs=1e-4)
 
-    gt = p["gt_transform_ios_to_cbct"]
-    trans_err = float(np.linalg.norm(res.transform_ios_to_cbct[:3, 3] - gt[:3, 3]))
-    rot_err = _rotation_error_deg(res.transform_ios_to_cbct[:3, :3], gt[:3, :3])
-    assert trans_err <= 0.50
-    assert rot_err <= 1.0
-
 
 @_XFAIL_A3_03
 def test_contract_missing_tooth_and_metal_artifact_dicom_volume_still_passes(tmp_path):
     p = make_ios_cbct_phantom(
         out_dir=tmp_path / "cbct_metal",
         noise_sd_mm=0.05,
+        landmark_noise_sd_mm=1.5,
         missing_teeth=(6,),
         metal_artifact=True,
         seed=2,
     )
+    t_kabsch = _kabsch_se3(p["fit_landmarks_ios"], p["fit_landmarks_cbct"])
+    assert _rms_tre(apply(t_kabsch, p["eval_landmarks_ios"]), p["eval_landmarks_cbct"]) > 1.0
+
     vol = load_series(p["cbct_dicom_dir"])
     res = register_ios_to_cbct(
         p["ios_vertices"],
@@ -282,7 +437,38 @@ def test_contract_missing_tooth_and_metal_artifact_dicom_volume_still_passes(tmp
         eval_landmarks_ios=p["eval_landmarks_ios"],
         eval_landmarks_cbct=p["eval_landmarks_cbct"],
         reference_tooth_count=p["tooth_count"],
-        config=SYNTH_REG_CONFIG,
+        config=COARSE_INIT_REG_CONFIG,
+    )
+
+    assert_rigid(res.transform_ios_to_cbct, name="res.transform_ios_to_cbct")
+    assert res.gate.passed is True
+    assert res.heldout_tre_mm is not None
+    pred_eval = apply(res.transform_ios_to_cbct, p["eval_landmarks_ios"])
+    assert _rms_tre(pred_eval, p["eval_landmarks_cbct"]) <= THAM_SO_MO_MAX_TRE_MM
+
+
+@_XFAIL_A3_03
+def test_contract_inverted_winding_with_coarse_landmarks_passes_tre():
+    p = make_ios_cbct_phantom(
+        invert_winding=True,
+        noise_sd_mm=0.05,
+        landmark_noise_sd_mm=1.5,
+        missing_teeth=(6,),
+        seed=8,
+    )
+    t_kabsch = _kabsch_se3(p["fit_landmarks_ios"], p["fit_landmarks_cbct"])
+    assert _rms_tre(apply(t_kabsch, p["eval_landmarks_ios"]), p["eval_landmarks_cbct"]) > 1.0
+
+    res = register_ios_to_cbct(
+        p["ios_vertices"],
+        p["ios_faces"],
+        (p["cbct_surface_vertices"], p["cbct_surface_faces"]),
+        fit_landmarks_ios=p["fit_landmarks_ios"],
+        fit_landmarks_cbct=p["fit_landmarks_cbct"],
+        eval_landmarks_ios=p["eval_landmarks_ios"],
+        eval_landmarks_cbct=p["eval_landmarks_cbct"],
+        reference_tooth_count=p["tooth_count"],
+        config=COARSE_INIT_REG_CONFIG,
     )
 
     assert_rigid(res.transform_ios_to_cbct, name="res.transform_ios_to_cbct")
@@ -334,10 +520,11 @@ def test_contract_scale_distortion_must_fail_gate():
     assert_rigid(res.transform_ios_to_cbct, name="res.transform_ios_to_cbct")
     assert res.gate.passed is False
     assert len(res.gate.failed_gates) >= 1
+    assert res.estimated_scale == pytest.approx(1.0 / 1.15, rel=0.05)
 
 
 @_XFAIL_A3_03
-@pytest.mark.parametrize("bad_scale", [1000.0, 1.0 / 25.4])
+@pytest.mark.parametrize("bad_scale", [1000.0, 0.001, 1.0 / 25.4])
 def test_contract_unit_mismatch_must_fail_gate(bad_scale: float):
     p = make_ios_cbct_phantom(scale_factor=bad_scale, seed=5)
     res = register_ios_to_cbct(
@@ -411,39 +598,16 @@ def test_contract_collinear_landmarks_must_fail_gate():
 
 
 @_XFAIL_A3_03
-def test_contract_inverted_winding_handled_cleanly_and_passes_tre():
-    p = make_ios_cbct_phantom(invert_winding=True, noise_sd_mm=0.05, seed=8)
-    res = register_ios_to_cbct(
-        p["ios_vertices"],
-        p["ios_faces"],
-        (p["cbct_surface_vertices"], p["cbct_surface_faces"]),
-        fit_landmarks_ios=p["fit_landmarks_ios"],
-        fit_landmarks_cbct=p["fit_landmarks_cbct"],
-        eval_landmarks_ios=p["eval_landmarks_ios"],
-        eval_landmarks_cbct=p["eval_landmarks_cbct"],
-        reference_tooth_count=p["tooth_count"],
-        config=SYNTH_REG_CONFIG,
-    )
-
-    assert_rigid(res.transform_ios_to_cbct, name="res.transform_ios_to_cbct")
-    assert res.gate.passed is True
-    assert res.heldout_tre_mm is not None
-    pred_eval = apply(res.transform_ios_to_cbct, p["eval_landmarks_ios"])
-    assert _rms_tre(pred_eval, p["eval_landmarks_cbct"]) <= THAM_SO_MO_MAX_TRE_MM
-
-
-@_XFAIL_A3_03
-def test_contract_nonfinite_and_empty_inputs_raise_registration_error():
+def test_contract_fail_closed_invalid_inputs_and_config_raise_registration_error():
     p = make_ios_cbct_phantom(seed=9)
     surf = (p["cbct_surface_vertices"], p["cbct_surface_faces"])
 
+    # 1. NaN / Inf / rỗng trên lưới IOS và fit_landmarks
     bad_verts = p["ios_vertices"].copy()
     bad_verts[0, 0] = np.nan
     with pytest.raises(RegistrationError):
         register_ios_to_cbct(
-            bad_verts,
-            p["ios_faces"],
-            surf,
+            bad_verts, p["ios_faces"], surf,
             fit_landmarks_ios=p["fit_landmarks_ios"],
             fit_landmarks_cbct=p["fit_landmarks_cbct"],
             config=SYNTH_REG_CONFIG,
@@ -453,9 +617,7 @@ def test_contract_nonfinite_and_empty_inputs_raise_registration_error():
     bad_lm[0, 1] = np.inf
     with pytest.raises(RegistrationError):
         register_ios_to_cbct(
-            p["ios_vertices"],
-            p["ios_faces"],
-            surf,
+            p["ios_vertices"], p["ios_faces"], surf,
             fit_landmarks_ios=bad_lm,
             fit_landmarks_cbct=p["fit_landmarks_cbct"],
             config=SYNTH_REG_CONFIG,
@@ -471,21 +633,180 @@ def test_contract_nonfinite_and_empty_inputs_raise_registration_error():
             config=SYNTH_REG_CONFIG,
         )
 
+    # 2. Lệch số cặp fit_landmarks
+    with pytest.raises(RegistrationError):
+        register_ios_to_cbct(
+            p["ios_vertices"], p["ios_faces"], surf,
+            fit_landmarks_ios=p["fit_landmarks_ios"][:-1],
+            fit_landmarks_cbct=p["fit_landmarks_cbct"],
+            config=SYNTH_REG_CONFIG,
+        )
+
+    # 3. Truyền lẻ một phía eval_landmarks_*
+    with pytest.raises(RegistrationError):
+        register_ios_to_cbct(
+            p["ios_vertices"], p["ios_faces"], surf,
+            fit_landmarks_ios=p["fit_landmarks_ios"],
+            fit_landmarks_cbct=p["fit_landmarks_cbct"],
+            eval_landmarks_ios=p["eval_landmarks_ios"],
+            eval_landmarks_cbct=None,
+            config=SYNTH_REG_CONFIG,
+        )
+
+    with pytest.raises(RegistrationError):
+        register_ios_to_cbct(
+            p["ios_vertices"], p["ios_faces"], surf,
+            fit_landmarks_ios=p["fit_landmarks_ios"],
+            fit_landmarks_cbct=p["fit_landmarks_cbct"],
+            eval_landmarks_ios=None,
+            eval_landmarks_cbct=p["eval_landmarks_cbct"],
+            config=SYNTH_REG_CONFIG,
+        )
+
+    # 4. cbct_surface rỗng hoặc chứa NaN
+    with pytest.raises(RegistrationError):
+        register_ios_to_cbct(
+            p["ios_vertices"], p["ios_faces"],
+            (np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)),
+            fit_landmarks_ios=p["fit_landmarks_ios"],
+            fit_landmarks_cbct=p["fit_landmarks_cbct"],
+            config=SYNTH_REG_CONFIG,
+        )
+
+    bad_cbct_v = p["cbct_surface_vertices"].copy()
+    bad_cbct_v[0, 2] = np.nan
+    with pytest.raises(RegistrationError):
+        register_ios_to_cbct(
+            p["ios_vertices"], p["ios_faces"],
+            (bad_cbct_v, p["cbct_surface_faces"]),
+            fit_landmarks_ios=p["fit_landmarks_ios"],
+            fit_landmarks_cbct=p["fit_landmarks_cbct"],
+            config=SYNTH_REG_CONFIG,
+        )
+
+    # 5. RegistrationConfig âm / NaN / bool
+    for bad_cfg in (
+        dataclasses.replace(SYNTH_REG_CONFIG, max_heldout_tre_mm=-0.1),
+        dataclasses.replace(SYNTH_REG_CONFIG, max_surface_rms_mm=float("nan")),
+        dataclasses.replace(SYNTH_REG_CONFIG, min_reference_teeth=True),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(RegistrationError):
+            register_ios_to_cbct(
+                p["ios_vertices"], p["ios_faces"], surf,
+                fit_landmarks_ios=p["fit_landmarks_ios"],
+                fit_landmarks_cbct=p["fit_landmarks_cbct"],
+                config=bad_cfg,
+            )
+
+
+# ===========================================================================
+# Phần 3: Contract tests cô lập TỪNG cổng trong evaluate_registration_gates
+# ===========================================================================
+
 
 @_XFAIL_A3_03
-def test_contract_evaluate_registration_gates_rejects_reflection_and_missing_metrics():
-    report = evaluate_registration_gates(
-        config=SYNTH_REG_CONFIG,
-        det_rotation=-1.0,
-        estimated_scale=1.0,
-        landmark_pairs=6,
-        landmark_spread_ratio=0.5,
-        icp_fitness=None,
-        surface_rms_mm=None,
-        landmark_drift_mm=None,
-        heldout_tre_mm=None,
-        reference_tooth_count=11,
-        require_heldout_tre=True,
-    )
+def test_contract_gates_pass_when_all_metrics_within_thresholds():
+    report = evaluate_registration_gates(**_passing_gate_kwargs())
+    assert report.passed is True
+    assert report.failed_gates == ()
+
+
+@_XFAIL_A3_03
+def test_contract_gates_low_surface_rms_with_high_heldout_tre_must_fail():
+    kw = _passing_gate_kwargs()
+    kw["surface_rms_mm"] = 0.05  # RMS rất thấp nhưng held-out TRE vượt ngưỡng!
+    kw["heldout_tre_mm"] = THAM_SO_MO_MAX_TRE_MM + 0.25
+    report = evaluate_registration_gates(**kw)
+    assert report.passed is False
+    assert len(report.failed_gates) >= 1
+
+
+@_XFAIL_A3_03
+@pytest.mark.parametrize("bad_det", [-1.0, 0.5, float("nan"), float("inf")])
+def test_contract_gates_reflection_or_non_unit_det_alone_fails(bad_det: float):
+    kw = _passing_gate_kwargs()
+    kw["det_rotation"] = bad_det
+    report = evaluate_registration_gates(**kw)
+    assert report.passed is False
+    assert len(report.failed_gates) >= 1
+
+
+@_XFAIL_A3_03
+@pytest.mark.parametrize("bad_scale", [1.15, 1.0 / 1.15, 1000.0, 0.001, 25.4, 1.0 / 25.4])
+def test_contract_gates_scale_mismatch_alone_fails(bad_scale: float):
+    kw = _passing_gate_kwargs()
+    kw["estimated_scale"] = bad_scale
+    report = evaluate_registration_gates(**kw)
+    assert report.passed is False
+    assert len(report.failed_gates) >= 1
+
+
+@_XFAIL_A3_03
+def test_contract_gates_low_icp_fitness_alone_fails():
+    kw = _passing_gate_kwargs()
+    kw["icp_fitness"] = THAM_SO_MO_MIN_ICP_FITNESS - 0.15
+    report = evaluate_registration_gates(**kw)
+    assert report.passed is False
+    assert len(report.failed_gates) >= 1
+
+
+@_XFAIL_A3_03
+def test_contract_gates_high_surface_rms_alone_fails():
+    kw = _passing_gate_kwargs()
+    kw["surface_rms_mm"] = THAM_SO_MO_MAX_SURFACE_RMS_MM + 0.20
+    report = evaluate_registration_gates(**kw)
+    assert report.passed is False
+    assert len(report.failed_gates) >= 1
+
+
+@_XFAIL_A3_03
+def test_contract_gates_high_landmark_drift_alone_fails():
+    kw = _passing_gate_kwargs()
+    kw["landmark_drift_mm"] = THAM_SO_MO_MAX_LANDMARK_DRIFT_MM + 0.40
+    report = evaluate_registration_gates(**kw)
+    assert report.passed is False
+    assert len(report.failed_gates) >= 1
+
+
+@_XFAIL_A3_03
+@pytest.mark.parametrize(
+    "field,bad_val",
+    [
+        ("landmark_pairs", THAM_SO_MO_MIN_LANDMARK_PAIRS - 1),
+        ("landmark_spread_ratio", THAM_SO_MO_MIN_LANDMARK_SPREAD_RATIO - 0.05),
+        ("reference_tooth_count", THAM_SO_MO_MIN_REFERENCE_TEETH - 1),
+        ("icp_converged", False),
+    ],
+)
+def test_contract_gates_structural_and_convergence_gates_fail_alone(field: str, bad_val):
+    kw = _passing_gate_kwargs()
+    kw[field] = bad_val
+    report = evaluate_registration_gates(**kw)
+    assert report.passed is False
+    assert len(report.failed_gates) >= 1
+
+
+@_XFAIL_A3_03
+@pytest.mark.parametrize(
+    "field,bad_val",
+    [
+        ("estimated_scale", None),
+        ("estimated_scale", float("nan")),
+        ("landmark_spread_ratio", None),
+        ("landmark_spread_ratio", float("inf")),
+        ("icp_fitness", None),
+        ("icp_fitness", float("nan")),
+        ("surface_rms_mm", None),
+        ("surface_rms_mm", float("inf")),
+        ("landmark_drift_mm", None),
+        ("landmark_drift_mm", float("nan")),
+        ("heldout_tre_mm", None),
+        ("heldout_tre_mm", float("nan")),
+    ],
+)
+def test_contract_gates_missing_or_nonfinite_metrics_fail_closed(field: str, bad_val):
+    kw = _passing_gate_kwargs()
+    kw[field] = bad_val
+    report = evaluate_registration_gates(**kw)
     assert report.passed is False
     assert len(report.failed_gates) >= 1
