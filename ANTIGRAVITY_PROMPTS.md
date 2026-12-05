@@ -28,41 +28,28 @@ Xong mỗi WP: python -m pytest -q toàn bộ pass → commit trên wp/<ID> → 
 Bắt đầu: liệt kê các WP ready bạn sẽ chạy song song, gán model, rồi chạy.
 ```
 
-## 2. Prompt nhóm — SÓNG 3 (Lead mở 05/12 sau khi merge 12 nhánh sóng 2)
+## 2. Prompt nhóm — SÓNG 4 (Lead mở 05/12 sau khi merge 13 nhánh sóng 3)
 
-Sóng 1–2 đã ở `main` (xem `TASK_BOARD.md` §1). Worktree mới tạo từ `main` mới nhất; nhánh trả về sửa thì `git merge main` trước. Mỗi prompt bắt đầu bằng: *"Đọc PROJECT_CONTEXT.md, AGENTS.md, ENVIRONMENT.md, TASK_BOARD.md (dòng của bạn) trước. Làm trong worktree ../implantvn-wt/<ID>, nhánh wp/<ID>."*
+Sóng 1–3 đã ở `main`. Worktree mới tạo từ `main` mới nhất. Mỗi prompt bắt đầu bằng: *"Đọc PROJECT_CONTEXT.md, AGENTS.md, ENVIRONMENT.md, TASK_BOARD.md (dòng của bạn) trước. Làm trong worktree ../implantvn-wt/<ID>, nhánh wp/<ID>."* Quy tắc Lead: mỗi số đo lâm sàng chỉ có MỘT cài đặt (ivn/geom hoặc ivn/sinus); module khác gọi lại, không tự đo.
 
-**Ưu tiên 1 — A5-04 FIX (Carbon rồi Neon, nhánh cũ wp/A5-04)**
+**Ưu tiên 1 — A10-07 (Hydrogen)**
 ```
-git merge main. Làm outputs/agent_mailbox/to_neon/A5-04_FIX.md: bước 1 Carbon viết tests/test_planner_equivalence.py (commit riêng); bước 2 Neon cho planner gọi thẳng ivn.geom.geometry và ivn.sinus, xóa các hàm đo trùng; tăng tốc theo lô chỉ đặt trong ivn/geom/batch.py (mới). Không sửa ivn/geom/geometry.py.
-```
-
-**A3 — độ bền registration (Carbon rồi Neon, wp/A3-03b)**
-```
-Làm outputs/agent_mailbox/to_carbon/A3-03b.md. Cần đổi ý nghĩa cổng hoặc thêm trường RegistrationConfig thì viết A3-03b_ASK.md trước. Code lõi: Claude review từng dòng.
+wp/A10-07: tạo ivn/geom/dicom_write.py với hàm write_dicom(path, ds) gọi pydicom.dcmwrite đúng đối số cho cả pydicom 2.4 (Python 3.9, Slicer 5.8) và pydicom ≥3.0; thay 3 chỗ gọi dcmwrite trong ivn/geom/phantom.py, phantom_sinus.py, phantom_ios.py. Chạy python scripts/test_py39.py (phải 0 failed, 0 error) và pytest venv chính. Ghi vào DONE phiên bản pydicom và matplotlib đi kèm Slicer 5.8 và 5.10 (có URL nguồn).
 ```
 
-**A5/A4/A6 — hình học**
+**Lõi (Neon implement, Carbon kiểm)**
 ```
-(1) Neon — A5-03b, wp/A5-03b: implement ivn/crown.py cho pass tests/contracts/test_wp08_crown.py (đã duyệt), gỡ xfail, thêm tests/test_crown_extra.py. Carbon kiểm chéo (A5-03bR).
-(2) A4-03, wp/A4-03: bước 1 Carbon viết tests/geom/test_f05_ext.py (đáp án giải tích: thành xương ngoài/trong theo độ sâu, clearance chân răng kế cận, chiều cao tới ống/đáy xoang theo trục implant); bước 2 Neon implement trong ivn/geom/geometry.py bằng LabelMap. Không ngưỡng mặc định.
-(3) Carbon — A6-01, wp/A6-01: ivn/sinus_lift.py (stub) + tests/contracts/test_wp11b_sinus_lift.py (xfail strict) dùng phantom xoang A2-03 và occupancy A4-02. Neon kiểm chéo. KHÔNG implement.
-(4) A6-02, wp/A6-02: Carbon viết tests/test_graft_region.py trước; Neon implement ivn/graft_region.py (mesh kín do bác sĩ vẽ → occupancy trên lưới Volume, thể tích khớp giải tích ±3%).
-(5) A2-04b, wp/A2-04b: Carbon sửa tests/contracts/test_wp04b_sinus.py để gọi thiếu affine phải lỗi; Neon sửa ivn/sinus.py: ndarray trần không affine → SinusError.
-```
-
-**A7/A8 — Decision Engine quanh lõi**
-```
-(1) Carbon — A7-03 = outputs/agent_mailbox/to_carbon/I019.md (contract adapter planner → Candidate; adapter dùng cùng hàm đo với planner). Neon kiểm chéo.
-(2) Neon — A7-04, wp/A7-04: ivn/options.py + tests/test_options.py: DecisionResult → phương án trình bày qua ivn.review; không trọng số, không nhãn "tốt nhất", giữ ordering_rule.
-(3) Neon — A8-01 = outputs/agent_mailbox/to_neon/I015.md (scripts/ekb_report.py).
-(4) Neon — A8-02, wp/A8-02: kho tri thức nằm cases/<id>/plan/; thêm salt bí mật theo ca (không ghi vào manifest) cho original_name_sha256; tests/test_case_kb_link.py.
+(1) A6-01b, wp/A6-01b: implement ivn/sinus_lift.py cho pass tests/contracts/test_wp11b_sinus_lift.py (đã duyệt), gỡ xfail; dùng ivn.sinus và ivn.geom, không tự đo lại. Carbon kiểm A6-01bR.
+(2) A7-03b, wp/A7-03b: implement ivn/decision/adapter.py cho pass tests/contracts/test_de03_adapter.py (đã duyệt), gỡ xfail; metric lấy từ cùng hàm với planner. Carbon kiểm I019bR.
+(3) A2-04c, wp/A2-04c: bước 1 Carbon viết tests/test_rbh_equivalence.py (≥30 trục/điểm ngẫu nhiên, có/không niêm mạc: residual_bone_height == axial_height_to_structure ±1e-6); bước 2 Neon cho ivn/sinus.py gọi lại hàm lõi trong ivn/geom (hoặc ngược lại nếu Lead đồng ý qua ASK), không sửa geometry.py trừ khi viết ASK.
+(4) A5-04c, wp/A5-04c: planner dùng bone_wall_profile (A4-03); xóa directional_buccolingual_half_widths khỏi ivn/geom/batch.py; test tương đương vẫn 0 lệch.
 ```
 
-**A9/A10 — Slicer, môi trường**
+**Tích hợp + hợp đồng mới**
 ```
-(1) Hydrogen — A9-08, wp/A9-08: slicer/ImplantVN/decision_panel.py theo docs/specs/WP16b_decision_panel_SPEC.md + slicer/ImplantVN/tests/test_decision_panel.py.
-(2) Hydrogen — A10-06, wp/A10-06: scripts/test_py39.py tạo venv Python 3.9 + numpy 1.26.4 + scipy/pydicom tương thích, chạy pytest tests và slicer/ImplantVN/tests; dán kết quả (kể cả test lỗi) vào DONE. Không sửa code ivn/.
+(1) Carbon — A10-03, wp/A10-03: tests/e2e/test_e2e_r46_r16.py: phantom R46 + R16 → plan_candidates → decide (config duyệt bởi SYNTHETIC-REVIEWER-1) → options → KnowledgeBase.for_case (review giả lập) → ekb_report → report_pdf. Chạy < 5 phút.
+(2) Carbon — A3-04, wp/A3-04: ivn/geom/phantom_bite.py (mới) + ivn/bite.py (stub) + tests/contracts/test_wp07c_bite.py (xfail strict) cho ghép hàm trên–dưới theo bite scan. KHÔNG sửa phantom_ios.py. Neon kiểm chéo. Không implement.
+(3) Hydrogen — A9-08b, wp/A9-08b: decision_panel.py gọi ivn.decision.model._validate_reviewer, bỏ bộ đọc reviewers.json riêng; danh sách hỏng → từ chối.
 ```
 
 ## 3. Khi Lead trả về CHANGES-REQUESTED

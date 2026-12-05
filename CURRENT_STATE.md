@@ -1,6 +1,6 @@
 # CURRENT_STATE.md — tiến độ thật (Lead kiểm bằng code + test, 05/12/2026)
 
-`main` = merge sóng 2 (05/12, sau `1059a93`). **pytest: 891 passed (gồm 23 test vỏ Slicer), 59 xfailed, 0 warning** (59 xfail = contract mão chờ A5-03b), chạy độc lập trong container của Lead trên cây code trùng sha256 với `main`. Sóng 2 đã thêm: Decision Engine/KB sau sửa (A7-01F), `ivn/reg.py`, `ivn/sinus.py`, crop ROI (A4-02), seg_runner (mock), vỏ Slicer, PDF, giải thích LLM. Chi tiết theo WP: `TASK_BOARD.md` §1. Bảng dưới có thể chậm hơn TASK_BOARD; khi lệch, TASK_BOARD thắng.
+`main` = merge sóng 3 (05/12). **pytest (venv chính, Python 3.13 của Lead): xem dòng cuối DECISIONS 05/12; Python 3.9 + pydicom 2.4: 148 test lỗi do `enforce_file_format` (A10-07).** Sóng 3 thêm: planner, mão ảo, độ bền registration, F05 mở rộng, vùng ghép vẽ tay, options, báo cáo kho tri thức, salt theo ca, bảng quyết định Slicer; contract nâng xoang + adapter. Mọi kết quả vẫn là synthetic. Chi tiết theo WP: `TASK_BOARD.md` §1 (khi lệch, TASK_BOARD thắng).
 
 Mức: **①** đã implement + có test chạy đạt · **②** đã implement, chưa test · **③** mới có thiết kế/tài liệu · **④** chưa có gì · **⑤** có lỗi đã biết / chưa xác minh.
 
