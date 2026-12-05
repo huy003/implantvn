@@ -1,16 +1,15 @@
 """F11 — Maxillary sinus floor elevation (crestal/internal vs lateral window) simulation.
 
-CURRENT STATUS: STUB ONLY for WP A6-01 (contract author role).
-Implementation belongs to WP A6-01b after Neon cross-check and Technical Lead review
-of this contract and ``tests/contracts/test_wp11b_sinus_lift.py``.
+Implemented for WP A6-01b against the approved WP A6-01 contract
+(``tests/contracts/test_wp11b_sinus_lift.py``).
 
 Core geometric and clinical-safety invariants:
 1. **Coordinate frame:** All coordinates, vectors, masks, and results are strictly
    in ``CBCT_LPS`` (mm). Never flip coordinate signs here (LPS <-> RAS belongs
    exclusively in ``ivn.frames``).
 2. **Bony sinus floor anchor (NOT air lumen boundary):**
-   - ``residual_bone_height_mm`` MUST be measured via
-     ``ivn.sinus.residual_bone_height`` strictly through the ``bone`` mask
+   - ``residual_bone_height_mm`` is measured strictly via
+     ``ivn.sinus.residual_bone_height`` through the ``bone`` mask
      (crestal bone surface to bony sinus floor cortical surface), NEVER to the
      air boundary when thickened Schneiderian mucosa is present.
    - The planned graft envelope is constructed strictly ABOVE the local bony
@@ -18,7 +17,7 @@ Core geometric and clinical-safety invariants:
      ``ivn.geom.geometry.rasterize_occupancy`` and
      ``ivn.geom.geometry.planned_augmentation``) — NEVER starting at the air
      boundary and NEVER intersecting ``graft_mask`` with an air-only
-     ``sinus_cavity`` mask when thickened Schneiderian mucosa is present!
+     ``sinus_cavity`` mask when thickened Schneiderian mucosa is present.
      Clinically, sinus floor elevation lifts the Schneiderian mucosa together
      with the sinus floor, placing graft directly above the bony floor.
 3. **Analytic graft envelope profiles and exact closed-form volumes:**
@@ -27,9 +26,7 @@ Core geometric and clinical-safety invariants:
    ``CBCT_LPS`` (mm), let ``w(p) = (p - p0) . a_hat`` be the signed axial
    coordinate and ``r(p) = ||(p - p0) - w(p) * a_hat||`` be the radial distance
    orthogonal to ``a_hat``. Let ``w_floor(u, v)`` denote the local bony sinus
-   floor surface coordinate along ``a_hat`` at lateral offset ``(u, v)``
-   (e.g. on ``ivn.geom.phantom_sinus`` with ``a_hat = (0, 0, 1)``,
-   ``z_floor(x, y) = 10 + 0.05*x^2 + 0.02*y^2``).
+   floor surface coordinate along ``a_hat`` at lateral offset ``(u, v)``.
    For ``r <= R`` (``R = spec.lift_radius_mm``) and ``H = spec.elevation_height_mm``:
    - ``shape == "cylinder"``: axial lift height ``h(r) = H``, occupying
      ``w_floor(u, v) < w <= w_floor(u, v) + H``.
@@ -45,26 +42,51 @@ Core geometric and clinical-safety invariants:
    ``error_budget_mm`` are mandatory caller-supplied inputs with NO clinical
    defaults. Never auto-select ``"crestal"`` vs ``"lateral"`` from hardcoded
    RBH cutoffs; honor ``spec.approach`` as explicitly chosen by the clinician.
-5. **Non-biological disclaimer:** ``not_a_biological_prediction`` MUST be
-   ``True``; ``note`` must clearly state that the volume is a planned geometric
+5. **Non-biological disclaimer:** ``not_a_biological_prediction`` is always
+   ``True``; ``note`` clearly states that the volume is a planned geometric
    elevation envelope rather than graft material quantity or biological bone
    regeneration prediction.
-6. **Memory & grid safety:** All masks MUST be validated ``LabelMap`` instances
-   matching ``vol.data.shape`` and ``vol.affine`` (reject bare ``np.ndarray``,
-   mismatched/shifted/flipped affines, wrong dtype/shape, or empty masks with
-   ``SinusLiftError``). Volume rasterization and Boolean subtraction MUST run
-   strictly on ROI-cropped blocks via ``rasterize_occupancy`` and
+6. **Memory & grid safety:** All masks are validated ``LabelMap`` instances
+   matching ``vol.data.shape`` and ``vol.affine`` (bare ``np.ndarray``,
+   mismatched/shifted/flipped affines, wrong dtype/shape, or empty masks fail
+   closed with ``SinusLiftError``). Volume rasterization and Boolean subtraction
+   run strictly on ROI-cropped blocks via ``rasterize_occupancy`` and
    ``planned_augmentation`` with NO full-volume float allocation, returning a
-   ROI-cropped ``CroppedMask`` (or ``LabelMap``) carrying the validated affine.
+   ROI-cropped ``CroppedMask`` carrying the validated affine.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Union
 
+import numpy as np
+from scipy import ndimage
+
 from ivn.geom.dicom_io import Volume
-from ivn.geom.geometry import CroppedMask
-from ivn.geom.grid import LabelMap
+from ivn.geom.geometry import CroppedMask, planned_augmentation, rasterize_occupancy
+from ivn.geom.grid import (
+    GeometryError,
+    LabelMap,
+    assert_affine_matches,
+    validate_voxel_affine,
+)
+from ivn.sinus import SinusError, residual_bone_height
+
+_AXIS_UNIT_TOL = 1e-3
+_FOV_INDEX_EPS = 1e-6
+_RAY_STEP_DEFAULT_MM = 0.05
+_GRID_RAY_STEP_MM = 0.10
+_MAX_GRID_HALF = 80
+_MAX_BATCH_SAMPLES = 150_000
+_BOUND_EPS_MM = 1e-6
+_VALID_APPROACHES = ("crestal", "lateral")
+_VALID_SHAPES = ("dome", "cylinder")
+_DISCLAIMER_NOTE = (
+    "Planned geometric maxillary sinus floor elevation envelope above the bony "
+    "sinus floor (CBCT_LPS); not graft material quantity and not a biological "
+    "bone regeneration or resorption prediction."
+)
 
 
 class SinusLiftError(Exception):
@@ -141,6 +163,909 @@ class SinusLiftResult:
     frame: str = "CBCT_LPS"
 
 
+# --- Internal validation helpers (fail-closed) -----------------------------
+
+
+def _validate_finite_float(value: object, name: str) -> float:
+    """Validate a finite, non-boolean real scalar and return ``float``."""
+    if isinstance(value, (bool, np.bool_)):
+        raise SinusLiftError(f"{name}: boolean value is not allowed")
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        out = float(value)
+    else:
+        raise SinusLiftError(
+            f"{name}: expected finite real number, got {type(value).__name__}"
+        )
+    if not math.isfinite(out):
+        raise SinusLiftError(f"{name}: value must be finite, got {value!r}")
+    return out
+
+
+def _validate_positive_float(value: object, name: str) -> float:
+    out = _validate_finite_float(value, name)
+    if out <= 0.0:
+        raise SinusLiftError(f"{name}: value must be > 0, got {out}")
+    return out
+
+
+def _validate_non_negative_float(value: object, name: str) -> float:
+    out = _validate_finite_float(value, name)
+    if out < 0.0:
+        raise SinusLiftError(f"{name}: value must be >= 0, got {out}")
+    return out
+
+
+def _validate_positive_int(value: object, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise SinusLiftError(f"{name}: boolean value is not allowed")
+    if not isinstance(value, (int, np.integer)):
+        raise SinusLiftError(
+            f"{name}: expected integer >= 1, got {type(value).__name__}"
+        )
+    out = int(value)
+    if out < 1:
+        raise SinusLiftError(f"{name}: value must be >= 1, got {out}")
+    return out
+
+
+def _validate_vec3(value: object, name: str) -> tuple[float, float, float]:
+    """Validate a 3-element vector of finite non-boolean real numbers."""
+    if value is None or isinstance(value, (str, bytes)):
+        raise SinusLiftError(
+            f"{name}: expected 3-element coordinate/vector, got {type(value).__name__}"
+        )
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.dtype(bool) or np.iscomplexobj(value):
+            raise SinusLiftError(f"{name}: boolean or complex array is not allowed")
+        if value.shape != (3,):
+            raise SinusLiftError(f"{name}: expected shape (3,), got {value.shape}")
+        items = (value[0].item(), value[1].item(), value[2].item())
+    else:
+        try:
+            seq = list(value)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise SinusLiftError(
+                f"{name}: expected 3-element sequence, got {type(value).__name__}"
+            ) from exc
+        if len(seq) != 3:
+            raise SinusLiftError(f"{name}: expected 3 elements, got {len(seq)}")
+        items = (seq[0], seq[1], seq[2])
+
+    return (
+        _validate_finite_float(items[0], f"{name}[0]"),
+        _validate_finite_float(items[1], f"{name}[1]"),
+        _validate_finite_float(items[2], f"{name}[2]"),
+    )
+
+
+def _validate_volume(
+    vol: object,
+) -> tuple[tuple[int, int, int], np.ndarray, tuple[float, float, float]]:
+    """Validate ``Volume`` shape, numeric dtype, affine (via ``ivn.geom.grid``), and spacing."""
+    if not isinstance(vol, Volume):
+        raise SinusLiftError(f"vol: expected Volume, got {type(vol).__name__}")
+    if not isinstance(vol.data, np.ndarray) or vol.data.ndim != 3:
+        raise SinusLiftError("vol.data: must be a 3D numpy.ndarray [k, j, i]")
+    if not (
+        np.issubdtype(vol.data.dtype, np.floating)
+        or np.issubdtype(vol.data.dtype, np.integer)
+    ):
+        raise SinusLiftError(
+            f"vol.data: must have real numeric dtype, got {vol.data.dtype}"
+        )
+    if any(int(dim) <= 0 for dim in vol.data.shape):
+        raise SinusLiftError(
+            f"vol.data: all dimensions must be > 0, got {vol.data.shape}"
+        )
+
+    try:
+        aff = validate_voxel_affine(vol.affine, name="vol.affine")
+    except GeometryError as exc:
+        raise SinusLiftError(str(exc)) from exc
+
+    spacing = _validate_vec3(vol.spacing, "vol.spacing")
+    if any(s <= 0.0 for s in spacing):
+        raise SinusLiftError(f"vol.spacing: all entries must be > 0, got {spacing}")
+
+    aff_norms = np.linalg.norm(aff[:3, :3], axis=0)
+    if not np.allclose(spacing, aff_norms, rtol=1e-3, atol=1e-5):
+        raise SinusLiftError(
+            f"vol.spacing {spacing} does not match vol.affine column norms "
+            f"{aff_norms.tolist()}"
+        )
+
+    vol_shape = (
+        int(vol.data.shape[0]),
+        int(vol.data.shape[1]),
+        int(vol.data.shape[2]),
+    )
+    return vol_shape, aff, spacing
+
+
+def _validate_label_map(
+    mask: object,
+    vol_shape: tuple[int, int, int],
+    vol_affine: np.ndarray,
+    name: str,
+) -> np.ndarray:
+    """Require a non-empty boolean ``LabelMap`` matching ``vol_shape`` and ``vol_affine``."""
+    if not isinstance(mask, LabelMap):
+        raise SinusLiftError(
+            f"{name}: expected LabelMap with validated affine, got {type(mask).__name__}"
+        )
+    if not isinstance(mask.data, np.ndarray) or mask.data.ndim != 3:
+        raise SinusLiftError(f"{name}: LabelMap.data must be a 3D bool ndarray")
+    if mask.data.dtype != np.dtype(bool):
+        raise SinusLiftError(
+            f"{name}: LabelMap.data must have dtype bool, got {mask.data.dtype}"
+        )
+    if mask.data.shape != vol_shape:
+        raise SinusLiftError(
+            f"{name}: shape {mask.data.shape} does not match volume {vol_shape}"
+        )
+    try:
+        assert_affine_matches(mask.affine, vol_affine, name)
+    except GeometryError as exc:
+        raise SinusLiftError(str(exc)) from exc
+    if not bool(mask.data.any()):
+        raise SinusLiftError(f"{name}: mask is empty — fail closed")
+    return mask.data
+
+
+def _validate_spec(
+    spec: object,
+) -> tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    np.ndarray,
+    float,
+    float,
+    str,
+    str,
+]:
+    """Validate ``SinusLiftPlanSpec`` fail-closed without any clinical defaults."""
+    if not isinstance(spec, SinusLiftPlanSpec):
+        raise SinusLiftError(
+            f"spec: expected SinusLiftPlanSpec, got {type(spec).__name__}"
+        )
+    if not isinstance(spec.frame, str) or spec.frame != "CBCT_LPS":
+        raise SinusLiftError(
+            f"spec.frame: must be 'CBCT_LPS', got {spec.frame!r}"
+        )
+    if not isinstance(spec.approach, str) or spec.approach not in _VALID_APPROACHES:
+        raise SinusLiftError(
+            f"spec.approach: must be one of {_VALID_APPROACHES}, got {spec.approach!r}"
+        )
+    if not isinstance(spec.shape, str) or spec.shape not in _VALID_SHAPES:
+        raise SinusLiftError(
+            f"spec.shape: must be one of {_VALID_SHAPES}, got {spec.shape!r}"
+        )
+
+    site_tuple = _validate_vec3(spec.site_lps, "spec.site_lps")
+    axis_tuple = _validate_vec3(spec.axis_lps, "spec.axis_lps")
+    axis_vec = np.array(axis_tuple, dtype=np.float64)
+    axis_norm = float(np.linalg.norm(axis_vec))
+    if abs(axis_norm - 1.0) > _AXIS_UNIT_TOL:
+        raise SinusLiftError(
+            f"spec.axis_lps: must be a unit vector (|norm - 1| <= {_AXIS_UNIT_TOL}), "
+            f"got norm={axis_norm:.6g}"
+        )
+    a_hat = axis_vec / axis_norm
+    axis_unit_tuple = (float(a_hat[0]), float(a_hat[1]), float(a_hat[2]))
+
+    elevation_height = _validate_positive_float(
+        spec.elevation_height_mm, "spec.elevation_height_mm"
+    )
+    lift_radius = _validate_positive_float(
+        spec.lift_radius_mm, "spec.lift_radius_mm"
+    )
+    return (
+        site_tuple,
+        axis_unit_tuple,
+        a_hat,
+        elevation_height,
+        lift_radius,
+        spec.approach,
+        spec.shape,
+    )
+
+
+# --- Low-memory 3D ray sampling & local bony floor surface tracking --------
+
+
+def _orthonormal_basis(a_hat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Build deterministic right-handed orthonormal vectors ``(u_hat, v_hat)`` orthogonal to ``a_hat``."""
+    helper = (
+        np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(float(a_hat[0])) < 0.9
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    u_hat = np.cross(a_hat, helper)
+    u_hat = u_hat / float(np.linalg.norm(u_hat))
+    v_hat = np.cross(a_hat, u_hat)
+    v_hat = v_hat / float(np.linalg.norm(v_hat))
+    return u_hat, v_hat
+
+
+def _sample_mask_trilinear(mask: np.ndarray, ijk: np.ndarray) -> np.ndarray:
+    """Trilinear interpolation of bool mask ``[k, j, i]`` at ``N`` points ``(i, j, k)`` (O(N) mem)."""
+    nk, nj, ni = mask.shape
+    ii = np.clip(ijk[:, 0], 0.0, float(ni - 1))
+    jj = np.clip(ijk[:, 1], 0.0, float(nj - 1))
+    kk = np.clip(ijk[:, 2], 0.0, float(nk - 1))
+
+    i0 = np.floor(ii).astype(np.intp)
+    j0 = np.floor(jj).astype(np.intp)
+    k0 = np.floor(kk).astype(np.intp)
+    i1 = np.minimum(i0 + 1, ni - 1)
+    j1 = np.minimum(j0 + 1, nj - 1)
+    k1 = np.minimum(k0 + 1, nk - 1)
+
+    wi = ii - i0
+    wj = jj - j0
+    wk = kk - k0
+    w0i = 1.0 - wi
+    w0j = 1.0 - wj
+    w0k = 1.0 - wk
+
+    return (
+        w0k * w0j * w0i * mask[k0, j0, i0]
+        + w0k * w0j * wi * mask[k0, j0, i1]
+        + w0k * wj * w0i * mask[k0, j1, i0]
+        + w0k * wj * wi * mask[k0, j1, i1]
+        + wk * w0j * w0i * mask[k1, j0, i0]
+        + wk * w0j * wi * mask[k1, j0, i1]
+        + wk * wj * w0i * mask[k1, j1, i0]
+        + wk * wj * wi * mask[k1, j1, i1]
+    )
+
+
+def _sample_mask_nearest(mask: np.ndarray, ijk: np.ndarray) -> np.ndarray:
+    """Nearest-neighbor lookup of bool mask ``[k, j, i]`` at ``N`` points ``(i, j, k)``."""
+    nk, nj, ni = mask.shape
+    ii = np.clip(np.rint(ijk[:, 0]).astype(np.intp), 0, ni - 1)
+    jj = np.clip(np.rint(ijk[:, 1]).astype(np.intp), 0, nj - 1)
+    kk = np.clip(np.rint(ijk[:, 2]).astype(np.intp), 0, nk - 1)
+    return mask[kk, jj, ii]
+
+
+def _ray_fov_slab_batch(
+    origins_ijk: np.ndarray,
+    d_ijk: np.ndarray,
+    vol_shape: tuple[int, int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact ray-box slab intersection ``[w_min, w_max]`` in voxel index space.
+
+    Parameters:
+        origins_ijk: Array of shape ``(M, 3)`` with ray origins in continuous ``(i, j, k)``.
+        d_ijk: Direction vector ``(3,)`` in continuous ``(i, j, k)`` per mm along ``a_hat``.
+        vol_shape: ``(nk, nj, ni)`` volume dimensions.
+
+    Returns:
+        ``(w_min, w_max, valid)`` each of shape ``(M,)``.
+    """
+    nk, nj, ni = vol_shape
+    max_idx = (float(ni - 1), float(nj - 1), float(nk - 1))
+    n_rays = origins_ijk.shape[0]
+    w_min = np.full(n_rays, -np.inf, dtype=np.float64)
+    w_max = np.full(n_rays, np.inf, dtype=np.float64)
+    valid = np.ones(n_rays, dtype=bool)
+
+    for dim in range(3):
+        orig = origins_ijk[:, dim]
+        dir_d = float(d_ijk[dim])
+        hi_d = max_idx[dim]
+        if abs(dir_d) < 1e-12:
+            valid &= (orig >= -_FOV_INDEX_EPS) & (orig <= hi_d + _FOV_INDEX_EPS)
+        else:
+            t1 = (0.0 - orig) / dir_d
+            t2 = (hi_d - orig) / dir_d
+            lo_t = np.minimum(t1, t2)
+            hi_t = np.maximum(t1, t2)
+            w_min = np.maximum(w_min, lo_t)
+            w_max = np.minimum(w_max, hi_t)
+
+    valid &= np.isfinite(w_min) & np.isfinite(w_max) & (w_max >= w_min - _FOV_INDEX_EPS)
+    return w_min, w_max, valid
+
+
+def _interp_crossing_down(ws: np.ndarray, vals: np.ndarray, idx_hi: int) -> float:
+    """Sub-step linear interpolation where ``vals`` crosses 0.5 downward between ``idx_hi`` and ``idx_hi + 1``."""
+    v0 = float(vals[idx_hi])
+    v1 = float(vals[idx_hi + 1])
+    frac = (v0 - 0.5) / (v0 - v1) if v0 > v1 else 0.5
+    frac = min(1.0, max(0.0, frac))
+    return float(ws[idx_hi] + frac * (ws[idx_hi + 1] - ws[idx_hi]))
+
+
+def _interp_crossing_up(ws: np.ndarray, vals: np.ndarray, idx_hi: int) -> float:
+    """Sub-step linear interpolation where ``vals`` crosses 0.5 upward between ``idx_hi - 1`` and ``idx_hi``."""
+    v0 = float(vals[idx_hi - 1])
+    v1 = float(vals[idx_hi])
+    frac = (0.5 - v0) / (v1 - v0) if v1 > v0 else 0.5
+    frac = min(1.0, max(0.0, frac))
+    return float(ws[idx_hi - 1] + frac * (ws[idx_hi] - ws[idx_hi - 1]))
+
+
+def _find_cavity_top(
+    ws: np.ndarray,
+    sinus_tri: np.ndarray,
+    in_sinus: np.ndarray,
+    start_idx: int,
+    stop_idx: int,
+    k_fov_hi: int,
+    w_fov_max: float,
+    dw: float,
+) -> tuple[bool, float | None]:
+    """Return ``(has_sinus, w_cavity_top)`` in ``[start_idx, stop_idx)``.
+
+    ``w_cavity_top`` is ``None`` when ``sinus_cavity`` continues past the scan window
+    before reaching ``w_fov_max``.
+    """
+    if start_idx >= stop_idx:
+        return False, None
+    window = in_sinus[start_idx:stop_idx]
+    if not bool(window.any()):
+        return False, None
+
+    last_rel = int(np.flatnonzero(window)[-1])
+    last_idx = start_idx + last_rel
+
+    # If the sinus cavity extends to the end of a truncated scan window (not FOV end),
+    # its true ceiling lies above ws[k_fov_hi].
+    if last_idx == k_fov_hi and stop_idx == k_fov_hi + 1 and float(ws[k_fov_hi]) < w_fov_max - dw:
+        return True, None
+
+    tri_window = sinus_tri[start_idx:stop_idx] >= 0.5
+    if bool(tri_window.any()):
+        tri_last = start_idx + int(np.flatnonzero(tri_window)[-1])
+        if tri_last + 1 <= k_fov_hi and float(sinus_tri[tri_last + 1]) < 0.5:
+            return True, _interp_crossing_down(ws, sinus_tri, tri_last)
+        return True, float(ws[tri_last])
+
+    return True, float(ws[last_idx])
+
+
+def _analyze_ray_profile(
+    ws: np.ndarray,
+    bone_tri: np.ndarray,
+    sinus_tri: np.ndarray,
+    sinus_near: np.ndarray,
+    w_pred: float,
+    h_req: float,
+    w_fov_min: float,
+    w_fov_max: float,
+    dw: float,
+) -> tuple[str, float, float | None, float | None]:
+    """Locate local bony sinus floor and superior bounds on one sampled ray.
+
+    Returns ``(status, w_floor, w_roof_bone, w_cavity_top)`` where ``status`` is:
+    - ``"ok"``: valid bony sinus floor facing ``sinus_cavity``.
+    - ``"extend"``: scan window was truncated before resolving floor, sinus, or roof;
+      caller should re-scan this ray across the full FOV.
+    - ``"invalid"``: no valid bony sinus floor facing ``sinus_cavity`` on this ray.
+    """
+    in_fov = (ws >= w_fov_min - _FOV_INDEX_EPS) & (ws <= w_fov_max + _FOV_INDEX_EPS)
+    fov_indices = np.flatnonzero(in_fov)
+    if fov_indices.size < 2:
+        return "invalid", math.nan, None, None
+
+    k_lo = int(fov_indices[0])
+    k_hi = int(fov_indices[-1])
+    at_fov_lo = float(ws[k_lo]) <= w_fov_min + dw + _FOV_INDEX_EPS
+    at_fov_hi = float(ws[k_hi]) >= w_fov_max - dw - _FOV_INDEX_EPS
+
+    in_bone = bone_tri >= 0.5
+    in_sinus = (sinus_tri >= 0.5) | sinus_near
+
+    # Closest sample inside [k_lo, k_hi] to w_pred.
+    m = int(np.searchsorted(ws[k_lo : k_hi + 1], w_pred))
+    if m <= 0:
+        m_idx = k_lo
+    elif m >= (k_hi - k_lo + 1):
+        m_idx = k_hi
+    else:
+        cand_lo = k_lo + m - 1
+        cand_hi = k_lo + m
+        m_idx = cand_lo if abs(float(ws[cand_lo]) - w_pred) <= abs(float(ws[cand_hi]) - w_pred) else cand_hi
+
+    idx_exit: int | None = None
+
+    if bool(in_bone[m_idx]):
+        idx = m_idx
+        while idx < k_hi and bool(in_bone[idx + 1]):
+            idx += 1
+        if idx >= k_hi:
+            return ("invalid" if at_fov_hi else "extend"), math.nan, None, None
+        idx_exit = idx
+    else:
+        # Walk downward from w_pred to reach the superior surface of subantral bone.
+        idx = m_idx
+        while idx > k_lo and not bool(in_bone[idx]):
+            idx -= 1
+        if bool(in_bone[idx]):
+            if idx >= k_hi:
+                return ("invalid" if at_fov_hi else "extend"), math.nan, None, None
+            idx_exit = idx
+        elif not at_fov_lo:
+            return "extend", math.nan, None, None
+        else:
+            # Fallback for ultra-thin subantral bone where w_pred dipped slightly below crest:
+            # search upward from m_idx for the first bone segment facing sinus_cavity.
+            ahead = np.flatnonzero(in_bone[m_idx + 1 : k_hi + 1])
+            if ahead.size == 0:
+                return ("invalid" if at_fov_hi else "extend"), math.nan, None, None
+            b_start = m_idx + 1 + int(ahead[0])
+            b_end = b_start
+            while b_end < k_hi and bool(in_bone[b_end + 1]):
+                b_end += 1
+            if b_end >= k_hi:
+                return ("invalid" if at_fov_hi else "extend"), math.nan, None, None
+            idx_exit = b_end
+
+    w_floor = _interp_crossing_down(ws, bone_tri, idx_exit)
+
+    # Identify first superior bone above w_floor (sinus roof or lateral/medial wall).
+    tail_bone = np.flatnonzero(in_bone[idx_exit + 1 : k_hi + 1])
+    if tail_bone.size > 0:
+        next_bone_idx = idx_exit + 1 + int(tail_bone[0])
+        w_roof_bone: float | None = _interp_crossing_up(ws, bone_tri, next_bone_idx)
+    else:
+        next_bone_idx = k_hi + 1
+        w_roof_bone = None
+
+    has_sinus, w_cavity_top = _find_cavity_top(
+        ws, sinus_tri, in_sinus, idx_exit + 1, next_bone_idx, k_hi, w_fov_max, dw
+    )
+
+    if not has_sinus:
+        # If no roof bone was seen and our scan stopped short of w_fov_max, thick mucosa
+        # may place the air lumen above ws[k_hi] -> extend to full FOV before rejecting.
+        if w_roof_bone is None and not at_fov_hi:
+            return "extend", math.nan, None, None
+        return "invalid", math.nan, None, None
+
+    # If the planned lift top exceeds the truncated scan window and no roof/ceiling was
+    # encountered yet, extend the scan to verify superior roof/ceiling bounds.
+    if not at_fov_hi and (w_floor + h_req) > float(ws[k_hi]) - dw:
+        if w_roof_bone is None and w_cavity_top is None:
+            return "extend", math.nan, None, None
+
+    return "ok", w_floor, w_roof_bone, w_cavity_top
+
+
+def _sample_single_ray_full_fov(
+    origin_ijk: np.ndarray,
+    d_ijk: np.ndarray,
+    bone_arr: np.ndarray,
+    sinus_arr: np.ndarray,
+    w_fov_min: float,
+    w_fov_max: float,
+    dw: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Sample a single ray across its entire in-FOV span ``[w_fov_min, w_fov_max]``."""
+    span = max(0.0, w_fov_max - w_fov_min)
+    n_steps = max(2, int(math.ceil(span / dw)) + 1)
+    ws = np.linspace(w_fov_min, w_fov_max, n_steps, dtype=np.float64)
+    ijk = origin_ijk[None, :] + ws[:, None] * d_ijk[None, :]
+    bone_tri = _sample_mask_trilinear(bone_arr, ijk)
+    sinus_tri = _sample_mask_trilinear(sinus_arr, ijk)
+    sinus_near = _sample_mask_nearest(sinus_arr, ijk)
+    return ws, bone_tri, sinus_tri, sinus_near
+
+
+def _check_column_bounds(
+    w_floor: float,
+    h_val: float,
+    w_fov_min: float,
+    w_fov_max: float,
+    w_roof_bone: float | None,
+    w_cavity_top: float | None,
+) -> None:
+    """Enforce FOV, superior bony sinus roof, and sinus cavity ceiling bounds fail-closed."""
+    w_top = w_floor + h_val
+    if w_floor < w_fov_min - _FOV_INDEX_EPS or w_top > w_fov_max + _FOV_INDEX_EPS:
+        raise SinusLiftError(
+            "Planned sinus lift envelope exceeds volume FOV — fail closed"
+        )
+    if h_val > 0.0:
+        if w_roof_bone is not None and w_top > w_roof_bone + _BOUND_EPS_MM:
+            raise SinusLiftError(
+                "Planned sinus lift envelope exceeds or intersects superior sinus roof bone — fail closed"
+            )
+        if w_cavity_top is not None and w_top > w_cavity_top + _BOUND_EPS_MM:
+            raise SinusLiftError(
+                "Planned sinus lift envelope exceeds superior sinus cavity ceiling — fail closed"
+            )
+
+
+def _trace_central_bounds(
+    site_ijk: np.ndarray,
+    d_ijk: np.ndarray,
+    bone_arr: np.ndarray,
+    sinus_arr: np.ndarray,
+    vol_shape: tuple[int, int, int],
+    w_floor_0: float,
+    elevation_height: float,
+    dw: float,
+) -> tuple[float | None, float | None]:
+    """Trace central ray across full FOV to verify superior roof/ceiling and seed scan span."""
+    w_fmin_arr, w_fmax_arr, valid_arr = _ray_fov_slab_batch(
+        site_ijk[None, :], d_ijk, vol_shape
+    )
+    if not bool(valid_arr[0]):
+        raise SinusLiftError("Central sinus lift ray does not intersect volume FOV")
+
+    w_fmin = float(w_fmin_arr[0])
+    w_fmax = float(w_fmax_arr[0])
+    ws, bone_tri, sinus_tri, sinus_near = _sample_single_ray_full_fov(
+        site_ijk, d_ijk, bone_arr, sinus_arr, w_fmin, w_fmax, dw
+    )
+    status, _w_f_check, w_roof_0, w_cav_top_0 = _analyze_ray_profile(
+        ws, bone_tri, sinus_tri, sinus_near, w_floor_0, elevation_height, w_fmin, w_fmax, dw
+    )
+    if status != "ok":
+        raise SinusLiftError(
+            "Central ray does not present a valid bony sinus floor facing sinus_cavity"
+        )
+
+    _check_column_bounds(
+        w_floor_0, elevation_height, w_fmin, w_fmax, w_roof_0, w_cav_top_0
+    )
+    return w_roof_0, w_cav_top_0
+
+
+def _height_profile(shape: str, elevation_height: float, lift_radius: float, r: float) -> float:
+    if r >= lift_radius:
+        return elevation_height if shape == "cylinder" else 0.0
+    if shape == "cylinder":
+        return elevation_height
+    frac = max(0.0, 1.0 - (r * r) / (lift_radius * lift_radius))
+    return elevation_height * frac
+
+
+def _build_floor_surface_and_check_bounds(
+    p0: np.ndarray,
+    a_hat: np.ndarray,
+    u_hat: np.ndarray,
+    v_hat: np.ndarray,
+    inv_aff: np.ndarray,
+    bone_arr: np.ndarray,
+    sinus_arr: np.ndarray,
+    vol_shape: tuple[int, int, int],
+    spacing: tuple[float, float, float],
+    w_crest_0: float,
+    w_floor_0: float,
+    w_cavity_top_0: float | None,
+    elevation_height: float,
+    lift_radius: float,
+    shape: str,
+) -> tuple[np.ndarray, float, float, float, float]:
+    """Track local bony sinus floor ``w_floor(u, v)`` via ring BFS and verify all bounds.
+
+    Returns ``(w_floor_grid, u0, du, w_floor_min_interior, w_top_max_interior)``.
+    """
+    min_sp = float(min(spacing))
+    max_sp = float(max(spacing))
+    dw = min(_GRID_RAY_STEP_MM, 0.35 * min_sp)
+
+    d_ijk = inv_aff[:3, :3] @ a_hat
+    p0_ijk = inv_aff[:3, :3] @ p0 + inv_aff[:3, 3]
+    u_ijk = inv_aff[:3, :3] @ u_hat
+    v_ijk = inv_aff[:3, :3] @ v_hat
+
+    # Fast-fail O(1) FOV check on the lift perimeter circle r == R before BFS tracing.
+    n_perim = max(64, int(math.ceil(2.0 * math.pi * lift_radius / (0.5 * min_sp))))
+    angles = np.linspace(0.0, 2.0 * math.pi, n_perim, endpoint=False)
+    pu = lift_radius * np.cos(angles)
+    pv = lift_radius * np.sin(angles)
+    perim_base_ijk = (
+        p0_ijk[None, :]
+        + pu[:, None] * u_ijk[None, :]
+        + pv[:, None] * v_ijk[None, :]
+    )
+    _pf_min, _pf_max, perim_fov_ok = _ray_fov_slab_batch(
+        perim_base_ijk, d_ijk, vol_shape
+    )
+    if not bool(perim_fov_ok.all()):
+        raise SinusLiftError(
+            "Planned sinus lift disk extends outside volume FOV — fail closed"
+        )
+
+    target_du = min(0.75 * min_sp, lift_radius / 6.0)
+    target_du = max(target_du, 1e-3)
+    pad_uv = max(max_sp, 2.0 * target_du)
+    half_span = lift_radius + pad_uv
+    n_half = min(_MAX_GRID_HALF, max(6, int(math.ceil(half_span / target_du))))
+    du = half_span / float(n_half)
+    n_grid = 2 * n_half + 1
+    u0 = -float(n_half) * du
+
+    coords_1d = u0 + np.arange(n_grid, dtype=np.float64) * du
+    uu, vv = np.meshgrid(coords_1d, coords_1d, indexing="ij")
+    rr = np.hypot(uu, vv)
+
+    # Interior nodes strictly covered by the planned lift disk r <= R.
+    interior_mask = rr <= (lift_radius + 1e-9)
+    # Active nodes include all 4 corners of any cell intersecting r <= R.
+    active_radius = lift_radius + math.sqrt(2.0) * du + 1e-9
+    active_mask = rr <= active_radius
+
+    w_floor_grid = np.full((n_grid, n_grid), np.nan, dtype=np.float64)
+    valid_grid = np.zeros((n_grid, n_grid), dtype=bool)
+    w_floor_grid[n_half, n_half] = w_floor_0
+    valid_grid[n_half, n_half] = True
+
+    w_floor_min_int = w_floor_0
+    w_top_max_int = w_floor_0 + elevation_height
+
+    # Pre-allocate Chebyshev rings k = 1..n_half in ascending order so every node's
+    # inner neighbors (closer to the central ray) are resolved before it is traced.
+    center = n_half
+    scan_margin = max(4.0, 6.0 * max_sp)
+    upper_hint = (
+        w_cavity_top_0 + 2.0 * max_sp
+        if w_cavity_top_0 is not None
+        else w_floor_0 + elevation_height + scan_margin
+    )
+
+    for ring in range(1, n_half + 1):
+        ring_nodes: list[tuple[int, int]] = []
+        lo_idx = center - ring
+        hi_idx = center + ring
+        for iu in range(lo_idx, hi_idx + 1):
+            if active_mask[iu, lo_idx]:
+                ring_nodes.append((iu, lo_idx))
+            if active_mask[iu, hi_idx]:
+                ring_nodes.append((iu, hi_idx))
+        for iv in range(lo_idx + 1, hi_idx):
+            if active_mask[lo_idx, iv]:
+                ring_nodes.append((lo_idx, iv))
+            if active_mask[hi_idx, iv]:
+                ring_nodes.append((hi_idx, iv))
+
+        if not ring_nodes:
+            continue
+
+        ius = np.array([n[0] for n in ring_nodes], dtype=np.intp)
+        ivs = np.array([n[1] for n in ring_nodes], dtype=np.intp)
+        u_vals = coords_1d[ius]
+        v_vals = coords_1d[ivs]
+        r_vals = rr[ius, ivs]
+        is_int_vals = interior_mask[ius, ivs]
+
+        # Predict w_floor for each node from its already-resolved inner neighbor(s).
+        w_preds = np.empty(len(ring_nodes), dtype=np.float64)
+        for idx_n, (iu, iv) in enumerate(ring_nodes):
+            di = -1 if iu > center else (1 if iu < center else 0)
+            dj = -1 if iv > center else (1 if iv < center else 0)
+            preds: list[float] = []
+            cands = [(iu + di, iv + dj)]
+            if di != 0 and dj != 0:
+                if max(abs(iu + di - center), abs(iv - center)) == ring - 1:
+                    cands.append((iu + di, iv))
+                if max(abs(iu - center), abs(iv + dj - center)) == ring - 1:
+                    cands.append((iu, iv + dj))
+            for ci, cj in cands:
+                if valid_grid[ci, cj]:
+                    preds.append(float(w_floor_grid[ci, cj]))
+            if not preds:
+                # Fallback to any valid 8-neighbor in an inner ring.
+                for oi in (-1, 0, 1):
+                    for oj in (-1, 0, 1):
+                        ni_c, nj_c = iu + oi, iv + oj
+                        if (
+                            0 <= ni_c < n_grid
+                            and 0 <= nj_c < n_grid
+                            and valid_grid[ni_c, nj_c]
+                        ):
+                            preds.append(float(w_floor_grid[ni_c, nj_c]))
+            w_preds[idx_n] = float(np.mean(preds)) if preds else w_floor_0
+
+        origins_ijk = (
+            p0_ijk[None, :]
+            + u_vals[:, None] * u_ijk[None, :]
+            + v_vals[:, None] * v_ijk[None, :]
+        )
+        w_fmin_arr, w_fmax_arr, fov_ok_arr = _ray_fov_slab_batch(
+            origins_ijk, d_ijk, vol_shape
+        )
+
+        # Any interior node whose ray misses the volume FOV fails closed immediately.
+        if bool(np.any(is_int_vals & (~fov_ok_arr))):
+            raise SinusLiftError(
+                "Planned sinus lift disk extends outside volume FOV — fail closed"
+            )
+
+        valid_ray_indices = np.flatnonzero(fov_ok_arr)
+        if valid_ray_indices.size == 0:
+            continue
+
+        # Shared bounded scan window for this ring (chunked for low memory).
+        ring_fov_lo = float(w_fmin_arr[valid_ray_indices].min())
+        ring_fov_hi = float(w_fmax_arr[valid_ray_indices].max())
+        scan_lo = max(
+            ring_fov_lo,
+            min(w_crest_0 - 2.0 * max_sp, float(w_preds[valid_ray_indices].min()) - scan_margin),
+        )
+        scan_hi = min(
+            ring_fov_hi,
+            max(
+                float(w_preds[valid_ray_indices].max()) + elevation_height + scan_margin,
+                upper_hint,
+            ),
+        )
+        if scan_hi <= scan_lo + dw:
+            scan_lo, scan_hi = ring_fov_lo, ring_fov_hi
+
+        n_w = max(2, int(math.ceil((scan_hi - scan_lo) / dw)) + 1)
+        ws_ring = np.linspace(scan_lo, scan_hi, n_w, dtype=np.float64)
+        chunk_size = max(1, _MAX_BATCH_SAMPLES // n_w)
+
+        for start in range(0, valid_ray_indices.size, chunk_size):
+            batch_sel = valid_ray_indices[start : start + chunk_size]
+            b_len = batch_sel.size
+            batch_orig = origins_ijk[batch_sel]
+            ijk_batch = (
+                batch_orig[:, None, :]
+                + ws_ring[None, :, None] * d_ijk[None, None, :]
+            ).reshape(b_len * n_w, 3)
+
+            bone_b = _sample_mask_trilinear(bone_arr, ijk_batch).reshape(b_len, n_w)
+            sinus_b = _sample_mask_trilinear(sinus_arr, ijk_batch).reshape(b_len, n_w)
+            snear_b = _sample_mask_nearest(sinus_arr, ijk_batch).reshape(b_len, n_w)
+            del ijk_batch
+
+            for local_i, r_idx in enumerate(batch_sel):
+                iu = int(ius[r_idx])
+                iv = int(ivs[r_idx])
+                r_cur = float(r_vals[r_idx])
+                is_int = bool(is_int_vals[r_idx])
+                w_pred = float(w_preds[r_idx])
+                w_fmin = float(w_fmin_arr[r_idx])
+                w_fmax = float(w_fmax_arr[r_idx])
+                h_cur = _height_profile(shape, elevation_height, lift_radius, r_cur)
+
+                status, w_f, w_roof, w_cav_top = _analyze_ray_profile(
+                    ws_ring,
+                    bone_b[local_i],
+                    sinus_b[local_i],
+                    snear_b[local_i],
+                    w_pred,
+                    h_cur,
+                    w_fmin,
+                    w_fmax,
+                    dw,
+                )
+                if status == "extend":
+                    ws_full, b_full, s_full, sn_full = _sample_single_ray_full_fov(
+                        origins_ijk[r_idx], d_ijk, bone_arr, sinus_arr, w_fmin, w_fmax, dw
+                    )
+                    status, w_f, w_roof, w_cav_top = _analyze_ray_profile(
+                        ws_full,
+                        b_full,
+                        s_full,
+                        sn_full,
+                        w_pred,
+                        h_cur,
+                        w_fmin,
+                        w_fmax,
+                        dw,
+                    )
+
+                if status != "ok":
+                    if is_int:
+                        raise SinusLiftError(
+                            "Planned sinus lift disk extends off bony sinus floor "
+                            "or lacks sinus cavity above bone — fail closed"
+                        )
+                    continue
+
+                # For padding nodes outside r > R, ignore sudden jumps onto a side wall.
+                if not is_int and abs(w_f - w_pred) > max(2.0, 4.0 * max_sp):
+                    continue
+
+                if is_int:
+                    _check_column_bounds(
+                        w_f, h_cur, w_fmin, w_fmax, w_roof, w_cav_top
+                    )
+                    if w_f < w_floor_min_int:
+                        w_floor_min_int = w_f
+                    if (w_f + h_cur) > w_top_max_int:
+                        w_top_max_int = w_f + h_cur
+
+                w_floor_grid[iu, iv] = w_f
+                valid_grid[iu, iv] = True
+
+            del bone_b, sinus_b, snear_b
+
+    # Fill any unresolved padding/corner cells via nearest valid floor node (no NaNs).
+    if not bool(valid_grid.all()):
+        nearest_idx = ndimage.distance_transform_edt(
+            ~valid_grid, return_distances=False, return_indices=True
+        )
+        w_floor_grid = w_floor_grid[nearest_idx[0], nearest_idx[1]]
+
+    # Exact perimeter circle r == R FOV & superior roof bone verification.
+    w_perim = _bilinear_eval_grid(w_floor_grid, u0, du, pu, pv)
+    h_perim = elevation_height if shape == "cylinder" else 0.0
+
+    nk, nj, ni = vol_shape
+    max_ijk = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
+    bot_ijk = perim_base_ijk + w_perim[:, None] * d_ijk[None, :]
+    top_ijk = perim_base_ijk + (w_perim + h_perim)[:, None] * d_ijk[None, :]
+    if (
+        bool(np.any(bot_ijk < -_FOV_INDEX_EPS))
+        or bool(np.any(bot_ijk > max_ijk[None, :] + _FOV_INDEX_EPS))
+        or bool(np.any(top_ijk < -_FOV_INDEX_EPS))
+        or bool(np.any(top_ijk > max_ijk[None, :] + _FOV_INDEX_EPS))
+    ):
+        raise SinusLiftError(
+            "Planned sinus lift perimeter exceeds volume FOV — fail closed"
+        )
+    if h_perim > 0.0 and bool(np.any(_sample_mask_trilinear(bone_arr, top_ijk) >= 0.5)):
+        raise SinusLiftError(
+            "Planned sinus lift perimeter intersects superior sinus roof/wall bone — fail closed"
+        )
+
+    w_floor_min_int = min(w_floor_min_int, float(w_perim.min()))
+    w_top_max_int = max(w_top_max_int, float((w_perim + h_perim).max()))
+    return w_floor_grid, u0, du, w_floor_min_int, w_top_max_int
+
+
+def _bilinear_eval_grid(
+    grid: np.ndarray,
+    u0: float,
+    du: float,
+    u: np.ndarray,
+    v: np.ndarray,
+) -> np.ndarray:
+    """Fast vectorized bilinear interpolation on uniform square 2D ``grid``."""
+    n = grid.shape[0]
+    inv_du = 1.0 / du
+    fu = np.clip((u - u0) * inv_du, 0.0, float(n - 1) - 1e-12)
+    fv = np.clip((v - u0) * inv_du, 0.0, float(n - 1) - 1e-12)
+    iu0 = np.floor(fu).astype(np.intp)
+    iv0 = np.floor(fv).astype(np.intp)
+    iu1 = np.minimum(iu0 + 1, n - 1)
+    iv1 = np.minimum(iv0 + 1, n - 1)
+    tu = fu - iu0
+    tv = fv - iv0
+    return (
+        (1.0 - tu) * (1.0 - tv) * grid[iu0, iv0]
+        + tu * (1.0 - tv) * grid[iu1, iv0]
+        + (1.0 - tu) * tv * grid[iu0, iv1]
+        + tu * tv * grid[iu1, iv1]
+    )
+
+
+def _envelope_bbox_lps(
+    p0: np.ndarray,
+    a_hat: np.ndarray,
+    lift_radius: float,
+    w_min: float,
+    w_max: float,
+    pad_mm: float,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Compute tight axis-aligned LPS bounding box enclosing the planned lift envelope."""
+    lo = np.empty(3, dtype=np.float64)
+    hi = np.empty(3, dtype=np.float64)
+    for d in range(3):
+        ad = float(a_hat[d])
+        rad_proj = lift_radius * math.sqrt(max(0.0, 1.0 - ad * ad))
+        w1 = w_min * ad
+        w2 = w_max * ad
+        lo[d] = float(p0[d]) + min(w1, w2) - rad_proj - pad_mm
+        hi[d] = float(p0[d]) + max(w1, w2) + rad_proj + pad_mm
+    return (
+        (float(lo[0]), float(lo[1]), float(lo[2])),
+        (float(hi[0]), float(hi[1]), float(hi[2])),
+    )
+
+
+# --- Public API ------------------------------------------------------------
+
+
 def simulate_sinus_lift(
     bone: LabelMap,
     sinus_cavity: LabelMap,
@@ -152,42 +1077,152 @@ def simulate_sinus_lift(
 ) -> SinusLiftResult:
     """Simulate a planned maxillary sinus floor elevation envelope above the bony floor.
 
-    Contract for WP A6-01b:
-    - Validate ``vol`` (3D numeric ``Volume`` with valid right-handed ``affine``)
-      and validate ``bone`` and ``sinus_cavity`` strictly as non-empty boolean
-      ``LabelMap`` instances matching ``vol.data.shape`` and ``vol.affine``
-      (reject bare ``np.ndarray``, mismatched/shifted/flipped affines, wrong
-      dtype/shape, or empty masks with ``SinusLiftError``).
-    - Note on ``sinus_cavity``: callers (e.g. ``ivn.sinus.segment_sinus_roi``)
-      may pass an air-only lumen mask ``air_mask`` shifted superiorly by
-      thickened Schneiderian mucosa, OR a total cavity mask. Use ``sinus_cavity``
-      solely for ``residual_bone_height`` verification and superior sinus roof /
-      ceiling bounds checking; WP A6-01b MUST NOT intersect ``graft_mask`` with
-      ``sinus_cavity`` when thickened mucosa is present.
-    - Validate ``spec`` (fail closed with ``SinusLiftError`` on ``frame != "CBCT_LPS"``,
-      invalid/non-finite/bool ``elevation_height_mm <= 0`` or ``lift_radius_mm <= 0``,
-      invalid ``approach`` not in ``{"crestal", "lateral"}``, invalid ``shape`` not
-      in ``{"dome", "cylinder"}``, non-finite ``site_lps``, or non-unit/non-finite
-      ``axis_lps``), as well as ``error_budget_mm`` (finite non-bool ``>= 0``) and
-      ``supersample`` (int non-bool ``>= 1``).
-    - Measure ``residual_bone_height_mm`` and ``rbh_after_budget_mm`` via
-      ``ivn.sinus.residual_bone_height`` on ``bone`` and ``sinus_cavity``
-      (wrapping ``SinusError`` into ``SinusLiftError``), failing closed when
-      ``site_lps`` is outside FOV, off-anatomy, or ``axis_lps`` does not enter
-      sinus after subantral bone.
-    - Fail closed with ``SinusLiftError`` if the planned lift envelope exceeds
-      the volume FOV or exceeds/intersects superior sinus roof bone above the
-      cavity.
-    - Construct the lift envelope strictly ABOVE the local bony sinus floor
-      surface (``w_floor(u, v) < w <= w_floor(u, v) + h(r)`` for ``r <= R``,
-      where ``h(r) = H`` for ``"cylinder"`` -> analytic volume ``pi * R^2 * H``,
-      and ``h(r) = H * (1 - r^2 / R^2)`` for ``"dome"`` -> analytic volume
-      ``0.5 * pi * R^2 * H``), NEVER anchored to the air lumen boundary when
-      thickened mucosa is present.
-    - Evaluate volume and ``graft_mask`` exclusively via ROI-cropped
-      ``ivn.geom.geometry.rasterize_occupancy(..., supersample=supersample)`` and
-      ``ivn.geom.geometry.planned_augmentation(..., current_bone=bone, vol=vol)``
-      with NO full-volume float array allocation, ensuring zero overlap with
-      existing ``bone`` and ``not_a_biological_prediction=True``.
+    Measures Residual Bone Height strictly via ``ivn.sinus.residual_bone_height``
+    through ``bone`` (never anchored to the air lumen boundary when thickened
+    Schneiderian mucosa is present), tracks the local bony sinus floor surface
+    ``w_floor(u, v)`` in ``CBCT_LPS``, enforces FOV and superior roof/ceiling
+    bounds fail-closed, and evaluates volume and ``graft_mask`` exclusively via
+    ROI-cropped ``ivn.geom.geometry.rasterize_occupancy`` and
+    ``ivn.geom.geometry.planned_augmentation``.
     """
-    raise NotImplementedError("WP A6-01b (ivn/sinus_lift.py) not implemented yet")
+    vol_shape, vol_affine, spacing = _validate_volume(vol)
+    bone_arr = _validate_label_map(bone, vol_shape, vol_affine, "bone")
+    sinus_arr = _validate_label_map(sinus_cavity, vol_shape, vol_affine, "sinus_cavity")
+    (
+        site_tuple,
+        axis_unit_tuple,
+        a_hat,
+        elevation_height,
+        lift_radius,
+        approach,
+        shape,
+    ) = _validate_spec(spec)
+    budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
+    ss = _validate_positive_int(supersample, "supersample")
+
+    # Single source of truth for RBH: delegate strictly to ivn.sinus.residual_bone_height.
+    try:
+        rbh_res = residual_bone_height(
+            bone,
+            sinus_cavity,
+            vol,
+            site_lps=site_tuple,
+            axis_lps=axis_unit_tuple,
+            error_budget_mm=budget,
+        )
+    except (SinusError, GeometryError) as exc:
+        raise SinusLiftError(str(exc)) from exc
+
+    p0 = np.array(site_tuple, dtype=np.float64)
+    crest_pt = np.array(rbh_res.crest_point_lps, dtype=np.float64)
+    floor_pt = np.array(rbh_res.sinus_floor_point_lps, dtype=np.float64)
+    w_crest_0 = float(np.dot(crest_pt - p0, a_hat))
+    w_floor_0 = float(np.dot(floor_pt - p0, a_hat))
+
+    u_hat, v_hat = _orthonormal_basis(a_hat)
+    inv_aff = np.linalg.inv(vol_affine)
+    site_ijk = inv_aff[:3, :3] @ p0 + inv_aff[:3, 3]
+    d_ijk = inv_aff[:3, :3] @ a_hat
+    dw = min(_RAY_STEP_DEFAULT_MM, 0.25 * float(min(spacing)))
+
+    _w_roof_0, w_cavity_top_0 = _trace_central_bounds(
+        site_ijk,
+        d_ijk,
+        bone_arr,
+        sinus_arr,
+        vol_shape,
+        w_floor_0,
+        elevation_height,
+        dw,
+    )
+
+    w_floor_grid, u0, du, w_floor_min, w_top_max = _build_floor_surface_and_check_bounds(
+        p0,
+        a_hat,
+        u_hat,
+        v_hat,
+        inv_aff,
+        bone_arr,
+        sinus_arr,
+        vol_shape,
+        spacing,
+        w_crest_0,
+        w_floor_0,
+        w_cavity_top_0,
+        elevation_height,
+        lift_radius,
+        shape,
+    )
+
+    bbox_lps = _envelope_bbox_lps(
+        p0, a_hat, lift_radius, w_floor_min, w_top_max, pad_mm=0.5 * float(max(spacing))
+    )
+
+    p0_x, p0_y, p0_z = float(p0[0]), float(p0[1]), float(p0[2])
+    ux, uy, uz = float(u_hat[0]), float(u_hat[1]), float(u_hat[2])
+    vx, vy, vz = float(v_hat[0]), float(v_hat[1]), float(v_hat[2])
+    ax, ay, az = float(a_hat[0]), float(a_hat[1]), float(a_hat[2])
+    r_sq = lift_radius * lift_radius
+    inv_r_sq = 1.0 / r_sq
+    w_lo_clip = w_floor_min - 1e-6
+    w_hi_clip = w_top_max + 1e-6
+    is_cylinder = shape == "cylinder"
+
+    def _lift_region_fn(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        dx = x - p0_x
+        dy = y - p0_y
+        dz = z - p0_z
+        w = dx * ax + dy * ay + dz * az
+        out = np.zeros(w.shape, dtype=bool)
+        w_ok = (w >= w_lo_clip) & (w <= w_hi_clip)
+        if not bool(w_ok.any()):
+            return out
+        u = dx * ux + dy * uy + dz * uz
+        v = dx * vx + dy * vy + dz * vz
+        r2 = u * u + v * v
+        cand = w_ok & (r2 <= r_sq)
+        if not bool(cand.any()):
+            return out
+        wf = _bilinear_eval_grid(w_floor_grid, u0, du, u[cand], v[cand])
+        w_c = w[cand]
+        if is_cylinder:
+            out[cand] = (w_c > wf) & (w_c <= wf + elevation_height)
+        else:
+            h_c = elevation_height * (1.0 - r2[cand] * inv_r_sq)
+            out[cand] = (w_c > wf) & (w_c <= wf + h_c)
+        return out
+
+    # Single source of truth for ROI-cropped occupancy & Boolean augmentation volume.
+    try:
+        occ = rasterize_occupancy(_lift_region_fn, vol, bbox_lps, supersample=ss)
+        target_occ = occ.union_with(bone)
+        graft_mask, aug_info = planned_augmentation(target_occ, bone, vol)
+    except GeometryError as exc:
+        raise SinusLiftError(str(exc)) from exc
+
+    planned_volume_mm3 = float(aug_info["planned_volume_mm3"])
+    planned_volume_cm3 = float(aug_info["planned_volume_cm3"])
+    discretization_uncertainty_mm3 = float(aug_info["discretization_uncertainty_mm3"])
+    if (
+        not math.isfinite(planned_volume_mm3)
+        or planned_volume_mm3 <= 0.0
+        or not graft_mask.any()
+    ):
+        raise SinusLiftError(
+            "Planned sinus lift produced an empty graft envelope — fail closed"
+        )
+
+    return SinusLiftResult(
+        planned_volume_mm3=planned_volume_mm3,
+        planned_volume_cm3=planned_volume_cm3,
+        discretization_uncertainty_mm3=discretization_uncertainty_mm3,
+        elevation_height_mm=elevation_height,
+        residual_bone_height_mm=float(rbh_res.rbh_mm),
+        rbh_after_budget_mm=float(rbh_res.rbh_after_budget_mm),
+        error_budget_mm=float(rbh_res.error_budget_mm),
+        approach=approach,
+        graft_mask=graft_mask,
+        not_a_biological_prediction=bool(aug_info["not_a_biological_prediction"]),
+        note=_DISCLAIMER_NOTE,
+        frame="CBCT_LPS",
+    )
