@@ -1,7 +1,8 @@
 """F14 — Sinh báo cáo PDF tiếng Việt từ case JSON đã validate (A9-06).
 
 Đặc tả an toàn & tương thích chéo nền tảng (Windows x64 / macOS / Linux, Python 3.9+):
-- Chỉ dùng ``matplotlib`` (đã khai báo trong ``requirements.txt``) với backend ``Agg``
+- Chỉ dùng ``matplotlib`` (tùy chọn cho xuất PDF, lazy-import khi tạo PDF; trong 3D Slicer
+  cài bằng ``slicer.util.pip_install("matplotlib")``) với backend ``Agg``
   và ``PdfPages`` (``pdf.fonttype = 42``) nhúng font TrueType ``DejaVu Sans`` đi kèm
   sẵn trong ``matplotlib/mpl-data/fonts/ttf/`` — không phụ thuộc font hệ thống Mac/Windows.
 - Fail closed:
@@ -22,22 +23,13 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-
-matplotlib.use("Agg")
-
-from matplotlib import font_manager as fm  # noqa: E402
-from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
-from matplotlib.figure import Figure  # noqa: E402
-from matplotlib.patches import Rectangle  # noqa: E402
-
-from ivn.bone_quality import (  # noqa: E402
+from ivn.bone_quality import (
     FIXED_INDICATORS,
     BoneQualityError,
     reject_quantitative_density,
 )
-from ivn.report_guard import guard as report_guard  # noqa: E402
-from ivn.schema_validate import (  # noqa: E402
+from ivn.report_guard import guard as report_guard
+from ivn.schema_validate import (
     SchemaValidationError,
     validate_case,
     validate_case_file,
@@ -65,11 +57,32 @@ class ReportPDFError(Exception):
     """Ngoại lệ fail-closed khi dữ liệu đầu vào hoặc quá trình xuất PDF không hợp lệ."""
 
 
-def _resolve_bundled_dejavu_fonts() -> tuple[fm.FontProperties, fm.FontProperties]:
+def _import_matplotlib() -> tuple[Any, Any, Any, Any, Any]:
+    """Lazy-import ``matplotlib`` (backend ``Agg``) chỉ khi thực sự xuất PDF."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        from matplotlib import font_manager as fm
+        from matplotlib.backends.backend_pdf import PdfPages
+        from matplotlib.figure import Figure
+        from matplotlib.patches import Rectangle
+    except ImportError as exc:
+        raise ReportPDFError(
+            "Thiếu thư viện 'matplotlib' nên không thể xuất báo cáo PDF. "
+            "Các chức năng lõi (phân tích, lập kế hoạch, Decision Engine) vẫn chạy bình thường; "
+            'để cài trong 3D Slicer hãy chạy: slicer.util.pip_install("matplotlib") '
+            "(hoặc ngoài Slicer: pip install matplotlib)."
+        ) from exc
+    return matplotlib, fm, PdfPages, Figure, Rectangle
+
+
+def _resolve_bundled_dejavu_fonts() -> tuple[Any, Any]:
     """Lấy cặp FontProperties (Regular, Bold) từ DejaVu Sans đi kèm matplotlib."""
+    matplotlib_mod, fm, _, _, _ = _import_matplotlib()
     regular_path = Path(fm.findfont("DejaVu Sans"))
     if not regular_path.is_file() or "DejaVuSans" not in regular_path.name:
-        bundled = Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        bundled = Path(matplotlib_mod.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
         if not bundled.is_file():
             raise ReportPDFError("Không tìm thấy font DejaVuSans.ttf đi kèm matplotlib")
         regular_path = bundled
@@ -229,7 +242,7 @@ def _build_measurements_section(case_data: dict[str, Any]) -> dict[str, Any]:
                     "Rời rạc hóa",
                     "Va chạm",
                 ],
-                "col_widths": [0.30, 0.14, 0.16, 0.16, 0.13, 0.11],
+                "col_widths": [0.31, 0.14, 0.15, 0.16, 0.13, 0.11],
                 "rows": m_rows,
             })
     else:
@@ -442,7 +455,7 @@ def _build_decision_cost_section(case_data: dict[str, Any]) -> dict[str, Any]:
             tables.append({
                 "title": "Phương án điều trị",
                 "headers": ["Mã PA", "Trạng thái", "Duyệt", "Implant", "Chỉ số"],
-                "col_widths": [0.13, 0.14, 0.10, 0.28, 0.35],
+                "col_widths": [0.24, 0.12, 0.08, 0.24, 0.32],
                 "rows": opt_rows,
             })
 
@@ -556,32 +569,68 @@ def build_report_sections(
     return sections
 
 
+def _wrap_preserving_tokens(text: str, width: int) -> list[str]:
+    """Ngắt dòng theo khoảng trắng, không cắt đôi mã phương án hay token số."""
+    return textwrap.wrap(
+        text,
+        width=max(1, width),
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+
+
+def _fit_line_fontsize(
+    lines: list[str],
+    avail_axes_width: float,
+    base_fontsize: float,
+    min_fontsize: float = 4.5,
+) -> float:
+    """Co nhẹ cỡ chữ khi một mã dài nguyên vẹn vượt quá bề rộng ô."""
+    max_len = max((len(line) for line in lines), default=0)
+    if max_len <= 0:
+        return base_fontsize
+    avail_pt = max(12.0, avail_axes_width * _PAGE_WIDTH_IN * 72.0)
+    needed_pt = max_len * 0.63 * base_fontsize
+    if needed_pt <= avail_pt:
+        return base_fontsize
+    return max(min_fontsize, round(base_fontsize * (avail_pt / needed_pt), 2))
+
+
 class _PDFPageBuilder:
     """Bộ dàn trang A4 đơn giản, tự ngắt trang theo nội dung bằng matplotlib Figure."""
 
     def __init__(
         self,
         case_id: str,
-        font_regular: fm.FontProperties,
-        font_bold: fm.FontProperties,
+        font_regular: Any,
+        font_bold: Any,
+        *,
+        figure_cls: Any = None,
+        rectangle_cls: Any = None,
     ) -> None:
+        if figure_cls is None or rectangle_cls is None:
+            _, _, _, default_fig, default_rect = _import_matplotlib()
+            figure_cls = figure_cls or default_fig
+            rectangle_cls = rectangle_cls or default_rect
         self.case_id = case_id
         self.font_regular = font_regular
         self.font_bold = font_bold
-        self.figures: list[Figure] = []
+        self._figure_cls = figure_cls
+        self._rectangle_cls = rectangle_cls
+        self.figures: list[Any] = []
         self.ax: Any = None
         self.y = _TOP_START_Y
         self._new_page(is_first=True)
 
     def _new_page(self, *, is_first: bool = False) -> None:
-        fig = Figure(figsize=(_PAGE_WIDTH_IN, _PAGE_HEIGHT_IN), dpi=150)
+        fig = self._figure_cls(figsize=(_PAGE_WIDTH_IN, _PAGE_HEIGHT_IN), dpi=150)
         ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
         ax.set_xlim(0.0, 1.0)
         ax.set_ylim(0.0, 1.0)
         ax.axis("off")
 
         if is_first:
-            banner = Rectangle(
+            banner = self._rectangle_cls(
                 (_MARGIN_LEFT, 0.928),
                 _CONTENT_WIDTH,
                 0.044,
@@ -636,7 +685,7 @@ class _PDFPageBuilder:
     def draw_section_header(self, title: str) -> None:
         self._ensure_space(0.042)
         self.y -= 0.008
-        box = Rectangle(
+        box = self._rectangle_cls(
             (_MARGIN_LEFT, self.y - 0.024),
             _CONTENT_WIDTH,
             0.024,
@@ -657,11 +706,11 @@ class _PDFPageBuilder:
         self.y -= 0.032
 
     def draw_note_box(self, text: str) -> None:
-        wrapped = textwrap.wrap(text, width=92) or [""]
+        wrapped = _wrap_preserving_tokens(text, width=92) or [""]
         line_h = 0.0155
         box_h = len(wrapped) * line_h + 0.010
         self._ensure_space(box_h + 0.006)
-        box = Rectangle(
+        box = self._rectangle_cls(
             (_MARGIN_LEFT, self.y - box_h),
             _CONTENT_WIDTH,
             box_h,
@@ -670,6 +719,7 @@ class _PDFPageBuilder:
             linewidth=0.6,
         )
         self.ax.add_patch(box)
+        note_fontsize = _fit_line_fontsize(wrapped, _CONTENT_WIDTH - 0.020, 8.0, min_fontsize=5.0)
         cur_y = self.y - 0.012
         for line in wrapped:
             self.ax.text(
@@ -677,7 +727,7 @@ class _PDFPageBuilder:
                 cur_y,
                 line,
                 fontproperties=self.font_regular,
-                fontsize=8.0,
+                fontsize=note_fontsize,
                 color="#78350F",
                 va="center",
             )
@@ -685,7 +735,7 @@ class _PDFPageBuilder:
         self.y -= box_h + 0.008
 
     def draw_kv_item(self, label: str, value: str) -> None:
-        wrapped = textwrap.wrap(value, width=62) or [UNMEASURED_TEXT]
+        wrapped = _wrap_preserving_tokens(value, width=62) or [UNMEASURED_TEXT]
         line_h = 0.015
         needed = len(wrapped) * line_h + 0.003
         self._ensure_space(needed)
@@ -698,6 +748,7 @@ class _PDFPageBuilder:
             color="#1E293B",
             va="center",
         )
+        val_fontsize = _fit_line_fontsize(wrapped, _CONTENT_WIDTH - 0.315, 8.0, min_fontsize=5.0)
         cur_y = self.y - 0.007
         for line in wrapped:
             self.ax.text(
@@ -705,7 +756,7 @@ class _PDFPageBuilder:
                 cur_y,
                 line,
                 fontproperties=self.font_regular,
-                fontsize=8.0,
+                fontsize=val_fontsize,
                 color="#0F172A",
                 va="center",
             )
@@ -747,7 +798,7 @@ class _PDFPageBuilder:
         max_lines = 1
         for cell_text, frac in zip(cells, col_widths):
             max_chars = max(8, int(frac * 95))
-            lines = textwrap.wrap(str(cell_text), width=max_chars) or [""]
+            lines = _wrap_preserving_tokens(str(cell_text), width=max_chars) or [""]
             wrapped_cells.append(lines)
             if len(lines) > max_lines:
                 max_lines = len(lines)
@@ -762,7 +813,7 @@ class _PDFPageBuilder:
         x = _MARGIN_LEFT
         for lines, frac in zip(wrapped_cells, col_widths):
             w = _CONTENT_WIDTH * frac
-            rect = Rectangle(
+            rect = self._rectangle_cls(
                 (x, self.y - row_h),
                 w,
                 row_h,
@@ -771,6 +822,7 @@ class _PDFPageBuilder:
                 linewidth=0.5,
             )
             self.ax.add_patch(rect)
+            cell_fontsize = _fit_line_fontsize(lines, w - 0.010, 7.3, min_fontsize=4.5)
             cur_y = self.y - 0.009
             for line in lines:
                 self.ax.text(
@@ -778,7 +830,7 @@ class _PDFPageBuilder:
                     cur_y,
                     line,
                     fontproperties=font_prop,
-                    fontsize=7.3,
+                    fontsize=cell_fontsize,
                     color="#0F172A",
                     va="center",
                 )
@@ -842,9 +894,16 @@ def generate_report_pdf(
     if target.exists() and target.is_dir():
         raise ReportPDFError(f"Đường dẫn đích là thư mục, không phải file PDF: {target}")
 
+    matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
     font_regular, font_bold = _resolve_bundled_dejavu_fonts()
     case_id = str(case_data["case_id"])
-    builder = _PDFPageBuilder(case_id=case_id, font_regular=font_regular, font_bold=font_bold)
+    builder = _PDFPageBuilder(
+        case_id=case_id,
+        font_regular=font_regular,
+        font_bold=font_bold,
+        figure_cls=Figure,
+        rectangle_cls=Rectangle,
+    )
 
     for section in sections:
         builder.draw_section_header(section["title"])
@@ -872,7 +931,7 @@ def generate_report_pdf(
             "font.family": "DejaVu Sans",
             "font.sans-serif": ["DejaVu Sans"],
         }
-        with matplotlib.rc_context(rc_overrides):
+        with matplotlib_mod.rc_context(rc_overrides):
             with PdfPages(str(tmp_path)) as pdf:
                 for fig in builder.figures:
                     pdf.savefig(fig)
