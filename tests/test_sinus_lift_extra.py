@@ -681,3 +681,134 @@ def test_600_cubed_memory_budget_cylinder_and_tilted_dome() -> None:
         assert isinstance(res.graft_mask, CroppedMask)
         assert res.planned_volume_mm3 == pytest.approx(expected_mm3, rel=0.03)
         assert not (bone_arr[res.graft_mask.bbox_slices] & res.graft_mask.data).any()
+
+
+@pytest.mark.parametrize("shape", ["cylinder", "dome"])
+@pytest.mark.parametrize("mucosa_fill_z", [0.0, 4.0, 8.0])
+def test_perforated_floor_with_overlying_shelf_fails_closed(
+    phantom_m0,
+    shape: str,
+    mucosa_fill_z: float,
+) -> None:
+    """Regression A6-01bR: 1.5 mm floor perforation + partial horizontal shelf MUST fail closed.
+
+    Tests both clean air below the shelf (mucosa_fill_z=0.0), partial mucosa (4.0 mm),
+    and complete mucosal fill up to the shelf (8.0 mm) with a single-connected air_mask.
+    """
+    gt = phantom_m0["gt"]
+    vol = phantom_m0["vol"]
+    x, y, z = PS.voxel_world(gt["affine"], gt["shape"])
+
+    bone_mod = gt["bone_mask"].copy()
+    air_mod = gt["air_mask"].copy()
+
+    # 1.5 mm radius perforation through subantral bone centered at (2.0, 0.0).
+    perf = (((x - 2.0) ** 2 + (y - 0.0) ** 2) <= (1.5 ** 2)) & (z >= PS.CREST_Z - 1.0) & (z <= 12.0)
+    bone_mod[perf] = False
+
+    # Partial horizontal bony shelf at x >= 0.5, z in [18.0, 19.0] inside sinus (air remains
+    # single-connected around x < 0.5).
+    shelf = (x >= 0.5) & (np.abs(x) <= PS.SINUS_HALF_W_X) & (np.abs(y) <= PS.SINUS_HALF_L_Y) & (z >= 18.0) & (z <= 19.0)
+    bone_mod[shelf] = True
+    air_mod[shelf] = False
+
+    if mucosa_fill_z > 0.0:
+        floor_z = PS.sinus_floor_z(x, y)
+        air_mod[z <= floor_z + mucosa_fill_z] = False
+
+    spec = SinusLiftPlanSpec(
+        site_lps=gt["site_lps"],
+        axis_lps=gt["axis_lps"],
+        elevation_height_mm=4.0,
+        lift_radius_mm=4.0,
+        approach="lateral",
+        shape=shape,
+    )
+    with pytest.raises(SinusLiftError):
+        simulate_sinus_lift(
+            LabelMap(bone_mod, gt["affine"]),
+            LabelMap(air_mod, gt["affine"]),
+            vol,
+            spec,
+            error_budget_mm=0.5,
+        )
+
+
+def test_overhanging_shelf_w_pred_above_sinus_cavity_fails_closed(phantom_m0) -> None:
+    """Regression A6-01bR: w_pred landing inside an overlying shelf above sinus_cavity fails closed.
+
+    Tests both:
+    1) End-to-end 3D geometry where a sloped bony buttress lifts BFS w_pred into an
+       overhanging horizontal shelf floating above sinus_cavity; and
+    2) Direct _analyze_ray_profile calls with w_pred inside and slightly above a shelf.
+    """
+    gt = phantom_m0["gt"]
+    vol = phantom_m0["vol"]
+    x, y, z = PS.voxel_world(gt["affine"], gt["shape"])
+
+    bone_mod = gt["bone_mask"].copy()
+    air_mod = gt["air_mask"].copy()
+
+    # Sloped solid bony buttress rising from z=10 at x=0.8 to z=15.0 at x=1.8, then
+    # overhanging horizontally at z in [14.0, 15.0] for x in [1.8, 3.5] over air (10..14).
+    in_y = np.abs(y) <= 4.0
+    buttress = in_y & (x >= 0.8) & (x <= 1.8) & (z >= PS.CREST_Z) & (z <= 10.0 + 5.0 * (x - 0.8))
+    overhang = in_y & (x > 1.8) & (x <= 3.5) & (z >= 14.0) & (z <= 15.0)
+    bone_mod[buttress | overhang] = True
+    air_mod[buttress | overhang] = False
+
+    spec = SinusLiftPlanSpec(
+        site_lps=gt["site_lps"],
+        axis_lps=gt["axis_lps"],
+        elevation_height_mm=4.0,
+        lift_radius_mm=3.5,
+        approach="lateral",
+        shape="cylinder",
+    )
+    with pytest.raises(SinusLiftError):
+        simulate_sinus_lift(
+            LabelMap(bone_mod, gt["affine"]),
+            LabelMap(air_mod, gt["affine"]),
+            vol,
+            spec,
+            error_budget_mm=0.5,
+        )
+
+    # Direct unit verification of _analyze_ray_profile when w_pred lands inside/above a shelf.
+    ws = np.linspace(0.0, 25.0, 501, dtype=np.float64)
+    bone_tri = ((ws >= 2.0) & (ws <= 5.0) | (ws >= 13.0) & (ws <= 14.0)).astype(np.float64)
+    sinus_tri = (((ws > 5.0) & (ws < 13.0)) | ((ws > 14.0) & (ws <= 21.0))).astype(np.float64)
+    sinus_near = sinus_tri >= 0.5
+
+    # w_pred inside overlying shelf [13, 14] above sinus [5, 13] -> "invalid".
+    st_inside, _, _, _ = sl_mod._analyze_ray_profile(
+        ws, bone_tri, sinus_tri, sinus_near,
+        w_pred=13.5, h_req=4.0, w_fov_min=0.0, w_fov_max=25.0, dw=0.05, max_up_gap=0.8,
+    )
+    assert st_inside == "invalid"
+
+    # w_pred just above overlying shelf [13, 14] (walk-down hits shelf) -> "invalid".
+    st_above, _, _, _ = sl_mod._analyze_ray_profile(
+        ws, bone_tri, sinus_tri, sinus_near,
+        w_pred=14.5, h_req=4.0, w_fov_min=0.0, w_fov_max=25.0, dw=0.05, max_up_gap=0.8,
+    )
+    assert st_above == "invalid"
+
+    # Truncated ws_ring missing the ray's FOV interval -> "extend" (not "invalid").
+    ws_trunc = np.linspace(20.0, 25.0, 101, dtype=np.float64)
+    zeros = np.zeros_like(ws_trunc)
+    st_trunc, _, _, _ = sl_mod._analyze_ray_profile(
+        ws_trunc, zeros, zeros, zeros.astype(bool),
+        w_pred=10.0, h_req=4.0, w_fov_min=0.0, w_fov_max=15.0, dw=0.05, max_up_gap=0.8,
+    )
+    assert st_trunc == "extend"
+
+    # Full ws covering entire narrow FOV (< 2 samples) -> "invalid".
+    ws_full_tiny = np.linspace(-1.0, 1.0, 21, dtype=np.float64)
+    zeros_tiny = np.zeros_like(ws_full_tiny)
+    st_tiny, _, _, _ = sl_mod._analyze_ray_profile(
+        ws_full_tiny, zeros_tiny, zeros_tiny, zeros_tiny.astype(bool),
+        w_pred=0.0, h_req=4.0, w_fov_min=0.0, w_fov_max=0.04, dw=0.10, max_up_gap=0.8,
+    )
+    assert st_tiny == "invalid"
+

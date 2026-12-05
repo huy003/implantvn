@@ -536,6 +536,7 @@ def _analyze_ray_profile(
     w_fov_min: float,
     w_fov_max: float,
     dw: float,
+    max_up_gap: float,
 ) -> tuple[str, float, float | None, float | None]:
     """Locate local bony sinus floor and superior bounds on one sampled ray.
 
@@ -548,6 +549,14 @@ def _analyze_ray_profile(
     in_fov = (ws >= w_fov_min - _FOV_INDEX_EPS) & (ws <= w_fov_max + _FOV_INDEX_EPS)
     fov_indices = np.flatnonzero(in_fov)
     if fov_indices.size < 2:
+        if (
+            ws.size > 0
+            and (
+                float(ws[0]) > w_fov_min + dw + _FOV_INDEX_EPS
+                or float(ws[-1]) < w_fov_max - dw - _FOV_INDEX_EPS
+            )
+        ):
+            return "extend", math.nan, None, None
         return "invalid", math.nan, None, None
 
     k_lo = int(fov_indices[0])
@@ -569,7 +578,8 @@ def _analyze_ray_profile(
         cand_hi = k_lo + m
         m_idx = cand_lo if abs(float(ws[cand_lo]) - w_pred) <= abs(float(ws[cand_hi]) - w_pred) else cand_hi
 
-    idx_exit: int | None = None
+    b_start: int
+    idx_exit: int
 
     if bool(in_bone[m_idx]):
         idx = m_idx
@@ -578,6 +588,12 @@ def _analyze_ray_profile(
         if idx >= k_hi:
             return ("invalid" if at_fov_hi else "extend"), math.nan, None, None
         idx_exit = idx
+
+        b_start = m_idx
+        while b_start > k_lo and bool(in_bone[b_start - 1]):
+            b_start -= 1
+        if b_start == k_lo and not at_fov_lo:
+            return "extend", math.nan, None, None
     else:
         # Walk downward from w_pred to reach the superior surface of subantral bone.
         idx = m_idx
@@ -587,21 +603,36 @@ def _analyze_ray_profile(
             if idx >= k_hi:
                 return ("invalid" if at_fov_hi else "extend"), math.nan, None, None
             idx_exit = idx
+
+            b_start = idx
+            while b_start > k_lo and bool(in_bone[b_start - 1]):
+                b_start -= 1
+            if b_start == k_lo and not at_fov_lo:
+                return "extend", math.nan, None, None
         elif not at_fov_lo:
             return "extend", math.nan, None, None
         else:
             # Fallback for ultra-thin subantral bone where w_pred dipped slightly below crest:
-            # search upward from m_idx for the first bone segment facing sinus_cavity.
+            # search upward from m_idx, refusing to cross sinus_cavity or jump across a
+            # perforated floor / mucosal gap larger than max_up_gap.
             ahead = np.flatnonzero(in_bone[m_idx + 1 : k_hi + 1])
             if ahead.size == 0:
                 return ("invalid" if at_fov_hi else "extend"), math.nan, None, None
             b_start = m_idx + 1 + int(ahead[0])
+            if bool(np.any(in_sinus[k_lo:b_start])):
+                return "invalid", math.nan, None, None
+            if (float(ws[b_start]) - w_pred) > max_up_gap:
+                return "invalid", math.nan, None, None
             b_end = b_start
             while b_end < k_hi and bool(in_bone[b_end + 1]):
                 b_end += 1
             if b_end >= k_hi:
                 return ("invalid" if at_fov_hi else "extend"), math.nan, None, None
             idx_exit = b_end
+
+    # Fail closed if sinus_cavity lies below the resolved bone segment (overlying shelf/septum/roof).
+    if b_start > k_lo and bool(np.any(in_sinus[k_lo:b_start])):
+        return "invalid", math.nan, None, None
 
     w_floor = _interp_crossing_down(ws, bone_tri, idx_exit)
 
@@ -702,7 +733,16 @@ def _trace_central_bounds(
         site_ijk, d_ijk, bone_arr, sinus_arr, w_fmin, w_fmax, dw
     )
     status, _w_f_check, w_roof_0, w_cav_top_0 = _analyze_ray_profile(
-        ws, bone_tri, sinus_tri, sinus_near, w_floor_0, elevation_height, w_fmin, w_fmax, dw
+        ws,
+        bone_tri,
+        sinus_tri,
+        sinus_near,
+        w_floor_0,
+        elevation_height,
+        w_fmin,
+        w_fmax,
+        dw,
+        max_up_gap=2.0 * dw,
     )
     if status != "ok":
         raise SinusLiftError(
@@ -796,8 +836,7 @@ def _build_floor_surface_and_check_bounds(
     w_floor_grid[n_half, n_half] = w_floor_0
     valid_grid[n_half, n_half] = True
 
-    w_floor_min_int = w_floor_0
-    w_top_max_int = w_floor_0 + elevation_height
+    max_up_gap = max(2.0 * max_sp, 4.0 * du)
 
     # Pre-allocate Chebyshev rings k = 1..n_half in ascending order so every node's
     # inner neighbors (closer to the central ray) are resolved before it is traced.
@@ -936,6 +975,7 @@ def _build_floor_surface_and_check_bounds(
                     w_fmin,
                     w_fmax,
                     dw,
+                    max_up_gap,
                 )
                 if status == "extend":
                     ws_full, b_full, s_full, sn_full = _sample_single_ray_full_fov(
@@ -951,6 +991,7 @@ def _build_floor_surface_and_check_bounds(
                         w_fmin,
                         w_fmax,
                         dw,
+                        max_up_gap,
                     )
 
                 if status != "ok":
@@ -969,10 +1010,6 @@ def _build_floor_surface_and_check_bounds(
                     _check_column_bounds(
                         w_f, h_cur, w_fmin, w_fmax, w_roof, w_cav_top
                     )
-                    if w_f < w_floor_min_int:
-                        w_floor_min_int = w_f
-                    if (w_f + h_cur) > w_top_max_int:
-                        w_top_max_int = w_f + h_cur
 
                 w_floor_grid[iu, iv] = w_f
                 valid_grid[iu, iv] = True
@@ -1008,9 +1045,25 @@ def _build_floor_surface_and_check_bounds(
             "Planned sinus lift perimeter intersects superior sinus roof/wall bone — fail closed"
         )
 
-    w_floor_min_int = min(w_floor_min_int, float(w_perim.min()))
-    w_top_max_int = max(w_top_max_int, float((w_perim + h_perim).max()))
-    return w_floor_grid, u0, du, w_floor_min_int, w_top_max_int
+    # Compute guaranteed enclosing axial bounds over ALL active_mask bilinear corners
+    # (prevents sub-cell edge clipping on steep slopes or when _MAX_GRID_HALF caps n_half).
+    active_floors = w_floor_grid[active_mask]
+    w_floor_min_env = min(float(active_floors.min()), float(w_perim.min()))
+    if shape == "cylinder":
+        w_top_max_env = max(
+            float(active_floors.max()) + elevation_height,
+            float((w_perim + h_perim).max()),
+        )
+    else:
+        r_active_lo = np.maximum(0.0, rr[active_mask] - math.sqrt(2.0) * du)
+        h_active_upper = elevation_height * np.maximum(
+            0.0, 1.0 - (r_active_lo * r_active_lo) / (lift_radius * lift_radius)
+        )
+        w_top_max_env = max(
+            float(np.max(active_floors + h_active_upper)),
+            float((w_perim + h_perim).max()),
+        )
+    return w_floor_grid, u0, du, w_floor_min_env, w_top_max_env
 
 
 def _bilinear_eval_grid(
