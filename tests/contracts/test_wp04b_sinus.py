@@ -20,6 +20,7 @@ import pytest
 
 from ivn.geom import phantom_sinus as PS
 from ivn.geom.dicom_io import load_series
+from ivn.geom.grid import LabelMap
 from ivn.sinus import (
     ResidualBoneHeightResult,
     SinusError,
@@ -235,8 +236,8 @@ def test_sinus_api_requires_explicit_thresholds_and_budget(sinus_no_mucosa):
         segment_sinus_roi(vol, gt["roi_lps"])  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         residual_bone_height(
-            gt["bone_mask"],
-            gt["air_mask"],
+            LabelMap.from_volume(gt["bone_mask"], vol),
+            LabelMap.from_volume(gt["air_mask"], vol),
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
@@ -290,8 +291,8 @@ def test_rbh_without_mucosa_matches_analytic_gt(sinus_no_mucosa):
 
     # Curved sinus floor verifies RBH is evaluated at site_lps rather than ROI minimum.
     res_off = residual_bone_height(
-        seg.bone_mask,
-        seg.air_mask,
+        LabelMap(seg.bone_mask, seg.affine),
+        LabelMap(seg.air_mask, seg.affine),
         vol,
         site_lps=(4.0, 0.0, PS.CREST_Z),
         axis_lps=gt["axis_lps"],
@@ -398,10 +399,12 @@ def test_flipped_acquisition_gives_identical_rbh(sinus_no_mucosa, sinus_flipped)
 def test_residual_bone_height_outside_fov_fails_closed(sinus_no_mucosa):
     """Test 4: Site outside FOV or off-anatomy ray raises SinusError (never returns 0 or safe)."""
     _, gt, vol = sinus_no_mucosa
+    bone_lm = LabelMap.from_volume(gt["bone_mask"], vol)
+    air_lm = LabelMap.from_volume(gt["air_mask"], vol)
     with pytest.raises(SinusError):
         residual_bone_height(
-            gt["bone_mask"],
-            gt["air_mask"],
+            bone_lm,
+            air_lm,
             vol,
             site_lps=(0.0, 0.0, 60.0),
             axis_lps=gt["axis_lps"],
@@ -409,8 +412,8 @@ def test_residual_bone_height_outside_fov_fails_closed(sinus_no_mucosa):
         )
     with pytest.raises(SinusError):
         residual_bone_height(
-            gt["bone_mask"],
-            gt["air_mask"],
+            bone_lm,
+            air_lm,
             vol,
             site_lps=(15.0, 15.0, PS.CREST_Z),
             axis_lps=gt["axis_lps"],
@@ -421,11 +424,13 @@ def test_residual_bone_height_outside_fov_fails_closed(sinus_no_mucosa):
 def test_ray_traversing_bone_without_sinus_fails_closed(sinus_no_mucosa):
     """Fail closed when ray passes through bone without entering sinus_floor_or_cavity_mask."""
     _, gt, vol = sinus_no_mucosa
+    bone_lm = LabelMap.from_volume(gt["bone_mask"], vol)
+    air_lm = LabelMap.from_volume(gt["air_mask"], vol)
     # Posterior cortical wall at y=14.5 has ~24 mm of bone along +z and 0 sinus voxels.
     with pytest.raises(SinusError):
         residual_bone_height(
-            gt["bone_mask"],
-            gt["air_mask"],
+            bone_lm,
+            air_lm,
             vol,
             site_lps=(0.0, 14.5, PS.CREST_Z),
             axis_lps=(0.0, 0.0, 1.0),
@@ -435,8 +440,8 @@ def test_ray_traversing_bone_without_sinus_fails_closed(sinus_no_mucosa):
     for z_start in (PS.CREST_Z, 7.5):
         with pytest.raises(SinusError):
             residual_bone_height(
-                gt["bone_mask"],
-                gt["air_mask"],
+                bone_lm,
+                air_lm,
                 vol,
                 site_lps=(0.0, 0.0, z_start),
                 axis_lps=(0.0, 0.0, -1.0),
@@ -447,10 +452,12 @@ def test_ray_traversing_bone_without_sinus_fails_closed(sinus_no_mucosa):
 def test_empty_masks_fail_closed(sinus_no_mucosa):
     """Test 5: Empty bone mask or empty sinus mask raises SinusError."""
     _, gt, vol = sinus_no_mucosa
+    bone_lm = LabelMap.from_volume(gt["bone_mask"], vol)
+    air_lm = LabelMap.from_volume(gt["air_mask"], vol)
     with pytest.raises(SinusError):
         residual_bone_height(
-            np.zeros_like(gt["bone_mask"]),
-            gt["air_mask"],
+            LabelMap.from_volume(np.zeros_like(gt["bone_mask"]), vol),
+            air_lm,
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
@@ -458,8 +465,8 @@ def test_empty_masks_fail_closed(sinus_no_mucosa):
         )
     with pytest.raises(SinusError):
         residual_bone_height(
-            gt["bone_mask"],
-            np.zeros_like(gt["air_mask"]),
+            bone_lm,
+            LabelMap.from_volume(np.zeros_like(gt["air_mask"]), vol),
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
@@ -520,6 +527,8 @@ def test_segment_sinus_roi_empty_bone_or_air_fails_closed(sinus_no_mucosa):
 def test_non_unit_axis_fails_closed(sinus_no_mucosa):
     """Fail closed on non-unit, zero, non-finite, or None measurement axis."""
     _, gt, vol = sinus_no_mucosa
+    bone_lm = LabelMap.from_volume(gt["bone_mask"], vol)
+    air_lm = LabelMap.from_volume(gt["air_mask"], vol)
     bad_axes = (
         (0.0, 0.0, 2.0),
         (0.0, 0.0, 0.0),
@@ -530,8 +539,8 @@ def test_non_unit_axis_fails_closed(sinus_no_mucosa):
     for bad_axis in bad_axes:
         with pytest.raises(SinusError):
             residual_bone_height(
-                gt["bone_mask"],
-                gt["air_mask"],
+                bone_lm,
+                air_lm,
                 vol,
                 site_lps=gt["site_lps"],
                 axis_lps=bad_axis,  # type: ignore[arg-type]
@@ -542,6 +551,8 @@ def test_non_unit_axis_fails_closed(sinus_no_mucosa):
 def test_invalid_thresholds_or_budget_fail_closed(sinus_no_mucosa):
     """Fail closed on invalid thresholds (equal, inverted, NaN/inf/None) or invalid budget."""
     _, gt, vol = sinus_no_mucosa
+    bone_lm = LabelMap.from_volume(gt["bone_mask"], vol)
+    air_lm = LabelMap.from_volume(gt["air_mask"], vol)
     bad_threshold_pairs = (
         (100.0, 100.0),
         (-500.0, 500.0),
@@ -564,8 +575,8 @@ def test_invalid_thresholds_or_budget_fail_closed(sinus_no_mucosa):
     for bad_budget in (-0.1, float("nan"), float("inf"), None):
         with pytest.raises(SinusError):
             residual_bone_height(
-                gt["bone_mask"],
-                gt["air_mask"],
+                bone_lm,
+                air_lm,
                 vol,
                 site_lps=gt["site_lps"],
                 axis_lps=gt["axis_lps"],
@@ -578,52 +589,58 @@ def test_mask_grid_mismatch_fails_closed(sinus_no_mucosa, sinus_flipped):
     _, gt, vol = sinus_no_mucosa
     _, gt_flip, _ = sinus_flipped
     assert gt_flip["shape"] == gt["shape"]
+    bone_lm = LabelMap.from_volume(gt["bone_mask"], vol)
+    air_lm = LabelMap.from_volume(gt["air_mask"], vol)
 
     # Wrong shape / dtype on bone_mask
     with pytest.raises(SinusError):
         residual_bone_height(
             gt["bone_mask"][:-1],
-            gt["air_mask"],
+            air_lm,
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
             error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            bone_affine=gt["affine"],
         )
     with pytest.raises(SinusError):
         residual_bone_height(
             gt["bone_mask"].astype(np.uint8),
-            gt["air_mask"],
+            air_lm,
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
             error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            bone_affine=gt["affine"],
         )
 
     # Wrong shape / dtype on sinus_floor_or_cavity_mask
     with pytest.raises(SinusError):
         residual_bone_height(
-            gt["bone_mask"],
+            bone_lm,
             gt["air_mask"][:-1],
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
             error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            sinus_affine=gt["affine"],
         )
     with pytest.raises(SinusError):
         residual_bone_height(
-            gt["bone_mask"],
+            bone_lm,
             gt["air_mask"].astype(np.uint8),
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
             error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            sinus_affine=gt["affine"],
         )
 
     # Same-shape DIFFERENT affine: flipped acquisition mask paired with standard volume
     with pytest.raises(SinusError):
         residual_bone_height(
             gt_flip["bone_mask"],
-            gt["air_mask"],
+            air_lm,
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
@@ -632,7 +649,7 @@ def test_mask_grid_mismatch_fails_closed(sinus_no_mucosa, sinus_flipped):
         )
     with pytest.raises(SinusError):
         residual_bone_height(
-            gt["bone_mask"],
+            bone_lm,
             gt_flip["air_mask"],
             vol,
             site_lps=gt["site_lps"],
@@ -647,7 +664,7 @@ def test_mask_grid_mismatch_fails_closed(sinus_no_mucosa, sinus_flipped):
     with pytest.raises(SinusError):
         residual_bone_height(
             gt["bone_mask"],
-            gt["air_mask"],
+            air_lm,
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
@@ -658,6 +675,70 @@ def test_mask_grid_mismatch_fails_closed(sinus_no_mucosa, sinus_flipped):
         residual_bone_height(
             SimpleNamespace(data=gt["bone_mask"], affine=vol.affine),
             SimpleNamespace(data=gt["air_mask"], affine=shifted_aff),
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=gt["axis_lps"],
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+        )
+
+
+def test_bare_ndarray_without_affine_raises_sinus_error(sinus_no_mucosa):
+    """Fail closed (A4-02 policy): bare np.ndarray mask without affine raises SinusError."""
+    _, gt, vol = sinus_no_mucosa
+    bone_lm = LabelMap.from_volume(gt["bone_mask"], vol)
+    air_lm = LabelMap.from_volume(gt["air_mask"], vol)
+
+    # Bare bone_mask without bone_affine (even when sinus_floor_or_cavity_mask is LabelMap)
+    with pytest.raises(SinusError):
+        residual_bone_height(
+            gt["bone_mask"],
+            air_lm,
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=gt["axis_lps"],
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+        )
+
+    # Bare sinus_floor_or_cavity_mask without sinus_affine (even when bone_mask is LabelMap)
+    with pytest.raises(SinusError):
+        residual_bone_height(
+            bone_lm,
+            gt["air_mask"],
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=gt["axis_lps"],
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+        )
+
+    # Bare bone_mask without bone_affine even when sinus_mask has explicit sinus_affine
+    with pytest.raises(SinusError):
+        residual_bone_height(
+            gt["bone_mask"],
+            gt["air_mask"],
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=gt["axis_lps"],
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            sinus_affine=vol.affine,
+        )
+
+    # Bare sinus_floor_or_cavity_mask without sinus_affine even when bone_mask has explicit bone_affine
+    with pytest.raises(SinusError):
+        residual_bone_height(
+            gt["bone_mask"],
+            gt["air_mask"],
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=gt["axis_lps"],
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            bone_affine=vol.affine,
+        )
+
+    # Both bare ndarrays without affines
+    with pytest.raises(SinusError):
+        residual_bone_height(
+            gt["bone_mask"],
+            gt["air_mask"],
             vol,
             site_lps=gt["site_lps"],
             axis_lps=gt["axis_lps"],
