@@ -1,12 +1,9 @@
-"""Decision Engine adapter contract: measure ImplantPlan -> ivn.decision.Candidate.
-
-CURRENT STATUS: STUB ONLY for WP A7-03 / I019 (contract architect role).
-Implementation belongs to WP A7-03b after cross-review (I019R) and Lead contract approval.
+"""Decision Engine adapter: measure ``ImplantPlan`` -> ``ivn.decision.Candidate``.
 
 Core architectural and clinical-safety invariants:
 1. **Single-Source-of-Truth (`A5-04_FIX`, `WP09_planner_SPEC.md`):**
-   ``build_candidate`` MUST delegate all measurements directly to the canonical
-   ImplantVN functions — NEVER reimplementing EDT, surface point sampling,
+   ``build_candidate`` delegates all measurements directly to the canonical
+   ImplantVN functions — never reimplementing EDT, surface point sampling,
    ridge width/deficit, augmentation volume, RBH, angle deviation, or cost
    rounding formulas locally:
    - Risk structure clearance & collision (``mandibular_canal``,
@@ -27,21 +24,16 @@ Core architectural and clinical-safety invariants:
      ``ivn.knowledge.corrections.angle_deg(plan.axis_lps, ideal_axis_lps)`` and
      ``math.dist(plan.platform_lps, ideal_entry_lps)``.
    - Cost estimation (``ivn.cost``):
-     Validate the price catalog via ``ivn.cost.load_price_catalog(price_catalog, today_iso)``
-     (propagating ``ivn.cost.CostError`` on expired/malformed catalogs). NEVER
-     mark any ``ivn.review.ReviewGraph`` artifact or ``present_options`` entry
-     with ``approved=True``. Compute the unapproved candidate breakdown by
-     calling Lead's pre-approval helper once extracted in ``ivn/cost.py`` (per
-     ``WP09_planner_SPEC.md`` §7.2), or — if ``ivn/cost.py`` remains unchanged
-     during single-file A7-03b — delegating via ``ivn.cost``'s canonical
-     constants and primitives (``ivn.cost.GRAFT_ITEM_KEY``,
-     ``ivn.cost.GRAFT_UNIT_CM3``, ``ivn.cost.SUPPORTED_CURRENCY``, and
-     ``Decimal(..., ROUND_CEILING)``) without redefining constants locally.
+     Validates the price catalog via ``ivn.cost.load_price_catalog(price_catalog, today_iso)``
+     (propagating ``ivn.cost.CostError`` on expired/malformed catalogs) and
+     delegates to ``ivn.cost``'s canonical constants and rounding primitives
+     (``GRAFT_ITEM_KEY``, ``GRAFT_UNIT_CM3``, ``SUPPORTED_CURRENCY``,
+     ``Decimal(..., ROUND_CEILING)``) without ever marking any
+     ``ivn.review.ReviewGraph`` artifact or option as approved.
 
 2. **Coordinate frame (`CBCT_LPS` mm):**
    All points, axes, and ``bl_dir_lps`` are strictly in ``CBCT_LPS`` (mm).
-   NEVER negate or flip coordinates inline (``* -1``); LPS <-> RAS conversions
-   belong exclusively in ``ivn.frames``.
+   LPS <-> RAS conversions belong exclusively in ``ivn.frames``.
 
 3. **Zero default clinical thresholds (`THAM_SO_MO`):**
    ``AdapterMeasurementConfig`` requires all measurement thresholds and
@@ -50,53 +42,52 @@ Core architectural and clinical-safety invariants:
 
 4. **Fail-closed semantics (`None` vs ``AdapterError``):**
    - Missing optional mask, empty risk or bone mask, out-of-FOV implant,
-     mismatched ``LabelMap`` affine (e.g., half-voxel shift or flipped axes),
-     bare ``numpy.ndarray`` without affine, axis outside bone
-     (``axis_in_bone=False``), width ray hitting boundary, unmeasurable RBH,
-     missing ``ideal_axis_lps`` / ``ideal_entry_lps``, missing/empty/mismatched
-     ``target_bone`` when ``graft_type != "none"``, or missing ``cost_inputs``
-     / missing catalog item key MUST yield ``None`` for the affected metric(s)
-     — NEVER ``0.0``, ``-1``, or ``"safe"`` — so ``ivn.decision.decide(...)``
-     rejects the candidate fail-closed.
-   - Structural invalid inputs MUST raise ``AdapterError``: empty/non-str
-     ``candidate_id``, invalid ``plan`` / ``volume`` / ``masks`` / ``config``,
-     empty or unknown ``metric_names``, negative/bool/non-finite
-     ``error_budget_mm``, non-positive/bool/non-finite ``min_wall_mm``,
-     zero/non-finite/wrong-shape ``bl_dir_lps``, empty/negative/non-finite
-     ``depths_mm``, non-finite/zero ``ideal_axis_lps`` or non-finite
-     ``ideal_entry_lps``, or invalid ``site_fdi`` (when not ``None``, must be
-     non-bool ``int`` in the 32 permanent FDI teeth ``{11..18, 21..28, 31..38, 41..48}``;
-     also raise ``AdapterError`` if mandibular ``31..48`` is paired with
-     ``sinus_lift_*``). Expired or malformed ``price_catalog`` raises
-     ``ivn.cost.CostError`` (or ``AdapterError``).
-   - Collision or interior structure overlap MUST report
+     mismatched ``LabelMap`` affine, bare ``numpy.ndarray`` without affine,
+     axis outside bone (``axis_in_bone=False``), width ray hitting boundary,
+     unmeasurable RBH, missing ``ideal_axis_lps`` / ``ideal_entry_lps``,
+     missing/empty/mismatched ``target_bone`` when ``graft_type != "none"``,
+     or missing ``cost_inputs`` / missing catalog item key yield ``None`` for
+     the affected metric(s) — NEVER ``0.0``, ``-1``, or ``"safe"``.
+   - Structural invalid inputs raise ``AdapterError``; expired or malformed
+     ``price_catalog`` raises ``ivn.cost.CostError``.
+   - Collision or interior structure overlap reports
      ``clearance_<structure>_mm == 0.0``, ``collision_<structure> is True``,
-     and ``clearance_<structure>_effective_mm = round(-config.error_budget_mm, 3)``
-     (strictly ``< 0`` when ``error_budget_mm > 0``), NEVER ``"safe"``.
+     and ``clearance_<structure>_effective_mm == round(-config.error_budget_mm, 3)``.
 
-5. **Scope note on ``CANONICAL_METRIC_NAMES`` vs ``WP09_planner_SPEC.md`` §4.2:**
-   - ``residual_bone_height_effective_mm`` is included alongside
-     ``residual_bone_height_mm`` because ``ivn.sinus.residual_bone_height``
-     canonically returns ``rbh_after_budget_mm``.
-   - ``buccal_wall_mm``, ``lingual_wall_mm``, ``min_bone_wall_mm``, and
-     ``min_bone_wall_effective_mm`` are deferred until WP A4-03 adds canonical
-     wall measurements to ``ivn.geom.geometry``.
-   - ``bone_containment_ratio`` is deferred until a canonical containment
-     helper exists in ``ivn.geom.geometry``.
-   - ``prosthetic_space_mm`` is provided upstream by virtual crown / opposing
-     contact analysis (WP A5-03b / ``ProstheticTarget``) and is outside the
-     measurement scope of ``build_candidate``.
-
-6. **Python 3.9+ & cross-platform compatibility:**
+5. **Python 3.9+ & cross-platform compatibility:**
    Uses ``from __future__ import annotations`` and standard frozen dataclasses
    without ``slots=True`` or ``kw_only=True``.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from decimal import Decimal, ROUND_CEILING
+import math
+from typing import Any
 
+import numpy as np
+
+from ivn import cost as _ivn_cost
 from ivn.decision.model import Candidate, ImplantPlan
 from ivn.geom.dicom_io import Volume
+from ivn.geom.geometry import (
+    CroppedOccupancy,
+    Implant,
+    clearance_to_structure,
+    implant_surface_points,
+    planned_augmentation,
+    width_deficit,
+    width_profile,
+)
+from ivn.geom.grid import (
+    GeometryError,
+    LabelMap,
+    assert_affine_matches,
+    validate_voxel_affine,
+)
+from ivn.knowledge.corrections import angle_deg
+from ivn.sinus import SinusError, residual_bone_height
 
 CANONICAL_METRIC_NAMES: frozenset[str] = frozenset({
     "clearance_canal_mm",
@@ -122,6 +113,28 @@ CANONICAL_METRIC_NAMES: frozenset[str] = frozenset({
     "in_catalog",
     "discretization_uncertainty_mm",
 })
+
+_BOOL_TYPES = (bool, np.bool_)
+_REAL_NUM_TYPES = (int, float, np.integer, np.floating)
+_VALID_VOLUME_FRAMES = frozenset({"CBCT_LPS", "DICOM LPS (mm)"})
+
+_UPPER_FDI = frozenset(list(range(11, 19)) + list(range(21, 29)))
+_LOWER_FDI = frozenset(list(range(31, 39)) + list(range(41, 49)))
+_VALID_FDI = _UPPER_FDI | _LOWER_FDI
+
+_SINUS_GRAFT_TYPES = frozenset({"sinus_lift_crestal", "sinus_lift_lateral"})
+_INTERVENTION_LEVEL_BY_GRAFT_TYPE: dict[str, int] = {
+    "none": 0,
+    "gbr": 1,
+    "sinus_lift_crestal": 1,
+    "sinus_lift_lateral": 2,
+}
+
+_CLEARANCE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("canal", "mandibular_canal", "mandibular_canal"),
+    ("sinus", "maxillary_sinus", "maxillary_sinus"),
+    ("root", "adjacent_roots", "adjacent_roots"),
+)
 
 
 class AdapterError(Exception):
@@ -158,6 +171,319 @@ class AdapterMeasurementConfig:
     depths_mm: tuple[float, ...]
 
 
+# ---------------------------------------------------------------------------
+# Internal validation helpers (Python 3.9+ / NumPy 1.26+ safe)
+# ---------------------------------------------------------------------------
+
+
+def _require_finite_float(
+    value: object,
+    name: str,
+    *,
+    min_value: float | None = None,
+    strictly_greater_than: float | None = None,
+) -> float:
+    if isinstance(value, _BOOL_TYPES) or not isinstance(value, _REAL_NUM_TYPES):
+        raise AdapterError(f"{name}: expected finite real number (non-bool), got {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise AdapterError(f"{name}: value must be finite (no NaN/Inf), got {value!r}")
+    if min_value is not None and out < min_value:
+        raise AdapterError(f"{name}: must be >= {min_value}, got {out}")
+    if strictly_greater_than is not None and out <= strictly_greater_than:
+        raise AdapterError(f"{name}: must be > {strictly_greater_than}, got {out}")
+    return out
+
+
+def _require_vec3(value: object, name: str, *, require_nonzero: bool = False) -> tuple[float, float, float]:
+    if value is None or isinstance(value, (str, bytes)):
+        raise AdapterError(f"{name}: expected 3-element vector, got {type(value).__name__}")
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.dtype(bool) or np.iscomplexobj(value):
+            raise AdapterError(f"{name}: boolean or complex array is not allowed")
+        if value.shape != (3,):
+            raise AdapterError(f"{name}: expected shape (3,), got {value.shape}")
+        raw = (value[0].item(), value[1].item(), value[2].item())
+    else:
+        try:
+            seq = list(value)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise AdapterError(f"{name}: expected 3-element sequence, got {type(value).__name__}") from exc
+        if len(seq) != 3:
+            raise AdapterError(f"{name}: expected 3 elements, got {len(seq)}")
+        raw = (seq[0], seq[1], seq[2])
+
+    vec = (
+        _require_finite_float(raw[0], f"{name}[0]"),
+        _require_finite_float(raw[1], f"{name}[1]"),
+        _require_finite_float(raw[2], f"{name}[2]"),
+    )
+    if require_nonzero:
+        norm = math.hypot(vec[0], vec[1], vec[2])
+        if not math.isfinite(norm) or norm < 1e-12:
+            raise AdapterError(f"{name}: vector must be non-zero")
+    return vec
+
+
+def _require_depths(value: object) -> tuple[float, ...]:
+    if value is None or isinstance(value, (str, bytes)):
+        raise AdapterError(f"config.depths_mm: expected non-empty sequence of floats, got {type(value).__name__}")
+    if isinstance(value, np.ndarray) and (value.ndim != 1 or value.dtype == np.dtype(bool)):
+        raise AdapterError(f"config.depths_mm: invalid ndarray (ndim={value.ndim}, dtype={value.dtype})")
+    try:
+        raw_list = list(value)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise AdapterError(f"config.depths_mm: expected sequence of floats, got {type(value).__name__}") from exc
+    if not raw_list:
+        raise AdapterError("config.depths_mm: must be non-empty")
+    return tuple(
+        _require_finite_float(d, f"config.depths_mm[{idx}]", min_value=0.0)
+        for idx, d in enumerate(raw_list)
+    )
+
+
+def _require_metric_names(metric_names: object) -> tuple[str, ...]:
+    if metric_names is None or isinstance(metric_names, (str, bytes)):
+        raise AdapterError("metric_names: expected non-empty sequence of canonical metric names")
+    try:
+        raw_list = list(metric_names)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise AdapterError(
+            f"metric_names: expected sequence of strings, got {type(metric_names).__name__}"
+        ) from exc
+    if not raw_list:
+        raise AdapterError("metric_names: must be non-empty")
+    validated: list[str] = []
+    for idx, name in enumerate(raw_list):
+        if not isinstance(name, str) or name not in CANONICAL_METRIC_NAMES:
+            raise AdapterError(f"metric_names[{idx}]: unknown or invalid metric name {name!r}")
+        validated.append(name)
+    return tuple(validated)
+
+
+def _validate_volume(volume: object) -> tuple[float, float, float]:
+    if not isinstance(volume, Volume):
+        raise AdapterError(f"volume: expected ivn.geom.dicom_io.Volume, got {type(volume).__name__}")
+    if (
+        not isinstance(volume.data, np.ndarray)
+        or volume.data.ndim != 3
+        or any(dim <= 0 for dim in volume.data.shape)
+    ):
+        raise AdapterError(
+            f"volume.data: must be a 3D ndarray with positive shape, got {getattr(volume.data, 'shape', None)!r}"
+        )
+    try:
+        aff = validate_voxel_affine(volume.affine, name="volume.affine")
+    except GeometryError as exc:
+        raise AdapterError(f"volume.affine: {exc}") from exc
+
+    spacing = _require_vec3(volume.spacing, "volume.spacing")
+    if any(s <= 0.0 for s in spacing):
+        raise AdapterError(f"volume.spacing: all spacings must be > 0, got {spacing}")
+    aff_norms = np.linalg.norm(aff[:3, :3], axis=0)
+    if not np.allclose(spacing, aff_norms, rtol=1e-3, atol=1e-4):
+        raise AdapterError(
+            f"volume.spacing {spacing} does not match volume.affine column norms {aff_norms.tolist()}"
+        )
+    if isinstance(volume.provenance, Mapping) and "frame" in volume.provenance:
+        frame = volume.provenance["frame"]
+        if frame not in _VALID_VOLUME_FRAMES:
+            raise AdapterError(
+                f"volume.provenance['frame']: expected CBCT_LPS/DICOM LPS, got {frame!r}"
+            )
+    return spacing
+
+
+def _validate_site_fdi(site_fdi: object, graft_type: str) -> int | None:
+    if site_fdi is None:
+        return None
+    if isinstance(site_fdi, _BOOL_TYPES) or not isinstance(site_fdi, (int, np.integer)):
+        raise AdapterError(f"site_fdi: expected permanent FDI int (non-bool) or None, got {site_fdi!r}")
+    fdi = int(site_fdi)
+    if fdi not in _VALID_FDI:
+        raise AdapterError(f"site_fdi: invalid permanent FDI tooth code {fdi}")
+    if fdi in _LOWER_FDI and (graft_type in _SINUS_GRAFT_TYPES or graft_type.startswith("sinus_lift_")):
+        raise AdapterError(
+            f"Anatomical contradiction: mandibular site_fdi={fdi} cannot be paired with graft_type={graft_type!r}"
+        )
+    return fdi
+
+
+def _validate_str_sequence(value: object, name: str) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes)):
+        raise AdapterError(f"{name}: expected sequence of item key strings, not bare {type(value).__name__}")
+    try:
+        seq = list(value)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise AdapterError(f"{name}: expected sequence of strings, got {type(value).__name__}") from exc
+    out: list[str] = []
+    for idx, item in enumerate(seq):
+        if not isinstance(item, str) or not item.strip():
+            raise AdapterError(f"{name}[{idx}]: expected non-empty string item key, got {item!r}")
+        out.append(item)
+    return tuple(out)
+
+
+def _validate_str_seq_mapping(raw_map: object, name: str) -> dict[str, tuple[str, ...]]:
+    if raw_map is None:
+        return {}
+    if not isinstance(raw_map, Mapping):
+        raise AdapterError(f"{name}: expected Mapping or None, got {type(raw_map).__name__}")
+    cleaned: dict[str, tuple[str, ...]] = {}
+    for k, v in raw_map.items():
+        if not isinstance(k, str) or not k.strip():
+            raise AdapterError(f"{name}: key must be non-empty string, got {k!r}")
+        cleaned[k] = () if v is None else _validate_str_sequence(v, f"{name}[{k!r}]")
+    return cleaned
+
+
+def _validate_cost_inputs(
+    cost_inputs: object,
+) -> tuple[dict[str, Any], tuple[str, ...], dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
+    """Validate ``cost_inputs`` structure and price catalog via ``ivn.cost.load_price_catalog``."""
+    if not isinstance(cost_inputs, Mapping):
+        raise AdapterError(f"cost_inputs: expected dict/Mapping or None, got {type(cost_inputs).__name__}")
+    if "price_catalog" not in cost_inputs:
+        raise _ivn_cost.CostError("cost_inputs missing 'price_catalog'")
+
+    raw_catalog = cost_inputs["price_catalog"]
+    today_iso = cost_inputs.get("today_iso")
+    if today_iso is None:
+        checked = raw_catalog.get("checked_on") if isinstance(raw_catalog, Mapping) else None
+        if isinstance(checked, str) and checked.strip():
+            effective_today: object = checked.strip()
+        else:
+            raise _ivn_cost.CostError(
+                "cost_inputs: 'today_iso' is required when price_catalog has no 'checked_on'"
+            )
+    else:
+        effective_today = today_iso
+
+    validated_catalog = _ivn_cost.load_price_catalog(raw_catalog, effective_today)  # type: ignore[arg-type]
+
+    raw_base = cost_inputs.get("base_items", ())
+    base_items = () if raw_base is None else _validate_str_sequence(raw_base, "cost_inputs['base_items']")
+    items_by_ref = _validate_str_seq_mapping(
+        cost_inputs.get("items_by_catalog_ref"), "cost_inputs['items_by_catalog_ref']"
+    )
+    graft_items_by_type = _validate_str_seq_mapping(
+        cost_inputs.get("graft_items_by_type"), "cost_inputs['graft_items_by_type']"
+    )
+    return validated_catalog, base_items, items_by_ref, graft_items_by_type
+
+
+def _get_valid_label_map(
+    masks: Mapping[str, Any],
+    key: str,
+    volume: Volume,
+    *,
+    require_non_empty: bool = True,
+) -> LabelMap | None:
+    """Return validated ``LabelMap`` matching ``volume`` grid, or ``None`` (fail-closed)."""
+    raw = masks.get(key)
+    if raw is None or not isinstance(raw, LabelMap):
+        return None
+    if raw.data.shape != volume.data.shape or raw.data.dtype != np.dtype(bool):
+        return None
+    try:
+        assert_affine_matches(raw.affine, volume.affine, key)
+    except GeometryError:
+        return None
+    if require_non_empty and not bool(raw.data.any()):
+        return None
+    return raw
+
+
+def _is_non_empty_target_bone(target_bone: LabelMap | CroppedOccupancy) -> bool:
+    if isinstance(target_bone, LabelMap):
+        return bool(target_bone.data.any())
+    if target_bone.base_mask is not None and bool(target_bone.base_mask.data.any()):
+        return True
+    return target_bone.data.size > 0 and bool(np.any(target_bone.data > 0.0))
+
+
+def _implant_in_fov(imp: Implant, volume: Volume) -> bool:
+    pts = implant_surface_points(imp)
+    ijk = volume.lps_to_index(pts)
+    nk, nj, ni = volume.data.shape
+    shape_max = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
+    return bool(np.all(ijk >= 0.0) and np.all(ijk <= shape_max))
+
+
+def _clean_float(value: float | None) -> float | None:
+    if value is None:
+        return None
+    fv = float(value)
+    if not math.isfinite(fv):
+        return None
+    return 0.0 if fv == 0.0 else fv
+
+
+def _estimate_unapproved_cost(
+    plan: ImplantPlan,
+    planned_graft_vol_mm3: float | None,
+    validated_catalog: dict[str, Any],
+    base_items: tuple[str, ...],
+    items_by_ref: dict[str, tuple[str, ...]],
+    graft_items_by_type: dict[str, tuple[str, ...]],
+) -> tuple[int | None, bool | None]:
+    """Compute deterministic unapproved candidate cost using ``ivn.cost`` canonical rules.
+
+    NEVER marks any ``ReviewGraph`` artifact or option with ``approved=True``.
+    Returns ``(None, None)`` fail-closed if any required item key is missing or
+    graft volume is unmeasurable for a graft scenario.
+    """
+    if validated_catalog.get("currency") != _ivn_cost.SUPPORTED_CURRENCY:
+        raise _ivn_cost.CostError(
+            f"Unsupported currency {validated_catalog.get('currency')!r}; expected {_ivn_cost.SUPPORTED_CURRENCY!r}"
+        )
+    cat_items: dict[str, int] = validated_catalog["items"]
+
+    fixed_keys: list[str] = list(base_items)
+    if plan.catalog_ref is not None and plan.catalog_ref in items_by_ref:
+        fixed_keys.extend(items_by_ref[plan.catalog_ref])
+    if plan.graft_type in graft_items_by_type:
+        fixed_keys.extend(graft_items_by_type[plan.graft_type])
+
+    if not fixed_keys:
+        return None, None
+
+    total_vnd = 0
+    has_uncertain = False
+    for key in fixed_keys:
+        if key not in cat_items:
+            return None, None
+        total_vnd += int(cat_items[key])
+        if key == _ivn_cost.GRAFT_ITEM_KEY:
+            has_uncertain = True
+
+    if plan.graft_type != "none":
+        if planned_graft_vol_mm3 is None:
+            return None, None
+        if planned_graft_vol_mm3 > 0.0:
+            if _ivn_cost.GRAFT_ITEM_KEY in fixed_keys:
+                raise _ivn_cost.CostError(
+                    f"Duplicate graft billing: '{_ivn_cost.GRAFT_ITEM_KEY}' in fixed items with positive graft volume"
+                )
+            if _ivn_cost.GRAFT_ITEM_KEY not in cat_items:
+                return None, None
+            graft_vol_cm3 = planned_graft_vol_mm3 / 1000.0
+            units = int(
+                (Decimal(str(graft_vol_cm3)) / _ivn_cost.GRAFT_UNIT_CM3).to_integral_value(
+                    rounding=ROUND_CEILING
+                )
+            )
+            total_vnd += int(units * cat_items[_ivn_cost.GRAFT_ITEM_KEY])
+            has_uncertain = True
+
+    return int(total_vnd), bool(has_uncertain)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
 def build_candidate(
     candidate_id: str,
     plan: ImplantPlan,
@@ -173,108 +499,243 @@ def build_candidate(
 ) -> Candidate:
     """Measure canonical anatomical, prosthetic, and cost metrics for one ``ImplantPlan``.
 
-    Contract for WP A7-03b:
-    - **Canonical mask dict keys (``masks``):**
-      - ``"bone"``: ``ivn.geom.grid.LabelMap`` (bool ``[k, j, i]`` matching ``volume``,
-        non-empty). If missing, empty, mismatched, or bare ``numpy.ndarray``, all
-        bone-dependent metrics (``min_ridge_width_mm``, ``max_width_deficit_mm``,
-        ``residual_bone_height*``, ``planned_graft_volume_mm3``, ``sinus_lift_mm``
-        for sinus lift) MUST yield ``None``.
-      - ``"mandibular_canal"``: optional ``LabelMap`` for canal clearance/collision.
-      - ``"maxillary_sinus"``: optional ``LabelMap`` for sinus clearance/collision and RBH.
-      - ``"adjacent_roots"``: optional ``LabelMap`` for root clearance/collision.
-      - ``"target_bone"``: optional ``LabelMap`` or ``ivn.geom.geometry.CroppedOccupancy``
-        for clinician-indicated graft scenarios (``plan.graft_type != "none"``).
-      - ``"graft_roi"``: optional ``LabelMap`` restricting ``planned_augmentation``.
-      Bare ``numpy.ndarray`` values without an affine MUST NOT be trusted: any
-      mask that is not a ``LabelMap`` (or ``CroppedOccupancy`` for ``"target_bone"``),
-      or fails affine/shape matching against ``volume``, MUST yield ``None`` for
-      its dependent metrics (never ``0.0``).
-
-    - **Canonical ``cost_inputs`` dict keys (when not ``None``):**
-      - ``"price_catalog"``: ``dict`` (raw catalog or validated output from
-        ``ivn.cost.load_price_catalog``).
-      - ``"today_iso"``: ``str | None`` ISO date ``"YYYY-MM-DD"``; passed to
-        ``ivn.cost.load_price_catalog(price_catalog, today_iso)`` (mandatory when
-        ``price_catalog`` lacks ``"checked_on"``; always validates date bounds
-        when supplied).
-      - ``"base_items"``: ``Sequence[str]`` of component item keys (e.g.,
-        ``("implant_fixture", "abutment", "crown_zirconia")``).
-      - ``"items_by_catalog_ref"``: optional ``Mapping[str, Sequence[str]]``
-        adding fixture/component keys by ``plan.catalog_ref``.
-      - ``"graft_items_by_type"``: optional ``Mapping[str, Sequence[str]]``
-        adding procedure item keys by ``plan.graft_type``.
-
-    - **Canonical metric computation (exact delegation, no reimplementation):**
-      - ``clearance_<name>_mm``, ``clearance_<name>_effective_mm``,
-        ``collision_<name>`` (for ``canal`` -> ``"mandibular_canal"``,
-        ``sinus`` -> ``"maxillary_sinus"``, ``root`` -> ``"adjacent_roots"``):
-        Construct ``ivn.geom.geometry.Implant(entry_lps=plan.platform_lps, apex_lps=plan.apex_lps, diameter_mm=plan.diameter_mm, catalog_ref=plan.catalog_ref)``
-        and call ``ivn.geom.geometry.clearance_to_structure(imp, mask, volume, error_budget_mm=config.error_budget_mm, structure_name=...)``.
-        Catch ``GeometryError`` (empty mask, out-of-FOV, affine mismatch, bare ndarray)
-        -> set all three metrics for that structure to ``None``.
-        When collision (or ``interior_overlap``) occurs, ``value_mm == 0.0``,
-        ``collision is True``, and ``clearance_<name>_effective_mm == value_after_budget_mm < 0``
-        (when ``error_budget_mm > 0``).
-      - ``min_ridge_width_mm``, ``max_width_deficit_mm``:
-        Require non-empty ``"bone"`` ``LabelMap``, then call
-        ``ivn.geom.geometry.width_profile(bone_mask, volume, imp, config.bl_dir_lps, config.depths_mm)``
-        and ``ivn.geom.geometry.width_deficit(profile, plan.diameter_mm, config.min_wall_mm)``.
-        If ``bone`` is missing/empty/invalid or ``GeometryError`` occurs or ANY
-        sampled depth has ``axis_in_bone is False`` or ``width_mm is None`` ->
-        both metrics MUST be ``None``. Otherwise take ``min(width_mm)`` and
-        ``max(deficit_mm)`` across ``depths_mm``.
-      - ``residual_bone_height_mm``, ``residual_bone_height_effective_mm``:
-        Require non-empty ``"bone"`` and ``"maxillary_sinus"`` ``LabelMap``
-        instances on ``volume``'s grid, then call
-        ``ivn.sinus.residual_bone_height(bone_mask, sinus_mask, volume, site_lps=plan.platform_lps, axis_lps=plan.axis_lps, error_budget_mm=config.error_budget_mm)``.
-        Catch ``SinusError`` / ``GeometryError`` -> set both to ``None``.
-      - ``planned_graft_volume_mm3``:
-        Requires valid non-empty ``"bone"`` ``LabelMap`` matching ``volume``.
-        If ``plan.graft_type == "none"`` -> ``0.0`` (keeping ``Candidate.plan.graft_volume_mm3 is None``).
-        If ``plan.graft_type != "none"`` -> require ``"target_bone"`` (``LabelMap`` or
-        ``CroppedOccupancy``) and call ``ivn.geom.geometry.planned_augmentation(target_bone, bone_mask, volume, roi=graft_roi)``,
-        setting both ``metrics["planned_graft_volume_mm3"]`` and returned
-        ``Candidate.plan.graft_volume_mm3`` to ``aug_info["planned_volume_mm3"]``
-        (or ``None`` if ``target_bone`` is missing or raises ``GeometryError``).
-      - ``sinus_lift_mm`` (aligned with ``WP09_planner_SPEC.md:341``):
-        ``0.0`` when ``plan.graft_type`` is ``"none"`` or ``"gbr"``. When
-        ``plan.graft_type`` is ``"sinus_lift_crestal"`` or ``"sinus_lift_lateral"``,
-        compute from ``rbh_res = ivn.sinus.residual_bone_height(...)`` relative
-        to the bony sinus floor crossing along ``plan.axis_lps`` so subcrestal
-        and supracrestal platform placements are exact:
-        ``t_sinus_floor_mm = float(np.dot(np.subtract(rbh_res.sinus_floor_point_lps, plan.platform_lps), plan.axis_lps))``
-        and ``sinus_lift_mm = max(0.0, float(plan.length_mm) - t_sinus_floor_mm)``
-        (``None`` if ``residual_bone_height`` fails or ``maxillary_sinus`` / ``bone``
-        is missing/invalid).
-      - ``prosthetic_angle_deg``:
-        ``ivn.knowledge.corrections.angle_deg(plan.axis_lps, ideal_axis_lps)``
-        when ``ideal_axis_lps`` is provided, else ``None``.
-      - ``platform_offset_mm``:
-        ``math.dist(plan.platform_lps, ideal_entry_lps)`` when ``ideal_entry_lps``
-        is provided, else ``None``.
-      - ``intervention_level``:
-        Deterministic mapping ``{"none": 0, "gbr": 1, "sinus_lift_crestal": 1, "sinus_lift_lateral": 2}``
-        (``None`` for unrecognized graft types).
-      - ``estimated_cost_vnd``, ``cost_has_uncertain_components``:
-        When ``cost_inputs`` is ``None`` -> both ``None``. Otherwise validate catalog
-        with ``ivn.cost.load_price_catalog`` (propagating ``CostError`` on expired
-        or malformed catalog), assemble component items, pass ``graft_volume_cm3 = None``
-        when ``graft_type == "none"`` or ``planned_graft_volume_mm3 == 0.0`` else
-        ``planned_graft_volume_mm3 / 1000.0`` (if ``planned_graft_volume_mm3 is None``
-        for a graft scenario -> both cost metrics ``None``), and delegate to
-        ``ivn.cost``'s pre-approval helper / canonical constants (``GRAFT_ITEM_KEY``,
-        ``GRAFT_UNIT_CM3``, ``Decimal(..., ROUND_CEILING)``) without marking any
-        ``ReviewGraph`` artifact ``approved``. Missing catalog item key yields
-        ``None`` for both metrics.
-      - ``in_catalog``:
-        ``bool(plan.catalog_ref is not None and plan.catalog_ref.strip() != "")``.
-      - ``discretization_uncertainty_mm``:
-        ``0.5 * max(volume.spacing)``.
-
-    - **Output:**
-      Returns ``Candidate(id=candidate_id, plan=out_plan, metrics=metrics)``
-      containing exact entries for every key in ``metric_names``, with no
-      ``NaN``/``±Inf`` values (non-measurable values stored strictly as ``None``).
+    Delegates every geometric, sinus, prosthetic, and cost computation to its
+    single-source-of-truth canonical module (`ivn.geom.geometry`, `ivn.sinus`,
+    `ivn.knowledge.corrections`, `ivn.cost`). Fail-closed: structural errors
+    raise ``AdapterError`` (or ``ivn.cost.CostError`` on invalid/expired price
+    catalog); unmeasurable metrics yield ``None`` (never ``0.0`` or ``"safe"``).
     """
-    raise NotImplementedError("WP A7-03b (ivn/decision/adapter.py) not implemented yet")
+    # 1. Structural input & configuration validation (fail closed with AdapterError / CostError).
+    if not isinstance(candidate_id, str) or not candidate_id.strip():
+        raise AdapterError(f"candidate_id: expected non-empty string, got {candidate_id!r}")
+    if not isinstance(plan, ImplantPlan):
+        raise AdapterError(f"plan: expected ImplantPlan, got {type(plan).__name__}")
+    spacing = _validate_volume(volume)
+    if not isinstance(masks, Mapping):
+        raise AdapterError(f"masks: expected dict/Mapping, got {type(masks).__name__}")
+    metric_tuple = _require_metric_names(metric_names)
+    requested = set(metric_tuple)
+
+    if not isinstance(config, AdapterMeasurementConfig):
+        raise AdapterError(f"config: expected AdapterMeasurementConfig, got {type(config).__name__}")
+    error_budget_mm = _require_finite_float(config.error_budget_mm, "config.error_budget_mm", min_value=0.0)
+    min_wall_mm = _require_finite_float(config.min_wall_mm, "config.min_wall_mm", strictly_greater_than=0.0)
+    bl_dir_lps = _require_vec3(config.bl_dir_lps, "config.bl_dir_lps", require_nonzero=True)
+    axis_arr = np.asarray(plan.axis_lps, dtype=np.float64)
+    bl_arr = np.asarray(bl_dir_lps, dtype=np.float64)
+    bl_perp = bl_arr - float(np.dot(bl_arr, axis_arr)) * axis_arr
+    bl_perp_norm = float(np.linalg.norm(bl_perp))
+    if not math.isfinite(bl_perp_norm) or bl_perp_norm <= 1e-9:
+        raise AdapterError("config.bl_dir_lps: orthogonal projection perpendicular to plan.axis_lps is zero")
+    depths_mm = _require_depths(config.depths_mm)
+
+    valid_ideal_axis: tuple[float, float, float] | None = (
+        _require_vec3(ideal_axis_lps, "ideal_axis_lps", require_nonzero=True)
+        if ideal_axis_lps is not None
+        else None
+    )
+    valid_ideal_entry: tuple[float, float, float] | None = (
+        _require_vec3(ideal_entry_lps, "ideal_entry_lps")
+        if ideal_entry_lps is not None
+        else None
+    )
+    _validate_site_fdi(site_fdi, plan.graft_type)
+
+    validated_cost_bundle: tuple[
+        dict[str, Any], tuple[str, ...], dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]
+    ] | None = None
+    if cost_inputs is not None:
+        validated_cost_bundle = _validate_cost_inputs(cost_inputs)
+
+    # 2. Construct canonical Implant once for all geometry delegations.
+    imp = Implant(
+        entry_lps=plan.platform_lps,
+        apex_lps=plan.apex_lps,
+        diameter_mm=plan.diameter_mm,
+        catalog_ref=plan.catalog_ref,
+    )
+    computed: dict[str, float | int | bool | None] = {}
+
+    # 3. Risk-structure clearances & collisions via ivn.geom.geometry.clearance_to_structure.
+    for short_name, mask_key, struct_name in _CLEARANCE_SPECS:
+        k_val = f"clearance_{short_name}_mm"
+        k_eff = f"clearance_{short_name}_effective_mm"
+        k_col = f"collision_{short_name}"
+        if not (k_val in requested or k_eff in requested or k_col in requested):
+            continue
+        struct_lm = _get_valid_label_map(masks, mask_key, volume, require_non_empty=True)
+        if struct_lm is None:
+            computed[k_val] = None
+            computed[k_eff] = None
+            computed[k_col] = None
+            continue
+        try:
+            clr_res = clearance_to_structure(
+                imp,
+                struct_lm,
+                volume,
+                error_budget_mm=error_budget_mm,
+                structure_name=struct_name,
+            )
+        except GeometryError:
+            computed[k_val] = None
+            computed[k_eff] = None
+            computed[k_col] = None
+        else:
+            computed[k_val] = _clean_float(float(clr_res["value_mm"]))
+            computed[k_eff] = _clean_float(float(clr_res["value_after_budget_mm"]))
+            computed[k_col] = bool(clr_res["collision"])
+
+    # Validate bone mask once for all bone-dependent metrics.
+    bone_lm = _get_valid_label_map(masks, "bone", volume, require_non_empty=True)
+
+    # 4. Ridge width & width deficit via ivn.geom.geometry.width_profile + width_deficit.
+    if "min_ridge_width_mm" in requested or "max_width_deficit_mm" in requested:
+        min_w: float | None = None
+        max_def: float | None = None
+        if bone_lm is not None and _implant_in_fov(imp, volume):
+            try:
+                prof = width_profile(bone_lm, volume, imp, bl_dir_lps, depths_mm)
+            except GeometryError:
+                prof = None
+            if prof and all(row.get("axis_in_bone") is not False and row.get("width_mm") is not None for row in prof):
+                defs = width_deficit(prof, plan.diameter_mm, min_wall_mm)
+                if all(row.get("deficit_mm") is not None for row in defs):
+                    min_w = _clean_float(min(float(row["width_mm"]) for row in prof))
+                    max_def = _clean_float(max(float(row["deficit_mm"]) for row in defs))
+        computed["min_ridge_width_mm"] = min_w
+        computed["max_width_deficit_mm"] = max_def
+
+    # 5. Maxillary sinus RBH & sinus lift protrusion via ivn.sinus.residual_bone_height.
+    need_rbh = (
+        "residual_bone_height_mm" in requested
+        or "residual_bone_height_effective_mm" in requested
+        or ("sinus_lift_mm" in requested and plan.graft_type in _SINUS_GRAFT_TYPES)
+    )
+    rbh_res = None
+    if need_rbh:
+        sinus_lm = _get_valid_label_map(masks, "maxillary_sinus", volume, require_non_empty=True)
+        if bone_lm is not None and sinus_lm is not None:
+            try:
+                rbh_res = residual_bone_height(
+                    bone_lm,
+                    sinus_lm,
+                    volume,
+                    site_lps=plan.platform_lps,
+                    axis_lps=plan.axis_lps,
+                    error_budget_mm=error_budget_mm,
+                )
+            except (SinusError, GeometryError):
+                rbh_res = None
+
+    if "residual_bone_height_mm" in requested:
+        computed["residual_bone_height_mm"] = (
+            _clean_float(float(rbh_res.rbh_mm)) if rbh_res is not None else None
+        )
+    if "residual_bone_height_effective_mm" in requested:
+        computed["residual_bone_height_effective_mm"] = (
+            _clean_float(float(rbh_res.rbh_after_budget_mm)) if rbh_res is not None else None
+        )
+    if "sinus_lift_mm" in requested:
+        if plan.graft_type in ("none", "gbr"):
+            computed["sinus_lift_mm"] = 0.0
+        elif plan.graft_type in _SINUS_GRAFT_TYPES:
+            if rbh_res is None:
+                computed["sinus_lift_mm"] = None
+            else:
+                t_sinus_floor_mm = float(
+                    np.dot(
+                        np.subtract(rbh_res.sinus_floor_point_lps, plan.platform_lps),
+                        plan.axis_lps,
+                    )
+                )
+                computed["sinus_lift_mm"] = _clean_float(max(0.0, float(plan.length_mm) - t_sinus_floor_mm))
+        else:
+            computed["sinus_lift_mm"] = None
+
+    # 6. Planned augmentation volume via ivn.geom.geometry.planned_augmentation.
+    need_cost = "estimated_cost_vnd" in requested or "cost_has_uncertain_components" in requested
+    need_graft_vol = "planned_graft_volume_mm3" in requested or (
+        need_cost and validated_cost_bundle is not None and plan.graft_type != "none"
+    )
+    planned_graft_vol_mm3: float | None = None
+    out_plan = plan
+    if need_graft_vol:
+        if bone_lm is None:
+            planned_graft_vol_mm3 = None
+            if plan.graft_type != "none":
+                out_plan = replace(plan, graft_volume_mm3=None)
+        elif plan.graft_type == "none":
+            planned_graft_vol_mm3 = 0.0
+        else:
+            raw_target = masks.get("target_bone")
+            raw_roi = masks.get("graft_roi")
+            roi_valid = True
+            graft_roi_lm: LabelMap | None = None
+            if raw_roi is not None:
+                graft_roi_lm = _get_valid_label_map(masks, "graft_roi", volume, require_non_empty=False)
+                if graft_roi_lm is None:
+                    roi_valid = False
+
+            if (
+                roi_valid
+                and isinstance(raw_target, (LabelMap, CroppedOccupancy))
+                and _is_non_empty_target_bone(raw_target)
+            ):
+                try:
+                    _, aug_info = planned_augmentation(raw_target, bone_lm, volume, roi=graft_roi_lm)
+                except GeometryError:
+                    planned_graft_vol_mm3 = None
+                else:
+                    planned_graft_vol_mm3 = _clean_float(float(aug_info["planned_volume_mm3"]))
+            else:
+                planned_graft_vol_mm3 = None
+            out_plan = replace(plan, graft_volume_mm3=planned_graft_vol_mm3)
+
+    if "planned_graft_volume_mm3" in requested:
+        computed["planned_graft_volume_mm3"] = planned_graft_vol_mm3
+
+    # 7. Prosthetic deviation via ivn.knowledge.corrections.angle_deg and math.dist.
+    if "prosthetic_angle_deg" in requested:
+        computed["prosthetic_angle_deg"] = (
+            _clean_float(float(angle_deg(plan.axis_lps, valid_ideal_axis)))
+            if valid_ideal_axis is not None
+            else None
+        )
+    if "platform_offset_mm" in requested:
+        computed["platform_offset_mm"] = (
+            _clean_float(float(math.dist(plan.platform_lps, valid_ideal_entry)))
+            if valid_ideal_entry is not None
+            else None
+        )
+
+    # 8. Deterministic non-geometric metrics.
+    if "intervention_level" in requested:
+        level = _INTERVENTION_LEVEL_BY_GRAFT_TYPE.get(plan.graft_type)
+        computed["intervention_level"] = int(level) if level is not None else None
+    if "in_catalog" in requested:
+        computed["in_catalog"] = bool(plan.catalog_ref is not None and plan.catalog_ref.strip() != "")
+    if "discretization_uncertainty_mm" in requested:
+        computed["discretization_uncertainty_mm"] = _clean_float(0.5 * max(spacing))
+
+    # 9. Cost estimation via validated ivn.cost catalog & primitives (unapproved candidate).
+    if need_cost:
+        if validated_cost_bundle is None:
+            est_cost_vnd: int | None = None
+            cost_uncertain: bool | None = None
+        else:
+            est_cost_vnd, cost_uncertain = _estimate_unapproved_cost(
+                plan=plan,
+                planned_graft_vol_mm3=planned_graft_vol_mm3,
+                validated_catalog=validated_cost_bundle[0],
+                base_items=validated_cost_bundle[1],
+                items_by_ref=validated_cost_bundle[2],
+                graft_items_by_type=validated_cost_bundle[3],
+            )
+        if "estimated_cost_vnd" in requested:
+            computed["estimated_cost_vnd"] = est_cost_vnd
+        if "cost_has_uncertain_components" in requested:
+            computed["cost_has_uncertain_components"] = cost_uncertain
+
+    metrics = {name: computed[name] for name in metric_tuple}
+    return Candidate(id=candidate_id, plan=out_plan, metrics=metrics)
