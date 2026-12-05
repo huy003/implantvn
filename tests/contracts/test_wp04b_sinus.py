@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -32,12 +33,6 @@ THAM_SO_MO_RBH_TOL_MM = 0.40          # <= max(spacing) = 0.40 mm discretization
 THAM_SO_MO_SYNTH_BONE_THRESHOLD = 600.0   # synthetic gray-value separation (bone=1200, mucosa=80)
 THAM_SO_MO_SYNTH_AIR_THRESHOLD = -400.0   # synthetic gray-value separation (air=-1000, mucosa=80)
 THAM_SO_MO_ERROR_BUDGET_MM = 0.50         # synthetic test error budget (not clinical)
-
-XFAIL_A2_04 = pytest.mark.xfail(
-    strict=True,
-    reason="WP A2-04 (ivn/sinus.py) not implemented yet",
-    raises=NotImplementedError,
-)
 
 
 @pytest.fixture(scope="module")
@@ -251,7 +246,6 @@ def test_sinus_api_requires_explicit_thresholds_and_budget(sinus_no_mucosa):
 # --- Contract tests for ivn.sinus (xfail strict until A2-04) -------------
 
 
-@XFAIL_A2_04
 def test_rbh_without_mucosa_matches_analytic_gt(sinus_no_mucosa):
     """Test 1: RBH without mucosa matches analytic gt_rbh_mm within THAM_SO_MO tolerance."""
     _, gt, vol = sinus_no_mucosa
@@ -311,7 +305,6 @@ def test_rbh_without_mucosa_matches_analytic_gt(sinus_no_mucosa):
     assert res_off.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
 
 
-@XFAIL_A2_04
 def test_rbh_with_thick_mucosa_still_matches_bone_not_air(sinus_thick_mucosa):
     """Test 2: With 4.0 mm mucosa, RBH still matches gt_rbh_mm (bone mask, NOT air boundary)."""
     _, gt, vol = sinus_thick_mucosa
@@ -353,7 +346,6 @@ def test_rbh_with_thick_mucosa_still_matches_bone_not_air(sinus_thick_mucosa):
         assert abs(r.rbh_mm - (gt["gt_rbh_mm"] + gt["mucosa_thickness_mm"])) > 3.0
 
 
-@XFAIL_A2_04
 def test_flipped_acquisition_gives_identical_rbh(sinus_no_mucosa, sinus_flipped):
     """Test 3: Flipped orientation (row_dir=(-1,0,0)) gives identical RBH within tolerance."""
     _, gt_std, vol_std = sinus_no_mucosa
@@ -403,7 +395,6 @@ def test_flipped_acquisition_gives_identical_rbh(sinus_no_mucosa, sinus_flipped)
     )
 
 
-@XFAIL_A2_04
 def test_residual_bone_height_outside_fov_fails_closed(sinus_no_mucosa):
     """Test 4: Site outside FOV or off-anatomy ray raises SinusError (never returns 0 or safe)."""
     _, gt, vol = sinus_no_mucosa
@@ -427,7 +418,6 @@ def test_residual_bone_height_outside_fov_fails_closed(sinus_no_mucosa):
         )
 
 
-@XFAIL_A2_04
 def test_ray_traversing_bone_without_sinus_fails_closed(sinus_no_mucosa):
     """Fail closed when ray passes through bone without entering sinus_floor_or_cavity_mask."""
     _, gt, vol = sinus_no_mucosa
@@ -454,7 +444,6 @@ def test_ray_traversing_bone_without_sinus_fails_closed(sinus_no_mucosa):
             )
 
 
-@XFAIL_A2_04
 def test_empty_masks_fail_closed(sinus_no_mucosa):
     """Test 5: Empty bone mask or empty sinus mask raises SinusError."""
     _, gt, vol = sinus_no_mucosa
@@ -478,7 +467,6 @@ def test_empty_masks_fail_closed(sinus_no_mucosa):
         )
 
 
-@XFAIL_A2_04
 def test_segment_sinus_roi_outside_fov_fails_closed(sinus_no_mucosa):
     """Test 6: segment_sinus_roi with ROI completely/partially outside FOV or inverted raises SinusError."""
     _, _, vol = sinus_no_mucosa
@@ -508,7 +496,6 @@ def test_segment_sinus_roi_outside_fov_fails_closed(sinus_no_mucosa):
         )
 
 
-@XFAIL_A2_04
 def test_segment_sinus_roi_empty_bone_or_air_fails_closed(sinus_no_mucosa):
     """Fail closed when valid in-FOV ROI lacks bone or sinus air."""
     _, _, vol = sinus_no_mucosa
@@ -530,7 +517,6 @@ def test_segment_sinus_roi_empty_bone_or_air_fails_closed(sinus_no_mucosa):
         )
 
 
-@XFAIL_A2_04
 def test_non_unit_axis_fails_closed(sinus_no_mucosa):
     """Fail closed on non-unit, zero, non-finite, or None measurement axis."""
     _, gt, vol = sinus_no_mucosa
@@ -553,7 +539,6 @@ def test_non_unit_axis_fails_closed(sinus_no_mucosa):
             )
 
 
-@XFAIL_A2_04
 def test_invalid_thresholds_or_budget_fail_closed(sinus_no_mucosa):
     """Fail closed on invalid thresholds (equal, inverted, NaN/inf/None) or invalid budget."""
     _, gt, vol = sinus_no_mucosa
@@ -588,7 +573,6 @@ def test_invalid_thresholds_or_budget_fail_closed(sinus_no_mucosa):
             )
 
 
-@XFAIL_A2_04
 def test_mask_grid_mismatch_fails_closed(sinus_no_mucosa, sinus_flipped):
     """Fail closed if mask shape, dtype, or affine differs from Volume (including same-shape)."""
     _, gt, vol = sinus_no_mucosa
@@ -679,3 +663,75 @@ def test_mask_grid_mismatch_fails_closed(sinus_no_mucosa, sinus_flipped):
             axis_lps=gt["axis_lps"],
             error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
         )
+
+
+def test_rbh_oblique_15deg_axis_matches_analytic(sinus_no_mucosa, sinus_thick_mucosa):
+    """Oblique 15-deg axis RBH matches analytic quadratic root on bone mask (with/without mucosa)."""
+    theta = math.radians(15.0)
+    axis_15 = (math.sin(theta), 0.0, math.cos(theta))
+
+    # Unit ray p(t) = (0, 0, CREST_Z) + t * (sin(15 deg), 0, cos(15 deg)) hits curved bony floor when:
+    # CREST_Z + t * cos(15 deg) = SINUS_FLOOR_Z + FLOOR_CURVATURE_X * (t * sin(15 deg))**2
+    a = PS.FLOOR_CURVATURE_X * (axis_15[0] ** 2)
+    b = -axis_15[2]
+    c = PS.SINUS_FLOOR_Z - PS.CREST_Z
+    disc = b * b - 4.0 * a * c
+    t_gt = (2.0 * c) / (-b + math.sqrt(disc))
+    p_floor_gt = (
+        t_gt * axis_15[0],
+        0.0,
+        PS.CREST_Z + t_gt * axis_15[2],
+    )
+    assert float(PS.sinus_floor_z(p_floor_gt[0], p_floor_gt[1])) == pytest.approx(
+        p_floor_gt[2], abs=1e-12
+    )
+    assert bool(PS.sinus_cavity_fn(p_floor_gt[0], p_floor_gt[1], p_floor_gt[2] + 1e-6))
+
+    for _, gt, vol in (sinus_no_mucosa, sinus_thick_mucosa):
+        seg = segment_sinus_roi(
+            vol,
+            gt["roi_lps"],
+            bone_threshold=THAM_SO_MO_SYNTH_BONE_THRESHOLD,
+            air_threshold=THAM_SO_MO_SYNTH_AIR_THRESHOLD,
+        )
+        _assert_segmentation_valid(seg, gt, vol)
+
+        res_seg = residual_bone_height(
+            seg.bone_mask,
+            seg.air_mask,
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=axis_15,
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            bone_affine=seg.affine,
+            sinus_affine=seg.affine,
+        )
+        res_gt = residual_bone_height(
+            gt["bone_mask"],
+            gt["air_mask"],
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=axis_15,
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            bone_affine=gt["affine"],
+            sinus_affine=gt["affine"],
+        )
+        for res in (res_seg, res_gt):
+            assert isinstance(res, ResidualBoneHeightResult)
+            assert res.rbh_mm == pytest.approx(t_gt, abs=THAM_SO_MO_RBH_TOL_MM)
+            assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
+            assert res.rbh_after_budget_mm == pytest.approx(
+                res.rbh_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
+            )
+            assert res.discretization_mm > 0.0
+            assert res.site_lps == pytest.approx(gt["site_lps"], abs=1e-6)
+            assert res.axis_lps == pytest.approx(axis_15, abs=1e-6)
+            assert res.crest_point_lps == pytest.approx(gt["site_lps"], abs=THAM_SO_MO_RBH_TOL_MM)
+            assert res.sinus_floor_point_lps == pytest.approx(
+                p_floor_gt, abs=THAM_SO_MO_RBH_TOL_MM
+            )
+            if gt["mucosa_thickness_mm"] > 0.0:
+                assert (
+                    res.sinus_floor_point_lps[2]
+                    < p_floor_gt[2] + gt["mucosa_thickness_mm"] - 2.0
+                )
