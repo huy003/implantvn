@@ -5,8 +5,8 @@ bước này là DentalSegmentator/nnU-Net + bác sĩ sửa; phần còn lại c
 """
 from __future__ import annotations
 
-import numpy as np
 from scipy import ndimage
+import numpy as np
 
 from . import phantom as P
 from .dicom_io import load_series
@@ -40,20 +40,16 @@ def run_case(dicom_dir, *, min_wall_mm: float, error_budget_mm: float) -> dict:
     prof = width_profile(bone_lm, vol, imp, bl_dir_lps=(1, 0, 0), depths_mm=[0, 1.5, 3, 4.5, 6, 8, 10])
     deficit = width_deficit(prof, imp.diameter_mm, min_wall_mm)
 
-    # Bác sĩ vẽ target (mô phỏng bằng hàm giải tích trên lưới thật của volume)
+    # Bác sĩ vẽ target (mô phỏng bằng hàm giải tích trên khối ROI của volume — không cấp phát float toàn lưới)
     shape = vol.data.shape
-    x, y, z = P.voxel_world(vol.affine, shape)
-    naive_target_lm = LabelMap.from_volume(bone | P.graft_region_fn(x, y, z), vol)
-    _, naive = planned_augmentation(naive_target_lm, bone_lm, vol)  # đếm theo tâm voxel (để so sánh)
+    naive_occ = rasterize_occupancy(P.graft_region_fn, vol, P.GRAFT_BBOX, supersample=1)
+    _, naive = planned_augmentation(naive_occ.union_with(bone_lm), bone_lm, vol)  # đếm theo tâm voxel (để so sánh)
     occ = rasterize_occupancy(P.graft_region_fn, vol, P.GRAFT_BBOX, supersample=5)
-    aug_mask, aug = planned_augmentation(
-        np.maximum(bone.astype(np.float32), occ),
-        bone_lm,
-        vol,
-        target_affine=vol.affine.copy(),
-    )
+    aug_mask, aug = planned_augmentation(occ.union_with(bone_lm), bone_lm, vol)
     aug["naive_center_sampling_mm3"] = naive["planned_volume_mm3"]
-    target = bone | (occ >= 0.5)
+
+    target = bone.copy()
+    target[occ.bbox_slices] |= occ.data >= 0.5
     target_lm = LabelMap.from_volume(target, vol)
 
     # Đo lại trên xương mục tiêu (before/after)
