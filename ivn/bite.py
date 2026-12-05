@@ -85,6 +85,15 @@ _MIN_LOWER_REMAINING_PTS = 25
 _MIN_ARCH_OVERLAP_FOR_OCCLUSAL = 0.01
 _MIN_SCALE_INLIERS = 30
 _MIN_SCALE_SPREAD_RATIO = 0.05
+_SURFACE_SCALE_TRUST_MAX_RMS_MM = 0.35
+_SURFACE_SCALE_MIN_FULL_INLIER_FRAC = 0.85
+_SIM3_STAGES: tuple[tuple[float, float, int], ...] = (
+    (15.0, 0.0, 8),
+    (8.0, 0.2, 8),
+    (4.0, 0.4, 8),
+    (2.0, 0.5, 6),
+)
+_SIM3_SEEDS: tuple[float, ...] = (1.0, 1.08, 0.92)
 
 # Normal smoothing (for noisy high-density buccal patches during PPF & normal gating)
 _SMOOTH_K_BITE = 16
@@ -140,7 +149,9 @@ _CHIRALITY_TRIGGER_RMS_MM = 0.20
 _CHIRALITY_TRIGGER_P95_MM = 0.40
 _CHIRALITY_RATIO_THRESH = 0.60
 _CHIRALITY_MAX_REFL_RMS_MM = 0.25
-_CHIRALITY_IMPROPER_ITERS = 10
+_CHIRALITY_SCORE_CANDS = 60
+_CHIRALITY_MAX_REFINE = 4
+_CHIRALITY_TRI_ITERS = 12
 
 # Open-shell opposing-normal fallback parameters
 _OPEN_SHELL_OPPOSING_DOT = -0.25
@@ -346,19 +357,30 @@ def _validate_config(config: BiteConfig) -> None:
         )
 
 
+def _reject_nested_bool(obj: object, name: str) -> None:
+    """Reject bool scalars, bool arrays, object arrays with bools, or nested lists containing bools."""
+    if _is_bool_like(obj):
+        raise BiteError(f"{name} must not contain bool values")
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == bool:
+            raise BiteError(f"{name} must not have bool dtype")
+        if obj.dtype == object:
+            for item in obj.ravel().tolist():
+                _reject_nested_bool(item, name)
+        return
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            _reject_nested_bool(item, name)
+
+
 def _validate_upper_transform(T_upper_to_cbct: np.ndarray | None) -> tuple[np.ndarray, str]:
     if T_upper_to_cbct is None:
         return np.eye(4, dtype=np.float64), "cbct_lps"
 
-    if _is_bool_like(T_upper_to_cbct):
-        raise BiteError("T_upper_to_cbct must be a rigid 4x4 float matrix, not bool")
+    _reject_nested_bool(T_upper_to_cbct, "T_upper_to_cbct")
     raw = np.asarray(T_upper_to_cbct)
     if raw.dtype == bool:
         raise BiteError("T_upper_to_cbct must not have bool dtype")
-    if raw.dtype == object:
-        for item in raw.ravel().tolist():
-            if _is_bool_like(item):
-                raise BiteError("T_upper_to_cbct must not contain bool elements")
     try:
         mat = np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -381,6 +403,8 @@ def _validate_input_mesh(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if vertices is None or faces is None:
         raise BiteError(f"{role} mesh vertices and faces must not be None")
+    _reject_nested_bool(vertices, f"{role}_vertices")
+    _reject_nested_bool(faces, f"{role}_faces")
     try:
         qc = check_mesh(vertices, faces)
     except (MeshError, TypeError, ValueError) as exc:
@@ -415,15 +439,12 @@ def _validate_input_mesh(
 
 
 def _validate_anchor_points(arr: object, name: str) -> np.ndarray:
-    if arr is None or isinstance(arr, (str, bytes, dict)) or _is_bool_like(arr):
+    if arr is None or isinstance(arr, (str, bytes, dict)):
         raise BiteError(f"{name} must be a finite (K, 3) float array with K >= 3, got {type(arr).__name__}")
+    _reject_nested_bool(arr, name)
     raw = np.asarray(arr)
     if raw.dtype == bool:
         raise BiteError(f"{name} must not have bool dtype")
-    if raw.dtype == object:
-        for item in raw.ravel().tolist():
-            if _is_bool_like(item):
-                raise BiteError(f"{name} must not contain bool elements")
     try:
         pts = np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -772,6 +793,29 @@ def _ppf_propose_candidates(
 # ---------------------------------------------------------------------------
 
 
+def _centered_point_to_plane_step(
+    p_in: np.ndarray,
+    q_in: np.ndarray,
+    n_in: np.ndarray,
+    weights: np.ndarray,
+    max_trans_mm: float,
+) -> np.ndarray:
+    """Translation-invariant wrapper around ivn.reg._point_to_plane_step for arbitrary world offsets."""
+    origin = np.mean(p_in, axis=0)
+    delta_c = _point_to_plane_step(
+        p_in - origin[None, :],
+        q_in - origin[None, :],
+        n_in,
+        weights,
+        max_trans_mm=max_trans_mm,
+    )
+    r_d = delta_c[:3, :3]
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = r_d
+    out[:3, 3] = (origin - r_d @ origin) + delta_c[:3, 3]
+    return _safe_orthonormalize_se3(out, name="icp_centered_delta")
+
+
 def _icp_kd_refine(
     src_pts: np.ndarray,
     src_normals: np.ndarray,
@@ -805,7 +849,7 @@ def _icp_kd_refine(
             n_in = q_nrm[valid]
             r_plane = np.einsum("ij,ij->i", q_in - p_in, n_in)
             weights = _compute_irls_weights(r_plane, use_tukey=use_tukey)
-            delta = _point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_d)
+            delta = _centered_point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_d)
             t_next = _safe_orthonormalize_se3(delta @ t_cur, name="icp_kd")
 
             p_next = src_pts @ t_next[:3, :3].T + t_next[:3, 3][None, :]
@@ -846,7 +890,7 @@ def _icp_tri_refine(
         n_in = q_nrm[valid]
         r_plane = np.einsum("ij,ij->i", q_in - p_in, n_in)
         weights = _compute_irls_weights(r_plane, use_tukey=True)
-        delta = _point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_dist_mm)
+        delta = _centered_point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_dist_mm)
         t_next = _safe_orthonormalize_se3(delta @ t_cur, name="icp_tri")
 
         p_next = src_pts @ t_next[:3, :3].T + t_next[:3, 3][None, :]
@@ -929,20 +973,24 @@ def _align_bite_subset_to_arch(
         scored.append((score, cand_i, t_cand))
     scored.sort(key=lambda item: (-item[0], item[1]))
 
-    # Deduplicate distinct top poses for local ICP
+    # Deduplicate distinct top poses using translation-invariant bite-centroid displacement
+    bite_centroid = np.mean(bite_pts, axis=0)
     chosen: list[np.ndarray] = []
+    chosen_centroids: list[np.ndarray] = []
     for _, _, t_cand in scored:
         if len(chosen) >= _PPF_MAX_REFINE_CANDS:
             break
+        c_cand = t_cand[:3, :3] @ bite_centroid + t_cand[:3, 3]
         is_dup = False
-        for t_prev in chosen:
+        for t_prev, c_prev in zip(chosen, chosen_centroids):
             rot_err = float(Rotation.from_matrix(t_cand[:3, :3] @ t_prev[:3, :3].T).magnitude())
-            trans_err = float(np.linalg.norm(t_cand[:3, 3] - t_prev[:3, 3]))
+            trans_err = float(np.linalg.norm(c_cand - c_prev))
             if rot_err < _PPF_DEDUP_ROT_RAD and trans_err < _PPF_DEDUP_TRANS_MM:
                 is_dup = True
                 break
         if not is_dup:
             chosen.append(t_cand)
+            chosen_centroids.append(c_cand)
 
     if not chosen:
         return np.eye(4, dtype=np.float64), improper_cands
@@ -1010,83 +1058,306 @@ def _align_bite_subset_to_arch(
 
 def _check_improper_chirality(
     src_pts: np.ndarray,
+    src_normals_sm: np.ndarray,
     arch_accel: _MeshQueryAccel,
     arch_dense_pts: np.ndarray,
+    arch_dense_normals: np.ndarray,
     arch_tree: cKDTree,
     improper_cands: list[tuple[float, np.ndarray, np.ndarray]],
     *,
     proper_rms_mm: float | None,
     proper_p95_mm: float | None,
+    inlier_dist_mm: float,
+    anchor_pair: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> bool:
     """Detect whether an improper orthogonal map (det=-1) fits dramatically better than SE(3).
 
-    Uses ONLY unconstrained orthogonal SVD from PPF pair votes (zero coordinate sign flips).
-    Triggered solely when the proper SE(3) residual is elevated, so valid alignments incur 0 ms.
+    Uses ONLY unconstrained orthogonal SVD from PPF pair votes and/or anchor-plane Householder
+    reflection (zero ad-hoc LPS coordinate sign flips), refined via SE(3) point-to-plane and
+    point-to-triangle ICP on the already-reflected candidate frame. Triggered solely when the
+    proper SE(3) residual is elevated, so valid alignments incur 0 ms overhead.
     """
-    if not improper_cands or len(src_pts) < _MIN_EVAL_INLIERS:
+    if len(src_pts) < _MIN_EVAL_INLIERS:
         return False
     if proper_rms_mm is None or proper_p95_mm is None:
         return False
     if proper_rms_mm <= _CHIRALITY_TRIGGER_RMS_MM and proper_p95_mm <= _CHIRALITY_TRIGGER_P95_MM:
         return False
 
+    cands: list[tuple[float, np.ndarray, np.ndarray]] = list(improper_cands)
+
+    # When anchors were used (or PPF produced no improper votes), construct anchor-plane
+    # Householder reflection + run focused PPF on the assigned surface subset.
+    if anchor_pair is not None:
+        anc_src, anc_dst = anchor_pair
+        t_kab = _kabsch_se3(anc_src, anc_dst)
+        dst_mean = np.mean(anc_dst, axis=0)
+        src_mean = np.mean(anc_src, axis=0)
+        _, _, vt_anc = np.linalg.svd(anc_dst - dst_mean[None, :], full_matrices=True)
+        n_plane = vt_anc[-1]
+        h_refl = np.eye(3, dtype=np.float64) - 2.0 * np.outer(n_plane, n_plane)
+        q_anc = h_refl @ t_kab[:3, :3]
+        if float(np.linalg.det(q_anc)) < -0.99:
+            t_anc = dst_mean - q_anc @ src_mean
+            cands.insert(0, (1e6, q_anc, t_anc))
+
+    if not improper_cands:
+        arch_cent_n_sm = _smooth_normals(
+            arch_accel.centroids,
+            arch_accel.unit_normals,
+            k=_SMOOTH_K_ARCH,
+            sigma_mm=_SMOOTH_SIGMA_MM,
+        )
+        _, extra_imp = _ppf_propose_candidates(
+            src_pts,
+            src_normals_sm,
+            arch_accel.centroids,
+            arch_cent_n_sm,
+        )
+        cands.extend(extra_imp)
+
+    if not cands:
+        return False
+
     sub_idx = _fps_indices(src_pts, min(300, len(src_pts)))
     sub_pts = src_pts[sub_idx]
+    sub_nrm = src_normals_sm[sub_idx]
+    src_centroid = np.mean(src_pts, axis=0)
 
-    # Coarsely score improper proposals on src_pts before deduplicating top 4
+    # Coarsely score improper proposals with normal agreement on src_pts before deduplicating top K
     scored_imp: list[tuple[float, int, np.ndarray, np.ndarray]] = []
-    for idx_i, (_, q_mat, t_vec) in enumerate(improper_cands[:40]):
+    for idx_i, (_, q_mat, t_vec) in enumerate(cands[:_CHIRALITY_SCORE_CANDS]):
         p_c = sub_pts @ q_mat.T + t_vec[None, :]
-        dists, _ = arch_tree.query(p_c, k=1)
-        valid = dists < _PPF_SCORE_TAU_MM
+        n_c = sub_nrm @ q_mat.T
+        dists, q_idx = arch_tree.query(p_c, k=1)
+        cos_ang = np.einsum("ij,ij->i", n_c, arch_dense_normals[q_idx])
+        valid = (dists < _PPF_SCORE_TAU_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
         sc = float(np.sum(1.0 - (dists[valid] / _PPF_SCORE_TAU_MM) ** 2)) if np.any(valid) else 0.0
         scored_imp.append((sc, idx_i, q_mat, t_vec))
     scored_imp.sort(key=lambda item: (-item[0], item[1]))
 
     unique_imp: list[tuple[np.ndarray, np.ndarray]] = []
+    unique_centroids: list[np.ndarray] = []
     for _, _, q_mat, t_vec in scored_imp:
-        if len(unique_imp) >= 4:
+        if len(unique_imp) >= _CHIRALITY_MAX_REFINE:
             break
+        c_cur = q_mat @ src_centroid + t_vec
         if all(
-            float(np.linalg.norm(q_mat - q0)) >= 0.35 or float(np.linalg.norm(t_vec - t0)) >= 4.0
-            for q0, t0 in unique_imp
+            float(np.linalg.norm(q_mat - q0)) >= 0.35 or float(np.linalg.norm(c_cur - c0)) >= 4.0
+            for (q0, _), c0 in zip(unique_imp, unique_centroids)
         ):
             unique_imp.append((q_mat, t_vec))
+            unique_centroids.append(c_cur)
 
     best_refl_rms = float("inf")
-    for q_init, t_init in unique_imp:
-        q_cur = q_init.copy()
-        t_cur = t_init.copy()
-        for it in range(_CHIRALITY_IMPROPER_ITERS):
-            max_d = 4.0 if it < 4 else 1.5
-            p_cur = sub_pts @ q_cur.T + t_cur[None, :]
-            dists, idx = arch_tree.query(p_cur, k=1)
-            valid = dists < max_d
-            if int(np.sum(valid)) < 8:
-                break
-            sp_in = sub_pts[valid]
-            qp_in = arch_dense_pts[idx[valid]]
-            sm = np.mean(sp_in, axis=0)
-            qm = np.mean(qp_in, axis=0)
-            u_m, _, vt_m = np.linalg.svd((sp_in - sm).T @ (qp_in - qm))
-            q_next = vt_m.T @ u_m.T
-            if float(np.linalg.det(q_next)) > -0.99:
-                break
-            t_next = qm - q_next @ sm
-            q_cur, t_cur = q_next, t_next
+    eye4 = np.eye(4, dtype=np.float64)
+    tri_max_d = max(_ICP_TRI_PROBE_MAX_D_MM, 1.5 * inlier_dist_mm)
 
-        if float(np.linalg.det(q_cur)) > -0.99:
+    for q_init, t_init in unique_imp:
+        if float(np.linalg.det(q_init)) > -0.99:
             continue
-        p_eval = src_pts @ q_cur.T + t_cur[None, :]
+        # Map into improper candidate frame once (det(q_init) == -1), then refine strictly in SE(3)
+        # so left-composed R_se3 @ q_init preserves det == -1 while achieving exact P2Pl/Tri convergence.
+        p_mir_sub = sub_pts @ q_init.T + t_init[None, :]
+        n_mir_sub = sub_nrm @ q_init.T
+        t_kd = _icp_kd_refine(
+            p_mir_sub,
+            n_mir_sub,
+            arch_dense_pts,
+            arch_dense_normals,
+            arch_tree,
+            eye4,
+        )
+        t_pol = _icp_tri_refine(
+            p_mir_sub,
+            n_mir_sub,
+            arch_accel,
+            t_kd,
+            max_dist_mm=tri_max_d,
+            max_iters=_CHIRALITY_TRI_ITERS,
+            shift_tol_mm=_ICP_TRI_PROBE_TOL_MM,
+        )
+        r_se3 = t_pol[:3, :3]
+        q_final = r_se3 @ q_init
+        if float(np.linalg.det(q_final)) > -0.99:
+            continue
+        t_final = r_se3 @ t_init + t_pol[:3, 3]
+        p_eval = src_pts @ q_final.T + t_final[None, :]
         d_surf, _ = arch_accel.closest_points(p_eval)
         refl_rms = float(np.sqrt(np.mean(d_surf ** 2)))
         if refl_rms < best_refl_rms:
             best_refl_rms = refl_rms
+            if (
+                best_refl_rms <= _CHIRALITY_MAX_REFL_RMS_MM
+                and best_refl_rms < _CHIRALITY_RATIO_THRESH * proper_rms_mm
+            ):
+                return True
 
     return bool(
         best_refl_rms <= _CHIRALITY_MAX_REFL_RMS_MM
         and best_refl_rms < _CHIRALITY_RATIO_THRESH * proper_rms_mm
     )
+
+
+def _sim3_arch_wide_fit(
+    pts_aligned: np.ndarray,
+    nrm_aligned: np.ndarray,
+    arch_accel: _MeshQueryAccel,
+    arch_dense_pts: np.ndarray,
+    arch_dense_nrm: np.ndarray,
+    arch_tree: cKDTree,
+    *,
+    init_scale: float,
+    inlier_dist_mm: float,
+) -> tuple[float | None, float, float]:
+    """Centered, wide-capture non-Tukey Huber Sim(3) point-to-plane fit across full assigned arch."""
+    c_init = np.mean(pts_aligned, axis=0)
+    p_cur = init_scale * (pts_aligned - c_init[None, :]) + c_init[None, :]
+    n_cur = nrm_aligned.copy()
+    s_acc = float(init_scale)
+
+    for max_d, min_cos, n_iters in _SIM3_STAGES:
+        for _ in range(n_iters):
+            dists, idx = arch_tree.query(p_cur, k=1)
+            q_pts = arch_dense_pts[idx]
+            q_nrm = arch_dense_nrm[idx]
+            cos_ang = np.einsum("ij,ij->i", n_cur, q_nrm)
+            valid = (dists < max_d) & (cos_ang >= min_cos)
+            if int(np.sum(valid)) < _MIN_SCALE_INLIERS:
+                return None, float("inf"), 0.0
+
+            p_in = p_cur[valid]
+            q_in = q_pts[valid]
+            n_in = q_nrm[valid]
+            rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
+            abs_r = np.abs(rhs)
+            sigma = max(1.4826 * float(np.median(abs_r)), 0.10)
+            k_huber = 2.0 * sigma
+            weights = np.where(abs_r <= k_huber, 1.0, k_huber / np.maximum(abs_r, 1e-12))
+            w_sum = float(np.sum(weights))
+            if w_sum <= 1e-12:
+                return None, float("inf"), 0.0
+
+            c0 = np.sum(p_in * weights[:, None], axis=0) / w_sum
+            dp = p_in - c0[None, :]
+            a_mat = np.hstack((np.cross(dp, n_in), n_in, np.einsum("ij,ij->i", dp, n_in)[:, None]))
+            sqrt_w = np.sqrt(weights)
+            aw = a_mat * sqrt_w[:, None]
+            bw = rhs * sqrt_w
+
+            sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
+            if rank < 7 or not np.all(np.isfinite(sol)):
+                return None, float("inf"), 0.0
+
+            omega = sol[:3]
+            dt = sol[3:6]
+            ds = float(np.clip(sol[6], -0.25, 0.25))
+            om_norm = float(np.linalg.norm(omega))
+            if om_norm > 0.35:
+                omega = omega * (0.35 / om_norm)
+            dt_norm = float(np.linalg.norm(dt))
+            if dt_norm > 2.0 * max_d:
+                dt = dt * (2.0 * max_d / dt_norm)
+            s_step = 1.0 + ds
+            if s_step <= 0.2:
+                return None, float("inf"), 0.0
+
+            r_d = Rotation.from_rotvec(omega).as_matrix()
+            p_cur = (s_step * ((p_cur - c0[None, :]) @ r_d.T)) + c0[None, :] + dt[None, :]
+            n_cur = n_cur @ r_d.T
+            s_acc *= s_step
+            if abs(ds) < 1e-5 and om_norm < 1e-5 and dt_norm < 1e-4:
+                break
+
+    if not math.isfinite(s_acc) or s_acc <= 0.0:
+        return None, float("inf"), 0.0
+
+    d_end, _, tid_end = arch_accel.closest_points_with_tri(p_cur)
+    cos_end = np.einsum("ij,ij->i", n_cur, arch_accel.unit_normals[tid_end])
+    sim_rms = float(np.sqrt(np.mean(d_end ** 2)))
+    in_thresh = max(inlier_dist_mm, 0.8)
+    sim_inlier_frac = float(np.mean((d_end <= in_thresh) & (cos_end >= _MIN_NORMAL_AGREEMENT)))
+    return float(s_acc), sim_rms, sim_inlier_frac
+
+
+def _estimate_verified_surface_scale(
+    pts_aligned: np.ndarray,
+    nrm_aligned: np.ndarray,
+    arch_accel: _MeshQueryAccel,
+    arch_dense_pts: np.ndarray,
+    arch_dense_nrm: np.ndarray,
+    arch_tree: cKDTree,
+    *,
+    rigid_rms_mm: float | None,
+    inlier_dist_mm: float,
+) -> float | None:
+    """Estimate arch-wide isotropic scale fail-closed (reusing ivn.reg._estimate_surface_scale).
+
+    Rejects local Tukey-clipped scale illusions on subtly scaled (1.06x/0.94x) or anisotropically
+    distorted meshes by verifying full assigned-surface consistency across the entire arch span.
+    """
+    if len(pts_aligned) < _MIN_SCALE_INLIERS:
+        return None
+
+    s_reg = _estimate_surface_scale(
+        pts_aligned,
+        nrm_aligned,
+        arch_dense_pts,
+        arch_dense_nrm,
+        arch_tree,
+        1.0,
+        min_spread_ratio=_MIN_SCALE_SPREAD_RATIO,
+    )
+
+    d_rig, _, tid_rig = arch_accel.closest_points_with_tri(pts_aligned)
+    cos_rig = np.einsum("ij,ij->i", nrm_aligned, arch_accel.unit_normals[tid_rig])
+    in_thresh = max(inlier_dist_mm, 0.8)
+    full_inlier_frac = float(np.mean((d_rig <= in_thresh) & (cos_rig >= _MIN_NORMAL_AGREEMENT)))
+    full_rigid_rms = (
+        float(rigid_rms_mm) if rigid_rms_mm is not None else float(np.sqrt(np.mean(d_rig ** 2)))
+    )
+
+    # When rigid alignment covers the entire assigned arch tightly, ivn.reg's dense surface scale is valid.
+    if (
+        s_reg is not None
+        and full_inlier_frac >= _SURFACE_SCALE_MIN_FULL_INLIER_FRAC
+        and full_rigid_rms <= _SURFACE_SCALE_TRUST_MAX_RMS_MM
+    ):
+        return float(s_reg)
+
+    # Rigid alignment did not reconcile the entire assigned surface (e.g. subtle isotropic scale locked
+    # onto one side, or anisotropic distortion). Test arch-wide non-Tukey isotropic Sim(3) fit:
+    best_s: float | None = None
+    best_rms = float("inf")
+    best_frac = 0.0
+    for s_seed in _SIM3_SEEDS:
+        s_cand, rms_cand, frac_cand = _sim3_arch_wide_fit(
+            pts_aligned,
+            nrm_aligned,
+            arch_accel,
+            arch_dense_pts,
+            arch_dense_nrm,
+            arch_tree,
+            init_scale=s_seed,
+            inlier_dist_mm=inlier_dist_mm,
+        )
+        if s_cand is not None and rms_cand < best_rms:
+            best_s = s_cand
+            best_rms = rms_cand
+            best_frac = frac_cand
+            if best_rms <= 0.15 and best_frac >= 0.95:
+                break
+
+    if (
+        best_s is not None
+        and best_rms <= _SURFACE_SCALE_TRUST_MAX_RMS_MM
+        and best_frac >= _SURFACE_SCALE_MIN_FULL_INLIER_FRAC
+    ):
+        return float(best_s)
+
+    # Neither rigid SE(3) nor arch-wide isotropic Sim(3) reconciles the full assigned surface
+    # (e.g., anisotropic stretch, swapped patient, or unaligned arch) -> fail closed (None).
+    return None
 
 
 def _compute_arch_overlap_ratio(
@@ -1199,19 +1470,23 @@ def _combine_scale_estimates(
     lm_scale: float | None,
     surf_scale: float | None,
     *,
+    surf_attempted: bool,
     fit_clean: bool,
 ) -> float | None:
-    """Combine optional anchor Umeyama scale and dense surface scale conservatively."""
+    """Combine optional anchor Umeyama scale and verified arch-wide surface scale fail-closed.
+
+    Never allows local/planar anchor scale to mask a failed (None) dense surface-scale check.
+    """
+    if surf_attempted and surf_scale is None:
+        return None
     if lm_scale is None:
         return surf_scale
     if surf_scale is None:
         return lm_scale
     if fit_clean:
-        # When surface ICP converged tightly, trust dense surface scale unless grossly contradicting anchors
         rel_diff = abs(surf_scale - lm_scale) / max(lm_scale, 1e-9)
         if rel_diff <= 0.20:
             return surf_scale
-    # Conservative fallback: keep whichever estimate deviates more from 1.0
     dev_lm = max(lm_scale, 1.0 / lm_scale) - 1.0
     dev_sf = max(surf_scale, 1.0 / surf_scale) - 1.0
     return surf_scale if dev_sf >= dev_lm else lm_scale
@@ -1351,6 +1626,7 @@ def align_bite(
     lm_scale_u: float | None = None
     pre_upper_blocked = False
     t_bite_init: np.ndarray | None = None
+    anc_upper_cbct_pair: tuple[np.ndarray, np.ndarray] | None = None
 
     if anc_upper is not None:
         anc_b_u, anc_u_in = anc_upper
@@ -1359,6 +1635,7 @@ def align_bite(
             if upper_frame_mode == "ios_upper"
             else anc_u_in
         )
+        anc_upper_cbct_pair = (anc_b_u, anc_u_cbct)
         det_u_lm, lm_scale_u, _ = _analyze_landmarks(anc_b_u, anc_u_cbct)
         det_bite = float(det_u_lm)
         t_bite_init = _kabsch_se3(anc_b_u, anc_u_cbct)
@@ -1536,76 +1813,94 @@ def align_bite(
         else 0.0
     )
 
-    # 6. Dense post-ICP isotropic scale ratios (reusing ivn.reg._estimate_surface_scale)
+    # 6. Arch-wide verified post-ICP isotropic scale ratios (reusing ivn.reg._estimate_surface_scale)
+    surf_u_attempted = (
+        not pre_upper_blocked and n_in_u >= _MIN_SCALE_INLIERS and int(np.sum(assign_u)) >= _MIN_SCALE_INLIERS
+    )
     surf_scale_u: float | None = None
-    if not pre_upper_blocked and n_in_u >= _MIN_SCALE_INLIERS and int(np.sum(assign_u)) >= _MIN_SCALE_INLIERS:
-        surf_scale_u = _estimate_surface_scale(
+    if surf_u_attempted:
+        surf_scale_u = _estimate_verified_surface_scale(
             bite_v_cbct[assign_u],
             bite_n_cbct[assign_u],
+            upper_accel,
             upper_dense_pts,
             upper_dense_nrm,
             upper_tree,
-            1.0,
-            min_spread_ratio=_MIN_SCALE_SPREAD_RATIO,
+            rigid_rms_mm=upper_residual_mm,
+            inlier_dist_mm=inlier_dist,
         )
     u_fit_clean = (
         upper_residual_mm is not None
         and upper_residual_mm <= float(config.max_upper_residual_mm)
         and upper_overlap_ratio >= float(config.min_overlap_ratio_upper)
     )
-    estimated_scale_upper = _combine_scale_estimates(lm_scale_u, surf_scale_u, fit_clean=u_fit_clean)
+    estimated_scale_upper = _combine_scale_estimates(
+        lm_scale_u, surf_scale_u, surf_attempted=surf_u_attempted, fit_clean=u_fit_clean
+    )
 
-    surf_scale_l: float | None = None
-    if (
+    surf_l_attempted = (
         lower_attempted
         and not pre_lower_blocked
         and n_in_l >= _MIN_SCALE_INLIERS
         and int(np.sum(assign_l)) >= _MIN_SCALE_INLIERS
-    ):
+    )
+    surf_scale_l: float | None = None
+    if surf_l_attempted:
         bite_l_in_ios = np.ascontiguousarray(
             apply_transform(t_bite_to_lower, bite_v_ios[assign_l]), dtype=np.float64
         )
         bite_ln_in_ios = np.ascontiguousarray(
             bite_n_sm[assign_l] @ t_bite_to_lower[:3, :3].T, dtype=np.float64
         )
-        surf_scale_l = _estimate_surface_scale(
+        surf_scale_l = _estimate_verified_surface_scale(
             bite_l_in_ios,
             bite_ln_in_ios,
+            lower_ios_accel,
             lower_dense_pts,
             lower_dense_nrm,
             lower_tree,
-            1.0,
-            min_spread_ratio=_MIN_SCALE_SPREAD_RATIO,
+            rigid_rms_mm=lower_residual_mm,
+            inlier_dist_mm=inlier_dist,
         )
     l_fit_clean = (
         lower_residual_mm is not None
         and lower_residual_mm <= float(config.max_lower_residual_mm)
         and lower_overlap_ratio >= float(config.min_overlap_ratio_lower)
     )
-    estimated_scale_lower = _combine_scale_estimates(lm_scale_l, surf_scale_l, fit_clean=l_fit_clean)
+    estimated_scale_lower = _combine_scale_estimates(
+        lm_scale_l, surf_scale_l, surf_attempted=surf_l_attempted, fit_clean=l_fit_clean
+    )
 
-    # 7. Chirality diagnostic (anchor-free reflection check via improper PPF SVD votes)
-    if anc_upper is None and improper_u and int(np.sum(assign_u)) >= _MIN_EVAL_INLIERS:
+    # 7. Chirality diagnostic (surface reflection check for both anchor-free and anchored modes)
+    if det_bite > 0.0 and int(np.sum(assign_u)) >= _MIN_EVAL_INLIERS:
         if _check_improper_chirality(
             bite_v_ios[assign_u],
+            bite_n_sm[assign_u],
             upper_accel,
             upper_dense_pts,
+            upper_dense_nrm,
             upper_tree,
             improper_u,
             proper_rms_mm=upper_residual_mm,
             proper_p95_mm=upper_p95_residual_mm,
+            inlier_dist_mm=inlier_dist,
+            anchor_pair=anc_upper_cbct_pair,
         ):
             det_bite = -1.0
 
-    if anc_lower is None and lower_attempted and improper_l and int(np.sum(assign_l)) >= _MIN_EVAL_INLIERS:
+    if det_lower > 0.0 and lower_attempted and int(np.sum(assign_l)) >= _MIN_EVAL_INLIERS:
         if _check_improper_chirality(
             bite_v_ios[assign_l],
+            bite_n_sm[assign_l],
             lower_ios_accel,
             lower_dense_pts,
+            lower_dense_nrm,
             lower_tree,
             improper_l,
             proper_rms_mm=lower_residual_mm,
             proper_p95_mm=lower_p95_residual_mm,
+            inlier_dist_mm=inlier_dist,
+            anchor_pair=anc_lower,
         ):
             det_lower = -1.0
 
@@ -1617,6 +1912,10 @@ def align_bite(
         lower_attempted
         and upper_residual_mm is not None
         and lower_residual_mm is not None
+        and estimated_scale_upper is not None
+        and estimated_scale_lower is not None
+        and det_bite > 0.0
+        and det_lower > 0.0
         and upper_residual_mm <= max(float(config.max_upper_residual_mm), inlier_dist)
         and lower_residual_mm <= max(float(config.max_lower_residual_mm), inlier_dist)
         and upper_overlap_ratio >= _MIN_ARCH_OVERLAP_FOR_OCCLUSAL

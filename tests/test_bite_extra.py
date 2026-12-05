@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import pytest
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
 import ivn.bite as bite_mod
 from ivn.bite import (
@@ -58,10 +59,10 @@ _UNILATERAL_CFG = dataclasses.replace(
 
 _LOOSE_RESIDUAL_CFG = dataclasses.replace(
     _SYNTH_CFG,
-    max_upper_residual_mm=1.50,
-    max_lower_residual_mm=1.50,
-    max_upper_p95_residual_mm=3.00,
-    max_lower_p95_residual_mm=3.00,
+    max_upper_residual_mm=5.00,
+    max_lower_residual_mm=5.00,
+    max_upper_p95_residual_mm=10.00,
+    max_lower_p95_residual_mm=10.00,
 )
 
 
@@ -240,6 +241,177 @@ def test_adversarial_mirror_detected_even_under_loose_residual_config(scenario: 
     assert res.passed is False
     assert res.det_rotation_lower < 0.0 or res.det_rotation_bite < 0.0
     assert ("det_rotation_lower" in res.reasons) or ("det_rotation_bite" in res.reasons)
+    if scenario == "reflect_bite":
+        assert res.det_rotation_bite < -0.99
+        assert res.det_rotation_lower < -0.99
+
+
+@pytest.mark.parametrize("seed", [0, 23, 889])
+def test_a305r_reflect_upper_under_loose_residual_config_fails_with_det_minus_one(seed: int) -> None:
+    """A3-05R Blocker 1a: Reflected upper arch MUST fail with det_rotation_bite == -1.0 under LOOSE_RES."""
+    p = PB.make_clean_bite_phantom(seed=seed)
+    uv_ref = p["upper_cbct_vertices"] * np.array([-1.0, 1.0, 1.0], dtype=np.float64)
+    uf_ref = p["upper_cbct_faces"][:, [0, 2, 1]]
+    res = align_bite(
+        uv_ref,
+        uf_ref,
+        p["lower_ios_vertices"],
+        p["lower_ios_faces"],
+        p["bite_ios_vertices"],
+        p["bite_ios_faces"],
+        config=_LOOSE_RESIDUAL_CFG,
+    )
+    assert_rigid(res.T_lower_to_cbct, name=f"refl_upper_{seed}_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name=f"refl_upper_{seed}_T_bite")
+    assert res.passed is False
+    assert res.det_rotation_bite < -0.99
+    assert "det_rotation_bite" in res.reasons
+
+
+def test_a305r_three_anchor_planar_reflect_lower_fails_with_det_minus_one() -> None:
+    """A3-05R Blocker 1b: 3-point planar anchors on reflect_lower MUST still trigger surface chirality."""
+    p = PB.make_adversarial_bite_phantom("reflect_lower", seed=61)
+    bv_cbct = p["bite_cbct_vertices_gt"]
+    dl = cKDTree(p["lower_cbct_vertices_gt"]).query(bv_cbct)[0]
+    l_idx = np.flatnonzero(dl <= 0.6)
+    sel = l_idx[np.linspace(0, len(l_idx) - 1, 3, dtype=int)]
+    inv_b = np.linalg.inv(p["gt_T_bite_to_cbct"])
+    inv_l = np.linalg.inv(p["gt_T_lower_to_cbct"])
+    anc_b = apply(inv_b, bv_cbct[sel])
+    anc_l = apply(inv_l, bv_cbct[sel]) * np.array([-1.0, 1.0, 1.0], dtype=np.float64)
+
+    res = align_bite(
+        p["upper_cbct_vertices"],
+        p["upper_cbct_faces"],
+        p["lower_ios_vertices"],
+        p["lower_ios_faces"],
+        p["bite_ios_vertices"],
+        p["bite_ios_faces"],
+        bite_anchors_lower=(anc_b, anc_l),
+        config=_LOOSE_RESIDUAL_CFG,
+    )
+    assert_rigid(res.T_lower_to_cbct, name="planar_3anc_refl_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name="planar_3anc_refl_T_bite")
+    assert res.passed is False
+    assert res.det_rotation_lower < -0.99
+    assert "det_rotation_lower" in res.reasons
+
+
+@pytest.mark.parametrize("factor", [1.06, 0.94])
+def test_a305r_subtle_isotropic_scale_fails_under_loose_residual_config(factor: float) -> None:
+    """A3-05R Blocker 2a: 1.06x / 0.94x lower scale MUST fail closed even under LOOSE_RES."""
+    p = PB.make_bite_phantom(lower_scale_factor=factor, seed=22)
+    res = align_bite(
+        p["upper_cbct_vertices"],
+        p["upper_cbct_faces"],
+        p["lower_ios_vertices"],
+        p["lower_ios_faces"],
+        p["bite_ios_vertices"],
+        p["bite_ios_faces"],
+        config=_LOOSE_RESIDUAL_CFG,
+    )
+    assert_rigid(res.T_lower_to_cbct, name=f"loose_scale_{factor}_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name=f"loose_scale_{factor}_T_bite")
+    assert res.passed is False
+    assert "estimated_scale_lower" in res.reasons
+
+
+@pytest.mark.parametrize("which", ["lower", "bite"])
+def test_a305r_anisotropic_stretch_fails_under_loose_residual_config(which: str) -> None:
+    """A3-05R Blocker 2b: Anisotropic (1.0, 1.12, 1.0) stretch on lower or bite MUST fail under LOOSE_RES."""
+    p = PB.make_clean_bite_phantom(seed=22)
+    aniso = np.array([1.0, 1.12, 1.0], dtype=np.float64)
+    if which == "lower":
+        p["lower_ios_vertices"] = apply(
+            np.linalg.inv(p["gt_T_lower_to_cbct"]), p["lower_cbct_vertices_gt"] * aniso
+        )
+    else:
+        p["bite_ios_vertices"] = apply(
+            np.linalg.inv(p["gt_T_bite_to_cbct"]), p["bite_cbct_vertices_gt"] * aniso
+        )
+    res = align_bite(
+        p["upper_cbct_vertices"],
+        p["upper_cbct_faces"],
+        p["lower_ios_vertices"],
+        p["lower_ios_faces"],
+        p["bite_ios_vertices"],
+        p["bite_ios_faces"],
+        config=_LOOSE_RESIDUAL_CFG,
+    )
+    assert_rigid(res.T_lower_to_cbct, name=f"aniso_{which}_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name=f"aniso_{which}_T_bite")
+    assert res.passed is False
+    assert ("estimated_scale_lower" in res.reasons) or ("estimated_scale_upper" in res.reasons)
+
+
+def test_a305r_shifted_rotated_world_frame_unilateral_se3_equivariance() -> None:
+    """A3-05R Blocker 3: Unilateral seed=999 in shifted (+500, -400, +300) mm CBCT world frame."""
+    p = PB.make_bite_phantom(bite_crop_mode="unilateral", occlusal_gap_mm=0.25, seed=999)
+    world_mat = np.eye(4, dtype=np.float64)
+    world_mat[:3, :3] = Rotation.from_euler("xyz", (-112.0, 48.0, -79.0), degrees=True).as_matrix()
+    world_mat[:3, 3] = np.array([500.0, -400.0, 300.0], dtype=np.float64)
+    assert_rigid(world_mat, name="shifted_world")
+
+    uv_world = apply(world_mat, p["upper_cbct_vertices"])
+    eval_l_world = apply(world_mat, p["eval_points_lower_cbct"])
+    res = align_bite(
+        uv_world,
+        p["upper_cbct_faces"],
+        p["lower_ios_vertices"],
+        p["lower_ios_faces"],
+        p["bite_ios_vertices"],
+        p["bite_ios_faces"],
+        config=_UNILATERAL_CFG,
+    )
+    assert_rigid(res.T_lower_to_cbct, name="world999_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name="world999_T_bite")
+    assert res.passed is True
+    assert res.reasons == ()
+    l_tre = _rms_tre(apply(res.T_lower_to_cbct, p["eval_points_lower_ios"]), eval_l_world)
+    assert l_tre < 1e-6
+    assert res.occlusal_clearance_mm is not None
+    assert res.occlusal_clearance_mm == pytest.approx(0.25, abs=1e-4)
+
+
+def test_a305r_object_dtype_and_python_list_bool_elements_raise_bite_error() -> None:
+    """A3-05R Should-Fix: Bool elements inside object arrays or Python lists MUST raise BiteError."""
+    p = PB.make_clean_bite_phantom(seed=62)
+    u_v, u_f = p["upper_cbct_vertices"], p["upper_cbct_faces"]
+    l_v, l_f = p["lower_ios_vertices"], p["lower_ios_faces"]
+    b_v, b_f = p["bite_ios_vertices"], p["bite_ios_faces"]
+
+    u_v_obj = u_v.astype(object)
+    u_v_obj[0, 0] = True
+    with pytest.raises(BiteError):
+        align_bite(u_v_obj, u_f, l_v, l_f, b_v, b_f, config=_SYNTH_CFG)
+
+    l_f_obj = l_f.astype(object)
+    l_f_obj[0, 0] = False
+    with pytest.raises(BiteError):
+        align_bite(u_v, u_f, l_v, l_f_obj, b_v, b_f, config=_SYNTH_CFG)
+
+    b_v_list = b_v.tolist()
+    b_v_list[0][1] = True
+    with pytest.raises(BiteError):
+        align_bite(u_v, u_f, l_v, l_f, b_v_list, b_f, config=_SYNTH_CFG)  # type: ignore[arg-type]
+
+    t_list_bool = [
+        [True, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    with pytest.raises(BiteError):
+        align_bite(
+            u_v,
+            u_f,
+            l_v,
+            l_f,
+            b_v,
+            b_f,
+            T_upper_to_cbct=t_list_bool,  # type: ignore[arg-type]
+            config=_SYNTH_CFG,
+        )
 
 
 def test_adversarial_single_arch_reports_zero_missing_arch_overlap() -> None:
