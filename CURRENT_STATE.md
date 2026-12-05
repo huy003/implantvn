@@ -1,6 +1,6 @@
 # CURRENT_STATE.md — tiến độ thật (Lead kiểm bằng code + test, 05/12/2026)
 
-`main` = merge sóng 1 (05/12, sau `3883b7a`). **pytest: 610 passed, 55 xfailed** (55 xfail = contract chờ A2-04, A3-03), chạy độc lập trong container của Lead trên cây code trùng sha256 với `main`. Code `ivn/` quét không thấy cú pháp chỉ-3.10 (yêu cầu Python 3.9 cho Slicer 5.8). **Mọi kết quả là synthetic. Chưa có gì chạy trên Windows hay ca thật.**
+`main` = merge sóng 2 (05/12, sau `1059a93`). **pytest: 891 passed (gồm 23 test vỏ Slicer), 59 xfailed, 0 warning** (59 xfail = contract mão chờ A5-03b), chạy độc lập trong container của Lead trên cây code trùng sha256 với `main`. Sóng 2 đã thêm: Decision Engine/KB sau sửa (A7-01F), `ivn/reg.py`, `ivn/sinus.py`, crop ROI (A4-02), seg_runner (mock), vỏ Slicer, PDF, giải thích LLM. Chi tiết theo WP: `TASK_BOARD.md` §1. Bảng dưới có thể chậm hơn TASK_BOARD; khi lệch, TASK_BOARD thắng.
 
 Mức: **①** đã implement + có test chạy đạt · **②** đã implement, chưa test · **③** mới có thiết kế/tài liệu · **④** chưa có gì · **⑤** có lỗi đã biết / chưa xác minh.
 
@@ -13,18 +13,18 @@ Mức: **①** đã implement + có test chạy đạt · **②** đã implement
 | F01 | `ivn/mesh_qc.py` QC mesh IOS/bite | ① + `ivn/mesh_io.py` (A1-04) | test giải tích + round-trip 3 định dạng | biên đơn vị 15–200 mm là `THAM_SO_MO` |
 | F02 | Pano + FDI | ③ | `docs/research/A2-05_pano_fdi.md` | chưa có WP code |
 | F03 | Slicer extension | ③ | SPEC `docs/specs/WP03_slicer_shell_SPEC.md` (v0) | A9-04 |
-| F04 | Segmentation (DentalSegmentator), xoang | ③ | ghi chú I009; phantom + contract xoang (11 xfail), `ivn/sinus.py` là stub | A2-02, A2-04 |
+| F04 | Segmentation (DentalSegmentator), xoang | ① synthetic | `ivn/sinus.py` (19 contract); `ivn/seg_runner.py` chỉ test mock | chạy DentalSegmentator thật trên máy trạm |
 | F05 | Clearance, width profile | ① | + `tests/geom/test_grid.py` (A4-01); Lead thử: lệch 0.25 mm bị chặn, width 20.0 mm đúng đáp án | ⑤ ndarray trần vẫn chạy (cảnh báo); full-volume EDT → A4-02 |
 | F06 | Form chất lượng xương | ① | `ivn/bone_quality.py` + test (A9-03) | — |
-| F07 | Registration IOS–CBCT–bite | ③ | phantom IOS + contract đã duyệt (44 xfail), `ivn/reg.py` là stub | A3-03 — rủi ro cao nhất |
+| F07 | Registration IOS–CBCT–bite | ① synthetic | 55 contract + 21 test; kém bền khi landmark nhiễu ~1 mm | A3-03b, rồi A3-04 bite — rủi ro cao nhất |
 | F08 | Mão ảo + tiếp xúc | ④ | — | A5-03 |
-| F09 | Planner | ③ | SPEC `docs/specs/WP09_planner_SPEC.md` (v0); catalog `ivn/catalog.py` ① | A5-04 |
-| F09/F12 | **Decision Engine** `ivn/decision/` | ⑤ nháp của Lead | 31 test DE; I014R + I014N tìm nhiều lỗi chặn | A7-01F |
+| F09 | Planner | ② trên nhánh | `wp/A5-04` chưa merge (đo trùng lặp) | A5-04 FIX |
+| F09/F12 | **Decision Engine** `ivn/decision/` | ① | 31 test DE + 66 test hardening (A7-01F) | chưa có dữ liệu chuyên gia thật |
 | F10 | Deficit map | ① | test giải tích | — |
 | F11 | Thể tích ghép (occupancy) | ① | sai 2.6% trên phantom 72 mm³ (đếm tâm voxel sai +22%) | ⑤ `rasterize_occupancy` và `planned_augmentation` vẫn cấp phát mảng float32 toàn volume (~400 MB/10⁸ voxel) → A4-02 |
 | F11 | Nâng xoang `sinus_lift.py` | ④ | — | A6 |
 | F12 | `ivn/options.py` | ④ | — | A7-03 |
-| F12/F14 | **Expert Knowledge Base** `ivn/knowledge/` | ⑤ nháp của Lead | như trên | A7-01F, rồi A8-01 |
+| F12/F14 | **Expert Knowledge Base** `ivn/knowledge/` | ① | như trên | A8-01, A8-02 |
 | F13 | `ivn/cost.py` | ① (merge từ `wp/13`, Neon) | 12 test, Lead thử thêm làm tròn 0.5 cc | Bảng giá thật của phòng khám chưa có |
 | F14 | `review.py`, `report_guard.py` | ① | 6 test | — |
 | F14 | Schema ① (A9-02); PDF, giải thích LLM ④ | `ivn/schema_validate.py` + test | A9-06, A9-07 |

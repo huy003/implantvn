@@ -5,6 +5,7 @@ import pytest
 from ivn.geom import phantom as P
 from ivn.geom.dicom_io import IngestError, load_series
 from ivn.geom.geometry import GeometryError, Implant, clearance_to_structure, planned_augmentation
+from ivn.geom.grid import LabelMap
 from ivn.geom.pipeline import run_case
 
 CFG = dict(min_wall_mm=1.5, error_budget_mm=1.0)  # DEMO values, not clinical
@@ -95,7 +96,9 @@ def test_flipped_acquisition_gives_same_numbers(tmp_path, std_case):
 def test_collision_detected(std_case):
     m = std_case["_masks"]
     deep = Implant(entry_lps=(0, 0, -21), apex_lps=(0, 0, -37), diameter_mm=4.0)
-    c = clearance_to_structure(deep, m["canal"], m["vol"], error_budget_mm=1.0, structure_name="canal")
+    c = clearance_to_structure(
+        deep, LabelMap.from_volume(m["canal"], m["vol"]), m["vol"], error_budget_mm=1.0, structure_name="canal"
+    )
     assert c["collision"] and c["value_mm"] == 0.0
 
 
@@ -103,20 +106,29 @@ def test_empty_structure_refused(std_case):
     m = std_case["_masks"]
     imp = Implant(**P.IMPLANT)
     with pytest.raises(GeometryError, match="rỗng"):
-        clearance_to_structure(imp, np.zeros_like(m["canal"]), m["vol"], error_budget_mm=1.0, structure_name="canal")
+        clearance_to_structure(
+            imp, LabelMap.from_volume(np.zeros_like(m["canal"]), m["vol"]), m["vol"],
+            error_budget_mm=1.0, structure_name="canal",
+        )
 
 
 def test_implant_outside_fov_refused(std_case):
     m = std_case["_masks"]
     imp = Implant(entry_lps=(0, 0, -10), apex_lps=(0, 0, -20), diameter_mm=4.0)
     with pytest.raises(GeometryError, match="FOV"):
-        clearance_to_structure(imp, m["canal"], m["vol"], error_budget_mm=1.0, structure_name="canal")
+        clearance_to_structure(
+            imp, LabelMap.from_volume(m["canal"], m["vol"]), m["vol"], error_budget_mm=1.0, structure_name="canal"
+        )
 
 
 def test_grid_mismatch_refused(std_case):
     m = std_case["_masks"]
     with pytest.raises(GeometryError, match="shape"):
-        planned_augmentation(m["target"][:-1], m["bone"], m["vol"])
+        planned_augmentation(
+            LabelMap(m["target"][:-1], m["vol"].affine),
+            LabelMap.from_volume(m["bone"], m["vol"]),
+            m["vol"],
+        )
 
 
 # --- Regression: lỗi do review ngoài phát hiện (04/12/2026) -------------------
@@ -126,14 +138,18 @@ def test_structure_fully_inside_implant_is_collision(std_case):
     s = np.zeros_like(m["canal"])
     c = vol.lps_to_index([[0, 0, -26]])[0].round().astype(int)
     s[c[2]-1:c[2]+2, c[1]-1:c[1]+2, c[0]-1:c[0]+2] = True
-    r = clearance_to_structure(Implant(**P.IMPLANT), s, vol, error_budget_mm=1.0, structure_name="inner")
+    r = clearance_to_structure(
+        Implant(**P.IMPLANT), LabelMap.from_volume(s, vol), vol, error_budget_mm=1.0, structure_name="inner"
+    )
     assert r["collision"] and r["interior_overlap"] and r["value_mm"] == 0.0
 
 
 def test_near_contact_flagged_and_never_negative(std_case):
     m = std_case["_masks"]
     imp = Implant(entry_lps=(0, 0, -21), apex_lps=(0, 0, -35.6), diameter_mm=4.0)  # cách bề mặt ống 0.15 mm
-    r = clearance_to_structure(imp, m["canal"], m["vol"], error_budget_mm=1.0, structure_name="canal")
+    r = clearance_to_structure(
+        imp, LabelMap.from_volume(m["canal"], m["vol"]), m["vol"], error_budget_mm=1.0, structure_name="canal"
+    )
     assert r["value_mm"] >= 0
     assert r["collision"] or r["contact_within_discretization"]
 

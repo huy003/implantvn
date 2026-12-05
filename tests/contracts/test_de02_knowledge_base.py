@@ -10,7 +10,7 @@ from ivn.knowledge.evaluation import evaluation_report
 
 from .test_de01_decision_engine import CFG, example, plan
 
-TOL = PlanTolerance(position_mm=0.5, angle_deg=3.0, diameter_mm=0.0, length_mm=0.0, approved_by="test-clinician")
+TOL = PlanTolerance(position_mm=0.5, angle_deg=3.0, diameter_mm=0.0, length_mm=0.0, approved_by="SYNTHETIC-REVIEWER-1")
 
 
 def _proposal(kb, case="SYN-001"):
@@ -51,14 +51,14 @@ def test_full_flow_proposal_review_followup(tmp_path):
                         base.axis_lps, base.graft_type, base.graft_volume_mm3)
     why = {"code": "prosthetic_axis", "text": "dời về giữa khoảng mất răng"}
     with pytest.raises(KnowledgeError, match="apex_shift_mm"):   # tịnh tiến cũng dời apex -> cần lý do
-        kb.record_review(rid, reviewer="dr-test", verdict="edited", base_candidate_id="C",
+        kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="edited", base_candidate_id="C",
                          approved_plan=moved, reasons={"platform_shift_mm": why})
-    out = kb.record_review(rid, reviewer="dr-test", verdict="edited", base_candidate_id="C", approved_plan=moved,
+    out = kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="edited", base_candidate_id="C", approved_plan=moved,
                            reasons={"platform_shift_mm": why, "apex_shift_mm": why},
                            planning_minutes=12, baseline_minutes=30)
     assert set(out["changed"]) == {"platform_shift_mm", "apex_shift_mm"}
     assert out["deltas"]["platform_shift_mm"] == pytest.approx(1.0)
-    kb.record_followup(rid, by="dr-test", date="2027-03-01", outcome={"osseointegration": "ok_synthetic"})
+    kb.record_followup(rid, by="SYNTHETIC-REVIEWER-1", date="2027-03-01", outcome={"osseointegration": "ok_synthetic"})
     [r] = kb.records()
     assert r["review"]["verdict"] == "edited" and len(r["followups"]) == 1
     kb.verify()
@@ -70,13 +70,13 @@ def test_every_change_needs_a_reason(tmp_path):
     b = cs[0].plan
     longer = ImplantPlan(b.implant_kind, b.diameter_mm, 8.0, b.platform_lps, b.axis_lps, b.graft_type)
     with pytest.raises(KnowledgeError, match="thiếu lý do"):
-        kb.record_review(rid, reviewer="dr", verdict="edited", base_candidate_id="A", approved_plan=longer,
+        kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="edited", base_candidate_id="A", approved_plan=longer,
                          reasons={})
     with pytest.raises(KnowledgeError, match="accepted"):
-        kb.record_review(rid, reviewer="dr", verdict="accepted", base_candidate_id="A", approved_plan=longer,
+        kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="accepted", base_candidate_id="A", approved_plan=longer,
                          reasons={})
     with pytest.raises(KnowledgeError, match="REASON_CODES"):
-        kb.record_review(rid, reviewer="dr", verdict="edited", base_candidate_id="A", approved_plan=longer,
+        kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="edited", base_candidate_id="A", approved_plan=longer,
                          reasons={"length_mm": {"code": "vì thích", "text": "x"}})
     # thất bại không được ghi gì
     assert kb.records()[0]["review"] is None
@@ -88,9 +88,9 @@ def test_ai_cannot_review_and_review_is_append_only(tmp_path):
     with pytest.raises(KnowledgeError, match="AI"):
         kb.record_review(rid, reviewer="agent-carbon", verdict="accepted", base_candidate_id="C",
                          approved_plan=cs[2].plan, reasons={})
-    kb.record_review(rid, reviewer="dr", verdict="accepted", base_candidate_id="C", approved_plan=cs[2].plan, reasons={})
+    kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="accepted", base_candidate_id="C", approved_plan=cs[2].plan, reasons={})
     with pytest.raises(KnowledgeError, match="append-only"):
-        kb.record_review(rid, reviewer="dr", verdict="accepted", base_candidate_id="A", approved_plan=cs[0].plan, reasons={})
+        kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="accepted", base_candidate_id="A", approved_plan=cs[0].plan, reasons={})
 
 
 def test_override_of_rejected_candidate_needs_reason(tmp_path):
@@ -99,8 +99,8 @@ def test_override_of_rejected_candidate_needs_reason(tmp_path):
     cs = example() + [cand("D", 10, 0, 0, clr=1.0)]
     rid = kb.record_proposal(case_ref="SYN-002", site_fdi=46, candidates=cs, result=decide(cs, CFG), config=CFG)
     with pytest.raises(KnowledgeError, match="_override"):
-        kb.record_review(rid, reviewer="dr", verdict="accepted", base_candidate_id="D", approved_plan=cs[3].plan, reasons={})
-    out = kb.record_review(rid, reviewer="dr", verdict="accepted", base_candidate_id="D", approved_plan=cs[3].plan,
+        kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="accepted", base_candidate_id="D", approved_plan=cs[3].plan, reasons={})
+    out = kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="accepted", base_candidate_id="D", approved_plan=cs[3].plan,
                            reasons={"_override": {"code": "measurement_error", "text": "canal đo lại, ngưỡng đạt"}})
     assert out["override_of_rejected"] is True
 
@@ -109,8 +109,8 @@ def test_rejected_all_needs_overall_reason(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     rid, _ = _proposal(kb)
     with pytest.raises(KnowledgeError, match="_overall"):
-        kb.record_review(rid, reviewer="dr", verdict="rejected_all", base_candidate_id=None, approved_plan=None, reasons={})
-    kb.record_review(rid, reviewer="dr", verdict="rejected_all", base_candidate_id=None, approved_plan=None,
+        kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="rejected_all", base_candidate_id=None, approved_plan=None, reasons={})
+    kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="rejected_all", base_candidate_id=None, approved_plan=None,
                      reasons={"_overall": {"code": "bone_volume", "text": "cần ghép trước, kế hoạch 2 thì"}})
 
 
@@ -123,9 +123,9 @@ def test_case_ref_must_be_pseudonymous(tmp_path, case_ref):
 def test_pii_keys_rejected(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     rid, cs = _proposal(kb)
-    kb.record_review(rid, reviewer="dr", verdict="accepted", base_candidate_id="C", approved_plan=cs[2].plan, reasons={})
+    kb.record_review(rid, reviewer="SYNTHETIC-REVIEWER-1", verdict="accepted", base_candidate_id="C", approved_plan=cs[2].plan, reasons={})
     with pytest.raises(KnowledgeError, match="định danh"):
-        kb.record_followup(rid, by="dr", date="2027-01-01", outcome={"note": "ok", "patient": {"Phone": "09"}})
+        kb.record_followup(rid, by="SYNTHETIC-REVIEWER-1", date="2027-01-01", outcome={"note": "ok", "patient": {"Phone": "09"}})
 
 
 def test_tampering_detected(tmp_path):
@@ -147,17 +147,17 @@ def _three_cases(tmp_path):
     """Ca 1: chọn C nguyên (top1). Ca 2: chọn A (top2) dời 0.3 mm. Ca 3: sửa C dời 2 mm (ngoài ngưỡng)."""
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     r1, cs = _proposal(kb, "SYN-1")
-    kb.record_review(r1, reviewer="dr", verdict="accepted", base_candidate_id="C", approved_plan=cs[2].plan,
+    kb.record_review(r1, reviewer="SYNTHETIC-REVIEWER-1", verdict="accepted", base_candidate_id="C", approved_plan=cs[2].plan,
                      reasons={}, flagged_violation_ids=["A"], planning_minutes=10, baseline_minutes=40)
     r2, cs = _proposal(kb, "SYN-2")
     a = cs[0].plan
-    kb.record_review(r2, reviewer="dr", verdict="edited", base_candidate_id="A",
+    kb.record_review(r2, reviewer="SYNTHETIC-REVIEWER-1", verdict="edited", base_candidate_id="A",
                      approved_plan=ImplantPlan(a.implant_kind, a.diameter_mm, a.length_mm, (0.3, 0, 0), a.axis_lps, a.graft_type),
                      reasons={k: {"code": "soft_tissue", "text": "x"} for k in ("platform_shift_mm", "apex_shift_mm")},
                      planning_minutes=20, baseline_minutes=40)
     r3, cs = _proposal(kb, "SYN-3")
     c = cs[2].plan
-    kb.record_review(r3, reviewer="dr", verdict="edited", base_candidate_id="C",
+    kb.record_review(r3, reviewer="SYNTHETIC-REVIEWER-1", verdict="edited", base_candidate_id="C",
                      approved_plan=ImplantPlan(c.implant_kind, c.diameter_mm, c.length_mm, (2.0, 0, 0), c.axis_lps,
                                                c.graft_type, c.graft_volume_mm3),
                      reasons={k: {"code": "bone_volume", "text": "x"} for k in ("platform_shift_mm", "apex_shift_mm")})

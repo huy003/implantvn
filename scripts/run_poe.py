@@ -53,7 +53,7 @@ env = {"python": platform.python_version(), "numpy": np.__version__, "scipy": sc
        "pydicom": pydicom.__version__, "platform": platform.platform()}
 (out / "poe_case_synthetic.json").write_text(json.dumps({"environment": env, "ground_truth": {
     "canal_clearance_mm": P.GT_CLEARANCE_MM, "planned_augmentation_mm3": P.GT_AUG_MM3}, "runs": results},
-    ensure_ascii=False, indent=2, default=lambda o: list(o) if isinstance(o, tuple) else str(o)))
+    ensure_ascii=False, indent=2, default=lambda o: list(o) if isinstance(o, tuple) else str(o)), encoding="utf-8")
 for k, r in results.items():
     a, c = r["augmentation"], r["measurements"][0]
     print(f"{k:28s} clearance={c['value_mm']:.2f}mm (GT {P.GT_CLEARANCE_MM}) after_budget={c['value_after_budget_mm']:.2f} "

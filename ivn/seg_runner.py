@@ -1,0 +1,1422 @@
+"""DentalSegmentator / nnU-Net segmentation runner with deterministic hash cache.
+
+Runs 3D CBCT anatomical segmentation (aligned with verified
+``gaudot/SlicerDentalSegmentator@90e1ecc`` / ``KitwareMedical/SlicerNNUnet@45557d4``)
+via a configurable backend (``nnunet_cli`` or ``slicer_headless``) or an
+injectable ``runner_fn`` for unit testing without Slicer/GPU.
+
+Key invariants (AGENTS.md & ENVIRONMENT.md):
+- Single coordinate frame ``CBCT_LPS`` (mm). Any LPS <-> RAS conversion for
+  NIfTI exchange goes exclusively through ``ivn.frames``.
+- Every output mask is wrapped in ``ivn.geom.grid.LabelMap`` with the exact
+  shape and validated 4x4 affine of the input ``Volume``.
+- Label 5 (``mandibular_canal``) is NEVER island-filtered (preserves thin
+  canal segments per ``SlicerDentalSegmentator@90e1ecc``).
+- Maxillary sinus is NOT segmented by DentalSegmentator; callers must run
+  ``ivn.sinus`` separately.
+- AI outputs ALWAYS carry ``review_status == "draft_ai"`` and NEVER
+  ``"approved"``.
+- Fail closed on invalid device, unavailable requested accelerator, empty or
+  non-finite volume, affine/shape mismatch, unknown label IDs, corrupt cache,
+  subprocess error, or timeout.
+- Cross-platform (Windows x64 workstation + macOS dev), Python 3.9+, NumPy 1.26+.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePath, PureWindowsPath
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Mapping, Sequence
+import uuid
+import zipfile
+
+import numpy as np
+
+from .frames import FrameError, lps_to_ras_points, ras_to_lps_points
+from .geom.dicom_io import Volume
+from .geom.grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
+
+__all__ = [
+    "CACHE_SCHEMA_VERSION",
+    "DEFAULT_MODEL_VERSION",
+    "DENTAL_SEGMENTATOR_LABELS",
+    "ISLAND_FILTER_EXCLUDED_LABELS",
+    "RESOLVED_DEVICES",
+    "REVIEW_STATUS_DRAFT_AI",
+    "SINUS_NOT_SEGMENTED_WARNING",
+    "VALID_BACKENDS",
+    "VALID_DEVICES",
+    "SegRunnerConfig",
+    "SegmentationError",
+    "SegmentationResult",
+    "build_command",
+    "build_subprocess_env",
+    "compute_volume_hash",
+    "resolve_device",
+    "run_segmentation",
+]
+
+
+class SegmentationError(Exception):
+    """Segmentation execution, validation, or cache error — fail closed."""
+
+
+# Verified label mapping from gaudot/SlicerDentalSegmentator@90e1ecc
+# (SegmentationWidget.py:441-469 and PostDentalSurgery_Segmentation.nii.gz).
+# NOTE:
+# - Label 5 ("mandibular_canal") is intentionally NOT island-filtered to avoid
+#   dropping thin nerve canal segments.
+# - Maxillary sinus is NOT produced by DentalSegmentator; use ivn.sinus instead.
+DENTAL_SEGMENTATOR_LABELS: dict[int, str] = {
+    1: "maxilla_upper_skull",
+    2: "mandible",
+    3: "upper_teeth",
+    4: "lower_teeth",
+    5: "mandibular_canal",
+}
+
+DEFAULT_MODEL_VERSION: str = "DentalSegmentator@90e1ecc"
+VALID_DEVICES: frozenset[str] = frozenset({"auto", "cpu", "cuda", "mps"})
+RESOLVED_DEVICES: frozenset[str] = frozenset({"cpu", "cuda", "mps"})
+VALID_BACKENDS: frozenset[str] = frozenset({"nnunet_cli", "slicer_headless"})
+ISLAND_FILTER_EXCLUDED_LABELS: frozenset[int] = frozenset({5})
+CACHE_SCHEMA_VERSION: str = "seg_runner.v1"
+REVIEW_STATUS_DRAFT_AI: str = "draft_ai"
+SINUS_NOT_SEGMENTED_WARNING: str = (
+    "DentalSegmentator does not segment maxillary_sinus; "
+    "label 5 (mandibular_canal) is not island-filtered. "
+    "Use ivn.sinus separately for maxillary sinus segmentation."
+)
+
+_NIFTI_INT_DTYPES: dict[int, tuple[str, int]] = {
+    2: ("u1", 1),     # DT_UINT8
+    4: ("i2", 2),     # DT_INT16
+    8: ("i4", 4),     # DT_INT32
+    256: ("i1", 1),   # DT_INT8
+    512: ("u2", 2),   # DT_UINT16
+    768: ("u4", 4),   # DT_UINT32
+    1024: ("i8", 8),  # DT_INT64
+    1280: ("u8", 8),  # DT_UINT64
+}
+
+_PATH_FLAG_REDACTIONS: dict[str, str] = {
+    "-i": "<input_path>",
+    "-o": "<output_dir>",
+    "--input": "<input_path>",
+    "--output": "<output_dir>",
+    "--python-script": "<script_path>",
+    "--model-dir": "<model_dir>",
+}
+
+
+def _is_real_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _normalize_required_str(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise SegmentationError(f"{name}: must be a non-empty string without NUL bytes")
+    return value
+
+
+def _normalize_path(value: object, name: str, *, allow_pure: bool = False) -> PurePath:
+    if isinstance(value, Path):
+        p: PurePath = value
+    elif allow_pure and isinstance(value, PurePath):
+        p = value
+    elif isinstance(value, str):
+        if not value.strip() or "\x00" in value:
+            raise SegmentationError(f"{name}: path must be a non-empty string without NUL bytes")
+        p = Path(value)
+    else:
+        raise SegmentationError(f"{name}: expected Path or str, got {type(value).__name__}")
+    s = str(p)
+    if not s.strip() or "\x00" in s:
+        raise SegmentationError(f"{name}: path must not be empty or contain NUL bytes")
+    return p
+
+
+def _path_basename(raw_path: str) -> str:
+    cleaned = raw_path.rstrip("/\\")
+    if not cleaned:
+        return "<executable>"
+    return cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
+def _truncate_text(text: str | None, limit: int = 400) -> str:
+    if not text:
+        return ""
+    stripped = text.strip()
+    if len(stripped) <= limit:
+        return stripped
+    return stripped[:limit] + "... [truncated]"
+
+
+@dataclass(frozen=True)
+class SegRunnerConfig:
+    """Immutable configuration for running DentalSegmentator / nnU-Net.
+
+    Attributes:
+        device: Requested compute device (``"auto" | "cpu" | "cuda" | "mps"``).
+        backend: Execution backend (``"nnunet_cli" | "slicer_headless"``).
+        cache_dir: Directory for deterministic ``<sha256>.npz`` + ``.meta.json`` cache.
+        model_version: Explicit model identifier included in cache hash and provenance.
+        executable_path: Optional path to ``nnUNetv2_predict`` or ``Slicer`` executable.
+        timeout_seconds: Positive finite subprocess timeout in seconds.
+        extra_args: Optional additional CLI arguments passed directly in argv list.
+        model_dir: Optional directory containing nnU-Net ``Dataset*`` weights.
+        dataset_name: nnU-Net dataset folder name (default ``Dataset111_453CT``).
+        trainer: nnU-Net trainer class name.
+        plans: nnU-Net plans identifier.
+        configuration: nnU-Net configuration (e.g. ``3d_fullres``).
+        folds: nnU-Net fold identifiers (DentalSegmentator uses ``("0",)``).
+        checkpoint_name: Checkpoint filename inside fold directory.
+        disable_tta: Pass ``--disable_tta`` to ``nnUNetv2_predict`` (matches SlicerNNUnet).
+        step_size: Sliding window step size in ``(0, 1]``.
+        slicer_script_path: Optional custom headless Python script for ``slicer_headless``.
+        allow_mps_in_auto: When False (default), ``device="auto"`` checks CUDA then CPU
+            so Windows workstations are primary and Apple Silicon MPS is opt-in only.
+    """
+
+    device: str
+    backend: str
+    cache_dir: Path
+    model_version: str
+    executable_path: Path | None = None
+    timeout_seconds: float = 1800.0
+    extra_args: tuple[str, ...] = ()
+    model_dir: Path | None = None
+    dataset_name: str = "Dataset111_453CT"
+    trainer: str = "nnUNetTrainer"
+    plans: str = "nnUNetPlans"
+    configuration: str = "3d_fullres"
+    folds: tuple[str, ...] = ("0",)
+    checkpoint_name: str = "checkpoint_final.pth"
+    disable_tta: bool = True
+    step_size: float = 0.5
+    slicer_script_path: Path | None = None
+    allow_mps_in_auto: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.device, str) or self.device not in VALID_DEVICES:
+            raise SegmentationError(
+                f"Invalid device {self.device!r}; expected one of {sorted(VALID_DEVICES)}"
+            )
+        if not isinstance(self.backend, str) or self.backend not in VALID_BACKENDS:
+            raise SegmentationError(
+                f"Invalid backend {self.backend!r}; expected one of {sorted(VALID_BACKENDS)}"
+            )
+
+        norm_cache = _normalize_path(self.cache_dir, "cache_dir", allow_pure=False)
+        object.__setattr__(self, "cache_dir", norm_cache)
+
+        _normalize_required_str(self.model_version, "model_version")
+
+        if self.executable_path is not None:
+            norm_exe = _normalize_path(self.executable_path, "executable_path", allow_pure=True)
+            object.__setattr__(self, "executable_path", norm_exe)
+
+        if not _is_real_number(self.timeout_seconds):
+            raise SegmentationError(
+                f"timeout_seconds must be a positive finite number, got {self.timeout_seconds!r}"
+            )
+        timeout_val = float(self.timeout_seconds)
+        if not math.isfinite(timeout_val) or timeout_val <= 0.0:
+            raise SegmentationError(
+                f"timeout_seconds must be positive and finite, got {self.timeout_seconds!r}"
+            )
+        object.__setattr__(self, "timeout_seconds", timeout_val)
+
+        if not isinstance(self.extra_args, tuple):
+            raise SegmentationError(
+                f"extra_args must be a tuple[str, ...], got {type(self.extra_args).__name__}"
+            )
+        for idx, arg in enumerate(self.extra_args):
+            if not isinstance(arg, str) or "\x00" in arg:
+                raise SegmentationError(f"extra_args[{idx}] must be a str without NUL bytes")
+
+        if self.model_dir is not None:
+            norm_model_dir = _normalize_path(self.model_dir, "model_dir", allow_pure=True)
+            object.__setattr__(self, "model_dir", norm_model_dir)
+
+        _normalize_required_str(self.dataset_name, "dataset_name")
+        _normalize_required_str(self.trainer, "trainer")
+        _normalize_required_str(self.plans, "plans")
+        _normalize_required_str(self.configuration, "configuration")
+        _normalize_required_str(self.checkpoint_name, "checkpoint_name")
+
+        if not isinstance(self.folds, tuple) or len(self.folds) == 0:
+            raise SegmentationError("folds must be a non-empty tuple[str, ...]")
+        for idx, fold in enumerate(self.folds):
+            _normalize_required_str(fold, f"folds[{idx}]")
+
+        if not isinstance(self.disable_tta, bool):
+            raise SegmentationError("disable_tta must be a bool")
+        if not isinstance(self.allow_mps_in_auto, bool):
+            raise SegmentationError("allow_mps_in_auto must be a bool")
+
+        if not _is_real_number(self.step_size):
+            raise SegmentationError(f"step_size must be a finite float in (0, 1], got {self.step_size!r}")
+        step_val = float(self.step_size)
+        if not math.isfinite(step_val) or step_val <= 0.0 or step_val > 1.0:
+            raise SegmentationError(f"step_size must be in (0, 1], got {self.step_size!r}")
+        object.__setattr__(self, "step_size", step_val)
+
+        if self.slicer_script_path is not None:
+            norm_script = _normalize_path(
+                self.slicer_script_path, "slicer_script_path", allow_pure=True
+            )
+            object.__setattr__(self, "slicer_script_path", norm_script)
+
+
+@dataclass(frozen=True)
+class SegmentationResult:
+    """Validated segmentation result wrapped in affine-checked ``LabelMap``s."""
+
+    labels: dict[str, LabelMap]
+    label_ids: dict[int, str]
+    model_version: str
+    device_used: str
+    input_sha256: str
+    from_cache: bool
+    runtime_seconds: float
+    metadata: dict[str, Any]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.labels, dict) or not self.labels:
+            raise SegmentationError("SegmentationResult.labels must be a non-empty dict[str, LabelMap]")
+        for name, lm in self.labels.items():
+            if not isinstance(name, str) or not name:
+                raise SegmentationError(f"Invalid label name in SegmentationResult: {name!r}")
+            if not isinstance(lm, LabelMap):
+                raise SegmentationError(
+                    f"SegmentationResult.labels[{name!r}] must be LabelMap, got {type(lm).__name__}"
+                )
+        if not isinstance(self.label_ids, dict) or not self.label_ids:
+            raise SegmentationError("SegmentationResult.label_ids must be a non-empty dict[int, str]")
+        if self.device_used not in RESOLVED_DEVICES:
+            raise SegmentationError(f"Invalid device_used: {self.device_used!r}")
+        if not isinstance(self.from_cache, bool):
+            raise SegmentationError("from_cache must be bool")
+        if not _is_real_number(self.runtime_seconds):
+            raise SegmentationError("runtime_seconds must be a finite non-negative number")
+        rt = float(self.runtime_seconds)
+        if not math.isfinite(rt) or rt < 0.0:
+            raise SegmentationError(f"runtime_seconds must be finite and >= 0, got {rt!r}")
+        object.__setattr__(self, "runtime_seconds", rt)
+        if not isinstance(self.metadata, dict):
+            raise SegmentationError("SegmentationResult.metadata must be a dict")
+        # Hard invariant (AGENTS.md §2.7): AI segmentation can NEVER be "approved".
+        if self.metadata.get("review_status") != REVIEW_STATUS_DRAFT_AI:
+            raise SegmentationError(
+                "SegmentationResult.metadata['review_status'] must be 'draft_ai'; "
+                "AI/agent outputs can never be marked 'approved'."
+            )
+
+
+def _detect_cuda_available() -> bool:
+    """Best-effort CUDA availability probe using optional PyTorch import."""
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    try:
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _detect_mps_available() -> bool:
+    """Best-effort MPS availability probe via optional PyTorch (no Mac-only imports)."""
+    try:
+        import torch  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    try:
+        backends = getattr(torch, "backends", None)
+        mps = getattr(backends, "mps", None)
+        is_avail = getattr(mps, "is_available", None)
+        return bool(is_avail()) if callable(is_avail) else False
+    except Exception:
+        return False
+
+
+def _evaluate_availability(
+    override: bool | Callable[[], bool] | None,
+    detector: Callable[[], bool],
+    name: str,
+) -> bool:
+    if override is None:
+        return bool(detector())
+    if isinstance(override, bool):
+        return override
+    if callable(override):
+        try:
+            result = override()
+        except Exception as exc:
+            raise SegmentationError(f"Device availability probe {name} failed: {exc}") from exc
+        if not isinstance(result, bool):
+            raise SegmentationError(f"{name}() must return bool, got {type(result).__name__}")
+        return result
+    raise SegmentationError(f"{name} must be bool, callable, or None, got {type(override).__name__}")
+
+
+def resolve_device(
+    requested: str,
+    *,
+    cuda_available: bool | Callable[[], bool] | None = None,
+    mps_available: bool | Callable[[], bool] | None = None,
+    allow_mps_auto: bool = False,
+) -> str:
+    """Resolve requested compute device for Windows-primary + macOS-dev execution.
+
+    Rules:
+    - Valid inputs: ``"auto"``, ``"cpu"``, ``"cuda"``, ``"mps"``. Anything else fails closed.
+    - ``"auto"`` checks CUDA first (primary Windows clinic workstation target), then
+      falls back to ``"cpu"``. MPS is only chosen in ``"auto"`` if ``allow_mps_auto=True``,
+      never forcing Apple Silicon MPS automatically.
+    - Explicit ``"cuda"`` or ``"mps"`` fails closed with ``SegmentationError`` if that
+      accelerator is unavailable.
+    """
+    if not isinstance(requested, str) or requested not in VALID_DEVICES:
+        raise SegmentationError(
+            f"Unsupported device {requested!r}; expected one of {sorted(VALID_DEVICES)}"
+        )
+    if not isinstance(allow_mps_auto, bool):
+        raise SegmentationError("allow_mps_auto must be a bool")
+
+    if requested == "cpu":
+        return "cpu"
+
+    if requested == "cuda":
+        has_cuda = _evaluate_availability(cuda_available, _detect_cuda_available, "cuda_available")
+        if not has_cuda:
+            raise SegmentationError(
+                "Requested device 'cuda' is unavailable on this machine (fail closed)."
+            )
+        return "cuda"
+
+    if requested == "mps":
+        has_mps = _evaluate_availability(mps_available, _detect_mps_available, "mps_available")
+        if not has_mps:
+            raise SegmentationError(
+                "Requested device 'mps' is unavailable on this machine (fail closed)."
+            )
+        return "mps"
+
+    # requested == "auto"
+    has_cuda = _evaluate_availability(cuda_available, _detect_cuda_available, "cuda_available")
+    if has_cuda:
+        return "cuda"
+    if allow_mps_auto:
+        has_mps = _evaluate_availability(mps_available, _detect_mps_available, "mps_available")
+        if has_mps:
+            return "mps"
+    return "cpu"
+
+
+def _validate_volume(vol: object) -> np.ndarray:
+    """Validate input Volume (3D non-empty finite real array + valid voxel affine).
+
+    Returns a validated float64 copy of ``vol.affine``.
+    """
+    if not isinstance(vol, Volume):
+        raise SegmentationError(
+            f"Expected ivn.geom.dicom_io.Volume, got {type(vol).__name__}"
+        )
+    data = vol.data
+    if not isinstance(data, np.ndarray):
+        raise SegmentationError(f"Volume.data must be numpy.ndarray, got {type(data).__name__}")
+    if data.ndim != 3:
+        raise SegmentationError(
+            f"Volume.data must be 3D [k, j, i], got ndim={data.ndim} (shape={data.shape})"
+        )
+    if any(dim <= 0 for dim in data.shape):
+        raise SegmentationError(f"Volume.data must be non-empty, got shape={data.shape}")
+    if np.iscomplexobj(data):
+        raise SegmentationError("Volume.data must not contain complex numbers")
+    if data.dtype == np.dtype(bool) or not (
+        np.issubdtype(data.dtype, np.floating) or np.issubdtype(data.dtype, np.integer)
+    ):
+        raise SegmentationError(
+            f"Volume.data must have numeric real dtype, got {data.dtype}"
+        )
+    # Check finiteness slice-by-slice to avoid full-volume bool allocation on 10^8 voxel CBCTs.
+    if np.issubdtype(data.dtype, np.floating):
+        for k in range(data.shape[0]):
+            if not bool(np.all(np.isfinite(data[k]))):
+                raise SegmentationError(
+                    f"Volume.data contains NaN or Inf values (detected at slice k={k})"
+                )
+
+    try:
+        validated_affine = validate_voxel_affine(vol.affine, name="volume.affine")
+    except GeometryError as exc:
+        raise SegmentationError(f"Invalid Volume.affine: {exc}") from exc
+    return validated_affine
+
+
+def _update_len_prefixed(hasher: "hashlib._Hash", payload: bytes) -> None:
+    hasher.update(struct.pack("<Q", len(payload)))
+    hasher.update(payload)
+
+
+def compute_volume_hash(
+    vol: Volume,
+    *,
+    model_version: str,
+    device: str | None = None,
+) -> str:
+    """Compute deterministic SHA-256 cache key for ``vol`` and ``model_version``.
+
+    Hashes:
+    - ``model_version`` (UTF-8)
+    - optional ``device`` tag (omitted when ``device is None`` — the default used by
+      ``run_segmentation`` so CPU and CUDA runs share one deterministic semantic cache
+      independent of OS, hostname, or accelerator)
+    - ``vol.data.shape``
+    - canonical dtype name (``vol.data.dtype.name``, matching ``str(vol.data.dtype)`` on
+      little-endian Windows x64 / macOS ARM64)
+    - ``vol.affine`` as float64 little-endian C-order bytes (with ``-0.0`` normalized to ``+0.0``)
+    - ``vol.data`` as little-endian C-order bytes (streamed slice-by-slice for low peak RAM)
+    """
+    validated_affine = _validate_volume(vol)
+    _normalize_required_str(model_version, "model_version")
+    if device is not None:
+        if not isinstance(device, str) or device not in VALID_DEVICES:
+            raise SegmentationError(
+                f"Invalid device for volume hash: {device!r}; expected one of {sorted(VALID_DEVICES)}"
+            )
+
+    hasher = hashlib.sha256()
+    hasher.update(b"ivn.seg_runner.volume_hash.v1\x00")
+    _update_len_prefixed(hasher, model_version.encode("utf-8"))
+    if device is not None:
+        _update_len_prefixed(hasher, ("device:" + device).encode("utf-8"))
+    else:
+        _update_len_prefixed(hasher, b"device:agnostic")
+
+    shape_bytes = ",".join(str(int(d)) for d in vol.data.shape).encode("ascii")
+    _update_len_prefixed(hasher, shape_bytes)
+
+    le_dtype = vol.data.dtype.newbyteorder("<")
+    _update_len_prefixed(hasher, le_dtype.name.encode("ascii"))
+
+    affine_le = np.array(validated_affine, dtype=np.dtype("<f8"), copy=True, order="C")
+    affine_le[affine_le == 0.0] = 0.0
+    _update_len_prefixed(hasher, affine_le.tobytes(order="C"))
+
+    total_nbytes = int(vol.data.size) * int(le_dtype.itemsize)
+    hasher.update(struct.pack("<Q", total_nbytes))
+    for k in range(vol.data.shape[0]):
+        slice_arr = np.ascontiguousarray(vol.data[k], dtype=le_dtype)
+        hasher.update(slice_arr.tobytes(order="C"))
+
+    return hasher.hexdigest()
+
+
+def build_command(
+    config: SegRunnerConfig,
+    input_path: os.PathLike[str] | str,
+    output_dir: os.PathLike[str] | str,
+    resolved_device: str,
+    *,
+    platform_name: str | None = None,
+    script_path: os.PathLike[str] | str | None = None,
+) -> list[str]:
+    """Build a pure argv ``list[str]`` for subprocess execution (NEVER ``shell=True``).
+
+    - Uses ``pathlib.Path`` / ``PurePath`` cleanly for Windows x64 and macOS paths
+      (including paths containing spaces such as ``Program Files``).
+    - On macOS (``darwin``) with ``nnunet_cli``, enforces ``-npp 0 -nps 0`` per
+      ``SlicerNNUnet/Parameter.py:83-88`` (avoids hang during segmentation export).
+    - Passes ``-device <cpu|cuda|mps>`` explicitly.
+    """
+    if not isinstance(config, SegRunnerConfig):
+        raise SegmentationError(f"Expected SegRunnerConfig, got {type(config).__name__}")
+    if not isinstance(resolved_device, str) or resolved_device not in RESOLVED_DEVICES:
+        raise SegmentationError(
+            f"resolved_device must be one of {sorted(RESOLVED_DEVICES)}, got {resolved_device!r}"
+        )
+
+    plat = sys.platform if platform_name is None else platform_name
+    if not isinstance(plat, str) or not plat:
+        raise SegmentationError(f"Invalid platform_name: {plat!r}")
+
+    in_path = _normalize_path(input_path, "input_path", allow_pure=True)
+    out_path = _normalize_path(output_dir, "output_dir", allow_pure=True)
+    is_windows = plat.startswith("win")
+    is_darwin = plat == "darwin"
+
+    if config.backend == "nnunet_cli":
+        if config.executable_path is not None:
+            exe = str(config.executable_path)
+        else:
+            exe = "nnUNetv2_predict.exe" if is_windows else "nnUNetv2_predict"
+        npp = "0" if is_darwin else "1"
+        nps = "0" if is_darwin else "1"
+        cmd = [
+            exe,
+            "-i",
+            str(in_path),
+            "-o",
+            str(out_path),
+            "-d",
+            config.dataset_name,
+            "-tr",
+            config.trainer,
+            "-p",
+            config.plans,
+            "-c",
+            config.configuration,
+            "-f",
+            *config.folds,
+            "-npp",
+            npp,
+            "-nps",
+            nps,
+            "-step_size",
+            str(config.step_size),
+            "-device",
+            resolved_device,
+            "-chk",
+            config.checkpoint_name,
+        ]
+        if config.disable_tta:
+            cmd.append("--disable_tta")
+        if config.extra_args:
+            cmd.extend(config.extra_args)
+        return cmd
+
+    if config.backend == "slicer_headless":
+        if config.executable_path is not None:
+            exe = str(config.executable_path)
+        else:
+            exe = "Slicer.exe" if is_windows else "Slicer"
+        chosen_script = script_path if script_path is not None else config.slicer_script_path
+        if chosen_script is not None:
+            script_arg = str(_normalize_path(chosen_script, "script_path", allow_pure=True))
+        elif is_windows:
+            script_arg = str(PureWindowsPath(str(out_path)) / "_run_dentalsegmentator.py")
+        else:
+            script_arg = str(out_path / "_run_dentalsegmentator.py")
+        cmd = [
+            exe,
+            "--no-splash",
+            "--no-main-window",
+            "--python-script",
+            script_arg,
+            "--input",
+            str(in_path),
+            "--output",
+            str(out_path),
+            "-device",
+            resolved_device,
+            "--model-version",
+            config.model_version,
+        ]
+        if config.model_dir is not None:
+            cmd.extend(["--model-dir", str(config.model_dir)])
+        if config.extra_args:
+            cmd.extend(config.extra_args)
+        return cmd
+
+    raise SegmentationError(f"Unsupported backend: {config.backend!r}")
+
+
+def build_subprocess_env(
+    config: SegRunnerConfig,
+    resolved_device: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build subprocess environment variables aligned with ``SlicerNNUnet``."""
+    if not isinstance(config, SegRunnerConfig):
+        raise SegmentationError(f"Expected SegRunnerConfig, got {type(config).__name__}")
+    if resolved_device not in RESOLVED_DEVICES:
+        raise SegmentationError(f"Invalid resolved_device: {resolved_device!r}")
+
+    env = dict(os.environ if base_env is None else base_env)
+    cpu_count = os.cpu_count() or 1
+    env["nnUNet_n_proc_DA"] = str(min(12, cpu_count))
+    env["nnUNet_def_n_proc"] = str(min(8, cpu_count))
+    if config.model_dir is not None:
+        model_dir_str = str(config.model_dir)
+        env["nnUNet_raw"] = model_dir_str
+        env["nnUNet_preprocessed"] = model_dir_str
+        env["nnUNet_results"] = model_dir_str
+    if resolved_device == "mps":
+        env["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+    return env
+
+
+def _sanitize_command_for_metadata(cmd: Sequence[str]) -> list[str]:
+    """Strip filesystem directories / potential PHI paths from argv before recording."""
+    if not cmd:
+        return []
+    sanitized: list[str] = [_path_basename(cmd[0])]
+    redact_next: str | None = None
+    for token in cmd[1:]:
+        if redact_next is not None:
+            sanitized.append(redact_next)
+            redact_next = None
+            continue
+        if token in _PATH_FLAG_REDACTIONS:
+            sanitized.append(token)
+            redact_next = _PATH_FLAG_REDACTIONS[token]
+            continue
+        # Also redact any stray path-like token containing directory separators.
+        if "/" in token or "\\" in token:
+            sanitized.append("<redacted_path>")
+        else:
+            sanitized.append(token)
+    return sanitized
+
+
+def _ijk_lps_to_ras(affine_lps: np.ndarray) -> np.ndarray:
+    """Convert voxel->LPS 4x4 affine to voxel->RAS strictly via ``ivn.frames``."""
+    try:
+        affine_ras = np.eye(4, dtype=np.float64)
+        affine_ras[:3, :3] = lps_to_ras_points(affine_lps[:3, :3].T).T
+        affine_ras[:3, 3] = lps_to_ras_points(affine_lps[:3, 3])[0]
+        return affine_ras
+    except FrameError as exc:
+        raise SegmentationError(f"LPS->RAS affine conversion failed: {exc}") from exc
+
+
+def _ijk_ras_to_lps(affine_ras: np.ndarray) -> np.ndarray:
+    """Convert voxel->RAS 4x4 affine to voxel->LPS strictly via ``ivn.frames``."""
+    try:
+        affine_lps = np.eye(4, dtype=np.float64)
+        affine_lps[:3, :3] = ras_to_lps_points(affine_ras[:3, :3].T).T
+        affine_lps[:3, 3] = ras_to_lps_points(affine_ras[:3, 3])[0]
+        return affine_lps
+    except FrameError as exc:
+        raise SegmentationError(f"RAS->LPS affine conversion failed: {exc}") from exc
+
+
+def _rotation_to_nifti_quaternion(rot: np.ndarray) -> tuple[float, float, float]:
+    """Convert a proper 3x3 rotation matrix (det=+1) to NIfTI (qb, qc, qd) with qa >= 0."""
+    r00, r01, r02 = float(rot[0, 0]), float(rot[0, 1]), float(rot[0, 2])
+    r10, r11, r12 = float(rot[1, 0]), float(rot[1, 1]), float(rot[1, 2])
+    r20, r21, r22 = float(rot[2, 0]), float(rot[2, 1]), float(rot[2, 2])
+
+    trace = r00 + r11 + r22
+    if trace > 0.0:
+        s = 2.0 * math.sqrt(trace + 1.0)
+        qa = 0.25 * s
+        qb = (r21 - r12) / s
+        qc = (r02 - r20) / s
+        qd = (r10 - r01) / s
+    elif r00 > r11 and r00 > r22:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + r00 - r11 - r22))
+        qa = (r21 - r12) / s
+        qb = 0.25 * s
+        qc = (r01 + r10) / s
+        qd = (r02 + r20) / s
+    elif r11 > r22:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + r11 - r00 - r22))
+        qa = (r02 - r20) / s
+        qb = (r01 + r10) / s
+        qc = 0.25 * s
+        qd = (r12 + r21) / s
+    else:
+        s = 2.0 * math.sqrt(max(1e-12, 1.0 + r22 - r00 - r11))
+        qa = (r10 - r01) / s
+        qb = (r02 + r20) / s
+        qc = (r12 + r21) / s
+        qd = 0.25 * s
+
+    if qa < 0.0:
+        qb, qc, qd = -qb, -qc, -qd
+    return (qb, qc, qd)
+
+
+def _nifti_quaternion_to_affine(
+    qb: float,
+    qc: float,
+    qd: float,
+    qoff: tuple[float, float, float],
+    pixdim: tuple[float, float, float, float],
+) -> np.ndarray:
+    """Reconstruct 4x4 voxel->RAS affine from NIfTI-1 qform fields."""
+    qfac = -1.0 if pixdim[0] < 0.0 else 1.0
+    qa_sq = max(0.0, 1.0 - (qb * qb + qc * qc + qd * qd))
+    qa = math.sqrt(qa_sq)
+    rot = np.array(
+        [
+            [qa * qa + qb * qb - qc * qc - qd * qd, 2.0 * (qb * qc - qa * qd), 2.0 * (qb * qd + qa * qc)],
+            [2.0 * (qb * qc + qa * qd), qa * qa + qc * qc - qb * qb - qd * qd, 2.0 * (qc * qd - qa * qb)],
+            [2.0 * (qb * qd - qa * qc), 2.0 * (qc * qd + qa * qb), qa * qa + qd * qd - qb * qb - qc * qc],
+        ],
+        dtype=np.float64,
+    )
+    scales = np.array([pixdim[1], pixdim[2], qfac * pixdim[3]], dtype=np.float64)
+    affine = np.eye(4, dtype=np.float64)
+    affine[:3, :3] = rot * scales[np.newaxis, :]
+    affine[:3, 3] = np.array(qoff, dtype=np.float64)
+    return affine
+
+
+def _write_nifti1_gz(vol: Volume, out_path: Path) -> None:
+    """Write ``vol`` to a standards-compliant NIfTI-1 ``.nii.gz`` file (RAS header)."""
+    affine_lps = _validate_volume(vol)
+    affine_ras = _ijk_lps_to_ras(affine_lps)
+    nk, nj, ni = vol.data.shape
+    norms = np.linalg.norm(affine_ras[:3, :3], axis=0)
+    rot = affine_ras[:3, :3] / norms
+    qb, qc, qd = _rotation_to_nifti_quaternion(rot)
+
+    hdr = bytearray(352)
+    struct.pack_into("<i", hdr, 0, 348)
+    struct.pack_into("<8h", hdr, 40, 3, int(ni), int(nj), int(nk), 1, 1, 1, 1)
+    struct.pack_into("<h", hdr, 70, 16)  # DT_FLOAT32
+    struct.pack_into("<h", hdr, 72, 32)  # bitpix
+    struct.pack_into(
+        "<8f",
+        hdr,
+        76,
+        1.0,
+        float(norms[0]),
+        float(norms[1]),
+        float(norms[2]),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    )
+    struct.pack_into("<f", hdr, 108, 352.0)  # vox_offset
+    struct.pack_into("<f", hdr, 112, 1.0)    # scl_slope
+    struct.pack_into("<f", hdr, 116, 0.0)    # scl_inter
+    hdr[123] = 2  # NIFTI_UNITS_MM
+    struct.pack_into("<hh", hdr, 252, 1, 1)  # qform_code=1, sform_code=1
+    struct.pack_into(
+        "<6f",
+        hdr,
+        256,
+        float(qb),
+        float(qc),
+        float(qd),
+        float(affine_ras[0, 3]),
+        float(affine_ras[1, 3]),
+        float(affine_ras[2, 3]),
+    )
+    struct.pack_into("<4f", hdr, 280, *(float(v) for v in affine_ras[0]))
+    struct.pack_into("<4f", hdr, 296, *(float(v) for v in affine_ras[1]))
+    struct.pack_into("<4f", hdr, 312, *(float(v) for v in affine_ras[2]))
+    hdr[344:348] = b"n+1\x00"
+
+    with gzip.open(out_path, "wb") as gz:
+        gz.write(hdr)
+        for k in range(nk):
+            # Volume.data is [k, j, i] C-order -> i fastest, identical to NIfTI Fortran (i, j, k).
+            gz.write(np.ascontiguousarray(vol.data[k], dtype=np.dtype("<f4")).tobytes(order="C"))
+
+
+def _read_nifti1_labelmap(nifti_path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read an integer NIfTI-1 ``.nii`` / ``.nii.gz`` segmentation and return ``(raw_kji, affine_lps)``."""
+    try:
+        if nifti_path.suffix == ".gz":
+            with gzip.open(nifti_path, "rb") as gz:
+                blob = gz.read()
+        else:
+            blob = nifti_path.read_bytes()
+    except (OSError, EOFError, _zlib_or_gzip_error()) as exc:
+        raise SegmentationError(f"Failed to read NIfTI output '{nifti_path.name}': {exc}") from exc
+
+    if len(blob) < 348:
+        raise SegmentationError(f"Truncated NIfTI header in '{nifti_path.name}' ({len(blob)} bytes)")
+
+    sizeof_hdr_le = struct.unpack_from("<i", blob, 0)[0]
+    sizeof_hdr_be = struct.unpack_from(">i", blob, 0)[0]
+    if sizeof_hdr_le == 348:
+        endian = "<"
+    elif sizeof_hdr_be == 348:
+        endian = ">"
+    else:
+        raise SegmentationError(f"Invalid NIfTI sizeof_hdr in '{nifti_path.name}'")
+
+    magic = blob[344:348]
+    if magic != b"n+1\x00":
+        raise SegmentationError(
+            f"Unsupported NIfTI magic {magic!r} in '{nifti_path.name}' (expected single-file NIfTI-1)"
+        )
+
+    dims = struct.unpack_from(endian + "8h", blob, 40)
+    ndim = dims[0]
+    if ndim != 3:
+        raise SegmentationError(f"Expected 3D NIfTI segmentation, got ndim={ndim}")
+    ni, nj, nk = int(dims[1]), int(dims[2]), int(dims[3])
+    if ni <= 0 or nj <= 0 or nk <= 0:
+        raise SegmentationError(f"Invalid NIfTI dimensions {(ni, nj, nk)}")
+
+    datatype = struct.unpack_from(endian + "h", blob, 70)[0]
+    if datatype not in _NIFTI_INT_DTYPES:
+        raise SegmentationError(
+            f"Segmentation NIfTI must have integer datatype, got NIfTI datatype code {datatype}"
+        )
+    dt_code, itemsize = _NIFTI_INT_DTYPES[datatype]
+
+    pixdim = struct.unpack_from(endian + "8f", blob, 76)
+    vox_offset = int(struct.unpack_from(endian + "f", blob, 108)[0])
+    scl_slope = float(struct.unpack_from(endian + "f", blob, 112)[0])
+    scl_inter = float(struct.unpack_from(endian + "f", blob, 116)[0])
+    if not (
+        (math.isnan(scl_slope) or scl_slope in (0.0, 1.0))
+        and (math.isnan(scl_inter) or scl_inter == 0.0)
+    ):
+        raise SegmentationError(
+            f"Segmentation NIfTI has non-identity intensity scaling "
+            f"(scl_slope={scl_slope}, scl_inter={scl_inter})"
+        )
+
+    qform_code, sform_code = struct.unpack_from(endian + "2h", blob, 252)
+    if sform_code > 0:
+        row0 = struct.unpack_from(endian + "4f", blob, 280)
+        row1 = struct.unpack_from(endian + "4f", blob, 296)
+        row2 = struct.unpack_from(endian + "4f", blob, 312)
+        affine_ras = np.array([row0, row1, row2, (0.0, 0.0, 0.0, 1.0)], dtype=np.float64)
+    elif qform_code > 0:
+        qb, qc, qd, qx, qy, qz = struct.unpack_from(endian + "6f", blob, 256)
+        affine_ras = _nifti_quaternion_to_affine(
+            qb, qc, qd, (qx, qy, qz), (pixdim[0], pixdim[1], pixdim[2], pixdim[3])
+        )
+    else:
+        raise SegmentationError(
+            f"NIfTI output '{nifti_path.name}' defines neither sform nor qform affine"
+        )
+
+    affine_lps = _ijk_ras_to_lps(affine_ras)
+    if vox_offset < 348 or vox_offset > len(blob):
+        raise SegmentationError(f"Invalid NIfTI vox_offset={vox_offset}")
+
+    expected_bytes = ni * nj * nk * itemsize
+    payload = blob[vox_offset : vox_offset + expected_bytes]
+    if len(payload) != expected_bytes:
+        raise SegmentationError(
+            f"Truncated NIfTI voxel data: expected {expected_bytes} bytes, got {len(payload)}"
+        )
+
+    arr = np.frombuffer(payload, dtype=np.dtype(endian + dt_code)).reshape((nk, nj, ni)).copy()
+    return arr, affine_lps
+
+
+def _zlib_or_gzip_error() -> tuple[type[BaseException], ...]:
+    import zlib
+
+    return (gzip.BadGzipFile, zlib.error)
+
+
+def _validate_raw_labels(raw: object, vol: Volume) -> tuple[np.ndarray, list[int]]:
+    """Validate raw multi-label segmentation array against input volume geometry and schema."""
+    if not isinstance(raw, np.ndarray):
+        raise SegmentationError(
+            f"Segmentation output must be numpy.ndarray, got {type(raw).__name__}"
+        )
+    if raw.dtype == np.dtype(bool) or not np.issubdtype(raw.dtype, np.integer):
+        raise SegmentationError(
+            f"Segmentation output must have integer dtype (not bool/float), got {raw.dtype}"
+        )
+    if raw.ndim != 3 or raw.shape != vol.data.shape:
+        raise SegmentationError(
+            f"Segmentation output shape {raw.shape} does not match input volume shape {vol.data.shape}"
+        )
+
+    unique_vals = [int(v) for v in np.unique(raw)]
+    allowed = {0} | set(DENTAL_SEGMENTATOR_LABELS.keys())
+    invalid = [v for v in unique_vals if v not in allowed]
+    if invalid:
+        raise SegmentationError(
+            f"Segmentation output contains unexpected label IDs {invalid}; "
+            f"allowed IDs are {sorted(allowed)}"
+        )
+
+    present_ids = [v for v in unique_vals if v != 0]
+    if not present_ids:
+        raise SegmentationError(
+            "Segmentation output is empty (no foreground anatomical labels detected)."
+        )
+    return raw, present_ids
+
+
+def _build_label_maps(raw: np.ndarray, present_ids: Sequence[int], vol: Volume) -> tuple[dict[str, LabelMap], dict[int, str]]:
+    labels: dict[str, LabelMap] = {}
+    label_ids: dict[int, str] = {}
+    for lid in present_ids:
+        name = DENTAL_SEGMENTATOR_LABELS[lid]
+        mask = np.asarray(raw == lid, dtype=bool)
+        try:
+            labels[name] = LabelMap.from_volume(mask, vol)
+        except GeometryError as exc:
+            raise SegmentationError(f"Failed to wrap label {name!r} as LabelMap: {exc}") from exc
+        label_ids[lid] = name
+    return labels, label_ids
+
+
+def _render_slicer_headless_script() -> str:
+    """Return headless 3D Slicer Python script invoking ``SlicerNNUNetLib`` without GUI."""
+    return (
+        "from __future__ import annotations\n"
+        "import argparse\n"
+        "from pathlib import Path\n"
+        "import sys\n"
+        "import slicer\n"
+        "from SlicerNNUNetLib import Parameter, SegmentationLogic\n\n"
+        "def main() -> int:\n"
+        "    parser = argparse.ArgumentParser()\n"
+        "    parser.add_argument('--input', required=True)\n"
+        "    parser.add_argument('--output', required=True)\n"
+        "    parser.add_argument('-device', '--device', required=True)\n"
+        "    parser.add_argument('--model-dir', default='')\n"
+        "    parser.add_argument('--model-version', default='')\n"
+        "    args, _ = parser.parse_known_args()\n"
+        "    vol_node = slicer.util.loadVolume(args.input)\n"
+        "    if vol_node is None:\n"
+        "        return 2\n"
+        "    logic = SegmentationLogic()\n"
+        "    errors = []\n"
+        "    logic.errorOccurred.connect(errors.append)\n"
+        "    param = Parameter(\n"
+        "        folds='0',\n"
+        "        modelPath=Path(args.model_dir) if args.model_dir else Path(),\n"
+        "        device=args.device,\n"
+        "    )\n"
+        "    logic.setParameter(param)\n"
+        "    logic.startSegmentation(vol_node)\n"
+        "    logic.waitForSegmentationFinished()\n"
+        "    slicer.app.processEvents()\n"
+        "    if errors:\n"
+        "        sys.stderr.write('; '.join(str(e) for e in errors) + '\\n')\n"
+        "        return 1\n"
+        "    seg_node = logic.loadSegmentation()\n"
+        "    label_node = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLLabelMapVolumeNode')\n"
+        "    seg_ids = seg_node.GetSegmentation().GetSegmentIDs()\n"
+        "    slicer.modules.segmentations.logic().ExportSegmentsToLabelmapNode(\n"
+        "        seg_node, seg_ids, label_node, vol_node,\n"
+        "        slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY,\n"
+        "    )\n"
+        "    out_path = Path(args.output) / 'volume.nii.gz'\n"
+        "    ok = slicer.util.saveNode(label_node, str(out_path))\n"
+        "    return 0 if ok else 3\n\n"
+        "sys.exit(main())\n"
+    )
+
+
+def _locate_nifti_output(out_dir: Path) -> Path:
+    preferred = [out_dir / "volume.nii.gz", out_dir / "volume.nii"]
+    for cand in preferred:
+        if cand.is_file():
+            return cand
+    matches = sorted(
+        p for p in out_dir.iterdir()
+        if p.is_file() and (p.name.endswith(".nii.gz") or p.name.endswith(".nii"))
+    )
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise SegmentationError("Segmentation subprocess finished without producing a NIfTI output file.")
+    raise SegmentationError(
+        f"Ambiguous segmentation output: expected 1 NIfTI file, found {len(matches)}"
+    )
+
+
+def _run_subprocess_backend(
+    vol: Volume,
+    resolved_device: str,
+    config: SegRunnerConfig,
+) -> tuple[np.ndarray, list[str]]:
+    """Run ``nnunet_cli`` or ``slicer_headless`` via ``subprocess.run(..., shell=False)``."""
+    with tempfile.TemporaryDirectory(prefix="ivn_seg_") as tmp_root:
+        tmp_path = Path(tmp_root)
+        in_dir = tmp_path / "input"
+        out_dir = tmp_path / "output"
+        in_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        in_file = in_dir / "volume_0000.nii.gz"
+        _write_nifti1_gz(vol, in_file)
+
+        script_path: Path | None = None
+        if config.backend == "slicer_headless":
+            if config.slicer_script_path is not None:
+                script_path = Path(config.slicer_script_path)
+            else:
+                script_path = tmp_path / "_run_dentalsegmentator.py"
+                script_path.write_text(_render_slicer_headless_script(), encoding="utf-8")
+            cmd = build_command(
+                config,
+                in_file,
+                out_dir,
+                resolved_device,
+                script_path=script_path,
+            )
+        else:
+            cmd = build_command(config, in_dir, out_dir, resolved_device)
+
+        env = build_subprocess_env(config, resolved_device)
+        sanitized_cmd = _sanitize_command_for_metadata(cmd)
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                shell=False,
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=config.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise SegmentationError(
+                f"Segmentation subprocess ({sanitized_cmd[0]}) timed out after "
+                f"{config.timeout_seconds:.1f}s."
+            ) from exc
+        except OSError as exc:
+            raise SegmentationError(
+                f"Failed to launch segmentation executable '{sanitized_cmd[0]}': {exc}"
+            ) from exc
+
+        if proc.returncode != 0:
+            detail = _truncate_text(proc.stderr or proc.stdout)
+            raise SegmentationError(
+                f"Segmentation subprocess ({sanitized_cmd[0]}) failed with exit code "
+                f"{proc.returncode}: {detail}"
+            )
+
+        out_nifti = _locate_nifti_output(out_dir)
+        raw, out_affine_lps = _read_nifti1_labelmap(out_nifti)
+        try:
+            # NIfTI-1 stores sform/qform in float32; 1e-4 mm tolerance absorbs float32
+            # header rounding while strictly blocking sub-voxel / rotation / flip drift.
+            assert_affine_matches(
+                out_affine_lps,
+                vol.affine,
+                name="subprocess_segmentation",
+                atol=1e-4,
+            )
+        except GeometryError as exc:
+            raise SegmentationError(
+                f"Subprocess segmentation affine does not match input Volume: {exc}"
+            ) from exc
+
+        return raw, sanitized_cmd
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_array_le(arr: np.ndarray) -> str:
+    le_dtype = arr.dtype.newbyteorder("<")
+    hasher = hashlib.sha256()
+    for k in range(arr.shape[0]):
+        hasher.update(np.ascontiguousarray(arr[k], dtype=le_dtype).tobytes(order="C"))
+    return hasher.hexdigest()
+
+
+def _load_from_cache(
+    vol: Volume,
+    config: SegRunnerConfig,
+    input_sha256: str,
+    resolved_device: str,
+    start_time: float,
+) -> SegmentationResult | None:
+    npz_path = config.cache_dir / f"{input_sha256}.npz"
+    meta_path = config.cache_dir / f"{input_sha256}.meta.json"
+    npz_exists = npz_path.exists()
+    meta_exists = meta_path.exists()
+
+    if not npz_exists and not meta_exists:
+        return None
+    if not npz_exists or not meta_exists:
+        raise SegmentationError(
+            f"Incomplete segmentation cache for hash {input_sha256[:12]}: "
+            f"npz_exists={npz_exists}, meta_exists={meta_exists} (fail closed)."
+        )
+    if not npz_path.is_file() or not meta_path.is_file():
+        raise SegmentationError(
+            f"Corrupt segmentation cache entry for hash {input_sha256[:12]}: expected regular files."
+        )
+
+    try:
+        meta_text = meta_path.read_text(encoding="utf-8")
+        meta = json.loads(meta_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SegmentationError(f"Corrupt segmentation cache metadata: {exc}") from exc
+
+    if not isinstance(meta, dict):
+        raise SegmentationError("Corrupt segmentation cache metadata: JSON root must be an object.")
+    if meta.get("schema_version") != CACHE_SCHEMA_VERSION:
+        raise SegmentationError(
+            f"Unsupported cache schema_version: {meta.get('schema_version')!r}"
+        )
+    if meta.get("input_sha256") != input_sha256:
+        raise SegmentationError("Cache metadata input_sha256 mismatch.")
+    if meta.get("model_version") != config.model_version:
+        raise SegmentationError(
+            f"Cache metadata model_version mismatch: "
+            f"cached={meta.get('model_version')!r}, requested={config.model_version!r}"
+        )
+    if meta.get("review_status") != REVIEW_STATUS_DRAFT_AI:
+        raise SegmentationError(
+            f"Cache metadata review_status must be 'draft_ai', got {meta.get('review_status')!r}"
+        )
+    if meta.get("shape_kji") != list(vol.data.shape):
+        raise SegmentationError(
+            f"Cache metadata shape_kji {meta.get('shape_kji')!r} does not match "
+            f"volume shape {list(vol.data.shape)}"
+        )
+
+    expected_npz_sha = meta.get("npz_sha256")
+    expected_raw_sha = meta.get("raw_labels_sha256")
+    if not isinstance(expected_npz_sha, str) or not isinstance(expected_raw_sha, str):
+        raise SegmentationError("Cache metadata missing required SHA-256 integrity fields.")
+
+    try:
+        actual_npz_sha = _sha256_bytes(npz_path.read_bytes())
+    except OSError as exc:
+        raise SegmentationError(f"Failed to read cached npz file: {exc}") from exc
+    if actual_npz_sha != expected_npz_sha:
+        raise SegmentationError(
+            "Corrupt segmentation cache: .npz SHA-256 checksum mismatch."
+        )
+
+    try:
+        with np.load(npz_path, allow_pickle=False) as archive:
+            if "raw_labels" not in archive.files or "affine" not in archive.files:
+                raise SegmentationError(
+                    "Corrupt segmentation cache: .npz missing 'raw_labels' or 'affine'."
+                )
+            cached_raw = np.array(archive["raw_labels"], copy=True)
+            cached_affine = np.array(archive["affine"], copy=True)
+    except SegmentationError:
+        raise
+    except (OSError, ValueError, zipfile.BadZipFile, EOFError) as exc:
+        raise SegmentationError(f"Corrupt segmentation cache .npz archive: {exc}") from exc
+
+    if cached_raw.ndim != 3:
+        raise SegmentationError(
+            f"Corrupt cached raw_labels: expected 3D array, got shape {cached_raw.shape}"
+        )
+    if _sha256_array_le(cached_raw) != expected_raw_sha:
+        raise SegmentationError(
+            "Corrupt segmentation cache: decoded raw_labels SHA-256 mismatch."
+        )
+
+    try:
+        assert_affine_matches(cached_affine, vol.affine, name="cached_segmentation")
+    except GeometryError as exc:
+        raise SegmentationError(f"Cached segmentation affine mismatch: {exc}") from exc
+
+    validated_raw, present_ids = _validate_raw_labels(cached_raw, vol)
+    labels, label_ids = _build_label_maps(validated_raw, present_ids, vol)
+
+    cached_label_ids = meta.get("label_ids")
+    expected_label_ids_json = {str(lid): name for lid, name in label_ids.items()}
+    if cached_label_ids != expected_label_ids_json:
+        raise SegmentationError(
+            "Corrupt segmentation cache: metadata label_ids does not match cached mask labels."
+        )
+
+    result_metadata = dict(meta)
+    result_metadata["review_status"] = REVIEW_STATUS_DRAFT_AI
+    result_metadata["loaded_from_cache"] = True
+    result_metadata["cache_hit_device"] = resolved_device
+
+    device_used = meta.get("device_used")
+    if not isinstance(device_used, str) or device_used not in RESOLVED_DEVICES:
+        raise SegmentationError(f"Corrupt cache metadata device_used: {device_used!r}")
+
+    elapsed = max(0.0, time.perf_counter() - start_time)
+    return SegmentationResult(
+        labels=labels,
+        label_ids=label_ids,
+        model_version=config.model_version,
+        device_used=device_used,
+        input_sha256=input_sha256,
+        from_cache=True,
+        runtime_seconds=elapsed,
+        metadata=result_metadata,
+    )
+
+
+def _write_cache_atomic(
+    cache_dir: Path,
+    input_sha256: str,
+    raw_labels: np.ndarray,
+    affine: np.ndarray,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Atomically persist ``<sha256>.npz`` and ``<sha256>.meta.json`` via tmp + ``os.replace``."""
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise SegmentationError(f"Failed to create cache directory: {exc}") from exc
+
+    npz_path = cache_dir / f"{input_sha256}.npz"
+    meta_path = cache_dir / f"{input_sha256}.meta.json"
+    nonce = uuid.uuid4().hex
+    tmp_npz = cache_dir / f".{input_sha256[:16]}.{nonce}.npz.tmp"
+    tmp_meta = cache_dir / f".{input_sha256[:16]}.{nonce}.meta.json.tmp"
+
+    raw_u8 = np.ascontiguousarray(raw_labels, dtype=np.uint8)
+    affine_f64 = np.array(affine, dtype=np.dtype("<f8"), copy=True, order="C")
+
+    try:
+        with tmp_npz.open("wb") as fh:
+            np.savez_compressed(fh, raw_labels=raw_u8, affine=affine_f64)
+        npz_sha256 = _sha256_bytes(tmp_npz.read_bytes())
+
+        full_meta = dict(metadata)
+        full_meta["npz_sha256"] = npz_sha256
+        full_meta["raw_labels_sha256"] = _sha256_array_le(raw_u8)
+        full_meta["review_status"] = REVIEW_STATUS_DRAFT_AI
+
+        meta_json = json.dumps(full_meta, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+        with tmp_meta.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(meta_json)
+
+        os.replace(tmp_npz, npz_path)
+        os.replace(tmp_meta, meta_path)
+    except OSError as exc:
+        for leftover in (tmp_npz, tmp_meta):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
+        raise SegmentationError(f"Failed to write segmentation cache atomically: {exc}") from exc
+    return full_meta
+
+
+def run_segmentation(
+    vol: Volume,
+    config: SegRunnerConfig,
+    *,
+    runner_fn: Callable[[Volume, str, SegRunnerConfig], Any] | None = None,
+    cuda_available: bool | Callable[[], bool] | None = None,
+    mps_available: bool | Callable[[], bool] | None = None,
+) -> SegmentationResult:
+    """Run DentalSegmentator segmentation on ``vol`` with deterministic disk cache.
+
+    Args:
+        vol: Input CBCT ``Volume`` in ``CBCT_LPS`` (mm).
+        config: Validated ``SegRunnerConfig``.
+        runner_fn: Optional injectable callable ``(vol, resolved_device, config) -> np.ndarray``
+            (or ``(raw_array, output_affine)``) for unit testing without Slicer/GPU.
+        cuda_available: Optional override for CUDA availability detection.
+        mps_available: Optional override for MPS availability detection.
+
+    Returns:
+        ``SegmentationResult`` with every present anatomical label wrapped in
+        ``ivn.geom.grid.LabelMap`` matching ``vol.affine`` and ``review_status="draft_ai"``.
+
+    Raises:
+        SegmentationError: Fail closed on any invalid input, unavailable requested device,
+            corrupt/mismatched cache, runner failure, subprocess failure/timeout, or invalid
+            output geometry/labels.
+    """
+    start_time = time.perf_counter()
+
+    if not isinstance(config, SegRunnerConfig):
+        raise SegmentationError(f"Expected SegRunnerConfig, got {type(config).__name__}")
+    validated_affine = _validate_volume(vol)
+
+    resolved_device = resolve_device(
+        config.device,
+        cuda_available=cuda_available,
+        mps_available=mps_available,
+        allow_mps_auto=config.allow_mps_in_auto,
+    )
+
+    # Semantic cache key excludes device/OS/hostname so CPU & CUDA caches are deterministic.
+    input_sha256 = compute_volume_hash(vol, model_version=config.model_version)
+
+    cached = _load_from_cache(vol, config, input_sha256, resolved_device, start_time)
+    if cached is not None:
+        return cached
+
+    if runner_fn is not None:
+        if not callable(runner_fn):
+            raise SegmentationError(f"runner_fn must be callable, got {type(runner_fn).__name__}")
+        try:
+            runner_out = runner_fn(vol, resolved_device, config)
+        except SegmentationError:
+            raise
+        except Exception as exc:
+            raise SegmentationError(f"Injected segmentation runner failed: {exc}") from exc
+
+        if isinstance(runner_out, tuple) and len(runner_out) == 2:
+            raw_obj, out_affine = runner_out
+            try:
+                assert_affine_matches(out_affine, validated_affine, name="runner_output")
+            except GeometryError as exc:
+                raise SegmentationError(
+                    f"Runner output affine does not match input Volume: {exc}"
+                ) from exc
+        else:
+            raw_obj = runner_out
+        sanitized_cmd: list[str] = ["<injected_runner_fn>"]
+    else:
+        raw_obj, sanitized_cmd = _run_subprocess_backend(vol, resolved_device, config)
+
+    validated_raw, present_ids = _validate_raw_labels(raw_obj, vol)
+    labels, label_ids = _build_label_maps(validated_raw, present_ids, vol)
+
+    metadata: dict[str, Any] = {
+        "schema_version": CACHE_SCHEMA_VERSION,
+        "review_status": REVIEW_STATUS_DRAFT_AI,
+        "backend": config.backend,
+        "model_version": config.model_version,
+        "device_requested": config.device,
+        "device_used": resolved_device,
+        "input_sha256": input_sha256,
+        "shape_kji": [int(d) for d in vol.data.shape],
+        "label_ids": {str(lid): name for lid, name in label_ids.items()},
+        "present_label_ids": list(present_ids),
+        "missing_labels": [
+            name for lid, name in sorted(DENTAL_SEGMENTATOR_LABELS.items())
+            if lid not in present_ids
+        ],
+        "voxel_counts": {name: int(np.count_nonzero(lm.data)) for name, lm in labels.items()},
+        "command": sanitized_cmd,
+        "warnings": [SINUS_NOT_SEGMENTED_WARNING],
+        "sinus_segmented": False,
+        "island_filtered_labels": [],
+        "island_filter_excluded_labels": sorted(ISLAND_FILTER_EXCLUDED_LABELS),
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+    persisted_meta = _write_cache_atomic(
+        config.cache_dir,
+        input_sha256,
+        validated_raw,
+        validated_affine,
+        metadata,
+    )
+
+    elapsed = max(0.0, time.perf_counter() - start_time)
+    result_metadata = dict(persisted_meta)
+    result_metadata["loaded_from_cache"] = False
+    return SegmentationResult(
+        labels=labels,
+        label_ids=label_ids,
+        model_version=config.model_version,
+        device_used=resolved_device,
+        input_sha256=input_sha256,
+        from_cache=False,
+        runtime_seconds=elapsed,
+        metadata=result_metadata,
+    )

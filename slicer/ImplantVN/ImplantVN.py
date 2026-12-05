@@ -1,0 +1,233 @@
+"""3D Slicer >= 5.8 ScriptedLoadableModule entry point for ImplantVN (WP-03).
+
+Imports cleanly both INSIDE 3D Slicer (where ``slicer``, ``qt``, ``vtk``,
+``ctk`` exist) and OUTSIDE Slicer (under pure Python / ``pytest``) via guarded
+imports. Zero geometry, decision, or cost calculations reside in this file.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+
+def _ensure_paths() -> Path:
+    """Resolve repo root and extension directory via ``pathlib.Path``."""
+    ext_dir = Path(__file__).resolve().parent
+    if str(ext_dir) not in sys.path:
+        sys.path.insert(0, str(ext_dir))
+
+    env_root = os.environ.get("IMPLANTVN_ROOT", "").strip()
+    if env_root:
+        candidate = Path(env_root).expanduser().resolve()
+        if (candidate / "ivn" / "__init__.py").is_file():
+            if str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+            return candidate
+
+    for parent in ext_dir.parents:
+        if (parent / "ivn" / "__init__.py").is_file():
+            if str(parent) not in sys.path:
+                sys.path.insert(0, str(parent))
+            return parent
+    return ext_dir.parents[1] if len(ext_dir.parents) > 1 else ext_dir
+
+
+_REPO_ROOT = _ensure_paths()
+
+try:
+    import ctk  # type: ignore  # noqa: F401
+    import qt  # type: ignore  # noqa: F401
+    import slicer  # type: ignore
+    import vtk  # type: ignore  # noqa: F401
+    from slicer.i18n import tr as _, translate  # type: ignore
+    from slicer.ScriptedLoadableModule import (  # type: ignore
+        ScriptedLoadableModule,
+        ScriptedLoadableModuleLogic,
+        ScriptedLoadableModuleTest,
+        ScriptedLoadableModuleWidget,
+    )
+    from slicer.util import VTKObservationMixin  # type: ignore
+
+    _HAS_SLICER = True
+except ImportError:
+    slicer = None  # type: ignore
+    qt = None  # type: ignore
+    vtk = None  # type: ignore
+    ctk = None  # type: ignore
+    _HAS_SLICER = False
+
+    def _(text: str) -> str:
+        return text
+
+    def translate(_context: str, text: str) -> str:
+        return text
+
+    class ScriptedLoadableModule:  # type: ignore[no-redef]
+        def __init__(self, parent: Any = None) -> None:
+            self.parent = parent
+
+    class ScriptedLoadableModuleWidget:  # type: ignore[no-redef]
+        def __init__(self, parent: Any = None) -> None:
+            self.parent = parent
+            self.layout: Any = None
+
+        def setup(self) -> None:
+            pass
+
+    class ScriptedLoadableModuleLogic:  # type: ignore[no-redef]
+        def __init__(self, parent: Any = None) -> None:
+            self._param_node: Any = None
+
+        def getParameterNode(self) -> Any:
+            return self._param_node
+
+    class ScriptedLoadableModuleTest:  # type: ignore[no-redef]
+        def setUp(self) -> None:
+            pass
+
+        def delayDisplay(self, message: str, msec: int = 100) -> None:  # noqa: ARG002
+            pass
+
+    class VTKObservationMixin:  # type: ignore[no-redef]
+        def __init__(self) -> None:
+            pass
+
+        def addObserver(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def removeObservers(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+
+from logic.env_check import EnvCheckResult, run_env_check
+from logic.mrml_bridge import sync_layer_display_nodes
+from logic.reslice import ReslicePlanes, apply_reslice_to_slicer_nodes
+from logic.shell_logic import ShellSession
+from ui.main_shell import ImplantVNShellView
+
+
+class ImplantVN(ScriptedLoadableModule):
+    """Module registration metadata for 3D Slicer >= 5.8."""
+
+    def __init__(self, parent: Any) -> None:
+        ScriptedLoadableModule.__init__(self, parent)
+        if self.parent is not None:
+            self.parent.title = _("ImplantVN")
+            self.parent.categories = [translate("qSlicerAbstractCoreModule", "Dental")]
+            self.parent.dependencies = []
+            self.parent.contributors = ["ImplantVN Team"]
+            self.parent.helpText = _(
+                "AI Implant Treatment Decision Support System — vỏ tích hợp 9 bước "
+                "cho kế hoạch implant một răng (nguyên mẫu nghiên cứu nội bộ)."
+            )
+            self.parent.acknowledgementText = _(
+                "Internal research prototype — NOT for clinical treatment decisions."
+            )
+
+
+class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
+    """Qt presentation layer for ImplantVN; delegates everything to ``ImplantVNLogic``."""
+
+    def __init__(self, parent: Any = None) -> None:
+        ScriptedLoadableModuleWidget.__init__(self, parent)
+        VTKObservationMixin.__init__(self)
+        self.logic: Optional[ImplantVNLogic] = None
+        self.shell_view: Optional[ImplantVNShellView] = None
+        self._parameter_node: Any = None
+
+    def setup(self) -> None:
+        ScriptedLoadableModuleWidget.setup(self)
+        self.logic = ImplantVNLogic()
+        self.shell_view = ImplantVNShellView(self.logic.session, parent=self.parent)
+        if self.layout is not None and self.shell_view.root_widget is not None:
+            self.layout.addWidget(self.shell_view.root_widget)
+
+        if _HAS_SLICER and slicer is not None:
+            self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartCloseEvent, self.onSceneStartClose)
+            self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
+            self.initializeParameterNode()
+
+    def cleanup(self) -> None:
+        self.removeObservers()
+
+    def enter(self) -> None:
+        if _HAS_SLICER:
+            self.initializeParameterNode()
+
+    def exit(self) -> None:
+        self._parameter_node = None
+
+    def onSceneStartClose(self, _caller: Any = None, _event: Any = None) -> None:
+        self._parameter_node = None
+
+    def onSceneEndClose(self, _caller: Any = None, _event: Any = None) -> None:
+        if self.parent is not None and getattr(self.parent, "isEntered", False):
+            self.initializeParameterNode()
+
+    def initializeParameterNode(self) -> None:
+        if self.logic is not None:
+            self._parameter_node = self.logic.getParameterNode()
+
+
+class ImplantVNLogic(ScriptedLoadableModuleLogic):
+    """Slicer Logic orchestrating ``ShellSession`` and MRML synchronization."""
+
+    def __init__(self, parent: Any = None, *, pathway: str = "mandible") -> None:
+        ScriptedLoadableModuleLogic.__init__(self, parent)
+        self.session = ShellSession(pathway=pathway)
+
+    def checkEnvironment(self) -> EnvCheckResult:
+        return self.session.check_environment(check_slicer=_HAS_SLICER)
+
+    def alignImplantViews(
+        self,
+        platform_lps: Any,
+        axis_lps: Any,
+        bl_dir_lps: Any = None,
+        *,
+        depth_mm: float = 0.0,
+        slice_nodes: Optional[Dict[str, Any]] = None,
+    ) -> ReslicePlanes:
+        planes = self.session.align_reslice_to_implant(
+            platform_lps=platform_lps,
+            axis_lps=axis_lps,
+            bl_dir_lps=bl_dir_lps,
+            depth_mm=depth_mm,
+        )
+        if _HAS_SLICER and slice_nodes:
+            apply_reslice_to_slicer_nodes(planes, slice_nodes)
+        return planes
+
+    def syncLayerNodes(self, node_map: Dict[str, Any]) -> None:
+        effective = self.session.effective_layers()
+        sync_layer_display_nodes(effective, node_map)
+
+
+class ImplantVNTest(ScriptedLoadableModuleTest):
+    """Self-test runnable inside Slicer's Reload & Test harness."""
+
+    def setUp(self) -> None:
+        if _HAS_SLICER and slicer is not None:
+            slicer.mrmlScene.Clear(0)
+
+    def runTest(self) -> None:
+        self.setUp()
+        self.test_ImplantVN_shell_smoke()
+
+    def test_ImplantVN_shell_smoke(self) -> None:
+        self.delayDisplay("Kiểm tra shell ImplantVN...")
+        logic = ImplantVNLogic(pathway="mandible")
+        env = logic.checkEnvironment()
+        if not env.ok:
+            raise AssertionError(f"Env check failed: {env.errors}")
+        planes = logic.alignImplantViews(
+            platform_lps=(10.0, 20.0, 30.0),
+            axis_lps=(0.0, 0.0, -1.0),
+            bl_dir_lps=(0.0, 1.0, 0.0),
+            depth_mm=5.0,
+        )
+        if planes.Slice_BL.shape != (4, 4):
+            raise AssertionError("Slice_BL phải là ma trận 4x4")
+        self.delayDisplay("ImplantVN shell smoke test đạt!")

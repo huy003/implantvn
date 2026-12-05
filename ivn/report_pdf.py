@@ -1,0 +1,930 @@
+"""F14 — Sinh báo cáo PDF tiếng Việt từ case JSON đã validate (A9-06).
+
+Đặc tả an toàn & tương thích chéo nền tảng (Windows x64 / macOS / Linux, Python 3.9+):
+- Chỉ dùng ``matplotlib`` (đã khai báo trong ``requirements.txt``) với backend ``Agg``
+  và ``PdfPages`` (``pdf.fonttype = 42``) nhúng font TrueType ``DejaVu Sans`` đi kèm
+  sẵn trong ``matplotlib/mpl-data/fonts/ttf/`` — không phụ thuộc font hệ thống Mac/Windows.
+- Fail closed:
+  1. Bắt buộc validate ``case_data`` qua ``ivn.schema_validate.validate_case`` (hoặc
+     ``validate_case_file``); mọi sai lệch schema/PHI/HU/D1–D4/NaN đều raise ``ReportPDFError``.
+  2. Khi ``require_approved=True``, từ chối nếu ``review_status != "approved"``.
+  3. Mọi giá trị ``None`` (chưa đo / không có) luôn hiển thị ``"không đo được"``,
+     không bao giờ thay bằng ``0`` hay ``0.0``.
+  4. Mọi văn bản tường thuật (``narrative_text``) bắt buộc đi qua ``ivn.report_guard.guard``
+     và kiểm tra chống tuyên bố HU/D1–D4 trước khi vào PDF.
+"""
+from __future__ import annotations
+
+import math
+import os
+import tempfile
+import textwrap
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+from matplotlib import font_manager as fm  # noqa: E402
+from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
+from matplotlib.figure import Figure  # noqa: E402
+from matplotlib.patches import Rectangle  # noqa: E402
+
+from ivn.bone_quality import (  # noqa: E402
+    FIXED_INDICATORS,
+    BoneQualityError,
+    reject_quantitative_density,
+)
+from ivn.report_guard import guard as report_guard  # noqa: E402
+from ivn.schema_validate import (  # noqa: E402
+    SchemaValidationError,
+    validate_case,
+    validate_case_file,
+)
+
+UNMEASURED_TEXT = "không đo được"
+REPORT_DISCLAIMER = "TÀI LIỆU HỖ TRỢ QUYẾT ĐỊNH NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT"
+AUGMENTATION_WATERMARK = "Thể tích hình học dự kiến; không phải dự đoán sinh học"
+SAFE_NARRATIVE_FALLBACK = (
+    "Nội dung giải thích tự động đã được thay thế bằng văn bản mẫu an toàn "
+    "do phát hiện số liệu hoặc thuật ngữ không khớp với hồ sơ ca đã xác thực."
+)
+
+# Kích thước trang A4 dọc (inch)
+_PAGE_WIDTH_IN = 8.27
+_PAGE_HEIGHT_IN = 11.69
+_MARGIN_LEFT = 0.055
+_MARGIN_RIGHT = 0.945
+_CONTENT_WIDTH = _MARGIN_RIGHT - _MARGIN_LEFT
+_TOP_START_Y = 0.915
+_BOTTOM_LIMIT_Y = 0.075
+
+
+class ReportPDFError(Exception):
+    """Ngoại lệ fail-closed khi dữ liệu đầu vào hoặc quá trình xuất PDF không hợp lệ."""
+
+
+def _resolve_bundled_dejavu_fonts() -> tuple[fm.FontProperties, fm.FontProperties]:
+    """Lấy cặp FontProperties (Regular, Bold) từ DejaVu Sans đi kèm matplotlib."""
+    regular_path = Path(fm.findfont("DejaVu Sans"))
+    if not regular_path.is_file() or "DejaVuSans" not in regular_path.name:
+        bundled = Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        if not bundled.is_file():
+            raise ReportPDFError("Không tìm thấy font DejaVuSans.ttf đi kèm matplotlib")
+        regular_path = bundled
+
+    bold_candidate = regular_path.with_name("DejaVuSans-Bold.ttf")
+    if not bold_candidate.is_file():
+        bold_candidate = Path(
+            fm.findfont(fm.FontProperties(family="DejaVu Sans", weight="bold"))
+        )
+    if not bold_candidate.is_file():
+        bold_candidate = regular_path
+
+    return (
+        fm.FontProperties(fname=str(regular_path)),
+        fm.FontProperties(fname=str(bold_candidate)),
+    )
+
+
+def _format_number(value: int | float, unit: str = "") -> str:
+    if not math.isfinite(value):
+        raise ReportPDFError(f"Giá trị số không hữu hạn không thể xuất PDF: {value!r}")
+    if unit == "VND":
+        num_int = int(round(value)) if isinstance(value, float) else value
+        formatted = f"{num_int:,}".replace(",", ".")
+        return f"{formatted} VND"
+    if isinstance(value, int):
+        num_str = str(value)
+    elif value == int(value) and abs(value) < 1e12:
+        num_str = f"{value:.1f}"
+    else:
+        num_str = f"{value:.6f}".rstrip("0").rstrip(".")
+        if num_str in {"-0", ""}:
+            num_str = "0.0"
+    return f"{num_str} {unit}" if unit else num_str
+
+
+def format_value(value: Any, unit: str = "") -> str:
+    """Định dạng giá trị an toàn cho báo cáo; ``None`` luôn trả ``'không đo được'``."""
+    if value is None:
+        return UNMEASURED_TEXT
+    if isinstance(value, bool):
+        return "Có" if value else "Không"
+    if isinstance(value, (int, float)):
+        return _format_number(value, unit)
+    if isinstance(value, (list, tuple)):
+        if len(value) == 0:
+            return UNMEASURED_TEXT
+        formatted_items = [format_value(item) for item in value]
+        joined = ", ".join(formatted_items)
+        return f"[{joined}] {unit}" if unit else f"[{joined}]"
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return UNMEASURED_TEXT
+        return f"{cleaned} {unit}" if unit else cleaned
+    return f"{value} {unit}" if unit else str(value)
+
+
+def _build_header_section(case_data: dict[str, Any]) -> dict[str, Any]:
+    approval = case_data.get("clinician_approval")
+    if not isinstance(approval, dict):
+        approval = {}
+    qc = case_data.get("qc")
+    if not isinstance(qc, dict):
+        qc = {}
+
+    items: list[dict[str, str]] = [
+        {"label": "Mã hồ sơ (case_id)", "value": format_value(case_data.get("case_id"))},
+        {"label": "Vị trí răng (FDI)", "value": format_value(case_data.get("site_fdi"))},
+        {"label": "Hệ tọa độ chuẩn", "value": format_value(case_data.get("coordinate_frame"))},
+        {"label": "Trạng thái duyệt hồ sơ", "value": format_value(case_data.get("review_status"))},
+        {"label": "Loại dữ liệu", "value": format_value(case_data.get("data_kind"))},
+        {"label": "Thời điểm tạo", "value": format_value(case_data.get("created_at"))},
+        {"label": "Cập nhật lần cuối", "value": format_value(case_data.get("updated_at"))},
+        {"label": "Mã báo cáo", "value": format_value(case_data.get("report_id"))},
+        {"label": "Trạng thái phê duyệt bác sĩ", "value": format_value(approval.get("status"))},
+        {"label": "Bác sĩ phê duyệt", "value": format_value(approval.get("approved_by"))},
+        {"label": "Thời điểm phê duyệt", "value": format_value(approval.get("approved_at"))},
+        {"label": "Ghi chú phê duyệt", "value": format_value(approval.get("note"))},
+        {"label": "QC đầu vào (input_ok)", "value": format_value(qc.get("input_ok"))},
+        {"label": "QC ghép ảnh (registration_ok)", "value": format_value(qc.get("registration_ok"))},
+        {"label": "Sai số đăng ký (TRE)", "value": format_value(qc.get("registration_tre_mm"), "mm")},
+        {
+            "label": "Rà soát cấu trúc nguy cơ",
+            "value": format_value(qc.get("risk_structures_reviewed")),
+        },
+    ]
+    return {
+        "id": "header",
+        "title": "1. Hồ sơ ca & Cảnh báo sử dụng",
+        "notes": [REPORT_DISCLAIMER],
+        "items": items,
+        "tables": [],
+    }
+
+
+def _build_width_table(title: str, rows_raw: Any) -> dict[str, Any] | None:
+    if not isinstance(rows_raw, list) or not rows_raw:
+        return None
+    rows: list[list[str]] = []
+    for row in rows_raw:
+        if not isinstance(row, dict):
+            continue
+        rows.append([
+            format_value(row.get("depth_mm"), "mm"),
+            format_value(row.get("axis_in_bone")),
+            format_value(row.get("width_mm"), "mm"),
+            format_value(row.get("required_mm"), "mm"),
+            format_value(row.get("deficit_mm"), "mm"),
+        ])
+    if not rows:
+        return None
+    return {
+        "title": title,
+        "headers": ["Độ sâu", "Trục trong xương", "Bề rộng đo", "Yêu cầu", "Thiếu hụt"],
+        "col_widths": [0.16, 0.20, 0.22, 0.20, 0.22],
+        "rows": rows,
+    }
+
+
+def _build_measurements_section(case_data: dict[str, Any]) -> dict[str, Any]:
+    items: list[dict[str, str]] = []
+    tables: list[dict[str, Any]] = []
+
+    raw_measurements = case_data.get("measurements")
+    if isinstance(raw_measurements, list) and raw_measurements:
+        m_rows: list[list[str]] = []
+        for m in raw_measurements:
+            if not isinstance(m, dict):
+                continue
+            m_type = str(m.get("type") or UNMEASURED_TEXT)
+            m_id = m.get("id")
+            label = f"{m_type} ({m_id})" if m_id else m_type
+            has_deg = "value_deg" in m and (
+                "value_mm" not in m or m.get("value_deg") is not None
+            )
+            if has_deg:
+                val_str = format_value(m.get("value_deg"), m.get("unit") or "deg")
+            else:
+                val_str = format_value(m.get("value_mm"), m.get("unit") or "mm")
+            m_rows.append([
+                label,
+                format_value(m.get("review_status")),
+                val_str,
+                format_value(m.get("value_after_budget_mm"), "mm"),
+                format_value(m.get("discretization_mm"), "mm"),
+                format_value(m.get("collision")),
+            ])
+        if m_rows:
+            tables.append({
+                "title": "Bảng số đo giải phẫu",
+                "headers": [
+                    "Phép đo",
+                    "Trạng thái",
+                    "Giá trị",
+                    "Sau trừ sai số",
+                    "Rời rạc hóa",
+                    "Va chạm",
+                ],
+                "col_widths": [0.30, 0.14, 0.16, 0.16, 0.13, 0.11],
+                "rows": m_rows,
+            })
+    else:
+        items.append({"label": "Danh sách phép đo", "value": UNMEASURED_TEXT})
+
+    wb_table = _build_width_table(
+        "Mặt cắt bề rộng sống hàm trước ghép (width_before)",
+        case_data.get("width_before"),
+    )
+    if wb_table is not None:
+        tables.append(wb_table)
+    else:
+        items.append({"label": "Bề rộng sống hàm trước ghép", "value": UNMEASURED_TEXT})
+
+    wa_table = _build_width_table(
+        "Mặt cắt bề rộng sống hàm sau mục tiêu (width_after_target)",
+        case_data.get("width_after_target"),
+    )
+    if wa_table is not None:
+        tables.append(wa_table)
+    else:
+        items.append({"label": "Bề rộng sống hàm sau mục tiêu", "value": UNMEASURED_TEXT})
+
+    return {
+        "id": "measurements",
+        "title": "2. Số đo giải phẫu & Bề rộng sống hàm",
+        "notes": [],
+        "items": items,
+        "tables": tables,
+    }
+
+
+def _build_bone_quality_section(case_data: dict[str, Any]) -> dict[str, Any]:
+    bq = case_data.get("bone_quality")
+    if not isinstance(bq, dict):
+        bq = {}
+    indicators = bq.get("indicators")
+    if not isinstance(indicators, dict):
+        indicators = {}
+
+    morph_text = (
+        FIXED_INDICATORS["morphology_assessable"]
+        if indicators.get("morphology_assessable") is True
+        else "hình thái chưa đánh giá được"
+    )
+    items = [
+        {"label": "Trạng thái đánh giá xương", "value": format_value(bq.get("review_status"))},
+        {"label": "Chỉ báo cố định — Hình thái", "value": morph_text},
+        {
+            "label": "Chỉ báo cố định — Mật độ định lượng",
+            "value": FIXED_INDICATORS["quantitative_density_status"],
+        },
+        {
+            "label": "Chỉ báo cố định — Độ ổn định sơ khởi",
+            "value": FIXED_INDICATORS["primary_stability_status"],
+        },
+        {"label": "Vỏ xương (cortical)", "value": format_value(bq.get("cortical"))},
+        {"label": "Xương xốp / bè xương (trabecular)", "value": format_value(bq.get("trabecular"))},
+        {"label": "Khuyết hổng xương (defect)", "value": format_value(bq.get("defect"))},
+        {"label": "Ghi chú chuyên môn", "value": format_value(bq.get("note"))},
+        {"label": "Người đánh giá", "value": format_value(bq.get("evaluated_by"))},
+        {"label": "Thời điểm đánh giá", "value": format_value(bq.get("evaluated_at"))},
+    ]
+    return {
+        "id": "bone_quality",
+        "title": "3. Đánh giá chất lượng xương định tính",
+        "notes": [
+            "Chỉ đánh giá hình thái định tính; giá trị xám CBCT không quy đổi sang mật độ định lượng."
+        ],
+        "items": items,
+        "tables": [],
+    }
+
+
+def _build_implant_augmentation_section(case_data: dict[str, Any]) -> dict[str, Any]:
+    imp = case_data.get("implant")
+    aug = case_data.get("augmentation")
+    if not isinstance(aug, dict):
+        aug = {}
+
+    items: list[dict[str, str]] = []
+    if not isinstance(imp, dict):
+        items.extend([
+            {"label": "Trạng thái kế hoạch implant", "value": UNMEASURED_TEXT},
+            {"label": "Mã catalog implant", "value": UNMEASURED_TEXT},
+            {"label": "Đường kính implant", "value": UNMEASURED_TEXT},
+            {"label": "Chiều dài implant", "value": UNMEASURED_TEXT},
+            {"label": "Loại ghép theo trụ", "value": UNMEASURED_TEXT},
+            {"label": "Thể tích ghép (implant)", "value": UNMEASURED_TEXT},
+        ])
+    else:
+        items.extend([
+            {"label": "Trạng thái kế hoạch implant", "value": format_value(imp.get("review_status"))},
+            {"label": "Mã catalog implant", "value": format_value(imp.get("catalog_ref"))},
+            {"label": "Loại implant", "value": format_value(imp.get("implant_kind"))},
+            {"label": "Đường kính implant", "value": format_value(imp.get("diameter_mm"), "mm")},
+            {"label": "Chiều dài implant", "value": format_value(imp.get("length_mm"), "mm")},
+            {"label": "Tọa độ platform (CBCT_LPS)", "value": format_value(imp.get("platform_lps"), "mm")},
+            {"label": "Tọa độ chóp (CBCT_LPS)", "value": format_value(imp.get("apex_lps"), "mm")},
+            {"label": "Vector trục (CBCT_LPS)", "value": format_value(imp.get("axis_lps"))},
+            {"label": "Loại ghép theo trụ", "value": format_value(imp.get("graft_type"))},
+            {"label": "Thể tích ghép (implant)", "value": format_value(imp.get("graft_volume_mm3"), "mm3")},
+        ])
+
+    items.extend([
+        {"label": "Trạng thái ghép xương", "value": format_value(aug.get("review_status"))},
+        {"label": "Chỉ định ghép xương", "value": format_value(aug.get("clinician_indicated"))},
+        {"label": "Phương pháp ghép", "value": format_value(aug.get("type"))},
+        {"label": "Phiên bản xương mục tiêu", "value": format_value(aug.get("target_bone_version"))},
+        {
+            "label": "Thể tích ghép dự kiến (mm3)",
+            "value": format_value(aug.get("planned_volume_mm3"), "mm3"),
+        },
+        {
+            "label": "Thể tích ghép dự kiến (cm3)",
+            "value": format_value(aug.get("planned_volume_cm3"), "cm3"),
+        },
+        {
+            "label": "Sai số rời rạc hóa thể tích",
+            "value": format_value(aug.get("discretization_uncertainty_mm3"), "mm3"),
+        },
+        {"label": "Số voxel ghép dự kiến", "value": format_value(aug.get("voxel_count"))},
+        {"label": "Thể tích mỗi voxel", "value": format_value(aug.get("voxel_volume_mm3"), "mm3")},
+        {"label": "Ghi chú ghép xương", "value": format_value(aug.get("note"))},
+    ])
+
+    return {
+        "id": "implant_augmentation",
+        "title": "4. Kế hoạch Implant & Mô phỏng ghép xương",
+        "notes": [AUGMENTATION_WATERMARK],
+        "items": items,
+        "tables": [],
+    }
+
+
+def _format_fronts(fronts: Any) -> str:
+    if not isinstance(fronts, list) or not fronts:
+        return UNMEASURED_TEXT
+    parts: list[str] = []
+    for idx, front in enumerate(fronts, start=1):
+        if isinstance(front, list) and front:
+            parts.append(f"Tầng {idx}: {', '.join(str(x) for x in front)}")
+    return "; ".join(parts) if parts else UNMEASURED_TEXT
+
+
+def _build_decision_cost_section(case_data: dict[str, Any]) -> dict[str, Any]:
+    items: list[dict[str, str]] = []
+    tables: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    dec = case_data.get("decision")
+    if not isinstance(dec, dict):
+        items.extend([
+            {"label": "Trạng thái quyết định", "value": UNMEASURED_TEXT},
+            {"label": "Phương án được chọn", "value": UNMEASURED_TEXT},
+            {"label": "Người chọn phương án", "value": UNMEASURED_TEXT},
+            {"label": "Tập Pareto (fronts)", "value": UNMEASURED_TEXT},
+        ])
+    else:
+        presented = dec.get("presented")
+        presented_str = (
+            ", ".join(str(x) for x in presented)
+            if isinstance(presented, list) and presented
+            else UNMEASURED_TEXT
+        )
+        items.extend([
+            {"label": "Trạng thái quyết định", "value": format_value(dec.get("review_status"))},
+            {
+                "label": "Engine / Cấu hình",
+                "value": (
+                    f"{format_value(dec.get('engine_version'))} / "
+                    f"{format_value(dec.get('config_version'))}"
+                ),
+            },
+            {"label": "Người duyệt cấu hình", "value": format_value(dec.get("config_approved_by"))},
+            {"label": "Phương án được chọn", "value": format_value(dec.get("selected_option_id"))},
+            {"label": "Người chọn phương án", "value": format_value(dec.get("selected_by"))},
+            {"label": "Tập Pareto (fronts)", "value": _format_fronts(dec.get("fronts"))},
+            {"label": "Danh sách phương án trình bày", "value": presented_str},
+        ])
+
+    options = case_data.get("options")
+    if isinstance(options, list) and options:
+        opt_rows: list[list[str]] = []
+        for opt in options:
+            if not isinstance(opt, dict):
+                continue
+            plan = opt.get("plan") if isinstance(opt.get("plan"), dict) else {}
+            metrics = opt.get("metrics") if isinstance(opt.get("metrics"), dict) else {}
+            implant_desc = (
+                f"{format_value(plan.get('catalog_ref'))} "
+                f"({format_value(plan.get('diameter_mm'), 'mm')} x "
+                f"{format_value(plan.get('length_mm'), 'mm')})"
+                if plan
+                else UNMEASURED_TEXT
+            )
+            metric_parts = [
+                f"{k}: {format_value(v)}"
+                for k, v in sorted(metrics.items())
+            ]
+            metrics_desc = "; ".join(metric_parts) if metric_parts else UNMEASURED_TEXT
+            opt_rows.append([
+                format_value(opt.get("id")),
+                format_value(opt.get("review_status")),
+                format_value(opt.get("approved")),
+                implant_desc,
+                metrics_desc,
+            ])
+        if opt_rows:
+            tables.append({
+                "title": "Phương án điều trị",
+                "headers": ["Mã PA", "Trạng thái", "Duyệt", "Implant", "Chỉ số"],
+                "col_widths": [0.13, 0.14, 0.10, 0.28, 0.35],
+                "rows": opt_rows,
+            })
+
+    cost = case_data.get("cost")
+    if not isinstance(cost, dict):
+        cost = {}
+    items.extend([
+        {"label": "Trạng thái chi phí", "value": format_value(cost.get("review_status"))},
+        {"label": "Phiên bản bảng giá", "value": format_value(cost.get("catalog_version"))},
+        {"label": "Phương án tính giá", "value": format_value(cost.get("option_id"))},
+        {"label": "Tổng chi phí tất định", "value": format_value(cost.get("total_vnd"), "VND")},
+        {
+            "label": "Có hạng mục ước tính",
+            "value": format_value(cost.get("has_uncertain_components")),
+        },
+        {"label": "Ngân sách tham chiếu", "value": format_value(cost.get("budget_vnd"), "VND")},
+        {"label": "Trong ngân sách tham chiếu", "value": format_value(cost.get("within_budget"))},
+    ])
+    if cost.get("has_uncertain_components") is True:
+        notes.append(
+            "Chi phí bao gồm hạng mục ước tính theo thể tích dự kiến; "
+            "ngân sách chỉ dùng để sắp xếp hiển thị."
+        )
+
+    comps = cost.get("components")
+    if isinstance(comps, list) and comps:
+        comp_rows: list[list[str]] = []
+        for comp in comps:
+            if not isinstance(comp, dict):
+                continue
+            comp_rows.append([
+                format_value(comp.get("item")),
+                format_value(comp.get("quantity")),
+                format_value(comp.get("unit_price_vnd"), "VND"),
+                format_value(comp.get("subtotal_vnd"), "VND"),
+                "Ước tính" if comp.get("is_estimate") else "Cố định",
+            ])
+        if comp_rows:
+            tables.append({
+                "title": "Chi tiết hạng mục chi phí (VND)",
+                "headers": ["Hạng mục", "SL", "Đơn giá", "Thành tiền", "Tính chất"],
+                "col_widths": [0.34, 0.08, 0.21, 0.22, 0.15],
+                "rows": comp_rows,
+            })
+
+    return {
+        "id": "decision_cost",
+        "title": "5. Phương án Pareto & Chi phí tất định (VND)",
+        "notes": notes,
+        "items": items,
+        "tables": tables,
+    }
+
+
+def _guard_narrative(narrative_text: str, case_data: dict[str, Any]) -> tuple[str, bool, list[str]]:
+    safe_text, flagged = report_guard(narrative_text, case_data, fallback=SAFE_NARRATIVE_FALLBACK)
+    if flagged:
+        return safe_text, True, flagged
+    try:
+        reject_quantitative_density(safe_text)
+    except BoneQualityError as exc:
+        return SAFE_NARRATIVE_FALLBACK, True, [str(exc)]
+    return safe_text, False, []
+
+
+def build_report_sections(
+    case_data: dict[str, Any],
+    *,
+    require_approved: bool = False,
+    narrative_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Xác thực ``case_data`` và dựng các mục báo cáo tiếng Việt chuẩn hóa.
+
+    Fail closed: ném ``ReportPDFError`` nếu ``case_data`` không hợp lệ hoặc
+    ``require_approved=True`` khi ``review_status != "approved"``.
+    """
+    try:
+        validate_case(case_data)
+    except SchemaValidationError as exc:
+        raise ReportPDFError(f"Hồ sơ ca không hợp lệ: {exc}") from exc
+
+    if require_approved and case_data.get("review_status") != "approved":
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo yêu cầu duyệt (require_approved=True) "
+            f"khi review_status={case_data.get('review_status')!r}"
+        )
+
+    if narrative_text is not None and not isinstance(narrative_text, str):
+        raise ReportPDFError("narrative_text phải là chuỗi hoặc None")
+
+    sections: list[dict[str, Any]] = [
+        _build_header_section(case_data),
+        _build_measurements_section(case_data),
+        _build_bone_quality_section(case_data),
+        _build_implant_augmentation_section(case_data),
+        _build_decision_cost_section(case_data),
+    ]
+
+    if narrative_text is not None and narrative_text.strip():
+        safe_text, used_fallback, flagged = _guard_narrative(narrative_text, case_data)
+        sections.append({
+            "id": "narrative",
+            "title": "6. Giải thích & Tóm tắt hỗ trợ tư vấn",
+            "notes": [safe_text],
+            "items": [],
+            "tables": [],
+            "fallback_used": used_fallback,
+            "flagged_count": len(flagged),
+        })
+
+    return sections
+
+
+class _PDFPageBuilder:
+    """Bộ dàn trang A4 đơn giản, tự ngắt trang theo nội dung bằng matplotlib Figure."""
+
+    def __init__(
+        self,
+        case_id: str,
+        font_regular: fm.FontProperties,
+        font_bold: fm.FontProperties,
+    ) -> None:
+        self.case_id = case_id
+        self.font_regular = font_regular
+        self.font_bold = font_bold
+        self.figures: list[Figure] = []
+        self.ax: Any = None
+        self.y = _TOP_START_Y
+        self._new_page(is_first=True)
+
+    def _new_page(self, *, is_first: bool = False) -> None:
+        fig = Figure(figsize=(_PAGE_WIDTH_IN, _PAGE_HEIGHT_IN), dpi=150)
+        ax = fig.add_axes([0.0, 0.0, 1.0, 1.0])
+        ax.set_xlim(0.0, 1.0)
+        ax.set_ylim(0.0, 1.0)
+        ax.axis("off")
+
+        if is_first:
+            banner = Rectangle(
+                (_MARGIN_LEFT, 0.928),
+                _CONTENT_WIDTH,
+                0.044,
+                facecolor="#1E293B",
+                edgecolor="none",
+            )
+            ax.add_patch(banner)
+            ax.text(
+                _MARGIN_LEFT + 0.012,
+                0.953,
+                "HỒ SƠ CA IMPLANTVN — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH",
+                fontproperties=self.font_bold,
+                fontsize=10.5,
+                color="#FFFFFF",
+                va="center",
+            )
+            ax.text(
+                _MARGIN_LEFT + 0.012,
+                0.936,
+                REPORT_DISCLAIMER,
+                fontproperties=self.font_regular,
+                fontsize=7.6,
+                color="#FDE68A",
+                va="center",
+            )
+            self.y = 0.912
+        else:
+            ax.text(
+                _MARGIN_LEFT,
+                0.955,
+                f"ImplantVN | Hồ sơ ca: {self.case_id} | Không dùng điều trị thật",
+                fontproperties=self.font_regular,
+                fontsize=7.8,
+                color="#475569",
+                va="center",
+            )
+            ax.plot(
+                [_MARGIN_LEFT, _MARGIN_RIGHT],
+                [0.945, 0.945],
+                color="#CBD5E1",
+                linewidth=0.7,
+            )
+            self.y = 0.928
+
+        self.figures.append(fig)
+        self.ax = ax
+
+    def _ensure_space(self, height: float) -> None:
+        if self.y - height < _BOTTOM_LIMIT_Y:
+            self._new_page(is_first=False)
+
+    def draw_section_header(self, title: str) -> None:
+        self._ensure_space(0.042)
+        self.y -= 0.008
+        box = Rectangle(
+            (_MARGIN_LEFT, self.y - 0.024),
+            _CONTENT_WIDTH,
+            0.024,
+            facecolor="#E2E8F0",
+            edgecolor="#94A3B8",
+            linewidth=0.6,
+        )
+        self.ax.add_patch(box)
+        self.ax.text(
+            _MARGIN_LEFT + 0.01,
+            self.y - 0.012,
+            title,
+            fontproperties=self.font_bold,
+            fontsize=9.2,
+            color="#0F172A",
+            va="center",
+        )
+        self.y -= 0.032
+
+    def draw_note_box(self, text: str) -> None:
+        wrapped = textwrap.wrap(text, width=92) or [""]
+        line_h = 0.0155
+        box_h = len(wrapped) * line_h + 0.010
+        self._ensure_space(box_h + 0.006)
+        box = Rectangle(
+            (_MARGIN_LEFT, self.y - box_h),
+            _CONTENT_WIDTH,
+            box_h,
+            facecolor="#FEF3C7",
+            edgecolor="#D97706",
+            linewidth=0.6,
+        )
+        self.ax.add_patch(box)
+        cur_y = self.y - 0.012
+        for line in wrapped:
+            self.ax.text(
+                _MARGIN_LEFT + 0.01,
+                cur_y,
+                line,
+                fontproperties=self.font_regular,
+                fontsize=8.0,
+                color="#78350F",
+                va="center",
+            )
+            cur_y -= line_h
+        self.y -= box_h + 0.008
+
+    def draw_kv_item(self, label: str, value: str) -> None:
+        wrapped = textwrap.wrap(value, width=62) or [UNMEASURED_TEXT]
+        line_h = 0.015
+        needed = len(wrapped) * line_h + 0.003
+        self._ensure_space(needed)
+        self.ax.text(
+            _MARGIN_LEFT + 0.008,
+            self.y - 0.007,
+            f"{label}:",
+            fontproperties=self.font_bold,
+            fontsize=8.0,
+            color="#1E293B",
+            va="center",
+        )
+        cur_y = self.y - 0.007
+        for line in wrapped:
+            self.ax.text(
+                _MARGIN_LEFT + 0.31,
+                cur_y,
+                line,
+                fontproperties=self.font_regular,
+                fontsize=8.0,
+                color="#0F172A",
+                va="center",
+            )
+            cur_y -= line_h
+        self.y -= needed
+
+    def draw_table(self, table: dict[str, Any]) -> None:
+        title = table["title"]
+        headers: list[str] = table["headers"]
+        col_widths: list[float] = table["col_widths"]
+        rows: list[list[str]] = table["rows"]
+
+        self._ensure_space(0.055)
+        self.ax.text(
+            _MARGIN_LEFT + 0.005,
+            self.y - 0.008,
+            title,
+            fontproperties=self.font_bold,
+            fontsize=8.3,
+            color="#334155",
+            va="center",
+        )
+        self.y -= 0.018
+
+        self._draw_table_row(headers, col_widths, is_header=True)
+        for idx, row in enumerate(rows):
+            self._draw_table_row(row, col_widths, is_header=False, shaded=(idx % 2 == 1))
+        self.y -= 0.008
+
+    def _draw_table_row(
+        self,
+        cells: list[str],
+        col_widths: list[float],
+        *,
+        is_header: bool,
+        shaded: bool = False,
+    ) -> None:
+        wrapped_cells: list[list[str]] = []
+        max_lines = 1
+        for cell_text, frac in zip(cells, col_widths):
+            max_chars = max(8, int(frac * 95))
+            lines = textwrap.wrap(str(cell_text), width=max_chars) or [""]
+            wrapped_cells.append(lines)
+            if len(lines) > max_lines:
+                max_lines = len(lines)
+
+        line_h = 0.0135
+        row_h = max_lines * line_h + 0.008
+        self._ensure_space(row_h + 0.002)
+
+        bg_color = "#CBD5E1" if is_header else ("#F8FAFC" if shaded else "#FFFFFF")
+        font_prop = self.font_bold if is_header else self.font_regular
+
+        x = _MARGIN_LEFT
+        for lines, frac in zip(wrapped_cells, col_widths):
+            w = _CONTENT_WIDTH * frac
+            rect = Rectangle(
+                (x, self.y - row_h),
+                w,
+                row_h,
+                facecolor=bg_color,
+                edgecolor="#94A3B8",
+                linewidth=0.5,
+            )
+            self.ax.add_patch(rect)
+            cur_y = self.y - 0.009
+            for line in lines:
+                self.ax.text(
+                    x + 0.005,
+                    cur_y,
+                    line,
+                    fontproperties=font_prop,
+                    fontsize=7.3,
+                    color="#0F172A",
+                    va="center",
+                )
+                cur_y -= line_h
+            x += w
+        self.y -= row_h
+
+    def finalize_footers(self) -> None:
+        total = len(self.figures)
+        for idx, fig in enumerate(self.figures, start=1):
+            ax = fig.axes[0]
+            ax.plot(
+                [_MARGIN_LEFT, _MARGIN_RIGHT],
+                [0.052, 0.052],
+                color="#CBD5E1",
+                linewidth=0.7,
+            )
+            ax.text(
+                _MARGIN_LEFT,
+                0.036,
+                f"ImplantVN | {self.case_id} | Không dùng điều trị thật",
+                fontproperties=self.font_regular,
+                fontsize=7.5,
+                color="#475569",
+                va="center",
+            )
+            ax.text(
+                _MARGIN_RIGHT,
+                0.036,
+                f"Trang {idx}/{total}",
+                fontproperties=self.font_regular,
+                fontsize=7.5,
+                color="#475569",
+                va="center",
+                ha="right",
+            )
+
+
+def generate_report_pdf(
+    case_data: dict[str, Any],
+    out_path: str | Path,
+    *,
+    require_approved: bool = False,
+    narrative_text: str | None = None,
+) -> Path:
+    """Sinh file báo cáo PDF tiếng Việt từ ``case_data`` đã validate.
+
+    Ghi tệp nguyên tử (file tạm + ``os.replace``) với ``pdf.fonttype = 42`` và
+    font ``DejaVu Sans`` nhúng trực tiếp từ ``matplotlib``.
+    """
+    sections = build_report_sections(
+        case_data,
+        require_approved=require_approved,
+        narrative_text=narrative_text,
+    )
+
+    if not isinstance(out_path, (str, Path)) or not str(out_path).strip():
+        raise ReportPDFError("Đường dẫn xuất PDF (out_path) không được rỗng")
+
+    target = Path(out_path)
+    if target.exists() and target.is_dir():
+        raise ReportPDFError(f"Đường dẫn đích là thư mục, không phải file PDF: {target}")
+
+    font_regular, font_bold = _resolve_bundled_dejavu_fonts()
+    case_id = str(case_data["case_id"])
+    builder = _PDFPageBuilder(case_id=case_id, font_regular=font_regular, font_bold=font_bold)
+
+    for section in sections:
+        builder.draw_section_header(section["title"])
+        for note in section.get("notes", ()):
+            builder.draw_note_box(str(note))
+        for item in section.get("items", ()):
+            builder.draw_kv_item(item["label"], item["value"])
+        for table in section.get("tables", ()):
+            builder.draw_table(table)
+
+    builder.finalize_footers()
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.stem}_",
+        suffix=".tmp.pdf",
+        dir=str(target.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        rc_overrides = {
+            "pdf.fonttype": 42,
+            "font.family": "DejaVu Sans",
+            "font.sans-serif": ["DejaVu Sans"],
+        }
+        with matplotlib.rc_context(rc_overrides):
+            with PdfPages(str(tmp_path)) as pdf:
+                for fig in builder.figures:
+                    pdf.savefig(fig)
+                info = pdf.infodict()
+                info["Title"] = f"Hồ sơ ca ImplantVN — {case_id}"
+                info["Creator"] = "ImplantVN (ivn.report_pdf)"
+                info["Subject"] = REPORT_DISCLAIMER
+        os.replace(str(tmp_path), str(target))
+    except Exception as exc:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        if isinstance(exc, ReportPDFError):
+            raise
+        raise ReportPDFError(f"Không thể ghi báo cáo PDF tới {target}: {exc}") from exc
+    finally:
+        for fig in builder.figures:
+            fig.clear()
+
+    return target
+
+
+def generate_report_pdf_from_file(
+    case_json_path: str | Path,
+    out_path: str | Path,
+    *,
+    require_approved: bool = False,
+    narrative_text: str | None = None,
+) -> Path:
+    """Đọc ``case.json`` UTF-8 qua ``validate_case_file`` và xuất báo cáo PDF."""
+    try:
+        case_data = validate_case_file(case_json_path)
+    except SchemaValidationError as exc:
+        raise ReportPDFError(f"Không đọc/xác thực được file case JSON: {exc}") from exc
+    return generate_report_pdf(
+        case_data,
+        out_path,
+        require_approved=require_approved,
+        narrative_text=narrative_text,
+    )
+
+
+__all__ = [
+    "AUGMENTATION_WATERMARK",
+    "REPORT_DISCLAIMER",
+    "SAFE_NARRATIVE_FALLBACK",
+    "UNMEASURED_TEXT",
+    "ReportPDFError",
+    "build_report_sections",
+    "format_value",
+    "generate_report_pdf",
+    "generate_report_pdf_from_file",
+]
