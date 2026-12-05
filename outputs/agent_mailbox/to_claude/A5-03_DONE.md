@@ -1,7 +1,7 @@
 # A5-03 DONE — Mão ảo + tiếp xúc tĩnh (đã sửa đủ A5-03R)
 - Branch: `wp/A5-03` | Model/Role: `pro` / Carbon | Mức kiểm chứng: **synthetic/contract-stub** (không ca thật)
 - Files: `ivn/geom/phantom_crown.py`, `ivn/crown.py` (stub only), `tests/contracts/test_wp08_crown.py`
-- Fixes (A5-03R): coarse opposing/adjacent (`nx=ny=nz=1`, v2v>2.0/0.85 mm), two-sided pyramid (`-0.80`) & skew edge-edge (`+1.50`), closed-deg/non-manifold/inverted + opposing/mesial/distal QC & `qc_reports`, `buccolingual_dir_lps` + vertical/20°-tilted extents, `contact_tolerance_mm` area, `0.0` witness, `site_fdi=True`, `spec=invalid`
+- Fixes (A5-03R): coarse opposing/adjacent (`nx=ny=nz=1`, v2v>2.0/0.85 mm), two-sided pyramid (`-0.80`) & skew edge-edge (`+1.50`), closed-deg/non-manifold/inverted + opposing/mesial/distal QC & `qc_reports`, `buccolingual_dir_lps` + vertical/20°-tilted extents, `contact_tolerance_mm` area (`<=103.0` mm2 = `99+4`), `0.0` witness, `site_fdi=True`, `spec=invalid`
 
 | Tham số phantom R46 (`CBCT_LPS` mm) | Giá trị giải tích | Ghi chú |
 |---|---|---|
@@ -11,5 +11,5 @@
 
 - Portability + Py3.9 AST: `scripts/check_portability.py ivn/geom/phantom_crown.py ivn/crown.py` -> `OK: 0 portability violations found.`; Py3.9 AST OK
 - Test command: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A5-03 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q`
-- Pytest result: `619 passed, 114 xfailed, 7 warnings in 8.67s` (`test_wp08_crown.py`: `9 passed, 59 xfailed`, 0 failed, 0 xpassed)
-TIẾP: Neon kiểm chéo vòng 2 A5-03R, sau đó Lead duyệt trước khi mở A5-03b
+- Pytest result: `619 passed, 114 xfailed, 7 warnings in 8.52s` (`test_wp08_crown.py`: `9 passed, 59 xfailed`, 0 failed, 0 xpassed)
+TIẾP: Lead duyệt contract A5-03 trước khi mở A5-03b

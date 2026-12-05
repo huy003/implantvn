@@ -607,7 +607,8 @@ def test_contract_contact_tolerance_controls_contact_area() -> None:
     assert res_wide.contact_area_mm2 is not None
     assert res_tight.contact_area_mm2 == pytest.approx(0.0, abs=1e-4)
     assert res_wide.contact_area_mm2 > 50.0
-    assert res_wide.contact_area_mm2 <= 99.0 + 1e-3
+    # 99.0 mm^2 top face + 4.0 mm^2 side-wall band (40.0 mm perimeter * 0.10 mm rim) = 103.0 mm^2
+    assert res_wide.contact_area_mm2 <= 103.0 + 1e-3
 
 
 @_XFAIL_A5_03B
