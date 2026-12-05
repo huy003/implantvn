@@ -1,6 +1,6 @@
 # CURRENT_STATE.md — tiến độ thật (Lead kiểm bằng code + test, 05/12/2026)
 
-`main` = merge sóng 3 (05/12). **pytest (venv chính, Python 3.13 của Lead): xem dòng cuối DECISIONS 05/12; Python 3.9 + pydicom 2.4: 148 test lỗi do `enforce_file_format` (A10-07).** Sóng 3 thêm: planner, mão ảo, độ bền registration, F05 mở rộng, vùng ghép vẽ tay, options, báo cáo kho tri thức, salt theo ca, bảng quyết định Slicer; contract nâng xoang + adapter. Mọi kết quả vẫn là synthetic. Chi tiết theo WP: `TASK_BOARD.md` §1 (khi lệch, TASK_BOARD thắng).
+`main` = merge sóng 3 (05/12). **pytest `tests` + `slicer/ImplantVN/tests` (Python 3.13, container của Lead, cây code trùng sha256 với main `06a9de1`): 1179 passed, 24 xfailed** (16 contract nâng xoang chờ A6-01b, 8 contract adapter chờ A7-03b). **Python 3.9 + pydicom 2.4 (A10-06): 148 test lỗi do `enforce_file_format` → A10-07.** Sóng 3 thêm: planner, mão ảo, độ bền registration, F05 mở rộng, vùng ghép vẽ tay, options, báo cáo kho tri thức, salt theo ca, bảng quyết định Slicer; contract nâng xoang + adapter. Mọi kết quả vẫn là synthetic. Chi tiết theo WP: `TASK_BOARD.md` §1 (khi lệch, TASK_BOARD thắng).
 
 Mức: **①** đã implement + có test chạy đạt · **②** đã implement, chưa test · **③** mới có thiết kế/tài liệu · **④** chưa có gì · **⑤** có lỗi đã biết / chưa xác minh.
 
