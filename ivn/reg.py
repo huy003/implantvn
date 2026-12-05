@@ -1,49 +1,44 @@
-"""F07 — Hợp đồng đăng ký cứng IOS -> CBCT trong hệ tọa độ chuẩn CBCT_LPS (mm).
+"""F07 — Đăng ký cứng (rigid SE(3)) lưới IOS -> CBCT trong hệ tọa độ chuẩn CBCT_LPS (mm).
 
-TRẠNG THÁI HIỆN TẠI: STUB HỢP ĐỒNG (WP A3-02 / I004).
-KHÔNG implement thuật toán ở đây — phần cài đặt thuộc WP A3-03 (I013) sau khi
-Technical Lead duyệt hợp đồng này và bộ test ``tests/contracts/test_wp07_reg.py``.
+Cài đặt thuần ``numpy`` + ``scipy`` (WP A3-03 / I013), tương thích Python 3.9+ và
+NumPy 1.26+ (3D Slicer >= 5.8 trên Windows x64 và macOS ARM64).
 
-Quy ước bắt buộc (AGENTS.md & I008):
+Quy ước bắt buộc (AGENTS.md, ENVIRONMENT.md & I008):
 1. **Hệ tọa độ duy nhất:** Đầu ra ``transform_ios_to_cbct`` biểu diễn phép biến đổi
    cứng thuận (forward point transform) đưa điểm từ không gian IOS về ``CBCT_LPS``
    (mm): ``p_cbct_lps = ivn.frames.apply(transform_ios_to_cbct, p_ios)``.
-   Mọi chuyển đổi ``RAS <-> LPS`` (vd khi đọc file ``.mrk.json`` hoặc giao tiếp
-   với 3D Slicer) BẮT BUỘC đi qua ``ivn.frames``; cấm tuyệt đối tự nhân ``-1``
-   lên tọa độ ở bất kỳ nơi nào trong module này.
-2. **Bất biến SE(3):** ``transform_ios_to_cbct`` phải là ma trận 4x4 trực chuẩn
-   thuận tay phải (``det(R) = +1``) và phải vượt qua ``ivn.frames.assert_rigid``.
+   Mọi kiểm chứng rigid và biến đổi điểm đi qua ``ivn.frames``; không tự nhân ``-1``
+   lên tọa độ để đổi RAS/LPS.
+2. **Bất biến SE(3):** ``transform_ios_to_cbct`` là ma trận 4x4 trực chuẩn thuận tay
+   phải (``det(R) = +1``), luôn vượt qua ``ivn.frames.assert_rigid``.
 3. **Không ngưỡng lâm sàng mặc định (``THAM_SO_MO``):** Mọi ngưỡng cổng chất lượng
-   trong :class:`RegistrationConfig` đều là trường BẮT BUỘC không có giá trị mặc
-   định — phải được nạp từ cấu hình đã có bác sĩ / Technical Lead duyệt.
-4. **Fail closed (từ chối an toàn khi nghi ngờ):**
-   - Đầu vào rỗng, ``NaN``/``Inf``, sai shape, lệch số lượng cặp landmark, cấu hình
-     âm/không hợp lệ -> raise :class:`RegistrationError`.
-   - Phản chiếu gương (``det < 0``), lệch tỷ lệ hoặc sai đơn vị (m/mm, inch/mm,
-     µm/mm, hoặc scale tinh vi như ``1.15×``), quá ít răng tham chiếu, landmark
-     thẳng hàng / suy biến (``spread_ratio`` thấp), fitness ICP thấp, drift hoặc
-     surface RMS hoặc held-out TRE vượt ngưỡng -> cổng thất bại (``gate.passed = False``
-     kèm tên cổng trong ``gate.failed_gates``; riêng phản chiếu có thể trả ``gate.passed=False``
-     hoặc raise :class:`RegistrationError`, tuyệt đối không bao giờ cho ``gate.passed=True``).
-   - Thiếu giá trị đo (vd không có ``eval_landmarks_*``) -> trả ``None``, KHÔNG
-     bao giờ thay bằng ``0.0``.
-5. **Bài học từ kiểm toán AREG_IOSCBCT (I008):**
-   - Nếu đầu vào CBCT là :class:`ivn.geom.dicom_io.Volume`, cần cắt ROI quanh hộp
-     bao landmark trước khi trích bề mặt (giới hạn RAM 16 GB, ENVIRONMENT.md §2.8),
-     chống nhiễu tia kim loại (>3000 HU) khi ước lượng bề mặt men răng và chạy ICP.
-   - ICP point-to-plane cần lọc đối ứng theo hướng pháp tuyến và thử cả hai chiều
-     cuốn tam giác (``sign ∈ {+1, -1}``) để xử lý lưới IOS có chiều cuốn đảo ngược
-     (``invert_winding=True``) mà không khóa nhầm hàm đối diện.
+   trong :class:`RegistrationConfig` đều là trường BẮT BUỘC không có giá trị mặc định.
+4. **Không hardcode ngưỡng cường độ HU/kim loại:** Giá trị xám CBCT không phải HU đã
+   hiệu chuẩn. :func:`register_ios_to_cbct` nhận tham số tường minh tùy chọn
+   ``metal_gray_threshold``; khi ``None``, bộ trích bề mặt CBCT dùng ước lượng thống kê
+   bất biến dịch chuyển/tỷ lệ tuyến tính cường độ (affine intensity invariant) neo quanh
+   ``fit_landmarks_cbct`` trong vùng ROI đã cắt (tuân thủ giới hạn RAM 16 GB).
+5. **Fail closed & không rò rỉ landmark kiểm định:**
+   - Đầu vào rỗng, ``NaN``/``Inf``, ``bool``, sai shape, lệch cặp landmark hoặc cấu hình
+     không hợp lệ -> raise :class:`RegistrationError`.
+   - ``eval_landmarks_*`` tuyệt đối không được dùng trong bất kỳ bước khởi tạo, trích
+     bề mặt hay tối ưu ICP nào; chỉ dùng sau khi ``transform_ios_to_cbct`` đã khóa cứng.
+   - Vi phạm cổng chất lượng -> trả :class:`RegistrationResult` với ``gate.passed=False``
+     và danh sách cổng lỗi trong ``gate.failed_gates``.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+import math
 
 import numpy as np
+from scipy.ndimage import binary_dilation, gaussian_filter
+from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
-if TYPE_CHECKING:
-    from ivn.geom.dicom_io import Volume
+from ivn.frames import apply as apply_transform
+from ivn.frames import assert_rigid
+from ivn.geom.dicom_io import Volume
 
 
 class RegistrationError(Exception):
@@ -61,7 +56,7 @@ class RegistrationConfig:
         max_heldout_tre_mm: Ngưỡng tối đa cho Target Registration Error (RMS, mm)
             trên tập landmark giữ lại (``eval_landmarks_*`` không dùng để fit).
         max_surface_rms_mm: Ngưỡng tối đa cho sai số bề mặt RMS (mm) sau ICP.
-        min_icp_fitness: Tỷ lệ điểm khớp hợp lệ tối thiểu trong ICP (``[0, 1]``).
+        min_icp_fitness: Tỷ lệ điểm khớp hợp lệ tối thiểu trong ICP (``(0, 1]``).
         max_landmark_drift_mm: Độ trôi tối đa cho phép (mm) của ``fit_landmarks``
             sau tinh chỉnh ICP so với bước khởi tạo landmark.
         min_landmark_pairs: Số cặp landmark tối thiểu để khởi tạo đăng ký (≥ 3,
@@ -130,6 +125,846 @@ class RegistrationResult:
     frame: str = "CBCT_LPS"
 
 
+# ---------------------------------------------------------------------------
+# Hằng số số học nội bộ (không phải ngưỡng lâm sàng, không phải ngưỡng HU)
+# ---------------------------------------------------------------------------
+_DET_TOL = 1e-4
+_MIN_NORMAL_AGREEMENT = 0.5  # cos(60 deg): chống khóa nhầm hàm đối diện
+_ICP_STAGES_MM: tuple[tuple[float, int], ...] = (
+    (4.0, 40),
+    (2.0, 50),
+    (1.0, 120),
+)
+_ICP_FINAL_MAX_DIST_MM = 1.0
+_ICP_SETTLED_SHIFT_MM = 1e-3
+_ICP_SETTLED_ITERS = 3
+_ICP_MAX_ROT_STEP_RAD = 0.35
+_ICP_MAX_WORKING_PTS = 15000
+_VOLUME_ROI_MARGIN_MM = 12.0
+_SURFACE_CROP_MARGIN_MM = 25.0
+_ENAMEL_PROBE_RADIUS_MM = 1.5
+_BG_PROBE_RADIUS_MM = 3.0
+_METAL_HALO_MM = 0.9
+_VOLUME_SMOOTH_SIGMA_MM = 0.15
+_LOO_OUTLIER_FLOOR_MM = 3.0
+_LOO_OUTLIER_IMPROVEMENT = 0.75
+_LOO_MIN_KEPT = 4
+
+
+# ---------------------------------------------------------------------------
+# Kiểm tra đầu vào & cấu hình (fail closed)
+# ---------------------------------------------------------------------------
+def _is_bool(value: object) -> bool:
+    return isinstance(value, (bool, np.bool_))
+
+
+def _require_finite_float(value: object, name: str) -> float:
+    if _is_bool(value) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise RegistrationError(f"{name} phải là số thực hữu hạn (không nhận bool), nhận {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise RegistrationError(f"{name} phải hữu hạn, nhận {value!r}")
+    return out
+
+
+def _require_strict_int(value: object, name: str) -> int:
+    if _is_bool(value) or not isinstance(value, (int, np.integer)):
+        raise RegistrationError(f"{name} phải là số nguyên (không nhận bool), nhận {value!r}")
+    return int(value)
+
+
+def _try_finite_float(value: object) -> float | None:
+    if value is None or _is_bool(value):
+        return None
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _try_strict_int(value: object) -> int | None:
+    if value is None or _is_bool(value):
+        return None
+    if not isinstance(value, (int, np.integer)):
+        return None
+    return int(value)
+
+
+def _validate_config(config: RegistrationConfig) -> None:
+    if not isinstance(config, RegistrationConfig):
+        raise RegistrationError(f"config phải là RegistrationConfig, nhận {type(config).__name__}")
+
+    max_tre = _require_finite_float(config.max_heldout_tre_mm, "config.max_heldout_tre_mm")
+    max_rms = _require_finite_float(config.max_surface_rms_mm, "config.max_surface_rms_mm")
+    min_fit = _require_finite_float(config.min_icp_fitness, "config.min_icp_fitness")
+    max_drift = _require_finite_float(config.max_landmark_drift_mm, "config.max_landmark_drift_mm")
+    min_pairs = _require_strict_int(config.min_landmark_pairs, "config.min_landmark_pairs")
+    min_spread = _require_finite_float(config.min_landmark_spread_ratio, "config.min_landmark_spread_ratio")
+    max_scale = _require_finite_float(config.max_scale_deviation, "config.max_scale_deviation")
+    min_teeth = _require_strict_int(config.min_reference_teeth, "config.min_reference_teeth")
+
+    if max_tre < 0.0:
+        raise RegistrationError(f"config.max_heldout_tre_mm phải >= 0, nhận {max_tre}")
+    if max_rms < 0.0:
+        raise RegistrationError(f"config.max_surface_rms_mm phải >= 0, nhận {max_rms}")
+    if not (0.0 < min_fit <= 1.0):
+        raise RegistrationError(f"config.min_icp_fitness phải thuộc (0, 1], nhận {min_fit}")
+    if max_drift < 0.0:
+        raise RegistrationError(f"config.max_landmark_drift_mm phải >= 0, nhận {max_drift}")
+    if min_pairs < 3:
+        raise RegistrationError(f"config.min_landmark_pairs phải >= 3, nhận {min_pairs}")
+    if not (0.0 < min_spread <= 1.0):
+        raise RegistrationError(f"config.min_landmark_spread_ratio phải thuộc (0, 1], nhận {min_spread}")
+    if max_scale < 0.0:
+        raise RegistrationError(f"config.max_scale_deviation phải >= 0, nhận {max_scale}")
+    if min_teeth < 1:
+        raise RegistrationError(f"config.min_reference_teeth phải >= 1, nhận {min_teeth}")
+
+
+def _validate_points(arr: object, name: str, *, min_count: int = 1) -> np.ndarray:
+    raw = np.asarray(arr)
+    if raw.dtype == bool:
+        raise RegistrationError(f"{name} không được có kiểu bool")
+    try:
+        pts = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise RegistrationError(f"{name} không thể chuyển sang float64: {exc}") from exc
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise RegistrationError(f"{name} phải có shape (N, 3), nhận {pts.shape}")
+    if len(pts) < min_count:
+        raise RegistrationError(f"{name} cần ít nhất {min_count} điểm, nhận {len(pts)}")
+    if not np.all(np.isfinite(pts)):
+        raise RegistrationError(f"{name} chứa NaN hoặc Inf")
+    return pts
+
+
+def _validate_mesh(vertices: object, faces: object, name: str) -> tuple[np.ndarray, np.ndarray]:
+    verts = _validate_points(vertices, f"{name}_vertices", min_count=3)
+    raw_f = np.asarray(faces)
+    if raw_f.ndim != 2 or raw_f.shape[1] != 3:
+        raise RegistrationError(f"{name}_faces phải có shape (M, 3), nhận {raw_f.shape}")
+    if len(raw_f) < 1:
+        raise RegistrationError(f"{name}_faces rỗng")
+    if raw_f.dtype == bool or not np.issubdtype(raw_f.dtype, np.integer):
+        raise RegistrationError(f"{name}_faces phải có kiểu số nguyên, nhận dtype={raw_f.dtype}")
+    f_arr = raw_f.astype(np.int64, copy=False)
+    if int(f_arr.min()) < 0 or int(f_arr.max()) >= len(verts):
+        raise RegistrationError(f"Chỉ số đỉnh trong {name}_faces vượt ngoài [0, {len(verts) - 1}]")
+    return verts, f_arr
+
+
+def _validate_volume(vol: Volume) -> tuple[np.ndarray, tuple[float, float, float]]:
+    if not isinstance(vol, Volume):
+        raise RegistrationError("cbct_volume không phải Volume hợp lệ")
+    data = vol.data
+    if not isinstance(data, np.ndarray) or data.ndim != 3:
+        raise RegistrationError("Volume.data phải là mảng numpy 3D [k, j, i]")
+    if data.dtype == bool or not np.issubdtype(data.dtype, np.number):
+        raise RegistrationError(f"Volume.data phải có kiểu số, nhận dtype={data.dtype}")
+    if min(data.shape) < 2:
+        raise RegistrationError(f"Volume.data quá nhỏ: shape={data.shape}")
+
+    raw_aff = np.asarray(vol.affine)
+    if raw_aff.dtype == bool:
+        raise RegistrationError("Volume.affine không được có kiểu bool")
+    try:
+        aff = np.asarray(raw_aff, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise RegistrationError(f"Volume.affine không hợp lệ: {exc}") from exc
+    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+        raise RegistrationError("Volume.affine phải là ma trận 4x4 hữu hạn")
+    if not np.allclose(aff[3], [0.0, 0.0, 0.0, 1.0], atol=1e-6):
+        raise RegistrationError("Hàng cuối Volume.affine phải là [0, 0, 0, 1]")
+    if abs(float(np.linalg.det(aff[:3, :3]))) <= 1e-12:
+        raise RegistrationError("Volume.affine suy biến (không khả nghịch)")
+
+    if len(vol.spacing) != 3:
+        raise RegistrationError("Volume.spacing phải gồm 3 thành phần (sx, sy, sz)")
+    sx = _require_finite_float(vol.spacing[0], "Volume.spacing[0]")
+    sy = _require_finite_float(vol.spacing[1], "Volume.spacing[1]")
+    sz = _require_finite_float(vol.spacing[2], "Volume.spacing[2]")
+    if sx <= 0.0 or sy <= 0.0 or sz <= 0.0:
+        raise RegistrationError(f"Volume.spacing phải > 0, nhận {(sx, sy, sz)}")
+    return aff, (sx, sy, sz)
+
+
+# ---------------------------------------------------------------------------
+# Hình học SE(3), pháp tuyến & phân tích landmark
+# ---------------------------------------------------------------------------
+def _compute_vertex_normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """Tính pháp tuyến đỉnh có trọng số diện tích tam giác (thuần numpy)."""
+    normals = np.zeros_like(vertices, dtype=np.float64)
+    v0 = vertices[faces[:, 0]]
+    v1 = vertices[faces[:, 1]]
+    v2 = vertices[faces[:, 2]]
+    face_n = np.cross(v1 - v0, v2 - v0)
+    np.add.at(normals, faces[:, 0], face_n)
+    np.add.at(normals, faces[:, 1], face_n)
+    np.add.at(normals, faces[:, 2], face_n)
+    norms = np.linalg.norm(normals, axis=1, keepdims=True)
+    valid = norms[:, 0] > 1e-12
+    normals[valid] /= norms[valid]
+    return normals
+
+
+def _orthonormalize_se3(mat: np.ndarray, *, name: str = "transform") -> np.ndarray:
+    """Chiếu phần xoay về SO(3) (det=+1) bằng SVD phân cực và kiểm chứng qua assert_rigid."""
+    if not np.all(np.isfinite(mat)):
+        raise RegistrationError(f"{name} chứa giá trị không hữu hạn")
+    out = np.eye(4, dtype=np.float64)
+    u, _, vt = np.linalg.svd(mat[:3, :3])
+    d = 1.0 if float(np.linalg.det(u @ vt)) >= 0.0 else -1.0
+    r = u @ np.diag([1.0, 1.0, d]) @ vt
+    out[:3, :3] = r
+    out[:3, 3] = mat[:3, 3]
+    assert_rigid(out, name=name)
+    return out
+
+
+def _landmark_spread_ratio(pts: np.ndarray) -> float:
+    """Tỉ số giá trị kỳ dị σ₂ / σ₁ của tập điểm đã quy tâm."""
+    if len(pts) < 3:
+        return 0.0
+    centered = pts - np.mean(pts, axis=0, keepdims=True)
+    _, sv, _ = np.linalg.svd(centered, full_matrices=False)
+    if len(sv) < 2 or sv[0] <= 1e-12:
+        return 0.0
+    return float(sv[1] / sv[0])
+
+
+def _kabsch_se3(src: np.ndarray, dst: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+    """Khớp cứng SE(3) (Kabsch có trọng số tùy chọn) với det(R)=+1."""
+    if weights is None:
+        src_mean = np.mean(src, axis=0)
+        dst_mean = np.mean(dst, axis=0)
+        src_c = src - src_mean
+        dst_c = dst - dst_mean
+        cov = src_c.T @ dst_c
+    else:
+        w = np.asarray(weights, dtype=np.float64)
+        w_sum = float(np.sum(w))
+        if w_sum <= 1e-15:
+            return np.eye(4, dtype=np.float64)
+        wn = w / w_sum
+        src_mean = np.sum(src * wn[:, None], axis=0)
+        dst_mean = np.sum(dst * wn[:, None], axis=0)
+        src_c = src - src_mean
+        dst_c = dst - dst_mean
+        cov = (src_c * wn[:, None]).T @ dst_c
+
+    u, _, vt = np.linalg.svd(cov)
+    d = 1.0 if float(np.linalg.det(vt.T @ u.T)) >= 0.0 else -1.0
+    r = vt.T @ np.diag([1.0, 1.0, d]) @ u.T
+    t = dst_mean - r @ src_mean
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = r
+    mat[:3, 3] = t
+    return _orthonormalize_se3(mat, name="kabsch_se3")
+
+
+def _rms_distance(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.sum((a - b) ** 2, axis=1))))
+
+
+def _analyze_landmarks(
+    src: np.ndarray,
+    dst: np.ndarray,
+) -> tuple[float, float | None, float]:
+    """Đo định thức trực giao không ràng buộc, tỷ lệ Umeyama (d_cbct/d_ios) và độ trải SVD."""
+    spread = min(_landmark_spread_ratio(src), _landmark_spread_ratio(dst))
+    if len(src) < 3:
+        return float("nan"), None, spread
+
+    src_c = src - np.mean(src, axis=0, keepdims=True)
+    dst_c = dst - np.mean(dst, axis=0, keepdims=True)
+    src_var = float(np.sum(src_c ** 2))
+    if src_var <= 1e-24:
+        return float("nan"), None, spread
+
+    cov = src_c.T @ dst_c
+    u, sv, vt = np.linalg.svd(cov)
+    r_unc = vt.T @ u.T
+    det_unc = float(np.linalg.det(r_unc))
+
+    # Nếu tập điểm suy biến phẳng hoàn toàn (rank <= 2), dấu định thức của thành phần nullspace
+    # không phản ánh phản chiếu 3D; chuẩn hóa về +1.0 để tránh báo nhầm phản chiếu.
+    if sv[0] <= 1e-12 or sv[2] <= 1e-10 * sv[0]:
+        det_unc = 1.0
+
+    d_sign = 1.0 if det_unc >= 0.0 else -1.0
+    s_diag = np.array([1.0, 1.0, d_sign], dtype=np.float64)
+    estimated_scale = float(np.sum(sv * s_diag) / src_var)
+    if not math.isfinite(estimated_scale) or estimated_scale <= 0.0:
+        return det_unc, None, spread
+    return det_unc, estimated_scale, spread
+
+
+def _fit_initial_kabsch_with_loo(
+    src: np.ndarray,
+    dst: np.ndarray,
+    *,
+    min_keep: int,
+    min_spread_ratio: float,
+) -> np.ndarray:
+    """Khởi tạo cứng SE(3) theo Kabsch có lọc outlier leave-one-out kiểu AREG."""
+    keep = list(range(len(src)))
+    floor_keep = max(_LOO_MIN_KEPT, min_keep)
+    t_mat = _kabsch_se3(src[keep], dst[keep])
+
+    while len(keep) > floor_keep:
+        pred = apply_transform(t_mat, src[keep])
+        res = np.linalg.norm(pred - dst[keep], axis=1)
+        rms = float(np.sqrt(np.mean(res ** 2)))
+        if rms <= 1e-9:
+            break
+
+        best_pos = -1
+        best_rms = rms
+        best_loo_err = 0.0
+        best_mat = t_mat
+        for pos in range(len(keep)):
+            cand = keep[:pos] + keep[pos + 1 :]
+            if min(_landmark_spread_ratio(src[cand]), _landmark_spread_ratio(dst[cand])) < min_spread_ratio:
+                continue
+            cand_mat = _kabsch_se3(src[cand], dst[cand])
+            cand_pred = apply_transform(cand_mat, src[cand])
+            cand_rms = _rms_distance(cand_pred, dst[cand])
+            if cand_rms < best_rms:
+                best_rms = cand_rms
+                best_pos = pos
+                best_mat = cand_mat
+                # Dùng sai số dự đoán ngoài mẫu (LOO residual) để tránh hiệu ứng che khuất do đòn bẩy cao
+                dropped_idx = keep[pos]
+                loo_pred = apply_transform(cand_mat, src[dropped_idx : dropped_idx + 1])[0]
+                best_loo_err = float(np.linalg.norm(loo_pred - dst[dropped_idx]))
+
+        if (
+            best_pos >= 0
+            and best_loo_err > _LOO_OUTLIER_FLOOR_MM
+            and best_rms <= _LOO_OUTLIER_IMPROVEMENT * rms
+        ):
+            keep.pop(best_pos)
+            t_mat = best_mat
+        else:
+            break
+
+    return _orthonormalize_se3(t_mat, name="T_init")
+
+
+# ---------------------------------------------------------------------------
+# Cắt ROI CBCT & trích bề mặt răng bất biến dịch chuyển/tỷ lệ cường độ
+# ---------------------------------------------------------------------------
+def _crop_volume_roi(
+    vol: Volume,
+    vol_affine: np.ndarray,
+    points_lps: np.ndarray,
+    *,
+    margin_mm: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cắt mảng ROI float32 quanh hộp bao ``points_lps ± margin_mm`` (không cấp phát toàn volume)."""
+    nk, nj, ni = vol.data.shape
+    p_min = np.min(points_lps, axis=0) - float(margin_mm)
+    p_max = np.max(points_lps, axis=0) + float(margin_mm)
+
+    corners = np.array(
+        [
+            [x, y, z]
+            for x in (p_min[0], p_max[0])
+            for y in (p_min[1], p_max[1])
+            for z in (p_min[2], p_max[2])
+        ],
+        dtype=np.float64,
+    )
+    inv_aff = np.linalg.inv(vol_affine)
+    corners_h = np.c_[corners, np.ones(len(corners), dtype=np.float64)]
+    corners_ijk = (inv_aff @ corners_h.T).T[:, :3]
+
+    i_min = max(0, int(math.floor(float(np.min(corners_ijk[:, 0])))))
+    i_max = min(ni, int(math.ceil(float(np.max(corners_ijk[:, 0])))) + 1)
+    j_min = max(0, int(math.floor(float(np.min(corners_ijk[:, 1])))))
+    j_max = min(nj, int(math.ceil(float(np.max(corners_ijk[:, 1])))) + 1)
+    k_min = max(0, int(math.floor(float(np.min(corners_ijk[:, 2])))))
+    k_max = min(nk, int(math.ceil(float(np.max(corners_ijk[:, 2])))) + 1)
+
+    if (i_max - i_min) < 3 or (j_max - j_min) < 3 or (k_max - k_min) < 3:
+        raise RegistrationError("Vùng ROI quanh landmark/IOS nằm ngoài FOV của volume CBCT")
+
+    roi = np.asarray(vol.data[k_min:k_max, j_min:j_max, i_min:i_max], dtype=np.float32)
+    if not np.all(np.isfinite(roi)):
+        raise RegistrationError("Volume CBCT chứa giá trị NaN hoặc Inf trong vùng ROI")
+
+    roi_affine = vol_affine.copy()
+    offset_ijk = np.array([float(i_min), float(j_min), float(k_min), 1.0], dtype=np.float64)
+    roi_affine[:3, 3] = (vol_affine @ offset_ijk)[:3]
+    return roi, roi_affine
+
+
+def _build_ellipsoid_struct(spacing: tuple[float, float, float], radius_mm: float) -> np.ndarray:
+    """Tạo phần tử cấu trúc 3D hình cầu bán kính vật lý ``radius_mm`` theo thứ tự trục (k, j, i)."""
+    sx, sy, sz = spacing
+    rk = max(1, int(math.ceil(radius_mm / sz)))
+    rj = max(1, int(math.ceil(radius_mm / sy)))
+    ri = max(1, int(math.ceil(radius_mm / sx)))
+    zk, yj, xi = np.ogrid[-rk : rk + 1, -rj : rj + 1, -ri : ri + 1]
+    dist2 = (zk * sz) ** 2 + (yj * sy) ** 2 + (xi * sx) ** 2
+    struct = dist2 <= (radius_mm ** 2 + 1e-9)
+    struct[rk, rj, ri] = True
+    return struct
+
+
+def _estimate_iso_and_metal_mask(
+    roi: np.ndarray,
+    roi_affine: np.ndarray,
+    spacing: tuple[float, float, float],
+    fit_landmarks_cbct: np.ndarray,
+    metal_gray_threshold: float | None,
+) -> tuple[float, float, np.ndarray, np.ndarray] | None:
+    """Ước lượng mức isosurface men răng và mặt nạ kim loại bất biến dịch chuyển/tỷ lệ cường độ.
+
+    Không hardcode bất kỳ hằng số HU hay giá trị xám cố định nào (vd 3000, 400, -300..300).
+    Trả về ``(iso_level, enamel_est, metal_raw_mask, valid_surface_mask)`` hoặc ``None`` nếu
+    không thể phân tách bề mặt men răng khỏi nền.
+    """
+    rk, rj, ri = roi.shape
+    sx, sy, sz = spacing
+    inv_aff = np.linalg.inv(roi_affine)
+    lm_h = np.c_[fit_landmarks_cbct, np.ones(len(fit_landmarks_cbct), dtype=np.float64)]
+    lm_ijk = (inv_aff @ lm_h.T).T[:, :3]
+
+    r_hi_i = max(1, int(math.ceil(_ENAMEL_PROBE_RADIUS_MM / sx)))
+    r_hi_j = max(1, int(math.ceil(_ENAMEL_PROBE_RADIUS_MM / sy)))
+    r_hi_k = max(1, int(math.ceil(_ENAMEL_PROBE_RADIUS_MM / sz)))
+
+    r_lo_i = max(2, int(math.ceil(_BG_PROBE_RADIUS_MM / sx)))
+    r_lo_j = max(2, int(math.ceil(_BG_PROBE_RADIUS_MM / sy)))
+    r_lo_k = max(2, int(math.ceil(_BG_PROBE_RADIUS_MM / sz)))
+
+    explicit_metal: np.ndarray | None = (
+        (roi >= float(metal_gray_threshold)) if metal_gray_threshold is not None else None
+    )
+
+    hi_samples: list[float] = []
+    lo_samples: list[float] = []
+    for i_f, j_f, k_f in lm_ijk:
+        ci = int(round(float(i_f)))
+        cj = int(round(float(j_f)))
+        ck = int(round(float(k_f)))
+        if ci < 0 or ci >= ri or cj < 0 or cj >= rj or ck < 0 or ck >= rk:
+            continue
+
+        k0_hi, k1_hi = max(0, ck - r_hi_k), min(rk, ck + r_hi_k + 1)
+        j0_hi, j1_hi = max(0, cj - r_hi_j), min(rj, cj + r_hi_j + 1)
+        i0_hi, i1_hi = max(0, ci - r_hi_i), min(ri, ci + r_hi_i + 1)
+        sub_hi = roi[k0_hi:k1_hi, j0_hi:j1_hi, i0_hi:i1_hi]
+        if explicit_metal is not None:
+            sub_hi_metal = explicit_metal[k0_hi:k1_hi, j0_hi:j1_hi, i0_hi:i1_hi]
+            # Bỏ qua landmark nằm trực tiếp trên hoặc sát lõi kim loại khi ước lượng cường độ men
+            if float(np.mean(sub_hi_metal)) > 0.10:
+                continue
+            sub_hi_vals = sub_hi[~sub_hi_metal]
+        else:
+            sub_hi_vals = sub_hi.ravel()
+        if sub_hi_vals.size < 8:
+            continue
+
+        k0_lo, k1_lo = max(0, ck - r_lo_k), min(rk, ck + r_lo_k + 1)
+        j0_lo, j1_lo = max(0, cj - r_lo_j), min(rj, cj + r_lo_j + 1)
+        i0_lo, i1_lo = max(0, ci - r_lo_i), min(ri, ci + r_lo_i + 1)
+        sub_lo = roi[k0_lo:k1_lo, j0_lo:j1_lo, i0_lo:i1_lo]
+        if explicit_metal is not None:
+            sub_lo_vals = sub_lo[~explicit_metal[k0_lo:k1_lo, j0_lo:j1_lo, i0_lo:i1_lo]]
+        else:
+            sub_lo_vals = sub_lo.ravel()
+        if sub_lo_vals.size < 8:
+            continue
+
+        hi_samples.append(float(np.percentile(sub_hi_vals, 95)))
+        lo_samples.append(float(np.percentile(sub_lo_vals, 25)))
+
+    if not hi_samples:
+        return None
+
+    hi_arr = np.asarray(hi_samples, dtype=np.float64)
+    lo_arr = np.asarray(lo_samples, dtype=np.float64)
+
+    med_hi = float(np.median(hi_arr))
+    med_lo = float(np.median(lo_arr))
+    raw_contrast = med_hi - med_lo
+    if raw_contrast <= 1e-6:
+        return None
+
+    # Loại bỏ các landmark probe rơi vào lõi kim loại cao bất thường so với trung vị men răng
+    mad_hi = float(np.median(np.abs(hi_arr - med_hi)))
+    clean_probe_cap = med_hi + max(0.30 * raw_contrast, 6.0 * 1.4826 * mad_hi)
+    clean_lm = hi_arr <= clean_probe_cap
+    if np.any(clean_lm):
+        enamel_est = float(np.median(hi_arr[clean_lm]))
+        bg_est = float(np.median(lo_arr[clean_lm]))
+        enamel_mad = float(np.median(np.abs(hi_arr[clean_lm] - enamel_est)))
+    else:
+        enamel_est = med_hi
+        bg_est = med_lo
+        enamel_mad = mad_hi
+
+    contrast = enamel_est - bg_est
+    if contrast <= 1e-6:
+        return None
+
+    iso_level = 0.5 * (enamel_est + bg_est)
+
+    if explicit_metal is not None:
+        metal_raw = explicit_metal
+    else:
+        # Ngưỡng ngoại lai kim loại hoàn toàn bất biến theo phép biến đổi cường độ a*I + b (a > 0)
+        auto_metal_thresh = enamel_est + max(0.30 * contrast, 6.0 * 1.4826 * enamel_mad)
+        metal_raw = roi >= float(auto_metal_thresh)
+
+    if np.any(metal_raw):
+        halo_struct = _build_ellipsoid_struct(spacing, _METAL_HALO_MM)
+        metal_dilated = binary_dilation(metal_raw, structure=halo_struct)
+        valid_mask = ~metal_dilated
+    else:
+        valid_mask = np.ones(roi.shape, dtype=bool)
+
+    return iso_level, enamel_est, metal_raw, valid_mask
+
+
+def _extract_cbct_surface_from_volume(
+    vol: Volume,
+    vol_affine: np.ndarray,
+    spacing: tuple[float, float, float],
+    roi_anchor_points_lps: np.ndarray,
+    fit_landmarks_cbct: np.ndarray,
+    metal_gray_threshold: float | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Trích điểm bề mặt sub-voxel và pháp tuyến ngoài CBCT_LPS từ ROI volume thuần numpy/scipy."""
+    roi, roi_affine = _crop_volume_roi(
+        vol,
+        vol_affine,
+        roi_anchor_points_lps,
+        margin_mm=_VOLUME_ROI_MARGIN_MM,
+    )
+
+    est = _estimate_iso_and_metal_mask(
+        roi,
+        roi_affine,
+        spacing,
+        fit_landmarks_cbct,
+        metal_gray_threshold,
+    )
+    if est is None:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+
+    iso_level, enamel_est, metal_raw, valid_mask = est
+    if not np.any(valid_mask):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+
+    # Kẹp cường độ lõi kim loại về mức men răng TRƯỚC khi làm mượt để tránh loang giá trị cao
+    roi_clean = np.where(metal_raw, np.float32(enamel_est), roi) if np.any(metal_raw) else roi
+
+    sx, sy, sz = spacing
+    sigma_kji = (
+        _VOLUME_SMOOTH_SIGMA_MM / sz,
+        _VOLUME_SMOOTH_SIGMA_MM / sy,
+        _VOLUME_SMOOTH_SIGMA_MM / sx,
+    )
+    roi_smooth = gaussian_filter(roi_clean, sigma=sigma_kji, mode="nearest")
+    field = roi_smooth - np.float32(iso_level)
+
+    # Gradient theo chỉ số voxel (k, j, i)
+    gk, gj, gi = np.gradient(roi_smooth)
+    above = field >= 0.0
+
+    ijk_parts: list[np.ndarray] = []
+    grad_parts: list[np.ndarray] = []
+
+    def _collect_axis_crossings(axis: int) -> None:
+        if axis == 2:
+            # Cạnh dọc trục i (col)
+            cross = (above[:, :, :-1] != above[:, :, 1:]) & valid_mask[:, :, :-1] & valid_mask[:, :, 1:]
+            ks, js, is_ = np.nonzero(cross)
+            if ks.size == 0:
+                return
+            f0 = field[ks, js, is_].astype(np.float64)
+            f1 = field[ks, js, is_ + 1].astype(np.float64)
+            denom = f0 - f1
+            safe = np.abs(denom) > 1e-12
+            ks, js, is_, f0, denom = ks[safe], js[safe], is_[safe], f0[safe], denom[safe]
+            if ks.size == 0:
+                return
+            t = np.clip(f0 / denom, 0.0, 1.0)
+            i_c = is_.astype(np.float64) + t
+            j_c = js.astype(np.float64)
+            k_c = ks.astype(np.float64)
+            g_i = (1.0 - t) * gi[ks, js, is_] + t * gi[ks, js, is_ + 1]
+            g_j = (1.0 - t) * gj[ks, js, is_] + t * gj[ks, js, is_ + 1]
+            g_k = (1.0 - t) * gk[ks, js, is_] + t * gk[ks, js, is_ + 1]
+        elif axis == 1:
+            # Cạnh dọc trục j (row)
+            cross = (above[:, :-1, :] != above[:, 1:, :]) & valid_mask[:, :-1, :] & valid_mask[:, 1:, :]
+            ks, js, is_ = np.nonzero(cross)
+            if ks.size == 0:
+                return
+            f0 = field[ks, js, is_].astype(np.float64)
+            f1 = field[ks, js + 1, is_].astype(np.float64)
+            denom = f0 - f1
+            safe = np.abs(denom) > 1e-12
+            ks, js, is_, f0, denom = ks[safe], js[safe], is_[safe], f0[safe], denom[safe]
+            if ks.size == 0:
+                return
+            t = np.clip(f0 / denom, 0.0, 1.0)
+            i_c = is_.astype(np.float64)
+            j_c = js.astype(np.float64) + t
+            k_c = ks.astype(np.float64)
+            g_i = (1.0 - t) * gi[ks, js, is_] + t * gi[ks, js + 1, is_]
+            g_j = (1.0 - t) * gj[ks, js, is_] + t * gj[ks, js + 1, is_]
+            g_k = (1.0 - t) * gk[ks, js, is_] + t * gk[ks, js + 1, is_]
+        else:
+            # Cạnh dọc trục k (slice)
+            cross = (above[:-1, :, :] != above[1:, :, :]) & valid_mask[:-1, :, :] & valid_mask[1:, :, :]
+            ks, js, is_ = np.nonzero(cross)
+            if ks.size == 0:
+                return
+            f0 = field[ks, js, is_].astype(np.float64)
+            f1 = field[ks + 1, js, is_].astype(np.float64)
+            denom = f0 - f1
+            safe = np.abs(denom) > 1e-12
+            ks, js, is_, f0, denom = ks[safe], js[safe], is_[safe], f0[safe], denom[safe]
+            if ks.size == 0:
+                return
+            t = np.clip(f0 / denom, 0.0, 1.0)
+            i_c = is_.astype(np.float64)
+            j_c = js.astype(np.float64)
+            k_c = ks.astype(np.float64) + t
+            g_i = (1.0 - t) * gi[ks, js, is_] + t * gi[ks + 1, js, is_]
+            g_j = (1.0 - t) * gj[ks, js, is_] + t * gj[ks + 1, js, is_]
+            g_k = (1.0 - t) * gk[ks, js, is_] + t * gk[ks + 1, js, is_]
+
+        ijk_parts.append(np.column_stack((i_c, j_c, k_c)))
+        grad_parts.append(np.column_stack((g_i, g_j, g_k)))
+
+    _collect_axis_crossings(2)
+    _collect_axis_crossings(1)
+    _collect_axis_crossings(0)
+
+    if not ijk_parts:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+
+    ijk_all = np.vstack(ijk_parts)
+    grad_ijk = np.vstack(grad_parts)
+
+    # Đưa tọa độ sub-voxel sang CBCT_LPS (mm): p_lps = ijk @ A^T + b
+    a_mat = roi_affine[:3, :3]
+    pts_lps = ijk_all @ a_mat.T + roi_affine[:3, 3][None, :]
+
+    # Đưa gradient hiệp biến sang CBCT_LPS: (grad_x)^T = (grad_u)^T @ A^{-1}; pháp tuyến ngoài = -grad_x / ||grad_x||
+    inv_a = np.linalg.inv(a_mat)
+    grad_lps = grad_ijk @ inv_a
+    grad_mag = np.linalg.norm(grad_lps, axis=1)
+
+    # Lọc bỏ các điểm cắt giả do nhiễu phẳng (gradient cực nhỏ so với phân vị trên của bề mặt)
+    positive_mag = grad_mag[grad_mag > 1e-12]
+    if positive_mag.size < 6:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    min_grad = 0.15 * float(np.percentile(positive_mag, 75))
+    keep = grad_mag >= max(min_grad, 1e-12)
+    if int(np.sum(keep)) < 6:
+        keep = grad_mag > 1e-12
+
+    pts_lps = pts_lps[keep]
+    normals_lps = -grad_lps[keep] / grad_mag[keep, None]
+    return pts_lps, normals_lps
+
+
+# ---------------------------------------------------------------------------
+# ICP Point-to-Plane hai chiều pháp tuyến kháng ngoại lai (thuần numpy + scipy)
+# ---------------------------------------------------------------------------
+def _point_to_plane_step(
+    src_in: np.ndarray,
+    dst_in: np.ndarray,
+    dst_n_in: np.ndarray,
+    weights: np.ndarray,
+    max_trans_mm: float,
+) -> np.ndarray:
+    """Giải 1 bước ICP point-to-plane có trọng số IRLS, fallback về Kabsch có trọng số nếu suy biến."""
+    w_sum = float(np.sum(weights))
+    if w_sum <= 1e-15 or len(src_in) < 6:
+        return _kabsch_se3(src_in, dst_in, weights=weights)
+
+    centroid = np.sum(src_in * weights[:, None], axis=0) / w_sum
+    dp = src_in - centroid[None, :]
+    cross = np.cross(dp, dst_n_in)
+    a_mat = np.hstack((cross, dst_n_in))
+    rhs = np.einsum("ij,ij->i", dst_in - src_in, dst_n_in)
+
+    sqrt_w = np.sqrt(np.maximum(weights, 0.0))
+    aw = a_mat * sqrt_w[:, None]
+    bw = rhs * sqrt_w
+
+    sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
+    if rank < 6 or not np.all(np.isfinite(sol)):
+        return _kabsch_se3(src_in, dst_in, weights=weights)
+
+    omega = sol[:3]
+    t_centered = sol[3:]
+    rot_norm = float(np.linalg.norm(omega))
+    if rot_norm > _ICP_MAX_ROT_STEP_RAD:
+        return _kabsch_se3(src_in, dst_in, weights=weights)
+
+    r_delta = Rotation.from_rotvec(omega).as_matrix()
+    t_delta = (centroid - r_delta @ centroid) + t_centered
+    if float(np.linalg.norm(t_delta)) > max_trans_mm:
+        return _kabsch_se3(src_in, dst_in, weights=weights)
+
+    delta = np.eye(4, dtype=np.float64)
+    delta[:3, :3] = r_delta
+    delta[:3, 3] = t_delta
+    return _orthonormalize_se3(delta, name="icp_delta")
+
+
+def _compute_irls_weights(residuals: np.ndarray, *, use_tukey: bool) -> np.ndarray:
+    """Trọng số kháng ngoại lai IRLS (Huber ở pha thô, Tukey biweight ở pha tinh)."""
+    abs_r = np.abs(residuals)
+    sigma = max(1.4826 * float(np.median(abs_r)), 0.05)
+    if use_tukey:
+        u = abs_r / (4.685 * sigma)
+        w = np.where(u < 1.0, (1.0 - u ** 2) ** 2, 0.0)
+        if int(np.sum(w > 1e-6)) >= 6:
+            return w
+    # Fallback sang Huber để luôn giữ đủ điểm
+    k = 1.5 * sigma
+    return np.where(abs_r <= k, 1.0, k / np.maximum(abs_r, 1e-12))
+
+
+def _icp_single_sign(
+    src_pts: np.ndarray,
+    src_normals: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+    tree: cKDTree,
+    normal_sign: float,
+) -> tuple[np.ndarray, bool, float, float | None, int]:
+    """Chạy ICP đa mức bán kính cho một chiều pháp tuyến (``+1.0`` hoặc ``-1.0``)."""
+    t_icp = np.eye(4, dtype=np.float64)
+    converged = False
+
+    n_stages = len(_ICP_STAGES_MM)
+    for stage_idx, (max_dist, max_iters) in enumerate(_ICP_STAGES_MM):
+        is_final_stage = stage_idx == (n_stages - 1)
+        use_tukey = stage_idx >= 1
+        settled = 0
+        shift_tol = _ICP_SETTLED_SHIFT_MM if is_final_stage else (5.0 * _ICP_SETTLED_SHIFT_MM)
+        settled_needed = _ICP_SETTLED_ITERS if is_final_stage else 2
+
+        for _ in range(max_iters):
+            r_cur = t_icp[:3, :3]
+            t_cur = t_icp[:3, 3]
+            p_cur = src_pts @ r_cur.T + t_cur[None, :]
+            n_cur = src_normals @ r_cur.T
+
+            dists, idx = tree.query(p_cur, k=1)
+            q_match = dst_pts[idx]
+            n_match = normal_sign * dst_normals[idx]
+            cos_ang = np.einsum("ij,ij->i", n_cur, n_match)
+            valid = (dists < max_dist) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+            if int(np.sum(valid)) < 6:
+                break
+
+            p_in = p_cur[valid]
+            q_in = q_match[valid]
+            n_in = n_match[valid]
+            r_plane = np.einsum("ij,ij->i", q_in - p_in, n_in)
+            weights = _compute_irls_weights(r_plane, use_tukey=use_tukey)
+
+            delta = _point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_dist)
+            t_next = _orthonormalize_se3(delta @ t_icp, name="icp_accum")
+
+            p_next = src_pts @ t_next[:3, :3].T + t_next[:3, 3][None, :]
+            max_shift = float(np.max(np.linalg.norm(p_next - p_cur, axis=1)))
+            t_icp = t_next
+
+            if max_shift < shift_tol:
+                settled += 1
+                if settled >= settled_needed:
+                    if is_final_stage:
+                        converged = True
+                    break
+            else:
+                settled = 0
+
+    # Đánh giá chất lượng cuối cùng tại ngưỡng tinh (_ICP_FINAL_MAX_DIST_MM)
+    p_end = src_pts @ t_icp[:3, :3].T + t_icp[:3, 3][None, :]
+    n_end = src_normals @ t_icp[:3, :3].T
+    dists, idx = tree.query(p_end, k=1)
+    n_match = normal_sign * dst_normals[idx]
+    cos_ang = np.einsum("ij,ij->i", n_end, n_match)
+    inliers = (dists < _ICP_FINAL_MAX_DIST_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+    n_inliers = int(np.sum(inliers))
+    fitness = float(n_inliers) / float(len(src_pts))
+    rms = float(np.sqrt(np.mean(dists[inliers] ** 2))) if n_inliers >= 3 else None
+    if n_inliers < 6:
+        converged = False
+    return t_icp, converged, fitness, rms, n_inliers
+
+
+def _run_dual_winding_icp(
+    ios_pts_init: np.ndarray,
+    ios_normals_init: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+) -> tuple[np.ndarray, bool, float, float | None, float]:
+    """Thử cả hai chiều cuốn pháp tuyến ``sign ∈ {+1, -1}`` và chọn nhánh tốt nhất."""
+    if len(ios_pts_init) < 6 or len(dst_pts) < 6:
+        return np.eye(4, dtype=np.float64), False, 0.0, None, 1.0
+
+    # Giảm mẫu đều đặn xác định nếu lưới IOS quá dày để giữ tốc độ trên CPU
+    if len(ios_pts_init) > _ICP_MAX_WORKING_PTS:
+        step = max(1, len(ios_pts_init) // _ICP_MAX_WORKING_PTS)
+        work_pts = ios_pts_init[::step]
+        work_normals = ios_normals_init[::step]
+    else:
+        work_pts = ios_pts_init
+        work_normals = ios_normals_init
+
+    tree = cKDTree(dst_pts)
+    best_result: tuple[np.ndarray, bool, float, float | None, float] | None = None
+    best_key: tuple[int, float, float] | None = None
+
+    for sign in (1.0, -1.0):
+        t_icp, conv, fitness, rms, n_inliers = _icp_single_sign(
+            work_pts,
+            work_normals,
+            dst_pts,
+            dst_normals,
+            tree,
+            sign,
+        )
+        valid_flag = 1 if (n_inliers >= 6 and rms is not None) else 0
+        key = (valid_flag, round(fitness, 3), -(rms if rms is not None else float("inf")))
+        if best_key is None or key > best_key:
+            best_key = key
+            best_result = (t_icp, conv, fitness, rms, sign)
+
+    assert best_result is not None
+    t_best, conv_best, _, _, sign_best = best_result
+
+    # Tính fitness và surface_rms_mm cuối trên toàn bộ đỉnh IOS hợp lệ (không giảm mẫu)
+    p_all = ios_pts_init @ t_best[:3, :3].T + t_best[:3, 3][None, :]
+    n_all = ios_normals_init @ t_best[:3, :3].T
+    dists, idx = tree.query(p_all, k=1)
+    cos_ang = np.einsum("ij,ij->i", n_all, sign_best * dst_normals[idx])
+    inliers = (dists < _ICP_FINAL_MAX_DIST_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+    n_in = int(np.sum(inliers))
+    full_fitness = float(n_in) / float(len(ios_pts_init))
+    full_rms = float(np.sqrt(np.mean(dists[inliers] ** 2))) if n_in >= 3 else None
+    if n_in < 6:
+        conv_best = False
+    return t_best, conv_best, full_fitness, full_rms, sign_best
+
+
+# ---------------------------------------------------------------------------
+# API công khai
+# ---------------------------------------------------------------------------
 def evaluate_registration_gates(
     *,
     config: RegistrationConfig,
@@ -145,35 +980,94 @@ def evaluate_registration_gates(
     require_heldout_tre: bool = False,
     icp_converged: bool | None = None,
 ) -> GateReport:
-    """Đánh giá toàn bộ cổng chất lượng registration theo chính sách fail-closed.
+    """Đánh giá toàn bộ cổng chất lượng registration theo chính sách fail-closed."""
+    _validate_config(config)
+    if not _is_bool(require_heldout_tre):
+        raise RegistrationError(f"require_heldout_tre phải là bool, nhận {require_heldout_tre!r}")
 
-    Hợp đồng kiểm tra cho WP A3-03:
-    - Kiểm tra tính hợp lệ của ``config`` (không nhận ``bool``, mọi ngưỡng hữu hạn,
-      không âm, ``0 < min_icp_fitness <= 1``, ``min_landmark_pairs >= 3``,
-      ``0 < min_landmark_spread_ratio <= 1``, ``min_reference_teeth >= 1``) -> sai
-      raise :class:`RegistrationError`.
-    - Chặn phản chiếu / mất trực chuẩn: ``det_rotation`` phải hữu hạn và thỏa
-      ``det_rotation > 0`` và ``|det_rotation - 1| <= 1e-4``.
-    - Chặn sai tỷ lệ / sai đơn vị (đối xứng theo chiều ``s = d_cbct / d_ios``):
-      ``estimated_scale is None`` hoặc không hữu hạn hoặc ``estimated_scale <= 0``
-      hoặc ``max(estimated_scale, 1.0 / estimated_scale) - 1.0 > config.max_scale_deviation``.
-    - Chặn thiếu landmark hoặc thẳng hàng: ``landmark_pairs < config.min_landmark_pairs``
-      hoặc ``landmark_spread_ratio is None`` hoặc không hữu hạn hoặc
-      ``landmark_spread_ratio < config.min_landmark_spread_ratio``.
-    - Chặn thiếu răng tham chiếu: khi ``reference_tooth_count is not None`` và
-      ``reference_tooth_count < config.min_reference_teeth``.
-    - Chặn ICP kém chất lượng / trôi landmark / không hội tụ: kiểm tra
-      ``icp_fitness`` hữu hạn và ``>= config.min_icp_fitness``,
-      ``surface_rms_mm`` hữu hạn và ``<= config.max_surface_rms_mm``,
-      ``landmark_drift_mm`` hữu hạn và ``<= config.max_landmark_drift_mm``,
-      và ``icp_converged`` khác ``False`` (nếu truyền).
-    - Chặn TRE trên landmark giữ lại: khi ``heldout_tre_mm is not None`` thì phải
-      hữu hạn và ``<= config.max_heldout_tre_mm`` (KHÔNG cho phép ``surface_rms_mm``
-      thấp che lấp ``heldout_tre_mm`` cao); nếu ``require_heldout_tre=True`` mà
-      ``heldout_tre_mm is None`` thì fail closed.
-    - Mọi tham số ``None`` / ``NaN`` / ``Inf`` trên các metric bắt buộc đều fail closed.
-    """
-    raise NotImplementedError("WP A3-03 (ivn/reg.py) not implemented yet")
+    failed: list[str] = []
+
+    det_val = _try_finite_float(det_rotation)
+    if det_val is None or det_val <= 0.0 or abs(det_val - 1.0) > _DET_TOL:
+        failed.append("det_rotation")
+
+    scale_val = _try_finite_float(estimated_scale)
+    scale_dev: float | None = None
+    if scale_val is None or scale_val <= 0.0:
+        failed.append("scale_deviation")
+    else:
+        scale_dev = max(scale_val, 1.0 / scale_val) - 1.0
+        if scale_dev > float(config.max_scale_deviation):
+            failed.append("scale_deviation")
+
+    pairs_val = _try_strict_int(landmark_pairs)
+    if pairs_val is None or pairs_val < int(config.min_landmark_pairs):
+        failed.append("landmark_pairs")
+
+    spread_val = _try_finite_float(landmark_spread_ratio)
+    if (
+        spread_val is None
+        or spread_val < 0.0
+        or spread_val > 1.0 + 1e-9
+        or spread_val < float(config.min_landmark_spread_ratio)
+    ):
+        failed.append("landmark_spread_ratio")
+
+    teeth_val: int | None = None
+    if reference_tooth_count is not None:
+        teeth_val = _try_strict_int(reference_tooth_count)
+        if teeth_val is None or teeth_val < int(config.min_reference_teeth):
+            failed.append("reference_tooth_count")
+
+    conv_val: bool | None = None
+    if icp_converged is not None:
+        if not _is_bool(icp_converged):
+            failed.append("icp_converged")
+        else:
+            conv_val = bool(icp_converged)
+            if not conv_val:
+                failed.append("icp_converged")
+
+    fitness_val = _try_finite_float(icp_fitness)
+    if (
+        fitness_val is None
+        or fitness_val < 0.0
+        or fitness_val > 1.0
+        or fitness_val < float(config.min_icp_fitness)
+    ):
+        failed.append("icp_fitness")
+
+    rms_val = _try_finite_float(surface_rms_mm)
+    if rms_val is None or rms_val < 0.0 or rms_val > float(config.max_surface_rms_mm):
+        failed.append("surface_rms_mm")
+
+    drift_val = _try_finite_float(landmark_drift_mm)
+    if drift_val is None or drift_val < 0.0 or drift_val > float(config.max_landmark_drift_mm):
+        failed.append("landmark_drift_mm")
+
+    tre_val: float | None = None
+    if heldout_tre_mm is None:
+        if bool(require_heldout_tre):
+            failed.append("heldout_tre_mm")
+    else:
+        tre_val = _try_finite_float(heldout_tre_mm)
+        if tre_val is None or tre_val < 0.0 or tre_val > float(config.max_heldout_tre_mm):
+            failed.append("heldout_tre_mm")
+
+    metrics: dict[str, float | int | bool | None] = {
+        "det_rotation": det_val,
+        "estimated_scale": scale_val,
+        "scale_deviation": scale_dev,
+        "landmark_pairs": pairs_val,
+        "landmark_spread_ratio": spread_val,
+        "reference_tooth_count": teeth_val,
+        "icp_converged": conv_val,
+        "icp_fitness": fitness_val,
+        "surface_rms_mm": rms_val,
+        "landmark_drift_mm": drift_val,
+        "heldout_tre_mm": tre_val,
+    }
+    return GateReport(passed=(len(failed) == 0), failed_gates=tuple(failed), metrics=metrics)
 
 
 def register_ios_to_cbct(
@@ -187,45 +1081,216 @@ def register_ios_to_cbct(
     eval_landmarks_ios: np.ndarray | None = None,
     eval_landmarks_cbct: np.ndarray | None = None,
     reference_tooth_count: int | None = None,
+    metal_gray_threshold: float | None = None,
 ) -> RegistrationResult:
     """Đăng ký cứng (rigid SE(3)) lưới IOS vào CBCT trong hệ tọa độ ``CBCT_LPS`` (mm).
 
-    Hợp đồng vào/ra cho WP A3-03:
-    - ``ios_vertices`` ``(N, 3)`` float, ``ios_faces`` ``(M, 3)`` int: kiểm tra
-      tính hữu hạn (không ``NaN``/``Inf``) và không rỗng; vi phạm -> raise
-      :class:`RegistrationError`.
-    - ``cbct_volume_or_surface``: chấp nhận :class:`ivn.geom.dicom_io.Volume`
-      (đã ở hệ ``CBCT_LPS`` mm) hoặc tuple ``(cbct_vertices, cbct_faces)`` trong
-      ``CBCT_LPS`` (mm). Nếu rỗng, ``NaN``/``Inf``, sai shape hoặc chỉ số đỉnh vượt
-      biên -> raise :class:`RegistrationError`. Nếu là ``Volume``, phải cắt ROI trước
-      khi trích bề mặt (tuân thủ ENVIRONMENT.md §2.8) và chống nhiễu kim loại (>3000 HU).
-    - ``fit_landmarks_ios``, ``fit_landmarks_cbct``: các mảng ``(K, 3)`` hữu hạn,
-      cùng số điểm ``K`` và cùng thứ tự cặp; lệch shape/số cặp hoặc cấu hình ``config``
-      không hợp lệ -> raise :class:`RegistrationError`.
-    - ``eval_landmarks_ios``, ``eval_landmarks_cbct``: phải cùng là ``None`` hoặc cùng
-      được truyền với shape ``(K_eval, 3)`` khớp nhau và hữu hạn; chỉ truyền một phía
-      hoặc lệch số điểm -> raise :class:`RegistrationError`. TUYỆT ĐỐI không dùng
-      ``eval_landmarks_*`` trong tối ưu/fitting (kết quả ``transform_ios_to_cbct``
-      phải bất biến khi bỏ trống ``eval_landmarks_*``).
-    - Quy trình tối thiểu khi implement (A3-03):
-      1. Ước lượng ``estimated_scale`` và kiểm định phản chiếu (``det_rotation``
-         từ căn chỉnh trực giao không ràng buộc) + độ trải SVD của landmark.
-      2. Tiền căn chỉnh cứng (Kabsch / Umeyama có loại outlier kiểu leave-one-out
-         khi đủ cặp điểm) chỉ dùng ``fit_landmarks_*`` (TUYỆT ĐỐI không dùng
-         ``eval_landmarks_*`` vào tối ưu).
-      3. Tinh chỉnh ICP point-to-plane (thuần numpy + scipy ``cKDTree``) thử cả hai
-         chiều pháp tuyến (``sign ∈ {+1, -1}``) để chịu được lưới bị đảo chiều cuốn
-         (``invert_winding=True``), có lọc hướng pháp tuyến và kháng ngoại lai kim loại.
-      4. Kiểm chứng ma trận tổng ``T_ios_to_cbct`` qua ``ivn.frames.assert_rigid``.
-      5. Tính ``heldout_tre_mm`` (RMS khoảng cách Euclidean trên ``eval_landmarks_*``
-         nếu có, ngược lại là ``None``) và chạy :func:`evaluate_registration_gates`.
-    - Chính sách fail-closed:
-      - Dữ liệu rỗng / ``NaN`` / ``Inf`` / sai shape / tham số ``config`` phi lý
-        -> raise :class:`RegistrationError`.
-      - Vi phạm cổng chất lượng (phản chiếu, sai scale/đơn vị, thiếu răng,
-        landmark thẳng hàng, fitness thấp, drift/RMS/TRE vượt ngưỡng) -> trả
-        :class:`RegistrationResult` với ``gate.passed=False`` và ``gate.failed_gates``
-        khác rỗng (riêng trường hợp phản chiếu ``det < 0`` có thể trả ``gate.passed=False``
-        hoặc raise :class:`RegistrationError`).
+    Parameters:
+        ios_vertices: Mảng ``(N, 3)`` tọa độ đỉnh IOS (hữu hạn, không rỗng).
+        ios_faces: Mảng ``(M, 3)`` chỉ số tam giác IOS hợp lệ.
+        cbct_volume_or_surface: :class:`ivn.geom.dicom_io.Volume` trong ``CBCT_LPS``
+            (mm) hoặc tuple ``(cbct_vertices, cbct_faces)`` trong ``CBCT_LPS`` (mm).
+        fit_landmarks_ios: Mảng ``(K, 3)`` landmark khởi tạo trong hệ IOS.
+        fit_landmarks_cbct: Mảng ``(K, 3)`` landmark tương ứng trong ``CBCT_LPS`` (mm).
+        config: Cấu hình :class:`RegistrationConfig` đầy đủ 8 ngưỡng bắt buộc.
+        eval_landmarks_ios: Landmark kiểm định giữ lại phía IOS (tùy chọn, không dùng để fit).
+        eval_landmarks_cbct: Landmark kiểm định giữ lại phía CBCT (phải đi cặp với phía IOS).
+        reference_tooth_count: Số răng tham chiếu có mặt trên cung hàm (tùy chọn).
+        metal_gray_threshold: Ngưỡng giá trị xám (trong thang cường độ của ``Volume``) để
+            loại vùng kim loại trước khi trích bề mặt. Nếu ``None``, dùng ước lượng thống kê
+            bất biến dịch chuyển/tỷ lệ cường độ quanh ``fit_landmarks_cbct`` (không hardcode HU).
     """
-    raise NotImplementedError("WP A3-03 (ivn/reg.py) not implemented yet")
+    _validate_config(config)
+
+    metal_thresh: float | None = None
+    if metal_gray_threshold is not None:
+        metal_thresh = _require_finite_float(metal_gray_threshold, "metal_gray_threshold")
+
+    ref_teeth: int | None = None
+    if reference_tooth_count is not None:
+        ref_teeth = _require_strict_int(reference_tooth_count, "reference_tooth_count")
+        if ref_teeth < 0:
+            raise RegistrationError(f"reference_tooth_count không được âm, nhận {ref_teeth}")
+
+    ios_v, ios_f = _validate_mesh(ios_vertices, ios_faces, "ios")
+    fit_ios = _validate_points(fit_landmarks_ios, "fit_landmarks_ios", min_count=1)
+    fit_cbct = _validate_points(fit_landmarks_cbct, "fit_landmarks_cbct", min_count=1)
+    if fit_ios.shape != fit_cbct.shape:
+        raise RegistrationError(
+            f"fit_landmarks_ios {fit_ios.shape} và fit_landmarks_cbct {fit_cbct.shape} phải cùng shape"
+        )
+
+    # Kiểm tra hợp lệ cặp eval_landmarks_* nhưng KHÔNG sử dụng trước khi khóa transform cuối
+    if (eval_landmarks_ios is None) != (eval_landmarks_cbct is None):
+        raise RegistrationError("eval_landmarks_ios và eval_landmarks_cbct phải cùng None hoặc cùng được truyền")
+    eval_ios: np.ndarray | None = None
+    eval_cbct: np.ndarray | None = None
+    if eval_landmarks_ios is not None and eval_landmarks_cbct is not None:
+        eval_ios = _validate_points(eval_landmarks_ios, "eval_landmarks_ios", min_count=1)
+        eval_cbct = _validate_points(eval_landmarks_cbct, "eval_landmarks_cbct", min_count=1)
+        if eval_ios.shape != eval_cbct.shape:
+            raise RegistrationError(
+                f"eval_landmarks_ios {eval_ios.shape} và eval_landmarks_cbct {eval_cbct.shape} phải cùng shape"
+            )
+
+    # Kiểm tra đầu vào CBCT (Volume hoặc surface tuple)
+    is_volume = isinstance(cbct_volume_or_surface, Volume)
+    vol_affine: np.ndarray | None = None
+    vol_spacing: tuple[float, float, float] | None = None
+    cbct_verts: np.ndarray | None = None
+    cbct_faces: np.ndarray | None = None
+    if is_volume:
+        vol_affine, vol_spacing = _validate_volume(cbct_volume_or_surface)
+    elif isinstance(cbct_volume_or_surface, tuple) and len(cbct_volume_or_surface) == 2:
+        cbct_verts, cbct_faces = _validate_mesh(cbct_volume_or_surface[0], cbct_volume_or_surface[1], "cbct_surface")
+    else:
+        raise RegistrationError("cbct_volume_or_surface phải là Volume hoặc tuple (vertices, faces)")
+
+    ios_normals = _compute_vertex_normals(ios_v, ios_f)
+    valid_ios_mask = np.linalg.norm(ios_normals, axis=1) > 1e-9
+    if int(np.sum(valid_ios_mask)) < 3:
+        raise RegistrationError("Lưới IOS suy biến: không có đủ đỉnh có pháp tuyến hợp lệ")
+
+    # Bước 1: Chẩn đoán chirality, scale, độ trải và tiền căn chỉnh cứng Kabsch
+    n_pairs = int(len(fit_ios))
+    det_rotation, estimated_scale, spread_ratio = _analyze_landmarks(fit_ios, fit_cbct)
+
+    if n_pairs >= 3:
+        t_init = _kabsch_se3(fit_ios, fit_cbct)
+    else:
+        t_init = np.eye(4, dtype=np.float64)
+        assert_rigid(t_init, name="T_init_fallback")
+
+    # Bước 2: Chặn sớm nếu vi phạm điều kiện tiền ICP (phản chiếu, sai đơn vị/scale, thẳng hàng, thiếu răng/mốc)
+    pre_scale_bad = (
+        estimated_scale is None
+        or estimated_scale <= 0.0
+        or (max(estimated_scale, 1.0 / estimated_scale) - 1.0) > float(config.max_scale_deviation)
+    )
+    pre_det_bad = (not math.isfinite(det_rotation)) or det_rotation <= 0.0 or abs(det_rotation - 1.0) > _DET_TOL
+    pre_pairs_bad = n_pairs < int(config.min_landmark_pairs)
+    pre_spread_bad = spread_ratio < float(config.min_landmark_spread_ratio)
+    pre_teeth_bad = (ref_teeth is not None) and (ref_teeth < int(config.min_reference_teeth))
+
+    if pre_det_bad or pre_scale_bad or pre_pairs_bad or pre_spread_bad or pre_teeth_bad:
+        t_final = _orthonormalize_se3(t_init, name="transform_ios_to_cbct")
+        heldout_tre: float | None = None
+        if eval_ios is not None and eval_cbct is not None:
+            heldout_tre = _rms_distance(apply_transform(t_final, eval_ios), eval_cbct)
+        gate = evaluate_registration_gates(
+            config=config,
+            det_rotation=det_rotation,
+            estimated_scale=estimated_scale,
+            landmark_pairs=n_pairs,
+            landmark_spread_ratio=spread_ratio,
+            icp_fitness=None,
+            surface_rms_mm=None,
+            landmark_drift_mm=None,
+            heldout_tre_mm=heldout_tre,
+            reference_tooth_count=ref_teeth,
+            require_heldout_tre=(eval_ios is not None),
+            icp_converged=None,
+        )
+        return RegistrationResult(
+            transform_ios_to_cbct=t_final,
+            heldout_tre_mm=heldout_tre,
+            surface_rms_mm=None,
+            icp_fitness=None,
+            landmark_drift_mm=None,
+            estimated_scale=estimated_scale,
+            det_rotation=det_rotation,
+            gate=gate,
+            frame="CBCT_LPS",
+        )
+
+    # Tinh chỉnh khởi tạo bằng lọc ngoại lai leave-one-out nếu có dư cặp landmark
+    t_init = _fit_initial_kabsch_with_loo(
+        fit_ios,
+        fit_cbct,
+        min_keep=int(config.min_landmark_pairs),
+        min_spread_ratio=float(config.min_landmark_spread_ratio),
+    )
+
+    # Bước 3: Chuẩn bị bề mặt mục tiêu CBCT (cắt ROI trước nếu là Volume)
+    ios_pts_valid = ios_v[valid_ios_mask]
+    ios_normals_valid = ios_normals[valid_ios_mask]
+    ios_pts_init = apply_transform(t_init, ios_pts_valid)
+    ios_normals_init = ios_normals_valid @ t_init[:3, :3].T
+
+    if is_volume:
+        assert isinstance(cbct_volume_or_surface, Volume)
+        assert vol_affine is not None and vol_spacing is not None
+        anchor_pts = np.vstack((ios_pts_init, fit_cbct))
+        dst_pts, dst_normals = _extract_cbct_surface_from_volume(
+            cbct_volume_or_surface,
+            vol_affine,
+            vol_spacing,
+            anchor_pts,
+            fit_cbct,
+            metal_thresh,
+        )
+    else:
+        assert cbct_verts is not None and cbct_faces is not None
+        cbct_normals = _compute_vertex_normals(cbct_verts, cbct_faces)
+        valid_cbct = np.linalg.norm(cbct_normals, axis=1) > 1e-9
+        if int(np.sum(valid_cbct)) < 3:
+            raise RegistrationError("Bề mặt CBCT suy biến: không có đủ đỉnh có pháp tuyến hợp lệ")
+        all_dst_pts = cbct_verts[valid_cbct]
+        all_dst_normals = cbct_normals[valid_cbct]
+        # Cắt ROI mục tiêu quanh hộp bao IOS đã tiền căn chỉnh (giữ nguyên pháp tuyến đã tính trên toàn bề mặt)
+        box_min = np.min(ios_pts_init, axis=0) - _SURFACE_CROP_MARGIN_MM
+        box_max = np.max(ios_pts_init, axis=0) + _SURFACE_CROP_MARGIN_MM
+        in_roi = np.all((all_dst_pts >= box_min[None, :]) & (all_dst_pts <= box_max[None, :]), axis=1)
+        if int(np.sum(in_roi)) >= 6:
+            dst_pts = all_dst_pts[in_roi]
+            dst_normals = all_dst_normals[in_roi]
+        else:
+            dst_pts = all_dst_pts
+            dst_normals = all_dst_normals
+
+    # Bước 4: ICP point-to-plane hai chiều pháp tuyến kháng ngoại lai
+    t_icp, icp_converged, icp_fitness, surface_rms_mm, _ = _run_dual_winding_icp(
+        ios_pts_init,
+        ios_normals_init,
+        dst_pts,
+        dst_normals,
+    )
+
+    t_total = _orthonormalize_se3(t_icp @ t_init, name="transform_ios_to_cbct")
+
+    # Bước 5: Đo drift landmark và TRE trên eval_landmarks_* (chỉ sau khi T_total đã khóa cứng)
+    lm_init_lps = apply_transform(t_init, fit_ios)
+    lm_final_lps = apply_transform(t_total, fit_ios)
+    landmark_drift_mm = _rms_distance(lm_final_lps, lm_init_lps)
+
+    heldout_tre_mm: float | None = None
+    if eval_ios is not None and eval_cbct is not None:
+        pred_eval = apply_transform(t_total, eval_ios)
+        heldout_tre_mm = _rms_distance(pred_eval, eval_cbct)
+
+    gate = evaluate_registration_gates(
+        config=config,
+        det_rotation=det_rotation,
+        estimated_scale=estimated_scale,
+        landmark_pairs=n_pairs,
+        landmark_spread_ratio=spread_ratio,
+        icp_fitness=icp_fitness,
+        surface_rms_mm=surface_rms_mm,
+        landmark_drift_mm=landmark_drift_mm,
+        heldout_tre_mm=heldout_tre_mm,
+        reference_tooth_count=ref_teeth,
+        require_heldout_tre=(eval_ios is not None),
+        icp_converged=icp_converged,
+    )
+
+    return RegistrationResult(
+        transform_ios_to_cbct=t_total,
+        heldout_tre_mm=heldout_tre_mm,
+        surface_rms_mm=surface_rms_mm,
+        icp_fitness=icp_fitness,
+        landmark_drift_mm=landmark_drift_mm,
+        estimated_scale=estimated_scale,
+        det_rotation=det_rotation,
+        gate=gate,
+        frame="CBCT_LPS",
+    )

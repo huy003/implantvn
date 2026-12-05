@@ -63,13 +63,6 @@ COARSE_INIT_REG_CONFIG = dataclasses.replace(
     max_scale_deviation=0.08,
 )
 
-_XFAIL_A3_03 = pytest.mark.xfail(
-    strict=True,
-    reason="WP A3-03 (ivn/reg.py) not implemented yet",
-    raises=NotImplementedError,
-)
-
-
 def _unconstrained_orthogonal_det(src: np.ndarray, dst: np.ndarray) -> float:
     """Tính det(R) từ SVD Procrustes không ràng buộc det=+1 để kiểm tra chirality."""
     src_c = src - src.mean(axis=0, keepdims=True)
@@ -339,7 +332,6 @@ def test_registration_config_has_no_hidden_clinical_defaults():
 # ===========================================================================
 
 
-@_XFAIL_A3_03
 def test_contract_clean_recovery_without_eval_landmarks_proves_zero_leakage():
     p = make_ios_cbct_phantom(
         rotation_deg=(12.0, -8.0, 25.0),
@@ -377,7 +369,6 @@ def test_contract_clean_recovery_without_eval_landmarks_proves_zero_leakage():
     assert _rotation_error_deg(res.transform_ios_to_cbct[:3, :3], gt[:3, :3]) <= 1.0
 
 
-@_XFAIL_A3_03
 @pytest.mark.parametrize("use_dicom_volume", [False, True])
 def test_contract_coarse_landmark_noise_requires_icp_on_surface_and_volume(tmp_path, use_dicom_volume: bool):
     p = make_ios_cbct_phantom(
@@ -432,7 +423,6 @@ def test_contract_coarse_landmark_noise_requires_icp_on_surface_and_volume(tmp_p
     assert res.heldout_tre_mm == pytest.approx(true_tre, abs=1e-4)
 
 
-@_XFAIL_A3_03
 def test_contract_missing_tooth_and_metal_artifact_dicom_volume_still_passes(tmp_path):
     p = make_ios_cbct_phantom(
         out_dir=tmp_path / "cbct_metal",
@@ -465,7 +455,6 @@ def test_contract_missing_tooth_and_metal_artifact_dicom_volume_still_passes(tmp
     assert _rms_tre(pred_eval, p["eval_landmarks_cbct"]) <= THAM_SO_MO_MAX_TRE_MM
 
 
-@_XFAIL_A3_03
 def test_contract_inverted_winding_with_coarse_landmarks_passes_tre():
     p = make_ios_cbct_phantom(
         invert_winding=True,
@@ -496,7 +485,6 @@ def test_contract_inverted_winding_with_coarse_landmarks_passes_tre():
     assert _rms_tre(pred_eval, p["eval_landmarks_cbct"]) <= THAM_SO_MO_MAX_TRE_MM
 
 
-@_XFAIL_A3_03
 def test_contract_mirror_reflection_must_fail_gate_or_raise():
     p = make_ios_cbct_phantom(reflect=True, seed=3)
     try:
@@ -520,7 +508,6 @@ def test_contract_mirror_reflection_must_fail_gate_or_raise():
     assert res.det_rotation < 0.0
 
 
-@_XFAIL_A3_03
 def test_contract_scale_distortion_must_fail_gate():
     p = make_ios_cbct_phantom(scale_factor=1.15, seed=4)
     res = register_ios_to_cbct(
@@ -541,7 +528,6 @@ def test_contract_scale_distortion_must_fail_gate():
     assert res.estimated_scale == pytest.approx(1.0 / 1.15, rel=0.05)
 
 
-@_XFAIL_A3_03
 @pytest.mark.parametrize("bad_scale", [1000.0, 0.001, 1.0 / 25.4])
 def test_contract_unit_mismatch_must_fail_gate(bad_scale: float):
     p = make_ios_cbct_phantom(scale_factor=bad_scale, seed=5)
@@ -562,7 +548,6 @@ def test_contract_unit_mismatch_must_fail_gate(bad_scale: float):
     assert len(res.gate.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 def test_contract_too_few_reference_teeth_must_fail_gate():
     # Chỉ giữ lại 2 răng (tooth 4 và tooth 6) -> spread landmarks đạt ngưỡng nhưng tooth_count=2 < 4
     p = make_ios_cbct_phantom(missing_teeth=(0, 1, 2, 3, 5, 7, 8, 9, 10, 11), seed=6)
@@ -584,7 +569,6 @@ def test_contract_too_few_reference_teeth_must_fail_gate():
     assert len(res.gate.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 def test_contract_collinear_landmarks_must_fail_gate():
     p = make_ios_cbct_phantom(missing_teeth=(), seed=7)
     collinear_cbct = np.array(
@@ -615,7 +599,6 @@ def test_contract_collinear_landmarks_must_fail_gate():
     assert len(res.gate.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 def test_contract_fail_closed_invalid_inputs_and_config_raise_registration_error():
     p = make_ios_cbct_phantom(seed=9)
     surf = (p["cbct_surface_vertices"], p["cbct_surface_faces"])
@@ -722,14 +705,12 @@ def test_contract_fail_closed_invalid_inputs_and_config_raise_registration_error
 # ===========================================================================
 
 
-@_XFAIL_A3_03
 def test_contract_gates_pass_when_all_metrics_within_thresholds():
     report = evaluate_registration_gates(**_passing_gate_kwargs())
     assert report.passed is True
     assert report.failed_gates == ()
 
 
-@_XFAIL_A3_03
 def test_contract_gates_low_surface_rms_with_high_heldout_tre_must_fail():
     kw = _passing_gate_kwargs()
     kw["surface_rms_mm"] = 0.05  # RMS rất thấp nhưng held-out TRE vượt ngưỡng!
@@ -739,7 +720,6 @@ def test_contract_gates_low_surface_rms_with_high_heldout_tre_must_fail():
     assert len(report.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 @pytest.mark.parametrize("bad_det", [-1.0, 0.5, float("nan"), float("inf")])
 def test_contract_gates_reflection_or_non_unit_det_alone_fails(bad_det: float):
     kw = _passing_gate_kwargs()
@@ -749,7 +729,6 @@ def test_contract_gates_reflection_or_non_unit_det_alone_fails(bad_det: float):
     assert len(report.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 @pytest.mark.parametrize("bad_scale", [1.15, 1.0 / 1.15, 1000.0, 0.001, 25.4, 1.0 / 25.4])
 def test_contract_gates_scale_mismatch_alone_fails(bad_scale: float):
     kw = _passing_gate_kwargs()
@@ -759,7 +738,6 @@ def test_contract_gates_scale_mismatch_alone_fails(bad_scale: float):
     assert len(report.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 def test_contract_gates_low_icp_fitness_alone_fails():
     kw = _passing_gate_kwargs()
     kw["icp_fitness"] = THAM_SO_MO_MIN_ICP_FITNESS - 0.15
@@ -768,7 +746,6 @@ def test_contract_gates_low_icp_fitness_alone_fails():
     assert len(report.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 def test_contract_gates_high_surface_rms_alone_fails():
     kw = _passing_gate_kwargs()
     kw["surface_rms_mm"] = THAM_SO_MO_MAX_SURFACE_RMS_MM + 0.20
@@ -777,7 +754,6 @@ def test_contract_gates_high_surface_rms_alone_fails():
     assert len(report.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 def test_contract_gates_high_landmark_drift_alone_fails():
     kw = _passing_gate_kwargs()
     kw["landmark_drift_mm"] = THAM_SO_MO_MAX_LANDMARK_DRIFT_MM + 0.40
@@ -786,7 +762,6 @@ def test_contract_gates_high_landmark_drift_alone_fails():
     assert len(report.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 @pytest.mark.parametrize(
     "field,bad_val",
     [
@@ -804,7 +779,6 @@ def test_contract_gates_structural_and_convergence_gates_fail_alone(field: str, 
     assert len(report.failed_gates) >= 1
 
 
-@_XFAIL_A3_03
 @pytest.mark.parametrize(
     "field,bad_val",
     [
