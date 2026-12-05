@@ -96,13 +96,6 @@ SYNTH_COST_INPUTS = {
     },
 }
 
-_XFAIL_A7_03B = pytest.mark.xfail(
-    strict=True,
-    reason="WP A7-03b (ivn/decision/adapter.py) not implemented yet",
-    raises=NotImplementedError,
-)
-
-
 def _make_config(depths_mm: tuple[float, ...] = THAM_SO_MO_DEPTHS_MM) -> AdapterMeasurementConfig:
     return AdapterMeasurementConfig(
         error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
@@ -334,15 +327,16 @@ def test_build_candidate_stub_signature_errors_and_not_implemented(r46_std) -> N
         build_candidate("C0", plan, vol, masks)  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         build_candidate("C0", plan, vol, masks, metric_names=("clearance_canal_mm",))  # type: ignore[call-arg]
-    with pytest.raises(NotImplementedError, match="A7-03b"):
-        build_candidate(
-            "C0",
-            plan,
-            vol,
-            masks,
-            metric_names=("clearance_canal_mm",),
-            config=cfg,
-        )
+    cand = build_candidate(
+        "C0",
+        plan,
+        vol,
+        masks,
+        metric_names=("clearance_canal_mm",),
+        config=cfg,
+    )
+    assert isinstance(cand, Candidate)
+    assert cand.id == "C0"
 
 
 def test_analytic_fixtures_baseline_before_adapter(r46_std, r16_thick_mucosa) -> None:
@@ -382,7 +376,6 @@ def test_analytic_fixtures_baseline_before_adapter(r46_std, r16_thick_mucosa) ->
 # ===========================================================================
 
 
-@_XFAIL_A7_03B
 def test_r46_analytic_and_direct_geometry_equivalence(r46_std, tmp_path: Path) -> None:
     """Contract 1: R46 metrics match analytic GT AND direct core calls within +-1e-6."""
     vol, m = r46_std
@@ -563,7 +556,6 @@ def test_r46_analytic_and_direct_geometry_equivalence(r46_std, tmp_path: Path) -
     json.dumps([cand_none.to_dict(), cand_gbr.to_dict()], allow_nan=False)
 
 
-@_XFAIL_A7_03B
 def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> None:
     """Contract 2: R16 with mucosa_thickness_mm=4.0 gives RBH ≈ 5.00 mm (NOT 9.00 mm)."""
     r16 = r16_thick_mucosa
@@ -795,7 +787,6 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
     assert "C-RBH" in res.rejected["R16-SHORT"][0]
 
 
-@_XFAIL_A7_03B
 def test_fail_closed_none_on_empty_out_of_fov_mismatched_affine_and_bare_ndarray(
     r46_std, r16_thick_mucosa
 ) -> None:
@@ -1123,7 +1114,6 @@ def test_fail_closed_none_on_empty_out_of_fov_mismatched_affine_and_bare_ndarray
     assert decide([c_no_ideal], ideal_dec_cfg).no_feasible
 
 
-@_XFAIL_A7_03B
 def test_collision_and_interior_overlap_flagged_and_rejected(r46_std) -> None:
     """Contract 4: collision or enclosed structure -> clearance=0.0, effective<0, collision=True, rejected by C-COL/C-CANAL."""
     vol, m = r46_std
@@ -1199,7 +1189,6 @@ def test_collision_and_interior_overlap_flagged_and_rejected(r46_std) -> None:
         assert not any("thiếu hoặc sai chỉ số mục tiêu" in r for r in reasons)
 
 
-@_XFAIL_A7_03B
 def test_r46_asymmetric_shifted_tilted_pose_std_and_flipped(r46_std, r46_flipped) -> None:
     """Contract 5a: asymmetric off-center + 10° tilted pose detects (-x,-y,z) sign flips & tilt/offset shortcuts."""
     vol_std, m_std = r46_std
@@ -1290,7 +1279,6 @@ def test_r46_asymmetric_shifted_tilted_pose_std_and_flipped(r46_std, r46_flipped
     )
 
 
-@_XFAIL_A7_03B
 def test_flipped_lps_orientation_invariance_r46_and_r16(
     r46_std, r46_flipped, r16_thick_mucosa, r16_flipped
 ) -> None:
@@ -1394,7 +1382,6 @@ def test_flipped_lps_orientation_invariance_r46_and_r16(
     assert c_r16_off_f.metrics["platform_offset_mm"] == pytest.approx(4.0, abs=1e-6)
 
 
-@_XFAIL_A7_03B
 def test_missing_catalog_ref_sets_in_catalog_false_and_rejected(r46_std) -> None:
     """Contract 6: plan.catalog_ref=None -> in_catalog=False -> rejected by DecisionConfig C-CAT."""
     vol, m = r46_std
@@ -1441,7 +1428,6 @@ def test_missing_catalog_ref_sets_in_catalog_false_and_rejected(r46_std) -> None
     assert not any("thiếu hoặc sai chỉ số mục tiêu" in reason for reason in res.rejected["NO-CAT"])
 
 
-@_XFAIL_A7_03B
 def test_structural_invalid_inputs_and_expired_catalog_raise(r46_std) -> None:
     """Structural invalid config/inputs raise AdapterError; expired price catalog raises CostError."""
     vol, m = r46_std
