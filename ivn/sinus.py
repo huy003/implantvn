@@ -14,7 +14,10 @@ Core geometric and clinical-safety invariants:
 3. **Grid & affine integrity:** Both masks are validated via ``ivn.geom.grid``
    (``LabelMap``, ``validate_voxel_affine``, ``assert_affine_matches``) so they
    must match ``vol.data.shape``, ``dtype == bool``, and ``vol.affine``.
-   Any ``GeometryError`` is wrapped into ``SinusError``.
+   Bare ``np.ndarray`` masks without an explicit affine (``bone_affine`` /
+   ``sinus_affine``) are refused fail-closed with ``SinusError`` (matching
+   ``A4-02`` / ``ivn/geom/geometry.py``). Any ``GeometryError`` is wrapped into
+   ``SinusError``.
 4. **No hardcoded clinical thresholds or error budgets:** ``bone_threshold``,
    ``air_threshold``, and ``error_budget_mm`` are mandatory caller-supplied
    parameters sourced from clinician-approved config (CBCT gray values are not
@@ -222,12 +225,15 @@ def _unpack_and_validate_mask(
     name: str,
     *,
     explicit_affine: object = None,
+    affine_name: str | None = None,
 ) -> tuple[np.ndarray, str]:
     """Validate mask shape/dtype/non-emptiness and affine via ``ivn.geom.grid``.
 
     Accepts ``LabelMap``, any ``LabelMap``-like object with ``.data`` + ``.affine``,
-    or a bare ``np.ndarray`` (with optional explicit 4x4 affine). Any ``GeometryError``
-    from ``ivn.geom.grid`` is wrapped into ``SinusError``.
+    or a ``np.ndarray`` paired with a mandatory explicit 4x4 ``explicit_affine``.
+    A bare ``np.ndarray`` without an explicit affine is refused fail-closed with
+    ``SinusError`` (matching ``A4-02`` / ``ivn/geom/geometry.py``). Any
+    ``GeometryError`` from ``ivn.geom.grid`` is wrapped into ``SinusError``.
     """
     try:
         if isinstance(mask, LabelMap):
@@ -239,18 +245,20 @@ def _unpack_and_validate_mask(
             arr = mask.data
             source = "LabelMap"
         elif isinstance(mask, np.ndarray):
+            if explicit_affine is None:
+                aff_kw = affine_name if affine_name is not None else f"{name}_affine"
+                raise GeometryError(
+                    f"{name}: thiếu affine cho mask ndarray trần; "
+                    f"hãy bọc bằng LabelMap hoặc truyền {aff_kw} tường minh"
+                )
             if mask.ndim != 3:
                 raise GeometryError(
                     f"{name}: mask must be 3D [k, j, i], got ndim={mask.ndim} (shape={mask.shape})"
                 )
             if mask.dtype != np.dtype(bool):
                 raise GeometryError(f"{name}: mask must have dtype bool, got {mask.dtype}")
-            if explicit_affine is not None:
-                assert_affine_matches(explicit_affine, vol_affine, name)
-                source = "ndarray_with_affine"
-            else:
-                validate_voxel_affine(vol_affine, name="vol.affine")
-                source = "ndarray_volume_grid"
+            assert_affine_matches(explicit_affine, vol_affine, name)
+            source = "ndarray_with_affine"
             arr = mask
         elif hasattr(mask, "data") and hasattr(mask, "affine"):
             # Construct LabelMap to enforce full ivn.geom.grid data + affine validation.
@@ -264,8 +272,8 @@ def _unpack_and_validate_mask(
             source = "affine_mask"
         else:
             raise GeometryError(
-                f"{name}: expected LabelMap, object with .data/.affine, or bool ndarray, "
-                f"got {type(mask).__name__}"
+                f"{name}: expected LabelMap, object with .data/.affine, or bool ndarray "
+                f"with explicit affine, got {type(mask).__name__}"
             )
 
         if arr.shape != vol_shape:
@@ -577,43 +585,59 @@ def residual_bone_height(
     bony sinus floor exit of ``bone_mask``.
 
     Parameters:
-        bone_mask: Boolean ``[k, j, i]`` bone mask matching ``vol.data.shape``,
-            or an object carrying ``.data`` (boolean ndarray) and ``.affine``
-            (4x4 voxel->LPS matrix, e.g. ``ivn.geom.grid.LabelMap``).
-        sinus_floor_or_cavity_mask: Boolean ``[k, j, i]`` mask of the sinus
-            floor or sinus cavity/air lumen matching ``vol.data.shape``, or an
-            object carrying ``.data`` and ``.affine`` (e.g. ``LabelMap``). Used
-            to verify that the measured bone exit along ``axis_lps`` faces the sinus.
+        bone_mask: An object carrying ``.data`` (boolean ``[k, j, i]`` ndarray)
+            and ``.affine`` (4x4 voxel->LPS matrix, e.g. ``ivn.geom.grid.LabelMap``),
+            or a boolean ``[k, j, i]`` ``np.ndarray`` matching ``vol.data.shape``
+            paired with an explicit ``bone_affine``. Passing a bare ``np.ndarray``
+            without ``bone_affine`` is refused fail-closed with ``SinusError``
+            (matching ``A4-02`` / ``ivn/geom/geometry.py``).
+        sinus_floor_or_cavity_mask: An object carrying ``.data`` and ``.affine``
+            (e.g. ``LabelMap``), or a boolean ``[k, j, i]`` ``np.ndarray`` of the
+            sinus floor or sinus cavity/air lumen matching ``vol.data.shape`` paired
+            with an explicit ``sinus_affine``. Passing a bare ``np.ndarray`` without
+            ``sinus_affine`` is refused fail-closed with ``SinusError``. Used to
+            verify that the measured bone exit along ``axis_lps`` faces the sinus.
         vol: Reference CBCT ``Volume`` providing voxel->LPS affine and spacing.
         site_lps: Site coordinate ``(x, y, z)`` in ``CBCT_LPS`` (mm) near/on the
             alveolar crest.
         axis_lps: Unit direction vector ``(dx, dy, dz)`` in ``CBCT_LPS`` pointing
             from crestal bone toward the maxillary sinus.
         error_budget_mm: Mandatory non-negative error budget in mm (no default).
-        bone_affine: Optional explicit 4x4 affine for ``bone_mask`` when passed as
-            a bare ``np.ndarray``. If provided (or carried on ``.affine``), MUST
-            match ``vol.affine`` (and must not conflict with ``.affine``).
-        sinus_affine: Optional explicit 4x4 affine for ``sinus_floor_or_cavity_mask``
-            when passed as a bare ``np.ndarray``. If provided (or carried on
-            ``.affine``), MUST match ``vol.affine`` (and must not conflict with ``.affine``).
+        bone_affine: Explicit 4x4 affine for ``bone_mask``. REQUIRED when
+            ``bone_mask`` is a bare ``np.ndarray`` (omitting it raises
+            ``SinusError`` fail-closed). If provided alongside a ``LabelMap`` /
+            ``.affine`` object, MUST match both ``bone_mask.affine`` and
+            ``vol.affine``.
+        sinus_affine: Explicit 4x4 affine for ``sinus_floor_or_cavity_mask``.
+            REQUIRED when ``sinus_floor_or_cavity_mask`` is a bare ``np.ndarray``
+            (omitting it raises ``SinusError`` fail-closed). If provided alongside
+            a ``LabelMap`` / ``.affine`` object, MUST match both
+            ``sinus_floor_or_cavity_mask.affine`` and ``vol.affine``.
         step_mm: Ray sampling step size in mm (default ``0.05`` mm).
 
     Returns:
         ``ResidualBoneHeightResult`` in ``CBCT_LPS`` (mm).
 
     Raises:
-        SinusError: Fail closed if either mask is empty, has wrong shape/dtype, or
-            has a mismatched affine (including same-shape masks with flipped or
-            shifted affines), if ``site_lps`` is outside FOV or the ray traverses
-            bone without reaching ``sinus_floor_or_cavity_mask``, if ``axis_lps``
-            is ``None``, non-unit, or non-finite, or if ``error_budget_mm`` is
-            missing, ``None``, ``bool``, non-finite, or negative.
+        SinusError: Fail closed if either mask is a bare ``np.ndarray`` without
+            an explicit affine (``bone_affine`` / ``sinus_affine``), is empty, has
+            wrong shape/dtype, or has a mismatched affine (including same-shape
+            masks with flipped or shifted affines), if ``site_lps`` is outside FOV
+            or the ray traverses bone without reaching ``sinus_floor_or_cavity_mask``,
+            if ``axis_lps`` is ``None``, non-unit, or non-finite, or if
+            ``error_budget_mm`` is missing, ``None``, ``bool``, non-finite, or
+            negative.
     """
     vol_data, aff, spacing = _validate_volume(vol)
     vol_shape = (int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2]))
 
     bone_arr, bone_source = _unpack_and_validate_mask(
-        bone_mask, vol_shape, aff, "bone_mask", explicit_affine=bone_affine
+        bone_mask,
+        vol_shape,
+        aff,
+        "bone_mask",
+        explicit_affine=bone_affine,
+        affine_name="bone_affine",
     )
     sinus_arr, sinus_source = _unpack_and_validate_mask(
         sinus_floor_or_cavity_mask,
@@ -621,6 +645,7 @@ def residual_bone_height(
         aff,
         "sinus_floor_or_cavity_mask",
         explicit_affine=sinus_affine,
+        affine_name="sinus_affine",
     )
 
     site_tuple = _validate_vec3(site_lps, "site_lps")
