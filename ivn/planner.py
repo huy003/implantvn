@@ -2,21 +2,27 @@
 
 Tuân thủ kiến trúc và luật cứng của ImplantVN:
 - Hệ tọa độ duy nhất: ``CBCT_LPS`` (mm). Không đổi dấu LPS <-> RAS ở đây.
+- Nguồn sự thật duy nhất (Single Source of Truth): mọi phép đo lâm sàng ủy thác
+  trực tiếp cho các hàm lõi đã được kiểm định:
+  - Clearance & collision: ``ivn.geom.batch.BatchClearanceEvaluator`` (dùng chung
+    ROI-cropped EDT, fallback trực tiếp ``ivn.geom.geometry.clearance_to_structure``)
+  - Bề rộng sống hàm & thiếu hụt: ``ivn.geom.geometry.width_profile`` & ``width_deficit``
+  - Thành xương ngoài/trong & bao phủ bề mặt: ``ivn.geom.batch``
+  - Thể tích ghép dự kiến: ``ivn.geom.geometry.planned_augmentation``
+  - Chiều cao xương dưới xoang (RBH): ``ivn.sinus.residual_bone_height``
+  - Xác thực người duyệt / chặn AI: ``ivn.decision.model._validate_reviewer``
 - Bất biến không xếp hạng & không lọc ngầm (Zero-Ranking & Non-Filtering):
   planner sinh lưới ứng viên tất định từ catalog được duyệt và đo các chỉ số
   hình học / phục hình / can thiệp / chi phí, KHÔNG lọc bỏ phương án theo
   ngưỡng lâm sàng, KHÔNG sắp xếp theo điểm hay trọng số, và KHÔNG gán nhãn
-  "phương án tốt nhất". Việc loại ràng buộc cứng và chọn tập Pareto không
-  trọng số thuộc về ``ivn.decision.decide(...)``.
+  "phương án tốt nhất".
 - Không ngưỡng lâm sàng mặc định (``THAM_SO_MO``): ``min_wall_mm``,
   ``error_budget_mm`` và toàn bộ lưới tìm kiếm là tham số bắt buộc.
 - Fail closed: đầu vào lỗi / lệch lưới affine / catalog không hợp lệ / bùng nổ
   tổ hợp → raise ``PlannerError`` / ``GeometryError`` / ``CostError``; chỉ số
   không đo được (thiếu mask tùy chọn, mask nguy cơ rỗng, ngoài FOV, trục ngoài
   xương) → ``None``, tuyệt đối không trả ``0.0`` hay ``"safe"``.
-- Tối ưu bộ nhớ (máy 16 GB RAM): tính EDT trên ROI đã cắt đúng một lần cho
-  mỗi cấu trúc nguy cơ kèm kiểm định biên toán học (không cấp phát mảng float
-  toàn volume); tương thích Python 3.9+ / NumPy 1.26+ / Windows & macOS.
+- Tương thích Python 3.9+ / NumPy 1.26+ / Windows & macOS, an toàn RAM 16 GB.
 """
 from __future__ import annotations
 
@@ -27,8 +33,6 @@ from decimal import Decimal, ROUND_CEILING
 from typing import Any, Literal, Protocol, Sequence
 
 import numpy as np
-from scipy import ndimage
-from scipy.spatial import cKDTree
 
 from ivn.cost import (
     CostError,
@@ -36,13 +40,25 @@ from ivn.cost import (
     GRAFT_UNIT_CM3,
     load_price_catalog,
 )
-from ivn.decision.model import Candidate, ImplantPlan
+from ivn.decision.model import (
+    Candidate,
+    DecisionError,
+    ImplantPlan,
+    _validate_reviewer,
+)
+from ivn.geom.batch import (
+    BatchClearanceEvaluator,
+    directional_buccolingual_half_widths,
+    surface_containment_ratio,
+)
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
+    CroppedOccupancy,
     Implant,
     implant_surface_points,
     planned_augmentation,
     width_deficit,
+    width_profile,
 )
 from ivn.geom.grid import (
     GeometryError,
@@ -51,6 +67,7 @@ from ivn.geom.grid import (
     validate_voxel_affine,
 )
 from ivn.mesh_qc import MeshError, check_mesh
+from ivn.sinus import SinusError, residual_bone_height
 
 PLANNER_VERSION = "planner-0.1"
 REQUIRED_FRAME = "CBCT_LPS"
@@ -103,30 +120,6 @@ CANONICAL_METRIC_NAMES: tuple[str, ...] = (
 _CASE_REF_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_REF_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-_AI_ACTOR_EXACT = frozenset({
-    "ai",
-    "agent",
-    "claude",
-    "gemini",
-    "system",
-    "llm",
-    "bot",
-    "gpt",
-    "openai",
-    "anthropic",
-    "copilot",
-    "assistant",
-    "auto",
-    "model",
-    "unknown",
-    "none",
-    "null",
-})
-_AI_ACTOR_PREFIXES = ("ai-", "ai_", "agent", "bot-", "bot_", "llm-", "llm_")
-
-# Upper cap on ROI EDT voxel count (~4M voxels -> scipy EDT peak < 200 MB) to stay 16 GB RAM friendly.
-_MAX_EDT_VOXELS = 4_000_000
-
 
 class PlannerError(Exception):
     """Lỗi fail-closed ở đầu vào, cấu hình, hệ tọa độ, hoặc quá tải lưới tìm kiếm."""
@@ -151,15 +144,6 @@ class CatalogItemLike(Protocol):
 # Internal validation helpers (Python 3.9+ / NumPy 1.26+ safe)
 # ---------------------------------------------------------------------------
 
-def _is_ai_actor(who: object) -> bool:
-    if not isinstance(who, str):
-        return True
-    w = who.strip().lower()
-    if not w or w in _AI_ACTOR_EXACT:
-        return True
-    return any(w.startswith(prefix) for prefix in _AI_ACTOR_PREFIXES)
-
-
 def _require_non_empty_str(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise PlannerError(f"{name}: phải là chuỗi không rỗng, nhận {value!r}")
@@ -167,11 +151,11 @@ def _require_non_empty_str(value: object, name: str) -> str:
 
 
 def _require_human_actor(value: object, name: str) -> str:
-    if not isinstance(value, str) or _is_ai_actor(value):
-        raise PlannerError(
-            f"{name}: phải là mã/tên chuyên gia con người (không rỗng, không phải AI/agent), nhận {value!r}"
-        )
-    return value.strip()
+    """Ủy thác trực tiếp xác thực người duyệt (allowlist + danh sách cấm AI) cho ``ivn.decision.model``."""
+    try:
+        return _validate_reviewer(value, err_cls=PlannerError, context=name)
+    except DecisionError as exc:
+        raise PlannerError(str(exc)) from exc
 
 
 def _require_finite_float(
@@ -266,13 +250,17 @@ def _angle_deg_stable(a: np.ndarray, b: np.ndarray) -> float:
     return float(math.degrees(math.atan2(cross_norm, dot_val)))
 
 
-def _orthonormal_frame(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Khớp chính xác quy ước ``ivn.geom.geometry._orthonormal``."""
-    helper = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(axis[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    u = np.cross(axis, helper)
-    u = u / float(np.linalg.norm(u))
-    w = np.cross(axis, u)
-    return u, w
+def _plan_axis_normalized(axis: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Khớp chính xác bước chuẩn hóa ``ImplantPlan.__post_init__`` (tránh lệch 1 ULP ở ``apex_lps``)."""
+    n = math.hypot(axis[0], axis[1], axis[2])
+    return (axis[0] / n, axis[1] / n, axis[2] / n)
+
+
+def _sampling_depths(length_mm: float, step_mm: float) -> list[float]:
+    n_depth = int(math.floor(length_mm / step_mm))
+    depths = [i * step_mm for i in range(n_depth + 1) if i * step_mm < length_mm - 1e-9]
+    depths.append(float(length_mm))
+    return depths
 
 
 # ---------------------------------------------------------------------------
@@ -436,7 +424,7 @@ class GraftScenario:
 
     graft_type: Literal["gbr", "sinus_lift_crestal", "sinus_lift_lateral"]
     indicated_by: str
-    target_bone: LabelMapLike | np.ndarray | None
+    target_bone: LabelMapLike | CroppedOccupancy | np.ndarray | None
     roi: LabelMapLike | None = None
     planned_sinus_elevation_mm: float | None = None
     scenario_note: str = ""
@@ -756,21 +744,9 @@ class _PoseSpec:
     pose_idx: int
     platform_lps: tuple[float, float, float]
     axis_lps: tuple[float, float, float]
+    plan_axis_lps: tuple[float, float, float]
     prosthetic_angle_deg: float
     platform_offset_mm: float
-
-
-@dataclass(frozen=True)
-class _StructureEDTContext:
-    """ROI-cropped EDT cache cho một cấu trúc nguy cơ (tính đúng 1 lần cho cả batch)."""
-
-    name: str
-    full_mask: np.ndarray | None  # bool [k, j, i] hoặc None nếu thiếu/rỗng
-    roi_lo_ijk: tuple[int, int, int]
-    roi_hi_ijk: tuple[int, int, int]
-    sub_mask_u8: np.ndarray | None
-    sub_edt: np.ndarray | None
-    has_roi_voxels: bool
 
 
 @dataclass(frozen=True)
@@ -780,7 +756,7 @@ class _ScenarioSpec:
     scenario: GraftScenario | None
     planned_graft_volume_mm3: float | None
     augmentation_info: dict[str, Any] | None
-    effective_bone_roi_u8: np.ndarray
+    effective_bone_lm: LabelMap
 
 
 # ---------------------------------------------------------------------------
@@ -814,39 +790,102 @@ def _validate_volume(vol: Volume, affine_tol: float) -> tuple[np.ndarray, tuple[
     return np.linalg.inv(aff), (sp[0], sp[1], sp[2])
 
 
-def _validate_label_map(
+def _coerce_label_map(
     mask: object,
     vol: Volume,
     name: str,
     *,
     affine_tol: float,
-    require_bool: bool = True,
-    explicit_affine: np.ndarray | None = None,
-) -> np.ndarray:
-    """Xác thực mask (bắt buộc mang affine hợp lệ khớp ``vol.affine``) và trả về mảng ``data``."""
-    if isinstance(mask, (LabelMap, OccupancyMap)) or (hasattr(mask, "data") and hasattr(mask, "affine")):
+) -> LabelMap:
+    """Xác thực mask nhị phân mang affine khớp ``vol.affine`` và trả về ``LabelMap`` (zero-copy)."""
+    if isinstance(mask, LabelMap):
+        assert_affine_matches(mask.affine, vol.affine, name, atol=affine_tol)
+        if mask.data.shape != vol.data.shape:
+            raise GeometryError(f"{name}: shape {mask.data.shape} khác volume {vol.data.shape}")
+        return mask
+    if isinstance(mask, np.ndarray):
+        raise PlannerError(
+            f"{name}: ndarray trần không có affine bị từ chối (hãy bọc bằng LabelMap hoặc truyền affine tường minh)"
+        )
+    if hasattr(mask, "data") and hasattr(mask, "affine"):
         arr = getattr(mask, "data")
         aff = getattr(mask, "affine")
-        if explicit_affine is not None:
-            assert_affine_matches(explicit_affine, aff, f"{name} (explicit_affine vs mask.affine)", atol=affine_tol)
         assert_affine_matches(aff, vol.affine, name, atol=affine_tol)
-    elif isinstance(mask, np.ndarray):
-        if explicit_affine is None:
-            raise PlannerError(
-                f"{name}: ndarray trần không có affine bị từ chối (hãy bọc bằng LabelMap/OccupancyMap hoặc truyền affine tường minh)"
-            )
-        assert_affine_matches(explicit_affine, vol.affine, name, atol=affine_tol)
-        arr = mask
-    else:
-        raise GeometryError(f"{name}: phải là LabelMap (mang .data và .affine), nhận {type(mask).__name__}")
+        lm = LabelMap(arr, aff)
+        if lm.data.shape != vol.data.shape:
+            raise GeometryError(f"{name}: shape {lm.data.shape} khác volume {vol.data.shape}")
+        return lm
+    raise GeometryError(f"{name}: phải là LabelMap (mang .data và .affine), nhận {type(mask).__name__}")
 
-    if not isinstance(arr, np.ndarray) or arr.ndim != 3:
-        raise GeometryError(f"{name}: data phải là numpy.ndarray 3D")
-    if arr.shape != vol.data.shape:
-        raise GeometryError(f"{name}: shape {arr.shape} khác volume {vol.data.shape}")
-    if require_bool and arr.dtype != np.dtype(bool):
-        raise GeometryError(f"{name}: phải có dtype bool, nhận {arr.dtype}")
-    return arr
+
+def _prepare_target_bone(
+    target_bone: object,
+    target_bone_affine: np.ndarray | None,
+    vol: Volume,
+    name: str,
+    *,
+    affine_tol: float,
+) -> tuple[CroppedOccupancy | LabelMap | np.ndarray, np.ndarray | None]:
+    """Xác thực ``GraftScenario.target_bone`` và chuẩn hóa tham số cho ``planned_augmentation``."""
+    if isinstance(target_bone, CroppedOccupancy):
+        if target_bone_affine is not None:
+            assert_affine_matches(
+                target_bone_affine,
+                target_bone.affine,
+                f"{name} (target_bone_affine vs CroppedOccupancy)",
+                atol=affine_tol,
+            )
+        assert_affine_matches(target_bone.affine, vol.affine, name, atol=affine_tol)
+        if target_bone.full_shape != vol.data.shape:
+            raise GeometryError(f"{name}: shape {target_bone.full_shape} khác volume {vol.data.shape}")
+        return target_bone, target_bone_affine
+
+    if isinstance(target_bone, LabelMap):
+        if target_bone_affine is not None:
+            assert_affine_matches(
+                target_bone_affine,
+                target_bone.affine,
+                f"{name} (target_bone_affine vs LabelMap)",
+                atol=affine_tol,
+            )
+        assert_affine_matches(target_bone.affine, vol.affine, name, atol=affine_tol)
+        if target_bone.data.shape != vol.data.shape:
+            raise GeometryError(f"{name}: shape {target_bone.data.shape} khác volume {vol.data.shape}")
+        return target_bone, target_bone_affine
+
+    if isinstance(target_bone, OccupancyMap) or (hasattr(target_bone, "data") and hasattr(target_bone, "affine")):
+        arr = getattr(target_bone, "data")
+        aff = getattr(target_bone, "affine")
+        if target_bone_affine is not None:
+            assert_affine_matches(
+                target_bone_affine,
+                aff,
+                f"{name} (target_bone_affine vs mask.affine)",
+                atol=affine_tol,
+            )
+        assert_affine_matches(aff, vol.affine, name, atol=affine_tol)
+        if not isinstance(arr, np.ndarray) or arr.ndim != 3:
+            raise GeometryError(f"{name}: data phải là numpy.ndarray 3D")
+        if arr.shape != vol.data.shape:
+            raise GeometryError(f"{name}: shape {arr.shape} khác volume {vol.data.shape}")
+        if arr.dtype == np.dtype(bool):
+            return LabelMap(arr, aff), None
+        return arr, np.array(aff, dtype=np.float64, copy=True)
+
+    if isinstance(target_bone, np.ndarray):
+        if target_bone_affine is None:
+            raise PlannerError(
+                f"{name}: ndarray trần không có affine bị từ chối "
+                "(hãy bọc bằng LabelMap/OccupancyMap hoặc truyền target_bone_affine tường minh)"
+            )
+        assert_affine_matches(target_bone_affine, vol.affine, name, atol=affine_tol)
+        if target_bone.ndim != 3:
+            raise GeometryError(f"{name}: data phải là numpy.ndarray 3D")
+        if target_bone.shape != vol.data.shape:
+            raise GeometryError(f"{name}: shape {target_bone.shape} khác volume {vol.data.shape}")
+        return target_bone, target_bone_affine
+
+    raise GeometryError(f"{name}: kiểu target_bone không hợp lệ ({type(target_bone).__name__})")
 
 
 def _extract_catalog_items(
@@ -887,7 +926,6 @@ def _extract_catalog_items(
             raise PlannerError(f"catalog[{idx}]: trùng mã ref chuẩn hóa {safe_ref!r} từ {ref!r}")
         seen_safe_refs.add(safe_ref)
 
-        # manufacturer / brand
         mfg_a = getattr(item, "manufacturer", None) if hasattr(item, "manufacturer") else None
         mfg_b = getattr(item, "brand", None) if hasattr(item, "brand") else None
         manufacturer = _require_non_empty_str(
@@ -895,10 +933,8 @@ def _extract_catalog_items(
             f"catalog[{idx}].manufacturer",
         )
 
-        # model
         model = _require_non_empty_str(getattr(item, "model", None), f"catalog[{idx}].model")
 
-        # kind / implant_kind
         kind_a = getattr(item, "kind", None) if hasattr(item, "kind") else None
         kind_b = getattr(item, "implant_kind", None) if hasattr(item, "implant_kind") else None
         if kind_a is not None and kind_b is not None and str(kind_a).strip() != str(kind_b).strip():
@@ -1016,11 +1052,14 @@ def _generate_poses(
                         axis_vec = math.cos(theta_rad) * a_hat + math.sin(theta_rad) * u_perp
                         axis_vec = axis_vec / float(np.linalg.norm(axis_vec))
                         ang_deg = _angle_deg_stable(axis_vec, a_hat)
+                    axis_tuple = (float(axis_vec[0]), float(axis_vec[1]), float(axis_vec[2]))
+                    plan_axis = _plan_axis_normalized(axis_tuple)
                     poses.append(
                         _PoseSpec(
                             pose_idx=pose_idx,
                             platform_lps=p_tuple,
-                            axis_lps=(float(axis_vec[0]), float(axis_vec[1]), float(axis_vec[2])),
+                            axis_lps=axis_tuple,
+                            plan_axis_lps=plan_axis,
                             prosthetic_angle_deg=float(ang_deg),
                             platform_offset_mm=offset_mm,
                         )
@@ -1030,17 +1069,12 @@ def _generate_poses(
 
 
 # ---------------------------------------------------------------------------
-# ROI computation & ROI-cropped EDT / augmentation (16 GB RAM friendly)
+# Batch union ROI bounding box computation
 # ---------------------------------------------------------------------------
 
 def _lps_to_index_fast(pts: np.ndarray, inv_affine: np.ndarray) -> np.ndarray:
     pts2 = np.atleast_2d(np.asarray(pts, dtype=np.float64))
     return pts2 @ inv_affine[:3, :3].T + inv_affine[:3, 3]
-
-
-def _index_to_lps_fast(ijk: np.ndarray, affine: np.ndarray) -> np.ndarray:
-    ijk2 = np.atleast_2d(np.asarray(ijk, dtype=np.float64))
-    return ijk2 @ affine[:3, :3].T + affine[:3, 3]
 
 
 def _compute_batch_roi_ijk(
@@ -1060,12 +1094,10 @@ def _compute_batch_roi_ijk(
     max_l = max(it.length_mm for it in catalog_items)
     min_l = min(it.length_mm for it in catalog_items)
 
-    # Exclude poses whose platform (or shortest-implant apex) lies completely outside FOV so an
-    # out-of-FOV pose cannot bloat the ROI allocated for valid in-FOV candidates.
     in_fov_ends: list[np.ndarray] = []
     for p in poses:
         p_arr = np.asarray(p.platform_lps, dtype=np.float64)
-        a_arr = np.asarray(p.axis_lps, dtype=np.float64)
+        a_arr = np.asarray(p.plan_axis_lps, dtype=np.float64)
         p_ijk = _lps_to_index_fast(p_arr, inv_affine)[0]
         if np.any(p_ijk < 0.0) or np.any(p_ijk > shape_f):
             continue
@@ -1073,7 +1105,6 @@ def _compute_batch_roi_ijk(
         if np.any(min_apex_ijk < 0.0) or np.any(min_apex_ijk > shape_f):
             continue
         in_fov_ends.append(p_arr)
-        # Include every in-FOV apex endpoint across catalog lengths (clamped to max_l in FOV).
         max_apex = p_arr + max_l * a_arr
         max_apex_ijk = _lps_to_index_fast(max_apex, inv_affine)[0]
         if np.all(max_apex_ijk >= 0.0) and np.all(max_apex_ijk <= shape_f):
@@ -1114,647 +1145,9 @@ def _compute_batch_roi_ijk(
     return (int(lo[0]), int(lo[1]), int(lo[2])), (int(hi[0]), int(hi[1]), int(hi[2]))
 
 
-def _prepare_structure_edt(
-    name: str,
-    full_mask: np.ndarray | None,
-    roi_lo_ijk: tuple[int, int, int],
-    roi_hi_ijk: tuple[int, int, int],
-    spacing: tuple[float, float, float],
-) -> _StructureEDTContext:
-    """Tính EDT đúng một lần trên vùng cắt ROI cho một cấu trúc nguy cơ."""
-    if full_mask is None or not bool(full_mask.any()):
-        return _StructureEDTContext(
-            name=name,
-            full_mask=None,
-            roi_lo_ijk=roi_lo_ijk,
-            roi_hi_ijk=roi_hi_ijk,
-            sub_mask_u8=None,
-            sub_edt=None,
-            has_roi_voxels=False,
-        )
-
-    lo_i, lo_j, lo_k = roi_lo_ijk
-    hi_i, hi_j, hi_k = roi_hi_ijk
-    if hi_i <= lo_i or hi_j <= lo_j or hi_k <= lo_k:
-        return _StructureEDTContext(
-            name=name,
-            full_mask=full_mask,
-            roi_lo_ijk=roi_lo_ijk,
-            roi_hi_ijk=roi_hi_ijk,
-            sub_mask_u8=None,
-            sub_edt=None,
-            has_roi_voxels=False,
-        )
-
-    sx, sy, sz = spacing
-    sub = full_mask[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i]
-    n_roi = int(sub.size)
-    if not bool(sub.any()) or n_roi > _MAX_EDT_VOXELS:
-        return _StructureEDTContext(
-            name=name,
-            full_mask=full_mask,
-            roi_lo_ijk=roi_lo_ijk,
-            roi_hi_ijk=roi_hi_ijk,
-            sub_mask_u8=sub.astype(np.uint8) if n_roi <= _MAX_EDT_VOXELS else None,
-            sub_edt=None,
-            has_roi_voxels=bool(sub.any()),
-        )
-
-    sub_edt = ndimage.distance_transform_edt(~sub, sampling=(sz, sy, sx))
-    return _StructureEDTContext(
-        name=name,
-        full_mask=full_mask,
-        roi_lo_ijk=roi_lo_ijk,
-        roi_hi_ijk=roi_hi_ijk,
-        sub_mask_u8=sub.astype(np.uint8),
-        sub_edt=sub_edt,
-        has_roi_voxels=True,
-    )
-
-
-def _exact_surface_points_edt_fallback(
-    full_mask: np.ndarray,
-    ijk_pts: np.ndarray,
-    spacing: tuple[float, float, float],
-) -> np.ndarray:
-    """Tính chính xác nội suy trilinear của EDT toàn volume tại ``ijk_pts`` mà không cấp phát mảng float toàn volume.
-
-    Chỉ được gọi trong trường hợp hiếm khi cấu trúc nguy cơ nằm ngoài ROI đã cắt
-    hoặc khoảng cách lớn hơn biên ROI. Duyệt theo từng lát k để trích voxel biên
-    của cấu trúc rồi truy vấn bằng ``cKDTree``.
-    """
-    sx, sy, sz = spacing
-    nk, nj, ni = full_mask.shape
-
-    # Extract only boundary (surface) True voxels of full_mask slice-by-slice to minimize memory.
-    boundary_chunks: list[np.ndarray] = []
-    for k in range(nk):
-        sl = full_mask[k]
-        if not bool(sl.any()):
-            continue
-        prev_sl = full_mask[k - 1] if k > 0 else None
-        next_sl = full_mask[k + 1] if k + 1 < nk else None
-        eroded_2d = ndimage.binary_erosion(sl, border_value=0)
-        interior = eroded_2d
-        if prev_sl is not None:
-            interior = interior & prev_sl
-        else:
-            interior = np.zeros_like(sl, dtype=bool)
-        if next_sl is not None:
-            interior = interior & next_sl
-        else:
-            interior = np.zeros_like(sl, dtype=bool)
-        boundary = sl & (~interior)
-        jj, ii = np.nonzero(boundary)
-        if jj.size > 0:
-            kk = np.full(jj.size, k, dtype=np.float64)
-            coords = np.column_stack(
-                [ii.astype(np.float64) * sx, jj.astype(np.float64) * sy, kk * sz]
-            )
-            boundary_chunks.append(coords)
-
-    if not boundary_chunks:
-        return np.full(len(ijk_pts), np.inf, dtype=np.float64)
-
-    all_boundary = np.vstack(boundary_chunks)
-    tree = cKDTree(all_boundary)
-
-    # Trilinear interpolation over the 8 surrounding voxel centers of each point (exact match to order=1).
-    i_f = np.floor(ijk_pts[:, 0]).astype(np.int64)
-    j_f = np.floor(ijk_pts[:, 1]).astype(np.int64)
-    k_f = np.floor(ijk_pts[:, 2]).astype(np.int64)
-    i0 = np.clip(i_f, 0, ni - 1)
-    j0 = np.clip(j_f, 0, nj - 1)
-    k0 = np.clip(k_f, 0, nk - 1)
-    i1 = np.clip(i_f + 1, 0, ni - 1)
-    j1 = np.clip(j_f + 1, 0, nj - 1)
-    k1 = np.clip(k_f + 1, 0, nk - 1)
-
-    wi = ijk_pts[:, 0] - i_f
-    wj = ijk_pts[:, 1] - j_f
-    wk = ijk_pts[:, 2] - k_f
-
-    # Collect unique grid corner vertices across all surface points.
-    corner_arrays = []
-    for ci in (i0, i1):
-        for cj in (j0, j1):
-            for ck in (k0, k1):
-                corner_arrays.append(np.column_stack([ci, cj, ck]))
-    all_corners = np.vstack(corner_arrays)
-    uniq_corners, inv_idx = np.unique(all_corners, axis=0, return_inverse=True)
-
-    # Exact EDT at each unique grid corner: 0 if inside full_mask, else Euclidean distance to nearest boundary voxel.
-    uniq_phys = np.column_stack(
-        [
-            uniq_corners[:, 0].astype(np.float64) * sx,
-            uniq_corners[:, 1].astype(np.float64) * sy,
-            uniq_corners[:, 2].astype(np.float64) * sz,
-        ]
-    )
-    dists, _ = tree.query(uniq_phys, k=1)
-    inside = full_mask[uniq_corners[:, 2], uniq_corners[:, 1], uniq_corners[:, 0]]
-    dists = np.where(inside, 0.0, dists)
-
-    n_pts = len(ijk_pts)
-    c_vals = dists[inv_idx].reshape(8, n_pts)
-
-    # Weights matching the loop order (ci in (i0, i1), cj in (j0, j1), ck in (k0, k1)).
-    w000 = (1.0 - wi) * (1.0 - wj) * (1.0 - wk)
-    w001 = (1.0 - wi) * (1.0 - wj) * wk
-    w010 = (1.0 - wi) * wj * (1.0 - wk)
-    w011 = (1.0 - wi) * wj * wk
-    w100 = wi * (1.0 - wj) * (1.0 - wk)
-    w101 = wi * (1.0 - wj) * wk
-    w110 = wi * wj * (1.0 - wk)
-    w111 = wi * wj * wk
-
-    return (
-        w000 * c_vals[0]
-        + w001 * c_vals[1]
-        + w010 * c_vals[2]
-        + w011 * c_vals[3]
-        + w100 * c_vals[4]
-        + w101 * c_vals[5]
-        + w110 * c_vals[6]
-        + w111 * c_vals[7]
-    )
-
-
-def _structure_inside_implant_fast(
-    platform_lps: np.ndarray,
-    axis_lps: np.ndarray,
-    diameter_mm: float,
-    length_mm: float,
-    full_mask: np.ndarray,
-    affine: np.ndarray,
-    inv_affine: np.ndarray,
-) -> bool:
-    """Kiểm tra có voxel cấu trúc nằm gọn bên trong thân trụ implant (khớp ``geometry._structure_inside_implant``)."""
-    e = platform_lps
-    a = e + length_mm * axis_lps
-    r = diameter_mm * 0.5
-    corners = np.array(
-        [
-            [x, y, z]
-            for x in (min(e[0], a[0]) - r, max(e[0], a[0]) + r)
-            for y in (min(e[1], a[1]) - r, max(e[1], a[1]) + r)
-            for z in (min(e[2], a[2]) - r, max(e[2], a[2]) + r)
-        ],
-        dtype=np.float64,
-    )
-    ijk = _lps_to_index_fast(corners, inv_affine)
-    nk, nj, ni = full_mask.shape
-    lo = np.clip(np.floor(ijk.min(axis=0)).astype(np.int64) - 1, 0, None)
-    hi = np.minimum(np.ceil(ijk.max(axis=0)).astype(np.int64) + 2, np.array([ni, nj, nk], dtype=np.int64))
-    if np.any(hi <= lo):
-        return False
-    sub = full_mask[lo[2]:hi[2], lo[1]:hi[1], lo[0]:hi[0]]
-    kk, jj, ii = np.nonzero(sub)
-    if kk.size == 0:
-        return False
-    pts = _index_to_lps_fast(np.column_stack([ii + lo[0], jj + lo[1], kk + lo[2]]), affine)
-    diff = pts - e
-    t = diff @ axis_lps
-    radial = np.linalg.norm(diff - np.outer(t, axis_lps), axis=1)
-    return bool(np.any((t >= 0.0) & (t <= length_mm) & (radial <= r)))
-
-
-def _measure_clearance_from_context(
-    ctx: _StructureEDTContext,
-    platform_lps: np.ndarray,
-    axis_lps: np.ndarray,
-    diameter_mm: float,
-    length_mm: float,
-    ijk_pts: np.ndarray,
-    in_fov: bool,
-    vol_shape_kji: tuple[int, int, int],
-    affine: np.ndarray,
-    inv_affine: np.ndarray,
-    spacing: tuple[float, float, float],
-    error_budget_mm: float,
-) -> tuple[float | None, float | None, bool | None]:
-    """Đo ``(clearance_mm, clearance_effective_mm, collision)`` từ ROI EDT cache."""
-    if ctx.full_mask is None or not in_fov:
-        return None, None, None
-
-    sx, sy, sz = spacing
-    nk, nj, ni = vol_shape_kji
-    lo_i, lo_j, lo_k = ctx.roi_lo_ijk
-    hi_i, hi_j, hi_k = ctx.roi_hi_ijk
-    voxel_diag = math.sqrt(sx * sx + sy * sy + sz * sz)
-
-    # Check whether all surface points lie strictly within the cached ROI.
-    in_roi = (
-        ctx.sub_edt is not None
-        and ctx.sub_mask_u8 is not None
-        and bool(np.all(ijk_pts[:, 0] >= lo_i))
-        and bool(np.all(ijk_pts[:, 0] <= hi_i - 1))
-        and bool(np.all(ijk_pts[:, 1] >= lo_j))
-        and bool(np.all(ijk_pts[:, 1] <= hi_j - 1))
-        and bool(np.all(ijk_pts[:, 2] >= lo_k))
-        and bool(np.all(ijk_pts[:, 2] <= hi_k - 1))
-    )
-
-    if in_roi and ctx.sub_edt is not None and ctx.sub_mask_u8 is not None:
-        ijk_rel = np.column_stack(
-            [ijk_pts[:, 0] - lo_i, ijk_pts[:, 1] - lo_j, ijk_pts[:, 2] - lo_k]
-        )
-        kji_rel = ijk_rel[:, ::-1].T
-        d_roi = ndimage.map_coordinates(ctx.sub_edt, kji_rel, order=1)
-        surface_hit = bool(ndimage.map_coordinates(ctx.sub_mask_u8, kji_rel, order=0).any())
-
-        # Exact boundary-truncation safety check: distance from surface points to any CROPPED face.
-        wall_dists: list[float] = []
-        if lo_i > 0:
-            wall_dists.append(float(np.min(ijk_pts[:, 0] - lo_i)) * sx)
-        if hi_i < ni:
-            wall_dists.append(float(np.min((hi_i - 1) - ijk_pts[:, 0])) * sx)
-        if lo_j > 0:
-            wall_dists.append(float(np.min(ijk_pts[:, 1] - lo_j)) * sy)
-        if hi_j < nj:
-            wall_dists.append(float(np.min((hi_j - 1) - ijk_pts[:, 1])) * sy)
-        if lo_k > 0:
-            wall_dists.append(float(np.min(ijk_pts[:, 2] - lo_k)) * sz)
-        if hi_k < nk:
-            wall_dists.append(float(np.min((hi_k - 1) - ijk_pts[:, 2])) * sz)
-
-        min_wall_dist = min(wall_dists) if wall_dists else float("inf")
-        d_min_roi = float(d_roi.min())
-        if d_min_roi + 2.0 * voxel_diag <= min_wall_dist:
-            d_min = d_min_roi
-        else:
-            d_exact = _exact_surface_points_edt_fallback(ctx.full_mask, ijk_pts, spacing)
-            d_min = float(d_exact.min())
-    else:
-        # Fallback when structure is outside ROI or ROI exceeds memory budget.
-        ijk_round = np.rint(ijk_pts).astype(np.int64)
-        ijk_round[:, 0] = np.clip(ijk_round[:, 0], 0, ni - 1)
-        ijk_round[:, 1] = np.clip(ijk_round[:, 1], 0, nj - 1)
-        ijk_round[:, 2] = np.clip(ijk_round[:, 2], 0, nk - 1)
-        surface_hit = bool(ctx.full_mask[ijk_round[:, 2], ijk_round[:, 1], ijk_round[:, 0]].any())
-        if surface_hit:
-            d_min = 0.0
-        else:
-            d_exact = _exact_surface_points_edt_fallback(ctx.full_mask, ijk_pts, spacing)
-            d_min = float(d_exact.min())
-
-    interior_hit = _structure_inside_implant_fast(
-        platform_lps, axis_lps, diameter_mm, length_mm, ctx.full_mask, affine, inv_affine
-    )
-    collision = bool(surface_hit or interior_hit)
-    half_voxel = 0.5 * max(spacing)
-    measured = 0.0 if collision else max(0.0, float(d_min - half_voxel))
-    val_mm = float(round(measured, 3))
-    eff_mm = float(round(measured - error_budget_mm, 3))
-    return val_mm, eff_mm, collision
-
-
-def _compute_planned_augmentation_roi(
-    target_arr: np.ndarray,
-    bone_mask: np.ndarray,
-    vol: Volume,
-    roi_mask: np.ndarray | None,
-) -> dict[str, Any]:
-    """Tính ``planned_augmentation`` trên hộp bao cắt gọn (đệm 1 voxel), kết quả trùng bản toàn volume."""
-    nk, nj, ni = vol.data.shape
-
-    # Validate occupancy values and locate tight non-zero bbox slice-by-slice (zero full-vol float alloc).
-    if target_arr.dtype == np.dtype(bool):
-        k_min, k_max = nk, -1
-        j_min, j_max = nj, -1
-        i_min, i_max = ni, -1
-        for k in range(nk):
-            sl = target_arr[k]
-            if roi_mask is not None:
-                sl = sl & roi_mask[k]
-            if not bool(sl.any()):
-                continue
-            if k < k_min:
-                k_min = k
-            if k > k_max:
-                k_max = k
-            j_any = np.nonzero(sl.any(axis=1))[0]
-            i_any = np.nonzero(sl.any(axis=0))[0]
-            if int(j_any[0]) < j_min:
-                j_min = int(j_any[0])
-            if int(j_any[-1]) > j_max:
-                j_max = int(j_any[-1])
-            if int(i_any[0]) < i_min:
-                i_min = int(i_any[0])
-            if int(i_any[-1]) > i_max:
-                i_max = int(i_any[-1])
-    elif np.issubdtype(target_arr.dtype, np.floating) or np.issubdtype(target_arr.dtype, np.integer):
-        k_min, k_max = nk, -1
-        j_min, j_max = nj, -1
-        i_min, i_max = ni, -1
-        for k in range(nk):
-            sl = target_arr[k]
-            if not bool(np.all(np.isfinite(sl))):
-                raise GeometryError("target_bone occupancy chứa NaN hoặc Inf")
-            if float(sl.min()) < 0.0 or float(sl.max()) > 1.0:
-                raise GeometryError("target_bone occupancy ngoài [0,1]")
-            nz = sl > 0
-            if roi_mask is not None:
-                nz = nz & roi_mask[k]
-            if not bool(nz.any()):
-                continue
-            if k < k_min:
-                k_min = k
-            if k > k_max:
-                k_max = k
-            j_any = np.nonzero(nz.any(axis=1))[0]
-            i_any = np.nonzero(nz.any(axis=0))[0]
-            if int(j_any[0]) < j_min:
-                j_min = int(j_any[0])
-            if int(j_any[-1]) > j_max:
-                j_max = int(j_any[-1])
-            if int(i_any[0]) < i_min:
-                i_min = int(i_any[0])
-            if int(i_any[-1]) > i_max:
-                i_max = int(i_any[-1])
-    else:
-        raise GeometryError(
-            f"target_bone: phải là mask bool hoặc occupancy số thực [0, 1], nhận {target_arr.dtype}"
-        )
-
-    sx, sy, sz = vol.spacing
-    vv = float(sx * sy * sz)
-    if k_max < k_min:
-        return {
-            "voxel_count": 0,
-            "voxel_volume_mm3": vv,
-            "planned_volume_mm3": 0.0,
-            "planned_volume_cm3": 0.0,
-            "discretization_uncertainty_mm3": 0.0,
-            "target_removes_existing_bone_voxels": 0,
-            "not_a_biological_prediction": True,
-            "note": "Thể tích hình học dự kiến; không phải lượng vật liệu, không dự đoán tiêu/tái tạo xương.",
-        }
-
-    # 1-voxel padding preserves exact 6-connected binary_dilation(curr_mask) along augmentation boundary.
-    lo_k = max(0, k_min - 1)
-    hi_k = min(nk, k_max + 2)
-    lo_j = max(0, j_min - 1)
-    hi_j = min(nj, j_max + 2)
-    lo_i = max(0, i_min - 1)
-    hi_i = min(ni, i_max + 2)
-
-    sub_affine = vol.affine.copy()
-    sub_affine[:3, 3] = (vol.affine @ np.array([float(lo_i), float(lo_j), float(lo_k), 1.0], dtype=np.float64))[:3]
-    sub_vol = Volume(
-        data=vol.data[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i],
-        affine=sub_affine,
-        spacing=vol.spacing,
-        series_uid=vol.series_uid,
-        provenance=dict(vol.provenance),
-    )
-    sub_bone_lm = LabelMap(bone_mask[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i].copy(), sub_affine)
-    sub_roi_lm = (
-        LabelMap(roi_mask[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i].copy(), sub_affine)
-        if roi_mask is not None
-        else None
-    )
-    sub_target = target_arr[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i]
-    if sub_target.dtype == np.dtype(bool):
-        sub_target_arg: LabelMap | np.ndarray = LabelMap(sub_target.copy(), sub_affine)
-        _, info = planned_augmentation(sub_target_arg, sub_bone_lm, sub_vol, roi=sub_roi_lm)
-    else:
-        _, info = planned_augmentation(
-            sub_target,
-            sub_bone_lm,
-            sub_vol,
-            roi=sub_roi_lm,
-            target_affine=sub_affine,
-        )
-    return info
-
-
 # ---------------------------------------------------------------------------
-# Directional bone wall, ridge width, RBH, and deterministic cost helpers
+# Deterministic cost helper
 # ---------------------------------------------------------------------------
-
-def _measure_walls_and_width(
-    effective_bone_roi_u8: np.ndarray,
-    roi_lo_ijk: tuple[int, int, int],
-    roi_hi_ijk: tuple[int, int, int],
-    vol_shape_kji: tuple[int, int, int],
-    inv_affine: np.ndarray,
-    platform_lps: np.ndarray,
-    axis_lps: np.ndarray,
-    bl_dir_ref: np.ndarray,
-    diameter_mm: float,
-    length_mm: float,
-    in_fov: bool,
-    measurement: MeasurementConfig,
-) -> tuple[
-    float | None,
-    float | None,
-    float | None,
-    float | None,
-    float | None,
-    float | None,
-]:
-    """Đo ``(buccal_wall_mm, lingual_wall_mm, min_bone_wall_mm, min_bone_wall_effective_mm, min_ridge_width_mm, max_width_deficit_mm)``."""
-    if not in_fov or effective_bone_roi_u8.size == 0:
-        return None, None, None, None, None, None
-
-    bl = bl_dir_ref - float(np.dot(bl_dir_ref, axis_lps)) * axis_lps
-    norm_bl = float(np.linalg.norm(bl))
-    if not math.isfinite(norm_bl) or norm_bl <= 1e-9:
-        return None, None, None, None, None, None
-    bl = bl / norm_bl
-
-    step = measurement.width_step_mm
-    n_half = max(1, int(round(measurement.width_max_half_mm / step)))
-    ts = np.arange(-n_half, n_half + 1, dtype=np.float64) * step
-    mid = n_half
-
-    d_step = measurement.depth_sample_step_mm
-    n_depth = int(math.floor(length_mm / d_step))
-    depths = [i * d_step for i in range(n_depth + 1) if i * d_step < length_mm - 1e-9]
-    depths.append(float(length_mm))
-
-    lo_i, lo_j, lo_k = roi_lo_ijk
-    hi_i, hi_j, hi_k = roi_hi_ijk
-    nk, nj, ni = vol_shape_kji
-    shape_ijk = np.array([ni, nj, nk], dtype=np.float64)
-
-    radius = diameter_mm * 0.5
-    buccal_walls: list[float] = []
-    lingual_walls: list[float] = []
-    profile: list[dict[str, Any]] = []
-
-    for dep in depths:
-        c = platform_lps + dep * axis_lps
-        pts = c + ts[:, None] * bl
-        ijk = _lps_to_index_fast(pts, inv_affine)
-
-        # Center point at t=0 must lie inside volume FOV and cached ROI.
-        c_ijk = ijk[mid]
-        if (
-            np.any(c_ijk < 0.0)
-            or np.any(c_ijk > shape_ijk - 1.0)
-            or c_ijk[0] < lo_i
-            or c_ijk[0] > hi_i - 1
-            or c_ijk[1] < lo_j
-            or c_ijk[1] > hi_j - 1
-            or c_ijk[2] < lo_k
-            or c_ijk[2] > hi_k - 1
-        ):
-            return None, None, None, None, None, None
-
-        ijk_rel = np.column_stack([ijk[:, 0] - lo_i, ijk[:, 1] - lo_j, ijk[:, 2] - lo_k])
-        vals = ndimage.map_coordinates(effective_bone_roi_u8, ijk_rel[:, ::-1].T, order=0, cval=0)
-        if not vals[mid]:
-            # Fail closed when implant axis exits bone at any depth (SPEC §5.2 & §7.1).
-            return None, None, None, None, None, None
-
-        lo = mid
-        while lo > 0 and vals[lo - 1]:
-            lo -= 1
-        hi = mid
-        while hi < len(vals) - 1 and vals[hi + 1]:
-            hi += 1
-
-        # Fail closed if ray hits sampling boundary or volume FOV boundary while still inside bone.
-        if lo == 0 or hi == len(vals) - 1:
-            return None, None, None, None, None, None
-        lo_out = ijk[lo - 1]
-        hi_out = ijk[hi + 1]
-        if (
-            np.any(lo_out < 0.0)
-            or np.any(lo_out > shape_ijk - 1.0)
-            or np.any(hi_out < 0.0)
-            or np.any(hi_out > shape_ijk - 1.0)
-        ):
-            return None, None, None, None, None, None
-
-        w_buccal = float(ts[hi] + 0.5 * step)
-        w_lingual = float(-ts[lo] + 0.5 * step)
-        width_mm = float(round((hi - lo + 1) * step, 3))
-
-        buccal_walls.append(w_buccal - radius)
-        lingual_walls.append(w_lingual - radius)
-        profile.append({"depth_mm": float(dep), "width_mm": width_mm, "axis_in_bone": True})
-
-    # Reuse canonical ivn.geom.geometry.width_deficit for deficit computation.
-    deficits = width_deficit(profile, diameter_mm, measurement.min_wall_mm)
-    if any(row["width_mm"] is None or row["deficit_mm"] is None for row in deficits):
-        return None, None, None, None, None, None
-
-    buccal_min = float(round(min(buccal_walls), 3))
-    lingual_min = float(round(min(lingual_walls), 3))
-    min_wall = float(min(buccal_min, lingual_min))
-    min_wall_eff = float(round(min_wall - measurement.error_budget_mm, 3))
-    min_ridge = float(min(float(row["width_mm"]) for row in profile))
-    max_deficit = float(max(float(row["deficit_mm"]) for row in deficits))
-    return buccal_min, lingual_min, min_wall, min_wall_eff, min_ridge, max_deficit
-
-
-def _measure_residual_bone_height(
-    bone_mask: np.ndarray,
-    sinus_mask: np.ndarray | None,
-    vol: Volume,
-    inv_affine: np.ndarray,
-    spacing: tuple[float, float, float],
-    platform_lps: np.ndarray,
-    axis_lps: np.ndarray,
-    step_mm: float,
-) -> float | None:
-    """Đo chiều cao xương dưới xoang (RBH) dọc ``axis_lps`` strictly trên ``bone_mask`` (không tính niêm mạc).
-
-    Trả ``None`` nếu thiếu ``maxillary_sinus``, ngoài FOV, điểm platform ngoài xương,
-    hoặc tia không gặp đáy xoang.
-    """
-    if sinus_mask is None or not bool(sinus_mask.any()):
-        return None
-
-    nk, nj, ni = vol.data.shape
-    shape_hi = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
-
-    p_ijk = _lps_to_index_fast(platform_lps, inv_affine)[0]
-    if np.any(p_ijk < 0.0) or np.any(p_ijk > shape_hi):
-        return None
-
-    # Exact ray-box slab intersection in voxel space to obtain in-FOV parameter interval [t_enter, t_exit].
-    d_ijk = inv_affine[:3, :3] @ axis_lps
-    t_enter = -float("inf")
-    t_exit = float("inf")
-    for m in range(3):
-        dm = float(d_ijk[m])
-        if abs(dm) < 1e-12:
-            if p_ijk[m] < 0.0 or p_ijk[m] > shape_hi[m]:
-                return None
-        else:
-            t1 = (0.0 - float(p_ijk[m])) / dm
-            t2 = (float(shape_hi[m]) - float(p_ijk[m])) / dm
-            lo_t = min(t1, t2)
-            hi_t = max(t1, t2)
-            if lo_t > t_enter:
-                t_enter = lo_t
-            if hi_t < t_exit:
-                t_exit = hi_t
-    if t_enter > 0.0 or t_exit < 0.0 or not (math.isfinite(t_enter) and math.isfinite(t_exit)):
-        return None
-
-    max_sp = max(spacing)
-    n_neg = int(math.floor(-t_enter / step_mm))
-    n_pos = int(math.floor(t_exit / step_mm))
-    ts = np.arange(-n_neg, n_pos + 1, dtype=np.float64) * step_mm
-    local_mid = n_neg
-
-    pts = platform_lps + ts[:, None] * axis_lps
-    ijk = _lps_to_index_fast(pts, inv_affine)
-    ijk_valid = np.rint(ijk).astype(np.int64)
-    ijk_valid[:, 0] = np.clip(ijk_valid[:, 0], 0, ni - 1)
-    ijk_valid[:, 1] = np.clip(ijk_valid[:, 1], 0, nj - 1)
-    ijk_valid[:, 2] = np.clip(ijk_valid[:, 2], 0, nk - 1)
-
-    b_vals = bone_mask[ijk_valid[:, 2], ijk_valid[:, 1], ijk_valid[:, 0]]
-    s_vals = sinus_mask[ijk_valid[:, 2], ijk_valid[:, 1], ijk_valid[:, 0]]
-    n_valid = len(b_vals)
-
-    # Locate the bone segment at/immediately starting at platform (within <= 1 max_spacing discretization tolerance).
-    if bool(b_vals[local_mid]):
-        idx_entry = local_mid
-        while idx_entry > 0 and bool(b_vals[idx_entry - 1]):
-            idx_entry -= 1
-        # If bone runs all the way to the FOV boundary behind platform, crest boundary is clipped/unknown.
-        if idx_entry == 0:
-            return None
-    else:
-        max_entry_steps = int(math.ceil(max_sp / step_mm))
-        idx_entry = -1
-        for k in range(local_mid + 1, min(n_valid, local_mid + max_entry_steps + 1)):
-            if bool(b_vals[k]):
-                idx_entry = k
-                break
-        if idx_entry < 0:
-            return None
-
-    # Trace strictly through bone_mask until exiting bone.
-    idx_exit = idx_entry
-    while idx_exit + 1 < n_valid and bool(b_vals[idx_exit + 1]):
-        idx_exit += 1
-    if idx_exit == n_valid - 1:
-        # Never exited bone inside FOV -> no sinus floor reached.
-        return None
-
-    # Verify that after exiting bone, the ray reaches maxillary_sinus BEFORE re-entering bone
-    # (passing cleanly through any thickened mucosa layer without counting mucosa as bone!).
-    reached_sinus = False
-    for k in range(idx_exit + 1, n_valid):
-        if bool(s_vals[k]):
-            reached_sinus = True
-            break
-        if bool(b_vals[k]):
-            break
-    if not reached_sinus:
-        return None
-
-    rbh_mm = float((idx_exit - idx_entry + 1) * step_mm)
-    return float(round(rbh_mm, 3))
-
 
 def _validate_price_catalog(cost_inputs: CostInputs) -> dict[str, Any]:
     """Xác thực bảng giá qua ``ivn.cost.load_price_catalog`` (fail closed nếu hết hạn/lỗi)."""
@@ -1788,7 +1181,6 @@ def _estimate_candidate_cost(
 
     cat_items: dict[str, int] = validated_price_catalog["items"]
 
-    # Resolve implant price key deterministically without guessing.
     implant_key: str | None = item.price_item_key
     if implant_key is None:
         implant_key = cost_inputs.implant_item_key_by_ref.get(item.ref)
@@ -1833,6 +1225,34 @@ def _estimate_candidate_cost(
     return int(total_vnd), bool(has_uncertain)
 
 
+def _eval_clearance_optional(
+    evaluator: BatchClearanceEvaluator | None,
+    imp: Implant,
+    *,
+    error_budget_mm: float,
+    surface_pts: np.ndarray,
+    ijk_pts: np.ndarray,
+) -> tuple[float | None, float | None, bool | None, float | None]:
+    """Đo clearance/collision qua ``BatchClearanceEvaluator``; mask rỗng / ngoài FOV → ``None``."""
+    if evaluator is None or evaluator.is_empty:
+        return None, None, None, None
+    try:
+        res = evaluator.measure(
+            imp,
+            error_budget_mm=error_budget_mm,
+            surface_pts=surface_pts,
+            ijk_pts=ijk_pts,
+        )
+    except GeometryError:
+        return None, None, None, None
+    return (
+        float(res["value_mm"]),
+        float(res["value_after_budget_mm"]),
+        bool(res["collision"]),
+        float(res["discretization_mm"]),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Main public API
 # ---------------------------------------------------------------------------
@@ -1859,58 +1279,66 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
     # 1. Validate Volume, coordinate frame, and every LabelMap affine strictly against Volume.affine.
     inv_affine, spacing = _validate_volume(vol, affine_tol)
 
-    bone_mask = _validate_label_map(masks.bone, vol, "bone", affine_tol=affine_tol, require_bool=True)
-    if not bool(bone_mask.any()):
+    bone_lm = _coerce_label_map(masks.bone, vol, "bone", affine_tol=affine_tol)
+    if not bool(bone_lm.data.any()):
         raise PlannerError("AnatomyMasks.bone: mask xương rỗng — không thể lập kế hoạch")
 
-    canal_mask = (
-        _validate_label_map(masks.mandibular_canal, vol, "mandibular_canal", affine_tol=affine_tol, require_bool=True)
+    canal_lm = (
+        _coerce_label_map(masks.mandibular_canal, vol, "mandibular_canal", affine_tol=affine_tol)
         if masks.mandibular_canal is not None
         else None
     )
-    sinus_mask = (
-        _validate_label_map(masks.maxillary_sinus, vol, "maxillary_sinus", affine_tol=affine_tol, require_bool=True)
+    sinus_lm = (
+        _coerce_label_map(masks.maxillary_sinus, vol, "maxillary_sinus", affine_tol=affine_tol)
         if masks.maxillary_sinus is not None
         else None
     )
     if masks.sinus_mucosa is not None:
-        _validate_label_map(masks.sinus_mucosa, vol, "sinus_mucosa", affine_tol=affine_tol, require_bool=True)
-    roots_mask = (
-        _validate_label_map(masks.adjacent_roots, vol, "adjacent_roots", affine_tol=affine_tol, require_bool=True)
+        _coerce_label_map(masks.sinus_mucosa, vol, "sinus_mucosa", affine_tol=affine_tol)
+    roots_lm = (
+        _coerce_label_map(masks.adjacent_roots, vol, "adjacent_roots", affine_tol=affine_tol)
         if masks.adjacent_roots is not None
         else None
     )
 
     # 2. Validate anatomical consistency of GraftScenarios and their masks/affines.
-    scenario_entries: list[tuple[str, str, GraftScenario | None, np.ndarray | None, np.ndarray | None]] = []
+    scenario_entries: list[
+        tuple[
+            str,
+            str,
+            GraftScenario | None,
+            CroppedOccupancy | LabelMap | np.ndarray | None,
+            np.ndarray | None,
+            LabelMap | None,
+        ]
+    ] = []
     if config.include_non_graft_baseline:
-        scenario_entries.append(("none", "none", None, None, None))
+        scenario_entries.append(("none", "none", None, None, None, None))
 
     for sc_idx, sc in enumerate(planner_input.graft_scenarios):
         if prosthetic.site_fdi in _LOWER_FDI and sc.graft_type in _SINUS_GRAFT_TYPES:
             raise PlannerError(
                 f"Mâu thuẫn giải phẫu: site_fdi={prosthetic.site_fdi} (hàm dưới) không thể dùng {sc.graft_type!r}"
             )
-        tgt_arr: np.ndarray | None = None
+        tgt_arg: CroppedOccupancy | LabelMap | np.ndarray | None = None
+        tgt_aff_arg: np.ndarray | None = None
         if sc.target_bone is not None:
-            tgt_arr = _validate_label_map(
+            tgt_arg, tgt_aff_arg = _prepare_target_bone(
                 sc.target_bone,
+                sc.target_bone_affine,
                 vol,
                 f"graft_scenarios[{sc_idx}].target_bone",
                 affine_tol=affine_tol,
-                require_bool=False,
-                explicit_affine=sc.target_bone_affine,
             )
-        roi_arr: np.ndarray | None = None
+        roi_lm: LabelMap | None = None
         if sc.roi is not None:
-            roi_arr = _validate_label_map(
+            roi_lm = _coerce_label_map(
                 sc.roi,
                 vol,
                 f"graft_scenarios[{sc_idx}].roi",
                 affine_tol=affine_tol,
-                require_bool=True,
             )
-        scenario_entries.append((f"{sc.graft_type}_{sc_idx}", sc.graft_type, sc, tgt_arr, roi_arr))
+        scenario_entries.append((f"{sc.graft_type}_{sc_idx}", sc.graft_type, sc, tgt_arg, tgt_aff_arg, roi_lm))
 
     if not scenario_entries:
         raise PlannerError(
@@ -1943,26 +1371,34 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
             f"Tổng số ứng viên tổ hợp ({total_candidates}) vượt quá giới hạn max_candidates={search_grid.max_candidates}"
         )
 
-    # 6. Generate deterministic seed-free pose list and compute batch ROI bbox.
+    # 6. Generate deterministic seed-free pose list and compute batch union ROI bbox.
     poses = _generate_poses(prosthetic, search_grid, b_hat, m_hat, a_hat, tilt_pairs)
     roi_lo_ijk, roi_hi_ijk = _compute_batch_roi_ijk(
         poses, catalog_items, vol.data.shape, inv_affine, spacing, measurement
     )
-    lo_i, lo_j, lo_k = roi_lo_ijk
-    hi_i, hi_j, hi_k = roi_hi_ijk
+    roi_bbox_ijk = (roi_lo_ijk, roi_hi_ijk)
 
-    # 7. Precompute ROI-cropped EDTs ONCE per risk structure (16 GB RAM friendly).
-    canal_ctx = _prepare_structure_edt("mandibular_canal", canal_mask, roi_lo_ijk, roi_hi_ijk, spacing)
-    sinus_ctx = _prepare_structure_edt("maxillary_sinus", sinus_mask, roi_lo_ijk, roi_hi_ijk, spacing)
-    roots_ctx = _prepare_structure_edt("adjacent_roots", roots_mask, roi_lo_ijk, roi_hi_ijk, spacing)
+    # 7. Initialize batch clearance evaluators ONCE per risk structure (delegates to ivn.geom.geometry).
+    canal_eval = (
+        BatchClearanceEvaluator(canal_lm, vol, roi_bbox_ijk, structure_name="mandibular_canal")
+        if canal_lm is not None
+        else None
+    )
+    sinus_eval = (
+        BatchClearanceEvaluator(sinus_lm, vol, roi_bbox_ijk, structure_name="maxillary_sinus")
+        if sinus_lm is not None
+        else None
+    )
+    roots_eval = (
+        BatchClearanceEvaluator(roots_lm, vol, roi_bbox_ijk, structure_name="adjacent_roots")
+        if roots_lm is not None
+        else None
+    )
 
-    # 8. Prepare per-scenario effective bone ROI and planned augmentation volume ONCE per scenario.
-    bone_roi_bool = bone_mask[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i]
-    bone_roi_u8 = bone_roi_bool.astype(np.uint8)
-
+    # 8. Prepare per-scenario effective bone LabelMap and planned augmentation via ivn.geom.geometry.planned_augmentation.
     prepared_scenarios: list[_ScenarioSpec] = []
     augmentation_provenance: dict[str, dict[str, Any]] = {}
-    for scenario_key, graft_type, sc_obj, tgt_arr, roi_arr in scenario_entries:
+    for scenario_key, graft_type, sc_obj, tgt_arg, tgt_aff_arg, roi_lm in scenario_entries:
         if graft_type == "none":
             prepared_scenarios.append(
                 _ScenarioSpec(
@@ -1971,187 +1407,151 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     scenario=None,
                     planned_graft_volume_mm3=0.0,
                     augmentation_info=None,
-                    effective_bone_roi_u8=bone_roi_u8,
+                    effective_bone_lm=bone_lm,
+                )
+            )
+        elif tgt_arg is None:
+            prepared_scenarios.append(
+                _ScenarioSpec(
+                    scenario_key=scenario_key,
+                    graft_type=graft_type,
+                    scenario=sc_obj,
+                    planned_graft_volume_mm3=None,
+                    augmentation_info=None,
+                    effective_bone_lm=bone_lm,
                 )
             )
         else:
-            if tgt_arr is None:
-                prepared_scenarios.append(
-                    _ScenarioSpec(
-                        scenario_key=scenario_key,
-                        graft_type=graft_type,
-                        scenario=sc_obj,
-                        planned_graft_volume_mm3=None,
-                        augmentation_info=None,
-                        effective_bone_roi_u8=bone_roi_u8,
-                    )
-                )
+            aug_mask, aug_info = planned_augmentation(
+                tgt_arg,
+                bone_lm,
+                vol,
+                roi=roi_lm,
+                target_affine=tgt_aff_arg,
+            )
+            aug_vol = float(aug_info["planned_volume_mm3"])
+            augmentation_provenance[scenario_key] = {
+                "planned_volume_mm3": aug_vol,
+                "discretization_uncertainty_mm3": float(aug_info["discretization_uncertainty_mm3"]),
+                "not_a_biological_prediction": bool(aug_info["not_a_biological_prediction"]),
+                "indicated_by": sc_obj.indicated_by if sc_obj is not None else "",
+            }
+            if aug_mask.any():
+                eff_arr = bone_lm.data.copy()
+                eff_arr[aug_mask.bbox_slices] |= aug_mask.data
+                eff_bone_lm = LabelMap(eff_arr, bone_lm.affine)
             else:
-                aug_info = _compute_planned_augmentation_roi(tgt_arr, bone_mask, vol, roi_arr)
-                aug_vol = float(aug_info["planned_volume_mm3"])
-                augmentation_provenance[scenario_key] = {
-                    "planned_volume_mm3": aug_vol,
-                    "discretization_uncertainty_mm3": float(aug_info["discretization_uncertainty_mm3"]),
-                    "not_a_biological_prediction": bool(aug_info["not_a_biological_prediction"]),
-                    "indicated_by": sc_obj.indicated_by if sc_obj is not None else "",
-                }
-                sub_tgt = tgt_arr[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i]
-                sub_tgt_bool = sub_tgt if sub_tgt.dtype == np.dtype(bool) else (sub_tgt >= 0.5)
-                if roi_arr is not None:
-                    sub_tgt_bool = sub_tgt_bool & roi_arr[lo_k:hi_k, lo_j:hi_j, lo_i:hi_i]
-                eff_bone_roi_u8 = (bone_roi_bool | sub_tgt_bool).astype(np.uint8)
-                prepared_scenarios.append(
-                    _ScenarioSpec(
-                        scenario_key=scenario_key,
-                        graft_type=graft_type,
-                        scenario=sc_obj,
-                        planned_graft_volume_mm3=aug_vol,
-                        augmentation_info=aug_info,
-                        effective_bone_roi_u8=eff_bone_roi_u8,
-                    )
+                eff_bone_lm = bone_lm
+            prepared_scenarios.append(
+                _ScenarioSpec(
+                    scenario_key=scenario_key,
+                    graft_type=graft_type,
+                    scenario=sc_obj,
+                    planned_graft_volume_mm3=aug_vol,
+                    augmentation_info=aug_info,
+                    effective_bone_lm=eff_bone_lm,
                 )
-
-    # 9. Precompute canonical local cylinder surface point clouds ONCE per unique (diameter_mm, length_mm).
-    z_axis_local = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    u_local, w_local = _orthonormal_frame(z_axis_local)
-    r_local = np.column_stack([u_local, w_local, z_axis_local])
-
-    local_surface_cache: dict[tuple[float, float], np.ndarray] = {}
-    for item in catalog_items:
-        key = (item.diameter_mm, item.length_mm)
-        if key not in local_surface_cache:
-            local_imp = Implant(
-                entry_lps=(0.0, 0.0, 0.0),
-                apex_lps=(0.0, 0.0, item.length_mm),
-                diameter_mm=item.diameter_mm,
-                catalog_ref=item.ref,
-            )
-            local_surface_cache[key] = implant_surface_points(
-                local_imp, step_mm=measurement.surface_step_mm
             )
 
-    # Precompute pose-level RBH and pose-level orthonormal rotation matrices once per pose.
-    pose_rotations: list[np.ndarray] = []
+    # 9. Precompute pose-level RBH ONCE per pose via canonical ivn.sinus.residual_bone_height.
     pose_rbh_cache: list[float | None] = []
-    for pose in poses:
-        ax = np.asarray(pose.axis_lps, dtype=np.float64)
-        u_cand, w_cand = _orthonormal_frame(ax)
-        r_cand = np.column_stack([u_cand, w_cand, ax])
-        pose_rotations.append(r_cand @ r_local.T)
-        pose_rbh_cache.append(
-            _measure_residual_bone_height(
-                bone_mask=bone_mask,
-                sinus_mask=sinus_mask,
-                vol=vol,
-                inv_affine=inv_affine,
-                spacing=spacing,
-                platform_lps=np.asarray(pose.platform_lps, dtype=np.float64),
-                axis_lps=ax,
-                step_mm=measurement.width_step_mm,
-            )
-        )
+    if sinus_lm is None or (sinus_eval is not None and sinus_eval.is_empty):
+        pose_rbh_cache = [None for _ in poses]
+    else:
+        for pose in poses:
+            try:
+                rbh_res = residual_bone_height(
+                    bone_lm,
+                    sinus_lm,
+                    vol,
+                    site_lps=pose.platform_lps,
+                    axis_lps=pose.plan_axis_lps,
+                    error_budget_mm=measurement.error_budget_mm,
+                    step_mm=measurement.width_step_mm,
+                )
+                pose_rbh_cache.append(float(rbh_res.rbh_mm))
+            except SinusError:
+                pose_rbh_cache.append(None)
 
-    # Precompute scenario-independent clearances + per-scenario containment ONCE per (item, pose),
-    # discarding the surface point cloud immediately so peak RAM is O(1) w.r.t. N_candidates.
+    # 10. Precompute scenario-independent clearances + per-scenario containment ONCE per (item, pose),
+    # calling canonical ivn.geom.geometry.implant_surface_points(imp) directly (zero ring-count drift)
+    # and discarding surface point clouds immediately so peak RAM is O(1) w.r.t. N_candidates.
     nk, nj, ni = vol.data.shape
     shape_ijk = np.array([ni, nj, nk], dtype=np.float64)
-    bl_ref = np.asarray(prosthetic.buccolingual_dir_lps, dtype=np.float64)
-    disc_unc_mm = float(round(0.5 * max(spacing), 3))
+    default_disc_unc_mm = float(round(0.5 * max(spacing), 3))
 
-    pose_item_scalar_cache: dict[
+    pose_item_cache: dict[
         tuple[str, int],
         tuple[
+            Implant,
             bool,
-            tuple[float | None, float | None, bool | None],
-            tuple[float | None, float | None, bool | None],
-            tuple[float | None, float | None, bool | None],
+            tuple[float | None, float | None, bool | None, float | None],
+            tuple[float | None, float | None, bool | None, float | None],
+            tuple[float | None, float | None, bool | None, float | None],
             tuple[float | None, ...],
         ],
     ] = {}
 
     for item in catalog_items:
-        local_pts = local_surface_cache[(item.diameter_mm, item.length_mm)]
         for pose in poses:
-            p_arr = np.asarray(pose.platform_lps, dtype=np.float64)
-            a_arr = np.asarray(pose.axis_lps, dtype=np.float64)
-            rot = pose_rotations[pose.pose_idx]
-            surf_pts = local_pts @ rot.T + p_arr
-            ijk_pts = _lps_to_index_fast(surf_pts, inv_affine)
+            p = pose.platform_lps
+            ax = pose.plan_axis_lps
+            apex_lps = (
+                p[0] + ax[0] * item.length_mm,
+                p[1] + ax[1] * item.length_mm,
+                p[2] + ax[2] * item.length_mm,
+            )
+            imp = Implant(
+                entry_lps=p,
+                apex_lps=apex_lps,
+                diameter_mm=item.diameter_mm,
+                catalog_ref=item.ref,
+            )
+            surf_pts = implant_surface_points(imp, step_mm=measurement.surface_step_mm)
+            ijk_pts = vol.lps_to_index(surf_pts)
             in_fov = bool(np.all(ijk_pts >= 0.0) and np.all(ijk_pts <= shape_ijk - 1.0))
 
-            canal_res = _measure_clearance_from_context(
-                canal_ctx,
-                p_arr,
-                a_arr,
-                item.diameter_mm,
-                item.length_mm,
-                ijk_pts,
-                in_fov,
-                vol.data.shape,
-                vol.affine,
-                inv_affine,
-                spacing,
-                measurement.error_budget_mm,
-            )
-            sinus_res = _measure_clearance_from_context(
-                sinus_ctx,
-                p_arr,
-                a_arr,
-                item.diameter_mm,
-                item.length_mm,
-                ijk_pts,
-                in_fov,
-                vol.data.shape,
-                vol.affine,
-                inv_affine,
-                spacing,
-                measurement.error_budget_mm,
-            )
-            roots_res = _measure_clearance_from_context(
-                roots_ctx,
-                p_arr,
-                a_arr,
-                item.diameter_mm,
-                item.length_mm,
-                ijk_pts,
-                in_fov,
-                vol.data.shape,
-                vol.affine,
-                inv_affine,
-                spacing,
-                measurement.error_budget_mm,
-            )
-
-            in_roi_for_bone = (
-                in_fov
-                and hi_i > lo_i
-                and hi_j > lo_j
-                and hi_k > lo_k
-                and bool(np.all(ijk_pts[:, 0] >= lo_i))
-                and bool(np.all(ijk_pts[:, 0] <= hi_i - 1))
-                and bool(np.all(ijk_pts[:, 1] >= lo_j))
-                and bool(np.all(ijk_pts[:, 1] <= hi_j - 1))
-                and bool(np.all(ijk_pts[:, 2] >= lo_k))
-                and bool(np.all(ijk_pts[:, 2] <= hi_k - 1))
-            )
-            if in_roi_for_bone:
-                kji_rel = np.column_stack(
-                    [ijk_pts[:, 2] - lo_k, ijk_pts[:, 1] - lo_j, ijk_pts[:, 0] - lo_i]
-                ).T
+            if in_fov:
+                canal_res = _eval_clearance_optional(
+                    canal_eval,
+                    imp,
+                    error_budget_mm=measurement.error_budget_mm,
+                    surface_pts=surf_pts,
+                    ijk_pts=ijk_pts,
+                )
+                sinus_res = _eval_clearance_optional(
+                    sinus_eval,
+                    imp,
+                    error_budget_mm=measurement.error_budget_mm,
+                    surface_pts=surf_pts,
+                    ijk_pts=ijk_pts,
+                )
+                roots_res = _eval_clearance_optional(
+                    roots_eval,
+                    imp,
+                    error_budget_mm=measurement.error_budget_mm,
+                    surface_pts=surf_pts,
+                    ijk_pts=ijk_pts,
+                )
                 containment_vals: list[float | None] = []
                 for sc_spec in prepared_scenarios:
-                    if sc_spec.effective_bone_roi_u8.size > 0:
-                        in_bone = ndimage.map_coordinates(
-                            sc_spec.effective_bone_roi_u8, kji_rel, order=0, cval=0
+                    try:
+                        containment_vals.append(
+                            surface_containment_ratio(
+                                sc_spec.effective_bone_lm, vol, imp, ijk_pts=ijk_pts
+                            )
                         )
-                        containment_vals.append(float(round(float(np.mean(in_bone > 0)), 6)))
-                    else:
+                    except GeometryError:
                         containment_vals.append(None)
                 containment_tuple = tuple(containment_vals)
             else:
+                canal_res = (None, None, None, None)
+                sinus_res = (None, None, None, None)
+                roots_res = (None, None, None, None)
                 containment_tuple = tuple(None for _ in prepared_scenarios)
 
-            pose_item_scalar_cache[(item.ref, pose.pose_idx)] = (
+            pose_item_cache[(item.ref, pose.pose_idx)] = (
+                imp,
                 in_fov,
                 canal_res,
                 sinus_res,
@@ -2159,7 +1559,14 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 containment_tuple,
             )
 
-    # 10. Assemble Candidates in exact deterministic order: scenario -> catalog -> pose.
+    # 11. Assemble Candidates in exact deterministic order: scenario -> catalog -> pose.
+    # Cache (width_profile, directional half-widths) by (sc_idx, length_mm, pose_idx) since both
+    # depend only on implant axis/length/effective bone (independent of implant diameter).
+    width_ray_cache: dict[
+        tuple[int, float, int],
+        tuple[list[dict[str, Any]], float, float] | None,
+    ] = {}
+
     candidates: list[Candidate] = []
     seen_ids: set[str] = set()
 
@@ -2174,39 +1581,77 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 validated_price_catalog=validated_price_catalog,
             )
             for pose in poses:
-                p_arr = np.asarray(pose.platform_lps, dtype=np.float64)
-                a_arr = np.asarray(pose.axis_lps, dtype=np.float64)
-
-                in_fov, canal_res, sinus_res, roots_res, containment_tuple = pose_item_scalar_cache[
+                imp, in_fov, canal_res, sinus_res, roots_res, containment_tuple = pose_item_cache[
                     (item.ref, pose.pose_idx)
                 ]
-                clr_canal, clr_canal_eff, col_canal = canal_res
-                clr_sinus, clr_sinus_eff, col_sinus = sinus_res
-                clr_root, clr_root_eff, col_root = roots_res
+                clr_canal, clr_canal_eff, col_canal, disc_canal = canal_res
+                clr_sinus, clr_sinus_eff, col_sinus, disc_sinus = sinus_res
+                clr_root, clr_root_eff, col_root, disc_root = roots_res
                 containment = containment_tuple[sc_idx]
 
-                # Directional bone wall & ridge width metrics on effective bone (native or augmented).
-                (
-                    buccal_wall_mm,
-                    lingual_wall_mm,
-                    min_bone_wall_mm,
-                    min_bone_wall_eff_mm,
-                    min_ridge_width_mm,
-                    max_width_deficit_mm,
-                ) = _measure_walls_and_width(
-                    effective_bone_roi_u8=sc_spec.effective_bone_roi_u8,
-                    roi_lo_ijk=roi_lo_ijk,
-                    roi_hi_ijk=roi_hi_ijk,
-                    vol_shape_kji=vol.data.shape,
-                    inv_affine=inv_affine,
-                    platform_lps=p_arr,
-                    axis_lps=a_arr,
-                    bl_dir_ref=bl_ref,
-                    diameter_mm=item.diameter_mm,
-                    length_mm=item.length_mm,
-                    in_fov=in_fov,
-                    measurement=measurement,
-                )
+                # Canonical ridge width & deficit via ivn.geom.geometry.width_profile + width_deficit,
+                # paired with directional buccal/lingual wall split on the exact same bl_dir_lps ray.
+                buccal_wall_mm: float | None = None
+                lingual_wall_mm: float | None = None
+                min_bone_wall_mm: float | None = None
+                min_bone_wall_eff_mm: float | None = None
+                min_ridge_width_mm: float | None = None
+                max_width_deficit_mm: float | None = None
+
+                if in_fov:
+                    w_key = (sc_idx, item.length_mm, pose.pose_idx)
+                    if w_key not in width_ray_cache:
+                        depths = _sampling_depths(imp.length_mm, measurement.depth_sample_step_mm)
+                        try:
+                            prof = width_profile(
+                                sc_spec.effective_bone_lm,
+                                vol,
+                                imp,
+                                prosthetic.buccolingual_dir_lps,
+                                depths,
+                                step_mm=measurement.width_step_mm,
+                                max_half_mm=measurement.width_max_half_mm,
+                            )
+                        except GeometryError:
+                            width_ray_cache[w_key] = None
+                        else:
+                            if any(
+                                row["width_mm"] is None or row.get("axis_in_bone") is False
+                                for row in prof
+                            ):
+                                width_ray_cache[w_key] = None
+                            else:
+                                try:
+                                    halves = directional_buccolingual_half_widths(
+                                        sc_spec.effective_bone_lm,
+                                        vol,
+                                        imp,
+                                        prosthetic.buccolingual_dir_lps,
+                                        depths,
+                                        step_mm=measurement.width_step_mm,
+                                        max_half_mm=measurement.width_max_half_mm,
+                                    )
+                                except GeometryError:
+                                    halves = None
+                                if halves is None:
+                                    width_ray_cache[w_key] = None
+                                else:
+                                    width_ray_cache[w_key] = (prof, halves[0], halves[1])
+
+                    cached_w = width_ray_cache[w_key]
+                    if cached_w is not None:
+                        prof, min_buccal_half, min_lingual_half = cached_w
+                        defs = width_deficit(prof, imp.diameter_mm, measurement.min_wall_mm)
+                        if all(row["deficit_mm"] is not None for row in defs):
+                            radius = item.diameter_mm * 0.5
+                            buccal_wall_mm = float(round(min_buccal_half - radius, 3))
+                            lingual_wall_mm = float(round(min_lingual_half - radius, 3))
+                            min_bone_wall_mm = float(min(buccal_wall_mm, lingual_wall_mm))
+                            min_bone_wall_eff_mm = float(
+                                round(min_bone_wall_mm - measurement.error_budget_mm, 6)
+                            )
+                            min_ridge_width_mm = float(min(float(row["width_mm"]) for row in prof))
+                            max_width_deficit_mm = float(max(float(row["deficit_mm"]) for row in defs))
 
                 rbh_mm = pose_rbh_cache[pose.pose_idx]
 
@@ -2220,6 +1665,11 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                         sinus_lift_mm = None
                 else:
                     sinus_lift_mm = 0.0
+
+                disc_unc_mm = next(
+                    (d for d in (disc_canal, disc_sinus, disc_root) if d is not None),
+                    default_disc_unc_mm,
+                )
 
                 plan_graft_vol = (
                     None if sc_spec.graft_type == "none" else sc_spec.planned_graft_volume_mm3
@@ -2298,7 +1748,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
 
     return PlannerOutput(
         candidates=candidates,
-        roi_bbox_ijk=(roi_lo_ijk, roi_hi_ijk),
+        roi_bbox_ijk=roi_bbox_ijk,
         pose_count=pose_count,
         catalog_count=catalog_count,
         scenario_count=scenario_count,

@@ -25,6 +25,11 @@ from ivn.decision import (
 )
 from ivn.geom import phantom as P
 from ivn.geom import phantom_sinus as PS
+from ivn.geom.batch import (
+    BatchClearanceEvaluator,
+    directional_buccolingual_half_widths,
+    surface_containment_ratio,
+)
 from ivn.geom.dicom_io import Volume, load_series
 from ivn.geom.geometry import (
     Implant,
@@ -1493,4 +1498,163 @@ def test_additional_fail_closed_edge_cases(r46_phantom, r16_phantom):
     )
     assert cands_no_sinus[0].metrics["residual_bone_height_mm"] is None
     assert cands_no_sinus[0].metrics["sinus_lift_mm"] is None
+
+
+# ---------------------------------------------------------------------------
+# Group 5 — ivn.geom.batch Direct Equivalence & CroppedOccupancy Integration
+# ---------------------------------------------------------------------------
+
+def test_batch_clearance_evaluator_matches_core_across_diverse_poses(r46_phantom):
+    """ivn.geom.batch.BatchClearanceEvaluator must match clearance_to_structure within ±1e-6 mm across all paths."""
+    vol = r46_phantom["vol"]
+    canal_lm = r46_phantom["canal_lm"]
+    nk, nj, ni = vol.data.shape
+
+    # Build a structure combining the canal + a tiny interior speck inside (0, 0, -26) + a far speck at y=+15.
+    x, y, z = P.voxel_world(vol.affine, vol.data.shape)
+    speck_mask = canal_lm.data.copy()
+    c_ijk = np.rint(vol.lps_to_index([[0.0, 0.0, -26.0]])[0]).astype(int)
+    speck_mask[
+        c_ijk[2] - 1 : c_ijk[2] + 2,
+        c_ijk[1] - 1 : c_ijk[1] + 2,
+        c_ijk[0] - 1 : c_ijk[0] + 2,
+    ] = True
+    speck_lm = LabelMap.from_volume(speck_mask, vol)
+
+    far_only = (x ** 2 + (y - 15.0) ** 2 <= 1.5 ** 2) & (z >= -32.0) & (z <= -22.0)
+    far_lm = LabelMap.from_volume(far_only, vol)
+
+    # 1. Diverse randomized poses (vertical, tilted, colliding, short 3.5 mm edge-case length, shifted).
+    rng = np.random.default_rng(20261209)
+    implants: list[Implant] = [
+        Implant((0.0, 0.0, P.CREST_Z), (0.0, 0.0, P.CREST_Z - 10.0), 4.0, "SYNTH-4.0x10.0"),
+        Implant((0.0, 0.0, P.CREST_Z), (0.0, 0.0, P.CREST_Z - 3.5), 4.0, "SYNTH-4.0x3.5"),
+        Implant((0.0, 0.0, P.CREST_Z - 7.0), (0.0, 0.0, P.CREST_Z - 17.0), 4.0, "SYNTH-4.0x10.0"),  # canal collision
+    ]
+    for _ in range(25):
+        px = float(rng.uniform(-3.0, 3.0))
+        py = float(rng.uniform(-4.0, 4.0))
+        pz = float(rng.uniform(P.CREST_Z - 6.0, P.CREST_Z + 1.0))
+        theta = math.radians(float(rng.uniform(0.0, 22.0)))
+        phi = math.radians(float(rng.uniform(0.0, 360.0)))
+        ax = np.array([math.sin(theta) * math.cos(phi), math.sin(theta) * math.sin(phi), -math.cos(theta)])
+        ax = ax / float(np.linalg.norm(ax))
+        length = float(rng.choice([3.5, 6.0, 8.5, 10.0]))
+        diam = float(rng.choice([3.0, 3.5, 4.0, 4.5]))
+        entry = (px, py, pz)
+        apex = (px + float(ax[0]) * length, py + float(ax[1]) * length, pz + float(ax[2]) * length)
+        implants.append(Implant(entry, apex, diam, f"SYNTH-{diam}x{length}"))
+
+    # Full-volume ROI (batch EDT active), tight cropped ROI (triggers wall-gap fallback), and max_edt_voxels=0 fallback.
+    full_roi = ((0, 0, 0), (ni, nj, nk))
+    mid_i, mid_j, mid_k = ni // 2, nj // 2, nk // 2
+    tight_roi = ((max(0, mid_i - 18), max(0, mid_j - 18), max(0, mid_k - 22)), (min(ni, mid_i + 18), min(nj, mid_j + 18), min(nk, mid_k + 22)))
+
+    eval_canal_full = BatchClearanceEvaluator(canal_lm, vol, full_roi, structure_name="mandibular_canal")
+    eval_canal_tight = BatchClearanceEvaluator(canal_lm, vol, tight_roi, structure_name="mandibular_canal")
+    eval_canal_nofast = BatchClearanceEvaluator(canal_lm, vol, full_roi, structure_name="mandibular_canal", max_edt_voxels=0)
+    eval_speck = BatchClearanceEvaluator(speck_lm, vol, full_roi, structure_name="speck_test")
+    eval_far_tight = BatchClearanceEvaluator(far_lm, vol, tight_roi, structure_name="far_root")
+
+    assert eval_canal_full.uses_batch_edt is True
+    assert eval_canal_nofast.uses_batch_edt is False
+    assert eval_speck.uses_batch_edt is True
+
+    for imp in implants:
+        ref = clearance_to_structure(
+            imp, canal_lm, vol, error_budget_mm=SYNTH_ERROR_BUDGET_MM, structure_name="mandibular_canal"
+        )
+        for ev in (eval_canal_full, eval_canal_tight, eval_canal_nofast):
+            got = ev.measure(imp, error_budget_mm=SYNTH_ERROR_BUDGET_MM)
+            assert got["value_mm"] == pytest.approx(ref["value_mm"], abs=1e-6)
+            assert got["value_after_budget_mm"] == pytest.approx(ref["value_after_budget_mm"], abs=1e-6)
+            assert got["collision"] is ref["collision"]
+            assert got["interior_overlap"] is ref["interior_overlap"]
+            assert got["contact_within_discretization"] is ref["contact_within_discretization"]
+            assert got["discretization_mm"] == pytest.approx(ref["discretization_mm"], abs=1e-6)
+
+        # Interior-overlap & far-structure fallback parity.
+        ref_speck = clearance_to_structure(
+            imp, speck_lm, vol, error_budget_mm=SYNTH_ERROR_BUDGET_MM, structure_name="speck_test"
+        )
+        got_speck = eval_speck.measure(imp, error_budget_mm=SYNTH_ERROR_BUDGET_MM)
+        assert got_speck["value_mm"] == pytest.approx(ref_speck["value_mm"], abs=1e-6)
+        assert got_speck["collision"] is ref_speck["collision"]
+        assert got_speck["interior_overlap"] is ref_speck["interior_overlap"]
+
+        ref_far = clearance_to_structure(
+            imp, far_lm, vol, error_budget_mm=SYNTH_ERROR_BUDGET_MM, structure_name="far_root"
+        )
+        got_far = eval_far_tight.measure(imp, error_budget_mm=SYNTH_ERROR_BUDGET_MM)
+        assert got_far["value_mm"] == pytest.approx(ref_far["value_mm"], abs=1e-6)
+        assert got_far["collision"] is ref_far["collision"]
+
+    # Fail-closed parity: empty mask, out-of-FOV implant, bare ndarray without affine, mismatched affine.
+    empty_lm = LabelMap.from_volume(np.zeros_like(canal_lm.data), vol)
+    eval_empty = BatchClearanceEvaluator(empty_lm, vol, full_roi, structure_name="empty_struct")
+    assert eval_empty.is_empty is True
+    with pytest.raises(GeometryError):
+        eval_empty.measure(implants[0], error_budget_mm=SYNTH_ERROR_BUDGET_MM)
+
+    oofov_imp = Implant((0.0, 0.0, P.CREST_Z - 20.0), (0.0, 0.0, P.CREST_Z - 30.0), 4.0)
+    with pytest.raises(GeometryError):
+        eval_canal_full.measure(oofov_imp, error_budget_mm=SYNTH_ERROR_BUDGET_MM)
+
+    with pytest.raises(GeometryError):
+        BatchClearanceEvaluator(canal_lm.data, vol, full_roi, structure_name="bare")
+    bad_aff = vol.affine.copy()
+    bad_aff[0, 3] += 0.2
+    with pytest.raises(GeometryError):
+        BatchClearanceEvaluator(LabelMap(canal_lm.data, bad_aff), vol, full_roi, structure_name="shifted")
+
+    # Directional buccal/lingual split sum equals width_profile width_mm at each depth, and containment is in [0, 1].
+    bone_lm = r46_phantom["bone_lm"]
+    imp0 = implants[0]
+    for dep in (0.0, 5.0, 10.0):
+        prof = width_profile(bone_lm, vol, imp0, (1.0, 0.0, 0.0), [dep])
+        halves = directional_buccolingual_half_widths(bone_lm, vol, imp0, (1.0, 0.0, 0.0), [dep])
+        assert halves is not None
+        assert halves[0] + halves[1] == pytest.approx(prof[0]["width_mm"], abs=1e-3)
+
+    ratio = surface_containment_ratio(bone_lm, vol, imp0)
+    assert 0.0 <= ratio <= 1.0
+    with pytest.raises(GeometryError):
+        surface_containment_ratio(bone_lm, vol, oofov_imp)
+
+
+def test_cropped_occupancy_target_bone_direct_delegation(r46_phantom):
+    """Passing CroppedOccupancy directly from rasterize_occupancy works with exact planned_augmentation parity."""
+    vol = r46_phantom["vol"]
+    bone_lm = r46_phantom["bone_lm"]
+    cropped_occ = rasterize_occupancy(P.graft_region_fn, vol, P.GRAFT_BBOX, supersample=5)
+    target_cropped = cropped_occ.union_with(bone_lm)
+
+    _, ref_info = planned_augmentation(target_cropped, bone_lm, vol)
+    gbr = GraftScenario(
+        graft_type="gbr",
+        indicated_by=SYNTH_REVIEWER,
+        target_bone=target_cropped,
+    )
+    cands = plan_candidates(
+        PlannerInput(
+            case_ref="IVN-CROPPED-OCC",
+            volume=vol,
+            masks=AnatomyMasks(bone=bone_lm, mandibular_canal=r46_phantom["canal_lm"]),
+            prosthetic=r46_phantom["prosthetic"],
+            catalog=r46_phantom["catalog"],
+            catalog_meta=_make_catalog_meta(),
+            config=PlannerConfig(
+                search_grid=_make_grid(catalog_subset_refs=("SYNTH-4.0x10.0",)),
+                measurement=_make_measurement_cfg(),
+                include_non_graft_baseline=False,
+            ),
+            graft_scenarios=(gbr,),
+        )
+    )
+    assert len(cands) == 1
+    assert cands[0].metrics["planned_graft_volume_mm3"] == pytest.approx(
+        ref_info["planned_volume_mm3"], abs=1e-6
+    )
+    assert cands[0].metrics["min_ridge_width_mm"] > 6.0
+
 
