@@ -43,6 +43,7 @@ from ivn.geom import phantom as P
 from ivn.geom import phantom_sinus as PS
 from ivn.geom.dicom_io import load_series
 from ivn.geom.geometry import (
+    CroppedOccupancy,
     Implant,
     clearance_to_structure,
     planned_augmentation,
@@ -122,17 +123,25 @@ def _segment_r46_case(vol):
 
     x, y, z = P.voxel_world(vol.affine, vol.data.shape)
     roots = ((x ** 2 + (np.abs(y) - 7.0) ** 2) <= 2.0 ** 2) & (z >= -35.0) & (z <= -21.0)
+    asym_roots = (
+        (((x ** 2 + (y - 6.5) ** 2) <= 1.5 ** 2) | ((x ** 2 + (y + 8.0) ** 2) <= 1.5 ** 2))
+        & (z >= -35.0)
+        & (z <= -21.0)
+    )
 
     bone_lm = LabelMap.from_volume(bone, vol)
     canal_lm = LabelMap.from_volume(canal, vol)
     roots_lm = LabelMap.from_volume(roots, vol)
+    asym_roots_lm = LabelMap.from_volume(asym_roots, vol)
     occ = rasterize_occupancy(P.graft_region_fn, vol, P.GRAFT_BBOX, supersample=5)
     target_occ = occ.union_with(bone_lm)
     return {
         "bone": bone_lm,
         "canal": canal_lm,
         "roots": roots_lm,
+        "asym_roots": asym_roots_lm,
         "target_occ": target_occ,
+        "occ": occ,
         "bone_raw": bone,
         "canal_raw": canal,
         "roots_raw": roots,
@@ -614,12 +623,20 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         "bone": r16["bone_lm"],
         "maxillary_sinus": r16["cavity_lm"],
     }
+    sinus_metrics = (
+        "clearance_sinus_mm",
+        "clearance_sinus_effective_mm",
+        "collision_sinus",
+        "residual_bone_height_mm",
+        "sinus_lift_mm",
+        "in_catalog",
+    )
     cand_cav_safe = build_candidate(
         "R16-CAV-SAFE",
         plan_short,
         vol,
         masks_cav,
-        metric_names=("clearance_sinus_mm", "collision_sinus", "residual_bone_height_mm"),
+        metric_names=sinus_metrics,
         config=cfg,
         site_fdi=16,
     )
@@ -638,6 +655,7 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
     assert cand_cav_safe.metrics["clearance_sinus_mm"] == pytest.approx(1.0, abs=THAM_SO_MO_RBH_TOL_MM)
     assert cand_cav_safe.metrics["clearance_sinus_mm"] == pytest.approx(gt_sinus_safe["value_mm"], abs=1e-6)
     assert cand_cav_safe.metrics["collision_sinus"] is False
+    assert cand_cav_safe.metrics["sinus_lift_mm"] == pytest.approx(0.0, abs=1e-6)
 
     plan_perf = ImplantPlan(
         implant_kind="standard",
@@ -654,13 +672,113 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         plan_perf,
         vol,
         masks_cav,
-        metric_names=("clearance_sinus_mm", "clearance_sinus_effective_mm", "collision_sinus"),
+        metric_names=sinus_metrics,
         config=cfg,
         site_fdi=16,
     )
     assert cand_perf.metrics["clearance_sinus_mm"] == 0.0
     assert cand_perf.metrics["collision_sinus"] is True
     assert cand_perf.metrics["clearance_sinus_effective_mm"] == pytest.approx(-cfg.error_budget_mm, abs=1e-6)
+    assert cand_perf.metrics["sinus_lift_mm"] == pytest.approx(0.0, abs=1e-6)
+
+    # Pass R16-PERF and R16-CAV-SAFE through decide() and verify sinus collision rejection
+    sinus_col_cfg = DecisionConfig(
+        version="SYNTH-R16-COL",
+        approved_by=REVIEWER,
+        constraints=(
+            Constraint("C-SINUS", "clearance_sinus_mm", ">=", 0.5, source="synthetic-test"),
+            Constraint("C-SINUS-EFF", "clearance_sinus_effective_mm", ">=", -0.5, source="synthetic-test"),
+            Constraint("C-SINUS-COL", "collision_sinus", "==", False, source="synthetic-test"),
+            Constraint("C-CAT", "in_catalog", "==", True, source="synthetic-test"),
+        ),
+        objectives=(Objective("clearance_sinus_mm", "max"),),
+    )
+    res_sinus = decide([cand_perf, cand_cav_safe], sinus_col_cfg)
+    assert res_sinus.pareto == ["R16-CAV-SAFE"]
+    assert "R16-PERF" in res_sinus.rejected
+    assert any("C-SINUS-COL" in r for r in res_sinus.rejected["R16-PERF"])
+    assert any("C-SINUS" in r for r in res_sinus.rejected["R16-PERF"])
+    assert not any("thiếu hoặc sai chỉ số mục tiêu" in r for r in res_sinus.rejected["R16-PERF"])
+
+    # sinus_lift_mm: crestal vs subcrestal placement (must measure relative to sinus_floor_point_lps, NOT L - rbh)
+    plan_lift_crest = ImplantPlan(
+        implant_kind="standard",
+        diameter_mm=4.0,
+        length_mm=8.0,
+        platform_lps=PS.SITE_LPS,
+        axis_lps=PS.AXIS_LPS,
+        graft_type="sinus_lift_crestal",
+        graft_volume_mm3=None,
+        catalog_ref="SYNTH-4.0x8",
+    )
+    cand_lift_crest = build_candidate(
+        "R16-LIFT-CREST",
+        plan_lift_crest,
+        vol,
+        masks_seg,
+        metric_names=("residual_bone_height_mm", "sinus_lift_mm", "intervention_level"),
+        config=cfg,
+        site_fdi=16,
+    )
+    t_floor_crest = float(
+        np.dot(np.subtract(gt_rbh.sinus_floor_point_lps, plan_lift_crest.platform_lps), plan_lift_crest.axis_lps)
+    )
+    assert cand_lift_crest.metrics["sinus_lift_mm"] == pytest.approx(3.0, abs=THAM_SO_MO_RBH_TOL_MM)
+    assert cand_lift_crest.metrics["sinus_lift_mm"] == pytest.approx(
+        max(0.0, plan_lift_crest.length_mm - t_floor_crest), abs=1e-6
+    )
+    assert cand_lift_crest.metrics["intervention_level"] == 1
+
+    # Subcrestal placement: platform 1.0 mm deeper (z=6.0), L=7.0 -> apex at z=13.0 -> 3.0 mm past floor (NOT L-rbh=2.0!)
+    sub_platform = (0.0, 0.0, PS.CREST_Z + 1.0)
+    plan_lift_sub = ImplantPlan(
+        implant_kind="standard",
+        diameter_mm=4.0,
+        length_mm=7.0,
+        platform_lps=sub_platform,
+        axis_lps=PS.AXIS_LPS,
+        graft_type="sinus_lift_crestal",
+        graft_volume_mm3=None,
+        catalog_ref="SYNTH-4.0x7",
+    )
+    cand_lift_sub = build_candidate(
+        "R16-LIFT-SUB",
+        plan_lift_sub,
+        vol,
+        masks_seg,
+        metric_names=("residual_bone_height_mm", "sinus_lift_mm"),
+        config=cfg,
+        site_fdi=16,
+    )
+    gt_rbh_sub = residual_bone_height(
+        r16["bone_lm"],
+        r16["air_lm"],
+        vol,
+        site_lps=plan_lift_sub.platform_lps,
+        axis_lps=plan_lift_sub.axis_lps,
+        error_budget_mm=cfg.error_budget_mm,
+    )
+    t_floor_sub = float(
+        np.dot(np.subtract(gt_rbh_sub.sinus_floor_point_lps, plan_lift_sub.platform_lps), plan_lift_sub.axis_lps)
+    )
+    assert cand_lift_sub.metrics["sinus_lift_mm"] == pytest.approx(3.0, abs=THAM_SO_MO_RBH_TOL_MM)
+    assert cand_lift_sub.metrics["sinus_lift_mm"] == pytest.approx(
+        max(0.0, plan_lift_sub.length_mm - t_floor_sub), abs=1e-6
+    )
+    assert abs(cand_lift_sub.metrics["sinus_lift_mm"] - (plan_lift_sub.length_mm - gt_rbh_sub.rbh_mm)) > 0.5
+
+    # Sinus lift without maxillary_sinus mask -> fail closed None
+    cand_lift_missing = build_candidate(
+        "R16-LIFT-NO-SINUS",
+        plan_lift_crest,
+        vol,
+        {"bone": r16["bone_lm"]},
+        metric_names=("residual_bone_height_mm", "sinus_lift_mm"),
+        config=cfg,
+        site_fdi=16,
+    )
+    assert cand_lift_missing.metrics["residual_bone_height_mm"] is None
+    assert cand_lift_missing.metrics["sinus_lift_mm"] is None
 
     # Verify DecisionConfig RBH constraint rejects 5.0 mm (would not fail if falsely 9.0 mm!)
     rbh_cfg = DecisionConfig(
@@ -906,14 +1024,134 @@ def test_fail_closed_none_on_empty_out_of_fov_mismatched_affine_and_bare_ndarray
     assert c_no_tgt.plan.graft_volume_mm3 is None
     assert decide([c_no_tgt], graft_dec_cfg).no_feasible
 
+    # 3j. Shifted affine & bare ndarray for target_bone -> planned_graft_volume_mm3=None -> rejected
+    shifted_occ = CroppedOccupancy(
+        data=m["occ"].data,
+        offset_kji=m["occ"].offset_kji,
+        full_shape=m["occ"].full_shape,
+        affine=shifted_aff,
+    )
+    c_shift_tgt = build_candidate(
+        "FC-SHIFT-TARGET",
+        gbr_no_tgt_plan,
+        vol,
+        {"bone": m["bone"], "target_bone": shifted_occ},
+        metric_names=("planned_graft_volume_mm3",),
+        config=cfg,
+    )
+    assert c_shift_tgt.metrics["planned_graft_volume_mm3"] is None
+    assert c_shift_tgt.plan.graft_volume_mm3 is None
+    assert decide([c_shift_tgt], graft_dec_cfg).no_feasible
+
+    bare_target = m["bone_raw"] | m["occ"].to_dense().astype(bool)
+    c_bare_tgt = build_candidate(
+        "FC-BARE-TARGET",
+        gbr_no_tgt_plan,
+        vol,
+        {"bone": m["bone"], "target_bone": bare_target},
+        metric_names=("planned_graft_volume_mm3",),
+        config=cfg,
+    )
+    assert c_bare_tgt.metrics["planned_graft_volume_mm3"] is None
+    assert c_bare_tgt.plan.graft_volume_mm3 is None
+    assert decide([c_bare_tgt], graft_dec_cfg).no_feasible
+
+    # 3k. Empty bone mask -> bone/width/graft/RBH metrics are None -> rejected
+    empty_bone_lm = LabelMap.from_volume(np.zeros_like(m["bone_raw"]), vol)
+    c_empty_bone = build_candidate(
+        "FC-EMPTY-BONE",
+        std_plan,
+        vol,
+        {"bone": empty_bone_lm, "mandibular_canal": m["canal"]},
+        metric_names=("min_ridge_width_mm", "max_width_deficit_mm", "planned_graft_volume_mm3"),
+        config=cfg,
+    )
+    assert c_empty_bone.metrics["min_ridge_width_mm"] is None
+    assert c_empty_bone.metrics["max_width_deficit_mm"] is None
+    assert c_empty_bone.metrics["planned_graft_volume_mm3"] is None
+    assert decide([c_empty_bone], width_dec_cfg).no_feasible
+
+    r16_empty_bone_lm = LabelMap.from_volume(np.zeros_like(r16["seg"].bone_mask), r16["vol"])
+    c_r16_empty_bone = build_candidate(
+        "FC-R16-EMPTY-BONE",
+        ImplantPlan(
+            "standard", 4.0, 8.0, PS.SITE_LPS, PS.AXIS_LPS, "sinus_lift_crestal", None, catalog_ref="SYNTH-4.0x8"
+        ),
+        r16["vol"],
+        {"bone": r16_empty_bone_lm, "maxillary_sinus": r16["air_lm"]},
+        metric_names=("residual_bone_height_mm", "sinus_lift_mm"),
+        config=r16_cfg,
+    )
+    assert c_r16_empty_bone.metrics["residual_bone_height_mm"] is None
+    assert c_r16_empty_bone.metrics["sinus_lift_mm"] is None
+    assert decide([c_r16_empty_bone], rbh_dec_cfg).no_feasible
+
+    # 3l. Missing catalog item key in cost_inputs -> estimated_cost_vnd=None -> rejected
+    missing_item_cost = {**SYNTH_COST_INPUTS, "base_items": ("nonexistent_fixture_item",)}
+    c_missing_item = build_candidate(
+        "FC-MISSING-COST-KEY",
+        std_plan,
+        vol,
+        {"bone": m["bone"], "mandibular_canal": m["canal"]},
+        metric_names=("estimated_cost_vnd", "cost_has_uncertain_components"),
+        config=cfg,
+        cost_inputs=missing_item_cost,
+    )
+    assert c_missing_item.metrics["estimated_cost_vnd"] is None
+    assert c_missing_item.metrics["cost_has_uncertain_components"] is None
+    assert decide([c_missing_item], cost_dec_cfg).no_feasible
+
+    # 3m. ideal_axis_lps=None / ideal_entry_lps=None -> prosthetic metrics are None (NEVER 0.0!)
+    c_no_ideal = build_candidate(
+        "FC-NO-IDEAL-POSE",
+        std_plan,
+        vol,
+        {"bone": m["bone"], "mandibular_canal": m["canal"]},
+        metric_names=("prosthetic_angle_deg", "platform_offset_mm"),
+        config=cfg,
+        ideal_axis_lps=None,
+        ideal_entry_lps=None,
+    )
+    assert c_no_ideal.metrics["prosthetic_angle_deg"] is None
+    assert c_no_ideal.metrics["platform_offset_mm"] is None
+    ideal_dec_cfg = DecisionConfig(
+        version="SYNTH-FC-IDEAL",
+        approved_by=REVIEWER,
+        constraints=(Constraint("C-ANG", "prosthetic_angle_deg", "<=", 20.0, source="synthetic-test"),),
+        objectives=(Objective("platform_offset_mm", "min"),),
+    )
+    assert decide([c_no_ideal], ideal_dec_cfg).no_feasible
+
 
 @_XFAIL_A7_03B
 def test_collision_and_interior_overlap_flagged_and_rejected(r46_std) -> None:
-    """Contract 4: collision or enclosed structure -> clearance=0.0, effective<0, collision=True, rejected."""
+    """Contract 4: collision or enclosed structure -> clearance=0.0, effective<0, collision=True, rejected by C-COL/C-CANAL."""
     vol, m = r46_std
     cfg = _make_config()
     metrics = ("clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal", "in_catalog")
-    dec_cfg = _r46_decision_config()
+    col_dec_cfg = DecisionConfig(
+        version="SYNTH-COL-1",
+        approved_by=REVIEWER,
+        constraints=(
+            Constraint("C-CANAL", "clearance_canal_mm", ">=", 2.0, source="synthetic-test"),
+            Constraint("C-CANAL-EFF", "clearance_canal_effective_mm", ">=", 1.0, source="synthetic-test"),
+            Constraint("C-COL", "collision_canal", "==", False, source="synthetic-test"),
+            Constraint("C-CAT", "in_catalog", "==", True, source="synthetic-test"),
+        ),
+        objectives=(Objective("clearance_canal_mm", "max"),),
+    )
+
+    std_plan = ImplantPlan(
+        "standard", 4.0, 10.0, (0.0, 0.0, -21.0), (0.0, 0.0, -1.0), "none", None, catalog_ref="SYNTH-4.0x10"
+    )
+    c_safe = build_candidate(
+        "COL-SAFE",
+        std_plan,
+        vol,
+        {"bone": m["bone"], "mandibular_canal": m["canal"]},
+        metric_names=metrics,
+        config=cfg,
+    )
 
     # 4a. Direct collision: apex reaches z = -37.0 (center of canal)
     deep_plan = ImplantPlan(
@@ -931,17 +1169,12 @@ def test_collision_and_interior_overlap_flagged_and_rejected(r46_std) -> None:
     assert c_hit.metrics["collision_canal"] is True
     assert c_hit.metrics["clearance_canal_effective_mm"] == pytest.approx(-cfg.error_budget_mm, abs=1e-6)
     assert c_hit.metrics["clearance_canal_effective_mm"] < 0.0
-    res_hit = decide([c_hit], dec_cfg)
-    assert res_hit.no_feasible and "COL-HIT" in res_hit.rejected
 
     # 4b. Small structure enclosed strictly inside implant body (regression against false-safe)
     inner = np.zeros_like(m["canal_raw"])
     ijk_c = vol.lps_to_index([[0.0, 0.0, -26.0]])[0].round().astype(int)
     inner[ijk_c[2] - 1 : ijk_c[2] + 2, ijk_c[1] - 1 : ijk_c[1] + 2, ijk_c[0] - 1 : ijk_c[0] + 2] = True
     inner_lm = LabelMap.from_volume(inner, vol)
-    std_plan = ImplantPlan(
-        "standard", 4.0, 10.0, (0.0, 0.0, -21.0), (0.0, 0.0, -1.0), "none", None, catalog_ref="SYNTH-4.0x10"
-    )
     c_inner = build_candidate(
         "COL-INTERIOR",
         std_plan,
@@ -954,8 +1187,107 @@ def test_collision_and_interior_overlap_flagged_and_rejected(r46_std) -> None:
     assert c_inner.metrics["collision_canal"] is True
     assert c_inner.metrics["clearance_canal_effective_mm"] == pytest.approx(-cfg.error_budget_mm, abs=1e-6)
     assert c_inner.metrics["clearance_canal_effective_mm"] < 0.0
-    res_inner = decide([c_inner], dec_cfg)
-    assert res_inner.no_feasible and "COL-INTERIOR" in res_inner.rejected
+
+    res = decide([c_hit, c_inner, c_safe], col_dec_cfg)
+    assert res.pareto == ["COL-SAFE"]
+    assert res.presented == ["COL-SAFE"]
+    for bad_id in ("COL-HIT", "COL-INTERIOR"):
+        assert bad_id in res.rejected
+        reasons = res.rejected[bad_id]
+        assert any("C-COL" in r for r in reasons)
+        assert any("C-CANAL" in r for r in reasons)
+        assert not any("thiếu hoặc sai chỉ số mục tiêu" in r for r in reasons)
+
+
+@_XFAIL_A7_03B
+def test_r46_asymmetric_shifted_tilted_pose_std_and_flipped(r46_std, r46_flipped) -> None:
+    """Contract 5a: asymmetric off-center + 10° tilted pose detects (-x,-y,z) sign flips & tilt/offset shortcuts."""
+    vol_std, m_std = r46_std
+    vol_flip, m_flip = r46_flipped
+    cfg = _make_config()
+
+    th = math.radians(10.0)
+    s = math.sin(th) / math.sqrt(2.0)
+    plan_asym = ImplantPlan(
+        implant_kind="standard",
+        diameter_mm=3.0,
+        length_mm=10.0,
+        platform_lps=(0.5, 1.0, -21.0),
+        axis_lps=(s, s, -math.cos(th)),
+        graft_type="none",
+        graft_volume_mm3=None,
+        catalog_ref="SYNTH-3.0x10",
+    )
+    asym_metrics = (
+        "clearance_canal_mm",
+        "clearance_root_mm",
+        "min_ridge_width_mm",
+        "max_width_deficit_mm",
+        "prosthetic_angle_deg",
+        "platform_offset_mm",
+    )
+
+    c_std = build_candidate(
+        "R46-ASYM-STD",
+        plan_asym,
+        vol_std,
+        {"bone": m_std["bone"], "mandibular_canal": m_std["canal"], "adjacent_roots": m_std["asym_roots"]},
+        metric_names=asym_metrics,
+        config=cfg,
+        ideal_axis_lps=(0.0, 0.0, -1.0),
+        ideal_entry_lps=(0.0, 0.0, -21.0),
+        site_fdi=46,
+    )
+    c_flip = build_candidate(
+        "R46-ASYM-FLIP",
+        plan_asym,
+        vol_flip,
+        {"bone": m_flip["bone"], "mandibular_canal": m_flip["canal"], "adjacent_roots": m_flip["asym_roots"]},
+        metric_names=asym_metrics,
+        config=cfg,
+        ideal_axis_lps=(0.0, 0.0, -1.0),
+        ideal_entry_lps=(0.0, 0.0, -21.0),
+        site_fdi=46,
+    )
+
+    expected_offset = math.hypot(0.5, 1.0)
+    for vol, m, cand in ((vol_std, m_std, c_std), (vol_flip, m_flip, c_flip)):
+        imp = Implant(
+            entry_lps=plan_asym.platform_lps,
+            apex_lps=plan_asym.apex_lps,
+            diameter_mm=plan_asym.diameter_mm,
+            catalog_ref=plan_asym.catalog_ref,
+        )
+        gt_can = clearance_to_structure(
+            imp, m["canal"], vol, error_budget_mm=cfg.error_budget_mm, structure_name="mandibular_canal"
+        )
+        gt_root = clearance_to_structure(
+            imp, m["asym_roots"], vol, error_budget_mm=cfg.error_budget_mm, structure_name="adjacent_roots"
+        )
+        gt_prof = width_profile(m["bone"], vol, imp, cfg.bl_dir_lps, cfg.depths_mm)
+        gt_def = width_deficit(gt_prof, imp.diameter_mm, cfg.min_wall_mm)
+        assert cand.metrics["clearance_canal_mm"] == pytest.approx(gt_can["value_mm"], abs=1e-6)
+        assert cand.metrics["clearance_root_mm"] == pytest.approx(gt_root["value_mm"], abs=1e-6)
+        assert cand.metrics["min_ridge_width_mm"] == pytest.approx(
+            min(float(r["width_mm"]) for r in gt_prof), abs=1e-6
+        )
+        assert cand.metrics["max_width_deficit_mm"] == pytest.approx(
+            max(float(r["deficit_mm"]) for r in gt_def), abs=1e-6
+        )
+        assert cand.metrics["prosthetic_angle_deg"] == pytest.approx(10.0, abs=1e-6)
+        assert cand.metrics["platform_offset_mm"] == pytest.approx(expected_offset, abs=1e-6)
+        # An (-x,-y,z) sign-flip bug (~2.925 mm) or vertical-only bug (~2.550 mm) violates < 2.0 mm!
+        assert cand.metrics["clearance_root_mm"] < 2.0
+
+    assert c_flip.metrics["clearance_root_mm"] == pytest.approx(
+        c_std.metrics["clearance_root_mm"], abs=THAM_SO_MO_FLIP_CLEARANCE_TOL_MM
+    )
+    assert c_flip.metrics["clearance_canal_mm"] == pytest.approx(
+        c_std.metrics["clearance_canal_mm"], abs=THAM_SO_MO_FLIP_CLEARANCE_TOL_MM
+    )
+    assert c_flip.metrics["min_ridge_width_mm"] == pytest.approx(
+        c_std.metrics["min_ridge_width_mm"], abs=THAM_SO_MO_WIDTH_TOL_MM
+    )
 
 
 @_XFAIL_A7_03B
@@ -1005,7 +1337,7 @@ def test_flipped_lps_orientation_invariance_r46_and_r16(
         c_std.metrics["planned_graft_volume_mm3"], rel=0.05
     )
 
-    # Flipped R16 sinus RBH invariance
+    # Flipped R16 sinus RBH invariance (center + off-center curved floor)
     r16_s, r16_f = r16_thick_mucosa, r16_flipped
     r16_cfg = _make_config(depths_mm=(0.0, 2.0, 4.0))
     plan_r16 = ImplantPlan(
@@ -1031,29 +1363,82 @@ def test_flipped_lps_orientation_invariance_r46_and_r16(
         c_r16_s.metrics["residual_bone_height_mm"], abs=THAM_SO_MO_RBH_TOL_MM
     )
 
+    plan_r16_off = ImplantPlan(
+        "short", 4.0, 4.0, (4.0, 0.0, PS.CREST_Z), PS.AXIS_LPS, "none", None, catalog_ref="SYNTH-4.0x4"
+    )
+    c_r16_off_s = build_candidate(
+        "R16-OFF-STD",
+        plan_r16_off,
+        r16_s["vol"],
+        {"bone": r16_s["bone_lm"], "maxillary_sinus": r16_s["air_lm"]},
+        metric_names=("residual_bone_height_mm", "platform_offset_mm"),
+        config=r16_cfg,
+        ideal_entry_lps=PS.SITE_LPS,
+    )
+    c_r16_off_f = build_candidate(
+        "R16-OFF-FLIP",
+        plan_r16_off,
+        r16_f["vol"],
+        {"bone": r16_f["bone_lm"], "maxillary_sinus": r16_f["air_lm"]},
+        metric_names=("residual_bone_height_mm", "platform_offset_mm"),
+        config=r16_cfg,
+        ideal_entry_lps=PS.SITE_LPS,
+    )
+    assert c_r16_off_s.metrics["residual_bone_height_mm"] == pytest.approx(
+        PS.analytic_rbh_mm(4.0, 0.0), abs=THAM_SO_MO_RBH_TOL_MM
+    )
+    assert c_r16_off_f.metrics["residual_bone_height_mm"] == pytest.approx(
+        c_r16_off_s.metrics["residual_bone_height_mm"], abs=THAM_SO_MO_RBH_TOL_MM
+    )
+    assert c_r16_off_s.metrics["platform_offset_mm"] == pytest.approx(4.0, abs=1e-6)
+    assert c_r16_off_f.metrics["platform_offset_mm"] == pytest.approx(4.0, abs=1e-6)
+
 
 @_XFAIL_A7_03B
 def test_missing_catalog_ref_sets_in_catalog_false_and_rejected(r46_std) -> None:
-    """Contract 6: plan.catalog_ref=None -> in_catalog=False -> rejected by DecisionConfig."""
+    """Contract 6: plan.catalog_ref=None -> in_catalog=False -> rejected by DecisionConfig C-CAT."""
     vol, m = r46_std
     cfg = _make_config()
+    metrics = ("clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal", "in_catalog")
     plan_no_cat = ImplantPlan(
         "standard", 4.0, 10.0, (0.0, 0.0, -21.0), (0.0, 0.0, -1.0), "none", None, catalog_ref=None
+    )
+    plan_with_cat = ImplantPlan(
+        "standard", 4.0, 10.0, (0.0, 0.0, -21.0), (0.0, 0.0, -1.0), "none", None, catalog_ref="SYNTH-4.0x10"
     )
     cand_no_cat = build_candidate(
         "NO-CAT",
         plan_no_cat,
         vol,
         {"bone": m["bone"], "mandibular_canal": m["canal"]},
-        metric_names=("clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal", "in_catalog"),
+        metric_names=metrics,
+        config=cfg,
+    )
+    cand_with_cat = build_candidate(
+        "WITH-CAT",
+        plan_with_cat,
+        vol,
+        {"bone": m["bone"], "mandibular_canal": m["canal"]},
+        metric_names=metrics,
         config=cfg,
     )
     assert cand_no_cat.metrics["in_catalog"] is False
+    assert cand_with_cat.metrics["in_catalog"] is True
 
-    dec_cfg = _r46_decision_config()
-    res = decide([cand_no_cat], dec_cfg)
-    assert res.no_feasible and "NO-CAT" in res.rejected
+    cat_dec_cfg = DecisionConfig(
+        version="SYNTH-CAT-1",
+        approved_by=REVIEWER,
+        constraints=(
+            Constraint("C-CANAL", "clearance_canal_mm", ">=", 2.0, source="synthetic-test"),
+            Constraint("C-CAT", "in_catalog", "==", True, source="synthetic-test"),
+        ),
+        objectives=(Objective("clearance_canal_mm", "max"),),
+    )
+    res = decide([cand_no_cat, cand_with_cat], cat_dec_cfg)
+    assert res.pareto == ["WITH-CAT"]
+    assert "NO-CAT" in res.rejected
     assert any("C-CAT" in reason for reason in res.rejected["NO-CAT"])
+    assert not any("thiếu hoặc sai chỉ số mục tiêu" in reason for reason in res.rejected["NO-CAT"])
 
 
 @_XFAIL_A7_03B
@@ -1077,8 +1462,30 @@ def test_structural_invalid_inputs_and_expired_catalog_raise(r46_std) -> None:
             config=cfg,
         )
 
+    # Empty metric_names -> AdapterError
+    with pytest.raises(AdapterError):
+        build_candidate(
+            "EMPTY-METRICS",
+            plan,
+            vol,
+            masks,
+            metric_names=(),
+            config=cfg,
+        )
+
+    # Empty candidate_id -> AdapterError
+    with pytest.raises(AdapterError):
+        build_candidate(
+            "",
+            plan,
+            vol,
+            masks,
+            metric_names=("clearance_canal_mm",),
+            config=cfg,
+        )
+
     # Negative error_budget_mm -> AdapterError
-    bad_cfg = AdapterMeasurementConfig(
+    bad_budget_cfg = AdapterMeasurementConfig(
         error_budget_mm=-0.5,
         min_wall_mm=THAM_SO_MO_MIN_WALL_MM,
         bl_dir_lps=THAM_SO_MO_BL_DIR_LPS,
@@ -1086,12 +1493,88 @@ def test_structural_invalid_inputs_and_expired_catalog_raise(r46_std) -> None:
     )
     with pytest.raises(AdapterError):
         build_candidate(
-            "BAD-CFG",
+            "BAD-BUDGET",
             plan,
             vol,
             masks,
             metric_names=("clearance_canal_mm",),
-            config=bad_cfg,
+            config=bad_budget_cfg,
+        )
+
+    # Non-positive min_wall_mm -> AdapterError
+    for bad_wall in (0.0, -1.0):
+        bad_wall_cfg = AdapterMeasurementConfig(
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            min_wall_mm=bad_wall,
+            bl_dir_lps=THAM_SO_MO_BL_DIR_LPS,
+            depths_mm=THAM_SO_MO_DEPTHS_MM,
+        )
+        with pytest.raises(AdapterError):
+            build_candidate(
+                "BAD-WALL",
+                plan,
+                vol,
+                masks,
+                metric_names=("min_ridge_width_mm",),
+                config=bad_wall_cfg,
+            )
+
+    # Zero bl_dir_lps or empty depths_mm -> AdapterError
+    bad_dir_cfg = AdapterMeasurementConfig(
+        error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+        min_wall_mm=THAM_SO_MO_MIN_WALL_MM,
+        bl_dir_lps=(0.0, 0.0, 0.0),
+        depths_mm=THAM_SO_MO_DEPTHS_MM,
+    )
+    with pytest.raises(AdapterError):
+        build_candidate(
+            "BAD-DIR",
+            plan,
+            vol,
+            masks,
+            metric_names=("min_ridge_width_mm",),
+            config=bad_dir_cfg,
+        )
+    bad_depths_cfg = AdapterMeasurementConfig(
+        error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+        min_wall_mm=THAM_SO_MO_MIN_WALL_MM,
+        bl_dir_lps=THAM_SO_MO_BL_DIR_LPS,
+        depths_mm=(),
+    )
+    with pytest.raises(AdapterError):
+        build_candidate(
+            "BAD-DEPTHS",
+            plan,
+            vol,
+            masks,
+            metric_names=("min_ridge_width_mm",),
+            config=bad_depths_cfg,
+        )
+
+    # Invalid site_fdi (non-permanent, out-of-range, bool) or mandibular+sinus_lift -> AdapterError
+    for bad_fdi in (0, 99, 51, True):
+        with pytest.raises(AdapterError):
+            build_candidate(
+                "BAD-FDI",
+                plan,
+                vol,
+                masks,
+                metric_names=("clearance_canal_mm",),
+                config=cfg,
+                site_fdi=bad_fdi,  # type: ignore[arg-type]
+            )
+    plan_mand_sinus = ImplantPlan(
+        "standard", 4.0, 10.0, (0.0, 0.0, -21.0), (0.0, 0.0, -1.0), "sinus_lift_crestal", None, catalog_ref="SYNTH-4.0x10"
+    )
+    with pytest.raises(AdapterError):
+        build_candidate(
+            "BAD-MAND-SINUS",
+            plan_mand_sinus,
+            vol,
+            masks,
+            metric_names=("in_catalog",),
+            config=cfg,
+            site_fdi=46,
         )
 
     # Expired price catalog -> CostError (or AdapterError)
