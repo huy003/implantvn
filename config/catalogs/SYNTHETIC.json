@@ -1,0 +1,80 @@
+{
+  "catalog_kind": "SYNTHETIC_DEMO",
+  "not_real_clinical_products": true,
+  "note": "SYNTHETIC — không phải sản phẩm thật; chỉ dùng phát triển và kiểm thử.",
+  "units": "mm",
+  "items": [
+    {
+      "manufacturer": "SYNTHETIC_MFG",
+      "model": "SYNTH-Line",
+      "ref": "SYNTH-3.0x10.0",
+      "diameter_mm": 3.0,
+      "length_mm": 10.0,
+      "kind": "narrow",
+      "platform": "SYNTH-NP-3.0"
+    },
+    {
+      "manufacturer": "SYNTHETIC_MFG",
+      "model": "SYNTH-Line",
+      "ref": "SYNTH-3.5x8.5",
+      "diameter_mm": 3.5,
+      "length_mm": 8.5,
+      "kind": "narrow",
+      "platform": "SYNTH-NP-3.5"
+    },
+    {
+      "manufacturer": "SYNTHETIC_MFG",
+      "model": "SYNTH-Line",
+      "ref": "SYNTH-4.0x6.0",
+      "diameter_mm": 4.0,
+      "length_mm": 6.0,
+      "kind": "short",
+      "platform": "SYNTH-RP-4.0"
+    },
+    {
+      "manufacturer": "SYNTHETIC_MFG",
+      "model": "SYNTH-Line",
+      "ref": "SYNTH-4.0x8.5",
+      "diameter_mm": 4.0,
+      "length_mm": 8.5,
+      "kind": "standard",
+      "platform": "SYNTH-RP-4.0"
+    },
+    {
+      "manufacturer": "SYNTHETIC_MFG",
+      "model": "SYNTH-Line",
+      "ref": "SYNTH-4.0x10.0",
+      "diameter_mm": 4.0,
+      "length_mm": 10.0,
+      "kind": "standard",
+      "platform": "SYNTH-RP-4.0"
+    },
+    {
+      "manufacturer": "SYNTHETIC_MFG",
+      "model": "SYNTH-Line",
+      "ref": "SYNTH-4.0x11.5",
+      "diameter_mm": 4.0,
+      "length_mm": 11.5,
+      "kind": "standard",
+      "platform": "SYNTH-RP-4.0"
+    },
+    {
+      "manufacturer": "SYNTHETIC_MFG",
+      "model": "SYNTH-Line",
+      "ref": "SYNTH-4.5x10.0",
+      "diameter_mm": 4.5,
+      "length_mm": 10.0,
+      "kind": "standard",
+      "platform": "SYNTH-RP-4.5"
+    },
+    {
+      "manufacturer": "SYNTHETIC_MFG",
+      "model": "SYNTH-Line",
+      "ref": "SYNTH-5.0x10.0",
+      "diameter_mm": 5.0,
+      "length_mm": 10.0,
+      "kind": "wide",
+      "platform": "SYNTH-WP-5.0"
+    }
+  ]
+}
