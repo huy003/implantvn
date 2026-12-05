@@ -27,12 +27,12 @@ from ivn.geom import phantom as P
 from ivn.geom import phantom_sinus as PS
 from ivn.geom.batch import (
     BatchClearanceEvaluator,
-    directional_buccolingual_half_widths,
     surface_containment_ratio,
 )
 from ivn.geom.dicom_io import Volume, load_series
 from ivn.geom.geometry import (
     Implant,
+    bone_wall_profile,
     clearance_to_structure,
     planned_augmentation,
     rasterize_occupancy,
@@ -1607,14 +1607,16 @@ def test_batch_clearance_evaluator_matches_core_across_diverse_poses(r46_phantom
     with pytest.raises(GeometryError):
         BatchClearanceEvaluator(LabelMap(canal_lm.data, bad_aff), vol, full_roi, structure_name="shifted")
 
-    # Directional buccal/lingual split sum equals width_profile width_mm at each depth, and containment is in [0, 1].
+    # Canonical bone_wall_profile split sum equals width_profile width_mm at each depth, and containment is in [0, 1].
     bone_lm = r46_phantom["bone_lm"]
     imp0 = implants[0]
     for dep in (0.0, 5.0, 10.0):
         prof = width_profile(bone_lm, vol, imp0, (1.0, 0.0, 0.0), [dep])
-        halves = directional_buccolingual_half_widths(bone_lm, vol, imp0, (1.0, 0.0, 0.0), [dep])
-        assert halves is not None
-        assert halves[0] + halves[1] == pytest.approx(prof[0]["width_mm"], abs=1e-3)
+        walls = bone_wall_profile(bone_lm, vol, imp0, (1.0, 0.0, 0.0), [dep])
+        assert walls[0]["axis_in_bone"] is True
+        assert walls[0]["buccal_bone_mm"] + walls[0]["lingual_bone_mm"] == pytest.approx(
+            prof[0]["width_mm"], abs=1e-3
+        )
 
     ratio = surface_containment_ratio(bone_lm, vol, imp0)
     assert 0.0 <= ratio <= 1.0
