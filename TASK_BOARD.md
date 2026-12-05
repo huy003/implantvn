@@ -1,6 +1,6 @@
 # TASK_BOARD.md — trạng thái mọi work package (nguồn sự thật, thay `docs/BOARD.md` và `docs/WORK_PACKAGES.md`)
 
-Cập nhật: 05/12/2026 (sóng 4, sau review sóng 3) · Lead. Chỉ Lead sửa cột Trạng thái sau khi review. Agent ghi tiến độ vào thư DONE của mình.
+Cập nhật: 06/12/2026 (sóng 5, sau review sóng 4) · Lead. Chỉ Lead sửa cột Trạng thái sau khi review. Agent ghi tiến độ vào thư DONE của mình.
 Trạng thái: `ready` (giao được ngay) · `blocked` · `in-progress` · `review` · `merged-synth` · `merged-windows` · `merged-realcase`.
 Mã I0xx = thư việc chi tiết trong `outputs/agent_mailbox/to_<agent>/`. Prompt để dán vào Antigravity: `ANTIGRAVITY_PROMPTS.md`.
 
@@ -16,7 +16,7 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | A1-01 / A1-02 | Case store + đổi tên file gốc | merged-synth 05/12 | ghi chú: `original_name_sha256` chưa có salt (tên ngắn đoán được) → A8-02 |
 | A1-03 / A1-04 | Mesh QC + đọc STL/PLY/OBJ (thuần numpy) | merged-synth 05/12 | |
 | A2-01 (I009) | Nghiên cứu Slicer API + DentalSegmentator | merged 05/12 | Slicer 5.8 = Python 3.9.10/numpy 1.26.4; 5.10 = 3.12.10/2.0.2; chưa khảo sát 5.12 |
-| A2-03 / A2-04 / A2-04b | Phantom xoang + contract + `ivn/sinus.py` (RBH theo mask xương, trục xiên 15°, bắt buộc affine) | merged-synth 05/12 | RBH trùng chức năng với `geometry.axial_height_to_structure` (A4-03) → A2-04c |
+| A2-03 / A2-04 / A2-04b | Phantom xoang + contract + `ivn/sinus.py` (RBH theo mask xương, trục xiên 15°, bắt buộc affine) | merged-synth 05/12 | RBH trùng chức năng với `geometry.axial_height_to_structure` (A4-03) → A2-04c (ASK đã duyệt 06/12) |
 | A2-05 | Nghiên cứu pano FDI | merged 05/12 | Lead kiểm 3 trích dẫn: đạt |
 | A3-01 (I008) | Nghiên cứu AREG_IOSCBCT | merged 05/12 | |
 | A3-02 / A3-03 / A3-03b | Contract + `ivn/reg.py` registration + độ bền | merged-synth 05/12 | 103 test; nhiễu landmark ≤1.5 mm TRE ≤0.017 mm, 0 báo đạt sai. Cấu hình thử ở nhiễu 1 mm dùng drift 1.80 mm (bằng drift của chính đáp án đúng); ngưỡng thật do bác sĩ chốt theo độ lệch chấm landmark đo được |
@@ -33,37 +33,39 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | A7-00 / A8-00 | Decision Engine + Knowledge Base | merged-synth 05/12 | sau A7-01F |
 | A2-02 | `ivn/seg_runner.py` (mock) | merged-synth 05/12 | chưa chạy DentalSegmentator thật |
 | A5-03 / A5-03b | Mão ảo + khoảng cách có dấu + diện tích tiếp xúc | merged-synth 05/12 | Lead thử 9 phép đặt ngẫu nhiên (khe 1.5 / 0 / −0.8 mm): đúng đáp án |
-| A5-04 | Planner (gọi `ivn.geom`/`ivn.sinus`, `ivn/geom/batch.py`) | merged-synth 05/12 | còn `batch.directional_buccolingual_half_widths` trùng `bone_wall_profile` → A5-04c |
-| A6-01 | Contract nâng xoang | **contract đã duyệt** 05/12 | mở A6-01b |
+| A5-04 / A5-04c | Planner (gọi `ivn.geom`/`ivn.sinus`, `ivn/geom/batch.py`); thành xương lấy từ `bone_wall_profile` | merged-synth 06/12 | còn `sinus_lift_mm = length − rbh` tự tính → A7-03c |
+| A6-01 / A6-01b | Contract + `ivn/sinus_lift.py` (nâng xoang: dò đáy xoang từng cột, chặn trần/vách, thủng đáy → fail closed) | merged-synth 06/12 | 41 test; còn `_sample_mask_trilinear` riêng (không phải số đo lâm sàng, để sau) |
 | A6-02 | Vùng ghép bác sĩ vẽ → occupancy | merged-synth 05/12 | |
-| A7-03 (I019) | Contract adapter | **contract đã duyệt** 05/12 | mở A7-03b |
+| A7-03 / A7-03b | Contract + `ivn/decision/adapter.py` (ImplantPlan → Candidate) | merged-synth 06/12 | còn 2 công thức tự tính (`sinus_lift_mm`, làm tròn đơn vị ghép) → A7-03c |
 | A7-04 / A8-01 / A8-02 | `ivn/options.py`, báo cáo kho tri thức, salt theo ca + kho tri thức trong hồ sơ ca | merged-synth 05/12 | |
-| A9-08 | Bảng quyết định trong Slicer | merged-synth 05/12 | tự kiểm người duyệt riêng → A9-08b |
-| A10-06 | `scripts/test_py39.py` | merged 05/12 | Python 3.9 + numpy 1.26 không lỗi; pydicom 2.4 lỗi `enforce_file_format` (148 test) → A10-07 |
+| A9-08 / A9-08b | Bảng quyết định trong Slicer, kiểm người duyệt qua `_validate_reviewer` | merged-synth 06/12 | đổi đường dẫn reviewers bằng cách gán biến module → A9-08c |
+| A10-06 / A10-07 | `scripts/test_py39.py`; `ivn/geom/dicom_write.py` (pydicom 2.4 và ≥3) | merged 06/12 | Lead chạy lại Python 3.9.25 + numpy 1.26.4 + pydicom 2.4.4: xem CURRENT_STATE; Slicer 5.8/5.10 kèm pydicom 2.4.4, KHÔNG kèm matplotlib → A10-08 |
+| A10-03 | E2E R46 + R16 (planner → decide → options → kho tri thức → ekb_report → PDF) | merged-synth 06/12 | 3 test, ~22 s trên Mac |
+| A3-04 | Contract + phantom bite | **contract đã duyệt** 06/12 | 36 xfail strict; mở A3-05 |
 | A9-04 | Vỏ Slicer `slicer/ImplantVN/` | merged-synth 05/12 | 23 test ngoài Slicer; chưa nạp thử trong Slicer |
 | A9-05 (I017) | SPEC bảng quyết định | merged 05/12, Lead chốt làm v0 | đã có quy tắc cấm nhãn "tốt nhất" |
 | A9-06 / A9-07 | PDF tiếng Việt (matplotlib), giải thích LLM qua report_guard | merged-synth 05/12 | matplotlib có sẵn trong Slicer chưa xác minh |
 
-## 2. Giao được ngay (sóng 4, không chồng file)
+## 2. Giao được ngay (sóng 5, không chồng file)
 
 | ID | Mục tiêu | File được sửa | Agent | Nghiệm thu |
 |---|---|---|---|---|
-| **A10-07** | Tương thích pydicom 2.4 (đi kèm Python 3.9/Slicer 5.8): thay `enforce_file_format=True` bằng helper chọn đối số theo phiên bản; ghi phiên bản pydicom/matplotlib có sẵn trong Slicer 5.8 và 5.10 (có nguồn) vào DONE | `ivn/geom/dicom_write.py` (mới), `ivn/geom/phantom.py`, `ivn/geom/phantom_sinus.py`, `ivn/geom/phantom_ios.py` (chỉ dòng gọi `dcmwrite`) | Hydrogen | `python scripts/test_py39.py` → 0 failed, 0 error; venv chính vẫn xanh. **Ưu tiên 1** |
-| **A10-03** | E2E trên phantom R46 + R16: planner → `decide` → `options` → kho tri thức (review giả lập bởi `SYNTHETIC-REVIEWER-1`) → `ekb_report` → PDF | `tests/e2e/test_e2e_r46_r16.py` (mới) | Carbon | chạy < 5 phút; mọi số trong PDF có trong JSON nguồn; kho verify được |
-| **A6-01b** | Implement `ivn/sinus_lift.py` cho pass contract A6-01 | `ivn/sinus_lift.py`, `tests/test_sinus_lift_extra.py`; gỡ xfail `tests/contracts/test_wp11b_sinus_lift.py` | Neon; Carbon kiểm A6-01bR | Lead review từng dòng; dùng `ivn.sinus`, `ivn.geom` (không tự đo lại) |
-| **A7-03b** | Implement `ivn/decision/adapter.py` cho pass contract I019 | `ivn/decision/adapter.py`, `tests/test_adapter_extra.py`; gỡ xfail `tests/contracts/test_de03_adapter.py` | Neon; Carbon kiểm I019bR | metric lấy từ cùng hàm với planner (không đo lại) |
-| **A2-04c** | Một cài đặt cho chiều cao xương dưới xoang: `ivn.sinus.residual_bone_height` và `ivn.geom.geometry.axial_height_to_structure` phải cho cùng số; chọn một hàm làm lõi, hàm kia gọi lại | `ivn/sinus.py`, `tests/test_rbh_equivalence.py` (mới, Carbon viết trước) | Carbon test, Neon sửa | ≥30 trục/điểm ngẫu nhiên trên phantom xoang (có/không niêm mạc): bằng nhau ±1e-6 |
-| **A5-04c** | Planner dùng `bone_wall_profile` (A4-03); xóa `directional_buccolingual_half_widths` khỏi `ivn/geom/batch.py` | `ivn/planner.py`, `ivn/geom/batch.py`, `tests/test_planner_equivalence.py` (chỉ thêm) | Neon | test tương đương vẫn 0 lệch |
-| **A9-08b** | Bảng quyết định gọi `ivn.decision.model._validate_reviewer` thay bộ kiểm riêng | `slicer/ImplantVN/decision_panel.py`, `slicer/ImplantVN/tests/test_decision_panel.py` | Hydrogen | danh sách người duyệt hỏng → từ chối (không bỏ qua mục lỗi) |
-| **A3-04** | Bite: contract + phantom (ghép hàm trên–dưới theo bite scan) | `ivn/geom/phantom_bite.py` (mới), `ivn/bite.py` (stub), `tests/contracts/test_wp07c_bite.py` (xfail strict) | Carbon; Neon kiểm chéo | KHÔNG sửa `phantom_ios.py` (A10-07 đang giữ); không implement |
+| **A2-04c** (tiếp) | Một lõi `_trace_axial_bone_height` cho RBH và chiều cao theo trục; sửa nhấp nháy 0.290 mm; bỏ làm tròn (R1); thêm `implant_sinus_protrusion_mm`. Chi tiết: `to_neon/A2-04c_ANSWER.md` | `ivn/geom/geometry.py`, `ivn/sinus.py`, `tests/test_rbh_equivalence.py`, test hồi quy mới; sửa test cũ chỉ ở chỗ so số đã làm tròn (liệt kê trong DONE) | Neon sửa trên nhánh `wp/A2-04c` hiện có; Carbon kiểm A2-04cR | `test_rbh_equivalence.py` 0 failed; tia 0.290 mm lệch ≤1e-6. **Ưu tiên 1** |
+| **A10-08** | Chạy được trên Python 3.9/Slicer: (a) `tests/geom/test_roi_crop.py:380,481` dùng `.sum(dtype=np.float64)`; (b) `requirements.txt` + `pyproject.toml` khớp ENVIRONMENT (Python ≥3.9, numpy ≥1.26, pydicom ≥2.4); (c) `ivn/report_pdf.py` import matplotlib khi gọi hàm, thiếu thì raise lỗi rõ ràng tiếng Việt nói cách cài trong Slicer (`slicer.util.pip_install("matplotlib")`), không làm hỏng import `ivn`; (d) bảng trong PDF không cắt đôi mã phương án/số giữa chừng (`textwrap` đang `break_long_words` → `SYNTH-4.0x3.` + `5__p0000__no`, làm E2E R16 đỏ trên Python 3.9 và đọc như kích thước sai) | `tests/geom/test_roi_crop.py`, `requirements.txt`, `pyproject.toml`, `ivn/report_pdf.py`, `ENVIRONMENT.md` (mục Slicer) | Hydrogen | `python scripts/test_py39.py` 0 failed 0 error (hiện 3 failed: 2 roi_crop + E2E R16); test mới: thiếu matplotlib → lỗi rõ; mọi mã phương án xuất hiện nguyên vẹn trong text PDF |
+| **A3-05** | Implement `ivn/bite.py` cho pass contract A3-04 (đã duyệt), gỡ xfail | `ivn/bite.py`, `tests/test_bite_extra.py` (mới); gỡ xfail `tests/contracts/test_wp07c_bite.py` | Neon; Carbon kiểm A3-05R | dùng `ivn.reg`/`ivn.frames`/`ivn.mesh_qc`, không tự viết lại ICP nếu `ivn.reg` có; mọi ngưỡng từ `BiteConfig` |
+| **A9-08c** | `_validate_reviewer(who, *, reviewers_path=None, ...)` nhận đường dẫn; `decision_panel` truyền tham số thay vì gán `_decision_model._REVIEWERS_PATH` | `ivn/decision/model.py` (chỉ hàm đọc reviewers + `_validate_reviewer`), `slicer/ImplantVN/decision_panel.py`, test tương ứng | Hydrogen | không còn gán biến module; test DE + panel xanh |
+| **A2-06** | F02 pano + đánh số FDI: contract + phantom (cung hàm cong tổng hợp có răng đánh số sẵn), dựa `docs/research/A2-05_pano_fdi.md`. Không implement | `ivn/pano.py` (stub), `ivn/geom/phantom_arch.py` (mới), `tests/contracts/test_wp02_pano.py` (xfail strict) | Carbon; Neon kiểm chéo A2-06R | đáp án giải tích: độ dài cung, vị trí từng răng theo FDI, thứ tự trái/phải đúng LPS (không lật trái-phải) |
+
+**Mở sau khi A2-04c merge:** A7-03c — planner và adapter gọi `ivn.sinus.implant_sinus_protrusion_mm` thay `length − rbh` / `length − t_floor`; thêm `ivn.cost.graft_units(volume_cm3)` dùng chung cho `price_option` và adapter; `discretization_uncertainty_mm` của adapter lấy từ kết quả hàm đo thay `0.5·max(spacing)`. File: `ivn/planner.py`, `ivn/decision/adapter.py`, `ivn/cost.py`, test tương ứng.
 
 ## 3. Việc của Huy (không giao Gemini)
 - A10-04: chạy `scripts/workstation_check.py` trên máy trạm Windows.
 - A9-09: nạp thử `slicer/ImplantVN/` trong Slicer trên Mac (và Windows nếu được), báo lỗi nạp.
+- Chạy `tests/e2e/test_e2e_r46_r16.py` trên máy Windows sau A10-04 (E2E trên máy vận hành).
 - Chốt cách đồng bộ Mac → Windows (GitHub private hay zip snapshot).
 
 ## 4. Bị chặn (chưa giao)
 | ID | Việc | Chặn bởi |
 |---|---|---|
-| A3-05 | Implement bite | A3-04 qua Lead |
+| A7-03c | Một định nghĩa nâng xoang + làm tròn đơn vị ghép | A2-04c merge |
 | A2-02b | Chạy DentalSegmentator thật | máy trạm (A10-04) |

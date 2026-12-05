@@ -22,12 +22,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import pydicom
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 from scipy.spatial.transform import Rotation
 
 from ivn.frames import apply, assert_rigid
+from ivn.geom.dicom_write import write_dicom
 
 # Vùng bao chuẩn cho volume CBCT tổng hợp (CBCT_LPS, mm)
 ARCH_BOX_MIN = np.array([-36.0, -28.0, -32.0], dtype=float)
@@ -406,7 +406,7 @@ def _write_cbct_dicom_series(
         ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
         ds.RescaleSlope, ds.RescaleIntercept = 1, 0
         ds.PixelData = pix[k].tobytes()
-        pydicom.dcmwrite(out_dir / f"{uuid.uuid4().hex}.dcm", ds, enforce_file_format=True)
+        write_dicom(out_dir / f"{uuid.uuid4().hex}.dcm", ds)
 
     return {"affine": aff, "shape": shape, "spacing": spacing}
 

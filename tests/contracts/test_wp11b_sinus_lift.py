@@ -47,12 +47,6 @@ THAM_SO_MO_SYNTH_BONE_THRESHOLD = 600.0   # synthetic CBCT bone separation (bone
 THAM_SO_MO_SYNTH_AIR_THRESHOLD = -400.0   # synthetic CBCT air separation (air=-1000, mucosa=80)
 THAM_SO_MO_PEAK_MEM_LIMIT_BYTES = 100 * 1024 * 1024  # 100 MiB (vs ~824 MiB full float32 at 600^3)
 
-_XFAIL_A6_01B = pytest.mark.xfail(
-    strict=True,
-    reason="WP A6-01b (ivn/sinus_lift.py) not implemented yet",
-    raises=NotImplementedError,
-)
-
 
 def _analytic_cylinder_volume_mm3(radius_mm: float, height_mm: float) -> float:
     """Exact closed-form volume integral_{r <= R} H dA = pi * R^2 * H."""
@@ -402,7 +396,6 @@ def test_phantom_sinus_analytic_lift_integrals_and_occupancy_reference(
 # ===========================================================================
 
 
-@_XFAIL_A6_01B
 @pytest.mark.parametrize(
     ("shape", "approach"),
     [
@@ -468,7 +461,6 @@ def test_contract_cylinder_and_dome_volumes_no_mucosa(
         assert np.all(pts[:, 2] <= PS.SINUS_ROOF_Z + 1e-6)
 
 
-@_XFAIL_A6_01B
 @pytest.mark.parametrize("shape", ["cylinder", "dome"])
 def test_contract_thick_mucosa_invariance(
     sinus_no_mucosa,
@@ -542,7 +534,6 @@ def test_contract_thick_mucosa_invariance(
         assert mucosa_overlap_mm3 >= 0.65 * expected_mm3
 
 
-@_XFAIL_A6_01B
 @pytest.mark.parametrize("shape", ["cylinder", "dome"])
 def test_contract_flipped_acquisition_invariant(
     sinus_no_mucosa,
@@ -603,7 +594,6 @@ def test_contract_flipped_acquisition_invariant(
     _assert_graft_mask_geometry(res_flip, vol_flip, spec_flip, bone_mask=gt_flip["bone_mask"])
 
 
-@_XFAIL_A6_01B
 @pytest.mark.parametrize("shape", ["cylinder", "dome"])
 def test_contract_tilted_15deg_axis_volumes(
     sinus_no_mucosa,
@@ -658,7 +648,6 @@ def test_contract_tilted_15deg_axis_volumes(
     assert np.all(PS.sinus_cavity_fn(pts[:, 0], pts[:, 1], pts[:, 2]))
 
 
-@_XFAIL_A6_01B
 @pytest.mark.parametrize("shape", ["cylinder", "dome"])
 def test_contract_scaling_monotonicity_and_zero_bone_overlap(
     sinus_no_mucosa,
@@ -709,7 +698,6 @@ def test_contract_scaling_monotonicity_and_zero_bone_overlap(
     _assert_graft_mask_geometry(res_high, vol, spec_high, bone_mask=gt["bone_mask"])
 
 
-@_XFAIL_A6_01B
 def test_contract_fail_closed_bare_ndarray_and_mismatched_affines(
     sinus_no_mucosa,
     sinus_flipped,
@@ -821,7 +809,6 @@ def test_contract_fail_closed_bare_ndarray_and_mismatched_affines(
         )
 
 
-@_XFAIL_A6_01B
 def test_contract_fail_closed_invalid_spec_and_budget(sinus_no_mucosa) -> None:
     """Contract 5b: Invalid elevation_height, lift_radius, approach, shape, axis, frame, budget -> SinusLiftError."""
     gt = sinus_no_mucosa["gt"]
@@ -905,7 +892,6 @@ def test_contract_fail_closed_invalid_spec_and_budget(sinus_no_mucosa) -> None:
             )
 
 
-@_XFAIL_A6_01B
 def test_contract_fail_closed_outside_fov_off_anatomy_and_exceeding_roof(
     sinus_no_mucosa,
 ) -> None:
@@ -982,7 +968,6 @@ def test_contract_fail_closed_outside_fov_off_anatomy_and_exceeding_roof(
             )
 
 
-@_XFAIL_A6_01B
 def test_contract_600_cubed_memory_safety() -> None:
     """Contract 6: 600^3 CBCT volume uses ROI cropping with < 100 MiB peak traced allocation."""
     shape = (600, 600, 600)

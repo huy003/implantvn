@@ -1062,3 +1062,413 @@ def test_planner_has_no_duplicate_core_measurement_or_ai_actor_definitions():
         assert not hasattr(planner_mod, forbidden), (
             f"ivn.planner exposes duplicate symbol {forbidden!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# 5. A5-04c: Canonical bone_wall_profile Delegation & Removal of Duplicate Helper
+# ---------------------------------------------------------------------------
+
+
+def _ref_bone_wall_metrics(
+    eff_bone_lm: LabelMap,
+    vol: Volume,
+    imp: Implant,
+    bl_dir_lps: tuple[float, float, float],
+    meas: MeasurementConfig,
+    *,
+    in_fov: bool,
+) -> tuple[float | None, float | None, float | None, float | None, bool | None]:
+    """Direct uncached reference call to ``ivn.geom.geometry.bone_wall_profile``."""
+    from ivn.geom.geometry import bone_wall_profile
+
+    if not in_fov:
+        return None, None, None, None, None
+    depths = _sampling_depths(imp.length_mm, meas.depth_sample_step_mm)
+    try:
+        rows = bone_wall_profile(
+            eff_bone_lm,
+            vol,
+            imp,
+            bl_dir_lps,
+            depths,
+            step_mm=meas.width_step_mm,
+            max_half_mm=meas.width_max_half_mm,
+        )
+    except GeometryError:
+        return None, None, None, None, None
+    if not rows or any(
+        row.get("axis_in_bone") is False
+        or row["buccal_wall_mm"] is None
+        or row["lingual_wall_mm"] is None
+        or row["min_wall_mm"] is None
+        for row in rows
+    ):
+        return None, None, None, None, None
+    buccal = min(float(row["buccal_wall_mm"]) for row in rows)
+    lingual = min(float(row["lingual_wall_mm"]) for row in rows)
+    min_wall = min(float(row["min_wall_mm"]) for row in rows)
+    min_wall_eff = round(min_wall - meas.error_budget_mm, 6) + 0.0
+    protrusion = any(bool(row["protrusion"]) for row in rows)
+    return buccal, lingual, min_wall, min_wall_eff, protrusion
+
+
+def test_directional_buccolingual_half_widths_removed_from_batch_and_planner():
+    """A5-04c: directional_buccolingual_half_widths must be deleted from ivn.geom.batch and unused in planner."""
+    import ivn.geom.batch as batch_mod
+
+    assert not hasattr(batch_mod, "directional_buccolingual_half_widths")
+    assert "directional_buccolingual_half_widths" not in getattr(batch_mod, "__all__", ())
+    assert hasattr(batch_mod, "BatchClearanceEvaluator")
+    assert hasattr(batch_mod, "surface_containment_ratio")
+
+    batch_tree = ast.parse((REPO_ROOT / "ivn" / "geom" / "batch.py").read_text(encoding="utf-8"))
+    for node in ast.walk(batch_tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            assert node.name != "directional_buccolingual_half_widths"
+        elif isinstance(node, ast.Name):
+            assert node.id != "directional_buccolingual_half_widths"
+
+    planner_tree = ast.parse((REPO_ROOT / "ivn" / "planner.py").read_text(encoding="utf-8"))
+    imported_bone_wall = False
+    called_bone_wall = False
+    for node in ast.walk(planner_tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                assert alias.name != "directional_buccolingual_half_widths"
+                if node.module == "ivn.geom.geometry" and alias.name == "bone_wall_profile":
+                    imported_bone_wall = True
+        elif isinstance(node, ast.Name):
+            assert node.id != "directional_buccolingual_half_widths"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "bone_wall_profile":
+                called_bone_wall = True
+
+    assert imported_bone_wall is True, "ivn/planner.py must import bone_wall_profile from ivn.geom.geometry"
+    assert called_bone_wall is True, "ivn/planner.py must call bone_wall_profile directly"
+
+
+def test_r46_and_r16_wall_metrics_exact_equivalence_to_bone_wall_profile(
+    r46_env, r16_no_mucosa, r16_thick_mucosa
+):
+    """A5-04c: Every R46 and R16 planner candidate matches bone_wall_profile & width_profile with 0 mismatches (±1e-6)."""
+    rng = np.random.default_rng(20261215)
+    meas = _make_measurement_cfg()
+
+    # --- R46: multiple diameters at same length (incl. Ø5.0 protrusion), baseline + GBR ---
+    vol46 = r46_env["vol"]
+    bone46 = r46_env["bone_lm"]
+    canal46 = r46_env["canal_lm"]
+    roots46 = r46_env["roots_lm"]
+    prost46 = r46_env["prosthetic"]
+
+    r46_catalog = [
+        SimpleNamespace(
+            manufacturer="SYNTHETIC_MFG",
+            model="SYNTH-Core",
+            ref="SYNTH-3.0x10.0-EQ",
+            diameter_mm=3.0,
+            length_mm=10.0,
+            kind="narrow",
+        ),
+        SimpleNamespace(
+            manufacturer="SYNTHETIC_MFG",
+            model="SYNTH-Core",
+            ref="SYNTH-4.0x10.0-EQ",
+            diameter_mm=4.0,
+            length_mm=10.0,
+            kind="standard",
+        ),
+        SimpleNamespace(
+            manufacturer="SYNTHETIC_MFG",
+            model="SYNTH-Core",
+            ref="SYNTH-5.0x10.0-PROTRUDE",
+            diameter_mm=5.0,
+            length_mm=10.0,
+            kind="wide",
+        ),
+    ]
+    grid46 = SearchGridConfig(
+        apical_offsets_mm=(-1.2, 0.0, round(float(rng.uniform(0.4, 1.4)), 3), 20.0),
+        buccolingual_offsets_mm=(0.0, 0.55, -0.65, 5.0),
+        mesiodistal_offsets_mm=(round(float(rng.uniform(-2.5, 2.5)), 3),),
+        tilt_angles_deg=(0.0, round(float(rng.uniform(8.0, 15.0)), 3)),
+        tilt_azimuths_deg=(35.0, 215.0),
+        max_candidates=400,
+    )
+    gbr46 = GraftScenario(
+        graft_type="gbr",
+        indicated_by=SYNTH_REVIEWER,
+        target_bone=r46_env["target_occ_map"],
+    )
+    cands46 = plan_candidates(
+        PlannerInput(
+            case_ref="EQUIV-A504C-R46",
+            volume=vol46,
+            masks=AnatomyMasks(bone=bone46, mandibular_canal=canal46, adjacent_roots=roots46),
+            prosthetic=prost46,
+            catalog=r46_catalog,
+            catalog_meta=_make_catalog_meta(),
+            config=PlannerConfig(search_grid=grid46, measurement=meas),
+            graft_scenarios=(gbr46,),
+        )
+    )
+    aug46_mask, _ = planned_augmentation(
+        r46_env["target_occ"], bone46, vol46, target_affine=vol46.affine.copy()
+    )
+    gbr46_bone = LabelMap.from_volume(bone46.data | aug46_mask.to_dense(), vol46)
+
+    seen_protrusion = False
+    seen_asymmetric = False
+    seen_axis_out = False
+    checked_r46 = 0
+    for cand in cands46:
+        eff_bone = gbr46_bone if cand.plan.graft_type == "gbr" else bone46
+        imp = _implant_from_plan(cand.plan)
+        in_fov = _implant_in_fov(imp, vol46)
+        exp_b, exp_l, exp_min, exp_eff, exp_prot = _ref_bone_wall_metrics(
+            eff_bone, vol46, imp, prost46.buccolingual_dir_lps, meas, in_fov=in_fov
+        )
+        exp_w, exp_d = _ref_width_and_deficit(
+            eff_bone, vol46, imp, prost46.buccolingual_dir_lps, meas, in_fov=in_fov
+        )
+        m = cand.metrics
+        _assert_none_or_approx(m["buccal_wall_mm"], exp_b, f"{cand.id}.buccal_wall_mm")
+        _assert_none_or_approx(m["lingual_wall_mm"], exp_l, f"{cand.id}.lingual_wall_mm")
+        _assert_none_or_approx(m["min_bone_wall_mm"], exp_min, f"{cand.id}.min_bone_wall_mm")
+        _assert_none_or_approx(
+            m["min_bone_wall_effective_mm"], exp_eff, f"{cand.id}.min_bone_wall_effective_mm"
+        )
+        _assert_none_or_approx(m["min_ridge_width_mm"], exp_w, f"{cand.id}.min_ridge_width_mm")
+        _assert_none_or_approx(m["max_width_deficit_mm"], exp_d, f"{cand.id}.max_width_deficit_mm")
+
+        if exp_prot is True:
+            assert m["min_bone_wall_mm"] is not None and m["min_bone_wall_mm"] < 0.0
+            seen_protrusion = True
+        if exp_b is not None and exp_l is not None and abs(exp_b - exp_l) > 0.25:
+            seen_asymmetric = True
+        if in_fov and exp_b is None:
+            seen_axis_out = True
+        checked_r46 += 1
+
+    assert checked_r46 == len(cands46) == 288
+    assert seen_protrusion is True, "Expected negative wall (protrusion) candidate on R46 Ø5.0"
+    assert seen_asymmetric is True, "Expected asymmetric buccal/lingual wall candidate on R46"
+    assert seen_axis_out is True, "Expected axis_in_bone=False fail-closed candidate on R46"
+
+    # --- R16 (0 mm and 4 mm mucosa): baseline + sinus_lift_lateral ---
+    checked_r16 = 0
+    for tag, env, use_air in (
+        ("M0", r16_no_mucosa, False),
+        ("M4", r16_thick_mucosa, True),
+    ):
+        vol16 = env["vol"]
+        bone16 = env["bone_lm"]
+        sinus16 = env["air_lm"] if use_air else env["cavity_lm"]
+        mucosa16 = env["mucosa_lm"] if use_air else None
+        prost16 = env["prosthetic"]
+
+        grid16 = SearchGridConfig(
+            apical_offsets_mm=(-15.0, -1.2, 0.0, 1.5),
+            buccolingual_offsets_mm=(0.0, 2.5, 10.5),
+            mesiodistal_offsets_mm=(0.0,),
+            tilt_angles_deg=(0.0, 11.0),
+            tilt_azimuths_deg=(30.0, 210.0),
+            max_candidates=250,
+        )
+        lift16 = GraftScenario(
+            graft_type="sinus_lift_lateral",
+            indicated_by=SYNTH_REVIEWER,
+            target_bone=env["target_lift_lm"],
+            planned_sinus_elevation_mm=4.0,
+        )
+        cands16 = plan_candidates(
+            PlannerInput(
+                case_ref=f"EQUIV-A504C-R16-{tag}",
+                volume=vol16,
+                masks=AnatomyMasks(
+                    bone=bone16, maxillary_sinus=sinus16, sinus_mucosa=mucosa16
+                ),
+                prosthetic=prost16,
+                catalog=env["catalog"],
+                catalog_meta=_make_catalog_meta(),
+                config=PlannerConfig(search_grid=grid16, measurement=meas),
+                graft_scenarios=(lift16,),
+            )
+        )
+        aug16_mask, _ = planned_augmentation(env["target_lift_lm"], bone16, vol16)
+        lifted16 = LabelMap.from_volume(bone16.data | aug16_mask.to_dense(), vol16)
+
+        for cand in cands16:
+            eff_bone = lifted16 if cand.plan.graft_type == "sinus_lift_lateral" else bone16
+            imp = _implant_from_plan(cand.plan)
+            in_fov = _implant_in_fov(imp, vol16)
+            exp_b, exp_l, exp_min, exp_eff, _ = _ref_bone_wall_metrics(
+                eff_bone, vol16, imp, prost16.buccolingual_dir_lps, meas, in_fov=in_fov
+            )
+            exp_w, exp_d = _ref_width_and_deficit(
+                eff_bone, vol16, imp, prost16.buccolingual_dir_lps, meas, in_fov=in_fov
+            )
+            m = cand.metrics
+            _assert_none_or_approx(m["buccal_wall_mm"], exp_b, f"{cand.id}.buccal_wall_mm")
+            _assert_none_or_approx(m["lingual_wall_mm"], exp_l, f"{cand.id}.lingual_wall_mm")
+            _assert_none_or_approx(m["min_bone_wall_mm"], exp_min, f"{cand.id}.min_bone_wall_mm")
+            _assert_none_or_approx(
+                m["min_bone_wall_effective_mm"], exp_eff, f"{cand.id}.min_bone_wall_effective_mm"
+            )
+            _assert_none_or_approx(m["min_ridge_width_mm"], exp_w, f"{cand.id}.min_ridge_width_mm")
+            _assert_none_or_approx(m["max_width_deficit_mm"], exp_d, f"{cand.id}.max_width_deficit_mm")
+            checked_r16 += 1
+
+    assert checked_r16 == 288
+
+
+def test_wall_profile_fail_closed_axis_outside_bone_and_ray_boundary(r46_env):
+    """A5-04c: Fail-closed parity when axis_in_bone=False or bone_wall_profile ray hits max_half_mm / FOV boundary."""
+    from ivn.geom.geometry import bone_wall_profile
+
+    vol = r46_env["vol"]
+    bone_lm = r46_env["bone_lm"]
+    canal_lm = r46_env["canal_lm"]
+    prosthetic = r46_env["prosthetic"]
+    wall_width_keys = (
+        "buccal_wall_mm",
+        "lingual_wall_mm",
+        "min_bone_wall_mm",
+        "min_bone_wall_effective_mm",
+        "min_ridge_width_mm",
+        "max_width_deficit_mm",
+    )
+
+    # 1. axis_in_bone=False: (a) laterally outside ridge (bl=5.0), (b) shallow coronal (apical=-1.5).
+    meas_std = _make_measurement_cfg()
+    for case_suffix, apical_off, bl_off in (("LAT", 0.0, 5.0), ("SHALLOW", -1.5, 0.0)):
+        grid = SearchGridConfig(
+            apical_offsets_mm=(apical_off,),
+            buccolingual_offsets_mm=(bl_off,),
+            mesiodistal_offsets_mm=(0.0,),
+            tilt_angles_deg=(0.0,),
+            tilt_azimuths_deg=(),
+            max_candidates=5,
+            catalog_subset_refs=("SYNTH-4.0x10.0",),
+        )
+        cand = plan_candidates(
+            PlannerInput(
+                case_ref=f"EQUIV-A504C-OUT-{case_suffix}",
+                volume=vol,
+                masks=AnatomyMasks(bone=bone_lm, mandibular_canal=canal_lm),
+                prosthetic=prosthetic,
+                catalog=r46_env["catalog"],
+                catalog_meta=_make_catalog_meta(),
+                config=PlannerConfig(search_grid=grid, measurement=meas_std),
+            )
+        )[0]
+        imp = _implant_from_plan(cand.plan)
+        depths = _sampling_depths(imp.length_mm, meas_std.depth_sample_step_mm)
+        raw_rows = bone_wall_profile(bone_lm, vol, imp, prosthetic.buccolingual_dir_lps, depths)
+        assert any(row["axis_in_bone"] is False for row in raw_rows)
+        for key in wall_width_keys:
+            assert cand.metrics[key] is None, f"{case_suffix}: expected None for {key}, got {cand.metrics[key]!r}"
+
+    # 2. Ray hits max_half_mm boundary -> GeometryError in bone_wall_profile -> None in planner.
+    meas_tight = MeasurementConfig(
+        config_version="MEAS-TIGHT-RAY",
+        approved_by=SYNTH_REVIEWER,
+        min_wall_mm=SYNTH_MIN_WALL_MM,
+        error_budget_mm=SYNTH_ERROR_BUDGET_MM,
+        width_max_half_mm=1.0,  # R46 ridge half-width is 2.0..3.5 mm > 1.0 mm
+    )
+    grid_center = SearchGridConfig(
+        apical_offsets_mm=(0.0,),
+        buccolingual_offsets_mm=(0.0,),
+        mesiodistal_offsets_mm=(0.0,),
+        tilt_angles_deg=(0.0,),
+        tilt_azimuths_deg=(),
+        max_candidates=5,
+        catalog_subset_refs=("SYNTH-4.0x10.0",),
+    )
+    cand_tight = plan_candidates(
+        PlannerInput(
+            case_ref="EQUIV-A504C-RAY-MAXHALF",
+            volume=vol,
+            masks=AnatomyMasks(bone=bone_lm, mandibular_canal=canal_lm),
+            prosthetic=prosthetic,
+            catalog=r46_env["catalog"],
+            catalog_meta=_make_catalog_meta(),
+            config=PlannerConfig(search_grid=grid_center, measurement=meas_tight),
+        )
+    )[0]
+    imp_center = _implant_from_plan(cand_tight.plan)
+    depths_center = _sampling_depths(imp_center.length_mm, meas_tight.depth_sample_step_mm)
+    with pytest.raises(GeometryError):
+        bone_wall_profile(
+            bone_lm,
+            vol,
+            imp_center,
+            prosthetic.buccolingual_dir_lps,
+            depths_center,
+            step_mm=meas_tight.width_step_mm,
+            max_half_mm=meas_tight.width_max_half_mm,
+        )
+    for key in wall_width_keys:
+        assert cand_tight.metrics[key] is None, f"max_half boundary: expected None for {key}"
+    assert cand_tight.metrics["clearance_canal_mm"] is not None
+    assert cand_tight.metrics["platform_offset_mm"] == pytest.approx(0.0, abs=1e-6)
+
+    # 3. Ray hits FOV boundary while still inside bone -> GeometryError in bone_wall_profile -> None in planner.
+    shape_small = (50, 40, 40)
+    spacing_small = (0.4, 0.4, 0.4)
+    aff_small = np.eye(4, dtype=np.float64)
+    aff_small[0, 0], aff_small[1, 1], aff_small[2, 2] = spacing_small
+    aff_small[:3, 3] = [-8.0, -8.0, -18.0]
+    vol_small = Volume(
+        data=np.zeros(shape_small, dtype=np.float32),
+        affine=aff_small,
+        spacing=spacing_small,
+        series_uid="SYNTH-FOV-BOUNDARY-RAY",
+    )
+    xs, ys, zs = P.voxel_world(aff_small, shape_small)
+    # Bone extends all the way to +x FOV edge (x >= -4.0) so +bl ray exits FOV inside bone.
+    bone_edge_lm = LabelMap((xs >= -4.0) & (np.abs(ys) <= 6.0) & (zs >= -16.0) & (zs <= -2.0), aff_small)
+    prost_small = ProstheticTarget(
+        site_fdi=46,
+        ideal_platform_lps=(0.0, 0.0, -4.0),
+        ideal_axis_lps=(0.0, 0.0, -1.0),
+        buccolingual_dir_lps=(1.0, 0.0, 0.0),
+    )
+    cand_fov_edge = plan_candidates(
+        PlannerInput(
+            case_ref="EQUIV-A504C-RAY-FOV",
+            volume=vol_small,
+            masks=AnatomyMasks(bone=bone_edge_lm),
+            prosthetic=prost_small,
+            catalog=r46_env["catalog"],
+            catalog_meta=_make_catalog_meta(),
+            config=PlannerConfig(
+                search_grid=SearchGridConfig(
+                    apical_offsets_mm=(0.0,),
+                    buccolingual_offsets_mm=(0.0,),
+                    mesiodistal_offsets_mm=(0.0,),
+                    tilt_angles_deg=(0.0,),
+                    tilt_azimuths_deg=(),
+                    max_candidates=5,
+                    catalog_subset_refs=("SYNTH-4.0x8.5",),
+                ),
+                measurement=meas_std,
+            ),
+        )
+    )[0]
+    imp_edge = _implant_from_plan(cand_fov_edge.plan)
+    depths_edge = _sampling_depths(imp_edge.length_mm, meas_std.depth_sample_step_mm)
+    with pytest.raises(GeometryError):
+        bone_wall_profile(
+            bone_edge_lm,
+            vol_small,
+            imp_edge,
+            prost_small.buccolingual_dir_lps,
+            depths_edge,
+            step_mm=meas_std.width_step_mm,
+            max_half_mm=meas_std.width_max_half_mm,
+        )
+    for key in wall_width_keys:
+        assert cand_fov_edge.metrics[key] is None, f"FOV boundary: expected None for {key}"
+    assert cand_fov_edge.metrics["bone_containment_ratio"] is not None

@@ -6,10 +6,6 @@ Single-source-of-truth accelerator layer living inside ``ivn.geom``:
   with the exact wall-gap condition ``min_wall_gap > d.min() + cell_diag + 1e-9``
   (matching ``ivn.geom.geometry._edt_distances_at_points``). Any uncertified query
   or large ROI falls back directly to ``ivn.geom.geometry.clearance_to_structure``.
-- ``directional_buccolingual_half_widths`` computes the directional buccal (+bl_dir)
-  and lingual (-bl_dir) bone half-widths along the exact same orthogonalized ray and
-  sampling grid as ``ivn.geom.geometry.width_profile`` (temporary split helper until
-  ``width_profile`` exposes directional walls in A4-03).
 - ``surface_containment_ratio`` evaluates the fraction of ``implant_surface_points``
   inside a bone ``LabelMap`` using only the tight implant query bounding box.
 
@@ -211,78 +207,6 @@ class BatchClearanceEvaluator:
         )
 
 
-def directional_buccolingual_half_widths(
-    bone: LabelMap | np.ndarray,
-    vol: Volume,
-    imp: Implant,
-    bl_dir_lps,
-    depths_mm,
-    *,
-    step_mm: float = 0.05,
-    max_half_mm: float = 15.0,
-    mask_affine: np.ndarray | None = None,
-) -> tuple[float, float] | None:
-    """Measure minimum directional bone half-widths along ``+bl_dir`` (buccal) and ``-bl_dir`` (lingual).
-
-    Uses the exact same orthogonalized ``bl_dir_lps`` ray, sampling grid, and boundary
-    rules as ``ivn.geom.geometry.width_profile``. Intended strictly for the directional
-    buccal/lingual wall split while ``width_profile`` / ``width_deficit`` remain the
-    sole source of truth for ridge width and width deficit.
-
-    Returns ``(min_buccal_half_mm, min_lingual_half_mm)`` measured from the implant axis,
-    or ``None`` (fail closed) if the implant axis exits ``bone`` at any sampled depth.
-    """
-    bone_mask = _unpack_mask(bone, vol, "bone", mask_affine=mask_affine, require_bool=True)
-    bl = np.asarray(bl_dir_lps, float)
-    bl = bl - np.dot(bl, imp.axis) * imp.axis
-    norm_bl = float(np.linalg.norm(bl))
-    if not np.isfinite(norm_bl) or norm_bl <= 1e-9:
-        raise GeometryError("bl_dir_lps không hợp lệ hoặc song song trục implant")
-    bl /= norm_bl
-
-    depths_arr = np.asarray(list(depths_mm), dtype=np.float64)
-    if depths_arr.size == 0:
-        return None
-
-    nk, nj, ni = bone_mask.shape
-    ts = np.arange(-max_half_mm, max_half_mm + step_mm / 2, step_mm)
-    n_ts = len(ts)
-    mid = n_ts // 2
-
-    entry = np.array(imp.entry_lps, dtype=np.float64)
-    centers = entry[None, :] + depths_arr[:, None] * imp.axis[None, :]
-    pts_all = (centers[:, None, :] + ts[None, :, None] * bl[None, None, :]).reshape(-1, 3)
-    ijk_all = vol.lps_to_index(pts_all).reshape(depths_arr.size, n_ts, 3)
-
-    buccal_halves: list[float] = []
-    lingual_halves: list[float] = []
-
-    for d_idx in range(depths_arr.size):
-        ijk = ijk_all[d_idx]
-        kc, jc, ic = ijk[:, 2], ijk[:, 1], ijk[:, 0]
-        inb = (kc >= 0) & (kc <= nk - 1) & (jc >= 0) & (jc <= nj - 1) & (ic >= 0) & (ic <= ni - 1)
-        vals = np.zeros(n_ts, dtype=bool)
-        if inb.any():
-            kk = np.floor(kc[inb] + 0.5).astype(np.intp)
-            jj = np.floor(jc[inb] + 0.5).astype(np.intp)
-            ii = np.floor(ic[inb] + 0.5).astype(np.intp)
-            vals[inb] = bone_mask[kk, jj, ii]
-        if not vals[mid]:
-            return None
-        lo = mid
-        while lo > 0 and vals[lo - 1]:
-            lo -= 1
-        hi = mid
-        while hi < n_ts - 1 and vals[hi + 1]:
-            hi += 1
-        if lo == 0 or hi == n_ts - 1:
-            raise GeometryError("Đường đo chạm biên — tăng max_half_mm hoặc kiểm tra mask")
-        buccal_halves.append(float((hi - mid + 0.5) * step_mm))
-        lingual_halves.append(float((mid - lo + 0.5) * step_mm))
-
-    return float(min(buccal_halves)), float(min(lingual_halves))
-
-
 def surface_containment_ratio(
     bone: LabelMap | np.ndarray,
     vol: Volume,
@@ -313,6 +237,5 @@ def surface_containment_ratio(
 
 __all__ = [
     "BatchClearanceEvaluator",
-    "directional_buccolingual_half_widths",
     "surface_containment_ratio",
 ]

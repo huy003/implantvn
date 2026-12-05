@@ -6,8 +6,9 @@ Tuân thủ kiến trúc và luật cứng của ImplantVN:
   trực tiếp cho các hàm lõi đã được kiểm định:
   - Clearance & collision: ``ivn.geom.batch.BatchClearanceEvaluator`` (dùng chung
     ROI-cropped EDT, fallback trực tiếp ``ivn.geom.geometry.clearance_to_structure``)
-  - Bề rộng sống hàm & thiếu hụt: ``ivn.geom.geometry.width_profile`` & ``width_deficit``
-  - Thành xương ngoài/trong & bao phủ bề mặt: ``ivn.geom.batch``
+  - Bề rộng sống hàm, thiếu hụt & thành xương ngoài/trong: ``ivn.geom.geometry.width_profile``,
+    ``width_deficit`` & ``bone_wall_profile``
+  - Bao phủ bề mặt: ``ivn.geom.batch.surface_containment_ratio``
   - Thể tích ghép dự kiến: ``ivn.geom.geometry.planned_augmentation``
   - Chiều cao xương dưới xoang (RBH): ``ivn.sinus.residual_bone_height``
   - Xác thực người duyệt / chặn AI: ``ivn.decision.model._validate_reviewer``
@@ -48,13 +49,13 @@ from ivn.decision.model import (
 )
 from ivn.geom.batch import (
     BatchClearanceEvaluator,
-    directional_buccolingual_half_widths,
     surface_containment_ratio,
 )
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
     CroppedOccupancy,
     Implant,
+    bone_wall_profile,
     implant_surface_points,
     planned_augmentation,
     width_deficit,
@@ -1560,8 +1561,9 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
             )
 
     # 11. Assemble Candidates in exact deterministic order: scenario -> catalog -> pose.
-    # Cache (width_profile, directional half-widths) by (sc_idx, length_mm, pose_idx) since both
-    # depend only on implant axis/length/effective bone (independent of implant diameter).
+    # Cache (width_profile, min buccal/lingual bone thickness from bone_wall_profile) by
+    # (sc_idx, length_mm, pose_idx) since both bone thickness rays depend only on implant
+    # axis/length/effective bone (independent of implant diameter).
     width_ray_cache: dict[
         tuple[int, float, int],
         tuple[list[dict[str, Any]], float, float] | None,
@@ -1589,8 +1591,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 clr_root, clr_root_eff, col_root, disc_root = roots_res
                 containment = containment_tuple[sc_idx]
 
-                # Canonical ridge width & deficit via ivn.geom.geometry.width_profile + width_deficit,
-                # paired with directional buccal/lingual wall split on the exact same bl_dir_lps ray.
+                # Canonical bone walls & ridge width/deficit via ivn.geom.geometry.bone_wall_profile,
+                # width_profile, and width_deficit (single source of truth).
                 buccal_wall_mm: float | None = None
                 lingual_wall_mm: float | None = None
                 min_bone_wall_mm: float | None = None
@@ -1603,7 +1605,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     if w_key not in width_ray_cache:
                         depths = _sampling_depths(imp.length_mm, measurement.depth_sample_step_mm)
                         try:
-                            prof = width_profile(
+                            wall_rows = bone_wall_profile(
                                 sc_spec.effective_bone_lm,
                                 vol,
                                 imp,
@@ -1615,14 +1617,19 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                         except GeometryError:
                             width_ray_cache[w_key] = None
                         else:
-                            if any(
-                                row["width_mm"] is None or row.get("axis_in_bone") is False
-                                for row in prof
+                            if not wall_rows or any(
+                                row.get("axis_in_bone") is False
+                                or row["buccal_bone_mm"] is None
+                                or row["lingual_bone_mm"] is None
+                                or row["buccal_wall_mm"] is None
+                                or row["lingual_wall_mm"] is None
+                                or row["min_wall_mm"] is None
+                                for row in wall_rows
                             ):
                                 width_ray_cache[w_key] = None
                             else:
                                 try:
-                                    halves = directional_buccolingual_half_widths(
+                                    prof = width_profile(
                                         sc_spec.effective_bone_lm,
                                         vol,
                                         imp,
@@ -1632,23 +1639,38 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                                         max_half_mm=measurement.width_max_half_mm,
                                     )
                                 except GeometryError:
-                                    halves = None
-                                if halves is None:
                                     width_ray_cache[w_key] = None
                                 else:
-                                    width_ray_cache[w_key] = (prof, halves[0], halves[1])
+                                    if any(
+                                        row["width_mm"] is None
+                                        or row.get("axis_in_bone") is False
+                                        for row in prof
+                                    ):
+                                        width_ray_cache[w_key] = None
+                                    else:
+                                        min_buccal_bone = min(
+                                            float(row["buccal_bone_mm"]) for row in wall_rows
+                                        )
+                                        min_lingual_bone = min(
+                                            float(row["lingual_bone_mm"]) for row in wall_rows
+                                        )
+                                        width_ray_cache[w_key] = (
+                                            prof,
+                                            min_buccal_bone,
+                                            min_lingual_bone,
+                                        )
 
                     cached_w = width_ray_cache[w_key]
                     if cached_w is not None:
-                        prof, min_buccal_half, min_lingual_half = cached_w
+                        prof, min_buccal_bone, min_lingual_bone = cached_w
                         defs = width_deficit(prof, imp.diameter_mm, measurement.min_wall_mm)
                         if all(row["deficit_mm"] is not None for row in defs):
                             radius = item.diameter_mm * 0.5
-                            buccal_wall_mm = float(round(min_buccal_half - radius, 3))
-                            lingual_wall_mm = float(round(min_lingual_half - radius, 3))
+                            buccal_wall_mm = float(round(min_buccal_bone - radius, 3) + 0.0)
+                            lingual_wall_mm = float(round(min_lingual_bone - radius, 3) + 0.0)
                             min_bone_wall_mm = float(min(buccal_wall_mm, lingual_wall_mm))
                             min_bone_wall_eff_mm = float(
-                                round(min_bone_wall_mm - measurement.error_budget_mm, 6)
+                                round(min_bone_wall_mm - measurement.error_budget_mm, 6) + 0.0
                             )
                             min_ridge_width_mm = float(min(float(row["width_mm"]) for row in prof))
                             max_width_deficit_mm = float(max(float(row["deficit_mm"]) for row in defs))
