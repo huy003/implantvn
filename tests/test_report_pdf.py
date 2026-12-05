@@ -1,0 +1,507 @@
+"""Unit tests cho ivn/report_pdf.py (A9-06 / F14 — PDF báo cáo tiếng Việt).
+
+Toàn bộ dữ liệu thử là 100% SYNTHETIC — không chứa dữ liệu bệnh nhân.
+"""
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import warnings
+from pathlib import Path, PureWindowsPath
+from typing import Any
+
+import pytest
+
+import ivn.report_pdf as report_pdf
+from ivn.report_pdf import (
+    AUGMENTATION_WATERMARK,
+    REPORT_DISCLAIMER,
+    SAFE_NARRATIVE_FALLBACK,
+    UNMEASURED_TEXT,
+    ReportPDFError,
+    build_report_sections,
+    format_value,
+    generate_report_pdf,
+    generate_report_pdf_from_file,
+)
+
+
+def _make_approved_case() -> dict[str, Any]:
+    return {
+        "schema_version": "1.0.0",
+        "case_id": "IVN-SYNTH-PDF-001",
+        "created_at": "2026-12-05T03:00:00Z",
+        "updated_at": "2026-12-05T03:30:00+07:00",
+        "data_kind": "SYNTHETIC_PHANTOM",
+        "site_fdi": 46,
+        "units": {
+            "length": "mm",
+            "volume": "mm3",
+            "angle": "deg",
+            "currency": "VND",
+        },
+        "coordinate_frame": "CBCT_LPS",
+        "review_status": "approved",
+        "source": {
+            "cbct": "1.2.826.0.1.3680043.8.498.10001",
+            "pano": "raw/pano/pano.png",
+            "pano_source": "radiograph",
+            "ios_upper": "raw/ios_upper/ios_upper.stl",
+            "ios_lower": "raw/ios_lower/ios_lower.stl",
+            "bite": "raw/bite/bite.stl",
+            "manifest_sha256": "a" * 64,
+        },
+        "qc": {
+            "input_ok": True,
+            "registration_ok": True,
+            "risk_structures_reviewed": True,
+            "registration_tre_mm": 0.28,
+            "mesh_qc_ok": True,
+        },
+        "measurements": [
+            {
+                "id": "m-canal-1",
+                "type": "clearance_mandibular_canal",
+                "review_status": "approved",
+                "unit": "mm",
+                "value_mm": 4.65,
+                "error_budget_mm": 1.0,
+                "value_after_budget_mm": 3.65,
+                "discretization_mm": 0.2,
+                "collision": False,
+                "interior_overlap": False,
+                "contact_within_discretization": False,
+                "closest_implant_point_lps": [0.0, 0.0, -31.0],
+            },
+            {
+                "id": "m-width-crest",
+                "type": "ridge_width",
+                "review_status": "approved",
+                "unit": "mm",
+                "value_mm": 4.1,
+                "site_plane_id": "plane-crest",
+            },
+        ],
+        "width_before": [
+            {"depth_mm": 0.0, "axis_in_bone": True, "width_mm": 4.1, "required_mm": 7.0, "deficit_mm": 2.9},
+            {"depth_mm": 6.0, "axis_in_bone": True, "width_mm": 7.0, "required_mm": 7.0, "deficit_mm": 0.0},
+        ],
+        "width_after_target": [
+            {"depth_mm": 0.0, "axis_in_bone": True, "width_mm": 7.0, "required_mm": 7.0, "deficit_mm": 0.0},
+        ],
+        "implant": {
+            "review_status": "approved",
+            "catalog_ref": "SYNTHETIC-4.0x10",
+            "implant_kind": "standard",
+            "diameter_mm": 4.0,
+            "length_mm": 10.0,
+            "platform_lps": [0.0, 0.0, -21.0],
+            "apex_lps": [0.0, 0.0, -31.0],
+            "axis_lps": [0.0, 0.0, -1.0],
+            "graft_type": "gbr",
+            "graft_volume_mm3": 72.4,
+        },
+        "augmentation": {
+            "review_status": "approved",
+            "clinician_indicated": True,
+            "type": "gbr",
+            "target_bone_version": "target-v1",
+            "planned_volume_mm3": 72.4,
+            "planned_volume_cm3": 0.0724,
+            "discretization_uncertainty_mm3": 3.2,
+            "voxel_count": 2413,
+            "voxel_volume_mm3": 0.03,
+            "target_removes_existing_bone_voxels": 0,
+            "not_a_biological_prediction": True,
+            "note": "Mô phỏng hình học dự kiến; không dự đoán sinh học.",
+        },
+        "bone_quality": {
+            "review_status": "approved",
+            "indicators": {
+                "morphology_assessable": True,
+                "quantitative_density_validated": False,
+                "primary_stability_claimed_from_image": False,
+            },
+            "cortical": "Vỏ xương mặt ngoài liên tục, dày vừa theo quan sát MPR",
+            "trabecular": "Mạng bè xương quan sát rõ trên lát cắt cắt ngang",
+            "defect": "Khuyết nhẹ mặt ngoài vùng mào xương",
+            "note": "Đánh giá định tính của bác sĩ; không quy đổi độ xám CBCT sang mật độ định lượng.",
+            "evaluated_by": "dr_implant_reviewer",
+            "evaluated_at": "2026-12-05T03:15:00Z",
+        },
+        "options": [
+            {
+                "id": "opt-1",
+                "review_status": "approved",
+                "approved": True,
+                "plan": {
+                    "implant_kind": "standard",
+                    "diameter_mm": 4.0,
+                    "length_mm": 10.0,
+                    "platform_lps": [0.0, 0.0, -21.0],
+                    "axis_lps": [0.0, 0.0, -1.0],
+                    "graft_type": "gbr",
+                    "graft_volume_mm3": 72.4,
+                    "catalog_ref": "SYNTHETIC-4.0x10",
+                },
+                "metrics": {"clearance_canal_mm": 4.65, "graft_volume_mm3": 72.4},
+            }
+        ],
+        "decision": {
+            "review_status": "approved",
+            "engine_version": "de-0.1",
+            "config_version": "cfg-synth-1",
+            "config_approved_by": "dr_implant_reviewer",
+            "ordering_rule": "front_then_dominance_count_then_input",
+            "rejected": {},
+            "fronts": [["opt-1"]],
+            "dominated_by": {"opt-1": []},
+            "presented": ["opt-1"],
+            "selected_option_id": "opt-1",
+            "selected_by": "dr_implant_reviewer",
+        },
+        "cost": {
+            "review_status": "approved",
+            "currency": "VND",
+            "catalog_version": "SYNTH-PRICE-2026",
+            "option_id": "opt-1",
+            "approved": True,
+            "components": [
+                {
+                    "item": "implant_fixture",
+                    "quantity": 1,
+                    "unit_price_vnd": 15000000,
+                    "subtotal_vnd": 15000000,
+                    "is_estimate": False,
+                },
+                {
+                    "item": "bone_graft_per_0_5cc",
+                    "quantity": 1,
+                    "unit_price_vnd": 3000000,
+                    "subtotal_vnd": 3000000,
+                    "is_estimate": True,
+                },
+            ],
+            "total_vnd": 18000000,
+            "has_uncertain_components": True,
+            "budget_vnd": 25000000,
+            "within_budget": True,
+        },
+        "clinician_approval": {
+            "status": "approved",
+            "approved_by": "dr_implant_reviewer",
+            "approved_at": "2026-12-05T03:25:00Z",
+            "note": "Đã rà soát đầy đủ cấu trúc giải phẫu.",
+        },
+        "report_id": "RPT-SYNTH-PDF-001",
+    }
+
+
+def _make_partial_unstarted_case() -> dict[str, Any]:
+    return {
+        "schema_version": "1.0.0",
+        "case_id": "IVN-SYNTH-NEW-002",
+        "created_at": "2026-12-05T03:00:00Z",
+        "site_fdi": None,
+        "units": {
+            "length": "mm",
+            "volume": "mm3",
+            "angle": "deg",
+            "currency": "VND",
+        },
+        "coordinate_frame": "CBCT_LPS",
+        "review_status": "not_started",
+        "source": {"cbct": None},
+        "qc": {
+            "input_ok": None,
+            "registration_ok": None,
+            "risk_structures_reviewed": None,
+            "registration_tre_mm": None,
+        },
+        "measurements": [
+            {
+                "type": "ridge_width",
+                "value_mm": None,
+                "value_after_budget_mm": None,
+                "discretization_mm": None,
+                "collision": None,
+                "review_status": "pending",
+            },
+            {
+                "type": "clearance_mandibular_canal",
+                "value_mm": None,
+                "value_after_budget_mm": None,
+                "collision": None,
+                "review_status": "unmeasured",
+            },
+        ],
+        "width_before": [
+            {"depth_mm": 0.0, "axis_in_bone": False, "width_mm": None, "required_mm": None, "deficit_mm": None},
+        ],
+        "implant": {
+            "review_status": "not_started",
+            "diameter_mm": None,
+            "length_mm": None,
+            "graft_volume_mm3": None,
+        },
+        "augmentation": {
+            "review_status": "not_started",
+            "clinician_indicated": None,
+            "type": None,
+            "target_bone_version": None,
+            "planned_volume_mm3": None,
+            "planned_volume_cm3": None,
+            "discretization_uncertainty_mm3": None,
+            "voxel_count": None,
+            "voxel_volume_mm3": None,
+            "not_a_biological_prediction": True,
+        },
+        "bone_quality": {
+            "review_status": "not_started",
+            "indicators": {
+                "morphology_assessable": False,
+                "quantitative_density_validated": False,
+                "primary_stability_claimed_from_image": False,
+            },
+            "cortical": None,
+            "trabecular": None,
+            "defect": None,
+            "note": None,
+            "evaluated_by": None,
+            "evaluated_at": None,
+        },
+        "options": [],
+        "decision": None,
+        "cost": {
+            "review_status": "not_started",
+            "currency": "VND",
+            "catalog_version": None,
+            "total_vnd": None,
+            "has_uncertain_components": None,
+            "within_budget": None,
+        },
+        "clinician_approval": {
+            "status": "pending",
+            "approved_by": None,
+            "approved_at": None,
+        },
+    }
+
+
+def _assert_valid_truetype_pdf(pdf_path: Path) -> bytes:
+    assert pdf_path.is_file()
+    raw = pdf_path.read_bytes()
+    assert len(raw) > 2048
+    assert raw.startswith(b"%PDF-")
+    assert raw.rstrip(b"\r\n").endswith(b"%%EOF")
+    assert b"DejaVuSans" in raw
+    assert b"/FontDescriptor" in raw
+    assert b"/FontFile2" in raw
+    return raw
+
+
+def test_format_value_never_converts_none_to_zero():
+    assert format_value(None) == "không đo được"
+    assert format_value(None, "mm") == "không đo được"
+    assert format_value(None, "mm3") == "không đo được"
+    assert format_value(None, "VND") == "không đo được"
+    assert format_value(4.65, "mm") == "4.65 mm"
+    assert format_value(18000000, "VND") == "18.000.000 VND"
+    assert format_value(True) == "Có"
+    assert format_value(False) == "Không"
+
+
+def test_generate_pdf_approved_and_partial_cases_embed_truetype_and_vietnamese(tmp_path: Path):
+    approved = _make_approved_case()
+    partial = _make_partial_unstarted_case()
+
+    out_approved = tmp_path / "nested" / "approved_report.pdf"
+    out_partial = tmp_path / "partial_report.pdf"
+
+    valid_narrative = (
+        "Răng 46: trụ 4.0 mm x 10 mm, khoảng cách tới ống thần kinh 4,65 mm "
+        "(sau trừ sai số 3.65 mm), bề rộng sống hàm 4.1 mm, thể tích ghép dự kiến 72.4 mm3; "
+        "tổng chi phí 18.000.000 VND. Phương án 1."
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        p1 = generate_report_pdf(
+            approved,
+            out_approved,
+            require_approved=True,
+            narrative_text=valid_narrative,
+        )
+        p2 = generate_report_pdf(partial, out_partial, require_approved=False)
+
+    font_warnings = [
+        str(w.message)
+        for w in caught
+        if "glyph" in str(w.message).lower() or "font" in str(w.message).lower()
+    ]
+    assert font_warnings == []
+
+    assert p1 == out_approved
+    assert p2 == out_partial
+    _assert_valid_truetype_pdf(p1)
+    _assert_valid_truetype_pdf(p2)
+
+
+def test_build_report_sections_renders_khong_do_duoc_for_all_none_fields():
+    partial = _make_partial_unstarted_case()
+    sections = build_report_sections(partial)
+    by_id = {sec["id"]: sec for sec in sections}
+
+    assert REPORT_DISCLAIMER in by_id["header"]["notes"]
+    header_kv = {item["label"]: item["value"] for item in by_id["header"]["items"]}
+    assert header_kv["Vị trí răng (FDI)"] == UNMEASURED_TEXT
+    assert header_kv["Sai số đăng ký (TRE)"] == UNMEASURED_TEXT
+    assert header_kv["Bác sĩ phê duyệt"] == UNMEASURED_TEXT
+    assert header_kv["Thời điểm phê duyệt"] == UNMEASURED_TEXT
+
+    meas_tables = by_id["measurements"]["tables"]
+    assert len(meas_tables) == 2
+    meas_rows = meas_tables[0]["rows"]
+    for row in meas_rows:
+        # Giá trị, Sau trừ sai số, Rời rạc hóa, Va chạm đều phải là 'không đo được'
+        assert row[2] == UNMEASURED_TEXT
+        assert row[3] == UNMEASURED_TEXT
+        assert row[4] == UNMEASURED_TEXT
+        assert row[5] == UNMEASURED_TEXT
+
+    width_rows = meas_tables[1]["rows"]
+    assert width_rows[0] == ["0.0 mm", "Không", UNMEASURED_TEXT, UNMEASURED_TEXT, UNMEASURED_TEXT]
+
+    bq_kv = {item["label"]: item["value"] for item in by_id["bone_quality"]["items"]}
+    assert bq_kv["Chỉ báo cố định — Mật độ định lượng"] == "mật độ định lượng chưa xác thực"
+    assert bq_kv["Vỏ xương (cortical)"] == UNMEASURED_TEXT
+    assert bq_kv["Xương xốp / bè xương (trabecular)"] == UNMEASURED_TEXT
+    assert bq_kv["Khuyết hổng xương (defect)"] == UNMEASURED_TEXT
+    assert bq_kv["Người đánh giá"] == UNMEASURED_TEXT
+
+    imp_aug = by_id["implant_augmentation"]
+    assert AUGMENTATION_WATERMARK in imp_aug["notes"]
+    imp_kv = {item["label"]: item["value"] for item in imp_aug["items"]}
+    for key in (
+        "Đường kính implant",
+        "Chiều dài implant",
+        "Thể tích ghép (implant)",
+        "Thể tích ghép dự kiến (mm3)",
+        "Thể tích ghép dự kiến (cm3)",
+        "Sai số rời rạc hóa thể tích",
+        "Số voxel ghép dự kiến",
+    ):
+        assert imp_kv[key] == UNMEASURED_TEXT
+        assert imp_kv[key] not in {"0", "0.0", "0 mm", "0.0 mm"}
+
+    cost_kv = {item["label"]: item["value"] for item in by_id["decision_cost"]["items"]}
+    assert cost_kv["Phương án được chọn"] == UNMEASURED_TEXT
+    assert cost_kv["Tổng chi phí tất định"] == UNMEASURED_TEXT
+    assert cost_kv["Phiên bản bảng giá"] == UNMEASURED_TEXT
+    assert cost_kv["Trong ngân sách tham chiếu"] == UNMEASURED_TEXT
+
+
+def test_vietnamese_diacritics_present_and_rendered_without_warnings(tmp_path: Path):
+    case = _make_approved_case()
+    case["bone_quality"]["note"] = (
+        "Hồ sơ ca vùng răng hàm dưới: Không dùng điều trị thật; mật độ định lượng chưa xác thực."
+    )
+    sections = build_report_sections(case, narrative_text="Phương án 1: không đo được sai lệch ngoài mức cho phép.")
+    flat_text = json.dumps(sections, ensure_ascii=False)
+    for phrase in (
+        "Hồ sơ ca",
+        "Không dùng điều trị thật",
+        "mật độ định lượng chưa xác thực",
+    ):
+        assert phrase in flat_text
+
+    # Kết hợp thêm trường None để kiểm tra đủ cụm 'không đo được'
+    partial = _make_partial_unstarted_case()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pdf_path = generate_report_pdf(partial, tmp_path / "vn_diacritics.pdf")
+    assert not [w for w in caught if "glyph" in str(w.message).lower()]
+    _assert_valid_truetype_pdf(pdf_path)
+
+
+def test_narrative_fabricated_number_replaced_by_safe_fallback(tmp_path: Path):
+    case = _make_approved_case()
+    fabricated = "Khoảng cách 9.99 mm rất an toàn, mật độ xương 850 HU, tỷ lệ 99%."
+    sections = build_report_sections(case, narrative_text=fabricated)
+    narrative_sec = [s for s in sections if s["id"] == "narrative"][0]
+    assert narrative_sec["fallback_used"] is True
+    assert narrative_sec["flagged_count"] >= 3
+    assert narrative_sec["notes"] == [SAFE_NARRATIVE_FALLBACK]
+    assert "9.99" not in json.dumps(sections, ensure_ascii=False)
+    assert "850" not in json.dumps(sections, ensure_ascii=False)
+
+    # Cũng chặn nhãn D2 không khớp regex số thuần
+    d2_text = "Đánh giá xương loại D2 cần ghép thêm xương."
+    sections_d2 = build_report_sections(case, narrative_text=d2_text)
+    narrative_d2 = [s for s in sections_d2 if s["id"] == "narrative"][0]
+    assert narrative_d2["fallback_used"] is True
+    assert narrative_d2["notes"] == [SAFE_NARRATIVE_FALLBACK]
+
+    out = generate_report_pdf(case, tmp_path / "guarded.pdf", narrative_text=fabricated)
+    _assert_valid_truetype_pdf(out)
+
+
+def test_fail_closed_on_invalid_case_and_unapproved_when_required(tmp_path: Path):
+    # 1. Thiếu schema_version
+    no_ver = _make_approved_case()
+    del no_ver["schema_version"]
+    with pytest.raises(ReportPDFError):
+        build_report_sections(no_ver)
+    with pytest.raises(ReportPDFError):
+        generate_report_pdf(no_ver, tmp_path / "bad_ver.pdf")
+
+    # 2. Chứa khóa PHI
+    with_phi = _make_approved_case()
+    with_phi["patient_name"] = "REDACTED_SYNTH"
+    with pytest.raises(ReportPDFError):
+        build_report_sections(with_phi)
+
+    # 3. Số 0 ở trường chưa đo (unmeasured)
+    zero_unmeasured = _make_partial_unstarted_case()
+    zero_unmeasured["measurements"][0]["value_mm"] = 0.0
+    with pytest.raises(ReportPDFError):
+        build_report_sections(zero_unmeasured)
+
+    # 4. require_approved=True trên ca chưa duyệt
+    draft_case = copy.deepcopy(_make_approved_case())
+    draft_case["review_status"] = "draft_ai"
+    with pytest.raises(ReportPDFError, match="require_approved"):
+        generate_report_pdf(draft_case, tmp_path / "unapproved.pdf", require_approved=True)
+    assert not (tmp_path / "unapproved.pdf").exists()
+
+
+def test_from_file_and_portability_no_mac_font_paths(tmp_path: Path):
+    case = _make_approved_case()
+    json_path = tmp_path / "case_utf8.json"
+    json_path.write_text(json.dumps(case, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Mô phỏng chuẩn hóa đường dẫn kiểu Windows bằng PureWindowsPath -> Path
+    win_rel = PureWindowsPath("exports") / "r46" / "bao_cao_ca.pdf"
+    target = tmp_path.joinpath(*win_rel.parts)
+    out = generate_report_pdf_from_file(json_path, target, require_approved=True)
+    assert out == target
+    _assert_valid_truetype_pdf(out)
+
+    # Kiểm tra không có tham chiếu font Mac/Windows hệ thống và hợp lệ AST Python 3.9
+    src_path = Path(report_pdf.__file__).resolve()
+    src_text = src_path.read_text(encoding="utf-8")
+    forbidden_refs = (
+        "/System/Library/" + "Fonts",
+        "/Library/" + "Fonts",
+        "C:" + "\\Windows\\Fonts",
+        "Helvetica",
+    )
+    for forbidden in forbidden_refs:
+        assert forbidden not in src_text
+
+    ast.parse(src_text, filename=str(src_path), feature_version=(3, 9))
+
+    font_regular, font_bold = report_pdf._resolve_bundled_dejavu_fonts()
+    assert "DejaVuSans" in Path(font_regular.get_file()).name
+    assert "DejaVuSans" in Path(font_bold.get_file()).name
