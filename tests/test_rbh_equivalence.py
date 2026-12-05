@@ -514,3 +514,229 @@ def test_fail_closed_equivalence(
                 bone_lm, air_lm, vol, imp_std,
                 error_budget_mm=0.5, structure_name="maxillary_sinus", step_mm=bad_step,  # type: ignore[arg-type]
             )
+
+
+# ---------------------------------------------------------------------------
+# A2-04c Step 2 regression tests (flicker fix, 300 rays, R1, single core, 1-voxel)
+# ---------------------------------------------------------------------------
+
+
+def test_grazing_ray_0290mm_mucosa_flicker_regression(
+    sinus_no_mucosa: dict,
+    sinus_thick_mucosa: dict,
+) -> None:
+    """Exact grazing ray that previously drifted 0.290 mm now agrees <= 1e-6 (muc0 vs muc4)."""
+    grazing_cases = (
+        (
+            "exact_answer_7dec",
+            (-1.0336158, 5.1211799, 4.2877302),
+            (-0.2003694, 0.0744009, 0.9768913),
+        ),
+        (
+            "exact_full_float64",
+            (-1.0336158061393501, 5.121179866183222, 4.287730240161329),
+            (-0.20036940975056633, 0.07440085060392017, 0.9768913005373847),
+        ),
+    )
+    vol0, vol4 = sinus_no_mucosa["vol"], sinus_thick_mucosa["vol"]
+
+    for tag, site, axis in grazing_cases:
+        # Normalize axis for exact analytic formula consistency (norm diff < 1e-7).
+        norm = math.sqrt(axis[0] ** 2 + axis[1] ** 2 + axis[2] ** 2)
+        axis_u = (axis[0] / norm, axis[1] / norm, axis[2] / norm)
+        analytic_mm, _ = _analytic_crest_to_floor_ray_mm(site, axis_u)
+        imp = _make_implant_for_ray(site, axis)
+
+        for src, b_key, a_key in (("gt", "bone_gt", "air_gt"), ("seg", "bone_seg", "air_seg")):
+            ax0 = axial_height_to_structure(
+                sinus_no_mucosa[b_key],
+                sinus_no_mucosa[a_key],
+                vol0,
+                imp,
+                error_budget_mm=0.5,
+                structure_name="maxillary_sinus",
+            )
+            ax4 = axial_height_to_structure(
+                sinus_thick_mucosa[b_key],
+                sinus_thick_mucosa[a_key],
+                vol4,
+                imp,
+                error_budget_mm=0.5,
+                structure_name="maxillary_sinus",
+            )
+            r0 = residual_bone_height(
+                sinus_no_mucosa[b_key],
+                sinus_no_mucosa[a_key],
+                vol0,
+                site_lps=site,
+                axis_lps=axis,
+                error_budget_mm=0.5,
+            )
+            r4 = residual_bone_height(
+                sinus_thick_mucosa[b_key],
+                sinus_thick_mucosa[a_key],
+                vol4,
+                site_lps=site,
+                axis_lps=axis,
+                error_budget_mm=0.5,
+            )
+            assert abs(float(ax0["height_mm"]) - float(ax4["height_mm"])) <= THAM_SO_MO_EQUIV_TOL_MM, (
+                f"{tag}/{src}: axial muc0={ax0['height_mm']} vs muc4={ax4['height_mm']}"
+            )
+            assert abs(r0.rbh_mm - r4.rbh_mm) <= THAM_SO_MO_EQUIV_TOL_MM
+            assert abs(r0.rbh_mm - float(ax0["height_mm"])) <= THAM_SO_MO_EQUIV_TOL_MM
+            assert abs(r4.rbh_mm - float(ax4["height_mm"])) <= THAM_SO_MO_EQUIV_TOL_MM
+            assert r0.rbh_mm == pytest.approx(analytic_mm, abs=THAM_SO_MO_RBH_TOL_MM)
+
+
+def test_300_randomized_oblique_rays_mucosa_immunity(
+    sinus_no_mucosa: dict,
+    sinus_thick_mucosa: dict,
+) -> None:
+    """300 randomized oblique rays show <= 1e-6 muc0 vs muc4 drift (0 failures)."""
+    rng = np.random.default_rng(20261206)
+    vol0, bone0, air0 = sinus_no_mucosa["vol"], sinus_no_mucosa["bone_gt"], sinus_no_mucosa["air_gt"]
+    vol4, bone4, air4 = sinus_thick_mucosa["vol"], sinus_thick_mucosa["bone_gt"], sinus_thick_mucosa["air_gt"]
+
+    n_rays = 300
+    for idx in range(n_rays):
+        x = float(rng.uniform(-2.5, 2.5))
+        y = float(rng.uniform(-7.0, 7.0))
+        z = float(rng.uniform(3.5, PS.CREST_Z))
+        tilt_rad = math.radians(float(rng.uniform(0.5, 18.0)))
+        az_rad = float(rng.uniform(0.0, 2.0 * math.pi))
+        axis = (
+            math.sin(tilt_rad) * math.cos(az_rad),
+            math.sin(tilt_rad) * math.sin(az_rad),
+            math.cos(tilt_rad),
+        )
+        site = (x, y, z)
+        imp = _make_implant_for_ray(site, axis)
+
+        ax0 = axial_height_to_structure(
+            bone0, air0, vol0, imp, error_budget_mm=0.5, structure_name="maxillary_sinus"
+        )
+        ax4 = axial_height_to_structure(
+            bone4, air4, vol4, imp, error_budget_mm=0.5, structure_name="maxillary_sinus"
+        )
+        r0 = residual_bone_height(bone0, air0, vol0, site_lps=site, axis_lps=axis, error_budget_mm=0.5)
+        r4 = residual_bone_height(bone4, air4, vol4, site_lps=site, axis_lps=axis, error_budget_mm=0.5)
+
+        assert abs(float(ax0["height_mm"]) - float(ax4["height_mm"])) <= THAM_SO_MO_EQUIV_TOL_MM, (
+            f"ray[{idx}]: ax0={ax0['height_mm']} vs ax4={ax4['height_mm']}"
+        )
+        assert abs(r0.rbh_mm - r4.rbh_mm) <= THAM_SO_MO_EQUIV_TOL_MM, (
+            f"ray[{idx}]: r0={r0.rbh_mm} vs r4={r4.rbh_mm}"
+        )
+        assert abs(r0.rbh_mm - float(ax0["height_mm"])) <= THAM_SO_MO_EQUIV_TOL_MM
+        assert abs(r4.rbh_mm - float(ax4["height_mm"])) <= THAM_SO_MO_EQUIV_TOL_MM
+
+
+def test_r1_unrounded_floats_and_single_shared_core_delegation(
+    sinus_thick_mucosa: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify R1 (unrounded floats) and strict delegation to _trace_axial_bone_height."""
+    import ivn.geom.geometry as geom_mod
+    import ivn.sinus as sinus_mod
+
+    # ivn.sinus must NOT carry duplicate ray-sampling helpers anymore.
+    assert not hasattr(sinus_mod, "_sample_mask_trilinear")
+    assert not hasattr(sinus_mod, "_sample_mask_nearest")
+
+    vol = sinus_thick_mucosa["vol"]
+    bone_lm = sinus_thick_mucosa["bone_gt"]
+    air_lm = sinus_thick_mucosa["air_gt"]
+    site = (-1.0336158, 5.1211799, 4.2877302)
+    axis = (-0.2003694, 0.0744009, 0.9768913)
+    budget = 0.1234567
+    imp = _make_implant_for_ray(site, axis)
+
+    # Spy on _trace_axial_bone_height to verify both public functions delegate to it.
+    calls: list[tuple[bool, bool]] = []
+    orig_trace = geom_mod._trace_axial_bone_height
+
+    def _spy_trace(*args, **kwargs):
+        calls.append((kwargs["walk_back_to_crest"], kwargs["stop_at_struct_entry"]))
+        return orig_trace(*args, **kwargs)
+
+    monkeypatch.setattr(geom_mod, "_trace_axial_bone_height", _spy_trace)
+    monkeypatch.setattr(sinus_mod, "_trace_axial_bone_height", _spy_trace)
+
+    ax = axial_height_to_structure(
+        bone_lm, air_lm, vol, imp, error_budget_mm=budget, structure_name="maxillary_sinus"
+    )
+    rbh = residual_bone_height(
+        bone_lm, air_lm, vol, site_lps=site, axis_lps=axis, error_budget_mm=budget
+    )
+    assert calls == [(False, True), (True, False)]
+
+    # R1: unrounded floats on both height/rbh, after_budget, discretization, and coordinates.
+    assert abs(float(ax["height_mm"]) - round(float(ax["height_mm"]), 3)) > 1e-6
+    assert abs(rbh.rbh_mm - round(rbh.rbh_mm, 3)) > 1e-6
+    assert abs((float(ax["height_mm"]) - budget) - float(ax["height_after_budget_mm"])) <= 1e-12
+    assert abs((rbh.rbh_mm - budget) - rbh.rbh_after_budget_mm) <= 1e-12
+    assert abs(float(ax["discretization_mm"]) - 0.5 * max(vol.spacing)) <= 1e-12
+    assert abs(rbh.discretization_mm - 0.5 * max(vol.spacing)) <= 1e-12
+    assert np.allclose(ax["crest_point_lps"], rbh.crest_point_lps, atol=1e-9)
+    assert np.allclose(ax["structure_hit_lps"], rbh.sinus_floor_point_lps, atol=1e-9)
+    # Coordinates are unrounded (oblique floor hit does not snap to 3 decimals).
+    assert any(abs(c - round(c, 3)) > 1e-6 for c in ax["structure_hit_lps"])
+    assert any(abs(c - round(c, 3)) > 1e-6 for c in rbh.sinus_floor_point_lps)
+
+
+def test_thin_1voxel_floor_oblique_rays_and_convention_distinction(
+    sinus_no_mucosa: dict,
+) -> None:
+    """1-voxel air-side & bone-side floor masks handle oblique rays and fail closed when reversed."""
+    vol = sinus_no_mucosa["vol"]
+    gt = sinus_no_mucosa["gt"]
+    bone_lm = sinus_no_mucosa["bone_gt"]
+    air_lm = sinus_no_mucosa["air_gt"]
+
+    x, y, z = PS.voxel_world(vol.affine, vol.data.shape)
+    fz = PS.sinus_floor_z(x, y)
+    sz = vol.spacing[2]
+    fp = (np.abs(x) <= PS.SINUS_HALF_W_X) & (np.abs(y) <= PS.SINUS_HALF_L_Y)
+    fl_air_lm = LabelMap.from_volume(fp & (z > fz) & (z <= fz + sz), vol)
+    fl_bone_lm = LabelMap.from_volume(fp & (z <= fz) & (z > fz - sz) & gt["bone_mask"], vol)
+
+    # Includes curved-floor stair-step oblique rays up to 15 deg.
+    oblique_rays = [
+        ((0.0, 0.0, PS.CREST_Z), (0.0, 0.0, 1.0)),
+        ((1.09582419, -0.73345872, PS.CREST_Z), (-0.07237353, -0.21081520, 0.97484308)),
+        ((-1.90915171, -4.91942567, PS.CREST_Z), (-0.18262077, 0.04459986, 0.98217132)),
+        ((0.0, 0.0, PS.CREST_Z), (math.sin(math.radians(15.0)), 0.0, math.cos(math.radians(15.0)))),
+    ]
+    for site, axis in oblique_rays:
+        imp = _make_implant_for_ray(site, axis)
+        ref = residual_bone_height(bone_lm, air_lm, vol, site_lps=site, axis_lps=axis, error_budget_mm=0.5)
+        r_air = residual_bone_height(bone_lm, fl_air_lm, vol, site_lps=site, axis_lps=axis, error_budget_mm=0.5)
+        r_bone = residual_bone_height(bone_lm, fl_bone_lm, vol, site_lps=site, axis_lps=axis, error_budget_mm=0.5)
+        ax_air = axial_height_to_structure(
+            bone_lm, fl_air_lm, vol, imp, error_budget_mm=0.5, structure_name="maxillary_sinus"
+        )
+        ax_bone = axial_height_to_structure(
+            bone_lm, fl_bone_lm, vol, imp, error_budget_mm=0.5, structure_name="maxillary_sinus"
+        )
+
+        # residual_bone_height stops at t_bone_exit for all 3 masks (0 drift).
+        assert abs(r_air.rbh_mm - ref.rbh_mm) <= THAM_SO_MO_EQUIV_TOL_MM
+        assert abs(r_bone.rbh_mm - ref.rbh_mm) <= THAM_SO_MO_EQUIV_TOL_MM
+        # axial_height_to_structure matches on air-side mask, and intentionally stops
+        # at entry to the overlapping 1-voxel cortical-exit mask (shorter by <= ~1 voxel).
+        assert abs(float(ax_air["height_mm"]) - ref.rbh_mm) <= THAM_SO_MO_EQUIV_TOL_MM
+        assert 0.0 < float(ax_bone["height_mm"]) <= r_bone.rbh_mm + THAM_SO_MO_EQUIV_TOL_MM
+        assert (r_bone.rbh_mm - float(ax_bone["height_mm"])) <= max(vol.spacing) + 0.15
+
+        # Reversed oblique rays from mid-bone must fail closed on both 1-voxel floor masks.
+        mid = (site[0] + 2.5 * axis[0], site[1] + 2.5 * axis[1], site[2] + 2.5 * axis[2])
+        rev_ax = (-axis[0], -axis[1], -axis[2])
+        rev_imp = _make_implant_for_ray(mid, rev_ax)
+        for s_lm in (fl_air_lm, fl_bone_lm):
+            with pytest.raises(SinusError):
+                residual_bone_height(bone_lm, s_lm, vol, site_lps=mid, axis_lps=rev_ax, error_budget_mm=0.5)
+            with pytest.raises(GeometryError):
+                axial_height_to_structure(
+                    bone_lm, s_lm, vol, rev_imp, error_budget_mm=0.5, structure_name="maxillary_sinus"
+                )
