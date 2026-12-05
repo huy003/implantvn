@@ -11,17 +11,22 @@ Analytic meshes (all closed, watertight 2-manifold triangle meshes with outward 
 1. Virtual crown R46 spanning exact bounding box
    ``[CROWN_X_MIN, CROWN_X_MAX] x [CROWN_Y_MIN, CROWN_Y_MAX] x [Z_CERVICAL_MM, Z_OCCLUSAL_MM]``
    (``[-4.5, 4.5] x [-5.5, 5.5] x [-20.0, -12.0]`` mm; height ``8.0`` mm; center ``(0, 0, -16)``)
-   with a smooth concave occlusal dome
-   ``z_top(x, y) = Z_OCCLUSAL_MM - OCCLUSAL_DOME_CURVATURE * (x^2 + y^2)``
+   with a convex upward occlusal dome (defined by the downward-concave function
+   ``z_top(x, y) = Z_OCCLUSAL_MM - OCCLUSAL_DOME_CURVATURE * (x^2 + y^2)``)
    having a unique occlusal apex at ``(0.0, 0.0, Z_OCCLUSAL_MM)`` and flat vertical walls.
 2. Opposing maxillary antagonist R16 directly above the crown spanning
    ``[-6.0, 6.0] x [-7.0, 7.0] x [z_opposing, z_opposing + OPPOSING_HEIGHT_MM]``
-   with flat opposing occlusal plane at ``z_opposing = Z_OCCLUSAL_MM + occlusal_gap_mm``.
+   meshed as a coarse 8-vertex closed box (``nx=1, ny=1, nz=1``) so the closest
+   occlusal point ``(0, 0, z_opposing)`` lies strictly in a triangle interior
+   (vertex-to-vertex distance ``> 2.1`` mm), preventing vertex-only shortcuts.
    Exact analytic signed distance:
    ``gt_occlusal_signed_distance_mm = z_opposing - Z_OCCLUSAL_MM = occlusal_gap_mm``
    (positive = clearance/gap, 0 = kissing contact, negative = interpenetration depth).
 3. Optional mesial (R45, ``-Y``) and distal (R47, ``+Y``) adjacent teeth separated from the
-   crown's flat vertical proximal walls by exact ``proximal_gap_mm``.
+   crown's flat vertical proximal walls by exact ``proximal_gap_mm`` (also coarse
+   ``nx=1, ny=1, nz=1`` closed boxes; pairwise crown distances remain exact for
+   ``occlusal_gap_mm > -3.5``, and opposing stays disjoint from adjacent teeth
+   when ``occlusal_gap_mm >= -1.8``).
 """
 from __future__ import annotations
 
@@ -60,10 +65,10 @@ OPPOSING_Y_MAX: float = 7.0
 OPPOSING_HEIGHT_MM: float = 8.0
 
 # Adjacent teeth (R45 mesial on -Y, R47 distal on +Y) inset strictly within flat crown side walls
-ADJACENT_X_MIN: float = -3.2
-ADJACENT_X_MAX: float = 3.2
-ADJACENT_Z_MIN: float = -18.8
-ADJACENT_Z_MAX: float = -13.8
+ADJACENT_X_MIN: float = -2.8
+ADJACENT_X_MAX: float = 2.8
+ADJACENT_Z_MIN: float = -18.9
+ADJACENT_Z_MAX: float = -13.9
 MESIAL_LENGTH_Y_MM: float = 9.0
 DISTAL_LENGTH_Y_MM: float = 10.0
 
@@ -292,9 +297,9 @@ def build_crown_phantom_geometry(
         (OPPOSING_X_MIN, OPPOSING_X_MAX),
         (OPPOSING_Y_MIN, OPPOSING_Y_MAX),
         (z_opposing, z_opposing + OPPOSING_HEIGHT_MM),
-        nx=4,
-        ny=4,
-        nz=2,
+        nx=1,
+        ny=1,
+        nz=1,
     )
 
     mes_v: np.ndarray | None = None
@@ -307,18 +312,18 @@ def build_crown_phantom_geometry(
             (ADJACENT_X_MIN, ADJACENT_X_MAX),
             (mes_y_max - MESIAL_LENGTH_Y_MM, mes_y_max),
             (ADJACENT_Z_MIN, ADJACENT_Z_MAX),
-            nx=4,
-            ny=4,
-            nz=2,
+            nx=1,
+            ny=1,
+            nz=1,
         )
         dist_y_min = CROWN_Y_MAX + prox_gap
         dist_v, dist_f = _build_subdivided_box_mesh(
             (ADJACENT_X_MIN, ADJACENT_X_MAX),
             (dist_y_min, dist_y_min + DISTAL_LENGTH_Y_MM),
             (ADJACENT_Z_MIN, ADJACENT_Z_MAX),
-            nx=4,
-            ny=4,
-            nz=2,
+            nx=1,
+            ny=1,
+            nz=1,
         )
 
     return {

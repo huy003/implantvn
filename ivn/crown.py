@@ -25,10 +25,15 @@ Core geometric and clinical-safety invariants:
 5. **Mesh I/O, QC, and Fail-Closed Policy:**
    - Mesh files must be loaded strictly via ``ivn.mesh_io.load_mesh`` and
      validated via ``ivn.mesh_qc.check_mesh`` and ``ivn.mesh_qc.check_units``
-     (with caller-supplied ``min_size_mm``, ``max_size_mm``).
+     (with caller-supplied ``min_size_mm``, ``max_size_mm``) for ALL provided
+     meshes (``crown``, ``opposing``, and optional ``mesial``/``distal``).
    - Corrupt, empty, missing, non-finite (NaN/Inf), degenerate, non-manifold,
-     non-watertight (boundary edges / open holes), or wrong-unit meshes MUST
-     raise ``CrownError``.
+     non-watertight (boundary edges / open holes), inward-normal (negative
+     signed volume), or wrong-unit meshes MUST raise ``CrownError``.
+   - Both ``signed_distance_mesh_to_mesh`` and ``analyze_crown_contacts`` must
+     compute true **two-sided** triangle-surface signed distance (vertex-face,
+     face-vertex, and edge-edge; checking both ``crown -> other`` and
+     ``other -> crown``), never vertex-to-vertex or one-sided only.
    - Optional contacts not provided (e.g. ``mesial_mesh_path=None`` or
      ``distal_mesh_path=None``) MUST remain ``None``, never ``0.0``.
 """
@@ -50,15 +55,27 @@ class CrownError(Exception):
 class VirtualCrownSpec:
     """Parametric specification for a virtual prosthetic crown in ``CBCT_LPS`` (mm).
 
+    Local right-handed orthonormal crown basis ``(b_hat, m_hat, a_hat)``:
+    - ``a_hat = axis_lps / ||axis_lps||`` (unit prosthetic axis, platform -> apex).
+    - Reference buccolingual direction ``b_ref`` is ``buccolingual_dir_lps`` when
+      supplied, otherwise ``(1, 0, 0)`` if ``|a_hat[0]| < 0.9`` else ``(0, 1, 0)``.
+      ``b_hat`` is the unit orthogonal projection of ``b_ref`` onto the plane
+      perpendicular to ``a_hat`` (raise ``CrownError`` if parallel/degenerate).
+    - ``m_hat = a_hat x b_hat`` (unit mesiodistal direction, ``det([b_hat, m_hat, a_hat]) = +1``).
+
     Attributes:
-        site_fdi: Permanent FDI tooth number (``11..18, 21..28, 31..38, 41..48``).
+        site_fdi: Permanent FDI tooth number (``11..18, 21..28, 31..38, 41..48``;
+            must be ``int``, never ``bool``).
         center_lps: Geometric crown center ``(x, y, z)`` in ``CBCT_LPS`` (mm).
         axis_lps: Unit prosthetic axis ``(dx, dy, dz)`` in ``CBCT_LPS`` pointing
             from platform toward apex (per ImplantVN planner convention, e.g.
             ``(0, 0, -1)`` for mandibular site R46; occlusal direction is ``-axis_lps``).
-        buccolingual_mm: Crown buccolingual extent (mm, strictly ``> 0``).
-        mesiodistal_mm: Crown mesiodistal extent (mm, strictly ``> 0``).
-        height_mm: Crown occlusocervical height (mm, strictly ``> 0``).
+        buccolingual_mm: Crown extent along ``b_hat`` (mm, strictly ``> 0``).
+        mesiodistal_mm: Crown extent along ``m_hat`` (mm, strictly ``> 0``).
+        height_mm: Crown occlusocervical height along ``a_hat`` (mm, strictly ``> 0``).
+        buccolingual_dir_lps: Optional explicit buccolingual reference vector in
+            ``CBCT_LPS`` (mirrors ``ProstheticTarget.buccolingual_dir_lps`` in
+            ``WP09_planner_SPEC.md``); ``None`` uses canonical LPS orthogonal basis.
         frame: Coordinate frame identifier — must be ``"CBCT_LPS"``.
     """
 
@@ -68,6 +85,7 @@ class VirtualCrownSpec:
     buccolingual_mm: float
     mesiodistal_mm: float
     height_mm: float
+    buccolingual_dir_lps: tuple[float, float, float] | None = None
     frame: str = "CBCT_LPS"
 
 
@@ -127,12 +145,16 @@ def generate_virtual_crown(spec: VirtualCrownSpec) -> tuple[np.ndarray, np.ndarr
     """Generate a closed, watertight virtual crown mesh in ``CBCT_LPS`` (mm).
 
     Contract for WP A5-03b:
-    - Validate ``spec`` (fail closed with ``CrownError`` on invalid ``site_fdi``,
+    - Validate ``spec`` (fail closed with ``CrownError`` on invalid/bool ``site_fdi``,
       ``frame != "CBCT_LPS"``, non-finite/wrong-shape ``center_lps``, non-finite or
-      non-unit ``axis_lps``, or bool/non-finite/non-positive dimensions).
+      non-unit ``axis_lps``, invalid/collinear ``buccolingual_dir_lps``, or
+      bool/non-finite/non-positive dimensions).
     - Return ``(vertices, faces)`` with ``vertices`` float64 ``(N, 3)`` and
-      ``faces`` int64 ``(M, 3)``, closed watertight 2-manifold with outward normals,
-      passing ``ivn.mesh_qc.check_mesh``.
+      ``faces`` int64 ``(M, 3)``, closed watertight 2-manifold with outward normals
+      (positive signed volume), passing ``ivn.mesh_qc.check_mesh``, centered at
+      ``spec.center_lps`` with exact extents ``(spec.buccolingual_mm,
+      spec.mesiodistal_mm, spec.height_mm)`` along the local orthonormal frame
+      ``(b_hat, m_hat, a_hat)``.
     """
     raise NotImplementedError("WP A5-03b (ivn/crown.py) not implemented yet")
 
@@ -145,17 +167,20 @@ def signed_distance_mesh_to_mesh(
     *,
     contact_tolerance_mm: float,
 ) -> ContactResult:
-    """Compute signed distance between two closed watertight triangle meshes in ``CBCT_LPS`` (mm).
+    """Compute two-sided signed distance between two closed watertight meshes in ``CBCT_LPS`` (mm).
 
     Contract for WP A5-03b:
     - ``contact_tolerance_mm`` is a mandatory keyword-only parameter (no default,
       ``THAM_SO_MO``). Must be finite, non-bool, and ``>= 0.0``, else raise ``CrownError``.
     - Both meshes must be non-empty, finite, pass ``ivn.mesh_qc.check_mesh``, and be
-      closed watertight 2-manifold surfaces (no boundary edges) with outward normals;
-      otherwise raise ``CrownError`` (fail closed).
+      closed watertight 2-manifold surfaces (no boundary edges) with outward normals
+      (strictly positive enclosed signed volume); otherwise raise ``CrownError`` (fail closed).
+    - Must compute true two-sided surface signed distance (including point-in-triangle
+      interiors, edge-to-edge proximity, and symmetric ``other -> crown`` penetration).
     - Positive ``min_signed_distance_mm`` indicates clearance (``penetrating=False``,
       ``max_penetration_mm=0.0``); negative indicates interpenetration
       (``penetrating=True``, ``max_penetration_mm=-min_signed_distance_mm``).
+    - ``contact_area_mm2`` reports crown surface area within ``signed_distance <= contact_tolerance_mm``.
     """
     raise NotImplementedError("WP A5-03b (ivn/crown.py) not implemented yet")
 
@@ -176,9 +201,13 @@ def analyze_crown_contacts(
     Contract for WP A5-03b:
     - Load every provided mesh strictly via ``ivn.mesh_io.load_mesh`` (wrapping
       ``MeshIOError`` in ``CrownError``).
-    - Validate every mesh via ``ivn.mesh_qc.check_mesh`` (must have ``ok is True``)
+    - Validate every provided mesh (``"crown"``, ``"opposing"``, and when supplied
+      ``"mesial"``/``"distal"``) via ``ivn.mesh_qc.check_mesh`` (``ok is True``)
       and ``ivn.mesh_qc.check_units(..., min_extent_mm=min_size_mm, max_extent_mm=max_size_mm)``,
-      plus closed watertightness (wrapping ``MeshError`` / failures in ``CrownError``).
+      plus closed watertightness and outward normals (wrapping failures in ``CrownError``),
+      recording each QC dictionary under ``qc_reports[role]``.
+    - If ``spec`` is provided, validate it with the same rules as ``generate_virtual_crown``
+      (raising ``CrownError`` on invalid ``spec``).
     - ``contact_tolerance_mm``, ``min_size_mm``, and ``max_size_mm`` are mandatory
       keyword-only parameters (no defaults, ``THAM_SO_MO``).
     - Return ``mesial_contact=None`` when ``mesial_mesh_path is None`` and
