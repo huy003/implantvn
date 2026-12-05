@@ -1,12 +1,12 @@
-# I019R DONE — Kiểm chéo A7-03 / I019 (`wp/A7-03`)
-- Kết luận: **CHANGES-REQUESTED** | Model/Role: `inherit` / Neon XHigh | Diff `f67f7da...HEAD`: 3 file đúng phạm vi (`adapter.py`, `test_de03_adapter.py`, `I019_DONE.md`).
-- Đạt: `adapter.py` thuần stub (`NotImplementedError`), 0 ngưỡng lâm sàng mặc định, 0 `* -1`, Py3.9 AST & `check_portability.py` sạch (0 vi phạm); bảng giải tích `I019_DONE.md` khớp lõi; case 3a–3i bắt `None` + `decide()` loại.
-- `tests/contracts/test_de03_adapter.py:400-536,962-1033` — mọi pose đo mask (R46/R16, chuẩn/lật) đều thẳng đứng tại `x=y=0` trên phantom đối xứng `x,y`, `cand_tilt` không đo mask, `platform_offset_mm` chỉ test `0.0` -> adapter lật dấu LPS↔RAS `(-x,-y,z)`, bỏ qua nghiêng trục, hoặc hardcode `platform_offset_mm=0.0` vẫn pass — chặn
-- `ivn/decision/adapter.py:29-32,213-223` — cấm giả `approved=True` lẫn copy làm tròn `0.5 cm³` nhưng `ivn/cost.py` hiện chưa có helper chưa-duyệt (`price_option` chặn `approved!=True` ở `ivn/cost.py:99`); docstring cũng thiếu khóa `"today_iso"` mà `test_de03_adapter.py:90,1098` truyền — chặn
-- `tests/contracts/test_de03_adapter.py:915-958,652-664` — `test_collision_and_interior_overlap` dùng `_r46_decision_config()` thiếu 3 objective trong `metrics` và không assert lý do `"C-COL"`/`"C-CANAL"` (ứng viên an toàn cùng `metrics` cũng bị loại vì thiếu objective); `R16-PERF` chưa qua `decide()` — nên sửa
-- `ivn/decision/adapter.py:91,199-203` — `sinus_lift_mm` có trong `CANONICAL_METRIC_NAMES` nhưng 0 test trong `test_de03_adapter.py`; công thức `plan.length_mm - rbh_mm` sai khi platform đặt dưới mào xương (cần dùng `t_sinus_floor_mm` theo `WP09_planner_SPEC.md:341`) — nên sửa
-- `tests/contracts/test_de03_adapter.py:681-908,1060-1108` — thiếu test fail-closed cho `target_bone` lệch affine/ndarray trần, `bone` rỗng, thiếu item key bảng giá, `ideal_*=None`, và lỗi cấu trúc (`metric_names=()`, `min_wall_mm<=0`, `site_fdi` chưa định nghĩa miền hợp lệ ở `adapter.py:57,147`) — nên sửa
-- `ivn/decision/adapter.py:87,183-185` — thêm `residual_bone_height_effective_mm` ngoài `WP09_planner_SPEC.md` §4.2 (khớp `ivn.sinus`), còn `bone_containment_ratio`, `prosthetic_space_mm`, `min_bone_wall_effective_mm` chưa ghi chú loại trừ — ghi chú
-- Pytest hợp đồng: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A7-03 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest tests/contracts/test_de03_adapter.py -v` -> `3 passed, 7 xfailed in 1.66s`
-- Pytest toàn bộ: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A7-03 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q` -> `871 passed, 66 xfailed in 46.01s`
-TIẾP: Carbon sửa 2 lỗi chặn (khuyến nghị sửa luôn các mục nên sửa) trên `wp/A7-03`, Lead chốt việc tách helper chưa-duyệt ở `ivn/cost.py` trước khi mở A7-03b; sau đó Neon kiểm lại và Lead duyệt contract
+# I019R DONE — Kiểm chéo lại A7-03 / I019 (`wp/A7-03` @ `85c6262`)
+- Kết luận: **PASS** | Model/Role: `inherit` / Neon XHigh | Diff `f67f7da...85c6262`: đúng phạm vi (`adapter.py`, `test_de03_adapter.py`, `I019_DONE.md`, `I019R_DONE.md`).
+- Đã xử lý sạch 2 lỗi chặn + 3 nên sửa + 1 ghi chú vòng trước (0 lỗi còn lại):
+  1. Pose bất đối xứng + nghiêng 10° (`root` 1.501/1.473 mm `< 2.0`, `offset` 1.118 mm) chuẩn/lật & R16 lệch tâm `(4,0)` (`RBH` 5.600 vs GT 5.800, `offset` 4.0) — kiểm số học: lật dấu `(-x,-y,z)` ra 2.925 mm và bỏ nghiêng ra 2.550 mm đều bị chặn.
+  2. Hợp đồng `ivn.cost` rõ khóa `today_iso` + cấm `approved=True`, dùng helper chưa-duyệt (nếu Lead tách ở `ivn/cost.py`) hoặc hằng chuẩn `ivn.cost` + `Decimal(ROUND_CEILING)`.
+  3. Va chạm `COL-HIT`/`COL-INTERIOR`/`R16-PERF` & thiếu catalog `NO-CAT` đều đối chứng với phương án đạt qua `decide()` đủ objective, assert đúng mã ràng buộc (`C-COL`/`C-CANAL`/`C-SINUS-COL`/`C-CAT`).
+  4. `sinus_lift_mm` theo `sinus_floor_point_lps` (gồm dưới mào 3.100 vs `L-rbh` 2.200) + fail-closed 3j–3m (`target_bone`, `bone` rỗng, thiếu item, `ideal_*=None`) + lỗi cấu trúc/`site_fdi` 32 răng + ghi chú metric hoãn.
+- Stub & chuẩn: `ivn/decision/adapter.py` giữ thuần stub (`NotImplementedError`), 0 ngưỡng lâm sàng mặc định, 0 `* -1`, Py3.9 AST & `scripts/check_portability.py` sạch (0 vi phạm).
+- Ghi chú cho Lead: khi mở A7-03b, chốt có tách sẵn helper chưa-duyệt trong `ivn/cost.py` (`WP09_planner_SPEC.md` §7.2) hay giữ A7-03b một file dùng hằng chuẩn `ivn.cost`.
+- Pytest hợp đồng: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A7-03 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest tests/contracts/test_de03_adapter.py -v` -> `3 passed, 8 xfailed in 1.81s`
+- Pytest toàn bộ: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A7-03 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q` -> `871 passed, 67 xfailed in 45.03s`
+TIẾP: Lead kiểm và duyệt wp/A7-03 (I019 + I019R PASS) trước khi mở implement adapter
