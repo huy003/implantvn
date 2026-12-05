@@ -1,0 +1,373 @@
+"""F06 — Form đánh giá chất lượng/hình thái xương định tính (WP-06 / A9-03).
+
+Nguyên tắc an toàn lâm sàng:
+- CBCT gray value không phải Hounsfield Unit (HU) chuẩn hóa.
+- Cấm tuyệt đối xuất hoặc nhận mật độ xương định lượng (HU, Hounsfield, Misch D1–D4,
+  Lekholm–Zarb type 1–4) như kết quả từ ảnh CBCT.
+- Chỉ lưu 3 chỉ báo cố định (không thể ghi đè) cùng đánh giá định tính của bác sĩ.
+- Fail closed: từ chối mọi trường lạ, mọi bypass HU/D1–D4, người đánh giá AI/agent,
+  hoặc timestamp không phải ISO-8601 UTC hợp lệ.
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
+
+class BoneQualityError(Exception):
+    """Lỗi xác thực đánh giá chất lượng xương định tính (F06)."""
+
+
+FIXED_INDICATORS: Mapping[str, str] = MappingProxyType({
+    "morphology_assessable": "hình thái đánh giá được",
+    "quantitative_density_status": "mật độ định lượng chưa xác thực",
+    "primary_stability_status": "độ ổn định không khẳng định từ ảnh",
+})
+
+FIXED_INDICATOR_CODES: Mapping[str, str] = MappingProxyType({
+    "morphology_assessable": "assessable",
+    "quantitative_density_status": "unvalidated",
+    "primary_stability_status": "not_asserted_from_imaging",
+})
+
+CORTICAL_OPTIONS: tuple[str, ...] = (
+    "thick",
+    "moderate",
+    "thin",
+    "not_assessable",
+)
+
+TRABECULAR_OPTIONS: tuple[str, ...] = (
+    "dense_visual",
+    "moderate_visual",
+    "sparse_visual",
+    "not_assessable",
+)
+
+DEFECT_OPTIONS: tuple[str, ...] = (
+    "none_observed",
+    "buccal_concavity",
+    "crestal_narrowing",
+    "fenestration_suspected",
+    "dehiscence_suspected",
+    "other_qualitative",
+)
+
+_REQUIRED_FIELDS = frozenset({
+    "cortical",
+    "trabecular",
+    "defect",
+    "notes",
+    "assessor",
+    "assessed_at",
+})
+_ALLOWED_FIELDS = _REQUIRED_FIELDS | frozenset({"indicators"})
+
+# Ranh giới chữ cái Unicode (loại chữ số và '_'): tránh khớp nhầm tiếng Việt
+# (vd: "chủ", "hướng", "thử", "dự", "như", "đủ", "thủ", "dùng", "phẫu thuật"),
+# nhưng vẫn bắt được "HU", "650 HU", "800HU", "hu_mean", "mean_hu", "hu=400".
+_NOT_LETTER_BEFORE = r"(?<![^\W\d_])"
+_NOT_ALNUM_BEFORE = r"(?<![^\W_])"
+_NOT_LETTER_AFTER = r"(?![^\W\d_])"
+_NOT_ALNUM_AFTER = r"(?![^\W\d_0-9])"
+
+# Bảng ánh xạ homoglyph Cyrillic/Greek phổ biến về ASCII để chặn lách luật
+_CONFUSABLE_MAP = str.maketrans({
+    # Cyrillic uppercase
+    "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
+    "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
+    "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
+    "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+    # Cyrillic lowercase
+    "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+    "\u04bb": "h", "\u0456": "i", "\u0439": "i", "\u043a": "k",
+    "\u043c": "m", "\u043e": "o", "\u0440": "p", "\u0455": "s",
+    "\u0442": "t", "\u0443": "y", "\u0445": "x", "\u0458": "j",
+    # Greek uppercase
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+    "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+    "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+    "\u03a5": "Y", "\u03a7": "X",
+    # Greek lowercase
+    "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i",
+    "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u",
+    "\u03c7": "x",
+})
+
+_QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("HU", re.compile(rf"{_NOT_LETTER_BEFORE}hu{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("H.U.", re.compile(rf"{_NOT_LETTER_BEFORE}h[./]u\.?{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("HU (camelCase)", re.compile(r"(?<=[a-z])HU")),
+    ("Hu (camelCase)", re.compile(rf"(?<=[a-z])Hu{_NOT_LETTER_AFTER}(?![a-z])")),
+    ("hu (camelCase)", re.compile(rf"{_NOT_LETTER_BEFORE}hu(?=[A-Z0-9])")),
+    ("Hounsfield", re.compile(r"hounsfield", re.IGNORECASE)),
+    ("D1-D4", re.compile(rf"{_NOT_ALNUM_BEFORE}d[\s_-]?[1-4]{_NOT_ALNUM_AFTER}", re.IGNORECASE)),
+    ("D1-D4 (camelCase)", re.compile(rf"(?<=[a-z])D[\s_-]?[1-4]{_NOT_ALNUM_AFTER}")),
+    ("Misch", re.compile(rf"{_NOT_LETTER_BEFORE}misch{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("Lekholm-Zarb", re.compile(rf"{_NOT_LETTER_BEFORE}(?:lekholm|zarb){_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("Q&B", re.compile(rf"{_NOT_LETTER_BEFORE}q\s*&\s*b{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    (
+        "bone/density class/type 1-4",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}(?:bone|density|quality|misch|lekholm|zarb)[_\s-]+(?:class|type|grade)[_\s-]*(?:[1-4]|i{{1,3}}|iv){_NOT_ALNUM_AFTER}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "xương loại 1-4",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}(?:xương[_\s-]+loại|loại[_\s-]+xương)[_\s-]*(?:[1-4]|i{{1,3}}|iv){_NOT_ALNUM_AFTER}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "gray/grey value",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}(?:gr[ae]y[_\s-]+values?|(?:mean[_\s-]+)?gr[ae]y\s*[:=~]\s*[-+]?\d){_NOT_LETTER_AFTER}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "quantitative density value",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}(?:(?:bone|cbct|voxel|quantitative|mean)[_\s-]+)*density(?:\s*[:=~]\s*|\s+)[-+]?\d+(?:[.,]\d+)?",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "mật độ định lượng số",
+        re.compile(
+            rf"{_NOT_LETTER_BEFORE}mật\s+độ(?:\s+xương|\s+định\s+lượng)?\s*(?:[:=~]|là)\s*[-+]?\d+",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_FORBIDDEN_KEY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("gray/grey key", re.compile(rf"{_NOT_LETTER_BEFORE}gr[ae]y{_NOT_LETTER_AFTER}|gr[ae]y[_\s-]*value", re.IGNORECASE)),
+    ("density key", re.compile(r"density", re.IGNORECASE)),
+)
+
+_AI_ASSESSOR_TOKENS = re.compile(
+    rf"{_NOT_LETTER_BEFORE}(?:ai|agent|llm|gemini|claude|auto|bot|gpt|chatgpt|openai|anthropic|copilot|system){_NOT_LETTER_AFTER}",
+    re.IGNORECASE,
+)
+
+_ISO_UTC_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]00:00)$"
+)
+
+
+def _normalize_text(text: str) -> str:
+    """Loại ký tự ẩn (Cf), ánh xạ homoglyph, chuẩn hóa NFKC rồi bỏ dấu tổ hợp dư thừa (Mn).
+
+    Giữ nguyên chữ tiếng Việt hợp lệ đã gom thành NFC (vd 'chủ', 'hướng', 'BS. Ái'),
+    đồng thời chặn bypass kiểu 'H\\u200bU', '\\u041dU', 'H\\u0301U', 'D\\u200b1', 'a\\u200bi'.
+    """
+    no_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    mapped = no_cf.translate(_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    return "".join(ch for ch in nfkc if unicodedata.category(ch) != "Mn")
+
+
+def _check_string_for_quantitative(text: str, *, path: str) -> None:
+    norm = _normalize_text(text)
+    for label, pattern in _QUANTITATIVE_PATTERNS:
+        m = pattern.search(norm)
+        if m is not None:
+            raise BoneQualityError(
+                f"Cấm chỉ số định lượng ({label}) tại {path}: phát hiện {m.group(0)!r}"
+            )
+
+
+def _check_key_for_quantitative(key: str, *, path: str) -> None:
+    norm = _normalize_text(key)
+    lowered = norm.strip().lower()
+    if lowered != "quantitative_density_status":
+        for label, pattern in _FORBIDDEN_KEY_PATTERNS:
+            if pattern.search(norm) is not None:
+                raise BoneQualityError(f"Cấm khóa mật độ/gray value ({label}) tại {path}: {key!r}")
+    _check_string_for_quantitative(norm, path=path)
+
+
+def reject_quantitative_density(payload: object, *, _path: str = "root") -> None:
+    """Đệ quy kiểm tra và từ chối mọi khóa/giá trị mang tính HU, Hounsfield, D1–D4, Misch."""
+    if payload is None or isinstance(payload, (bool, int, float)):
+        return
+    if isinstance(payload, BoneQualityAssessment):
+        for field_name in _REQUIRED_FIELDS:
+            reject_quantitative_density(
+                getattr(payload, field_name),
+                _path=f"{_path}.{field_name}",
+            )
+        reject_quantitative_density(payload.indicators, _path=f"{_path}.indicators")
+        return
+    if isinstance(payload, str):
+        _check_string_for_quantitative(payload, path=_path)
+        return
+    if isinstance(payload, (bytes, bytearray)):
+        decoded = bytes(payload).decode("utf-8", errors="replace")
+        _check_string_for_quantitative(decoded, path=_path)
+        return
+    if isinstance(payload, Mapping):
+        for raw_key, value in payload.items():
+            key_str = raw_key if isinstance(raw_key, str) else str(raw_key)
+            key_path = f"{_path}.{key_str}"
+            _check_key_for_quantitative(key_str, path=key_path)
+            reject_quantitative_density(value, _path=key_path)
+        return
+    if isinstance(payload, Sequence):
+        for idx, item in enumerate(payload):
+            reject_quantitative_density(item, _path=f"{_path}[{idx}]")
+        return
+    if isinstance(payload, (set, frozenset)):
+        for idx, item in enumerate(sorted(payload, key=repr)):
+            reject_quantitative_density(item, _path=f"{_path}{{{idx}}}")
+
+
+def _validate_choice(value: object, allowed: tuple[str, ...], field_name: str) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise BoneQualityError(
+            f"{field_name} không hợp lệ: {value!r} (chỉ chấp nhận {allowed})"
+        )
+    return value
+
+
+def _validate_assessor(assessor: object) -> str:
+    if not isinstance(assessor, str) or not assessor.strip():
+        raise BoneQualityError("assessor phải là tên/mã bác sĩ không rỗng")
+    cleaned = _normalize_text(assessor).strip()
+    if _AI_ASSESSOR_TOKENS.search(cleaned) or cleaned.lower().startswith("agent"):
+        raise BoneQualityError(
+            f"AI/agent không được phép đứng tên người đánh giá xương: {assessor!r}"
+        )
+    _check_string_for_quantitative(cleaned, path="assessor")
+    return assessor
+
+
+def _validate_utc_timestamp(value: object) -> str:
+    if not isinstance(value, str) or not _ISO_UTC_RE.fullmatch(value):
+        raise BoneQualityError(
+            f"assessed_at phải là ISO-8601 UTC (vd 2026-12-05T03:00:00Z hoặc +00:00), nhận {value!r}"
+        )
+    iso_for_310 = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        dt = datetime.fromisoformat(iso_for_310)
+    except ValueError as exc:
+        raise BoneQualityError(f"assessed_at không phải thời điểm hợp lệ: {value!r}") from exc
+    if dt.tzinfo is None or dt.utcoffset() != timedelta(0):
+        raise BoneQualityError(f"assessed_at bắt buộc phải ở múi giờ UTC: {value!r}")
+    return value
+
+
+def _validate_indicators(indicators: object) -> dict[str, str]:
+    if not isinstance(indicators, Mapping):
+        raise BoneQualityError("indicators phải là mapping 3 trạng thái cố định")
+    if set(indicators.keys()) != set(FIXED_INDICATORS.keys()):
+        raise BoneQualityError(
+            "Không được thêm/bớt khóa trong chỉ báo 3 trạng thái cố định"
+        )
+    for key, expected_val in FIXED_INDICATORS.items():
+        if indicators.get(key) != expected_val:
+            raise BoneQualityError(
+                f"Cấm ghi đè chỉ báo cố định {key!r}: phải là {expected_val!r}, nhận {indicators.get(key)!r}"
+            )
+    return dict(FIXED_INDICATORS)
+
+
+def utc_now_iso() -> str:
+    """Trả về chuỗi ISO-8601 UTC hiện tại."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class BoneQualityAssessment:
+    """Đánh giá hình thái xương định tính (F06), gắn 3 chỉ báo cố định không thể ghi đè."""
+
+    cortical: str
+    trabecular: str
+    defect: str
+    notes: str
+    assessor: str
+    assessed_at: str
+    indicators: dict[str, str] = field(default_factory=lambda: dict(FIXED_INDICATORS))
+
+    def __post_init__(self) -> None:
+        _validate_choice(self.cortical, CORTICAL_OPTIONS, "cortical")
+        _validate_choice(self.trabecular, TRABECULAR_OPTIONS, "trabecular")
+        _validate_choice(self.defect, DEFECT_OPTIONS, "defect")
+        if not isinstance(self.notes, str):
+            raise BoneQualityError("notes phải là chuỗi văn bản")
+        _check_string_for_quantitative(self.notes, path="notes")
+        _validate_assessor(self.assessor)
+        _validate_utc_timestamp(self.assessed_at)
+        validated_indicators = _validate_indicators(self.indicators)
+        object.__setattr__(self, "indicators", validated_indicators)
+
+    def to_dict(self) -> dict[str, object]:
+        return to_dict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> "BoneQualityAssessment":
+        return from_dict(data)
+
+
+def from_dict(data: dict[str, object]) -> BoneQualityAssessment:
+    """Khởi tạo BoneQualityAssessment từ dict; từ chối khóa lạ và mọi dữ liệu HU/D1–D4."""
+    if not isinstance(data, dict):
+        raise BoneQualityError("Dữ liệu đầu vào phải là dict")
+    non_str_keys = [k for k in data.keys() if not isinstance(k, str)]
+    if non_str_keys:
+        raise BoneQualityError(f"Mọi khóa phải là chuỗi str, nhận: {non_str_keys!r}")
+    reject_quantitative_density(data)
+
+    extra = sorted(set(data.keys()) - _ALLOWED_FIELDS)
+    if extra:
+        raise BoneQualityError(f"Từ chối khóa không hợp lệ: {extra}")
+
+    missing = sorted(_REQUIRED_FIELDS - set(data.keys()))
+    if missing:
+        raise BoneQualityError(f"Thiếu trường bắt buộc: {missing}")
+
+    indicators = (
+        _validate_indicators(data["indicators"])
+        if "indicators" in data
+        else dict(FIXED_INDICATORS)
+    )
+
+    return BoneQualityAssessment(
+        cortical=data["cortical"],  # type: ignore[arg-type]
+        trabecular=data["trabecular"],  # type: ignore[arg-type]
+        defect=data["defect"],  # type: ignore[arg-type]
+        notes=data["notes"],  # type: ignore[arg-type]
+        assessor=data["assessor"],  # type: ignore[arg-type]
+        assessed_at=data["assessed_at"],  # type: ignore[arg-type]
+        indicators=indicators,
+    )
+
+
+def to_dict(assessment: BoneQualityAssessment) -> dict[str, object]:
+    """Chuyển sang dict; xác minh lại 3 chỉ báo cố định và không có HU/D1–D4 trước khi trả."""
+    if not isinstance(assessment, BoneQualityAssessment):
+        raise BoneQualityError("Đối tượng phải là BoneQualityAssessment")
+    indicators = _validate_indicators(assessment.indicators)
+    payload: dict[str, object] = {
+        "cortical": assessment.cortical,
+        "trabecular": assessment.trabecular,
+        "defect": assessment.defect,
+        "notes": assessment.notes,
+        "assessor": assessment.assessor,
+        "assessed_at": assessment.assessed_at,
+        "indicators": indicators,
+    }
+    reject_quantitative_density(payload)
+    return payload
+
+
+def to_json(assessment: BoneQualityAssessment) -> str:
+    """Xuất JSON UTF-8 với ensure_ascii=False sau khi qua toàn bộ kiểm tra F06."""
+    return json.dumps(to_dict(assessment), ensure_ascii=False, indent=2)
