@@ -1,0 +1,922 @@
+"""Clinician-drawn graft region: closed 3D mesh to ROI-cropped voxel occupancy.
+
+Converts a closed, watertight, consistently outward-oriented 2-manifold triangle mesh
+in ``CBCT_LPS`` (mm) into a memory-safe :class:`ivn.geom.geometry.CroppedOccupancy` on
+a :class:`ivn.geom.dicom_io.Volume` grid, and delegates planned augmentation volume
+computation strictly to :func:`ivn.geom.geometry.planned_augmentation`.
+
+Design principles:
+- Pure Python + NumPy + SciPy (Python 3.9+ and NumPy 1.26+ compatible; Windows & macOS).
+- Zero hardcoded clinical or unit-range defaults: ``min_size_mm`` and ``max_size_mm``
+  are mandatory keyword-only parameters.
+- Fail closed on every invalid input (open, non-manifold, degenerate, inverted,
+  inconsistent winding, wrong units, out-of-FOV, bare ndarray without affine,
+  mismatched affine, or bad parameters) via :class:`GraftRegionError`.
+- Exact vectorized ``+z`` ray-casting with canonical coordinate-ordered Simulation of
+  Simplicity (SoS) tie-breaking and chunked 2D grid spatial indexing keeps peak memory
+  well below 100 MiB even on 600^3 CBCT volumes.
+"""
+from __future__ import annotations
+
+import math
+import os
+from pathlib import PurePath
+from typing import Any
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse.csgraph import connected_components
+
+from ivn.geom.dicom_io import Volume
+from ivn.geom.geometry import (
+    CroppedMask,
+    CroppedOccupancy,
+    planned_augmentation,
+    rasterize_occupancy,
+)
+from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
+from ivn.mesh_io import MeshIOError, load_mesh
+from ivn.mesh_qc import MeshError, check_mesh, check_units
+
+_MAX_PAIRS_PER_CHUNK: int = 250_000
+_MAX_GRID_ENTRIES: int = 1_000_000
+_MAX_GRID_DIM: int = 64
+_SURFACE_TOL_MM: float = 1e-9
+
+
+def _build_xy_grid(
+    t_xmin: np.ndarray,
+    t_xmax: np.ndarray,
+    t_ymin: np.ndarray,
+    t_ymax: np.ndarray,
+    mx0: float,
+    mx1: float,
+    my0: float,
+    my1: float,
+    pad: float = 0.0,
+) -> tuple[int, int, float, float, np.ndarray, np.ndarray, np.ndarray]:
+    """Build a bounded-memory 2D XY uniform grid CSR index for triangle AABBs."""
+    n_tri = len(t_xmin)
+    rx = mx1 - mx0
+    ry = my1 - my0
+    ratio = max(1e-3, min(1e3, rx / ry))
+    nx = max(1, min(_MAX_GRID_DIM, int(round(math.sqrt(n_tri * ratio)))))
+    ny = max(1, min(_MAX_GRID_DIM, int(round(math.sqrt(n_tri / ratio)))))
+    eps_x = 1e-9 * rx + pad
+    eps_y = 1e-9 * ry + pad
+
+    while True:
+        inv_dx = nx / rx
+        inv_dy = ny / ry
+        cx0 = np.clip(np.floor((t_xmin - eps_x - mx0) * inv_dx).astype(np.int64), 0, nx - 1)
+        cx1 = np.clip(np.floor((t_xmax + eps_x - mx0) * inv_dx).astype(np.int64), 0, nx - 1)
+        cy0 = np.clip(np.floor((t_ymin - eps_y - my0) * inv_dy).astype(np.int64), 0, ny - 1)
+        cy1 = np.clip(np.floor((t_ymax + eps_y - my0) * inv_dy).astype(np.int64), 0, ny - 1)
+        span_x = cx1 - cx0 + 1
+        span_y = cy1 - cy0 + 1
+        n_per_tri = span_x * span_y
+        total_entries = int(n_per_tri.sum())
+        if total_entries <= _MAX_GRID_ENTRIES or (nx == 1 and ny == 1):
+            break
+        nx = max(1, nx // 2)
+        ny = max(1, ny // 2)
+
+    t_rep = np.repeat(np.arange(n_tri, dtype=np.int64), n_per_tri)
+    cum = np.cumsum(n_per_tri)
+    local = np.arange(total_entries, dtype=np.int64) - np.repeat(cum - n_per_tri, n_per_tri)
+    sx_rep = np.repeat(span_x, n_per_tri)
+    dy_off = local // sx_rep
+    dx_off = local - dy_off * sx_rep
+    c_ids = (np.repeat(cy0, n_per_tri) + dy_off) * nx + (np.repeat(cx0, n_per_tri) + dx_off)
+
+    order = np.argsort(c_ids)
+    cell_tris = np.ascontiguousarray(t_rep[order], dtype=np.int64)
+    cell_counts = np.bincount(c_ids, minlength=nx * ny).astype(np.int64)
+    cell_offsets = np.empty(nx * ny + 1, dtype=np.int64)
+    cell_offsets[0] = 0
+    np.cumsum(cell_counts, out=cell_offsets[1:])
+    return nx, ny, inv_dx, inv_dy, cell_offsets, cell_counts, cell_tris
+
+
+def _segment_dist_sq(
+    pts: np.ndarray,
+    a_pts: np.ndarray,
+    e_vec: np.ndarray,
+    e_len2: np.ndarray,
+) -> np.ndarray:
+    """Vectorized squared Euclidean distance from points ``pts`` to segments ``[a, a + e]``."""
+    pa = pts - a_pts
+    t = np.clip(np.einsum("ij,ij->i", pa, e_vec) / e_len2, 0.0, 1.0)
+    diff = pa - t[:, None] * e_vec
+    return np.einsum("ij,ij->i", diff, diff)
+
+
+class GraftRegionError(Exception):
+    """Raised when a clinician-drawn graft mesh or voxel input fails fail-closed validation."""
+
+
+def _validate_supersample(supersample: Any) -> int:
+    if isinstance(supersample, (bool, np.bool_)) or not isinstance(
+        supersample, (int, np.integer)
+    ):
+        raise GraftRegionError(
+            f"supersample must be a positive integer >= 1, got {supersample!r}"
+        )
+    ss = int(supersample)
+    if ss < 1:
+        raise GraftRegionError(f"supersample must be >= 1, got {ss}")
+    return ss
+
+
+def _validate_size_bounds(min_size_mm: Any, max_size_mm: Any) -> tuple[float, float]:
+    vals: list[float] = []
+    for name, raw in (("min_size_mm", min_size_mm), ("max_size_mm", max_size_mm)):
+        if isinstance(raw, (bool, np.bool_)) or not isinstance(
+            raw, (int, float, np.integer, np.floating)
+        ):
+            raise GraftRegionError(f"{name} must be a finite float > 0, got {raw!r}")
+        val = float(raw)
+        if not math.isfinite(val):
+            raise GraftRegionError(f"{name} must be finite, got {raw!r}")
+        vals.append(val)
+    lo, hi = vals[0], vals[1]
+    if not (0.0 < lo < hi):
+        raise GraftRegionError(
+            f"Invalid graft size bounds: require 0 < min_size_mm < max_size_mm, got [{lo}, {hi}]"
+        )
+    return lo, hi
+
+
+def _validate_volume(vol: Any) -> Volume:
+    if not isinstance(vol, Volume):
+        raise GraftRegionError(f"vol must be a Volume instance, got {type(vol).__name__}")
+    if not isinstance(vol.data, np.ndarray) or vol.data.ndim != 3:
+        raise GraftRegionError("vol.data must be a 3D numpy.ndarray [k, j, i]")
+    if any(int(dim) <= 0 for dim in vol.data.shape):
+        raise GraftRegionError(f"vol.data dimensions must all be > 0, got {vol.data.shape}")
+    try:
+        validate_voxel_affine(vol.affine, name="volume.affine")
+    except GeometryError as exc:
+        raise GraftRegionError(f"Invalid Volume affine: {exc}") from exc
+    if not isinstance(vol.spacing, (tuple, list)) or len(vol.spacing) != 3:
+        raise GraftRegionError(f"vol.spacing must be a 3-tuple of positive mm, got {vol.spacing!r}")
+    for s in vol.spacing:
+        if isinstance(s, (bool, np.bool_)) or not isinstance(
+            s, (int, float, np.integer, np.floating)
+        ):
+            raise GraftRegionError(f"vol.spacing contains invalid entry {s!r}")
+        sf = float(s)
+        if not math.isfinite(sf) or sf <= 1e-6:
+            raise GraftRegionError(f"vol.spacing must be finite and > 1e-6 mm, got {vol.spacing!r}")
+    return vol
+
+
+def _validate_label_map(mask: Any, vol: Volume, name: str) -> LabelMap:
+    if not isinstance(mask, LabelMap):
+        raise GraftRegionError(
+            f"{name} must be a LabelMap carrying a validated voxel->LPS affine "
+            f"(bare ndarray rejected), got {type(mask).__name__}"
+        )
+    if mask.shape != vol.data.shape:
+        raise GraftRegionError(
+            f"{name} shape {mask.shape} does not match volume shape {vol.data.shape}"
+        )
+    try:
+        assert_affine_matches(mask.affine, vol.affine, name)
+    except GeometryError as exc:
+        raise GraftRegionError(f"{name} affine mismatch: {exc}") from exc
+    return mask
+
+
+def _validate_closed_mesh(
+    vertices: Any,
+    faces: Any,
+    *,
+    min_size_mm: float,
+    max_size_mm: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate a closed, watertight, outward-oriented 2-manifold triangle mesh."""
+    min_mm, max_mm = _validate_size_bounds(min_size_mm, max_size_mm)
+
+    if vertices is None or faces is None:
+        raise GraftRegionError("vertices and faces must not be None")
+
+    raw_v = np.asarray(vertices)
+    if raw_v.dtype == np.dtype(bool) or np.iscomplexobj(raw_v):
+        raise GraftRegionError(f"vertices must be real numeric coordinates, got dtype={raw_v.dtype}")
+    try:
+        v = np.ascontiguousarray(raw_v, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise GraftRegionError(f"Could not convert vertices to float64 array: {exc}") from exc
+
+    if v.ndim != 2 or v.shape[1] != 3 or len(v) < 4:
+        raise GraftRegionError(
+            f"Closed graft mesh requires vertices with shape (N >= 4, 3), got {v.shape}"
+        )
+    if not np.all(np.isfinite(v)):
+        raise GraftRegionError("Mesh vertices contain NaN or infinite coordinates")
+
+    raw_f = np.asarray(faces)
+    if raw_f.ndim != 2 or raw_f.shape[1] != 3 or len(raw_f) < 4:
+        raise GraftRegionError(
+            f"Closed graft mesh requires faces with shape (M >= 4, 3), got {raw_f.shape}"
+        )
+    if raw_f.dtype == np.dtype(bool) or not np.issubdtype(raw_f.dtype, np.integer):
+        raise GraftRegionError(f"faces must have integer dtype, got {raw_f.dtype}")
+    f = np.ascontiguousarray(raw_f, dtype=np.int64)
+    n_verts = len(v)
+    if int(f.min()) < 0 or int(f.max()) >= n_verts:
+        raise GraftRegionError(
+            f"Face vertex index out of bounds [0, {n_verts - 1}]: "
+            f"min={int(f.min())}, max={int(f.max())}"
+        )
+
+    try:
+        qc = check_mesh(v, f)
+    except MeshError as exc:
+        raise GraftRegionError(f"Mesh QC failed: {exc}") from exc
+
+    if not qc.get("ok", False):
+        raise GraftRegionError(
+            f"Mesh failed QC: degenerate_faces={qc.get('degenerate_faces')}, "
+            f"non_manifold_edges={qc.get('non_manifold_edges')}"
+        )
+    if int(qc["degenerate_faces"]) > 0 or int(qc["non_manifold_edges"]) > 0:
+        raise GraftRegionError(
+            f"Mesh has invalid geometry: degenerate_faces={qc['degenerate_faces']}, "
+            f"non_manifold_edges={qc['non_manifold_edges']}"
+        )
+
+    try:
+        check_units(v, min_extent_mm=min_mm, max_extent_mm=max_mm)
+    except MeshError as exc:
+        raise GraftRegionError(f"Mesh unit/size check failed: {exc}") from exc
+
+    # Verify closed 2-manifold topology and consistent opposite half-edge winding:
+    # every undirected edge must appear in exactly 2 faces with opposite directions (a->b, b->a).
+    n_faces = len(f)
+    directed = np.concatenate((f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]), axis=0)
+    undirected = np.sort(directed, axis=1)
+
+    if len(directed) % 2 != 0:
+        raise GraftRegionError("Open or non-manifold mesh: odd number of half-edges")
+
+    if n_verts < (1 << 32):
+        u_keys = (undirected[:, 0].astype(np.uint64) << np.uint64(32)) | undirected[:, 1].astype(
+            np.uint64
+        )
+        order = np.argsort(u_keys)
+        sorted_u = u_keys[order]
+        has_unpaired = bool(np.any(sorted_u[0::2] != sorted_u[1::2]))
+        has_over_shared = len(sorted_u) > 2 and bool(np.any(sorted_u[1:-1:2] == sorted_u[2::2]))
+    else:
+        order = np.lexsort((undirected[:, 1], undirected[:, 0]))
+        sorted_u2 = undirected[order]
+        has_unpaired = bool(np.any(sorted_u2[0::2] != sorted_u2[1::2]))
+        has_over_shared = len(sorted_u2) > 2 and bool(
+            np.any(np.all(sorted_u2[1:-1:2] == sorted_u2[2::2], axis=1))
+        )
+
+    if has_unpaired or has_over_shared:
+        raise GraftRegionError(
+            "Mesh is not a closed watertight 2-manifold (boundary or non-manifold edges detected)"
+        )
+
+    idx0 = order[0::2]
+    idx1 = order[1::2]
+    if np.any(directed[idx0, 0] == directed[idx1, 0]):
+        raise GraftRegionError(
+            "Mesh has inconsistent face winding (adjacent faces share a same-direction half-edge)"
+        )
+
+    # Verify strictly positive outward signed volume (globally and per closed shell).
+    v_shift = v - v.mean(axis=0, keepdims=True)
+    face_vol6 = np.einsum(
+        "ij,ij->i",
+        v_shift[f[:, 0]],
+        np.cross(v_shift[f[:, 1]], v_shift[f[:, 2]]),
+    )
+    extents = v.max(axis=0) - v.min(axis=0)
+    max_extent = float(extents.max())
+    vol_tol = 1e-12 * (max_extent ** 3)
+    signed_vol = float(face_vol6.sum()) / 6.0
+    if not math.isfinite(signed_vol) or signed_vol <= vol_tol:
+        raise GraftRegionError(
+            f"Mesh signed volume must be strictly positive (outward normals), got {signed_vol:.6g} mm^3"
+        )
+
+    f_a = idx0 % n_faces
+    f_b = idx1 % n_faces
+    adj = sparse.csr_matrix(
+        (np.ones(len(f_a), dtype=np.int8), (f_a, f_b)),
+        shape=(n_faces, n_faces),
+    )
+    n_comp, comp_labels = connected_components(adj, directed=False)
+    if n_comp > 1:
+        comp_vols = np.bincount(comp_labels, weights=face_vol6, minlength=n_comp) / 6.0
+        if np.any(comp_vols <= vol_tol):
+            raise GraftRegionError(
+                "Disconnected mesh component has non-positive signed volume (inward or collapsed shell)"
+            )
+
+    return v, f
+
+
+class _ClosedMeshPointTester:
+    """Exact vectorized point-in-closed-mesh indicator with symmetric boundary weight.
+
+    Evaluates ``int(Omega)`` via canonical coordinate-ordered 2D Simulation of Simplicity
+    (SoS) ``+z`` ray-casting so shared edges, shared vertices, and silhouette edges satisfy
+    exact Jordan-Brouwer parity without leaks or double-counting, then assigns symmetric
+    surface weight ``0.5`` to points within ``tol`` (1e-9 mm) of ``dOmega`` (the unbiased
+    solid-angle limit on smooth faces) so occupancy is strictly invariant under rigid
+    rotations and axis flips (e.g. ``row_dir=(-1,0,0)``). Triangles are indexed in
+    bounded-memory 2D XY grid CSR tables and queried in chunks.
+    """
+
+    def __init__(self, vertices: np.ndarray, faces: np.ndarray) -> None:
+        v0_all = np.ascontiguousarray(vertices[faces[:, 0]], dtype=np.float64)
+        v1_all = np.ascontiguousarray(vertices[faces[:, 1]], dtype=np.float64)
+        v2_all = np.ascontiguousarray(vertices[faces[:, 2]], dtype=np.float64)
+
+        nz_all = (v1_all[:, 0] - v0_all[:, 0]) * (v2_all[:, 1] - v0_all[:, 1]) - (
+            v1_all[:, 1] - v0_all[:, 1]
+        ) * (v2_all[:, 0] - v0_all[:, 0])
+        non_vert = nz_all != 0.0
+        if int(np.count_nonzero(non_vert)) < 2:
+            raise GraftRegionError("Closed mesh has insufficient non-vertical triangles for ray-casting")
+
+        v0 = np.ascontiguousarray(v0_all[non_vert], dtype=np.float64)
+        v1 = np.ascontiguousarray(v1_all[non_vert], dtype=np.float64)
+        v2 = np.ascontiguousarray(v2_all[non_vert], dtype=np.float64)
+        nz_pos = nz_all[non_vert] > 0.0
+
+        self._t_xmin = np.minimum(np.minimum(v0[:, 0], v1[:, 0]), v2[:, 0])
+        self._t_xmax = np.maximum(np.maximum(v0[:, 0], v1[:, 0]), v2[:, 0])
+        self._t_ymin = np.minimum(np.minimum(v0[:, 1], v1[:, 1]), v2[:, 1])
+        self._t_ymax = np.maximum(np.maximum(v0[:, 1], v1[:, 1]), v2[:, 1])
+        self._t_zmax = np.maximum(np.maximum(v0[:, 2], v1[:, 2]), v2[:, 2])
+
+        s_xmin = np.minimum(np.minimum(v0_all[:, 0], v1_all[:, 0]), v2_all[:, 0])
+        s_xmax = np.maximum(np.maximum(v0_all[:, 0], v1_all[:, 0]), v2_all[:, 0])
+        s_ymin = np.minimum(np.minimum(v0_all[:, 1], v1_all[:, 1]), v2_all[:, 1])
+        s_ymax = np.maximum(np.maximum(v0_all[:, 1], v1_all[:, 1]), v2_all[:, 1])
+        s_zmin = np.minimum(np.minimum(v0_all[:, 2], v1_all[:, 2]), v2_all[:, 2])
+        s_zmax = np.maximum(np.maximum(v0_all[:, 2], v1_all[:, 2]), v2_all[:, 2])
+
+        self._mx0 = float(s_xmin.min())
+        self._mx1 = float(s_xmax.max())
+        self._my0 = float(s_ymin.min())
+        self._my1 = float(s_ymax.max())
+        self._mz0 = float(s_zmin.min())
+        self._mz1 = float(s_zmax.max())
+
+        rx = self._mx1 - self._mx0
+        ry = self._my1 - self._my0
+        rz = self._mz1 - self._mz0
+        if rx <= 0.0 or ry <= 0.0 or rz <= 0.0:
+            raise GraftRegionError("Degenerate zero-extent mesh bounding box")
+
+        max_extent = max(rx, ry, rz)
+        self._surf_tol = min(_SURFACE_TOL_MM, 1e-6 * max_extent)
+        self._surf_tol_sq = self._surf_tol * self._surf_tol
+
+        # Precompute canonical coordinate-ordered edge descriptors for edges (v0->v1, v1->v2, v2->v0).
+        edges_meta: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for u, w in ((v0, v1), (v1, v2), (v2, v0)):
+            is_fwd = (u[:, 0] < w[:, 0]) | ((u[:, 0] == w[:, 0]) & (u[:, 1] < w[:, 1]))
+            x_lo = np.where(is_fwd, u[:, 0], w[:, 0])
+            y_lo = np.where(is_fwd, u[:, 1], w[:, 1])
+            x_hi = np.where(is_fwd, w[:, 0], u[:, 0])
+            y_hi = np.where(is_fwd, w[:, 1], u[:, 1])
+            dx = x_hi - x_lo
+            dy = y_hi - y_lo
+            want_pos = is_fwd == nz_pos
+            edges_meta.append((x_lo, y_lo, dx, dy, want_pos))
+        self._edges = tuple(edges_meta)
+
+        self._z0 = np.ascontiguousarray(v0[:, 2], dtype=np.float64)
+        self._dz10 = np.ascontiguousarray(v1[:, 2] - v0[:, 2], dtype=np.float64)
+        self._dz20 = np.ascontiguousarray(v2[:, 2] - v0[:, 2], dtype=np.float64)
+
+        (
+            self._nx,
+            self._ny,
+            self._inv_dx,
+            self._inv_dy,
+            self._cell_offsets,
+            self._cell_counts,
+            self._cell_tris,
+        ) = _build_xy_grid(
+            self._t_xmin,
+            self._t_xmax,
+            self._t_ymin,
+            self._t_ymax,
+            self._mx0,
+            self._mx1,
+            self._my0,
+            self._my1,
+        )
+
+        # Precompute all-triangle descriptors & 2D XY grid for exact surface distance check.
+        tol = self._surf_tol
+
+        self._s_xmin_pad = s_xmin - tol
+        self._s_xmax_pad = s_xmax + tol
+        self._s_ymin_pad = s_ymin - tol
+        self._s_ymax_pad = s_ymax + tol
+        self._s_zmin_pad = s_zmin - tol
+        self._s_zmax_pad = s_zmax + tol
+
+        self._sv0 = v0_all
+        self._sv1 = v1_all
+        e1 = np.ascontiguousarray(v1_all - v0_all, dtype=np.float64)
+        e2 = np.ascontiguousarray(v2_all - v0_all, dtype=np.float64)
+        e12 = np.ascontiguousarray(v2_all - v1_all, dtype=np.float64)
+        normals = np.cross(e1, e2)
+        n_norm = np.linalg.norm(normals, axis=1)
+        n_hat = normals / n_norm[:, None]
+
+        self._se1 = e1
+        self._se2 = e2
+        self._se12 = e12
+        self._snx = np.ascontiguousarray(n_hat[:, 0], dtype=np.float64)
+        self._sny = np.ascontiguousarray(n_hat[:, 1], dtype=np.float64)
+        self._snz = np.ascontiguousarray(n_hat[:, 2], dtype=np.float64)
+        self._sa = np.einsum("ij,ij->i", e1, e1)
+        self._sb = np.einsum("ij,ij->i", e1, e2)
+        self._sc = np.einsum("ij,ij->i", e2, e2)
+        self._s_len2_12 = np.einsum("ij,ij->i", e12, e12)
+        det = self._sa * self._sc - self._sb * self._sb
+        self._s_inv_det = 1.0 / det
+
+        (
+            self._s_nx,
+            self._s_ny,
+            self._s_inv_dx,
+            self._s_inv_dy,
+            self._s_offsets,
+            self._s_counts,
+            self._s_tris,
+        ) = _build_xy_grid(
+            s_xmin,
+            s_xmax,
+            s_ymin,
+            s_ymax,
+            self._mx0 - tol,
+            self._mx1 + tol,
+            self._my0 - tol,
+            self._my1 + tol,
+            pad=tol,
+        )
+
+    def _mark_on_surface(
+        self,
+        xf: np.ndarray,
+        yf: np.ndarray,
+        zf: np.ndarray,
+        out: np.ndarray,
+    ) -> None:
+        """Assign symmetric weight 0.5 to points lying within ``self._surf_tol`` of any mesh face."""
+        tol = self._surf_tol
+        cand_mask = (
+            (xf >= self._mx0 - tol)
+            & (xf <= self._mx1 + tol)
+            & (yf >= self._my0 - tol)
+            & (yf <= self._my1 + tol)
+            & (zf >= self._mz0 - tol)
+            & (zf <= self._mz1 + tol)
+        )
+        cand_idx = np.flatnonzero(cand_mask)
+        if cand_idx.size == 0:
+            return
+
+        ax = xf[cand_idx]
+        ay = yf[cand_idx]
+        az = zf[cand_idx]
+
+        px_c = np.clip(
+            np.floor((ax - (self._mx0 - tol)) * self._s_inv_dx).astype(np.int64),
+            0,
+            self._s_nx - 1,
+        )
+        py_c = np.clip(
+            np.floor((ay - (self._my0 - tol)) * self._s_inv_dy).astype(np.int64),
+            0,
+            self._s_ny - 1,
+        )
+        cid = py_c * self._s_nx + px_c
+        p_counts = self._s_counts[cid]
+
+        nonzero = p_counts > 0
+        if not bool(np.all(nonzero)):
+            cand_idx = cand_idx[nonzero]
+            if cand_idx.size == 0:
+                return
+            ax = ax[nonzero]
+            ay = ay[nonzero]
+            az = az[nonzero]
+            cid = cid[nonzero]
+            p_counts = p_counts[nonzero]
+
+        n_cand = len(cand_idx)
+        cum_pairs = np.cumsum(p_counts, dtype=np.int64)
+        sv0_x = self._sv0[:, 0]
+        sv0_y = self._sv0[:, 1]
+        sv0_z = self._sv0[:, 2]
+
+        c0 = 0
+        while c0 < n_cand:
+            base_pairs = int(cum_pairs[c0 - 1]) if c0 > 0 else 0
+            c1 = int(np.searchsorted(cum_pairs, base_pairs + _MAX_PAIRS_PER_CHUNK, side="right"))
+            if c1 <= c0:
+                c1 = c0 + 1
+
+            chunk_n = c1 - c0
+            counts_c = p_counts[c0:c1]
+            total_pairs = int(cum_pairs[c1 - 1]) - base_pairs
+            starts_c = self._s_offsets[cid[c0:c1]]
+            cum_c = cum_pairs[c0:c1] - base_pairs
+
+            p_local = np.repeat(np.arange(chunk_n, dtype=np.int64), counts_c)
+            within = np.arange(total_pairs, dtype=np.int64) - np.repeat(cum_c - counts_c, counts_c)
+            t_idx = self._s_tris[np.repeat(starts_c, counts_c) + within]
+
+            ax_c = ax[c0:c1]
+            ay_c = ay[c0:c1]
+            az_c = az[c0:c1]
+            px = ax_c[p_local]
+            py = ay_c[p_local]
+            pz = az_c[p_local]
+
+            keep = (
+                (px >= self._s_xmin_pad[t_idx])
+                & (px <= self._s_xmax_pad[t_idx])
+                & (py >= self._s_ymin_pad[t_idx])
+                & (py <= self._s_ymax_pad[t_idx])
+                & (pz >= self._s_zmin_pad[t_idx])
+                & (pz <= self._s_zmax_pad[t_idx])
+            )
+            if not bool(keep.any()):
+                c0 = c1
+                continue
+
+            p_local = p_local[keep]
+            t_idx = t_idx[keep]
+            px = px[keep]
+            py = py[keep]
+            pz = pz[keep]
+
+            dpx = px - sv0_x[t_idx]
+            dpy = py - sv0_y[t_idx]
+            dpz = pz - sv0_z[t_idx]
+            plane_d = np.abs(dpx * self._snx[t_idx] + dpy * self._sny[t_idx] + dpz * self._snz[t_idx])
+            near_plane = plane_d <= tol
+            if not bool(near_plane.any()):
+                c0 = c1
+                continue
+
+            p_local = p_local[near_plane]
+            t_idx = t_idx[near_plane]
+            dpx = dpx[near_plane]
+            dpy = dpy[near_plane]
+            dpz = dpz[near_plane]
+            px = px[near_plane]
+            py = py[near_plane]
+            pz = pz[near_plane]
+
+            e1_t = self._se1[t_idx]
+            e2_t = self._se2[t_idx]
+            r1 = dpx * e1_t[:, 0] + dpy * e1_t[:, 1] + dpz * e1_t[:, 2]
+            r2 = dpx * e2_t[:, 0] + dpy * e2_t[:, 1] + dpz * e2_t[:, 2]
+            inv_det = self._s_inv_det[t_idx]
+            u = (self._sc[t_idx] * r1 - self._sb[t_idx] * r2) * inv_det
+            v = (self._sa[t_idx] * r2 - self._sb[t_idx] * r1) * inv_det
+            in_proj = (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0)
+            if bool(in_proj.any()):
+                out[cand_idx[c0 + p_local[in_proj]]] = np.float32(0.5)
+
+            rem = ~in_proj
+            if bool(rem.any()):
+                p_rem = p_local[rem]
+                t_rem = t_idx[rem]
+                pts_rem = np.column_stack((px[rem], py[rem], pz[rem]))
+                d2_01 = _segment_dist_sq(pts_rem, self._sv0[t_rem], self._se1[t_rem], self._sa[t_rem])
+                d2_02 = _segment_dist_sq(pts_rem, self._sv0[t_rem], self._se2[t_rem], self._sc[t_rem])
+                d2_12 = _segment_dist_sq(
+                    pts_rem, self._sv1[t_rem], self._se12[t_rem], self._s_len2_12[t_rem]
+                )
+                near_edge = np.minimum(np.minimum(d2_01, d2_02), d2_12) <= self._surf_tol_sq
+                if bool(near_edge.any()):
+                    out[cand_idx[c0 + p_rem[near_edge]]] = np.float32(0.5)
+
+            c0 = c1
+
+    def __call__(self, x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+        xa, ya, za = np.broadcast_arrays(
+            np.asarray(x, dtype=np.float64),
+            np.asarray(y, dtype=np.float64),
+            np.asarray(z, dtype=np.float64),
+        )
+        orig_shape = xa.shape
+        xf = xa.ravel()
+        yf = ya.ravel()
+        zf = za.ravel()
+
+        out = np.zeros(xf.size, dtype=np.float32)
+        if xf.size == 0:
+            return out.reshape(orig_shape)
+
+        in_box = (
+            (xf >= self._mx0)
+            & (xf <= self._mx1)
+            & (yf >= self._my0)
+            & (yf <= self._my1)
+            & (zf >= self._mz0)
+            & (zf < self._mz1)
+        )
+        active_idx = np.flatnonzero(in_box)
+        if active_idx.size > 0:
+            ax = xf[active_idx]
+            ay = yf[active_idx]
+            az = zf[active_idx]
+
+            px_c = np.clip(np.floor((ax - self._mx0) * self._inv_dx).astype(np.int64), 0, self._nx - 1)
+            py_c = np.clip(np.floor((ay - self._my0) * self._inv_dy).astype(np.int64), 0, self._ny - 1)
+            cid = py_c * self._nx + px_c
+            p_counts = self._cell_counts[cid]
+
+            nonzero = p_counts > 0
+            if not bool(np.all(nonzero)):
+                active_idx = active_idx[nonzero]
+                ax = ax[nonzero]
+                ay = ay[nonzero]
+                az = az[nonzero]
+                cid = cid[nonzero]
+                p_counts = p_counts[nonzero]
+
+            n_active = len(active_idx)
+            if n_active > 0:
+                cum_pairs = np.cumsum(p_counts, dtype=np.int64)
+                e0_xlo, e0_ylo, e0_dx, e0_dy, e0_want = self._edges[0]
+                e1_xlo, e1_ylo, e1_dx, e1_dy, e1_want = self._edges[1]
+                e2_xlo, e2_ylo, e2_dx, e2_dy, e2_want = self._edges[2]
+
+                c0 = 0
+                while c0 < n_active:
+                    base_pairs = int(cum_pairs[c0 - 1]) if c0 > 0 else 0
+                    c1 = int(
+                        np.searchsorted(cum_pairs, base_pairs + _MAX_PAIRS_PER_CHUNK, side="right")
+                    )
+                    if c1 <= c0:
+                        c1 = c0 + 1
+
+                    chunk_n = c1 - c0
+                    counts_c = p_counts[c0:c1]
+                    total_pairs = int(cum_pairs[c1 - 1]) - base_pairs
+                    starts_c = self._cell_offsets[cid[c0:c1]]
+                    cum_c = cum_pairs[c0:c1] - base_pairs
+
+                    p_local = np.repeat(np.arange(chunk_n, dtype=np.int64), counts_c)
+                    within = np.arange(total_pairs, dtype=np.int64) - np.repeat(
+                        cum_c - counts_c, counts_c
+                    )
+                    t_idx = self._cell_tris[np.repeat(starts_c, counts_c) + within]
+
+                    ax_c = ax[c0:c1]
+                    ay_c = ay[c0:c1]
+                    az_c = az[c0:c1]
+                    px = ax_c[p_local]
+                    py = ay_c[p_local]
+                    pz = az_c[p_local]
+
+                    keep = (
+                        (px >= self._t_xmin[t_idx])
+                        & (px <= self._t_xmax[t_idx])
+                        & (py >= self._t_ymin[t_idx])
+                        & (py <= self._t_ymax[t_idx])
+                        & (pz < self._t_zmax[t_idx])
+                    )
+                    if not bool(keep.any()):
+                        c0 = c1
+                        continue
+
+                    p_local = p_local[keep]
+                    t_idx = t_idx[keep]
+                    px = px[keep]
+                    py = py[keep]
+                    pz = pz[keep]
+
+                    # Edge 0 (v0 -> v1; opposite vertex v2 -> barycentric weight w2)
+                    dy0 = e0_dy[t_idx]
+                    d0 = e0_dx[t_idx] * (py - e0_ylo[t_idx]) - dy0 * (px - e0_xlo[t_idx])
+                    ok0 = ((d0 > 0.0) | ((d0 == 0.0) & (dy0 <= 0.0))) == e0_want[t_idx]
+                    if not bool(ok0.any()):
+                        c0 = c1
+                        continue
+                    p_local = p_local[ok0]
+                    t_idx = t_idx[ok0]
+                    px = px[ok0]
+                    py = py[ok0]
+                    pz = pz[ok0]
+                    w2 = np.abs(d0[ok0])
+
+                    # Edge 1 (v1 -> v2; opposite vertex v0 -> barycentric weight w0)
+                    dy1 = e1_dy[t_idx]
+                    d1 = e1_dx[t_idx] * (py - e1_ylo[t_idx]) - dy1 * (px - e1_xlo[t_idx])
+                    ok1 = ((d1 > 0.0) | ((d1 == 0.0) & (dy1 <= 0.0))) == e1_want[t_idx]
+                    if not bool(ok1.any()):
+                        c0 = c1
+                        continue
+                    p_local = p_local[ok1]
+                    t_idx = t_idx[ok1]
+                    px = px[ok1]
+                    py = py[ok1]
+                    pz = pz[ok1]
+                    w2 = w2[ok1]
+                    w0 = np.abs(d1[ok1])
+
+                    # Edge 2 (v2 -> v0; opposite vertex v1 -> barycentric weight w1)
+                    dy2 = e2_dy[t_idx]
+                    d2 = e2_dx[t_idx] * (py - e2_ylo[t_idx]) - dy2 * (px - e2_xlo[t_idx])
+                    ok2 = ((d2 > 0.0) | ((d2 == 0.0) & (dy2 <= 0.0))) == e2_want[t_idx]
+                    if not bool(ok2.any()):
+                        c0 = c1
+                        continue
+                    p_local = p_local[ok2]
+                    t_idx = t_idx[ok2]
+                    pz = pz[ok2]
+                    w2 = w2[ok2]
+                    w0 = w0[ok2]
+                    w1 = np.abs(d2[ok2])
+
+                    w_sum = w0 + w1 + w2
+                    valid = w_sum > 0.0
+                    if not bool(valid.all()):
+                        p_local = p_local[valid]
+                        t_idx = t_idx[valid]
+                        pz = pz[valid]
+                        w1 = w1[valid]
+                        w2 = w2[valid]
+                        w_sum = w_sum[valid]
+                        if p_local.size == 0:
+                            c0 = c1
+                            continue
+
+                    z_hit = self._z0[t_idx] + (w1 * self._dz10[t_idx] + w2 * self._dz20[t_idx]) / w_sum
+                    hit = z_hit > pz
+                    if bool(hit.any()):
+                        parity = (np.bincount(p_local[hit], minlength=chunk_n) & 1).astype(np.float32)
+                        out[active_idx[c0:c1]] = parity
+
+                    c0 = c1
+
+        self._mark_on_surface(xf, yf, zf, out)
+        return out.reshape(orig_shape)
+
+
+def mesh_to_occupancy(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    vol: Volume,
+    *,
+    supersample: int = 5,
+    min_size_mm: float,
+    max_size_mm: float,
+) -> CroppedOccupancy:
+    """Rasterize a closed, outward-oriented graft mesh onto ``vol`` as a :class:`CroppedOccupancy`.
+
+    Parameters
+    ----------
+    vertices:
+        Array of shape ``(N, 3)`` in ``CBCT_LPS`` (mm).
+    faces:
+        Integer triangle index array of shape ``(M, 3)``.
+    vol:
+        Target CBCT :class:`ivn.geom.dicom_io.Volume`.
+    supersample:
+        Sub-voxel grid subdivision per axis (``supersample^3`` samples per voxel).
+    min_size_mm, max_size_mm:
+        Mandatory explicit mesh extent bounds in mm (no hardcoded defaults).
+    """
+    ss = _validate_supersample(supersample)
+    min_mm, max_mm = _validate_size_bounds(min_size_mm, max_size_mm)
+    _validate_volume(vol)
+    v, f = _validate_closed_mesh(vertices, faces, min_size_mm=min_mm, max_size_mm=max_mm)
+
+    used_v = v[np.unique(f)]
+    vmin = used_v.min(axis=0)
+    vmax = used_v.max(axis=0)
+    bbox_lps = (
+        (float(vmin[0]), float(vmin[1]), float(vmin[2])),
+        (float(vmax[0]), float(vmax[1]), float(vmax[2])),
+    )
+
+    # Fast fail-closed FOV overlap check in voxel index space (voxel cells span [-0.5, N - 0.5]).
+    corners = np.array(
+        [
+            [x, y, z]
+            for x in (vmin[0], vmax[0])
+            for y in (vmin[1], vmax[1])
+            for z in (vmin[2], vmax[2])
+        ],
+        dtype=np.float64,
+    )
+    ijk = vol.lps_to_index(corners)
+    nk, nj, ni = vol.data.shape
+    max_idx = np.array([ni - 0.5, nj - 0.5, nk - 0.5], dtype=np.float64)
+    if bool(np.any(ijk.max(axis=0) < -0.5)) or bool(np.any(ijk.min(axis=0) > max_idx)):
+        raise GraftRegionError("Graft mesh lies completely outside the CBCT volume FOV")
+
+    region_fn = _ClosedMeshPointTester(v, f)
+    try:
+        occ = rasterize_occupancy(region_fn, vol, bbox_lps, supersample=ss)
+    except GeometryError as exc:
+        raise GraftRegionError(f"Failed to rasterize graft mesh occupancy: {exc}") from exc
+
+    if occ.data.size == 0 or float(occ.sum(dtype=np.float64)) <= 0.0:
+        raise GraftRegionError(
+            "Graft mesh produced zero occupancy inside the CBCT volume FOV"
+        )
+    return occ
+
+
+def load_graft_mesh_to_occupancy(
+    mesh_path: str | os.PathLike[str] | PurePath,
+    vol: Volume,
+    *,
+    supersample: int = 5,
+    min_size_mm: float,
+    max_size_mm: float,
+) -> CroppedOccupancy:
+    """Load a clinician-drawn STL/PLY/OBJ graft mesh via :mod:`ivn.mesh_io` and rasterize it."""
+    ss = _validate_supersample(supersample)
+    min_mm, max_mm = _validate_size_bounds(min_size_mm, max_size_mm)
+    _validate_volume(vol)
+
+    try:
+        vertices, faces = load_mesh(mesh_path)
+    except (MeshIOError, OSError) as exc:
+        raise GraftRegionError(f"Failed to load graft mesh {mesh_path!r}: {exc}") from exc
+
+    return mesh_to_occupancy(
+        vertices,
+        faces,
+        vol,
+        supersample=ss,
+        min_size_mm=min_mm,
+        max_size_mm=max_mm,
+    )
+
+
+def plan_graft_from_mesh(
+    mesh_path_or_vf: str | os.PathLike[str] | PurePath | tuple[np.ndarray, np.ndarray],
+    current_bone: LabelMap,
+    vol: Volume,
+    *,
+    roi: LabelMap | None = None,
+    supersample: int = 5,
+    min_size_mm: float,
+    max_size_mm: float,
+) -> tuple[CroppedMask, dict[str, Any]]:
+    """Compute planned augmentation mask and volume from a clinician-drawn graft mesh.
+
+    Forms ``TargetBone = CurrentBone union GraftRegion`` without allocating full-volume
+    float arrays and delegates strictly to :func:`ivn.geom.geometry.planned_augmentation`.
+    """
+    ss = _validate_supersample(supersample)
+    min_mm, max_mm = _validate_size_bounds(min_size_mm, max_size_mm)
+    _validate_volume(vol)
+    _validate_label_map(current_bone, vol, "current_bone")
+    if roi is not None:
+        _validate_label_map(roi, vol, "roi")
+
+    if isinstance(mesh_path_or_vf, (str, os.PathLike, PurePath)):
+        occ = load_graft_mesh_to_occupancy(
+            mesh_path_or_vf,
+            vol,
+            supersample=ss,
+            min_size_mm=min_mm,
+            max_size_mm=max_mm,
+        )
+    elif isinstance(mesh_path_or_vf, tuple) and len(mesh_path_or_vf) == 2:
+        vertices, faces = mesh_path_or_vf
+        occ = mesh_to_occupancy(
+            vertices,
+            faces,
+            vol,
+            supersample=ss,
+            min_size_mm=min_mm,
+            max_size_mm=max_mm,
+        )
+    else:
+        raise GraftRegionError(
+            "mesh_path_or_vf must be a mesh file path (str/Path) or a (vertices, faces) 2-tuple, "
+            f"got {type(mesh_path_or_vf).__name__}"
+        )
+
+    try:
+        target = occ.union_with(current_bone)
+        return planned_augmentation(target, current_bone, vol, roi=roi)
+    except GeometryError as exc:
+        raise GraftRegionError(f"Failed to compute planned graft augmentation: {exc}") from exc
