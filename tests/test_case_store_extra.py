@@ -1,5 +1,7 @@
-"""Unit tests độc lập cho WP-01c (ivn/case_store.py). 100% SYNTHETIC — không dữ liệu bệnh nhân."""
+"""Unit tests độc lập cho WP-01c + A1-02 (ivn/case_store.py). 100% SYNTHETIC — không dữ liệu bệnh nhân."""
+import hashlib
 import json
+import shutil
 
 import pydicom
 import pytest
@@ -12,6 +14,7 @@ from ivn.case_store import (
     scan_dicom_identifiers,
     verify_integrity,
 )
+from ivn.geom import dicom_io
 from ivn.geom import phantom as P
 
 CID = "IVN-SYNTH-002"
@@ -144,3 +147,139 @@ def test_purpose_gate_rejects_string_purposes_corrupt_json_and_revoked(tmp_path)
     consent.write_text("{broken json", encoding="utf-8")
     with pytest.raises(CaseError):
         assert_purpose(d, "internal_dev")
+
+
+def test_register_file_renames_to_canonical_and_hashes_original_name(tmp_path):
+    d = create_case(tmp_path, CID)
+    src = tmp_path / "Nguyen_Van_A_upper.STL"
+    src.write_bytes(b"solid upper\nendsolid upper\n")
+
+    rec = register_source(d, "ios_upper", src)
+    assert rec["stored_path"] == "raw/ios_upper/ios_upper.stl"
+    assert (d / "raw" / "ios_upper" / "ios_upper.stl").is_file()
+    expected_name_hash = hashlib.sha256("Nguyen_Van_A_upper.STL".encode("utf-8")).hexdigest()
+    assert rec["original_name_sha256"] == expected_name_hash
+    assert len(rec["original_name_sha256"]) == 64
+
+    manifest_text = (d / "raw" / "manifest.json").read_text(encoding="utf-8")
+    audit_text = (d / "audit.log").read_text(encoding="utf-8")
+    assert "Nguyen_Van_A" not in manifest_text
+    assert "Nguyen_Van_A_upper" not in manifest_text
+    assert "Nguyen_Van_A" not in audit_text
+    assert "Nguyen_Van_A_upper" not in audit_text
+    assert expected_name_hash in manifest_text
+    assert expected_name_hash in audit_text
+    verify_integrity(d)
+
+
+def test_register_multiple_files_same_kind_increments_suffix_without_overwrite(tmp_path):
+    d = create_case(tmp_path, CID)
+    src1 = tmp_path / "Nguyen_Van_A_upper.stl"
+    src2 = tmp_path / "Tran_Thi_B_upper.stl"
+    src3 = tmp_path / "Le_Van_C_upper.stl"
+    src1.write_bytes(b"solid 1\nendsolid 1\n")
+    src2.write_bytes(b"solid 2\nendsolid 2\n")
+    src3.write_bytes(b"solid 3\nendsolid 3\n")
+
+    rec1 = register_source(d, "ios_upper", src1)
+    rec2 = register_source(d, "ios_upper", src2)
+    rec3 = register_source(d, "ios_upper", src3)
+
+    assert rec1["stored_path"] == "raw/ios_upper/ios_upper.stl"
+    assert rec2["stored_path"] == "raw/ios_upper/ios_upper_2.stl"
+    assert rec3["stored_path"] == "raw/ios_upper/ios_upper_3.stl"
+    assert (d / rec1["stored_path"]).read_bytes() == b"solid 1\nendsolid 1\n"
+    assert (d / rec2["stored_path"]).read_bytes() == b"solid 2\nendsolid 2\n"
+    assert (d / rec3["stored_path"]).read_bytes() == b"solid 3\nendsolid 3\n"
+    assert rec2["original_name_sha256"] == hashlib.sha256("Tran_Thi_B_upper.stl".encode("utf-8")).hexdigest()
+
+    manifest_text = (d / "raw" / "manifest.json").read_text(encoding="utf-8")
+    audit_text = (d / "audit.log").read_text(encoding="utf-8")
+    for secret in ("Nguyen_Van_A", "Tran_Thi_B", "Le_Van_C"):
+        assert secret not in manifest_text
+        assert secret not in audit_text
+    verify_integrity(d)
+
+
+def test_register_file_compound_and_no_extension(tmp_path):
+    d = create_case(tmp_path, CID)
+    nii = tmp_path / "Nguyen_Van_A.nii.gz"
+    nii.write_bytes(b"fake nii gz")
+    no_ext = tmp_path / "Tran_Thi_B_bite"
+    no_ext.write_bytes(b"raw bite bytes")
+
+    rec_nii = register_source(d, "pano", nii, pano_source="radiograph")
+    rec_bite = register_source(d, "bite", no_ext)
+    assert rec_nii["stored_path"] == "raw/pano/pano.nii.gz"
+    assert rec_bite["stored_path"] == "raw/bite/bite"
+    verify_integrity(d)
+
+
+def test_register_dicom_dir_canonicalizes_and_warns_on_suspicious_names(tmp_path):
+    d = create_case(tmp_path, CID)
+    src_dcm = tmp_path / "Benh_Nhan_001_cbct"
+    P.write_phantom(src_dcm)
+
+    # Đổi tên một số file thành tên nghi chứa PHI (và tiếng Việt có dấu / khoảng trắng)
+    orig_files = sorted(src_dcm.iterdir())
+    assert len(orig_files) >= 3
+    renamed_0 = src_dcm / "Nguyen_Van_A_001.dcm"
+    renamed_1 = src_dcm / "Nguyễn Văn B 002.dcm"
+    nested_dir = src_dcm / "Pham_Thi_C"
+    nested_dir.mkdir()
+    renamed_2 = nested_dir / "IM_0003.dcm"
+    shutil.move(orig_files[0], renamed_0)
+    shutil.move(orig_files[1], renamed_1)
+    shutil.move(orig_files[2], renamed_2)
+
+    rec = register_source(d, "cbct_dicom", src_dcm)
+    assert rec["is_dir"] is True
+    assert rec["filename_warnings"] >= 3
+    assert rec["original_name_sha256"] == hashlib.sha256("Benh_Nhan_001_cbct".encode("utf-8")).hexdigest()
+
+    stored_files = sorted(p.name for p in (d / rec["stored_path"]).iterdir())
+    assert stored_files[0] == "slice_0001.dcm"
+    assert len(stored_files) == rec["file_count"]
+    assert all(f.startswith("slice_") and f.endswith(".dcm") for f in stored_files)
+    assert all(len(item["original_name_sha256"]) == 64 for item in rec["files"])
+    assert any(item["filename_warning"] is True for item in rec["files"])
+
+    manifest_text = (d / "raw" / "manifest.json").read_text(encoding="utf-8")
+    audit_text = (d / "audit.log").read_text(encoding="utf-8")
+    for secret in ("Nguyen_Van_A", "Nguyễn Văn B", "Pham_Thi_C", "Benh_Nhan_001"):
+        assert secret not in manifest_text
+        assert secret not in audit_text
+
+    audit_last = json.loads(audit_text.splitlines()[-1])
+    assert audit_last["filename_warnings"] == rec["filename_warnings"]
+
+    verify_integrity(d)
+    # load_series vẫn đọc được volume từ raw/cbct_dicom đã chuẩn hóa tên
+    vol = dicom_io.load_series(d / rec["stored_path"])
+    assert vol.data.shape[0] == rec["file_count"]
+
+
+def test_register_dicom_dir_canonical_names_have_zero_warnings_and_scan_safe(tmp_path):
+    d = create_case(tmp_path, CID)
+    src_dcm = tmp_path / "clean_cbct"
+    P.write_phantom(src_dcm)
+    files = sorted(src_dcm.iterdir())
+    for idx, f in enumerate(files, start=1):
+        ds = pydicom.dcmread(f)
+        ds.PatientName, ds.PatientID = CID, CID
+        ds.save_as(f)
+        f.rename(src_dcm / f"IM_{idx:04d}.dcm")
+
+    rec = register_source(d, "cbct_dicom", src_dcm)
+    assert rec["filename_warnings"] == 0
+    assert all(item["filename_warning"] is False for item in rec["files"])
+    assert scan_dicom_identifiers(d / rec["stored_path"], CID) == []
+
+    # scan_dicom_identifiers trên thư mục thô có tên nghi PHI không được làm lộ tên file
+    dirty_dir = tmp_path / "dirty_cbct"
+    dirty_dir.mkdir()
+    shutil.copy2(d / rec["stored_path"] / "slice_0001.dcm", dirty_dir / "Nguyen_Van_A_001.dcm")
+    findings = scan_dicom_identifiers(dirty_dir, CID)
+    assert any(f["tag"] == "Filename" for f in findings)
+    assert "Nguyen_Van_A" not in json.dumps(findings, ensure_ascii=False)
+

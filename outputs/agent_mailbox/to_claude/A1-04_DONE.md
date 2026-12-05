@@ -1,0 +1,11 @@
+# A1-04 DONE — Mesh IO (`ivn/mesh_io.py`)
+- Branch: `wp/A1-04` (tách từ `main`, chưa merge). Model tier: `flash` (Hydrogen role).
+- Mức kiểm chứng: `synthetic/unit` (chưa chạy trên mesh ca thật).
+- Files created: `ivn/mesh_io.py`, `tests/test_mesh_io.py`, `outputs/agent_mailbox/to_claude/A1-04_DONE.md`.
+- Zero new dependencies: thuần Python stdlib + `numpy` (không sửa `requirements.txt`).
+- API: `MeshIOError`, `load_mesh(path) -> (float64[N,3], int64[M,3])`, `load_and_qc_mesh(path, **qc_kwargs) -> (v, f, qc)`.
+- Hỗ trợ: STL (ASCII & binary kể cả header `b"solid "` qua `84 + 50*n_tri == size`, deduplicate đỉnh), PLY (ASCII, little/big endian), OBJ (`v/vt/vn`, `v//vn`, chỉ số âm, fan triangulation), không tự đổi đơn vị, path Windows (`PureWindowsPath` / `\`).
+- Đối chiếu giải tích (hộp kín 40×30×20 mm): 8 đỉnh, 12 tam giác, bbox `[-20,-15,-10]..[20,15,10]` (`40×30×20`), diện tích bề mặt `5200.0 mm²`, `mesh_qc` `0` degenerate / `0` non-manifold / `ok=True` trên cả 3 định dạng.
+- Lệnh kiểm: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A1-04 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q`
+- Kết quả (`pytest -q` dòng cuối): `91 passed in 2.78s`
+- TIẾP: Lead review wp/A1-04

@@ -1,0 +1,698 @@
+"""Cross-platform mesh loader for STL (ASCII/binary), PLY (ASCII/binary), and OBJ.
+
+Pure Python + NumPy implementation with zero external mesh library dependencies.
+Coordinates are returned as-is in file units (expected mm; never auto-scaled).
+Fails closed with :class:`MeshIOError` on missing, unsupported, empty, truncated,
+corrupt, non-finite, or out-of-bounds mesh files.
+"""
+from __future__ import annotations
+
+import os
+import struct
+from pathlib import Path, PurePath, PureWindowsPath
+from typing import Any
+
+import numpy as np
+
+from ivn.mesh_qc import check_mesh
+
+SUPPORTED_EXTENSIONS = frozenset({".stl", ".ply", ".obj"})
+
+_STL_BINARY_DTYPE = np.dtype(
+    [
+        ("normal", "<f4", (3,)),
+        ("vertices", "<f4", (3, 3)),
+        ("attr", "<u2"),
+    ]
+)
+
+_PLY_SCALAR_MAP: dict[str, tuple[str, bool]] = {
+    "char": ("i1", True),
+    "int8": ("i1", True),
+    "uchar": ("u1", True),
+    "uint8": ("u1", True),
+    "short": ("i2", True),
+    "int16": ("i2", True),
+    "ushort": ("u2", True),
+    "uint16": ("u2", True),
+    "int": ("i4", True),
+    "int32": ("i4", True),
+    "uint": ("u4", True),
+    "uint32": ("u4", True),
+    "float": ("f4", False),
+    "float32": ("f4", False),
+    "double": ("f8", False),
+    "float64": ("f8", False),
+}
+
+_PLY_STRUCT_CODE: dict[str, str] = {
+    "i1": "b",
+    "u1": "B",
+    "i2": "h",
+    "u2": "H",
+    "i4": "i",
+    "u4": "I",
+    "f4": "f",
+    "f8": "d",
+}
+
+_OBJ_IGNORED_KEYWORDS = frozenset(
+    {
+        "vt",
+        "vn",
+        "vp",
+        "mtllib",
+        "usemtl",
+        "o",
+        "g",
+        "s",
+        "l",
+        "p",
+        "cstype",
+        "deg",
+        "bmat",
+        "step",
+        "curv",
+        "curv2",
+        "surf",
+        "parm",
+        "trim",
+        "hole",
+        "scrv",
+        "sp",
+        "end",
+        "con",
+        "mg",
+        "bevel",
+        "c_interp",
+        "d_interp",
+        "lod",
+        "maplib",
+        "usemap",
+        "shadow_obj",
+        "trace_obj",
+        "ctech",
+        "stech",
+    }
+)
+
+
+class MeshIOError(Exception):
+    """Raised when a mesh file cannot be loaded or fails structural validation."""
+
+
+def _normalize_path(path: str | os.PathLike[str] | PurePath) -> Path:
+    """Normalize local or Windows-style paths into a validated regular file Path."""
+    if isinstance(path, Path):
+        resolved = path
+    elif isinstance(path, PurePath):
+        if os.name == "nt":
+            resolved = Path(str(path))
+        else:
+            resolved = Path(path.as_posix())
+    elif isinstance(path, os.PathLike):
+        resolved = Path(os.fspath(path))
+    elif isinstance(path, str):
+        if not path.strip():
+            raise MeshIOError("Mesh file path must not be empty")
+        resolved = Path(path)
+        if os.name != "nt" and "\\" in path and not resolved.exists():
+            resolved = Path(PureWindowsPath(path).as_posix())
+    else:
+        raise MeshIOError(f"Unsupported path type: {type(path).__name__}")
+
+    if not resolved.exists():
+        raise MeshIOError(f"Mesh file not found: {resolved}")
+    if not resolved.is_file():
+        raise MeshIOError(f"Mesh path is not a regular file: {resolved}")
+    return resolved
+
+
+def _finalize_mesh(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Validate and standardize returned arrays to (float64[N,3], int64[M,3])."""
+    v = np.ascontiguousarray(vertices, dtype=np.float64)
+    f = np.ascontiguousarray(faces, dtype=np.int64)
+    if v.ndim != 2 or v.shape[1] != 3 or len(v) == 0:
+        raise MeshIOError(f"Mesh must have at least 1 vertex with shape (N, 3), got {v.shape}")
+    if f.ndim != 2 or f.shape[1] != 3 or len(f) == 0:
+        raise MeshIOError(f"Mesh must have at least 1 triangle with shape (M, 3), got {f.shape}")
+    if not np.all(np.isfinite(v)):
+        raise MeshIOError("Mesh vertices contain NaN or infinite coordinates")
+    if int(f.min()) < 0 or int(f.max()) >= len(v):
+        raise MeshIOError(
+            f"Face vertex index out of bounds [0, {len(v) - 1}]: "
+            f"min={int(f.min())}, max={int(f.max())}"
+        )
+    return v, f
+
+
+def _parse_finite_float(token: str, context: str) -> float:
+    try:
+        val = float(token)
+    except ValueError as exc:
+        raise MeshIOError(f"Invalid float {token!r} in {context}") from exc
+    if not np.isfinite(val):
+        raise MeshIOError(f"Non-finite float {token!r} in {context}")
+    return val
+
+
+def _fan_triangulate(indices: list[int]) -> list[tuple[int, int, int]]:
+    """Triangulate a polygon vertex list via fan from its first vertex."""
+    if len(indices) < 3:
+        raise MeshIOError(f"Face must have at least 3 vertices, got {len(indices)}")
+    v0 = indices[0]
+    return [(v0, indices[i], indices[i + 1]) for i in range(1, len(indices) - 1)]
+
+
+def _deduplicate_stl_vertices(coords: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Deduplicate exact STL triangle-soup coordinates deterministically.
+
+    Exact float32/float64 coordinate matching merges shared corner vertices across
+    adjacent triangles so watertight closed meshes preserve shared edges for
+    ``ivn.mesh_qc``. Signed zeros (``-0.0``) are normalized to ``+0.0`` first.
+    """
+    if len(coords) == 0:
+        raise MeshIOError("STL file contains 0 triangles")
+    if not np.all(np.isfinite(coords)):
+        raise MeshIOError("STL vertices contain NaN or infinite coordinates")
+    clean = coords.astype(np.float64, copy=True)
+    clean[clean == 0.0] = 0.0
+    vertices, inverse = np.unique(clean, axis=0, return_inverse=True)
+    faces = inverse.reshape(-1, 3).astype(np.int64, copy=False)
+    return _finalize_mesh(vertices, faces)
+
+
+def _parse_stl_ascii(data: bytes) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MeshIOError(f"Corrupt or non-UTF-8 ASCII STL file: {exc}") from exc
+
+    lines = text.splitlines()
+    idx = 0
+    n_lines = len(lines)
+    while idx < n_lines and not lines[idx].strip():
+        idx += 1
+    if idx >= n_lines:
+        raise MeshIOError("Empty ASCII STL file")
+
+    header_tokens = lines[idx].strip().split()
+    if header_tokens[0].lower() != "solid":
+        raise MeshIOError("ASCII STL must begin with 'solid'")
+    idx += 1
+
+    coords: list[list[float]] = []
+    ended = False
+    while idx < n_lines:
+        stripped = lines[idx].strip()
+        idx += 1
+        if not stripped:
+            continue
+        parts = stripped.split()
+        kw = parts[0].lower()
+        if kw == "endsolid":
+            ended = True
+            break
+        if kw != "facet" or len(parts) != 5 or parts[1].lower() != "normal":
+            raise MeshIOError(f"Malformed STL facet line: {stripped!r}")
+        for comp in parts[2:5]:
+            _parse_finite_float(comp, "STL normal")
+
+        while idx < n_lines and not lines[idx].strip():
+            idx += 1
+        if idx >= n_lines or lines[idx].strip().lower().split() != ["outer", "loop"]:
+            raise MeshIOError("Expected 'outer loop' after STL facet")
+        idx += 1
+
+        tri_verts: list[list[float]] = []
+        while len(tri_verts) < 3:
+            if idx >= n_lines:
+                raise MeshIOError("Unexpected EOF inside STL facet loop")
+            v_line = lines[idx].strip()
+            idx += 1
+            if not v_line:
+                continue
+            v_parts = v_line.split()
+            if v_parts[0].lower() != "vertex" or len(v_parts) != 4:
+                raise MeshIOError(f"Malformed STL vertex line: {v_line!r}")
+            tri_verts.append([_parse_finite_float(c, "STL vertex") for c in v_parts[1:4]])
+
+        while idx < n_lines and not lines[idx].strip():
+            idx += 1
+        if idx >= n_lines or lines[idx].strip().lower() != "endloop":
+            raise MeshIOError("Expected 'endloop' after 3 STL vertices")
+        idx += 1
+
+        while idx < n_lines and not lines[idx].strip():
+            idx += 1
+        if idx >= n_lines or lines[idx].strip().lower() != "endfacet":
+            raise MeshIOError("Expected 'endfacet' after STL 'endloop'")
+        idx += 1
+
+        coords.extend(tri_verts)
+
+    if not ended:
+        raise MeshIOError("Truncated ASCII STL: missing 'endsolid'")
+    while idx < n_lines:
+        if lines[idx].strip():
+            raise MeshIOError(f"Unexpected content after 'endsolid': {lines[idx].strip()!r}")
+        idx += 1
+
+    if not coords:
+        raise MeshIOError("ASCII STL contains 0 triangles")
+    return _deduplicate_stl_vertices(np.asarray(coords, dtype=np.float64))
+
+
+def _load_stl(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    data = path.read_bytes()
+    if len(data) == 0:
+        raise MeshIOError(f"Empty STL file: {path}")
+
+    if len(data) >= 84:
+        n_tri = struct.unpack_from("<I", data, 80)[0]
+        if 84 + 50 * n_tri == len(data):
+            if n_tri == 0:
+                raise MeshIOError("Binary STL contains 0 triangles")
+            records = np.frombuffer(data, dtype=_STL_BINARY_DTYPE, offset=84, count=n_tri)
+            coords = records["vertices"].reshape(-1, 3)
+            return _deduplicate_stl_vertices(coords)
+
+    if not data.lstrip().lower().startswith(b"solid"):
+        raise MeshIOError(f"Truncated or corrupt binary STL file: {path}")
+    return _parse_stl_ascii(data)
+
+
+def _parse_ply_header(data: bytes) -> tuple[str, list[dict[str, Any]], int]:
+    """Parse PLY header lines from raw bytes and return (format, elements, payload_offset)."""
+    offset = 0
+    lines: list[str] = []
+    found_end = False
+    while offset < len(data):
+        nl = data.find(b"\n", offset)
+        if nl == -1:
+            line_bytes = data[offset:]
+            offset = len(data)
+        else:
+            line_bytes = data[offset:nl]
+            offset = nl + 1
+        try:
+            line = line_bytes.rstrip(b"\r").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MeshIOError(f"Invalid UTF-8 in PLY header: {exc}") from exc
+        stripped = line.strip()
+        if stripped == "end_header":
+            found_end = True
+            break
+        lines.append(stripped)
+
+    if not found_end:
+        raise MeshIOError("Truncated PLY header: missing 'end_header'")
+    if not lines or lines[0] != "ply":
+        raise MeshIOError("PLY file must start with 'ply'")
+
+    fmt: str | None = None
+    elements: list[dict[str, Any]] = []
+    seen_elements: set[str] = set()
+    current_elem: dict[str, Any] | None = None
+
+    for line in lines[1:]:
+        if not line:
+            continue
+        parts = line.split()
+        kw = parts[0]
+        if kw in ("comment", "obj_info"):
+            continue
+        if kw == "format":
+            if fmt is not None or len(parts) != 3:
+                raise MeshIOError(f"Malformed PLY format line: {line!r}")
+            if parts[1] not in ("ascii", "binary_little_endian", "binary_big_endian") or parts[2] != "1.0":
+                raise MeshIOError(f"Unsupported PLY format/version: {line!r}")
+            fmt = parts[1]
+        elif kw == "element":
+            if len(parts) != 3:
+                raise MeshIOError(f"Malformed PLY element line: {line!r}")
+            name = parts[1]
+            if name in seen_elements:
+                raise MeshIOError(f"Duplicate PLY element {name!r}")
+            try:
+                count = int(parts[2])
+            except ValueError as exc:
+                raise MeshIOError(f"Invalid PLY element count in {line!r}") from exc
+            if count < 0:
+                raise MeshIOError(f"Negative PLY element count in {line!r}")
+            seen_elements.add(name)
+            current_elem = {"name": name, "count": count, "props": [], "prop_names": set()}
+            elements.append(current_elem)
+        elif kw == "property":
+            if current_elem is None:
+                raise MeshIOError(f"PLY property declared before element: {line!r}")
+            if len(parts) == 3:
+                ptype, pname = parts[1], parts[2]
+                if ptype not in _PLY_SCALAR_MAP:
+                    raise MeshIOError(f"Unsupported PLY property type {ptype!r}")
+                if pname in current_elem["prop_names"]:
+                    raise MeshIOError(f"Duplicate PLY property {pname!r}")
+                current_elem["prop_names"].add(pname)
+                code, is_int = _PLY_SCALAR_MAP[ptype]
+                current_elem["props"].append({"kind": "scalar", "name": pname, "code": code, "is_int": is_int})
+            elif len(parts) == 5 and parts[1] == "list":
+                ctype, itype, pname = parts[2], parts[3], parts[4]
+                if ctype not in _PLY_SCALAR_MAP or not _PLY_SCALAR_MAP[ctype][1]:
+                    raise MeshIOError(f"Invalid PLY list count type {ctype!r}")
+                if itype not in _PLY_SCALAR_MAP:
+                    raise MeshIOError(f"Invalid PLY list item type {itype!r}")
+                if pname in current_elem["prop_names"]:
+                    raise MeshIOError(f"Duplicate PLY property {pname!r}")
+                current_elem["prop_names"].add(pname)
+                c_code, _ = _PLY_SCALAR_MAP[ctype]
+                i_code, i_int = _PLY_SCALAR_MAP[itype]
+                current_elem["props"].append(
+                    {"kind": "list", "name": pname, "count_code": c_code, "item_code": i_code, "item_is_int": i_int}
+                )
+            else:
+                raise MeshIOError(f"Malformed PLY property line: {line!r}")
+        else:
+            raise MeshIOError(f"Unknown PLY header directive: {line!r}")
+
+    if fmt is None:
+        raise MeshIOError("Missing PLY 'format' header line")
+    return fmt, elements, offset
+
+
+def _validate_ply_schema(elements: list[dict[str, Any]]) -> str:
+    """Ensure PLY has non-empty vertex (x, y, z) and face (vertex_indices/index) elements."""
+    by_name = {el["name"]: el for el in elements}
+    if "vertex" not in by_name or by_name["vertex"]["count"] == 0:
+        raise MeshIOError("PLY file has no vertices")
+    v_props = {p["name"]: p for p in by_name["vertex"]["props"]}
+    for axis in ("x", "y", "z"):
+        if axis not in v_props or v_props[axis]["kind"] != "scalar":
+            raise MeshIOError(f"PLY vertex element missing scalar '{axis}' property")
+
+    if "face" not in by_name or by_name["face"]["count"] == 0:
+        raise MeshIOError("PLY file has no faces")
+    f_props = {p["name"]: p for p in by_name["face"]["props"]}
+    face_prop_name = None
+    for candidate in ("vertex_indices", "vertex_index"):
+        if candidate in f_props and f_props[candidate]["kind"] == "list" and f_props[candidate]["item_is_int"]:
+            face_prop_name = candidate
+            break
+    if face_prop_name is None:
+        raise MeshIOError("PLY face element missing integer list 'vertex_indices' property")
+    return face_prop_name
+
+
+def _parse_ply_ascii(
+    payload: bytes,
+    elements: list[dict[str, Any]],
+    face_prop_name: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MeshIOError(f"Invalid UTF-8 in ASCII PLY body: {exc}") from exc
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    line_idx = 0
+    n_lines = len(lines)
+
+    vertices_out: np.ndarray | None = None
+    faces_out: list[tuple[int, int, int]] = []
+
+    for elem in elements:
+        name = elem["name"]
+        count = elem["count"]
+        props = elem["props"]
+        if name == "vertex":
+            verts = np.empty((count, 3), dtype=np.float64)
+        for row_idx in range(count):
+            if line_idx >= n_lines:
+                raise MeshIOError(f"Truncated ASCII PLY while reading {name!r}")
+            tokens = lines[line_idx].split()
+            line_idx += 1
+            tok_idx = 0
+            for prop in props:
+                if prop["kind"] == "scalar":
+                    if tok_idx >= len(tokens):
+                        raise MeshIOError(f"Missing tokens in ASCII PLY {name!r} row {row_idx}")
+                    tok = tokens[tok_idx]
+                    tok_idx += 1
+                    if prop["is_int"]:
+                        try:
+                            ival = int(tok)
+                        except ValueError as exc:
+                            raise MeshIOError(f"Invalid integer {tok!r} in PLY {name!r}") from exc
+                        if name == "vertex" and prop["name"] in ("x", "y", "z"):
+                            verts[row_idx, ("x", "y", "z").index(prop["name"])] = float(ival)
+                    else:
+                        val = _parse_finite_float(tok, f"PLY {name!r}")
+                        if name == "vertex" and prop["name"] in ("x", "y", "z"):
+                            verts[row_idx, ("x", "y", "z").index(prop["name"])] = val
+                else:
+                    if tok_idx >= len(tokens):
+                        raise MeshIOError(f"Missing list count in ASCII PLY {name!r} row {row_idx}")
+                    try:
+                        n_items = int(tokens[tok_idx])
+                    except ValueError as exc:
+                        raise MeshIOError(f"Invalid PLY list count {tokens[tok_idx]!r}") from exc
+                    tok_idx += 1
+                    if n_items < 0 or tok_idx + n_items > len(tokens):
+                        raise MeshIOError(f"Truncated PLY list in {name!r} row {row_idx}")
+                    raw_items = tokens[tok_idx : tok_idx + n_items]
+                    tok_idx += n_items
+                    if name == "face" and prop["name"] == face_prop_name:
+                        try:
+                            face_indices = [int(t) for t in raw_items]
+                        except ValueError as exc:
+                            raise MeshIOError(f"Invalid face index in PLY: {raw_items!r}") from exc
+                        faces_out.extend(_fan_triangulate(face_indices))
+                    elif prop["item_is_int"]:
+                        try:
+                            for t in raw_items:
+                                int(t)
+                        except ValueError as exc:
+                            raise MeshIOError(f"Invalid integer list item in PLY {name!r}") from exc
+                    else:
+                        for t in raw_items:
+                            _parse_finite_float(t, f"PLY {name!r} list")
+            if tok_idx != len(tokens):
+                raise MeshIOError(f"Unexpected extra tokens in ASCII PLY {name!r} row {row_idx}")
+        if name == "vertex":
+            vertices_out = verts
+
+    if line_idx != n_lines:
+        raise MeshIOError("Unexpected extra data lines after declared ASCII PLY elements")
+    assert vertices_out is not None
+    return _finalize_mesh(vertices_out, np.asarray(faces_out, dtype=np.int64))
+
+
+def _parse_ply_binary(
+    data: bytes,
+    offset: int,
+    endian: str,
+    elements: list[dict[str, Any]],
+    face_prop_name: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    vertices_out: np.ndarray | None = None
+    faces_out: list[tuple[int, int, int]] = []
+
+    for elem in elements:
+        name = elem["name"]
+        count = elem["count"]
+        props = elem["props"]
+        has_list = any(p["kind"] == "list" for p in props)
+
+        if not has_list:
+            dtype_fields = [(p["name"], f"{endian}{p['code']}") for p in props]
+            elem_dtype = np.dtype(dtype_fields, align=False)
+            needed = count * elem_dtype.itemsize
+            if offset + needed > len(data):
+                raise MeshIOError(f"Truncated binary PLY while reading {name!r}")
+            if name == "vertex":
+                arr = np.frombuffer(data, dtype=elem_dtype, offset=offset, count=count)
+                vertices_out = np.column_stack(
+                    (
+                        arr["x"].astype(np.float64),
+                        arr["y"].astype(np.float64),
+                        arr["z"].astype(np.float64),
+                    )
+                )
+            offset += needed
+            continue
+
+        compiled = []
+        for prop in props:
+            if prop["kind"] == "scalar":
+                st = struct.Struct(endian + _PLY_STRUCT_CODE[prop["code"]])
+                compiled.append(("scalar", prop["name"], st))
+            else:
+                c_st = struct.Struct(endian + _PLY_STRUCT_CODE[prop["count_code"]])
+                i_code = _PLY_STRUCT_CODE[prop["item_code"]]
+                i_size = struct.calcsize(endian + i_code)
+                compiled.append(("list", prop["name"], c_st, i_code, i_size))
+
+        for _ in range(count):
+            for entry in compiled:
+                if entry[0] == "scalar":
+                    _, _, st = entry
+                    if offset + st.size > len(data):
+                        raise MeshIOError(f"Truncated binary PLY in {name!r}")
+                    st.unpack_from(data, offset)
+                    offset += st.size
+                else:
+                    _, pname, c_st, i_code, i_size = entry
+                    if offset + c_st.size > len(data):
+                        raise MeshIOError(f"Truncated binary PLY list count in {name!r}")
+                    (n_items,) = c_st.unpack_from(data, offset)
+                    offset += c_st.size
+                    if n_items < 0 or offset + n_items * i_size > len(data):
+                        raise MeshIOError(f"Truncated binary PLY list items in {name!r}")
+                    if name == "face" and pname == face_prop_name:
+                        items = list(struct.unpack_from(f"{endian}{n_items}{i_code}", data, offset))
+                        faces_out.extend(_fan_triangulate(items))
+                    offset += n_items * i_size
+
+    assert vertices_out is not None
+    return _finalize_mesh(vertices_out, np.asarray(faces_out, dtype=np.int64))
+
+
+def _load_ply(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    data = path.read_bytes()
+    if len(data) == 0:
+        raise MeshIOError(f"Empty PLY file: {path}")
+
+    fmt, elements, payload_offset = _parse_ply_header(data)
+    face_prop_name = _validate_ply_schema(elements)
+
+    if fmt == "ascii":
+        return _parse_ply_ascii(data[payload_offset:], elements, face_prop_name)
+    endian = "<" if fmt == "binary_little_endian" else ">"
+    return _parse_ply_binary(data, payload_offset, endian, elements, face_prop_name)
+
+
+def _parse_obj_face_vertex(token: str, n_vertices: int) -> int:
+    subparts = token.split("/")
+    if len(subparts) > 3 or not subparts[0]:
+        raise MeshIOError(f"Malformed OBJ face vertex reference: {token!r}")
+    try:
+        raw_idx = int(subparts[0])
+    except ValueError as exc:
+        raise MeshIOError(f"Invalid OBJ vertex index in {token!r}") from exc
+    if raw_idx == 0:
+        raise MeshIOError("OBJ vertex indices are 1-based; 0 is invalid")
+
+    for extra in subparts[1:]:
+        if extra:
+            try:
+                int(extra)
+            except ValueError as exc:
+                raise MeshIOError(f"Invalid OBJ texture/normal index in {token!r}") from exc
+
+    resolved = raw_idx - 1 if raw_idx > 0 else n_vertices + raw_idx
+    if resolved < 0 or resolved >= n_vertices:
+        raise MeshIOError(
+            f"OBJ face vertex index {raw_idx} out of bounds for {n_vertices} defined vertices"
+        )
+    return resolved
+
+
+def _load_obj(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise MeshIOError(f"Invalid UTF-8 in OBJ file {path}: {exc}") from exc
+
+    if not text.strip():
+        raise MeshIOError(f"Empty OBJ file: {path}")
+
+    raw_lines = text.splitlines()
+    logical_lines: list[str] = []
+    buffer = ""
+    for line in raw_lines:
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            buffer += stripped[:-1] + " "
+        else:
+            logical_lines.append(buffer + line)
+            buffer = ""
+    if buffer:
+        logical_lines.append(buffer)
+
+    vertices: list[list[float]] = []
+    faces: list[tuple[int, int, int]] = []
+
+    for line in logical_lines:
+        content = line.split("#", 1)[0].strip()
+        if not content:
+            continue
+        parts = content.split()
+        kw = parts[0]
+        if kw == "v":
+            if len(parts) not in (4, 5):
+                raise MeshIOError(f"Malformed OBJ vertex line: {content!r}")
+            xyz = [_parse_finite_float(c, "OBJ vertex") for c in parts[1:4]]
+            if len(parts) == 5:
+                w = _parse_finite_float(parts[4], "OBJ vertex weight")
+                if w == 0.0:
+                    raise MeshIOError("OBJ homogeneous vertex weight w must not be 0")
+                if w != 1.0:
+                    xyz = [c / w for c in xyz]
+            vertices.append(xyz)
+        elif kw == "f":
+            if len(parts) < 4:
+                raise MeshIOError(f"OBJ face must have at least 3 vertices: {content!r}")
+            n_verts = len(vertices)
+            face_indices = [_parse_obj_face_vertex(tok, n_verts) for tok in parts[1:]]
+            faces.extend(_fan_triangulate(face_indices))
+        elif kw in _OBJ_IGNORED_KEYWORDS:
+            continue
+        else:
+            raise MeshIOError(f"Unsupported or malformed OBJ directive: {content!r}")
+
+    if not vertices:
+        raise MeshIOError(f"OBJ file contains 0 vertices: {path}")
+    if not faces:
+        raise MeshIOError(f"OBJ file contains 0 faces: {path}")
+
+    return _finalize_mesh(np.asarray(vertices, dtype=np.float64), np.asarray(faces, dtype=np.int64))
+
+
+def load_mesh(path: str | os.PathLike[str] | PurePath) -> tuple[np.ndarray, np.ndarray]:
+    """Load an STL, PLY, or OBJ triangle mesh without altering coordinate units.
+
+    Supports:
+    - STL: ASCII and binary (distinguished via ``84 + 50 * n_tri == file_size``
+      so binary headers beginning with ``b"solid "`` are parsed accurately).
+      Exact duplicate coordinates in STL triangle soup are deterministically
+      deduplicated so shared edges remain connected for :mod:`ivn.mesh_qc`.
+    - PLY: ``ascii``, ``binary_little_endian``, and ``binary_big_endian`` with
+      polygon fan triangulation.
+    - OBJ: ``v`` vertices (including optional ``w``), ``f`` faces with
+      ``v/vt/vn`` or ``v//vn`` syntax, negative 1-based indices, and polygon fan
+      triangulation.
+
+    Returns ``(vertices, faces)`` with ``vertices`` of shape ``(N, 3)`` and
+    dtype ``np.float64``, and ``faces`` of shape ``(M, 3)`` and dtype ``np.int64``.
+    Raises :class:`MeshIOError` on invalid files or malformed mesh data.
+    """
+    resolved = _normalize_path(path)
+    ext = resolved.suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise MeshIOError(
+            f"Unsupported mesh extension {resolved.suffix!r}; expected one of {sorted(SUPPORTED_EXTENSIONS)}"
+        )
+    if ext == ".stl":
+        return _load_stl(resolved)
+    if ext == ".ply":
+        return _load_ply(resolved)
+    return _load_obj(resolved)
+
+
+def load_and_qc_mesh(
+    path: str | os.PathLike[str] | PurePath,
+    **qc_kwargs: Any,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Load a mesh with :func:`load_mesh` and validate it via :func:`ivn.mesh_qc.check_mesh`."""
+    vertices, faces = load_mesh(path)
+    qc = check_mesh(vertices, faces, **qc_kwargs)
+    return vertices, faces, qc

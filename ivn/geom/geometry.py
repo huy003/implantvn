@@ -8,16 +8,14 @@ Nguyên tắc:
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 from scipy import ndimage
 
 from .dicom_io import Volume
-
-
-class GeometryError(Exception):
-    pass
+from .grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
 
 
 @dataclass(frozen=True)
@@ -37,11 +35,50 @@ class Implant:
         return v / np.linalg.norm(v)
 
 
-def _check_grid(mask: np.ndarray, vol: Volume, name: str) -> None:
-    if mask.shape != vol.data.shape:
-        raise GeometryError(f"{name}: shape {mask.shape} khác volume {vol.data.shape}")
-    if mask.dtype != bool:
-        raise GeometryError(f"{name}: phải là mask bool")
+def _unpack_mask(
+    mask: LabelMap | np.ndarray,
+    vol: Volume,
+    name: str,
+    mask_affine: np.ndarray | None = None,
+    *,
+    require_bool: bool = True,
+) -> np.ndarray:
+    """Giải gói mask (``LabelMap`` hoặc ``ndarray`` + ``mask_affine``) và xác thực lưới.
+
+    - Nếu ``mask`` là ``LabelMap``: kiểm tra ``mask.affine`` khớp ``vol.affine`` (và nếu
+      ``mask_affine`` cũng được truyền thì phải hợp lệ và khớp ``mask.affine``).
+    - Nếu ``mask`` là ``np.ndarray`` trần và có ``mask_affine``: kiểm tra ``mask_affine``
+      hợp lệ và khớp ``vol.affine``.
+    - Nếu ``mask`` là ``np.ndarray`` trần không kèm ``mask_affine``: đường tương thích ngược
+      (phát ``DeprecationWarning``), vẫn kiểm tra ``vol.affine``, shape và dtype.
+    """
+    if isinstance(mask, LabelMap):
+        if mask_affine is not None:
+            assert_affine_matches(mask_affine, mask.affine, f"{name} (mask_affine vs LabelMap)")
+        assert_affine_matches(mask.affine, vol.affine, name)
+        arr = mask.data
+    else:
+        if not isinstance(mask, np.ndarray):
+            raise GeometryError(
+                f"{name}: phải là LabelMap hoặc numpy.ndarray, nhận {type(mask).__name__}"
+            )
+        if mask_affine is not None:
+            assert_affine_matches(mask_affine, vol.affine, name)
+        else:
+            validate_voxel_affine(vol.affine, name="volume.affine")
+            warnings.warn(
+                f"{name}: truyền ndarray trần không kèm affine đã lỗi thời; "
+                "hãy bọc bằng LabelMap hoặc truyền *_affine tường minh.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+        arr = mask
+
+    if arr.shape != vol.data.shape:
+        raise GeometryError(f"{name}: shape {arr.shape} khác volume {vol.data.shape}")
+    if require_bool and arr.dtype != np.dtype(bool):
+        raise GeometryError(f"{name}: phải là mask bool, nhận {arr.dtype}")
+    return arr
 
 
 def _orthonormal(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -66,27 +103,38 @@ def implant_surface_points(imp: Implant, step_mm: float = 0.1) -> np.ndarray:
     return np.concatenate([side.reshape(-1, 3), caps])
 
 
-def clearance_to_structure(imp: Implant, structure: np.ndarray, vol: Volume,
-                           *, error_budget_mm: float, structure_name: str) -> dict:
+def clearance_to_structure(
+    imp: Implant,
+    structure: LabelMap | np.ndarray,
+    vol: Volume,
+    *,
+    error_budget_mm: float,
+    structure_name: str,
+    mask_affine: np.ndarray | None = None,
+) -> dict:
     """Khoảng cách nhỏ nhất từ bề mặt implant tới bề mặt cấu trúc (mm).
 
+    ``structure`` nên là ``LabelMap`` (hoặc ``ndarray`` bool kèm ``mask_affine``) trên cùng
+    lưới (shape + affine) với ``vol``. Lệch affine hoặc shape sẽ raise ``GeometryError``.
     distance field = EDT (mm, theo spacing thật) tới tâm voxel thuộc cấu trúc;
     trừ nửa voxel để xấp xỉ bề mặt mask. error_budget_mm là bắt buộc — báo cáo cả
     giá trị đo và giá trị sau khi trừ ngân sách sai số.
     """
-    _check_grid(structure, vol, structure_name)
-    if not structure.any():
+    struct_mask = _unpack_mask(
+        structure, vol, structure_name, mask_affine=mask_affine, require_bool=True
+    )
+    if not struct_mask.any():
         raise GeometryError(f"{structure_name}: mask rỗng — không thể đo, không được báo 'an toàn'")
     sx, sy, sz = vol.spacing
-    dist = ndimage.distance_transform_edt(~structure, sampling=(sz, sy, sx))
+    dist = ndimage.distance_transform_edt(~struct_mask, sampling=(sz, sy, sx))
     pts = implant_surface_points(imp)
     ijk = vol.lps_to_index(pts)
     shape = np.array(vol.data.shape)[::-1]  # (ni, nj, nk)
     if np.any(ijk < 0) or np.any(ijk > shape - 1):
         raise GeometryError("Implant nằm (một phần) ngoài FOV — không đo")
     d = ndimage.map_coordinates(dist, ijk[:, ::-1].T, order=1)
-    surface_hit = ndimage.map_coordinates(structure.astype(np.uint8), ijk[:, ::-1].T, order=0).any()
-    interior_hit = _structure_inside_implant(imp, structure, vol)
+    surface_hit = ndimage.map_coordinates(struct_mask.astype(np.uint8), ijk[:, ::-1].T, order=0).any()
+    interior_hit = _structure_inside_implant(imp, struct_mask, vol)
     collision = bool(surface_hit or interior_hit)
     half_voxel = 0.5 * max(vol.spacing)
     measured = 0.0 if collision else max(0.0, float(d.min() - half_voxel))
@@ -126,23 +174,41 @@ def _structure_inside_implant(imp: Implant, structure: np.ndarray, vol: Volume) 
     return bool(np.any((t >= 0) & (t <= imp.length_mm) & (radial <= r)))
 
 
-def width_profile(bone: np.ndarray, vol: Volume, imp: Implant, bl_dir_lps,
-                  depths_mm, *, step_mm: float = 0.05, max_half_mm: float = 15.0) -> list[dict]:
-    """Chiều rộng xương theo hướng ngoài–trong (bl_dir), trực giao trục implant, tại nhiều độ sâu."""
-    _check_grid(bone, vol, "bone")
+def width_profile(
+    bone: LabelMap | np.ndarray,
+    vol: Volume,
+    imp: Implant,
+    bl_dir_lps,
+    depths_mm,
+    *,
+    step_mm: float = 0.05,
+    max_half_mm: float = 15.0,
+    mask_affine: np.ndarray | None = None,
+) -> list[dict]:
+    """Chiều rộng xương theo hướng ngoài–trong (bl_dir), trực giao trục implant, tại nhiều độ sâu.
+
+    ``bone`` nên là ``LabelMap`` (hoặc ``ndarray`` bool kèm ``mask_affine``) trùng lưới ``vol``.
+    Fail closed: khi điểm trục tại một độ sâu nằm ngoài xương, trả ``width_mm=None`` và
+    ``axis_in_bone=False`` (không bao giờ trả 0.0).
+    """
+    bone_mask = _unpack_mask(bone, vol, "bone", mask_affine=mask_affine, require_bool=True)
     bl = np.asarray(bl_dir_lps, float)
     bl = bl - np.dot(bl, imp.axis) * imp.axis   # chiếu về mặt phẳng trực giao trục
-    bl /= np.linalg.norm(bl)
+    norm_bl = float(np.linalg.norm(bl))
+    if not np.isfinite(norm_bl) or norm_bl <= 1e-9:
+        raise GeometryError("bl_dir_lps không hợp lệ hoặc song song trục implant")
+    bl /= norm_bl
+    bone_u8 = bone_mask.astype(np.uint8)
     ts = np.arange(-max_half_mm, max_half_mm + step_mm / 2, step_mm)
     out = []
     for dep in depths_mm:
         c = np.array(imp.entry_lps) + dep * imp.axis
         pts = c + ts[:, None] * bl
         ijk = vol.lps_to_index(pts)
-        vals = ndimage.map_coordinates(bone.astype(np.uint8), ijk[:, ::-1].T, order=0, cval=0)
+        vals = ndimage.map_coordinates(bone_u8, ijk[:, ::-1].T, order=0, cval=0)
         mid = len(ts) // 2
         if not vals[mid]:
-            out.append({"depth_mm": dep, "width_mm": 0.0, "axis_in_bone": False})
+            out.append({"depth_mm": dep, "width_mm": None, "axis_in_bone": False})
             continue
         lo = mid
         while lo > 0 and vals[lo - 1]:
@@ -161,9 +227,15 @@ def width_deficit(profile: list[dict], implant_diameter_mm: float, min_wall_mm: 
 
     min_wall_mm KHÔNG có mặc định: phải do bác sĩ cấu hình theo hãng trụ/ca.
     Đây là thiếu hụt hình học so với một phương án, không phải chỉ định ghép.
+    Fail closed: nếu ``width_mm`` là ``None`` thì ``deficit_mm`` là ``None``.
     """
     req = implant_diameter_mm + 2 * min_wall_mm
-    return [{**p, "required_mm": req, "deficit_mm": round(max(0.0, req - p["width_mm"]), 3)} for p in profile]
+    out = []
+    for p in profile:
+        w = p["width_mm"]
+        deficit = None if (w is None or p.get("axis_in_bone") is False) else round(max(0.0, req - w), 3)
+        out.append({**p, "required_mm": req, "deficit_mm": deficit})
+    return out
 
 
 def rasterize_occupancy(region_fn, vol: Volume, bbox_lps, supersample: int = 5) -> np.ndarray:
@@ -200,32 +272,57 @@ def rasterize_occupancy(region_fn, vol: Volume, bbox_lps, supersample: int = 5) 
     return occ
 
 
-def planned_augmentation(target_bone: np.ndarray, current_bone: np.ndarray, vol: Volume,
-                         roi: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
+def planned_augmentation(
+    target_bone: LabelMap | np.ndarray,
+    current_bone: LabelMap | np.ndarray,
+    vol: Volume,
+    roi: LabelMap | np.ndarray | None = None,
+    *,
+    target_affine: np.ndarray | None = None,
+    current_affine: np.ndarray | None = None,
+    roi_affine: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict]:
     """PlannedAugmentation = TargetBone \\ CurrentBone (trong ROI).
 
-    target_bone: mask bool HOẶC occupancy float [0,1] (khuyến nghị — xem rasterize_occupancy).
-    current_bone: mask bool từ segmentation đã duyệt.
+    ``target_bone``: ``LabelMap`` bool HOẶC occupancy float [0, 1] kèm ``target_affine``
+    (khuyến nghị — xem ``rasterize_occupancy``).
+    ``current_bone``: ``LabelMap`` bool (hoặc ``ndarray`` bool kèm ``current_affine``) từ
+    segmentation đã duyệt.
+    ``roi``: tùy chọn, ``LabelMap`` bool (hoặc ``ndarray`` bool kèm ``roi_affine``).
     """
-    _check_grid(current_bone, vol, "current_bone")
-    if target_bone.shape != vol.data.shape:
-        raise GeometryError(f"target_bone: shape {target_bone.shape} khác volume {vol.data.shape}")
-    tgt = target_bone.astype(np.float32)
-    if tgt.min() < 0 or tgt.max() > 1:
+    curr_mask = _unpack_mask(
+        current_bone, vol, "current_bone", mask_affine=current_affine, require_bool=True
+    )
+    target_arr = _unpack_mask(
+        target_bone, vol, "target_bone", mask_affine=target_affine, require_bool=False
+    )
+    if not (
+        target_arr.dtype == np.dtype(bool)
+        or np.issubdtype(target_arr.dtype, np.floating)
+        or np.issubdtype(target_arr.dtype, np.integer)
+    ):
+        raise GeometryError(
+            f"target_bone: phải là mask bool hoặc occupancy số thực [0, 1], nhận {target_arr.dtype}"
+        )
+    tgt = target_arr.astype(np.float32)
+    if not np.all(np.isfinite(tgt)) or tgt.min() < 0 or tgt.max() > 1:
         raise GeometryError("target_bone occupancy ngoài [0,1]")
-    frac = tgt * (~current_bone)
+    frac = tgt * (~curr_mask)
+    roi_mask: np.ndarray | None = None
     if roi is not None:
-        _check_grid(roi, vol, "roi")
-        frac = frac * roi
-    removed = current_bone & (tgt < 0.5)
-    if roi is not None:
-        removed &= roi
+        roi_mask = _unpack_mask(roi, vol, "roi", mask_affine=roi_affine, require_bool=True)
+        frac = frac * roi_mask
+    elif roi_affine is not None:
+        raise GeometryError("roi_affine được truyền nhưng roi là None")
+    removed = curr_mask & (tgt < 0.5)
+    if roi_mask is not None:
+        removed &= roi_mask
     sx, sy, sz = vol.spacing
     vv = sx * sy * sz
     aug = frac >= 0.5
     mm3 = float(frac.sum()) * vv
     # Biên bất định: mặt tiếp giáp với xương hiện hữu (mask nhị phân) lệch tới ±1/2 voxel.
-    edge = aug & ndimage.binary_dilation(current_bone)
+    edge = aug & ndimage.binary_dilation(curr_mask)
     unc = 0.5 * float(edge.sum()) * vv
     return aug, {
         "voxel_count": int(aug.sum()),
