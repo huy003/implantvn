@@ -1,8 +1,7 @@
-"""Contract DE-01b hardening tests (Step 1 of A7-01F, Carbon).
+"""Contract DE-01b hardening tests (Step 1 of A7-01F, Carbon; xfail removed in Step 2, Neon).
 
 Reproduces blocking bugs reported in I014R and I014N for Decision Engine.
-Every test is marked ``@pytest.mark.xfail(strict=True)`` until Step 2 (Neon)
-implements the fixes on ``wp/A7-01F``. All data is 100% SYNTHETIC.
+All data is 100% SYNTHETIC.
 """
 from __future__ import annotations
 
@@ -22,11 +21,6 @@ from ivn.decision import (
 )
 from ivn.decision.pareto import dominates, non_dominated_sort
 from ivn.knowledge import PlanTolerance
-
-XFAIL_STEP2 = pytest.mark.xfail(
-    strict=True,
-    reason="A7-01F step 2 not implemented yet",
-)
 
 AX = (0.0, 0.0, -1.0)
 REVIEWER = "SYNTHETIC-REVIEWER-1"
@@ -68,7 +62,6 @@ def _cand(cid, cost=20.0, inv=2.0, axis_dev=5.0, clr=3.0, cat=True, **extra):
     return Candidate(cid, _plan(), metrics)
 
 
-@XFAIL_STEP2
 def test_nonfinite_constraint_metrics_rejected_fail_closed():
     cfg = _cfg(
         constraints=(
@@ -91,7 +84,6 @@ def test_nonfinite_constraint_metrics_rejected_fail_closed():
     assert r.presented == ["GOOD"]
 
 
-@XFAIL_STEP2
 def test_bool_constraint_metrics_reject_candidate_without_crashing():
     cfg = _cfg(
         constraints=(
@@ -108,7 +100,6 @@ def test_bool_constraint_metrics_reject_candidate_without_crashing():
     assert r.pareto == ["GOOD"]
 
 
-@XFAIL_STEP2
 @pytest.mark.parametrize("bad_val", [float("-inf"), float("inf")])
 def test_inf_in_objective_metrics_rejected_and_never_enters_front_1(bad_val):
     cfg_min = _cfg()
@@ -134,7 +125,6 @@ def test_inf_in_objective_metrics_rejected_and_never_enters_front_1(bad_val):
     assert r_max.pareto == ["GOOD"]
 
 
-@XFAIL_STEP2
 def test_pareto_helpers_reject_length_mismatch_and_nonfinite():
     with pytest.raises((DecisionError, ValueError)):
         dominates((1.0, 2.0), (1.0,))
@@ -144,7 +134,6 @@ def test_pareto_helpers_reject_length_mismatch_and_nonfinite():
         non_dominated_sort({"a": (float("-inf"), 1.0), "b": (1.0, 1.0)})
 
 
-@XFAIL_STEP2
 def test_numpy_finite_scalars_accepted_in_constraints_and_objectives():
     cfg = _cfg(
         constraints=(
@@ -177,7 +166,6 @@ def test_numpy_finite_scalars_accepted_in_constraints_and_objectives():
     assert r.dominated_by["B"] == ["A"]
 
 
-@XFAIL_STEP2
 def test_constraint_value_rejects_nonfinite_and_bool():
     for op in ("<=", ">=", "<", ">"):
         for bad in (float("inf"), float("-inf"), float("nan"), np.float32("nan"), np.float32("inf"), True, False):
@@ -192,7 +180,6 @@ def test_constraint_value_rejects_nonfinite_and_bool():
     assert c_bool.value is True
 
 
-@XFAIL_STEP2
 def test_implant_plan_rejects_nonfinite_bool_and_negative_graft():
     for bad in (float("inf"), float("-inf"), float("nan"), True, False):
         with pytest.raises(DecisionError):
@@ -211,7 +198,6 @@ def test_implant_plan_rejects_nonfinite_bool_and_negative_graft():
         _plan(graft="none", gv=False)
 
 
-@XFAIL_STEP2
 def test_eq_ne_strict_typing_and_wrong_type_metric_isolation():
     cfg = _cfg(
         constraints=(
@@ -249,7 +235,6 @@ def test_eq_ne_strict_typing_and_wrong_type_metric_isolation():
     assert r.presented == ["GOOD"]
 
 
-@XFAIL_STEP2
 def test_approved_by_allowlist_accepts_synthetic_reviewer_and_rejects_unlisted():
     cfg = _cfg(approved_by=REVIEWER)
     assert cfg.approved_by == REVIEWER
@@ -272,7 +257,6 @@ def test_approved_by_allowlist_accepts_synthetic_reviewer_and_rejects_unlisted()
             PlanTolerance(0.5, 3.0, 0.0, 0.0, approved_by=unlisted)
 
 
-@XFAIL_STEP2
 def test_approved_by_rejects_none_and_string_none():
     for bad in (None, "", "   ", "None", "none", "null"):
         with pytest.raises(DecisionError):
@@ -288,7 +272,6 @@ def test_approved_by_rejects_none_and_string_none():
             PlanTolerance(0.5, 3.0, 0.0, 0.0, approved_by=bad)
 
 
-@XFAIL_STEP2
 @pytest.mark.parametrize(
     "ai_name",
     [
@@ -318,7 +301,6 @@ def test_approved_by_rejects_ai_denylist_names(ai_name):
         PlanTolerance(0.5, 3.0, 0.0, 0.0, approved_by=ai_name)
 
 
-@XFAIL_STEP2
 def test_presented_tie_break_by_candidate_id_regardless_of_input_order():
     cfg = _cfg()
     a = _cand("A", 15, 1, 15)
@@ -337,7 +319,6 @@ def test_presented_tie_break_by_candidate_id_regardless_of_input_order():
     assert r_yx.presented == ["X", "Y"]
 
 
-@XFAIL_STEP2
 def test_presented_and_fronts_permutation_invariant():
     cfg = _cfg()
     # Front 1: C and A (neither dominates the other; each dominates both D and B -> n_dominates=2)

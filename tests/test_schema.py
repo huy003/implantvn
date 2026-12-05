@@ -451,7 +451,7 @@ def test_integration_with_pipeline_decision_and_cost(tmp_path: Path):
     )
     dcfg = DecisionConfig(
         version="cfg-test-1",
-        approved_by="dr_implant",
+        approved_by="SYNTHETIC-REVIEWER-1",
         constraints=(Constraint("c1", "clearance_canal_mm", ">=", 2.0, source="demo_test"),),
         objectives=(Objective("clearance_canal_mm", "max"), Objective("graft_volume_mm3", "min")),
     )

@@ -1,9 +1,7 @@
-"""Contract DE-02b hardening tests (Step 1 of A7-01F, Carbon).
+"""Contract DE-02b hardening tests (Step 1 of A7-01F, Carbon; xfail removed in Step 2, Neon).
 
 Reproduces blocking bugs reported in I014R and I014N for Expert Knowledge Base
-and evaluation metrics. Every test is marked ``@pytest.mark.xfail(strict=True)``
-until Step 2 (Neon) implements the fixes on ``wp/A7-01F``.
-All data is 100% SYNTHETIC.
+and evaluation metrics. All data is 100% SYNTHETIC.
 """
 from __future__ import annotations
 
@@ -28,11 +26,6 @@ from ivn.decision import (
 from ivn.knowledge import KnowledgeBase, KnowledgeError, PlanTolerance, plan_deltas
 from ivn.knowledge.corrections import angle_deg, changed_fields
 from ivn.knowledge.evaluation import agreement_at_k, constraint_violation_rate, evaluation_report
-
-XFAIL_STEP2 = pytest.mark.xfail(
-    strict=True,
-    reason="A7-01F step 2 not implemented yet",
-)
 
 AX = (0.0, 0.0, -1.0)
 REVIEWER = "SYNTHETIC-REVIEWER-1"
@@ -91,7 +84,6 @@ def _proposal(kb, case="SYN-001", cands=None, cfg=None):
     return rid, cs
 
 
-@XFAIL_STEP2
 def test_angle_deg_1000_oblique_axes_json_roundtrip_accepted(tmp_path):
     rng = random.Random(42)
     axes = []
@@ -132,7 +124,6 @@ def test_angle_deg_1000_oblique_axes_json_roundtrip_accepted(tmp_path):
         assert out["changed"] == []
 
 
-@XFAIL_STEP2
 def test_angle_deg_rejects_zero_and_nonfinite_vectors():
     for bad in (
         (0.0, 0.0, 0.0),
@@ -146,7 +137,6 @@ def test_angle_deg_rejects_zero_and_nonfinite_vectors():
             angle_deg((0.0, 0.0, -1.0), bad)
 
 
-@XFAIL_STEP2
 def test_plan_tolerance_rejects_nonfinite_and_bool():
     for bad in (float("nan"), float("inf"), float("-inf"), True, False):
         with pytest.raises((DecisionError, KnowledgeError, ValueError)):
@@ -159,7 +149,6 @@ def test_plan_tolerance_rejects_nonfinite_and_bool():
             PlanTolerance(0.5, 3.0, 0.0, bad, approved_by=REVIEWER)
 
 
-@XFAIL_STEP2
 def test_reasons_text_none_and_blank_rejected(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     rid, cs = _proposal(kb)
@@ -188,7 +177,6 @@ def test_reasons_text_none_and_blank_rejected(tmp_path):
             )
 
 
-@XFAIL_STEP2
 def test_graft_volume_none_to_float_and_back_detected_and_requires_reason(tmp_path):
     for gv_ai, gv_app, tag in ((None, 200.0, "NONE-TO-NUM"), (200.0, None, "NUM-TO-NONE")):
         kb = KnowledgeBase(tmp_path / f"ekb_{tag}.jsonl")
@@ -231,7 +219,6 @@ def test_graft_volume_none_to_float_and_back_detected_and_requires_reason(tmp_pa
         assert any("graft_volume" in f for f in out["changed"])
 
 
-@XFAIL_STEP2
 def test_catalog_ref_change_detected_and_requires_reason(tmp_path):
     for ref_ai, ref_app, tag in ((None, "CAT-001", "NONE-TO-REF"), ("CAT-001", "CAT-002", "REF-TO-REF")):
         kb = KnowledgeBase(tmp_path / f"ekb_{tag}.jsonl")
@@ -272,7 +259,6 @@ def test_catalog_ref_change_detected_and_requires_reason(tmp_path):
         assert any("catalog_ref" in f for f in out["changed"])
 
 
-@XFAIL_STEP2
 @pytest.mark.parametrize(
     "pii_key",
     [
@@ -318,7 +304,6 @@ def test_pii_keys_blocked_vietnamese_dicom_and_nested_lists(tmp_path, pii_key):
         )
 
 
-@XFAIL_STEP2
 def test_pii_keys_blocked_in_proposal_nested_list_metrics(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     c = Candidate(
@@ -338,7 +323,6 @@ def test_pii_keys_blocked_in_proposal_nested_list_metrics(tmp_path):
         kb.record_proposal(case_ref="SYN-PII-PROP", site_fdi=46, candidates=[c], result=decide([c], cfg), config=cfg)
 
 
-@XFAIL_STEP2
 def test_int_dict_key_in_outcome_rejected_before_writing(tmp_path):
     p = tmp_path / "ekb.jsonl"
     kb = KnowledgeBase(p)
@@ -363,7 +347,6 @@ def test_int_dict_key_in_outcome_rejected_before_writing(tmp_path):
     kb.verify()
 
 
-@XFAIL_STEP2
 def test_verify_returns_count_and_last_hash_tuple(tmp_path):
     p = tmp_path / "ekb.jsonl"
     kb = KnowledgeBase(p)
@@ -384,7 +367,6 @@ def test_verify_returns_count_and_last_hash_tuple(tmp_path):
     assert h2 == last_ev["hash"]
 
 
-@XFAIL_STEP2
 @pytest.mark.parametrize(
     "tamper_mode",
     [
@@ -435,7 +417,6 @@ def test_records_and_verify_raise_knowledge_error_on_tampered_file(tmp_path, tam
         kb.verify()
 
 
-@XFAIL_STEP2
 def test_kb_writes_lf_only_under_simulated_windows_crlf(tmp_path, monkeypatch):
     p = tmp_path / "ekb.jsonl"
     kb = KnowledgeBase(p)
@@ -488,7 +469,6 @@ def test_kb_writes_lf_only_under_simulated_windows_crlf(tmp_path, monkeypatch):
     assert raw.count(b"\n") == 3
 
 
-@XFAIL_STEP2
 def test_record_review_and_followup_enforce_reviewer_allowlist_and_ai_denylist(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     rid, cs = _proposal(kb, case="SYN-REV-1")
@@ -542,7 +522,6 @@ def test_record_review_and_followup_enforce_reviewer_allowlist_and_ai_denylist(t
             kb.record_followup(rid, by=bad, date="2027-03-01", outcome={"ok": True})
 
 
-@XFAIL_STEP2
 def test_case_ref_trailing_newline_and_bool_minutes_rejected(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     with pytest.raises(KnowledgeError):
@@ -571,7 +550,6 @@ def test_case_ref_trailing_newline_and_bool_minutes_rejected(tmp_path):
         )
 
 
-@XFAIL_STEP2
 def test_duplicate_flagged_violation_ids_rejected_and_rate_bounded(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     cands = [_cand("C-1", cost=15, inv=1, axis_dev=5)]
@@ -610,7 +588,6 @@ def test_duplicate_flagged_violation_ids_rejected_and_rate_bounded(tmp_path):
     assert 0.0 <= cv["rate"] <= 1.0
 
 
-@XFAIL_STEP2
 def test_agreement_at_k_counts_rejected_all_none_in_denominator(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     r0, cs = _proposal(kb, case="SYN-ACC-0")
@@ -645,7 +622,6 @@ def test_agreement_at_k_counts_rejected_all_none_in_denominator(tmp_path):
     assert rep["agreement"]["top1"]["rate"] == pytest.approx(0.2)
 
 
-@XFAIL_STEP2
 def test_evaluation_report_accepts_single_pass_generator(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     r1, cs = _proposal(kb, case="SYN-GEN-1")
@@ -690,7 +666,6 @@ def test_evaluation_report_accepts_single_pass_generator(tmp_path):
     assert rep_gen == rep_list
 
 
-@XFAIL_STEP2
 def test_agreement_at_k_rejects_invalid_k(tmp_path):
     kb = KnowledgeBase(tmp_path / "ekb.jsonl")
     rid, cs = _proposal(kb)

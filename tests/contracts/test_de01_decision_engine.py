@@ -16,7 +16,7 @@ def plan(kind="standard", d=4.0, L=10.0, p=(0.0, 0.0, 0.0), ax=AX, graft="none",
 
 # Ngưỡng dưới đây CHỈ cho test (synthetic), không phải ngưỡng lâm sàng.
 CFG = DecisionConfig.from_dict({
-    "version": "SYNTH-1", "approved_by": "test-clinician",
+    "version": "SYNTH-1", "approved_by": "SYNTHETIC-REVIEWER-1",
     "constraints": [{"id": "C-IAN", "metric": "clearance_ian_mm", "op": ">=", "value": 2.0, "source": "test"},
                     {"id": "C-CAT", "metric": "in_catalog", "op": "==", "value": True, "source": "test"}],
     "objectives": [{"metric": "cost_mvnd", "sense": "min"},
@@ -77,7 +77,7 @@ def test_identical_vectors_are_both_kept():
 
 
 def test_max_sense():
-    cfg = DecisionConfig("v", "dr", (), (Objective("bone_contact", "max"), Objective("cost", "min")))
+    cfg = DecisionConfig("v", "SYNTHETIC-REVIEWER-1", (), (Objective("bone_contact", "max"), Objective("cost", "min")))
     cs = [Candidate("P", plan(), {"bone_contact": 0.9, "cost": 20}),
           Candidate("Q", plan(), {"bone_contact": 0.8, "cost": 20}),
           Candidate("R", plan(), {"bone_contact": 0.7, "cost": 10})]
@@ -117,7 +117,7 @@ def test_config_requires_threshold_source_and_numeric_value():
     with pytest.raises(DecisionError, match="ngưỡng số"):
         Constraint("C1", "clearance_ian_mm", ">=", "2", source="x")
     with pytest.raises(DecisionError, match="mục tiêu"):
-        DecisionConfig("v", "dr", (), ())
+        DecisionConfig("v", "SYNTHETIC-REVIEWER-1", (), ())
 
 
 def test_plan_geometry_analytic():
