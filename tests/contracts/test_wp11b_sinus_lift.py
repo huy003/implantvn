@@ -87,6 +87,79 @@ def _extract_graft_bool_and_affine(graft_mask: object) -> tuple[np.ndarray, np.n
     return arr, aff
 
 
+def _extract_graft_coords_lps(graft_mask: object, vol: Volume) -> tuple[np.ndarray, int]:
+    """Return voxel center coordinates (N, 3) in CBCT_LPS and voxel count without dense 600^3 allocation."""
+    assert hasattr(graft_mask, "affine"), "graft_mask must carry .affine"
+    aff = np.asarray(graft_mask.affine, dtype=np.float64)
+    assert aff.shape == (4, 4)
+    assert np.allclose(aff, vol.affine, atol=1e-6)
+    assert graft_mask.shape == vol.data.shape  # type: ignore[attr-defined]
+
+    if isinstance(graft_mask, CroppedMask):
+        assert graft_mask.data.dtype == bool and graft_mask.data.ndim == 3
+        gk, gj, gi = np.nonzero(graft_mask.data)
+        ok, oj, oi = graft_mask.offset_kji
+        pts = vol.index_to_lps(np.c_[gi + oi, gj + oj, gk + ok])
+        return pts, int(gk.size)
+    if isinstance(graft_mask, LabelMap):
+        arr = graft_mask.data
+    else:
+        arr = np.asarray(graft_mask, dtype=bool)
+    assert arr.dtype == bool and arr.ndim == 3
+    gk, gj, gi = np.nonzero(arr)
+    pts = vol.index_to_lps(np.c_[gi, gj, gk])
+    return pts, int(gk.size)
+
+
+def _assert_graft_mask_geometry(
+    res: SinusLiftResult,
+    vol: Volume,
+    spec: SinusLiftPlanSpec,
+    bone_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Assert graft_mask voxel volume consistency, zero bone overlap, footprint, and dome/cylinder profile."""
+    pts, n_vox = _extract_graft_coords_lps(res.graft_mask, vol)
+    assert n_vox > 0, "graft_mask must be non-empty"
+
+    vv = float(np.prod(vol.spacing))
+    vox_vol_mm3 = float(n_vox) * vv
+    assert abs(vox_vol_mm3 - res.planned_volume_mm3) <= max(
+        res.discretization_uncertainty_mm3, 0.25 * res.planned_volume_mm3
+    )
+    assert abs(vox_vol_mm3 - res.planned_volume_mm3) <= 0.25 * res.planned_volume_mm3
+    assert 0.0 < res.discretization_uncertainty_mm3 < 0.5 * res.planned_volume_mm3
+
+    if bone_mask is not None:
+        if isinstance(res.graft_mask, CroppedMask):
+            assert not (bone_mask[res.graft_mask.bbox_slices] & res.graft_mask.data).any()
+        else:
+            dense, _ = _extract_graft_bool_and_affine(res.graft_mask)
+            assert not (dense & bone_mask).any()
+
+    p0 = np.asarray(spec.site_lps, dtype=np.float64)
+    a_hat = np.asarray(spec.axis_lps, dtype=np.float64)
+    a_hat = a_hat / np.linalg.norm(a_hat)
+    rel = pts - p0[None, :]
+    w = rel @ a_hat
+    r = np.linalg.norm(rel - w[:, None] * a_hat[None, :], axis=1)
+
+    max_sp = float(max(vol.spacing))
+    assert float(r.max()) <= spec.lift_radius_mm + 0.5 * max_sp + 1e-6
+
+    r_center = min(0.8, 0.5 * spec.lift_radius_mm)
+    r_rim = 0.75 * spec.lift_radius_mm
+    h_center = (float(np.count_nonzero(r <= r_center)) * vv) / (math.pi * (r_center ** 2))
+    h_rim = (float(np.count_nonzero(r >= r_rim)) * vv) / (
+        math.pi * ((spec.lift_radius_mm ** 2) - (r_rim ** 2))
+    )
+    assert h_center >= 0.75 * spec.elevation_height_mm
+    if spec.shape == "dome":
+        assert h_rim < 0.55 * spec.elevation_height_mm
+    elif spec.shape == "cylinder":
+        assert h_rim >= 0.75 * spec.elevation_height_mm
+    return pts
+
+
 @pytest.fixture(scope="module")
 def sinus_no_mucosa(tmp_path_factory):
     d = tmp_path_factory.mktemp("sinus_lift_no_mucosa")
@@ -192,6 +265,8 @@ def test_sinus_lift_stub_contract_zero_clinical_thresholds_and_py39_dataclasses(
         "discretization_uncertainty_mm3",
         "elevation_height_mm",
         "residual_bone_height_mm",
+        "rbh_after_budget_mm",
+        "error_budget_mm",
         "approach",
         "graft_mask",
         "not_a_biological_prediction",
@@ -252,16 +327,6 @@ def test_sinus_lift_stub_contract_zero_clinical_thresholds_and_py39_dataclasses(
         if not name.startswith("_") and isinstance(val, (int, float))
     ]
     assert numeric_consts == []
-
-    # Stub must explicitly raise NotImplementedError pointing to A6-01b.
-    with pytest.raises(NotImplementedError, match="A6-01b"):
-        simulate_sinus_lift(
-            None,  # type: ignore[arg-type]
-            None,  # type: ignore[arg-type]
-            None,  # type: ignore[arg-type]
-            spec,
-            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
-        )
 
     # Verify Python 3.9 AST compatibility of ivn/sinus_lift.py.
     src_path = Path(sl_mod.__file__)
@@ -390,17 +455,14 @@ def test_contract_cylinder_and_dome_volumes_no_mucosa(
         assert res.residual_bone_height_mm == pytest.approx(
             gt["gt_rbh_mm"], abs=THAM_SO_MO_RBH_TOL_MM
         )
+        assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
+        assert res.rbh_after_budget_mm == pytest.approx(
+            res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
+        )
         assert res.not_a_biological_prediction is True
         assert isinstance(res.note, str) and len(res.note.strip()) > 0
 
-        graft_arr, graft_aff = _extract_graft_bool_and_affine(res.graft_mask)
-        assert np.allclose(graft_aff, vol.affine, atol=1e-6)
-        assert graft_arr.shape == vol.data.shape
-        assert graft_arr.any()
-        assert not (graft_arr & gt["bone_mask"]).any()
-
-        kk, jj, ii = np.nonzero(graft_arr)
-        pts = vol.index_to_lps(np.c_[ii, jj, kk])
+        pts = _assert_graft_mask_geometry(res, vol, spec, bone_mask=gt["bone_mask"])
         floors = PS.sinus_floor_z(pts[:, 0], pts[:, 1])
         assert np.all(pts[:, 2] > floors - 1e-6)
         assert np.all(pts[:, 2] <= PS.SINUS_ROOF_Z + 1e-6)
@@ -416,6 +478,7 @@ def test_contract_thick_mucosa_invariance(
     """Contract 2: Thickened mucosa (4.0 mm) preserves planned volume & RBH (bony floor anchor)."""
     gt0 = sinus_no_mucosa["gt"]
     gt4 = sinus_thick_mucosa["gt"]
+    vol4 = sinus_thick_mucosa["vol"]
     expected_mm3 = _analytic_volume_mm3(
         shape, THAM_SO_MO_LIFT_RADIUS_MM, THAM_SO_MO_LIFT_HEIGHT_MM
     )
@@ -439,7 +502,7 @@ def test_contract_thick_mucosa_invariance(
         res4 = simulate_sinus_lift(
             sinus_thick_mucosa[bone_key],
             sinus_thick_mucosa[air_key],
-            sinus_thick_mucosa["vol"],
+            vol4,
             spec,
             error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
         )
@@ -455,16 +518,28 @@ def test_contract_thick_mucosa_invariance(
         assert res4.residual_bone_height_mm == pytest.approx(
             res0.residual_bone_height_mm, abs=1e-6
         )
+        assert res4.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
+        assert res4.rbh_after_budget_mm == pytest.approx(
+            res4.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
+        )
         assert res4.not_a_biological_prediction is True
 
-        # Prove graft is anchored to the bony floor (inside mucosal zone 10..14 mm),
-        # NOT shifted upward to the air boundary at z=14.0 mm.
+        # Prove the ENTIRE graft is anchored to the bony floor (not a hybrid
+        # center-on-bone / rim-on-air cheater): high Dice with mucosa=0 mask,
+        # z_max <= 16.5 mm (well below air-shifted ~19.8 mm), and substantial
+        # volume occupying the mucosal space (10..14 mm).
+        pts4 = _assert_graft_mask_geometry(res4, vol4, spec, bone_mask=gt4["bone_mask"])
+        graft0, _ = _extract_graft_bool_and_affine(res0.graft_mask)
         graft4, _ = _extract_graft_bool_and_affine(res4.graft_mask)
-        assert not (graft4 & gt4["bone_mask"]).any()
-        assert (graft4 & gt4["mucosa_mask"]).any()
-        kk, jj, ii = np.nonzero(graft4)
-        z_pts = sinus_thick_mucosa["vol"].index_to_lps(np.c_[ii, jj, kk])[:, 2]
-        assert float(z_pts.min()) < PS.SINUS_FLOOR_Z + 1.0
+        n0 = int(np.count_nonzero(graft0))
+        n4 = int(np.count_nonzero(graft4))
+        dice = (2.0 * int(np.count_nonzero(graft0 & graft4))) / (n0 + n4)
+        assert dice >= 0.90, f"mucosa=4 vs mucosa=0 graft Dice {dice:.3f} < 0.90"
+        assert float(pts4[:, 2].min()) < PS.SINUS_FLOOR_Z + 1.0
+        assert float(pts4[:, 2].max()) <= 16.5
+        vv4 = float(np.prod(vol4.spacing))
+        mucosa_overlap_mm3 = float(np.count_nonzero(graft4 & gt4["mucosa_mask"])) * vv4
+        assert mucosa_overlap_mm3 >= 0.65 * expected_mm3
 
 
 @_XFAIL_A6_01B
@@ -525,9 +600,62 @@ def test_contract_flipped_acquisition_invariant(
     )
     assert res_flip.not_a_biological_prediction is True
 
-    graft_flip, aff_flip = _extract_graft_bool_and_affine(res_flip.graft_mask)
-    assert np.allclose(aff_flip, vol_flip.affine, atol=1e-6)
-    assert not (graft_flip & gt_flip["bone_mask"]).any()
+    _assert_graft_mask_geometry(res_flip, vol_flip, spec_flip, bone_mask=gt_flip["bone_mask"])
+
+
+@_XFAIL_A6_01B
+@pytest.mark.parametrize("shape", ["cylinder", "dome"])
+def test_contract_tilted_15deg_axis_volumes(
+    sinus_no_mucosa,
+    shape: str,
+) -> None:
+    """Contract 3b: Oblique 15-deg axis in XZ plane matches analytic cylinder/dome GT & profile."""
+    gt = sinus_no_mucosa["gt"]
+    vol = sinus_no_mucosa["vol"]
+    theta = math.radians(15.0)
+    axis_15 = (math.sin(theta), 0.0, math.cos(theta))
+    r_tilt = 2.5
+    h_tilt = 4.0
+    expected_mm3 = _analytic_volume_mm3(shape, r_tilt, h_tilt)
+
+    # Analytic RBH along 15-deg ray from crest (0, 0, 5.0) to curved floor z = 10 + 0.05*x^2.
+    a_q = PS.FLOOR_CURVATURE_X * (axis_15[0] ** 2)
+    b_q = -axis_15[2]
+    c_q = PS.SINUS_FLOOR_Z - PS.CREST_Z
+    t_gt = (2.0 * c_q) / (-b_q + math.sqrt(b_q * b_q - 4.0 * a_q * c_q))
+
+    spec = SinusLiftPlanSpec(
+        site_lps=gt["site_lps"],
+        axis_lps=axis_15,
+        elevation_height_mm=h_tilt,
+        lift_radius_mm=r_tilt,
+        approach="crestal",
+        shape=shape,
+    )
+    res = simulate_sinus_lift(
+        sinus_no_mucosa["bone_gt"],
+        sinus_no_mucosa["air_gt"],
+        vol,
+        spec,
+        error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+    )
+    assert res.frame == "CBCT_LPS"
+    assert res.approach == "crestal"
+    assert res.planned_volume_mm3 == pytest.approx(
+        expected_mm3, rel=THAM_SO_MO_VOLUME_REL_TOL
+    )
+    assert res.planned_volume_cm3 == pytest.approx(
+        res.planned_volume_mm3 / 1000.0, abs=1e-6
+    )
+    assert res.residual_bone_height_mm == pytest.approx(t_gt, abs=THAM_SO_MO_RBH_TOL_MM)
+    assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
+    assert res.rbh_after_budget_mm == pytest.approx(
+        res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
+    )
+    assert res.not_a_biological_prediction is True
+
+    pts = _assert_graft_mask_geometry(res, vol, spec, bone_mask=gt["bone_mask"])
+    assert np.all(PS.sinus_cavity_fn(pts[:, 0], pts[:, 1], pts[:, 2]))
 
 
 @_XFAIL_A6_01B
@@ -577,10 +705,8 @@ def test_contract_scaling_monotonicity_and_zero_bone_overlap(
         2.0, rel=THAM_SO_MO_VOLUME_REL_TOL
     )
 
-    graft_low, _ = _extract_graft_bool_and_affine(res_low.graft_mask)
-    graft_high, _ = _extract_graft_bool_and_affine(res_high.graft_mask)
-    assert not (graft_low & gt["bone_mask"]).any()
-    assert not (graft_high & gt["bone_mask"]).any()
+    _assert_graft_mask_geometry(res_low, vol, spec_low, bone_mask=gt["bone_mask"])
+    _assert_graft_mask_geometry(res_high, vol, spec_high, bone_mask=gt["bone_mask"])
 
 
 @_XFAIL_A6_01B
@@ -921,6 +1047,10 @@ def test_contract_600_cubed_memory_safety() -> None:
     assert np.allclose(res.graft_mask.affine, affine, atol=1e-6)
     assert res.not_a_biological_prediction is True
     assert res.residual_bone_height_mm == pytest.approx(5.0, abs=THAM_SO_MO_RBH_TOL_MM)
+    assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
+    assert res.rbh_after_budget_mm == pytest.approx(
+        res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
+    )
 
     expected_dome = _analytic_dome_volume_mm3(
         THAM_SO_MO_LIFT_RADIUS_MM, THAM_SO_MO_LIFT_HEIGHT_MM
@@ -928,5 +1058,5 @@ def test_contract_600_cubed_memory_safety() -> None:
     assert res.planned_volume_mm3 == pytest.approx(
         expected_dome, rel=THAM_SO_MO_VOLUME_REL_TOL
     )
-    assert not (bone_arr[res.graft_mask.bbox_slices] & res.graft_mask.data).any()
+    _assert_graft_mask_geometry(res, vol, spec, bone_mask=bone_arr)
     del bone_arr

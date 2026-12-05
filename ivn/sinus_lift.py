@@ -14,11 +14,13 @@ Core geometric and clinical-safety invariants:
      (crestal bone surface to bony sinus floor cortical surface), NEVER to the
      air boundary when thickened Schneiderian mucosa is present.
    - The planned graft envelope is constructed strictly ABOVE the local bony
-     sinus floor along ``axis_lps`` (inside the sinus cavity, excluding existing
-     ``bone`` via ``ivn.geom.geometry.rasterize_occupancy`` and
+     sinus floor along ``axis_lps`` (excluding existing ``bone`` via
+     ``ivn.geom.geometry.rasterize_occupancy`` and
      ``ivn.geom.geometry.planned_augmentation``) — NEVER starting at the air
-     boundary! Clinically, sinus floor elevation lifts the Schneiderian mucosa
-     together with the sinus floor, placing graft directly above bony floor.
+     boundary and NEVER intersecting ``graft_mask`` with an air-only
+     ``sinus_cavity`` mask when thickened Schneiderian mucosa is present!
+     Clinically, sinus floor elevation lifts the Schneiderian mucosa together
+     with the sinus floor, placing graft directly above the bony floor.
 3. **Analytic graft envelope profiles and exact closed-form volumes:**
    Let ``a_hat = axis_lps / ||axis_lps||`` be the unit vector pointing
    superiorly into the sinus from ``p0 = site_lps``. For any point ``p`` in
@@ -112,6 +114,10 @@ class SinusLiftResult:
         residual_bone_height_mm: Measured Residual Bone Height (mm) along
             ``spec.axis_lps`` via ``ivn.sinus.residual_bone_height`` strictly
             through ``bone`` (NOT air boundary).
+        rbh_after_budget_mm: Conservative residual bone height
+            ``residual_bone_height_mm - error_budget_mm`` (mm; may be negative
+            when ``residual_bone_height_mm < error_budget_mm``).
+        error_budget_mm: Caller-supplied mandatory RBH safety/error budget (mm).
         approach: Echoed surgical approach from ``spec.approach`` (``"crestal" | "lateral"``).
         graft_mask: ROI-cropped ``CroppedMask`` (or ``LabelMap``) carrying
             validated 4x4 voxel-to-LPS ``affine`` and ``shape == vol.data.shape``,
@@ -126,6 +132,8 @@ class SinusLiftResult:
     discretization_uncertainty_mm3: float
     elevation_height_mm: float
     residual_bone_height_mm: float
+    rbh_after_budget_mm: float
+    error_budget_mm: float
     approach: str
     graft_mask: Union[CroppedMask, LabelMap]
     not_a_biological_prediction: bool
@@ -150,16 +158,23 @@ def simulate_sinus_lift(
       ``LabelMap`` instances matching ``vol.data.shape`` and ``vol.affine``
       (reject bare ``np.ndarray``, mismatched/shifted/flipped affines, wrong
       dtype/shape, or empty masks with ``SinusLiftError``).
+    - Note on ``sinus_cavity``: callers (e.g. ``ivn.sinus.segment_sinus_roi``)
+      may pass an air-only lumen mask ``air_mask`` shifted superiorly by
+      thickened Schneiderian mucosa, OR a total cavity mask. Use ``sinus_cavity``
+      solely for ``residual_bone_height`` verification and superior sinus roof /
+      ceiling bounds checking; WP A6-01b MUST NOT intersect ``graft_mask`` with
+      ``sinus_cavity`` when thickened mucosa is present.
     - Validate ``spec`` (fail closed with ``SinusLiftError`` on ``frame != "CBCT_LPS"``,
       invalid/non-finite/bool ``elevation_height_mm <= 0`` or ``lift_radius_mm <= 0``,
       invalid ``approach`` not in ``{"crestal", "lateral"}``, invalid ``shape`` not
       in ``{"dome", "cylinder"}``, non-finite ``site_lps``, or non-unit/non-finite
       ``axis_lps``), as well as ``error_budget_mm`` (finite non-bool ``>= 0``) and
       ``supersample`` (int non-bool ``>= 1``).
-    - Measure ``residual_bone_height_mm`` via ``ivn.sinus.residual_bone_height``
-      on ``bone`` and ``sinus_cavity`` (wrapping ``SinusError`` into ``SinusLiftError``),
-      failing closed when ``site_lps`` is outside FOV, off-anatomy, or ``axis_lps``
-      does not enter sinus after subantral bone.
+    - Measure ``residual_bone_height_mm`` and ``rbh_after_budget_mm`` via
+      ``ivn.sinus.residual_bone_height`` on ``bone`` and ``sinus_cavity``
+      (wrapping ``SinusError`` into ``SinusLiftError``), failing closed when
+      ``site_lps`` is outside FOV, off-anatomy, or ``axis_lps`` does not enter
+      sinus after subantral bone.
     - Fail closed with ``SinusLiftError`` if the planned lift envelope exceeds
       the volume FOV or exceeds/intersects superior sinus roof bone above the
       cavity.
