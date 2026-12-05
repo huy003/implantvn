@@ -177,9 +177,11 @@ def test_phantom_analytic_arch_curves_exact_quadrature_and_closed_form() -> None
     assert circ["gt_arch_length_mm"] == pytest.approx(2.0 * 28.0 * 1.65, abs=1e-12)
     assert circ["gt_midline_s_mm"] == pytest.approx(28.0 * 1.65, abs=1e-12)
 
-    # 3D non-planar Curve of Spee quadrature convergence
+    # 3D non-planar Curve of Spee quadrature convergence & z_override guard
     m3d = PA.HorseshoeArchModel(z_0=0.0, c_z=4.0)
     assert abs(m3d.arc_length_at_u(1.0, n_quad=64) - m3d.arc_length_at_u(1.0, n_quad=128)) < 1e-12
+    with pytest.raises(ValueError, match="z_override"):
+        m3d.sample_control_points(n_points=9, z_override=0.0)
 
 
 def test_phantom_strict_lps_chirality_and_panoramic_ordering(phantom_full) -> None:
@@ -478,6 +480,8 @@ def test_contract_render_panoramic_fiducial_projection_and_lr_chirality() -> Non
     pano_mip = render_panoramic(ph["volume"], arch, config=SYNTH_PANO_CONFIG)
     cfg_mean = dataclasses.replace(SYNTH_PANO_CONFIG, projection_mode="mean")
     pano_mean = render_panoramic(ph["volume"], arch, config=cfg_mean)
+    cfg_thin = dataclasses.replace(SYNTH_PANO_CONFIG, slab_thickness_mm=1.0, slab_step_mm=0.50)
+    pano_thin = render_panoramic(ph["volume"], arch, config=cfg_thin)
 
     assert isinstance(pano_mip, PanoramicResult)
     assert pano_mip.frame == "CBCT_LPS"
@@ -487,6 +491,7 @@ def test_contract_render_panoramic_fiducial_projection_and_lr_chirality() -> Non
     assert pano_mip.domain_shift_warning == "cbct_reconstruction"
     assert pano_mip.projection_mode == "mip"
     assert pano_mean.projection_mode == "mean"
+    assert pano_thin.slab_thickness_mm == pytest.approx(1.0)
 
     h, w = pano_mip.image.shape
     assert pano_mip.s_mm_coords.shape == (w,)
@@ -494,7 +499,7 @@ def test_contract_render_panoramic_fiducial_projection_and_lr_chirality() -> Non
     assert np.all(np.diff(pano_mip.s_mm_coords) > 0.0)
     assert np.all(np.diff(pano_mip.z_mm_coords) < 0.0)  # row=0 Superior -> row=H-1 Inferior
 
-    # Exact fiducial projection + MIP vs Mean separation
+    # Exact fiducial projection + MIP vs Mean + wide vs thin slab separation
     detected_cols: list[float] = []
     detected_rows: list[float] = []
     for s_fid, _, z_fid in fids:
@@ -506,6 +511,8 @@ def test_contract_render_panoramic_fiducial_projection_and_lr_chirality() -> Non
         win = pano_mip.image[r_lo:r_hi, c_lo:c_hi]
         assert float(win.max()) > 2700.0
         assert float(win.max()) > float(pano_mean.image[r_lo:r_hi, c_lo:c_hi].max()) + 800.0
+        # Thin 1.0 mm slab excludes off-center fiducials (+/-2.0..2.5 mm), catching hardcoded slab=16 mm
+        assert float(pano_thin.image[r_lo:r_hi, c_lo:c_hi].max()) < 2650.0
         rr, cc = np.nonzero(win >= 2800.0)
         r_cent = r_lo + float(rr.mean())
         c_cent = c_lo + float(cc.mean())
@@ -761,7 +768,7 @@ def test_contract_validate_pano_fdi_detections_2d_postprocessing(phantom_missing
     )
     assert res_cbct.domain_shift_warning == "cbct_reconstruction"
 
-    # 3. Order violation: swap s_mm of 45 and 47 -> anatomy_order_violation=True, fail closed
+    # 3. Order violation: (a) intra-quadrant swap 45<->47 AND (b) cross-midline swap 41<->31
     swapped = list(clean_dets)
     idx45 = next(i for i, d in enumerate(swapped) if d.fdi == 45)
     idx47 = next(i for i, d in enumerate(swapped) if d.fdi == 47)
@@ -772,13 +779,23 @@ def test_contract_validate_pano_fdi_detections_2d_postprocessing(phantom_missing
     assert res_order.status == "needs_manual_selection"
     assert res_order.target_site_fdi is None
 
-    # 4. Duplicate FDI: duplicate 46 on 47 slot -> duplicate_fdi=(46,), fail closed
+    cross_mid = list(clean_dets)
+    idx41 = next(i for i, d in enumerate(cross_mid) if d.fdi == 41)
+    idx31 = next(i for i, d in enumerate(cross_mid) if d.fdi == 31)
+    cross_mid[idx41] = dataclasses.replace(cross_mid[idx41], s_mm=teeth[31]["s_mm"])
+    cross_mid[idx31] = dataclasses.replace(cross_mid[idx31], s_mm=teeth[41]["s_mm"])
+    res_cross = validate_pano_fdi_detections(cross_mid, config=SYNTH_PANO_CONFIG, pano_source="radiograph")
+    assert res_cross.anatomy_order_violation is True
+    assert res_cross.status == "needs_manual_selection"
+    assert res_cross.target_site_fdi is None
+
+    # 4. Duplicate FDI: duplicate present 45 on 47 slot (count(45)==2) -> duplicate_fdi=(45,), fail closed
     dup_dets = [
-        dataclasses.replace(d, fdi=46) if d.fdi == 47 else d
+        dataclasses.replace(d, fdi=45) if d.fdi == 47 else d
         for d in clean_dets
     ]
     res_dup = validate_pano_fdi_detections(dup_dets, config=SYNTH_PANO_CONFIG, pano_source="radiograph")
-    assert 46 in res_dup.duplicate_fdi
+    assert 45 in res_dup.duplicate_fdi
     assert res_dup.status == "needs_manual_selection"
     assert res_dup.target_site_fdi is None
 
@@ -789,15 +806,19 @@ def test_contract_validate_pano_fdi_detections_2d_postprocessing(phantom_missing
     assert res_pfov.status == "needs_manual_selection"
     assert res_pfov.target_site_fdi is None
 
-    # 6. Low confidence flag honors caller-supplied config.min_confidence_threshold (no hardcoded cutoff)
+    # 6. Low confidence flag honors caller-supplied config.min_confidence_threshold (both above & below)
     cfg_strict_conf = dataclasses.replace(SYNTH_PANO_CONFIG, min_confidence_threshold=0.80)
     low_conf = [
         dataclasses.replace(d, confidence=0.72) if d.fdi == 45 else d
         for d in clean_dets
     ]
+    res_ok_conf = validate_pano_fdi_detections(low_conf, config=SYNTH_PANO_CONFIG, pano_source="radiograph")
+    det45_ok = next(d for d in res_ok_conf.detections if d.fdi == 45)
+    assert "low_confidence" not in det45_ok.flags
+
     res_lc = validate_pano_fdi_detections(low_conf, config=cfg_strict_conf, pano_source="radiograph")
-    det45 = next(d for d in res_lc.detections if d.fdi == 45)
-    assert "low_confidence" in det45.flags
+    det45_lc = next(d for d in res_lc.detections if d.fdi == 45)
+    assert "low_confidence" in det45_lc.flags
 
     # 7. Multiple missing implant sites (46 and 36 both missing) -> needs_manual_selection, target=None
     multi_miss = [d for d in clean_dets if d.fdi != 36]
@@ -805,6 +826,77 @@ def test_contract_validate_pano_fdi_detections_2d_postprocessing(phantom_missing
     assert {c.fdi for c in res_multi.missing_site_candidates} == {36, 46}
     assert res_multi.status == "needs_manual_selection"
     assert res_multi.target_site_fdi is None
+
+    # 8. Third-molar exclusion & geometric missing_gap_ratio_threshold enforcement (anti-naive-set-diff)
+    no_wis = [d for d in clean_dets if d.fdi not in PA.THIRD_MOLAR_FDI]
+    res_nowis = validate_pano_fdi_detections(no_wis, config=SYNTH_PANO_CONFIG, pano_source="radiograph")
+    assert res_nowis.third_molar_absent_info == (18, 28, 38, 48)
+    assert {c.fdi for c in res_nowis.missing_site_candidates} == {46}
+    assert res_nowis.target_site_fdi == 46
+    assert res_nowis.status == "ok"
+
+    # High gap threshold (3.0 > ~2.29 gap ratio of 45<->47) suppresses unconfirmed missing_site_candidates
+    cfg_high_gap = dataclasses.replace(SYNTH_PANO_CONFIG, missing_gap_ratio_threshold=3.0)
+    res_high_gap = validate_pano_fdi_detections(clean_dets, config=cfg_high_gap, pano_source="radiograph")
+    assert 46 not in {c.fdi for c in res_high_gap.missing_site_candidates}
+    assert res_high_gap.target_site_fdi is None
+
+    # Orthodontically closed 46 gap (47/48 shifted mesially toward 45 so gap < 1.55 * pitch)
+    closed_dets = [
+        dataclasses.replace(d, s_mm=d.s_mm + 9.0) if d.fdi in (47, 48) else d
+        for d in clean_dets
+    ]
+    res_closed = validate_pano_fdi_detections(closed_dets, config=SYNTH_PANO_CONFIG, pano_source="radiograph")
+    assert 46 not in {c.fdi for c in res_closed.missing_site_candidates}
+    assert res_closed.target_site_fdi is None
+
+
+@_XFAIL_A2_06B
+def test_contract_fdi_filters_noise_specks_and_off_arch_outliers(
+    phantom_full,
+    phantom_missing_r46,
+) -> None:
+    """Contract 8b: Honor config.min_tooth_voxels and config.max_arch_offset_mm on 3D masks."""
+    ph = phantom_missing_r46
+    vol = ph["volume"]
+    arch = fit_arch_curve(ph["control_points_lps"], config=SYNTH_PANO_CONFIG, volume=vol)
+
+    # 1. Tiny 8-voxel speck inside the empty R46 gap (< min_tooth_voxels=25)
+    c46 = np.array(phantom_full["gt_teeth"][46]["centroid_lps"])
+    ijk46 = np.round(vol.lps_to_index([c46])[0]).astype(int)
+    speck_data = ph["teeth_mask"].data.copy()
+    speck_data[ijk46[2]:ijk46[2] + 2, ijk46[1]:ijk46[1] + 2, ijk46[0]:ijk46[0] + 2] = True
+    speck_lm = LabelMap.from_volume(speck_data, vol)
+
+    res_speck_filtered = assign_fdi_numbers(speck_lm, vol, arch, config=SYNTH_PANO_CONFIG)
+    assert res_speck_filtered.status == "ok"
+    assert res_speck_filtered.target_site_fdi == 46
+    assert res_speck_filtered.present_fdi == ph["gt_present_fdi"]
+
+    # Lowering min_tooth_voxels=4 (< 8) admits the speck as a 32nd component inside the R46 gap
+    cfg_tiny_vox = dataclasses.replace(SYNTH_PANO_CONFIG, min_tooth_voxels=4)
+    res_speck_kept = assign_fdi_numbers(speck_lm, vol, arch, config=cfg_tiny_vox)
+    assert len(res_speck_kept.detections) == 32
+
+    # 2. Large 150-voxel blob 12.0 mm lingual to anterior midline (> max_arch_offset_mm=8.0)
+    ijk_blob = np.round(vol.lps_to_index([[0.0, -13.0, -10.0]])[0]).astype(int)
+    blob_data = ph["teeth_mask"].data.copy()
+    blob_data[
+        ijk_blob[2] - 2:ijk_blob[2] + 3,
+        ijk_blob[1] - 2:ijk_blob[1] + 3,
+        ijk_blob[0] - 3:ijk_blob[0] + 3,
+    ] = True
+    blob_lm = LabelMap.from_volume(blob_data, vol)
+
+    res_blob_filtered = assign_fdi_numbers(blob_lm, vol, arch, config=SYNTH_PANO_CONFIG)
+    assert res_blob_filtered.status == "ok"
+    assert res_blob_filtered.target_site_fdi == 46
+    assert res_blob_filtered.present_fdi == ph["gt_present_fdi"]
+
+    # Raising max_arch_offset_mm=20.0 (> 12.0 mm) admits the off-arch lingual blob
+    cfg_wide_off = dataclasses.replace(SYNTH_PANO_CONFIG, max_arch_offset_mm=20.0)
+    res_blob_kept = assign_fdi_numbers(blob_lm, vol, arch, config=cfg_wide_off)
+    assert len(res_blob_kept.detections) == 32
 
 
 @_XFAIL_A2_06B
@@ -828,13 +920,17 @@ def test_contract_fail_closed_invalid_configs_and_inputs(phantom_missing_r46) ->
         dataclasses.replace(SYNTH_PANO_CONFIG, min_tooth_voxels=0),
         dataclasses.replace(SYNTH_PANO_CONFIG, min_confidence_threshold=1.5),
         dataclasses.replace(SYNTH_PANO_CONFIG, missing_gap_ratio_threshold=1.0),
+        dataclasses.replace(SYNTH_PANO_CONFIG, midline_tolerance_mm=0.0),
+        dataclasses.replace(SYNTH_PANO_CONFIG, midline_tolerance_mm=-1.0),
         dataclasses.replace(SYNTH_PANO_CONFIG, max_arch_offset_mm=float("inf")),
     ]
     for bad_cfg in bad_configs:
         with pytest.raises(PanoError):
             fit_arch_curve(ctrl, config=bad_cfg)
 
-    # 2. Invalid control points (too few, duplicate, collinear, non-monotone, self-intersecting, out-of-FOV)
+    # 2. Invalid control points (below min_control_points, duplicate, collinear, non-monotone, self-intersecting, out-of-FOV)
+    with pytest.raises(PanoError):
+        fit_arch_curve(ctrl[:4], config=SYNTH_PANO_CONFIG)
     for bad_kind in (
         "too_few_control_points",
         "duplicate_control_points",
@@ -863,7 +959,7 @@ def test_contract_fail_closed_invalid_configs_and_inputs(phantom_missing_r46) ->
     with pytest.raises(PanoError):
         assign_fdi_numbers(lh["teeth_mask"], lh["volume"], valid_arch, config=SYNTH_PANO_CONFIG)
 
-    # 4. Empty teeth mask, bare ndarray without affine, mismatched shape, shifted/flipped affines
+    # 4. Empty teeth mask, bare ndarray without affine, mismatched shape, shifted/flipped affines (both LabelMap & teeth_affine=)
     for bad_mask_kind in (
         "empty_teeth_mask",
         "bare_ndarray_mask",
@@ -874,6 +970,16 @@ def test_contract_fail_closed_invalid_configs_and_inputs(phantom_missing_r46) ->
         adv_m = PA.build_adversarial_arch_variant(bad_mask_kind)
         with pytest.raises(PanoError):
             assign_fdi_numbers(adv_m["teeth_mask"], vol, valid_arch, config=SYNTH_PANO_CONFIG)
+    for bad_kw_kind in ("shifted_affine_mask", "flipped_affine_mask"):
+        adv_kw = PA.build_adversarial_arch_variant(bad_kw_kind)
+        with pytest.raises(PanoError):
+            assign_fdi_numbers(
+                adv_kw["teeth_mask"].data,
+                vol,
+                valid_arch,
+                config=SYNTH_PANO_CONFIG,
+                teeth_affine=adv_kw["teeth_mask"].affine,
+            )
 
     # 5. Invalid pano_source and malformed 2D FDI detections fail closed
     for bad_src in (None, "", "ultrasound", 123):

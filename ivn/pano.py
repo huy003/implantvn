@@ -324,9 +324,12 @@ def fit_arch_curve(
     - Validate ``control_points_lps`` as a finite, non-boolean ``(M, 3)`` array
       with ``M >= config.min_control_points``, no duplicate adjacent points,
       non-collinear 2D arch span, non-self-intersecting axial polyline, and
-      monotone progression around the arch interior (raising :class:`PanoError`
-      on non-monotone zigzags, loops, collinear lines, or out-of-FOV points when
-      ``volume`` is supplied).
+      strictly monotone angular progression around the arch interior (NOTE:
+      posterior horseshoe arms with ``theta_max > pi/2`` may curve slightly
+      medially, so monotonicity is angular around the interior midpoint rather
+      than strict ``X``-monotonicity; raise :class:`PanoError` on non-monotone
+      zigzags, loops, collinear lines, or out-of-FOV points when ``volume`` is
+      supplied).
     - Canonicalize direction so ``s_mm = 0.0`` starts at Patient Right (``-X``
       endpoint) and ``s_mm = arc_length_mm`` ends at Patient Left (``+X``
       endpoint), reversing clean Left-to-Right inputs automatically.

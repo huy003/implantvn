@@ -232,6 +232,10 @@ class HorseshoeArchModel:
         """Sample ordered Right -> Left 3D control points with exact analytic arc-length GT."""
         if n_points < 3:
             raise ValueError(f"n_points must be >= 3, got {n_points}")
+        if z_override is not None and self.c_z != 0.0:
+            raise ValueError(
+                "z_override cannot be combined with non-zero c_z without altering 3D arc length"
+            )
         if non_uniform:
             lin = np.linspace(-1.0, 1.0, n_points)
             # Smooth non-uniform distortion fixing endpoints -1 and +1 while keeping strict monotonicity
