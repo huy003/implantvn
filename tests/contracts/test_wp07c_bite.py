@@ -87,13 +87,6 @@ UNILATERAL_BITE_CONFIG = dataclasses.replace(
     min_overlap_ratio_lower=0.08,
 )
 
-_XFAIL_A3_05 = pytest.mark.xfail(
-    strict=True,
-    reason="WP A3-05 bite alignment not implemented yet",
-    raises=NotImplementedError,
-)
-
-
 def _signed_mesh_volume(vertices: np.ndarray, faces: np.ndarray) -> float:
     origin = vertices[int(faces[0, 0])]
     v0 = vertices[faces[:, 0]] - origin
@@ -479,7 +472,6 @@ def test_bite_stub_contract_zero_clinical_defaults_and_py39_compatibility() -> N
 # ===========================================================================
 
 
-@_XFAIL_A3_05
 @pytest.mark.parametrize(
     ("lower_rot", "lower_trans", "bite_rot", "bite_trans"),
     [
@@ -556,7 +548,6 @@ def test_contract_clean_se3_recovery_across_multiple_non_trivial_poses(
     assert isinstance(res.provenance, dict) and len(res.provenance) >= 1
 
 
-@_XFAIL_A3_05
 def test_contract_independent_upper_frame_transform_equivalence() -> None:
     """Contract 2: Passing upper_ios + verified T_upper_to_cbct matches CBCT_LPS upper input."""
     p = PB.make_clean_bite_phantom(
@@ -605,7 +596,6 @@ def test_contract_independent_upper_frame_transform_equivalence() -> None:
     assert res_ios.occlusal_clearance_mm == pytest.approx(res_cbct.occlusal_clearance_mm, abs=1e-4)
 
 
-@_XFAIL_A3_05
 def test_contract_se3_composition_and_frame_equivariance() -> None:
     """Contract 3: Premultiplying lower by rigid M shifts T_lower_to_cbct to T_lower_to_cbct @ inv(M)."""
     p = PB.make_clean_bite_phantom(occlusal_gap_mm=0.25, seed=12)
@@ -673,7 +663,6 @@ def test_contract_se3_composition_and_frame_equivariance() -> None:
     assert _rms_tre(apply(res3.T_lower_to_cbct, p["lower_ios_vertices"]), pts1) <= 0.15
 
 
-@_XFAIL_A3_05
 @pytest.mark.parametrize("occlusal_gap_mm", [1.50, 0.25, 0.0])
 def test_contract_occlusal_clearance_consistency(occlusal_gap_mm: float) -> None:
     """Contract 4: Aligned lower arch reproduces ground-truth occlusal clearance/contact and matches SDF."""
@@ -708,7 +697,6 @@ def test_contract_occlusal_clearance_consistency(occlusal_gap_mm: float) -> None
     assert res.interpenetration_mm == pytest.approx(sdf_check.max_penetration_mm, abs=0.02)
 
 
-@_XFAIL_A3_05
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_contract_noisy_bite_scan_recovery_and_determinism(seed: int) -> None:
     """Contract 5: Realistic 0.15 mm surface noise recovers accurate pose deterministically."""
@@ -754,7 +742,6 @@ def test_contract_noisy_bite_scan_recovery_and_determinism(seed: int) -> None:
     assert res1.occlusal_clearance_mm is not None and res1.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
 
 
-@_XFAIL_A3_05
 @pytest.mark.parametrize("seed", [16, 0, 1, 2])
 def test_contract_unilateral_noisy_buccal_crop_recovery(seed: int) -> None:
     """Contract 5b: Realistic ipsilateral unilateral buccal crop (teeth 7..11) aligns accurately."""
@@ -784,7 +771,6 @@ def test_contract_unilateral_noisy_buccal_crop_recovery(seed: int) -> None:
     assert res.occlusal_clearance_mm is not None and res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
 
 
-@_XFAIL_A3_05
 def test_contract_optional_anchors_positive_recovery_with_upper_transform() -> None:
     """Contract 5c: Valid (bite_ios, arch_input) anchor pairs + T_upper_to_cbct recover accurate pose."""
     p = PB.make_bite_phantom(
@@ -847,7 +833,6 @@ def test_contract_optional_anchors_positive_recovery_with_upper_transform() -> N
     assert res.occlusal_clearance_mm is not None and res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
 
 
-@_XFAIL_A3_05
 def test_contract_mesh_io_roundtrip_end_to_end(tmp_path: Path) -> None:
     """Contract 6: End-to-end loading via ivn.mesh_io.load_mesh produces exact bite alignment."""
     p = PB.make_clean_bite_phantom(
@@ -866,7 +851,6 @@ def test_contract_mesh_io_roundtrip_end_to_end(tmp_path: Path) -> None:
     assert _rms_tre(apply(res.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"]) <= THAM_SO_MO_CLEAN_TRE_MM
 
 
-@_XFAIL_A3_05
 @pytest.mark.parametrize("scenario", ["upper_only_bite", "lower_only_bite"])
 def test_contract_adversarial_single_arch_bite_must_fail_closed(scenario: str) -> None:
     """Adversarial 1: Single-arch-only bite scan MUST fail closed (never passed=True)."""
@@ -891,7 +875,6 @@ def test_contract_adversarial_single_arch_bite_must_fail_closed(scenario: str) -
     assert res.review_status == "draft_ai"
 
 
-@_XFAIL_A3_05
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -915,7 +898,6 @@ def test_contract_adversarial_wrong_unit_meshes_raise_bite_error(scenario: str) 
         )
 
 
-@_XFAIL_A3_05
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -947,7 +929,6 @@ def test_contract_adversarial_scale_distortion_must_fail_closed(scenario: str) -
     assert len(res.reasons) >= 1
 
 
-@_XFAIL_A3_05
 @pytest.mark.parametrize("scenario", ["reflect_lower", "reflect_bite"])
 def test_contract_adversarial_mirror_reflection_must_fail_closed(scenario: str) -> None:
     """Adversarial 3: Left-handed chiral mirror mesh (det=-1) MUST fail closed."""
@@ -971,7 +952,6 @@ def test_contract_adversarial_mirror_reflection_must_fail_closed(scenario: str) 
     assert len(res.reasons) >= 1
 
 
-@_XFAIL_A3_05
 def test_contract_adversarial_insufficient_overlap_must_fail_closed() -> None:
     """Adversarial 4: Too-small buccal bite patch MUST fail closed."""
     p = PB.make_adversarial_bite_phantom("insufficient_overlap", seed=24)
@@ -994,7 +974,6 @@ def test_contract_adversarial_insufficient_overlap_must_fail_closed() -> None:
     assert len(res.reasons) >= 1
 
 
-@_XFAIL_A3_05
 def test_contract_adversarial_severe_interpenetration_must_fail_closed() -> None:
     """Adversarial 5a: Lower jaw shifted 4 mm into upper jaw MUST fail closed on interpenetration gate."""
     p = PB.make_adversarial_bite_phantom("severe_interpenetration", seed=25)
@@ -1014,7 +993,6 @@ def test_contract_adversarial_severe_interpenetration_must_fail_closed() -> None
     assert res.interpenetration_mm is not None and res.interpenetration_mm >= 2.0
 
 
-@_XFAIL_A3_05
 def test_contract_adversarial_swapped_patient_bite_must_fail_closed() -> None:
     """Adversarial 5b: Detached / swapped-patient bite scan MUST fail closed."""
     p = PB.make_adversarial_bite_phantom("swapped_bite", seed=26)
@@ -1037,7 +1015,6 @@ def test_contract_adversarial_swapped_patient_bite_must_fail_closed() -> None:
     assert len(res.reasons) >= 1
 
 
-@_XFAIL_A3_05
 def test_contract_adversarial_corrupt_meshes_and_invalid_transforms_raise_bite_error() -> None:
     """Adversarial 6: Corrupt meshes (NaN/Inf/empty/degenerate/non-manifold/bool) & bad transforms -> BiteError."""
     p = PB.make_clean_bite_phantom(seed=27)
@@ -1121,7 +1098,6 @@ def test_contract_adversarial_corrupt_meshes_and_invalid_transforms_raise_bite_e
             )
 
 
-@_XFAIL_A3_05
 def test_contract_invalid_config_raises_bite_error() -> None:
     """Contract 7: Invalid, negative, NaN, Inf, or bool thresholds in BiteConfig raise BiteError."""
     p = PB.make_clean_bite_phantom(seed=28)
@@ -1155,7 +1131,6 @@ def test_contract_invalid_config_raises_bite_error() -> None:
             align_bite(u_v, u_f, l_v, l_f, b_v, b_f, config=bad_cfg)
 
 
-@_XFAIL_A3_05
 def test_contract_evaluate_bite_gates_isolated_failures_and_missing_metrics() -> None:
     """Contract 8: Every gate in evaluate_bite_gates fails closed independently, on invalid config, and on None/NaN/Inf/bool."""
     passed, reasons = evaluate_bite_gates(**_passing_gate_kwargs())
