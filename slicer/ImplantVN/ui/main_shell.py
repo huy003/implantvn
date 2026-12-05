@@ -1,0 +1,345 @@
+"""Vietnamese 9-step workflow UI shell for 3D Slicer >= 5.8 (pure presentation).
+
+Strictly zero geometry, decision, or cost calculations in this module:
+all state transitions, gate checks, coordinate conversions, and layer rules
+are delegated to ``logic.shell_logic.ShellSession`` and ``ivn.*``.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+try:
+    import ctk  # type: ignore
+    import qt  # type: ignore
+
+    _HAS_QT = True
+except ImportError:
+    ctk = None  # type: ignore
+    qt = None  # type: ignore
+    _HAS_QT = False
+
+from decision_panel import DecisionPanelPlaceholder
+from logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
+from logic.shell_logic import ShellSession
+from logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
+
+
+class ImplantVNShellView:
+    """Builds and refreshes the Vietnamese 9-step UI + mode toggle + 10-layer panel."""
+
+    def __init__(self, session: ShellSession, parent: Any = None) -> None:
+        self.session = session
+        self.parent = parent
+        self.root_widget: Any = None
+        self.decision_panel = DecisionPanelPlaceholder()
+        self._step_buttons: Dict[int, Any] = {}
+        self._step_stack: Any = None
+        self._mode_combo: Any = None
+        self._clinician_input: Any = None
+        self._banner_label: Any = None
+        self._status_label: Any = None
+        self._audit_text: Any = None
+        self._layer_checkboxes: Dict[str, Any] = {}
+        self._layer_sliders: Dict[str, Any] = {}
+        self._edit_controls: List[Any] = []
+        self._aug_phase_combo: Any = None
+        self._margin_status_label: Any = None
+
+        if _HAS_QT:
+            self._build_ui()
+            self.refresh()
+
+    def _build_ui(self) -> None:
+        root = qt.QWidget(self.parent)
+        main_layout = qt.QVBoxLayout(root)
+
+        # 1. Fixed clinical disclaimer & mode bar
+        self._banner_label = qt.QLabel(CLINICAL_DISCLAIMER_VI)
+        self._banner_label.setStyleSheet(
+            "background-color: #7c2d12; color: #ffffff; font-weight: bold; padding: 6px;"
+        )
+        self._banner_label.setWordWrap(True)
+        main_layout.addWidget(self._banner_label)
+
+        top_bar = qt.QHBoxLayout()
+        top_bar.addWidget(qt.QLabel("Bác sĩ thực hiện:"))
+        self._clinician_input = qt.QLineEdit()
+        self._clinician_input.setPlaceholderText("Mã bác sĩ (không dùng 'ai'/'agent')")
+        top_bar.addWidget(self._clinician_input)
+
+        top_bar.addWidget(qt.QLabel("Chế độ:"))
+        self._mode_combo = qt.QComboBox()
+        self._mode_combo.addItem("Chế độ Bác sĩ", "clinician")
+        self._mode_combo.addItem("Chế độ Tư vấn Bệnh nhân", "patient_consultation")
+        self._mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        top_bar.addWidget(self._mode_combo)
+        main_layout.addLayout(top_bar)
+
+        self._status_label = qt.QLabel("")
+        self._status_label.setWordWrap(True)
+        main_layout.addWidget(self._status_label)
+
+        # 2. 9-step workflow collapsible section
+        steps_box = ctk.ctkCollapsibleButton()
+        steps_box.text = "Quy trình lâm sàng 9 bước (F01–F14)"
+        steps_layout = qt.QHBoxLayout(steps_box)
+
+        nav_col = qt.QVBoxLayout()
+        for step in STEPS:
+            btn = qt.QPushButton(f"{step.index}. {step.title_vi}")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _checked=False, idx=step.index: self._on_select_step(idx))
+            nav_col.addWidget(btn)
+            self._step_buttons[step.index] = btn
+        nav_col.addStretch(1)
+        steps_layout.addLayout(nav_col, 1)
+
+        self._step_stack = qt.QStackedWidget()
+        for step in STEPS:
+            page = self._build_step_page(step)
+            self._step_stack.addWidget(page)
+        steps_layout.addWidget(self._step_stack, 2)
+        main_layout.addWidget(steps_box)
+
+        # 3. 10 anatomical & planning layers collapsible section
+        layers_box = ctk.ctkCollapsibleButton()
+        layers_box.text = "10 lớp hiển thị 3D/MPR & Trước/Sau ghép xương"
+        layers_box.collapsed = True
+        layers_layout = qt.QVBoxLayout(layers_box)
+
+        self._margin_status_label = qt.QLabel("")
+        self._margin_status_label.setWordWrap(True)
+        layers_layout.addWidget(self._margin_status_label)
+
+        aug_bar = qt.QHBoxLayout()
+        aug_bar.addWidget(qt.QLabel("Mô phỏng ghép xương:"))
+        self._aug_phase_combo = qt.QComboBox()
+        self._aug_phase_combo.addItem("Sau ghép (After)", "after")
+        self._aug_phase_combo.addItem("Trước ghép (Before)", "before")
+        self._aug_phase_combo.currentIndexChanged.connect(self._on_aug_phase_changed)
+        aug_bar.addWidget(self._aug_phase_combo)
+        layers_layout.addLayout(aug_bar)
+
+        aug_note = qt.QLabel(AUGMENTATION_DISCLAIMER_VI)
+        aug_note.setWordWrap(True)
+        layers_layout.addWidget(aug_note)
+
+        for spec in LAYER_SPECS:
+            row = qt.QHBoxLayout()
+            cb = qt.QCheckBox(spec.title_vi)
+            cb.setChecked(spec.default_visible)
+            cb.toggled.connect(
+                lambda checked, lid=spec.layer_id: self._on_layer_toggled(lid, checked)
+            )
+            slider = qt.QSlider(qt.Qt.Horizontal)
+            slider.setRange(0, 100)
+            slider.setValue(int(round(spec.default_opacity * 100)))
+            slider.valueChanged.connect(
+                lambda val, lid=spec.layer_id: self._on_layer_opacity(lid, val)
+            )
+            row.addWidget(cb, 2)
+            row.addWidget(slider, 1)
+            layers_layout.addLayout(row)
+            self._layer_checkboxes[spec.layer_id] = cb
+            self._layer_sliders[spec.layer_id] = slider
+        main_layout.addWidget(layers_box)
+
+        # 4. Audit trail collapsible section
+        audit_box = ctk.ctkCollapsibleButton()
+        audit_box.text = "Lịch sử phiên bản & Audit (ivn.review)"
+        audit_box.collapsed = True
+        audit_layout = qt.QVBoxLayout(audit_box)
+        self._audit_text = qt.QPlainTextEdit()
+        self._audit_text.setReadOnly(True)
+        audit_layout.addWidget(self._audit_text)
+        main_layout.addWidget(audit_box)
+
+        main_layout.addStretch(1)
+        self.root_widget = root
+
+    def _build_step_page(self, step: Any) -> Any:
+        page = qt.QWidget()
+        layout = qt.QVBoxLayout(page)
+        title = qt.QLabel(f"Bước {step.index}: {step.title_vi} ({', '.join(step.f_codes)})")
+        title.setWordWrap(True)
+        note = qt.QLabel(step.gate_note_vi)
+        note.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addWidget(note)
+
+        if step.index == 8 and self.decision_panel.widget is not None:
+            layout.addWidget(self.decision_panel.widget)
+
+        btn_row = qt.QHBoxLayout()
+        review_btn = qt.QPushButton("Bắt đầu rà soát")
+        edit_btn = qt.QPushButton("Đánh dấu đã sửa")
+        approve_btn = qt.QPushButton("Duyệt bước này")
+        reject_btn = qt.QPushButton("Từ chối")
+
+        review_btn.clicked.connect(lambda _c=False, idx=step.index: self._on_begin_review(idx))
+        edit_btn.clicked.connect(lambda _c=False, idx=step.index: self._on_mark_edited(idx))
+        approve_btn.clicked.connect(lambda _c=False, idx=step.index: self._on_approve_step(idx))
+        reject_btn.clicked.connect(lambda _c=False, idx=step.index: self._on_reject_step(idx))
+
+        for btn in (review_btn, edit_btn, approve_btn, reject_btn):
+            btn_row.addWidget(btn)
+            self._edit_controls.append(btn)
+
+        layout.addLayout(btn_row)
+        layout.addStretch(1)
+        return page
+
+    def _actor_id(self) -> str:
+        if self._clinician_input is None:
+            return ""
+        return str(self._clinician_input.text).strip()
+
+    def _set_status(self, message: str) -> None:
+        if self._status_label is not None:
+            self._status_label.setText(message)
+
+    def _on_select_step(self, step_idx: int) -> None:
+        try:
+            self.session.select_step(step_idx)
+            self._set_status(f"Đang mở Bước {step_idx}.")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+        self.refresh()
+
+    def _on_begin_review(self, step_idx: int) -> None:
+        actor = self._actor_id()
+        try:
+            for aid in self.session.gate.step_artifacts(step_idx):
+                self.session.gate.begin_review(aid, actor=actor)
+            self._set_status(f"Bước {step_idx}: đang rà soát bởi {actor}.")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+        self.refresh()
+
+    def _on_mark_edited(self, step_idx: int) -> None:
+        actor = self._actor_id()
+        try:
+            hit_all: List[str] = []
+            for aid in self.session.gate.step_artifacts(step_idx):
+                hit_all.extend(self.session.gate.mark_clinician_edited(aid, actor=actor))
+            msg = f"Đã ghi nhận chỉnh sửa thủ công tại Bước {step_idx}."
+            if hit_all:
+                msg += f" Các mục downstream chuyển superseded: {', '.join(hit_all)}"
+            self._set_status(msg)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+        self.refresh()
+
+    def _on_approve_step(self, step_idx: int) -> None:
+        actor = self._actor_id()
+        try:
+            self.session.gate.approve_step(step_idx, actor=actor)
+            self._set_status(f"Bước {step_idx} đã được bác sĩ '{actor}' duyệt.")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+        self.refresh()
+
+    def _on_reject_step(self, step_idx: int) -> None:
+        actor = self._actor_id()
+        try:
+            for aid in self.session.gate.step_artifacts(step_idx):
+                self.session.gate.reject_step(aid, actor=actor)
+            self._set_status(f"Bước {step_idx} bị từ chối bởi '{actor}'.")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+        self.refresh()
+
+    def _on_mode_changed(self, _index: int) -> None:
+        if self._mode_combo is None:
+            return
+        mode = self._mode_combo.currentData
+        try:
+            self.session.switch_mode(mode)
+            if mode == "patient_consultation":
+                self._set_status("Chế độ Tư vấn Bệnh nhân (chỉ đọc, chỉ hiển thị dữ liệu đã duyệt).")
+            else:
+                self._set_status("Chế độ Bác sĩ (đầy đủ kiểm soát & chỉnh sửa).")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+            # Revert combo back to clinician fail-closed
+            self._mode_combo.blockSignals(True)
+            self._mode_combo.setCurrentIndex(0)
+            self._mode_combo.blockSignals(False)
+        self.refresh()
+
+    def _on_aug_phase_changed(self, _index: int) -> None:
+        if self._aug_phase_combo is None:
+            return
+        phase = self._aug_phase_combo.currentData
+        disclaimer = self.session.layers.set_augmentation_phase(phase)
+        self._set_status(disclaimer)
+        self.refresh()
+
+    def _on_layer_toggled(self, layer_id: str, checked: bool) -> None:
+        try:
+            self.session.layers.set_layer_visibility(layer_id, checked)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+        self.refresh()
+
+    def _on_layer_opacity(self, layer_id: str, value: int) -> None:
+        try:
+            self.session.layers.set_layer_opacity(layer_id, float(value) / 100.0)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+
+    def refresh(self) -> None:
+        """Synchronize UI buttons, read-only guards, layers, and audit log with state."""
+        if not _HAS_QT:
+            return
+
+        is_patient = self.session.layers.mode == "patient_consultation"
+        for ctrl in self._edit_controls:
+            ctrl.setEnabled(not is_patient)
+        self.decision_panel.set_read_only(is_patient)
+
+        for status in self.session.gate.all_step_statuses():
+            btn = self._step_buttons.get(status.index)
+            if btn is None:
+                continue
+            lock_prefix = "🔓" if status.unlocked else "🔒"
+            btn.setText(
+                f"{lock_prefix} {status.index}. {status.title_vi} "
+                f"[{status.state_label_vi}] {status.provenance_badge}"
+            )
+            btn.setEnabled(status.unlocked and not is_patient)
+            btn.setChecked(status.index == self.session.current_step)
+
+        if self._step_stack is not None:
+            self._step_stack.setCurrentIndex(max(0, self.session.current_step - 1))
+
+        if self._margin_status_label is not None:
+            margin = self.session.layers.safety_margin_mm
+            if margin is None:
+                self._margin_status_label.setText(
+                    "Vùng an toàn (safety_margin): THAM_SO_MO — ẩn cho tới khi nạp config được duyệt."
+                )
+            else:
+                self._margin_status_label.setText(
+                    f"Vùng an toàn (safety_margin): {margin:.2f} mm ({self.session.layers.safety_margin_status})"
+                )
+
+        effective = self.session.effective_layers()
+        for lid, state in effective.items():
+            cb = self._layer_checkboxes.get(lid)
+            slider = self._layer_sliders.get(lid)
+            if cb is not None:
+                cb.blockSignals(True)
+                cb.setChecked(state.visible)
+                cb.setEnabled(not is_patient or state.approved)
+                cb.blockSignals(False)
+            if slider is not None:
+                slider.setEnabled(not is_patient)
+
+        if self._audit_text is not None:
+            lines = [
+                f"{ev.get('t', '')} | {ev.get('artifact', '')} | "
+                f"{ev.get('from')} -> {ev.get('to')} | by={ev.get('by')} | {ev.get('note', '')}"
+                for ev in self.session.gate.graph.log
+            ]
+            self._audit_text.setPlainText("\n".join(lines))
