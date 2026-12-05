@@ -1,0 +1,13 @@
+# A9-08 DONE — Step 8 Decision Panel (`wp/A9-08`)
+- Branch: `wp/A9-08` · Role: Hydrogen (`flash` tier) · Dependencies added: none.
+- Verification level: `synthetic/unit outside Slicer — Qt load awaits Huy in Slicer ≥5.8`.
+- Files modified/created:
+  - `slicer/ImplantVN/decision_panel.py`: pure-Python `DecisionPanelPresenter`, `PlanningTimer`, `DecisionSlotContext`, `format_cell_value`, `verify_clinician_identity`, thin Qt `DecisionPanelWidget` (guarded `qt`/`ctk`, zero `qt.Signal`), and backwards-compatible `DecisionPanelPlaceholder`.
+  - `slicer/ImplantVN/tests/test_decision_panel.py`: 17 headless tests covering SPEC checklist C1–C14 & fail-closed E1–E8.
+  - `outputs/agent_mailbox/to_claude/A9-08_DONE.md`: this handoff note.
+- Portability & Py3.9 AST: `scripts/check_portability.py slicer/ImplantVN/decision_panel.py` -> `OK: 0 portability violations found.`; `ast.parse(..., feature_version=(3, 9))` OK.
+- Test cmd 1: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A9-08 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q tests slicer/ImplantVN/tests`
+  -> `908 passed, 59 xfailed in 46.31s`
+- Test cmd 2: `cd /Users/dinhphuhuy/Desktop/implant/implantvn-wt/A9-08 && PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q`
+  -> `868 passed, 59 xfailed in 44.38s`
+- TIẾP: Lead review wp/A9-08
