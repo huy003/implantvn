@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import math
 from types import SimpleNamespace
 
 import numpy as np
@@ -679,3 +680,76 @@ def test_mask_grid_mismatch_fails_closed(sinus_no_mucosa, sinus_flipped):
             axis_lps=gt["axis_lps"],
             error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
         )
+
+
+@XFAIL_A2_04
+def test_rbh_oblique_15deg_axis_matches_analytic(sinus_no_mucosa, sinus_thick_mucosa):
+    """Oblique 15-deg axis RBH matches analytic quadratic root on bone mask (with/without mucosa)."""
+    theta = math.radians(15.0)
+    axis_15 = (math.sin(theta), 0.0, math.cos(theta))
+
+    # Unit ray p(t) = (0, 0, CREST_Z) + t * (sin(15 deg), 0, cos(15 deg)) hits curved bony floor when:
+    # CREST_Z + t * cos(15 deg) = SINUS_FLOOR_Z + FLOOR_CURVATURE_X * (t * sin(15 deg))**2
+    a = PS.FLOOR_CURVATURE_X * (axis_15[0] ** 2)
+    b = -axis_15[2]
+    c = PS.SINUS_FLOOR_Z - PS.CREST_Z
+    disc = b * b - 4.0 * a * c
+    t_gt = (2.0 * c) / (-b + math.sqrt(disc))
+    p_floor_gt = (
+        t_gt * axis_15[0],
+        0.0,
+        PS.CREST_Z + t_gt * axis_15[2],
+    )
+    assert float(PS.sinus_floor_z(p_floor_gt[0], p_floor_gt[1])) == pytest.approx(
+        p_floor_gt[2], abs=1e-12
+    )
+    assert bool(PS.sinus_cavity_fn(p_floor_gt[0], p_floor_gt[1], p_floor_gt[2] + 1e-6))
+
+    for _, gt, vol in (sinus_no_mucosa, sinus_thick_mucosa):
+        seg = segment_sinus_roi(
+            vol,
+            gt["roi_lps"],
+            bone_threshold=THAM_SO_MO_SYNTH_BONE_THRESHOLD,
+            air_threshold=THAM_SO_MO_SYNTH_AIR_THRESHOLD,
+        )
+        _assert_segmentation_valid(seg, gt, vol)
+
+        res_seg = residual_bone_height(
+            seg.bone_mask,
+            seg.air_mask,
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=axis_15,
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            bone_affine=seg.affine,
+            sinus_affine=seg.affine,
+        )
+        res_gt = residual_bone_height(
+            gt["bone_mask"],
+            gt["air_mask"],
+            vol,
+            site_lps=gt["site_lps"],
+            axis_lps=axis_15,
+            error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+            bone_affine=gt["affine"],
+            sinus_affine=gt["affine"],
+        )
+        for res in (res_seg, res_gt):
+            assert isinstance(res, ResidualBoneHeightResult)
+            assert res.rbh_mm == pytest.approx(t_gt, abs=THAM_SO_MO_RBH_TOL_MM)
+            assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
+            assert res.rbh_after_budget_mm == pytest.approx(
+                res.rbh_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
+            )
+            assert res.discretization_mm > 0.0
+            assert res.site_lps == pytest.approx(gt["site_lps"], abs=1e-6)
+            assert res.axis_lps == pytest.approx(axis_15, abs=1e-6)
+            assert res.crest_point_lps == pytest.approx(gt["site_lps"], abs=THAM_SO_MO_RBH_TOL_MM)
+            assert res.sinus_floor_point_lps == pytest.approx(
+                p_floor_gt, abs=THAM_SO_MO_RBH_TOL_MM
+            )
+            if gt["mucosa_thickness_mm"] > 0.0:
+                assert (
+                    res.sinus_floor_point_lps[2]
+                    < p_floor_gt[2] + gt["mucosa_thickness_mm"] - 2.0
+                )
