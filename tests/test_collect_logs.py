@@ -9,6 +9,7 @@ import sys
 import zipfile
 from pathlib import Path
 
+from scripts.collect_logs import build_bundle
 from scripts.collect_logs import main as collect_logs_main
 from scripts.make_snapshot import main as make_snapshot_main
 
@@ -305,3 +306,121 @@ def test_make_snapshot_excludes_untracked_and_cases(tmp_path: Path, capsys) -> N
             assert "inbox/" not in member
             assert "logs/" not in member
             assert "untracked_secret.txt" not in member
+
+
+def test_collect_logs_strict_allowlist_and_dicom_magic_rejection(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+
+    extra_dir = tmp_path / "drop"
+    extra_dir.mkdir()
+
+    dicom_payload = b"\x00" * 128 + b"DICM\x02\x00\x00\x00UL\x04\x00\x01\x00\x00\x00"
+    im_no_ext = extra_dir / "IM0001"
+    im_no_ext.write_bytes(dicom_payload)
+
+    uid_dicom = extra_dir / "1.2.840.10008.1.2"
+    uid_dicom.write_bytes(dicom_payload)
+
+    raw_no_ext = extra_dir / "RAWDATA"
+    raw_no_ext.write_bytes(b"NO_EXTENSION_PLAIN_BYTES")
+
+    dump_bin = extra_dir / "dump.bin"
+    dump_bin.write_bytes(b"\x89BINARY_BLOB\x00\x01\x02")
+
+    disguised_txt = extra_dir / "disguised.txt"
+    disguised_txt.write_bytes(dicom_payload)
+
+    safe_txt = extra_dir / "NOTES.TXT"
+    safe_txt.write_text(f"safe log from {Path.home()}/secret\n", encoding="utf-8")
+
+    # Also test --pytest-log, --traceback, and --workstation-report with DICOM magic bytes.
+    fake_pytest_log = tmp_path / "pytest_dicom.log"
+    fake_pytest_log.write_bytes(dicom_payload)
+    fake_tb = tmp_path / "tb_dicom.txt"
+    fake_tb.write_bytes(dicom_payload)
+    fake_ws = tmp_path / "ws_dicom.json"
+    fake_ws.write_bytes(dicom_payload)
+
+    out_dir = tmp_path / "out"
+    result = build_bundle(
+        repo_root=repo,
+        out_dir=out_dir,
+        workstation_report=fake_ws,
+        pytest_log=fake_pytest_log,
+        traceback_path=fake_tb,
+        extra=[extra_dir],
+    )
+
+    skipped_map = {Path(p).name: reason for p, reason in result["skipped"]}
+    assert skipped_map["IM0001"] == "dicom_magic"
+    assert skipped_map["1.2.840.10008.1.2"] == "dicom_magic"
+    assert skipped_map["RAWDATA"] == "not_allowlisted"
+    assert skipped_map["dump.bin"] == "not_allowlisted"
+    assert skipped_map["disguised.txt"] == "dicom_magic"
+    assert skipped_map["pytest_dicom.log"] == "dicom_magic"
+    assert skipped_map["tb_dicom.txt"] == "dicom_magic"
+    assert skipped_map["ws_dicom.json"] == "dicom_magic"
+
+    zip_path = result["zip_path"]
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        for banned in (
+            "IM0001",
+            "1.2.840.10008.1.2",
+            "RAWDATA",
+            "dump.bin",
+            "disguised.txt",
+            "workstation_report.json",
+            "pytest_output.txt",
+            "traceback.txt",
+        ):
+            assert all(banned not in member for member in names), (
+                f"Rejected file leaked into zip: {banned}"
+            )
+        assert "extra/NOTES.TXT" in names
+        notes_txt = zf.read("extra/NOTES.TXT").decode("utf-8")
+        assert "<USER_HOME>" in notes_txt
+        assert str(Path.home()) not in notes_txt
+
+
+def test_collect_logs_dry_run_reports_allowlist_and_dicom_magic_skips(
+    tmp_path: Path, capsys
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+
+    extra_dir = tmp_path / "dry_extra"
+    extra_dir.mkdir()
+    dicom_payload = b"\x00" * 128 + b"DICM\x02\x00\x00\x00"
+    (extra_dir / "IM0001").write_bytes(dicom_payload)
+    (extra_dir / "dump.bin").write_bytes(b"\x00\x01\x02\x03")
+    (extra_dir / "disguised.txt").write_bytes(dicom_payload)
+    (extra_dir / "ok.json").write_text('{"ok": true}\n', encoding="utf-8")
+
+    out_dir = tmp_path / "dry_out"
+    rc = collect_logs_main(
+        [
+            "--repo-root",
+            str(repo),
+            "--out",
+            str(out_dir),
+            "--extra",
+            str(extra_dir),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    assert not out_dir.exists()
+
+    captured = capsys.readouterr().out
+    assert "[DRY RUN]" in captured
+    assert "extra/ok.json" in captured
+
+    skipped_section = captured.split("Skipped forbidden files", 1)[1]
+    assert "IM0001 (dicom_magic)" in skipped_section
+    assert "dump.bin (not_allowlisted)" in skipped_section
+    assert "disguised.txt (dicom_magic)" in skipped_section

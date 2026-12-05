@@ -1,7 +1,8 @@
 """Collect non-PHI diagnostic logs into a portable zip archive.
 
-Strictly excludes anything under ``cases/`` and any clinical/imaging/mesh
-extensions (DICOM, STL, PLY, OBJ, NIfTI, NRRD, MHA/MHD, raster images).
+Enforces a strict text-extension allowlist (``TEXT_EXTENSIONS``), excludes
+anything under ``cases/`` and forbidden clinical/imaging/mesh extensions, and
+rejects any file with DICOM ``DICM`` magic bytes at offset 128-131.
 """
 
 from __future__ import annotations
@@ -41,6 +42,9 @@ FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
 TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {".txt", ".log", ".json", ".md", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".csv"}
 )
+
+DICOM_MAGIC_OFFSET = 128
+DICOM_MAGIC = b"DICM"
 
 _POSIX_HOME_ROOTS = ("Users", "home")
 _HOME_PATH_RE = re.compile(
@@ -85,6 +89,36 @@ def is_forbidden_path(path: Path, repo_root: Path | None = None) -> tuple[bool, 
         if suffix.lower() in FORBIDDEN_EXTENSIONS:
             return True, f"forbidden extension {suffix.lower()}"
 
+    return False, None
+
+
+def has_dicom_magic(path: Path) -> bool:
+    """Return True if path has DICOM 'DICM' magic bytes at offset 128..131."""
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(DICOM_MAGIC_OFFSET + len(DICOM_MAGIC))
+    except OSError:
+        return False
+    return (
+        len(header) >= DICOM_MAGIC_OFFSET + len(DICOM_MAGIC)
+        and header[DICOM_MAGIC_OFFSET : DICOM_MAGIC_OFFSET + len(DICOM_MAGIC)] == DICOM_MAGIC
+    )
+
+
+def _check_candidate_file(
+    path: Path,
+    repo_root: Path | None = None,
+) -> tuple[bool, str | None]:
+    """Return (True, reason) if candidate file must be skipped, else (False, None)."""
+    forbidden, reason = is_forbidden_path(path, repo_root=repo_root)
+    if forbidden:
+        return True, reason or "forbidden"
+    if path.is_file() and has_dicom_magic(path):
+        return True, "dicom_magic"
+    if path.suffix.lower() not in TEXT_EXTENSIONS:
+        return True, "not_allowlisted"
     return False, None
 
 
@@ -198,11 +232,14 @@ def _load_workstation_report(
         )
 
     for candidate in candidates:
-        forbidden, reason = is_forbidden_path(candidate, repo_root=repo_root)
-        if forbidden:
-            skipped.append((str(candidate), reason or "forbidden"))
-            continue
         if not candidate.is_file():
+            forbidden, reason = is_forbidden_path(candidate, repo_root=repo_root)
+            if forbidden:
+                skipped.append((str(candidate), reason or "forbidden"))
+            continue
+        skip, reason = _check_candidate_file(candidate, repo_root=repo_root)
+        if skip:
+            skipped.append((str(candidate), reason or "forbidden"))
             continue
         raw = candidate.read_text(encoding="utf-8", errors="replace")
         try:
@@ -222,11 +259,14 @@ def _load_optional_log(
 ) -> bytes | None:
     if path is None:
         return None
-    forbidden, reason = is_forbidden_path(path, repo_root=repo_root)
-    if forbidden:
-        skipped.append((str(path), reason or "forbidden"))
-        return None
     if not path.is_file():
+        forbidden, reason = is_forbidden_path(path, repo_root=repo_root)
+        if forbidden:
+            skipped.append((str(path), reason or "forbidden"))
+        return None
+    skip, reason = _check_candidate_file(path, repo_root=repo_root)
+    if skip:
+        skipped.append((str(path), reason or "forbidden"))
         return None
     text = path.read_text(encoding="utf-8", errors="replace")
     return sanitize_text(text).encode("utf-8")
@@ -263,11 +303,9 @@ def _collect_extra_files(
             resolved = file_path
         if resolved in already_handled:
             return
-        if file_path.suffix.lower() == ".zip":
-            return
 
-        forbidden, reason = is_forbidden_path(file_path, repo_root=repo_root)
-        if forbidden:
+        skip, reason = _check_candidate_file(file_path, repo_root=repo_root)
+        if skip:
             skipped.append((str(file_path), reason or "forbidden"))
             return
 
@@ -286,11 +324,8 @@ def _collect_extra_files(
                 idx += 1
         used_names.add(arc_name)
 
-        if file_path.suffix.lower() in TEXT_EXTENSIONS:
-            text = file_path.read_text(encoding="utf-8", errors="replace")
-            collected[arc_name] = sanitize_text(text).encode("utf-8")
-        else:
-            collected[arc_name] = file_path.read_bytes()
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+        collected[arc_name] = sanitize_text(text).encode("utf-8")
 
     for item in extra_inputs:
         forbidden, reason = is_forbidden_path(item, repo_root=repo_root)
@@ -383,12 +418,20 @@ def build_bundle(
     )
     entries.update(extra_entries)
 
-    # Final defense-in-depth denylist check over every archive member name.
+    # Final defense-in-depth allowlist, denylist, and DICOM magic check over every archive member.
     safe_entries: dict[str, bytes] = {}
     for arc_name, payload in entries.items():
-        forbidden, reason = is_forbidden_path(Path(arc_name))
+        arc_path = Path(arc_name)
+        forbidden, reason = is_forbidden_path(arc_path)
         if forbidden:
             skipped.append((arc_name, reason or "forbidden"))
+        elif (
+            len(payload) >= DICOM_MAGIC_OFFSET + len(DICOM_MAGIC)
+            and payload[DICOM_MAGIC_OFFSET : DICOM_MAGIC_OFFSET + len(DICOM_MAGIC)] == DICOM_MAGIC
+        ):
+            skipped.append((arc_name, "dicom_magic"))
+        elif arc_path.suffix.lower() not in TEXT_EXTENSIONS:
+            skipped.append((arc_name, "not_allowlisted"))
         else:
             safe_entries[arc_name] = payload
 
@@ -398,6 +441,7 @@ def build_bundle(
         "commit": short_commit,
         "included_files": included_list,
         "excluded_count": len(skipped),
+        "allowed_extensions": sorted(TEXT_EXTENSIONS),
         "excluded_extensions": sorted([*FORBIDDEN_EXTENSIONS, ".nii.gz"]),
     }
     safe_entries["manifest.json"] = (
