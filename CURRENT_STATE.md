@@ -1,6 +1,6 @@
 # CURRENT_STATE.md — tiến độ thật (Lead kiểm bằng code + test, 05/12/2026)
 
-`main` = merge sóng 3 (05/12). **pytest `tests` + `slicer/ImplantVN/tests` (Python 3.13, container của Lead, cây code trùng sha256 với main `06a9de1`): 1179 passed, 24 xfailed** (16 contract nâng xoang chờ A6-01b, 8 contract adapter chờ A7-03b). **Python 3.9 + pydicom 2.4 (A10-06): 148 test lỗi do `enforce_file_format` → A10-07.** Sóng 3 thêm: planner, mão ảo, độ bền registration, F05 mở rộng, vùng ghép vẽ tay, options, báo cáo kho tri thức, salt theo ca, bảng quyết định Slicer; contract nâng xoang + adapter. Mọi kết quả vẫn là synthetic. Chi tiết theo WP: `TASK_BOARD.md` §1 (khi lệch, TASK_BOARD thắng).
+`main` = merge sóng 4 (06/12, commit 3c0074d). **pytest `tests` + `slicer/ImplantVN/tests` (cây code trùng sha256 với main): Python 3.13 / numpy 2.5 / pydicom 3.0: 1273 passed, 36 xfailed** (36 = contract bite chờ A3-05). **Python 3.9.25 / numpy 1.26.4 / pydicom 2.4.4 (môi trường Slicer 5.8): 1270 passed, 3 failed** (2 so tổng float32 trong `test_roi_crop.py`, 1 E2E R16 do PDF cắt đôi mã phương án) → A10-08. Sóng 4 thêm: tương thích pydicom 2.4, E2E R46+R16, nâng xoang `ivn/sinus_lift.py`, adapter `ivn/decision/adapter.py`, contract bite. Còn mở: A2-04c (RBH và chiều cao theo trục lệch tới 0.338 mm do lỗi nhấp nháy, đã duyệt sửa). Mọi kết quả vẫn là synthetic. Chi tiết theo WP: `TASK_BOARD.md` §1 (khi lệch, TASK_BOARD thắng).
 
 Mức: **①** đã implement + có test chạy đạt · **②** đã implement, chưa test · **③** mới có thiết kế/tài liệu · **④** chưa có gì · **⑤** có lỗi đã biết / chưa xác minh.
 
@@ -17,13 +17,13 @@ Mức: **①** đã implement + có test chạy đạt · **②** đã implement
 | F05 | Clearance, width profile | ① | + `tests/geom/test_grid.py` (A4-01); Lead thử: lệch 0.25 mm bị chặn, width 20.0 mm đúng đáp án | ⑤ ndarray trần vẫn chạy (cảnh báo); full-volume EDT → A4-02 |
 | F06 | Form chất lượng xương | ① | `ivn/bone_quality.py` + test (A9-03) | — |
 | F07 | Registration IOS–CBCT–bite | ① synthetic | 55 contract + 21 test; kém bền khi landmark nhiễu ~1 mm | A3-03b, rồi A3-04 bite — rủi ro cao nhất |
-| F08 | Mão ảo + tiếp xúc | ④ | — | A5-03 |
-| F09 | Planner | ② trên nhánh | `wp/A5-04` chưa merge (đo trùng lặp) | A5-04 FIX |
+| F08 | `ivn/crown.py` mão ảo + tiếp xúc | ① synthetic | A5-03/A5-03b | — |
+| F09 | `ivn/planner.py` + adapter `ivn/decision/adapter.py` | ① synthetic | A5-04/A5-04c, A7-03b; E2E A10-03 | hai định nghĩa nâng xoang → A7-03c |
 | F09/F12 | **Decision Engine** `ivn/decision/` | ① | 31 test DE + 66 test hardening (A7-01F) | chưa có dữ liệu chuyên gia thật |
 | F10 | Deficit map | ① | test giải tích | — |
 | F11 | Thể tích ghép (occupancy) | ① | sai 2.6% trên phantom 72 mm³ (đếm tâm voxel sai +22%) | ⑤ `rasterize_occupancy` và `planned_augmentation` vẫn cấp phát mảng float32 toàn volume (~400 MB/10⁸ voxel) → A4-02 |
-| F11 | Nâng xoang `sinus_lift.py` | ④ | — | A6 |
-| F12 | `ivn/options.py` | ④ | — | A7-03 |
+| F11 | Nâng xoang `ivn/sinus_lift.py` | ① synthetic | 41 test (A6-01b); thủng đáy xoang → fail closed (Lead dò 6 ca) | — |
+| F12 | `ivn/options.py` | ① synthetic | A7-04 | — |
 | F12/F14 | **Expert Knowledge Base** `ivn/knowledge/` | ① | như trên | A8-01, A8-02 |
 | F13 | `ivn/cost.py` | ① (merge từ `wp/13`, Neon) | 12 test, Lead thử thêm làm tròn 0.5 cc | Bảng giá thật của phòng khám chưa có |
 | F14 | `review.py`, `report_guard.py` | ① | 6 test | — |
