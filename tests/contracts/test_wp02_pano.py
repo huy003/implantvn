@@ -878,8 +878,10 @@ def test_contract_fdi_filters_noise_specks_and_off_arch_outliers(
     res_speck_kept = assign_fdi_numbers(speck_lm, vol, arch, config=cfg_tiny_vox)
     assert len(res_speck_kept.detections) == 32
 
-    # 2. Large 150-voxel blob 12.0 mm lingual to anterior midline (> max_arch_offset_mm=8.0)
-    ijk_blob = np.round(vol.lps_to_index([[0.0, -13.0, -10.0]])[0]).astype(int)
+    # 2. Large 150-voxel blob 12.0 mm lingual to empty R46 site (> max_arch_offset_mm=8.0)
+    spec46 = phantom_full["gt_teeth"][46]
+    p_blob = np.array(spec46["centroid_lps"]) - 12.0 * np.array(spec46["buccal_normal"])
+    ijk_blob = np.round(vol.lps_to_index([p_blob])[0]).astype(int)
     blob_data = ph["teeth_mask"].data.copy()
     blob_data[
         ijk_blob[2] - 2:ijk_blob[2] + 3,
