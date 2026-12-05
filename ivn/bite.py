@@ -30,6 +30,18 @@ Core geometric, frame-algebra, and clinical-safety invariants:
      arbitrary independent ``IOS_BITE`` frame; ``T_bite_to_cbct`` maps
      ``IOS_BITE -> CBCT_LPS``:
      ``p_bite_cbct = ivn.frames.apply(T_bite_to_cbct, bite_vertices)``.
+   - **Optional Buccal Anchor Pairs (``bite_anchors_upper``, ``bite_anchors_lower``):**
+     - ``bite_anchors_upper``: optional 2-tuple
+       ``(pts_bite_ios, pts_upper_in_upper_input_frame)`` where element 0 is a
+       ``(K, 3)`` array in ``IOS_BITE`` (frame of ``bite_vertices``) and element 1
+       is the corresponding ``(K, 3)`` array in the input frame of
+       ``upper_vertices`` (``CBCT_LPS`` when ``T_upper_to_cbct is None``, or
+       ``IOS_UPPER`` when ``T_upper_to_cbct`` is supplied).
+     - ``bite_anchors_lower``: optional 2-tuple
+       ``(pts_bite_ios, pts_lower_in_lower_input_frame)`` where element 0 is a
+       ``(K, 3)`` array in ``IOS_BITE`` (frame of ``bite_vertices``) and element 1
+       is the corresponding ``(K, 3)`` array in ``IOS_LOWER`` (frame of
+       ``lower_vertices``).
    - **Equivariance:** Premultiplying ``lower_vertices`` by rigid ``M`` shifts
      ``T_lower_to_cbct`` to ``T_lower_to_cbct @ inv(M)``, leaving transformed
      points in ``CBCT_LPS`` invariant. Premultiplying ``bite_vertices`` by
@@ -52,8 +64,8 @@ Core geometric, frame-algebra, and clinical-safety invariants:
        via ``ivn.mesh_qc.check_mesh`` and ``ivn.mesh_qc.check_units`` with
        caller-supplied ``config.min_unit_extent_mm`` and
        ``config.max_unit_extent_mm`` (applied to ``upper``, ``lower``, and ``bite``).
-     - Mismatched or invalid optional ``bite_anchors_*`` pairs (non-finite,
-       ``< 3`` points, shape mismatch).
+     - Malformed optional ``bite_anchors_upper`` / ``bite_anchors_lower`` pairs
+       (non-2-tuple, ``bool`` dtype, non-finite, ``< 3`` points, or shape mismatch).
    - **Alignment Quality Gates (``passed=False`` with non-empty ``reasons``,
      or :class:`BiteError` when unrecoverable; NEVER ``passed=True``):**
      1. **Single-arch-only bite scan:** Bite overlaps only upper or only lower ->
@@ -156,16 +168,24 @@ class BiteAlignmentResult:
             ``IOS_LOWER`` points to ``CBCT_LPS`` (mm).
         T_bite_to_cbct: Verified 4x4 rigid SE(3) matrix (``det == +1``) mapping
             ``IOS_BITE`` points to ``CBCT_LPS`` (mm).
-        upper_residual_mm: RMS point-to-surface residual (mm) between upper arch
-            and aligned bite scan on overlapping region, or ``None``.
-        lower_residual_mm: RMS point-to-surface residual (mm) between aligned
-            lower arch and aligned bite scan on overlapping region, or ``None``.
-        upper_p95_residual_mm: 95th-percentile residual (mm) on upper overlap, or ``None``.
-        lower_p95_residual_mm: 95th-percentile residual (mm) on lower overlap, or ``None``.
-        upper_overlap_ratio: Fraction ``[0, 1]`` of upper arch covered by bite
-            within ``config.inlier_distance_mm``, or ``None``.
-        lower_overlap_ratio: Fraction ``[0, 1]`` of lower arch covered by bite
-            within ``config.inlier_distance_mm``, or ``None``.
+        upper_residual_mm: RMS point-to-surface residual (mm) measured from
+            aligned bite inliers (points within ``config.inlier_distance_mm``
+            and agreeing outward normal) to the upper arch surface in ``CBCT_LPS``,
+            or ``None``.
+        lower_residual_mm: RMS point-to-surface residual (mm) measured from
+            aligned bite inliers (points within ``config.inlier_distance_mm``
+            and agreeing outward normal) to the aligned lower arch surface in
+            ``CBCT_LPS``, or ``None``.
+        upper_p95_residual_mm: 95th-percentile point-to-surface residual (mm) from
+            aligned bite inliers to the upper arch surface, or ``None``.
+        lower_p95_residual_mm: 95th-percentile point-to-surface residual (mm) from
+            aligned bite inliers to the aligned lower arch surface, or ``None``.
+        upper_overlap_ratio: Fraction ``[0, 1]`` of the upper arch surface
+            covered by the aligned bite scan within ``config.inlier_distance_mm``
+            (with agreeing outward normal), or ``None``.
+        lower_overlap_ratio: Fraction ``[0, 1]`` of the aligned lower arch surface
+            covered by the aligned bite scan within ``config.inlier_distance_mm``
+            (with agreeing outward normal), or ``None``.
         estimated_scale_upper: Estimated isotropic scale ratio ``d_upper / d_bite_upper``,
             or ``None``.
         estimated_scale_lower: Estimated isotropic scale ratio ``d_lower / d_bite_lower``,
@@ -270,14 +290,18 @@ def align_bite(
       ``config.min_unit_extent_mm`` / ``config.max_unit_extent_mm``); raise
       :class:`BiteError` on any corrupt, empty, non-finite, degenerate,
       non-manifold, or wrong-unit mesh.
-    - Validate optional ``bite_anchors_upper`` / ``bite_anchors_lower`` pairs if
-      supplied (finite ``(K, 3)`` arrays, matching shapes, ``K >= 3``); when
-      ``None``, solve globally from surface geometry alone (must succeed across
-      arbitrary non-axis-aligned SE(3) rotations and translations).
+    - Validate optional ``bite_anchors_upper`` as
+      ``(pts_bite_ios, pts_upper_in_upper_input_frame)`` and
+      ``bite_anchors_lower`` as ``(pts_bite_ios, pts_lower_in_lower_input_frame)``
+      when supplied (2-tuple of non-bool finite ``(K, 3)`` arrays, matching
+      shapes, ``K >= 3`` -> else :class:`BiteError`); when ``None``, solve
+      globally from surface geometry alone (must succeed across arbitrary
+      non-axis-aligned SE(3) rotations and translations).
     - Estimate rigid SE(3) transforms ``T_bite_to_cbct`` and ``T_lower_to_cbct``
       (verified via ``ivn.frames.assert_rigid``) in ``CBCT_LPS`` (mm).
-    - Compute per-arch residuals (``upper_residual_mm``, ``lower_residual_mm``,
-      ``upper_p95_residual_mm``, ``lower_p95_residual_mm``), overlap ratios
+    - Compute per-arch residuals from aligned bite inliers to each closed arch
+      surface (``upper_residual_mm``, ``lower_residual_mm``,
+      ``upper_p95_residual_mm``, ``lower_p95_residual_mm``), arch overlap ratios
       (``upper_overlap_ratio``, ``lower_overlap_ratio``), isotropic surface scale
       ratios, chirality determinants, and upper-lower occlusal sanity
       (``interpenetration_mm``, ``occlusal_clearance_mm`` via

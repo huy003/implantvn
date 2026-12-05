@@ -321,6 +321,7 @@ def _build_arch_pair_specs(
     *,
     occlusal_gap_mm: float,
     swapped_bite: bool = False,
+    subdivisions: int = 2,
 ) -> tuple[list[_BiteToothSpec], list[_BiteToothSpec]]:
     """Construct upper & lower 12-tooth specs in CBCT_LPS with exact occlusal stop at tooth 10."""
     lower_semi_axes = (
@@ -409,7 +410,7 @@ def _build_arch_pair_specs(
 
     # Compute exact z_max of each lower tooth at gap=0 so upper teeth maintain strict clearance >= 0.65 mm
     # everywhere except at PRIMARY_OCCLUSAL_STOP_TOOTH_ID where gap == 0.0 exactly.
-    unit_v, _ = _build_octahedron_sphere(subdivisions=2)
+    unit_v, _ = _build_octahedron_sphere(subdivisions=subdivisions)
     upper_specs: list[_BiteToothSpec] = []
     for idx, u in enumerate(_U_VALS):
         low_s = lower_specs_base[idx]
@@ -499,18 +500,68 @@ def _build_arch_mesh(
     return np.vstack(verts_list).astype(np.float64), np.vstack(faces_list).astype(np.int64)
 
 
+def _project_rays_to_tooth_mesh(
+    center_lps: np.ndarray,
+    dirs_lps: np.ndarray,
+    tooth_verts: np.ndarray,
+    tooth_faces: np.ndarray,
+) -> np.ndarray:
+    """Intersect outward rays ``center_lps + t * d`` with a closed star-shaped tooth mesh."""
+    v0 = tooth_verts[tooth_faces[:, 0]]
+    v1 = tooth_verts[tooth_faces[:, 1]]
+    v2 = tooth_verts[tooth_faces[:, 2]]
+    e1 = v1 - v0
+    e2 = v2 - v0
+    s = center_lps[None, :] - v0
+    q = np.cross(s, e1)
+
+    d_arr = np.atleast_2d(np.asarray(dirs_lps, dtype=np.float64))
+    h = np.cross(d_arr[:, None, :], e2[None, :, :])
+    a = np.einsum("kmj,mj->km", h, e1)
+    valid_a = np.abs(a) > 1e-12
+    safe_a = np.where(valid_a, a, 1.0)
+    inv_a = np.where(valid_a, 1.0 / safe_a, 0.0)
+
+    u = inv_a * np.einsum("kmj,mj->km", h, s)
+    v = inv_a * np.einsum("kj,mj->km", d_arr, q)
+    t = inv_a * np.einsum("mj,mj->m", e2, q)[None, :]
+
+    tol = 1e-7
+    hit_mask = valid_a & (t > 0.0) & (u >= -tol) & (v >= -tol) & (u + v <= 1.0 + tol)
+    out = np.empty_like(d_arr)
+    for k in range(len(d_arr)):
+        hits = np.flatnonzero(hit_mask[k])
+        if hits.size > 0:
+            best_m = int(hits[int(np.argmin(t[k, hits]))])
+        else:
+            pos = np.flatnonzero(valid_a[k] & (t[k] > 0.0))
+            if pos.size == 0:
+                raise RuntimeError("Ray missed closed tooth mesh unexpectedly")
+            viol = (
+                np.maximum(0.0, -u[k, pos])
+                + np.maximum(0.0, -v[k, pos])
+                + np.maximum(0.0, u[k, pos] + v[k, pos] - 1.0)
+            )
+            best_m = int(pos[int(np.argmin(viol))])
+        out[k] = center_lps + float(t[k, best_m]) * d_arr[k]
+    return out
+
+
 def _build_buccal_patch_for_tooth(
     spec: _BiteToothSpec,
+    unit_verts: np.ndarray,
+    unit_faces: np.ndarray,
     *,
     theta_range: tuple[float, float],
     phi_range: tuple[float, float],
     n_theta: int,
     n_phi: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Sample an independent open 2-manifold buccal patch directly on the analytic tooth surface.
+    """Sample an independent open 2-manifold buccal patch directly on the triangulated tooth surface.
 
-    Using a curvilinear ``(theta, phi)`` grid rather than copying arch vertices ensures
-    the bite scan has zero vertex-coordinate identity with the upper/lower arch meshes.
+    Projects curvilinear ``(theta, phi)`` rays onto the tooth's triangulated mesh so clean
+    buccal vertices have zero chordal bias relative to the arch surface while sharing zero
+    vertex coordinates with the arch mesh.
     """
     thetas = np.linspace(theta_range[0], theta_range[1], n_theta, dtype=np.float64)
     phis = np.linspace(phi_range[0], phi_range[1], n_phi, dtype=np.float64)
@@ -522,17 +573,9 @@ def _build_buccal_patch_for_tooth(
     uz = np.sin(gg_phi)
     u_grid = np.stack([ux, uy, uz], axis=-1).reshape(-1, 3)
 
-    is_stop = spec.tooth_id == PRIMARY_OCCLUSAL_STOP_TOOTH_ID
-    rho = _tooth_radial_scale(u_grid, spec.cusp_coeffs, is_stop_tooth=is_stop)
-    rx, ry, rz = spec.semi_axes_mm
-    local_pts = np.column_stack(
-        [
-            rx * rho * u_grid[:, 0],
-            ry * rho * u_grid[:, 1],
-            rz * rho * u_grid[:, 2],
-        ]
-    )
-    world_pts = spec.center_lps[None, :] + local_pts @ spec.axes_local_to_lps.T
+    tooth_v, tooth_f = _build_tooth_mesh(spec, unit_verts, unit_faces)
+    dirs_lps = u_grid @ spec.axes_local_to_lps.T
+    world_pts = _project_rays_to_tooth_mesh(spec.center_lps, dirs_lps, tooth_v, tooth_f)
 
     faces_list: list[list[int]] = []
     for p_idx in range(n_phi - 1):
@@ -559,7 +602,8 @@ def _select_bite_tooth_ids(bite_crop_mode: str) -> tuple[int, ...]:
     if bite_crop_mode == "bilateral":
         return (0, 1, 2, 3, 4, 7, 8, 9, 10, 11)
     if bite_crop_mode == "unilateral":
-        return (0, 1, 2, 3, 4)
+        # Ipsilateral left quadrant containing primary occlusal stop tooth 10 (R36/R26)
+        return (7, 8, 9, 10, 11)
     if bite_crop_mode == "tiny_patch":
         return (2, 3, 4)
     raise ValueError(
@@ -573,6 +617,7 @@ def _build_bite_scan_mesh(
     *,
     bite_arch_mode: str,
     bite_crop_mode: str,
+    subdivisions: int = 2,
 ) -> tuple[np.ndarray, np.ndarray, list[_BiteToothSpec]]:
     if bite_arch_mode not in ("both", "upper_only", "lower_only"):
         raise ValueError(
@@ -600,12 +645,15 @@ def _build_bite_scan_mesh(
     if not selected_specs:
         raise ValueError("Bite scan selection produced 0 teeth")
 
+    unit_v, unit_f = _build_octahedron_sphere(subdivisions=subdivisions)
     verts_list: list[np.ndarray] = []
     faces_list: list[np.ndarray] = []
     v_off = 0
     for spec in selected_specs:
         pv, pf = _build_buccal_patch_for_tooth(
             spec,
+            unit_v,
+            unit_f,
             theta_range=theta_range,
             phi_range=phi_range,
             n_theta=n_theta,
@@ -797,6 +845,7 @@ def make_bite_phantom(
     all_upper_specs, all_lower_specs = _build_arch_pair_specs(
         occlusal_gap_mm=float(occlusal_gap_mm),
         swapped_bite=False,
+        subdivisions=subdivisions,
     )
     upper_specs = [s for s in all_upper_specs if s.tooth_id not in miss_u]
     lower_specs = [s for s in all_lower_specs if s.tooth_id not in miss_l]
@@ -808,7 +857,11 @@ def make_bite_phantom(
     lower_cbct_faces = lower_faces.copy()
 
     if swapped_bite:
-        swap_u_all, swap_l_all = _build_arch_pair_specs(occlusal_gap_mm=0.25, swapped_bite=True)
+        swap_u_all, swap_l_all = _build_arch_pair_specs(
+            occlusal_gap_mm=0.25,
+            swapped_bite=True,
+            subdivisions=subdivisions,
+        )
         swap_u = [s for s in swap_u_all if s.tooth_id not in miss_u]
         swap_l = [s for s in swap_l_all if s.tooth_id not in miss_l]
         bite_cbct_clean, bite_faces, bite_specs = _build_bite_scan_mesh(
@@ -816,6 +869,7 @@ def make_bite_phantom(
             swap_l,
             bite_arch_mode=bite_arch_mode,
             bite_crop_mode=bite_crop_mode,
+            subdivisions=subdivisions,
         )
     else:
         bite_cbct_clean, bite_faces, bite_specs = _build_bite_scan_mesh(
@@ -823,6 +877,7 @@ def make_bite_phantom(
             lower_specs,
             bite_arch_mode=bite_arch_mode,
             bite_crop_mode=bite_crop_mode,
+            subdivisions=subdivisions,
         )
 
     gt_T_upper_to_cbct = _make_rigid_matrix(upper_rotation_deg, upper_translation_mm, name="gt_T_upper_to_cbct")

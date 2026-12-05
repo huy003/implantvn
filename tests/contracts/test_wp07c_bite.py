@@ -33,7 +33,7 @@ from ivn.bite import (
     align_bite,
     evaluate_bite_gates,
 )
-from ivn.crown import signed_distance_mesh_to_mesh
+from ivn.crown import _MeshQueryAccel, signed_distance_mesh_to_mesh
 from ivn.frames import apply, assert_rigid
 from ivn.geom import phantom_bite as PB
 from ivn.mesh_io import load_mesh
@@ -234,12 +234,33 @@ def test_phantom_clean_and_noisy_meshes_valid_watertight_and_distinct() -> None:
                 min_inter = min(min_inter, float(cKDTree(vj).query(vi)[0].min()))
         assert min_inter > 1.0
 
-    # Bite vertices must NOT be copied from upper/lower arch vertices (independent surface sampling)
+    # Bite vertices must NOT be copied from upper/lower arch vertices (independent surface sampling),
+    # yet clean buccal vertices must lie strictly on the triangulated arch surface (zero chordal bias).
     du = cKDTree(p_clean["upper_cbct_vertices"]).query(p_clean["bite_cbct_vertices_gt"])[0]
     dl = cKDTree(p_clean["lower_cbct_vertices_gt"]).query(p_clean["bite_cbct_vertices_gt"])[0]
     d_min = np.minimum(du, dl)
     assert float(d_min.min()) > 0.01
     assert float(np.median(d_min)) < 1.20
+
+    du_surf, _ = _MeshQueryAccel(p_clean["upper_cbct_vertices"], p_clean["upper_cbct_faces"]).closest_points(
+        p_clean["bite_cbct_vertices_gt"]
+    )
+    dl_surf, _ = _MeshQueryAccel(p_clean["lower_cbct_vertices_gt"], p_clean["lower_cbct_faces"]).closest_points(
+        p_clean["bite_cbct_vertices_gt"]
+    )
+    d_surf = np.minimum(du_surf, dl_surf)
+    assert float(d_surf.max()) < 1e-11
+
+    # Verify subdivisions parameter threads consistently through arch & bite construction
+    p_sub3 = PB.make_bite_phantom(subdivisions=3, seed=0)
+    assert len(p_sub3["upper_cbct_vertices"]) == p_sub3["upper_tooth_count"] * 258
+    du3, _ = _MeshQueryAccel(p_sub3["upper_cbct_vertices"], p_sub3["upper_cbct_faces"]).closest_points(
+        p_sub3["bite_cbct_vertices_gt"]
+    )
+    dl3, _ = _MeshQueryAccel(p_sub3["lower_cbct_vertices_gt"], p_sub3["lower_cbct_faces"]).closest_points(
+        p_sub3["bite_cbct_vertices_gt"]
+    )
+    assert float(np.minimum(du3, dl3).max()) < 1e-11
 
 
 def test_phantom_asymmetry_uniqueness_across_mirrors_and_flips() -> None:
@@ -517,15 +538,22 @@ def test_contract_clean_se3_recovery_across_multiple_non_trivial_poses(
     bite_tre = _rms_tre(apply(res.T_bite_to_cbct, p["eval_points_bite_ios"]), p["eval_points_bite_cbct"])
     assert bite_tre <= THAM_SO_MO_CLEAN_TRE_MM
 
-    # Residuals, overlaps, scale, occlusal clearance
+    # Residuals, overlaps, scale, chirality det, occlusal clearance, provenance
     assert res.upper_residual_mm is not None and res.upper_residual_mm <= THAM_SO_MO_MAX_UPPER_RESIDUAL_MM
     assert res.lower_residual_mm is not None and res.lower_residual_mm <= THAM_SO_MO_MAX_LOWER_RESIDUAL_MM
     assert res.upper_p95_residual_mm is not None and res.upper_p95_residual_mm <= THAM_SO_MO_MAX_UPPER_P95_MM
     assert res.lower_p95_residual_mm is not None and res.lower_p95_residual_mm <= THAM_SO_MO_MAX_LOWER_P95_MM
     assert res.upper_overlap_ratio is not None and res.upper_overlap_ratio >= THAM_SO_MO_MIN_OVERLAP_UPPER
     assert res.lower_overlap_ratio is not None and res.lower_overlap_ratio >= THAM_SO_MO_MIN_OVERLAP_LOWER
+    assert res.estimated_scale_upper is not None
+    assert res.estimated_scale_upper == pytest.approx(1.0, abs=THAM_SO_MO_MAX_SCALE_DEV)
+    assert res.estimated_scale_lower is not None
+    assert res.estimated_scale_lower == pytest.approx(1.0, abs=THAM_SO_MO_MAX_SCALE_DEV)
+    assert res.det_rotation_lower == pytest.approx(1.0, abs=1e-4)
+    assert res.det_rotation_bite == pytest.approx(1.0, abs=1e-4)
     assert res.interpenetration_mm is not None and res.interpenetration_mm <= 0.05
     assert res.occlusal_clearance_mm is not None and res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.10)
+    assert isinstance(res.provenance, dict) and len(res.provenance) >= 1
 
 
 @_XFAIL_A3_05
@@ -563,6 +591,15 @@ def test_contract_independent_upper_frame_transform_equivalence() -> None:
     )
 
     assert res_cbct.passed is True and res_ios.passed is True
+    assert res_ios.frame == "CBCT_LPS"
+    assert res_ios.review_status == "draft_ai"
+    assert_rigid(res_cbct.T_lower_to_cbct, name="cbct_T_lower")
+    assert_rigid(res_cbct.T_bite_to_cbct, name="cbct_T_bite")
+    assert_rigid(res_ios.T_lower_to_cbct, name="ios_T_lower")
+    assert_rigid(res_ios.T_bite_to_cbct, name="ios_T_bite")
+    assert _rms_tre(apply(res_cbct.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"]) <= THAM_SO_MO_CLEAN_TRE_MM
+    assert _rms_tre(apply(res_ios.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"]) <= THAM_SO_MO_CLEAN_TRE_MM
+    assert _rms_tre(apply(res_ios.T_bite_to_cbct, p["eval_points_bite_ios"]), p["eval_points_bite_cbct"]) <= THAM_SO_MO_CLEAN_TRE_MM
     assert np.allclose(res_ios.T_lower_to_cbct, res_cbct.T_lower_to_cbct, atol=1e-4)
     assert np.allclose(res_ios.T_bite_to_cbct, res_cbct.T_bite_to_cbct, atol=1e-4)
     assert res_ios.occlusal_clearance_mm == pytest.approx(res_cbct.occlusal_clearance_mm, abs=1e-4)
@@ -639,7 +676,7 @@ def test_contract_se3_composition_and_frame_equivariance() -> None:
 @_XFAIL_A3_05
 @pytest.mark.parametrize("occlusal_gap_mm", [1.50, 0.25, 0.0])
 def test_contract_occlusal_clearance_consistency(occlusal_gap_mm: float) -> None:
-    """Contract 4: Aligned lower arch reproduces ground-truth occlusal clearance/contact."""
+    """Contract 4: Aligned lower arch reproduces ground-truth occlusal clearance/contact and matches SDF."""
     p = PB.make_clean_bite_phantom(occlusal_gap_mm=occlusal_gap_mm, seed=13)
     res = align_bite(
         p["upper_cbct_vertices"],
@@ -650,10 +687,25 @@ def test_contract_occlusal_clearance_consistency(occlusal_gap_mm: float) -> None
         p["bite_ios_faces"],
         config=SYNTH_BITE_CONFIG,
     )
+    assert_rigid(res.T_lower_to_cbct, name="occ_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name="occ_T_bite")
     assert res.passed is True
+    assert _rms_tre(apply(res.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"]) <= THAM_SO_MO_CLEAN_TRE_MM
+    assert _rms_tre(apply(res.T_bite_to_cbct, p["eval_points_bite_ios"]), p["eval_points_bite_cbct"]) <= THAM_SO_MO_CLEAN_TRE_MM
     assert res.interpenetration_mm is not None and res.interpenetration_mm <= 0.05
     assert res.occlusal_clearance_mm is not None
     assert res.occlusal_clearance_mm == pytest.approx(occlusal_gap_mm, abs=0.10)
+
+    aligned_lower_v = apply(res.T_lower_to_cbct, p["lower_ios_vertices"])
+    sdf_check = signed_distance_mesh_to_mesh(
+        aligned_lower_v,
+        p["lower_ios_faces"],
+        p["upper_cbct_vertices"],
+        p["upper_cbct_faces"],
+        contact_tolerance_mm=0.10,
+    )
+    assert res.occlusal_clearance_mm == pytest.approx(sdf_check.min_signed_distance_mm, abs=0.02)
+    assert res.interpenetration_mm == pytest.approx(sdf_check.max_penetration_mm, abs=0.02)
 
 
 @_XFAIL_A3_05
@@ -703,14 +755,15 @@ def test_contract_noisy_bite_scan_recovery_and_determinism(seed: int) -> None:
 
 
 @_XFAIL_A3_05
-def test_contract_unilateral_noisy_buccal_crop_recovery() -> None:
-    """Contract 5b: Realistic unilateral partial buccal crop (5-tooth quadrant) still aligns accurately."""
+@pytest.mark.parametrize("seed", [16, 0, 1, 2])
+def test_contract_unilateral_noisy_buccal_crop_recovery(seed: int) -> None:
+    """Contract 5b: Realistic ipsilateral unilateral buccal crop (teeth 7..11) aligns accurately."""
     p = PB.make_noisy_bite_phantom(
         bite_noise_sd_mm=0.10,
         arch_noise_sd_mm=0.02,
         bite_crop_mode="unilateral",
         occlusal_gap_mm=0.25,
-        seed=16,
+        seed=seed,
     )
     res = align_bite(
         p["upper_cbct_vertices"],
@@ -728,6 +781,69 @@ def test_contract_unilateral_noisy_buccal_crop_recovery() -> None:
     assert res.review_status == "draft_ai"
     tre = _rms_tre(apply(res.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"])
     assert tre <= THAM_SO_MO_NOISY_TRE_MM
+    assert res.occlusal_clearance_mm is not None and res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
+
+
+@_XFAIL_A3_05
+def test_contract_optional_anchors_positive_recovery_with_upper_transform() -> None:
+    """Contract 5c: Valid (bite_ios, arch_input) anchor pairs + T_upper_to_cbct recover accurate pose."""
+    p = PB.make_bite_phantom(
+        upper_rotation_deg=(19.0, -14.0, 38.0),
+        upper_translation_mm=(11.0, -17.0, 9.0),
+        lower_rotation_deg=(-43.0, 29.0, 121.0),
+        lower_translation_mm=(-24.0, 31.0, -13.0),
+        bite_rotation_deg=(64.0, -35.0, -91.0),
+        bite_translation_mm=(16.0, -25.0, 24.0),
+        bite_noise_sd_mm=0.10,
+        arch_noise_sd_mm=0.02,
+        occlusal_gap_mm=0.25,
+        seed=17,
+    )
+    bv_cbct = p["bite_cbct_vertices_gt"]
+    du = cKDTree(p["upper_cbct_vertices"]).query(bv_cbct)[0]
+    dl = cKDTree(p["lower_cbct_vertices_gt"]).query(bv_cbct)[0]
+    u_idxs = np.flatnonzero(du <= 0.6)
+    l_idxs = np.flatnonzero(dl <= 0.6)
+    sel_u = u_idxs[np.linspace(0, len(u_idxs) - 1, 4, dtype=int)]
+    sel_l = l_idxs[np.linspace(0, len(l_idxs) - 1, 4, dtype=int)]
+
+    rng = np.random.default_rng(170)
+    inv_u = np.linalg.inv(p["gt_T_upper_to_cbct"])
+    inv_l = np.linalg.inv(p["gt_T_lower_to_cbct"])
+    inv_b = np.linalg.inv(p["gt_T_bite_to_cbct"])
+
+    pts_u_cbct = bv_cbct[sel_u]
+    pts_l_cbct = bv_cbct[sel_l]
+    anchors_upper = (
+        apply(inv_b, pts_u_cbct) + rng.normal(0.0, 0.35, size=(4, 3)),
+        apply(inv_u, pts_u_cbct) + rng.normal(0.0, 0.35, size=(4, 3)),
+    )
+    anchors_lower = (
+        apply(inv_b, pts_l_cbct) + rng.normal(0.0, 0.35, size=(4, 3)),
+        apply(inv_l, pts_l_cbct) + rng.normal(0.0, 0.35, size=(4, 3)),
+    )
+
+    res = align_bite(
+        p["upper_ios_vertices"],
+        p["upper_ios_faces"],
+        p["lower_ios_vertices"],
+        p["lower_ios_faces"],
+        p["bite_ios_vertices"],
+        p["bite_ios_faces"],
+        T_upper_to_cbct=p["gt_T_upper_to_cbct"],
+        bite_anchors_upper=anchors_upper,
+        bite_anchors_lower=anchors_lower,
+        config=NOISY_BITE_CONFIG,
+    )
+
+    assert_rigid(res.T_lower_to_cbct, name="anchor_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name="anchor_T_bite")
+    assert res.frame == "CBCT_LPS"
+    assert res.review_status == "draft_ai"
+    assert res.passed is True
+    assert res.reasons == ()
+    assert _rms_tre(apply(res.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"]) <= THAM_SO_MO_NOISY_TRE_MM
+    assert _rms_tre(apply(res.T_bite_to_cbct, p["eval_points_bite_ios"]), p["eval_points_bite_cbct"]) <= THAM_SO_MO_NOISY_TRE_MM
     assert res.occlusal_clearance_mm is not None and res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
 
 
@@ -779,17 +895,38 @@ def test_contract_adversarial_single_arch_bite_must_fail_closed(scenario: str) -
 @pytest.mark.parametrize(
     "scenario",
     [
-        "scale_lower_1.15",
-        "scale_lower_0.85",
         "unit_lower_meters",
         "unit_lower_microns",
-        "scale_bite_1.15",
-        "scale_bite_0.85",
         "unit_bite_meters",
     ],
 )
-def test_contract_adversarial_scale_and_unit_mismatch_must_fail_closed(scenario: str) -> None:
-    """Adversarial 2: Scaled or wrong-unit lower/bite mesh MUST fail closed (SE(3) only)."""
+def test_contract_adversarial_wrong_unit_meshes_raise_bite_error(scenario: str) -> None:
+    """Adversarial 2a: Out-of-bounds unit mismatches (m/µm) MUST fail closed in check_units -> BiteError."""
+    p = PB.make_adversarial_bite_phantom(scenario, seed=22)
+    with pytest.raises(BiteError):
+        align_bite(
+            p["upper_cbct_vertices"],
+            p["upper_cbct_faces"],
+            p["lower_ios_vertices"],
+            p["lower_ios_faces"],
+            p["bite_ios_vertices"],
+            p["bite_ios_faces"],
+            config=SYNTH_BITE_CONFIG,
+        )
+
+
+@_XFAIL_A3_05
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "scale_lower_1.15",
+        "scale_lower_0.85",
+        "scale_bite_1.15",
+        "scale_bite_0.85",
+    ],
+)
+def test_contract_adversarial_scale_distortion_must_fail_closed(scenario: str) -> None:
+    """Adversarial 2b: Isotropic scale distortion within [15, 200] mm MUST fail closed (SE(3) only)."""
     p = PB.make_adversarial_bite_phantom(scenario, seed=22)
     try:
         res = align_bite(
@@ -946,12 +1083,20 @@ def test_contract_adversarial_corrupt_meshes_and_invalid_transforms_raise_bite_e
                 config=SYNTH_BITE_CONFIG,
             )
 
-    # Invalid optional bite_anchors_* pairs rejected fail-closed
+    # Invalid optional bite_anchors_* pairs (wrong count, shape, NaN, bool, non-2-tuple) rejected fail-closed
     pts3 = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
     pts2 = pts3[:2]
     pts_nan = pts3.copy()
     pts_nan[0, 0] = float("nan")
-    for bad_anchors in ((pts2, pts2), (pts3, pts2), (pts3, pts_nan)):
+    for bad_anchors in (
+        (pts2, pts2),
+        (pts3, pts2),
+        (pts3, pts_nan),
+        (pts3.astype(bool), pts3),
+        (pts3, pts3.astype(bool)),
+        (pts3,),
+        (pts3, None),
+    ):
         with pytest.raises(BiteError):
             align_bite(
                 u_v,
@@ -960,7 +1105,7 @@ def test_contract_adversarial_corrupt_meshes_and_invalid_transforms_raise_bite_e
                 l_f,
                 b_v,
                 b_f,
-                bite_anchors_upper=bad_anchors,
+                bite_anchors_upper=bad_anchors,  # type: ignore[arg-type]
                 config=SYNTH_BITE_CONFIG,
             )
         with pytest.raises(BiteError):
@@ -971,7 +1116,7 @@ def test_contract_adversarial_corrupt_meshes_and_invalid_transforms_raise_bite_e
                 l_f,
                 b_v,
                 b_f,
-                bite_anchors_lower=bad_anchors,
+                bite_anchors_lower=bad_anchors,  # type: ignore[arg-type]
                 config=SYNTH_BITE_CONFIG,
             )
 
@@ -1012,10 +1157,22 @@ def test_contract_invalid_config_raises_bite_error() -> None:
 
 @_XFAIL_A3_05
 def test_contract_evaluate_bite_gates_isolated_failures_and_missing_metrics() -> None:
-    """Contract 8: Every gate in evaluate_bite_gates fails closed independently and on None/NaN/Inf."""
+    """Contract 8: Every gate in evaluate_bite_gates fails closed independently, on invalid config, and on None/NaN/Inf/bool."""
     passed, reasons = evaluate_bite_gates(**_passing_gate_kwargs())
     assert passed is True
     assert reasons == ()
+
+    # Invalid config passed directly to evaluate_bite_gates MUST raise BiteError
+    for bad_cfg in (
+        None,
+        dataclasses.replace(SYNTH_BITE_CONFIG, max_upper_residual_mm=-0.1),
+        dataclasses.replace(SYNTH_BITE_CONFIG, max_interpenetration_mm=True),  # type: ignore[arg-type]
+        dataclasses.replace(SYNTH_BITE_CONFIG, min_unit_extent_mm=200.0, max_unit_extent_mm=200.0),
+    ):
+        kw_bad_cfg = _passing_gate_kwargs()
+        kw_bad_cfg["config"] = bad_cfg
+        with pytest.raises(BiteError):
+            evaluate_bite_gates(**kw_bad_cfg)
 
     single_failures = [
         ("upper_residual_mm", THAM_SO_MO_MAX_UPPER_RESIDUAL_MM + 0.15),
@@ -1028,7 +1185,27 @@ def test_contract_evaluate_bite_gates_isolated_failures_and_missing_metrics() ->
         ("estimated_scale_lower", 0.85),
         ("det_rotation_lower", -1.0),
         ("det_rotation_bite", -1.0),
+        ("det_rotation_lower", 0.5),
+        ("det_rotation_bite", 0.0),
         ("interpenetration_mm", THAM_SO_MO_MAX_INTERPENETRATION_MM + 0.50),
+        # Out-of-domain / negative / >1 / <=0 / bool values MUST fail closed
+        ("upper_residual_mm", -0.01),
+        ("lower_residual_mm", -0.01),
+        ("upper_p95_residual_mm", -0.01),
+        ("lower_p95_residual_mm", -0.01),
+        ("upper_overlap_ratio", -0.05),
+        ("upper_overlap_ratio", 1.05),
+        ("lower_overlap_ratio", -0.05),
+        ("lower_overlap_ratio", 1.05),
+        ("estimated_scale_upper", 0.0),
+        ("estimated_scale_upper", -1.0),
+        ("estimated_scale_lower", 0.0),
+        ("estimated_scale_lower", -1.0),
+        ("interpenetration_mm", -0.01),
+        ("upper_residual_mm", True),
+        ("lower_overlap_ratio", True),
+        ("estimated_scale_upper", False),
+        ("interpenetration_mm", True),
         # Missing / non-finite values MUST fail closed
         ("upper_residual_mm", None),
         ("lower_residual_mm", float("nan")),
