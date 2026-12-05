@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ivn.decision.model import ImplantPlan
+from ivn.decision.model import _BOOL_TYPES, ImplantPlan
 
 from .corrections import PlanTolerance, same_plan
 
@@ -27,33 +27,50 @@ def _rate(num: int, den: int) -> dict:
     return {"n": den, "count": num, "rate": (num / den) if den else None}   # None, không phải 0
 
 
+def _validate_k(k) -> int:
+    if isinstance(k, _BOOL_TYPES) or not isinstance(k, (int, np.integer)):
+        raise TypeError(f"k phải là số nguyên dương, không nhận {k!r}")
+    k_int = int(k)
+    if k_int < 1:
+        raise ValueError("k >= 1")
+    return k_int
+
+
 def agreement_at_k(records, k: int, tol: PlanTolerance) -> dict:
-    """Mẫu số: các ca đã review và có phương án được duyệt (kể cả rejected_all có kế hoạch riêng)."""
-    if k < 1:
-        raise ValueError("k ≥ 1")
+    """Mẫu số: các ca đã review có phương án duyệt HOẶC verdict=='rejected_all' (tính là không khớp)."""
+    k_int = _validate_k(k)
+    recs = list(records)
     hit = den = 0
-    for r in _reviewed(records):
-        ap = r["review"]["approved_plan"]
+    for r in _reviewed(recs):
+        rev = r["review"]
+        ap = rev.get("approved_plan")
         if ap is None:
+            if rev.get("verdict") == "rejected_all":
+                den += 1
             continue
         den += 1
         plans = {c["id"]: ImplantPlan.from_dict(c["plan"]) for c in r["proposal"]["candidates"]}
-        top = r["proposal"]["result"]["presented"][:k]
-        if any(same_plan(plans[i], ImplantPlan.from_dict(ap), tol) for i in top):
+        top = r["proposal"]["result"]["presented"][:k_int]
+        approved = ImplantPlan.from_dict(ap)
+        if any(i in plans and same_plan(plans[i], approved, tol) for i in top):
             hit += 1
-    return {"k": k, **_rate(hit, den)}
+    return {"k": k_int, **_rate(hit, den)}
 
 
 def constraint_violation_rate(records) -> dict:
+    recs = list(records)
     flagged = shown = 0
-    for r in _reviewed(records):
-        shown += len(r["proposal"]["result"]["presented"])
-        flagged += len(r["review"]["flagged_violation_ids"])
+    for r in _reviewed(recs):
+        presented = list(dict.fromkeys(r["proposal"]["result"]["presented"]))
+        presented_set = set(presented)
+        shown += len(presented)
+        unique_flagged = {fid for fid in r["review"]["flagged_violation_ids"] if fid in presented_set}
+        flagged += len(unique_flagged)
     return _rate(flagged, shown)
 
 
 def acceptance(records) -> dict:
-    rs = _reviewed(records)
+    rs = _reviewed(list(records))
     out = {v: _rate(sum(r["review"]["verdict"] == v for r in rs), len(rs))
            for v in ("accepted", "edited", "rejected_all")}
     out["override_of_rejected"] = _rate(sum(bool(r["review"]["override_of_rejected"]) for r in rs), len(rs))
@@ -61,9 +78,10 @@ def acceptance(records) -> dict:
 
 
 def correction_magnitude(records) -> dict:
+    recs = list(records)
     keys = ("platform_shift_mm", "apex_shift_mm", "axis_angle_deg", "diameter_mm", "length_mm")
     vals = {k: [] for k in keys}
-    for r in _reviewed(records):
+    for r in _reviewed(recs):
         d = r["review"]["deltas"]
         if d:
             for k in keys:
@@ -73,7 +91,7 @@ def correction_magnitude(records) -> dict:
 
 
 def planning_time(records) -> dict:
-    pairs = [(r["review"]["planning_minutes"], r["review"]["baseline_minutes"]) for r in _reviewed(records)
+    pairs = [(r["review"]["planning_minutes"], r["review"]["baseline_minutes"]) for r in _reviewed(list(records))
              if r["review"]["planning_minutes"] and r["review"]["baseline_minutes"]]
     if not pairs:
         return {"n": 0, "median_engine_min": None, "median_baseline_min": None, "median_ratio": None}
@@ -84,17 +102,20 @@ def planning_time(records) -> dict:
 
 def inter_expert_reference(pairs, tol: PlanTolerance) -> dict:
     """pairs: [(plan_chuyên_gia_1, plan_chuyên_gia_2)] trên cùng ca. Mốc tham chiếu, không phải trần."""
-    return {**_rate(sum(same_plan(a, b, tol) for a, b in pairs), len(pairs)),
+    pairs_list = list(pairs)
+    return {**_rate(sum(same_plan(a, b, tol) for a, b in pairs_list), len(pairs_list)),
             "role": "reference_not_ceiling"}
 
 
 def evaluation_report(records, tol: PlanTolerance, *, ks=(1, 3), expert_pairs=None) -> dict:
-    rep = {"n_reviewed": len(_reviewed(records)),
-           "agreement": {f"top{k}": agreement_at_k(records, k, tol) for k in ks},
-           "constraint_violation": constraint_violation_rate(records),
-           "acceptance": acceptance(records),
-           "correction": correction_magnitude(records),
-           "planning_time": planning_time(records),
+    recs = list(records)
+    ks_list = list(ks)
+    rep = {"n_reviewed": len(_reviewed(recs)),
+           "agreement": {f"top{_validate_k(k)}": agreement_at_k(recs, k, tol) for k in ks_list},
+           "constraint_violation": constraint_violation_rate(recs),
+           "acceptance": acceptance(recs),
+           "correction": correction_magnitude(recs),
+           "planning_time": planning_time(recs),
            "tolerance": vars(tol)}
     if expert_pairs is not None:
         rep["inter_expert_reference"] = inter_expert_reference(expert_pairs, tol)

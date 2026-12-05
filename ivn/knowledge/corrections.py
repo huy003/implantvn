@@ -8,9 +8,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import numpy as np
-
-from ivn.decision.model import DecisionError, ImplantPlan, _is_ai
+from ivn.decision.model import (
+    _BOOL_TYPES,
+    DecisionError,
+    ImplantPlan,
+    _finite_number,
+    _validate_reviewer,
+)
 
 REASON_CODES = ("bone_volume", "anatomy_clearance", "prosthetic_axis", "soft_tissue", "implant_stock",
                 "patient_preference", "cost", "surgeon_experience", "measurement_error", "other")
@@ -26,16 +30,44 @@ class PlanTolerance:
     approved_by: str
 
     def __post_init__(self):
-        if _is_ai(self.approved_by):
-            raise DecisionError("ngưỡng so khớp phải do người duyệt")
-        if min(self.position_mm, self.angle_deg, self.diameter_mm, self.length_mm) < 0:
-            raise DecisionError("ngưỡng so khớp phải ≥ 0")
+        _validate_reviewer(
+            self.approved_by,
+            err_cls=DecisionError,
+            context="ngưỡng so khớp PlanTolerance approved_by",
+        )
+        for field_name in ("position_mm", "angle_deg", "diameter_mm", "length_mm"):
+            raw = getattr(self, field_name)
+            val = _finite_number(raw, f"PlanTolerance.{field_name}")
+            if val < 0.0:
+                raise DecisionError(f"ngưỡng so khớp {field_name} phải >= 0")
+            object.__setattr__(self, field_name, val)
+
+
+def _unit_vec3(v, name: str) -> tuple[float, float, float]:
+    if isinstance(v, (str, bytes)) or not hasattr(v, "__len__") or len(v) != 3:
+        raise ValueError(f"{name} phải là vector 3D")
+    coords = []
+    for c in v:
+        try:
+            coords.append(_finite_number(c, name))
+        except DecisionError as exc:
+            raise ValueError(str(exc)) from exc
+    n = math.hypot(coords[0], coords[1], coords[2])
+    if not math.isfinite(n) or n < 1e-12:
+        raise ValueError(f"{name} là vector suy biến (độ dài ≈ 0)")
+    return (coords[0] / n, coords[1] / n, coords[2] / n)
 
 
 def angle_deg(a, b) -> float:
-    a, b = np.asarray(a, float), np.asarray(b, float)
-    c = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
-    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+    """Góc (độ) giữa hai vector 3D hữu hạn khác 0, dùng atan2(|a×b|, a·b) để ổn định gần 0°."""
+    ua = _unit_vec3(a, "a")
+    ub = _unit_vec3(b, "b")
+    cx = ua[1] * ub[2] - ua[2] * ub[1]
+    cy = ua[2] * ub[0] - ua[0] * ub[2]
+    cz = ua[0] * ub[1] - ua[1] * ub[0]
+    cross_norm = math.hypot(cx, cy, cz)
+    dot = ua[0] * ub[0] + ua[1] * ub[1] + ua[2] * ub[2]
+    return math.degrees(math.atan2(cross_norm, dot))
 
 
 def plan_deltas(ai: ImplantPlan, approved: ImplantPlan) -> dict:
@@ -43,24 +75,38 @@ def plan_deltas(ai: ImplantPlan, approved: ImplantPlan) -> dict:
     gv = None
     if ai.graft_volume_mm3 is not None and approved.graft_volume_mm3 is not None:
         gv = float(approved.graft_volume_mm3) - float(ai.graft_volume_mm3)
+    gv_changed = (
+        (ai.graft_volume_mm3 is None) != (approved.graft_volume_mm3 is None)
+        or (gv is not None and abs(gv) > 1e-9)
+    )
     return {
-        "platform_shift_mm": float(np.linalg.norm(np.subtract(approved.platform_lps, ai.platform_lps))),
-        "apex_shift_mm": float(np.linalg.norm(np.subtract(approved.apex_lps, ai.apex_lps))),
+        "platform_shift_mm": math.dist(approved.platform_lps, ai.platform_lps),
+        "apex_shift_mm": math.dist(approved.apex_lps, ai.apex_lps),
         "axis_angle_deg": angle_deg(ai.axis_lps, approved.axis_lps),
         "diameter_mm": approved.diameter_mm - ai.diameter_mm,
         "length_mm": approved.length_mm - ai.length_mm,
         "implant_kind_changed": approved.implant_kind != ai.implant_kind,
         "graft_type_changed": approved.graft_type != ai.graft_type,
         "graft_volume_mm3": gv,
+        "graft_volume_changed": gv_changed,
+        "catalog_ref_changed": approved.catalog_ref != ai.catalog_ref,
     }
 
 
 def changed_fields(d: dict) -> list[str]:
     """Các mục có thay đổi khác 0 (chính xác, không dùng ngưỡng). Mỗi mục cần một lý do."""
-    out = []
+    out: list[str] = []
+    gv_val = d.get("graft_volume_mm3")
+    gv_numeric_changed = (
+        gv_val is not None
+        and not isinstance(gv_val, _BOOL_TYPES)
+        and abs(gv_val) > 1e-9
+    )
     for k, v in d.items():
-        if isinstance(v, bool):
-            if v:
+        if k == "graft_volume_changed" and gv_numeric_changed:
+            continue
+        if isinstance(v, _BOOL_TYPES):
+            if bool(v):
                 out.append(k)
         elif v is not None and abs(v) > 1e-9:
             out.append(k)

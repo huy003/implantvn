@@ -1,8 +1,8 @@
 """Decision Engine: ràng buộc cứng -> tập Pareto -> bác sĩ chọn.
 
 Engine KHÔNG chọn thay bác sĩ và không gộp các tiêu chí bằng trọng số.
-Thứ tự trình bày (dùng cho Top-k agreement) là tạm thời và không dùng trọng số:
-front trước, trong cùng front xếp theo số phương án mà nó trội hơn (giảm dần), rồi theo thứ tự đầu vào.
+Thứ tự trình bày (dùng cho Top-k agreement) là tạm thời, không dùng trọng số và tất định:
+front trước, trong cùng front xếp theo số phương án mà nó trội hơn (giảm dần), rồi theo Candidate.id.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from .model import Candidate, DecisionConfig, DecisionError
 from .pareto import non_dominated_sort, objective_vector
 
 ENGINE_VERSION = "de-0.1"
-ORDERING_RULE = "front_then_dominance_count_then_input"
+ORDERING_RULE = "front_then_dominance_count_then_id"
 
 
 @dataclass
@@ -42,6 +42,8 @@ class DecisionResult:
 
 
 def decide(cands: list[Candidate], config: DecisionConfig) -> DecisionResult:
+    if not isinstance(config, DecisionConfig):
+        raise DecisionError("config phải là DecisionConfig hợp lệ")
     ids = [c.id for c in cands]
     if len(set(ids)) != len(ids):
         raise DecisionError("id phương án bị trùng")
@@ -55,9 +57,11 @@ def decide(cands: list[Candidate], config: DecisionConfig) -> DecisionResult:
             rejected[c.id] = [str(e)]
 
     fronts, dominated_by = non_dominated_sort(vectors)
-    order = {i: k for k, i in enumerate(ids)}
-    n_dominates = {i: sum(i in dominated_by[j] for j in vectors) for i in vectors}
-    fronts = [sorted(f, key=lambda i: (-n_dominates[i], order[i])) for f in fronts]
+    n_dominates = {i: 0 for i in vectors}
+    for doms in dominated_by.values():
+        for dom_id in doms:
+            n_dominates[dom_id] += 1
+    fronts = [sorted(f, key=lambda i: (-n_dominates[i], i)) for f in fronts]
     return DecisionResult(
         engine_version=ENGINE_VERSION, config_version=config.version, rejected=rejected,
         fronts=fronts, dominated_by=dominated_by, presented=[i for f in fronts for i in f],

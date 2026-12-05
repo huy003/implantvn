@@ -8,22 +8,186 @@ Nguyên tắc:
 """
 from __future__ import annotations
 
+import json
 import math
+import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
 SENSES = ("min", "max")
 OPS = ("<=", ">=", "<", ">", "==", "!=")
 
+_BOOL_TYPES = (bool, np.bool_)
+_REAL_NUM_TYPES = (int, float, np.integer, np.floating)
+
+_REVIEWERS_PATH = Path(__file__).resolve().parents[2] / "config" / "reviewers.json"
+
+_AI_EXACT_TOKENS = frozenset({
+    "ai",
+    "llm",
+    "bot",
+    "chatbot",
+    "gpt",
+    "chatgpt",
+    "openai",
+    "anthropic",
+    "claude",
+    "gemini",
+    "copilot",
+    "codex",
+    "agent",
+    "subagent",
+    "system",
+    "auto",
+    "autogen",
+    "autogpt",
+    "assistant",
+    "neon",
+    "carbon",
+    "hydrogen",
+    "antigravity",
+    "deepseek",
+    "llama",
+    "mistral",
+    "sonnet",
+    "opus",
+    "haiku",
+    "none",
+    "null",
+    "nan",
+})
+_AI_PREFIXES = (
+    "agent",
+    "subagent",
+    "claude",
+    "gemini",
+    "gpt",
+    "chatgpt",
+    "openai",
+    "anthropic",
+    "llm",
+    "bot",
+    "system",
+    "auto",
+)
+_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_SPLIT_RE = re.compile(r"[\s_\-./:,;()\[\]{}]+")
+_AI_NUM_TOKEN_RE = re.compile(r"\Aai\d+\Z")
+
 
 class DecisionError(Exception):
     pass
 
 
-def _is_ai(who: str) -> bool:
-    w = (who or "").strip().lower()
-    return not w or w == "ai" or w.startswith("agent") or w in {"claude", "gemini", "system"}
+def _finite_number(x: object, label: str = "giá trị") -> float:
+    """Chuyển x sang Python float hữu hạn; từ chối bool, không phải số, NaN và ±Inf."""
+    if isinstance(x, _BOOL_TYPES) or not isinstance(x, _REAL_NUM_TYPES):
+        raise DecisionError(f"{label}: {x!r} phải là số hữu hạn (không nhận bool/kiểu khác)")
+    val = float(x)
+    if not math.isfinite(val):
+        raise DecisionError(f"{label}: {x!r} không hữu hạn (NaN/Inf)")
+    return val
+
+
+def _to_py_number(x: object, label: str = "giá trị") -> int | float:
+    """Kiểm tra số hữu hạn (không bool) và đưa về int/float thuần của Python."""
+    _finite_number(x, label)
+    if isinstance(x, np.integer):
+        return int(x)
+    if isinstance(x, np.floating):
+        return float(x)
+    return x  # type: ignore[return-value]
+
+
+def _is_ai(who: object) -> bool:
+    """Lớp chặn thứ hai chống AI/agent/rỗng làm người duyệt, tránh báo nhầm tên Việt."""
+    if not isinstance(who, str):
+        return True
+    w = who.strip()
+    if not w:
+        return True
+    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", _CAMEL_ACRONYM_RE.sub(r"\1 \2", w))
+    wl = spaced.lower()
+    if wl in {"none", "null", "nan"}:
+        return True
+    tokens = [t for t in _TOKEN_SPLIT_RE.split(wl) if t]
+    if not tokens:
+        return True
+    for tok in tokens:
+        if tok in _AI_EXACT_TOKENS:
+            return True
+        if any(tok.startswith(prefix) for prefix in _AI_PREFIXES):
+            return True
+        if _AI_NUM_TOKEN_RE.match(tok):
+            return True
+    return False
+
+
+def _load_reviewers(path: Path | None = None) -> frozenset[str]:
+    """Đọc danh sách người duyệt từ config/reviewers.json (fail closed nếu thiếu/hỏng)."""
+    target = _REVIEWERS_PATH if path is None else Path(path)
+    try:
+        raw_text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DecisionError(f"không đọc được danh sách người duyệt {target.name}: {exc}") from exc
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise DecisionError(f"danh sách người duyệt {target.name} có JSON không hợp lệ: {exc}") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("reviewers"), list):
+        raise DecisionError(f"danh sách người duyệt {target.name} thiếu mảng 'reviewers' hợp lệ")
+    reviewers: list[str] = []
+    for item in payload["reviewers"]:
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            raise DecisionError(f"mục người duyệt không hợp lệ trong {target.name}: {item!r}")
+        if _is_ai(item):
+            raise DecisionError(f"mục người duyệt trong {target.name} bị chặn bởi danh sách cấm AI: {item!r}")
+        reviewers.append(item)
+    if not reviewers:
+        raise DecisionError(f"danh sách người duyệt {target.name} rỗng")
+    return frozenset(reviewers)
+
+
+def _validate_reviewer(who: object, *, err_cls=DecisionError, context: str = "người duyệt") -> str:
+    """Kiểm tra người duyệt theo cả 2 lớp: danh sách cấm AI và allowlist config/reviewers.json."""
+    if not isinstance(who, str) or not who.strip() or who != who.strip():
+        raise err_cls(f"{context} phải là tên người duyệt hợp lệ (không rỗng, không phải AI/agent)")
+    if _is_ai(who):
+        raise err_cls(f"{context} {who!r} bị từ chối: AI/agent không được duyệt")
+    try:
+        allowed = _load_reviewers()
+    except DecisionError as exc:
+        raise err_cls(str(exc)) from exc
+    if who not in allowed:
+        raise err_cls(f"{context} {who!r} không có trong danh sách người duyệt (config/reviewers.json)")
+    return who
+
+
+def _json_safe_value(v: object) -> object:
+    """Chuẩn hóa metric về kiểu JSON hợp lệ; NaN/±Inf -> None (không tính được)."""
+    if isinstance(v, np.bool_):
+        return bool(v)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        fv = float(v)
+        return None if not math.isfinite(fv) else fv
+    if isinstance(v, dict):
+        return {k: _json_safe_value(val) for k, val in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_json_safe_value(val) for val in v]
+    return v
+
+
+def _vec3_floats(v: object, name: str) -> tuple[float, float, float]:
+    if isinstance(v, (str, bytes)) or not hasattr(v, "__len__") or len(v) != 3:  # type: ignore[arg-type]
+        raise DecisionError(f"{name} phải có 3 thành phần")
+    return tuple(_finite_number(c, name) for c in v)  # type: ignore[return-value, union-attr]
 
 
 @dataclass(frozen=True)
@@ -39,22 +203,43 @@ class ImplantPlan:
     catalog_ref: str | None = None
 
     def __post_init__(self):
-        if not (self.diameter_mm > 0 and self.length_mm > 0):
+        if not isinstance(self.implant_kind, str) or not self.implant_kind.strip():
+            raise DecisionError("implant_kind phải là chuỗi không rỗng")
+        if not isinstance(self.graft_type, str) or not self.graft_type.strip():
+            raise DecisionError("graft_type phải là chuỗi không rỗng")
+        if self.catalog_ref is not None and (not isinstance(self.catalog_ref, str) or not self.catalog_ref.strip()):
+            raise DecisionError("catalog_ref phải là chuỗi không rỗng hoặc None")
+
+        d_mm = _finite_number(self.diameter_mm, "diameter_mm")
+        l_mm = _finite_number(self.length_mm, "length_mm")
+        if not (d_mm > 0.0 and l_mm > 0.0):
             raise DecisionError("đường kính và chiều dài implant phải > 0")
-        if len(self.platform_lps) != 3 or len(self.axis_lps) != 3:
-            raise DecisionError("platform_lps và axis_lps phải có 3 thành phần")
-        a = np.asarray(self.axis_lps, float)
-        n = float(np.linalg.norm(a))
+        object.__setattr__(self, "diameter_mm", d_mm)
+        object.__setattr__(self, "length_mm", l_mm)
+
+        plat = _vec3_floats(self.platform_lps, "platform_lps")
+        ax_raw = _vec3_floats(self.axis_lps, "axis_lps")
+        n = math.hypot(ax_raw[0], ax_raw[1], ax_raw[2])
         if not math.isfinite(n) or n < 1e-9:
             raise DecisionError("trục implant suy biến")
-        object.__setattr__(self, "axis_lps", tuple(float(x) for x in a / n))
-        object.__setattr__(self, "platform_lps", tuple(float(x) for x in self.platform_lps))
-        if self.graft_type == "none" and self.graft_volume_mm3 not in (None, 0, 0.0):
-            raise DecisionError("graft_type='none' nhưng có thể tích ghép")
+        object.__setattr__(self, "axis_lps", (ax_raw[0] / n, ax_raw[1] / n, ax_raw[2] / n))
+        object.__setattr__(self, "platform_lps", plat)
+
+        if self.graft_volume_mm3 is not None:
+            gv = _finite_number(self.graft_volume_mm3, "graft_volume_mm3")
+            if gv < 0.0:
+                raise DecisionError("thể tích ghép phải >= 0")
+            if self.graft_type == "none":
+                raise DecisionError("graft_type='none' nhưng có thể tích ghép")
+            object.__setattr__(self, "graft_volume_mm3", gv)
 
     @property
     def apex_lps(self) -> tuple[float, float, float]:
-        return tuple(float(x) for x in np.add(self.platform_lps, np.multiply(self.axis_lps, self.length_mm)))
+        return (
+            self.platform_lps[0] + self.axis_lps[0] * self.length_mm,
+            self.platform_lps[1] + self.axis_lps[1] * self.length_mm,
+            self.platform_lps[2] + self.axis_lps[2] * self.length_mm,
+        )
 
     def to_dict(self) -> dict:
         return {"implant_kind": self.implant_kind, "diameter_mm": self.diameter_mm,
@@ -64,30 +249,62 @@ class ImplantPlan:
 
     @classmethod
     def from_dict(cls, d: dict) -> "ImplantPlan":
-        return cls(implant_kind=d["implant_kind"], diameter_mm=float(d["diameter_mm"]),
-                   length_mm=float(d["length_mm"]), platform_lps=tuple(d["platform_lps"]),
-                   axis_lps=tuple(d["axis_lps"]), graft_type=d["graft_type"],
-                   graft_volume_mm3=d.get("graft_volume_mm3"), catalog_ref=d.get("catalog_ref"))
+        if not isinstance(d, dict):
+            raise DecisionError("ImplantPlan phải là dict")
+        try:
+            plat = d["platform_lps"]
+            ax = d["axis_lps"]
+            if isinstance(plat, (str, bytes)) or isinstance(ax, (str, bytes)):
+                raise DecisionError("platform_lps và axis_lps phải là danh sách 3 số")
+            return cls(
+                implant_kind=d["implant_kind"],
+                diameter_mm=d["diameter_mm"],
+                length_mm=d["length_mm"],
+                platform_lps=tuple(plat),
+                axis_lps=tuple(ax),
+                graft_type=d["graft_type"],
+                graft_volume_mm3=d.get("graft_volume_mm3"),
+                catalog_ref=d.get("catalog_ref"),
+            )
+        except DecisionError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DecisionError(f"ImplantPlan không hợp lệ: {exc}") from exc
 
 
 @dataclass(frozen=True)
 class Candidate:
     """Phương án ứng viên + các chỉ số đã đo (từ ivn.geom, ivn.cost...).
 
-    Chỉ số None/NaN nghĩa là KHÔNG tính được. Engine coi đó là không đạt (fail closed).
+    Chỉ số None/NaN/±Inf nghĩa là KHÔNG tính được. Engine coi đó là không đạt (fail closed).
     """
     id: str
     plan: ImplantPlan
     metrics: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise DecisionError("Candidate.id phải là chuỗi không rỗng")
+        if not isinstance(self.plan, ImplantPlan):
+            raise DecisionError("Candidate.plan phải là ImplantPlan")
+        if not isinstance(self.metrics, dict):
+            raise DecisionError("Candidate.metrics phải là dict")
+
     def to_dict(self) -> dict:
-        # NaN (không tính được) lưu thành null để JSON hợp lệ; ý nghĩa giữ nguyên
-        m = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in self.metrics.items()}
+        # NaN/±Inf (không tính được) lưu thành null để JSON hợp lệ; ý nghĩa giữ nguyên
+        m = {k: _json_safe_value(v) for k, v in self.metrics.items()}
         return {"id": self.id, "plan": self.plan.to_dict(), "metrics": m}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Candidate":
-        return cls(id=d["id"], plan=ImplantPlan.from_dict(d["plan"]), metrics=dict(d.get("metrics", {})))
+        if not isinstance(d, dict):
+            raise DecisionError("Candidate phải là dict")
+        try:
+            return cls(id=d["id"], plan=ImplantPlan.from_dict(d["plan"]), metrics=dict(d.get("metrics", {})))
+        except DecisionError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DecisionError(f"Candidate không hợp lệ: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -100,13 +317,33 @@ class Constraint:
     source: str            # tài liệu/quyết định nào đặt ngưỡng này (bắt buộc)
 
     def __post_init__(self):
+        if not isinstance(self.id, str) or not self.id.strip():
+            raise DecisionError("ràng buộc thiếu id")
+        if not isinstance(self.metric, str) or not self.metric.strip():
+            raise DecisionError(f"ràng buộc {self.id}: thiếu metric")
         if self.op not in OPS:
             raise DecisionError(f"ràng buộc {self.id}: toán tử {self.op!r} không hỗ trợ")
-        if not (self.source or "").strip():
+        if not isinstance(self.source, str) or not self.source.strip():
             raise DecisionError(f"ràng buộc {self.id}: thiếu nguồn ngưỡng")
-        if self.op in ("<=", ">=", "<", ">") and (isinstance(self.value, bool)
-                                                   or not isinstance(self.value, (int, float))):
-            raise DecisionError(f"ràng buộc {self.id}: {self.op} cần ngưỡng số")
+        if self.op in ("<=", ">=", "<", ">"):
+            try:
+                py_val = _to_py_number(self.value, f"ràng buộc {self.id}")
+            except DecisionError as exc:
+                raise DecisionError(f"ràng buộc {self.id}: {self.op} cần ngưỡng số hữu hạn") from exc
+            object.__setattr__(self, "value", py_val)
+        else:
+            # == / != : chấp nhận bool, số hữu hạn (không bool), hoặc str
+            if isinstance(self.value, _BOOL_TYPES):
+                object.__setattr__(self, "value", bool(self.value))
+            elif isinstance(self.value, _REAL_NUM_TYPES):
+                py_val = _to_py_number(self.value, f"ràng buộc {self.id}")
+                object.__setattr__(self, "value", py_val)
+            elif isinstance(self.value, str):
+                pass
+            else:
+                raise DecisionError(
+                    f"ràng buộc {self.id}: {self.op} chỉ nhận ngưỡng bool, số hữu hạn hoặc str, không nhận {self.value!r}"
+                )
 
 
 @dataclass(frozen=True)
@@ -117,6 +354,8 @@ class Objective:
     label: str = ""
 
     def __post_init__(self):
+        if not isinstance(self.metric, str) or not self.metric.strip():
+            raise DecisionError("mục tiêu thiếu metric")
         if self.sense not in SENSES:
             raise DecisionError(f"mục tiêu {self.metric}: sense phải là min/max")
 
@@ -129,8 +368,13 @@ class DecisionConfig:
     objectives: tuple[Objective, ...]
 
     def __post_init__(self):
-        if _is_ai(self.approved_by):
-            raise DecisionError("config ràng buộc/mục tiêu phải do người có chuyên môn duyệt, không phải AI/agent")
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise DecisionError("config version phải là chuỗi không rỗng")
+        _validate_reviewer(
+            self.approved_by,
+            err_cls=DecisionError,
+            context="config ràng buộc/mục tiêu approved_by",
+        )
         if not self.objectives:
             raise DecisionError("cần ít nhất một mục tiêu")
         ms = [o.metric for o in self.objectives]
@@ -142,12 +386,34 @@ class DecisionConfig:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "DecisionConfig":
+        if not isinstance(raw, dict):
+            raise DecisionError("config phải là dict")
         for k in ("version", "approved_by", "constraints", "objectives"):
             if k not in raw:
                 raise DecisionError(f"config thiếu khóa {k!r}")
-        return cls(version=str(raw["version"]), approved_by=str(raw["approved_by"]),
-                   constraints=tuple(Constraint(**c) for c in raw["constraints"]),
-                   objectives=tuple(Objective(**o) for o in raw["objectives"]))
+        version = raw["version"]
+        if not isinstance(version, str) or not version.strip():
+            raise DecisionError("config version phải là chuỗi không rỗng")
+        approved_by = raw["approved_by"]
+        if not isinstance(approved_by, str):
+            raise DecisionError("config approved_by phải là chuỗi tên người duyệt, không phải None/kiểu khác")
+        raw_constraints = raw["constraints"]
+        raw_objectives = raw["objectives"]
+        if not isinstance(raw_constraints, (list, tuple)) or not isinstance(raw_objectives, (list, tuple)):
+            raise DecisionError("config constraints và objectives phải là danh sách")
+        try:
+            constraints = tuple(Constraint(**c) for c in raw_constraints)
+            objectives = tuple(Objective(**o) for o in raw_objectives)
+        except DecisionError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise DecisionError(f"config constraints/objectives không hợp lệ: {exc}") from exc
+        return cls(
+            version=version,
+            approved_by=approved_by,
+            constraints=constraints,
+            objectives=objectives,
+        )
 
     def to_dict(self) -> dict:
         return {"version": self.version, "approved_by": self.approved_by,
