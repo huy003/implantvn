@@ -135,6 +135,12 @@ _ICP_STAGES_MM: tuple[tuple[float, int], ...] = (
     (2.0, 50),
     (1.0, 120),
 )
+_ICP_MULTISTART_PROBE_STAGES_MM: tuple[tuple[float, int], ...] = (
+    (4.0, 15),
+    (2.0, 15),
+    (1.0, 15),
+)
+_ICP_MULTISTART_PROBE_PTS = 400
 _ICP_FINAL_MAX_DIST_MM = 1.0
 _ICP_SETTLED_SHIFT_MM = 1e-3
 _ICP_SETTLED_ITERS = 3
@@ -146,9 +152,29 @@ _ENAMEL_PROBE_RADIUS_MM = 1.5
 _BG_PROBE_RADIUS_MM = 3.0
 _METAL_HALO_MM = 0.9
 _VOLUME_SMOOTH_SIGMA_MM = 0.15
-_LOO_OUTLIER_FLOOR_MM = 3.0
-_LOO_OUTLIER_IMPROVEMENT = 0.75
+_LOO_OUTLIER_FLOOR_MM = 4.0
+_LOO_OUTLIER_IMPROVEMENT = 0.50
+_LOO_OUTLIER_SIGMA_RATIO = 7.0
 _LOO_MIN_KEPT = 4
+_PRE_ICP_GROSS_SCALE_DEV = 0.35
+_MULTISTART_TRIGGER_FITNESS = 0.85
+_MULTISTART_TRIGGER_RMS_MM = 0.25
+_MULTISTART_ANGLES_DEG: tuple[tuple[int, float], ...] = (
+    (2, 10.0),
+    (2, -10.0),
+    (0, 8.0),
+    (0, -8.0),
+    (1, 8.0),
+    (1, -8.0),
+)
+_SURFACE_SCALE_MAX_DIST_MM = 3.0
+_SURFACE_SCALE_ITERS = 5
+_SURFACE_SCALE_MIN_INLIERS = 30
+_SURFACE_SCALE_MAX_COND = 50.0
+_SURFACE_SCALE_MAX_STEP = 0.25
+_SURFACE_SCALE_CONV_TOL = 1e-5
+_SURFACE_SCALE_LM_CONSISTENCY_DEV = 0.20
+_SURFACE_SCALE_TRUST_MAX_RMS_MM = 0.35
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +468,7 @@ def _fit_initial_kabsch_with_loo(
             best_pos >= 0
             and best_loo_err > _LOO_OUTLIER_FLOOR_MM
             and best_rms <= _LOO_OUTLIER_IMPROVEMENT * rms
+            and best_loo_err >= _LOO_OUTLIER_SIGMA_RATIO * max(best_rms, 0.1)
         ):
             keep.pop(best_pos)
             t_mat = best_mat
@@ -449,6 +476,31 @@ def _fit_initial_kabsch_with_loo(
             break
 
     return _orthonormalize_se3(t_mat, name="T_init")
+
+
+def _best_loo_kabsch_candidate(
+    src: np.ndarray,
+    dst: np.ndarray,
+    *,
+    min_keep: int,
+    min_spread_ratio: float,
+) -> np.ndarray | None:
+    """Trả về ứng viên Kabsch bỏ 1 mốc có RMS nhỏ nhất (chỉ dùng cho multi-start dự phòng)."""
+    floor_keep = max(_LOO_MIN_KEPT, min_keep)
+    if len(src) <= floor_keep:
+        return None
+    best_rms = float("inf")
+    best_mat: np.ndarray | None = None
+    for pos in range(len(src)):
+        cand = [i for i in range(len(src)) if i != pos]
+        if min(_landmark_spread_ratio(src[cand]), _landmark_spread_ratio(dst[cand])) < min_spread_ratio:
+            continue
+        cand_mat = _kabsch_se3(src[cand], dst[cand])
+        cand_rms = _rms_distance(apply_transform(cand_mat, src[cand]), dst[cand])
+        if cand_rms < best_rms:
+            best_rms = cand_rms
+            best_mat = cand_mat
+    return best_mat
 
 
 # ---------------------------------------------------------------------------
@@ -843,13 +895,15 @@ def _icp_single_sign(
     dst_normals: np.ndarray,
     tree: cKDTree,
     normal_sign: float,
+    *,
+    stages: tuple[tuple[float, int], ...] = _ICP_STAGES_MM,
 ) -> tuple[np.ndarray, bool, float, float | None, int]:
     """Chạy ICP đa mức bán kính cho một chiều pháp tuyến (``+1.0`` hoặc ``-1.0``)."""
     t_icp = np.eye(4, dtype=np.float64)
     converged = False
 
-    n_stages = len(_ICP_STAGES_MM)
-    for stage_idx, (max_dist, max_iters) in enumerate(_ICP_STAGES_MM):
+    n_stages = len(stages)
+    for stage_idx, (max_dist, max_iters) in enumerate(stages):
         is_final_stage = stage_idx == (n_stages - 1)
         use_tukey = stage_idx >= 1
         settled = 0
@@ -907,15 +961,77 @@ def _icp_single_sign(
     return t_icp, converged, fitness, rms, n_inliers
 
 
+def _icp_candidate_rank_key(
+    fitness: float,
+    rms: float | None,
+    converged: bool,
+    n_inliers: int,
+) -> tuple[int, float, int]:
+    """Khóa xếp hạng ứng viên ICP theo năng lượng M-estimator cắt ngưỡng (không chạm eval)."""
+    if n_inliers < 6 or rms is None or not math.isfinite(rms):
+        return (0, -float("inf"), 0)
+    tau2 = _ICP_FINAL_MAX_DIST_MM ** 2
+    energy = (1.0 - fitness) * tau2 + fitness * (rms ** 2)
+    return (1, -round(energy, 6), 1 if converged else 0)
+
+
+def _generate_multistart_deltas(
+    ios_pts_init: np.ndarray,
+    t_init: np.ndarray,
+    fit_ios: np.ndarray,
+    fit_cbct: np.ndarray,
+    *,
+    min_keep: int,
+    min_spread_ratio: float,
+) -> list[np.ndarray]:
+    """Sinh danh sách biến đổi khởi tạo dự phòng (tập con LOO + xoay nhẹ quanh trục chính cung)."""
+    deltas: list[np.ndarray] = []
+
+    t_loo = _best_loo_kabsch_candidate(
+        fit_ios,
+        fit_cbct,
+        min_keep=min_keep,
+        min_spread_ratio=min_spread_ratio,
+    )
+    if t_loo is not None:
+        inv_init = np.eye(4, dtype=np.float64)
+        inv_init[:3, :3] = t_init[:3, :3].T
+        inv_init[:3, 3] = -t_init[:3, :3].T @ t_init[:3, 3]
+        delta_loo = _orthonormalize_se3(t_loo @ inv_init, name="icp_ms_loo")
+        if float(np.max(np.abs(delta_loo - np.eye(4, dtype=np.float64)))) > 1e-3:
+            deltas.append(delta_loo)
+
+    centroid = np.mean(ios_pts_init, axis=0)
+    centered = ios_pts_init - centroid[None, :]
+    _, sv, vt = np.linalg.svd(centered, full_matrices=False)
+    if len(sv) == 3 and sv[0] > 1e-9:
+        for axis_idx, angle_deg in _MULTISTART_ANGLES_DEG:
+            axis = vt[axis_idx]
+            r_pert = Rotation.from_rotvec(math.radians(angle_deg) * axis).as_matrix()
+            t_pert = centroid - r_pert @ centroid
+            delta = np.eye(4, dtype=np.float64)
+            delta[:3, :3] = r_pert
+            delta[:3, 3] = t_pert
+            deltas.append(_orthonormalize_se3(delta, name="icp_ms_rot"))
+
+    return deltas
+
+
 def _run_dual_winding_icp(
     ios_pts_init: np.ndarray,
     ios_normals_init: np.ndarray,
     dst_pts: np.ndarray,
     dst_normals: np.ndarray,
-) -> tuple[np.ndarray, bool, float, float | None, float]:
-    """Thử cả hai chiều cuốn pháp tuyến ``sign ∈ {+1, -1}`` và chọn nhánh tốt nhất."""
+    *,
+    t_init: np.ndarray | None = None,
+    fit_ios: np.ndarray | None = None,
+    fit_cbct: np.ndarray | None = None,
+    min_keep: int = _LOO_MIN_KEPT,
+    min_spread_ratio: float = 0.0,
+) -> tuple[np.ndarray, bool, float, float | None, float, cKDTree | None]:
+    """Chạy ICP hai chiều pháp tuyến kèm multi-start dự phòng khi lần đầu chưa hội tụ chặt."""
     if len(ios_pts_init) < 6 or len(dst_pts) < 6:
-        return np.eye(4, dtype=np.float64), False, 0.0, None, 1.0
+        return np.eye(4, dtype=np.float64), False, 0.0, None, 1.0, None
 
     # Giảm mẫu đều đặn xác định nếu lưới IOS quá dày để giữ tốc độ trên CPU
     if len(ios_pts_init) > _ICP_MAX_WORKING_PTS:
@@ -928,7 +1044,7 @@ def _run_dual_winding_icp(
 
     tree = cKDTree(dst_pts)
     best_result: tuple[np.ndarray, bool, float, float | None, float] | None = None
-    best_key: tuple[int, float, float] | None = None
+    best_key: tuple[int, float, int] | None = None
 
     for sign in (1.0, -1.0):
         t_icp, conv, fitness, rms, n_inliers = _icp_single_sign(
@@ -939,11 +1055,87 @@ def _run_dual_winding_icp(
             tree,
             sign,
         )
-        valid_flag = 1 if (n_inliers >= 6 and rms is not None) else 0
-        key = (valid_flag, round(fitness, 3), -(rms if rms is not None else float("inf")))
+        key = _icp_candidate_rank_key(fitness, rms, conv, n_inliers)
         if best_key is None or key > best_key:
             best_key = key
             best_result = (t_icp, conv, fitness, rms, sign)
+        if (
+            conv
+            and rms is not None
+            and fitness >= _MULTISTART_TRIGGER_FITNESS
+            and rms <= _MULTISTART_TRIGGER_RMS_MM
+        ):
+            break
+
+    assert best_result is not None
+    _, conv_primary, fit_primary, rms_primary, sign_primary = best_result
+
+    # Chỉ sinh và chạy multi-start khi khởi tạo chính chưa đạt hội tụ chặt nội tại
+    primary_tight = (
+        conv_primary
+        and rms_primary is not None
+        and fit_primary >= _MULTISTART_TRIGGER_FITNESS
+        and rms_primary <= _MULTISTART_TRIGGER_RMS_MM
+    )
+    if not primary_tight and t_init is not None and fit_ios is not None and fit_cbct is not None:
+        multistart_deltas = _generate_multistart_deltas(
+            ios_pts_init,
+            t_init,
+            fit_ios,
+            fit_cbct,
+            min_keep=min_keep,
+            min_spread_ratio=min_spread_ratio,
+        )
+        if len(work_pts) > _ICP_MULTISTART_PROBE_PTS:
+            p_step = max(1, len(work_pts) // _ICP_MULTISTART_PROBE_PTS)
+            probe_pts = work_pts[::p_step]
+            probe_normals = work_normals[::p_step]
+        else:
+            probe_pts = work_pts
+            probe_normals = work_normals
+
+        signs_to_try: tuple[float, ...] = (sign_primary,) if fit_primary >= 0.15 else (1.0, -1.0)
+        best_probe_key: tuple[int, float, int] | None = best_key
+        best_probe: tuple[np.ndarray, float] | None = None
+
+        for delta in multistart_deltas:
+            r_d = delta[:3, :3]
+            t_d = delta[:3, 3]
+            cand_pts = probe_pts @ r_d.T + t_d[None, :]
+            cand_normals = probe_normals @ r_d.T
+            for sign in signs_to_try:
+                t_icp_c, conv_c, fit_c, rms_c, n_in_c = _icp_single_sign(
+                    cand_pts,
+                    cand_normals,
+                    dst_pts,
+                    dst_normals,
+                    tree,
+                    sign,
+                    stages=_ICP_MULTISTART_PROBE_STAGES_MM,
+                )
+                key_c = _icp_candidate_rank_key(fit_c, rms_c, conv_c, n_in_c)
+                if best_probe_key is None or key_c > best_probe_key:
+                    t_composed = _orthonormalize_se3(t_icp_c @ delta, name="icp_ms_probe")
+                    best_probe_key = key_c
+                    best_probe = (t_composed, sign)
+
+        if best_probe is not None:
+            t_seed, sign_seed = best_probe
+            r_s = t_seed[:3, :3]
+            t_s = t_seed[:3, 3]
+            t_pol, conv_p, fit_p, rms_p, n_in_p = _icp_single_sign(
+                work_pts @ r_s.T + t_s[None, :],
+                work_normals @ r_s.T,
+                dst_pts,
+                dst_normals,
+                tree,
+                sign_seed,
+            )
+            key_p = _icp_candidate_rank_key(fit_p, rms_p, conv_p, n_in_p)
+            if best_key is None or key_p > best_key:
+                t_polished = _orthonormalize_se3(t_pol @ t_seed, name="icp_ms_best")
+                best_key = key_p
+                best_result = (t_polished, conv_p, fit_p, rms_p, sign_seed)
 
     assert best_result is not None
     t_best, conv_best, _, _, sign_best = best_result
@@ -959,7 +1151,129 @@ def _run_dual_winding_icp(
     full_rms = float(np.sqrt(np.mean(dists[inliers] ** 2))) if n_in >= 3 else None
     if n_in < 6:
         conv_best = False
-    return t_best, conv_best, full_fitness, full_rms, sign_best
+    return t_best, conv_best, full_fitness, full_rms, sign_best, tree
+
+
+def _estimate_surface_scale(
+    pts_final: np.ndarray,
+    normals_final: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+    tree: cKDTree,
+    normal_sign: float,
+    *,
+    min_spread_ratio: float,
+) -> float | None:
+    """Ước lượng tỷ lệ đẳng hướng ``s = d_cbct / d_ios`` trực tiếp trên bề mặt dày đặc sau ICP.
+
+    Giải hệ point-to-plane 8 bậc tự do ``(omega, dt, delta_s, normal_offset)`` có trọng số
+    IRLS lặp lại:
+    - Thành phần chiếu pháp tuyến triệt tiêu sai lệch bắt điểm tiếp tuyến (tangential snapping).
+    - Tham số nhiễu ``normal_offset`` tách dịch chuyển biên đẳng hướng (vd ngưỡng isosurface
+      CBCT dày/mỏng đều) khỏi co giãn tỷ lệ toàn cung răng.
+    - Trả về ``None`` (fail-closed về ước lượng landmark) nếu thiếu điểm khớp, phân bố hẹp
+      hoặc ma trận thiết kế suy biến / điều kiện xấu (vd bề mặt đơn cầu/phẳng).
+    """
+    if len(pts_final) < _SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < _SURFACE_SCALE_MIN_INLIERS:
+        return None
+
+    if len(pts_final) > _ICP_MAX_WORKING_PTS:
+        step = max(1, len(pts_final) // _ICP_MAX_WORKING_PTS)
+        p_cur = pts_final[::step].copy()
+        n_cur = normals_final[::step].copy()
+    else:
+        p_cur = pts_final.copy()
+        n_cur = normals_final.copy()
+
+    s_acc = 1.0
+    for it in range(_SURFACE_SCALE_ITERS):
+        dists, idx = tree.query(p_cur, k=1)
+        q_match = dst_pts[idx]
+        n_match = normal_sign * dst_normals[idx]
+        cos_ang = np.einsum("ij,ij->i", n_cur, n_match)
+        valid = (dists < _SURFACE_SCALE_MAX_DIST_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+        n_valid = int(np.sum(valid))
+        if n_valid < _SURFACE_SCALE_MIN_INLIERS:
+            return None
+
+        p_in = p_cur[valid]
+        q_in = q_match[valid]
+        n_in = n_match[valid]
+        if it == 0 and _landmark_spread_ratio(p_in) < min_spread_ratio:
+            return None
+
+        rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
+        rhs_centered = rhs - float(np.median(rhs))
+        weights = _compute_irls_weights(rhs_centered, use_tukey=(it >= 1))
+        w_sum = float(np.sum(weights))
+        if w_sum <= 1e-12 or int(np.sum(weights > 1e-6)) < _SURFACE_SCALE_MIN_INLIERS:
+            return None
+
+        centroid = np.sum(p_in * weights[:, None], axis=0) / w_sum
+        dp = p_in - centroid[None, :]
+        a_mat = np.hstack(
+            (
+                np.cross(dp, n_in),
+                n_in,
+                np.einsum("ij,ij->i", dp, n_in)[:, None],
+                np.ones((n_valid, 1), dtype=np.float64),
+            )
+        )
+        sqrt_w = np.sqrt(np.maximum(weights, 0.0))
+        aw = a_mat * sqrt_w[:, None]
+        bw = rhs * sqrt_w
+
+        col_norms = np.linalg.norm(aw, axis=0)
+        if np.any(col_norms <= 1e-12):
+            return None
+        sv = np.linalg.svd(aw / col_norms[None, :], compute_uv=False)
+        if len(sv) < 8 or sv[-1] <= 1e-12 or float(sv[0] / sv[-1]) > _SURFACE_SCALE_MAX_COND:
+            return None
+
+        sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
+        if rank < 8 or not np.all(np.isfinite(sol)):
+            return None
+
+        omega = sol[:3]
+        dt = sol[3:6]
+        if float(np.linalg.norm(omega)) > _ICP_MAX_ROT_STEP_RAD:
+            return None
+        if float(np.linalg.norm(dt)) > 2.0 * _SURFACE_SCALE_MAX_DIST_MM:
+            return None
+
+        ds = float(np.clip(sol[6], -_SURFACE_SCALE_MAX_STEP, _SURFACE_SCALE_MAX_STEP))
+        s_step = 1.0 + ds
+        if s_step <= 0.1:
+            return None
+
+        r_delta = Rotation.from_rotvec(omega).as_matrix()
+        p_cur = (s_step * ((p_cur - centroid[None, :]) @ r_delta.T)) + centroid[None, :] + dt[None, :]
+        n_cur = n_cur @ r_delta.T
+        s_acc *= s_step
+        if abs(ds) < _SURFACE_SCALE_CONV_TOL:
+            break
+
+    if not math.isfinite(s_acc) or s_acc <= 0.0:
+        return None
+
+    # Kiểm chứng phần dư mặt phẳng sau 8-DoF: loại bỏ ước lượng nhiễu nếu bề mặt vẫn khớp kém
+    dists_end, idx_end = tree.query(p_cur, k=1)
+    n_end_match = normal_sign * dst_normals[idx_end]
+    cos_end = np.einsum("ij,ij->i", n_cur, n_end_match)
+    valid_end = (dists_end < _SURFACE_SCALE_MAX_DIST_MM) & (cos_end >= _MIN_NORMAL_AGREEMENT)
+    if int(np.sum(valid_end)) < _SURFACE_SCALE_MIN_INLIERS:
+        return None
+    plane_res = np.einsum("ij,ij->i", dst_pts[idx_end[valid_end]] - p_cur[valid_end], n_end_match[valid_end])
+    plane_res_c = plane_res - float(np.median(plane_res))
+    w_end = _compute_irls_weights(plane_res_c, use_tukey=True)
+    w_end_sum = float(np.sum(w_end))
+    if w_end_sum <= 1e-12:
+        return None
+    post_plane_rms = float(math.sqrt(float(np.sum(w_end * (plane_res_c ** 2)) / w_end_sum)))
+    if not math.isfinite(post_plane_rms) or post_plane_rms > _SURFACE_SCALE_TRUST_MAX_RMS_MM:
+        return None
+
+    return float(s_acc)
 
 
 # ---------------------------------------------------------------------------
@@ -1151,9 +1465,9 @@ def register_ios_to_cbct(
     if int(np.sum(valid_ios_mask)) < 3:
         raise RegistrationError("Lưới IOS suy biến: không có đủ đỉnh có pháp tuyến hợp lệ")
 
-    # Bước 1: Chẩn đoán chirality, scale, độ trải và tiền căn chỉnh cứng Kabsch
+    # Bước 1: Chẩn đoán chirality, scale landmark, độ trải và tiền căn chỉnh cứng Kabsch
     n_pairs = int(len(fit_ios))
-    det_rotation, estimated_scale, spread_ratio = _analyze_landmarks(fit_ios, fit_cbct)
+    det_rotation, lm_scale, spread_ratio = _analyze_landmarks(fit_ios, fit_cbct)
 
     if n_pairs >= 3:
         t_init = _kabsch_se3(fit_ios, fit_cbct)
@@ -1161,11 +1475,14 @@ def register_ios_to_cbct(
         t_init = np.eye(4, dtype=np.float64)
         assert_rigid(t_init, name="T_init_fallback")
 
-    # Bước 2: Chặn sớm nếu vi phạm điều kiện tiền ICP (phản chiếu, sai đơn vị/scale, thẳng hàng, thiếu răng/mốc)
+    # Bước 2: Chặn sớm CHỈ với các lỗi tiền ICP bất khả hồi (phản chiếu, sai đơn vị nghiêm trọng,
+    # thẳng hàng, thiếu mốc/răng). Các sai số lấy mẫu scale nhỏ do nhiễu landmark (~2–6%) và lệch
+    # tỷ lệ vừa (vd 1.15x/0.87x) sẽ đi qua ICP rồi được thẩm định lại trên bề mặt dày đặc.
+    gross_scale_limit = max(_PRE_ICP_GROSS_SCALE_DEV, float(config.max_scale_deviation))
     pre_scale_bad = (
-        estimated_scale is None
-        or estimated_scale <= 0.0
-        or (max(estimated_scale, 1.0 / estimated_scale) - 1.0) > float(config.max_scale_deviation)
+        lm_scale is None
+        or lm_scale <= 0.0
+        or (max(lm_scale, 1.0 / lm_scale) - 1.0) > gross_scale_limit
     )
     pre_det_bad = (not math.isfinite(det_rotation)) or det_rotation <= 0.0 or abs(det_rotation - 1.0) > _DET_TOL
     pre_pairs_bad = n_pairs < int(config.min_landmark_pairs)
@@ -1180,7 +1497,7 @@ def register_ios_to_cbct(
         gate = evaluate_registration_gates(
             config=config,
             det_rotation=det_rotation,
-            estimated_scale=estimated_scale,
+            estimated_scale=lm_scale,
             landmark_pairs=n_pairs,
             landmark_spread_ratio=spread_ratio,
             icp_fitness=None,
@@ -1197,7 +1514,7 @@ def register_ios_to_cbct(
             surface_rms_mm=None,
             icp_fitness=None,
             landmark_drift_mm=None,
-            estimated_scale=estimated_scale,
+            estimated_scale=lm_scale,
             det_rotation=det_rotation,
             gate=gate,
             frame="CBCT_LPS",
@@ -1248,15 +1565,62 @@ def register_ios_to_cbct(
             dst_pts = all_dst_pts
             dst_normals = all_dst_normals
 
-    # Bước 4: ICP point-to-plane hai chiều pháp tuyến kháng ngoại lai
-    t_icp, icp_converged, icp_fitness, surface_rms_mm, _ = _run_dual_winding_icp(
+    # Bước 4: ICP point-to-plane hai chiều pháp tuyến kháng ngoại lai (+ multi-start khi cần)
+    t_icp, icp_converged, icp_fitness, surface_rms_mm, normal_sign, icp_tree = _run_dual_winding_icp(
         ios_pts_init,
         ios_normals_init,
         dst_pts,
         dst_normals,
+        t_init=t_init,
+        fit_ios=fit_ios,
+        fit_cbct=fit_cbct,
+        min_keep=int(config.min_landmark_pairs),
+        min_spread_ratio=float(config.min_landmark_spread_ratio),
     )
 
     t_total = _orthonormalize_se3(t_icp @ t_init, name="transform_ios_to_cbct")
+
+    # Bước 4b: Ước lượng tỷ lệ đẳng hướng trên bề mặt dày đặc sau ICP:
+    # - Khi ICP hội tụ sạch (converged, RMS & fitness đạt ngưỡng): ưu tiên surface_scale
+    #   (với kiểm tra nhất quán so với lm_scale) để khử nhiễu lấy mẫu từ vài điểm mốc.
+    # - Khi ICP chưa hội tụ sạch nhưng vẫn có đủ độ phủ bề mặt: CHỈ chọn giá trị bảo thủ
+    #   (lệch 1.0 nhiều hơn) để phát hiện thêm méo tỷ lệ nhỏ bị che bởi nhiễu landmark,
+    #   tuyệt đối không bao giờ làm giảm sai lệch tỷ lệ khi ICP không sạch.
+    estimated_scale = lm_scale
+    icp_fit_clean = (
+        icp_converged
+        and icp_tree is not None
+        and surface_rms_mm is not None
+        and surface_rms_mm <= min(float(config.max_surface_rms_mm), _SURFACE_SCALE_TRUST_MAX_RMS_MM)
+        and icp_fitness >= float(config.min_icp_fitness)
+    )
+    if icp_tree is not None and icp_fitness >= float(config.min_icp_fitness):
+        ios_pts_final = apply_transform(t_total, ios_pts_valid)
+        ios_normals_final = ios_normals_valid @ t_total[:3, :3].T
+        surface_scale = _estimate_surface_scale(
+            ios_pts_final,
+            ios_normals_final,
+            dst_pts,
+            dst_normals,
+            icp_tree,
+            normal_sign,
+            min_spread_ratio=float(config.min_landmark_spread_ratio),
+        )
+        if surface_scale is not None:
+            if lm_scale is None or lm_scale <= 0.0:
+                estimated_scale = surface_scale
+            elif icp_fit_clean:
+                rel_disagree = max(lm_scale / surface_scale, surface_scale / lm_scale) - 1.0
+                if rel_disagree <= _SURFACE_SCALE_LM_CONSISTENCY_DEV:
+                    estimated_scale = surface_scale
+                else:
+                    dev_lm = max(lm_scale, 1.0 / lm_scale) - 1.0
+                    dev_sf = max(surface_scale, 1.0 / surface_scale) - 1.0
+                    estimated_scale = surface_scale if dev_sf >= dev_lm else lm_scale
+            else:
+                dev_lm = max(lm_scale, 1.0 / lm_scale) - 1.0
+                dev_sf = max(surface_scale, 1.0 / surface_scale) - 1.0
+                estimated_scale = surface_scale if dev_sf >= dev_lm else lm_scale
 
     # Bước 5: Đo drift landmark và TRE trên eval_landmarks_* (chỉ sau khi T_total đã khóa cứng)
     lm_init_lps = apply_transform(t_init, fit_ios)

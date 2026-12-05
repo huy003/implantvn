@@ -62,11 +62,6 @@ CONFIGS_BY_NOISE_MM: dict[float, tuple[tuple[str, RegistrationConfig], ...]] = {
     1.5: (("synth", SYNTH_REG_CONFIG), ("coarse", COARSE_INIT_REG_CONFIG)),
 }
 
-_XFAIL_A3_03B = pytest.mark.xfail(
-    strict=True,
-    reason="WP A3-03b step 2 not implemented yet",
-)
-
 
 def _format_failure_summary(records: list[tuple[int, RegistrationResult]]) -> str:
     """Tóm tắt nguyên nhân lỗi gate để thông báo assertion ngắn gọn, dễ chẩn đoán."""
@@ -238,7 +233,6 @@ def test_contract_0_5mm_noise_passes_strict_synth_config(
 # ===========================================================================
 
 
-@_XFAIL_A3_03B
 @pytest.mark.parametrize("missing_teeth", ARCH_MISSING_VARIANTS)
 def test_contract_1mm_noise_surface_robustness(
     sweep_runner: Callable[[str, tuple[int, ...], float, str], list[tuple[int, RegistrationResult]]],
@@ -268,7 +262,6 @@ def test_contract_1mm_noise_surface_robustness(
     )
 
 
-@_XFAIL_A3_03B
 def test_contract_1mm_noise_dicom_robustness(
     sweep_runner: Callable[[str, tuple[int, ...], float, str], list[tuple[int, RegistrationResult]]],
 ) -> None:
@@ -301,7 +294,6 @@ def test_contract_1mm_noise_dicom_robustness(
 # ===========================================================================
 
 
-@_XFAIL_A3_03B
 @pytest.mark.parametrize("modality", ["surface", "dicom"])
 @pytest.mark.parametrize("missing_teeth", ARCH_MISSING_VARIANTS)
 def test_contract_1_5mm_noise_tre_convergence_and_safety(
