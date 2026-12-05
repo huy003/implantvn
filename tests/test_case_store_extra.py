@@ -9,6 +9,7 @@ import pytest
 from ivn.case_store import (
     CaseError,
     assert_purpose,
+    compute_original_name_hash,
     create_case,
     register_source,
     scan_dicom_identifiers,
@@ -157,8 +158,9 @@ def test_register_file_renames_to_canonical_and_hashes_original_name(tmp_path):
     rec = register_source(d, "ios_upper", src)
     assert rec["stored_path"] == "raw/ios_upper/ios_upper.stl"
     assert (d / "raw" / "ios_upper" / "ios_upper.stl").is_file()
-    expected_name_hash = hashlib.sha256("Nguyen_Van_A_upper.STL".encode("utf-8")).hexdigest()
+    expected_name_hash = compute_original_name_hash(d, "Nguyen_Van_A_upper.STL")
     assert rec["original_name_sha256"] == expected_name_hash
+    assert rec["original_name_sha256"] != hashlib.sha256("Nguyen_Van_A_upper.STL".encode("utf-8")).hexdigest()
     assert len(rec["original_name_sha256"]) == 64
 
     manifest_text = (d / "raw" / "manifest.json").read_text(encoding="utf-8")
@@ -191,7 +193,7 @@ def test_register_multiple_files_same_kind_increments_suffix_without_overwrite(t
     assert (d / rec1["stored_path"]).read_bytes() == b"solid 1\nendsolid 1\n"
     assert (d / rec2["stored_path"]).read_bytes() == b"solid 2\nendsolid 2\n"
     assert (d / rec3["stored_path"]).read_bytes() == b"solid 3\nendsolid 3\n"
-    assert rec2["original_name_sha256"] == hashlib.sha256("Tran_Thi_B_upper.stl".encode("utf-8")).hexdigest()
+    assert rec2["original_name_sha256"] == compute_original_name_hash(d, "Tran_Thi_B_upper.stl")
 
     manifest_text = (d / "raw" / "manifest.json").read_text(encoding="utf-8")
     audit_text = (d / "audit.log").read_text(encoding="utf-8")
@@ -235,7 +237,7 @@ def test_register_dicom_dir_canonicalizes_and_warns_on_suspicious_names(tmp_path
     rec = register_source(d, "cbct_dicom", src_dcm)
     assert rec["is_dir"] is True
     assert rec["filename_warnings"] >= 3
-    assert rec["original_name_sha256"] == hashlib.sha256("Benh_Nhan_001_cbct".encode("utf-8")).hexdigest()
+    assert rec["original_name_sha256"] == compute_original_name_hash(d, "Benh_Nhan_001_cbct")
 
     stored_files = sorted(p.name for p in (d / rec["stored_path"]).iterdir())
     assert stored_files[0] == "slice_0001.dcm"
