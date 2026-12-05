@@ -408,3 +408,196 @@ def test_crown_module_python39_ast_and_numpy126_compatibility() -> None:
     # Forbid NumPy 2.0-only API names.
     for forbidden in ("vecdot", "trapezoid", "np.strings"):
         assert forbidden not in source
+
+
+def _prism_from_2d(
+    poly_xy: list[tuple[float, float]],
+    z0: float,
+    z1: float,
+    tris_2d: list[tuple[int, int, int]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build a closed watertight outward-oriented vertical prism from a 2D CCW polygon."""
+    n = len(poly_xy)
+    verts = [[x, y, z0] for x, y in poly_xy] + [[x, y, z1] for x, y in poly_xy]
+    top = [[a + n, b + n, c + n] for a, b, c in tris_2d]
+    bot = [[a, c, b] for a, b, c in tris_2d]
+    sides = []
+    for i in range(n):
+        j = (i + 1) % n
+        sides.append([i, j, j + n])
+        sides.append([i, j + n, i + n])
+    return np.asarray(verts, dtype=np.float64), np.asarray(top + bot + sides, dtype=np.int64)
+
+
+def test_se3_invariance_off_center_post_piercing_slab_10_rotations() -> None:
+    """Regression (A5-03bR #1): Off-center post piercing slab stays invariant at -0.500 mm across 10 random SE(3) transforms."""
+    plate_v, plate_f = _box_mesh((-10.0, 10.0), (-10.0, 10.0), (-0.4, 0.4))
+    post_v, post_f = _box_mesh((2.0, 3.0), (-4.0, -3.0), (-8.0, 8.0))
+    rng = np.random.default_rng(2026)
+
+    depths: list[float] = []
+    for _ in range(10):
+        se3 = np.eye(4, dtype=np.float64)
+        se3[:3, :3] = Rotation.random(random_state=rng).as_matrix()
+        se3[:3, 3] = rng.uniform(-40.0, 40.0, size=3)
+        assert_rigid(se3, name="se3_off_center_post")
+        res = signed_distance_mesh_to_mesh(
+            apply(se3, plate_v), plate_f, apply(se3, post_v), post_f, contact_tolerance_mm=0.10
+        )
+        assert res.penetrating is True
+        assert res.min_signed_distance_mm == pytest.approx(-0.50, abs=2e-4)
+        assert res.max_penetration_mm == pytest.approx(0.50, abs=2e-4)
+        depths.append(res.min_signed_distance_mm)
+
+    assert max(depths) - min(depths) < 2e-4
+
+
+def test_interior_inradius_penetration_right_tri_prism_and_concave_l_prism() -> None:
+    """Regression (A5-03bR #1): Strict face-interior maxima (right-triangular prism & concave L-prism)."""
+    plate_v, plate_f = _box_mesh((-10.0, 10.0), (-10.0, 10.0), (-0.2, 0.2))
+
+    # 1) Right isosceles triangular prism (legs 4x4) -> inradius = 4 - 2*sqrt(2) ~= 1.171573 mm.
+    tri_v, tri_f = _prism_from_2d([(1.0, 1.0), (5.0, 1.0), (1.0, 5.0)], -5.0, 5.0, [(0, 1, 2)])
+    gt_tri = -(4.0 - 2.0 * np.sqrt(2.0))
+    res_tri = signed_distance_mesh_to_mesh(plate_v, plate_f, tri_v, tri_f, contact_tolerance_mm=0.10)
+    assert res_tri.penetrating is True
+    assert res_tri.min_signed_distance_mm == pytest.approx(gt_tri, abs=2e-4)
+
+    # Verify same right-triangular prism under arbitrary SE(3) rotation.
+    se3 = np.eye(4, dtype=np.float64)
+    se3[:3, :3] = Rotation.from_euler("xyz", (31.0, -47.0, 19.0), degrees=True).as_matrix()
+    se3[:3, 3] = np.array([15.0, -22.0, 8.0], dtype=np.float64)
+    assert_rigid(se3, name="se3_right_tri_prism")
+    res_tri_rot = signed_distance_mesh_to_mesh(
+        apply(se3, plate_v), plate_f, apply(se3, tri_v), tri_f, contact_tolerance_mm=0.10
+    )
+    assert res_tri_rot.min_signed_distance_mm == pytest.approx(gt_tri, abs=2e-4)
+
+    # 2) Concave L-prism [0,7]x[0,3] U [0,1.5]x[0,6] -> exact max inscribed radius = 1.500 mm.
+    l_tris = [(0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 5)]
+    l15_v, l15_f = _prism_from_2d(
+        [(0.0, 0.0), (7.0, 0.0), (7.0, 3.0), (1.5, 3.0), (1.5, 6.0), (0.0, 6.0)], -5.0, 5.0, l_tris
+    )
+    res_l15 = signed_distance_mesh_to_mesh(plate_v, plate_f, l15_v, l15_f, contact_tolerance_mm=0.10)
+    assert res_l15.penetrating is True
+    assert res_l15.min_signed_distance_mm == pytest.approx(-1.50, abs=2e-4)
+
+    # 3) Symmetric concave L-prism [0,6]^2 \ [3,6]^2 -> corner inradius = 6 - 3*sqrt(2) ~= 1.757359 mm.
+    l_sym_v, l_sym_f = _prism_from_2d(
+        [(0.0, 0.0), (6.0, 0.0), (6.0, 3.0), (3.0, 3.0), (3.0, 6.0), (0.0, 6.0)], -5.0, 5.0, l_tris
+    )
+    gt_lsym = -(6.0 - 3.0 * np.sqrt(2.0))
+    res_lsym = signed_distance_mesh_to_mesh(plate_v, plate_f, l_sym_v, l_sym_f, contact_tolerance_mm=0.10)
+    assert res_lsym.penetrating is True
+    assert res_lsym.min_signed_distance_mm == pytest.approx(gt_lsym, abs=2e-4)
+
+
+def test_asymmetric_wedge_ridge_and_off_center_box_in_sphere_and_coplanar_nested() -> None:
+    """Regression (A5-03bR #1): Asymmetric wedge vs ridge, off-center box in sphere, and coplanar nested boxes."""
+    # 1) Asymmetric wedge (left slope +2, right slope -1) pierced by ridge bar at z=1.0 -> exact off-midpoint depth.
+    w_poly = [(0.0, 0.0), (3.0, 0.0), (1.0, 2.0)]
+    w_v = np.array([[x, -5.0, z] for x, z in w_poly] + [[x, 5.0, z] for x, z in w_poly], dtype=np.float64)
+    w_f = np.array(
+        [[0, 1, 2], [3, 5, 4], [0, 3, 4], [0, 4, 1], [1, 4, 5], [1, 5, 2], [2, 5, 3], [2, 3, 0]],
+        dtype=np.int64,
+    )
+    bar_v, bar_f = _box_mesh((-4.0, 6.0), (-0.5, 0.5), (-0.5, 0.5))
+    rx = Rotation.from_euler("x", 45.0, degrees=True).as_matrix()
+    bar_v = bar_v @ rx.T + np.array([0.0, 0.0, 1.0 + np.sqrt(0.5)])
+    gt_wedge = -3.0 / (np.sqrt(5.0) + 2.0 * np.sqrt(2.0))
+    res_wedge = signed_distance_mesh_to_mesh(bar_v, bar_f, w_v, w_f, contact_tolerance_mm=0.10)
+    assert res_wedge.penetrating is True
+    assert res_wedge.min_signed_distance_mm == pytest.approx(gt_wedge, abs=2e-4)
+
+    # 2) Off-center box inside sphere: deepest point lies in face interior at (0, 0, 1.0), not a vertex/centroid.
+    sph_v, sph_f = _octahedron_sphere((0.0, 0.0, 0.0), 6.0, subdivisions=3)
+    box_in_v, box_in_f = _box_mesh((-0.2, 1.8), (-0.3, 1.7), (1.0, 3.0))
+    gt_sph = -float(_MeshQueryAccel(sph_v, sph_f).closest_points(np.array([[0.0, 0.0, 1.0]]))[0][0])
+    res_sph = signed_distance_mesh_to_mesh(box_in_v, box_in_f, sph_v, sph_f, contact_tolerance_mm=0.10)
+    assert res_sph.penetrating is True
+    assert res_sph.min_signed_distance_mm == pytest.approx(gt_sph, abs=2e-4)
+
+    # 3) Coplanar nested boxes (zero vertices strictly inside, exact interior wall depth = -0.50 mm).
+    co_a_v, co_a_f = _box_mesh((0.0, 2.0), (0.0, 2.0), (0.0, 2.0))
+    co_b_v, co_b_f = _box_mesh((0.5, 1.5), (0.5, 1.5), (0.0, 2.0))
+    res_co = signed_distance_mesh_to_mesh(co_a_v, co_a_f, co_b_v, co_b_f, contact_tolerance_mm=0.10)
+    assert res_co.penetrating is True
+    assert res_co.min_signed_distance_mm == pytest.approx(-0.50, abs=2e-4)
+
+
+def test_small_contact_patches_on_coarse_20x20_face() -> None:
+    """Regression (A5-03bR #2): Small 1x1 mm (tol=0.01) and 0.3x0.3 mm (tol=0.0) patches on coarse 20x20 mm face."""
+    coarse_v, coarse_f = _box_mesh((-10.0, 10.0), (-10.0, 10.0), (-5.0, 0.0))
+
+    # 1x1 mm touching at z=0 with tol=0.01 -> exact 1.0 + 4*0.01 + pi*0.01^2 ~= 1.040314 mm^2.
+    patch1_v, patch1_f = _box_mesh((2.0, 3.0), (-4.0, -3.0), (0.0, 2.0))
+    res1 = signed_distance_mesh_to_mesh(coarse_v, coarse_f, patch1_v, patch1_f, contact_tolerance_mm=0.01)
+    assert res1.penetrating is False
+    assert res1.min_signed_distance_mm == pytest.approx(0.0, abs=1e-9)
+    assert res1.contact_area_mm2 == pytest.approx(1.0 + 4.0 * 0.01 + np.pi * (0.01 ** 2), abs=5e-3)
+
+    # 0.3x0.3 mm touching at z=0 with tol=0.0 -> exact 0.09 mm^2.
+    patch2_v, patch2_f = _box_mesh((2.0, 2.3), (-4.0, -3.7), (0.0, 2.0))
+    res2 = signed_distance_mesh_to_mesh(coarse_v, coarse_f, patch2_v, patch2_f, contact_tolerance_mm=0.0)
+    assert res2.penetrating is False
+    assert res2.min_signed_distance_mm == pytest.approx(0.0, abs=1e-9)
+    assert res2.contact_area_mm2 == pytest.approx(0.09, abs=5e-3)
+
+
+def test_dense_overlapping_meshes_above_50k_edge_pairs() -> None:
+    """Regression (A5-03bR #3): Dense overlapping meshes (>50k edge pairs) preserve accurate penetration depth."""
+    s1_v, s1_f = _octahedron_sphere((0.0, 0.0, 0.0), 5.0, subdivisions=3)  # 512 tris, 768 edges
+    s2_v, s2_f = _octahedron_sphere((0.0, 0.0, 8.5), 5.0, subdivisions=3)  # 512 tris, 768 edges (589k pairs)
+    gt_pole = -float(_MeshQueryAccel(s2_v, s2_f).closest_points(np.array([[0.0, 0.0, 5.0]]))[0][0])
+    res = signed_distance_mesh_to_mesh(s1_v, s1_f, s2_v, s2_f, contact_tolerance_mm=0.10)
+    assert res.penetrating is True
+    assert res.min_signed_distance_mm == pytest.approx(gt_pole, abs=2e-4)
+
+
+@pytest.mark.parametrize(
+    "bad_bool_arr",
+    [
+        np.array(True),
+        np.array(False),
+        np.array(True, dtype=object),
+        np.array([0.1]),
+    ],
+)
+def test_fail_closed_0d_boolean_ndarray_rejected(tmp_path: Path, bad_bool_arr: np.ndarray) -> None:
+    """Regression (A5-03bR #4): 0-d boolean ndarrays and non-scalar ndarrays raise CrownError everywhere."""
+    v1, f1 = _box_mesh((-5.0, 5.0), (-5.0, 5.0), (-5.0, 0.0))
+    v2, f2 = _box_mesh((-5.0, 5.0), (-5.0, 5.0), (1.0, 6.0))
+
+    with pytest.raises(CrownError):
+        signed_distance_mesh_to_mesh(v1, f1, v2, f2, contact_tolerance_mm=bad_bool_arr)  # type: ignore[arg-type]
+
+    with pytest.raises(CrownError):
+        generate_virtual_crown(
+            VirtualCrownSpec(
+                site_fdi=46,
+                center_lps=(0.0, 0.0, 0.0),
+                axis_lps=(0.0, 0.0, -1.0),
+                buccolingual_mm=bad_bool_arr,  # type: ignore[arg-type]
+                mesiodistal_mm=10.0,
+                height_mm=8.0,
+            )
+        )
+
+    def _write_obj(path: Path, v: np.ndarray, f: np.ndarray) -> None:
+        lines = [f"v {p[0]:.9f} {p[1]:.9f} {p[2]:.9f}" for p in v]
+        lines += [f"f {int(t[0]) + 1} {int(t[1]) + 1} {int(t[2]) + 1}" for t in f]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    p1 = tmp_path / "m1.obj"
+    p2 = tmp_path / "m2.obj"
+    _write_obj(p1, v1, f1)
+    _write_obj(p2, v2, f2)
+    with pytest.raises(CrownError):
+        analyze_crown_contacts(
+            p1, p2, contact_tolerance_mm=0.10, min_size_mm=bad_bool_arr, max_size_mm=50.0  # type: ignore[arg-type]
+        )
+    with pytest.raises(CrownError):
+        analyze_crown_contacts(
+            p1, p2, contact_tolerance_mm=0.10, min_size_mm=3.0, max_size_mm=bad_bool_arr  # type: ignore[arg-type]
+        )
+

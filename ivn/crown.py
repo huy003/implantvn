@@ -29,8 +29,8 @@ Core geometric and clinical-safety invariants:
      raise ``CrownError``.
    - Both ``signed_distance_mesh_to_mesh`` and ``analyze_crown_contacts``
      compute true **two-sided** triangle-surface signed distance (vertex-face,
-     face-vertex, edge-edge, and symmetric interior penetration via exact
-     generalized winding numbers).
+     face-vertex, edge-edge, and SE(3)-invariant 1-Lipschitz branch-and-bound
+     interior penetration via exact generalized winding numbers).
    - Optional contacts not provided (e.g. ``mesial_mesh_path=None`` or
      ``distal_mesh_path=None``) remain ``None``, never ``0.0``.
 """
@@ -64,11 +64,14 @@ _SURFACE_EPS = 1e-8
 _ZERO_DIST_EPS = 1e-12
 _CONTACT_AREA_EPS = 1e-12
 _PARALLEL_EDGE_EPS = 1e-12
-_MOLLER_EPS = 1e-12
-_CONTACT_SUBDIV_MAX_DEPTH = 5
+_BNB_TOL_MM = 5e-5
+_BNB_MAX_DEPTH = 18
+_BNB_BATCH_TRIS = 512
+_BNB_MAX_ITERS = 64
+_CONTACT_SUBDIV_MAX_DEPTH = 12
 _CONTACT_MAX_ACTIVE_TRIS = 32768
+_CONTACT_MIN_LEAF_AREA_MM2 = 1e-6
 _PAIR_BATCH_TARGET = 200000
-_EDGE_PAIR_EXACT_LIMIT = 50000
 
 
 class CrownError(Exception):
@@ -170,6 +173,17 @@ class CrownAnalysisResult:
 # ===========================================================================
 
 
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        if value.dtype == bool:
+            return True
+        if value.ndim == 0 and isinstance(value.item(), (bool, np.bool_)):
+            return True
+    return False
+
+
 def _validate_finite_float(
     name: str,
     value: Any,
@@ -177,12 +191,16 @@ def _validate_finite_float(
     min_value: float | None = None,
     strict_min: bool = False,
 ) -> float:
-    if isinstance(value, (bool, np.bool_)):
+    if _is_bool_like(value):
         raise CrownError(f"{name} must be a real float, not bool ({value!r})")
     if isinstance(value, (str, bytes, dict, list, tuple)):
         raise CrownError(f"{name} must be a scalar float, got {type(value).__name__}")
-    if isinstance(value, np.ndarray) and value.ndim != 0:
-        raise CrownError(f"{name} must be a scalar float, got ndarray of shape {value.shape}")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0:
+            raise CrownError(f"{name} must be a scalar float, got ndarray of shape {value.shape}")
+        value = value.item()
+        if _is_bool_like(value):
+            raise CrownError(f"{name} must be a real float, not bool ({value!r})")
     try:
         fval = float(value)
     except (TypeError, ValueError) as exc:
@@ -200,20 +218,22 @@ def _validate_finite_float(
 
 
 def _validate_vec3(name: str, value: Any) -> np.ndarray:
-    if value is None or isinstance(value, (str, bytes, dict, bool, np.bool_)):
+    if value is None or isinstance(value, (str, bytes, dict)) or _is_bool_like(value):
         raise CrownError(f"{name} must be a 3-element finite numeric vector, got {value!r}")
     if isinstance(value, (list, tuple)):
         if len(value) != 3:
             raise CrownError(f"{name} must have length 3, got {len(value)}")
         for item in value:
-            if isinstance(item, (bool, np.bool_)):
+            if _is_bool_like(item):
                 raise CrownError(f"{name} must not contain bool elements: {value!r}")
     raw = np.asarray(value)
     if raw.dtype == bool or raw.ndim != 1 or raw.shape[0] != 3:
-        raise CrownError(f"{name} must have shape (3,) and numeric dtype, got shape={raw.shape}, dtype={raw.dtype}")
+        raise CrownError(
+            f"{name} must have shape (3,) and numeric dtype, got shape={raw.shape}, dtype={raw.dtype}"
+        )
     if raw.dtype == object:
         for item in raw.tolist():
-            if isinstance(item, (bool, np.bool_)):
+            if _is_bool_like(item):
                 raise CrownError(f"{name} must not contain bool elements: {value!r}")
     try:
         arr = np.asarray(raw, dtype=np.float64)
@@ -233,7 +253,7 @@ def _validate_spec(
     if spec.frame != "CBCT_LPS":
         raise CrownError(f"VirtualCrownSpec.frame must be 'CBCT_LPS', got {spec.frame!r}")
 
-    if isinstance(spec.site_fdi, (bool, np.bool_)) or not isinstance(spec.site_fdi, (int, np.integer)):
+    if _is_bool_like(spec.site_fdi) or not isinstance(spec.site_fdi, (int, np.integer)):
         raise CrownError(f"site_fdi must be a permanent FDI int (not bool), got {spec.site_fdi!r}")
     if int(spec.site_fdi) not in _VALID_PERMANENT_FDI:
         raise CrownError(f"site_fdi={spec.site_fdi} is not a valid permanent FDI tooth number")
@@ -250,7 +270,11 @@ def _validate_spec(
     h_mm = _validate_finite_float("height_mm", spec.height_mm, min_value=0.0, strict_min=True)
 
     if spec.buccolingual_dir_lps is None:
-        b_ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(a_hat[0]) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        b_ref = (
+            np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            if abs(a_hat[0]) < 0.9
+            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        )
     else:
         b_ref = _validate_vec3("buccolingual_dir_lps", spec.buccolingual_dir_lps)
         b_ref_norm = float(np.linalg.norm(b_ref))
@@ -421,14 +445,16 @@ def _closest_points_on_triangles_pairs(
     denom_bc = d4_m_d3 + d5_m_d6
     mask_bc = (va <= 0.0) & (d4_m_d3 >= 0.0) & (d5_m_d6 >= 0.0)
     if np.any(mask_bc):
-        w_bc = np.where(denom_bc[mask_bc] > 0.0, d4_m_d3[mask_bc] / np.where(denom_bc[mask_bc] > 0.0, denom_bc[mask_bc], 1.0), 0.0)
+        dbc = denom_bc[mask_bc]
+        w_bc = np.where(dbc > 0.0, d4_m_d3[mask_bc] / np.where(dbc > 0.0, dbc, 1.0), 0.0)
         out[mask_bc] = b[mask_bc] + w_bc[:, None] * (c[mask_bc] - b[mask_bc])
 
     # Region AC (edge AC)
     denom_ac = d2 - d6
     mask_ac = (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0)
     if np.any(mask_ac):
-        w_ac = np.where(denom_ac[mask_ac] > 0.0, d2[mask_ac] / np.where(denom_ac[mask_ac] > 0.0, denom_ac[mask_ac], 1.0), 0.0)
+        dac = denom_ac[mask_ac]
+        w_ac = np.where(dac > 0.0, d2[mask_ac] / np.where(dac > 0.0, dac, 1.0), 0.0)
         out[mask_ac] = a[mask_ac] + w_ac[:, None] * ac[mask_ac]
 
     # Region C (vertex C)
@@ -440,7 +466,8 @@ def _closest_points_on_triangles_pairs(
     denom_ab = d1 - d3
     mask_ab = (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0)
     if np.any(mask_ab):
-        v_ab = np.where(denom_ab[mask_ab] > 0.0, d1[mask_ab] / np.where(denom_ab[mask_ab] > 0.0, denom_ab[mask_ab], 1.0), 0.0)
+        dab = denom_ab[mask_ab]
+        v_ab = np.where(dab > 0.0, d1[mask_ab] / np.where(dab > 0.0, dab, 1.0), 0.0)
         out[mask_ab] = a[mask_ab] + v_ab[:, None] * ab[mask_ab]
 
     # Region B (vertex B)
@@ -522,7 +549,9 @@ class _MeshQueryAccel:
         self.bbox_max = self.tri_max.max(axis=0)
         self.centroids = (self.v0 + self.v1 + self.v2) / 3.0
         self.n2 = np.cross(self.v1 - self.v0, self.v2 - self.v0)
-        self.areas = 0.5 * np.linalg.norm(self.n2, axis=1)
+        n2_norm = np.linalg.norm(self.n2, axis=1)
+        self.areas = 0.5 * n2_norm
+        self.unit_normals = self.n2 / np.where(n2_norm > 0.0, n2_norm, 1.0)[:, None]
         self.used_vertex_indices = np.unique(faces)
         self.used_vertices = vertices[self.used_vertex_indices]
         self.edges = _extract_unique_edges(faces, len(vertices))
@@ -531,22 +560,37 @@ class _MeshQueryAccel:
         self.edge_min = np.minimum(self.edge_p, self.edge_q)
         self.edge_max = np.maximum(self.edge_p, self.edge_q)
 
-        # Sample cloud of guaranteed on-surface points for tight exact distance upper bounds.
+        # Sample cloud of guaranteed on-surface points + incident triangle IDs for tight upper bounds.
+        vert_to_tri = np.empty(len(vertices), dtype=np.int64)
+        face_arange = np.arange(len(faces), dtype=np.int64)
+        vert_to_tri[faces[:, 0]] = face_arange
+        vert_to_tri[faces[:, 1]] = face_arange
+        vert_to_tri[faces[:, 2]] = face_arange
         self._ub_points = np.vstack((self.used_vertices, self.centroids))
+        self._ub_tri_ids = np.concatenate((vert_to_tri[self.used_vertex_indices], face_arange))
         self._ub_tree = cKDTree(self._ub_points)
 
-    def closest_points(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Return exact ``(distances, closest_points)`` from ``points (K, 3)`` to mesh surface."""
+    def closest_points_with_tri(
+        self,
+        points: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return exact ``(distances, closest_points, closest_tri_ids)`` from ``points (K, 3)``."""
         pts = np.asarray(points, dtype=np.float64)
         n_pts = len(pts)
         if n_pts == 0:
-            return np.empty((0,), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+            return (
+                np.empty((0,), dtype=np.float64),
+                np.empty((0, 3), dtype=np.float64),
+                np.empty((0,), dtype=np.int64),
+            )
 
         n_tris = len(self.faces)
         ub_dist, ub_idx = self._ub_tree.query(pts, k=1)
         ub_dist = np.asarray(ub_dist, dtype=np.float64)
+        ub_idx_arr = np.asarray(ub_idx, dtype=np.int64)
         best_d2 = ub_dist * ub_dist
-        best_pts = self._ub_points[np.asarray(ub_idx, dtype=np.int64)].copy()
+        best_pts = self._ub_points[ub_idx_arr].copy()
+        best_tri = self._ub_tri_ids[ub_idx_arr].copy()
 
         chunk_size = max(1, _PAIR_BATCH_TARGET // max(n_tris, 1))
         for start in range(0, n_pts, chunk_size):
@@ -555,9 +599,18 @@ class _MeshQueryAccel:
             ub2_chunk = best_d2[start:end]
 
             # Exact AABB lower bound: dist(p, AABB(tri))^2 <= dist(p, tri)^2.
-            dx = np.maximum(0.0, np.maximum(self.tri_min[None, :, 0] - p_chunk[:, None, 0], p_chunk[:, None, 0] - self.tri_max[None, :, 0]))
-            dy = np.maximum(0.0, np.maximum(self.tri_min[None, :, 1] - p_chunk[:, None, 1], p_chunk[:, None, 1] - self.tri_max[None, :, 1]))
-            dz = np.maximum(0.0, np.maximum(self.tri_min[None, :, 2] - p_chunk[:, None, 2], p_chunk[:, None, 2] - self.tri_max[None, :, 2]))
+            dx = np.maximum(
+                0.0,
+                np.maximum(self.tri_min[None, :, 0] - p_chunk[:, None, 0], p_chunk[:, None, 0] - self.tri_max[None, :, 0]),
+            )
+            dy = np.maximum(
+                0.0,
+                np.maximum(self.tri_min[None, :, 1] - p_chunk[:, None, 1], p_chunk[:, None, 1] - self.tri_max[None, :, 1]),
+            )
+            dz = np.maximum(
+                0.0,
+                np.maximum(self.tri_min[None, :, 2] - p_chunk[:, None, 2], p_chunk[:, None, 2] - self.tri_max[None, :, 2]),
+            )
             aabb_d2 = dx * dx + dy * dy + dz * dz
 
             # Conservative slack prevents floating-point false pruning.
@@ -584,6 +637,7 @@ class _MeshQueryAccel:
             best_order = order[first_mask]
 
             q_best = cand_q[best_order]
+            t_best = cand_t[best_order]
             d2_best = pair_d2[best_order]
             p_best = proj[best_order]
 
@@ -592,8 +646,14 @@ class _MeshQueryAccel:
             if np.any(improved):
                 best_d2[global_q[improved]] = d2_best[improved]
                 best_pts[global_q[improved]] = p_best[improved]
+                best_tri[global_q[improved]] = t_best[improved]
 
-        return np.sqrt(np.maximum(best_d2, 0.0)), best_pts
+        return np.sqrt(np.maximum(best_d2, 0.0)), best_pts, best_tri
+
+    def closest_points(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return exact ``(distances, closest_points)`` from ``points (K, 3)`` to mesh surface."""
+        dist, pts, _ = self.closest_points_with_tri(points)
+        return dist, pts
 
     def winding_numbers(self, points: np.ndarray) -> np.ndarray:
         """Exact Generalized Winding Number via Van Oosterom & Strackee (1983) solid angle."""
@@ -639,12 +699,15 @@ class _MeshQueryAccel:
         wn[active_idx] = total_omega / (4.0 * np.pi)
         return wn
 
-    def signed_distances(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return ``(signed_dist, closest_pts, strictly_inside)`` for ``points (K, 3)``."""
-        dist, closest = self.closest_points(points)
+    def signed_distances_with_tri(
+        self,
+        points: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(signed_dist, closest_pts, strictly_inside, closest_tri_ids)``."""
+        dist, closest, tri_ids = self.closest_points_with_tri(points)
         inside = np.zeros(len(points), dtype=bool)
         if len(points) == 0:
-            return dist, closest, inside
+            return dist, closest, inside, tri_ids
 
         in_box = np.all((points > self.bbox_min) & (points < self.bbox_max), axis=1)
         check_mask = in_box & (dist > _SURFACE_EPS)
@@ -653,7 +716,61 @@ class _MeshQueryAccel:
             inside[check_mask] = wn > 0.5
 
         sd = np.where(inside, -dist, np.where(dist <= _ZERO_DIST_EPS, 0.0, dist))
+        return sd, closest, inside, tri_ids
+
+    def signed_distances(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(signed_dist, closest_pts, strictly_inside)`` for ``points (K, 3)``."""
+        sd, closest, inside, _ = self.signed_distances_with_tri(points)
         return sd, closest, inside
+
+
+def _convex_triangle_dist_upper_bound(
+    src_tris: np.ndarray,
+    dst: _MeshQueryAccel,
+    dst_tri_ids: np.ndarray,
+) -> np.ndarray:
+    """Exact upper bound ``max_{x in T} d(x, S_dst) <= max_{i=0..2} d(v_i, T_dst)``.
+
+    Because every single triangle ``T_dst`` of ``dst`` is a convex subset of ``S_dst``,
+    ``x -> d(x, T_dst)`` is convex on R^3 and attains its maximum over ``T`` at a vertex
+    of ``T``. Holds for arbitrary convex or non-convex meshes and is strictly SE(3)-invariant.
+    """
+    n = len(src_tris)
+    if n == 0:
+        return np.empty((0,), dtype=np.float64)
+
+    pts = src_tris.reshape(3 * n, 3)
+    rep_ids = np.repeat(dst_tri_ids, 3)
+    proj = _closest_points_on_triangles_pairs(
+        pts,
+        dst.v0[rep_ids],
+        dst.v1[rep_ids],
+        dst.v2[rep_ids],
+    )
+    diff = pts - proj
+    d2 = np.einsum("ij,ij->i", diff, diff).reshape(n, 3)
+    return np.sqrt(np.maximum(d2.max(axis=1), 0.0))
+
+
+def _subdivide_triangles_1to4(tris: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split each triangle ``(K, 3, 3)`` into 4 congruent midpoint sub-triangles ``(4K, 3, 3)``.
+
+    Also returns the concatenated edge midpoints ``(3K, 3)`` for immediate interior sampling.
+    """
+    a0 = tris[:, 0, :]
+    a1 = tris[:, 1, :]
+    a2 = tris[:, 2, :]
+    m01 = 0.5 * (a0 + a1)
+    m12 = 0.5 * (a1 + a2)
+    m20 = 0.5 * (a2 + a0)
+
+    t0 = np.stack((a0, m01, m20), axis=1)
+    t1 = np.stack((m01, a1, m12), axis=1)
+    t2 = np.stack((m20, m12, a2), axis=1)
+    t3 = np.stack((m01, m12, m20), axis=1)
+    children = np.concatenate((t0, t1, t2, t3), axis=0)
+    mids = np.concatenate((m01, m12, m20), axis=0)
+    return children, mids
 
 
 def _min_edge_to_edge(
@@ -677,9 +794,18 @@ def _min_edge_to_edge(
         a_min = accel_a.edge_min[start:end]
         a_max = accel_a.edge_max[start:end]
 
-        dx = np.maximum(0.0, np.maximum(a_min[:, None, 0] - accel_b.edge_max[None, :, 0], accel_b.edge_min[None, :, 0] - a_max[:, None, 0]))
-        dy = np.maximum(0.0, np.maximum(a_min[:, None, 1] - accel_b.edge_max[None, :, 1], accel_b.edge_min[None, :, 1] - a_max[:, None, 1]))
-        dz = np.maximum(0.0, np.maximum(a_min[:, None, 2] - accel_b.edge_max[None, :, 2], accel_b.edge_min[None, :, 2] - a_max[:, None, 2]))
+        dx = np.maximum(
+            0.0,
+            np.maximum(a_min[:, None, 0] - accel_b.edge_max[None, :, 0], accel_b.edge_min[None, :, 0] - a_max[:, None, 0]),
+        )
+        dy = np.maximum(
+            0.0,
+            np.maximum(a_min[:, None, 1] - accel_b.edge_max[None, :, 1], accel_b.edge_min[None, :, 1] - a_max[:, None, 1]),
+        )
+        dz = np.maximum(
+            0.0,
+            np.maximum(a_min[:, None, 2] - accel_b.edge_max[None, :, 2], accel_b.edge_min[None, :, 2] - a_max[:, None, 2]),
+        )
         aabb_d2 = dx * dx + dy * dy + dz * dz
 
         slack = 1e-12 + 1e-12 * best_d2
@@ -704,252 +830,344 @@ def _min_edge_to_edge(
     return best_d2, best_pa, best_pb
 
 
-def _clip_segments_to_aabb(
+def _plane_cut_interval(
     p0: np.ndarray,
     p1: np.ndarray,
-    box_min: np.ndarray,
-    box_max: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Liang-Barsky slab clip of segments ``[p0, p1]`` to ``[box_min, box_max]``.
+    p2: np.ndarray,
+    d0: np.ndarray,
+    d1: np.ndarray,
+    d2: np.ndarray,
+    line_dir: np.ndarray,
+    eps: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return 1D projection interval ``[t_min, t_max]`` of ``triangle cap plane`` along ``line_dir``."""
+    t0 = np.einsum("ij,ij->i", p0, line_dir)
+    t1 = np.einsum("ij,ij->i", p1, line_dir)
+    t2 = np.einsum("ij,ij->i", p2, line_dir)
 
-    Returns ``(hit_mask, t_lo, t_hi)`` with ``0 <= t_lo <= t_hi <= 1`` for hit segments.
-    """
     n = len(p0)
-    t_lo = np.zeros(n, dtype=np.float64)
-    t_hi = np.ones(n, dtype=np.float64)
-    hit = np.ones(n, dtype=bool)
-    d = p1 - p0
+    vals_min = np.full((n, 6), np.inf, dtype=np.float64)
+    vals_max = np.full((n, 6), -np.inf, dtype=np.float64)
 
-    for axis in range(3):
-        da = d[:, axis]
-        pa = p0[:, axis]
-        bmin = float(box_min[axis])
-        bmax = float(box_max[axis])
+    for idx, (ti, di) in enumerate(((t0, d0), (t1, d1), (t2, d2))):
+        on_pl = np.abs(di) <= eps
+        vals_min[on_pl, idx] = ti[on_pl]
+        vals_max[on_pl, idx] = ti[on_pl]
 
-        parallel = np.abs(da) <= 1e-15
-        hit &= ~(parallel & ((pa < bmin) | (pa > bmax)))
+    for idx, (ta, tb, da, db) in enumerate(
+        ((t0, t1, d0, d1), (t1, t2, d1, d2), (t2, t0, d2, d0)),
+        start=3,
+    ):
+        cross = ((da > eps) & (db < -eps)) | ((da < -eps) & (db > eps))
+        if np.any(cross):
+            da_c = da[cross]
+            db_c = db[cross]
+            t_cross = (da_c * tb[cross] - db_c * ta[cross]) / (da_c - db_c)
+            vals_min[cross, idx] = t_cross
+            vals_max[cross, idx] = t_cross
 
-        non_par = ~parallel
-        if np.any(non_par):
-            inv_d = 1.0 / da[non_par]
-            t1 = (bmin - pa[non_par]) * inv_d
-            t2 = (bmax - pa[non_par]) * inv_d
-            t_enter = np.minimum(t1, t2)
-            t_exit = np.maximum(t1, t2)
-            t_lo[non_par] = np.maximum(t_lo[non_par], t_enter)
-            t_hi[non_par] = np.minimum(t_hi[non_par], t_exit)
-
-    hit &= t_lo <= t_hi
-    return hit, t_lo, t_hi
+    return vals_min.min(axis=1), vals_max.max(axis=1)
 
 
-def _segment_triangle_hit_midpoints(
-    seg_p0: np.ndarray,
-    seg_p1: np.ndarray,
-    seg_min: np.ndarray,
-    seg_max: np.ndarray,
-    t_lo: np.ndarray,
-    t_hi: np.ndarray,
+def _triangles_may_intersect_mesh(
+    tris: np.ndarray,
     dst: _MeshQueryAccel,
 ) -> np.ndarray:
-    """Compute segment midpoints between Möller-Trumbore crossings with ``dst`` triangles.
+    """Exact SE(3)-invariant zero-false-negative test for ``T cap S_dst != empty``.
 
-    Guarantees sampling strictly inside arbitrarily thin penetrating slabs where
-    uniform sampling along clipped edges could step over the overlap.
+    Used for exact connectedness pruning: an exterior triangle (centroid outside
+    ``dst``) that does not intersect any triangle of ``S_dst`` cannot contain any
+    point inside ``int(Omega_dst)``.
     """
-    n_seg = len(seg_p0)
-    n_tri = len(dst.faces)
-    if n_seg == 0 or n_tri == 0:
-        return np.empty((0, 3), dtype=np.float64)
+    n_src = len(tris)
+    n_dst = len(dst.faces)
+    may_hit = np.zeros(n_src, dtype=bool)
+    if n_src == 0 or n_dst == 0:
+        return may_hit
 
-    seg_d = seg_p1 - seg_p0
-    e1 = dst.v1 - dst.v0
-    e2 = dst.v2 - dst.v0
+    eps = 1e-10
+    s0 = tris[:, 0, :]
+    s1 = tris[:, 1, :]
+    s2 = tris[:, 2, :]
+    s_min = tris.min(axis=1)
+    s_max = tris.max(axis=1)
+    s_n2 = np.cross(s1 - s0, s2 - s0)
+    s_norm = np.linalg.norm(s_n2, axis=1)
+    s_unit_n = s_n2 / np.where(s_norm > 0.0, s_norm, 1.0)[:, None]
 
-    hits_by_seg: dict[int, list[float]] = {}
-    chunk_size = max(1, _PAIR_BATCH_TARGET // max(n_tri, 1))
-    pad = 1e-11
-
-    for start in range(0, n_seg, chunk_size):
-        end = min(n_seg, start + chunk_size)
-        smin = seg_min[start:end]
-        smax = seg_max[start:end]
+    chunk_size = max(1, _PAIR_BATCH_TARGET // max(n_dst, 1))
+    for start in range(0, n_src, chunk_size):
+        end = min(n_src, start + chunk_size)
+        cmin = s_min[start:end]
+        cmax = s_max[start:end]
 
         ov = (
-            (smin[:, None, 0] <= dst.tri_max[None, :, 0] + pad)
-            & (smax[:, None, 0] >= dst.tri_min[None, :, 0] - pad)
-            & (smin[:, None, 1] <= dst.tri_max[None, :, 1] + pad)
-            & (smax[:, None, 1] >= dst.tri_min[None, :, 1] - pad)
-            & (smin[:, None, 2] <= dst.tri_max[None, :, 2] + pad)
-            & (smax[:, None, 2] >= dst.tri_min[None, :, 2] - pad)
+            (cmin[:, None, 0] <= dst.tri_max[None, :, 0] + eps)
+            & (cmax[:, None, 0] >= dst.tri_min[None, :, 0] - eps)
+            & (cmin[:, None, 1] <= dst.tri_max[None, :, 1] + eps)
+            & (cmax[:, None, 1] >= dst.tri_min[None, :, 1] - eps)
+            & (cmin[:, None, 2] <= dst.tri_max[None, :, 2] + eps)
+            & (cmax[:, None, 2] >= dst.tri_min[None, :, 2] - eps)
         )
-        si, ti = np.nonzero(ov)
+        si, di = np.nonzero(ov)
         if len(si) == 0:
             continue
 
         gsi = start + si
-        d_vec = seg_d[gsi]
-        p_vec = np.cross(d_vec, e2[ti])
-        det = np.einsum("ij,ij->i", e1[ti], p_vec)
-        non_par = np.abs(det) > _MOLLER_EPS
-        if not np.any(non_par):
+        # 1) Separating plane of source triangle T_src.
+        ns = s_unit_n[gsi]
+        p_s0 = s0[gsi]
+        du0 = np.einsum("ij,ij->i", dst.v0[di] - p_s0, ns)
+        du1 = np.einsum("ij,ij->i", dst.v1[di] - p_s0, ns)
+        du2 = np.einsum("ij,ij->i", dst.v2[di] - p_s0, ns)
+        sep_s = (np.minimum(np.minimum(du0, du1), du2) > eps) | (np.maximum(np.maximum(du0, du1), du2) < -eps)
+        keep = ~sep_s
+        if not np.any(keep):
             continue
 
-        gsi = gsi[non_par]
-        ti = ti[non_par]
-        d_vec = d_vec[non_par]
-        p_vec = p_vec[non_par]
-        inv_det = 1.0 / det[non_par]
+        gsi = gsi[keep]
+        di = di[keep]
+        ns = ns[keep]
+        du0 = du0[keep]
+        du1 = du1[keep]
+        du2 = du2[keep]
 
-        t_vec = seg_p0[gsi] - dst.v0[ti]
-        u = np.einsum("ij,ij->i", t_vec, p_vec) * inv_det
-        valid_u = (u >= -1e-9) & (u <= 1.0 + 1e-9)
-        if not np.any(valid_u):
+        # 2) Separating plane of destination triangle T_dst.
+        nd = dst.unit_normals[di]
+        p_d0 = dst.v0[di]
+        dv0 = np.einsum("ij,ij->i", s0[gsi] - p_d0, nd)
+        dv1 = np.einsum("ij,ij->i", s1[gsi] - p_d0, nd)
+        dv2 = np.einsum("ij,ij->i", s2[gsi] - p_d0, nd)
+        sep_d = (np.minimum(np.minimum(dv0, dv1), dv2) > eps) | (np.maximum(np.maximum(dv0, dv1), dv2) < -eps)
+        keep2 = ~sep_d
+        if not np.any(keep2):
             continue
 
-        gsi = gsi[valid_u]
-        ti = ti[valid_u]
-        d_vec = d_vec[valid_u]
-        t_vec = t_vec[valid_u]
-        inv_det = inv_det[valid_u]
-        u = u[valid_u]
+        gsi = gsi[keep2]
+        di = di[keep2]
+        ns = ns[keep2]
+        nd = nd[keep2]
+        du0 = du0[keep2]
+        du1 = du1[keep2]
+        du2 = du2[keep2]
+        dv0 = dv0[keep2]
+        dv1 = dv1[keep2]
+        dv2 = dv2[keep2]
 
-        q_vec = np.cross(t_vec, e1[ti])
-        v = np.einsum("ij,ij->i", d_vec, q_vec) * inv_det
-        valid_v = (v >= -1e-9) & (u + v <= 1.0 + 1e-9)
-        if not np.any(valid_v):
-            continue
+        # 3) Möller 1D interval overlap along intersection line D = ns x nd (coplanar kept conservatively).
+        line_vec = np.cross(ns, nd)
+        line_norm = np.linalg.norm(line_vec, axis=1)
+        coplanar = line_norm <= 1e-8
+        if np.any(coplanar):
+            may_hit[gsi[coplanar]] = True
 
-        gsi = gsi[valid_v]
-        ti = ti[valid_v]
-        q_vec = q_vec[valid_v]
-        inv_det = inv_det[valid_v]
+        non_cop = ~coplanar
+        if np.any(non_cop):
+            gsi_n = gsi[non_cop]
+            di_n = di[non_cop]
+            l_dir = line_vec[non_cop] / line_norm[non_cop, None]
+            ta_min, ta_max = _plane_cut_interval(
+                s0[gsi_n], s1[gsi_n], s2[gsi_n], dv0[non_cop], dv1[non_cop], dv2[non_cop], l_dir, eps
+            )
+            tb_min, tb_max = _plane_cut_interval(
+                dst.v0[di_n], dst.v1[di_n], dst.v2[di_n], du0[non_cop], du1[non_cop], du2[non_cop], l_dir, eps
+            )
+            overlap = (ta_max >= tb_min - eps) & (tb_max >= ta_min - eps)
+            if np.any(overlap):
+                may_hit[gsi_n[overlap]] = True
 
-        t_hit = np.einsum("ij,ij->i", e2[ti], q_vec) * inv_det
-        valid_t = (t_hit >= -1e-9) & (t_hit <= 1.0 + 1e-9)
-        if not np.any(valid_t):
-            continue
-
-        for s_idx, th in zip(gsi[valid_t].tolist(), t_hit[valid_t].tolist()):
-            hits_by_seg.setdefault(s_idx, []).append(min(1.0, max(0.0, th)))
-
-    if not hits_by_seg:
-        return np.empty((0, 3), dtype=np.float64)
-
-    pts_out: list[np.ndarray] = []
-    for s_idx, ts in hits_by_seg.items():
-        all_t = sorted(set([float(t_lo[s_idx]), float(t_hi[s_idx])] + ts))
-        mids = [0.5 * (all_t[k] + all_t[k + 1]) for k in range(len(all_t) - 1) if all_t[k + 1] - all_t[k] > 1e-12]
-        if mids:
-            t_arr = np.asarray(mids, dtype=np.float64)[:, None]
-            pts_out.append(seg_p0[s_idx][None, :] + t_arr * seg_d[s_idx][None, :])
-
-    if not pts_out:
-        return np.empty((0, 3), dtype=np.float64)
-    return np.vstack(pts_out)
+    return may_hit
 
 
-def _collect_penetration_candidates(
+def _max_penetration_bnb(
     src: _MeshQueryAccel,
     dst: _MeshQueryAccel,
-    ov_min: np.ndarray,
-    ov_max: np.ndarray,
-    extra_edge_points: np.ndarray | None,
-) -> np.ndarray:
-    """Collect candidate points on ``src`` inside the overlap AABB ``[ov_min, ov_max]``."""
-    pad = 1e-9
-    bmin = ov_min - pad
-    bmax = ov_max + pad
-    parts: list[np.ndarray] = []
+    *,
+    initial_depth: float = 0.0,
+) -> tuple[float, np.ndarray | None, np.ndarray | None]:
+    """SE(3)-invariant 1-Lipschitz + convex-triangle branch-and-bound for max penetration depth.
 
-    # 1. All vertices of src inside overlap AABB (exact for vertex penetration).
-    v_in = np.all((src.used_vertices >= bmin) & (src.used_vertices <= bmax), axis=1)
-    if np.any(v_in):
-        parts.append(src.used_vertices[v_in])
+    Finds ``max_{p in S_src cap int(Omega_dst)} d(p, S_dst)`` purely in intrinsic
+    barycentric triangle coordinates (zero world-axis lattice bias). For every
+    sub-triangle ``T`` with centroid ``c``, bounding radius ``R_T``, and closest
+    destination triangle ``T_dst(c)``:
+        ``ub(T) = min(R_T - s(c, dst), max_{i=0..2} d(v_i, T_dst(c)))``
+    is a mathematically exact, SE(3)-invariant upper bound on interior depth over ``T``.
+    """
+    best_depth = float(initial_depth)
+    best_src_pt: np.ndarray | None = None
+    best_dst_pt: np.ndarray | None = None
 
-    # 2. Clipped edges of src inside overlap AABB + segment-triangle crossing midpoints.
-    e_ov = np.all((src.edge_min <= bmax) & (src.edge_max >= bmin), axis=1)
-    if np.any(e_ov):
-        ep0 = src.edge_p[e_ov]
-        ep1 = src.edge_q[e_ov]
-        hit, t_lo, t_hi = _clip_segments_to_aabb(ep0, ep1, bmin, bmax)
-        if np.any(hit):
-            hp0 = ep0[hit]
-            hp1 = ep1[hit]
-            hlo = t_lo[hit]
-            hhi = t_hi[hit]
-            hd = hp1 - hp0
-            # Sample 5 points along each clipped edge interval (including midpoint).
-            fracs = np.linspace(0.0, 1.0, 5, dtype=np.float64)
-            t_samples = hlo[:, None] + (hhi - hlo)[:, None] * fracs[None, :]
-            edge_pts = (hp0[:, None, :] + t_samples[:, :, None] * hd[:, None, :]).reshape(-1, 3)
-            parts.append(edge_pts)
+    def _update_from_points(pts: np.ndarray) -> None:
+        nonlocal best_depth, best_src_pt, best_dst_pt
+        if len(pts) == 0:
+            return
+        in_bbox = np.all((pts > dst.bbox_min) & (pts < dst.bbox_max), axis=1)
+        if not np.any(in_bbox):
+            return
+        cand = pts[in_bbox]
+        sd, cl, inside, _ = dst.signed_distances_with_tri(cand)
+        if np.any(inside):
+            in_idx = np.nonzero(inside)[0]
+            depths = -sd[in_idx]
+            k = int(np.argmax(depths))
+            d_val = float(depths[k])
+            if d_val > best_depth:
+                best_depth = d_val
+                best_src_pt = cand[in_idx[k]].copy()
+                best_dst_pt = cl[in_idx[k]].copy()
 
-            # Exact Möller-Trumbore crossing midpoints for arbitrarily thin penetrating features.
-            clip_p0 = hp0 + hlo[:, None] * hd
-            clip_p1 = hp0 + hhi[:, None] * hd
-            clip_min = np.minimum(clip_p0, clip_p1)
-            clip_max = np.maximum(clip_p0, clip_p1)
-            cross_pts = _segment_triangle_hit_midpoints(hp0, hp1, clip_min, clip_max, hlo, hhi, dst)
-            if len(cross_pts) > 0:
-                parts.append(cross_pts)
+    def _prune_thresh() -> float:
+        return (best_depth + _BNB_TOL_MM) if best_depth > _SURFACE_EPS else _SURFACE_EPS
 
-    # 3. Centroids of src triangles overlapping [ov_min, ov_max].
-    t_ov = np.all((src.tri_min <= bmax) & (src.tri_max >= bmin), axis=1)
-    if np.any(t_ov):
-        cands_c = src.centroids[t_ov]
-        c_in = np.all((cands_c >= bmin) & (cands_c <= bmax), axis=1)
-        if np.any(c_in):
-            parts.append(cands_c[c_in])
+    def _eval_batch_with_depths(
+        tris: np.ndarray,
+        depths: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        nonlocal best_depth, best_src_pt, best_dst_pt
+        if len(tris) == 0:
+            return (
+                np.empty((0, 3, 3), dtype=np.float64),
+                np.empty((0,), dtype=np.float64),
+                np.empty((0,), dtype=np.int32),
+            )
 
-    # 4. Exact edge-edge witness points (catches skew crossed penetrating ridges exactly).
-    if extra_edge_points is not None and len(extra_edge_points) > 0:
-        ex_in = np.all((extra_edge_points >= bmin) & (extra_edge_points <= bmax), axis=1)
-        if np.any(ex_in):
-            parts.append(extra_edge_points[ex_in])
+        v0 = tris[:, 0, :]
+        v1 = tris[:, 1, :]
+        v2 = tris[:, 2, :]
+        centroids = (v0 + v1 + v2) / 3.0
+        radii = np.maximum(
+            np.maximum(np.linalg.norm(v0 - centroids, axis=1), np.linalg.norm(v1 - centroids, axis=1)),
+            np.linalg.norm(v2 - centroids, axis=1),
+        )
+        sd_c, closest_c, inside_c, tri_c = dst.signed_distances_with_tri(centroids)
+        if np.any(inside_c):
+            in_idx = np.nonzero(inside_c)[0]
+            depths_in = -sd_c[in_idx]
+            k = int(np.argmax(depths_in))
+            d_val = float(depths_in[k])
+            if d_val > best_depth:
+                best_depth = d_val
+                best_src_pt = centroids[in_idx[k]].copy()
+                best_dst_pt = closest_c[in_idx[k]].copy()
 
-    # 5. Projections of a 3x3x3 overlap-box lattice onto src (catches giant face-interior slicing).
-    grid_1d = [np.linspace(float(ov_min[k]), float(ov_max[k]), 3, dtype=np.float64) for k in range(3)]
-    gx, gy, gz = np.meshgrid(grid_1d[0], grid_1d[1], grid_1d[2], indexing="ij")
-    lattice = np.column_stack((gx.ravel(), gy.ravel(), gz.ravel()))
-    _, proj_src = src.closest_points(lattice)
-    p_in = np.all((proj_src >= bmin) & (proj_src <= bmax), axis=1)
-    if np.any(p_in):
-        parts.append(proj_src[p_in])
+        # Bound 1: global 1-Lipschitz bound R_T - s(c, dst).
+        ub_lip = radii - sd_c
+        thresh = _prune_thresh()
+        keep1 = ub_lip > thresh
+        if not np.any(keep1):
+            return (
+                np.empty((0, 3, 3), dtype=np.float64),
+                np.empty((0,), dtype=np.float64),
+                np.empty((0,), dtype=np.int32),
+            )
 
-    if not parts:
-        return np.empty((0, 3), dtype=np.float64)
-    return np.vstack(parts)
+        surv_tris = tris[keep1]
+        surv_lip = ub_lip[keep1]
+        surv_tri_ids = tri_c[keep1]
+        surv_in = inside_c[keep1]
+        surv_dep = depths[keep1]
 
+        # Bound 2: exact convex-triangle bound max_{i=0..2} d(v_i, T_dst(c)) eliminates flat plateaus.
+        ub_conv = _convex_triangle_dist_upper_bound(surv_tris, dst, surv_tri_ids)
+        ub = np.minimum(surv_lip, ub_conv)
 
-def _overlap_edge_witness_points(
-    accel_a: _MeshQueryAccel,
-    accel_b: _MeshQueryAccel,
-    ov_min: np.ndarray,
-    ov_max: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute closest point pairs for edges of A and B intersecting the overlap AABB."""
-    pad = 1e-9
-    bmin = ov_min - pad
-    bmax = ov_max + pad
-    ea_idx = np.nonzero(np.all((accel_a.edge_min <= bmax) & (accel_a.edge_max >= bmin), axis=1))[0]
-    eb_idx = np.nonzero(np.all((accel_b.edge_min <= bmax) & (accel_b.edge_max >= bmin), axis=1))[0]
-    if len(ea_idx) == 0 or len(eb_idx) == 0:
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+        keep2 = ub > thresh
+        if not np.any(keep2):
+            return (
+                np.empty((0, 3, 3), dtype=np.float64),
+                np.empty((0,), dtype=np.float64),
+                np.empty((0,), dtype=np.int32),
+            )
 
-    n_pairs = len(ea_idx) * len(eb_idx)
-    if n_pairs > _EDGE_PAIR_EXACT_LIMIT:
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+        surv_tris = surv_tris[keep2]
+        ub = ub[keep2]
+        surv_in = surv_in[keep2]
+        surv_dep = surv_dep[keep2]
 
-    ga = np.repeat(ea_idx, len(eb_idx))
-    gb = np.tile(eb_idx, len(ea_idx))
-    c1, c2, _ = _closest_points_segments_pairs(
-        accel_a.edge_p[ga],
-        accel_a.edge_q[ga],
-        accel_b.edge_p[gb],
-        accel_b.edge_q[gb],
+        # Exact connectedness pruning: exterior triangle (centroid outside dst) that does not
+        # intersect any triangle of S_dst cannot contain any point inside int(Omega_dst).
+        ext_mask = ~surv_in
+        if np.any(ext_mask):
+            ext_idx = np.nonzero(ext_mask)[0]
+            hits = _triangles_may_intersect_mesh(surv_tris[ext_idx], dst)
+            keep3 = np.ones(len(surv_tris), dtype=bool)
+            keep3[ext_idx[~hits]] = False
+            if not np.any(keep3):
+                return (
+                    np.empty((0, 3, 3), dtype=np.float64),
+                    np.empty((0,), dtype=np.float64),
+                    np.empty((0,), dtype=np.int32),
+                )
+            surv_tris = surv_tris[keep3]
+            ub = ub[keep3]
+            surv_dep = surv_dep[keep3]
+
+        return surv_tris, ub, surv_dep
+
+    # Seed from exact vertices of src inside dst AABB (immediately hits vertex peaks).
+    _update_from_points(src.used_vertices)
+
+    # Conservative exact filter: triangles whose AABB cannot touch dst AABB have zero interior points.
+    t_ov = np.all((src.tri_min <= dst.bbox_max) & (src.tri_max >= dst.bbox_min), axis=1)
+    if not np.any(t_ov):
+        return best_depth, best_src_pt, best_dst_pt
+
+    init_tris = np.stack((src.v0[t_ov], src.v1[t_ov], src.v2[t_ov]), axis=1)
+    pool_tris, pool_ubs, pool_depths = _eval_batch_with_depths(
+        init_tris, np.zeros(len(init_tris), dtype=np.int32)
     )
-    return c1, c2
+
+    for _ in range(_BNB_MAX_ITERS):
+        if len(pool_tris) == 0:
+            break
+
+        thresh = _prune_thresh()
+        alive = (pool_ubs > thresh) & (pool_depths < _BNB_MAX_DEPTH)
+        if not np.any(alive):
+            break
+        pool_tris = pool_tris[alive]
+        pool_ubs = pool_ubs[alive]
+        pool_depths = pool_depths[alive]
+
+        # Pop highest-upper-bound batch (best-first batched BnB guarantees fast convergence).
+        if len(pool_tris) <= _BNB_BATCH_TRIS:
+            batch_tris = pool_tris
+            batch_depths = pool_depths
+            pool_tris = np.empty((0, 3, 3), dtype=np.float64)
+            pool_ubs = np.empty((0,), dtype=np.float64)
+            pool_depths = np.empty((0,), dtype=np.int32)
+        else:
+            split_idx = len(pool_tris) - _BNB_BATCH_TRIS
+            part = np.argpartition(pool_ubs, split_idx)
+            keep_idx = part[:split_idx]
+            pop_idx = part[split_idx:]
+            batch_tris = pool_tris[pop_idx]
+            batch_depths = pool_depths[pop_idx]
+            pool_tris = pool_tris[keep_idx]
+            pool_ubs = pool_ubs[keep_idx]
+            pool_depths = pool_depths[keep_idx]
+
+        children, mids = _subdivide_triangles_1to4(batch_tris)
+        # Sample deduplicated edge midpoints so edge/ridge peaks converge immediately.
+        clean_mids = mids.copy()
+        clean_mids[clean_mids == 0.0] = 0.0
+        uniq_mids = np.unique(clean_mids, axis=0)
+        _update_from_points(uniq_mids)
+
+        child_depths = np.tile(batch_depths + 1, 4)
+        new_tris, new_ubs, new_deps = _eval_batch_with_depths(children, child_depths)
+        if len(new_tris) > 0:
+            if len(pool_tris) == 0:
+                pool_tris = new_tris
+                pool_ubs = new_ubs
+                pool_depths = new_deps
+            else:
+                pool_tris = np.concatenate((pool_tris, new_tris), axis=0)
+                pool_ubs = np.concatenate((pool_ubs, new_ubs), axis=0)
+                pool_depths = np.concatenate((pool_depths, new_deps), axis=0)
+
+    return best_depth, best_src_pt, best_dst_pt
 
 
 def _marching_triangles_contact_fraction(
@@ -993,8 +1211,9 @@ def _compute_contact_area_mm2(
 ) -> float:
     """Compute crown surface area (mm^2) where ``signed_distance(p, other) <= tol``.
 
-    Uses exact 1-Lipschitz centroid-radius bounds for definite accept/reject,
-    conservative AABB pruning, adaptive 1-to-4 subdivision of uncertain boundary
+    Uses exact 1-Lipschitz centroid-radius bounds AND exact convex-triangle
+    upper bounds for definite accept/reject, conservative AABB pruning,
+    adaptive 1-to-4 subdivision up to depth 12 for coarse boundary-straddling
     triangles, and exact linear level-set clipping on leaf triangles.
     """
     tol_eff = tol + _CONTACT_AREA_EPS
@@ -1008,8 +1227,11 @@ def _compute_contact_area_mm2(
     if not np.any(init_mask):
         return 0.0
 
-    # Active triangles as (K, 3, 3) vertex coordinates.
+    # Target leaf radius scales with tol while remaining fine enough to capture sub-mm patches on coarse faces.
+    r_target = min(0.025, max(tol * 0.25, 0.005))
+
     active = np.stack((crown.v0[init_mask], crown.v1[init_mask], crown.v2[init_mask]), axis=1)
+    leaf_chunks: list[np.ndarray] = []
     area_acc = 0.0
 
     for depth in range(_CONTACT_SUBDIV_MAX_DEPTH + 1):
@@ -1038,45 +1260,72 @@ def _compute_contact_area_mm2(
         )
         areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
 
-        sd_c, _, _ = other.signed_distances(centroids)
+        sd_c, _, _, tri_c = other.signed_distances_with_tri(centroids)
 
-        # Signed distance is globally 1-Lipschitz: |s(x) - s(c)| <= ||x - c|| <= radius.
+        # Exact 1-Lipschitz bounds: |s(x) - s(c)| <= ||x - c|| <= radius.
         def_accept = (sd_c + radii) <= tol_eff
         def_reject = (sd_c - radii) > tol_eff
+
+        # Exact convex-triangle upper bound: s(x) <= d(x, S_other) <= max_i d(v_i, T_other(c)).
+        # Instantly accepts flush/parallel interior sub-triangles without over-subdivision.
+        rem_mask = ~(def_accept | def_reject)
+        if np.any(rem_mask):
+            ub_conv = _convex_triangle_dist_upper_bound(active[rem_mask], other, tri_c[rem_mask])
+            conv_accept = ub_conv <= tol_eff
+            if np.any(conv_accept):
+                rem_idx = np.nonzero(rem_mask)[0]
+                def_accept[rem_idx[conv_accept]] = True
 
         if np.any(def_accept):
             area_acc += float(np.sum(areas[def_accept]))
 
         uncertain = ~(def_accept | def_reject)
-        active = active[uncertain]
-        if len(active) == 0:
+        if not np.any(uncertain):
+            active = np.empty((0, 3, 3), dtype=np.float64)
             break
 
-        if depth < _CONTACT_SUBDIV_MAX_DEPTH and len(active) * 4 <= _CONTACT_MAX_ACTIVE_TRIS:
-            a0 = active[:, 0, :]
-            a1 = active[:, 1, :]
-            a2 = active[:, 2, :]
-            m01 = 0.5 * (a0 + a1)
-            m12 = 0.5 * (a1 + a2)
-            m20 = 0.5 * (a2 + a0)
+        u_tris = active[uncertain]
+        u_radii = radii[uncertain]
+        u_areas = areas[uncertain]
 
-            t0 = np.stack((a0, m01, m20), axis=1)
-            t1 = np.stack((m01, a1, m12), axis=1)
-            t2 = np.stack((m20, m12, a2), axis=1)
-            t3 = np.stack((m01, m12, m20), axis=1)
-            active = np.concatenate((t0, t1, t2, t3), axis=0)
-        else:
+        if depth == _CONTACT_SUBDIV_MAX_DEPTH:
+            leaf_chunks.append(u_tris)
+            active = np.empty((0, 3, 3), dtype=np.float64)
             break
 
-    # Evaluate remaining leaf boundary triangles via exact linear level-set clipping.
+        # Stop refining triangles that are already fine enough; keep subdividing coarse straddlers.
+        need_refine = (u_radii > r_target) & (u_areas > _CONTACT_MIN_LEAF_AREA_MM2)
+        if np.any(~need_refine):
+            leaf_chunks.append(u_tris[~need_refine])
+
+        refine_tris = u_tris[need_refine]
+        refine_areas = u_areas[need_refine]
+        if len(refine_tris) == 0:
+            active = np.empty((0, 3, 3), dtype=np.float64)
+            break
+
+        max_split = _CONTACT_MAX_ACTIVE_TRIS // 4
+        if len(refine_tris) > max_split:
+            # Respect memory/time budget by refining the largest-area straddlers and clipping the rest.
+            split_idx = len(refine_tris) - max_split
+            part = np.argpartition(refine_areas, split_idx)
+            leaf_chunks.append(refine_tris[part[:split_idx]])
+            refine_tris = refine_tris[part[split_idx:]]
+
+        active, _ = _subdivide_triangles_1to4(refine_tris)
+
     if len(active) > 0:
-        v0 = active[:, 0, :]
-        v1 = active[:, 1, :]
-        v2 = active[:, 2, :]
+        leaf_chunks.append(active)
+
+    # Evaluate all leaf boundary triangles via exact linear level-set clipping.
+    if leaf_chunks:
+        leaves = np.concatenate(leaf_chunks, axis=0)
+        v0 = leaves[:, 0, :]
+        v1 = leaves[:, 1, :]
+        v2 = leaves[:, 2, :]
         areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
 
-        all_verts = active.reshape(-1, 3)
-        # Deduplicate shared sub-triangle vertices before querying signed distance.
+        all_verts = leaves.reshape(-1, 3)
         clean_verts = all_verts.copy()
         clean_verts[clean_verts == 0.0] = 0.0
         uniq_verts, inv = np.unique(clean_verts, axis=0, return_inverse=True)
@@ -1123,7 +1372,7 @@ def _compute_contact_validated(
             best_crown_pt = edge_pa
             best_other_pt = edge_pb
 
-    # 2. Exact two-sided penetration check (only needed if AABBs strictly overlap).
+    # 2. Exact two-sided SE(3)-invariant penetration depth via 1-Lipschitz triangle BnB.
     ov_min = np.maximum(accel_a.bbox_min, accel_b.bbox_min)
     ov_max = np.minimum(accel_a.bbox_max, accel_b.bbox_max)
     aabbs_overlap = bool(np.all(ov_min < ov_max))
@@ -1133,35 +1382,19 @@ def _compute_contact_validated(
     pen_other_pt: np.ndarray | None = None
 
     if aabbs_overlap:
-        ex_a, ex_b = _overlap_edge_witness_points(accel_a, accel_b, ov_min, ov_max)
-
         # Side 1: crown surface points strictly inside other solid.
-        cands_a = _collect_penetration_candidates(accel_a, accel_b, ov_min, ov_max, ex_a)
-        if len(cands_a) > 0:
-            sd_a, closest_on_b, inside_b = accel_b.signed_distances(cands_a)
-            if np.any(inside_b):
-                in_idx = np.nonzero(inside_b)[0]
-                depths = -sd_a[in_idx]
-                k = int(np.argmax(depths))
-                depth_a = float(depths[k])
-                if depth_a > max_pen:
-                    max_pen = depth_a
-                    pen_crown_pt = cands_a[in_idx[k]].copy()
-                    pen_other_pt = closest_on_b[in_idx[k]].copy()
+        depth_a, src_a, dst_b = _max_penetration_bnb(accel_a, accel_b, initial_depth=0.0)
+        if depth_a > max_pen and src_a is not None and dst_b is not None:
+            max_pen = depth_a
+            pen_crown_pt = src_a
+            pen_other_pt = dst_b
 
-        # Side 2: other surface points strictly inside crown solid.
-        cands_b = _collect_penetration_candidates(accel_b, accel_a, ov_min, ov_max, ex_b)
-        if len(cands_b) > 0:
-            sd_b, closest_on_a, inside_a = accel_a.signed_distances(cands_b)
-            if np.any(inside_a):
-                in_idx = np.nonzero(inside_a)[0]
-                depths = -sd_b[in_idx]
-                k = int(np.argmax(depths))
-                depth_b = float(depths[k])
-                if depth_b > max_pen:
-                    max_pen = depth_b
-                    pen_crown_pt = closest_on_a[in_idx[k]].copy()
-                    pen_other_pt = cands_b[in_idx[k]].copy()
+        # Side 2: other surface points strictly inside crown solid (pruned against Side 1 best).
+        depth_b, src_b, dst_a = _max_penetration_bnb(accel_b, accel_a, initial_depth=max_pen)
+        if depth_b > max_pen and src_b is not None and dst_a is not None:
+            max_pen = depth_b
+            pen_crown_pt = dst_a
+            pen_other_pt = src_b
 
     if max_pen > _SURFACE_EPS and pen_crown_pt is not None and pen_other_pt is not None:
         penetrating = True
