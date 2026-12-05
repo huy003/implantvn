@@ -126,9 +126,16 @@ def _is_ai(who: object) -> bool:
     return False
 
 
-def _load_reviewers(path: Path | None = None) -> frozenset[str]:
+def _load_reviewers(path: Path | str | None = None) -> frozenset[str]:
     """Đọc danh sách người duyệt từ config/reviewers.json (fail closed nếu thiếu/hỏng)."""
-    target = _REVIEWERS_PATH if path is None else Path(path)
+    if path is None:
+        target = _REVIEWERS_PATH
+    elif isinstance(path, (str, Path)):
+        if isinstance(path, str) and not path.strip():
+            raise DecisionError(f"đường dẫn danh sách người duyệt không hợp lệ: {path!r}")
+        target = Path(path)
+    else:
+        raise DecisionError(f"đường dẫn danh sách người duyệt không hợp lệ: {path!r}")
     try:
         raw_text = target.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -151,14 +158,20 @@ def _load_reviewers(path: Path | None = None) -> frozenset[str]:
     return frozenset(reviewers)
 
 
-def _validate_reviewer(who: object, *, err_cls=DecisionError, context: str = "người duyệt") -> str:
+def _validate_reviewer(
+    who: object,
+    *,
+    err_cls=DecisionError,
+    context: str = "người duyệt",
+    reviewers_path: Path | str | None = None,
+) -> str:
     """Kiểm tra người duyệt theo cả 2 lớp: danh sách cấm AI và allowlist config/reviewers.json."""
     if not isinstance(who, str) or not who.strip() or who != who.strip():
         raise err_cls(f"{context} phải là tên người duyệt hợp lệ (không rỗng, không phải AI/agent)")
     if _is_ai(who):
         raise err_cls(f"{context} {who!r} bị từ chối: AI/agent không được duyệt")
     try:
-        allowed = _load_reviewers()
+        allowed = _load_reviewers(reviewers_path)
     except DecisionError as exc:
         raise err_cls(str(exc)) from exc
     if who not in allowed:

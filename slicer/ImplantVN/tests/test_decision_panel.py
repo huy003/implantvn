@@ -657,6 +657,66 @@ def test_decision_panel_has_no_duplicate_reviewer_parser_or_validator() -> None:
     assert "_validate_reviewer" in src
 
 
+def test_decision_panel_does_not_mutate_module_reviewers_path_or_define_lock(
+    tmp_path: Path,
+) -> None:
+    src_path = _EXT_DIR / "decision_panel.py"
+    src = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(src_path), feature_version=(3, 9))
+
+    defined_names = set()
+    assigned_attrs = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined_names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defined_names.add(target.id)
+                elif isinstance(target, ast.Attribute):
+                    assigned_attrs.add(target.attr)
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name):
+                defined_names.add(node.target.id)
+            elif isinstance(node.target, ast.Attribute):
+                assigned_attrs.add(node.target.attr)
+
+    assert "_use_reviewers_path" not in defined_names
+    assert "_REVIEWERS_PATH_LOCK" not in defined_names
+    assert "_REVIEWERS_PATH" not in assigned_attrs
+    assert not hasattr(dp, "_use_reviewers_path")
+    assert not hasattr(dp, "_REVIEWERS_PATH_LOCK")
+
+    orig_global = decision_model._REVIEWERS_PATH
+    custom_reviewers = tmp_path / "panel_reviewers.json"
+    custom_reviewers.write_text(
+        json.dumps({"schema_version": "1.0", "reviewers": ["BS. Phạm Mai Tài"]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    ok, err = verify_clinician_identity("BS. Phạm Mai Tài", custom_reviewers)
+    assert ok is True, err
+    assert decision_model._REVIEWERS_PATH == orig_global
+
+    presenter, kb, _, _ = _setup_case(
+        tmp_path / "case_reject_custom",
+        clinician_id="BS. Phạm Mai Tài",
+        reviewers_config_path=custom_reviewers,
+    )
+    assert presenter.clinician_authorized is True
+    assert decision_model._REVIEWERS_PATH == orig_global
+
+    out = presenter.reject_all(
+        "BS. Phạm Mai Tài",
+        overall_code="bone_volume",
+        overall_text="Thiếu xương nặng, cần ghép thì 1",
+    )
+    assert out["verdict"] == "rejected_all"
+    assert out["reviewer"] == "BS. Phạm Mai Tài"
+    assert decision_model._REVIEWERS_PATH == orig_global
+    kb.verify()
+
+
 # ---------------------------------------------------------------------------
 # Reject All flow (C11)
 # ---------------------------------------------------------------------------
