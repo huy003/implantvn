@@ -1,6 +1,6 @@
 # CURRENT_STATE.md — tiến độ thật (Lead kiểm bằng code + test, 05/12/2026)
 
-`main` = commit sau `3a91335`. **pytest: 85 passed, 0 xfailed** (Python 3.13, container của Lead, trên bản tích hợp đúng các file đang ở `main`). `compileall` sạch với Python 3.10.12. **Mọi kết quả là synthetic. Chưa có gì chạy trên Windows hay ca thật.**
+`main` = merge sóng 1 (05/12, sau `3883b7a`). **pytest: 610 passed, 55 xfailed** (55 xfail = contract chờ A2-04, A3-03), chạy độc lập trong container của Lead trên cây code trùng sha256 với `main`. Code `ivn/` quét không thấy cú pháp chỉ-3.10 (yêu cầu Python 3.9 cho Slicer 5.8). **Mọi kết quả là synthetic. Chưa có gì chạy trên Windows hay ca thật.**
 
 Mức: **①** đã implement + có test chạy đạt · **②** đã implement, chưa test · **③** mới có thiết kế/tài liệu · **④** chưa có gì · **⑤** có lỗi đã biết / chưa xác minh.
 
@@ -9,25 +9,25 @@ Mức: **①** đã implement + có test chạy đạt · **②** đã implement
 | F | Module | Mức | Bằng chứng | Còn thiếu / lỗi |
 |---|---|---|---|---|
 | F01 | `ivn/geom/dicom_io.py` ingest CBCT | ① | 8 test trong `tests/geom/test_geometry.py` (sắp lát theo vị trí, thiếu lát, trộn series, orientation, tay trái) | Chưa chạy DICOM thật; chưa đọc được series nén (JPEG2000) — chưa kiểm |
-| F01 | `ivn/case_store.py` hồ sơ ca, hash, quét tag định danh | ① (merge 05/12 từ `wp/01c`, Neon) | 11 contract + extra test | ⑤ giữ tên file gốc khi copy vào `raw/` (có thể chứa tên bệnh nhân) → A1-02; không phát hiện chữ in trên ảnh nếu thiếu tag |
-| F01 | `ivn/mesh_qc.py` QC mesh IOS/bite | ① (merge từ `wp/01b`, Neon) | 8 test, đáp án giải tích | Chưa có bộ đọc STL/PLY/OBJ → A1-04; biên đơn vị 15–200 mm là `THAM_SO_MO` |
-| F02 | Pano + FDI | ④ | — | A2-05 nghiên cứu |
-| F03 | Slicer extension | ③ | `slicer/README.md` chỉ 1 dòng; SPEC chưa viết (I007) | A9 |
-| F04 | Segmentation (DentalSegmentator), xoang | ④ | `THIRD_PARTY.md` có commit tham chiếu; chưa có `seg_runner.py`, `sinus.py` | A2 |
-| F05 | Clearance, width profile | ① | test giải tích: clearance sai 0.15 mm, collision kể cả cấu trúc nằm trong thân implant | ⑤ mask cùng shape khác affine KHÔNG bị chặn; full-volume EDT; width trả 0.0 khi trục ngoài xương → A4-01/02/03 |
-| F06 | Form chất lượng xương | ③ thư I012 | — | A9-03 |
-| F07 | Registration IOS–CBCT–bite | ④ | `ivn/reg.py` không tồn tại | A3 — rủi ro cao nhất |
+| F01 | `ivn/case_store.py` hồ sơ ca, hash, quét tag định danh | ① (+A1-02 05/12) | contract + extra test | Tên file gốc đã thay bằng `slice_NNNN`/`<kind>`; `original_name_sha256` chưa có salt → A8-02; không phát hiện chữ in trên ảnh |
+| F01 | `ivn/mesh_qc.py` QC mesh IOS/bite | ① + `ivn/mesh_io.py` (A1-04) | test giải tích + round-trip 3 định dạng | biên đơn vị 15–200 mm là `THAM_SO_MO` |
+| F02 | Pano + FDI | ③ | `docs/research/A2-05_pano_fdi.md` | chưa có WP code |
+| F03 | Slicer extension | ③ | SPEC `docs/specs/WP03_slicer_shell_SPEC.md` (v0) | A9-04 |
+| F04 | Segmentation (DentalSegmentator), xoang | ③ | ghi chú I009; phantom + contract xoang (11 xfail), `ivn/sinus.py` là stub | A2-02, A2-04 |
+| F05 | Clearance, width profile | ① | + `tests/geom/test_grid.py` (A4-01); Lead thử: lệch 0.25 mm bị chặn, width 20.0 mm đúng đáp án | ⑤ ndarray trần vẫn chạy (cảnh báo); full-volume EDT → A4-02 |
+| F06 | Form chất lượng xương | ① | `ivn/bone_quality.py` + test (A9-03) | — |
+| F07 | Registration IOS–CBCT–bite | ③ | phantom IOS + contract đã duyệt (44 xfail), `ivn/reg.py` là stub | A3-03 — rủi ro cao nhất |
 | F08 | Mão ảo + tiếp xúc | ④ | — | A5-03 |
-| F09 | Planner | ③ thư I005 (SPEC chưa viết) | — | A5 |
-| F09/F12 | **Decision Engine** `ivn/decision/` | ① **nháp của Lead, chưa ai kiểm** | 31 test contract DE-01/02 | A7-01 kiểm độc lập (Carbon + Neon) |
+| F09 | Planner | ③ | SPEC `docs/specs/WP09_planner_SPEC.md` (v0); catalog `ivn/catalog.py` ① | A5-04 |
+| F09/F12 | **Decision Engine** `ivn/decision/` | ⑤ nháp của Lead | 31 test DE; I014R + I014N tìm nhiều lỗi chặn | A7-01F |
 | F10 | Deficit map | ① | test giải tích | — |
 | F11 | Thể tích ghép (occupancy) | ① | sai 2.6% trên phantom 72 mm³ (đếm tâm voxel sai +22%) | ⑤ `rasterize_occupancy` và `planned_augmentation` vẫn cấp phát mảng float32 toàn volume (~400 MB/10⁸ voxel) → A4-02 |
 | F11 | Nâng xoang `sinus_lift.py` | ④ | — | A6 |
 | F12 | `ivn/options.py` | ④ | — | A7-03 |
-| F12/F14 | **Expert Knowledge Base** `ivn/knowledge/` | ① nháp của Lead, chưa kiểm | trong 31 test DE | A7-01; báo cáo A8-01 |
+| F12/F14 | **Expert Knowledge Base** `ivn/knowledge/` | ⑤ nháp của Lead | như trên | A7-01F, rồi A8-01 |
 | F13 | `ivn/cost.py` | ① (merge từ `wp/13`, Neon) | 12 test, Lead thử thêm làm tròn 0.5 cc | Bảng giá thật của phòng khám chưa có |
 | F14 | `review.py`, `report_guard.py` | ① | 6 test | — |
-| F14 | Schema, PDF, giải thích LLM | ③ thư I011 / ④ | — | A9 |
+| F14 | Schema ① (A9-02); PDF, giải thích LLM ④ | `ivn/schema_validate.py` + test | A9-06, A9-07 |
 | — | `scripts/workstation_check.py` | ② | chưa chạy trên máy trạm | Huy chạy (A10-04) |
 | — | Dispatcher `outputs/agent_mailbox/tools/` | ② | chưa chạy; `QUEUE.jsonl` trống | Tùy chọn (`HANDOFF.md` §4) |
 
@@ -36,12 +36,12 @@ Mức: **①** đã implement + có test chạy đạt · **②** đã implement
 | Lỗi | Trạng thái | Bằng chứng |
 |---|---|---|
 | Collision bỏ sót cấu trúc nằm trong thể tích implant | **Đã sửa** | `_structure_inside_implant` (`ivn/geom/geometry.py`); test `test_structure_fully_inside_implant_is_collision` |
-| Mask cùng shape nhưng khác affine | **CÒN** | `_check_grid` chỉ so shape + dtype; mask là `ndarray` trần, không mang affine. `test_grid_mismatch_refused` chỉ thử khác shape. DECISIONS 04/12 "kiểm tra affine tường minh" là ở bước ingest DICOM, không phải ở mask → A4-01 |
+| Mask cùng shape nhưng khác affine | **Đã sửa với LabelMap/affine (A4-01)**; ndarray trần còn chạy kèm cảnh báo → A4-02 | Trước đây: `_check_grid` chỉ so shape + dtype; mask là `ndarray` trần, không mang affine. `test_grid_mismatch_refused` chỉ thử khác shape. DECISIONS 04/12 "kiểm tra affine tường minh" là ở bước ingest DICOM, không phải ở mask → A4-01 |
 | Sai số voxel khi tính thể tích ghép | **Đã sửa có điều kiện** | occupancy supersampled; nếu truyền mask bool thì vẫn đếm tâm voxel (được ghi trong docstring) |
 | Supersampling toàn volume gây quá tải | **Sửa một phần** | vòng lặp chỉ chạy trong bbox, nhưng mảng kết quả `occ`, và `tgt`/`frac` trong `planned_augmentation`, cùng EDT trong `clearance_to_structure` vẫn tính trên toàn volume → A4-02 |
 | LPS/RAS, PixelSpacing, transform | **Đúng trên synthetic** | PixelSpacing đọc (hàng, cột) đúng chuẩn; affine kiểm trực chuẩn + thuận tay phải; LPS↔RAS chỉ qua `ivn.frames`; test lật trục cho cùng số đo. Chưa thử với dữ liệu Slicer/RAS thật |
-| Registration chưa kiểm chứng trên ca thật | **Chưa có code** | không có `ivn/reg.py` |
-| Decision Engine + Knowledge Base của Lead | **Chưa kiểm độc lập** | Lead tự viết 04–05/12 → không tự duyệt; A7-01 |
+| Registration chưa kiểm chứng trên ca thật | **Contract đã duyệt, chưa có code** | A3-03 |
+| Decision Engine + Knowledge Base của Lead | **Đã kiểm độc lập: CHANGES-REQUESTED** | `to_claude/I014R_DONE.md`, `I014N_DONE.md` → A7-01F |
 
 ## 3. Mâu thuẫn tài liệu đã phát hiện (đã xử lý hoặc gắn cảnh báo)
 1. `outputs/agent_mailbox/STATE.md`, `LEAD_HANDOFF.md` ghi "chưa agent nào nhận việc", nhưng repo có 3 nhánh `wp/13`, `wp/01b`, `wp/01c` Gemini đã làm xong từ 04/12 (thư DONE ghi "TIẾP: Astra kiểm") → Lead kiểm + merge 05/12.
