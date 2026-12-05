@@ -15,9 +15,10 @@ import uuid
 from pathlib import Path
 
 import numpy as np
-import pydicom
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+
+from .dicom_write import write_dicom
 
 BOX_MIN = np.array([-20.0, -20.0, -45.0])
 BOX_MAX = np.array([20.0, 20.0, -15.0])
@@ -112,5 +113,5 @@ def write_phantom(out_dir, *, row_dir=(1, 0, 0), col_dir=(0, 1, 0), spacing=(0.3
         ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
         ds.RescaleSlope, ds.RescaleIntercept = 1, 0
         ds.PixelData = img[k].tobytes()
-        pydicom.dcmwrite(out / f"{uuid.uuid4().hex}.dcm", ds, enforce_file_format=True)
+        write_dicom(out / f"{uuid.uuid4().hex}.dcm", ds)
     return {"affine": aff, "shape": shape, "spacing": spacing}

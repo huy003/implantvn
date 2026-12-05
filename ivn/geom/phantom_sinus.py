@@ -26,9 +26,10 @@ import uuid
 from pathlib import Path
 
 import numpy as np
-import pydicom
 from pydicom.dataset import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+
+from .dicom_write import write_dicom
 
 from .phantom import voxel_world
 
@@ -250,7 +251,7 @@ def write_sinus_phantom(
         ds.RescaleSlope = 1
         ds.RescaleIntercept = 0
         ds.PixelData = img[k].tobytes()
-        pydicom.dcmwrite(out / f"{uuid.uuid4().hex}.dcm", ds, enforce_file_format=True)
+        write_dicom(out / f"{uuid.uuid4().hex}.dcm", ds)
 
     return {
         "gt_rbh_mm": float(GT_RBH_MM),
