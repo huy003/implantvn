@@ -6,6 +6,8 @@ Nguyên tắc:
 - File gốc copy vào ``raw/`` là bất biến; ``raw/manifest.json`` lưu SHA-256; không ghi đường dẫn
   thư mục bên ngoài của máy phòng khám vào manifest/log (tránh lộ tên bệnh nhân trong đường dẫn).
 - ``audit.log`` ghi dạng JSONL append-only.
+- ``.case_salt`` lưu salt bí mật 32 byte cục bộ theo ca (chỉ trên máy trạm, không ghi vào
+  ``raw/manifest.json`` hay ``audit.log``) để tính HMAC-SHA256 cho ``original_name_sha256``.
 - ``scan_dicom_identifiers`` không bao giờ in giá trị định danh thô (PHI) ra kết quả hay log.
 """
 from __future__ import annotations
@@ -15,6 +17,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,9 +26,16 @@ import pydicom
 
 SOURCE_KINDS = ("cbct_dicom", "pano", "ios_upper", "ios_lower", "bite")
 PANO_SOURCES = ("radiograph", "cbct_reconstruction")
+CASE_SALT_FILENAME = ".case_salt"
+DEFAULT_KB_FILENAME = "ekb.jsonl"
 
-_CASE_ID_RE = re.compile(r"^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*$")
+_CASE_ID_RE = re.compile(r"\AIVN-[A-Z0-9]+(?:-[A-Z0-9]+)*\Z")
+_MAX_CASE_REF_LEN = 64
 _CASE_SUBDIRS = ("raw", "derived", "plan", "exports")
+_CASE_SALT_BYTES = 32
+_CASE_SALT_HEX_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
+_CASE_SALT_MAX_FILE_BYTES = 256
+_KB_FILENAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _HASH_CHUNK_BYTES = 1 << 20
 _COMPOUND_EXTS = (".nii.gz", ".tar.gz")
 _SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,16}$")
@@ -144,6 +154,125 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _hmac_sha256_text(salt_bytes: bytes, text: str) -> str:
+    return hmac.new(salt_bytes, text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _create_case_salt(case_dir: Path) -> None:
+    """Tạo salt bí mật 32 byte cục bộ cho ca tại ``<case_dir>/.case_salt`` (0o600 trên POSIX)."""
+    salt_hex = secrets.token_hex(_CASE_SALT_BYTES)
+    salt_path = case_dir / CASE_SALT_FILENAME
+    if os.name == "posix":
+        fd = os.open(str(salt_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except Exception:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(salt_hex + "\n")
+        os.chmod(salt_path, 0o600)
+    else:
+        with salt_path.open("x", encoding="utf-8", newline="\n") as fh:
+            fh.write(salt_hex + "\n")
+
+
+def _load_case_salt(case_dir: Path) -> bytes:
+    """Đọc salt bí mật cục bộ của ca từ ``<case_dir>/.case_salt``. Fail closed nếu thiếu/hỏng."""
+    cdir = Path(case_dir)
+    if not cdir.is_dir():
+        raise CaseError("Thư mục ca không tồn tại")
+    salt_path = cdir / CASE_SALT_FILENAME
+    if salt_path.is_symlink():
+        raise CaseError("Từ chối symlink cho file salt bí mật của ca (.case_salt)")
+    if not salt_path.is_file():
+        raise CaseError("Thiếu file salt bí mật của ca (.case_salt)")
+    try:
+        size = salt_path.stat().st_size
+    except OSError as exc:
+        raise CaseError(f"Không kiểm tra được file salt bí mật của ca: {exc}") from exc
+    if size == 0 or size > _CASE_SALT_MAX_FILE_BYTES:
+        raise CaseError("File salt bí mật của ca (.case_salt) rỗng hoặc kích thước bất thường")
+    try:
+        raw = salt_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CaseError(f"Không đọc được file salt bí mật của ca (.case_salt): {exc}") from exc
+    if not _CASE_SALT_HEX_RE.fullmatch(raw):
+        raise CaseError("File salt bí mật của ca (.case_salt) bị hỏng (phải gồm đúng 64 ký tự hex)")
+    return bytes.fromhex(raw)
+
+
+def compute_original_name_hash(case_dir: Path, name: str) -> str:
+    """Tính HMAC-SHA256 cho tên file/thư mục gốc bằng salt bí mật cục bộ của ca (.case_salt)."""
+    if not isinstance(case_dir, (str, os.PathLike)):
+        raise CaseError(f"case_dir phải là đường dẫn hợp lệ, không nhận {type(case_dir).__name__}")
+    if isinstance(case_dir, str) and not case_dir.strip():
+        raise CaseError("case_dir không được là chuỗi rỗng")
+    if not isinstance(name, str) or not name:
+        raise CaseError("name phải là chuỗi không rỗng")
+    salt_bytes = _load_case_salt(Path(case_dir))
+    return _hmac_sha256_text(salt_bytes, name)
+
+
+def case_knowledge_base_path(case_dir: Path, *, filename: str = DEFAULT_KB_FILENAME) -> Path:
+    """Trả đường dẫn kho tri thức ``<case_dir>/plan/<filename>`` sau khi kiểm tra hợp lệ.
+
+    Fail closed (CaseError) nếu ``case_dir`` không mang mã ca ``IVN-...`` hợp lệ (<=64 ký tự),
+    thiếu thư mục ``plan/``, là symlink, hoặc ``filename`` vượt ra ngoài ``plan/``.
+    """
+    if not isinstance(case_dir, (str, os.PathLike)):
+        raise CaseError(f"case_dir phải là đường dẫn hợp lệ, không nhận {type(case_dir).__name__}")
+    if isinstance(case_dir, str) and not case_dir.strip():
+        raise CaseError("case_dir không được là chuỗi rỗng")
+    if not isinstance(filename, str) or not _KB_FILENAME_RE.fullmatch(filename):
+        raise CaseError(
+            "Tên file kho tri thức không hợp lệ (chỉ nhận tên file đơn [A-Za-z0-9._-] trong plan/)"
+        )
+
+    cdir = Path(case_dir)
+    if cdir.is_symlink():
+        raise CaseError("Từ chối symlink làm thư mục ca")
+    if not cdir.is_dir():
+        raise CaseError("Thư mục ca không tồn tại")
+
+    cdir_resolved = cdir.resolve()
+    cid = cdir_resolved.name
+    if not _CASE_ID_RE.fullmatch(cid) or len(cid) > _MAX_CASE_REF_LEN:
+        raise CaseError(
+            "Tên thư mục ca không hợp lệ (phải khớp dạng IVN-[A-Z0-9-]+ và <=64 ký tự, không chứa tên bệnh nhân)"
+        )
+    if cdir.name not in ("", ".", ".."):
+        if not _CASE_ID_RE.fullmatch(cdir.name) or len(cdir.name) > _MAX_CASE_REF_LEN:
+            raise CaseError(
+                "Tên thư mục ca không hợp lệ (phải khớp dạng IVN-[A-Z0-9-]+ và <=64 ký tự, không chứa tên bệnh nhân)"
+            )
+        base_dir = cdir
+    else:
+        base_dir = cdir_resolved
+
+    plan_dir = base_dir / "plan"
+    if plan_dir.is_symlink():
+        raise CaseError("Từ chối symlink cho thư mục plan/")
+    if not plan_dir.is_dir():
+        raise CaseError("Thư mục ca thiếu thư mục con bắt buộc 'plan/'")
+
+    plan_resolved = plan_dir.resolve()
+    target = plan_dir / filename
+    if target.is_symlink():
+        raise CaseError("Từ chối symlink cho file kho tri thức")
+    if target.exists() and target.is_dir():
+        raise CaseError("Đường dẫn kho tri thức không được là thư mục")
+    target_resolved = (plan_resolved / filename).resolve()
+    try:
+        rel = target_resolved.relative_to(plan_resolved)
+    except ValueError as exc:
+        raise CaseError("Đường dẫn kho tri thức vượt ra ngoài plan/") from exc
+    if len(rel.parts) != 1 or target_resolved.parent != plan_resolved:
+        raise CaseError("Đường dẫn kho tri thức phải nằm trực tiếp trong plan/")
+
+    return target
+
+
 def _safe_ext(path: Path) -> str:
     """Trả phần mở rộng chữ thường an toàn (rỗng nếu không có hoặc chứa ký tự lạ)."""
     name_lower = path.name.lower()
@@ -233,6 +362,7 @@ def create_case(root: Path, case_id: str) -> Path:
     for sub in _CASE_SUBDIRS:
         (case_dir / sub).mkdir()
 
+    _create_case_salt(case_dir)
     _atomic_write_json(
         case_dir / "raw" / "manifest.json",
         {"case_id": cid, "created_at": _utc_now_iso(), "sources": []},
@@ -241,7 +371,7 @@ def create_case(root: Path, case_id: str) -> Path:
     return case_dir
 
 
-def _copy_directory_source(src_dir: Path, dest_dir: Path) -> tuple[list[dict], str, int, int]:
+def _copy_directory_source(src_dir: Path, dest_dir: Path, salt_bytes: bytes) -> tuple[list[dict], str, int, int]:
     if dest_dir.exists():
         raise CaseError(f"Thư mục nguồn đã tồn tại trong raw/, từ chối ghi đè: {dest_dir.name}")
     src_files: list[Path] = []
@@ -280,7 +410,7 @@ def _copy_directory_source(src_dir: Path, dest_dir: Path) -> tuple[list[dict], s
             "rel_path": dst_name,
             "sha256": file_hash,
             "size_bytes": size,
-            "original_name_sha256": _sha256_text(src_file.name),
+            "original_name_sha256": _hmac_sha256_text(salt_bytes, src_file.name),
             "filename_warning": bad_file or bad_dir,
         })
 
@@ -313,12 +443,15 @@ def register_source(case_dir: Path, kind: str, src: Path, *, pano_source: str | 
         raise CaseError("Từ chối đăng ký symlink làm nguồn gốc")
 
     manifest = _load_manifest(cdir)
+    salt_bytes = _load_case_salt(cdir)
     kind_dir = cdir / "raw" / kind
     registered_at = _utc_now_iso()
-    orig_name_sha256 = _sha256_text(src_path.name)
+    orig_name_sha256 = _hmac_sha256_text(salt_bytes, src_path.name)
 
     if src_path.is_dir():
-        file_records, agg_sha256, total_size, filename_warnings = _copy_directory_source(src_path, kind_dir)
+        file_records, agg_sha256, total_size, filename_warnings = _copy_directory_source(
+            src_path, kind_dir, salt_bytes
+        )
         stored_rel = kind_dir.relative_to(cdir).as_posix()
         record: dict = {
             "kind": kind,

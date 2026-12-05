@@ -38,7 +38,10 @@ from .corrections import REASON_CODES, changed_fields, plan_deltas
 
 SCHEMA_VERSION = 1
 VERDICTS = ("accepted", "edited", "rejected_all")
+DEFAULT_CASE_KB_FILENAME = "ekb.jsonl"
 _CASE_REF = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+_CASE_DIR_ID_RE = re.compile(r"\AIVN-[A-Z0-9]+(?:-[A-Z0-9]+)*\Z")
+_CASE_KB_FILENAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -200,6 +203,65 @@ class KnowledgeBase:
     def __init__(self, path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    @classmethod
+    def for_case(cls, case_dir: Path | str, *, filename: str = DEFAULT_CASE_KB_FILENAME) -> KnowledgeBase:
+        """Gắn kho tri thức vào ``<case_dir>/plan/<filename>`` của hồ sơ ca ``IVN-...``.
+
+        Fail closed (KnowledgeError) nếu ``case_dir`` không mang mã ca giả danh ``IVN-...``,
+        thiếu thư mục ``plan/``, là symlink, hoặc ``filename`` tìm cách vượt ra ngoài ``plan/``.
+        """
+        if not isinstance(case_dir, (str, os.PathLike)):
+            raise KnowledgeError(f"case_dir phải là đường dẫn hợp lệ, không nhận {type(case_dir).__name__}")
+        if isinstance(case_dir, str) and not case_dir.strip():
+            raise KnowledgeError("case_dir không được là chuỗi rỗng")
+        if not isinstance(filename, str) or not _CASE_KB_FILENAME_RE.fullmatch(filename):
+            raise KnowledgeError(
+                "filename không hợp lệ (chỉ nhận tên file đơn [A-Za-z0-9._-] nằm trực tiếp trong plan/)"
+            )
+
+        cdir = Path(case_dir)
+        if cdir.is_symlink():
+            raise KnowledgeError("từ chối symlink làm thư mục ca")
+        if not cdir.is_dir():
+            raise KnowledgeError("thư mục ca không tồn tại")
+
+        cdir_resolved = cdir.resolve()
+        case_id = cdir_resolved.name
+        if not _CASE_DIR_ID_RE.fullmatch(case_id) or not _CASE_REF.fullmatch(case_id):
+            raise KnowledgeError(
+                "tên thư mục ca phải là mã giả danh dạng IVN-[A-Z0-9-]+ (<=64 ký tự), không chứa tên bệnh nhân"
+            )
+        if cdir.name not in ("", ".", ".."):
+            if not _CASE_DIR_ID_RE.fullmatch(cdir.name) or not _CASE_REF.fullmatch(cdir.name):
+                raise KnowledgeError(
+                    "tên thư mục ca phải là mã giả danh dạng IVN-[A-Z0-9-]+ (<=64 ký tự), không chứa tên bệnh nhân"
+                )
+            base_dir = cdir
+        else:
+            base_dir = cdir_resolved
+
+        plan_dir = base_dir / "plan"
+        if plan_dir.is_symlink():
+            raise KnowledgeError("từ chối symlink cho thư mục plan/")
+        if not plan_dir.is_dir():
+            raise KnowledgeError("thư mục ca thiếu thư mục con bắt buộc 'plan/'")
+
+        plan_resolved = plan_dir.resolve()
+        target = plan_dir / filename
+        if target.is_symlink():
+            raise KnowledgeError("từ chối symlink cho file kho tri thức")
+        if target.exists() and target.is_dir():
+            raise KnowledgeError("đường dẫn kho tri thức không được là thư mục")
+        target_resolved = (plan_resolved / filename).resolve()
+        try:
+            rel = target_resolved.relative_to(plan_resolved)
+        except ValueError as exc:
+            raise KnowledgeError("đường dẫn kho tri thức vượt ra ngoài plan/") from exc
+        if len(rel.parts) != 1 or target_resolved.parent != plan_resolved:
+            raise KnowledgeError("đường dẫn kho tri thức phải nằm trực tiếp trong plan/")
+
+        return cls(target)
 
     # ---- ghi --------------------------------------------------------------
     def record_proposal(self, *, case_ref: str, site_fdi: int, candidates: list[Candidate],
