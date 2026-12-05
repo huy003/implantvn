@@ -154,7 +154,8 @@ def _validate_vec3(value: object, name: str) -> tuple[float, float, float]:
             raise SinusError(f"{name}: boolean or complex array is not allowed")
         if value.shape != (3,):
             raise SinusError(f"{name}: expected shape (3,), got {value.shape}")
-        items = (value[0].item(), value[1].item(), value[2].item())
+        raw = value.tolist()
+        items = (raw[0], raw[1], raw[2])
     else:
         try:
             seq = list(value)  # type: ignore[arg-type]
@@ -769,6 +770,11 @@ def implant_sinus_protrusion_mm(
         raise SinusError(
             f"rbh_result: expected ResidualBoneHeightResult or None, got {type(rbh_result).__name__}"
         )
+
+    rbh_val = _validate_finite_float(rbh_result.rbh_mm, "rbh_result.rbh_mm")
+    if rbh_val <= 0.0:
+        raise SinusError(f"rbh_result.rbh_mm must be > 0, got {rbh_val}")
+    _validate_vec3(rbh_result.crest_point_lps, "rbh_result.crest_point_lps")
 
     floor_tuple = _validate_vec3(
         rbh_result.sinus_floor_point_lps, "rbh_result.sinus_floor_point_lps"

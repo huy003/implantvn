@@ -740,3 +740,219 @@ def test_thin_1voxel_floor_oblique_rays_and_convention_distinction(
                 axial_height_to_structure(
                     bone_lm, s_lm, vol, rev_imp, error_budget_mm=0.5, structure_name="maxillary_sinus"
                 )
+
+
+def test_reversed_rays_1voxel_floor_bone_side_thin_stepped_and_lateral_fail_closed() -> None:
+    """A2-04cR BLOCKER-1 & BLOCKER-2 regression: 0 false passes on thin, stepped, and lateral-edge bone."""
+    def _assert_zero_rev_false_pass(vol: Volume, bone_lm: LabelMap, fl_lm: LabelMap, rays: list) -> None:
+        for site, axis in rays:
+            n = math.sqrt(axis[0] ** 2 + axis[1] ** 2 + axis[2] ** 2)
+            au = (axis[0] / n, axis[1] / n, axis[2] / n)
+            with pytest.raises(SinusError):
+                residual_bone_height(bone_lm, fl_lm, vol, site_lps=site, axis_lps=au, error_budget_mm=0.5)
+            imp = _make_implant_for_ray(site, au, length_mm=6.0)
+            with pytest.raises(GeometryError):
+                axial_height_to_structure(
+                    bone_lm, fl_lm, vol, imp, error_budget_mm=0.5, structure_name="maxillary_sinus"
+                )
+
+    # 1. Thin curved/flat bone (0.35 mm on sz=0.25; 0.50 & 0.70 mm on sz=0.40) + exact subcrestal sweep.
+    for sp, thick_mm, curved, seed in (
+        ((0.5, 0.5, 0.25), 0.35, False, 301),
+        ((0.5, 0.5, 0.25), 0.35, True, 302),
+        ((0.4, 0.4, 0.4), 0.50, True, 303),
+        ((0.4, 0.4, 0.4), 0.70, True, 304),
+    ):
+        shape = (60, 40, 40)
+        sx, sy, sz = sp
+        aff = np.diag([sx, sy, sz, 1.0])
+        aff[:3, 3] = [-10.0, -10.0, 0.0]
+        vol = Volume(np.zeros(shape, dtype=np.float32), aff, sp, f"THIN-{thick_mm}")
+        x, y, z = PS.voxel_world(aff, shape)
+        zf = 9.0 + (0.04 * x * x + 0.02 * y * y if curved else 0.0)
+        bone = (np.abs(x) <= 6.0) & (np.abs(y) <= 6.0) & (z >= zf - thick_mm) & (z <= zf)
+        fl_bone = bone & (z > zf - sz)
+        rng = np.random.default_rng(seed)
+        rays = [((-2.52, 1.33, float(pz)), (-0.126, -0.001, -0.992)) for pz in np.linspace(8.35, 8.80, 10)]
+        for _ in range(300):
+            px = float(rng.uniform(-3.0, 3.0))
+            py = float(rng.uniform(-3.0, 3.0))
+            pz = float(rng.uniform(8.2, 9.8))
+            tilt = math.radians(float(rng.uniform(0.0, 25.0)))
+            az = float(rng.uniform(0.0, 2.0 * math.pi))
+            rays.append(((px, py, pz), (math.sin(tilt) * math.cos(az), math.sin(tilt) * math.sin(az), -math.cos(tilt))))
+        _assert_zero_rev_false_pass(vol, LabelMap(bone, aff), LabelMap(fl_bone, aff), rays)
+
+    # 2. Stepped 1-to-2 voxel bone (k=20 on x<=0, k=20..21 on x>0, fl_bone = top voxel).
+    shape_s = (40, 40, 40)
+    aff_s = np.diag([0.4, 0.4, 0.4, 1.0])
+    aff_s[:3, 3] = [-8.0, -8.0, 0.0]
+    vol_s = Volume(np.zeros(shape_s, dtype=np.float32), aff_s, (0.4, 0.4, 0.4), "STEP-1TO2")
+    xs, ys, _zs = PS.voxel_world(aff_s, shape_s)
+    kk = np.arange(40)[:, None, None]
+    bone_s = ((np.abs(xs) <= 5.0) & (np.abs(ys) <= 5.0)) & (
+        ((xs <= 0.0) & (kk == 20)) | ((xs > 0.0) & ((kk == 20) | (kk == 21)))
+    )
+    fl_s = ((np.abs(xs) <= 5.0) & (np.abs(ys) <= 5.0)) & (
+        ((xs <= 0.0) & (kk == 20)) | ((xs > 0.0) & (kk == 21))
+    )
+    rng_s = np.random.default_rng(305)
+    rays_s = [((0.0643, 0.5253, 8.5850), (-0.0034, -0.0044, -0.999985))]
+    for _ in range(300):
+        px = float(rng_s.uniform(-1.5, 1.5))
+        py = float(rng_s.uniform(-2.0, 2.0))
+        pz = float(rng_s.uniform(7.8, 9.0))
+        tilt = math.radians(float(rng_s.uniform(0.0, 25.0)))
+        az = float(rng_s.uniform(0.0, 2.0 * math.pi))
+        rays_s.append(((px, py, pz), (math.sin(tilt) * math.cos(az), math.sin(tilt) * math.sin(az), -math.cos(tilt))))
+    _assert_zero_rev_false_pass(vol_s, LabelMap(bone_s, aff_s), LabelMap(fl_s, aff_s), rays_s)
+
+    # 3. Lateral-edge 1-voxel bone (k=20, |x|<=4, fl_bone: k=20, x<=0).
+    bone_l = (np.abs(xs) <= 4.0) & (np.abs(ys) <= 4.0) & (kk == 20)
+    fl_l = (xs <= 0.0) & (np.abs(xs) <= 4.0) & (np.abs(ys) <= 4.0) & (kk == 20)
+    rng_l = np.random.default_rng(306)
+    rays_l = []
+    for _ in range(300):
+        px = float(rng_l.uniform(-1.0, 1.0))
+        py = float(rng_l.uniform(-2.0, 2.0))
+        pz = float(rng_l.uniform(7.8, 8.8))
+        tilt = math.radians(float(rng_l.uniform(0.0, 35.0)))
+        az = float(rng_l.uniform(0.0, 2.0 * math.pi))
+        rays_l.append(((px, py, pz), (math.sin(tilt) * math.cos(az), math.sin(tilt) * math.sin(az), -math.cos(tilt))))
+    _assert_zero_rev_false_pass(vol_s, LabelMap(bone_l, aff_s), LabelMap(fl_l, aff_s), rays_l)
+
+    # 4. Valid 2-voxel bone (fl_bone & fl_air) and 1-voxel bone (fl_air) forward rays STILL pass cleanly.
+    bone2 = (np.abs(xs) <= 5.0) & (np.abs(ys) <= 5.0) & ((kk == 20) | (kk == 21))
+    fl_bone2 = (np.abs(xs) <= 5.0) & (np.abs(ys) <= 5.0) & (kk == 21)
+    fl_air2 = (np.abs(xs) <= 5.0) & (np.abs(ys) <= 5.0) & (kk == 22)
+    r2_b = residual_bone_height(
+        LabelMap(bone2, aff_s), LabelMap(fl_bone2, aff_s), vol_s,
+        site_lps=(0.0, 0.0, 7.6), axis_lps=(0.0, 0.0, 1.0), error_budget_mm=0.2,
+    )
+    r2_a = residual_bone_height(
+        LabelMap(bone2, aff_s), LabelMap(fl_air2, aff_s), vol_s,
+        site_lps=(0.0, 0.0, 7.6), axis_lps=(0.0, 0.0, 1.0), error_budget_mm=0.2,
+    )
+    assert r2_b.rbh_mm == pytest.approx(0.8, abs=1e-6)
+    assert r2_a.rbh_mm == pytest.approx(0.8, abs=1e-6)
+
+    bone1 = (np.abs(xs) <= 5.0) & (np.abs(ys) <= 5.0) & (kk == 20)
+    fl_air1 = (np.abs(xs) <= 5.0) & (np.abs(ys) <= 5.0) & (kk == 21)
+    r1_a = residual_bone_height(
+        LabelMap(bone1, aff_s), LabelMap(fl_air1, aff_s), vol_s,
+        site_lps=(0.0, 0.0, 7.6), axis_lps=(0.0, 0.0, 1.0), error_budget_mm=0.2,
+    )
+    assert r1_a.rbh_mm == pytest.approx(0.4, abs=1e-6)
+
+
+def test_reversed_rays_phantom_sinus_floor_bone_side_and_steep_oblique_forward(
+    sinus_no_mucosa: dict,
+    sinus_thick_mucosa: dict,
+) -> None:
+    """A2-04cR BLOCKER-2 regression: 0 reversed false passes on phantom_sinus + steep 25-55 deg forward pass."""
+    for bundle, seed in ((sinus_no_mucosa, 401), (sinus_thick_mucosa, 402)):
+        vol = bundle["vol"]
+        gt = bundle["gt"]
+        bone_lm = bundle["bone_gt"]
+        x, y, z = PS.voxel_world(vol.affine, vol.data.shape)
+        fz = PS.sinus_floor_z(x, y)
+        fp = (np.abs(x) <= PS.SINUS_HALF_W_X) & (np.abs(y) <= PS.SINUS_HALF_L_Y)
+        fl_bone_lm = LabelMap.from_volume(fp & (z <= fz) & (z > fz - vol.spacing[2]) & gt["bone_mask"], vol)
+
+        # Carbon's exact reproducers + 500 randomized reversed rays starting in mucosa/lumen/sub-floor bone.
+        rev_rays = [
+            ((2.966568, -1.112578, 10.2), (-0.2911, 0.0345, -0.9561)),
+            ((-2.5235, -6.3463, 12.5739), (-0.2077, -0.1486, -0.9668)),
+        ]
+        rng = np.random.default_rng(seed)
+        for _ in range(500):
+            px = float(rng.uniform(-4.0, 4.0))
+            py = float(rng.uniform(-8.0, 8.0))
+            pz = float(rng.uniform(7.0, 15.0))
+            tilt = math.radians(float(rng.uniform(0.0, 20.0)))
+            az = float(rng.uniform(0.0, 2.0 * math.pi))
+            rev_rays.append(
+                ((px, py, pz), (math.sin(tilt) * math.cos(az), math.sin(tilt) * math.sin(az), -math.cos(tilt)))
+            )
+        for site, axis in rev_rays:
+            n = math.sqrt(axis[0] ** 2 + axis[1] ** 2 + axis[2] ** 2)
+            au = (axis[0] / n, axis[1] / n, axis[2] / n)
+            imp = _make_implant_for_ray(site, au, length_mm=6.0)
+            with pytest.raises(SinusError):
+                residual_bone_height(bone_lm, fl_bone_lm, vol, site_lps=site, axis_lps=au, error_budget_mm=0.5)
+            with pytest.raises(GeometryError):
+                axial_height_to_structure(
+                    bone_lm, fl_bone_lm, vol, imp, error_budget_mm=0.5, structure_name="maxillary_sinus"
+                )
+
+    # Steep oblique valid forward rays (25-55 deg) strictly inside sinus footprint still pass 100% on fl_bone & fl_air.
+    vol0, gt0 = sinus_no_mucosa["vol"], sinus_no_mucosa["gt"]
+    bone0, air0 = sinus_no_mucosa["bone_gt"], sinus_no_mucosa["air_gt"]
+    x0, y0, z0 = PS.voxel_world(vol0.affine, vol0.data.shape)
+    fz0 = PS.sinus_floor_z(x0, y0)
+    fp0 = (np.abs(x0) <= PS.SINUS_HALF_W_X) & (np.abs(y0) <= PS.SINUS_HALF_L_Y)
+    fl_air0 = LabelMap.from_volume(fp0 & (z0 > fz0) & (z0 <= fz0 + vol0.spacing[2]), vol0)
+    fl_bone0 = LabelMap.from_volume(fp0 & (z0 <= fz0) & (z0 > fz0 - vol0.spacing[2]) & gt0["bone_mask"], vol0)
+
+    rng_f = np.random.default_rng(777)
+    checked = 0
+    for _ in range(300):
+        px, py = float(rng_f.uniform(-1.5, 1.5)), float(rng_f.uniform(-4.0, 4.0))
+        tilt = math.radians(float(rng_f.uniform(25.0, 55.0)))
+        az = float(rng_f.uniform(0.0, 2.0 * math.pi))
+        axis = (math.sin(tilt) * math.cos(az), math.sin(tilt) * math.sin(az), math.cos(tilt))
+        site = (px, py, PS.CREST_Z)
+        try:
+            ref = residual_bone_height(bone0, air0, vol0, site_lps=site, axis_lps=axis, error_budget_mm=0.5)
+        except SinusError:
+            continue
+        fx, fy, _ = ref.sinus_floor_point_lps
+        if abs(fx) > PS.SINUS_HALF_W_X - 1.0 or abs(fy) > PS.SINUS_HALF_L_Y - 1.0:
+            continue
+        checked += 1
+        rb = residual_bone_height(bone0, fl_bone0, vol0, site_lps=site, axis_lps=axis, error_budget_mm=0.5)
+        ra = residual_bone_height(bone0, fl_air0, vol0, site_lps=site, axis_lps=axis, error_budget_mm=0.5)
+        assert abs(rb.rbh_mm - ref.rbh_mm) <= THAM_SO_MO_EQUIV_TOL_MM
+        assert abs(ra.rbh_mm - ref.rbh_mm) <= THAM_SO_MO_EQUIV_TOL_MM
+    assert checked >= 150
+
+
+def test_object_dtype_vec3_fail_closed_no_attribute_error(sinus_no_mucosa: dict) -> None:
+    """SHOULD-FIX-1: object-dtype numpy arrays never raise AttributeError; invalid elements fail closed."""
+    vol = sinus_no_mucosa["vol"]
+    bone_lm = sinus_no_mucosa["bone_gt"]
+    air_lm = sinus_no_mucosa["air_gt"]
+
+    for bad_obj in (
+        np.array([None, 0.0, 5.0], dtype=object),
+        np.array(["0", "0", "5"], dtype=object),
+        np.array([True, 0.0, 5.0], dtype=object),
+    ):
+        with pytest.raises(SinusError):
+            residual_bone_height(
+                bone_lm, air_lm, vol, site_lps=bad_obj, axis_lps=PS.AXIS_LPS, error_budget_mm=0.5  # type: ignore[arg-type]
+            )
+        with pytest.raises(SinusError):
+            residual_bone_height(
+                bone_lm, air_lm, vol, site_lps=PS.SITE_LPS, axis_lps=bad_obj, error_budget_mm=0.5  # type: ignore[arg-type]
+            )
+        with pytest.raises(GeometryError):
+            axial_height_to_structure(
+                bone_lm,
+                air_lm,
+                vol,
+                Implant(entry_lps=bad_obj, apex_lps=(0.0, 0.0, 15.0), diameter_mm=4.0),  # type: ignore[arg-type]
+                error_budget_mm=0.5,
+                structure_name="maxillary_sinus",
+            )
+
+    # Valid finite numeric object-dtype arrays are handled cleanly.
+    ok_site = np.array([0.0, 0.0, PS.CREST_Z], dtype=object)
+    ok_axis = np.array([0.0, 0.0, 1.0], dtype=object)
+    r_obj = residual_bone_height(
+        bone_lm, air_lm, vol, site_lps=ok_site, axis_lps=ok_axis, error_budget_mm=0.5  # type: ignore[arg-type]
+    )
+    r_std = residual_bone_height(
+        bone_lm, air_lm, vol, site_lps=PS.SITE_LPS, axis_lps=PS.AXIS_LPS, error_budget_mm=0.5
+    )
+    assert abs(r_obj.rbh_mm - r_std.rbh_mm) <= THAM_SO_MO_EQUIV_TOL_MM

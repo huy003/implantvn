@@ -620,7 +620,8 @@ def _validate_vec3(value: object, name: str) -> np.ndarray:
             raise GeometryError(f"{name}: không chấp nhận mảng bool hoặc số phức")
         if value.shape != (3,):
             raise GeometryError(f"{name}: cần shape (3,), nhận {value.shape}")
-        items = (value[0].item(), value[1].item(), value[2].item())
+        raw = value.tolist()
+        items = (raw[0], raw[1], raw[2])
     else:
         try:
             seq = list(value)  # type: ignore[arg-type]
@@ -1352,9 +1353,9 @@ def _trace_axial_bone_height(
 
     if bool(in_bone[idx0]):
         if not walk_back_to_crest:
-            if bool(in_struct[idx0]):
+            if bool(in_struct[idx0]) or float(struct_tri[idx0]) > 0.0:
                 raise GeometryError(
-                    f"Điểm xuất phát nằm bên trong cấu trúc '{struct_name}' — không thể đo"
+                    f"Điểm xuất phát nằm trong hoặc sát trực tiếp cấu trúc '{struct_name}' — không thể đo"
                 )
             start_idx = idx0
             t_crest = 0.0
@@ -1366,7 +1367,12 @@ def _trace_axial_bone_height(
                 raise GeometryError(
                     "Điểm vào mào xương chạm biên FOV — không thể đo đầy đủ chiều cao xương"
                 )
-            if bool(in_struct[start_idx]):
+            if (
+                bool(in_struct[start_idx])
+                or bool(in_struct[start_idx - 1])
+                or float(struct_tri[start_idx]) > 0.0
+                or float(struct_tri[start_idx - 1]) > 0.0
+            ):
                 raise GeometryError(
                     f"Điểm vào mào xương chạm cấu trúc '{struct_name}' — không thể đo"
                 )
@@ -1387,7 +1393,12 @@ def _trace_axial_bone_height(
             raise GeometryError(
                 f"Tia gặp cấu trúc '{struct_name}' trước khi đi vào xương — không thể đo"
             )
-        if bool(in_struct[start_idx]):
+        if (
+            bool(in_struct[start_idx])
+            or bool(in_struct[start_idx - 1])
+            or float(struct_tri[start_idx]) > 0.0
+            or float(struct_tri[start_idx - 1]) > 0.0
+        ):
             raise GeometryError(
                 f"Điểm vào xương đã chạm cấu trúc '{struct_name}' — không đo được chiều cao dương"
             )
@@ -1458,43 +1469,41 @@ def _trace_axial_bone_height(
                 f"Đoạn xương chạm biên FOV mà chưa tới ranh giới '{struct_name}'"
             )
 
-        post_struct = in_struct[end_bone_idx + 1 : next_bone_idx]
-        if bool(post_struct.any()):
-            struct_hit_idx = end_bone_idx + 1 + int(np.argmax(post_struct))
-            struct_contact_t = float(ts[struct_hit_idx])
-        elif not bool(in_struct[start_idx]):
-            # Cho phép mask bề mặt đáy xoang mỏng 1 voxel gắn nhãn lớp vỏ thoát xương:
-            # chạm trực tiếp tại end_bone_idx, hoặc vừa chạm trong vòng <= 1 voxel trước
-            # end_bone_idx với trọng số tam tuyến tính tại mặt thoát lớn hơn mặt vào
-            # (xử lý tia xiên cắt bậc thang 1 voxel trên đáy xoang cong mà vẫn chặn tia ngược).
-            if bool(in_struct[end_bone_idx]):
-                struct_contact_t = float(ts[end_bone_idx])
-            else:
-                exit_hits = np.flatnonzero(in_struct[start_idx + 1 : end_bone_idx + 1])
-                if (
-                    exit_hits.size > 0
-                    and float(struct_tri[end_bone_idx]) > float(struct_tri[start_idx])
-                    and (
-                        float(ts[end_bone_idx]) - float(ts[start_idx + 1 + int(exit_hits[-1])])
-                        <= float(max(vol.spacing))
-                    )
-                ):
-                    struct_contact_t = float(ts[start_idx + 1 + int(exit_hits[-1])])
-                else:
-                    raise GeometryError(
-                        f"Tia rời khỏi mask xương mà không gặp '{struct_name}' dọc hướng trục"
-                    )
-        else:
-            raise GeometryError(
-                f"Tia rời khỏi mask xương mà không gặp '{struct_name}' dọc hướng trục"
-            )
-
         v_exit = float(bone_tri[end_bone_idx])
         v_after = float(bone_tri[end_bone_idx + 1])
         frac_exit = (v_exit - 0.5) / (v_exit - v_after) if v_exit > v_after else 0.5
         t_bone_exit = float(
             ts[end_bone_idx] + frac_exit * (ts[end_bone_idx + 1] - ts[end_bone_idx])
         )
+
+        post_struct = in_struct[end_bone_idx + 1 : next_bone_idx]
+        if bool(post_struct.any()):
+            struct_hit_idx = end_bone_idx + 1 + int(np.argmax(post_struct))
+            struct_contact_t = float(ts[struct_hit_idx])
+        else:
+            # Cho phép mask bề mặt đáy xoang mỏng 1 voxel gắn nhãn lớp vỏ thoát xương
+            # CHỈ KHI lớp cấu trúc nằm hẳn ở nửa thoát xương (đỉnh struct_tri ở nửa thoát,
+            # mặt vào xương hoàn toàn không chạm struct_tri > 0 đã kiểm ở trên, chạm in_struct
+            # trong vòng <= 1 voxel trước end_bone_idx, và struct_tri[end_bone_idx] > 0).
+            exit_hits = np.flatnonzero(in_struct[start_idx + 1 : end_bone_idx + 1])
+            seg_tri = struct_tri[start_idx : end_bone_idx + 1]
+            peak_idx = start_idx + int(np.argmax(seg_tri))
+            t_mid = 0.5 * (t_crest + t_bone_exit)
+            if (
+                exit_hits.size > 0
+                and float(struct_tri[end_bone_idx]) > 0.0
+                and float(ts[peak_idx]) >= t_mid - 1e-9
+                and (
+                    float(ts[end_bone_idx]) - float(ts[start_idx + 1 + int(exit_hits[-1])])
+                    <= float(max(vol.spacing))
+                )
+            ):
+                struct_contact_t = float(ts[start_idx + 1 + int(exit_hits[-1])])
+            else:
+                raise GeometryError(
+                    f"Tia rời khỏi mask xương mà không gặp '{struct_name}' dọc hướng trục"
+                )
+
         t_struct_hit = struct_contact_t
         t_end = t_bone_exit
 

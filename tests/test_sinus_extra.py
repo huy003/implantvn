@@ -741,3 +741,43 @@ def test_implant_sinus_protrusion_mm_fail_closed_validation():
     )
     with pytest.raises(SinusError):
         implant_sinus_protrusion_mm(bad_axis_rbh, crest, axis_z, 10.0)
+
+    # SHOULD-FIX-2: corrupted rbh_result.rbh_mm (<=0, NaN, Inf, bool) or crest_point_lps fails closed.
+    for bad_rbh_mm in (0.0, -1.0, float("nan"), float("inf"), True, False):
+        corrupt_rbh = ResidualBoneHeightResult(
+            rbh_mm=bad_rbh_mm,  # type: ignore[arg-type]
+            rbh_after_budget_mm=4.5,
+            error_budget_mm=0.5,
+            discretization_mm=0.2,
+            crest_point_lps=crest,
+            sinus_floor_point_lps=(0.0, 0.0, 10.0),
+            site_lps=crest,
+            axis_lps=axis_z,
+        )
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(corrupt_rbh, crest, axis_z, 10.0)
+
+    for bad_crest in ((float("nan"), 0.0, 5.0), (0.0, float("inf"), 5.0), (False, 0.0, 5.0), (0.0, 5.0)):
+        corrupt_crest_rbh = ResidualBoneHeightResult(
+            rbh_mm=5.0,
+            rbh_after_budget_mm=4.5,
+            error_budget_mm=0.5,
+            discretization_mm=0.2,
+            crest_point_lps=bad_crest,  # type: ignore[arg-type]
+            sinus_floor_point_lps=(0.0, 0.0, 10.0),
+            site_lps=crest,
+            axis_lps=axis_z,
+        )
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(corrupt_crest_rbh, crest, axis_z, 10.0)
+
+    # SHOULD-FIX-1: object-dtype numpy arrays in implant_sinus_protrusion_mm raise SinusError (never AttributeError).
+    for bad_obj in (
+        np.array([None, 0.0, 5.0], dtype=object),
+        np.array(["0", "0", "1"], dtype=object),
+        np.array([True, 0.0, 1.0], dtype=object),
+    ):
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(rbh, bad_obj, axis_z, 10.0)
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(rbh, crest, bad_obj, 10.0)
