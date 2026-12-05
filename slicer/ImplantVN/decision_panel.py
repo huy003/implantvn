@@ -14,23 +14,23 @@ and ``ivn.review``.
 """
 from __future__ import annotations
 
-import json
+import contextlib
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
+import ivn.decision.model as _decision_model
 from ivn.cost import CostError, load_price_catalog
 from ivn.decision.model import (
     Candidate,
     DecisionConfig,
     DecisionError,
     ImplantPlan,
-    _is_ai,
-    _validate_reviewer,
 )
 from ivn.knowledge.corrections import (
     REASON_CODES,
@@ -62,7 +62,6 @@ NO_WEIGHTS_DISCLAIMER_VI = (
 )
 UNAVAILABLE_TEXT = "không tính được"
 
-_DEFAULT_REVIEWERS_PATH = Path(__file__).resolve().parents[2] / "config" / "reviewers.json"
 _CASE_ID_RE = re.compile(r"^IVN-[A-Z0-9]+(?:-[A-Z0-9]+)*\Z")
 _VALID_SITE_FDI = frozenset({q * 10 + t for q in (1, 2, 3, 4) for t in range(1, 9)})
 _REQUIRED_RESULT_KEYS = (
@@ -254,63 +253,42 @@ def format_cell_value(
     return f"{num_str} {unit}"
 
 
-def _load_reviewers_allowlist(reviewers_config_path: Optional[Path]) -> Tuple[Optional[frozenset[str]], str]:
-    path = _DEFAULT_REVIEWERS_PATH if reviewers_config_path is None else Path(reviewers_config_path)
-    try:
-        raw_text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return None, f"Không đọc được danh sách người duyệt {path.name}: {exc}"
-    try:
-        payload = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        return None, f"Danh sách người duyệt {path.name} có JSON không hợp lệ: {exc}"
+_REVIEWERS_PATH_LOCK = threading.Lock()
 
-    raw_items: Any = None
-    if isinstance(payload, list):
-        raw_items = payload
-    elif isinstance(payload, dict) and isinstance(payload.get("reviewers"), list):
-        raw_items = payload["reviewers"]
-    else:
-        return None, f"Danh sách người duyệt {path.name} thiếu mảng 'reviewers' hợp lệ"
 
-    valid: List[str] = []
-    for item in raw_items:
-        if isinstance(item, dict):
-            item_id = item.get("id")
-        else:
-            item_id = item
-        if not isinstance(item_id, str) or not item_id.strip() or item_id != item_id.strip():
-            continue
-        if _is_ai(item_id):
-            continue
-        valid.append(item_id)
-
-    if not valid:
-        return None, f"Danh sách người duyệt {path.name} không có bác sĩ hợp lệ nào"
-    return frozenset(valid), ""
+@contextlib.contextmanager
+def _use_reviewers_path(reviewers_config_path: Optional[Path]) -> Iterator[None]:
+    if reviewers_config_path is None:
+        yield
+        return
+    if not isinstance(reviewers_config_path, (str, Path)):
+        raise DecisionPanelError(
+            f"Đường dẫn danh sách người duyệt không hợp lệ: {reviewers_config_path!r}"
+        )
+    target = Path(reviewers_config_path)
+    with _REVIEWERS_PATH_LOCK:
+        prev_path = _decision_model._REVIEWERS_PATH
+        _decision_model._REVIEWERS_PATH = target
+        try:
+            yield
+        finally:
+            _decision_model._REVIEWERS_PATH = prev_path
 
 
 def verify_clinician_identity(
     clinician_id: Any,
     reviewers_config_path: Optional[Path] = None,
 ) -> Tuple[bool, str]:
-    """Two-layer clinician verification: AI denylist + ``config/reviewers.json`` allowlist."""
-    if not isinstance(clinician_id, str) or not clinician_id.strip() or clinician_id != clinician_id.strip():
-        return False, "Mã bác sĩ rỗng hoặc chứa khoảng trắng đầu/cuối không hợp lệ"
-    if _is_ai(clinician_id):
-        return (
-            False,
-            f"Từ chối danh tính '{clinician_id}': AI/agent không được phép phê duyệt",
-        )
-    allowlist, err = _load_reviewers_allowlist(reviewers_config_path)
-    if allowlist is None:
-        return False, err
-    if clinician_id not in allowlist:
-        path_name = (_DEFAULT_REVIEWERS_PATH if reviewers_config_path is None else Path(reviewers_config_path)).name
-        return (
-            False,
-            f"Mã '{clinician_id}' không có trong danh sách người duyệt ({path_name})",
-        )
+    """Validate clinician identity strictly via ``ivn.decision.model._validate_reviewer``."""
+    try:
+        with _use_reviewers_path(reviewers_config_path):
+            _decision_model._validate_reviewer(
+                clinician_id,
+                err_cls=DecisionPanelError,
+                context="clinician_id",
+            )
+    except DecisionPanelError as exc:
+        return False, str(exc)
     return True, ""
 
 
@@ -1434,10 +1412,12 @@ class DecisionPanelPresenter:
 
     def _validate_reviewer_for_commit(self, reviewer: Optional[str]) -> str:
         actor = self.context.clinician_id if reviewer is None else reviewer
-        ok_auth, auth_msg = verify_clinician_identity(actor, self.context.reviewers_config_path)
-        if not ok_auth:
-            raise DecisionPanelError(auth_msg)
-        _validate_reviewer(actor, err_cls=DecisionPanelError, context="reviewer")
+        with _use_reviewers_path(self.context.reviewers_config_path):
+            actor = _decision_model._validate_reviewer(
+                actor,
+                err_cls=DecisionPanelError,
+                context="reviewer",
+            )
         if self.review_graph is not None:
             if "approved_plan" not in self.review_graph.a:
                 raise DecisionPanelError("ReviewGraph thiếu artifact 'approved_plan'.")
@@ -1514,17 +1494,18 @@ class DecisionPanelPresenter:
         payload_reasons = {k: dict(self.reasons[k]) for k in req_keys}
 
         try:
-            kb_out = self.context.knowledge_base.record_review(
-                self.context.proposal_record_id,
-                reviewer=actor,
-                verdict=verdict,
-                base_candidate_id=self.base_candidate_id,
-                approved_plan=self.edited_plan,
-                reasons=payload_reasons,
-                flagged_violation_ids=list(self._flagged_ids),
-                planning_minutes=planning_minutes,
-                baseline_minutes=eff_baseline,
-            )
+            with _use_reviewers_path(self.context.reviewers_config_path):
+                kb_out = self.context.knowledge_base.record_review(
+                    self.context.proposal_record_id,
+                    reviewer=actor,
+                    verdict=verdict,
+                    base_candidate_id=self.base_candidate_id,
+                    approved_plan=self.edited_plan,
+                    reasons=payload_reasons,
+                    flagged_violation_ids=list(self._flagged_ids),
+                    planning_minutes=planning_minutes,
+                    baseline_minutes=eff_baseline,
+                )
         except KnowledgeError as exc:
             self._add_banner("error", "E3", f"Ghi kho tri thức thất bại (fail-closed): {exc}")
             raise
@@ -1589,17 +1570,18 @@ class DecisionPanelPresenter:
         self.reasons["_overall"] = overall_reason
 
         try:
-            self.context.knowledge_base.record_review(
-                self.context.proposal_record_id,
-                reviewer=actor,
-                verdict="rejected_all",
-                base_candidate_id=None,
-                approved_plan=custom_plan,
-                reasons={"_overall": overall_reason},
-                flagged_violation_ids=list(self._flagged_ids),
-                planning_minutes=planning_minutes,
-                baseline_minutes=eff_baseline,
-            )
+            with _use_reviewers_path(self.context.reviewers_config_path):
+                self.context.knowledge_base.record_review(
+                    self.context.proposal_record_id,
+                    reviewer=actor,
+                    verdict="rejected_all",
+                    base_candidate_id=None,
+                    approved_plan=custom_plan,
+                    reasons={"_overall": overall_reason},
+                    flagged_violation_ids=list(self._flagged_ids),
+                    planning_minutes=planning_minutes,
+                    baseline_minutes=eff_baseline,
+                )
         except KnowledgeError as exc:
             self._add_banner("error", "E3", f"Ghi kho tri thức thất bại (fail-closed): {exc}")
             raise

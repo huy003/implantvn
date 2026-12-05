@@ -38,6 +38,7 @@ from decision_panel import (  # noqa: E402
     verify_clinician_identity,
 )
 from ivn.catalog import CatalogItem  # noqa: E402
+from ivn.decision import model as decision_model  # noqa: E402
 from ivn.decision.engine import decide  # noqa: E402
 from ivn.decision.model import Candidate, Constraint, DecisionConfig, ImplantPlan, Objective  # noqa: E402
 from ivn.knowledge.corrections import PlanTolerance  # noqa: E402
@@ -449,7 +450,22 @@ def test_flagged_violation_ids_restricted_to_presented_and_deduplicated(tmp_path
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad_actor", ["claude-3", "ai", "agent-01", "gemini", "unlisted", ""])
+@pytest.mark.parametrize(
+    "bad_actor",
+    [
+        "claude-3",
+        "gemini-pro",
+        "gpt-4o",
+        "ai",
+        "agent-01",
+        "llm",
+        "subagent",
+        "deepseek",
+        "unlisted",
+        "",
+        "   ",
+    ],
+)
 def test_ai_and_unlisted_reviewer_blocked(tmp_path: Path, bad_actor: str) -> None:
     ok, _ = verify_clinician_identity(bad_actor, _REVIEWERS_JSON)
     assert ok is False
@@ -485,6 +501,160 @@ def test_missing_reviewers_config_locks_approval(tmp_path: Path) -> None:
     presenter.select_base_candidate("P1")
     with pytest.raises(DecisionPanelError):
         presenter.approve(_REVIEWER)
+
+
+@pytest.mark.parametrize(
+    "clinician_name",
+    [
+        "BS. Nguyễn Văn Minh",
+        "TS. BS. Trần Thị Ái Hương",
+        "PGS.TS. Lê Đức Hải",
+        "BS. Phạm Mai Tài",
+    ],
+)
+def test_vietnamese_clinician_names_accepted_via_model_validator(
+    tmp_path: Path,
+    clinician_name: str,
+) -> None:
+    custom_reviewers = tmp_path / "reviewers_vn.json"
+    custom_reviewers.write_text(
+        json.dumps(
+            {"schema_version": "1.0", "reviewers": [_REVIEWER, clinician_name]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    ok, err = verify_clinician_identity(clinician_name, custom_reviewers)
+    assert ok is True, err
+
+    cfg = DecisionConfig(
+        version="cfg-vn-test",
+        approved_by=_REVIEWER,
+        constraints=_make_config().constraints,
+        objectives=_make_config().objectives,
+    )
+    presenter, kb, _, _ = _setup_case(
+        tmp_path / "case_vn",
+        config=cfg,
+        clinician_id=clinician_name,
+        reviewers_config_path=custom_reviewers,
+    )
+    assert presenter.clinician_authorized is True
+    presenter.select_base_candidate("P1")
+    out = presenter.approve(clinician_name)
+    assert out["verdict"] == "accepted"
+    assert out["reviewer"] == clinician_name
+    kb.verify()
+
+
+def test_default_none_path_delegates_to_model_validate_reviewer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    ok_default, err_default = verify_clinician_identity(_REVIEWER, None)
+    assert ok_default is True, err_default
+
+    custom_reviewers = tmp_path / "monkey_reviewers.json"
+    custom_reviewers.write_text(
+        json.dumps({"schema_version": "1.0", "reviewers": ["BS. Võ Hoàng Nam"]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(decision_model, "_REVIEWERS_PATH", custom_reviewers)
+
+    assert verify_clinician_identity("BS. Võ Hoàng Nam", None) == (True, "")
+    assert verify_clinician_identity(_REVIEWER, None)[0] is False
+
+
+@pytest.mark.parametrize(
+    "corrupt_content",
+    [
+        "{not valid json",
+        json.dumps([_REVIEWER]),
+        json.dumps({"schema_version": "1.0"}),
+        json.dumps({"schema_version": "1.0", "reviewers": "not-a-list"}),
+        json.dumps({"schema_version": "1.0", "reviewers": []}),
+        json.dumps({"schema_version": "1.0", "reviewers": [_REVIEWER, "claude-3"]}),
+        json.dumps({"schema_version": "1.0", "reviewers": [_REVIEWER, "gpt-4o"]}),
+        json.dumps({"schema_version": "1.0", "reviewers": [_REVIEWER, "gemini-pro"]}),
+        json.dumps({"schema_version": "1.0", "reviewers": [_REVIEWER, ""]}),
+        json.dumps({"schema_version": "1.0", "reviewers": [_REVIEWER, "   "]}),
+        json.dumps({"schema_version": "1.0", "reviewers": [_REVIEWER, f" {_REVIEWER} "]}),
+        json.dumps({"schema_version": "1.0", "reviewers": [_REVIEWER, 123]}),
+        json.dumps({"schema_version": "1.0", "reviewers": [_REVIEWER, {"id": "BS-1"}]}),
+    ],
+)
+def test_corrupt_reviewers_json_fails_closed_even_with_valid_entry(
+    tmp_path: Path,
+    corrupt_content: str,
+) -> None:
+    bad_path = tmp_path / "corrupt_reviewers.json"
+    bad_path.write_text(corrupt_content, encoding="utf-8")
+
+    ok, msg = verify_clinician_identity(_REVIEWER, bad_path)
+    assert ok is False
+    assert msg
+
+    gate = _make_approved_gate("mandible")
+    presenter, kb, _, _ = _setup_case(
+        tmp_path / "case",
+        clinician_id=_REVIEWER,
+        review_graph=gate.graph,
+        reviewers_config_path=bad_path,
+    )
+    assert presenter.clinician_authorized is False
+    assert any(b["code"] == "E2" for b in presenter.banners)
+
+    presenter.select_base_candidate("P1")
+    assert presenter.can_approve()[0] is False
+    assert presenter.can_reject_all()[0] is False
+
+    with pytest.raises(DecisionPanelError):
+        presenter.approve(_REVIEWER)
+    with pytest.raises(DecisionPanelError):
+        presenter.reject_all(_REVIEWER, overall_code="other", overall_text="Không chấp nhận")
+
+    assert gate.graph.a["approved_plan"].state == "draft_ai"
+    assert kb.records()[0]["review"] is None
+
+
+def test_decision_panel_has_no_duplicate_reviewer_parser_or_validator() -> None:
+    src_path = _EXT_DIR / "decision_panel.py"
+    src = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(src_path), feature_version=(3, 9))
+
+    defined_names = set()
+    imported_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined_names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    defined_names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defined_names.add(node.target.id)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_names.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported_names.add(alias.name)
+
+    for forbidden in (
+        "_load_reviewers_allowlist",
+        "_load_reviewers",
+        "_is_ai",
+        "_is_ai_actor",
+        "_DEFAULT_REVIEWERS_PATH",
+        "_AI_EXACT_TOKENS",
+        "_AI_PREFIXES",
+    ):
+        assert forbidden not in defined_names
+        assert forbidden not in imported_names
+        assert not hasattr(dp, forbidden)
+
+    assert "json" not in imported_names
+    assert "_validate_reviewer" in src
 
 
 # ---------------------------------------------------------------------------
