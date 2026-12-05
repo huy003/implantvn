@@ -41,13 +41,6 @@ THAM_SO_MO_CONTACT_TOL_MM = 0.10
 THAM_SO_MO_MIN_CROWN_SIZE_MM = 3.0
 THAM_SO_MO_MAX_CROWN_SIZE_MM = 50.0
 
-_XFAIL_A5_03B = pytest.mark.xfail(
-    strict=True,
-    reason="WP A5-03b (ivn/crown.py) not implemented yet",
-    raises=NotImplementedError,
-)
-
-
 def _signed_mesh_volume(vertices: np.ndarray, faces: np.ndarray) -> float:
     v0 = vertices[faces[:, 0]]
     v1 = vertices[faces[:, 1]]
@@ -450,7 +443,6 @@ def test_crown_api_has_zero_default_clinical_thresholds_and_py39_dataclasses() -
 # ===========================================================================
 
 
-@_XFAIL_A5_03B
 def test_contract_positive_occlusal_clearance(tmp_path: Path) -> None:
     """Contract 1: Positive occlusal clearance (+1.50 mm) on coarse-face opposing -> non-penetrating."""
     gt = PC.write_crown_phantom_meshes(
@@ -485,7 +477,6 @@ def test_contract_positive_occlusal_clearance(tmp_path: Path) -> None:
     )
 
 
-@_XFAIL_A5_03B
 def test_contract_exact_touching_zero_signed_distance(tmp_path: Path) -> None:
     """Contract 2: Exact occlusal contact (0.00 mm) -> signed distance ~ 0.00, non-penetrating."""
     gt = PC.write_crown_phantom_meshes(
@@ -522,7 +513,6 @@ def test_contract_exact_touching_zero_signed_distance(tmp_path: Path) -> None:
     )
 
 
-@_XFAIL_A5_03B
 def test_contract_negative_occlusal_interpenetration(tmp_path: Path) -> None:
     """Contract 3: Occlusal interference (-0.80 mm) on coarse-face opposing -> penetrating=True."""
     gt = PC.write_crown_phantom_meshes(
@@ -559,7 +549,6 @@ def test_contract_negative_occlusal_interpenetration(tmp_path: Path) -> None:
     )
 
 
-@_XFAIL_A5_03B
 def test_contract_two_sided_penetration_and_edge_to_edge_proximity() -> None:
     """Contract 3b: Two-sided SDF (other apex inside flat crown face) + edge-to-edge proximity."""
     # 1) Narrow opposing pyramid piercing flat 8-vertex crown:
@@ -589,7 +578,6 @@ def test_contract_two_sided_penetration_and_edge_to_edge_proximity() -> None:
     assert np.allclose(res_edge.closest_other_point_lps, (0.0, 0.0, -10.5), atol=1e-3)
 
 
-@_XFAIL_A5_03B
 def test_contract_contact_tolerance_controls_contact_area() -> None:
     """Contract 3c: contact_tolerance_mm controls contact_area_mm2 on flat occlusal gap (+0.15 mm)."""
     crown_v, crown_f = _closed_box((-4.5, 4.5), (-5.5, 5.5), (-20.0, -12.0))
@@ -611,7 +599,6 @@ def test_contract_contact_tolerance_controls_contact_area() -> None:
     assert res_wide.contact_area_mm2 <= 103.0 + 1e-3
 
 
-@_XFAIL_A5_03B
 @pytest.mark.parametrize("gap_mm", [1.50, 0.0, -0.80])
 def test_contract_rigid_se3_invariance(tmp_path: Path, gap_mm: float) -> None:
     """Contract 4: Identical signed distance under arbitrary rigid SE(3) verified via assert_rigid."""
@@ -651,7 +638,6 @@ def test_contract_rigid_se3_invariance(tmp_path: Path, gap_mm: float) -> None:
     )
 
 
-@_XFAIL_A5_03B
 @pytest.mark.parametrize("fmt", ["stl", "ply", "obj"])
 def test_contract_analyze_crown_contacts_end_to_end_formats(tmp_path: Path, fmt: str) -> None:
     """Contract 5: End-to-end analyze_crown_contacts over STL/PLY/OBJ + qc_reports + None when omitted."""
@@ -748,7 +734,6 @@ def test_contract_analyze_crown_contacts_end_to_end_formats(tmp_path: Path, fmt:
     assert res_pen.distal_contact is None
 
 
-@_XFAIL_A5_03B
 @pytest.mark.parametrize(
     ("center_lps", "axis_lps", "buccolingual_dir_lps", "bl_mm", "md_mm", "h_mm"),
     [
@@ -811,7 +796,6 @@ def test_contract_generate_virtual_crown_watertight_and_matches_spec(
         assert float(0.5 * (coords.max() + coords.min())) == pytest.approx(0.0, abs=1e-3)
 
 
-@_XFAIL_A5_03B
 def test_contract_fail_closed_corrupt_empty_nan_degenerate_and_inverted_meshes(
     tmp_path: Path,
 ) -> None:
@@ -939,7 +923,6 @@ def test_contract_fail_closed_corrupt_empty_nan_degenerate_and_inverted_meshes(
         )
 
 
-@_XFAIL_A5_03B
 @pytest.mark.parametrize("role", ["opposing", "mesial", "distal"])
 @pytest.mark.parametrize("defect", ["open", "wrong_unit", "inverted", "closed_degenerate", "corrupt"])
 def test_contract_fail_closed_qc_on_opposing_mesial_and_distal(
@@ -982,7 +965,6 @@ def test_contract_fail_closed_qc_on_opposing_mesial_and_distal(
         analyze_crown_contacts(gt["crown_path"], opp_path, **kwargs)  # type: ignore[arg-type]
 
 
-@_XFAIL_A5_03B
 @pytest.mark.parametrize("bad_scale", [1000.0, 0.001])
 def test_contract_fail_closed_wrong_unit_crown_mesh(tmp_path: Path, bad_scale: float) -> None:
     """Contract 6c: Wrong-unit crown mesh (scaled x1000 or x0.001) fails mesh_qc -> CrownError."""
@@ -1003,7 +985,6 @@ def test_contract_fail_closed_wrong_unit_crown_mesh(tmp_path: Path, bad_scale: f
         )
 
 
-@_XFAIL_A5_03B
 @pytest.mark.parametrize("bad_tol", [-0.1, float("nan"), float("inf"), True, False])
 def test_contract_fail_closed_invalid_contact_tolerance(tmp_path: Path, bad_tol) -> None:
     """Contract 6d: Negative, NaN, Inf, or bool contact_tolerance_mm raises CrownError."""
@@ -1027,7 +1008,6 @@ def test_contract_fail_closed_invalid_contact_tolerance(tmp_path: Path, bad_tol)
         )
 
 
-@_XFAIL_A5_03B
 @pytest.mark.parametrize(
     ("min_sz", "max_sz"),
     [
@@ -1057,7 +1037,6 @@ def test_contract_fail_closed_invalid_size_bounds(
         )
 
 
-@_XFAIL_A5_03B
 @pytest.mark.parametrize(
     "bad_overrides",
     [
