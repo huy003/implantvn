@@ -87,6 +87,16 @@ _MIN_SCALE_INLIERS = 30
 _MIN_SCALE_SPREAD_RATIO = 0.05
 _SURFACE_SCALE_TRUST_MAX_RMS_MM = 0.35
 _SURFACE_SCALE_MIN_FULL_INLIER_FRAC = 0.85
+_AFFINE_SUBSAMPLE_PTS = 360
+_AFFINE_MAX_DIST_MM = 4.0
+_AFFINE_MIN_COS = 0.40
+_AFFINE_KD_ITERS = 8
+_AFFINE_TRI_ITERS = 6
+_AFFINE_MAX_COND = 200.0
+_AFFINE_MAX_STEP_NORM = 0.25
+_AFFINE_MIN_DET = 0.10
+_AFFINE_IMPROVEMENT_RATIO = 0.90
+_AFFINE_MIN_RMS_DROP_MM = 0.01
 _SIM3_STAGES: tuple[tuple[float, float, int], ...] = (
     (15.0, 0.0, 8),
     (8.0, 0.2, 8),
@@ -1871,6 +1881,191 @@ def _sim3_arch_wide_fit(
     return float(s_acc), sim_rms, sim_inlier_frac
 
 
+def _affine_p2pl_step(
+    c0: np.ndarray,
+    a_mat: np.ndarray,
+    t_vec: np.ndarray,
+    q_pts: np.ndarray,
+    q_nrm: np.ndarray,
+    dists: np.ndarray,
+    p_cur: np.ndarray,
+    n_cur: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float, float] | None:
+    """One Huber-weighted 12-DOF point-to-plane affine update; returns (A_new, t_new, step_dA, step_dt) or None."""
+    cos_ang = np.einsum("ij,ij->i", n_cur, q_nrm)
+    valid = (dists < _AFFINE_MAX_DIST_MM) & (cos_ang >= _AFFINE_MIN_COS)
+    if int(np.sum(valid)) < _MIN_SCALE_INLIERS:
+        return None
+
+    p_in = p_cur[valid]
+    q_in = q_pts[valid]
+    n_in = q_nrm[valid]
+    dp_in = p_in - c0[None, :]
+    rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
+    abs_r = np.abs(rhs)
+    sigma = max(1.4826 * float(np.median(abs_r)), 0.05)
+    k_huber = 2.0 * sigma
+    weights = np.where(abs_r <= k_huber, 1.0, k_huber / np.maximum(abs_r, 1e-12))
+    sqrt_w = np.sqrt(weights)
+
+    jac = np.empty((len(p_in), 12), dtype=np.float64)
+    jac[:, 0:3] = n_in[:, 0:1] * dp_in
+    jac[:, 3:6] = n_in[:, 1:2] * dp_in
+    jac[:, 6:9] = n_in[:, 2:3] * dp_in
+    jac[:, 9:12] = n_in
+
+    jw = jac * sqrt_w[:, None]
+    bw = rhs * sqrt_w
+    col_norms = np.linalg.norm(jw, axis=0)
+    if np.any(col_norms <= 1e-12):
+        return None
+    sv_j = np.linalg.svd(jw / col_norms[None, :], compute_uv=False)
+    if len(sv_j) < 12 or sv_j[-1] <= 1e-12 or float(sv_j[0] / sv_j[-1]) > _AFFINE_MAX_COND:
+        return None
+
+    sol, _, rank, _ = np.linalg.lstsq(jw, bw, rcond=1e-6)
+    if rank < 12 or not np.all(np.isfinite(sol)):
+        return None
+
+    da = sol[:9].reshape(3, 3)
+    dt = sol[9:12]
+    step_da = float(np.linalg.norm(da))
+    if step_da > _AFFINE_MAX_STEP_NORM:
+        scale_d = _AFFINE_MAX_STEP_NORM / step_da
+        da = da * scale_d
+        dt = dt * scale_d
+    eye3 = np.eye(3, dtype=np.float64)
+    upd = eye3 + da
+    a_new = upd @ a_mat
+    if not np.all(np.isfinite(a_new)) or float(np.linalg.det(a_new)) <= _AFFINE_MIN_DET:
+        return None
+    t_new = upd @ t_vec + dt
+    if not np.all(np.isfinite(t_new)):
+        return None
+    return a_new, t_new, step_da, float(np.linalg.norm(dt))
+
+
+def _estimate_affine_principal_scales(
+    pts_aligned: np.ndarray,
+    nrm_aligned: np.ndarray,
+    arch_accel: _MeshQueryAccel,
+    arch_dense_pts: np.ndarray,
+    arch_dense_nrm: np.ndarray,
+    arch_tree: cKDTree,
+    *,
+    max_scale_deviation: float,
+) -> tuple[float, float, float, float, float] | None:
+    """Estimate 3-axis principal stretch factors via well-conditioned point-to-plane affine ICP.
+
+    Detects trace-preserving anisotropic distortion (e.g. ``(1.03, 0.97, 1.0)``) that cancels
+    in scalar isotropic scale estimators. Uses a fast KD-tree pre-check followed by exact
+    point-to-triangle polish only when any principal axis approaches ``max_scale_deviation``.
+
+    Returns:
+        ``(s_worst, dev_worst, aniso_ratio, rig_rms, aff_rms)`` when well-conditioned and
+        exact triangle polish ran, or ``None`` if rigid fit is already sub-tolerance or
+        geometry is insufficiently 3D-conditioned.
+    """
+    if len(pts_aligned) < _MIN_SCALE_INLIERS:
+        return None
+
+    sub_idx = _fps_indices(pts_aligned, min(_AFFINE_SUBSAMPLE_PTS, len(pts_aligned)))
+    work_pts = pts_aligned[sub_idx]
+    work_nrm = nrm_aligned[sub_idx]
+    if _landmark_spread_ratio(work_pts) < _MIN_SCALE_SPREAD_RATIO:
+        return None
+
+    d_rig, _ = arch_accel.closest_points(work_pts)
+    rig_rms = float(np.sqrt(np.mean(d_rig ** 2)))
+    if rig_rms < _AFFINE_MIN_RMS_DROP_MM:
+        return None
+
+    c0 = np.mean(work_pts, axis=0)
+    dp0 = work_pts - c0[None, :]
+    a_mat = np.eye(3, dtype=np.float64)
+    t_vec = np.zeros(3, dtype=np.float64)
+
+    # Phase 1: fast KD-tree Huber affine fit
+    for _ in range(_AFFINE_KD_ITERS):
+        p_cur = dp0 @ a_mat.T + c0[None, :] + t_vec[None, :]
+        try:
+            a_inv = np.linalg.inv(a_mat)
+        except np.linalg.LinAlgError:
+            return None
+        n_cur = work_nrm @ a_inv
+        n_cur /= np.maximum(np.linalg.norm(n_cur, axis=1, keepdims=True), 1e-12)
+        dists, idx = arch_tree.query(p_cur, k=1)
+        step = _affine_p2pl_step(
+            c0,
+            a_mat,
+            t_vec,
+            arch_dense_pts[idx],
+            arch_dense_nrm[idx],
+            dists,
+            p_cur,
+            n_cur,
+        )
+        if step is None:
+            return None
+        a_mat, t_vec, step_da, step_dt = step
+        if step_da < 1e-5 and step_dt < 1e-4:
+            break
+
+    sv_kd = np.linalg.svd(a_mat, compute_uv=False)
+    if len(sv_kd) < 3 or sv_kd[-1] <= 1e-6 or not np.all(np.isfinite(sv_kd)):
+        return None
+    dev_kd = max(max(float(s), 1.0 / float(s)) - 1.0 for s in sv_kd)
+    aniso_kd = float(sv_kd[0] / sv_kd[-1]) - 1.0
+    trigger = 0.5 * max_scale_deviation
+    if dev_kd <= trigger and aniso_kd <= trigger:
+        return None
+
+    # Phase 2: exact point-to-triangle polish eliminates KD discretization bias
+    for _ in range(_AFFINE_TRI_ITERS):
+        p_cur = dp0 @ a_mat.T + c0[None, :] + t_vec[None, :]
+        try:
+            a_inv = np.linalg.inv(a_mat)
+        except np.linalg.LinAlgError:
+            return None
+        n_cur = work_nrm @ a_inv
+        n_cur /= np.maximum(np.linalg.norm(n_cur, axis=1, keepdims=True), 1e-12)
+        dists, q_pts, tri_ids = arch_accel.closest_points_with_tri(p_cur)
+        q_nrm = _surface_tangent_normals(p_cur, q_pts, dists, arch_accel.unit_normals[tri_ids])
+        step = _affine_p2pl_step(
+            c0,
+            a_mat,
+            t_vec,
+            q_pts,
+            q_nrm,
+            dists,
+            p_cur,
+            n_cur,
+        )
+        if step is None:
+            return None
+        a_mat, t_vec, step_da, step_dt = step
+        if step_da < 1e-5 and step_dt < 1e-4:
+            break
+
+    p_end = dp0 @ a_mat.T + c0[None, :] + t_vec[None, :]
+    d_aff, _ = arch_accel.closest_points(p_end)
+    aff_rms = float(np.sqrt(np.mean(d_aff ** 2)))
+    svals = np.linalg.svd(a_mat, compute_uv=False)
+    if len(svals) < 3 or svals[-1] <= 1e-6 or not np.all(np.isfinite(svals)):
+        return None
+
+    s_worst = float(svals[0])
+    dev_worst = -1.0
+    for s_val in svals:
+        sf = float(s_val)
+        dev = max(sf, 1.0 / sf) - 1.0
+        if dev > dev_worst:
+            dev_worst = dev
+            s_worst = sf
+    aniso_ratio = float(svals[0] / svals[-1]) - 1.0
+    return s_worst, dev_worst, aniso_ratio, rig_rms, aff_rms
+
+
 def _estimate_verified_surface_scale(
     pts_aligned: np.ndarray,
     nrm_aligned: np.ndarray,
@@ -1881,11 +2076,13 @@ def _estimate_verified_surface_scale(
     *,
     rigid_rms_mm: float | None,
     inlier_dist_mm: float,
+    max_scale_deviation: float,
 ) -> float | None:
-    """Estimate arch-wide isotropic scale fail-closed (reusing ivn.reg._estimate_surface_scale).
+    """Estimate arch-wide isotropic and 3-axis anisotropic scale fail-closed.
 
-    Rejects local Tukey-clipped scale illusions on subtly scaled (1.06x/0.94x) or anisotropically
-    distorted meshes by verifying full assigned-surface consistency across the entire arch span.
+    Rejects local Tukey-clipped scale illusions on subtly scaled (1.06x/0.94x) and
+    trace-preserving anisotropically distorted meshes (e.g. ``(1.03, 0.97, 1.0)``) by
+    verifying full assigned-surface consistency and 3-axis principal stretch factors.
     """
     if len(pts_aligned) < _MIN_SCALE_INLIERS:
         return None
@@ -1908,47 +2105,75 @@ def _estimate_verified_surface_scale(
         float(rigid_rms_mm) if rigid_rms_mm is not None else float(np.sqrt(np.mean(d_rig ** 2)))
     )
 
+    iso_scale: float | None = None
     # When rigid alignment covers the entire assigned arch tightly, ivn.reg's dense surface scale is valid.
     if (
         s_reg is not None
         and full_inlier_frac >= _SURFACE_SCALE_MIN_FULL_INLIER_FRAC
         and full_rigid_rms <= _SURFACE_SCALE_TRUST_MAX_RMS_MM
     ):
-        return float(s_reg)
+        iso_scale = float(s_reg)
+    else:
+        # Rigid alignment did not reconcile the entire assigned surface (e.g. subtle isotropic scale locked
+        # onto one side, or anisotropic distortion). Test arch-wide non-Tukey isotropic Sim(3) fit:
+        best_s: float | None = None
+        best_rms = float("inf")
+        best_frac = 0.0
+        for s_seed in _SIM3_SEEDS:
+            s_cand, rms_cand, frac_cand = _sim3_arch_wide_fit(
+                pts_aligned,
+                nrm_aligned,
+                arch_accel,
+                arch_dense_pts,
+                arch_dense_nrm,
+                arch_tree,
+                init_scale=s_seed,
+                inlier_dist_mm=inlier_dist_mm,
+            )
+            if s_cand is not None and rms_cand < best_rms:
+                best_s = s_cand
+                best_rms = rms_cand
+                best_frac = frac_cand
+                if best_rms <= 0.15 and best_frac >= 0.95:
+                    break
 
-    # Rigid alignment did not reconcile the entire assigned surface (e.g. subtle isotropic scale locked
-    # onto one side, or anisotropic distortion). Test arch-wide non-Tukey isotropic Sim(3) fit:
-    best_s: float | None = None
-    best_rms = float("inf")
-    best_frac = 0.0
-    for s_seed in _SIM3_SEEDS:
-        s_cand, rms_cand, frac_cand = _sim3_arch_wide_fit(
-            pts_aligned,
-            nrm_aligned,
-            arch_accel,
-            arch_dense_pts,
-            arch_dense_nrm,
-            arch_tree,
-            init_scale=s_seed,
-            inlier_dist_mm=inlier_dist_mm,
-        )
-        if s_cand is not None and rms_cand < best_rms:
-            best_s = s_cand
-            best_rms = rms_cand
-            best_frac = frac_cand
-            if best_rms <= 0.15 and best_frac >= 0.95:
-                break
+        if (
+            best_s is not None
+            and best_rms <= _SURFACE_SCALE_TRUST_MAX_RMS_MM
+            and best_frac >= _SURFACE_SCALE_MIN_FULL_INLIER_FRAC
+        ):
+            iso_scale = float(best_s)
 
-    if (
-        best_s is not None
-        and best_rms <= _SURFACE_SCALE_TRUST_MAX_RMS_MM
-        and best_frac >= _SURFACE_SCALE_MIN_FULL_INLIER_FRAC
-    ):
-        return float(best_s)
+    if iso_scale is None:
+        # Neither rigid SE(3) nor arch-wide isotropic Sim(3) reconciles the full assigned surface -> fail closed.
+        return None
 
-    # Neither rigid SE(3) nor arch-wide isotropic Sim(3) reconciles the full assigned surface
-    # (e.g., anisotropic stretch, swapped patient, or unaligned arch) -> fail closed (None).
-    return None
+    # If the isotropic estimate already violates max_scale_deviation, return it immediately.
+    if (max(iso_scale, 1.0 / iso_scale) - 1.0) > max_scale_deviation:
+        return iso_scale
+
+    # Verify all 3 principal axes against anisotropic (including trace-preserving) distortion.
+    aff_check = _estimate_affine_principal_scales(
+        pts_aligned,
+        nrm_aligned,
+        arch_accel,
+        arch_dense_pts,
+        arch_dense_nrm,
+        arch_tree,
+        max_scale_deviation=max_scale_deviation,
+    )
+    if aff_check is not None:
+        s_worst, dev_worst, aniso_ratio, rig_rms, aff_rms = aff_check
+        if (
+            aff_rms < _AFFINE_IMPROVEMENT_RATIO * rig_rms
+            and (rig_rms - aff_rms) >= _AFFINE_MIN_RMS_DROP_MM
+        ):
+            if dev_worst > max_scale_deviation:
+                return float(s_worst)
+            if aniso_ratio > max_scale_deviation:
+                return None
+
+    return iso_scale
 
 
 def _compute_arch_overlap_ratio(
@@ -2461,6 +2686,7 @@ def align_bite(
             upper_tree,
             rigid_rms_mm=upper_residual_mm,
             inlier_dist_mm=inlier_dist,
+            max_scale_deviation=float(config.max_scale_deviation),
         )
     u_fit_clean = (
         upper_residual_mm is not None
@@ -2494,6 +2720,7 @@ def align_bite(
             lower_tree,
             rigid_rms_mm=lower_residual_mm,
             inlier_dist_mm=inlier_dist,
+            max_scale_deviation=float(config.max_scale_deviation),
         )
     l_fit_clean = (
         lower_residual_mm is not None
