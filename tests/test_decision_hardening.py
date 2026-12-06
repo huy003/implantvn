@@ -275,8 +275,10 @@ def test_record_review_allowlist_outside_cwd_and_kb_root_and_tamper_detection(
     )
     assert kb.verify()[0] == 2
     rev = kb.records()[0]["review"]
-    assert rev["reviewers_allowlist_path"] == ext_custom.resolve().as_posix()
+    assert rev["reviewers_allowlist_path"] == ext_custom.name
+    assert "/" not in rev["reviewers_allowlist_path"]
     assert "\\" not in rev["reviewers_allowlist_path"]
+    assert str(tmp_path) not in rev["reviewers_allowlist_path"]
     assert rev["reviewers_allowlist_sha256"] == expected_sha
 
     # Tampering with stored allowlist sha256 on disk must fail kb.verify()
@@ -416,3 +418,61 @@ def test_record_review_default_none_and_legacy_compatibility(tmp_path: Path) -> 
     assert "reviewers_allowlist_path" not in recs[0]["review"]
     assert recs[1]["review"]["reviewers_allowlist_path"] == "clinic.json"
     assert recs[1]["review"]["reviewers_allowlist_sha256"] == expected_sha
+
+
+def test_record_review_external_user_dir_never_leaks_parent_dirs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    isolated_cwd = tmp_path / "work" / "app"
+    isolated_cwd.mkdir(parents=True)
+    monkeypatch.chdir(isolated_cwd)
+
+    user_dir = tmp_path / "Users" / "dr_nguyen" / "secret_clinic"
+    user_dir.mkdir(parents=True)
+    ext_file = _write_reviewers(user_dir / "clinic_reviewers.json", ["BS. Nguyễn Minh Tâm"])
+    expected_sha = hashlib.sha256(ext_file.read_bytes()).hexdigest()
+
+    # 1. External absolute path inside user-named directory -> basename only
+    kb_abs, rid_abs, cands_abs = _make_kb_proposal(tmp_path / "kb_abs")
+    kb_abs.record_review(
+        rid_abs,
+        reviewer="BS. Nguyễn Minh Tâm",
+        verdict="accepted",
+        base_candidate_id="P1",
+        approved_plan=cands_abs[0].plan,
+        reasons={},
+        reviewers_path=ext_file.resolve(),
+    )
+    assert kb_abs.verify()[0] == 2
+    rev_abs = kb_abs.records()[0]["review"]
+    assert rev_abs["reviewers_allowlist_path"] == "clinic_reviewers.json"
+    assert rev_abs["reviewers_allowlist_sha256"] == expected_sha
+    assert "/" not in rev_abs["reviewers_allowlist_path"]
+    assert "\\" not in rev_abs["reviewers_allowlist_path"]
+    review_line_abs = kb_abs.path.read_text(encoding="utf-8").splitlines()[1]
+    for leaked in ("dr_nguyen", "secret_clinic", "Users"):
+        assert leaked not in rev_abs["reviewers_allowlist_path"]
+        assert leaked not in review_line_abs
+
+    # 2. Relative path with '..' escaping cwd & KB parent -> basename only (no '../Users/...')
+    kb_dotdot, rid_dotdot, cands_dotdot = _make_kb_proposal(tmp_path / "kb_dotdot")
+    kb_dotdot.record_review(
+        rid_dotdot,
+        reviewer="BS. Nguyễn Minh Tâm",
+        verdict="accepted",
+        base_candidate_id="P1",
+        approved_plan=cands_dotdot[0].plan,
+        reasons={},
+        reviewers_path="../../Users/dr_nguyen/secret_clinic/clinic_reviewers.json",
+    )
+    assert kb_dotdot.verify()[0] == 2
+    rev_dotdot = kb_dotdot.records()[0]["review"]
+    assert rev_dotdot["reviewers_allowlist_path"] == "clinic_reviewers.json"
+    assert rev_dotdot["reviewers_allowlist_sha256"] == expected_sha
+    assert "/" not in rev_dotdot["reviewers_allowlist_path"]
+    assert "\\" not in rev_dotdot["reviewers_allowlist_path"]
+    review_line_dotdot = kb_dotdot.path.read_text(encoding="utf-8").splitlines()[1]
+    for leaked in ("dr_nguyen", "secret_clinic", "Users", ".."):
+        assert leaked not in rev_dotdot["reviewers_allowlist_path"]
+        assert leaked not in review_line_dotdot
