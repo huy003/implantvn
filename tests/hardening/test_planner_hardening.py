@@ -1579,13 +1579,6 @@ def test_duplicate_graft_billing_propagates_cost_error(compact_r46: dict[str, An
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.decision.adapter._estimate_unapproved_cost silently omits fixture cost when items_by_catalog_ref "
-        "is non-empty and plan.catalog_ref is unmapped or None, returning partial base_items sum instead of fail-closed None"
-    ),
-)
 def test_adapter_unmapped_catalog_ref_cost_fail_closed_bug(compact_r46: dict[str, Any]) -> None:
     """When items_by_catalog_ref maps fixture prices, an unmapped or None catalog_ref must yield None cost (like planner)."""
     plan_unknown = ImplantPlan(
@@ -1976,13 +1969,6 @@ def test_fuzz_adapter_empty_unknown_and_non_seq_metric_names(compact_r46: dict[s
             build_candidate("BAD-MN", plan, vol, masks, metric_names=bad_metrics, config=cfg)  # type: ignore[arg-type]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.decision.adapter._require_metric_names does not check for duplicates, "
-        "silently accepting duplicate metric_names instead of raising AdapterError fail-closed"
-    ),
-)
 def test_fuzz_adapter_duplicate_metric_names_fail_closed_bug(compact_r46: dict[str, Any]) -> None:
     """Duplicate metric_names must raise AdapterError fail-closed (consistent with DecisionConfig duplicate checks)."""
     vol = compact_r46["vol"]

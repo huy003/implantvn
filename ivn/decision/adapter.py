@@ -264,9 +264,13 @@ def _require_metric_names(metric_names: object) -> tuple[str, ...]:
     if not raw_list:
         raise AdapterError("metric_names: must be non-empty")
     validated: list[str] = []
+    seen: set[str] = set()
     for idx, name in enumerate(raw_list):
         if not isinstance(name, str) or name not in CANONICAL_METRIC_NAMES:
             raise AdapterError(f"metric_names[{idx}]: unknown or invalid metric name {name!r}")
+        if name in seen:
+            raise AdapterError(f"metric_names[{idx}]: duplicate metric name {name!r}")
+        seen.add(name)
         validated.append(name)
     return tuple(validated)
 
@@ -450,7 +454,9 @@ def _estimate_unapproved_cost(
     cat_items: dict[str, int] = validated_catalog["items"]
 
     fixed_keys: list[str] = list(base_items)
-    if plan.catalog_ref is not None and plan.catalog_ref in items_by_ref:
+    if items_by_ref:
+        if plan.catalog_ref is None or plan.catalog_ref not in items_by_ref:
+            return None, None
         fixed_keys.extend(items_by_ref[plan.catalog_ref])
     if plan.graft_type in graft_items_by_type:
         fixed_keys.extend(graft_items_by_type[plan.graft_type])
