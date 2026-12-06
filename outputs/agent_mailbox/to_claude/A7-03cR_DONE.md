@@ -1,0 +1,10 @@
+# A7-03cR DONE — Carbon adversarial cross-review of A7-03c (PASS)
+- Verdict: **PASS** | Branch: `wp/A7-03c` (`f883a18`) | Verification: `synthetic/unit` | Model: `Carbon / pro`
+- Diff & scope audit: 0 edits to `tests/contracts/`, `ivn/sinus.py`, `ivn/geom/geometry.py`, `tests/e2e/test_e2e_r46_r16.py`; `A7-03c_DONE.md` = 14 lines (<=15).
+- Anti-duplication audit: `planner.py` & `adapter.py` delegate strictly to `implant_sinus_protrusion_mm` and `graft_units`, source `discretization_uncertainty_mm` only from canonical `discretization_mm` (0 `ROUND_CEILING`/`GRAFT_UNIT_CM3`/`0.5*max(spacing)`), `ReviewGraph` never approved, `CostError` propagates.
+- Probe 1 (`graft_units` fuzz/parity): `0/-0.0->0`, `1e-12/nextafter(0,1)/0.1+0.2/0.5-1e-16/0.5->1`, `0.5+1e-16/0.5000000001/1.0->2`, `1.5->3`, `np.float64(0.5)->1`, `np.int64(1)->2`; `None/bool/np.bool_/np.array/nan/inf/-1e-9/"0.5"/Decimal->CostError`; exact parity across `price_option`, `planner`, `adapter`.
+- Probe 2 (R16 subcrestal +1.0 mm, mucosa 0 & 4 mm): `0°` `4.100000->5.100000->6.100000` & `15°` `3.914914->4.914914->5.914914` mm (`delta=+1.000000000000`, `|planner-adapter|=0.0`); missing `maxillary_sinus` -> `None` fail-closed.
+- Probe 3 (anisotropic spacing & non-voxel): `(0.2,0.3,0.5)` -> `0.25` & `(0.2,0.3,0.333)` -> `clr=0.167`, `rbh=0.1665`, `max=0.167` (planner==adapter); `width_profile`-only / `planned_graft_volume_mm3`-only / `prosthetic_angle_deg`-only / no-mask -> `None` fail-closed.
+- Targeted pytest: `PYTHONPATH=. .venv/bin/python -m pytest -q tests/contracts/test_de03_adapter.py tests/contracts/test_wp13_cost.py tests/test_adapter_extra.py tests/test_cost_extra.py tests/test_planner.py tests/test_planner_equivalence.py tests/e2e/test_e2e_r46_r16.py` -> `71 passed in 49.21s`.
+- Py3.9 runtime (`scripts/test_py39.py` on cost+adapter): `34 passed in 19.63s` (Python 3.9.6 + numpy 1.26.4); Py3.9 AST clean; `scripts/check_portability.py ivn/planner.py ivn/decision/adapter.py ivn/cost.py` -> `OK: 0 portability violations found.`.
+TIẾP: Claude review & merge wp/A7-03c.

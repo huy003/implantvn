@@ -17,7 +17,7 @@ import pytest
 
 import ivn.decision.adapter as adapter_mod
 from ivn.catalog import load_catalog
-from ivn.cost import CostError, load_price_catalog, present_options, price_option
+from ivn.cost import CostError, graft_units, load_price_catalog, present_options, price_option
 from ivn.decision import (
     Candidate,
     Constraint,
@@ -55,7 +55,7 @@ from ivn.planner import (
     plan_candidates,
 )
 from ivn.review import Artifact, ReviewGraph
-from ivn.sinus import residual_bone_height
+from ivn.sinus import implant_sinus_protrusion_mm, residual_bone_height
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_CATALOG_PATH = REPO_ROOT / "config" / "catalogs" / "SYNTHETIC.json"
@@ -438,6 +438,7 @@ def test_r16_planner_adapter_exact_metric_equivalence_and_subcrestal_lift(r16_en
             "collision_sinus",
             "residual_bone_height_mm",
             "planned_graft_volume_mm3",
+            "sinus_lift_mm",
             "prosthetic_angle_deg",
             "platform_offset_mm",
             "intervention_level",
@@ -461,7 +462,7 @@ def test_r16_planner_adapter_exact_metric_equivalence_and_subcrestal_lift(r16_en
         else:
             assert rbh_eff == pytest.approx(rbh - meas.error_budget_mm, abs=EQUIV_TOL)
 
-        # Verify sinus_lift_mm equals exact floor-referenced projection from ivn.sinus
+        # Verify sinus_lift_mm equals exact canonical implant_sinus_protrusion_mm from ivn.sinus
         if pc.plan.graft_type == "sinus_lift_lateral" and rbh is not None:
             gt_rbh = residual_bone_height(
                 r16_env["bone_lm"],
@@ -471,10 +472,11 @@ def test_r16_planner_adapter_exact_metric_equivalence_and_subcrestal_lift(r16_en
                 axis_lps=pc.plan.axis_lps,
                 error_budget_mm=meas.error_budget_mm,
             )
-            t_floor = float(
-                np.dot(np.subtract(gt_rbh.sinus_floor_point_lps, pc.plan.platform_lps), pc.plan.axis_lps)
+            gt_protrusion = implant_sinus_protrusion_mm(
+                gt_rbh, pc.plan.platform_lps, pc.plan.axis_lps, pc.plan.length_mm
             )
-            assert ac.metrics["sinus_lift_mm"] == pytest.approx(max(0.0, pc.plan.length_mm - t_floor), abs=EQUIV_TOL)
+            assert ac.metrics["sinus_lift_mm"] == pytest.approx(gt_protrusion, abs=EQUIV_TOL)
+            assert pc.metrics["sinus_lift_mm"] == pytest.approx(gt_protrusion, abs=EQUIV_TOL)
 
 
 # ---------------------------------------------------------------------------
@@ -1030,9 +1032,29 @@ def test_adapter_ast_single_source_of_truth_and_no_approval_spoofing() -> None:
         "width_deficit",
         "planned_augmentation",
         "residual_bone_height",
+        "implant_sinus_protrusion_mm",
+        "graft_units",
         "angle_deg",
     ):
         assert req in imported_names, f"Missing canonical import: {req}"
+        assert req in called_attrs, f"Missing canonical call: {req}"
+
+    # Must NOT duplicate Decimal/ROUND_CEILING/GRAFT_UNIT_CM3 or local 0.5 * max(spacing)
+    assert "Decimal" not in imported_names
+    assert "ROUND_CEILING" not in imported_names
+    assert "ROUND_CEILING" not in src
+    assert "GRAFT_UNIT_CM3" not in imported_names
+    assert "GRAFT_UNIT_CM3" not in src
+    assert "0.5 * max(" not in src
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            ops = (node.left, node.right)
+            has_half = any(isinstance(op, ast.Constant) and op.value == 0.5 for op in ops)
+            has_max_call = any(
+                isinstance(op, ast.Call) and isinstance(op.func, ast.Name) and op.func.id == "max"
+                for op in ops
+            )
+            assert not (has_half and has_max_call), "adapter.py must not compute 0.5 * max(spacing) locally"
 
     # Must NOT call raw SciPy EDT or map_coordinates directly
     assert "distance_transform_edt" not in called_attrs
@@ -1040,3 +1062,287 @@ def test_adapter_ast_single_source_of_truth_and_no_approval_spoofing() -> None:
     assert "ReviewGraph" not in imported_names
     assert "price_option" not in called_attrs
     assert "present_options" not in called_attrs
+
+
+# ---------------------------------------------------------------------------
+# 5. A7-03c: Analytic Subcrestal +1.0 mm, Canonical Discretization, & Cost Parity
+# ---------------------------------------------------------------------------
+
+
+def test_a703c_subcrestal_sinus_lift_analytic_and_planner_adapter_parity(r16_env) -> None:
+    """A7-03c: 1.0 mm subcrestal shift increases sinus_lift_mm by exact +1.0 mm (vertical & 15 deg) in planner & adapter."""
+    vol = r16_env["vol"]
+    bone_lm = r16_env["bone_lm"]
+    air_lm = r16_env["air_lm"]
+    meas = MeasurementConfig(
+        config_version="MEAS-A703C-SUB",
+        approved_by=THAM_SO_MO_REVIEWER,
+        min_wall_mm=THAM_SO_MO_MIN_WALL_MM,
+        error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
+    )
+    cat = [
+        SimpleNamespace(
+            manufacturer="SYNTHETIC_MFG",
+            model="SYNTH-Max",
+            ref="SYNTH-4.0x10.0-STD",
+            diameter_mm=4.0,
+            length_mm=10.0,
+            kind="standard",
+        )
+    ]
+    sc = GraftScenario(
+        graft_type="sinus_lift_crestal",
+        indicated_by=THAM_SO_MO_REVIEWER,
+        target_bone=None,
+        planned_sinus_elevation_mm=None,
+    )
+    th = math.radians(15.0)
+    axes = (
+        ("vertical_0deg", (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+        ("oblique_15deg", (math.sin(th), 0.0, math.cos(th)), (0.0, 1.0, 0.0)),
+    )
+
+    for tag, axis, bl_dir in axes:
+        grid = SearchGridConfig(
+            apical_offsets_mm=(0.0, 1.0),
+            buccolingual_offsets_mm=(0.0,),
+            mesiodistal_offsets_mm=(0.0,),
+            tilt_angles_deg=(0.0,),
+            tilt_azimuths_deg=(),
+            max_candidates=10,
+        )
+        p_cands = plan_candidates(
+            PlannerInput(
+                case_ref=f"A703C-{tag}",
+                volume=vol,
+                masks=AnatomyMasks(bone=bone_lm, maxillary_sinus=air_lm),
+                prosthetic=ProstheticTarget(16, PS.SITE_LPS, axis, bl_dir),
+                catalog=cat,
+                catalog_meta=CatalogMetadata("SYNTH-R16", "2026.1", THAM_SO_MO_REVIEWER, "synth"),
+                config=PlannerConfig(search_grid=grid, measurement=meas, include_non_graft_baseline=False),
+                graft_scenarios=(sc,),
+            )
+        )
+        assert len(p_cands) == 2
+        acfg = AdapterMeasurementConfig(
+            error_budget_mm=meas.error_budget_mm,
+            min_wall_mm=meas.min_wall_mm,
+            bl_dir_lps=bl_dir,
+            depths_mm=(0.0, 2.0, 4.0, 6.0, 8.0, 10.0),
+        )
+        a_cands = [
+            build_candidate(
+                pc.id,
+                pc.plan,
+                vol,
+                {"bone": bone_lm, "maxillary_sinus": air_lm},
+                metric_names=("residual_bone_height_mm", "sinus_lift_mm", "discretization_uncertainty_mm"),
+                config=acfg,
+                site_fdi=16,
+            )
+            for pc in p_cands
+        ]
+
+        # Planner == Adapter within <= 1e-6 (bit-exact) and exact +1.0 mm increase subcrestally
+        for pc, ac in zip(p_cands, a_cands):
+            _assert_metric_parity(ac.metrics["residual_bone_height_mm"], pc.metrics["residual_bone_height_mm"], f"{tag}.rbh")
+            _assert_metric_parity(ac.metrics["sinus_lift_mm"], pc.metrics["sinus_lift_mm"], f"{tag}.lift")
+            _assert_metric_parity(
+                ac.metrics["discretization_uncertainty_mm"],
+                pc.metrics["discretization_uncertainty_mm"],
+                f"{tag}.disc",
+            )
+
+        assert p_cands[1].metrics["sinus_lift_mm"] - p_cands[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
+        assert a_cands[1].metrics["sinus_lift_mm"] - a_cands[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
+        # Anatomical RBH is unchanged while protrusion increases by +1.0 mm
+        assert a_cands[1].metrics["residual_bone_height_mm"] == pytest.approx(
+            a_cands[0].metrics["residual_bone_height_mm"], abs=1e-9
+        )
+
+    # Flat analytic slab verification (exact crest z=5.0, exact floor z=10.0, isotropic 0.25 mm spacing)
+    shape = (96, 80, 80)
+    sp = (0.25, 0.25, 0.25)
+    aff = np.eye(4, dtype=np.float64)
+    aff[0, 0], aff[1, 1], aff[2, 2] = sp
+    aff[:3, 3] = [-10.0, -10.0, 0.0]
+    slab_vol = Volume(data=np.zeros(shape, dtype=np.float32), affine=aff, spacing=sp, series_uid="SYNTH-SLAB-A703C")
+    _, _, zs = P.voxel_world(aff, shape)
+    slab_bone = LabelMap((zs >= 5.0) & (zs <= 10.0), aff)
+    slab_sinus = LabelMap(zs > 10.0, aff)
+
+    # Analytic 15 deg ray across flat 5.0 mm slab: t_floor = 5.0 / cos(15 deg) = 5.176381 mm
+    analytic_crest_0 = 10.0 - 5.0
+    analytic_crest_15 = 10.0 - 5.0 / math.cos(th)
+    for tag, axis, bl_dir, analytic_crest in (
+        ("slab_0deg", (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), analytic_crest_0),
+        ("slab_15deg", (math.sin(th), 0.0, math.cos(th)), (0.0, 1.0, 0.0), analytic_crest_15),
+    ):
+        grid_s = SearchGridConfig(
+            apical_offsets_mm=(0.0, 1.0),
+            buccolingual_offsets_mm=(0.0,),
+            mesiodistal_offsets_mm=(0.0,),
+            tilt_angles_deg=(0.0,),
+            tilt_azimuths_deg=(),
+            max_candidates=10,
+        )
+        p_slab = plan_candidates(
+            PlannerInput(
+                case_ref=f"A703C-{tag}",
+                volume=slab_vol,
+                masks=AnatomyMasks(bone=slab_bone, maxillary_sinus=slab_sinus),
+                prosthetic=ProstheticTarget(16, (0.0, 0.0, 5.0), axis, bl_dir),
+                catalog=cat,
+                catalog_meta=CatalogMetadata("SYNTH-SLAB", "2026.1", THAM_SO_MO_REVIEWER, "synth"),
+                config=PlannerConfig(search_grid=grid_s, measurement=meas, include_non_graft_baseline=False),
+                graft_scenarios=(sc,),
+            )
+        )
+        acfg_s = AdapterMeasurementConfig(1.0, 1.5, bl_dir, (0.0, 5.0, 10.0))
+        a_slab = [
+            build_candidate(
+                pc.id,
+                pc.plan,
+                slab_vol,
+                {"bone": slab_bone, "maxillary_sinus": slab_sinus},
+                metric_names=("residual_bone_height_mm", "sinus_lift_mm", "discretization_uncertainty_mm"),
+                config=acfg_s,
+                site_fdi=16,
+            )
+            for pc in p_slab
+        ]
+        assert p_slab[0].metrics["sinus_lift_mm"] == pytest.approx(analytic_crest, abs=0.25)
+        assert p_slab[1].metrics["sinus_lift_mm"] == pytest.approx(analytic_crest + 1.0, abs=0.25)
+        assert p_slab[1].metrics["sinus_lift_mm"] - p_slab[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
+        assert a_slab[1].metrics["sinus_lift_mm"] - a_slab[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
+        assert abs(p_slab[0].metrics["sinus_lift_mm"] - a_slab[0].metrics["sinus_lift_mm"]) <= 1e-6
+        assert abs(p_slab[1].metrics["sinus_lift_mm"] - a_slab[1].metrics["sinus_lift_mm"]) <= 1e-6
+
+
+def test_a703c_discretization_from_canonical_measurements_and_non_voxel_edge_cases(r46_env, r16_env) -> None:
+    """A7-03c: adapter discretization_uncertainty_mm comes from canonical results; non-voxel/failed -> None."""
+    vol46 = r46_env["vol"]
+    cfg46 = AdapterMeasurementConfig(1.0, 1.5, THAM_SO_MO_BL_DIR_LPS, (0.0, 5.0, 10.0))
+    plan46 = ImplantPlan(
+        "standard", 4.0, 10.0, (0.0, 0.0, -21.0), (0.0, 0.0, -1.0), "none", None, catalog_ref="SYNTH-4.0x10.0"
+    )
+    cost_in = {
+        "price_catalog": SYNTH_PRICE_CATALOG,
+        "today_iso": THAM_SO_MO_TODAY_ISO,
+        "base_items": ("abutment", "crown_zirconia"),
+        "items_by_catalog_ref": {"SYNTH-4.0x10.0": ("fixture_std",)},
+    }
+
+    # 1. ONLY non-voxel metrics + discretization_uncertainty_mm -> fail-closed None (no local 0.5*max(spacing))
+    c_non_voxel = build_candidate(
+        "DISC-NON-VOXEL",
+        plan46,
+        vol46,
+        {"bone": r46_env["bone_lm"], "mandibular_canal": r46_env["canal_lm"]},
+        metric_names=(
+            "prosthetic_angle_deg",
+            "platform_offset_mm",
+            "intervention_level",
+            "estimated_cost_vnd",
+            "discretization_uncertainty_mm",
+        ),
+        config=cfg46,
+        cost_inputs=cost_in,
+        ideal_axis_lps=(0.0, 0.0, -1.0),
+        ideal_entry_lps=(0.0, 0.0, -21.0),
+        site_fdi=46,
+    )
+    assert c_non_voxel.metrics["prosthetic_angle_deg"] == 0.0
+    assert c_non_voxel.metrics["platform_offset_mm"] == 0.0
+    assert c_non_voxel.metrics["intervention_level"] == 0
+    assert c_non_voxel.metrics["estimated_cost_vnd"] == 20_000_000
+    assert c_non_voxel.metrics["discretization_uncertainty_mm"] is None
+
+    # 2. Failed voxel measurements (out-of-FOV or missing canal mask) -> fail-closed None
+    oof_plan = ImplantPlan(
+        "standard", 4.0, 10.0, (0.0, 0.0, -40.0), (0.0, 0.0, -1.0), "none", None, catalog_ref="SYNTH-4.0x10.0"
+    )
+    c_oof = build_candidate(
+        "DISC-OOF",
+        oof_plan,
+        vol46,
+        {"bone": r46_env["bone_lm"], "mandibular_canal": r46_env["canal_lm"]},
+        metric_names=("clearance_canal_mm", "discretization_uncertainty_mm"),
+        config=cfg46,
+    )
+    assert c_oof.metrics["clearance_canal_mm"] is None
+    assert c_oof.metrics["discretization_uncertainty_mm"] is None
+
+    c_missing_mask = build_candidate(
+        "DISC-NO-MASK",
+        plan46,
+        vol46,
+        {"bone": r46_env["bone_lm"]},
+        metric_names=("clearance_canal_mm", "discretization_uncertainty_mm"),
+        config=cfg46,
+    )
+    assert c_missing_mask.metrics["clearance_canal_mm"] is None
+    assert c_missing_mask.metrics["discretization_uncertainty_mm"] is None
+
+    # 3. RBH-only request (no clearance_* requested) gets discretization_mm directly from residual_bone_height
+    vol16 = r16_env["vol"]
+    plan16 = ImplantPlan(
+        "standard", 4.0, 8.0, PS.SITE_LPS, PS.AXIS_LPS, "sinus_lift_crestal", None, catalog_ref="SYNTH-4.0x8.0-STD"
+    )
+    cfg16 = AdapterMeasurementConfig(1.0, 1.5, THAM_SO_MO_BL_DIR_LPS, (0.0, 4.0, 8.0))
+    gt_rbh = residual_bone_height(
+        r16_env["bone_lm"],
+        r16_env["air_lm"],
+        vol16,
+        site_lps=plan16.platform_lps,
+        axis_lps=plan16.axis_lps,
+        error_budget_mm=cfg16.error_budget_mm,
+    )
+    for m_names in (
+        ("residual_bone_height_mm", "discretization_uncertainty_mm"),
+        ("sinus_lift_mm", "discretization_uncertainty_mm"),
+    ):
+        c_rbh_only = build_candidate(
+            "DISC-RBH-ONLY",
+            plan16,
+            vol16,
+            {"bone": r16_env["bone_lm"], "maxillary_sinus": r16_env["air_lm"]},
+            metric_names=m_names,
+            config=cfg16,
+            site_fdi=16,
+        )
+        assert c_rbh_only.metrics["discretization_uncertainty_mm"] == pytest.approx(
+            gt_rbh.discretization_mm, abs=1e-9
+        )
+
+    # 4. Adapter cost uses ivn.cost.graft_units identically to ivn.cost.price_option
+    validated_cat = load_price_catalog(SYNTH_PRICE_CATALOG, THAM_SO_MO_TODAY_ISO)
+    plan_gbr = ImplantPlan(
+        "standard", 4.0, 10.0, (0.0, 0.0, -21.0), (0.0, 0.0, -1.0), "gbr", None, catalog_ref="SYNTH-4.0x10.0"
+    )
+    gbr_cost_in = {
+        **cost_in,
+        "graft_items_by_type": {"gbr": ("membrane",)},
+    }
+    c_gbr = build_candidate(
+        "GRAFT-PARITY",
+        plan_gbr,
+        vol46,
+        {"bone": r46_env["bone_lm"], "target_bone": r46_env["target_occ"]},
+        metric_names=("planned_graft_volume_mm3", "estimated_cost_vnd", "cost_has_uncertain_components"),
+        config=cfg46,
+        cost_inputs=gbr_cost_in,
+    )
+    vol_cm3 = float(c_gbr.metrics["planned_graft_volume_mm3"]) / 1000.0
+    priced_ref = price_option(
+        {
+            "id": "GRAFT-PARITY",
+            "approved": True,
+            "items": ["fixture_std", "abutment", "crown_zirconia", "membrane"],
+            "graft_volume_cm3": vol_cm3,
+        },
+        validated_cat,
+    )
+    assert graft_units(vol_cm3) == 1
+    assert c_gbr.metrics["estimated_cost_vnd"] == priced_ref["total_vnd"]
+    assert c_gbr.metrics["cost_has_uncertain_components"] is priced_ref["has_uncertain_components"]

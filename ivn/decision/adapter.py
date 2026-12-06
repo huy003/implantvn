@@ -17,18 +17,23 @@ Core architectural and clinical-safety invariants:
    - Planned bone augmentation (``target_bone``, ``bone``, optional ``graft_roi``):
      ``ivn.geom.geometry.planned_augmentation(target_bone, bone, volume, roi=graft_roi)``.
    - Maxillary sinus Residual Bone Height & sinus lift protrusion (R16):
-     ``ivn.sinus.residual_bone_height(bone, maxillary_sinus, volume, site_lps=plan.platform_lps, axis_lps=plan.axis_lps, error_budget_mm=config.error_budget_mm)``,
+     ``ivn.sinus.residual_bone_height(bone, maxillary_sinus, volume, site_lps=plan.platform_lps, axis_lps=plan.axis_lps, error_budget_mm=config.error_budget_mm)``
+     and ``ivn.sinus.implant_sinus_protrusion_mm(rbh_res, plan.platform_lps, plan.axis_lps, plan.length_mm)``,
      measuring strictly through ``bone`` mask from crestal surface to bony
      sinus floor (NEVER to the air lumen across thickened mucosa).
+   - Discretization uncertainty:
+     Sourced directly from canonical measurement outputs
+     (``clearance_to_structure(...)["discretization_mm"]`` and/or
+     ``residual_bone_height(...).discretization_mm``); fail-closed ``None``
+     when no canonical voxel-distance measurement succeeded.
    - Prosthetic deviation:
      ``ivn.knowledge.corrections.angle_deg(plan.axis_lps, ideal_axis_lps)`` and
      ``math.dist(plan.platform_lps, ideal_entry_lps)``.
    - Cost estimation (``ivn.cost``):
      Validates the price catalog via ``ivn.cost.load_price_catalog(price_catalog, today_iso)``
      (propagating ``ivn.cost.CostError`` on expired/malformed catalogs) and
-     delegates to ``ivn.cost``'s canonical constants and rounding primitives
-     (``GRAFT_ITEM_KEY``, ``GRAFT_UNIT_CM3``, ``SUPPORTED_CURRENCY``,
-     ``Decimal(..., ROUND_CEILING)``) without ever marking any
+     delegates graft unit rounding directly to ``ivn.cost.graft_units(volume_cm3)``
+     with ``GRAFT_ITEM_KEY`` and ``SUPPORTED_CURRENCY`` without ever marking any
      ``ivn.review.ReviewGraph`` artifact or option as approved.
 
 2. **Coordinate frame (`CBCT_LPS` mm):**
@@ -62,13 +67,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from decimal import Decimal, ROUND_CEILING
 import math
 from typing import Any
 
 import numpy as np
 
-from ivn import cost as _ivn_cost
+from ivn.cost import (
+    CostError,
+    GRAFT_ITEM_KEY,
+    SUPPORTED_CURRENCY,
+    graft_units,
+    load_price_catalog,
+)
 from ivn.decision.model import Candidate, ImplantPlan
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
@@ -87,7 +97,7 @@ from ivn.geom.grid import (
     validate_voxel_affine,
 )
 from ivn.knowledge.corrections import angle_deg
-from ivn.sinus import SinusError, residual_bone_height
+from ivn.sinus import SinusError, implant_sinus_protrusion_mm, residual_bone_height
 
 CANONICAL_METRIC_NAMES: frozenset[str] = frozenset({
     "clearance_canal_mm",
@@ -344,7 +354,7 @@ def _validate_cost_inputs(
     if not isinstance(cost_inputs, Mapping):
         raise AdapterError(f"cost_inputs: expected dict/Mapping or None, got {type(cost_inputs).__name__}")
     if "price_catalog" not in cost_inputs:
-        raise _ivn_cost.CostError("cost_inputs missing 'price_catalog'")
+        raise CostError("cost_inputs missing 'price_catalog'")
 
     raw_catalog = cost_inputs["price_catalog"]
     today_iso = cost_inputs.get("today_iso")
@@ -353,13 +363,13 @@ def _validate_cost_inputs(
         if isinstance(checked, str) and checked.strip():
             effective_today: object = checked.strip()
         else:
-            raise _ivn_cost.CostError(
+            raise CostError(
                 "cost_inputs: 'today_iso' is required when price_catalog has no 'checked_on'"
             )
     else:
         effective_today = today_iso
 
-    validated_catalog = _ivn_cost.load_price_catalog(raw_catalog, effective_today)  # type: ignore[arg-type]
+    validated_catalog = load_price_catalog(raw_catalog, effective_today)  # type: ignore[arg-type]
 
     raw_base = cost_inputs.get("base_items", ())
     base_items = () if raw_base is None else _validate_str_sequence(raw_base, "cost_inputs['base_items']")
@@ -433,9 +443,9 @@ def _estimate_unapproved_cost(
     Returns ``(None, None)`` fail-closed if any required item key is missing or
     graft volume is unmeasurable for a graft scenario.
     """
-    if validated_catalog.get("currency") != _ivn_cost.SUPPORTED_CURRENCY:
-        raise _ivn_cost.CostError(
-            f"Unsupported currency {validated_catalog.get('currency')!r}; expected {_ivn_cost.SUPPORTED_CURRENCY!r}"
+    if validated_catalog.get("currency") != SUPPORTED_CURRENCY:
+        raise CostError(
+            f"Unsupported currency {validated_catalog.get('currency')!r}; expected {SUPPORTED_CURRENCY!r}"
         )
     cat_items: dict[str, int] = validated_catalog["items"]
 
@@ -454,26 +464,21 @@ def _estimate_unapproved_cost(
         if key not in cat_items:
             return None, None
         total_vnd += int(cat_items[key])
-        if key == _ivn_cost.GRAFT_ITEM_KEY:
+        if key == GRAFT_ITEM_KEY:
             has_uncertain = True
 
     if plan.graft_type != "none":
         if planned_graft_vol_mm3 is None:
             return None, None
-        if planned_graft_vol_mm3 > 0.0:
-            if _ivn_cost.GRAFT_ITEM_KEY in fixed_keys:
-                raise _ivn_cost.CostError(
-                    f"Duplicate graft billing: '{_ivn_cost.GRAFT_ITEM_KEY}' in fixed items with positive graft volume"
+        units = graft_units(planned_graft_vol_mm3 / 1000.0)
+        if units > 0:
+            if GRAFT_ITEM_KEY in fixed_keys:
+                raise CostError(
+                    f"Duplicate graft billing: '{GRAFT_ITEM_KEY}' in fixed items with positive graft volume"
                 )
-            if _ivn_cost.GRAFT_ITEM_KEY not in cat_items:
+            if GRAFT_ITEM_KEY not in cat_items:
                 return None, None
-            graft_vol_cm3 = planned_graft_vol_mm3 / 1000.0
-            units = int(
-                (Decimal(str(graft_vol_cm3)) / _ivn_cost.GRAFT_UNIT_CM3).to_integral_value(
-                    rounding=ROUND_CEILING
-                )
-            )
-            total_vnd += int(units * cat_items[_ivn_cost.GRAFT_ITEM_KEY])
+            total_vnd += int(units * cat_items[GRAFT_ITEM_KEY])
             has_uncertain = True
 
     return int(total_vnd), bool(has_uncertain)
@@ -510,7 +515,7 @@ def build_candidate(
         raise AdapterError(f"candidate_id: expected non-empty string, got {candidate_id!r}")
     if not isinstance(plan, ImplantPlan):
         raise AdapterError(f"plan: expected ImplantPlan, got {type(plan).__name__}")
-    spacing = _validate_volume(volume)
+    _validate_volume(volume)
     if not isinstance(masks, Mapping):
         raise AdapterError(f"masks: expected dict/Mapping, got {type(masks).__name__}")
     metric_tuple = _require_metric_names(metric_names)
@@ -555,6 +560,7 @@ def build_candidate(
         catalog_ref=plan.catalog_ref,
     )
     computed: dict[str, float | int | bool | None] = {}
+    disc_candidates: list[float] = []
 
     # 3. Risk-structure clearances & collisions via ivn.geom.geometry.clearance_to_structure.
     for short_name, mask_key, struct_name in _CLEARANCE_SPECS:
@@ -585,6 +591,9 @@ def build_candidate(
             computed[k_val] = _clean_float(float(clr_res["value_mm"]))
             computed[k_eff] = _clean_float(float(clr_res["value_after_budget_mm"]))
             computed[k_col] = bool(clr_res["collision"])
+            clr_disc = _clean_float(float(clr_res["discretization_mm"]))
+            if clr_disc is not None:
+                disc_candidates.append(clr_disc)
 
     # Validate bone mask once for all bone-dependent metrics.
     bone_lm = _get_valid_label_map(masks, "bone", volume, require_non_empty=True)
@@ -606,7 +615,7 @@ def build_candidate(
         computed["min_ridge_width_mm"] = min_w
         computed["max_width_deficit_mm"] = max_def
 
-    # 5. Maxillary sinus RBH & sinus lift protrusion via ivn.sinus.residual_bone_height.
+    # 5. Maxillary sinus RBH & sinus lift protrusion via ivn.sinus canonical functions.
     need_rbh = (
         "residual_bone_height_mm" in requested
         or "residual_bone_height_effective_mm" in requested
@@ -628,6 +637,11 @@ def build_candidate(
             except (SinusError, GeometryError):
                 rbh_res = None
 
+    if rbh_res is not None:
+        rbh_disc = _clean_float(float(rbh_res.discretization_mm))
+        if rbh_disc is not None:
+            disc_candidates.append(rbh_disc)
+
     if "residual_bone_height_mm" in requested:
         computed["residual_bone_height_mm"] = (
             _clean_float(float(rbh_res.rbh_mm)) if rbh_res is not None else None
@@ -640,16 +654,16 @@ def build_candidate(
         if plan.graft_type in ("none", "gbr"):
             computed["sinus_lift_mm"] = 0.0
         elif plan.graft_type in _SINUS_GRAFT_TYPES:
-            if rbh_res is None:
-                computed["sinus_lift_mm"] = None
-            else:
-                t_sinus_floor_mm = float(
-                    np.dot(
-                        np.subtract(rbh_res.sinus_floor_point_lps, plan.platform_lps),
-                        plan.axis_lps,
-                    )
+            try:
+                protrusion = implant_sinus_protrusion_mm(
+                    rbh_res,
+                    plan.platform_lps,
+                    plan.axis_lps,
+                    plan.length_mm,
                 )
-                computed["sinus_lift_mm"] = _clean_float(max(0.0, float(plan.length_mm) - t_sinus_floor_mm))
+            except SinusError:
+                protrusion = None
+            computed["sinus_lift_mm"] = _clean_float(protrusion)
         else:
             computed["sinus_lift_mm"] = None
 
@@ -716,7 +730,9 @@ def build_candidate(
     if "in_catalog" in requested:
         computed["in_catalog"] = bool(plan.catalog_ref is not None and plan.catalog_ref.strip() != "")
     if "discretization_uncertainty_mm" in requested:
-        computed["discretization_uncertainty_mm"] = _clean_float(0.5 * max(spacing))
+        computed["discretization_uncertainty_mm"] = (
+            _clean_float(max(disc_candidates)) if disc_candidates else None
+        )
 
     # 9. Cost estimation via validated ivn.cost catalog & primitives (unapproved candidate).
     if need_cost:

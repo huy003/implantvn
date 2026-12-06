@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import math
+import numbers
 from datetime import date
 from decimal import Decimal, ROUND_CEILING
 
@@ -14,9 +15,50 @@ GRAFT_ITEM_KEY = "bone_graft_per_0_5cc"
 GRAFT_UNIT_CM3 = Decimal("0.5")
 SUPPORTED_CURRENCY = "VND"
 
+__all__ = [
+    "CostError",
+    "GRAFT_ITEM_KEY",
+    "GRAFT_UNIT_CM3",
+    "SUPPORTED_CURRENCY",
+    "graft_units",
+    "load_price_catalog",
+    "present_options",
+    "price_option",
+]
+
 
 class CostError(Exception):
     pass
+
+
+def graft_units(volume_cm3: float) -> int:
+    """Tính số đơn vị vật liệu ghép (làm tròn lên theo bội số 0.5 cm³) một cách tất định.
+
+    Nguồn sự thật duy nhất (Single Source of Truth) cho quy đổi thể tích ghép
+    ``cm³`` sang số đơn vị ``bone_graft_per_0_5cc`` (dùng chung cho ``price_option``,
+    ``ivn.planner``, và ``ivn.decision.adapter``).
+
+    Fail closed với ``CostError`` nếu ``volume_cm3`` là ``None``, ``bool`` / ``np.bool_``,
+    không phải số thực, không hữu hạn (``NaN`` / ``Inf``), hoặc âm (``< 0``).
+    Trả ``0`` khi ``volume_cm3 == 0.0``.
+    """
+    if isinstance(volume_cm3, bool) or not isinstance(volume_cm3, numbers.Real):
+        raise CostError(
+            f"volume_cm3 phải là số thực không âm hữu hạn (không phải bool), nhận {volume_cm3!r}"
+        )
+    try:
+        vol = float(volume_cm3)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CostError(
+            f"volume_cm3 không chuyển được sang số thực hữu hạn: {volume_cm3!r}"
+        ) from exc
+    if not math.isfinite(vol):
+        raise CostError(f"volume_cm3 phải hữu hạn (không NaN/Inf), nhận {volume_cm3!r}")
+    if vol < 0.0:
+        raise CostError(f"volume_cm3 không được âm, nhận {volume_cm3!r}")
+    if vol == 0.0:
+        return 0
+    return int((Decimal(str(vol)) / GRAFT_UNIT_CM3).to_integral_value(rounding=ROUND_CEILING))
 
 
 def _is_strict_int(value: object) -> bool:
@@ -122,16 +164,14 @@ def price_option(option: dict, catalog: dict) -> dict:
             raise CostError(
                 f"Phương án '{option_id}' vừa có '{GRAFT_ITEM_KEY}' trong items vừa có 'graft_volume_cm3' — tránh tính trùng"
             )
-        if isinstance(graft_vol, bool) or not isinstance(graft_vol, (int, float)) or not math.isfinite(graft_vol):
-            raise CostError(f"graft_volume_cm3 phải là số thực hữu hạn, nhận {graft_vol!r}")
-        if graft_vol <= 0:
+        units = graft_units(graft_vol)
+        if units == 0:
             raise CostError(
                 f"graft_volume_cm3 phải > 0 khi được cung cấp (nhận {graft_vol}); nếu không ghép xương hãy để None"
             )
         if GRAFT_ITEM_KEY not in catalog_items:
             raise CostError(f"Bảng giá {version} thiếu hạng mục '{GRAFT_ITEM_KEY}'")
 
-        units = int((Decimal(str(graft_vol)) / GRAFT_UNIT_CM3).to_integral_value(rounding=ROUND_CEILING))
         unit_price = catalog_items[GRAFT_ITEM_KEY]
         components.append({
             "item": GRAFT_ITEM_KEY,
@@ -140,7 +180,7 @@ def price_option(option: dict, catalog: dict) -> dict:
             "subtotal_vnd": units * unit_price,
             "is_estimate": True,
             "planned_graft_volume_cm3": float(graft_vol),
-            "unit_size_cm3": 0.5,
+            "unit_size_cm3": float(GRAFT_UNIT_CM3),
         })
 
     total_vnd = sum(c["subtotal_vnd"] for c in components)
