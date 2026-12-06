@@ -1,6 +1,6 @@
 # TASK_BOARD.md — trạng thái mọi work package (nguồn sự thật, thay `docs/BOARD.md` và `docs/WORK_PACKAGES.md`)
 
-Cập nhật: 06/12/2026 (sóng 6, sau review sóng 5) · Lead. Chỉ Lead sửa cột Trạng thái sau khi review. Agent ghi tiến độ vào thư DONE của mình.
+Cập nhật: 06/12/2026 (sóng 7, sau review sóng 6) · Lead. Chỉ Lead sửa cột Trạng thái sau khi review. Agent ghi tiến độ vào thư DONE của mình.
 Trạng thái: `ready` (giao được ngay) · `blocked` · `in-progress` · `review` · `merged-synth` · `merged-windows` · `merged-realcase`.
 Mã I0xx = thư việc chi tiết trong `outputs/agent_mailbox/to_<agent>/`. Prompt để dán vào Antigravity: `ANTIGRAVITY_PROMPTS.md`.
 
@@ -41,24 +41,26 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | A9-08 / A9-08b | Bảng quyết định trong Slicer, kiểm người duyệt qua `_validate_reviewer` | merged-synth 06/12 | đổi đường dẫn reviewers bằng cách gán biến module → A9-08c |
 | A10-06 / A10-07 | `scripts/test_py39.py`; `ivn/geom/dicom_write.py` (pydicom 2.4 và ≥3) | merged 06/12 | Lead chạy lại Python 3.9.25 + numpy 1.26.4 + pydicom 2.4.4: xem CURRENT_STATE; Slicer 5.8/5.10 kèm pydicom 2.4.4, KHÔNG kèm matplotlib → A10-08 |
 | A10-03 | E2E R46 + R16 (planner → decide → options → kho tri thức → ekb_report → PDF) | merged-synth 06/12 | 3 test, ~22 s trên Mac |
-| A3-04 | Contract + phantom bite | **contract đã duyệt** 06/12 | 36 xfail strict; mở A3-05 |
+| A3-04 / A3-05 | Contract + `ivn/bite.py` (bite IOS) | merged-synth 06/12 (sóng 6) | FIX chạy bền đa nền tảng; Lead dò 60/60 seed mới trên Linux kèm hoán vị đỉnh, TRE ≤0.118 mm |
 | A9-04 | Vỏ Slicer `slicer/ImplantVN/` | merged-synth 05/12 | 23 test ngoài Slicer; chưa nạp thử trong Slicer |
 | A9-05 (I017) | SPEC bảng quyết định | merged 05/12, Lead chốt làm v0 | đã có quy tắc cấm nhãn "tốt nhất" |
 | A9-06 / A9-07 | PDF tiếng Việt (matplotlib), giải thích LLM qua report_guard | merged-synth 05/12 | matplotlib có sẵn trong Slicer chưa xác minh |
 | A2-04c | Một lõi `_trace_axial_bone_height` cho RBH + chiều cao theo trục, bỏ làm tròn (R1), `ivn.sinus.implant_sinus_protrusion_mm` | merged-synth 06/12 (sóng 5) | Lead dò độc lập: slab xiên 0–30°, affine xoay, 135 tia: lệch ≤1 voxel, trùng bit với main cũ; tia ngược fail closed. Mở khóa A7-03c |
 | A10-08 | Py3.9/Slicer 5.8: roi_crop float64, requirements/pyproject ≥3.9/numpy≥1.26/pydicom≥2.4, matplotlib lazy, PDF không cắt đôi mã | merged-synth 06/12 (sóng 5) | |
 | A9-08c | `_validate_reviewer(..., reviewers_path=)` + `record_review(..., reviewers_path=)`, bỏ gán biến module | merged-synth 06/12 (sóng 5) | KB chưa ghi lại allowlist nào đã dùng → A9-08d |
-| A2-06 | Contract F02 pano + FDI, `ivn/geom/phantom_arch.py`, `ivn/pano.py` stub | **contract đã duyệt** 06/12 | 6 passed + 22 xfail strict; mở A2-06b |
+| A2-06 / A2-06b | Contract + `ivn/pano.py` (cung hàm, pano cong, đánh số FDI) | merged-synth 06/12 (sóng 6) | Lead dò mất R46/R16 với 4 tư thế xoay mới (gồm 180°): đúng răng mất, không lật trái-phải |
+| A7-03c | Một định nghĩa nâng xoang (`implant_sinus_protrusion_mm`) + `ivn.cost.graft_units` dùng chung | merged-synth 06/12 (sóng 6) | planner/adapter/cost; discretization = max của các phép đo, None khi không đo được |
+| A10-09 | Đọc luồng PDF theo `/Length` trong E2E | merged 06/12 (sóng 6) | |
+| A9-08d | KB ghi allowlist người duyệt đã dùng + sha256 | merged-synth 06/12 (sóng 6) | đường dẫn tuyệt đối ngoài cwd/KB còn lộ thư mục người dùng → A9-08e |
 
-## 2. Giao được ngay (sóng 6, không chồng file)
+## 2. Giao được ngay (sóng 7, không chồng file)
 
 | ID | Mục tiêu | File được sửa | Agent | Nghiệm thu |
 |---|---|---|---|---|
-| **A3-05** (FIX) | Bite tìm sai tư thế ở `test_contract_noisy_bite_scan_recovery_and_determinism[2]` khi Lead chạy trên Linux aarch64 (numpy 2.2.6 và numpy 1.26.4): residual 2.8 mm, `passed=False` (fail closed nhưng đỏ contract). Trên Mac đạt → tìm kiếm toàn cục nhạy với sai khác số thực giữa nền tảng; Windows có thể gặp. Chi tiết: `to_neon/A3-05_FIX.md` | `ivn/bite.py`, `tests/test_bite_extra.py` | Neon sửa trên `wp/A3-05`; Carbon kiểm A3-05R2 | seed 2 đạt; quét seed 0–39 nhiễu 0.15 mm đều đạt; test nhiễu loạn 1e-9 / hoán vị thứ tự đỉnh+mặt cho cùng kết quả đạt/không đạt. **Ưu tiên 1** |
-| **A7-03c** | Một định nghĩa nâng xoang: planner + adapter gọi `ivn.sinus.implant_sinus_protrusion_mm` thay `length − rbh` / `length − t_floor`; thêm `ivn.cost.graft_units(volume_cm3)` dùng chung cho `price_option` và adapter; `discretization_uncertainty_mm` của adapter lấy từ kết quả hàm đo thay `0.5·max(spacing)` | `ivn/planner.py`, `ivn/decision/adapter.py`, `ivn/cost.py`, test tương ứng (không sửa `tests/contracts/`) | Neon; Carbon kiểm A7-03cR | đặt dưới mào 1 mm → nâng xoang tăng đúng 1 mm (đáp án giải tích); grep không còn công thức `length − rbh`/làm tròn 0.5 cc chép lại; E2E R46/R16 xanh. **Ưu tiên 2** |
-| **A2-06b** | Implement `ivn/pano.py` cho pass contract A2-06 (đã duyệt), gỡ xfail | `ivn/pano.py`, `tests/test_pano_extra.py` (mới); gỡ xfail `tests/contracts/test_wp02_pano.py` | Neon (agent riêng); Carbon kiểm A2-06bR | 28/28 contract đạt; dùng `vol.affine` + `ivn.geom.grid`, không lật trái-phải; mọi ngưỡng từ `PanoConfig` |
-| **A10-09** | Regex đọc luồng PDF trong E2E: `tests/e2e/test_e2e_r46_r16.py:625` (`stream\r?\n(.*?)\r?\nendstream`) có thể ăn mất byte `0x0d` cuối luồng FlateDecode → đọc theo `/Length` như `tests/test_report_pdf.py:595`; dùng chung một helper | `tests/e2e/test_e2e_r46_r16.py`, `tests/test_report_pdf.py` (chỉ tách helper nếu cần) | Hydrogen | test mới: luồng kết thúc bằng `0x0d` vẫn giải nén đúng; E2E xanh trên Py3.9 |
-| **A9-08d** | Kho tri thức ghi lại allowlist đã dùng khi `reviewers_path` khác mặc định (đường dẫn tương đối + sha256 nội dung) trong bản ghi review, để audit biết người duyệt được kiểm theo danh sách nào | `ivn/knowledge/store.py` (chỉ `record_review`), test mới trong `tests/test_decision_hardening.py` | Hydrogen; Lead đọc từng dòng (code lõi KB, không xóa gì) | bản ghi cũ đọc được như trước; có trường mới khi truyền `reviewers_path` |
+| **A4-02** | Bộ nhớ trên CBCT thật (~10⁸ voxel): bỏ mọi mảng float toàn volume còn lại trong `rasterize_occupancy`, `planned_augmentation` (`tgt`/`frac`/`occ`), EDT trong `clearance_to_structure` (chỉ tính trong bbox cấu trúc + lề); ndarray trần không affine → fail closed thay cảnh báo (nếu không phá contract; nếu phá thì ghi ASK) | `ivn/geom/geometry.py`, `ivn/geom/grid.py`, `ivn/geom/batch.py`, test mới `tests/geom/test_memory_budget.py` | Neon; Carbon kiểm A4-02R | kết quả trùng bản cũ ≤1e-9 trên mọi test; test `tracemalloc` volume 400×400×400 (6.4·10⁷ voxel): đỉnh bộ nhớ mỗi hàm < 1/4 kích thước float32 toàn volume; thời gian không tệ hơn 1.5×. **Ưu tiên 1** |
+| **A10-10** | E2E đầy đủ R46 + R16 thêm F02 và F07: phantom → `ivn.pano` (FDI, răng mất) → `ivn.reg` + `ivn.bite` → planner → decide → options → KB → PDF; mã răng mất trong PDF phải khớp FDI do `ivn.pano` tìm ra | `tests/e2e/test_e2e_full_chain.py` (mới), `ivn/geom/phantom_*.py` chỉ thêm hàm ghép phantom nếu cần (không sửa hàm cũ) | Carbon; Neon kiểm A10-10R | chạy <120 s trên Mac; R46 và R16 đều qua; một kịch bản lỗi (bite lệch gương) phải dừng chuỗi fail closed, không ra PDF "đạt" |
+| **A9-10** | Vỏ Slicer: bước F02 (vẽ/nhận điểm cung hàm → pano cong → bảng FDI, chọn răng mất) gọi `ivn.pano`, chỉ là UI + logic mỏng | `slicer/ImplantVN/logic/pano_step.py` (mới), `slicer/ImplantVN/ImplantVN.py` (chỉ đăng ký bước), `slicer/ImplantVN/tests/test_pano_step.py` | Hydrogen; Carbon kiểm A9-10R | test ngoài Slicer xanh; không tự tính lại số đo; `needs_manual_selection` hiện cảnh báo và bắt bác sĩ chọn răng |
+| **A9-08e** | `_allowlist_audit_metadata`: khi đường dẫn không tương đối được với cwd/thư mục KB thì chỉ ghi tên file (không ghi đường dẫn tuyệt đối chứa thư mục người dùng); đọc file một lần dùng cho cả kiểm người duyệt lẫn sha256 nếu làm được không đổi API | `ivn/knowledge/store.py` (chỉ hàm đó), `tests/test_decision_hardening.py` | Hydrogen; Lead đọc từng dòng | bản ghi cũ verify được; test đường dẫn tuyệt đối ngoài cwd chỉ còn tên file |
 
 ## 3. Việc của Huy (không giao Gemini)
 - A10-04: chạy `scripts/workstation_check.py` trên máy trạm Windows.
