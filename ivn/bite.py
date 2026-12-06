@@ -128,10 +128,22 @@ _PPF_BASIN_DEDUP_TRANS_MM = 0.30
 _PPF_POOL_CANDS = 26
 _PPF_MAX_COARSE_REFINE_CANDS = 14
 _PPF_MAX_FINE_REFINE_CANDS = 3
+_PPF_MAX_COMPETITIVE_FINE_CANDS = 6
+_PPF_COARSE_COMPETITIVE_FRAC = 0.88
 _PPF_FALLBACK_COARSE_CANDS = 10
 _PPF_MAX_TRI_PROBES = 2
+_PPF_MAX_COMPETITIVE_TRI_PROBES = 5
+_PPF_FINE_COMPETITIVE_FRAC = 0.75
+_PPF_AMBIG_MIN_TOP_SCORE_FRAC = 0.25
 _PPF_FALLBACK_MIN_INLIER_FRAC = 0.32
 _PPF_FALLBACK_MAX_RMS_MM = 0.35
+
+# Pose ambiguity separation & competitiveness parameters (thresholds come from BiteConfig)
+_AMBIG_MIN_SHIFT_FACTOR = 4.0
+_AMBIG_MIN_SHIFT_MM = 3.0
+_AMBIG_MIN_ROT_RAD = math.radians(20.0)
+_AMBIG_MIN_INLIER_RATIO = 0.85
+_AMBIG_MAX_RMS_GAP_FRAC = 0.70
 
 # Local ICP refinement parameters
 _ICP_DENSE_MAX_PTS = 20000
@@ -1205,7 +1217,7 @@ def _refine_and_probe_batch(
     arch_tree: cKDTree,
     *,
     inlier_dist_mm: float,
-) -> tuple[float, np.ndarray, float, float, list[np.ndarray], list[np.ndarray]]:
+) -> tuple[float, np.ndarray, float, float, list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
     """Two-stage KD-ICP funnel (coarse capture -> deduplicated fine refine -> Tri-ICP probe)."""
     kd_tau = max(1.2, 1.5 * inlier_dist_mm)
     coarse_tau = max(2.5, 3.0 * inlier_dist_mm)
@@ -1232,14 +1244,39 @@ def _refine_and_probe_batch(
         coarse_refined.append((score, idx_c, t_c))
     coarse_refined.sort(key=lambda item: (-item[0], item[1]))
 
-    # Deduplicate Stage-A basins before fine KD-ICP so we only refine distinct local minima
-    fine_seeds, _ = _dedup_se3_poses(
-        coarse_refined,
-        bite_centroid,
-        max_cands=_PPF_MAX_FINE_REFINE_CANDS,
-        rot_rad=_PPF_COARSE_BASIN_ROT_RAD,
-        trans_mm=_PPF_COARSE_BASIN_TRANS_MM,
-    )
+    # Deduplicate Stage-A basins before fine KD-ICP; expand up to _PPF_MAX_COMPETITIVE_FINE_CANDS
+    # when multiple distinct basins tie closely (e.g. symmetric small buccal crops).
+    top_coarse_sc = coarse_refined[0][0]
+    if top_coarse_sc > 0.0:
+        competitive_coarse = [
+            item for item in coarse_refined if item[0] >= _PPF_COARSE_COMPETITIVE_FRAC * top_coarse_sc
+        ]
+        fine_seeds, fine_centroids = _dedup_se3_poses(
+            competitive_coarse,
+            bite_centroid,
+            max_cands=_PPF_MAX_COMPETITIVE_FINE_CANDS,
+            rot_rad=_PPF_COARSE_BASIN_ROT_RAD,
+            trans_mm=_PPF_COARSE_BASIN_TRANS_MM,
+        )
+        if len(fine_seeds) < _PPF_MAX_FINE_REFINE_CANDS:
+            extra_seeds, _ = _dedup_se3_poses(
+                coarse_refined,
+                bite_centroid,
+                max_cands=_PPF_MAX_FINE_REFINE_CANDS - len(fine_seeds),
+                rot_rad=_PPF_COARSE_BASIN_ROT_RAD,
+                trans_mm=_PPF_COARSE_BASIN_TRANS_MM,
+                existing_poses=fine_seeds,
+                existing_centroids=fine_centroids,
+            )
+            fine_seeds.extend(extra_seeds)
+    else:
+        fine_seeds, _ = _dedup_se3_poses(
+            coarse_refined,
+            bite_centroid,
+            max_cands=_PPF_MAX_FINE_REFINE_CANDS,
+            rot_rad=_PPF_COARSE_BASIN_ROT_RAD,
+            trans_mm=_PPF_COARSE_BASIN_TRANS_MM,
+        )
     if not fine_seeds:
         fine_seeds = [coarse_refined[0][2]]
 
@@ -1265,15 +1302,26 @@ def _refine_and_probe_batch(
         refined.append((score, idx_f, t_ref))
     refined.sort(key=lambda item: (-item[0], item[1]))
 
-    # Deduplicate Stage-B converged basins before exact point-to-triangle probe
+    # Deduplicate Stage-B converged basins before exact point-to-triangle probe;
+    # only expand tri-probes beyond _PPF_MAX_TRI_PROBES when the top basin has
+    # credible surface support (avoids wasting tri-probes on noisy/mismatched fits).
     top_kd_score = refined[0][0]
-    competitive_refined = [
-        item for item in refined if item[0] >= 0.85 * top_kd_score
-    ] or refined[:1]
+    expand_probes = top_kd_score >= _PPF_AMBIG_MIN_TOP_SCORE_FRAC * float(len(ip))
+    fine_frac = _PPF_FINE_COMPETITIVE_FRAC if expand_probes else 0.85
+    max_probes = (
+        max(_PPF_MAX_TRI_PROBES, _PPF_MAX_COMPETITIVE_TRI_PROBES)
+        if expand_probes
+        else _PPF_MAX_TRI_PROBES
+    )
+    competitive_refined = (
+        [item for item in refined if item[0] >= fine_frac * top_kd_score]
+        if top_kd_score > 0.0
+        else refined[:1]
+    ) or refined[:1]
     distinct_basins, distinct_centroids = _dedup_se3_poses(
         competitive_refined,
         bite_centroid,
-        max_cands=_PPF_MAX_TRI_PROBES,
+        max_cands=max_probes,
         rot_rad=_PPF_BASIN_DEDUP_ROT_RAD,
         trans_mm=_PPF_BASIN_DEDUP_TRANS_MM,
     )
@@ -1287,6 +1335,7 @@ def _refine_and_probe_batch(
     best_t = distinct_basins[0]
     best_frac = 0.0
     best_rms = float("inf")
+    probed_basins: list[np.ndarray] = []
     for t_ref in distinct_basins:
         t_p = _icp_tri_refine(
             ip,
@@ -1297,6 +1346,7 @@ def _refine_and_probe_batch(
             max_iters=_ICP_TRI_PROBE_ITERS,
             shift_tol_mm=_ICP_TRI_PROBE_TOL_MM,
         )
+        probed_basins.append(t_p)
         pc = ip @ t_p[:3, :3].T + t_p[:3, 3][None, :]
         nc = inr @ t_p[:3, :3].T
         dists, _, tri_ids = arch_accel.closest_points_with_tri(pc)
@@ -1310,7 +1360,7 @@ def _refine_and_probe_batch(
             best_frac = float(np.mean(strict_in))
             best_rms = float(np.sqrt(np.mean(dists[strict_in] ** 2))) if np.any(strict_in) else float("inf")
 
-    return best_sc, best_t, best_frac, best_rms, distinct_basins, distinct_centroids
+    return best_sc, best_t, best_frac, best_rms, distinct_basins, distinct_centroids, probed_basins
 
 
 def _align_bite_subset_to_arch(
@@ -1323,10 +1373,10 @@ def _align_bite_subset_to_arch(
     *,
     inlier_dist_mm: float,
     t_init_anchor: np.ndarray | None = None,
-) -> tuple[np.ndarray, list[tuple[float, np.ndarray, np.ndarray]]]:
+) -> tuple[np.ndarray, list[tuple[float, np.ndarray, np.ndarray]], list[np.ndarray]]:
     """Align a bite point cloud onto an arch surface globally (PPF) or from anchors, then refine."""
     if len(bite_pts) < _ICP_TRI_MIN_INLIERS:
-        return np.eye(4, dtype=np.float64), []
+        return np.eye(4, dtype=np.float64), [], []
 
     if t_init_anchor is not None:
         icp_idx = _fps_indices(bite_pts, min(_ICP_KD_SUBSAMPLE_PTS, len(bite_pts)))
@@ -1352,8 +1402,8 @@ def _align_bite_subset_to_arch(
                 max_iters=_ICP_TRI_POLISH_ITERS,
                 shift_tol_mm=_ICP_TRI_POLISH_TOL_MM,
             )
-            return t_pol, []
-        return t_kd, []
+            return t_pol, [], []
+        return t_kd, [], []
 
     arch_cent_n_sm = _smooth_normals(
         arch_accel.centroids,
@@ -1377,7 +1427,7 @@ def _align_bite_subset_to_arch(
             bin_offset=0.5,
         )
         if not proper_cands:
-            return np.eye(4, dtype=np.float64), improper_cands
+            return np.eye(4, dtype=np.float64), improper_cands, []
 
     eval_idx = _fps_indices(bite_pts, min(_PPF_SCORE_PTS, len(bite_pts)))
     ep, en = bite_pts[eval_idx], bite_normals_sm[eval_idx]
@@ -1392,7 +1442,7 @@ def _align_bite_subset_to_arch(
         trans_mm=_PPF_DEDUP_TRANS_MM,
     )
     if not pool:
-        return np.eye(4, dtype=np.float64), improper_cands
+        return np.eye(4, dtype=np.float64), improper_cands, []
 
     icp_idx = _fps_indices(bite_pts, min(_ICP_KD_SUBSAMPLE_PTS, len(bite_pts)))
     ip, inr = bite_pts[icp_idx], bite_normals_sm[icp_idx]
@@ -1402,7 +1452,7 @@ def _align_bite_subset_to_arch(
     # Pass 1: two-stage funnel across top distinct PPF candidates
     batch1 = pool[:_PPF_MAX_COARSE_REFINE_CANDS]
     batch1_centroids = pool_centroids[:_PPF_MAX_COARSE_REFINE_CANDS]
-    best_sc, best_t, best_frac, best_rms, basins1, basin_c1 = _refine_and_probe_batch(
+    best_sc, best_t, best_frac, best_rms, basins1, basin_c1, probed_all = _refine_and_probe_batch(
         batch1,
         cp,
         cnr,
@@ -1451,7 +1501,7 @@ def _align_bite_subset_to_arch(
             batch2.extend(extra_chosen)
 
         if batch2:
-            sc2, t2, _, _, _, _ = _refine_and_probe_batch(
+            sc2, t2, _, _, _, _, probed2 = _refine_and_probe_batch(
                 batch2,
                 cp,
                 cnr,
@@ -1464,6 +1514,7 @@ def _align_bite_subset_to_arch(
                 arch_tree,
                 inlier_dist_mm=inlier_dist_mm,
             )
+            probed_all = list(probed_all) + list(probed2)
             if sc2 > best_sc:
                 best_sc = sc2
                 best_t = t2
@@ -1482,7 +1533,111 @@ def _align_bite_subset_to_arch(
             max_iters=_ICP_TRI_POLISH_ITERS,
             shift_tol_mm=_ICP_TRI_POLISH_TOL_MM,
         )
-    return best_t, improper_cands
+    return best_t, improper_cands, probed_all
+
+
+def _has_ambiguous_competing_pose(
+    bite_v_ios: np.ndarray,
+    bite_faces: np.ndarray,
+    bite_normals_sm: np.ndarray,
+    arch_accel: _MeshQueryAccel,
+    t_win: np.ndarray,
+    alt_basins: list[np.ndarray],
+    assign_arch: np.ndarray,
+    *,
+    allow_complement: bool,
+    win_rms_mm: float | None,
+    win_inlier_count: int,
+    max_residual_mm: float,
+    max_p95_residual_mm: float,
+    min_overlap_ratio: float,
+    inlier_dist_mm: float,
+) -> bool:
+    """Return True iff a geometrically distinct refined basin also passes the caller's arch gates."""
+    if not alt_basins or win_rms_mm is None or win_inlier_count < _MIN_EVAL_INLIERS:
+        return False
+    if win_rms_mm > max_residual_mm:
+        return False
+    if int(np.sum(assign_arch)) < _MIN_EVAL_INLIERS:
+        return False
+
+    c_ref = np.mean(bite_v_ios[assign_arch], axis=0)
+    r_win = t_win[:3, :3]
+    c_win = r_win @ c_ref + t_win[:3, 3]
+    min_shift_mm = max(_AMBIG_MIN_SHIFT_FACTOR * inlier_dist_mm, _AMBIG_MIN_SHIFT_MM)
+    min_shift_sq = min_shift_mm * min_shift_mm
+    rot_trace_thresh = 1.0 + 2.0 * math.cos(_AMBIG_MIN_ROT_RAD)
+    min_alt_inliers = _AMBIG_MIN_INLIER_RATIO * float(win_inlier_count)
+    max_rms_gap = _AMBIG_MAX_RMS_GAP_FRAC * max_residual_mm
+
+    comp_mask = ~assign_arch
+    can_check_comp = allow_complement and int(np.sum(comp_mask)) >= _MIN_EVAL_INLIERS
+    arch_pts_ios = bite_v_ios[assign_arch]
+    arch_nrm_ios = bite_normals_sm[assign_arch]
+    comp_pts_ios = bite_v_ios[comp_mask] if can_check_comp else np.empty((0, 3), dtype=np.float64)
+    comp_nrm_ios = bite_normals_sm[comp_mask] if can_check_comp else np.empty((0, 3), dtype=np.float64)
+
+    # Deduplicate candidate basins (e.g. Pass 1 + Pass 2) before triangle queries
+    seen_rots: list[np.ndarray] = [r_win]
+    seen_centroids: list[np.ndarray] = [c_win]
+    dup_trace_thresh = 1.0 + 2.0 * math.cos(_PPF_BASIN_DEDUP_ROT_RAD)
+    dup_shift_sq = _PPF_BASIN_DEDUP_TRANS_MM * _PPF_BASIN_DEDUP_TRANS_MM
+
+    for t_alt in alt_basins:
+        r_alt = t_alt[:3, :3]
+        c_alt = r_alt @ c_ref + t_alt[:3, 3]
+        dc = c_alt - c_win
+        shift_sq = float(dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2])
+        tr_val = float(np.einsum("ij,ij->", r_alt, r_win))
+        if shift_sq <= min_shift_sq and tr_val >= rot_trace_thresh:
+            continue
+        is_dup = False
+        for r_prev, c_prev in zip(seen_rots, seen_centroids):
+            dp = c_alt - c_prev
+            if float(dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]) < dup_shift_sq:
+                if float(np.einsum("ij,ij->", r_alt, r_prev)) > dup_trace_thresh:
+                    is_dup = True
+                    break
+        if is_dup:
+            continue
+        seen_rots.append(r_alt)
+        seen_centroids.append(c_alt)
+
+        p_same = arch_pts_ios @ r_alt.T + t_alt[:3, 3][None, :]
+        n_same = arch_nrm_ios @ r_alt.T
+        d_same, _, tid_same = arch_accel.closest_points_with_tri(p_same)
+        cos_same = np.einsum("ij,ij->i", n_same, arch_accel.unit_normals[tid_same])
+        rms_same = float(np.sqrt(np.mean(d_same ** 2)))
+        best_mask = assign_arch
+        best_rms = rms_same
+        best_p95 = float(np.percentile(d_same, 95))
+        best_n_in = int(np.sum((d_same <= inlier_dist_mm) & (cos_same >= _MIN_NORMAL_AGREEMENT)))
+
+        if can_check_comp:
+            p_comp = comp_pts_ios @ r_alt.T + t_alt[:3, 3][None, :]
+            n_comp = comp_nrm_ios @ r_alt.T
+            d_comp, _, tid_comp = arch_accel.closest_points_with_tri(p_comp)
+            rms_comp = float(np.sqrt(np.mean(d_comp ** 2)))
+            if rms_comp < best_rms:
+                cos_comp = np.einsum("ij,ij->i", n_comp, arch_accel.unit_normals[tid_comp])
+                best_mask = comp_mask
+                best_rms = rms_comp
+                best_p95 = float(np.percentile(d_comp, 95))
+                best_n_in = int(np.sum((d_comp <= inlier_dist_mm) & (cos_comp >= _MIN_NORMAL_AGREEMENT)))
+
+        if (
+            best_rms <= max_residual_mm
+            and best_p95 <= max_p95_residual_mm
+            and float(best_n_in) >= min_alt_inliers
+            and (best_rms - win_rms_mm) <= max_rms_gap
+        ):
+            p_alt = bite_v_ios @ r_alt.T + t_alt[:3, 3][None, :]
+            alt_ov = _compute_arch_overlap_ratio(
+                arch_accel, p_alt, bite_faces, best_mask, inlier_dist_mm=inlier_dist_mm
+            )
+            if alt_ov >= min_overlap_ratio:
+                return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -2085,12 +2240,13 @@ def align_bite(
         if pre_scale_u_bad or pre_det_u_bad:
             pre_upper_blocked = True
 
+    alt_basins_u: list[np.ndarray] = []
     if pre_upper_blocked:
         assert t_bite_init is not None
         t_bite_to_cbct = _safe_orthonormalize_se3(t_bite_init, name="T_bite_to_cbct")
         improper_u: list[tuple[float, np.ndarray, np.ndarray]] = []
     else:
-        t_bite_to_cbct, improper_u = _align_bite_subset_to_arch(
+        t_bite_to_cbct, improper_u, alt_basins_u = _align_bite_subset_to_arch(
             bite_v_ios,
             bite_n_sm,
             upper_accel,
@@ -2133,6 +2289,7 @@ def align_bite(
 
     lower_attempted = False
     improper_l: list[tuple[float, np.ndarray, np.ndarray]] = []
+    alt_basins_l: list[np.ndarray] = []
     if pre_lower_blocked:
         assert t_b2l_init is not None
         t_bite_to_lower = _safe_orthonormalize_se3(t_b2l_init, name="T_bite_to_lower")
@@ -2143,7 +2300,7 @@ def align_bite(
     elif t_b2l_init is not None:
         lower_pts_src = bite_v_ios[rem_mask] if int(np.sum(rem_mask)) >= _MIN_LOWER_REMAINING_PTS else bite_v_ios
         lower_nrm_src = bite_n_sm[rem_mask] if int(np.sum(rem_mask)) >= _MIN_LOWER_REMAINING_PTS else bite_n_sm
-        t_bite_to_lower, improper_l = _align_bite_subset_to_arch(
+        t_bite_to_lower, improper_l, alt_basins_l = _align_bite_subset_to_arch(
             lower_pts_src,
             lower_nrm_src,
             lower_ios_accel,
@@ -2158,7 +2315,7 @@ def align_bite(
         )
         lower_attempted = True
     elif int(np.sum(rem_mask)) >= _MIN_LOWER_REMAINING_PTS:
-        t_bite_to_lower, improper_l = _align_bite_subset_to_arch(
+        t_bite_to_lower, improper_l, alt_basins_l = _align_bite_subset_to_arch(
             bite_v_ios[rem_mask],
             bite_n_sm[rem_mask],
             lower_ios_accel,
@@ -2248,6 +2405,46 @@ def align_bite(
         if lower_attempted
         else 0.0
     )
+
+    # 5b. Pose ambiguity check across distinct refined PPF basins (fail closed when
+    #     two geometrically distinct poses both satisfy the caller's BiteConfig gates)
+    upper_pose_ambiguous = _has_ambiguous_competing_pose(
+        bite_v_ios,
+        bite_f,
+        bite_n_sm,
+        upper_accel,
+        t_bite_to_cbct,
+        alt_basins_u,
+        assign_u,
+        allow_complement=True,
+        win_rms_mm=upper_residual_mm,
+        win_inlier_count=n_in_u,
+        max_residual_mm=float(config.max_upper_residual_mm),
+        max_p95_residual_mm=float(config.max_upper_p95_residual_mm),
+        min_overlap_ratio=float(config.min_overlap_ratio_upper),
+        inlier_dist_mm=inlier_dist,
+    )
+    lower_pose_ambiguous = (
+        _has_ambiguous_competing_pose(
+            bite_v_ios,
+            bite_f,
+            bite_n_sm,
+            lower_ios_accel,
+            t_bite_to_lower,
+            alt_basins_l,
+            assign_l,
+            allow_complement=False,
+            win_rms_mm=lower_residual_mm,
+            win_inlier_count=n_in_l,
+            max_residual_mm=float(config.max_lower_residual_mm),
+            max_p95_residual_mm=float(config.max_lower_p95_residual_mm),
+            min_overlap_ratio=float(config.min_overlap_ratio_lower),
+            inlier_dist_mm=inlier_dist,
+        )
+        if lower_attempted
+        else False
+    )
+    pose_ambiguous = upper_pose_ambiguous or lower_pose_ambiguous
 
     # 6. Arch-wide verified post-ICP isotropic scale ratios (reusing ivn.reg._estimate_surface_scale)
     surf_u_attempted = (
@@ -2380,6 +2577,9 @@ def align_bite(
         det_rotation_bite=det_bite,
         interpenetration_mm=interpenetration_mm,
     )
+    if pose_ambiguous:
+        passed = False
+        reasons = reasons + ("ambiguous_pose",)
 
     provenance: dict[str, Any] = {
         "algorithm": "ppf_p2pl_tri_icp_se3",
@@ -2389,6 +2589,7 @@ def align_bite(
         "init_mode_upper": "anchors_kabsch" if anc_upper is not None else "ppf_global",
         "init_mode_lower": "anchors_kabsch" if anc_lower is not None else "ppf_global",
         "occlusal_distance_method": occ_method,
+        "pose_ambiguous": bool(pose_ambiguous),
         "upper_vertices": int(len(upper_v_cbct)),
         "upper_faces": int(len(upper_f)),
         "lower_vertices": int(len(lower_v_ios)),
