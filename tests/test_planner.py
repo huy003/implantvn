@@ -1553,9 +1553,16 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
                 graft_scenarios=(sc_crestal,),
             )
         )
-        by_key = {(c.plan.catalog_ref, c.metrics["platform_offset_mm"]): c for c in cands}
-        c_crest = by_key[("SYNTH-4.0x10.0", 0.0)]
-        c_sub = by_key[("SYNTH-4.0x10.0", 1.0)]
+        c_crest = next(
+            c for c in cands
+            if c.plan.catalog_ref == "SYNTH-4.0x10.0"
+            and c.metrics["platform_offset_mm"] == pytest.approx(0.0, abs=1e-6)
+        )
+        c_sub = next(
+            c for c in cands
+            if c.plan.catalog_ref == "SYNTH-4.0x10.0"
+            and c.metrics["platform_offset_mm"] == pytest.approx(1.0, abs=1e-6)
+        )
 
         # Anatomical RBH stays constant while subcrestal placement increases sinus_lift_mm by exact +1.0 mm.
         assert c_crest.metrics["residual_bone_height_mm"] == pytest.approx(
@@ -1580,7 +1587,11 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
             assert cand.metrics["sinus_lift_mm"] == pytest.approx(ref_prot, abs=1e-9)
 
         # Short implant (L=3.5 < RBH~5.0) at crest has zero protrusion.
-        c_short_crest = by_key[("SYNTH-4.0x3.5", 0.0)]
+        c_short_crest = next(
+            c for c in cands
+            if c.plan.catalog_ref == "SYNTH-4.0x3.5"
+            and c.metrics["platform_offset_mm"] == pytest.approx(0.0, abs=1e-6)
+        )
         assert c_short_crest.metrics["sinus_lift_mm"] == 0.0
 
 

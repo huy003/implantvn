@@ -68,6 +68,7 @@ from ivn.geom.grid import (
     assert_affine_matches,
     validate_voxel_affine,
 )
+from ivn.knowledge.corrections import angle_deg
 from ivn.mesh_qc import MeshError, check_mesh
 from ivn.sinus import (
     ResidualBoneHeightResult,
@@ -248,13 +249,6 @@ def _require_str_tuple(
     if not allow_empty and len(raw_list) == 0:
         raise PlannerError(f"{name}: không được rỗng")
     return tuple(_require_non_empty_str(v, f"{name}[{i}]") for i, v in enumerate(raw_list))
-
-
-def _angle_deg_stable(a: np.ndarray, b: np.ndarray) -> float:
-    """Góc giữa hai vector đơn vị tính bằng atan2(|a×b|, a·b) (độ), ổn định gần 0°."""
-    cross_norm = float(np.linalg.norm(np.cross(a, b)))
-    dot_val = float(np.dot(a, b))
-    return float(math.degrees(math.atan2(cross_norm, dot_val)))
 
 
 def _plan_axis_normalized(axis: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -895,6 +889,17 @@ def _prepare_target_bone(
     raise GeometryError(f"{name}: kiểu target_bone không hợp lệ ({type(target_bone).__name__})")
 
 
+def _is_non_empty_target_bone(target_bone: CroppedOccupancy | LabelMap | np.ndarray) -> bool:
+    """Trả False khi ``target_bone`` rỗng hoàn toàn (all-False hoặc toàn 0), giữ NaN/giá trị âm qua validation."""
+    if isinstance(target_bone, LabelMap):
+        return bool(target_bone.data.any())
+    if isinstance(target_bone, CroppedOccupancy):
+        if target_bone.base_mask is not None and bool(target_bone.base_mask.data.any()):
+            return True
+        return target_bone.data.size > 0 and not bool(np.all(target_bone.data == 0.0))
+    return target_bone.size > 0 and not bool(np.all(target_bone == 0.0))
+
+
 def _extract_catalog_items(
     catalog: Sequence[CatalogItemLike],
     search_grid: SearchGridConfig,
@@ -1046,28 +1051,27 @@ def _generate_poses(
         for db in search_grid.buccolingual_offsets_mm:
             for dm in search_grid.mesiodistal_offsets_mm:
                 p = p0 + da * a_hat + db * b_hat + dm * m_hat
-                offset_mm = float(np.linalg.norm(p - p0))
                 p_tuple = (float(p[0]), float(p[1]), float(p[2]))
+                offset_mm = float(math.dist(p_tuple, prosthetic.ideal_platform_lps))
                 for theta_deg, phi_deg in tilt_pairs:
                     if theta_deg == 0.0:
                         axis_vec = a_hat.copy()
-                        ang_deg = 0.0
                     else:
                         theta_rad = math.radians(theta_deg)
                         phi_rad = math.radians(phi_deg)
                         u_perp = math.cos(phi_rad) * b_hat + math.sin(phi_rad) * m_hat
                         axis_vec = math.cos(theta_rad) * a_hat + math.sin(theta_rad) * u_perp
                         axis_vec = axis_vec / float(np.linalg.norm(axis_vec))
-                        ang_deg = _angle_deg_stable(axis_vec, a_hat)
                     axis_tuple = (float(axis_vec[0]), float(axis_vec[1]), float(axis_vec[2]))
                     plan_axis = _plan_axis_normalized(axis_tuple)
+                    ang_deg = float(angle_deg(plan_axis, prosthetic.ideal_axis_lps))
                     poses.append(
                         _PoseSpec(
                             pose_idx=pose_idx,
                             platform_lps=p_tuple,
                             axis_lps=axis_tuple,
                             plan_axis_lps=plan_axis,
-                            prosthetic_angle_deg=float(ang_deg),
+                            prosthetic_angle_deg=ang_deg,
                             platform_offset_mm=offset_mm,
                         )
                     )
@@ -1414,7 +1418,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     effective_bone_lm=bone_lm,
                 )
             )
-        elif tgt_arg is None:
+        elif tgt_arg is None or not _is_non_empty_target_bone(tgt_arg):
             prepared_scenarios.append(
                 _ScenarioSpec(
                     scenario_key=scenario_key,
@@ -1739,8 +1743,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     "min_ridge_width_mm": min_ridge_width_mm,
                     "max_width_deficit_mm": max_width_deficit_mm,
                     "bone_containment_ratio": containment,
-                    "prosthetic_angle_deg": float(round(pose.prosthetic_angle_deg, 6)),
-                    "platform_offset_mm": float(round(pose.platform_offset_mm, 6)),
+                    "prosthetic_angle_deg": float(pose.prosthetic_angle_deg),
+                    "platform_offset_mm": float(pose.platform_offset_mm),
                     "prosthetic_space_mm": prosthetic.prosthetic_space_mm,
                     "planned_graft_volume_mm3": sc_spec.planned_graft_volume_mm3,
                     "sinus_lift_mm": sinus_lift_mm,
