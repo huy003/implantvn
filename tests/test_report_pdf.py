@@ -14,7 +14,7 @@ import sys
 import warnings
 import zlib
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Mapping
 
 import pytest
 
@@ -580,30 +580,47 @@ def _read_pdf_literal(stream_bytes: bytes, start_idx: int) -> tuple[bytes, int]:
     return bytes(out), i
 
 
-def _extract_pdf_text_lines(pdf_bytes: bytes) -> list[str]:
-    objs = {
+def parse_pdf_objects(pdf_bytes: bytes) -> dict[int, bytes]:
+    """Index PDF ``<oid> <gen> obj ... endobj`` bodies by integer object id."""
+    return {
         int(m.group(1)): m.group(2)
-        for m in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)\bendobj\b", pdf_bytes, re.S)
+        for m in re.finditer(rb"(\d+)\s+\d+\s+obj\b(.*?)\bendobj\b", pdf_bytes, re.S)
     }
 
-    def get_stream(oid: int) -> bytes:
-        body = objs[oid]
-        sm = re.search(rb"stream\r?\n", body)
-        if not sm:
-            return b""
-        start = sm.end()
-        len_m = re.search(rb"/Length\s+(\d+)(?:\s+0\s+R)?", body)
-        if len_m:
+
+def extract_pdf_stream(objs: Mapping[int, bytes], oid: int) -> bytes:
+    """Extract and optionally FlateDecode-decompress a PDF stream using ``/Length``.
+
+    Uses the stream dictionary's ``/Length`` (direct ``<int>`` or indirect
+    ``<oid> <gen> R``) to slice the exact byte payload after ``stream\\r\\n`` or
+    ``stream\\n``, avoiding ``stream...endstream`` regex truncation on trailing
+    ``0x0d`` bytes. Falls back to ``endstream`` only when ``/Length`` is absent.
+    """
+    body = objs[oid]
+    sm = re.search(rb"\bstream(?:\r\n|\n)", body)
+    if not sm:
+        return b""
+    header = body[: sm.start()]
+    start = sm.end()
+    len_m = re.search(rb"/Length\s+(\d+)(?:\s+(\d+)\s+R)?\b", header)
+    stream_len: int | None = None
+    if len_m:
+        if len_m.group(2) is not None:
             ref_oid = int(len_m.group(1))
-            if b"0 R" in len_m.group(0) and ref_oid in objs:
+            if ref_oid in objs:
                 stream_len = int(objs[ref_oid].strip())
-                data = body[start : start + stream_len]
-            else:
-                data = body[start : start + int(len_m.group(1))]
         else:
-            em = re.search(rb"\r?\nendstream", body[start:])
-            data = body[start : start + em.start()] if em else body[start:]
-        return zlib.decompress(data) if b"/FlateDecode" in body else data
+            stream_len = int(len_m.group(1))
+    if stream_len is not None:
+        data = body[start : start + stream_len]
+    else:
+        em = re.search(rb"\r?\nendstream", body[start:])
+        data = body[start : start + em.start()] if em else body[start:]
+    return zlib.decompress(data) if b"/FlateDecode" in header else data
+
+
+def _extract_pdf_text_lines(pdf_bytes: bytes) -> list[str]:
+    objs = parse_pdf_objects(pdf_bytes)
 
     lines: list[str] = []
     tf_re = re.compile(rb"\s*/(F\d+)\s+[\d.]+\s+Tf\b")
@@ -616,9 +633,11 @@ def _extract_pdf_text_lines(pdf_bytes: bytes) -> list[str]:
         for fm_m in re.finditer(rb"/(F\d+)\s+(\d+)\s+0\s+R", font_body):
             tu_m = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", objs[int(fm_m.group(2))])
             if tu_m:
-                cmaps[fm_m.group(1).decode("ascii")] = _parse_tounicode_cmap(get_stream(int(tu_m.group(1))))
+                cmaps[fm_m.group(1).decode("ascii")] = _parse_tounicode_cmap(
+                    extract_pdf_stream(objs, int(tu_m.group(1)))
+                )
         cont_m = re.search(rb"/Contents\s+(\d+)\s+0\s+R", body)
-        stream_bytes = get_stream(int(cont_m.group(1)))
+        stream_bytes = extract_pdf_stream(objs, int(cont_m.group(1)))
         for bt in re.finditer(rb"\bBT\b(.*?)\bET\b", stream_bytes, re.S):
             block = bt.group(1)
             cur_font: str | None = None
@@ -807,3 +826,48 @@ def test_long_option_codes_and_numbers_never_split_in_pdf(tmp_path: Path):
         assert any(expected_num in ln for ln in decoded_lines), (
             f"Numeric token {expected_num!r} missing or split in PDF lines"
         )
+
+
+def test_extract_pdf_stream_preserves_trailing_0x0d_with_direct_and_indirect_length():
+    # Adler-32 checksum ends with 0x0d ('\r'), so zlib.compress(payload) genuinely
+    # ends with b"\r" on all platforms and zlib versions.
+    payload = b"ImplantVN synthetic stream #799"
+    assert (zlib.adler32(payload) & 0xFF) == 0x0D
+    compressed = zlib.compress(payload)
+    assert compressed.endswith(b"\r")
+
+    for stream_eol in (b"\n", b"\r\n"):
+        # Direct /Length N
+        direct_pdf = (
+            b"%PDF-1.4\n"
+            b"1 0 obj\n"
+            + f"<< /Filter /FlateDecode /Length {len(compressed)} >>\n".encode("ascii")
+            + b"stream"
+            + stream_eol
+            + compressed
+            + b"\nendstream\nendobj\n"
+        )
+        # Confirm the old non-greedy regex truncates the trailing 0x0d byte and fails.
+        old_m = re.search(rb"stream\r?\n(.*?)\r?\nendstream", direct_pdf, re.S)
+        assert old_m is not None
+        assert len(old_m.group(1)) == len(compressed) - 1
+        with pytest.raises(zlib.error):
+            zlib.decompress(old_m.group(1))
+
+        direct_objs = parse_pdf_objects(direct_pdf)
+        assert extract_pdf_stream(direct_objs, 1) == payload
+
+        # Indirect /Length 2 0 R (and non-zero generation /Length 2 1 R)
+        for gen in (0, 1):
+            indirect_pdf = (
+                b"%PDF-1.4\n"
+                b"1 0 obj\n"
+                + f"<< /Filter /FlateDecode /Length 2 {gen} R >>\n".encode("ascii")
+                + b"stream"
+                + stream_eol
+                + compressed
+                + b"\nendstream\nendobj\n"
+                + f"2 {gen} obj\n{len(compressed)}\nendobj\n".encode("ascii")
+            )
+            indirect_objs = parse_pdf_objects(indirect_pdf)
+            assert extract_pdf_stream(indirect_objs, 1) == payload
