@@ -1026,3 +1026,134 @@ def test_a307f_noisy_and_permuted_trace_preserving_anisotropic_scale_fails_close
     assert res.passed is False
     assert "estimated_scale_lower" in res.reasons
 
+
+def _apply_linear_around_centroid(
+    vertices: np.ndarray,
+    mat_3x3: np.ndarray,
+) -> np.ndarray:
+    c = np.mean(vertices, axis=0, keepdims=True)
+    return (vertices - c) @ mat_3x3.T + c
+
+
+@pytest.mark.parametrize(
+    ("case_id", "crop_mode", "noise_sd", "seed", "target", "mode"),
+    [
+        ("repro_a_unilat_n15_aniso_lower", "unilateral", 0.15, 7, "lower", "diag_103_1_097"),
+        ("repro_b_unilat_n10_z104_lower", "unilateral", 0.10, 8, "lower", "diag_1_1_104"),
+        ("repro_c_bilat_n15_lps_z108_lower", "bilateral", 0.15, 7, "lower", "lps_z108"),
+        ("repro_d1_bilat_n15_yz_shear_upper", "bilateral", 0.15, 7, "upper", "yz_shear_006"),
+        ("repro_d2_bilat_n15_lps_xz_shear_lower", "bilateral", 0.15, 7, "lower", "lps_xz_shear_006"),
+        ("extra_unilat_n15_z104_lower", "unilateral", 0.15, 7, "lower", "diag_1_1_104"),
+        ("extra_unilat_n10_z105_upper", "unilateral", 0.10, 7, "upper", "lps_z105"),
+        ("extra_bilat_n15_z108_upper", "bilateral", 0.15, 7, "upper", "lps_z108"),
+    ],
+)
+def test_a307fr_noisy_anisotropic_z_stretch_and_shear_fail_closed(
+    case_id: str,
+    crop_mode: str,
+    noise_sd: float,
+    seed: int,
+    target: str,
+    mode: str,
+) -> None:
+    """A3-07FR: Noisy anisotropic stretch, out-of-plane Z-stretch, and 6% shear MUST fail closed."""
+    p = PB.make_bite_phantom(
+        bite_crop_mode=crop_mode,
+        bite_noise_sd_mm=noise_sd,
+        arch_noise_sd_mm=0.02,
+        occlusal_gap_mm=0.25,
+        seed=seed,
+    )
+    uv = p["upper_cbct_vertices"].copy()
+    lv = p["lower_ios_vertices"].copy()
+    bv = p["bite_ios_vertices"].copy()
+    r_l = p["gt_T_lower_to_cbct"][:3, :3]
+
+    if mode == "diag_103_1_097":
+        lv = lv * np.array([[1.03, 1.0, 0.97]], dtype=np.float64)
+    elif mode == "diag_1_1_104":
+        lv = lv * np.array([[1.0, 1.0, 1.04]], dtype=np.float64)
+    elif mode == "lps_z108":
+        m_lps = np.diag([1.0, 1.0, 1.08])
+        if target == "lower":
+            lv = _apply_linear_around_centroid(lv, r_l.T @ m_lps @ r_l)
+        else:
+            uv = _apply_linear_around_centroid(uv, m_lps)
+    elif mode == "lps_z105":
+        uv = _apply_linear_around_centroid(uv, np.diag([1.0, 1.0, 1.05]))
+    elif mode == "yz_shear_006":
+        m_yz = np.eye(3, dtype=np.float64)
+        m_yz[1, 2] = 0.06
+        uv = _apply_linear_around_centroid(uv, m_yz)
+    elif mode == "lps_xz_shear_006":
+        m_xz = np.eye(3, dtype=np.float64)
+        m_xz[0, 2] = 0.06
+        lv = _apply_linear_around_centroid(lv, r_l.T @ m_xz @ r_l)
+
+    cfg = _UNILATERAL_CFG if crop_mode == "unilateral" else _NOISY_CFG
+    res = align_bite(
+        uv,
+        p["upper_cbct_faces"],
+        lv,
+        p["lower_ios_faces"],
+        bv,
+        p["bite_ios_faces"],
+        config=cfg,
+    )
+    assert_rigid(res.T_lower_to_cbct, name=f"{case_id}_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name=f"{case_id}_T_bite")
+    assert res.passed is False, f"{case_id}: FALSE PASS (s_u={res.estimated_scale_upper}, s_l={res.estimated_scale_lower})"
+    expected_gate = "estimated_scale_upper" if target == "upper" else "estimated_scale_lower"
+    assert expected_gate in res.reasons
+
+
+def test_a307fr_affine_p2pl_step_non_finite_fails_closed() -> None:
+    """A3-07FR: Direct NaN/Inf inputs to _affine_p2pl_step return None instead of raising LinAlgError."""
+    n_pts = 40
+    eye3 = np.eye(3, dtype=np.float64)
+    zeros3 = np.zeros(3, dtype=np.float64)
+    nrm_ok = np.tile(np.array([1.0, 0.0, 0.0], dtype=np.float64), (n_pts, 1))
+    q_ok = np.zeros((n_pts, 3), dtype=np.float64)
+    d_ok = np.zeros(n_pts, dtype=np.float64)
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        p_bad = np.ones((n_pts, 3), dtype=np.float64)
+        p_bad[0, 0] = bad_val
+        assert bite_mod._affine_p2pl_step(zeros3, eye3, zeros3, q_ok, nrm_ok, d_ok, p_bad, nrm_ok) is None
+
+        q_bad = np.zeros((n_pts, 3), dtype=np.float64)
+        q_bad[1, 2] = bad_val
+        p_ok = np.ones((n_pts, 3), dtype=np.float64)
+        assert bite_mod._affine_p2pl_step(zeros3, eye3, zeros3, q_bad, nrm_ok, d_ok, p_ok, nrm_ok) is None
+
+
+def test_a307fr_noisy_unilateral_rigid_sweep_zero_false_rejections() -> None:
+    """A3-07FR: Rigid noisy unilateral scans (sigma=0.15 mm) MUST pass with 0 false scale rejections."""
+    for seed in (0, 1, 2, 4, 6, 7, 8, 11, 16, 23):
+        p = PB.make_bite_phantom(
+            bite_crop_mode="unilateral",
+            bite_noise_sd_mm=0.15,
+            arch_noise_sd_mm=0.02,
+            occlusal_gap_mm=0.25,
+            seed=seed,
+        )
+        res = align_bite(
+            p["upper_cbct_vertices"],
+            p["upper_cbct_faces"],
+            p["lower_ios_vertices"],
+            p["lower_ios_faces"],
+            p["bite_ios_vertices"],
+            p["bite_ios_faces"],
+            config=_UNILATERAL_CFG,
+        )
+        assert_rigid(res.T_lower_to_cbct, name=f"uni15_{seed}_T_lower")
+        assert_rigid(res.T_bite_to_cbct, name=f"uni15_{seed}_T_bite")
+        assert res.passed is True, (
+            f"unilateral rigid seed={seed} falsely rejected: reasons={res.reasons}, "
+            f"s_u={res.estimated_scale_upper}, s_l={res.estimated_scale_lower}"
+        )
+        assert res.reasons == ()
+        assert res.occlusal_clearance_mm is not None
+        assert res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
+
+
