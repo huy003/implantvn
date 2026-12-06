@@ -88,6 +88,7 @@ _MIN_SCALE_SPREAD_RATIO = 0.05
 _SURFACE_SCALE_TRUST_MAX_RMS_MM = 0.35
 _SURFACE_SCALE_MIN_FULL_INLIER_FRAC = 0.85
 _AFFINE_SUBSAMPLE_PTS = 360
+_AFFINE_STRATIFIED_POOL_PTS = 480
 _AFFINE_MAX_DIST_MM = 4.0
 _AFFINE_MIN_COS = 0.40
 _AFFINE_KD_ITERS = 8
@@ -97,6 +98,8 @@ _AFFINE_MAX_STEP_NORM = 0.25
 _AFFINE_MIN_DET = 0.10
 _AFFINE_IMPROVEMENT_RATIO = 0.90
 _AFFINE_MIN_RMS_DROP_MM = 0.01
+_AFFINE_MIN_F_STAT = 6.0
+_AFFINE_MIN_SIG_DROP_MM = 0.003
 _SIM3_STAGES: tuple[tuple[float, float, int], ...] = (
     (15.0, 0.0, 8),
     (8.0, 0.2, 8),
@@ -1902,6 +1905,8 @@ def _affine_p2pl_step(
     n_in = q_nrm[valid]
     dp_in = p_in - c0[None, :]
     rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
+    if not np.all(np.isfinite(dp_in)) or not np.all(np.isfinite(rhs)) or not np.all(np.isfinite(n_in)):
+        return None
     abs_r = np.abs(rhs)
     sigma = max(1.4826 * float(np.median(abs_r)), 0.05)
     k_huber = 2.0 * sigma
@@ -1916,6 +1921,8 @@ def _affine_p2pl_step(
 
     jw = jac * sqrt_w[:, None]
     bw = rhs * sqrt_w
+    if not np.all(np.isfinite(jw)) or not np.all(np.isfinite(bw)):
+        return None
     col_norms = np.linalg.norm(jw, axis=0)
     if np.any(col_norms <= 1e-12):
         return None
@@ -1954,30 +1961,42 @@ def _estimate_affine_principal_scales(
     arch_tree: cKDTree,
     *,
     max_scale_deviation: float,
-) -> tuple[float, float, float, float, float] | None:
+    d_rig_all: np.ndarray | None = None,
+) -> tuple[float, float, float, float, float, float, bool] | None:
     """Estimate 3-axis principal stretch factors via well-conditioned point-to-plane affine ICP.
 
-    Detects trace-preserving anisotropic distortion (e.g. ``(1.03, 0.97, 1.0)``) that cancels
-    in scalar isotropic scale estimators. Uses a fast KD-tree pre-check followed by exact
-    point-to-triangle polish only when any principal axis approaches ``max_scale_deviation``.
+    Detects trace-preserving anisotropic distortion (e.g. ``(1.03, 0.97, 1.0)``), out-of-plane
+    Z-stretch, and shear that cancel or hide in scalar isotropic scale estimators. Uses a fast
+    KD-tree pre-check followed by exact point-to-triangle polish only when any principal axis
+    approaches ``max_scale_deviation``, then evaluates full-cloud nested-model F-statistic and
+    held-out generalization to separate true deformation from scan noise added in quadrature.
 
     Returns:
-        ``(s_worst, dev_worst, aniso_ratio, rig_rms, aff_rms)`` when well-conditioned and
-        exact triangle polish ran, or ``None`` if rigid fit is already sub-tolerance or
-        geometry is insufficiently 3D-conditioned.
+        ``(s_worst, dev_worst, aniso_ratio, rig_rms_all, aff_rms_all, f_all, ho_improved)``
+        when well-conditioned and exact triangle polish ran, or ``None`` if rigid fit is
+        already sub-tolerance or geometry is insufficiently 3D-conditioned.
     """
-    if len(pts_aligned) < _MIN_SCALE_INLIERS:
+    n_all = len(pts_aligned)
+    if n_all < _MIN_SCALE_INLIERS:
         return None
 
-    sub_idx = _fps_indices(pts_aligned, min(_AFFINE_SUBSAMPLE_PTS, len(pts_aligned)))
+    # Use a spatially stratified 3/4-train / 1/4-held-out split of canonical SE(3)-invariant FPS order
+    # so both training and held-out sets cover rim extremes and interior uniformly.
+    if n_all > _AFFINE_SUBSAMPLE_PTS:
+        k_ord = min(_AFFINE_STRATIFIED_POOL_PTS, n_all)
+        order = _fps_indices(pts_aligned, k_ord)
+        sub_idx = order[(np.arange(k_ord) % 4) != 3][:_AFFINE_SUBSAMPLE_PTS]
+    else:
+        sub_idx = _fps_indices(pts_aligned, n_all)
     work_pts = pts_aligned[sub_idx]
     work_nrm = nrm_aligned[sub_idx]
     if _landmark_spread_ratio(work_pts) < _MIN_SCALE_SPREAD_RATIO:
         return None
 
-    d_rig, _ = arch_accel.closest_points(work_pts)
-    rig_rms = float(np.sqrt(np.mean(d_rig ** 2)))
-    if rig_rms < _AFFINE_MIN_RMS_DROP_MM:
+    if d_rig_all is None:
+        d_rig_all, _ = arch_accel.closest_points(pts_aligned)
+    rig_rms_all = float(np.sqrt(np.mean(d_rig_all ** 2)))
+    if rig_rms_all < _AFFINE_MIN_SIG_DROP_MM:
         return None
 
     c0 = np.mean(work_pts, axis=0)
@@ -2047,9 +2066,27 @@ def _estimate_affine_principal_scales(
         if step_da < 1e-5 and step_dt < 1e-4:
             break
 
-    p_end = dp0 @ a_mat.T + c0[None, :] + t_vec[None, :]
-    d_aff, _ = arch_accel.closest_points(p_end)
-    aff_rms = float(np.sqrt(np.mean(d_aff ** 2)))
+    # Evaluate converged affine map on the FULL assigned surface cloud & held-out subset
+    p_end_all = (pts_aligned - c0[None, :]) @ a_mat.T + c0[None, :] + t_vec[None, :]
+    d_aff_all, _ = arch_accel.closest_points(p_end_all)
+    aff_rms_all = float(np.sqrt(np.mean(d_aff_all ** 2)))
+
+    # Nested-model full-cloud F-statistic (6 extra affine DOF over rigid SE(3))
+    rig_var = rig_rms_all * rig_rms_all
+    aff_var = aff_rms_all * aff_rms_all
+    dof_den = max(n_all - 12, 1)
+    f_all = ((rig_var - aff_var) / 6.0) / max(aff_var / float(dof_den), 1e-18)
+
+    # Held-out generalization check on points outside the FPS training subsample
+    ho_mask = np.ones(n_all, dtype=bool)
+    ho_mask[sub_idx] = False
+    if int(np.sum(ho_mask)) >= _MIN_SCALE_INLIERS:
+        rig_rms_ho = float(np.sqrt(np.mean(d_rig_all[ho_mask] ** 2)))
+        aff_rms_ho = float(np.sqrt(np.mean(d_aff_all[ho_mask] ** 2)))
+        ho_improved = bool(aff_rms_ho < rig_rms_ho)
+    else:
+        ho_improved = True
+
     svals = np.linalg.svd(a_mat, compute_uv=False)
     if len(svals) < 3 or svals[-1] <= 1e-6 or not np.all(np.isfinite(svals)):
         return None
@@ -2063,7 +2100,7 @@ def _estimate_affine_principal_scales(
             dev_worst = dev
             s_worst = sf
     aniso_ratio = float(svals[0] / svals[-1]) - 1.0
-    return s_worst, dev_worst, aniso_ratio, rig_rms, aff_rms
+    return s_worst, dev_worst, aniso_ratio, rig_rms_all, aff_rms_all, float(f_all), ho_improved
 
 
 def _estimate_verified_surface_scale(
@@ -2152,7 +2189,7 @@ def _estimate_verified_surface_scale(
     if (max(iso_scale, 1.0 / iso_scale) - 1.0) > max_scale_deviation:
         return iso_scale
 
-    # Verify all 3 principal axes against anisotropic (including trace-preserving) distortion.
+    # Verify all 3 principal axes against anisotropic (including trace-preserving) & shear distortion.
     aff_check = _estimate_affine_principal_scales(
         pts_aligned,
         nrm_aligned,
@@ -2161,13 +2198,16 @@ def _estimate_verified_surface_scale(
         arch_dense_nrm,
         arch_tree,
         max_scale_deviation=max_scale_deviation,
+        d_rig_all=d_rig,
     )
     if aff_check is not None:
-        s_worst, dev_worst, aniso_ratio, rig_rms, aff_rms = aff_check
-        if (
-            aff_rms < _AFFINE_IMPROVEMENT_RATIO * rig_rms
-            and (rig_rms - aff_rms) >= _AFFINE_MIN_RMS_DROP_MM
-        ):
+        s_worst, dev_worst, aniso_ratio, rig_rms_all, aff_rms_all, f_all, ho_improved = aff_check
+        rms_drop = rig_rms_all - aff_rms_all
+        strong_drop = aff_rms_all < _AFFINE_IMPROVEMENT_RATIO * rig_rms_all and rms_drop >= _AFFINE_MIN_RMS_DROP_MM
+        stat_sig_drop = (
+            ho_improved and f_all >= _AFFINE_MIN_F_STAT and rms_drop >= _AFFINE_MIN_SIG_DROP_MM
+        )
+        if strong_drop or stat_sig_drop:
             if dev_worst > max_scale_deviation:
                 return float(s_worst)
             if aniso_ratio > max_scale_deviation:
