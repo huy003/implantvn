@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 
 def _ensure_paths() -> Path:
@@ -103,9 +103,24 @@ except ImportError:
 
 from logic.env_check import EnvCheckResult, run_env_check
 from logic.mrml_bridge import sync_layer_display_nodes
+from logic.pano_step import (
+    PanoStepPresenter,
+    PanoStepState,
+    PanoStepWidget,
+    extract_markups_control_points_lps,
+)
 from logic.reslice import ReslicePlanes, apply_reslice_to_slicer_nodes
 from logic.shell_logic import ShellSession
 from ui.main_shell import ImplantVNShellView
+
+REGISTERED_STEPS: Dict[int, Dict[str, Any]] = {
+    2: {
+        "f_code": "F02",
+        "artifact_id": "fdi_site",
+        "presenter_cls": PanoStepPresenter,
+        "widget_cls": PanoStepWidget,
+    },
+}
 
 
 class ImplantVN(ScriptedLoadableModule):
@@ -135,12 +150,25 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         VTKObservationMixin.__init__(self)
         self.logic: Optional[ImplantVNLogic] = None
         self.shell_view: Optional[ImplantVNShellView] = None
+        self.pano_step_widget: Optional[PanoStepWidget] = None
         self._parameter_node: Any = None
 
     def setup(self) -> None:
         ScriptedLoadableModuleWidget.setup(self)
         self.logic = ImplantVNLogic()
         self.shell_view = ImplantVNShellView(self.logic.session, parent=self.parent)
+        self.pano_step_widget = PanoStepWidget(
+            self.logic.pano_step,
+            parent=self.parent,
+            reviewer_provider=self.shell_view._actor_id,
+        )
+        if (
+            self.shell_view._step_stack is not None
+            and self.pano_step_widget.widget is not None
+        ):
+            step2_page = self.shell_view._step_stack.widget(1)
+            if step2_page is not None and step2_page.layout() is not None:
+                step2_page.layout().insertWidget(2, self.pano_step_widget.widget)
         if self.layout is not None and self.shell_view.root_widget is not None:
             self.layout.addWidget(self.shell_view.root_widget)
 
@@ -177,6 +205,52 @@ class ImplantVNLogic(ScriptedLoadableModuleLogic):
     def __init__(self, parent: Any = None, *, pathway: str = "mandible") -> None:
         ScriptedLoadableModuleLogic.__init__(self, parent)
         self.session = ShellSession(pathway=pathway)
+        self.pano_step = PanoStepPresenter()
+        self.step_presenters: Dict[int, Any] = {2: self.pano_step}
+
+    def getStepPresenter(self, step_idx: int) -> Any:
+        return self.step_presenters.get(step_idx)
+
+    def extractArchControlPoints(self, markups_node: Any) -> Any:
+        return extract_markups_control_points_lps(markups_node)
+
+    def runPanoFdiStep(
+        self,
+        control_points: Any,
+        volume: Any,
+        teeth_mask: Any,
+        *,
+        config: Any,
+        input_frame: str = "CBCT_LPS",
+        arch_jaw: str = "combined",
+        teeth_affine: Any = None,
+        pano_source: str = "cbct_reconstruction",
+        render_cpr: bool = True,
+    ) -> PanoStepState:
+        return self.pano_step.run(
+            control_points,
+            volume,
+            teeth_mask,
+            config=config,
+            input_frame=input_frame,
+            arch_jaw=arch_jaw,
+            teeth_affine=teeth_affine,
+            pano_source=pano_source,
+            render_cpr=render_cpr,
+        )
+
+    def selectMissingSiteFdi(
+        self,
+        fdi: Any,
+        *,
+        reviewer: str,
+        reviewers_path: Optional[Union[Path, str]] = None,
+    ) -> PanoStepState:
+        return self.pano_step.select_missing_site(
+            fdi,
+            reviewer=reviewer,
+            reviewers_path=reviewers_path,
+        )
 
     def checkEnvironment(self) -> EnvCheckResult:
         return self.session.check_environment(check_slicer=_HAS_SLICER)

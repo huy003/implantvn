@@ -1,0 +1,13 @@
+# A9-10R_DONE — Independent adversarial cross-review (PASS)
+- Branch: `wp/A9-10` (reviewed `cde2521`, after `a9d38ed` fixes) | Verdict: **PASS**
+- Scope: strictly 4 files (`pano_step.py`, `ImplantVN.py`, `test_pano_step.py`, `A9-10_DONE.md`=14 lines); 0 edits to `ivn/`
+- Delegation & THAM_SO_MO: 100% delegates to `ivn.pano` (`fit_arch_curve`, `render_panoramic`, `assign_fdi_numbers`, `validate_pano_fdi_detections`), mandatory `PanoConfig` (no defaults), `review_status="draft_ai"`
+- RAS <-> LPS: exclusively via `ivn.frames.ras_to_lps_points`; 0 inline `* -1`; oblique rotated arch `(15,-20,35)°` max pano diff `0.0`, exact FDI match (`CBCT_LPS` vs `SLICER_RAS`)
+- Blocker 1 (`_validate_reviewer`): 0 `_is_ai`/`assert_human_clinician` calls; unconditionally delegates to `ivn.decision.model._validate_reviewer(..., err_cls=PanoStepError, reviewers_path=reviewers_path)`; rejects unlisted/padded/AI/`""` for both `None` & custom `tmp_path` allowlists, accepts Vietnamese clinician in custom allowlist
+- Blocker 2 (`low_confidence_detections` & `needs_manual_selection`): low conf (`0.25 < 0.60`), multi-missing (`36+46`), dup FDI, order violation, partial FOV, full arch, slot overflow, midline ambiguity all set `requires_manual_selection=True`, `selected_target_fdi=None`, `can_proceed=False`, explicit VI warning & block `confirm_suggested_site()` until `select_missing_site(...)`
+- Should-Fix 1–4: mixed `bool` coords, non-callable/bool Markups getters -> `PanoStepError`; wisdom note idempotent & cleared on switch; `PanoStepWidget` accepts `reviewers_path`, clears stale `_status_label` on `refresh()`, Step 2 registered cleanly in `ImplantVN.py`
+- Portability & Py3.9 AST: `check_portability.py` -> `OK: 0 portability violations found.`; Py3.9 `ast.parse` -> OK on all 3 Slicer `.py` files
+- Pytest (main `.venv`): `PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -v slicer/ImplantVN/tests` -> `75 passed in 5.72s`
+- Verification: `synthetic/unit`
+- Model tier: `Carbon / pro`
+- TIẾP: Claude review & merge wp/A9-10.

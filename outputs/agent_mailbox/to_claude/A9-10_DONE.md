@@ -1,0 +1,14 @@
+# A9-10_DONE — F02 Panoramic Arch & FDI Step trong vỏ Slicer (`wp/A9-10`, sau A9-10R)
+- File: `slicer/ImplantVN/logic/pano_step.py`, `slicer/ImplantVN/ImplantVN.py`, `slicer/ImplantVN/tests/test_pano_step.py`, `outputs/agent_mailbox/to_claude/A9-10_DONE.md`
+- Sửa theo A9-10R:
+  - Blocker 1: bỏ `_is_ai`/`assert_human_clinician`, ủy quyền vô điều kiện cho `_decision_model._validate_reviewer(..., err_cls=PanoStepError, context="người duyệt F02", reviewers_path=reviewers_path)` (không ép `Path("")`).
+  - Blocker 2: `"low_confidence_detections" in fdi_result.flags` bắt buộc `needs_manual_selection` (`requires_manual_selection=True`, `selected_target_fdi=None`, `can_proceed=False`).
+  - Should-Fix 1–4: chặn `bool`/`np.bool_` hỗn hợp trong `convert_control_points_to_lps`; kiểm `callable(...)` + `bool` trong `extract_markups_control_points_lps`; giữ `base_manual_selection_warning_vi` không lặp ghi chú răng khôn; `PanoStepWidget` nhận `reviewers_path` và xóa nhãn cũ khi `!step_confirmed`.
+- Lệnh kiểm:
+  - `PYTHONPATH=. .venv/bin/python -m pytest -v slicer/ImplantVN/tests` → `75 passed in 8.09s`
+  - `PYTHONPATH=. .venv/bin/python -m pytest -q tests slicer/ImplantVN/tests` → `1420 passed in 712.30s (0:11:52)`
+  - `PYTHONPATH=. .venv/bin/python scripts/test_py39.py -- -v slicer/ImplantVN/tests` (Py 3.9.6 + numpy 1.26.4) → `75 passed in 24.63s`
+  - `scripts/check_portability.py slicer/ImplantVN/logic/pano_step.py slicer/ImplantVN/ImplantVN.py` → `OK: 0 portability violations found.`
+- Mức kiểm chứng: `synthetic/unit + real Py3.9 on Mac; Slicer GUI pending`
+- Model tier: `Hydrogen / flash`
+- TIẾP: Carbon kiểm lại A9-10R.
