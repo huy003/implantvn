@@ -564,6 +564,200 @@ def test_extra_fail_closed_0d_numpy_bool_nan_and_corrupt_inputs() -> None:
         )
 
 
+def _rasterize_gradient_arch_volume(
+    present_fdi: tuple[int, ...],
+    d_by_slot: dict[int, float],
+    r_md_by_slot: dict[int, float],
+    *,
+    arch_jaw: str = "combined",
+    left_scale: float = 1.03,
+    seed: int = 30,
+) -> dict[str, object]:
+    """Rasterize a realistic human-gradient 3D teeth volume at exact slot distances ``d_by_slot``."""
+    aff, shape = PA.make_arch_grid()
+    z_curve = 8.9 if arch_jaw == "upper" else -8.9 if arch_jaw == "lower" else 0.0
+    model = PA.HorseshoeArchModel(z_0=z_curve, c_z=0.0)
+    ctrl_info = model.sample_control_points(n_points=13, z_override=z_curve)
+    s_mid = model.midline_s_mm
+
+    crown = np.zeros(shape, dtype=bool)
+    root = np.zeros(shape, dtype=bool)
+    for fdi in present_fdi:
+        q = fdi // 10
+        slot = fdi % 10
+        is_left = q in (2, 3)
+        d_s = float(d_by_slot[slot]) * (left_scale if is_left else 1.0)
+        s_mm = s_mid + d_s if is_left else s_mid - d_s
+        r_md = float(r_md_by_slot[slot]) * (left_scale if is_left else 1.0)
+        spec = PA._tooth_analytic_spec(fdi, model, 0.0)
+        pt_a, tan, buc = model.point_and_frame_at_s(s_mm)
+        spec["s_mm"] = float(s_mm)
+        spec["arch_xy"] = (float(pt_a[0]), float(pt_a[1]))
+        spec["tangent"] = tan
+        spec["buccal_normal"] = buc
+        spec["r_md_mm"] = float(r_md)
+        spec["centroid_lps"] = (float(pt_a[0]), float(pt_a[1]), float(spec["centroid_lps"][2]))
+        PA._rasterize_tooth_into_masks(aff, shape, spec, crown, root)
+
+    teeth = crown | root
+    img = np.zeros(shape, dtype=np.float32)
+    img[root] = PA.ROOT_VALUE
+    img[crown] = PA.CROWN_VALUE
+    vol = Volume(
+        data=img,
+        affine=aff,
+        spacing=PA.DEFAULT_SPACING,
+        series_uid=f"SYNTH-GRAD-{seed}",
+        provenance={"synthetic": True},
+    )
+    return {
+        "volume": vol,
+        "teeth_mask": LabelMap.from_volume(teeth, vol),
+        "control_points_lps": ctrl_info["control_points_lps"],
+        "arch_jaw": arch_jaw,
+    }
+
+
+def test_extra_a206br_blocker1_pitch_gradient_and_multi_missing_no_shift_or_overflow() -> None:
+    """Regression A2-06bR Blocker 1: zero neighbor shift & zero spurious slot_overflow under pitch gradients."""
+    # Case 1.1: Missing {q}5 + {q}6 with absent wisdom tooth {q}8 in ALL 4 quadrants on PA._TOOTH_SLOT_SPECS
+    for q in (1, 2, 3, 4):
+        absent = {q * 10 + 5, q * 10 + 6, q * 10 + 8}
+        present = tuple(f for f in PA.PERMANENT_FDI_ALL if f not in absent)
+        ph = _rasterize_custom_teeth_volume(present, seed=30 + q)
+        arch = fit_arch_curve(ph["control_points_lps"], config=EXTRA_CFG, volume=ph["volume"])
+        res = assign_fdi_numbers(ph["teeth_mask"], ph["volume"], arch, config=EXTRA_CFG)
+        assert res.present_fdi == present
+        assert (q * 10 + 7) in res.present_fdi and (q * 10 + 8) not in res.present_fdi
+        assert {c.fdi for c in res.missing_site_candidates} == {q * 10 + 5, q * 10 + 6}
+        assert res.third_molar_absent_info == (q * 10 + 8,)
+        assert "slot_overflow" not in res.flags
+        assert res.duplicate_fdi == ()
+
+    # Case 1.1b: Standalone fallback (ALL 4 quadrants simultaneously missing {q}5+{q}6+{q}8 -> no clean ref!)
+    absent_all4 = {q * 10 + s for q in (1, 2, 3, 4) for s in (5, 6, 8)}
+    present_all4 = tuple(f for f in PA.PERMANENT_FDI_ALL if f not in absent_all4)
+    ph_all4 = _rasterize_custom_teeth_volume(present_all4, seed=35)
+    arch_all4 = fit_arch_curve(ph_all4["control_points_lps"], config=EXTRA_CFG, volume=ph_all4["volume"])
+    res_all4 = assign_fdi_numbers(ph_all4["teeth_mask"], ph_all4["volume"], arch_all4, config=EXTRA_CFG)
+    assert res_all4.present_fdi == present_all4
+    assert res_all4.third_molar_absent_info == (18, 28, 38, 48)
+    assert "slot_overflow" not in res_all4.flags
+    assert res_all4.duplicate_fdi == ()
+
+    # Case 1.2: Missing {q}6+{q}7 (with {q}8 present) and {q}5+{q}6+{q}7 (with {q}8 present) -> no spurious overflow
+    for absent_slots, seed_i in (((6, 7), 36), ((5, 6, 7), 37)):
+        absent_set = {40 + s for s in absent_slots}
+        present = tuple(f for f in PA.PERMANENT_FDI_ALL if f not in absent_set)
+        ph = _rasterize_custom_teeth_volume(present, seed=seed_i)
+        arch = fit_arch_curve(ph["control_points_lps"], config=EXTRA_CFG, volume=ph["volume"])
+        res = assign_fdi_numbers(ph["teeth_mask"], ph["volume"], arch, config=EXTRA_CFG)
+        assert res.present_fdi == present
+        assert 48 in res.present_fdi
+        assert {c.fdi for c in res.missing_site_candidates} == absent_set
+        assert "slot_overflow" not in res.flags
+        assert res.duplicate_fdi == ()
+
+    # Case 1.3: Realistic human tooth-width gradient, single missing R46 (both with ref AND equal-radius standalone)
+    d_human_r46 = {1: 2.7, 2: 8.5, 3: 15.0, 4: 22.0, 5: 29.0, 6: 39.5, 7: 50.0, 8: 60.5}
+    r_human_r46 = {1: 2.0, 2: 2.1, 3: 2.4, 4: 2.6, 5: 2.6, 6: 4.1, 7: 4.1, 8: 4.0}
+    r_equal = {s: 2.0 for s in range(1, 9)}
+    present_no46 = tuple(f for f in PA.PERMANENT_FDI_ALL if f != 46)
+    for r_map, seed_i in ((r_human_r46, 38), (r_equal, 39)):
+        ph_h1 = _rasterize_gradient_arch_volume(present_no46, d_human_r46, r_map, seed=seed_i)
+        arch_h1 = fit_arch_curve(ph_h1["control_points_lps"], config=EXTRA_CFG, volume=ph_h1["volume"])
+        res_h1 = assign_fdi_numbers(ph_h1["teeth_mask"], ph_h1["volume"], arch_h1, config=EXTRA_CFG)
+        assert res_h1.status == "ok"
+        assert res_h1.target_site_fdi == 46
+        assert res_h1.present_fdi == present_no46
+        assert res_h1.duplicate_fdi == ()
+        assert "slot_overflow" not in res_h1.flags
+
+    # Case 1.4: Realistic human tooth-width gradient, single missing central incisor 41 (zero shift of 42..48)
+    d_human_41 = {1: 2.7, 2: 8.2, 3: 15.2, 4: 23.0, 5: 31.0, 6: 40.0, 7: 49.0, 8: 58.0}
+    r_human_41 = {1: 2.0, 2: 2.1, 3: 2.5, 4: 2.8, 5: 2.8, 6: 3.5, 7: 3.5, 8: 3.4}
+    present_no41 = tuple(f for f in PA.PERMANENT_FDI_ALL if f != 41)
+    for r_map, seed_i in ((r_human_41, 40), (r_equal, 41)):
+        ph_h2 = _rasterize_gradient_arch_volume(present_no41, d_human_41, r_map, seed=seed_i)
+        arch_h2 = fit_arch_curve(ph_h2["control_points_lps"], config=EXTRA_CFG, volume=ph_h2["volume"])
+        res_h2 = assign_fdi_numbers(ph_h2["teeth_mask"], ph_h2["volume"], arch_h2, config=EXTRA_CFG)
+        assert res_h2.status == "ok"
+        assert res_h2.target_site_fdi == 41
+        assert res_h2.present_fdi == present_no41
+        assert {c.fdi for c in res_h2.missing_site_candidates} == {41}
+        assert res_h2.missing_site_candidates[0].adjacent_distal_fdi == 42
+
+
+def test_extra_a206br_blocker2_and_should_fix_fail_closed() -> None:
+    """Regression A2-06bR Blocker 2 (string ndarrays) + Should-Fix 1 (unimodal combined) + Should-Fix 2 (bool affines)."""
+    ph = PA.build_arch_phantom(scenario="missing_r46", seed=42)
+    vol = ph["volume"]
+    ctrl = ph["control_points_lps"]
+    arch = fit_arch_curve(ctrl, config=EXTRA_CFG, volume=vol)
+
+    # Blocker 2: non-numeric string array, numeric-string array, bytes array, structured void array -> PanoError
+    with pytest.raises(PanoError):
+        fit_arch_curve(np.full((6, 3), "abc"), config=EXTRA_CFG)
+    with pytest.raises(PanoError):
+        fit_arch_curve(ctrl.astype(str), config=EXTRA_CFG)
+    with pytest.raises(PanoError):
+        fit_arch_curve(ctrl.astype("S16"), config=EXTRA_CFG)
+    void_arr = np.zeros((6, 3), dtype=[("v", "f8")])
+    with pytest.raises(PanoError):
+        fit_arch_curve(void_arr, config=EXTRA_CFG)
+    bad_str_arch = dataclasses.replace(arch, sample_s_mm=arch.sample_s_mm.astype(str))
+    with pytest.raises(PanoError):
+        render_panoramic(vol, bad_str_arch, config=EXTRA_CFG)
+
+    # Should-Fix 1: lower-only mask evaluated with arch_jaw="combined" centered on lower arch fails closed
+    ph_low = PA.build_arch_phantom(scenario="lower_only_full", seed=43)
+    arch_low_as_combined = fit_arch_curve(
+        ph_low["control_points_lps"], config=EXTRA_CFG, arch_jaw="combined", volume=ph_low["volume"]
+    )
+    with pytest.raises(PanoError):
+        assign_fdi_numbers(ph_low["teeth_mask"], ph_low["volume"], arch_low_as_combined, config=EXTRA_CFG)
+
+    # Explicit arch_jaw="lower" on the exact same lower-only phantom succeeds cleanly
+    arch_low_explicit = fit_arch_curve(
+        ph_low["control_points_lps"], config=EXTRA_CFG, arch_jaw="lower", volume=ph_low["volume"]
+    )
+    res_low_ok = assign_fdi_numbers(
+        ph_low["teeth_mask"], ph_low["volume"], arch_low_explicit, config=EXTRA_CFG
+    )
+    assert res_low_ok.status == "ok"
+    assert res_low_ok.present_fdi == ph_low["gt_present_fdi"]
+
+    # Should-Fix 2: boolean and string affines on volume.affine, teeth_affine, and mask.affine -> PanoError
+    bool_aff = np.eye(4, dtype=bool)
+    str_aff = np.eye(4).astype(str)
+    list_bool_aff = [[True, False, False, False], [False, True, False, False], [False, False, True, False], [False, False, False, True]]
+
+    for bad_aff in (bool_aff, str_aff, list_bool_aff):
+        bad_vol = Volume(
+            data=vol.data,
+            affine=bad_aff,  # type: ignore[arg-type]
+            spacing=(1.0, 1.0, 1.0),
+            series_uid="SYNTH-BAD-AFF",
+        )
+        with pytest.raises(PanoError):
+            render_panoramic(bad_vol, arch, config=EXTRA_CFG)
+        with pytest.raises(PanoError):
+            assign_fdi_numbers(
+                ph["teeth_mask"].data,
+                vol,
+                arch,
+                config=EXTRA_CFG,
+                teeth_affine=bad_aff,  # type: ignore[arg-type]
+            )
+
+        class _DuckMask:
+            data = ph["teeth_mask"].data
+            affine = bad_aff
+
+        with pytest.raises(PanoError):
+            assign_fdi_numbers(_DuckMask(), vol, arch, config=EXTRA_CFG)
+
+
 def test_extra_py39_ast_portability_and_governance() -> None:
     """Verify Python 3.9 AST, zero portability violations, zero public numeric constants, and no LPS<->RAS flip."""
     pano_path = Path(pano_mod.__file__)  # type: ignore[arg-type]

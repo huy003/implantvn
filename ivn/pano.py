@@ -478,6 +478,42 @@ def _validate_arch_jaw(arch_jaw: object) -> str:
     return arch_jaw
 
 
+def _validate_affine_input(affine: object, name: str) -> None:
+    """Reject boolean, complex, string, or non-numeric affine matrices fail-closed before grid checks."""
+    if affine is None or isinstance(affine, (str, bytes)):
+        raise PanoError(f"{name}: expected 4x4 real numeric affine matrix, got {type(affine).__name__}")
+    if isinstance(affine, np.ndarray):
+        dt = affine.dtype
+        if dt == np.dtype(bool) or np.iscomplexobj(affine):
+            raise PanoError(f"{name}: boolean or complex affine array is not allowed")
+        if dt == np.dtype(object):
+            if affine.shape != (4, 4):
+                raise PanoError(f"{name}: expected shape (4, 4), got {affine.shape}")
+            for r in range(4):
+                for c in range(4):
+                    _validate_finite_float(affine[r, c], f"{name}[{r},{c}]")
+        elif not (np.issubdtype(dt, np.floating) or np.issubdtype(dt, np.integer)):
+            raise PanoError(f"{name}: expected real numeric ndarray dtype, got {dt}")
+    else:
+        try:
+            rows = list(affine)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise PanoError(f"{name}: expected 4x4 matrix, got {type(affine).__name__}") from exc
+        if len(rows) != 4:
+            raise PanoError(f"{name}: expected 4 rows, got {len(rows)}")
+        for r, row in enumerate(rows):
+            if isinstance(row, (str, bytes)):
+                raise PanoError(f"{name}[{r}]: string/bytes row is not allowed")
+            try:
+                cols = list(row)
+            except TypeError as exc:
+                raise PanoError(f"{name}[{r}]: expected 4-element row") from exc
+            if len(cols) != 4:
+                raise PanoError(f"{name}[{r}]: expected 4 columns, got {len(cols)}")
+            for c, val in enumerate(cols):
+                _validate_finite_float(val, f"{name}[{r},{c}]")
+
+
 def _validate_volume(volume: object) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float]]:
     """Validate ``Volume`` grid, real numeric 3D array, right-handed affine, and spacing."""
     if not isinstance(volume, Volume):
@@ -492,6 +528,7 @@ def _validate_volume(volume: object) -> tuple[np.ndarray, np.ndarray, tuple[floa
     if any(dim <= 0 for dim in volume.data.shape):
         raise PanoError(f"volume.data: all dimensions must be > 0, got {volume.data.shape}")
 
+    _validate_affine_input(volume.affine, "volume.affine")
     try:
         aff = validate_voxel_affine(volume.affine, name="volume.affine")
     except GeometryError as exc:
@@ -527,7 +564,11 @@ def _validate_arch_curve(arch: object) -> ArchCurve:
 
     for arr_name in ("sample_s_mm", "sample_points_lps", "sample_tangents_lps", "sample_buccal_normals_lps"):
         arr = getattr(arch, arr_name, None)
-        if not isinstance(arr, np.ndarray) or arr.dtype == np.dtype(bool) or np.iscomplexobj(arr):
+        if (
+            not isinstance(arr, np.ndarray)
+            or arr.dtype == np.dtype(bool)
+            or not (np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer))
+        ):
             raise PanoError(f"arch.{arr_name}: must be a real numeric ndarray")
         if not np.all(np.isfinite(arr)):
             raise PanoError(f"arch.{arr_name}: contains non-finite values")
@@ -578,6 +619,8 @@ def _unpack_and_validate_teeth_mask(
 ) -> tuple[np.ndarray, str]:
     """Validate 3D binary teeth mask & affine via ``ivn.geom.grid`` (fail closed)."""
     name = "teeth_mask"
+    if teeth_affine is not None:
+        _validate_affine_input(teeth_affine, "teeth_affine")
     try:
         if isinstance(teeth_mask, LabelMap):
             if teeth_affine is not None:
@@ -604,6 +647,7 @@ def _unpack_and_validate_teeth_mask(
             arr = teeth_mask
             source = "ndarray_with_affine"
         elif hasattr(teeth_mask, "data") and hasattr(teeth_mask, "affine"):
+            _validate_affine_input(teeth_mask.affine, "teeth_mask.affine")
             lm = LabelMap(teeth_mask.data, teeth_mask.affine)
             if teeth_affine is not None:
                 assert_affine_matches(
@@ -673,20 +717,25 @@ def _validate_control_points(
         )
 
     if isinstance(control_points_lps, np.ndarray):
-        if control_points_lps.dtype == np.dtype(bool) or np.iscomplexobj(control_points_lps):
+        dt = control_points_lps.dtype
+        if dt == np.dtype(bool) or np.iscomplexobj(control_points_lps):
             raise PanoError("control_points_lps: boolean or complex array is not allowed")
         if control_points_lps.ndim != 2 or control_points_lps.shape[1] != 3:
             raise PanoError(
                 f"control_points_lps: expected shape (M, 3), got {control_points_lps.shape}"
             )
-        if control_points_lps.dtype == np.dtype(object):
+        if np.issubdtype(dt, np.floating) or np.issubdtype(dt, np.integer):
+            pts = np.array(control_points_lps, dtype=np.float64, copy=True)
+        elif dt == np.dtype(object):
             rows = [
                 _validate_vec3(control_points_lps[idx].tolist(), f"control_points_lps[{idx}]")
                 for idx in range(control_points_lps.shape[0])
             ]
             pts = np.array(rows, dtype=np.float64)
         else:
-            pts = np.array(control_points_lps, dtype=np.float64, copy=True)
+            raise PanoError(
+                f"control_points_lps: expected real numeric ndarray dtype, got {dt}"
+            )
     else:
         try:
             outer = list(control_points_lps)  # type: ignore[arg-type]
@@ -1281,53 +1330,54 @@ def _separate_upper_and_lower(
     dz_vals = np.array([float(c["dz_arch"]) for c in components], dtype=np.float64)
     z_heights = np.array([float(c["z_extent_mm"]) for c in components], dtype=np.float64)
     med_tooth_h = float(np.median(z_heights)) if len(z_heights) > 0 else 0.0
+    unimodal_dz_thresh = max(0.5 * med_tooth_h, _GEOM_EPS)
 
-    if n < 2:
-        if float(dz_vals[0]) >= 0.0:
-            return list(components), []
-        return [], list(components)
+    if n >= 2:
+        order = np.argsort(dz_vals)
+        dz_sorted = dz_vals[order]
+        total_span = float(dz_sorted[-1] - dz_sorted[0])
+        if total_span > _GEOM_EPS:
+            # Exact 1D Otsu / 2-means optimal threshold maximizing between-class variance
+            best_score = -1.0
+            best_split = 1
+            for m in range(1, n):
+                lo_part = dz_sorted[:m]
+                hi_part = dz_sorted[m:]
+                score = float(m * (n - m)) * float(hi_part.mean() - lo_part.mean()) ** 2
+                if score > best_score:
+                    best_score = score
+                    best_split = m
 
-    order = np.argsort(dz_vals)
-    dz_sorted = dz_vals[order]
-    total_span = float(dz_sorted[-1] - dz_sorted[0])
-    if total_span <= _GEOM_EPS:
-        if float(dz_sorted.mean()) >= 0.0:
-            return list(components), []
-        return [], list(components)
+            lo_part = dz_sorted[:best_split]
+            hi_part = dz_sorted[best_split:]
+            gap_z = float(hi_part[0] - lo_part[-1])
+            within_var = (
+                float(len(lo_part)) * float(np.var(lo_part))
+                + float(len(hi_part)) * float(np.var(hi_part))
+            ) / float(n)
+            within_std = math.sqrt(max(within_var, 0.0))
 
-    # Exact 1D Otsu / 2-means optimal threshold maximizing between-class variance
-    best_score = -1.0
-    best_split = 1
-    for m in range(1, n):
-        lo_part = dz_sorted[:m]
-        hi_part = dz_sorted[m:]
-        score = float(m * (n - m)) * float(hi_part.mean() - lo_part.mean()) ** 2
-        if score > best_score:
-            best_score = score
-            best_split = m
+            # Scale-free bimodality check: clear occlusal separation relative to intra-arch spread & tooth height
+            is_bimodal = (
+                gap_z > 2.0 * max(within_std, _GEOM_EPS)
+                and gap_z >= 0.25 * total_span
+                and gap_z >= 0.5 * med_tooth_h
+            )
+            if is_bimodal:
+                z_thresh = 0.5 * float(lo_part[-1] + hi_part[0])
+                upper = [c for c in components if float(c["dz_arch"]) > z_thresh]
+                lower = [c for c in components if float(c["dz_arch"]) <= z_thresh]
+                return upper, lower
 
-    lo_part = dz_sorted[:best_split]
-    hi_part = dz_sorted[best_split:]
-    gap_z = float(hi_part[0] - lo_part[-1])
-    within_var = (
-        float(len(lo_part)) * float(np.var(lo_part)) + float(len(hi_part)) * float(np.var(hi_part))
-    ) / float(n)
-    within_std = math.sqrt(max(within_var, 0.0))
-
-    # Scale-free bimodality check: clear occlusal separation relative to intra-arch spread & tooth height
-    is_bimodal = (
-        gap_z > 2.0 * max(within_std, _GEOM_EPS)
-        and gap_z >= 0.25 * total_span
-        and gap_z >= 0.5 * med_tooth_h
-    )
-    if is_bimodal:
-        z_thresh = 0.5 * float(lo_part[-1] + hi_part[0])
-        upper = [c for c in components if float(c["dz_arch"]) > z_thresh]
-        lower = [c for c in components if float(c["dz_arch"]) <= z_thresh]
-        return upper, lower
-
-    # Unimodal despite arch_jaw == "combined" (e.g. single-jaw mask): assign by side of arch curve
-    if float(dz_vals.mean()) >= 0.0:
+    # Unimodal despite arch_jaw == "combined": fail closed if jaw side cannot be distinguished from arch curve
+    mean_dz = float(dz_vals.mean())
+    if abs(mean_dz) <= unimodal_dz_thresh:
+        raise PanoError(
+            "assign_fdi_numbers: unimodal tooth Z distribution is centered on combined arch curve "
+            f"(mean_dz={mean_dz:.3f} mm, threshold={unimodal_dz_thresh:.3f} mm); "
+            "specify arch_jaw='upper' or 'lower' explicitly — fail closed"
+        )
+    if mean_dz > 0.0:
         return list(components), []
     return [], list(components)
 
@@ -1345,6 +1395,284 @@ def _robust_normal_pitch(gaps: Sequence[float], ratio_threshold: float) -> float
             break
         p = float(np.median(normal))
     return p if p > _GEOM_EPS else None
+
+
+def _identify_normal_gaps_standalone(
+    gaps: Sequence[float],
+    widths: Sequence[float],
+    ratio_threshold: float,
+) -> tuple[list[int], float]:
+    """Identify non-missing adjacent gap indices under anterior->posterior width gradients."""
+    m = len(gaps)
+    if m == 0:
+        return [], 0.0
+    arr = np.asarray(gaps, dtype=np.float64)
+    p35 = float(np.percentile(arr, 35.0))
+    normal: set[int] = {i for i in range(m) if float(arr[i]) < ratio_threshold * p35}
+    if not normal:
+        normal = {int(np.argmin(arr))}
+
+    def _calc_c_gap(idx_set: set[int]) -> float:
+        diffs = [
+            float(arr[i]) - 0.5 * (float(widths[i]) + float(widths[i + 1]))
+            for i in idx_set
+            if float(widths[i]) > _GEOM_EPS and float(widths[i + 1]) > _GEOM_EPS
+        ]
+        if not diffs:
+            return 0.0
+        return max(0.0, float(np.median(diffs)))
+
+    c_gap = _calc_c_gap(normal)
+    for _ in range(m):
+        added = False
+        for i in range(m):
+            if i in normal:
+                continue
+            g_i = float(arr[i])
+            p_w = (
+                0.5 * (float(widths[i]) + float(widths[i + 1])) + c_gap
+                if (float(widths[i]) > _GEOM_EPS and float(widths[i + 1]) > _GEOM_EPS)
+                else 0.0
+            )
+            # Check immediate adjacent normal neighbors first
+            adj_norm = [float(arr[j]) for j in (i - 1, i + 1) if 0 <= j < m and j in normal]
+            if adj_norm:
+                local_ref = max(max(adj_norm), p_w)
+                if g_i < ratio_threshold * local_ref:
+                    normal.add(i)
+                    added = True
+                    continue
+            # Handle normal distalmost molar gap isolated beyond an internal edentulous gap
+            if i == m - 1 and p_w > _GEOM_EPS and g_i < ratio_threshold * p_w:
+                normal.add(i)
+                added = True
+        if not added:
+            break
+        c_gap = _calc_c_gap(normal)
+
+    return sorted(normal), c_gap
+
+
+def _extract_clean_reference_template(
+    d_list: Sequence[float],
+    ratio_threshold: float,
+) -> list[float] | None:
+    """Return an 8-slot distance template if ``d_list`` is a clean gap-free 7- or 8-tooth quadrant."""
+    n = len(d_list)
+    if n not in (7, 8):
+        return None
+    gaps = [float(d_list[i + 1]) - float(d_list[i]) for i in range(n - 1)]
+    if any(g <= _GEOM_EPS for g in gaps):
+        return None
+
+    # 1. Reject quadrant if mesialmost tooth indicates missing central incisor (using anterior pitch g[0])
+    p_ant = float(gaps[0])
+    if ((float(d_list[0]) + 0.5 * p_ant) / p_ant) >= ratio_threshold:
+        return None
+
+    # 2. Reject quadrant if any internal gap exceeds local flanking neighbor pitch by ratio_threshold
+    # (For n in {7, 8}, at most one internal slot can be absent, so any internal gap is isolated.)
+    m = len(gaps)
+    for i in range(m):
+        flank = [gaps[j] for j in (i - 1, i + 1) if 0 <= j < m]
+        flank_ref = float(np.mean(flank)) if flank else gaps[i]
+        if (gaps[i] / flank_ref) >= ratio_threshold:
+            return None
+
+    template = [float(v) for v in d_list]
+    if n == 7:
+        # Extrapolate slot 8 using distalmost molar pitch (slot 6 -> 7)
+        template.append(template[6] + (template[6] - template[5]))
+    return template
+
+
+def _run_monotone_template_dp(
+    d_list: Sequence[float],
+    ref_slots: Sequence[float],
+    ratio_threshold: float,
+) -> list[int]:
+    """Run monotone DP assigning ``d_list`` (``1 <= n <= 8``) to strictly increasing slots in ``1..8``."""
+    n = len(d_list)
+    if n == 0:
+        return []
+    if n == 8:
+        return [1, 2, 3, 4, 5, 6, 7, 8]
+
+    r = [float(v) for v in ref_slots]  # length 8, 0-indexed for slots 1..8
+    p_slot = [0.0] * 9
+    p_slot[1] = max(r[1] - r[0], _GEOM_EPS)
+    for s in range(2, 8):
+        p_slot[s] = max(0.5 * (r[s] - r[s - 2]), _GEOM_EPS)
+    p_slot[8] = max(r[7] - r[6], _GEOM_EPS)
+    p_ant = p_slot[1]
+
+    inf = float("inf")
+    dp = [[inf] * 9 for _ in range(n)]
+    parent = [[-1] * 9 for _ in range(n)]
+
+    # Base case i = 0
+    gap_mesial = float(d_list[0]) + r[0]
+    allow_mesial_skip = (gap_mesial / p_ant) >= ratio_threshold
+    for s in range(1, 9 - (n - 1)):
+        if s >= 2 and not allow_mesial_skip:
+            continue
+        emit = ((float(d_list[0]) - r[s - 1]) / p_slot[s]) ** 2
+        dp[0][s] = emit
+
+    # Transitions i - 1 -> i
+    for i in range(1, n):
+        gap_obs = float(d_list[i]) - float(d_list[i - 1])
+        s_min = i + 1
+        s_max = 8 - (n - 1 - i)
+        for s in range(s_min, s_max + 1):
+            emit = ((float(d_list[i]) - r[s - 1]) / p_slot[s]) ** 2
+            best_cost = inf
+            best_prev = -1
+            for s_prev in range(i, s):
+                prev_cost = dp[i - 1][s_prev]
+                if prev_cost == inf:
+                    continue
+                gap_exp = r[s - 1] - r[s_prev - 1]
+                p_span = max(gap_exp / float(s - s_prev), _GEOM_EPS)
+                if (s - s_prev) >= 2 and (gap_obs / p_span) < ratio_threshold:
+                    continue
+                trans = 0.5 * ((gap_obs - gap_exp) / p_span) ** 2
+                cand = prev_cost + emit + trans
+                if cand < best_cost:
+                    best_cost = cand
+                    best_prev = s_prev
+            dp[i][s] = best_cost
+            parent[i][s] = best_prev
+
+    best_end_s = min(range(n, 9), key=lambda s: dp[n - 1][s])
+    if dp[n - 1][best_end_s] == inf:
+        return list(range(1, n + 1))
+
+    slots = [0] * n
+    cur_s = best_end_s
+    for i in range(n - 1, -1, -1):
+        slots[i] = cur_s
+        cur_s = parent[i][cur_s]
+    return slots
+
+
+def _assign_slots_with_template(
+    d_list: Sequence[float],
+    ref_slots: Sequence[float],
+    ratio_threshold: float,
+) -> list[int]:
+    """2-pass scale-normalized monotone DP matching ``d_list`` onto an 8-slot reference template."""
+    n = len(d_list)
+    if n == 0:
+        return []
+    head = list(d_list[:8])
+    slots_p1 = _run_monotone_template_dp(head, ref_slots, ratio_threshold)
+    if len(head) >= 2:
+        ratios = [
+            float(head[i]) / float(ref_slots[s - 1])
+            for i, s in enumerate(slots_p1)
+            if float(ref_slots[s - 1]) > _GEOM_EPS
+        ]
+        if ratios:
+            scale = float(np.clip(float(np.median(ratios)), 0.85, 1.15))
+            scaled_ref = [scale * float(v) for v in ref_slots]
+            slots_head = _run_monotone_template_dp(head, scaled_ref, ratio_threshold)
+        else:
+            slots_head = slots_p1
+    else:
+        slots_head = slots_p1
+
+    if n <= 8:
+        return slots_head
+    return slots_head + [9 + k for k in range(n - 8)]
+
+
+def _assign_slots_standalone(
+    d_list: Sequence[float],
+    widths: Sequence[float],
+    ratio_threshold: float,
+    global_pitch: float | None,
+) -> list[int]:
+    """Gradient- and width-aware standalone slot assignment when no clean reference quadrant exists."""
+    n = len(d_list)
+    if n == 0:
+        return []
+    if n == 1:
+        d0 = float(d_list[0])
+        if global_pitch is not None and ((d0 + 0.5 * global_pitch) / global_pitch) >= ratio_threshold:
+            return [1 + max(1, int(round(d0 / global_pitch - 0.5)))]
+        return [1]
+
+    gaps = [float(d_list[i + 1]) - float(d_list[i]) for i in range(n - 1)]
+    normal_idx, c_gap = _identify_normal_gaps_standalone(gaps, widths, ratio_threshold)
+    normal_set = set(normal_idx)
+
+    # Local anterior pitch for mesial slot-1 check (never dominated by distal molar pitch)
+    if normal_idx:
+        p_ant = float(gaps[normal_idx[0]])
+        if float(widths[0]) > _GEOM_EPS and c_gap > 0.0:
+            p_ant_w = float(widths[0]) + c_gap
+            if p_ant_w > _GEOM_EPS:
+                p_ant = min(p_ant, p_ant_w)
+    else:
+        p_ant = global_pitch if global_pitch is not None else float(min(gaps))
+
+    cur_slot = 1
+    d0 = float(d_list[0])
+    if p_ant is not None and p_ant > _GEOM_EPS and ((d0 + 0.5 * p_ant) / p_ant) >= ratio_threshold:
+        cur_slot = 1 + max(1, int(round(d0 / p_ant - 0.5)))
+
+    slots = [cur_slot]
+    for i, gap in enumerate(gaps):
+        if i in normal_set:
+            step = 1
+        else:
+            left_norms = [j for j in normal_idx if j < i]
+            right_norms = [j for j in normal_idx if j > i]
+            p_w = (
+                0.5 * (float(widths[i]) + float(widths[i + 1])) + c_gap
+                if (float(widths[i]) > _GEOM_EPS and float(widths[i + 1]) > _GEOM_EPS and c_gap > 0.0)
+                else 0.0
+            )
+            if left_norms and right_norms:
+                g_l = float(gaps[left_norms[-1]])
+                g_r = float(gaps[right_norms[0]])
+                p_gap = 0.5 * (g_l + g_r)
+                p_local = 0.5 * (p_gap + max(p_gap, p_w)) if p_w > _GEOM_EPS else p_gap
+            elif left_norms:
+                g_l = float(gaps[left_norms[-1]])
+                slope = 0.0
+                if len(left_norms) >= 2:
+                    xs = np.asarray(left_norms, dtype=np.float64)
+                    ys = np.asarray([gaps[j] for j in left_norms], dtype=np.float64)
+                    x_c = xs - xs.mean()
+                    denom = float(np.sum(x_c * x_c))
+                    if denom > _GEOM_EPS:
+                        raw_slope = float(np.sum(x_c * (ys - ys.mean())) / denom)
+                        slope = float(np.clip(raw_slope, 0.0, 0.25 * g_l))
+                k_est = max(2.0, gap / max(g_l, _GEOM_EPS))
+                p_trend = g_l + 0.5 * k_est * slope
+                # When entering a wider distal molar region, interior missing teeth match distal width w[i+1]
+                p_w_dist = p_w
+                if float(widths[i]) > _GEOM_EPS and float(widths[i + 1]) > float(widths[i]) and c_gap > 0.0:
+                    p_w_dist = (
+                        (0.5 * float(widths[i]) + (k_est - 0.5) * float(widths[i + 1])) / k_est
+                        + c_gap
+                    )
+                p_local = max(p_trend, p_w_dist) if p_w_dist > _GEOM_EPS else p_trend
+            elif right_norms:
+                g_r = float(gaps[right_norms[0]])
+                p_local = min(g_r, p_w) if p_w > _GEOM_EPS else g_r
+            else:
+                p_local = global_pitch if global_pitch is not None else gap
+
+            if p_local > _GEOM_EPS and (gap / p_local) >= ratio_threshold:
+                step = max(2, int(round(gap / p_local)))
+            else:
+                step = 1
+        cur_slot += step
+        slots.append(cur_slot)
+    return slots
 
 
 def _dedup_flags(flags: Sequence[str]) -> tuple[str, ...]:
@@ -1669,8 +1997,9 @@ def validate_pano_fdi_detections(
     for q in active_quads:
         by_quad[q].sort(key=lambda d: d.fdi % 10)
 
-    # Compute true single-slot adjacent pitches per quadrant and globally
+    # Compute slot-indexed single-slot adjacent pitches per quadrant and globally
     adj_gaps_by_q: dict[int, list[float]] = {q: [] for q in active_quads}
+    adj_by_q_slot: dict[int, dict[int, float]] = {q: {} for q in active_quads}
     all_adj_gaps: list[float] = []
     for q in active_quads:
         if q in corrupted_quadrants:
@@ -1683,6 +2012,7 @@ def validate_pano_fdi_detections(
                 g = abs(q_list[idx + 1].s_mm - q_list[idx].s_mm)
                 if g > _GEOM_EPS:
                     adj_gaps_by_q[q].append(g)
+                    adj_by_q_slot[q][s0] = g
                     all_adj_gaps.append(g)
 
     global_adj_pitch = float(np.median(all_adj_gaps)) if all_adj_gaps else None
@@ -1699,31 +2029,49 @@ def validate_pano_fdi_detections(
         if not q_list:
             continue
 
-        # Local reference pitch for quadrant q (prefer quadrant's own adjacent pairs, fallback contralateral/global)
-        if adj_gaps_by_q[q]:
-            p_ref = float(np.median(adj_gaps_by_q[q]))
-        else:
-            cq = contra_map[q]
-            if cq in adj_gaps_by_q and adj_gaps_by_q[cq]:
-                p_ref = float(np.median(adj_gaps_by_q[cq]))
-            else:
-                p_ref = global_adj_pitch
+        cq = contra_map[q]
+        # Bilateral pitch scale q / cq estimated from shared adjacent slot intervals
+        shared_ratios = [
+            adj_by_q_slot[q][s] / adj_by_q_slot[cq][s]
+            for s in adj_by_q_slot[q]
+            if cq in adj_by_q_slot and s in adj_by_q_slot[cq] and adj_by_q_slot[cq][s] > _GEOM_EPS
+        ]
+        bilateral_scale = (
+            float(np.clip(float(np.median(shared_ratios)), 0.85, 1.15)) if shared_ratios else 1.0
+        )
 
-        if p_ref is None or p_ref <= _GEOM_EPS:
+        # Fallback quadrant reference pitch
+        if adj_gaps_by_q[q]:
+            p_ref_quad = float(np.median(adj_gaps_by_q[q]))
+        elif cq in adj_gaps_by_q and adj_gaps_by_q[cq]:
+            p_ref_quad = float(np.median(adj_gaps_by_q[cq]))
+        else:
+            p_ref_quad = global_adj_pitch
+
+        if p_ref_quad is None or p_ref_quad <= _GEOM_EPS:
             continue
 
-        # 7a. Check missing central incisor(s) bounded across midline by contralateral quadrant
+        # 7a. Check missing central incisor(s) bounded across midline using local anterior pitch
         first_det = q_list[0]
         first_slot = first_det.fdi % 10
         if first_slot >= 2:
-            cq = contra_map[q]
             contra_list = by_quad.get(cq, [])
             if cq not in corrupted_quadrants and contra_list:
                 contra_mesial = contra_list[0]
                 contra_slot = contra_mesial.fdi % 10
                 total_steps = first_slot + contra_slot - 1
                 gap_mid = abs(first_det.s_mm - contra_mesial.s_mm)
-                if (gap_mid / p_ref) >= cfg.missing_gap_ratio_threshold:
+                # Local anterior reference pitch: contralateral slot 1->2 (scaled), else mesialmost adjacent gap
+                if cq in adj_by_q_slot and 1 in adj_by_q_slot[cq]:
+                    p_ant_ref = adj_by_q_slot[cq][1] * bilateral_scale
+                elif adj_by_q_slot[q]:
+                    p_ant_ref = adj_by_q_slot[q][min(adj_by_q_slot[q])]
+                elif cq in adj_by_q_slot and adj_by_q_slot[cq]:
+                    p_ant_ref = adj_by_q_slot[cq][min(adj_by_q_slot[cq])] * bilateral_scale
+                else:
+                    p_ant_ref = p_ref_quad
+
+                if (gap_mid / p_ant_ref) >= cfg.missing_gap_ratio_threshold:
                     for slot_m in range(1, first_slot):
                         if slot_m > 7:
                             continue
@@ -1756,7 +2104,7 @@ def validate_pano_fdi_detections(
                 else:
                     has_narrow_unconfirmed_gap = True
 
-        # 7b. Check bounded intra-quadrant missing slots between consecutive detections
+        # 7b. Check bounded intra-quadrant missing slots using local slot-aware reference pitch
         for idx in range(len(q_list) - 1):
             d_mesial = q_list[idx]
             d_distal = q_list[idx + 1]
@@ -1768,7 +2116,30 @@ def validate_pano_fdi_detections(
             if not missing_slots:
                 continue
             gap_mm = abs(d_distal.s_mm - d_mesial.s_mm)
-            gap_ratio = gap_mm / p_ref
+
+            # Local reference pitch: matching contralateral slot intervals (scaled) -> flanking ipsilateral -> quadrant median
+            contra_span_gaps = [
+                adj_by_q_slot[cq][s] * bilateral_scale
+                for s in range(slot_a, slot_b)
+                if cq in adj_by_q_slot and s in adj_by_q_slot[cq]
+            ]
+            flank_ipsi = [
+                adj_by_q_slot[q][s]
+                for s in (slot_a - 1, slot_b)
+                if s in adj_by_q_slot[q]
+            ]
+            if len(contra_span_gaps) == (slot_b - slot_a):
+                p_local_ref = float(np.mean(contra_span_gaps))
+            elif contra_span_gaps and flank_ipsi:
+                p_local_ref = float(np.mean(contra_span_gaps + flank_ipsi))
+            elif flank_ipsi:
+                p_local_ref = float(np.mean(flank_ipsi))
+            elif contra_span_gaps:
+                p_local_ref = float(np.mean(contra_span_gaps))
+            else:
+                p_local_ref = p_ref_quad
+
+            gap_ratio = gap_mm / p_local_ref
             if gap_ratio >= cfg.missing_gap_ratio_threshold:
                 for slot_m in missing_slots:
                     fdi_m = q * 10 + slot_m
@@ -2026,19 +2397,28 @@ def assign_fdi_numbers(
     for q in (1, 2, 3, 4):
         quad_comps[q].sort(key=lambda c: float(c["d_mid"]))
 
-    # 4. Estimate robust normal single-slot pitch (per quadrant with global fallback)
-    gaps_by_q: dict[int, list[float]] = {}
+    # 4. Identify clean reference quadrant templates (prefer contralateral same-jaw, then opposing jaw)
     all_gaps: list[float] = []
+    d_by_q: dict[int, list[float]] = {}
+    w_by_q: dict[int, list[float]] = {}
+    clean_templates: dict[int, tuple[int, list[float]]] = {}
     for q in (1, 2, 3, 4):
         q_list = quad_comps[q]
-        g_q = [float(q_list[i + 1]["d_mid"]) - float(q_list[i]["d_mid"]) for i in range(len(q_list) - 1)]
-        gaps_by_q[q] = g_q
+        d_q = [float(c["d_mid"]) for c in q_list]
+        w_q = [float(c["md_width_mm"]) for c in q_list]
+        d_by_q[q] = d_q
+        w_by_q[q] = w_q
+        g_q = [d_q[i + 1] - d_q[i] for i in range(len(d_q) - 1)]
         all_gaps.extend(g_q)
+        tmpl = _extract_clean_reference_template(d_q, cfg.missing_gap_ratio_threshold)
+        if tmpl is not None:
+            clean_templates[q] = (len(d_q), tmpl)
 
     global_pitch = _robust_normal_pitch(all_gaps, cfg.missing_gap_ratio_threshold)
     contra_map = {1: 2, 2: 1, 3: 4, 4: 3}
+    opposing_map = {1: (4, 3), 2: (3, 4), 3: (2, 1), 4: (1, 2)}
 
-    # 5. Gap-aware slot assignment per quadrant (missing tooth never shifts distal neighbors)
+    # 5. Gradient- & template-aware slot assignment per quadrant (missing teeth never shift neighbors)
     built_detections: list[FdiToothDetection] = []
     slot_overflow_count = 0
 
@@ -2047,42 +2427,44 @@ def assign_fdi_numbers(
         if not q_list:
             continue
 
-        g_q = gaps_by_q[q]
-        p_q = _robust_normal_pitch(g_q, cfg.missing_gap_ratio_threshold) if len(g_q) >= 3 else None
-        if p_q is not None and global_pitch is not None and p_q > cfg.missing_gap_ratio_threshold * global_pitch:
-            p_q = None
-        if p_q is None:
-            cq = contra_map[q]
-            p_c = _robust_normal_pitch(gaps_by_q[cq], cfg.missing_gap_ratio_threshold) if len(gaps_by_q[cq]) >= 2 else None
-            p_ref = p_c if p_c is not None else (global_pitch if global_pitch is not None else _robust_normal_pitch(g_q, cfg.missing_gap_ratio_threshold))
+        d_q = d_by_q[q]
+        w_q = w_by_q[q]
+
+        # Select best reference template: contralateral same-jaw (preferring 8-tooth over 7-tooth),
+        # then opposing-jaw clean quadrants (same-side first, then cross-side)
+        cand_refs: list[tuple[int, int, float, list[float]]] = []
+        cq = contra_map[q]
+        if cq in clean_templates:
+            n_ref, tmpl = clean_templates[cq]
+            cand_refs.append((0, -n_ref, tmpl[0], tmpl))
+        for opp_rank, oq in enumerate(opposing_map[q], start=1):
+            if oq in clean_templates:
+                n_ref, tmpl = clean_templates[oq]
+                cand_refs.append((opp_rank, -n_ref, tmpl[0], tmpl))
+        # Prefer higher-count clean template if same-jaw is 7-tooth while opposing is 8-tooth?
+        # Same-jaw contralateral (tier 0) matches jaw tooth widths directly, so prioritize (tier, -n_ref, d0).
+        cand_refs.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        if cand_refs:
+            assigned_slots = _assign_slots_with_template(
+                d_q, cand_refs[0][3], cfg.missing_gap_ratio_threshold
+            )
         else:
-            p_ref = p_q
+            assigned_slots = _assign_slots_standalone(
+                d_q, w_q, cfg.missing_gap_ratio_threshold, global_pitch
+            )
 
-        cur_slot = 1
-        d0 = float(q_list[0]["d_mid"])
-        if p_ref is not None and ((d0 + 0.5 * p_ref) / p_ref) >= cfg.missing_gap_ratio_threshold:
-            n_miss_mesial = max(1, int(round(d0 / p_ref - 0.5)))
-            cur_slot = 1 + n_miss_mesial
-
-        for idx, comp in enumerate(q_list):
-            if idx > 0:
-                gap = float(comp["d_mid"]) - float(q_list[idx - 1]["d_mid"])
-                if p_ref is not None and (gap / p_ref) >= cfg.missing_gap_ratio_threshold:
-                    step = max(2, int(round(gap / p_ref)))
-                else:
-                    step = 1
-                cur_slot += step
-
+        for comp, raw_slot in zip(q_list, assigned_slots):
             det_flags: list[str] = []
             if float(comp["d_mid"]) < cfg.midline_tolerance_mm:
                 det_flags.append("midline_ambiguous")
 
-            if cur_slot > 8:
+            if raw_slot > 8:
                 slot_overflow_count += 1
                 det_flags.append("slot_overflow")
                 assigned_slot = 8
             else:
-                assigned_slot = cur_slot
+                assigned_slot = raw_slot
 
             fdi = q * 10 + assigned_slot
             # Deterministic geometric confidence in (0.5, 1.0] decreasing gently with arch offset
