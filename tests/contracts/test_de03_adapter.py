@@ -851,7 +851,7 @@ def test_fail_closed_none_on_empty_out_of_fov_mismatched_affine_and_bare_ndarray
         oof_plan,
         vol,
         {"bone": m["bone"], "mandibular_canal": m["canal"]},
-        metric_names=canal_metrics + width_metrics,
+        metric_names=tuple(dict.fromkeys(canal_metrics + width_metrics)),
         config=cfg,
     )
     assert c_oof.metrics["clearance_canal_mm"] is None

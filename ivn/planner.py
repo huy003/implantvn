@@ -1419,6 +1419,15 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                 )
             )
         elif tgt_arg is None or not _is_non_empty_target_bone(tgt_arg):
+            if tgt_arg is not None:
+                augmentation_provenance[scenario_key] = {
+                    "planned_volume_mm3": None,
+                    "discretization_uncertainty_mm3": None,
+                    "not_a_biological_prediction": True,
+                    "indicated_by": sc_obj.indicated_by if sc_obj is not None else "",
+                    "fail_closed_reason": "target_bone_empty",
+                    "reason": "target_bone rỗng hoàn toàn — không tính được thể tích ghép (fail closed)",
+                }
             prepared_scenarios.append(
                 _ScenarioSpec(
                     scenario_key=scenario_key,
