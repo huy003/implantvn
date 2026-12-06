@@ -1,6 +1,6 @@
 # TASK_BOARD.md — trạng thái mọi work package (nguồn sự thật, thay `docs/BOARD.md` và `docs/WORK_PACKAGES.md`)
 
-Cập nhật: 06/12/2026 (sóng 5, sau review sóng 4) · Lead. Chỉ Lead sửa cột Trạng thái sau khi review. Agent ghi tiến độ vào thư DONE của mình.
+Cập nhật: 06/12/2026 (sóng 6, sau review sóng 5) · Lead. Chỉ Lead sửa cột Trạng thái sau khi review. Agent ghi tiến độ vào thư DONE của mình.
 Trạng thái: `ready` (giao được ngay) · `blocked` · `in-progress` · `review` · `merged-synth` · `merged-windows` · `merged-realcase`.
 Mã I0xx = thư việc chi tiết trong `outputs/agent_mailbox/to_<agent>/`. Prompt để dán vào Antigravity: `ANTIGRAVITY_PROMPTS.md`.
 
@@ -45,18 +45,20 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | A9-04 | Vỏ Slicer `slicer/ImplantVN/` | merged-synth 05/12 | 23 test ngoài Slicer; chưa nạp thử trong Slicer |
 | A9-05 (I017) | SPEC bảng quyết định | merged 05/12, Lead chốt làm v0 | đã có quy tắc cấm nhãn "tốt nhất" |
 | A9-06 / A9-07 | PDF tiếng Việt (matplotlib), giải thích LLM qua report_guard | merged-synth 05/12 | matplotlib có sẵn trong Slicer chưa xác minh |
+| A2-04c | Một lõi `_trace_axial_bone_height` cho RBH + chiều cao theo trục, bỏ làm tròn (R1), `ivn.sinus.implant_sinus_protrusion_mm` | merged-synth 06/12 (sóng 5) | Lead dò độc lập: slab xiên 0–30°, affine xoay, 135 tia: lệch ≤1 voxel, trùng bit với main cũ; tia ngược fail closed. Mở khóa A7-03c |
+| A10-08 | Py3.9/Slicer 5.8: roi_crop float64, requirements/pyproject ≥3.9/numpy≥1.26/pydicom≥2.4, matplotlib lazy, PDF không cắt đôi mã | merged-synth 06/12 (sóng 5) | |
+| A9-08c | `_validate_reviewer(..., reviewers_path=)` + `record_review(..., reviewers_path=)`, bỏ gán biến module | merged-synth 06/12 (sóng 5) | KB chưa ghi lại allowlist nào đã dùng → A9-08d |
+| A2-06 | Contract F02 pano + FDI, `ivn/geom/phantom_arch.py`, `ivn/pano.py` stub | **contract đã duyệt** 06/12 | 6 passed + 22 xfail strict; mở A2-06b |
 
-## 2. Giao được ngay (sóng 5, không chồng file)
+## 2. Giao được ngay (sóng 6, không chồng file)
 
 | ID | Mục tiêu | File được sửa | Agent | Nghiệm thu |
 |---|---|---|---|---|
-| **A2-04c** (tiếp) | Một lõi `_trace_axial_bone_height` cho RBH và chiều cao theo trục; sửa nhấp nháy 0.290 mm; bỏ làm tròn (R1); thêm `implant_sinus_protrusion_mm`. Chi tiết: `to_neon/A2-04c_ANSWER.md` | `ivn/geom/geometry.py`, `ivn/sinus.py`, `tests/test_rbh_equivalence.py`, test hồi quy mới; sửa test cũ chỉ ở chỗ so số đã làm tròn (liệt kê trong DONE) | Neon sửa trên nhánh `wp/A2-04c` hiện có; Carbon kiểm A2-04cR | `test_rbh_equivalence.py` 0 failed; tia 0.290 mm lệch ≤1e-6. **Ưu tiên 1** |
-| **A10-08** | Chạy được trên Python 3.9/Slicer: (a) `tests/geom/test_roi_crop.py:380,481` dùng `.sum(dtype=np.float64)`; (b) `requirements.txt` + `pyproject.toml` khớp ENVIRONMENT (Python ≥3.9, numpy ≥1.26, pydicom ≥2.4); (c) `ivn/report_pdf.py` import matplotlib khi gọi hàm, thiếu thì raise lỗi rõ ràng tiếng Việt nói cách cài trong Slicer (`slicer.util.pip_install("matplotlib")`), không làm hỏng import `ivn`; (d) bảng trong PDF không cắt đôi mã phương án/số giữa chừng (`textwrap` đang `break_long_words` → `SYNTH-4.0x3.` + `5__p0000__no`, làm E2E R16 đỏ trên Python 3.9 và đọc như kích thước sai) | `tests/geom/test_roi_crop.py`, `requirements.txt`, `pyproject.toml`, `ivn/report_pdf.py`, `ENVIRONMENT.md` (mục Slicer) | Hydrogen | `python scripts/test_py39.py` 0 failed 0 error (hiện 3 failed: 2 roi_crop + E2E R16); test mới: thiếu matplotlib → lỗi rõ; mọi mã phương án xuất hiện nguyên vẹn trong text PDF |
-| **A3-05** | Implement `ivn/bite.py` cho pass contract A3-04 (đã duyệt), gỡ xfail | `ivn/bite.py`, `tests/test_bite_extra.py` (mới); gỡ xfail `tests/contracts/test_wp07c_bite.py` | Neon; Carbon kiểm A3-05R | dùng `ivn.reg`/`ivn.frames`/`ivn.mesh_qc`, không tự viết lại ICP nếu `ivn.reg` có; mọi ngưỡng từ `BiteConfig` |
-| **A9-08c** | `_validate_reviewer(who, *, reviewers_path=None, ...)` nhận đường dẫn; `decision_panel` truyền tham số thay vì gán `_decision_model._REVIEWERS_PATH` | `ivn/decision/model.py` (chỉ hàm đọc reviewers + `_validate_reviewer`), `slicer/ImplantVN/decision_panel.py`, test tương ứng | Hydrogen | không còn gán biến module; test DE + panel xanh |
-| **A2-06** | F02 pano + đánh số FDI: contract + phantom (cung hàm cong tổng hợp có răng đánh số sẵn), dựa `docs/research/A2-05_pano_fdi.md`. Không implement | `ivn/pano.py` (stub), `ivn/geom/phantom_arch.py` (mới), `tests/contracts/test_wp02_pano.py` (xfail strict) | Carbon; Neon kiểm chéo A2-06R | đáp án giải tích: độ dài cung, vị trí từng răng theo FDI, thứ tự trái/phải đúng LPS (không lật trái-phải) |
-
-**Mở sau khi A2-04c merge:** A7-03c — planner và adapter gọi `ivn.sinus.implant_sinus_protrusion_mm` thay `length − rbh` / `length − t_floor`; thêm `ivn.cost.graft_units(volume_cm3)` dùng chung cho `price_option` và adapter; `discretization_uncertainty_mm` của adapter lấy từ kết quả hàm đo thay `0.5·max(spacing)`. File: `ivn/planner.py`, `ivn/decision/adapter.py`, `ivn/cost.py`, test tương ứng.
+| **A3-05** (FIX) | Bite tìm sai tư thế ở `test_contract_noisy_bite_scan_recovery_and_determinism[2]` khi Lead chạy trên Linux aarch64 (numpy 2.2.6 và numpy 1.26.4): residual 2.8 mm, `passed=False` (fail closed nhưng đỏ contract). Trên Mac đạt → tìm kiếm toàn cục nhạy với sai khác số thực giữa nền tảng; Windows có thể gặp. Chi tiết: `to_neon/A3-05_FIX.md` | `ivn/bite.py`, `tests/test_bite_extra.py` | Neon sửa trên `wp/A3-05`; Carbon kiểm A3-05R2 | seed 2 đạt; quét seed 0–39 nhiễu 0.15 mm đều đạt; test nhiễu loạn 1e-9 / hoán vị thứ tự đỉnh+mặt cho cùng kết quả đạt/không đạt. **Ưu tiên 1** |
+| **A7-03c** | Một định nghĩa nâng xoang: planner + adapter gọi `ivn.sinus.implant_sinus_protrusion_mm` thay `length − rbh` / `length − t_floor`; thêm `ivn.cost.graft_units(volume_cm3)` dùng chung cho `price_option` và adapter; `discretization_uncertainty_mm` của adapter lấy từ kết quả hàm đo thay `0.5·max(spacing)` | `ivn/planner.py`, `ivn/decision/adapter.py`, `ivn/cost.py`, test tương ứng (không sửa `tests/contracts/`) | Neon; Carbon kiểm A7-03cR | đặt dưới mào 1 mm → nâng xoang tăng đúng 1 mm (đáp án giải tích); grep không còn công thức `length − rbh`/làm tròn 0.5 cc chép lại; E2E R46/R16 xanh. **Ưu tiên 2** |
+| **A2-06b** | Implement `ivn/pano.py` cho pass contract A2-06 (đã duyệt), gỡ xfail | `ivn/pano.py`, `tests/test_pano_extra.py` (mới); gỡ xfail `tests/contracts/test_wp02_pano.py` | Neon (agent riêng); Carbon kiểm A2-06bR | 28/28 contract đạt; dùng `vol.affine` + `ivn.geom.grid`, không lật trái-phải; mọi ngưỡng từ `PanoConfig` |
+| **A10-09** | Regex đọc luồng PDF trong E2E: `tests/e2e/test_e2e_r46_r16.py:625` (`stream\r?\n(.*?)\r?\nendstream`) có thể ăn mất byte `0x0d` cuối luồng FlateDecode → đọc theo `/Length` như `tests/test_report_pdf.py:595`; dùng chung một helper | `tests/e2e/test_e2e_r46_r16.py`, `tests/test_report_pdf.py` (chỉ tách helper nếu cần) | Hydrogen | test mới: luồng kết thúc bằng `0x0d` vẫn giải nén đúng; E2E xanh trên Py3.9 |
+| **A9-08d** | Kho tri thức ghi lại allowlist đã dùng khi `reviewers_path` khác mặc định (đường dẫn tương đối + sha256 nội dung) trong bản ghi review, để audit biết người duyệt được kiểm theo danh sách nào | `ivn/knowledge/store.py` (chỉ `record_review`), test mới trong `tests/test_decision_hardening.py` | Hydrogen; Lead đọc từng dòng (code lõi KB, không xóa gì) | bản ghi cũ đọc được như trước; có trường mới khi truyền `reviewers_path` |
 
 ## 3. Việc của Huy (không giao Gemini)
 - A10-04: chạy `scripts/workstation_check.py` trên máy trạm Windows.
@@ -67,5 +69,4 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 ## 4. Bị chặn (chưa giao)
 | ID | Việc | Chặn bởi |
 |---|---|---|
-| A7-03c | Một định nghĩa nâng xoang + làm tròn đơn vị ghép | A2-04c merge |
 | A2-02b | Chạy DentalSegmentator thật | máy trạm (A10-04) |
