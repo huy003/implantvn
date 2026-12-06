@@ -377,7 +377,9 @@ def test_equivalence_rasterize_occupancy_and_planned_augmentation(
     std_vol: Volume, std_masks: dict, std_ref_occ: np.ndarray
 ):
     occ = rasterize_occupancy(P.graft_region_fn, std_vol, P.GRAFT_BBOX, supersample=5)
-    assert float(occ.sum()) == pytest.approx(float(std_ref_occ.sum()), abs=EQUIV_TOL, rel=0.0)
+    assert float(occ.sum(dtype=np.float64)) == pytest.approx(
+        float(std_ref_occ.sum(dtype=np.float64)), abs=EQUIV_TOL, rel=0.0
+    )
     occ_dense = np.asarray(occ, dtype=np.float32)
     assert occ_dense.shape == std_vol.data.shape
     assert np.allclose(occ_dense, std_ref_occ, atol=EQUIV_TOL, rtol=0.0)
@@ -478,7 +480,9 @@ def test_equivalence_flipped_acquisition_matches_full_volume(
     # Occupancy + planned augmentation
     ref_occ = _reference_occupancy_full_volume(P.graft_region_fn, flipped_vol, supersample=5)
     occ = rasterize_occupancy(P.graft_region_fn, flipped_vol, P.GRAFT_BBOX, supersample=5)
-    assert float(occ.sum()) == pytest.approx(float(ref_occ.sum()), abs=EQUIV_TOL, rel=0.0)
+    assert float(occ.sum(dtype=np.float64)) == pytest.approx(
+        float(ref_occ.sum(dtype=np.float64)), abs=EQUIV_TOL, rel=0.0
+    )
     assert np.allclose(np.asarray(occ, dtype=np.float32), ref_occ, atol=EQUIV_TOL, rtol=0.0)
 
     got_m, got_i = planned_augmentation(target_lm, bone_lm, flipped_vol, roi=tight_roi_lm)
@@ -541,7 +545,9 @@ def test_equivalence_rotated_grid_matches_full_volume():
 
     ref_occ = _reference_occupancy_full_volume(P.graft_region_fn, vol, supersample=3)
     occ = rasterize_occupancy(P.graft_region_fn, vol, P.GRAFT_BBOX, supersample=3)
-    assert float(occ.sum()) == pytest.approx(float(ref_occ.sum()), abs=EQUIV_TOL, rel=0.0)
+    assert float(occ.sum(dtype=np.float64)) == pytest.approx(
+        float(ref_occ.sum(dtype=np.float64)), abs=EQUIV_TOL, rel=0.0
+    )
     assert np.allclose(np.asarray(occ, dtype=np.float32), ref_occ, atol=EQUIV_TOL, rtol=0.0)
 
     got_m, got_i = planned_augmentation(

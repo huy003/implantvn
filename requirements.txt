@@ -1,5 +1,6 @@
-numpy>=2.0
-scipy>=1.13
-pydicom>=3.0
-matplotlib>=3.9
-pytest>=8
+numpy>=1.26
+scipy>=1.11
+pydicom>=2.4
+# Optional for PDF report export (ivn.report_pdf); not bundled in 3D Slicer
+matplotlib>=3.8
+pytest>=7.4
