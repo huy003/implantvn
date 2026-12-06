@@ -1,0 +1,11 @@
+# A9-10_DONE — F02 Panoramic Arch & FDI Step trong vỏ Slicer (`wp/A9-10`)
+- File: `slicer/ImplantVN/logic/pano_step.py` (mới), `slicer/ImplantVN/ImplantVN.py` (đăng ký F02), `slicer/ImplantVN/tests/test_pano_step.py` (mới), `outputs/agent_mailbox/to_claude/A9-10_DONE.md`
+- Tóm tắt: `PanoStepPresenter` + `PanoStepWidget` (Qt lazy-guarded) ủy quyền hoàn toàn cho `ivn.pano` (`fit_arch_curve`, `render_panoramic`, `assign_fdi_numbers`, `validate_pano_fdi_detections`), đổi `SLICER_RAS` -> `CBCT_LPS` chỉ qua `ivn.frames.ras_to_lps_points`, bắt buộc `PanoConfig` từ caller (không `THAM_SO_MO`), `review_status` luôn là `"draft_ai"`, và `needs_manual_selection` (hoặc 0 răng mất) chặn auto-pick, hiện cảnh báo tiếng Việt rõ lý do + bắt bác sĩ chọn mã FDI hợp lệ (`select_missing_site`).
+- Lệnh kiểm:
+  - `PYTHONPATH=. .venv/bin/python -m pytest -v slicer/ImplantVN/tests` → `74 passed in 5.32s`
+  - `PYTHONPATH=. .venv/bin/python -m pytest -q tests slicer/ImplantVN/tests` → `1419 passed in 651.20s (0:10:51)`
+  - `PYTHONPATH=. .venv/bin/python scripts/test_py39.py` (Python 3.9.6 + numpy 1.26.4 + pydicom 2.4.4) → `1419 passed, 14 warnings in 1284.99s (0:21:24)`
+  - `scripts/check_portability.py slicer/ImplantVN/logic/pano_step.py slicer/ImplantVN/ImplantVN.py` → `OK: 0 portability violations found.`
+- Mức kiểm chứng: `synthetic/unit + real Py3.9 on Mac; Slicer GUI pending`
+- Model tier: `Hydrogen / flash`
+- TIẾP: Carbon kiểm A9-10R.
