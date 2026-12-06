@@ -7,10 +7,10 @@ Antigravity tự out, agent lỗi hàng loạt, tài khoản rớt khỏi Ultra 
 3. `git push` (đẩy `main`). Nhánh `wp/*` để ở máy, Claude đọc trực tiếp.
 4. Nhắn Claude: "Ultra bay, chuyển dự phòng".
 
-## 1. Trạng thái (cập nhật 06/12 18:40)
-- `main` = `aa68bda` (sóng 1–8, Demo V1 `0.1.0-demo`), 1694 passed, 13 xfail strict = 10 lỗi đã biết; snapshot `~/Desktop/implant/snapshots/`.
-- Sóng 9 khẩn (A3-07F, A3-08F, A4-03F, A5-06F) vá 10 lỗi đó. Nếu mất Ultra giữa sóng 9: Lead đọc nhánh dở; mỗi lỗi đã có test xfail sẵn làm tiêu chí, Claude Code vá từng lỗi một (ưu tiên A3-07F, A3-08F vì là báo đạt sai).
-- Còn chặn: A2-02b DentalSegmentator thật, A10-04 workstation_check, A9-09 nạp Slicer — việc của Huy, đã có `docs/RUNBOOK_WINDOWS.md`, `docs/RUNBOOK_SLICER.md`.
+## 1. Trạng thái (cập nhật 06/12 22:45)
+- `main` = `dfcbf0d` (sóng 1–8 + A4-03F, A3-07F, A3-08F), 1739 passed, 4 xfail (chỉ còn lỗi adapter/planner của A5-06F); snapshot `~/Desktop/implant/snapshots/`.
+- Nhánh dở duy nhất: `wp/A5-06F` (code đã xong 4 lỗi; chỉ còn sửa 1 dòng contract theo `to_hydrogen/A5-06F_ANSWER.md` + kiểm chéo). Nếu mất Ultra: Claude Code sửa dòng đó, chạy pytest, Lead merge → 0 xfail → version `0.1.0`.
+- Còn chặn: A2-02b DentalSegmentator thật, A10-04 workstation_check, A9-09 nạp Slicer — việc của Huy, có `docs/RUNBOOK_WINDOWS.md`, `docs/RUNBOOK_SLICER.md`.
 
 ## 2. Ai làm gì ở chế độ dự phòng
 | Việc | Trước | Dự phòng |

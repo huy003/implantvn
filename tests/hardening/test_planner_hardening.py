@@ -1082,13 +1082,6 @@ def test_fov_boundary_r16_apex_protruding_0_1mm_clearance_and_decide_fail_closed
     assert a_breach.id in decide([a_breach], dcfg).rejected
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.geom.geometry.width_profile only checks lo==0/hi==len-1 and omits FOV-edge inb checks "
-        "(unlike bone_wall_profile), so adapter returns truncated width_mm instead of fail-closed None when bone reaches FOV edge"
-    ),
-)
 def test_fov_boundary_bone_clipped_at_fov_edge_width_profile_fail_closed_bug() -> None:
     """When bone extends to the FOV boundary (< max_half_mm), width_profile & adapter must fail closed (matching planner)."""
     shape = (20, 20, 20)
@@ -2338,14 +2331,6 @@ def test_fuzz_planner_empty_target_bone_gbr_fail_closed_bug(compact_r46: dict[st
     assert cands[0].plan.graft_volume_mm3 is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.geom.geometry.clearance_to_structure does not validate error_budget_mm "
-        "(unlike clearance_to_adjacent_roots), silently accepting bool/np.bool_/NaN/Inf/negative budgets "
-        "and inflating value_after_budget_mm on negative budgets"
-    ),
-)
 def test_fuzz_clearance_to_structure_unvalidated_error_budget_bug(compact_r46: dict[str, Any]) -> None:
     """Direct clearance_to_structure must reject bool, np.bool_, NaN, Inf, negative, and str error_budget_mm with GeometryError."""
     imp = Implant(compact_r46["platform_lps"], (0.0, 0.0, -31.0), 4.0, "SYN-1")
