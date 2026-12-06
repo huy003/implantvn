@@ -37,6 +37,7 @@ import numpy as np
 from scipy import ndimage
 
 from ivn.geom.dicom_io import Volume
+from ivn.geom.geometry import _trace_axial_bone_height
 from ivn.geom.grid import (
     GeometryError,
     LabelMap,
@@ -44,9 +45,19 @@ from ivn.geom.grid import (
     validate_voxel_affine,
 )
 
+__all__ = [
+    "ResidualBoneHeightResult",
+    "SinusError",
+    "SinusSegmentationResult",
+    "implant_sinus_protrusion_mm",
+    "residual_bone_height",
+    "segment_sinus_roi",
+]
+
 _FOV_INDEX_EPS = 1e-6
 _ROI_LPS_EPS = 1e-9
 _AXIS_UNIT_TOL = 1e-3
+_PROTRUSION_AXIS_ALIGN_MIN_DOT = 0.999
 _MIN_NOISE_FILTER_VOXELS = 8
 
 
@@ -143,7 +154,8 @@ def _validate_vec3(value: object, name: str) -> tuple[float, float, float]:
             raise SinusError(f"{name}: boolean or complex array is not allowed")
         if value.shape != (3,):
             raise SinusError(f"{name}: expected shape (3,), got {value.shape}")
-        items = (value[0].item(), value[1].item(), value[2].item())
+        raw = value.tolist()
+        items = (raw[0], raw[1], raw[2])
     else:
         try:
             seq = list(value)  # type: ignore[arg-type]
@@ -286,51 +298,6 @@ def _unpack_and_validate_mask(
     if not arr.any():
         raise SinusError(f"{name}: mask is empty — fail closed")
     return arr, source
-
-
-def _sample_mask_trilinear(mask: np.ndarray, ijk: np.ndarray) -> np.ndarray:
-    """Trilinear interpolation of bool mask ``[k, j, i]`` at ``N`` points ``(i, j, k)``.
-
-    Uses ``O(N)`` memory with zero full-volume allocation or dtype casting.
-    """
-    nk, nj, ni = mask.shape
-    ii = np.clip(ijk[:, 0], 0.0, float(ni - 1))
-    jj = np.clip(ijk[:, 1], 0.0, float(nj - 1))
-    kk = np.clip(ijk[:, 2], 0.0, float(nk - 1))
-
-    i0 = np.floor(ii).astype(np.intp)
-    j0 = np.floor(jj).astype(np.intp)
-    k0 = np.floor(kk).astype(np.intp)
-    i1 = np.minimum(i0 + 1, ni - 1)
-    j1 = np.minimum(j0 + 1, nj - 1)
-    k1 = np.minimum(k0 + 1, nk - 1)
-
-    wi = ii - i0
-    wj = jj - j0
-    wk = kk - k0
-    w0i = 1.0 - wi
-    w0j = 1.0 - wj
-    w0k = 1.0 - wk
-
-    return (
-        w0k * w0j * w0i * mask[k0, j0, i0]
-        + w0k * w0j * wi * mask[k0, j0, i1]
-        + w0k * wj * w0i * mask[k0, j1, i0]
-        + w0k * wj * wi * mask[k0, j1, i1]
-        + wk * w0j * w0i * mask[k1, j0, i0]
-        + wk * w0j * wi * mask[k1, j0, i1]
-        + wk * wj * w0i * mask[k1, j1, i0]
-        + wk * wj * wi * mask[k1, j1, i1]
-    )
-
-
-def _sample_mask_nearest(mask: np.ndarray, ijk: np.ndarray) -> np.ndarray:
-    """Nearest-neighbor lookup of bool mask ``[k, j, i]`` at ``N`` points ``(i, j, k)``."""
-    nk, nj, ni = mask.shape
-    ii = np.clip(np.rint(ijk[:, 0]).astype(np.intp), 0, ni - 1)
-    jj = np.clip(np.rint(ijk[:, 1]).astype(np.intp), 0, nj - 1)
-    kk = np.clip(np.rint(ijk[:, 2]).astype(np.intp), 0, nk - 1)
-    return mask[kk, jj, ii]
 
 
 def _select_sinus_air_component(
@@ -574,15 +541,52 @@ def residual_bone_height(
     sinus_affine: np.ndarray | None = None,
     step_mm: float = 0.05,
 ) -> ResidualBoneHeightResult:
-    """Measure Residual Bone Height (RBH) beneath the maxillary sinus along ``axis_lps``.
+    """Measure full anatomical Residual Bone Height (RBH) beneath the maxillary sinus.
+
+    Delegates ray-casting strictly to the single shared geometry core
+    :func:`ivn.geom.geometry._trace_axial_bone_height` with
+    ``walk_back_to_crest=True`` and ``stop_at_struct_entry=False`` (zero duplicated
+    ray sampling in ``ivn.sinus``).
 
     CRITICAL SAFETY INVARIANT:
-    RBH MUST be measured strictly through ``bone_mask`` (from the crestal bone
-    surface to the bony sinus floor cortical surface facing
-    ``sinus_floor_or_cavity_mask``), NEVER to the air cavity boundary directly.
-    When ``sinus_floor_or_cavity_mask`` is an air mask shifted superiorly by
-    thickened Schneiderian mucosa, the measurement MUST still terminate at the
-    bony sinus floor exit of ``bone_mask``.
+    RBH is measured strictly through ``bone_mask`` (from the alveolar crestal bone
+    surface to the bony sinus floor cortical exit facing ``sinus_floor_or_cavity_mask``),
+    NEVER to the air cavity boundary directly. When ``sinus_floor_or_cavity_mask`` is
+    an air mask shifted superiorly by thickened Schneiderian mucosa, measurement still
+    terminates at the bony sinus floor exit of ``bone_mask``.
+
+    Measurement conventions (and intentional differences from
+    :func:`ivn.geom.geometry.axial_height_to_structure`):
+    - **Start point (``crest_point_lps``):** ALWAYS starts at the alveolar crestal bone
+      surface (``walk_back_to_crest=True``). If ``site_lps`` lies inside ``bone_mask``
+      (e.g. a subcrestal implant platform), the ray walks backward along ``-axis_lps``
+      to the crestal bone entry so full anatomical crest-to-floor RBH is reported.
+      If ``site_lps`` lies coronal to the crest (outside ``bone_mask``), the ray walks
+      forward along ``+axis_lps`` to the first crestal bone entry.
+    - **Stop point (``sinus_floor_point_lps``):** verifies ``sinus_floor_or_cavity_mask``
+      faces the bony exit along ``+axis_lps`` (beyond ``end_bone_idx`` before any
+      subsequent bone block, or explicitly labeling the cortical exit voxel
+      ``end_bone_idx`` for a 1-voxel floor surface mask) and terminates strictly at the
+      bony cortical exit ``t_bone_exit`` (``stop_at_struct_entry=False``).
+    - **Why results can differ from ``axial_height_to_structure`` on the same ray:**
+      On crestal-side rays (``in_bone[0] == False``) with disjoint bone and sinus
+      cavity/air masks (with or without thickened mucosa), both functions return
+      identical unrounded floats (within floating-point epsilon ``<= 1e-12 mm``).
+      They intentionally differ in two clinical cases:
+      1. *Subcrestal starting point (inside bone):* ``residual_bone_height`` walks
+         backward to the alveolar crest and returns full anatomical RBH (crest to bony
+         sinus floor), whereas ``axial_height_to_structure`` starts at ``imp.entry_lps``
+         and returns only the remaining bone apical to the implant platform. To compute
+         required sinus lift / apex protrusion from a subcrestal platform, use
+         :func:`implant_sinus_protrusion_mm`.
+      2. *1-voxel cortical-exit floor surface mask overlapping bone (``floor_bone_side``):*
+         ``residual_bone_height`` measures through the cortical exit voxel to its outer
+         bony exit ``t_bone_exit``, whereas ``axial_height_to_structure`` stops upon
+         entering the labeled floor mask (up to 1 voxel shorter).
+
+    Rounding policy (R1): returns unrounded IEEE-754 floats for ``rbh_mm``,
+    ``rbh_after_budget_mm``, ``discretization_mm``, and all LPS coordinates; display
+    rounding belongs strictly to UI/PDF formatting layers.
 
     Parameters:
         bone_mask: An object carrying ``.data`` (boolean ``[k, j, i]`` ndarray)
@@ -599,7 +603,7 @@ def residual_bone_height(
             verify that the measured bone exit along ``axis_lps`` faces the sinus.
         vol: Reference CBCT ``Volume`` providing voxel->LPS affine and spacing.
         site_lps: Site coordinate ``(x, y, z)`` in ``CBCT_LPS`` (mm) near/on the
-            alveolar crest.
+            alveolar crest (or subcrestally inside subantral bone).
         axis_lps: Unit direction vector ``(dx, dy, dz)`` in ``CBCT_LPS`` pointing
             from crestal bone toward the maxillary sinus.
         error_budget_mm: Mandatory non-negative error budget in mm (no default).
@@ -626,9 +630,9 @@ def residual_bone_height(
             or the ray traverses bone without reaching ``sinus_floor_or_cavity_mask``,
             if ``axis_lps`` is ``None``, non-unit, or non-finite, or if
             ``error_budget_mm`` is missing, ``None``, ``bool``, non-finite, or
-            negative.
+            negative. Wraps ``GeometryError`` with ``__cause__`` preserved.
     """
-    vol_data, aff, spacing = _validate_volume(vol)
+    vol_data, aff, _spacing = _validate_volume(vol)
     vol_shape = (int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2]))
 
     bone_arr, bone_source = _unpack_and_validate_mask(
@@ -667,142 +671,135 @@ def residual_bone_height(
     axis_unit = axis_vec / axis_norm
     site_vec = np.array(site_tuple, dtype=np.float64)
 
-    # Transform ray origin and direction into continuous voxel index space (i, j, k).
-    inv_aff = np.linalg.inv(aff)
-    site_ijk = inv_aff[:3, :3] @ site_vec + inv_aff[:3, 3]
-    d_ijk = inv_aff[:3, :3] @ axis_unit
-
-    nk, nj, ni = vol_shape
-    max_idx = np.array([ni - 1, nj - 1, nk - 1], dtype=np.float64)
-    if np.any(site_ijk < -_FOV_INDEX_EPS) or np.any(site_ijk > max_idx + _FOV_INDEX_EPS):
-        raise SinusError(f"site_lps {site_tuple} lies outside volume FOV")
-
-    # Ray-box slab intersection against [0, ni-1] x [0, nj-1] x [0, nk-1].
-    t_fov_min = -math.inf
-    t_fov_max = math.inf
-    for dim in range(3):
-        origin_d = float(site_ijk[dim])
-        dir_d = float(d_ijk[dim])
-        hi_d = float(max_idx[dim])
-        if abs(dir_d) < 1e-12:
-            if origin_d < -_FOV_INDEX_EPS or origin_d > hi_d + _FOV_INDEX_EPS:
-                raise SinusError(f"site_lps {site_tuple} lies outside volume FOV")
-        else:
-            t1 = (0.0 - origin_d) / dir_d
-            t2 = (hi_d - origin_d) / dir_d
-            if t1 > t2:
-                t1, t2 = t2, t1
-            t_fov_min = max(t_fov_min, t1)
-            t_fov_max = min(t_fov_max, t2)
-
-    if not (math.isfinite(t_fov_min) and math.isfinite(t_fov_max)) or t_fov_max < t_fov_min:
-        raise SinusError("Ray through site_lps does not intersect volume FOV")
-
-    # Build ray parameter array anchored cleanly at t = 0.0.
-    n_neg = int(math.floor(max(0.0, -t_fov_min) / step))
-    n_pos = int(math.floor(max(0.0, t_fov_max) / step))
-    ts = np.arange(-n_neg, n_pos + 1, dtype=np.float64) * step
-    idx0 = n_neg
-    if t_fov_min < ts[0] - 1e-9:
-        ts = np.concatenate(([t_fov_min], ts))
-        idx0 += 1
-    if t_fov_max > ts[-1] + 1e-9:
-        ts = np.concatenate((ts, [t_fov_max]))
-
-    if ts.size < 2:
-        raise SinusError("Ray span inside FOV is too short to measure RBH")
-
-    ijk_pts = site_ijk[None, :] + ts[:, None] * d_ijk[None, :]
-    bone_tri = _sample_mask_trilinear(bone_arr, ijk_pts)
-    sinus_tri = _sample_mask_trilinear(sinus_arr, ijk_pts)
-    sinus_near = _sample_mask_nearest(sinus_arr, ijk_pts)
-
-    in_bone = bone_tri >= 0.5
-    in_sinus = (sinus_tri >= 0.5) | sinus_near
-
-    # Locate the contiguous subantral bone segment at/immediately ahead of site_lps.
-    if bool(in_bone[idx0]):
-        start_idx = idx0
-        while start_idx > 0 and bool(in_bone[start_idx - 1]):
-            start_idx -= 1
-        end_idx = idx0
-        while end_idx + 1 < ts.size and bool(in_bone[end_idx + 1]):
-            end_idx += 1
-    else:
-        if bool(in_sinus[idx0]):
-            raise SinusError("site_lps lies inside sinus_floor_or_cavity_mask rather than crestal bone")
-        ahead_bone = np.nonzero(in_bone[idx0 + 1 :])[0]
-        if ahead_bone.size == 0:
-            raise SinusError("Ray from site_lps along +axis_lps never intersects bone_mask")
-        start_idx = idx0 + 1 + int(ahead_bone[0])
-        if np.any(in_sinus[idx0:start_idx]):
-            raise SinusError(
-                "Ray encounters sinus_floor_or_cavity_mask before entering subantral bone_mask"
-            )
-        end_idx = start_idx
-        while end_idx + 1 < ts.size and bool(in_bone[end_idx + 1]):
-            end_idx += 1
-
-    if start_idx == 0:
-        raise SinusError("Crestal bone entry reaches FOV boundary — cannot measure full RBH")
-    if end_idx >= ts.size - 1:
-        raise SinusError("Bone segment reaches FOV boundary without reaching sinus floor")
-
-    # Verify the bone exit along +axis_lps faces sinus_floor_or_cavity_mask BEFORE any
-    # subsequent bone structure (e.g. sinus roof) or FOV exit.
-    tail_bone = np.nonzero(in_bone[end_idx + 1 :])[0]
-    next_bone_idx = (end_idx + 1 + int(tail_bone[0])) if tail_bone.size > 0 else int(ts.size)
-
-    post_sinus = in_sinus[end_idx + 1 : next_bone_idx]
-    if post_sinus.any():
-        sinus_hit_idx = end_idx + 1 + int(np.argmax(post_sinus))
-        sinus_contact_t = float(ts[sinus_hit_idx])
-    elif bool(in_sinus[end_idx]) and not bool(in_sinus[start_idx]):
-        # Allow a thin sinus-floor surface mask that explicitly labels the cortical exit voxel.
-        sinus_contact_t = float(ts[end_idx])
-    else:
-        raise SinusError(
-            "Ray exits bone_mask without encountering sinus_floor_or_cavity_mask along +axis_lps"
+    try:
+        trace = _trace_axial_bone_height(
+            bone_arr,
+            sinus_arr,
+            vol,
+            site_vec,
+            axis_unit,
+            error_budget_mm=budget,
+            structure_name="maxillary_sinus",
+            step_mm=step,
+            walk_back_to_crest=True,
+            stop_at_struct_entry=False,
         )
-
-    # Sub-step linear refinement of the 0.5 iso-surface crossings for bone entry and exit.
-    v_before = float(bone_tri[start_idx - 1])
-    v_enter = float(bone_tri[start_idx])
-    frac_enter = (0.5 - v_before) / (v_enter - v_before) if v_enter > v_before else 0.5
-    t_crest = float(ts[start_idx - 1] + frac_enter * (ts[start_idx] - ts[start_idx - 1]))
-
-    v_exit = float(bone_tri[end_idx])
-    v_after = float(bone_tri[end_idx + 1])
-    frac_exit = (v_exit - 0.5) / (v_exit - v_after) if v_exit > v_after else 0.5
-    t_floor = float(ts[end_idx] + frac_exit * (ts[end_idx + 1] - ts[end_idx]))
-
-    rbh_mm = float(t_floor - t_crest)
-    if not math.isfinite(rbh_mm) or rbh_mm <= 0.0:
-        raise SinusError(f"Computed non-positive RBH ({rbh_mm}) — fail closed")
-
-    crest_pt = site_vec + t_crest * axis_unit
-    floor_pt = site_vec + t_floor * axis_unit
-    discretization_mm = float(0.5 * max(spacing))
-    rbh_after_budget_mm = float(rbh_mm - budget)
+    except GeometryError as exc:
+        raise SinusError(str(exc)) from exc
 
     return ResidualBoneHeightResult(
-        rbh_mm=rbh_mm,
-        rbh_after_budget_mm=rbh_after_budget_mm,
-        error_budget_mm=budget,
-        discretization_mm=discretization_mm,
-        crest_point_lps=(float(crest_pt[0]), float(crest_pt[1]), float(crest_pt[2])),
-        sinus_floor_point_lps=(float(floor_pt[0]), float(floor_pt[1]), float(floor_pt[2])),
+        rbh_mm=trace.height_mm,
+        rbh_after_budget_mm=trace.height_after_budget_mm,
+        error_budget_mm=trace.error_budget_mm,
+        discretization_mm=trace.discretization_mm,
+        crest_point_lps=trace.crest_point_lps,
+        sinus_floor_point_lps=trace.end_point_lps,
         site_lps=site_tuple,
         axis_lps=(float(axis_unit[0]), float(axis_unit[1]), float(axis_unit[2])),
         provenance={
             "frame": "CBCT_LPS",
             "units": "mm",
             "step_mm": step,
-            "t_crest_mm": t_crest,
-            "t_sinus_floor_mm": t_floor,
-            "sinus_contact_t_mm": sinus_contact_t,
-            "sinus_gap_mm": float(max(0.0, sinus_contact_t - t_floor)),
+            "t_crest_mm": trace.t_crest_mm,
+            "t_sinus_floor_mm": trace.t_end_mm,
+            "sinus_contact_t_mm": trace.struct_contact_t_mm,
+            "sinus_gap_mm": float(max(0.0, trace.struct_contact_t_mm - trace.t_end_mm)),
             "bone_mask_source": bone_source,
             "sinus_mask_source": sinus_source,
         },
     )
+
+
+def implant_sinus_protrusion_mm(
+    rbh_result: ResidualBoneHeightResult | None,
+    platform_lps: tuple[float, float, float] | np.ndarray,
+    axis_lps: tuple[float, float, float] | np.ndarray,
+    length_mm: float,
+) -> float | None:
+    """Compute implant apex protrusion past the bony maxillary sinus floor (mm).
+
+    Canonical single definition of required sinus lift height in ImplantVN:
+
+        t_floor = dot(rbh_result.sinus_floor_point_lps - platform_lps, axis_unit)
+        protrusion_mm = max(0.0, length_mm - t_floor)
+
+    Measuring ``t_floor`` directly from ``platform_lps`` (rather than subtracting
+    crest-to-floor ``rbh_mm``) is exact for crestal, subcrestal, supracrestal, and
+    oblique placements: placing a platform 1.0 mm subcrestally decreases ``t_floor``
+    by 1.0 mm and increases protrusion by 1.0 mm even though anatomical ``rbh_mm``
+    remains unchanged.
+
+    Parameters:
+        rbh_result: Result from :func:`residual_bone_height`, or ``None`` when RBH
+            could not be measured (returns ``None`` fail-closed after validating
+            ``platform_lps``, ``axis_lps``, and ``length_mm``).
+        platform_lps: Implant platform center ``(x, y, z)`` in ``CBCT_LPS`` (mm).
+        axis_lps: Unit implant axis ``(dx, dy, dz)`` in ``CBCT_LPS`` pointing from
+            platform toward apex/sinus. Must satisfy ``|norm - 1| <= 1e-3`` and be
+            aligned with ``rbh_result.axis_lps`` (``dot(axis_unit, rbh_axis_unit) >= 0.999``).
+        length_mm: Finite positive non-boolean implant length in mm (``> 0``).
+
+    Returns:
+        Unrounded non-negative protrusion in mm (``0.0`` when ``length_mm <= t_floor``),
+        or ``None`` when ``rbh_result is None``.
+
+    Raises:
+        SinusError: Fail closed (never returns ``0.0`` for bad inputs) on invalid
+            ``platform_lps``, non-unit/invalid ``axis_lps``, non-positive/bool/non-finite
+            ``length_mm``, invalid ``rbh_result`` type or fields, or misalignment
+            between ``axis_lps`` and ``rbh_result.axis_lps`` (``dot < 0.999``,
+            including reversed axes).
+    """
+    platform_tuple = _validate_vec3(platform_lps, "platform_lps")
+    axis_tuple = _validate_vec3(axis_lps, "axis_lps")
+    axis_vec = np.array(axis_tuple, dtype=np.float64)
+    axis_norm = float(np.linalg.norm(axis_vec))
+    if not math.isfinite(axis_norm) or abs(axis_norm - 1.0) > _AXIS_UNIT_TOL:
+        raise SinusError(
+            f"axis_lps must be a unit vector (|norm - 1| <= {_AXIS_UNIT_TOL}), got norm={axis_norm:.6g}"
+        )
+    axis_unit = axis_vec / axis_norm
+
+    length = _validate_finite_float(length_mm, "length_mm")
+    if length <= 0.0:
+        raise SinusError(f"length_mm must be > 0, got {length}")
+
+    if rbh_result is None:
+        return None
+    if not isinstance(rbh_result, ResidualBoneHeightResult):
+        raise SinusError(
+            f"rbh_result: expected ResidualBoneHeightResult or None, got {type(rbh_result).__name__}"
+        )
+
+    rbh_val = _validate_finite_float(rbh_result.rbh_mm, "rbh_result.rbh_mm")
+    if rbh_val <= 0.0:
+        raise SinusError(f"rbh_result.rbh_mm must be > 0, got {rbh_val}")
+    _validate_vec3(rbh_result.crest_point_lps, "rbh_result.crest_point_lps")
+
+    floor_tuple = _validate_vec3(
+        rbh_result.sinus_floor_point_lps, "rbh_result.sinus_floor_point_lps"
+    )
+    rbh_axis_tuple = _validate_vec3(rbh_result.axis_lps, "rbh_result.axis_lps")
+    rbh_axis_vec = np.array(rbh_axis_tuple, dtype=np.float64)
+    rbh_axis_norm = float(np.linalg.norm(rbh_axis_vec))
+    if not math.isfinite(rbh_axis_norm) or abs(rbh_axis_norm - 1.0) > _AXIS_UNIT_TOL:
+        raise SinusError(
+            f"rbh_result.axis_lps must be a unit vector (|norm - 1| <= {_AXIS_UNIT_TOL}), "
+            f"got norm={rbh_axis_norm:.6g}"
+        )
+    rbh_axis_unit = rbh_axis_vec / rbh_axis_norm
+
+    axis_dot = float(np.dot(axis_unit, rbh_axis_unit))
+    if not math.isfinite(axis_dot) or axis_dot < _PROTRUSION_AXIS_ALIGN_MIN_DOT:
+        raise SinusError(
+            f"axis_lps is not aligned with rbh_result.axis_lps "
+            f"(dot={axis_dot:.6f} < {_PROTRUSION_AXIS_ALIGN_MIN_DOT})"
+        )
+
+    floor_vec = np.array(floor_tuple, dtype=np.float64)
+    platform_vec = np.array(platform_tuple, dtype=np.float64)
+    t_floor = float(np.dot(floor_vec - platform_vec, axis_unit))
+    protrusion = float(max(0.0, length - t_floor))
+    if not math.isfinite(protrusion):
+        raise SinusError("Computed non-finite sinus protrusion — fail closed")
+    return protrusion + 0.0

@@ -620,7 +620,8 @@ def _validate_vec3(value: object, name: str) -> np.ndarray:
             raise GeometryError(f"{name}: không chấp nhận mảng bool hoặc số phức")
         if value.shape != (3,):
             raise GeometryError(f"{name}: cần shape (3,), nhận {value.shape}")
-        items = (value[0].item(), value[1].item(), value[2].item())
+        raw = value.tolist()
+        items = (raw[0], raw[1], raw[2])
     else:
         try:
             seq = list(value)  # type: ignore[arg-type]
@@ -1188,74 +1189,161 @@ def bone_wall_profile(
     return out
 
 
-def axial_height_to_structure(
-    bone: LabelMap,
-    structure: LabelMap,
+@dataclass(frozen=True)
+class _AxialBoneTraceResult:
+    """Internal result returned by the shared axial bone-height ray-casting core."""
+
+    height_mm: float
+    height_after_budget_mm: float
+    error_budget_mm: float
+    discretization_mm: float
+    crest_point_lps: tuple[float, float, float]
+    end_point_lps: tuple[float, float, float]
+    t_crest_mm: float
+    t_end_mm: float
+    t_bone_exit_mm: float
+    t_struct_hit_mm: float
+    struct_contact_t_mm: float
+
+
+def _trace_axial_bone_height(
+    bone_mask: np.ndarray,
+    struct_mask: np.ndarray,
     vol: Volume,
-    imp: Implant,
+    origin_lps: np.ndarray,
+    axis_unit: np.ndarray,
     *,
     error_budget_mm: float,
     structure_name: str,
     step_mm: float = 0.05,
-) -> dict:
-    """Chiều cao xương khả dụng dọc theo ``imp.axis`` từ ``imp.entry_lps`` tới ranh giới cấu trúc.
+    walk_back_to_crest: bool,
+    stop_at_struct_entry: bool,
+) -> _AxialBoneTraceResult:
+    """Single shared O(N) ray-casting core for axial bone height & maxillary sinus RBH.
 
-    Độc lập với ``imp.length_mm`` (chỉ dùng ``imp.entry_lps`` và hướng ``imp.axis``).
-    Lấy mẫu tia ``O(N)`` trực tiếp trong FOV (0 cấp phát mảng 3D toàn volume).
-    Đo đoạn xương liên tục đầu tiên từ điểm vào xương/đỉnh mào (``t_crest``) tới
-    ``t_end = min(t_bone_exit, t_structure_hit)`` — bảo đảm ở R16 có niêm mạc xoang dày
-    khi ``structure`` là mask khí xoang, chiều cao dừng đúng tại đáy xương xoang chứ không
-    đo xuyên qua niêm mạc tới lòng khí. Fail closed nếu tia xuất phát trong cấu trúc, không
-    đi vào xương, gặp đoạn xương thứ hai trước cấu trúc, hoặc ra khỏi FOV mà không gặp cấu trúc.
+    Both :func:`axial_height_to_structure` and
+    :func:`ivn.sinus.residual_bone_height` delegate strictly to this function so
+    that ray parameterization, trilinear/nearest sampling, and 0.5 iso-surface
+    crossing refinement have a single source of truth.
+
+    Conventions selected by the two boolean flags:
+    - ``walk_back_to_crest=False`` (``axial_height_to_structure``): when
+      ``origin_lps`` lies inside ``bone_mask``, start measurement at
+      ``origin_lps`` (``t_crest = 0``).
+    - ``walk_back_to_crest=True`` (``residual_bone_height``): when
+      ``origin_lps`` lies inside ``bone_mask``, walk backward along
+      ``-axis_unit`` to the alveolar crestal bone entry surface so full
+      anatomical crest-to-floor RBH is measured.
+    - ``stop_at_struct_entry=True`` (``axial_height_to_structure``): stop at
+      ``t_end = min(t_bone_exit, t_struct_hit)`` where ``t_struct_hit`` searches
+      ``struct_tri >= 0.5`` across the entire ``start_idx:next_bone_idx`` window
+      (falling back to ``ts[first_struct_idx]`` only if ``struct_tri`` never
+      reaches ``0.5`` anywhere in that window).
+    - ``stop_at_struct_entry=False`` (``residual_bone_height``): require
+      ``struct_mask`` to face the bony exit along ``+axis_unit`` (after
+      ``end_bone_idx`` before any subsequent bone segment, or explicitly
+      labeling ``end_bone_idx`` for a 1-voxel floor surface mask) and stop
+      strictly at the bony cortical exit ``t_end = t_bone_exit``.
+
+    Rounding policy (R1): returns unrounded floats for heights, margins,
+    discretization uncertainty, and LPS coordinates; display rounding belongs
+    strictly to UI/PDF formatting layers.
     """
     if not isinstance(vol, Volume):
         raise GeometryError(f"vol: cần Volume, nhận {type(vol).__name__}")
     if not isinstance(structure_name, str) or not structure_name.strip():
         raise GeometryError("structure_name: phải là chuỗi không rỗng")
     struct_name = structure_name.strip()
+    if not isinstance(walk_back_to_crest, bool):
+        raise GeometryError(
+            f"walk_back_to_crest: phải là bool, nhận {type(walk_back_to_crest).__name__}"
+        )
+    if not isinstance(stop_at_struct_entry, bool):
+        raise GeometryError(
+            f"stop_at_struct_entry: phải là bool, nhận {type(stop_at_struct_entry).__name__}"
+        )
 
-    bone_mask = _unpack_mask(bone, vol, "bone", require_bool=True)
-    struct_mask = _unpack_mask(structure, vol, struct_name, require_bool=True)
+    if (
+        not isinstance(bone_mask, np.ndarray)
+        or bone_mask.shape != vol.data.shape
+        or bone_mask.dtype != np.dtype(bool)
+    ):
+        raise GeometryError("bone_mask: phải là mảng bool 3D khớp shape volume")
+    if (
+        not isinstance(struct_mask, np.ndarray)
+        or struct_mask.shape != vol.data.shape
+        or struct_mask.dtype != np.dtype(bool)
+    ):
+        raise GeometryError(f"{struct_name}: phải là mảng bool 3D khớp shape volume")
     if not bool(bone_mask.any()):
         raise GeometryError("bone: mask rỗng — không thể đo chiều cao xương")
     if not bool(struct_mask.any()):
         raise GeometryError(f"{struct_name}: mask rỗng — không thể đo chiều cao xương")
 
-    entry, _apex, axis, _length, _diameter = _validate_implant(imp)
+    aff = validate_voxel_affine(vol.affine, name="vol.affine")
+    origin = _validate_vec3(origin_lps, "origin_lps")
+    axis_raw = _validate_vec3(axis_unit, "axis_unit")
+    axis_norm = float(np.linalg.norm(axis_raw))
+    if not math.isfinite(axis_norm) or abs(axis_norm - 1.0) > 1e-3:
+        raise GeometryError(
+            f"axis_unit phải là vector đơn vị (|norm - 1| <= 1e-3), nhận norm={axis_norm:.6g}"
+        )
+    axis = axis_raw / axis_norm
+
     budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
     step = _validate_positive_float(step_mm, "step_mm")
 
     nk, nj, ni = vol.data.shape
     max_idx = np.array([ni - 1, nj - 1, nk - 1], dtype=np.float64)
-    inv_aff = np.linalg.inv(vol.affine)
-    entry_ijk = inv_aff[:3, :3] @ entry + inv_aff[:3, 3]
+    inv_aff = np.linalg.inv(aff)
+    origin_ijk = inv_aff[:3, :3] @ origin + inv_aff[:3, 3]
     d_ijk = inv_aff[:3, :3] @ axis
 
-    if np.any(entry_ijk < -_FOV_INDEX_EPS) or np.any(entry_ijk > max_idx + _FOV_INDEX_EPS):
-        raise GeometryError("entry_lps của implant nằm ngoài FOV — không đo chiều cao xương")
+    if np.any(origin_ijk < -_FOV_INDEX_EPS) or np.any(origin_ijk > max_idx + _FOV_INDEX_EPS):
+        raise GeometryError("Điểm xuất phát nằm ngoài FOV — không đo chiều cao xương")
 
-    # Giao điểm tia tiến (t >= 0) với hộp chỉ số FOV [0, ni-1] x [0, nj-1] x [0, nk-1].
+    # Giao điểm tia với hộp chỉ số FOV [0, ni-1] x [0, nj-1] x [0, nk-1].
+    t_fov_min = -math.inf
     t_fov_max = math.inf
     for dim in range(3):
-        origin_d = float(entry_ijk[dim])
+        origin_d = float(origin_ijk[dim])
         dir_d = float(d_ijk[dim])
         hi_d = float(max_idx[dim])
-        if dir_d > 1e-12:
-            t_fov_max = min(t_fov_max, max(0.0, (hi_d - origin_d) / dir_d))
-        elif dir_d < -1e-12:
-            t_fov_max = min(t_fov_max, max(0.0, (0.0 - origin_d) / dir_d))
+        if abs(dir_d) < 1e-12:
+            if origin_d < -_FOV_INDEX_EPS or origin_d > hi_d + _FOV_INDEX_EPS:
+                raise GeometryError("Điểm xuất phát nằm ngoài FOV — không đo chiều cao xương")
+        else:
+            t1 = (0.0 - origin_d) / dir_d
+            t2 = (hi_d - origin_d) / dir_d
+            if t1 > t2:
+                t1, t2 = t2, t1
+            t_fov_min = max(t_fov_min, t1)
+            t_fov_max = min(t_fov_max, t2)
 
-    if not math.isfinite(t_fov_max) or t_fov_max <= 1e-9:
-        raise GeometryError("Tia từ entry_lps không có đoạn dương trong FOV")
+    if not (math.isfinite(t_fov_min) and math.isfinite(t_fov_max)) or t_fov_max < t_fov_min - 1e-9:
+        raise GeometryError("Tia qua điểm xuất phát không giao với FOV")
+    if t_fov_max <= 1e-9:
+        raise GeometryError("Tia từ điểm xuất phát không có đoạn dương trong FOV")
 
-    n_pos = int(math.floor(t_fov_max / step))
-    ts = np.arange(0, n_pos + 1, dtype=np.float64) * step
+    # Lưới tham số tia neo chính xác tại t = 0.0 (chỉ số idx0); nửa tia tiến t >= 0
+    # trùng khớp bit-for-bit giữa hai chế độ walk_back_to_crest=False/True.
+    n_pos = int(math.floor(max(0.0, t_fov_max) / step))
+    if walk_back_to_crest:
+        n_neg = int(math.floor(max(0.0, -t_fov_min) / step))
+        ts = np.arange(-n_neg, n_pos + 1, dtype=np.float64) * step
+        idx0 = n_neg
+        if t_fov_min < ts[0] - 1e-9:
+            ts = np.concatenate((np.array([t_fov_min], dtype=np.float64), ts))
+            idx0 += 1
+    else:
+        ts = np.arange(0, n_pos + 1, dtype=np.float64) * step
+        idx0 = 0
     if t_fov_max > ts[-1] + 1e-9:
         ts = np.concatenate((ts, np.array([t_fov_max], dtype=np.float64)))
     if ts.size < 2:
         raise GeometryError("Đoạn tia trong FOV quá ngắn để đo chiều cao xương")
 
-    ijk_pts = entry_ijk[None, :] + ts[:, None] * d_ijk[None, :]
+    ijk_pts = origin_ijk[None, :] + ts[:, None] * d_ijk[None, :]
     bone_tri = _sample_mask_trilinear(bone_mask, ijk_pts)
     struct_tri = _sample_mask_trilinear(struct_mask, ijk_pts)
     struct_near = _sample_mask_nearest(struct_mask, ijk_pts)
@@ -1263,22 +1351,56 @@ def axial_height_to_structure(
     in_bone = bone_tri >= 0.5
     in_struct = (struct_tri >= 0.5) | struct_near
 
-    if bool(in_struct[0]):
-        raise GeometryError(
-            f"entry_lps của implant nằm bên trong cấu trúc '{struct_name}' — không thể đo"
-        )
-
-    if bool(in_bone[0]):
-        start_idx = 0
-        t_crest = 0.0
+    if bool(in_bone[idx0]):
+        if not walk_back_to_crest:
+            if bool(in_struct[idx0]) or float(struct_tri[idx0]) > 0.0:
+                raise GeometryError(
+                    f"Điểm xuất phát nằm trong hoặc sát trực tiếp cấu trúc '{struct_name}' — không thể đo"
+                )
+            start_idx = idx0
+            t_crest = 0.0
+        else:
+            start_idx = idx0
+            while start_idx > 0 and bool(in_bone[start_idx - 1]):
+                start_idx -= 1
+            if start_idx == 0:
+                raise GeometryError(
+                    "Điểm vào mào xương chạm biên FOV — không thể đo đầy đủ chiều cao xương"
+                )
+            if (
+                bool(in_struct[start_idx])
+                or bool(in_struct[start_idx - 1])
+                or float(struct_tri[start_idx]) > 0.0
+                or float(struct_tri[start_idx - 1]) > 0.0
+            ):
+                raise GeometryError(
+                    f"Điểm vào mào xương chạm cấu trúc '{struct_name}' — không thể đo"
+                )
+            v_before = float(bone_tri[start_idx - 1])
+            v_enter = float(bone_tri[start_idx])
+            frac_enter = (0.5 - v_before) / (v_enter - v_before) if v_enter > v_before else 0.5
+            t_crest = float(ts[start_idx - 1] + frac_enter * (ts[start_idx] - ts[start_idx - 1]))
     else:
-        ahead_bone = np.flatnonzero(in_bone[1:])
+        if bool(in_struct[idx0]):
+            raise GeometryError(
+                f"Điểm xuất phát nằm bên trong cấu trúc '{struct_name}' — không thể đo"
+            )
+        ahead_bone = np.flatnonzero(in_bone[idx0 + 1 :])
         if ahead_bone.size == 0:
-            raise GeometryError("Tia dọc trục implant không đi vào mask xương")
-        start_idx = 1 + int(ahead_bone[0])
-        if bool(np.any(in_struct[:start_idx])):
+            raise GeometryError("Tia dọc trục không đi vào mask xương")
+        start_idx = idx0 + 1 + int(ahead_bone[0])
+        if bool(np.any(in_struct[idx0:start_idx])):
             raise GeometryError(
                 f"Tia gặp cấu trúc '{struct_name}' trước khi đi vào xương — không thể đo"
+            )
+        if (
+            bool(in_struct[start_idx])
+            or bool(in_struct[start_idx - 1])
+            or float(struct_tri[start_idx]) > 0.0
+            or float(struct_tri[start_idx - 1]) > 0.0
+        ):
+            raise GeometryError(
+                f"Điểm vào xương đã chạm cấu trúc '{struct_name}' — không đo được chiều cao dương"
             )
         v_before = float(bone_tri[start_idx - 1])
         v_enter = float(bone_tri[start_idx])
@@ -1299,56 +1421,197 @@ def axial_height_to_structure(
     else:
         next_bone_idx = int(ts.size)
 
-    struct_window = in_struct[start_idx:next_bone_idx]
-    if not bool(struct_window.any()):
-        raise GeometryError(
-            f"Tia không gặp cấu trúc '{struct_name}' trước khi gặp đoạn xương kế tiếp hoặc biên FOV"
-        )
+    if stop_at_struct_entry:
+        struct_window = in_struct[start_idx:next_bone_idx]
+        if not bool(struct_window.any()):
+            raise GeometryError(
+                f"Tia không gặp cấu trúc '{struct_name}' trước khi gặp đoạn xương kế tiếp hoặc biên FOV"
+            )
 
-    first_struct_idx = start_idx + int(np.argmax(struct_window))
-    if first_struct_idx == start_idx:
-        raise GeometryError(
-            f"Điểm vào xương đã chạm cấu trúc '{struct_name}' — không đo được chiều cao dương"
-        )
+        first_struct_idx = start_idx + int(np.argmax(struct_window))
+        if first_struct_idx == start_idx:
+            raise GeometryError(
+                f"Điểm vào xương đã chạm cấu trúc '{struct_name}' — không đo được chiều cao dương"
+            )
 
-    if end_bone_idx + 1 < ts.size:
+        if end_bone_idx + 1 < ts.size:
+            v_exit = float(bone_tri[end_bone_idx])
+            v_after = float(bone_tri[end_bone_idx + 1])
+            frac_exit = (v_exit - 0.5) / (v_exit - v_after) if v_exit > v_after else 0.5
+            t_bone_exit = float(
+                ts[end_bone_idx] + frac_exit * (ts[end_bone_idx + 1] - ts[end_bone_idx])
+            )
+        else:
+            t_bone_exit = float(ts[end_bone_idx])
+
+        # Tìm điểm cắt mặt đẳng trị struct_tri >= 0.5 trên TOÀN cửa sổ
+        # start_idx:next_bone_idx (tránh lỗi nhấp nháy struct_near tại góc voxel
+        # kéo sớm t_struct_hit vào trong xương); chỉ fallback về ts[first_struct_idx]
+        # khi struct_tri không bao giờ đạt 0.5 trong toàn cửa sổ.
+        tri_hits = np.flatnonzero(struct_tri[start_idx:next_bone_idx] >= 0.5)
+        if tri_hits.size > 0:
+            tri_idx = start_idx + int(tri_hits[0])
+            if tri_idx > 0 and float(struct_tri[tri_idx - 1]) < 0.5:
+                v_prev = float(struct_tri[tri_idx - 1])
+                v_curr = float(struct_tri[tri_idx])
+                frac_hit = (0.5 - v_prev) / (v_curr - v_prev) if v_curr > v_prev else 0.5
+                t_struct_hit = float(ts[tri_idx - 1] + frac_hit * (ts[tri_idx] - ts[tri_idx - 1]))
+            else:
+                t_struct_hit = float(ts[tri_idx])
+        else:
+            t_struct_hit = float(ts[first_struct_idx])
+
+        struct_contact_t = float(ts[first_struct_idx])
+        t_end = min(t_bone_exit, t_struct_hit)
+    else:
+        if end_bone_idx >= ts.size - 1:
+            raise GeometryError(
+                f"Đoạn xương chạm biên FOV mà chưa tới ranh giới '{struct_name}'"
+            )
+
         v_exit = float(bone_tri[end_bone_idx])
         v_after = float(bone_tri[end_bone_idx + 1])
         frac_exit = (v_exit - 0.5) / (v_exit - v_after) if v_exit > v_after else 0.5
-        t_bone_exit = float(ts[end_bone_idx] + frac_exit * (ts[end_bone_idx + 1] - ts[end_bone_idx]))
-    else:
-        t_bone_exit = float(ts[end_bone_idx])
-
-    after_hit_nonstruct = np.flatnonzero(~in_struct[first_struct_idx:next_bone_idx])
-    run_end_idx = (
-        first_struct_idx + int(after_hit_nonstruct[0]) - 1
-        if after_hit_nonstruct.size > 0
-        else next_bone_idx - 1
-    )
-    tri_hits = np.flatnonzero(struct_tri[first_struct_idx : run_end_idx + 1] >= 0.5)
-    if tri_hits.size > 0:
-        tri_idx = first_struct_idx + int(tri_hits[0])
-        if tri_idx > 0 and float(struct_tri[tri_idx - 1]) < 0.5:
-            v_prev = float(struct_tri[tri_idx - 1])
-            v_curr = float(struct_tri[tri_idx])
-            frac_hit = (0.5 - v_prev) / (v_curr - v_prev) if v_curr > v_prev else 0.5
-            t_struct_hit = float(ts[tri_idx - 1] + frac_hit * (ts[tri_idx] - ts[tri_idx - 1]))
-        else:
-            t_struct_hit = float(ts[tri_idx])
-    else:
-        t_struct_hit = float(ts[first_struct_idx])
-
-    t_end = min(t_bone_exit, t_struct_hit)
-    height_raw = float(t_end - t_crest)
-    if not math.isfinite(height_raw) or height_raw <= 0.0:
-        raise GeometryError(
-            f"Chiều cao xương tới '{struct_name}' không dương ({height_raw}) — fail closed"
+        t_bone_exit = float(
+            ts[end_bone_idx] + frac_exit * (ts[end_bone_idx + 1] - ts[end_bone_idx])
         )
 
-    crest_pt = entry + t_crest * axis
-    hit_pt = entry + t_end * axis
-    half_voxel = 0.5 * max(vol.spacing)
-    height_rounded = round(height_raw, 3)
+        post_struct = in_struct[end_bone_idx + 1 : next_bone_idx]
+        if bool(post_struct.any()):
+            struct_hit_idx = end_bone_idx + 1 + int(np.argmax(post_struct))
+            struct_contact_t = float(ts[struct_hit_idx])
+        else:
+            # Cho phép mask bề mặt đáy xoang mỏng 1 voxel gắn nhãn lớp vỏ thoát xương
+            # CHỈ KHI lớp cấu trúc nằm hẳn ở nửa thoát xương (đỉnh struct_tri ở nửa thoát,
+            # mặt vào xương hoàn toàn không chạm struct_tri > 0 đã kiểm ở trên, chạm in_struct
+            # trong vòng <= 1 voxel trước end_bone_idx, và struct_tri[end_bone_idx] > 0).
+            exit_hits = np.flatnonzero(in_struct[start_idx + 1 : end_bone_idx + 1])
+            seg_tri = struct_tri[start_idx : end_bone_idx + 1]
+            peak_idx = start_idx + int(np.argmax(seg_tri))
+            t_mid = 0.5 * (t_crest + t_bone_exit)
+            if (
+                exit_hits.size > 0
+                and float(struct_tri[end_bone_idx]) > 0.0
+                and float(ts[peak_idx]) >= t_mid - 1e-9
+                and (
+                    float(ts[end_bone_idx]) - float(ts[start_idx + 1 + int(exit_hits[-1])])
+                    <= float(max(vol.spacing))
+                )
+            ):
+                struct_contact_t = float(ts[start_idx + 1 + int(exit_hits[-1])])
+            else:
+                raise GeometryError(
+                    f"Tia rời khỏi mask xương mà không gặp '{struct_name}' dọc hướng trục"
+                )
+
+        t_struct_hit = struct_contact_t
+        t_end = t_bone_exit
+
+    height_mm = float(t_end - t_crest)
+    if not math.isfinite(height_mm) or height_mm <= 0.0:
+        raise GeometryError(
+            f"Chiều cao xương tới '{struct_name}' không dương ({height_mm}) — fail closed"
+        )
+
+    crest_pt = origin + t_crest * axis
+    end_pt = origin + t_end * axis
+    discretization_mm = float(0.5 * max(vol.spacing))
+    height_after_budget_mm = float(height_mm - budget)
+
+    return _AxialBoneTraceResult(
+        height_mm=height_mm,
+        height_after_budget_mm=height_after_budget_mm,
+        error_budget_mm=budget,
+        discretization_mm=discretization_mm,
+        crest_point_lps=(
+            float(crest_pt[0]) + 0.0,
+            float(crest_pt[1]) + 0.0,
+            float(crest_pt[2]) + 0.0,
+        ),
+        end_point_lps=(
+            float(end_pt[0]) + 0.0,
+            float(end_pt[1]) + 0.0,
+            float(end_pt[2]) + 0.0,
+        ),
+        t_crest_mm=t_crest,
+        t_end_mm=t_end,
+        t_bone_exit_mm=t_bone_exit,
+        t_struct_hit_mm=t_struct_hit,
+        struct_contact_t_mm=struct_contact_t,
+    )
+
+
+def axial_height_to_structure(
+    bone: LabelMap,
+    structure: LabelMap,
+    vol: Volume,
+    imp: Implant,
+    *,
+    error_budget_mm: float,
+    structure_name: str,
+    step_mm: float = 0.05,
+) -> dict:
+    """Chiều cao xương khả dụng dọc theo ``imp.axis`` từ ``imp.entry_lps`` tới ranh giới cấu trúc.
+
+    Ủy quyền cho lõi bắn tia dùng chung :func:`_trace_axial_bone_height` với
+    ``walk_back_to_crest=False`` và ``stop_at_struct_entry=True`` (lấy mẫu ``O(N)``,
+    0 cấp phát mảng 3D toàn volume, độc lập với ``imp.length_mm``).
+
+    Quy ước đo (cách đọc lâm sàng & khác biệt có chủ đích với ``ivn.sinus.residual_bone_height``):
+    - **Điểm bắt đầu (``crest_point_lps``):**
+      - Nếu ``imp.entry_lps`` nằm **bên trong** ``bone`` (vd. đặt platform dưới mào xương),
+        đo chiều cao xương khả dụng tính **từ đúng ``imp.entry_lps`` tiến về chóp** (``t_crest = 0``),
+        KHÔNG đi lùi về mào xương.
+      - Nếu ``imp.entry_lps`` nằm phía thân răng/ngang mào (ngoài ``bone``), đo từ điểm vào
+        mào xương đầu tiên gặp trên tia ``+imp.axis``.
+    - **Điểm dừng (``structure_hit_lps``):** dừng tại ``min(t_bone_exit, t_struct_hit)`` —
+      ranh giới nào gặp trước giữa mặt thoát đoạn xương liên tục và mặt đẳng trị ``0.5`` khi
+      đi vào ``structure``. Nhờ đó:
+      - Với cấu trúc nằm gọn trong khối xương đặc (vd. ống thần kinh hàm dưới trong ``bone_solid``
+        ở ca R46), phép đo dừng đúng tại thành trên ống thần kinh.
+      - Với xoang hàm trên có niêm mạc dày ở ca R16 (``structure`` là mask khí xoang rời ``bone``),
+        phép đo dừng đúng tại mặt thoát vỏ xương đáy xoang (``t_bone_exit``), KHÔNG đo xuyên qua
+        niêm mạc tới lòng khí.
+    - **Vì sao số đo có thể khác ``ivn.sinus.residual_bone_height`` trên cùng một tia:**
+      Trên tia xuất phát phía mào/ngoài xương với mask xương và mask xoang/khí rời nhau, hai hàm
+      trả kết quả trùng khớp tới sai số số thực (``<= 1e-12 mm``). Hai hàm khác nhau có chủ đích
+      trong hai tình huống:
+      1. *Đặt platform dưới mào (trong xương):* ``residual_bone_height`` đi lùi về mào xương để
+         báo toàn bộ chiều cao xương giải phẫu RBH (mào → đáy xoang), còn
+         ``axial_height_to_structure`` chỉ báo phần xương còn lại phía chóp kể từ platform.
+      2. *Mask bề mặt đáy xoang mỏng 1 voxel chồng lên vỏ xương thoát (``floor_bone_side``):*
+         ``axial_height_to_structure`` dừng khi vừa chạm mặt vào của lớp mask 1 voxel đó
+         (ngắn hơn tối đa 1 voxel), còn ``residual_bone_height`` đo trọn bề dày xương tới mặt
+         ngoài vỏ đáy xoang ``t_bone_exit``.
+
+    Chính sách làm tròn (R1): trả ``float`` KHÔNG làm tròn cho ``height_mm``,
+    ``height_after_budget_mm``, ``discretization_mm`` và tọa độ LPS; việc làm tròn chỉ thực
+    hiện ở tầng hiển thị UI/PDF. Fail closed bằng ``GeometryError`` khi đầu vào không hợp lệ,
+    lệch affine/shape, mask rỗng, tia xuất phát trong cấu trúc, gặp đoạn xương thứ hai trước
+    cấu trúc hoặc ra khỏi FOV mà không gặp cấu trúc.
+    """
+    if not isinstance(vol, Volume):
+        raise GeometryError(f"vol: cần Volume, nhận {type(vol).__name__}")
+    if not isinstance(structure_name, str) or not structure_name.strip():
+        raise GeometryError("structure_name: phải là chuỗi không rỗng")
+    struct_name = structure_name.strip()
+
+    bone_mask = _unpack_mask(bone, vol, "bone", require_bool=True)
+    struct_mask = _unpack_mask(structure, vol, struct_name, require_bool=True)
+    entry, _apex, axis, _length, _diameter = _validate_implant(imp)
+
+    trace = _trace_axial_bone_height(
+        bone_mask,
+        struct_mask,
+        vol,
+        entry,
+        axis,
+        error_budget_mm=error_budget_mm,
+        structure_name=struct_name,
+        step_mm=step_mm,
+        walk_back_to_crest=False,
+        stop_at_struct_entry=True,
+    )
 
     return {
         "type": f"axial_height_{struct_name}",
@@ -1357,12 +1620,20 @@ def axial_height_to_structure(
             "to first bone exit or critical structure boundary (CBCT_LPS mm)"
         ),
         "structure_name": struct_name,
-        "height_mm": height_rounded,
-        "error_budget_mm": budget,
-        "height_after_budget_mm": round(height_rounded - budget, 3) + 0.0,
-        "discretization_mm": round(half_voxel, 3),
-        "crest_point_lps": [round(float(v), 3) + 0.0 for v in crest_pt],
-        "structure_hit_lps": [round(float(v), 3) + 0.0 for v in hit_pt],
+        "height_mm": trace.height_mm,
+        "error_budget_mm": trace.error_budget_mm,
+        "height_after_budget_mm": trace.height_after_budget_mm,
+        "discretization_mm": trace.discretization_mm,
+        "crest_point_lps": [
+            trace.crest_point_lps[0],
+            trace.crest_point_lps[1],
+            trace.crest_point_lps[2],
+        ],
+        "structure_hit_lps": [
+            trace.end_point_lps[0],
+            trace.end_point_lps[1],
+            trace.end_point_lps[2],
+        ],
     }
 
 

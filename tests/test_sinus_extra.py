@@ -27,6 +27,7 @@ from ivn.sinus import (
     ResidualBoneHeightResult,
     SinusError,
     SinusSegmentationResult,
+    implant_sinus_protrusion_mm,
     residual_bone_height,
     segment_sinus_roi,
 )
@@ -533,3 +534,250 @@ def test_low_memory_roi_crop_and_ray_sampling():
     assert peak_rbh < 2 * 1024 * 1024
     # 16 voxels * 0.4 mm = 6.4 mm exact thickness
     assert res.rbh_mm == pytest.approx(6.4, abs=0.05)
+
+
+# --- WP A2-04c: implant_sinus_protrusion_mm analytic & fail-closed tests ----
+
+
+def test_implant_sinus_protrusion_mm_analytic_crestal_subcrestal_oblique_and_short(phantoms):
+    """Analytic verification of implant_sinus_protrusion_mm (crestal, subcrestal 1mm, 15 deg, short, None)."""
+    import ivn.sinus as sinus_mod
+
+    assert "implant_sinus_protrusion_mm" in sinus_mod.__all__
+
+    # 1. Exact closed-form synthetic ResidualBoneHeightResult (vertical axis, RBH = 5.0 mm).
+    crest = (0.0, 0.0, 5.0)
+    floor = (0.0, 0.0, 10.0)
+    axis_z = (0.0, 0.0, 1.0)
+    rbh_exact = ResidualBoneHeightResult(
+        rbh_mm=5.0,
+        rbh_after_budget_mm=4.5,
+        error_budget_mm=0.5,
+        discretization_mm=0.2,
+        crest_point_lps=crest,
+        sinus_floor_point_lps=floor,
+        site_lps=crest,
+        axis_lps=axis_z,
+    )
+
+    # Platform at crest: t_floor == rbh_mm == 5.0 -> protrusion == 10.0 - 5.0 == 5.0.
+    p_crest = implant_sinus_protrusion_mm(rbh_exact, crest, axis_z, 10.0)
+    assert p_crest == pytest.approx(5.0, abs=1e-12)
+
+    # Platform 1.0 mm subcrestal: t_floor == rbh_mm - 1.0 == 4.0 -> protrusion increases by +1.0 mm (6.0 vs 5.0).
+    platform_sub1 = (0.0, 0.0, 6.0)
+    p_sub1 = implant_sinus_protrusion_mm(rbh_exact, platform_sub1, axis_z, 10.0)
+    assert p_sub1 == pytest.approx(6.0, abs=1e-12)
+    assert p_sub1 - (10.0 - rbh_exact.rbh_mm) == pytest.approx(1.0, abs=1e-12)
+
+    # Platform 1.0 mm supracrestal: t_floor == rbh_mm + 1.0 == 6.0 -> protrusion == 4.0.
+    platform_supra1 = (0.0, 0.0, 4.0)
+    p_supra1 = implant_sinus_protrusion_mm(rbh_exact, platform_supra1, axis_z, 10.0)
+    assert p_supra1 == pytest.approx(4.0, abs=1e-12)
+
+    # Short implants (length_mm < t_floor and length_mm == t_floor) -> exactly 0.0.
+    assert implant_sinus_protrusion_mm(rbh_exact, crest, axis_z, 4.0) == 0.0
+    assert implant_sinus_protrusion_mm(rbh_exact, crest, axis_z, 5.0) == 0.0
+    # Same 4.5 mm implant is non-protruding at crest (t_floor=5.0) but protrudes 0.5 mm when 1 mm subcrestal (t_floor=4.0)!
+    assert implant_sinus_protrusion_mm(rbh_exact, crest, axis_z, 4.5) == 0.0
+    assert implant_sinus_protrusion_mm(rbh_exact, platform_sub1, axis_z, 4.5) == pytest.approx(0.5, abs=1e-12)
+
+    # 2. Exact oblique 15-deg axis (crestal & 1.0 mm subcrestal along oblique axis).
+    th15 = math.radians(15.0)
+    axis_15 = (math.sin(th15), 0.0, math.cos(th15))
+    t_gt_15, floor_gt_15 = _analytic_oblique_rbh((0.0, 0.0), axis_15)
+    rbh_15_exact = ResidualBoneHeightResult(
+        rbh_mm=t_gt_15,
+        rbh_after_budget_mm=t_gt_15 - 0.5,
+        error_budget_mm=0.5,
+        discretization_mm=0.2,
+        crest_point_lps=(0.0, 0.0, PS.CREST_Z),
+        sinus_floor_point_lps=floor_gt_15,
+        site_lps=(0.0, 0.0, PS.CREST_Z),
+        axis_lps=axis_15,
+    )
+    p15_crest = implant_sinus_protrusion_mm(rbh_15_exact, (0.0, 0.0, PS.CREST_Z), axis_15, 10.0)
+    assert p15_crest == pytest.approx(10.0 - t_gt_15, abs=1e-12)
+    # Unrounded float (R1): t_gt_15 is irrational -> protrusion does not snap to 3 decimals.
+    assert abs(p15_crest - round(p15_crest, 3)) > 1e-6
+
+    sub1_15 = (
+        1.0 * axis_15[0],
+        1.0 * axis_15[1],
+        PS.CREST_Z + 1.0 * axis_15[2],
+    )
+    p15_sub1 = implant_sinus_protrusion_mm(rbh_15_exact, sub1_15, axis_15, 10.0)
+    assert p15_sub1 == pytest.approx(10.0 - (t_gt_15 - 1.0), abs=1e-12)
+    assert (p15_sub1 - p15_crest) == pytest.approx(1.0, abs=1e-12)
+
+    # 3. End-to-end with residual_bone_height on phantom_sinus (4.0 mm mucosa, vertical & 15 deg).
+    gt, vol = phantoms["muc4"]
+    bone_lm = LabelMap.from_volume(gt["bone_mask"], vol)
+    air_lm = LabelMap.from_volume(gt["air_mask"], vol)
+    rbh_ph_sub = residual_bone_height(
+        bone_lm,
+        air_lm,
+        vol,
+        site_lps=(0.0, 0.0, PS.CREST_Z + 1.0),
+        axis_lps=axis_z,
+        error_budget_mm=SYNTH_BUDGET_MM,
+    )
+    # Platform right at measured crest_point_lps -> protrusion == length - rbh_mm.
+    p_ph_crest = implant_sinus_protrusion_mm(rbh_ph_sub, rbh_ph_sub.crest_point_lps, axis_z, 10.0)
+    assert p_ph_crest == pytest.approx(10.0 - rbh_ph_sub.rbh_mm, abs=1e-12)
+    # Platform 1.0 mm subcrestal from crest_point_lps -> protrusion increases by +1.0 mm.
+    ph_sub1 = (
+        rbh_ph_sub.crest_point_lps[0],
+        rbh_ph_sub.crest_point_lps[1],
+        rbh_ph_sub.crest_point_lps[2] + 1.0,
+    )
+    p_ph_sub1 = implant_sinus_protrusion_mm(rbh_ph_sub, ph_sub1, axis_z, 10.0)
+    assert (p_ph_sub1 - p_ph_crest) == pytest.approx(1.0, abs=1e-12)
+    assert p_ph_sub1 == pytest.approx(10.0 - (PS.analytic_rbh_mm(0.0, 0.0) - 1.0), abs=SYNTH_TOL_MM)
+
+    rbh_ph_15 = residual_bone_height(
+        bone_lm,
+        air_lm,
+        vol,
+        site_lps=(0.0, 0.0, PS.CREST_Z),
+        axis_lps=axis_15,
+        error_budget_mm=SYNTH_BUDGET_MM,
+    )
+    ph15_sub1 = tuple(c + 1.0 * a for c, a in zip(rbh_ph_15.crest_point_lps, axis_15))
+    p_ph15_crest = implant_sinus_protrusion_mm(rbh_ph_15, rbh_ph_15.crest_point_lps, axis_15, 10.0)
+    p_ph15_sub1 = implant_sinus_protrusion_mm(rbh_ph_15, ph15_sub1, axis_15, 10.0)
+    assert p_ph15_crest == pytest.approx(10.0 - t_gt_15, abs=SYNTH_TOL_MM)
+    assert (p_ph15_sub1 - p_ph15_crest) == pytest.approx(1.0, abs=1e-12)
+
+    # 4. rbh_result=None with valid geometry inputs -> fail-closed None.
+    assert implant_sinus_protrusion_mm(None, crest, axis_z, 10.0) is None
+    assert implant_sinus_protrusion_mm(None, np.array(crest), np.array(axis_15), 8.5) is None
+
+
+def test_implant_sinus_protrusion_mm_fail_closed_validation():
+    """Invalid length, axis, platform, or rbh_result raise SinusError (never return 0.0)."""
+    crest = (0.0, 0.0, 5.0)
+    axis_z = (0.0, 0.0, 1.0)
+    rbh = ResidualBoneHeightResult(
+        rbh_mm=5.0,
+        rbh_after_budget_mm=4.5,
+        error_budget_mm=0.5,
+        discretization_mm=0.2,
+        crest_point_lps=crest,
+        sinus_floor_point_lps=(0.0, 0.0, 10.0),
+        site_lps=crest,
+        axis_lps=axis_z,
+    )
+
+    # Invalid length_mm (zero, negative, bool, NaN, Inf, None, str) — fails even when rbh_result is None.
+    for bad_len in (0.0, -0.01, -10.0, True, False, float("nan"), float("inf"), float("-inf"), None, "10"):
+        for r_arg in (rbh, None):
+            with pytest.raises(SinusError):
+                implant_sinus_protrusion_mm(r_arg, crest, axis_z, bad_len)  # type: ignore[arg-type]
+
+    # Invalid / non-unit / zero / bool axis_lps.
+    for bad_axis in (
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 2.0),
+        (0.0, 0.0, 0.99),
+        (float("nan"), 0.0, 1.0),
+        (float("inf"), 0.0, 0.0),
+        (False, False, True),
+        (0.0, 1.0),
+        None,
+    ):
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(rbh, crest, bad_axis, 10.0)  # type: ignore[arg-type]
+
+    # Misaligned / reversed axis_lps relative to rbh_result.axis_lps -> SinusError fail closed.
+    th15 = math.radians(15.0)
+    for misaligned_axis in (
+        (0.0, 0.0, -1.0),                      # reversed (dot = -1.0)
+        (1.0, 0.0, 0.0),                       # perpendicular (dot = 0.0)
+        (math.sin(th15), 0.0, math.cos(th15)), # 15 deg off (dot = 0.966 < 0.999)
+    ):
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(rbh, crest, misaligned_axis, 10.0)
+
+    # Invalid platform_lps.
+    for bad_plat in (
+        (float("nan"), 0.0, 5.0),
+        (0.0, float("inf"), 5.0),
+        (False, 0.0, 5.0),
+        (0.0, 5.0),
+        None,
+        "0,0,5",
+    ):
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(rbh, bad_plat, axis_z, 10.0)  # type: ignore[arg-type]
+
+    # Invalid rbh_result type or corrupted rbh_result fields.
+    for bad_rbh in ({}, "rbh", 5.0, [5.0]):
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(bad_rbh, crest, axis_z, 10.0)  # type: ignore[arg-type]
+
+    bad_floor_rbh = ResidualBoneHeightResult(
+        rbh_mm=5.0,
+        rbh_after_budget_mm=4.5,
+        error_budget_mm=0.5,
+        discretization_mm=0.2,
+        crest_point_lps=crest,
+        sinus_floor_point_lps=(0.0, 0.0, float("nan")),
+        site_lps=crest,
+        axis_lps=axis_z,
+    )
+    with pytest.raises(SinusError):
+        implant_sinus_protrusion_mm(bad_floor_rbh, crest, axis_z, 10.0)
+
+    bad_axis_rbh = ResidualBoneHeightResult(
+        rbh_mm=5.0,
+        rbh_after_budget_mm=4.5,
+        error_budget_mm=0.5,
+        discretization_mm=0.2,
+        crest_point_lps=crest,
+        sinus_floor_point_lps=(0.0, 0.0, 10.0),
+        site_lps=crest,
+        axis_lps=(0.0, 0.0, 2.0),
+    )
+    with pytest.raises(SinusError):
+        implant_sinus_protrusion_mm(bad_axis_rbh, crest, axis_z, 10.0)
+
+    # SHOULD-FIX-2: corrupted rbh_result.rbh_mm (<=0, NaN, Inf, bool) or crest_point_lps fails closed.
+    for bad_rbh_mm in (0.0, -1.0, float("nan"), float("inf"), True, False):
+        corrupt_rbh = ResidualBoneHeightResult(
+            rbh_mm=bad_rbh_mm,  # type: ignore[arg-type]
+            rbh_after_budget_mm=4.5,
+            error_budget_mm=0.5,
+            discretization_mm=0.2,
+            crest_point_lps=crest,
+            sinus_floor_point_lps=(0.0, 0.0, 10.0),
+            site_lps=crest,
+            axis_lps=axis_z,
+        )
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(corrupt_rbh, crest, axis_z, 10.0)
+
+    for bad_crest in ((float("nan"), 0.0, 5.0), (0.0, float("inf"), 5.0), (False, 0.0, 5.0), (0.0, 5.0)):
+        corrupt_crest_rbh = ResidualBoneHeightResult(
+            rbh_mm=5.0,
+            rbh_after_budget_mm=4.5,
+            error_budget_mm=0.5,
+            discretization_mm=0.2,
+            crest_point_lps=bad_crest,  # type: ignore[arg-type]
+            sinus_floor_point_lps=(0.0, 0.0, 10.0),
+            site_lps=crest,
+            axis_lps=axis_z,
+        )
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(corrupt_crest_rbh, crest, axis_z, 10.0)
+
+    # SHOULD-FIX-1: object-dtype numpy arrays in implant_sinus_protrusion_mm raise SinusError (never AttributeError).
+    for bad_obj in (
+        np.array([None, 0.0, 5.0], dtype=object),
+        np.array(["0", "0", "1"], dtype=object),
+        np.array([True, 0.0, 1.0], dtype=object),
+    ):
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(rbh, bad_obj, axis_z, 10.0)
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_mm(rbh, crest, bad_obj, 10.0)
