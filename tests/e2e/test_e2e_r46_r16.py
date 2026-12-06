@@ -35,12 +35,17 @@ import subprocess
 import sys
 import time
 import warnings
-import zlib
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.test_report_pdf import extract_pdf_stream, parse_pdf_objects
 
 from ivn.bone_quality import FIXED_INDICATORS
 from ivn.case_store import (
@@ -110,7 +115,6 @@ from ivn.report_pdf import (
 from ivn.review import Artifact, ReviewError, ReviewGraph
 from ivn.schema_validate import validate_case_file
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 REVIEWERS_JSON_PATH = REPO_ROOT / "config" / "reviewers.json"
 SYNTHETIC_CATALOG_PATH = REPO_ROOT / "config" / "catalogs" / "SYNTHETIC.json"
 EKB_REPORT_SCRIPT = REPO_ROOT / "scripts" / "ekb_report.py"
@@ -615,18 +619,7 @@ def _read_pdf_literal_string(stream_bytes: bytes, start_idx: int) -> tuple[bytes
 
 def _extract_pdf_text_lines_from_bytes(pdf_bytes: bytes) -> tuple[list[str], int]:
     """Decode every BT..ET text run directly from matplotlib Type 42 PDF streams."""
-    objs: dict[int, bytes] = {
-        int(m.group(1)): m.group(2)
-        for m in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)\bendobj\b", pdf_bytes, re.S)
-    }
-
-    def get_stream(oid: int) -> bytes:
-        body = objs[oid]
-        sm = re.search(rb"stream\r?\n(.*?)\r?\nendstream", body, re.S)
-        if not sm:
-            return b""
-        data = sm.group(1)
-        return zlib.decompress(data) if b"/FlateDecode" in body else data
+    objs = parse_pdf_objects(pdf_bytes)
 
     pages = sorted(
         (oid, body)
@@ -646,11 +639,11 @@ def _extract_pdf_text_lines_from_bytes(pdf_bytes: bytes) -> tuple[list[str], int
             tu_m = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", objs[int(fm_m.group(2))])
             if tu_m:
                 font_cmaps[fm_m.group(1).decode("ascii")] = _parse_tounicode_cmap(
-                    get_stream(int(tu_m.group(1)))
+                    extract_pdf_stream(objs, int(tu_m.group(1)))
                 )
 
         cont_m = re.search(rb"/Contents\s+(\d+)\s+0\s+R", body)
-        stream_bytes = get_stream(int(cont_m.group(1)))
+        stream_bytes = extract_pdf_stream(objs, int(cont_m.group(1)))
 
         for bt in re.finditer(rb"\bBT\b(.*?)\bET\b", stream_bytes, re.S):
             block = bt.group(1)
