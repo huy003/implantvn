@@ -14,15 +14,13 @@ and ``ivn.review``.
 """
 from __future__ import annotations
 
-import contextlib
 import math
 import re
-import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import ivn.decision.model as _decision_model
 from ivn.cost import CostError, load_price_catalog
@@ -253,40 +251,18 @@ def format_cell_value(
     return f"{num_str} {unit}"
 
 
-_REVIEWERS_PATH_LOCK = threading.Lock()
-
-
-@contextlib.contextmanager
-def _use_reviewers_path(reviewers_config_path: Optional[Path]) -> Iterator[None]:
-    if reviewers_config_path is None:
-        yield
-        return
-    if not isinstance(reviewers_config_path, (str, Path)):
-        raise DecisionPanelError(
-            f"Đường dẫn danh sách người duyệt không hợp lệ: {reviewers_config_path!r}"
-        )
-    target = Path(reviewers_config_path)
-    with _REVIEWERS_PATH_LOCK:
-        prev_path = _decision_model._REVIEWERS_PATH
-        _decision_model._REVIEWERS_PATH = target
-        try:
-            yield
-        finally:
-            _decision_model._REVIEWERS_PATH = prev_path
-
-
 def verify_clinician_identity(
     clinician_id: Any,
-    reviewers_config_path: Optional[Path] = None,
+    reviewers_config_path: Optional[Union[Path, str]] = None,
 ) -> Tuple[bool, str]:
     """Validate clinician identity strictly via ``ivn.decision.model._validate_reviewer``."""
     try:
-        with _use_reviewers_path(reviewers_config_path):
-            _decision_model._validate_reviewer(
-                clinician_id,
-                err_cls=DecisionPanelError,
-                context="clinician_id",
-            )
+        _decision_model._validate_reviewer(
+            clinician_id,
+            err_cls=DecisionPanelError,
+            context="clinician_id",
+            reviewers_path=reviewers_config_path,
+        )
     except DecisionPanelError as exc:
         return False, str(exc)
     return True, ""
@@ -1412,12 +1388,12 @@ class DecisionPanelPresenter:
 
     def _validate_reviewer_for_commit(self, reviewer: Optional[str]) -> str:
         actor = self.context.clinician_id if reviewer is None else reviewer
-        with _use_reviewers_path(self.context.reviewers_config_path):
-            actor = _decision_model._validate_reviewer(
-                actor,
-                err_cls=DecisionPanelError,
-                context="reviewer",
-            )
+        actor = _decision_model._validate_reviewer(
+            actor,
+            err_cls=DecisionPanelError,
+            context="reviewer",
+            reviewers_path=self.context.reviewers_config_path,
+        )
         if self.review_graph is not None:
             if "approved_plan" not in self.review_graph.a:
                 raise DecisionPanelError("ReviewGraph thiếu artifact 'approved_plan'.")
@@ -1494,18 +1470,18 @@ class DecisionPanelPresenter:
         payload_reasons = {k: dict(self.reasons[k]) for k in req_keys}
 
         try:
-            with _use_reviewers_path(self.context.reviewers_config_path):
-                kb_out = self.context.knowledge_base.record_review(
-                    self.context.proposal_record_id,
-                    reviewer=actor,
-                    verdict=verdict,
-                    base_candidate_id=self.base_candidate_id,
-                    approved_plan=self.edited_plan,
-                    reasons=payload_reasons,
-                    flagged_violation_ids=list(self._flagged_ids),
-                    planning_minutes=planning_minutes,
-                    baseline_minutes=eff_baseline,
-                )
+            kb_out = self.context.knowledge_base.record_review(
+                self.context.proposal_record_id,
+                reviewer=actor,
+                verdict=verdict,
+                base_candidate_id=self.base_candidate_id,
+                approved_plan=self.edited_plan,
+                reasons=payload_reasons,
+                flagged_violation_ids=list(self._flagged_ids),
+                planning_minutes=planning_minutes,
+                baseline_minutes=eff_baseline,
+                reviewers_path=self.context.reviewers_config_path,
+            )
         except KnowledgeError as exc:
             self._add_banner("error", "E3", f"Ghi kho tri thức thất bại (fail-closed): {exc}")
             raise
@@ -1570,18 +1546,18 @@ class DecisionPanelPresenter:
         self.reasons["_overall"] = overall_reason
 
         try:
-            with _use_reviewers_path(self.context.reviewers_config_path):
-                self.context.knowledge_base.record_review(
-                    self.context.proposal_record_id,
-                    reviewer=actor,
-                    verdict="rejected_all",
-                    base_candidate_id=None,
-                    approved_plan=custom_plan,
-                    reasons={"_overall": overall_reason},
-                    flagged_violation_ids=list(self._flagged_ids),
-                    planning_minutes=planning_minutes,
-                    baseline_minutes=eff_baseline,
-                )
+            self.context.knowledge_base.record_review(
+                self.context.proposal_record_id,
+                reviewer=actor,
+                verdict="rejected_all",
+                base_candidate_id=None,
+                approved_plan=custom_plan,
+                reasons={"_overall": overall_reason},
+                flagged_violation_ids=list(self._flagged_ids),
+                planning_minutes=planning_minutes,
+                baseline_minutes=eff_baseline,
+                reviewers_path=self.context.reviewers_config_path,
+            )
         except KnowledgeError as exc:
             self._add_banner("error", "E3", f"Ghi kho tri thức thất bại (fail-closed): {exc}")
             raise
