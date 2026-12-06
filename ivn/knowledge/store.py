@@ -199,6 +199,41 @@ def _hash(ev: dict) -> str:
     return hashlib.sha256(_canonical_json(body).encode("utf-8")).hexdigest()
 
 
+def _allowlist_audit_metadata(reviewers_path: Path | str, kb_path: Path) -> tuple[str, str]:
+    """Chuẩn hóa đường dẫn allowlist (POSIX, tương đối nếu được) và tính SHA-256 nội dung."""
+    p = Path(reviewers_path)
+    try:
+        sha256 = hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise KnowledgeError(f"không đọc được danh sách người duyệt {p.name}: {exc}") from exc
+
+    if not p.is_absolute():
+        return Path(os.path.normpath(p)).as_posix(), sha256
+
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = p
+
+    bases: list[Path] = []
+    try:
+        bases.append(Path.cwd().resolve())
+    except OSError:
+        pass
+    try:
+        bases.append(kb_path.parent.resolve())
+    except OSError:
+        pass
+
+    for base in bases:
+        try:
+            return resolved.relative_to(base).as_posix(), sha256
+        except ValueError:
+            continue
+
+    return resolved.as_posix(), sha256
+
+
 class KnowledgeBase:
     def __init__(self, path) -> None:
         self.path = Path(path)
@@ -293,6 +328,11 @@ class KnowledgeBase:
         "_overall" (bắt buộc khi rejected_all), "_override" (khi chọn phương án engine đã loại).
         """
         _validate_reviewer(reviewer, err_cls=KnowledgeError, context="reviewer", reviewers_path=reviewers_path)
+        allowlist_audit: tuple[str, str] | None = (
+            _allowlist_audit_metadata(reviewers_path, self.path)
+            if reviewers_path is not None
+            else None
+        )
         if verdict not in VERDICTS:
             raise KnowledgeError(f"verdict phải thuộc {VERDICTS}")
         if not isinstance(reasons, dict):
@@ -367,12 +407,16 @@ class KnowledgeBase:
                     raise KnowledgeError("thời gian lập kế hoạch phải > 0 hoặc None")
                 validated_minutes.append(val)
 
-        self._append("review", record_id, {
+        review_data = {
             "reviewer": reviewer, "verdict": verdict, "base_candidate_id": base_candidate_id,
             "approved_plan": approved_plan.to_dict() if approved_plan else None,
             "deltas": deltas, "changed": changed, "override_of_rejected": override,
             "reasons": reasons, "flagged_violation_ids": flagged_list,
-            "planning_minutes": validated_minutes[0], "baseline_minutes": validated_minutes[1]})
+            "planning_minutes": validated_minutes[0], "baseline_minutes": validated_minutes[1]}
+        if allowlist_audit is not None:
+            review_data["reviewers_allowlist_path"] = allowlist_audit[0]
+            review_data["reviewers_allowlist_sha256"] = allowlist_audit[1]
+        self._append("review", record_id, review_data)
         return {"deltas": deltas, "changed": changed, "override_of_rejected": override}
 
     def record_followup(self, record_id: str, *, by: str, date: str, outcome: dict) -> None:

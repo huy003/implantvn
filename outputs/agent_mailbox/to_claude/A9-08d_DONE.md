@@ -1,0 +1,11 @@
+# A9-08d DONE — Ghi allowlist path + SHA-256 trong KnowledgeBase.record_review
+- Nhánh / worktree: `wp/A9-08d` (`../implantvn-wt/A9-08d`)
+- File đã sửa: `ivn/knowledge/store.py` (`_allowlist_audit_metadata`, `KnowledgeBase.record_review`), `tests/test_decision_hardening.py`
+- Trường mới khi `reviewers_path != None`: `reviewers_allowlist_path` (POSIX, tương đối theo `cwd`/KB parent nếu được), `reviewers_allowlist_sha256` (SHA-256 hex nội dung file); `reviewers_path=None` giữ nguyên schema cũ, bản ghi cũ đọc & `verify()` bình thường.
+- Lệnh kiểm 1: `PYTHONPATH=. .../python -m pytest -q tests/test_decision_hardening.py tests/contracts/test_de02_knowledge_base.py tests/contracts/test_de02b_hardening.py tests/test_ekb_report.py slicer/ImplantVN/tests` -> `165 passed in 14.26s`
+- Lệnh kiểm 2: `PYTHONPATH=. .../python -m pytest -q` -> `1238 passed, 58 xfailed in 345.31s (0:05:45)`
+- Lệnh kiểm 3: `PYTHONPATH=. .../python scripts/test_py39.py` (Python 3.9.6 + numpy 1.26.4 + pydicom 2.4.4) -> `1303 passed, 58 xfailed, 14 warnings in 849.54s (0:14:09)`
+- Lệnh kiểm 4: `scripts/check_portability.py ivn/knowledge/store.py` -> `OK: 0 portability violations found.`; Py3.9 AST -> `PY39_AST_OK`
+- Mức kiểm chứng: `synthetic/unit + real Py3.9 on Mac`
+- Model tier: `Hydrogen / flash`
+- TIẾP: Claude review & merge wp/A9-08d.
