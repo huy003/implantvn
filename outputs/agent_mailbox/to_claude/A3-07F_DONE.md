@@ -1,0 +1,13 @@
+# A3-07F DONE — Fix Bite Pose Ambiguity & 3-Axis Anisotropic Scale False Passes
+- Branch: `wp/A3-07F` | Verification: `synthetic/unit + real Py3.9 on Mac` | Model/Tier: `Neon / inherit`
+- Files changed: `ivn/bite.py`, `tests/hardening/test_reg_bite_hardening.py`, `tests/test_bite_extra.py`, `outputs/agent_mailbox/to_claude/A3-07F_DONE.md` (0 edits to `tests/contracts/`; `BiteConfig` kept at 11 fields, 0 defaults, 0 public numeric constants).
+- Fix (a) Pose ambiguity (`ambiguous_pose`): expanded competitive Stage-A/B/C PPF basins (`_refine_and_probe_batch`) and added `_has_ambiguous_competing_pose` on upper & lower arches; fails closed (`passed=False`, `"ambiguous_pose"`) whenever a geometrically distinct basin (`dc > max(4*inlier_d, 3mm)` or `dr > 20 deg`) also satisfies caller `BiteConfig` residual/p95/overlap gates.
+- Fix (b) 3-axis scale (`_estimate_affine_principal_scales`): Huber 12-DOF point-to-plane affine ICP (KD pre-check + exact point-to-triangle polish on FPS subsample) checks all 3 principal singular values & anisotropy ratio against `config.max_scale_deviation` when affine fit genuinely improves rigid RMS.
+- Analytic vs measured (clean `(1.03, 0.97, 1.0)`): `lower` worst-axis `0.970000` vs analytic `0.97` (`reasons=('estimated_scale_lower',)`); `bite` `1.030928` vs analytic `1/0.97=1.030928` (`reasons=('estimated_scale_upper','estimated_scale_lower')`); clean/noisy rigid `dev <= 0.023`, 0 false rejections.
+- Removed bite xfails: `2` `@pytest.mark.xfail` decorators (`3` parametrized test cases: 2-tooth crop + lower/bite aniso) in `tests/hardening/test_reg_bite_hardening.py`; `0` bite xfails left, `4` `ivn.reg` xfails untouched. Added `12` regression tests in `tests/test_bite_extra.py` (left/right 2-tooth crops + 3-axis aniso clean/loose/noisy/permuted).
+- Targeted pytest (`test_wp07c_bite.py` + `test_bite_extra.py` + `test_reg_bite_hardening.py`): `221 passed, 4 xfailed in 575.00s` (`46/46` contracts incl. `4/4` unilateral 5-tooth; `40/40` noisy seeds `0-39`).
+- Extended noisy bilateral sweep (`seeds 40-99`): `60/60 passed, max_lTRE=0.0798 mm` (`100/100` total across `0-99`).
+- Real Py3.9 (`scripts/test_py39.py -- -q tests/contracts/test_wp07c_bite.py tests/hardening/test_reg_bite_hardening.py`, `py=3.9.6 numpy=1.26.4 scipy=1.13.1 pydicom=2.4.4`): `175 passed, 4 xfailed in 371.82s`.
+- Portability & AST: `scripts/check_portability.py ivn/bite.py` -> `OK: 0 portability violations found.`; Py3.9 AST OK.
+- Full repo pytest (`PYTHONPATH=. ... -m pytest -q`): `1627 passed, 10 xfailed in 1172.21s (0:19:32)` (0 failed, 0 errors).
+TIẾP: Neon khác kiểm A3-07FR.
