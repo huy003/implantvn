@@ -22,11 +22,11 @@ from .dicom_io import Volume
 from .grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
 
 _EDT_INITIAL_MARGIN_MM = 6.0
-_MAX_EDT_VOXELS = 1_000_000    # ~47 MiB peak cho SciPy 3D EDT (~49 B/voxel)
-_SLAB_MAX_VOXELS = 2_000_000   # ~2 MiB bool / ~8 MiB float32 mỗi lát cắt z
+_MAX_EDT_VOXELS = 1_000_000    # ~20 MiB peak với _edt_3d_low_mem (~20 B/voxel)
+_SLAB_MAX_VOXELS = 1_000_000   # ~1 MiB bool / ~4 MiB float32 mỗi lát cắt z
 _OCC_SLAB_VOXELS = 200_000     # ~14 MiB peak float64 tạm trong rasterize_occupancy
+_SLICE_EDT_VEC_MAX_VOXELS = 200_000
 _FOV_INDEX_EPS = 1e-6
-_RAY_CHUNK_POINTS = 64
 
 
 @dataclass(frozen=True)
@@ -326,9 +326,8 @@ class CroppedOccupancy:
             self.base_mask.data, None, (0, self.full_shape[0], 0, self.full_shape[1], 0, self.full_shape[2])
         )
         base_sub = self.base_mask.data[self.bbox_slices]
-        base_in_box = int(np.count_nonzero(base_sub))
-        merged = np.maximum(base_sub.astype(np.float32), self.data)
-        acc = float(total_base - base_in_box) + float(merged.sum(dtype=np.float64))
+        extra = float(self.data[~base_sub].sum(dtype=np.float64)) if self.data.size > 0 else 0.0
+        acc = float(total_base) + extra
         target_dtype = np.dtype(np.float32 if dtype is None else dtype)
         return target_dtype.type(acc)
 
@@ -347,7 +346,7 @@ class CroppedOccupancy:
             raise GeometryError(
                 "CroppedOccupancy.union_with: không hỗ trợ ghép chồng hai base_mask khác nhau"
             )
-        merged_block = np.maximum(mask.data[self.bbox_slices].astype(np.float32), self.data)
+        merged_block = np.where(mask.data[self.bbox_slices], np.float32(1.0), self.data)
         return CroppedOccupancy(
             data=merged_block,
             offset_kji=self.offset_kji,
@@ -375,31 +374,37 @@ class CroppedOccupancy:
         return arr
 
     def __ge__(self, other):
-        if (
-            self.base_mask is None
-            and isinstance(other, (int, float, np.number))
-            and float(other) > 0.0
-        ):
-            return CroppedMask(
-                data=(self.data >= other),
-                offset_kji=self.offset_kji,
-                full_shape=self.full_shape,
-                affine=self.affine,
-            )
+        if isinstance(other, (int, float, np.number)):
+            val = float(other)
+            if self.base_mask is None and val > 0.0:
+                return CroppedMask(
+                    data=(self.data >= other),
+                    offset_kji=self.offset_kji,
+                    full_shape=self.full_shape,
+                    affine=self.affine,
+                )
+            if self.base_mask is not None and 0.0 < val <= 1.0:
+                out = self.base_mask.data.copy()
+                if self.data.size > 0:
+                    out[self.bbox_slices] |= self.data >= other
+                return out
         return self.to_dense() >= other
 
     def __gt__(self, other):
-        if (
-            self.base_mask is None
-            and isinstance(other, (int, float, np.number))
-            and float(other) >= 0.0
-        ):
-            return CroppedMask(
-                data=(self.data > other),
-                offset_kji=self.offset_kji,
-                full_shape=self.full_shape,
-                affine=self.affine,
-            )
+        if isinstance(other, (int, float, np.number)):
+            val = float(other)
+            if self.base_mask is None and val >= 0.0:
+                return CroppedMask(
+                    data=(self.data > other),
+                    offset_kji=self.offset_kji,
+                    full_shape=self.full_shape,
+                    affine=self.affine,
+                )
+            if self.base_mask is not None and 0.0 <= val < 1.0:
+                out = self.base_mask.data.copy()
+                if self.data.size > 0:
+                    out[self.bbox_slices] |= self.data > other
+                return out
         return self.to_dense() > other
 
     def __le__(self, other):
@@ -662,38 +667,68 @@ def _sample_mask_order0_cropped(
     ic: np.ndarray,
     inb: np.ndarray,
 ) -> np.ndarray:
-    """Lấy mẫu ``order=0`` theo ROI cắt (<= ~2 MiB), khớp tuyệt đối ``width_profile``."""
+    """Lấy mẫu ``order=0`` trực tiếp ``O(N)`` trên mask bool (0 cấp phát khối 3D).
+
+    Khớp tuyệt đối ``ndimage.map_coordinates(mask.astype(uint8), coords, order=0, cval=0)``
+    với mọi điểm trong ``inb`` nhờ quy tắc làm tròn nửa lên ``floor(c + 0.5)``.
+    """
     nk, nj, ni = mask.shape
     vals = np.zeros(kc.shape[0], dtype=np.uint8)
     idx_in = np.flatnonzero(inb)
     if idx_in.size == 0:
         return vals
 
-    def _eval_subset(sel: np.ndarray) -> None:
-        ks = np.clip(kc[sel], 0.0, float(nk - 1))
-        js = np.clip(jc[sel], 0.0, float(nj - 1))
-        is_ = np.clip(ic[sel], 0.0, float(ni - 1))
-        k0 = max(0, int(np.floor(float(ks.min()))))
-        k1 = min(nk, int(np.ceil(float(ks.max()))) + 1)
-        j0 = max(0, int(np.floor(float(js.min()))))
-        j1 = min(nj, int(np.ceil(float(js.max()))) + 1)
-        i0 = max(0, int(np.floor(float(is_.min()))))
-        i1 = min(ni, int(np.ceil(float(is_.max()))) + 1)
-        if (k1 - k0) * (j1 - j0) * (i1 - i0) <= _SLAB_MAX_VOXELS:
-            sub_u8 = mask[k0:k1, j0:j1, i0:i1].astype(np.uint8)
-            coords = np.vstack((ks - k0, js - j0, is_ - i0))
-            vals[sel] = ndimage.map_coordinates(sub_u8, coords, order=0, cval=0)
-        elif sel.size > _RAY_CHUNK_POINTS:
-            for start in range(0, sel.size, _RAY_CHUNK_POINTS):
-                _eval_subset(sel[start : start + _RAY_CHUNK_POINTS])
-        else:
-            kk = np.clip(np.floor(ks + 0.5).astype(np.intp), 0, nk - 1)
-            jj = np.clip(np.floor(js + 0.5).astype(np.intp), 0, nj - 1)
-            ii = np.clip(np.floor(is_ + 0.5).astype(np.intp), 0, ni - 1)
-            vals[sel] = mask[kk, jj, ii].astype(np.uint8)
-
-    _eval_subset(idx_in)
+    ks = np.clip(kc[idx_in], 0.0, float(nk - 1))
+    js = np.clip(jc[idx_in], 0.0, float(nj - 1))
+    is_ = np.clip(ic[idx_in], 0.0, float(ni - 1))
+    kk = np.clip(np.floor(ks + 0.5).astype(np.intp), 0, nk - 1)
+    jj = np.clip(np.floor(js + 0.5).astype(np.intp), 0, nj - 1)
+    ii = np.clip(np.floor(is_ + 0.5).astype(np.intp), 0, ni - 1)
+    vals[idx_in] = mask[kk, jj, ii].astype(np.uint8)
     return vals
+
+
+def _sample_mask_order0_hit(mask: np.ndarray, ijk: np.ndarray) -> bool:
+    """Kiểm tra ``map_coordinates(mask.astype(uint8), ijk[:, ::-1].T, order=0).any()`` (0 copy 3D)."""
+    nk, nj, ni = mask.shape
+    kk = np.clip(np.floor(ijk[:, 2] + 0.5).astype(np.intp), 0, nk - 1)
+    jj = np.clip(np.floor(ijk[:, 1] + 0.5).astype(np.intp), 0, nj - 1)
+    ii = np.clip(np.floor(ijk[:, 0] + 0.5).astype(np.intp), 0, ni - 1)
+    return bool(mask[kk, jj, ii].any())
+
+
+def _edt_3d_low_mem(
+    struct_sub: np.ndarray,
+    spacing: tuple[float, float, float],
+) -> np.ndarray:
+    """Tính 3D EDT ``float64`` trùng bit-for-bit với ``distance_transform_edt(~struct_sub)``.
+
+    ``scipy.ndimage.distance_transform_edt(..., return_distances=True)`` cấp phát đồng thời
+    ``ft`` (int32, 12 B/voxel), ``np.indices`` (12 B/voxel), hiệu ``int32`` (12 B/voxel) và
+    mảng bình phương ``float64`` 3 kênh (24 B/voxel) — đỉnh ~49 B/voxel.
+    Hàm này chỉ gọi ``return_distances=False, return_indices=True`` (chỉ ``ft``, 12 B/voxel)
+    rồi tính từng lát z theo đúng thứ tự cộng ``(dk^2 + dj^2) + di^2``, giảm đỉnh bộ nhớ ~2.4×
+    xuống ~20 B/voxel với kết quả trùng tuyệt đối từng bit (``max_abs_diff == 0.0``).
+    """
+    sx, sy, sz = spacing
+    ft = ndimage.distance_transform_edt(
+        ~struct_sub,
+        sampling=(sz, sy, sx),
+        return_distances=False,
+        return_indices=True,
+    )
+    dk_n, dj_n, di_n = struct_sub.shape
+    dist = np.empty((dk_n, dj_n, di_n), dtype=np.float64)
+    jj = np.arange(dj_n, dtype=np.float64)[:, None]
+    ii = np.arange(di_n, dtype=np.float64)[None, :]
+    for k in range(dk_n):
+        dk = (ft[0, k] - float(k)) * sz
+        dj = (ft[1, k] - jj) * sy
+        di = (ft[2, k] - ii) * sx
+        sq = (dk * dk + dj * dj) + di * di
+        np.sqrt(sq, out=dist[k])
+    del ft
+    return dist
 
 
 def _sample_mask_trilinear(mask: np.ndarray, ijk: np.ndarray) -> np.ndarray:
@@ -805,10 +840,18 @@ def _slice_separable_edt_on_bbox(
         )
         dj = (jj - idx2d[0, q_j0:qj_end, q_i0:qi_end]) * sy
         di = (ii - idx2d[1, q_j0:qj_end, q_i0:qi_end]) * sx
-        dk = (kk - float(k_idx)) * sz
-        # Cộng theo thứ tự (k + j) + i giống vòng lặp C của SciPy distance_transform_edt.
-        sq = (dk * dk + (dj * dj)[None, :, :]) + (di * di)[None, :, :]
-        np.minimum(min_sq, sq, out=min_sq)
+        dj2 = dj * dj
+        di2 = di * di
+        if min_sq.size <= _SLICE_EDT_VEC_MAX_VOXELS:
+            dk = (kk - float(k_idx)) * sz
+            # Cộng theo thứ tự (k + j) + i giống vòng lặp C của SciPy distance_transform_edt.
+            sq = (dk * dk + dj2[None, :, :]) + di2[None, :, :]
+            np.minimum(min_sq, sq, out=min_sq)
+        else:
+            for k_rel in range(qk_end - q_k0):
+                dk_val = (float(q_k0 + k_rel) - float(k_idx)) * sz
+                sq2d = (dk_val * dk_val + dj2) + di2
+                np.minimum(min_sq[k_rel], sq2d, out=min_sq[k_rel])
 
     np.sqrt(min_sq, out=min_sq)
     return min_sq
@@ -827,11 +870,37 @@ def _edt_distances_at_points(
 ) -> np.ndarray:
     """Tính ``map_coordinates(EDT(~struct_mask), ijk, order=1)`` chính xác không cấp phát toàn volume.
 
-    Tầng 1 (nhanh): cắt ROI quanh hộp truy vấn ``Q`` với đệm ban đầu ``_EDT_INITIAL_MARGIN_MM``,
-    kiểm chứng điều kiện tường cắt chính xác ``min_wall_gap > d.min() + cell_diag``; nếu chưa đạt
-    thì mở rộng đúng 1 lần theo bán kính chứng nhận ``R_req``.
-    Tầng 2 (cấu trúc rất xa hoặc hộp cắt vượt ``_MAX_EDT_VOXELS``): EDT tách lát 2D chính xác
-    trực tiếp trên ``Q`` (~6 MiB peak ngay cả ở 600³).
+    Chứng minh chính xác toán học cho ``min(d)`` và ``argmin(d)`` (sai số = 0, ``<= 1e-9``):
+    1. **Đẳng cự với affine xiên trực chuẩn & spacing dị hướng:** ``validate_voxel_affine`` đảm bảo
+       ``A[:3, :3] = R @ diag(sx, sy, sz)`` với ``R^T R = I`` và ``sx, sy, sz > 0``. Do ``R`` trực
+       giao, ``||A[:3, :3](u - v)||_2 = ||diag(sx, sy, sz)(u - v)||_2``, nên EDT trên lưới voxel
+       với ``sampling=(sz, sy, sx)`` bằng chính xác khoảng cách Euclid trong ``CBCT_LPS`` mm.
+    2. **Tính đơn điệu của EDT cắt:** Với hộp cắt ``C = [k0, k1) x [j0, j1) x [i0, i1)`` chứa ít
+       nhất một voxel cấu trúc (``S_C = S ∩ C != ∅``), vì ``S_C ⊆ S`` nên ``E_full(v) <= E_C(v)``
+       tại mọi ``v ∈ C``. Nội suy tam tuyến tính là tổ hợp lồi của 8 đỉnh ô đơn vị ``cell(p) ⊆ Q``,
+       suy ra ``D_full(p) <= D_C(p)`` với mọi điểm ``p`` và ``d_full_min <= d_C_min``.
+    3. **Cận dưới tường cắt (gồm cả biên FOV):** Mọi đỉnh ``v ∈ Q = [q_k0..q_k1] x [q_j0..q_j1] x
+       [q_i0..q_i1]`` cách mọi voxel ngoài hộp ``s ∈ V \\ C`` ít nhất ``g = _min_wall_gap(C)``:
+       mặt thấp ``a0 > 0`` có ``s_a <= a0 - 1`` nên ``(v_a - s_a) s_a >= (q_a0 - a0 + 1) s_a``;
+       mặt cao ``a1 < n_a`` có ``s_a >= a1`` nên ``(s_a - v_a) s_a >= (a1 - q_a1) s_a``;
+       mặt chạm biên FOV (``a0 == 0`` hoặc ``a1 == n_a``) không có voxel ngoài ``V \\ C`` nên
+       không tạo cận (tương đương ``+inf``; nếu cả 6 mặt chạm biên thì ``C = V``, ``g = +inf``).
+       Vậy mọi ``v ∈ Q`` thỏa ``E_full(v) < g`` chắc chắn có voxel gần nhất trong ``S_C``, suy ra
+       ``E_C(v) == E_full(v)`` trùng từng bit.
+    4. **Chứng nhận 1-Lipschitz theo đường chéo ô (``cell_diag``):** ``E_full`` là hàm 1-Lipschitz
+       nên mọi đỉnh ``v ∈ cell(p)`` thỏa ``E_full(v) <= D_full(p) + cell_diag`` với
+       ``cell_diag = sqrt(sx^2 + sy^2 + sz^2)``. Khi ``g > d_C_min + cell_diag + 1e-9``, mọi điểm
+       đạt cực tiểu ``p*`` của ``D_full`` thỏa ``E_full(v) <= d_full_min + cell_diag <= d_C_min +
+       cell_diag < g`` trên cả 8 đỉnh ``cell(p*)``, nên ``D_C(p*) == D_full(p*)``. Ngược lại mọi
+       điểm ``D_full(p) > d_full_min`` có ``D_C(p) >= D_full(p) > d_full_min = d_C_min``. Suy ra
+       ``min(D_C) == min(D_full)`` và tập ``argmin`` trùng khớp tuyệt đối.
+    5. **Hội tụ 1 bước & Tầng 2 tách lát chính xác:** Khi hộp ban đầu (đệm ``_EDT_INITIAL_MARGIN_MM``)
+       không đạt ``g > r_req``, ta có ``r_req >= g_1 > _EDT_INITIAL_MARGIN_MM``, nên hộp mở rộng
+       ``C_2 = _cropped_box(r_req)`` thỏa ``C_2 ⊇ C_1`` (chứa ``S_C1 != ∅``, ``d_2_min <= d_C_min``)
+       và ``g_2 >= r_req + min(sx, sy, sz) > r_req >= d_2_min + cell_diag + 1e-9`` — đảm bảo chứng
+       nhận chính xác sau đúng 1 lần mở rộng. Nếu ``C_2`` vượt ``_MAX_EDT_VOXELS`` hoặc ``S_C1 = ∅``,
+       Tầng 2 dùng đồng nhất thức tách biến chính xác ``E_full(k,j,i)^2 = min_{k'} [((k-k')sz)^2 +
+       EDT_2D(slice k')(j,i)^2]`` trực tiếp trên ``Q`` (chỉ cấp phát lát 2D, ~4–6 MiB trên 600³).
     """
     sx, sy, sz = spacing
     nk, nj, ni = struct_mask.shape
@@ -868,7 +937,7 @@ def _edt_distances_at_points(
 
     def _eval_3d_crop(k0: int, k1: int, j0: int, j1: int, i0: int, i1: int) -> np.ndarray:
         sub = struct_mask[k0:k1, j0:j1, i0:i1]
-        dist_sub = ndimage.distance_transform_edt(~sub, sampling=(sz, sy, sx))
+        dist_sub = _edt_3d_low_mem(sub, spacing)
         coords = np.vstack((ijk[:, 2] - k0, ijk[:, 1] - j0, ijk[:, 0] - i0))
         return ndimage.map_coordinates(dist_sub, coords, order=1)
 
@@ -906,14 +975,38 @@ def clearance_to_structure(
     structure_name: str,
     mask_affine: np.ndarray | None = None,
 ) -> dict:
-    """Khoảng cách nhỏ nhất từ bề mặt implant tới bề mặt cấu trúc (mm).
+    """Khoảng cách nhỏ nhất từ bề mặt implant tới bề mặt cấu trúc (mm, ``CBCT_LPS``).
 
     ``structure`` phải là ``LabelMap`` (hoặc ``ndarray`` bool kèm ``mask_affine``) trên cùng
-    lưới (shape + affine) với ``vol``. Lệch affine, thiếu affine, hoặc lệch shape sẽ raise
-    ``GeometryError``.
-    distance field = EDT (mm, theo spacing thật) tới tâm voxel thuộc cấu trúc, tính trên ROI cắt
-    với điều kiện chứng nhận tường cắt (hoặc EDT tách lát 2D cho cấu trúc xa) đảm bảo trùng khớp
-    bản toàn volume; trừ nửa voxel để xấp xỉ bề mặt mask. error_budget_mm là bắt buộc.
+    lưới (shape + affine) với ``vol``. Lệch affine, thiếu affine (``ndarray`` trần), hoặc lệch
+    shape sẽ raise ``GeometryError`` (fail closed). ``error_budget_mm`` là tham số bắt buộc.
+
+    Định nghĩa phép đo: trường khoảng cách là EDT Euclid (mm, theo spacing thật) tới tâm voxel
+    thuộc cấu trúc, trừ nửa voxel lớn nhất ``0.5 * max(spacing)`` để xấp xỉ bề mặt mask.
+
+    Chứng minh chính xác khi cắt ROI (trùng khớp bản EDT toàn volume ``<= 1e-9``, không bao giờ
+    cấp phát mảng float toàn volume):
+    - **Affine xiên & spacing dị hướng:** Vì ``vol.affine[:3, :3] = R @ diag(sx, sy, sz)`` trực
+      chuẩn thuận tay phải (``R^T R = I``), khoảng cách Euclid trong ``CBCT_LPS`` mm bằng đúng
+      khoảng cách có trọng số ``(sz, sy, sx)`` trên lưới voxel.
+    - **Chứng nhận hộp cắt + lề tường:** Gọi ``Q = [q_k0..q_k1] x [q_j0..q_j1] x [q_i0..q_i1]``
+      là hộp chỉ số nguyên bao trọn 8 đỉnh nội suy tam tuyến tính của mọi điểm bề mặt implant,
+      ``C = [k0, k1) x [j0, j1) x [i0, i1)`` là hộp cắt chứa ít nhất một voxel cấu trúc
+      (``S_C = S ∩ C != ∅``), và ``g = min_wall_gap(C)`` là khoảng cách vật lý nhỏ nhất từ ``Q``
+      tới mọi voxel ngoài ``C`` thuộc volume ``V \\ C`` (mặt chạm biên FOV ``a0 == 0`` hoặc
+      ``a1 == n_a`` không có voxel ngoài nên đóng góp ``+inf``). Vì ``S_C ⊆ S``, ta có
+      ``E_full <= E_C`` và ``D_full <= D_C`` trên ``Q``. Do ``E_full`` là 1-Lipschitz với đường
+      chéo ô ``cell_diag = sqrt(sx^2 + sy^2 + sz^2)``, mọi đỉnh ``v`` của ô chứa điểm cực tiểu
+      ``p*`` của ``D_full`` đều thỏa ``E_full(v) <= d_full_min + cell_diag <= d_C_min + cell_diag``.
+      Do đó khi ``g > d_C_min + cell_diag + 1e-9``, không có voxel nào ngoài ``C`` có thể là điểm
+      gần nhất của bất kỳ đỉnh nào quanh ``p*`` — suy ra ``E_C == E_full`` trên cả 8 đỉnh của
+      ``cell(p*)``, nên ``min(D_C) == min(D_full)`` và ``argmin(D_C) == argmin(D_full)`` tuyệt đối.
+    - **Mở rộng 1 bước & Tầng 2 tách lát:** Nếu đệm ban đầu không đạt ``g > r_req``, mở rộng một
+      lần theo ``r_req = d_C_min + cell_diag + 1e-9`` luôn cho ``C_2 ⊇ C_1`` và
+      ``g_2 >= r_req + min(sx, sy, sz) > d_2_min + cell_diag + 1e-9``. Khi hộp vượt
+      ``_MAX_EDT_VOXELS`` hoặc cấu trúc ở xa ngoài đệm ban đầu (gồm cấu trúc sát biên FOV đối
+      diện), Tầng 2 tính ``E_full(k,j,i)^2 = min_{k'} [((k-k')sz)^2 + EDT_2D(slice k')(j,i)^2]``
+      chính xác trên ``Q`` với bộ đệm chỉ 2D (~4–6 MiB ngay cả trên CBCT 600³).
     """
     struct_mask = _unpack_mask(
         structure, vol, structure_name, mask_affine=mask_affine, require_bool=True
@@ -939,9 +1032,7 @@ def clearance_to_structure(
         struct_mask, ijk, vol.spacing, q_k0, q_k1, q_j0, q_j1, q_i0, q_i1
     )
 
-    sub_q_u8 = struct_mask[q_k0 : q_k1 + 1, q_j0 : q_j1 + 1, q_i0 : q_i1 + 1].astype(np.uint8)
-    coords_q = np.vstack((ijk[:, 2] - q_k0, ijk[:, 1] - q_j0, ijk[:, 0] - q_i0))
-    surface_hit = bool(ndimage.map_coordinates(sub_q_u8, coords_q, order=0).any())
+    surface_hit = _sample_mask_order0_hit(struct_mask, ijk)
     interior_hit = _structure_inside_implant(imp, struct_mask, vol)
     collision = bool(surface_hit or interior_hit)
     half_voxel = 0.5 * max(vol.spacing)
@@ -1044,17 +1135,7 @@ def width_profile(
         ijk = vol.lps_to_index(pts)
         kc, jc, ic = ijk[:, 2], ijk[:, 1], ijk[:, 0]
         inb = (kc >= 0) & (kc <= nk - 1) & (jc >= 0) & (jc <= nj - 1) & (ic >= 0) & (ic <= ni - 1)
-        vals = np.zeros(len(ts), dtype=np.uint8)
-        if inb.any():
-            k0 = max(0, int(np.floor(kc[inb].min())))
-            k1 = min(nk, int(np.ceil(kc[inb].max())) + 1)
-            j0 = max(0, int(np.floor(jc[inb].min())))
-            j1 = min(nj, int(np.ceil(jc[inb].max())) + 1)
-            i0 = max(0, int(np.floor(ic[inb].min())))
-            i1 = min(ni, int(np.ceil(ic[inb].max())) + 1)
-            sub_u8 = bone_mask[k0:k1, j0:j1, i0:i1].astype(np.uint8)
-            coords = np.vstack((kc[inb] - k0, jc[inb] - j0, ic[inb] - i0))
-            vals[inb] = ndimage.map_coordinates(sub_u8, coords, order=0, cval=0)
+        vals = _sample_mask_order0_cropped(bone_mask, kc, jc, ic, inb)
         if not vals[mid]:
             out.append({"depth_mm": dep, "width_mm": None, "axis_in_bone": False})
             continue
@@ -1672,6 +1753,8 @@ def rasterize_occupancy(
     shape = vol.data.shape
     (x0, y0, z0), (x1, y1, z1) = bbox_lps
     corners = np.array([[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], float)
+    if not np.all(np.isfinite(corners)):
+        raise GeometryError("bbox_lps chứa giá trị không hữu hạn (NaN/Inf)")
     ijk = vol.lps_to_index(corners)
     lo = np.clip(np.floor(ijk.min(0)).astype(int) - 1, 0, None)
     hi = np.minimum(np.ceil(ijk.max(0)).astype(int) + 2, np.array(shape)[::-1])
@@ -1757,6 +1840,15 @@ def _assemble_cropped_mask(
 ) -> CroppedMask:
     if not fragments:
         return _empty_cropped_mask(vol)
+    nk, nj, ni = vol.data.shape
+    if len(fragments) == 1:
+        fk0, fj0, fi0, sub = fragments[0]
+        return CroppedMask(
+            data=sub,
+            offset_kji=(fk0, fj0, fi0),
+            full_shape=(int(nk), int(nj), int(ni)),
+            affine=vol.affine,
+        )
     ak0 = min(f[0] for f in fragments)
     ak1 = max(f[0] + f[3].shape[0] for f in fragments)
     aj0 = min(f[1] for f in fragments)
@@ -1771,7 +1863,6 @@ def _assemble_cropped_mask(
             (fj0 - aj0) : (fj0 - aj0 + dj),
             (fi0 - ai0) : (fi0 - ai0 + di),
         ] = sub
-    nk, nj, ni = vol.data.shape
     return CroppedMask(
         data=out,
         offset_kji=(ak0, aj0, ai0),
@@ -1844,11 +1935,12 @@ def _planned_aug_on_cropped_occ(
         curr_sub = curr_mask[ks:ke, ij0:ij1, ii0:ii1]
         if roi_mask is not None:
             roi_sub = roi_mask[ks:ke, ij0:ij1, ii0:ii1]
-            frac_sub = tgt_sub * (~curr_sub) * roi_sub
             removed_inside += int(np.count_nonzero(curr_sub & roi_sub & (tgt_sub < 0.5)))
+            keep_mask = (~curr_sub) & roi_sub
         else:
-            frac_sub = tgt_sub * (~curr_sub)
             removed_inside += int(np.count_nonzero(curr_sub & (tgt_sub < 0.5)))
+            keep_mask = ~curr_sub
+        frac_sub = np.where(keep_mask, tgt_sub, np.float32(0.0))
 
         frac_sum += float(frac_sub.sum(dtype=np.float64))
         aug_sub = frac_sub >= 0.5
@@ -1914,8 +2006,9 @@ def _planned_aug_slab_loop(
                         (ks + lk0, bj0 + lj0, bi0 + li0, aug_sub[lk0:lk1, lj0:lj1, li0:li1].copy())
                     )
         else:
+            owns_tgt = (overlay_occ is not None) or (target_arr.dtype != np.dtype(np.float32))
             tgt_sub = target_arr[ks:ke, bj0:bj1, bi0:bi1].astype(
-                np.float32, copy=(overlay_occ is not None)
+                np.float32, copy=owns_tgt
             )
             if overlay_occ is not None:
                 inter = _intersect_bboxes((ks, ke, bj0, bj1, bi0, bi1), overlay_occ.bbox_bounds)
@@ -1935,11 +2028,16 @@ def _planned_aug_slab_loop(
                     np.maximum(tgt_slice, occ_slice, out=tgt_slice)
 
             if roi_sub is not None:
-                frac_sub = tgt_sub * (~curr_sub) * roi_sub
                 removed_count += int(np.count_nonzero(curr_sub & roi_sub & (tgt_sub < 0.5)))
+                keep_mask = (~curr_sub) & roi_sub
             else:
-                frac_sub = tgt_sub * (~curr_sub)
                 removed_count += int(np.count_nonzero(curr_sub & (tgt_sub < 0.5)))
+                keep_mask = ~curr_sub
+            if owns_tgt:
+                tgt_sub[~keep_mask] = np.float32(0.0)
+                frac_sub = tgt_sub
+            else:
+                frac_sub = np.where(keep_mask, tgt_sub, np.float32(0.0))
 
             frac_sum += float(frac_sub.sum(dtype=np.float64))
             aug_sub = frac_sub >= 0.5

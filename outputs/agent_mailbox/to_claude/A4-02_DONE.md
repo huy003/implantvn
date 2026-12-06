@@ -1,13 +1,14 @@
-# A4-02 DONE — ROI-crop EDT/occupancy/augmentation & gỡ ndarray trần
-- Nhánh: `wp/A4-02` (Step 1 `93a0b93` Carbon + Step 2 Neon XHigh). Mức kiểm chứng: **synthetic/analytic-unit** (chưa chạy Windows/ca thật).
-- File sửa: `ivn/geom/geometry.py`, `ivn/geom/pipeline.py`, `tests/geom/test_geometry.py` (chỉ chuyển 6 chỗ gọi ndarray trần sang `LabelMap`), `outputs/agent_mailbox/to_claude/A4-02_DONE.md`. Bảo toàn 0 diff: `tests/geom/test_roi_crop.py`, `tests/geom/test_grid.py`, `ivn/frames.py`, `ivn/geom/grid.py`.
-- Nội dung: gỡ fallback ndarray trần (`GeometryError`, 0 `DeprecationWarning`); `clearance_to_structure` dùng ROI 3D EDT kèm chứng nhận tường cắt (`min_wall_gap > d.min() + cell_diag`) + dự phòng EDT tách lát 2D chính xác cho cấu trúc xa; thêm `CroppedOccupancy`/`CroppedMask` cho `rasterize_occupancy`, `planned_augmentation` (halo giãn 1 voxel, quét lát z), `width_profile`, `pipeline.run_case`. Tương thích Python 3.9+ / numpy 1.26+.
-- Benchmark `600³` (`tracemalloc`, trần <100 MiB): clearance close `11.56 MiB` (far `7.28 MiB`), `rasterize_occupancy` `1.92 MiB`, `planned_augmentation(occ, roi)` `0.18 MiB`, `planned_augmentation(LabelMap, roi)` `0.10 MiB` (`roi=None` `3.45 MiB`), `width_profile` `0.11 MiB`.
-| Phép đo (phantom R46 synthetic) | Đáp án giải tích | Đo được | Sai số / đối chiếu toàn volume |
+# A4-02 DONE — Memory budget 400^3 CBCT & fail-closed affine (wp/A4-02)
+- Files: `ivn/geom/geometry.py`, `ivn/geom/grid.py`, `ivn/geom/batch.py`, `tests/geom/test_memory_budget.py`
+- Changes: low-mem bit-exact 3D EDT (`_edt_3d_low_mem`, ~20 vs ~49 B/vox), O(N) direct `order=0` sampling (0 3D copy in `width_profile`/`bone_wall_profile`/`clearance_to_structure`/`batch`), lazy certified ROI cache in `BatchClearanceEvaluator`, in-place slab aug (`_SLAB_MAX_VOXELS=1e6`), docstring exactness proof (FOV-edge/aniso/oblique), fast finite affine check, NaN/Inf `bbox_lps` guard; all `ivn.geom` APIs fail closed (`GeometryError`, 0 `DeprecationWarning`) on bare `ndarray`.
+- 400^3 (6.4e7 vox) `tracemalloc` peak vs limit `61.04 MiB` (1/4 of `244.14 MiB` float32):
+| Function | Before | After | Equiv vs full ref |
 |---|---|---|---|
-| Clearance (apex → ống thần kinh) | 4.750 mm | 4.600 mm | -0.150 mm (≤1 voxel; lệch toàn vol 0.0) |
-| Chiều rộng xương (depth 0–10 mm) | 4.000–7.000 mm | 4.200–7.200 mm | max \|err\| 0.200 mm |
-| Thể tích ghép dự kiến (occupancy) | 72.000 mm³ | 73.841 mm³ | +2.56% (±14.115 mm³; lệch toàn vol ≤1e-6) |
-- Lệnh kiểm: `PYTHONPATH=. ../../implantvn/.venv/bin/python -m pytest -q` · `scripts/check_portability.py ivn/geom/geometry.py ivn/geom/pipeline.py`
-- Output dòng cuối: `626 passed, 55 xfailed in 12.78s` (0 `DeprecationWarning`, 16/16 `test_roi_crop.py` pass); `check_portability.py`: `OK: 0 portability violations found.`; Python 3.9 AST clean.
-TIẾP: Lead kiểm từng dòng code lõi `wp/A4-02` trước khi merge vào `main` (mở khóa A4-03, A6-01, A6-02).
+| `BatchClearanceEvaluator` (1.95M ROI / full 400^3) | 91.27 / 12.52 MiB | **38.09 / 9.31 MiB** | `<=1e-9` (0.0 EDT diff) |
+| `clearance_to_structure` (near / expand / Tier-2 FOV-edge) | 11.56 / 27.84 / 3.85 MiB | **5.45 / 12.25 / 3.85 MiB** | `<=1e-9` (oblique+aniso) |
+| `rasterize_occupancy` / `planned_augmentation` (occ/LM/f32/other) | 1.92 / 0.16–32.99 MiB | **1.92 / 0.16–13.74 MiB** | `<=1e-9` (empty/disjoint) |
+| `width_profile`(oblique 50mm) / `bone_wall` / `axial_h` / `contain` | 13.09 / 0.13 / 0.23 / 1.50 MiB | **0.30 / 0.10 / 0.23 / 1.50 MiB** | `<=1e-9` |
+- Runtime vs `main` (<=1.5x): R46 planner `0.74x` (776 vs 1047 ms), R16 `0.83x` (445 vs 539 ms), batch R46 `1.11x` (114 vs 103 ms), batch 400^3 full `0.20x` (38 vs 191 ms).
+- Tests: `pytest -q` -> `1353 passed in 702.82s`; `scripts/test_py39.py` (Py 3.9.6/np 1.26.4/scipy 1.13.1/pydicom 2.4.4) -> `1418 passed, 14 warnings in 1348.15s` (0 failed, 0 error); `check_portability.py` -> 0 violations; Py3.9 AST PASS.
+- Mức kiểm chứng: synthetic/unit + real Py3.9 on Mac (chưa chạy Windows/ca thật). Model: Neon / inherit.
+- TIẾP: Carbon kiểm A4-02R.

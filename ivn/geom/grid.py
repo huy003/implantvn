@@ -13,6 +13,9 @@ import numpy as np
 from .dicom_io import Volume
 
 
+_EYE3 = np.eye(3, dtype=np.float64)
+
+
 class GeometryError(Exception):
     """Lỗi hình học hoặc bất đồng nhất lưới voxel — fail closed."""
 
@@ -39,7 +42,12 @@ def validate_voxel_affine(affine: object, name: str = "affine") -> np.ndarray:
         raise GeometryError(f"{name}: affine phải có shape (4, 4), nhận {arr.shape}")
     if not np.all(np.isfinite(arr)):
         raise GeometryError(f"{name}: affine chứa giá trị NaN hoặc Inf")
-    if not np.allclose(arr[3], [0.0, 0.0, 0.0, 1.0], rtol=0.0, atol=1e-6):
+    if (
+        abs(float(arr[3, 0])) > 1e-6
+        or abs(float(arr[3, 1])) > 1e-6
+        or abs(float(arr[3, 2])) > 1e-6
+        or abs(float(arr[3, 3]) - 1.0) > 1e-6
+    ):
         raise GeometryError(
             f"{name}: hàng cuối affine phải là [0, 0, 0, 1], nhận {arr[3].tolist()}"
         )
@@ -52,7 +60,7 @@ def validate_voxel_affine(affine: object, name: str = "affine") -> np.ndarray:
         )
 
     rot = a3 / norms
-    if not np.allclose(rot.T @ rot, np.eye(3), rtol=0.0, atol=1e-3):
+    if float(np.max(np.abs(rot.T @ rot - _EYE3))) > 1e-3:
         raise GeometryError(
             f"{name}: các trục voxel không trực chuẩn (có shear hoặc suy biến)"
         )
@@ -81,8 +89,8 @@ def assert_affine_matches(
         raise GeometryError(f"{name}: atol không hợp lệ ({atol})")
     src = validate_voxel_affine(affine, name=f"{name}.affine")
     tgt = validate_voxel_affine(target_affine, name="target_affine")
-    if not np.allclose(src, tgt, rtol=0.0, atol=atol):
-        max_diff = float(np.max(np.abs(src - tgt)))
+    max_diff = float(np.max(np.abs(src - tgt)))
+    if max_diff > atol:
         raise GeometryError(
             f"{name}: affine lưới không khớp volume "
             f"(max_abs_diff={max_diff:.6g}, atol={atol:.6g})"
