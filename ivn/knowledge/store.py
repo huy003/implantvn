@@ -200,15 +200,16 @@ def _hash(ev: dict) -> str:
 
 
 def _allowlist_audit_metadata(reviewers_path: Path | str, kb_path: Path) -> tuple[str, str]:
-    """Chuẩn hóa đường dẫn allowlist (POSIX, tương đối nếu được) và tính SHA-256 nội dung."""
+    """Chuẩn hóa đường dẫn allowlist (POSIX, tương đối nếu được; ngoài cwd/KB chỉ giữ tên file) và tính SHA-256."""
     p = Path(reviewers_path)
     try:
         sha256 = hashlib.sha256(p.read_bytes()).hexdigest()
     except OSError as exc:
         raise KnowledgeError(f"không đọc được danh sách người duyệt {p.name}: {exc}") from exc
 
-    if not p.is_absolute():
-        return Path(os.path.normpath(p)).as_posix(), sha256
+    norm_p = Path(os.path.normpath(p))
+    if not p.is_absolute() and not p.drive and ".." not in norm_p.parts:
+        return norm_p.as_posix(), sha256
 
     try:
         resolved = p.resolve()
@@ -231,7 +232,7 @@ def _allowlist_audit_metadata(reviewers_path: Path | str, kb_path: Path) -> tupl
         except ValueError:
             continue
 
-    return resolved.as_posix(), sha256
+    return resolved.name, sha256
 
 
 class KnowledgeBase:

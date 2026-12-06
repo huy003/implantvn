@@ -1,0 +1,12 @@
+# A9-08e DONE — Không lộ thư mục người dùng trong _allowlist_audit_metadata
+- Nhánh / worktree: `wp/A9-08e` (`../implantvn-wt/A9-08e`)
+- File đã sửa: `ivn/knowledge/store.py` (`_allowlist_audit_metadata`), `tests/test_decision_hardening.py`
+- Quy tắc fallback chỉ tên file: đường dẫn tương đối không `..`/không drive giữ dạng POSIX; đường dẫn tuyệt đối hoặc có `..`/drive được `resolve()` thử `relative_to(cwd)` rồi `relative_to(kb_path.parent)`, ngoài cả hai chỉ ghi `resolved.name` (chỉ basename, không thư mục cha/user).
+- Ghi chú đọc 1 lần / zero API change: giữ nguyên `ivn/decision/model.py` (ngoài phạm vi WP) nên `_validate_reviewer` vẫn nhận `reviewers_path`, không đổi bất kỳ API nào của KB/Decision Engine; `_allowlist_audit_metadata` tính `sha256` trực tiếp cạnh `_validate_reviewer`. Bản ghi cũ vẫn đọc & `kb.verify()` bình thường.
+- Kiểm 1: `PYTHONPATH=. .../python -m pytest -v tests/test_decision_hardening.py tests/contracts/test_de02_knowledge_base.py tests/contracts/test_de02b_hardening.py tests/test_ekb_report.py slicer/ImplantVN/tests` -> `166 passed in 6.53s`
+- Kiểm 2: `PYTHONPATH=. .../python -m pytest -q` -> `1346 passed in 594.02s (0:09:54)`
+- Kiểm 3: `PYTHONPATH=. .../python scripts/test_py39.py` (Python 3.9.6 + numpy 1.26.4 + pydicom 2.4.4) -> `1411 passed, 14 warnings in 840.61s (0:14:00)`
+- Kiểm 4: `scripts/check_portability.py ivn/knowledge/store.py` -> `OK: 0 portability violations found.`; Py3.9 AST -> `PY39 AST OK`
+- Mức kiểm chứng: `synthetic/unit + real Py3.9 on Mac`
+- Model tier: `Hydrogen / flash`
+- TIẾP: Claude review & merge wp/A9-08e.
