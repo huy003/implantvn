@@ -1,0 +1,12 @@
+# A9-08c DONE — Truyền reviewers_path tường minh thay vì gán biến module _REVIEWERS_PATH
+- Nhánh / worktree: `wp/A9-08c` (`../implantvn-wt/A9-08c`)
+- File đã sửa: `ivn/decision/model.py` (`_load_reviewers`, `_validate_reviewer`), `ivn/knowledge/store.py` (`KnowledgeBase.record_review`), `slicer/ImplantVN/decision_panel.py`, `slicer/ImplantVN/tests/test_decision_panel.py`, `tests/test_decision_hardening.py` (mới)
+- Thay đổi cốt lõi: `_validate_reviewer(..., reviewers_path=None)` và `_load_reviewers(path=None)` nhận `Path | str | None` (fail-closed khi thiếu/hỏng/sai kiểu/chứa AI); `decision_panel.py` bỏ `_use_reviewers_path`, `_REVIEWERS_PATH_LOCK` và mọi gán `_decision_model._REVIEWERS_PATH` (xác nhận 0 mutation).
+- Lưu ý phạm vi (`ivn/knowledge/store.py`): thêm tham số tùy chọn `reviewers_path: Path | str | None = None` vào `KnowledgeBase.record_review` và truyền thẳng vào `_validate_reviewer` vì `approve()`/`reject_all()` gọi `record_review()` với `reviewers_config_path` tùy chỉnh.
+- Lệnh kiểm 1: `PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q tests slicer/ImplantVN/tests`
+- Kết quả pytest: `1278 passed, 36 xfailed in 209.90s (0:03:29)`
+- Lệnh kiểm 2: `/Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python scripts/check_portability.py ivn/decision/model.py ivn/knowledge/store.py slicer/ImplantVN/decision_panel.py` → `OK: 0 portability violations found.`
+- Lệnh kiểm 3: Python 3.9 AST (`ast.parse(..., feature_version=(3, 9))`) trên cả 5 file `.py` → `PY39_AST_OK`
+- Mức kiểm chứng: `synthetic/unit`
+- Model tier: `Hydrogen / flash`
+- TIẾP: Claude review & merge wp/A9-08c.

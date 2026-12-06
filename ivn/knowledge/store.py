@@ -285,13 +285,14 @@ class KnowledgeBase:
     def record_review(self, record_id: str, *, reviewer: str, verdict: str,
                       base_candidate_id: str | None, approved_plan: ImplantPlan | None,
                       reasons: dict[str, dict], flagged_violation_ids=(),
-                      planning_minutes: float | None = None, baseline_minutes: float | None = None) -> dict:
+                      planning_minutes: float | None = None, baseline_minutes: float | None = None,
+                      reviewers_path: Path | str | None = None) -> dict:
         """Ghi quyết định của chuyên gia. Trả các độ lệch đã tính.
 
         reasons: {mục thay đổi: {"code": REASON_CODES, "text": "..."}}. Khóa đặc biệt:
         "_overall" (bắt buộc khi rejected_all), "_override" (khi chọn phương án engine đã loại).
         """
-        _validate_reviewer(reviewer, err_cls=KnowledgeError, context="reviewer")
+        _validate_reviewer(reviewer, err_cls=KnowledgeError, context="reviewer", reviewers_path=reviewers_path)
         if verdict not in VERDICTS:
             raise KnowledgeError(f"verdict phải thuộc {VERDICTS}")
         if not isinstance(reasons, dict):

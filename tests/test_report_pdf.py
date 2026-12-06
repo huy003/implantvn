@@ -7,7 +7,12 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import os
+import re
+import subprocess
+import sys
 import warnings
+import zlib
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -505,3 +510,300 @@ def test_from_file_and_portability_no_mac_font_paths(tmp_path: Path):
     font_regular, font_bold = report_pdf._resolve_bundled_dejavu_fonts()
     assert "DejaVuSans" in Path(font_regular.get_file()).name
     assert "DejaVuSans" in Path(font_bold.get_file()).name
+
+
+def _parse_tounicode_cmap(cmap_bytes: bytes) -> dict[int, str]:
+    text = cmap_bytes.decode("latin1")
+    mapping: dict[int, str] = {}
+    for bm in re.finditer(r"beginbfrange\s*(.*?)\s*endbfrange", text, re.S):
+        for line in bm.group(1).splitlines():
+            m_arr = re.match(r"\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*\[(.*)\]\s*$", line)
+            if m_arr:
+                start = int(m_arr.group(1), 16)
+                for off, hv in enumerate(re.findall(r"<([0-9a-fA-F]+)>", m_arr.group(3))):
+                    mapping[start + off] = "".join(
+                        chr(int(hv[i : i + 4], 16)) for i in range(0, len(hv), 4)
+                    )
+                continue
+            m_rng = re.match(r"\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*$", line)
+            if m_rng:
+                start = int(m_rng.group(1), 16)
+                end = int(m_rng.group(2), 16)
+                dst = int(m_rng.group(3), 16)
+                for off in range(end - start + 1):
+                    mapping[start + off] = chr(dst + off)
+    for bm in re.finditer(r"beginbfchar\s*(.*?)\s*endbfchar", text, re.S):
+        for m_ch in re.finditer(r"<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>", bm.group(1)):
+            hv = m_ch.group(2)
+            mapping[int(m_ch.group(1), 16)] = "".join(
+                chr(int(hv[i : i + 4], 16)) for i in range(0, len(hv), 4)
+            )
+    return mapping
+
+
+def _read_pdf_literal(stream_bytes: bytes, start_idx: int) -> tuple[bytes, int]:
+    out = bytearray()
+    depth = 1
+    i = start_idx + 1
+    n = len(stream_bytes)
+    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12, 40: 40, 41: 41, 92: 92}
+    while i < n and depth > 0:
+        b = stream_bytes[i]
+        if b == 92 and i + 1 < n:
+            nxt = stream_bytes[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif 48 <= nxt <= 55:
+                j = i + 1
+                digits = []
+                while j < n and len(digits) < 3 and 48 <= stream_bytes[j] <= 55:
+                    digits.append(chr(stream_bytes[j]))
+                    j += 1
+                out.append(int("".join(digits), 8))
+                i = j
+            else:
+                out.append(nxt)
+                i += 2
+        elif b == 40:
+            depth += 1
+            out.append(b)
+            i += 1
+        elif b == 41:
+            depth -= 1
+            if depth > 0:
+                out.append(b)
+            i += 1
+        else:
+            out.append(b)
+            i += 1
+    return bytes(out), i
+
+
+def _extract_pdf_text_lines(pdf_bytes: bytes) -> list[str]:
+    objs = {
+        int(m.group(1)): m.group(2)
+        for m in re.finditer(rb"(\d+)\s+0\s+obj\b(.*?)\bendobj\b", pdf_bytes, re.S)
+    }
+
+    def get_stream(oid: int) -> bytes:
+        body = objs[oid]
+        sm = re.search(rb"stream\r?\n", body)
+        if not sm:
+            return b""
+        start = sm.end()
+        len_m = re.search(rb"/Length\s+(\d+)(?:\s+0\s+R)?", body)
+        if len_m:
+            ref_oid = int(len_m.group(1))
+            if b"0 R" in len_m.group(0) and ref_oid in objs:
+                stream_len = int(objs[ref_oid].strip())
+                data = body[start : start + stream_len]
+            else:
+                data = body[start : start + int(len_m.group(1))]
+        else:
+            em = re.search(rb"\r?\nendstream", body[start:])
+            data = body[start : start + em.start()] if em else body[start:]
+        return zlib.decompress(data) if b"/FlateDecode" in body else data
+
+    lines: list[str] = []
+    tf_re = re.compile(rb"\s*/(F\d+)\s+[\d.]+\s+Tf\b")
+    for _, body in sorted((oid, b) for oid, b in objs.items() if b"/Type /Page" in b and b"/Contents" in b):
+        res_m = re.search(rb"/Resources\s+(\d+)\s+0\s+R", body)
+        res_body = objs[int(res_m.group(1))] if res_m else body
+        font_m = re.search(rb"/Font\s+(\d+)\s+0\s+R", res_body)
+        font_body = objs[int(font_m.group(1))] if font_m else res_body
+        cmaps: dict[str, dict[int, str]] = {}
+        for fm_m in re.finditer(rb"/(F\d+)\s+(\d+)\s+0\s+R", font_body):
+            tu_m = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", objs[int(fm_m.group(2))])
+            if tu_m:
+                cmaps[fm_m.group(1).decode("ascii")] = _parse_tounicode_cmap(get_stream(int(tu_m.group(1))))
+        cont_m = re.search(rb"/Contents\s+(\d+)\s+0\s+R", body)
+        stream_bytes = get_stream(int(cont_m.group(1)))
+        for bt in re.finditer(rb"\bBT\b(.*?)\bET\b", stream_bytes, re.S):
+            block = bt.group(1)
+            cur_font: str | None = None
+            buf: list[str] = []
+            pos = 0
+            while pos < len(block):
+                m_tf = tf_re.match(block, pos)
+                if m_tf:
+                    cur_font = m_tf.group(1).decode("ascii")
+                    pos = m_tf.end()
+                    continue
+                if block[pos] == 40 and cur_font in cmaps:
+                    raw_bs, pos = _read_pdf_literal(block, pos)
+                    cmap = cmaps[cur_font]
+                    if len(raw_bs) % 2 == 0:
+                        for j in range(0, len(raw_bs), 2):
+                            buf.append(cmap.get((raw_bs[j] << 8) | raw_bs[j + 1], "?"))
+                    else:
+                        for bv in raw_bs:
+                            buf.append(cmap.get(bv, chr(bv)))
+                    continue
+                pos += 1
+            if buf:
+                lines.append("".join(buf))
+    return lines
+
+
+def test_lazy_matplotlib_import_and_clear_slicer_install_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. Fresh Python process with matplotlib blocked: ivn & ivn.report_pdf import cleanly,
+    #    build_report_sections works, and generate_report_pdf raises ReportPDFError with Slicer tip.
+    repo_root = Path(__file__).resolve().parents[1]
+    case_json = tmp_path / "case_no_mpl.json"
+    case_json.write_text(json.dumps(_make_approved_case(), ensure_ascii=False), encoding="utf-8")
+    out_pdf = tmp_path / "should_not_exist.pdf"
+
+    probe = """
+import json, sys
+from pathlib import Path
+
+class _BlockMatplotlib:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "matplotlib" or fullname.startswith("matplotlib."):
+            raise ModuleNotFoundError("Blocked matplotlib for test")
+        return None
+
+sys.meta_path.insert(0, _BlockMatplotlib())
+
+import ivn
+import ivn.report_pdf as rpdf
+
+assert "matplotlib" not in sys.modules
+case_data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+sections = rpdf.build_report_sections(case_data, require_approved=True)
+assert len(sections) >= 5
+try:
+    rpdf.generate_report_pdf(case_data, Path(sys.argv[2]), require_approved=True)
+except rpdf.ReportPDFError as exc:
+    msg = str(exc)
+    assert "matplotlib" in msg
+    assert 'slicer.util.pip_install("matplotlib")' in msg
+    assert "pip install matplotlib" in msg
+else:
+    raise AssertionError("Expected ReportPDFError when matplotlib is missing")
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONUTF8"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(case_json), str(out_pdf)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert not out_pdf.exists()
+
+    # 2. In-process check blocking matplotlib in sys.modules during PDF generation.
+    for mod_name in list(sys.modules):
+        if mod_name == "matplotlib" or mod_name.startswith("matplotlib."):
+            monkeypatch.setitem(sys.modules, mod_name, None)
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+
+    with pytest.raises(ReportPDFError) as exc_info:
+        generate_report_pdf(_make_approved_case(), out_pdf, require_approved=True)
+    msg = str(exc_info.value)
+    assert "matplotlib" in msg
+    assert 'slicer.util.pip_install("matplotlib")' in msg
+    assert not out_pdf.exists()
+
+
+def test_long_option_codes_and_numbers_never_split_in_pdf(tmp_path: Path):
+    case = _make_approved_case()
+    option_codes = [
+        "SYNTH-4.0x3.5__p0000__no",
+        "SYNTH-4.0x11.5__p0012__sinus_lift_lateral",
+        "SYNTH-3.5x8.5__p0003__gbr",
+    ]
+    case["options"] = [
+        {
+            "id": option_codes[0],
+            "review_status": "approved",
+            "approved": True,
+            "plan": {
+                "implant_kind": "standard",
+                "diameter_mm": 4.0,
+                "length_mm": 3.5,
+                "platform_lps": [0.0, 0.0, -21.0],
+                "axis_lps": [0.0, 0.0, -1.0],
+                "graft_type": "none",
+                "graft_volume_mm3": None,
+                "catalog_ref": "SYNTH-4.0x3.5",
+            },
+            "metrics": {"bone_containment_ratio": 0.9875, "clearance_sinus_mm": 12.3456},
+        },
+        {
+            "id": option_codes[1],
+            "review_status": "approved",
+            "approved": True,
+            "plan": {
+                "implant_kind": "standard",
+                "diameter_mm": 4.0,
+                "length_mm": 11.5,
+                "platform_lps": [0.0, 0.0, -21.0],
+                "axis_lps": [0.0, 0.0, -1.0],
+                "graft_type": "sinus_lift_lateral",
+                "graft_volume_mm3": 72.4,
+                "catalog_ref": "SYNTH-4.0x11.5",
+            },
+            "metrics": {"bone_containment_ratio": 0.9625, "clearance_sinus_mm": 3.65},
+        },
+        {
+            "id": option_codes[2],
+            "review_status": "approved",
+            "approved": True,
+            "plan": {
+                "implant_kind": "standard",
+                "diameter_mm": 3.5,
+                "length_mm": 8.5,
+                "platform_lps": [0.0, 0.0, -21.0],
+                "axis_lps": [0.0, 0.0, -1.0],
+                "graft_type": "gbr",
+                "graft_volume_mm3": 72.4,
+                "catalog_ref": "SYNTH-3.5x8.5",
+            },
+            "metrics": {"bone_containment_ratio": 0.9912, "clearance_sinus_mm": 4.65},
+        },
+    ]
+    case["decision"]["fronts"] = [option_codes[:2], [option_codes[2]]]
+    case["decision"]["dominated_by"] = {
+        option_codes[0]: [],
+        option_codes[1]: [],
+        option_codes[2]: [option_codes[0]],
+    }
+    case["decision"]["presented"] = list(option_codes)
+    case["decision"]["selected_option_id"] = option_codes[0]
+    case["cost"]["option_id"] = option_codes[0]
+
+    pdf_path = generate_report_pdf(
+        case,
+        tmp_path / "long_codes.pdf",
+        require_approved=True,
+        narrative_text=(
+            "Phương án được chọn là SYNTH-4.0x3.5__p0000__no với khoảng cách 4.65 mm "
+            "và thể tích ghép 72.4 mm3."
+        ),
+    )
+    raw = _assert_valid_truetype_pdf(pdf_path)
+    decoded_lines = _extract_pdf_text_lines(raw)
+    assert decoded_lines
+
+    for code in option_codes:
+        assert any(code in ln for ln in decoded_lines), (
+            f"Option code {code!r} was split or missing in PDF lines"
+        )
+    for split_fragment in ("SYNTH-4.0x3.", "5__p0000__no", "11.5__p0012"):
+        assert not any(ln.strip() == split_fragment for ln in decoded_lines)
+    assert not any(ln.rstrip().endswith("SYNTH-4.0x3.") for ln in decoded_lines)
+    assert not any(ln.lstrip().startswith("5__p0000__no") for ln in decoded_lines)
+
+    for expected_num in ("12.3456", "0.9875", "0.9625", "0.9912", "3.65", "72.4", "4.65", "18.000.000 VND"):
+        assert any(expected_num in ln for ln in decoded_lines), (
+            f"Numeric token {expected_num!r} missing or split in PDF lines"
+        )

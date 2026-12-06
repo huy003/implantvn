@@ -1,6 +1,4 @@
-# CURRENT_STATE.md — tiến độ thật (Lead kiểm bằng code + test, 05/12/2026)
-
-`main` = merge sóng 4 (06/12, commit 3c0074d). **pytest `tests` + `slicer/ImplantVN/tests` (cây code trùng sha256 với main): Python 3.13 / numpy 2.5 / pydicom 3.0: 1273 passed, 36 xfailed** (36 = contract bite chờ A3-05). **Python 3.9.25 / numpy 1.26.4 / pydicom 2.4.4 (môi trường Slicer 5.8): 1270 passed, 3 failed** (2 so tổng float32 trong `test_roi_crop.py`, 1 E2E R16 do PDF cắt đôi mã phương án) → A10-08. Sóng 4 thêm: tương thích pydicom 2.4, E2E R46+R16, nâng xoang `ivn/sinus_lift.py`, adapter `ivn/decision/adapter.py`, contract bite. Còn mở: A2-04c (RBH và chiều cao theo trục lệch tới 0.338 mm do lỗi nhấp nháy, đã duyệt sửa). Mọi kết quả vẫn là synthetic. Chi tiết theo WP: `TASK_BOARD.md` §1 (khi lệch, TASK_BOARD thắng).
+`main` = merge sóng 5 (06/12, commit 8e085dc: A2-04c, A10-08, A9-08c, A2-06 contract). **Lead chạy pytest `tests` + `slicer/ImplantVN/tests` trên bản gộp đủ 5 nhánh (Linux aarch64, Python 3.10): numpy 2.2.6 và numpy 1.26.4/pydicom 2.4.4 đều 1362 passed, 22 xfailed (contract pano chờ A2-06b), 1 failed** = bite seed 2 của `wp/A3-05` → A3-05 chưa merge (FIX). Main hiện tại = bản gộp trừ A3-05 (cây trùng hash với bản đã dựng), nên bite vẫn 36 xfail như trước. AST Python 3.9 sạch trên mọi file `.py`. Gemini đã chạy Python 3.9.6 thật trên Mac (`scripts/test_py39.py` 0 failed sau A10-08). RBH và chiều cao theo trục nay dùng một lõi chung, không còn lệch 0.290 mm. Mọi kết quả vẫn là synthetic. Chi tiết theo WP: `TASK_BOARD.md` §1 (khi lệch, TASK_BOARD thắng).
 
 Mức: **①** đã implement + có test chạy đạt · **②** đã implement, chưa test · **③** mới có thiết kế/tài liệu · **④** chưa có gì · **⑤** có lỗi đã biết / chưa xác minh.
 
@@ -11,14 +9,14 @@ Mức: **①** đã implement + có test chạy đạt · **②** đã implement
 | F01 | `ivn/geom/dicom_io.py` ingest CBCT | ① | 8 test trong `tests/geom/test_geometry.py` (sắp lát theo vị trí, thiếu lát, trộn series, orientation, tay trái) | Chưa chạy DICOM thật; chưa đọc được series nén (JPEG2000) — chưa kiểm |
 | F01 | `ivn/case_store.py` hồ sơ ca, hash, quét tag định danh | ① (+A1-02 05/12) | contract + extra test | Tên file gốc đã thay bằng `slice_NNNN`/`<kind>`; `original_name_sha256` chưa có salt → A8-02; không phát hiện chữ in trên ảnh |
 | F01 | `ivn/mesh_qc.py` QC mesh IOS/bite | ① + `ivn/mesh_io.py` (A1-04) | test giải tích + round-trip 3 định dạng | biên đơn vị 15–200 mm là `THAM_SO_MO` |
-| F02 | Pano + FDI | ③ | `docs/research/A2-05_pano_fdi.md` | chưa có WP code |
+| F02 | Pano + FDI | ③ contract | `tests/contracts/test_wp02_pano.py` (22 xfail) + `ivn/geom/phantom_arch.py` | A2-06b implement |
 | F03 | Slicer extension | ③ | SPEC `docs/specs/WP03_slicer_shell_SPEC.md` (v0) | A9-04 |
 | F04 | Segmentation (DentalSegmentator), xoang | ① synthetic | `ivn/sinus.py` (19 contract); `ivn/seg_runner.py` chỉ test mock | chạy DentalSegmentator thật trên máy trạm |
 | F05 | Clearance, width profile | ① | + `tests/geom/test_grid.py` (A4-01); Lead thử: lệch 0.25 mm bị chặn, width 20.0 mm đúng đáp án | ⑤ ndarray trần vẫn chạy (cảnh báo); full-volume EDT → A4-02 |
 | F06 | Form chất lượng xương | ① | `ivn/bone_quality.py` + test (A9-03) | — |
-| F07 | Registration IOS–CBCT–bite | ① synthetic | 55 contract + 21 test; kém bền khi landmark nhiễu ~1 mm | A3-03b, rồi A3-04 bite — rủi ro cao nhất |
+| F07 | Registration IOS–CBCT–bite | ① synthetic (reg); bite ⑤ | reg: 55 contract + 21 test; bite `wp/A3-05` qua 72/73 test trên Linux | bite seed 2 tìm sai tư thế ngoài Mac → A3-05 FIX — rủi ro cao nhất |
 | F08 | `ivn/crown.py` mão ảo + tiếp xúc | ① synthetic | A5-03/A5-03b | — |
-| F09 | `ivn/planner.py` + adapter `ivn/decision/adapter.py` | ① synthetic | A5-04/A5-04c, A7-03b; E2E A10-03 | hai định nghĩa nâng xoang → A7-03c |
+| F09 | `ivn/planner.py` + adapter `ivn/decision/adapter.py` | ① synthetic | A5-04/A5-04c, A7-03b; E2E A10-03 | hai định nghĩa nâng xoang → A7-03c (đã mở, sóng 6) |
 | F09/F12 | **Decision Engine** `ivn/decision/` | ① | 31 test DE + 66 test hardening (A7-01F) | chưa có dữ liệu chuyên gia thật |
 | F10 | Deficit map | ① | test giải tích | — |
 | F11 | Thể tích ghép (occupancy) | ① | sai 2.6% trên phantom 72 mm³ (đếm tâm voxel sai +22%) | ⑤ `rasterize_occupancy` và `planned_augmentation` vẫn cấp phát mảng float32 toàn volume (~400 MB/10⁸ voxel) → A4-02 |
@@ -55,7 +53,7 @@ Mức: **①** đã implement + có test chạy đạt · **②** đã implement
 
 ## 4. Thông tin còn thiếu thật sự chặn việc
 1. `workstation_report.json` từ máy trạm (GPU/VRAM/RAM, phiên bản Slicer + Python của Slicer). Chặn: A2-02 chạy thật, A10, quyết định numpy.
-2. Cách đồng bộ Mac → Windows: tạo repo GitHub private hay dùng snapshot zip.
+2. Cách đồng bộ Mac → Windows: Huy đã đồng ý GitHub private (06/12); chờ Huy tạo repo và đẩy `main`.
 3. Có ít nhất 1 ca hàm dưới (R46 hoặc tương đương) đủ CBCT + IOS + bite cùng giai đoạn, và 1 ca hàm trên (R16); định dạng IOS (STL/PLY/OBJ), bite có transform không.
 4. Bản đồng ý dùng dữ liệu nội bộ (một trang).
 5. Catalog implant thật phòng khám dùng (hãng, model, đường kính, chiều dài) và bảng giá thật. Chặn: A5-02 dữ liệu thật (code làm được với catalog synthetic).
