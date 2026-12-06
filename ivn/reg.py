@@ -175,6 +175,11 @@ _SURFACE_SCALE_MAX_STEP = 0.25
 _SURFACE_SCALE_CONV_TOL = 1e-5
 _SURFACE_SCALE_LM_CONSISTENCY_DEV = 0.20
 _SURFACE_SCALE_TRUST_MAX_RMS_MM = 0.35
+_ANISO_SCALE_ITERS = 6
+_ANISO_SCALE_MAX_COND = 80.0
+_ANISO_SCALE_MAX_STEP_NORM = 0.60
+_ANISO_SCALE_MIN_DET = 0.20
+_ANISO_MIN_AXIS_STD_MM = 4.0
 _CHIRALITY_LM_DEGENERATE_RATIO = 0.05
 _CHIRALITY_TRIGGER_RMS_MM = 0.20
 _CHIRALITY_TRIGGER_P95_MM = 0.40
@@ -1340,6 +1345,139 @@ def _estimate_surface_scale(
     return float(s_acc)
 
 
+def _estimate_surface_anisotropic_scales(
+    pts_final: np.ndarray,
+    normals_final: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+    tree: cKDTree,
+    normal_sign: float,
+    *,
+    min_spread_ratio: float,
+) -> tuple[float, ...] | None:
+    """Ước lượng các hệ số co giãn chính (``d_cbct / d_ios``) theo 3D affine point-to-plane.
+
+    Khớp ma trận biến dạng tuyến tính 3x3 + tịnh tiến + độ dày mặt đẳng trị ``normal_offset``
+    (13 bậc tự do) trong khung PCA của bề mặt đã căn chỉnh, hồi quy trên tọa độ mục tiêu ``q``
+    để triệt tiêu sai lệch suy giảm (errors-in-variables attenuation) khi bề mặt IOS có nhiễu.
+    Chỉ trích giá trị kỳ dị của ``A[:, well_idx]`` (bất biến xoay trái ``R @ A``) dọc các trục
+    PCA có độ trải ``std_k >= _ANISO_MIN_AXIS_STD_MM`` để bắt co giãn dị hướng triệt tiêu vết
+    (vd ``(1.03, 0.97, 1.0)`` hoặc kéo cắt xoay 45°) mà không bị nhạy sai lệch voxel trục mỏng.
+    """
+    if len(pts_final) < _SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < _SURFACE_SCALE_MIN_INLIERS:
+        return None
+
+    if len(pts_final) > _ICP_MAX_WORKING_PTS:
+        step = max(1, len(pts_final) // _ICP_MAX_WORKING_PTS)
+        p_cur = pts_final[::step].copy()
+        n_cur = normals_final[::step].copy()
+    else:
+        p_cur = pts_final.copy()
+        n_cur = normals_final.copy()
+
+    c0 = np.mean(p_cur, axis=0)
+    _, sv_p, vt_p = np.linalg.svd(p_cur - c0[None, :], full_matrices=False)
+    if len(sv_p) < 3:
+        return None
+    stds = sv_p / math.sqrt(float(len(p_cur)))
+    well_idx = [k for k in range(3) if float(stds[k]) >= _ANISO_MIN_AXIS_STD_MM]
+    if not well_idx:
+        return None
+    v_basis = vt_p.T.copy()
+
+    a_acc = np.eye(3, dtype=np.float64)
+    for it in range(_ANISO_SCALE_ITERS):
+        dists, idx = tree.query(p_cur, k=1)
+        q_match = dst_pts[idx]
+        n_match = normal_sign * dst_normals[idx]
+        cos_ang = np.einsum("ij,ij->i", n_cur, n_match)
+        valid = (dists < _SURFACE_SCALE_MAX_DIST_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+        n_valid = int(np.sum(valid))
+        if n_valid < _SURFACE_SCALE_MIN_INLIERS:
+            return None
+
+        p_in = p_cur[valid]
+        q_in = q_match[valid]
+        n_in = n_match[valid]
+        if it == 0 and _landmark_spread_ratio(p_in) < min_spread_ratio:
+            return None
+
+        rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
+        rhs_centered = rhs - float(np.median(rhs))
+        weights = _compute_irls_weights(rhs_centered, use_tukey=(it >= 1))
+        w_sum = float(np.sum(weights))
+        if w_sum <= 1e-12 or int(np.sum(weights > 1e-6)) < _SURFACE_SCALE_MIN_INLIERS:
+            return None
+
+        centroid = np.sum(q_in * weights[:, None], axis=0) / w_sum
+        dq_loc = (q_in - centroid[None, :]) @ v_basis
+        n_loc = n_in @ v_basis
+
+        cols = [n_loc[:, a] * dq_loc[:, b] for a in range(3) for b in range(3)]
+        cols.extend([n_loc[:, 0], n_loc[:, 1], n_loc[:, 2], np.ones(n_valid, dtype=np.float64)])
+        a_mat = np.column_stack(cols)
+
+        sqrt_w = np.sqrt(np.maximum(weights, 0.0))
+        aw = a_mat * sqrt_w[:, None]
+        bw = rhs * sqrt_w
+
+        col_norms = np.linalg.norm(aw, axis=0)
+        if np.any(col_norms <= 1e-12):
+            return None
+        sv_a = np.linalg.svd(aw / col_norms[None, :], compute_uv=False)
+        if len(sv_a) < 13 or sv_a[-1] <= 1e-12 or float(sv_a[0] / sv_a[-1]) > _ANISO_SCALE_MAX_COND:
+            return None
+
+        sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
+        if rank < 13 or not np.all(np.isfinite(sol)):
+            return None
+
+        e_loc = sol[:9].reshape(3, 3)
+        t_loc = sol[9:12]
+        e_norm = float(np.linalg.norm(e_loc))
+        if e_norm > _ANISO_SCALE_MAX_STEP_NORM:
+            return None
+        if float(np.linalg.norm(t_loc)) > 2.0 * _SURFACE_SCALE_MAX_DIST_MM:
+            return None
+
+        inv_m_loc = np.eye(3, dtype=np.float64) - e_loc
+        if float(np.linalg.det(inv_m_loc)) <= _ANISO_SCALE_MIN_DET:
+            return None
+        m_step_loc = np.linalg.inv(inv_m_loc)
+        t_step_loc = m_step_loc @ t_loc
+
+        m_step_world = v_basis @ m_step_loc @ v_basis.T
+        t_step_world = v_basis @ t_step_loc
+        p_cur = (p_cur - centroid[None, :]) @ m_step_world.T + centroid[None, :] + t_step_world[None, :]
+        inv_m_world_t = np.linalg.inv(m_step_world).T
+        n_cur = n_cur @ inv_m_world_t.T
+        n_cur = n_cur / np.maximum(np.linalg.norm(n_cur, axis=1, keepdims=True), 1e-12)
+        a_acc = m_step_loc @ a_acc
+        if e_norm < _SURFACE_SCALE_CONV_TOL:
+            break
+
+    dists_end, idx_end = tree.query(p_cur, k=1)
+    n_end_match = normal_sign * dst_normals[idx_end]
+    cos_end = np.einsum("ij,ij->i", n_cur, n_end_match)
+    valid_end = (dists_end < _SURFACE_SCALE_MAX_DIST_MM) & (cos_end >= _MIN_NORMAL_AGREEMENT)
+    if int(np.sum(valid_end)) < _SURFACE_SCALE_MIN_INLIERS:
+        return None
+    plane_res = np.einsum("ij,ij->i", dst_pts[idx_end[valid_end]] - p_cur[valid_end], n_end_match[valid_end])
+    plane_res_c = plane_res - float(np.median(plane_res))
+    w_end = _compute_irls_weights(plane_res_c, use_tukey=True)
+    w_end_sum = float(np.sum(w_end))
+    if w_end_sum <= 1e-12:
+        return None
+    post_plane_rms = float(math.sqrt(float(np.sum(w_end * (plane_res_c ** 2)) / w_end_sum)))
+    if not math.isfinite(post_plane_rms) or post_plane_rms > _SURFACE_SCALE_TRUST_MAX_RMS_MM:
+        return None
+
+    s_well = np.linalg.svd(a_acc[:, well_idx], compute_uv=False)
+    if s_well.size == 0 or not np.all(np.isfinite(s_well)) or np.any(s_well <= 0.0):
+        return None
+    return tuple(float(s) for s in s_well)
+
+
 def _effective_icp_rms(fitness: float, rms_mm: float | None) -> float:
     """Năng lượng M-estimator cắt ngưỡng quy về đơn vị mm (kết hợp đồng thời fitness và RMS)."""
     tau = _ICP_FINAL_MAX_DIST_MM
@@ -1872,13 +2010,20 @@ def register_ios_to_cbct(
             if is_improper:
                 det_rotation = -1.0
 
-    # Bước 4c: Ước lượng tỷ lệ đẳng hướng trên bề mặt dày đặc sau ICP:
+    # Bước 4c: Ước lượng tỷ lệ đẳng hướng & co giãn dị hướng 3D trên bề mặt dày đặc sau ICP:
     # - Khi ICP hội tụ sạch (converged, RMS & fitness đạt ngưỡng): ưu tiên surface_scale
     #   (với kiểm tra nhất quán so với lm_scale) để khử nhiễu lấy mẫu từ vài điểm mốc.
     # - Khi ICP chưa hội tụ sạch nhưng vẫn có đủ độ phủ bề mặt: CHỈ chọn giá trị bảo thủ
     #   (lệch 1.0 nhiều hơn) để phát hiện thêm méo tỷ lệ nhỏ bị che bởi nhiễu landmark,
     #   tuyệt đối không bao giờ làm giảm sai lệch tỷ lệ khi ICP không sạch.
+    # - Đồng thời kiểm tra các hệ số co giãn chính dị hướng dọc trục PCA đủ đòn bẩy; nếu trục
+    #   nào lệch 1.0 nhiều hơn ước lượng đẳng hướng thì lấy giá trị bảo thủ đó để không bỏ lọt
+    #   biến dạng dị hướng triệt tiêu vết (vd (1.03, 0.97, 1.0)).
     estimated_scale = lm_scale
+    isotropic_scale = lm_scale
+    aniso_scale_min: float | None = None
+    aniso_scale_max: float | None = None
+    aniso_scale_dev: float | None = None
     icp_fit_clean = (
         icp_converged
         and icp_tree is not None
@@ -1911,6 +2056,29 @@ def register_ios_to_cbct(
                 dev_lm = max(lm_scale, 1.0 / lm_scale) - 1.0
                 dev_sf = max(surface_scale, 1.0 / surface_scale) - 1.0
                 estimated_scale = surface_scale if dev_sf >= dev_lm else lm_scale
+        isotropic_scale = estimated_scale
+
+        aniso_scales = _estimate_surface_anisotropic_scales(
+            ios_pts_final,
+            ios_normals_final,
+            dst_pts,
+            dst_normals,
+            icp_tree,
+            normal_sign,
+            min_spread_ratio=float(config.min_landmark_spread_ratio),
+        )
+        if aniso_scales is not None:
+            aniso_scale_min = float(min(aniso_scales))
+            aniso_scale_max = float(max(aniso_scales))
+            worst_aniso = max(aniso_scales, key=lambda s: max(s, 1.0 / s) - 1.0)
+            aniso_scale_dev = max(worst_aniso, 1.0 / worst_aniso) - 1.0
+            iso_dev = (
+                (max(estimated_scale, 1.0 / estimated_scale) - 1.0)
+                if (estimated_scale is not None and estimated_scale > 0.0)
+                else -1.0
+            )
+            if aniso_scale_dev > iso_dev:
+                estimated_scale = worst_aniso
 
     # Bước 5: Đo drift landmark và TRE trên eval_landmarks_* (chỉ sau khi T_total đã khóa cứng)
     lm_init_lps = apply_transform(t_init, fit_ios)
@@ -1927,6 +2095,10 @@ def register_ios_to_cbct(
         "landmark_target_extent_ratio": lm_target_extent_ratio,
         "chirality_surface_refl_rms_mm": chirality_refl_rms_mm,
         "chirality_surface_proper_eff_rms_mm": chirality_proper_eff_rms_mm,
+        "isotropic_scale": isotropic_scale,
+        "anisotropic_scale_min": aniso_scale_min,
+        "anisotropic_scale_max": aniso_scale_max,
+        "anisotropic_scale_deviation": aniso_scale_dev,
     }
     gate = evaluate_registration_gates(
         config=config,

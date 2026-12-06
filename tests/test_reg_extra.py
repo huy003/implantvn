@@ -624,3 +624,219 @@ def test_reg_module_has_no_hardcoded_3000_and_parses_under_py39():
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
             assert node.value != 3000 and node.value != 3000.0
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for WP A3-08F (1-tooth coverage, coplanar mirror, 3D aniso scale)
+# ---------------------------------------------------------------------------
+
+
+def test_single_tooth_crop_without_tooth_count_fails_target_coverage_gate():
+    """IOS chỉ gồm 1 răng (reference_tooth_count=None) phải fail closed qua target_coverage_ratio."""
+    p_full = make_ios_cbct_phantom(noise_sd_mm=0.05, landmark_noise_sd_mm=0.10, missing_teeth=(), seed=0)
+    n_per_v = len(p_full["ios_vertices"]) // 12
+    n_per_f = len(p_full["ios_faces"]) // 12
+    sub_v = p_full["ios_vertices"][:n_per_v].copy()
+    sub_f = p_full["ios_faces"][:n_per_f].copy()
+    p_sub = make_ios_cbct_phantom(
+        noise_sd_mm=0.05,
+        landmark_noise_sd_mm=0.10,
+        missing_teeth=tuple(range(1, 12)),
+        seed=0,
+    )
+    loose_cfg = dataclasses.replace(
+        SYNTH_REG_CONFIG,
+        max_surface_rms_mm=2.0,
+        max_landmark_drift_mm=10.0,
+        min_icp_fitness=0.10,
+        max_scale_deviation=0.50,
+    )
+    for cfg in (SYNTH_REG_CONFIG, loose_cfg):
+        res = register_ios_to_cbct(
+            sub_v,
+            sub_f,
+            (p_full["cbct_surface_vertices"], p_full["cbct_surface_faces"]),
+            fit_landmarks_ios=p_sub["fit_landmarks_ios"],
+            fit_landmarks_cbct=p_sub["fit_landmarks_cbct"],
+            reference_tooth_count=None,
+            config=cfg,
+        )
+        assert_rigid(res.transform_ios_to_cbct)
+        assert res.gate.passed is False
+        assert "target_coverage_ratio" in res.gate.failed_gates
+        cov = res.gate.metrics.get("target_coverage_ratio")
+        assert isinstance(cov, float) and cov < cfg.min_landmark_spread_ratio
+
+
+def test_tightly_clustered_landmarks_on_single_tooth_fail_relative_spread_gate():
+    """Full IOS nhưng 4 landmark gom cục trên 1 răng (<10% bán kính cung) phải fail landmark_spread_ratio."""
+    p = make_ios_cbct_phantom(noise_sd_mm=0.05, missing_teeth=(), seed=4)
+    n_per_v = len(p["cbct_surface_vertices"]) // 12
+    tooth0_cbct = p["cbct_surface_vertices"][:n_per_v]
+    c0 = tooth0_cbct.mean(axis=0)
+    # 4 mốc tạo hình vuông 2 mm x 2 mm trên răng 0 -> tỷ số nội tại σ2/σ1 = 1.0 nhưng rất hẹp so với cung
+    lm_cbct = np.array(
+        [
+            c0 + [1.0, 1.0, 0.0],
+            c0 + [-1.0, 1.0, 0.0],
+            c0 + [-1.0, -1.0, 0.0],
+            c0 + [1.0, -1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    inv_gt = np.linalg.inv(p["gt_transform_ios_to_cbct"])
+    lm_ios = apply(inv_gt, lm_cbct)
+
+    res = register_ios_to_cbct(
+        p["ios_vertices"],
+        p["ios_faces"],
+        (p["cbct_surface_vertices"], p["cbct_surface_faces"]),
+        fit_landmarks_ios=lm_ios,
+        fit_landmarks_cbct=lm_cbct,
+        config=SYNTH_REG_CONFIG,
+    )
+    assert_rigid(res.transform_ios_to_cbct)
+    assert res.gate.passed is False
+    assert "landmark_spread_ratio" in res.gate.failed_gates
+    ext_ratio = res.gate.metrics.get("landmark_target_extent_ratio")
+    assert isinstance(ext_ratio, float) and ext_ratio < SYNTH_REG_CONFIG.min_landmark_spread_ratio
+
+
+def test_partial_4_tooth_anterior_and_posterior_arches_still_pass():
+    """Cung từng phần hợp lệ 4 răng (phía trước và phía sau) vẫn phải đạt cổng với TRE thấp."""
+    p_full = make_ios_cbct_phantom(noise_sd_mm=0.05, landmark_noise_sd_mm=0.25, missing_teeth=(), seed=0)
+    n_per_v = len(p_full["ios_vertices"]) // 12
+    n_per_f = len(p_full["ios_faces"]) // 12
+    for start in (0, 4, 8):
+        keep = set(range(start, start + 4))
+        missing = tuple(t for t in range(12) if t not in keep)
+        sub_v = p_full["ios_vertices"][start * n_per_v : (start + 4) * n_per_v].copy()
+        sub_f = p_full["ios_faces"][start * n_per_f : (start + 4) * n_per_f].copy() - start * n_per_v
+        p_sub = make_ios_cbct_phantom(
+            noise_sd_mm=0.05, landmark_noise_sd_mm=0.25, missing_teeth=missing, seed=0
+        )
+        res = register_ios_to_cbct(
+            sub_v,
+            sub_f,
+            (p_full["cbct_surface_vertices"], p_full["cbct_surface_faces"]),
+            fit_landmarks_ios=p_sub["fit_landmarks_ios"],
+            fit_landmarks_cbct=p_sub["fit_landmarks_cbct"],
+            reference_tooth_count=4,
+            config=SYNTH_REG_CONFIG,
+        )
+        assert_rigid(res.transform_ios_to_cbct)
+        assert res.gate.passed is True
+        true_tre = _rms_tre(apply(res.transform_ios_to_cbct, p_full["eval_landmarks_ios"]), p_full["eval_landmarks_cbct"])
+        assert true_tre <= 0.15
+
+
+def test_evaluate_registration_gates_target_coverage_ratio_fail_closed():
+    """evaluate_registration_gates phải fail closed khi target_coverage_ratio thấp hoặc phi hợp lệ."""
+    for bad_cov in (0.05, -0.01, 1.2, float("nan"), float("inf"), True):
+        kw = _passing_gate_kwargs()
+        kw["target_coverage_ratio"] = bad_cov
+        rep = evaluate_registration_gates(**kw)
+        assert rep.passed is False, f"target_coverage_ratio={bad_cov!r} phải fail"
+        assert "target_coverage_ratio" in rep.failed_gates
+
+    kw_ok = _passing_gate_kwargs()
+    kw_ok["target_coverage_ratio"] = 0.35
+    rep_ok = evaluate_registration_gates(**kw_ok)
+    assert rep_ok.passed is True
+    assert rep_ok.metrics["target_coverage_ratio"] == pytest.approx(0.35)
+
+
+@pytest.mark.parametrize("flip_faces", [False, True])
+def test_coplanar_landmarks_with_reflected_ios_fails_chirality_and_valid_coplanar_passes(flip_faces: bool):
+    """IOS phản chiếu gương + landmark đồng phẳng phải ra det=-1; IOS hợp lệ + landmark đồng phẳng vẫn pass."""
+    cbct_copl = np.array(
+        [[-20.0, -10.0, -15.0], [20.0, -10.0, -15.0], [15.0, 12.0, -15.0], [-15.0, 12.0, -15.0]],
+        dtype=np.float64,
+    )
+    loose_cfg = dataclasses.replace(
+        SYNTH_REG_CONFIG,
+        max_surface_rms_mm=2.0,
+        max_landmark_drift_mm=10.0,
+        min_icp_fitness=0.10,
+        max_scale_deviation=0.50,
+    )
+
+    p_ref = make_ios_cbct_phantom(reflect=True, noise_sd_mm=0.05, landmark_noise_sd_mm=0.0, seed=5)
+    inv_gt_ref = np.linalg.inv(p_ref["gt_transform_ios_to_cbct"])
+    ios_copl_ref = apply(inv_gt_ref, cbct_copl) * np.array([-1.0, 1.0, 1.0], dtype=np.float64)
+    faces_ref = p_ref["ios_faces"][:, [0, 2, 1]] if flip_faces else p_ref["ios_faces"]
+
+    res_ref = register_ios_to_cbct(
+        p_ref["ios_vertices"],
+        faces_ref,
+        (p_ref["cbct_surface_vertices"], p_ref["cbct_surface_faces"]),
+        fit_landmarks_ios=ios_copl_ref,
+        fit_landmarks_cbct=cbct_copl,
+        reference_tooth_count=p_ref["tooth_count"],
+        config=loose_cfg,
+    )
+    assert_rigid(res_ref.transform_ios_to_cbct)
+    assert res_ref.gate.passed is False
+    assert res_ref.det_rotation < -0.99
+    assert "det_rotation" in res_ref.gate.failed_gates
+
+    # Trường hợp KHÔNG phản chiếu với đúng cùng 4 mốc đồng phẳng vẫn phải PASS và TRE < 0.10 mm
+    if not flip_faces:
+        p_ok = make_ios_cbct_phantom(reflect=False, noise_sd_mm=0.05, landmark_noise_sd_mm=0.0, seed=5)
+        ios_copl_ok = apply(np.linalg.inv(p_ok["gt_transform_ios_to_cbct"]), cbct_copl)
+        res_ok = register_ios_to_cbct(
+            p_ok["ios_vertices"],
+            p_ok["ios_faces"],
+            (p_ok["cbct_surface_vertices"], p_ok["cbct_surface_faces"]),
+            fit_landmarks_ios=ios_copl_ok,
+            fit_landmarks_cbct=cbct_copl,
+            eval_landmarks_ios=p_ok["eval_landmarks_ios"],
+            eval_landmarks_cbct=p_ok["eval_landmarks_cbct"],
+            reference_tooth_count=p_ok["tooth_count"],
+            config=SYNTH_REG_CONFIG,
+        )
+        assert_rigid(res_ok.transform_ios_to_cbct)
+        assert res_ok.gate.passed is True
+        assert res_ok.det_rotation == pytest.approx(1.0, abs=1e-4)
+        assert res_ok.heldout_tre_mm is not None and res_ok.heldout_tre_mm <= 0.10
+
+
+@pytest.mark.parametrize(
+    "aniso_name,transform_3x3",
+    [
+        ("xy_1.03_0.97", np.diag([1.03, 0.97, 1.0])),
+        ("xy_0.97_1.03", np.diag([0.97, 1.03, 1.0])),
+        ("yz_1.0_1.03_0.97", np.diag([1.0, 1.03, 0.97])),
+        ("xz_1.03_1.0_0.97", np.diag([1.03, 1.0, 0.97])),
+        (
+            "rot45_shear_1.03_0.97",
+            Rotation.from_euler("z", 45.0, degrees=True).as_matrix()
+            @ np.diag([1.03, 0.97, 1.0])
+            @ Rotation.from_euler("z", -45.0, degrees=True).as_matrix(),
+        ),
+    ],
+)
+def test_anisotropic_3d_scale_variants_fail_scale_deviation_gate(
+    aniso_name: str,
+    transform_3x3: np.ndarray,
+):
+    """Co giãn dị hướng 3 trục và kéo cắt xoay 45° phải bị chặn bởi cổng scale_deviation."""
+    p = make_ios_cbct_phantom(noise_sd_mm=0.05, landmark_noise_sd_mm=0.05, missing_teeth=(6,), seed=0)
+    ios_v = p["ios_vertices"] @ transform_3x3.T
+    fit_ios = p["fit_landmarks_ios"] @ transform_3x3.T
+
+    res = register_ios_to_cbct(
+        ios_v,
+        p["ios_faces"],
+        (p["cbct_surface_vertices"], p["cbct_surface_faces"]),
+        fit_landmarks_ios=fit_ios,
+        fit_landmarks_cbct=p["fit_landmarks_cbct"],
+        reference_tooth_count=p["tooth_count"],
+        config=SYNTH_REG_CONFIG,
+    )
+    assert_rigid(res.transform_ios_to_cbct, name=aniso_name)
+    assert res.gate.passed is False, f"{aniso_name} không được phép lọt qua cổng"
+    assert "scale_deviation" in res.gate.failed_gates
+    aniso_dev = res.gate.metrics.get("anisotropic_scale_deviation")
+    assert isinstance(aniso_dev, float)
+    assert aniso_dev == pytest.approx(1.0 / 0.97 - 1.0, abs=0.005)
