@@ -102,31 +102,54 @@ _SMOOTH_SIGMA_MM = 1.2
 _SMOOTH_MIN_DOT = 0.2
 
 # PPF global voting parameters
-_PPF_N_MODEL = 300
-_PPF_N_SCENE = 160
-_PPF_N_REF = 50
+_PPF_N_MODEL = 260
+_PPF_N_SCENE = 180
+_PPF_N_REF = 65
 _PPF_D_STEP_MM = 2.0
 _PPF_D_MIN_MM = 4.0
 _PPF_D_MAX_MM = 48.0
-_PPF_ANGLE_BINS = 15
+_PPF_ANGLE_BINS = 12
 _PPF_ALPHA_BINS = 30
 _PPF_MAX_ABS_DOT1 = 0.985
 _PPF_MIN_VOTE_SCORE = 4.0
 _PPF_MIN_IMPROPER_VOTE_SCORE = 6.0
-_PPF_SCORE_CANDS = 90
-_PPF_SCORE_PTS = 250
-_PPF_SCORE_TAU_MM = 2.0
-_PPF_DEDUP_ROT_RAD = 0.25
-_PPF_DEDUP_TRANS_MM = 4.0
-_PPF_MAX_REFINE_CANDS = 8
+_PPF_TOP_PEAKS_PER_REF = 3
+_PPF_IMPROPER_PEAKS_PER_REF = 2
+_PPF_SCORE_CANDS = 180
+_PPF_SCORE_PTS = 160
+_PPF_SCORE_TAU_FINE_MM = 2.0
+_PPF_SCORE_TAU_COARSE_MM = 4.5
+_PPF_DEDUP_ROT_RAD = 0.20
+_PPF_DEDUP_TRANS_MM = 3.5
+_PPF_COARSE_BASIN_ROT_RAD = 0.08
+_PPF_COARSE_BASIN_TRANS_MM = 1.0
+_PPF_BASIN_DEDUP_ROT_RAD = 0.03
+_PPF_BASIN_DEDUP_TRANS_MM = 0.30
+_PPF_POOL_CANDS = 26
+_PPF_MAX_COARSE_REFINE_CANDS = 14
+_PPF_MAX_FINE_REFINE_CANDS = 3
+_PPF_FALLBACK_COARSE_CANDS = 10
+_PPF_MAX_TRI_PROBES = 2
+_PPF_FALLBACK_MIN_INLIER_FRAC = 0.32
+_PPF_FALLBACK_MAX_RMS_MM = 0.35
 
 # Local ICP refinement parameters
 _ICP_DENSE_MAX_PTS = 20000
-_ICP_KD_SUBSAMPLE_PTS = 450
+_ICP_COARSE_SUBSAMPLE_PTS = 240
+_ICP_KD_SUBSAMPLE_PTS = 400
+_ICP_KD_COARSE_STAGES: tuple[tuple[float, int], ...] = (
+    (8.0, 6),
+    (4.0, 8),
+)
+_ICP_KD_FINE_STAGES: tuple[tuple[float, int], ...] = (
+    (2.0, 10),
+    (1.0, 10),
+)
 _ICP_KD_STAGES: tuple[tuple[float, int], ...] = (
-    (4.0, 12),
-    (2.0, 12),
-    (1.0, 12),
+    (8.0, 6),
+    (4.0, 8),
+    (2.0, 10),
+    (1.0, 10),
 )
 _ICP_ANCHOR_KD_STAGES: tuple[tuple[float, int], ...] = (
     (6.0, 15),
@@ -134,12 +157,13 @@ _ICP_ANCHOR_KD_STAGES: tuple[tuple[float, int], ...] = (
     (1.5, 15),
     (0.8, 12),
 )
+_ICP_KD_COARSE_SHIFT_TOL_MM = 5e-3
 _ICP_KD_SHIFT_TOL_MM = 1e-3
 _ICP_TRI_PROBE_MAX_D_MM = 1.2
-_ICP_TRI_PROBE_ITERS = 10
+_ICP_TRI_PROBE_ITERS = 7
 _ICP_TRI_PROBE_TOL_MM = 5e-4
 _ICP_TRI_POLISH_MAX_D_MM = 1.0
-_ICP_TRI_POLISH_ITERS = 18
+_ICP_TRI_POLISH_ITERS = 14
 _ICP_TRI_POLISH_TOL_MM = 1e-5
 _ICP_TRI_NEAR_MARGIN_MM = 2.5
 _ICP_TRI_MIN_INLIERS = 8
@@ -149,7 +173,7 @@ _CHIRALITY_TRIGGER_RMS_MM = 0.20
 _CHIRALITY_TRIGGER_P95_MM = 0.40
 _CHIRALITY_RATIO_THRESH = 0.60
 _CHIRALITY_MAX_REFL_RMS_MM = 0.25
-_CHIRALITY_SCORE_CANDS = 60
+_CHIRALITY_SCORE_CANDS = 120
 _CHIRALITY_MAX_REFINE = 4
 _CHIRALITY_TRI_ITERS = 12
 
@@ -486,6 +510,19 @@ def _invert_rigid(mat: np.ndarray) -> np.ndarray:
     return inv
 
 
+def _fast_project_se3(mat: np.ndarray) -> np.ndarray:
+    """Fast polar projection onto SO(3) for intermediate ICP iterations (final output calls assert_rigid)."""
+    u_m, _, vt_m = np.linalg.svd(mat[:3, :3])
+    r_m = u_m @ vt_m
+    if float(np.linalg.det(r_m)) < 0.0:
+        u_m[:, 2] = -u_m[:, 2]
+        r_m = u_m @ vt_m
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = r_m
+    out[:3, 3] = mat[:3, 3]
+    return out
+
+
 def _safe_orthonormalize_se3(mat: np.ndarray, *, name: str) -> np.ndarray:
     try:
         return _orthonormalize_se3(mat, name=name)
@@ -499,20 +536,48 @@ def _safe_orthonormalize_se3(mat: np.ndarray, *, name: str) -> np.ndarray:
 
 
 def _fps_indices(pts: np.ndarray, k: int) -> np.ndarray:
-    """Deterministic SE(3)-invariant farthest point sampling starting farthest from centroid."""
+    """Canonical SE(3)-invariant farthest point sampling with geometric tie-breaking."""
     n = len(pts)
-    if k >= n:
-        return np.arange(n, dtype=np.int64)
-    if k <= 0:
+    if k <= 0 or n == 0:
         return np.empty((0,), dtype=np.int64)
     centroid = np.mean(pts, axis=0)
     d0 = np.sum((pts - centroid[None, :]) ** 2, axis=1)
+    if k >= n:
+        # Canonical descending-radius order so full selection is also vertex-order invariant
+        return np.argsort(-d0, kind="stable").astype(np.int64)
+
     first = int(np.argmax(d0))
+    max_d0 = float(d0[first])
+    tol0 = 1e-12 * max(max_d0, 1.0)
+    d0_check = d0.copy()
+    d0_check[first] = -1.0
+    if float(np.max(d0_check)) >= max_d0 - tol0:
+        ties = np.flatnonzero(d0 >= max_d0 - tol0)
+        best_sc = -1.0
+        for t in ties:
+            sc = float(np.mean(np.linalg.norm(pts - pts[int(t) : int(t) + 1], axis=1)))
+            if sc > best_sc:
+                best_sc = sc
+                first = int(t)
+
     sel = np.empty(k, dtype=np.int64)
     sel[0] = first
     min_d2 = np.sum((pts - pts[first : first + 1]) ** 2, axis=1)
     for i in range(1, k):
         nxt = int(np.argmax(min_d2))
+        max_m = float(min_d2[nxt])
+        tol_m = 1e-12 * max(max_m, 1.0)
+        min_d2[nxt] = -1.0
+        if float(np.max(min_d2)) >= max_m - tol_m:
+            min_d2[nxt] = max_m
+            ties = np.flatnonzero(min_d2 >= max_m - tol_m)
+            sub_d0 = d0[ties]
+            sel_pts = pts[sel[:i]]
+            sub_sel_d = np.mean(np.linalg.norm(pts[ties, None, :] - sel_pts[None, :, :], axis=2), axis=1)
+            ord_t = np.lexsort((-sub_sel_d, -sub_d0))
+            nxt = int(ties[int(ord_t[0])])
+        else:
+            min_d2[nxt] = max_m
         sel[i] = nxt
         d2 = np.sum((pts - pts[nxt : nxt + 1]) ** 2, axis=1)
         np.minimum(min_d2, d2, out=min_d2)
@@ -548,26 +613,62 @@ def _smooth_normals(
 
 def _dense_surface_samples(
     vertices: np.ndarray,
+    faces: np.ndarray,
     vertex_normals: np.ndarray,
     accel: _MeshQueryAccel,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build deterministic on-surface oriented samples for fast KD-tree ICP & scale checks."""
-    if len(vertices) >= _ICP_DENSE_MAX_PTS:
-        step = max(1, len(vertices) // _ICP_DENSE_MAX_PTS)
-        return vertices[::step], vertex_normals[::step]
+    """Build unique, face/vertex-order-invariant on-surface oriented samples for KD-tree ICP.
 
-    m01 = 0.5 * (accel.v0 + accel.v1)
-    m12 = 0.5 * (accel.v1 + accel.v2)
-    m20 = 0.5 * (accel.v2 + accel.v0)
-    pts = np.vstack((vertices, accel.centroids, m01, m12, m20))
-    nrms = np.vstack(
-        (vertex_normals, accel.unit_normals, accel.unit_normals, accel.unit_normals, accel.unit_normals)
-    )
-    if len(pts) > _ICP_DENSE_MAX_PTS:
-        step = max(1, len(pts) // _ICP_DENSE_MAX_PTS)
-        pts = pts[::step]
-        nrms = nrms[::step]
-    return pts, nrms
+    Shared mesh edges are deduplicated with area-weighted averaged incident triangle normals
+    so ``cKDTree.query(..., k=1)`` never suffers normal-tie ambiguity across platforms or
+    face/vertex permutations.
+    """
+    n_v = len(vertices)
+    if n_v > _ICP_DENSE_MAX_PTS:
+        centroid = np.mean(vertices, axis=0)
+        d0 = np.sum((vertices - centroid[None, :]) ** 2, axis=1)
+        order = np.argsort(d0, kind="stable")
+        pick = order[np.linspace(0, n_v - 1, _ICP_DENSE_MAX_PTS, dtype=np.int64)]
+        return vertices[pick], vertex_normals[pick]
+
+    n_f = len(faces)
+    if n_f == 0:
+        return vertices, vertex_normals
+
+    e01 = faces[:, [0, 1]]
+    e12 = faces[:, [1, 2]]
+    e20 = faces[:, [2, 0]]
+    all_e = np.sort(np.concatenate((e01, e12, e20), axis=0), axis=1)
+    tri_ids = np.tile(np.arange(n_f, dtype=np.int64), 3)
+    if n_v < (1 << 32):
+        ekeys = (all_e[:, 0].astype(np.uint64) << np.uint64(32)) | all_e[:, 1].astype(np.uint64)
+        _, uniq_first, inv = np.unique(ekeys, return_index=True, return_inverse=True)
+        uniq_e = all_e[uniq_first]
+    else:
+        uniq_e, uniq_first, inv = np.unique(all_e, axis=0, return_index=True, return_inverse=True)
+
+    n_edges = len(uniq_e)
+    if n_v + n_f + n_edges <= _ICP_DENSE_MAX_PTS:
+        edge_mid = 0.5 * (vertices[uniq_e[:, 0]] + vertices[uniq_e[:, 1]])
+        face_an = accel.unit_normals * accel.areas[:, None]
+        edge_n = np.zeros((n_edges, 3), dtype=np.float64)
+        np.add.at(edge_n, inv, face_an[tri_ids])
+        en_norm = np.linalg.norm(edge_n, axis=1, keepdims=True)
+        ok = en_norm[:, 0] > 1e-12
+        edge_n[ok] /= en_norm[ok]
+        if not np.all(ok):
+            edge_n[~ok] = accel.unit_normals[tri_ids[uniq_first[~ok]]]
+        pts = np.vstack((vertices, accel.centroids, edge_mid))
+        nrms = np.vstack((vertex_normals, accel.unit_normals, edge_n))
+        return pts, nrms
+
+    if n_v + n_f <= _ICP_DENSE_MAX_PTS:
+        return (
+            np.vstack((vertices, accel.centroids)),
+            np.vstack((vertex_normals, accel.unit_normals)),
+        )
+
+    return vertices, vertex_normals
 
 
 def _align_normals_to_x(normals: np.ndarray) -> np.ndarray:
@@ -606,8 +707,15 @@ def _ppf_propose_candidates(
     scene_normals: np.ndarray,
     model_pts: np.ndarray,
     model_normals: np.ndarray,
+    *,
+    bin_offset: float = 0.0,
+    collect_improper: bool = False,
 ) -> tuple[list[tuple[float, np.ndarray]], list[tuple[float, np.ndarray, np.ndarray]]]:
     """Global deterministic oriented PPF voting in pure NumPy.
+
+    Uses canonical SE(3)-invariant FPS subsampling, circular non-maximum suppression
+    along the rotation angle ``alpha``, and stable deterministic tie-breaking (zero
+    ``np.argpartition`` instability across BLAS/NumPy platforms).
 
     Returns:
         ``(proper_candidates, improper_diagnostics)`` where ``proper_candidates`` are
@@ -629,6 +737,8 @@ def _ppf_propose_candidates(
     alpha_bins = _PPF_ALPHA_BINS
     a_step = math.pi / float(a_bins)
     alpha_step = (2.0 * math.pi) / float(alpha_bins)
+    max_a_bin = a_bins if bin_offset > 0.0 else (a_bins - 1)
+    a_stride = max_a_bin + 1
 
     rot_m = _align_normals_to_x(mn)
     rot_s = _align_normals_to_x(sn)
@@ -651,16 +761,16 @@ def _ppf_propose_candidates(
     dot2 = np.clip(np.einsum("ij,ij->i", mn[jj], d_hat), -1.0, 1.0)
     dot3 = np.clip(np.einsum("ij,ij->i", mn[ii], mn[jj]), -1.0, 1.0)
 
-    kd = np.floor(dist / _PPF_D_STEP_MM).astype(np.int64)
-    ka1 = np.clip(np.floor(np.arccos(dot1) / a_step).astype(np.int64), 0, a_bins - 1)
-    ka2 = np.clip(np.floor(np.arccos(dot2) / a_step).astype(np.int64), 0, a_bins - 1)
-    ka3 = np.clip(np.floor(np.arccos(dot3) / a_step).astype(np.int64), 0, a_bins - 1)
-    keys = ((kd * a_bins + ka1) * a_bins + ka2) * a_bins + ka3
+    kd = np.floor(dist / _PPF_D_STEP_MM + bin_offset).astype(np.int64)
+    ka1 = np.clip(np.floor(np.arccos(dot1) / a_step + bin_offset).astype(np.int64), 0, max_a_bin)
+    ka2 = np.clip(np.floor(np.arccos(dot2) / a_step + bin_offset).astype(np.int64), 0, max_a_bin)
+    ka3 = np.clip(np.floor(np.arccos(dot3) / a_step + bin_offset).astype(np.int64), 0, max_a_bin)
+    keys = ((kd * a_stride + ka1) * a_stride + ka2) * a_stride + ka3
 
     q_m = np.einsum("nij,nj->ni", rot_m[ii], diff)
     gamma_m = np.arctan2(-q_m[:, 2], q_m[:, 1])
 
-    order = np.argsort(keys, kind="mergesort")
+    order = np.argsort(keys, kind="stable")
     keys_s = keys[order]
     mi_s = ii[order]
     mj_s = jj[order]
@@ -668,13 +778,13 @@ def _ppf_propose_candidates(
     ukeys, ustarts, ucounts = np.unique(keys_s, return_index=True, return_counts=True)
 
     ref_indices = _fps_indices(sp, min(_PPF_N_REF, n_s))
-    proper_cands: list[tuple[float, np.ndarray]] = []
-    improper_cands: list[tuple[float, np.ndarray, np.ndarray]] = []
+    proper_raw: list[tuple[float, float, int, int, int, np.ndarray]] = []
+    improper_raw: list[tuple[float, float, int, int, int, np.ndarray, np.ndarray]] = []
 
     all_s = np.arange(n_s, dtype=np.int64)
     n_bins_total = n_m * alpha_bins
 
-    for r_val in ref_indices:
+    for r_pos, r_val in enumerate(ref_indices):
         r = int(r_val)
         other = all_s[all_s != r]
         sdiff = sp[other] - sp[r]
@@ -698,11 +808,11 @@ def _ppf_propose_candidates(
         sdot2 = np.clip(np.einsum("ij,ij->i", sn[other], sd_hat), -1.0, 1.0)
         sdot3 = np.clip(sn[other] @ sn[r], -1.0, 1.0)
 
-        skd = np.floor(sdist / _PPF_D_STEP_MM).astype(np.int64)
-        ska1 = np.clip(np.floor(np.arccos(sdot1) / a_step).astype(np.int64), 0, a_bins - 1)
-        ska2 = np.clip(np.floor(np.arccos(sdot2) / a_step).astype(np.int64), 0, a_bins - 1)
-        ska3 = np.clip(np.floor(np.arccos(sdot3) / a_step).astype(np.int64), 0, a_bins - 1)
-        skeys = ((skd * a_bins + ska1) * a_bins + ska2) * a_bins + ska3
+        skd = np.floor(sdist / _PPF_D_STEP_MM + bin_offset).astype(np.int64)
+        ska1 = np.clip(np.floor(np.arccos(sdot1) / a_step + bin_offset).astype(np.int64), 0, max_a_bin)
+        ska2 = np.clip(np.floor(np.arccos(sdot2) / a_step + bin_offset).astype(np.int64), 0, max_a_bin)
+        ska3 = np.clip(np.floor(np.arccos(sdot3) / a_step + bin_offset).astype(np.int64), 0, max_a_bin)
+        skeys = ((skd * a_stride + ska1) * a_stride + ska2) * a_stride + ska3
 
         qs = sdiff @ rot_s[r].T
         gamma_s = np.arctan2(-qs[:, 2], qs[:, 1])
@@ -736,55 +846,79 @@ def _ppf_propose_candidates(
         votes = np.bincount(m_hits * alpha_bins + ab, minlength=n_bins_total)
         v2d = votes.reshape(n_m, alpha_bins).astype(np.float64)
         v_sm = v2d + 0.5 * np.roll(v2d, 1, axis=1) + 0.5 * np.roll(v2d, -1, axis=1)
-        flat_sm = v_sm.ravel()
+        is_peak = (
+            (v_sm >= _PPF_MIN_VOTE_SCORE)
+            & (v_sm >= np.roll(v_sm, 1, axis=1))
+            & (v_sm >= np.roll(v_sm, -1, axis=1))
+        )
+        peak_flat = np.flatnonzero(is_peak.ravel())
+        if len(peak_flat) > 0:
+            flat_sm = v_sm.ravel()
+            flat_raw = v2d.ravel()
+            p_scores = flat_sm[peak_flat]
+            p_raw = flat_raw[peak_flat]
+            ord_p = np.lexsort((peak_flat, -p_raw, -p_scores))
+            for fb_val in peak_flat[ord_p[:_PPF_TOP_PEAKS_PER_REF]]:
+                fb = int(fb_val)
+                vscore = float(flat_sm[fb])
+                raw_v = float(flat_raw[fb])
+                m_best = fb // alpha_bins
+                ab_best = fb % alpha_bins
+                ang = (float(ab_best) + 0.5) * alpha_step
+                ca, sa = math.cos(ang), math.sin(ang)
+                rx = np.array([[1.0, 0.0, 0.0], [0.0, ca, -sa], [0.0, sa, ca]], dtype=np.float64)
+                r_mat = rot_m[m_best].T @ rx @ rot_s[r]
+                t_vec = mp[m_best] - r_mat @ sp[r]
+                t_mat = np.eye(4, dtype=np.float64)
+                t_mat[:3, :3] = r_mat
+                t_mat[:3, 3] = t_vec
+                proper_raw.append(
+                    (vscore, raw_v, r_pos, m_best, ab_best, _fast_project_se3(t_mat))
+                )
 
-        k_top = min(2, len(flat_sm))
-        top_bins = np.argpartition(flat_sm, -k_top)[-k_top:]
-        top_bins = top_bins[np.argsort(-flat_sm[top_bins], kind="mergesort")]
-        for fb_val in top_bins:
-            fb = int(fb_val)
-            vscore = float(flat_sm[fb])
-            if vscore < _PPF_MIN_VOTE_SCORE:
-                continue
-            m_best = fb // alpha_bins
-            ab_best = fb % alpha_bins
-            ang = (float(ab_best) + 0.5) * alpha_step
-            ca, sa = math.cos(ang), math.sin(ang)
-            rx = np.array([[1.0, 0.0, 0.0], [0.0, ca, -sa], [0.0, sa, ca]], dtype=np.float64)
-            r_mat = rot_m[m_best].T @ rx @ rot_s[r]
-            t_vec = mp[m_best] - r_mat @ sp[r]
-            t_mat = np.eye(4, dtype=np.float64)
-            t_mat[:3, :3] = r_mat
-            t_mat[:3, 3] = t_vec
-            proper_cands.append((vscore, _safe_orthonormalize_se3(t_mat, name="ppf_cand")))
-
-        # 2. Improper O(3)\SO(3) diagnostic voting: beta = (gamma_s + gamma_m) mod 2pi
+        # 2. Improper O(3)\SO(3) diagnostic voting (only computed when chirality check needs it)
+        if not collect_improper:
+            continue
         beta = (rep_gs + gm_hits) % (2.0 * math.pi)
         bb = np.floor(beta / alpha_step).astype(np.int64) % alpha_bins
         ivotes = np.bincount(m_hits * alpha_bins + bb, minlength=n_bins_total)
         iv2d = ivotes.reshape(n_m, alpha_bins).astype(np.float64)
         iv_sm = iv2d + 0.5 * np.roll(iv2d, 1, axis=1) + 0.5 * np.roll(iv2d, -1, axis=1)
-        iflat_sm = iv_sm.ravel()
-        ibest = int(np.argmax(iflat_sm))
-        iscore = float(iflat_sm[ibest])
-        if iscore >= _PPF_MIN_IMPROPER_VOTE_SCORE:
-            im_best = ibest // alpha_bins
-            ib_best = ibest % alpha_bins
-            d_bin = np.abs(bb - ib_best)
-            in_bin = (m_hits == im_best) & ((d_bin <= 1) | (d_bin >= alpha_bins - 1))
-            if int(np.sum(in_bin)) >= 4:
-                src_pair = np.vstack((sp[r : r + 1], sp[rep_s_other[in_bin]]))
-                dst_pair = np.vstack((mp[im_best : im_best + 1], mp[m_other_hits[in_bin]]))
-                src_mean = np.mean(src_pair, axis=0)
-                dst_mean = np.mean(dst_pair, axis=0)
-                u_mat, _, vt_mat = np.linalg.svd((src_pair - src_mean).T @ (dst_pair - dst_mean))
-                q_orth = vt_mat.T @ u_mat.T
-                if float(np.linalg.det(q_orth)) < -0.99:
-                    t_orth = dst_mean - q_orth @ src_mean
-                    improper_cands.append((iscore, q_orth, t_orth))
+        is_ipeak = (
+            (iv_sm >= _PPF_MIN_IMPROPER_VOTE_SCORE)
+            & (iv_sm >= np.roll(iv_sm, 1, axis=1))
+            & (iv_sm >= np.roll(iv_sm, -1, axis=1))
+        )
+        ipeak_flat = np.flatnonzero(is_ipeak.ravel())
+        if len(ipeak_flat) > 0:
+            iflat_sm = iv_sm.ravel()
+            iflat_raw = iv2d.ravel()
+            ip_scores = iflat_sm[ipeak_flat]
+            ip_raw = iflat_raw[ipeak_flat]
+            ord_ip = np.lexsort((ipeak_flat, -ip_raw, -ip_scores))
+            for ib_val in ipeak_flat[ord_ip[:_PPF_IMPROPER_PEAKS_PER_REF]]:
+                ibest = int(ib_val)
+                iscore = float(iflat_sm[ibest])
+                iraw = float(iflat_raw[ibest])
+                im_best = ibest // alpha_bins
+                ib_best = ibest % alpha_bins
+                d_bin = np.abs(bb - ib_best)
+                in_bin = (m_hits == im_best) & ((d_bin <= 1) | (d_bin >= alpha_bins - 1))
+                if int(np.sum(in_bin)) >= 4:
+                    src_pair = np.vstack((sp[r : r + 1], sp[rep_s_other[in_bin]]))
+                    dst_pair = np.vstack((mp[im_best : im_best + 1], mp[m_other_hits[in_bin]]))
+                    src_mean = np.mean(src_pair, axis=0)
+                    dst_mean = np.mean(dst_pair, axis=0)
+                    u_mat, _, vt_mat = np.linalg.svd((src_pair - src_mean).T @ (dst_pair - dst_mean))
+                    q_orth = vt_mat.T @ u_mat.T
+                    if float(np.linalg.det(q_orth)) < -0.99:
+                        t_orth = dst_mean - q_orth @ src_mean
+                        improper_raw.append((iscore, iraw, r_pos, im_best, ib_best, q_orth, t_orth))
 
-    proper_cands.sort(key=lambda item: -item[0])
-    improper_cands.sort(key=lambda item: -item[0])
+    proper_raw.sort(key=lambda item: (-item[0], -item[1], item[2], item[3], item[4]))
+    improper_raw.sort(key=lambda item: (-item[0], -item[1], item[2], item[3], item[4]))
+    proper_cands = [(item[0], item[5]) for item in proper_raw]
+    improper_cands = [(item[0], item[5], item[6]) for item in improper_raw]
     return proper_cands, improper_cands
 
 
@@ -813,7 +947,7 @@ def _centered_point_to_plane_step(
     out = np.eye(4, dtype=np.float64)
     out[:3, :3] = r_d
     out[:3, 3] = (origin - r_d @ origin) + delta_c[:3, 3]
-    return _safe_orthonormalize_se3(out, name="icp_centered_delta")
+    return out
 
 
 def _icp_kd_refine(
@@ -825,6 +959,7 @@ def _icp_kd_refine(
     t_init: np.ndarray,
     *,
     stages: tuple[tuple[float, int], ...] = _ICP_KD_STAGES,
+    shift_tol_mm: float = _ICP_KD_SHIFT_TOL_MM,
 ) -> np.ndarray:
     """Multi-stage IRLS point-to-plane ICP on dense surface points (reuses ivn.reg)."""
     t_cur = t_init.copy()
@@ -850,14 +985,40 @@ def _icp_kd_refine(
             r_plane = np.einsum("ij,ij->i", q_in - p_in, n_in)
             weights = _compute_irls_weights(r_plane, use_tukey=use_tukey)
             delta = _centered_point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_d)
-            t_next = _safe_orthonormalize_se3(delta @ t_cur, name="icp_kd")
+            t_next = _fast_project_se3(delta @ t_cur)
 
             p_next = src_pts @ t_next[:3, :3].T + t_next[:3, 3][None, :]
             max_shift = float(np.max(np.linalg.norm(p_next - p_cur, axis=1)))
             t_cur = t_next
-            if max_shift < _ICP_KD_SHIFT_TOL_MM:
+            if max_shift < shift_tol_mm:
                 break
-    return t_cur
+    return _safe_orthonormalize_se3(t_cur, name="icp_kd")
+
+
+def _surface_tangent_normals(
+    p_cur: np.ndarray,
+    q_pts: np.ndarray,
+    dists: np.ndarray,
+    tri_normals: np.ndarray,
+) -> np.ndarray:
+    """Continuous outward surface-distance normals eliminating flat-triangle edge limit cycles.
+
+    At face-interior closest points, ``(q - p) / ||q - p||`` is exact parallel to
+    ``tri_normals`` (preserving zero chordal bias and ``1e-14 mm`` clean convergence).
+    At shared mesh edges/vertices, it equals the exact continuous gradient direction of
+    ``dist(p, mesh)``, independent of face ordering and free of crease normal jumps.
+    """
+    n_eff = tri_normals.copy()
+    far = dists >= 1e-6
+    if np.any(far):
+        v_dir = (q_pts[far] - p_cur[far]) / dists[far, None]
+        proj = np.einsum("ij,ij->i", v_dir, tri_normals[far])
+        use_grad = np.abs(proj) >= 0.30
+        if np.any(use_grad):
+            sgn = np.where(proj[use_grad] >= 0.0, 1.0, -1.0)
+            far_idx = np.flatnonzero(far)[use_grad]
+            n_eff[far_idx] = sgn[:, None] * v_dir[use_grad]
+    return n_eff
 
 
 def _icp_tri_refine(
@@ -870,17 +1031,19 @@ def _icp_tri_refine(
     max_iters: int,
     shift_tol_mm: float,
 ) -> np.ndarray:
-    """Exact point-to-triangle IRLS point-to-plane ICP (zero vertex-chordal bias)."""
+    """Monotone damped exact point-to-triangle IRLS ICP (zero chordal bias, zero limit cycles)."""
     t_cur = t_init.copy()
-    for _ in range(max_iters):
-        r_cur = t_cur[:3, :3]
-        tr_cur = t_cur[:3, 3]
-        p_cur = src_pts @ r_cur.T + tr_cur[None, :]
-        n_cur = src_normals @ r_cur.T
+    r_cur = t_cur[:3, :3]
+    tr_cur = t_cur[:3, 3]
+    p_cur = src_pts @ r_cur.T + tr_cur[None, :]
+    n_cur = src_normals @ r_cur.T
+    dists, q_pts, tri_ids = arch_accel.closest_points_with_tri(p_cur)
+    q_nrm = _surface_tangent_normals(p_cur, q_pts, dists, arch_accel.unit_normals[tri_ids])
+    cos_ang = np.einsum("ij,ij->i", n_cur, q_nrm)
+    max_d2 = max_dist_mm * max_dist_mm
+    cur_loss = float(np.mean(np.where(cos_ang >= _MIN_NORMAL_AGREEMENT, np.minimum(dists * dists, max_d2), max_d2)))
 
-        dists, q_pts, tri_ids = arch_accel.closest_points_with_tri(p_cur)
-        q_nrm = arch_accel.unit_normals[tri_ids]
-        cos_ang = np.einsum("ij,ij->i", n_cur, q_nrm)
+    for _ in range(max_iters):
         valid = (dists < max_dist_mm) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
         if int(np.sum(valid)) < _ICP_TRI_MIN_INLIERS:
             break
@@ -890,15 +1053,264 @@ def _icp_tri_refine(
         n_in = q_nrm[valid]
         r_plane = np.einsum("ij,ij->i", q_in - p_in, n_in)
         weights = _compute_irls_weights(r_plane, use_tukey=True)
-        delta = _centered_point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_dist_mm)
-        t_next = _safe_orthonormalize_se3(delta @ t_cur, name="icp_tri")
+        origin = np.mean(p_in, axis=0)
+        delta_c = _point_to_plane_step(
+            p_in - origin[None, :],
+            q_in - origin[None, :],
+            n_in,
+            weights,
+            max_trans_mm=2.0 * max_dist_mm,
+        )
+        r_full = delta_c[:3, :3]
+        rotvec_full = Rotation.from_matrix(r_full).as_rotvec()
+        t_full = delta_c[:3, 3]
 
-        p_next = src_pts @ t_next[:3, :3].T + t_next[:3, 3][None, :]
-        max_shift = float(np.max(np.linalg.norm(p_next - p_cur, axis=1)))
-        t_cur = t_next
-        if max_shift < shift_tol_mm:
+        # Monotone backtracking line search prevents noisy edge-flip oscillations
+        accepted = False
+        step_scale = 1.0
+        for _bt in range(2):
+            if step_scale == 1.0:
+                r_d = r_full
+                dt_c = t_full
+            else:
+                r_d = Rotation.from_rotvec(step_scale * rotvec_full).as_matrix()
+                dt_c = step_scale * t_full
+            delta = np.eye(4, dtype=np.float64)
+            delta[:3, :3] = r_d
+            delta[:3, 3] = (origin - r_d @ origin) + dt_c
+            t_cand = _fast_project_se3(delta @ t_cur)
+
+            p_cand = src_pts @ t_cand[:3, :3].T + t_cand[:3, 3][None, :]
+            n_cand = src_normals @ t_cand[:3, :3].T
+            d_cand, q_cand, tid_cand = arch_accel.closest_points_with_tri(p_cand)
+            qn_cand = _surface_tangent_normals(p_cand, q_cand, d_cand, arch_accel.unit_normals[tid_cand])
+            ca_cand = np.einsum("ij,ij->i", n_cand, qn_cand)
+            cand_loss = float(
+                np.mean(np.where(ca_cand >= _MIN_NORMAL_AGREEMENT, np.minimum(d_cand * d_cand, max_d2), max_d2))
+            )
+            if cand_loss <= cur_loss + 1e-12:
+                max_shift = float(np.max(np.linalg.norm(p_cand - p_cur, axis=1)))
+                loss_drop = cur_loss - cand_loss
+                t_cur = t_cand
+                p_cur = p_cand
+                n_cur = n_cand
+                dists = d_cand
+                q_pts = q_cand
+                q_nrm = qn_cand
+                cos_ang = ca_cand
+                cur_loss = cand_loss
+                accepted = True
+                if max_shift < shift_tol_mm or (
+                    cur_loss > 1e-10 and loss_drop < 1e-7 * cur_loss and max_shift < 1e-4
+                ):
+                    return _safe_orthonormalize_se3(t_cur, name="icp_tri")
+                break
+            step_scale *= 0.5
+
+        if not accepted:
             break
-    return t_cur
+    return _safe_orthonormalize_se3(t_cur, name="icp_tri")
+
+
+def _score_coarse_candidates(
+    proper_cands: list[tuple[float, np.ndarray]],
+    ep: np.ndarray,
+    en: np.ndarray,
+    arch_dense_normals: np.ndarray,
+    arch_tree: cKDTree,
+    *,
+    max_cands: int = _PPF_SCORE_CANDS,
+) -> list[tuple[float, int, np.ndarray]]:
+    """Vectorized dual-scale coarse surface scoring so globally aligned PPF poses outrank 1-tooth shifts."""
+    batch = proper_cands[:max_cands]
+    if not batch:
+        return []
+    m_cands = len(batch)
+    n_pts = len(ep)
+    rots = np.stack([t_c[:3, :3] for _, t_c in batch], axis=0)  # (M, 3, 3)
+    trans = np.stack([t_c[:3, 3] for _, t_c in batch], axis=0)  # (M, 3)
+    all_pc = np.einsum("nj,mij->mni", ep, rots) + trans[:, None, :]
+    all_nc = np.einsum("nj,mij->mni", en, rots)
+
+    dists_flat, idx_flat = arch_tree.query(all_pc.reshape(-1, 3), k=1)
+    dists = dists_flat.reshape(m_cands, n_pts)
+    q_nrm = arch_dense_normals[idx_flat].reshape(m_cands, n_pts, 3)
+    cos_ang = np.einsum("mni,mni->mn", all_nc, q_nrm)
+    ang_ok = cos_ang >= _MIN_NORMAL_AGREEMENT
+
+    tau_f = _PPF_SCORE_TAU_FINE_MM
+    tau_c = _PPF_SCORE_TAU_COARSE_MM
+    v_f = (dists < tau_f) & ang_ok
+    v_c = (dists < tau_c) & ang_ok
+    sc_f = np.sum(np.where(v_f, 1.0 - (dists / tau_f) ** 2, 0.0), axis=1)
+    sc_c = np.sum(np.where(v_c, 1.0 - (dists / tau_c) ** 2, 0.0), axis=1)
+    totals = 0.5 * sc_f + 0.5 * sc_c
+
+    scored: list[tuple[float, int, np.ndarray]] = [
+        (float(totals[cand_i]), cand_i, batch[cand_i][1]) for cand_i in range(m_cands)
+    ]
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return scored
+
+
+def _dedup_se3_poses(
+    scored: list[tuple[float, int, np.ndarray]],
+    bite_centroid: np.ndarray,
+    *,
+    max_cands: int,
+    rot_rad: float,
+    trans_mm: float,
+    existing_poses: list[np.ndarray] | None = None,
+    existing_centroids: list[np.ndarray] | None = None,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Deduplicate SE(3) poses using exact trace rotation threshold & bite-centroid shift."""
+    chosen: list[np.ndarray] = []
+    chosen_centroids: list[np.ndarray] = []
+    ref_rots = [t_p[:3, :3] for t_p in existing_poses] if existing_poses is not None else []
+    ref_centroids = list(existing_centroids) if existing_centroids is not None else []
+    # For proper rotations R1, R2 in SO(3): tr(R1 R2^T) = 1 + 2 cos(theta)
+    trace_thresh = 1.0 + 2.0 * math.cos(rot_rad)
+    trans_thresh_sq = trans_mm * trans_mm
+    for _, _, t_cand in scored:
+        if len(chosen) >= max_cands:
+            break
+        r_cand = t_cand[:3, :3]
+        c_cand = r_cand @ bite_centroid + t_cand[:3, 3]
+        is_dup = False
+        for r_prev, c_prev in zip(ref_rots, ref_centroids):
+            dc = c_cand - c_prev
+            if float(dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]) < trans_thresh_sq:
+                tr_val = float(np.einsum("ij,ij->", r_cand, r_prev))
+                if tr_val > trace_thresh:
+                    is_dup = True
+                    break
+        if not is_dup:
+            chosen.append(t_cand)
+            chosen_centroids.append(c_cand)
+            ref_rots.append(r_cand)
+            ref_centroids.append(c_cand)
+    return chosen, chosen_centroids
+
+
+def _refine_and_probe_batch(
+    cand_poses: list[np.ndarray],
+    cp: np.ndarray,
+    cnr: np.ndarray,
+    ip: np.ndarray,
+    inr: np.ndarray,
+    bite_centroid: np.ndarray,
+    arch_accel: _MeshQueryAccel,
+    arch_dense_pts: np.ndarray,
+    arch_dense_normals: np.ndarray,
+    arch_tree: cKDTree,
+    *,
+    inlier_dist_mm: float,
+) -> tuple[float, np.ndarray, float, float, list[np.ndarray], list[np.ndarray]]:
+    """Two-stage KD-ICP funnel (coarse capture -> deduplicated fine refine -> Tri-ICP probe)."""
+    kd_tau = max(1.2, 1.5 * inlier_dist_mm)
+    coarse_tau = max(2.5, 3.0 * inlier_dist_mm)
+
+    # Stage A: fast wide-capture KD-ICP across all diverse candidates on coarse subsample
+    coarse_refined: list[tuple[float, int, np.ndarray]] = []
+    for idx_c, t_cand in enumerate(cand_poses):
+        t_c = _icp_kd_refine(
+            cp,
+            cnr,
+            arch_dense_pts,
+            arch_dense_normals,
+            arch_tree,
+            t_cand,
+            stages=_ICP_KD_COARSE_STAGES,
+            shift_tol_mm=_ICP_KD_COARSE_SHIFT_TOL_MM,
+        )
+        pc = cp @ t_c[:3, :3].T + t_c[:3, 3][None, :]
+        nc = cnr @ t_c[:3, :3].T
+        dists, q_idx = arch_tree.query(pc, k=1)
+        cos_ang = np.einsum("ij,ij->i", nc, arch_dense_normals[q_idx])
+        valid = (dists < coarse_tau) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+        score = float(np.sum(1.0 - (dists[valid] / coarse_tau) ** 2)) if np.any(valid) else 0.0
+        coarse_refined.append((score, idx_c, t_c))
+    coarse_refined.sort(key=lambda item: (-item[0], item[1]))
+
+    # Deduplicate Stage-A basins before fine KD-ICP so we only refine distinct local minima
+    fine_seeds, _ = _dedup_se3_poses(
+        coarse_refined,
+        bite_centroid,
+        max_cands=_PPF_MAX_FINE_REFINE_CANDS,
+        rot_rad=_PPF_COARSE_BASIN_ROT_RAD,
+        trans_mm=_PPF_COARSE_BASIN_TRANS_MM,
+    )
+    if not fine_seeds:
+        fine_seeds = [coarse_refined[0][2]]
+
+    # Stage B: fine IRLS Tukey KD-ICP on top distinct Stage-A basins
+    refined: list[tuple[float, int, np.ndarray]] = []
+    for idx_f, t_seed in enumerate(fine_seeds):
+        t_ref = _icp_kd_refine(
+            ip,
+            inr,
+            arch_dense_pts,
+            arch_dense_normals,
+            arch_tree,
+            t_seed,
+            stages=_ICP_KD_FINE_STAGES,
+            shift_tol_mm=_ICP_KD_SHIFT_TOL_MM,
+        )
+        pc = ip @ t_ref[:3, :3].T + t_ref[:3, 3][None, :]
+        nc = inr @ t_ref[:3, :3].T
+        dists, q_idx = arch_tree.query(pc, k=1)
+        cos_ang = np.einsum("ij,ij->i", nc, arch_dense_normals[q_idx])
+        valid = (dists < kd_tau) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+        score = float(np.sum(1.0 - (dists[valid] / kd_tau) ** 2)) if np.any(valid) else 0.0
+        refined.append((score, idx_f, t_ref))
+    refined.sort(key=lambda item: (-item[0], item[1]))
+
+    # Deduplicate Stage-B converged basins before exact point-to-triangle probe
+    top_kd_score = refined[0][0]
+    competitive_refined = [
+        item for item in refined if item[0] >= 0.85 * top_kd_score
+    ] or refined[:1]
+    distinct_basins, distinct_centroids = _dedup_se3_poses(
+        competitive_refined,
+        bite_centroid,
+        max_cands=_PPF_MAX_TRI_PROBES,
+        rot_rad=_PPF_BASIN_DEDUP_ROT_RAD,
+        trans_mm=_PPF_BASIN_DEDUP_TRANS_MM,
+    )
+    if not distinct_basins:
+        distinct_basins = [refined[0][2]]
+        distinct_centroids = [refined[0][2][:3, :3] @ bite_centroid + refined[0][2][:3, 3]]
+
+    # Stage C: exact point-to-triangle probe & post-ICP winner selection
+    probe_tau = max(inlier_dist_mm, 0.8)
+    best_sc = -1.0
+    best_t = distinct_basins[0]
+    best_frac = 0.0
+    best_rms = float("inf")
+    for t_ref in distinct_basins:
+        t_p = _icp_tri_refine(
+            ip,
+            inr,
+            arch_accel,
+            t_ref,
+            max_dist_mm=max(_ICP_TRI_PROBE_MAX_D_MM, 1.5 * inlier_dist_mm),
+            max_iters=_ICP_TRI_PROBE_ITERS,
+            shift_tol_mm=_ICP_TRI_PROBE_TOL_MM,
+        )
+        pc = ip @ t_p[:3, :3].T + t_p[:3, 3][None, :]
+        nc = inr @ t_p[:3, :3].T
+        dists, _, tri_ids = arch_accel.closest_points_with_tri(pc)
+        cos_ang = np.einsum("ij,ij->i", nc, arch_accel.unit_normals[tri_ids])
+        valid = (dists < probe_tau) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+        sc = float(np.sum(1.0 - (dists[valid] / probe_tau) ** 2)) if np.any(valid) else 0.0
+        if sc > best_sc:
+            best_sc = sc
+            best_t = t_p
+            strict_in = (dists <= inlier_dist_mm) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+            best_frac = float(np.mean(strict_in))
+            best_rms = float(np.sqrt(np.mean(dists[strict_in] ** 2))) if np.any(strict_in) else float("inf")
+
+    return best_sc, best_t, best_frac, best_rms, distinct_basins, distinct_centroids
 
 
 def _align_bite_subset_to_arch(
@@ -954,85 +1366,107 @@ def _align_bite_subset_to_arch(
         bite_normals_sm,
         arch_accel.centroids,
         arch_cent_n_sm,
+        bin_offset=0.0,
     )
     if not proper_cands:
-        return np.eye(4, dtype=np.float64), improper_cands
+        proper_cands, improper_cands = _ppf_propose_candidates(
+            bite_pts,
+            bite_normals_sm,
+            arch_accel.centroids,
+            arch_cent_n_sm,
+            bin_offset=0.5,
+        )
+        if not proper_cands:
+            return np.eye(4, dtype=np.float64), improper_cands
 
-    # Coarse scoring on deterministic FPS subset
     eval_idx = _fps_indices(bite_pts, min(_PPF_SCORE_PTS, len(bite_pts)))
     ep, en = bite_pts[eval_idx], bite_normals_sm[eval_idx]
-    tau = _PPF_SCORE_TAU_MM
-    scored: list[tuple[float, int, np.ndarray]] = []
-    for cand_i, (_, t_cand) in enumerate(proper_cands[:_PPF_SCORE_CANDS]):
-        pc = ep @ t_cand[:3, :3].T + t_cand[:3, 3][None, :]
-        nc = en @ t_cand[:3, :3].T
-        dists, idx = arch_tree.query(pc, k=1)
-        cos_ang = np.einsum("ij,ij->i", nc, arch_dense_normals[idx])
-        valid = (dists < tau) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
-        score = float(np.sum(1.0 - (dists[valid] / tau) ** 2)) if np.any(valid) else 0.0
-        scored.append((score, cand_i, t_cand))
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    scored = _score_coarse_candidates(proper_cands, ep, en, arch_dense_normals, arch_tree)
 
-    # Deduplicate distinct top poses using translation-invariant bite-centroid displacement
     bite_centroid = np.mean(bite_pts, axis=0)
-    chosen: list[np.ndarray] = []
-    chosen_centroids: list[np.ndarray] = []
-    for _, _, t_cand in scored:
-        if len(chosen) >= _PPF_MAX_REFINE_CANDS:
-            break
-        c_cand = t_cand[:3, :3] @ bite_centroid + t_cand[:3, 3]
-        is_dup = False
-        for t_prev, c_prev in zip(chosen, chosen_centroids):
-            rot_err = float(Rotation.from_matrix(t_cand[:3, :3] @ t_prev[:3, :3].T).magnitude())
-            trans_err = float(np.linalg.norm(c_cand - c_prev))
-            if rot_err < _PPF_DEDUP_ROT_RAD and trans_err < _PPF_DEDUP_TRANS_MM:
-                is_dup = True
-                break
-        if not is_dup:
-            chosen.append(t_cand)
-            chosen_centroids.append(c_cand)
-
-    if not chosen:
+    pool, pool_centroids = _dedup_se3_poses(
+        scored,
+        bite_centroid,
+        max_cands=_PPF_POOL_CANDS,
+        rot_rad=_PPF_DEDUP_ROT_RAD,
+        trans_mm=_PPF_DEDUP_TRANS_MM,
+    )
+    if not pool:
         return np.eye(4, dtype=np.float64), improper_cands
 
     icp_idx = _fps_indices(bite_pts, min(_ICP_KD_SUBSAMPLE_PTS, len(bite_pts)))
     ip, inr = bite_pts[icp_idx], bite_normals_sm[icp_idx]
-    kd_tau = max(1.2, 1.5 * inlier_dist_mm)
-    refined: list[tuple[float, int, np.ndarray]] = []
-    for idx_c, t_cand in enumerate(chosen):
-        t_ref = _icp_kd_refine(ip, inr, arch_dense_pts, arch_dense_normals, arch_tree, t_cand)
-        pc = ip @ t_ref[:3, :3].T + t_ref[:3, 3][None, :]
-        nc = inr @ t_ref[:3, :3].T
-        dists, q_idx = arch_tree.query(pc, k=1)
-        cos_ang = np.einsum("ij,ij->i", nc, arch_dense_normals[q_idx])
-        valid = (dists < kd_tau) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
-        score = float(np.sum(1.0 - (dists[valid] / kd_tau) ** 2)) if np.any(valid) else 0.0
-        refined.append((score, idx_c, t_ref))
-    refined.sort(key=lambda item: (-item[0], item[1]))
+    c_n = min(_ICP_COARSE_SUBSAMPLE_PTS, len(ip))
+    cp, cnr = ip[:c_n], inr[:c_n]
 
-    # Probe top 2 with exact point-to-triangle ICP on subsample
-    probe_tau = max(inlier_dist_mm, 0.8)
-    best_sc = -1.0
-    best_t = refined[0][2]
-    for _, _, t_ref in refined[:2]:
-        t_p = _icp_tri_refine(
-            ip,
-            inr,
-            arch_accel,
-            t_ref,
-            max_dist_mm=max(_ICP_TRI_PROBE_MAX_D_MM, 1.5 * inlier_dist_mm),
-            max_iters=_ICP_TRI_PROBE_ITERS,
-            shift_tol_mm=_ICP_TRI_PROBE_TOL_MM,
+    # Pass 1: two-stage funnel across top distinct PPF candidates
+    batch1 = pool[:_PPF_MAX_COARSE_REFINE_CANDS]
+    batch1_centroids = pool_centroids[:_PPF_MAX_COARSE_REFINE_CANDS]
+    best_sc, best_t, best_frac, best_rms, basins1, basin_c1 = _refine_and_probe_batch(
+        batch1,
+        cp,
+        cnr,
+        ip,
+        inr,
+        bite_centroid,
+        arch_accel,
+        arch_dense_pts,
+        arch_dense_normals,
+        arch_tree,
+        inlier_dist_mm=inlier_dist_mm,
+    )
+
+    # Pass 2 safety net: if Pass 1 landed in a weak/suspicious fit, automatically expand
+    # refinement with remaining Pass-1 pool + half-bin-shifted PPF hash grid.
+    if best_frac < _PPF_FALLBACK_MIN_INLIER_FRAC or best_rms > _PPF_FALLBACK_MAX_RMS_MM:
+        proper_shift, improper_shift = _ppf_propose_candidates(
+            bite_pts,
+            bite_normals_sm,
+            arch_accel.centroids,
+            arch_cent_n_sm,
+            bin_offset=0.5,
+            collect_improper=False,
         )
-        pc = ip @ t_p[:3, :3].T + t_p[:3, 3][None, :]
-        nc = inr @ t_p[:3, :3].T
-        dists, _, tri_ids = arch_accel.closest_points_with_tri(pc)
-        cos_ang = np.einsum("ij,ij->i", nc, arch_accel.unit_normals[tri_ids])
-        valid = (dists < probe_tau) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
-        sc = float(np.sum(1.0 - (dists[valid] / probe_tau) ** 2)) if np.any(valid) else 0.0
-        if sc > best_sc:
-            best_sc = sc
-            best_t = t_p
+        if improper_shift:
+            improper_cands = sorted(improper_cands + improper_shift, key=lambda item: -item[0])
+
+        extra_scored: list[tuple[float, int, np.ndarray]] = []
+        if proper_shift:
+            extra_scored = _score_coarse_candidates(proper_shift, ep, en, arch_dense_normals, arch_tree)
+
+        batch2: list[np.ndarray] = list(pool[_PPF_MAX_COARSE_REFINE_CANDS:])
+        tried_poses = list(batch1) + batch2 + basins1
+        tried_centroids = list(batch1_centroids) + list(pool_centroids[_PPF_MAX_COARSE_REFINE_CANDS:]) + basin_c1
+        rem_slots = max(0, _PPF_FALLBACK_COARSE_CANDS - len(batch2))
+        if extra_scored and rem_slots > 0:
+            extra_chosen, _ = _dedup_se3_poses(
+                extra_scored,
+                bite_centroid,
+                max_cands=rem_slots,
+                rot_rad=_PPF_DEDUP_ROT_RAD,
+                trans_mm=_PPF_DEDUP_TRANS_MM,
+                existing_poses=tried_poses,
+                existing_centroids=tried_centroids,
+            )
+            batch2.extend(extra_chosen)
+
+        if batch2:
+            sc2, t2, _, _, _, _ = _refine_and_probe_batch(
+                batch2,
+                cp,
+                cnr,
+                ip,
+                inr,
+                bite_centroid,
+                arch_accel,
+                arch_dense_pts,
+                arch_dense_normals,
+                arch_tree,
+                inlier_dist_mm=inlier_dist_mm,
+            )
+            if sc2 > best_sc:
+                best_sc = sc2
+                best_t = t2
 
     # Final exact point-to-triangle polish on all near-surface bite vertices
     p_near_check = bite_pts @ best_t[:3, :3].T + best_t[:3, 3][None, :]
@@ -1113,6 +1547,8 @@ def _check_improper_chirality(
             src_normals_sm,
             arch_accel.centroids,
             arch_cent_n_sm,
+            bin_offset=0.0,
+            collect_improper=True,
         )
         cands.extend(extra_imp)
 
@@ -1131,8 +1567,8 @@ def _check_improper_chirality(
         n_c = sub_nrm @ q_mat.T
         dists, q_idx = arch_tree.query(p_c, k=1)
         cos_ang = np.einsum("ij,ij->i", n_c, arch_dense_normals[q_idx])
-        valid = (dists < _PPF_SCORE_TAU_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
-        sc = float(np.sum(1.0 - (dists[valid] / _PPF_SCORE_TAU_MM) ** 2)) if np.any(valid) else 0.0
+        valid = (dists < _PPF_SCORE_TAU_FINE_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+        sc = float(np.sum(1.0 - (dists[valid] / _PPF_SCORE_TAU_FINE_MM) ** 2)) if np.any(valid) else 0.0
         scored_imp.append((sc, idx_i, q_mat, t_vec))
     scored_imp.sort(key=lambda item: (-item[0], item[1]))
 
@@ -1615,10 +2051,10 @@ def align_bite(
     upper_accel = _MeshQueryAccel(upper_v_cbct, upper_f)
     lower_ios_accel = _MeshQueryAccel(lower_v_ios, lower_f)
 
-    upper_dense_pts, upper_dense_nrm = _dense_surface_samples(upper_v_cbct, upper_n_cbct, upper_accel)
+    upper_dense_pts, upper_dense_nrm = _dense_surface_samples(upper_v_cbct, upper_f, upper_n_cbct, upper_accel)
     upper_tree = cKDTree(upper_dense_pts)
 
-    lower_dense_pts, lower_dense_nrm = _dense_surface_samples(lower_v_ios, lower_n_ios, lower_ios_accel)
+    lower_dense_pts, lower_dense_nrm = _dense_surface_samples(lower_v_ios, lower_f, lower_n_ios, lower_ios_accel)
     lower_tree = cKDTree(lower_dense_pts)
 
     # 2. Align bite (IOS_BITE) -> upper (CBCT_LPS)

@@ -709,3 +709,182 @@ def test_bite_module_py39_ast_and_no_lps_sign_flips() -> None:
                     and operand.operand.value in (1, 1.0)
                 ):
                     raise AssertionError("ivn/bite.py must not multiply values by -1 outside ivn.frames")
+
+
+# ===========================================================================
+# 6. A3-05 FIX: Cross-platform global pose robustness, seed sweep 0-39,
+#    1e-9 mm perturbation & vertex/face permutation invariance
+# ===========================================================================
+
+
+def _permute_mesh(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a topologically identical mesh with randomly permuted vertices and faces."""
+    v_perm = rng.permutation(len(vertices))
+    inv_v = np.empty_like(v_perm)
+    inv_v[v_perm] = np.arange(len(vertices), dtype=v_perm.dtype)
+    f_perm = rng.permutation(len(faces))
+    return vertices[v_perm].copy(), inv_v[faces[f_perm]].copy()
+
+
+def test_a305_fix_fps_and_dense_samples_unique_and_permutation_invariant() -> None:
+    """Verify _fps_indices is permutation-invariant and _dense_surface_samples has zero duplicate points."""
+    from ivn.crown import _MeshQueryAccel
+    from ivn.reg import _compute_vertex_normals
+
+    p = PB.make_noisy_bite_phantom(bite_noise_sd_mm=0.15, arch_noise_sd_mm=0.03, seed=2)
+    uv, uf = p["upper_cbct_vertices"], p["upper_cbct_faces"]
+    bv, bf = p["bite_ios_vertices"], p["bite_ios_faces"]
+    rng = np.random.default_rng(3052026)
+
+    # 1. FPS geometric point sequence MUST match identically under random vertex permutation
+    bv_p, _ = _permute_mesh(bv, bf, rng)
+    idx_orig = bite_mod._fps_indices(bv, 200)
+    idx_perm = bite_mod._fps_indices(bv_p, 200)
+    assert np.allclose(bv[idx_orig], bv_p[idx_perm], atol=1e-12)
+
+    # 2. _dense_surface_samples MUST have strictly unique 3D sample points (no duplicate edge midpoints)
+    un = _compute_vertex_normals(uv, uf)
+    ua = _MeshQueryAccel(uv, uf)
+    dpts, dnrm = bite_mod._dense_surface_samples(uv, uf, un, ua)
+    nn2, _ = cKDTree(dpts).query(dpts, k=2)
+    assert float(np.min(nn2[:, 1])) > 1e-6
+
+    # 3. Permuting vertices + faces produces the exact same dense sample set and normals
+    uv_p, uf_p = _permute_mesh(uv, uf, rng)
+    un_p = _compute_vertex_normals(uv_p, uf_p)
+    ua_p = _MeshQueryAccel(uv_p, uf_p)
+    dpts_p, dnrm_p = bite_mod._dense_surface_samples(uv_p, uf_p, un_p, ua_p)
+    assert dpts_p.shape == dpts.shape
+    dists, match_idx = cKDTree(dpts).query(dpts_p, k=1)
+    assert float(np.max(dists)) < 1e-12
+    assert float(np.min(np.einsum("ij,ij->i", dnrm_p, dnrm[match_idx]))) > 1.0 - 1e-12
+
+
+@pytest.mark.parametrize("seed", [2, 3, 0, 18])
+def test_a305_fix_perturbation_1e9_and_vertex_face_permutation_invariance(seed: int) -> None:
+    """A3-05 FIX: 1e-9 mm vertex noise + random vertex/face permutations yield identical pass and lTRE delta <= 1e-3 mm."""
+    p = PB.make_noisy_bite_phantom(
+        bite_noise_sd_mm=0.15,
+        arch_noise_sd_mm=0.03,
+        bite_crop_mode="bilateral",
+        occlusal_gap_mm=0.25,
+        seed=seed,
+    )
+    res_base = align_bite(
+        p["upper_cbct_vertices"],
+        p["upper_cbct_faces"],
+        p["lower_ios_vertices"],
+        p["lower_ios_faces"],
+        p["bite_ios_vertices"],
+        p["bite_ios_faces"],
+        config=_NOISY_CFG,
+    )
+    assert res_base.passed is True
+    assert res_base.reasons == ()
+    ltre_base = _rms_tre(apply(res_base.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"])
+    btre_base = _rms_tre(apply(res_base.T_bite_to_cbct, p["eval_points_bite_ios"]), p["eval_points_bite_cbct"])
+    assert ltre_base <= 0.40
+
+    rng = np.random.default_rng(10_000 + seed)
+    n_trials = 2 if seed == 2 else 1
+    for trial in range(n_trials):
+        uv_p, uf_p = _permute_mesh(p["upper_cbct_vertices"], p["upper_cbct_faces"], rng)
+        lv_j = p["lower_ios_vertices"] + rng.normal(0.0, 1e-9, size=p["lower_ios_vertices"].shape)
+        bv_j = p["bite_ios_vertices"] + rng.uniform(-1e-9, 1e-9, size=p["bite_ios_vertices"].shape)
+        lv_p, lf_p = _permute_mesh(lv_j, p["lower_ios_faces"], rng)
+        bv_p, bf_p = _permute_mesh(bv_j, p["bite_ios_faces"], rng)
+
+        res_pert = align_bite(
+            uv_p,
+            uf_p,
+            lv_p,
+            lf_p,
+            bv_p,
+            bf_p,
+            config=_NOISY_CFG,
+        )
+        assert_rigid(res_pert.T_lower_to_cbct, name=f"pert_s{seed}_t{trial}_T_lower")
+        assert_rigid(res_pert.T_bite_to_cbct, name=f"pert_s{seed}_t{trial}_T_bite")
+        assert res_pert.passed == res_base.passed
+        assert res_pert.reasons == res_base.reasons == ()
+
+        ltre_pert = _rms_tre(apply(res_pert.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"])
+        btre_pert = _rms_tre(apply(res_pert.T_bite_to_cbct, p["eval_points_bite_ios"]), p["eval_points_bite_cbct"])
+        assert abs(ltre_pert - ltre_base) <= 1e-3
+        assert abs(btre_pert - btre_base) <= 1e-3
+
+
+def test_a305_fix_perturbation_and_permutation_preserves_fail_closed() -> None:
+    """A3-05 FIX: 1e-9 mm noise + vertex/face permutations preserve fail-closed rejection on mirror & scale."""
+    rng = np.random.default_rng(20_502)
+
+    p_ref = PB.make_adversarial_bite_phantom("reflect_lower", seed=52)
+    uv_p, uf_p = _permute_mesh(p_ref["upper_cbct_vertices"], p_ref["upper_cbct_faces"], rng)
+    lv_p, lf_p = _permute_mesh(
+        p_ref["lower_ios_vertices"] + rng.normal(0.0, 1e-9, size=p_ref["lower_ios_vertices"].shape),
+        p_ref["lower_ios_faces"],
+        rng,
+    )
+    bv_p, bf_p = _permute_mesh(
+        p_ref["bite_ios_vertices"] + rng.uniform(-1e-9, 1e-9, size=p_ref["bite_ios_vertices"].shape),
+        p_ref["bite_ios_faces"],
+        rng,
+    )
+    res_ref = align_bite(uv_p, uf_p, lv_p, lf_p, bv_p, bf_p, config=_LOOSE_RESIDUAL_CFG)
+    assert_rigid(res_ref.T_lower_to_cbct, name="pert_refl_T_lower")
+    assert_rigid(res_ref.T_bite_to_cbct, name="pert_refl_T_bite")
+    assert res_ref.passed is False
+    assert res_ref.det_rotation_lower < -0.99
+    assert "det_rotation_lower" in res_ref.reasons
+
+    p_sc = PB.make_bite_phantom(lower_scale_factor=1.06, seed=22)
+    uv_s, uf_s = _permute_mesh(p_sc["upper_cbct_vertices"], p_sc["upper_cbct_faces"], rng)
+    lv_s, lf_s = _permute_mesh(
+        p_sc["lower_ios_vertices"] + rng.normal(0.0, 1e-9, size=p_sc["lower_ios_vertices"].shape),
+        p_sc["lower_ios_faces"],
+        rng,
+    )
+    bv_s, bf_s = _permute_mesh(
+        p_sc["bite_ios_vertices"] + rng.uniform(-1e-9, 1e-9, size=p_sc["bite_ios_vertices"].shape),
+        p_sc["bite_ios_faces"],
+        rng,
+    )
+    res_sc = align_bite(uv_s, uf_s, lv_s, lf_s, bv_s, bf_s, config=_LOOSE_RESIDUAL_CFG)
+    assert_rigid(res_sc.T_lower_to_cbct, name="pert_scale_T_lower")
+    assert_rigid(res_sc.T_bite_to_cbct, name="pert_scale_T_bite")
+    assert res_sc.passed is False
+    assert "estimated_scale_lower" in res_sc.reasons
+
+
+def test_a305_fix_noisy_bilateral_seed_sweep_0_to_39() -> None:
+    """A3-05 FIX: 40-seed sweep (0-39) on noisy 0.15 mm bilateral phantom MUST pass 40/40 within contract lTRE."""
+    for seed in range(40):
+        p = PB.make_noisy_bite_phantom(
+            bite_noise_sd_mm=0.15,
+            arch_noise_sd_mm=0.03,
+            bite_crop_mode="bilateral",
+            occlusal_gap_mm=0.25,
+            seed=seed,
+        )
+        res = align_bite(
+            p["upper_cbct_vertices"],
+            p["upper_cbct_faces"],
+            p["lower_ios_vertices"],
+            p["lower_ios_faces"],
+            p["bite_ios_vertices"],
+            p["bite_ios_faces"],
+            config=_NOISY_CFG,
+        )
+        assert_rigid(res.T_lower_to_cbct, name=f"sweep_{seed}_T_lower")
+        assert_rigid(res.T_bite_to_cbct, name=f"sweep_{seed}_T_bite")
+        assert res.passed is True, f"seed={seed} failed: reasons={res.reasons}, u={res.upper_residual_mm}, l={res.lower_residual_mm}"
+        assert res.reasons == ()
+        assert res.review_status == "draft_ai"
+        lower_tre = _rms_tre(apply(res.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"])
+        assert lower_tre <= 0.40, f"seed={seed} lTRE={lower_tre:.4f} mm exceeded contract limit 0.40 mm"
+        assert res.occlusal_clearance_mm is not None
+        assert res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
