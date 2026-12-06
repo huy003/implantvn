@@ -180,10 +180,11 @@ _ANISO_SCALE_MAX_COND = 80.0
 _ANISO_SCALE_MAX_STEP_NORM = 0.60
 _ANISO_SCALE_MIN_DET = 0.20
 _ANISO_MIN_AXIS_STD_MM = 4.0
-_CHIRALITY_LM_DEGENERATE_RATIO = 0.05
+_CHIRALITY_LM_DEGENERATE_RATIO = 1e-6
 _CHIRALITY_TRIGGER_RMS_MM = 0.20
 _CHIRALITY_TRIGGER_P95_MM = 0.40
 _CHIRALITY_TRIGGER_MIN_FITNESS = 0.85
+_CHIRALITY_PROBE_SKIP_RATIO = 0.85
 _CHIRALITY_MAX_REFL_RMS_MM = 0.30
 _CHIRALITY_EFF_RMS_RATIO = 0.60
 _CHIRALITY_MIN_REFL_FITNESS = 0.30
@@ -1564,6 +1565,7 @@ def _check_surface_chirality(
 
     signs: tuple[float, float] = (normal_sign, -normal_sign)
     best_probe_key: tuple[int, float, int] | None = None
+    best_probe_eff_rms = float("inf")
     best_probe_meta: tuple[int, np.ndarray, np.ndarray, np.ndarray, float] | None = None
 
     for src_tag, center, n_u in planes:
@@ -1585,9 +1587,10 @@ def _check_surface_chirality(
             key_m = _icp_candidate_rank_key(fit_m, rms_m, conv_m, n_in_m)
             if best_probe_key is None or key_m > best_probe_key:
                 best_probe_key = key_m
+                best_probe_eff_rms = _effective_icp_rms(fit_m, rms_m)
                 best_probe_meta = (src_tag, center, h_mat, t_m, sign)
 
-    if best_probe_meta is None:
+    if best_probe_meta is None or best_probe_eff_rms >= _CHIRALITY_PROBE_SKIP_RATIO * proper_eff_rms:
         return False, None, proper_eff_rms
 
     src_tag, center, h_mat, t_seed, sign_best = best_probe_meta
