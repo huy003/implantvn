@@ -43,8 +43,6 @@ from ivn.pano import (
     validate_pano_fdi_detections,
 )
 
-from .workflow_gate import assert_human_clinician
-
 try:
     import ctk  # type: ignore  # noqa: F401
     import qt  # type: ignore
@@ -155,11 +153,13 @@ class PanoStepState:
     confirmed_by: Optional[str]
     step_confirmed: bool
     can_proceed: bool
+    base_manual_selection_warning_vi: Optional[str] = None
     review_status: str = "draft_ai"
     frame: str = "CBCT_LPS"
 
 
 def _empty_state() -> PanoStepState:
+    base_msg = "Chưa chạy bước F02 Pano & FDI."
     return PanoStepState(
         arch_curve=None,
         panoramic=None,
@@ -171,7 +171,7 @@ def _empty_state() -> PanoStepState:
         missing_site_candidates=(),
         status="not_run",
         requires_manual_selection=True,
-        manual_selection_warning_vi="Chưa chạy bước F02 Pano & FDI.",
+        manual_selection_warning_vi=base_msg,
         domain_shift_warning_vi=None,
         pano_width_warning_vi=PANO_WIDTH_WARNING_VI,
         suggested_target_fdi=None,
@@ -180,9 +180,24 @@ def _empty_state() -> PanoStepState:
         confirmed_by=None,
         step_confirmed=False,
         can_proceed=False,
+        base_manual_selection_warning_vi=base_msg,
         review_status="draft_ai",
         frame="CBCT_LPS",
     )
+
+
+def _contains_bool(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == np.dtype(object):
+            return any(_contains_bool(x) for x in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_bool(x) for x in obj)
+    return False
 
 
 def convert_control_points_to_lps(
@@ -198,8 +213,18 @@ def convert_control_points_to_lps(
     if control_points is None or isinstance(control_points, (str, bytes)):
         raise PanoStepError("control_points không hợp lệ hoặc bị thiếu")
 
+    raw_input: Any = control_points
+    if not isinstance(raw_input, np.ndarray):
+        try:
+            raw_input = list(raw_input)
+        except TypeError as exc:
+            raise PanoStepError(f"Không đọc được mảng control_points: {exc}") from exc
+
+    if _contains_bool(raw_input):
+        raise PanoStepError("control_points không được chứa giá trị boolean")
+
     try:
-        arr = np.asarray(control_points)
+        arr = np.asarray(raw_input)
     except Exception as exc:
         raise PanoStepError(f"Không đọc được mảng control_points: {exc}") from exc
 
@@ -226,28 +251,35 @@ def extract_markups_control_points_lps(markups_node: Any) -> np.ndarray:
     """Extract control points from a Slicer Markups node (RAS) into ``CBCT_LPS``."""
     if markups_node is None:
         raise PanoStepError("markups_node không được là None")
-    if not hasattr(markups_node, "GetNumberOfControlPoints"):
-        raise PanoStepError("markups_node thiếu phương thức GetNumberOfControlPoints")
+    get_count = getattr(markups_node, "GetNumberOfControlPoints", None)
+    if not callable(get_count):
+        raise PanoStepError("markups_node thiếu phương thức GetNumberOfControlPoints khả gọi")
 
-    n_pts = int(markups_node.GetNumberOfControlPoints())
+    raw_n = get_count()
+    if isinstance(raw_n, (bool, np.bool_)) or not isinstance(raw_n, (int, np.integer)):
+        raise PanoStepError(
+            f"GetNumberOfControlPoints phải trả về số nguyên (không nhận bool): {raw_n!r}"
+        )
+    n_pts = int(raw_n)
     if n_pts < 1:
         raise PanoStepError("markups_node chưa có điểm cung hàm nào")
 
-    has_world = hasattr(markups_node, "GetNthControlPointPositionWorld")
-    has_local = hasattr(markups_node, "GetNthControlPointPosition")
-    if not (has_world or has_local):
+    get_world = getattr(markups_node, "GetNthControlPointPositionWorld", None)
+    get_local = getattr(markups_node, "GetNthControlPointPosition", None)
+    getter = get_world if callable(get_world) else (get_local if callable(get_local) else None)
+    if getter is None:
         raise PanoStepError(
-            "markups_node thiếu phương thức đọc tọa độ điểm (GetNthControlPointPositionWorld)"
+            "markups_node thiếu phương thức đọc tọa độ điểm khả gọi (GetNthControlPointPositionWorld)"
         )
 
-    pts_ras: List[List[float]] = []
+    pts_ras: List[List[Any]] = []
     for idx in range(n_pts):
-        pos = [0.0, 0.0, 0.0]
-        if has_world:
-            markups_node.GetNthControlPointPositionWorld(idx, pos)
-        else:
-            markups_node.GetNthControlPointPosition(idx, pos)
-        pts_ras.append([float(pos[0]), float(pos[1]), float(pos[2])])
+        pos: List[Any] = [0.0, 0.0, 0.0]
+        try:
+            getter(idx, pos)
+            pts_ras.append([pos[0], pos[1], pos[2]])
+        except Exception as exc:
+            raise PanoStepError(f"Không đọc được tọa độ điểm thứ {idx}: {exc}") from exc
 
     return convert_control_points_to_lps(pts_ras, input_frame="SLICER_RAS")
 
@@ -256,18 +288,13 @@ def _validate_reviewer_id(
     reviewer: Any,
     reviewers_path: Optional[Union[Path, str]] = None,
 ) -> str:
-    """Reject AI/agent/empty actors; enforce allowlist if ``reviewers_path`` is provided."""
-    if not isinstance(reviewer, str):
-        raise PanoStepError(f"reviewer phải là chuỗi hợp lệ, nhận {type(reviewer).__name__}")
-    if _decision_model._is_ai(reviewer):
-        raise PanoStepError(f"AI/agent không được phép xác nhận vị trí răng mất: {reviewer!r}")
-    clinician = assert_human_clinician(reviewer, action="xác nhận vị trí răng mất")
-    if reviewers_path is not None:
-        try:
-            _decision_model._validate_reviewer(clinician, reviewers_path=Path(reviewers_path))
-        except Exception as exc:
-            raise PanoStepError(f"Người duyệt không hợp lệ: {exc}") from exc
-    return clinician
+    """Delegate clinician allowlist + AI/agent validation strictly to ``ivn.decision.model._validate_reviewer``."""
+    return _decision_model._validate_reviewer(
+        reviewer,
+        err_cls=PanoStepError,
+        context="người duyệt F02",
+        reviewers_path=reviewers_path,
+    )
 
 
 def _validate_fdi_choice(fdi: Any) -> int:
@@ -422,11 +449,13 @@ def _build_state(
     requires_manual = (
         fdi_result.status == "needs_manual_selection"
         or fdi_result.target_site_fdi is None
+        or "low_confidence_detections" in fdi_result.flags
     )
     step_status = "needs_manual_selection" if requires_manual else "ok"
     suggested = None if requires_manual else int(fdi_result.target_site_fdi)  # type: ignore[arg-type]
     # Never auto-pick when manual selection is required; never auto-confirm in any case.
     selected = None if requires_manual else suggested
+    base_warning = _build_manual_selection_warning(fdi_result, requires_manual)
 
     return PanoStepState(
         arch_curve=arch_curve,
@@ -439,7 +468,7 @@ def _build_state(
         missing_site_candidates=tuple(fdi_result.missing_site_candidates),
         status=step_status,
         requires_manual_selection=requires_manual,
-        manual_selection_warning_vi=_build_manual_selection_warning(fdi_result, requires_manual),
+        manual_selection_warning_vi=base_warning,
         domain_shift_warning_vi=_build_domain_shift_warning(fdi_result),
         pano_width_warning_vi=PANO_WIDTH_WARNING_VI,
         suggested_target_fdi=suggested,
@@ -448,6 +477,7 @@ def _build_state(
         confirmed_by=None,
         step_confirmed=False,
         can_proceed=False,
+        base_manual_selection_warning_vi=base_warning,
         review_status="draft_ai",
         frame="CBCT_LPS",
     )
@@ -588,13 +618,14 @@ class PanoStepPresenter:
         clinician = _validate_reviewer_id(reviewer, reviewers_path=reviewers_path)
         fdi_int = _validate_fdi_choice(fdi)
 
-        warning_vi = self._state.manual_selection_warning_vi
+        base_warning = self._state.base_manual_selection_warning_vi
+        warning_vi = base_warning
         if fdi_int in THIRD_MOLAR_FDI:
             third_note = (
                 f"Lưu ý: Bác sĩ đã chọn răng khôn FDI {fdi_int} "
                 "(mặc định không gợi ý ghép implant)."
             )
-            warning_vi = f"{warning_vi} {third_note}".strip() if warning_vi else third_note
+            warning_vi = f"{base_warning} {third_note}".strip() if base_warning else third_note
 
         self._state = replace(
             self._state,
@@ -638,10 +669,13 @@ class PanoStepWidget:
         parent: Any = None,
         *,
         reviewer_provider: Optional[Callable[[], str]] = None,
+        reviewers_path: Optional[Union[Path, str]] = None,
     ) -> None:
         self.presenter = presenter
         self.parent = parent
         self._reviewer_provider = reviewer_provider
+        self._reviewers_path = reviewers_path
+        self._pending_error_text: str = ""
         self.widget: Any = None
         self._width_warning_label: Any = None
         self._domain_warning_label: Any = None
@@ -714,14 +748,14 @@ class PanoStepWidget:
         selected = self._fdi_combo.currentData
         reviewer = self._reviewer_provider() if self._reviewer_provider is not None else ""
         try:
-            self.presenter.select_missing_site(selected, reviewer=reviewer)
-            if self._status_label is not None:
-                self._status_label.setText(
-                    f"Đã xác nhận vị trí mất răng FDI {selected} (nháp chờ duyệt bước 2)."
-                )
+            self.presenter.select_missing_site(
+                selected,
+                reviewer=reviewer,
+                reviewers_path=self._reviewers_path,
+            )
+            self._pending_error_text = ""
         except Exception as exc:  # noqa: BLE001
-            if self._status_label is not None:
-                self._status_label.setText(f"BLOCKED: {exc}")
+            self._pending_error_text = f"BLOCKED: {exc}"
         self.refresh()
 
     def refresh(self) -> None:
@@ -771,3 +805,15 @@ class PanoStepWidget:
             self._fdi_combo.blockSignals(True)
             self._fdi_combo.setCurrentIndex(idx if idx >= 0 else 0)
             self._fdi_combo.blockSignals(False)
+
+        if self._status_label is not None:
+            if self._pending_error_text:
+                self._status_label.setText(self._pending_error_text)
+                self._pending_error_text = ""
+            elif st.step_confirmed and st.confirmed_target_fdi is not None:
+                self._status_label.setText(
+                    f"Đã xác nhận vị trí mất răng FDI {st.confirmed_target_fdi} "
+                    "(nháp chờ duyệt bước 2)."
+                )
+            else:
+                self._status_label.setText("")

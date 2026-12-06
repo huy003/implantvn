@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -228,9 +229,9 @@ def test_f02_step_r46_and_r16_lps_and_ras_identical_no_lr_flip(
     np.testing.assert_allclose(st_lps.pano_image, st_mk.pano_image, atol=1e-9)
 
     # Clinician explicitly confirms suggested site -> still draft_ai (never "approved")
-    confirmed = p_ras.confirm_suggested_site(reviewer="bs_huy")
+    confirmed = p_ras.confirm_suggested_site(reviewer="SYNTHETIC-REVIEWER-1")
     assert confirmed.confirmed_target_fdi == expected_fdi
-    assert confirmed.confirmed_by == "bs_huy"
+    assert confirmed.confirmed_by == "SYNTHETIC-REVIEWER-1"
     assert confirmed.step_confirmed is True
     assert confirmed.can_proceed is True
     assert confirmed.review_status == "draft_ai"
@@ -269,10 +270,10 @@ def test_needs_manual_selection_multiple_missing_sites(
 
     # Cannot auto-confirm when manual selection is required
     with pytest.raises(PanoStepError):
-        p.confirm_suggested_site(reviewer="bs_huy")
+        p.confirm_suggested_site(reviewer="SYNTHETIC-REVIEWER-1")
 
     # Explicit clinician selection unblocks step while preserving draft_ai
-    st2 = p.select_missing_site(46, reviewer="bs_huy")
+    st2 = p.select_missing_site(46, reviewer="SYNTHETIC-REVIEWER-1")
     assert st2.selected_target_fdi == 46
     assert st2.confirmed_target_fdi == 46
     assert st2.step_confirmed is True
@@ -380,9 +381,34 @@ def test_needs_manual_selection_all_qc_flags_via_detections() -> None:
     assert st_mid.manual_selection_warning_vi is not None
     assert "midline_ambiguous" in st_mid.manual_selection_warning_vi
 
+    # Low-confidence detection must also force needs_manual_selection
+    low_conf_dets = list(base_dets)
+    low_conf_dets[2] = FdiToothDetection(
+        fdi=low_conf_dets[2].fdi,
+        quadrant=low_conf_dets[2].quadrant,
+        centroid_lps=None,
+        s_mm=low_conf_dets[2].s_mm,
+        confidence=0.25,
+    )
+    st_low = p.run_from_detections(low_conf_dets, config=SYNTH_PANO_CONFIG, pano_source="radiograph")
+    assert st_low.status == "needs_manual_selection"
+    assert st_low.requires_manual_selection is True
+    assert st_low.suggested_target_fdi is None
+    assert st_low.selected_target_fdi is None
+    assert st_low.can_proceed is False
+    assert st_low.manual_selection_warning_vi is not None
+    assert "low_confidence_detections" in st_low.manual_selection_warning_vi
+
+    with pytest.raises(PanoStepError):
+        p.confirm_suggested_site(reviewer="SYNTHETIC-REVIEWER-1")
+    st_low_sel = p.select_missing_site(46, reviewer="SYNTHETIC-REVIEWER-1")
+    assert st_low_sel.confirmed_target_fdi == 46
+    assert st_low_sel.can_proceed is True
+
 
 def test_select_missing_site_rejects_invalid_fdi_and_ai_reviewers(
     phantom_missing_r46: dict[str, Any],
+    tmp_path: Path,
 ) -> None:
     p = PanoStepPresenter()
     p.run(
@@ -394,20 +420,76 @@ def test_select_missing_site_rejects_invalid_fdi_and_ai_reviewers(
 
     for bad_fdi in (0, 99, 10, 19, 49, -46, True, False, "46", None):
         with pytest.raises(PanoStepError):
-            p.select_missing_site(bad_fdi, reviewer="bs_huy")
+            p.select_missing_site(bad_fdi, reviewer="SYNTHETIC-REVIEWER-1")
 
-    for bad_actor in ("", "   ", "ai", "agent-01", "claude", "gemini", "system"):
+    for bad_actor in (
+        "",
+        "   ",
+        "ai",
+        "agent-01",
+        "claude-3",
+        "gpt-4",
+        "gemini",
+        "system",
+        "unlisted_doctor",
+        " SYNTHETIC-REVIEWER-1 ",
+    ):
         with pytest.raises(PanoStepError):
             p.select_missing_site(46, reviewer=bad_actor)
 
-    # Confirming with a custom reviewers allowlist works and rejects unlisted reviewers
-    reviewers_cfg = _REPO_ROOT / "config" / "reviewers.json"
+    # Empty reviewers_path must fail closed (not resolve to Path("."))
     with pytest.raises(PanoStepError):
-        p.select_missing_site(46, reviewer="unlisted_doctor", reviewers_path=reviewers_cfg)
+        p.select_missing_site(46, reviewer="SYNTHETIC-REVIEWER-1", reviewers_path="")
 
-    ok_state = p.select_missing_site(46, reviewer="SYNTHETIC-REVIEWER-1", reviewers_path=reviewers_cfg)
-    assert ok_state.confirmed_target_fdi == 46
-    assert ok_state.review_status == "draft_ai"
+    # Corrupt reviewers.json must fail closed
+    corrupt_cfg = tmp_path / "corrupt_reviewers.json"
+    corrupt_cfg.write_text("{not-valid-json", encoding="utf-8")
+    with pytest.raises(PanoStepError):
+        p.select_missing_site(46, reviewer="SYNTHETIC-REVIEWER-1", reviewers_path=corrupt_cfg)
+
+    # Default reviewers_path=None validates against config/reviewers.json
+    ok_default = p.select_missing_site(46, reviewer="SYNTHETIC-REVIEWER-1")
+    assert ok_default.confirmed_target_fdi == 46
+    assert ok_default.review_status == "draft_ai"
+
+    # Custom tmp_path allowlist works and rejects unlisted reviewers
+    custom_cfg = tmp_path / "custom_reviewers.json"
+    custom_cfg.write_text(
+        json.dumps({"schema_version": "1.0", "reviewers": ["BS. Nguyen Van A"]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    with pytest.raises(PanoStepError):
+        p.select_missing_site(46, reviewer="SYNTHETIC-REVIEWER-1", reviewers_path=custom_cfg)
+    ok_custom = p.select_missing_site(46, reviewer="BS. Nguyen Van A", reviewers_path=custom_cfg)
+    assert ok_custom.confirmed_target_fdi == 46
+    assert ok_custom.confirmed_by == "BS. Nguyen Van A"
+    assert ok_custom.review_status == "draft_ai"
+
+
+def test_select_missing_site_wisdom_note_idempotent_and_cleared_on_switch(
+    phantom_full: dict[str, Any],
+) -> None:
+    p = PanoStepPresenter()
+    p.run(
+        phantom_full["control_points_lps"],
+        phantom_full["volume"],
+        phantom_full["teeth_mask"],
+        config=SYNTH_PANO_CONFIG,
+    )
+    base_warn = p.state.manual_selection_warning_vi
+    assert base_warn is not None
+
+    st1 = p.select_missing_site(48, reviewer="SYNTHETIC-REVIEWER-1")
+    assert st1.manual_selection_warning_vi is not None
+    assert st1.manual_selection_warning_vi.count("FDI 48") == 1
+
+    st2 = p.select_missing_site(48, reviewer="SYNTHETIC-REVIEWER-1")
+    assert st2.manual_selection_warning_vi == st1.manual_selection_warning_vi
+    assert st2.manual_selection_warning_vi.count("FDI 48") == 1
+
+    st3 = p.select_missing_site(46, reviewer="SYNTHETIC-REVIEWER-1")
+    assert st3.manual_selection_warning_vi == base_warn
+    assert "FDI 48" not in (st3.manual_selection_warning_vi or "")
 
 
 # ---------------------------------------------------------------------------
@@ -433,6 +515,35 @@ def test_fail_closed_missing_config_bad_frame_and_invalid_masks(
 
     with pytest.raises(PanoStepError):
         extract_markups_control_points_lps(None)
+
+    # Mixed bool + float control points must raise PanoStepError before float64 coercion
+    with pytest.raises(PanoStepError):
+        convert_control_points_to_lps([[True, 1.0, 2.0], [3.0, 4.0, 5.0]])
+
+    class _NonCallableMarkups:
+        GetNumberOfControlPoints = 5
+
+    with pytest.raises(PanoStepError):
+        extract_markups_control_points_lps(_NonCallableMarkups())
+
+    class _BoolCountMarkups:
+        def GetNumberOfControlPoints(self) -> bool:
+            return True
+
+    with pytest.raises(PanoStepError):
+        extract_markups_control_points_lps(_BoolCountMarkups())
+
+    class _BoolCoordMarkups:
+        def GetNumberOfControlPoints(self) -> int:
+            return 1
+
+        def GetNthControlPointPositionWorld(self, _idx: int, out_pos: List[Any]) -> None:
+            out_pos[0] = True
+            out_pos[1] = 1.0
+            out_pos[2] = 2.0
+
+    with pytest.raises(PanoStepError):
+        extract_markups_control_points_lps(_BoolCoordMarkups())
 
     # Bare ndarray mask without affine must fail closed inside ivn.pano
     with pytest.raises(PanoError):
@@ -491,13 +602,15 @@ def test_implantvn_registers_f02_step_cleanly(
     assert st.confirmed_target_fdi is None
     assert st.review_status == "draft_ai"
 
-    st_conf = logic.selectMissingSiteFdi(46, reviewer="bs_huy")
+    st_conf = logic.selectMissingSiteFdi(46, reviewer="SYNTHETIC-REVIEWER-1")
     assert st_conf.confirmed_target_fdi == 46
     assert st_conf.review_status == "draft_ai"
 
     widget = mod.ImplantVNWidget(parent=None)
     widget.setup()
     assert widget.pano_step_widget is not None
+    custom_widget = PanoStepWidget(logic.pano_step, reviewers_path=_REPO_ROOT / "config" / "reviewers.json")
+    assert custom_widget._reviewers_path == _REPO_ROOT / "config" / "reviewers.json"
 
 
 def test_pano_step_delegates_to_ivn_pano_and_has_no_duplicated_math() -> None:
@@ -517,7 +630,9 @@ def test_pano_step_delegates_to_ivn_pano_and_has_no_duplicated_math() -> None:
     imported_from_ivn_pano = set()
     imported_from_ivn_frames = set()
     forbidden_modules = {"scipy", "CubicSpline", "ndimage"}
+    forbidden_reviewer_helpers = {"_is_ai", "is_ai_actor", "assert_human_clinician"}
     called_names = set()
+    called_attrs = set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -526,12 +641,21 @@ def test_pano_step_delegates_to_ivn_pano_and_has_no_duplicated_math() -> None:
         elif isinstance(node, ast.ImportFrom):
             mod_name = node.module or ""
             assert mod_name.split(".")[0] not in forbidden_modules
+            for alias in node.names:
+                assert alias.name not in forbidden_reviewer_helpers
             if mod_name == "ivn.pano":
                 imported_from_ivn_pano.update(a.name for a in node.names)
             elif mod_name == "ivn.frames":
                 imported_from_ivn_frames.update(a.name for a in node.names)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            called_names.add(node.func.id)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden_reviewer_helpers
+                called_names.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in forbidden_reviewer_helpers
+                called_attrs.add(node.func.attr)
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in forbidden_reviewer_helpers
 
     expected_pano_calls = {
         "fit_arch_curve",
@@ -543,3 +667,4 @@ def test_pano_step_delegates_to_ivn_pano_and_has_no_duplicated_math() -> None:
     assert expected_pano_calls.issubset(called_names)
     assert "ras_to_lps_points" in imported_from_ivn_frames
     assert "ras_to_lps_points" in called_names
+    assert "_validate_reviewer" in called_attrs
