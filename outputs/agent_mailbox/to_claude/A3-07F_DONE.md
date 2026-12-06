@@ -1,0 +1,13 @@
+# A3-07F DONE — Fix Bite Pose Ambiguity & 3-Axis Anisotropic/Shear Scale (incl. A3-07FR Fix)
+- Branch: `wp/A3-07F` | Verification: `synthetic/unit + real Py3.9 on Mac` | Model/Tier: `Neon / inherit`
+- Files changed: `ivn/bite.py`, `tests/hardening/test_reg_bite_hardening.py`, `tests/test_bite_extra.py`, `outputs/agent_mailbox/to_claude/A3-07F_DONE.md` (0 edits to `tests/contracts/`; `BiteConfig` 11 fields, 0 defaults, 0 public numeric constants).
+- Fix (a) Pose ambiguity (`ambiguous_pose`): expanded competitive Stage-A/B/C PPF basins + `_has_ambiguous_competing_pose` on both arches; fails closed (`passed=False`, `"ambiguous_pose"`) when a distinct basin (`dc > max(4*inlier_d, 3mm)` or `dr > 20 deg`) also passes caller `BiteConfig` gates.
+- Fix (b) 3-axis anisotropic/shear scale (`_estimate_affine_principal_scales` + A3-07FR fix): Huber 12-DOF point-to-plane affine ICP (KD pre-check + exact point-to-triangle polish on spatially stratified 3/4-train/1/4-held-out FPS split) with NaN/Inf guard in `_affine_p2pl_step`; evaluates full-cloud nested-model `F >= 6.0` + held-out generalization (`ho_improved`, `drop >= 0.003 mm`) OR strong drop (`aff < 0.90*rig`, `drop >= 0.01 mm`) to catch quadrature-masked distortions under `sigma=0.10-0.15 mm` noise.
+- Analytic vs measured: clean `(1.03,0.97,1.0)` recovers exact `0.970000` (`lower`) / `1.030928` (`bite`); A3-07FR noisy Repros A-D (unilat `n=0.15` aniso, unilat `n=0.10/0.15` Z1.04, unilat `n=0.10` Z1.05 upper, bilat `n=0.15` LPS Z1.08 lower/upper, bilat `n=0.15` 6% XZ/YZ shear) all fail closed on `estimated_scale_*`.
+- Removed bite xfails: `2` `@pytest.mark.xfail` decorators (`3` parametrized cases) in `test_reg_bite_hardening.py`; `0` bite xfails left, `4` `ivn.reg` xfails untouched. Added `22` regression tests in `test_bite_extra.py` (left/right 2-tooth, clean/noisy/shear/Z-stretch, NaN guard, unilateral rigid sweep).
+- Targeted pytest (`test_wp07c_bite.py` + `test_bite_extra.py` + `test_reg_bite_hardening.py` + `test_e2e_full_chain.py`): `235 passed, 4 xfailed in 701.26s` (`46/46` contracts, `4/4` E2E full chain).
+- Rigid sweeps (0 false rejections): `100/100` noisy bilateral seeds `0-99` (`sigma=0.15`, `max_lTRE=0.0798 mm`); `35/35` noisy unilateral seeds `0-34` (`sigma=0.15`).
+- Real Py3.9 (`scripts/test_py39.py`, `py=3.9.6 numpy=1.26.4 scipy=1.13.1 pydicom=2.4.4`): `230 passed, 1 deselected, 4 xfailed in 612.74s` (0 failed, 0 errors).
+- Portability & AST: `scripts/check_portability.py ivn/bite.py` -> `OK: 0 portability violations found.`; Py3.9 AST OK.
+- Full repo pytest (`PYTHONPATH=. ... -m pytest -q`): `1637 passed, 10 xfailed in 929.00s (0:15:29)` (0 failed, 0 errors).
+TIẾP: Neon khác kiểm lại A3-07FR.
