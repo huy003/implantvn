@@ -13,3 +13,4 @@ outputs/agent_mailbox/QUOTA/
 outputs/agent_mailbox/tools/seen.json
 inbox/
 logs/
+demo_out/

@@ -1,6 +1,6 @@
 [project]
 name = "implantvn"
-version = "0.0.1"
+version = "0.1.0-demo"
 description = "ImplantVN — internal research prototype for single-tooth implant planning. Not for clinical use."
 requires-python = ">=3.9"
 dependencies = [
