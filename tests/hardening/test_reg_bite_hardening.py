@@ -472,14 +472,6 @@ def test_reg_shrinking_spatial_crop_100_to_10_pct_zero_false_passes(frac: float)
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.reg icp_fitness only measures source->target inlier fraction (always 1.0 on a tiny "
-        "patch) and landmark_spread_ratio is scale-invariant, allowing a 5% single-tooth IOS crop "
-        "(reference_tooth_count=None) to false-pass SYNTH_REG_CONFIG with full-arch TRE=0.969mm > 0.50mm"
-    ),
-)
 def test_reg_shrinking_spatial_crop_5_pct_single_tooth_must_not_false_pass() -> None:
     """5% single-tooth IOS crop (reference_tooth_count=None) must NOT false-pass with TRE > 0.50 mm."""
     p_full = make_ios_cbct_phantom(noise_sd_mm=0.05, landmark_noise_sd_mm=0.25, missing_teeth=(), seed=0)
@@ -1030,14 +1022,6 @@ def test_bite_isotropic_and_anisotropic_scale_fail_closed(
     assert res.passed is False, f"bite {target} {scale_name} unexpectedly passed"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.reg estimates scalar isotropic scale only; opposite-sign anisotropic distortion "
-        "(1.03, 0.97, 1.0) cancels to estimated_scale=0.984 (dev 1.65% <= 2%) and false-passes "
-        "SYNTH_REG_CONFIG with TRE=0.619mm > 0.50mm"
-    ),
-)
 def test_reg_trace_preserving_anisotropic_scale_must_not_false_pass() -> None:
     """Opposite-sign anisotropic distortion (1.03, 0.97, 1.0) must NOT false-pass ivn.reg."""
     p = make_ios_cbct_phantom(noise_sd_mm=0.05, landmark_noise_sd_mm=0.05, missing_teeth=(6,), seed=0)
@@ -1126,14 +1110,6 @@ def test_reg_mirror_reflection_3d_landmarks_always_fails_chirality(
     assert "det_rotation" in res.gate.failed_gates
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.reg _analyze_landmarks forces det_unc=1.0 on coplanar/3-point landmarks and "
-        "lacks a post-ICP 3D surface chirality check, causing mirror-reflected IOS to false-pass "
-        "with det_rotation=+1.0 and TRE=6.26mm (even under SYNTH_REG_CONFIG)"
-    ),
-)
 @pytest.mark.parametrize("mode", ["synth_coplanar", "loose_coplanar"])
 def test_reg_mirror_reflection_coplanar_landmarks_must_fail_chirality(mode: str) -> None:
     """Reflected IOS with coplanar occlusal-plane landmarks must NOT false-pass with det_rotation=+1.0."""

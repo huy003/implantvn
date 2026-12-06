@@ -1,0 +1,13 @@
+# A3-08F DONE (Rev 2 — A3-08FR Fixes Verified) — `ivn/reg.py` (`wp/A3-08F`)
+- Files changed (strictly 4 allowed; 0 edits to `tests/contracts/`, `ivn/bite.py`, `tests/e2e/`): `ivn/reg.py`, `tests/hardening/test_reg_bite_hardening.py` (ONLY 3 `ivn.reg` `@pytest.mark.xfail` removed = 4 reg cases; `A3-07F`'s 3 bite xfails untouched), `tests/test_reg_extra.py` (+14 regression tests), `outputs/agent_mailbox/to_claude/A3-08F_DONE.md`.
+- Contract invariants: `len(fields(RegistrationConfig)) == 8` (zero defaults, zero clinical thresholds, zero public numeric constants), zero `* -1` flips, `_analyze_landmarks` 3-tuple preserved for `ivn.bite`, `assert_rigid` SE(3) always holds.
+- Fix (a) + A3-08FR #1 (1-tooth coverage on mesh & DICOM `Volume`): lever-weighted `target_coverage_ratio = raw_cov * matched_extent_ratio` + lightweight strided `±65 mm` arch-extent `Volume` probe (`np.isfinite`-safe outside 12 mm fine ROI, per-crossing local gradient -> low RAM) + relative landmark extent; 0/72 single-tooth DICOM false passes (`eff_cov<=0.019<0.10`), 9/9 4-tooth arches pass (`0.110–0.156`).
+- Fix (b) + A3-08FR #2 (coplanar mirror on mesh & DICOM + noisy): post-ICP 3D Householder surface chirality check (`H=I-2nn^T`, `n'=H@n`, probe skip `0.96`, removed rigid `0.30 mm` cap, quadrature+relative `refl_eff < 0.93*proper_eff` & `sqrt(proper^2-refl^2) >= 0.12 mm`); catches all clean/noisy (`sigma=0.05–0.35`) mesh & DICOM mirrors (`det=-1.0`) with 0/20 valid noisy coplanar false rejections.
+- Fix (c) + A3-08FR #3 (3D anisotropic scale & shears): 13-DoF target-regressed (`q`) PCA affine + normal-offset estimator with symmetric polar stretch tensor `S = V diag(sv) V^T` masking ONLY thin-by-thin subblock (`std<4 mm`); catches 4-tooth `xy`/`rot45` (`3.1%`) & full-arch `shear_zx_0.15` (`8.2%`)/`xz`/`yz 0.06` (`3.3–3.4%`), while valid DICOM full & 4-tooth arches stay `<=0.18%`.
+- Reg + Hardening + E2E (`test_wp07_reg`, `test_wp07b_reg_robustness`, `test_reg_extra`, `test_reg_bite_hardening`, `test_e2e_full_chain`): **`251 passed, 3 xfailed in 384.54s`** (0 failed, 0 reg xfails).
+- Real Py3.9 (`scripts/test_py39.py`, `py=3.9.6 numpy=1.26.4 scipy=1.13.1 pydicom=2.4.4` on `wp07_reg`, `wp07b`, `reg_extra`, `hardening`): **`247 passed, 3 xfailed in 376.58s`** (0 failed, 0 errors).
+- Portability & AST (`scripts/check_portability.py ivn/reg.py` + Py3.9 AST): **`OK: 0 portability violations found.`**, Py3.9 AST OK.
+- Full repo pytest (`PYTHONPATH=. ... -m pytest -q`): **`1630 passed, 9 xfailed in 654.08s`** (0 failed, 0 errors).
+- Verification level: `synthetic/unit + real Py3.9 on Mac` (real patient CBCT/IOS pending workstation).
+- Model tier: `Neon / inherit`
+TIẾP: Neon khác kiểm lại A3-08FR.

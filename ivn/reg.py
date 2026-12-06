@@ -147,6 +147,9 @@ _ICP_SETTLED_ITERS = 3
 _ICP_MAX_ROT_STEP_RAD = 0.35
 _ICP_MAX_WORKING_PTS = 15000
 _VOLUME_ROI_MARGIN_MM = 12.0
+_VOLUME_ARCH_PROBE_MARGIN_MM = 65.0
+_VOLUME_ARCH_PROBE_TARGET_STEP_MM = 1.0
+_VOLUME_ARCH_PROBE_DIST_SCALE = 1.5
 _SURFACE_CROP_MARGIN_MM = 25.0
 _ENAMEL_PROBE_RADIUS_MM = 1.5
 _BG_PROBE_RADIUS_MM = 3.0
@@ -175,6 +178,20 @@ _SURFACE_SCALE_MAX_STEP = 0.25
 _SURFACE_SCALE_CONV_TOL = 1e-5
 _SURFACE_SCALE_LM_CONSISTENCY_DEV = 0.20
 _SURFACE_SCALE_TRUST_MAX_RMS_MM = 0.35
+_ANISO_SCALE_ITERS = 6
+_ANISO_SCALE_MAX_COND = 80.0
+_ANISO_SCALE_MAX_STEP_NORM = 0.60
+_ANISO_SCALE_MIN_DET = 0.20
+_ANISO_MIN_AXIS_STD_MM = 4.0
+_CHIRALITY_LM_DEGENERATE_RATIO = 1e-6
+_CHIRALITY_TRIGGER_RMS_MM = 0.20
+_CHIRALITY_TRIGGER_P95_MM = 0.40
+_CHIRALITY_TRIGGER_MIN_FITNESS = 0.85
+_CHIRALITY_PROBE_SKIP_RATIO = 0.96
+_CHIRALITY_EFF_RMS_RATIO = 0.93
+_CHIRALITY_MIN_QUAD_DROP_MM = 0.12
+_CHIRALITY_MIN_REFL_FITNESS = 0.30
+_CHIRALITY_MIN_REFL_FITNESS_FRAC = 0.85
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +375,69 @@ def _landmark_spread_ratio(pts: np.ndarray) -> float:
     return float(sv[1] / sv[0])
 
 
+def _rms_radius(pts: np.ndarray) -> float:
+    """Bán kính RMS của tập điểm quanh trọng tâm."""
+    if len(pts) < 2:
+        return 0.0
+    centered = pts - np.mean(pts, axis=0, keepdims=True)
+    return float(np.sqrt(np.mean(np.sum(centered ** 2, axis=1))))
+
+
+def _relative_landmark_extent_ratio(
+    fit_ios: np.ndarray,
+    ios_pts: np.ndarray,
+    fit_cbct: np.ndarray,
+    target_pts: np.ndarray,
+) -> float | None:
+    """Tỉ số bán kính trải của landmark so với bề mặt IOS và bề mặt mục tiêu CBCT."""
+    if len(fit_ios) < 2 or len(ios_pts) < 3 or len(fit_cbct) < 2 or len(target_pts) < 3:
+        return None
+    r_ios = _rms_radius(ios_pts)
+    r_dst = _rms_radius(target_pts)
+    if r_ios <= 1e-9 or r_dst <= 1e-9:
+        return None
+    ratio_ios = _rms_radius(fit_ios) / r_ios
+    ratio_cbct = _rms_radius(fit_cbct) / r_dst
+    ratio = min(ratio_ios, ratio_cbct)
+    if not math.isfinite(ratio):
+        return None
+    return float(min(1.0, max(0.0, ratio)))
+
+
+def _compute_target_coverage_ratio(
+    ios_pts_final: np.ndarray,
+    ios_normals_final: np.ndarray,
+    target_pts: np.ndarray,
+    target_normals: np.ndarray,
+    normal_sign: float,
+    *,
+    max_dist_mm: float = _ICP_FINAL_MAX_DIST_MM,
+) -> tuple[float | None, float | None, float | None]:
+    """Đo độ phủ ngược bề mặt CBCT -> IOS gia trọng đòn bẩy không gian: ``(effective, raw, extent)``."""
+    if len(ios_pts_final) < 3 or len(target_pts) < 3:
+        return None, None, None
+    if len(target_pts) > _ICP_MAX_WORKING_PTS:
+        step = max(1, len(target_pts) // _ICP_MAX_WORKING_PTS)
+        eval_pts = target_pts[::step]
+        eval_nrm = target_normals[::step]
+    else:
+        eval_pts = target_pts
+        eval_nrm = target_normals
+    ios_tree = cKDTree(ios_pts_final)
+    dists, idx = ios_tree.query(eval_pts, k=1)
+    cos_ang = np.einsum("ij,ij->i", ios_normals_final[idx], normal_sign * eval_nrm)
+    inliers = (dists < float(max_dist_mm)) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+    n_in = int(np.sum(inliers))
+    raw_cov = float(n_in) / float(len(eval_pts))
+    r_all = _rms_radius(eval_pts)
+    if n_in < 3 or r_all <= 1e-9:
+        matched_ext = 0.0
+    else:
+        matched_ext = float(min(1.0, max(0.0, _rms_radius(eval_pts[inliers]) / r_all)))
+    eff_cov = float(raw_cov * matched_ext)
+    return eff_cov, raw_cov, matched_ext
+
+
 def _kabsch_se3(src: np.ndarray, dst: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
     """Khớp cứng SE(3) (Kabsch có trọng số tùy chọn) với det(R)=+1."""
     if weights is None:
@@ -413,7 +493,8 @@ def _analyze_landmarks(
     det_unc = float(np.linalg.det(r_unc))
 
     # Nếu tập điểm suy biến phẳng hoàn toàn (rank <= 2), dấu định thức của thành phần nullspace
-    # không phản ánh phản chiếu 3D; chuẩn hóa về +1.0 để tránh báo nhầm phản chiếu.
+    # không phản ánh phản chiếu 3D; chuẩn hóa về +1.0 để tránh báo nhầm phản chiếu, và giao
+    # phần thẩm định chirality 3D cho bước kiểm bề mặt hậu ICP.
     if sv[0] <= 1e-12 or sv[2] <= 1e-10 * sv[0]:
         det_unc = 1.0
 
@@ -423,6 +504,16 @@ def _analyze_landmarks(
     if not math.isfinite(estimated_scale) or estimated_scale <= 0.0:
         return det_unc, None, spread
     return det_unc, estimated_scale, spread
+
+
+def _landmarks_chirality_degenerate(src: np.ndarray, dst: np.ndarray) -> bool:
+    """Trả True nếu tập cặp landmark suy biến đồng phẳng / thiếu hạng 3D để kết luận chirality."""
+    if len(src) < 4:
+        return True
+    src_c = src - np.mean(src, axis=0, keepdims=True)
+    dst_c = dst - np.mean(dst, axis=0, keepdims=True)
+    sv = np.linalg.svd(src_c.T @ dst_c, compute_uv=False)
+    return bool(len(sv) < 3 or sv[0] <= 1e-12 or sv[2] <= _CHIRALITY_LM_DEGENERATE_RATIO * sv[0])
 
 
 def _fit_initial_kabsch_with_loo(
@@ -570,12 +661,12 @@ def _estimate_iso_and_metal_mask(
     spacing: tuple[float, float, float],
     fit_landmarks_cbct: np.ndarray,
     metal_gray_threshold: float | None,
-) -> tuple[float, float, np.ndarray, np.ndarray] | None:
+) -> tuple[float, float, float, np.ndarray, np.ndarray] | None:
     """Ước lượng mức isosurface men răng và mặt nạ kim loại bất biến dịch chuyển/tỷ lệ cường độ.
 
     Không hardcode bất kỳ hằng số HU hay giá trị xám cố định nào (vd 3000, 400, -300..300).
-    Trả về ``(iso_level, enamel_est, metal_raw_mask, valid_surface_mask)`` hoặc ``None`` nếu
-    không thể phân tách bề mặt men răng khỏi nền.
+    Trả về ``(iso_level, enamel_est, metal_cutoff, metal_raw_mask, valid_surface_mask)`` hoặc
+    ``None`` nếu không thể phân tách bề mặt men răng khỏi nền.
     """
     rk, rj, ri = roi.shape
     sx, sy, sz = spacing
@@ -665,11 +756,12 @@ def _estimate_iso_and_metal_mask(
     iso_level = 0.5 * (enamel_est + bg_est)
 
     if explicit_metal is not None:
+        metal_cutoff = float(metal_gray_threshold)  # type: ignore[arg-type]
         metal_raw = explicit_metal
     else:
         # Ngưỡng ngoại lai kim loại hoàn toàn bất biến theo phép biến đổi cường độ a*I + b (a > 0)
-        auto_metal_thresh = enamel_est + max(0.30 * contrast, 6.0 * 1.4826 * enamel_mad)
-        metal_raw = roi >= float(auto_metal_thresh)
+        metal_cutoff = float(enamel_est + max(0.30 * contrast, 6.0 * 1.4826 * enamel_mad))
+        metal_raw = roi >= metal_cutoff
 
     if np.any(metal_raw):
         halo_struct = _build_ellipsoid_struct(spacing, _METAL_HALO_MM)
@@ -678,18 +770,188 @@ def _estimate_iso_and_metal_mask(
     else:
         valid_mask = np.ones(roi.shape, dtype=bool)
 
-    return iso_level, enamel_est, metal_raw, valid_mask
+    return iso_level, enamel_est, metal_cutoff, metal_raw, valid_mask
 
 
-def _extract_cbct_surface_from_volume(
+def _extract_volume_arch_coverage_probe(
+    vol: Volume,
+    vol_affine: np.ndarray,
+    spacing: tuple[float, float, float],
+    anchor_points_lps: np.ndarray,
+    *,
+    iso_level: float,
+    enamel_est: float,
+    metal_cutoff: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Trích bề mặt thô phạm vi toàn cung (±65 mm, bước ~1 mm) để đo độ phủ ngược trên Volume.
+
+    Chỉ cắt vùng thưa với mặt nạ ``np.isfinite`` (an toàn với biên NaN ngoài ROI tinh 12 mm)
+    và tính sai phân pháp tuyến trực tiếp tại các điểm cắt biên (không cấp phát mảng gradient 3D).
+    """
+    nk, nj, ni = vol.data.shape
+    sx, sy, sz = spacing
+    st_i = max(2, int(round(_VOLUME_ARCH_PROBE_TARGET_STEP_MM / sx)))
+    st_j = max(2, int(round(_VOLUME_ARCH_PROBE_TARGET_STEP_MM / sy)))
+    st_k = max(2, int(round(_VOLUME_ARCH_PROBE_TARGET_STEP_MM / sz)))
+    step_mm = max(st_i * sx, st_j * sy, st_k * sz)
+
+    p_min = np.min(anchor_points_lps, axis=0) - _VOLUME_ARCH_PROBE_MARGIN_MM
+    p_max = np.max(anchor_points_lps, axis=0) + _VOLUME_ARCH_PROBE_MARGIN_MM
+    corners = np.array(
+        [
+            [x, y, z]
+            for x in (p_min[0], p_max[0])
+            for y in (p_min[1], p_max[1])
+            for z in (p_min[2], p_max[2])
+        ],
+        dtype=np.float64,
+    )
+    inv_aff = np.linalg.inv(vol_affine)
+    corners_h = np.c_[corners, np.ones(len(corners), dtype=np.float64)]
+    corners_ijk = (inv_aff @ corners_h.T).T[:, :3]
+
+    i0 = max(0, int(math.floor(float(np.min(corners_ijk[:, 0])))))
+    i1 = min(ni, int(math.ceil(float(np.max(corners_ijk[:, 0])))) + 1)
+    j0 = max(0, int(math.floor(float(np.min(corners_ijk[:, 1])))))
+    j1 = min(nj, int(math.ceil(float(np.max(corners_ijk[:, 1])))) + 1)
+    k0 = max(0, int(math.floor(float(np.min(corners_ijk[:, 2])))))
+    k1 = min(nk, int(math.ceil(float(np.max(corners_ijk[:, 2])))) + 1)
+
+    sub = np.asarray(vol.data[k0:k1:st_k, j0:j1:st_j, i0:i1:st_i], dtype=np.float32)
+    sk, sj, si = sub.shape
+    if min(sk, sj, si) < 2:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64), step_mm
+
+    finite = np.isfinite(sub)
+    if not np.any(finite):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64), step_mm
+
+    metal = finite & (sub >= float(metal_cutoff))
+    if np.any(metal):
+        metal_dil = binary_dilation(metal, structure=np.ones((3, 3, 3), dtype=bool))
+        valid = finite & (~metal_dil)
+    else:
+        valid = finite
+    if not np.any(valid):
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64), step_mm
+
+    sub_clean = np.where(finite, sub, np.float32(iso_level - 1.0))
+    if np.any(metal):
+        sub_clean = np.where(metal, np.float32(enamel_est), sub_clean)
+
+    field = sub_clean - np.float32(iso_level)
+    above = field >= 0.0
+
+    def _local_grad(ks: np.ndarray, js: np.ndarray, is_: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        im = np.maximum(is_ - 1, 0)
+        ip = np.minimum(is_ + 1, si - 1)
+        di = np.maximum((ip - im).astype(np.float64), 1.0)
+        gi = (sub_clean[ks, js, ip].astype(np.float64) - sub_clean[ks, js, im].astype(np.float64)) / di
+
+        jm = np.maximum(js - 1, 0)
+        jp = np.minimum(js + 1, sj - 1)
+        dj = np.maximum((jp - jm).astype(np.float64), 1.0)
+        gj = (sub_clean[ks, jp, is_].astype(np.float64) - sub_clean[ks, jm, is_].astype(np.float64)) / dj
+
+        km = np.maximum(ks - 1, 0)
+        kp = np.minimum(ks + 1, sk - 1)
+        dk = np.maximum((kp - km).astype(np.float64), 1.0)
+        gk = (sub_clean[kp, js, is_].astype(np.float64) - sub_clean[km, js, is_].astype(np.float64)) / dk
+        return gi, gj, gk
+
+    ijk_parts: list[np.ndarray] = []
+    grad_parts: list[np.ndarray] = []
+
+    for axis in (2, 1, 0):
+        if axis == 2:
+            cross = (above[:, :, :-1] != above[:, :, 1:]) & valid[:, :, :-1] & valid[:, :, 1:]
+            ks, js, is_ = np.nonzero(cross)
+            if ks.size == 0:
+                continue
+            f0 = field[ks, js, is_].astype(np.float64)
+            f1 = field[ks, js, is_ + 1].astype(np.float64)
+            denom = f0 - f1
+            safe = np.abs(denom) > 1e-12
+            ks, js, is_, f0, denom = ks[safe], js[safe], is_[safe], f0[safe], denom[safe]
+            if ks.size == 0:
+                continue
+            t = np.clip(f0 / denom, 0.0, 1.0)
+            i_c = is_.astype(np.float64) + t
+            j_c = js.astype(np.float64)
+            k_c = ks.astype(np.float64)
+            g0_i, g0_j, g0_k = _local_grad(ks, js, is_)
+            g1_i, g1_j, g1_k = _local_grad(ks, js, is_ + 1)
+        elif axis == 1:
+            cross = (above[:, :-1, :] != above[:, 1:, :]) & valid[:, :-1, :] & valid[:, 1:, :]
+            ks, js, is_ = np.nonzero(cross)
+            if ks.size == 0:
+                continue
+            f0 = field[ks, js, is_].astype(np.float64)
+            f1 = field[ks, js + 1, is_].astype(np.float64)
+            denom = f0 - f1
+            safe = np.abs(denom) > 1e-12
+            ks, js, is_, f0, denom = ks[safe], js[safe], is_[safe], f0[safe], denom[safe]
+            if ks.size == 0:
+                continue
+            t = np.clip(f0 / denom, 0.0, 1.0)
+            i_c = is_.astype(np.float64)
+            j_c = js.astype(np.float64) + t
+            k_c = ks.astype(np.float64)
+            g0_i, g0_j, g0_k = _local_grad(ks, js, is_)
+            g1_i, g1_j, g1_k = _local_grad(ks, js + 1, is_)
+        else:
+            cross = (above[:-1, :, :] != above[1:, :, :]) & valid[:-1, :, :] & valid[1:, :, :]
+            ks, js, is_ = np.nonzero(cross)
+            if ks.size == 0:
+                continue
+            f0 = field[ks, js, is_].astype(np.float64)
+            f1 = field[ks + 1, js, is_].astype(np.float64)
+            denom = f0 - f1
+            safe = np.abs(denom) > 1e-12
+            ks, js, is_, f0, denom = ks[safe], js[safe], is_[safe], f0[safe], denom[safe]
+            if ks.size == 0:
+                continue
+            t = np.clip(f0 / denom, 0.0, 1.0)
+            i_c = is_.astype(np.float64)
+            j_c = js.astype(np.float64)
+            k_c = ks.astype(np.float64) + t
+            g0_i, g0_j, g0_k = _local_grad(ks, js, is_)
+            g1_i, g1_j, g1_k = _local_grad(ks + 1, js, is_)
+
+        g_i = ((1.0 - t) * g0_i + t * g1_i) / float(st_i)
+        g_j = ((1.0 - t) * g0_j + t * g1_j) / float(st_j)
+        g_k = ((1.0 - t) * g0_k + t * g1_k) / float(st_k)
+        ijk_parts.append(np.column_stack((i0 + i_c * st_i, j0 + j_c * st_j, k0 + k_c * st_k)))
+        grad_parts.append(np.column_stack((g_i, g_j, g_k)))
+
+    if not ijk_parts:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64), step_mm
+
+    ijk_all = np.vstack(ijk_parts)
+    grad_ijk = np.vstack(grad_parts)
+    a_mat = vol_affine[:3, :3]
+    pts_lps = ijk_all @ a_mat.T + vol_affine[:3, 3][None, :]
+    grad_lps = grad_ijk @ np.linalg.inv(a_mat)
+    grad_mag = np.linalg.norm(grad_lps, axis=1)
+    positive_mag = grad_mag[grad_mag > 1e-12]
+    if positive_mag.size < 6:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64), step_mm
+    min_grad = 0.15 * float(np.percentile(positive_mag, 75))
+    keep = grad_mag >= max(min_grad, 1e-12)
+    if int(np.sum(keep)) < 6:
+        keep = grad_mag > 1e-12
+    return pts_lps[keep], -grad_lps[keep] / grad_mag[keep, None], step_mm
+
+
+def _extract_cbct_surface_and_arch_probe(
     vol: Volume,
     vol_affine: np.ndarray,
     spacing: tuple[float, float, float],
     roi_anchor_points_lps: np.ndarray,
     fit_landmarks_cbct: np.ndarray,
     metal_gray_threshold: float | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Trích điểm bề mặt sub-voxel và pháp tuyến ngoài CBCT_LPS từ ROI volume thuần numpy/scipy."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Trích đồng thời bề mặt tinh ROI (±12 mm) cho ICP và probe thô toàn cung (±65 mm) cho độ phủ."""
     roi, roi_affine = _crop_volume_roi(
         vol,
         vol_affine,
@@ -704,12 +966,13 @@ def _extract_cbct_surface_from_volume(
         fit_landmarks_cbct,
         metal_gray_threshold,
     )
+    empty = np.empty((0, 3), dtype=np.float64)
     if est is None:
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+        return empty, empty, empty, empty, _ICP_FINAL_MAX_DIST_MM
 
-    iso_level, enamel_est, metal_raw, valid_mask = est
+    iso_level, enamel_est, metal_cutoff, metal_raw, valid_mask = est
     if not np.any(valid_mask):
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+        return empty, empty, empty, empty, _ICP_FINAL_MAX_DIST_MM
 
     # Kẹp cường độ lõi kim loại về mức men răng TRƯỚC khi làm mượt để tránh loang giá trị cao
     roi_clean = np.where(metal_raw, np.float32(enamel_est), roi) if np.any(metal_raw) else roi
@@ -800,7 +1063,7 @@ def _extract_cbct_surface_from_volume(
     _collect_axis_crossings(0)
 
     if not ijk_parts:
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+        return empty, empty, empty, empty, _ICP_FINAL_MAX_DIST_MM
 
     ijk_all = np.vstack(ijk_parts)
     grad_ijk = np.vstack(grad_parts)
@@ -817,7 +1080,7 @@ def _extract_cbct_surface_from_volume(
     # Lọc bỏ các điểm cắt giả do nhiễu phẳng (gradient cực nhỏ so với phân vị trên của bề mặt)
     positive_mag = grad_mag[grad_mag > 1e-12]
     if positive_mag.size < 6:
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+        return empty, empty, empty, empty, _ICP_FINAL_MAX_DIST_MM
     min_grad = 0.15 * float(np.percentile(positive_mag, 75))
     keep = grad_mag >= max(min_grad, 1e-12)
     if int(np.sum(keep)) < 6:
@@ -825,6 +1088,40 @@ def _extract_cbct_surface_from_volume(
 
     pts_lps = pts_lps[keep]
     normals_lps = -grad_lps[keep] / grad_mag[keep, None]
+
+    # Trích thêm probe thô phạm vi toàn cung (±65 mm, bước ~1 mm) để phát hiện lát cắt 1 răng
+    arch_pts, arch_normals, step_mm = _extract_volume_arch_coverage_probe(
+        vol,
+        vol_affine,
+        spacing,
+        roi_anchor_points_lps,
+        iso_level=iso_level,
+        enamel_est=enamel_est,
+        metal_cutoff=metal_cutoff,
+    )
+    if len(arch_pts) >= 6:
+        cov_dist_mm = max(_ICP_FINAL_MAX_DIST_MM, _VOLUME_ARCH_PROBE_DIST_SCALE * step_mm)
+        return pts_lps, normals_lps, arch_pts, arch_normals, cov_dist_mm
+    return pts_lps, normals_lps, pts_lps, normals_lps, _ICP_FINAL_MAX_DIST_MM
+
+
+def _extract_cbct_surface_from_volume(
+    vol: Volume,
+    vol_affine: np.ndarray,
+    spacing: tuple[float, float, float],
+    roi_anchor_points_lps: np.ndarray,
+    fit_landmarks_cbct: np.ndarray,
+    metal_gray_threshold: float | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Trích điểm bề mặt sub-voxel và pháp tuyến ngoài CBCT_LPS từ ROI volume thuần numpy/scipy."""
+    pts_lps, normals_lps, _, _, _ = _extract_cbct_surface_and_arch_probe(
+        vol,
+        vol_affine,
+        spacing,
+        roi_anchor_points_lps,
+        fit_landmarks_cbct,
+        metal_gray_threshold,
+    )
     return pts_lps, normals_lps
 
 
@@ -1276,6 +1573,307 @@ def _estimate_surface_scale(
     return float(s_acc)
 
 
+def _estimate_surface_anisotropic_scales(
+    pts_final: np.ndarray,
+    normals_final: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+    tree: cKDTree,
+    normal_sign: float,
+    *,
+    min_spread_ratio: float,
+) -> tuple[float, ...] | None:
+    """Ước lượng các hệ số co giãn chính (``d_cbct / d_ios``) theo 3D affine point-to-plane.
+
+    Khớp ma trận biến dạng tuyến tính 3x3 + tịnh tiến + độ dày mặt đẳng trị ``normal_offset``
+    (13 bậc tự do) trong khung PCA của bề mặt đã căn chỉnh, hồi quy trên tọa độ mục tiêu ``q``
+    để triệt tiêu sai lệch suy giảm (errors-in-variables attenuation) khi bề mặt IOS có nhiễu.
+    Chỉ trích giá trị kỳ dị của ``A[:, well_idx]`` (bất biến xoay trái ``R @ A``) dọc các trục
+    PCA có độ trải ``std_k >= _ANISO_MIN_AXIS_STD_MM`` để bắt co giãn dị hướng triệt tiêu vết
+    (vd ``(1.03, 0.97, 1.0)`` hoặc kéo cắt xoay 45°) mà không bị nhạy sai lệch voxel trục mỏng.
+    """
+    if len(pts_final) < _SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < _SURFACE_SCALE_MIN_INLIERS:
+        return None
+
+    if len(pts_final) > _ICP_MAX_WORKING_PTS:
+        step = max(1, len(pts_final) // _ICP_MAX_WORKING_PTS)
+        p_cur = pts_final[::step].copy()
+        n_cur = normals_final[::step].copy()
+    else:
+        p_cur = pts_final.copy()
+        n_cur = normals_final.copy()
+
+    c0 = np.mean(p_cur, axis=0)
+    _, sv_p, vt_p = np.linalg.svd(p_cur - c0[None, :], full_matrices=False)
+    if len(sv_p) < 3:
+        return None
+    stds = sv_p / math.sqrt(float(len(p_cur)))
+    well_idx = [k for k in range(3) if float(stds[k]) >= _ANISO_MIN_AXIS_STD_MM]
+    if not well_idx:
+        return None
+    v_basis = vt_p.T.copy()
+
+    a_acc = np.eye(3, dtype=np.float64)
+    for it in range(_ANISO_SCALE_ITERS):
+        dists, idx = tree.query(p_cur, k=1)
+        q_match = dst_pts[idx]
+        n_match = normal_sign * dst_normals[idx]
+        cos_ang = np.einsum("ij,ij->i", n_cur, n_match)
+        valid = (dists < _SURFACE_SCALE_MAX_DIST_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+        n_valid = int(np.sum(valid))
+        if n_valid < _SURFACE_SCALE_MIN_INLIERS:
+            return None
+
+        p_in = p_cur[valid]
+        q_in = q_match[valid]
+        n_in = n_match[valid]
+        if it == 0 and _landmark_spread_ratio(p_in) < min_spread_ratio:
+            return None
+
+        rhs = np.einsum("ij,ij->i", q_in - p_in, n_in)
+        rhs_centered = rhs - float(np.median(rhs))
+        weights = _compute_irls_weights(rhs_centered, use_tukey=(it >= 1))
+        w_sum = float(np.sum(weights))
+        if w_sum <= 1e-12 or int(np.sum(weights > 1e-6)) < _SURFACE_SCALE_MIN_INLIERS:
+            return None
+
+        centroid = np.sum(q_in * weights[:, None], axis=0) / w_sum
+        dq_loc = (q_in - centroid[None, :]) @ v_basis
+        n_loc = n_in @ v_basis
+
+        cols = [n_loc[:, a] * dq_loc[:, b] for a in range(3) for b in range(3)]
+        cols.extend([n_loc[:, 0], n_loc[:, 1], n_loc[:, 2], np.ones(n_valid, dtype=np.float64)])
+        a_mat = np.column_stack(cols)
+
+        sqrt_w = np.sqrt(np.maximum(weights, 0.0))
+        aw = a_mat * sqrt_w[:, None]
+        bw = rhs * sqrt_w
+
+        col_norms = np.linalg.norm(aw, axis=0)
+        if np.any(col_norms <= 1e-12):
+            return None
+        sv_a = np.linalg.svd(aw / col_norms[None, :], compute_uv=False)
+        if len(sv_a) < 13 or sv_a[-1] <= 1e-12 or float(sv_a[0] / sv_a[-1]) > _ANISO_SCALE_MAX_COND:
+            return None
+
+        sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
+        if rank < 13 or not np.all(np.isfinite(sol)):
+            return None
+
+        e_loc = sol[:9].reshape(3, 3)
+        t_loc = sol[9:12]
+        e_norm = float(np.linalg.norm(e_loc))
+        if e_norm > _ANISO_SCALE_MAX_STEP_NORM:
+            return None
+        if float(np.linalg.norm(t_loc)) > 2.0 * _SURFACE_SCALE_MAX_DIST_MM:
+            return None
+
+        inv_m_loc = np.eye(3, dtype=np.float64) - e_loc
+        if float(np.linalg.det(inv_m_loc)) <= _ANISO_SCALE_MIN_DET:
+            return None
+        m_step_loc = np.linalg.inv(inv_m_loc)
+        t_step_loc = m_step_loc @ t_loc
+
+        m_step_world = v_basis @ m_step_loc @ v_basis.T
+        t_step_world = v_basis @ t_step_loc
+        p_cur = (p_cur - centroid[None, :]) @ m_step_world.T + centroid[None, :] + t_step_world[None, :]
+        inv_m_world_t = np.linalg.inv(m_step_world).T
+        n_cur = n_cur @ inv_m_world_t.T
+        n_cur = n_cur / np.maximum(np.linalg.norm(n_cur, axis=1, keepdims=True), 1e-12)
+        a_acc = m_step_loc @ a_acc
+        if e_norm < _SURFACE_SCALE_CONV_TOL:
+            break
+
+    dists_end, idx_end = tree.query(p_cur, k=1)
+    n_end_match = normal_sign * dst_normals[idx_end]
+    cos_end = np.einsum("ij,ij->i", n_cur, n_end_match)
+    valid_end = (dists_end < _SURFACE_SCALE_MAX_DIST_MM) & (cos_end >= _MIN_NORMAL_AGREEMENT)
+    if int(np.sum(valid_end)) < _SURFACE_SCALE_MIN_INLIERS:
+        return None
+    plane_res = np.einsum("ij,ij->i", dst_pts[idx_end[valid_end]] - p_cur[valid_end], n_end_match[valid_end])
+    plane_res_c = plane_res - float(np.median(plane_res))
+    w_end = _compute_irls_weights(plane_res_c, use_tukey=True)
+    w_end_sum = float(np.sum(w_end))
+    if w_end_sum <= 1e-12:
+        return None
+    post_plane_rms = float(math.sqrt(float(np.sum(w_end * (plane_res_c ** 2)) / w_end_sum)))
+    if not math.isfinite(post_plane_rms) or post_plane_rms > _SURFACE_SCALE_TRUST_MAX_RMS_MM:
+        return None
+
+    # Tensor co giãn đối xứng phân cực S = (A^T A)^{1/2} (bất biến xoay trái R @ A):
+    # chỉ che khối con mỏng-x-mỏng (i, j đều ngoài well_idx), giữ nguyên toàn bộ phần tử
+    # đường chéo lẫn trượt cắt ngoài đường chéo (shear) chạm vào well_idx.
+    _, sv_a, vt_a = np.linalg.svd(a_acc)
+    s_polar = vt_a.T @ np.diag(sv_a) @ vt_a
+    s_eff = s_polar.copy()
+    well_set = set(well_idx)
+    for i in range(3):
+        for j in range(3):
+            if i not in well_set and j not in well_set:
+                s_eff[i, j] = 1.0 if i == j else 0.0
+    eigs = np.linalg.eigvalsh(s_eff)
+    if eigs.size == 0 or not np.all(np.isfinite(eigs)) or np.any(eigs <= 0.0):
+        return None
+    return tuple(float(v) for v in eigs)
+
+
+def _effective_icp_rms(fitness: float, rms_mm: float | None) -> float:
+    """Năng lượng M-estimator cắt ngưỡng quy về đơn vị mm (kết hợp đồng thời fitness và RMS)."""
+    tau = _ICP_FINAL_MAX_DIST_MM
+    if rms_mm is None or not math.isfinite(rms_mm):
+        return tau
+    f_clamped = min(1.0, max(0.0, float(fitness)))
+    energy = (1.0 - f_clamped) * (tau ** 2) + f_clamped * (float(rms_mm) ** 2)
+    return float(math.sqrt(max(energy, 0.0)))
+
+
+def _check_surface_chirality(
+    ios_pts_init: np.ndarray,
+    ios_normals_init: np.ndarray,
+    ios_pts_final: np.ndarray,
+    ios_normals_final: np.ndarray,
+    dst_pts: np.ndarray,
+    dst_normals: np.ndarray,
+    tree: cKDTree,
+    normal_sign: float,
+    fit_cbct: np.ndarray,
+    *,
+    proper_fitness: float,
+    proper_rms_mm: float | None,
+) -> tuple[bool, float | None, float]:
+    """Kiểm chirality bề mặt 3D hậu ICP bằng phép phản chiếu Householder ``H = I - 2 n n^T`` (det=-1).
+
+    So sánh chất lượng khớp của phép phản chiếu gương (tinh chỉnh bằng SE(3) point-to-plane ICP
+    trên khung đã phản chiếu, giữ nguyên ``det(R_se3 @ H) == -1``) với nghiệm thuận tay phải ``SE(3)``.
+    Không dùng phép lật dấu tọa độ trực tiếp; bảo toàn pháp tuyến ngoài hình học qua ``n' = H @ n``.
+    """
+    proper_eff_rms = _effective_icp_rms(proper_fitness, proper_rms_mm)
+    if len(ios_pts_final) < 6 or len(dst_pts) < 6:
+        return False, None, proper_eff_rms
+
+    # Xây dựng các mặt phẳng phản chiếu Householder ứng viên:
+    # 1) Mặt phẳng khớp tốt nhất của landmark (trên cả pose tiền ICP lẫn pose hậu ICP)
+    # 2) Ba mặt phẳng chính PCA của bề mặt IOS đã căn chỉnh
+    c_final = np.mean(ios_pts_final, axis=0)
+    _, _, vt_final = np.linalg.svd(ios_pts_final - c_final[None, :], full_matrices=True)
+
+    c_lm = np.mean(fit_cbct, axis=0)
+    _, _, vt_lm = np.linalg.svd(fit_cbct - c_lm[None, :], full_matrices=True)
+    n_lm = vt_lm[-1]
+
+    # (source_tag, center, normal_unit) với source_tag=0 -> ios_pts_final, source_tag=1 -> ios_pts_init
+    raw_planes: list[tuple[int, np.ndarray, np.ndarray]] = [(0, c_lm, n_lm)]
+    if float(np.max(np.linalg.norm(ios_pts_final - ios_pts_init, axis=1))) > 0.05:
+        raw_planes.append((1, c_lm, n_lm))
+    for axis_idx in range(3):
+        raw_planes.append((0, c_final, vt_final[axis_idx]))
+
+    # Lọc trùng mặt phẳng cùng nguồn điểm
+    planes: list[tuple[int, np.ndarray, np.ndarray]] = []
+    for src_tag, center, n_vec in raw_planes:
+        n_norm = float(np.linalg.norm(n_vec))
+        if n_norm <= 1e-12:
+            continue
+        n_u = n_vec / n_norm
+        is_dup = False
+        for prev_tag, prev_c, prev_n in planes:
+            if prev_tag == src_tag and abs(float(np.dot(n_u, prev_n))) > 0.995:
+                plane_gap = abs(float(np.dot(center - prev_c, prev_n)))
+                if plane_gap < 1.0:
+                    is_dup = True
+                    break
+        if not is_dup:
+            planes.append((src_tag, center, n_u))
+
+    if len(ios_pts_final) > _ICP_MAX_WORKING_PTS:
+        w_step = max(1, len(ios_pts_final) // _ICP_MAX_WORKING_PTS)
+        work_pts_pair = (ios_pts_final[::w_step], ios_pts_init[::w_step])
+        work_nrm_pair = (ios_normals_final[::w_step], ios_normals_init[::w_step])
+    else:
+        work_pts_pair = (ios_pts_final, ios_pts_init)
+        work_nrm_pair = (ios_normals_final, ios_normals_init)
+
+    if len(work_pts_pair[0]) > _ICP_MULTISTART_PROBE_PTS:
+        p_step = max(1, len(work_pts_pair[0]) // _ICP_MULTISTART_PROBE_PTS)
+        probe_pts_pair = (work_pts_pair[0][::p_step], work_pts_pair[1][::p_step])
+        probe_nrm_pair = (work_nrm_pair[0][::p_step], work_nrm_pair[1][::p_step])
+    else:
+        probe_pts_pair = work_pts_pair
+        probe_nrm_pair = work_nrm_pair
+
+    signs: tuple[float, float] = (normal_sign, -normal_sign)
+    best_probe_key: tuple[int, float, int] | None = None
+    best_probe_eff_rms = float("inf")
+    best_probe_meta: tuple[int, np.ndarray, np.ndarray, np.ndarray, float] | None = None
+
+    for src_tag, center, n_u in planes:
+        h_mat = np.eye(3, dtype=np.float64) - 2.0 * np.outer(n_u, n_u)
+        if abs(float(np.linalg.det(h_mat)) + 1.0) > 1e-6:
+            continue
+        p_probe = (probe_pts_pair[src_tag] - center[None, :]) @ h_mat.T + center[None, :]
+        n_probe = probe_nrm_pair[src_tag] @ h_mat.T
+        for sign in signs:
+            t_m, conv_m, fit_m, rms_m, n_in_m = _icp_single_sign(
+                p_probe,
+                n_probe,
+                dst_pts,
+                dst_normals,
+                tree,
+                sign,
+                stages=_ICP_MULTISTART_PROBE_STAGES_MM,
+            )
+            key_m = _icp_candidate_rank_key(fit_m, rms_m, conv_m, n_in_m)
+            if best_probe_key is None or key_m > best_probe_key:
+                best_probe_key = key_m
+                best_probe_eff_rms = _effective_icp_rms(fit_m, rms_m)
+                best_probe_meta = (src_tag, center, h_mat, t_m, sign)
+
+    if best_probe_meta is None or best_probe_eff_rms >= _CHIRALITY_PROBE_SKIP_RATIO * proper_eff_rms:
+        return False, None, proper_eff_rms
+
+    src_tag, center, h_mat, t_seed, sign_best = best_probe_meta
+    p_work_mir = (work_pts_pair[src_tag] - center[None, :]) @ h_mat.T + center[None, :]
+    n_work_mir = work_nrm_pair[src_tag] @ h_mat.T
+    p_work_seed = p_work_mir @ t_seed[:3, :3].T + t_seed[:3, 3][None, :]
+    n_work_seed = n_work_mir @ t_seed[:3, :3].T
+    t_pol, _, _, _, _ = _icp_single_sign(
+        p_work_seed,
+        n_work_seed,
+        dst_pts,
+        dst_normals,
+        tree,
+        sign_best,
+    )
+    t_refl_se3 = _orthonormalize_se3(t_pol @ t_seed, name="chirality_refl_se3")
+
+    full_pts_src = ios_pts_final if src_tag == 0 else ios_pts_init
+    full_nrm_src = ios_normals_final if src_tag == 0 else ios_normals_init
+    p_full_mir = (full_pts_src - center[None, :]) @ h_mat.T + center[None, :]
+    n_full_mir = full_nrm_src @ h_mat.T
+    p_full_end = p_full_mir @ t_refl_se3[:3, :3].T + t_refl_se3[:3, 3][None, :]
+    n_full_end = n_full_mir @ t_refl_se3[:3, :3].T
+
+    dists, idx = tree.query(p_full_end, k=1)
+    cos_ang = np.einsum("ij,ij->i", n_full_end, sign_best * dst_normals[idx])
+    inliers = (dists < _ICP_FINAL_MAX_DIST_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
+    n_in = int(np.sum(inliers))
+    if n_in < 6:
+        return False, None, proper_eff_rms
+
+    refl_fitness = float(n_in) / float(len(full_pts_src))
+    refl_rms = float(np.sqrt(np.mean(dists[inliers] ** 2)))
+    refl_eff_rms = _effective_icp_rms(refl_fitness, refl_rms)
+
+    min_req_fit = max(_CHIRALITY_MIN_REFL_FITNESS, _CHIRALITY_MIN_REFL_FITNESS_FRAC * proper_fitness)
+    quad_drop_mm = math.sqrt(max(proper_eff_rms ** 2 - refl_eff_rms ** 2, 0.0))
+    is_improper = bool(
+        refl_fitness >= min_req_fit
+        and refl_eff_rms < _CHIRALITY_EFF_RMS_RATIO * proper_eff_rms
+        and quad_drop_mm >= _CHIRALITY_MIN_QUAD_DROP_MM
+    )
+    return is_improper, refl_rms, proper_eff_rms
+
+
 # ---------------------------------------------------------------------------
 # API công khai
 # ---------------------------------------------------------------------------
@@ -1293,6 +1891,8 @@ def evaluate_registration_gates(
     reference_tooth_count: int | None = None,
     require_heldout_tre: bool = False,
     icp_converged: bool | None = None,
+    target_coverage_ratio: float | None = None,
+    extra_metrics: dict[str, float | int | bool | None] | None = None,
 ) -> GateReport:
     """Đánh giá toàn bộ cổng chất lượng registration theo chính sách fail-closed."""
     _validate_config(config)
@@ -1368,6 +1968,17 @@ def evaluate_registration_gates(
         if tre_val is None or tre_val < 0.0 or tre_val > float(config.max_heldout_tre_mm):
             failed.append("heldout_tre_mm")
 
+    cov_val: float | None = None
+    if target_coverage_ratio is not None:
+        cov_val = _try_finite_float(target_coverage_ratio)
+        if (
+            cov_val is None
+            or cov_val < 0.0
+            or cov_val > 1.0 + 1e-9
+            or cov_val < float(config.min_landmark_spread_ratio)
+        ):
+            failed.append("target_coverage_ratio")
+
     metrics: dict[str, float | int | bool | None] = {
         "det_rotation": det_val,
         "estimated_scale": scale_val,
@@ -1380,7 +1991,12 @@ def evaluate_registration_gates(
         "surface_rms_mm": rms_val,
         "landmark_drift_mm": drift_val,
         "heldout_tre_mm": tre_val,
+        "target_coverage_ratio": cov_val,
     }
+    if extra_metrics is not None:
+        for k, v in extra_metrics.items():
+            if k not in metrics:
+                metrics[k] = v
     return GateReport(passed=(len(failed) == 0), failed_gates=tuple(failed), metrics=metrics)
 
 
@@ -1467,7 +2083,9 @@ def register_ios_to_cbct(
 
     # Bước 1: Chẩn đoán chirality, scale landmark, độ trải và tiền căn chỉnh cứng Kabsch
     n_pairs = int(len(fit_ios))
-    det_rotation, lm_scale, spread_ratio = _analyze_landmarks(fit_ios, fit_cbct)
+    det_rotation, lm_scale, intrinsic_spread_ratio = _analyze_landmarks(fit_ios, fit_cbct)
+    lm_chirality_degenerate = _landmarks_chirality_degenerate(fit_ios, fit_cbct)
+    spread_ratio = intrinsic_spread_ratio
 
     if n_pairs >= 3:
         t_init = _kabsch_se3(fit_ios, fit_cbct)
@@ -1534,17 +2152,20 @@ def register_ios_to_cbct(
     ios_pts_init = apply_transform(t_init, ios_pts_valid)
     ios_normals_init = ios_normals_valid @ t_init[:3, :3].T
 
+    cov_dist_mm = _ICP_FINAL_MAX_DIST_MM
     if is_volume:
         assert isinstance(cbct_volume_or_surface, Volume)
         assert vol_affine is not None and vol_spacing is not None
         anchor_pts = np.vstack((ios_pts_init, fit_cbct))
-        dst_pts, dst_normals = _extract_cbct_surface_from_volume(
-            cbct_volume_or_surface,
-            vol_affine,
-            vol_spacing,
-            anchor_pts,
-            fit_cbct,
-            metal_thresh,
+        dst_pts, dst_normals, full_dst_pts, full_dst_normals, cov_dist_mm = (
+            _extract_cbct_surface_and_arch_probe(
+                cbct_volume_or_surface,
+                vol_affine,
+                vol_spacing,
+                anchor_pts,
+                fit_cbct,
+                metal_thresh,
+            )
         )
     else:
         assert cbct_verts is not None and cbct_faces is not None
@@ -1554,6 +2175,8 @@ def register_ios_to_cbct(
             raise RegistrationError("Bề mặt CBCT suy biến: không có đủ đỉnh có pháp tuyến hợp lệ")
         all_dst_pts = cbct_verts[valid_cbct]
         all_dst_normals = cbct_normals[valid_cbct]
+        full_dst_pts = all_dst_pts
+        full_dst_normals = all_dst_normals
         # Cắt ROI mục tiêu quanh hộp bao IOS đã tiền căn chỉnh (giữ nguyên pháp tuyến đã tính trên toàn bề mặt)
         box_min = np.min(ios_pts_init, axis=0) - _SURFACE_CROP_MARGIN_MM
         box_max = np.max(ios_pts_init, axis=0) + _SURFACE_CROP_MARGIN_MM
@@ -1564,6 +2187,13 @@ def register_ios_to_cbct(
         else:
             dst_pts = all_dst_pts
             dst_normals = all_dst_normals
+
+    # Bước 3b: Chuẩn hóa độ trải landmark theo cả kích thước lưới IOS lẫn bề mặt mục tiêu CBCT
+    lm_target_extent_ratio = _relative_landmark_extent_ratio(
+        fit_ios, ios_pts_valid, fit_cbct, full_dst_pts
+    )
+    if lm_target_extent_ratio is not None:
+        spread_ratio = min(intrinsic_spread_ratio, lm_target_extent_ratio)
 
     # Bước 4: ICP point-to-plane hai chiều pháp tuyến kháng ngoại lai (+ multi-start khi cần)
     t_icp, icp_converged, icp_fitness, surface_rms_mm, normal_sign, icp_tree = _run_dual_winding_icp(
@@ -1579,14 +2209,66 @@ def register_ios_to_cbct(
     )
 
     t_total = _orthonormalize_se3(t_icp @ t_init, name="transform_ios_to_cbct")
+    ios_pts_final = apply_transform(t_total, ios_pts_valid)
+    ios_normals_final = ios_normals_valid @ t_total[:3, :3].T
 
-    # Bước 4b: Ước lượng tỷ lệ đẳng hướng trên bề mặt dày đặc sau ICP:
+    # Bước 4a: Đo độ phủ ngược gia trọng đòn bẩy không gian từ bề mặt mục tiêu CBCT về lưới IOS đã căn chỉnh
+    target_coverage_ratio, raw_target_coverage_ratio, matched_target_extent_ratio = (
+        _compute_target_coverage_ratio(
+            ios_pts_final,
+            ios_normals_final,
+            full_dst_pts,
+            full_dst_normals,
+            normal_sign,
+            max_dist_mm=cov_dist_mm,
+        )
+    )
+
+    # Bước 4b: Kiểm chirality bề mặt 3D hậu ICP khi landmark đồng phẳng / suy biến hoặc phần dư cao
+    chirality_refl_rms_mm: float | None = None
+    chirality_proper_eff_rms_mm: float | None = None
+    if det_rotation > 0.0 and icp_tree is not None:
+        dists_fin, _ = icp_tree.query(ios_pts_final, k=1)
+        surface_p95_mm = float(np.percentile(dists_fin, 95)) if len(dists_fin) > 0 else None
+        need_chirality_check = (
+            lm_chirality_degenerate
+            or surface_rms_mm is None
+            or surface_rms_mm > _CHIRALITY_TRIGGER_RMS_MM
+            or surface_p95_mm is None
+            or surface_p95_mm > _CHIRALITY_TRIGGER_P95_MM
+            or icp_fitness < _CHIRALITY_TRIGGER_MIN_FITNESS
+        )
+        if need_chirality_check:
+            is_improper, chirality_refl_rms_mm, chirality_proper_eff_rms_mm = _check_surface_chirality(
+                ios_pts_init,
+                ios_normals_init,
+                ios_pts_final,
+                ios_normals_final,
+                dst_pts,
+                dst_normals,
+                icp_tree,
+                normal_sign,
+                fit_cbct,
+                proper_fitness=icp_fitness,
+                proper_rms_mm=surface_rms_mm,
+            )
+            if is_improper:
+                det_rotation = -1.0
+
+    # Bước 4c: Ước lượng tỷ lệ đẳng hướng & co giãn dị hướng 3D trên bề mặt dày đặc sau ICP:
     # - Khi ICP hội tụ sạch (converged, RMS & fitness đạt ngưỡng): ưu tiên surface_scale
     #   (với kiểm tra nhất quán so với lm_scale) để khử nhiễu lấy mẫu từ vài điểm mốc.
     # - Khi ICP chưa hội tụ sạch nhưng vẫn có đủ độ phủ bề mặt: CHỈ chọn giá trị bảo thủ
     #   (lệch 1.0 nhiều hơn) để phát hiện thêm méo tỷ lệ nhỏ bị che bởi nhiễu landmark,
     #   tuyệt đối không bao giờ làm giảm sai lệch tỷ lệ khi ICP không sạch.
+    # - Đồng thời kiểm tra các hệ số co giãn chính dị hướng dọc trục PCA đủ đòn bẩy; nếu trục
+    #   nào lệch 1.0 nhiều hơn ước lượng đẳng hướng thì lấy giá trị bảo thủ đó để không bỏ lọt
+    #   biến dạng dị hướng triệt tiêu vết (vd (1.03, 0.97, 1.0)).
     estimated_scale = lm_scale
+    isotropic_scale = lm_scale
+    aniso_scale_min: float | None = None
+    aniso_scale_max: float | None = None
+    aniso_scale_dev: float | None = None
     icp_fit_clean = (
         icp_converged
         and icp_tree is not None
@@ -1595,8 +2277,6 @@ def register_ios_to_cbct(
         and icp_fitness >= float(config.min_icp_fitness)
     )
     if icp_tree is not None and icp_fitness >= float(config.min_icp_fitness):
-        ios_pts_final = apply_transform(t_total, ios_pts_valid)
-        ios_normals_final = ios_normals_valid @ t_total[:3, :3].T
         surface_scale = _estimate_surface_scale(
             ios_pts_final,
             ios_normals_final,
@@ -1621,6 +2301,29 @@ def register_ios_to_cbct(
                 dev_lm = max(lm_scale, 1.0 / lm_scale) - 1.0
                 dev_sf = max(surface_scale, 1.0 / surface_scale) - 1.0
                 estimated_scale = surface_scale if dev_sf >= dev_lm else lm_scale
+        isotropic_scale = estimated_scale
+
+        aniso_scales = _estimate_surface_anisotropic_scales(
+            ios_pts_final,
+            ios_normals_final,
+            dst_pts,
+            dst_normals,
+            icp_tree,
+            normal_sign,
+            min_spread_ratio=float(config.min_landmark_spread_ratio),
+        )
+        if aniso_scales is not None:
+            aniso_scale_min = float(min(aniso_scales))
+            aniso_scale_max = float(max(aniso_scales))
+            worst_aniso = max(aniso_scales, key=lambda s: max(s, 1.0 / s) - 1.0)
+            aniso_scale_dev = max(worst_aniso, 1.0 / worst_aniso) - 1.0
+            iso_dev = (
+                (max(estimated_scale, 1.0 / estimated_scale) - 1.0)
+                if (estimated_scale is not None and estimated_scale > 0.0)
+                else -1.0
+            )
+            if aniso_scale_dev > iso_dev:
+                estimated_scale = worst_aniso
 
     # Bước 5: Đo drift landmark và TRE trên eval_landmarks_* (chỉ sau khi T_total đã khóa cứng)
     lm_init_lps = apply_transform(t_init, fit_ios)
@@ -1632,6 +2335,18 @@ def register_ios_to_cbct(
         pred_eval = apply_transform(t_total, eval_ios)
         heldout_tre_mm = _rms_distance(pred_eval, eval_cbct)
 
+    extra_gate_metrics: dict[str, float | int | bool | None] = {
+        "landmark_intrinsic_spread_ratio": intrinsic_spread_ratio,
+        "landmark_target_extent_ratio": lm_target_extent_ratio,
+        "raw_target_coverage_ratio": raw_target_coverage_ratio,
+        "matched_target_extent_ratio": matched_target_extent_ratio,
+        "chirality_surface_refl_rms_mm": chirality_refl_rms_mm,
+        "chirality_surface_proper_eff_rms_mm": chirality_proper_eff_rms_mm,
+        "isotropic_scale": isotropic_scale,
+        "anisotropic_scale_min": aniso_scale_min,
+        "anisotropic_scale_max": aniso_scale_max,
+        "anisotropic_scale_deviation": aniso_scale_dev,
+    }
     gate = evaluate_registration_gates(
         config=config,
         det_rotation=det_rotation,
@@ -1645,6 +2360,8 @@ def register_ios_to_cbct(
         reference_tooth_count=ref_teeth,
         require_heldout_tre=(eval_ios is not None),
         icp_converged=icp_converged,
+        target_coverage_ratio=target_coverage_ratio,
+        extra_metrics=extra_gate_metrics,
     )
 
     return RegistrationResult(
