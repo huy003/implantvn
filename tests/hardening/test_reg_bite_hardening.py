@@ -584,14 +584,6 @@ def test_bite_tiny_patch_overlap_below_2_pct_fails_closed() -> None:
     assert res.passed is False
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.bite PPF locks a 2-tooth left molar buccal crop (2u/2l, ~8.6%/10.7% arch overlap) "
-        "onto wrong contralateral upper teeth (u_res=0.235mm) and passes ALL UNILATERAL_BITE_CONFIG "
-        "gates with catastrophic false-pass lTRE=73.26mm > 0.40mm and clearance error +0.48mm"
-    ),
-)
 def test_bite_shrinking_2tooth_crop_under_unilateral_config_must_not_false_pass(
     clean_bite_phantom: dict[str, Any],
 ) -> None:
@@ -1067,14 +1059,6 @@ def test_reg_trace_preserving_anisotropic_scale_must_not_false_pass() -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.bite estimates scalar isotropic scale only; opposite-sign anisotropic distortion "
-        "(1.03, 0.97, 1.0) cancels to estimated_scale~0.99-1.00 and false-passes SYNTH_BITE_CONFIG "
-        "with lTRE=0.545mm (lower) / 0.662mm (bite) > 0.40mm"
-    ),
-)
 @pytest.mark.parametrize("target", ["lower", "bite"])
 def test_bite_trace_preserving_anisotropic_scale_must_not_false_pass(
     clean_bite_phantom: dict[str, Any],

@@ -888,3 +888,141 @@ def test_a305_fix_noisy_bilateral_seed_sweep_0_to_39() -> None:
         assert lower_tre <= 0.40, f"seed={seed} lTRE={lower_tre:.4f} mm exceeded contract limit 0.40 mm"
         assert res.occlusal_clearance_mm is not None
         assert res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
+
+
+# ===========================================================================
+# 7. A3-07F: 2-tooth left/right buccal crop pose ambiguity & 3-axis anisotropic scale
+# ===========================================================================
+
+
+def _slice_bite_patches(
+    bite_vertices: np.ndarray,
+    bite_faces: np.ndarray,
+    patch_indices: list[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract selected buccal tooth patches from a bilateral phantom bite mesh."""
+    n_patch_v = 11 * 9
+    n_patch_f = 10 * 8 * 2
+    verts_list: list[np.ndarray] = []
+    faces_list: list[np.ndarray] = []
+    v_off = 0
+    for pid in patch_indices:
+        verts_list.append(bite_vertices[pid * n_patch_v : (pid + 1) * n_patch_v])
+        faces_list.append(bite_faces[pid * n_patch_f : (pid + 1) * n_patch_f] - pid * n_patch_v + v_off)
+        v_off += n_patch_v
+    return np.vstack(verts_list).copy(), np.vstack(faces_list).copy()
+
+
+@pytest.mark.parametrize(
+    ("side_label", "patch_ids", "missing_lower", "noise_sd", "seed", "expect_ambiguous"),
+    [
+        ("left_2u2l_clean_s0", [8, 9, 17, 18], (1,), 0.0, 0, True),
+        ("left_2u2l_noisy_s1", [8, 9, 17, 18], (1,), 0.10, 1, True),
+        ("right_2u2l_adj_clean_s0", [0, 1, 10, 11], (), 0.0, 0, True),
+        ("right_2u2l_adj_noisy_s0", [0, 1, 10, 11], (), 0.10, 0, True),
+        ("right_2u2l_gap_clean_s0", [0, 2, 10, 11], (1,), 0.0, 0, False),
+    ],
+)
+def test_a307f_two_tooth_left_and_right_buccal_crops_never_false_pass(
+    side_label: str,
+    patch_ids: list[int],
+    missing_lower: tuple[int, ...],
+    noise_sd: float,
+    seed: int,
+    expect_ambiguous: bool,
+) -> None:
+    """A3-07F: 2-tooth left & right molar crops MUST fail closed (ambiguous_pose) or recover exact pose."""
+    p = PB.make_bite_phantom(
+        bite_noise_sd_mm=noise_sd,
+        arch_noise_sd_mm=0.02 if noise_sd > 0.0 else 0.0,
+        missing_lower_teeth=missing_lower,
+        occlusal_gap_mm=0.25,
+        seed=seed,
+    )
+    bv, bf = _slice_bite_patches(p["bite_ios_vertices"], p["bite_ios_faces"], patch_ids)
+    res = align_bite(
+        p["upper_cbct_vertices"],
+        p["upper_cbct_faces"],
+        p["lower_ios_vertices"],
+        p["lower_ios_faces"],
+        bv,
+        bf,
+        config=_UNILATERAL_CFG,
+    )
+    assert_rigid(res.T_lower_to_cbct, name=f"{side_label}_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name=f"{side_label}_T_bite")
+    assert res.frame == "CBCT_LPS"
+    assert res.review_status == "draft_ai"
+
+    lower_tre = _rms_tre(apply(res.T_lower_to_cbct, p["eval_points_lower_ios"]), p["eval_points_lower_cbct"])
+    bite_tre = _rms_tre(apply(res.T_bite_to_cbct, p["eval_points_bite_ios"]), p["eval_points_bite_cbct"])
+    if expect_ambiguous:
+        assert res.passed is False, f"{side_label}: expected fail-closed, got passed=True (lTRE={lower_tre:.3f}mm)"
+        assert "ambiguous_pose" in res.reasons
+        assert res.provenance.get("pose_ambiguous") is True
+    elif res.passed:
+        assert res.reasons == ()
+        assert lower_tre <= 0.40
+        assert bite_tre <= 0.40
+        assert res.occlusal_clearance_mm is not None
+        assert res.occlusal_clearance_mm == pytest.approx(0.25, abs=0.20)
+    else:
+        assert len(res.reasons) >= 1
+
+
+@pytest.mark.parametrize(
+    "scale_vec",
+    [
+        (1.03, 0.97, 1.0),
+        (0.97, 1.03, 1.0),
+        (1.0, 1.03, 0.97),
+    ],
+)
+@pytest.mark.parametrize("target", ["lower", "bite"])
+def test_a307f_trace_preserving_anisotropic_scale_3axis_fails_closed(
+    scale_vec: tuple[float, float, float],
+    target: str,
+) -> None:
+    """A3-07F: Trace-preserving 3-axis anisotropic scale fails closed on estimated_scale_* under strict & loose gates."""
+    p = PB.make_clean_bite_phantom(occlusal_gap_mm=0.25, seed=0)
+    sv = np.array([scale_vec], dtype=np.float64)
+    lv = p["lower_ios_vertices"] * sv if target == "lower" else p["lower_ios_vertices"]
+    bv = p["bite_ios_vertices"] * sv if target == "bite" else p["bite_ios_vertices"]
+
+    for cfg_tag, cfg in (("synth", _SYNTH_CFG), ("loose_res", _LOOSE_RESIDUAL_CFG)):
+        res = align_bite(
+            p["upper_cbct_vertices"],
+            p["upper_cbct_faces"],
+            lv,
+            p["lower_ios_faces"],
+            bv,
+            p["bite_ios_faces"],
+            config=cfg,
+        )
+        assert_rigid(res.T_lower_to_cbct, name=f"aniso3_{target}_{cfg_tag}_T_lower")
+        assert_rigid(res.T_bite_to_cbct, name=f"aniso3_{target}_{cfg_tag}_T_bite")
+        assert res.passed is False, f"aniso3 {scale_vec} on {target} ({cfg_tag}) falsely passed!"
+        if target == "lower":
+            assert "estimated_scale_lower" in res.reasons
+            assert res.estimated_scale_lower is None or res.estimated_scale_lower == pytest.approx(0.97, abs=1e-3)
+        else:
+            assert "estimated_scale_upper" in res.reasons
+            assert "estimated_scale_lower" in res.reasons
+
+
+def test_a307f_noisy_and_permuted_trace_preserving_anisotropic_scale_fails_closed() -> None:
+    """A3-07F: Noisy + vertex/face-permuted (1.03, 0.97, 1.0) distortion MUST still fail closed deterministically."""
+    rng = np.random.default_rng(307_2026)
+    p = PB.make_noisy_bite_phantom(bite_noise_sd_mm=0.10, arch_noise_sd_mm=0.02, seed=3)
+    sv = np.array([[1.03, 0.97, 1.0]], dtype=np.float64)
+
+    uv, uf = _permute_mesh(p["upper_cbct_vertices"], p["upper_cbct_faces"], rng)
+    lv, lf = _permute_mesh(p["lower_ios_vertices"] * sv, p["lower_ios_faces"], rng)
+    bv, bf = _permute_mesh(p["bite_ios_vertices"], p["bite_ios_faces"], rng)
+
+    res = align_bite(uv, uf, lv, lf, bv, bf, config=_NOISY_CFG)
+    assert_rigid(res.T_lower_to_cbct, name="noisy_perm_aniso_T_lower")
+    assert_rigid(res.T_bite_to_cbct, name="noisy_perm_aniso_T_bite")
+    assert res.passed is False
+    assert "estimated_scale_lower" in res.reasons
+
