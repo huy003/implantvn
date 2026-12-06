@@ -890,13 +890,19 @@ def _prepare_target_bone(
 
 
 def _is_non_empty_target_bone(target_bone: CroppedOccupancy | LabelMap | np.ndarray) -> bool:
-    """Trả False khi ``target_bone`` rỗng hoàn toàn (all-False hoặc toàn 0), giữ NaN/giá trị âm qua validation."""
+    """Trả False khi ``target_bone`` rỗng hoàn toàn (all-False hoặc toàn 0), giữ NaN/giá trị âm/dtype lạ qua validation."""
     if isinstance(target_bone, LabelMap):
         return bool(target_bone.data.any())
     if isinstance(target_bone, CroppedOccupancy):
         if target_bone.base_mask is not None and bool(target_bone.base_mask.data.any()):
             return True
+        if target_bone.data.dtype.kind not in ("b", "i", "u", "f"):
+            return True
         return target_bone.data.size > 0 and not bool(np.all(target_bone.data == 0.0))
+    if target_bone.dtype.kind not in ("b", "i", "u", "f"):
+        return True
+    if target_bone.dtype == np.dtype(bool):
+        return bool(target_bone.any())
     return target_bone.size > 0 and not bool(np.all(target_bone == 0.0))
 
 

@@ -1798,4 +1798,40 @@ def test_empty_target_bone_fails_closed_with_provenance_reason(r46_phantom):
         assert isinstance(aug_prov["reason"], str) and aug_prov["reason"].strip()
 
 
+def test_non_numeric_target_bone_dtypes_raise_geometry_error(r46_phantom):
+    """All-zero complex128, object, and structured ndarray target_bone arrays must raise GeometryError (not None/TypeError)."""
+    vol = r46_phantom["vol"]
+    bone_lm = r46_phantom["bone_lm"]
+    shape = vol.data.shape
+    bad_arrays = (
+        ("complex128", np.zeros(shape, dtype=np.complex128)),
+        ("object", np.zeros(shape, dtype=object)),
+        ("structured", np.zeros(shape, dtype=[("a", "f4")])),
+    )
+    for tag, bad_arr in bad_arrays:
+        inp = PlannerInput(
+            case_ref=f"IVN-BAD-DTYPE-{tag}",
+            volume=vol,
+            masks=AnatomyMasks(bone=bone_lm, mandibular_canal=r46_phantom["canal_lm"]),
+            prosthetic=r46_phantom["prosthetic"],
+            catalog=r46_phantom["catalog"],
+            catalog_meta=_make_catalog_meta(),
+            config=PlannerConfig(
+                search_grid=_make_grid(catalog_subset_refs=("SYNTH-4.0x10.0",)),
+                measurement=_make_measurement_cfg(),
+                include_non_graft_baseline=False,
+            ),
+            graft_scenarios=(
+                GraftScenario(
+                    graft_type="gbr",
+                    indicated_by=SYNTH_REVIEWER,
+                    target_bone=bad_arr,
+                    target_bone_affine=vol.affine,
+                ),
+            ),
+        )
+        with pytest.raises(GeometryError):
+            plan_with_diagnostics(inp)
+
+
 
