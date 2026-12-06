@@ -1,4 +1,6 @@
-`main` = merge sóng 6 (06/12, commit 01052b9: A3-05, A7-03c, A2-06b, A10-09, A9-08d; trước đó sóng 5 ở 8e085dc). **Lead chạy pytest `tests` + `slicer/ImplantVN/tests` trên đúng cây đã merge (Linux aarch64, Python 3.10): numpy 2.2.6 và numpy 1.26.4/pydicom 2.4.4 đều 1410 passed, 0 xfailed, 0 failed.** AST Python 3.9 sạch. Gemini chạy Python 3.9.6 thật trên Mac: 0 failed. Mọi contract F01–F14 đã có code đạt; còn chặn A2-02b (DentalSegmentator thật). Mọi kết quả vẫn là synthetic, chưa chạy trên máy trạm Windows hay ca thật. Repo đẩy lên GitHub private `huy003/implantvn` (06/12). Chi tiết theo WP: `TASK_BOARD.md` §1 (khi lệch, TASK_BOARD thắng).
+**CHẾ ĐỘ KHẨN 06/12 16:30: Gemini Ultra có thể mất bất cứ lúc nào → `ULTRA_DOWN_RUNBOOK.md`.**
+
+`main` = merge sóng 7 (06/12, commit 59dc75b: A4-02, A10-10, A9-10, A9-08e; snapshot zip `~/Desktop/implant/snapshots/implantvn_main_59dc75b_*.zip`). **Lead chạy pytest `tests` + `slicer/ImplantVN/tests` trên đúng cây đã merge (Linux aarch64, Python 3.10): numpy 2.2.6 và numpy 1.26.4/pydicom 2.4.4 đều 1433 passed, 0 xfailed, 0 failed.** AST Python 3.9 sạch; Gemini chạy Python 3.9.6 thật trên Mac: 0 failed. F01–F14 có code đạt contract, E2E toàn chuỗi R46 + R16 chạy thật không mock. Còn chặn A2-02b (DentalSegmentator thật). Mọi kết quả vẫn là synthetic, chưa chạy trên máy trạm Windows/Slicer thật hay ca thật. GitHub private `huy003/implantvn` (Huy `git push` sau mỗi merge). Chi tiết theo WP: `TASK_BOARD.md` §1.
 
 Mức: **①** đã implement + có test chạy đạt · **②** đã implement, chưa test · **③** mới có thiết kế/tài liệu · **④** chưa có gì · **⑤** có lỗi đã biết / chưa xác minh.
 
@@ -10,7 +12,7 @@ Mức: **①** đã implement + có test chạy đạt · **②** đã implement
 | F01 | `ivn/case_store.py` hồ sơ ca, hash, quét tag định danh | ① (+A1-02 05/12) | contract + extra test | Tên file gốc đã thay bằng `slice_NNNN`/`<kind>`; `original_name_sha256` chưa có salt → A8-02; không phát hiện chữ in trên ảnh |
 | F01 | `ivn/mesh_qc.py` QC mesh IOS/bite | ① + `ivn/mesh_io.py` (A1-04) | test giải tích + round-trip 3 định dạng | biên đơn vị 15–200 mm là `THAM_SO_MO` |
 | F02 | `ivn/pano.py` cung hàm + pano cong + FDI | ① synthetic | 28 contract + 8 extra; Lead dò 4 tư thế xoay mới | chưa có bước trong Slicer → A9-10; chưa chạy CBCT thật |
-| F03 | Slicer extension | ③ | SPEC `docs/specs/WP03_slicer_shell_SPEC.md` (v0) | A9-04 |
+| F03 | Slicer extension | ① ngoài Slicer | vỏ `slicer/ImplantVN/` + bước pano (A9-10) + bảng quyết định; 75 test ngoài Slicer | chưa nạp thử trong Slicer thật (A9-09, A9-11) |
 | F04 | Segmentation (DentalSegmentator), xoang | ① synthetic | `ivn/sinus.py` (19 contract); `ivn/seg_runner.py` chỉ test mock | chạy DentalSegmentator thật trên máy trạm |
 | F05 | Clearance, width profile | ① | + `tests/geom/test_grid.py` (A4-01); Lead thử: lệch 0.25 mm bị chặn, width 20.0 mm đúng đáp án | ⑤ ndarray trần vẫn chạy (cảnh báo); full-volume EDT → A4-02 |
 | F06 | Form chất lượng xương | ① | `ivn/bone_quality.py` + test (A9-03) | — |

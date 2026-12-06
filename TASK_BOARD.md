@@ -1,6 +1,6 @@
 # TASK_BOARD.md — trạng thái mọi work package (nguồn sự thật, thay `docs/BOARD.md` và `docs/WORK_PACKAGES.md`)
 
-Cập nhật: 06/12/2026 (sóng 7, sau review sóng 6) · Lead. Chỉ Lead sửa cột Trạng thái sau khi review. Agent ghi tiến độ vào thư DONE của mình.
+Cập nhật: 06/12/2026 16:30 (sóng 8 KHẨN, sau merge sóng 7) · Lead. **Chế độ khẩn: Gemini Ultra có thể mất bất cứ lúc nào → đọc `ULTRA_DOWN_RUNBOOK.md`.** Chỉ Lead sửa cột Trạng thái sau khi review. Agent ghi tiến độ vào thư DONE của mình.
 Trạng thái: `ready` (giao được ngay) · `blocked` · `in-progress` · `review` · `merged-synth` · `merged-windows` · `merged-realcase`.
 Mã I0xx = thư việc chi tiết trong `outputs/agent_mailbox/to_<agent>/`. Prompt để dán vào Antigravity: `ANTIGRAVITY_PROMPTS.md`.
 
@@ -52,15 +52,21 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | A7-03c | Một định nghĩa nâng xoang (`implant_sinus_protrusion_mm`) + `ivn.cost.graft_units` dùng chung | merged-synth 06/12 (sóng 6) | planner/adapter/cost; discretization = max của các phép đo, None khi không đo được |
 | A10-09 | Đọc luồng PDF theo `/Length` trong E2E | merged 06/12 (sóng 6) | |
 | A9-08d | KB ghi allowlist người duyệt đã dùng + sha256 | merged-synth 06/12 (sóng 6) | đường dẫn tuyệt đối ngoài cwd/KB còn lộ thư mục người dùng → A9-08e |
+| A4-02 | Bộ nhớ `ivn/geom` trên CBCT 10⁸ voxel (EDT low-mem, bỏ bản sao 3D, ndarray trần fail closed) | merged-synth 06/12 (sóng 7) | tracemalloc 400³: mọi hàm < 1/4 float32 toàn volume |
+| A10-10 | E2E toàn chuỗi F02 → F07 → planner → decide → options → KB → PDF, R46 + R16 + bite gương fail closed | merged-synth 06/12 (sóng 7) | |
+| A9-10 | Bước pano/FDI trong vỏ Slicer (`logic/pano_step.py`) | merged-synth 06/12 (sóng 7) | chưa nạp thử trong Slicer thật (A9-09) |
+| A9-08e | KB không ghi đường dẫn tuyệt đối của allowlist | merged-synth 06/12 (sóng 7) | |
 
-## 2. Giao được ngay (sóng 7, không chồng file)
+## 2. Giao được ngay (sóng 8 KHẨN — chỉ test/hardening/đóng gói, KHÔNG mở tính năng mới)
+
+Luật khẩn: commit sau mỗi mốc nhỏ trên `wp/<ID>` (kể cả khi chưa xong, ghi `WIP:` đầu message); một vòng kiểm chéo, một vòng sửa; nhánh hardening chỉ THÊM test, tìm ra lỗi thì để test `xfail(strict=True, reason="BUG: ...")` + ghi vào DONE, không tự sửa code lõi.
 
 | ID | Mục tiêu | File được sửa | Agent | Nghiệm thu |
 |---|---|---|---|---|
-| **A4-02** | Bộ nhớ trên CBCT thật (~10⁸ voxel): bỏ mọi mảng float toàn volume còn lại trong `rasterize_occupancy`, `planned_augmentation` (`tgt`/`frac`/`occ`), EDT trong `clearance_to_structure` (chỉ tính trong bbox cấu trúc + lề); ndarray trần không affine → fail closed thay cảnh báo (nếu không phá contract; nếu phá thì ghi ASK) | `ivn/geom/geometry.py`, `ivn/geom/grid.py`, `ivn/geom/batch.py`, test mới `tests/geom/test_memory_budget.py` | Neon; Carbon kiểm A4-02R | kết quả trùng bản cũ ≤1e-9 trên mọi test; test `tracemalloc` volume 400×400×400 (6.4·10⁷ voxel): đỉnh bộ nhớ mỗi hàm < 1/4 kích thước float32 toàn volume; thời gian không tệ hơn 1.5×. **Ưu tiên 1** |
-| **A10-10** | E2E đầy đủ R46 + R16 thêm F02 và F07: phantom → `ivn.pano` (FDI, răng mất) → `ivn.reg` + `ivn.bite` → planner → decide → options → KB → PDF; mã răng mất trong PDF phải khớp FDI do `ivn.pano` tìm ra | `tests/e2e/test_e2e_full_chain.py` (mới), `ivn/geom/phantom_*.py` chỉ thêm hàm ghép phantom nếu cần (không sửa hàm cũ) | Carbon; Neon kiểm A10-10R | chạy <120 s trên Mac; R46 và R16 đều qua; một kịch bản lỗi (bite lệch gương) phải dừng chuỗi fail closed, không ra PDF "đạt" |
-| **A9-10** | Vỏ Slicer: bước F02 (vẽ/nhận điểm cung hàm → pano cong → bảng FDI, chọn răng mất) gọi `ivn.pano`, chỉ là UI + logic mỏng | `slicer/ImplantVN/logic/pano_step.py` (mới), `slicer/ImplantVN/ImplantVN.py` (chỉ đăng ký bước), `slicer/ImplantVN/tests/test_pano_step.py` | Hydrogen; Carbon kiểm A9-10R | test ngoài Slicer xanh; không tự tính lại số đo; `needs_manual_selection` hiện cảnh báo và bắt bác sĩ chọn răng |
-| **A9-08e** | `_allowlist_audit_metadata`: khi đường dẫn không tương đối được với cwd/thư mục KB thì chỉ ghi tên file (không ghi đường dẫn tuyệt đối chứa thư mục người dùng); đọc file một lần dùng cho cả kiểm người duyệt lẫn sha256 nếu làm được không đổi API | `ivn/knowledge/store.py` (chỉ hàm đó), `tests/test_decision_hardening.py` | Hydrogen; Lead đọc từng dòng | bản ghi cũ verify được; test đường dẫn tuyệt đối ngoài cwd chỉ còn tên file |
+| **A5-05H** | Hardening planner + adapter + decide: test đối kháng (spacing dị hướng, affine xiên, implant sát biên FOV, xoang/ống thần kinh chạm nhau, catalog 1 phần tử, mọi ứng viên bị loại, NaN/bool/str lọt vào), test so sánh planner ↔ adapter cùng số đo | `tests/hardening/test_planner_hardening.py` (mới) | Neon | ≥40 test mới, chạy <90 s; mọi lỗi tìm được ở dạng xfail strict có reason |
+| **A3-06H** | Hardening reg + bite: nhiễu landmark/bề mặt tăng dần, overlap nhỏ dần, mesh thủng/nhân đôi, đơn vị mm↔m, gương — đo đường cong "báo đạt sai" (phải = 0) | `tests/hardening/test_reg_bite_hardening.py` (mới) | Neon (agent riêng) | 0 báo đạt sai; bảng ngưỡng hỏng ghi trong DONE |
+| **A10-11** | Một lệnh kiểm toàn bộ cho máy Windows/Colab: `scripts/run_all_checks.py` (pytest + portability + in phiên bản Python/numpy/pydicom/scipy + ghi `check_report.json`, không PHI) + `docs/RUNBOOK_WINDOWS.md` từng bước cho Huy (clone, venv, chạy, gửi log) | `scripts/run_all_checks.py`, `docs/RUNBOOK_WINDOWS.md`, test `tests/test_run_all_checks.py` | Hydrogen | chạy được bằng Python 3.9; chỉ dùng pathlib; test giả lập Windows path |
+| **A9-11** | Gói nạp thử Slicer cho Huy: `scripts/slicer_smoke.py` chạy trong Python console của Slicer (thêm module path, import `ImplantVN`, chạy bước pano + decision panel trên phantom, in PASS/FAIL) + mục trong `docs/RUNBOOK_WINDOWS.md` do A10-11 viết thì để A9-11 ghi riêng `docs/RUNBOOK_SLICER.md` | `scripts/slicer_smoke.py`, `docs/RUNBOOK_SLICER.md`, `slicer/ImplantVN/tests/test_slicer_smoke_offline.py` | Hydrogen | test offline (giả lập `slicer`) xanh; không sửa code ImplantVN |
 
 ## 3. Việc của Huy (không giao Gemini)
 - A10-04: chạy `scripts/workstation_check.py` trên máy trạm Windows.

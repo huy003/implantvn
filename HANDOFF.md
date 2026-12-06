@@ -9,9 +9,9 @@
 | Claude theo dõi trạng thái từng agent? | **Qua repo:** nhánh `wp/<ID>`, commit, thư `to_claude/<ID>_DONE.md`/`_ASK.md`. Không thấy màn hình Antigravity. | `git branch -a -vv` |
 | Kênh trao đổi khả dụng | Repo chung trên Mac (`~/Desktop/implant/implantvn`). Có thể thêm: phiên **Remote Control** (Claude Code chạy trên Mac host) gọi `agy -p` như dispatcher đã viết — **chưa xác minh**, cần Huy duyệt. | `outputs/agent_mailbox/tools/agents.json` |
 | Nhiều Git worktree cho Gemini làm song song? | **Có.** Repo git chuẩn; Antigravity (chạy trên Mac host) tạo được worktree. Lead đã thấy nhánh `wp/13`, `wp/01b`, `wp/01c` Gemini tạo trước đây. | `git worktree list` |
-| Claude review commit của Gemini trên Mac? | **Có**, đọc nhánh/diff trực tiếp; chạy pytest trong container của Lead (VM thiếu numpy). Không có PR vì repo chưa có remote GitHub. | merge `3a91335` |
+| Claude review commit của Gemini trên Mac? | **Có**, đọc nhánh/diff trực tiếp; từ 06/12 chạy pytest ngay trên VM (gói Python chuyển offline, `--basetemp` trên `/dev/shm`). Remote GitHub private `huy003/implantvn` có từ 06/12 (chưa dùng PR). | merge `59dc75b` |
 | Windows chạy code và gửi log về? | Qua `collect_logs.py` → zip → Huy chép vào `inbox/windows_logs/` (A10-01 tạo script). | `ENVIRONMENT.md` §5 |
-| Mất Gemini Ultra thì Claude tiếp quản? | **Có, nếu mọi thứ nằm trong repo** (đúng mục tiêu bộ file này). Claude không chạy được GPU/Slicer; phần chạy thật vẫn cần máy trạm. Claude headless (cc) có thể bật lại cho implement nếu Owner đồng ý. | — |
+| Mất Gemini Ultra thì Claude tiếp quản? | **Có** — làm theo `ULTRA_DOWN_RUNBOOK.md` (06/12). Claude không chạy được GPU/Slicer; phần chạy thật vẫn cần máy trạm. | — |
 
 ## 2. Vòng đời một work package
 

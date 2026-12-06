@@ -28,21 +28,17 @@ Xong mỗi WP: python -m pytest -q toàn bộ pass → commit trên wp/<ID> → 
 Bắt đầu: liệt kê các WP ready bạn sẽ chạy song song, gán model, rồi chạy.
 ```
 
-## 2. Prompt nhóm — SÓNG 7 (Lead mở 06/12 sau khi merge 5 nhánh sóng 6)
+## 2. Prompt nhóm — SÓNG 8 KHẨN (Lead mở 06/12 16:30, Ultra có thể mất bất cứ lúc nào)
 
-Sóng 6 đã ở `main` (A3-05, A7-03c, A2-06b, A10-09, A9-08d): 0 xfail. Worktree mới tạo từ `main` mới nhất. Mỗi prompt bắt đầu bằng: *"Đọc PROJECT_CONTEXT.md, AGENTS.md, ENVIRONMENT.md, TASK_BOARD.md (dòng của bạn) trước. Làm trong worktree ../implantvn-wt/<ID>, nhánh wp/<ID>."* Mỗi số đo lâm sàng chỉ có MỘT cài đặt. Trước khi báo xong: `python scripts/test_py39.py` 0 failed 0 error. Test nào ghi file nên dùng `tmp_path` (Lead chạy trên máy ảo có fsync chậm).
+Sóng 7 đã ở `main` (`59dc75b`, 1433 passed, 0 xfail). Chỉ test/hardening/đóng gói, KHÔNG thêm tính năng. Mỗi prompt bắt đầu bằng: *"Đọc PROJECT_CONTEXT.md, AGENTS.md, ENVIRONMENT.md, TASK_BOARD.md (dòng của bạn) trước. Làm trong worktree ../implantvn-wt/<ID>, nhánh wp/<ID>. CHẾ ĐỘ KHẨN: commit sau mỗi mốc nhỏ (message bắt đầu WIP: nếu chưa xong), không để code chưa commit quá 15 phút."* Một vòng kiểm chéo, một vòng sửa. Carbon chỉ dùng khi thật khó.
 
-**Ưu tiên 1 — A4-02 (Neon sửa, Carbon kiểm)**
 ```
-wp/A4-02: CBCT thật ~10^8 voxel, máy 16 GB. Bỏ mọi mảng float toàn volume còn lại trong ivn/geom: rasterize_occupancy, planned_augmentation (tgt/frac/occ), EDT trong clearance_to_structure (chỉ tính trong bbox cấu trúc + lề đủ cho khoảng cách cần đo, chứng minh trong docstring vì sao lề đủ). ndarray trần không affine: chuyển sang fail closed nếu không phá contract, nếu phá thì viết A4-02_ASK.md. Kết quả phải trùng bản cũ <=1e-9 trên mọi test hiện có. Test mới tests/geom/test_memory_budget.py dùng tracemalloc trên volume 400x400x400: đỉnh bộ nhớ mỗi hàm < 1/4 kích thước float32 toàn volume. Carbon kiểm A4-02R (dò: cấu trúc sát biên FOV, bbox rỗng, spacing dị hướng, affine xiên).
+(1) Neon — A5-05H, wp/A5-05H: tests/hardening/test_planner_hardening.py: >=40 test đối kháng cho planner + adapter + decide (spacing dị hướng, affine xiên, implant sát biên FOV, xoang và ống thần kinh chạm nhau, catalog 1 phần tử, mọi ứng viên bị loại, NaN/bool/str lọt vào config), so sánh planner <-> adapter cùng số đo. CHỈ thêm test; lỗi tìm được để xfail(strict=True, reason="BUG: ...") và liệt kê trong DONE. <90 s.
+(2) Neon (agent riêng) — A3-06H, wp/A3-06H: tests/hardening/test_reg_bite_hardening.py: quét nhiễu landmark/bề mặt tăng dần, overlap giảm dần, mesh thủng/nhân đôi đỉnh, nhầm đơn vị m/mm, gương. Yêu cầu: 0 báo đạt sai (passed=True khi sai > ngưỡng contract). Bảng điểm hỏng trong DONE. CHỈ thêm test.
+(3) Hydrogen — A10-11, wp/A10-11: scripts/run_all_checks.py (pytest toàn bộ + scripts/check_portability.py + in phiên bản Python/numpy/scipy/pydicom/matplotlib, ghi check_report.json không có PHI, exit code !=0 khi fail) + docs/RUNBOOK_WINDOWS.md (clone GitHub private, tạo venv, chạy run_all_checks, chạy workstation_check, gom log bằng collect_logs.py, gửi Lead). Test tests/test_run_all_checks.py. Chạy được Python 3.9, chỉ pathlib.
+(4) Hydrogen — A9-11, wp/A9-11: scripts/slicer_smoke.py để dán/chạy trong Python console của 3D Slicer: thêm đường dẫn module, import ImplantVN, chạy bước pano + decision panel trên phantom, in PASS/FAIL từng bước. docs/RUNBOOK_SLICER.md từng bước cho Huy. Test offline slicer/ImplantVN/tests/test_slicer_smoke_offline.py (giả lập module slicer). Không sửa code ImplantVN.
 ```
-
-**Song song**
-```
-(1) Carbon — A10-10, wp/A10-10: tests/e2e/test_e2e_full_chain.py: E2E R46 + R16 đi qua F02 (ivn.pano tìm răng mất) và F07 (ivn.reg + ivn.bite) rồi planner → decide → options → KB → PDF. Mã răng mất trong PDF khớp FDI của ivn.pano. Thêm 1 kịch bản bite gương (det=-1) phải dừng fail closed, không sinh PDF "đạt". Chỉ thêm hàm ghép phantom mới nếu cần, không sửa hàm cũ. Chạy <120 s. Neon kiểm A10-10R.
-(2) Hydrogen — A9-10, wp/A9-10: slicer/ImplantVN/logic/pano_step.py: bước F02 trong vỏ Slicer (nhận điểm cung hàm → ivn.pano.fit_arch_curve → render_panoramic → assign_fdi_numbers → bảng FDI, chọn răng mất). Đăng ký bước trong ImplantVN.py. needs_manual_selection phải hiện cảnh báo và bắt bác sĩ chọn. Test ngoài Slicer ở slicer/ImplantVN/tests/test_pano_step.py. Carbon kiểm A9-10R.
-(3) Hydrogen — A9-08e, wp/A9-08e: ivn/knowledge/store.py _allowlist_audit_metadata: khi không tương đối được với cwd/thư mục KB thì chỉ ghi tên file (không lộ thư mục người dùng). Chỉ sửa hàm đó + test trong tests/test_decision_hardening.py. Không đổi API KB/Decision Engine.
-```
+Xong mỗi nhánh: commit + DONE ngay, báo Huy để Huy chuyển Lead merge từng nhánh (không chờ đủ cả sóng).
 
 ## 3. Khi Lead trả về CHANGES-REQUESTED
 ```
