@@ -1,7 +1,22 @@
 """Unit tests độc lập cho WP-13 (ivn/cost.py). Không thay thế contract test."""
+import ast
+from decimal import Decimal
+import math
+from pathlib import Path
+
+import numpy as np
 import pytest
 
-from ivn.cost import CostError, load_price_catalog, present_options, price_option
+import ivn.cost as cost_mod
+from ivn.cost import (
+    GRAFT_ITEM_KEY,
+    GRAFT_UNIT_CM3,
+    CostError,
+    graft_units,
+    load_price_catalog,
+    present_options,
+    price_option,
+)
 from ivn.report_guard import check_text
 
 RAW = {
@@ -121,3 +136,99 @@ def test_priced_output_passes_report_guard():
     )
     txt = "Phương án 1: tổng chi phí dự kiến 26.000.000 VND (vật liệu ghép 2.500.000 VND cho 0,074 cm³)."
     assert check_text(txt, {"cost": p}) == []
+
+
+def test_graft_units_exact_boundaries_and_fail_closed():
+    """A7-03c: single-source-of-truth graft_units(volume_cm3) boundaries and fail-closed validation."""
+    assert "graft_units" in getattr(cost_mod, "__all__", ())
+    assert GRAFT_UNIT_CM3 == Decimal("0.5")
+
+    expected_cases = [
+        (0, 0),
+        (0.0, 0),
+        (-0.0, 0),
+        (1e-9, 1),
+        (math.nextafter(0.0, 1.0), 1),
+        (0.074, 1),
+        (0.499999, 1),
+        (math.nextafter(0.5, 0.0), 1),
+        (0.5, 1),
+        (math.nextafter(0.5, 1.0), 2),
+        (0.500001, 2),
+        (1.0, 2),
+        (1.000001, 3),
+        (1.5, 3),
+        (1.500001, 4),
+        (np.float64(0.5), 1),
+        (np.float32(0.5), 1),
+        (np.float64(0.500001), 2),
+        (np.int64(1), 2),
+    ]
+    for vol, exp_units in expected_cases:
+        got = graft_units(vol)  # type: ignore[arg-type]
+        assert type(got) is int, f"graft_units({vol!r}) returned {type(got).__name__}"
+        assert got == exp_units, f"graft_units({vol!r}) == {got}, expected {exp_units}"
+
+    bad_inputs = [
+        None,
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        np.array(True),
+        np.array(0.5),
+        "0.5",
+        b"0.5",
+        complex(0.5, 0.0),
+        Decimal("0.5"),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -1e-9,
+        -0.1,
+        -1.0,
+        np.float64("nan"),
+        np.float64("-0.5"),
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(CostError):
+            graft_units(bad)  # type: ignore[arg-type]
+
+
+def test_graft_units_parity_with_price_option_and_single_definition_ast():
+    """A7-03c: price_option delegates to graft_units and ROUND_CEILING exists only in graft_units."""
+    cat = load_price_catalog(RAW, today="2026-12-04")
+    base = {"id": "PARITY", "approved": True, "items": ["implant_fixture"]}
+    fixture_price = RAW["items"]["implant_fixture"]
+    unit_price = RAW["items"][GRAFT_ITEM_KEY]
+
+    for vol in (1e-9, 0.074, 0.5, 0.500001, 1.0, 1.5, 2.0001):
+        units = graft_units(vol)
+        priced = price_option({**base, "graft_volume_cm3": vol}, cat)
+        graft_comp = next(c for c in priced["components"] if c["item"] == GRAFT_ITEM_KEY)
+        assert graft_comp["quantity"] == units
+        assert graft_comp["subtotal_vnd"] == units * unit_price
+        assert priced["total_vnd"] == fixture_price + units * unit_price
+        assert priced["has_uncertain_components"] is True
+
+    # AST check: price_option calls graft_units, and ROUND_CEILING is only referenced in graft_units
+    cost_path = Path(cost_mod.__file__)
+    tree = ast.parse(cost_path.read_text(encoding="utf-8"), filename=str(cost_path), feature_version=(3, 9))
+    fn_by_name = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    price_calls = {
+        n.func.id
+        for n in ast.walk(fn_by_name["price_option"])
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+    }
+    assert "graft_units" in price_calls
+
+    for fn_name, fn_node in fn_by_name.items():
+        uses_round_ceiling = any(
+            isinstance(n, ast.Name) and n.id == "ROUND_CEILING" for n in ast.walk(fn_node)
+        )
+        if fn_name == "graft_units":
+            assert uses_round_ceiling is True
+        else:
+            assert uses_round_ceiling is False, f"Unexpected ROUND_CEILING in ivn.cost.{fn_name}"

@@ -1452,8 +1452,11 @@ def test_additional_fail_closed_edge_cases(r46_phantom, r16_phantom):
         )
 
     # Crestal sinus lift without explicit planned_sinus_elevation_mm:
-    # (a) with sinus mask -> derives max(0, L - RBH) ≈ 10.0 - 5.0 = 5.0 mm;
+    # (a) with sinus mask -> delegates to ivn.sinus.implant_sinus_protrusion_mm:
+    #     platform at z=5.3 (0.3 mm subcrestal) + L=10.0 -> apex z=15.3 -> ~5.3 mm past floor z=10.0;
     # (b) without sinus mask -> fail closed sinus_lift_mm is None!
+    from ivn.sinus import implant_sinus_protrusion_mm, residual_bone_height
+
     prosthetic_r16 = ProstheticTarget(16, (0.0, 0.0, 5.3), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0))
     sc_crestal = GraftScenario(
         graft_type="sinus_lift_crestal",
@@ -1477,8 +1480,18 @@ def test_additional_fail_closed_edge_cases(r46_phantom, r16_phantom):
             graft_scenarios=(sc_crestal,),
         )
     )
+    ref_rbh = residual_bone_height(
+        r16_phantom["bone_lm"],
+        r16_phantom["cavity_lm"],
+        r16_phantom["vol"],
+        site_lps=(0.0, 0.0, 5.3),
+        axis_lps=(0.0, 0.0, 1.0),
+        error_budget_mm=SYNTH_ERROR_BUDGET_MM,
+    )
+    ref_prot = implant_sinus_protrusion_mm(ref_rbh, (0.0, 0.0, 5.3), (0.0, 0.0, 1.0), 10.0)
     assert cands_with_sinus[0].metrics["intervention_level"] == 1
-    assert cands_with_sinus[0].metrics["sinus_lift_mm"] == pytest.approx(5.0, abs=0.4)
+    assert cands_with_sinus[0].metrics["sinus_lift_mm"] == pytest.approx(5.3, abs=0.4)
+    assert cands_with_sinus[0].metrics["sinus_lift_mm"] == pytest.approx(ref_prot, abs=1e-9)
 
     cands_no_sinus = plan_candidates(
         PlannerInput(
@@ -1498,6 +1511,77 @@ def test_additional_fail_closed_edge_cases(r46_phantom, r16_phantom):
     )
     assert cands_no_sinus[0].metrics["residual_bone_height_mm"] is None
     assert cands_no_sinus[0].metrics["sinus_lift_mm"] is None
+
+
+def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
+    """A7-03c: 1.0 mm subcrestal shift increases planner sinus_lift_mm by exact +1.0 mm (vertical & 15 deg)."""
+    from ivn.sinus import implant_sinus_protrusion_mm, residual_bone_height
+
+    vol = r16_phantom["vol"]
+    bone_lm = r16_phantom["bone_lm"]
+    air_lm = r16_phantom["air_lm"]
+    meas = _make_measurement_cfg()
+    sc_crestal = GraftScenario(
+        graft_type="sinus_lift_crestal",
+        indicated_by=SYNTH_REVIEWER,
+        target_bone=None,
+        planned_sinus_elevation_mm=None,
+    )
+    cat = [
+        CatalogItem("SYNTHETIC_MFG", "SYNTH-Max", "SYNTH-4.0x10.0", 4.0, 10.0, "standard", "SYNTH-RP-4.0"),
+        CatalogItem("SYNTHETIC_MFG", "SYNTH-Max", "SYNTH-4.0x3.5", 4.0, 3.5, "short", "SYNTH-RP-4.0"),
+    ]
+    th = math.radians(15.0)
+    axes = (
+        ("vertical", (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+        ("oblique15", (math.sin(th), 0.0, math.cos(th)), (0.0, 1.0, 0.0)),
+    )
+    for tag, axis, bl_dir in axes:
+        cands = plan_candidates(
+            PlannerInput(
+                case_ref=f"IVN-SUBCREST-{tag}",
+                volume=vol,
+                masks=AnatomyMasks(bone=bone_lm, maxillary_sinus=air_lm),
+                prosthetic=ProstheticTarget(16, PS.SITE_LPS, axis, bl_dir),
+                catalog=cat,
+                catalog_meta=_make_catalog_meta(),
+                config=PlannerConfig(
+                    search_grid=_make_grid(apical=(0.0, 1.0), tilts=(0.0,), azimuths=()),
+                    measurement=meas,
+                    include_non_graft_baseline=False,
+                ),
+                graft_scenarios=(sc_crestal,),
+            )
+        )
+        by_key = {(c.plan.catalog_ref, c.metrics["platform_offset_mm"]): c for c in cands}
+        c_crest = by_key[("SYNTH-4.0x10.0", 0.0)]
+        c_sub = by_key[("SYNTH-4.0x10.0", 1.0)]
+
+        # Anatomical RBH stays constant while subcrestal placement increases sinus_lift_mm by exact +1.0 mm.
+        assert c_crest.metrics["residual_bone_height_mm"] == pytest.approx(
+            c_sub.metrics["residual_bone_height_mm"], abs=1e-9
+        )
+        assert c_sub.metrics["sinus_lift_mm"] - c_crest.metrics["sinus_lift_mm"] == pytest.approx(
+            1.0, abs=1e-9
+        )
+        for cand in (c_crest, c_sub):
+            ref_rbh = residual_bone_height(
+                bone_lm,
+                air_lm,
+                vol,
+                site_lps=cand.plan.platform_lps,
+                axis_lps=cand.plan.axis_lps,
+                error_budget_mm=meas.error_budget_mm,
+                step_mm=meas.width_step_mm,
+            )
+            ref_prot = implant_sinus_protrusion_mm(
+                ref_rbh, cand.plan.platform_lps, cand.plan.axis_lps, cand.plan.length_mm
+            )
+            assert cand.metrics["sinus_lift_mm"] == pytest.approx(ref_prot, abs=1e-9)
+
+        # Short implant (L=3.5 < RBH~5.0) at crest has zero protrusion.
+        c_short_crest = by_key[("SYNTH-4.0x3.5", 0.0)]
+        assert c_short_crest.metrics["sinus_lift_mm"] == 0.0
 
 
 # ---------------------------------------------------------------------------

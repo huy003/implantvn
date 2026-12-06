@@ -10,7 +10,9 @@ Tuân thủ kiến trúc và luật cứng của ImplantVN:
     ``width_deficit`` & ``bone_wall_profile``
   - Bao phủ bề mặt: ``ivn.geom.batch.surface_containment_ratio``
   - Thể tích ghép dự kiến: ``ivn.geom.geometry.planned_augmentation``
-  - Chiều cao xương dưới xoang (RBH): ``ivn.sinus.residual_bone_height``
+  - Chiều cao xương dưới xoang (RBH) & phần nhô/nâng xoang: ``ivn.sinus.residual_bone_height``
+    & ``ivn.sinus.implant_sinus_protrusion_mm``
+  - Quy đổi đơn vị vật liệu ghép: ``ivn.cost.graft_units``
   - Xác thực người duyệt / chặn AI: ``ivn.decision.model._validate_reviewer``
 - Bất biến không xếp hạng & không lọc ngầm (Zero-Ranking & Non-Filtering):
   planner sinh lưới ứng viên tất định từ catalog được duyệt và đo các chỉ số
@@ -30,7 +32,6 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_CEILING
 from typing import Any, Literal, Protocol, Sequence
 
 import numpy as np
@@ -38,7 +39,7 @@ import numpy as np
 from ivn.cost import (
     CostError,
     GRAFT_ITEM_KEY,
-    GRAFT_UNIT_CM3,
+    graft_units,
     load_price_catalog,
 )
 from ivn.decision.model import (
@@ -68,7 +69,12 @@ from ivn.geom.grid import (
     validate_voxel_affine,
 )
 from ivn.mesh_qc import MeshError, check_mesh
-from ivn.sinus import SinusError, residual_bone_height
+from ivn.sinus import (
+    ResidualBoneHeightResult,
+    SinusError,
+    implant_sinus_protrusion_mm,
+    residual_bone_height,
+)
 
 PLANNER_VERSION = "planner-0.1"
 REQUIRED_FRAME = "CBCT_LPS"
@@ -1173,8 +1179,8 @@ def _estimate_candidate_cost(
 ) -> tuple[int | None, bool | None]:
     """Ước tính chi phí tất định (VND) cho ứng viên chưa duyệt (KHÔNG giả mạo ``approved=True``).
 
-    Tái sử dụng đúng hằng số ``GRAFT_ITEM_KEY``, ``GRAFT_UNIT_CM3`` và quy tắc làm tròn
-    ``Decimal(ROUND_CEILING)`` của ``ivn.cost``. Trả ``(None, None)`` nếu thiếu bảng giá,
+    Ủy thác quy đổi số đơn vị ghép cho ``ivn.cost.graft_units`` (nguồn sự thật duy nhất)
+    cùng hằng số ``GRAFT_ITEM_KEY``. Trả ``(None, None)`` nếu thiếu bảng giá,
     thiếu hạng mục, hoặc cần ghép nhưng không đo được thể tích ghép.
     """
     if cost_inputs is None or validated_price_catalog is None:
@@ -1209,17 +1215,14 @@ def _estimate_candidate_cost(
     if graft_type != "none":
         if planned_graft_volume_mm3 is None:
             return None, None
-        if planned_graft_volume_mm3 > 0.0:
+        units = graft_units(planned_graft_volume_mm3 / 1000.0)
+        if units > 0:
             if GRAFT_ITEM_KEY in fixed_keys:
                 raise CostError(
                     f"Cấu hình chi phí vừa có '{GRAFT_ITEM_KEY}' trong danh mục cố định vừa có thể tích ghép — tránh tính trùng"
                 )
             if GRAFT_ITEM_KEY not in cat_items:
                 return None, None
-            graft_vol_cm3 = planned_graft_volume_mm3 / 1000.0
-            units = int(
-                (Decimal(str(graft_vol_cm3)) / GRAFT_UNIT_CM3).to_integral_value(rounding=ROUND_CEILING)
-            )
             total_vnd += int(units * cat_items[GRAFT_ITEM_KEY])
             has_uncertain = True
 
@@ -1455,7 +1458,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
             )
 
     # 9. Precompute pose-level RBH ONCE per pose via canonical ivn.sinus.residual_bone_height.
-    pose_rbh_cache: list[float | None] = []
+    pose_rbh_cache: list[ResidualBoneHeightResult | None] = []
     if sinus_lm is None or (sinus_eval is not None and sinus_eval.is_empty):
         pose_rbh_cache = [None for _ in poses]
     else:
@@ -1470,7 +1473,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     error_budget_mm=measurement.error_budget_mm,
                     step_mm=measurement.width_step_mm,
                 )
-                pose_rbh_cache.append(float(rbh_res.rbh_mm))
+                pose_rbh_cache.append(rbh_res)
             except SinusError:
                 pose_rbh_cache.append(None)
 
@@ -1479,7 +1482,6 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
     # and discarding surface point clouds immediately so peak RAM is O(1) w.r.t. N_candidates.
     nk, nj, ni = vol.data.shape
     shape_ijk = np.array([ni, nj, nk], dtype=np.float64)
-    default_disc_unc_mm = float(round(0.5 * max(spacing), 3))
 
     pose_item_cache: dict[
         tuple[str, int],
@@ -1675,23 +1677,30 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                             min_ridge_width_mm = float(min(float(row["width_mm"]) for row in prof))
                             max_width_deficit_mm = float(max(float(row["deficit_mm"]) for row in defs))
 
-                rbh_mm = pose_rbh_cache[pose.pose_idx]
+                rbh_res = pose_rbh_cache[pose.pose_idx]
+                rbh_mm: float | None = float(rbh_res.rbh_mm) if rbh_res is not None else None
+                disc_rbh: float | None = (
+                    float(rbh_res.discretization_mm) if rbh_res is not None else None
+                )
 
-                # Planned sinus lift height (mm).
+                # Planned sinus lift height (mm) via canonical ivn.sinus.implant_sinus_protrusion_mm.
                 if sc_spec.graft_type in _SINUS_GRAFT_TYPES:
                     if sc_spec.scenario is not None and sc_spec.scenario.planned_sinus_elevation_mm is not None:
                         sinus_lift_mm: float | None = float(sc_spec.scenario.planned_sinus_elevation_mm)
-                    elif rbh_mm is not None:
-                        sinus_lift_mm = float(round(max(0.0, item.length_mm - rbh_mm), 3))
                     else:
-                        sinus_lift_mm = None
+                        sinus_lift_mm = implant_sinus_protrusion_mm(
+                            rbh_res,
+                            pose.platform_lps,
+                            pose.plan_axis_lps,
+                            item.length_mm,
+                        )
                 else:
                     sinus_lift_mm = 0.0
 
-                disc_unc_mm = next(
-                    (d for d in (disc_canal, disc_sinus, disc_root) if d is not None),
-                    default_disc_unc_mm,
-                )
+                disc_values = [
+                    d for d in (disc_canal, disc_sinus, disc_root, disc_rbh) if d is not None
+                ]
+                disc_unc_mm: float | None = max(disc_values) if disc_values else None
 
                 plan_graft_vol = (
                     None if sc_spec.graft_type == "none" else sc_spec.planned_graft_volume_mm3

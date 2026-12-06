@@ -56,7 +56,12 @@ from ivn.planner import (
     plan_candidates,
     plan_with_diagnostics,
 )
-from ivn.sinus import SinusError, residual_bone_height
+from ivn.sinus import (
+    ResidualBoneHeightResult,
+    SinusError,
+    implant_sinus_protrusion_mm,
+    residual_bone_height,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_CATALOG_PATH = REPO_ROOT / "config" / "catalogs" / "SYNTHETIC.json"
@@ -198,11 +203,11 @@ def _ref_rbh(
     site_lps: tuple[float, float, float],
     axis_lps: tuple[float, float, float],
     meas: MeasurementConfig,
-) -> float | None:
+) -> ResidualBoneHeightResult | None:
     if sinus_lm is None:
         return None
     try:
-        res = residual_bone_height(
+        return residual_bone_height(
             bone_lm,
             sinus_lm,
             vol,
@@ -213,7 +218,6 @@ def _ref_rbh(
         )
     except SinusError:
         return None
-    return float(res.rbh_mm)
 
 
 def _assert_none_or_approx(
@@ -321,7 +325,7 @@ def _assert_candidate_equivalence(
         assert isinstance(ratio, float) and math.isfinite(ratio) and 0.0 <= ratio <= 1.0
 
     # 4. Residual bone height vs ivn.sinus.residual_bone_height
-    exp_rbh = _ref_rbh(
+    exp_rbh_res = _ref_rbh(
         bone_lm,
         sinus_lm,
         vol,
@@ -329,6 +333,8 @@ def _assert_candidate_equivalence(
         axis_lps=cand.plan.axis_lps,
         meas=meas,
     )
+    exp_rbh = float(exp_rbh_res.rbh_mm) if exp_rbh_res is not None else None
+    rbh_disc = float(exp_rbh_res.discretization_mm) if exp_rbh_res is not None else None
     _assert_none_or_approx(m["residual_bone_height_mm"], exp_rbh, f"{cand.id}.residual_bone_height_mm")
 
     # 5. Augmentation volume, discretization uncertainty, prosthetic alignment
@@ -339,7 +345,8 @@ def _assert_candidate_equivalence(
         _assert_none_or_approx(m["planned_graft_volume_mm3"], expected_aug_vol, f"{cand.id}.planned_graft_volume_mm3")
         _assert_none_or_approx(cand.plan.graft_volume_mm3, expected_aug_vol, f"{cand.id}.plan.graft_volume_mm3")
 
-    ref_disc = next((d for d in (c_disc, s_disc, r_disc) if d is not None), round(0.5 * max(vol.spacing), 3))
+    ref_disc_vals = [d for d in (c_disc, s_disc, r_disc, rbh_disc) if d is not None]
+    ref_disc = max(ref_disc_vals) if ref_disc_vals else None
     _assert_none_or_approx(m["discretization_uncertainty_mm"], ref_disc, f"{cand.id}.discretization_uncertainty_mm")
 
     exp_angle = angle_deg(cand.plan.axis_lps, prosthetic.ideal_axis_lps)
@@ -1472,3 +1479,82 @@ def test_wall_profile_fail_closed_axis_outside_bone_and_ray_boundary(r46_env):
     for key in wall_width_keys:
         assert cand_fov_edge.metrics[key] is None, f"FOV boundary: expected None for {key}"
     assert cand_fov_edge.metrics["bone_containment_ratio"] is not None
+
+
+# ---------------------------------------------------------------------------
+# 6. A7-03c: Single-Source-of-Truth Sinus Protrusion, Graft Units, & Discretization
+# ---------------------------------------------------------------------------
+
+
+def test_a703c_planner_delegates_protrusion_graft_units_and_discretization(r16_thick_mucosa):
+    """A7-03c: planner delegates sinus_lift_mm to implant_sinus_protrusion_mm and graft rounding to graft_units."""
+    planner_path = REPO_ROOT / "ivn" / "planner.py"
+    src = planner_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(planner_path), feature_version=(3, 9))
+
+    imported_from: set[tuple[str | None, str]] = set()
+    called_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported_from.add((node.module, alias.name))
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                called_names.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                called_names.add(node.func.attr)
+
+    assert ("ivn.sinus", "implant_sinus_protrusion_mm") in imported_from
+    assert "implant_sinus_protrusion_mm" in called_names
+    assert ("ivn.cost", "graft_units") in imported_from
+    assert "graft_units" in called_names
+    assert "ROUND_CEILING" not in src
+    assert "GRAFT_UNIT_CM3" not in src
+    assert "0.5 * max(spacing)" not in src
+    assert "default_disc_unc_mm" not in src
+
+    # Verify exact parity with implant_sinus_protrusion_mm across crestal, subcrestal, tilted & out-of-FOV
+    env = r16_thick_mucosa
+    vol = env["vol"]
+    bone_lm = env["bone_lm"]
+    air_lm = env["air_lm"]
+    meas = _make_measurement_cfg()
+    grid = SearchGridConfig(
+        apical_offsets_mm=(-15.0, 0.0, 1.0),
+        buccolingual_offsets_mm=(0.0,),
+        mesiodistal_offsets_mm=(0.0,),
+        tilt_angles_deg=(0.0, 15.0),
+        tilt_azimuths_deg=(0.0,),
+        max_candidates=50,
+    )
+    sc = GraftScenario(
+        graft_type="sinus_lift_crestal",
+        indicated_by=SYNTH_REVIEWER,
+        target_bone=None,
+        planned_sinus_elevation_mm=None,
+    )
+    cands = plan_candidates(
+        PlannerInput(
+            case_ref="EQUIV-A703C-R16",
+            volume=vol,
+            masks=AnatomyMasks(bone=bone_lm, maxillary_sinus=air_lm),
+            prosthetic=ProstheticTarget(16, PS.SITE_LPS, PS.AXIS_LPS, (1.0, 0.0, 0.0)),
+            catalog=env["catalog"],
+            catalog_meta=_make_catalog_meta(),
+            config=PlannerConfig(search_grid=grid, measurement=meas, include_non_graft_baseline=False),
+            graft_scenarios=(sc,),
+        )
+    )
+    for cand in cands:
+        rbh_res = _ref_rbh(
+            bone_lm,
+            air_lm,
+            vol,
+            site_lps=cand.plan.platform_lps,
+            axis_lps=cand.plan.axis_lps,
+            meas=meas,
+        )
+        exp_lift = implant_sinus_protrusion_mm(
+            rbh_res, cand.plan.platform_lps, cand.plan.axis_lps, cand.plan.length_mm
+        )
+        _assert_none_or_approx(cand.metrics["sinus_lift_mm"], exp_lift, f"{cand.id}.sinus_lift_mm", abs_tol=1e-9)
