@@ -79,12 +79,6 @@ SYNTH_PANO_CONFIG = PanoConfig(
     max_arch_offset_mm=THAM_SO_MO_MAX_ARCH_OFFSET_MM,
 )
 
-_XFAIL_A2_06B = pytest.mark.xfail(
-    strict=True,
-    raises=NotImplementedError,
-    reason="WP A2-06b pano/FDI not implemented yet",
-)
-
 _VALID_PERMANENT_FDI = frozenset(PA.PERMANENT_FDI_ALL)
 _VALID_IMPLANT_SITE_FDI = _VALID_PERMANENT_FDI - PA.THIRD_MOLAR_FDI
 
@@ -393,7 +387,6 @@ def test_pano_stub_contract_zero_clinical_defaults_and_py39() -> None:
 # ===========================================================================
 
 
-@_XFAIL_A2_06B
 @pytest.mark.parametrize(
     "curve_kind",
     [
@@ -452,7 +445,6 @@ def test_contract_fit_arch_curve_analytic_arc_length_and_frames(curve_kind: str)
     assert arch.sample_buccal_normals_lps[-1, 0] > 0.70        # Patient Left (+X) buccal
 
 
-@_XFAIL_A2_06B
 def test_contract_fit_arch_curve_reversed_input_canonicalizes_lr(phantom_missing_r46) -> None:
     """Contract 2: Passing Left->Right reversed control points canonicalizes to identical Right->Left curve."""
     pts = phantom_missing_r46["control_points_lps"]
@@ -465,7 +457,6 @@ def test_contract_fit_arch_curve_reversed_input_canonicalizes_lr(phantom_missing
     assert np.allclose(arch_rev.sample_points_lps, arch_fwd.sample_points_lps, atol=1e-3)
 
 
-@_XFAIL_A2_06B
 def test_contract_render_panoramic_fiducial_projection_and_lr_chirality() -> None:
     """Contract 3: Off-center buccal/lingual fiducials project to exact (row, col) and preserve L/R & S/I chirality."""
     fids = [
@@ -537,7 +528,6 @@ def test_contract_render_panoramic_fiducial_projection_and_lr_chirality() -> Non
     assert r36_crown_peak > 2100.0 and r46_crown_peak < 1500.0
 
 
-@_XFAIL_A2_06B
 def test_contract_render_panoramic_flipped_and_oblique_affine_invariance(
     phantom_missing_r46,
     phantom_r46_flipped,
@@ -558,7 +548,6 @@ def test_contract_render_panoramic_flipped_and_oblique_affine_invariance(
         assert corr >= 0.94, f"Affine-transformed panoramic correlation too low: {corr:.4f}"
 
 
-@_XFAIL_A2_06B
 @pytest.mark.parametrize(
     ("scenario", "z_shift_mm"),
     [
@@ -629,7 +618,6 @@ def test_contract_fdi_numbering_full_dual_and_single_arches(scenario: str, z_shi
         )
 
 
-@_XFAIL_A2_06B
 @pytest.mark.parametrize(
     ("scenario", "expected_target", "expected_mesial", "expected_distal"),
     [
@@ -690,7 +678,6 @@ def test_contract_fdi_missing_r46_and_r16_no_neighbor_shift(
     assert float(np.linalg.norm(est_missing_xy - gt_missing_xy)) <= 2.5
 
 
-@_XFAIL_A2_06B
 def test_contract_fdi_flipped_and_oblique_affine_invariance(
     phantom_missing_r46,
     phantom_r46_flipped,
@@ -732,7 +719,6 @@ def test_contract_fdi_flipped_and_oblique_affine_invariance(
         assert np.all(np.diff(s_u) > 0.0) and np.all(np.diff(s_l) > 0.0)
 
 
-@_XFAIL_A2_06B
 def test_contract_validate_pano_fdi_detections_2d_postprocessing(phantom_missing_r46) -> None:
     """Contract 8: Deterministic 2D OPG post-processing (order violations, duplicates, partial FOV, pano_source)."""
     teeth = phantom_missing_r46["gt_teeth"]
@@ -851,7 +837,6 @@ def test_contract_validate_pano_fdi_detections_2d_postprocessing(phantom_missing
     assert res_closed.target_site_fdi is None
 
 
-@_XFAIL_A2_06B
 def test_contract_fdi_filters_noise_specks_and_off_arch_outliers(
     phantom_full,
     phantom_missing_r46,
@@ -901,7 +886,6 @@ def test_contract_fdi_filters_noise_specks_and_off_arch_outliers(
     assert len(res_blob_kept.detections) == 32
 
 
-@_XFAIL_A2_06B
 def test_contract_fail_closed_invalid_configs_and_inputs(phantom_missing_r46) -> None:
     """Contract 9: Fail closed with PanoError on invalid configs, bare ndarray, bad affines, and bad control points."""
     vol = phantom_missing_r46["volume"]
