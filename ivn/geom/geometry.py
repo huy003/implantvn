@@ -1008,6 +1008,7 @@ def clearance_to_structure(
       diện), Tầng 2 tính ``E_full(k,j,i)^2 = min_{k'} [((k-k')sz)^2 + EDT_2D(slice k')(j,i)^2]``
       chính xác trên ``Q`` với bộ đệm chỉ 2D (~4–6 MiB ngay cả trên CBCT 600³).
     """
+    budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
     struct_mask = _unpack_mask(
         structure, vol, structure_name, mask_affine=mask_affine, require_bool=True
     )
@@ -1045,8 +1046,8 @@ def clearance_to_structure(
         "collision": collision,
         "interior_overlap": bool(interior_hit),
         "contact_within_discretization": (not collision) and measured < half_voxel,
-        "error_budget_mm": error_budget_mm,
-        "value_after_budget_mm": round(measured - error_budget_mm, 3),
+        "error_budget_mm": budget,
+        "value_after_budget_mm": round(measured - budget, 3),
         "discretization_mm": round(half_voxel, 3),
         "closest_implant_point_lps": [round(float(x), 3) for x in pts[k]],
     }
@@ -1114,8 +1115,9 @@ def width_profile(
     """Chiều rộng xương theo hướng ngoài–trong (bl_dir), trực giao trục implant, tại nhiều độ sâu.
 
     ``bone`` phải là ``LabelMap`` (hoặc ``ndarray`` bool kèm ``mask_affine``) trùng lưới ``vol``.
-    Fail closed: khi điểm trục tại một độ sâu nằm ngoài xương, trả ``width_mm=None`` và
-    ``axis_in_bone=False`` (không bao giờ trả 0.0).
+    Fail closed: khi điểm trục tại một độ sâu nằm ngoài xương (trong FOV), trả ``width_mm=None`` và
+    ``axis_in_bone=False`` (không bao giờ trả 0.0); khi điểm trục nằm ngoài FOV hoặc đường đo
+    trong xương chạm biên ``±max_half_mm`` hay biên FOV thì raise ``GeometryError``.
     """
     bone_mask = _unpack_mask(bone, vol, "bone", mask_affine=mask_affine, require_bool=True)
     bl = np.asarray(bl_dir_lps, float)
@@ -1126,15 +1128,30 @@ def width_profile(
     bl /= norm_bl
 
     nk, nj, ni = bone_mask.shape
+    max_idx = np.array([ni - 1, nj - 1, nk - 1], dtype=np.float64)
     ts = np.arange(-max_half_mm, max_half_mm + step_mm / 2, step_mm)
     mid = len(ts) // 2
     out: list[dict] = []
     for dep in depths_mm:
         c = np.array(imp.entry_lps) + dep * imp.axis
+        c_ijk = vol.lps_to_index(c[None, :])[0]
+        if (
+            not np.all(np.isfinite(c_ijk))
+            or np.any(c_ijk < -_FOV_INDEX_EPS)
+            or np.any(c_ijk > max_idx + _FOV_INDEX_EPS)
+        ):
+            raise GeometryError(f"Điểm trục tại độ sâu {dep} mm nằm ngoài FOV")
         pts = c + ts[:, None] * bl
         ijk = vol.lps_to_index(pts)
         kc, jc, ic = ijk[:, 2], ijk[:, 1], ijk[:, 0]
-        inb = (kc >= 0) & (kc <= nk - 1) & (jc >= 0) & (jc <= nj - 1) & (ic >= 0) & (ic <= ni - 1)
+        inb = (
+            (kc >= -_FOV_INDEX_EPS)
+            & (kc <= float(nk - 1) + _FOV_INDEX_EPS)
+            & (jc >= -_FOV_INDEX_EPS)
+            & (jc <= float(nj - 1) + _FOV_INDEX_EPS)
+            & (ic >= -_FOV_INDEX_EPS)
+            & (ic <= float(ni - 1) + _FOV_INDEX_EPS)
+        )
         vals = _sample_mask_order0_cropped(bone_mask, kc, jc, ic, inb)
         if not vals[mid]:
             out.append({"depth_mm": dep, "width_mm": None, "axis_in_bone": False})
@@ -1145,7 +1162,7 @@ def width_profile(
         hi = mid
         while hi < len(vals) - 1 and vals[hi + 1]:
             hi += 1
-        if lo == 0 or hi == len(vals) - 1:
+        if lo == 0 or hi == len(vals) - 1 or not bool(inb[lo - 1]) or not bool(inb[hi + 1]):
             raise GeometryError("Đường đo chạm biên — tăng max_half_mm hoặc kiểm tra mask")
         out.append({"depth_mm": dep, "width_mm": round((hi - lo + 1) * step_mm, 3), "axis_in_bone": True})
     return out
