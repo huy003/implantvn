@@ -462,24 +462,22 @@ def _rms_distance(a: np.ndarray, b: np.ndarray) -> float:
 def _analyze_landmarks(
     src: np.ndarray,
     dst: np.ndarray,
-) -> tuple[float, float | None, float, bool]:
-    """Đo định thức trực giao không ràng buộc, tỷ lệ Umeyama (d_cbct/d_ios), độ trải SVD và suy biến đồng phẳng."""
+) -> tuple[float, float | None, float]:
+    """Đo định thức trực giao không ràng buộc, tỷ lệ Umeyama (d_cbct/d_ios) và độ trải SVD."""
     spread = min(_landmark_spread_ratio(src), _landmark_spread_ratio(dst))
     if len(src) < 3:
-        return float("nan"), None, spread, True
+        return float("nan"), None, spread
 
     src_c = src - np.mean(src, axis=0, keepdims=True)
     dst_c = dst - np.mean(dst, axis=0, keepdims=True)
     src_var = float(np.sum(src_c ** 2))
     if src_var <= 1e-24:
-        return float("nan"), None, spread, True
+        return float("nan"), None, spread
 
     cov = src_c.T @ dst_c
     u, sv, vt = np.linalg.svd(cov)
     r_unc = vt.T @ u.T
     det_unc = float(np.linalg.det(r_unc))
-
-    chirality_degenerate = bool(sv[0] <= 1e-12 or sv[2] <= _CHIRALITY_LM_DEGENERATE_RATIO * sv[0])
 
     # Nếu tập điểm suy biến phẳng hoàn toàn (rank <= 2), dấu định thức của thành phần nullspace
     # không phản ánh phản chiếu 3D; chuẩn hóa về +1.0 để tránh báo nhầm phản chiếu, và giao
@@ -491,8 +489,18 @@ def _analyze_landmarks(
     s_diag = np.array([1.0, 1.0, d_sign], dtype=np.float64)
     estimated_scale = float(np.sum(sv * s_diag) / src_var)
     if not math.isfinite(estimated_scale) or estimated_scale <= 0.0:
-        return det_unc, None, spread, chirality_degenerate
-    return det_unc, estimated_scale, spread, chirality_degenerate
+        return det_unc, None, spread
+    return det_unc, estimated_scale, spread
+
+
+def _landmarks_chirality_degenerate(src: np.ndarray, dst: np.ndarray) -> bool:
+    """Trả True nếu tập cặp landmark suy biến đồng phẳng / thiếu hạng 3D để kết luận chirality."""
+    if len(src) < 4:
+        return True
+    src_c = src - np.mean(src, axis=0, keepdims=True)
+    dst_c = dst - np.mean(dst, axis=0, keepdims=True)
+    sv = np.linalg.svd(src_c.T @ dst_c, compute_uv=False)
+    return bool(len(sv) < 3 or sv[0] <= 1e-12 or sv[2] <= _CHIRALITY_LM_DEGENERATE_RATIO * sv[0])
 
 
 def _fit_initial_kabsch_with_loo(
@@ -1844,9 +1852,8 @@ def register_ios_to_cbct(
 
     # Bước 1: Chẩn đoán chirality, scale landmark, độ trải và tiền căn chỉnh cứng Kabsch
     n_pairs = int(len(fit_ios))
-    det_rotation, lm_scale, intrinsic_spread_ratio, lm_chirality_degenerate = _analyze_landmarks(
-        fit_ios, fit_cbct
-    )
+    det_rotation, lm_scale, intrinsic_spread_ratio = _analyze_landmarks(fit_ios, fit_cbct)
+    lm_chirality_degenerate = _landmarks_chirality_degenerate(fit_ios, fit_cbct)
     spread_ratio = intrinsic_spread_ratio
 
     if n_pairs >= 3:
