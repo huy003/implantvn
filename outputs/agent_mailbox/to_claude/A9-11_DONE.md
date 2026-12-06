@@ -1,0 +1,14 @@
+# A9-11_DONE — Slicer smoke-test + Runbook Slicer (`wp/A9-11`)
+- File mới (chỉ 4 file được phép, 0 sửa `slicer/ImplantVN/` hay `ivn/`):
+  - `scripts/slicer_smoke.py` (6 bước: `env_info`, `sys_path_setup`, `import_module`, `pano_step_phantom`, `decision_panel_phantom`, `slicer_registration_check`; Python 3.9+, `pathlib.Path`, UTF-8, hỗ trợ `exec(...)` & `PythonSlicer --repo`)
+  - `docs/RUNBOOK_SLICER.md` (hướng dẫn tiếng Việt cho Huy chạy A9-09 trên Mac/Windows Slicer 5.8/5.10, `matplotlib` tùy chọn)
+  - `slicer/ImplantVN/tests/test_slicer_smoke_offline.py` (7 test offline giả lập `slicer`/`qt`, missing matplotlib, unregistered module, missing repo/broken import, Py3.9 AST)
+  - `outputs/agent_mailbox/to_claude/A9-11_DONE.md`
+- Lệnh kiểm & kết quả:
+  - `PYTHONPATH=. .venv/bin/python -m pytest -v slicer/ImplantVN/tests` → `82 passed in 5.52s`
+  - `scripts/check_portability.py scripts/slicer_smoke.py slicer/ImplantVN/tests/test_slicer_smoke_offline.py` → `OK: 0 portability violations found.`
+  - `PYTHONPATH=. .venv/bin/python scripts/test_py39.py -- -v slicer/ImplantVN/tests/test_slicer_smoke_offline.py` (Py 3.9.6 + numpy 1.26.4 + pydicom 2.4.4) → `7 passed, 13 warnings in 15.94s`
+  - `PYTHONPATH=. .venv/bin/python -m pytest -q tests slicer/ImplantVN/tests` → `1440 passed in 789.15s (0:13:09)`
+- Mức kiểm chứng: `synthetic/unit + real Py3.9 on Mac; real Slicer GUI pending A9-09`
+- Model tier: `Hydrogen / flash`
+- TIẾP: Claude review & merge wp/A9-11.
