@@ -16,7 +16,6 @@ Adversarial axes covered:
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import math
 from pathlib import Path
@@ -27,7 +26,7 @@ import numpy as np
 import pytest
 
 from ivn.catalog import CatalogError, load_catalog
-from ivn.cost import CostError, GRAFT_ITEM_KEY, graft_units, load_price_catalog
+from ivn.cost import CostError, GRAFT_ITEM_KEY, graft_units
 from ivn.decision import (
     Candidate,
     Constraint,
@@ -46,11 +45,8 @@ from ivn.geom import phantom as P
 from ivn.geom import phantom_sinus as PS
 from ivn.geom.dicom_io import Volume, load_series
 from ivn.geom.geometry import (
-    CroppedOccupancy,
     Implant,
     clearance_to_structure,
-    implant_surface_points,
-    planned_augmentation,
     rasterize_occupancy,
     width_profile,
 )
@@ -61,7 +57,6 @@ from ivn.planner import (
     CostInputs,
     GraftScenario,
     MeasurementConfig,
-    OccupancyMap,
     PlannerConfig,
     PlannerError,
     PlannerInput,
@@ -1612,3 +1607,1244 @@ def test_adapter_unmapped_catalog_ref_cost_fail_closed_bug(compact_r46: dict[str
     )
     assert ac.metrics["estimated_cost_vnd"] is None
     assert ac.metrics["cost_has_uncertain_components"] is None
+
+
+# ===========================================================================
+# AXIS 6: All Candidates Infeasible in decide() — Zero Silent Fallback
+# ===========================================================================
+
+
+def test_decide_all_candidates_infeasible_hard_constraints_no_fallback(compact_r46: dict[str, Any]) -> None:
+    """When every candidate violates hard constraints, decide returns empty pareto_front with reasons for all."""
+    prost = ProstheticTarget(46, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"])
+    meas = _make_meas_cfg(error_budget_mm=1.0)
+    # Place 4 poses that all either collide with canal or exceed angle / clearance limits.
+    grid = SearchGridConfig(
+        apical_offsets_mm=(0.0, 6.5),
+        buccolingual_offsets_mm=(0.0,),
+        mesiodistal_offsets_mm=(0.0,),
+        tilt_angles_deg=(0.0, 15.0),
+        tilt_azimuths_deg=(0.0,),
+        max_candidates=20,
+    )
+    pin = PlannerInput(
+        case_ref="ALL-INFEAS-HARD",
+        volume=compact_r46["vol"],
+        masks=AnatomyMasks(bone=compact_r46["bone_lm"], mandibular_canal=compact_r46["canal_lm"]),
+        prosthetic=prost,
+        catalog=[_make_catalog_item("SYNTH-4.0x10.0", diameter_mm=4.0, length_mm=10.0)],
+        catalog_meta=_make_catalog_meta(),
+        config=PlannerConfig(search_grid=grid, measurement=meas),
+    )
+    pcands = plan_candidates(pin)
+    acands = _adapter_mirror_candidates(
+        pcands,
+        vol=compact_r46["vol"],
+        masks_base={"bone": compact_r46["bone_lm"], "mandibular_canal": compact_r46["canal_lm"]},
+        prosthetic=prost,
+        meas=meas,
+    )
+    assert len(pcands) == 4
+
+    # Impossibly tight synthetic clearance threshold (12.0 mm) fails every candidate.
+    dcfg = DecisionConfig(
+        version="ALL-INFEAS-1",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(
+            Constraint("C-CAN-STRICT", "clearance_canal_effective_mm", ">=", 12.0, "synthetic-test"),
+            Constraint("C-COL", "collision_canal", "==", False, "synthetic-test"),
+        ),
+        objectives=(
+            Objective("clearance_canal_mm", "max"),
+            Objective("prosthetic_angle_deg", "min"),
+        ),
+    )
+    res_p = decide(pcands, dcfg)
+    res_a = decide(acands, dcfg)
+    _assert_decide_parity(res_p, res_a)
+
+    for res, cands in ((res_p, pcands), (res_a, acands)):
+        assert res.pareto == []
+        assert res.fronts == []
+        assert res.presented == []
+        assert res.no_feasible is True
+        assert res.dominated_by == {}
+        assert set(res.rejected.keys()) == {c.id for c in cands}
+        for cid, reasons in res.rejected.items():
+            assert isinstance(reasons, list) and len(reasons) >= 1, f"{cid}: missing structured rejection reasons"
+            assert all(isinstance(r, str) and r.strip() for r in reasons)
+
+
+def test_decide_all_candidates_infeasible_due_to_none_required_metric(compact_r46: dict[str, Any]) -> None:
+    """When every candidate has None for a required constraint metric (missing risk mask), decide rejects all."""
+    prost = ProstheticTarget(46, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"])
+    meas = _make_meas_cfg()
+    pin = PlannerInput(
+        case_ref="ALL-INFEAS-NONE",
+        volume=compact_r46["vol"],
+        masks=AnatomyMasks(bone=compact_r46["bone_lm"], mandibular_canal=None),
+        prosthetic=prost,
+        catalog=[
+            _make_catalog_item("SYNTH-3.5x8.5", diameter_mm=3.5, length_mm=8.5, kind="narrow"),
+            _make_catalog_item("SYNTH-4.0x10.0", diameter_mm=4.0, length_mm=10.0, kind="standard"),
+        ],
+        catalog_meta=_make_catalog_meta(),
+        config=PlannerConfig(SearchGridConfig((0.0, 1.0), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=20), meas),
+    )
+    pcands = plan_candidates(pin)
+    acands = _adapter_mirror_candidates(
+        pcands,
+        vol=compact_r46["vol"],
+        masks_base={"bone": compact_r46["bone_lm"]},
+        prosthetic=prost,
+        meas=meas,
+    )
+    assert all(c.metrics["clearance_canal_mm"] is None for c in pcands)
+    assert all(c.metrics["clearance_canal_mm"] is None for c in acands)
+
+    dcfg = DecisionConfig(
+        version="REQ-CANAL",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(Constraint("C-CAN", "clearance_canal_mm", ">=", 2.0, "synthetic-test"),),
+        objectives=(Objective("prosthetic_angle_deg", "min"),),
+    )
+    res_p, res_a = decide(pcands, dcfg), decide(acands, dcfg)
+    _assert_decide_parity(res_p, res_a)
+    assert res_p.no_feasible is True and res_p.pareto == [] and res_p.presented == []
+    assert set(res_p.rejected.keys()) == {c.id for c in pcands}
+    for reasons in res_p.rejected.values():
+        assert any("clearance_canal_mm" in r for r in reasons)
+
+
+def test_decide_all_candidates_infeasible_due_to_none_or_nonfinite_objective_metric(compact_r46: dict[str, Any]) -> None:
+    """Candidates passing hard constraints but missing/NaN/Inf on an objective are all rejected with empty pareto."""
+    base_plan = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "none", None, catalog_ref="SYN-1"
+    )
+    cands = [
+        Candidate("OBJ-NONE", base_plan, {"clearance_canal_mm": 4.0, "estimated_cost_vnd": None}),
+        Candidate("OBJ-NAN", base_plan, {"clearance_canal_mm": 4.0, "estimated_cost_vnd": float("nan")}),
+        Candidate("OBJ-PINF", base_plan, {"clearance_canal_mm": 4.0, "estimated_cost_vnd": float("inf")}),
+        Candidate("OBJ-NINF", base_plan, {"clearance_canal_mm": 4.0, "estimated_cost_vnd": float("-inf")}),
+        Candidate("OBJ-BOOL", base_plan, {"clearance_canal_mm": 4.0, "estimated_cost_vnd": True}),
+    ]
+    dcfg = DecisionConfig(
+        version="OBJ-FAIL",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(Constraint("C-CAN", "clearance_canal_mm", ">=", 2.0, "synthetic-test"),),
+        objectives=(Objective("estimated_cost_vnd", "min"),),
+    )
+    res = decide(cands, dcfg)
+    assert res.no_feasible is True
+    assert res.pareto == []
+    assert res.fronts == []
+    assert res.presented == []
+    assert set(res.rejected.keys()) == {c.id for c in cands}
+    for reasons in res.rejected.values():
+        assert len(reasons) >= 1 and all(r.strip() for r in reasons)
+
+
+def test_decide_empty_list_duplicate_id_and_invalid_config(compact_r46: dict[str, Any]) -> None:
+    """Empty candidate list returns no_feasible; duplicate Candidate.id or non-DecisionConfig raises DecisionError."""
+    dcfg = DecisionConfig(
+        version="EDGE-DE",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(Constraint("C-CAN", "clearance_canal_mm", ">=", 2.0, "synthetic-test"),),
+        objectives=(Objective("clearance_canal_mm", "max"),),
+    )
+    res_empty = decide([], dcfg)
+    assert res_empty.no_feasible is True
+    assert res_empty.pareto == []
+    assert res_empty.fronts == []
+    assert res_empty.presented == []
+    assert res_empty.rejected == {}
+
+    plan = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "none", None, catalog_ref="SYN-1"
+    )
+    c1 = Candidate("DUP-ID", plan, {"clearance_canal_mm": 3.0})
+    c2 = Candidate("DUP-ID", plan, {"clearance_canal_mm": 4.0})
+    with pytest.raises(DecisionError):
+        decide([c1, c2], dcfg)
+    with pytest.raises(DecisionError):
+        decide([c1], {"version": "not-a-config"})  # type: ignore[arg-type]
+
+
+# ===========================================================================
+# AXIS 7: Hostile Config / Input Fuzzing
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    "bad_val",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        np.bool_(True),
+        np.bool_(False),
+        np.array(True),
+        np.array(1.5),
+        "1.5",
+        None,
+        -1.0,
+    ],
+    ids=["nan", "pos_inf", "neg_inf", "True", "False", "np_true", "np_false", "arr_true", "arr_float", "str", "None", "neg"],
+)
+def test_fuzz_planner_measurement_and_grid_hostile_scalars(bad_val: object) -> None:
+    """Hostile scalars in MeasurementConfig, SearchGridConfig, and ProstheticTarget fail closed with PlannerError."""
+    with pytest.raises(PlannerError):
+        MeasurementConfig(
+            config_version="FUZZ-M",
+            approved_by=SYNTH_REVIEWER,
+            min_wall_mm=bad_val,  # type: ignore[arg-type]
+            error_budget_mm=1.0,
+        )
+    with pytest.raises(PlannerError):
+        MeasurementConfig(
+            config_version="FUZZ-M",
+            approved_by=SYNTH_REVIEWER,
+            min_wall_mm=1.5,
+            error_budget_mm=bad_val,  # type: ignore[arg-type]
+        )
+    with pytest.raises(PlannerError):
+        SearchGridConfig(
+            apical_offsets_mm=(0.0,),
+            buccolingual_offsets_mm=(0.0,),
+            mesiodistal_offsets_mm=(0.0,),
+            tilt_angles_deg=(bad_val,),  # type: ignore[arg-type]
+            tilt_azimuths_deg=(0.0,),
+            max_candidates=10,
+        )
+    with pytest.raises(PlannerError):
+        SearchGridConfig(
+            apical_offsets_mm=(0.0,),
+            buccolingual_offsets_mm=(0.0,),
+            mesiodistal_offsets_mm=(0.0,),
+            tilt_angles_deg=(0.0,),
+            tilt_azimuths_deg=(0.0,),
+            max_candidates=bad_val,  # type: ignore[arg-type]
+        )
+    with pytest.raises(PlannerError):
+        ProstheticTarget(
+            site_fdi=46,
+            ideal_platform_lps=(0.0, 0.0, 0.0),
+            ideal_axis_lps=(bad_val, 0.0, -1.0),  # type: ignore[arg-type]
+            buccolingual_dir_lps=(1.0, 0.0, 0.0),
+        )
+
+
+def test_fuzz_planner_zero_strictly_positive_thresholds() -> None:
+    """Zero thresholds on strictly-positive MeasurementConfig & SearchGridConfig fields raise PlannerError."""
+    for kw in (
+        {"min_wall_mm": 0.0},
+        {"depth_sample_step_mm": 0.0},
+        {"surface_step_mm": 0.0},
+        {"width_step_mm": 0.0},
+        {"width_max_half_mm": 0.0},
+    ):
+        params: dict[str, Any] = {
+            "config_version": "ZERO-CHK",
+            "approved_by": SYNTH_REVIEWER,
+            "min_wall_mm": 1.5,
+            "error_budget_mm": 1.0,
+        }
+        params.update(kw)
+        with pytest.raises(PlannerError):
+            MeasurementConfig(**params)
+
+    with pytest.raises(PlannerError):
+        SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=0)
+    with pytest.raises(PlannerError):
+        SearchGridConfig((), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=10)
+
+
+@pytest.mark.parametrize(
+    "bad_val",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        np.bool_(True),
+        np.array(True),
+        np.array(1.0),
+        "1.0",
+        None,
+        -0.5,
+    ],
+    ids=["nan", "pos_inf", "neg_inf", "True", "False", "np_true", "arr_true", "arr_float", "str", "None", "neg"],
+)
+def test_fuzz_adapter_config_hostile_scalars_and_vectors(compact_r46: dict[str, Any], bad_val: object) -> None:
+    """Hostile scalars in AdapterMeasurementConfig, ideal vectors, and site_fdi fail closed with AdapterError."""
+    vol = compact_r46["vol"]
+    plan = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "none", None, catalog_ref="SYN-1"
+    )
+    masks = {"bone": compact_r46["bone_lm"], "mandibular_canal": compact_r46["canal_lm"]}
+
+    bad_cfgs = [
+        AdapterMeasurementConfig(bad_val, 1.5, (1.0, 0.0, 0.0), (0.0, 5.0)),  # type: ignore[arg-type]
+        AdapterMeasurementConfig(1.0, bad_val, (1.0, 0.0, 0.0), (0.0, 5.0)),  # type: ignore[arg-type]
+        AdapterMeasurementConfig(1.0, 1.5, (1.0, 0.0, 0.0), (0.0, bad_val)),  # type: ignore[arg-type]
+    ]
+    # Negative finite component (-0.5) is a valid direction vector coordinate, whereas non-finite/bool/str/None are not.
+    if not (isinstance(bad_val, float) and math.isfinite(bad_val)):
+        bad_cfgs.append(AdapterMeasurementConfig(1.0, 1.5, (bad_val, 0.0, 0.0), (0.0, 5.0)))  # type: ignore[arg-type]
+    for bcfg in bad_cfgs:
+        with pytest.raises(AdapterError):
+            build_candidate("FUZZ-AD", plan, vol, masks, metric_names=("in_catalog",), config=bcfg)
+
+    valid_cfg = AdapterMeasurementConfig(1.0, 1.5, (1.0, 0.0, 0.0), (0.0, 5.0))
+    if bad_val is not None:
+        with pytest.raises(AdapterError):
+            build_candidate(
+                "FUZZ-FDI",
+                plan,
+                vol,
+                masks,
+                metric_names=("in_catalog",),
+                config=valid_cfg,
+                site_fdi=bad_val,  # type: ignore[arg-type]
+            )
+    if not (isinstance(bad_val, float) and math.isfinite(bad_val)):
+        with pytest.raises(AdapterError):
+            build_candidate(
+                "FUZZ-IDEAL-AX",
+                plan,
+                vol,
+                masks,
+                metric_names=("prosthetic_angle_deg",),
+                config=valid_cfg,
+                ideal_axis_lps=(bad_val, 0.0, -1.0),  # type: ignore[arg-type]
+            )
+        with pytest.raises(AdapterError):
+            build_candidate(
+                "FUZZ-IDEAL-ENT",
+                plan,
+                vol,
+                masks,
+                metric_names=("platform_offset_mm",),
+                config=valid_cfg,
+                ideal_entry_lps=(bad_val, 0.0, -21.0),  # type: ignore[arg-type]
+            )
+
+
+def test_fuzz_adapter_zero_min_wall_collinear_bl_and_empty_depths(compact_r46: dict[str, Any]) -> None:
+    """Zero min_wall_mm, zero/collinear bl_dir_lps, and empty depths_mm raise AdapterError."""
+    vol = compact_r46["vol"]
+    plan = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "none", None, catalog_ref="SYN-1"
+    )
+    masks = {"bone": compact_r46["bone_lm"]}
+    for bcfg in (
+        AdapterMeasurementConfig(1.0, 0.0, (1.0, 0.0, 0.0), (0.0, 5.0)),
+        AdapterMeasurementConfig(1.0, 1.5, (0.0, 0.0, 0.0), (0.0, 5.0)),
+        AdapterMeasurementConfig(1.0, 1.5, (0.0, 0.0, -1.0), (0.0, 5.0)),  # collinear with plan.axis_lps
+        AdapterMeasurementConfig(1.0, 1.5, (1.0, 0.0, 0.0), ()),
+    ):
+        with pytest.raises(AdapterError):
+            build_candidate("BAD-AD-EDGE", plan, vol, masks, metric_names=("min_ridge_width_mm",), config=bcfg)
+
+
+def test_fuzz_adapter_empty_unknown_and_non_seq_metric_names(compact_r46: dict[str, Any]) -> None:
+    """Empty, unknown, bare-str, bool, or non-sequence metric_names raise AdapterError."""
+    vol = compact_r46["vol"]
+    plan = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "none", None, catalog_ref="SYN-1"
+    )
+    masks = {"bone": compact_r46["bone_lm"]}
+    cfg = AdapterMeasurementConfig(1.0, 1.5, (1.0, 0.0, 0.0), (0.0, 5.0))
+
+    for bad_metrics in (
+        (),
+        [],
+        "",
+        "clearance_canal_mm",
+        None,
+        42,
+        ("clearance_ian_mm",),
+        ("nonexistent_metric",),
+        (None,),
+        (True,),
+        (np.bool_(True),),
+    ):
+        with pytest.raises(AdapterError):
+            build_candidate("BAD-MN", plan, vol, masks, metric_names=bad_metrics, config=cfg)  # type: ignore[arg-type]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "BUG: ivn.decision.adapter._require_metric_names does not check for duplicates, "
+        "silently accepting duplicate metric_names instead of raising AdapterError fail-closed"
+    ),
+)
+def test_fuzz_adapter_duplicate_metric_names_fail_closed_bug(compact_r46: dict[str, Any]) -> None:
+    """Duplicate metric_names must raise AdapterError fail-closed (consistent with DecisionConfig duplicate checks)."""
+    vol = compact_r46["vol"]
+    plan = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "none", None, catalog_ref="SYN-1"
+    )
+    cfg = AdapterMeasurementConfig(1.0, 1.5, (1.0, 0.0, 0.0), (0.0, 5.0))
+    with pytest.raises(AdapterError):
+        build_candidate(
+            "DUP-MN",
+            plan,
+            vol,
+            {"bone": compact_r46["bone_lm"], "mandibular_canal": compact_r46["canal_lm"]},
+            metric_names=("clearance_canal_mm", "clearance_canal_mm"),
+            config=cfg,
+        )
+
+
+@pytest.mark.parametrize("fdi", [31, 36, 46, 48])
+@pytest.mark.parametrize("sinus_graft", ["sinus_lift_crestal", "sinus_lift_lateral"])
+def test_fuzz_mandibular_fdi_with_sinus_lift_rejected_planner_and_adapter(
+    compact_r46: dict[str, Any], fdi: int, sinus_graft: str
+) -> None:
+    """Anatomical contradiction: mandibular FDI paired with sinus_lift_* raises PlannerError / AdapterError."""
+    vol = compact_r46["vol"]
+    prost = ProstheticTarget(fdi, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"])
+    pin = PlannerInput(
+        case_ref=f"MAND-SINUS-{fdi}",
+        volume=vol,
+        masks=AnatomyMasks(bone=compact_r46["bone_lm"]),
+        prosthetic=prost,
+        catalog=[_make_catalog_item("SYNTH-4.0x10.0")],
+        catalog_meta=_make_catalog_meta(),
+        config=PlannerConfig(
+            SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=10),
+            _make_meas_cfg(),
+            include_non_graft_baseline=False,
+        ),
+        graft_scenarios=(GraftScenario(sinus_graft, SYNTH_REVIEWER, target_bone=None),),  # type: ignore[arg-type]
+    )
+    with pytest.raises(PlannerError):
+        plan_candidates(pin)
+
+    plan_bad = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], sinus_graft, None, catalog_ref="SYN-1"
+    )
+    with pytest.raises(AdapterError):
+        build_candidate(
+            "MAND-SINUS-AD",
+            plan_bad,
+            vol,
+            {"bone": compact_r46["bone_lm"]},
+            metric_names=("in_catalog",),
+            config=AdapterMeasurementConfig(1.0, 1.5, compact_r46["bl_dir_lps"], (0.0, 5.0)),
+            site_fdi=fdi,
+        )
+
+
+@pytest.mark.parametrize(
+    "ai_actor",
+    [
+        "ai",
+        "AI_Doctor",
+        "claude-3.5",
+        "Gemini-Pro",
+        "GPT4o",
+        "neon",
+        "Carbon",
+        "hydrogen",
+        "antigravity",
+        "subagent",
+        "Dr. Bot",
+        "ai01",
+        "None",
+        "null",
+        "",
+        "   ",
+        "SYNTHETIC-REVIEWER-1 ",
+        " SYNTHETIC-REVIEWER-1",
+        "unlisted-clinician",
+        None,
+        True,
+        np.bool_(True),
+    ],
+)
+def test_fuzz_ai_and_unlisted_reviewer_names_rejected_everywhere(ai_actor: object) -> None:
+    """AI/agent/unlisted/whitespace/non-str reviewer names are blocked across DecisionConfig and Planner configs."""
+    with pytest.raises(DecisionError):
+        DecisionConfig(
+            version="AI-CHK",
+            approved_by=ai_actor,  # type: ignore[arg-type]
+            constraints=(),
+            objectives=(Objective("clearance_canal_mm", "max"),),
+        )
+    with pytest.raises(DecisionError):
+        DecisionConfig.from_dict(
+            {
+                "version": "AI-CHK",
+                "approved_by": ai_actor,
+                "constraints": [],
+                "objectives": [{"metric": "clearance_canal_mm", "sense": "max"}],
+            }
+        )
+    with pytest.raises(PlannerError):
+        MeasurementConfig(
+            config_version="AI-MEAS",
+            approved_by=ai_actor,  # type: ignore[arg-type]
+            min_wall_mm=1.5,
+            error_budget_mm=1.0,
+        )
+    with pytest.raises(PlannerError):
+        CatalogMetadata(
+            catalog_id="AI-CAT",
+            version="1.0",
+            approved_by=ai_actor,  # type: ignore[arg-type]
+            source="synthetic",
+        )
+    with pytest.raises(PlannerError):
+        GraftScenario(
+            graft_type="gbr",
+            indicated_by=ai_actor,  # type: ignore[arg-type]
+            target_bone=None,
+        )
+
+
+def test_fuzz_decision_constraints_and_candidate_hostile_metrics(compact_r46: dict[str, Any]) -> None:
+    """Hostile values in Constraint thresholds raise DecisionError; in Candidate.metrics isolate & reject cleanly."""
+    for bad_thr in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        np.bool_(True),
+        np.array(True),
+        np.array(2.0),
+        "2.0",
+        None,
+    ):
+        with pytest.raises(DecisionError):
+            Constraint("C-BAD", "clearance_canal_mm", ">=", bad_thr, source="synthetic-test")
+
+    for bad_eq in (float("nan"), float("inf"), float("-inf"), np.array(True), np.array(1.0), None):
+        with pytest.raises(DecisionError):
+            Constraint("C-BAD-EQ", "in_catalog", "==", bad_eq, source="synthetic-test")
+
+    plan = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "none", None, catalog_ref="SYN-1"
+    )
+    dcfg = DecisionConfig(
+        version="FUZZ-DE",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(
+            Constraint("C-CAN", "clearance_canal_mm", ">=", 2.0, "synthetic-test"),
+            Constraint("C-CAT", "in_catalog", "==", True, "synthetic-test"),
+        ),
+        objectives=(Objective("prosthetic_angle_deg", "min"),),
+    )
+    hostile_vals = [
+        ("NAN", float("nan")),
+        ("PINF", float("inf")),
+        ("NINF", float("-inf")),
+        ("BOOL", True),
+        ("NPBOOL", np.bool_(True)),
+        ("ARRBOOL", np.array(True)),
+        ("ARRNUM", np.array(5.0)),
+        ("STR", "5.0"),
+        ("NONE", None),
+    ]
+    cands = [
+        Candidate(f"BAD-C-{tag}", plan, {"clearance_canal_mm": val, "in_catalog": True, "prosthetic_angle_deg": 0.0})
+        for tag, val in hostile_vals
+    ]
+    cands.append(Candidate("BAD-CAT-ARR", plan, {"clearance_canal_mm": 4.0, "in_catalog": np.array(True), "prosthetic_angle_deg": 0.0}))
+    cands.append(Candidate("BAD-CAT-INT", plan, {"clearance_canal_mm": 4.0, "in_catalog": 1, "prosthetic_angle_deg": 0.0}))
+    cands.append(Candidate("BAD-OBJ-ARR", plan, {"clearance_canal_mm": 4.0, "in_catalog": True, "prosthetic_angle_deg": np.array(0.0)}))
+    cands.append(Candidate("GOOD-1", plan, {"clearance_canal_mm": 4.0, "in_catalog": True, "prosthetic_angle_deg": 0.0}))
+
+    res = decide(cands, dcfg)
+    assert res.pareto == ["GOOD-1"]
+    assert res.presented == ["GOOD-1"]
+    for c in cands:
+        if c.id != "GOOD-1":
+            assert c.id in res.rejected and len(res.rejected[c.id]) >= 1
+
+
+def test_fuzz_planner_masks_none_empty_bare_ndarray_and_half_voxel_shifted_affine(compact_r46: dict[str, Any]) -> None:
+    """Planner fails closed on None bone, empty bone, bare ndarray, and 0.5-voxel shifted affine; empty risk mask -> None."""
+    vol = compact_r46["vol"]
+    bone_lm = compact_r46["bone_lm"]
+    canal_lm = compact_r46["canal_lm"]
+    prost = ProstheticTarget(46, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"])
+    base_cfg = PlannerConfig(SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=10), _make_meas_cfg())
+    items = [_make_catalog_item("SYNTH-4.0x10.0")]
+
+    # 1. bone=None -> PlannerError
+    with pytest.raises(PlannerError):
+        AnatomyMasks(bone=None)  # type: ignore[arg-type]
+
+    # 2. empty bone -> PlannerError
+    empty_lm = LabelMap.from_volume(np.zeros_like(bone_lm.data), vol)
+    with pytest.raises(PlannerError):
+        plan_candidates(
+            PlannerInput("EMP-B", vol, AnatomyMasks(bone=empty_lm), prost, items, _make_catalog_meta(), base_cfg)
+        )
+
+    # 3. bare ndarray without affine on bone, canal, or target_bone -> PlannerError
+    with pytest.raises(PlannerError):
+        plan_candidates(
+            PlannerInput("BARE-B", vol, AnatomyMasks(bone=bone_lm.data), prost, items, _make_catalog_meta(), base_cfg)  # type: ignore[arg-type]
+        )
+    with pytest.raises(PlannerError):
+        plan_candidates(
+            PlannerInput(
+                "BARE-C",
+                vol,
+                AnatomyMasks(bone=bone_lm, mandibular_canal=canal_lm.data),  # type: ignore[arg-type]
+                prost,
+                items,
+                _make_catalog_meta(),
+                base_cfg,
+            )
+        )
+    with pytest.raises(PlannerError):
+        plan_candidates(
+            PlannerInput(
+                "BARE-T",
+                vol,
+                AnatomyMasks(bone=bone_lm),
+                prost,
+                items,
+                _make_catalog_meta(),
+                base_cfg,
+                graft_scenarios=(GraftScenario("gbr", SYNTH_REVIEWER, target_bone=bone_lm.data),),
+            )
+        )
+
+    # 4. Half-voxel shifted affine on bone, canal, or target_bone -> GeometryError
+    shifted_aff = vol.affine.copy()
+    shifted_aff[0, 3] += 0.5 * vol.spacing[0]
+    shifted_bone = LabelMap(bone_lm.data, shifted_aff)
+    shifted_canal = LabelMap(canal_lm.data, shifted_aff)
+    with pytest.raises(GeometryError):
+        plan_candidates(
+            PlannerInput("SH-B", vol, AnatomyMasks(bone=shifted_bone), prost, items, _make_catalog_meta(), base_cfg)
+        )
+    with pytest.raises(GeometryError):
+        plan_candidates(
+            PlannerInput(
+                "SH-C",
+                vol,
+                AnatomyMasks(bone=bone_lm, mandibular_canal=shifted_canal),
+                prost,
+                items,
+                _make_catalog_meta(),
+                base_cfg,
+            )
+        )
+    with pytest.raises(GeometryError):
+        plan_candidates(
+            PlannerInput(
+                "SH-T",
+                vol,
+                AnatomyMasks(bone=bone_lm),
+                prost,
+                items,
+                _make_catalog_meta(),
+                base_cfg,
+                graft_scenarios=(GraftScenario("gbr", SYNTH_REVIEWER, target_bone=shifted_bone),),
+            )
+        )
+
+    # 5. Empty optional risk masks -> strictly None metrics (NEVER 0.0 or False!)
+    c_emp_risk = plan_candidates(
+        PlannerInput(
+            "EMP-RISK",
+            vol,
+            AnatomyMasks(bone=bone_lm, mandibular_canal=empty_lm, adjacent_roots=empty_lm),
+            prost,
+            items,
+            _make_catalog_meta(),
+            base_cfg,
+        )
+    )[0]
+    for k in (
+        "clearance_canal_mm",
+        "clearance_canal_effective_mm",
+        "collision_canal",
+        "clearance_root_mm",
+        "clearance_root_effective_mm",
+        "collision_root",
+    ):
+        assert c_emp_risk.metrics[k] is None
+
+
+def test_fuzz_adapter_masks_none_empty_bare_ndarray_and_half_voxel_shifted_affine(compact_r46: dict[str, Any]) -> None:
+    """Adapter fails closed to None metrics on None/empty/bare/half-voxel-shifted masks, and decide rejects."""
+    vol = compact_r46["vol"]
+    bone_lm = compact_r46["bone_lm"]
+    canal_lm = compact_r46["canal_lm"]
+    empty_lm = LabelMap.from_volume(np.zeros_like(bone_lm.data), vol)
+    shifted_aff = vol.affine.copy()
+    shifted_aff[2, 3] += 0.5 * vol.spacing[2]
+    shifted_bone = LabelMap(bone_lm.data, shifted_aff)
+    shifted_canal = LabelMap(canal_lm.data, shifted_aff)
+
+    plan_gbr = ImplantPlan(
+        "standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "gbr", None, catalog_ref="SYN-1"
+    )
+    cfg = AdapterMeasurementConfig(SYNTH_ERROR_BUDGET_MM, SYNTH_MIN_WALL_MM, compact_r46["bl_dir_lps"], (0.0, 5.0, 10.0))
+    mnames = (
+        "clearance_canal_mm",
+        "clearance_canal_effective_mm",
+        "collision_canal",
+        "min_ridge_width_mm",
+        "max_width_deficit_mm",
+        "planned_graft_volume_mm3",
+    )
+    corrupt_mask_sets = [
+        ("NONE", {"bone": None, "mandibular_canal": None, "target_bone": None}),
+        ("EMPTY", {"bone": empty_lm, "mandibular_canal": empty_lm, "target_bone": empty_lm}),
+        ("BARE", {"bone": bone_lm.data, "mandibular_canal": canal_lm.data, "target_bone": compact_r46["target_lm"].data}),
+        ("SHIFTED", {"bone": shifted_bone, "mandibular_canal": shifted_canal, "target_bone": shifted_bone}),
+    ]
+    dcfg = DecisionConfig(
+        version="MASK-FUZZ-DE",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(
+            Constraint("C-CAN", "clearance_canal_mm", ">=", 2.0, "synthetic-test"),
+            Constraint("C-W", "min_ridge_width_mm", ">=", 4.0, "synthetic-test"),
+        ),
+        objectives=(Objective("planned_graft_volume_mm3", "min"),),
+    )
+    for tag, mdict in corrupt_mask_sets:
+        cand = build_candidate(f"AD-{tag}", plan_gbr, vol, mdict, metric_names=mnames, config=cfg)
+        for k in mnames:
+            assert cand.metrics[k] is None, f"{tag}.{k} must be None, got {cand.metrics[k]!r}"
+        res = decide([cand], dcfg)
+        assert res.no_feasible is True and res.pareto == []
+        assert cand.id in res.rejected
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "BUG: ivn.planner.plan_with_diagnostics accepts an all-False empty LabelMap as GraftScenario.target_bone "
+        "and reports planned_graft_volume_mm3=0.0 instead of failing closed (None or PlannerError), "
+        "violating AGENTS.md Rule 5 and diverging from ivn.decision.adapter (which returns None)"
+    ),
+)
+def test_fuzz_planner_empty_target_bone_gbr_fail_closed_bug(compact_r46: dict[str, Any]) -> None:
+    """Empty all-False target_bone in a GBR GraftScenario must fail closed (None or PlannerError), never 0.0."""
+    vol = compact_r46["vol"]
+    empty_lm = LabelMap.from_volume(np.zeros_like(compact_r46["bone_lm"].data), vol)
+    prost = ProstheticTarget(46, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"])
+    pin = PlannerInput(
+        case_ref="EMPTY-TGT-GBR",
+        volume=vol,
+        masks=AnatomyMasks(bone=compact_r46["bone_lm"]),
+        prosthetic=prost,
+        catalog=[_make_catalog_item("SYNTH-4.0x10.0")],
+        catalog_meta=_make_catalog_meta(),
+        config=PlannerConfig(
+            SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=10),
+            _make_meas_cfg(),
+            include_non_graft_baseline=False,
+        ),
+        graft_scenarios=(GraftScenario("gbr", SYNTH_REVIEWER, target_bone=empty_lm),),
+    )
+    try:
+        cands = plan_candidates(pin)
+    except PlannerError:
+        return
+    assert cands[0].metrics["planned_graft_volume_mm3"] is None
+    assert cands[0].plan.graft_volume_mm3 is None
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "BUG: ivn.geom.geometry.clearance_to_structure does not validate error_budget_mm "
+        "(unlike clearance_to_adjacent_roots), silently accepting bool/np.bool_/NaN/Inf/negative budgets "
+        "and inflating value_after_budget_mm on negative budgets"
+    ),
+)
+def test_fuzz_clearance_to_structure_unvalidated_error_budget_bug(compact_r46: dict[str, Any]) -> None:
+    """Direct clearance_to_structure must reject bool, np.bool_, NaN, Inf, negative, and str error_budget_mm with GeometryError."""
+    imp = Implant(compact_r46["platform_lps"], (0.0, 0.0, -31.0), 4.0, "SYN-1")
+    for bad_eb in (True, np.bool_(True), float("nan"), float("inf"), float("-inf"), -1.0, "1.0"):
+        with pytest.raises(GeometryError):
+            clearance_to_structure(
+                imp,
+                compact_r46["canal_lm"],
+                compact_r46["vol"],
+                error_budget_mm=bad_eb,  # type: ignore[arg-type]
+                structure_name="mandibular_canal",
+            )
+
+
+@pytest.mark.parametrize(
+    "bad_vol",
+    [None, True, False, np.bool_(True), np.array(True), np.array(0.5), float("nan"), float("inf"), float("-inf"), -0.01, "0.5"],
+)
+def test_fuzz_cost_graft_units_hostile_inputs(bad_vol: object) -> None:
+    """ivn.cost.graft_units rejects bool, np.bool_, ndarray, NaN, Inf, negative, str, and None with CostError."""
+    with pytest.raises(CostError):
+        graft_units(bad_vol)  # type: ignore[arg-type]
+
+
+def test_fuzz_non_lps_frame_mismatched_spacing_and_combinatorial_guard(compact_r46: dict[str, Any]) -> None:
+    """Non-LPS frames, spacing/affine mismatch, max_candidates overflow, and empty scenarios fail closed."""
+    vol = compact_r46["vol"]
+    prost = ProstheticTarget(46, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"])
+    items = [_make_catalog_item("SYNTH-4.0x10.0")]
+
+    with pytest.raises(PlannerError):
+        ProstheticTarget(46, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"], frame="RAS")
+
+    ras_vol = Volume(vol.data, vol.affine.copy(), vol.spacing, vol.series_uid, provenance={"frame": "RAS"})
+    bad_sp_vol = Volume(vol.data, vol.affine.copy(), (1.0, 1.0, 1.0), vol.series_uid, provenance={"frame": "CBCT_LPS"})
+    base_cfg = PlannerConfig(SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=10), _make_meas_cfg())
+
+    for bad_vol in (ras_vol, bad_sp_vol):
+        with pytest.raises(PlannerError):
+            plan_candidates(PlannerInput("BAD-VOL", bad_vol, AnatomyMasks(bone=compact_r46["bone_lm"]), prost, items, _make_catalog_meta(), base_cfg))
+        with pytest.raises(AdapterError):
+            build_candidate(
+                "BAD-VOL-AD",
+                ImplantPlan("standard", 4.0, 10.0, compact_r46["platform_lps"], compact_r46["axis_lps"], "none", None, catalog_ref="SYN-1"),
+                bad_vol,
+                {"bone": compact_r46["bone_lm"]},
+                metric_names=("in_catalog",),
+                config=AdapterMeasurementConfig(1.0, 1.5, compact_r46["bl_dir_lps"], (0.0, 5.0)),
+            )
+
+    # Combinatorial guard: 4 poses > max_candidates=3 -> PlannerError
+    overflow_cfg = PlannerConfig(SearchGridConfig((0.0, 1.0), (0.0, 0.5), (0.0,), (0.0,), (0.0,), max_candidates=3), _make_meas_cfg())
+    with pytest.raises(PlannerError):
+        plan_candidates(PlannerInput("OVERFLOW", vol, AnatomyMasks(bone=compact_r46["bone_lm"]), prost, items, _make_catalog_meta(), overflow_cfg))
+
+    # Zero scenarios (include_non_graft_baseline=False and graft_scenarios=()) -> PlannerError
+    no_sc_cfg = PlannerConfig(
+        SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=10),
+        _make_meas_cfg(),
+        include_non_graft_baseline=False,
+    )
+    with pytest.raises(PlannerError):
+        plan_candidates(PlannerInput("NO-SC", vol, AnatomyMasks(bone=compact_r46["bone_lm"]), prost, items, _make_catalog_meta(), no_sc_cfg))
+
+    # Non-zero tilt with empty azimuths -> PlannerError
+    with pytest.raises(PlannerError):
+        SearchGridConfig((0.0,), (0.0,), (0.0,), (15.0,), (), max_candidates=10)
+
+
+# ===========================================================================
+# AXIS 8: Direct Planner <-> Adapter Equivalence Matrix + Identical decide()
+# ===========================================================================
+
+
+@pytest.fixture(scope="module")
+def dicom_r46_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    d = tmp_path_factory.mktemp("harden_dicom_r46")
+    P.write_phantom(d, noise_sd=0.0, seed=0)
+    vol = load_series(d)
+    x, y, z = P.voxel_world(vol.affine, vol.data.shape)
+    bone_arr = P.bone_fn(x, y, z)
+    canal_arr = P.canal_fn(x, y, z)
+    roots_arr = (
+        (((x ** 2) + ((y - 7.0) ** 2) <= 2.0 ** 2) | ((x ** 2) + ((y + 7.0) ** 2) <= 2.0 ** 2))
+        & (z >= -35.0)
+        & (z <= P.CREST_Z)
+    )
+    bone_lm = LabelMap.from_volume(bone_arr, vol)
+    canal_lm = LabelMap.from_volume(canal_arr, vol)
+    roots_lm = LabelMap.from_volume(roots_arr, vol)
+    occ = rasterize_occupancy(P.graft_region_fn, vol, P.GRAFT_BBOX, supersample=5)
+    target_occ = occ.union_with(bone_lm)
+    return {
+        "vol": vol,
+        "bone_lm": bone_lm,
+        "canal_lm": canal_lm,
+        "roots_lm": roots_lm,
+        "target_occ": target_occ,
+    }
+
+
+@pytest.fixture(scope="module")
+def dicom_r16_pair(tmp_path_factory: pytest.TempPathFactory) -> dict[float, dict[str, Any]]:
+    envs: dict[float, dict[str, Any]] = {}
+    for idx, muc in enumerate((0.0, 4.0)):
+        d = tmp_path_factory.mktemp(f"harden_dicom_r16_m{int(muc)}")
+        meta = PS.write_sinus_phantom(d, mucosa_thickness_mm=muc, noise_sd=0.0, seed=idx)
+        vol = load_series(d)
+        bone_lm = LabelMap.from_volume(meta["bone_mask"], vol)
+        air_lm = LabelMap.from_volume(meta["air_mask"], vol)
+        mucosa_lm = LabelMap.from_volume(meta["mucosa_mask"], vol)
+        x, y, z = P.voxel_world(vol.affine, vol.data.shape)
+        lift_box = (
+            (np.abs(x) <= 4.0)
+            & (np.abs(y) <= 4.0)
+            & (z >= PS.SINUS_FLOOR_Z)
+            & (z <= PS.SINUS_FLOOR_Z + 4.0)
+        )
+        target_lift_lm = LabelMap.from_volume(bone_lm.data | lift_box, vol)
+        envs[muc] = {
+            "vol": vol,
+            "bone_lm": bone_lm,
+            "air_lm": air_lm,
+            "mucosa_lm": mucosa_lm,
+            "target_lift_lm": target_lift_lm,
+        }
+    return envs
+
+
+def test_equivalence_matrix_r46_dicom_crestal_subcrestal_oblique_gbr_and_non_graft_with_decide(
+    dicom_r46_env: dict[str, Any],
+) -> None:
+    """DICOM R46 matrix (crestal, 1 mm subcrestal, 15 deg oblique, non-graft & GBR): <= 1e-6 parity & identical decide."""
+    vol = dicom_r46_env["vol"]
+    prost = ProstheticTarget(46, (0.0, 0.0, P.CREST_Z), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0))
+    meas = _make_meas_cfg()
+    grid = SearchGridConfig(
+        apical_offsets_mm=(0.0, 1.0, 6.5),  # crestal, 1 mm subcrestal, deep canal collision
+        buccolingual_offsets_mm=(0.0, 0.5),
+        mesiodistal_offsets_mm=(0.0,),
+        tilt_angles_deg=(0.0, 15.0),
+        tilt_azimuths_deg=(30.0,),
+        max_candidates=120,
+    )
+    items = [
+        _make_catalog_item("SYNTH-3.0x10.0", diameter_mm=3.0, length_mm=10.0, kind="narrow"),
+        _make_catalog_item("SYNTH-4.0x10.0", diameter_mm=4.0, length_mm=10.0, kind="standard"),
+    ]
+    planner_cost = CostInputs(
+        price_catalog=SYNTH_PRICE_CATALOG,
+        today_iso=SYNTH_TODAY_ISO,
+        base_items=("abutment", "crown_zirconia"),
+        graft_items_by_type={"gbr": ("membrane",)},
+        implant_item_key_by_ref={"SYNTH-3.0x10.0": "fixture_narrow", "SYNTH-4.0x10.0": "fixture_std"},
+    )
+    adapter_cost = {
+        "price_catalog": SYNTH_PRICE_CATALOG,
+        "today_iso": SYNTH_TODAY_ISO,
+        "base_items": ("abutment", "crown_zirconia"),
+        "items_by_catalog_ref": {
+            "SYNTH-3.0x10.0": ("fixture_narrow",),
+            "SYNTH-4.0x10.0": ("fixture_std",),
+        },
+        "graft_items_by_type": {"gbr": ("membrane",)},
+    }
+    pin = PlannerInput(
+        case_ref="EQUIV-MAT-R46",
+        volume=vol,
+        masks=AnatomyMasks(
+            bone=dicom_r46_env["bone_lm"],
+            mandibular_canal=dicom_r46_env["canal_lm"],
+            adjacent_roots=dicom_r46_env["roots_lm"],
+        ),
+        prosthetic=prost,
+        catalog=items,
+        catalog_meta=_make_catalog_meta(),
+        config=PlannerConfig(search_grid=grid, measurement=meas, cost_inputs=planner_cost),
+        graft_scenarios=(GraftScenario("gbr", SYNTH_REVIEWER, target_bone=dicom_r46_env["target_occ"]),),
+    )
+    pcands = plan_candidates(pin)
+    acands = _adapter_mirror_candidates(
+        pcands,
+        vol=vol,
+        masks_base={
+            "bone": dicom_r46_env["bone_lm"],
+            "mandibular_canal": dicom_r46_env["canal_lm"],
+            "adjacent_roots": dicom_r46_env["roots_lm"],
+        },
+        prosthetic=prost,
+        meas=meas,
+        target_bone_by_graft={"gbr": dicom_r46_env["target_occ"]},
+        adapter_cost_inputs=adapter_cost,
+    )
+    assert len(pcands) == 48
+
+    for pc, ac in zip(pcands, acands):
+        for key in SHARED_PARITY_METRICS:
+            if pc.plan.graft_type == "gbr" and key in ("min_ridge_width_mm", "max_width_deficit_mm"):
+                continue
+            _assert_metric_parity(ac.metrics[key], pc.metrics[key], f"r46.{pc.id}.{key}")
+
+    dcfg = DecisionConfig(
+        version="MAT-R46-DE",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(
+            Constraint("C-CAN", "clearance_canal_effective_mm", ">=", 1.5, "synthetic-test"),
+            Constraint("C-COL-C", "collision_canal", "==", False, "synthetic-test"),
+            Constraint("C-COL-R", "collision_root", "==", False, "synthetic-test"),
+            Constraint("C-CAT", "in_catalog", "==", True, "synthetic-test"),
+        ),
+        objectives=(
+            Objective("estimated_cost_vnd", "min"),
+            Objective("intervention_level", "min"),
+            Objective("prosthetic_angle_deg", "min"),
+            Objective("clearance_canal_mm", "max"),
+        ),
+    )
+    res_p = decide(pcands, dcfg)
+    res_a = decide(acands, dcfg)
+    _assert_decide_parity(res_p, res_a)
+    assert len(res_p.pareto) >= 1 and len(res_p.rejected) >= 1
+
+
+@pytest.mark.parametrize("mucosa_mm", [0.0, 4.0], ids=["mucosa_0mm", "mucosa_4mm"])
+def test_equivalence_matrix_r16_dicom_crestal_subcrestal_oblique_lift_with_decide(
+    dicom_r16_pair: dict[float, dict[str, Any]], mucosa_mm: float
+) -> None:
+    """DICOM R16 matrix (0 & 4 mm mucosa; crestal, 1 mm subcrestal, 15 deg oblique; non-graft & lifts): <= 1e-6 parity & identical decide."""
+    env = dicom_r16_pair[mucosa_mm]
+    vol = env["vol"]
+    prost = ProstheticTarget(16, (0.0, 0.0, PS.CREST_Z + 0.3), PS.AXIS_LPS, (1.0, 0.0, 0.0))
+    meas = _make_meas_cfg()
+    grid = SearchGridConfig(
+        apical_offsets_mm=(0.0, 1.0),  # crestal vs 1 mm subcrestal
+        buccolingual_offsets_mm=(0.0,),
+        mesiodistal_offsets_mm=(0.0,),
+        tilt_angles_deg=(0.0, 15.0),
+        tilt_azimuths_deg=(30.0,),
+        max_candidates=100,
+    )
+    items = [
+        _make_catalog_item("SYNTH-4.0x4.0-SHORT", diameter_mm=4.0, length_mm=4.0, kind="short"),
+        _make_catalog_item("SYNTH-4.0x8.0-STD", diameter_mm=4.0, length_mm=8.0, kind="standard"),
+    ]
+    planner_cost = CostInputs(
+        price_catalog=SYNTH_PRICE_CATALOG,
+        today_iso=SYNTH_TODAY_ISO,
+        base_items=("abutment", "crown_zirconia"),
+        graft_items_by_type={
+            "sinus_lift_crestal": ("sinus_lift_closed",),
+            "sinus_lift_lateral": ("sinus_lift_open",),
+        },
+        implant_item_key_by_ref={
+            "SYNTH-4.0x4.0-SHORT": "fixture_short",
+            "SYNTH-4.0x8.0-STD": "fixture_std",
+        },
+    )
+    adapter_cost = {
+        "price_catalog": SYNTH_PRICE_CATALOG,
+        "today_iso": SYNTH_TODAY_ISO,
+        "base_items": ("abutment", "crown_zirconia"),
+        "items_by_catalog_ref": {
+            "SYNTH-4.0x4.0-SHORT": ("fixture_short",),
+            "SYNTH-4.0x8.0-STD": ("fixture_std",),
+        },
+        "graft_items_by_type": {
+            "sinus_lift_crestal": ("sinus_lift_closed",),
+            "sinus_lift_lateral": ("sinus_lift_open",),
+        },
+    }
+    pin = PlannerInput(
+        case_ref=f"EQUIV-MAT-R16-M{int(mucosa_mm)}",
+        volume=vol,
+        masks=AnatomyMasks(
+            bone=env["bone_lm"],
+            maxillary_sinus=env["air_lm"],
+            sinus_mucosa=env["mucosa_lm"] if mucosa_mm > 0.0 else None,
+        ),
+        prosthetic=prost,
+        catalog=items,
+        catalog_meta=_make_catalog_meta(),
+        config=PlannerConfig(search_grid=grid, measurement=meas, cost_inputs=planner_cost),
+        graft_scenarios=(
+            GraftScenario("sinus_lift_crestal", SYNTH_REVIEWER, target_bone=env["target_lift_lm"]),
+            GraftScenario("sinus_lift_lateral", SYNTH_REVIEWER, target_bone=env["target_lift_lm"]),
+        ),
+    )
+    pcands = plan_candidates(pin)
+    acands = _adapter_mirror_candidates(
+        pcands,
+        vol=vol,
+        masks_base={"bone": env["bone_lm"], "maxillary_sinus": env["air_lm"]},
+        prosthetic=prost,
+        meas=meas,
+        target_bone_by_graft={
+            "sinus_lift_crestal": env["target_lift_lm"],
+            "sinus_lift_lateral": env["target_lift_lm"],
+        },
+        adapter_cost_inputs=adapter_cost,
+    )
+    assert len(pcands) == 24
+
+    for pc, ac in zip(pcands, acands):
+        for key in SHARED_PARITY_METRICS:
+            if pc.plan.graft_type != "none" and key in ("min_ridge_width_mm", "max_width_deficit_mm"):
+                continue
+            _assert_metric_parity(ac.metrics[key], pc.metrics[key], f"r16_m{int(mucosa_mm)}.{pc.id}.{key}")
+
+    # Verify subcrestal (+1.0 mm) increases sinus_lift_mm by ~1.0 mm while RBH remains unchanged.
+    crestal_lift = next(
+        c for c in pcands if c.plan.graft_type == "sinus_lift_crestal" and c.plan.length_mm == 8.0 and c.metrics["platform_offset_mm"] == 0.0 and c.metrics["prosthetic_angle_deg"] == 0.0
+    )
+    subcrestal_lift = next(
+        c for c in pcands if c.plan.graft_type == "sinus_lift_crestal" and c.plan.length_mm == 8.0 and abs(c.metrics["platform_offset_mm"] - 1.0) < 1e-4 and c.metrics["prosthetic_angle_deg"] == 0.0
+    )
+    assert crestal_lift.metrics["residual_bone_height_mm"] == pytest.approx(
+        subcrestal_lift.metrics["residual_bone_height_mm"], abs=1e-4
+    )
+    assert subcrestal_lift.metrics["sinus_lift_mm"] - crestal_lift.metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-4)
+    # RBH must stay near 5.0 mm (never inflated by 4.0 mm mucosa).
+    assert abs(crestal_lift.metrics["residual_bone_height_mm"] - PS.GT_RBH_MM) < 0.35
+
+    dcfg = DecisionConfig(
+        version=f"MAT-R16-DE-M{int(mucosa_mm)}",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(
+            Constraint("C-RBH", "residual_bone_height_mm", ">=", 4.0, "synthetic-test"),
+            Constraint("C-SIN-LIFT", "sinus_lift_mm", "<=", 5.0, "synthetic-test"),
+            Constraint("C-CAT", "in_catalog", "==", True, "synthetic-test"),
+        ),
+        objectives=(
+            Objective("estimated_cost_vnd", "min"),
+            Objective("intervention_level", "min"),
+            Objective("sinus_lift_mm", "min"),
+            Objective("prosthetic_angle_deg", "min"),
+        ),
+    )
+    res_p = decide(pcands, dcfg)
+    res_a = decide(acands, dcfg)
+    _assert_decide_parity(res_p, res_a)
+    assert len(res_p.pareto) >= 1
+
+
+@pytest.mark.parametrize("error_budget_mm", [0.0, 5.0], ids=["budget_0mm", "budget_5mm"])
+def test_equivalence_matrix_zero_and_large_error_budget_parity(
+    compact_r46: dict[str, Any], error_budget_mm: float
+) -> None:
+    """Zero and large error budgets (forcing negative effective clearances) preserve <= 1e-6 planner <-> adapter parity."""
+    vol = compact_r46["vol"]
+    prost = ProstheticTarget(46, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"])
+    meas = _make_meas_cfg(error_budget_mm=error_budget_mm)
+    pin = PlannerInput(
+        case_ref=f"BUDGET-{int(error_budget_mm)}",
+        volume=vol,
+        masks=AnatomyMasks(bone=compact_r46["bone_lm"], mandibular_canal=compact_r46["canal_lm"], adjacent_roots=compact_r46["roots_lm"]),
+        prosthetic=prost,
+        catalog=[_make_catalog_item("SYNTH-4.0x10.0", diameter_mm=4.0, length_mm=10.0)],
+        catalog_meta=_make_catalog_meta(),
+        config=PlannerConfig(SearchGridConfig((0.0, 1.0), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=10), meas),
+    )
+    pcands = plan_candidates(pin)
+    acands = _adapter_mirror_candidates(
+        pcands,
+        vol=vol,
+        masks_base={"bone": compact_r46["bone_lm"], "mandibular_canal": compact_r46["canal_lm"], "adjacent_roots": compact_r46["roots_lm"]},
+        prosthetic=prost,
+        meas=meas,
+    )
+    for pc, ac in zip(pcands, acands):
+        for key in SHARED_PARITY_METRICS:
+            _assert_metric_parity(ac.metrics[key], pc.metrics[key], f"eb{error_budget_mm}.{pc.id}.{key}")
+        if error_budget_mm == 0.0:
+            assert pc.metrics["clearance_canal_effective_mm"] == pc.metrics["clearance_canal_mm"]
+        else:
+            assert pc.metrics["clearance_canal_effective_mm"] < 0.0
+
+
+def test_equivalence_matrix_cost_graft_unit_boundaries_0_5cc(dicom_r46_env: dict[str, Any]) -> None:
+    """0 cc (0 units), ~0.07 cc (1 unit), and >0.5 cc (2 units): exact planner <-> adapter cost & uncertainty parity."""
+    vol = dicom_r46_env["vol"]
+    bone_lm = dicom_r46_env["bone_lm"]
+    x, y, z = P.voxel_world(vol.affine, vol.data.shape)
+    big_graft = (np.abs(x) <= 7.0) & (np.abs(y) <= 7.0) & (z >= -27.0) & (z <= -21.0)
+    big_target_lm = LabelMap.from_volume(bone_lm.data | big_graft, vol)
+
+    prost = ProstheticTarget(46, (0.0, 0.0, P.CREST_Z), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0))
+    meas = _make_meas_cfg()
+    items = [_make_catalog_item("SYNTH-4.0x10.0", diameter_mm=4.0, length_mm=10.0)]
+    planner_cost = CostInputs(
+        price_catalog=SYNTH_PRICE_CATALOG,
+        today_iso=SYNTH_TODAY_ISO,
+        base_items=("abutment", "crown_zirconia"),
+        graft_items_by_type={"gbr": ("membrane",)},
+        implant_item_key_by_ref={"SYNTH-4.0x10.0": "fixture_std"},
+    )
+    adapter_cost = {
+        "price_catalog": SYNTH_PRICE_CATALOG,
+        "today_iso": SYNTH_TODAY_ISO,
+        "base_items": ("abutment", "crown_zirconia"),
+        "items_by_catalog_ref": {"SYNTH-4.0x10.0": ("fixture_std",)},
+        "graft_items_by_type": {"gbr": ("membrane",)},
+    }
+    cases = [
+        ("zero_cc", bone_lm, 23_500_000, False),           # 12M + 3M + 5M + 3.5M + 0*2.5M
+        ("one_unit", dicom_r46_env["target_occ"], 26_000_000, True),  # + 1*2.5M
+        ("two_units", big_target_lm, 28_500_000, True),    # + 2*2.5M
+    ]
+    for tag, tgt, exp_cost, exp_unc in cases:
+        pin = PlannerInput(
+            case_ref=f"COST-{tag}",
+            volume=vol,
+            masks=AnatomyMasks(bone=bone_lm, mandibular_canal=dicom_r46_env["canal_lm"]),
+            prosthetic=prost,
+            catalog=items,
+            catalog_meta=_make_catalog_meta(),
+            config=PlannerConfig(
+                SearchGridConfig((0.0,), (0.0,), (0.0,), (0.0,), (0.0,), max_candidates=10),
+                meas,
+                cost_inputs=planner_cost,
+                include_non_graft_baseline=False,
+            ),
+            graft_scenarios=(GraftScenario("gbr", SYNTH_REVIEWER, target_bone=tgt),),
+        )
+        pc = plan_candidates(pin)[0]
+        ac = _adapter_mirror_candidates(
+            [pc],
+            vol=vol,
+            masks_base={"bone": bone_lm, "mandibular_canal": dicom_r46_env["canal_lm"]},
+            prosthetic=prost,
+            meas=meas,
+            target_bone_by_graft={"gbr": tgt},
+            adapter_cost_inputs=adapter_cost,
+        )[0]
+        assert pc.metrics["estimated_cost_vnd"] == exp_cost
+        assert ac.metrics["estimated_cost_vnd"] == exp_cost
+        assert pc.metrics["cost_has_uncertain_components"] is exp_unc
+        assert ac.metrics["cost_has_uncertain_components"] is exp_unc
+        _assert_metric_parity(ac.metrics["planned_graft_volume_mm3"], pc.metrics["planned_graft_volume_mm3"], f"{tag}.gv")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "BUG: ivn.planner rounds prosthetic_angle_deg and platform_offset_mm with round(..., 6) "
+        "(violating R1 unrounded policy) while ivn.decision.adapter leaves them unrounded; on boundary "
+        "angles like 17.0 deg (atan2=17.000000000000004) or multi-azimuth 1-ULP ties in Py3.9, decide() "
+        "produces divergent feasible/Pareto decisions between planner and adapter"
+    ),
+)
+def test_equivalence_planner_round6_vs_adapter_unrounded_angle_breaks_decide_parity_bug(
+    compact_r46: dict[str, Any],
+) -> None:
+    """Planner round(prosthetic_angle_deg, 6) vs adapter unrounded angle_deg must not cause decide() disagreement."""
+    vol = compact_r46["vol"]
+    prost = ProstheticTarget(46, compact_r46["platform_lps"], compact_r46["axis_lps"], compact_r46["bl_dir_lps"])
+    meas = _make_meas_cfg()
+    pin = PlannerInput(
+        case_ref="ANGLE-ROUND-PARITY",
+        volume=vol,
+        masks=AnatomyMasks(bone=compact_r46["bone_lm"], mandibular_canal=compact_r46["canal_lm"]),
+        prosthetic=prost,
+        catalog=[_make_catalog_item("SYNTH-4.0x10.0", diameter_mm=4.0, length_mm=10.0)],
+        catalog_meta=_make_catalog_meta(),
+        config=PlannerConfig(SearchGridConfig((0.0,), (0.0,), (0.0,), (17.0,), (0.0,), max_candidates=10), meas),
+    )
+    pcands = plan_candidates(pin)
+    acands = _adapter_mirror_candidates(
+        pcands,
+        vol=vol,
+        masks_base={"bone": compact_r46["bone_lm"], "mandibular_canal": compact_r46["canal_lm"]},
+        prosthetic=prost,
+        meas=meas,
+    )
+    dcfg = DecisionConfig(
+        version="ANGLE-BOUND-17",
+        approved_by=SYNTH_REVIEWER,
+        constraints=(Constraint("C-ANG", "prosthetic_angle_deg", "<=", 17.0, "synthetic-test"),),
+        objectives=(Objective("clearance_canal_mm", "max"),),
+    )
+    _assert_decide_parity(decide(pcands, dcfg), decide(acands, dcfg))
