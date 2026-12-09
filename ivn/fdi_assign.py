@@ -69,6 +69,7 @@ class FdiAssignConfig:
     prob_weight: float  # >= 0, 0 = bo qua xac suat
     prob_floor: float  # (0, 1)
     min_margin: float  # >= 0, nats; < nguong -> mo ho
+    prob_sum_tol: float  # >= 0, class_probs phai co tong <= 1 + tol
     midline_tolerance_mm: float  # >= 0
 
 
@@ -114,15 +115,21 @@ def _fin(x: object, name: str) -> float:
 def _validate_config(cfg: object) -> FdiAssignConfig:
     if not isinstance(cfg, FdiAssignConfig):
         raise FdiAssignError("config must be FdiAssignConfig")
-    c = [_fin(v, "slot_centers_mm") for v in cfg.slot_centers_mm]
+    try:
+        c = [_fin(v, "slot_centers_mm") for v in cfg.slot_centers_mm]
+    except TypeError as e:
+        raise FdiAssignError("slot_centers_mm must be a sequence of 8 numbers") from e
     if len(c) != 8 or c[0] <= 0 or any(b <= a for a, b in zip(c, c[1:])):
         raise FdiAssignError("slot_centers_mm must be 8 strictly increasing positive values")
     if _fin(cfg.pitch_sigma_mm, "pitch_sigma_mm") <= 0:
         raise FdiAssignError("pitch_sigma_mm must be > 0")
-    sg = [_fin(v, "scale_grid") for v in cfg.scale_grid]
+    try:
+        sg = [_fin(v, "scale_grid") for v in cfg.scale_grid]
+    except TypeError as e:
+        raise FdiAssignError("scale_grid must be a sequence of numbers") from e
     if not sg or any(v <= 0 for v in sg):
         raise FdiAssignError("scale_grid must be non-empty and > 0")
-    for nm in ("missing_cost", "reject_cost", "prob_weight", "min_margin", "midline_tolerance_mm"):
+    for nm in ("missing_cost", "reject_cost", "prob_weight", "min_margin", "midline_tolerance_mm", "prob_sum_tol"):
         if _fin(getattr(cfg, nm), nm) < 0:
             raise FdiAssignError("%s must be >= 0" % nm)
     pf = _fin(cfg.prob_floor, "prob_floor")
@@ -175,8 +182,10 @@ class _Quadrant:
                 acc[i, a] = True
         best_total = _INF
         best_labels = None
+        best_si = -1
+        scale_costs = [_INF] * len(self.cfg.scale_grid)
         rej = self.cfg.reject_cost
-        for scale in self.cfg.scale_grid:
+        for si, scale in enumerate(self.cfg.scale_grid):
             # node 0 = virtual start (slot 0); nodes 1..n = instance i-1
             f = np.full((n + 1, 9), _INF)
             par = {}
@@ -213,6 +222,7 @@ class _Quadrant:
                     if v < end_best:
                         end_best = v
                         end_node = (j, s)
+            scale_costs[si] = end_best
             if end_node is None or end_best >= best_total:
                 continue
             labels = [0] * n
@@ -222,10 +232,27 @@ class _Quadrant:
                 j, s = par[(j, s)]
             best_total = end_best
             best_labels = labels
+            best_si = si
+        self.last_scale_index = best_si
+        self.scale_costs = scale_costs
         return best_total, best_labels
 
 
 def assign_fdi_mincost(
+    instances: Sequence[ToothInstance],
+    *,
+    midline_s_mm: float,
+    config: FdiAssignConfig,
+) -> FdiAssignResult:
+    try:
+        return _assign_impl(instances, midline_s_mm=midline_s_mm, config=config)
+    except FdiAssignError:
+        raise
+    except (ValueError, TypeError, OverflowError) as e:
+        raise FdiAssignError("invalid input: %s" % e) from e
+
+
+def _assign_impl(
     instances: Sequence[ToothInstance],
     *,
     midline_s_mm: float,
@@ -253,8 +280,11 @@ def assign_fdi_mincost(
         probs = None
         if ins.class_probs is not None:
             probs = np.asarray(ins.class_probs, dtype=np.float64)
-            if probs.shape != (32,) or not np.all(np.isfinite(probs)) or np.any(probs < 0):
-                raise FdiAssignError("instances[%d].class_probs must be 32 finite values >= 0" % i)
+            if probs.shape != (32,) or not np.all(np.isfinite(probs)):
+                raise FdiAssignError("instances[%d].class_probs must be 32 finite values" % i)
+            if np.any(probs < 0) or np.any(probs > 1) or float(probs.sum()) > 1.0 + cfg.prob_sum_tol:
+                raise FdiAssignError(
+                    "instances[%d].class_probs must lie in [0,1] with sum <= 1 + prob_sum_tol" % i)
         parsed.append((s, ins.jaw, probs))
 
     out = {}  # index -> InstanceAssignment
@@ -286,6 +316,15 @@ def assign_fdi_mincost(
         if labels is None:
             for _, i, _ in items:
                 out[i] = InstanceAssignment(i, None, q, 0.0, False, ("no_feasible_assignment",))
+            any_amb = True
+            continue
+        n_grid = len(cfg.scale_grid)
+        tied = [k for k, v in enumerate(solver.scale_costs) if v <= cost + 1e-9]
+        # edge = optimum only at the grid boundary (ties with an interior scale are not edge)
+        if n_grid > 1 and all(k in (0, n_grid - 1) for k in tied):
+            # optimal scale on grid edge: arch outside the grid -> fail closed for all
+            for _, i, _ in items:
+                out[i] = InstanceAssignment(i, None, q, 0.0, False, ("scale_at_grid_edge",))
             any_amb = True
             continue
         for r, (_, i, _) in enumerate(items):

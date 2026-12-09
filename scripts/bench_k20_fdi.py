@@ -25,9 +25,9 @@ W_LO = np.array([5.3, 5.9, 6.9, 7.0, 7.1, 11.0, 10.5, 10.0])
 TEMPLATE = (4.25, 11.75, 18.75, 26.0, 32.75, 41.0, 50.5, 59.25)
 CFG = FdiAssignConfig(
     slot_centers_mm=TEMPLATE, pitch_sigma_mm=1.0,
-    scale_grid=(0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15),
+    scale_grid=(0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25),
     missing_cost=3.0, reject_cost=6.0, prob_weight=1.0, prob_floor=1e-3,
-    min_margin=1.0, midline_tolerance_mm=0.5)
+    min_margin=1.0, midline_tolerance_mm=0.5, prob_sum_tol=0.01)
 CFG_GEOM = FdiAssignConfig(**{**CFG.__dict__, "prob_weight": 0.0})
 
 

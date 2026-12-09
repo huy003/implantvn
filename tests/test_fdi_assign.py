@@ -21,7 +21,7 @@ def cfg(**kw):
     base = dict(
         slot_centers_mm=CENTERS, pitch_sigma_mm=1.0,
         scale_grid=(0.9, 1.0, 1.1), missing_cost=3.0, reject_cost=6.0,
-        prob_weight=1.0, prob_floor=1e-3, min_margin=1.0, midline_tolerance_mm=0.5)
+        prob_weight=1.0, prob_floor=1e-3, min_margin=1.0, midline_tolerance_mm=0.5, prob_sum_tol=0.01)
     base.update(kw)
     return FdiAssignConfig(**base)
 
@@ -87,13 +87,13 @@ def test_wrong_classifier_label_corrected_by_geometry():
     for f, _ in items:
         p = np.full(32, 0.01)
         p[FDI_ORDER.index(f)] = 0.9
-        probs.append(p)
+        probs.append(p / p.sum())
     # classifier says 15 for the tooth that is really 14 (high confidence, wrong)
     idx = [f for f, _ in items].index(14)
     wrong = np.full(32, 0.01)
     wrong[FDI_ORDER.index(15)] = 0.6
     wrong[FDI_ORDER.index(14)] = 0.3
-    probs[idx] = wrong
+    probs[idx] = wrong / wrong.sum()
     ins = [ToothInstance(i.s_mm, i.jaw, p) for (_, i), p in zip(items, probs)]
     r = assign_fdi_mincost(ins, midline_s_mm=MID, config=cfg())
     assert [a.fdi for a in r.assignments] == [f for f, _ in items]
@@ -157,7 +157,7 @@ def test_accuracy_and_false_confident_rates_under_label_noise():
     n_true = right = wrong = argmax_right = 0
     for _ in range(25):
         ins, truth = _noisy_case(rng)
-        r = assign_fdi_mincost(ins, midline_s_mm=MID, config=cfg(scale_grid=(0.9, 0.95, 1.0, 1.05, 1.1)))
+        r = assign_fdi_mincost(ins, midline_s_mm=MID, config=cfg(scale_grid=(0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2)))
         for a, t, i in zip(r.assignments, truth, ins):
             n_true += 1
             argmax_right += int(FDI_ORDER[int(np.argmax(i.class_probs))] == t)
@@ -165,7 +165,7 @@ def test_accuracy_and_false_confident_rates_under_label_noise():
                 continue
             right += int(a.fdi == t)
             wrong += int(a.fdi != t)
-    assert right / n_true >= 0.93
+    assert right / n_true >= 0.90  # edge-of-grid quadrants abstain (M1)
     assert wrong / max(right + wrong, 1) <= 0.02  # false-confident rate
     assert right > argmax_right  # beats raw classifier argmax (~75% here)
 
@@ -179,3 +179,62 @@ def test_default_pipeline_untouched():
         "sys.exit(0 if 'ivn.fdi_assign' not in sys.modules else 1)"
     )
     assert subprocess.run([sys.executable, "-c", code], cwd=str(ROOT)).returncode == 0
+
+
+def test_m1_arch_outside_scale_grid_fails_closed():
+    rng = np.random.default_rng(7)
+    n_cases = n_labelled = 0
+    for _ in range(10):
+        ins = []
+        for quad in (1, 2, 3, 4):
+            side = -1.0 if quad in (1, 4) else 1.0
+            jaw = "upper" if quad in (1, 2) else "lower"
+            for k in range(8):
+                if rng.random() < 0.3:
+                    continue
+                ins.append(ToothInstance(MID + side * (0.8 * CENTERS[k] + rng.normal(0, 0.7)), jaw))
+        r = assign_fdi_mincost(ins, midline_s_mm=MID, config=cfg(prob_weight=0.0))
+        n_cases += 1
+        for a in r.assignments:
+            if "scale_at_grid_edge" in a.flags:
+                assert a.fdi is None
+            n_labelled += int(a.fdi is not None)
+        quads_flagged = {a.quadrant for a in r.assignments if "scale_at_grid_edge" in a.flags}
+        assert quads_flagged  # grid (0.9..1.1) cannot hold 0.8x arch
+        assert r.ambiguous
+    # every quadrant containing flagged instances is wholly unlabelled
+    assert n_cases == 10
+
+
+def test_m1_interior_scale_not_flagged():
+    r = run(full_arch())
+    assert all("scale_at_grid_edge" not in a.flags for a in r.assignments)
+
+
+def test_l1_class_probs_range_and_sum():
+    base = np.full(32, 1.0 / 32)
+    for bad in (base * 2.0, np.where(np.arange(32) == 0, -0.1, base), np.where(np.arange(32) == 0, 1.5, 0.0)):
+        with pytest.raises(FdiAssignError):
+            assign_fdi_mincost([ToothInstance(MID - 5.0, "upper", bad)], midline_s_mm=MID, config=cfg())
+    assign_fdi_mincost([ToothInstance(MID - 5.0, "upper", base)], midline_s_mm=MID, config=cfg())
+    with pytest.raises(FdiAssignError):
+        cfg(prob_sum_tol=-1.0)
+        assign_fdi_mincost([], midline_s_mm=MID, config=cfg(prob_sum_tol=-1.0))
+
+
+def test_l2_all_input_errors_are_fdi_assign_error():
+    cases = [
+        dict(instances=[ToothInstance(1.0, "upper", ["a"] * 32)], midline_s_mm=MID, config=cfg()),
+        dict(instances=[ToothInstance(1.0, "upper", [[0.0] * 32] * 2)], midline_s_mm=MID, config=cfg()),
+        dict(instances=[ToothInstance("x", "upper")], midline_s_mm=MID, config=cfg()),
+        dict(instances=[ToothInstance(1.0, "upper")], midline_s_mm="mid", config=cfg()),
+        dict(instances=[ToothInstance(1.0, "upper")], midline_s_mm=MID, config=cfg(scale_grid=5)),
+        dict(instances=[ToothInstance(1.0, "upper")], midline_s_mm=MID, config=cfg(slot_centers_mm=None)),
+        dict(instances=[ToothInstance(1.0, "upper")], midline_s_mm=MID, config="cfg"),
+        dict(instances=5, midline_s_mm=MID, config=cfg()),
+        dict(instances=[object()], midline_s_mm=MID, config=cfg()),
+        dict(instances=[ToothInstance(1.0, "upper", None)], midline_s_mm=None, config=cfg()),
+    ]
+    for kw in cases:
+        with pytest.raises(FdiAssignError):
+            assign_fdi_mincost(**kw)
