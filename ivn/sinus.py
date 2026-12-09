@@ -608,6 +608,31 @@ def _certified_bone_run(
     if first.size == 0:
         return None
     a0 = int(first[0])
+    if a0 > 0:
+        # K11c: the leading uncertified span may only be the crestal boundary (non-bone
+        # corners strictly BEFORE bone corners along the ray). Any non-bone corner centre that
+        # lies after a bone corner centre in those cells may hide a cavity/hole crossed by the
+        # ray (the value-interpolating display trace jumps over it): not certifiable -> None.
+        ok_corner_b = []
+        ok_corner_n = []
+        for combo in range(8):
+            base = []
+            for dim in range(3):
+                v = hi[:a0, dim] if (combo >> dim) & 1 else lo[:a0, dim]
+                base.append(np.clip(v, 0, maxc[dim]).astype(np.int64))
+            for off in range(8):
+                ci = base[0] + (off & 1)
+                cj = base[1] + ((off >> 1) & 1)
+                ck = base[2] + ((off >> 2) & 1)
+                val = bone_arr[ck, cj, ci]
+                pts = (aff[:3, :3] @ np.stack([ci, cj, ck], 0).astype(np.float64)).T + aff[:3, 3]
+                sc = (pts - origin[None, :]) @ axis
+                if bool(val.any()):
+                    ok_corner_b.append(float(sc[val].min()))
+                if bool((~val).any()):
+                    ok_corner_n.append(float(sc[~val].max()))
+        if ok_corner_b and ok_corner_n and max(ok_corner_n) > min(ok_corner_b) + 1e-9:
+            return None
     a1 = a0
     while a1 + 1 < good.size and bool(good[a1 + 1]):
         a1 += 1
