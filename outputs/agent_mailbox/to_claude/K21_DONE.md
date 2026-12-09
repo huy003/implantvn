@@ -1,0 +1,12 @@
+# K21_DONE - Margin line (nhánh wp/K21)
+- Mới: `ivn/margin_line.py` (trace_margin_line, MarginParams bắt buộc mọi tham số, mean_curvature_meyer, subdivide_long_edges).
+- Hai mô hình: `bsr` (công thức R-G đã kiểm; diện tích Meyer mixed ĐÚNG, khác BSR có lỗi diện tích=0) và `dentcraft` (port numpy, MIT/Apache, ghi THIRD_PARTY.md).
+- Fail closed: mesh hở/non-manifold ở vùng dùng, điểm ngoài mesh, không đường, tự cắt, NaN, diện tích <= 0.
+- Test: `tests/test_margin_line.py` 28 pass (cầu H=1/R, tam giác tù mixed vs Voronoi, trụ vai/rãnh <= cận lưới, tất định, fail closed).
+- Benchmark: `scripts/bench_margin_line.py`; công thức BSR MÔ PHỎNG, không phải chạy BlueSky. Sai số = 0.37h không nhiễu; DentCraft tốt hơn ở lưới thô nhiễu; BSR nhanh ~2x; Voronoi thuần bị từ chối khi nhiễu.
+- Phát hiện: Voronoi thuần (BSR) chính xác hơn mixed ở trung vị nhưng có đỉnh diện tích <= 0 và sai số cực đoan.
+- Oracle DentCraft Rust: không build được offline (thiếu crate glam), không tải mạng; port chưa so số với bản Rust.
+- Nhánh 1 điểm BSR chưa xác minh: dùng phủ kép quanh trục (cần axis). Ngưỡng/hằng là giá trị quan sát, không mặc định.
+- Tài liệu: `docs/knowledge/K21.md` (7 câu), DECISIONS.md +1 dòng. Synthetic, chưa ca thật.
+- Không sửa file ngoài phạm vi. Portability: 0 vi phạm.
+- Full pytest: 2408 passed, 18 skipped, 0 failed (857.84s).
