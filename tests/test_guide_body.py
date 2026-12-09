@@ -44,7 +44,7 @@ def _build(v=None, f=None, **kw):
     if v is None:
         v, f = _tooth()
     args = dict(footprint=_fp(), sleeves=[_sleeve()], thickness_mm=THK, offset_mm=OFF, spacing_mm=S,
-                bore_gap_mm=BORE_GAP, undercut="none")
+                bore_gap_mm=BORE_GAP, undercut="none", axis_unit_tol=1e-6, max_grid_bound_fraction=1.0)
     args.update(kw)
     return build_guide_body(v, f, **args)
 
@@ -151,7 +151,7 @@ def test_sphere_curved_radii():
     fp = FootprintSpec([(-9, -9), (9, -9), (9, 9), (-9, 9)], (0, 0, 0), (0, 0, 1), -9.0, 0.0)
     sp = _sleeve(x=9.0, z=0.0, outer=7.0, inner=3.0, height=6.0)
     r = build_guide_body(v, f, footprint=fp, sleeves=[sp], thickness_mm=1.6, offset_mm=0.4, spacing_mm=0.25,
-                         bore_gap_mm=0.4, undercut="none")
+                         bore_gap_mm=0.4, undercut="none", axis_unit_tol=1e-6, max_grid_bound_fraction=1.0)
     rad = np.linalg.norm(r.vertices, axis=1)
     m = (r.vertices[:, 0] < 3.0) & (r.vertices[:, 2] < -0.5)
     b = math.sqrt(3.0) / 2.0 * 0.25 + 0.02           # +0.02: icosphere nội tiếp (sai số mesh gốc)
@@ -210,7 +210,8 @@ def test_undercut_block_vs_none():
     v, f = _mushroom()
     fp = FootprintSpec([(-9, -9), (9, -9), (9, 9), (-9, 9)], (0, 0, 0), (0, 0, 1), -5.0, 11.0)
     sp = _sleeve(x=10.5, z=4.0)
-    kw = dict(footprint=fp, sleeves=[sp], thickness_mm=THK, offset_mm=OFF, spacing_mm=0.25, bore_gap_mm=BORE_GAP)
+    kw = dict(footprint=fp, sleeves=[sp], thickness_mm=THK, offset_mm=OFF, spacing_mm=0.25, bore_gap_mm=BORE_GAP,
+              axis_unit_tol=1e-6, max_grid_bound_fraction=1.0)
     none = build_guide_body(v, f, undercut="none", **kw)
     blk = build_guide_body(v, f, undercut="block", **kw)
     b = math.sqrt(3.0) / 2.0 * 0.25
@@ -239,7 +240,13 @@ def test_missing_required_params():
                          undercut="none")      # thiếu thickness
     with pytest.raises(TypeError):
         build_guide_body(v, f, footprint=_fp(), sleeves=[_sleeve()], thickness_mm=THK, offset_mm=OFF, spacing_mm=S,
-                         bore_gap_mm=0.4)      # thiếu undercut
+                         bore_gap_mm=0.4, axis_unit_tol=1e-6, max_grid_bound_fraction=1.0)      # thiếu undercut
+    for missing in ("axis_unit_tol", "max_grid_bound_fraction"):
+        kw = dict(footprint=_fp(), sleeves=[_sleeve()], thickness_mm=THK, offset_mm=OFF, spacing_mm=S,
+                  bore_gap_mm=0.4, undercut="none", axis_unit_tol=1e-6, max_grid_bound_fraction=1.0)
+        del kw[missing]
+        with pytest.raises(TypeError):
+            build_guide_body(v, f, **kw)
 
 
 @pytest.mark.parametrize("kw,msg", [
@@ -383,7 +390,7 @@ def test_hug_params_required_and_validated():
 def test_hugging_in_pipeline_remeasures_thickness():
     h = Hugger(HugParams(reach_mm=0.5, target_gap_mm=OFF, max_iterations=15, tol_mm=0.01, angle0_rad=0.349066,
                          angle_end_ratio=0.33, step_cap_factor=1.1, smooth_a=0.5, smooth_b=0.3, pull_a=0.8,
-                         pull_b=0.2, ramp_rings=3))
+                         pull_b=0.2, ramp_rings=3), require_converged=False)
     r = _build(hugging=h, smooth=SmoothSpec(4, 0.5, -0.53))
     assert h.last is not None and h.last.iterations >= 1
     assert r.checks["hugging"]["iterations"] == h.last.iterations
@@ -448,3 +455,96 @@ def test_signed_distance_grid_and_closest_point():
     assert q[0] == pytest.approx([0.2, 0.2, 0.0])
     q = closest_point_on_triangles(np.array([[2.0, 2.0, 1.0]]), a, b, c)
     assert q[0] == pytest.approx([0.5, 0.5, 0.0])
+
+
+# ------------------------------------------------------------------ audit K18R: F1, F2, F3, hugging hội tụ
+
+
+def test_nonunit_axis_fail_closed_and_tolerance_is_parameter():
+    import dataclasses
+    base = _sleeve()
+    for k in (0.5, 2.0):
+        bad = dataclasses.replace(base, axis_lps=(0.0, 0.0, k))
+        with pytest.raises(GuideBodyError, match="axis"):
+            _build(sleeves=[bad])
+    nan_ax = dataclasses.replace(base, axis_lps=(float("nan"), 0.0, 1.0))
+    with pytest.raises(GuideBodyError, match="hữu hạn"):
+        _build(sleeves=[nan_ax])
+    # lệch 1e-3 bị từ chối khi tol 1e-6, được chấp nhận (và chuẩn hóa) khi tol 1e-2: tol là tham số
+    slight = dataclasses.replace(base, axis_lps=(0.0, 0.0, 1.001))
+    with pytest.raises(GuideBodyError, match="axis_unit_tol"):
+        _build(sleeves=[slight])
+    r = _build(sleeves=[slight], axis_unit_tol=1e-2)
+    assert r.checks["axis_unit_tol"] == 1e-2
+
+
+def test_independent_bore_probe_detects_material_on_axis():
+    """Phép đo lỗ ĐỘC LẬP (số quấn, không dùng _rho): thân đặc quanh trục -> số quấn ~1; lỗ thông -> ~0."""
+    from ivn.guide_body import _axis_probe_points, _winding_numbers
+    sp = _sleeve()
+    r = _build()
+    probe = _axis_probe_points(sp, r.vertices, 0.5 * (r.checks["bore_radius_nominal_mm"][0] - r.checks["tolerance_mm"]), S)
+    assert np.abs(_winding_numbers(probe, r.vertices, r.faces)).max() < 0.5          # lỗ thông
+    v, f = _tooth()                                                                     # trục xuyên qua khối đặc
+    import dataclasses
+    through = dataclasses.replace(sp, bottom_center_lps=(0.0, 0.0, 4.0), axis_lps=(0.0, 0.0, 1.0))
+    pr = _axis_probe_points(through, v, 0.5, S)
+    assert np.abs(_winding_numbers(pr, v, f)).max() > 0.9                               # vật liệu trên trục bị bắt
+
+
+def test_grid_bound_fraction_fail_closed():
+    # cận lưới ~0.2175 mm; offset 0.4 -> tỉ lệ 0.54; thickness 2.0 -> 0.11
+    with pytest.raises(GuideBodyError, match="max_grid_bound_fraction.*offset"):
+        _build(max_grid_bound_fraction=0.25)
+    with pytest.raises(GuideBodyError, match="max_grid_bound_fraction.*thickness"):
+        _build(max_grid_bound_fraction=0.05, offset_mm=0.0)
+    with pytest.raises(GuideBodyError, match="max_grid_bound_fraction"):
+        _build(max_grid_bound_fraction=0.0)
+    with pytest.raises(GuideBodyError, match="max_grid_bound_fraction"):
+        _build(max_grid_bound_fraction=1.5)
+
+
+def test_dense_sampling_not_worse_than_vertices_and_reported(small_result=None):
+    r = _build(smooth=bsr_observed_taubin(4.0), decimate=DecimateSpec(0.75, 0.05))
+    c = r.checks
+    assert c["n_dense_samples"] > 0
+    assert c["min_gap_mm"] <= c["min_gap_vertices_only_mm"] + 1e-12     # mẫu dày đặc chỉ có thể giảm giá trị đo
+    assert c["min_gap_mm"] >= OFF - c["tolerance_mm"]
+    assert max(c["bore_axis_winding_max"]) <= 0.5
+
+
+def test_surface_samples_dense_and_deterministic():
+    from ivn.guide_body import _surface_samples
+    V = np.array([[0.0, 0, 0], [4.0, 0, 0], [0, 4.0, 0]])
+    F = np.array([[0, 1, 2]])
+    p1, i1 = _surface_samples(V, F, 1.0)
+    p2, _ = _surface_samples(V, F, 1.0)
+    assert np.array_equal(p1, p2) and p1.shape[0] >= 9 and np.all(i1 == 0)
+    # mọi điểm nằm trong tam giác, không trùng đỉnh
+    assert np.all(p1[:, 2] == 0) and np.all(p1.sum(axis=1) <= 4.0 + 1e-12) and np.all(p1 >= -1e-12)
+    for v in V:
+        assert np.linalg.norm(p1 - v, axis=1).min() > 1e-9
+    pc, _ = _surface_samples(V, F, 100.0)       # n=1 -> trọng tâm
+    assert np.allclose(pc, V.mean(axis=0, keepdims=True))
+
+
+def _hug_params(n_iter):
+    return HugParams(reach_mm=0.5, target_gap_mm=OFF, max_iterations=n_iter, tol_mm=0.01, angle0_rad=0.349066,
+                     angle_end_ratio=0.33, step_cap_factor=1.1, smooth_a=0.5, smooth_b=0.3, pull_a=0.8,
+                     pull_b=0.2, ramp_rings=3)
+
+
+def test_hugging_not_converged_flag_and_require_converged():
+    # N=1: không thể hội tụ -> cờ converged=False, vẫn dựng được khi require_converged=False
+    h = Hugger(_hug_params(1), require_converged=False)
+    r = _build(hugging=h, smooth=SmoothSpec(4, 0.5, -0.53))
+    assert h.last.exit_reason == "max_iterations" and h.last.converged is False
+    assert r.checks["hugging"]["converged"] is False
+    # require_converged=True -> fail closed
+    h2 = Hugger(_hug_params(1), require_converged=True)
+    with pytest.raises(GuideBodyError, match="hội tụ"):
+        _build(hugging=h2, smooth=SmoothSpec(4, 0.5, -0.53))
+    with pytest.raises(TypeError):
+        Hugger(_hug_params(1))                       # require_converged bắt buộc
+    with pytest.raises(HuggingError):
+        Hugger(_hug_params(1), require_converged="yes")

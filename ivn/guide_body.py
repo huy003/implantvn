@@ -29,6 +29,7 @@ Python 3.9, numpy, scipy; không GPU.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import time
 from dataclasses import dataclass, field
@@ -55,7 +56,8 @@ _BOUND = math.sqrt(3.0) / 2.0     # cận sai số phi tại đỉnh theo spacin
 _MIN_RES_SHELL = 2.0              # độ phân giải số: thickness >= 2*spacing, r_bore >= 2*spacing
 _PROTECT_BAND = math.sqrt(3.0)    # (theo spacing) đỉnh gần thành lỗ khoan hơn mức này được bảo vệ khỏi Taubin/decimation
 _ISO_SHIFT = 1e-3                 # (theo spacing) dời iso vào trong để tách đỉnh khỏi nút lưới khi hình học thẳng hàng lưới
-_RAY_EPS = 0.05                   # (theo spacing) bỏ giao điểm tia quá gần điểm xuất phát (tự chạm mặt kề)
+_RAY_EPS = 0.05
+_CONE_DEG = 20.0                   # (theo spacing) bỏ giao điểm tia quá gần điểm xuất phát (tự chạm mặt kề)
 
 
 class GuideBodyError(GuideError):
@@ -272,9 +274,68 @@ def _vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
     return vn / ln[:, None]
 
 
+def _surface_samples(v: np.ndarray, f: np.ndarray, h_mm: float, max_order: int = 4) -> Tuple[np.ndarray, np.ndarray]:
+    """Mẫu dày đặc TRONG mặt tam giác (không tính đỉnh): lưới trọng tâm bậc n = ceil(cạnh dài nhất / h) (1..max_order);
+    n=1 -> trọng tâm. Trả (điểm, chỉ số mặt). Tất định, không ngẫu nhiên."""
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    lmax = np.max(np.stack([np.linalg.norm(b - a, axis=1), np.linalg.norm(c - b, axis=1),
+                            np.linalg.norm(a - c, axis=1)]), axis=0)
+    order = np.clip(np.ceil(lmax / h_mm - 1e-9).astype(np.int64), 1, int(max_order))
+    pts, idx = [], []
+    for n in np.unique(order):
+        fi = np.flatnonzero(order == n)
+        if n == 1:
+            bary = [(1.0 / 3, 1.0 / 3, 1.0 / 3)]
+        else:
+            bary = [(i / n, j / n, (n - i - j) / n) for i in range(n + 1) for j in range(n + 1 - i) if i + j <= n]
+            bary = [w for w in bary if max(w) < 1.0 - 1e-12]   # bỏ đỉnh; giữ điểm cạnh + trong
+        for (wa, wb, wc) in bary:
+            pts.append(wa * a[fi] + wb * b[fi] + wc * c[fi])
+            idx.append(fi)
+    if not pts:
+        return np.empty((0, 3)), np.empty(0, dtype=np.int64)
+    return np.concatenate(pts), np.concatenate(idx)
+
+
+def _winding_numbers(points: np.ndarray, v: np.ndarray, f: np.ndarray, budget: int = 3_000_000) -> np.ndarray:
+    """Số quấn tổng quát (Van Oosterom-Strackee) của mesh quanh từng điểm: ~1 trong vật rắn, ~0 ngoài.
+    Độc lập hoàn toàn với ``_rho``/SDF lưới (dùng làm phép đo lỗ khoan độc lập)."""
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    out = np.empty(points.shape[0])
+    step = max(1, budget // max(1, f.shape[0]))
+    for s0 in range(0, points.shape[0], step):
+        p = points[s0:s0 + step]
+        A, B, C = a[None] - p[:, None], b[None] - p[:, None], c[None] - p[:, None]
+        la, lb, lc = (np.linalg.norm(x, axis=2) for x in (A, B, C))
+        num = np.einsum("pfi,pfi->pf", A, np.cross(B, C))
+        den = la * lb * lc + np.einsum("pfi,pfi->pf", A, B) * lc + np.einsum("pfi,pfi->pf", B, C) * la \
+            + np.einsum("pfi,pfi->pf", C, A) * lb
+        out[s0:s0 + step] = np.arctan2(num, den).sum(axis=1) / (2.0 * math.pi)
+    return out
+
+
+def _axis_probe_points(sp: SleevePlacement, vw: np.ndarray, r_ring: float, spacing_mm: float,
+                       max_axis_samples: int = 120) -> np.ndarray:
+    """Điểm kiểm lỗ khoan độc lập: dọc TRỤC (và vòng bán kính ``r_ring``, 4 hướng) trên đoạn trục phủ bbox mesh."""
+    a = np.asarray(sp.axis_lps, dtype=np.float64)
+    p0 = np.asarray(sp.bottom_center_lps, dtype=np.float64)
+    t = (vw - p0) @ a
+    t0, t1 = float(t.min()), float(t.max())
+    n = int(min(max_axis_samples, max(2, math.ceil((t1 - t0) / spacing_mm))))
+    ts = np.linspace(t0, t1, n)
+    e1 = np.cross(a, [1.0, 0.0, 0.0] if abs(a[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(a, e1)
+    base = p0[None, :] + ts[:, None] * a[None, :]
+    pts = [base]
+    for ang in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi):
+        pts.append(base + r_ring * (math.cos(ang) * e1 + math.sin(ang) * e2)[None, :])
+    return np.concatenate(pts)
+
+
 def min_wall_thickness(
     vertices: np.ndarray, faces: np.ndarray, *, cap_mm: float, spacing_mm: float,
-    fail_below_mm: Optional[float] = None, chunk: int = 4000,
+    fail_below_mm: Optional[float] = None, chunk: int = 4000, sample_spacing_mm: Optional[float] = None,
 ) -> Tuple[float, np.ndarray]:
     """Độ dày cục bộ tại MỌI đỉnh: khoảng cách tia từ đỉnh theo -pháp tuyến tới mặt thoát đầu tiên (tối đa ``cap_mm``).
 
@@ -338,6 +399,32 @@ def min_wall_thickness(
                 r = rays(v[vi[sel]], -fn_u[fi[sel]])
                 np.maximum.at(best, vi[sel], r)
             per = best
+    if sample_spacing_mm is not None:
+        # mẫu dày đặc trong mặt/cạnh: tia theo -pháp tuyến MẶT (không có mép nêm giả vì dùng pháp tuyến mặt)
+        sp_, sf_ = _surface_samples(v, f, float(sample_spacing_mm))
+        if sp_.shape[0]:
+            per_s = rays(sp_, -fn_u[sf_])
+            if fail_below_mm is not None:
+                # mẫu nghi mỏng (thường ở nếp gấp: mặt nhỏ nghiêng làm tia theo pháp tuyến MẶT sượt qua mặt kề): đo lại theo
+                # pháp tuyến 3 đỉnh của mặt và lấy GIÁ TRỊ LỚN NHẤT; tấm mỏng thật thì mọi hướng đều ngắn
+                sus_s = np.flatnonzero(per_s < fail_below_mm)
+                if sus_s.size:
+                    for k in range(3):
+                        r = rays(sp_[sus_s], -n_v[f[sf_[sus_s], k]])
+                        per_s[sus_s] = np.maximum(per_s[sus_s], r)
+                    # nón _CONE_DEG quanh -pháp tuyến mặt: ở mép cắt phẳng, tia thẳng đứng sượt qua mặt cong kề (kết quả ngắn
+                    # giả); tấm mỏng thật có độ dày t cho tia nghiêng góc a dài t/cos(a) nên nhân cos(a) để KHÔNG đánh giá cao
+                    nf = -fn_u[sf_[sus_s]]
+                    e1_ = np.cross(nf, np.where(np.abs(nf[:, :1]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 1.0, 0]])))
+                    e1_ /= np.linalg.norm(e1_, axis=1)[:, None]
+                    e2_ = np.cross(nf, e1_)
+                    ca, sa = math.cos(math.radians(_CONE_DEG)), math.sin(math.radians(_CONE_DEG))
+                    cone = np.zeros(sus_s.size)
+                    for ph in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi):
+                        d = ca * nf + sa * (math.cos(ph) * e1_ + math.sin(ph) * e2_)
+                        cone = np.maximum(cone, rays(sp_[sus_s], d))
+                    per_s[sus_s] = np.maximum(per_s[sus_s], ca * cone)
+            per = np.concatenate([per, per_s])
     return float(per.min()), per
 
 
@@ -355,6 +442,8 @@ def build_guide_body(
     spacing_mm: float,
     bore_gap_mm: float,
     undercut: str,
+    axis_unit_tol: float,
+    max_grid_bound_fraction: float,
     smooth: Optional[SmoothSpec] = None,
     decimate: Optional[DecimateSpec] = None,
     hugging: Optional[Callable[[np.ndarray, np.ndarray, HuggingContext], np.ndarray]] = None,
@@ -363,6 +452,9 @@ def build_guide_body(
 ) -> GuideBodyResult:
     """Dựng thân máng (xem docstring module). Mọi tham số hình học bắt buộc; fail closed bằng ``GuideBodyError``.
 
+    ``axis_unit_tol`` (BẮT BUỘC): sai lệch tối đa của |axis_lps| so với 1 (axis ngoài dung sai -> lỗi; trong dung sai -> chuẩn hóa).
+    ``max_grid_bound_fraction`` (BẮT BUỘC, 0 < f <= 1): lỗi nếu cận đo (lưới + lệch hậu xử lý) > f*offset hoặc > f*thickness;
+    giá trị là lựa chọn của người gọi, KHÔNG phải mặc định hay ngưỡng lâm sàng.
     ``undercut``: ``"block"`` (loại vật liệu trong bóng giải phẫu theo hướng chèn; ống trong bóng -> lỗi) hoặc ``"none"``
     (không xử lý; máng có thể không đặt được nếu giải phẫu có undercut theo hướng chèn). ``hugging``: callable
     ``(V, F, HuggingContext) -> V'`` gắn sau decimation (mặc định không có); kết quả vẫn qua mọi kiểm tra cuối.
@@ -371,7 +463,8 @@ def build_guide_body(
     tm: Dict[str, float] = {}
     try:
         return _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing_mm, bore_gap_mm,
-                      undercut, smooth, decimate, hugging, max_voxels, max_pair_evals, tm, t_all)
+                      undercut, axis_unit_tol, max_grid_bound_fraction, smooth, decimate, hugging, max_voxels,
+                      max_pair_evals, tm, t_all)
     except GuideBodyError:
         raise
     except MeshError as exc:
@@ -379,7 +472,7 @@ def build_guide_body(
 
 
 def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing_mm, bore_gap_mm, undercut,
-           smooth, decimate, hugging, max_voxels, max_pair_evals, tm, t_all):
+           axis_unit_tol, max_grid_bound_fraction, smooth, decimate, hugging, max_voxels, max_pair_evals, tm, t_all):
     if not isinstance(footprint, FootprintSpec):
         raise GuideBodyError("footprint phải là FootprintSpec")
     if isinstance(sleeves, (str, bytes)) or not hasattr(sleeves, "__len__") or len(sleeves) == 0:
@@ -387,6 +480,26 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     for sp in sleeves:
         if not isinstance(sp, SleevePlacement):
             raise GuideBodyError("sleeves: phần tử phải là SleevePlacement")
+    aut = _num(axis_unit_tol, "axis_unit_tol")
+    if aut >= 1.0:
+        raise GuideBodyError("axis_unit_tol phải < 1")
+    frac = _num(max_grid_bound_fraction, "max_grid_bound_fraction")
+    if frac > 1.0:
+        raise GuideBodyError("max_grid_bound_fraction phải trong (0, 1]")
+    fixed = []
+    for i, sp in enumerate(sleeves):
+        ax = np.asarray(sp.axis_lps, dtype=np.float64)
+        if ax.shape != (3,) or not np.all(np.isfinite(ax)):
+            raise GuideBodyError(f"ống {i}: axis_lps phải là vector 3 hữu hạn")
+        for nm in ("bottom_center_lps", "reference_point_lps"):
+            q = np.asarray(getattr(sp, nm), dtype=np.float64)
+            if q.shape != (3,) or not np.all(np.isfinite(q)):
+                raise GuideBodyError(f"ống {i}: {nm} phải là vector 3 hữu hạn")
+        nrm = float(np.linalg.norm(ax))
+        if abs(nrm - 1.0) > aut:
+            raise GuideBodyError(f"ống {i}: |axis_lps| = {nrm:.6g} lệch 1 quá axis_unit_tol {aut} (không tự sửa vector không đơn vị)")
+        fixed.append(dataclasses.replace(sp, axis_lps=tuple(float(x) for x in ax / nrm)))
+    sleeves = fixed
     T = _num(thickness_mm, "thickness_mm")
     off = _num(offset_mm, "offset_mm", positive=False)
     s = _num(spacing_mm, "spacing_mm")
@@ -405,6 +518,12 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             raise GuideBodyError(f"lỗ khoan {i}: bán kính {r:.4g} < {_MIN_RES_SHELL}*spacing_mm: lưới quá thô")
         if r >= 0.5 * sleeves[i].sleeve.outer_diameter_mm:
             raise GuideBodyError(f"lỗ khoan {i}: bán kính >= bán kính ngoài sleeve (bore_gap_mm quá lớn)")
+
+    bound0 = _BOUND * s * (1.0 + 1e-6) + _ISO_SHIFT * s
+    if off > 0.0 and bound0 > frac * off:
+        raise GuideBodyError(f"cận lưới {bound0:.4f} mm > max_grid_bound_fraction {frac} * offset {off} mm: giảm spacing_mm")
+    if bound0 > frac * T:
+        raise GuideBodyError(f"cận lưới {bound0:.4f} mm > max_grid_bound_fraction {frac} * thickness {T} mm: giảm spacing_mm")
 
     t0 = time.perf_counter()
     V, F, _ = validate_closed_mesh(vertices, faces)
@@ -572,8 +691,10 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     # --- kiểm tra cuối trên mesh cuối
     t0 = time.perf_counter()
     dev = 0.0
+    sp_pts, _sp_idx = _surface_samples(vw, fi, s)         # điểm trong mặt/cạnh (dày đặc), ngoài các đỉnh
     if smooth is not None or decimate is not None or hugging is not None:
-        dev = float(unsigned_distance_to_mesh(v_iso, f_iso, vw).max())
+        dev = float(max(unsigned_distance_to_mesh(v_iso, f_iso, vw).max(),
+                        unsigned_distance_to_mesh(v_iso, f_iso, sp_pts).max() if sp_pts.shape[0] else 0.0))
     tol = _BOUND * s * (1.0 + 1e-6) + _ISO_SHIFT * s + dev
     rep = mesh_topology_report(vw, fi)
     if not rep.is_closed_manifold or rep.signed_volume is None or rep.signed_volume <= 0.0:
@@ -582,24 +703,40 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         raise GuideBodyError(f"thân gồm {rep.n_components} mảnh rời (ống không nối thân hoặc vỏ bị tách)")
     if rep.n_zero_area_faces:
         raise GuideBodyError(f"mesh cuối có {rep.n_zero_area_faces} mặt diện tích 0")
-    dist = unsigned_distance_to_mesh(V, F, vw)
-    min_gap = float(dist.min())
     if off > 0.0 and tol >= off:
         raise GuideBodyError(f"cận {tol:.4f} mm >= khe hở {off} mm: không kiểm được khe hở (giảm spacing_mm hoặc hậu xử lý)")
+    if off > 0.0 and tol > frac * off:
+        raise GuideBodyError(f"cận {tol:.4f} mm > max_grid_bound_fraction {frac} * offset {off} mm")
+    if tol > frac * T:
+        raise GuideBodyError(f"cận {tol:.4f} mm > max_grid_bound_fraction {frac} * thickness {T} mm")
+    # khe hở: đỉnh + mẫu dày đặc trong mặt/cạnh
+    dist_v = unsigned_distance_to_mesh(V, F, vw)
+    dist_s = unsigned_distance_to_mesh(V, F, sp_pts) if sp_pts.shape[0] else np.empty(0)
+    min_gap_vertices = float(dist_v.min())
+    min_gap = float(min(dist_v.min(), dist_s.min() if dist_s.size else np.inf))
     if min_gap < off - tol:
         raise GuideBodyError(f"khe hở đo được {min_gap:.4f} mm < offset {off} mm - cận {tol:.4f} mm")
+    # lỗ khoan: (a) bán kính theo công thức trụ trên đỉnh + mẫu dày đặc; (b) ĐỘC LẬP: số quấn của mesh cuối dọc trục + vòng
     bore_min = []
+    bore_axis_wn = []
+    all_pts = np.concatenate([vw, sp_pts]) if sp_pts.shape[0] else vw
     for i, sp in enumerate(sleeves):
-        rho = _rho(vw, np.asarray(sp.bottom_center_lps), np.asarray(sp.axis_lps))
+        rho = _rho(all_pts, np.asarray(sp.bottom_center_lps), np.asarray(sp.axis_lps))
         rmin = float(rho.min())
         bore_min.append(rmin)
         if rmin < bore_r[i] - tol:
             raise GuideBodyError(f"lỗ khoan {i} bị chặn/hẹp: bán kính đo {rmin:.4f} < {bore_r[i]:.4f} - cận {tol:.4f}")
-    cap_t = T
+        probe = _axis_probe_points(sp, vw, 0.5 * max(bore_r[i] - tol, 0.0), s)
+        wn = _winding_numbers(probe, vw, fi)
+        wmax = float(np.abs(wn).max())
+        bore_axis_wn.append(wmax)
+        if wmax > 0.5:
+            raise GuideBodyError(f"lỗ khoan {i} không thông theo phép đo độc lập: có vật liệu trên trục/trong lòng lỗ "
+                                 f"(số quấn {wmax:.2f} > 0.5)")
     tol_t = 2.0 * tol
-    tmin, _ = min_wall_thickness(vw, fi, cap_mm=cap_t, spacing_mm=s, fail_below_mm=T - tol_t)
     if tol_t >= T:
         raise GuideBodyError(f"cận đo độ dày {tol_t:.4f} mm >= thickness {T}: giảm spacing_mm để kiểm được")
+    tmin, _ = min_wall_thickness(vw, fi, cap_mm=T, spacing_mm=s, fail_below_mm=T - tol_t, sample_spacing_mm=s)
     if tmin < T - tol_t:
         raise GuideBodyError(f"thân mỏng hơn thickness: đo {tmin:.4f} mm < {T} mm - cận {tol_t:.4f} mm")
     tm["final_checks"] = time.perf_counter() - t0
@@ -608,7 +745,9 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     checks: Dict[str, Any] = {
         "closed_manifold": True, "n_components": 1, "genus": rep.genus, "signed_volume_mm3": float(rep.signed_volume),
         "surface_area_mm2": float(rep.surface_area),
-        "min_gap_mm": min_gap, "gap_required_mm": off,
+        "min_gap_mm": min_gap, "min_gap_vertices_only_mm": min_gap_vertices, "gap_required_mm": off,
+        "n_dense_samples": int(sp_pts.shape[0]), "bore_axis_winding_max": bore_axis_wn,
+        "max_grid_bound_fraction": frac, "axis_unit_tol": aut,
         "tolerance_mm": tol, "grid_bound_mm": _BOUND * s, "post_process_dev_mm": dev, "taubin_max_displacement_mm": smooth_disp,
         "bore_radius_min_mm": bore_min, "bore_radius_nominal_mm": list(bore_r),
         "min_thickness_mm": tmin, "thickness_required_mm": T, "thickness_tolerance_mm": tol_t,
@@ -626,7 +765,7 @@ def _hug_summary(h: Any) -> Any:
         return False
     if last is None:
         return True
-    return {"iterations": last.iterations, "exit_reason": last.exit_reason, "rms_gap_mm": last.rms_gap_mm,
+    return {"iterations": last.iterations, "exit_reason": last.exit_reason, "converged": last.converged, "rms_gap_mm": last.rms_gap_mm,
             "max_displacement_mm": last.max_displacement_mm, "n_huggable": last.n_huggable}
 
 

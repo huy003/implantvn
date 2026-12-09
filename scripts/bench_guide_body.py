@@ -56,7 +56,7 @@ def sdf_run(s):
     sp = place_sleeve(ImplantPlan("standard", 4.0, 10.0, (10.5, 0, 4.0), (0, 0, 1.0), "none"), SleeveSpec(3.0, 8.0, 6.0, 0.0))
     t = time.perf_counter()
     r = build_guide_body(v, f, footprint=fp, sleeves=[sp], thickness_mm=THK, offset_mm=OFF, spacing_mm=s,
-                         bore_gap_mm=0.4, undercut="none")
+                         bore_gap_mm=0.4, undercut="none", axis_unit_tol=1e-6, max_grid_bound_fraction=1.0)
     dt = time.perf_counter() - t
     ei, eo = cap_layer_errors(r.vertices, OFF, THK)
     return dict(t=dt, faces=len(r.faces), ei=ei, eo=eo, thick=r.checks["min_thickness_mm"], tol=r.checks["tolerance_mm"],
@@ -92,7 +92,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
     a = ap.parse_args()
-    sp = [0.4, 0.3, 0.2] if a.quick else [0.5, 0.4, 0.3, 0.25, 0.2]
+    sp = [0.4, 0.3, 0.2] if a.quick else [0.4, 0.3, 0.25, 0.2]
     print(f"offset={OFF} thickness={THK}; sai số lớp nắp (mm) so với giải tích; cận lưới = sqrt(3)/2*s")
     print("| s (mm) | SDF: nút lưới | SDF: mặt | SDF: t (s) | SDF: err trong | SDF: err ngoài | SDF: dày min đo | voxel: mặt | voxel: t (s) | voxel+Taubin15: err trong | err ngoài | voxel thô: err trong | err ngoài | cận sqrt(3)/2 s |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")

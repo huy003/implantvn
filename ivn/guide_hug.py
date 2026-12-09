@@ -121,6 +121,7 @@ class HugResult:
     n_locked: int
     max_displacement_mm: float
     history: Dict[str, list]
+    converged: bool = False     # True chỉ khi thoát "good_enough" (|RMS - s| <= tol, sigma nhỏ); mọi lối thoát khác = chưa đạt dung sai
 
 
 def _ring_dist(f: np.ndarray, nv: int, seeds: np.ndarray, cap: int) -> np.ndarray:
@@ -384,19 +385,27 @@ def hug_mesh(
         raise HuggingError("hugging cho đỉnh không hữu hạn")
     disp = np.linalg.norm(v - v0, axis=1)
     return HugResult(v, done, exit_reason, last_rms, last_n, int(hug.sum()), int(lock.sum()),
-                     float(disp.max()), hist)
+                     float(disp.max()), hist, converged=(exit_reason == "good_enough"))
 
 
 class Hugger:
     """Callable cắm vào ``build_guide_body(hugging=...)``; lưu kết quả cuối ở ``.last``."""
 
-    def __init__(self, params: HugParams):
+    def __init__(self, params: HugParams, *, require_converged: bool):
+        """``require_converged`` BẮT BUỘC (không mặc định): True -> thoát mà chưa ``converged`` (hết max_iterations,
+        trì trệ, ...) là lỗi (fail closed); False -> chỉ ghi cờ ``converged=False`` vào kết quả/``checks['hugging']``."""
         if not isinstance(params, HugParams):
             raise HuggingError("params phải là HugParams")
+        if not isinstance(require_converged, (bool, np.bool_)):
+            raise HuggingError("require_converged phải là bool (bắt buộc)")
+        self.require_converged = bool(require_converged)
         self.params = params
         self.last: Optional[HugResult] = None
 
     def __call__(self, vertices: np.ndarray, faces: np.ndarray, ctx: Any) -> np.ndarray:
         self.last = hug_mesh(vertices, faces, ctx.target_vertices, ctx.target_faces, params=self.params,
                              locked=ctx.protected)
+        if self.require_converged and not self.last.converged:
+            raise HuggingError(f"hugging chưa hội tụ (thoát '{self.last.exit_reason}' sau {self.last.iterations} vòng, "
+                               f"RMS khe {self.last.rms_gap_mm:.4f} mm, đích {self.params.target_gap_mm} mm): require_converged=True")
         return self.last.vertices
