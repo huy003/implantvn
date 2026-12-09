@@ -61,6 +61,15 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | A5-05H / A3-06H | Hardening planner/adapter/decide (120 test) và reg/bite (133 test) | merged 06/12 (sóng 8) | 13 xfail strict = 10 lỗi thật → sóng 9 |
 | A4-03F / A3-07F / A3-08F | Vá lỗi hardening: width_profile biên FOV + clearance kiểm error_budget; bite `ambiguous_pose` + scale dị hướng/shear; reg độ phủ + chirality 3D + scale dị hướng | merged-synth 06/12 (sóng 9) | 4 lỗi báo đạt sai đã đóng; test reg chậm hơn ~2× |
 
+| **Sóng K (knowledge-driven, BSR + tài liệu khoa học; 08–09/12)** | Mỗi WP: Sonnet R&D + code trên `wp/K*`, audit độc lập Sonnet (probe giải tích), Lead merge; ghi chú 7 câu hỏi ở `docs/knowledge/K*.md` | merged-synth | xem dòng dưới |
+| K1 | `ivn/geom/dicom_io.py`: IngestError, multi-frame, list_series/series_uid, MONOCHROME1 chỉ cờ hiển thị, từ chối gantry tilt, skipped_files không PHI; `pipeline.run_case` cấm threshold stand-in mặc định | merged-synth 09/12 | chưa chạy DICOM thật |
+| K2 | `ivn/canal.py`: CanalPath Catmull-Rom hướng tâm, đường tâm EDT+Dijkstra từ mask, clearance implant–ống thần kinh bảo thủ | merged-synth 09/12 | chưa nối vào planner/adapter |
+| K3 | `ivn/guide.py`: sleeve/lip/drill kit, độ sâu khoan, khoảng hở sleeve–mesh, xuất STL "RESEARCH ONLY" | merged-synth 09/12 | chưa nối mũi khoan ↔ ống thần kinh |
+| K4 | `ivn/multi_implant.py`: khoảng cách implant–implant GJK/EPA, góc trục, check cặp với ngưỡng bắt buộc | merged-synth 09/12 | chưa nối vào planner |
+| K6 | `ivn/plan_refine.py`: tinh chỉnh pattern search opt-in, cổng an toàn không xấu hơn seed | merged-synth 09/12 | — |
+| K7 | `clearance_to_structure`/batch = cận dưới bảo thủ (‖spacing‖ + cận lấy mẫu bề mặt); vá lỗi cũ báo dư tới +0.49 mm | merged-synth 09/12 | giới hạn: đỉnh nhọn (chóp chân răng) chưa bảo thủ; `sinus.py` RBH còn đường đo riêng |
+| K8 | `ivn/seg_post.py`: lọc đảo/lấp lỗ/hình thái với `structure_role` (hazard cấm bớt voxel) | merged-synth 09/12 | role do caller tự khai |
+| K9 | `ivn/mesh_ops.py`: báo cáo topo, bỏ mảnh nhỏ, Taubin, lấp lỗ nhỏ | merged-synth 09/12 | — |
 ## 2. Giao được ngay (sóng 9 KHẨN — vá 10 lỗi do hardening sóng 8 tìm ra, không thêm tính năng)
 
 Luật khẩn giữ nguyên: commit từng mốc (`WIP:`), một vòng kiểm chéo (Neon agent khác, không phải người sửa), một vòng sửa, xong là báo merge ngay. Gỡ xfail: mỗi nhánh CHỈ xóa decorator `xfail` của đúng test thuộc lỗi mình (không sửa thân test, không sửa test khác) để hai nhánh cùng file không đụng nhau. Không nới ngưỡng config, không sửa `tests/contracts/`.
