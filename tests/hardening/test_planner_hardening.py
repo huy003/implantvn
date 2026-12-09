@@ -45,6 +45,7 @@ from ivn.geom import phantom as P
 from ivn.geom import phantom_sinus as PS
 from ivn.geom.dicom_io import Volume, load_series
 from ivn.geom.geometry import (
+    conservative_clearance_bound_mm,
     Implant,
     clearance_to_structure,
     rasterize_occupancy,
@@ -485,7 +486,13 @@ def test_anisotropic_r46_planner_adapter_full_metric_parity(spacing: tuple[float
 
     # Analytic sanity check on canonical vertical crestal pose (p0000, non-graft).
     p0 = pcands[0]
-    assert p0.metrics["clearance_canal_mm"] == pytest.approx(P.GT_CLEARANCE_MM, abs=expected_disc + 0.15)
+    # K7 (Lead duyệt phương án A, 2026-12-09): một chiều.
+    _k7_b = conservative_clearance_bound_mm(Implant(**P.IMPLANT), vol.spacing, 0.1)
+    assert (
+        P.GT_CLEARANCE_MM - _k7_b - expected_disc - 0.15
+        <= p0.metrics["clearance_canal_mm"]
+        <= P.GT_CLEARANCE_MM + 1e-9
+    )
     assert p0.metrics["collision_canal"] is False
 
 

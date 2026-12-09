@@ -31,6 +31,7 @@ from ivn.geom.batch import (
 )
 from ivn.geom.dicom_io import Volume, load_series
 from ivn.geom.geometry import (
+    conservative_clearance_bound_mm,
     CroppedOccupancy,
     Implant,
     bone_wall_profile,
@@ -271,7 +272,9 @@ def test_r46_analytic_clearance_and_exact_geometry_equivalence(r46_phantom):
     assert c4.metrics["clearance_canal_effective_mm"] == pytest.approx(ref_clr["value_after_budget_mm"], abs=1e-6)
     assert c4.metrics["collision_canal"] is False
     # Analytic ground truth: -31 - (-37 + 1.25) = 4.75 mm (tolerance <= max spacing 0.4 mm).
-    assert c4.metrics["clearance_canal_mm"] == pytest.approx(P.GT_CLEARANCE_MM, abs=0.4)
+    # K7 (Lead duyệt phương án A, 2026-12-09): một chiều.
+    _k7_b = conservative_clearance_bound_mm(ref_imp4, vol.spacing, 0.1)
+    assert P.GT_CLEARANCE_MM - _k7_b - 0.4 <= c4.metrics["clearance_canal_mm"] <= P.GT_CLEARANCE_MM + 1e-9
     assert c4.metrics["clearance_canal_effective_mm"] == pytest.approx(
         c4.metrics["clearance_canal_mm"] - SYNTH_ERROR_BUDGET_MM, abs=1e-6
     )
@@ -634,7 +637,17 @@ def test_r16_thick_mucosa_rbh_and_missing_canal_is_none(r16_phantom):
 
     # Short implant (apex z=8.3 vs floor z=10.0) -> safe clearance ~1.7 mm, no collision, sinus_lift=0.0.
     assert c_short_none.metrics["collision_sinus"] is False
-    assert c_short_none.metrics["clearance_sinus_mm"] == pytest.approx(1.7, abs=0.45)
+    # K7 (Lead duyệt phương án A, 2026-12-09): một chiều (GT 1.7 mm giải tích).
+    _k7_b = conservative_clearance_bound_mm(
+        Implant(
+            entry_lps=c_short_none.plan.platform_lps,
+            apex_lps=c_short_none.plan.apex_lps,
+            diameter_mm=c_short_none.plan.diameter_mm,
+        ),
+        vol.spacing,
+        0.1,
+    )
+    assert 1.7 - _k7_b - 0.45 <= c_short_none.metrics["clearance_sinus_mm"] <= 1.7 + 1e-9
     assert c_short_none.metrics["sinus_lift_mm"] == 0.0
     assert c_short_none.metrics["intervention_level"] == 0
 

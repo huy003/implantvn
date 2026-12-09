@@ -74,6 +74,7 @@ from ivn.geom import phantom as P
 from ivn.geom import phantom_sinus as PS
 from ivn.geom.dicom_io import Volume, load_series
 from ivn.geom.geometry import (
+    conservative_clearance_bound_mm,
     Implant,
     planned_augmentation,
     rasterize_occupancy,
@@ -1349,8 +1350,12 @@ def test_e2e_r46_mandibular_molar_full_pipeline(
     assert gbr_3x10_id in res_r46.pareto
     assert gbr_4x10_id in res_r46.presented
     selected_cand = cand_by_id[gbr_3x10_id]
-    assert selected_cand.metrics["clearance_canal_mm"] == pytest.approx(
-        P.GT_CLEARANCE_MM, abs=0.4
+    # K7 (Lead duyệt phương án A, 2026-12-09): cận dưới bảo thủ => một chiều GT − (‖spacing‖+s_c) − 0.4 ≤ v ≤ GT + 1e-9.
+    _k7_b = conservative_clearance_bound_mm(Implant(**P.IMPLANT), vol_r46.spacing, 0.1)
+    assert (
+        P.GT_CLEARANCE_MM - _k7_b - 0.4
+        <= selected_cand.metrics["clearance_canal_mm"]
+        <= P.GT_CLEARANCE_MM + 1e-9
     )
     assert selected_cand.metrics["planned_graft_volume_mm3"] == pytest.approx(
         P.GT_AUG_MM3, rel=0.05

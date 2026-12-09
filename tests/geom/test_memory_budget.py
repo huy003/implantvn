@@ -26,6 +26,7 @@ from scipy import ndimage
 from ivn.geom.batch import BatchClearanceEvaluator, surface_containment_ratio
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
+    conservative_clearance_bound_mm,
     CroppedOccupancy,
     Implant,
     _edt_3d_low_mem,
@@ -137,7 +138,9 @@ def _reference_full_clearance(
         )
     collision = bool(surface_hit or interior_hit)
     half_voxel = 0.5 * max(vol.spacing)
-    measured = 0.0 if collision else max(0.0, float(d.min() - half_voxel))
+    # K7 (Lead duyệt phương án A): phần trừ là cận bảo thủ đã chứng minh (‖spacing‖ + cận lấy mẫu).
+    bound = conservative_clearance_bound_mm(imp, vol.spacing, 0.1)
+    measured = 0.0 if collision else max(0.0, float(d.min() - bound))
     k = int(np.argmin(d))
     return {
         "type": f"clearance_{structure_name}",

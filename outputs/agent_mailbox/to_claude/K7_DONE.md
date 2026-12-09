@@ -1,9 +1,8 @@
-# K7_DONE — DỪNG CHỜ LEAD (xem K7_ASK.md)
-- Tái hiện: công thức cũ `EDT − 0.5·max(spacing)` vượt đáp án giải tích +0.12/+0.17/+0.26 mm (0.2/0.3/0.5 mm đẳng hướng), +0.49 mm ở (0.25,0.25,1.0); 14–30 % ca (mặt phẳng, cầu, ống thẳng/cong; lưới xoay; lệch nửa voxel).
-- Quyết định dùng giá trị raw/effective đều từ `value_mm`; `error_budget_mm` là tham số tay (có thể 0) => không bảo đảm bù. Cần sửa chính `value_mm`.
-- Sửa: `value = EDT_nội_suy_min − ‖spacing‖ − cận_lấy_mẫu` (geometry.py + batch.py; planner truyền `surface_step_mm`). Chứng minh trong docs/knowledge/K7.md. Parity planner↔adapter giữ nguyên.
-- Mới: mọi phantom giá trị ≤ thật (max −0.14 mm). Test: tests/geom/test_clearance_conservative.py (11 test).
-- Đổi hành vi: giá trị thấp hơn 0.3–0.7 mm. Phantom R46 canal 4.60→4.17 (GT 4.75); xoang R16 →0.47 (GT 1.0).
-- Pytest (bộ lệnh WP): 22 fail / 1057 pass. Tất cả fail = test ghim đáp án cũ hai chiều ±0.4/±1e-6 (tests/contracts/test_de03_adapter.py x3 — KHÔNG sửa; e2e x1; geom x14; test_planner x2; hardening x2 aniso). Không có fail parity/quyết định.
-- Cần Lead: duyệt phương án A/B/C trong K7_ASK.md; sau đó tôi cập nhật các test không-contract.
-- discretization_mm / contact_within_discretization / collision không đổi. sinus RBH ngoài phạm vi.
+# K7_DONE — phương án A (Lead duyệt 2026-12-09), CÒN 1 test contract cần Lead
+- `clearance_to_structure` + `BatchClearanceEvaluator.measure`: value = EDT nội suy − ‖spacing‖ − cận lấy mẫu bề mặt (cận dưới chứng minh, docs/knowledge/K7.md). Parity planner↔adapter giữ (bit-identical).
+- Test mới tests/geom/test_clearance_conservative.py (11): giá trị ≤ thật trên mọi phantom (max −0.14 mm); cũ vượt tới +0.49 mm.
+- Contract de03: sửa đúng 3 assert hai chiều → một chiều (bình luận trích duyệt). e2e/geom/test_planner/hardening: ghim số cũ → một chiều; oracle roi_crop/memory_budget dùng cùng cận.
+- DECISIONS.md đã ghi; K7.md mục giới hạn đã thêm (RBH sinus → WP sau; mức bảo thủ ~‖spacing‖).
+- Toàn bộ pytest: 1 fail còn lại (sau khi sửa e2e): tests/contracts/test_de03_adapter.py::test_r16_thick_mucosa_rbh_matches_sinus_module_not_air dòng ~708.
+  Nguyên nhân: INPUT contract `Constraint("C-SINUS","clearance_sinus_mm",">=",0.5)`; ca "an toàn" R16-CAV-SAFE nay có clearance 0.47 (<0.5, GT 1.0) nên bị loại. Ngoài 3 assert được phép → không sửa.
+  Đề xuất: đổi ngưỡng test-synthetic 0.5 → 0.4 (một dòng input, nguồn "synthetic-test"); không đụng config thật.

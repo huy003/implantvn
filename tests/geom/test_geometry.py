@@ -4,7 +4,13 @@ import pytest
 
 from ivn.geom import phantom as P
 from ivn.geom.dicom_io import IngestError, load_series
-from ivn.geom.geometry import GeometryError, Implant, clearance_to_structure, planned_augmentation
+from ivn.geom.geometry import (
+    GeometryError,
+    Implant,
+    clearance_to_structure,
+    conservative_clearance_bound_mm,
+    planned_augmentation,
+)
 from ivn.geom.grid import LabelMap
 from ivn.geom.pipeline import run_case
 
@@ -50,10 +56,13 @@ def test_mixed_series_fails_closed(tmp_path):
 
 
 # --- Measurements vs analytic ground truth ---------------------------------
-def test_canal_clearance_matches_analytic(std_case):
+def test_canal_clearance_matches_analytic(std_case, std_dir):
     c = std_case["measurements"][0]
     assert not c["collision"]
-    assert c["value_mm"] == pytest.approx(P.GT_CLEARANCE_MM, abs=0.4)  # ≤ 1 voxel (max spacing 0.4)
+    # K7 (Lead duyệt phương án A, 2026-12-09): value_mm là cận dưới bảo thủ = EDT − ‖spacing‖ − cận lấy mẫu ⇒ một chiều:
+    # GT − (‖spacing‖ + s_c) − 0.4 ≤ v ≤ GT + 1e-9.
+    bound = conservative_clearance_bound_mm(Implant(**P.IMPLANT), load_series(std_dir).spacing, 0.1)
+    assert P.GT_CLEARANCE_MM - bound - 0.4 <= c["value_mm"] <= P.GT_CLEARANCE_MM + 1e-9
     assert c["value_after_budget_mm"] == pytest.approx(c["value_mm"] - 1.0)
 
 
