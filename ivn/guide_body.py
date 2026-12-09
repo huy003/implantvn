@@ -584,6 +584,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         raise GuideBodyError(f"mesh cuối có {rep.n_zero_area_faces} mặt diện tích 0")
     dist = unsigned_distance_to_mesh(V, F, vw)
     min_gap = float(dist.min())
+    if off > 0.0 and tol >= off:
+        raise GuideBodyError(f"cận {tol:.4f} mm >= khe hở {off} mm: không kiểm được khe hở (giảm spacing_mm hoặc hậu xử lý)")
     if min_gap < off - tol:
         raise GuideBodyError(f"khe hở đo được {min_gap:.4f} mm < offset {off} mm - cận {tol:.4f} mm")
     bore_min = []
