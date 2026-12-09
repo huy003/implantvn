@@ -376,8 +376,8 @@ def _rec_single(ds, name: str) -> _Rec:
 
 def _fg_value(kw_seq: str, kw: str, per_frame, shared, top, allow_top: bool):
     for grp in (per_frame, shared):
-        if grp is not None and kw_seq in grp and len(grp[kw_seq]) > 0:
-            item = grp[kw_seq][0]
+        if grp is not None and kw_seq in grp and len(grp[kw_seq].value) > 0:
+            item = grp[kw_seq].value[0]
             if kw in item:
                 return item[kw].value
     if allow_top and kw in top:
