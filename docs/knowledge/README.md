@@ -2,18 +2,30 @@
 
 Mỗi WP dùng kho BlueSkyResearch (BSR) ghi một file `docs/knowledge/<WP-ID>.md`. Đây là "Technical Encyclopedia" mọc ra từ quá trình phát triển, không phải dự án riêng.
 
-## Quy tắc nguồn gốc (bắt buộc, để chứng minh triển khai độc lập)
-1. **Hai lớp tách biệt.** Lớp Discovery (Haiku) truy vấn BSR (function, class/RTTI, pseudocode, call graph, xref, import/dependency) và viết **bản tóm tắt sự kiện kỹ thuật bằng lời**: hành vi, tham số, cấu trúc dữ liệu, luồng xử lý, công thức toán. Không dán pseudocode, không dán hằng số "ma thuật" không giải thích được, không dán tên biến nội bộ ngoài tên class/function công khai (RTTI/export) cần để trích dẫn.
-2. Lớp R&D (Sonnet) đọc bản tóm tắt + tài liệu khoa học/mã nguồn mở, **tự thiết kế và viết code**. Căn cứ chính là tài liệu khoa học/mã nguồn mở có trích dẫn; BSR chỉ là bằng chứng "một hệ thống thương mại giải quyết vấn đề này theo hướng X".
-3. Mỗi quyết định thiết kế ghi: căn cứ (paper/OSS có link), BSR cho thấy gì (trích dẫn bằng `module!địa_chỉ` hoặc tên class), vì sao chọn/không chọn.
-4. Không sao chép mã proprietary. Pseudocode ≠ mã nguồn gốc. Không tuyên bố an toàn lâm sàng.
+## Mục tiêu nghiên cứu (Owner, 09/12/2026 — thay quy tắc cũ cùng mục)
+BSR được xây để học **lời giải kỹ thuật BlueSky Plan đã dùng** cho từng bài toán implant: công thức, thuật toán, heuristic, hàm mục tiêu và phương pháp tối ưu, cấu trúc dữ liệu, luồng xử lý, tiền/hậu xử lý, điều kiện biên, tương tác module. **Không phải bản đồ tính năng.**
+Trình tự mỗi bài toán: (1) lần theo logic BSR (pseudocode, hàm con, call graph, xrefs, hằng số, assembly/P-code khi cần) tới mức công thức/hằng số (thang L0–L4 ở `~/Desktop/blue/x/kb/RESEARCH_STANDARD.md`); (2) đối chiếu tài liệu khoa học/OSS để xác minh và cải tiến; (3) triển khai độc lập trong ImplantVN. Phương pháp BSR tốt thì dùng phương pháp đó (không phát minh lại); có điểm yếu thì cải tiến có bằng chứng; chỉ thiết kế khác khi có lý do kỹ thuật ghi rõ; chưa hiểu thì ghi "chưa xác minh" và tiếp tục nghiên cứu. Không bỏ thuật toán quan trọng vì khó phân tích; gặp trở ngại thì báo Owner.
+
+## Giới hạn thực sự áp dụng (phân loại)
+**A. Giới hạn nghiên cứu:** không có giới hạn về độ sâu hay loại dữ liệu trong phạm vi implant (+ module phụ thuộc). Mọi agent (Haiku, Sonnet Research, Sonnet Development, Sonnet Reviewer, Opus) được đọc trực tiếp dữ liệu gốc BSR. Ortho/máng nhai: backlog theo quyết định Owner, giữ nguyên dữ liệu.
+**B. Giới hạn triển khai (sở hữu trí tuệ, bắt buộc):**
+1. Không chép pseudocode/assembly/chuỗi/tên biến nội bộ của BSR vào repo hay vào code; tài liệu mô tả thuật toán bằng lời và ký hiệu toán học, trích dẫn bằng `module!địa_chỉ`/tên class. Code ImplantVN viết độc lập từ mô tả đó.
+2. Không đưa vào sản phẩm tài sản của BlueSky: model weights, dữ liệu, mesh, catalog, tài nguyên. Không commit dữ liệu BSR vào repo.
+3. Pseudocode Ghidra ≠ mã nguồn gốc: ghi rõ mức xác minh, đối chiếu assembly/P-code khi nghi Ghidra rút gọn.
+4. Hằng số thuật toán (không lâm sàng) học từ BSR được dùng khi đã giải mã ý nghĩa + đơn vị + địa chỉ nguồn; hằng số chưa giải thích được ghi là chưa xác minh, không dùng.
+**C. Giới hạn an toàn lâm sàng của dự án (không phải giới hạn nghiên cứu):** ngưỡng lâm sàng (khoảng cách tới ống/xoang, ngưỡng góc…) không được làm mặc định trong code (`AGENTS.md` luật 6) — kể cả khi lấy từ BSR; giá trị BSR được ghi vào tài liệu như "giá trị quan sát" để người duyệt tham khảo. Không tuyên bố an toàn lâm sàng; không tuyên bố ImplantVN tốt/an toàn hơn BlueSky khi chưa có benchmark đối chiếu.
+**D. Pháp lý (Owner quyết):** EULA BlueSky Plan có thể cấm dịch ngược; Owner đã chấp nhận rủi ro cho nghiên cứu nội bộ (PROJECT_CONTEXT: giai đoạn kiểm thử nội bộ, chưa thương mại hóa). Phân phối/thương mại hóa sau này cần Owner đánh giá lại; agent báo, không tự quyết.
+
+## Quy tắc nguồn gốc (để chứng minh triển khai độc lập)
+1. Mỗi quyết định thiết kế ghi: phương pháp BSR đã xác minh (`module!địa_chỉ`, mức L), nguồn khoa học/OSS đối chiếu (DOI/link đã kiểm), chọn/cải tiến/không chọn và vì sao.
+2. Dossier nghiên cứu nằm ngoài repo (`~/Desktop/blue/x/kb/`); repo chỉ giữ tóm tắt bằng lời trong `docs/knowledge/<WP>.md`.
 
 ## Khuôn mỗi file WP (trả lời 7 câu nghiệm thu)
 1. ImplantVN trước đây giải quyết thế nào?
-2. BSR cho thấy gì? (truy vấn đã chạy, class/function, call graph — dạng tóm tắt)
-3. Nguyên lý áp dụng được (công thức, cấu trúc dữ liệu) + nguồn khoa học/OSS
+2. BSR giải bài toán thế nào? (địa chỉ, mức L0–L4, công thức/thuật toán/hằng số đã xác minh, phần còn giả thuyết — mô tả bằng lời/toán học)
+3. Phương pháp áp dụng (của BSR, cải tiến hay khác — lý do) + đối chiếu khoa học/OSS
 4. Implementation đã đổi/bổ sung (file, hàm)
-5. Trước/sau (số đo, test)
+5. Trước/sau (số đo, test; benchmark đối chiếu với hành vi BSR khi có)
 6. Bằng chứng (lệnh pytest, đáp án giải tích, benchmark)
 7. Giới hạn/rủi ro; phát hiện BSR không áp dụng + lý do
 

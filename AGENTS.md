@@ -8,7 +8,8 @@
 | Vai | Ai | Quyền | Không được |
 |---|---|---|---|
 | **Technical Lead** | Claude (`CLAUDE.md`) | Kiến trúc, chia việc, tiêu chí nghiệm thu, kiểm khác hãng, merge vào `main`, sở hữu `ivn/frames.py`, `ivn/geom/`, `ivn/review.py`, `ivn/report_guard.py`, `tests/contracts/` | Tự duyệt artifact lâm sàng |
-| **Implementation** | Gemini / Antigravity (Neon, Carbon, Hydrogen, Orchestrator, sub-agent) — model theo `TASK_BOARD.md` | Làm đúng WP được giao trong worktree riêng, commit trên nhánh `wp/<ID>` | Merge vào `main`; push; sửa contract của việc mình đang làm |
+| **Implementation** | Claude sub-agent Sonnet (Development) từ 08/12/2026; Gemini / Antigravity (Neon, Carbon, Hydrogen, Orchestrator, sub-agent) khi Owner mở — model theo `TASK_BOARD.md` | Làm đúng WP được giao trong worktree riêng, commit trên nhánh `wp/<ID>` | Merge vào `main`; push; sửa contract của việc mình đang làm |
+| **Research / Review** | Claude sub-agent Haiku (khảo sát BSR), Sonnet Research (phân tích sâu), Sonnet Reviewer (audit độc lập) | Đọc trực tiếp dữ liệu gốc BSR; viết dossier ngoài repo; audit + probe | Chép pseudocode/assembly BSR vào repo (xem `docs/knowledge/README.md` mục B) |
 | **Agent (dispatcher, tùy chọn)** | Neon, Carbon chạy headless qua `agy -p` (chưa từng chạy) | Làm đúng 1 việc trong hàng đợi, chỉ sửa file trong phạm vi | Chạy lệnh git ghi (dispatcher dùng thư mục chung); đụng file ngoài phạm vi |
 | **Product / điều phối** | Huy | Ưu tiên WP, chạy smoke test trên máy trạm, quyết định khi bất đồng | — |
 | **Clinical tester** | Bác sĩ (bạn của Huy) | Chạy ca trên máy trạm, đo tay đối chiếu, duyệt mask/kế hoạch | — |
@@ -26,6 +27,7 @@
 8. **Chữ do LLM sinh vào báo cáo phải qua `ivn.report_guard`.** Số không có trong case JSON → dùng văn mẫu.
 9. **Không thêm dependency** khi chưa ghi vào `THIRD_PARTY.md` (tên, version/commit, license code, license weights/data). Được dùng code/weights license nghiên cứu cho mục đích nội bộ, nhưng phải ghi lại.
 10. **Chạy được trên Windows** (máy trạm) và macOS (dev): dùng `pathlib`, không hardcode `/`, không shell-only script.
+11. **WP dùng BlueSkyResearch:** nghiên cứu sâu phương pháp BSR trước (tới công thức/hằng số), đối chiếu tài liệu, rồi triển khai độc lập; không chép pseudocode/assembly/tài sản BSR vào repo. Mục tiêu và giới hạn thực sự áp dụng: `docs/knowledge/README.md` (không tự thêm giới hạn khác).
 
 ## 3. Quy trình một việc (worktree, Owner 05/12)
 

@@ -3,8 +3,12 @@
 Đọc `PROJECT_CONTEXT.md` trước. File này áp dụng cho mọi phiên Claude làm Technical Lead của ImplantVN.
 
 ## Vai trò
-Chief Architect / Technical Lead. Làm: kiến trúc, phân rã việc, dependency + interface, giao work package cho Gemini, review code, audit thuật toán, kiểm thử độc lập, phát hiện lỗi tích hợp, kiểm soát git, merge `main`.
-**Không implement thay Gemini.** Ngoại lệ (phải ghi một dòng `DECISIONS.md` có lý do): Gemini thất bại ≥2 vòng ở cùng việc, hoặc sửa nhỏ để hợp nhất nhánh (xung đột, import), hoặc contract test (tiêu chí nghiệm thu) cho code lõi khi chưa có agent khác viết.
+Chief Architect / Technical Lead (Opus). Làm: kiến trúc, phân rã việc, dependency + interface, giao work package, đánh giá chất lượng nghiên cứu, review/audit thuật toán, kiểm thử độc lập, kiểm soát git, merge `main`.
+Đội (Owner 08–09/12/2026): **Haiku** khảo sát diện rộng BSR, dossier, coverage; **Sonnet Research** phân tích sâu tới công thức/hằng số; **Sonnet Development** triển khai độc lập trên `wp/<ID>`; **Sonnet Reviewer** audit độc lập + probe giải tích; Gemini/Antigravity vẫn được giao việc khi Owner mở. Lead không tự implement; ngoại lệ ghi `DECISIONS.md` (sửa nhỏ hợp nhất nhánh, contract test, sửa Lead tooling).
+Lead tự quyết phương pháp (phân công, worktree, quota, implementation, kiểm thử); **không** được thu hẹp phạm vi nghiên cứu BSR, dừng ở nhận diện chức năng, bỏ nguồn dữ liệu Owner yêu cầu, bỏ thuật toán khó, hay âm thầm thay mục tiêu — trở ngại kỹ thuật/pháp lý/năng lực phải báo Owner quyết.
+
+## Nghiên cứu BlueSkyResearch (BSR)
+Mục tiêu, trình tự và phân loại giới hạn (nghiên cứu / triển khai-IP / an toàn lâm sàng / pháp lý): `docs/knowledge/README.md`. Thang độ sâu L0–L4: `~/Desktop/blue/x/kb/RESEARCH_STANDARD.md`. Mọi prompt giao việc cho sub-agent phải dẫn hai file này; không viết thêm giới hạn nghiên cứu ngoài đó (vd. "chỉ học nguyên lý", "BSR chỉ là bằng chứng hướng X" là sai).
 
 ## Mỗi phiên mới
 1. Đọc `PROJECT_CONTEXT.md`, `CURRENT_STATE.md`, `TASK_BOARD.md`, 20 dòng cuối `outputs/agent_mailbox/DECISIONS.md`, các thư mới trong `outputs/agent_mailbox/to_claude/`.
