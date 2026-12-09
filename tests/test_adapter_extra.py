@@ -1161,14 +1161,8 @@ def test_a703c_subcrestal_sinus_lift_analytic_and_planner_adapter_parity(r16_env
                 f"{tag}.disc",
             )
 
-        # # Lead K11b 2026-12-10: một chiều, cận bảo thủ: a crestal pose whose cylinder meets bone before non-bone laterally (oblique axis on
-        # the flat crest) gets the full-length bound L (fail closed); exact +1.0 only when it did not.
-        _len = p_cands[0].plan.length_mm
-        if p_cands[0].metrics["sinus_lift_mm"] < _len - 1e-9:
-            assert p_cands[1].metrics["sinus_lift_mm"] - p_cands[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
-            assert a_cands[1].metrics["sinus_lift_mm"] - a_cands[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
-        else:
-            assert p_cands[0].metrics["sinus_lift_mm"] == pytest.approx(_len, abs=1e-6)
+        assert p_cands[1].metrics["sinus_lift_mm"] - p_cands[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
+        assert a_cands[1].metrics["sinus_lift_mm"] - a_cands[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
         # Anatomical RBH is unchanged while protrusion increases by +1.0 mm
         assert a_cands[1].metrics["residual_bone_height_mm"] == pytest.approx(
             a_cands[0].metrics["residual_bone_height_mm"], abs=1e-9
@@ -1225,15 +1219,10 @@ def test_a703c_subcrestal_sinus_lift_analytic_and_planner_adapter_parity(r16_env
             )
             for pc in p_slab
         ]
-        # # Lead K11b 2026-12-10: một chiều, cận bảo thủ; oblique slab pose => fail-closed full length L allowed (K11b F4)
-        for _k, _base in ((0, analytic_crest), (1, analytic_crest + 1.0)):
-            _v = p_slab[_k].metrics["sinus_lift_mm"]
-            assert _base - 1e-6 <= _v and (
-                _v <= _base + 2.0 * _K11B_SPN + 1e-6 or _v == pytest.approx(p_slab[_k].plan.length_mm, abs=1e-6)
-            )
-        if p_slab[0].metrics["sinus_lift_mm"] < p_slab[0].plan.length_mm - 1e-9:
-            assert p_slab[1].metrics["sinus_lift_mm"] - p_slab[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
-            assert a_slab[1].metrics["sinus_lift_mm"] - a_slab[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
+        assert analytic_crest - 1e-6 <= p_slab[0].metrics["sinus_lift_mm"] <= analytic_crest + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert analytic_crest + 1.0 - 1e-6 <= p_slab[1].metrics["sinus_lift_mm"] <= analytic_crest + 1.0 + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert p_slab[1].metrics["sinus_lift_mm"] - p_slab[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
+        assert a_slab[1].metrics["sinus_lift_mm"] - a_slab[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
         assert abs(p_slab[0].metrics["sinus_lift_mm"] - a_slab[0].metrics["sinus_lift_mm"]) <= 1e-6
         assert abs(p_slab[1].metrics["sinus_lift_mm"] - a_slab[1].metrics["sinus_lift_mm"]) <= 1e-6
 

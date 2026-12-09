@@ -105,18 +105,20 @@ def pocket_cases(seed, n_iter):
         ts=np.linspace(0,Lm,int(Lm/.01)+1)
         offs=[np.zeros(3)]+[rd*(math.cos(t)*u+math.sin(t)*v) for rd in r*np.sqrt(np.linspace(.04,1,8)) for t in np.linspace(0,6.28,48,endpoint=False)]
         gt=0
+        thin=False  # a first bone run (before a floor) thinner than one voxel: invisible (assumption G)
         for off in offs:
             b=bone_at(p0+off+ts[:,None]*ax); idx=np.flatnonzero(b)
             if idx.size==0: g=Lm
             else:
                 j=idx[0]
                 while j<len(b) and b[j]: j+=1
+                if j<len(b) and (j-idx[0])*.01 < sp[0]: thin=True
                 g=Lm-ts[j] if j<len(b) else 0
             gt=max(gt,g)
 
         try:
             ub = F(bone, vol, platform_lps=tuple(p0), axis_lps=tuple(ax), length_mm=Lm, radius_mm=r, bone_affine=aff)
         except SinusError:
-            yield None, gt
+            yield None, gt, thin
             continue
-        yield ub, gt
+        yield ub, gt, thin

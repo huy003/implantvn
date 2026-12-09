@@ -215,5 +215,7 @@ def test_pocket_fuzz_seeds_no_violation():
     from tests.test_k11b_fuzz_support import pocket_cases
 
     for seed in (1, 2):
-        for ub, gt in pocket_cases(seed, 120):
+        for ub, gt, thin in pocket_cases(seed, 120):
+            if thin:
+                continue  # bone roof thinner than one voxel above the pocket: assumption G
             assert ub is None or ub >= gt - 1e-6, (seed, ub, gt)

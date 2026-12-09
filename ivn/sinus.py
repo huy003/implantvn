@@ -1059,89 +1059,48 @@ def _first_floor_alternation(
     rho: float,
     spacing_min: float,
 ) -> bool:
-    """True when some line parallel to the axis (centre + 8 points at ``radius``) shows the
-    nearest-voxel pattern bone -> (ANY non-bone sample) -> bone inside ``[0, t_max]``; samples
-    are spaced ``0.2 * min(spacing)`` so every cavity that contains a voxel centre is hit.
+    """True when ANY line parallel to the axis through the disc of radius ``radius + rho``
+    shows the nearest-voxel pattern bone -> non-bone inside ``w in [-rho, t_max]`` (K11b).
 
-    Such a pattern means the uncertified leading span may hide a bone layer, a cavity (sinus
-    floor) and more bone, i.e. a FIRST floor before the first certified run.
+    Dense probe: the lines form a square lattice of pitch ``0.5 * spacing_min`` covering the
+    disc, samples along each line are ``0.5 * spacing_min`` apart. Per line only the order
+    matters, so a tilted/curved crest (air then bone on every line) does NOT trigger it, while
+    a bone layer / closed pocket / cavity behind bone does. Proof of coverage: a non-bone cell
+    seen by the mask (a Voronoi box of side >= ``spacing_min``) that meets the cylinder and lies
+    behind bone is crossed by some lattice line (pitch <= side/2) and hit by a sample (pitch
+    <= side/2); the nearest voxel of that sample is a non-bone centre, so bone -> non-bone shows.
     """
-    step = max(0.2 * spacing_min, 1e-3)
-    ts = np.arange(0.0, t_max + step * 0.5, step)
-    if ts.size < 3:
-        return False
+    step = max(0.5 * spacing_min, 1e-3)
+    reach = radius + rho
     helper = np.array([1.0, 0.0, 0.0]) if abs(float(ax[0])) < 0.9 else np.array([0.0, 1.0, 0.0])
     u = np.cross(ax, helper)
     u /= np.linalg.norm(u)
     v = np.cross(ax, u)
-    offsets = [np.zeros(3)] + [
-        radius * (math.cos(a) * u + math.sin(a) * v)
-        for a in np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False)
-    ]
+    n_side = int(math.ceil(reach / step))
+    g = np.arange(-n_side, n_side + 1, dtype=np.float64) * step
+    gu, gv = np.meshgrid(g, g, indexing="ij")
+    keep = (gu * gu + gv * gv) <= reach * reach + 1e-12
+    offs = gu[keep][:, None] * u[None, :] + gv[keep][:, None] * v[None, :]
+    ts = np.arange(-rho, t_max + 0.5 * step, step)
+    if ts.size < 2:
+        return False
     inv = np.linalg.inv(aff)
     nk, nj, ni = bone_arr.shape
-    for off in offsets:
-        pts = p0[None, :] + off[None, :] + ts[:, None] * ax[None, :]
-        ijk = np.rint((inv[:3, :3] @ pts.T).T + inv[:3, 3]).astype(np.int64)
-        ijk[:, 0] = np.clip(ijk[:, 0], 0, ni - 1)
-        ijk[:, 1] = np.clip(ijk[:, 1], 0, nj - 1)
-        ijk[:, 2] = np.clip(ijk[:, 2], 0, nk - 1)
-        occ = bone_arr[ijk[:, 2], ijk[:, 1], ijk[:, 0]]
-        idx = np.flatnonzero(occ)
-        if idx.size == 0:
-            continue
-        # any non-bone sample between two bone samples (no length threshold, K11b F1)
-        if bool((~occ[int(idx[0]) : int(idx[-1]) + 1]).any()):
+    base = (inv[:3, :3] @ p0) + inv[:3, 3]
+    off_ijk = (inv[:3, :3] @ offs.T).T
+    d_ijk = inv[:3, :3] @ ax
+    for lo in range(0, off_ijk.shape[0], 512):
+        chunk = off_ijk[lo : lo + 512]
+        pos = base[None, None, :] + chunk[:, None, :] + ts[None, :, None] * d_ijk[None, None, :]
+        idx = np.rint(pos).astype(np.int64)
+        i0 = np.clip(idx[..., 0], 0, ni - 1)
+        j0 = np.clip(idx[..., 1], 0, nj - 1)
+        k0 = np.clip(idx[..., 2], 0, nk - 1)
+        occ = bone_arr[k0, j0, i0]
+        seen = np.maximum.accumulate(occ, axis=1)
+        if bool((seen & ~occ).any()):
             return True
     return False
-
-
-def _bone_before_nonbone_in_cylinder(
-    bone_arr: np.ndarray,
-    aff: np.ndarray,
-    p0: np.ndarray,
-    ax: np.ndarray,
-    radius: float,
-    rho: float,
-    t_max: float,
-) -> bool:
-    """True when ANY voxel centre inside the padded cylinder (radial <= radius + rho) and
-    axial ``w`` in ``[-rho, t_max)`` that is bone has a smaller ``w`` than some non-bone
-    centre of the same set (K11b F4). Region-wide test: it does not depend on a few probe
-    lines, so a small lateral pocket between lines cannot be missed. Conservative on purpose:
-    a tilted crest (high bone side before low air side) also triggers it (result L).
-    """
-    inv = np.linalg.inv(aff)
-    pad = radius + rho
-    ends = np.array([p0 - rho * ax, p0 + t_max * ax])
-    lo_l = ends.min(axis=0) - pad
-    hi_l = ends.max(axis=0) + pad
-    corners = np.array(
-        [[x, y, z] for x in (lo_l[0], hi_l[0]) for y in (lo_l[1], hi_l[1]) for z in (lo_l[2], hi_l[2])]
-    )
-    cijk = (inv[:3, :3] @ corners.T).T + inv[:3, 3]
-    nk, nj, ni = bone_arr.shape
-    lo = np.maximum(np.floor(cijk.min(axis=0)).astype(np.int64) - 1, 0)
-    hi = np.minimum(np.ceil(cijk.max(axis=0)).astype(np.int64) + 1, [ni - 1, nj - 1, nk - 1])
-    if np.any(hi < lo):
-        return True  # cannot evaluate -> fail towards L
-    ii, jj, kk = np.meshgrid(
-        np.arange(lo[0], hi[0] + 1), np.arange(lo[1], hi[1] + 1), np.arange(lo[2], hi[2] + 1),
-        indexing="ij",
-    )
-    ijk = np.stack([ii.ravel(), jj.ravel(), kk.ravel()], axis=1).astype(np.float64)
-    pts = (aff[:3, :3] @ ijk.T).T + aff[:3, 3]
-    d = pts - p0[None, :]
-    w = d @ ax
-    rd = np.linalg.norm(d - w[:, None] * ax[None, :], axis=1)
-    sel = (rd <= pad) & (w >= -rho) & (w < t_max)
-    if not bool(sel.any()):
-        return False
-    b = bone_arr[kk.ravel()[sel], jj.ravel()[sel], ii.ravel()[sel]]
-    ws = w[sel]
-    if not bool(b.any()) or bool(b.all()):
-        return False
-    return bool(ws[b].min() < ws[~b].max())
 
 
 def implant_sinus_first_floor_protrusion_upper_bound_mm(
@@ -1189,11 +1148,8 @@ def implant_sinus_first_floor_protrusion_upper_bound_mm(
         raise SinusError("no certified bone interval on the implant cylinder — fail closed")
     a0, b0 = runs[0]
     spacing_min = float(min(np.linalg.norm(aff[:3, k]) for k in range(3)))
-    if a0 > 1e-9 and (
-        _bone_before_nonbone_in_cylinder(bone_arr, aff, p0, ax, radius, rho, min(length, a0 + rho))
-        or _first_floor_alternation(
-            bone_arr, aff, p0, ax, radius, min(length, a0 + 2.0 * rho), rho, spacing_min
-        )
+    if a0 > 1e-9 and _first_floor_alternation(
+        bone_arr, aff, p0, ax, radius, min(length, a0 + rho), rho, spacing_min
     ):
         out = float(length)
     elif b0 >= length - 1e-12:
