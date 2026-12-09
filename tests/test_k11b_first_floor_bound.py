@@ -219,3 +219,65 @@ def test_pocket_fuzz_seeds_no_violation():
             if thin:
                 continue  # bone roof thinner than one voxel above the pocket: assumption G
             assert ub is None or ub >= gt - 1e-6, (seed, ub, gt)
+
+
+# --- K11c regressions (external audit counterexamples) ---
+def test_k11c_step_edge_between_lines_not_underestimated():
+    """Bone starts at z=0 for x<0.25 and z=1 elsewhere (1 mm grid); the axis (0.1,0,sqrt(.99))
+    crosses the step wall at x=0.25: a ray through (0.25,0,0.5) leaves bone at t~0.52, so
+    GT >= 8.4775. Probe lines 0.5 mm apart missed it (bound 0.0)."""
+    n = 32
+    aff = np.diag([1.0, 1.0, 1.0, 1.0])
+    aff[:3, 3] = [-15.25, -15.0, -10.5]
+    vol = Volume(data=np.zeros((n, n, n), np.float32), affine=aff, spacing=(1.0,) * 3, series_uid="k11c")
+    K, J, I = np.meshgrid(*(np.arange(n),) * 3, indexing="ij")
+    P = np.stack([I, J, K], -1).reshape(-1, 3) * 1.0 + aff[:3, 3]
+    bone = np.where(P[:, 0] < 0.25, P[:, 2] >= 0.0, P[:, 2] >= 1.0).reshape(n, n, n)
+    ax = (0.1, 0.0, math.sqrt(0.99))
+    ub = implant_sinus_first_floor_protrusion_upper_bound_mm(
+        bone, vol, platform_lps=(0.0, 0.0, 0.0), axis_lps=ax, length_mm=9.0, radius_mm=2.0, bone_affine=aff
+    )
+    assert ub >= 8.4775 - 1e-9
+
+
+def test_k11c_rbh_lower_bound_not_skipping_a_one_voxel_hole():
+    """1 mm grid, bone z=0..6 except voxel (0,0,1) (in the sinus mask). Ray from (0.49,0.49,0):
+    the mask sees the hole, the interpolated display trace jumps over it and the old lower bound
+    picked the later run [2,6] (~4 mm) although continuous bone is 1 mm long."""
+    from ivn.sinus import residual_bone_height
+
+    n = 12
+    aff = np.diag([1.0, 1.0, 1.0, 1.0])
+    aff[:3, 3] = [-5.0, -5.0, -3.0]
+    vol = Volume(data=np.zeros((n, n, n), np.float32), affine=aff, spacing=(1.0,) * 3, series_uid="k11c")
+    for hole in ((0, 0, 1), (1, 1, 1)):
+        bone = np.zeros((n, n, n), bool)
+        sinus = np.zeros((n, n, n), bool)
+        bone[3:10, :, :] = True
+        hk = (hole[2] + 3, hole[1] + 5, hole[0] + 5)
+        bone[hk] = False
+        sinus[hk] = True
+        sinus[10:, :, :] = True
+        res = residual_bone_height(
+            bone, sinus, vol, site_lps=(0.49, 0.49, 0.0), axis_lps=(0.0, 0.0, 1.0),
+            error_budget_mm=0.0, bone_affine=aff, sinus_affine=aff,
+        )
+        assert res.rbh_lower_bound_mm is None or res.rbh_lower_bound_mm <= 1.0 + 1e-6
+
+
+def test_k11c_gt_oracle_uses_cylinder_edge():
+    """Slab floor z=4, axis (0.28,0,0.96) normalised, L=9, r=2, platform at the origin:
+    true first floor over the cylinder cross-section (perpendicular to the AXIS) is 5.417 mm,
+    the old oracle (offsets perpendicular to the slab normal) gave 4.833."""
+    ax = np.array([0.28, 0.0, 0.96])
+    ax /= np.linalg.norm(ax)
+    h2 = np.array([0.0, 1.0, 0.0])
+    ua = np.cross(ax, h2)
+    ua /= np.linalg.norm(ua)
+    va = np.cross(ax, ua)
+    best = 0.0
+    for rr in np.linspace(0.0, 2.0, 21):
+        for a in np.linspace(0, 2 * np.pi, 360, endpoint=False):
+            off = rr * (math.cos(a) * ua + math.sin(a) * va)
+            best = max(best, 9.0 - (4.0 - off[2]) / ax[2])
+    assert best == pytest.approx(5.417, abs=2e-3)
