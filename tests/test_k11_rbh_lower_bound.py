@@ -16,7 +16,6 @@ from ivn.geom.dicom_io import Volume
 from ivn.sinus import (
     ResidualBoneHeightResult,
     SinusError,
-    implant_sinus_protrusion_mm,
     implant_sinus_protrusion_upper_bound_mm,
     residual_bone_height,
 )
@@ -95,19 +94,60 @@ def test_regression_display_rbh_can_exceed_ground_truth():
     assert worst > 0.01
 
 
-def test_protrusion_upper_bound_is_conservative():
-    sp = (0.3, 0.3, 0.3)
-    res, n = _slab(sp, 0.0, 2.0, 6.0)
-    plat = np.array([0.0, 0.0, 2.0])
-    length = 8.0  # true bone top at z = 8.0 -> true protrusion 0.0 at length 8; use 9 -> 1.0
-    for length in (7.0, 8.0, 9.0, 10.0):
-        gt = max(0.0, length - 6.0)
-        ub = implant_sinus_protrusion_upper_bound_mm(res, plat, (0, 0, 1), length)
-        base = implant_sinus_protrusion_mm(res, plat, (0, 0, 1), length)
+def _cyl_case(sp, floor_deg, offset, radius, length, azim, seed_off):
+    vol, aff, X = _grid(sp, seed_off)
+    th = math.radians(floor_deg)
+    nf = np.array([math.sin(th) * math.cos(azim), math.sin(th) * math.sin(azim), math.cos(th)])
+    p0 = np.array([offset, 0.0, 5.0])
+    a = np.array([0.0, 0.0, 1.0])
+    na = float(nf @ a)
+    c = float(nf @ p0) + 8.0 * na  # floor plane nf . x = c crosses the axis at t = 8
+    bone = (X[..., 2] >= 6.0) & (X @ nf <= c)
+    perp = float(np.linalg.norm(nf - na * a))
+    t_star = (c - float(nf @ p0) - radius * perp) / na  # analytic bone-contained length
+    return vol, aff, bone, p0, a, max(0.0, length - t_star), max(0.0, length - (c - float(nf @ p0)) / na)
+
+
+@pytest.mark.parametrize("sp", [(0.3, 0.3, 0.3), (0.5, 0.5, 0.5), (0.3, 0.25, 0.4)])
+@pytest.mark.parametrize("floor_deg", [0.0, 25.0, 60.0])
+@pytest.mark.parametrize("offset", [0.0, 4.0])
+def test_protrusion_upper_bound_offset_platform_sloping_floor(sp, floor_deg, offset):
+    # K11R F1: platform laterally offset from any measurement ray, sloping floor, radius.
+    for azim in (0.0, 1.0, 3.0):
+        vol, aff, bone, p0, a, gt_edge, gt_axis = _cyl_case(
+            sp, floor_deg, offset, 2.0, 12.0, azim, (0.1 * sp[0], -0.2 * sp[1], 0.3 * sp[2])
+        )
+        ub = implant_sinus_protrusion_upper_bound_mm(
+            bone, vol, platform_lps=tuple(p0), axis_lps=tuple(a), length_mm=12.0,
+            radius_mm=2.0, bone_affine=aff,
+        )
         assert math.isfinite(ub)
-        assert ub >= gt - 1e-9
-        assert ub >= base - 1e-12
-    assert implant_sinus_protrusion_upper_bound_mm(None, plat, (0, 0, 1), 8.0) is None
+        assert ub >= gt_edge - 1e-9 >= gt_axis - 1e-9 - 1e-6 or ub >= gt_edge - 1e-9
+        assert ub >= gt_axis - 1e-9
+        assert ub <= 12.0 + 1e-9
+
+
+def test_protrusion_upper_bound_fail_closed():
+    sp = (0.5, 0.5, 0.5)
+    vol, aff, X = _grid(sp)
+    bone = np.zeros(vol.data.shape, dtype=bool)
+    with pytest.raises(SinusError):
+        implant_sinus_protrusion_upper_bound_mm(
+            bone, vol, platform_lps=(0, 0, 3.0), axis_lps=(0, 0, 1.0), length_mm=8.0,
+            radius_mm=2.0, bone_affine=aff,
+        )
+    bone[:] = X[..., 2] >= 1.0
+    with pytest.raises(SinusError):  # cylinder leaves FOV
+        implant_sinus_protrusion_upper_bound_mm(
+            bone, vol, platform_lps=(11.5, 0, 3.0), axis_lps=(0, 0, 1.0), length_mm=8.0,
+            radius_mm=2.0, bone_affine=aff,
+        )
+    for bad in (float("nan"), -1.0):
+        with pytest.raises(SinusError):
+            implant_sinus_protrusion_upper_bound_mm(
+                bone, vol, platform_lps=(0, 0, 3.0), axis_lps=(0, 0, 1.0), length_mm=8.0,
+                radius_mm=bad, bone_affine=aff,
+            )
 
 
 def test_thin_plate_not_certifiable_fails_closed_for_bound():
@@ -125,8 +165,6 @@ def test_thin_plate_not_certifiable_fails_closed_for_bound():
     assert res.rbh_lower_bound_mm is None
     assert res.rbh_lower_bound_after_budget_mm is None
     assert res.provenance["rbh_lower_bound_certified"] is False
-    with pytest.raises(SinusError):
-        implant_sinus_protrusion_upper_bound_mm(res, (0.0, 0.0, 3.0), (0, 0, 1), 8.0)
 
 
 def test_hand_built_result_has_no_bound():
@@ -136,5 +174,4 @@ def test_hand_built_result_has_no_bound():
         site_lps=(0.0, 0.0, 0.0), axis_lps=(0.0, 0.0, 1.0),
     )
     assert r.rbh_lower_bound_mm is None
-    with pytest.raises(SinusError):
-        implant_sinus_protrusion_upper_bound_mm(r, (0.0, 0.0, 0.0), (0, 0, 1), 8.0)
+    assert r.sinus_floor_lower_bound_point_lps is None
