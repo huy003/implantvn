@@ -1,5 +1,5 @@
 # K1 DONE — DICOM ingestion (synthetic; chưa Windows, chưa ca thật)
-Nhánh wp/K1. Sửa: ivn/geom/dicom_io.py, dicom_write.py (chỉ thêm write_multiframe_ct), pipeline.py; test mới tests/geom/test_dicom_ingest_k1.py (27); docs/knowledge/K1.md (7 câu).
+Nhánh wp/K1. Sửa: ivn/geom/dicom_io.py, dicom_write.py (chỉ thêm write_multiframe_ct), pipeline.py; test mới tests/geom/test_dicom_ingest_k1.py (37); docs/knowledge/K1.md (7 câu).
 - Mọi lỗi đọc -> IngestError (tag thiếu, pixel_array, codec: nêu Transfer Syntax + gói cần cài, không tự cài).
 - Bỏ qua DICOMDIR/SR/PR/PDF/non-DICOM, ghi provenance["skipped_files"]; list_series() + load_series(series_uid=); >1 series không chọn -> IngestError liệt kê.
 - Kiểm Image Pixel, MONOCHROME1 (không đảo giá trị; cờ display_inverted), rescale từng lát, intensity_unit HU/unknown + căn cứ.
