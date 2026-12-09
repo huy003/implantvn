@@ -38,7 +38,11 @@ from ivn.mesh_qc import MeshError
 __all__ = [
     "MeshOffsetError",
     "MeshOffsetResult",
+    "SignedDistanceGrid",
     "offset_mesh",
+    "signed_distance_grid",
+    "iso_surface_closed",
+    "validate_closed_mesh",
     "unsigned_distance_to_mesh",
     "MAX_VOXELS_DEFAULT",
     "MAX_PAIR_EVALS_DEFAULT",
@@ -531,6 +535,100 @@ def _closed_manifold_stats(f: np.ndarray, nv: int):
     return closed, int(used - dkey.shape[0] // 2 + f.shape[0])
 
 
+
+def _signed_field(tri, origin, s, shape, w, max_pair_evals):
+    """phi float32 = (+/-) khoảng cách chính xác tới mặt, chặn ở ``w`` (xa hơn ``w`` giữ ±w); âm = trong."""
+    d2, n_band = _band_distance2(tri, origin, s, shape, w, max_pair_evals)
+    inside = _inside_by_winding(tri, origin, s, shape, d2)
+    phi = np.sqrt(d2.astype(np.float64)).astype(np.float32)
+    phi[inside] *= -1.0
+    return phi, n_band
+
+
+def iso_surface_closed(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: str = "iso-surface rỗng"):
+    """Mặt phi = 0 (phi < 0 = trong) của trường lưới: đẩy phi == 0 sang phía ngoài, marching tets, gộp đỉnh,
+    kiểm kín/đa tạp/Euler. Trả ``(vertices, faces, is_closed, euler)`` (hệ lưới, gốc ``origin``); sai -> raise.
+
+    Sửa ``phi`` tại chỗ (ca phi == 0). Yêu cầu: phi hữu hạn; mọi nút biên lưới phi > 0 (mặt phải nằm gọn
+    trong lưới, nếu không mặt hở -> bị từ chối ở bước kiểm kín).
+    """
+    s = float(spacing_mm)
+    org = np.asarray(origin, dtype=np.float64)
+    tie = phi == 0
+    if np.any(tie):
+        phi[tie] = np.float32(_TIE_EPS * s)
+    if not np.all(np.isfinite(phi)):
+        raise MeshOffsetError("SDF chứa giá trị không hữu hạn")
+    verts, fcs = _extract_isosurface(phi, s, org)
+    if fcs.shape[0] == 0:
+        raise MeshOffsetError(empty_msg)
+    verts, fcs = _weld(verts, fcs, _WELD_TOL * s)
+    if fcs.shape[0] == 0:
+        raise MeshOffsetError("iso-surface rỗng sau khi gộp đỉnh")
+    closed, euler = _closed_manifold_stats(fcs, verts.shape[0])
+    if not closed:
+        raise MeshOffsetError("iso-surface không kín/không đa tạp (bất thường): từ chối kết quả")
+    _check_euler(fcs, verts.shape[0])
+    return verts, fcs, closed, euler
+
+
+def validate_closed_mesh(vertices: Any, faces: Any):
+    """Kiểm mesh kín, định hướng nhất quán, không suy biến, pháp tuyến ra ngoài. Trả ``(v, f, volume)``."""
+    v, f, vol, _ = _check_closed_mesh(vertices, faces)
+    return v, f, vol
+
+
+@dataclass(frozen=True)
+class SignedDistanceGrid:
+    phi: np.ndarray                 # (nx, ny, nz) float32; âm = trong; |phi| chặn ở band_mm
+    origin: Tuple[float, float, float]
+    spacing_mm: float
+    band_mm: float
+    n_band_voxels: int
+
+
+def signed_distance_grid(
+    vertices: Any,
+    faces: Any,
+    *,
+    origin: Any,
+    shape: Any,
+    spacing_mm: float,
+    band_mm: float,
+    max_voxels: int = MAX_VOXELS_DEFAULT,
+    max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT,
+) -> SignedDistanceGrid:
+    """SDF của mesh kín trên lưới đều tùy ý (gốc ``origin``, ``shape`` nút, bước ``spacing_mm``).
+
+    Cùng lõi với :func:`offset_mesh` (khoảng cách chính xác tới tam giác trong ``band_mm`` + dấu bằng số quấn
+    3 trục). Nút xa mặt hơn ``band_mm`` nhận ±band_mm. Lưới có thể chỉ phủ một phần mesh (số quấn vẫn đúng vì
+    dùng toàn bộ tam giác). Fail closed như ``offset_mesh``.
+    """
+    s = _scalar(spacing_mm, "spacing_mm")
+    w = _scalar(band_mm, "band_mm")
+    if s <= 0.0 or w <= 0.0:
+        raise MeshOffsetError("spacing_mm và band_mm phải > 0")
+    o = np.asarray(origin, dtype=np.float64).reshape(-1)
+    if o.shape != (3,) or not np.all(np.isfinite(o)):
+        raise MeshOffsetError("origin: cần 3 số hữu hạn")
+    try:
+        sh = tuple(int(x) for x in shape)
+    except (TypeError, ValueError) as exc:
+        raise MeshOffsetError("shape: cần 3 số nguyên") from exc
+    if len(sh) != 3 or min(sh) < 3:
+        raise MeshOffsetError("shape: cần 3 số nguyên >= 3")
+    for nm, val in (("max_voxels", max_voxels), ("max_pair_evals", max_pair_evals)):
+        if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)) or not math.isfinite(float(val)) \
+                or int(val) != val or int(val) <= 0:
+            raise MeshOffsetError(f"{nm}: cần số nguyên hữu hạn > 0")
+    n_vox = float(sh[0]) * float(sh[1]) * float(sh[2])
+    if n_vox > float(max_voxels):
+        raise MeshOffsetError(f"lưới {n_vox:.3g} nút vượt giới hạn bộ nhớ {int(max_voxels)}: tăng spacing_mm")
+    v, f, _, _ = _check_closed_mesh(vertices, faces)
+    phi, n_band = _signed_field(v[f], o, s, sh, w, int(max_pair_evals))
+    return SignedDistanceGrid(phi, (float(o[0]), float(o[1]), float(o[2])), s, w, n_band)
+
+
 # ---------------------------------------------------------------------------
 # API
 # ---------------------------------------------------------------------------
@@ -584,32 +682,12 @@ def offset_mesh(
     origin = lo.astype(np.float64)
     tri = v[f]
 
-    d2, n_band = _band_distance2(tri, origin, s, shape, w, int(max_pair_evals))
-
-    inside = _inside_by_winding(tri, origin, s, shape, d2)
-
-    phi = np.sqrt(d2.astype(np.float64)).astype(np.float32)
-    phi[inside] *= -1.0
-    del d2, inside
+    phi, n_band = _signed_field(tri, origin, s, shape, w, int(max_pair_evals))
     phi -= np.float32(d)
-    tie = phi == 0
-    if np.any(tie):
-        phi[tie] = np.float32(_TIE_EPS * s)
-    if not np.all(np.isfinite(phi)):
-        raise MeshOffsetError("SDF chứa giá trị không hữu hạn")
-
-    verts, fcs = _extract_isosurface(phi, s, origin)
-    if fcs.shape[0] == 0:
-        raise MeshOffsetError(
-            "iso-surface rỗng: offset âm vượt bề dày mesh hoặc spacing_mm quá thô so với |offset|"
-        )
-    verts, fcs = _weld(verts, fcs, _WELD_TOL * s)
-    if fcs.shape[0] == 0:
-        raise MeshOffsetError("iso-surface rỗng sau khi gộp đỉnh")
-    closed, euler = _closed_manifold_stats(fcs, verts.shape[0])
-    if not closed:
-        raise MeshOffsetError("iso-surface không kín/không đa tạp (bất thường): từ chối kết quả")
-    _check_euler(fcs, verts.shape[0])
+    verts, fcs, closed, euler = iso_surface_closed(
+        phi, s, origin,
+        empty_msg="iso-surface rỗng: offset âm vượt bề dày mesh hoặc spacing_mm quá thô so với |offset|",
+    )
     a, b, c = verts[fcs[:, 0]], verts[fcs[:, 1]], verts[fcs[:, 2]]
     out_vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
     area2 = np.linalg.norm(np.cross(b - a, c - a), axis=1)
