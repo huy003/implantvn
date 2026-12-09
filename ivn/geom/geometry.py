@@ -795,6 +795,63 @@ def implant_surface_points(imp: Implant, step_mm: float = 0.1) -> np.ndarray:
     return np.concatenate([side.reshape(-1, 3), caps])
 
 
+_DEFAULT_SURFACE_STEP_MM = 0.1
+
+
+def implant_surface_sampling_bound_mm(imp: Implant, step_mm: float = _DEFAULT_SURFACE_STEP_MM) -> float:
+    """Cận trên (mm) khoảng cách từ MỌI điểm trên bề mặt envelope tới điểm mẫu gần nhất của
+    ``implant_surface_points(imp, step_mm)``.
+
+    Tính đúng theo lưới lấy mẫu thật (không dùng ``step_mm`` suông): thân trụ có bước dọc trục
+    ``aL = L / (nL - 1)`` và cung chu vi ``2*pi*r / n_ang``; mặt đáy/mặt trên có bước hướng kính
+    ``r / (nr - 1)`` và cung chu vi ngoài cùng. Một điểm bất kỳ trên ô lưới lệch nhiều nhất nửa
+    mỗi bước theo hai hướng, khoảng cách Euclid <= ``sqrt((a/2)^2 + (arc/2)^2)`` (dây cung <= cung).
+    Vì khoảng cách tới bất kỳ tập nào là 1-Lipschitz, min trên mẫu vượt min trên bề mặt thật
+    không quá cận này.
+    """
+    step = _validate_positive_float(step_mm, "step_mm")
+    _, _, _, length, diameter = _validate_implant(imp)
+    r = diameter / 2.0
+    n_ang = max(24, int(2 * np.pi * r / step))
+    arc = 2.0 * np.pi * r / n_ang
+    a_len = length / (max(2, int(length / step) + 1) - 1)
+    a_rad = r / (max(2, int(r / step) + 1) - 1)
+    side = 0.5 * math.hypot(a_len, arc)
+    cap = 0.5 * math.hypot(a_rad, arc)
+    return float(max(side, cap))
+
+
+def mask_discretization_bound_mm(spacing: tuple[float, float, float]) -> float:
+    """Cận rời rạc hóa (mm) trừ khỏi khoảng cách EDT-nội-suy để được cận dưới bảo thủ.
+
+    ``K = ||spacing|| = 2 * (1/2 * ||spacing||)`` gồm hai nửa-đường-chéo-voxel ``rho``:
+    1. Biên mask: mỗi voxel mask là ô hộp bán kính ngoại tiếp ``rho`` quanh tâm, nên khoảng cách
+       tới hợp các ô ``>= d_tâm - rho`` (``d_tâm`` = khoảng cách tới tâm voxel gần nhất).
+    2. Nội suy tam tuyến tính EDT: ``E`` (EDT tại tâm voxel) là 1-Lipschitz nên
+       ``P(p) = sum w_i E(v_i) <= d_tâm(p) + sum w_i |p - v_i|`` và
+       ``sum w_i |p - v_i| <= sqrt(sum w_i |p - v_i|^2) = sqrt(sum_a t_a (1 - t_a) s_a^2) <= rho``
+       (Jensen; ``t_a(1-t_a) <= 1/4``). Vậy ``d_tâm(p) >= P(p) - rho``.
+    """
+    sx, sy, sz = spacing
+    return float(math.sqrt(sx * sx + sy * sy + sz * sz))
+
+
+def conservative_clearance_bound_mm(
+    imp: Implant,
+    spacing: tuple[float, float, float],
+    step_mm: float = _DEFAULT_SURFACE_STEP_MM,
+) -> float:
+    """Tổng cận trừ khỏi ``min(EDT nội suy)`` trên mẫu bề mặt: rời rạc hóa mask + lấy mẫu implant.
+
+    ``value = min(D_P(mẫu)) - K - s_c <= khoảng cách thật tới hợp ô voxel của mask`` (xem
+    ``mask_discretization_bound_mm`` và ``implant_surface_sampling_bound_mm``). Một nguồn sự thật
+    dùng chung cho ``clearance_to_structure`` và ``ivn.geom.batch.BatchClearanceEvaluator``.
+    """
+    return float(
+        mask_discretization_bound_mm(spacing) + implant_surface_sampling_bound_mm(imp, step_mm)
+    )
+
+
 def _slice_separable_edt_on_bbox(
     struct_mask: np.ndarray,
     q_k0: int,
@@ -1036,12 +1093,16 @@ def clearance_to_structure(
     surface_hit = _sample_mask_order0_hit(struct_mask, ijk)
     interior_hit = _structure_inside_implant(imp, struct_mask, vol)
     collision = bool(surface_hit or interior_hit)
-    half_voxel = 0.5 * max(vol.spacing)
-    measured = 0.0 if collision else max(0.0, float(d.min() - half_voxel))
+    half_voxel = 0.5 * max(vol.spacing)  # đại lượng báo cáo (không đổi); phần trừ thật là cận bảo thủ
+    bound = conservative_clearance_bound_mm(imp, vol.spacing, _DEFAULT_SURFACE_STEP_MM)
+    measured = 0.0 if collision else max(0.0, float(d.min() - bound))
     k = int(np.argmin(d))
     return {
         "type": f"clearance_{structure_name}",
-        "definition": "min distance implant envelope surface -> structure mask surface (EDT, LPS mm)",
+        "definition": (
+            "conservative lower bound of min distance implant envelope surface -> structure mask "
+            "(EDT minus ||spacing|| minus surface-sampling bound, LPS mm)"
+        ),
         "value_mm": round(measured, 3),
         "collision": collision,
         "interior_overlap": bool(interior_hit),
