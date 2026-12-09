@@ -152,7 +152,6 @@ def test_clearance_parallel_axis():
     d, ri = 6.0, 2.0
     c = implant_canal_clearance_mm(
         STRAIGHT, platform_lps=[d, -5, 0], axis=[0, 1, 0], length_mm=10, radius_mm=ri,
-        canal_step_mm=0.5,
     )
     assert c.clearance_mm == pytest.approx(d - ri - 1.25, abs=1e-9)
     assert c.centerline_distance_mm == pytest.approx(d)
@@ -163,7 +162,6 @@ def test_clearance_perpendicular_skew():
     # implant dọc x ở y=3, z=5 (cách ống 5 theo z): lateral, điểm gần nhất ở thân
     c = implant_canal_clearance_mm(
         STRAIGHT, platform_lps=[-4, 3, 5], axis=[1, 0, 0], length_mm=8, radius_mm=1.0,
-        canal_step_mm=0.5,
     )
     assert c.clearance_mm == pytest.approx(5.0 - 1.0 - 1.25, abs=1e-9)
     assert c.exactness == "exact_lateral"
@@ -174,7 +172,6 @@ def test_clearance_perpendicular_skew():
 def test_clearance_penetration_negative():
     c = implant_canal_clearance_mm(
         STRAIGHT, platform_lps=[1.0, -5, 0], axis=[0, 1, 0], length_mm=10, radius_mm=1.0,
-        canal_step_mm=0.5,
     )
     assert c.clearance_mm == pytest.approx(1.0 - 1.0 - 1.25)
     assert c.collides
@@ -186,9 +183,8 @@ def test_clearance_end_cap_is_conservative():
     ring = CanalPath([[-20, 10, 0], [20, 10, 0]], 1.0)  # dọc x tại y=10
     c = implant_canal_clearance_mm(
         ring, platform_lps=[0, -10, 0], axis=[0, 1, 0], length_mm=10, radius_mm=2.0,
-        canal_step_mm=0.5,
     )
-    assert c.exactness == "conservative_end_cap"
+    assert c.exactness == "lower_bound_end_cap"
     # đáp án giải tích: khoảng cách tâm apex->trục = 0 (apex ở y=0) => 10 - 2 - 1 = 7
     assert c.clearance_mm == pytest.approx(7.0, abs=1e-6)
     # khoảng cách thật của mặt phẳng đầu (phẳng) tới ống: 10 - 1 = 9 >= 7
@@ -204,42 +200,48 @@ def test_clearance_curved_canal_analytic():
     base = 20.0 * u
     c = implant_canal_clearance_mm(
         canal, platform_lps=base - [0, 0, 4], axis=[0, 0, 1], length_mm=8, radius_mm=1.5,
-        canal_step_mm=0.2,
     )
-    assert c.clearance_mm == pytest.approx(5.0 - 1.5 - 1.2, abs=2e-3)
-    assert c.clearance_conservative_mm <= c.clearance_mm
+    exact = 5.0 - 1.5 - 1.2
+    assert c.clearance_mm <= exact + 2e-3          # cận dưới bảo thủ
+    assert c.clearance_mm >= exact - 0.03
+    assert c.clearance_estimate_mm >= c.clearance_mm
 
 
 def test_clearance_tapered_implant_matches_dense_bruteforce():
     canal = CanalPath(_arc_pts(9, R=12) + [0, 0, 0], [1.0, 1.1, 1.2, 1.3, 1.3, 1.2, 1.1, 1.0, 1.0])
     kw = dict(platform_lps=[5.0, 8.0, 6.0], axis=[0.2, -0.3, -0.93], length_mm=10.0,
               radius_mm=2.0, apex_radius_mm=1.2)
-    c = implant_canal_clearance_mm(canal, canal_step_mm=0.05, **kw)
+    c = implant_canal_clearance_mm(canal, **kw)
     # brute force: lưới (λ, s) mịn
     ax = np.array(kw["axis"]) / np.linalg.norm(kw["axis"])
-    s = canal.sample(0.05)
+    bp, brad, _, _ = canal.bounded_polyline(0.002, conservative=False)
+    class _S:  # điểm giữa các mẫu mịn + bán kính (max hai đầu)
+        points = 0.5 * (bp[:-1] + bp[1:])
+        radii = brad
+    s = _S
     lam = np.linspace(0, 1, 401)
     a = np.array(kw["platform_lps"])[None] + lam[:, None] * ax * 10.0
     ri = 2.0 + lam * (1.2 - 2.0)
     dist = np.linalg.norm(a[:, None, :] - s.points[None], axis=2)
     brute = (dist - ri[:, None] - s.radii[None]).min()
     assert c.clearance_mm <= brute + 1e-9
-    assert c.clearance_mm == pytest.approx(brute, abs=5e-3)
+    assert c.clearance_mm >= brute - 0.03
+    assert c.exactness == "lower_bound"
 
 
 def test_clearance_from_implant_and_validation():
     imp = Implant(entry_lps=(6.0, -5.0, 0.0), apex_lps=(6.0, 5.0, 0.0), diameter_mm=4.0)
-    c = implant_canal_clearance_from_implant(STRAIGHT, imp, canal_step_mm=0.5)
+    c = implant_canal_clearance_from_implant(STRAIGHT, imp)
     assert c.clearance_mm == pytest.approx(6.0 - 2.0 - 1.25)
     with pytest.raises(GeometryError):
         implant_canal_clearance_mm(STRAIGHT, platform_lps=[0, 0, 0], axis=[0, 0, 0], length_mm=5,
-                                   radius_mm=1, canal_step_mm=0.5)
+                                   radius_mm=1)
     with pytest.raises(GeometryError):
         implant_canal_clearance_mm(STRAIGHT, platform_lps=[0, 0, 0], axis=[1, 0, 0], length_mm=-5,
-                                   radius_mm=1, canal_step_mm=0.5)
+                                   radius_mm=1)
     with pytest.raises(GeometryError):
         implant_canal_clearance_mm(STRAIGHT, platform_lps=[np.nan, 0, 0], axis=[1, 0, 0],
-                                   length_mm=5, radius_mm=1, canal_step_mm=0.5)
+                                   length_mm=5, radius_mm=1)
 
 
 # ---------------------------------------------------------------- centerline từ mask
@@ -298,19 +300,20 @@ def test_centerline_arc_tube_and_comparison_with_edt_clearance():
     tube_from_path = canal_to_labelmap(path, lm, allow_clip=True)
     imp = Implant(entry_lps=(12.0, 12.0, 6.0), apex_lps=(12.0, 12.0, -2.0), diameter_mm=3.0)
     old = clearance_to_structure(imp, lm, vol, error_budget_mm=0.0, structure_name="canal")
-    new = implant_canal_clearance_from_implant(path, imp, canal_step_mm=0.1)
+    new = implant_canal_clearance_from_implant(path, imp)
     ana_dist = math.hypot(12, 12) - R  # tâm implant cách cung theo hướng xuyên tâm
     ana = ana_dist - 1.5 - r
-    assert abs(new.clearance_mm - ana) <= sp
+    assert new.clearance_mm <= ana                 # from_mask: bảo thủ, không bao giờ cao hơn thật
+    assert new.clearance_mm >= ana - 3 * sp        # nhưng không quá thô
     assert abs(old["value_mm"] - ana) <= 1.5 * sp
-    assert abs(new.clearance_mm - old["value_mm"]) <= 2 * sp
+    assert new.clearance_mm <= old["value_mm"] + 1e-9
     assert tube_from_path.data.sum() > 0
     # va chạm: cách cũ kẹp về 0, cách mới trả giá trị âm (độ sâu xuyên)
     imp2 = Implant(entry_lps=(8.0, 8.0, 6.0), apex_lps=(8.0, 8.0, -2.0), diameter_mm=3.0)
     old2 = clearance_to_structure(imp2, lm, vol, error_budget_mm=0.0, structure_name="canal")
-    new2 = implant_canal_clearance_from_implant(path, imp2, canal_step_mm=0.1)
+    new2 = implant_canal_clearance_from_implant(path, imp2)
     assert old2["collision"] and old2["value_mm"] == 0.0
-    assert new2.clearance_mm == pytest.approx(math.hypot(8, 8) - R - 1.5 - r, abs=sp)
+    assert new2.clearance_mm <= math.hypot(8, 8) - R - 1.5 - r + 1e-9
     assert new2.collides
 
 
@@ -334,3 +337,123 @@ def test_centerline_fail_closed():
         centerline_from_mask(lm2, [-9, 0, 0], [9, 0, 0])
     with pytest.raises(GeometryError):
         centerline_from_mask(lm, [-9, 0, 0], [9, 0, 0], max_voxels=10)
+
+
+# ---------------------------------------------------------------- hồi quy K2R (cận dưới bảo thủ)
+def _fine_brute_gap(path, platform, axis, length, ri):
+    """Khoảng cách tham chiếu độc lập: lưới (λ, điểm cung) rất mịn trên spline (bán kính bảo thủ=ước lượng)."""
+    bp, brad, bound, _ = path.bounded_polyline(0.001, conservative=False)
+    ax = np.asarray(axis, float) / np.linalg.norm(axis)
+    lam = np.linspace(0, 1, 801)
+    a = np.asarray(platform, float)[None] + lam[:, None] * ax * length
+    best = np.inf
+    for chunk in np.array_split(np.arange(len(bp)), 20):
+        d = np.linalg.norm(a[:, None, :] - bp[chunk][None], axis=2)
+        best = min(best, (d - ri - brad[np.minimum(chunk, len(brad) - 1)][None]).min())
+    return best
+
+
+def test_k2r_s_curve_independent_of_any_caller_step():
+    th = np.linspace(0, 2 * np.pi, 9)
+    pts = np.column_stack([3 * th, 3 * np.sin(th), 0 * th])
+    path = CanalPath(pts, 1.0)
+    kw = dict(platform_lps=(pts[2, 0], pts[2, 1] - 6, 0), axis=(0, 1, 0), length_mm=6.0, radius_mm=1.0)
+    ref = _fine_brute_gap(path, kw["platform_lps"], kw["axis"], 6.0, 1.0)
+    c = implant_canal_clearance_mm(path, **kw)
+    assert c.clearance_mm <= ref + 1e-6
+    assert c.clearance_mm >= ref - 0.05
+    assert c.polyline_error_bound_mm <= 0.0101
+    # tol thô hơn vẫn là cận dưới
+    c2 = implant_canal_clearance_mm(path, polyline_tol_mm=0.2, **kw)
+    assert c2.clearance_mm <= ref + 1e-6 and c2.polyline_error_bound_mm <= 0.2001
+
+
+@pytest.mark.parametrize("tol", [0.002, 0.01, 0.05, 0.3])
+def test_k2r_arc_R10_convex_side_never_above_truth(tol):
+    th = np.linspace(0, np.pi, 5)
+    path = CanalPath(np.column_stack([10 * np.cos(th), 10 * np.sin(th), 0 * th]), 1.0)
+    kw = dict(platform_lps=(0, 20.0, 5.0), axis=(0, 0, -1), length_mm=10.0, radius_mm=1.0)
+    ref = _fine_brute_gap(path, kw["platform_lps"], kw["axis"], 10.0, 1.0)
+    c = implant_canal_clearance_mm(path, polyline_tol_mm=tol, **kw)
+    assert c.clearance_mm <= ref + 1e-6
+    assert ref - c.clearance_mm <= 3 * tol + 0.01
+    assert c.polyline_error_bound_mm <= tol * 1.0001
+
+
+def test_bound_is_proven_cubic_bound():
+    # độ lệch cung–polyline đo trực tiếp <= cận công bố
+    th = np.linspace(0, 2 * np.pi, 7)
+    path = CanalPath(np.column_stack([5 * np.cos(th), 5 * np.sin(th), th]), 1.0)
+    for tol in (0.3, 0.05, 0.01):
+        poly, _, bound, _ = path.bounded_polyline(tol)
+        fine = path.sample(0.01).points
+        # khoảng cách mỗi điểm cung tới polyline
+        d = np.full(len(fine), np.inf)
+        for a, b in zip(poly[:-1], poly[1:]):
+            ab = b - a
+            t = np.clip(((fine - a) @ ab) / (ab @ ab), 0, 1)
+            d = np.minimum(d, np.linalg.norm(fine - (a + t[:, None] * ab), axis=1))
+        assert d.max() <= bound + 1e-9 <= tol + 1e-9
+
+
+@pytest.mark.parametrize("spacing", [(0.3, 0.3, 0.3), (0.3, 0.4, 0.6), (0.5, 0.5, 1.0), (0.25, 0.25, 1.2)])
+@pytest.mark.parametrize("r", [1.0, 1.5, 2.5])
+def test_k2r_anisotropic_mask_clearance_is_lower_bound(spacing, r):
+    sx, sy, sz = spacing
+    shape = (int(32 / sz), int(32 / sy), int(40 / sx))
+    aff = _affine(spacing, (-20.0, -16.0, -16.0))
+    k, j, i = np.meshgrid(*[np.arange(n) for n in shape], indexing="ij")
+    xyz = (aff[:3, :3] @ np.stack([i, j, k]).reshape(3, -1)).T + aff[:3, 3]
+    a, b = np.array([-14.0, 0.0, 0.0]), np.array([14.0, 0.0, 0.0])
+    lm = LabelMap((_dist_to_segment(xyz, a, b) <= r).reshape(shape), aff)
+    path = centerline_from_mask(lm, [-12.0, 0, 0], [12.0, 0, 0])
+    for off_y, ri in ((r + 1.0 + 1.0, 1.0), (r + 3.0, 1.5)):
+        truth = off_y - ri - r  # trụ implant song song trục x
+        c = implant_canal_clearance_mm(
+            path, platform_lps=[-4, off_y, 0], axis=[1, 0, 0], length_mm=8.0, radius_mm=ri
+        )
+        assert c.clearance_mm <= truth + 1e-9, (spacing, r, c.clearance_mm, truth)
+        assert c.clearance_mm >= truth - 4 * max(spacing)  # bảo thủ nhưng không vô nghĩa
+    assert path.axis_error_mm >= max(spacing)
+    assert np.all(path.radii_upper_mm >= r - 1e-9)       # cận trên thật sự >= bán kính thật
+    assert np.all(path.conservative_radii_mm >= r)
+
+
+def test_rasterize_is_superset_of_true_tube():
+    r, sp = 2.0, 0.4
+    aff = _affine((sp,) * 3, (-10.0, -10.0, -10.0))
+    shape = (50, 50, 50)
+    a, b = np.array([-6.0, -1.0, 0.5]), np.array([6.0, 2.0, -0.5])
+    lm = canal_to_labelmap(CanalPath([a, b], r), (aff, shape))
+    k, j, i = np.meshgrid(*[np.arange(n) for n in shape], indexing="ij")
+    xyz = (aff[:3, :3] @ np.stack([i, j, k]).reshape(3, -1)).T + aff[:3, 3]
+    truth = (_dist_to_segment(xyz, a, b) <= r).reshape(shape)
+    assert not np.any(truth & ~lm.data)
+    # và thừa không đáng kể (< 3 % thể tích)
+    assert lm.data.sum() <= truth.sum() * 1.03
+
+
+def test_numeric_params_reject_bool_and_str():
+    P = CanalPath([[0, 0, 0], [10, 0, 0]], 1.0)
+    for bad in (True, "1", "1.0", b"1", None):
+        with pytest.raises(GeometryError):
+            P.sample(bad)
+        with pytest.raises(GeometryError):
+            CanalPath([[0, 0, 0], [10, 0, 0]], bad)
+        with pytest.raises(GeometryError):
+            implant_canal_clearance_mm(P, platform_lps=(5, 5, 0), axis=(0, -1, 0), length_mm=bad, radius_mm=1)
+        with pytest.raises(GeometryError):
+            implant_canal_clearance_mm(P, platform_lps=(5, 5, 0), axis=(0, -1, 0), length_mm=3, radius_mm=bad)
+        if bad is not None:  # None = "không có đường kính đáy" (trụ)
+            with pytest.raises(GeometryError):
+                implant_canal_clearance_mm(P, platform_lps=(5, 5, 0), axis=(0, -1, 0), length_mm=3,
+                                           radius_mm=1, apex_radius_mm=bad)
+        with pytest.raises(GeometryError):
+            implant_canal_clearance_mm(P, platform_lps=(5, 5, 0), axis=(0, -1, 0), length_mm=3,
+                                       radius_mm=1, polyline_tol_mm=bad)
+    with pytest.raises(GeometryError):
+        CanalPath([[0, 0, 0], [10, 0, 0]], 1.0, alpha=True)
+    with pytest.raises(GeometryError):
+        CanalPath([[False, 0, 0], [True, 0, 0]], 1.0)
+    with pytest.raises(GeometryError):
+        implant_canal_clearance_mm(P, platform_lps=("5", 5, 0), axis=(0, -1, 0), length_mm=3, radius_mm=1)
