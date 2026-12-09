@@ -78,7 +78,11 @@ def run_case(dicom_dir, *, min_wall_mm: float, error_budget_mm: float,
         "case_id": "IVN-SYNTH-001",
         "data_kind": "SYNTHETIC_PHANTOM" if synthetic else "UNVERIFIED_THRESHOLD_STANDIN",
         "source": {"cbct": vol.series_uid},
-        "volume": {"spacing_mm": vol.spacing, "shape_kji": list(shape), **vol.provenance},
+        # "volume" giữ đúng các khóa schema hiện hành (volume_spec, additionalProperties=false);
+        # provenance ingest đầy đủ (intensity_unit, skipped_files...) ở khóa riêng chờ Lead mở rộng schema.
+        "volume": {"spacing_mm": vol.spacing, "shape_kji": list(shape),
+                   **{k: vol.provenance[k] for k in ("n_slices", "frame", "sorted_by", "gray_values")}},
+        "_ingest_provenance": vol.provenance,
         "segmentation": {"method": "threshold stand-in (not AI)", "version": "phantom-threshold-v0", "review_status": "n/a synthetic"},
         "implant": {"diameter_mm": imp.diameter_mm, "length_mm": round(imp.length_mm, 3), "catalog_ref": imp.catalog_ref},
         "config": {"min_wall_mm": min_wall_mm, "error_budget_mm": error_budget_mm, "config_source": "DEMO VALUES — not clinical thresholds"},

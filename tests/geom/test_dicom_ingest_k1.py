@@ -363,7 +363,7 @@ def phantom_dir(tmp_path_factory):
 def test_run_case_accepts_synthetic_marker_and_refuses_unmarked(phantom_dir, tmp_path):
     cfg = dict(min_wall_mm=1.5, error_budget_mm=1.0)
     ok = run_case(phantom_dir, **cfg)
-    assert ok["data_kind"] == "SYNTHETIC_PHANTOM" and ok["volume"]["synthetic_marker"] is True
+    assert ok["data_kind"] == "SYNTHETIC_PHANTOM" and ok["_ingest_provenance"]["synthetic_marker"] is True
     for f in phantom_dir.iterdir():
         ds = pydicom.dcmread(f)
         ds.PatientID = "REAL-LOOKING-1"
