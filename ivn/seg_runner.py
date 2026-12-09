@@ -45,6 +45,7 @@ import numpy as np
 from .frames import FrameError, lps_to_ras_points, ras_to_lps_points
 from .geom.dicom_io import Volume
 from .geom.grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
+from .seg_post import SegPostError, filter_islands
 
 __all__ = [
     "CACHE_SCHEMA_VERSION",
@@ -59,6 +60,7 @@ __all__ = [
     "SegRunnerConfig",
     "SegmentationError",
     "SegmentationResult",
+    "apply_island_filter",
     "build_command",
     "build_subprocess_env",
     "compute_volume_hash",
@@ -90,6 +92,13 @@ VALID_DEVICES: frozenset[str] = frozenset({"auto", "cpu", "cuda", "mps"})
 RESOLVED_DEVICES: frozenset[str] = frozenset({"cpu", "cuda", "mps"})
 VALID_BACKENDS: frozenset[str] = frozenset({"nnunet_cli", "slicer_headless"})
 ISLAND_FILTER_EXCLUDED_LABELS: frozenset[int] = frozenset({5})
+HAZARD_LABEL_NAME_PARTS: tuple[str, ...] = ("canal", "nerve", "sinus")
+
+
+def _is_hazard_label_name(name: str) -> bool:
+    """Cấu trúc cần tránh (ống thần kinh, xoang) nhận diện theo TÊN; không bao giờ bị bớt voxel."""
+    low = name.lower()
+    return any(part in low for part in HAZARD_LABEL_NAME_PARTS)
 CACHE_SCHEMA_VERSION: str = "seg_runner.v1"
 REVIEW_STATUS_DRAFT_AI: str = "draft_ai"
 SINUS_NOT_SEGMENTED_WARNING: str = (
@@ -1301,7 +1310,7 @@ def _write_cache_atomic(
     return full_meta
 
 
-def run_segmentation(
+def _run_segmentation_core(
     vol: Volume,
     config: SegRunnerConfig,
     *,
@@ -1419,4 +1428,85 @@ def run_segmentation(
         from_cache=False,
         runtime_seconds=elapsed,
         metadata=result_metadata,
+    )
+
+
+def apply_island_filter(
+    result: SegmentationResult,
+    *,
+    min_volume_mm3: float,
+    connectivity: int = 26,
+) -> SegmentationResult:
+    """Opt-in: bỏ đảo nhỏ (< ``min_volume_mm3``) cho mọi nhãn TRỪ ``ISLAND_FILTER_EXCLUDED_LABELS``.
+
+    Ngưỡng do người gọi cấp (Slicer dùng 60 mm3 nhưng đó chỉ là tham chiếu, chưa hiệu chỉnh).
+    Trả ``SegmentationResult`` mới: ``island_filtered_labels`` ghi đúng các nhãn đã lọc,
+    ``island_filter_reports`` ghi báo cáo từng nhãn, ``review_status`` vẫn ``draft_ai``.
+    Cache (mask thô) không bị đụng.
+    """
+    if not isinstance(result, SegmentationResult):
+        raise SegmentationError(f"Expected SegmentationResult, got {type(result).__name__}")
+    new_labels: dict[str, LabelMap] = {}
+    reports: dict[str, Any] = {}
+    filtered: list[str] = []
+    new_warnings: list[str] = []
+    # Fail closed: bảng nhãn phải nhất quán với bảng DentalSegmentator và phủ mọi nhãn.
+    ids_by_name: dict[str, int] = {}
+    for lid, nm in result.label_ids.items():
+        if lid in DENTAL_SEGMENTATOR_LABELS and DENTAL_SEGMENTATOR_LABELS[lid] != nm:
+            raise SegmentationError(
+                f"label_ids mâu thuẫn: id {lid} = {nm!r}, bảng chuẩn = {DENTAL_SEGMENTATOR_LABELS[lid]!r}"
+            )
+        ids_by_name[nm] = lid
+    for name in result.labels:
+        if name not in ids_by_name:
+            raise SegmentationError(f"Nhãn {name!r} không có trong label_ids; không thể xác định an toàn (fail closed).")
+    for name, lm in result.labels.items():
+        hazard = _is_hazard_label_name(name) or ids_by_name[name] in ISLAND_FILTER_EXCLUDED_LABELS
+        if hazard:
+            new_labels[name] = lm
+            continue
+        try:
+            new_lm, rep = filter_islands(
+                lm, name, structure_role="support", min_volume_mm3=min_volume_mm3, connectivity=connectivity
+            )
+        except (SegPostError, GeometryError) as exc:
+            raise SegmentationError(f"Island filter failed for {name!r}: {exc}") from exc
+        new_labels[name] = new_lm
+        reports[name] = rep.to_dict()
+        filtered.append(name)
+        if rep.removed_voxels:
+            new_warnings.extend(rep.warnings)
+    meta = dict(result.metadata)
+    meta["island_filtered_labels"] = sorted(filtered)
+    meta["warnings"] = list(meta.get("warnings", [])) + new_warnings
+    meta["island_filter_reports"] = reports
+    meta["island_filter_params"] = {"min_volume_mm3": float(min_volume_mm3), "connectivity": connectivity}
+    meta["voxel_counts"] = {n: int(np.count_nonzero(l.data)) for n, l in new_labels.items()}
+    meta["review_status"] = REVIEW_STATUS_DRAFT_AI
+    return SegmentationResult(
+        labels=new_labels, label_ids=dict(result.label_ids), model_version=result.model_version,
+        device_used=result.device_used, input_sha256=result.input_sha256,
+        from_cache=result.from_cache, runtime_seconds=result.runtime_seconds, metadata=meta,
+    )
+
+
+def run_segmentation(
+    vol: Volume,
+    config: SegRunnerConfig,
+    *,
+    runner_fn: Callable[[Volume, str, SegRunnerConfig], Any] | None = None,
+    cuda_available: bool | Callable[[], bool] | None = None,
+    mps_available: bool | Callable[[], bool] | None = None,
+    island_filter_min_volume_mm3: float | None = None,
+    island_filter_connectivity: int = 26,
+) -> SegmentationResult:
+    """Như trước; thêm lọc đảo opt-in (mặc định None = không lọc, hành vi cũ)."""
+    res = _run_segmentation_core(
+        vol, config, runner_fn=runner_fn, cuda_available=cuda_available, mps_available=mps_available,
+    )
+    if island_filter_min_volume_mm3 is None:
+        return res
+    return apply_island_filter(
+        res, min_volume_mm3=island_filter_min_volume_mm3, connectivity=island_filter_connectivity,
     )
