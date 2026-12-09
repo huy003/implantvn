@@ -1,0 +1,417 @@
+"""Hình học sleeve (ống dẫn) máng hướng dẫn phẫu thuật + giao thức độ sâu khoan (WP K3).
+
+NGHIÊN CỨU, KHÔNG DÙNG LÀM MÁNG PHẪU THUẬT. Không có kích thước kit mặc định:
+mọi kích thước sleeve/kit là tham số bắt buộc, đọc từ tài liệu hãng/config có người duyệt.
+Fail closed: input lỗi -> :class:`GuideError`; không tính được -> None kèm lý do.
+
+Quy ước (tọa độ CBCT_LPS, mm; không đổi frame ở đây):
+- ``ImplantPlan.axis_lps`` là vector đơn vị hướng platform -> apex (đã xác minh trong
+  ``ivn.decision.model``: ``apex = platform + axis * length``). Gọi â = axis.
+- Hướng "coronal" (từ platform ra phía miệng) là -â. Sleeve nằm ở phía coronal.
+- ``SleeveSpec.offset_mm`` = khoảng cách dọc trục từ platform tới MẶT DƯỚI (apical) của
+  sleeve. Mặt dưới = platform - offset*â ; mặt trên = platform - (offset+height)*â.
+- Lip (nếu có) là vành bích đồng trục đặt NGAY TRÊN mặt trên sleeve, cao ``lip.height_mm``,
+  đường kính ``lip.diameter_mm`` > đường kính ngoài sleeve, cùng lỗ trong với sleeve.
+- Mặt tham chiếu của chốt chặn khoan = đỉnh lip (hoặc mặt trên sleeve nếu không lip).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Tuple
+
+import numpy as np
+
+from ivn.decision.model import ImplantPlan
+from ivn.mesh_io import write_stl_binary
+
+Vec3 = Tuple[float, float, float]
+
+_FIT_TOL_MM = 1e-9
+
+
+class GuideError(Exception):
+    """Input không hợp lệ hoặc không tính được (fail closed)."""
+
+
+def _num(x: object, name: str, *, positive: bool = True) -> float:
+    if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)):
+        raise GuideError(f"{name}: {x!r} phải là số hữu hạn")
+    v = float(x)
+    if not math.isfinite(v):
+        raise GuideError(f"{name}: {x!r} không hữu hạn")
+    if positive and v <= 0.0:
+        raise GuideError(f"{name}: {v} phải > 0")
+    if not positive and v < 0.0:
+        raise GuideError(f"{name}: {v} phải >= 0")
+    return v
+
+
+@dataclass(frozen=True)
+class LipSpec:
+    """Vành (flange) trên đỉnh sleeve. Cả hai trường bắt buộc."""
+
+    diameter_mm: float
+    height_mm: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "diameter_mm", _num(self.diameter_mm, "lip.diameter_mm"))
+        object.__setattr__(self, "height_mm", _num(self.height_mm, "lip.height_mm"))
+
+
+@dataclass(frozen=True)
+class SleeveSpec:
+    """Kích thước sleeve. Mọi trường bắt buộc, không mặc định lâm sàng."""
+
+    inner_diameter_mm: float
+    outer_diameter_mm: float
+    height_mm: float
+    offset_mm: float  # platform -> mặt DƯỚI sleeve dọc trục, >= 0
+    lip: Optional[LipSpec] = None  # None = không có lip
+
+    def __post_init__(self) -> None:
+        di = _num(self.inner_diameter_mm, "inner_diameter_mm")
+        do = _num(self.outer_diameter_mm, "outer_diameter_mm")
+        h = _num(self.height_mm, "height_mm")
+        off = _num(self.offset_mm, "offset_mm", positive=False)
+        if do <= di:
+            raise GuideError("outer_diameter_mm phải > inner_diameter_mm")
+        if self.lip is not None:
+            if not isinstance(self.lip, LipSpec):
+                raise GuideError("lip phải là LipSpec hoặc None")
+            if self.lip.diameter_mm <= do:
+                raise GuideError("lip.diameter_mm phải > outer_diameter_mm")
+        object.__setattr__(self, "inner_diameter_mm", di)
+        object.__setattr__(self, "outer_diameter_mm", do)
+        object.__setattr__(self, "height_mm", h)
+        object.__setattr__(self, "offset_mm", off)
+
+    @property
+    def lip_height_mm(self) -> float:
+        return 0.0 if self.lip is None else self.lip.height_mm  # 0 = hình học "không có lip", không phải số liệu thiếu
+
+    @property
+    def total_height_mm(self) -> float:
+        return self.height_mm + self.lip_height_mm
+
+
+@dataclass(frozen=True)
+class DrillKitSpec:
+    """Thông số kit khoan (bắt buộc).
+
+    drill_tip_length_mm: phần mũi khoan nhô quá mốc độ sâu danh định (đoạn nón của mũi) — lõi
+    trụ đạt độ sâu implant thì mũi đã sâu thêm đoạn này. >= 0.
+    available_drill_lengths_mm: các độ dài làm việc có sẵn, đo từ chóp mũi tới vai chạm mặt
+    tham chiếu (đỉnh lip/sleeve) khi khoan hết cỡ; None = kit không có danh sách (không chọn mũi).
+    """
+
+    drill_tip_length_mm: float
+    available_drill_lengths_mm: Optional[Tuple[float, ...]] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "drill_tip_length_mm",
+                           _num(self.drill_tip_length_mm, "drill_tip_length_mm", positive=False))
+        if self.available_drill_lengths_mm is not None:
+            if isinstance(self.available_drill_lengths_mm, (str, bytes)):
+                raise GuideError("available_drill_lengths_mm phải là dãy số")
+            try:
+                vals = tuple(_num(x, "available_drill_lengths_mm[i]") for x in self.available_drill_lengths_mm)
+            except TypeError as exc:
+                raise GuideError("available_drill_lengths_mm phải là dãy số") from exc
+            if not vals:
+                raise GuideError("available_drill_lengths_mm rỗng (dùng None nếu không có danh sách)")
+            object.__setattr__(self, "available_drill_lengths_mm", tuple(sorted(vals)))
+
+
+def _unit_axis(plan: ImplantPlan) -> np.ndarray:
+    if not isinstance(plan, ImplantPlan):
+        raise GuideError("plan phải là ImplantPlan")
+    a = np.asarray(plan.axis_lps, dtype=np.float64)
+    n = float(np.linalg.norm(a))
+    if a.shape != (3,) or not np.all(np.isfinite(a)) or abs(n - 1.0) > 1e-6:
+        raise GuideError("axis_lps phải là vector đơn vị hữu hạn")
+    return a / n
+
+
+@dataclass(frozen=True)
+class SleevePlacement:
+    """Vị trí sleeve trong CBCT_LPS. Trục sleeve trùng trục implant."""
+
+    sleeve: SleeveSpec
+    axis_lps: Vec3  # đơn vị, platform -> apex (cùng ImplantPlan)
+    platform_lps: Vec3
+    bottom_center_lps: Vec3  # tâm mặt dưới (apical) sleeve
+    top_center_lps: Vec3  # tâm mặt trên sleeve (dưới lip)
+    reference_point_lps: Vec3  # đỉnh lip, hoặc mặt trên sleeve nếu không lip
+
+
+def place_sleeve(plan: ImplantPlan, sleeve: SleeveSpec) -> SleevePlacement:
+    """Đặt sleeve đồng trục implant: bottom = P - offset*â ; top = P - (offset+h)*â."""
+    if not isinstance(sleeve, SleeveSpec):
+        raise GuideError("sleeve phải là SleeveSpec")
+    a = _unit_axis(plan)
+    p = np.asarray(plan.platform_lps, dtype=np.float64)
+    bottom = p - sleeve.offset_mm * a
+    top = p - (sleeve.offset_mm + sleeve.height_mm) * a
+    ref = p - (sleeve.offset_mm + sleeve.total_height_mm) * a
+
+    def t3(x: np.ndarray) -> Vec3:
+        return (float(x[0]), float(x[1]), float(x[2]))
+
+    return SleevePlacement(sleeve, t3(a), t3(p), t3(bottom), t3(top), t3(ref))
+
+
+@dataclass(frozen=True)
+class DrillDepth:
+    """Độ sâu khoan từ mặt tham chiếu tới chóp mũi, kèm phân rã.
+
+    total = implant_length + reference_to_platform + tip_overshoot, trong đó
+    reference_to_platform = offset + sleeve_height + lip_height.
+    status: "selected" (đã chọn mũi), "no_fit" (có danh sách nhưng không mũi nào đủ dài -> KHÔNG dùng),
+    "no_list" (kit không có danh sách, không chọn).
+    """
+
+    total_mm: float
+    implant_length_mm: float
+    sleeve_offset_mm: float
+    sleeve_height_mm: float
+    lip_height_mm: float
+    tip_overshoot_mm: float
+    status: str
+    selected_drill_length_mm: Optional[float]
+    spare_mm: Optional[float]  # selected - total
+    reason: Optional[str]
+    tip_point_lps: Vec3  # chóp mũi ở đáy: apex + tip*â (cần kiểm tra với dây thần kinh/xoang)
+
+    @property
+    def reference_to_platform_mm(self) -> float:
+        return self.sleeve_offset_mm + self.sleeve_height_mm + self.lip_height_mm
+
+
+def drill_depth_mm(plan: ImplantPlan, sleeve: SleeveSpec, kit: DrillKitSpec) -> DrillDepth:
+    """Độ sâu khoan + chọn mũi ngắn nhất >= độ sâu cần (nếu kit có danh sách)."""
+    if not isinstance(kit, DrillKitSpec):
+        raise GuideError("kit phải là DrillKitSpec")
+    if not isinstance(sleeve, SleeveSpec):
+        raise GuideError("sleeve phải là SleeveSpec")
+    a = _unit_axis(plan)
+    length = float(plan.length_mm)
+    if not (math.isfinite(length) and length > 0.0):
+        raise GuideError("length_mm của plan không hợp lệ")
+    lip_h = sleeve.lip_height_mm
+    total = length + sleeve.offset_mm + sleeve.height_mm + lip_h + kit.drill_tip_length_mm
+    tip = np.asarray(plan.platform_lps, dtype=np.float64) + (length + kit.drill_tip_length_mm) * a
+
+    status, sel, spare, reason = "no_list", None, None, None
+    lengths = kit.available_drill_lengths_mm
+    if lengths is not None:
+        for cand in lengths:  # đã sắp tăng dần
+            if cand >= total - _FIT_TOL_MM:
+                status, sel, spare = "selected", cand, cand - total
+                break
+        else:
+            status = "no_fit"
+            reason = (f"không có mũi khoan nào >= độ sâu cần {total:.3f} mm "
+                      f"(dài nhất {lengths[-1]:.3f} mm)")
+    else:
+        reason = "kit không có danh sách độ dài khoan: không chọn mũi"
+    return DrillDepth(total, length, sleeve.offset_mm, sleeve.height_mm, lip_h,
+                      kit.drill_tip_length_mm, status, sel, spare, reason,
+                      (float(tip[0]), float(tip[1]), float(tip[2])))
+
+
+# ---------------------------------------------------------------- khoảng cách tới sleeve
+
+def _frame(placement: SleevePlacement) -> Tuple[np.ndarray, np.ndarray]:
+    """(gốc = tâm mặt dưới, e3 = hướng coronal = -â)."""
+    if not isinstance(placement, SleevePlacement):
+        raise GuideError("placement phải là SleevePlacement")
+    return (np.asarray(placement.bottom_center_lps, dtype=np.float64),
+            -np.asarray(placement.axis_lps, dtype=np.float64))
+
+
+def _profile(sleeve: SleeveSpec) -> np.ndarray:
+    """Biên (rho, t) của vật rắn tròn xoay ĐẶC (bỏ lỗ trong), từ (0,0) tới (0,H_tot)."""
+    ro = sleeve.outer_diameter_mm / 2.0
+    h = sleeve.height_mm
+    pts = [(0.0, 0.0), (ro, 0.0), (ro, h)]
+    if sleeve.lip is not None:
+        rl = sleeve.lip.diameter_mm / 2.0
+        pts += [(rl, h), (rl, h + sleeve.lip.height_mm)]
+    pts.append((0.0, sleeve.total_height_mm))
+    return np.asarray(pts, dtype=np.float64)
+
+
+def _signed_distance(points: np.ndarray, placement: SleevePlacement) -> np.ndarray:
+    """Khoảng cách có dấu chính xác từ điểm tới vật rắn đặc (thân + lip); âm bên trong."""
+    o, e3 = _frame(placement)
+    w = points - o
+    t = w @ e3
+    rho = np.linalg.norm(w - t[:, None] * e3, axis=1)
+    prof = _profile(placement.sleeve)
+    best = np.full(len(points), np.inf)
+    for p0, p1 in zip(prof[:-1], prof[1:]):
+        d = p1 - p0
+        L2 = float(d @ d)
+        s = np.clip(((rho - p0[0]) * d[0] + (t - p0[1]) * d[1]) / L2, 0.0, 1.0)
+        dist = np.hypot(rho - (p0[0] + s * d[0]), t - (p0[1] + s * d[1]))
+        np.minimum(best, dist, out=best)
+    ro = placement.sleeve.outer_diameter_mm / 2.0
+    h = placement.sleeve.height_mm
+    inside = (t > 0.0) & (t < h) & (rho < ro)
+    if placement.sleeve.lip is not None:
+        rl = placement.sleeve.lip.diameter_mm / 2.0
+        inside |= (t >= h) & (t < placement.sleeve.total_height_mm) & (rho < rl) & (t > 0.0)
+    return np.where(inside, -best, best)
+
+
+@dataclass(frozen=True)
+class SleeveClearance:
+    """Kết quả khoảng cách sleeve - mesh.
+
+    min_signed_mm: nhỏ nhất trên các điểm đã xét (đỉnh, và điểm lấy mẫu trên tam giác nếu có faces);
+    âm = xuyên. Đây là CẬN TRÊN của khoảng cách thật tới bề mặt (điểm lấy mẫu là điểm thật).
+    lower_bound_mm: cận dưới chặt khi có faces (min_signed trừ độ rộng lưới lấy mẫu); None khi chỉ có
+    đỉnh (tam giác dài có thể cắt sleeve giữa hai đỉnh -> không có cận dưới -> KHÔNG kết luận an toàn).
+    """
+
+    min_signed_mm: float
+    nearest_point_lps: Vec3
+    n_points: int
+    n_inside: int
+    method: str  # "vertices" | "vertices+faces"
+    lower_bound_mm: Optional[float]
+
+
+def sleeve_clearance_to_mesh(
+    placement: SleevePlacement,
+    vertices: np.ndarray,
+    *,
+    faces: Optional[np.ndarray] = None,
+    subdivisions: int = 4,
+) -> SleeveClearance:
+    """Khoảng cách có dấu nhỏ nhất từ mặt ngoài sleeve (+lip, coi là vật đặc) tới mesh răng/IOS.
+
+    Đỉnh: chính xác (điểm -> thân tròn xoay hữu hạn). Có ``faces``: các tam giác có thể chạm tới
+    được lấy mẫu lưới trọng tâm ``subdivisions`` và cho cận dưới chặt (hàm khoảng cách 1-Lipschitz,
+    mọi điểm tam giác cách đỉnh gần nhất không quá cạnh dài nhất). Không có faces: chỉ đỉnh,
+    ``lower_bound_mm=None``.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    if v.ndim != 2 or v.shape[1] != 3 or len(v) == 0:
+        raise GuideError(f"vertices phải có dạng (N,3), N>=1; nhận {v.shape}")
+    if not np.all(np.isfinite(v)):
+        raise GuideError("vertices chứa NaN/Inf")
+    if isinstance(subdivisions, bool) or not isinstance(subdivisions, (int, np.integer)) or subdivisions < 1:
+        raise GuideError("subdivisions phải là số nguyên >= 1")
+    _frame(placement)
+
+    if faces is None:
+        sd = _signed_distance(v, placement)
+        i = int(np.argmin(sd))
+        return SleeveClearance(float(sd[i]), tuple(float(c) for c in v[i]), len(v),
+                               int((sd < 0).sum()), "vertices", None)
+
+    f = np.asarray(faces)
+    if f.ndim != 2 or f.shape[1] != 3 or len(f) == 0 or not np.issubdtype(f.dtype, np.integer):
+        raise GuideError("faces phải là mảng nguyên (M,3), M>=1")
+    if int(f.min()) < 0 or int(f.max()) >= len(v):
+        raise GuideError("chỉ số mặt ngoài phạm vi đỉnh")
+    f = f.astype(np.int64)
+    used = np.unique(f)
+    sdv = np.full(len(v), np.inf)
+    sdv[used] = _signed_distance(v[used], placement)
+    tri_d = sdv[f]  # (M,3)
+    tri = v[f]
+    e = np.stack([np.linalg.norm(tri[:, 0] - tri[:, 1], axis=1),
+                  np.linalg.norm(tri[:, 1] - tri[:, 2], axis=1),
+                  np.linalg.norm(tri[:, 2] - tri[:, 0], axis=1)], axis=1).max(axis=1)
+    best = float(sdv[used].min())
+    # tam giác có thể chứa điểm gần hơn best: min đỉnh - cạnh dài nhất < best
+    cand = np.nonzero(tri_d.min(axis=1) - e < best)[0]
+    n = int(subdivisions)
+    bary = np.array([(i / n, j / n, (n - i - j) / n) for i in range(n + 1) for j in range(n + 1 - i)])
+    lower = float(sdv[used].min())
+    best_pt = v[int(np.argmin(np.where(np.isfinite(sdv), sdv, np.inf)))]
+    chunk = 20000
+    for s in range(0, len(cand), chunk):
+        idx = cand[s:s + chunk]
+        pts = np.einsum("kb,mbc->mkc", bary, tri[idx])  # (m, K, 3)
+        sd = _signed_distance(pts.reshape(-1, 3), placement).reshape(len(idx), -1)
+        mn = sd.min(axis=1)
+        k = int(np.argmin(mn))
+        if float(mn[k]) < best:
+            best = float(mn[k])
+            best_pt = pts[k, int(np.argmin(sd[k]))]
+        lower = min(lower, float((mn - e[idx] / n).min()))
+    n_in = int((sdv[used] < 0).sum())
+    # tam giác không thuộc cand có min(d)-e >= best_ban_đầu >= best cuối: không hạ cận dưới dưới best_ban_đầu
+    # nên cận dưới an toàn = min(lower, min over non-cand of (min_d - e)) >= best_init
+    non = np.ones(len(f), dtype=bool)
+    non[cand] = False
+    if non.any():
+        lower = min(lower, float((tri_d[non].min(axis=1) - e[non]).min()))
+    return SleeveClearance(best, (float(best_pt[0]), float(best_pt[1]), float(best_pt[2])),
+                           len(used), n_in, "vertices+faces", min(lower, best))
+
+
+# ---------------------------------------------------------------- mesh sleeve + STL
+
+def sleeve_mesh(placement: SleevePlacement, segments: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Mesh kín (vertices[N,3], faces[M,3]) của sleeve rỗng (+lip) bằng đa giác đều ``segments`` cạnh.
+
+    Mọi đỉnh nằm TRÊN các mặt trụ thật (nội tiếp): thể tích mesh < thể tích trụ lý tưởng, tỉ lệ
+    ``sin(2pi/n)/(2pi/n)`` ~ 1-(2pi/n)^2/6 trên từng mặt cắt. Pháp tuyến hướng ra ngoài.
+    """
+    if isinstance(segments, bool) or not isinstance(segments, (int, np.integer)) or segments < 3:
+        raise GuideError("segments phải là số nguyên >= 3")
+    n = int(segments)
+    o, e3 = _frame(placement)
+    tmp = np.array([1.0, 0.0, 0.0]) if abs(e3[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = tmp - (tmp @ e3) * e3
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(e3, e1)
+    s = placement.sleeve
+    ri, ro, h = s.inner_diameter_mm / 2.0, s.outer_diameter_mm / 2.0, s.height_mm
+    loop = [(ri, 0.0), (ro, 0.0), (ro, h)]
+    if s.lip is not None:
+        rl = s.lip.diameter_mm / 2.0
+        loop += [(rl, h), (rl, s.total_height_mm)]
+    loop.append((ri, s.total_height_mm))
+    P = len(loop)
+    ang = 2.0 * math.pi * np.arange(n) / n
+    ca, sa = np.cos(ang), np.sin(ang)
+    verts = np.empty((n * P, 3))
+    for k, (r, t) in enumerate(loop):
+        verts[k * n:(k + 1) * n] = (o + t * e3) + r * (ca[:, None] * e1 + sa[:, None] * e2)
+    faces = []
+    for k in range(P):
+        k2 = (k + 1) % P
+        for i in range(n):
+            i2 = (i + 1) % n
+            a, b, c, d = k * n + i, k * n + i2, k2 * n + i2, k2 * n + i
+            faces += [(a, b, c), (a, c, d)]
+    fa = np.asarray(faces, dtype=np.int64)
+    if _signed_volume(verts, fa) < 0.0:
+        fa = fa[:, ::-1].copy()
+    return verts, fa
+
+
+def _signed_volume(v: np.ndarray, f: np.ndarray) -> float:
+    t = v[f]
+    return float(np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6.0)
+
+
+def mesh_volume_mm3(vertices: np.ndarray, faces: np.ndarray) -> float:
+    """Thể tích có dấu (định lý phân kỳ) của mesh kín; dương nếu pháp tuyến hướng ra."""
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    c = v.mean(axis=0)
+    return _signed_volume(v - c, f)
+
+
+def write_sleeve_stl(path: "str | Path", placement: SleevePlacement, segments: int) -> int:
+    """Ghi STL nhị phân của sleeve; header gắn nhãn RESEARCH ONLY - NOT FOR CLINICAL USE."""
+    v, f = sleeve_mesh(placement, segments)
+    return write_stl_binary(path, v, f, note="K3 sleeve")
