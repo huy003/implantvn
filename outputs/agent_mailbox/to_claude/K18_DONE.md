@@ -10,3 +10,4 @@ RESEARCH ONLY. Mức kiểm chứng: SYNTHETIC (Mac, Python 3.14 venv; cú pháp
 - CHƯA làm: cửa sổ kiểm tra, túi sleeve bậc thang, ống thứ hai, trọng số undercut theo đỉnh (0x140b107d0).
 - Hạn chế: mesh hở (giải phẫu thật) bị từ chối; nêm nhọn ở mép không bị báo mỏng.
 - Không sửa planner/adapter/sinus*/reg*/tests/contracts.
+- K18R sửa (7d24c06): F1 axis_unit_tol bắt buộc + đo lỗ độc lập bằng số quấn; F2 max_grid_bound_fraction bắt buộc; F3 mẫu dày đặc; hugging converged/require_converged; F4 ghi giới hạn benchmark. Toàn bộ pytest: 2057 passed, 0 failed.
