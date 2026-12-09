@@ -28,6 +28,7 @@ from ivn.bone_quality import (
     BoneQualityError,
     reject_quantitative_density,
 )
+from ivn.report_data import UNMEASURED_TEXT as _UNMEASURED, build_k14_sections
 from ivn.report_guard import guard as report_guard
 from ivn.schema_validate import (
     SchemaValidationError,
@@ -35,7 +36,7 @@ from ivn.schema_validate import (
     validate_case_file,
 )
 
-UNMEASURED_TEXT = "không đo được"
+UNMEASURED_TEXT = _UNMEASURED
 REPORT_DISCLAIMER = "TÀI LIỆU HỖ TRỢ QUYẾT ĐỊNH NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT"
 AUGMENTATION_WATERMARK = "Thể tích hình học dự kiến; không phải dự đoán sinh học"
 SAFE_NARRATIVE_FALLBACK = (
@@ -552,6 +553,7 @@ def build_report_sections(
         _build_bone_quality_section(case_data),
         _build_implant_augmentation_section(case_data),
         _build_decision_cost_section(case_data),
+        *build_k14_sections(case_data),
     ]
 
     if narrative_text is not None and narrative_text.strip():

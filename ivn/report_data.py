@@ -1,0 +1,527 @@
+"""K14 - Tầng dữ liệu báo cáo kế hoạch implant (tách khỏi render PDF).
+
+Dựng từ ``case_data`` ĐÃ validate (``ivn.schema_validate``) ba mục bổ sung cho báo cáo:
+  1. bảng implant theo vị trí (FDI, hãng/catalog, Ø x L, abutment, trục/góc, độ sâu khoan) và
+     bảng khoảng cách an toàn (cận dưới bảo thủ, K7/K2/K10) kèm ngưỡng người dùng (Constraint);
+  2. bảng cảnh báo an toàn (vi phạm / KHÔNG TÍNH ĐƯỢC / chưa có ngưỡng / registration);
+  3. giới hạn & mức kiểm chứng, lấy từ MỘT nguồn khai báo ``KNOWN_LIMITATIONS``.
+
+Quy tắc (fail closed, khớp ``report_pdf``):
+- Dữ liệu không làm tròn; làm tròn CHỈ ở hiển thị. Khoảng cách an toàn (cận dưới) hiển thị bằng
+  ``floor_str`` (cắt xuống, hướng bảo thủ); góc tối đa giữa trục implant dùng ``ceil_str``.
+- ``None``/thiếu/không hữu hạn luôn hiển thị ``"không đo được"``, không bao giờ ``0``; "không tính được"
+  là cảnh báo, không bao giờ trình bày như đạt.
+- Không có ngưỡng lâm sàng mặc định: ngưỡng hiển thị chỉ lấy từ ``decision.constraints`` của hồ sơ.
+- Không import matplotlib; thuần Python (test được không cần PDF).
+"""
+from __future__ import annotations
+
+import math
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+
+from ivn.decision.constraints import check as _check_constraint
+from ivn.decision.model import Constraint, DecisionError
+
+UNMEASURED_TEXT = "không đo được"
+
+#: Số chữ số thập phân hiển thị của khoảng cách (mm) và góc (độ); dữ liệu gốc không bị làm tròn.
+DISPLAY_DIGITS = 2
+TILT_DIGITS = 1
+
+LEVEL_VIOLATION = "VI PHẠM"
+LEVEL_NOT_COMPUTABLE = "KHÔNG TÍNH ĐƯỢC"
+LEVEL_WARNING = "CẢNH BÁO"
+_LEVEL_ORDER = {LEVEL_VIOLATION: 0, LEVEL_NOT_COMPUTABLE: 1, LEVEL_WARNING: 2}
+
+# ---------------------------------------------------------------------------
+# Nguồn khai báo DUY NHẤT của giới hạn đã biết. ``when``: điều kiện áp dụng.
+#   always | clearance_mask | clearance_path | drill | pair | registration_stability
+# ---------------------------------------------------------------------------
+KNOWN_LIMITATIONS: Tuple[Dict[str, str], ...] = (
+    {"id": "L-GENERIC", "when": "always", "ref": "PROJECT_CONTEXT",
+     "text": "Phần mềm nghiên cứu hỗ trợ lập kế hoạch; không thay thế đánh giá và quyết định của bác sĩ. "
+             "Không có tuyên bố an toàn lâm sàng; ngưỡng (nếu có) do người dùng khai báo, không phải mặc định."},
+    {"id": "L-LOWER-BOUND", "when": "clearance", "ref": "K7/K2/K10",
+     "text": "Các khoảng cách tới ống thần kinh/xoang là CẬN DƯỚI BẢO THỦ của mô hình (đã trừ sai số rời rạc hóa "
+             "và error budget): khoảng cách thật có thể lớn hơn nhưng không được nhỏ hơn trong phạm vi mô hình. "
+             "Số hiển thị được cắt xuống (floor) %d chữ số thập phân." % DISPLAY_DIGITS},
+    {"id": "L-K7-SHARP", "when": "clearance_mask", "ref": "K7",
+     "text": "Cận dưới của mask chỉ được chứng minh cho cấu trúc là hợp các ô voxel của mask. Với cấu trúc có đỉnh "
+             "nhọn (nêm góc nhỏ, ví dụ chóp chân răng) tiếp cận đúng đỉnh, mask có thể bỏ sót đỉnh và khoảng cách "
+             "báo cáo có thể cao hơn khoảng cách thật; không dùng như cận dưới cho đỉnh nhọn."},
+    {"id": "L-K2-CANAL", "when": "clearance_path", "ref": "K2/K10",
+     "text": "Ống thần kinh dạng đường (CanalPath) cần được bác sĩ xác nhận; ống dựng từ mask có bán kính bảo thủ "
+             "lớn nên khoảng cách có thể rất thấp. Không mô hình sai số hệ thống của guide hay tới xoang qua đường."},
+    {"id": "L-K10-DRILL", "when": "drill", "ref": "K10",
+     "text": "Mũi khoan được mô hình là trụ đầu cầu bao ngoài (bán kính mặc định = đường kính implant, không phải "
+             "thông số kit thật) nên bảo thủ; không mô hình nón thật, độ lệch mũi hay dao động guide."},
+    {"id": "L-K10-PAIR", "when": "pair", "ref": "K10/K4",
+     "text": "Khoảng cách tới implant kề chỉ xét thân trụ (một đường kính); implant kề phải là implant đã cố định "
+             "trong kế hoạch. Khoảng cách 0 ở cặp chạm/chồng lấn là quy ước (kèm cờ chồng lấn), không phải \"không đo\"."},
+    {"id": "L-K13-REG", "when": "registration_stability", "ref": "K13",
+     "text": "Kiểm ổn định registration chỉ phát hiện mơ hồ trong biên nhiễu và số lần khởi động đã chọn; "
+             "ổn định = True không phải bảo đảm lâm sàng."},
+)
+
+#: Mức kiểm chứng theo data_kind của hồ sơ.
+DATA_KIND_VERIFICATION: Dict[str, str] = {
+    "SYNTHETIC_PHANTOM": "Dữ liệu SYNTHETIC/phantom: chưa kiểm chứng trên ca thật, chưa xác nhận lâm sàng.",
+    "PUBLIC_DATASET": "Dữ liệu công khai: chưa xác nhận lâm sàng, chưa kiểm chứng trên quy trình thật của cơ sở.",
+    "CLINICAL_INTERNAL": "Dữ liệu nội bộ đã ẩn danh: kết quả chưa được xác nhận độc lập; cần bác sĩ rà soát.",
+    "UNVERIFIED_THRESHOLD_STANDIN": "Ngưỡng thay thế chưa xác minh: không dùng để kết luận an toàn.",
+}
+
+# Cột bảng khoảng cách an toàn: (metric, tiêu đề, kiểu hiển thị)
+_DISTANCE_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("clearance_canal_effective_mm", "Thân–ống (mask)"),
+    ("clearance_canal_path_effective_mm", "Thân–ống (đường)"),
+    ("clearance_drill_canal_effective_mm", "Mũi khoan–ống"),
+    ("clearance_canal_min_effective_mm", "Nhỏ nhất thân/mũi–ống"),
+    ("clearance_sinus_effective_mm", "Thân–xoang"),
+)
+_SAFETY_PREFIXES = ("clearance_", "collision_", "pair_")
+
+
+# ---------------------------------------------------------------------------
+# Làm tròn hiển thị (hướng bảo thủ)
+# ---------------------------------------------------------------------------
+def _finite_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) else None
+
+
+def _quantized(value: Any, digits: int, rounding: str) -> str:
+    v = _finite_number(value)
+    if v is None:
+        return UNMEASURED_TEXT
+    q = Decimal(1).scaleb(-digits)
+    d = Decimal(v).quantize(q, rounding=rounding)  # Decimal(float) là chính xác nhị phân
+    if d == 0:
+        d = abs(d)  # tránh "-0.00"
+    return format(d, "f")
+
+
+def floor_str(value: Any, digits: int = DISPLAY_DIGITS) -> str:
+    """Chuỗi hiển thị CẮT XUỐNG tới ``digits`` chữ số (bảo thủ cho khoảng cách an toàn, kể cả số âm)."""
+    return _quantized(value, digits, ROUND_FLOOR)
+
+
+def ceil_str(value: Any, digits: int = DISPLAY_DIGITS) -> str:
+    """Chuỗi hiển thị CẮT LÊN (bảo thủ cho đại lượng có cận trên như góc trục tối đa)."""
+    return _quantized(value, digits, ROUND_CEILING)
+
+
+def _mm_floor(value: Any) -> str:
+    s = floor_str(value)
+    return s if s == UNMEASURED_TEXT else "%s mm" % s
+
+
+def _plain(value: Any, unit: str = "") -> str:
+    """Hiển thị kích thước/số khai báo: không làm tròn thực chất (tối đa 6 chữ số thập phân)."""
+    if value is None:
+        return UNMEASURED_TEXT
+    if isinstance(value, bool):
+        return "Có" if value else "Không"
+    if isinstance(value, (int, float)):
+        v = _finite_number(value)
+        if v is None:
+            return UNMEASURED_TEXT
+        txt = "%d" % value if isinstance(value, int) else ("%.6f" % v).rstrip("0").rstrip(".")
+        if txt in ("", "-0"):
+            txt = "0"
+        return "%s %s" % (txt, unit) if unit else txt
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return UNMEASURED_TEXT
+        inner = ", ".join(_plain(x) for x in value)
+        return "[%s] %s" % (inner, unit) if unit else "[%s]" % inner
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return UNMEASURED_TEXT
+        return "%s %s" % (s, unit) if unit else s
+    return str(value)
+
+
+def axis_tilt_deg(axis: Any) -> Optional[float]:
+    """Góc (độ) giữa trục implant và trục S của CBCT_LPS, trong [0, 90]; None nếu trục không hợp lệ."""
+    if not isinstance(axis, (list, tuple)) or len(axis) != 3:
+        return None
+    comps = [_finite_number(c) for c in axis]
+    if any(c is None for c in comps):
+        return None
+    norm = math.sqrt(sum(c * c for c in comps))  # type: ignore[operator]
+    if norm < 1e-12:
+        return None
+    cosv = min(1.0, abs(comps[2]) / norm)  # type: ignore[operator]
+    return math.degrees(math.acos(cosv))
+
+
+# ---------------------------------------------------------------------------
+# Thu thập vị trí implant
+# ---------------------------------------------------------------------------
+def collect_sites(case: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Danh sách vị trí: ``implant_sites`` -> phương án được chọn -> mục ``implant``.
+
+    Mỗi phần tử: ``fdi, option_id, source, plan(dict), metrics(dict)``. Không suy diễn số liệu.
+    """
+    sites: List[Dict[str, Any]] = []
+    raw = case.get("implant_sites")
+    if isinstance(raw, list) and raw:
+        for s in raw:
+            if isinstance(s, dict):
+                sites.append({
+                    "fdi": s.get("fdi"), "option_id": s.get("option_id"), "source": "implant_sites",
+                    "plan": s.get("plan") if isinstance(s.get("plan"), dict) else {},
+                    "metrics": s.get("metrics") if isinstance(s.get("metrics"), dict) else {},
+                })
+        if sites:
+            return sites
+
+    decision = case.get("decision")
+    sel = decision.get("selected_option_id") if isinstance(decision, dict) else None
+    options = case.get("options")
+    if sel is not None and isinstance(options, list):
+        for opt in options:
+            if isinstance(opt, dict) and opt.get("id") == sel and isinstance(opt.get("plan"), dict):
+                return [{
+                    "fdi": case.get("site_fdi"), "option_id": sel, "source": "selected_option",
+                    "plan": opt["plan"],
+                    "metrics": opt.get("metrics") if isinstance(opt.get("metrics"), dict) else {},
+                }]
+
+    imp = case.get("implant")
+    if isinstance(imp, dict):
+        return [{"fdi": case.get("site_fdi"), "option_id": None, "source": "implant", "plan": imp, "metrics": {}}]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Ràng buộc người dùng
+# ---------------------------------------------------------------------------
+def collect_constraints(case: Dict[str, Any]) -> Tuple[List[Constraint], List[str]]:
+    """Trả (constraints hợp lệ, lý do ràng buộc hỏng). Ràng buộc hỏng không bị bỏ qua im lặng."""
+    out: List[Constraint] = []
+    bad: List[str] = []
+    decision = case.get("decision")
+    raw = decision.get("constraints") if isinstance(decision, dict) else None
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                out.append(Constraint(id=item.get("id"), metric=item.get("metric"), op=item.get("op"),
+                                      value=item.get("value"), source=item.get("source")))
+            except DecisionError as exc:
+                bad.append("Ràng buộc không hợp lệ (%s): %s" % (item.get("id"), exc))
+    return out, bad
+
+
+def _metric_unit(metric: str) -> str:
+    return "mm" if metric.endswith("_mm") else ("deg" if metric.endswith("_deg") else "")
+
+
+def threshold_text(cons: Constraint) -> str:
+    return "%s %s %s" % (cons.metric, cons.op, _plain(cons.value, _metric_unit(cons.metric)))
+
+
+def _thresholds_for(metric: str, constraints: List[Constraint]) -> List[Constraint]:
+    return [c for c in constraints if c.metric == metric]
+
+
+# ---------------------------------------------------------------------------
+# Bảng implant + khoảng cách
+# ---------------------------------------------------------------------------
+def _maker_catalog(plan: Dict[str, Any]) -> str:
+    return "%s / %s" % (_plain(plan.get("manufacturer")), _plain(plan.get("catalog_ref")))
+
+
+def _axis_text(plan: Dict[str, Any]) -> str:
+    axis = plan.get("axis_lps")
+    tilt = axis_tilt_deg(axis)
+    tilt_txt = UNMEASURED_TEXT if tilt is None else "%s độ so với trục S" % _quantized(tilt, TILT_DIGITS, "ROUND_HALF_EVEN")
+    return "%s; %s" % (_plain(axis), tilt_txt)
+
+
+def build_implant_table(sites: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not sites:
+        return None
+    rows: List[List[str]] = []
+    for s in sites:
+        plan = s["plan"]
+        dl = "%s x %s" % (_plain(plan.get("diameter_mm")), _plain(plan.get("length_mm")))
+        if plan.get("diameter_mm") is None and plan.get("length_mm") is None:
+            dl = UNMEASURED_TEXT
+        rows.append([
+            _plain(s.get("fdi")), _maker_catalog(plan), dl, _plain(plan.get("abutment")), _axis_text(plan),
+            _plain(plan.get("drill_depth_mm"), "mm"),
+        ])
+    return {
+        "title": "Bảng implant theo vị trí (kích thước hiển thị tối đa 6 chữ số thập phân, không làm tròn)",
+        "headers": ["FDI", "Hãng / catalog", "Ø x L (mm)", "Abutment", "Trục (CBCT_LPS) / góc nghiêng", "Độ sâu khoan (guide)"],
+        "col_widths": [0.07, 0.24, 0.13, 0.14, 0.26, 0.16],
+        "rows": rows,
+    }
+
+
+def _distance_cell(metrics: Dict[str, Any], metric: str, constraints: List[Constraint]) -> str:
+    if metric not in metrics:
+        return UNMEASURED_TEXT
+    val = _mm_floor(metrics.get(metric))
+    cons = _thresholds_for(metric, constraints)
+    if val == UNMEASURED_TEXT:
+        return val
+    if not cons:
+        return "%s (chưa có ngưỡng)" % val
+    thr = "; ".join("ngưỡng %s %s [%s]" % (c.op, _plain(c.value, _metric_unit(metric)), c.id) for c in cons)
+    return "%s (%s)" % (val, thr)
+
+
+def build_distance_table(sites: List[Dict[str, Any]], constraints: List[Constraint]) -> Optional[Dict[str, Any]]:
+    if not sites:
+        return None
+    rows = []
+    for s in sites:
+        m = s["metrics"]
+        rows.append([_plain(s.get("fdi"))] + [_distance_cell(m, name, constraints) for name, _ in _DISTANCE_COLUMNS])
+    return {
+        "title": ("Khoảng cách an toàn — CẬN DƯỚI BẢO THỦ, hiển thị cắt xuống %d chữ số, đã trừ error budget" % DISPLAY_DIGITS),
+        "headers": ["FDI"] + [h for _, h in _DISTANCE_COLUMNS],
+        "col_widths": [0.07, 0.186, 0.186, 0.186, 0.186, 0.186],
+        "rows": rows,
+    }
+
+
+def build_pair_table(sites: List[Dict[str, Any]], constraints: List[Constraint]) -> Optional[Dict[str, Any]]:
+    if not any(any(k.startswith("pair_") for k in s["metrics"]) for s in sites):
+        return None
+    rows = []
+    for s in sites:
+        m = s["metrics"]
+        if not any(k.startswith("pair_") for k in m):
+            rows.append([_plain(s.get("fdi"))] + [UNMEASURED_TEXT] * 4)
+            continue
+        dist = _distance_cell(m, "pair_min_surface_distance_mm", constraints)
+        ang_raw = m.get("pair_max_axis_angle_deg")
+        ang = ceil_str(ang_raw)
+        ang_cell = ang if ang == UNMEASURED_TEXT else "%s độ (cắt lên)" % ang
+        rows.append([_plain(s.get("fdi")), dist, ang_cell,
+                     _plain(m.get("pair_violation_count")), _plain(m.get("pair_overlap"))])
+    return {
+        "title": "Khoảng cách tới implant kề (K10)",
+        "headers": ["FDI", "Khoảng cách bề mặt tối thiểu", "Góc trục tối đa", "Số vi phạm", "Chồng lấn"],
+        "col_widths": [0.07, 0.35, 0.22, 0.18, 0.18],
+        "rows": rows,
+    }
+
+
+def build_constraint_table(constraints: List[Constraint]) -> Optional[Dict[str, Any]]:
+    if not constraints:
+        return None
+    return {
+        "title": "Ngưỡng do người dùng khai báo (Constraint) — không phải mặc định",
+        "headers": ["Mã", "Điều kiện", "Nguồn ngưỡng"],
+        "col_widths": [0.16, 0.44, 0.40],
+        "rows": [[c.id, threshold_text(c), c.source] for c in constraints],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cảnh báo an toàn
+# ---------------------------------------------------------------------------
+def _is_missing(v: Any) -> bool:
+    if v is None:
+        return True
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, (int, float)):
+        return not math.isfinite(float(v))
+    return False
+
+
+def _warn(level: str, site: str, text: str) -> Dict[str, str]:
+    return {"level": level, "site": site, "text": text}
+
+
+def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, str]]:
+    sites = collect_sites(case) if sites is None else sites
+    constraints, bad_constraints = collect_constraints(case)
+    out: List[Dict[str, str]] = []
+
+    for msg in bad_constraints:
+        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", msg))
+
+    if not sites:
+        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Không có kế hoạch implant (implant/phương án được chọn) để đánh giá an toàn."))
+
+    if sites and not constraints and not bad_constraints:
+        out.append(_warn(LEVEL_WARNING, "-", "Hồ sơ không khai báo ràng buộc (Constraint) nào: không có kết luận đạt/không đạt "
+                                            "về khoảng cách; các số đo chỉ để tham khảo."))
+
+    for s in sites:
+        label = _plain(s.get("fdi"))
+        metrics = s["metrics"]
+        covered = set()
+        for cons in constraints:
+            covered.add(cons.metric)
+            reason = _check_constraint(SimpleNamespace(metrics=metrics), cons)
+            if reason is None:
+                continue
+            v = metrics.get(cons.metric)
+            not_comp = _is_missing(v) or "sai kiểu" in reason or "không so sánh" in reason
+            if not_comp:
+                out.append(_warn(LEVEL_NOT_COMPUTABLE, label, "%s (không được hiểu là đạt)" % reason))
+            else:
+                out.append(_warn(LEVEL_VIOLATION, label, reason))
+        for name in sorted(metrics):
+            if not name.startswith(_SAFETY_PREFIXES):
+                continue
+            v = metrics[name]
+            if _is_missing(v):
+                if name not in covered:
+                    out.append(_warn(LEVEL_NOT_COMPUTABLE, label,
+                                     "%s: không tính được (không được hiểu là đạt)" % name))
+                continue
+            if name.startswith("collision_") or name == "pair_overlap":
+                if v is True:
+                    out.append(_warn(LEVEL_VIOLATION, label, "%s: mô hình báo va chạm/chồng lấn" % name))
+            elif name == "pair_violation_count" and not isinstance(v, bool) and isinstance(v, (int, float)) and v > 0:
+                out.append(_warn(LEVEL_VIOLATION, label, "%s: %s cặp vi phạm" % (name, _plain(v))))
+            elif name not in covered and not isinstance(v, bool) and isinstance(v, (int, float)) \
+                    and name.endswith(("_mm", "_deg")):
+                out.append(_warn(LEVEL_WARNING, label,
+                                 "%s: chưa có ngưỡng người dùng; không kết luận đạt/không đạt" % name))
+
+    # Ràng buộc/phương án bị loại bởi Decision Engine
+    decision = case.get("decision")
+    rejected = decision.get("rejected") if isinstance(decision, dict) else None
+    if isinstance(rejected, dict):
+        for oid in sorted(rejected):
+            reasons = rejected[oid]
+            if isinstance(reasons, list) and reasons:
+                out.append(_warn(LEVEL_WARNING, "PA %s" % oid, "Bị Decision Engine loại: %s" % "; ".join(str(r) for r in reasons)))
+
+    # Phép đo giải phẫu
+    ms = case.get("measurements")
+    if isinstance(ms, list):
+        for m in ms:
+            if not isinstance(m, dict):
+                continue
+            mid = _plain(m.get("id") or m.get("type"))
+            if m.get("collision") is True:
+                out.append(_warn(LEVEL_VIOLATION, "-", "Phép đo %s: báo va chạm" % mid))
+            mtype = str(m.get("type") or "")
+            if mtype.startswith("clearance") and "value_mm" in m and _is_missing(m.get("value_mm")):
+                out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Phép đo %s: không tính được khoảng cách" % mid))
+
+    # QC + registration
+    qc = case.get("qc") if isinstance(case.get("qc"), dict) else {}
+    if qc.get("registration_ok") is not True:
+        out.append(_warn(LEVEL_WARNING, "-", "Ghép ảnh (registration) chưa được xác nhận đạt (registration_ok=%s)." % _plain(qc.get("registration_ok"))))
+    if qc.get("risk_structures_reviewed") is not True:
+        out.append(_warn(LEVEL_WARNING, "-", "Cấu trúc nguy cơ chưa được bác sĩ rà soát (risk_structures_reviewed=%s)." % _plain(qc.get("risk_structures_reviewed"))))
+    rs = qc.get("registration_stability")
+    if not isinstance(rs, dict):
+        out.append(_warn(LEVEL_WARNING, "-", "Chưa kiểm ổn định registration (K13): không có dữ liệu."))
+    elif rs.get("stable") is None:
+        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Ổn định registration (K13): không tính được."))
+    elif rs.get("stable") is False:
+        reasons = rs.get("reasons") if isinstance(rs.get("reasons"), list) else []
+        out.append(_warn(LEVEL_VIOLATION, "-", "Registration KHÔNG ổn định (K13): %s" %
+                         ("; ".join(str(r) for r in reasons) if reasons else UNMEASURED_TEXT)))
+
+    out.sort(key=lambda w: _LEVEL_ORDER[w["level"]])
+    return out
+
+
+def build_warning_table(warnings: List[Dict[str, str]]) -> Dict[str, Any]:
+    rows = [[w["level"], w["site"], w["text"]] for w in warnings]
+    return {
+        "title": "Danh sách cảnh báo (vi phạm trước, rồi không tính được, rồi cảnh báo)",
+        "headers": ["Mức", "Vị trí", "Nội dung"],
+        "col_widths": [0.15, 0.10, 0.75],
+        "rows": rows,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Giới hạn & mức kiểm chứng
+# ---------------------------------------------------------------------------
+def _metric_names(case: Dict[str, Any], sites: List[Dict[str, Any]]) -> set:
+    names = set()
+    for s in sites:
+        names.update(s["metrics"].keys())
+    return names
+
+
+def applicable_limitations(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, str]]:
+    sites = collect_sites(case) if sites is None else sites
+    names = _metric_names(case, sites)
+    qc = case.get("qc") if isinstance(case.get("qc"), dict) else {}
+    flags = {
+        "always": True,
+        "clearance": any(n.startswith("clearance_") for n in names),
+        "clearance_mask": any(n in ("clearance_canal_mm", "clearance_canal_effective_mm", "clearance_sinus_mm",
+                                    "clearance_sinus_effective_mm", "clearance_root_mm",
+                                    "clearance_root_effective_mm", "clearance_canal_min_effective_mm") for n in names),
+        "clearance_path": any("canal_path" in n or n == "clearance_canal_min_effective_mm" for n in names),
+        "drill": any("drill" in n for n in names) or any(s["plan"].get("drill_depth_mm") is not None for s in sites),
+        "pair": any(n.startswith("pair_") for n in names),
+        "registration_stability": isinstance(qc.get("registration_stability"), dict),
+    }
+    return [dict(lim) for lim in KNOWN_LIMITATIONS if flags.get(lim["when"], False)]
+
+
+def verification_lines(case: Dict[str, Any]) -> List[str]:
+    lines = [DATA_KIND_VERIFICATION.get(str(case.get("data_kind")), "Loại dữ liệu không xác định: coi như CHƯA kiểm chứng.")]
+    if case.get("review_status") != "approved":
+        lines.append("Hồ sơ chưa ở trạng thái 'approved' (review_status=%s)." % _plain(case.get("review_status")))
+    lines.append("Chưa có bằng chứng chạy ca thật/Windows trong hồ sơ này; mọi số liệu cần bác sĩ kiểm tra độc lập.")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Dựng mục báo cáo (cùng cấu trúc dict với report_pdf)
+# ---------------------------------------------------------------------------
+def build_k14_sections(case: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Ba mục K14 cho báo cáo. ``case`` phải đã validate (người gọi ``report_pdf`` đảm bảo)."""
+    sites = collect_sites(case)
+    constraints, _bad = collect_constraints(case)
+
+    tables_sites = [t for t in (build_implant_table(sites), build_distance_table(sites, constraints),
+                                build_pair_table(sites, constraints), build_constraint_table(constraints)) if t]
+    items_sites: List[Dict[str, str]] = []
+    if not sites:
+        items_sites.append({"label": "Vị trí implant", "value": UNMEASURED_TEXT})
+
+    warnings = build_warnings(case, sites)
+    warn_notes: List[str] = []
+    if not any(w["level"] in (LEVEL_VIOLATION, LEVEL_NOT_COMPUTABLE) for w in warnings):
+        warn_notes.append("Không có vi phạm hay mục không tính được theo các ràng buộc đã khai báo. "
+                          "Điều này KHÔNG phải xác nhận an toàn lâm sàng.")
+    else:
+        warn_notes.append("\"Không tính được\" là cảnh báo, không được hiểu là đạt.")
+
+    limits = applicable_limitations(case, sites)
+    limit_notes = ["Mức kiểm chứng: " + " ".join(verification_lines(case))]
+    limit_notes += ["[%s | %s] %s" % (lim["id"], lim["ref"], lim["text"]) for lim in limits]
+
+    return [
+        {"id": "implant_sites", "title": "5.1 Bảng implant theo vị trí & khoảng cách an toàn",
+         "notes": [], "items": items_sites, "tables": tables_sites},
+        {"id": "safety_warnings", "title": "5.2 Cảnh báo an toàn", "notes": warn_notes,
+         "items": [], "tables": [build_warning_table(warnings)] if warnings else []},
+        {"id": "limitations", "title": "5.3 Giới hạn & mức kiểm chứng", "notes": limit_notes,
+         "items": [], "tables": []},
+    ]
+
+
+__all__ = [
+    "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE", "LEVEL_VIOLATION",
+    "LEVEL_WARNING", "UNMEASURED_TEXT", "applicable_limitations", "axis_tilt_deg", "build_k14_sections",
+    "build_warnings", "ceil_str", "collect_constraints", "collect_sites", "floor_str", "verification_lines",
+]
