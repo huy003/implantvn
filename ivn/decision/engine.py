@@ -47,6 +47,16 @@ def decide(cands: list[Candidate], config: DecisionConfig) -> DecisionResult:
     ids = [c.id for c in cands]
     if len(set(ids)) != len(ids):
         raise DecisionError("id phương án bị trùng")
+    # K10: metric an toàn opt-in (ống/mũi khoan/cặp implant) đã có trong ứng viên thì BẮT BUỘC có
+    # Constraint do người dùng cấp; nếu không, số đo chỉ để hiển thị và ứng viên vẫn "đạt" (fail-open).
+    from ivn.safety_link import OPTIONAL_SAFETY_METRIC_NAMES, SafetyLinkError, require_constraints_for
+
+    present = sorted({k for c in cands for k in c.metrics if k in OPTIONAL_SAFETY_METRIC_NAMES})
+    if present:
+        try:
+            require_constraints_for(present, config.constraints)
+        except SafetyLinkError as e:
+            raise DecisionError(str(e)) from e
     feasible, rejected = filter_feasible(cands, config.constraints)
 
     vectors = {}
