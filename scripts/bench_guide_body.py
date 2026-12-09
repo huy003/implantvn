@@ -92,7 +92,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
     a = ap.parse_args()
-    sp = [0.4, 0.3, 0.2] if a.quick else [0.5, 0.4, 0.3, 0.25, 0.2, 0.15]
+    sp = [0.4, 0.3, 0.2] if a.quick else [0.5, 0.4, 0.3, 0.25, 0.2]
     print(f"offset={OFF} thickness={THK}; sai số lớp nắp (mm) so với giải tích; cận lưới = sqrt(3)/2*s")
     print("| s (mm) | SDF: nút lưới | SDF: mặt | SDF: t (s) | SDF: err trong | SDF: err ngoài | SDF: dày min đo | voxel: mặt | voxel: t (s) | voxel+Taubin15: err trong | err ngoài | voxel thô: err trong | err ngoài | cận sqrt(3)/2 s |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")

@@ -41,7 +41,7 @@ from scipy.spatial import cKDTree
 from ivn.guide import GuideError
 from ivn.mesh_offset import closest_point_on_triangles, unsigned_distance_to_mesh
 
-__all__ = ["HuggingError", "HugParams", "HugResult", "Hugger", "bsr_observed_hug_params", "hug_mesh"]
+__all__ = ["TriIndex", "HuggingError", "HugParams", "HugResult", "Hugger", "bsr_observed_hug_params", "hug_mesh"]
 
 _ANG_NN = 1e-5  # BSR: tích |nu|^2 |m|^2 <= ngưỡng này thì góc := 0 (không phải epsilon mẫu số)
 _TINY = 1.1754944e-38  # FLT_MIN: ngưỡng "w > 0"
@@ -155,6 +155,48 @@ def _unit_vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
     return vn
 
 
+class TriIndex:
+    """Chỉ mục tam giác cho truy vấn "tam giác nào có thể nằm trong bán kính r quanh điểm q".
+
+    KD-tree trên tâm chỉ đúng khi bán kính tam giác nhỏ; tam giác lớn (> 4x trung vị, vd. mặt phẳng sau decimation) làm
+    phình bán kính truy vấn, nên được tách ra và duyệt vét cạn theo khối. Kết quả chính xác (không bỏ sót).
+    """
+
+    def __init__(self, a: np.ndarray, b: np.ndarray, c: np.ndarray):
+        self.cent = (a + b + c) / 3.0
+        self.rad = np.max(np.stack([np.linalg.norm(x - self.cent, axis=1) for x in (a, b, c)]), axis=0)
+        med = float(np.median(self.rad))
+        big = self.rad > max(4.0 * med, 1e-12)
+        self.big_idx = np.flatnonzero(big)
+        self.small_idx = np.flatnonzero(~big)
+        self.rmax_small = float(self.rad[self.small_idx].max()) if self.small_idx.size else 0.0
+        self.tree = cKDTree(self.cent[self.small_idx]) if self.small_idx.size else None
+
+    def pairs(self, q: np.ndarray, r: float):
+        """Các cặp (chỉ số điểm, chỉ số tam giác) với |q - tâm| - bán kính_tam_giác <= r."""
+        qs, ts = [], []
+        if self.tree is not None:
+            cand = self.tree.query_ball_point(q, r=r + self.rmax_small, return_sorted=False)
+            lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
+            if lens.sum():
+                qi = np.repeat(np.arange(q.shape[0]), lens)
+                ti = self.small_idx[np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])]
+                keep = np.linalg.norm(q[qi] - self.cent[ti], axis=1) - self.rad[ti] <= r
+                qs.append(qi[keep])
+                ts.append(ti[keep])
+        if self.big_idx.size:
+            step = max(1, int(2_000_000 // self.big_idx.size))
+            for s0 in range(0, q.shape[0], step):
+                qq = q[s0:s0 + step]
+                d = np.linalg.norm(qq[:, None, :] - self.cent[self.big_idx][None, :, :], axis=2) - self.rad[self.big_idx][None, :]
+                i, j = np.nonzero(d <= r)
+                qs.append(i + s0)
+                ts.append(self.big_idx[j])
+        if not qs:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        return np.concatenate(qs), np.concatenate(ts)
+
+
 class _Target:
     def __init__(self, tv: np.ndarray, tf: np.ndarray):
         self.a, self.b, self.c = tv[tf[:, 0]], tv[tf[:, 1]], tv[tf[:, 2]]
@@ -163,10 +205,7 @@ class _Target:
         if np.any(ln <= 0.0):
             raise HuggingError("mesh đích có mặt diện tích 0")
         self.n = n / ln[:, None]
-        self.cent = (self.a + self.b + self.c) / 3.0
-        self.rad = np.max(np.stack([np.linalg.norm(x - self.cent, axis=1) for x in (self.a, self.b, self.c)]), axis=0)
-        self.rmax = float(self.rad.max())
-        self.tree = cKDTree(self.cent)
+        self.index = TriIndex(self.a, self.b, self.c)
 
 
 def _angle_ok(nu: np.ndarray, m: np.ndarray, a_lim: float) -> np.ndarray:
@@ -188,14 +227,9 @@ def _closest_filtered(P: np.ndarray, nu: np.ndarray, a_lim: float, R: float, tg:
     R2 = R * R
     for s0 in range(0, n, chunk):
         p, q = P[s0:s0 + chunk], nu[s0:s0 + chunk]
-        cand = tg.tree.query_ball_point(p, r=R + tg.rmax, return_sorted=False)
-        lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
-        if lens.sum() == 0:
+        qi, ti = tg.index.pairs(p, R)
+        if qi.size == 0:
             continue
-        qi = np.repeat(np.arange(p.shape[0]), lens)
-        ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])
-        keep = np.linalg.norm(p[qi] - tg.cent[ti], axis=1) - tg.rad[ti] <= R
-        qi, ti = qi[keep], ti[keep]
         ok = _angle_ok(q[qi], tg.n[ti], a_lim)
         qi, ti = qi[ok], ti[ok]
         if qi.size == 0:

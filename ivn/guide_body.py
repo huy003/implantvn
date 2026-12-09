@@ -36,9 +36,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 from ivn.guide import GuideError, SleevePlacement, _signed_distance
+from ivn.guide_hug import TriIndex
 from ivn.mesh_decimate import decimate_quadric
 from ivn.mesh_io import write_stl_binary
 from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, iso_surface_closed,
@@ -291,10 +291,7 @@ def min_wall_thickness(
     fn = np.cross(b - a, c - a)
     area2 = np.linalg.norm(fn, axis=1)
     fn_u = fn / np.where(area2 > 0, area2, 1.0)[:, None]
-    cent = (a + b + c) / 3.0
-    rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
-    rmax = float(rad.max())
-    tree = cKDTree(cent)
+    index = TriIndex(a, b, c)
     e1, e2 = b - a, c - a
     t_eps = _RAY_EPS * spacing_mm
 
@@ -303,12 +300,9 @@ def min_wall_thickness(
         for s0 in range(0, p_all.shape[0], chunk):
             p, d = p_all[s0:s0 + chunk], d_all[s0:s0 + chunk]
             mid = p + d * (cap_mm / 2.0)
-            cand = tree.query_ball_point(mid, r=cap_mm / 2.0 + rmax, return_sorted=False)
-            lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
-            if lens.sum() == 0:
+            qi, ti = index.pairs(mid, cap_mm / 2.0)
+            if qi.size == 0:
                 continue
-            qi = np.repeat(np.arange(p.shape[0]), lens)
-            ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])
             dd = d[qi]
             pvec = np.cross(dd, e2[ti])
             det = np.einsum("ij,ij->i", e1[ti], pvec)
