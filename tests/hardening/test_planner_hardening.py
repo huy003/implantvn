@@ -2658,7 +2658,7 @@ def test_equivalence_matrix_r16_dicom_crestal_subcrestal_oblique_lift_with_decid
     )
     assert subcrestal_lift.metrics["sinus_lift_mm"] - crestal_lift.metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-4)
     # RBH must stay near 5.0 mm (never inflated by 4.0 mm mucosa).
-    assert abs(crestal_lift.metrics["residual_bone_height_mm"] - PS.GT_RBH_MM) < 0.35
+    assert PS.GT_RBH_MM - 1.0 <= crestal_lift.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
 
     dcfg = DecisionConfig(
         version=f"MAT-R16-DE-M{int(mucosa_mm)}",

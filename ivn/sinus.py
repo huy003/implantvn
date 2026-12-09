@@ -1154,6 +1154,8 @@ def implant_sinus_first_floor_protrusion_upper_bound_mm(
         bone_arr, aff, p0, ax, radius, min(length, a0 + 2.0 * rho), rho, spacing_min
     ):
         out = float(length)
+    elif b0 >= length - 1e-12:
+        out = 0.0  # certified bone over the whole implant length: nothing protrudes
     else:
         out = float(max(0.0, length - (b0 - 1e-9)))
     if not math.isfinite(out):

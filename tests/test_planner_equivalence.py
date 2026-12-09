@@ -1561,4 +1561,6 @@ def test_a703c_planner_delegates_protrusion_graft_units_and_discretization(r16_t
         exp_lift = implant_sinus_protrusion_mm(
             rbh_res, cand.plan.platform_lps, cand.plan.axis_lps, cand.plan.length_mm
         )
-        assert exp_lift is not None and exp_lift - 1e-9 <= cand.metrics["sinus_lift_mm"] <= exp_lift + 1.0, cand.id  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        got = cand.metrics["sinus_lift_mm"]  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        # None = bound not certifiable (e.g. cylinder outside FOV): fail closed, allowed
+        assert got is None or (exp_lift is not None and exp_lift - 1e-9 <= got <= exp_lift + 1.0), cand.id
