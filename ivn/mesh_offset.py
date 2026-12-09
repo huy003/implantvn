@@ -44,6 +44,7 @@ __all__ = [
     "iso_surface_closed",
     "validate_closed_mesh",
     "unsigned_distance_to_mesh",
+    "closest_point_on_triangles",
     "MAX_VOXELS_DEFAULT",
     "MAX_PAIR_EVALS_DEFAULT",
 ]
@@ -139,7 +140,8 @@ def _check_closed_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray, float, i
 # ---------------------------------------------------------------------------
 # Khoảng cách điểm-tam giác chính xác (Ericson, Real-Time Collision Detection §5.1.5)
 # ---------------------------------------------------------------------------
-def _point_tri_dist2(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+def _point_tri_closest(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """Điểm gần nhất trên tam giác (Ericson 2005, §5.1.5), vector hóa theo hàng."""
     ab, ac, ap = b - a, c - a, p - a
     d1 = np.einsum("ij,ij->i", ab, ap)
     d2 = np.einsum("ij,ij->i", ac, ap)
@@ -170,8 +172,17 @@ def _point_tri_dist2(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray)
         put((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + ac * (d2 / (d2 - d6))[:, None])
         put((va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0),
             b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))[:, None])
-    diff = p - q
+    return q
+
+
+def _point_tri_dist2(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    diff = p - _point_tri_closest(p, a, b, c)
     return np.einsum("ij,ij->i", diff, diff)
+
+
+def closest_point_on_triangles(p: Any, a: Any, b: Any, c: Any) -> np.ndarray:
+    """Điểm gần nhất trên từng tam giác (a,b,c) (mỗi hàng một cặp điểm-tam giác)."""
+    return _point_tri_closest(*(np.asarray(x, dtype=np.float64) for x in (p, a, b, c)))
 
 
 def unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> np.ndarray:
@@ -545,15 +556,20 @@ def _signed_field(tri, origin, s, shape, w, max_pair_evals):
     return phi, n_band
 
 
-def iso_surface_closed(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: str = "iso-surface rỗng"):
+def iso_surface_closed(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: str = "iso-surface rỗng",
+                       iso_shift: float = 0.0):
     """Mặt phi = 0 (phi < 0 = trong) của trường lưới: đẩy phi == 0 sang phía ngoài, marching tets, gộp đỉnh,
     kiểm kín/đa tạp/Euler. Trả ``(vertices, faces, is_closed, euler)`` (hệ lưới, gốc ``origin``); sai -> raise.
 
-    Sửa ``phi`` tại chỗ (ca phi == 0). Yêu cầu: phi hữu hạn; mọi nút biên lưới phi > 0 (mặt phải nằm gọn
+    ``iso_shift`` (theo bước lưới, mặc định 0): cộng ``iso_shift * spacing`` vào phi trước khi trích (dời iso vào phía trong
+    một đoạn nhỏ). Dùng khi hình học thẳng hàng với lưới (nhiều nút phi == 0 đúng): đẩy đỉnh iso tách khỏi nút lưới hơn
+    dung sai gộp đỉnh để không tạo đỉnh thắt (không đa tạp). Sửa ``phi`` tại chỗ (ca phi == 0). Yêu cầu: phi hữu hạn; mọi nút biên lưới phi > 0 (mặt phải nằm gọn
     trong lưới, nếu không mặt hở -> bị từ chối ở bước kiểm kín).
     """
     s = float(spacing_mm)
     org = np.asarray(origin, dtype=np.float64)
+    if iso_shift != 0.0:
+        phi += np.float32(iso_shift * s)
     tie = phi == 0
     if np.any(tie):
         phi[tie] = np.float32(_TIE_EPS * s)

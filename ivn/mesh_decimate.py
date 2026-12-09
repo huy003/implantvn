@@ -69,8 +69,18 @@ def _plane_quadrics(v: np.ndarray, f: np.ndarray):
     return np.einsum("fi,fj->fij", p, p), n, ln * 0.5            # (F,4,4)
 
 
+def _cross3(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _sub3(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
 def _err(Q: np.ndarray, p: np.ndarray) -> float:
-    h = np.append(p, 1.0)
+    h = np.empty(4)
+    h[:3] = p
+    h[3] = 1.0
     return float(h @ Q @ h)
 
 
@@ -129,6 +139,8 @@ def decimate_quadric(
             vf[x].add(i)
     valive = np.ones(nv, dtype=bool)
     ver = np.zeros(nv, dtype=np.int64)
+
+    vl = [(float(r[0]), float(r[1]), float(r[2])) for r in v]
 
     def nbrs(x):
         return {y for fi in vf[x] for y in tri[fi] if y != x}
@@ -195,19 +207,21 @@ def decimate_quadric(
         na, nb = nbrs(a), nbrs(b)
         if (na & nb) != opp:
             continue
-        # tetra cuối cùng: không co nếu còn <= 4 đỉnh trong vùng
         ok = True
-        for x, other in ((a, b), (b, a)):
+        pa, pb_, pp = vl[a], vl[b], (float(pos[0]), float(pos[1]), float(pos[2]))
+        for x in (a, b):
             for fi in vf[x]:
                 if fi in both:
                     continue
                 t = tri[fi]
-                p_old = [v[i] for i in t]
-                n_old = np.cross(p_old[1] - p_old[0], p_old[2] - p_old[0])
-                p_new = [pos if i == x else v[i] for i in t]
-                n_new = np.cross(p_new[1] - p_new[0], p_new[2] - p_new[0])
-                lo, ln_ = float(np.linalg.norm(n_old)), float(np.linalg.norm(n_new))
-                if ln_ <= _MIN_AREA_FRACTION * lo or float(n_old @ n_new) <= _MIN_NORMAL_COS * lo * ln_:
+                p_old = [vl[i] for i in t]
+                p_new = [pp if i == x else vl[i] for i in t]
+                n_old = _cross3(_sub3(p_old[1], p_old[0]), _sub3(p_old[2], p_old[0]))
+                n_new = _cross3(_sub3(p_new[1], p_new[0]), _sub3(p_new[2], p_new[0]))
+                lo = math.sqrt(n_old[0] * n_old[0] + n_old[1] * n_old[1] + n_old[2] * n_old[2])
+                ln_ = math.sqrt(n_new[0] * n_new[0] + n_new[1] * n_new[1] + n_new[2] * n_new[2])
+                dot = n_old[0] * n_new[0] + n_old[1] * n_new[1] + n_old[2] * n_new[2]
+                if ln_ <= _MIN_AREA_FRACTION * lo or dot <= _MIN_NORMAL_COS * lo * ln_:
                     ok = False
                     break
             if not ok:
@@ -216,6 +230,7 @@ def decimate_quadric(
             continue
         # co b -> a
         v[a] = pos
+        vl[a] = pp
         Q[a] = Q[a] + Q[b]
         for fi in list(fb):
             if fi in both:

@@ -9,8 +9,9 @@ Pipeline (độc lập; đối chiếu BSR/DenCT/Slicer-FSP ở docs/knowledge/K
 2. D = SDF có dấu chính xác tới mesh giải phẫu (``mesh_offset.signed_distance_grid``; âm = trong).
 3. Vỏ: {offset <= D <= offset + thickness} giao footprint. Trường F = max(offset - D, D - offset - thickness, F_footprint)
    (âm = trong vật liệu; mọi toán tử là min/max của hàm 1-Lipschitz nên iso F = 0 giữ cận sai số lưới).
-4. Loại undercut (``undercut="block"``): R(x) = min trên phần đường thẳng theo w phía miệng của (D - offset); vùng
-   R < 0 là bóng của (giải phẫu + khe hở) quét theo hướng chèn, máng không được có vật liệu ở đó (F = max(F, -R)).
+4. Loại undercut (``undercut="block"``): thay D bằng D_sw(x) = min_{t>=0} D(x - t w) = khoảng cách chính xác tới vật S_sw =
+   giải phẫu quét theo hướng chèn (khoảng cách tới hợp = min khoảng cách; = min chạy theo cột lưới). Vỏ ôm S_sw (như
+   đắp sáp chặn undercut) nên độ dày vỏ không bị cắt mỏng.
 5. Hợp ống: F = min(F, F_ống) với F_ống là SDF chính xác của vật tròn xoay đặc (``guide._signed_distance``: thân sleeve +
    lip); trừ lỗ khoan: F = max(F, r_bore - rho), rho = khoảng cách tới trục sleeve (trụ vô hạn, đồng trục implant),
    r_bore = (inner_diameter + bore_gap) / 2.
@@ -53,6 +54,7 @@ __all__ = [
 _BOUND = math.sqrt(3.0) / 2.0     # cận sai số phi tại đỉnh theo spacing (K17)
 _MIN_RES_SHELL = 2.0              # độ phân giải số: thickness >= 2*spacing, r_bore >= 2*spacing
 _PROTECT_BAND = math.sqrt(3.0)    # (theo spacing) đỉnh gần thành lỗ khoan hơn mức này được bảo vệ khỏi Taubin/decimation
+_ISO_SHIFT = 1e-3                 # (theo spacing) dời iso vào trong để tách đỉnh khỏi nút lưới khi hình học thẳng hàng lưới
 _RAY_EPS = 0.05                   # (theo spacing) bỏ giao điểm tia quá gần điểm xuất phát (tự chạm mặt kề)
 
 
@@ -271,13 +273,16 @@ def _vertex_normals(v: np.ndarray, f: np.ndarray) -> np.ndarray:
 
 
 def min_wall_thickness(
-    vertices: np.ndarray, faces: np.ndarray, *, cap_mm: float, spacing_mm: float, chunk: int = 4000
+    vertices: np.ndarray, faces: np.ndarray, *, cap_mm: float, spacing_mm: float,
+    fail_below_mm: Optional[float] = None, chunk: int = 4000,
 ) -> Tuple[float, np.ndarray]:
     """Độ dày cục bộ tại MỌI đỉnh: khoảng cách tia từ đỉnh theo -pháp tuyến tới mặt thoát đầu tiên (tối đa ``cap_mm``).
 
     Trả ``(min, per_vertex)``; đỉnh không gặp mặt thoát trong ``cap_mm`` nhận ``cap_mm`` (đủ dày so với cap).
-    Tại đỉnh ở cạnh lồi pháp tuyến trung bình nên tia chéo cho giá trị >= độ dày mặt: không báo mỏng giả ở cạnh.
     Giao điểm: Moller-Trumbore, chỉ tính mặt hướng cùng chiều tia (thoát khỏi vật rắn), bỏ t < 0.05*spacing.
+    Cạnh lồi/đỉnh góc: pháp tuyến đỉnh là trung bình nên có thể trùng hướng một mặt kề và cho tia ngắn giả (nêm thực sự
+    nhọn ở mép). Nếu ``fail_below_mm`` được cho, đỉnh có kết quả < ngưỡng được đo lại theo pháp tuyến TỪNG mặt kề và lấy
+    GIÁ TRỊ LỚN NHẤT: đỉnh trên tấm mỏng thật (mọi hướng đều ngắn) vẫn bị báo, đỉnh ở mép nêm không bị báo giả.
     """
     v = np.asarray(vertices, dtype=np.float64)
     f = np.asarray(faces, dtype=np.int64)
@@ -291,36 +296,55 @@ def min_wall_thickness(
     rmax = float(rad.max())
     tree = cKDTree(cent)
     e1, e2 = b - a, c - a
-    out = np.full(v.shape[0], float(cap_mm))
     t_eps = _RAY_EPS * spacing_mm
-    for s0 in range(0, v.shape[0], chunk):
-        p = v[s0:s0 + chunk]
-        d = -n_v[s0:s0 + chunk]
-        mid = p + d * (cap_mm / 2.0)
-        cand = tree.query_ball_point(mid, r=cap_mm / 2.0 + rmax, return_sorted=False)
-        lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
-        if lens.sum() == 0:
-            continue
-        qi = np.repeat(np.arange(p.shape[0]), lens)
-        ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])
-        dd = d[qi]
-        pvec = np.cross(dd, e2[ti])
-        det = np.einsum("ij,ij->i", e1[ti], pvec)
-        exit_face = np.einsum("ij,ij->i", dd, fn_u[ti]) > 0.0
-        ok = exit_face & (np.abs(det) > 1e-14)
-        qi, ti, dd, pvec, det = qi[ok], ti[ok], dd[ok], pvec[ok], det[ok]
-        inv = 1.0 / det
-        tvec = p[qi] - a[ti]
-        u = np.einsum("ij,ij->i", tvec, pvec) * inv
-        qv = np.cross(tvec, e1[ti])
-        w = np.einsum("ij,ij->i", dd, qv) * inv
-        tt = np.einsum("ij,ij->i", e2[ti], qv) * inv
-        hit = (u >= -1e-9) & (w >= -1e-9) & (u + w <= 1.0 + 1e-9) & (tt > t_eps) & (tt <= cap_mm)
-        if np.any(hit):
-            res = np.full(p.shape[0], float(cap_mm))
-            np.minimum.at(res, qi[hit], tt[hit])
-            out[s0:s0 + chunk] = res
-    return float(out.min()), out
+
+    def rays(p_all: np.ndarray, d_all: np.ndarray) -> np.ndarray:
+        out = np.full(p_all.shape[0], float(cap_mm))
+        for s0 in range(0, p_all.shape[0], chunk):
+            p, d = p_all[s0:s0 + chunk], d_all[s0:s0 + chunk]
+            mid = p + d * (cap_mm / 2.0)
+            cand = tree.query_ball_point(mid, r=cap_mm / 2.0 + rmax, return_sorted=False)
+            lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
+            if lens.sum() == 0:
+                continue
+            qi = np.repeat(np.arange(p.shape[0]), lens)
+            ti = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])
+            dd = d[qi]
+            pvec = np.cross(dd, e2[ti])
+            det = np.einsum("ij,ij->i", e1[ti], pvec)
+            ok = (np.einsum("ij,ij->i", dd, fn_u[ti]) > 0.0) & (np.abs(det) > 1e-14)
+            qi, ti, dd, pvec, det = qi[ok], ti[ok], dd[ok], pvec[ok], det[ok]
+            inv = 1.0 / det
+            tvec = p[qi] - a[ti]
+            u = np.einsum("ij,ij->i", tvec, pvec) * inv
+            qv = np.cross(tvec, e1[ti])
+            w = np.einsum("ij,ij->i", dd, qv) * inv
+            tt = np.einsum("ij,ij->i", e2[ti], qv) * inv
+            hit = (u >= -1e-9) & (w >= -1e-9) & (u + w <= 1.0 + 1e-9) & (tt > t_eps) & (tt <= cap_mm)
+            if np.any(hit):
+                res = np.full(p.shape[0], float(cap_mm))
+                np.minimum.at(res, qi[hit], tt[hit])
+                out[s0:s0 + chunk] = res
+        return out
+
+    per = rays(v, -n_v)
+    if fail_below_mm is not None:
+        sus = np.flatnonzero(per < fail_below_mm)
+        if sus.size:
+            best = per.copy()
+            is_sus = np.zeros(v.shape[0], dtype=bool)
+            is_sus[sus] = True
+            fm = is_sus[f[:, 0]] | is_sus[f[:, 1]] | is_sus[f[:, 2]]
+            fi = np.flatnonzero(fm)
+            for k in range(3):
+                vi = f[fi, k]
+                sel = is_sus[vi]
+                if not np.any(sel):
+                    continue
+                r = rays(v[vi[sel]], -fn_u[fi[sel]])
+                np.maximum.at(best, vi[sel], r)
+            per = best
+    return float(per.min()), per
 
 
 # ---------------------------------------------------------------------------- pipeline
@@ -431,16 +455,16 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     D = sdg.phi
     tm["sdf"] = time.perf_counter() - t0
 
-    # --- vỏ ∩ footprint (∩ không bóng undercut)
+    # --- vỏ ∩ footprint; block: vỏ của vật "đã chặn undercut" S_sw (giải phẫu quét theo +w)
     t0 = time.perf_counter()
-    Fld = np.maximum(np.float32(off) - D, D - np.float32(off + T))
+    Dsh = D
+    if undercut == "block":
+        # khoảng cách tới S_sw = min_{t>=0} D(x - t w) (khoảng cách tới hợp = min khoảng cách) = min chạy theo cột
+        Dsh = np.minimum.accumulate(D, axis=2)
+    Fld = np.maximum(np.float32(off) - Dsh, Dsh - np.float32(off + T))
     np.maximum(Fld, _polygon_sd(xs, ys, poly)[:, :, None], out=Fld)
     np.maximum(Fld, (np.float32(footprint.w_min_mm) - zs.astype(np.float32))[None, None, :], out=Fld)
     np.maximum(Fld, (zs.astype(np.float32) - np.float32(footprint.w_max_mm))[None, None, :], out=Fld)
-    Rsh = None
-    if undercut == "block":
-        Rsh = np.minimum.accumulate(D - np.float32(off), axis=2)
-        np.maximum(Fld, -Rsh, out=Fld)
     tm["shell"] = time.perf_counter() - t0
 
     # --- ống: trường, kiểm va chạm trên hộp con
@@ -465,12 +489,11 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         in_bore = rho_i < bore_r[i]
         Dsub = D[sl].ravel()
         ann = solid & ~in_bore
-        if np.any(ann & (Dsub < np.float32(off))):
-            raise GuideBodyError(f"ống {i} chạm giải phẫu: có điểm thân ống cách mesh < khe hở {off} mm")
+        if np.any(ann & (Dsh[sl].ravel() < np.float32(off))):
+            raise GuideBodyError(f"ống {i} chạm giải phẫu (hoặc nằm trong bóng undercut khi block): "
+                                 f"có điểm thân ống cách mesh < khe hở {off} mm")
         if np.any(solid & in_bore & (Dsub < 0)):
             raise GuideBodyError(f"lỗ khoan {i} bị chặn: giải phẫu nằm trong đường khoan tại vùng sleeve")
-        if Rsh is not None and np.any(ann & (Rsh[sl].ravel() < 0)):
-            raise GuideBodyError(f"ống {i} nằm trong bóng undercut theo hướng chèn (máng không đặt xuống được)")
         for j, (spj, (pbj, aj, _, _)) in enumerate(zip(sleeves, tube_geo)):
             if j == i:
                 continue
@@ -507,8 +530,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         raise GuideBodyError("thân rỗng: footprint/w-range không giao với vùng cách mesh [offset, offset+thickness]")
 
     t0 = time.perf_counter()
-    vi, fi, _, _ = iso_surface_closed(Fld, s, lo, empty_msg="iso-surface rỗng")
-    del Fld, D, Rsh
+    vi, fi, _, _ = iso_surface_closed(Fld, s, lo, empty_msg="iso-surface rỗng", iso_shift=_ISO_SHIFT)
+    del Fld, D, Dsh
     tm["iso"] = time.perf_counter() - t0
     n_iso_v, n_iso_f = int(vi.shape[0]), int(fi.shape[0])
     vw = vi @ R + org                      # về LPS
@@ -540,7 +563,12 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     tm["decimate"] = time.perf_counter() - t0
     if hugging is not None:
         ctx = HuggingContext(V, F, off, T, s, protected_mask(vw))
-        vh = np.asarray(hugging(vw.copy(), fi.copy(), ctx), dtype=np.float64)
+        try:
+            vh = np.asarray(hugging(vw.copy(), fi.copy(), ctx), dtype=np.float64)
+        except GuideBodyError:
+            raise
+        except GuideError as exc:
+            raise GuideBodyError(f"hugging thất bại: {exc}") from exc
         if vh.shape != vw.shape or not np.all(np.isfinite(vh)):
             raise GuideBodyError("hugging trả về đỉnh sai hình dạng hoặc không hữu hạn")
         vw = vh
@@ -552,7 +580,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     dev = 0.0
     if smooth is not None or decimate is not None or hugging is not None:
         dev = float(unsigned_distance_to_mesh(v_iso, f_iso, vw).max())
-    tol = _BOUND * s * (1.0 + 1e-6) + dev
+    tol = _BOUND * s * (1.0 + 1e-6) + _ISO_SHIFT * s + dev
     rep = mesh_topology_report(vw, fi)
     if not rep.is_closed_manifold or rep.signed_volume is None or rep.signed_volume <= 0.0:
         raise GuideBodyError("mesh cuối không phải đa tạp kín định hướng ra ngoài (kiểm in thất bại)")
@@ -572,8 +600,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         if rmin < bore_r[i] - tol:
             raise GuideBodyError(f"lỗ khoan {i} bị chặn/hẹp: bán kính đo {rmin:.4f} < {bore_r[i]:.4f} - cận {tol:.4f}")
     cap_t = T
-    tmin, _ = min_wall_thickness(vw, fi, cap_mm=cap_t, spacing_mm=s)
     tol_t = 2.0 * tol
+    tmin, _ = min_wall_thickness(vw, fi, cap_mm=cap_t, spacing_mm=s, fail_below_mm=T - tol_t)
     if tol_t >= T:
         raise GuideBodyError(f"cận đo độ dày {tol_t:.4f} mm >= thickness {T}: giảm spacing_mm để kiểm được")
     if tmin < T - tol_t:
@@ -588,12 +616,22 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         "tolerance_mm": tol, "grid_bound_mm": _BOUND * s, "post_process_dev_mm": dev, "taubin_max_displacement_mm": smooth_disp,
         "bore_radius_min_mm": bore_min, "bore_radius_nominal_mm": list(bore_r),
         "min_thickness_mm": tmin, "thickness_required_mm": T, "thickness_tolerance_mm": tol_t,
-        "undercut_mode": undercut, "decimation": dec_info, "hugging": hugging is not None,
+        "undercut_mode": undercut, "decimation": dec_info, "hugging": _hug_summary(hugging),
         "bore_scope": "trụ vô hạn đồng trục sleeve",
     }
     params = {"thickness_mm": T, "offset_mm": off, "spacing_mm": s, "bore_gap_mm": gap, "undercut": undercut,
               "n_sleeves": len(sleeves)}
     return GuideBodyResult(vw, fi, LABEL, params, shape, n_iso_v, n_iso_f, checks, tm)
+
+
+def _hug_summary(h: Any) -> Any:
+    last = getattr(h, "last", None)
+    if h is None:
+        return False
+    if last is None:
+        return True
+    return {"iterations": last.iterations, "exit_reason": last.exit_reason, "rms_gap_mm": last.rms_gap_mm,
+            "max_displacement_mm": last.max_displacement_mm, "n_huggable": last.n_huggable}
 
 
 def write_guide_body_stl(path: "str | Path", result: GuideBodyResult) -> int:
