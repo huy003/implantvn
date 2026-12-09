@@ -1,0 +1,11 @@
+# K2 DONE — mô hình đường ống thần kinh (Sonnet R&D, nhánh wp/K2)
+- File: `ivn/canal.py` (mới), `tests/test_canal.py` (20 test), `docs/knowledge/K2.md`, file này. Không sửa planner/geom.
+- API: `CanalPath` (Catmull-Rom centripetal mặc định, sample theo arc, parallel transport), `canal_to_labelmap`, `implant_canal_clearance_mm`/`_from_implant` (swept-sphere, trả âm khi xuyên, điểm gần nhất + arc), `centerline_from_mask` (EDT+Dijkstra 26, fail closed).
+- pytest: `tests/test_canal.py` 20 passed; portability 0 vi phạm; ast 3.9 OK. Chưa chạy full pytest, chưa chạy Python 3.9 thật.
+- Đáp án giải tích: đường thẳng, cung πR/2 (giảm sai số theo số điểm), thể tích πr²L(+caps) kể cả affine xoay, d−r_i−r_c, xuyên âm, trục/bán kính ±1 voxel.
+- So với EDT cũ trên cùng phantom: cả hai ±1 voxel; cũ kẹp 0 khi va chạm, mới trả âm; mới thiên cao ~0.2 mm (bán kính ước thấp) — xem K2.md §5.
+- Bench 200³: rasterize 0.10 s, centerline 0.03–0.10 s.
+- BSR: xác minh cấu trúc nội suy (tham số đều theo chỉ số, cubic Catmull-Rom đều); GIÁ TRỊ hằng số, bán kính, tube, khoảng cách, ngưỡng: CHƯA xác minh (dữ liệu .rdata không có trong kho). Mạng FNNNet không áp dụng.
+- Giới hạn: clearance chính xác ở thân implant, bảo thủ ở đầu phẳng; centerline cần ROI ≤ 2·10⁶ voxel; mức kiểm = synthetic.
+- Mở: Lead quyết tích hợp planner, ngưỡng gần/xuyên (config có duyệt), quy trình xác nhận `from_mask`.
+- Model tier: Sonnet.
