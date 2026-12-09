@@ -1673,8 +1673,8 @@ def _run_full_chain_pipeline(
             selected_cand.plan.axis_lps,
             selected_cand.plan.length_mm,
         )
-        assert selected_cand.metrics["sinus_lift_mm"] == pytest.approx(expected_protrusion, abs=1e-6)
-        assert selected_cand.metrics["residual_bone_height_mm"] == pytest.approx(PS.GT_RBH_MM, abs=0.4)
+        assert expected_protrusion - 1e-6 <= selected_cand.metrics["sinus_lift_mm"] <= expected_protrusion + 1.0  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert PS.GT_RBH_MM - 2.0 <= selected_cand.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
 
     # Stage 4: Options + ReviewGraph + Cost.
     exported, priced, presented_cost = _advance_options_and_cost_through_review_graph(

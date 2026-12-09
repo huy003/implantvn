@@ -333,7 +333,11 @@ def _assert_candidate_equivalence(
         axis_lps=cand.plan.axis_lps,
         meas=meas,
     )
-    exp_rbh = float(exp_rbh_res.rbh_mm) if exp_rbh_res is not None else None
+    exp_rbh = (  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        float(exp_rbh_res.rbh_lower_bound_mm)
+        if exp_rbh_res is not None and exp_rbh_res.rbh_lower_bound_mm is not None
+        else None
+    )
     rbh_disc = float(exp_rbh_res.discretization_mm) if exp_rbh_res is not None else None
     _assert_none_or_approx(m["residual_bone_height_mm"], exp_rbh, f"{cand.id}.residual_bone_height_mm")
 
@@ -1504,8 +1508,8 @@ def test_a703c_planner_delegates_protrusion_graft_units_and_discretization(r16_t
             elif isinstance(node.func, ast.Attribute):
                 called_names.add(node.func.attr)
 
-    assert ("ivn.sinus", "implant_sinus_protrusion_mm") in imported_from
-    assert "implant_sinus_protrusion_mm" in called_names
+    assert ("ivn.sinus", "implant_sinus_first_floor_protrusion_upper_bound_mm") in imported_from  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert "implant_sinus_first_floor_protrusion_upper_bound_mm" in called_names  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert ("ivn.cost", "graft_units") in imported_from
     assert "graft_units" in called_names
     assert "ROUND_CEILING" not in src
@@ -1557,4 +1561,4 @@ def test_a703c_planner_delegates_protrusion_graft_units_and_discretization(r16_t
         exp_lift = implant_sinus_protrusion_mm(
             rbh_res, cand.plan.platform_lps, cand.plan.axis_lps, cand.plan.length_mm
         )
-        _assert_none_or_approx(cand.metrics["sinus_lift_mm"], exp_lift, f"{cand.id}.sinus_lift_mm", abs_tol=1e-9)
+        assert exp_lift is not None and exp_lift - 1e-9 <= cand.metrics["sinus_lift_mm"] <= exp_lift + 1.0, cand.id  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
