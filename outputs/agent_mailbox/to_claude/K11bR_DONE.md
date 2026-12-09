@@ -11,3 +11,11 @@ Probe (scratchpad/k11b_audit/): fuzz.py (lưới xoay/dị hướng, phiến ngh
 - F2 đã thắt đúng (2‖sp‖ theo lưới thực; tilt GT cạnh chính xác). Nhẹ: test_adapter_extra tư thế nghiêng chỉ còn chặn trên `≤ length` (lý do nêu rõ, chấp nhận).
 - F4 [MAJOR, fail-open, MỚI] hốc kín nhỏ nằm LỆCH BÊN giữa các đường dò, gần mào (đoạn đầu chưa chứng nhận) ⇒ ub = 0.0 trong khi GT lớn; hốc mask thấy rõ (hàng chục tâm). Tái hiện tối giản: `python scratchpad/k11b_audit/repro2.py`: lưới 0.3 mm, xương z≥0 trừ cầu rỗng r=0.8 tại (x=1.2,z=1.0), implant r=2.5, L=9, platform (0,0,0) trục +z ⇒ ub 0.0 vs GT 8.8 (9 đường: tâm + bán kính 2.5 bỏ lọt hốc rộng 0.4-2.0). Cùng độ sâu x=0 hoặc x=2.0 ⇒ ub 9.0 đúng. Fuzz `pocket.py 1 400`: 31/103 ca hợp lệ vi phạm (tilt 11-47°, r 2-3.5).
   Nguyên nhân: nhánh `b0 >= length ⇒ 0.0` + đoạn đầu chỉ được kiểm trên 9 đường. Đề xuất: kiểm đoạn đầu bằng chính tập ô không chứng nhận (hốc nonbone mask thấy bên trong hình trụ trước a0 ⇒ t_c=0/L), hoặc chỉ tin t_c khi a0 ≈ 0 (đoạn đầu ≤ ~2ρ); ít nhất đừng trả 0.0 khi a0 > 0. Thêm test hốc lệch bên.
+
+## K11bR3 — re-audit ca74a26: VERDICT PASS (kèm giới hạn G nêu rõ)
+- Diff c973929..HEAD: dò dày từng đường (lưới bước 0.5·min_sp phủ đĩa r+ρ, mẫu w∈[−ρ,a0+ρ], đơn điệu theo từng đường) thay tiêu chí toàn trụ; chứng minh phủ trong K11.md hợp lý (ô Voronoi cạnh ≥ min_sp, bề rộng = spacing với affine xoay+tỉ lệ).
+- (b) pocket.py: 2 ca vi phạm (it 1 seed 1; it 186 seed 3) đều có GT nhìn-được-bằng-mask = 0 (mái xương không có tâm nào ⇒ giả thiết G), không phải lỗi thật.
+- (c) fuzz mới trong scratchpad (fuzzA.py: spacing có 1.0, thẳng/xoay, min-cavity 1.0/0.5 × 500; rim.py: hốc ở rìa đĩa r±0.3, trục nghiêng ≤40°, mào nghiêng ≤50°, lưới xoay + dị hướng (0.25,0.25,1.0), 3×400): 0 ca REAL; chỉ seed 151 (G) và các ca hốc/mái < một voxel (mask-GT = 0). repro2: 0 BAD.
+- (d) mào nghiêng 0–45° × spacing (0.3³, 0.25/0.25/1.0) × platform −0.5…2: ub = GT + 0.2…0.8, không còn bị đẩy lên L.
+- (e) check_portability OK; test sinus/planner/adapter/contracts/e2e/hardening: 977 passed, 18 skipped.
+- Lưu ý: độ dư trung vị ~1.0 mm; ca hốc nhỏ hơn voxel/mái mỏng hơn voxel vẫn ngoài phạm vi (G, đã ghi K11.md).
