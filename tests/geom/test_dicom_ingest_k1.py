@@ -104,7 +104,8 @@ def test_skips_dicomdir_sr_pr_pdf_dsstore_txt_and_records_reasons(tmp_path):
     h = lambda n: hashlib.sha256(n.encode()).hexdigest()  # noqa: E731
     assert "DICOMDIR" in sk[h("DICOMDIR")]["reason"] and "Structured Report" in sk[h("sr")]["reason"]
     assert "Presentation" in sk[h("pr")]["reason"]
-    assert "không phải file DICOM" in sk[h(".DS_Store")]["reason"] and sk[h("ghi_chu.txt")]["ext"] == ".txt"
+    assert "tệp ẩn" in sk[h(".DS_Store")]["reason"] and sk[h("ghi_chu.txt")]["ext"] == ".txt"
+    assert "không phải file DICOM" in sk[h("rong")]["reason"]
     assert "ghi_chu" not in str(vol.provenance) and "DS_Store" not in str(vol.provenance)
     salted = load_series(tmp_path, salt=b"case-salt").provenance["skipped_files"]
     assert {s["path_sha256"] for s in salted}.isdisjoint(sk)
@@ -177,21 +178,20 @@ def test_two_series_list_choose_and_fail_closed_without_choice(tmp_path):
 
 # --- 3. Image Pixel / MONOCHROME1 / Rescale -----------------------------------
 @pytest.mark.parametrize("signed,bits", [(True, 16), (False, 12), (True, 12)])
-def test_monochrome1_gives_same_values_after_inversion(tmp_path, signed, bits):
+def test_monochrome1_values_not_inverted_only_flagged(tmp_path, signed, bits):
+    """PS3.3 C.7.6.3.1.2: Photometric chỉ ảnh hưởng hiển thị; Modality LUT cho giá trị đo như nhau."""
     lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1))) if signed else (0, 1 << bits)
-    logical = np.random.default_rng(3).integers(lo, hi, (5, 6, 8)).astype(np.int32)   # giá trị MONOCHROME2 tương đương
-    mask = (1 << bits) - 1
-    dt = np.int16 if signed else np.uint16
-    comp = (-1 - logical) if signed else (mask - logical)                              # lưu MONOCHROME1 = bù
+    stored = np.random.default_rng(3).integers(lo, hi, (5, 6, 8)).astype(np.int16 if signed else np.uint16)
     slopes, icpts = [1.0, 2.0, 0.5, 1.0, 3.0], [-1024.0, 0.0, 10.0, 5.0, -7.0]
-    write_series(tmp_path / "m2", logical.astype(dt), signed=signed, bits_stored=bits, slopes=slopes, icpts=icpts)
-    write_series(tmp_path / "m1", comp.astype(dt), signed=signed, bits_stored=bits, slopes=slopes, icpts=icpts,
+    write_series(tmp_path / "m2", stored, signed=signed, bits_stored=bits, slopes=slopes, icpts=icpts)
+    write_series(tmp_path / "m1", stored, signed=signed, bits_stored=bits, slopes=slopes, icpts=icpts,
                  photometric="MONOCHROME1")
     v2, v1 = load_series(tmp_path / "m2"), load_series(tmp_path / "m1")
     assert np.array_equal(v1.data, v2.data)
-    assert v1.provenance["photometric_inverted"] and not v2.provenance["photometric_inverted"]
-    expect = logical.astype(np.float32) * np.array(slopes, np.float32)[:, None, None] + np.array(icpts, np.float32)[:, None, None]
-    assert np.allclose(v2.data, expect, atol=1e-4)
+    expect = stored.astype(np.float32) * np.array(slopes, np.float32)[:, None, None] + np.array(icpts, np.float32)[:, None, None]
+    assert np.allclose(v1.data, expect, atol=1e-4)
+    assert v1.provenance["display_inverted"] is True and v2.provenance["display_inverted"] is False
+    assert v1.provenance["photometric_interpretation"] == "MONOCHROME1"
 
 
 def test_unused_high_bits_are_ignored(tmp_path):
@@ -414,3 +414,123 @@ def test_load_400_slices_256_is_fast(tmp_path):
     dt = time.perf_counter() - t
     assert v.data.shape == (400, 256, 256)
     assert dt < 10.0, f"nạp 400 lát quá chậm: {dt:.2f}s"
+
+
+# --- vòng sửa K1R ------------------------------------------------------------
+def _write_headerless(ds, path, *, implicit, little):
+    from pydicom.filebase import DicomBytesIO
+    b = DicomBytesIO()
+    b.is_little_endian, b.is_implicit_VR = little, implicit
+    d = Dataset()
+    for e in ds:
+        d.add(e)
+    d.is_little_endian, d.is_implicit_VR = little, implicit
+    pydicom.filewriter.write_dataset(b, d)
+    path.write_bytes(b.getvalue())
+
+
+def _headerless_dir(src_dir, dst_dir, *, implicit, little):
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for k, f in enumerate(sorted(src_dir.iterdir())):
+        _write_headerless(pydicom.dcmread(f), dst_dir / f"IM{k:04d}", implicit=implicit, little=little)
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+def test_h1_headerless_little_endian_explicit_and_implicit_accepted(tmp_path, implicit):
+    st = _stored(6, seed=31)
+    write_series(tmp_path / "src", st)
+    _headerless_dir(tmp_path / "src", tmp_path / "h", implicit=implicit, little=True)
+    v = load_series(tmp_path / "h")
+    assert np.array_equal(v.data, st.astype(np.float32)) and v.provenance["headerless_files_accepted"] == 6
+
+
+def test_h1_headerless_big_endian_rejected_not_silently_wrong(tmp_path):
+    write_series(tmp_path / "src", _stored(6, seed=32))
+    _headerless_dir(tmp_path / "src", tmp_path / "be", implicit=False, little=False)
+    with pytest.raises(IngestError, match="File Meta"):
+        load_series(tmp_path / "be")
+
+
+def test_h1_headerless_truncated_pixeldata_rejected(tmp_path):
+    write_series(tmp_path / "src", _stored(4, seed=33))
+    _headerless_dir(tmp_path / "src", tmp_path / "h", implicit=False, little=True)
+    f = sorted((tmp_path / "h").iterdir())[1]
+    f.write_bytes(f.read_bytes()[:-10])
+    with pytest.raises(IngestError):
+        load_series(tmp_path / "h")
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid") or __import__("os").geteuid() == 0, reason="cần POSIX không phải root")
+def test_m1_os_errors_do_not_leak_paths(tmp_path):
+    import os
+    d = tmp_path / "Nguyen_Van_A_19800101"
+    write_series(d, _stored(4))
+    f = sorted(d.iterdir())[1]
+    os.chmod(f, 0)
+    try:
+        for fn in (lambda: load_series(d), lambda: list_series(d)):
+            with pytest.raises(IngestError) as ei:
+                fn()
+            m = str(ei.value)
+            assert "Nguyen" not in m and str(tmp_path) not in m and f.name not in m and "errno" in m
+        with pytest.raises(IngestError) as ei:
+            load_series(tmp_path / "Nguyen_Van_A_nonexistent")
+        assert "Nguyen" not in str(ei.value)
+    finally:
+        os.chmod(f, 0o644)
+
+
+def test_m2_ext_whitelist_and_no_name_fragments(tmp_path):
+    write_series(tmp_path, _stored(4))
+    for n in ("Nguyen.Van.A", "BN.Tran.1980", "x.report", "ghi_chu.txt"):
+        (tmp_path / n).write_bytes(b"junk" * 50)
+    v = load_series(tmp_path)
+    exts = sorted(s["ext"] for s in v.provenance["skipped_files"])
+    assert exts == [".txt", "other", "other", "other"]
+    assert not any(x in str(v.provenance) for x in ("Nguyen", "1980", "Tran", ".a'", "report"))
+
+
+def test_m4_skipped_file_with_same_series_uid_fails_closed(tmp_path):
+    st = _stored(6, seed=41)
+    uid, pos = write_series(tmp_path, st)
+    # lát thứ 7 là Secondary Capture cùng SeriesInstanceUID: bị bỏ qua theo SOP class -> không được âm thầm ngắn volume
+    ds = _ds(st[0], pos[-1] + 0.5, (1, 0, 0, 0, 1, 0), (0.3, 0.25), uid=uid, study=generate_uid(), foru=generate_uid(),
+             sop="1.2.840.10008.5.1.4.1.1.7")
+    write_dicom(tmp_path / "sc.dcm", ds)
+    with pytest.raises(IngestError, match="cùng SeriesInstanceUID"):
+        load_series(tmp_path)
+    # file không preamble/không đuôi nhưng hỏng pixel không được bỏ qua âm thầm: đã có test H1; file lạ UID khác thì được bỏ qua
+    other = _ds(st[0], pos[-1] + 0.5, (1, 0, 0, 0, 1, 0), (0.3, 0.25), uid=generate_uid(), study=generate_uid(),
+                foru=generate_uid(), sop="1.2.840.10008.5.1.4.1.1.7")
+    write_dicom(tmp_path / "sc.dcm", other)
+    assert load_series(tmp_path).data.shape[0] == 6
+
+
+def test_l1_hidden_and_appledouble_skipped_consistently(tmp_path):
+    write_series(tmp_path, _stored(4))
+    (tmp_path / "._abc.dcm").write_bytes(b"\x00\x05\x16\x07" + bytes(100))     # AppleDouble đuôi .dcm
+    (tmp_path / "ad_noext").write_bytes(b"\x00\x05\x16\x07" + bytes(100))     # AppleDouble không tên ẩn
+    (tmp_path / ".hidden").write_bytes(b"xx")
+    v = load_series(tmp_path)
+    reasons = sorted(s["reason"] for s in v.provenance["skipped_files"])
+    assert len(reasons) == 3 and sum("AppleDouble" in r for r in reasons) == 3
+
+
+def test_l2_standin_marks_case_and_schema_and_passes_salt(phantom_dir, tmp_path):
+    from ivn.schema_validate import SchemaValidationError  # noqa: F401  (đảm bảo module import được)
+    import json
+    from pathlib import Path
+    cfg = dict(min_wall_mm=1.5, error_budget_mm=1.0)
+    for f in phantom_dir.iterdir():
+        ds = pydicom.dcmread(f)
+        ds.PatientID = "X"
+        write_dicom(tmp_path / f.name, ds)
+    (tmp_path / "note.txt").write_text("x", encoding="utf-8")
+    r = run_case(tmp_path, allow_threshold_standin=True, salt=b"s1", **cfg)
+    assert r["data_kind"] == "UNVERIFIED_THRESHOLD_STANDIN" and "UNVERIFIED" in r["case_id"]
+    assert r["segmentation"]["review_status"] == "UNVERIFIED_THRESHOLD_STANDIN"
+    import hashlib, hmac
+    got = r["_ingest_provenance"]["skipped_files"][0]["path_sha256"]
+    assert got == hmac.new(b"s1", b"note.txt", hashlib.sha256).hexdigest()
+    schema = json.loads((Path(__file__).resolve().parents[2] / "ivn" / "schema" / "case.schema.json").read_text(encoding="utf-8"))
+    assert "UNVERIFIED_THRESHOLD_STANDIN" in schema["properties"]["data_kind"]["enum"]

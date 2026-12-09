@@ -26,14 +26,15 @@ class StandinRefusedError(RuntimeError):
 
 
 def run_case(dicom_dir, *, min_wall_mm: float, error_budget_mm: float,
-             allow_threshold_standin: bool = False, series_uid: str | None = None) -> dict:
+             allow_threshold_standin: bool = False, series_uid: str | None = None,
+             salt: bytes | None = None) -> dict:
     """Pipeline phantom. Ngưỡng 800/150/450 là stand-in cho phantom, KHÔNG phải ngưỡng lâm sàng.
 
     Fail closed: dữ liệu không mang dấu synthetic phantom (do ``write_phantom`` ghi) bị từ chối trừ khi
     ``allow_threshold_standin=True`` (chỉ cho test/demo; kết quả khi đó mang data_kind UNVERIFIED_THRESHOLD_STANDIN).
     Dấu synthetic chỉ là rào chắn chống dùng nhầm, không phải cơ chế bảo mật.
     """
-    vol = load_series(dicom_dir, series_uid=series_uid)
+    vol = load_series(dicom_dir, series_uid=series_uid, salt=salt)
     synthetic = bool(vol.provenance.get("synthetic_marker"))
     if not synthetic and not allow_threshold_standin:
         raise StandinRefusedError(
@@ -75,7 +76,7 @@ def run_case(dicom_dir, *, min_wall_mm: float, error_budget_mm: float,
     deficit_after = width_deficit(prof_after, imp.diameter_mm, min_wall_mm)
 
     return {
-        "case_id": "IVN-SYNTH-001",
+        "case_id": "IVN-SYNTH-001" if synthetic else "IVN-UNVERIFIED-STANDIN",
         "data_kind": "SYNTHETIC_PHANTOM" if synthetic else "UNVERIFIED_THRESHOLD_STANDIN",
         "source": {"cbct": vol.series_uid},
         # "volume" giữ đúng các khóa schema hiện hành (volume_spec, additionalProperties=false);
@@ -83,7 +84,7 @@ def run_case(dicom_dir, *, min_wall_mm: float, error_budget_mm: float,
         "volume": {"spacing_mm": vol.spacing, "shape_kji": list(shape),
                    **{k: vol.provenance[k] for k in ("n_slices", "frame", "sorted_by", "gray_values")}},
         "_ingest_provenance": vol.provenance,
-        "segmentation": {"method": "threshold stand-in (not AI)", "version": "phantom-threshold-v0", "review_status": "n/a synthetic"},
+        "segmentation": {"method": "threshold stand-in (not AI)", "version": "phantom-threshold-v0", "review_status": "n/a synthetic" if synthetic else "UNVERIFIED_THRESHOLD_STANDIN"},
         "implant": {"diameter_mm": imp.diameter_mm, "length_mm": round(imp.length_mm, 3), "catalog_ref": imp.catalog_ref},
         "config": {"min_wall_mm": min_wall_mm, "error_budget_mm": error_budget_mm, "config_source": "DEMO VALUES — not clinical thresholds"},
         "measurements": [clr],

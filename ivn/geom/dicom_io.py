@@ -92,7 +92,7 @@ _HDR_TAGS = ["SOPClassUID", "SeriesInstanceUID", "Rows", "Columns", "NumberOfFra
 # --- tiện ích lỗi / giá trị ---------------------------------------------------
 def _fmt_series(infos) -> str:
     return "; ".join(
-        f"[uid={s.uid} | '{s.description}' | {s.modality} | {s.n_slices} lát | {s.rows}x{s.columns}]"
+        f"[uid={s.uid} | {s.modality} | {s.n_slices} lát | {s.rows}x{s.columns}]"
         for s in infos
     )
 
@@ -172,11 +172,33 @@ def _path_digest(rel: str, salt) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_KNOWN_EXTS = frozenset({".dcm", ".dicom", ".ima", ".dc3", ".txt", ".xml", ".pdf", ".json", ".csv", ".log",
+                         ".jpg", ".jpeg", ".png", ".zip", ".html", ".htm", ".ini", ".db", ".md"})
+_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
+
+
+def _safe_ext(p: Path) -> str:
+    """Đuôi file chỉ khi thuộc danh sách biết trước (phần sau dấu chấm cuối của tên có thể chứa PHI)."""
+    ext = p.suffix.lower()
+    if not ext:
+        return ""
+    return ext if ext in _KNOWN_EXTS else "other"
+
+
+def _safe_err(e: Exception, p: Path, label: str) -> str:
+    """Thông điệp lỗi không chứa đường dẫn/tên file (có thể chứa PHI)."""
+    if isinstance(e, OSError):
+        return f"{label}: lỗi hệ thống tệp ({type(e).__name__}, errno={e.errno})"
+    msg = str(e).replace(str(p), label).replace(p.name, label)
+    return f"{label}: {type(e).__name__}: {msg[:200]}"
+
+
 def _scan(folder, salt=None) -> tuple:
     """Trả (series: dict uid -> list[(path, header, info)], skipped: list[dict], n_files).
 
     Tên file gốc có thể chứa PHI nên KHÔNG vào thông điệp lỗi/provenance: dùng nhãn ``file#N(.ext)``,
-    chỉ số thứ tự, đuôi file và sha256 đường dẫn tương đối.
+    chỉ số thứ tự, đuôi file (whitelist) và sha256 đường dẫn tương đối. Mục skipped có khóa riêng
+    ``_uid`` (SeriesInstanceUID nếu đọc được) để load_series phát hiện file bị bỏ qua thuộc series được chọn.
     """
     root = Path(folder)
     if not root.exists():
@@ -190,39 +212,52 @@ def _scan(folder, salt=None) -> tuple:
         idx = n_files
         n_files += 1
         rel = p.relative_to(base).as_posix()
-        ext = p.suffix.lower()
+        ext = _safe_ext(p)
         label = f"file#{idx}({ext or 'no-ext'})"
 
-        def skip(reason: str) -> None:
-            skipped.append({"index": idx, "ext": ext, "path_sha256": _path_digest(rel, salt), "reason": reason})
+        def skip(reason: str, uid=None) -> None:
+            skipped.append({"index": idx, "ext": ext, "path_sha256": _path_digest(rel, salt), "reason": reason,
+                            "_uid": uid})
 
+        if p.name.startswith("."):
+            skip("tệp ẩn / AppleDouble (tên bắt đầu bằng '.')")
+            continue
         forced = False
         try:
             hdr = pydicom.dcmread(p, stop_before_pixels=True, specific_tags=_HDR_TAGS)
         except InvalidDicomError:
+            try:
+                with open(p, "rb") as fh:
+                    magic = fh.read(4)
+            except OSError as e:
+                raise IngestError(_safe_err(e, p, label)) from None
+            if magic == _APPLEDOUBLE_MAGIC:
+                skip("AppleDouble (resource fork)")
+                continue
             # Không có preamble 'DICM': thử đọc ép; chỉ nhận nếu parse ra dataset có SOPClassUID và Rows/Columns.
             hdr = _force_header(p)
             if hdr is None:
-                if ext in _DICOM_EXTS:
+                if p.suffix.lower() in _DICOM_EXTS:
                     raise IngestError(f"{label}: có đuôi DICOM nhưng không parse được thành dataset DICOM") from None
-                skip("không phải file DICOM (không parse được thành dataset có SOPClassUID)")
+                skip("không phải file DICOM (không parse được thành dataset có SOPClassUID)", _forced_uid(p))
                 continue
             forced = True
         except Exception as e:  # noqa: BLE001
-            raise IngestError(f"Không đọc được {label}: {type(e).__name__}: {e}") from e
+            raise IngestError(_safe_err(e, p, label)) from e
 
+        uid0 = str(hdr.get("SeriesInstanceUID", "") or "") or None
         sop = _sop_class(hdr)
         reason = _non_image_reason(sop)
         if reason:
-            skip(reason)
+            skip(reason, uid0)
             continue
         if not sop:
             if "Rows" in hdr:
                 raise IngestError(f"{label}: thiếu SOPClassUID")
-            skip("không có SOP Class UID và không có thông số ảnh")
+            skip("không có SOP Class UID và không có thông số ảnh", uid0)
             continue
         if sop not in _IMAGE_SOP_CLASSES:
-            skip(f"SOP Class {sop} không phải CT image được hỗ trợ")
+            skip(f"SOP Class {sop} không phải CT image được hỗ trợ", uid0)
             continue
         for kw in ("SeriesInstanceUID", "Rows", "Columns"):
             if kw not in hdr:
@@ -243,16 +278,52 @@ def _force_header(p: Path):
     return None
 
 
-def _read_full(p: Path, forced: bool):
+def _forced_uid(p: Path):
+    try:
+        hdr = pydicom.dcmread(p, stop_before_pixels=True, force=True, specific_tags=["SeriesInstanceUID"])
+        v = str(hdr.get("SeriesInstanceUID", "") or "")
+        return v if v and all(c in "0123456789." for c in v) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _encoding(ds):
+    """(is_implicit_VR, is_little_endian) mà pydicom đã dùng khi đọc (2.4 và >= 3)."""
+    oe = getattr(ds, "original_encoding", None)
+    if oe is not None:
+        return bool(oe[0]), bool(oe[1])
+    return bool(getattr(ds, "read_implicit_vr", getattr(ds, "is_implicit_VR", False))), \
+        bool(getattr(ds, "read_little_endian", getattr(ds, "is_little_endian", True)))
+
+
+def _read_full(p: Path, forced: bool, label: str):
     if not forced:
         return pydicom.dcmread(p)
+    # File không có File Meta: KHÔNG gán Transfer Syntax mù. Chỉ nhận khi chắc chắn little endian
+    # (Implicit hoặc Explicit VR) và độ dài PixelData khớp Rows*Columns*Frames*Bits/8.
     ds = pydicom.dcmread(p, force=True)
-    if not _transfer_syntax(ds):
-        # Không có File Meta: giả định little endian, VR theo kết quả pydicom đoán (Implicit/Explicit).
-        from pydicom.dataset import FileMetaDataset
-        from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
-        ds.file_meta = FileMetaDataset()
-        ds.file_meta.TransferSyntaxUID = ImplicitVRLittleEndian if getattr(ds, "is_implicit_VR", False) else ExplicitVRLittleEndian
+    implicit, little = _encoding(ds)
+    if not little:
+        raise IngestError(f"{label}: file không có File Meta và không xác định được little endian "
+                          "(big-endian hoặc mơ hồ) — không nhận (fail closed)")
+    try:
+        rows, cols, bits = int(ds.Rows), int(ds.Columns), int(ds.BitsAllocated)
+        spp = int(ds.get("SamplesPerPixel", 1))
+        nfr = int(ds.get("NumberOfFrames", 1) or 1)
+        pd_el = ds["PixelData"]
+    except Exception:  # noqa: BLE001
+        raise IngestError(f"{label}: file không có File Meta thiếu Rows/Columns/BitsAllocated/PixelData hợp lệ") from None
+    if bits not in _SUPPORTED_BITS or not (1 <= rows <= 65535 and 1 <= cols <= 65535) or pd_el.is_undefined_length:
+        raise IngestError(f"{label}: file không có File Meta với thông số ảnh không hợp lý — không nhận")
+    expect = rows * cols * nfr * spp * bits // 8
+    n = len(pd_el.value)
+    if n not in (expect, expect + 1):
+        raise IngestError(f"{label}: file không có File Meta, độ dài PixelData {n} ≠ kỳ vọng {expect} "
+                          "(mã hóa mơ hồ) — không nhận")
+    from pydicom.dataset import FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
+    ds.file_meta = FileMetaDataset()
+    ds.file_meta.TransferSyntaxUID = ImplicitVRLittleEndian if implicit else ExplicitVRLittleEndian
     return ds
 
 
@@ -376,7 +447,7 @@ class _PixelFmt:
         return (self.photometric, self.bits_alloc, self.bits_stored, self.pixrep)
 
     def to_float(self, arr: np.ndarray) -> np.ndarray:
-        """Stored values -> float32 trong miền lưu trữ (cắt bit không dùng, đảo MONOCHROME1)."""
+        """Stored values -> float32 trong miền lưu trữ (cắt bit không dùng; không đảo MONOCHROME1)."""
         signed = self.pixrep == 1
         if self.bits_stored < self.bits_alloc:
             if signed:
@@ -384,12 +455,9 @@ class _PixelFmt:
                 arr = (arr << sh) >> sh                      # mở rộng dấu từ bit BitsStored-1
             else:
                 arr = arr & ((1 << self.bits_stored) - 1)
-        v = arr.astype(np.float32)
-        if self.photometric == "MONOCHROME1":
-            # Bù trong miền lưu trữ (tương đương đảo ngõ ra Modality LUT tuyến tính trên toàn dải lưu trữ):
-            # unsigned: max - v ; signed: -1 - v (= NOT bit). Rồi Modality LUT giữ nguyên slope/intercept.
-            v = (-1.0 - v) if signed else (float((1 << self.bits_stored) - 1) - v)
-        return v
+        # PS3.3 C.7.6.3.1.2: Photometric Interpretation chỉ ảnh hưởng hiển thị; Modality LUT cho giá trị
+        # định lượng bất kể MONOCHROME1/2 -> KHÔNG đảo giá trị đo.
+        return arr.astype(np.float32)
 
 
 # --- bản ghi từng lát --------------------------------------------------------
@@ -493,13 +561,23 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
             raise IngestError(f"Không có series_uid={series_uid!r} trong thư mục. Các series có: {_fmt_series(infos)}")
         chosen = match[0]
     uid = chosen.uid
+    orphans = [x for x in skipped if x.get("_uid") == uid]
+    if orphans:
+        reasons = sorted({x["reason"] for x in orphans})
+        raise IngestError(
+            f"{len(orphans)} file bị bỏ qua mang cùng SeriesInstanceUID với series được chọn ({'; '.join(reasons)}) — "
+            "volume có thể thiếu lát; kiểm tra thư mục trước khi nạp"
+        )
+    skipped = [{k: v for k, v in x.items() if k != "_uid"} for x in skipped]
 
     dss = []
     for p, _, info in series[uid]:
         try:
-            dss.append((info["label"], _read_full(p, info["forced"])))
+            dss.append((info["label"], _read_full(p, info["forced"], info["label"])))
+        except IngestError:
+            raise
         except Exception as e:  # noqa: BLE001
-            raise IngestError(f"Không đọc được {info['label']}: {type(e).__name__}: {e}") from e
+            raise IngestError(_safe_err(e, p, info["label"])) from e
     reldirs = sorted({info["reldir"] for _, _, info in series[uid]})
     n_forced = sum(1 for _, _, info in series[uid] if info["forced"])
 
@@ -638,7 +716,7 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
             "transfer_syntax_uid": chosen.transfer_syntax_uid,
             "modality": modality,
             "photometric_interpretation": fmt.photometric,
-            "photometric_inverted": fmt.photometric == "MONOCHROME1",
+            "display_inverted": fmt.photometric == "MONOCHROME1",   # chỉ cho UI; giá trị đo không đảo
             "bits_allocated": fmt.bits_alloc,
             "bits_stored": fmt.bits_stored,
             "pixel_representation": fmt.pixrep,
@@ -654,6 +732,7 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
             "n_series_in_folder": len(infos),
             "n_files_scanned": n_scanned,
             "skipped_files": skipped,
+            "n_skipped_files": len(skipped),
             "series_subdirs": [{"is_root": d == ".", "path_sha256": _path_digest(d, salt)} for d in reldirs],
             "headerless_files_accepted": n_forced,
             "synthetic_marker": bool(synthetic),
