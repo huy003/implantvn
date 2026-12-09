@@ -20,6 +20,9 @@ Trình tự mỗi bài toán: (1) lần theo logic BSR (pseudocode, hàm con, ca
 1. Mỗi quyết định thiết kế ghi: phương pháp BSR đã xác minh (`module!địa_chỉ`, mức L), nguồn khoa học/OSS đối chiếu (DOI/link đã kiểm), chọn/cải tiến/không chọn và vì sao.
 2. Dossier nghiên cứu nằm ngoài repo (`~/Desktop/blue/x/kb/`); repo chỉ giữ tóm tắt bằng lời trong `docs/knowledge/<WP>.md`.
 
+## Khoảng trống K1–K14 (làm theo quy tắc cũ; giữ nguyên các WP, rà lại khi có căn cứ kỹ thuật)
+Các file K1–K14 được viết khi quy tắc còn là "căn cứ chính là tài liệu khoa học; BSR chỉ là bằng chứng hướng X". Câu như "chỉ để học nguyên lý; không lấy giá trị/mã" (`K10.md:9`), "không truy vấn thêm" (`K1.md:9`), "không dùng ngưỡng nào từ BSR" (`K2.md:31`, đúng với luật ngưỡng lâm sàng mục C, nhưng không cấm học hằng số thuật toán) phản ánh quy tắc cũ, không còn là chỉ thị. Phương pháp BSR chưa tới L3 ở: auto-placement/VNS (K6), spline + tube + khoảng cách ống (K2, K10), kiểm vi phạm `0x1405eb930` (K4), registration RANSAC/refine/ICP (K13), segmentation tiền/hậu xử lý (K8), mesh (K9), guide (K3), DICOM (K1), báo cáo (K14). Nghiên cứu sâu R-A (auto-placement), R-B (registration + khoảng cách ống) đang chạy; mỗi kết quả L3 sẽ được đối chiếu với implementation đã merge và mở WP cải tiến nếu có lý do.
+
 ## Khuôn mỗi file WP (trả lời 7 câu nghiệm thu)
 1. ImplantVN trước đây giải quyết thế nào?
 2. BSR giải bài toán thế nào? (địa chỉ, mức L0–L4, công thức/thuật toán/hằng số đã xác minh, phần còn giả thuyết — mô tả bằng lời/toán học)

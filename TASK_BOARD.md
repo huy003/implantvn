@@ -61,7 +61,7 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | A5-05H / A3-06H | Hardening planner/adapter/decide (120 test) và reg/bite (133 test) | merged 06/12 (sóng 8) | 13 xfail strict = 10 lỗi thật → sóng 9 |
 | A4-03F / A3-07F / A3-08F | Vá lỗi hardening: width_profile biên FOV + clearance kiểm error_budget; bite `ambiguous_pose` + scale dị hướng/shear; reg độ phủ + chirality 3D + scale dị hướng | merged-synth 06/12 (sóng 9) | 4 lỗi báo đạt sai đã đóng; test reg chậm hơn ~2× |
 
-| **Sóng K (knowledge-driven, BSR + tài liệu khoa học; 08–09/12)** | Mỗi WP: Sonnet R&D + code trên `wp/K*`, audit độc lập Sonnet (probe giải tích), Lead merge; ghi chú 7 câu hỏi ở `docs/knowledge/K*.md` | merged-synth | xem dòng dưới |
+| **Sóng K (08–09/12; làm theo quy tắc cũ "căn cứ chính là tài liệu khoa học", BSR phần lớn mới ở mức nhận diện L0–L2 — khoảng trống ghi ở `docs/knowledge/README.md` mục "Khoảng trống K1–K14"; từ 10/12 theo mục tiêu mới)** | Mỗi WP: Sonnet R&D + code trên `wp/K*`, audit độc lập Sonnet (probe giải tích), Lead merge; ghi chú 7 câu hỏi ở `docs/knowledge/K*.md` | merged-synth | xem dòng dưới |
 | K1 | `ivn/geom/dicom_io.py`: IngestError, multi-frame, list_series/series_uid, MONOCHROME1 chỉ cờ hiển thị, từ chối gantry tilt, skipped_files không PHI; `pipeline.run_case` cấm threshold stand-in mặc định | merged-synth 09/12 | chưa chạy DICOM thật |
 | K2 | `ivn/canal.py`: CanalPath Catmull-Rom hướng tâm, đường tâm EDT+Dijkstra từ mask, clearance implant–ống thần kinh bảo thủ | merged-synth 09/12 | chưa nối vào planner/adapter |
 | K3 | `ivn/guide.py`: sleeve/lip/drill kit, độ sâu khoan, khoảng hở sleeve–mesh, xuất STL "RESEARCH ONLY" | merged-synth 09/12 | chưa nối mũi khoan ↔ ống thần kinh |
