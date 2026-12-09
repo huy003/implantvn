@@ -80,6 +80,23 @@ def _positive(value: object, name: str) -> float:
     return v
 
 
+VALID_END_GHOSTS = ("linear", "reflect_index")
+
+
+def _padded_control_points(pts: np.ndarray, end_ghost: str) -> np.ndarray:
+    """Điểm điều khiển kèm hai điểm ảo đầu/cuối: [ghost đầu, P0..P(n-1), ghost cuối].
+
+    - ``"linear"`` (mặc định, hành vi cũ, bit-identical): ghost = 2P0-P1 và 2P(n-1)-P(n-2)
+      (phản xạ điểm; đường 2 điểm cho đoạn thẳng chính xác).
+    - ``"reflect_index"``: ghost đầu = P1, ghost cuối = P(n-2) (phản xạ theo CHỈ SỐ; đạo hàm
+      đầu mút bằng 0). Chỉ để tái hiện công thức spline BSR đã giải mã (BSP!0x140a97ae0,
+      0x140a4caf0; xem docs/knowledge/K17.md); KHÔNG phải mặc định.
+    """
+    if end_ghost == "linear":
+        return np.vstack([2.0 * pts[0] - pts[1], pts, 2.0 * pts[-1] - pts[-2]])
+    return np.vstack([pts[1], pts, pts[-2]])
+
+
 # ---------------------------------------------------------------------------
 # Spline Catmull-Rom (Barry-Goldman), tham số alpha (0 đều, 0.5 centripetal, 1 chordal)
 # ---------------------------------------------------------------------------
@@ -139,6 +156,8 @@ class CanalPath:
     - ``alpha``: 0.5 = centripetal (mặc định; Yuksel 2011: không cusp / tự cắt trong đoạn),
       0 = đều (giống "cardinal spline tension 0.5" kinh điển của Catmull-Rom 1974, như BSR được
       suy ra từ cấu trúc hệ số — xem docs/knowledge/K2.md), 1 = chordal.
+    - ``end_ghost``: "linear" (mặc định, 2P0-P1) | "reflect_index" (P1 / P(n-2), tái hiện BSR; xem
+      ``CanalPath.bsr_reproduction``). Mặc định không đổi hành vi (bit-identical).
     - ``source``: "manual" | "from_mask" | "imported". Chỉ "manual" do người dùng đặt tay;
       "from_mask" là đề xuất chưa duyệt.
     """
@@ -150,6 +169,7 @@ class CanalPath:
     provenance: dict = field(default_factory=dict)
     radii_upper_mm: Optional[np.ndarray] = None
     axis_error_mm: float = 0.0
+    end_ghost: str = "linear"
 
     def __post_init__(self) -> None:
         pts = _num_array(self.points, "CanalPath.points")
@@ -177,6 +197,10 @@ class CanalPath:
             raise GeometryError(f"CanalPath.alpha: phải trong [0, 1], nhận {self.alpha!r}")
         if self.source not in VALID_SOURCES:
             raise GeometryError(f"CanalPath.source: phải thuộc {VALID_SOURCES}, nhận {self.source!r}")
+        if self.end_ghost not in VALID_END_GHOSTS:
+            raise GeometryError(
+                f"CanalPath.end_ghost: phải thuộc {VALID_END_GHOSTS}, nhận {self.end_ghost!r}"
+            )
         up = None
         if self.radii_upper_mm is not None:
             up = _num_array(self.radii_upper_mm, "CanalPath.radii_upper_mm")
@@ -197,6 +221,40 @@ class CanalPath:
         object.__setattr__(self, "alpha", alpha)
         object.__setattr__(self, "provenance", dict(self.provenance))
 
+    @classmethod
+    def bsr_reproduction(cls, points, radii_mm, **kwargs) -> "CanalPath":
+        """Cấu hình tái hiện spline BSR (opt-in): alpha=0 (đều), ghost phản xạ theo chỉ số.
+
+        Là Catmull-Rom đều hệ số cardinal 0.5 với P(-1)=P1, P(n)=P(n-2). Chỉ dùng để đối chiếu /
+        benchmark; mặc định của ImplantVN vẫn là centripetal + ghost tuyến tính.
+        """
+        for k in ("alpha", "end_ghost"):
+            if k in kwargs:
+                raise GeometryError(f"bsr_reproduction: không nhận tham số {k!r}")
+        return cls(points=points, radii_mm=radii_mm, alpha=0.0, end_ghost="reflect_index", **kwargs)
+
+    def bsr_sampled_points(self, steps_per_segment: int = 64) -> np.ndarray:
+        """Lấy mẫu kiểu BSR: ``steps_per_segment`` bước mỗi đoạn (BSR: 64), t = i/(m·steps) kẹp
+        [0.0001, 0.9999], k = int(m·t) (k >= m thì m-1), u = m·t - k (BSP!0x140aa2fc0, 0x140aa34c0).
+
+        Chỉ hợp lệ cho cấu hình BSR (alpha=0, end_ghost="reflect_index"); khác -> GeometryError.
+        Trả (m·steps + 1, 3). Dùng để đối chiếu; ImplantVN vẫn lấy mẫu theo độ dài cung.
+        """
+        if self.alpha != 0.0 or self.end_ghost != "reflect_index":
+            raise GeometryError("bsr_sampled_points: cần alpha=0 và end_ghost='reflect_index'")
+        if isinstance(steps_per_segment, (bool, np.bool_)) or int(steps_per_segment) != steps_per_segment \
+                or int(steps_per_segment) < 1:
+            raise GeometryError("steps_per_segment: cần số nguyên >= 1")
+        m = self.n_points - 1
+        steps = int(steps_per_segment)
+        t = np.clip(np.linspace(0.0, 1.0, m * steps + 1), 1e-4, 1.0 - 1e-4)
+        k = np.floor(m * t).astype(np.int64)
+        k = np.where((k > 0) & (k >= m), m - 1, k)
+        k = np.minimum(k, m - 1)
+        u = m * t - k
+        padded = _padded_control_points(np.asarray(self.points), self.end_ghost)
+        return _catmull_rom_segments(padded, self.alpha, k, u)
+
     @property
     def n_points(self) -> int:
         return int(self.points.shape[0])
@@ -213,7 +271,7 @@ class CanalPath:
         res = _positive(resolution_mm, "resolution_mm")
         pts = np.asarray(self.points)
         n = pts.shape[0]
-        padded = np.vstack([2.0 * pts[0] - pts[1], pts, 2.0 * pts[-1] - pts[-2]])
+        padded = _padded_control_points(pts, self.end_ghost)
         chords = np.linalg.norm(np.diff(pts, axis=0), axis=1)
         counts = np.maximum(16, np.ceil(chords / res).astype(np.int64))
         if int(counts.sum()) > _MAX_POLYLINE_POINTS:
@@ -248,7 +306,7 @@ class CanalPath:
         if not (0.0 <= float(u) <= 1.0):
             raise GeometryError(f"u={u} ngoài [0, 1]")
         pts = np.asarray(self.points)
-        padded = np.vstack([2.0 * pts[0] - pts[1], pts, 2.0 * pts[-1] - pts[-2]])
+        padded = _padded_control_points(pts, self.end_ghost)
         return _catmull_rom_segments(
             padded, self.alpha, np.array([int(segment)]), np.array([float(u)])
         )[0]
@@ -319,7 +377,7 @@ class CanalPath:
         tol = _positive(tol_mm, "tol_mm")
         pts = np.asarray(self.points)
         n = pts.shape[0]
-        padded = np.vstack([2.0 * pts[0] - pts[1], pts, 2.0 * pts[-1] - pts[-2]])
+        padded = _padded_control_points(pts, self.end_ghost)
         ns = n - 1
         seg = np.arange(ns)
         h = 1.0 / 3.0
