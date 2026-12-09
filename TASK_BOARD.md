@@ -71,13 +71,16 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | K8 | `ivn/seg_post.py`: lọc đảo/lấp lỗ/hình thái với `structure_role` (hazard cấm bớt voxel) | merged-synth 09/12 | role do caller tự khai |
 | K9 | `ivn/mesh_ops.py`: báo cáo topo, bỏ mảnh nhỏ, Taubin, lấp lỗ nhỏ | merged-synth 09/12 | — |
 | K10 | `ivn/safety_link.py`: đo mũi khoan–ống, implant kề vào Decision Engine; thiếu Constraint → DecisionError (vá fail-open) | merged-synth 10/12 | — |
-| K11 | `ivn/sinus.py`: cận dưới RBH bảo thủ + cận trên lồi xoang (vá RBH ước lượng dư +0.78 mm) | merged-synth 10/12 | K11b nối vào quyết định: audit đang chạy |
+| K11 | `ivn/sinus.py`: cận dưới RBH bảo thủ + cận trên lồi xoang (vá RBH ước lượng dư +0.78 mm) | merged-synth 10/12 | K11b đã nối vào quyết định (merged 10/12, audit 3 vòng PASS) |
 | K13 | `ivn/reg_stability.py`: kiểm ổn định registration | merged-synth 10/12 | — |
 | K14 | `ivn/report_data.py`: bảng implant/khoan/khoảng cách cận dưới, cảnh báo phân loại theo cấu trúc BSR 0x1405eb930 (L2) | merged-synth 10/12 | công thức độ sâu khoan BSR chưa giải mã |
 | **Integrated R&D (từ 10/12, `docs/knowledge/README.md`)** | Nghiên cứu L3 → kiểm chứng độc lập → đối chiếu → giữ/cải tiến/triển khai → benchmark → audit → merge; coverage: `python3 -I ~/Desktop/blue/x/kb/coverage.py report` | | |
 | R-A / R-B | Dossier L3 auto-placement (R-A: 19/21 xác nhận, 0 sai) và registration + kiểm an toàn (R-B: 20/23 xác nhận, 1 sai) — `~/Desktop/blue/x/kb/findings/` | xong 10/12 | spline nội suy, nhánh suy biến khoảng cách còn mở |
-| K15 | `ivn/vns_refine.py`: VNS opt-in sau K6 (theo R-A đã xác minh); mục tiêu mật độ BSR không áp dụng (F06) | review | audit độc lập đang chạy |
-| K16 | Đối chiếu + cải tiến registration/kiểm an toàn theo R-B | in-progress | — |
+| K15 | `ivn/vns_refine.py`: VNS opt-in sau K6 (theo R-A đã xác minh); mục tiêu mật độ BSR không áp dụng (F06) | merged-synth 10/12 | audit PASS |
+| K16 | Đối chiếu R-B: kiểm an toàn GIỮ (capsule BSR không bảo thủ ở implant song song); `reg_init_triplet.py` + `reg_metrics.py` opt-in | merged-synth 10/12 | chưa nối triplet vào cổng passed |
+| K17 | `canal.py` chế độ tái hiện spline BSR (mặc định GIỮ); `mesh_offset.py` SDF lưới | merged-synth 10/12 | — |
+| K18 | Thân guide implant (`ivn/guide_body.py`) theo R-E/R-F đã kiểm chứng + DenCT | in-progress | — |
+| K19 | Đối chiếu AREG/DenCT (OSS) với registration | in-progress | — |
 | R-C / H-* | Segmentation + đo xương (L3); BSP_CAD.dll + class chưa phân loại; Splint/BSPWorker/XNav/Navident/Mininavident/Launcher + cấu hình archive | in-progress | — |
 ## 2. Giao được ngay (sóng 9 KHẨN — vá 10 lỗi do hardening sóng 8 tìm ra, không thêm tính năng)
 
