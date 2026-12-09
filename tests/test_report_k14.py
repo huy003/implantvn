@@ -66,6 +66,8 @@ def test_floor_is_conservative_direction():
     assert rd.floor_str(-0.001) == "-0.01"          # âm: càng thấp càng bảo thủ
     assert rd.floor_str(0.0) == "0.00"
     assert rd.floor_str(-0.0) == "0.00"
+    assert rd.floor_str(-0.2000000000000002) == "-0.20"   # nhiễu dấu phẩy động không dịch ô lưới
+    assert rd.floor_str(2.0 - 1e-6) == "1.99"             # sai lệch thật vẫn cắt xuống
     assert rd.ceil_str(30.001) == "30.01"
     for bad in (None, float("nan"), float("inf"), True, "1"):
         assert rd.floor_str(bad) == UNMEASURED_TEXT
@@ -97,10 +99,10 @@ def test_violation_and_not_computable_in_warnings_never_as_pass():
     validate_case(case)
     warn = _sec(case, "safety_warnings")
     rows = warn["tables"][0]["rows"]
-    levels = {r[0]: r[2] for r in rows}
-    assert any(r[0] == rd.LEVEL_VIOLATION and "C1" in r[2] and "1.5" in r[2] for r in rows)
-    assert any(r[0] == rd.LEVEL_NOT_COMPUTABLE and "C2" in r[2] for r in rows)      # None
-    assert any(r[0] == rd.LEVEL_NOT_COMPUTABLE and "C3" in r[2] for r in rows)      # thiếu metric
+    levels = {r[0]: r[3] for r in rows}
+    assert any(r[0] == rd.LEVEL_VIOLATION and "C1" in r[3] and "1.5" in r[3] for r in rows)
+    assert any(r[0] == rd.LEVEL_NOT_COMPUTABLE and "C2" in r[3] for r in rows)      # None
+    assert any(r[0] == rd.LEVEL_NOT_COMPUTABLE and "C3" in r[3] for r in rows)      # thiếu metric
     # vi phạm xếp trước
     assert rows[0][0] == rd.LEVEL_VIOLATION
     assert "KHÔNG phải xác nhận" not in " ".join(warn["notes"])
@@ -120,6 +122,8 @@ def test_clean_case_has_no_pass_claim_and_has_disclaimer():
     case = _k14_case(metrics={"clearance_canal_min_effective_mm": 5.0},
                      stability={"stable": True, "reasons": []})
     case["qc"]["registration_ok"] = True
+    case["options"][0]["plan"]["longest_drill_length_mm"] = 15.0
+    validate_case(case)
     warn = _sec(case, "safety_warnings")
     assert any("KHÔNG phải xác nhận an toàn" in n for n in warn["notes"])
     assert not [r for r in warn["tables"][0]["rows"] if r[0] in (rd.LEVEL_VIOLATION, rd.LEVEL_NOT_COMPUTABLE)] \
@@ -129,10 +133,10 @@ def test_clean_case_has_no_pass_claim_and_has_disclaimer():
 def test_registration_unstable_flag():
     case = _k14_case(stability={"stable": False, "reasons": ["tư thế cạnh tranh"]})
     rows = _sec(case, "safety_warnings")["tables"][0]["rows"]
-    assert any(r[0] == rd.LEVEL_VIOLATION and "KHÔNG ổn định" in r[2] and "tư thế cạnh tranh" in r[2] for r in rows)
+    assert any(r[0] == rd.LEVEL_VIOLATION and "KHÔNG ổn định" in r[3] and "tư thế cạnh tranh" in r[3] for r in rows)
     case2 = _k14_case(stability={"stable": None})
     rows2 = _sec(case2, "safety_warnings")["tables"][0]["rows"]
-    assert any(r[0] == rd.LEVEL_NOT_COMPUTABLE and "K13" in r[2] for r in rows2)
+    assert any(r[0] == rd.LEVEL_NOT_COMPUTABLE and "K13" in r[3] for r in rows2)
     lim = _all_text(_sec(case, "limitations"))
     assert "L-K13-REG" in lim
 
@@ -170,7 +174,7 @@ def test_invalid_constraint_is_reported_not_ignored():
     case["decision"]["constraints"] = [{"id": "CX", "metric": "m", "op": ">=", "value": "abc", "source": "s"}]
     validate_case(case)
     rows = _sec(case, "safety_warnings")["tables"][0]["rows"]
-    assert any("CX" in r[2] and r[0] == rd.LEVEL_NOT_COMPUTABLE for r in rows)
+    assert any("CX" in r[3] and r[0] == rd.LEVEL_NOT_COMPUTABLE for r in rows)
 
 
 def test_schema_rejects_bad_new_fields():
@@ -198,3 +202,43 @@ def test_implant_sites_multi_site():
     validate_case(case)
     sec = _sec(case, "implant_sites")
     assert [r[0] for r in sec["tables"][0]["rows"]] == ["46", "45"]
+
+
+def test_drill_depth_vs_longest_drill_and_kind_column():
+    case = _k14_case()
+    case["options"][0]["plan"]["longest_drill_length_mm"] = 11.0   # ngắn hơn độ sâu 12.5
+    validate_case(case)
+    sec = _sec(case, "safety_warnings")
+    rows = sec["tables"][0]["rows"]
+    hit = [r for r in rows if r[2] == rd.KIND_LABELS["drill_depth"]]
+    assert hit and hit[0][0] == rd.LEVEL_VIOLATION and "12.5" in hit[0][3] and "11" in hit[0][3]
+    drill = [t for t in _sec(case, "implant_sites")["tables"] if t["title"].startswith("Trình tự khoan")][0]
+    assert "ÂM" in drill["rows"][0][5] and drill["rows"][0][5].startswith("-1.50 mm")
+
+
+def test_drilling_table_spare_floor_and_missing_pair_not_computable():
+    case = _k14_case()
+    case["options"][0]["plan"]["longest_drill_length_mm"] = 15.009
+    validate_case(case)
+    drill = [t for t in _sec(case, "implant_sites")["tables"] if t["title"].startswith("Trình tự khoan")][0]
+    assert drill["rows"][0][5] == "2.50 mm"         # 15.009-12.5=2.509 -> floor 2.50
+    case2 = _k14_case()                              # chỉ có drill_depth, thiếu mũi dài nhất
+    rows = _sec(case2, "safety_warnings")["tables"][0]["rows"]
+    assert any(r[0] == rd.LEVEL_NOT_COMPUTABLE and r[2] == rd.KIND_LABELS["drill_depth"] for r in rows)
+    drill2 = [t for t in _sec(case2, "implant_sites")["tables"] if t["title"].startswith("Trình tự khoan")][0]
+    assert drill2["rows"][0][4] == UNMEASURED_TEXT and drill2["rows"][0][5] == UNMEASURED_TEXT
+
+
+def test_unknown_metric_kind_is_shown_not_hidden():
+    case = _k14_case(metrics={"clearance_weird_effective_mm": None})
+    rows = _sec(case, "safety_warnings")["tables"][0]["rows"]
+    assert any("clearance_weird_effective_mm" in r[3] and r[0] == rd.LEVEL_NOT_COMPUTABLE and
+               r[2] == rd.KIND_LABELS["other"] for r in rows)
+
+
+def test_rejected_option_listed_by_constraint_id():
+    case = _k14_case()
+    case["decision"]["rejected"] = {"opt-9": ["C-X: m=1.5 vi phạm >= 2"]}
+    validate_case(case)
+    rows = _sec(case, "safety_warnings")["tables"][0]["rows"]
+    assert any(r[1] == "PA opt-9" and "C-X" in r[3] for r in rows)

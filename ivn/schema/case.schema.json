@@ -1197,6 +1197,13 @@
           ],
           "exclusiveMinimum": 0
         },
+        "longest_drill_length_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
         "sleeve_ref": {
           "type": [
             "string",
@@ -1257,6 +1264,13 @@
           "minLength": 1
         },
         "drill_depth_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "longest_drill_length_mm": {
           "type": [
             "number",
             "null"
@@ -1361,6 +1375,9 @@
                 "type": "null"
               },
               "drill_depth_mm": {
+                "type": "null"
+              },
+              "longest_drill_length_mm": {
                 "type": "null"
               }
             }

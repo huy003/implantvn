@@ -30,6 +30,7 @@ import csv
 import hashlib
 import json
 import os
+import math
 import re
 import subprocess
 import sys
@@ -721,6 +722,10 @@ def _number_matches_source_json(
         if abs(val - round(src, 2)) <= 1e-9:
             return True
         if abs(val - round(src, 6)) <= 1e-9:
+            return True
+        # K14: khoảng cách an toàn hiển thị cắt xuống (floor) / góc cắt lên (ceil) 2 chữ số: vẫn là số suy ra
+        # trực tiếp từ giá trị nguồn, không phải số bịa.
+        if abs(val - math.floor(src * 100 + 1e-9) / 100) <= 1e-9 or abs(val - math.ceil(src * 100 - 1e-9) / 100) <= 1e-9:
             return True
     return False
 

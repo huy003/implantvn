@@ -29,6 +29,8 @@ UNMEASURED_TEXT = "không đo được"
 #: Số chữ số thập phân hiển thị của khoảng cách (mm) và góc (độ); dữ liệu gốc không bị làm tròn.
 DISPLAY_DIGITS = 2
 TILT_DIGITS = 1
+#: Dung sai nhiễu dấu phẩy động khi cắt xuống/lên (mm hoặc độ); sai lệch tối đa của hiển thị = dung sai này.
+GRID_TOL_MM = Decimal("1e-9")
 
 LEVEL_VIOLATION = "VI PHẠM"
 LEVEL_NOT_COMPUTABLE = "KHÔNG TÍNH ĐƯỢC"
@@ -46,7 +48,7 @@ KNOWN_LIMITATIONS: Tuple[Dict[str, str], ...] = (
     {"id": "L-LOWER-BOUND", "when": "clearance", "ref": "K7/K2/K10",
      "text": "Các khoảng cách tới ống thần kinh/xoang là CẬN DƯỚI BẢO THỦ của mô hình (đã trừ sai số rời rạc hóa "
              "và error budget): khoảng cách thật có thể lớn hơn nhưng không được nhỏ hơn trong phạm vi mô hình. "
-             "Số hiển thị được cắt xuống (floor) %d chữ số thập phân." % DISPLAY_DIGITS},
+             "Số hiển thị được cắt xuống (floor) hai chữ số thập phân."},
     {"id": "L-K7-SHARP", "when": "clearance_mask", "ref": "K7",
      "text": "Cận dưới của mask chỉ được chứng minh cho cấu trúc là hợp các ô voxel của mask. Với cấu trúc có đỉnh "
              "nhọn (nêm góc nhỏ, ví dụ chóp chân răng) tiếp cận đúng đỉnh, mask có thể bỏ sót đỉnh và khoảng cách "
@@ -83,6 +85,41 @@ _DISTANCE_COLUMNS: Tuple[Tuple[str, str], ...] = (
 )
 _SAFETY_PREFIXES = ("clearance_", "collision_", "pair_")
 
+# Phân loại cảnh báo theo đối tượng (cấu trúc quan sát từ báo cáo validation của BSR: mỗi vi phạm gắn một
+# LOẠI + đối tượng liên quan; loại không nhận ra vẫn được hiển thị, không bị bỏ).
+KIND_LABELS: Dict[str, str] = {
+    "nerve_distance": "Khoảng cách ống thần kinh",
+    "sinus_distance": "Khoảng cách xoang",
+    "root_distance": "Khoảng cách chân răng",
+    "implant_distance": "Khoảng cách implant kề",
+    "implant_angle": "Góc giữa các implant",
+    "collision": "Va chạm mô hình",
+    "drill_depth": "Độ sâu khoan so với mũi khoan",
+    "registration": "Ghép ảnh / registration",
+    "qc": "Kiểm soát chất lượng",
+    "decision": "Quyết định / ràng buộc",
+    "other": "Khác (chưa phân loại)",
+}
+
+
+def kind_of_metric(metric: str) -> str:
+    """Loại cảnh báo theo tên metric; tên lạ -> ``other`` (vẫn hiển thị)."""
+    if "canal" in metric:
+        return "nerve_distance"
+    if "sinus" in metric:
+        return "sinus_distance"
+    if "root" in metric:
+        return "root_distance"
+    if metric == "pair_max_axis_angle_deg":
+        return "implant_angle"
+    if metric.startswith("pair_"):
+        return "implant_distance"
+    if metric.startswith("collision_"):
+        return "collision"
+    if "drill" in metric:
+        return "drill_depth"
+    return "other"
+
 
 # ---------------------------------------------------------------------------
 # Làm tròn hiển thị (hướng bảo thủ)
@@ -99,7 +136,10 @@ def _quantized(value: Any, digits: int, rounding: str) -> str:
     if v is None:
         return UNMEASURED_TEXT
     q = Decimal(1).scaleb(-digits)
-    d = Decimal(v).quantize(q, rounding=rounding)  # Decimal(float) là chính xác nhị phân
+    exact = Decimal(v)  # Decimal(float) là chính xác nhị phân
+    nearest = exact.quantize(q)  # điểm lưới gần nhất
+    # Nhiễu dấu phẩy động (<= GRID_TOL_MM, nhỏ hơn 1e-9 mm) không được đẩy hiển thị sang ô lưới kế bên.
+    d = nearest if abs(exact - nearest) <= GRID_TOL_MM else exact.quantize(q, rounding=rounding)
     if d == 0:
         d = abs(d)  # tránh "-0.00"
     return format(d, "f")
@@ -261,9 +301,34 @@ def build_implant_table(sites: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]
             _plain(plan.get("drill_depth_mm"), "mm"),
         ])
     return {
-        "title": "Bảng implant theo vị trí (kích thước hiển thị tối đa 6 chữ số thập phân, không làm tròn)",
+        "title": "Bảng implant theo vị trí (kích thước hiển thị đủ chữ số, không làm tròn)",
         "headers": ["FDI", "Hãng / catalog", "Ø x L (mm)", "Abutment", "Trục (CBCT_LPS) / góc nghiêng", "Độ sâu khoan (guide)"],
         "col_widths": [0.07, 0.24, 0.13, 0.14, 0.26, 0.16],
+        "rows": rows,
+    }
+
+
+def build_drilling_table(sites: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Bảng trình tự khoan: ống dẫn, độ sâu khoan, mũi khoan dài nhất, dư = mũi - độ sâu (cắt xuống, bảo thủ)."""
+    if not any(s["plan"].get("drill_depth_mm") is not None or s["plan"].get("longest_drill_length_mm") is not None
+               or s["plan"].get("sleeve_ref") is not None for s in sites):
+        return None
+    rows = []
+    for s in sites:
+        plan = s["plan"]
+        depth, longest = plan.get("drill_depth_mm"), plan.get("longest_drill_length_mm")
+        spare = None
+        if _finite_number(depth) is not None and _finite_number(longest) is not None:
+            spare = float(longest) - float(depth)
+        spare_txt = _mm_floor(spare)
+        if spare is not None and spare < 0:
+            spare_txt += " (ÂM: mũi ngắn hơn độ sâu)"
+        rows.append([_plain(s.get("fdi")), _plain(plan.get("catalog_ref")), _plain(plan.get("sleeve_ref")),
+                     _plain(depth, "mm"), _plain(longest, "mm"), spare_txt])
+    return {
+        "title": "Trình tự khoan theo vị trí (dư = mũi khoan dài nhất trừ độ sâu, cắt xuống)",
+        "headers": ["FDI", "Catalog implant", "Ống dẫn (sleeve)", "Độ sâu khoan", "Mũi khoan dài nhất", "Dư"],
+        "col_widths": [0.07, 0.21, 0.19, 0.17, 0.18, 0.18],
         "rows": rows,
     }
 
@@ -289,7 +354,7 @@ def build_distance_table(sites: List[Dict[str, Any]], constraints: List[Constrai
         m = s["metrics"]
         rows.append([_plain(s.get("fdi"))] + [_distance_cell(m, name, constraints) for name, _ in _DISTANCE_COLUMNS])
     return {
-        "title": ("Khoảng cách an toàn — CẬN DƯỚI BẢO THỦ, hiển thị cắt xuống %d chữ số, đã trừ error budget" % DISPLAY_DIGITS),
+        "title": ("Khoảng cách an toàn — CẬN DƯỚI BẢO THỦ, hiển thị cắt xuống hai chữ số, đã trừ error budget"),
         "headers": ["FDI"] + [h for _, h in _DISTANCE_COLUMNS],
         "col_widths": [0.07, 0.186, 0.186, 0.186, 0.186, 0.186],
         "rows": rows,
@@ -343,8 +408,8 @@ def _is_missing(v: Any) -> bool:
     return False
 
 
-def _warn(level: str, site: str, text: str) -> Dict[str, str]:
-    return {"level": level, "site": site, "text": text}
+def _warn(level: str, site: str, text: str, kind: str = "other") -> Dict[str, str]:
+    return {"level": level, "site": site, "text": text, "kind": kind}
 
 
 def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, str]]:
@@ -353,14 +418,14 @@ def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] =
     out: List[Dict[str, str]] = []
 
     for msg in bad_constraints:
-        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", msg))
+        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", msg, "decision"))
 
     if not sites:
-        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Không có kế hoạch implant (implant/phương án được chọn) để đánh giá an toàn."))
+        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Không có kế hoạch implant (implant/phương án được chọn) để đánh giá an toàn.", "other"))
 
     if sites and not constraints and not bad_constraints:
         out.append(_warn(LEVEL_WARNING, "-", "Hồ sơ không khai báo ràng buộc (Constraint) nào: không có kết luận đạt/không đạt "
-                                            "về khoảng cách; các số đo chỉ để tham khảo."))
+                                            "về khoảng cách; các số đo chỉ để tham khảo.", "decision"))
 
     for s in sites:
         label = _plain(s.get("fdi"))
@@ -374,9 +439,10 @@ def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] =
             v = metrics.get(cons.metric)
             not_comp = _is_missing(v) or "sai kiểu" in reason or "không so sánh" in reason
             if not_comp:
-                out.append(_warn(LEVEL_NOT_COMPUTABLE, label, "%s (không được hiểu là đạt)" % reason))
+                out.append(_warn(LEVEL_NOT_COMPUTABLE, label, "%s (không được hiểu là đạt)" % reason,
+                                 kind_of_metric(cons.metric)))
             else:
-                out.append(_warn(LEVEL_VIOLATION, label, reason))
+                out.append(_warn(LEVEL_VIOLATION, label, reason, kind_of_metric(cons.metric)))
         for name in sorted(metrics):
             if not name.startswith(_SAFETY_PREFIXES):
                 continue
@@ -384,17 +450,33 @@ def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] =
             if _is_missing(v):
                 if name not in covered:
                     out.append(_warn(LEVEL_NOT_COMPUTABLE, label,
-                                     "%s: không tính được (không được hiểu là đạt)" % name))
+                                     "%s: không tính được (không được hiểu là đạt)" % name, kind_of_metric(name)))
                 continue
             if name.startswith("collision_") or name == "pair_overlap":
                 if v is True:
-                    out.append(_warn(LEVEL_VIOLATION, label, "%s: mô hình báo va chạm/chồng lấn" % name))
+                    out.append(_warn(LEVEL_VIOLATION, label, "%s: mô hình báo va chạm/chồng lấn" % name, kind_of_metric(name)))
             elif name == "pair_violation_count" and not isinstance(v, bool) and isinstance(v, (int, float)) and v > 0:
-                out.append(_warn(LEVEL_VIOLATION, label, "%s: %s cặp vi phạm" % (name, _plain(v))))
+                out.append(_warn(LEVEL_VIOLATION, label, "%s: %s cặp vi phạm" % (name, _plain(v)), kind_of_metric(name)))
             elif name not in covered and not isinstance(v, bool) and isinstance(v, (int, float)) \
                     and name.endswith(("_mm", "_deg")):
                 out.append(_warn(LEVEL_WARNING, label,
-                                 "%s: chưa có ngưỡng người dùng; không kết luận đạt/không đạt" % name))
+                                 "%s: chưa có ngưỡng người dùng; không kết luận đạt/không đạt" % name, kind_of_metric(name)))
+
+    # Độ sâu khoan so với mũi khoan dài nhất (sự thật hình học, không phải ngưỡng lâm sàng)
+    for s in sites:
+        depth = s["plan"].get("drill_depth_mm")
+        longest = s["plan"].get("longest_drill_length_mm")
+        label = _plain(s.get("fdi"))
+        if depth is None and longest is None:
+            continue
+        if _is_missing(depth) or _is_missing(longest):
+            out.append(_warn(LEVEL_NOT_COMPUTABLE, label,
+                             "Độ sâu khoan và mũi khoan dài nhất: thiếu một trong hai, không so sánh được "
+                             "(không được hiểu là đạt)", "drill_depth"))
+        elif depth > longest:
+            out.append(_warn(LEVEL_VIOLATION, label,
+                             "Độ sâu khoan %s mm dài hơn mũi khoan dài nhất %s mm" % (_plain(depth), _plain(longest)),
+                             "drill_depth"))
 
     # Ràng buộc/phương án bị loại bởi Decision Engine
     decision = case.get("decision")
@@ -403,7 +485,13 @@ def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] =
         for oid in sorted(rejected):
             reasons = rejected[oid]
             if isinstance(reasons, list) and reasons:
-                out.append(_warn(LEVEL_WARNING, "PA %s" % oid, "Bị Decision Engine loại: %s" % "; ".join(str(r) for r in reasons)))
+                ids = []
+                for r in reasons:
+                    head = str(r).split(":", 1)[0].strip() if ":" in str(r) else ""
+                    ids.append(head if head else "lý do không có mã")
+                out.append(_warn(LEVEL_WARNING, "PA %s" % oid,
+                                 "Bị Decision Engine loại theo: %s (số liệu chi tiết ở decision.rejected của hồ sơ ca)"
+                                 % "; ".join(ids), "decision"))
 
     # Phép đo giải phẫu
     ms = case.get("measurements")
@@ -413,37 +501,40 @@ def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] =
                 continue
             mid = _plain(m.get("id") or m.get("type"))
             if m.get("collision") is True:
-                out.append(_warn(LEVEL_VIOLATION, "-", "Phép đo %s: báo va chạm" % mid))
+                out.append(_warn(LEVEL_VIOLATION, "-", "Phép đo %s: báo va chạm" % mid, "collision"))
             mtype = str(m.get("type") or "")
             if mtype.startswith("clearance") and "value_mm" in m and _is_missing(m.get("value_mm")):
-                out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Phép đo %s: không tính được khoảng cách" % mid))
+                out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Phép đo %s: không tính được khoảng cách" % mid, kind_of_metric(mtype)))
 
     # QC + registration
     qc = case.get("qc") if isinstance(case.get("qc"), dict) else {}
     if qc.get("registration_ok") is not True:
-        out.append(_warn(LEVEL_WARNING, "-", "Ghép ảnh (registration) chưa được xác nhận đạt (registration_ok=%s)." % _plain(qc.get("registration_ok"))))
+        out.append(_warn(LEVEL_WARNING, "-", "Ghép ảnh (registration) chưa được xác nhận đạt (registration_ok=%s)." % _plain(qc.get("registration_ok")),
+                         "registration"))
     if qc.get("risk_structures_reviewed") is not True:
-        out.append(_warn(LEVEL_WARNING, "-", "Cấu trúc nguy cơ chưa được bác sĩ rà soát (risk_structures_reviewed=%s)." % _plain(qc.get("risk_structures_reviewed"))))
+        out.append(_warn(LEVEL_WARNING, "-", "Cấu trúc nguy cơ chưa được bác sĩ rà soát (risk_structures_reviewed=%s)." % _plain(qc.get("risk_structures_reviewed")),
+                         "qc"))
     rs = qc.get("registration_stability")
     if not isinstance(rs, dict):
-        out.append(_warn(LEVEL_WARNING, "-", "Chưa kiểm ổn định registration (K13): không có dữ liệu."))
+        out.append(_warn(LEVEL_WARNING, "-", "Chưa kiểm ổn định registration (K13): không có dữ liệu.", "registration"))
     elif rs.get("stable") is None:
-        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Ổn định registration (K13): không tính được."))
+        out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Ổn định registration (K13): không tính được.", "registration"))
     elif rs.get("stable") is False:
         reasons = rs.get("reasons") if isinstance(rs.get("reasons"), list) else []
         out.append(_warn(LEVEL_VIOLATION, "-", "Registration KHÔNG ổn định (K13): %s" %
-                         ("; ".join(str(r) for r in reasons) if reasons else UNMEASURED_TEXT)))
+                         ("; ".join(str(r) for r in reasons) if reasons else UNMEASURED_TEXT), "registration"))
 
     out.sort(key=lambda w: _LEVEL_ORDER[w["level"]])
     return out
 
 
 def build_warning_table(warnings: List[Dict[str, str]]) -> Dict[str, Any]:
-    rows = [[w["level"], w["site"], w["text"]] for w in warnings]
+    rows = [[w["level"], w["site"], KIND_LABELS.get(w.get("kind", "other"), KIND_LABELS["other"]), w["text"]]
+            for w in warnings]
     return {
         "title": "Danh sách cảnh báo (vi phạm trước, rồi không tính được, rồi cảnh báo)",
-        "headers": ["Mức", "Vị trí", "Nội dung"],
-        "col_widths": [0.15, 0.10, 0.75],
+        "headers": ["Mức", "Vị trí", "Loại", "Nội dung"],
+        "col_widths": [0.14, 0.08, 0.20, 0.58],
         "rows": rows,
     }
 
@@ -469,7 +560,8 @@ def applicable_limitations(case: Dict[str, Any], sites: Optional[List[Dict[str, 
                                     "clearance_sinus_effective_mm", "clearance_root_mm",
                                     "clearance_root_effective_mm", "clearance_canal_min_effective_mm") for n in names),
         "clearance_path": any("canal_path" in n or n == "clearance_canal_min_effective_mm" for n in names),
-        "drill": any("drill" in n for n in names) or any(s["plan"].get("drill_depth_mm") is not None for s in sites),
+        "drill": any("drill" in n for n in names) or any(s["plan"].get("drill_depth_mm") is not None for s in sites)
+        or any(s["plan"].get("longest_drill_length_mm") is not None for s in sites),
         "pair": any(n.startswith("pair_") for n in names),
         "registration_stability": isinstance(qc.get("registration_stability"), dict),
     }
@@ -492,7 +584,7 @@ def build_k14_sections(case: Dict[str, Any]) -> List[Dict[str, Any]]:
     sites = collect_sites(case)
     constraints, _bad = collect_constraints(case)
 
-    tables_sites = [t for t in (build_implant_table(sites), build_distance_table(sites, constraints),
+    tables_sites = [t for t in (build_implant_table(sites), build_drilling_table(sites), build_distance_table(sites, constraints),
                                 build_pair_table(sites, constraints), build_constraint_table(constraints)) if t]
     items_sites: List[Dict[str, str]] = []
     if not sites:
@@ -511,11 +603,11 @@ def build_k14_sections(case: Dict[str, Any]) -> List[Dict[str, Any]]:
     limit_notes += ["[%s | %s] %s" % (lim["id"], lim["ref"], lim["text"]) for lim in limits]
 
     return [
-        {"id": "implant_sites", "title": "5.1 Bảng implant theo vị trí & khoảng cách an toàn",
+        {"id": "implant_sites", "title": "Bảng implant theo vị trí & khoảng cách an toàn",
          "notes": [], "items": items_sites, "tables": tables_sites},
-        {"id": "safety_warnings", "title": "5.2 Cảnh báo an toàn", "notes": warn_notes,
+        {"id": "safety_warnings", "title": "Cảnh báo an toàn", "notes": warn_notes,
          "items": [], "tables": [build_warning_table(warnings)] if warnings else []},
-        {"id": "limitations", "title": "5.3 Giới hạn & mức kiểm chứng", "notes": limit_notes,
+        {"id": "limitations", "title": "Giới hạn & mức kiểm chứng", "notes": limit_notes,
          "items": [], "tables": []},
     ]
 
