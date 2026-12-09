@@ -9,7 +9,7 @@ Lead tự quyết phương pháp (phân công, worktree, quota, implementation, 
 
 ## Nghiên cứu BlueSkyResearch (BSR) — Integrated R&D
 Quy trình 7 bước nghiên cứu → đối chiếu → giữ/cải tiến/triển khai → audit/merge chạy liên tục (Owner 10/12/2026), chi tiết `docs/knowledge/README.md`. Lead tự mở/merge WP thông thường; không viết lại code đang chạy tốt khi chưa chứng minh lợi ích.
-Mục tiêu, trình tự và phân loại giới hạn (nghiên cứu / triển khai-IP / an toàn lâm sàng / pháp lý): `docs/knowledge/README.md`. Thang độ sâu L0–L4: `~/Desktop/blue/x/kb/RESEARCH_STANDARD.md`. Mọi prompt giao việc cho sub-agent phải dẫn hai file này; không viết thêm giới hạn nghiên cứu ngoài đó (vd. "chỉ học nguyên lý", "BSR chỉ là bằng chứng hướng X" là sai).
+Mục tiêu, trình tự và phân loại giới hạn (nghiên cứu / triển khai-IP / an toàn lâm sàng / pháp lý): `docs/knowledge/README.md`. Thang độ sâu L0–L4: `~/Desktop/blue/x/kb/RESEARCH_STANDARD.md`. Kho mã nguồn mở `~/Desktop/implant/opensource/` (`INDEX.md`) là nguồn thứ hai bắt buộc đối chiếu (đọc mã thực tế; giấy phép theo README mục kho OSS). Mọi prompt giao việc cho sub-agent phải dẫn hai file này; không viết thêm giới hạn nghiên cứu ngoài đó (vd. "chỉ học nguyên lý", "BSR chỉ là bằng chứng hướng X" là sai).
 
 ## Mỗi phiên mới
 1. Đọc `PROJECT_CONTEXT.md`, `CURRENT_STATE.md`, `TASK_BOARD.md`, 20 dòng cuối `outputs/agent_mailbox/DECISIONS.md`, các thư mới trong `outputs/agent_mailbox/to_claude/`.
