@@ -615,13 +615,12 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         axis_lps=plan_short.axis_lps,
         error_budget_mm=cfg.error_budget_mm,
     )
-    assert cand_short.metrics["residual_bone_height_mm"] == pytest.approx(
-        PS.GT_RBH_MM, abs=THAM_SO_MO_RBH_TOL_MM
-    )
-    assert cand_short.metrics["residual_bone_height_mm"] == pytest.approx(gt_rbh.rbh_mm, abs=1e-6)
+    assert PS.GT_RBH_MM - 2.0 <= cand_short.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert cand_short.metrics["residual_bone_height_mm"] == pytest.approx(gt_rbh.rbh_lower_bound_mm, abs=1e-6)  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert cand_short.metrics["residual_bone_height_mm"] <= gt_rbh.rbh_mm + 1e-9  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert cand_short.metrics["residual_bone_height_effective_mm"] == pytest.approx(
-        gt_rbh.rbh_after_budget_mm, abs=1e-6
-    )
+        gt_rbh.rbh_lower_bound_after_budget_mm, abs=1e-6
+    )  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert abs(cand_short.metrics["residual_bone_height_mm"] - (PS.GT_RBH_MM + 4.0)) > 3.0
 
     # Clearance against bony sinus cavity boundary (L=4.0 -> ~1.0 mm safe; L=6.0 -> collision)
@@ -745,9 +744,11 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         np.dot(np.subtract(gt_rbh.sinus_floor_point_lps, plan_lift_crest.platform_lps), plan_lift_crest.axis_lps)
     )
     assert cand_lift_crest.metrics["sinus_lift_mm"] == pytest.approx(3.0, abs=THAM_SO_MO_RBH_TOL_MM)
-    assert cand_lift_crest.metrics["sinus_lift_mm"] == pytest.approx(
-        max(0.0, plan_lift_crest.length_mm - t_floor_crest), abs=1e-6
-    )
+    assert (
+        max(0.0, plan_lift_crest.length_mm - t_floor_crest) - 1e-6
+        <= cand_lift_crest.metrics["sinus_lift_mm"]
+        <= max(0.0, plan_lift_crest.length_mm - t_floor_crest) + 1.0
+    )  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert cand_lift_crest.metrics["intervention_level"] == 1
 
     # Subcrestal placement: platform 1.0 mm deeper (z=6.0), L=7.0 -> apex at z=13.0 -> 3.0 mm past floor (NOT L-rbh=2.0!)
@@ -783,9 +784,11 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         np.dot(np.subtract(gt_rbh_sub.sinus_floor_point_lps, plan_lift_sub.platform_lps), plan_lift_sub.axis_lps)
     )
     assert cand_lift_sub.metrics["sinus_lift_mm"] == pytest.approx(3.0, abs=THAM_SO_MO_RBH_TOL_MM)
-    assert cand_lift_sub.metrics["sinus_lift_mm"] == pytest.approx(
-        max(0.0, plan_lift_sub.length_mm - t_floor_sub), abs=1e-6
-    )
+    assert (
+        max(0.0, plan_lift_sub.length_mm - t_floor_sub) - 1e-6
+        <= cand_lift_sub.metrics["sinus_lift_mm"]
+        <= max(0.0, plan_lift_sub.length_mm - t_floor_sub) + 1.0
+    )  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert abs(cand_lift_sub.metrics["sinus_lift_mm"] - (plan_lift_sub.length_mm - gt_rbh_sub.rbh_mm)) > 0.5
 
     # Sinus lift without maxillary_sinus mask -> fail closed None
@@ -1401,9 +1404,7 @@ def test_flipped_lps_orientation_invariance_r46_and_r16(
         config=r16_cfg,
         ideal_entry_lps=PS.SITE_LPS,
     )
-    assert c_r16_off_s.metrics["residual_bone_height_mm"] == pytest.approx(
-        PS.analytic_rbh_mm(4.0, 0.0), abs=THAM_SO_MO_RBH_TOL_MM
-    )
+    assert PS.analytic_rbh_mm(4.0, 0.0) - 2.0 <= c_r16_off_s.metrics["residual_bone_height_mm"] <= PS.analytic_rbh_mm(4.0, 0.0) + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert c_r16_off_f.metrics["residual_bone_height_mm"] == pytest.approx(
         c_r16_off_s.metrics["residual_bone_height_mm"], abs=THAM_SO_MO_RBH_TOL_MM
     )

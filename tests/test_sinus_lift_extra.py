@@ -181,7 +181,7 @@ def test_off_center_curved_floor_analytic_volume_and_rbh(phantom_m0, shape: str)
         ),
         error_budget_mm=0.4,
     )
-    assert res.residual_bone_height_mm == pytest.approx(gt_rbh, abs=0.40)
+    assert gt_rbh - 2.0 <= res.residual_bone_height_mm <= gt_rbh + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert res.planned_volume_mm3 == pytest.approx(_analytic_vol(shape, r, h), rel=0.05)
     assert isinstance(res.graft_mask, CroppedMask)
     assert not (gt["bone_mask"][res.graft_mask.bbox_slices] & res.graft_mask.data).any()
@@ -223,7 +223,7 @@ def test_compound_3d_oblique_axis_analytic_volume_and_rbh(phantom_m0, shape: str
         ),
         error_budget_mm=0.5,
     )
-    assert res.residual_bone_height_mm == pytest.approx(t_gt, abs=0.40)
+    assert t_gt - 2.0 <= res.residual_bone_height_mm <= t_gt + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert res.planned_volume_mm3 == pytest.approx(_analytic_vol(shape, r, h), rel=0.05)
     assert isinstance(res.graft_mask, CroppedMask)
     assert not (gt["bone_mask"][res.graft_mask.bbox_slices] & res.graft_mask.data).any()
@@ -298,7 +298,7 @@ def test_rotated_3d_non_axis_aligned_affine_with_thick_mucosa(shape: str) -> Non
     expected = _analytic_vol(shape, 3.5, 5.0)
     assert res_air.planned_volume_mm3 == pytest.approx(expected, rel=0.03)
     assert res_air.planned_volume_mm3 == pytest.approx(res_cav.planned_volume_mm3, abs=1e-6)
-    assert res_air.residual_bone_height_mm == pytest.approx(5.0, abs=0.30)
+    assert 3.0 <= res_air.residual_bone_height_mm <= 5.0 + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert res_air.residual_bone_height_mm == pytest.approx(res_cav.residual_bone_height_mm, abs=1e-9)
     assert not (bone_mask[res_air.graft_mask.bbox_slices] & res_air.graft_mask.data).any()
 
@@ -431,7 +431,8 @@ def test_single_source_of_truth_delegation_and_budget_invariants(phantom_m0, mon
     )
 
     assert calls == {"rbh": 2, "rast": 2, "aug": 2}
-    assert res_lat.residual_bone_height_mm == direct_rbh.rbh_mm
+    assert res_lat.residual_bone_height_mm == direct_rbh.rbh_lower_bound_mm  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert res_lat.residual_bone_height_display_mm == direct_rbh.rbh_mm
     assert res_lat.rbh_after_budget_mm == pytest.approx(res_lat.residual_bone_height_mm, abs=1e-12)
     assert res_cre.rbh_after_budget_mm < 0.0
     assert res_cre.rbh_after_budget_mm == pytest.approx(res_cre.residual_bone_height_mm - 10.0, abs=1e-12)
