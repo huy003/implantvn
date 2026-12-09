@@ -454,6 +454,6 @@ def test_numeric_params_reject_bool_and_str():
     with pytest.raises(GeometryError):
         CanalPath([[0, 0, 0], [10, 0, 0]], 1.0, alpha=True)
     with pytest.raises(GeometryError):
-        CanalPath([[False, 0, 0], [True, 0, 0]], 1.0)
+        CanalPath(np.array([[False, False, False], [True, True, True]]), 1.0)
     with pytest.raises(GeometryError):
         implant_canal_clearance_mm(P, platform_lps=("5", 5, 0), axis=(0, -1, 0), length_mm=3, radius_mm=1)
