@@ -6,6 +6,6 @@
 - Offset: SDF lưới chính xác tới tam giác (Ericson) + dấu = số quấn 3 trục (raise khi ∉{0,1}/không nhất quán) + marching TETRAHEDRA (repo không có marching cubes/skimage; khác FlyingEdges của BSR, ~2x số mặt). Không decimate; hằng 1.1x chỉ ghi quan sát.
 - Cận sai số (đã sửa sau K17R F1): lỗi phi đỉnh <= sqrt(3)/2·spacing (cạnh chéo Kuhn), verify raise khi vượt; đo thật Hausdorff cầu/hộp <= 0.06 mm tại s=0.5, ~0.004-0.011 tại s=0.125. Cầu r=10, s=0.25: 5.5 s, 238k mặt.
 - Fail closed: NaN, mesh hở/suy biến/pháp tuyến ngược, offset 0 hoặc âm khi chưa cho phép, lưới > max_voxels, khối lượng tính > max_pair_evals, tia không nhất quán, kết quả rỗng. offset/spacing bắt buộc.
-- Test: toàn bộ `python -m pytest -q -p no:cacheprovider` = 2005 passed, 0 failed (894 s). `scripts/check_portability.py` trên file sửa: 0 vi phạm; cú pháp Python 3.9 kiểm bằng ast.
+- Test: toàn bộ `python -m pytest -q -p no:cacheprovider` = 1903 passed, 0 failed (669 s; chạy lại sau sửa K17R; lần đầu 2005 passed). `scripts/check_portability.py` trên file sửa: 0 vi phạm; cú pháp Python 3.9 kiểm bằng ast.
 - Lead nên duyệt: chọn marching tetrahedra thay marching cubes; module chưa nối vào guide/planner.
 - K17R fixes: F1 cận √3/2·s; F2/F3 dấu bằng số quấn 3 trục, từ chối chồng lấn; Euler/verify raise; F4 gộp đỉnh; F5 max_voxels NaN; F6 `bsr_sampled_points`. Probe fc/ray3/adv2: 0 silent-wrong.
