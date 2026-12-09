@@ -1,0 +1,1183 @@
+"""K21 - đường biên hoàn tất (margin line) trên mesh trụ răng / abutment.
+
+Đầu vào: mesh tam giác (đỉnh, mặt), điểm điều khiển do người dùng đặt (>= 1), tham số bắt buộc.
+Đầu ra: đường khép kín trên mesh (chuỗi đỉnh), chiều dài, provenance.
+
+Thuần numpy + scipy.sparse (Python 3.9, không GPU, không dependency mới). Fail closed: mesh hở hoặc
+không đa tạp ở thành phần chứa điểm điều khiển, điểm điều khiển ngoài mesh, không có đường đi, đường
+tự cắt, NaN -> ``MarginLineError`` (con của ``MeshError``); không bao giờ trả đường rỗng/0 thay cho
+"không tính được".
+
+KHÔNG có ngưỡng mặc định: bán kính snap, các hệ số c, phạt cạnh đã dùng, ngưỡng subdivision, quy ước
+độ cong, chế độ diện tích, mô hình chi phí, khoảng cách tối đa điểm-mặt, trần số mặt đều là tham số bắt buộc
+(``MarginParams`` không có giá trị mặc định). Đây là tham số thuật toán, không phải ngưỡng lâm sàng.
+
+Hai mô hình chi phí (cùng giao diện, chọn bằng ``MarginParams.cost_model``):
+
+``"bsr"`` - mô phỏng lại công thức margin line của BlueSkyResearch đã xác minh (mô tả bằng lời/toán học,
+  không chép mã): độ cong trung bình Meyer H = 0.5|K| dấu(K.n); trọng số cạnh
+  0.5(1/(1+|Ha|) + 1/(1+|Hb|)) + c.|e|; c khác nhau theo số điểm điều khiển (chuỗi >= 3 điểm / cặp 2
+  điểm / 1 điểm hoặc nhánh bế tắc); snap điểm điều khiển về đỉnh có |H trung bình 1-ring| lớn nhất trong
+  bán kính; phạt x(hệ số) cạnh đã dùng; Dijkstra; subdivision trung điểm cạnh dài hơn ngưỡng.
+  KHÁC BSR có chủ ý: diện tích đỉnh dùng Meyer mixed-area ĐÚNG (``area_mode="meyer_mixed"``). BSR có
+  nhánh mixed-area nhưng hàm diện tích tam giác của nó luôn trả 0 nên nhánh bị chết và BSR luôn dùng
+  diện tích Voronoi thuần (cot âm với tam giác tù) - ``area_mode="bsr_voronoi_only"`` mô phỏng hành vi
+  quan sát đó để so sánh, KHÔNG nên dùng khi chạy thật.
+
+``"dentcraft"`` - port sang numpy từ DentCraft ``dentcraft-design/src/margin.rs`` (+ ``dentcraft-mesh``
+  curvature/smooth/path), MIT OR Apache-2.0, commit 70882f9 (xem THIRD_PARTY.md): chi phí theo độ cong chính
+  lồi k1 đã khử nhiễu (Laplacian 2 vòng) nhân bình phương hỗ trợ ngang gờ, làm mịn 2 vòng 1-ring, chuẩn hóa
+  theo phân vị 95 cục bộ, chi phí cạnh = độ dài x (c + 0.5(cv + cw)); đỉnh các đoạn trước bị chặn.
+  Phần KHÔNG port (ghi trong provenance): hành lang góc/chiều-rộng theo trục, đề xuất tự động từ một điểm,
+  làm mịn polyline, region.
+
+Căn cứ khoa học: Meyer, Desbrun, Schroder, Barr 2003 (https://doi.org/10.1007/978-3-662-05105-4_2)
+cho độ cong và mixed-area; Dijkstra 1959; Rusinkiewicz 2004 (độ cong chính theo cạnh).
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse import csgraph
+from scipy.spatial import cKDTree
+
+from ivn.mesh_ops import _build_edge_table, _check_mesh, _face_labels, _pinch_vertices
+from ivn.mesh_qc import MeshError
+
+__all__ = [
+    "MarginLineError",
+    "MarginParams",
+    "MarginLineResult",
+    "mean_curvature_meyer",
+    "subdivide_long_edges",
+    "trace_margin_line",
+]
+
+MODULE_VERSION = "K21-1"
+_DENTCRAFT_COMMIT = "70882f966a453d9d0ecd60ba3981f9c4897b5555"
+
+# Hằng số port nguyên từ DentCraft margin.rs (không phải ngưỡng lâm sàng): chỉ dùng khi cost_model="dentcraft".
+_DC_DENOISE_ITERS = 2
+_DC_DENOISE_LAMBDA = 0.25
+_DC_SUPPORT_CAP_MM = 0.1
+_DC_RIDGE_SMOOTH_ROUNDS = 2
+_DC_SHARPNESS_TARGET = 8.0
+_DC_COST_FLOOR = 1e-6
+_DC_DETOUR_FACTOR = 1.4
+_DC_DETOUR_SLACK_MM = 0.3
+_BSR_CHAIN_DEFER_FACTOR = 2  # dừng vòng ghép đoạn khi bộ đếm >= 2 x số đoạn còn trong hàng (BSR, đã xác minh)
+_MAX_SUBDIVISION_PASSES = 16
+
+
+class MarginLineError(MeshError):
+    """Đầu vào/tham số không hợp lệ hoặc không dò được đường biên một cách an toàn."""
+
+
+# --------------------------------------------------------------------------------------------------
+# Tham số / kết quả
+# --------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class MarginParams:
+    """Tham số bắt buộc (không giá trị mặc định). Giá trị BSR quan sát: snap 0.25, c_chain 2.875, c_pair 1/128,
+    c_single 0.001, phạt 100, subdivision 0.1 mm; giá trị DentCraft: snap 0.45, c_chain 0.02. Chỉ là giá trị
+    tham khảo, người gọi phải tự đặt."""
+
+    snap_radius_mm: float
+    c_chain: float  # bsr: chuỗi >= 3 điểm; dentcraft: sàn chiều dài trong chi phí cạnh
+    c_pair: float  # bsr: nhánh 2 điểm
+    c_single: float  # bsr: nhánh 1 điểm và nhánh bế tắc
+    used_edge_penalty: float  # bsr: nhân trọng số cạnh đã nằm trong đường chấp nhận (>= 1)
+    subdivision_max_edge_mm: Optional[float]  # None = không subdivision (phải chọn tường minh)
+    h_convention: str  # "mean" (H = 1/R trên cầu) hoặc "sum" (kappa1+kappa2 = 2/R; đúng như phiên âm BSR)
+    area_mode: str  # "meyer_mixed" (đúng) hoặc "bsr_voronoi_only" (mô phỏng lỗi BSR)
+    cost_model: str  # "bsr" hoặc "dentcraft"
+    max_control_distance_mm: float  # điểm điều khiển cách mặt mesh quá giá trị này -> "ngoài mesh"
+    max_faces: int  # trần số mặt sau subdivision (an toàn bộ nhớ)
+    min_perimeter_mm: float  # chu vi vòng phải nằm trong [min, max] (do người duyệt đặt, không mặc định lâm sàng)
+    max_perimeter_mm: float
+    max_angle_excess: float  # tổng |dtheta| quanh trục <= 2*pi*(1 + giá trị này): chặn zigzag/quay lui (>= 0)
+    ridge_dev_flag_mm: float  # cờ chất lượng: đỉnh vòng cách vùng |H| cao hơn giá trị này -> flag (không làm hỏng kết quả)
+
+    def validate(self) -> None:
+        def pos(name: str, value: Any, allow_zero: bool = False) -> float:
+            if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+                raise MarginLineError(f"{name} phải là số thực, nhận {value!r}")
+            x = float(value)
+            if not math.isfinite(x) or x < 0 or (x == 0 and not allow_zero):
+                raise MarginLineError(f"{name} phải hữu hạn và {'>= 0' if allow_zero else '> 0'}, nhận {value!r}")
+            return x
+
+        pos("snap_radius_mm", self.snap_radius_mm)
+        pos("c_chain", self.c_chain, allow_zero=True)
+        pos("c_pair", self.c_pair, allow_zero=True)
+        pos("c_single", self.c_single, allow_zero=True)
+        if pos("used_edge_penalty", self.used_edge_penalty) < 1.0:
+            raise MarginLineError("used_edge_penalty phải >= 1")
+        if self.subdivision_max_edge_mm is not None:
+            pos("subdivision_max_edge_mm", self.subdivision_max_edge_mm)
+        pos("max_control_distance_mm", self.max_control_distance_mm)
+        if self.h_convention not in ("mean", "sum"):
+            raise MarginLineError("h_convention phải là 'mean' hoặc 'sum'")
+        if self.area_mode not in ("meyer_mixed", "bsr_voronoi_only"):
+            raise MarginLineError("area_mode phải là 'meyer_mixed' hoặc 'bsr_voronoi_only'")
+        if self.cost_model not in ("bsr", "dentcraft"):
+            raise MarginLineError("cost_model phải là 'bsr' hoặc 'dentcraft'")
+        if isinstance(self.max_faces, bool) or not isinstance(self.max_faces, (int, np.integer)) or self.max_faces < 1:
+            raise MarginLineError("max_faces phải là số nguyên >= 1")
+        lo = pos("min_perimeter_mm", self.min_perimeter_mm)
+        hi = pos("max_perimeter_mm", self.max_perimeter_mm)
+        if hi <= lo:
+            raise MarginLineError("max_perimeter_mm phải > min_perimeter_mm")
+        pos("max_angle_excess", self.max_angle_excess, allow_zero=True)
+        pos("ridge_dev_flag_mm", self.ridge_dev_flag_mm)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {k: (None if v is None else (v if isinstance(v, str) else float(v))) for k, v in self.__dict__.items()}
+
+
+@dataclass
+class MarginLineResult:
+    vertex_ids: np.ndarray  # (N,) chỉ số đỉnh của đường khép kín (không lặp đỉnh đầu ở cuối)
+    points: np.ndarray  # (N, 3) tọa độ các đỉnh đó
+    length_mm: float  # chu vi, gồm cạnh đóng vòng
+    closed: bool
+    V: np.ndarray  # mesh đã dùng (sau subdivision); đỉnh gốc giữ nguyên chỉ số, đỉnh mới nối ở cuối
+    F: np.ndarray
+    n_original_vertices: int
+    snapped_vertex_ids: np.ndarray  # đỉnh điều khiển sau snap
+    provenance: Dict[str, Any] = field(default_factory=dict)
+    quality: Dict[str, Any] = field(default_factory=dict)  # cờ chất lượng (không phải ngưỡng chấp nhận)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "vertex_ids": [int(i) for i in self.vertex_ids],
+            "points": self.points.tolist(),
+            "length_mm": self.length_mm,
+            "closed": self.closed,
+            "snapped_vertex_ids": [int(i) for i in self.snapped_vertex_ids],
+            "provenance": self.provenance,
+            "quality": self.quality,
+        }
+
+
+# --------------------------------------------------------------------------------------------------
+# Hình học cơ bản
+# --------------------------------------------------------------------------------------------------
+def _corner_geometry(V: np.ndarray, F: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """cot (M,3) tại từng góc, 2*diện tích (M,), góc (M,3)."""
+    p = V[F]  # (M,3,3)
+    e01 = p[:, 1] - p[:, 0]
+    e02 = p[:, 2] - p[:, 0]
+    e12 = p[:, 2] - p[:, 1]
+    cross = np.linalg.norm(np.cross(e01, e02), axis=1)
+    d0 = np.einsum("ij,ij->i", e01, e02)
+    d1 = np.einsum("ij,ij->i", -e01, e12)
+    d2 = np.einsum("ij,ij->i", -e02, -e12)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cot = np.stack([d0 / cross, d1 / cross, d2 / cross], axis=1)
+    ang = np.stack([np.arctan2(cross, d0), np.arctan2(cross, d1), np.arctan2(cross, d2)], axis=1)
+    return cot, cross, ang
+
+
+def _vertex_normals(V: np.ndarray, F: np.ndarray, ang: np.ndarray) -> np.ndarray:
+    p = V[F]
+    fn = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    ln = np.linalg.norm(fn, axis=1)
+    ok = ln > 0
+    fn[ok] = fn[ok] / ln[ok][:, None]
+    fn[~ok] = 0.0
+    n = np.zeros_like(V)
+    for k in range(3):
+        w = fn * ang[:, k][:, None]
+        for c in range(3):
+            n[:, c] += np.bincount(F[:, k], weights=w[:, c], minlength=len(V))
+    ln = np.linalg.norm(n, axis=1)
+    ok = ln > 0
+    n[ok] = n[ok] / ln[ok][:, None]
+    return n
+
+
+def _vertex_areas(V: np.ndarray, F: np.ndarray, cot: np.ndarray, cross: np.ndarray, area_mode: str) -> np.ndarray:
+    p = V[F]
+    l01 = np.einsum("ij,ij->i", p[:, 1] - p[:, 0], p[:, 1] - p[:, 0])
+    l02 = np.einsum("ij,ij->i", p[:, 2] - p[:, 0], p[:, 2] - p[:, 0])
+    l12 = np.einsum("ij,ij->i", p[:, 2] - p[:, 1], p[:, 2] - p[:, 1])
+    # Voronoi: góc 0 kề cạnh 01 (đối góc 2) và 02 (đối góc 1), ...
+    vor = np.stack(
+        [
+            (l02 * cot[:, 1] + l01 * cot[:, 2]) / 8.0,
+            (l12 * cot[:, 0] + l01 * cot[:, 2]) / 8.0,
+            (l12 * cot[:, 0] + l02 * cot[:, 1]) / 8.0,
+        ],
+        axis=1,
+    )
+    if area_mode == "bsr_voronoi_only":
+        corner = vor
+    else:
+        tri = cross / 2.0
+        obtuse = cot < 0.0
+        any_ob = obtuse.any(axis=1)
+        mixed = np.where(obtuse, tri[:, None] / 2.0, tri[:, None] / 4.0)
+        corner = np.where(any_ob[:, None], mixed, vor)
+    area = np.zeros(len(V))
+    for k in range(3):
+        area += np.bincount(F[:, k], weights=corner[:, k], minlength=len(V))
+    return area
+
+
+def _boundary_vertex_mask(F: np.ndarray, n: int) -> np.ndarray:
+    et = _build_edge_table(F, n)
+    ue = et.unique_edges()
+    bnd = et.group_count == 1
+    mask = np.zeros(n, dtype=bool)
+    mask[ue[bnd].ravel()] = True
+    return mask
+
+
+def mean_curvature_meyer(
+    V: Any, F: Any, *, area_mode: str = "meyer_mixed", convention: str = "mean"
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Độ cong trung bình có dấu theo đỉnh (Meyer 2003) và diện tích đỉnh.
+
+    ``S_i = sum_j (cot a + cot b)(x_i - x_j)``; ``K_i = S_i / (2 A_i)`` (= 2 H n, Laplace-Beltrami);
+    ``H = 0.5 |K| dấu(K.n)`` với convention "mean" (cầu bán kính R có H = 1/R) và ``H = |K| dấu`` với "sum"
+    (kappa1 + kappa2 = 2/R; đây là cách đọc nguyên văn công thức BSR, đơn vị chưa xác minh). Dấu +1 khi
+    K.n >= 0: đỉnh lồi dương nếu pháp tuyến hướng ra ngoài. Đỉnh biên hoặc cô lập: H = 0. Diện tích <= 0 hoặc
+    không hữu hạn trên đỉnh trong (chỉ xảy ra với ``bsr_voronoi_only``): H = NaN (không tính được).
+
+    Trả ``(H, A)``, mỗi mảng độ dài N.
+    """
+    v, f = _check_mesh(V, F)
+    if area_mode not in ("meyer_mixed", "bsr_voronoi_only"):
+        raise MarginLineError("area_mode phải là 'meyer_mixed' hoặc 'bsr_voronoi_only'")
+    if convention not in ("mean", "sum"):
+        raise MarginLineError("convention phải là 'mean' hoặc 'sum'")
+    n = len(v)
+    cot, cross, ang = _corner_geometry(v, f)
+    if not np.all(np.isfinite(cot)) or np.any(cross <= 0.0):
+        raise MarginLineError("mesh có mặt suy biến (diện tích 0): cotangent không xác định")
+    p = v[f]
+    s = np.zeros((n, 3))
+    contrib = [
+        (0, 1, cot[:, 2]),
+        (0, 2, cot[:, 1]),
+        (1, 0, cot[:, 2]),
+        (1, 2, cot[:, 0]),
+        (2, 0, cot[:, 1]),
+        (2, 1, cot[:, 0]),
+    ]
+    for i, j, w in contrib:
+        d = (p[:, i] - p[:, j]) * w[:, None]
+        for c in range(3):
+            s[:, c] += np.bincount(f[:, i], weights=d[:, c], minlength=n)
+    area = _vertex_areas(v, f, cot, cross, area_mode)
+    boundary = _boundary_vertex_mask(f, n)
+    referenced = np.zeros(n, dtype=bool)
+    referenced[f.ravel()] = True
+    normals = _vertex_normals(v, f, ang)
+    h = np.zeros(n)
+    inner = referenced & ~boundary
+    bad = inner & ~(area > 0.0)
+    good = inner & (area > 0.0)
+    k = np.zeros_like(s)
+    k[good] = s[good] / (2.0 * area[good])[:, None]
+    mag = np.linalg.norm(k, axis=1)
+    sign = np.where(np.einsum("ij,ij->i", k, normals) >= 0.0, 1.0, -1.0)
+    scale = 0.5 if convention == "mean" else 1.0
+    h[good] = scale * mag[good] * sign[good]
+    h[bad] = np.nan
+    return h, area
+
+
+# --------------------------------------------------------------------------------------------------
+# Subdivision trung điểm cho cạnh dài hơn ngưỡng
+# --------------------------------------------------------------------------------------------------
+def subdivide_long_edges(
+    V: Any, F: Any, max_edge: float, *, max_faces: int
+) -> Tuple[np.ndarray, np.ndarray, int]:
+    """Chia trung điểm mọi cạnh có độ dài > ``max_edge`` (nghiêm ngặt), lặp tới khi không còn.
+
+    Mỗi tam giác có 1/2/3 cạnh bị chia được tam giác hóa 2/3/4 mặt (2 cạnh: chọn đường chéo ngắn hơn, hòa
+    -> đường chéo đầu); hình học không đổi (đỉnh mới nằm trên cạnh), hướng mặt giữ nguyên, đỉnh gốc giữ chỉ
+    số. Vượt ``max_faces`` hoặc quá số vòng -> lỗi (không cắt cụt âm thầm). Trả ``(V2, F2, n_added)``.
+    """
+    v, f = _check_mesh(V, F)
+    if not (isinstance(max_edge, (int, float, np.floating)) and math.isfinite(max_edge) and max_edge > 0):
+        raise MarginLineError("max_edge phải hữu hạn và > 0")
+    n0 = len(v)
+    for _ in range(_MAX_SUBDIVISION_PASSES):
+        nv = len(v)
+        a = f
+        b = np.roll(f, -1, axis=1)
+        lo = np.minimum(a, b)
+        hi = np.maximum(a, b)
+        key = (lo * np.int64(nv) + hi).ravel()
+        ukey, inv = np.unique(key, return_inverse=True)
+        elo = ukey // nv
+        ehi = ukey % nv
+        elen = np.linalg.norm(v[elo] - v[ehi], axis=1)
+        split_e = elen > max_edge
+        if not split_e.any():
+            return v, f, len(v) - n0
+        mid_id = np.full(len(ukey), -1, dtype=np.int64)
+        mid_id[split_e] = nv + np.arange(int(split_e.sum()))
+        v = np.vstack([v, 0.5 * (v[elo[split_e]] + v[ehi[split_e]])])
+        inv = inv.reshape(-1, 3)
+        sp = split_e[inv]  # (M,3) cạnh k của mặt có bị chia
+        mid = mid_id[inv]  # (M,3)
+        bits = sp[:, 0].astype(np.int64) | (sp[:, 1].astype(np.int64) << 1) | (sp[:, 2].astype(np.int64) << 2)
+        out: List[np.ndarray] = []
+        out.append(f[bits == 0])
+        # 1 cạnh: xoay để cạnh bị chia là cạnh 0
+        for pat, r in ((1, 0), (2, 1), (4, 2)):
+            sel = np.flatnonzero(bits == pat)
+            if len(sel):
+                fa, fb, fc = f[sel, r % 3], f[sel, (r + 1) % 3], f[sel, (r + 2) % 3]
+                m0 = mid[sel, r]
+                out.append(np.stack([fa, m0, fc], axis=1))
+                out.append(np.stack([m0, fb, fc], axis=1))
+        # 2 cạnh: xoay để cạnh không bị chia là cạnh 2 (c-a); chia cạnh 0 (a-b), 1 (b-c)
+        for pat, r in ((3, 0), (6, 1), (5, 2)):
+            sel = np.flatnonzero(bits == pat)
+            if len(sel):
+                fa, fb, fc = f[sel, r % 3], f[sel, (r + 1) % 3], f[sel, (r + 2) % 3]
+                m0 = mid[sel, r]
+                m1 = mid[sel, (r + 1) % 3]
+                out.append(np.stack([m0, fb, m1], axis=1))
+                d_a_m1 = np.linalg.norm(v[fa] - v[m1], axis=1)
+                d_m0_c = np.linalg.norm(v[m0] - v[fc], axis=1)
+                use_a = d_a_m1 <= d_m0_c
+                t1 = np.where(use_a[:, None], np.stack([fa, m0, m1], axis=1), np.stack([fa, m0, fc], axis=1))
+                t2 = np.where(use_a[:, None], np.stack([fa, m1, fc], axis=1), np.stack([m0, m1, fc], axis=1))
+                out.append(t1)
+                out.append(t2)
+        sel = np.flatnonzero(bits == 7)
+        if len(sel):
+            fa, fb, fc = f[sel, 0], f[sel, 1], f[sel, 2]
+            m0, m1, m2 = mid[sel, 0], mid[sel, 1], mid[sel, 2]
+            out.append(np.stack([fa, m0, m2], axis=1))
+            out.append(np.stack([m0, fb, m1], axis=1))
+            out.append(np.stack([m2, m1, fc], axis=1))
+            out.append(np.stack([m0, m1, m2], axis=1))
+        f = np.vstack(out).astype(np.int64)
+        if len(f) > max_faces:
+            raise MarginLineError(f"subdivision vượt max_faces: {len(f)} > {max_faces}")
+    raise MarginLineError("subdivision không hội tụ trong số vòng cho phép")
+
+
+# --------------------------------------------------------------------------------------------------
+# Đồ thị, đường đi ngắn nhất
+# --------------------------------------------------------------------------------------------------
+@dataclass
+class _Graph:
+    n: int
+    eu: np.ndarray  # (E,) đỉnh nhỏ
+    ev: np.ndarray  # (E,) đỉnh lớn
+    elen: np.ndarray
+    ekey: np.ndarray  # khóa cạnh đã sắp
+    indptr: np.ndarray  # kề (CSR, chỉ số sắp tăng)
+    indices: np.ndarray
+
+
+def _build_graph(V: np.ndarray, F: np.ndarray) -> _Graph:
+    n = len(V)
+    et = _build_edge_table(F, n)
+    ue = et.unique_edges()
+    key = ue[:, 0] * np.int64(n) + ue[:, 1]
+    order = np.argsort(key, kind="stable")
+    ue = ue[order]
+    key = key[order]
+    elen = np.linalg.norm(V[ue[:, 0]] - V[ue[:, 1]], axis=1)
+    adj = sparse.coo_matrix(
+        (np.ones(2 * len(ue), dtype=np.int8), (np.concatenate([ue[:, 0], ue[:, 1]]), np.concatenate([ue[:, 1], ue[:, 0]]))),
+        shape=(n, n),
+    ).tocsr()
+    adj.sort_indices()
+    return _Graph(n, ue[:, 0].copy(), ue[:, 1].copy(), elen, key, adj.indptr, adj.indices)
+
+
+def _edge_index(g: _Graph, a: int, b: int) -> int:
+    lo, hi = (a, b) if a < b else (b, a)
+    k = np.int64(lo) * g.n + np.int64(hi)
+    i = int(np.searchsorted(g.ekey, k))
+    if i >= len(g.ekey) or g.ekey[i] != k:
+        raise MarginLineError("đường đi chứa cặp đỉnh không phải cạnh mesh")
+    return i
+
+
+def _shortest_path(g: _Graph, w: np.ndarray, edge_ok: np.ndarray, src: int, dst: int) -> Optional[List[int]]:
+    """Dijkstra (scipy) trên các cạnh edge_ok với trọng số w > 0. Trả None nếu không có đường."""
+    if src == dst:
+        return [src]
+    sel = np.flatnonzero(edge_ok)
+    if len(sel) == 0:
+        return None
+    ww = w[sel]
+    r = np.concatenate([g.eu[sel], g.ev[sel]])
+    c = np.concatenate([g.ev[sel], g.eu[sel]])
+    gm = sparse.csr_matrix((np.concatenate([ww, ww]), (r, c)), shape=(g.n, g.n))
+    dist, pred = csgraph.dijkstra(gm, directed=True, indices=src, return_predecessors=True)
+    if not math.isfinite(float(dist[dst])):
+        return None
+    path = [dst]
+    while path[-1] != src:
+        p = int(pred[path[-1]])
+        if p < 0:
+            return None
+        path.append(p)
+    path.reverse()
+    return path
+
+
+# --------------------------------------------------------------------------------------------------
+# Kiểm tra mesh ở vùng cần dùng
+# --------------------------------------------------------------------------------------------------
+@dataclass
+class _Region:
+    F: np.ndarray  # mặt hợp lệ (đã bỏ mặt lặp chỉ số)
+    vert_comp: np.ndarray  # nhãn thành phần của từng đỉnh (-1 nếu không có mặt)
+    boundary: np.ndarray  # đỉnh biên
+    orientation: str
+
+
+def _analyse_region(
+    V: np.ndarray, F: np.ndarray, control_vertices: np.ndarray, axis: np.ndarray, origin: np.ndarray
+) -> Tuple[_Region, int]:
+    n = len(V)
+    idx_deg = (F[:, 0] == F[:, 1]) | (F[:, 1] == F[:, 2]) | (F[:, 0] == F[:, 2])
+    fv = F[~idx_deg]
+    if len(fv) == 0:
+        raise MarginLineError("mọi mặt đều suy biến theo chỉ số")
+    et = _build_edge_table(fv, n)
+    ncomp, lab = _face_labels(et)
+    vert_comp = np.full(n, -1, dtype=np.int64)
+    for k in range(3):
+        vert_comp[fv[:, k]] = lab
+    comps = set(int(vert_comp[v]) for v in control_vertices)
+    if -1 in comps:
+        raise MarginLineError("điểm điều khiển không thuộc mặt nào của mesh")
+    if len(comps) != 1:
+        raise MarginLineError("các điểm điều khiển nằm trên các thành phần liên thông khác nhau")
+    comp = comps.pop()
+    in_comp_vertex = vert_comp == comp
+    if idx_deg.any() and in_comp_vertex[F[idx_deg].ravel()].any():
+        raise MarginLineError("thành phần chứa điểm điều khiển có mặt suy biến theo chỉ số")
+    face_in = lab == comp
+    # cạnh non-manifold / định hướng mâu thuẫn trong thành phần
+    ue = et.unique_edges()
+    in_edge = in_comp_vertex[ue[:, 0]] & in_comp_vertex[ue[:, 1]]
+    if np.any(in_edge & (et.group_count > 2)):
+        raise MarginLineError("thành phần chứa điểm điều khiển có cạnh non-manifold (> 2 mặt)")
+    two = np.flatnonzero((et.group_count == 2) & in_edge)
+    if len(two):
+        h1 = et.order[et.group_start[two]]
+        h2 = et.order[et.group_start[two] + 1]
+        if np.any(et.a[h1] == et.a[h2]):
+            raise MarginLineError("thành phần chứa điểm điều khiển có định hướng mặt mâu thuẫn")
+    pinch = _pinch_vertices(fv, et, n)
+    if np.any(pinch & in_comp_vertex):
+        raise MarginLineError("thành phần chứa điểm điều khiển có đỉnh thắt/non-manifold")
+    boundary = np.zeros(n, dtype=bool)
+    bnd_edges = ue[(et.group_count == 1) & in_edge]
+    boundary[bnd_edges.ravel()] = True
+    # mặt suy biến diện tích 0 trong thành phần
+    p = V[fv[face_in]]
+    area2 = np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1)
+    if np.any(~(area2 > 0.0)):
+        raise MarginLineError("thành phần chứa điểm điều khiển có mặt diện tích 0")
+    orientation = _orientation(V, fv[face_in], bool(boundary.any()), axis, origin)
+    flipped = False
+    if orientation[0] == "inward":
+        # tự định hướng nhất quán: lật toàn bộ mặt rồi kiểm lại (định hướng đã nhất quán, kiểm ở trên)
+        fv = fv[:, ::-1].copy()
+        flipped = True
+        orientation = _orientation(V, fv[face_in], bool(boundary.any()), axis, origin)
+        if orientation[0] != "outward":
+            raise MarginLineError("không tự định hướng được pháp tuyến hướng ra ngoài")
+    return _Region(fv, vert_comp, boundary, "outward:" + orientation[1] + ("+flipped" if flipped else "")), comp
+
+
+def _orientation(V: np.ndarray, Fc: np.ndarray, is_open: bool, axis: np.ndarray, origin: np.ndarray) -> Tuple[str, str]:
+    """('outward'|'inward', nguồn). Thành phần kín: dấu thể tích có dấu. Thành phần hở: dấu thông lượng pháp tuyến
+    theo phương bán kính quanh trục người dùng (heuristic cho trụ/abutment; không rõ ràng -> lỗi, không đoán)."""
+    p = V[Fc]
+    if not is_open:
+        c = V[np.unique(Fc)].mean(axis=0)
+        q = p - c
+        vol = float(np.einsum("ij,ij->i", q[:, 0], np.cross(q[:, 1], q[:, 2])).sum() / 6.0)
+        if not math.isfinite(vol) or vol == 0.0:
+            raise MarginLineError("thể tích có dấu bằng 0/NaN: không xác định hướng pháp tuyến")
+        return ("outward" if vol > 0 else "inward"), "signed_volume"
+    area_vec = 0.5 * np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    cen = p.mean(axis=1) - origin
+    rad = cen - np.outer(cen @ axis, axis)
+    rn = np.linalg.norm(rad, axis=1)
+    ok = rn > 1e-12
+    proj = np.zeros(len(Fc))
+    proj[ok] = np.einsum("ij,ij->i", area_vec[ok], rad[ok]) / rn[ok]
+    num = float(proj.sum())
+    den = float(np.abs(proj).sum())
+    if not (den > 0.0) or abs(num) < 0.5 * den:
+        raise MarginLineError("mesh hở: không xác định được hướng pháp tuyến theo phương bán kính quanh trục")
+    return ("outward" if num > 0 else "inward"), "radial_flux_open"
+
+
+# --------------------------------------------------------------------------------------------------
+# Điểm điều khiển -> đỉnh
+# --------------------------------------------------------------------------------------------------
+def _closest_face_vertex(
+    V: np.ndarray, F: np.ndarray, tree: cKDTree, vert_faces: Tuple[np.ndarray, np.ndarray], pt: np.ndarray
+) -> Tuple[int, float]:
+    """Khoảng cách từ pt tới mesh (chính xác theo tam giác kề k đỉnh gần nhất) và đỉnh gần nhất của mặt gần nhất."""
+    k = min(16, len(V))
+    _, nn = tree.query(pt, k=k)
+    nn = np.atleast_1d(nn)
+    indptr, flist = vert_faces
+    faces = np.unique(np.concatenate([flist[indptr[i] : indptr[i + 1]] for i in nn]))
+    if len(faces) == 0:
+        raise MarginLineError("điểm điều khiển không có mặt kề")
+    tri = V[F[faces]]
+    best_d = np.inf
+    best_f = -1
+    for t, fi in zip(tri, faces):
+        d = _point_triangle_distance(pt, t[0], t[1], t[2])
+        if d < best_d:
+            best_d = d
+            best_f = int(fi)
+    corners = F[best_f]
+    j = int(np.argmin(np.linalg.norm(V[corners] - pt, axis=1)))
+    return int(corners[j]), float(best_d)
+
+
+def _point_triangle_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
+    """Khoảng cách điểm-tam giác (Ericson, Real-Time Collision Detection 5.1.5)."""
+    ab, ac, ap = b - a, c - a, p - a
+    d1, d2 = ab @ ap, ac @ ap
+    if d1 <= 0 and d2 <= 0:
+        return float(np.linalg.norm(ap))
+    bp = p - b
+    d3, d4 = ab @ bp, ac @ bp
+    if d3 >= 0 and d4 <= d3:
+        return float(np.linalg.norm(bp))
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0 and d1 >= 0 and d3 <= 0:
+        return float(np.linalg.norm(p - (a + ab * (d1 / (d1 - d3)))))
+    cp = p - c
+    d5, d6 = ab @ cp, ac @ cp
+    if d6 >= 0 and d5 <= d6:
+        return float(np.linalg.norm(cp))
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0 and d2 >= 0 and d6 <= 0:
+        return float(np.linalg.norm(p - (a + ac * (d2 / (d2 - d6)))))
+    va = d3 * d6 - d5 * d4
+    if va <= 0 and (d4 - d3) >= 0 and (d5 - d6) >= 0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return float(np.linalg.norm(p - (b + (c - b) * w)))
+    denom = 1.0 / (va + vb + vc)
+    return float(np.linalg.norm(p - (a + ab * (vb * denom) + ac * (vc * denom))))
+
+
+def _vertex_face_lists(F: np.ndarray, n: int) -> Tuple[np.ndarray, np.ndarray]:
+    vv = F.ravel()
+    ff = np.repeat(np.arange(len(F)), 3)
+    order = np.argsort(vv, kind="stable")
+    counts = np.bincount(vv, minlength=n)
+    indptr = np.concatenate([[0], np.cumsum(counts)])
+    return indptr, ff[order]
+
+
+# --------------------------------------------------------------------------------------------------
+# Mô hình chi phí DentCraft (port numpy)
+# --------------------------------------------------------------------------------------------------
+def _uniform_laplacian_smooth(V: np.ndarray, g: _Graph, iterations: int, lam: float) -> np.ndarray:
+    """Jacobi: mỗi vòng x += lam (mean_1ring - x); đỉnh không có láng giềng đứng yên (DentCraft laplacian_smooth)."""
+    n = g.n
+    deg = np.diff(g.indptr).astype(float)
+    adj = sparse.csr_matrix((np.ones(len(g.indices)), g.indices, g.indptr), shape=(n, n))
+    x = V.copy()
+    has = deg > 0
+    for _ in range(iterations):
+        mean = np.zeros_like(x)
+        mean[has] = (adj @ x)[has] / deg[has][:, None]
+        x = np.where(has[:, None], x + lam * (mean - x), x)
+    return x
+
+
+def _principal_k1(V: np.ndarray, F: np.ndarray, g: _Graph, h_mean: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """k1 lớn nhất và hướng của nó theo khớp bình phương tối thiểu trên 1-ring (Rusinkiewicz 2004, như DentCraft).
+    Đỉnh khớp suy biến -> đẳng hướng k1 = k2 = H."""
+    n = g.n
+    cot, cross, ang = _corner_geometry(V, F)
+    normals = _vertex_normals(V, F, ang)
+    ax = np.abs(normals)
+    pick = np.where((ax[:, 0] <= ax[:, 1]) & (ax[:, 0] <= ax[:, 2]), 0, np.where(ax[:, 1] <= ax[:, 2], 1, 2))
+    axis = np.zeros_like(normals)
+    axis[np.arange(n), pick] = 1.0
+    u = axis - normals * np.einsum("ij,ij->i", axis, normals)[:, None]
+    un = np.linalg.norm(u, axis=1)
+    u = np.where(un[:, None] > 0, u / np.where(un > 0, un, 1.0)[:, None], 0.0)
+    w = np.cross(normals, u)
+    src = np.concatenate([g.eu, g.ev])
+    dst = np.concatenate([g.ev, g.eu])
+    e = V[dst] - V[src]
+    e2 = np.einsum("ij,ij->i", e, e)
+    ni = normals[src]
+    tang = e - ni * np.einsum("ij,ij->i", e, ni)[:, None]
+    t2 = np.einsum("ij,ij->i", tang, tang)
+    ok = (e2 > 0) & (t2 > 0)
+    curv = np.zeros(len(src))
+    curv[ok] = np.einsum("ij,ij->i", e[ok], normals[dst[ok]] - ni[ok]) / e2[ok]
+    d = np.zeros_like(tang)
+    d[ok] = tang[ok] / np.sqrt(t2[ok])[:, None]
+    x = np.einsum("ij,ij->i", d, u[src])
+    y = np.einsum("ij,ij->i", d, w[src])
+    basis = np.stack([x * x, x * y, y * y], axis=1) * ok[:, None]
+    ata = np.zeros((n, 3, 3))
+    atb = np.zeros((n, 3))
+    for r in range(3):
+        atb[:, r] = np.bincount(src, weights=basis[:, r] * curv, minlength=n)
+        for c in range(3):
+            ata[:, r, c] = np.bincount(src, weights=basis[:, r] * basis[:, c], minlength=n)
+    samples = np.bincount(src, weights=ok.astype(float), minlength=n)
+    k1 = h_mean.copy()
+    dir1 = u.copy()
+    tr = ata[:, 0, 0] + ata[:, 1, 1] + ata[:, 2, 2]
+    det = np.linalg.det(ata)
+    fit_ok = (samples >= 3) & (tr > 0) & (np.abs(det) > 1e-14 * np.where(tr > 0, tr, 1.0) ** 3)
+    idx = np.flatnonzero(fit_ok)
+    if len(idx):
+        coef = np.linalg.solve(ata[idx], atb[idx][:, :, None])[:, :, 0]
+        a, b, c = coef[:, 0], coef[:, 1], coef[:, 2]
+        good = np.all(np.isfinite(coef), axis=1) & np.all(np.abs(coef) < 1e12, axis=1)
+        mean = 0.5 * (a + c)
+        r = np.hypot(0.5 * (a - c), 0.5 * b)
+        phi = 0.5 * np.arctan2(b, a - c)
+        sel = idx[good]
+        k1[sel] = (mean + r)[good]
+        dir1[sel] = np.cos(phi)[good][:, None] * u[sel] + np.sin(phi)[good][:, None] * w[sel]
+    return k1, dir1
+
+
+def _dentcraft_ridge_strength(V: np.ndarray, F: np.ndarray, g: _Graph, h_mean: np.ndarray) -> np.ndarray:
+    den = _uniform_laplacian_smooth(V, g, _DC_DENOISE_ITERS, _DC_DENOISE_LAMBDA)
+    k1, dir1 = _principal_k1(den, F, g, h_mean)
+    src = np.concatenate([g.eu, g.ev])
+    dst = np.concatenate([g.ev, g.eu])
+    proj = np.minimum(np.abs(np.einsum("ij,ij->i", den[dst] - den[src], dir1[src])), _DC_SUPPORT_CAP_MM)
+    deg = np.diff(g.indptr).astype(float)
+    sup_sum = np.bincount(src, weights=proj, minlength=g.n)
+    ridge = np.zeros(g.n)
+    has = deg > 0
+    ridge[has] = k1[has] * (sup_sum[has] / deg[has]) ** 2
+    adj = sparse.csr_matrix((np.ones(len(g.indices)), g.indices, g.indptr), shape=(g.n, g.n))
+    for _ in range(_DC_RIDGE_SMOOTH_ROUNDS):
+        prev = ridge.copy()
+        mean = np.zeros(g.n)
+        mean[has] = (adj @ prev)[has] / deg[has]
+        ridge = np.where(has, 0.5 * prev + 0.5 * mean, ridge)
+    return ridge
+
+
+# --------------------------------------------------------------------------------------------------
+# Snap
+# --------------------------------------------------------------------------------------------------
+def _snap(
+    V: np.ndarray, g: _Graph, start: int, radius: float, score: np.ndarray, usable: np.ndarray
+) -> int:
+    """Đỉnh có điểm số tuyệt đối lớn nhất (so sánh nghiêm ngặt, hòa giữ cái cũ) trong bán kính nghiêm ngặt
+    ``radius`` quanh ``start``; BFS 1-ring chỉ mở rộng qua đỉnh trong bán kính; chỉ xét đỉnh không biên."""
+    r2 = radius * radius
+    c0 = V[start]
+    best = start
+    best_s = abs(score[start]) if usable[start] else -np.inf
+    seen = {start}
+    queue = deque([start])
+    while queue:
+        a = queue.popleft()
+        for b in g.indices[g.indptr[a] : g.indptr[a + 1]]:
+            b = int(b)
+            if b in seen:
+                continue
+            seen.add(b)
+            d = V[b] - c0
+            if float(d @ d) < r2:
+                queue.append(b)
+                if usable[b] and abs(score[b]) > best_s:
+                    best = b
+                    best_s = abs(score[b])
+    return best
+
+
+# --------------------------------------------------------------------------------------------------
+# Dò đường
+# --------------------------------------------------------------------------------------------------
+def _bsr_edge_weights(g: _Graph, h: np.ndarray, c: float) -> np.ndarray:
+    ew = 0.5 * (1.0 / (1.0 + np.abs(h[g.eu])) + 1.0 / (1.0 + np.abs(h[g.ev])))
+    return ew + c * g.elen
+
+
+def _axis_eps(V: np.ndarray) -> float:
+    return 1e-9 * max(float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))), 1e-12)
+
+
+def _route_bsr(
+    g: _Graph,
+    h: np.ndarray,
+    waypoints: List[int],
+    allowed: np.ndarray,
+    params: MarginParams,
+    axis: np.ndarray,
+    origin: np.ndarray,
+    V: np.ndarray,
+    notes: List[str],
+) -> List[int]:
+    n_pts = len(waypoints)
+    edge_ok = allowed[g.eu] & allowed[g.ev]
+    penalty = float(params.used_edge_penalty)
+    used = np.zeros(len(g.eu), dtype=bool)
+
+    def weights(c: float) -> np.ndarray:
+        w = _bsr_edge_weights(g, h, c)
+        w[used] *= penalty
+        return w
+
+    def add_used(path: List[int]) -> None:
+        for a, b in zip(path[:-1], path[1:]):
+            used[_edge_index(g, a, b)] = True
+
+    if n_pts >= 3:
+        loop: List[int] = [waypoints[0]]
+        queue = deque((waypoints[k], waypoints[(k + 1) % n_pts]) for k in range(n_pts))
+        counter = 0
+        deadlocks = 0
+        ctrl = set(waypoints)
+        while queue:
+            if counter >= _BSR_CHAIN_DEFER_FACTOR * len(queue):
+                raise MarginLineError("ghép đoạn không hội tụ (đoạn bị hoãn quá giới hạn)")
+            a, b = queue.popleft()
+            deadlock = counter >= len(queue) + 1
+            w = weights(params.c_single if deadlock else params.c_chain)
+            path = _shortest_path(g, w, edge_ok, a, b)
+            if path is None:
+                raise MarginLineError("không có đường đi giữa hai điểm điều khiển liên tiếp")
+            third = [v for v in path[1:-1] if v in ctrl and v != a and v != b]
+            if third and not deadlock:
+                queue.append((a, b))
+                counter += 1
+                continue
+            if deadlock:
+                deadlocks += 1
+            loop.extend(path[1:])
+            add_used(path)
+            counter = 0
+        if deadlocks:
+            notes.append("bsr_deadlock_segments=%d" % deadlocks)
+        return loop[:-1]
+    if n_pts == 2:
+        a, b = waypoints
+        p1 = _shortest_path(g, weights(params.c_pair), edge_ok, a, b)
+        if p1 is None:
+            raise MarginLineError("không có đường đi giữa hai điểm điều khiển")
+        add_used(p1)
+        # ImplantVN: đoạn về không được chạm đỉnh trong của đoạn đi (BSR chỉ phạt cạnh; trên lưới sạch hai đoạn hay chạm đỉnh)
+        blocked = np.zeros(g.n, dtype=bool)
+        blocked[p1[1:-1]] = True
+        ok2 = edge_ok & ~blocked[g.eu] & ~blocked[g.ev]
+        p2 = _shortest_path(g, weights(params.c_pair), ok2, b, a)
+        if p2 is None:
+            raise MarginLineError("không có đường quay về (nhánh 2 điểm)")
+        return p1 + p2[1:-1]
+    # n_pts == 1: đường khép từ một điểm. Thân hàm BSR chưa xác minh -> dùng phủ kép theo số vòng quanh trục.
+    return _route_single_point(g, _bsr_edge_weights(g, h, params.c_single), edge_ok, waypoints[0], axis, origin, V)
+
+
+def _route_single_point(
+    g: _Graph, w: np.ndarray, edge_ok: np.ndarray, v0: int, axis: np.ndarray, origin: np.ndarray, V: np.ndarray
+) -> List[int]:
+    """Chu trình rẻ nhất qua v0 có số vòng quấn quanh trục = +1 (đồ thị phủ 2 lớp, mặt cắt ở nửa mặt phẳng
+    đối diện v0). Không dùng mẹo 'chu trình ngắn nhất' vì nó luôn suy biến thành tam giác quanh v0."""
+    rel = V - origin
+    rel_ax = rel - np.outer(rel @ axis, axis)
+    r0 = rel_ax[v0]
+    if np.linalg.norm(r0) <= 0:
+        raise MarginLineError("điểm điều khiển nằm trên trục: không xác định góc")
+    on_axis = np.linalg.norm(rel_ax, axis=1) <= _axis_eps(V)
+    edge_ok = edge_ok & ~on_axis[g.eu] & ~on_axis[g.ev]  # góc không xác định tại trục
+    e1 = r0 / np.linalg.norm(r0)
+    e2 = np.cross(axis, e1)
+    theta = np.arctan2(rel_ax @ e2, rel_ax @ e1)
+    sel = np.flatnonzero(edge_ok)
+    a, b = g.eu[sel], g.ev[sel]
+    d = theta[b] - theta[a]
+    cross_ab = np.where(d > math.pi, -1, np.where(d < -math.pi, 1, 0))  # a->b
+    n = g.n
+    rows: List[np.ndarray] = []
+    cols: List[np.ndarray] = []
+    vals: List[np.ndarray] = []
+    ww = w[sel]
+    for (s, t, delta) in ((a, b, cross_ab), (b, a, -cross_ab)):
+        for lay in (0, 1):
+            nxt = lay + delta
+            ok = (nxt >= 0) & (nxt <= 1)
+            rows.append(lay * n + s[ok])
+            cols.append(nxt[ok] * n + t[ok])
+            vals.append(ww[ok])
+    gm = sparse.csr_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(2 * n, 2 * n)
+    )
+    dist, pred = csgraph.dijkstra(gm, directed=True, indices=v0, return_predecessors=True)
+    target = n + v0
+    if not math.isfinite(float(dist[target])):
+        raise MarginLineError("không có chu trình quấn quanh trục qua điểm điều khiển")
+    path = [target]
+    while path[-1] != v0:
+        p = int(pred[path[-1]])
+        if p < 0:
+            raise MarginLineError("không dựng lại được chu trình")
+        path.append(p)
+    path.reverse()
+    verts = [p % n for p in path]
+    return verts[:-1]
+
+
+def _route_dentcraft(
+    V: np.ndarray,
+    g: _Graph,
+    ridge: np.ndarray,
+    waypoints: List[int],
+    allowed: np.ndarray,
+    boundary: np.ndarray,
+    neighborhood: np.ndarray,
+    params: MarginParams,
+    notes: List[str],
+) -> List[int]:
+    if len(waypoints) < 3:
+        raise MarginLineError("cost_model='dentcraft' cần >= 3 điểm điều khiển (như DentCraft)")
+    strengths = np.sort(np.maximum(ridge[neighborhood], 0.0))
+    scale = float(strengths[len(strengths) * 95 // 100]) if len(strengths) else 0.0
+    sharp = _DC_SHARPNESS_TARGET / scale if scale > 1e-9 else 0.0
+    cost = np.maximum(np.exp(-sharp * np.maximum(ridge, 0.0)), _DC_COST_FLOOR)
+    cost[boundary] = 1.0
+    w_ridge = g.elen * (params.c_chain + 0.5 * (cost[g.eu] + cost[g.ev]))
+    w_geo = g.elen * (params.c_chain + 1.0)
+    blocked = np.zeros(g.n, dtype=bool)
+    blocked[waypoints] = True
+    base_ok = allowed[g.eu] & allowed[g.ev]
+    loop: List[int] = []
+    n_pts = len(waypoints)
+
+    def length(p: List[int]) -> float:
+        return float(sum(np.linalg.norm(V[a] - V[b]) for a, b in zip(p[:-1], p[1:])))
+
+    for leg in range(n_pts):
+        a, b = waypoints[leg], waypoints[(leg + 1) % n_pts]
+        keep = base_ok & ~((blocked[g.eu] & (g.eu != a) & (g.eu != b)) | (blocked[g.ev] & (g.ev != a) & (g.ev != b)))
+        path = _shortest_path(g, w_ridge, keep, a, b)
+        if path is None:
+            raise MarginLineError("không có đường đi cho đoạn %d (điểm điều khiển bị chặn)" % (leg + 1))
+        short = _shortest_path(g, w_geo, keep, a, b)
+        if short is not None and length(path) > _DC_DETOUR_FACTOR * length(short) + _DC_DETOUR_SLACK_MM:
+            path = short
+            notes.append("dentcraft_geodesic_fallback_leg=%d" % (leg + 1))
+        blocked[path[:-1]] = True
+        loop.extend(path[:-1])
+    return loop
+
+
+# --------------------------------------------------------------------------------------------------
+# Kiểm tra đường và API chính
+# --------------------------------------------------------------------------------------------------
+def _loop_angles(V: np.ndarray, loop: List[int], axis: np.ndarray, origin: np.ndarray) -> np.ndarray:
+    rel = V[loop] - origin
+    rel = rel - np.outer(rel @ axis, axis)
+    if np.any(np.linalg.norm(rel, axis=1) <= _axis_eps(V)):
+        raise MarginLineError("đường biên đi qua trục: góc quanh trục không xác định")
+    helper = np.array([1.0, 0.0, 0.0]) if abs(axis[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = helper - axis * (helper @ axis)
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(axis, e1)
+    th = np.arctan2(rel @ e2, rel @ e1)
+    dth = np.diff(np.concatenate([th, th[:1]]))
+    return (dth + math.pi) % (2 * math.pi) - math.pi
+
+
+def _validate_loop(
+    loop: List[int],
+    g: _Graph,
+    V: np.ndarray,
+    boundary: np.ndarray,
+    axis: np.ndarray,
+    origin: np.ndarray,
+    params: MarginParams,
+) -> float:
+    if len(loop) < 3:
+        raise MarginLineError("đường khép kín có < 3 đỉnh")
+    if len(set(loop)) != len(loop):
+        raise MarginLineError("đường biên tự cắt/chạm chính nó (đỉnh lặp)")
+    if boundary[loop].any():
+        raise MarginLineError("đường biên đi qua đỉnh biên của mesh hở")
+    total = 0.0
+    n = len(loop)
+    for i in range(n):
+        a, b = loop[i], loop[(i + 1) % n]
+        _edge_index(g, a, b)  # ném lỗi nếu không phải cạnh
+        total += float(np.linalg.norm(V[a] - V[b]))
+    if not math.isfinite(total) or total <= 0:
+        raise MarginLineError("chiều dài đường biên không hợp lệ")
+    if not (params.min_perimeter_mm <= total <= params.max_perimeter_mm):
+        raise MarginLineError(
+            "chu vi %.4g mm ngoài [%g, %g]" % (total, params.min_perimeter_mm, params.max_perimeter_mm)
+        )
+    dth = _loop_angles(V, loop, axis, origin)  # trục + tâm do người dùng/abutment cung cấp, không phải tâm của vòng
+    if abs(abs(float(dth.sum())) - 2 * math.pi) > 1e-6:
+        raise MarginLineError("đường không quấn đúng một vòng quanh trục đã cho")
+    if float(np.abs(dth).sum()) > 2 * math.pi * (1.0 + params.max_angle_excess) + 1e-6:
+        raise MarginLineError("đường zigzag/quay lui quanh trục (tổng |dtheta| vượt 2pi(1+max_angle_excess))")
+    return total
+
+
+def _quality(
+    V: np.ndarray, g: _Graph, loop: List[int], h: np.ndarray, allowed: np.ndarray, boundary: np.ndarray,
+    params: MarginParams,
+) -> Dict[str, Any]:
+    """Cờ chất lượng (không phải ngưỡng chấp nhận lâm sàng): độ lệch tới vùng |H| cao và đường vòng quanh lỗ."""
+    habs = np.abs(h)
+    cand = np.flatnonzero(allowed)
+    thr = float(np.quantile(habs[cand], 0.9))
+    high = cand[habs[cand] >= thr]
+    d, _ = cKDTree(V[high]).query(V[loop])
+    q: Dict[str, Any] = {
+        "high_curvature_quantile": 0.9,
+        "max_dist_to_high_curvature_mm": float(d.max()),
+        "mean_dist_to_high_curvature_mm": float(d.mean()),
+        "flag_far_from_high_curvature": bool(d.max() > params.ridge_dev_flag_mm),
+    }
+    adj = sparse.csr_matrix((np.ones(len(g.indices)), g.indices, g.indptr), shape=(g.n, g.n))
+    if boundary.any():
+        near = (adj @ boundary.astype(float))[loop] > 0
+        bd, _ = cKDTree(V[boundary]).query(V[loop])
+        el = np.linalg.norm(V[loop] - V[np.roll(loop, -1)], axis=1)
+        # gần lỗ: có đỉnh vòng kề đỉnh biên, hoặc cách biên <= 2 x max(cạnh vòng trung vị, ridge_dev_flag_mm) (vòng có thể đã đi vòng quanh lỗ; không lâm sàng)
+        q["flag_loop_touches_hole_ring"] = bool(near.any() or bd.min() <= 2.0 * max(float(np.median(el)), params.ridge_dev_flag_mm))
+        q["min_dist_to_boundary_mm"] = float(bd.min())
+    else:
+        q["flag_loop_touches_hole_ring"] = False
+        q["min_dist_to_boundary_mm"] = None
+    return q
+
+
+def trace_margin_line(
+    V: Any,
+    F: Any,
+    control_points: Any,
+    params: MarginParams,
+    *,
+    axis: Any,
+    axis_origin: Any,
+    control_vertex_ids: Any = None,
+) -> MarginLineResult:
+    """Dò đường margin khép kín qua các điểm điều khiển (tọa độ 3D trên/gần mesh, hoặc chỉ số đỉnh).
+
+    ``control_points``: (n,3) hoặc None khi dùng ``control_vertex_ids`` (chỉ số đỉnh của mesh gốc, như BSR).
+    ``axis`` + ``axis_origin``: BẮT BUỘC, do người dùng/abutment cung cấp (không suy từ vòng). Vòng phải quấn đúng một
+    lần quanh trục, tổng |dtheta| <= 2pi(1+max_angle_excess), chu vi trong [min_perimeter_mm, max_perimeter_mm]; vi phạm
+    -> lỗi. Nhánh 1 điểm (BSR chưa xác minh) định nghĩa vòng khép là chu trình rẻ nhất quấn một lần quanh trục này;
+    nhánh 1-2 điểm có thể lỗi "đỉnh lặp" trên lưới sạch (fail closed). Với cost_model="dentcraft", n >= 3.
+    Thứ tự điểm điều khiển là thứ tự đi quanh vòng. Pháp tuyến được tự định hướng ra ngoài (thành phần kín: thể tích có
+    dấu; hở: thông lượng quanh trục; không rõ -> lỗi) và lật mặt nếu cần (``result.F`` là bản đã lật).
+    """
+    if not isinstance(params, MarginParams):
+        raise MarginLineError("params phải là MarginParams")
+    params.validate()
+    v0, f0 = _check_mesh(V, F)
+    n_orig = len(v0)
+    if (control_points is None) == (control_vertex_ids is None):
+        raise MarginLineError("chỉ định đúng một trong control_points hoặc control_vertex_ids")
+    pts: Optional[np.ndarray] = None
+    ids: Optional[np.ndarray] = None
+    if control_points is not None:
+        try:
+            pts = np.asarray(control_points, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise MarginLineError(f"control_points không chuyển được sang số thực: {exc}") from exc
+        if pts.ndim != 2 or pts.shape[1] != 3 or len(pts) < 1:
+            raise MarginLineError("control_points phải có shape (n, 3), n >= 1")
+        if not np.all(np.isfinite(pts)):
+            raise MarginLineError("control_points chứa NaN hoặc vô cực")
+        n_ctrl = len(pts)
+    else:
+        raw = np.asarray(control_vertex_ids)
+        if raw.ndim != 1 or len(raw) < 1 or raw.dtype == bool or not np.issubdtype(raw.dtype, np.integer):
+            raise MarginLineError("control_vertex_ids phải là mảng 1 chiều số nguyên, >= 1 phần tử")
+        if int(raw.min()) < 0 or int(raw.max()) >= n_orig:
+            raise MarginLineError("control_vertex_ids ngoài phạm vi đỉnh")
+        ids = raw.astype(np.int64)
+        n_ctrl = len(ids)
+    if len(set((ids if ids is not None else np.arange(n_ctrl)).tolist())) != n_ctrl:
+        raise MarginLineError("điểm điều khiển trùng nhau")
+    try:
+        ax = np.asarray(axis, dtype=np.float64)
+        org = np.asarray(axis_origin, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise MarginLineError(f"axis/axis_origin không chuyển được sang số thực: {exc}") from exc
+    if ax.shape != (3,) or not np.all(np.isfinite(ax)) or np.linalg.norm(ax) <= 0:
+        raise MarginLineError("axis phải là vector 3 hữu hạn, khác 0")
+    if org.shape != (3,) or not np.all(np.isfinite(org)):
+        raise MarginLineError("axis_origin phải là điểm 3 hữu hạn")
+    ax = ax / np.linalg.norm(ax)
+    if params.cost_model == "dentcraft" and n_ctrl < 3:
+        raise MarginLineError("cost_model='dentcraft' cần >= 3 điểm điều khiển")
+
+    # subdivision (hình học không đổi)
+    n_sub = 0
+    if params.subdivision_max_edge_mm is not None:
+        if len(f0) > params.max_faces:
+            raise MarginLineError("mesh đã vượt max_faces trước subdivision")
+        v, f, n_sub = subdivide_long_edges(v0, f0, float(params.subdivision_max_edge_mm), max_faces=params.max_faces)
+    else:
+        v, f = v0, f0
+        if len(f) > params.max_faces:
+            raise MarginLineError("số mặt vượt max_faces")
+    n = len(v)
+
+    # điểm điều khiển -> đỉnh khởi đầu
+    tree = cKDTree(v)
+    vf = _vertex_face_lists(f, n)
+    start: List[int] = []
+    if pts is not None:
+        for p in pts:
+            vid, dist = _closest_face_vertex(v, f, tree, vf, p)
+            if dist > params.max_control_distance_mm:
+                raise MarginLineError(
+                    f"điểm điều khiển ngoài mesh: cách mặt {dist:.4g} mm > {params.max_control_distance_mm:g}"
+                )
+            start.append(vid)
+    else:
+        start = [int(i) for i in ids]  # type: ignore[union-attr]
+    start_arr = np.asarray(start, dtype=np.int64)
+    region, comp = _analyse_region(v, f, start_arr, ax, org)
+    f = region.F  # mặt hợp lệ, đã định hướng ra ngoài
+    boundary = region.boundary
+    in_comp = region.vert_comp == comp
+    allowed = in_comp & ~boundary
+    rel0 = v - org
+    allowed &= np.linalg.norm(rel0 - np.outer(rel0 @ ax, ax), axis=1) > _axis_eps(v)  # đỉnh trên trục: góc không xác định
+    # nếu đỉnh gần nhất là đỉnh biên: thử đỉnh không biên gần nhất trong cùng mặt; nếu vẫn không -> lỗi
+    for i, s in enumerate(start):
+        if boundary[s]:
+            raise MarginLineError(f"điểm điều khiển {i + 1} rơi vào đỉnh biên của mesh hở")
+
+    g = _build_graph(v, region.F)
+    notes: List[str] = []
+    h_vals, areas = mean_curvature_meyer(v, region.F, area_mode=params.area_mode, convention=params.h_convention)
+    h_mean = h_vals if params.h_convention == "mean" else 0.5 * h_vals  # k1 dự phòng DentCraft luôn theo H = (k1+k2)/2
+    comp_nan = np.isnan(h_vals) & in_comp
+    if comp_nan.any():
+        raise MarginLineError(
+            "độ cong không xác định tại %d đỉnh (diện tích đỉnh <= 0; area_mode=%s)" % (int(comp_nan.sum()), params.area_mode)
+        )
+    if not np.all(np.isfinite(h_vals[in_comp])):
+        raise MarginLineError("độ cong chứa giá trị không hữu hạn")
+
+    adj = sparse.csr_matrix((np.ones(len(g.indices)), g.indices, g.indptr), shape=(n, n))
+    deg = np.diff(g.indptr).astype(float)
+    if params.cost_model == "bsr":
+        score = (h_vals + adj @ h_vals) / (1.0 + deg)  # H trung bình đỉnh + 1-ring
+        waypoints = [_snap(v, g, s, params.snap_radius_mm, score, allowed) for s in start]
+        ridge = None
+        neighborhood = None
+    else:
+        ridge = _dentcraft_ridge_strength(v, region.F, g, h_mean)
+        waypoints = [_snap(v, g, s, params.snap_radius_mm, ridge, allowed) for s in start]
+        # vùng lân cận để chuẩn hóa phân vị 95: đỉnh không biên trong bán kính snap quanh các điểm
+        nb = np.zeros(n, dtype=bool)
+        for s in start:
+            nb |= (np.linalg.norm(v - v[s], axis=1) <= params.snap_radius_mm) & allowed
+        neighborhood = np.flatnonzero(nb)
+    if len(set(waypoints)) != len(waypoints):
+        raise MarginLineError("hai điểm điều khiển snap về cùng một đỉnh")
+
+    if params.cost_model == "bsr":
+        loop = _route_bsr(g, h_vals, waypoints, allowed, params, ax, org, v, notes)
+    else:
+        loop = _route_dentcraft(v, g, ridge, waypoints, allowed, boundary, neighborhood, params, notes)  # type: ignore[arg-type]
+    length = _validate_loop(loop, g, v, boundary, ax, org, params)
+    quality = _quality(v, g, loop, h_vals, allowed, boundary, params)
+    pts_out = v[np.asarray(loop, dtype=np.int64)]
+    if not np.all(np.isfinite(pts_out)):
+        raise MarginLineError("đường biên chứa NaN")
+
+    prov = _provenance(params, v0, f0, n_sub, n_ctrl, region.orientation, notes)
+    return MarginLineResult(
+        vertex_ids=np.asarray(loop, dtype=np.int64),
+        points=pts_out,
+        length_mm=length,
+        closed=True,
+        V=v,
+        F=f,
+        n_original_vertices=n_orig,
+        snapped_vertex_ids=np.asarray(waypoints, dtype=np.int64),
+        provenance=prov,
+        quality=quality,
+    )
+
+
+def _provenance(
+    params: MarginParams, v: np.ndarray, f: np.ndarray, n_sub: int, n_ctrl: int, orientation: str, notes: List[str]
+) -> Dict[str, Any]:
+    h = hashlib.sha256()
+    h.update(np.ascontiguousarray(v).tobytes())
+    h.update(np.ascontiguousarray(f).tobytes())
+    prov: Dict[str, Any] = {
+        "module": "ivn.margin_line",
+        "version": MODULE_VERSION,
+        "wp": "K21",
+        "cost_model": params.cost_model,
+        "params": params.to_dict(),
+        "n_control_points": n_ctrl,
+        "n_subdivision_vertices_added": n_sub,
+        "input_mesh_sha256": h.hexdigest(),
+        "normal_orientation": orientation,
+        "run_notes": notes,
+        "verification_level": "synthetic (phantom); chưa chạy trên IOS thật hoặc máy trạm",
+        "not_for_clinical_use": True,
+    }
+    if params.cost_model == "bsr":
+        prov["method"] = (
+            "mô phỏng công thức margin line BSR (độ cong Meyer, trọng số cạnh, snap, phạt cạnh đã dùng, Dijkstra); "
+            "KHÔNG phải chạy BlueSky"
+        )
+        prov["bsr_sources"] = [
+            "BSP_CAD!0x180ca7df0 (operator)",
+            "BSP_CAD!0x180cac6c0 (độ cong)",
+            "BSP_CAD!0x180cac380 (trọng số cạnh)",
+            "BSP_CAD!0x180cb0fb0 (snap)",
+            "BSP_CAD!0x180cafcf0 (Dijkstra)",
+        ]
+        prov["deviations_from_bsr"] = [
+            "area_mode=meyer_mixed dùng diện tích đỉnh Meyer đúng; BSR thực tế luôn Voronoi thuần do lỗi hàm diện tích",
+            "nhánh 1 điểm: BSR chưa xác minh thân hàm; ImplantVN dùng phủ kép theo số vòng quanh trục",
+            "ghép đoạn >= 3 điểm: trọng số dựng lại mỗi lần thử (BSR chỉ dựng lại ở lượt đầu và khi bế tắc)",
+            "n == 2: hai đoạn dùng c_pair, đoạn thứ hai bị phạt cạnh đoạn thứ nhất; nhánh half-path của BSR chưa xác minh",
+        ]
+        prov["h_convention_note"] = "sum = đọc nguyên văn công thức BSR (kappa1+kappa2); mean = H giải tích 1/R"
+    else:
+        prov["method"] = "port numpy của DentCraft margin.rs / dentcraft-mesh (MIT OR Apache-2.0)"
+        prov["dentcraft_commit"] = _DENTCRAFT_COMMIT
+        prov["dentcraft_files"] = [
+            "crates/dentcraft-design/src/margin.rs",
+            "crates/dentcraft-mesh/src/curvature.rs",
+            "crates/dentcraft-mesh/src/path.rs",
+            "crates/dentcraft-mesh/src/smooth.rs",
+        ]
+        prov["not_ported"] = [
+            "hành lang góc/chiều rộng quanh trục vòng (corridor_path allowed/monotone)",
+            "propose/follow/region, làm mịn và lấy mẫu lại polyline",
+        ]
+    return prov
