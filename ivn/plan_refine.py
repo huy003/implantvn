@@ -70,6 +70,31 @@ _Q_DIM = 5
 _REAL = (int, float, np.integer, np.floating)
 _SEED_TOL = 1e-6
 
+# Bang tuong minh: metric don vi mm, "lon hon thi tot hon". Chi cac metric nay duoc lam SlackTerm /
+# san tuyet doi, va moi metric trong bang do duoc o seed deu bi chan khong duoc xau di (an toan).
+HIGHER_IS_BETTER_MM: Tuple[str, ...] = (
+    "clearance_canal_mm",
+    "clearance_canal_effective_mm",
+    "clearance_sinus_mm",
+    "clearance_sinus_effective_mm",
+    "clearance_root_mm",
+    "clearance_root_effective_mm",
+    "buccal_wall_mm",
+    "lingual_wall_mm",
+    "min_bone_wall_mm",
+    "min_bone_wall_effective_mm",
+    "min_ridge_width_mm",
+    "residual_bone_height_mm",
+)
+# Thanh rieng ben (buccal/lingual) la thanh phan cua min_bone_wall: chuyen dich ve tam la cach tang
+# thanh toi thieu, nen khong chan rieng le; min_bone_wall_* (thanh toi thieu) van bi chan khong xau di.
+GUARDED_NO_WORSE: Tuple[str, ...] = tuple(
+    m for m in HIGHER_IS_BETTER_MM if m not in ("buccal_wall_mm", "lingual_wall_mm")
+)
+COLLISION_FLAGS: Tuple[str, ...] = ("collision_canal", "collision_sinus", "collision_root")
+_DEDUP_POS_MM = 1e-6
+_DEDUP_AXIS = 1e-9
+
 
 class RefineError(Exception):
     """Loi cau hinh / dau vao khong hop le (fail closed)."""
@@ -110,8 +135,10 @@ class SlackTerm:
     required: float
 
     def __post_init__(self) -> None:
-        if not isinstance(self.metric, str) or self.metric not in CANONICAL_METRIC_NAMES:
-            raise RefineError(f"SlackTerm.metric: ten metric chuan khong hop le {self.metric!r}")
+        if not isinstance(self.metric, str) or self.metric not in HIGHER_IS_BETTER_MM:
+            raise RefineError(
+                f"SlackTerm.metric: {self.metric!r} khong thuoc bang metric mm 'lon hon thi tot hon'"
+            )
         object.__setattr__(self, "required", _finite(self.required, f"SlackTerm[{self.metric}].required"))
 
 
@@ -121,6 +148,8 @@ class RefineConfig:
 
     Attributes:
         slack_terms: cac so hang ``metric - required`` (>=1), cung don vi mm.
+        absolute_floors: san tuyet doi (do nguoi duyet cap) thay cho rang buoc "khong xau hon seed"
+            cho metric tuong ung (chi metric trong ``HIGHER_IS_BETTER_MM``).
         forbidden_true_flags: metric bool (vd ``collision_canal``) ma gia tri ``True`` hoac ``None``
             lam diem khong hop le (rang buoc cung). Co the rong.
         max_abs_offset_mm: ban kinh hop cho (da, db, dm) quanh trong tam phuc hinh.
@@ -141,6 +170,7 @@ class RefineConfig:
     min_step_mm: float
     min_step_deg: float
     forbidden_true_flags: Tuple[str, ...] = ()
+    absolute_floors: Tuple[SlackTerm, ...] = ()
     contraction: float = 0.5
     expansion: float = 2.0
     improvement_tol: float = 1e-9
@@ -162,6 +192,11 @@ class RefineConfig:
             if not isinstance(f, str) or f not in CANONICAL_METRIC_NAMES:
                 raise RefineError(f"forbidden_true_flags: ten metric khong hop le {f!r}")
         object.__setattr__(self, "forbidden_true_flags", flags)
+
+        floors = tuple(self.absolute_floors)
+        if not all(isinstance(t, SlackTerm) for t in floors) or len({t.metric for t in floors}) != len(floors):
+            raise RefineError("absolute_floors: phai gom SlackTerm khong lap metric")
+        object.__setattr__(self, "absolute_floors", floors)
 
         try:
             off = tuple(self.max_abs_offset_mm)
@@ -263,12 +298,14 @@ def pattern_search_maximize(
     contraction: float = 0.5,
     expansion: float = 2.0,
     improvement_tol: float = 1e-9,
+    start: Optional[Tuple[float, Any]] = None,
 ) -> Dict[str, Any]:
     """Tim kiem mau toa do (compass) tat dinh, toi da hoa ``evaluate(q)[0]``.
 
     - ``evaluate`` tra ``(gia tri, payload)``; gia tri ``-inf`` = khong hop le (khong bao gio duoc nhan).
     - Diem tham do duoc chieu len hop ``[lower, upper]``; ``accept(q)`` (neu co) la rang buoc cung phu.
     - Chap nhan diem dau tien cai thien > ``improvement_tol``; that bai het cac huong => co buoc.
+    - ``start=(gia tri, payload)``: gia tri da biet tai q0, khong danh gia lai (``evaluations`` khong dem q0).
     - Dung khi moi buoc < min_steps hoac het ngan sach. Khong dung RNG.
     """
     n = len(q0)
@@ -295,6 +332,8 @@ def pattern_search_maximize(
         return cache[key]
 
     cur = tuple(float(x) for x in q0)
+    if start is not None:
+        cache[tuple(round(x, 12) for x in cur)] = (float(start[0]), start[1])
     f_cur, p_cur = ev(cur)
     if f_cur == -math.inf:
         return {"q": cur, "value": f_cur, "payload": p_cur, "evaluations": evals,
@@ -363,11 +402,39 @@ def slack_of_metrics(metrics: Dict[str, Any], config: RefineConfig) -> float:
     return worst
 
 
+def safety_guard_ok(metrics: Dict[str, Any], seed_metrics: Dict[str, Any], config: RefineConfig) -> bool:
+    """Rang buoc an toan BAT BUOC (khong tat duoc), tinh theo chi so cua seed.
+
+    - ``collision_*`` False o seed thi phai van False (True/None => loai).
+    - Moi metric trong ``GUARDED_NO_WORSE`` do duoc o seed: phai do duoc va >= gia tri seed
+      (tru khi co san tuyet doi ``absolute_floors`` cho metric do: khi do phai >= san).
+    - Metric do duoc o seed ma thanh None / khong huu han / bool => loai.
+    """
+    for flag in COLLISION_FLAGS:
+        if seed_metrics.get(flag) is False and metrics.get(flag) is not False:
+            return False
+    floors = {t.metric: t.required for t in config.absolute_floors}
+    for name in GUARDED_NO_WORSE + tuple(m for m in floors if m not in GUARDED_NO_WORSE):
+        sv = seed_metrics.get(name)
+        measured_seed = sv is not None and not isinstance(sv, bool) and isinstance(sv, _REAL) \
+            and math.isfinite(float(sv))
+        if not measured_seed and name not in floors:
+            continue
+        v = metrics.get(name)
+        if v is None or isinstance(v, bool) or not isinstance(v, _REAL) or not math.isfinite(float(v)):
+            return False
+        bound = floors[name] if name in floors else float(sv)
+        if float(v) < bound - (0.0 if name in floors else 1e-9):
+            return False
+    return True
+
+
 class _PoseEvaluator:
     """Danh gia 1 pose lien tuc bang cach goi ``plan_with_diagnostics`` voi luoi 1x1x1x1."""
 
     def __init__(self, planner_input: PlannerInput, catalog_ref: str, scenario_key: str,
-                 config: RefineConfig) -> None:
+                 config: RefineConfig, seed_metrics: Dict[str, Any]) -> None:
+        self._seed_metrics = seed_metrics
         self._inp = planner_input
         self._ref = catalog_ref
         self._scenario_key = scenario_key
@@ -403,6 +470,8 @@ class _PoseEvaluator:
             return -math.inf, None
         if cand is None:
             return -math.inf, None
+        if not safety_guard_ok(cand.metrics, self._seed_metrics, self._cfg):
+            return -math.inf, cand
         return slack_of_metrics(cand.metrics, self._cfg), cand
 
 
@@ -414,6 +483,20 @@ def _same_metric(a: Any, b: Any) -> bool:
     if isinstance(a, _REAL) and isinstance(b, _REAL):
         return abs(float(a) - float(b)) <= _SEED_TOL
     return a == b
+
+
+def _same_pose(a: Candidate, b: Candidate) -> bool:
+    pa, pb = a.plan, b.plan
+    if pa.catalog_ref != pb.catalog_ref or pa.graft_type != pb.graft_type:
+        return False
+    d = np.asarray(pa.platform_lps, float) - np.asarray(pb.platform_lps, float)
+    if float(np.linalg.norm(d)) > _DEDUP_POS_MM:
+        return False
+    u = np.asarray(pa.axis_lps, float)
+    v = np.asarray(pb.axis_lps, float)
+    u = u / np.linalg.norm(u)
+    v = v / np.linalg.norm(v)
+    return float(np.linalg.norm(u - v)) <= _DEDUP_AXIS + 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +514,7 @@ class SeedReport:
     evaluations: int
     termination: str
     refined_id: Optional[str]
+    duplicate_of: Optional[str] = None  # id refined da giu (cung pose trong dung sai)
 
 
 @dataclass(frozen=True)
@@ -467,8 +551,10 @@ def refine_candidates(
 ) -> RefineResult:
     """Tinh chinh lien tuc tung seed; tra them ung vien da cai thien (khong thay seed).
 
-    Bat bien: (1) ung vien tinh chinh co chi so do boi chinh planner (parity R1); (2) khong bao gio
-    kem hon seed (chi them khi slack tang > improvement_tol); (3) chi so khong do duoc => bi loai;
+    Bat bien: (1) ung vien tinh chinh co chi so do boi chinh planner (parity R1); (2) chi them khi
+    slack tang > improvement_tol VA khong xau di so voi seed ve an toan: collision_* khong doi
+    False->True/None, moi metric mm "lon hon thi tot hon" do duoc o seed khong giam (tru khi co san
+    tuyet doi ``absolute_floors``) va khong thanh None; (3) chi so khong do duoc => bi loai;
     (4) khong dung RNG, ket qua tat dinh; (5) khong xep hang/gan nhan "tot nhat".
     """
     if not isinstance(planner_input, PlannerInput):
@@ -520,7 +606,7 @@ def refine_candidates(
                                       "seed_outside_trust_region", None))
             continue
 
-        evaluator = _PoseEvaluator(planner_input, ref, scen, config)
+        evaluator = _PoseEvaluator(planner_input, ref, scen, config, seed.metrics)
         base_val, base_cand = evaluator(q0)
         total_evals += 1
         if base_cand is None:
@@ -534,17 +620,19 @@ def refine_candidates(
                     "seed khong sinh tu PlannerInput nay"
                 )
         if base_val == -math.inf:
-            reports.append(SeedReport(seed.id, "seed_unmeasurable", None, None, q0, None, 1,
-                                      "seed_unmeasurable", None))
+            status = "seed_unmeasurable" if slack_of_metrics(seed.metrics, config) == -math.inf \
+                else "seed_violates_floor"
+            reports.append(SeedReport(seed.id, status, None, None, q0, None, 1, status, None))
             continue
 
         res = pattern_search_maximize(
             evaluator, q0, lower, upper, steps, mins,
-            max_evaluations=max(1, config.max_evaluations - 1),
+            max_evaluations=config.max_evaluations - 1,
             accept=in_cone,
             contraction=config.contraction,
             expansion=config.expansion,
             improvement_tol=config.improvement_tol,
+            start=(base_val, base_cand),
         )
         n_ev = res["evaluations"]
         total_evals += n_ev
@@ -558,6 +646,15 @@ def refine_candidates(
             if rid in existing_ids:
                 raise RefineError(f"Trung id ung vien tinh chinh: {rid!r}")
             existing_ids.add(rid)
+            dup = None
+            for prev in refined:
+                if _same_pose(prev, best_cand):
+                    dup = prev.id
+                    break
+            if dup is not None:
+                reports.append(SeedReport(seed.id, "improved_duplicate", base_val, float(res["value"]), q0,
+                                          tuple(res["q"]), n_ev + 1, res["termination"], None, dup))
+                continue
             refined.append(Candidate(id=rid, plan=best_cand.plan, metrics=dict(best_cand.metrics)))
             reports.append(SeedReport(seed.id, "improved", base_val, float(res["value"]), q0,
                                       tuple(res["q"]), n_ev + 1, res["termination"], rid))
@@ -571,6 +668,9 @@ def refine_candidates(
         "objective": "maximin_slack",
         "slack_terms": [{"metric": t.metric, "required": t.required} for t in config.slack_terms],
         "forbidden_true_flags": list(config.forbidden_true_flags),
+        "absolute_floors": [{"metric": t.metric, "required": t.required} for t in config.absolute_floors],
+        "mandatory_no_worse_than_seed_metrics": list(GUARDED_NO_WORSE),
+        "mandatory_collision_flags": list(COLLISION_FLAGS),
         "max_abs_offset_mm": list(config.max_abs_offset_mm),
         "max_tilt_deg": config.max_tilt_deg,
         "opt_in": True,
@@ -594,6 +694,10 @@ __all__ = [
     "pose_from_plan",
     "pattern_search_maximize",
     "slack_of_metrics",
+    "safety_guard_ok",
+    "HIGHER_IS_BETTER_MM",
+    "COLLISION_FLAGS",
+    "GUARDED_NO_WORSE",
     "select_seed_candidates",
     "refine_candidates",
 ]

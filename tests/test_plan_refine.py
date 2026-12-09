@@ -202,3 +202,87 @@ def test_default_planner_output_unchanged_and_py39_syntax(env):
     assert all(a.metrics == b.metrics for a, b in zip(again, env["cands"]))
     src = (REPO / "ivn" / "plan_refine.py").read_text(encoding="utf-8")
     ast.parse(src, feature_version=(3, 9))
+
+
+# --- Hoi quy K6R (M1, M2, L1, L2) ---------------------------------------------------------------
+
+def test_m2_slack_term_whitelist_rejects_wrong_direction_or_unit():
+    for bad in ("prosthetic_angle_deg", "max_width_deficit_mm", "estimated_cost_vnd", "platform_offset_mm",
+                "collision_canal"):
+        with pytest.raises(RefineError):
+            SlackTerm(bad, 0.0)
+    with pytest.raises(RefineError):
+        _cfg(absolute_floors=(SlackTerm("min_bone_wall_mm", 0.0), SlackTerm("min_bone_wall_mm", 0.1)))
+    SlackTerm("residual_bone_height_mm", 1.0)
+
+
+def test_m1_wall_only_slack_cannot_degrade_canal_clearance(env):
+    """Tai hien K6R: chi slack min_bone_wall, hop lon, khong co co => clearance_canal khong duoc giam."""
+    import dataclasses
+    grid = SearchGridConfig(apical_offsets_mm=(0.0,), buccolingual_offsets_mm=(-1.0, 0.0, 1.0),
+                            mesiodistal_offsets_mm=(0.0,), tilt_angles_deg=(0.0, 5.0),
+                            tilt_azimuths_deg=(0.0, 180.0), max_candidates=100, catalog_subset_refs=(REF,))
+    inp = dataclasses.replace(env["inp"], config=dataclasses.replace(env["inp"].config, search_grid=grid))
+    cands = plan_with_diagnostics(inp).candidates
+    cfg = _cfg(slack_terms=(SlackTerm("min_bone_wall_mm", 0.0),), forbidden_true_flags=(),
+               max_abs_offset_mm=(4.0, 3.0, 3.0), max_tilt_deg=45.0, max_evaluations=250,
+               max_total_evaluations=1000, initial_step_mm=1.0, initial_step_deg=5.0)
+    seeds = select_seed_candidates(cands, cfg, 4)
+    res = refine_candidates(inp, seeds, cfg)
+    by = {c.id: c for c in cands}
+    assert res.refined
+    for rc in res.refined:
+        s = by[rc.id[: -len("__refined")]]
+        for k in ("clearance_canal_mm", "clearance_canal_effective_mm", "min_bone_wall_mm"):
+            assert rc.metrics[k] >= s.metrics[k] - 1e-9, k
+        assert rc.metrics["collision_canal"] is False
+
+
+def test_m1_guard_unit_and_absolute_floor():
+    from ivn.plan_refine import safety_guard_ok
+    seed = {"collision_canal": False, "clearance_canal_mm": 4.0, "clearance_sinus_mm": None,
+            "buccal_wall_mm": 1.0}
+    cfg = _cfg()
+    assert safety_guard_ok({**seed}, seed, cfg)
+    assert not safety_guard_ok({**seed, "clearance_canal_mm": 3.9}, seed, cfg)
+    assert not safety_guard_ok({**seed, "clearance_canal_mm": None}, seed, cfg)
+    assert not safety_guard_ok({**seed, "collision_canal": True}, seed, cfg)
+    assert not safety_guard_ok({**seed, "collision_canal": None}, seed, cfg)
+    assert safety_guard_ok({**seed, "buccal_wall_mm": 0.2}, seed, cfg)  # thanh rieng khong bi chan
+    assert safety_guard_ok({**seed, "clearance_sinus_mm": 1.0}, seed, cfg)  # khong do duoc o seed
+    floored = _cfg(absolute_floors=(SlackTerm("clearance_canal_mm", 2.5),))
+    assert safety_guard_ok({**seed, "clearance_canal_mm": 3.0}, seed, floored)  # duoi seed nhung >= san
+    assert not safety_guard_ok({**seed, "clearance_canal_mm": 2.4}, seed, floored)
+    assert not safety_guard_ok({**seed, "clearance_canal_mm": None}, seed, floored)
+
+
+def test_l1_budget_exact_and_no_q0_reevaluation(env):
+    calls = []
+    def f(q):
+        calls.append(q)
+        return -abs(q[0] - 1.0), None
+    r = pattern_search_maximize(f, (0.0,), (-5,), (5,), (1.0,), (1e-3,), max_evaluations=3,
+                                start=(-1.0, None))
+    assert r["evaluations"] == len(calls) <= 3 and (0.0,) not in calls
+    r = pattern_search_maximize(f, (0.0,), (-5,), (5,), (1.0,), (1e-3,), max_evaluations=0, start=(-1.0, None))
+    assert r["evaluations"] == 0
+    cfg = _cfg(max_evaluations=1)
+    seeds = select_seed_candidates(env["cands"], cfg, 1)
+    res = refine_candidates(env["inp"], seeds, cfg)
+    assert res.provenance["total_evaluations"] == 1 and res.reports[0].evaluations == 1
+
+
+def test_l2_duplicate_refined_poses_are_merged(env):
+    import dataclasses
+    grid = SearchGridConfig(apical_offsets_mm=(0.0,), buccolingual_offsets_mm=(-1.0, -0.6, 0.0),
+                            mesiodistal_offsets_mm=(0.0,), tilt_angles_deg=(0.0,), tilt_azimuths_deg=(),
+                            max_candidates=50, catalog_subset_refs=(REF,))
+    inp = dataclasses.replace(env["inp"], config=dataclasses.replace(env["inp"].config, search_grid=grid))
+    cands = plan_with_diagnostics(inp).candidates
+    cfg = _cfg(max_tilt_deg=0.0)
+    res = refine_candidates(inp, cands, cfg)
+    poses = [tuple(round(v, 6) for v in c.plan.platform_lps) for c in res.refined]
+    assert len(poses) == len(set(poses))
+    statuses = [r.status for r in res.reports]
+    if statuses.count("improved") + statuses.count("improved_duplicate") > 1:
+        assert any(r.duplicate_of for r in res.reports)
