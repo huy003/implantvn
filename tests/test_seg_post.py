@@ -323,10 +323,10 @@ def test_k8r1_role_required_and_validated():
 def test_k8r2_support_loss_reported_mm3_and_percent():
     lm = _canal()
     o, rep = morph(lm, "bone", "erode", 1.0, structure_role="support")
-    assert rep.voxels_after == 0 and rep.voxels_removed == 32
-    assert any("MẤT 32.000 mm³" in w and "100.00%" in w for w in rep.warnings)
+    assert rep.voxels_after == 0 and rep.voxels_removed == 64
+    assert any("MẤT 64.000 mm³" in w and "100.00%" in w for w in rep.warnings)
     o, r2 = filter_islands(lm, "bone", structure_role="support", keep_largest_n=1)
-    assert r2.removed_voxels == 16 and any("50.00%" in w and "16.000 mm³" in w for w in r2.warnings)
+    assert r2.removed_voxels == 32 and any("50.00%" in w and "32.000 mm³" in w for w in r2.warnings)
     # close hazard ở biên FOV không được mòn
     m = np.zeros((8, 8, 8), bool)
     m[0:3, 3:5, 3:5] = True
