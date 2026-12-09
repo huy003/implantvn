@@ -548,8 +548,15 @@ def refine_candidates(
     planner_input: PlannerInput,
     seeds: Sequence[Candidate],
     config: RefineConfig,
+    *,
+    optimizer: Optional[Callable[..., Dict[str, Any]]] = None,
+    id_suffix: str = "__refined",
+    algorithm_name: str = "generalized_pattern_search_compass",
 ) -> RefineResult:
     """Tinh chinh lien tuc tung seed; tra them ung vien da cai thien (khong thay seed).
+
+    ``optimizer`` (K15, OPT-IN): thay lõi ``pattern_search_maximize`` bang lõi khac cung chu ky
+    (``ivn.vns_refine``); mac dinh ``None`` => hanh vi K6 khong doi (bit-identical).
 
     Bat bien: (1) ung vien tinh chinh co chi so do boi chinh planner (parity R1); (2) chi them khi
     slack tang > improvement_tol VA khong xau di so voi seed ve an toan: collision_* khong doi
@@ -625,7 +632,8 @@ def refine_candidates(
             reports.append(SeedReport(seed.id, status, None, None, q0, None, 1, status, None))
             continue
 
-        res = pattern_search_maximize(
+        search = pattern_search_maximize if optimizer is None else optimizer
+        res = search(
             evaluator, q0, lower, upper, steps, mins,
             max_evaluations=config.max_evaluations - 1,
             accept=in_cone,
@@ -642,7 +650,7 @@ def refine_candidates(
             and res["value"] > base_val + config.improvement_tol
         )
         if improved and best_cand is not None:
-            rid = f"{seed.id}__refined"
+            rid = f"{seed.id}{id_suffix}"
             if rid in existing_ids:
                 raise RefineError(f"Trung id ung vien tinh chinh: {rid!r}")
             existing_ids.add(rid)
@@ -664,7 +672,7 @@ def refine_candidates(
 
     provenance = {
         "refine_version": REFINE_VERSION,
-        "algorithm": "generalized_pattern_search_compass",
+        "algorithm": algorithm_name,
         "objective": "maximin_slack",
         "slack_terms": [{"metric": t.metric, "required": t.required} for t in config.slack_terms],
         "forbidden_true_flags": list(config.forbidden_true_flags),
