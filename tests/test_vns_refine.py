@@ -112,3 +112,34 @@ def test_default_refine_bit_identical_and_py39(env):  # noqa: F811
         ast.parse((REPO / "ivn" / f).read_text(encoding="utf-8"), feature_version=(3, 9))
     with pytest.raises(RefineError):
         refine_candidates_vns(env["inp"], seeds, cfg, "khong_phai_VnsConfig")  # type: ignore[arg-type]
+
+
+def test_untrusted_optimizer_result_is_reverified_fail_closed(env):  # noqa: F811
+    """LOW-1: optimizer gia tra pose ngoai hop / xau hon seed => giu seed (khong them ung vien)."""
+    cfg = _cfg(max_evaluations=40, max_total_evaluations=400)
+    seeds = select_seed_candidates(env["cands"], cfg, 1)
+    base = refine_candidates(env["inp"], seeds, cfg)
+    assert base.refined, "can seed co the cai thien de test"
+    good = base.refined[0]
+
+    def forged(payload, value=1e9):
+        def opt(evaluator, q0, lower, upper, steps, mins, **kw):
+            return {"q": q0, "value": value, "payload": payload, "evaluations": 1,
+                    "termination": "forged", "moves": 1}
+        return opt
+
+    # (a) ung vien that nhung tu pose NGOAI hop tin cay (hop thu nho) => bi tu choi.
+    tight = _cfg(max_evaluations=40, max_total_evaluations=400, max_abs_offset_mm=(1.5, 0.2, 1.5))
+    far = base.refined[0]  # pose tinh chinh co |db| ~ 0.75 > 0.2
+    res = refine_candidates(env["inp"], seeds, tight, optimizer=forged(far))
+    assert res.refined == () and res.reports[0].status in ("optimizer_rejected", "seed_outside_trust_region")
+    # (b) payload la chinh ung vien xau hon seed (seed co min_bone_wall 0.375 => gia dung cap san cao hon)
+    worse = [c for c in env["cands"] if c.id != seeds[0].id and
+             c.metrics["clearance_canal_mm"] < seeds[0].metrics["clearance_canal_mm"] - 1e-6]
+    if worse:
+        res = refine_candidates(env["inp"], seeds, cfg, optimizer=forged(worse[0]))
+        assert res.refined == () and res.reports[0].status == "optimizer_rejected"
+    # (c) value gia cao nhung metric that khong cai thien slack => bi tu choi
+    res = refine_candidates(env["inp"], seeds, cfg, optimizer=forged(seeds[0]))
+    assert res.refined == () and res.reports[0].status == "optimizer_rejected"
+    assert good is not None
