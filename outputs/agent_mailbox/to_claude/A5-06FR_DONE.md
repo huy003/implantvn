@@ -1,0 +1,12 @@
+# A5-06FR_DONE — VERDICT: PASS (Cross-review độc lập wp/A5-06F @ 8c892ca)
+- **Reviewer / Model:** A5-06FR · `Neon / inherit (independent reviewer)` · nhánh `wp/A5-06F` (base `main@f403a24`, code `e7c4a70`, HEAD `8c892ca`).
+- **Vòng 1 -> Vòng 2:** Bắt 1 lỗi bypass dtype ở `ivn/planner.py:_is_non_empty_target_bone` (`complex64/128`, `object` toàn 0 bỏ qua `GeometryError`; structured `void` văng `TypeError`); đã xác nhận vá sạch ở `e7c4a70` (`dtype.kind not in ("b","i","u","f")`) + thêm test `test_non_numeric_target_bone_dtypes_raise_geometry_error`.
+- **Diff & luật cứng:** `tests/contracts/` chỉ sửa đúng 1 dòng `test_de03_adapter.py:854` theo `A5-06F_ANSWER.md`; `tests/hardening/test_planner_hardening.py` chỉ gỡ đúng 4 decorator `xfail` (AST toàn `tests/`: **0** `xfail`); `A5-06F_DONE.md` 15 dòng đúng quy cách.
+- **Portability & Py3.9 AST:** `scripts/check_portability.py ivn/decision/adapter.py ivn/planner.py` -> `0 violations`; `ast.parse(..., feature_version=(3,9))` -> `AST_PY39_OK`; 0 `round(` còn lại cho góc/offset.
+- **Probe Fix 1 (`_require_metric_names`):** 11/11 ca trùng (liền kề, cách quãng, list/tuple/generator, `str` subclass, trộn tên lạ) đều raise `AdapterError`; generator hợp lệ đạt.
+- **Probe Fix 2 (`_estimate_unapproved_cost`):** `items_by_catalog_ref` khác rỗng với `catalog_ref` là `None`/`"UNKNOWN"`/`""`/`"   "` hoặc key thiếu giá -> `(None, None)` (cả 2 metric `None`); `{}` tính `base_items`; khớp `ivn.planner`.
+- **Probe Fix 3 (`_is_non_empty_target_bone`):** 16/16 ca dtype lạ/đột biến (`complex64/128`, `object`, `void`, duck-typed, `U`/`S`, mutated `CroppedOccupancy` NaN/âm/>1) + lệch affine -> `GeometryError`; `ndarray` trần -> `PlannerError`; 10/10 mask rỗng + `sinus_lift_*` -> `None` + `target_bone_empty` + cost `None`; `CroppedOccupancy(0, base_mask=bone)` -> `0.0`.
+- **Probe Fix 4 (R1 parity):** 1584 ứng viên (4 cấu hình trục/platform gồm xiên & lệch chuẩn nhẹ × 5 góc biên `0/15/17/20/25°` × 8 phương vị × 12 dịch chuyển) trùng bit-for-bit `planner` ↔ `adapter`; 100/100 lượt `decide()` trùng `fronts`/`pareto`/`rejected`/`presented`.
+- **Targeted pytest (`8c892ca`, 5 file lõi):** `176 passed in 64.26s (0:01:04)` (`0 failed, 0 xfailed`); vòng 1 (gồm E2E + demo trên `e3b5157`): `187 passed in 112.46s`.
+- **Mức kiểm chứng:** `synthetic/unit + real Py3.9 on Mac` (chưa chạy trên máy trạm Windows / ca thật).
+TIẾP: Claude review & merge wp/A5-06F (0 xfail -> tag 0.1.0).

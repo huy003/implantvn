@@ -1572,13 +1572,6 @@ def test_duplicate_graft_billing_propagates_cost_error(compact_r46: dict[str, An
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.decision.adapter._estimate_unapproved_cost silently omits fixture cost when items_by_catalog_ref "
-        "is non-empty and plan.catalog_ref is unmapped or None, returning partial base_items sum instead of fail-closed None"
-    ),
-)
 def test_adapter_unmapped_catalog_ref_cost_fail_closed_bug(compact_r46: dict[str, Any]) -> None:
     """When items_by_catalog_ref maps fixture prices, an unmapped or None catalog_ref must yield None cost (like planner)."""
     plan_unknown = ImplantPlan(
@@ -1969,13 +1962,6 @@ def test_fuzz_adapter_empty_unknown_and_non_seq_metric_names(compact_r46: dict[s
             build_candidate("BAD-MN", plan, vol, masks, metric_names=bad_metrics, config=cfg)  # type: ignore[arg-type]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.decision.adapter._require_metric_names does not check for duplicates, "
-        "silently accepting duplicate metric_names instead of raising AdapterError fail-closed"
-    ),
-)
 def test_fuzz_adapter_duplicate_metric_names_fail_closed_bug(compact_r46: dict[str, Any]) -> None:
     """Duplicate metric_names must raise AdapterError fail-closed (consistent with DecisionConfig duplicate checks)."""
     vol = compact_r46["vol"]
@@ -2318,14 +2304,6 @@ def test_fuzz_adapter_masks_none_empty_bare_ndarray_and_half_voxel_shifted_affin
         assert cand.id in res.rejected
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.planner.plan_with_diagnostics accepts an all-False empty LabelMap as GraftScenario.target_bone "
-        "and reports planned_graft_volume_mm3=0.0 instead of failing closed (None or PlannerError), "
-        "violating AGENTS.md Rule 5 and diverging from ivn.decision.adapter (which returns None)"
-    ),
-)
 def test_fuzz_planner_empty_target_bone_gbr_fail_closed_bug(compact_r46: dict[str, Any]) -> None:
     """Empty all-False target_bone in a GBR GraftScenario must fail closed (None or PlannerError), never 0.0."""
     vol = compact_r46["vol"]
@@ -2793,15 +2771,6 @@ def test_equivalence_matrix_cost_graft_unit_boundaries_0_5cc(dicom_r46_env: dict
         _assert_metric_parity(ac.metrics["planned_graft_volume_mm3"], pc.metrics["planned_graft_volume_mm3"], f"{tag}.gv")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: ivn.planner rounds prosthetic_angle_deg and platform_offset_mm with round(..., 6) "
-        "(violating R1 unrounded policy) while ivn.decision.adapter leaves them unrounded; on boundary "
-        "angles like 17.0 deg (atan2=17.000000000000004) or multi-azimuth 1-ULP ties in Py3.9, decide() "
-        "produces divergent feasible/Pareto decisions between planner and adapter"
-    ),
-)
 def test_equivalence_planner_round6_vs_adapter_unrounded_angle_breaks_decide_parity_bug(
     compact_r46: dict[str, Any],
 ) -> None:

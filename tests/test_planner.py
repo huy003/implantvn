@@ -31,6 +31,7 @@ from ivn.geom.batch import (
 )
 from ivn.geom.dicom_io import Volume, load_series
 from ivn.geom.geometry import (
+    CroppedOccupancy,
     Implant,
     bone_wall_profile,
     clearance_to_structure,
@@ -1553,9 +1554,16 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
                 graft_scenarios=(sc_crestal,),
             )
         )
-        by_key = {(c.plan.catalog_ref, c.metrics["platform_offset_mm"]): c for c in cands}
-        c_crest = by_key[("SYNTH-4.0x10.0", 0.0)]
-        c_sub = by_key[("SYNTH-4.0x10.0", 1.0)]
+        c_crest = next(
+            c for c in cands
+            if c.plan.catalog_ref == "SYNTH-4.0x10.0"
+            and c.metrics["platform_offset_mm"] == pytest.approx(0.0, abs=1e-6)
+        )
+        c_sub = next(
+            c for c in cands
+            if c.plan.catalog_ref == "SYNTH-4.0x10.0"
+            and c.metrics["platform_offset_mm"] == pytest.approx(1.0, abs=1e-6)
+        )
 
         # Anatomical RBH stays constant while subcrestal placement increases sinus_lift_mm by exact +1.0 mm.
         assert c_crest.metrics["residual_bone_height_mm"] == pytest.approx(
@@ -1580,7 +1588,11 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
             assert cand.metrics["sinus_lift_mm"] == pytest.approx(ref_prot, abs=1e-9)
 
         # Short implant (L=3.5 < RBH~5.0) at crest has zero protrusion.
-        c_short_crest = by_key[("SYNTH-4.0x3.5", 0.0)]
+        c_short_crest = next(
+            c for c in cands
+            if c.plan.catalog_ref == "SYNTH-4.0x3.5"
+            and c.metrics["platform_offset_mm"] == pytest.approx(0.0, abs=1e-6)
+        )
         assert c_short_crest.metrics["sinus_lift_mm"] == 0.0
 
 
@@ -1742,5 +1754,84 @@ def test_cropped_occupancy_target_bone_direct_delegation(r46_phantom):
         ref_info["planned_volume_mm3"], abs=1e-6
     )
     assert cands[0].metrics["min_ridge_width_mm"] > 6.0
+
+
+def test_empty_target_bone_fails_closed_with_provenance_reason(r46_phantom):
+    """Empty target_bone (all-False LabelMap or all-zero CroppedOccupancy) -> None + explicit provenance reason."""
+    vol = r46_phantom["vol"]
+    bone_lm = r46_phantom["bone_lm"]
+    empty_lm = LabelMap.from_volume(np.zeros_like(bone_lm.data), vol)
+    empty_occ = CroppedOccupancy(
+        data=np.zeros((2, 2, 2), dtype=np.float32),
+        offset_kji=(0, 0, 0),
+        full_shape=vol.data.shape,
+        affine=vol.affine,
+    )
+    for tag, empty_tgt in (("LM", empty_lm), ("OCC", empty_occ)):
+        out = plan_with_diagnostics(
+            PlannerInput(
+                case_ref=f"IVN-EMPTY-TGT-{tag}",
+                volume=vol,
+                masks=AnatomyMasks(bone=bone_lm, mandibular_canal=r46_phantom["canal_lm"]),
+                prosthetic=r46_phantom["prosthetic"],
+                catalog=r46_phantom["catalog"],
+                catalog_meta=_make_catalog_meta(),
+                config=PlannerConfig(
+                    search_grid=_make_grid(catalog_subset_refs=("SYNTH-4.0x10.0",)),
+                    measurement=_make_measurement_cfg(),
+                    cost_inputs=CostInputs(price_catalog=_make_price_catalog(), today_iso="2026-06-15"),
+                    include_non_graft_baseline=False,
+                ),
+                graft_scenarios=(
+                    GraftScenario(graft_type="gbr", indicated_by=SYNTH_REVIEWER, target_bone=empty_tgt),
+                ),
+            )
+        )
+        assert len(out.candidates) == 1
+        cand = out.candidates[0]
+        assert cand.metrics["planned_graft_volume_mm3"] is None
+        assert cand.plan.graft_volume_mm3 is None
+        assert cand.metrics["estimated_cost_vnd"] is None
+        aug_prov = out.provenance["augmentation_scenarios"]["gbr_0"]
+        assert aug_prov["planned_volume_mm3"] is None
+        assert aug_prov["fail_closed_reason"] == "target_bone_empty"
+        assert isinstance(aug_prov["reason"], str) and aug_prov["reason"].strip()
+
+
+def test_non_numeric_target_bone_dtypes_raise_geometry_error(r46_phantom):
+    """All-zero complex128, object, and structured ndarray target_bone arrays must raise GeometryError (not None/TypeError)."""
+    vol = r46_phantom["vol"]
+    bone_lm = r46_phantom["bone_lm"]
+    shape = vol.data.shape
+    bad_arrays = (
+        ("complex128", np.zeros(shape, dtype=np.complex128)),
+        ("object", np.zeros(shape, dtype=object)),
+        ("structured", np.zeros(shape, dtype=[("a", "f4")])),
+    )
+    for tag, bad_arr in bad_arrays:
+        inp = PlannerInput(
+            case_ref=f"IVN-BAD-DTYPE-{tag}",
+            volume=vol,
+            masks=AnatomyMasks(bone=bone_lm, mandibular_canal=r46_phantom["canal_lm"]),
+            prosthetic=r46_phantom["prosthetic"],
+            catalog=r46_phantom["catalog"],
+            catalog_meta=_make_catalog_meta(),
+            config=PlannerConfig(
+                search_grid=_make_grid(catalog_subset_refs=("SYNTH-4.0x10.0",)),
+                measurement=_make_measurement_cfg(),
+                include_non_graft_baseline=False,
+            ),
+            graft_scenarios=(
+                GraftScenario(
+                    graft_type="gbr",
+                    indicated_by=SYNTH_REVIEWER,
+                    target_bone=bad_arr,
+                    target_bone_affine=vol.affine,
+                ),
+            ),
+        )
+        with pytest.raises(GeometryError):
+            plan_with_diagnostics(inp)
+
 
 
