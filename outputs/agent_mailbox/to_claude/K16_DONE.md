@@ -6,3 +6,8 @@ Nhánh `wp/K16`. Chi tiết: `docs/knowledge/K16.md`.
 - reg.py/safety/multi_implant/planner KHÔNG sửa; hành vi mặc định bit-identical (test). Module chỉ trả ứng viên tư thế, không tạo passed.
 - Test: tests/test_reg_init_triplet.py (7), toàn suite 1976 passed 0 failed; portability 0 vi phạm. Đã áp dụng R_B_verification: capsule BSR KHÔNG bảo thủ ở ca song song (test mô phỏng công thức giải mã, không chạy BlueSky).
 - Việc chờ Lead: (1) có nối triplet vào register_ios_to_cbct không (cổng hiện cần landmark; tư thế không landmark KHÔNG được passed nếu chưa quyết); (3) benchmark nhỏ (4 seed, 1 phantom), chưa thử phủ một phần/dữ liệu thật.
+
+## Sửa theo audit K16R (CHANGES-REQUESTED -> đã xử lý)
+- `ok` fail-closed: min_inlier_fraction + cờ ambiguous (hạng 2 khác xa, điểm sát) + mirror_competes; suy biến/tol vô nghĩa/n_keypoints>120 bị từ chối; candidates rỗng khi not ok. Tham số ngưỡng đều bắt buộc.
+- Benchmark làm lại: 12 bài toán độc lập/kịch bản, thêm phủ một phần + elip đối xứng; 0 false-ok / 48; nhiễu nặng bị từ chối (ok=False). Số cũ "100% đúng" bị thay thế.
+- Test song song tính phía BSR bằng hàm mô phỏng công thức đã giải mã.
