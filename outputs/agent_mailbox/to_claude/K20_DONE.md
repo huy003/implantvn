@@ -7,4 +7,4 @@
 - Mặc định không đổi: không sửa file hiện có; test xác nhận pano/seg_runner/seg_post không import module mới.
 - Lưu ý: baseline pano là bản sao tầng gán slot (không qua mask, không tính cờ bất thường); nhiễu do ta đặt.
 - Chưa nối vào pano/planner (không được sửa planner). Lead nên duyệt: chọn tham số benchmark, quy ước phải/trái s<mid.
-- pytest toàn bộ + check_portability: xem kết quả ở báo cáo trả về.
+- pytest toàn bộ: 2390 passed, 18 skipped, 0 failed (14m24s, Python 3.14 venv; code viết tương thích 3.9, chưa chạy 3.9). check_portability: 0 vi phạm.
