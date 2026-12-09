@@ -696,3 +696,64 @@ def load_and_qc_mesh(
     vertices, faces = load_mesh(path)
     qc = check_mesh(vertices, faces, **qc_kwargs)
     return vertices, faces, qc
+
+
+STL_RESEARCH_LABEL = "RESEARCH ONLY - NOT FOR CLINICAL USE"
+
+
+def write_stl_binary(
+    path: str | os.PathLike[str],
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    note: str = "",
+) -> int:
+    """Write a binary STL (little-endian, float32, units as given: expected mm).
+
+    The 80-byte header always starts with :data:`STL_RESEARCH_LABEL` (ASCII), so a
+    research mesh can never be mistaken for a cleared clinical guide; ``note`` is
+    appended (truncated to fit). The header never starts with ``solid`` so readers
+    do not confuse it with ASCII STL. Facet normals are the unit geometric normals
+    (zero vector for degenerate triangles). Fails closed with :class:`MeshIOError`
+    on bad shapes, non-finite values, out-of-range indices, float32 overflow, or an
+    existing non-file path. Returns the number of triangles written.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces)
+    if v.ndim != 2 or v.shape[1] != 3 or len(v) == 0:
+        raise MeshIOError(f"vertices must have shape (N, 3) with N >= 1, got {v.shape}")
+    if f.ndim != 2 or f.shape[1] != 3 or len(f) == 0:
+        raise MeshIOError(f"faces must have shape (M, 3) with M >= 1, got {f.shape}")
+    if not np.issubdtype(f.dtype, np.integer):
+        raise MeshIOError("faces must be an integer array")
+    if not np.all(np.isfinite(v)):
+        raise MeshIOError("vertices contain NaN or infinite coordinates")
+    if int(f.min()) < 0 or int(f.max()) >= len(v):
+        raise MeshIOError(f"face vertex index out of bounds [0, {len(v) - 1}]")
+    if float(np.abs(v).max()) > 3.0e38:
+        raise MeshIOError("coordinates exceed float32 range")
+    if not isinstance(note, str):
+        raise MeshIOError("note must be a string")
+    try:
+        header = (STL_RESEARCH_LABEL + (" | " + note if note else "")).encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise MeshIOError("note must be ASCII") from exc
+    header = header[:80].ljust(80, b" ")
+
+    tri = v[f.astype(np.int64)]  # (M, 3, 3)
+    nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    ln = np.linalg.norm(nrm, axis=1)
+    ok = ln > 0.0
+    nrm[ok] /= ln[ok, None]
+    nrm[~ok] = 0.0
+    rec = np.zeros(len(f), dtype=_STL_BINARY_DTYPE)
+    rec["normal"] = nrm.astype("<f4")
+    rec["vertices"] = tri.astype("<f4")
+    target = Path(path)
+    if target.exists() and not target.is_file():
+        raise MeshIOError(f"STL output path is not a regular file: {target}")
+    with open(target, "wb") as fh:
+        fh.write(header)
+        fh.write(struct.pack("<I", len(f)))
+        fh.write(rec.tobytes())
+    return int(len(f))
