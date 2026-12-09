@@ -167,3 +167,53 @@ def test_fuzz_seeds_never_below_ground_truth(rotate, mincav, seed):
     if status == "err":
         return  # fail-closed path
     assert ub >= gt - 1e-6, (seed, ub, gt)
+
+
+# --- F4 regression (K11bR2): closed lateral pocket between probe lines, near the crest ---
+@pytest.mark.parametrize("depth", [1.0, 1.5, 2.0, 3.0, 5.0])
+@pytest.mark.parametrize("off", [0.0, 0.6, 1.2, 2.0, 2.8])
+@pytest.mark.parametrize("tilt", [0.0, 20.0, 40.0])
+@pytest.mark.parametrize("radius", [2.0, 2.5, 3.5])
+def test_lateral_pocket_not_underestimated(depth, off, tilt, radius):
+    sp = 0.3
+    n = int(32 / sp)
+    aff = np.diag([sp, sp, sp, 1.0])
+    aff[:3, 3] = -n * sp / 2
+    vol = Volume(data=np.zeros((n, n, n), np.float32), affine=aff, spacing=(sp,) * 3, series_uid="q")
+    K, J, I = np.meshgrid(*(np.arange(n),) * 3, indexing="ij")
+    P = np.stack([I, J, K], -1).reshape(-1, 3) * sp + aff[:3, 3]
+    th = math.radians(tilt)
+    nrm = np.array([math.sin(th), 0.0, math.cos(th)])
+    pc = np.array([off, 0.0, depth])
+    pr = 0.8
+    bone = (((P @ nrm) >= 0.0) & (np.linalg.norm(P - pc, axis=1) >= pr)).reshape(n, n, n)
+    Lm = 9.0
+    ub = implant_sinus_first_floor_protrusion_upper_bound_mm(
+        bone, vol, platform_lps=(0.0, 0.0, 0.0), axis_lps=(0.0, 0.0, 1.0),
+        length_mm=Lm, radius_mm=radius, bone_affine=aff,
+    )
+    # GT: dense lines on the cylinder, first bone run end (pocket reached first when it lies on a line)
+    ts = np.linspace(0.0, Lm, 901)
+    gt = 0.0
+    for rr in np.linspace(0.0, radius, 6):
+        for a in (np.linspace(0, 2 * np.pi, 48, endpoint=False) if rr > 0 else [0.0]):
+            pts = np.stack([rr * np.cos(a) + 0 * ts, rr * np.sin(a) + 0 * ts, ts], 1)
+            b = ((pts @ nrm) >= 0.0) & (np.linalg.norm(pts - pc, axis=1) >= pr)
+            idx = np.flatnonzero(b)
+            if idx.size == 0:
+                g = Lm
+            else:
+                j = int(idx[0])
+                while j < len(b) and b[j]:
+                    j += 1
+                g = Lm - ts[j] if j < len(b) else 0.0
+            gt = max(gt, g)
+    assert ub >= gt - 1e-6, (ub, gt)
+
+
+def test_pocket_fuzz_seeds_no_violation():
+    from tests.test_k11b_fuzz_support import pocket_cases
+
+    for seed in (1, 2):
+        for ub, gt in pocket_cases(seed, 120):
+            assert ub is None or ub >= gt - 1e-6, (seed, ub, gt)

@@ -1096,6 +1096,54 @@ def _first_floor_alternation(
     return False
 
 
+def _bone_before_nonbone_in_cylinder(
+    bone_arr: np.ndarray,
+    aff: np.ndarray,
+    p0: np.ndarray,
+    ax: np.ndarray,
+    radius: float,
+    rho: float,
+    t_max: float,
+) -> bool:
+    """True when ANY voxel centre inside the padded cylinder (radial <= radius + rho) and
+    axial ``w`` in ``[-rho, t_max)`` that is bone has a smaller ``w`` than some non-bone
+    centre of the same set (K11b F4). Region-wide test: it does not depend on a few probe
+    lines, so a small lateral pocket between lines cannot be missed. Conservative on purpose:
+    a tilted crest (high bone side before low air side) also triggers it (result L).
+    """
+    inv = np.linalg.inv(aff)
+    pad = radius + rho
+    ends = np.array([p0 - rho * ax, p0 + t_max * ax])
+    lo_l = ends.min(axis=0) - pad
+    hi_l = ends.max(axis=0) + pad
+    corners = np.array(
+        [[x, y, z] for x in (lo_l[0], hi_l[0]) for y in (lo_l[1], hi_l[1]) for z in (lo_l[2], hi_l[2])]
+    )
+    cijk = (inv[:3, :3] @ corners.T).T + inv[:3, 3]
+    nk, nj, ni = bone_arr.shape
+    lo = np.maximum(np.floor(cijk.min(axis=0)).astype(np.int64) - 1, 0)
+    hi = np.minimum(np.ceil(cijk.max(axis=0)).astype(np.int64) + 1, [ni - 1, nj - 1, nk - 1])
+    if np.any(hi < lo):
+        return True  # cannot evaluate -> fail towards L
+    ii, jj, kk = np.meshgrid(
+        np.arange(lo[0], hi[0] + 1), np.arange(lo[1], hi[1] + 1), np.arange(lo[2], hi[2] + 1),
+        indexing="ij",
+    )
+    ijk = np.stack([ii.ravel(), jj.ravel(), kk.ravel()], axis=1).astype(np.float64)
+    pts = (aff[:3, :3] @ ijk.T).T + aff[:3, 3]
+    d = pts - p0[None, :]
+    w = d @ ax
+    rd = np.linalg.norm(d - w[:, None] * ax[None, :], axis=1)
+    sel = (rd <= pad) & (w >= -rho) & (w < t_max)
+    if not bool(sel.any()):
+        return False
+    b = bone_arr[kk.ravel()[sel], jj.ravel()[sel], ii.ravel()[sel]]
+    ws = w[sel]
+    if not bool(b.any()) or bool(b.all()):
+        return False
+    return bool(ws[b].min() < ws[~b].max())
+
+
 def implant_sinus_first_floor_protrusion_upper_bound_mm(
     bone_mask: np.ndarray | Any,
     vol: Volume,
@@ -1141,8 +1189,11 @@ def implant_sinus_first_floor_protrusion_upper_bound_mm(
         raise SinusError("no certified bone interval on the implant cylinder — fail closed")
     a0, b0 = runs[0]
     spacing_min = float(min(np.linalg.norm(aff[:3, k]) for k in range(3)))
-    if a0 > 1e-9 and _first_floor_alternation(
-        bone_arr, aff, p0, ax, radius, min(length, a0 + 2.0 * rho), rho, spacing_min
+    if a0 > 1e-9 and (
+        _bone_before_nonbone_in_cylinder(bone_arr, aff, p0, ax, radius, rho, min(length, a0 + rho))
+        or _first_floor_alternation(
+            bone_arr, aff, p0, ax, radius, min(length, a0 + 2.0 * rho), rho, spacing_min
+        )
     ):
         out = float(length)
     elif b0 >= length - 1e-12:

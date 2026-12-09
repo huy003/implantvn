@@ -78,3 +78,45 @@ def fuzz_run(seed, rotate, mincav_vox, extent=24.0):
         return ('err',None,gt,seed)
     return ('ok',ub,gt,seed)
 
+
+
+def pocket_cases(seed, n_iter):
+    """Closed lateral void ("pocket") near the crest on tilted flat crests (K11bR2 F4 probe).
+    Yields (ub or None, gt) per case; None = SinusError (fail closed)."""
+    rng = np.random.default_rng(seed)
+    for it in range(n_iter):
+        sp=np.repeat(rng.choice([0.25,0.3,0.4,0.5]),3).astype(float); ext=26.; n=[int(ext/s) for s in sp]
+        aff=np.diag([*sp,1.]); aff[:3,3]=-np.array(n)*sp/2
+        shape=(n[2],n[1],n[0]); vol=Volume(data=np.zeros(shape,np.float32),affine=aff,spacing=tuple(sp),series_uid='p')
+        K,J,I=np.meshgrid(np.arange(shape[0]),np.arange(shape[1]),np.arange(shape[2]),indexing='ij')
+        P=np.stack([I,J,K],-1).reshape(-1,3)*sp+aff[:3,3]
+        tl=rng.uniform(0,50);az=rng.uniform(0,6.28)
+        nrm=np.array([math.sin(math.radians(tl))*math.cos(az),math.sin(math.radians(tl))*math.sin(az),math.cos(math.radians(tl))])
+        crest=rng.uniform(-1,1)
+        Lm=rng.uniform(8,13); r=rng.uniform(2.0,3.5)
+        ax=np.array([0,0,1.]); u=np.array([1,0,0.]); v=np.array([0,1,0.])
+        p0=np.array([0,0,rng.uniform(-1,0.5)])
+        # pocket: sphere void
+        pr=rng.uniform(0.4,0.9); depth=rng.uniform(1,5); rad=rng.uniform(0,r*1.0); ang=rng.uniform(0,6.28)
+        pc=p0+np.array([rad*math.cos(ang),rad*math.sin(ang),depth])
+        def bone_at(X): return ((X@nrm)>=crest)&(np.linalg.norm(X-pc,axis=1)>=pr)
+        bone=bone_at(P).reshape(shape)
+        inpock=(np.linalg.norm(P-pc,axis=1)<pr).sum()
+        ts=np.linspace(0,Lm,int(Lm/.01)+1)
+        offs=[np.zeros(3)]+[rd*(math.cos(t)*u+math.sin(t)*v) for rd in r*np.sqrt(np.linspace(.04,1,8)) for t in np.linspace(0,6.28,48,endpoint=False)]
+        gt=0
+        for off in offs:
+            b=bone_at(p0+off+ts[:,None]*ax); idx=np.flatnonzero(b)
+            if idx.size==0: g=Lm
+            else:
+                j=idx[0]
+                while j<len(b) and b[j]: j+=1
+                g=Lm-ts[j] if j<len(b) else 0
+            gt=max(gt,g)
+
+        try:
+            ub = F(bone, vol, platform_lps=tuple(p0), axis_lps=tuple(ax), length_mm=Lm, radius_mm=r, bone_affine=aff)
+        except SinusError:
+            yield None, gt
+            continue
+        yield ub, gt

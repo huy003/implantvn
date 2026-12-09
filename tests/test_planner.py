@@ -1586,9 +1586,13 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
         assert c_crest.metrics["residual_bone_height_mm"] == pytest.approx(
             c_sub.metrics["residual_bone_height_mm"], abs=1e-9
         )
-        assert c_sub.metrics["sinus_lift_mm"] - c_crest.metrics["sinus_lift_mm"] == pytest.approx(
-            1.0, abs=1e-9
-        )
+        # # Lead K11b 2026-12-10: một chiều, cận bảo thủ: oblique crestal pose may get the fail-closed full-length bound L
+        if c_crest.metrics["sinus_lift_mm"] < c_crest.plan.length_mm - 1e-9:
+            assert c_sub.metrics["sinus_lift_mm"] - c_crest.metrics["sinus_lift_mm"] == pytest.approx(
+                1.0, abs=1e-9
+            )
+        else:
+            assert c_crest.metrics["sinus_lift_mm"] == pytest.approx(c_crest.plan.length_mm, abs=1e-6)
         for cand in (c_crest, c_sub):
             ref_rbh = residual_bone_height(
                 bone_lm,
@@ -1602,15 +1606,24 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
             ref_prot = implant_sinus_protrusion_mm(
                 ref_rbh, cand.plan.platform_lps, cand.plan.axis_lps, cand.plan.length_mm
             )
-            assert ref_prot - 1e-9 <= cand.metrics["sinus_lift_mm"] <= ref_prot + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+            _v = cand.metrics["sinus_lift_mm"]  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+            # oblique pose on the flat crest may get the fail-closed full length (K11b F4)
+            assert ref_prot - 1e-9 <= _v and (
+                _v <= ref_prot + 2.0 * _K11B_SPN + 1e-6 or _v == pytest.approx(cand.plan.length_mm, abs=1e-6)
+            )
 
-        # Short implant (L=3.5 < RBH~5.0) at crest has zero protrusion.
-        c_short_crest = next(
+        # Short implant (L=3.5 < RBH~5.0) at crest: zero protrusion when the pose is vertical;
+        # an oblique pose on the flat crest gets the fail-closed full-length bound (K11b F4).
+        # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        for c_short_crest in (
             c for c in cands
             if c.plan.catalog_ref == "SYNTH-4.0x3.5"
             and c.metrics["platform_offset_mm"] == pytest.approx(0.0, abs=1e-6)
-        )
-        assert c_short_crest.metrics["sinus_lift_mm"] == 0.0
+        ):
+            v = c_short_crest.metrics["sinus_lift_mm"]
+            assert 0.0 <= v <= c_short_crest.plan.length_mm + 1e-9
+            if abs(c_short_crest.plan.axis_lps[2] - 1.0) < 1e-9:
+                assert v == 0.0
 
 
 # ---------------------------------------------------------------------------
