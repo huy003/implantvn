@@ -233,6 +233,28 @@ class CanalPath:
                 raise GeometryError(f"bsr_reproduction: không nhận tham số {k!r}")
         return cls(points=points, radii_mm=radii_mm, alpha=0.0, end_ghost="reflect_index", **kwargs)
 
+    def bsr_sampled_points(self, steps_per_segment: int = 64) -> np.ndarray:
+        """Lấy mẫu kiểu BSR: ``steps_per_segment`` bước mỗi đoạn (BSR: 64), t = i/(m·steps) kẹp
+        [0.0001, 0.9999], k = int(m·t) (k >= m thì m-1), u = m·t - k (BSP!0x140aa2fc0, 0x140aa34c0).
+
+        Chỉ hợp lệ cho cấu hình BSR (alpha=0, end_ghost="reflect_index"); khác -> GeometryError.
+        Trả (m·steps + 1, 3). Dùng để đối chiếu; ImplantVN vẫn lấy mẫu theo độ dài cung.
+        """
+        if self.alpha != 0.0 or self.end_ghost != "reflect_index":
+            raise GeometryError("bsr_sampled_points: cần alpha=0 và end_ghost='reflect_index'")
+        if isinstance(steps_per_segment, (bool, np.bool_)) or int(steps_per_segment) != steps_per_segment \
+                or int(steps_per_segment) < 1:
+            raise GeometryError("steps_per_segment: cần số nguyên >= 1")
+        m = self.n_points - 1
+        steps = int(steps_per_segment)
+        t = np.clip(np.linspace(0.0, 1.0, m * steps + 1), 1e-4, 1.0 - 1e-4)
+        k = np.floor(m * t).astype(np.int64)
+        k = np.where((k > 0) & (k >= m), m - 1, k)
+        k = np.minimum(k, m - 1)
+        u = m * t - k
+        padded = _padded_control_points(np.asarray(self.points), self.end_ghost)
+        return _catmull_rom_segments(padded, self.alpha, k, u)
+
     @property
     def n_points(self) -> int:
         return int(self.points.shape[0])

@@ -124,3 +124,21 @@ def test_bsr_bounded_polyline_and_clearance_work():
         c, platform_lps=(0.0, 12.0, 8.0), axis=(0, 0, -1.0), length_mm=6.0, radius_mm=2.0
     )
     assert math.isfinite(r.clearance_mm)
+
+
+def test_bsr_sampled_points_64_steps_clamp_matches_explicit_formula():
+    pts = _irregular()
+    c = CanalPath.bsr_reproduction(pts, 1.0)
+    got = c.bsr_sampled_points()
+    m = len(pts) - 1
+    assert got.shape == (64 * m + 1, 3)
+    for i in (0, 1, 63, 64, 100, 64 * m - 1, 64 * m):
+        t = min(max(i / (64 * m), 1e-4), 1 - 1e-4)
+        k = int(m * t)
+        if k > 0 and k >= m:
+            k = m - 1
+        assert np.allclose(got[i], _explicit_bsr(pts, k, m * t - k), atol=1e-12)
+    with pytest.raises(GeometryError):
+        CanalPath(pts, 1.0).bsr_sampled_points()
+    with pytest.raises(GeometryError):
+        c.bsr_sampled_points(0)

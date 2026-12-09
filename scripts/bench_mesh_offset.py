@@ -18,7 +18,7 @@ from test_mesh_offset import box, icosphere, sdf_box
 def main():
     d = 1.5
     rng = np.random.default_rng(17)
-    print("| hinh | spacing (mm) | luoi (nut) | #mat | thoi gian (s) | Hausdorff dinh->ly tuong (mm) | Hausdorff ly tuong->mesh (mm) | max loi phi dinh (mm) | cap s/2 |")
+    print("| hinh | spacing (mm) | luoi (nut) | #mat | thoi gian (s) | Hausdorff dinh->ly tuong (mm) | Hausdorff ly tuong->mesh (mm) | max loi phi dinh (mm) | cap sqrt(3)/2 s |")
     print("|---|---|---|---|---|---|---|---|---|")
     V, F = icosphere(10.0, 4)
     h = (5.0, 3.0, 2.0)
@@ -43,7 +43,7 @@ def main():
                 P = P[np.abs(sdf_box(P, h) - d) < 1e-7]
             h2 = float(unsigned_distance_to_mesh(res.vertices, res.faces, P).max())
             ver = float(np.max(np.abs(unsigned_distance_to_mesh(VV, FF, res.vertices) - d)))
-            print(f"| {name} | {s} | {int(np.prod(res.grid_shape))} | {len(res.faces)} | {dt:.2f} | {h1:.4f} | {h2:.4f} | {ver:.4f} | {s / 2:.4f} |")
+            print(f"| {name} | {s} | {int(np.prod(res.grid_shape))} | {len(res.faces)} | {dt:.2f} | {h1:.4f} | {h2:.4f} | {ver:.4f} | {0.8660254 * s:.4f} |")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,8 @@ Không có giá trị mặc định cho ``offset_mm`` và ``spacing_mm``. Offset
 trị quan sát, không dùng làm mặc định).
 
 Cận sai số (``MeshOffsetResult``): phi là hàm 1-Lipschitz và nội suy tuyến tính trên cạnh dài s có
-sai số phi tại đỉnh <= 2t(1-t)s <= s/2 (chứng minh trong K17.md); ``max_vertex_phi_error_mm`` là
+sai số phi tại đỉnh <= 2t(1-t)L <= L/2 <= sqrt(3)/2 * s, L <= sqrt(3)*s là độ dài cạnh Kuhn dài nhất
+(chứng minh trong K17.md); ``max_vertex_phi_error_mm`` là
 số đo thật sau khi dựng (khoảng cách không dấu tới mesh gốc so với |d|).
 
 Chỉ dùng numpy + scipy; tương thích Python 3.9 / numpy 1.26.
@@ -49,6 +50,9 @@ MAX_PAIR_EVALS_DEFAULT = 600_000_000
 _CHUNK_PAIRS = 2_000_000
 # Dịch tia (theo bước lưới) để tránh trúng đúng cạnh/đỉnh; thử lần lượt nếu kiểm chẵn lẻ lỗi.
 _RAY_SHIFTS = ((0.0123456, 0.0271828), (0.0314159, 0.0161803), (0.0577215, 0.0693147), (0.0866025, 0.0414213))
+_VERTEX_BOUND_FACTOR = math.sqrt(3.0) / 2.0  # cạnh chéo marching tets dài tới sqrt(3)*s
+_AMBIG_RADIUS = 0.25  # (theo bước lưới) nút sát mặt hơn mức này được bỏ phiếu đa số giữa 3 trục
+_WELD_TOL = 1e-4  # (theo bước lưới) gộp đỉnh trùng khi iso chạm nút lưới
 _TIE_EPS = 1e-6  # (theo bước lưới) đẩy phi == iso sang phía ngoài để tránh ca suy biến
 
 
@@ -65,8 +69,8 @@ class MeshOffsetResult:
     grid_shape: Tuple[int, int, int]
     grid_origin: Tuple[float, float, float]
     n_band_voxels: int              # số nút lưới có khoảng cách chính xác (trong bán kính w)
-    vertex_phi_error_bound_mm: float  # = spacing/2 (chứng minh được, mọi đỉnh)
-    face_phi_error_bound_mm: float    # = (sqrt(3) + 1/2) * spacing (mọi điểm trên mặt; cận lỏng)
+    vertex_phi_error_bound_mm: float  
+    face_phi_error_bound_mm: float    # = (sqrt(3)/2 + sqrt(3)) * spacing (mọi điểm trên mặt; cận lỏng)
     max_vertex_phi_error_mm: Optional[float]  # đo thật: max | dist(v, mesh gốc) - |d| | (None nếu verify=False)
     is_closed: bool
     euler_characteristic: int
@@ -277,27 +281,38 @@ def _band_distance2(tri, origin, s, shape, w, max_pair_evals):
 
 
 # ---------------------------------------------------------------------------
-# Dấu bằng đếm giao tia +x
+# Dấu bằng số quấn (winding number) theo tia có dấu, bỏ phiếu 3 trục
 # ---------------------------------------------------------------------------
-def _inside_by_ray_parity(tri, origin, s, shape, shift):
-    nx, ny, nz = shape
+_PERMS = ((0, 1, 2), (1, 2, 0), (2, 0, 1))  # hoán vị chẵn: giữ hướng, trục tia luôn đứng đầu
+
+
+def _winding_along_axis(tri, origin, s, shape, shift, axis):
+    """Số quấn của mỗi nút lưới tính theo tia +trục ``axis``: tổng dấu (n.trục) các giao điểm phía trước.
+
+    Mesh kín hướng ra ngoài, không chồng lấn: 1 trong, 0 ngoài. Trả ``None`` nếu tổng dấu giao
+    của một tia khác 0 (tia lọt qua đỉnh/cạnh làm mất giao điểm) -> người gọi thử dịch tia khác.
+    """
+    perm = list(_PERMS[axis])
+    tp = tri[:, :, perm]
+    op = origin[perm]
+    nx, ny, nz = (shape[i] for i in perm)
     dy, dz = shift[0] * s, shift[1] * s
-    y0, z0 = tri[:, 0, 1], tri[:, 0, 2]
-    y1, z1 = tri[:, 1, 1], tri[:, 1, 2]
-    y2, z2 = tri[:, 2, 1], tri[:, 2, 2]
+    y0, z0 = tp[:, 0, 1], tp[:, 0, 2]
+    y1, z1 = tp[:, 1, 1], tp[:, 1, 2]
+    y2, z2 = tp[:, 2, 1], tp[:, 2, 2]
     det = (y1 - y0) * (z2 - z0) - (y2 - y0) * (z1 - z0)
-    ymin, ymax = tri[:, :, 1].min(axis=1), tri[:, :, 1].max(axis=1)
-    zmin, zmax = tri[:, :, 2].min(axis=1), tri[:, :, 2].max(axis=1)
-    jlo = np.maximum(np.ceil((ymin - origin[1] - dy) / s).astype(np.int64), 0)
-    jhi = np.minimum(np.floor((ymax - origin[1] - dy) / s).astype(np.int64), ny - 1)
-    klo = np.maximum(np.ceil((zmin - origin[2] - dz) / s).astype(np.int64), 0)
-    khi = np.minimum(np.floor((zmax - origin[2] - dz) / s).astype(np.int64), nz - 1)
+    ymin, ymax = tp[:, :, 1].min(axis=1), tp[:, :, 1].max(axis=1)
+    zmin, zmax = tp[:, :, 2].min(axis=1), tp[:, :, 2].max(axis=1)
+    jlo = np.maximum(np.ceil((ymin - op[1] - dy) / s).astype(np.int64), 0)
+    jhi = np.minimum(np.floor((ymax - op[1] - dy) / s).astype(np.int64), ny - 1)
+    klo = np.maximum(np.ceil((zmin - op[2] - dz) / s).astype(np.int64), 0)
+    khi = np.minimum(np.floor((zmax - op[2] - dz) / s).astype(np.int64), nz - 1)
     cj = np.maximum(jhi - jlo + 1, 0)
     ck = np.maximum(khi - klo + 1, 0)
     per = np.where(det != 0.0, cj * ck, 0)
-    flats = []
-    cols = []
     sy = ny * nz
+    acc = np.zeros((nx + 1) * sy, dtype=np.int8)
+    col_sum = np.zeros(sy, dtype=np.float64)
     for t0, t1 in _chunks(per, _CHUNK_PAIRS):
         pc = per[t0:t1]
         tot = int(pc.sum())
@@ -311,8 +326,8 @@ def _inside_by_ray_parity(tri, origin, s, shape, shift):
         lk = loc - lj * ckk
         j = jlo[tid] + lj
         k = klo[tid] + lk
-        yp = origin[1] + j * s + dy
-        zp = origin[2] + k * s + dz
+        yp = op[1] + j * s + dy
+        zp = op[2] + k * s + dz
         ty0, tz0, dt = y0[tid], z0[tid], det[tid]
         l1 = ((yp - ty0) * (z2[tid] - tz0) - (y2[tid] - ty0) * (zp - tz0)) / dt
         l2 = ((y1[tid] - ty0) * (zp - tz0) - (yp - ty0) * (z1[tid] - tz0)) / dt
@@ -321,22 +336,49 @@ def _inside_by_ray_parity(tri, origin, s, shape, shift):
         if not np.any(ok):
             continue
         tid, j, k, l0, l1, l2 = tid[ok], j[ok], k[ok], l0[ok], l1[ok], l2[ok]
-        x = l0 * tri[tid, 0, 0] + l1 * tri[tid, 1, 0] + l2 * tri[tid, 2, 0]
-        idx = np.ceil((x - origin[0]) / s - 1e-12).astype(np.int64)
-        cols.append(j * nz + k)
-        keep = idx < nx
-        idx = np.maximum(idx[keep], 0)
-        flats.append(idx * sy + (j * nz + k)[keep])
-    parity = np.zeros(nx * ny * nz, dtype=np.uint8)
-    col_all = np.concatenate(cols) if cols else np.empty(0, dtype=np.int64)
-    col_par = np.bincount(col_all, minlength=ny * nz) & 1 if col_all.size else np.zeros(ny * nz, dtype=np.int64)
-    if np.any(col_par):
-        return None  # chẵn lẻ không nhất quán với dịch tia này
-    if flats:
-        fl = np.concatenate(flats)
-        uniq, c = np.unique(fl, return_counts=True)
-        parity[uniq] = (c & 1).astype(np.uint8)
-    return np.bitwise_xor.accumulate(parity.reshape(shape), axis=0).astype(bool)
+        x = l0 * tp[tid, 0, 0] + l1 * tp[tid, 1, 0] + l2 * tp[tid, 2, 0]
+        sg = np.sign(det[tid])
+        col = j * nz + k
+        np.add.at(col_sum, col, sg)
+        idx = np.minimum(np.ceil((x - op[0]) / s - 1e-12).astype(np.int64), nx)
+        keep = idx > 0  # giao ở/ trước nút 0: không nút nào nằm trước nó
+        np.add.at(acc, idx[keep] * sy + col[keep], sg[keep].astype(np.int8))
+    if np.any(col_sum != 0.0):
+        return None
+    a = acc.reshape(nx + 1, ny, nz)
+    c = np.flip(np.cumsum(np.flip(a, axis=0), axis=0, dtype=np.int8), axis=0)
+    w = c[1:]
+    return np.ascontiguousarray(np.transpose(w, np.argsort(perm)))
+
+
+def _inside_by_winding(tri, origin, s, shape, d2):
+    """Mặt nạ "trong" từ số quấn theo 3 trục (dịch tia nhẹ, nên nút NGAY SÁT mặt có thể lệch giữa các trục).
+
+    - Mọi trục: số quấn phải thuộc {0,1} (ngoài ra = mesh chồng lấn/lồng cùng hướng -> raise).
+    - 3 trục phải nhất trí ở mọi nút cách mặt > ``_AMBIG_RADIUS``·s; nút sát mặt hơn (dấu ít ảnh
+      hưởng: |phi| nhỏ) lấy theo đa số. Không nhất quán xa mặt -> thử dịch khác -> raise.
+    """
+    near2 = np.float32((_AMBIG_RADIUS * s) ** 2)
+    for shift in _RAY_SHIFTS:
+        ws = [_winding_along_axis(tri, origin, s, shape, shift, ax) for ax in range(3)]
+        if any(w is None for w in ws):
+            continue
+        for w in ws:
+            lo, hi = int(w.min()), int(w.max())
+            if lo < 0 or hi > 1:
+                raise MeshOffsetError(
+                    f"số quấn ngoài {{0,1}} (min={lo}, max={hi}): mesh tự cắt / chồng lấn / lồng nhau cùng hướng; "
+                    "làm sạch (boolean union) trước"
+                )
+        tot = ws[0].astype(np.int8) + ws[1] + ws[2]
+        amb = (tot != 0) & (tot != 3)
+        if np.any(amb & (d2 >= near2)):
+            continue
+        return tot >= 2
+    raise MeshOffsetError(
+        "số quấn theo 3 trục không nhất quán sau các lần dịch tia (mesh tự cắt hoặc suy biến hình học): "
+        "không xác định được trong/ngoài"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +484,45 @@ def _extract_isosurface(phi: np.ndarray, s: float, origin: np.ndarray):
     return verts, faces
 
 
+def _weld(verts, faces, tol):
+    """Gộp đỉnh cách nhau <= tol (cụm liên thông), bỏ mặt suy biến do gộp. Giữ kín vì cạnh co lại ghép đôi."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    n = verts.shape[0]
+    pairs = cKDTree(verts).query_pairs(tol, output_type="ndarray")
+    if pairs.shape[0] == 0:
+        return verts, faces
+    g = coo_matrix((np.ones(pairs.shape[0], dtype=np.int8), (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    ncomp, lab = connected_components(g, directed=False)
+    cnt = np.bincount(lab, minlength=ncomp).astype(np.float64)
+    newv = np.stack([np.bincount(lab, weights=verts[:, i], minlength=ncomp) for i in range(3)], axis=1) / cnt[:, None]
+    f2 = lab[faces]
+    keep = (f2[:, 0] != f2[:, 1]) & (f2[:, 1] != f2[:, 2]) & (f2[:, 0] != f2[:, 2])
+    f2 = f2[keep]
+    used = np.unique(f2)
+    remap = np.full(ncomp, -1, dtype=np.int64)
+    remap[used] = np.arange(used.shape[0])
+    return newv[used], remap[f2]
+
+
+def _check_euler(f, nv):
+    """Mỗi thành phần liên thông của mặt kín định hướng: chi chẵn và <= 2 (nếu không: từ chối)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    g = coo_matrix((np.ones(e.shape[0], dtype=np.int8), (e[:, 0], e[:, 1])), shape=(nv, nv))
+    ncomp, lab = connected_components(g, directed=False)
+    V = np.bincount(lab[np.unique(f)], minlength=ncomp)
+    F = np.bincount(lab[f[:, 0]], minlength=ncomp)
+    E = np.bincount(lab[e[:, 0]], minlength=ncomp) // 2
+    chi = V - E + F
+    chi = chi[F > 0]
+    if np.any(chi % 2 != 0) or np.any(chi > 2):
+        raise MeshOffsetError(f"đặc trưng Euler bất thường theo thành phần: {chi.tolist()[:8]}")
+
+
 def _closed_manifold_stats(f: np.ndarray, nv: int):
     d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
     dkey = d[:, 0] * nv + d[:, 1]
@@ -481,8 +562,9 @@ def offset_mesh(
     if d < 0.0 and not allow_negative:
         raise MeshOffsetError("offset_mm < 0 chỉ hợp lệ khi allow_negative=True")
     for nm, val in (("max_voxels", max_voxels), ("max_pair_evals", max_pair_evals)):
-        if isinstance(val, (bool, np.bool_)) or int(val) != val or int(val) <= 0:
-            raise MeshOffsetError(f"{nm}: cần số nguyên > 0")
+        if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)) or not math.isfinite(float(val)) \
+                or int(val) != val or int(val) <= 0:
+            raise MeshOffsetError(f"{nm}: cần số nguyên hữu hạn > 0")
     v, f, vol, _ = _check_closed_mesh(vertices, faces)
 
     w = abs(d) + 2.0 * s
@@ -504,15 +586,7 @@ def offset_mesh(
 
     d2, n_band = _band_distance2(tri, origin, s, shape, w, int(max_pair_evals))
 
-    inside = None
-    for shift in _RAY_SHIFTS:
-        inside = _inside_by_ray_parity(tri, origin, s, shape, shift)
-        if inside is not None:
-            break
-    if inside is None:
-        raise MeshOffsetError(
-            "đếm giao tia không nhất quán (mesh tự cắt hoặc suy biến hình học): không xác định được trong/ngoài"
-        )
+    inside = _inside_by_winding(tri, origin, s, shape, d2)
 
     phi = np.sqrt(d2.astype(np.float64)).astype(np.float32)
     phi[inside] *= -1.0
@@ -529,9 +603,13 @@ def offset_mesh(
         raise MeshOffsetError(
             "iso-surface rỗng: offset âm vượt bề dày mesh hoặc spacing_mm quá thô so với |offset|"
         )
+    verts, fcs = _weld(verts, fcs, _WELD_TOL * s)
+    if fcs.shape[0] == 0:
+        raise MeshOffsetError("iso-surface rỗng sau khi gộp đỉnh")
     closed, euler = _closed_manifold_stats(fcs, verts.shape[0])
     if not closed:
-        raise MeshOffsetError("iso-surface không kín (bất thường): từ chối kết quả")
+        raise MeshOffsetError("iso-surface không kín/không đa tạp (bất thường): từ chối kết quả")
+    _check_euler(fcs, verts.shape[0])
     a, b, c = verts[fcs[:, 0]], verts[fcs[:, 1]], verts[fcs[:, 2]]
     out_vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
     area2 = np.linalg.norm(np.cross(b - a, c - a), axis=1)
@@ -541,6 +619,12 @@ def offset_mesh(
     if verify:
         dist = unsigned_distance_to_mesh(v, f, verts)
         max_err = float(np.max(np.abs(dist - abs(d))))
+        tol = _VERTEX_BOUND_FACTOR * s * (1.0 + 1e-6) + 2.0 * _WELD_TOL * s
+        if max_err > tol:
+            raise MeshOffsetError(
+                f"kiểm tra sau dựng thất bại: lỗi đỉnh {max_err:.6g} mm > cận {tol:.6g} mm "
+                "(dấu SDF sai hoặc mesh đầu vào bất thường)"
+            )
     return MeshOffsetResult(
         vertices=verts,
         faces=fcs,
@@ -549,8 +633,8 @@ def offset_mesh(
         grid_shape=shape,
         grid_origin=(float(origin[0]), float(origin[1]), float(origin[2])),
         n_band_voxels=n_band,
-        vertex_phi_error_bound_mm=0.5 * s,
-        face_phi_error_bound_mm=(math.sqrt(3.0) + 0.5) * s,
+        vertex_phi_error_bound_mm=_VERTEX_BOUND_FACTOR * s,
+        face_phi_error_bound_mm=(_VERTEX_BOUND_FACTOR + math.sqrt(3.0)) * s,
         max_vertex_phi_error_mm=max_err,
         is_closed=closed,
         euler_characteristic=euler,

@@ -68,6 +68,7 @@ def test_sphere_outward_offset(d, s):
     rad = np.linalg.norm(res.vertices, axis=1)
     assert np.max(np.abs(rad - (r + d))) <= s  # Hausdorff đỉnh -> cầu lý tưởng
     assert res.max_vertex_phi_error_mm <= res.vertex_phi_error_bound_mm + 1e-6
+    assert res.vertex_phi_error_bound_mm == pytest.approx(math.sqrt(3.0) / 2.0 * s)
     assert res.is_closed and res.euler_characteristic == 2
     # thể tích ~ 4/3 pi (r+d)^3 (mesh nội tiếp icosphere nên nhỏ hơn chút)
     ideal = 4.0 / 3.0 * math.pi * (r + d) ** 3
@@ -175,3 +176,44 @@ def test_fail_closed():
         offset_mesh(V, F, offset_mm=-9.0, spacing_mm=0.3, allow_negative=True)
     with pytest.raises(MeshOffsetError):
         offset_mesh(V, F, offset_mm=1.0, spacing_mm=0.3, max_pair_evals=10)
+
+
+def test_fail_closed_extra_limits():
+    V, F = icosphere(5.0, 2)
+    for bad in (float("nan"), float("inf"), True, "5", 0, -3, 2.5):
+        with pytest.raises(MeshOffsetError):
+            offset_mesh(V, F, offset_mm=1.0, spacing_mm=0.5, max_voxels=bad)
+        with pytest.raises(MeshOffsetError):
+            offset_mesh(V, F, offset_mm=1.0, spacing_mm=0.5, max_pair_evals=bad)
+
+
+def test_overlapping_and_nested_same_orientation_rejected():
+    V, F = icosphere(5.0, 2)
+    V2, F2 = icosphere(5.0, 2)
+    V2 = V2 + np.array([4.0, 0, 0])
+    with pytest.raises(MeshOffsetError):
+        offset_mesh(np.vstack([V, V2]), np.vstack([F, F2 + len(V)]), offset_mm=1.0, spacing_mm=0.5)
+    V3, F3 = icosphere(2.0, 2)
+    with pytest.raises(MeshOffsetError):
+        offset_mesh(np.vstack([V, V3]), np.vstack([F, F3 + len(V)]), offset_mm=1.0, spacing_mm=0.5)
+    # hốc (vỏ trong ngược hướng) hợp lệ: offset nở ra thu nhỏ hốc
+    r = offset_mesh(np.vstack([V, V3]), np.vstack([F, F3[:, ::-1] + len(V)]), offset_mm=0.5, spacing_mm=0.4)
+    assert r.is_closed and r.euler_characteristic == 4
+
+
+def test_ray_through_vertices_is_correct():
+    # bát diện đều: tia dọc trục đi qua đúng đỉnh khi lưới trùng đỉnh; phải đúng hoặc raise, không sai âm thầm
+    r0 = 5.0
+    V = np.array([[r0, 0, 0], [-r0, 0, 0], [0, r0, 0], [0, -r0, 0], [0, 0, r0], [0, 0, -r0]], float)
+    F = np.array([[0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4], [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5]])
+    for s in (0.5, 0.25, 0.4, 0.5):
+        res = offset_mesh(V, F, offset_mm=1.0, spacing_mm=s)
+        assert res.max_vertex_phi_error_mm <= res.vertex_phi_error_bound_mm + 1e-6
+        assert res.euler_characteristic == 2
+
+
+def test_box_has_no_degenerate_faces_after_weld():
+    V, F = box((5.0, 3.0, 2.0))
+    res = offset_mesh(V, F, offset_mm=1.5, spacing_mm=0.5)
+    assert res.n_degenerate_faces == 0 and res.is_closed and res.euler_characteristic == 2
+    assert np.max(np.abs(sdf_box(res.vertices, (5.0, 3.0, 2.0)) - 1.5)) <= 0.5
