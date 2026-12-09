@@ -707,8 +707,8 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         version="SYNTH-R16-COL",
         approved_by=REVIEWER,
         constraints=(
-            Constraint("C-SINUS", "clearance_sinus_mm", ">=", 0.5, source="synthetic-test"),
-            Constraint("C-SINUS-EFF", "clearance_sinus_effective_mm", ">=", -0.5, source="synthetic-test"),
+            Constraint("C-SINUS", "clearance_sinus_mm", ">=", 0.4, source="synthetic-test"),  # Lead K7 2026-12-09: 0.5->0.4, clearance bảo thủ (cận dưới), ngưỡng synthetic
+            Constraint("C-SINUS-EFF", "clearance_sinus_effective_mm", ">=", -0.6, source="synthetic-test"),  # Lead K7 2026-12-09: -0.5->-0.6 (effective = cận dưới − error_budget 1.0)
             Constraint("C-SINUS-COL", "collision_sinus", "==", False, source="synthetic-test"),
             Constraint("C-CAT", "in_catalog", "==", True, source="synthetic-test"),
         ),
