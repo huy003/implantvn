@@ -24,10 +24,19 @@ from tests.margin_line_meshes import (
 )
 
 
+def trace(V, F, cp, p, **kw):
+    kw.setdefault("axis", [0, 0, 1])
+    kw.setdefault("axis_origin", [0, 0, 0])
+    return trace_margin_line(V, F, cp, p, **kw)
+
+
+_EXTRA = dict(min_perimeter_mm=20.0, max_perimeter_mm=45.0, max_angle_excess=0.05, ridge_dev_flag_mm=0.5)
+
+
 def bsr_params(**kw):
     d = dict(snap_radius_mm=0.25, c_chain=2.875, c_pair=1 / 128, c_single=0.001, used_edge_penalty=100.0,
              subdivision_max_edge_mm=None, h_convention="sum", area_mode="meyer_mixed", cost_model="bsr",
-             max_control_distance_mm=0.3, max_faces=3_000_000)
+             max_control_distance_mm=0.3, max_faces=3_000_000, **_EXTRA)
     d.update(kw)
     return MarginParams(**d)
 
@@ -35,7 +44,7 @@ def bsr_params(**kw):
 def dc_params(**kw):
     d = dict(snap_radius_mm=0.45, c_chain=0.02, c_pair=0.0, c_single=0.0, used_edge_penalty=1.0,
              subdivision_max_edge_mm=None, h_convention="mean", area_mode="meyer_mixed", cost_model="dentcraft",
-             max_control_distance_mm=0.3, max_faces=3_000_000)
+             max_control_distance_mm=0.3, max_faces=3_000_000, **_EXTRA)
     d.update(kw)
     return MarginParams(**d)
 
@@ -111,7 +120,7 @@ def test_path_follows_shoulder_ridge_within_mesh_bound(model, h, aligned):
     p = bsr_params() if model == "bsr" else dc_params()
     cp = ring_points(5.0, 3.0, 4, z_off=0.1)  # click lệch 0.1 mm khỏi gờ
     p = dataclasses.replace(p, max_control_distance_mm=0.5)
-    r = trace_margin_line(V, F, cp, p)
+    r = trace(V, F, cp, p)
     d = dist_to_margin(r.points)
     assert d.max() <= h  # cận: một khoảng lưới (đỉnh gờ rời rạc nằm trong <= h/2; chừa dung sai lát cắt)
     # chiều dài đa giác nội tiếp trên vòng bán kính 5 (chu vi thật 2*pi*5)
@@ -125,7 +134,7 @@ def test_path_follows_groove(model):
     V, F = stump_with_groove(h, int(round(2 * math.pi * 5 / h)), half_width=0.5)
     p = bsr_params() if model == "bsr" else dc_params()
     cp = ring_points(4.5, 3.0, 4)  # đáy rãnh r - depth = 4.5
-    r = trace_margin_line(V, F, cp, dataclasses.replace(p, max_control_distance_mm=0.5))
+    r = trace(V, F, cp, dataclasses.replace(p, max_control_distance_mm=0.5))
     z = r.points[:, 2]
     assert np.all(np.abs(z - 3.0) <= 0.5 + h)  # nằm trong rãnh (nửa rộng 0.5) cộng một khoảng lưới
 
@@ -133,14 +142,14 @@ def test_path_follows_groove(model):
 def test_noise_still_within_two_mesh_spacings():
     h = 0.2
     V, F = stump_with_shoulder(h, 160, noise=0.01, seed=5)
-    r = trace_margin_line(V, F, ring_points(5.0, 3.0), dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
+    r = trace(V, F, ring_points(5.0, 3.0), dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
     assert dist_to_margin(r.points).max() <= 2 * h
 
 
 def test_snap_moves_offset_click_to_ridge_vertex():
     V, F = stump_with_shoulder(0.1, 320, aligned=True)
     cp = ring_points(5.0, 3.0, 4, z_off=0.15)
-    r = trace_margin_line(V, F, cp, bsr_params())
+    r = trace(V, F, cp, bsr_params())
     zs = V[r.snapped_vertex_ids, 2]
     assert np.all(np.abs(zs - 3.0) <= 0.1)  # snap về gờ trong bán kính 0.25
 
@@ -150,19 +159,19 @@ def test_two_and_one_control_points():
     V, F = stump_with_shoulder(h, 160)
     cp2 = np.array([[5.0, 0, 3.0], [-5.0, 0, 3.0]])
     p = dataclasses.replace(bsr_params(), max_control_distance_mm=0.5)
-    r2 = trace_margin_line(V, F, cp2, p)
+    r2 = trace(V, F, cp2, p)
     assert dist_to_margin(r2.points).max() <= h
-    r1 = trace_margin_line(V, F, cp2[:1], p, axis=[0, 0, 1])
+    r1 = trace(V, F, cp2[:1], p)
     assert dist_to_margin(r1.points).max() <= h
-    with pytest.raises(MarginLineError):
-        trace_margin_line(V, F, cp2[:1], p)  # thiếu axis
+    with pytest.raises(TypeError):
+        trace_margin_line(V, F, cp2[:1], p)  # thiếu axis/axis_origin (bắt buộc)
 
 
 def test_control_vertex_ids_equivalent_to_points():
     V, F = stump_with_shoulder(0.2, 160, aligned=True)
     cp = ring_points(5.0, 3.0)
-    r = trace_margin_line(V, F, cp, bsr_params())
-    r2 = trace_margin_line(V, F, None, bsr_params(), control_vertex_ids=r.snapped_vertex_ids)
+    r = trace(V, F, cp, bsr_params())
+    r2 = trace(V, F, None, bsr_params(), control_vertex_ids=r.snapped_vertex_ids)
     assert r2.vertex_ids.tolist() == r.vertex_ids.tolist() or set(r2.vertex_ids) == set(r.vertex_ids)
 
 
@@ -171,8 +180,8 @@ def test_deterministic_and_provenance():
     V, F = stump_with_shoulder(0.25, 128, noise=0.005, seed=1)
     cp = ring_points(5.0, 3.0)
     p = dataclasses.replace(bsr_params(), max_control_distance_mm=0.5)
-    a = trace_margin_line(V, F, cp, p)
-    b = trace_margin_line(V.copy(), F.copy(), cp.copy(), p)
+    a = trace(V, F, cp, p)
+    b = trace(V.copy(), F.copy(), cp.copy(), p)
     assert a.vertex_ids.tolist() == b.vertex_ids.tolist()
     assert a.length_mm == b.length_mm
     assert a.provenance["input_mesh_sha256"] == b.provenance["input_mesh_sha256"]
@@ -198,7 +207,7 @@ def test_subdivision_preserves_geometry_and_bounds_edges():
 def test_trace_with_subdivision_runs():
     V, F = stump_with_shoulder(0.3, 100)
     p = dataclasses.replace(bsr_params(), subdivision_max_edge_mm=0.15, max_control_distance_mm=0.5)
-    r = trace_margin_line(V, F, ring_points(5.0, 3.0), p)
+    r = trace(V, F, ring_points(5.0, 3.0), p)
     assert r.provenance["n_subdivision_vertices_added"] > 0 and r.n_original_vertices == len(V)
     assert dist_to_margin(r.points).max() <= 0.3
 
@@ -212,7 +221,7 @@ def test_missing_or_bad_params_raise():
     for kw in (dict(snap_radius_mm=0.0), dict(snap_radius_mm=float("nan")), dict(used_edge_penalty=0.5),
                dict(h_convention="x"), dict(cost_model="x"), dict(area_mode="x"), dict(max_faces=0)):
         with pytest.raises(MarginLineError):
-            trace_margin_line(V, F, cp, bsr_params(**kw))
+            trace(V, F, cp, bsr_params(**kw))
     assert issubclass(MarginLineError, MeshError)
 
 
@@ -221,15 +230,15 @@ def test_point_outside_mesh_and_nan():
     cp = ring_points(5.0, 3.0)
     cp[2] = [9.0, 0.0, 3.0]
     with pytest.raises(MarginLineError, match="ngoài mesh"):
-        trace_margin_line(V, F, cp, bsr_params())
+        trace(V, F, cp, bsr_params())
     cp = ring_points(5.0, 3.0)
     cp[1, 0] = np.nan
     with pytest.raises(MarginLineError):
-        trace_margin_line(V, F, cp, bsr_params())
+        trace(V, F, cp, bsr_params())
     V2 = V.copy()
     V2[10, 0] = np.nan
     with pytest.raises(MeshError):
-        trace_margin_line(V2, F, ring_points(5.0, 3.0), bsr_params())
+        trace(V2, F, ring_points(5.0, 3.0), bsr_params())
 
 
 def test_open_mesh_control_on_boundary_fails_but_open_elsewhere_ok():
@@ -237,13 +246,13 @@ def test_open_mesh_control_on_boundary_fails_but_open_elsewhere_ok():
     # mở đáy: bỏ các mặt chứa đỉnh 0 (cực dưới) -> lỗ ở đáy, xa gờ
     keep = ~np.any(F == 0, axis=1)
     F_open = F[keep]
-    r = trace_margin_line(V, F_open, ring_points(5.0, 3.0), dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
-    assert r.provenance["normal_orientation"] == "unverified_open"
+    r = trace(V, F_open, ring_points(5.0, 3.0), dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
+    assert r.provenance["normal_orientation"].startswith("outward")
     # điểm điều khiển ngay trên vòng biên lỗ -> từ chối
     ring0 = np.unique(F[~keep])
     ring0 = ring0[ring0 != 0]
     with pytest.raises(MarginLineError, match="biên"):
-        trace_margin_line(V, F_open, None, bsr_params(), control_vertex_ids=ring0[[0, 10, 20]])
+        trace(V, F_open, None, bsr_params(), control_vertex_ids=ring0[[0, 10, 20]])
 
 
 def test_nonmanifold_in_used_component_fails():
@@ -252,7 +261,7 @@ def test_nonmanifold_in_used_component_fails():
     V = np.vstack([V, [[0.0, 0.0, 20.0]]])
     F = np.vstack([F, [F[500, 0], F[500, 1], len(V) - 1]])
     with pytest.raises(MarginLineError, match="non-manifold"):
-        trace_margin_line(V, F, ring_points(5.0, 3.0), dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
+        trace(V, F, ring_points(5.0, 3.0), dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
 
 
 def test_controls_on_different_components_fail_no_path():
@@ -263,7 +272,7 @@ def test_controls_on_different_components_fail_no_path():
     F = np.vstack([F1, F2 + len(V1)])
     cp = np.vstack([ring_points(5.0, 3.0)[:2], [[30.0, 0, 1.0]]])
     with pytest.raises(MarginLineError, match="thành phần"):
-        trace_margin_line(V, F, cp, dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
+        trace(V, F, cp, dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
 
 
 def test_self_touching_loop_rejected():
@@ -273,16 +282,17 @@ def test_self_touching_loop_rejected():
     g = _build_graph(V, F)
     nb = g.indices[g.indptr[0] : g.indptr[1]]
     bnd = np.zeros(len(V), dtype=bool)
+    ax, org = np.array([0, 0, 1.0]), np.zeros(3)
     with pytest.raises(MarginLineError, match="tự cắt"):
-        _validate_loop([0, int(nb[0]), 0, int(nb[1])], g, V, bnd, None, False)
+        _validate_loop([0, int(nb[0]), 0, int(nb[1])], g, V, bnd, ax, org, bsr_params())
     with pytest.raises(MarginLineError):
-        _validate_loop([0, int(nb[0])], g, V, bnd, None, False)
+        _validate_loop([0, int(nb[0])], g, V, bnd, ax, org, bsr_params())
 
 
 def test_dentcraft_requires_three_points():
     V, F = stump_with_shoulder(0.3, 100)
     with pytest.raises(MarginLineError, match=">= 3"):
-        trace_margin_line(V, F, ring_points(5.0, 3.0, 2), dc_params())
+        trace(V, F, ring_points(5.0, 3.0, 2), dc_params())
 
 
 def test_bsr_voronoi_only_fails_closed_when_area_not_positive():
@@ -292,4 +302,97 @@ def test_bsr_voronoi_only_fails_closed_when_area_not_positive():
         pytest.skip("lưới này không có đỉnh diện tích <= 0")
     cp = V[[40, 100, 200]]
     with pytest.raises(MarginLineError, match="độ cong không xác định"):
-        trace_margin_line(V, F, cp, bsr_params(area_mode="bsr_voronoi_only", max_control_distance_mm=0.01))
+        trace(V, F, cp, bsr_params(area_mode="bsr_voronoi_only", max_control_distance_mm=0.01))
+
+
+# ------------------------------------------------------------------ audit K21R: M1-M3, L1-L3
+CP4 = ring_points(5.0, 3.0)
+P05 = dict(max_control_distance_mm=0.5)
+
+
+@pytest.mark.parametrize("model", ["bsr", "dentcraft"])
+def test_flipped_faces_give_same_loop_and_are_reoriented(model):
+    V, F = stump_with_shoulder(0.2, 160)
+    p = dataclasses.replace(bsr_params() if model == "bsr" else dc_params(), **P05)
+    a = trace(V, F, CP4, p)
+    b = trace(V, F[:, ::-1].copy(), CP4, p)
+    assert a.vertex_ids.tolist() == b.vertex_ids.tolist()
+    assert "flipped" in b.provenance["normal_orientation"] and "flipped" not in a.provenance["normal_orientation"]
+    assert mesh_topology_report(b.V, b.F).signed_volume > 0
+    # mesh hở lật: định hướng theo thông lượng quanh trục
+    keep = ~np.any(F == 0, axis=1)
+    c = trace(V, F[keep][:, ::-1].copy(), CP4, p)
+    assert c.vertex_ids.tolist() == a.vertex_ids.tolist() and "flipped" in c.provenance["normal_orientation"]
+
+
+def test_wrong_axis_one_point_raises():
+    V, F = stump_with_shoulder(0.2, 160)
+    p = dataclasses.replace(bsr_params(), **P05)
+    for ax in ([1, 0, 0], [0, 1, 0], [1, 1, 1]):
+        with pytest.raises(MarginLineError):
+            trace(V, F, CP4[:1], p, axis=ax)
+    # tâm trục sai (trục lệch khỏi trụ): vòng không bao quanh trục -> lỗi
+    with pytest.raises(MarginLineError):
+        trace(V, F, CP4, p, axis_origin=[20.0, 0, 0])
+
+
+def test_loop_validation_uses_user_axis_not_loop_centroid():
+    V, F = stump_with_shoulder(0.2, 160)
+    p = dataclasses.replace(bsr_params(), **P05)
+    r = trace(V, F, CP4, p)
+    assert r.length_mm == pytest.approx(2 * math.pi * 5, rel=0.03)
+    with pytest.raises(MarginLineError, match="quấn"):
+        trace(V, F, CP4, p, axis=[1, 0, 0])
+
+
+def test_clustered_and_scrambled_controls_raise():
+    V, F = stump_with_shoulder(0.2, 160)
+    cl = np.array([[5 * math.cos(t), 5 * math.sin(t), 3.0] for t in (0.0, 0.05, 0.1)])
+    for p in (bsr_params(), dc_params()):
+        p = dataclasses.replace(p, **P05)
+        with pytest.raises(MarginLineError):
+            trace(V, F, cl, p)
+        with pytest.raises(MarginLineError):
+            trace(V, F, CP4[[0, 2, 1, 3]], p)
+
+
+def test_perimeter_and_angle_params_enforced():
+    V, F = stump_with_shoulder(0.2, 160)
+    p = dataclasses.replace(bsr_params(), **P05)
+    with pytest.raises(MarginLineError, match="chu vi"):
+        trace(V, F, CP4, dataclasses.replace(p, min_perimeter_mm=40.0, max_perimeter_mm=50.0))
+    with pytest.raises(MarginLineError):
+        dataclasses.replace(p, min_perimeter_mm=30.0, max_perimeter_mm=20.0).validate()
+    with pytest.raises(MarginLineError):
+        dataclasses.replace(p, max_angle_excess=-0.1).validate()
+
+
+def test_one_and_two_points_on_clean_stump_now_work_or_fail_closed():
+    V, F = stump_with_shoulder(0.2, 160)
+    p = dataclasses.replace(bsr_params(), **P05)
+    ok = 0
+    for cp in (CP4[:2], CP4[:1]):
+        try:
+            r = trace(V, F, cp, p)
+            assert dist_to_margin(r.points).max() <= 0.2
+            ok += 1
+        except MarginLineError:
+            pass
+    assert ok >= 1  # ít nhất nhánh 2 điểm (đã chặn đỉnh đoạn đi) dùng được trên trụ sạch
+
+
+def test_quality_flags():
+    V, F = stump_with_shoulder(0.2, 160)
+    p = dataclasses.replace(bsr_params(), **P05)
+    r = trace(V, F, CP4, p)
+    assert r.quality["flag_far_from_high_curvature"] is False
+    assert r.quality["flag_loop_touches_hole_ring"] is False and r.quality["min_dist_to_boundary_mm"] is None
+    # lỗ ngay trên gờ -> đường vòng quanh lỗ phải bị cờ
+    cen = V[F].mean(axis=1)
+    ang = np.arctan2(cen[:, 1], cen[:, 0])
+    hole = (np.hypot(cen[:, 0], cen[:, 1]) > 4.9) & (np.abs(cen[:, 2] - 3.0) < 0.35) & (ang > 0.5) & (ang < 0.7)
+    r2 = trace(V, F[~hole], CP4, p)
+    assert r2.quality["flag_loop_touches_hole_ring"] is True and r2.quality["min_dist_to_boundary_mm"] is not None
+    # đường vòng quanh lỗ lệch khỏi vùng |H| cao ~0.4 mm: ngưỡng cờ nhỏ hơn -> cờ lệch bật
+    r3 = trace(V, F[~hole], CP4, dataclasses.replace(p, ridge_dev_flag_mm=0.2))
+    assert r3.quality["max_dist_to_high_curvature_mm"] > 0.2 and r3.quality["flag_far_from_high_curvature"] is True

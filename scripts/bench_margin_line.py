@@ -24,7 +24,8 @@ SEEDS = (0, 1, 2, 3, 4)
 
 def params(name: str) -> MarginParams:
     base = dict(c_pair=1 / 128, c_single=0.001, used_edge_penalty=100.0, subdivision_max_edge_mm=None,
-                max_control_distance_mm=0.5, max_faces=4_000_000)
+                max_control_distance_mm=0.5, max_faces=4_000_000, min_perimeter_mm=20.0,
+                max_perimeter_mm=45.0, max_angle_excess=0.05, ridge_dev_flag_mm=0.5)
     if name == "bsr_sum_mixed":
         return MarginParams(snap_radius_mm=0.25, c_chain=2.875, h_convention="sum", area_mode="meyer_mixed",
                             cost_model="bsr", **base)
@@ -48,7 +49,7 @@ def run_case(name, h, noise, seed):
     cp = np.array([[R_LOW * math.cos(a), R_LOW * math.sin(a), Z_M + rs.uniform(-0.1, 0.1)] for a in ang])
     t = time.perf_counter()
     try:
-        r = trace_margin_line(V, F, cp, params(name))
+        r = trace_margin_line(V, F, cp, params(name), axis=[0, 0, 1], axis_origin=[0, 0, 0])
     except MarginLineError as exc:
         return None, time.perf_counter() - t, str(exc)[:40]
     dt = time.perf_counter() - t
@@ -56,7 +57,14 @@ def run_case(name, h, noise, seed):
     return (float(d.max()), float(d.mean())), dt, ""
 
 
+DISCLAIMER = (
+    "LƯU Ý: cost_model='bsr' là công thức BSR MÔ PHỎNG LẠI (từ dossier R-G đã kiểm), KHÔNG phải chạy BlueSky; "
+    "dữ liệu synthetic; 'dentcraft' là port numpy chưa so số với bản Rust (không build được offline)."
+)
+
+
 def main():
+    print(DISCLAIMER)
     names = ["bsr_sum_mixed", "bsr_sum_voronoi_only", "bsr_sum_mixed_sub0.1", "dentcraft"]
     print("Độ lệch (mm) tới vòng gờ thật: max trung bình qua %d seed / số ca lỗi fail-closed / thời gian trung vị (s)" % len(SEEDS))
     print("%-24s %5s %7s | %8s %8s %5s %7s" % ("model", "h", "noise", "max_dev", "mean_dev", "fail", "t_med"))
