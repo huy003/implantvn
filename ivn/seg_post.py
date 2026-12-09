@@ -32,6 +32,7 @@ from .geom.grid import GeometryError, LabelMap
 
 __all__ = [
     "SegPostError",
+    "STRUCTURE_ROLES",
     "IslandReport",
     "FillReport",
     "MorphReport",
@@ -62,6 +63,22 @@ def _require_labelmap(lm: object, name: str = "labelmap") -> LabelMap:
             "ndarray trần bị từ chối để chặn lệch lưới."
         )
     return lm
+
+
+STRUCTURE_ROLES = ("hazard", "support")
+
+
+def _require_role(role: object) -> str:
+    """``hazard`` = cấu trúc cần TRÁNH (ống thần kinh, xoang): mất voxel làm khoảng cách tăng giả
+    (báo an toàn giả) -> cấm mọi phép có thể bớt voxel. ``support`` = xương, răng."""
+    if role not in STRUCTURE_ROLES:
+        raise SegPostError(f"structure_role: bắt buộc, chỉ nhận 'hazard' hoặc 'support', nhận {role!r}")
+    return role  # type: ignore[return-value]
+
+
+def _loss_warning(name: str, lost_vox: int, before_vox: int, vv: float, what: str) -> str:
+    pct = 100.0 * lost_vox / before_vox if before_vox else 0.0
+    return f"{name}: {what} làm MẤT {lost_vox * vv:.3f} mm³ ({pct:.2f}% thể tích) của cấu trúc; cần người duyệt."
 
 
 def _require_label(label: object) -> str:
@@ -158,6 +175,7 @@ def filter_islands(
     labelmap: LabelMap,
     label: str,
     *,
+    structure_role: str,
     min_volume_mm3: Optional[float] = None,
     keep_largest_n: Optional[int] = None,
     connectivity: int = 26,
@@ -172,6 +190,12 @@ def filter_islands(
     """
     lm = _require_labelmap(labelmap)
     name = _require_label(label)
+    role = _require_role(structure_role)
+    if role == "hazard":
+        raise SegPostError(
+            f"filter_islands({name!r}): cấu trúc 'hazard' (ống thần kinh/xoang) không được bớt voxel "
+            "(khoảng cách tới nó sẽ tăng giả); chỉ cho phép dilate/close/fill_holes."
+        )
     if (min_volume_mm3 is None) == (keep_largest_n is None):
         raise SegPostError("Phải truyền đúng một trong min_volume_mm3 hoặc keep_largest_n.")
     structure = _structure(connectivity)
@@ -209,6 +233,8 @@ def filter_islands(
     kept_vox = int(sizes[keep].sum())
     if not keep.any():
         warns.append(f"{name}: mọi thành phần đều bị loại (mask kết quả rỗng).")
+    if total - kept_vox > 0:
+        warns.append(_loss_warning(name, total - kept_vox, total, vv, "lọc đảo"))
     rep = IslandReport(
         name, connectivity, crit, crit_val, vv, n, int(keep.sum()), kept_v, rem_v,
         total - kept_vox, total * vv, kept_vox * vv, tuple(warns),
@@ -255,6 +281,7 @@ def fill_holes(
     labelmap: LabelMap,
     label: str,
     *,
+    structure_role: str,
     mode: str = "3d",
     background_connectivity: int = 6,
     max_added_fraction: Optional[float] = None,
@@ -269,6 +296,7 @@ def fill_holes(
     """
     lm = _require_labelmap(labelmap)
     name = _require_label(label)
+    _require_role(structure_role)
     axis = _parse_fill_mode(mode)
     if isinstance(background_connectivity, bool) or background_connectivity not in _CONNECTIVITY_RANK:
         raise SegPostError(f"background_connectivity: chỉ nhận 6, 18 hoặc 26, nhận {background_connectivity!r}")
@@ -303,6 +331,11 @@ def fill_holes(
     warns = []
     if before == 0:
         warns.append(f"{name}: mask rỗng, không có gì để lấp.")
+    if added > 0:
+        warns.append(
+            f"{name}: lấp lỗ THÊM {added} voxel ({added * vv:.3f} mm³, {100.0 * frac:.2f}% thể tích); "
+            "có thể đổi topology (vd khoang kín thật); cần người duyệt."
+        )
     if maxf is not None and frac > maxf:
         warns.append(f"{name}: lấp thêm {frac:.4f} tỉ lệ thể tích, vượt ngưỡng người gọi cấp {maxf:.4f}; cần duyệt.")
     rep = FillReport(name, mode, background_connectivity, before, added, added * vv, frac, tuple(warns))
@@ -346,6 +379,8 @@ def morph(
     label: str,
     op: str,
     radius_mm: float,
+    *,
+    structure_role: str,
 ) -> Tuple[LabelMap, MorphReport]:
     """Giãn/co/mở/đóng bằng cầu vật lý bán kính ``radius_mm`` (mm), đúng với spacing dị hướng.
 
@@ -356,8 +391,13 @@ def morph(
     """
     lm = _require_labelmap(labelmap)
     name = _require_label(label)
+    role = _require_role(structure_role)
     if op not in _MORPH_OPS:
         raise SegPostError(f"op: chỉ nhận {_MORPH_OPS}, nhận {op!r}")
+    if role == "hazard" and op in ("erode", "open"):
+        raise SegPostError(
+            f"morph({name!r}, {op!r}): cấu trúc 'hazard' không được bớt voxel; chỉ cho dilate/close."
+        )
     r_mm = _positive_finite(radius_mm, "radius_mm")
     sp = _array_spacing_kji(lm)
     st, rv = _ellipsoid_structure(r_mm, sp)
@@ -382,10 +422,18 @@ def morph(
         out[bb] = res
     elif before == 0:
         warns.append(f"{name}: mask rỗng.")
+    vv = _voxel_volume_mm3(lm)
+    if role == "hazard":
+        # close có thể mòn ở biên FOV (border_value=0): hazard luôn phải ⊇ mask gốc.
+        lost = int(np.count_nonzero(lm.data & ~out))
+        if lost:
+            out |= lm.data
+            warns.append(f"{name}: {lost} voxel biên FOV bị mòn bởi {op}; đã khôi phục (hazard không được bớt).")
     after = int(np.count_nonzero(out))
     added = int(np.count_nonzero(out & ~lm.data))
     removed = int(np.count_nonzero(lm.data & ~out))
-    vv = _voxel_volume_mm3(lm)
+    if removed:
+        warns.append(_loss_warning(name, removed, before, vv, op))
     rep = MorphReport(
         name, op, r_mm, tuple(int(s) for s in st.shape), rv, before, after, added, removed,
         before * vv, after * vv, tuple(warns),

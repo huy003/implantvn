@@ -92,6 +92,13 @@ VALID_DEVICES: frozenset[str] = frozenset({"auto", "cpu", "cuda", "mps"})
 RESOLVED_DEVICES: frozenset[str] = frozenset({"cpu", "cuda", "mps"})
 VALID_BACKENDS: frozenset[str] = frozenset({"nnunet_cli", "slicer_headless"})
 ISLAND_FILTER_EXCLUDED_LABELS: frozenset[int] = frozenset({5})
+HAZARD_LABEL_NAME_PARTS: tuple[str, ...] = ("canal", "nerve", "sinus")
+
+
+def _is_hazard_label_name(name: str) -> bool:
+    """Cấu trúc cần tránh (ống thần kinh, xoang) nhận diện theo TÊN; không bao giờ bị bớt voxel."""
+    low = name.lower()
+    return any(part in low for part in HAZARD_LABEL_NAME_PARTS)
 CACHE_SCHEMA_VERSION: str = "seg_runner.v1"
 REVIEW_STATUS_DRAFT_AI: str = "draft_ai"
 SINUS_NOT_SEGMENTED_WARNING: str = (
@@ -1442,20 +1449,37 @@ def apply_island_filter(
     new_labels: dict[str, LabelMap] = {}
     reports: dict[str, Any] = {}
     filtered: list[str] = []
-    excluded_names = {n for i, n in result.label_ids.items() if i in ISLAND_FILTER_EXCLUDED_LABELS}
+    new_warnings: list[str] = []
+    # Fail closed: bảng nhãn phải nhất quán với bảng DentalSegmentator và phủ mọi nhãn.
+    ids_by_name: dict[str, int] = {}
+    for lid, nm in result.label_ids.items():
+        if lid in DENTAL_SEGMENTATOR_LABELS and DENTAL_SEGMENTATOR_LABELS[lid] != nm:
+            raise SegmentationError(
+                f"label_ids mâu thuẫn: id {lid} = {nm!r}, bảng chuẩn = {DENTAL_SEGMENTATOR_LABELS[lid]!r}"
+            )
+        ids_by_name[nm] = lid
+    for name in result.labels:
+        if name not in ids_by_name:
+            raise SegmentationError(f"Nhãn {name!r} không có trong label_ids; không thể xác định an toàn (fail closed).")
     for name, lm in result.labels.items():
-        if name in excluded_names:
+        hazard = _is_hazard_label_name(name) or ids_by_name[name] in ISLAND_FILTER_EXCLUDED_LABELS
+        if hazard:
             new_labels[name] = lm
             continue
         try:
-            new_lm, rep = filter_islands(lm, name, min_volume_mm3=min_volume_mm3, connectivity=connectivity)
+            new_lm, rep = filter_islands(
+                lm, name, structure_role="support", min_volume_mm3=min_volume_mm3, connectivity=connectivity
+            )
         except (SegPostError, GeometryError) as exc:
             raise SegmentationError(f"Island filter failed for {name!r}: {exc}") from exc
         new_labels[name] = new_lm
         reports[name] = rep.to_dict()
         filtered.append(name)
+        if rep.removed_voxels:
+            new_warnings.extend(rep.warnings)
     meta = dict(result.metadata)
     meta["island_filtered_labels"] = sorted(filtered)
+    meta["warnings"] = list(meta.get("warnings", [])) + new_warnings
     meta["island_filter_reports"] = reports
     meta["island_filter_params"] = {"min_volume_mm3": float(min_volume_mm3), "connectivity": connectivity}
     meta["voxel_counts"] = {n: int(np.count_nonzero(l.data)) for n, l in new_labels.items()}
