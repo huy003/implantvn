@@ -1246,6 +1246,7 @@ def _eval_clearance_optional(
     error_budget_mm: float,
     surface_pts: np.ndarray,
     ijk_pts: np.ndarray,
+    surface_step_mm: float,
 ) -> tuple[float | None, float | None, bool | None, float | None]:
     """Đo clearance/collision qua ``BatchClearanceEvaluator``; mask rỗng / ngoài FOV → ``None``."""
     if evaluator is None or evaluator.is_empty:
@@ -1256,6 +1257,7 @@ def _eval_clearance_optional(
             error_budget_mm=error_budget_mm,
             surface_pts=surface_pts,
             ijk_pts=ijk_pts,
+            surface_step_mm=surface_step_mm,
         )
     except GeometryError:
         return None, None, None, None
@@ -1540,6 +1542,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     error_budget_mm=measurement.error_budget_mm,
                     surface_pts=surf_pts,
                     ijk_pts=ijk_pts,
+                    surface_step_mm=measurement.surface_step_mm,
                 )
                 sinus_res = _eval_clearance_optional(
                     sinus_eval,
@@ -1547,6 +1550,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     error_budget_mm=measurement.error_budget_mm,
                     surface_pts=surf_pts,
                     ijk_pts=ijk_pts,
+                    surface_step_mm=measurement.surface_step_mm,
                 )
                 roots_res = _eval_clearance_optional(
                     roots_eval,
@@ -1554,6 +1558,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     error_budget_mm=measurement.error_budget_mm,
                     surface_pts=surf_pts,
                     ijk_pts=ijk_pts,
+                    surface_step_mm=measurement.surface_step_mm,
                 )
                 containment_vals: list[float | None] = []
                 for sc_spec in prepared_scenarios:

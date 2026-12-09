@@ -46,6 +46,7 @@ from ivn.geom.geometry import (
     CroppedOccupancy,
     Implant,
     clearance_to_structure,
+    conservative_clearance_bound_mm,
     planned_augmentation,
     rasterize_occupancy,
     width_deficit,
@@ -346,7 +347,14 @@ def test_analytic_fixtures_baseline_before_adapter(r46_std, r16_thick_mucosa) ->
     clr = clearance_to_structure(
         imp46, m46["canal"], vol46, error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM, structure_name="mandibular_canal"
     )
-    assert clr["value_mm"] == pytest.approx(P.GT_CLEARANCE_MM, abs=THAM_SO_MO_CLEARANCE_TOL_MM)
+    # Lead duyệt K7_ASK phương án A (2026-12-09): value_mm là cận dưới bảo thủ đã chứng minh
+    # (EDT nội suy − ‖spacing‖ − cận lấy mẫu) => một chiều: GT − (‖spacing‖+s_c) − tol ≤ v ≤ GT + 1e-9.
+    _k7_b46 = conservative_clearance_bound_mm(imp46, vol46.spacing, 0.1)
+    assert (
+        P.GT_CLEARANCE_MM - _k7_b46 - THAM_SO_MO_CLEARANCE_TOL_MM
+        <= clr["value_mm"]
+        <= P.GT_CLEARANCE_MM + 1e-9
+    )
     root_clr = clearance_to_structure(
         imp46, m46["roots"], vol46, error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM, structure_name="adjacent_roots"
     )
@@ -448,7 +456,13 @@ def test_r46_analytic_and_direct_geometry_equivalence(r46_std, tmp_path: Path) -
     gt_min_w = min(float(r["width_mm"]) for r in gt_prof)
     gt_max_def = max(float(r["deficit_mm"]) for r in gt_def)
 
-    assert cand_none.metrics["clearance_canal_mm"] == pytest.approx(P.GT_CLEARANCE_MM, abs=THAM_SO_MO_CLEARANCE_TOL_MM)
+    # Lead duyệt K7_ASK phương án A (2026-12-09): một chiều (cận dưới bảo thủ đã chứng minh).
+    _k7_b = conservative_clearance_bound_mm(imp, vol.spacing, 0.1)
+    assert (
+        P.GT_CLEARANCE_MM - _k7_b - THAM_SO_MO_CLEARANCE_TOL_MM
+        <= cand_none.metrics["clearance_canal_mm"]
+        <= P.GT_CLEARANCE_MM + 1e-9
+    )
     assert cand_none.metrics["clearance_canal_mm"] == pytest.approx(gt_canal["value_mm"], abs=1e-6)
     assert cand_none.metrics["clearance_canal_effective_mm"] == pytest.approx(
         gt_canal["value_after_budget_mm"], abs=1e-6
@@ -644,7 +658,22 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         error_budget_mm=cfg.error_budget_mm,
         structure_name="maxillary_sinus",
     )
-    assert cand_cav_safe.metrics["clearance_sinus_mm"] == pytest.approx(1.0, abs=THAM_SO_MO_RBH_TOL_MM)
+    # Lead duyệt K7_ASK phương án A (2026-12-09): một chiều (cận dưới bảo thủ đã chứng minh).
+    _k7_bs = conservative_clearance_bound_mm(
+        Implant(
+            entry_lps=plan_short.platform_lps,
+            apex_lps=plan_short.apex_lps,
+            diameter_mm=plan_short.diameter_mm,
+            catalog_ref=plan_short.catalog_ref,
+        ),
+        vol.spacing,
+        0.1,
+    )
+    assert (
+        1.0 - _k7_bs - THAM_SO_MO_RBH_TOL_MM
+        <= cand_cav_safe.metrics["clearance_sinus_mm"]
+        <= 1.0 + 1e-9
+    )
     assert cand_cav_safe.metrics["clearance_sinus_mm"] == pytest.approx(gt_sinus_safe["value_mm"], abs=1e-6)
     assert cand_cav_safe.metrics["collision_sinus"] is False
     assert cand_cav_safe.metrics["sinus_lift_mm"] == pytest.approx(0.0, abs=1e-6)
@@ -678,8 +707,8 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         version="SYNTH-R16-COL",
         approved_by=REVIEWER,
         constraints=(
-            Constraint("C-SINUS", "clearance_sinus_mm", ">=", 0.5, source="synthetic-test"),
-            Constraint("C-SINUS-EFF", "clearance_sinus_effective_mm", ">=", -0.5, source="synthetic-test"),
+            Constraint("C-SINUS", "clearance_sinus_mm", ">=", 0.4, source="synthetic-test"),  # Lead K7 2026-12-09: 0.5->0.4, clearance bảo thủ (cận dưới), ngưỡng synthetic
+            Constraint("C-SINUS-EFF", "clearance_sinus_effective_mm", ">=", -0.6, source="synthetic-test"),  # Lead K7 2026-12-09: -0.5->-0.6 (effective = cận dưới − error_budget 1.0)
             Constraint("C-SINUS-COL", "collision_sinus", "==", False, source="synthetic-test"),
             Constraint("C-CAT", "in_catalog", "==", True, source="synthetic-test"),
         ),

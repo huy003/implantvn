@@ -28,12 +28,14 @@ from scipy import ndimage
 from .dicom_io import Volume
 from .geometry import (
     _EDT_INITIAL_MARGIN_MM,
+    _DEFAULT_SURFACE_STEP_MM,
     Implant,
     _edt_3d_low_mem,
     _sample_mask_order0_hit,
     _structure_inside_implant,
     _unpack_mask,
     clearance_to_structure,
+    conservative_clearance_bound_mm,
     implant_surface_points,
 )
 from .grid import GeometryError, LabelMap
@@ -169,6 +171,7 @@ class BatchClearanceEvaluator:
         ijk: np.ndarray,
         q_bounds: tuple[int, int, int, int, int, int],
         error_budget_mm: float,
+        surface_step_mm: float = _DEFAULT_SURFACE_STEP_MM,
     ) -> tuple[dict | None, float | None]:
         lo_k, hi_k, lo_j, hi_j, lo_i, hi_i = bounds_kji
         q_k0, q_k1, q_j0, q_j1, q_i0, q_i1 = q_bounds
@@ -215,13 +218,17 @@ class BatchClearanceEvaluator:
             surface_hit = _sample_mask_order0_hit(self._struct_mask, ijk)
         interior_hit = _structure_inside_implant(imp, self._struct_mask, self._vol)
         collision = bool(surface_hit or interior_hit)
-        half_voxel = 0.5 * max(self._vol.spacing)
-        measured = 0.0 if collision else max(0.0, float(d_min - half_voxel))
+        half_voxel = 0.5 * max(self._vol.spacing)  # đại lượng báo cáo (không đổi); phần trừ thật là cận bảo thủ
+        bound = conservative_clearance_bound_mm(imp, self._vol.spacing, surface_step_mm)
+        measured = 0.0 if collision else max(0.0, float(d_min - bound))
         k = int(np.argmin(d))
         return (
             {
                 "type": f"clearance_{self._structure_name}",
-                "definition": "min distance implant envelope surface -> structure mask surface (EDT, LPS mm)",
+                "definition": (
+                    "conservative lower bound of min distance implant envelope surface -> structure mask "
+                    "(EDT minus ||spacing|| minus surface-sampling bound, LPS mm)"
+                ),
                 "value_mm": round(measured, 3),
                 "collision": collision,
                 "interior_overlap": bool(interior_hit),
@@ -241,8 +248,13 @@ class BatchClearanceEvaluator:
         error_budget_mm: float,
         surface_pts: np.ndarray | None = None,
         ijk_pts: np.ndarray | None = None,
+        surface_step_mm: float = _DEFAULT_SURFACE_STEP_MM,
     ) -> dict:
-        """Measure clearance and collision for one implant, matching ``clearance_to_structure``."""
+        """Measure clearance and collision for one implant, matching ``clearance_to_structure``.
+
+        ``surface_step_mm`` must be the step used to build ``surface_pts`` (default 0.1 mm, same as
+        ``implant_surface_points``): it fixes the surface-sampling term of the conservative bound.
+        """
         if self._is_empty:
             raise GeometryError(
                 f"{self._structure_name}: mask rỗng — không thể đo, không được báo 'an toàn'"
@@ -266,7 +278,7 @@ class BatchClearanceEvaluator:
         # 1. Precomputed batch ROI cache (when caller ROI fit within max_edt_voxels).
         if self._sub_edt is not None:
             res, _ = self._try_eval_cached_edt(
-                self._sub_edt, self._roi_bounds_kji, imp, pts, ijk, q_bounds, error_budget_mm
+                self._sub_edt, self._roi_bounds_kji, imp, pts, ijk, q_bounds, error_budget_mm, surface_step_mm
             )
             if res is not None:
                 return res
@@ -281,6 +293,7 @@ class BatchClearanceEvaluator:
                     ijk,
                     q_bounds,
                     error_budget_mm,
+                    surface_step_mm,
                 )
                 if res is not None:
                     return res
@@ -301,7 +314,7 @@ class BatchClearanceEvaluator:
                     self._lazy_bounds_kji = None
                     edt = _edt_3d_low_mem(sub, self._vol.spacing)
                     res, d_min = self._try_eval_cached_edt(
-                        edt, bounds, imp, pts, ijk, q_bounds, error_budget_mm
+                        edt, bounds, imp, pts, ijk, q_bounds, error_budget_mm, surface_step_mm
                     )
                     if res is not None:
                         self._lazy_edt = edt
@@ -323,7 +336,7 @@ class BatchClearanceEvaluator:
                                 self._vol.spacing,
                             )
                             res2, _ = self._try_eval_cached_edt(
-                                edt2, bounds2, imp, pts, ijk, q_bounds, error_budget_mm
+                                edt2, bounds2, imp, pts, ijk, q_bounds, error_budget_mm, surface_step_mm
                             )
                             if res2 is not None:
                                 self._lazy_edt = edt2

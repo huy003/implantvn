@@ -13,6 +13,7 @@ from scipy import ndimage
 from ivn.geom import phantom as P
 from ivn.geom.dicom_io import Volume, load_series
 from ivn.geom.geometry import (
+    conservative_clearance_bound_mm,
     GeometryError,
     Implant,
     clearance_to_structure,
@@ -25,6 +26,11 @@ from ivn.geom.grid import LabelMap
 from ivn.geom.pipeline import run_case
 
 CFG = dict(min_wall_mm=1.5, error_budget_mm=1.0)  # SYNTHETIC test params, not clinical
+
+
+def _k7_bound(imp, spacing):
+    """K7 (Lead duyệt phương án A, 2026-12-09): value_mm là cận dưới bảo thủ = EDT − ‖spacing‖ − cận lấy mẫu ⇒ một chiều: GT − (‖spacing‖ + s_c) − tol ≤ v ≤ GT + 1e-9."""
+    return conservative_clearance_bound_mm(imp, spacing, 0.1)
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +535,7 @@ def test_matching_labelmap_and_affine_kwargs_match_analytic_ground_truth(std_vol
     # Clearance
     clr = clearance_to_structure(imp, canal_lm, std_vol, error_budget_mm=1.0, structure_name="mandibular_canal")
     assert not clr["collision"]
-    assert clr["value_mm"] == pytest.approx(P.GT_CLEARANCE_MM, abs=0.4)
+    assert P.GT_CLEARANCE_MM - _k7_bound(imp, std_vol.spacing) - 0.4 <= clr["value_mm"] <= P.GT_CLEARANCE_MM + 1e-9
     assert clr["value_after_budget_mm"] == pytest.approx(clr["value_mm"] - 1.0)
 
     clr_kw = clearance_to_structure(
@@ -610,7 +616,7 @@ def test_matching_flipped_acquisition_labelmap_passes(tmp_path, std_vol: Volume,
     bone_lm = LabelMap.from_volume(bone, flipped_vol)
 
     clr = clearance_to_structure(imp, canal_lm, flipped_vol, error_budget_mm=1.0, structure_name="canal")
-    assert clr["value_mm"] == pytest.approx(P.GT_CLEARANCE_MM, abs=0.4)
+    assert P.GT_CLEARANCE_MM - _k7_bound(imp, flipped_vol.spacing) - 0.4 <= clr["value_mm"] <= P.GT_CLEARANCE_MM + 1e-9
     prof = width_profile(bone_lm, flipped_vol, imp, bl_dir_lps=(1, 0, 0), depths_mm=[0, 3, 6])
     for row in prof:
         assert row["axis_in_bone"] is True
@@ -631,7 +637,11 @@ def test_pipeline_run_case_regression_and_analytic_check(std_dir):
     assert res["case_id"] == "IVN-SYNTH-001"
     assert res["data_kind"] == "SYNTHETIC_PHANTOM"
     assert len(res["measurements"]) == 1
-    assert res["measurements"][0]["value_mm"] == pytest.approx(P.GT_CLEARANCE_MM, abs=0.4)
+    assert (
+        P.GT_CLEARANCE_MM - _k7_bound(Implant(**P.IMPLANT), load_series(std_dir).spacing) - 0.4
+        <= res["measurements"][0]["value_mm"]
+        <= P.GT_CLEARANCE_MM + 1e-9
+    )
     assert res["augmentation"]["planned_volume_mm3"] == pytest.approx(P.GT_AUG_MM3, rel=0.05)
     assert all(r["axis_in_bone"] is True and r["width_mm"] is not None for r in res["width_before"])
     assert all(r["deficit_mm"] is not None for r in res["width_before"])
