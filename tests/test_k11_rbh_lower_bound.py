@@ -175,3 +175,30 @@ def test_hand_built_result_has_no_bound():
     )
     assert r.rbh_lower_bound_mm is None
     assert r.sinus_floor_lower_bound_point_lps is None
+
+
+@pytest.mark.parametrize("sp", [(0.5, 0.5, 0.5), (0.3, 0.3, 0.3), (0.3, 0.25, 0.4)])
+@pytest.mark.parametrize(
+    "layers",
+    [
+        [(6.0, 6.5), (8.5, 12.5)],  # thin layer, cavity, bone (K11R2 F4)
+        [(6.0, 6.5), (7.5, 8.0), (9.0, 9.5), (10.5, 13.0)],  # several thin layers
+        [(6.0, 10.0), (11.0, 11.5), (12.5, 13.0)],
+    ],
+)
+def test_protrusion_upper_bound_layers_and_cavities(sp, layers):
+    vol, aff, X = _grid(sp, (0.07 * sp[0], -0.11 * sp[1], 0.23 * sp[2]))
+    z = X[..., 2]
+    bone = np.zeros(z.shape, dtype=bool)
+    for lo, hi in layers:
+        bone |= (z >= lo) & (z <= hi)
+    length, p0 = 12.0, (0.0, 0.0, 5.0)
+    in_bone_len = sum(min(hi, p0[2] + length) - max(lo, p0[2]) for lo, hi in layers)
+    gt_outside = length - in_bone_len  # true length of the cylinder NOT in bone
+    ub = implant_sinus_protrusion_upper_bound_mm(
+        bone, vol, platform_lps=p0, axis_lps=(0, 0, 1.0), length_mm=length,
+        radius_mm=1.5, bone_affine=aff,
+    )
+    assert math.isfinite(ub)
+    assert ub >= gt_outside - 1e-9
+    assert ub <= length + 1e-9

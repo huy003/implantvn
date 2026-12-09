@@ -925,15 +925,22 @@ def implant_sinus_protrusion_upper_bound_mm(
     radius_mm: float,
     bone_affine: np.ndarray | None = None,
 ) -> float:
-    """PROVEN upper bound of the implant length lying outside bone (apex into sinus), mm.
+    """PROVEN upper bound of the implant length NOT enclosed by certified bone, mm.
+
+    Semantics: ``result = length - (total axial length on which the whole cylinder
+    cross-section lies in certified bone)``. It is >= the part of the implant outside true
+    bone, hence >= the apex protrusion into the sinus (any uncertified axial span, wherever
+    it is - thin layers, cavities, air above the crest - counts as "possibly outside bone").
+    Place ``platform_lps`` at the bony crest: air coronal to the crest makes the bound more
+    conservative (larger), never smaller.
 
     Measured on the IMPLANT's own solid cylinder (``platform_lps``, unit ``axis_lps``,
     ``length_mm``, ``radius_mm``), independent of any RBH ray: no lateral-offset or
     axis-alignment tolerance is needed (K11R F1/F2). Result = ``length - t_c`` where ``t_c``
-    is the end of the FIRST axial interval (starting from the crestal bone encountered)
-    on which the whole cylinder cross-section is certified bone, so every cylinder point
-    (including the edge under a sloping floor) is inside bone for ``t <= t_c``. Hence
-    ``result >= L - t*`` for the true bone-contained length ``t*``.
+    is the summed length of axial intervals on which the whole cylinder cross-section is
+    certified bone, so every cylinder point (including the edge under a sloping floor)
+    is inside bone there. Hence
+    ``result >= L - (true bone-contained length)``.
 
     Certification (K11 assumption G): a closed voxel cell with all 8 corner centres in
     ``bone_mask`` lies in true bone (see ``docs/knowledge/K11.md``; cavities/spikes
@@ -1003,18 +1010,16 @@ def implant_sinus_protrusion_upper_bound_mm(
     order = np.argsort(ivl_lo)
     ivl_lo, ivl_hi = ivl_lo[order], ivl_hi[order]
     cur = 0.0
-    t_end = None
+    certified = 0.0
     for lo_v, hi_v in zip(ivl_lo, ivl_hi):
-        if lo_v > cur + 1e-9:
-            t_end = float(lo_v)  # first gap [cur, lo_v]: whole cylinder certified there
-            break
+        if lo_v > cur:
+            certified += float(lo_v) - cur  # gap [cur, lo_v]: whole cylinder certified bone
         cur = max(cur, float(hi_v))
-    if t_end is None:
-        if cur < length - 1e-9:
-            t_end = length
-        else:
-            raise SinusError("no certified bone interval on the implant cylinder — fail closed")
-    out = float(max(0.0, length - (t_end - 1e-9)))
+    if cur < length:
+        certified += length - cur
+    if certified <= 1e-9:
+        raise SinusError("no certified bone interval on the implant cylinder — fail closed")
+    out = float(max(0.0, length - (certified - 1e-9)))
     if not math.isfinite(out):
         raise SinusError("Computed non-finite sinus protrusion bound — fail closed")
     return out + 0.0
