@@ -1,0 +1,10 @@
+# K8R — independent audit (Sonnet) — VERDICT: CHANGES-REQUESTED
+Tests: pytest tests/test_seg_post.py tests/test_seg_runner.py tests/geom = 222 passed; check_portability OK. Probes: /private/tmp/claude-501/s/165320201330/scratchpad/k8_audit/p.py
+OK: volume = |det A| (affine xoay + dị hướng đúng); ngưỡng bằng đúng biên GIỮ; kết nối 6/18/26 đúng (2 voxel chéo: 6->2, 18->2, 26->1); bán kính morph theo mm từng trục đúng (r=3mm, sp 0.5/1/2 -> 6/3/1 voxel); default seg_runner không đổi; review_status luôn draft_ai; K8.md đủ 7 mục, DOI Isensee 10.1038/s41592-020-01008-z đúng, không chép pseudocode BSR.
+Phát hiện:
+1. [HIGH] seg_post không chặn/cảnh báo nhãn nguy hiểm. filter_islands(canal đứt 2 đoạn, keep_largest_n=1) xóa 40 voxel, warnings=() (repro p.py dòng 1). Chỉ apply_island_filter có chặn nhãn 5; gọi trực tiếp thì không. Cần: tham số/danh sách nhãn an toàn (tên chứa canal/nerve/sinus) -> raise SegPostError trừ khi cờ allow_safety_critical=True tường minh, hoặc ít nhất warning bắt buộc trong report.
+2. [HIGH] morph erode/open trên canal 2x2 voxel -> mất 100% (112->0), warnings=() — khoảng cách tới ống tăng giả/vô hạn không báo (repro dòng 2). Cần: warning khi mask kết quả rỗng/mất >X% (X do người gọi cấp), và chặn/cảnh báo erode trên nhãn nguy hiểm.
+3. [MED] apply_island_filter bảo vệ theo ID qua label_ids; nhãn tên "mandibular_canal" mà label_ids thiếu mục 5 vẫn bị lọc (canal -> 0 voxel, p.py "tampered ids"). Nên chặn theo cả tên + fail closed nếu tên không có trong label_ids.
+4. [MED] apply_island_filter không đẩy cảnh báo vào metadata["warnings"] khi lọc làm mất thể tích xương/răng (chỉ nằm trong island_filter_reports); nên gộp cảnh báo và báo tỉ lệ thể tích mất.
+5. [LOW] fill_holes 3D lấp khoang kín trong mask xương (cavity 64 voxel, warnings=() khi không đặt max_added_fraction) — đổi topology; K8.md có nêu giới hạn, nhưng nên luôn ghi cảnh báo khi added>0 ở nhãn xương.
+Không tìm thấy: mất affine/shape, trạng thái review bị đổi, ngưỡng lâm sàng mặc định, vi phạm portability.
