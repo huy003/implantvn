@@ -491,3 +491,76 @@ def test_adapter_mask_missing_makes_combined_none(r46):
     )
     assert c.metrics["clearance_canal_min_effective_mm"] is None  # mask đã cấp nhưng rỗng: không báo an toàn
     assert c.metrics["clearance_canal_path_mm"] is not None
+
+
+# ---------------------------------------------------------------------------
+# 7. K10R: M1 (decide fail closed khi thiếu Constraint) và L1 (mask effective không hợp lệ)
+# ---------------------------------------------------------------------------
+def _decide_with(metrics_cfg, constraints):
+    """Đường thật: planner -> decide (không gọi require_constraints_for trực tiếp)."""
+    from ivn.decision import DecisionConfig, Objective, decide
+    from ivn.decision.model import Candidate
+
+    cand = Candidate("c1", _plan(), _measure(_plan(), metrics_cfg).metrics)
+    cfg = DecisionConfig(
+        version="K10-TEST",
+        constraints=tuple(constraints),
+        objectives=(Objective("clearance_canal_path_mm", "max"),),
+        approved_by=REVIEWER,
+    )
+    return decide([cand], cfg)
+
+
+def test_decide_raises_when_enabled_safety_metrics_have_no_constraint():
+    from ivn.decision.model import DecisionError
+
+    canal = SafetyLinkConfig(canal=CanalSafetyConfig(_straight_canal()))
+    other = [Constraint("X", "in_catalog", "==", True, source="synthetic-test")]
+    with pytest.raises(DecisionError):
+        _decide_with(canal, other)
+    drill = SafetyLinkConfig(canal=CanalSafetyConfig(
+        _straight_canal(), DrillSafetyConfig(SLEEVE, DrillKitSpec(3.0))))
+    only_body = [
+        Constraint("B", "clearance_canal_path_mm", ">=", 0.5, source="synthetic-test"),
+        Constraint("B2", "clearance_canal_path_effective_mm", ">=", 0.5, source="synthetic-test"),
+        Constraint("M", "clearance_canal_min_effective_mm", ">=", 0.5, source="synthetic-test"),
+    ]
+    with pytest.raises(DecisionError) as ei:
+        _decide_with(drill, only_body)  # thiếu Constraint mũi khoan
+    assert "clearance_drill_canal" in str(ei.value)
+    pairs = SafetyLinkConfig(pairs=PairSafetyConfig((_solid("n", (12.0, 0.0, 0.0)),), 3.0, 20.0))
+    with pytest.raises(DecisionError):
+        _decide_with(pairs, other)
+    # đủ Constraint -> chạy được
+    full = only_body + [
+        Constraint("D1", "clearance_drill_canal_mm", ">=", 0.5, source="synthetic-test"),
+        Constraint("D2", "clearance_drill_canal_effective_mm", ">=", 0.5, source="synthetic-test"),
+    ]
+    res = _decide_with(drill, full)
+    assert "c1" in res.rejected  # mũi khoan va chạm -> bị loại bởi Constraint
+
+
+def test_decide_unchanged_without_safety_metrics():
+    from ivn.decision import DecisionConfig, Objective, decide
+    from ivn.decision.model import Candidate
+
+    cand = Candidate("c1", _plan(), {"in_catalog": True, "estimated_cost_vnd": 1})
+    cfg = DecisionConfig(
+        version="K10-TEST",
+        constraints=(Constraint("X", "in_catalog", "==", True, source="synthetic-test"),),
+        objectives=(Objective("estimated_cost_vnd", "min"),),
+        approved_by=REVIEWER,
+    )
+    assert decide([cand], cfg).presented == ["c1"]
+
+
+def test_mask_effective_validation():
+    cfg = SafetyLinkConfig(canal=CanalSafetyConfig(_straight_canal()))
+    for bad in (True, "1.0", [1.0]):
+        with pytest.raises(SafetyLinkError):
+            _measure(_plan(), cfg, mask_canal_supplied=True, mask_canal_effective_mm=bad)
+    for nf in (float("nan"), float("inf"), float("-inf")):
+        m = _measure(_plan(), cfg, mask_canal_supplied=True, mask_canal_effective_mm=nf).metrics
+        assert m["clearance_canal_min_effective_mm"] is None  # không để NaN/inf chui vào min
+    ok = _measure(_plan(), cfg, mask_canal_supplied=True, mask_canal_effective_mm=np.float64(0.3)).metrics
+    assert ok["clearance_canal_min_effective_mm"] == pytest.approx(0.3)

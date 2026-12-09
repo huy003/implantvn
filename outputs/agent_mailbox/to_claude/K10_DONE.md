@@ -22,3 +22,8 @@ Metric (ngoài CANONICAL_METRIC_NAMES cũ): `clearance_canal_path_mm/_effective_
 
 ## Giới hạn
 Chỉ `CanalPath` (đường từ mask do caller tạo + bác sĩ xác nhận); mũi khoan là bao ngoài (chưa mô hình nón, đường kính kit thật); cặp chỉ với implant đã cố định (chưa candidate–candidate), thân một đường kính; chưa dùng cho xoang; chưa ca thật/Windows. BSR: chỉ xác nhận cảnh báo "độ sâu khoan > mũi khoan" và nhóm kiểm tra thần kinh cùng widget implant; công thức/ngưỡng không xác minh, không dùng; không có key coverage để mark.
+
+## K10R fix (M1/L1)
+- M1: `decide()` (ivn/decision/engine.py) raise `DecisionError` nếu ứng viên mang metric an toàn opt-in mà thiếu Constraint tương ứng (qua `require_constraints_for`). Test đường thật `test_decide_raises_when_enabled_safety_metrics_have_no_constraint` (canal, drill, pairs).
+- L1: mask_canal_effective_mm bool/kiểu lạ -> raise; NaN/±inf -> None (không đo được) -> tổng hợp None.
+- Pytest toàn bộ: 1898 passed, 0 failed; portability OK.

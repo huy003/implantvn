@@ -255,7 +255,17 @@ def measure_safety(
         path = config.canal.path
         eff_sources: list = []
         if mask_canal_supplied:
-            eff_sources.append(None if mask_canal_effective_mm is None else float(mask_canal_effective_mm))
+            # None hoặc không hữu hạn (NaN/±inf) = "mask không đo được" (khớp _clean_float của adapter)
+            # -> tổng hợp là None. bool/chuỗi/kiểu lạ -> raise (lỗi lập trình, không đoán).
+            mval: Optional[float] = None
+            if mask_canal_effective_mm is not None:
+                if isinstance(mask_canal_effective_mm, _BOOL_TYPES) or not isinstance(mask_canal_effective_mm, _REAL):
+                    raise SafetyLinkError(
+                        "mask_canal_effective_mm: cần số thực hoặc None, nhận %r" % (mask_canal_effective_mm,)
+                    )
+                fv = float(mask_canal_effective_mm)
+                mval = fv if math.isfinite(fv) else None
+            eff_sources.append(mval)
 
         # 1. thân implant ↔ đường ống (cận dưới bảo thủ, KHÔNG dùng clearance_estimate_mm)
         try:
