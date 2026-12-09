@@ -122,6 +122,13 @@
         "$ref": "#/$defs/candidate_spec"
       }
     },
+    "implant_sites": {
+      "type": "array",
+      "description": "Tùy chọn (K14): các vị trí implant cho bảng báo cáo; thiếu thì báo cáo lấy từ phương án được chọn hoặc implant.",
+      "items": {
+        "$ref": "#/$defs/site_plan_spec"
+      }
+    },
     "options": {
       "type": "array",
       "items": {
@@ -570,7 +577,17 @@
             "boolean",
             "null"
           ]
-        }
+        },
+          "registration_stability": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/registration_stability_spec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
       },
       "if": {
         "not": {
@@ -1159,6 +1176,41 @@
           ],
           "minimum": 0
         },
+        "manufacturer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "abutment": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "drill_depth_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "longest_drill_length_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "sleeve_ref": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
         "catalog_ref": {
           "type": [
             "string",
@@ -1196,6 +1248,41 @@
       "properties": {
         "review_status": {
           "$ref": "#/$defs/measurement_review_status"
+        },
+        "manufacturer": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "abutment": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "drill_depth_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "longest_drill_length_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "sleeve_ref": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
         },
         "catalog_ref": {
           "type": [
@@ -1285,6 +1372,12 @@
                 "type": "null"
               },
               "graft_volume_mm3": {
+                "type": "null"
+              },
+              "drill_depth_mm": {
+                "type": "null"
+              },
+              "longest_drill_length_mm": {
                 "type": "null"
               }
             }
@@ -1963,6 +2056,166 @@
             "null"
           ],
           "minLength": 1
+        },
+          "constraints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/constraint_spec"
+            }
+          }
+      }
+    },
+    "constraint_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "metric",
+        "op",
+        "value",
+        "source"
+      ],
+      "description": "Ràng buộc người dùng đã dùng khi quyết định (bản sao của ivn.decision.model.Constraint) để báo cáo hiển thị ngưỡng; không có ngưỡng mặc định.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "metric": {
+          "type": "string",
+          "minLength": 1
+        },
+        "op": {
+          "enum": [
+            "<=",
+            ">=",
+            "<",
+            ">",
+            "==",
+            "!="
+          ]
+        },
+        "value": {
+          "type": [
+            "number",
+            "boolean",
+            "string"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "registration_stability_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stable"
+      ],
+      "description": "Kết quả ivn.reg_stability (K13), tùy chọn. stable=null nghĩa là không kiểm/không tính được.",
+      "properties": {
+        "stable": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "n_starts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max_translation_dev_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max_rotation_dev_deg": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "max_poi_dev_mm": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "site_plan_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fdi",
+        "plan"
+      ],
+      "description": "Một vị trí implant trong báo cáo K14: FDI + kế hoạch + chỉ số an toàn đã đo (metrics có thể chứa null = không tính được).",
+      "properties": {
+        "fdi": {
+          "enum": [
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            31,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            48
+          ]
+        },
+        "option_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "plan": {
+          "$ref": "#/$defs/implant_plan"
+        },
+        "metrics": {
+          "$ref": "#/$defs/metrics_map"
         }
       }
     },
