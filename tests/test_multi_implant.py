@@ -200,7 +200,7 @@ def test_gjk_vs_bruteforce_200_pairs():
     assert n_sep >= 100 and n_over >= 5
     errs = np.asarray(errs)
     assert errs.min() > -1e-9  # GJK chính xác không thể lớn hơn mẫu rời rạc (cận trên)
-    assert errs.max() < 0.35  # sai số rời rạc hóa của brute (bước mẫu ~0.3-0.5 mm)
+    assert errs.max() < 0.05  # sai số rời rạc hóa của brute (đo thực tế max ~8e-3 mm)
 
 
 def test_performance_8_implants():
