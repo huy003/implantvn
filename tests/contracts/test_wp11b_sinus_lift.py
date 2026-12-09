@@ -266,10 +266,21 @@ def test_sinus_lift_stub_contract_zero_clinical_thresholds_and_py39_dataclasses(
         "not_a_biological_prediction",
         "note",
         "frame",
+        "residual_bone_height_display_mm",  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        "rbh_lower_bound_mm",  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        "rbh_lower_bound_after_budget_mm",  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        "sinus_floor_lower_bound_point_lps",  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     )
     for name, f in res_fields.items():
         if name == "frame":
             assert f.default == "CBCT_LPS"
+        elif name in (  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+            "residual_bone_height_display_mm",
+            "rbh_lower_bound_mm",
+            "rbh_lower_bound_after_budget_mm",
+            "sinus_floor_lower_bound_point_lps",
+        ):
+            assert f.default is None
         else:
             assert f.default is dataclasses.MISSING
             assert f.default_factory is dataclasses.MISSING

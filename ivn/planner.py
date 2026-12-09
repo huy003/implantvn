@@ -11,7 +11,7 @@ Tuân thủ kiến trúc và luật cứng của ImplantVN:
   - Bao phủ bề mặt: ``ivn.geom.batch.surface_containment_ratio``
   - Thể tích ghép dự kiến: ``ivn.geom.geometry.planned_augmentation``
   - Chiều cao xương dưới xoang (RBH) & phần nhô/nâng xoang: ``ivn.sinus.residual_bone_height``
-    & ``ivn.sinus.implant_sinus_protrusion_mm``
+    (cận dưới K11) & ``ivn.sinus.implant_sinus_first_floor_protrusion_upper_bound_mm`` (cận trên K11b)
   - Quy đổi đơn vị vật liệu ghép: ``ivn.cost.graft_units``
   - Xác thực người duyệt / chặn AI: ``ivn.decision.model._validate_reviewer``
 - Bất biến không xếp hạng & không lọc ngầm (Zero-Ranking & Non-Filtering):
@@ -74,7 +74,7 @@ from ivn.safety_link import SafetyLinkConfig, measure_safety
 from ivn.sinus import (
     ResidualBoneHeightResult,
     SinusError,
-    implant_sinus_protrusion_mm,
+    implant_sinus_first_floor_protrusion_upper_bound_mm,
     residual_bone_height,
 )
 
@@ -1505,6 +1505,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
     # 10. Precompute scenario-independent clearances + per-scenario containment ONCE per (item, pose),
     # calling canonical ivn.geom.geometry.implant_surface_points(imp) directly (zero ring-count drift)
     # and discarding surface point clouds immediately so peak RAM is O(1) w.r.t. N_candidates.
+    lift_ub_cache: dict[tuple[int, str], float | None] = {}
+    rbh_display_by_cand: dict[str, float] = {}
     nk, nj, ni = vol.data.shape
     shape_ijk = np.array([ni, nj, nk], dtype=np.float64)
 
@@ -1706,22 +1708,44 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                             max_width_deficit_mm = float(max(float(row["deficit_mm"]) for row in defs))
 
                 rbh_res = pose_rbh_cache[pose.pose_idx]
-                rbh_mm: float | None = float(rbh_res.rbh_mm) if rbh_res is not None else None
+                # K11b: the decision metric is the PROVEN lower bound (None -> fail closed);
+                # the legacy estimate ``rbh_mm`` can exceed the true height, display only.
+                rbh_mm: float | None = (
+                    float(rbh_res.rbh_lower_bound_mm)
+                    if rbh_res is not None and rbh_res.rbh_lower_bound_mm is not None
+                    else None
+                )
+                if rbh_res is not None:
+                    rbh_display_by_cand[
+                        f"{item.safe_ref}__p{pose.pose_idx:04d}"
+                    ] = float(rbh_res.rbh_mm)
                 disc_rbh: float | None = (
                     float(rbh_res.discretization_mm) if rbh_res is not None else None
                 )
 
-                # Planned sinus lift height (mm) via canonical ivn.sinus.implant_sinus_protrusion_mm.
+                # Planned sinus lift height (mm) via ivn.sinus.implant_sinus_first_floor_protrusion_upper_bound_mm (K11b upper bound).
                 if sc_spec.graft_type in _SINUS_GRAFT_TYPES:
                     if sc_spec.scenario is not None and sc_spec.scenario.planned_sinus_elevation_mm is not None:
                         sinus_lift_mm: float | None = float(sc_spec.scenario.planned_sinus_elevation_mm)
                     else:
-                        sinus_lift_mm = implant_sinus_protrusion_mm(
-                            rbh_res,
-                            pose.platform_lps,
-                            pose.plan_axis_lps,
-                            item.length_mm,
-                        )
+                        sinus_lift_mm = None
+                        if rbh_res is not None:
+                            lift_key = (pose.pose_idx, item.safe_ref)
+                            if lift_key not in lift_ub_cache:
+                                try:
+                                    lift_ub_cache[lift_key] = (
+                                        implant_sinus_first_floor_protrusion_upper_bound_mm(
+                                            bone_lm,
+                                            vol,
+                                            platform_lps=pose.platform_lps,
+                                            axis_lps=pose.plan_axis_lps,
+                                            length_mm=item.length_mm,
+                                            radius_mm=0.5 * item.diameter_mm,
+                                        )
+                                    )
+                                except (SinusError, GeometryError):
+                                    lift_ub_cache[lift_key] = None
+                            sinus_lift_mm = lift_ub_cache[lift_key]
                 else:
                     sinus_lift_mm = 0.0
 
@@ -1816,6 +1840,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
         "not_a_biological_prediction": True,
         "zero_ranking_enforced": True,
     }
+    provenance["rbh_display_mm_by_pose_item"] = rbh_display_by_cand  # K11b: display only
     if config.safety is not None:
         provenance["safety_link_metrics"] = list(config.safety.enabled_metric_names())
 
