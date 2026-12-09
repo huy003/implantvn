@@ -98,17 +98,23 @@ def test_skips_dicomdir_sr_pr_pdf_dsstore_txt_and_records_reasons(tmp_path):
     (tmp_path / "rong").write_bytes(b"")
     vol = load_series(tmp_path)
     assert vol.data.shape == st.shape
-    sk = {s["file"]: s["reason"] for s in vol.provenance["skipped_files"]}
-    assert set(sk) == {"DICOMDIR", "sr", "pr", "doc", ".DS_Store", "ghi_chu.txt", "rong"}
-    assert "DICOMDIR" in sk["DICOMDIR"] and "Structured Report" in sk["sr"] and "Presentation" in sk["pr"]
-    assert "không phải file DICOM" in sk[".DS_Store"]
+    import hashlib
+    sk = {s["path_sha256"]: s for s in vol.provenance["skipped_files"]}
+    assert len(sk) == 7 and all(set(s) == {"index", "ext", "path_sha256", "reason"} for s in sk.values())
+    h = lambda n: hashlib.sha256(n.encode()).hexdigest()  # noqa: E731
+    assert "DICOMDIR" in sk[h("DICOMDIR")]["reason"] and "Structured Report" in sk[h("sr")]["reason"]
+    assert "Presentation" in sk[h("pr")]["reason"]
+    assert "không phải file DICOM" in sk[h(".DS_Store")]["reason"] and sk[h("ghi_chu.txt")]["ext"] == ".txt"
+    assert "ghi_chu" not in str(vol.provenance) and "DS_Store" not in str(vol.provenance)
+    salted = load_series(tmp_path, salt=b"case-salt").provenance["skipped_files"]
+    assert {s["path_sha256"] for s in salted}.isdisjoint(sk)
     assert vol.provenance["n_files_scanned"] == len(st) + 7
 
 
 def test_corrupt_file_with_dicom_extension_fails_closed(tmp_path):
     write_series(tmp_path, _stored())
     (tmp_path / "hong.dcm").write_bytes(b"not dicom at all" * 20)
-    with pytest.raises(IngestError, match="hong.dcm"):
+    with pytest.raises(IngestError, match=r"file#\d+\(\.dcm\)"):
         load_series(tmp_path)
 
 
@@ -118,10 +124,34 @@ def test_folder_without_images_lists_skip_reasons(tmp_path):
         load_series(tmp_path)
 
 
-def test_nested_directories_scanned(tmp_path):
+def test_nested_directories_scanned_and_subdir_recorded(tmp_path):
+    import hashlib
     st = _stored()
     write_series(tmp_path / "DICOM" / "S1", st)
-    assert load_series(tmp_path).data.shape == st.shape
+    v = load_series(tmp_path)
+    assert v.data.shape == st.shape
+    assert v.provenance["series_subdirs"] == [{"is_root": False, "path_sha256": hashlib.sha256(b"DICOM/S1").hexdigest()}]
+    assert "S1" not in str(v.provenance)
+
+
+def _strip_preamble_and_meta(path):
+    raw = path.read_bytes()
+    meta_len = int.from_bytes(raw[140:144], "little")
+    path.write_bytes(raw[144 + meta_len:])
+
+
+def test_headerless_ct_slices_without_preamble_or_extension_are_loaded(tmp_path):
+    st = _stored(6, seed=21)
+    write_series(tmp_path, st, slopes=[2.0] * 6, icpts=[-10.0] * 6)
+    files = sorted(tmp_path.iterdir())
+    for k, f in enumerate(files):
+        _strip_preamble_and_meta(f)
+        f.rename(tmp_path / f"IM{k:04d}")
+    (tmp_path / ".DS_Store").write_bytes(bytes(range(256)) * 4)
+    v = load_series(tmp_path)
+    assert v.data.shape == st.shape and v.provenance["headerless_files_accepted"] == 6
+    assert np.allclose(v.data, st.astype(np.float32) * 2.0 - 10.0)
+    assert len(v.provenance["skipped_files"]) == 1      # chỉ .DS_Store; không mất lát nào
 
 
 # --- 2b. nhiều series --------------------------------------------------------

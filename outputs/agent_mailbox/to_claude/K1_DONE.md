@@ -9,4 +9,4 @@ Nhánh wp/K1. Sửa: ivn/geom/dicom_io.py, dicom_write.py (chỉ thêm write_mul
 - Benchmark 400x256²: 0.167->0.253 s (py3.14/pydicom3), 0.223->0.348 s (py3.9/pydicom2.4.4).
 - Pytest: toàn bộ tests + slicer tests pass (py3.14/pydicom3); test mới+geometry+schema pass py3.9/pydicom2.4.4.
 - run_case["volume"] giữ khóa cũ (schema strict); provenance đầy đủ ở run_case["_ingest_provenance"] — Lead cân nhắc mở rộng volume_spec.
-- Cần Lead: xác nhận quét đệ quy và danh sách SOP class; tên file trong skipped_files là PHI tiềm năng.
+- Lead đã chốt: quét đệ quy, skipped_files PHI-safe (hash), file không preamble được nhận qua force.

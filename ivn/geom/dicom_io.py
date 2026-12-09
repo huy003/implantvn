@@ -18,6 +18,8 @@ C.7.6.16 (Multi-frame Functional Groups), C.11.1 (Modality LUT); PS3.5 8.1.1/8.2
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -162,49 +164,96 @@ def _iter_files(root: Path):
             yield p
 
 
-def _scan(folder) -> tuple:
-    """Trả (series: dict uid -> list[(path, header)], skipped: list[dict], root)."""
+def _path_digest(rel: str, salt) -> str:
+    """sha256 của đường dẫn tương đối (HMAC-SHA256 nếu có salt theo ca, như case_store A8-02)."""
+    data = rel.encode("utf-8")
+    if salt:
+        return hmac.new(bytes(salt), data, hashlib.sha256).hexdigest()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _scan(folder, salt=None) -> tuple:
+    """Trả (series: dict uid -> list[(path, header, info)], skipped: list[dict], n_files).
+
+    Tên file gốc có thể chứa PHI nên KHÔNG vào thông điệp lỗi/provenance: dùng nhãn ``file#N(.ext)``,
+    chỉ số thứ tự, đuôi file và sha256 đường dẫn tương đối.
+    """
     root = Path(folder)
     if not root.exists():
-        raise IngestError(f"Đường dẫn không tồn tại: {root.name}")
+        raise IngestError("Đường dẫn đầu vào không tồn tại")
     base = root.parent if root.is_file() else root
     series: dict = {}
     skipped: list = []
     n_files = 0
 
-    def skip(path: Path, reason: str) -> None:
-        skipped.append({"file": path.relative_to(base).as_posix(), "reason": reason})
-
     for p in _iter_files(root):
+        idx = n_files
         n_files += 1
+        rel = p.relative_to(base).as_posix()
+        ext = p.suffix.lower()
+        label = f"file#{idx}({ext or 'no-ext'})"
+
+        def skip(reason: str) -> None:
+            skipped.append({"index": idx, "ext": ext, "path_sha256": _path_digest(rel, salt), "reason": reason})
+
+        forced = False
         try:
             hdr = pydicom.dcmread(p, stop_before_pixels=True, specific_tags=_HDR_TAGS)
         except InvalidDicomError:
-            if p.suffix.lower() in _DICOM_EXTS:
-                raise IngestError(f"{p.name}: có đuôi DICOM nhưng không phải DICOM Part-10 hợp lệ (thiếu preamble 'DICM')") from None
-            skip(p, "không phải file DICOM")
-            continue
+            # Không có preamble 'DICM': thử đọc ép; chỉ nhận nếu parse ra dataset có SOPClassUID và Rows/Columns.
+            hdr = _force_header(p)
+            if hdr is None:
+                if ext in _DICOM_EXTS:
+                    raise IngestError(f"{label}: có đuôi DICOM nhưng không parse được thành dataset DICOM") from None
+                skip("không phải file DICOM (không parse được thành dataset có SOPClassUID)")
+                continue
+            forced = True
         except Exception as e:  # noqa: BLE001
-            raise IngestError(f"Không đọc được {p.name}: {type(e).__name__}: {e}") from e
+            raise IngestError(f"Không đọc được {label}: {type(e).__name__}: {e}") from e
 
         sop = _sop_class(hdr)
         reason = _non_image_reason(sop)
         if reason:
-            skip(p, reason)
+            skip(reason)
             continue
         if not sop:
             if "Rows" in hdr:
-                raise IngestError(f"{p.name}: thiếu SOPClassUID")
-            skip(p, "không có SOP Class UID và không có thông số ảnh")
+                raise IngestError(f"{label}: thiếu SOPClassUID")
+            skip("không có SOP Class UID và không có thông số ảnh")
             continue
         if sop not in _IMAGE_SOP_CLASSES:
-            skip(p, f"SOP Class {sop} không phải CT image được hỗ trợ")
+            skip(f"SOP Class {sop} không phải CT image được hỗ trợ")
             continue
         for kw in ("SeriesInstanceUID", "Rows", "Columns"):
             if kw not in hdr:
-                raise IngestError(f"{p.name}: file ảnh CT thiếu tag bắt buộc {kw}")
-        series.setdefault(str(hdr.SeriesInstanceUID), []).append((p, hdr))
+                raise IngestError(f"{label}: file ảnh CT thiếu tag bắt buộc {kw}")
+        info = {"label": label, "forced": forced, "reldir": Path(rel).parent.as_posix()}
+        series.setdefault(str(hdr.SeriesInstanceUID), []).append((p, hdr, info))
     return series, skipped, n_files
+
+
+def _force_header(p: Path):
+    try:
+        hdr = pydicom.dcmread(p, stop_before_pixels=True, force=True, specific_tags=_HDR_TAGS)
+        sop = _sop_class(hdr)
+        if sop and ("Rows" in hdr or _non_image_reason(sop)):
+            return hdr
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _read_full(p: Path, forced: bool):
+    if not forced:
+        return pydicom.dcmread(p)
+    ds = pydicom.dcmread(p, force=True)
+    if not _transfer_syntax(ds):
+        # Không có File Meta: giả định little endian, VR theo kết quả pydicom đoán (Implicit/Explicit).
+        from pydicom.dataset import FileMetaDataset
+        from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
+        ds.file_meta = FileMetaDataset()
+        ds.file_meta.TransferSyntaxUID = ImplicitVRLittleEndian if getattr(ds, "is_implicit_VR", False) else ExplicitVRLittleEndian
+    return ds
 
 
 def _series_infos(series: dict) -> list:
@@ -213,7 +262,7 @@ def _series_infos(series: dict) -> list:
         h0 = items[0][1]
         nfr = 0
         multi = False
-        for _, h in items:
+        for _, h, _i in items:
             nf = int(h.get("NumberOfFrames", 1) or 1)
             multi = multi or nf > 1
             nfr += nf
@@ -228,17 +277,17 @@ def _series_infos(series: dict) -> list:
             multiframe=multi,
             sop_class_uid=_sop_class(h0),
             transfer_syntax_uid=_transfer_syntax(h0),
-            files=tuple(p for p, _ in items),
+            files=tuple(p for p, _, _i in items),
         ))
     return infos
 
 
-def list_series(folder) -> list:
+def list_series(folder, *, salt=None) -> list:
     """Liệt kê các series ảnh CT trong thư mục (đệ quy). File không phải ảnh bị bỏ qua.
 
     Không đọc pixel data. Trả list ``SeriesInfo``; rỗng nếu không có series ảnh.
     """
-    series, _, _ = _scan(folder)
+    series, _, _ = _scan(folder, salt)
     return _series_infos(series)
 
 
@@ -422,13 +471,13 @@ def _recs_multiframe(ds, name: str, n_frames: int) -> list:
 
 
 # --- nạp series --------------------------------------------------------------
-def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None) -> Volume:
+def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None, salt: bytes | None = None) -> Volume:
     """Nạp một series CBCT thành ``Volume`` (fail closed).
 
     ``folder``: thư mục (đệ quy) hoặc một file multi-frame. Nếu có >1 series ảnh mà không truyền
     ``series_uid`` -> IngestError liệt kê các series (không tự đoán).
     """
-    series, skipped, n_scanned = _scan(folder)
+    series, skipped, n_scanned = _scan(folder, salt)
     infos = _series_infos(series)
     if not infos:
         raise IngestError(f"Không có series ảnh CT nào để nạp ({_skipped_summary(skipped)})")
@@ -446,11 +495,13 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None)
     uid = chosen.uid
 
     dss = []
-    for p, _ in series[uid]:
+    for p, _, info in series[uid]:
         try:
-            dss.append((p.name, pydicom.dcmread(p)))
+            dss.append((info["label"], _read_full(p, info["forced"])))
         except Exception as e:  # noqa: BLE001
-            raise IngestError(f"Không đọc được {p.name}: {type(e).__name__}: {e}") from e
+            raise IngestError(f"Không đọc được {info['label']}: {type(e).__name__}: {e}") from e
+    reldirs = sorted({info["reldir"] for _, _, info in series[uid]})
+    n_forced = sum(1 for _, _, info in series[uid] if info["forced"])
 
     nframes = [int(_need(ds, "NumberOfFrames", n)) if "NumberOfFrames" in ds else 1 for n, ds in dss]
     multiframe = any(nf > 1 for nf in nframes)
@@ -603,6 +654,8 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None)
             "n_series_in_folder": len(infos),
             "n_files_scanned": n_scanned,
             "skipped_files": skipped,
+            "series_subdirs": [{"is_root": d == ".", "path_sha256": _path_digest(d, salt)} for d in reldirs],
+            "headerless_files_accepted": n_forced,
             "synthetic_marker": bool(synthetic),
         },
     )
