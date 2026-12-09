@@ -22,7 +22,7 @@ def main() -> None:
     del k, j, i
     aff = np.diag([0.3, 0.3, 0.5, 1.0])
     lm = LabelMap(m, aff)
-    t = time.perf_counter(); o, r = filter_islands(lm, "b", min_volume_mm3=1.0); t1 = time.perf_counter() - t
+    t = time.perf_counter(); o, r = filter_islands(lm, "b", min_volume_mm3=5.0); t1 = time.perf_counter() - t
     t = time.perf_counter(); o2, f = fill_holes(o, "b"); t2 = time.perf_counter() - t
     print(f"shape={shape} voxels={int(m.sum())} comps_before={r.components_before} after={r.components_after}")
     print(f"filter_islands: {t1:.2f}s; fill_holes: {t2:.2f}s; filled_voxels={f.voxels_added}")
