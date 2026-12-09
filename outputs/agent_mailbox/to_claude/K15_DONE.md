@@ -1,0 +1,8 @@
+# K15_DONE — đối chiếu auto-placement BSR (R-A L3) + lõi VNS opt-in (synthetic)
+- Nhánh wp/K15. File: `docs/knowledge/K15.md` (7 câu + bảng đối chiếu từng thành phần), `ivn/vns_refine.py` (mới), `tests/test_vns_refine.py`, `scripts/bench_k15_vns.py`; `ivn/plan_refine.py` sửa nhỏ: `refine_candidates` thêm 3 kwarg keyword-only optional (`optimizer`, `id_suffix`, `algorithm_name`), mặc định bit-identical. Không sửa planner/adapter/sinus/schema/báo cáo.
+- GIỮ: ràng buộc cứng→Pareto (không trọng số ẩn), clearance bảo thủ K7, hộp tin cậy, tiền xử lý ROI/EDT, kiểm sau đặt (ImplantVN loại phương án, BSR chỉ báo), catalog thật.
+- KHÔNG ÁP DỤNG: mục tiêu mật độ theo vùng + ngưỡng xương histogram (F06 cấm mật độ định lượng; luật 6). Giá trị BSR chỉ ghi "giá trị quan sát". Hằng số dossier chưa được reviewer kiểm (R_A_verification.md chưa có) nên chỉ dùng CẤU TRÚC VNS (`BlueSkyPlan.exe!0x141477ad0`, L3).
+- THIẾU, chưa làm: metric độ sâu bích dưới đỉnh xương (cần τ lâm sàng do người duyệt + định nghĩa đỉnh xương; chưa có benchmark) → backlog.
+- CẢI TIẾN làm: K6 compass rồi VNS (lắc k tọa độ, random.Random seed, local = pattern search), cùng cổng an toàn/parity R1. Benchmark R46 + 2 biến thể, ngân sách 150: ≥K6 ở 6/6 seed, cao hơn 3/6 (+0.10…+0.25 mm slack, cỡ 1–2 voxel), an toàn không xấu đi, tới 2.3x đánh giá. VNS thuần (không chạy K6 trước) hỗn hợp → bỏ.
+- Test: test_vns_refine.py (nếp gấp giải tích: compass kẹt −0.2, VNS > compass, tất định, ngân sách, −inf không nhận, fail closed, bit-identical K6, ast 3.9) + test_plan_refine.py pass. Full pytest: 1959 passed, 0 failed (768 s). check_portability: 0 vi phạm.
+- Rủi ro: synthetic; lợi ích cỡ voxel; tốn đánh giá, tốc độ ca thật chưa đo; tham số VNS do người duyệt đặt (không mặc định).

@@ -306,7 +306,7 @@ def pattern_search_maximize(
     - Diem tham do duoc chieu len hop ``[lower, upper]``; ``accept(q)`` (neu co) la rang buoc cung phu.
     - Chap nhan diem dau tien cai thien > ``improvement_tol``; that bai het cac huong => co buoc.
     - ``start=(gia tri, payload)``: gia tri da biet tai q0, khong danh gia lai (``evaluations`` khong dem q0).
-    - Dung khi moi buoc < min_steps hoac het ngan sach. Khong dung RNG.
+    - Dung khi moi buoc < min_steps hoac het ngan sach. Khong dung RNG (loi VNS cua K15 co RNG hat giong rieng).
     """
     n = len(q0)
     if not (len(lower) == len(upper) == len(steps) == len(min_steps) == n):
@@ -548,14 +548,22 @@ def refine_candidates(
     planner_input: PlannerInput,
     seeds: Sequence[Candidate],
     config: RefineConfig,
+    *,
+    optimizer: Optional[Callable[..., Dict[str, Any]]] = None,
+    id_suffix: str = "__refined",
+    algorithm_name: str = "generalized_pattern_search_compass",
 ) -> RefineResult:
     """Tinh chinh lien tuc tung seed; tra them ung vien da cai thien (khong thay seed).
+
+    ``optimizer`` (K15, OPT-IN): thay lõi ``pattern_search_maximize`` bang lõi khac cung chu ky
+    (``ivn.vns_refine``); mac dinh ``None`` => hanh vi K6 khong doi (bit-identical).
 
     Bat bien: (1) ung vien tinh chinh co chi so do boi chinh planner (parity R1); (2) chi them khi
     slack tang > improvement_tol VA khong xau di so voi seed ve an toan: collision_* khong doi
     False->True/None, moi metric mm "lon hon thi tot hon" do duoc o seed khong giam (tru khi co san
     tuyet doi ``absolute_floors``) va khong thanh None; (3) chi so khong do duoc => bi loai;
-    (4) khong dung RNG, ket qua tat dinh; (5) khong xep hang/gan nhan "tot nhat".
+    (4) loi K6 mac dinh khong dung RNG; loi VNS (K15, opt-in) dung RNG co hat giong (`rng_seed`) nen
+    ket qua van tat dinh theo seed; (5) khong xep hang/gan nhan "tot nhat".
     """
     if not isinstance(planner_input, PlannerInput):
         raise RefineError("planner_input: phai la PlannerInput")
@@ -625,7 +633,8 @@ def refine_candidates(
             reports.append(SeedReport(seed.id, status, None, None, q0, None, 1, status, None))
             continue
 
-        res = pattern_search_maximize(
+        search = pattern_search_maximize if optimizer is None else optimizer
+        res = search(
             evaluator, q0, lower, upper, steps, mins,
             max_evaluations=config.max_evaluations - 1,
             accept=in_cone,
@@ -641,8 +650,25 @@ def refine_candidates(
             best_cand is not None
             and res["value"] > base_val + config.improvement_tol
         )
+        rejected = False
         if improved and best_cand is not None:
-            rid = f"{seed.id}__refined"
+            # K15 (LOW-1): KHONG tin ket qua optimizer ngoai; kiem lai doc lap tu ung vien tra ve.
+            try:
+                qc = pose_from_plan(planner_input, best_cand.plan.platform_lps, best_cand.plan.axis_lps)
+                ok = (
+                    all(abs(qc[i]) <= off[i] + 1e-6 for i in range(3))
+                    and abs(qc[3]) <= config.max_tilt_deg + 1e-6
+                    and abs(qc[4]) <= config.max_tilt_deg + 1e-6
+                    and in_cone(qc)
+                    and safety_guard_ok(best_cand.metrics, seed.metrics, config)
+                    and slack_of_metrics(best_cand.metrics, config) > base_val + config.improvement_tol
+                )
+            except RefineError:
+                ok = False
+            if not ok:
+                improved, rejected = False, True
+        if improved and best_cand is not None:
+            rid = f"{seed.id}{id_suffix}"
             if rid in existing_ids:
                 raise RefineError(f"Trung id ung vien tinh chinh: {rid!r}")
             existing_ids.add(rid)
@@ -659,12 +685,12 @@ def refine_candidates(
             reports.append(SeedReport(seed.id, "improved", base_val, float(res["value"]), q0,
                                       tuple(res["q"]), n_ev + 1, res["termination"], rid))
         else:
-            reports.append(SeedReport(seed.id, "no_improvement", base_val, base_val, q0, q0,
-                                      n_ev + 1, res["termination"], None))
+            reports.append(SeedReport(seed.id, "optimizer_rejected" if rejected else "no_improvement",
+                                      base_val, base_val, q0, q0, n_ev + 1, res["termination"], None))
 
     provenance = {
         "refine_version": REFINE_VERSION,
-        "algorithm": "generalized_pattern_search_compass",
+        "algorithm": algorithm_name,
         "objective": "maximin_slack",
         "slack_terms": [{"metric": t.metric, "required": t.required} for t in config.slack_terms],
         "forbidden_true_flags": list(config.forbidden_true_flags),
