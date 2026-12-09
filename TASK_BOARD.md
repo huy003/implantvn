@@ -79,8 +79,11 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | K15 | `ivn/vns_refine.py`: VNS opt-in sau K6 (theo R-A đã xác minh); mục tiêu mật độ BSR không áp dụng (F06) | merged-synth 10/12 | audit PASS |
 | K16 | Đối chiếu R-B: kiểm an toàn GIỮ (capsule BSR không bảo thủ ở implant song song); `reg_init_triplet.py` + `reg_metrics.py` opt-in | merged-synth 10/12 | chưa nối triplet vào cổng passed |
 | K17 | `canal.py` chế độ tái hiện spline BSR (mặc định GIỮ); `mesh_offset.py` SDF lưới | merged-synth 10/12 | — |
-| K18 | Thân guide implant (`ivn/guide_body.py`) theo R-E/R-F đã kiểm chứng + DenCT | in-progress | — |
-| K19 | Đối chiếu AREG/DenCT (OSS) với registration | in-progress | — |
+| K18 | Thân guide implant opt-in (`guide_body.py`, `guide_hug.py`, `mesh_decimate.py`) theo R-E/R-F đã kiểm chứng; khác BSR: làm trơn tiếp tuyến, dừng max/max | merged-synth 10/12 | audit 2 vòng; thiếu cửa sổ kiểm tra, bậc sleeve, ống 2, trọng số undercut; mesh hở bị từ chối |
+| K19 | `reg_crown.py` opt-in: đăng ký theo thân răng (ý tưởng AREG), ngưỡng không lỏng hơn config | merged-synth 10/12 | mặt nạ nửa cung vẫn qua |
+| K20 | `fdi_assign.py` opt-in: gán FDI DP min-cost (ý tưởng ToothSeg), mơ hồ → None | merged-synth 10/12 | chưa nối vào pano; tách răng dính cần GPU (Owner) |
+| K21 | `margin_line.py`: đường hoàn tất, BSR R-G (Meyer mixed đúng) + port DentCraft | merged-synth 10/12 | oracle Rust chưa chạy |
+| K11c | Vá 3 phản ví dụ Codex của K11b (RBH, cận lift, oracle fuzz) | merged-synth 10/12 | độ thừa cao trên mào nghiêng ≥10° → việc tiếp |
 | R-C / H-* | Segmentation + đo xương (L3); BSP_CAD.dll + class chưa phân loại; Splint/BSPWorker/XNav/Navident/Mininavident/Launcher + cấu hình archive | in-progress | — |
 ## 2. Giao được ngay (sóng 9 KHẨN — vá 10 lỗi do hardening sóng 8 tìm ra, không thêm tính năng)
 
