@@ -44,7 +44,8 @@
       "enum": [
         "SYNTHETIC_PHANTOM",
         "PUBLIC_DATASET",
-        "CLINICAL_INTERNAL"
+        "CLINICAL_INTERNAL",
+        "UNVERIFIED_THRESHOLD_STANDIN"
       ]
     },
     "site_fdi": {
