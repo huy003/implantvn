@@ -60,7 +60,10 @@ def fuzz_run(seed, rotate, mincav_vox, extent=24.0):
     # GT
     ts=np.linspace(0,Lm,int(Lm/0.01)+1)
     rr=np.concatenate([[0],r*np.sqrt(np.linspace(0.04,1,5))]); angs=np.linspace(0,2*np.pi,24,endpoint=False)
-    offs=[np.zeros(3)]+[rad*(math.cos(a)*u+math.sin(a)*v) for rad in rr[1:] for a in angs]
+    # K11c: cylinder cross-section is perpendicular to the AXIS (not to the slab normal)
+    h2=np.array([1,0,0.]) if abs(ax[0])<.9 else np.array([0,1,0.])
+    ua=np.cross(ax,h2);ua/=np.linalg.norm(ua);va=np.cross(ax,ua)
+    offs=[np.zeros(3)]+[rad*(math.cos(a)*ua+math.sin(a)*va) for rad in rr[1:] for a in angs]
     gt=0.0
     for off in offs:
         pts=p0+off+ts[:,None]*ax

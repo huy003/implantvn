@@ -1084,47 +1084,67 @@ def _first_floor_alternation(
     rho: float,
     spacing_min: float,
 ) -> bool:
-    """True when ANY line parallel to the axis through the disc of radius ``radius + rho``
-    shows the nearest-voxel pattern bone -> non-bone inside ``w in [-rho, t_max]`` (K11b).
+    """True when the padded cylinder may hide a FIRST floor before ``t_max`` (K11c).
 
-    Dense probe: the lines form a square lattice of pitch ``0.5 * spacing_min`` covering the
-    disc, samples along each line are ``0.5 * spacing_min`` apart. Per line only the order
-    matters, so a tilted/curved crest (air then bone on every line) does NOT trigger it, while
-    a bone layer / closed pocket / cavity behind bone does. Proof of coverage: a non-bone cell
-    seen by the mask (a Voronoi box of side >= ``spacing_min``) that meets the cylinder and lies
-    behind bone is crossed by some lattice line (pitch <= side/2) and hit by a sample (pitch
-    <= side/2); the nearest voxel of that sample is a non-bone centre, so bone -> non-bone shows.
+    Voxel-centre criterion (no probe lines, so no step-edge can fall between lines): take every
+    voxel centre inside the padded cylinder (radial <= radius + rho, axial ``w`` in
+    ``[-rho, t_max)``). Return True iff there is a bone centre ``b`` and a non-bone centre ``n``
+    with ``w_n > w_b`` whose perpendicular (lateral) separation is <= ``2*rho`` -- i.e. some
+    axis-parallel line can meet the Voronoi box of ``b`` and, further along, that of ``n``.
+    Lateral locality is what keeps a tilted axis on a flat crest (air centres lie at smaller
+    ``w`` than the bone centres next to them) from triggering; it is triggered by a bone/air
+    step edge the axis crosses (the mask cannot exclude a vertical wall there).
+    ``spacing_min`` is unused (kept for the call signature).
     """
-    step = max(0.5 * spacing_min, 1e-3)
-    reach = radius + rho
+    from scipy.spatial import cKDTree
+
+    inv = np.linalg.inv(aff)
+    pad = radius + rho
+    ends = np.array([p0 - rho * ax, p0 + t_max * ax])
+    lo_l = ends.min(axis=0) - pad
+    hi_l = ends.max(axis=0) + pad
+    corners = np.array(
+        [[x, y, z] for x in (lo_l[0], hi_l[0]) for y in (lo_l[1], hi_l[1]) for z in (lo_l[2], hi_l[2])]
+    )
+    cijk = (inv[:3, :3] @ corners.T).T + inv[:3, 3]
+    nk, nj, ni = bone_arr.shape
+    lo = np.maximum(np.floor(cijk.min(axis=0)).astype(np.int64) - 1, 0)
+    hi = np.minimum(np.ceil(cijk.max(axis=0)).astype(np.int64) + 1, [ni - 1, nj - 1, nk - 1])
+    if np.any(hi < lo):
+        return True  # cannot evaluate -> fail towards L
+    ii, jj, kk = np.meshgrid(
+        np.arange(lo[0], hi[0] + 1), np.arange(lo[1], hi[1] + 1), np.arange(lo[2], hi[2] + 1),
+        indexing="ij",
+    )
+    ii, jj, kk = ii.ravel(), jj.ravel(), kk.ravel()
+    pts = (aff[:3, :3] @ np.stack([ii, jj, kk], 0).astype(np.float64)).T + aff[:3, 3]
+    d = pts - p0[None, :]
+    w = d @ ax
     helper = np.array([1.0, 0.0, 0.0]) if abs(float(ax[0])) < 0.9 else np.array([0.0, 1.0, 0.0])
     u = np.cross(ax, helper)
     u /= np.linalg.norm(u)
     v = np.cross(ax, u)
-    n_side = int(math.ceil(reach / step))
-    g = np.arange(-n_side, n_side + 1, dtype=np.float64) * step
-    gu, gv = np.meshgrid(g, g, indexing="ij")
-    keep = (gu * gu + gv * gv) <= reach * reach + 1e-12
-    offs = gu[keep][:, None] * u[None, :] + gv[keep][:, None] * v[None, :]
-    ts = np.arange(-rho, t_max + 0.5 * step, step)
-    if ts.size < 2:
+    lat = np.stack([d @ u, d @ v], axis=1)
+    rd = np.linalg.norm(lat, axis=1)
+    sel = (rd <= pad) & (w >= -rho) & (w < t_max)
+    if not bool(sel.any()):
         return False
-    inv = np.linalg.inv(aff)
-    nk, nj, ni = bone_arr.shape
-    base = (inv[:3, :3] @ p0) + inv[:3, 3]
-    off_ijk = (inv[:3, :3] @ offs.T).T
-    d_ijk = inv[:3, :3] @ ax
-    for lo in range(0, off_ijk.shape[0], 512):
-        chunk = off_ijk[lo : lo + 512]
-        pos = base[None, None, :] + chunk[:, None, :] + ts[None, :, None] * d_ijk[None, None, :]
-        idx = np.rint(pos).astype(np.int64)
-        i0 = np.clip(idx[..., 0], 0, ni - 1)
-        j0 = np.clip(idx[..., 1], 0, nj - 1)
-        k0 = np.clip(idx[..., 2], 0, nk - 1)
-        occ = bone_arr[k0, j0, i0]
-        seen = np.maximum.accumulate(occ, axis=1)
-        if bool((seen & ~occ).any()):
-            return True
+    b = bone_arr[kk[sel], jj[sel], ii[sel]]
+    if not bool(b.any()) or bool(b.all()):
+        return False
+    ws, ls = w[sel], lat[sel]
+    wb, lb = ws[b], ls[b]
+    wn, ln = ws[~b], ls[~b]
+    cand = wn > wb.min()
+    if not bool(cand.any()):
+        return False
+    wn, ln = wn[cand], ln[cand]
+    tree = cKDTree(lb)
+    for q in range(0, wn.size, 256):
+        neigh = tree.query_ball_point(ln[q : q + 256], 2.0 * rho + 1e-9)
+        for t_i, idxs in enumerate(neigh):
+            if idxs and float(wb[idxs].min()) < float(wn[q + t_i]):
+                return True
     return False
 
 
