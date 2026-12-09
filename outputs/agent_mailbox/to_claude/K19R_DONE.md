@@ -1,0 +1,13 @@
+# K19R_DONE - audit độc lập wp/K19 (reg_crown.py)
+VERDICT: PASS_WITH_FINDINGS (không lỗ hổng false-pass trong benchmark; 2 MED cần sửa/quyết trước khi dùng ngoài benchmark)
+Probe: /private/tmp/claude-501/s/165320201330/scratchpad/k19_audit/p1..p6*.py (chạy bằng .venv python, PYTHONPATH=worktree).
+- F1 MED: ngưỡng thân răng không bị chặn so với config. crown_min_icp_fitness=1e-6, crown_max_surface_rms_mm=1e6 được nhận; mặt nạ TOÀN True (không chọn gì) vẫn gắn "crown_only". p5_loose.py: config strict (rms 0.1, fit 0.9, TRE 5) mặc định FAIL (icp_fitness,surface_rms_mm), crown+loose+mask toàn True PASS. Có ghi mode nhưng ngưỡng áp dụng không nằm trong GateReport.metrics/RegistrationResult (chỉ ở wrapper .provenance).
+- F2 MED: NaN/Inf ở đỉnh NGOÀI mặt nạ bị bỏ lặng lẽ, crown_only vẫn passed=True; mặc định raise (p2_nan.py). Fail-closed bị lỏng hơn mặc định.
+- F3 LOW: _wholearch_stats nuốt mọi exception -> (None,None), chỉ-báo mất tín hiệu không cảnh báo.
+- F4 LOW: không kiểm phủ mặt nạ (hai phía/số răng); mặt nạ nửa cung PASS (TRE 0.03-0.04, p3). Chỉ cổng spread landmark + TRE giữ được. Mặt nạ 1 răng/đảo/nhỏ: fail closed (TRE 0.2-1.5 hoặc fallback).
+- (b) full_arch_fallback ĐÚNG: dùng config nguyên bản (share thấp/suy biến), wholearch_gated=True; probe loose-thr+fallback -> fail icp_fitness,surface_rms. Đường làm passed dễ hơn mặc định: chỉ F1 (có ghi mode, không ghi ngưỡng).
+- (c) mask sai kích thước/float/int/2D/NaN-mask/share 0/NaN/bool: raise. Gương IOS (có/không đảo mặt), rot180 lệch landmark: fail closed TRE 3-5 mm. rot180 kèm landmark nhất quán: pass hợp lệ (TRE 0.01).
+- (d) Benchmark tái chạy: lợi 0.25-3.0 mm, mặc định delta 0.5 TRE 0.32 (6/6 pass = bias ngầm), crown TRE<=0.011 mọi mức. Mặt nạ flip 10/20/30%, dropout/add 10/30%, rò lợi 10-30%: 6/6 pass, TRE<=0.014, false-pass 0. Răng mất (seed phantom missing_teeth=6): OK. Số khớp K19.md.
+- (e) Không chép AREG: _crown_points dùng nhãn Universal_ID + lọc điểm; reg_crown cắt lưới con theo mặt (3 đỉnh) + gọi reg. Chỉ trùng ý "share<ngưỡng -> đăng ký toàn cung". THIRD_PARTY.md đúng giấy phép (3D Slicer BSD-style, DenCT MIT); lưu ý commit ceebe4e khác dòng cũ 73af787 (nhất quán với repo hiện tại ceebe4e).
+- (f) Phạm vi file: 8 file đều trong K19, reg.py không đổi. (g) 209 test (crown/reg_extra/triplet/stability/bite/contracts wp07+wp07b) pass; tests/e2e 7 pass; check_portability 0 vi phạm. Không chạy toàn suite 2028.
+Khuyến nghị: chặn ngưỡng thân răng (ví dụ không lỏng hơn config nếu không có cờ tường minh), ghi ngưỡng áp dụng vào metrics, từ chối crown_share==1.0 hoặc gắn mode khác, raise khi đỉnh ngoài mặt nạ không hữu hạn.
