@@ -59,7 +59,7 @@ def main():
             p, v, f, mask = make_case(s, delta, frac)
             surf = (p["cbct_surface_vertices"], p["cbct_surface_faces"])
             r0 = register_ios_to_cbct(v, f, surf, **kw(p))
-            r1 = register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=mask, min_crown_share=0.2, **kw(p)).result
+            r1 = register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=mask, min_crown_share=0.2, crown_min_icp_fitness=0.40, crown_max_surface_rms_mm=0.50, **kw(p)).result
             base.append((r0.heldout_tre_mm, r0.gate.passed))
             crown.append((r1.heldout_tre_mm, r1.gate.passed))
         print("delta %.1f frac %.1f | %s | %s" % (delta, frac, summarize(base), summarize(crown)))
@@ -73,7 +73,7 @@ def main():
         half = v[:, 0] > float(np.median(v[:, 0]))
         surf = (p["cbct_surface_vertices"], p["cbct_surface_faces"])
         r0 = register_ios_to_cbct(v, f, surf, **kw(p))
-        r1 = register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=half, min_crown_share=0.2, **kw(p)).result
+        r1 = register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=half, min_crown_share=0.2, crown_min_icp_fitness=0.40, crown_max_surface_rms_mm=0.50, **kw(p)).result
         base.append((r0.heldout_tre_mm, r0.gate.passed))
         crown.append((r1.heldout_tre_mm, r1.gate.passed))
     print("nửa cung | %s | %s" % (summarize(base), summarize(crown)))
@@ -85,7 +85,7 @@ def main():
         p, v, f, mask = make_case(s, 1.0, 0.4)
         surf = (p["cbct_surface_vertices"], p["cbct_surface_faces"])
         r0 = register_ios_to_cbct(v, f, surf, **kw(p))
-        r1 = register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=~mask, min_crown_share=0.2, **kw(p)).result
+        r1 = register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=~mask, min_crown_share=0.2, crown_min_icp_fitness=0.40, crown_max_surface_rms_mm=0.50, **kw(p)).result
         base.append((r0.heldout_tre_mm, r0.gate.passed))
         crown.append((r1.heldout_tre_mm, r1.gate.passed))
     print("chỉ lợi | %s | %s" % (summarize(base), summarize(crown)))
