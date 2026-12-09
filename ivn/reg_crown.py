@@ -16,9 +16,12 @@ Quy ước (THAM_SO_MO, Lead quyết 10/12): ``min_crown_share``, mặt nạ boo
 (``crown_min_icp_fitness``, ``crown_max_surface_rms_mm``) đều bắt buộc, không mặc định; thiếu/sai ->
 :class:`ivn.reg.RegistrationError`. Ngưỡng fitness/RMS toàn cung của ``config`` KHÔNG áp cho số đo thân
 răng: chế độ thân răng thay chúng bằng bộ ngưỡng riêng; spread, drift, chirality, LOO, scale, TRE giữ
-nguyên. Số đo toàn cung (fitness/RMS của mọi đỉnh IOS tại tư thế cuối) chỉ được BÁO trong
+nguyên; ngưỡng thân răng KHÔNG được lỏng hơn config (``crown_min_icp_fitness`` >= ``config.min_icp_fitness``,
+``crown_max_surface_rms_mm`` <= ``config.max_surface_rms_mm``, vi phạm -> raise); mọi đỉnh phải hữu hạn kể cả
+ngoài mặt nạ. Số đo toàn cung (fitness/RMS của mọi đỉnh IOS tại tư thế cuối) chỉ được BÁO trong
 ``GateReport.metrics`` (``wholearch_*``), không gate. ``registration_mode`` ghi trong metrics và
-``provenance``: ``crown_only`` (pose nhận theo tiêu chí thân răng) hoặc ``full_arch_fallback``. Chế độ chỉ
+``provenance``: ``crown_only`` (pose nhận theo tiêu chí thân răng), ``full_arch_equivalent`` (mặt nạ toàn True) hoặc
+``full_arch_fallback``; ngưỡng đã áp ghi trong metrics (``applied_*``), lỗi tính số đo toàn cung (nếu có) ở ``wholearch_error``. Chế độ chỉ
 bật khi caller gọi hàm này; pipeline mặc định không gọi. Tỉ lệ thân răng < ``min_crown_share`` hoặc
 lưới con suy biến -> gọi đăng ký mặc định trên toàn lưới với ``config`` nguyên bản.
 """
@@ -43,6 +46,7 @@ from ivn.reg import (
     _compute_vertex_normals,
     _extract_cbct_surface_and_arch_probe,
     _require_finite_float,
+    _validate_points,
     register_ios_to_cbct,
 )
 
@@ -85,7 +89,7 @@ def _wholearch_stats(vertices, faces, cbct, result, register_kwargs):
             good = np.linalg.norm(cn, axis=1) > 1e-9
             dst, dn = cv[good], cn[good]
         if len(dst) < 3:
-            return None, None
+            return None, None, "target_surface_too_small"
         d, idx = cKDTree(dst).query(p_fin, k=1)
         best = None
         for sign in (1.0, -1.0):
@@ -95,9 +99,10 @@ def _wholearch_stats(vertices, faces, cbct, result, register_kwargs):
             rms = float(np.sqrt(np.mean(d[inl] ** 2))) if int(inl.sum()) >= 3 else None
             if best is None or fit > best[0]:
                 best = (fit, rms)
-        return best
-    except Exception:
-        return None, None
+        return best[0], best[1], None
+    except (RegistrationError, np.linalg.LinAlgError) as exc:
+        # Chỉ các lỗi dự kiến (đầu vào/đại số suy biến); mọi lỗi khác để nổi lên.
+        return None, None, "%s: %s" % (type(exc).__name__, exc)
 
 
 def crown_submesh(
@@ -142,8 +147,17 @@ def register_ios_to_cbct_crowns(
         raise RegistrationError(f"crown_min_icp_fitness phải thuộc (0, 1], nhận {cfit}")
     if crms <= 0.0:
         raise RegistrationError(f"crown_max_surface_rms_mm phải > 0, nhận {crms}")
-    if not isinstance(register_kwargs.get("config"), RegistrationConfig):
+    config = register_kwargs.get("config")
+    if not isinstance(config, RegistrationConfig):
         raise RegistrationError("thiếu config (RegistrationConfig)")
+    if cfit < float(config.min_icp_fitness):
+        raise RegistrationError(
+            f"crown_min_icp_fitness {cfit} không được thấp hơn config.min_icp_fitness {config.min_icp_fitness}")
+    if crms > float(config.max_surface_rms_mm):
+        raise RegistrationError(
+            f"crown_max_surface_rms_mm {crms} không được cao hơn config.max_surface_rms_mm {config.max_surface_rms_mm}")
+    # F2: mọi đỉnh (kể cả ngoài mặt nạ) phải hữu hạn, như đăng ký mặc định
+    _validate_points(ios_vertices, "ios_vertices", min_count=3)
     mask = np.asarray(crown_vertex_mask)
     verts = np.asarray(ios_vertices)
     if mask.dtype != np.bool_ or mask.ndim != 1:
@@ -164,8 +178,13 @@ def register_ios_to_cbct_crowns(
     elif len(sub_f) < _MIN_SUBMESH_FACES or len(sub_v) < 3:
         reason = "crown_submesh_degenerate"
 
+    mode = "full_arch_fallback" if reason else ("full_arch_equivalent" if bool(mask.all()) else "crown_only")
     prov = {
-        "registration_mode": "full_arch_fallback" if reason else "crown_only",
+        "registration_mode": mode,
+        "applied_min_icp_fitness": cfit if not reason else float(config.min_icp_fitness),
+        "applied_max_surface_rms_mm": crms if not reason else float(config.max_surface_rms_mm),
+        "config_min_icp_fitness": float(config.min_icp_fitness),
+        "config_max_surface_rms_mm": float(config.max_surface_rms_mm),
         "crown_share": share,
         "min_crown_share": share_min,
         "crown_min_icp_fitness": cfit,
@@ -174,7 +193,9 @@ def register_ios_to_cbct_crowns(
         "note": (
             "pose nhận theo tiêu chí THÂN RĂNG (fitness/RMS đo trên đỉnh răng, ngưỡng riêng); "
             "số đo toàn cung chỉ báo, không gate"
-            if reason is None else "mặt nạ không dùng; cổng toàn cung mặc định"
+            if mode == "crown_only" else (
+                "mặt nạ toàn True: tương đương toàn cung, ngưỡng áp >= config" if reason is None
+                else "mặt nạ không dùng; cổng toàn cung mặc định")
         ),
     }
     if reason is not None:
@@ -185,20 +206,27 @@ def register_ios_to_cbct_crowns(
     kw = dict(register_kwargs)
     kw["config"] = replace(kw["config"], min_icp_fitness=cfit, max_surface_rms_mm=crms)
     res = register_ios_to_cbct(sub_v, sub_f, cbct_volume_or_surface, **kw)
-    w_fit, w_rms = _wholearch_stats(verts, faces, cbct_volume_or_surface, res, register_kwargs)
+    w_fit, w_rms, w_err = _wholearch_stats(verts, faces, cbct_volume_or_surface, res, register_kwargs)
+    prov["wholearch_error"] = w_err
     res = _with_provenance(res, prov, w_fit, w_rms)
     return CrownRegistrationResult(res, True, share, int(mask.sum()), int(len(sub_f)), None, prov)
 
 
 def _with_provenance(res, prov, w_fit, w_rms):
     metrics = dict(res.gate.metrics)
+    crown_like = prov["registration_mode"] != "full_arch_fallback"
     metrics.update({
+        "applied_min_icp_fitness": prov["applied_min_icp_fitness"],
+        "applied_max_surface_rms_mm": prov["applied_max_surface_rms_mm"],
+        "config_min_icp_fitness": prov["config_min_icp_fitness"],
+        "config_max_surface_rms_mm": prov["config_max_surface_rms_mm"],
+        "wholearch_error": prov.get("wholearch_error"),
         "registration_mode": prov["registration_mode"],
-        "crown_fitness": res.icp_fitness if prov["registration_mode"] == "crown_only" else None,
-        "crown_surface_rms_mm": res.surface_rms_mm if prov["registration_mode"] == "crown_only" else None,
-        "wholearch_icp_fitness": w_fit if prov["registration_mode"] == "crown_only" else res.icp_fitness,
-        "wholearch_surface_rms_mm": w_rms if prov["registration_mode"] == "crown_only" else res.surface_rms_mm,
-        "wholearch_gated": prov["registration_mode"] != "crown_only",
+        "crown_fitness": res.icp_fitness if crown_like else None,
+        "crown_surface_rms_mm": res.surface_rms_mm if crown_like else None,
+        "wholearch_icp_fitness": w_fit if crown_like else res.icp_fitness,
+        "wholearch_surface_rms_mm": w_rms if crown_like else res.surface_rms_mm,
+        "wholearch_gated": not crown_like,
         "crown_share": prov["crown_share"],
     })
     gate = GateReport(passed=res.gate.passed, failed_gates=res.gate.failed_gates, metrics=metrics)

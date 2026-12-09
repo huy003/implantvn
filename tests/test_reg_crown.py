@@ -39,6 +39,7 @@ def test_all_true_mask_is_bit_identical_to_default():
     base = register_ios_to_cbct(v, f, surf, **kw)
     out = register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=np.ones(len(v), bool), min_crown_share=0.5, **CROWN, **kw)
     assert out.used_crown_mask is True and out.crown_share == 1.0
+    assert out.provenance["registration_mode"] == "full_arch_equivalent"
     assert np.array_equal(out.result.transform_ios_to_cbct, base.transform_ios_to_cbct)
     assert out.result.gate.passed == base.gate.passed and out.result.gate.failed_gates == base.gate.failed_gates
     assert out.result.heldout_tre_mm == base.heldout_tre_mm
@@ -134,8 +135,45 @@ def test_volume_input_reports_wholearch_stats(tmp_path):
     out = register_ios_to_cbct_crowns(p["ios_vertices"], p["ios_faces"], vol, crown_vertex_mask=mask,
                                       min_crown_share=0.5, **CROWN, **kw)
     m = out.result.gate.metrics
-    assert m["registration_mode"] == "crown_only"
+    assert m["registration_mode"] == "full_arch_equivalent"
+    assert m["wholearch_error"] is None
     assert m["wholearch_icp_fitness"] is not None and m["wholearch_surface_rms_mm"] is not None
+
+
+def test_p5_loose_crown_thresholds_looser_than_config_raise():
+    v, f, surf, mask, kw = _case()
+    base = dict(crown_vertex_mask=mask, min_crown_share=0.2, **kw)  # config: fitness 0.40, rms 0.50
+    with pytest.raises(RegistrationError):
+        register_ios_to_cbct_crowns(v, f, surf, crown_min_icp_fitness=0.05, crown_max_surface_rms_mm=0.5, **base)
+    with pytest.raises(RegistrationError):
+        register_ios_to_cbct_crowns(v, f, surf, crown_min_icp_fitness=0.4, crown_max_surface_rms_mm=2.0, **base)
+    out = register_ios_to_cbct_crowns(v, f, surf, crown_min_icp_fitness=0.5, crown_max_surface_rms_mm=0.3, **base)
+    m = out.result.gate.metrics
+    assert m["applied_min_icp_fitness"] == 0.5 and m["applied_max_surface_rms_mm"] == 0.3
+    assert m["config_min_icp_fitness"] == 0.40 and m["config_max_surface_rms_mm"] == 0.50
+
+
+def test_nonfinite_vertex_outside_mask_raises():
+    v, f, surf, mask, kw = _case()
+    for bad in (np.nan, np.inf):
+        v2 = v.copy()
+        idx = int(np.flatnonzero(~mask)[0])
+        v2[idx, 0] = bad
+        with pytest.raises(RegistrationError):
+            register_ios_to_cbct_crowns(v2, f, surf, crown_vertex_mask=mask, min_crown_share=0.2, **CROWN, **kw)
+
+
+def test_wholearch_expected_error_recorded_unexpected_propagates(monkeypatch):
+    import ivn.reg_crown as rc
+
+    v, f, surf, mask, kw = _case()
+    monkeypatch.setattr(rc, "_compute_vertex_normals", lambda *a, **k: (_ for _ in ()).throw(RegistrationError("x")))
+    out = register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=mask, min_crown_share=0.2, **CROWN, **kw)
+    assert out.result.gate.metrics["wholearch_error"].startswith("RegistrationError")
+    assert out.result.gate.metrics["wholearch_icp_fitness"] is None
+    monkeypatch.setattr(rc, "_compute_vertex_normals", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug")))
+    with pytest.raises(RuntimeError):
+        register_ios_to_cbct_crowns(v, f, surf, crown_vertex_mask=mask, min_crown_share=0.2, **CROWN, **kw)
 
 
 def test_reg_py_untouched_by_module_and_sources_parse_py39():
