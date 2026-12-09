@@ -17,12 +17,16 @@ không tính được độ xuyên -> ``None``, không bao giờ 0 giả). Code 
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 __all__ = [
+    "CONTACT_TOL_MM",
+    "EXACT",
+    "LOWER_BOUND",
     "MultiImplantError",
     "ImplantSolid",
     "SurfaceDistanceResult",
@@ -39,12 +43,24 @@ VIOLATION_TOO_CLOSE = "too_close"
 VIOLATION_OVERLAP = "overlap"
 VIOLATION_ANGLE_EXCEEDED = "angle_exceeded"
 
-# Dung sai số (không phải ngưỡng lâm sàng): khoảng cách <= _TOUCH_TOL_MM coi là chạm/chồng lấn.
-_TOUCH_TOL_MM = 1e-9
-_MIN_NORM = 1e-9
+# Các hằng dưới đây là DUNG SAI SỐ / MIỀN SỐ HỌC, KHÔNG phải ngưỡng lâm sàng.
+# Dung sai tiếp xúc: khe bề mặt <= CONTACT_TOL_MM được coi là chạm (overlap=True, distance=0.0). Đây là
+# hành vi BẢO THỦ: khe thật 0..1e-6 mm (1 micromet) bị báo như chồng lấn, không bao giờ ngược lại. Giá trị
+# lớn hơn sai số GJK (~1e-9 mm đo được) để kết quả không nhấp nháy theo nhiễu số.
+CONTACT_TOL_MM = 1e-6
+# Miền số học hợp lệ (ngoài miền -> raise, tránh tràn số/inf lọt qua thành "an toàn"):
+SIZE_MIN_MM = 1e-3   # đường kính, chiều dài > 1e-3 mm (kích thước implant thật ~1-20 mm)
+SIZE_MAX_MM = 1e3    # <= 1e3 mm
+COORD_MAX_MM = 1e5   # |tọa độ| <= 1e5 mm (100 m, lớn hơn mọi FOV CBCT)
+_MIN_NORM = 1e-9     # |max-abs thành phần trục| tối thiểu trước khi chuẩn hóa
 _GJK_MAX_ITER = 256
-_EPA_MAX_ITER = 400
+_GJK_EXACT_ERR_MM = 1e-9   # dừng "chính xác" khi cận sai số gap/|v| <= giá trị này
+_GJK_STALL_ERR_MM = 1e-6   # đình trệ do nhiễu: chấp nhận nếu cận sai số <= giá trị này, ngược lại trả cận dưới
+_EPA_MAX_ITER = 150
 _EPA_TOL_MM = 1e-7
+_EPA_TIME_BUDGET_S = 0.5
+EXACT = "exact"
+LOWER_BOUND = "conservative_lower_bound"
 
 
 class MultiImplantError(Exception):
@@ -61,29 +77,39 @@ def _num(value: Any, name: str) -> float:
     return v
 
 
-def _pos(value: Any, name: str) -> float:
+def _size(value: Any, name: str) -> float:
     v = _num(value, name)
-    if not v > 0.0:
-        raise MultiImplantError("%s phải > 0, nhận %r" % (name, value))
+    if not (SIZE_MIN_MM < v <= SIZE_MAX_MM):
+        raise MultiImplantError(
+            "%s phải trong (%g, %g] mm (miền số học), nhận %r" % (name, SIZE_MIN_MM, SIZE_MAX_MM, value)
+        )
     return v
 
 
-def _vec3(value: Any, name: str) -> np.ndarray:
-    try:
-        arr = np.asarray(value, dtype=np.float64)
-    except (TypeError, ValueError):
-        raise MultiImplantError("%s phải là vector 3 số" % name)
-    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
-        raise MultiImplantError("%s phải là vector 3 số hữu hạn, nhận %r" % (name, value))
-    return arr
+def _vec3_raw(value: Any, name: str) -> Tuple[float, float, float]:
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__len__") or len(value) != 3:
+        raise MultiImplantError("%s phải là vector 3 số, nhận %r" % (name, value))
+    return (_num(value[0], name + "[0]"), _num(value[1], name + "[1]"), _num(value[2], name + "[2]"))
+
+
+def _point(value: Any, name: str) -> np.ndarray:
+    v = _vec3_raw(value, name)
+    if max(abs(c) for c in v) > COORD_MAX_MM:
+        raise MultiImplantError("%s: |tọa độ| phải <= %g mm (miền số học), nhận %r" % (name, COORD_MAX_MM, value))
+    return np.array(v, dtype=np.float64)
 
 
 def _unit(value: Any, name: str) -> np.ndarray:
-    arr = _vec3(value, name)
-    n = float(np.linalg.norm(arr))
-    if not n >= _MIN_NORM:
-        raise MultiImplantError("%s suy biến (|v|=%r)" % (name, n))
-    return arr / n
+    v = np.array(_vec3_raw(value, name), dtype=np.float64)
+    m = float(np.max(np.abs(v)))
+    if not m >= _MIN_NORM:
+        raise MultiImplantError("%s suy biến (max|v|=%r)" % (name, m))
+    w = v / m  # chia max-abs trước: không tràn/underflow với 1e200 hay 1e-200
+    n = float(np.linalg.norm(w))
+    u = w / n
+    if not (math.isfinite(n) and np.all(np.isfinite(u))):
+        raise MultiImplantError("%s không chuẩn hóa được" % name)
+    return u
 
 
 # ----------------------------------------------------------------------------- solid
@@ -101,13 +127,13 @@ class ImplantSolid:
     def __post_init__(self) -> None:
         if not isinstance(self.implant_id, str) or not self.implant_id.strip():
             raise MultiImplantError("implant_id phải là chuỗi không rỗng")
-        p = _vec3(self.platform_lps, "platform_lps")
+        p = _point(self.platform_lps, "platform_lps")
         u = _unit(self.axis_lps, "axis_lps")
         object.__setattr__(self, "platform_lps", (float(p[0]), float(p[1]), float(p[2])))
         object.__setattr__(self, "axis_lps", (float(u[0]), float(u[1]), float(u[2])))
-        object.__setattr__(self, "length_mm", _pos(self.length_mm, "length_mm"))
-        object.__setattr__(self, "platform_diameter_mm", _pos(self.platform_diameter_mm, "platform_diameter_mm"))
-        object.__setattr__(self, "apex_diameter_mm", _pos(self.apex_diameter_mm, "apex_diameter_mm"))
+        object.__setattr__(self, "length_mm", _size(self.length_mm, "length_mm"))
+        object.__setattr__(self, "platform_diameter_mm", _size(self.platform_diameter_mm, "platform_diameter_mm"))
+        object.__setattr__(self, "apex_diameter_mm", _size(self.apex_diameter_mm, "apex_diameter_mm"))
 
     @classmethod
     def cylinder(
@@ -254,11 +280,43 @@ def _cp_tetra(pts: List[np.ndarray]) -> Tuple[Optional[np.ndarray], List[int]]:
     return best[1], best[2]
 
 
-def _gjk(a: ImplantSolid, b: ImplantSolid) -> Tuple[float, bool]:
-    """Trả (khoảng cách bề mặt, overlap). Khoảng cách = 0.0 khi overlap."""
+def _seg_seg_dist(p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndarray) -> float:
+    """Khoảng cách giữa hai đoạn thẳng (Ericson §5.1.9)."""
+    d1, d2, r = q1 - p1, q2 - p2, p1 - p2
+    a, e, f = float(d1 @ d1), float(d2 @ d2), float(d2 @ r)
+    c, b = float(d1 @ r), float(d1 @ d2)
+    den = a * e - b * b
+    s_ = min(max((b * f - c * e) / den, 0.0), 1.0) if den > 1e-14 * a * e else 0.0
+    t = (b * s_ + f) / e
+    if t < 0.0:
+        t, s_ = 0.0, min(max(-c / a, 0.0), 1.0)
+    elif t > 1.0:
+        t, s_ = 1.0, min(max((b - c) / a, 0.0), 1.0)
+    return float(np.linalg.norm((p1 + d1 * s_) - (p2 + d2 * t)))
+
+
+def _capsule_lower_bound(a: ImplantSolid, b: ImplantSolid) -> float:
+    """Cận dưới chứng minh được: nón cụt nằm trong capsule (trục + bán kính lớn nhất) nên khoảng cách
+    thật >= khoảng cách đoạn-trục trừ hai bán kính lớn nhất (có thể âm)."""
+    ca0, ua, ra0, ra1 = a._arrays()
+    cb0, ub, rb0, rb1 = b._arrays()
+    return _seg_seg_dist(ca0, ca0 + ua * a.length_mm, cb0, cb0 + ub * b.length_mm) - max(ra0, ra1) - max(rb0, rb1)
+
+
+def _gjk(a: ImplantSolid, b: ImplantSolid) -> Tuple[float, bool, str, str]:
+    """Trả (khoảng cách, bên_trong, exactness, ghi chú). Không bao giờ raise vì không hội tụ.
+
+    ``exact``: sai số <= ~1e-9..1e-6 mm. ``conservative_lower_bound``: GJK đình trệ; giá trị trả về là cận
+    dưới chứng minh được (mọi điểm x của hiệu Minkowski thoả x.v >= |v|^2 - gap nên |x| >= (|v|^2-gap)/|v|),
+    lấy max với cận capsule; khoảng cách thật >= giá trị này, nên kiểm too_close trên nó là bảo thủ.
+    """
 
     def sup(d: np.ndarray) -> np.ndarray:
         return a.support(d) - b.support(-d)
+
+    def lower_bound(vv: float, gap: float, why: str) -> Tuple[float, bool, str, str]:
+        lb = max((vv - gap) / math.sqrt(vv) if vv > 0.0 else 0.0, _capsule_lower_bound(a, b), 0.0)
+        return lb, False, LOWER_BOUND, "GJK %s; trả cận dưới chứng minh được" % why
 
     d0 = a.centroid_hint() - b.centroid_hint()
     if float(np.linalg.norm(d0)) < 1e-12:
@@ -266,20 +324,23 @@ def _gjk(a: ImplantSolid, b: ImplantSolid) -> Tuple[float, bool]:
     simplex: List[np.ndarray] = [sup(d0)]
     v = simplex[0].copy()
     prev_vv = float("inf")
+    vv, gap = float(np.dot(v, v)), float("inf")
     for _ in range(_GJK_MAX_ITER):
         vv = float(np.dot(v, v))
-        if vv <= _TOUCH_TOL_MM ** 2:
-            return 0.0, True
+        if vv <= 1e-24:
+            return 0.0, True, EXACT, ""
         w = sup(-v)
-        # gap = |v|^2 - min_x(x.v) >= 0; = 0 khi v là điểm gần gốc nhất của hiệu Minkowski
+        # gap = |v|^2 - min_x(x.v) >= 0; cận sai số khoảng cách = gap/|v|
         gap = vv + float(np.dot(w, -v))
-        if gap <= 1e-10 * vv + 1e-14:
-            return math.sqrt(vv), False
-        if vv >= prev_vv * (1.0 - 1e-15) and gap <= 1e-8 * vv:
-            return math.sqrt(vv), False  # đình trệ do nhiễu số khi đã hội tụ
+        nv = math.sqrt(vv)
+        if gap / nv <= _GJK_EXACT_ERR_MM:
+            return nv, False, EXACT, ""
+        stalled = vv >= prev_vv * (1.0 - 1e-15) or any(float(np.dot(w - s_, w - s_)) <= 1e-28 for s_ in simplex)
+        if stalled:
+            if gap / nv <= _GJK_STALL_ERR_MM:
+                return nv, False, EXACT, ""
+            return lower_bound(vv, gap, "đình trệ (gap/|v|=%.2e mm)" % (gap / nv))
         prev_vv = vv
-        if any(float(np.dot(w - s, w - s)) <= 1e-28 for s in simplex):
-            return math.sqrt(vv), False  # không tiến triển thêm
         simplex.append(w)
         n = len(simplex)
         if n == 2:
@@ -289,10 +350,10 @@ def _gjk(a: ImplantSolid, b: ImplantSolid) -> Tuple[float, bool]:
         else:
             vq, keep = _cp_tetra(simplex)
             if vq is None:
-                return 0.0, True
+                return 0.0, True, EXACT, ""
             v = vq
         simplex = [simplex[i] for i in keep]
-    raise MultiImplantError("GJK không hội tụ sau %d vòng" % _GJK_MAX_ITER)
+    return lower_bound(vv, gap, "không hội tụ sau %d vòng" % _GJK_MAX_ITER)
 
 
 # ----------------------------------------------------------------------------- EPA
@@ -317,7 +378,10 @@ def _penetration_depth(a: ImplantSolid, b: ImplantSolid) -> Tuple[Optional[float
         return a.support(d) - b.support(-d)
 
     pts = [h(d / np.linalg.norm(d)) for d in _SEED_DIRS]
+    t_end = time.perf_counter() + _EPA_TIME_BUDGET_S
     for _ in range(_EPA_MAX_ITER):
+        if time.perf_counter() > t_end:
+            return None, "EPA vượt ngân sách thời gian %.2f s" % _EPA_TIME_BUDGET_S
         try:
             hull = ConvexHull(np.asarray(pts))
         except QhullError as exc:
@@ -330,9 +394,9 @@ def _penetration_depth(a: ImplantSolid, b: ImplantSolid) -> Tuple[Optional[float
             n = eq[worst, :3]
             p = h(n)
             if float(np.dot(p, n)) < -1e-12:
-                return None, "EPA: gốc nằm ngoài hiệu Minkowski (mâu thuẫn với GJK)"
+                return None, "EPA: không dựng được hull bao gốc (khối trùng/lồng nhau suy biến); độ xuyên không tính được, KHÔNG phải 0"
             if any(float(np.dot(p - q, p - q)) < 1e-24 for q in pts):
-                return None, "EPA: không mở rộng được hull ban đầu"
+                return None, "EPA: không mở rộng được hull ban đầu (khối suy biến); độ xuyên không tính được, KHÔNG phải 0"
             pts.append(p)
             continue
         near = int(np.argmin(-offs))
@@ -345,19 +409,46 @@ def _penetration_depth(a: ImplantSolid, b: ImplantSolid) -> Tuple[Optional[float
     return None, "EPA không hội tụ sau %d vòng (sai số > %g mm)" % (_EPA_MAX_ITER, _EPA_TOL_MM)
 
 
+def _parallel_cylinder_depth(a: ImplantSolid, b: ImplantSolid) -> Optional[float]:
+    """Độ xuyên giải tích cho hai TRỤ có trục song song (hoặc đối song). ``None`` nếu không áp dụng.
+
+    A-B (Minkowski) là một trụ bán kính R = rA + rB; độ xuyên = khoảng cách từ điểm gốc (nằm trong) tới
+    biên trụ đó = min(R - d_vuông_góc, hai khoảng cách tới nắp theo trục).
+    """
+    if a.platform_diameter_mm != a.apex_diameter_mm or b.platform_diameter_mm != b.apex_diameter_mm:
+        return None
+    ca, ua, ra, _ = a._arrays()
+    cb, ub, rb, _ = b._arrays()
+    if float(np.linalg.norm(np.cross(ua, ub))) > 1e-12:
+        return None
+    off = cb - ca
+    s0 = float(off @ ua)
+    sgn = 1.0 if float(ua @ ub) > 0 else -1.0
+    blo, bhi = (s0, s0 + b.length_mm) if sgn > 0 else (s0 - b.length_mm, s0)
+    d_perp = float(np.linalg.norm(off - s0 * ua))
+    depth = min(ra + rb - d_perp, a.length_mm - blo, bhi - 0.0)
+    return depth if depth >= 0.0 else None
+
+
 # ----------------------------------------------------------------------------- public API
 @dataclass(frozen=True)
 class SurfaceDistanceResult:
-    """Kết quả khoảng cách bề mặt hai khối. ``distance_mm == 0.0`` kèm ``overlap=True`` khi chạm/chồng lấn.
+    """Kết quả khoảng cách bề mặt hai khối.
 
-    ``penetration_depth_mm``: độ xuyên nhỏ nhất (mm; 0.0 khi chỉ chạm); ``None`` khi không overlap
-    hoặc EPA không hội tụ (``penetration_note`` nêu lý do). Với khối chồng lấn, ``None`` KHÔNG có nghĩa 0.
+    - ``distance_mm == 0.0`` kèm ``overlap=True`` khi chạm/chồng lấn. **Dung sai tiếp xúc** ``CONTACT_TOL_MM``
+      (1e-6 mm): khe thật <= dung sai này bị báo là chạm (bảo thủ, không bao giờ ngược lại).
+    - ``exactness``: ``"exact"`` (sai số <= ~1e-6 mm, thường ~1e-9) hoặc ``"conservative_lower_bound"``
+      khi GJK đình trệ: ``distance_mm`` là cận dưới chứng minh được của khoảng cách thật.
+    - ``penetration_depth_mm``: mm; 0.0 khi chỉ chạm không xuyên; ``None`` khi không overlap hoặc không tính
+      được (``penetration_note`` nêu lý do). Với khối chồng lấn, ``None`` KHÔNG có nghĩa 0.
     """
 
     distance_mm: float
     overlap: bool
     penetration_depth_mm: Optional[float]
     penetration_note: str
+    exactness: str = EXACT
+    exactness_note: str = ""
 
 
 def _require_solid(x: Any, name: str) -> ImplantSolid:
@@ -367,14 +458,29 @@ def _require_solid(x: Any, name: str) -> ImplantSolid:
 
 
 def implant_surface_distance_mm(a: ImplantSolid, b: ImplantSolid) -> SurfaceDistanceResult:
-    """Khoảng cách bề mặt nhỏ nhất giữa hai implant (GJK chính xác tới dung sai số ~1e-9 mm)."""
+    """Khoảng cách bề mặt nhỏ nhất giữa hai implant (GJK; xem ``SurfaceDistanceResult`` về dung sai)."""
     a = _require_solid(a, "a")
     b = _require_solid(b, "b")
-    dist, overlap = _gjk(a, b)
-    if not overlap:
-        return SurfaceDistanceResult(dist, False, None, "không chồng lấn")
-    depth, note = _penetration_depth(a, b)
-    return SurfaceDistanceResult(0.0, True, depth, note)
+    dist, inside, exactness, xnote = _gjk(a, b)
+    if not math.isfinite(dist):
+        raise MultiImplantError("khoảng cách không hữu hạn (%r): từ chối thay vì báo an toàn" % dist)
+    if inside:
+        depth = _parallel_cylinder_depth(a, b)
+        note = "giải tích (hai trụ song trục)" if depth is not None else ""
+        if depth is None:
+            depth, note = _penetration_depth(a, b)
+        if depth is not None and not math.isfinite(depth):
+            depth, note = None, "độ xuyên không hữu hạn"
+        return SurfaceDistanceResult(0.0, True, depth, note, exactness, xnote)
+    if dist <= CONTACT_TOL_MM:
+        if exactness == EXACT:
+            return SurfaceDistanceResult(
+                0.0, True, 0.0, "tiếp xúc trong dung sai %g mm, không xuyên" % CONTACT_TOL_MM, exactness, xnote
+            )
+        return SurfaceDistanceResult(
+            0.0, True, None, "không chứng minh được tách rời (cận dưới <= dung sai); xử lý như chạm", exactness, xnote
+        )
+    return SurfaceDistanceResult(dist, False, None, "không chồng lấn", exactness, xnote)
 
 
 def inter_axis_angle_deg(a: ImplantSolid, b: ImplantSolid, *, undirected: bool = False) -> float:
@@ -390,7 +496,10 @@ def inter_axis_angle_deg(a: ImplantSolid, b: ImplantSolid, *, undirected: bool =
     dt = float(np.dot(u1, u2))
     if undirected:
         dt = abs(dt)
-    return math.degrees(math.atan2(cr, dt))
+    ang = math.degrees(math.atan2(cr, dt))
+    if not math.isfinite(ang):
+        raise MultiImplantError("góc không hữu hạn")
+    return ang
 
 
 @dataclass(frozen=True)
@@ -403,6 +512,8 @@ class PairCheckResult:
     axis_angle_deg: float
     violations: Tuple[str, ...]
     passed: bool
+    exactness: str = EXACT
+    exactness_note: str = ""
 
 
 def _threshold(value: Any, name: str) -> float:
@@ -447,7 +558,7 @@ def check_implant_pairs(
             out.append(
                 PairCheckResult(
                     ids[i], ids[j], sd.distance_mm, sd.overlap, sd.penetration_depth_mm, ang,
-                    tuple(viol), not viol,
+                    tuple(viol), not viol, sd.exactness, sd.exactness_note,
                 )
             )
     return out
