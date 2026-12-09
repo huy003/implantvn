@@ -50,6 +50,7 @@ __all__ = [
     "SinusError",
     "SinusSegmentationResult",
     "implant_sinus_protrusion_mm",
+    "implant_sinus_protrusion_upper_bound_mm",
     "residual_bone_height",
     "segment_sinus_roi",
 ]
@@ -112,6 +113,18 @@ class ResidualBoneHeightResult:
         axis_lps: Unit measurement axis in ``CBCT_LPS`` pointing from crest toward sinus.
         definition: Human-readable definition of the geometric measurement.
         provenance: Metadata dictionary (e.g. sampling step, mask source).
+        rbh_lower_bound_mm: PROVEN lower bound on the true crest-to-floor bone length
+            along ``axis_lps`` (K11). ``rbh_mm`` is a DISPLAY estimate that can exceed the true
+            height by up to ~one voxel step along the ray; use this field for decisions.
+            Assumption: cell-regular bone (a voxel cell whose 8 corner centres are all in
+            ``bone_mask`` lies entirely in true bone). ``None`` = not certifiable.
+        rbh_lower_bound_after_budget_mm: ``rbh_lower_bound_mm - error_budget_mm`` (may be
+            negative); ``None`` iff ``rbh_lower_bound_mm`` is ``None``.
+        sinus_floor_lower_bound_point_lps: Ray point such that true bone reaches AT LEAST
+            this far along the MEASUREMENT RAY only. Do NOT project it onto another axis /
+            offset platform (sloping floor): use ``implant_sinus_protrusion_upper_bound_mm``.
+        WARNING (assumption G, K11R F3): bounds assume bone has no cavity/hole thinner than
+        one voxel cell hidden between 8 bone centres; mask cannot show such features.
     """
 
     rbh_mm: float
@@ -127,6 +140,13 @@ class ResidualBoneHeightResult:
         "surface along axis_lps via bone_mask (CBCT_LPS mm)"
     )
     provenance: dict[str, Any] = field(default_factory=dict)
+    # K11 (conservative bound, see docs/knowledge/K11.md). ``None`` = no bone interval along
+    # the ray could be CERTIFIED (bone thinner than one voxel cell, or hand-built result);
+    # consumers MUST then fail closed (never read None as 0 or fall back to ``rbh_mm``
+    # for a safety decision).
+    rbh_lower_bound_mm: float | None = None
+    rbh_lower_bound_after_budget_mm: float | None = None
+    sinus_floor_lower_bound_point_lps: tuple[float, float, float] | None = None
 
 
 # --- Internal validation & low-memory geometry helpers ---------------------
@@ -529,6 +549,71 @@ def segment_sinus_roi(
     )
 
 
+def _certified_bone_run(
+    bone_arr: np.ndarray,
+    aff: np.ndarray,
+    origin: np.ndarray,
+    axis: np.ndarray,
+    t_lo: float,
+    t_hi: float,
+) -> tuple[float, float] | None:
+    """Exact certified bone interval ``[t0, t1]`` on the ray inside ``[t_lo, t_hi]`` (K11).
+
+    Model: a closed voxel cell (the box spanned by 8 neighbouring voxel centres) whose 8
+    corner centres are all True in ``bone_arr`` lies entirely in true bone. The ray is cut
+    exactly at every index-plane crossing (no sampling step); the FIRST maximal run of
+    consecutive certified intervals starting at or after ``t_lo`` is returned (the
+    crest-touching bone segment). ``None`` when no cell on the window is certified.
+    """
+    nk, nj, ni = bone_arr.shape
+    if ni < 2 or nj < 2 or nk < 2 or not (t_hi > t_lo):
+        return None
+    inv = np.linalg.inv(aff)
+    o_ijk = inv[:3, :3] @ origin + inv[:3, 3]
+    d_ijk = inv[:3, :3] @ axis
+    cuts = [float(t_lo), float(t_hi)]
+    for dim in range(3):
+        if abs(float(d_ijk[dim])) < 1e-12:
+            continue
+        a = (o_ijk[dim] + t_lo * d_ijk[dim], o_ijk[dim] + t_hi * d_ijk[dim])
+        lo_i, hi_i = math.ceil(min(a) - 1e-9), math.floor(max(a) + 1e-9)
+        if hi_i < lo_i:
+            continue
+        idx = np.arange(lo_i, hi_i + 1, dtype=np.float64)
+        tt = (idx - o_ijk[dim]) / d_ijk[dim]
+        cuts.extend(float(x) for x in tt if t_lo < x < t_hi)
+    ts = np.unique(np.array(cuts, dtype=np.float64))
+    if ts.size < 2:
+        return None
+    mid = 0.5 * (ts[:-1] + ts[1:])
+    c = o_ijk[None, :] + mid[:, None] * d_ijk[None, :]
+    maxc = (ni - 2, nj - 2, nk - 2)
+    good = np.zeros(mid.shape[0], dtype=bool)
+    lo = np.floor(c - 1e-9)
+    hi = np.floor(c + 1e-9)
+    for combo in range(8):
+        sel = []
+        for dim in range(3):
+            v = hi[:, dim] if (combo >> dim) & 1 else lo[:, dim]
+            sel.append(np.clip(v, 0, maxc[dim]).astype(np.int64))
+        # Gather the 8 corner centres of each candidate cell only (no full-volume copy:
+        # keeps peak memory O(ray), required by the 600^3 memory contract).
+        cell_ok = np.ones(mid.shape[0], dtype=bool)
+        for off in range(8):
+            cell_ok &= bone_arr[
+                sel[2] + ((off >> 2) & 1), sel[1] + ((off >> 1) & 1), sel[0] + (off & 1)
+            ]
+        good |= cell_ok
+    first = np.flatnonzero(good)
+    if first.size == 0:
+        return None
+    a0 = int(first[0])
+    a1 = a0
+    while a1 + 1 < good.size and bool(good[a1 + 1]):
+        a1 += 1
+    return float(ts[a0]), float(ts[a1 + 1])
+
+
 def residual_bone_height(
     bone_mask: np.ndarray | Any,
     sinus_floor_or_cavity_mask: np.ndarray | Any,
@@ -687,7 +772,31 @@ def residual_bone_height(
     except GeometryError as exc:
         raise SinusError(str(exc)) from exc
 
+    run = _certified_bone_run(
+        bone_arr, aff, site_vec, axis_unit, trace.t_crest_mm, trace.t_bone_exit_mm
+    )
+    if run is None:
+        lb_mm = None
+        lb_after = None
+        lb_pt = None
+        lb_prov: dict[str, Any] = {"rbh_lower_bound_certified": False}
+    else:
+        # 1e-9 mm margin absorbs float noise in the exact cell-plane crossings.
+        lb_mm = float(max(0.0, (run[1] - run[0]) - 1e-9))
+        lb_after = float(lb_mm - budget)
+        end_lb = site_vec + run[1] * axis_unit
+        lb_pt = (float(end_lb[0]) + 0.0, float(end_lb[1]) + 0.0, float(end_lb[2]) + 0.0)
+        lb_prov = {
+            "rbh_lower_bound_certified": True,
+            "t_lower_bound_start_mm": float(run[0]),
+            "t_lower_bound_end_mm": float(run[1]),
+            "lower_bound_model": "union of voxel cells with all 8 corner centres in bone_mask",
+        }
+
     return ResidualBoneHeightResult(
+        rbh_lower_bound_mm=lb_mm,
+        rbh_lower_bound_after_budget_mm=lb_after,
+        sinus_floor_lower_bound_point_lps=lb_pt,
         rbh_mm=trace.height_mm,
         rbh_after_budget_mm=trace.height_after_budget_mm,
         error_budget_mm=trace.error_budget_mm,
@@ -706,6 +815,7 @@ def residual_bone_height(
             "sinus_gap_mm": float(max(0.0, trace.struct_contact_t_mm - trace.t_end_mm)),
             "bone_mask_source": bone_source,
             "sinus_mask_source": sinus_source,
+            **lb_prov,
         },
     )
 
@@ -803,3 +913,113 @@ def implant_sinus_protrusion_mm(
     if not math.isfinite(protrusion):
         raise SinusError("Computed non-finite sinus protrusion — fail closed")
     return protrusion + 0.0
+
+
+def implant_sinus_protrusion_upper_bound_mm(
+    bone_mask: np.ndarray | Any,
+    vol: Volume,
+    *,
+    platform_lps: tuple[float, float, float] | np.ndarray,
+    axis_lps: tuple[float, float, float] | np.ndarray,
+    length_mm: float,
+    radius_mm: float,
+    bone_affine: np.ndarray | None = None,
+) -> float:
+    """PROVEN upper bound of the implant length NOT enclosed by certified bone, mm.
+
+    Semantics: ``result = length - (total axial length on which the whole cylinder
+    cross-section lies in certified bone)``. It is >= the part of the implant outside true
+    bone, hence >= the apex protrusion into the sinus (any uncertified axial span, wherever
+    it is - thin layers, cavities, air above the crest - counts as "possibly outside bone").
+    Place ``platform_lps`` at the bony crest: air coronal to the crest makes the bound more
+    conservative (larger), never smaller.
+
+    Measured on the IMPLANT's own solid cylinder (``platform_lps``, unit ``axis_lps``,
+    ``length_mm``, ``radius_mm``), independent of any RBH ray: no lateral-offset or
+    axis-alignment tolerance is needed (K11R F1/F2). Result = ``length - t_c`` where ``t_c``
+    is the summed length of axial intervals on which the whole cylinder cross-section is
+    certified bone, so every cylinder point (including the edge under a sloping floor)
+    is inside bone there. Hence
+    ``result >= L - (true bone-contained length)``.
+
+    Certification (K11 assumption G): a closed voxel cell with all 8 corner centres in
+    ``bone_mask`` lies in true bone (see ``docs/knowledge/K11.md``; cavities/spikes
+    thinner than one cell violate G and are NOT covered). A cell not certified ("bad") is
+    assumed able to touch the cylinder if its centre is within ``radius + rho`` of the axis
+    (``rho`` = half the longest cell diagonal in mm) and blocks axial span ``w +/- rho``.
+
+    Raises ``SinusError`` (fail closed) for invalid inputs, a cylinder (padded by ``rho``)
+    leaving the FOV, or no certified bone interval on the cylinder.
+    """
+    vol_data, aff, _sp = _validate_volume(vol)
+    shape = (int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2]))
+    bone_arr, _src = _unpack_and_validate_mask(
+        bone_mask, shape, aff, "bone_mask", explicit_affine=bone_affine, affine_name="bone_affine"
+    )
+    p0 = np.array(_validate_vec3(platform_lps, "platform_lps"), dtype=np.float64)
+    ax = np.array(_validate_vec3(axis_lps, "axis_lps"), dtype=np.float64)
+    nrm = float(np.linalg.norm(ax))
+    if abs(nrm - 1.0) > _AXIS_UNIT_TOL:
+        raise SinusError(f"axis_lps must be a unit vector, got norm={nrm:.6g}")
+    ax = ax / nrm
+    length = _validate_finite_float(length_mm, "length_mm")
+    radius = _validate_finite_float(radius_mm, "radius_mm")
+    if length <= 0.0 or radius < 0.0:
+        raise SinusError("length_mm must be > 0 and radius_mm >= 0")
+    lin = aff[:3, :3]
+    rho = 0.5 * max(
+        float(np.linalg.norm(lin @ np.array([1.0, sy, sz])))
+        for sy in (-1.0, 1.0)
+        for sz in (-1.0, 1.0)
+    )
+    pad = radius + rho
+    box = np.array(
+        [p0 + sx * pad * np.eye(3)[d] for d in range(3) for sx in (-1.0, 1.0)]
+        + [p0 + length * ax + sx * pad * np.eye(3)[d] for d in range(3) for sx in (-1.0, 1.0)]
+    )
+    lo_l, hi_l = box.min(axis=0), box.max(axis=0)
+    corners = np.array(
+        [[x, y, z] for x in (lo_l[0], hi_l[0]) for y in (lo_l[1], hi_l[1]) for z in (lo_l[2], hi_l[2])]
+    )
+    inv = np.linalg.inv(aff)
+    cijk = (inv[:3, :3] @ corners.T).T + inv[:3, 3]
+    lo_i = np.floor(cijk.min(axis=0)).astype(np.int64) - 1
+    hi_i = np.ceil(cijk.max(axis=0)).astype(np.int64) + 1
+    maxc = np.array([shape[2] - 2, shape[1] - 2, shape[0] - 2])  # i, j, k
+    if np.any(lo_i < 0) or np.any(hi_i > maxc):
+        raise SinusError("implant cylinder leaves the FOV — cannot certify bone, fail closed")
+    ni_, nj_, nk_ = (int(hi_i[0] - lo_i[0] + 1), int(hi_i[1] - lo_i[1] + 1), int(hi_i[2] - lo_i[2] + 1))
+    if ni_ * nj_ * nk_ > 60_000_000:
+        raise SinusError("implant cylinder bounding region too large — fail closed")
+    good = np.ones((nk_, nj_, ni_), dtype=bool)
+    for off in range(8):
+        good &= bone_arr[
+            lo_i[2] + ((off >> 2) & 1) : lo_i[2] + ((off >> 2) & 1) + nk_,
+            lo_i[1] + ((off >> 1) & 1) : lo_i[1] + ((off >> 1) & 1) + nj_,
+            lo_i[0] + (off & 1) : lo_i[0] + (off & 1) + ni_,
+        ]
+    bk, bj, bi = np.nonzero(~good)
+    c_ijk = np.stack([bi + lo_i[0] + 0.5, bj + lo_i[1] + 0.5, bk + lo_i[2] + 0.5], axis=1)
+    c_lps = (aff[:3, :3] @ c_ijk.T).T + aff[:3, 3]
+    d = c_lps - p0[None, :]
+    w = d @ ax
+    rd = np.linalg.norm(d - w[:, None] * ax[None, :], axis=1)
+    rel = (rd <= radius + rho) & (w + rho > 0.0) & (w - rho < length)
+    ivl_lo = np.maximum(0.0, w[rel] - rho)
+    ivl_hi = np.minimum(length, w[rel] + rho)
+    order = np.argsort(ivl_lo)
+    ivl_lo, ivl_hi = ivl_lo[order], ivl_hi[order]
+    cur = 0.0
+    certified = 0.0
+    for lo_v, hi_v in zip(ivl_lo, ivl_hi):
+        if lo_v > cur:
+            certified += float(lo_v) - cur  # gap [cur, lo_v]: whole cylinder certified bone
+        cur = max(cur, float(hi_v))
+    if cur < length:
+        certified += length - cur
+    if certified <= 1e-9:
+        raise SinusError("no certified bone interval on the implant cylinder — fail closed")
+    out = float(max(0.0, length - (certified - 1e-9)))
+    if not math.isfinite(out):
+        raise SinusError("Computed non-finite sinus protrusion bound — fail closed")
+    return out + 0.0
