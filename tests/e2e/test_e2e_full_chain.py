@@ -235,6 +235,10 @@ _NUMERIC_TOKEN_RE = re.compile(
 )
 
 
+# K11b: analytic bound of the RBH lower-bound shortfall (2*||spacing||) / lift overshoot (4*rho = 2*||spacing||) of the default synthetic grid
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5
+
+
 class FullChainGateError(RuntimeError):
     """Raised fail-closed when F02 or F07 quality gates abort the pipeline before planning."""
 
@@ -1677,8 +1681,8 @@ def _run_full_chain_pipeline(
             selected_cand.plan.axis_lps,
             selected_cand.plan.length_mm,
         )
-        assert selected_cand.metrics["sinus_lift_mm"] == pytest.approx(expected_protrusion, abs=1e-6)
-        assert selected_cand.metrics["residual_bone_height_mm"] == pytest.approx(PS.GT_RBH_MM, abs=0.4)
+        assert expected_protrusion - 1e-6 <= selected_cand.metrics["sinus_lift_mm"] <= expected_protrusion + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= selected_cand.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
 
     # Stage 4: Options + ReviewGraph + Cost.
     exported, priced, presented_cost = _advance_options_and_cost_through_review_graph(

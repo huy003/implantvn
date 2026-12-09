@@ -18,7 +18,8 @@ Core architectural and clinical-safety invariants:
      ``ivn.geom.geometry.planned_augmentation(target_bone, bone, volume, roi=graft_roi)``.
    - Maxillary sinus Residual Bone Height & sinus lift protrusion (R16):
      ``ivn.sinus.residual_bone_height(bone, maxillary_sinus, volume, site_lps=plan.platform_lps, axis_lps=plan.axis_lps, error_budget_mm=config.error_budget_mm)``
-     and ``ivn.sinus.implant_sinus_protrusion_mm(rbh_res, plan.platform_lps, plan.axis_lps, plan.length_mm)``,
+     and ``ivn.sinus.implant_sinus_first_floor_protrusion_upper_bound_mm(bone, volume, platform_lps=..., axis_lps=..., length_mm=..., radius_mm=diameter/2)``
+     (K11b: RBH metrics = proven lower bound, lift = proven upper bound; None = fail closed),
      measuring strictly through ``bone`` mask from crestal surface to bony
      sinus floor (NEVER to the air lumen across thickened mucosa).
    - Discretization uncertainty:
@@ -102,7 +103,11 @@ from ivn.safety_link import (
     SafetyLinkConfig,
     measure_safety,
 )
-from ivn.sinus import SinusError, implant_sinus_protrusion_mm, residual_bone_height
+from ivn.sinus import (
+    SinusError,
+    implant_sinus_first_floor_protrusion_upper_bound_mm,
+    residual_bone_height,
+)
 
 CANONICAL_METRIC_NAMES: frozenset[str] = frozenset({
     "clearance_canal_mm",
@@ -116,6 +121,7 @@ CANONICAL_METRIC_NAMES: frozenset[str] = frozenset({
     "collision_root",
     "residual_bone_height_mm",
     "residual_bone_height_effective_mm",
+    "residual_bone_height_display_mm",
     "min_ridge_width_mm",
     "max_width_deficit_mm",
     "planned_graft_volume_mm3",
@@ -652,6 +658,7 @@ def build_candidate(
     need_rbh = (
         "residual_bone_height_mm" in requested
         or "residual_bone_height_effective_mm" in requested
+        or "residual_bone_height_display_mm" in requested
         or ("sinus_lift_mm" in requested and plan.graft_type in _SINUS_GRAFT_TYPES)
     )
     rbh_res = None
@@ -675,27 +682,43 @@ def build_candidate(
         if rbh_disc is not None:
             disc_candidates.append(rbh_disc)
 
+    # K11b: decision values use PROVEN bounds. RBH = lower bound (<= true height; None when it
+    # cannot be certified -> fail closed, a Constraint on a None metric is a violation); lift
+    # height = upper bound of the protrusion past the first sinus floor. ``rbh_mm`` (display
+    # estimate that can exceed the truth) is only exposed as ``residual_bone_height_display_mm``.
     if "residual_bone_height_mm" in requested:
         computed["residual_bone_height_mm"] = (
-            _clean_float(float(rbh_res.rbh_mm)) if rbh_res is not None else None
+            _clean_float(rbh_res.rbh_lower_bound_mm)
+            if rbh_res is not None and rbh_res.rbh_lower_bound_mm is not None
+            else None
         )
     if "residual_bone_height_effective_mm" in requested:
         computed["residual_bone_height_effective_mm"] = (
-            _clean_float(float(rbh_res.rbh_after_budget_mm)) if rbh_res is not None else None
+            _clean_float(rbh_res.rbh_lower_bound_after_budget_mm)
+            if rbh_res is not None and rbh_res.rbh_lower_bound_after_budget_mm is not None
+            else None
+        )
+    if "residual_bone_height_display_mm" in requested:
+        computed["residual_bone_height_display_mm"] = (
+            _clean_float(float(rbh_res.rbh_mm)) if rbh_res is not None else None
         )
     if "sinus_lift_mm" in requested:
         if plan.graft_type in ("none", "gbr"):
             computed["sinus_lift_mm"] = 0.0
         elif plan.graft_type in _SINUS_GRAFT_TYPES:
-            try:
-                protrusion = implant_sinus_protrusion_mm(
-                    rbh_res,
-                    plan.platform_lps,
-                    plan.axis_lps,
-                    plan.length_mm,
-                )
-            except SinusError:
-                protrusion = None
+            protrusion = None
+            if rbh_res is not None and bone_lm is not None:
+                try:
+                    protrusion = implant_sinus_first_floor_protrusion_upper_bound_mm(
+                        bone_lm,
+                        volume,
+                        platform_lps=plan.platform_lps,
+                        axis_lps=plan.axis_lps,
+                        length_mm=plan.length_mm,
+                        radius_mm=0.5 * plan.diameter_mm,
+                    )
+                except (SinusError, GeometryError):
+                    protrusion = None
             computed["sinus_lift_mm"] = _clean_float(protrusion)
         else:
             computed["sinus_lift_mm"] = None

@@ -1,0 +1,9 @@
+# K11b_DONE — nối cận bảo thủ xoang vào quyết định (nhánh wp/K11b, chưa push)
+- `ivn/sinus.py`: `implant_sinus_first_floor_protrusion_upper_bound_mm` (cận trên "vượt đáy đầu tiên" = L − t_c; đoạn đầu không che đáy thì chấp nhận, có mẫu xương→khoang→xương thì t_c=0 ⇒ L; không đoạn chứng nhận/FOV ⇒ SinusError); tách `_cylinder_certified_runs` dùng chung với cận K11 cũ.
+- Planner + adapter: `residual_bone_height_mm`/`_effective_mm` = `rbh_lower_bound_*` (None ⇒ fail closed, Constraint loại), `sinus_lift_mm` = cận trên mới (lỗi/FOV ⇒ None). `rbh_mm` chỉ hiển thị (`residual_bone_height_display_mm` ở adapter; provenance planner).
+- `SinusLiftResult`: RBH 2 trường cũ = cận dưới (Optional) + 4 trường mới cuối. `ResidualBoneHeightResult` không đổi (nên wp04b:274,804 và test_rbh_equivalence không sửa).
+- Test mới `tests/test_k11b_first_floor_bound.py` (34 pass, 9 skip có chủ đích: lớp mỏng hơn một voxel): lớp mỏng–khoang–xương (cận mới 9.51–9.68 ≥ đáp án 9.4, cận K11 cũ 3.6–4.0 sai), nhánh t_c=0 (=L), phiến thường/nghiêng, ca lỗi.
+- Test/ca ĐỔI kết quả (comment `# Lead K11b 2026-12-10: một chiều, cận bảo thủ`): contract test_wp11b_sinus_lift (12→16 trường; RBH GT−2≤lb≤GT), test_de03_adapter (RBH 5.0→4.4, lift ≥ GT), test_sinus_lift_extra, test_adapter_extra, test_planner, test_planner_equivalence, test_planner_hardening, e2e_full_chain, e2e_r46_r16. Lý do: giá trị quyết định nay một chiều (RBH thấp hơn GT ~0.6 mm = ~2 bước; lift cao hơn GT 0.3–0.7 mm). Planner: trụ ra FOV ⇒ lift None (trước có số).
+- Không đổi ngưỡng input synthetic ⇒ không có K11b_ASK.
+- Giới hạn: giả thiết G (lớp/khoang < một voxel không thấy); hình bao ghép sinus_lift vẫn neo vào đáy hiển thị (chỉ ảnh hưởng thể tích).
+- Kiểm: toàn bộ pytest lần 2 = 1984 passed, 4 failed (đã sửa test như trên, chạy lại 231 test liên quan pass); portability OK. BSR: không tra (K5: không có module xoang).

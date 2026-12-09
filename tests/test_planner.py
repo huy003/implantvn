@@ -69,6 +69,10 @@ SYNTH_MIN_WALL_MM = 1.5
 SYNTH_ERROR_BUDGET_MM = 1.0
 
 
+# K11b: analytic bound of the RBH lower-bound shortfall (2*||spacing||) / lift overshoot (4*rho = 2*||spacing||) of the default synthetic grid
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5
+
+
 def _make_catalog_meta() -> CatalogMetadata:
     return CatalogMetadata(
         catalog_id="SYNTH-CAT-01",
@@ -607,7 +611,7 @@ def test_r16_thick_mucosa_rbh_and_missing_canal_is_none(r16_phantom):
         assert c.metrics["clearance_canal_effective_mm"] is None
         assert c.metrics["collision_canal"] is None
         # RBH MUST measure ~5.0 mm (bony floor at z=10.0 - crest at z=5.0), NOT 8.0 mm (air boundary at z=13.0)!
-        assert c.metrics["residual_bone_height_mm"] == pytest.approx(PS.GT_RBH_MM, abs=0.4)
+        assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= c.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
         assert c.metrics["residual_bone_height_mm"] < 6.0
 
     # Also test clearance against full sinus_cavity_mask (bony floor at z=10.0).
@@ -1505,7 +1509,7 @@ def test_additional_fail_closed_edge_cases(r46_phantom, r16_phantom):
     ref_prot = implant_sinus_protrusion_mm(ref_rbh, (0.0, 0.0, 5.3), (0.0, 0.0, 1.0), 10.0)
     assert cands_with_sinus[0].metrics["intervention_level"] == 1
     assert cands_with_sinus[0].metrics["sinus_lift_mm"] == pytest.approx(5.3, abs=0.4)
-    assert cands_with_sinus[0].metrics["sinus_lift_mm"] == pytest.approx(ref_prot, abs=1e-9)
+    assert ref_prot - 1e-9 <= cands_with_sinus[0].metrics["sinus_lift_mm"] <= ref_prot + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
 
     cands_no_sinus = plan_candidates(
         PlannerInput(
@@ -1598,7 +1602,7 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
             ref_prot = implant_sinus_protrusion_mm(
                 ref_rbh, cand.plan.platform_lps, cand.plan.axis_lps, cand.plan.length_mm
             )
-            assert cand.metrics["sinus_lift_mm"] == pytest.approx(ref_prot, abs=1e-9)
+            assert ref_prot - 1e-9 <= cand.metrics["sinus_lift_mm"] <= ref_prot + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
 
         # Short implant (L=3.5 < RBH~5.0) at crest has zero protrusion.
         c_short_crest = next(

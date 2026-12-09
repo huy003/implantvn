@@ -8,7 +8,7 @@ Core geometric and clinical-safety invariants:
    in ``CBCT_LPS`` (mm). Never flip coordinate signs here (LPS <-> RAS belongs
    exclusively in ``ivn.frames``).
 2. **Bony sinus floor anchor (NOT air lumen boundary):**
-   - ``residual_bone_height_mm`` is measured strictly via
+   - ``residual_bone_height_mm`` (K11b: proven lower bound, None = fail closed) is measured strictly via
      ``ivn.sinus.residual_bone_height`` through the ``bone`` mask
      (crestal bone surface to bony sinus floor cortical surface), NEVER to the
      air boundary when thickened Schneiderian mucosa is present.
@@ -58,7 +58,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Union
+from typing import Optional, Tuple, Union
 
 import numpy as np
 from scipy import ndimage
@@ -133,12 +133,14 @@ class SinusLiftResult:
             (``planned_volume_mm3 / 1000.0``).
         discretization_uncertainty_mm3: Voxel surface discretization uncertainty (mm^3).
         elevation_height_mm: Planned vertical lift height ``spec.elevation_height_mm`` (mm).
-        residual_bone_height_mm: Measured Residual Bone Height (mm) along
-            ``spec.axis_lps`` via ``ivn.sinus.residual_bone_height`` strictly
-            through ``bone`` (NOT air boundary).
-        rbh_after_budget_mm: Conservative residual bone height
-            ``residual_bone_height_mm - error_budget_mm`` (mm; may be negative
-            when ``residual_bone_height_mm < error_budget_mm``).
+        residual_bone_height_mm: DECISION value (K11b): PROVEN lower bound of the Residual
+            Bone Height (mm) along ``spec.axis_lps`` via ``ivn.sinus.residual_bone_height``
+            strictly through ``bone`` (NOT air boundary): ``<=`` true height under assumption
+            G (``docs/knowledge/K11.md``). ``None`` when the bound cannot be certified (bone
+            thinner than one voxel cell): consumers must fail closed. The legacy estimate
+            (can exceed the truth by up to ~one voxel) is ``residual_bone_height_display_mm``.
+        rbh_after_budget_mm: ``residual_bone_height_mm - error_budget_mm`` (mm; may be negative
+            when the bound is below the budget); ``None`` iff ``residual_bone_height_mm`` is.
         error_budget_mm: Caller-supplied mandatory RBH safety/error budget (mm).
         approach: Echoed surgical approach from ``spec.approach`` (``"crestal" | "lateral"``).
         graft_mask: ROI-cropped ``CroppedMask`` (or ``LabelMap``) carrying
@@ -153,14 +155,23 @@ class SinusLiftResult:
     planned_volume_cm3: float
     discretization_uncertainty_mm3: float
     elevation_height_mm: float
-    residual_bone_height_mm: float
-    rbh_after_budget_mm: float
+    residual_bone_height_mm: Optional[float]
+    rbh_after_budget_mm: Optional[float]
     error_budget_mm: float
     approach: str
     graft_mask: Union[CroppedMask, LabelMap]
     not_a_biological_prediction: bool
     note: str
     frame: str = "CBCT_LPS"
+    # K11b: explicit lower bound (same values as the two decision fields above), the DISPLAY
+    # estimate (never for decisions) and the ray point reached by certified bone. No upper
+    # bound of a lift height exists here: this simulation has no implant length/radius; the
+    # lift-height bound is ``ivn.sinus.implant_sinus_first_floor_protrusion_upper_bound_mm``
+    # (used by planner/adapter).
+    residual_bone_height_display_mm: Optional[float] = None
+    rbh_lower_bound_mm: Optional[float] = None
+    rbh_lower_bound_after_budget_mm: Optional[float] = None
+    sinus_floor_lower_bound_point_lps: Optional[Tuple[float, float, float]] = None
 
 
 # --- Internal validation helpers (fail-closed) -----------------------------
@@ -1265,17 +1276,29 @@ def simulate_sinus_lift(
             "Planned sinus lift produced an empty graft envelope — fail closed"
         )
 
+    lb_mm = (
+        float(rbh_res.rbh_lower_bound_mm) if rbh_res.rbh_lower_bound_mm is not None else None
+    )
+    lb_after_budget_mm = (
+        float(rbh_res.rbh_lower_bound_after_budget_mm)
+        if rbh_res.rbh_lower_bound_after_budget_mm is not None
+        else None
+    )
     return SinusLiftResult(
         planned_volume_mm3=planned_volume_mm3,
         planned_volume_cm3=planned_volume_cm3,
         discretization_uncertainty_mm3=discretization_uncertainty_mm3,
         elevation_height_mm=elevation_height,
-        residual_bone_height_mm=float(rbh_res.rbh_mm),
-        rbh_after_budget_mm=float(rbh_res.rbh_after_budget_mm),
+        residual_bone_height_mm=lb_mm,
+        rbh_after_budget_mm=lb_after_budget_mm,
         error_budget_mm=float(rbh_res.error_budget_mm),
         approach=approach,
         graft_mask=graft_mask,
         not_a_biological_prediction=bool(aug_info["not_a_biological_prediction"]),
         note=_DISCLAIMER_NOTE,
         frame="CBCT_LPS",
+        residual_bone_height_display_mm=float(rbh_res.rbh_mm),
+        rbh_lower_bound_mm=lb_mm,
+        rbh_lower_bound_after_budget_mm=lb_after_budget_mm,
+        sinus_floor_lower_bound_point_lps=rbh_res.sinus_floor_lower_bound_point_lps,
     )
