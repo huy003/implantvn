@@ -48,6 +48,10 @@ THAM_SO_MO_SYNTH_AIR_THRESHOLD = -400.0   # synthetic CBCT air separation (air=-
 THAM_SO_MO_PEAK_MEM_LIMIT_BYTES = 100 * 1024 * 1024  # 100 MiB (vs ~824 MiB full float32 at 600^3)
 
 
+# K11b: analytic bound of the RBH lower-bound shortfall (2*||spacing||) / lift overshoot (4*rho = 2*||spacing||) of the default synthetic grid
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5
+
+
 def _analytic_cylinder_volume_mm3(radius_mm: float, height_mm: float) -> float:
     """Exact closed-form volume integral_{r <= R} H dA = pi * R^2 * H."""
     return float(math.pi * (radius_mm ** 2) * height_mm)
@@ -456,7 +460,7 @@ def test_contract_cylinder_and_dome_volumes_no_mucosa(
             res.planned_volume_mm3 / 1000.0, abs=1e-6
         )
         assert res.discretization_uncertainty_mm3 > 0.0
-        assert gt["gt_rbh_mm"] - 2.0 <= res.residual_bone_height_mm <= gt["gt_rbh_mm"] + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert gt["gt_rbh_mm"] - 2.0 * _K11B_SPN - 1e-6 <= res.residual_bone_height_mm <= gt["gt_rbh_mm"] + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
         assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
         assert res.rbh_after_budget_mm == pytest.approx(
             res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
@@ -513,7 +517,7 @@ def test_contract_thick_mucosa_invariance(
         assert res4.planned_volume_mm3 == pytest.approx(
             res0.planned_volume_mm3, rel=THAM_SO_MO_VOLUME_REL_TOL
         )
-        assert gt4["gt_rbh_mm"] - 2.0 <= res4.residual_bone_height_mm <= gt4["gt_rbh_mm"] + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert gt4["gt_rbh_mm"] - 2.0 * _K11B_SPN - 1e-6 <= res4.residual_bone_height_mm <= gt4["gt_rbh_mm"] + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
         assert res4.residual_bone_height_mm == pytest.approx(
             res0.residual_bone_height_mm, abs=1e-6
         )
@@ -644,7 +648,7 @@ def test_contract_tilted_15deg_axis_volumes(
     assert res.planned_volume_cm3 == pytest.approx(
         res.planned_volume_mm3 / 1000.0, abs=1e-6
     )
-    assert t_gt - 2.0 <= res.residual_bone_height_mm <= t_gt + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert t_gt - 2.0 * _K11B_SPN - 1e-6 <= res.residual_bone_height_mm <= t_gt + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
     assert res.rbh_after_budget_mm == pytest.approx(
         res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
@@ -1038,7 +1042,7 @@ def test_contract_600_cubed_memory_safety() -> None:
     assert res.graft_mask.shape == shape
     assert np.allclose(res.graft_mask.affine, affine, atol=1e-6)
     assert res.not_a_biological_prediction is True
-    assert 5.0 - 2.0 <= res.residual_bone_height_mm <= 5.0 + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert 5.0 - 2.0 * _K11B_SPN - 1e-6 <= res.residual_bone_height_mm <= 5.0 + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
     assert res.rbh_after_budget_mm == pytest.approx(
         res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6

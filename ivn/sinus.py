@@ -1060,12 +1060,13 @@ def _first_floor_alternation(
     spacing_min: float,
 ) -> bool:
     """True when some line parallel to the axis (centre + 8 points at ``radius``) shows the
-    nearest-voxel pattern bone -> non-bone run longer than ``2*rho`` -> bone inside ``[0, t_max]``.
+    nearest-voxel pattern bone -> (ANY non-bone sample) -> bone inside ``[0, t_max]``; samples
+    are spaced ``0.2 * min(spacing)`` so every cavity that contains a voxel centre is hit.
 
     Such a pattern means the uncertified leading span may hide a bone layer, a cavity (sinus
     floor) and more bone, i.e. a FIRST floor before the first certified run.
     """
-    step = max(0.25 * spacing_min, 1e-3)
+    step = max(0.2 * spacing_min, 1e-3)
     ts = np.arange(0.0, t_max + step * 0.5, step)
     if ts.size < 3:
         return False
@@ -1079,7 +1080,6 @@ def _first_floor_alternation(
     ]
     inv = np.linalg.inv(aff)
     nk, nj, ni = bone_arr.shape
-    min_run = 2.0 * rho
     for off in offsets:
         pts = p0[None, :] + off[None, :] + ts[:, None] * ax[None, :]
         ijk = np.rint((inv[:3, :3] @ pts.T).T + inv[:3, 3]).astype(np.int64)
@@ -1090,18 +1090,9 @@ def _first_floor_alternation(
         idx = np.flatnonzero(occ)
         if idx.size == 0:
             continue
-        i = int(idx[0])
-        n = occ.size
-        while i < n:
-            if occ[i]:
-                i += 1
-                continue
-            j = i
-            while j < n and not occ[j]:
-                j += 1
-            if j < n and (j - i) * step > min_run:
-                return True
-            i = j
+        # any non-bone sample between two bone samples (no length threshold, K11b F1)
+        if bool((~occ[int(idx[0]) : int(idx[-1]) + 1]).any()):
+            return True
     return False
 
 
@@ -1126,8 +1117,8 @@ def implant_sinus_first_floor_protrusion_upper_bound_mm(
 
     Crest-continuity: the span before the first certified run (air above the crest, crestal
     boundary cells that are not 8-bone, sloped crest) is accepted ONLY if no line parallel to
-    the axis (centre + 8 points on the cylinder surface) shows bone -> non-bone run longer
-    than ``2*rho`` -> bone before that run ends (nearest-voxel occupancy). Otherwise a thin
+    the axis (centre + 8 points on the cylinder surface) shows bone -> non-bone -> bone
+    (nearest-voxel occupancy sampled every ``0.2 * min(spacing)``, no length threshold). Otherwise a thin
     bone layer + cavity + bone may hide a first floor in the uncertified span, and the
     function returns ``t_c = 0``, i.e. ``length_mm`` (fail towards MORE lift, never less).
     Hand-built proofs: thin layer-cavity-bone => ``result = L`` (>= ``L - t_first_floor``);

@@ -71,19 +71,19 @@ def test_thin_layer_cavity_bone_is_not_underestimated(sp, shift, layer):
 
 
 @pytest.mark.parametrize("sp", SPACINGS)
-@pytest.mark.parametrize("tilt", [0.0, 15.0])
+@pytest.mark.parametrize("tilt", [0.0, 15.0, 30.0])
 @pytest.mark.parametrize("floor", [5.0, 7.3])
 def test_ordinary_slab_bound_one_sided_and_tight(sp, tilt, floor):
     vol, aff, bone = _bone_from_layers(sp, [(-6.0, floor)], tilt_deg=tilt)
-    # sloped floor: the first floor along the axis at the cylinder centre is at floor/cos
-    gt_center = L - floor / math.cos(math.radians(tilt))
-    # worst cylinder edge reaches the floor earlier by R*tan(tilt)
-    gt_edge = L - (floor / math.cos(math.radians(tilt)) - R * math.tan(math.radians(tilt)))
+    th = math.radians(tilt)
+    # first floor along the vertical line at lateral offset dx: z = (floor - dx sin) / cos;
+    # the cylinder edge (dx = +R) meets the floor first => exact GT of the whole implant.
+    gt = L - (floor - R * math.sin(th)) / math.cos(th)
     ub = implant_sinus_first_floor_protrusion_upper_bound_mm(bone, vol, bone_affine=aff, **CALL)
-    assert ub >= gt_center - 1e-9
-    assert ub >= gt_edge - 1e-9 or tilt > 0  # edge value only meaningful for the cylinder bound
     rho = 0.5 * math.sqrt(sum(x * x for x in sp))
-    assert ub <= max(gt_center, gt_edge) + 4.0 * rho + 1e-9
+    assert ub >= gt - 1e-9
+    # analytic overshoot: 4 rho (blocked cell layers at the floor) + rho tan(tilt) * 2 (padded radius)
+    assert ub <= gt + 4.0 * rho + 2.0 * rho * math.tan(th) + 1e-6
 
 
 def test_air_above_crest_and_inside_bone_platform():
@@ -120,3 +120,50 @@ def test_uncertifiable_leading_layer_falls_back_to_full_length(sp, layer):
     ub = implant_sinus_first_floor_protrusion_upper_bound_mm(bone, vol, bone_affine=aff, **CALL)
     assert ub == pytest.approx(L)
     assert ub >= L - layer[1]
+
+
+# --- F1 regression (K11bR): cavity of 1-2 voxels between an uncertifiable outer layer and bone ---
+def _first_floor_gt_tilted(layer_top, tilt):
+    # lines at lateral offset dx start at s0 = dx sin(tilt); a line starting inside the first layer
+    # (s0 <= layer_top) leaves it at z = (layer_top - s0) / cos; the largest such dx is
+    # min(R, layer_top / sin) => the first floor of the whole cylinder is the minimum of those.
+    th = math.radians(tilt)
+    s0 = min(R * math.sin(th), layer_top)
+    return L - (layer_top - s0) / math.cos(th)
+
+
+@pytest.mark.parametrize("sp", SPACINGS + [(0.3, 0.25, 0.4), (0.25, 0.25, 1.0)])
+@pytest.mark.parametrize("cav_vox", [1.0, 1.5, 2.0])
+@pytest.mark.parametrize("tilt", [0.0, 15.0, 30.0])
+@pytest.mark.parametrize("layer", [0.5, 1.4])
+def test_cavity_of_one_to_two_voxels_not_underestimated(sp, cav_vox, tilt, layer):
+    cav = cav_vox * max(sp)
+    if layer < max(sp):
+        pytest.skip("layer thinner than one voxel is invisible (assumption G)")
+    # generic sub-voxel shift: a cavity exactly one voxel thick aligned to the lattice contains no
+    # centre at all (invisible to any mask, assumption G)
+    vol, aff, bone = _bone_from_layers(
+        sp, [(0.0, layer), (layer + cav, 12.0)], tilt_deg=tilt, shift=0.137
+    )
+    gt = _first_floor_gt_tilted(layer - 0.137, tilt)  # slab shifted by -0.137 along s
+    ub = implant_sinus_first_floor_protrusion_upper_bound_mm(bone, vol, bone_affine=aff, **CALL)
+    assert ub >= gt - 1e-9
+
+
+def _fuzz_case(seed, rotate, mincav_vox, extent=24.0):
+    """Randomised version (rotated/anisotropic grid, tilted slabs, 1-2 bone layers + cavity,
+    oblique/offset implant axis). GT = first floor over dense lines on the cylinder."""
+    from tests.test_k11b_fuzz_support import fuzz_run  # local helper module
+
+    return fuzz_run(seed, rotate, mincav_vox, extent)
+
+
+@pytest.mark.parametrize("rotate,mincav,seed", [
+    (1, 1.0, 85), (1, 1.0, 282), (0, 0.5, 20), (0, 0.5, 55), (0, 0.5, 107), (0, 0.5, 129),
+    (0, 0.5, 155), (0, 0.5, 246), (0, 0.5, 277), (1, 1.0, 5), (0, 1.0, 7), (1, 0.5, 11),
+])
+def test_fuzz_seeds_never_below_ground_truth(rotate, mincav, seed):
+    status, ub, gt, _ = _fuzz_case(seed, rotate, mincav)
+    if status == "err":
+        return  # fail-closed path
+    assert ub >= gt - 1e-6, (seed, ub, gt)

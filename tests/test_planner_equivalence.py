@@ -86,6 +86,9 @@ _FORBIDDEN_DUPLICATE_SYMBOLS = (
 )
 
 
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5  # K11b analytic bound unit (default synthetic grid)
+
+
 def _make_catalog_meta() -> CatalogMetadata:
     return CatalogMetadata(
         catalog_id="SYNTH-EQUIV-CAT",
@@ -1563,4 +1566,4 @@ def test_a703c_planner_delegates_protrusion_graft_units_and_discretization(r16_t
         )
         got = cand.metrics["sinus_lift_mm"]  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
         # None = bound not certifiable (e.g. cylinder outside FOV): fail closed, allowed
-        assert got is None or (exp_lift is not None and exp_lift - 1e-9 <= got <= exp_lift + 1.0), cand.id
+        assert got is None or (exp_lift is not None and exp_lift - 1e-9 <= got <= exp_lift + 2.0 * _K11B_SPN + 1e-6), cand.id

@@ -97,6 +97,10 @@ SYNTH_COST_INPUTS = {
     },
 }
 
+# K11b: analytic bound of the RBH lower-bound shortfall (2*||spacing||) / lift overshoot (4*rho = 2*||spacing||) of the default synthetic grid
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5
+
+
 def _make_config(depths_mm: tuple[float, ...] = THAM_SO_MO_DEPTHS_MM) -> AdapterMeasurementConfig:
     return AdapterMeasurementConfig(
         error_budget_mm=THAM_SO_MO_ERROR_BUDGET_MM,
@@ -615,7 +619,7 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         axis_lps=plan_short.axis_lps,
         error_budget_mm=cfg.error_budget_mm,
     )
-    assert PS.GT_RBH_MM - 2.0 <= cand_short.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= cand_short.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert cand_short.metrics["residual_bone_height_mm"] == pytest.approx(gt_rbh.rbh_lower_bound_mm, abs=1e-6)  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert cand_short.metrics["residual_bone_height_mm"] <= gt_rbh.rbh_mm + 1e-9  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert cand_short.metrics["residual_bone_height_effective_mm"] == pytest.approx(
@@ -747,7 +751,7 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
     assert (
         max(0.0, plan_lift_crest.length_mm - t_floor_crest) - 1e-6
         <= cand_lift_crest.metrics["sinus_lift_mm"]
-        <= max(0.0, plan_lift_crest.length_mm - t_floor_crest) + 1.0
+        <= max(0.0, plan_lift_crest.length_mm - t_floor_crest) + 2.0 * _K11B_SPN + 1e-6
     )  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert cand_lift_crest.metrics["intervention_level"] == 1
 
@@ -787,7 +791,7 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
     assert (
         max(0.0, plan_lift_sub.length_mm - t_floor_sub) - 1e-6
         <= cand_lift_sub.metrics["sinus_lift_mm"]
-        <= max(0.0, plan_lift_sub.length_mm - t_floor_sub) + 1.0
+        <= max(0.0, plan_lift_sub.length_mm - t_floor_sub) + 2.0 * _K11B_SPN + 1e-6
     )  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert abs(cand_lift_sub.metrics["sinus_lift_mm"] - (plan_lift_sub.length_mm - gt_rbh_sub.rbh_mm)) > 0.5
 
@@ -1404,7 +1408,7 @@ def test_flipped_lps_orientation_invariance_r46_and_r16(
         config=r16_cfg,
         ideal_entry_lps=PS.SITE_LPS,
     )
-    assert PS.analytic_rbh_mm(4.0, 0.0) - 2.0 <= c_r16_off_s.metrics["residual_bone_height_mm"] <= PS.analytic_rbh_mm(4.0, 0.0) + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert PS.analytic_rbh_mm(4.0, 0.0) - 2.0 * _K11B_SPN - 1e-6 <= c_r16_off_s.metrics["residual_bone_height_mm"] <= PS.analytic_rbh_mm(4.0, 0.0) + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert c_r16_off_f.metrics["residual_bone_height_mm"] == pytest.approx(
         c_r16_off_s.metrics["residual_bone_height_mm"], abs=THAM_SO_MO_RBH_TOL_MM
     )

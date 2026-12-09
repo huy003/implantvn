@@ -86,6 +86,9 @@ SYNTH_PRICE_CATALOG = {
 }
 
 
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5  # K11b analytic bound unit (default synthetic grid)
+
+
 def _planner_sampling_depths(length_mm: float, step_mm: float = 1.0) -> tuple[float, ...]:
     n_depth = int(math.floor(length_mm / step_mm))
     depths = [i * step_mm for i in range(n_depth + 1) if i * step_mm < length_mm - 1e-9]
@@ -475,7 +478,12 @@ def test_r16_planner_adapter_exact_metric_equivalence_and_subcrestal_lift(r16_en
             gt_protrusion = implant_sinus_protrusion_mm(
                 gt_rbh, pc.plan.platform_lps, pc.plan.axis_lps, pc.plan.length_mm
             )
-            assert ac.metrics["sinus_lift_mm"] >= gt_protrusion - EQUIV_TOL  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+            # Lead K11b 2026-12-10: một chiều, cận bảo thủ. Upper limit: analytic overshoot 2*||sp|| for the
+            # vertical pose; a tilted pose at a lateral offset leaves the cylinder partly outside the
+            # phantom bone laterally (cannot be certified) so only ``<= implant length`` holds there.
+            vertical = abs(pc.plan.axis_lps[2] - 1.0) < 1e-9
+            upper = gt_protrusion + 2.0 * _K11B_SPN + EQUIV_TOL if vertical else pc.plan.length_mm + 1e-9
+            assert gt_protrusion - EQUIV_TOL <= ac.metrics["sinus_lift_mm"] <= upper
             assert pc.metrics["sinus_lift_mm"] == pytest.approx(ac.metrics["sinus_lift_mm"], abs=EQUIV_TOL)
 
 
@@ -1211,8 +1219,8 @@ def test_a703c_subcrestal_sinus_lift_analytic_and_planner_adapter_parity(r16_env
             )
             for pc in p_slab
         ]
-        assert analytic_crest - 1e-6 <= p_slab[0].metrics["sinus_lift_mm"] <= analytic_crest + 1.0  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-        assert analytic_crest + 1.0 - 1e-6 <= p_slab[1].metrics["sinus_lift_mm"] <= analytic_crest + 2.0  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert analytic_crest - 1e-6 <= p_slab[0].metrics["sinus_lift_mm"] <= analytic_crest + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert analytic_crest + 1.0 - 1e-6 <= p_slab[1].metrics["sinus_lift_mm"] <= analytic_crest + 1.0 + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
         assert p_slab[1].metrics["sinus_lift_mm"] - p_slab[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
         assert a_slab[1].metrics["sinus_lift_mm"] - a_slab[0].metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-9)
         assert abs(p_slab[0].metrics["sinus_lift_mm"] - a_slab[0].metrics["sinus_lift_mm"]) <= 1e-6

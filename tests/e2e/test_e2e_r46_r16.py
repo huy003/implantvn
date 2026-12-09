@@ -162,6 +162,10 @@ _NUMERIC_TOKEN_RE = re.compile(
 )
 
 
+# K11b: analytic bound of the RBH lower-bound shortfall (2*||spacing||) / lift overshoot (4*rho = 2*||spacing||) of the default synthetic grid
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5
+
+
 def _load_verified_synthetic_reviewer() -> str:
     payload = json.loads(REVIEWERS_JSON_PATH.read_text(encoding="utf-8"))
     reviewers = payload.get("reviewers", [])
@@ -1636,7 +1640,7 @@ def test_e2e_r16_maxillary_sinus_full_pipeline(
         assert c.metrics["clearance_canal_effective_mm"] is None
         assert c.metrics["collision_canal"] is None
         # RBH MUST measure ~5.0 mm (bony floor at z=10.0, NOT ~8.0 mm air across mucosa).
-        assert PS.GT_RBH_MM - 2.0 <= c.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= c.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
         assert c.metrics["residual_bone_height_mm"] < 6.0
 
     # Verify determinism across repeated planner runs.

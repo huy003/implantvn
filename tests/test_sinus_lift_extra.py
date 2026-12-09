@@ -26,6 +26,10 @@ from ivn.sinus_lift import (
 )
 
 
+# K11b: analytic bound of the RBH lower-bound shortfall (2*||spacing||) / lift overshoot (4*rho = 2*||spacing||) of the default synthetic grid
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5
+
+
 def _analytic_vol(shape: str, radius_mm: float, height_mm: float) -> float:
     if shape == "cylinder":
         return float(math.pi * (radius_mm ** 2) * height_mm)
@@ -181,7 +185,7 @@ def test_off_center_curved_floor_analytic_volume_and_rbh(phantom_m0, shape: str)
         ),
         error_budget_mm=0.4,
     )
-    assert gt_rbh - 2.0 <= res.residual_bone_height_mm <= gt_rbh + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert gt_rbh - 2.0 * _K11B_SPN - 1e-6 <= res.residual_bone_height_mm <= gt_rbh + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert res.planned_volume_mm3 == pytest.approx(_analytic_vol(shape, r, h), rel=0.05)
     assert isinstance(res.graft_mask, CroppedMask)
     assert not (gt["bone_mask"][res.graft_mask.bbox_slices] & res.graft_mask.data).any()
@@ -223,7 +227,7 @@ def test_compound_3d_oblique_axis_analytic_volume_and_rbh(phantom_m0, shape: str
         ),
         error_budget_mm=0.5,
     )
-    assert t_gt - 2.0 <= res.residual_bone_height_mm <= t_gt + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert t_gt - 2.0 * _K11B_SPN - 1e-6 <= res.residual_bone_height_mm <= t_gt + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert res.planned_volume_mm3 == pytest.approx(_analytic_vol(shape, r, h), rel=0.05)
     assert isinstance(res.graft_mask, CroppedMask)
     assert not (gt["bone_mask"][res.graft_mask.bbox_slices] & res.graft_mask.data).any()
@@ -298,7 +302,7 @@ def test_rotated_3d_non_axis_aligned_affine_with_thick_mucosa(shape: str) -> Non
     expected = _analytic_vol(shape, 3.5, 5.0)
     assert res_air.planned_volume_mm3 == pytest.approx(expected, rel=0.03)
     assert res_air.planned_volume_mm3 == pytest.approx(res_cav.planned_volume_mm3, abs=1e-6)
-    assert 3.0 <= res_air.residual_bone_height_mm <= 5.0 + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert 5.0 - 2.0 * _K11B_SPN - 1e-6 <= res_air.residual_bone_height_mm <= 5.0 + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert res_air.residual_bone_height_mm == pytest.approx(res_cav.residual_bone_height_mm, abs=1e-9)
     assert not (bone_mask[res_air.graft_mask.bbox_slices] & res_air.graft_mask.data).any()
 

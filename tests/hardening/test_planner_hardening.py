@@ -122,6 +122,10 @@ SHARED_PARITY_METRICS: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 
+# K11b: analytic bound of the RBH lower-bound shortfall (2*||spacing||) / lift overshoot (4*rho = 2*||spacing||) of the default synthetic grid
+_K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5
+
+
 def _euler_zyx_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
     """Right-handed 3D rotation matrix R = Rz(rz) @ Ry(ry) @ Rx(rx) with det(R) == +1."""
     rx, ry, rz = math.radians(rx_deg), math.radians(ry_deg), math.radians(rz_deg)
@@ -2658,7 +2662,7 @@ def test_equivalence_matrix_r16_dicom_crestal_subcrestal_oblique_lift_with_decid
     )
     assert subcrestal_lift.metrics["sinus_lift_mm"] - crestal_lift.metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-4)
     # RBH must stay near 5.0 mm (never inflated by 4.0 mm mucosa).
-    assert PS.GT_RBH_MM - 1.0 <= crestal_lift.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= crestal_lift.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
 
     dcfg = DecisionConfig(
         version=f"MAT-R16-DE-M{int(mucosa_mm)}",
