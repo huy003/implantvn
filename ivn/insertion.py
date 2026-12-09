@@ -14,8 +14,8 @@ QUY ƯỚC (khớp ``guide_body``: ``FootprintSpec.insertion_axis_lps`` = w):
 - Tiếp tuyến/biên bóng: đỉnh trên đường viền bóng (tia sượt mặt) KHÔNG là undercut. Cài bằng 5 tia thăm dò
   (tâm + 4 lệch ±eps vuông góc hướng tháo): chỉ khi CẢ 5 tia đều trúng mới là undercut.
 
-Mesh: (vertices, faces) hoặc đối tượng có ``.vertices``/``.faces``; phải kín, pháp tuyến hướng ra ngoài (dùng để tính
-độ sâu). Độ sâu undercut (tùy chọn, ``depth_cap_mm``): khoảng dịch NGANG nhỏ nhất (dọc pháp tuyến đỉnh chiếu lên mặt
+Mesh: (vertices, faces) hoặc đối tượng có ``.vertices``/``.faces``; phải kín, đa tạp, pháp tuyến hướng ra ngoài: mesh hở/hướng
+vào trong bị TỪ CHỐI (``InsertionError``), không xử lý mặt hở (tự giao chưa kiểm). Độ sâu undercut (tùy chọn, ``depth_cap_mm``): khoảng dịch NGANG nhỏ nhất (dọc pháp tuyến đỉnh chiếu lên mặt
 phẳng vuông góc d) để điểm thoát bóng, tìm bằng dò bậc + chia đôi tới ``depth_resolution_mm``; ``NaN`` khi không tính
 được trong cận (không trả 0 thay cho "không biết"); 0.0 chỉ cho đỉnh không undercut (đúng định nghĩa).
 

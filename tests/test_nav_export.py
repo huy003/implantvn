@@ -156,3 +156,33 @@ def test_write_refuses_inconsistent(tmp_path):
     bad = ne.NavImplant(**{**p.implants[0].__dict__, "axis_lps": (0.0, 0.0, 1.0)})
     with pytest.raises(ne.NavExportError):
         ne.dumps(ne.NavPlan(p.image, (bad,), p.provenance))
+
+
+def test_duplicate_keys_rejected():
+    s = ne.dumps(_plan()).replace('"unit": "mm"', '"unit": "cm", "unit": "mm"', 1)
+    with pytest.raises(ne.NavExportError, match="trùng"):
+        ne.loads(s)
+
+
+def test_resource_limits_and_overflow():
+    with pytest.raises(ne.NavExportError):
+        ne.loads("[" * 100000 + "]" * 100000)
+    with pytest.raises(ne.NavExportError):
+        ne.loads(ne.dumps(_plan()), max_bytes=100)
+    with pytest.raises(ne.NavExportError):
+        ne.loads('{"a": 1e999999999}'.replace("1e999999999", "9" * 5000))   # int quá lớn / ValueError
+    s = ne.dumps(_plan()).replace('"length_mm": 10.0', '"length_mm": 1e999', 1)
+    with pytest.raises(ne.NavExportError):
+        ne.loads(s)
+
+
+def test_dumps_validates_image_drill_sleeve():
+    p = _plan()
+    bad_img = ne.NavImage(volume_sha256=p.image.volume_sha256, shape_ijk=(0, 3, 4))
+    with pytest.raises(ne.NavExportError):
+        ne.dumps(ne.NavPlan(bad_img, p.implants, p.provenance))
+    for kw in ({"drill": {"diameter_mm": -1.0}}, {"sleeve": {"inner_diameter_mm": 2.0, "outer_diameter_mm": 5.0}},
+               {"sleeve": {"inner_diameter_mm": 5.0, "outer_diameter_mm": 2.0, "height_mm": 3.0}}):
+        im = ne.NavImplant(**{**p.implants[0].__dict__, **kw})
+        with pytest.raises(ne.NavExportError):
+            ne.dumps(ne.NavPlan(p.image, (im,), p.provenance))

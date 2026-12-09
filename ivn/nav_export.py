@@ -225,6 +225,8 @@ def _check_implant(im: NavImplant, tol: NavTolerances) -> None:
         raise _fail(f"implant {im.id}: cột z != axis")
     if float(np.max(np.abs(m[:3, 3] - p))) > tol.translation_mm:
         raise _fail(f"implant {im.id}: tịnh tiến != platform")
+    if im.sleeve is not None and not im.sleeve["outer_diameter_mm"] > im.sleeve["inner_diameter_mm"]:
+        raise _fail(f"implant {im.id}: sleeve outer_diameter_mm phải > inner_diameter_mm")
     try:
         frames.assert_rigid(m, name=f"implant {im.id}")
     except frames.FrameError as exc:
@@ -363,9 +365,11 @@ def dumps(plan: NavPlan, *, tol: NavTolerances = NavTolerances()) -> str:
     """Tuần tự hóa tất định (thứ tự khóa cố định, float64 repr khứ hồi chính xác). Kiểm nhất quán trước khi ghi."""
     _check_plan(plan, tol)
     try:
-        return json.dumps(plan_to_dict(plan), indent=2, allow_nan=False) + "\n"
-    except ValueError as exc:
+        text = json.dumps(plan_to_dict(plan), indent=2, allow_nan=False) + "\n"
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise _fail(f"không tuần tự hóa được: {exc}") from exc
+    loads(text, tol=tol)   # cùng kiểm tra như khi đọc (image, drill, sleeve, kiểu dữ liệu): không ghi thứ đọc không lọt
+    return text
 
 
 def write_nav_plan(path: "str | Path", plan: NavPlan, *, tol: NavTolerances = NavTolerances()) -> int:
@@ -382,12 +386,55 @@ def _no_const(tok: str) -> Any:
     raise _fail(f"JSON chứa hằng không hợp lệ {tok}")
 
 
-def loads(text: "str | bytes", *, tol: NavTolerances = NavTolerances()) -> NavPlan:
+def _no_dup(pairs: Any) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in d:
+            raise _fail(f"khóa JSON trùng {k!r}")
+        d[k] = v
+    return d
+
+
+def _max_depth(text: str) -> int:
+    depth = best = 0
+    in_str = esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            best = max(best, depth)
+        elif ch in "]}":
+            depth -= 1
+    return best
+
+
+def loads(text: "str | bytes", *, tol: NavTolerances = NavTolerances(), max_bytes: int = 8_000_000,
+          max_depth: int = 16) -> NavPlan:
+    """Đọc + kiểm. ``max_bytes``/``max_depth`` giới hạn kích thước và độ sâu lồng (chống tài nguyên cạn)."""
+    if isinstance(text, bytes):
+        try:
+            text = text.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _fail("không phải UTF-8") from exc
+    if not isinstance(text, str):
+        raise _fail("cần str/bytes")
+    if len(text) > max_bytes:
+        raise _fail(f"JSON lớn hơn {max_bytes} ký tự")
+    if _max_depth(text) > max_depth:
+        raise _fail(f"JSON lồng sâu hơn {max_depth}")
     try:
-        d = json.loads(text, parse_constant=_no_const)
+        d = json.loads(text, parse_constant=_no_const, object_pairs_hook=_no_dup)
     except NavExportError:
         raise
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise _fail(f"JSON hỏng: {exc}") from exc
     if not isinstance(d, dict):
         raise _fail("gốc phải là object")
@@ -448,8 +495,11 @@ def loads(text: "str | bytes", *, tol: NavTolerances = NavTolerances()) -> NavPl
     return plan
 
 
-def read_nav_plan(path: "str | Path", *, tol: NavTolerances = NavTolerances()) -> NavPlan:
+def read_nav_plan(path: "str | Path", *, tol: NavTolerances = NavTolerances(), max_bytes: int = 8_000_000,
+                  max_depth: int = 16) -> NavPlan:
     try:
+        if Path(path).stat().st_size > max_bytes * 4:
+            raise _fail("file quá lớn")
         data = Path(path).read_bytes()
     except OSError as exc:
         raise _fail(f"không đọc được file: {exc}") from exc
@@ -457,4 +507,4 @@ def read_nav_plan(path: "str | Path", *, tol: NavTolerances = NavTolerances()) -
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise _fail("file không phải UTF-8") from exc
-    return loads(text, tol=tol)
+    return loads(text, tol=tol, max_bytes=max_bytes, max_depth=max_depth)
