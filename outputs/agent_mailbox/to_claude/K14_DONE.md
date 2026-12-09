@@ -8,7 +8,9 @@ Nhánh `wp/K14`. Mức kiểm chứng: SYNTHETIC (Mac, py3.14); chưa ca thật/
 - Hiển thị: khoảng cách floor 2 chữ số (kể cả âm), góc tối đa implant kề ceil; dữ liệu không làm tròn; None/thiếu -> "không đo được"; "không tính được" là cảnh báo, không hiển thị như đạt.
 - Không ngưỡng mặc định; ràng buộc hỏng -> cảnh báo. Không đụng sinus.py, planner, decision, safety_link, tests/contracts.
 - Test: `tests/test_report_k14.py` 12 passed; test_report_pdf/schema/explain 217 passed.
-- Full pytest: xem dòng cuối bên dưới.
+- Full pytest: 1929 passed, 0 failed (655 s).
 - Portability: 0 violations (report_data, report_pdf, test).
+- BSR (0x1405eb930/0x1407c15d0/0x1407c4190/0x1407c16e0, L2): cảnh báo = (loại, đối tượng) theo implant, loại lạ vẫn hiển thị; bảng implant + bảng khoan (thêm longest_drill_length_mm, cột Loại, dư cắt xuống). Công thức khoan 0x140974d90 chưa lần.
+- Sửa tests/e2e (2 helper grounding) chấp nhận số floor/ceil 2 chữ số; floor có dung sai nhiễu 1e-9. Ghi DECISIONS.
 - Docs: `docs/knowledge/K14.md`, DECISIONS.md; coverage BSR đã đánh dấu 4 lớp báo cáo.
 - Giới hạn: số liệu an toàn phải do caller đưa vào case; ràng buộc áp theo tên metric cho mọi vị trí; chưa có bảng trình tự khoan đầy đủ; chưa kiểm bố cục PDF trên Windows.
