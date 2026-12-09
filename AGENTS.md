@@ -27,7 +27,7 @@
 8. **Chữ do LLM sinh vào báo cáo phải qua `ivn.report_guard`.** Số không có trong case JSON → dùng văn mẫu.
 9. **Không thêm dependency** khi chưa ghi vào `THIRD_PARTY.md` (tên, version/commit, license code, license weights/data). Được dùng code/weights license nghiên cứu cho mục đích nội bộ, nhưng phải ghi lại.
 10. **Chạy được trên Windows** (máy trạm) và macOS (dev): dùng `pathlib`, không hardcode `/`, không shell-only script.
-11. **WP dùng BlueSkyResearch:** nghiên cứu sâu phương pháp BSR trước (tới công thức/hằng số), đối chiếu tài liệu, rồi triển khai độc lập; không chép pseudocode/assembly/tài sản BSR vào repo. Mục tiêu và giới hạn thực sự áp dụng: `docs/knowledge/README.md` (không tự thêm giới hạn khác).
+11. **WP dùng BlueSkyResearch (Integrated R&D):** nghiên cứu sâu phương pháp BSR trước (tới công thức/hằng số), đối chiếu tài liệu và code ImplantVN hiện có (giữ nếu đã tốt, cải tiến khi có lợi ích đo được, triển khai mới khi thiếu), rồi triển khai độc lập; không chép pseudocode/assembly/tài sản BSR vào repo. Mục tiêu và giới hạn thực sự áp dụng: `docs/knowledge/README.md` (không tự thêm giới hạn khác).
 
 ## 3. Quy trình một việc (worktree, Owner 05/12)
 

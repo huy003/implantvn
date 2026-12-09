@@ -6,6 +6,10 @@ Mỗi WP dùng kho BlueSkyResearch (BSR) ghi một file `docs/knowledge/<WP-ID>.
 BSR được xây để học **lời giải kỹ thuật BlueSky Plan đã dùng** cho từng bài toán implant: công thức, thuật toán, heuristic, hàm mục tiêu và phương pháp tối ưu, cấu trúc dữ liệu, luồng xử lý, tiền/hậu xử lý, điều kiện biên, tương tác module. **Không phải bản đồ tính năng.**
 Trình tự mỗi bài toán: (1) lần theo logic BSR (pseudocode, hàm con, call graph, xrefs, hằng số, assembly/P-code khi cần) tới mức công thức/hằng số (thang L0–L4 ở `~/Desktop/blue/x/kb/RESEARCH_STANDARD.md`); (2) đối chiếu tài liệu khoa học/OSS để xác minh và cải tiến; (3) triển khai độc lập trong ImplantVN. Phương pháp BSR tốt thì dùng phương pháp đó (không phát minh lại); có điểm yếu thì cải tiến có bằng chứng; chỉ thiết kế khác khi có lý do kỹ thuật ghi rõ; chưa hiểu thì ghi "chưa xác minh" và tiếp tục nghiên cứu. Không bỏ thuật toán quan trọng vì khó phân tích; gặp trở ngại thì báo Owner.
 
+## Quy trình Integrated R&D (Owner, 10/12/2026 — một quy trình liên tục, không tách dự án)
+Với từng cụm thuật toán implant: (1) Haiku truy xuất dữ liệu BSR; (2) Sonnet Research phân tích tới L3–L4; (3) đối chiếu ngay với code, kiến trúc, tiến độ ImplantVN; (4) ImplantVN đã giải tốt → giữ nguyên; (5) kiến thức mới có lợi → cải tiến ngay; (6) ImplantVN thiếu → triển khai độc lập ngay khi đủ bằng chứng kỹ thuật và cơ sở sử dụng hợp lệ; (7) audit, test, benchmark, merge, cập nhật knowledge base.
+Không đợi nghiên cứu xong toàn bộ mới code; WP thông thường không cần Owner duyệt từng cái. **Không viết lại code chỉ vì vừa phát hiện thuật toán mới**: phải đối chiếu với implementation hiện tại và nêu lợi ích (số đo/benchmark) trước khi sửa. Không tự thiết kế lại từ đầu khi chưa nghiên cứu đủ sâu phương pháp hiện hữu.
+
 ## Giới hạn thực sự áp dụng (phân loại)
 **A. Giới hạn nghiên cứu:** không có giới hạn về độ sâu hay loại dữ liệu trong phạm vi implant (+ module phụ thuộc). Mọi agent (Haiku, Sonnet Research, Sonnet Development, Sonnet Reviewer, Opus) được đọc trực tiếp dữ liệu gốc BSR. Ortho/máng nhai: backlog theo quyết định Owner, giữ nguyên dữ liệu.
 **B. Giới hạn triển khai (sở hữu trí tuệ, bắt buộc):**

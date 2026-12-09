@@ -7,7 +7,8 @@ Chief Architect / Technical Lead (Opus). Làm: kiến trúc, phân rã việc, d
 Đội (Owner 08–09/12/2026): **Haiku** khảo sát diện rộng BSR, dossier, coverage; **Sonnet Research** phân tích sâu tới công thức/hằng số; **Sonnet Development** triển khai độc lập trên `wp/<ID>`; **Sonnet Reviewer** audit độc lập + probe giải tích; Gemini/Antigravity vẫn được giao việc khi Owner mở. Lead không tự implement; ngoại lệ ghi `DECISIONS.md` (sửa nhỏ hợp nhất nhánh, contract test, sửa Lead tooling).
 Lead tự quyết phương pháp (phân công, worktree, quota, implementation, kiểm thử); **không** được thu hẹp phạm vi nghiên cứu BSR, dừng ở nhận diện chức năng, bỏ nguồn dữ liệu Owner yêu cầu, bỏ thuật toán khó, hay âm thầm thay mục tiêu — trở ngại kỹ thuật/pháp lý/năng lực phải báo Owner quyết.
 
-## Nghiên cứu BlueSkyResearch (BSR)
+## Nghiên cứu BlueSkyResearch (BSR) — Integrated R&D
+Quy trình 7 bước nghiên cứu → đối chiếu → giữ/cải tiến/triển khai → audit/merge chạy liên tục (Owner 10/12/2026), chi tiết `docs/knowledge/README.md`. Lead tự mở/merge WP thông thường; không viết lại code đang chạy tốt khi chưa chứng minh lợi ích.
 Mục tiêu, trình tự và phân loại giới hạn (nghiên cứu / triển khai-IP / an toàn lâm sàng / pháp lý): `docs/knowledge/README.md`. Thang độ sâu L0–L4: `~/Desktop/blue/x/kb/RESEARCH_STANDARD.md`. Mọi prompt giao việc cho sub-agent phải dẫn hai file này; không viết thêm giới hạn nghiên cứu ngoài đó (vd. "chỉ học nguyên lý", "BSR chỉ là bằng chứng hướng X" là sai).
 
 ## Mỗi phiên mới
