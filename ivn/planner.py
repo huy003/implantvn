@@ -70,6 +70,7 @@ from ivn.geom.grid import (
 )
 from ivn.knowledge.corrections import angle_deg
 from ivn.mesh_qc import MeshError, check_mesh
+from ivn.safety_link import SafetyLinkConfig, measure_safety
 from ivn.sinus import (
     ResidualBoneHeightResult,
     SinusError,
@@ -653,8 +654,11 @@ class PlannerConfig:
     measurement: MeasurementConfig
     cost_inputs: CostInputs | None = None
     include_non_graft_baseline: bool = True
+    safety: SafetyLinkConfig | None = None  # K10 opt-in: canal path / drill tip / implant pairs
 
     def __post_init__(self) -> None:
+        if self.safety is not None and not isinstance(self.safety, SafetyLinkConfig):
+            raise PlannerError("PlannerConfig.safety: phải là SafetyLinkConfig hoặc None")
         if not isinstance(self.search_grid, SearchGridConfig):
             raise PlannerError("PlannerConfig.search_grid: phải là SearchGridConfig")
         if not isinstance(self.measurement, MeasurementConfig):
@@ -1775,6 +1779,18 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     "discretization_uncertainty_mm": disc_unc_mm,
                 }
 
+                if config.safety is not None:
+                    # K10 opt-in: cùng một hàm đo với adapter (ivn.safety_link) -> parity ở biên.
+                    metrics.update(
+                        measure_safety(
+                            plan,
+                            config.safety,
+                            error_budget_mm=measurement.error_budget_mm,
+                            mask_canal_effective_mm=clr_canal_eff,
+                            mask_canal_supplied=canal_lm is not None,
+                        ).metrics
+                    )
+
                 candidates.append(Candidate(id=cand_id, plan=plan, metrics=metrics))
 
     provenance: dict[str, Any] = {
@@ -1800,6 +1816,8 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
         "not_a_biological_prediction": True,
         "zero_ranking_enforced": True,
     }
+    if config.safety is not None:
+        provenance["safety_link_metrics"] = list(config.safety.enabled_metric_names())
 
     return PlannerOutput(
         candidates=candidates,

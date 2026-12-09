@@ -97,6 +97,11 @@ from ivn.geom.grid import (
     validate_voxel_affine,
 )
 from ivn.knowledge.corrections import angle_deg
+from ivn.safety_link import (
+    OPTIONAL_SAFETY_METRIC_NAMES,
+    SafetyLinkConfig,
+    measure_safety,
+)
 from ivn.sinus import SinusError, implant_sinus_protrusion_mm, residual_bone_height
 
 CANONICAL_METRIC_NAMES: frozenset[str] = frozenset({
@@ -266,7 +271,9 @@ def _require_metric_names(metric_names: object) -> tuple[str, ...]:
     validated: list[str] = []
     seen: set[str] = set()
     for idx, name in enumerate(raw_list):
-        if not isinstance(name, str) or name not in CANONICAL_METRIC_NAMES:
+        if not isinstance(name, str) or (
+            name not in CANONICAL_METRIC_NAMES and name not in OPTIONAL_SAFETY_METRIC_NAMES
+        ):
             raise AdapterError(f"metric_names[{idx}]: unknown or invalid metric name {name!r}")
         if name in seen:
             raise AdapterError(f"metric_names[{idx}]: duplicate metric name {name!r}")
@@ -507,6 +514,7 @@ def build_candidate(
     ideal_axis_lps: tuple[float, float, float] | None = None,
     ideal_entry_lps: tuple[float, float, float] | None = None,
     site_fdi: int | None = None,
+    safety: SafetyLinkConfig | None = None,
 ) -> Candidate:
     """Measure canonical anatomical, prosthetic, and cost metrics for one ``ImplantPlan``.
 
@@ -515,6 +523,11 @@ def build_candidate(
     `ivn.knowledge.corrections`, `ivn.cost`). Fail-closed: structural errors
     raise ``AdapterError`` (or ``ivn.cost.CostError`` on invalid/expired price
     catalog); unmeasurable metrics yield ``None`` (never ``0.0`` or ``"safe"``).
+
+    ``safety`` (K10, opt-in): ``ivn.safety_link.SafetyLinkConfig`` enabling the optional metrics
+    in ``OPTIONAL_SAFETY_METRIC_NAMES`` (canal path / drill tip / implant pairs). Requesting such a
+    metric without the matching sub-config raises ``AdapterError`` (never a silent ``None``/0).
+    With ``safety=None`` and no optional metric requested the behavior is unchanged.
     """
     # 1. Structural input & configuration validation (fail closed with AdapterError / CostError).
     if not isinstance(candidate_id, str) or not candidate_id.strip():
@@ -526,6 +539,17 @@ def build_candidate(
         raise AdapterError(f"masks: expected dict/Mapping, got {type(masks).__name__}")
     metric_tuple = _require_metric_names(metric_names)
     requested = set(metric_tuple)
+    requested_optional = requested & OPTIONAL_SAFETY_METRIC_NAMES
+    if safety is not None and not isinstance(safety, SafetyLinkConfig):
+        raise AdapterError(f"safety: expected SafetyLinkConfig or None, got {type(safety).__name__}")
+    if requested_optional:
+        enabled = set(safety.enabled_metric_names()) if safety is not None else set()
+        not_enabled = sorted(requested_optional - enabled)
+        if not_enabled:
+            raise AdapterError(
+                "metric_names requests safety metrics without matching safety config: "
+                + ", ".join(not_enabled)
+            )
 
     if not isinstance(config, AdapterMeasurementConfig):
         raise AdapterError(f"config: expected AdapterMeasurementConfig, got {type(config).__name__}")
@@ -573,7 +597,10 @@ def build_candidate(
         k_val = f"clearance_{short_name}_mm"
         k_eff = f"clearance_{short_name}_effective_mm"
         k_col = f"collision_{short_name}"
-        if not (k_val in requested or k_eff in requested or k_col in requested):
+        need_for_safety = (
+            short_name == "canal" and "clearance_canal_min_effective_mm" in requested
+        )
+        if not (k_val in requested or k_eff in requested or k_col in requested or need_for_safety):
             continue
         struct_lm = _get_valid_label_map(masks, mask_key, volume, require_non_empty=True)
         if struct_lm is None:
@@ -728,6 +755,17 @@ def build_candidate(
             if valid_ideal_entry is not None
             else None
         )
+
+    # 7b. K10 opt-in safety metrics (single source: ivn.safety_link, shared with the planner).
+    if requested_optional:
+        sm = measure_safety(
+            plan,
+            safety,  # type: ignore[arg-type]
+            error_budget_mm=error_budget_mm,
+            mask_canal_effective_mm=computed.get("clearance_canal_effective_mm"),
+            mask_canal_supplied=masks.get("mandibular_canal") is not None,
+        )
+        computed.update(sm.metrics)
 
     # 8. Deterministic non-geometric metrics.
     if "intervention_level" in requested:
