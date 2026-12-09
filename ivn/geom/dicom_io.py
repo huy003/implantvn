@@ -4,14 +4,27 @@ Mọi phép đo của ImplantVN chạy trong hệ tọa độ bệnh nhân DICOM
 Module này đọc một series, sắp lát theo vị trí vật lý (không theo tên file
 hay InstanceNumber), dựng affine voxel -> LPS và TỪ CHỐI volume nếu hình học
 không nhất quán. Không có "đoán" spacing.
+
+Phạm vi (WP K1):
+- Thư mục có thể lẫn file không phải ảnh (DICOMDIR, SR, PR, PDF, .DS_Store...): bị bỏ qua
+  có ghi lý do vào ``provenance["skipped_files"]``. Thư mục nhiều series: ``list_series`` liệt kê,
+  ``load_series(series_uid=...)`` chọn; không truyền mà có >1 series ảnh thì từ chối (không tự đoán).
+- Series nhiều file (CT Image Storage) và một file nhiều frame (Enhanced CT, đọc qua
+  Shared/Per-frame Functional Groups) đi chung một đường kiểm hình học.
+- Mọi lỗi đọc đều là ``IngestError`` với thông điệp rõ. Không resample ngầm (gantry tilt bị từ chối).
+
+Căn cứ chuẩn: DICOM PS3.3 C.7.6.2 (Image Plane), C.7.6.3 (Image Pixel), C.8.15 (CT),
+C.7.6.16 (Multi-frame Functional Groups), C.11.1 (Modality LUT); PS3.5 8.1.1/8.2 (pixel data).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pydicom
+from pydicom.errors import InvalidDicomError
 
 
 class IngestError(Exception):
@@ -37,48 +50,457 @@ class Volume:
         return (np.linalg.inv(self.affine) @ h.T).T[:, :3]
 
 
-def load_series(folder: str | Path, *, rel_tol: float = 0.01) -> Volume:
-    files = sorted(p for p in Path(folder).iterdir() if p.is_file())
-    if not files:
-        raise IngestError("Không có file DICOM")
-    dss = []
-    for p in files:
+@dataclass(frozen=True)
+class SeriesInfo:
+    """Mô tả một series ảnh tìm thấy trong thư mục (không chứa dữ liệu bệnh nhân định danh)."""
+    uid: str
+    description: str
+    modality: str
+    n_slices: int               # số lát (tổng frame nếu multi-frame)
+    rows: int
+    columns: int
+    n_files: int
+    multiframe: bool
+    sop_class_uid: str
+    transfer_syntax_uid: str
+    files: tuple = ()           # Path tuyệt đối của các file thuộc series
+
+
+# --- hằng số theo chuẩn DICOM ------------------------------------------------
+_DICOMDIR_SOP = "1.2.840.10008.1.3.10"                     # Media Storage Directory Storage
+_IMAGE_SOP_CLASSES = {
+    "1.2.840.10008.5.1.4.1.1.2": "CT Image Storage",
+    "1.2.840.10008.5.1.4.1.1.2.1": "Enhanced CT Image Storage",
+    "1.2.840.10008.5.1.4.1.1.2.2": "Legacy Converted Enhanced CT Image Storage",
+}
+_NON_IMAGE_PREFIXES = (
+    ("1.2.840.10008.5.1.4.1.1.88.", "Structured Report"),
+    ("1.2.840.10008.5.1.4.1.1.11.", "Presentation State"),
+    ("1.2.840.10008.5.1.4.1.1.104.", "Encapsulated Document (PDF/CDA/...)"),
+    ("1.2.840.10008.5.1.4.1.1.481.", "RT object"),
+    ("1.2.840.10008.5.1.4.1.1.9.", "Waveform"),
+    ("1.2.840.10008.5.1.4.1.1.66", "Raw Data / Spatial Registration / Segmentation"),
+)
+_DICOM_EXTS = frozenset({".dcm", ".dicom", ".ima"})
+_SUPPORTED_BITS = (8, 16)
+# Chỉ parse các thẻ cần để phân loại/nhóm series ở lượt quét đầu (nhanh hơn đọc cả header).
+_HDR_TAGS = ["SOPClassUID", "SeriesInstanceUID", "Rows", "Columns", "NumberOfFrames", "SeriesDescription", "Modality"]
+
+
+# --- tiện ích lỗi / giá trị ---------------------------------------------------
+def _fmt_series(infos) -> str:
+    return "; ".join(
+        f"[uid={s.uid} | '{s.description}' | {s.modality} | {s.n_slices} lát | {s.rows}x{s.columns}]"
+        for s in infos
+    )
+
+
+def _skipped_summary(skipped: list) -> str:
+    if not skipped:
+        return "không có file nào bị bỏ qua"
+    reasons: dict = {}
+    for s in skipped:
+        reasons[s["reason"]] = reasons.get(s["reason"], 0) + 1
+    return "đã bỏ qua " + ", ".join(f"{n} file ({r})" for r, n in reasons.items())
+
+
+def _need(ds, kw: str, name: str):
+    if kw not in ds:
+        raise IngestError(f"{name}: thiếu tag bắt buộc {kw}")
+    return ds[kw].value
+
+
+def _floats(value, n: int, what: str, name: str) -> np.ndarray:
+    try:
+        arr = np.array([float(x) for x in value], float)
+    except Exception as e:  # noqa: BLE001
+        raise IngestError(f"{name}: {what} không phải số hợp lệ ({e})") from e
+    if arr.shape != (n,):
+        raise IngestError(f"{name}: {what} phải có {n} giá trị, nhận {arr.size}")
+    if not np.all(np.isfinite(arr)):
+        raise IngestError(f"{name}: {what} chứa giá trị không hữu hạn")
+    return arr
+
+
+def _int_tag(ds, kw: str, name: str) -> int:
+    v = _need(ds, kw, name)
+    try:
+        return int(v)
+    except Exception as e:  # noqa: BLE001
+        raise IngestError(f"{name}: {kw} không phải số nguyên ({v!r})") from e
+
+
+def _transfer_syntax(ds) -> str:
+    fm = getattr(ds, "file_meta", None)
+    return str(getattr(fm, "TransferSyntaxUID", "") or "")
+
+
+def _sop_class(ds) -> str:
+    sop = ds.get("SOPClassUID", None)
+    if not sop:
+        fm = getattr(ds, "file_meta", None)
+        sop = getattr(fm, "MediaStorageSOPClassUID", "") if fm is not None else ""
+    return str(sop or "")
+
+
+def _non_image_reason(sop: str):
+    if sop == _DICOMDIR_SOP:
+        return "DICOMDIR (Media Storage Directory)"
+    for prefix, label in _NON_IMAGE_PREFIXES:
+        if sop.startswith(prefix):
+            return label
+    return None
+
+
+# --- quét thư mục ------------------------------------------------------------
+def _iter_files(root: Path):
+    if root.is_file():
+        yield root
+        return
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            yield p
+
+
+def _scan(folder) -> tuple:
+    """Trả (series: dict uid -> list[(path, header)], skipped: list[dict], root)."""
+    root = Path(folder)
+    if not root.exists():
+        raise IngestError(f"Đường dẫn không tồn tại: {root.name}")
+    base = root.parent if root.is_file() else root
+    series: dict = {}
+    skipped: list = []
+    n_files = 0
+
+    def skip(path: Path, reason: str) -> None:
+        skipped.append({"file": path.relative_to(base).as_posix(), "reason": reason})
+
+    for p in _iter_files(root):
+        n_files += 1
         try:
-            dss.append(pydicom.dcmread(p))
+            hdr = pydicom.dcmread(p, stop_before_pixels=True, specific_tags=_HDR_TAGS)
+        except InvalidDicomError:
+            if p.suffix.lower() in _DICOM_EXTS:
+                raise IngestError(f"{p.name}: có đuôi DICOM nhưng không phải DICOM Part-10 hợp lệ (thiếu preamble 'DICM')") from None
+            skip(p, "không phải file DICOM")
+            continue
         except Exception as e:  # noqa: BLE001
-            raise IngestError(f"Không đọc được {p.name}: {e}") from e
+            raise IngestError(f"Không đọc được {p.name}: {type(e).__name__}: {e}") from e
 
-    uids = {ds.SeriesInstanceUID for ds in dss}
-    if len(uids) != 1:
-        raise IngestError(f"Thư mục chứa {len(uids)} series khác nhau")
+        sop = _sop_class(hdr)
+        reason = _non_image_reason(sop)
+        if reason:
+            skip(p, reason)
+            continue
+        if not sop:
+            if "Rows" in hdr:
+                raise IngestError(f"{p.name}: thiếu SOPClassUID")
+            skip(p, "không có SOP Class UID và không có thông số ảnh")
+            continue
+        if sop not in _IMAGE_SOP_CLASSES:
+            skip(p, f"SOP Class {sop} không phải CT image được hỗ trợ")
+            continue
+        for kw in ("SeriesInstanceUID", "Rows", "Columns"):
+            if kw not in hdr:
+                raise IngestError(f"{p.name}: file ảnh CT thiếu tag bắt buộc {kw}")
+        series.setdefault(str(hdr.SeriesInstanceUID), []).append((p, hdr))
+    return series, skipped, n_files
 
-    iop = np.array(dss[0].ImageOrientationPatient, float)
-    for ds in dss:
-        if not np.allclose(ds.ImageOrientationPatient, iop, atol=1e-4):
+
+def _series_infos(series: dict) -> list:
+    infos = []
+    for uid, items in series.items():
+        h0 = items[0][1]
+        nfr = 0
+        multi = False
+        for _, h in items:
+            nf = int(h.get("NumberOfFrames", 1) or 1)
+            multi = multi or nf > 1
+            nfr += nf
+        infos.append(SeriesInfo(
+            uid=uid,
+            description=str(h0.get("SeriesDescription", "") or ""),
+            modality=str(h0.get("Modality", "") or ""),
+            n_slices=nfr,
+            rows=int(h0.Rows),
+            columns=int(h0.Columns),
+            n_files=len(items),
+            multiframe=multi,
+            sop_class_uid=_sop_class(h0),
+            transfer_syntax_uid=_transfer_syntax(h0),
+            files=tuple(p for p, _ in items),
+        ))
+    return infos
+
+
+def list_series(folder) -> list:
+    """Liệt kê các series ảnh CT trong thư mục (đệ quy). File không phải ảnh bị bỏ qua.
+
+    Không đọc pixel data. Trả list ``SeriesInfo``; rỗng nếu không có series ảnh.
+    """
+    series, _, _ = _scan(folder)
+    return _series_infos(series)
+
+
+# --- giải mã pixel -----------------------------------------------------------
+_TS_HINTS = {
+    "1.2.840.10008.1.2.4.90": "JPEG 2000 cần cài pylibjpeg-openjpeg (cùng pylibjpeg) hoặc python-gdcm hoặc pillow có JPEG 2000",
+    "1.2.840.10008.1.2.4.91": "JPEG 2000 cần cài pylibjpeg-openjpeg (cùng pylibjpeg) hoặc python-gdcm hoặc pillow có JPEG 2000",
+    "1.2.840.10008.1.2.4.80": "JPEG-LS cần cài pylibjpeg-libjpeg hoặc pyjpegls hoặc python-gdcm",
+    "1.2.840.10008.1.2.4.81": "JPEG-LS cần cài pylibjpeg-libjpeg hoặc pyjpegls hoặc python-gdcm",
+    "1.2.840.10008.1.2.4.50": "JPEG cần cài pylibjpeg-libjpeg hoặc python-gdcm hoặc pillow",
+    "1.2.840.10008.1.2.4.51": "JPEG cần cài pylibjpeg-libjpeg hoặc python-gdcm hoặc pillow",
+    "1.2.840.10008.1.2.4.57": "JPEG Lossless cần cài pylibjpeg-libjpeg hoặc python-gdcm",
+    "1.2.840.10008.1.2.4.70": "JPEG Lossless cần cài pylibjpeg-libjpeg hoặc python-gdcm",
+}
+
+
+def _ts_name(uid: str) -> str:
+    try:
+        return str(pydicom.uid.UID(uid).name)
+    except Exception:  # noqa: BLE001
+        return uid or "không rõ"
+
+
+def _pixel_error(ds, name: str, exc: Exception) -> str:
+    ts = _transfer_syntax(ds)
+    detail = f"{type(exc).__name__}: {str(exc)[:200]}"
+    try:
+        compressed = bool(pydicom.uid.UID(ts).is_compressed) if ts else False
+    except Exception:  # noqa: BLE001
+        compressed = False
+    if compressed:
+        hint = _TS_HINTS.get(ts, "cần cài codec giải nén tương ứng (pylibjpeg-* hoặc python-gdcm)")
+        return (f"{name}: không giải mã được pixel data, Transfer Syntax {_ts_name(ts)} [{ts}]. "
+                f"{hint} (hệ thống không tự cài gói). Chi tiết: {detail}")
+    return f"{name}: không đọc được pixel data (Transfer Syntax {_ts_name(ts)}): {detail}"
+
+
+def _decode(ds, name: str, n_frames: int) -> np.ndarray:
+    if "PixelData" not in ds:
+        raise IngestError(f"{name}: không có PixelData")
+    try:
+        arr = ds.pixel_array
+    except Exception as e:  # noqa: BLE001
+        raise IngestError(_pixel_error(ds, name, e)) from e
+    rows, cols = int(ds.Rows), int(ds.Columns)
+    arr = np.asarray(arr)
+    if n_frames == 1 and arr.shape == (1, rows, cols):
+        arr = arr[0]
+    expect = (rows, cols) if n_frames == 1 else (n_frames, rows, cols)
+    if arr.shape != expect:
+        raise IngestError(f"{name}: pixel_array có shape {arr.shape}, kỳ vọng {expect} theo Rows/Columns/NumberOfFrames")
+    if arr.dtype.kind not in "iu":
+        raise IngestError(f"{name}: pixel_array kiểu {arr.dtype} không phải số nguyên")
+    return arr
+
+
+class _PixelFmt:
+    """Định dạng Image Pixel đã kiểm của một dataset (PS3.3 C.7.6.3)."""
+
+    def __init__(self, ds, name: str):
+        spp = _int_tag(ds, "SamplesPerPixel", name)
+        if spp != 1:
+            raise IngestError(f"{name}: SamplesPerPixel={spp} (chỉ hỗ trợ ảnh xám 1 mẫu/điểm)")
+        pi = str(_need(ds, "PhotometricInterpretation", name)).strip().upper()
+        if pi not in ("MONOCHROME1", "MONOCHROME2"):
+            raise IngestError(f"{name}: PhotometricInterpretation={pi!r} không hỗ trợ (chỉ MONOCHROME1/MONOCHROME2)")
+        self.photometric = pi
+        self.bits_alloc = _int_tag(ds, "BitsAllocated", name)
+        self.bits_stored = _int_tag(ds, "BitsStored", name)
+        self.high_bit = _int_tag(ds, "HighBit", name)
+        self.pixrep = _int_tag(ds, "PixelRepresentation", name)
+        if self.bits_alloc not in _SUPPORTED_BITS:
+            raise IngestError(f"{name}: BitsAllocated={self.bits_alloc} chưa hỗ trợ (chỉ 8 hoặc 16)")
+        if not (1 <= self.bits_stored <= self.bits_alloc):
+            raise IngestError(f"{name}: BitsStored={self.bits_stored} không hợp lệ so với BitsAllocated={self.bits_alloc}")
+        if self.high_bit != self.bits_stored - 1:
+            raise IngestError(f"{name}: HighBit={self.high_bit} khác BitsStored-1={self.bits_stored - 1} (chưa hỗ trợ)")
+        if self.pixrep not in (0, 1):
+            raise IngestError(f"{name}: PixelRepresentation={self.pixrep} không hợp lệ")
+        if "PlanarConfiguration" in ds and int(ds.PlanarConfiguration) not in (0, 1):
+            raise IngestError(f"{name}: PlanarConfiguration không hợp lệ")
+        if "ModalityLUTSequence" in ds and len(ds.ModalityLUTSequence) > 0:
+            raise IngestError(f"{name}: Modality LUT Sequence (LUT phi tuyến) chưa hỗ trợ — chỉ hỗ trợ Rescale Slope/Intercept")
+
+    def key(self):
+        return (self.photometric, self.bits_alloc, self.bits_stored, self.pixrep)
+
+    def to_float(self, arr: np.ndarray) -> np.ndarray:
+        """Stored values -> float32 trong miền lưu trữ (cắt bit không dùng, đảo MONOCHROME1)."""
+        signed = self.pixrep == 1
+        if self.bits_stored < self.bits_alloc:
+            if signed:
+                sh = self.bits_alloc - self.bits_stored
+                arr = (arr << sh) >> sh                      # mở rộng dấu từ bit BitsStored-1
+            else:
+                arr = arr & ((1 << self.bits_stored) - 1)
+        v = arr.astype(np.float32)
+        if self.photometric == "MONOCHROME1":
+            # Bù trong miền lưu trữ (tương đương đảo ngõ ra Modality LUT tuyến tính trên toàn dải lưu trữ):
+            # unsigned: max - v ; signed: -1 - v (= NOT bit). Rồi Modality LUT giữ nguyên slope/intercept.
+            v = (-1.0 - v) if signed else (float((1 << self.bits_stored) - 1) - v)
+        return v
+
+
+# --- bản ghi từng lát --------------------------------------------------------
+class _Rec:
+    __slots__ = ("name", "ipp", "iop", "ps", "slope", "intercept", "rtype", "has_rescale", "frame", "ds")
+
+    def __init__(self, name, ipp, iop, ps, slope, intercept, rtype, has_rescale, frame, ds):
+        self.name, self.ipp, self.iop, self.ps = name, ipp, iop, ps
+        self.slope, self.intercept, self.rtype, self.has_rescale = slope, intercept, rtype, has_rescale
+        self.frame, self.ds = frame, ds
+
+
+def _rescale_of(get, name: str):
+    s, b, t = get("RescaleSlope"), get("RescaleIntercept"), get("RescaleType")
+    try:
+        slope = 1.0 if s is None else float(s)
+        icpt = 0.0 if b is None else float(b)
+    except Exception as e:  # noqa: BLE001
+        raise IngestError(f"{name}: RescaleSlope/Intercept không phải số ({e})") from e
+    if not (math.isfinite(slope) and math.isfinite(icpt)) or slope == 0.0:
+        raise IngestError(f"{name}: RescaleSlope/Intercept không hợp lệ (slope={slope}, intercept={icpt})")
+    rtype = None if t is None else str(t).strip().upper() or None
+    return slope, icpt, rtype, (s is not None and b is not None)
+
+
+def _rec_single(ds, name: str) -> _Rec:
+    ipp = _floats(_need(ds, "ImagePositionPatient", name), 3, "ImagePositionPatient", name)
+    iop = _floats(_need(ds, "ImageOrientationPatient", name), 6, "ImageOrientationPatient", name)
+    ps = _floats(_need(ds, "PixelSpacing", name), 2, "PixelSpacing", name)
+    slope, icpt, rtype, has = _rescale_of(lambda k: ds[k].value if k in ds else None, name)
+    return _Rec(name, ipp, iop, ps, slope, icpt, rtype, has, None, ds)
+
+
+def _fg_value(kw_seq: str, kw: str, per_frame, shared, top, allow_top: bool):
+    for grp in (per_frame, shared):
+        if grp is not None and kw_seq in grp and len(grp[kw_seq]) > 0:
+            item = grp[kw_seq][0]
+            if kw in item:
+                return item[kw].value
+    if allow_top and kw in top:
+        return top[kw].value
+    return None
+
+
+def _recs_multiframe(ds, name: str, n_frames: int) -> list:
+    """Dựng bản ghi từng frame từ Shared/Per-frame Functional Groups (PS3.3 C.7.6.16)."""
+    if "PerFrameFunctionalGroupsSequence" not in ds:
+        raise IngestError(f"{name}: multi-frame {n_frames} frame nhưng thiếu PerFrameFunctionalGroupsSequence — "
+                          "không đủ thông tin vị trí từng frame để dựng volume")
+    per = ds.PerFrameFunctionalGroupsSequence
+    if len(per) != n_frames:
+        raise IngestError(f"{name}: PerFrameFunctionalGroupsSequence có {len(per)} mục ≠ NumberOfFrames={n_frames}")
+    shared = ds.SharedFunctionalGroupsSequence[0] if "SharedFunctionalGroupsSequence" in ds and len(ds.SharedFunctionalGroupsSequence) else None
+    recs = []
+    for f in range(n_frames):
+        pf = per[f]
+        fname = f"{name}[frame {f}]"
+        ipp = _fg_value("PlanePositionSequence", "ImagePositionPatient", pf, shared, ds, False)
+        iop = _fg_value("PlaneOrientationSequence", "ImageOrientationPatient", pf, shared, ds, True)
+        ps = _fg_value("PixelMeasuresSequence", "PixelSpacing", pf, shared, ds, True)
+        for label, v in (("PlanePositionSequence/ImagePositionPatient", ipp),
+                         ("PlaneOrientationSequence/ImageOrientationPatient", iop),
+                         ("PixelMeasuresSequence/PixelSpacing", ps)):
+            if v is None:
+                raise IngestError(f"{fname}: thiếu {label} trong Functional Groups (cả per-frame lẫn shared)")
+
+        def get(k, pf=pf):
+            return _fg_value("PixelValueTransformationSequence", k, pf, shared, ds, True)
+
+        slope, icpt, rtype, has = _rescale_of(get, fname)
+        recs.append(_Rec(
+            fname,
+            _floats(ipp, 3, "ImagePositionPatient", fname),
+            _floats(iop, 6, "ImageOrientationPatient", fname),
+            _floats(ps, 2, "PixelSpacing", fname),
+            slope, icpt, rtype, has, f, ds,
+        ))
+    return recs
+
+
+# --- nạp series --------------------------------------------------------------
+def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None) -> Volume:
+    """Nạp một series CBCT thành ``Volume`` (fail closed).
+
+    ``folder``: thư mục (đệ quy) hoặc một file multi-frame. Nếu có >1 series ảnh mà không truyền
+    ``series_uid`` -> IngestError liệt kê các series (không tự đoán).
+    """
+    series, skipped, n_scanned = _scan(folder)
+    infos = _series_infos(series)
+    if not infos:
+        raise IngestError(f"Không có series ảnh CT nào để nạp ({_skipped_summary(skipped)})")
+    if series_uid is None:
+        if len(infos) > 1:
+            raise IngestError(
+                f"Thư mục chứa {len(infos)} series ảnh khác nhau — cần chỉ định series_uid=...: {_fmt_series(infos)}"
+            )
+        chosen = infos[0]
+    else:
+        match = [s for s in infos if s.uid == series_uid]
+        if not match:
+            raise IngestError(f"Không có series_uid={series_uid!r} trong thư mục. Các series có: {_fmt_series(infos)}")
+        chosen = match[0]
+    uid = chosen.uid
+
+    dss = []
+    for p, _ in series[uid]:
+        try:
+            dss.append((p.name, pydicom.dcmread(p)))
+        except Exception as e:  # noqa: BLE001
+            raise IngestError(f"Không đọc được {p.name}: {type(e).__name__}: {e}") from e
+
+    nframes = [int(_need(ds, "NumberOfFrames", n)) if "NumberOfFrames" in ds else 1 for n, ds in dss]
+    multiframe = any(nf > 1 for nf in nframes)
+    if multiframe:
+        if len(dss) != 1:
+            raise IngestError(f"Series có {len(dss)} file trong đó có file multi-frame — chỉ hỗ trợ 1 file multi-frame hoặc nhiều file 1 frame")
+        name, ds = dss[0]
+        recs = _recs_multiframe(ds, name, nframes[0])
+    else:
+        recs = [_rec_single(ds, n) for n, ds in dss]
+
+    # Image Pixel: nhất quán và hợp lệ trên mọi dataset
+    fmt = None
+    for n, ds in dss:
+        f = _PixelFmt(ds, n)
+        if fmt is None:
+            fmt = f
+        elif f.key() != fmt.key():
+            raise IngestError(f"{n}: định dạng pixel (Photometric/Bits/PixelRepresentation) không đồng nhất giữa các lát")
+    shapes = {(int(ds.Rows), int(ds.Columns)) for _, ds in dss}
+    if len(shapes) != 1:
+        raise IngestError("PixelSpacing hoặc kích thước lát không đồng nhất")
+    shape0 = shapes.pop()
+    if shape0[0] < 1 or shape0[1] < 1:
+        raise IngestError(f"Rows/Columns không hợp lệ: {shape0}")
+
+    iop = recs[0].iop
+    for r in recs:
+        if not np.allclose(r.iop, iop, atol=1e-4):
             raise IngestError("ImageOrientationPatient không đồng nhất giữa các lát")
     row_dir, col_dir = iop[:3], iop[3:]          # row_dir: hướng tăng cột (i); col_dir: hướng tăng hàng (j)
-    if not np.all(np.isfinite(iop)):
-        raise IngestError("ImageOrientationPatient chứa giá trị không hợp lệ")
     if abs(np.linalg.norm(row_dir) - 1) > 1e-3 or abs(np.linalg.norm(col_dir) - 1) > 1e-3:
         raise IngestError("ImageOrientationPatient không phải vector đơn vị")
     if abs(np.dot(row_dir, col_dir)) > 1e-4:
         raise IngestError("Hướng hàng/cột không trực giao")
     normal = np.cross(row_dir, col_dir)
 
-    ps = np.array(dss[0].PixelSpacing, float)    # DICOM: [khoảng cách giữa hàng, giữa cột]
+    ps = recs[0].ps                               # DICOM: [khoảng cách giữa hàng, giữa cột]
     sy, sx = float(ps[0]), float(ps[1])
     if not (np.isfinite([sx, sy]).all() and sx > 0 and sy > 0):
         raise IngestError(f"PixelSpacing không hợp lệ: {ps}")
-    shape0 = (dss[0].Rows, dss[0].Columns)
-    for ds in dss:
-        if not np.allclose(ds.PixelSpacing, ps) or (ds.Rows, ds.Columns) != shape0:
+    for r in recs:
+        if not np.allclose(r.ps, ps):
             raise IngestError("PixelSpacing hoặc kích thước lát không đồng nhất")
 
     # Sắp xếp theo vị trí dọc pháp tuyến — không tin tên file / InstanceNumber.
-    pos = np.array([ds.ImagePositionPatient for ds in dss], float)
+    pos = np.array([r.ipp for r in recs], float)
     d = pos @ normal
-    order = np.argsort(d)
-    d, pos, dss = d[order], pos[order], [dss[i] for i in order]
+    order = np.argsort(d, kind="stable")
+    d, pos, recs = d[order], pos[order], [recs[i] for i in order]
     gaps = np.diff(d)
     if len(gaps) == 0:
         raise IngestError("Chỉ có 1 lát — không phải volume")
@@ -89,16 +511,18 @@ def load_series(folder: str | Path, *, rel_tol: float = 0.01) -> Volume:
         raise IngestError(
             f"Khoảng cách lát không đều (min {gaps.min():.3f}, max {gaps.max():.3f} mm) — thiếu lát hoặc spacing thay đổi"
         )
-    # Kiểm tra gantry tilt/shear: các origin phải nằm trên một đường song song pháp tuyến.
+    # Gantry tilt/shear: bước vị trí giữa các lát phải song song pháp tuyến lát.
     lateral = (pos - pos[0]) - np.outer(d - d[0], normal)
-    if np.max(np.linalg.norm(lateral, axis=1)) > 0.01:
-        raise IngestError("Origin lát lệch khỏi pháp tuyến (gantry tilt/shear) — cần resample trước")
-
-    data = np.stack([
-        ds.pixel_array.astype(np.float32) * float(getattr(ds, "RescaleSlope", 1))
-        + float(getattr(ds, "RescaleIntercept", 0))
-        for ds in dss
-    ])
+    lat_max = float(np.max(np.linalg.norm(lateral, axis=1)))
+    if lat_max > 0.01:
+        step = pos[-1] - pos[0]
+        cosv = abs(float(step @ normal)) / max(float(np.linalg.norm(step)), 1e-12)
+        tilt = math.degrees(math.acos(min(1.0, cosv)))
+        raise IngestError(
+            f"Phát hiện gantry tilt / lát không vuông góc với hướng xếp lát: pháp tuyến lát lệch hướng bước vị trí "
+            f"{tilt:.2f}° (độ lệch ngang tối đa {lat_max:.3f} mm). Không resample ngầm — "
+            "cần hiệu chỉnh tilt (resample) bằng công cụ chuyên dụng trước khi nạp"
+        )
 
     affine = np.eye(4)
     affine[:3, 0] = row_dir * sx
@@ -109,15 +533,76 @@ def load_series(folder: str | Path, *, rel_tol: float = 0.01) -> Volume:
     if not np.allclose(R.T @ R, np.eye(3), atol=1e-3) or np.linalg.det(R) < 0.999:
         raise IngestError("Affine không trực chuẩn hoặc không thuận tay phải")
 
+    # Pixel -> stored -> (MONOCHROME1 đảo) -> Modality LUT tuyến tính theo TỪNG lát.
+    n = len(recs)
+    data = np.empty((n, shape0[0], shape0[1]), np.float32)
+    cache: dict = {}
+    for k, r in enumerate(recs):
+        if multiframe:
+            if "arr" not in cache:
+                cache["arr"] = _decode(r.ds, r.name.split("[")[0], nframes[0])
+            arr = cache["arr"][r.frame]
+        else:
+            arr = _decode(r.ds, r.name, 1)
+        v = fmt.to_float(arr)
+        if r.slope != 1.0:
+            v *= r.slope
+        if r.intercept != 0.0:
+            v += r.intercept
+        data[k] = v
+
+    slopes = [r.slope for r in recs]
+    icpts = [r.intercept for r in recs]
+    rtypes = sorted({r.rtype or "" for r in recs})
+    rescale_all = all(r.has_rescale for r in recs)
+    modality = str(dss[0][1].get("Modality", "") or "").strip().upper()
+    unit, basis = "unknown", ""
+    if modality != "CT":
+        basis = f"Modality={modality or 'thiếu'} không phải CT"
+    elif rtypes == ["HU"]:
+        unit, basis = "HU", "Modality CT và RescaleType=HU (theo khai báo của máy, chưa hiệu chuẩn độc lập)"
+    elif rtypes == [""] and rescale_all:
+        unit, basis = "HU", "Modality CT, không có RescaleType nhưng có RescaleSlope/Intercept (theo quy ước CT, chưa hiệu chuẩn độc lập)"
+    elif rtypes == [""]:
+        basis = "thiếu RescaleSlope/Intercept trên ít nhất một lát"
+    else:
+        basis = f"RescaleType={'/'.join(t or '(thiếu)' for t in rtypes)} không phải HU hoặc không đồng nhất"
+    synthetic = all(
+        str(ds.get("PatientID", "")).startswith("IVN-SYNTH") and "SYNTHETIC PHANTOM" in str(ds.get("SeriesDescription", ""))
+        for _, ds in dss
+    )
+
     return Volume(
         data=data,
         affine=affine,
         spacing=(sx, sy, sz),
-        series_uid=next(iter(uids)),
+        series_uid=uid,
         provenance={
-            "n_slices": len(dss),
+            "n_slices": n,
             "frame": "DICOM LPS (mm)",
             "sorted_by": "ImagePositionPatient · normal",
             "gray_values": "rescaled stored values; CBCT gray value ≠ calibrated HU",
+            "source_kind": "multi_frame" if multiframe else "multi_file",
+            "sop_class_uid": chosen.sop_class_uid,
+            "transfer_syntax_uid": chosen.transfer_syntax_uid,
+            "modality": modality,
+            "photometric_interpretation": fmt.photometric,
+            "photometric_inverted": fmt.photometric == "MONOCHROME1",
+            "bits_allocated": fmt.bits_alloc,
+            "bits_stored": fmt.bits_stored,
+            "pixel_representation": fmt.pixrep,
+            "rescale": {
+                "present_on_all_slices": rescale_all,
+                "slope_min": float(min(slopes)), "slope_max": float(max(slopes)),
+                "intercept_min": float(min(icpts)), "intercept_max": float(max(icpts)),
+                "varies_per_slice": bool(min(slopes) != max(slopes) or min(icpts) != max(icpts)),
+                "rescale_type": [t for t in rtypes if t] or None,
+            },
+            "intensity_unit": unit,
+            "intensity_unit_basis": basis,
+            "n_series_in_folder": len(infos),
+            "n_files_scanned": n_scanned,
+            "skipped_files": skipped,
+            "synthetic_marker": bool(synthetic),
         },
     )
