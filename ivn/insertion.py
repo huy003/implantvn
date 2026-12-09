@@ -1,0 +1,385 @@
+"""K22 - bản đồ undercut theo đỉnh + kiểm tra hướng lắp của máng (RESEARCH ONLY, opt-in).
+
+NGHIÊN CỨU, KHÔNG DÙNG LÀM MÁNG PHẪU THUẬT. Mức kiểm chứng: SYNTHETIC.
+
+QUY ƯỚC (khớp ``guide_body``: ``FootprintSpec.insertion_axis_lps`` = w):
+- ``direction`` = d = hướng chuyển động của máng khi ĐẶT XUỐNG (phía miệng -> phía mô). Hướng THÁO = -d.
+- Đỉnh p là UNDERCUT  <=>  tia từ p theo -d (hướng tháo) gặp lại chính mesh ở khoảng cách > eps: giải phẫu phía trên
+  p (theo hướng tháo) chặn máng khi kéo ra. Cầu, d = (0,0,-1) (đặt từ trên xuống): nửa dưới là undercut.
+- Tương đương block-out của ``guide_body`` (``D_sw(x) = min_{t>=0} D(x - t d)``, vật quét theo +d): đỉnh bị lấp
+  <=> nằm TRONG vật quét S_sw <=> có điểm giải phẫu ở p - t d (t > 0).
+- Mặt kín chặn chính nó: vật lồi đóng, mặt quay lưng khỏi hướng tháo (n . d > 0) bị tự che -> là undercut theo
+  định nghĩa tia (cầu: một nửa; trụ đóng kéo ngang: nửa phía sau). Mesh dùng cho máng thường hở đáy; ca cần
+  loại phần "lưng" thì truyền ``region_faces``.
+- Tiếp tuyến/biên bóng: đỉnh trên đường viền bóng (tia sượt mặt) KHÔNG là undercut. Cài bằng 5 tia thăm dò
+  (tâm + 4 lệch ±eps vuông góc hướng tháo): chỉ khi CẢ 5 tia đều trúng mới là undercut.
+
+Mesh: (vertices, faces) hoặc đối tượng có ``.vertices``/``.faces``; phải kín, đa tạp, pháp tuyến hướng ra ngoài: mesh hở/hướng
+vào trong bị TỪ CHỐI (``InsertionError``), không xử lý mặt hở (tự giao chưa kiểm). Độ sâu undercut (tùy chọn, ``depth_cap_mm``): khoảng dịch NGANG nhỏ nhất (dọc pháp tuyến đỉnh chiếu lên mặt
+phẳng vuông góc d) để điểm thoát bóng, tìm bằng dò bậc + chia đôi tới ``depth_resolution_mm``; ``NaN`` khi không tính
+được trong cận (không trả 0 thay cho "không biết"); 0.0 chỉ cho đỉnh không undercut (đúng định nghĩa).
+
+Mọi ngưỡng (eps, tỉ lệ tối đa, cận nghiêng, bước lưới) là tham số BẮT BUỘC, không mặc định lâm sàng.
+Ý tưởng tham khảo (viết độc lập, không port): DentCraft ``axis.rs`` (MIT OR Apache-2.0: bản đồ khuất bằng tia +
+độ sâu ngang + tìm trục trong nón); Slicer-FSP RegisterModule (chỉ đọc: lọc góc pháp tuyến theo trục cố định, không có
+license -> không dùng code).
+
+Python 3.9, numpy; không GPU.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+
+class InsertionError(ValueError):
+    """Tham số hoặc mesh không hợp lệ (fail closed)."""
+
+
+# ------------------------------------------------------------------ input
+
+
+def _mesh(mesh: Any) -> Tuple[np.ndarray, np.ndarray]:
+    if hasattr(mesh, "vertices") and hasattr(mesh, "faces"):
+        v, f = mesh.vertices, mesh.faces
+    else:
+        try:
+            v, f = mesh
+        except (TypeError, ValueError) as exc:
+            raise InsertionError("mesh: cần (vertices, faces)") from exc
+    try:
+        V = np.asarray(v, dtype=np.float64)
+        F = np.asarray(f)
+    except (TypeError, ValueError) as exc:
+        raise InsertionError("mesh: không đọc được mảng") from exc
+    if V.ndim != 2 or V.shape[1] != 3 or len(V) < 4 or not np.all(np.isfinite(V)):
+        raise InsertionError("vertices: cần (N>=4, 3) số hữu hạn")
+    if F.ndim != 2 or F.shape[1] != 3 or len(F) < 4 or F.dtype.kind not in "iu":
+        raise InsertionError("faces: cần (M>=4, 3) số nguyên")
+    if F.min() < 0 or F.max() >= len(V):
+        raise InsertionError("faces: chỉ số ngoài phạm vi")
+    return V, F.astype(np.int64)
+
+
+def _unit(x: Any, name: str) -> np.ndarray:
+    try:
+        a = np.asarray(x, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise InsertionError(f"{name}: cần 3 số") from exc
+    if a.shape != (3,) or not np.all(np.isfinite(a)):
+        raise InsertionError(f"{name}: cần 3 số hữu hạn")
+    n = float(np.linalg.norm(a))
+    if n <= 1e-12:
+        raise InsertionError(f"{name}: vector 0")
+    return a / n
+
+
+def _pos(x: Any, name: str, *, allow_zero: bool = False) -> float:
+    if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)):
+        raise InsertionError(f"{name}: {x!r} phải là số")
+    v = float(x)
+    if not math.isfinite(v) or v < 0 or (v == 0 and not allow_zero):
+        raise InsertionError(f"{name}: phải hữu hạn và {'>= 0' if allow_zero else '> 0'}")
+    return v
+
+
+def _frame(r: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    ref = np.array([1.0, 0.0, 0.0]) if abs(r[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = ref - (ref @ r) * r
+    u /= np.linalg.norm(u)
+    return u, np.cross(r, u)
+
+
+def _face_geom(V: np.ndarray, F: np.ndarray):
+    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    cr = np.cross(b - a, c - a)
+    area = 0.5 * np.linalg.norm(cr, axis=1)
+    return (a + b + c) / 3.0, area, cr
+
+
+def _check_closed_outward(V: np.ndarray, F: np.ndarray) -> None:
+    ed = np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+    _, cnt = np.unique(ed, axis=0, return_counts=True)
+    if np.any(cnt != 2):
+        raise InsertionError("mesh phải kín và đa tạp (mỗi cạnh đúng 2 mặt)")
+    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    vol = float(np.einsum("ij,ij->", a, np.cross(b, c))) / 6.0
+    if not vol > 0.0:
+        raise InsertionError("mesh: thể tích có dấu <= 0 (pháp tuyến phải hướng ra ngoài)")
+
+
+# ------------------------------------------------------------------ ray core
+
+
+class _Occluder:
+    """Tia từ điểm bất kỳ theo hướng tháo r; trúng tam giác nào ở khoảng cách > eps?"""
+
+    def __init__(self, V: np.ndarray, F: np.ndarray, r: np.ndarray, eps: float, chunk_pairs: int = 6_000_000):
+        self.r, self.eps = r, eps
+        self.u, self.v = _frame(r)
+        T = V[F]                                              # (M,3,3)
+        self.tu = T @ self.u                                  # (M,3)
+        self.tv = T @ self.v
+        self.tz = T @ r                                       # độ cao dọc tia
+        self.bu0, self.bu1 = self.tu.min(1), self.tu.max(1)
+        self.bv0, self.bv1 = self.tv.min(1), self.tv.max(1)
+        a, b, c = 0, 1, 2
+        self.den = ((self.tv[:, b] - self.tv[:, c]) * (self.tu[:, a] - self.tu[:, c])
+                    + (self.tu[:, c] - self.tu[:, b]) * (self.tv[:, a] - self.tv[:, c]))
+        scale = float(max(np.ptp(self.tu), np.ptp(self.tv), 1e-12))
+        self.ok = np.abs(self.den) > 1e-14 * scale * scale    # loại tam giác song song tia
+        self.chunk_pairs = chunk_pairs
+        self.M = len(F)
+
+    def _hit(self, P: np.ndarray) -> np.ndarray:
+        n = len(P)
+        pu, pv, pz = P @ self.u, P @ self.v, P @ self.r
+        out = np.zeros(n, bool)
+        step = max(1, self.chunk_pairs // max(self.M, 1))
+        tol = 1e-12
+        for s in range(0, n, step):
+            sl = slice(s, min(n, s + step))
+            cu, cv = pu[sl, None], pv[sl, None]
+            m = ((cu >= self.bu0 - 1e-12) & (cu <= self.bu1 + 1e-12) & (cv >= self.bv0 - 1e-12)
+                 & (cv <= self.bv1 + 1e-12) & self.ok[None, :])
+            ii, jj = np.nonzero(m)
+            if ii.size == 0:
+                continue
+            tu, tv, tz, den = self.tu[jj], self.tv[jj], self.tz[jj], self.den[jj]
+            x, y = pu[sl][ii], pv[sl][ii]
+            l1 = ((tv[:, 1] - tv[:, 2]) * (x - tu[:, 2]) + (tu[:, 2] - tu[:, 1]) * (y - tv[:, 2])) / den
+            l2 = ((tv[:, 2] - tv[:, 0]) * (x - tu[:, 2]) + (tu[:, 0] - tu[:, 2]) * (y - tv[:, 2])) / den
+            l3 = 1.0 - l1 - l2
+            inside = (l1 >= -tol) & (l2 >= -tol) & (l3 >= -tol)
+            z = l1 * tz[:, 0] + l2 * tz[:, 1] + l3 * tz[:, 2]
+            hit = inside & (z - pz[sl][ii] > self.eps)
+            if np.any(hit):
+                loc = np.zeros(sl.stop - sl.start, bool)
+                loc[ii[hit]] = True
+                out[sl] |= loc
+        return out
+
+    def occluded(self, P: np.ndarray) -> np.ndarray:
+        """Undercut = CẢ 5 tia (tâm + 4 lệch eps vuông góc tia) đều trúng (loại bóng sượt)."""
+        P = np.asarray(P, float)
+        res = self._hit(P)
+        for du, dv in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            idx = np.nonzero(res)[0]
+            if idx.size == 0:
+                break
+            q = P[idx] + self.eps * (du * self.u + dv * self.v)
+            res[idx] = self._hit(q)
+        return res
+
+
+# ------------------------------------------------------------------ public
+
+
+@dataclass(frozen=True)
+class UndercutMap:
+    is_undercut: np.ndarray              # (nV,) bool
+    depth_mm: Optional[np.ndarray]       # (nV,) float; 0 cho đỉnh không undercut, NaN = không tính được; None nếu không yêu cầu
+    direction: Tuple[float, float, float]
+    eps: float
+
+
+def _vertex_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
+    _, _, cr = _face_geom(V, F)
+    n = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(n, F[:, k], cr)
+    nn = np.linalg.norm(n, axis=1)
+    return n / np.maximum(nn, 1e-300)[:, None]
+
+
+def undercut_map(mesh: Any, direction: Any, eps: float, *, depth_cap_mm: Optional[float] = None,
+                 depth_resolution_mm: Optional[float] = None, depth_steps: int = 64) -> UndercutMap:
+    """Bool undercut mỗi đỉnh theo hướng lắp ``direction`` (xem quy ước ở đầu file) + độ sâu tùy chọn.
+
+    ``eps`` (mm, > 0): bỏ qua va chạm gần hơn eps (tự trúng mặt kề) và là bán kính tia thăm dò.
+    ``depth_cap_mm``/``depth_resolution_mm`` (cùng có hoặc cùng không): bật độ sâu ngang tối đa/độ phân giải.
+    """
+    V, F = _mesh(mesh)
+    d = _unit(direction, "direction")
+    e = _pos(eps, "eps")
+    _check_closed_outward(V, F)
+    occ = _Occluder(V, F, -d, e)
+    under = occ.occluded(V)
+    depth = None
+    if (depth_cap_mm is None) != (depth_resolution_mm is None):
+        raise InsertionError("depth_cap_mm và depth_resolution_mm phải cùng có hoặc cùng không")
+    if depth_cap_mm is not None:
+        depth = _depth(V, F, d, occ, under, _pos(depth_cap_mm, "depth_cap_mm"),
+                       _pos(depth_resolution_mm, "depth_resolution_mm"), int(depth_steps))
+    return UndercutMap(under, depth, (float(d[0]), float(d[1]), float(d[2])), e)
+
+
+def _depth(V, F, d, occ, under, cap, res, steps) -> np.ndarray:
+    if steps < 2 or res > cap:
+        raise InsertionError("depth_steps >= 2 và depth_resolution_mm <= depth_cap_mm")
+    n = _vertex_normals(V, F)
+    h = n - (n @ d)[:, None] * d
+    hn = np.linalg.norm(h, axis=1)
+    out = np.zeros(len(V))
+    idx = np.nonzero(under)[0]
+    good = idx[hn[idx] > 1e-6]
+    out[idx[hn[idx] <= 1e-6]] = np.nan              # pháp tuyến song song d: không có hướng ngang xác định
+    if good.size == 0:
+        return out
+    hu = h[good] / hn[good][:, None]
+    P0 = V[good]
+    lo = np.zeros(good.size)
+    hi = np.full(good.size, np.nan)
+    ds = cap / steps
+    for k in range(1, steps + 1):
+        todo = np.nonzero(np.isnan(hi))[0]
+        if todo.size == 0:
+            break
+        s = k * ds
+        free = ~occ.occluded(P0[todo] + s * hu[todo])
+        hi[todo[free]] = s
+        lo[todo[~free]] = s
+    found = ~np.isnan(hi)
+    a, b = lo.copy(), hi.copy()
+    for _ in range(60):
+        act = np.nonzero(found & (b - a > res))[0]
+        if act.size == 0:
+            break
+        mid = 0.5 * (a[act] + b[act])
+        free = ~occ.occluded(P0[act] + mid[:, None] * hu[act])
+        b[act[free]] = mid[free]
+        a[act[~free]] = mid[~free]
+    depth = np.where(found, b, np.nan)
+    out[good] = depth
+    return out
+
+
+@dataclass(frozen=True)
+class InsertionCheck:
+    undercut_area_mm2: float
+    region_area_mm2: float
+    fraction: float
+    max_fraction: float
+    passed: bool
+    n_region_faces: int
+    direction: Tuple[float, float, float]
+
+
+def _point_in_polygon(pts: np.ndarray, poly: np.ndarray) -> np.ndarray:
+    x, y = pts[:, 0], pts[:, 1]
+    inside = np.zeros(len(pts), bool)
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi, xj, yj = poly[i, 0], poly[i, 1], poly[j, 0], poly[j, 1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            cross = ((yi > y) != (yj > y)) & (x < (xj - xi) * (y - yi) / (yj - yi) + xi)
+        inside ^= cross
+        j = i
+    return inside
+
+
+def _footprint_mask(V: np.ndarray, F: np.ndarray, footprint: Any) -> np.ndarray:
+    from ivn.guide_body import FootprintSpec
+    if not isinstance(footprint, FootprintSpec):
+        raise InsertionError("footprint phải là guide_body.FootprintSpec")
+    R = footprint.rotation()
+    cen = (V[F[:, 0]] + V[F[:, 1]] + V[F[:, 2]]) / 3.0
+    q = (cen - np.asarray(footprint.origin_lps)) @ R.T
+    return _point_in_polygon(q[:, :2], np.asarray(footprint.polygon_uv_mm)) & \
+        (q[:, 2] >= footprint.w_min_mm) & (q[:, 2] <= footprint.w_max_mm)
+
+
+def _mask(V, F, region_faces, footprint) -> np.ndarray:
+    if (region_faces is None) == (footprint is None):
+        raise InsertionError("cần đúng một trong region_faces hoặc footprint (vùng phủ guide)")
+    if footprint is not None:
+        return _footprint_mask(V, F, footprint)
+    a = np.asarray(region_faces)
+    if a.dtype == bool:
+        if a.shape != (len(F),):
+            raise InsertionError("region_faces (bool) phải dài bằng số mặt")
+        return a.copy()
+    if a.ndim != 1 or a.dtype.kind not in "iu" or (a.size and (a.min() < 0 or a.max() >= len(F))):
+        raise InsertionError("region_faces: chỉ số mặt không hợp lệ")
+    m = np.zeros(len(F), bool)
+    m[a] = True
+    return m
+
+
+def _face_undercut_area(V, F, d, eps, mask) -> Tuple[float, float]:
+    cen, area, _ = _face_geom(V, F)
+    if not np.all(np.isfinite(area)):
+        raise InsertionError("diện tích mặt không hữu hạn")
+    sel = np.nonzero(mask)[0]
+    tot = float(area[sel].sum())
+    if tot <= 0.0:
+        raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
+    occ = _Occluder(V, F, -d, eps)
+    u = occ.occluded(cen[sel])
+    return float(area[sel][u].sum()), tot
+
+
+def insertion_direction_check(mesh: Any, direction: Any, *, eps: float, max_undercut_fraction: float,
+                              region_faces: Any = None, footprint: Any = None) -> InsertionCheck:
+    """Tỉ lệ diện tích undercut (tâm mặt bị che theo hướng tháo) trong vùng phủ guide.
+
+    Vùng phủ: ``region_faces`` (chỉ số hoặc mask bool) HOẶC ``footprint`` (``guide_body.FootprintSpec``, mặt có
+    tâm chiếu trong đa giác và w trong [w_min, w_max]). ``max_undercut_fraction`` in [0, 1] bắt buộc: ``passed``
+    <=> fraction <= ngưỡng. Vùng rỗng -> lỗi.
+    """
+    V, F = _mesh(mesh)
+    d = _unit(direction, "direction")
+    e = _pos(eps, "eps")
+    mx = _pos(max_undercut_fraction, "max_undercut_fraction", allow_zero=True)
+    if mx > 1.0:
+        raise InsertionError("max_undercut_fraction phải trong [0, 1]")
+    _check_closed_outward(V, F)
+    mask = _mask(V, F, region_faces, footprint)
+    ua, tot = _face_undercut_area(V, F, d, e, mask)
+    fr = ua / tot
+    return InsertionCheck(ua, tot, fr, mx, bool(fr <= mx), int(mask.sum()), (float(d[0]), float(d[1]), float(d[2])))
+
+
+@dataclass(frozen=True)
+class DirectionSearchResult:
+    direction: Tuple[float, float, float]
+    fraction: float
+    tilt_deg: float
+    candidates: Tuple[Tuple[Tuple[float, float, float], float, float], ...]   # (hướng, tỉ lệ, góc nghiêng)
+
+
+def search_insertion_direction(mesh: Any, center_direction: Any, *, eps: float, max_tilt_deg: float,
+                               n_rings: int, n_azimuth: int, region_faces: Any = None,
+                               footprint: Any = None) -> DirectionSearchResult:
+    """(Tùy chọn, mặc định KHÔNG gọi) Lưới nón quanh ``center_direction`` (vd. trục trung bình các implant):
+    tâm + ``n_rings`` vòng nghiêng k*max/n_rings, mỗi vòng ``n_azimuth`` hướng. Chọn tỉ lệ undercut nhỏ nhất;
+    hòa (<= 1e-12 tương đối) -> nghiêng nhỏ hơn. Tìm trên lưới rời rạc, KHÔNG bảo đảm tối ưu toàn cục."""
+    V, F = _mesh(mesh)
+    c = _unit(center_direction, "center_direction")
+    e = _pos(eps, "eps")
+    mt = _pos(max_tilt_deg, "max_tilt_deg", allow_zero=True)
+    if mt > 90.0:
+        raise InsertionError("max_tilt_deg trong [0, 90]")
+    for nm, v in (("n_rings", n_rings), ("n_azimuth", n_azimuth)):
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) or v < 1:
+            raise InsertionError(f"{nm}: số nguyên >= 1")
+    _check_closed_outward(V, F)
+    mask = _mask(V, F, region_faces, footprint)
+    u, v = _frame(c)
+    cand: List[Tuple[np.ndarray, float]] = [(c, 0.0)]
+    for k in range(1, int(n_rings) + 1):
+        th = math.radians(mt) * k / n_rings
+        for j in range(int(n_azimuth)):
+            ph = 2.0 * math.pi * j / n_azimuth
+            dd = math.cos(th) * c + math.sin(th) * (math.cos(ph) * u + math.sin(ph) * v)
+            cand.append((dd / np.linalg.norm(dd), math.degrees(th)))
+    rows = []
+    for dd, tilt in cand:
+        ua, tot = _face_undercut_area(V, F, dd, e, mask)
+        rows.append(((float(dd[0]), float(dd[1]), float(dd[2])), ua / tot, tilt))
+    best = min(rows, key=lambda r: (round(r[1], 12), r[2]))
+    return DirectionSearchResult(best[0], best[1], best[2], tuple(rows))
