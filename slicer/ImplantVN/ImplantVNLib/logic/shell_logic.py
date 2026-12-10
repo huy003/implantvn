@@ -64,7 +64,24 @@ class ShellSession:
         """Ẩn/hiện node MRML theo bước đã mở khóa (cổng duyệt quyết định)."""
         if self.demo_scene is None:
             return {}
-        return self.demo_scene.apply_gate_visibility(self.gate.can_open_step)
+        return self.demo_scene.apply_gate_visibility(self.step_available)
+
+    def load_real_bundle(self, bundle: Any, scene: Any = None) -> None:
+        """Gắn ca THẬT: cổng duyệt mới + khóa thêm các bước thiếu dữ liệu (chỉ siết chặt, không nới)."""
+        self.load_demo_bundle(bundle, scene)
+
+    def is_real_case(self) -> bool:
+        return bool(getattr(self.demo_bundle, "is_real", False))
+
+    def step_lock_reason(self, step_idx: int) -> Optional[str]:
+        """Lý do khóa vì THIẾU DỮ LIỆU (ca thật); None nếu không có khóa này."""
+        if not self.is_real_case():
+            return None
+        return self.demo_bundle.locks.get(step_idx)
+
+    def step_available(self, step_idx: int) -> bool:
+        """Cổng cho phép mở VÀ không bị khóa vì thiếu dữ liệu."""
+        return self.gate.can_open_step(step_idx) and self.step_lock_reason(step_idx) is None
 
     def blocking_steps(self, step_idx: int) -> List[int]:
         """Các bước còn chặn *step_idx*, lấy từ phụ thuộc thật của cổng (không gán cứng)."""
@@ -79,6 +96,9 @@ class ShellSession:
 
     def locked_message(self, step_idx: int) -> str:
         """Câu nói rõ vì sao bước đang khóa và cần duyệt bước nào trước."""
+        reason = self.step_lock_reason(step_idx)
+        if reason is not None:
+            return f"Bước {step_idx} đang khóa vì thiếu dữ liệu: {reason}"
         blockers = self.blocking_steps(step_idx)
         if not blockers:
             status = self.gate.step_status(step_idx)
@@ -89,13 +109,16 @@ class ShellSession:
     def next_step_hint(self) -> str:
         """Dòng gợi ý bước kế tiếp: bước mở khóa đầu tiên chưa được duyệt."""
         for spec in STEPS:
-            if self.gate.can_open_step(spec.index) and self.gate.step_status(spec.index).state != "approved":
+            if self.step_available(spec.index) and self.gate.step_status(spec.index).state != "approved":
                 return f"Bước tiếp theo cần làm: Bước {spec.index}"
+        if self.is_real_case():
+            first = next((i for i in sorted(self.demo_bundle.locks) if self.step_lock_reason(i)), None)
+            return f"Các bước còn lại đang khóa vì thiếu dữ liệu (bắt đầu từ Bước {first})." if first else "Đã duyệt xong."
         return "Đã duyệt xong cả 9 bước."
 
     def bind_demo_decision_panel(self, panel: Any, actor: str) -> bool:
         """Nối Bước 8 với ca demo khi Bước 8 đã mở khóa; trả True nếu vừa nối mới."""
-        if self.demo_bundle is None or is_ai_actor(actor):
+        if self.demo_bundle is None or is_ai_actor(actor) or self.is_real_case():
             return False
         if not self.gate.can_open_step(8) or self._demo_panel_actor == actor:
             return False
@@ -114,6 +137,10 @@ class ShellSession:
     def demo_step_lines(self, step_idx: int) -> List[str]:
         if self.demo_bundle is None:
             return []
+        if self.is_real_case():
+            from .real_sample import step_lines as real_step_lines
+
+            return real_step_lines(self.demo_bundle, step_idx)
         from .demo_steps import step_lines
 
         return step_lines(self.demo_bundle, step_idx)
@@ -122,6 +149,8 @@ class ShellSession:
         """Chép PDF demo ra *dest_dir*; chỉ khi cổng Bước 9 cho phép và actor là bác sĩ."""
         if self.demo_bundle is None:
             raise WorkflowGateError("Chưa nạp ca demo")
+        if self.is_real_case():
+            raise WorkflowGateError("Ca mẫu thật chưa có báo cáo: Bước 9 đang khóa vì thiếu dữ liệu")
         if is_ai_actor(actor):
             raise WorkflowGateError("Cần mã bác sĩ để xuất báo cáo")
         if not self.gate.can_export_report():
@@ -136,7 +165,7 @@ class ShellSession:
         return CLINICAL_DISCLAIMER_VI
 
     def select_step(self, step_idx: int) -> StepStatus:
-        if not self.gate.can_open_step(step_idx):
+        if not self.step_available(step_idx):
             raise WorkflowGateError(self.locked_message(step_idx))
         self.current_step = step_idx
         return self.gate.step_status(step_idx)

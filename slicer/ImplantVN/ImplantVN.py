@@ -280,6 +280,10 @@ class ImplantVNLogic(ScriptedLoadableModuleLogic):
 
     def loadDemoCase(self, case_key: str) -> DemoCaseBundle:
         """Chạy pipeline demo phantom R46/R16, dựng cảnh MRML và gắn vào phiên (chưa duyệt bước nào)."""
+        from ImplantVNLib.logic.real_sample import is_real_key
+
+        if is_real_key(case_key):
+            return self.loadRealSampleCase(case_key)
         if case_key not in DEMO_CASE_KEYS:
             raise ValueError(f"Mã ca demo không hợp lệ: {case_key!r}")
         bundle = get_demo_bundle(case_key)
@@ -290,6 +294,24 @@ class ImplantVNLogic(ScriptedLoadableModuleLogic):
                 old_scene.remove_all()
             scene = load_demo_scene(bundle)
         self.session.load_demo_bundle(bundle, scene)
+        if scene is not None:
+            self.syncLayerNodes(scene.layer_node_map())
+        self.session.sync_demo_scene()
+        return bundle
+
+    def loadRealSampleCase(self, case_key: str) -> Any:
+        """Nạp ca mẫu THẬT đã ẩn danh (chỉ nội bộ): CBCT + lưới; bước thiếu dữ liệu bị khóa kèm lý do."""
+        from ImplantVNLib.logic.real_sample import get_real_bundle
+        from ImplantVNLib.logic.real_sample_scene import load_real_sample_scene
+
+        bundle = get_real_bundle(case_key)
+        old_scene = self.session.demo_scene
+        scene = None
+        if _HAS_SLICER:
+            if old_scene is not None:
+                old_scene.remove_all()
+            scene = load_real_sample_scene(bundle)
+        self.session.load_real_bundle(bundle, scene)
         if scene is not None:
             self.syncLayerNodes(scene.layer_node_map())
         self.session.sync_demo_scene()

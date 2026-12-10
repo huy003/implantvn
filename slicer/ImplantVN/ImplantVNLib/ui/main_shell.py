@@ -21,6 +21,7 @@ except ImportError:
 
 from ..decision_panel import DecisionPanelPlaceholder
 from ..logic.demo_case import DEMO_DISCLAIMER_VI
+from ..logic.real_sample import REAL_CASE_KEYS, REAL_COMBO_LABELS, real_samples_available
 from ..logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
 from ..logic.shell_logic import ShellSession
 from ..logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
@@ -93,6 +94,9 @@ class ImplantVNShellView:
         self._demo_case_combo = qt.QComboBox()
         self._demo_case_combo.addItem("R46 (hàm dưới, ống thần kinh)", "r46")
         self._demo_case_combo.addItem("R16 (hàm trên, xoang)", "r16")
+        if real_samples_available():
+            for rkey in REAL_CASE_KEYS:
+                self._demo_case_combo.addItem(REAL_COMBO_LABELS[rkey], rkey)
         demo_btn = qt.QPushButton("Nạp ca demo (phantom R46/R16)")
         demo_btn.clicked.connect(lambda _c=False: self._on_load_demo())
         demo_bar.addWidget(self._demo_case_combo)
@@ -258,7 +262,7 @@ class ImplantVNShellView:
 
     def _step_open_or_explain(self, step_idx: int) -> bool:
         """True nếu bước đã mở khóa; nếu khóa thì nêu rõ bước còn chặn (trước khi gọi gate)."""
-        if self.session.gate.can_open_step(step_idx):
+        if self.session.step_available(step_idx):
             return True
         self._set_status(self.session.locked_message(step_idx))
         self.refresh()
@@ -283,18 +287,23 @@ class ImplantVNShellView:
         """Hành vi của nút "Nạp ca demo" (dùng chung cho UI và script chụp ảnh)."""
         self._on_load_demo()
 
+    def _loaded_disclaimer(self) -> str:
+        bundle = self.session.demo_bundle
+        return bundle.disclaimer_vi if bundle is not None else DEMO_DISCLAIMER_VI
+
     def _on_load_demo(self) -> None:
         if self.demo_loader is None or self._demo_case_combo is None:
             self._set_status("BLOCKED: chưa cấu hình trình nạp ca demo.")
             return
         key = self._demo_case_combo.currentData
-        self._set_status(f"Đang chạy pipeline phantom {str(key).upper()} (~10-20 giây)...")
+        self._set_status(f"Đang nạp ca {str(key).upper()} (~10-20 giây)...")
         try:
             self.demo_loader(key)
             self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
             self._set_status(
-                f"Đã nạp ca demo {str(key).upper()} — {DEMO_DISCLAIMER_VI}. "
+                f"Đã nạp ca {str(key).upper()} — {self._loaded_disclaimer()}. "
                 "Mọi bước vẫn chờ bác sĩ rà soát và duyệt."
+                + (" Các bước thiếu dữ liệu đang khóa (bấm bước để xem lý do)." if self.session.is_real_case() else "")
             )
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
@@ -455,7 +464,7 @@ class ImplantVNShellView:
             btn = self._step_buttons.get(status.index)
             if btn is None:
                 continue
-            lock_prefix = "🔓" if status.unlocked else "🔒"
+            lock_prefix = "🔓" if self.session.step_available(status.index) else "🔒"
             btn.setText(
                 f"{lock_prefix} {status.index}. {status.title_vi} "
                 f"[{status.state_label_vi}] {status.provenance_badge}"
@@ -469,6 +478,9 @@ class ImplantVNShellView:
         for idx, widget in self._demo_texts.items():
             lines = self.session.demo_step_lines(idx)
             widget.setPlainText("\n".join(lines) if lines else DEMO_DISCLAIMER_VI)
+        if self._demo_warning_label is not None:
+            bundle = self.session.demo_bundle
+            self._demo_warning_label.setText(bundle.disclaimer_vi if bundle is not None else DEMO_DISCLAIMER_VI)
         self.session.sync_demo_scene()
         if self.session.demo_bundle is not None:
             self.select_demo_case(self.session.demo_bundle.case_key)
