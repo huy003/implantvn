@@ -132,3 +132,35 @@ def jittered_uv_sphere(radius: float, n_lat: int, n_lon: int, jitter: float, see
         k = (j + 1) % n_lon
         F.append((bot, last + k, last + j))
     return V, np.array(F, dtype=np.int64)
+
+
+def revolve_open(profile, n_theta: int, noise: float = 0.0, seed: int = 0):
+    """Mặt tròn xoay HỞ quanh trục z từ đường (r,z); điểm có r=0 là đỉnh cực đơn. Hướng mặt theo quy ước của `revolve`:
+    pháp tuyến = (dz, -dr) xoay quanh trục (đi từ ngoài vào trong ở mặt trên cho pháp tuyến +z)."""
+    prof = np.asarray(profile, float)
+    th = 2 * np.pi * np.arange(n_theta) / n_theta
+    verts: List[Tuple[float, float, float]] = []
+    rows = []  # mỗi phần tử: ('pole', idx) hoặc ('ring', start)
+    for r, z in prof:
+        if r == 0.0:
+            rows.append(("pole", len(verts)))
+            verts.append((0.0, 0.0, z))
+        else:
+            rows.append(("ring", len(verts)))
+            for t in th:
+                verts.append((r * np.cos(t), r * np.sin(t), z))
+    F: List[Tuple[int, int, int]] = []
+    for (ka, a), (kb, b) in zip(rows[:-1], rows[1:]):
+        for j in range(n_theta):
+            k = (j + 1) % n_theta
+            if ka == "ring" and kb == "ring":
+                F.append((a + j, a + k, b + k))
+                F.append((a + j, b + k, b + j))
+            elif ka == "pole":
+                F.append((a, b + k, b + j))
+            else:
+                F.append((b, a + j, a + k))
+    V = np.array(verts)
+    if noise > 0:
+        V = V + np.random.RandomState(seed).normal(0, noise, V.shape)
+    return V, np.array(F, dtype=np.int64)
