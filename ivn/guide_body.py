@@ -316,21 +316,27 @@ def _winding_numbers(points: np.ndarray, v: np.ndarray, f: np.ndarray, budget: i
 
 def _seg_min_dist0_2d(a: np.ndarray, b: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
     """Khoảng cách nhỏ nhất từ gốc 2D tới đoạn a + lam*(b-a), lam trong [lo, hi] (vector hóa; lo>hi -> +inf)."""
+    valid = lo <= hi
+    lo = np.where(valid, lo, 0.0)
+    hi = np.where(valid, hi, 0.0)
     d = b - a
     dd = np.einsum("ij,ij->i", d, d)
     lam = np.where(dd > 0, -np.einsum("ij,ij->i", a, d) / np.where(dd > 0, dd, 1.0), 0.0)
     lam = np.clip(lam, lo, hi)
     pt = a + lam[:, None] * d
     out = np.linalg.norm(pt, axis=1)
-    return np.where(lo <= hi, out, np.inf)
+    return np.where(valid, out, np.inf)
 
 
 def min_rho_clipped(vertices: np.ndarray, faces: np.ndarray, p0: np.ndarray, u: np.ndarray, t0: float, t1: float) -> float:
     """Khoảng cách NHỎ NHẤT CHÍNH XÁC (liên tục, không lấy mẫu) từ trục (p0, u) tới phần bề mặt mesh nằm trong lát t0 <= t <= t1.
 
     rho (khoảng cách tới đường thẳng) là hàm lồi nên cực tiểu trên đa giác (tam giác ∩ lát) nằm trên biên hoặc bằng 0 nếu trục
-    xuyên qua nó: xét (i) 3 cạnh tam giác cắt lát, (ii) 2 đoạn giao tam giác với mặt t=t0, t=t1, (iii) đường thẳng trục đâm
-    tam giác tại t trong [t0, t1] (Moller-Trumbore, đường thẳng vô hạn). Trả +inf nếu không có gì trong lát.
+    xuyên qua nó: xét (i) 3 cạnh tam giác cắt lát (khoảng đóng, kể cả cạnh song song mặt lát/nằm trong mặt lát), (ii) các điểm
+    cạnh cắt mặt t=t0, t=t1 (đỉnh nằm đúng trên mặt lát coi là điểm cắt; tam giác đồng phẳng với mặt lát được phủ bởi (i) và
+    (iii)), (iii) đường thẳng trục đâm tam giác tại t trong [t0, t1] (kiểm tra bao hàm đóng, dung sai tương đối 1e-12).
+    Mọi so sánh dùng bất đẳng thức ĐÓNG với dung sai ε (thiên về báo gần hơn: lệch an toàn, không bỏ sót). Trả +inf nếu không có gì
+    trong lát.
     """
     v = np.asarray(vertices, dtype=np.float64)
     f = np.asarray(faces, dtype=np.int64)
@@ -341,62 +347,74 @@ def min_rho_clipped(vertices: np.ndarray, faces: np.ndarray, p0: np.ndarray, u: 
     d = v - np.asarray(p0, dtype=np.float64)
     t = d @ u
     x2 = np.stack([d @ e1, d @ e2], axis=1)
-    best = np.inf
-    # lọc thô theo t (và theo khoảng cách bbox 2D khi đã có ứng viên tốt) để giảm tải
+    ext = max(1.0, abs(float(t0)), abs(float(t1)), float(np.abs(t).max()) if t.size else 1.0)
+    eps = 1e-12 * ext
     tt = t[f]
-    keep = (tt.max(axis=1) >= t0) & (tt.min(axis=1) <= t1)
+    keep = (tt.max(axis=1) >= t0 - eps) & (tt.min(axis=1) <= t1 + eps)
     if not np.any(keep):
         return float("inf")
     fk = f[keep]
     tk = t[fk]                                  # (m,3)
     pk = x2[fk]                                 # (m,3,2)
-    m = fk.shape[0]
+    best = np.inf
+    # (i) cạnh tam giác ∩ lát (khoảng đóng)
     for i in range(3):
         j = (i + 1) % 3
         ta, tb = tk[:, i], tk[:, j]
         a, b = pk[:, i], pk[:, j]
         dt = tb - ta
+        par = np.abs(dt) <= eps
         with np.errstate(divide="ignore", invalid="ignore"):
-            l0 = np.where(dt != 0, (t0 - ta) / dt, np.where((ta >= t0) & (ta <= t1), -np.inf, np.inf))
-            l1 = np.where(dt != 0, (t1 - ta) / dt, np.where((ta >= t0) & (ta <= t1), np.inf, -np.inf))
-        lo = np.maximum(np.minimum(l0, l1), 0.0)
-        hi = np.minimum(np.maximum(l0, l1), 1.0)
+            l0 = np.where(par, 0.0, (t0 - ta) / np.where(par, 1.0, dt))
+            l1 = np.where(par, 0.0, (t1 - ta) / np.where(par, 1.0, dt))
+        in_par = (ta >= t0 - eps) & (ta <= t1 + eps)
+        lo = np.where(par, np.where(in_par, 0.0, np.inf), np.maximum(np.minimum(l0, l1), 0.0))
+        hi = np.where(par, np.where(in_par, 1.0, -np.inf), np.minimum(np.maximum(l0, l1), 1.0))
+        touch = np.isfinite(lo) & np.isfinite(hi) & (lo > hi) & (lo - hi <= 1e-12)
+        hi = np.where(touch, lo, hi)
         best = min(best, float(_seg_min_dist0_2d(a, b, lo, hi).min()))
-        # (ii) giao của tam giác với mặt t = c: lấy các cạnh cắt mặt, nối cặp điểm
+    # (ii) điểm cạnh cắt mặt t=c (đóng): đỉnh trên mặt cũng là điểm cắt; nối mọi cặp điểm + từng điểm riêng
     for c in (t0, t1):
         pts = []
         for i in range(3):
             j = (i + 1) % 3
-            ta, tb = tk[:, i] - c, tk[:, j] - c
-            cross = (ta * tb) < 0
+            ra, rb = tk[:, i] - c, tk[:, j] - c
+            flag = ((ra <= eps) & (rb >= -eps)) | ((ra >= -eps) & (rb <= eps))
+            den = ra - rb
             with np.errstate(divide="ignore", invalid="ignore"):
-                lam = np.where(cross, ta / (ta - tb), 0.0)
+                lam = np.where(np.abs(den) > 0, ra / np.where(np.abs(den) > 0, den, 1.0), 0.0)
+            lam = np.clip(lam, 0.0, 1.0)
             pt = pk[:, i] + lam[:, None] * (pk[:, j] - pk[:, i])
-            pts.append((cross, pt))
-        # cặp (cạnh0,cạnh1), (cạnh1,cạnh2), (cạnh0,cạnh2): đoạn giao nằm giữa hai điểm cắt
+            pts.append((flag, pt))
+            if np.any(flag):
+                best = min(best, float(np.linalg.norm(pt[flag], axis=1).min()))
         for (ia, ib) in ((0, 1), (1, 2), (0, 2)):
             both = pts[ia][0] & pts[ib][0]
             if np.any(both):
+                n_b = int(both.sum())
                 best = min(best, float(_seg_min_dist0_2d(pts[ia][1][both], pts[ib][1][both],
-                                                         np.zeros(int(both.sum())), np.ones(int(both.sum()))).min()))
-    # (iii) đường thẳng trục đâm tam giác trong lát: trục là gốc 2D -> điểm gốc nằm trong hình chiếu 2D của tam giác
+                                                         np.zeros(n_b), np.ones(n_b)).min()))
+    # (iii) trục (gốc 2D) nằm trong hình chiếu tam giác, giao điểm có t trong lát (bao hàm đóng)
     a, b, c = pk[:, 0], pk[:, 1], pk[:, 2]
 
     def cr(p, q):
         return p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0]
     o = np.zeros_like(a)
-    s1, s2, s3 = cr(b - a, o - a), cr(c - b, o - b), cr(a - c, o - c)
-    inside = ((s1 >= 0) & (s2 >= 0) & (s3 >= 0)) | ((s1 <= 0) & (s2 <= 0) & (s3 <= 0))
     area = cr(b - a, c - a)
-    inside &= np.abs(area) > 1e-18
-    if np.any(inside):
-        idx = np.flatnonzero(inside)
-        w0 = cr(b[idx] - o[idx], c[idx] - o[idx]) / area[idx]       # tọa độ trọng tâm của gốc
-        w1 = cr(c[idx] - o[idx], a[idx] - o[idx]) / area[idx]
+    scale2 = max(1.0, float(np.abs(pk).max())) ** 2
+    ok = np.abs(area) > 1e-18 * scale2
+    if np.any(ok):
+        idx = np.flatnonzero(ok)
+        ar = area[idx]
+        w0 = cr(b[idx] - o[idx], c[idx] - o[idx]) / ar          # tọa độ trọng tâm của gốc
+        w1 = cr(c[idx] - o[idx], a[idx] - o[idx]) / ar
         w2 = 1.0 - w0 - w1
-        tc = w0 * tk[idx, 0] + w1 * tk[idx, 1] + w2 * tk[idx, 2]
-        if np.any((tc >= t0) & (tc <= t1)):
-            return 0.0
+        ins = (w0 >= -1e-12) & (w1 >= -1e-12) & (w2 >= -1e-12)
+        if np.any(ins):
+            ii = idx[ins]
+            tc = w0[ins] * tk[ii, 0] + w1[ins] * tk[ii, 1] + w2[ins] * tk[ii, 2]
+            if np.any((tc >= t0 - eps) & (tc <= t1 + eps)):
+                return 0.0
     return best
 
 

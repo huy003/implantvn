@@ -619,3 +619,101 @@ def test_guide_bore_collapsed_by_postprocess_fail_closed():
 
     with pytest.raises(GuideBodyError):          # bị chặn bởi cận độ lệch hậu xử lý hoặc phép đo lỗ: dù lý do nào cũng fail closed
         _build(sleeves=[sp], hugging=collapse)
+
+
+# ------------------------------------------------------------------ K18c/R3: min_rho_clipped ở ca suy biến chính xác
+
+
+def _ref_min_rho(tri, p0, u, t0, t1):
+    """Tham chiếu độc lập: cắt đa giác theo lát (khoảng đóng) + khoảng cách đoạn-trục + xuyên trục."""
+    def clip(poly, keep):
+        out = []
+        for i in range(len(poly)):
+            A, B = poly[i], poly[(i + 1) % len(poly)]
+            ta, tb = keep(A), keep(B)
+            if ta >= 0:
+                out.append(A)
+            if (ta > 0 and tb < 0) or (ta < 0 and tb > 0):
+                out.append(A + (B - A) * (ta / (ta - tb)))
+        return out
+    poly = [np.array(x, float) for x in tri]
+    poly = clip(poly, lambda X: (X - p0) @ u - t0)
+    if poly:
+        poly = clip(poly, lambda X: t1 - (X - p0) @ u)
+    if not poly:
+        return np.inf
+
+    def rho(P):
+        w = P - p0
+        return float(np.linalg.norm(w - (w @ u) * u))
+
+    def seg(P, Q):
+        d, w = Q - P, P - p0
+        dp, wp = d - (d @ u) * u, w - (w @ u) * u
+        den = dp @ dp
+        lam = 0.0 if den == 0 else float(np.clip(-(wp @ dp) / den, 0, 1))
+        return float(np.linalg.norm(wp + lam * dp))
+    best = min(seg(poly[i], poly[(i + 1) % len(poly)]) for i in range(len(poly)))
+    n = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+    nn = np.linalg.norm(n)
+    if nn > 0 and abs((n / nn) @ u) > 1e-12:
+        tau = ((n / nn) @ (tri[0] - p0)) / ((n / nn) @ u)
+        if t0 - 1e-12 <= tau <= t1 + 1e-12:
+            x = p0 + tau * u
+            a, b, c = tri
+            v0, v1, v2 = b - a, c - a, x - a
+            d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1
+            D = d00 * d11 - d01 * d01
+            if D != 0:
+                bb, cc = (d11 * d20 - d01 * d21) / D, (d00 * d21 - d01 * d20) / D
+                if bb >= -1e-12 and cc >= -1e-12 and bb + cc <= 1 + 1e-12:
+                    return 0.0
+    return best
+
+
+def test_min_rho_clipped_vertex_on_slab_plane_and_coplanar():
+    from ivn.guide_body import min_rho_clipped
+    p0, u = np.zeros(3), np.array([0.0, 0.0, 1.0])
+    # đỉnh nằm ĐÚNG trên mặt lát t=0 (ca fail-open của bản trước): tam giác (1,0,0),(3,0,2),(3,0,4) chạm lát [0,5] tại đỉnh/cạnh
+    v, f = _tri((1, 0, 0), (3, 0, -2), (3, 0, -4))
+    assert min_rho_clipped(v, f, p0, u, 0.0, 5.0) == pytest.approx(1.0)       # chỉ đỉnh (1,0,0) trong lát
+    v, f = _tri((1, 0, 0), (3, 0, 2), (0.5, 1.0, -3))
+    assert min_rho_clipped(v, f, p0, u, 0.0, 5.0) == pytest.approx(_ref_min_rho(v, p0, u, 0.0, 5.0))
+    # tam giác đồng phẳng với mặt lát t=2 (nằm trọn trong mặt lát), trục xuyên / không xuyên
+    v, f = _tri((-1, -1, 2), (2, -1, 2), (0, 2, 2))
+    assert min_rho_clipped(v, f, p0, u, 2.0, 4.0) == 0.0
+    v, f = _tri((2, 0, 2), (4, 0, 2), (2, 2, 2))
+    assert min_rho_clipped(v, f, p0, u, 2.0, 4.0) == pytest.approx(2.0)
+    assert min_rho_clipped(v, f, p0, u, 0.0, 2.0) == pytest.approx(2.0)       # mặt lát là biên trên
+    assert min_rho_clipped(v, f, p0, u, 2.5, 4.0) == np.inf
+
+
+def test_min_rho_clipped_lattice_fuzz_2000():
+    from ivn.guide_body import min_rho_clipped
+    rng = np.random.default_rng(20261210)
+    nbad = 0
+    n_diff = 0
+    for _ in range(2000):
+        tri = rng.integers(-3, 4, (3, 3)).astype(float)
+        if np.linalg.norm(np.cross(tri[1] - tri[0], tri[2] - tri[0])) < 1e-9:
+            continue
+        u = rng.choice([-1, 0, 1], 3).astype(float)
+        if not u.any():
+            continue
+        u /= np.linalg.norm(u)
+        p0 = rng.integers(-2, 3, 3).astype(float)
+        t0, t1 = sorted(rng.integers(-4, 5, 2) * 1.0)
+        if t0 == t1:
+            t1 += 1.0
+        a = min_rho_clipped(tri, np.array([[0, 1, 2]]), p0, u, t0, t1)
+        b = _ref_min_rho(tri, p0, u, t0, t1)
+        # không được fail-open: a <= b (b là tham chiếu; ca đỉnh đúng trên mặt lát, tham chiếu có thể mất đỉnh vì nhiễu dấu phẩy động
+        # 1e-17 nên a < b được phép và là hướng an toàn); a > b hoặc a = inf khi b hữu hạn = lỗi
+        if np.isfinite(b) and (not np.isfinite(a) or a > b + 1e-9):
+            nbad += 1
+        if np.isfinite(a) and np.isfinite(b) and abs(a - b) > 1e-9 and a > b:
+            nbad += 1
+        if np.isfinite(a) != np.isfinite(b) or (np.isfinite(a) and abs(a - b) > 1e-9):
+            n_diff += 1
+    assert nbad == 0
+    assert n_diff <= 20                  # khác biệt (hướng an toàn) chỉ ở ca chạm biên chính xác: hiếm
