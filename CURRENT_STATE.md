@@ -2,7 +2,7 @@
 
 `main` = sóng 1–8 + 3/4 nhánh sóng 9 (06/12 22:45, commit dfcbf0d: A4-03F, A3-07F, A3-08F; snapshot zip trong `~/Desktop/implant/snapshots/`). **Lead chạy pytest trên đúng cây đã merge (Linux aarch64, Python 3.10, numpy 2.2.6): 1739 passed, 4 xfailed, 0 failed**; numpy 1.26.4/pydicom 2.4.4 đạt (trừ 3 file reg/bite nặng do Gemini chạy Py3.9 thật). 4 lỗi báo đạt sai ở reg/bite đã vá (mẫu cắn 2 răng → `ambiguous_pose`; IOS 1 răng; IOS gương; scale dị hướng). Còn 4 xfail = lỗi adapter/planner của A5-06F (đang sửa, ASK đã duyệt). Demo `scripts/run_demo.py` R46 + R16. Mọi kết quả vẫn synthetic; chưa chạy Windows/Slicer thật hay ca thật. GitHub private `huy003/implantvn`.
 
-**Cập nhật 10/12/2026 (khuya):** merge K18 (thân guide), K19 (đăng ký theo thân răng), K20 (gán FDI), K21 (margin line), K11c (vá 3 phản ví dụ Codex về xoang: RBH và cận nâng xoang); **pytest `main`: 2482 passed, 18 skipped (có chủ đích), 0 failed**. L3 có kiểm chứng độc lập: R-A, R-B, R-E, R-F, R-G (phục hình). Kho OSS `~/Desktop/implant/opensource/` đã vào quy trình. Vẫn synthetic.
+**Cập nhật 10/12/2026 (khuya):** merge K18 (thân guide), K19 (đăng ký theo thân răng), K20 (gán FDI), K21 (margin line), K11c (vá 3 phản ví dụ Codex về xoang: RBH và cận nâng xoang); thêm K22 (xuất navigation, undercut); **pytest `main`: 2528 passed, 18 skipped (có chủ đích), 0 failed**. L3 có kiểm chứng độc lập: R-A, R-B, R-E, R-F, R-G (phục hình). Kho OSS `~/Desktop/implant/opensource/` đã vào quy trình. Vẫn synthetic.
 
 **Cập nhật 10/12/2026 (tối):** merge thêm K11b, K15, K16, K17; **pytest `main`: 2380 passed, 18 skipped (có chủ đích), 0 failed**. L3 có kiểm chứng độc lập: R-A, R-B, R-E, R-F (guide). Kho OSS `~/Desktop/implant/opensource/` đã vào quy trình. Vẫn synthetic.
 

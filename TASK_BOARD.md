@@ -83,7 +83,9 @@ Model gợi ý: **Neon (gemini-4-neon-xhigh)** = thuật toán khó, nghiên c�
 | K19 | `reg_crown.py` opt-in: đăng ký theo thân răng (ý tưởng AREG), ngưỡng không lỏng hơn config | merged-synth 10/12 | mặt nạ nửa cung vẫn qua |
 | K20 | `fdi_assign.py` opt-in: gán FDI DP min-cost (ý tưởng ToothSeg), mơ hồ → None | merged-synth 10/12 | chưa nối vào pano; tách răng dính cần GPU (Owner) |
 | K21 | `margin_line.py`: đường hoàn tất, BSR R-G (Meyer mixed đúng) + port DentCraft | merged-synth 10/12 | oracle Rust chưa chạy |
-| K11c | Vá 3 phản ví dụ Codex của K11b (RBH, cận lift, oracle fuzz) | merged-synth 10/12 | độ thừa cao trên mào nghiêng ≥10° → việc tiếp |
+| K11c | Vá 3 phản ví dụ Codex của K11b (RBH, cận lift, oracle fuzz) | merged-synth 10/12 | độ thừa cao trên mào nghiêng ≥10° |
+| K11d/K11e | Giảm độ thừa xoang: chỉ với G không làm được; cận nửa không gian có kiểm (opt-in) giảm mạnh độ thừa nhưng còn 1 ca không bảo thủ mask thấy được (mix 348) | docs merged; code giữ ở `wp/K11e` | chờ Owner: nới G (~1.5 voxel) hay giữ |
+| K22 | `nav_export.py` (JSON trung lập) + `insertion.py` (bản đồ undercut, kiểm hướng lắp) theo R-H đã kiểm chứng | merged-synth 10/12 | chưa BVH; chưa tự giao |
 | R-C / H-* | Segmentation + đo xương (L3); BSP_CAD.dll + class chưa phân loại; Splint/BSPWorker/XNav/Navident/Mininavident/Launcher + cấu hình archive | in-progress | — |
 ## 2. Giao được ngay (sóng 9 KHẨN — vá 10 lỗi do hardening sóng 8 tìm ra, không thêm tính năng)
 
