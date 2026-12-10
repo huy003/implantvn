@@ -1,0 +1,683 @@
+"""K23 - mặt trong mão (intaglio) với khe xi măng BIẾN THIÊN theo khoảng cách trắc địa từ đường margin.
+
+Opt-in, module mới; không đổi hành vi ``mesh_offset`` / ``crown`` / ``margin_line``.
+
+Phương pháp (viết độc lập từ mô tả toán học; nguồn: dossier R_G2 §1, §2, §4, §5 đã kiểm R_G2_verification,
+chỉ dùng mục XÁC NHẬN; không chép mã BSR):
+
+* ``w(v)`` = khoảng cách trắc địa trên mặt mesh từ vòng margin (nhiều nguồn, cắt ở ``g + L``).
+* ``f`` = trọng số: ``w <= g`` -> 1 (khe 0); ``g < w < g + L`` -> ``1 - (w - g) / L``; ``w >= g + L`` hoặc
+  không tới -> 0 (khe đầy).
+* ``S(f) = 0.5 + 0.5 * s(2f - 1)``, ``s(q) = (q - c q) / (c - 2 c |q| + 1)`` ("rational bias", c quan sát = -0.28);
+  hoặc smoothstep ``S(f) = 3f^2 - 2f^3`` (công thức khe của DentCraft ``inner.rs::gap``, tương đương
+  ``A * smoothstep(t)`` với ``t = 1 - f``).
+* Khe ``gap = A * (1 - S(f))``, f nội suy trọng tâm tại điểm gần nhất của mesh.
+* Mặt trong mão = mức 0 của ``phi(x) = d_có_dấu(x) - gap(x)`` trên lưới đều (SDF + marching tetrahedra của
+  ``mesh_offset``, dùng lại). Với ``d = A (1 - S)`` mặt này trùng mặt đẳng trị ``d' = A`` của BSR.
+* Bề dày tối thiểu (tùy chọn): cùng toán tử với ``(A, g, L) -> (a, 0, T)``; mặt bao ngoài nằm cách mặt chuẩn bị
+  tổng ``gap + a (1 - S(1 - w/T))`` (tổng offset từ mặt chuẩn bị, KHÁC BSR là offset-của-offset; hai cách chỉ
+  khác nhau ở vùng lõm/độ cong lớn, bậc hai theo gap * a * độ cong).
+
+Khoảng cách trắc địa: Dijkstra trên cạnh (cận trên, sai lệch tới ~vài % trên lưới đều, có thể lớn hơn trên lưới
+dị hướng) rồi tùy chọn tinh chỉnh bằng cập nhật tam giác kiểu Kimmel-Sethian (nội suy tuyến tính khoảng cách dọc
+cạnh đối) lặp tới hội tụ. Cả hai KHÔNG phải trắc địa chính xác (Mitchell-Mount-Papadimitriou); sai số đo trên
+cầu/nón/trụ ở ``tests/test_crown_bottom.py`` và ``docs/knowledge/K23.md``.
+
+Mọi hằng (A, g, L, a, T, c, spacing, cận) là THAM SỐ BẮT BUỘC; không có giá trị mặc định lâm sàng. Fail closed:
+mesh hở/không đa tạp, margin không nằm trên mesh, NaN, khe âm, cận lưới >= tỉ lệ của khe nhỏ nhất khác 0, mesh
+kết quả không kín/đa tạp/nhiều mảnh, khe đo lại lệch khe mong muốn quá cận, không đơn điệu.
+
+Chỉ dùng numpy + scipy; tương thích Python 3.9 / numpy 1.26.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
+
+from ivn.mesh_offset import (
+    MAX_PAIR_EVALS_DEFAULT,
+    MAX_VOXELS_DEFAULT,
+    MeshOffsetError,
+    _point_tri_closest,
+    iso_surface_closed,
+    signed_distance_grid,
+    validate_closed_mesh,
+)
+from ivn.mesh_ops import mesh_topology_report
+from ivn.mesh_qc import MeshError
+
+__all__ = [
+    "CrownBottomError",
+    "MinThicknessParams",
+    "CrownBottomParams",
+    "CrownBottomResult",
+    "rational_bias_s",
+    "smoothstep_s",
+    "transition_weight",
+    "gap_from_weight",
+    "geodesic_from_margin",
+    "closest_on_mesh",
+    "build_crown_bottom",
+    "crown_bottom_from_margin",
+]
+
+_PROFILES = ("bsr_rational", "dentcraft_smoothstep")
+_GEODESIC_METHODS = ("dijkstra", "dijkstra_ks")
+_ORIGIN_JITTER = 0.3141592653589793  # (theo bước lưới) tránh nút lưới trùng đúng mặt/cạnh trong hình học thẳng hàng
+_DIJKSTRA_CUT_FACTOR = 1.5  # Dijkstra là cận trên: lấy cắt rộng hơn g+L để đỉnh gần ngưỡng không bị mất
+_KS_MAX_ITERS = 2000
+_KS_TOL = 1e-12
+
+
+class CrownBottomError(MeshError):
+    """Đầu vào/tham số không hợp lệ hoặc kết quả không qua kiểm tra (fail closed)."""
+
+
+# --------------------------------------------------------------------------------------------------
+# Tham số / kết quả
+# --------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class MinThicknessParams:
+    """Bề dày tối thiểu: độ dời cực đại ``a_mm`` ở xa margin, về 0 tại margin trên đoạn ``T_mm`` (trắc địa).
+    Giá trị BSR quan sát: a = 0.5, T = 1.0 (không phải ngưỡng lâm sàng)."""
+
+    a_mm: float
+    T_mm: float
+
+
+@dataclass(frozen=True)
+class CrownBottomParams:
+    """Tham số BẮT BUỘC (không giá trị mặc định lâm sàng).
+
+    Giá trị BSR quan sát (ctor, chỉ để tham khảo): g = 1.0, L = 0.5, c = -0.28, N = 150 ô dọc cạnh dài nhất;
+    A (cement_spacer) lấy từ cấu hình người dùng, không có hằng.
+    """
+
+    cement_spacer_mm: float          # A > 0
+    no_cement_gap_mm: float          # g >= 0: dải khe 0 theo trắc địa từ margin
+    transition_len_mm: float         # L > 0: bề rộng đoạn chuyển
+    profile: str                     # "bsr_rational" | "dentcraft_smoothstep"
+    bias_c: Optional[float]          # c in (-1, 1) khi profile = bsr_rational; None khi smoothstep
+    spacing_mm: float                # bước lưới SDF > 0
+    geodesic_method: str             # "dijkstra" | "dijkstra_ks"
+    gap_tol_mm: float                # cận chấp nhận cho |khe đo - khe mong muốn| tại mẫu dày đặc
+    max_grid_to_gap_ratio: float     # từ chối nếu cận lưới >= tỉ lệ này * khe nhỏ nhất khác 0
+    n_monotone_bins: int             # số khoảng chia dải chuyển để kiểm đơn điệu (>= 2)
+    min_thickness: Optional[MinThicknessParams] = None
+    max_voxels: int = MAX_VOXELS_DEFAULT          # giới hạn tài nguyên, không phải ngưỡng lâm sàng
+    max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT
+    knn: int = 8
+
+    def validate(self) -> None:
+        def num(name: str, value: Any) -> float:
+            if isinstance(value, (bool, np.bool_, str, bytes)) or not isinstance(value, (int, float, np.integer, np.floating)):
+                raise CrownBottomError(f"{name}: cần số thực, nhận {value!r}")
+            x = float(value)
+            if not math.isfinite(x):
+                raise CrownBottomError(f"{name}: phải hữu hạn (NaN/Inf), nhận {value!r}")
+            return x
+
+        A = num("cement_spacer_mm", self.cement_spacer_mm)
+        if A < 0.0:
+            raise CrownBottomError(f"cement_spacer_mm: khe âm không hợp lệ ({A})")
+        if A == 0.0:
+            raise CrownBottomError("cement_spacer_mm = 0: không có khe để dựng (từ chối, không trả mặt gốc như thể đã dựng)")
+        g = num("no_cement_gap_mm", self.no_cement_gap_mm)
+        if g < 0.0:
+            raise CrownBottomError(f"no_cement_gap_mm: âm không hợp lệ ({g})")
+        if num("transition_len_mm", self.transition_len_mm) <= 0.0:
+            raise CrownBottomError("transition_len_mm phải > 0")
+        if self.profile not in _PROFILES:
+            raise CrownBottomError(f"profile phải thuộc {_PROFILES}")
+        if self.profile == "bsr_rational":
+            if self.bias_c is None:
+                raise CrownBottomError("bias_c bắt buộc khi profile = bsr_rational")
+            c = num("bias_c", self.bias_c)
+            if not (-1.0 < c < 1.0):
+                raise CrownBottomError(f"bias_c phải nằm trong (-1, 1) để mẫu số dương, nhận {c}")
+        elif self.bias_c is not None:
+            raise CrownBottomError("bias_c phải là None khi profile = dentcraft_smoothstep (tránh tham số vô nghĩa)")
+        if num("spacing_mm", self.spacing_mm) <= 0.0:
+            raise CrownBottomError("spacing_mm phải > 0")
+        if self.geodesic_method not in _GEODESIC_METHODS:
+            raise CrownBottomError(f"geodesic_method phải thuộc {_GEODESIC_METHODS}")
+        if num("gap_tol_mm", self.gap_tol_mm) <= 0.0:
+            raise CrownBottomError("gap_tol_mm phải > 0")
+        if num("max_grid_to_gap_ratio", self.max_grid_to_gap_ratio) <= 0.0:
+            raise CrownBottomError("max_grid_to_gap_ratio phải > 0")
+        if isinstance(self.n_monotone_bins, (bool, np.bool_)) or not isinstance(self.n_monotone_bins, (int, np.integer)) \
+                or self.n_monotone_bins < 2:
+            raise CrownBottomError("n_monotone_bins phải là số nguyên >= 2")
+        if self.min_thickness is not None:
+            a = num("min_thickness.a_mm", self.min_thickness.a_mm)
+            if a < 0.0:
+                raise CrownBottomError(f"min_thickness.a_mm âm không hợp lệ ({a})")
+            if a == 0.0:
+                raise CrownBottomError("min_thickness.a_mm = 0: bỏ min_thickness thay vì đặt 0")
+            if num("min_thickness.T_mm", self.min_thickness.T_mm) <= 0.0:
+                raise CrownBottomError("min_thickness.T_mm phải > 0")
+        for nm, val in (("max_voxels", self.max_voxels), ("max_pair_evals", self.max_pair_evals), ("knn", self.knn)):
+            if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)) or val <= 0:
+                raise CrownBottomError(f"{nm}: cần số nguyên > 0")
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = {k: v for k, v in self.__dict__.items() if k != "min_thickness"}
+        d["min_thickness"] = None if self.min_thickness is None else dict(self.min_thickness.__dict__)
+        return d
+
+
+@dataclass
+class CrownBottomResult:
+    vertices: np.ndarray              # mặt trong mão (intaglio), pháp tuyến ra ngoài (phía phi tăng), cùng hệ mesh vào
+    faces: np.ndarray
+    envelope_vertices: Optional[np.ndarray]   # đường bao bề dày tối thiểu (khi bật), cùng quy ước
+    envelope_faces: Optional[np.ndarray]
+    w_vertex: np.ndarray              # (V,) trắc địa từ margin trên mesh vào; inf = không tới trong cắt
+    f_vertex: np.ndarray              # (V,) trọng số khe (1 = khe 0)
+    verification: Dict[str, Any]
+    provenance: Dict[str, Any] = field(default_factory=dict)
+
+
+# --------------------------------------------------------------------------------------------------
+# Hàm chuyển tiếp
+# --------------------------------------------------------------------------------------------------
+def rational_bias_s(f: Any, c: float) -> np.ndarray:
+    """S(f) = 0.5 + 0.5 s(2f-1), s(q) = (q - c q)/(c - 2c|q| + 1). S(0)=0, S(1)=1, S(0.5)=0.5; c in (-1,1)."""
+    q = 2.0 * np.asarray(f, dtype=np.float64) - 1.0
+    s = (q - c * q) / (c - 2.0 * c * np.abs(q) + 1.0)
+    return 0.5 + 0.5 * s
+
+
+def smoothstep_s(f: Any) -> np.ndarray:
+    """S(f) = 3f^2 - 2f^3 (khe DentCraft = A * smoothstep(1 - f) = A * (1 - S(f)) do tính đối xứng)."""
+    f = np.asarray(f, dtype=np.float64)
+    return f * f * (3.0 - 2.0 * f)
+
+
+def transition_weight(w: Any, g: float, L: float) -> np.ndarray:
+    """f(w): w <= g -> 1; g < w < g+L -> 1-(w-g)/L; w >= g+L hoặc w = inf/âm (không tới) -> 0."""
+    w = np.asarray(w, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        f = np.where(w <= g, 1.0, 1.0 - (w - g) / L)
+    f = np.where(np.isfinite(w), np.clip(f, 0.0, 1.0), 0.0)
+    f = np.where(w < 0.0, 0.0, f)  # quy ước BSR: w < 0 (chưa chạm tới) -> 0
+    return f
+
+
+def gap_from_weight(f: Any, A: float, profile: str, c: Optional[float]) -> np.ndarray:
+    """Khe = A (1 - S(f))."""
+    if profile == "bsr_rational":
+        S = rational_bias_s(f, float(c))
+    elif profile == "dentcraft_smoothstep":
+        S = smoothstep_s(f)
+    else:
+        raise CrownBottomError(f"profile lạ: {profile!r}")
+    return A * (1.0 - S)
+
+
+def _max_slope_s(profile: str, c: Optional[float]) -> float:
+    """max |dS/df| (cận Lipschitz của S theo f)."""
+    if profile == "dentcraft_smoothstep":
+        return 1.5
+    c = float(c)
+    return max((1.0 - c) / (1.0 + c), (1.0 + c) / (1.0 - c))
+
+
+# --------------------------------------------------------------------------------------------------
+# Trắc địa
+# --------------------------------------------------------------------------------------------------
+def _edge_graph(V: np.ndarray, F: np.ndarray):
+    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    e.sort(axis=1)
+    e = np.unique(e, axis=0)
+    w = np.linalg.norm(V[e[:, 0]] - V[e[:, 1]], axis=1)
+    n = V.shape[0]
+    g = coo_matrix((np.concatenate([w, w]), (np.concatenate([e[:, 0], e[:, 1]]), np.concatenate([e[:, 1], e[:, 0]]))),
+                   shape=(n, n)).tocsr()
+    return g, e
+
+
+def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarray) -> np.ndarray:
+    """Cho mỗi tam giác (trong ``tri_mask``) và mỗi đỉnh C: cực tiểu theo điểm p trên cạnh đối AB của
+    d_A + lam (d_B - d_A) + |C - p| (lam in [0,1]); nghiệm kín x* = s0 - m h / sqrt(1 - m^2) (m = độ dốc dọc AB).
+    Trả mảng (V,) giá trị ứng viên nhỏ nhất (inf nếu không có)."""
+    out = np.full(V.shape[0], np.inf)
+    idx = np.nonzero(tri_mask)[0]
+    if idx.size == 0:
+        return out
+    for r in range(3):
+        c_i = F[idx, r]
+        a_i = F[idx, (r + 1) % 3]
+        b_i = F[idx, (r + 2) % 3]
+        da, db = d[a_i], d[b_i]
+        ok = np.isfinite(da) & np.isfinite(db)
+        if not np.any(ok):
+            continue
+        c_i, a_i, b_i, da, db = c_i[ok], a_i[ok], b_i[ok], da[ok], db[ok]
+        A_, B_, C_ = V[a_i], V[b_i], V[c_i]
+        e = B_ - A_
+        ln = np.linalg.norm(e, axis=1)
+        ac = C_ - A_
+        s0 = np.einsum("ij,ij->i", ac, e) / ln
+        h2 = np.maximum(np.einsum("ij,ij->i", ac, ac) - s0 * s0, 0.0)
+        h = np.sqrt(h2)
+        m = (db - da) / ln
+        valid = np.abs(m) < 1.0 - 1e-12
+        sq = np.sqrt(np.maximum(1.0 - m * m, 0.0))
+        x = np.where(valid, s0 - m * h / np.where(valid, sq, 1.0), -1.0)
+        inside = valid & (x >= 0.0) & (x <= ln)
+        cand = da + m * s0 + h * sq
+        sel = inside
+        if np.any(sel):
+            np.minimum.at(out, c_i[sel], cand[sel])
+    return out
+
+
+def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any, *, cutoff_mm: float, method: str) -> np.ndarray:
+    """Khoảng cách trắc địa xấp xỉ từ tập đỉnh nguồn (khoảng cách 0), cắt ở ``cutoff_mm`` (xa hơn: inf).
+
+    ``dijkstra``: đường đi theo cạnh (cận trên của trắc địa thật).
+    ``dijkstra_ks``: khởi tạo bằng Dijkstra rồi lặp cập nhật tam giác Kimmel-Sethian (chỉ giảm giá trị) tới
+    hội tụ (``_KS_TOL``) hoặc ``_KS_MAX_ITERS`` (không hội tụ -> raise). Không phải trắc địa chính xác.
+    """
+    v = np.asarray(V, dtype=np.float64)
+    f = np.asarray(F, dtype=np.int64)
+    seeds = np.unique(np.asarray(seed_vertex_ids, dtype=np.int64))
+    if method not in _GEODESIC_METHODS:
+        raise CrownBottomError(f"geodesic_method phải thuộc {_GEODESIC_METHODS}")
+    if not (math.isfinite(cutoff_mm) and cutoff_mm > 0):
+        raise CrownBottomError("cutoff_mm phải hữu hạn và > 0")
+    if seeds.size == 0 or seeds.min() < 0 or seeds.max() >= v.shape[0]:
+        raise CrownBottomError("đỉnh nguồn rỗng hoặc ngoài phạm vi")
+    graph, _ = _edge_graph(v, f)
+    lim = cutoff_mm * _DIJKSTRA_CUT_FACTOR
+    d = dijkstra(graph, directed=False, indices=seeds, min_only=True, limit=lim)
+    d = np.asarray(d, dtype=np.float64)
+    if method == "dijkstra_ks":
+        changed = np.isfinite(d)
+        for it in range(_KS_MAX_ITERS):
+            tri_mask = changed[f].any(axis=1)
+            cand = _ks_updates(v, f, d, tri_mask)
+            better = cand < d - _KS_TOL
+            better[seeds] = False
+            if not np.any(better):
+                break
+            d = np.where(better, cand, d)
+            changed = better
+        else:
+            raise CrownBottomError(f"cập nhật tam giác không hội tụ sau {_KS_MAX_ITERS} vòng")
+    d = np.where(d > cutoff_mm, np.inf, d)
+    return d
+
+
+# --------------------------------------------------------------------------------------------------
+# Điểm gần nhất chính xác + tọa độ trọng tâm
+# --------------------------------------------------------------------------------------------------
+def closest_on_mesh(V: Any, F: Any, points: Any, *, knn: int = 8, _cache: Optional[Dict[str, Any]] = None):
+    """Với mỗi điểm: (khoảng cách chính xác tới mặt, chỉ số tam giác gần nhất, tọa độ trọng tâm (3) của điểm gần nhất).
+
+    KD-tree trên tâm tam giác; chứng nhận chính xác: tam giác ngoài ``knn`` láng giềng có khoảng cách >=
+    d_k - r_max; điểm không được chứng nhận quét lại bằng truy vấn bán kính (kết quả luôn chính xác).
+    """
+    v = np.asarray(V, dtype=np.float64)
+    f = np.asarray(F, dtype=np.int64)
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
+        raise CrownBottomError("points: cần (K,3) hữu hạn")
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    cent = (a + b + c) / 3.0
+    rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
+    # tam giác "lớn" (quạt nắp phẳng...) làm rmax toàn cục phình to: xử lý riêng bằng vét cạn
+    med = float(np.median(rad))
+    big = rad > 4.0 * med
+    if int(big.sum()) > 5000:
+        big = np.zeros_like(big)
+    small_ids = np.nonzero(~big)[0]
+    big_ids = np.nonzero(big)[0]
+    rmax = float(rad[small_ids].max())
+    tree = cKDTree(cent[small_ids])
+    nt = small_ids.shape[0]
+    k = max(1, min(int(knn), nt))
+    dist = np.empty(pts.shape[0])
+    tri = np.empty(pts.shape[0], dtype=np.int64)
+    qpt = np.empty((pts.shape[0], 3))
+    step = 20000
+
+    def tri_closest(p, t):
+        q = _point_tri_closest(p, a[t], b[t], c[t])
+        diff = p - q
+        return np.einsum("ij,ij->i", diff, diff), q
+
+    for s0 in range(0, pts.shape[0], step):
+        p = pts[s0:s0 + step]
+        dk, nn = tree.query(p, k=k)
+        nn = small_ids[np.asarray(nn).reshape(p.shape[0], k)]
+        dk = np.asarray(dk).reshape(p.shape[0], k)
+        best = np.full(p.shape[0], np.inf)
+        bt = np.zeros(p.shape[0], dtype=np.int64)
+        bq = np.zeros((p.shape[0], 3))
+        for j in range(k):
+            t = nn[:, j]
+            d2, q = tri_closest(p, t)
+            m = d2 < best
+            best[m] = d2[m]
+            bt[m] = t[m]
+            bq[m] = q[m]
+        for tb in big_ids:
+            lo_b = np.minimum(np.minimum(a[tb], b[tb]), c[tb])
+            hi_b = np.maximum(np.maximum(a[tb], b[tb]), c[tb])
+            gap_box = np.maximum(np.maximum(lo_b - p, p - hi_b), 0.0)
+            near = np.nonzero(np.einsum("ij,ij->i", gap_box, gap_box) < best)[0]
+            if near.size == 0:
+                continue
+            t = np.full(near.size, tb, dtype=np.int64)
+            d2, q = tri_closest(p[near], t)
+            m = d2 < best[near]
+            sel = near[m]
+            best[sel] = d2[m]
+            bt[sel] = tb
+            bq[sel] = q[m]
+        ub = np.sqrt(best)
+        certified = (k >= nt) | (ub <= dk[:, -1] - rmax)
+        if not np.all(certified):
+            ii = np.nonzero(~certified)[0]
+            cand = tree.query_ball_point(p[ii], r=ub[ii] + rmax, return_sorted=False)
+            lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
+            if lens.sum():
+                qi = np.repeat(ii, lens)
+                ti = small_ids[np.concatenate([np.asarray(x, dtype=np.int64) for x in cand])]
+                d2, q = tri_closest(p[qi], ti)
+                order = np.lexsort((d2, qi))  # theo điểm, rồi khoảng cách tăng
+                qs = qi[order]
+                first = np.concatenate([[True], qs[1:] != qs[:-1]])
+                sel = order[first]
+                pi = qi[sel]
+                m = d2[sel] < best[pi]
+                pi, sel = pi[m], sel[m]
+                best[pi] = d2[sel]
+                bt[pi] = ti[sel]
+                bq[pi] = q[sel]
+        dist[s0:s0 + step] = np.sqrt(best)
+        tri[s0:s0 + step] = bt
+        qpt[s0:s0 + step] = bq
+    # tọa độ trọng tâm của điểm gần nhất
+    A0, B0, C0 = a[tri], b[tri], c[tri]
+    v0, v1, v2 = B0 - A0, C0 - A0, qpt - A0
+    d00 = np.einsum("ij,ij->i", v0, v0)
+    d01 = np.einsum("ij,ij->i", v0, v1)
+    d11 = np.einsum("ij,ij->i", v1, v1)
+    d20 = np.einsum("ij,ij->i", v2, v0)
+    d21 = np.einsum("ij,ij->i", v2, v1)
+    den = d00 * d11 - d01 * d01
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bv = (d11 * d20 - d01 * d21) / den
+        bw = (d00 * d21 - d01 * d20) / den
+    bary = np.stack([1.0 - bv - bw, bv, bw], axis=1)
+    bary = np.clip(np.nan_to_num(bary, nan=1.0 / 3.0), 0.0, None)
+    bary /= bary.sum(axis=1, keepdims=True)
+    return dist, tri, bary
+
+
+def _interp(values: np.ndarray, F: np.ndarray, tri: np.ndarray, bary: np.ndarray) -> np.ndarray:
+    return np.einsum("ij,ij->i", values[F[tri]], bary)
+
+
+# --------------------------------------------------------------------------------------------------
+# Kiểm tra đầu vào
+# --------------------------------------------------------------------------------------------------
+def _check_margin(V: np.ndarray, F: np.ndarray, ids: Any) -> np.ndarray:
+    try:
+        m = np.asarray(ids)
+    except Exception as exc:  # pragma: no cover
+        raise CrownBottomError("margin_vertex_ids không chuyển được thành mảng") from exc
+    if m.ndim != 1 or m.size < 3 or m.dtype.kind not in "iu":
+        raise CrownBottomError("margin_vertex_ids: cần mảng nguyên 1 chiều >= 3 đỉnh (vòng khép kín)")
+    m = m.astype(np.int64)
+    if m.min() < 0 or m.max() >= V.shape[0]:
+        raise CrownBottomError("margin: chỉ số đỉnh ngoài mesh (margin không nằm trên mesh)")
+    if np.unique(m).size != m.size:
+        raise CrownBottomError("margin: đỉnh lặp trong vòng (không phải vòng đơn)")
+    nv = V.shape[0]
+    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    e.sort(axis=1)
+    keys = np.unique(e[:, 0] * nv + e[:, 1])
+    nxt = np.roll(m, -1)
+    lo, hi = np.minimum(m, nxt), np.maximum(m, nxt)
+    ek = lo * nv + hi
+    if not np.all(np.isin(ek, keys)):
+        raise CrownBottomError("margin: có cặp đỉnh liên tiếp không là cạnh của mesh (margin không nằm trên mesh)")
+    return m
+
+
+def _check_params_vs_mesh(p: CrownBottomParams) -> Tuple[float, float]:
+    """Cận lưới theo K17 (sai số đỉnh iso <= sqrt(3)/2 s, nhân hệ Lipschitz của trường khe); trả (cận, khe nhỏ nhất)."""
+    A = float(p.cement_spacer_mm)
+    smax = _max_slope_s(p.profile, p.bias_c)
+    lip = 1.0 + A * smax / float(p.transition_len_mm)
+    gaps = [A]
+    if p.min_thickness is not None:
+        a = float(p.min_thickness.a_mm)
+        gaps.append(a)
+        lip += a * smax / float(p.min_thickness.T_mm)
+    min_gap = min(gaps)
+    bound = (math.sqrt(3.0) / 2.0) * float(p.spacing_mm) * lip
+    if bound >= float(p.max_grid_to_gap_ratio) * min_gap:
+        raise CrownBottomError(
+            f"cận lưới {bound:.4g} mm >= {p.max_grid_to_gap_ratio} x khe nhỏ nhất khác 0 ({min_gap:.4g} mm): "
+            "giảm spacing_mm hoặc nới tỉ lệ (có chủ đích)"
+        )
+    return bound, min_gap
+
+
+# --------------------------------------------------------------------------------------------------
+# Dựng
+# --------------------------------------------------------------------------------------------------
+def _remap_threshold(w_vertex: np.ndarray, g: float, L: float) -> np.ndarray:
+    return transition_weight(w_vertex, g, L)
+
+
+def _sample_points(verts: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    a, b, c = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+    cent = (a + b + c) / 3.0
+    mids = np.concatenate([(a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0])
+    return np.concatenate([verts, mids, cent])
+
+
+def _check_result_mesh(name: str, verts: np.ndarray, faces: np.ndarray, vol_in: float) -> float:
+    rep = mesh_topology_report(verts, faces)
+    if not (rep.is_closed_manifold and rep.is_watertight and rep.is_oriented):
+        raise CrownBottomError(f"{name}: mesh kết quả không kín/đa tạp/định hướng nhất quán")
+    if rep.n_components != 1:
+        raise CrownBottomError(f"{name}: mesh kết quả có {rep.n_components} thành phần (cần 1)")
+    if rep.signed_volume is None or not math.isfinite(rep.signed_volume) or rep.signed_volume <= vol_in:
+        raise CrownBottomError(f"{name}: thể tích có dấu {rep.signed_volume} không lớn hơn mesh gốc ({vol_in}): offset sai chiều")
+    if rep.n_zero_area_faces > 0:
+        raise CrownBottomError(f"{name}: mesh kết quả có {rep.n_zero_area_faces} mặt diện tích 0")
+    return float(rep.signed_volume)
+
+
+def _verify_surface(name: str, verts: np.ndarray, faces: np.ndarray, V: np.ndarray, F: np.ndarray,
+                    f_g: np.ndarray, f_T: Optional[np.ndarray], p: CrownBottomParams, grid_bound: float) -> Dict[str, Any]:
+    """Đo khe thực tại vertex + trung điểm cạnh + tâm mặt bằng khoảng cách chính xác tới mesh gốc (không dùng lưới)."""
+    pts = _sample_points(verts, faces)
+    dist, tri, bary = closest_on_mesh(V, F, pts, knn=p.knn)
+    A, g, L = float(p.cement_spacer_mm), float(p.no_cement_gap_mm), float(p.transition_len_mm)
+    fg = _interp(f_g, F, tri, bary)
+    exp = gap_from_weight(fg, A, p.profile, p.bias_c)
+    if f_T is not None:
+        ft = _interp(f_T, F, tri, bary)
+        a = float(p.min_thickness.a_mm)  # type: ignore[union-attr]
+        exp = exp + gap_from_weight(ft, a, p.profile, p.bias_c)
+    err = dist - exp
+    tol = float(p.gap_tol_mm)
+    max_abs = float(np.max(np.abs(err)))
+    rep: Dict[str, Any] = {
+        "surface": name,
+        "n_samples": int(pts.shape[0]),
+        "gap_tol_mm": tol,
+        "grid_bound_estimate_mm": grid_bound,
+        "max_abs_gap_error_mm": max_abs,
+        "mean_abs_gap_error_mm": float(np.mean(np.abs(err))),
+        "rms_gap_error_mm": float(math.sqrt(float(np.mean(err * err)))),
+    }
+    if max_abs > tol:
+        raise CrownBottomError(f"{name}: khe đo lại lệch khe mong muốn {max_abs:.4g} mm > cận {tol:.4g} mm")
+    seal = fg >= 1.0 - 1e-12
+    far = fg <= 1e-12
+    rep["n_seal_zone"] = int(np.count_nonzero(seal))
+    rep["n_far_zone"] = int(np.count_nonzero(far))
+    if f_T is None:
+        rep["max_gap_in_seal_zone_mm"] = float(dist[seal].max()) if np.any(seal) else None
+        rep["max_abs_dev_from_A_in_far_zone_mm"] = float(np.abs(dist[far] - A).max()) if np.any(far) else None
+        if rep["max_gap_in_seal_zone_mm"] is not None and rep["max_gap_in_seal_zone_mm"] > tol:
+            raise CrownBottomError(f"{name}: khe trong dải g = {rep['max_gap_in_seal_zone_mm']:.4g} mm > cận {tol:.4g} mm")
+        if rep["max_abs_dev_from_A_in_far_zone_mm"] is not None and rep["max_abs_dev_from_A_in_far_zone_mm"] > tol:
+            raise CrownBottomError(f"{name}: khe vùng xa lệch A {rep['max_abs_dev_from_A_in_far_zone_mm']:.4g} mm > cận {tol:.4g} mm")
+        # đơn điệu theo w nội suy tại điểm gần nhất (dải chuyển)
+        # f nội suy -> w tương đương: dùng chính f (đơn điệu giảm theo w) để chia khoảng
+        trans = (fg > 1e-12) & (fg < 1.0 - 1e-12)
+        nb = int(p.n_monotone_bins)
+        med = []
+        if np.any(trans):
+            edges = np.linspace(0.0, 1.0, nb + 1)
+            bi = np.clip(np.digitize(fg[trans], edges) - 1, 0, nb - 1)
+            dd = dist[trans]
+            for k in range(nb):
+                sel = bi == k
+                med.append(float(np.median(dd[sel])) if np.any(sel) else None)
+        # khe phải GIẢM khi f tăng (w giảm): các bin theo f tăng -> median giảm (cho phép lệch tol)
+        vals = [m for m in med if m is not None]
+        mono = all(vals[i + 1] <= vals[i] + tol for i in range(len(vals) - 1)) if vals else True
+        rep["transition_bin_median_gap_mm_by_increasing_f"] = med
+        rep["monotone_ok"] = bool(mono)
+        if not mono:
+            raise CrownBottomError(f"{name}: khe không đơn điệu trong dải chuyển (cận {tol:.4g} mm)")
+    return rep
+
+
+def build_crown_bottom(
+    vertices: Any,
+    faces: Any,
+    margin_vertex_ids: Any,
+    params: CrownBottomParams,
+) -> CrownBottomResult:
+    """Dựng mặt trong mão (và đường bao bề dày tối thiểu nếu bật) từ mesh trụ/abutment KÍN và vòng margin.
+
+    ``margin_vertex_ids``: chỉ số đỉnh của vòng margin TRÊN CHÍNH mesh này (K21: ``MarginLineResult.vertex_ids``
+    kèm ``V``/``F`` của kết quả đó, hoặc dùng :func:`crown_bottom_from_margin`).
+    """
+    if not isinstance(params, CrownBottomParams):
+        raise CrownBottomError("params phải là CrownBottomParams")
+    params.validate()
+    try:
+        V, F, vol_in = validate_closed_mesh(vertices, faces)
+    except MeshOffsetError as exc:
+        raise CrownBottomError(f"mesh đầu vào không hợp lệ (cần mesh kín, đa tạp, pháp tuyến ra ngoài): {exc}") from exc
+    margin = _check_margin(V, F, margin_vertex_ids)
+    grid_bound, _ = _check_params_vs_mesh(params)
+
+    A, g, L = float(params.cement_spacer_mm), float(params.no_cement_gap_mm), float(params.transition_len_mm)
+    s = float(params.spacing_mm)
+    mt = params.min_thickness
+    reach = g + L
+    if mt is not None:
+        reach = max(reach, float(mt.T_mm))
+    w_vertex = geodesic_from_margin(V, F, margin, cutoff_mm=reach, method=params.geodesic_method)
+    f_g = _remap_threshold(w_vertex, g, L)
+    f_T = None
+    if mt is not None:
+        T = float(mt.T_mm)
+        f_T = _remap_threshold(w_vertex, 0.0, T)
+    gap_max = A + (float(mt.a_mm) if mt is not None else 0.0)
+
+    band = gap_max + 3.0 * s
+    margin_box = band + 2.0 * s
+    lo = V.min(axis=0) - margin_box - _ORIGIN_JITTER * s
+    hi = V.max(axis=0) + margin_box
+    shape_f = np.ceil((hi - lo) / s) + 1.0
+    n_vox = float(np.prod(shape_f))
+    if not math.isfinite(n_vox) or n_vox > float(params.max_voxels):
+        raise CrownBottomError(f"lưới {n_vox:.3g} nút vượt giới hạn {params.max_voxels}: tăng spacing_mm")
+    shape = tuple(int(x) for x in shape_f)
+    try:
+        sdg = signed_distance_grid(V, F, origin=lo, shape=shape, spacing_mm=s, band_mm=band,
+                                   max_voxels=params.max_voxels, max_pair_evals=params.max_pair_evals)
+    except MeshOffsetError as exc:
+        raise CrownBottomError(f"SDF thất bại: {exc}") from exc
+    phi0 = sdg.phi
+    flat = phi0.reshape(-1)
+    inband = np.abs(flat) < np.float32(band) * np.float32(1.0 - 1e-6)
+    ids = np.nonzero(inband)[0]
+    ny, nz = shape[1], shape[2]
+    gi = ids // (ny * nz)
+    gj = (ids // nz) % ny
+    gk = ids % nz
+    pos = np.stack([lo[0] + gi * s, lo[1] + gj * s, lo[2] + gk * s], axis=1)
+    dist, tri, bary = closest_on_mesh(V, F, pos, knn=params.knn)
+    sign = np.where(flat[ids] < 0, -1.0, 1.0)
+    fg_n = _interp(f_g, F, tri, bary)
+    gap_n = gap_from_weight(fg_n, A, params.profile, params.bias_c)
+    gap_env_n = gap_n.copy()
+    if mt is not None:
+        ft_n = _interp(f_T, F, tri, bary)  # type: ignore[arg-type]
+        gap_env_n = gap_n + gap_from_weight(ft_n, float(mt.a_mm), params.profile, params.bias_c)
+
+    def make_phi(gap_nodes: np.ndarray, gmax: float) -> np.ndarray:
+        phi = np.where(flat < 0, -np.float32(band) - np.float32(gmax), np.float32(band) - np.float32(gmax)).astype(np.float32)
+        phi[ids] = (sign * dist - gap_nodes).astype(np.float32)
+        return phi.reshape(shape)
+
+    out: Dict[str, Any] = {}
+    phi_a = make_phi(gap_n, A)
+    try:
+        verts, fcs, _closed, _euler = iso_surface_closed(phi_a, s, lo, empty_msg="iso-surface mặt trong mão rỗng")
+    except MeshOffsetError as exc:
+        raise CrownBottomError(f"dựng mặt trong mão thất bại (fail closed): {exc}") from exc
+    _check_result_mesh("intaglio", verts, fcs, vol_in)
+    ver_a = _verify_surface("intaglio", verts, fcs, V, F, f_g, None, params, grid_bound)
+    env_v = env_f = None
+    verification: Dict[str, Any] = {"intaglio": ver_a}
+    if mt is not None:
+        phi_b = make_phi(gap_env_n, gap_max)
+        try:
+            env_v, env_f, _c2, _e2 = iso_surface_closed(phi_b, s, lo, empty_msg="iso-surface đường bao rỗng")
+        except MeshOffsetError as exc:
+            raise CrownBottomError(f"dựng đường bao bề dày tối thiểu thất bại (fail closed): {exc}") from exc
+        _check_result_mesh("envelope", env_v, env_f, vol_in)
+        ver_b = _verify_surface("envelope", env_v, env_f, V, F, f_g, f_T, params, grid_bound)
+        # bề dày thực giữa đường bao và mặt trong mão (chẩn đoán)
+        dd, _, _ = closest_on_mesh(verts, fcs, _sample_points(env_v, env_f), knn=params.knn)
+        ver_b["envelope_to_intaglio_distance_min_mm"] = float(dd.min())
+        ver_b["envelope_to_intaglio_distance_max_mm"] = float(dd.max())
+        verification["envelope"] = ver_b
+    prov = {
+        "module": "ivn.crown_bottom (K23)",
+        "formula": "gap = A*(1-S(f)); f(w) = 1 (w<=g) | 1-(w-g)/L | 0; surface = {d_signed = gap}",
+        "profile": params.profile,
+        "geodesic_method": params.geodesic_method,
+        "geodesic_is_exact": False,
+        "grid_bound_estimate_mm": grid_bound,
+        "grid_shape": [int(x) for x in shape],
+        "n_band_nodes": int(ids.size),
+        "n_unreached_vertices": int(np.count_nonzero(~np.isfinite(w_vertex))),
+        "synthetic_only": True,
+        "note": "mô phỏng công thức BSR (R_G2 §1,§2,§4,§5), không phải chạy BlueSky; hằng là giá trị người gọi đặt",
+    }
+    return CrownBottomResult(
+        vertices=verts, faces=fcs, envelope_vertices=env_v, envelope_faces=env_f,
+        w_vertex=w_vertex, f_vertex=f_g, verification=verification, provenance=prov,
+    )
+
+
+def crown_bottom_from_margin(margin_result: Any, params: CrownBottomParams) -> CrownBottomResult:
+    """Tiện ích: dùng ``MarginLineResult`` của ``ivn.margin_line`` (mesh ``V``/``F`` đã dùng + ``vertex_ids``)."""
+    for attr in ("V", "F", "vertex_ids"):
+        if not hasattr(margin_result, attr):
+            raise CrownBottomError(f"margin_result thiếu thuộc tính {attr}")
+    return build_crown_bottom(margin_result.V, margin_result.F, margin_result.vertex_ids, params)
