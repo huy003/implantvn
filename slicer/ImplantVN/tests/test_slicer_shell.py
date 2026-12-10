@@ -475,3 +475,48 @@ def test_step_button_select_via_toggled_not_clicked() -> None:
     calls.clear()
     view._step_buttons[2].toggle()
     assert calls == [] and view._step_buttons[2].checked is True and session.current_step == 2
+
+
+def test_empty_actor_gets_guidance_and_gate_not_called():
+    from ImplantVNLib.ui.main_shell import ACTOR_REQUIRED_MESSAGE_VI, ImplantVNShellView
+
+    class Gate:
+        calls = 0
+
+        def __getattr__(self, name):
+            def _f(*a, **k):
+                Gate.calls += 1
+                raise AssertionError("gate must not be called")
+
+            return _f
+
+    class Label:
+        text = ""
+
+        def setText(self, t):
+            self.text = t
+
+    class Inp:
+        def __init__(self, t):
+            self.text = t
+
+    session = ShellSession()
+    before = {a: session.gate.graph.a[a].state for a in session.gate.graph.a}
+    view = ImplantVNShellView(session)
+    view.refresh = lambda: None
+    view._status_label = Label()
+    real_gate = session.gate
+    session.gate = Gate()
+    assert "SYNTHETIC-REVIEWER-1" in ACTOR_REQUIRED_MESSAGE_VI
+    assert "AI" not in ACTOR_REQUIRED_MESSAGE_VI
+    for txt in ("", "   "):
+        view._clinician_input = Inp(txt)
+        for fn in (view._on_begin_review, view._on_mark_edited, view._on_approve_step, view._on_reject_step):
+            view._status_label.text = ""
+            fn(1)
+            assert view._status_label.text == ACTOR_REQUIRED_MESSAGE_VI
+            assert "BLOCKED" not in view._status_label.text
+    assert Gate.calls == 0
+    session.gate = real_gate
+    after = {a: session.gate.graph.a[a].state for a in session.gate.graph.a}
+    assert before == after

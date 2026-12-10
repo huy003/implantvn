@@ -264,7 +264,10 @@ def verify_clinician_identity(
             reviewers_path=reviewers_config_path,
         )
     except DecisionPanelError as exc:
-        return False, str(exc)
+        msg = str(exc)
+        if "không có trong danh sách người duyệt" in msg:
+            msg += " — bản demo dùng mã SYNTHETIC-REVIEWER-1"
+        return False, msg
     return True, ""
 
 
@@ -1388,12 +1391,18 @@ class DecisionPanelPresenter:
 
     def _validate_reviewer_for_commit(self, reviewer: Optional[str]) -> str:
         actor = self.context.clinician_id if reviewer is None else reviewer
-        actor = _decision_model._validate_reviewer(
-            actor,
-            err_cls=DecisionPanelError,
-            context="reviewer",
-            reviewers_path=self.context.reviewers_config_path,
-        )
+        try:
+            actor = _decision_model._validate_reviewer(
+                actor,
+                err_cls=DecisionPanelError,
+                context="reviewer",
+                reviewers_path=self.context.reviewers_config_path,
+            )
+        except DecisionPanelError as exc:
+            msg = str(exc)
+            if "không có trong danh sách người duyệt" in msg:
+                msg += " — bản demo dùng mã SYNTHETIC-REVIEWER-1"
+            raise DecisionPanelError(msg) from exc
         if self.review_graph is not None:
             if "approved_plan" not in self.review_graph.a:
                 raise DecisionPanelError("ReviewGraph thiếu artifact 'approved_plan'.")
