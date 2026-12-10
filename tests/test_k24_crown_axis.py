@@ -292,7 +292,7 @@ def test_extent_gate():
 
 
 # -------------------------------------------------- 8. hồi quy bit-identical
-GOLDEN_SHA256 = "9414094577f514064bfd88db5e0b658981612e39c918e0eda7ae5ced1300cc40"  # tính trên planner TRƯỚC K24
+GOLDEN_SHA256 = "473b25b0a79c3fdf56684f737756b4e51b88530243b3128aa5504179191f09b4"  # planner TRƯỚC K24 + K11h (wp/K11h@d434cb9, Lead tính lại 10/12; trước K11h: 9414094577f5...)
 
 
 def _digest(out):
