@@ -423,3 +423,55 @@ def test_all_slicer_python_files_parse_under_python_39_and_no_inline_flip() -> N
         if py_path.name != "test_slicer_shell.py":
             assert not inline_flip_re.search(src), f"Found inline * -1 in {py_path}"
         assert not mac_only_re.search(src), f"Found Mac-only import in {py_path}"
+
+
+def test_step_button_select_via_toggled_not_clicked() -> None:
+    """AXPress/ban phim chi goi toggle(): chon buoc phai chay theo toggled, khong goi doi, khong de quy."""
+    from ImplantVNLib.ui.main_shell import ImplantVNShellView
+
+    class FakeBtn:
+        def __init__(self) -> None:
+            self.checked = False
+            self.handler = None
+
+        def toggle(self) -> None:
+            self.setChecked(not self.checked)
+
+        def setChecked(self, v: bool) -> None:  # noqa: N802
+            if v != self.checked:
+                self.checked = v
+                if self.handler:
+                    self.handler(v)
+
+    session = ShellSession()
+    view = ImplantVNShellView(session)  # khong Qt -> khong dung UI
+    calls = []
+    real = view._on_select_step
+
+    def spy(idx: int) -> None:
+        calls.append(idx)
+        real(idx)
+        view._set_step_button_checked(session.current_step, True)  # nhu refresh()
+        for i, b in view._step_buttons.items():
+            if i != session.current_step:
+                view._set_step_button_checked(i, False)
+
+    view._on_select_step = spy  # type: ignore[assignment]
+    for i in (1, 2):
+        b = FakeBtn()
+        b.handler = lambda c, idx=i: view._on_step_toggled(idx, c)
+        view._step_buttons[i] = b
+    view._step_buttons[1].checked = True
+    # Bước 2 bị khóa -> chọn thất bại, giữ nguyên bước 1, nút 2 không còn checked.
+    view._step_buttons[2].toggle()
+    assert calls == [2] and session.current_step == 1 and view._step_buttons[2].checked is False
+    # Mở khóa bước 2 rồi toggle: chạy đúng 1 lần.
+    session.gate.approve_step(1, actor="bs_demo")
+    calls.clear()
+    view._step_buttons[2].toggle()
+    assert calls == [2] and session.current_step == 2
+    assert view._step_buttons[2].checked is True and view._step_buttons[1].checked is False
+    # Bấm lại nút đang chọn: vẫn chọn, không chọn lại bước.
+    calls.clear()
+    view._step_buttons[2].toggle()
+    assert calls == [] and view._step_buttons[2].checked is True and session.current_step == 2
