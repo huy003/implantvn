@@ -265,6 +265,7 @@ class ImplantVNShellView:
         self._set_status(f"Đang chạy pipeline phantom {str(key).upper()} (~10-20 giây)...")
         try:
             self.demo_loader(key)
+            self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
             self._set_status(
                 f"Đã nạp ca demo {str(key).upper()} — {DEMO_DISCLAIMER_VI}. "
                 "Mọi bước vẫn chờ bác sĩ rà soát và duyệt."

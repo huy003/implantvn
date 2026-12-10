@@ -1628,6 +1628,24 @@ class DecisionPanelWidget:
             self._build_ui()
             self.refresh()
 
+    def dispose(self) -> None:
+        """Gỡ widget khỏi giao diện (dừng timer, rời layout cha, deleteLater). Idempotent."""
+        if self._qtimer is not None:
+            try:
+                self._qtimer.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._qtimer = None
+        w = self.widget
+        self.widget = None
+        if w is not None:
+            try:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+
     def register_callback(self, event: str, fn: Callable[..., None]) -> None:
         self._callbacks.setdefault(event, []).append(fn)
 
@@ -2154,8 +2172,22 @@ class DecisionPanelPlaceholder:
         self._info_label = info
         self._status_label = status
 
+    def clear(self) -> None:
+        """Bỏ hẳn nội dung đã nạp (bảng quyết định, presenter, context) về trạng thái chờ."""
+        if self.panel_widget is not None:
+            self.panel_widget.dispose()
+        self.panel_widget = None
+        self.presenter = None
+        self.context = None
+        if self._status_label is not None:
+            self._status_label.setText("Chưa nạp DecisionSlotContext.")
+
     def bind_context(self, context: DecisionSlotContext) -> None:
-        """Bind context & MRML callbacks; initializes Presenter when full domain objects are provided."""
+        """Bind context & MRML callbacks; initializes Presenter when full domain objects are provided.
+
+        Luôn dọn nội dung cũ trước (gọi lại không nhân đôi bảng; ca mới không còn bảng của ca cũ).
+        """
+        self.clear()
         self.context = context
         if (
             isinstance(context.decision_config, DecisionConfig)

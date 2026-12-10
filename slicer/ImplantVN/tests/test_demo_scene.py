@@ -447,3 +447,72 @@ def test_demo_combo_syncs_with_loaded_case() -> None:
     assert view._demo_case_combo.currentData == "r16"
     view.select_demo_case("r46")
     assert view._demo_case_combo.currentData == "r46"
+
+
+def test_decision_panel_rebind_leaves_single_panel_with_new_case(
+    bundles: Dict[str, DemoCaseBundle], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R46 -> bind -> nap R16 -> bind: chi con 1 bang, config la R16; bind lai cung ca khong nhan doi."""
+    import ImplantVNLib.decision_panel as dp
+
+    class FakeWidget:
+        def __init__(self) -> None:
+            self.alive = True
+
+        def hide(self) -> None:
+            pass
+
+        def setParent(self, _p: Any) -> None:  # noqa: N802
+            pass
+
+        def deleteLater(self) -> None:  # noqa: N802
+            self.alive = False
+
+    class FakeLayout:
+        def __init__(self) -> None:
+            self.items: List[FakeWidget] = []
+
+        def addWidget(self, w: FakeWidget) -> None:  # noqa: N802
+            self.items.append(w)
+
+    class FakeContainer(FakeWidget):
+        def __init__(self) -> None:
+            super().__init__()
+            self._layout = FakeLayout()
+
+        def layout(self) -> FakeLayout:
+            return self._layout
+
+    class FakePanelWidget:
+        def __init__(self, presenter: Any, parent: Any = None) -> None:
+            self.presenter = presenter
+            self.widget = FakeWidget()
+            self._qtimer = None
+
+        dispose = dp.DecisionPanelWidget.dispose
+
+    panel = DecisionPanelPlaceholder()
+    panel.widget = FakeContainer()
+    monkeypatch.setattr(dp, "_HAS_QT", True)
+    monkeypatch.setattr(dp, "DecisionPanelWidget", FakePanelWidget)
+    live = lambda: [w for w in panel.widget.layout().items if w.alive]  # noqa: E731
+
+    session = ShellSession()
+    session.load_demo_bundle(bundles["r46"])
+    _approve_all(session, 7)
+    assert session.bind_demo_decision_panel(panel, "SYNTHETIC-REVIEWER-1") is True
+    assert len(live()) == 1 and "R46" in panel.presenter.context.decision_config.version
+    # Bind lai (actor khac) cung ca: van 1 bang.
+    assert session.bind_demo_decision_panel(panel, "SYNTHETIC-REVIEWER-1") is False
+    session._demo_panel_actor = None
+    assert session.bind_demo_decision_panel(panel, "SYNTHETIC-REVIEWER-1") is True
+    assert len(live()) == 1
+    # Nap ca R16 (view goi panel.clear() sau khi nap) roi bind.
+    session.load_demo_bundle(bundles["r16"])
+    panel.clear()
+    assert len(live()) == 0 and panel.presenter is None
+    _approve_all(session, 7)
+    assert session.bind_demo_decision_panel(panel, "SYNTHETIC-REVIEWER-1") is True
+    assert len(live()) == 1
+    assert "R16" in panel.presenter.context.decision_config.version
+    assert panel.context.case_id == bundles["r16"].case_id
