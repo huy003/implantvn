@@ -30,3 +30,4 @@ K11e,2026-12-10,blocked-owner,,,
 2026-12-10,main@cea9aac (K23),pytest,2614 passed 18 skipped 0 failed
 2026-12-10,main (K11h+A9-13),pytest,2740 passed 18 skipped 0 failed
 2026-12-10,main (A9-14),pytest,2740 passed (tests/) + 95 passed (slicer/ImplantVN/tests); smoke Slicer 5.8.1 thật 8/8
+2026-12-10,main (A9-15),pytest,2740 passed, 18 skipped, + slicer 95 passed
