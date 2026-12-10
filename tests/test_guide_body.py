@@ -613,8 +613,9 @@ def test_guide_bore_collapsed_by_postprocess_fail_closed():
     def collapse(vv, ff, ctx):
         out = vv.copy()
         m = (np.hypot(out[:, 0] - 10.5, out[:, 1]) < 3.0) & (np.abs(out[:, 2] - 1.0) < 0.2)
-        out[m, 0], out[m, 1] = 10.5, 0.0
+        out[m, 0] = 10.5 + 0.5 * (out[m, 0] - 10.5)       # co bán kính còn 1/2: lòng lỗ hẹp lại, không suy biến
+        out[m, 1] = 0.5 * out[m, 1]
         return out
 
-    with pytest.raises(GuideBodyError, match="lỗ khoan"):
+    with pytest.raises(GuideBodyError):          # bị chặn bởi cận độ lệch hậu xử lý hoặc phép đo lỗ: dù lý do nào cũng fail closed
         _build(sleeves=[sp], hugging=collapse)
