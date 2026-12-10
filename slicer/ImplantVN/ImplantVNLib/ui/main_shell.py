@@ -58,6 +58,7 @@ class ImplantVNShellView:
         self._clinician_input: Any = None
         self._banner_label: Any = None
         self._status_label: Any = None
+        self._next_step_label: Any = None
         self._audit_text: Any = None
         self._layer_checkboxes: Dict[str, Any] = {}
         self._layer_sliders: Dict[str, Any] = {}
@@ -129,6 +130,9 @@ class ImplantVNShellView:
             btn.toggled.connect(lambda checked, idx=step.index: self._on_step_toggled(idx, checked))
             nav_col.addWidget(btn)
             self._step_buttons[step.index] = btn
+        self._next_step_label = qt.QLabel("")
+        self._next_step_label.setWordWrap(True)
+        nav_col.addWidget(self._next_step_label)
         nav_col.addStretch(1)
         steps_layout.addLayout(nav_col, 1)
 
@@ -252,6 +256,14 @@ class ImplantVNShellView:
             return None
         return actor
 
+    def _step_open_or_explain(self, step_idx: int) -> bool:
+        """True nếu bước đã mở khóa; nếu khóa thì nêu rõ bước còn chặn (trước khi gọi gate)."""
+        if self.session.gate.can_open_step(step_idx):
+            return True
+        self._set_status(self.session.locked_message(step_idx))
+        self.refresh()
+        return False
+
     def _set_status(self, message: str) -> None:
         if self._status_label is not None:
             self._status_label.setText(message)
@@ -320,6 +332,8 @@ class ImplantVNShellView:
             self._syncing_step_buttons = False
 
     def _on_select_step(self, step_idx: int) -> None:
+        if not self._step_open_or_explain(step_idx):
+            return
         try:
             self.session.select_step(step_idx)
             if step_idx == 8:
@@ -339,7 +353,7 @@ class ImplantVNShellView:
 
     def _on_begin_review(self, step_idx: int) -> None:
         actor = self._require_actor()
-        if actor is None:
+        if actor is None or not self._step_open_or_explain(step_idx):
             return
         try:
             for aid in self.session.gate.step_artifacts(step_idx):
@@ -351,7 +365,7 @@ class ImplantVNShellView:
 
     def _on_mark_edited(self, step_idx: int) -> None:
         actor = self._require_actor()
-        if actor is None:
+        if actor is None or not self._step_open_or_explain(step_idx):
             return
         try:
             hit_all: List[str] = []
@@ -367,7 +381,7 @@ class ImplantVNShellView:
 
     def _on_approve_step(self, step_idx: int) -> None:
         actor = self._require_actor()
-        if actor is None:
+        if actor is None or not self._step_open_or_explain(step_idx):
             return
         try:
             self.session.gate.approve_step(step_idx, actor=actor)
@@ -378,7 +392,7 @@ class ImplantVNShellView:
 
     def _on_reject_step(self, step_idx: int) -> None:
         actor = self._require_actor()
-        if actor is None:
+        if actor is None or not self._step_open_or_explain(step_idx):
             return
         try:
             for aid in self.session.gate.step_artifacts(step_idx):
@@ -446,8 +460,11 @@ class ImplantVNShellView:
                 f"{lock_prefix} {status.index}. {status.title_vi} "
                 f"[{status.state_label_vi}] {status.provenance_badge}"
             )
-            btn.setEnabled(status.unlocked and not is_patient)
+            btn.setEnabled(not is_patient)  # bước khóa vẫn bấm được để hiện lý do; select_step vẫn từ chối
             self._set_step_button_checked(status.index, status.index == self.session.current_step)
+
+        if self._next_step_label is not None:
+            self._next_step_label.setText(self.session.next_step_hint())
 
         for idx, widget in self._demo_texts.items():
             lines = self.session.demo_step_lines(idx)
