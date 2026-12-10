@@ -7,5 +7,5 @@
 - Phát hiện: chênh rational vs smoothstep tối đa 0.0364 A (dossier 0.034 A chỉ ở điểm lấy mẫu). Sai số khe có sàn do độ phân giải mesh vào (0.019 mm với cạnh 0.25 mm), không giảm theo spacing.
 - Benchmark `scripts/bench_crown_bottom.py`: MÔ PHỎNG công thức, không phải chạy BlueSky; 2.5-15 s cho spacing 0.12-0.05.
 - Tài liệu: `docs/knowledge/K23.md`, DECISIONS.md +1 dòng, THIRD_PARTY.md +1 dòng (DentCraft inner.rs gap, chỉ công thức). Synthetic, chưa ca thật.
-- Portability: 0 vi phạm; ast (3,9) ok. Full pytest: 2557 passed, 18 skipped, 0 failed (1514.74s).
+- Portability: 0 vi phạm; ast (3,9) ok. Full pytest (sau K23R): 2568 passed, 18 skipped, 0 failed (1544s).
 - K23R sửa (H1, H2, M3, M4, L5 đều thật; mỗi cái có test): Dijkstra thuần bị chặn; cận dưới Euclid độc lập + certified bound; khoảng cách có dấu + max_penetration_mm; bề dày tối thiểu thành kiểm; cổng cạnh dài/góc lõm/margin nhỏ/nhiều thành phần; nhãn RESEARCH ONLY. Chi tiết cuối `docs/knowledge/K23.md`.
