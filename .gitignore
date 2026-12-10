@@ -16,3 +16,10 @@ logs/
 demo_out/
 outputs/demo_bundles/
 outputs/demo_video/
+
+# Du lieu mau that (khong bao gio commit)
+*.ply
+*.stl
+*.bsp
+outputs/real_samples/
+config/external_samples.local.json

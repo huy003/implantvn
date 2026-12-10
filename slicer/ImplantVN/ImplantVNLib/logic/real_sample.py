@@ -1,0 +1,369 @@
+"""Ca mau THAT da an danh (BlueSky) cho demo noi bo: nap CBCT + luoi IOS, KHONG tu suy dien.
+
+Thuan Python (khong cham slicer/qt). Du lieu doc tu thu muc ngoai repo
+(``$IVN_EXTERNAL_SAMPLES_DIR`` hoac ``config/external_samples.local.json`` da gitignore) va CHI
+ghi bundle vao ``outputs/demo_bundles/`` (gitignored). Khong bao gio commit du lieu that.
+
+Nguyen tac fail-closed: moi buoc can du lieu chua co (phan doat AI, vi tri FDI, nguong xam da
+duyet, dang ky IOS-CBCT) bi KHOA kem ly do tieng Viet; khong ha nguong, khong tu dat mac dinh.
+File la du lieu khong tin cay: chi doc bang ``ivn.geom.dicom_io`` / ``ivn.mesh_io``, khong chay
+bat ky file thuc thi nao, khong mo .bsp (chi dua dung 1 file .dcm vao bo doc qua thu muc tam).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .demo_case import DemoCaseError, MeshData, _find_repo_root, default_bundle_root
+
+ENV_VAR = "IVN_EXTERNAL_SAMPLES_DIR"
+LOCAL_CONFIG_NAME = "external_samples.local.json"
+REAL_DATA_KIND = "REAL_ANONYMIZED_CBCT"
+REAL_BANNER_VI = "DỮ LIỆU MẪU NGƯỜI THẬT ĐÃ ẨN DANH – CHỈ NỘI BỘ – KHÔNG DÙNG LÂM SÀNG"
+REAL_CASE_KEYS: Tuple[str, ...] = ("real_lower", "real_upper")
+REAL_COMBO_LABELS: Dict[str, str] = {
+    "real_lower": "Ca mẫu thật – hàm dưới (BlueSky, ẩn danh – chỉ nội bộ)",
+    "real_upper": "Ca mẫu thật – hàm trên (BlueSky, ẩn danh – chỉ nội bộ)",
+}
+_SUBDIR = {"real_lower": "lower", "real_upper": "upper"}
+_PATHWAY = {"real_lower": "mandible", "real_upper": "maxilla"}
+BUILD_REAL_HINT = "python scripts/build_real_sample_bundles.py"
+BUNDLE_FORMAT = "implantvn-real-sample-bundle/1"
+_FILES = ("arrays.npz", "meta.json")
+
+
+class RealSampleError(DemoCaseError):
+    """Lỗi fail-closed khi nạp ca mẫu thật."""
+
+
+def is_real_key(key: Any) -> bool:
+    return str(key).lower() in REAL_CASE_KEYS
+
+
+def external_samples_dir() -> Optional[Path]:
+    """Thư mục dữ liệu mẫu ngoài repo: biến môi trường, rồi config cục bộ (gitignore); None nếu không có."""
+    env = os.environ.get(ENV_VAR, "").strip()
+    if env:
+        return Path(env).expanduser()
+    try:
+        cfg = _find_repo_root() / "config" / LOCAL_CONFIG_NAME
+        if cfg.is_file():
+            val = str(json.loads(cfg.read_text(encoding="utf-8")).get("dir", "")).strip()
+            if val:
+                return Path(val).expanduser()
+    except (OSError, ValueError, DemoCaseError):
+        return None
+    return None
+
+
+def real_bundle_dir(key: str) -> Path:
+    return default_bundle_root() / key.lower()
+
+
+def real_samples_available() -> bool:
+    """Có thư mục dữ liệu ngoài hoặc bundle dựng sẵn -> UI mới hiện mục ca thật."""
+    root = external_samples_dir()
+    if root is not None and root.is_dir():
+        return True
+    return any((real_bundle_dir(k) / "manifest.json").is_file() for k in REAL_CASE_KEYS)
+
+
+@dataclass
+class RealSampleBundle:
+    """Gói ca thật: CBCT + lưới + số liệu thật đo được + danh sách bước bị khóa (kèm lý do)."""
+
+    case_key: str
+    case_id: str
+    pathway: str
+    data_kind: str
+    disclaimer_vi: str
+    volume_data: np.ndarray
+    volume_affine_lps: np.ndarray
+    meshes: List[MeshData]
+    meta: Dict[str, Any]
+    locks: Dict[int, str]
+    site_fdi: Optional[int] = None
+    is_real: bool = True
+    masks: Dict[str, Any] = field(default_factory=dict)
+    out_dir: Path = Path(".")
+
+    @property
+    def title_vi(self) -> str:
+        return f"{self.case_id} ({self.disclaimer_vi})"
+
+
+# --------------------------------------------------------------------------- tim file
+
+
+def find_case_files(root: Path, key: str) -> Dict[str, Any]:
+    """Tìm đúng 1 file .dcm và các lưới .ply/.stl trong ``<root>/cases/<lower|upper>``."""
+    if key not in _SUBDIR:
+        raise RealSampleError(f"Mã ca thật không hợp lệ: {key!r} (chỉ hỗ trợ {REAL_CASE_KEYS})")
+    base = Path(root) / "cases" / _SUBDIR[key]
+    if not base.is_dir():
+        base = Path(root) / _SUBDIR[key]
+    if not base.is_dir():
+        raise RealSampleError(f"Không thấy thư mục ca mẫu thật: {base} (kiểm tra {ENV_VAR}).")
+    dcms = sorted(p for p in base.rglob("*") if p.is_file() and p.suffix.lower() == ".dcm")
+    if len(dcms) != 1:
+        raise RealSampleError(f"Cần đúng 1 file .dcm trong {base}, tìm thấy {len(dcms)} (không đoán).")
+    meshes = sorted(p for p in base.rglob("*") if p.is_file() and p.suffix.lower() in (".ply", ".stl"))
+    return {"dcm": dcms[0], "meshes": meshes}
+
+
+# --------------------------------------------------------------------------- dung bundle
+
+
+def mesh_frame_report(vertices_lps: np.ndarray, vol_data: np.ndarray, affine: np.ndarray) -> Dict[str, Any]:
+    """Tỉ lệ đỉnh lưới nằm trong FOV CBCT khi coi lưới ở cùng hệ CBCT_LPS (chỉ để cảnh báo, KHÔNG đăng ký)."""
+    ijk = np.rint((np.linalg.inv(affine) @ np.c_[vertices_lps, np.ones(len(vertices_lps))].T).T[:, :3]).astype(int)
+    kji = ijk[:, ::-1]
+    ok = (kji >= 0).all(axis=1) & (kji < np.array(vol_data.shape)).all(axis=1)
+    return {"inside_fov_fraction": float(ok.mean())}
+
+
+def _locks_for(key: str, frames: Dict[str, Dict[str, Any]]) -> Dict[int, str]:
+    worst = max((f["inside_fov_fraction"] for f in frames.values()), default=0.0)
+    reg = (
+        "Lưới IOS (PLY/STL) chưa có phép đăng ký với CBCT: "
+        f"chỉ {worst * 100:.0f}% đỉnh lưới nằm trong FOV khi giả định cùng hệ tọa độ; "
+        "cần đăng ký từ bề mặt đã phân đoạn (Bước 3)."
+        if worst < 0.99
+        else "Lưới IOS nằm trong FOV nhưng chưa kiểm chứng căn chỉnh với CBCT; cần đăng ký từ bề mặt đã phân đoạn (Bước 3)."
+    )
+    return {
+        2: "Chưa xác định vị trí mất răng (FDI): dữ liệu không ghi vị trí kế hoạch và hệ thống không đoán; bác sĩ phải chỉ định.",
+        3: "Chưa có phân đoạn xương/răng/ống thần kinh/xoang: thiếu DentalSegmentator (nnU-Net + PyTorch + trọng số) "
+        "và chưa có ngưỡng xám đã duyệt (CBCT chưa hiệu chuẩn HU nên không tự đặt ngưỡng).",
+        4: reg,
+        5: "Cần phân đoạn xương (Bước 3) và đăng ký (Bước 4) trước khi đo xương.",
+        6: "Cần vị trí FDI (Bước 2) và đăng ký IOS-CBCT (Bước 4) để dựng mão ảo.",
+        7: "Cần số đo xương (Bước 5) và mão ảo (Bước 6) trước khi tạo ứng viên implant.",
+        8: "Cần ứng viên implant (Bước 7) trước khi so sánh phương án.",
+        9: "Cần kế hoạch đã chốt (Bước 8) trước khi xuất báo cáo; chưa có báo cáo cho ca thật.",
+    }
+
+
+def build_real_sample_bundle(key: str, root: Optional[Path] = None) -> RealSampleBundle:
+    """Đọc CBCT + lưới qua ``ivn`` (không tin dữ liệu), tính số liệu thật; mọi lỗi -> RealSampleError."""
+    key = key.lower()
+    base = Path(root) if root is not None else external_samples_dir()
+    if base is None:
+        raise RealSampleError(f"Chưa cấu hình dữ liệu mẫu thật: đặt biến môi trường {ENV_VAR} hoặc config/{LOCAL_CONFIG_NAME}.")
+    files = find_case_files(base, key)
+    from ivn.geom import dicom_io
+    from ivn.mesh_io import load_mesh
+    from ivn.mesh_qc import check_mesh
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ivn_real_dcm_") as tmp:
+            os.symlink(files["dcm"], Path(tmp) / "scan.dcm")  # chỉ đưa 1 file .dcm vào bộ đọc
+            vol = dicom_io.load_series(tmp)
+    except Exception as exc:  # noqa: BLE001
+        raise RealSampleError(f"Không đọc được CBCT {key}: {type(exc).__name__}: {exc}") from exc
+    data = np.asarray(vol.data)
+    if not np.all(np.isfinite(data)):
+        raise RealSampleError("CBCT có giá trị không hữu hạn: từ chối.")
+    if np.array_equal(data, np.rint(data)) and data.min() >= -32768 and data.max() <= 32767:
+        data = data.astype(np.int16)
+    prov = vol.provenance
+    meshes: List[MeshData] = []
+    mesh_info: List[Dict[str, Any]] = []
+    frames: Dict[str, Dict[str, Any]] = {}
+    for mp in files["meshes"]:
+        try:
+            v, f = load_mesh(mp)
+            qc = check_mesh(v, f)
+        except Exception as exc:  # noqa: BLE001
+            mesh_info.append({"name": mp.name, "error": f"{type(exc).__name__}: {exc}"})
+            continue
+        name = mp.stem
+        meshes.append(MeshData(name=name, vertices_lps=np.asarray(v, float), faces=np.asarray(f, np.int64)))
+        fr = mesh_frame_report(v, data, vol.affine)
+        frames[name] = fr
+        mesh_info.append(
+            {"name": name, "n_vertices": int(len(v)), "n_faces": int(len(f)), "qc_ok": bool(qc.get("ok")),
+             "bbox_lps": {"min": np.min(v, 0).round(2).tolist(), "max": np.max(v, 0).round(2).tolist()}, **fr}
+        )
+    lo = np.asarray(vol.index_to_lps(np.array([0, 0, 0])))[0]
+    hi = np.asarray(vol.index_to_lps(np.array(data.shape[::-1]) - 1))[0]
+    meta: Dict[str, Any] = {
+        "dims_kji": list(data.shape),
+        "spacing_mm": [float(s) for s in vol.spacing],
+        "origin_lps": np.asarray(vol.affine)[:3, 3].round(3).tolist(),
+        "fov_lps_min": np.minimum(lo, hi).round(2).tolist(),
+        "fov_lps_max": np.maximum(lo, hi).round(2).tolist(),
+        "gray_min": float(data.min()),
+        "gray_max": float(data.max()),
+        "gray_p1_p50_p99": [float(x) for x in np.percentile(data, [1, 50, 99])],
+        "intensity_unit": str(prov.get("intensity_unit")),
+        "intensity_unit_basis": str(prov.get("intensity_unit_basis")),
+        "source_kind": str(prov.get("source_kind")),
+        "meshes": mesh_info,
+        "dcm_sha256_16": _sha256_16(files["dcm"]),
+    }
+    return RealSampleBundle(
+        case_key=key,
+        case_id=f"BLUESKY-{_SUBDIR[key].upper()}-{meta['dcm_sha256_16'][:8]}",
+        pathway=_PATHWAY[key],
+        data_kind=REAL_DATA_KIND,
+        disclaimer_vi=REAL_BANNER_VI,
+        volume_data=data,
+        volume_affine_lps=np.asarray(vol.affine, float),
+        meshes=meshes,
+        meta=meta,
+        locks=_locks_for(key, frames),
+    )
+
+
+def _sha256_16(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+# --------------------------------------------------------------------------- luu / nap (khong pickle)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def save_real_bundle(bundle: RealSampleBundle, dest_dir: Path) -> Path:
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    arrays: Dict[str, np.ndarray] = {
+        "volume_data": bundle.volume_data,
+        "volume_affine_lps": bundle.volume_affine_lps,
+    }
+    for i, m in enumerate(bundle.meshes):
+        arrays[f"mesh{i}_vertices"] = np.asarray(m.vertices_lps, np.float32)
+        arrays[f"mesh{i}_faces"] = np.asarray(m.faces, np.int32)
+    np.savez(dest / "arrays.npz", **arrays)
+    meta = {
+        "format": BUNDLE_FORMAT,
+        "case_key": bundle.case_key,
+        "case_id": bundle.case_id,
+        "pathway": bundle.pathway,
+        "data_kind": bundle.data_kind,
+        "disclaimer_vi": bundle.disclaimer_vi,
+        "mesh_names": [m.name for m in bundle.meshes],
+        "locks": {str(k): v for k, v in bundle.locks.items()},
+        "info": bundle.meta,
+    }
+    (dest / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    man = {"format": BUNDLE_FORMAT, "sha256": {n: _sha256(dest / n) for n in _FILES}}
+    (dest / "manifest.json").write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+    return dest
+
+
+def load_real_bundle(bundle_dir: Path) -> RealSampleBundle:
+    root = Path(bundle_dir)
+    try:
+        man = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        hashes = man["sha256"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RealSampleError(f"Bundle ca thật {root}: thiếu/hỏng manifest.json ({exc})") from exc
+    if man.get("format") != BUNDLE_FORMAT:
+        raise RealSampleError(f"Bundle ca thật {root}: định dạng không hỗ trợ {man.get('format')!r}")
+    for n in _FILES:
+        f = root / n
+        if n not in hashes or not f.is_file() or _sha256(f) != hashes[n]:
+            raise RealSampleError(f"Bundle ca thật {root}: thiếu hoặc sai sha256 ở {n}")
+    meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+    if meta.get("data_kind") == "SYNTHETIC_PHANTOM" or meta.get("data_kind") != REAL_DATA_KIND:
+        raise RealSampleError(f"Bundle ca thật {root}: data_kind không phải {REAL_DATA_KIND}")
+    with np.load(root / "arrays.npz", allow_pickle=False) as npz:
+        arrays = {k: npz[k] for k in npz.files}
+    meshes = [
+        MeshData(name=n, vertices_lps=arrays[f"mesh{i}_vertices"].astype(float), faces=arrays[f"mesh{i}_faces"].astype(np.int64))
+        for i, n in enumerate(meta["mesh_names"])
+    ]
+    return RealSampleBundle(
+        case_key=meta["case_key"],
+        case_id=meta["case_id"],
+        pathway=meta["pathway"],
+        data_kind=meta["data_kind"],
+        disclaimer_vi=meta["disclaimer_vi"],
+        volume_data=arrays["volume_data"],
+        volume_affine_lps=arrays["volume_affine_lps"],
+        meshes=meshes,
+        meta=meta["info"],
+        locks={int(k): v for k, v in meta["locks"].items()},
+        out_dir=root,
+    )
+
+
+def get_real_bundle(key: str) -> RealSampleBundle:
+    """Bundle hợp lệ -> dựng từ thư mục ngoài (nếu có) -> lỗi tiếng Việt. Sai hash thì raise."""
+    key = key.lower()
+    if key not in REAL_CASE_KEYS:
+        raise RealSampleError(f"Mã ca thật không hợp lệ: {key!r}")
+    bdir = real_bundle_dir(key)
+    if (bdir / "manifest.json").is_file():
+        return load_real_bundle(bdir)
+    root = external_samples_dir()
+    if root is None or not root.is_dir():
+        raise RealSampleError(
+            f"Chưa có bundle ca thật {key} và chưa cấu hình {ENV_VAR}. Dựng bundle bằng `{BUILD_REAL_HINT}` rồi nạp lại."
+        )
+    try:
+        bundle = build_real_sample_bundle(key, root)
+    except ImportError as exc:
+        raise RealSampleError(
+            f"Python của Slicer thiếu thư viện để đọc DICOM ({exc}). Dựng bundle bên ngoài Slicer bằng `{BUILD_REAL_HINT}` "
+            "(hệ thống không tự cài gói vào Slicer)."
+        ) from exc
+    save_real_bundle(bundle, bdir)
+    return bundle
+
+
+# --------------------------------------------------------------------------- noi dung tung buoc
+
+
+def step_lines(bundle: RealSampleBundle, step_idx: int) -> List[str]:
+    m = bundle.meta
+    head = [REAL_BANNER_VI]
+    if step_idx == 1:
+        dims = m["dims_kji"]
+        lines = head + [
+            f"Ca: {bundle.case_id} (đường hàm: {'dưới' if bundle.pathway == 'mandible' else 'trên'})",
+            f"CBCT: {dims[2]}×{dims[1]}×{dims[0]} voxel, bước {m['spacing_mm'][0]:.3f} mm, nguồn {m['source_kind']}",
+            f"Giá trị xám: {m['gray_min']:.0f} … {m['gray_max']:.0f} (đơn vị: {m['intensity_unit']}; "
+            "chưa chứng minh hiệu chuẩn HU — không dùng làm ngưỡng lâm sàng)",
+        ]
+        for mi in m["meshes"]:
+            if "error" in mi:
+                lines.append(f"- Lưới {mi['name']}: KHÔNG ĐỌC ĐƯỢC ({mi['error']})")
+            else:
+                lines.append(
+                    f"- Lưới {mi['name']}: {mi['n_vertices']} đỉnh, QC hình học {'đạt' if mi['qc_ok'] else 'KHÔNG đạt'}, "
+                    f"{mi['inside_fov_fraction'] * 100:.0f}% đỉnh trong FOV CBCT (chưa đăng ký)"
+                )
+        return lines + ["Bác sĩ rà soát và duyệt Bước 1 (nhập hồ sơ & QC đầu vào) để tiếp tục."]
+    reason = bundle.locks.get(step_idx)
+    if reason:
+        return head + [f"BƯỚC {step_idx} ĐANG KHÓA: {reason}"]
+    return head
+
+
+__all__ = [
+    "BUILD_REAL_HINT", "ENV_VAR", "REAL_BANNER_VI", "REAL_CASE_KEYS", "REAL_COMBO_LABELS", "REAL_DATA_KIND",
+    "RealSampleBundle", "RealSampleError", "build_real_sample_bundle", "external_samples_dir", "find_case_files",
+    "get_real_bundle", "is_real_key", "load_real_bundle", "real_bundle_dir", "real_samples_available",
+    "save_real_bundle", "step_lines",
+]
