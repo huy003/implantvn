@@ -43,6 +43,7 @@ class ImplantVNShellView:
         self._demo_case_combo: Any = None
         self._demo_warning_label: Any = None
         self._demo_texts: Dict[int, Any] = {}
+        self._syncing_step_buttons = False
         self.root_widget: Any = None
         self.decision_panel = DecisionPanelPlaceholder()
         self._step_buttons: Dict[int, Any] = {}
@@ -118,7 +119,8 @@ class ImplantVNShellView:
         for step in STEPS:
             btn = qt.QPushButton(f"{step.index}. {step.title_vi}")
             btn.setCheckable(True)
-            btn.clicked.connect(lambda _checked=False, idx=step.index: self._on_select_step(idx))
+            # toggled (không phải clicked): AXPress/bàn phím/trình đọc màn hình chỉ gọi toggle().
+            btn.toggled.connect(lambda checked, idx=step.index: self._on_step_toggled(idx, checked))
             nav_col.addWidget(btn)
             self._step_buttons[step.index] = btn
         nav_col.addStretch(1)
@@ -279,6 +281,29 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
 
+    def _on_step_toggled(self, step_idx: int, checked: bool) -> None:
+        """Chọn bước theo ``toggled``; không gọi đôi, không đệ quy, bấm lại nút đang chọn vẫn giữ chọn."""
+        if self._syncing_step_buttons:
+            return
+        if not checked:
+            # Bấm lại nút đang chọn làm nó tắt -> bật lại (không đổi bước).
+            if step_idx == self.session.current_step:
+                self._set_step_button_checked(step_idx, True)
+            return
+        if step_idx == self.session.current_step:
+            return
+        self._on_select_step(step_idx)
+
+    def _set_step_button_checked(self, step_idx: int, checked: bool) -> None:
+        btn = self._step_buttons.get(step_idx)
+        if btn is None:
+            return
+        self._syncing_step_buttons = True
+        try:
+            btn.setChecked(checked)
+        finally:
+            self._syncing_step_buttons = False
+
     def _on_select_step(self, step_idx: int) -> None:
         try:
             self.session.select_step(step_idx)
@@ -396,7 +421,7 @@ class ImplantVNShellView:
                 f"[{status.state_label_vi}] {status.provenance_badge}"
             )
             btn.setEnabled(status.unlocked and not is_patient)
-            btn.setChecked(status.index == self.session.current_step)
+            self._set_step_button_checked(status.index, status.index == self.session.current_step)
 
         for idx, widget in self._demo_texts.items():
             lines = self.session.demo_step_lines(idx)
