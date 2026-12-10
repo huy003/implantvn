@@ -172,6 +172,9 @@ class SinusLiftResult:
     rbh_lower_bound_mm: Optional[float] = None
     rbh_lower_bound_after_budget_mm: Optional[float] = None
     sinus_floor_lower_bound_point_lps: Optional[Tuple[float, float, float]] = None
+    # K11h: explicit state when the bound is None (display estimate is NOT certified).
+    rbh_status: str = "CERTIFIED"
+    rbh_unknown_reason: Optional[str] = None
 
 
 # --- Internal validation helpers (fail-closed) -----------------------------
@@ -1301,4 +1304,8 @@ def simulate_sinus_lift(
         rbh_lower_bound_mm=lb_mm,
         rbh_lower_bound_after_budget_mm=lb_after_budget_mm,
         sinus_floor_lower_bound_point_lps=rbh_res.sinus_floor_lower_bound_point_lps,
+        rbh_status="CERTIFIED" if lb_mm is not None else "UNKNOWN",
+        rbh_unknown_reason=(
+            None if lb_mm is not None else str(rbh_res.provenance.get("rbh_unknown_reason") or "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận")
+        ),
     )

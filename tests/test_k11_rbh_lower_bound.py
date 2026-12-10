@@ -55,6 +55,29 @@ def _slab(sp, tilt_deg, crest, thick, kind="flat", off=(0.0, 0.0, 0.0)):
     return res, n
 
 
+def _assert_unknown_labelled(res):
+    """K11h (Owner A): lb None is an explicit, labelled UNKNOWN; the display value is uncertified."""
+    assert res.rbh_lower_bound_mm is None
+    assert res.rbh_lower_bound_after_budget_mm is None
+    assert res.sinus_floor_lower_bound_point_lps is None
+    assert res.provenance["rbh_lower_bound_certified"] is False
+    assert res.provenance["rbh_status"] == "UNKNOWN"
+    assert "cần bác sĩ đo tay xác nhận" in res.provenance["rbh_unknown_reason"]
+    assert res.provenance["rbh_display_uncertified"] is True
+    assert math.isfinite(res.rbh_mm)  # display value kept, never a gate
+
+
+def _check_rbh(res, gt):
+    """Certified number must be <= GT (one-sided); otherwise labelled UNKNOWN. Returns True if certified."""
+    lb = res.rbh_lower_bound_mm
+    if lb is None:
+        _assert_unknown_labelled(res)
+        return False
+    assert math.isfinite(lb) and lb <= gt + 1e-9
+    assert res.provenance["rbh_status"] == "CERTIFIED"
+    return True
+
+
 SPACINGS = [(0.2, 0.2, 0.2), (0.3, 0.3, 0.3), (0.5, 0.5, 0.5), (0.25, 0.25, 1.0), (0.3, 0.25, 0.4)]
 
 
@@ -72,13 +95,12 @@ def test_lower_bound_is_one_sided_and_finite(sp, kind):
                 res, _ = _slab(sp, tilt, crest, thick, kind, off)
             except SinusError:
                 continue
-            lb = res.rbh_lower_bound_mm
-            assert lb is not None and math.isfinite(lb)
-            assert lb <= thick + 1e-9
-            assert lb <= res.rbh_mm + 1e-9
-            assert thick - lb <= 2.0 * math.sqrt(sum(x * x for x in sp)) + 1e-9
-            assert res.rbh_lower_bound_after_budget_mm == pytest.approx(lb - 0.3, abs=1e-12)
-            assert res.provenance["rbh_lower_bound_certified"] is True
+            if _check_rbh(res, thick):
+                lb = res.rbh_lower_bound_mm
+                assert lb <= res.rbh_mm + 1e-9
+                assert thick - lb <= 2.0 * math.sqrt(sum(x * x for x in sp)) + 1e-9
+                assert res.rbh_lower_bound_after_budget_mm == pytest.approx(lb - 0.3, abs=1e-12)
+                assert res.provenance["rbh_lower_bound_certified"] is True
             n_ok += 1
     assert n_ok >= 8
 
@@ -90,7 +112,7 @@ def test_regression_display_rbh_can_exceed_ground_truth():
     for thick in (4.1, 5.3, 6.7, 7.9):
         res, _ = _slab((0.5, 0.5, 0.5), 23.0, 1.7, thick, "flat", (0.25, 0.25, 0.25))
         worst = max(worst, res.rbh_mm - thick)
-        assert res.rbh_lower_bound_mm <= thick
+        _check_rbh(res, thick)
     assert worst > 0.01
 
 

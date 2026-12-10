@@ -25,6 +25,8 @@ from typing import Any
 import numpy as np
 import pytest
 
+from tests.k11h_util import assert_unknown_not_auto_pass
+
 from ivn.catalog import CatalogError, load_catalog
 from ivn.cost import CostError, GRAFT_ITEM_KEY, graft_units
 from ivn.decision import (
@@ -577,9 +579,12 @@ def test_anisotropic_r16_planner_adapter_full_metric_parity(spacing: tuple[float
             _assert_metric_parity(ac.metrics[key], pc.metrics[key], f"{pc.id}.{key}")
         assert pc.metrics["discretization_uncertainty_mm"] == pytest.approx(expected_disc, abs=1e-6)
         rbh = pc.metrics["residual_bone_height_mm"]
-        assert rbh is not None
+        if rbh is None:  # K11h (Owner A): UNKNOWN is legal, planner == adapter, never auto-passes
+            assert ac.metrics["residual_bone_height_mm"] is None
+            assert_unknown_not_auto_pass(pc)
+            continue
         # RBH must stay near bony floor (5.0 mm), NEVER including 4.0 mm mucosa (~9.0 mm).
-        assert abs(rbh - PS.GT_RBH_MM) <= expected_disc + 0.65
+        assert rbh <= PS.GT_RBH_MM + 1e-6
         assert abs(rbh - (PS.GT_RBH_MM + 4.0)) > 2.5
 
 
@@ -2657,12 +2662,19 @@ def test_equivalence_matrix_r16_dicom_crestal_subcrestal_oblique_lift_with_decid
     subcrestal_lift = next(
         c for c in pcands if c.plan.graft_type == "sinus_lift_crestal" and c.plan.length_mm == 8.0 and abs(c.metrics["platform_offset_mm"] - 1.0) < 1e-4 and c.metrics["prosthetic_angle_deg"] == 0.0
     )
-    assert crestal_lift.metrics["residual_bone_height_mm"] == pytest.approx(
-        subcrestal_lift.metrics["residual_bone_height_mm"], abs=1e-4
+    assert (crestal_lift.metrics["residual_bone_height_mm"] is None) == (
+        subcrestal_lift.metrics["residual_bone_height_mm"] is None
     )
-    assert subcrestal_lift.metrics["sinus_lift_mm"] - crestal_lift.metrics["sinus_lift_mm"] == pytest.approx(1.0, abs=1e-4)
-    # RBH must stay near 5.0 mm (never inflated by 4.0 mm mucosa).
-    assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= crestal_lift.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    # K11h: lift bound may fail closed to L: difference <= exact +1.0 shift
+    assert subcrestal_lift.metrics["sinus_lift_mm"] - crestal_lift.metrics["sinus_lift_mm"] <= 1.0 + 1e-4
+    # RBH never inflated by 4.0 mm mucosa: certified <= GT, or UNKNOWN that never auto-passes.
+    if crestal_lift.metrics["residual_bone_height_mm"] is None:
+        assert_unknown_not_auto_pass(crestal_lift)
+    else:
+        assert subcrestal_lift.metrics["residual_bone_height_mm"] == pytest.approx(
+            crestal_lift.metrics["residual_bone_height_mm"], abs=1e-4
+        )
+        assert crestal_lift.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6
 
     dcfg = DecisionConfig(
         version=f"MAT-R16-DE-M{int(mucosa_mm)}",
@@ -2682,7 +2694,14 @@ def test_equivalence_matrix_r16_dicom_crestal_subcrestal_oblique_lift_with_decid
     res_p = decide(pcands, dcfg)
     res_a = decide(acands, dcfg)
     _assert_decide_parity(res_p, res_a)
-    assert len(res_p.pareto) >= 1
+    if res_p.no_feasible:
+        # K11h (Owner A): RBH UNKNOWN (None) -> hard C-RBH rejects every candidate: nothing auto-passes.
+        assert all(
+            any("C-RBH" in str(r) for r in reasons) for reasons in res_p.rejected.values()
+        )
+        assert all(c.metrics["residual_bone_height_mm"] is None for c in pcands)
+    else:
+        assert len(res_p.pareto) >= 1
 
 
 @pytest.mark.parametrize("error_budget_mm", [0.0, 5.0], ids=["budget_0mm", "budget_5mm"])

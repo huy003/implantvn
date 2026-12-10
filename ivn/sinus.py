@@ -62,6 +62,11 @@ _PROTRUSION_AXIS_ALIGN_MIN_DOT = 0.999
 _MIN_NOISE_FILTER_VOXELS = 8
 
 
+RBH_STATUS_CERTIFIED = "CERTIFIED"
+RBH_STATUS_UNKNOWN = "UNKNOWN"
+RBH_UNKNOWN_REASON = "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận"
+
+
 class SinusError(Exception):
     """Raised when sinus segmentation or RBH measurement cannot proceed safely (fail closed)."""
 
@@ -588,7 +593,10 @@ def _certified_bone_run(
     mid = 0.5 * (ts[:-1] + ts[1:])
     c = o_ijk[None, :] + mid[:, None] * d_ijk[None, :]
     maxc = (ni - 2, nj - 2, nk - 2)
-    good = np.zeros(mid.shape[0], dtype=bool)
+    # K11h: a segment within 1e-9 of an index plane is ambiguous between the two cells; it is
+    # certified only if EVERY candidate cell is (AND). K11..K11g used OR, which let a ray 5e-10
+    # to the wrong side of a bone wall borrow the all-bone cell on the other side.
+    good = np.ones(mid.shape[0], dtype=bool)
     lo = np.floor(c - 1e-9)
     hi = np.floor(c + 1e-9)
     for combo in range(8):
@@ -603,7 +611,7 @@ def _certified_bone_run(
             cell_ok &= bone_arr[
                 sel[2] + ((off >> 2) & 1), sel[1] + ((off >> 1) & 1), sel[0] + (off & 1)
             ]
-        good |= cell_ok
+        good &= cell_ok
     first = np.flatnonzero(good)
     if first.size == 0:
         return None
@@ -613,6 +621,22 @@ def _certified_bone_run(
         # corners strictly BEFORE bone corners along the ray). Any non-bone corner centre that
         # lies after a bone corner centre in those cells may hide a cavity/hole crossed by the
         # ray (the value-interpolating display trace jumps over it): not certifiable -> None.
+        # K11h (closing rule): a mixed cell (some corner centre bone) between the first bone
+        # entry and the certified run may hide a lateral wall (assumption G certifies only
+        # all-bone cells), so the ray must reach the certified run through all-air cells only.
+        # Any bone-possible cell in the leading gap -> not certifiable -> None (fail closed).
+        any_bone = np.zeros(a0, dtype=bool)
+        for combo in range(8):
+            sel = []
+            for dim in range(3):
+                vv = hi[:a0, dim] if (combo >> dim) & 1 else lo[:a0, dim]
+                sel.append(np.clip(vv, 0, maxc[dim]).astype(np.int64))
+            for off in range(8):
+                any_bone |= bone_arr[
+                    sel[2] + ((off >> 2) & 1), sel[1] + ((off >> 1) & 1), sel[0] + (off & 1)
+                ]
+        if bool(any_bone.any()):
+            return None
         ok_corner_b = []
         ok_corner_n = []
         for combo in range(8):
@@ -637,6 +661,82 @@ def _certified_bone_run(
     while a1 + 1 < good.size and bool(good[a1 + 1]):
         a1 += 1
     return float(ts[a0]), float(ts[a1 + 1])
+
+
+def _nearest_bone_window_start(
+    bone_arr: np.ndarray,
+    aff: np.ndarray,
+    origin: np.ndarray,
+    axis: np.ndarray,
+    t_crest: float,
+) -> float:
+    """Start ``t <= t_crest`` of the certification window of :func:`residual_bone_height` (K11g).
+
+    The display trace (trilinear iso-0.5) can place its crest AFTER a first bone layer that the
+    mask already shows (Codex2 case 3: first slab interpolates to 0.26, the trace crest jumps to
+    the second slab and the certified run of the second slab was returned as the RBH; fuzz: a
+    layer whose lateral edge passes next to the ray, nearest voxel non-bone but a corner bone).
+    The window starts at the first lattice CELL the ray crosses on ``[min(0, t_crest), t_crest]``
+    that has at least one bone corner centre (bone is possible there; K11 certification unit),
+    extended backwards while the previous cells also have a bone corner; never later than
+    ``t_crest``. The leading-gap test of :func:`_certified_bone_run` then decides (None when the
+    first layer cannot be certified).
+    """
+    nk, nj, ni = bone_arr.shape
+    if ni < 2 or nj < 2 or nk < 2:
+        return float(t_crest)
+    inv = np.linalg.inv(aff)
+    o_ijk = inv[:3, :3] @ origin + inv[:3, 3]
+    d_ijk = inv[:3, :3] @ axis
+    hi_idx = (ni - 1.0, nj - 1.0, nk - 1.0)
+    t_a, t_b = -math.inf, math.inf
+    for dim in range(3):
+        dd = float(d_ijk[dim])
+        if abs(dd) < 1e-12:
+            if not (0.0 <= o_ijk[dim] <= hi_idx[dim]):
+                return float(t_crest)
+            continue
+        t1, t2 = (0.0 - o_ijk[dim]) / dd, (hi_idx[dim] - o_ijk[dim]) / dd
+        t_a, t_b = max(t_a, min(t1, t2)), min(t_b, max(t1, t2))
+    t_hi = float(t_crest)
+    if not (math.isfinite(t_a) and t_a < t_hi):
+        return float(t_crest)
+    cuts = [t_a, t_hi]
+    for dim in range(3):
+        dd = float(d_ijk[dim])
+        if abs(dd) < 1e-12:
+            continue
+        a = (o_ijk[dim] + t_a * dd, o_ijk[dim] + t_hi * dd)
+        lo_h, hi_h = math.ceil(min(a) - 1e-9), math.floor(max(a) + 1e-9)
+        if hi_h < lo_h:
+            continue
+        idx = np.arange(lo_h, hi_h + 1, dtype=np.float64)
+        tt = (idx - o_ijk[dim]) / dd
+        cuts.extend(float(x) for x in tt if t_a < x < t_hi)
+    ts = np.unique(np.array(cuts, dtype=np.float64))
+    mid = 0.5 * (ts[:-1] + ts[1:])
+    c = o_ijk[None, :] + mid[:, None] * d_ijk[None, :]
+    maxc = (ni - 2, nj - 2, nk - 2)
+    lo = np.floor(c - 1e-9)
+    hi = np.floor(c + 1e-9)
+    anyb = np.zeros(mid.shape[0], dtype=bool)
+    for combo in range(8):
+        sel = []
+        for dim in range(3):
+            vv = hi[:, dim] if (combo >> dim) & 1 else lo[:, dim]
+            sel.append(np.clip(vv, 0, maxc[dim]).astype(np.int64))
+        for off in range(8):
+            anyb |= bone_arr[
+                sel[2] + ((off >> 2) & 1), sel[1] + ((off >> 1) & 1), sel[0] + (off & 1)
+            ]
+    t_ref = min(0.0, t_hi)
+    cand = np.flatnonzero(anyb & (ts[1:] > t_ref + 1e-12))
+    if cand.size == 0:
+        return float(t_crest)
+    f = int(cand[0])
+    while f > 0 and bool(anyb[f - 1]):
+        f -= 1
+    return float(min(ts[f], t_hi))
 
 
 def residual_bone_height(
@@ -797,14 +897,19 @@ def residual_bone_height(
     except GeometryError as exc:
         raise SinusError(str(exc)) from exc
 
-    run = _certified_bone_run(
-        bone_arr, aff, site_vec, axis_unit, trace.t_crest_mm, trace.t_bone_exit_mm
-    )
+    t_win = _nearest_bone_window_start(bone_arr, aff, site_vec, axis_unit, float(trace.t_crest_mm))
+    run = _certified_bone_run(bone_arr, aff, site_vec, axis_unit, t_win, trace.t_bone_exit_mm)
     if run is None:
         lb_mm = None
         lb_after = None
         lb_pt = None
-        lb_prov: dict[str, Any] = {"rbh_lower_bound_certified": False}
+        lb_prov: dict[str, Any] = {
+            "rbh_lower_bound_certified": False,
+            # K11h (Owner A, 10/12): UNKNOWN is an explicit state, never 0 and never ``rbh_mm``.
+            "rbh_status": RBH_STATUS_UNKNOWN,
+            "rbh_unknown_reason": RBH_UNKNOWN_REASON,
+            "rbh_display_uncertified": True,
+        }
     else:
         # 1e-9 mm margin absorbs float noise in the exact cell-plane crossings.
         lb_mm = float(max(0.0, (run[1] - run[0]) - 1e-9))
@@ -813,6 +918,7 @@ def residual_bone_height(
         lb_pt = (float(end_lb[0]) + 0.0, float(end_lb[1]) + 0.0, float(end_lb[2]) + 0.0)
         lb_prov = {
             "rbh_lower_bound_certified": True,
+            "rbh_status": RBH_STATUS_CERTIFIED,
             "t_lower_bound_start_mm": float(run[0]),
             "t_lower_bound_end_mm": float(run[1]),
             "lower_bound_model": "union of voxel cells with all 8 corner centres in bone_mask",
@@ -977,7 +1083,7 @@ def _cylinder_certified_runs(
         for sy in (-1.0, 1.0)
         for sz in (-1.0, 1.0)
     )
-    pad = radius + rho
+    pad = radius + 2.0 * rho  # K11g: window of _first_floor_alternation reaches cell CORNERS (2 rho)
     box = np.array(
         [p0 + sx * pad * np.eye(3)[d] for d in range(3) for sx in (-1.0, 1.0)]
         + [p0 + length * ax + sx * pad * np.eye(3)[d] for d in range(3) for sx in (-1.0, 1.0)]
@@ -1084,23 +1190,28 @@ def _first_floor_alternation(
     rho: float,
     spacing_min: float,
 ) -> bool:
-    """True when the padded cylinder may hide a FIRST floor before ``t_max`` (K11c).
+    """True when the padded cylinder may hide a FIRST floor before ``t_max`` (K11c, fixed K11g).
 
-    Voxel-centre criterion (no probe lines, so no step-edge can fall between lines): take every
-    voxel centre inside the padded cylinder (radial <= radius + rho, axial ``w`` in
-    ``[-rho, t_max)``). Return True iff there is a bone centre ``b`` and a non-bone centre ``n``
-    with ``w_n > w_b`` whose perpendicular (lateral) separation is <= ``2*rho`` -- i.e. some
-    axis-parallel line can meet the Voronoi box of ``b`` and, further along, that of ``n``.
-    Lateral locality is what keeps a tilted axis on a flat crest (air centres lie at smaller
-    ``w`` than the bone centres next to them) from triggering; it is triggered by a bone/air
-    step edge the axis crosses (the mask cannot exclude a vertical wall there).
+    Voxel-centre criterion (no probe lines, so no step-edge can fall between lines). The centres
+    that can influence an axis line are the 8 CORNER centres of every lattice cell the line
+    passes through (the K11 certification unit). A line point ``x`` with axial ``w in [0, t_max]``
+    lies in a cell whose corners are up to one cell diagonal (``2*rho``) away, so the window is:
+    lateral distance <= ``radius + 2*rho`` and ``w in [-2*rho, t_max + 2*rho]`` (K11c used
+    ``radius + rho`` and ``[-rho, t_max)``, which dropped the centre row directly behind the
+    platform: Codex2 cases 1/2). Return True iff there is a bone centre ``b`` and a non-bone
+    centre ``n`` with ``w_n >= w_b`` (ties count: a bone and an air centre at the same ``w`` on
+    a vertical wall hide a transition, Codex2 case 2) whose perpendicular (lateral) separation
+    is <= ``2*rho``, i.e. some axis-parallel line can meet the cell corners of ``b`` and, at
+    least as deep, those of ``n``.
+    Centres of the window outside the array cannot be assessed -> True (fail towards L).
     ``spacing_min`` is unused (kept for the call signature).
     """
     from scipy.spatial import cKDTree
 
     inv = np.linalg.inv(aff)
-    pad = radius + rho
-    ends = np.array([p0 - rho * ax, p0 + t_max * ax])
+    pad = radius + 2.0 * rho
+    w_lo, w_hi = -2.0 * rho, t_max + 2.0 * rho
+    ends = np.array([p0 + w_lo * ax, p0 + w_hi * ax])
     lo_l = ends.min(axis=0) - pad
     hi_l = ends.max(axis=0) + pad
     corners = np.array(
@@ -1126,7 +1237,7 @@ def _first_floor_alternation(
     v = np.cross(ax, u)
     lat = np.stack([d @ u, d @ v], axis=1)
     rd = np.linalg.norm(lat, axis=1)
-    sel = (rd <= pad) & (w >= -rho) & (w < t_max)
+    sel = (rd <= pad) & (w >= w_lo) & (w <= w_hi)
     if not bool(sel.any()):
         return False
     b = bone_arr[kk[sel], jj[sel], ii[sel]]
@@ -1135,7 +1246,7 @@ def _first_floor_alternation(
     ws, ls = w[sel], lat[sel]
     wb, lb = ws[b], ls[b]
     wn, ln = ws[~b], ls[~b]
-    cand = wn > wb.min()
+    cand = wn >= wb.min() - 1e-9
     if not bool(cand.any()):
         return False
     wn, ln = wn[cand], ln[cand]
@@ -1143,9 +1254,71 @@ def _first_floor_alternation(
     for q in range(0, wn.size, 256):
         neigh = tree.query_ball_point(ln[q : q + 256], 2.0 * rho + 1e-9)
         for t_i, idxs in enumerate(neigh):
-            if idxs and float(wb[idxs].min()) < float(wn[q + t_i]):
+            if idxs and float(wb[idxs].min()) <= float(wn[q + t_i]) + 1e-9:
                 return True
     return False
+
+
+def _mixed_cell_chain(
+    bone_arr: np.ndarray,
+    aff: np.ndarray,
+    p0: np.ndarray,
+    ax: np.ndarray,
+    radius: float,
+    t_max: float,
+    rho: float,
+) -> bool:
+    """True when an axis-parallel line of the padded cylinder may cross TWO or more mixed cells
+    (K11h, closing rule: ANY mixed cell in the window -> True) on ``w in [-2*rho, t_max + 2*rho]``.
+
+    A mixed cell (some corner centre bone, some not) may contain a lateral wall. K11b..K11g
+    inferred bone continuity from the axial ORDER of the corner centres, which does not see a
+    line leaving the bone sideways through such a wall (Codex2 K11g cases 1-3). The data cannot
+    exclude it (assumption G only certifies all-bone cells), so a line that traverses a chain of
+    mixed cells is not certifiable: the caller fails closed (``L``). Necessary condition for one
+    axis-parallel line to meet two cells: cell centres within ``2*rho`` laterally; ordered by
+    centre ``w`` (strictly increasing, so side-by-side cells of one layer under an axis-aligned
+    axis do not count). Cells outside the array cannot be assessed -> True.
+    """
+    from scipy.spatial import cKDTree
+
+    inv = np.linalg.inv(aff)
+    pad = radius + 2.0 * rho
+    w_lo, w_hi = -2.0 * rho, t_max + 2.0 * rho
+    ends = np.array([p0 + w_lo * ax, p0 + w_hi * ax])
+    lo_l = ends.min(axis=0) - pad
+    hi_l = ends.max(axis=0) + pad
+    corners = np.array(
+        [[x, y, z] for x in (lo_l[0], hi_l[0]) for y in (lo_l[1], hi_l[1]) for z in (lo_l[2], hi_l[2])]
+    )
+    cijk = (inv[:3, :3] @ corners.T).T + inv[:3, 3]
+    nk, nj, ni = bone_arr.shape
+    lo = np.maximum(np.floor(cijk.min(axis=0)).astype(np.int64) - 1, 0)
+    hi = np.minimum(np.ceil(cijk.max(axis=0)).astype(np.int64) + 1, [ni - 1, nj - 1, nk - 1])
+    if np.any(hi < lo + 1):
+        return True
+    sub = bone_arr[lo[2] : hi[2] + 1, lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
+    cnt = np.zeros(tuple(np.array(sub.shape) - 1), dtype=np.int64)
+    for off in range(8):
+        cnt += sub[
+            (off >> 2) & 1 : sub.shape[0] - 1 + ((off >> 2) & 1),
+            (off >> 1) & 1 : sub.shape[1] - 1 + ((off >> 1) & 1),
+            off & 1 : sub.shape[2] - 1 + (off & 1),
+        ]
+    kk, jj, ii = np.nonzero((cnt > 0) & (cnt < 8))
+    if kk.size == 0:
+        return False
+    cen = np.stack([ii + lo[0] + 0.5, jj + lo[1] + 0.5, kk + lo[2] + 0.5], 0)
+    pts = (aff[:3, :3] @ cen).T + aff[:3, 3]
+    d = pts - p0[None, :]
+    w = d @ ax
+    helper = np.array([1.0, 0.0, 0.0]) if abs(float(ax[0])) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(ax, helper)
+    u /= np.linalg.norm(u)
+    v = np.cross(ax, u)
+    lat = np.stack([d @ u, d @ v], axis=1)
+    sel = (np.linalg.norm(lat, axis=1) <= radius + 2.0 * rho + 1e-9) & (w >= w_lo) & (w <= w_hi)
+    return bool(sel.any())
 
 
 def implant_sinus_first_floor_protrusion_upper_bound_mm(
@@ -1193,8 +1366,9 @@ def implant_sinus_first_floor_protrusion_upper_bound_mm(
         raise SinusError("no certified bone interval on the implant cylinder — fail closed")
     a0, b0 = runs[0]
     spacing_min = float(min(np.linalg.norm(aff[:3, k]) for k in range(3)))
-    if a0 > 1e-9 and _first_floor_alternation(
-        bone_arr, aff, p0, ax, radius, min(length, a0 + rho), rho, spacing_min
+    if a0 > 1e-9 and (
+        _first_floor_alternation(bone_arr, aff, p0, ax, radius, min(length, a0), rho, spacing_min)
+        or _mixed_cell_chain(bone_arr, aff, p0, ax, radius, min(length, a0), rho)
     ):
         out = float(length)
     elif b0 >= length - 1e-12:

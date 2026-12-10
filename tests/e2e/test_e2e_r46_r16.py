@@ -42,6 +42,8 @@ from typing import Any, Sequence
 import numpy as np
 import pytest
 
+from tests.k11h_util import assert_unknown_not_auto_pass, rbh_safe_or_unknown
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -1645,8 +1647,11 @@ def test_e2e_r16_maxillary_sinus_full_pipeline(
         assert c.metrics["clearance_canal_effective_mm"] is None
         assert c.metrics["collision_canal"] is None
         # RBH MUST measure ~5.0 mm (bony floor at z=10.0, NOT ~8.0 mm air across mucosa).
-        assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= c.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-        assert c.metrics["residual_bone_height_mm"] < 6.0
+        # K11h (Owner A): certified bound <= GT, or UNKNOWN (None) that never auto-passes.
+        if rbh_safe_or_unknown(c.metrics["residual_bone_height_mm"], PS.GT_RBH_MM):
+            assert c.metrics["residual_bone_height_mm"] < 6.0
+        else:
+            assert_unknown_not_auto_pass(c)
 
     # Verify determinism across repeated planner runs.
     evaluated_plans_2 = plan_candidates(planner_input)
@@ -1695,6 +1700,21 @@ def test_e2e_r16_maxillary_sinus_full_pipeline(
     )
 
     res_r16 = decide(decision_candidates, decision_cfg)
+    if res_r16.no_feasible:
+        # K11h (Owner A 10/12): RBH is UNKNOWN (no certified bound) -> the hard gate C-RBH-POS rejects
+        # everything; nothing passes automatically. Options are then listed only in a REVIEW
+        # configuration (no RBH constraint, version says so): each needs clinician confirmation.
+        assert all(c.metrics["residual_bone_height_mm"] is None for c in decision_candidates)
+        assert all(
+            any("C-RBH-POS" in str(r) for r in reasons) for reasons in res_r16.rejected.values()
+        )
+        decision_cfg = DecisionConfig(
+            version=decision_cfg.version + "-REVIEW-RBH-UNKNOWN",
+            approved_by=reviewer,
+            constraints=tuple(c for c in decision_cfg.constraints if c.id != "C-RBH-POS"),
+            objectives=decision_cfg.objectives,
+        )
+        res_r16 = decide(decision_candidates, decision_cfg)
     assert not res_r16.no_feasible
     assert len(res_r16.pareto) >= 2
     assert len(res_r16.fronts) >= 2
@@ -1822,13 +1842,27 @@ def test_e2e_r16_maxillary_sinus_full_pipeline(
     assert any(row["axis_in_bone"] is False and row["width_mm"] is None for row in width_before)
     assert all(row["axis_in_bone"] is True and row["width_mm"] is not None for row in width_after)
 
-    rbh_val = float(selected_cand.metrics["residual_bone_height_mm"])
+    _rbh_raw = selected_cand.metrics["residual_bone_height_mm"]
+    # K11h (Owner A): UNKNOWN -> clinician hand measurement (synthetic stand-in = phantom truth), with a
+    # note saying the algorithm did NOT certify it; never a certified-looking number.
+    rbh_unknown = _rbh_raw is None
+    rbh_val = float(PS.GT_RBH_MM) if rbh_unknown else float(_rbh_raw)
     rbh_after_budget = round(rbh_val - SYNTH_ERROR_BUDGET_MM, 6)
     measurements_r16 = [
         {
-            "id": "m-r16-rbh",
+            "id": (
+                "m-r16-rbh" if not rbh_unknown else "m-r16-rbh đo tay mô phỏng (synthetic, reviewer tổng hợp), KHÔNG phải số chứng nhận"
+            ),
             "type": "residual_bone_height",
             "review_status": "approved",
+            **(
+                {
+                    "note": "UNKNOWN: chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận; "
+                    "giá trị là đo tay MÔ PHỎNG (synthetic, lấy từ phantom, reviewer tổng hợp), không phải cận chứng nhận của thuật toán"
+                }
+                if rbh_unknown
+                else {}
+            ),
             "unit": "mm",
             "value_mm": rbh_val,
             "error_budget_mm": SYNTH_ERROR_BUDGET_MM,
@@ -1898,6 +1932,7 @@ def test_e2e_r16_maxillary_sinus_full_pipeline(
             format_value(rbh_val, "mm"),
             total_vnd_str,
             "không đo được",
+            *(["UNKNOWN", "đo tay", "mô phỏng", "synthetic", "KHÔNG phải số chứng nhận"] if rbh_unknown else []),  # K11h: label must appear in the PDF
         ],
         monkeypatch=monkeypatch,
     )
