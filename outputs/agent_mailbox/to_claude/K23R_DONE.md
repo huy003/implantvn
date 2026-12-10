@@ -8,3 +8,10 @@
 - Đã kiểm đúng: trụ/nón/cầu UV khe thật 0.011-0.019 mm (KS), tolerance sai trong đáp án; mesh hở/đảo chiều/NaN/margin ngoài mesh/không phải cạnh/float/>=3/cận lưới đều raise.
 - Đề nghị (chưa sửa code): kiểm dấu (min signed d >= -tol_pen), chặn tol <= p*min_gap, bắt buộc/cảnh báo KS thay Dijkstra, kiểm cạnh mesh <= L/2 fail closed, so sánh thật bề dày tối thiểu.
 - Tái hiện: probe ở /private/tmp/claude-501/s/165320201330/scratchpad/k23_audit/ (p3b.py trụ so-le, p4.py icosphere, p6.py góc lồi, p2.py mesh thô, p8b.py bề dày, p9.py fail-closed) chạy bằng venv python.
+
+## R2 (re-audit 07cd3ba) - VERDICT: FAIL (certified_gap_error_bound_mm không bao được khe thật; H1-H2-M3-M4-L5 gốc đã đóng)
+- Đã đóng: `dijkstra` thuần bị cấm; trụ so-le/KS ok (thật 0.0135-0.019); icosphere margin zigzag raise (trắc địa < Euclid); mesh thô (cạnh 0.5-0.8 mm) raise; vai góc lồi raise (xuyên 0.039 > 0.03); góc lõm 90 độ raise; tol=5/0.15/0.2 bị chặn; margin 3 đỉnh raise; 2 thành phần raise. 246 mặt từ 199 ca ngẫu nhiên "ok": 0 vượt `max_penetration_mm`, 0 vượt `gap_tol_mm` (SDF giải tích độc lập, trụ/nón/elip/phình, 96-120 độ chia).
+- R2-1 (FAIL) cận chứng nhận sai: 129/246 mặt có khe thật > `certified_gap_error_bound_mm` (50 mặt vẫn vượt sau trừ 0.006 mm cho đa giác hóa), tối đa +0.026 mm (nón+bề dày: thật 0.034, cận 0.0079). Cận = sai số đo so với f nội suy + độ dốc x (w - Euclid); bỏ sót sai số nội suy tuyến tính f trên cạnh (gập tại g, g+L) và sai số lưới. Ngay trụ chuẩn dz 0.25: thật 0.0194, cận 0.0121.
+- R2-2 `max_edge_to_transition_ratio` không bị chặn trên: ratio=3-5 cho mesh dz 0.5-1.0 mm trả OK, khe thật lệch 0.052-0.108 mm (> tol 0.08 ở dz 0.8), cận báo 0.012.
+- R2-3 bề dày tối thiểu chỉ đảm bảo trong `gap_tol_mm` (a=0.3, T=0.6: thiếu 0.0655 < tol 0.08 vẫn OK); quá bảo thủ: trụ có margin cách mép lồi < ~1.4(g+L) bị raise "không tới được" (Euclid 0.47 < trắc địa 0.66 qua góc 90 độ), 39/240 ca raise.
+- Tái hiện: scratchpad/k23_audit/ (rnd.py + one.py + runall.sh 3000 3239, agg.py; coarse2.py; p3b/p4/p5/p6/p9/p8b). Đề nghị: cộng sai số nội suy O(h/L) vào cận hoặc chặn ratio <= 1 và đổi tên "certified"; chặn trên ratio.
