@@ -458,6 +458,27 @@ class GraftScenario:
             object.__setattr__(self, "planned_sinus_elevation_mm", elev)
 
 
+EXTRA_AXIS_SOURCE = "crown_pca"
+
+
+def _normalize_extra_axes(values: object) -> tuple[tuple[float, float, float], ...]:
+    """Chuẩn hóa ``extra_axes_lps``: mỗi phần tử là vector 3 hữu hạn, đơn vị (|n-1| <= 1e-3), rồi chuẩn hóa."""
+    if isinstance(values, (str, bytes)) or values is None:
+        raise PlannerError(f"SearchGridConfig.extra_axes_lps: phải là tuple các vector 3, nhận {values!r}")
+    try:
+        raw = list(values)  # type: ignore[call-overload]
+    except TypeError as exc:
+        raise PlannerError(f"SearchGridConfig.extra_axes_lps: phải là tuple các vector 3, nhận {values!r}") from exc
+    out: list[tuple[float, float, float]] = []
+    for i, ax in enumerate(raw):
+        vec = _require_vec3(ax, f"SearchGridConfig.extra_axes_lps[{i}]")
+        n = math.hypot(vec[0], vec[1], vec[2])
+        if not math.isfinite(n) or abs(n - 1.0) > 1e-3:
+            raise PlannerError(f"SearchGridConfig.extra_axes_lps[{i}]: phải là vector đơn vị (norm={n:.6g})")
+        out.append((vec[0] / n, vec[1] / n, vec[2] / n))
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class SearchGridConfig:
     """Lưới tìm kiếm rời rạc tất định quanh vị trí/trục phục hình lý tưởng.
@@ -473,6 +494,9 @@ class SearchGridConfig:
     max_candidates: int
     allowed_implant_kinds: tuple[str, ...] | None = None
     catalog_subset_refs: tuple[str, ...] | None = None
+    # K24: trục ứng viên bổ sung (vd. từ ``ivn.crown_axis``), mỗi trục ghép với MỌI offset (a,b,m), không nghiêng thêm.
+    # ``()`` = tắt, kết quả bit-identical với trước K24. Không bao giờ thay ``ideal_axis_lps``.
+    extra_axes_lps: tuple[tuple[float, float, float], ...] = ()
 
     def __post_init__(self) -> None:
         apical = _require_float_tuple(self.apical_offsets_mm, "SearchGridConfig.apical_offsets_mm")
@@ -502,6 +526,8 @@ class SearchGridConfig:
         object.__setattr__(self, "tilt_angles_deg", tilts)
         object.__setattr__(self, "tilt_azimuths_deg", azimuths)
         object.__setattr__(self, "max_candidates", max_cands)
+
+        object.__setattr__(self, "extra_axes_lps", _normalize_extra_axes(self.extra_axes_lps))
 
         if self.allowed_implant_kinds is not None:
             object.__setattr__(
@@ -752,6 +778,7 @@ class _PoseSpec:
     plan_axis_lps: tuple[float, float, float]
     prosthetic_angle_deg: float
     platform_offset_mm: float
+    source: str = "grid"
 
 
 @dataclass(frozen=True)
@@ -1086,6 +1113,35 @@ def _generate_poses(
                         )
                     )
                     pose_idx += 1
+    # K24: trục bổ sung (crown_pca) ghép với mọi offset, đặt SAU toàn bộ pose lưới (chỉ số pose cũ không đổi).
+    for extra in search_grid.extra_axes_lps:
+        e_dot = float(np.dot(np.asarray(extra, dtype=np.float64), a_hat))
+        if not e_dot > 1e-6:
+            raise PlannerError(
+                "SearchGridConfig.extra_axes_lps: trục bổ sung phải lệch < 90° so với ideal_axis_lps "
+                f"(cos={e_dot:.6g})"
+            )
+        axis_tuple = (float(extra[0]), float(extra[1]), float(extra[2]))
+        plan_axis = _plan_axis_normalized(axis_tuple)
+        ang_deg = float(angle_deg(plan_axis, prosthetic.ideal_axis_lps))
+        for da in search_grid.apical_offsets_mm:
+            for db in search_grid.buccolingual_offsets_mm:
+                for dm in search_grid.mesiodistal_offsets_mm:
+                    p = p0 + da * a_hat + db * b_hat + dm * m_hat
+                    p_tuple = (float(p[0]), float(p[1]), float(p[2]))
+                    offset_mm = float(math.dist(p_tuple, prosthetic.ideal_platform_lps))
+                    poses.append(
+                        _PoseSpec(
+                            pose_idx=pose_idx,
+                            platform_lps=p_tuple,
+                            axis_lps=axis_tuple,
+                            plan_axis_lps=plan_axis,
+                            prosthetic_angle_deg=ang_deg,
+                            platform_offset_mm=offset_mm,
+                            source=EXTRA_AXIS_SOURCE,
+                        )
+                    )
+                    pose_idx += 1
     return poses
 
 
@@ -1377,12 +1433,12 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
     b_hat, m_hat, a_hat = _build_local_basis(prosthetic)
     tilt_pairs = _build_unique_tilt_pairs(search_grid)
 
-    pose_count = (
+    offset_count = (
         len(search_grid.apical_offsets_mm)
         * len(search_grid.buccolingual_offsets_mm)
         * len(search_grid.mesiodistal_offsets_mm)
-        * len(tilt_pairs)
     )
+    pose_count = offset_count * len(tilt_pairs) + offset_count * len(search_grid.extra_axes_lps)
     catalog_count = len(catalog_items)
     scenario_count = len(scenario_entries)
     total_candidates = pose_count * catalog_count * scenario_count
@@ -1841,6 +1897,10 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
         "zero_ranking_enforced": True,
     }
     provenance["rbh_display_mm_by_pose_item"] = rbh_display_by_cand  # K11b: display only
+    if search_grid.extra_axes_lps:  # K24: chỉ thêm khóa khi bật, để mặc định bit-identical
+        provenance["pose_sources"] = {
+            str(p.pose_idx): p.source for p in poses if p.source != "grid"
+        }
     if config.safety is not None:
         provenance["safety_link_metrics"] = list(config.safety.enabled_metric_names())
 
