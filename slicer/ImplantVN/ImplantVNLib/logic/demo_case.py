@@ -146,6 +146,9 @@ class DemoCaseBundle:
     decision_result_dict: Dict[str, Any] = field(default_factory=dict)
     reviewer_id: str = ""
     notes: List[str] = field(default_factory=list)
+    # A10-01: tham số đo cho kiểm tra an toàn khi bác sĩ chỉnh tay (lấy từ config đã duyệt của ca
+    # + ProstheticTarget; rỗng = bundle cũ -> các số đo cần chúng báo UNKNOWN, không đoán).
+    measurement_params: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def title_vi(self) -> str:
@@ -372,6 +375,27 @@ def _build_cost(trace: Dict[str, Any], selected_id: str) -> Dict[str, Any]:
     }
 
 
+def _build_measurement_params(trace: Dict[str, Any]) -> Dict[str, Any]:
+    """Tham số đo của ca (config đã duyệt trong case JSON + hướng má–lưỡi của ProstheticTarget)."""
+    import json
+
+    params: Dict[str, Any] = {}
+    try:
+        data = json.loads(Path(trace["case_json_path"]).read_text(encoding="utf-8"))
+        cfg = data.get("config", {})
+        for key in ("error_budget_mm", "min_wall_mm", "config_source", "approved_by"):
+            if cfg.get(key) is not None:
+                params[key] = cfg[key]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    pro = trace.get("prosthetic")
+    if pro is not None:
+        params["bl_dir_lps"] = list(_tuple3(pro.buccolingual_dir_lps))
+        params["ideal_axis_lps"] = list(_tuple3(pro.ideal_axis_lps))
+        params["ideal_platform_lps"] = list(_tuple3(pro.ideal_platform_lps))
+    return params
+
+
 def build_bundle_from_pipeline(
     case_key: str,
     result: Dict[str, Any],
@@ -437,6 +461,7 @@ def build_bundle_from_pipeline(
         decision_result_dict=trace["decision_result"].to_dict(),
         reviewer_id=str(trace.get("reviewer", "")),
         notes=notes,
+        measurement_params=_build_measurement_params(trace),
     )
 
 

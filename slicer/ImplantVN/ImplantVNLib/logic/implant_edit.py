@@ -1,0 +1,1083 @@
+"""A10-01: bác sĩ chỉnh tay vị trí/kích thước implant ở Bước 7 (thuần Python; Slicer/Qt nạp lười).
+
+Lõi (headless-testable, KHÔNG có công thức lâm sàng mới):
+- :class:`EditPose` + phép hình học tối thiểu (xoay trục, ma trận cứng base->pose) để nối tay kéo của
+  Slicer (``vtkMRMLTransformNode``) với số đo.
+- :func:`evaluate_pose` chạy lại ĐÚNG các hàm đo của ``ivn`` (``ivn.decision.adapter.build_candidate``
+  cho khoảng cách ống/xoang/chân răng; ``ivn.geom.geometry.bone_wall_profile`` + ``width_profile``
+  cho thành xương; ``ivn.geom.batch.surface_containment_ratio``) rồi so với CÁC RÀNG BUỘC CÓ SẴN trong
+  config đã duyệt của ca (``DecisionConfig.constraints``) bằng ``ivn.decision.constraints.check``.
+  Không có ngưỡng mặc định: không có ràng buộc trong config = chỉ hiển thị số, không PASS/FAIL.
+- Fail closed: không tính được -> UNKNOWN (không bao giờ 0 hay PASS). K11 phương án A: RBH chứng nhận
+  = UNKNOWN ("bác sĩ đo tay xác nhận") và hàng RBH không bao giờ tự PASS.
+- :class:`PlacementEditor`: lịch sử hoàn tác, debounce, ghi version mới vào cổng duyệt
+  (``WorkflowGate.record_placement_edit``), "khôi phục đề xuất AI".
+
+100% PHANTOM TỔNG HỢP khi chạy ca demo — KHÔNG DÙNG LÂM SÀNG.
+"""
+from __future__ import annotations
+
+import dataclasses
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ivn.decision.adapter import AdapterError, AdapterMeasurementConfig, build_candidate
+from ivn.decision.constraints import check as check_constraint
+from ivn.decision.model import Candidate, DecisionError, ImplantPlan
+from ivn.geom.batch import surface_containment_ratio
+from ivn.geom.dicom_io import Volume
+from ivn.geom.geometry import (
+    Implant,
+    bone_wall_profile,
+    implant_surface_points,
+    width_profile,
+)
+from ivn.geom.grid import GeometryError, LabelMap
+from ivn.planner import MeasurementConfig
+
+from .demo_scene import build_implant_cylinder_mesh
+from .workflow_gate import WorkflowGateError
+
+ARTIFACT_ID = "implant_candidates"
+STEP_INDEX = 7
+LABEL_MANUAL_EDIT_VI = "bác sĩ chỉnh tay"
+LABEL_AI_RESTORE_VI = "khôi phục đề xuất AI"
+RBH_MANUAL_VI = "bác sĩ đo tay xác nhận"
+DEFAULT_DEBOUNCE_MS = 350
+
+PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
+_STATUS_VI = {PASS: "PASS (ĐẠT)", FAIL: "FAIL (KHÔNG ĐẠT)", UNKNOWN: "UNKNOWN (CHƯA XÁC ĐỊNH)"}
+
+# Tham số lấy mẫu hình học: mặc định của chính ``ivn.planner.MeasurementConfig`` (không phải ngưỡng lâm sàng).
+_MEAS_DEFAULTS = {f.name: f.default for f in dataclasses.fields(MeasurementConfig) if f.default is not dataclasses.MISSING}
+_DEPTH_STEP_MM = float(_MEAS_DEFAULTS["depth_sample_step_mm"])
+_SURFACE_STEP_MM = float(_MEAS_DEFAULTS["surface_step_mm"])
+_WIDTH_STEP_MM = float(_MEAS_DEFAULTS["width_step_mm"])
+_WIDTH_MAX_HALF_MM = float(_MEAS_DEFAULTS["width_max_half_mm"])
+
+_POS_TOL_MM = 1e-6
+_AXIS_TOL = 1e-9
+
+
+class PlacementEditError(RuntimeError):
+    """Chỉnh tay bị từ chối (fail closed): thiếu bác sĩ, bước khóa, hay dữ liệu không đủ."""
+
+
+# ---------------------------------------------------------------------------
+# Hình học tối thiểu (đáp án giải tích ở tests/test_implant_edit.py)
+# ---------------------------------------------------------------------------
+
+
+def _unit(v: Sequence[float]) -> np.ndarray:
+    a = np.asarray(v, dtype=float)
+    n = float(np.linalg.norm(a))
+    if not math.isfinite(n) or n < 1e-12:
+        raise PlacementEditError("Trục implant suy biến (độ dài 0)")
+    return a / n
+
+
+def perpendicular_basis(axis: Sequence[float]) -> Tuple[np.ndarray, np.ndarray]:
+    """Hai vector đơn vị (u, v) trực giao với ``axis`` (cùng quy ước với ``build_implant_cylinder_mesh``)."""
+    a = _unit(axis)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = ref - a * float(np.dot(ref, a))
+    u /= np.linalg.norm(u)
+    v = np.cross(a, u)
+    return u, v
+
+
+def tilt_axis(axis0: Sequence[float], theta_deg: float, phi_deg: float) -> np.ndarray:
+    """Trục nghiêng ``theta`` độ so với ``axis0``, hướng nghiêng ``phi`` độ trong mặt phẳng (u, v)."""
+    a0 = _unit(axis0)
+    u, v = perpendicular_basis(a0)
+    th, ph = math.radians(theta_deg), math.radians(phi_deg)
+    return _unit(math.cos(th) * a0 + math.sin(th) * (math.cos(ph) * u + math.sin(ph) * v))
+
+
+def axis_tilt_deg(axis0: Sequence[float], axis: Sequence[float]) -> Tuple[float, float]:
+    """Nghịch đảo của :func:`tilt_axis`: ``(theta, phi)`` độ; ``phi = 0`` khi ``theta`` ~ 0."""
+    a0, a = _unit(axis0), _unit(axis)
+    u, v = perpendicular_basis(a0)
+    c = max(-1.0, min(1.0, float(np.dot(a, a0))))
+    theta = math.degrees(math.acos(c))
+    pu, pv = float(np.dot(a, u)), float(np.dot(a, v))
+    if math.hypot(pu, pv) < 1e-12:
+        return theta, 0.0
+    return theta, math.degrees(math.atan2(pv, pu))
+
+
+def rotation_between(a: Sequence[float], b: Sequence[float]) -> np.ndarray:
+    """Ma trận quay 3x3 nhỏ nhất đưa hướng ``a`` về hướng ``b`` (Rodrigues; xử lý a ~ -b)."""
+    ua, ub = _unit(a), _unit(b)
+    c = float(np.dot(ua, ub))
+    if c > 1.0 - 1e-12:
+        return np.eye(3)
+    if c < -1.0 + 1e-12:
+        u, _v = perpendicular_basis(ua)
+        return 2.0 * np.outer(u, u) - np.eye(3)  # quay 180 độ quanh u (u vuông góc a)
+    v = np.cross(ua, ub)
+    k = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+    return np.eye(3) + k + (k @ k) / (1.0 + c)
+
+
+@dataclass(frozen=True)
+class EditPose:
+    """Implant một răng: platform, trục (platform -> apex, đơn vị), đường kính, chiều dài (CBCT_LPS, mm)."""
+
+    platform_lps: Tuple[float, float, float]
+    axis_lps: Tuple[float, float, float]
+    diameter_mm: float
+    length_mm: float
+    catalog_ref: Optional[str] = None
+    graft_type: str = "none"
+
+    def __post_init__(self) -> None:
+        plat = tuple(float(x) for x in self.platform_lps)
+        ax = tuple(float(x) for x in _unit(self.axis_lps))
+        if len(plat) != 3 or not all(math.isfinite(x) for x in plat):
+            raise PlacementEditError("Vị trí platform phải gồm 3 số hữu hạn")
+        d, ln = float(self.diameter_mm), float(self.length_mm)
+        if not (math.isfinite(d) and math.isfinite(ln) and d > 0.0 and ln > 0.0):
+            raise PlacementEditError("Đường kính và chiều dài phải là số hữu hạn > 0")
+        object.__setattr__(self, "platform_lps", plat)
+        object.__setattr__(self, "axis_lps", ax)
+        object.__setattr__(self, "diameter_mm", d)
+        object.__setattr__(self, "length_mm", ln)
+
+    @property
+    def apex_lps(self) -> Tuple[float, float, float]:
+        p, a = np.asarray(self.platform_lps), np.asarray(self.axis_lps)
+        t = p + a * self.length_mm
+        return (float(t[0]), float(t[1]), float(t[2]))
+
+    @classmethod
+    def from_pose(cls, pose: Any) -> "EditPose":
+        """Từ ``ImplantPose`` / ``OptionRow`` của bundle (có platform_lps, axis_lps, diameter_mm, length_mm...)."""
+        return cls(
+            tuple(pose.platform_lps),
+            tuple(pose.axis_lps),
+            float(pose.diameter_mm),
+            float(pose.length_mm),
+            getattr(pose, "catalog_ref", None),
+            str(getattr(pose, "graft_type", "none")),
+        )
+
+    def same_as(self, other: "EditPose", *, pos_tol_mm: float = _POS_TOL_MM) -> bool:
+        return (
+            float(np.linalg.norm(np.subtract(self.platform_lps, other.platform_lps))) <= pos_tol_mm
+            and float(np.linalg.norm(np.subtract(self.axis_lps, other.axis_lps))) <= 1e-7
+            and abs(self.diameter_mm - other.diameter_mm) <= 1e-9
+            and abs(self.length_mm - other.length_mm) <= 1e-9
+            and self.catalog_ref == other.catalog_ref
+        )
+
+    def replaced(self, **changes: Any) -> "EditPose":
+        return dataclasses.replace(self, **changes)
+
+    def to_plan(self, kind: str = "custom") -> ImplantPlan:
+        return ImplantPlan(
+            implant_kind=kind,
+            diameter_mm=self.diameter_mm,
+            length_mm=self.length_mm,
+            platform_lps=self.platform_lps,
+            axis_lps=self.axis_lps,
+            graft_type=self.graft_type,
+            catalog_ref=self.catalog_ref,
+        )
+
+    def summary_vi(self) -> str:
+        p, a = self.platform_lps, self.axis_lps
+        return (
+            f"D{self.diameter_mm:.2f} x L{self.length_mm:.2f} mm; platform LPS "
+            f"({p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f}); trục ({a[0]:.3f}, {a[1]:.3f}, {a[2]:.3f})"
+        )
+
+
+def transform_between(base: EditPose, target: EditPose) -> np.ndarray:
+    """Ma trận cứng 4x4 (LPS) đưa ``base`` về ``target`` (platform -> platform, trục -> trục)."""
+    rot = rotation_between(base.axis_lps, target.axis_lps)
+    m = np.eye(4)
+    m[:3, :3] = rot
+    m[:3, 3] = np.asarray(target.platform_lps) - rot @ np.asarray(base.platform_lps)
+    return m
+
+
+def apply_transform(m_lps: np.ndarray, base: EditPose) -> EditPose:
+    """Pose sau khi áp ma trận cứng ``m_lps`` (LPS) lên ``base``; D, L, catalog giữ nguyên."""
+    m = np.asarray(m_lps, dtype=float)
+    if m.shape != (4, 4) or not np.all(np.isfinite(m)):
+        raise PlacementEditError("Ma trận biến đổi phải là 4x4 hữu hạn")
+    rot = m[:3, :3]
+    if not np.allclose(rot.T @ rot, np.eye(3), atol=1e-4) or abs(np.linalg.det(rot) - 1.0) > 1e-4:
+        raise PlacementEditError("Biến đổi không cứng (có scale/shear): từ chối")
+    plat = rot @ np.asarray(base.platform_lps) + m[:3, 3]
+    axis = rot @ np.asarray(base.axis_lps)
+    return base.replaced(platform_lps=tuple(float(x) for x in plat), axis_lps=tuple(float(x) for x in axis))
+
+
+# ---------------------------------------------------------------------------
+# Bối cảnh + báo cáo an toàn
+# ---------------------------------------------------------------------------
+
+LABELS_VI: Dict[str, str] = {
+    "clearance_canal_mm": "Khoảng cách tới ống thần kinh",
+    "clearance_canal_effective_mm": "Khoảng cách tới ống thần kinh (sau sai số)",
+    "collision_canal": "Va chạm ống thần kinh",
+    "clearance_root_mm": "Khoảng cách tới chân răng kề",
+    "clearance_root_effective_mm": "Khoảng cách tới chân răng kề (sau sai số)",
+    "collision_root": "Va chạm chân răng kề",
+    "clearance_sinus_mm": "Khoảng cách tới đáy xoang",
+    "clearance_sinus_effective_mm": "Khoảng cách tới đáy xoang (sau sai số)",
+    "collision_sinus": "Chạm/thủng đáy xoang",
+    "residual_bone_height_mm": "Chiều cao xương còn lại (RBH chứng nhận)",
+    "sinus_lift_mm": "Mức nâng xoang (cận trên)",
+    "min_bone_wall_mm": "Thành xương tối thiểu (thủng vỏ xương nếu âm)",
+    "min_bone_wall_effective_mm": "Thành xương tối thiểu (sau sai số)",
+    "buccal_wall_mm": "Thành xương phía ngoài",
+    "lingual_wall_mm": "Thành xương phía trong",
+    "bone_containment_ratio": "Tỷ lệ bề mặt implant nằm trong xương",
+    "min_ridge_width_mm": "Bề rộng sống hàm tối thiểu",
+    "max_width_deficit_mm": "Thiếu hụt bề rộng tối đa",
+    "in_catalog": "Kích thước thuộc catalog",
+}
+_UNIT = {"collision_canal": "", "collision_root": "", "collision_sinus": "", "in_catalog": "", "bone_containment_ratio": ""}
+
+
+@dataclass(frozen=True)
+class CheckRow:
+    """Một dòng kết quả kiểm tra an toàn."""
+
+    key: str
+    label_vi: str
+    value: Any
+    status: str
+    threshold_vi: str
+    reason_vi: str
+    gating: bool
+
+    def line_vi(self) -> str:
+        val = "không tính được" if self.value is None else _fmt_value(self.key, self.value)
+        parts = [f"[{_STATUS_VI[self.status]}] {self.label_vi}: {val}"]
+        if self.threshold_vi:
+            parts.append(f"(ngưỡng config: {self.threshold_vi})")
+        if self.reason_vi:
+            parts.append(f"— {self.reason_vi}")
+        if not self.gating:
+            parts.append("[chỉ tham khảo]")
+        return " ".join(parts)
+
+
+def _fmt_value(key: str, value: Any) -> str:
+    if isinstance(value, (bool, np.bool_)):
+        return "CÓ" if value else "không"
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        f = float(value)
+        if not math.isfinite(f):
+            return "không tính được"
+        return f"{f:.3f}" if key == "bone_containment_ratio" else f"{f:.2f} mm"
+    return str(value)
+
+
+@dataclass(frozen=True)
+class SafetyReport:
+    """Kết quả kiểm tra an toàn cho một pose: từng dòng + kết luận (fail closed)."""
+
+    rows: Tuple[CheckRow, ...]
+    verdict: str
+    metrics: Dict[str, Any]
+    reasons: Dict[str, str]
+
+    @property
+    def verdict_vi(self) -> str:
+        return _STATUS_VI[self.verdict]
+
+    def lines_vi(self) -> List[str]:
+        return [f"KẾT LUẬN: {self.verdict_vi}"] + [r.line_vi() for r in self.rows]
+
+    def row(self, key: str) -> Optional[CheckRow]:
+        return next((r for r in self.rows if r.key == key), None)
+
+
+@dataclass
+class EditContext:
+    """Dữ liệu cố định của ca để đo lại: volume, mask, ràng buộc + tham số đo từ config đã duyệt."""
+
+    volume: Volume
+    masks: Dict[str, LabelMap]
+    graft_bone: Optional[LabelMap]
+    constraints: Tuple[Any, ...]
+    pathway: str
+    error_budget_mm: Optional[float]
+    min_wall_mm: Optional[float]
+    bl_dir_lps: Optional[Tuple[float, float, float]]
+    catalog: Tuple[Any, ...] = ()
+    notes: List[str] = field(default_factory=list)
+
+    @classmethod
+    def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = ()) -> "EditContext":
+        """Dựng từ ``DemoCaseBundle``; tham số đo lấy từ ``bundle.measurement_params`` (config đã duyệt)."""
+        if getattr(bundle, "is_real", False):
+            raise PlacementEditError("Ca thật: chưa có đủ dữ liệu (mask/ràng buộc) để chỉnh tay và kiểm tra an toàn")
+        affine = np.asarray(bundle.volume_affine_lps, dtype=float)
+        data = np.asarray(bundle.volume_data, dtype=np.float32)
+        spacing = tuple(float(np.linalg.norm(affine[:3, i])) for i in range(3))
+        vol = Volume(data=data, affine=affine, spacing=spacing, series_uid="ivn-edit-bundle", provenance={})
+        masks: Dict[str, LabelMap] = {}
+        for key, mask in bundle.masks.items():
+            masks[key] = LabelMap(np.asarray(mask.data, dtype=bool), np.asarray(mask.affine_ijk_to_lps, dtype=float))
+        graft = masks.pop("planned_graft", None)
+        graft_bone = None
+        if graft is not None and "bone" in masks:
+            graft_bone = LabelMap(masks["bone"].data | graft.data, masks["bone"].affine)
+        params = dict(getattr(bundle, "measurement_params", {}) or {})
+        bl = params.get("bl_dir_lps")
+        ctx = cls(
+            volume=vol,
+            masks=masks,
+            graft_bone=graft_bone,
+            constraints=tuple(bundle.decision_config.constraints),
+            pathway=str(bundle.pathway),
+            error_budget_mm=_opt_float(params.get("error_budget_mm")),
+            min_wall_mm=_opt_float(params.get("min_wall_mm")),
+            bl_dir_lps=None if bl is None else (float(bl[0]), float(bl[1]), float(bl[2])),
+            catalog=tuple(catalog),
+        )
+        for name, val in (("error_budget_mm", ctx.error_budget_mm), ("min_wall_mm", ctx.min_wall_mm), ("bl_dir_lps", ctx.bl_dir_lps)):
+            if val is None:
+                ctx.notes.append(f"thiếu tham số đo {name} trong config của ca -> các số đo phụ thuộc báo UNKNOWN")
+        return ctx
+
+    def catalog_ref_for(self, diameter_mm: float, length_mm: float) -> Optional[str]:
+        for item in self.catalog:
+            if abs(float(item.diameter_mm) - diameter_mm) < 1e-6 and abs(float(item.length_mm) - length_mm) < 1e-6:
+                return str(item.ref)
+        return None
+
+    def kind_for(self, catalog_ref: Optional[str]) -> str:
+        for item in self.catalog:
+            if catalog_ref is not None and item.ref == catalog_ref:
+                return str(item.kind)
+        return "custom"
+
+
+def _opt_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _sampling_depths(length_mm: float, step_mm: float) -> List[float]:
+    n = int(math.floor(length_mm / step_mm))
+    depths = [i * step_mm for i in range(n + 1) if i * step_mm < length_mm - 1e-9]
+    depths.append(float(length_mm))
+    return depths
+
+
+def _perp_dummy(axis: Sequence[float]) -> Tuple[float, float, float]:
+    u, _ = perpendicular_basis(axis)
+    return (float(u[0]), float(u[1]), float(u[2]))
+
+
+def _walls_and_containment(
+    ctx: EditContext, pose: EditPose, metrics: Dict[str, Any], reasons: Dict[str, str]
+) -> None:
+    """Thành xương + tỷ lệ chứa trong xương: cùng công thức/hàm với ``ivn.planner`` (bone_wall_profile...)."""
+    keys = ("buccal_wall_mm", "lingual_wall_mm", "min_bone_wall_mm", "min_bone_wall_effective_mm", "bone_containment_ratio")
+    for k in keys:
+        metrics[k] = None
+    bone = ctx.graft_bone if (pose.graft_type != "none" and ctx.graft_bone is not None) else ctx.masks.get("bone")
+    if bone is None or not bool(bone.data.any()):
+        for k in keys:
+            reasons[k] = "thiếu mask xương"
+        return
+    imp = Implant(entry_lps=pose.platform_lps, apex_lps=pose.apex_lps, diameter_mm=pose.diameter_mm, catalog_ref=pose.catalog_ref)
+    vol = ctx.volume
+    try:
+        surf = implant_surface_points(imp, step_mm=_SURFACE_STEP_MM)
+        ijk = vol.lps_to_index(surf)
+    except (GeometryError, ValueError) as exc:
+        for k in keys:
+            reasons[k] = "không dựng được bề mặt implant: %s" % exc
+        return
+    nk, nj, ni = vol.data.shape
+    shape_ijk = np.array([ni, nj, nk], dtype=float)
+    if not bool(np.all(ijk >= 0.0) and np.all(ijk <= shape_ijk - 1.0)):
+        for k in keys:
+            reasons[k] = "implant nằm (một phần) ngoài phạm vi ảnh CBCT"
+        return
+    try:
+        metrics["bone_containment_ratio"] = float(surface_containment_ratio(bone, vol, imp, ijk_pts=ijk))
+    except GeometryError as exc:
+        reasons["bone_containment_ratio"] = str(exc)
+    if ctx.bl_dir_lps is None or ctx.error_budget_mm is None:
+        for k in keys[:4]:
+            reasons[k] = "thiếu hướng má-lưỡi hoặc sai số đo trong config của ca"
+        return
+    depths = _sampling_depths(imp.length_mm, _DEPTH_STEP_MM)
+    try:
+        rows = bone_wall_profile(bone, vol, imp, ctx.bl_dir_lps, depths, step_mm=_WIDTH_STEP_MM, max_half_mm=_WIDTH_MAX_HALF_MM)
+        if not rows or any(
+            r.get("axis_in_bone") is False
+            or r["buccal_bone_mm"] is None
+            or r["lingual_bone_mm"] is None
+            or r["buccal_wall_mm"] is None
+            or r["lingual_wall_mm"] is None
+            or r["min_wall_mm"] is None
+            for r in rows
+        ):
+            raise GeometryError("trục implant ra ngoài xương hoặc thiếu thành xương ở một độ sâu")
+        prof = width_profile(bone, vol, imp, ctx.bl_dir_lps, depths, step_mm=_WIDTH_STEP_MM, max_half_mm=_WIDTH_MAX_HALF_MM)
+        if any(r["width_mm"] is None or r.get("axis_in_bone") is False for r in prof):
+            raise GeometryError("không đo được bề rộng xương ở một độ sâu")
+    except GeometryError as exc:
+        for k in keys[:4]:
+            reasons[k] = "không đo được thành xương: %s" % exc
+        return
+    radius = 0.5 * pose.diameter_mm
+    buccal = float(round(min(float(r["buccal_bone_mm"]) for r in rows) - radius, 3) + 0.0)
+    lingual = float(round(min(float(r["lingual_bone_mm"]) for r in rows) - radius, 3) + 0.0)
+    wall = float(min(buccal, lingual))
+    metrics["buccal_wall_mm"] = buccal
+    metrics["lingual_wall_mm"] = lingual
+    metrics["min_bone_wall_mm"] = wall
+    metrics["min_bone_wall_effective_mm"] = float(round(wall - ctx.error_budget_mm, 6) + 0.0)
+
+
+def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Đo mọi metric an toàn cho ``pose``. Giá trị ``None`` = không tính được (lý do ở dict thứ hai)."""
+    metrics: Dict[str, Any] = {}
+    reasons: Dict[str, str] = {}
+    plan = pose.to_plan(ctx.kind_for(pose.catalog_ref))
+
+    names: List[str] = ["in_catalog"]
+    if "mandibular_canal" in ctx.masks:
+        names += ["clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal"]
+    if "adjacent_roots" in ctx.masks:
+        names += ["clearance_root_mm", "clearance_root_effective_mm", "collision_root"]
+    if ctx.pathway == "maxilla" or "maxillary_sinus" in ctx.masks:
+        names += ["clearance_sinus_mm", "clearance_sinus_effective_mm", "collision_sinus", "residual_bone_height_mm", "sinus_lift_mm"]
+    if ctx.bl_dir_lps is not None and ctx.min_wall_mm is not None:
+        names += ["min_ridge_width_mm", "max_width_deficit_mm"]
+
+    if ctx.error_budget_mm is None or ctx.min_wall_mm is None:
+        for n in names:
+            metrics[n] = True if n == "in_catalog" and pose.catalog_ref else (False if n == "in_catalog" else None)
+            if metrics[n] is None:
+                reasons[n] = "thiếu error_budget_mm/min_wall_mm trong config của ca"
+    else:
+        bl = ctx.bl_dir_lps if ctx.bl_dir_lps is not None else _perp_dummy(pose.axis_lps)
+        try:
+            acfg = AdapterMeasurementConfig(
+                error_budget_mm=ctx.error_budget_mm,
+                min_wall_mm=ctx.min_wall_mm,
+                bl_dir_lps=bl,
+                depths_mm=tuple(_sampling_depths(pose.length_mm, _DEPTH_STEP_MM)),
+            )
+            cand = build_candidate(
+                "ivn-edit",
+                plan,
+                ctx.volume,
+                dict(ctx.masks),
+                metric_names=tuple(names),
+                config=acfg,
+                site_fdi=None,
+            )
+            metrics.update(cand.metrics)
+            for n in names:
+                if metrics.get(n) is None:
+                    reasons[n] = "không đo được (implant ngoài ảnh, mask thiếu/rỗng hoặc không chứng nhận được)"
+        except (AdapterError, GeometryError, DecisionError, ValueError) as exc:
+            for n in names:
+                metrics[n] = False if n == "in_catalog" and not pose.catalog_ref else (True if n == "in_catalog" else None)
+                if metrics[n] is None:
+                    reasons[n] = "lỗi đo: %s" % exc
+
+    _walls_and_containment(ctx, pose, metrics, reasons)
+    return metrics, reasons
+
+
+def _threshold_text(cons: Any) -> str:
+    return f"{cons.op} {cons.value}"
+
+
+def evaluate_pose(ctx: EditContext, pose: EditPose) -> SafetyReport:
+    """Đo lại + so với ràng buộc của config. PASS/FAIL/UNKNOWN; không ngưỡng mặc định; fail closed."""
+    metrics, reasons = measure_pose(ctx, pose)
+    plan = pose.to_plan(ctx.kind_for(pose.catalog_ref))
+    cand = Candidate(id="ivn-edit", plan=plan, metrics=dict(metrics))
+    rows: List[CheckRow] = []
+    seen: set = set()
+    for cons in ctx.constraints:
+        key = cons.metric
+        seen.add(key)
+        label = LABELS_VI.get(key, key)
+        if key not in metrics:
+            rows.append(CheckRow(key, label, None, UNKNOWN, _threshold_text(cons), "chưa tính lại được ở chế độ chỉnh tay", True))
+            continue
+        value = metrics[key]
+        if value is None:
+            rows.append(CheckRow(key, label, None, UNKNOWN, _threshold_text(cons), reasons.get(key, "không tính được"), True))
+            continue
+        violation = check_constraint(cand, cons)
+        if violation is None:
+            rows.append(CheckRow(key, label, value, PASS, _threshold_text(cons), "", True))
+        else:
+            rows.append(CheckRow(key, label, value, FAIL, _threshold_text(cons), violation, True))
+
+    # K11 phương án A: RBH chứng nhận = UNKNOWN; không bao giờ tự PASS, kể cả khi mọi thứ khác đạt.
+    if "residual_bone_height_mm" in metrics:
+        rbh = metrics["residual_bone_height_mm"]
+        cons_rbh = [c for c in ctx.constraints if c.metric == "residual_bone_height_mm"]
+        rows = [r for r in rows if r.key != "residual_bone_height_mm"]
+        if rbh is not None and cons_rbh and check_constraint(cand, cons_rbh[0]) is not None:
+            rows.append(CheckRow("residual_bone_height_mm", LABELS_VI["residual_bone_height_mm"], rbh, FAIL, _threshold_text(cons_rbh[0]), "cận dưới RBH vi phạm ngưỡng config", True))
+        else:
+            rows.append(
+                CheckRow(
+                    "residual_bone_height_mm",
+                    LABELS_VI["residual_bone_height_mm"],
+                    rbh,
+                    UNKNOWN,
+                    "" if not cons_rbh else _threshold_text(cons_rbh[0]),
+                    "RBH chưa được chứng nhận: " + RBH_MANUAL_VI,
+                    True,
+                )
+            )
+        if "sinus_lift_mm" in metrics:  # phụ thuộc RBH: không tự PASS
+            rows.append(CheckRow("sinus_lift_mm", LABELS_VI["sinus_lift_mm"], metrics["sinus_lift_mm"], UNKNOWN, "", "phụ thuộc RBH: " + RBH_MANUAL_VI, False))
+
+    # Số đo tham khảo (không có ràng buộc trong config -> không PASS/FAIL, không tính vào kết luận).
+    for key in (
+        "clearance_canal_effective_mm",
+        "clearance_root_effective_mm",
+        "clearance_sinus_effective_mm",
+        "min_bone_wall_effective_mm",
+        "bone_containment_ratio",
+        "min_ridge_width_mm",
+        "max_width_deficit_mm",
+    ):
+        if key in seen or key not in metrics:
+            continue
+        rows.append(CheckRow(key, LABELS_VI.get(key, key), metrics[key], UNKNOWN, "", "chưa có ngưỡng trong config: chỉ hiển thị số" if metrics[key] is not None else reasons.get(key, "không tính được"), False))
+
+    gating = [r for r in rows if r.gating]
+    if not gating:
+        verdict = UNKNOWN  # không có ràng buộc nào để kết luận -> không PASS
+    elif any(r.status == FAIL for r in gating):
+        verdict = FAIL
+    elif any(r.status == UNKNOWN for r in gating):
+        verdict = UNKNOWN
+    else:
+        verdict = PASS
+    return SafetyReport(tuple(rows), verdict, dict(metrics), dict(reasons))
+
+
+# ---------------------------------------------------------------------------
+# Debounce + bộ điều khiển chỉnh tay
+# ---------------------------------------------------------------------------
+
+
+class Debouncer:
+    """Gộp nhiều thay đổi liên tiếp thành MỘT lần gọi sau ``delay_ms``.
+
+    ``timer_factory()`` trả đối tượng kiểu ``QTimer`` (``setSingleShot``, ``timeout.connect``, ``start``,
+    ``stop``): Qt thật trong Slicer, bản giả trong test. Không có factory -> chạy ngay (đồng bộ).
+    """
+
+    def __init__(self, callback: Callable[[], None], delay_ms: int = DEFAULT_DEBOUNCE_MS, timer_factory: Optional[Callable[[], Any]] = None) -> None:
+        self._callback = callback
+        self.delay_ms = int(delay_ms)
+        self._timer = None
+        if timer_factory is not None:
+            self._timer = timer_factory()
+            self._timer.setSingleShot(True)
+            self._timer.timeout.connect(self._fire)
+        self.pending = False
+
+    def schedule(self) -> None:
+        self.pending = True
+        if self._timer is None:
+            self._fire()
+        else:
+            self._timer.start(self.delay_ms)
+
+    def _fire(self) -> None:
+        if not self.pending:
+            return
+        self.pending = False
+        self._callback()
+
+    def flush(self) -> None:
+        if self.pending:
+            if self._timer is not None:
+                self._timer.stop()
+            self._fire()
+
+    def cancel(self) -> None:
+        self.pending = False
+        if self._timer is not None:
+            self._timer.stop()
+
+
+@dataclass(frozen=True)
+class EditLedgerEntry:
+    """Một dòng lịch sử phiên bản chỉnh tay."""
+
+    version: int
+    label_vi: str
+    actor: str
+    time_iso: str
+    pose_vi: str
+    verdict: str
+
+    def line_vi(self) -> str:
+        return f"v{self.version} | {self.label_vi} | {self.actor} | {self.time_iso} | {self.pose_vi} | an toàn: {self.verdict}"
+
+
+class PlacementEditor:
+    """Điều khiển chỉnh tay: pose hiện tại, hoàn tác, debounce kiểm an toàn, ghi version vào cổng duyệt.
+
+    ``scene``: bộ nối cảnh (tùy chọn) với ``show_pose(pose, rebuild)``, ``dispose()``; cảnh gọi ngược
+    :meth:`on_scene_transform` khi bác sĩ kéo tay 3D/MPR.
+    """
+
+    def __init__(
+        self,
+        ctx: EditContext,
+        gate: Any,
+        ai_pose: EditPose,
+        *,
+        actor_provider: Callable[[], str],
+        step_available: Callable[[int], bool],
+        scene: Any = None,
+        timer_factory: Optional[Callable[[], Any]] = None,
+        delay_ms: int = DEFAULT_DEBOUNCE_MS,
+        on_change: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self.ctx = ctx
+        self.gate = gate
+        self.ai_pose = ai_pose
+        self.scene = scene
+        self._actor_provider = actor_provider
+        self._step_available = step_available
+        self._on_change = on_change
+        self.current_pose = ai_pose
+        self._committed = ai_pose
+        self._history: List[EditPose] = [ai_pose]
+        self.ledger: List[EditLedgerEntry] = []
+        self.last_report: Optional[SafetyReport] = None
+        self.report_pose: Optional[EditPose] = None
+        self.last_error: str = ""
+        self._debounce = Debouncer(self._settle, delay_ms, timer_factory)
+        if scene is not None:
+            scene.attach(self)
+            scene.show_pose(ai_pose, rebuild=True)
+        self.last_report = evaluate_pose(ctx, ai_pose)
+        self.report_pose = ai_pose
+
+    # --- trạng thái ---------------------------------------------------
+    @property
+    def pending(self) -> bool:
+        return self._debounce.pending
+
+    @property
+    def is_edited(self) -> bool:
+        return not self._committed.same_as(self.ai_pose)
+
+    @property
+    def report_is_current(self) -> bool:
+        return (
+            not self.pending
+            and self.last_report is not None
+            and self.report_pose is not None
+            and self.report_pose.same_as(self.current_pose)
+        )
+
+    def can_undo(self) -> bool:
+        return len(self._history) > 1
+
+    def edit_blocker(self) -> Optional[str]:
+        """Lý do KHÔNG được chỉnh (None = được). Fail closed: cần bác sĩ có mã và Bước 7 đã mở khóa."""
+        if not self._step_available(STEP_INDEX):
+            return "Bước 7 đang khóa: duyệt các bước trước (1-6) rồi mới chỉnh implant"
+        try:
+            from .workflow_gate import assert_human_clinician
+
+            assert_human_clinician(self._actor_provider(), action="chỉnh sửa")
+        except WorkflowGateError:
+            return "Nhập mã bác sĩ vào ô 'Bác sĩ thực hiện' trước khi chỉnh implant"
+        return None
+
+    def approval_blocker(self) -> Optional[str]:
+        """Lý do chặn nút 'Duyệt' Bước 7 (None = không chặn). FAIL hoặc chưa kiểm xong -> chặn."""
+        if self.pending or not self.report_is_current:
+            return "Kiểm tra an toàn sau chỉnh tay chưa chạy xong: chờ kết quả rồi mới duyệt"
+        if self.last_report is not None and self.last_report.verdict == FAIL and self.is_edited:
+            return "Vị trí chỉnh tay đang KHÔNG ĐẠT kiểm tra an toàn (FAIL): không duyệt; chỉnh lại hoặc khôi phục đề xuất AI"
+        return None
+
+    # --- thao tác chỉnh ----------------------------------------------
+    def _require_allowed(self) -> str:
+        reason = self.edit_blocker()
+        if reason is not None:
+            self.last_error = reason
+            raise PlacementEditError(reason)
+        self.last_error = ""
+        return self._actor_provider().strip()
+
+    def _apply(self, new_pose: EditPose, *, from_scene: bool = False, rebuild: bool = False) -> None:
+        self._require_allowed()
+        if new_pose.same_as(self.current_pose):
+            return
+        self.current_pose = new_pose
+        if self.scene is not None and not from_scene:
+            self.scene.show_pose(new_pose, rebuild=rebuild)
+        self._debounce.schedule()
+        if self._on_change is not None:
+            self._on_change()
+
+    def set_platform(self, xyz: Sequence[float]) -> None:
+        self._apply(self.current_pose.replaced(platform_lps=tuple(float(x) for x in xyz)))
+
+    def set_tip(self, xyz: Sequence[float]) -> None:
+        """Đặt đỉnh (apex): xoay trục về phía điểm này, giữ platform và chiều dài."""
+        direction = np.asarray([float(x) for x in xyz]) - np.asarray(self.current_pose.platform_lps)
+        self._apply(self.current_pose.replaced(axis_lps=tuple(_unit(direction))))
+
+    def set_tilt(self, theta_deg: float, phi_deg: float) -> None:
+        """Nghiêng trục ``theta`` độ (hướng ``phi``) so với trục đề xuất AI; giữ platform."""
+        self._apply(self.current_pose.replaced(axis_lps=tuple(tilt_axis(self.ai_pose.axis_lps, theta_deg, phi_deg))))
+
+    def tilt_deg(self) -> Tuple[float, float]:
+        return axis_tilt_deg(self.ai_pose.axis_lps, self.current_pose.axis_lps)
+
+    def set_size(self, diameter_mm: float, length_mm: float) -> None:
+        """Đổi đường kính/chiều dài: dựng lại mô hình. Khớp catalog -> gắn ``catalog_ref``; không khớp -> None."""
+        ref = self.ctx.catalog_ref_for(float(diameter_mm), float(length_mm))
+        self._apply(self.current_pose.replaced(diameter_mm=float(diameter_mm), length_mm=float(length_mm), catalog_ref=ref), rebuild=True)
+
+    def pick_catalog(self, ref: str) -> None:
+        for item in self.ctx.catalog:
+            if item.ref == ref:
+                self._apply(
+                    self.current_pose.replaced(diameter_mm=float(item.diameter_mm), length_mm=float(item.length_mm), catalog_ref=str(item.ref)),
+                    rebuild=True,
+                )
+                return
+        raise PlacementEditError(f"Không có hàng catalog {ref!r}")
+
+    def on_scene_transform(self, m_lps: np.ndarray) -> None:
+        """Gọi khi bác sĩ kéo/xoay tay 3D/MPR: ``m_lps`` là biến đổi (LPS) áp lên pose gốc của mô hình."""
+        base = self.scene.base_pose
+        self._apply(apply_transform(m_lps, base), from_scene=True)
+
+    # --- debounce: đo lại + ghi version ------------------------------
+    def flush(self) -> None:
+        """Chạy ngay phần kiểm an toàn đang chờ debounce (dùng cho test/hoàn tác)."""
+        self._debounce.flush()
+
+    def _settle(self) -> None:
+        pose = self.current_pose
+        self.last_report = evaluate_pose(self.ctx, pose)
+        self.report_pose = pose
+        if not pose.same_as(self._committed):
+            self._commit(pose, self.last_report)
+        if self._on_change is not None:
+            self._on_change()
+
+    def _commit(self, pose: EditPose, report: SafetyReport) -> None:
+        actor = self._require_allowed()
+        restored = pose.same_as(self.ai_pose)
+        if restored:
+            self.gate.record_ai_restore(ARTIFACT_ID, actor)
+            label = LABEL_AI_RESTORE_VI
+        else:
+            self.gate.record_placement_edit(ARTIFACT_ID, actor, note=LABEL_MANUAL_EDIT_VI)
+            label = LABEL_MANUAL_EDIT_VI
+        self._committed = pose
+        if self._history[-1] is not pose and not self._history[-1].same_as(pose):
+            self._history.append(pose)
+        self.ledger.append(
+            EditLedgerEntry(
+                version=self.gate.graph.a[ARTIFACT_ID].version,
+                label_vi=label,
+                actor=actor,
+                time_iso=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                pose_vi=pose.summary_vi(),
+                verdict=report.verdict,
+            )
+        )
+
+    def undo(self) -> bool:
+        """Hoàn tác chỉnh sửa gần nhất (về pose đã ghi trước đó). Trả False nếu không còn gì để hoàn tác."""
+        self.flush()
+        if not self.can_undo():
+            return False
+        self._require_allowed()
+        self._history.pop()
+        target = self._history[-1]
+        self.current_pose = target
+        if self.scene is not None:
+            self.scene.show_pose(target, rebuild=True)
+        self.last_report = evaluate_pose(self.ctx, target)
+        self.report_pose = target
+        self._commit_after_undo(target)
+        if self._on_change is not None:
+            self._on_change()
+        return True
+
+    def _commit_after_undo(self, target: EditPose) -> None:
+        saved = list(self._history)
+        self._commit(target, self.last_report)  # type: ignore[arg-type]
+        self._history = saved
+
+    def restore_ai(self) -> None:
+        """Nút 'khôi phục đề xuất AI': về pose AI gốc, version mới [AI tạo], cần rà soát lại."""
+        self.flush()
+        self._require_allowed()
+        if self.current_pose.same_as(self.ai_pose) and self._committed.same_as(self.ai_pose):
+            return
+        self.current_pose = self.ai_pose
+        if self.scene is not None:
+            self.scene.show_pose(self.ai_pose, rebuild=True)
+        self.last_report = evaluate_pose(self.ctx, self.ai_pose)
+        self.report_pose = self.ai_pose
+        self._history.append(self.ai_pose)
+        self._commit(self.ai_pose, self.last_report)
+        if self._on_change is not None:
+            self._on_change()
+
+    def dispose(self) -> None:
+        self._debounce.cancel()
+        if self.scene is not None:
+            self.scene.dispose()
+
+    def history_lines_vi(self) -> List[str]:
+        return [e.line_vi() for e in self.ledger]
+
+
+# ---------------------------------------------------------------------------
+# Bộ nối cảnh Slicer: vtkMRMLTransformNode + tay kéo (lazy import slicer/vtk)
+# ---------------------------------------------------------------------------
+
+
+class SlicerImplantScene:
+    """Gắn ``vtkMRMLTransformNode`` có tay kéo (interaction handles) vào mô hình implant đã chọn.
+
+    Tay kéo hiện ở 3D và trên lát cắt MPR (display node của transform). Mô hình giữ polydata của ``base_pose``;
+    pose hiện tại = ``base_pose`` biến đổi bởi ma trận của transform. Đổi D/L hoặc hoàn tác -> dựng lại polydata
+    và đặt transform về đơn vị.
+    """
+
+    TRANSFORM_NAME = "ImplantVN_ImplantEditTransform"
+
+    def __init__(self, model_node: Any, axis_node: Any, base_pose: EditPose) -> None:
+        self.model_node = model_node
+        self.axis_node = axis_node
+        self.base_pose = base_pose
+        self.transform_node: Any = None
+        self._observer_tag: Any = None
+        self._updating = False
+        self._editor: Optional[PlacementEditor] = None
+
+    def attach(self, editor: PlacementEditor) -> None:
+        import slicer  # type: ignore
+
+        self._editor = editor
+        tf = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTransformNode", self.TRANSFORM_NAME)
+        tf.CreateDefaultDisplayNodes()
+        self.transform_node = tf
+        for node in (self.model_node, self.axis_node):
+            if node is not None:
+                node.SetAndObserveTransformNodeID(tf.GetID())
+        self.set_handles_visible(True)
+        disp = self.model_node.GetDisplayNode() if self.model_node is not None else None
+        if disp is not None and hasattr(disp, "SetSliceIntersectionVisibility"):
+            disp.SetSliceIntersectionVisibility(True)
+        self._observer_tag = tf.AddObserver(slicer.vtkMRMLTransformNode.TransformModifiedEvent, self._on_modified)
+
+    def set_handles_visible(self, visible: bool) -> None:
+        tf = self.transform_node
+        if tf is None:
+            return
+        disp = tf.GetDisplayNode()
+        if disp is None:
+            tf.CreateDefaultDisplayNodes()
+            disp = tf.GetDisplayNode()
+        if disp is None:
+            return
+        for name, value in (
+            ("SetEditorVisibility", visible),
+            ("SetEditorTranslationEnabled", True),
+            ("SetEditorRotationEnabled", True),
+            ("SetEditorScalingEnabled", False),
+        ):
+            if hasattr(disp, name):
+                getattr(disp, name)(bool(value))
+
+    def handles_visible(self) -> bool:
+        disp = self.transform_node.GetDisplayNode() if self.transform_node is not None else None
+        return bool(disp.GetEditorVisibility()) if disp is not None and hasattr(disp, "GetEditorVisibility") else False
+
+    def _matrix_lps(self) -> np.ndarray:
+        import slicer  # type: ignore
+        import vtk  # type: ignore
+        from .mrml_bridge import transform_ras_to_lps
+
+        m = vtk.vtkMatrix4x4()
+        self.transform_node.GetMatrixTransformToParent(m)
+        return transform_ras_to_lps(np.array(slicer.util.arrayFromVTKMatrix(m), dtype=float, copy=True), name="implant_edit")
+
+    def _on_modified(self, _caller: Any = None, _event: Any = None) -> None:
+        if self._updating or self._editor is None:
+            return
+        try:
+            self._editor.on_scene_transform(self._matrix_lps())
+        except Exception as exc:  # noqa: BLE001 — từ chối (chưa nhập bác sĩ, bước khóa, không cứng): trả mô hình về pose đang ghi
+            self._editor.last_error = str(exc)
+            self.show_pose(self._editor.current_pose, rebuild=False)
+            if self._editor._on_change is not None:
+                self._editor._on_change()
+
+    def show_pose(self, pose: EditPose, *, rebuild: bool) -> None:
+        from .mrml_bridge import set_linear_transform_from_lps
+
+        self._updating = True
+        try:
+            if rebuild or abs(pose.diameter_mm - self.base_pose.diameter_mm) > 1e-9 or abs(pose.length_mm - self.base_pose.length_mm) > 1e-9:
+                self._rebuild(pose)
+                set_linear_transform_from_lps(self.transform_node, np.eye(4))
+            else:
+                set_linear_transform_from_lps(self.transform_node, transform_between(self.base_pose, pose))
+        finally:
+            self._updating = False
+
+    def _rebuild(self, pose: EditPose) -> None:
+        import vtk  # type: ignore
+        from .mrml_bridge import points_lps_to_ras
+        from .demo_case import ImplantPose
+
+        verts, faces = build_implant_cylinder_mesh(
+            ImplantPose(pose.diameter_mm, pose.length_mm, pose.platform_lps, pose.axis_lps, pose.catalog_ref, pose.graft_type)
+        )
+        verts_ras = points_lps_to_ras(verts)
+        points = vtk.vtkPoints()
+        for x, y, z in verts_ras:
+            points.InsertNextPoint(float(x), float(y), float(z))
+        cells = vtk.vtkCellArray()
+        for a, b, c in faces:
+            cells.InsertNextCell(3)
+            cells.InsertCellPoint(int(a))
+            cells.InsertCellPoint(int(b))
+            cells.InsertCellPoint(int(c))
+        poly = vtk.vtkPolyData()
+        poly.SetPoints(points)
+        poly.SetPolys(cells)
+        self.model_node.SetAndObservePolyData(poly)
+        if self.axis_node is not None:
+            apex_ras = points_lps_to_ras([list(pose.platform_lps), list(pose.apex_lps)])
+            for i in range(min(2, self.axis_node.GetNumberOfControlPoints())):
+                self.axis_node.SetNthControlPointPositionFromArray(i, [float(c) for c in apex_ras[i]])
+        self.base_pose = pose
+
+    def dispose(self) -> None:
+        import slicer  # type: ignore
+
+        tf, self.transform_node = self.transform_node, None
+        if tf is None:
+            return
+        try:
+            if self._observer_tag is not None:
+                tf.RemoveObserver(self._observer_tag)
+            for node in (self.model_node, self.axis_node):
+                if node is not None and slicer.mrmlScene.IsNodePresent(node):
+                    node.SetAndObserveTransformNodeID(None)
+            slicer.mrmlScene.RemoveNode(tf)
+        except Exception:  # noqa: BLE001 — cảnh đã bị đóng
+            pass
+
+
+def load_catalog_for_bundle(bundle: Any, repo_root: Optional[Path] = None) -> Tuple[Any, ...]:
+    """Catalog cho hàng chọn nhanh: chỉ ca phantom dùng ``config/catalogs/SYNTHETIC.json``; ca khác -> rỗng."""
+    if str(getattr(bundle, "data_kind", "")) != "SYNTHETIC_PHANTOM":
+        return ()
+    try:
+        from ivn.catalog import load_catalog
+        from .demo_case import _find_repo_root
+
+        root = repo_root if repo_root is not None else _find_repo_root()
+        return tuple(load_catalog(Path(root) / "config" / "catalogs" / "SYNTHETIC.json"))
+    except Exception:  # noqa: BLE001 — thiếu catalog: không có hàng chọn, vẫn chỉnh được D/L tay (in_catalog=False)
+        return ()
+
+
+def build_editor_for_session(
+    session: Any,
+    *,
+    scene_factory: Optional[Callable[[Any, Any, EditPose], Any]] = None,
+    timer_factory: Optional[Callable[[], Any]] = None,
+    actor_provider: Callable[[], str],
+    on_change: Optional[Callable[[], None]] = None,
+    delay_ms: int = DEFAULT_DEBOUNCE_MS,
+) -> PlacementEditor:
+    """Dựng :class:`PlacementEditor` cho ca đang nạp trong ``ShellSession`` (Bước 7, ca phantom)."""
+    bundle = session.demo_bundle
+    if bundle is None:
+        raise PlacementEditError("Chưa nạp ca")
+    ctx = EditContext.from_bundle(bundle, load_catalog_for_bundle(bundle))
+    ai = EditPose.from_pose(bundle.selected_implant)
+    scene = None
+    refs = session.demo_scene
+    if scene_factory is not None and refs is not None:
+        model = refs.implant_nodes.get(bundle.selected_option_id)
+        if model is not None:
+            scene = scene_factory(model, refs.axis_node, ai)
+    return PlacementEditor(
+        ctx,
+        session.gate,
+        ai,
+        actor_provider=actor_provider,
+        step_available=session.step_available,
+        scene=scene,
+        timer_factory=timer_factory,
+        delay_ms=delay_ms,
+        on_change=on_change,
+    )
+
+
+__all__ = [
+    "ARTIFACT_ID",
+    "CheckRow",
+    "Debouncer",
+    "EditContext",
+    "EditLedgerEntry",
+    "EditPose",
+    "FAIL",
+    "LABEL_AI_RESTORE_VI",
+    "LABEL_MANUAL_EDIT_VI",
+    "PASS",
+    "PlacementEditError",
+    "PlacementEditor",
+    "RBH_MANUAL_VI",
+    "SafetyReport",
+    "SlicerImplantScene",
+    "UNKNOWN",
+    "apply_transform",
+    "axis_tilt_deg",
+    "build_editor_for_session",
+    "evaluate_pose",
+    "load_catalog_for_bundle",
+    "measure_pose",
+    "rotation_between",
+    "tilt_axis",
+    "transform_between",
+]
