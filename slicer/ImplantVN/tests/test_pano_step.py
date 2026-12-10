@@ -94,6 +94,21 @@ def phantom_full() -> dict[str, Any]:
     return PA.build_arch_phantom(scenario="full", seed=0)
 
 
+def test_step_keeps_missing_mask_suggestion_pending(phantom_full: dict[str, Any]) -> None:
+    state = PanoStepPresenter().run(
+        phantom_full["control_points_lps"],
+        phantom_full["volume"],
+        None,
+        config=SYNTH_PANO_CONFIG,
+        render_cpr=False,
+    )
+    assert state.status == state.fdi_result.fdi_suggestion.status == "not_computable"
+    assert state.fdi_result.fdi_suggestion.requires_doctor_confirmation is True
+    assert state.suggested_target_fdi is None
+    assert state.confirmed_target_fdi is None
+    assert state.can_proceed is False
+
+
 @pytest.fixture(scope="module")
 def phantom_missing_r46_r36() -> dict[str, Any]:
     """Synthetic phantom missing both 46 and 36 (triggers multiple_missing_sites)."""

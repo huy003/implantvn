@@ -78,7 +78,7 @@ Core geometric, anatomical-chirality, and clinical-safety invariants (aligned wi
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 from typing import Any, Sequence
 
@@ -87,6 +87,7 @@ from scipy import ndimage
 from scipy.interpolate import CubicSpline
 
 from ivn.case_store import PANO_SOURCES
+from ivn.fdi_assign import FdiAssignConfig, ToothInstance, assign_fdi_mincost
 from ivn.geom.dicom_io import Volume
 from ivn.geom.grid import (
     GeometryError,
@@ -94,11 +95,14 @@ from ivn.geom.grid import (
     assert_affine_matches,
     validate_voxel_affine,
 )
+from ivn.seg_runner import SegmentationResult
 
 __all__ = [
     "ArchCurve",
     "FdiNumberingResult",
+    "FdiSuggestion",
     "FdiToothDetection",
+    "FdiToothSuggestion",
     "MissingSiteCandidate",
     "PanoConfig",
     "PanoError",
@@ -306,6 +310,28 @@ class MissingSiteCandidate:
 
 
 @dataclass(frozen=True)
+class FdiToothSuggestion:
+    """One connected tooth component, identified within its jaw mask."""
+
+    jaw: str
+    component_id: int
+    centroid_lps: tuple[float, float, float]
+    fdi: int | None
+    flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FdiSuggestion:
+    """Draft labels from 3D tooth segmentation, with nulls for unresolved components."""
+
+    status: str  # "ok" | "not_computable"
+    teeth: tuple[FdiToothSuggestion, ...] = ()
+    reason: str | None = None
+    review_status: str = field(default="draft_ai", init=False)
+    requires_doctor_confirmation: bool = field(default=True, init=False)
+
+
+@dataclass(frozen=True)
 class FdiNumberingResult:
     """Complete F02 FDI tooth numbering and missing-site candidate report (``draft_ai`` only).
 
@@ -316,8 +342,8 @@ class FdiNumberingResult:
             ``{11..17, 21..27, 31..37, 41..47}`` backed by arch-gap verification.
         third_molar_absent_info: Sorted absent third molars among ``{18, 28, 38, 48}``
             (excluded from implant candidate suggestions by default).
-        status: ``"ok"`` or ``"needs_manual_selection"`` (fail closed when ambiguous,
-            partial FOV, duplicate FDI, or order violation occurs).
+        status: ``"ok"``, ``"needs_manual_selection"``, or ``"not_computable"`` when
+            3D numbering cannot resolve all tooth components.
         target_site_fdi: Unambiguous single candidate implant site FDI, or ``None``
             when no missing site or manual clinician selection is required (never ``0``).
         pano_source: Source modality strictly from ``("radiograph", "cbct_reconstruction")``.
@@ -349,6 +375,7 @@ class FdiNumberingResult:
     provenance: dict[str, Any]
     frame: str = "CBCT_LPS"
     review_status: str = "draft_ai"
+    fdi_suggestion: FdiSuggestion | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -616,6 +643,7 @@ def _unpack_and_validate_teeth_mask(
     vol_affine: np.ndarray,
     *,
     teeth_affine: object = None,
+    allow_empty: bool = False,
 ) -> tuple[np.ndarray, str]:
     """Validate 3D binary teeth mask & affine via ``ivn.geom.grid`` (fail closed)."""
     name = "teeth_mask"
@@ -669,7 +697,7 @@ def _unpack_and_validate_teeth_mask(
     except GeometryError as exc:
         raise PanoError(str(exc)) from exc
 
-    if not arr.any():
+    if not allow_empty and not arr.any():
         raise PanoError("teeth_mask: mask is empty — fail closed")
     return arr, source
 
@@ -2250,62 +2278,16 @@ def validate_pano_fdi_detections(
     )
 
 
-# ---------------------------------------------------------------------------
-# Public API 3: assign_fdi_numbers
-# ---------------------------------------------------------------------------
-
-
-def assign_fdi_numbers(
-    teeth_mask: object,
-    volume: Volume,
-    arch: ArchCurve,
-    *,
-    config: PanoConfig,
-    panoramic: PanoramicResult | None = None,
-    teeth_affine: np.ndarray | None = None,
-    pano_source: str = "cbct_reconstruction",
-) -> FdiNumberingResult:
-    """Segment tooth components from a CBCT ``teeth_mask``, project onto ``arch``, and assign FDI numbers."""
-    cfg = _validate_config(config)
-    src = _validate_pano_source(pano_source)
-    vol_data, vol_aff, _ = _validate_volume(volume)
-    valid_arch = _validate_arch_curve(arch)
-
-    if panoramic is not None:
-        if not isinstance(panoramic, PanoramicResult):
-            raise PanoError(f"panoramic: expected PanoramicResult, got {type(panoramic).__name__}")
-        if panoramic.frame != "CBCT_LPS":
-            raise PanoError(f"panoramic.frame: expected 'CBCT_LPS', got {panoramic.frame!r}")
-        if panoramic.review_status == "approved":
-            raise PanoError("panoramic.review_status cannot be 'approved'")
-        if (
-            abs(float(panoramic.arch.arc_length_mm) - valid_arch.arc_length_mm) > 1e-3
-            or abs(float(panoramic.arch.midline_s_mm) - valid_arch.midline_s_mm) > 1e-3
-        ):
-            raise PanoError("panoramic.arch does not match arch curve passed to assign_fdi_numbers")
-        sp_s_pano = _validate_positive_float(
-            panoramic.pixel_spacing_s_mm, "panoramic.pixel_spacing_s_mm"
-        )
-        sp_z_pano = _validate_positive_float(
-            panoramic.pixel_spacing_z_mm, "panoramic.pixel_spacing_z_mm"
-        )
-        if not isinstance(panoramic.z_mm_coords, np.ndarray) or panoramic.z_mm_coords.ndim != 1 or len(panoramic.z_mm_coords) < 2:
-            raise PanoError("panoramic.z_mm_coords: expected 1D array of length >= 2")
-        z_top_pano = _validate_finite_float(panoramic.z_mm_coords[0], "panoramic.z_mm_coords[0]")
-    else:
-        sp_s_pano = float(cfg.pixel_spacing_s_mm)
-        sp_z_pano = float(cfg.pixel_spacing_z_mm)
-        z_top_pano = float(cfg.z_max_mm)
-
-    vol_shape = (int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2]))
-    mask_arr, mask_source = _unpack_and_validate_teeth_mask(
-        teeth_mask, vol_shape, vol_aff, teeth_affine=teeth_affine
-    )
-
-    cs_arch = CubicSpline(
-        valid_arch.sample_s_mm, valid_arch.sample_points_lps, axis=0, bc_type="not-a-knot"
-    )
-
+def _project_tooth_components(
+    mask_arr: np.ndarray,
+    vol_aff: np.ndarray,
+    valid_arch: ArchCurve,
+    cs_arch: CubicSpline,
+    cfg: PanoConfig,
+    sp_s_pano: float,
+    sp_z_pano: float,
+    z_top_pano: float,
+) -> tuple[list[dict[str, Any]], int, int, int]:
     # 1. Extract 3D connected components and filter by min_tooth_voxels & max_arch_offset_mm
     labeled, n_raw = ndimage.label(mask_arr)
     slices = ndimage.find_objects(labeled)
@@ -2360,6 +2342,7 @@ def assign_fdi_numbers(
 
         components.append(
             {
+                "component_id": cid,
                 "centroid_lps": (cx, cy, cz),
                 "s_mm": s_mm,
                 "lat_offset": lat_offset,
@@ -2373,6 +2356,222 @@ def assign_fdi_numbers(
             }
         )
 
+    return components, int(n_raw), n_filtered_vox, n_filtered_off
+
+
+def _tooth_detection(
+    comp: dict[str, Any], fdi: int, cfg: PanoConfig, flags: tuple[str, ...]
+) -> FdiToothDetection:
+    # Geometric confidence describes arch fit, independent of assignment margin.
+    lat_ratio = float(comp["lat_offset"]) / float(cfg.max_arch_offset_mm)
+    return FdiToothDetection(
+        fdi=fdi,
+        quadrant=fdi // 10,
+        centroid_lps=comp["centroid_lps"],
+        s_mm=float(comp["s_mm"]),
+        confidence=float(np.clip(1.0 - 0.05 * lat_ratio, 0.5, 1.0)),
+        pano_col_px=float(comp["col_px"]),
+        pano_row_px=float(comp["row_px"]),
+        bbox_px=comp["bbox_px"],
+        voxel_count=int(comp["voxel_count"]),
+        mesiodistal_width_mm=float(comp["md_width_mm"]),
+        flags=flags,
+    )
+
+
+def _unresolved_numbering(
+    source: str,
+    suggestion: FdiSuggestion,
+    detections: tuple[FdiToothDetection, ...] = (),
+    provenance: dict[str, Any] | None = None,
+) -> FdiNumberingResult:
+    return FdiNumberingResult(
+        detections=detections,
+        present_fdi=tuple(sorted(d.fdi for d in detections)),
+        missing_site_candidates=(),
+        third_molar_absent_info=(),
+        status="not_computable",
+        target_site_fdi=None,
+        pano_source=source,
+        domain_shift_warning=source if source == "cbct_reconstruction" else None,
+        partial_fov_suspected=False,
+        anatomy_order_violation=False,
+        duplicate_fdi=(),
+        flags=(suggestion.reason,) if suggestion.reason is not None else (),
+        provenance=provenance or {},
+        fdi_suggestion=suggestion,
+    )
+
+
+def _number_segmented_teeth(
+    components_by_jaw: dict[str, list[dict[str, Any]]],
+    arch: ArchCurve,
+    config: PanoConfig,
+    assignment_config: FdiAssignConfig | None,
+    source: str,
+    provenance: dict[str, Any],
+) -> FdiNumberingResult:
+    if any(not components for components in components_by_jaw.values()):
+        return _unresolved_numbering(
+            source, FdiSuggestion("not_computable", reason="no_usable_teeth_mask"),
+            provenance=provenance,
+        )
+    if assignment_config is None:
+        return _unresolved_numbering(
+            source, FdiSuggestion("not_computable", reason="missing_fdi_config"),
+            provenance=provenance,
+        )
+    if "combined" in components_by_jaw:
+        try:
+            upper, lower = _separate_upper_and_lower(components_by_jaw["combined"], "combined")
+        except PanoError:
+            return _unresolved_numbering(
+                source, FdiSuggestion("not_computable", reason="ambiguous_jaw"),
+                provenance=provenance,
+            )
+        components_by_jaw = {"upper": upper, "lower": lower}
+
+    indexed = [(jaw, comp) for jaw, comps in components_by_jaw.items() for comp in comps]
+    assignment_midline = _validate_finite_float(
+        assignment_config.midline_tolerance_mm, "fdi_config.midline_tolerance_mm"
+    )
+    if assignment_midline < 0.0:
+        raise PanoError("fdi_config.midline_tolerance_mm must be >= 0")
+    assignment = assign_fdi_mincost(
+        [ToothInstance(float(comp["s_mm"]), jaw) for jaw, comp in indexed],
+        midline_s_mm=arch.midline_s_mm,
+        config=replace(
+            assignment_config,
+            midline_tolerance_mm=max(config.midline_tolerance_mm, assignment_midline),
+        ),
+    )
+    suggestions = []
+    detections = []
+    for item in assignment.assignments:
+        jaw, comp = indexed[item.index]
+        suggestions.append(
+            FdiToothSuggestion(jaw, comp["component_id"], comp["centroid_lps"], item.fdi, item.flags)
+        )
+        if item.fdi is not None:
+            detections.append(_tooth_detection(comp, item.fdi, config, item.flags))
+    if any(tooth.fdi is None for tooth in suggestions):
+        # Unresolved components could occupy a gap. Suppress missing-site inference.
+        return _unresolved_numbering(
+            source,
+            FdiSuggestion("not_computable", tuple(suggestions), "unresolved_tooth_labels"),
+            tuple(sorted(detections, key=lambda d: (d.quadrant >= 3, d.s_mm))),
+            provenance,
+        )
+
+    result = validate_pano_fdi_detections(
+        detections, config=config, pano_source=source, arch=arch, arch_jaw=arch.arch_jaw,
+    )
+    return replace(
+        result, fdi_suggestion=FdiSuggestion("ok", tuple(suggestions)),
+        provenance={**result.provenance, **provenance},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Public API 3: assign_fdi_numbers
+# ---------------------------------------------------------------------------
+
+
+def assign_fdi_numbers(
+    teeth_mask: object,
+    volume: Volume,
+    arch: ArchCurve,
+    *,
+    config: PanoConfig,
+    fdi_config: FdiAssignConfig | None = None,
+    panoramic: PanoramicResult | None = None,
+    teeth_affine: np.ndarray | None = None,
+    pano_source: str = "cbct_reconstruction",
+) -> FdiNumberingResult:
+    """Project segmented teeth onto the fitted arch and draft FDI numbers.
+
+    Pass a post-processed SegmentationResult to use its jaw masks and the
+    explicit FdiAssignConfig. A standalone binary mask without
+    an FdiAssignConfig preserves legacy Pano numbering.
+    """
+    cfg = _validate_config(config)
+    if fdi_config is not None and not isinstance(fdi_config, FdiAssignConfig):
+        raise PanoError("fdi_config: expected FdiAssignConfig")
+    src = _validate_pano_source(pano_source)
+    vol_data, vol_aff, _ = _validate_volume(volume)
+    valid_arch = _validate_arch_curve(arch)
+
+    if panoramic is not None:
+        if not isinstance(panoramic, PanoramicResult):
+            raise PanoError(f"panoramic: expected PanoramicResult, got {type(panoramic).__name__}")
+        if panoramic.frame != "CBCT_LPS":
+            raise PanoError(f"panoramic.frame: expected 'CBCT_LPS', got {panoramic.frame!r}")
+        if panoramic.review_status == "approved":
+            raise PanoError("panoramic.review_status cannot be 'approved'")
+        if (
+            abs(float(panoramic.arch.arc_length_mm) - valid_arch.arc_length_mm) > 1e-3
+            or abs(float(panoramic.arch.midline_s_mm) - valid_arch.midline_s_mm) > 1e-3
+        ):
+            raise PanoError("panoramic.arch does not match arch curve passed to assign_fdi_numbers")
+        sp_s_pano = _validate_positive_float(
+            panoramic.pixel_spacing_s_mm, "panoramic.pixel_spacing_s_mm"
+        )
+        sp_z_pano = _validate_positive_float(
+            panoramic.pixel_spacing_z_mm, "panoramic.pixel_spacing_z_mm"
+        )
+        if not isinstance(panoramic.z_mm_coords, np.ndarray) or panoramic.z_mm_coords.ndim != 1 or len(panoramic.z_mm_coords) < 2:
+            raise PanoError("panoramic.z_mm_coords: expected 1D array of length >= 2")
+        z_top_pano = _validate_finite_float(panoramic.z_mm_coords[0], "panoramic.z_mm_coords[0]")
+    else:
+        sp_s_pano = float(cfg.pixel_spacing_s_mm)
+        sp_z_pano = float(cfg.pixel_spacing_z_mm)
+        z_top_pano = float(cfg.z_max_mm)
+
+    vol_shape = tuple(vol_data.shape)
+    segmented = isinstance(teeth_mask, SegmentationResult)
+    use_mincost = segmented or fdi_config is not None
+    if teeth_mask is None:
+        return _unresolved_numbering(src, FdiSuggestion("not_computable", reason="missing_teeth_mask"))
+
+    cs_arch = CubicSpline(
+        valid_arch.sample_s_mm, valid_arch.sample_points_lps, axis=0, bc_type="not-a-knot"
+    )
+    components_by_jaw: dict[str, list[dict[str, Any]]] = {}
+    if segmented:
+        jaws = ("upper", "lower") if valid_arch.arch_jaw == "combined" else (valid_arch.arch_jaw,)
+        masks = {jaw: teeth_mask.labels.get(f"{jaw}_teeth") for jaw in jaws}
+        if any(mask is None for mask in masks.values()):
+            return _unresolved_numbering(src, FdiSuggestion("not_computable", reason="missing_teeth_mask"))
+        mask_source = "SegmentationResult"
+    else:
+        masks = {valid_arch.arch_jaw: teeth_mask}
+
+    n_raw = n_filtered_vox = n_filtered_off = 0
+    for jaw, mask in masks.items():
+        mask_arr, source = _unpack_and_validate_teeth_mask(
+            mask, vol_shape, vol_aff, teeth_affine=teeth_affine, allow_empty=use_mincost
+        )
+        if not segmented:
+            mask_source = source
+        comps, raw_count, filtered_vox, filtered_off = _project_tooth_components(
+            mask_arr, vol_aff, valid_arch, cs_arch, cfg, sp_s_pano, sp_z_pano, z_top_pano
+        )
+        components_by_jaw[jaw] = comps
+        n_raw += raw_count
+        n_filtered_vox += filtered_vox
+        n_filtered_off += filtered_off
+
+    if use_mincost:
+        provenance = {
+            "series_uid": str(volume.series_uid),
+            "mask_source": mask_source,
+            "n_raw_components": n_raw,
+            "n_filtered_voxel_count": n_filtered_vox,
+            "n_filtered_arch_offset": n_filtered_off,
+        }
+        return _number_segmented_teeth(components_by_jaw, valid_arch, cfg, fdi_config, src, provenance)
+
+    components = components_by_jaw[valid_arch.arch_jaw]
     if not components:
         raise PanoError(
             "assign_fdi_numbers: no valid tooth components remain after filtering "
@@ -2467,25 +2666,7 @@ def assign_fdi_numbers(
                 assigned_slot = raw_slot
 
             fdi = q * 10 + assigned_slot
-            # Deterministic geometric confidence in (0.5, 1.0] decreasing gently with arch offset
-            lat_ratio = float(comp["lat_offset"]) / float(cfg.max_arch_offset_mm)
-            conf = float(np.clip(1.0 - 0.05 * lat_ratio, 0.5, 1.0))
-
-            built_detections.append(
-                FdiToothDetection(
-                    fdi=fdi,
-                    quadrant=q,
-                    centroid_lps=comp["centroid_lps"],
-                    s_mm=float(comp["s_mm"]),
-                    confidence=conf,
-                    pano_col_px=float(comp["col_px"]),
-                    pano_row_px=float(comp["row_px"]),
-                    bbox_px=comp["bbox_px"],
-                    voxel_count=int(comp["voxel_count"]),
-                    mesiodistal_width_mm=float(comp["md_width_mm"]),
-                    flags=tuple(det_flags),
-                )
-            )
+            built_detections.append(_tooth_detection(comp, fdi, cfg, tuple(det_flags)))
 
     # 6. Run unified deterministic anatomical post-processing & fail-closed governance
     res = validate_pano_fdi_detections(

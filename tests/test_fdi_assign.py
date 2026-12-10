@@ -170,12 +170,10 @@ def test_accuracy_and_false_confident_rates_under_label_noise():
     assert right > argmax_right  # beats raw classifier argmax (~75% here)
 
 
-def test_default_pipeline_untouched():
-    """Opt-in: pano/seg_runner neither import nor mention the new module."""
-    for name in ("pano.py", "seg_runner.py", "seg_post.py"):
-        assert "fdi_assign" not in (ROOT / "ivn" / name).read_text(encoding="utf-8")
+def test_segmentation_can_run_without_tooth_numbering():
+    """Mask production stays independent of case-level FDI numbering."""
     code = (
-        "import sys, ivn.pano, ivn.seg_runner, ivn.seg_post;"
+        "import sys, ivn.seg_runner, ivn.seg_post;"
         "sys.exit(0 if 'ivn.fdi_assign' not in sys.modules else 1)"
     )
     assert subprocess.run([sys.executable, "-c", code], cwd=str(ROOT)).returncode == 0

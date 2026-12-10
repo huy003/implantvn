@@ -44,7 +44,7 @@ import subprocess
 import sys
 import warnings
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -105,6 +105,7 @@ from ivn.geom.geometry import (  # noqa: E402
     width_profile,
 )
 from ivn.geom.grid import LabelMap  # noqa: E402
+from ivn.fdi_assign import FdiAssignConfig  # noqa: E402
 from ivn.knowledge import KnowledgeBase  # noqa: E402
 from ivn.mesh_io import load_and_qc_mesh  # noqa: E402
 from ivn.options import (  # noqa: E402
@@ -145,6 +146,7 @@ from ivn.report_pdf import (  # noqa: E402
 )
 from ivn.review import Artifact, ReviewError, ReviewGraph  # noqa: E402
 from ivn.schema_validate import validate_case_file  # noqa: E402
+from ivn.seg_runner import SegRunnerConfig, run_segmentation  # noqa: E402
 from ivn.sinus import implant_sinus_protrusion_mm, residual_bone_height  # noqa: E402
 
 REVIEWERS_JSON_PATH = REPO_ROOT / "config" / "reviewers.json"
@@ -182,6 +184,20 @@ SYNTH_PANO_CONFIG = PanoConfig(
     missing_gap_ratio_threshold=1.55,
     midline_tolerance_mm=2.0,
     max_arch_offset_mm=8.0,
+)
+
+# Existing K20 benchmark geometry config. Used only for synthetic cases.
+SYNTH_FDI_CONFIG = FdiAssignConfig(
+    slot_centers_mm=(4.25, 11.75, 18.75, 26.0, 32.75, 41.0, 50.5, 59.25),
+    pitch_sigma_mm=1.0,
+    scale_grid=(0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25),
+    missing_cost=3.0,
+    reject_cost=6.0,
+    prob_weight=0.0,
+    prob_floor=1e-3,
+    min_margin=1.0,
+    prob_sum_tol=0.01,
+    midline_tolerance_mm=0.5,
 )
 
 SYNTH_REG_CONFIG = RegistrationConfig(
@@ -427,9 +443,25 @@ def _run_f02_pano_stage(
     case_dir: Path,
     arch_scenario: str,
     seed: int,
-) -> tuple[ArchCurve, PanoramicResult, FdiNumberingResult, int, dict[str, Any]]:
+) -> tuple[ArchCurve, PanoramicResult, FdiNumberingResult, tuple[int, ...], dict[str, Any]]:
     """Run F02 (arch fit -> panoramic CPR -> FDI numbering), verify zero L/R flip, register source."""
     ph = PA.build_arch_phantom(scenario=arch_scenario, seed=seed)
+    volume = ph["volume"]
+
+    def synthetic_segmenter(vol, _device, _config):
+        # This axial phantom has upper and lower teeth on opposite sides of its occlusal plane.
+        z_mm = vol.affine[2, 3] + vol.affine[2, 2] * np.arange(vol.data.shape[0])
+        jaw_labels = np.where(z_mm > ph["z_shift_mm"], np.uint8(3), np.uint8(4))
+        return ph["teeth_mask"].data * jaw_labels[:, None, None]
+
+    segmentation = run_segmentation(
+        volume,
+        SegRunnerConfig(
+            device="cpu", backend="nnunet_cli", cache_dir=tmp_path / "segmentation-cache",
+            model_version="synthetic-arch",
+        ),
+        runner_fn=synthetic_segmenter,
+    )
     arch = fit_arch_curve(
         ph["control_points_lps"],
         config=SYNTH_PANO_CONFIG,
@@ -446,20 +478,16 @@ def _run_f02_pano_stage(
     assert pano_res.domain_shift_warning == "cbct_reconstruction"
 
     fdi_res = assign_fdi_numbers(
-        ph["teeth_mask"],
+        segmentation,
         ph["volume"],
         arch,
         config=SYNTH_PANO_CONFIG,
+        fdi_config=SYNTH_FDI_CONFIG,
         panoramic=pano_res,
         pano_source="cbct_reconstruction",
     )
     assert fdi_res.frame == "CBCT_LPS"
     assert fdi_res.review_status == "draft_ai"
-    assert fdi_res.status == "ok"
-    assert fdi_res.anatomy_order_violation is False
-    assert fdi_res.partial_fov_suspected is False
-    assert fdi_res.duplicate_fdi == ()
-    assert fdi_res.target_site_fdi is not None
 
     # Verify zero Left/Right flip in CBCT_LPS (+X=Left Q2/Q3, -X=Right Q1/Q4).
     for det in fdi_res.detections:
@@ -471,15 +499,11 @@ def _run_f02_pano_stage(
             assert det.s_mm > arch.midline_s_mm
             assert det.centroid_lps[0] > 0.0
 
-    fdi_detected = int(fdi_res.target_site_fdi)
-    assert fdi_detected in {c.fdi for c in fdi_res.missing_site_candidates}
-    assert fdi_detected not in fdi_res.present_fdi
-
     pano_png = _write_grayscale_png(tmp_path / "staging" / "pano_cpr.png", pano_res.image)
     pano_rec = register_source(
         case_dir, "pano", pano_png, pano_source=pano_res.pano_source
     )
-    return arch, pano_res, fdi_res, fdi_detected, pano_rec
+    return arch, pano_res, fdi_res, ph["gt_missing_implant_sites"], pano_rec
 
 
 def _run_f07_reg_and_bite_stage(
@@ -1383,7 +1407,7 @@ def _run_full_chain_pipeline(
     state["review_graph"] = review_graph
 
     # Stage 1: F02 (ivn.pano) discovers missing implant site FDI from dental arch phantom.
-    _arch_curve, pano_res, pano_fdi, fdi_detected, pano_rec = _run_f02_pano_stage(
+    _arch_curve, pano_res, pano_fdi, expected_sites, pano_rec = _run_f02_pano_stage(
         tmp_path=tmp_path,
         case_dir=case_dir,
         arch_scenario=spec.arch_scenario,
@@ -1391,13 +1415,21 @@ def _run_full_chain_pipeline(
     )
     state["pano_res"] = pano_res
     state["pano_fdi"] = pano_fdi
-    state["fdi_detected"] = fdi_detected
+    state["fdi_suggestion"] = pano_fdi.fdi_suggestion
+    proposed_site_fdi = pano_fdi.target_site_fdi
+    if pano_fdi.status != "ok" or proposed_site_fdi is None:
+        raise FullChainGateError(f"F02 requires clinician selection: {pano_fdi.status} {pano_fdi.flags}")
 
-    # AI identity must NEVER approve any ReviewGraph artifact.
+    # The registered synthetic reviewer simulates the clinician gate for this fixture.
+    if expected_sites != (proposed_site_fdi,):
+        raise FullChainGateError("F02 draft site does not match the analytic phantom site")
+    (verified_site_fdi,) = expected_sites
     review_graph.transition("pano_fdi", "under_review", by=reviewer)
     with pytest.raises(ReviewError):
         review_graph.transition("pano_fdi", "approved", by="ai")
-    review_graph.transition("pano_fdi", "approved", by=reviewer, note=f"F02 verified R{fdi_detected}")
+    review_graph.transition("pano_fdi", "approved", by=reviewer, note=f"F02 verified R{verified_site_fdi}")
+    fdi_detected = verified_site_fdi
+    state["fdi_detected"] = fdi_detected
 
     # Stage 2: F07 (ivn.reg + ivn.bite).
     reg_res, bite_res, mesh_recs, mesh_qc_ok = _run_f07_reg_and_bite_stage(
@@ -2018,6 +2050,7 @@ def _run_full_chain_pipeline(
         "case_dir": case_dir,
         "pano_res": pano_res,
         "pano_fdi": pano_fdi,
+        "fdi_suggestion": pano_fdi.fdi_suggestion,
         "fdi_detected": fdi_detected,
         "reg_res": reg_res,
         "bite_res": bite_res,
@@ -2051,6 +2084,13 @@ def test_e2e_full_chain_r46_pano_reg_bite_to_pdf(
     assert out["fdi_detected"] == 46
     assert 46 in {c.fdi for c in out["pano_fdi"].missing_site_candidates}
     assert 36 in out["pano_fdi"].present_fdi
+    suggestion = out["fdi_suggestion"]
+    assert suggestion is out["pano_fdi"].fdi_suggestion
+    assert suggestion.status == "ok"
+    assert suggestion.review_status == "draft_ai"
+    assert suggestion.requires_doctor_confirmation is True
+    assert len(suggestion.teeth) == 31
+    assert {tooth.fdi for tooth in suggestion.teeth} == set(PA.PERMANENT_FDI_ALL) - {46}
     assert out["reg_res"].gate.passed is True
     assert out["bite_res"].passed is True
     assert out["bite_res"].occlusal_clearance_mm == pytest.approx(0.25, abs=0.10)
@@ -2077,6 +2117,9 @@ def test_e2e_full_chain_r16_pano_reg_bite_to_pdf(
     assert out["fdi_detected"] == 16
     assert 16 in {c.fdi for c in out["pano_fdi"].missing_site_candidates}
     assert 26 in out["pano_fdi"].present_fdi
+    suggestion = out["fdi_suggestion"]
+    assert len(suggestion.teeth) == 31
+    assert {tooth.fdi for tooth in suggestion.teeth} == set(PA.PERMANENT_FDI_ALL) - {16}
     assert out["reg_res"].gate.passed is True
     assert out["bite_res"].passed is True
     assert out["bite_res"].occlusal_clearance_mm is not None
@@ -2085,6 +2128,46 @@ def test_e2e_full_chain_r16_pano_reg_bite_to_pdf(
     assert out["bite_res"].interpenetration_mm <= 0.05
     assert out["selected_cand"].metrics["sinus_lift_mm"] > 0.0
     assert out["pdf_path"].is_file()
+
+
+def test_pano_numbering_abstains_when_segmented_teeth_are_missing_or_ambiguous(tmp_path: Path) -> None:
+    ph = PA.build_arch_phantom(scenario="upper_only_full")
+    volume = ph["volume"]
+    arch = fit_arch_curve(
+        ph["control_points_lps"], config=SYNTH_PANO_CONFIG, arch_jaw="upper", volume=volume,
+    )
+    seg_config = SegRunnerConfig(
+        device="cpu", backend="nnunet_cli", cache_dir=tmp_path / "cache", model_version="synthetic-arch",
+    )
+    missing = run_segmentation(
+        volume, seg_config, runner_fn=lambda *_: ph["bone_mask"].data.astype(np.uint8)
+    )
+    missing_result = assign_fdi_numbers(
+        missing, volume, arch, config=SYNTH_PANO_CONFIG, fdi_config=SYNTH_FDI_CONFIG,
+    )
+    assert missing_result.status == missing_result.fdi_suggestion.status == "not_computable"
+    assert missing_result.fdi_suggestion.reason == "missing_teeth_mask"
+    assert missing_result.fdi_suggestion.teeth == ()
+    assert missing_result.target_site_fdi is None
+
+    # The original synthetic tooth labels are masked as unresolved by the existing
+    # midline gate. The solver must not replace either incisor with a guessed label.
+    segmentation = run_segmentation(
+        volume, replace(seg_config, model_version="synthetic-teeth"),
+        runner_fn=lambda *_: ph["teeth_mask"].data.astype(np.uint8) * 3,
+    )
+    config = replace(SYNTH_PANO_CONFIG, midline_tolerance_mm=5.0)
+    result = assign_fdi_numbers(segmentation, volume, arch, config=config, fdi_config=SYNTH_FDI_CONFIG)
+    suggestion = result.fdi_suggestion
+    assert result.status == suggestion.status == "not_computable"
+    assert suggestion.reason == "unresolved_tooth_labels"
+    assert suggestion.review_status == "draft_ai"
+    assert suggestion.requires_doctor_confirmation is True
+    assert len(suggestion.teeth) == 16
+    assert [tooth.fdi for tooth in suggestion.teeth if "midline_ambiguous" in tooth.flags] == [None, None]
+    assert {tooth.fdi for tooth in suggestion.teeth if tooth.fdi is not None} == set(range(12, 19)) | set(range(22, 29))
+    assert result.target_site_fdi is None
+    assert result.missing_site_candidates == ()
 
 
 def test_e2e_full_chain_mirrored_bite_stops_fail_closed_no_passing_pdf(
