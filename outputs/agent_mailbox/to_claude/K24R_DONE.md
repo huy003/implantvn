@@ -1,0 +1,12 @@
+# K24R_DONE - audit độc lập wp/K24 - VERDICT: PASS (không blocker; 4 phát hiện LOW)
+- (a) Bit-identical: 32 cấu hình (4 lưới x subset/full catalog x có/không canal x ideal_axis thẳng/nghiêng) băm SHA-256 TOÀN BỘ ứng viên+provenance trên main vs wp/K24 = trùng. Probe: scratchpad k24_audit/hashprobe.py (chạy với đường dẫn repo).
+- (a) Trục thêm đi cùng đường _generate_poses -> mọi bước đo/decide như pose lưới (cùng _PoseSpec); trục == tilt 10° cho metric trùng tới ulp (bone_containment lệch <=1e-3 do trục khác 1e-16 -> rơi voxel khác; không phải bước bị bỏ).
+- (a) max_candidates đúng: pose_count = off*tilts + off*n_extra, kiểm TRƯỚC khi cấp phát; biên n ok / n-1 raise. NaN/Inf/không đơn vị/0/ngược/đúng 90°/sai số phần tử/str/None/bool -> PlannerError; 89° được chấp nhận (cùng chính sách grid tilt tới 180°).
+- (b) PCA khớp giải tích: hộp 3 cấu hình sai số 1e-14; ellipsoid xoay + lưới lệch mật độ sai trục 2e-16; cầu -> raise cả 3 rule; mão rộng>cao: max_var sai nên raise (mơ hồ chóp), min_var/nearest đúng; nửa không gian OK, đối xứng raise, bone sai phía raise (góc 180°); nón: đầu = centroid+max chiếu; bất biến rigid, affine lật.
+- (b) Gate eigengap đúng biên (thr = gap*0.999 accept, *1.001 raise); nhiễu đỉnh 0.05-0.15 mm trên ellipsoid gần cầu: 900/900 đúng trục. Mask speckle: tia ngẫu nhiên có thể qua gate (16% ở p=0.3) nhưng cổng góc tham chiếu <90° luôn loại hướng ngược -> không có đường trả trục tự tin-nhưng-sai về chiều.
+- (c) catalog_select: eD/eL/score tính tay khớp (A0, D0.75, E1.0, B1.0, C1.0; thứ tự A,D,E,B,C); 300 hoán vị ổn định; một phía/NaN/<=0/rỗng/trùng ref/bool/None raise; không lùi về mục gần nhất.
+- F1 LOW: đúng-biên chỉ chính xác với số nhị phân (3.7*1.1 với tol 0.1 bị loại do float; 11/16 ca thử). Đã ghi trong docstring nhưng gây loại oan; đề xuất so sánh với epsilon tường minh hoặc Fraction.
+- F2 LOW: extra_axes trùng nhau hoặc trùng ideal_axis/pose lưới sinh ứng viên trùng lặp (dup 2 trục -> +8) chỉ số pose khác; nên khử trùng.
+- F3 LOW: np.int64 bị từ chối ở target/tol (np.float64 thì nhận) - không nhất quán; nhãn "NGHIÊN CỨU" chỉ ở docstring, không trong provenance/kết quả (khớp quy ước các module khác).
+- (d) Không chép TS; THIRD_PARTY.md có dòng DenCT MIT 3251032 đúng. (e) File sửa: planner(+64/-2, chỉ thêm), 2 module mới, test, docs; không đụng decision/sinus/geom/contracts; không ngưỡng mặc định.
+- (f) test_k24 26 pass; test_planner+equivalence+contracts 418 pass; check_portability 0 vi phạm.
