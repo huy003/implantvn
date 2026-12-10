@@ -71,6 +71,7 @@ _PROFILES = ("bsr_rational", "dentcraft_smoothstep")
 _GEODESIC_METHODS = ("dijkstra", "dijkstra_ks")
 _ORIGIN_JITTER = 0.3141592653589793  # (theo bước lưới) tránh nút lưới trùng đúng mặt/cạnh trong hình học thẳng hàng
 _DIJKSTRA_CUT_FACTOR = 1.5  # Dijkstra là cận trên: lấy cắt rộng hơn g+L để đỉnh gần ngưỡng không bị mất
+_MAX_EDGE_RATIO_CAP = 1.0  # cạnh <= min(L, g): tối thiểu 1 cạnh/đoạn chuyển; lớn hơn thì khe đo sai (probe coarse dz 0.5-1.0)
 _KS_MAX_ITERS = 2000
 _KS_TOL = 1e-12
 
@@ -110,7 +111,7 @@ class CrownBottomParams:
     max_grid_to_gap_ratio: float     # từ chối nếu cận lưới >= tỉ lệ này * khe nhỏ nhất khác 0
     n_monotone_bins: int             # số khoảng chia dải chuyển để kiểm đơn điệu (>= 2)
     max_penetration_mm: float        # >= 0: mặt trong mão được xuyên vào mesh gốc tối đa bấy nhiêu (khoảng cách CÓ DẤU)
-    max_edge_to_transition_ratio: float  # cạnh mesh trong vùng tác động phải <= tỉ lệ này x min(L, g>0)
+    max_edge_to_transition_ratio: float  # (0, 1.0]: cạnh mesh trong vùng tác động <= tỉ lệ này x min(L, g>0)
     max_concave_dihedral_deg: float  # góc lõm tối đa (độ) của cạnh trong vùng tác động; vượt -> từ chối
     min_margin_vertices: int         # vòng margin tối thiểu bấy nhiêu đỉnh (>= 3)
     min_margin_perimeter_mm: float   # chu vi vòng margin tối thiểu (> 0)
@@ -157,8 +158,10 @@ class CrownBottomParams:
             raise CrownBottomError("gap_tol_mm phải > 0")
         if num("max_penetration_mm", self.max_penetration_mm) < 0.0:
             raise CrownBottomError("max_penetration_mm phải >= 0")
-        if num("max_edge_to_transition_ratio", self.max_edge_to_transition_ratio) <= 0.0:
-            raise CrownBottomError("max_edge_to_transition_ratio phải > 0")
+        if not (0.0 < num("max_edge_to_transition_ratio", self.max_edge_to_transition_ratio) <= _MAX_EDGE_RATIO_CAP):
+            raise CrownBottomError(
+                f"max_edge_to_transition_ratio phải trong (0, {_MAX_EDGE_RATIO_CAP}]: cạnh dài hơn đoạn chuyển thì f nội suy "
+                "tuyến tính qua cạnh không còn mô tả được đường cong S (K23R2-2)")
         if not (0.0 <= num("max_concave_dihedral_deg", self.max_concave_dihedral_deg) < 180.0):
             raise CrownBottomError("max_concave_dihedral_deg phải trong [0, 180)")
         if isinstance(self.min_margin_vertices, (bool, np.bool_)) or not isinstance(self.min_margin_vertices, (int, np.integer)) \
@@ -344,8 +347,8 @@ def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any, *, cutoff_mm: flo
 def closest_on_mesh(V: Any, F: Any, points: Any, *, knn: int = 8, _cache: Optional[Dict[str, Any]] = None):
     """Với mỗi điểm: (khoảng cách chính xác tới mặt, chỉ số tam giác gần nhất, tọa độ trọng tâm (3) của điểm gần nhất).
 
-    KD-tree trên tâm tam giác; chứng nhận chính xác: tam giác ngoài ``knn`` láng giềng có khoảng cách >=
-    d_k - r_max; điểm không được chứng nhận quét lại bằng truy vấn bán kính (kết quả luôn chính xác).
+    KD-tree trên tâm tam giác; xác nhận chính xác: tam giác ngoài ``knn`` láng giềng có khoảng cách >=
+    d_k - r_max; điểm chưa được xác nhận quét lại bằng truy vấn bán kính (kết quả luôn chính xác).
     """
     v = np.asarray(V, dtype=np.float64)
     f = np.asarray(F, dtype=np.int64)
@@ -406,9 +409,9 @@ def closest_on_mesh(V: Any, F: Any, points: Any, *, knn: int = 8, _cache: Option
             bt[sel] = tb
             bq[sel] = q[m]
         ub = np.sqrt(best)
-        certified = (k >= nt) | (ub <= dk[:, -1] - rmax)
-        if not np.all(certified):
-            ii = np.nonzero(~certified)[0]
+        exact_ok = (k >= nt) | (ub <= dk[:, -1] - rmax)
+        if not np.all(exact_ok):
+            ii = np.nonzero(~exact_ok)[0]
             cand = tree.query_ball_point(p[ii], r=ub[ii] + rmax, return_sorted=False)
             lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(cand))
             if lens.sum():
@@ -682,7 +685,7 @@ def _verify_surface(name: str, verts: np.ndarray, faces: np.ndarray, V: np.ndarr
     tol = float(p.gap_tol_mm)
     max_abs = float(np.max(np.abs(err)))
     slope = _slope_gap(p)
-    certified = max_abs + slope * geo_err_mm
+    est_total = max_abs + slope * geo_err_mm  # ƯỚC LƯỢNG, không phải cận (K23R2-1)
     min_sd = float(sd.min())
     rep: Dict[str, Any] = {
         "surface": name,
@@ -694,19 +697,18 @@ def _verify_surface(name: str, verts: np.ndarray, faces: np.ndarray, V: np.ndarr
         "rms_gap_error_mm": float(math.sqrt(float(np.mean(err * err)))),
         "min_signed_distance_mm": min_sd,
         "max_penetration_mm": float(p.max_penetration_mm),
-        "geodesic_error_estimate_mm": float(geo_err_mm),
-        "certified_gap_error_bound_mm": certified,
-        "note_error": "max_abs_gap_error đo khe thật nhưng dùng f của chính trắc địa của WP (không độc lập); "
-                      "certified = max_abs + độ dốc khe x ước lượng sai số trắc địa (so với cận dưới Euclid)",
+        "estimated_geodesic_error_mm": float(geo_err_mm),
+        "estimated_gap_error_incl_geodesic_mm": est_total,
+        "note_error": "ƯỚC LƯỢNG, KHÔNG phải cận: max_abs_gap_error đo khe thật nhưng dùng f của chính trắc địa; estimated_* = max_abs + độ dốc khe x (max(w - Euclid)). Cổng an toàn chỉ dựa trên đo trực tiếp mesh kết quả (khoảng cách có dấu: max_penetration_mm, gap_tol_mm).",
     }
     if min_sd < -float(p.max_penetration_mm):
         raise CrownBottomError(
             f"{name}: mặt xuyên vào mesh gốc {-min_sd:.4g} mm > max_penetration_mm {p.max_penetration_mm}")
     if max_abs > tol:
         raise CrownBottomError(f"{name}: khe đo lại lệch khe mong muốn {max_abs:.4g} mm > cận {tol:.4g} mm")
-    if certified > tol:
+    if est_total > tol:
         raise CrownBottomError(
-            f"{name}: cận khe chứng nhận {certified:.4g} mm (đo {max_abs:.4g} + độ dốc {slope:.3g} x sai số trắc địa "
+            f"{name}: khe ước lượng {est_total:.4g} mm (đo {max_abs:.4g} + độ dốc {slope:.3g} x sai số trắc địa "
             f"ước lượng {geo_err_mm:.4g} mm) > cận {tol:.4g} mm")
     seal = fg >= 1.0 - 1e-12
     far = fg <= 1e-12

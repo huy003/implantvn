@@ -8,4 +8,5 @@
 - Benchmark `scripts/bench_crown_bottom.py`: MÔ PHỎNG công thức, không phải chạy BlueSky; 2.5-15 s cho spacing 0.12-0.05.
 - Tài liệu: `docs/knowledge/K23.md`, DECISIONS.md +1 dòng, THIRD_PARTY.md +1 dòng (DentCraft inner.rs gap, chỉ công thức). Synthetic, chưa ca thật.
 - Portability: 0 vi phạm; ast (3,9) ok. Full pytest (sau K23R): 2568 passed, 18 skipped, 0 failed (1544s).
-- K23R sửa (H1, H2, M3, M4, L5 đều thật; mỗi cái có test): Dijkstra thuần bị chặn; cận dưới Euclid độc lập + certified bound; khoảng cách có dấu + max_penetration_mm; bề dày tối thiểu thành kiểm; cổng cạnh dài/góc lõm/margin nhỏ/nhiều thành phần; nhãn RESEARCH ONLY. Chi tiết cuối `docs/knowledge/K23.md`.
+- K23R sửa (H1, H2, M3, M4, L5 đều thật; mỗi cái có test): Dijkstra thuần bị chặn; cận dưới Euclid độc lập + ước lượng sai số trắc địa (không phải cận); khoảng cách có dấu + max_penetration_mm; bề dày tối thiểu thành kiểm; cổng cạnh dài/góc lõm/margin nhỏ/nhiều thành phần; nhãn RESEARCH ONLY. Chi tiết cuối `docs/knowledge/K23.md`.
+- K23R2: đổi tên trường cận cũ -> estimated (không phải cận), cổng an toàn chỉ dựa kiểm có dấu; max_edge_to_transition_ratio <= 1.0; ghi giới hạn bề dày và cổng Euclid trong K23.md.

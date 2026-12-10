@@ -24,7 +24,7 @@ from tests.margin_line_meshes import revolve
 A_, G_, L_, C_ = 0.2, 0.4, 0.4, -0.28
 
 
-def cylinder(R=2.0, H=4.0, zm=2.0, nth=40, dz=0.25, slope=0.0):
+def cylinder(R=2.0, H=4.0, zm=2.0, nth=48, dz=0.25, slope=0.0):
     """Trụ/côn kín (bán kính r = R - slope*(z - zm)); trả V, F, vòng margin (đỉnh ở z = zm, sắp theo góc)."""
     zs = np.arange(0.0, H + 1e-9, dz)
     assert np.any(np.abs(zs - zm) < 1e-12)
@@ -38,7 +38,7 @@ def cylinder(R=2.0, H=4.0, zm=2.0, nth=40, dz=0.25, slope=0.0):
 def params(**kw):
     base = dict(cement_spacer_mm=A_, no_cement_gap_mm=G_, transition_len_mm=L_, profile="bsr_rational", bias_c=C_,
                 spacing_mm=0.08, geodesic_method="dijkstra_ks", gap_tol_mm=0.05, max_grid_to_gap_ratio=0.7,
-                n_monotone_bins=5, max_penetration_mm=0.03, max_edge_to_transition_ratio=1.2,
+                n_monotone_bins=5, max_penetration_mm=0.03, max_edge_to_transition_ratio=1.0,
                 max_concave_dihedral_deg=60.0, min_margin_vertices=8, min_margin_perimeter_mm=1.0)
     base.update(kw)
     return CrownBottomParams(**base)
@@ -343,15 +343,15 @@ def test_k23r_h1_independent_euclid_check_catches_edge_path_bias(monkeypatch):
         build_crown_bottom(V, F, ids, params())
 
 
-def test_k23r_h1_ks_on_staggered_cylinder_reports_certified_bound():
+def test_k23r_h1_ks_on_staggered_cylinder_reports_estimate():
     zs = np.round(np.arange(0, 4.0 + 1e-9, 0.2), 9)
     V, F, rings = stagger_cyl(2.0, zs, 60, True)
     ids = np.array(rings[int(np.argmin(np.abs(zs - 2.0)))])
     r = build_crown_bottom(V, F, ids, params())
     ver = r.verification["intaglio"]
-    assert ver["geodesic_error_estimate_mm"] < 0.01
-    assert ver["certified_gap_error_bound_mm"] >= ver["max_abs_gap_error_mm"]
-    assert ver["certified_gap_error_bound_mm"] <= 0.05
+    assert ver["estimated_geodesic_error_mm"] < 0.01
+    assert ver["estimated_gap_error_incl_geodesic_mm"] >= ver["max_abs_gap_error_mm"]
+    assert "certified_gap_error_bound_mm" not in ver  # ước lượng, không tuyên bố cận (K23R2-1)
     assert r.provenance["label"].startswith("RESEARCH ONLY")
 
 
@@ -387,7 +387,7 @@ def test_k23r_h2_penetration_at_convex_corner_raises():
     ids = np.nonzero((np.abs(np.hypot(Vm[:, 0], Vm[:, 1]) - 3.0) < 1e-6) & (np.abs(Vm[:, 2] - 2.0) < 1e-9))[0]
     ids = ids[np.argsort(np.arctan2(Vm[ids, 1], Vm[ids, 0]))]
     with pytest.raises(CrownBottomError, match="xuyên"):
-        build_crown_bottom(Vm, Fm, ids, params(max_edge_to_transition_ratio=2.0))
+        build_crown_bottom(Vm, Fm, ids, params())
 
 
 def test_k23r_m3_min_thickness_deficit_raises():
@@ -405,7 +405,7 @@ def test_k23r_m4_concave_corner_in_active_zone_raises():
     ids = np.nonzero((np.abs(np.hypot(Vs[:, 0], Vs[:, 1]) - 2.5) < 1e-6) & (np.abs(Vs[:, 2] - 2.0) < 1e-9))[0]
     ids = ids[np.argsort(np.arctan2(Vs[ids, 1], Vs[ids, 0]))]
     with pytest.raises(CrownBottomError, match="cạnh lõm"):
-        build_crown_bottom(Vs, Fs, ids, params(max_edge_to_transition_ratio=2.0))
+        build_crown_bottom(Vs, Fs, ids, params())
 
 
 def test_k23r_l5_small_margin_and_two_components_raise():
@@ -427,3 +427,13 @@ def test_k23r_l5_new_params_required_and_validated():
                dict(min_margin_vertices=2), dict(min_margin_perimeter_mm=0.0)):
         with pytest.raises(CrownBottomError):
             build_crown_bottom(V, F, ids, params(**kw))
+
+
+def test_k23r2_edge_ratio_capped_and_coarse_meshes_raise():
+    V, F, ids = cylinder()
+    with pytest.raises(CrownBottomError, match="max_edge_to_transition_ratio"):
+        build_crown_bottom(V, F, ids, params(max_edge_to_transition_ratio=3.0))
+    for dz, zm, H in ((0.5, 2.0, 4.0), (0.8, 1.6, 3.2), (1.0, 2.0, 4.0)):  # lưới thô: trước đây ratio 3-5 cho 'ok' với khe lệch
+        Vc, Fc, idc = cylinder(dz=dz, zm=zm, H=H, nth=60)
+        with pytest.raises(CrownBottomError, match="cạnh mesh"):
+            build_crown_bottom(Vc, Fc, idc, params())
