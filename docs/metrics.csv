@@ -27,3 +27,4 @@ K22,2026-12-10,merged-synth,,,
 K11e,2026-12-10,blocked-owner,,,
 2026-12-10,main@5268a5e (K21b+K24),pytest,2570 passed 18 skipped 0 failed
 2026-12-10,main@ef33840 (K18c+A9-12),pytest,2578 passed 18 skipped 0 failed
+2026-12-10,main@cea9aac (K23),pytest,2614 passed 18 skipped 0 failed
