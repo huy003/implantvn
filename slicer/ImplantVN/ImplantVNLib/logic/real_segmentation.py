@@ -28,6 +28,44 @@ LABEL_TO_MASK_KEY: Dict[str, str] = {
 }
 
 
+# Giới hạn bộ nhớ (không phải ngưỡng lâm sàng): CBCT > 20 triệu voxel làm nnU-Net bị OOM trên máy 16 GB dùng chung.
+# Weights DentalSegmentator vốn chạy ở ~0.43/0.31/0.43 mm nên hạ về 0.4 mm đẳng hướng gần với bước gốc của mô hình.
+MAX_DIRECT_VOXELS = 20_000_000
+RESAMPLE_SPACING_MM = 0.4
+
+
+def _downsample_volume(vol: Any, target_mm: float):
+    from scipy import ndimage
+    from ivn.geom.dicom_io import Volume
+
+    shape = vol.data.shape
+    sp_kji = (float(vol.spacing[2]), float(vol.spacing[1]), float(vol.spacing[0]))
+    new_shape = tuple(max(2, int(round(n * s / target_mm))) for n, s in zip(shape, sp_kji))
+    data = ndimage.zoom(np.asarray(vol.data, np.float32), [m / n for m, n in zip(new_shape, shape)],
+                        order=1, grid_mode=True, mode="nearest")
+    aff = np.array(vol.affine, float)
+    new_aff = aff.copy()
+    # grid_mode=True: mép voxel căn nhau -> bước mới = bước cũ x f, gốc dịch (f-1)/2 voxel cũ
+    for ax_ijk, ax_kji in ((0, 2), (1, 1), (2, 0)):
+        f = shape[ax_kji] / data.shape[ax_kji]
+        new_aff[:3, ax_ijk] = aff[:3, ax_ijk] * f
+        new_aff[:3, 3] = new_aff[:3, 3] + aff[:3, ax_ijk] * (f - 1.0) * 0.5
+    sp_new = tuple(float(np.linalg.norm(new_aff[:3, i])) for i in range(3))
+    nv = Volume(data=data, affine=new_aff, spacing=sp_new, series_uid=vol.series_uid,
+                provenance={"source": "real_sample_bundle", "resampled_for_memory_mm": target_mm})
+    return nv, shape
+
+
+def _upsample_mask(mask: np.ndarray, shape_orig) -> np.ndarray:
+    from scipy import ndimage
+
+    out = ndimage.zoom(mask.astype(np.uint8), [o / n for o, n in zip(shape_orig, mask.shape)],
+                       order=0, grid_mode=True, mode="nearest")
+    if out.shape != tuple(shape_orig):
+        raise SegmentationUnavailable(f"Phóng lại mask sai kích thước {out.shape} != {tuple(shape_orig)}")
+    return out.astype(bool)
+
+
 class SegmentationUnavailable(RealSampleError):
     """Thieu may phan doan / weights: Buoc 3 giu khoa (fail-closed)."""
 
@@ -64,17 +102,23 @@ def run_real_segmentation(case_key: str, *, seg_home: Path, device: str = "cpu",
         spacing=tuple(float(s) for s in bundle.meta["spacing_mm"]), series_uid=bundle.case_id,
         provenance={"source": "real_sample_bundle"},
     )
-    res = run_segmentation(vol, cfg, runner_fn=runner_fn)
+    big = vol.data.size > MAX_DIRECT_VOXELS
+    run_vol, shape_orig = (vol, None)
+    if big:
+        run_vol, shape_orig = _downsample_volume(vol, RESAMPLE_SPACING_MM)
+    res = run_segmentation(run_vol, cfg, runner_fn=runner_fn)
     masks = {}
     for name, lm in res.labels.items():
         key = LABEL_TO_MASK_KEY.get(name)
         if key is None:
             raise SegmentationUnavailable(f"Nhãn lạ từ DentalSegmentator: {name!r} (từ chối, không đoán).")
-        masks[key] = np.asarray(lm.data, dtype=bool)
+        m = np.asarray(lm.data, dtype=bool)
+        masks[key] = _upsample_mask(m, shape_orig) if big else m
     save_segmentation(bdir, masks, {
         "source": SEG_SOURCE_VI, "review_status": res.metadata.get("review_status"), "model_version": res.model_version,
         "device_used": res.device_used, "runtime_seconds": res.runtime_seconds,
         "voxels": {k: int(v.sum()) for k, v in masks.items()},
+        "input_resampled_mm": RESAMPLE_SPACING_MM if big else None,
         "sinus": "KHÔNG có (DentalSegmentator không phân đoạn xoang) — RBH chứng nhận = UNKNOWN",
     })
     return json.loads((Path(bdir) / "seg_meta.json").read_text(encoding="utf-8"))

@@ -278,3 +278,17 @@ def test_run_real_segmentation_with_fake_runner_is_draft_ai(monkeypatch, tmp_pat
 def test_segmentation_unavailable_is_fail_closed(tmp_path):
     with pytest.raises(rseg.SegmentationUnavailable, match="Chưa cài nnU-Net"):
         rseg._segmentator_paths(tmp_path)
+
+
+def test_downsample_and_upsample_keep_world_geometry():
+    from ivn.geom.dicom_io import Volume
+
+    aff = np.diag([0.2, 0.2, 0.2, 1.0])
+    aff[:3, 3] = [10, 20, 30]
+    v = Volume(data=np.zeros((40, 50, 60), np.float32), affine=aff, spacing=(0.2, 0.2, 0.2), series_uid="x", provenance={})
+    nv, shape = rseg._downsample_volume(v, 0.4)
+    assert nv.data.shape == (20, 25, 30) and all(abs(s - 0.4) < 1e-9 for s in nv.spacing)
+    assert np.allclose(nv.index_to_lps(np.array([[7, 7, 7]]))[0], v.index_to_lps(np.array([[14.5, 14.5, 14.5]]))[0])
+    m = np.zeros(nv.data.shape, bool)
+    m[5:10, 5:10, 5:10] = True
+    assert rseg._upsample_mask(m, shape).sum() == 1000 and rseg._upsample_mask(m, shape).shape == shape
