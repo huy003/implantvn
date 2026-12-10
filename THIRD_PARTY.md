@@ -13,3 +13,4 @@
 | Slicer-FSP | e016978 | không có file LICENSE (README ghi Apache-2.0) | — | WP K18 | Chỉ tham khảo thuật toán bằng lời (clip theo đường cong, Hollow, Margin); KHÔNG chép mã; muốn dùng mã phải báo Owner quyết |
 | DentCraft crates/dentcraft-design/src/axis.rs | 70882f9 | MIT OR Apache-2.0 | — | K22 (`ivn/insertion.py`) | Chỉ tham khảo ý tưởng (tia che khuất, độ sâu ngang, tìm trục nón); KHÔNG port code; viết độc lập |
 | Slicer-FSP RegisterModule.py | e016978 | không có LICENSE | — | K22 | Chỉ đọc (undercut theo góc pháp tuyến); không dùng code |
+| DentCraft crates/dentcraft-design/src/inner.rs (`gap`) | 70882f9 | MIT OR Apache-2.0 | — | K23 (`ivn/crown_bottom.py`, `smoothstep_s`) | Chỉ công thức khe smoothstep (3 dòng) viết lại độc lập bằng numpy; KHÔNG port lưới độ cao 2D của inner.rs. Giữ ghi nguồn trong docstring |
