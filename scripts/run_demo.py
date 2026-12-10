@@ -212,6 +212,40 @@ def _export_options_table(case_data: dict[str, Any], dest_path: Path, disclaimer
     )
 
 
+def run_case_pipeline(case_key: str, tmp_path: Path) -> tuple[dict[str, Any], dict[str, Any], Any]:
+    """Chạy chuỗi F01-F14 cho một ca phantom (``r46``/``r16``) trong *tmp_path*.
+
+    Hàm public dùng chung cho ``run_demo`` và ``slicer/ImplantVN/logic/demo_case.py``
+    (không nhân bản logic). Trả về ``(result, trace, spec)``: ``result`` là dict gốc của
+    ``_run_full_chain_pipeline``; ``trace`` chứa thêm volume, mask, mesh IOS, các phương án...
+    """
+    (key,) = parse_cases_arg(case_key)
+    _check_matplotlib_available()
+    _install_pytest_shim_if_missing()
+    from tests.e2e.test_e2e_full_chain import _FullChainSpec, _run_full_chain_pipeline
+
+    spec_cfg = _CASE_SPECS[key]
+    spec = _FullChainSpec(
+        case_id=spec_cfg["case_id"],
+        arch_scenario=spec_cfg["arch_scenario"],
+        bite_mode=spec_cfg["bite_mode"],
+        src_patient_prefix=spec_cfg["src_patient_prefix"],
+        seed=spec_cfg["seed"],
+    )
+    trace: dict[str, Any] = {}
+    mp = _RestoringMonkeyPatch()
+    try:
+        result = _run_full_chain_pipeline(
+            spec,
+            tmp_path=Path(tmp_path),
+            monkeypatch=mp,  # type: ignore[arg-type]
+            trace=trace,
+        )
+    finally:
+        mp.undo()
+    return result, trace, spec
+
+
 def run_demo(out_dir: Path, cases: Sequence[str] = ("r46", "r16")) -> dict[str, Any]:
     """Execute the full ImplantVN synthetic Demo V1 pipeline and write outputs to *out_dir*."""
     selected_cases = parse_cases_arg(",".join(cases))
@@ -219,7 +253,6 @@ def run_demo(out_dir: Path, cases: Sequence[str] = ("r46", "r16")) -> dict[str, 
     _install_pytest_shim_if_missing()
 
     from ivn.options import NO_BEST_DISCLAIMER
-    from tests.e2e.test_e2e_full_chain import _FullChainSpec, _run_full_chain_pipeline
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -228,28 +261,12 @@ def run_demo(out_dir: Path, cases: Sequence[str] = ("r46", "r16")) -> dict[str, 
     case_summaries: dict[str, dict[str, Any]] = {}
 
     for case_key in selected_cases:
-        spec_cfg = _CASE_SPECS[case_key]
-        spec = _FullChainSpec(
-            case_id=spec_cfg["case_id"],
-            arch_scenario=spec_cfg["arch_scenario"],
-            bite_mode=spec_cfg["bite_mode"],
-            src_patient_prefix=spec_cfg["src_patient_prefix"],
-            seed=spec_cfg["seed"],
-        )
         case_t0 = time.perf_counter()
         case_out_dir = out_path / case_key
         case_out_dir.mkdir(parents=True, exist_ok=True)
 
         with tempfile.TemporaryDirectory(prefix=f"implantvn_demo_{case_key}_") as tmp_dir:
-            mp = _RestoringMonkeyPatch()
-            try:
-                result = _run_full_chain_pipeline(
-                    spec,
-                    tmp_path=Path(tmp_dir),
-                    monkeypatch=mp,  # type: ignore[arg-type]
-                )
-            finally:
-                mp.undo()
+            result, _trace, spec = run_case_pipeline(case_key, Path(tmp_dir))
 
             fdi = int(result["fdi_detected"])
             case_dir = Path(result["case_dir"])

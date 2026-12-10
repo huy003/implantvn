@@ -5,6 +5,7 @@ Zero geometry, decision, or cost calculations are implemented here.
 """
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -14,7 +15,7 @@ from ivn.report_guard import guard as report_guard_text
 from .env_check import EnvCheckResult, run_env_check
 from .layers import LayerManager, LayerState
 from .reslice import ReslicePlanes, compute_reslice_matrices
-from .workflow_gate import CLINICAL_DISCLAIMER_VI, StepStatus, WorkflowGate, WorkflowGateError
+from .workflow_gate import CLINICAL_DISCLAIMER_VI, StepStatus, WorkflowGate, WorkflowGateError, is_ai_actor
 
 
 class ShellSession:
@@ -41,10 +42,68 @@ class ShellSession:
         self.current_step: int = 1
         self.last_reslice: Optional[ReslicePlanes] = None
         self.env_status: Optional[EnvCheckResult] = None
+        self.demo_bundle: Any = None
+        self.demo_scene: Any = None
+        self._demo_panel_actor: Optional[str] = None
 
     def check_environment(self, *, check_slicer: bool = False) -> EnvCheckResult:
         self.env_status = run_env_check(check_slicer=check_slicer)
         return self.env_status
+
+    def load_demo_bundle(self, bundle: Any, scene: Any = None) -> None:
+        """Gắn ca demo: tạo cổng duyệt MỚI (mọi bước chưa duyệt, không tự approve)."""
+        self.case_id = bundle.case_id
+        self.site_fdi = bundle.site_fdi
+        self.gate = WorkflowGate(pathway=bundle.pathway)
+        self.current_step = 1
+        self.demo_bundle = bundle
+        self.demo_scene = scene
+        self._demo_panel_actor = None
+
+    def sync_demo_scene(self) -> Dict[str, bool]:
+        """Ẩn/hiện node MRML theo bước đã mở khóa (cổng duyệt quyết định)."""
+        if self.demo_scene is None:
+            return {}
+        return self.demo_scene.apply_gate_visibility(self.gate.can_open_step)
+
+    def bind_demo_decision_panel(self, panel: Any, actor: str) -> bool:
+        """Nối Bước 8 với ca demo khi Bước 8 đã mở khóa; trả True nếu vừa nối mới."""
+        if self.demo_bundle is None or is_ai_actor(actor):
+            return False
+        if not self.gate.can_open_step(8) or self._demo_panel_actor == actor:
+            return False
+        from .demo_case import build_decision_slot_context
+
+        ctx = build_decision_slot_context(
+            self.demo_bundle,
+            clinician_id=actor,
+            review_graph=self.gate.graph,
+            upstream_approved=True,
+        )
+        panel.bind_context(ctx)
+        self._demo_panel_actor = actor
+        return True
+
+    def demo_step_lines(self, step_idx: int) -> List[str]:
+        if self.demo_bundle is None:
+            return []
+        from .demo_steps import step_lines
+
+        return step_lines(self.demo_bundle, step_idx)
+
+    def export_demo_report(self, dest_dir: Path, actor: str) -> Path:
+        """Chép PDF demo ra *dest_dir*; chỉ khi cổng Bước 9 cho phép và actor là bác sĩ."""
+        if self.demo_bundle is None:
+            raise WorkflowGateError("Chưa nạp ca demo")
+        if is_ai_actor(actor):
+            raise WorkflowGateError("Cần mã bác sĩ để xuất báo cáo")
+        if not self.gate.can_export_report():
+            raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất PDF")
+        dest = Path(dest_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        out = dest / self.demo_bundle.pdf_path.name
+        shutil.copy2(self.demo_bundle.pdf_path, out)
+        return out
 
     def disclaimer(self) -> str:
         return CLINICAL_DISCLAIMER_VI

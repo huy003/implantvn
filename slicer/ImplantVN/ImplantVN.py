@@ -101,6 +101,8 @@ except ImportError:
             pass
 
 
+from logic.demo_case import DEMO_CASE_KEYS, DemoCaseBundle, build_demo_bundle
+from logic.demo_scene import load_demo_scene
 from logic.env_check import EnvCheckResult, run_env_check
 from logic.mrml_bridge import sync_layer_display_nodes
 from logic.pano_step import (
@@ -156,7 +158,9 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def setup(self) -> None:
         ScriptedLoadableModuleWidget.setup(self)
         self.logic = ImplantVNLogic()
-        self.shell_view = ImplantVNShellView(self.logic.session, parent=self.parent)
+        self.shell_view = ImplantVNShellView(
+            self.logic.session, parent=self.parent, demo_loader=self.logic.loadDemoCase
+        )
         self.pano_step_widget = PanoStepWidget(
             self.logic.pano_step,
             parent=self.parent,
@@ -273,6 +277,23 @@ class ImplantVNLogic(ScriptedLoadableModuleLogic):
         if _HAS_SLICER and slice_nodes:
             apply_reslice_to_slicer_nodes(planes, slice_nodes)
         return planes
+
+    def loadDemoCase(self, case_key: str) -> DemoCaseBundle:
+        """Chạy pipeline demo phantom R46/R16, dựng cảnh MRML và gắn vào phiên (chưa duyệt bước nào)."""
+        if case_key not in DEMO_CASE_KEYS:
+            raise ValueError(f"Mã ca demo không hợp lệ: {case_key!r}")
+        bundle = build_demo_bundle(case_key)
+        old_scene = self.session.demo_scene
+        scene = None
+        if _HAS_SLICER:
+            if old_scene is not None:
+                old_scene.remove_all()
+            scene = load_demo_scene(bundle)
+        self.session.load_demo_bundle(bundle, scene)
+        if scene is not None:
+            self.syncLayerNodes(scene.layer_node_map())
+        self.session.sync_demo_scene()
+        return bundle
 
     def syncLayerNodes(self, node_map: Dict[str, Any]) -> None:
         effective = self.session.effective_layers()

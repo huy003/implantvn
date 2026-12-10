@@ -6,7 +6,8 @@ are delegated to ``logic.shell_logic.ShellSession`` and ``ivn.*``.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     import ctk  # type: ignore
@@ -19,6 +20,7 @@ except ImportError:
     _HAS_QT = False
 
 from decision_panel import DecisionPanelPlaceholder
+from logic.demo_case import DEMO_DISCLAIMER_VI
 from logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
 from logic.shell_logic import ShellSession
 from logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
@@ -27,9 +29,20 @@ from logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
 class ImplantVNShellView:
     """Builds and refreshes the Vietnamese 9-step UI + mode toggle + 10-layer panel."""
 
-    def __init__(self, session: ShellSession, parent: Any = None) -> None:
+    DEMO_STEPS = (1, 3, 4, 5, 6, 7, 9)
+
+    def __init__(
+        self,
+        session: ShellSession,
+        parent: Any = None,
+        demo_loader: Optional[Callable[[str], Any]] = None,
+    ) -> None:
         self.session = session
         self.parent = parent
+        self.demo_loader = demo_loader
+        self._demo_case_combo: Any = None
+        self._demo_warning_label: Any = None
+        self._demo_texts: Dict[int, Any] = {}
         self.root_widget: Any = None
         self.decision_panel = DecisionPanelPlaceholder()
         self._step_buttons: Dict[int, Any] = {}
@@ -60,6 +73,23 @@ class ImplantVNShellView:
         )
         self._banner_label.setWordWrap(True)
         main_layout.addWidget(self._banner_label)
+
+        # Cảnh báo phantom: luôn hiển thị, kể cả khi chưa nạp ca.
+        self._demo_warning_label = qt.QLabel(DEMO_DISCLAIMER_VI)
+        self._demo_warning_label.setStyleSheet(
+            "background-color: #b91c1c; color: #ffffff; font-weight: bold; padding: 4px;"
+        )
+        main_layout.addWidget(self._demo_warning_label)
+
+        demo_bar = qt.QHBoxLayout()
+        self._demo_case_combo = qt.QComboBox()
+        self._demo_case_combo.addItem("R46 (hàm dưới, ống thần kinh)", "r46")
+        self._demo_case_combo.addItem("R16 (hàm trên, xoang)", "r16")
+        demo_btn = qt.QPushButton("Nạp ca demo (phantom R46/R16)")
+        demo_btn.clicked.connect(lambda _c=False: self._on_load_demo())
+        demo_bar.addWidget(self._demo_case_combo)
+        demo_bar.addWidget(demo_btn)
+        main_layout.addLayout(demo_bar)
 
         top_bar = qt.QHBoxLayout()
         top_bar.addWidget(qt.QLabel("Bác sĩ thực hiện:"))
@@ -167,6 +197,17 @@ class ImplantVNShellView:
         layout.addWidget(title)
         layout.addWidget(note)
 
+        if step.index in self.DEMO_STEPS:
+            text = qt.QPlainTextEdit()
+            text.setReadOnly(True)
+            text.setPlainText(DEMO_DISCLAIMER_VI)
+            layout.addWidget(text)
+            self._demo_texts[step.index] = text
+        if step.index == 9:
+            export_btn = qt.QPushButton("Xuất báo cáo PDF (qua cổng duyệt)")
+            export_btn.clicked.connect(lambda _c=False: self._on_export_pdf())
+            layout.addWidget(export_btn)
+            self._edit_controls.append(export_btn)
         if step.index == 8 and self.decision_panel.widget is not None:
             layout.addWidget(self.decision_panel.widget)
 
@@ -198,9 +239,40 @@ class ImplantVNShellView:
         if self._status_label is not None:
             self._status_label.setText(message)
 
+    def _on_load_demo(self) -> None:
+        if self.demo_loader is None or self._demo_case_combo is None:
+            self._set_status("BLOCKED: chưa cấu hình trình nạp ca demo.")
+            return
+        key = self._demo_case_combo.currentData
+        self._set_status(f"Đang chạy pipeline phantom {str(key).upper()} (~10-20 giây)...")
+        try:
+            self.demo_loader(key)
+            self._set_status(
+                f"Đã nạp ca demo {str(key).upper()} — {DEMO_DISCLAIMER_VI}. "
+                "Mọi bước vẫn chờ bác sĩ rà soát và duyệt."
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
+        self.refresh()
+
+    def _on_export_pdf(self) -> None:
+        try:
+            dest = Path.home() / "ImplantVN_demo_reports"
+            out = self.session.export_demo_report(dest, self._actor_id())
+            self._set_status(f"Đã xuất PDF: {out}")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+
     def _on_select_step(self, step_idx: int) -> None:
         try:
             self.session.select_step(step_idx)
+            if step_idx == 8:
+                try:
+                    self.session.bind_demo_decision_panel(self.decision_panel, self._actor_id())
+                except Exception as bind_exc:  # noqa: BLE001
+                    self._set_status(f"BLOCKED: không nối bảng quyết định: {bind_exc}")
+                    self.refresh()
+                    return
             self._set_status(f"Đang mở Bước {step_idx}.")
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
@@ -309,6 +381,11 @@ class ImplantVNShellView:
             )
             btn.setEnabled(status.unlocked and not is_patient)
             btn.setChecked(status.index == self.session.current_step)
+
+        for idx, widget in self._demo_texts.items():
+            lines = self.session.demo_step_lines(idx)
+            widget.setPlainText("\n".join(lines) if lines else DEMO_DISCLAIMER_VI)
+        self.session.sync_demo_scene()
 
         if self._step_stack is not None:
             self._step_stack.setCurrentIndex(max(0, self.session.current_step - 1))
