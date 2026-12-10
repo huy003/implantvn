@@ -488,6 +488,7 @@ def _run_f07_reg_and_bite_stage(
     case_dir: Path,
     bite_mode: str,
     seed: int,
+    trace: dict[str, Any] | None = None,
 ) -> tuple[
     RegistrationResult,
     BiteAlignmentResult,
@@ -516,6 +517,11 @@ def _run_f07_reg_and_bite_stage(
         reference_tooth_count=p_ios["tooth_count"],
         config=SYNTH_REG_CONFIG,
     )
+    if trace is not None:
+        trace["ios_mesh"] = {
+            "vertices": np.asarray(p_ios["ios_vertices"], dtype=float).copy(),
+            "faces": np.asarray(p_ios["ios_faces"], dtype=np.int64).copy(),
+        }
     assert reg_res.frame == "CBCT_LPS"
     assert_rigid(reg_res.transform_ios_to_cbct, name="reg.transform_ios_to_cbct")
     assert float(np.linalg.det(reg_res.transform_ios_to_cbct[:3, :3])) == pytest.approx(1.0, abs=1e-6)
@@ -1399,6 +1405,7 @@ def _run_full_chain_pipeline(
         case_dir=case_dir,
         bite_mode=spec.bite_mode,
         seed=spec.seed,
+        trace=state,
     )
     state["reg_res"] = reg_res
     state["bite_res"] = bite_res
@@ -1942,6 +1949,27 @@ def _run_full_chain_pipeline(
             total_vnd_str,
             "không đo được",
         ],
+    )
+
+    # Dữ liệu bổ sung cho cảnh demo trong Slicer (scripts/run_demo.py -> demo_case).
+    state.update(
+        {
+            "volume": vol,
+            "masks": dict(adapter_base_masks),
+            "effective_bone": eff_bone_lm,
+            "prosthetic": prosthetic,
+            "approved_plan": approved_plan,
+            "candidates": decision_candidates,
+            "decision_result": dec_res,
+            "decision_config": decision_cfg,
+            "exported_options": exported,
+            "priced_options": priced,
+            "presented_cost_options": presented_cost,
+            "measurements": measurements,
+            "case_json_path": case_json_path,
+            "case_data": validated,
+            "reviewer": reviewer,
+        }
     )
 
     return {

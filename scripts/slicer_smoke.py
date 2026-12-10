@@ -728,6 +728,91 @@ def step_slicer_registration_check(repo_root: Optional[Path]) -> StepResult:
     )
 
 
+def step_demo_scene(case_key: str) -> StepResult:
+    """Dựng cảnh demo phantom (R46/R16) trong MRML thật và kiểm node, màu, tọa độ LPS<->RAS."""
+    name = f"demo_scene_{case_key}"
+    slicer_mod = _get_slicer_module()
+    if slicer_mod is None or getattr(slicer_mod, "mrmlScene", None) is None:
+        return StepResult(
+            name=name,
+            status="SKIP",
+            message="No live Slicer MRML scene detected (offline mode)",
+            details={},
+        )
+    try:
+        import matplotlib  # noqa: F401
+    except ImportError:
+        return StepResult(
+            name=name,
+            status="SKIP",
+            message='Thiếu matplotlib (pipeline demo xuất PDF): slicer.util.pip_install("matplotlib") rồi chạy lại',
+            details={},
+        )
+    nodes: List[Any] = []
+    refs = None
+    try:
+        import numpy as np
+        from logic.demo_case import SEGMENT_SPECS, build_demo_bundle
+        from logic.demo_scene import load_demo_scene
+        from logic.mrml_bridge import (
+            segmentation_node_to_binary_mask_lps,
+            volume_node_to_array_and_affine_lps,
+        )
+
+        bundle = build_demo_bundle(case_key)
+        refs = load_demo_scene(bundle)
+        nodes = refs.all_nodes()
+
+        arr, affine = volume_node_to_array_and_affine_lps(refs.volume_node)
+        if arr.shape != bundle.volume_data.shape:
+            raise AssertionError(f"volume shape {arr.shape} != {bundle.volume_data.shape}")
+        if not np.allclose(affine, bundle.volume_affine_lps, atol=1e-6):
+            raise AssertionError("affine IJK->LPS không khớp sau round-trip RAS")
+
+        seg = refs.segmentation_node
+        seg_counts: Dict[str, int] = {}
+        for key, mask in bundle.masks.items():
+            spec = SEGMENT_SPECS[key]
+            got, _ = segmentation_node_to_binary_mask_lps(seg, spec.segment_id, refs.volume_node)
+            seg_counts[key] = int(got.sum())
+            if seg_counts[key] == 0:
+                raise AssertionError(f"segment {spec.segment_id} rỗng")
+            rgb = seg.GetSegmentation().GetSegment(spec.segment_id).GetColor()
+            if not np.allclose(rgb, spec.color_rgb, atol=1e-3):
+                raise AssertionError(f"màu segment {spec.segment_id} sai: {tuple(rgb)}")
+
+        if refs.axis_node.GetNumberOfControlPoints() != 2:
+            raise AssertionError("markup trục implant phải có 2 điểm")
+        n_models = len(refs.groups["implant_candidates"]) + 2  # + mão + IOS
+        if len(refs.groups["implant_candidates"]) != len(bundle.options):
+            raise AssertionError("số trụ implant ứng viên không khớp số phương án")
+        return StepResult(
+            name=name,
+            status="PASS",
+            message=f"{bundle.case_id} | {bundle.disclaimer_vi} | segments={len(seg_counts)} models={n_models}",
+            details={
+                "case_id": bundle.case_id,
+                "site_fdi": bundle.site_fdi,
+                "segment_voxels": seg_counts,
+                "n_implant_models": len(refs.groups["implant_candidates"]),
+                "disclaimer": bundle.disclaimer_vi,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        return StepResult(
+            name=name,
+            status="FAIL",
+            message=f"{type(exc).__name__}: {exc}",
+            details={},
+        )
+    finally:
+        for node in nodes:
+            try:
+                slicer_mod.mrmlScene.RemoveNode(node)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def run_smoke(
     repo_root: Optional[Union[str, Path]] = None,
     *,
@@ -781,6 +866,19 @@ def run_smoke(
         )
 
     _record(step_slicer_registration_check(resolved_root))
+
+    for demo_key in ("r46", "r16"):
+        if imp_res.status == "PASS":
+            _record(step_demo_scene(demo_key))
+        else:
+            _record(
+                StepResult(
+                    name=f"demo_scene_{demo_key}",
+                    status="SKIP",
+                    message="Skipped because import_module did not pass",
+                    details={},
+                )
+            )
 
     passed = sum(1 for r in results if r.status == "PASS")
     failed = sum(1 for r in results if r.status == "FAIL")

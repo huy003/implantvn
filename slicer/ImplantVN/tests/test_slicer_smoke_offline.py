@@ -82,10 +82,15 @@ def test_slicer_smoke_offline_full_pass(
     captured = capsys.readouterr().out
     assert summary.exit_code == 0
     assert summary.failed_count == 0
-    assert summary.skipped_count == 0
-    assert summary.passed_count == summary.total_count == 6
-    assert all(step.status == "PASS" for step in summary.steps)
-    assert "PASS: 6/6" in captured
+    # 6 bước lõi PASS; 2 bước demo_scene_* cần MRML thật nên SKIP ngoài Slicer.
+    assert summary.skipped_count == 2
+    assert summary.passed_count == 6 and summary.total_count == 8
+    assert all(
+        step.status == ("SKIP" if step.name.startswith("demo_scene_") else "PASS")
+        for step in summary.steps
+    )
+    assert {s.name for s in summary.steps if s.status == "SKIP"} == {"demo_scene_r46", "demo_scene_r16"}
+    assert "PASS: 6/8 (SKIP: 2)" in captured
 
     by_name = {step.name: step for step in summary.steps}
     assert by_name["env_info"].details["slicer"] == "5.8.1-offline-mock"
@@ -119,7 +124,7 @@ def test_slicer_smoke_exec_in_console_style(
     assert "[PASS] pano_step_phantom:" in out
     assert "[PASS] decision_panel_phantom:" in out
     assert "[PASS] slicer_registration_check:" in out
-    assert "PASS: 6/6" in out
+    assert "PASS: 6/8 (SKIP: 2)" in out
 
 
 def test_slicer_smoke_missing_matplotlib_still_passes_core(

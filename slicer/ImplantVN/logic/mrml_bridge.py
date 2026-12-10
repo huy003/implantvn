@@ -196,3 +196,99 @@ def sync_layer_display_nodes(
             display_node.SetVisibility(1 if state.visible else 0)
         if hasattr(display_node, "SetOpacity"):
             display_node.SetOpacity(float(state.opacity))
+
+
+def model_node_from_mesh_lps(
+    vertices_lps: Sequence[Sequence[float]],
+    faces: Sequence[Sequence[int]],
+    *,
+    name: str,
+    color_rgb: Sequence[float] = (0.8, 0.8, 0.8),
+    opacity: float = 1.0,
+) -> Any:
+    """Create a ``vtkMRMLModelNode`` from a ``CBCT_LPS`` triangle mesh (converted to RAS via ``ivn.frames``)."""
+    import slicer  # type: ignore
+    import vtk  # type: ignore
+
+    verts = np.asarray(vertices_lps, dtype=float)
+    tris = np.asarray(faces, dtype=np.int64)
+    if verts.ndim != 2 or verts.shape[1] != 3 or not np.all(np.isfinite(verts)):
+        raise FrameError(f"{name}: vertices phải là (N, 3) hữu hạn")
+    if tris.ndim != 2 or tris.shape[1] != 3 or tris.size == 0 or tris.min() < 0 or tris.max() >= len(verts):
+        raise FrameError(f"{name}: faces phải là (M, 3) với chỉ số hợp lệ")
+    verts_ras = points_lps_to_ras(verts)
+
+    points = vtk.vtkPoints()
+    for x, y, z in verts_ras:
+        points.InsertNextPoint(float(x), float(y), float(z))
+    cells = vtk.vtkCellArray()
+    for a, b, c in tris:
+        cells.InsertNextCell(3)
+        cells.InsertCellPoint(int(a))
+        cells.InsertCellPoint(int(b))
+        cells.InsertCellPoint(int(c))
+    poly = vtk.vtkPolyData()
+    poly.SetPoints(points)
+    poly.SetPolys(cells)
+
+    node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", name)
+    node.SetAndObservePolyData(poly)
+    node.CreateDefaultDisplayNodes()
+    disp = node.GetDisplayNode()
+    if disp is not None:
+        disp.SetColor(float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]))
+        disp.SetOpacity(float(opacity))
+    return node
+
+
+def line_markup_from_points_lps(
+    p0_lps: Sequence[float],
+    p1_lps: Sequence[float],
+    *,
+    name: str,
+    color_rgb: Sequence[float] = (1.0, 0.4, 0.0),
+) -> Any:
+    """Create a ``vtkMRMLMarkupsLineNode`` between two ``CBCT_LPS`` points (stored as RAS)."""
+    import slicer  # type: ignore
+
+    pts_ras = points_lps_to_ras([list(p0_lps), list(p1_lps)])
+    node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", name)
+    for x, y, z in pts_ras:
+        node.AddControlPoint(float(x), float(y), float(z))
+    node.CreateDefaultDisplayNodes()
+    disp = node.GetDisplayNode()
+    if disp is not None:
+        disp.SetSelectedColor(float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]))
+    return node
+
+
+def segmentation_node_from_masks_lps(
+    masks: Dict[str, Any],
+    specs: Dict[str, Any],
+    reference_volume_node: Any,
+    *,
+    name: str = "ImplantVN_Segmentation",
+) -> Any:
+    """Create a segmentation node, one fixed-colour segment per mask (masks share the reference grid).
+
+    ``masks[key]`` is a bool ``[k, j, i]`` array; ``specs[key]`` has ``segment_id``, ``name_vi``, ``color_rgb``.
+    """
+    import slicer  # type: ignore
+
+    seg_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", name)
+    seg_node.CreateDefaultDisplayNodes()
+    seg_node.SetReferenceImageGeometryParameterFromVolumeNode(reference_volume_node)
+    segmentation = seg_node.GetSegmentation()
+    for key, mask in masks.items():
+        spec = specs[key]
+        segmentation.AddEmptySegment(spec.segment_id, spec.name_vi)
+        segment = segmentation.GetSegment(spec.segment_id)
+        segment.SetColor(*[float(c) for c in spec.color_rgb])
+        slicer.util.updateSegmentBinaryLabelmapFromArray(
+            np.asarray(mask, dtype=np.uint8),
+            seg_node,
+            spec.segment_id,
+            reference_volume_node,
+        )
+    seg_node.CreateClosedSurfaceRepresentation()
+    return seg_node
