@@ -482,7 +482,15 @@ def test_r16_planner_adapter_exact_metric_equivalence_and_subcrestal_lift(r16_en
             # vertical pose; a tilted pose at a lateral offset leaves the cylinder partly outside the
             # phantom bone laterally (cannot be certified) so only ``<= implant length`` holds there.
             vertical = abs(pc.plan.axis_lps[2] - 1.0) < 1e-9
-            upper = gt_protrusion + 2.0 * _K11B_SPN + EQUIV_TOL if vertical else pc.plan.length_mm + 1e-9
+            # K11g: the criterion window now reaches cell corners (r + 2*rho); a vertical pose at
+            # x = 4 mm (r = 2) sees the lateral flank of the phantom ridge and returns L (excess,
+            # still one-sided conservative). Only the central pose keeps the tight analytic limit.
+            central = abs(pc.plan.platform_lps[0]) < 1e-9 and abs(pc.plan.platform_lps[1]) < 1e-9
+            upper = (
+                gt_protrusion + 2.0 * _K11B_SPN + EQUIV_TOL
+                if vertical and central
+                else pc.plan.length_mm + 1e-9
+            )
             assert gt_protrusion - EQUIV_TOL <= ac.metrics["sinus_lift_mm"] <= upper
             assert pc.metrics["sinus_lift_mm"] == pytest.approx(ac.metrics["sinus_lift_mm"], abs=EQUIV_TOL)
 
