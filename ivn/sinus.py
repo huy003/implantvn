@@ -639,6 +639,71 @@ def _certified_bone_run(
     return float(ts[a0]), float(ts[a1 + 1])
 
 
+def _nearest_bone_window_start(
+    bone_arr: np.ndarray,
+    aff: np.ndarray,
+    origin: np.ndarray,
+    axis: np.ndarray,
+    t_crest: float,
+) -> float:
+    """Start ``t <= t_crest`` of the certification window of :func:`residual_bone_height` (K11g).
+
+    The display trace (trilinear iso-0.5) can place its crest AFTER a first thin/partial bone
+    layer that the nearest-voxel occupancy already shows as bone (Codex2 case 3: first slab
+    interpolates to 0.26, the trace crest jumps to the second slab and the certified run of the
+    second slab was returned as the RBH). The certification window must start at the FIRST
+    nearest-voxel bone box met on ``[min(0, t_crest), t_crest]`` (extended backwards while the
+    boxes stay bone), never later; the leading-gap test of :func:`_certified_bone_run` then
+    decides (None when that first layer is not certifiable).
+    """
+    nk, nj, ni = bone_arr.shape
+    inv = np.linalg.inv(aff)
+    o_ijk = inv[:3, :3] @ origin + inv[:3, 3]
+    d_ijk = inv[:3, :3] @ axis
+    shape_i = (ni, nj, nk)
+    t_a, t_b = -math.inf, math.inf
+    for dim in range(3):
+        dd = float(d_ijk[dim])
+        lo_i, hi_i = -0.5, shape_i[dim] - 0.5
+        if abs(dd) < 1e-12:
+            if not (lo_i <= o_ijk[dim] <= hi_i):
+                return float(t_crest)
+            continue
+        t1, t2 = (lo_i - o_ijk[dim]) / dd, (hi_i - o_ijk[dim]) / dd
+        t_a, t_b = max(t_a, min(t1, t2)), min(t_b, max(t1, t2))
+    t_hi = float(t_crest)
+    if not (math.isfinite(t_a) and t_a < t_hi):
+        return float(t_crest)
+    cuts = [t_a, t_hi]
+    for dim in range(3):
+        dd = float(d_ijk[dim])
+        if abs(dd) < 1e-12:
+            continue
+        a = (o_ijk[dim] + t_a * dd, o_ijk[dim] + t_hi * dd)
+        lo_h, hi_h = math.ceil(min(a) - 0.5 - 1e-9), math.floor(max(a) - 0.5 + 1e-9)
+        if hi_h < lo_h:
+            continue
+        idx = np.arange(lo_h, hi_h + 1, dtype=np.float64) + 0.5
+        tt = (idx - o_ijk[dim]) / dd
+        cuts.extend(float(x) for x in tt if t_a < x < t_hi)
+    ts = np.unique(np.array(cuts, dtype=np.float64))
+    mid = 0.5 * (ts[:-1] + ts[1:])
+    c = o_ijk[None, :] + mid[:, None] * d_ijk[None, :]
+    near = np.floor(c + 0.5).astype(np.int64)
+    near[:, 0] = np.clip(near[:, 0], 0, ni - 1)
+    near[:, 1] = np.clip(near[:, 1], 0, nj - 1)
+    near[:, 2] = np.clip(near[:, 2], 0, nk - 1)
+    occ = bone_arr[near[:, 2], near[:, 1], near[:, 0]].astype(bool)
+    t_ref = min(0.0, t_hi)
+    cand = np.flatnonzero(occ & (ts[1:] > t_ref + 1e-12))
+    if cand.size == 0:
+        return float(t_crest)
+    f = int(cand[0])
+    while f > 0 and bool(occ[f - 1]):
+        f -= 1
+    return float(min(ts[f], t_hi))
+
+
 def residual_bone_height(
     bone_mask: np.ndarray | Any,
     sinus_floor_or_cavity_mask: np.ndarray | Any,
@@ -797,9 +862,8 @@ def residual_bone_height(
     except GeometryError as exc:
         raise SinusError(str(exc)) from exc
 
-    run = _certified_bone_run(
-        bone_arr, aff, site_vec, axis_unit, trace.t_crest_mm, trace.t_bone_exit_mm
-    )
+    t_win = _nearest_bone_window_start(bone_arr, aff, site_vec, axis_unit, float(trace.t_crest_mm))
+    run = _certified_bone_run(bone_arr, aff, site_vec, axis_unit, t_win, trace.t_bone_exit_mm)
     if run is None:
         lb_mm = None
         lb_after = None
@@ -977,7 +1041,7 @@ def _cylinder_certified_runs(
         for sy in (-1.0, 1.0)
         for sz in (-1.0, 1.0)
     )
-    pad = radius + rho
+    pad = radius + 2.0 * rho  # K11g: window of _first_floor_alternation reaches cell CORNERS (2 rho)
     box = np.array(
         [p0 + sx * pad * np.eye(3)[d] for d in range(3) for sx in (-1.0, 1.0)]
         + [p0 + length * ax + sx * pad * np.eye(3)[d] for d in range(3) for sx in (-1.0, 1.0)]
@@ -1084,23 +1148,28 @@ def _first_floor_alternation(
     rho: float,
     spacing_min: float,
 ) -> bool:
-    """True when the padded cylinder may hide a FIRST floor before ``t_max`` (K11c).
+    """True when the padded cylinder may hide a FIRST floor before ``t_max`` (K11c, fixed K11g).
 
-    Voxel-centre criterion (no probe lines, so no step-edge can fall between lines): take every
-    voxel centre inside the padded cylinder (radial <= radius + rho, axial ``w`` in
-    ``[-rho, t_max)``). Return True iff there is a bone centre ``b`` and a non-bone centre ``n``
-    with ``w_n > w_b`` whose perpendicular (lateral) separation is <= ``2*rho`` -- i.e. some
-    axis-parallel line can meet the Voronoi box of ``b`` and, further along, that of ``n``.
-    Lateral locality is what keeps a tilted axis on a flat crest (air centres lie at smaller
-    ``w`` than the bone centres next to them) from triggering; it is triggered by a bone/air
-    step edge the axis crosses (the mask cannot exclude a vertical wall there).
+    Voxel-centre criterion (no probe lines, so no step-edge can fall between lines). The centres
+    that can influence an axis line are the 8 CORNER centres of every lattice cell the line
+    passes through (the K11 certification unit). A line point ``x`` with axial ``w in [0, t_max]``
+    lies in a cell whose corners are up to one cell diagonal (``2*rho``) away, so the window is:
+    lateral distance <= ``radius + 2*rho`` and ``w in [-2*rho, t_max + 2*rho]`` (K11c used
+    ``radius + rho`` and ``[-rho, t_max)``, which dropped the centre row directly behind the
+    platform: Codex2 cases 1/2). Return True iff there is a bone centre ``b`` and a non-bone
+    centre ``n`` with ``w_n >= w_b`` (ties count: a bone and an air centre at the same ``w`` on
+    a vertical wall hide a transition, Codex2 case 2) whose perpendicular (lateral) separation
+    is <= ``2*rho``, i.e. some axis-parallel line can meet the cell corners of ``b`` and, at
+    least as deep, those of ``n``.
+    Centres of the window outside the array cannot be assessed -> True (fail towards L).
     ``spacing_min`` is unused (kept for the call signature).
     """
     from scipy.spatial import cKDTree
 
     inv = np.linalg.inv(aff)
-    pad = radius + rho
-    ends = np.array([p0 - rho * ax, p0 + t_max * ax])
+    pad = radius + 2.0 * rho
+    w_lo, w_hi = -2.0 * rho, t_max + 2.0 * rho
+    ends = np.array([p0 + w_lo * ax, p0 + w_hi * ax])
     lo_l = ends.min(axis=0) - pad
     hi_l = ends.max(axis=0) + pad
     corners = np.array(
@@ -1126,7 +1195,7 @@ def _first_floor_alternation(
     v = np.cross(ax, u)
     lat = np.stack([d @ u, d @ v], axis=1)
     rd = np.linalg.norm(lat, axis=1)
-    sel = (rd <= pad) & (w >= -rho) & (w < t_max)
+    sel = (rd <= pad) & (w >= w_lo) & (w <= w_hi)
     if not bool(sel.any()):
         return False
     b = bone_arr[kk[sel], jj[sel], ii[sel]]
@@ -1135,7 +1204,7 @@ def _first_floor_alternation(
     ws, ls = w[sel], lat[sel]
     wb, lb = ws[b], ls[b]
     wn, ln = ws[~b], ls[~b]
-    cand = wn > wb.min()
+    cand = wn >= wb.min() - 1e-9
     if not bool(cand.any()):
         return False
     wn, ln = wn[cand], ln[cand]
@@ -1143,7 +1212,7 @@ def _first_floor_alternation(
     for q in range(0, wn.size, 256):
         neigh = tree.query_ball_point(ln[q : q + 256], 2.0 * rho + 1e-9)
         for t_i, idxs in enumerate(neigh):
-            if idxs and float(wb[idxs].min()) < float(wn[q + t_i]):
+            if idxs and float(wb[idxs].min()) <= float(wn[q + t_i]) + 1e-9:
                 return True
     return False
 
@@ -1194,7 +1263,7 @@ def implant_sinus_first_floor_protrusion_upper_bound_mm(
     a0, b0 = runs[0]
     spacing_min = float(min(np.linalg.norm(aff[:3, k]) for k in range(3)))
     if a0 > 1e-9 and _first_floor_alternation(
-        bone_arr, aff, p0, ax, radius, min(length, a0 + rho), rho, spacing_min
+        bone_arr, aff, p0, ax, radius, min(length, a0), rho, spacing_min
     ):
         out = float(length)
     elif b0 >= length - 1e-12:
