@@ -14,3 +14,4 @@ outputs/agent_mailbox/tools/seen.json
 inbox/
 logs/
 demo_out/
+outputs/demo_bundles/

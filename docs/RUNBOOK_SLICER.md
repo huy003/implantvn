@@ -103,5 +103,5 @@ Trước khi gửi, kiểm tra lại để đảm bảo **không có tên bệnh
 
 - Chạy không cửa sổ: `Slicer --no-splash --no-main-window --additional-module-paths <repo>/slicer/ImplantVN --python-script scripts/slicer_smoke.py --repo <repo>` (script tự thoát với mã 0/1). Chụp ảnh demo (có cửa sổ): `scripts/slicer_demo_capture.py` -> `outputs/demo_screens/`.
 - Gói mã nằm ở `slicer/ImplantVN/ImplantVNLib/` (tránh trùng module `logic` của Slicer); cấp đầu chỉ có `ImplantVN.py`.
-- Slicer thiếu `matplotlib` thì `demo_scene_*` SKIP; có thể đặt `IMPLANTVN_DEMO_BUNDLE_DIR` trỏ tới thư mục `r46.pkl`/`r16.pkl` dựng sẵn (`save_bundle_pickle`).
+- Slicer thiếu `matplotlib` thì `demo_scene_*` SKIP; dựng bundle ngoài Slicer bằng `python scripts/build_demo_bundles.py` (ra `outputs/demo_bundles/<ca>/`: `arrays.npz`, `meta.json`, PDF, `manifest.json` sha256; không pickle; có thể đổi thư mục bằng `IMPLANTVN_DEMO_BUNDLE_DIR`). Nút nạp ca ưu tiên bundle hợp lệ (sai hash là lỗi), rồi tới chạy pipeline nếu có matplotlib, nếu không thì báo lỗi hướng dẫn; không tự cài gói.
 - Các dòng `Error #1 while writing setting ...` và `Failed to create extensions directory` do sandbox không ghi được Preferences/Extensions; không ảnh hưởng smoke.

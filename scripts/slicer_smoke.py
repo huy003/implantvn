@@ -745,18 +745,21 @@ def step_demo_scene(case_key: str) -> StepResult:
             message="No live Slicer MRML scene detected (offline mode)",
             details={},
         )
-    prebuilt = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR", "").strip()
-    has_prebuilt = bool(prebuilt) and (Path(prebuilt).expanduser() / f"{case_key}.pkl").is_file()
     try:
-        import matplotlib  # noqa: F401
-    except ImportError:
-        if not has_prebuilt:
-            return StepResult(
-                name=name,
-                status="SKIP",
-                message="matplotlib missing (demo pipeline exports PDF): slicer.util.pip_install('matplotlib') or set IMPLANTVN_DEMO_BUNDLE_DIR",
-                details={},
-            )
+        from ImplantVNLib.logic.demo_case import demo_bundle_source
+
+        source = demo_bundle_source(case_key)
+    except Exception as exc:  # noqa: BLE001
+        return StepResult(
+            name=name, status="FAIL", message=f"{type(exc).__name__}: {exc}", details={}
+        )
+    if source == "none":
+        return StepResult(
+            name=name,
+            status="SKIP",
+            message="no demo bundle and no matplotlib: run scripts/build_demo_bundles.py outside Slicer",
+            details={},
+        )
     nodes: List[Any] = []
     refs = None
     try:
@@ -805,6 +808,7 @@ def step_demo_scene(case_key: str) -> StepResult:
                 "segment_voxels": seg_counts,
                 "n_implant_models": len(refs.groups["implant_candidates"]),
                 "disclaimer": bundle.disclaimer_vi,
+                "source": source,
             },
         )
     except Exception as exc:  # noqa: BLE001
