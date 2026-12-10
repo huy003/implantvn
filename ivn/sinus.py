@@ -648,28 +648,31 @@ def _nearest_bone_window_start(
 ) -> float:
     """Start ``t <= t_crest`` of the certification window of :func:`residual_bone_height` (K11g).
 
-    The display trace (trilinear iso-0.5) can place its crest AFTER a first thin/partial bone
-    layer that the nearest-voxel occupancy already shows as bone (Codex2 case 3: first slab
-    interpolates to 0.26, the trace crest jumps to the second slab and the certified run of the
-    second slab was returned as the RBH). The certification window must start at the FIRST
-    nearest-voxel bone box met on ``[min(0, t_crest), t_crest]`` (extended backwards while the
-    boxes stay bone), never later; the leading-gap test of :func:`_certified_bone_run` then
-    decides (None when that first layer is not certifiable).
+    The display trace (trilinear iso-0.5) can place its crest AFTER a first bone layer that the
+    mask already shows (Codex2 case 3: first slab interpolates to 0.26, the trace crest jumps to
+    the second slab and the certified run of the second slab was returned as the RBH; fuzz: a
+    layer whose lateral edge passes next to the ray, nearest voxel non-bone but a corner bone).
+    The window starts at the first lattice CELL the ray crosses on ``[min(0, t_crest), t_crest]``
+    that has at least one bone corner centre (bone is possible there; K11 certification unit),
+    extended backwards while the previous cells also have a bone corner; never later than
+    ``t_crest``. The leading-gap test of :func:`_certified_bone_run` then decides (None when the
+    first layer cannot be certified).
     """
     nk, nj, ni = bone_arr.shape
+    if ni < 2 or nj < 2 or nk < 2:
+        return float(t_crest)
     inv = np.linalg.inv(aff)
     o_ijk = inv[:3, :3] @ origin + inv[:3, 3]
     d_ijk = inv[:3, :3] @ axis
-    shape_i = (ni, nj, nk)
+    hi_idx = (ni - 1.0, nj - 1.0, nk - 1.0)
     t_a, t_b = -math.inf, math.inf
     for dim in range(3):
         dd = float(d_ijk[dim])
-        lo_i, hi_i = -0.5, shape_i[dim] - 0.5
         if abs(dd) < 1e-12:
-            if not (lo_i <= o_ijk[dim] <= hi_i):
+            if not (0.0 <= o_ijk[dim] <= hi_idx[dim]):
                 return float(t_crest)
             continue
-        t1, t2 = (lo_i - o_ijk[dim]) / dd, (hi_i - o_ijk[dim]) / dd
+        t1, t2 = (0.0 - o_ijk[dim]) / dd, (hi_idx[dim] - o_ijk[dim]) / dd
         t_a, t_b = max(t_a, min(t1, t2)), min(t_b, max(t1, t2))
     t_hi = float(t_crest)
     if not (math.isfinite(t_a) and t_a < t_hi):
@@ -680,26 +683,34 @@ def _nearest_bone_window_start(
         if abs(dd) < 1e-12:
             continue
         a = (o_ijk[dim] + t_a * dd, o_ijk[dim] + t_hi * dd)
-        lo_h, hi_h = math.ceil(min(a) - 0.5 - 1e-9), math.floor(max(a) - 0.5 + 1e-9)
+        lo_h, hi_h = math.ceil(min(a) - 1e-9), math.floor(max(a) + 1e-9)
         if hi_h < lo_h:
             continue
-        idx = np.arange(lo_h, hi_h + 1, dtype=np.float64) + 0.5
+        idx = np.arange(lo_h, hi_h + 1, dtype=np.float64)
         tt = (idx - o_ijk[dim]) / dd
         cuts.extend(float(x) for x in tt if t_a < x < t_hi)
     ts = np.unique(np.array(cuts, dtype=np.float64))
     mid = 0.5 * (ts[:-1] + ts[1:])
     c = o_ijk[None, :] + mid[:, None] * d_ijk[None, :]
-    near = np.floor(c + 0.5).astype(np.int64)
-    near[:, 0] = np.clip(near[:, 0], 0, ni - 1)
-    near[:, 1] = np.clip(near[:, 1], 0, nj - 1)
-    near[:, 2] = np.clip(near[:, 2], 0, nk - 1)
-    occ = bone_arr[near[:, 2], near[:, 1], near[:, 0]].astype(bool)
+    maxc = (ni - 2, nj - 2, nk - 2)
+    lo = np.floor(c - 1e-9)
+    hi = np.floor(c + 1e-9)
+    anyb = np.zeros(mid.shape[0], dtype=bool)
+    for combo in range(8):
+        sel = []
+        for dim in range(3):
+            vv = hi[:, dim] if (combo >> dim) & 1 else lo[:, dim]
+            sel.append(np.clip(vv, 0, maxc[dim]).astype(np.int64))
+        for off in range(8):
+            anyb |= bone_arr[
+                sel[2] + ((off >> 2) & 1), sel[1] + ((off >> 1) & 1), sel[0] + (off & 1)
+            ]
     t_ref = min(0.0, t_hi)
-    cand = np.flatnonzero(occ & (ts[1:] > t_ref + 1e-12))
+    cand = np.flatnonzero(anyb & (ts[1:] > t_ref + 1e-12))
     if cand.size == 0:
         return float(t_crest)
     f = int(cand[0])
-    while f > 0 and bool(occ[f - 1]):
+    while f > 0 and bool(anyb[f - 1]):
         f -= 1
     return float(min(ts[f], t_hi))
 

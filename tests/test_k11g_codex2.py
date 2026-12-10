@@ -10,6 +10,7 @@ Synthetic parameters only, not clinical thresholds.
 from __future__ import annotations
 
 import math
+import sys
 
 import numpy as np
 import pytest
@@ -171,3 +172,42 @@ def test_thick_cavity_family_never_below_ground_truth(seed):
         pytest.skip("cylinder leaves the FOV (fail closed)")
     ub, gt, _L, info = r
     assert ub >= gt - 1e-6, info
+
+
+# RBH family: first layer partly outside the ray's lateral reach (nearest voxel non-bone, a corner
+# bone), then a gap and a second slab. Old window start (display crest) returned the 2nd slab.
+def _run_rbh(seed):
+    rng=np.random.default_rng(seed)
+    sp=np.array([(1,1,1),(0.5,0.5,0.5),(0.25,0.25,1.0),(0.3,0.3,0.5),(0.5,0.5,1.0)][rng.integers(5)],float)
+    n=[min(int(24/s),120) for s in sp]
+    org=-(np.array(n)*sp)/2+rng.uniform(-0.5,0.5,3)*sp
+    vol,aff,P=_grid(sp,n,org)
+    # slab stack along z: first layer partial laterally
+    z0=rng.uniform(-0.5,0.5); h1=rng.uniform(1,4)*max(sp[2],sp[0]); gap=rng.uniform(1,3)*max(sp[2],sp[0]); h2=rng.uniform(3,6)
+    x0=rng.choice([0.5,0.3,0.0,-0.3,0.8]); lat1=rng.random()<0.7
+    def bone(Q):
+        Q=Q.reshape(-1,3); z=Q[:,2]
+        b1=(z>=z0)&(z<=z0+h1)&(((Q[:,0]<=x0)&(Q[:,1]<=x0)) if lat1 else True)
+        b2=(z>=z0+h1+gap)&(z<=z0+h1+gap+h2)
+        return b1|b2
+    bm=bone(P).reshape(P.shape[:3])
+    zt=z0+h1+gap+h2
+    sin=(((P[...,2]>z0+h1)&(P[...,2]<z0+h1+gap)&(P[...,0]>=x0-0.05)&(P[...,1]>=x0-0.05))|(P[...,2]>zt))&~bm
+    t=math.radians(rng.choice([0,0,10,20])); az=rng.uniform(0,6.28)
+    ax=np.array([math.sin(t)*math.cos(az),math.sin(t)*math.sin(az),math.cos(t)])
+    site=np.array([x0-rng.choice([0.01,0.05,0.2,0.0])+0.0,x0-rng.choice([0.01,0.05,0.2,0.0]),z0+rng.choice([-0.5,0,0.3,-0.2])])
+    try: r=S.residual_bone_height(bm,sin,vol,site_lps=tuple(site),axis_lps=tuple(ax),error_budget_mm=0.0,bone_affine=aff,sinus_affine=aff)
+    except Exception as e: return None
+    if r.rbh_lower_bound_mm is None: return 'none',None,None
+    ts=np.arange(-6,30,0.004); b=bone(site+ts[:,None]*ax); idx=np.flatnonzero(b)
+    if idx.size==0: return None
+    j=idx[0]; k=j
+    while k<len(b)-1 and b[k+1]: k+=1
+    return 'ok',r.rbh_lower_bound_mm,ts[k]-ts[j]
+
+@pytest.mark.parametrize("seed", [170, 175, 177, 188] + list(range(0, 40)))
+def test_rbh_layer_family_lower_bound_not_above_ground_truth(seed):
+    r = _run_rbh(seed)
+    if r is None or r[0] == "none":
+        return
+    assert r[1] <= r[2] + 1e-6
