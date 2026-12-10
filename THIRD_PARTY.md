@@ -13,3 +13,4 @@
 | Slicer-FSP | e016978 | không có file LICENSE (README ghi Apache-2.0) | — | WP K18 | Chỉ tham khảo thuật toán bằng lời (clip theo đường cong, Hollow, Margin); KHÔNG chép mã; muốn dùng mã phải báo Owner quyết |
 | DentCraft crates/dentcraft-design/src/axis.rs | 70882f9 | MIT OR Apache-2.0 | — | K22 (`ivn/insertion.py`) | Chỉ tham khảo ý tưởng (tia che khuất, độ sâu ngang, tìm trục nón); KHÔNG port code; viết độc lập |
 | Slicer-FSP RegisterModule.py | e016978 | không có LICENSE | — | K22 | Chỉ đọc (undercut theo góc pháp tuyến); không dùng code |
+| Dental-CBCT-Viewer ("DenCT") `src/core/toothSetup.ts` | 3251032 (2026-11-23) | MIT (© 2026 Zoltán Dul) | — | K24 (`ivn/crown_axis.py`) | Chỉ lấy ý tưởng PCA trục mão + định hướng chóp; viết lại độc lập bằng numpy (PCA bề mặt trọng số diện tích, định hướng bằng mask xương, mọi ngưỡng bắt buộc); KHÔNG chép mã, KHÔNG dùng công thức platform centroid+extent/2 (lệch h/4 với nón). Không thêm dependency |
