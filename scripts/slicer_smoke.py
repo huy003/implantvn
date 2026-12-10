@@ -9,7 +9,7 @@ Or from CLI / PythonSlicer:
     PythonSlicer scripts/slicer_smoke.py --repo <repo_root>
 
 Also cleanly importable as a Python module for offline mock testing.
-100% SYNTHETIC phantom checks — ZERO patient data, ZERO hardcoded OS paths.
+100% SYNTHETIC phantom checks \u2014 ZERO patient data, ZERO hardcoded OS paths.
 """
 from __future__ import annotations
 
@@ -141,7 +141,13 @@ def _get_slicer_module() -> Any:
 
 
 def _step_banner(result: StepResult) -> str:
-    return f"[{result.status}] {result.name}: {result.message}"
+    text = f"[{result.status}] {result.name}: {result.message}"
+    enc = getattr(sys.stdout, "encoding", None) or "ascii"
+    try:
+        text.encode(enc)
+    except (UnicodeEncodeError, LookupError):
+        text = text.encode("ascii", "backslashreplace").decode("ascii")
+    return text
 
 
 def step_env_info() -> StepResult:
@@ -186,7 +192,7 @@ def step_env_info() -> StepResult:
             details=versions,
         )
 
-    probe = "Bác sĩ kiểm tra R46/R16 — mm³"
+    probe = "B\u00e1c s\u0129 ki\u1ec3m tra R46/R16 \u2014 mm\u00b3"
     utf8_ok = probe.encode("utf-8").decode("utf-8") == probe
     versions["utf8_ok"] = utf8_ok
     if not utf8_ok:
@@ -264,8 +270,8 @@ def step_import_module() -> StepResult:
         "ivn.decision.model",
         "ivn.knowledge.store",
         "ImplantVN",
-        "logic.pano_step",
-        "decision_panel",
+        "ImplantVNLib.logic.pano_step",
+        "ImplantVNLib.decision_panel",
     )
     imported: Dict[str, Any] = {}
     try:
@@ -280,8 +286,8 @@ def step_import_module() -> StepResult:
         )
 
     implant_vn = imported["ImplantVN"]
-    pano_step_mod = imported["logic.pano_step"]
-    decision_mod = imported["decision_panel"]
+    pano_step_mod = imported["ImplantVNLib.logic.pano_step"]
+    decision_mod = imported["ImplantVNLib.decision_panel"]
 
     reg_steps = getattr(implant_vn, "REGISTERED_STEPS", None)
     if not isinstance(reg_steps, dict) or 2 not in reg_steps:
@@ -343,7 +349,7 @@ def step_pano_step_phantom() -> StepResult:
         from ivn.frames import lps_to_ras_points, ras_to_lps_points
         from ivn.geom.phantom_arch import build_arch_phantom
         from ivn.pano import PanoConfig
-        from logic.pano_step import PanoStepPresenter
+        from ImplantVNLib.logic.pano_step import PanoStepPresenter
 
         # Synthetic THAM_SO_MO config for smoke verification ONLY (NOT clinical defaults).
         synth_pano_config = PanoConfig(
@@ -431,7 +437,7 @@ def step_pano_step_phantom() -> StepResult:
 def step_decision_panel_phantom(repo_root: Path) -> StepResult:
     """Step 5: Run DecisionPanelPresenter on synthetic data & tmp KB (self-cleaning)."""
     try:
-        from decision_panel import (
+        from ImplantVNLib.decision_panel import (
             NO_WEIGHTS_DISCLAIMER_VI,
             DecisionPanelError,
             DecisionPanelPresenter,
@@ -606,7 +612,7 @@ def step_decision_panel_phantom(repo_root: Path) -> StepResult:
                     f"Hidden weight detected in ordering_rule: {presenter.ordering_rule!r}"
                 )
 
-            forbidden_labels = ("best", "tốt nhất", "tối ưu", "top-1", "khuyên dùng")
+            forbidden_labels = ("best", "t\u1ed1t nh\u1ea5t", "t\u1ed1i \u01b0u", "top-1", "khuy\u00ean d\u00f9ng")
             for row in presenter.pareto_rows + presenter.dominated_rows + presenter.rejected_rows:
                 low_label = row.front_label.lower()
                 if any(tok in low_label for tok in forbidden_labels):
@@ -729,7 +735,7 @@ def step_slicer_registration_check(repo_root: Optional[Path]) -> StepResult:
 
 
 def step_demo_scene(case_key: str) -> StepResult:
-    """Dựng cảnh demo phantom (R46/R16) trong MRML thật và kiểm node, màu, tọa độ LPS<->RAS."""
+    """D\u1ef1ng c\u1ea3nh demo phantom (R46/R16) trong MRML th\u1eadt v\u00e0 ki\u1ec3m node, m\u00e0u, t\u1ecda \u0111\u1ed9 LPS<->RAS."""
     name = f"demo_scene_{case_key}"
     slicer_mod = _get_slicer_module()
     if slicer_mod is None or getattr(slicer_mod, "mrmlScene", None) is None:
@@ -739,27 +745,30 @@ def step_demo_scene(case_key: str) -> StepResult:
             message="No live Slicer MRML scene detected (offline mode)",
             details={},
         )
+    prebuilt = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR", "").strip()
+    has_prebuilt = bool(prebuilt) and (Path(prebuilt).expanduser() / f"{case_key}.pkl").is_file()
     try:
         import matplotlib  # noqa: F401
     except ImportError:
-        return StepResult(
-            name=name,
-            status="SKIP",
-            message='Thiếu matplotlib (pipeline demo xuất PDF): slicer.util.pip_install("matplotlib") rồi chạy lại',
-            details={},
-        )
+        if not has_prebuilt:
+            return StepResult(
+                name=name,
+                status="SKIP",
+                message="matplotlib missing (demo pipeline exports PDF): slicer.util.pip_install('matplotlib') or set IMPLANTVN_DEMO_BUNDLE_DIR",
+                details={},
+            )
     nodes: List[Any] = []
     refs = None
     try:
         import numpy as np
-        from logic.demo_case import SEGMENT_SPECS, build_demo_bundle
-        from logic.demo_scene import load_demo_scene
-        from logic.mrml_bridge import (
+        from ImplantVNLib.logic.demo_case import SEGMENT_SPECS, get_demo_bundle
+        from ImplantVNLib.logic.demo_scene import load_demo_scene
+        from ImplantVNLib.logic.mrml_bridge import (
             segmentation_node_to_binary_mask_lps,
             volume_node_to_array_and_affine_lps,
         )
 
-        bundle = build_demo_bundle(case_key)
+        bundle = get_demo_bundle(case_key)
         refs = load_demo_scene(bundle)
         nodes = refs.all_nodes()
 
@@ -767,7 +776,7 @@ def step_demo_scene(case_key: str) -> StepResult:
         if arr.shape != bundle.volume_data.shape:
             raise AssertionError(f"volume shape {arr.shape} != {bundle.volume_data.shape}")
         if not np.allclose(affine, bundle.volume_affine_lps, atol=1e-6):
-            raise AssertionError("affine IJK->LPS không khớp sau round-trip RAS")
+            raise AssertionError("affine IJK->LPS kh\u00f4ng kh\u1edbp sau round-trip RAS")
 
         seg = refs.segmentation_node
         seg_counts: Dict[str, int] = {}
@@ -776,16 +785,16 @@ def step_demo_scene(case_key: str) -> StepResult:
             got, _ = segmentation_node_to_binary_mask_lps(seg, spec.segment_id, refs.volume_node)
             seg_counts[key] = int(got.sum())
             if seg_counts[key] == 0:
-                raise AssertionError(f"segment {spec.segment_id} rỗng")
+                raise AssertionError(f"segment {spec.segment_id} r\u1ed7ng")
             rgb = seg.GetSegmentation().GetSegment(spec.segment_id).GetColor()
             if not np.allclose(rgb, spec.color_rgb, atol=1e-3):
-                raise AssertionError(f"màu segment {spec.segment_id} sai: {tuple(rgb)}")
+                raise AssertionError(f"m\u00e0u segment {spec.segment_id} sai: {tuple(rgb)}")
 
         if refs.axis_node.GetNumberOfControlPoints() != 2:
-            raise AssertionError("markup trục implant phải có 2 điểm")
-        n_models = len(refs.groups["implant_candidates"]) + 2  # + mão + IOS
+            raise AssertionError("markup tr\u1ee5c implant ph\u1ea3i c\u00f3 2 \u0111i\u1ec3m")
+        n_models = len(refs.groups["implant_candidates"]) + 2  # + mao + IOS
         if len(refs.groups["implant_candidates"]) != len(bundle.options):
-            raise AssertionError("số trụ implant ứng viên không khớp số phương án")
+            raise AssertionError("s\u1ed1 tr\u1ee5 implant \u1ee9ng vi\u00ean kh\u00f4ng kh\u1edbp s\u1ed1 ph\u01b0\u01a1ng \u00e1n")
         return StepResult(
             name=name,
             status="PASS",
@@ -928,6 +937,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return summary.exit_code
 
 
+def _exit_slicer_if_scripted(exit_code: int) -> None:
+    """When launched via ``Slicer --python-script`` (batch), quit with *exit_code*.
+
+    Never quits an interactive session (Python Interactor ``exec``): only when the
+    command line carried ``--python-script`` or IMPLANTVN_SMOKE_EXIT=1.
+    """
+    slicer_mod = _get_slicer_module()
+    util = getattr(slicer_mod, "util", None) if slicer_mod is not None else None
+    exit_fn = getattr(util, "exit", None)
+    if not callable(exit_fn):
+        return
+    scripted = os.environ.get("IMPLANTVN_SMOKE_EXIT", "") == "1"
+    try:
+        opts = slicer_mod.app.commandOptions()
+        scripted = scripted or bool(str(getattr(opts, "pythonScript", "") or ""))
+    except Exception:  # noqa: BLE001
+        pass
+    if scripted:
+        exit_fn(int(exit_code))
+
+
 if __name__ == "__main__":
     _is_script_cli = (
         "__file__" in globals()
@@ -937,4 +967,11 @@ if __name__ == "__main__":
     )
     if _is_script_cli:
         raise SystemExit(main())
-    main([])
+    try:
+        _rc = main([])
+    except BaseException:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
+        _rc = 1
+    _exit_slicer_if_scripted(_rc)

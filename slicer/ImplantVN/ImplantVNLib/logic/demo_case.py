@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import pickle
 import shutil
 import sys
 import tempfile
@@ -449,6 +450,42 @@ def build_demo_bundle(case_key: str, out_dir: Optional[Path] = None) -> DemoCase
         return build_bundle_from_pipeline(case_key, result, trace, spec, out_dir=dest)
 
 
+PREBUILT_BUNDLE_ENV = "IMPLANTVN_DEMO_BUNDLE_DIR"
+
+
+def save_bundle_pickle(bundle: DemoCaseBundle, path: Path) -> Path:
+    """Lưu bundle (pickle protocol 4) để Slicer thiếu matplotlib vẫn dựng được cảnh.
+
+    Chỉ dùng với file do chính ta sinh ra (pickle không an toàn với nguồn lạ).
+    """
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest, "wb") as fh:
+        pickle.dump(bundle, fh, protocol=4)
+    return dest
+
+
+def prebuilt_bundle_path(case_key: str) -> Optional[Path]:
+    """Đường dẫn bundle dựng sẵn ``<IMPLANTVN_DEMO_BUNDLE_DIR>/<case_key>.pkl`` nếu có."""
+    root = os.environ.get(PREBUILT_BUNDLE_ENV, "").strip()
+    if not root:
+        return None
+    cand = Path(root).expanduser() / f"{case_key.lower()}.pkl"
+    return cand if cand.is_file() else None
+
+
+def get_demo_bundle(case_key: str) -> DemoCaseBundle:
+    """Bundle dựng sẵn (nếu đặt biến môi trường) hoặc chạy pipeline demo."""
+    pre = prebuilt_bundle_path(case_key)
+    if pre is not None:
+        with open(pre, "rb") as fh:
+            bundle = pickle.load(fh)  # noqa: S301 - file nội bộ do build_demo_bundle sinh ra
+        if not isinstance(bundle, DemoCaseBundle):
+            raise DemoCaseError(f"{pre}: không phải DemoCaseBundle")
+        return bundle
+    return build_demo_bundle(case_key)
+
+
 # ---------------------------------------------------------------------------
 # Ngữ cảnh Decision Panel (Bước 8)
 # ---------------------------------------------------------------------------
@@ -463,7 +500,7 @@ def build_decision_slot_context(
     kb_path: Optional[Path] = None,
 ) -> Any:
     """Dựng ``DecisionSlotContext`` mới (KB sạch, chưa có review) từ bundle."""
-    from decision_panel import DecisionSlotContext
+    from ..decision_panel import DecisionSlotContext
     from ivn.decision.engine import decide
     from ivn.knowledge.corrections import PlanTolerance
     from ivn.knowledge.store import KnowledgeBase
@@ -522,4 +559,7 @@ __all__ = [
     "build_bundle_from_pipeline",
     "build_decision_slot_context",
     "build_demo_bundle",
+    "get_demo_bundle",
+    "prebuilt_bundle_path",
+    "save_bundle_pickle",
 ]

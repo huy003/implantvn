@@ -224,3 +224,13 @@ def test_slicer_smoke_python39_ast_and_portability() -> None:
     ast.parse(src, filename=str(_SMOKE_SCRIPT), feature_version=(3, 9))
     violations = scan_file(_SMOKE_SCRIPT, display_root=_REPO_ROOT)
     assert violations == []
+
+
+def test_smoke_script_is_ascii_and_module_layout_slicer_safe() -> None:
+    """Slicer 5.8 doc --python-script bang ascii va quet moi .py cap dau nhu scripted module."""
+    _SMOKE_SCRIPT.read_bytes().decode("ascii")
+    (_REPO_ROOT / "scripts" / "slicer_demo_capture.py").read_bytes().decode("ascii")
+    top_py = sorted(p.name for p in _EXT_DIR.glob("*.py"))
+    assert top_py == ["ImplantVN.py"]
+    assert not (_EXT_DIR / "logic").exists() and not (_EXT_DIR / "ui").exists()
+    assert (_EXT_DIR / "ImplantVNLib" / "__init__.py").is_file()

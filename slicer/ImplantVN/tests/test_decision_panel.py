@@ -20,8 +20,8 @@ if str(_EXT_DIR) not in sys.path:
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import decision_panel as dp  # noqa: E402
-from decision_panel import (  # noqa: E402
+import ImplantVNLib.decision_panel as dp  # noqa: E402
+from ImplantVNLib.decision_panel import (  # noqa: E402
     CLINICAL_WARNING_BANNER_VI,
     NO_WEIGHTS_DISCLAIMER_VI,
     TIMER_IDLE,
@@ -44,7 +44,7 @@ from ivn.decision.model import Candidate, Constraint, DecisionConfig, ImplantPla
 from ivn.knowledge.corrections import PlanTolerance  # noqa: E402
 from ivn.knowledge.store import KnowledgeBase, KnowledgeError  # noqa: E402
 from ivn.review import ReviewError  # noqa: E402
-from logic.workflow_gate import WorkflowGate  # noqa: E402
+from ImplantVNLib.logic.workflow_gate import WorkflowGate  # noqa: E402
 
 _REVIEWERS_JSON = _REPO_ROOT / "config" / "reviewers.json"
 _REVIEWER = "SYNTHETIC-REVIEWER-1"
@@ -210,7 +210,7 @@ def _setup_case(
 
 
 def test_module_imports_cleanly_outside_slicer_and_parses_py39() -> None:
-    src_path = _EXT_DIR / "decision_panel.py"
+    src_path = _EXT_DIR / "ImplantVNLib" / "decision_panel.py"
     src = src_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(src_path), feature_version=(3, 9))
 
@@ -618,7 +618,7 @@ def test_corrupt_reviewers_json_fails_closed_even_with_valid_entry(
 
 
 def test_decision_panel_has_no_duplicate_reviewer_parser_or_validator() -> None:
-    src_path = _EXT_DIR / "decision_panel.py"
+    src_path = _EXT_DIR / "ImplantVNLib" / "decision_panel.py"
     src = src_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(src_path), feature_version=(3, 9))
 
@@ -660,7 +660,7 @@ def test_decision_panel_has_no_duplicate_reviewer_parser_or_validator() -> None:
 def test_decision_panel_does_not_mutate_module_reviewers_path_or_define_lock(
     tmp_path: Path,
 ) -> None:
-    src_path = _EXT_DIR / "decision_panel.py"
+    src_path = _EXT_DIR / "ImplantVNLib" / "decision_panel.py"
     src = src_path.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(src_path), feature_version=(3, 9))
 
