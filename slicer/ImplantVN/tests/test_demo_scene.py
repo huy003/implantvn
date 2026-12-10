@@ -342,3 +342,108 @@ def test_main_shell_has_always_on_warning_and_demo_button() -> None:
     src = (_EXT_DIR / "ImplantVNLib" / "ui" / "main_shell.py").read_text(encoding="utf-8")
     assert "DEMO_DISCLAIMER_VI" in src and "Nạp ca demo (phantom R46/R16)" in src
     assert "approve_step" in src and "self.session.gate.approve" not in src.replace("approve_step", "")
+
+
+# ------------------- bundle an toàn (npz + json + sha256) -------------------
+
+
+def test_bundle_roundtrip_no_pickle_and_tamper_detected(
+    bundles: Dict[str, DemoCaseBundle], tmp_path: Path
+) -> None:
+    from ImplantVNLib.logic.demo_bundle_io import load_bundle, save_bundle
+    from ImplantVNLib.logic.demo_case import DemoCaseError
+
+    for key, b in bundles.items():
+        d = save_bundle(b, tmp_path / key)
+        assert not list(d.glob("*.pkl")) and (d / "manifest.json").is_file()
+        with np.load(d / "arrays.npz", allow_pickle=False) as npz:
+            assert "volume_data" in npz.files
+        r = load_bundle(d)
+        np.testing.assert_array_equal(r.volume_data, b.volume_data)
+        np.testing.assert_allclose(r.volume_affine_lps, b.volume_affine_lps)
+        assert set(r.masks) == set(b.masks)
+        for k in b.masks:
+            np.testing.assert_array_equal(r.masks[k].data, b.masks[k].data)
+        np.testing.assert_allclose(r.crown_mesh.vertices_lps, b.crown_mesh.vertices_lps)
+        np.testing.assert_array_equal(r.ios_mesh.faces, b.ios_mesh.faces)
+        np.testing.assert_allclose(
+            r.registration["transform_ios_to_cbct"], b.registration["transform_ios_to_cbct"]
+        )
+        assert [o.option_id for o in r.options] == [o.option_id for o in b.options]
+        assert r.selected_implant == b.selected_implant and r.cost["total_vnd"] == b.cost["total_vnd"]
+        assert [c.id for c in r.decision_candidates] == [c.id for c in b.decision_candidates]
+        assert r.decision_config == b.decision_config
+        assert r.pdf_path.read_bytes() == b.pdf_path.read_bytes()
+
+    # Bundle nạp lại vẫn dựng được cảnh và nối Bước 8.
+    r = load_bundle(tmp_path / "r46")
+    session = ShellSession()
+    session.load_demo_bundle(r)
+    _approve_all(session, 7)
+    panel = DecisionPanelPlaceholder()
+    assert session.bind_demo_decision_panel(panel, "SYNTHETIC-REVIEWER-1") is True
+    assert panel.presenter is not None and panel.presenter.is_blocked is False
+
+    # Sửa 1 byte -> sai hash -> raise; thiếu file -> raise.
+    bad = tmp_path / "r46" / "meta.json"
+    bad.write_text(bad.read_text(encoding="utf-8").replace("R46", "R47", 1), encoding="utf-8")
+    with pytest.raises(DemoCaseError, match="sha256"):
+        load_bundle(tmp_path / "r46")
+    (tmp_path / "r16" / "arrays.npz").unlink()
+    with pytest.raises(DemoCaseError):
+        load_bundle(tmp_path / "r16")
+
+
+def test_get_demo_bundle_order_and_vietnamese_error(
+    bundles: Dict[str, DemoCaseBundle], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ImplantVNLib.logic.demo_case as dc
+    from ImplantVNLib.logic.demo_bundle_io import save_bundle
+
+    monkeypatch.setenv(dc.BUNDLE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(dc, "_matplotlib_available", lambda: False)
+    # Không bundle, không matplotlib -> lỗi tiếng Việt chỉ script dựng bundle.
+    assert dc.demo_bundle_source("r46") == "none"
+    with pytest.raises(dc.DemoCaseError, match="build_demo_bundles.py"):
+        dc.get_demo_bundle("r46")
+    # Có matplotlib, không bundle -> pipeline.
+    monkeypatch.setattr(dc, "_matplotlib_available", lambda: True)
+    assert dc.demo_bundle_source("r46") == "pipeline"
+    # Có bundle -> nạp bundle (không chạy pipeline).
+    save_bundle(bundles["r16"], tmp_path / "r16")
+    monkeypatch.setattr(dc, "build_demo_bundle", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("pipeline")))
+    assert dc.demo_bundle_source("r16") == "bundle"
+    assert dc.get_demo_bundle("r16").case_key == "r16"
+    # Bundle sai hash -> raise, không âm thầm chạy lại pipeline.
+    (tmp_path / "r16" / "case.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(dc.DemoCaseError, match="sha256"):
+        dc.get_demo_bundle("r16")
+
+
+def test_demo_combo_syncs_with_loaded_case() -> None:
+    from ImplantVNLib.ui.main_shell import ImplantVNShellView
+
+    class FakeCombo:
+        def __init__(self) -> None:
+            self.items = ["r46", "r16"]
+            self.currentIndex = 0
+
+        def findData(self, v: str) -> int:  # noqa: N802
+            return self.items.index(v) if v in self.items else -1
+
+        def setCurrentIndex(self, i: int) -> None:  # noqa: N802
+            self.currentIndex = i
+
+        def blockSignals(self, _b: bool) -> None:  # noqa: N802
+            pass
+
+        @property
+        def currentData(self) -> str:  # noqa: N802
+            return self.items[self.currentIndex]
+
+    view = ImplantVNShellView(ShellSession())  # không Qt -> không dựng UI
+    view._demo_case_combo = FakeCombo()
+    view.select_demo_case("r16")
+    assert view._demo_case_combo.currentData == "r16"
+    view.select_demo_case("r46")
+    assert view._demo_case_combo.currentData == "r46"

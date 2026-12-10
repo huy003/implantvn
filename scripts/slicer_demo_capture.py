@@ -8,7 +8,8 @@ Nap lan luot ca R46 va R16 qua module ImplantVN (cung duong nap voi nut "Nap ca 
 dat layout Four-Up (3D + MPR), canh slice vao platform implant, roi luu anh vao
 outputs/demo_screens/. Cac node 3D duoc bat het chi de chup (bo qua cong duyet);
 thao tac that van phai duyet tung buoc. Phantom tong hop - khong dung lam sang.
-Neu Slicer thieu matplotlib, dat IMPLANTVN_DEMO_BUNDLE_DIR tro toi thu muc co r46.pkl/r16.pkl.
+Neu Slicer thieu matplotlib: chay scripts/build_demo_bundles.py ngoai Slicer truoc
+(bundle o outputs/demo_bundles/, hoac IMPLANTVN_DEMO_BUNDLE_DIR).
 """
 import os
 import sys
@@ -53,8 +54,16 @@ def _capture_case(key, widget, out_dir):
     import vtk  # noqa: F401
     from ImplantVNLib.logic.mrml_bridge import points_lps_to_ras
 
-    widget.logic.loadDemoCase(key)
+    # Chon ca qua chinh o chon trong UI roi bam nut nap (cung duong voi nguoi dung).
+    widget.shell_view.select_demo_case(key)
+    if str(widget.shell_view._demo_case_combo.currentData) != key:
+        raise RuntimeError("o chon ca khong dat duoc %s" % key)
+    widget.shell_view.load_selected_demo()
+    if widget.logic.session.demo_bundle is None:
+        raise RuntimeError("nap ca %s that bai (xem thanh trang thai)" % key)
     widget.shell_view.refresh()
+    if str(widget.shell_view._demo_case_combo.currentData) != key:
+        raise RuntimeError("o chon ca khong dong bo voi ca dang nap")
     session = widget.logic.session
     refs = session.demo_scene
     bundle = session.demo_bundle

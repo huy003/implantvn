@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import pickle
 import shutil
 import sys
 import tempfile
@@ -450,40 +449,59 @@ def build_demo_bundle(case_key: str, out_dir: Optional[Path] = None) -> DemoCase
         return build_bundle_from_pipeline(case_key, result, trace, spec, out_dir=dest)
 
 
-PREBUILT_BUNDLE_ENV = "IMPLANTVN_DEMO_BUNDLE_DIR"
+BUNDLE_DIR_ENV = "IMPLANTVN_DEMO_BUNDLE_DIR"
+BUILD_SCRIPT_HINT = "python scripts/build_demo_bundles.py"
 
 
-def save_bundle_pickle(bundle: DemoCaseBundle, path: Path) -> Path:
-    """Lưu bundle (pickle protocol 4) để Slicer thiếu matplotlib vẫn dựng được cảnh.
-
-    Chỉ dùng với file do chính ta sinh ra (pickle không an toàn với nguồn lạ).
-    """
-    dest = Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with open(dest, "wb") as fh:
-        pickle.dump(bundle, fh, protocol=4)
-    return dest
+def default_bundle_root() -> Path:
+    """Thư mục gốc bundle: ``$IMPLANTVN_DEMO_BUNDLE_DIR`` hoặc ``<repo>/outputs/demo_bundles``."""
+    env = os.environ.get(BUNDLE_DIR_ENV, "").strip()
+    if env:
+        return Path(env).expanduser()
+    return _find_repo_root() / "outputs" / "demo_bundles"
 
 
-def prebuilt_bundle_path(case_key: str) -> Optional[Path]:
-    """Đường dẫn bundle dựng sẵn ``<IMPLANTVN_DEMO_BUNDLE_DIR>/<case_key>.pkl`` nếu có."""
-    root = os.environ.get(PREBUILT_BUNDLE_ENV, "").strip()
-    if not root:
-        return None
-    cand = Path(root).expanduser() / f"{case_key.lower()}.pkl"
-    return cand if cand.is_file() else None
+def bundle_dir_for(case_key: str) -> Path:
+    return default_bundle_root() / case_key.lower()
+
+
+def _matplotlib_available() -> bool:
+    try:
+        import matplotlib  # noqa: F401
+        from matplotlib.backends.backend_pdf import PdfPages  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def demo_bundle_source(case_key: str) -> str:
+    """``"bundle"`` (có bundle dựng sẵn), ``"pipeline"`` (có matplotlib) hoặc ``"none"``."""
+    if (bundle_dir_for(case_key) / "manifest.json").is_file():
+        return "bundle"
+    return "pipeline" if _matplotlib_available() else "none"
 
 
 def get_demo_bundle(case_key: str) -> DemoCaseBundle:
-    """Bundle dựng sẵn (nếu đặt biến môi trường) hoặc chạy pipeline demo."""
-    pre = prebuilt_bundle_path(case_key)
-    if pre is not None:
-        with open(pre, "rb") as fh:
-            bundle = pickle.load(fh)  # noqa: S301 - file nội bộ do build_demo_bundle sinh ra
-        if not isinstance(bundle, DemoCaseBundle):
-            raise DemoCaseError(f"{pre}: không phải DemoCaseBundle")
-        return bundle
-    return build_demo_bundle(case_key)
+    """Thứ tự: bundle hợp lệ -> chạy pipeline (nếu có matplotlib) -> lỗi tiếng Việt.
+
+    Bundle có nhưng sai hash thì raise (không lặng lẽ chạy lại). Không tự cài gói.
+    """
+    key = case_key.lower()
+    if key not in PATHWAY_BY_CASE:
+        raise DemoCaseError(f"Mã ca không hợp lệ: {case_key!r} (chỉ hỗ trợ {DEMO_CASE_KEYS})")
+    source = demo_bundle_source(key)
+    if source == "bundle":
+        from .demo_bundle_io import load_bundle
+
+        return load_bundle(bundle_dir_for(key))
+    if source == "pipeline":
+        return build_demo_bundle(key)
+    raise DemoCaseError(
+        f"Chưa có bundle demo cho ca {key.upper()} tại {bundle_dir_for(key)} và Slicer chưa có "
+        "matplotlib để chạy pipeline. Hãy dựng bundle bên ngoài Slicer bằng lệnh "
+        f"`{BUILD_SCRIPT_HINT}` (Python có matplotlib) rồi bấm nạp lại; "
+        "hoặc tự cài matplotlib cho Slicer theo RUNBOOK (hệ thống không tự cài)."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +577,8 @@ __all__ = [
     "build_bundle_from_pipeline",
     "build_decision_slot_context",
     "build_demo_bundle",
+    "bundle_dir_for",
+    "default_bundle_root",
+    "demo_bundle_source",
     "get_demo_bundle",
-    "prebuilt_bundle_path",
-    "save_bundle_pickle",
 ]

@@ -239,6 +239,21 @@ class ImplantVNShellView:
         if self._status_label is not None:
             self._status_label.setText(message)
 
+    def select_demo_case(self, key: str) -> None:
+        """Đặt ô chọn ca theo mã ca (``r46``/``r16``) mà không kích hoạt nạp."""
+        combo = self._demo_case_combo
+        if combo is None:
+            return
+        idx = combo.findData(key)
+        if idx >= 0 and combo.currentIndex != idx:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
+    def load_selected_demo(self) -> None:
+        """Hành vi của nút "Nạp ca demo" (dùng chung cho UI và script chụp ảnh)."""
+        self._on_load_demo()
+
     def _on_load_demo(self) -> None:
         if self.demo_loader is None or self._demo_case_combo is None:
             self._set_status("BLOCKED: chưa cấu hình trình nạp ca demo.")
@@ -386,6 +401,8 @@ class ImplantVNShellView:
             lines = self.session.demo_step_lines(idx)
             widget.setPlainText("\n".join(lines) if lines else DEMO_DISCLAIMER_VI)
         self.session.sync_demo_scene()
+        if self.session.demo_bundle is not None:
+            self.select_demo_case(self.session.demo_bundle.case_key)
 
         if self._step_stack is not None:
             self._step_stack.setCurrentIndex(max(0, self.session.current_step - 1))
