@@ -25,6 +25,7 @@ from ..logic.real_sample import REAL_CASE_KEYS, REAL_COMBO_LABELS, real_samples_
 from ..logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
 from ..logic.shell_logic import ShellSession
 from ..logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
+from .implant_edit import ImplantEditPanel
 
 
 ACTOR_REQUIRED_MESSAGE_VI = (
@@ -66,6 +67,7 @@ class ImplantVNShellView:
         self._edit_controls: List[Any] = []
         self._aug_phase_combo: Any = None
         self._margin_status_label: Any = None
+        self.implant_edit_panel: Optional[ImplantEditPanel] = None
 
         if _HAS_QT:
             self._build_ui()
@@ -225,6 +227,9 @@ class ImplantVNShellView:
             export_btn.clicked.connect(lambda _c=False: self._on_export_pdf())
             layout.addWidget(export_btn)
             self._edit_controls.append(export_btn)
+        if step.index == 7:  # A10-01: chỉnh tay implant (panel riêng ở ui/implant_edit.py)
+            self.implant_edit_panel = ImplantEditPanel(self.session, self._actor_id, self.refresh)
+            layout.addWidget(self.implant_edit_panel.widget)
         if step.index == 8 and self.decision_panel.widget is not None:
             layout.addWidget(self.decision_panel.widget)
 
@@ -392,6 +397,10 @@ class ImplantVNShellView:
         actor = self._require_actor()
         if actor is None or not self._step_open_or_explain(step_idx):
             return
+        blocked = self.session.approval_blocker(step_idx)
+        if blocked:
+            self._set_status("BLOCKED: " + blocked)
+            return
         try:
             self.session.gate.approve_step(step_idx, actor=actor)
             self._set_status(f"Bước {step_idx} đã được bác sĩ '{actor}' duyệt.")
@@ -487,6 +496,9 @@ class ImplantVNShellView:
 
         if self._step_stack is not None:
             self._step_stack.setCurrentIndex(max(0, self.session.current_step - 1))
+
+        if self.implant_edit_panel is not None:
+            self.implant_edit_panel.refresh()
 
         if self._margin_status_label is not None:
             margin = self.session.layers.safety_margin_mm

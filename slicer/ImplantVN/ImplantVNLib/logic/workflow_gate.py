@@ -400,6 +400,57 @@ class WorkflowGate:
             return []
         return self.graph.new_version(artifact_id, by=clinician, state="edited_by_clinician")
 
+    def _redraft_superseded_downstream(self, artifact_id: str) -> None:
+        """Đưa artifact downstream đang 'superseded' về nháp để rà soát lại được.
+
+        ``superseded`` không có chuyển trạng thái đi ra trong ``ReviewGraph`` nên nếu giữ nguyên thì
+        chuỗi duyệt kẹt vĩnh viễn sau một lần chỉnh tay. Mỗi artifact trở thành ``draft_ai`` version
+        mới (chưa duyệt, phải rà soát đầy đủ); thứ tự theo phụ thuộc của đồ thị.
+        """
+        downstream = self.graph.downstream(artifact_id)
+        for aid in list(self.graph.a):
+            if aid in downstream and self.graph.a[aid].state == "superseded":
+                self.graph.new_version(aid, by="system", state="draft_ai")
+
+    def record_placement_edit(
+        self,
+        artifact_id: str,
+        actor: str,
+        note: str = "bác sĩ chỉnh tay",
+    ) -> List[str]:
+        """Ghi một lần bác sĩ CHỈNH TAY vị trí/kích thước implant: luôn tạo version MỚI (A10-01).
+
+        Khác ``mark_clinician_edited`` (sửa tại chỗ khi còn nháp), hàm này luôn tăng version để mọi lần
+        chỉnh tay có dấu vết riêng cần rà soát → duyệt lại. Artifact downstream thành ``superseded``
+        rồi được đưa về nháp (xem ``_redraft_superseded_downstream``). Trả danh sách downstream bị ảnh hưởng.
+        """
+        clinician = assert_human_clinician(actor, action="chỉnh sửa")
+        if self.is_intake_blocked:
+            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED)")
+        if artifact_id not in self.graph.a:
+            raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
+        hit = self.graph.new_version(artifact_id, by=clinician, state="edited_by_clinician")
+        self.graph._log(artifact_id, "edited_by_clinician", "edited_by_clinician", note, clinician)
+        self._redraft_superseded_downstream(artifact_id)
+        return hit
+
+    def record_ai_restore(
+        self,
+        artifact_id: str,
+        actor: str,
+        note: str = "khôi phục đề xuất AI",
+    ) -> List[str]:
+        """Bác sĩ khôi phục đề xuất AI gốc: version mới ``draft_ai`` (huy hiệu [AI tạo]), cần rà soát lại."""
+        clinician = assert_human_clinician(actor, action="khôi phục đề xuất AI")
+        if self.is_intake_blocked:
+            raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED)")
+        if artifact_id not in self.graph.a:
+            raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
+        hit = self.graph.new_version(artifact_id, by=clinician, state="draft_ai")
+        self.graph._log(artifact_id, "draft_ai", "draft_ai", note, clinician)
+        self._redraft_superseded_downstream(artifact_id)
+        return hit
+
     def mark_ai_regenerated(self, artifact_id: str) -> List[str]:
         """Create a new ``draft_ai`` version after AI recomputation."""
         if artifact_id not in self.graph.a:
