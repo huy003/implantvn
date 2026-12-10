@@ -548,3 +548,73 @@ def test_hugging_not_converged_flag_and_require_converged():
         Hugger(_hug_params(1))                       # require_converged bắt buộc
     with pytest.raises(HuggingError):
         Hugger(_hug_params(1), require_converged="yes")
+
+
+# ------------------------------------------------------------------ K18c: vật mỏng hơn bước lưới lọt giữa hai lớp nút trong lòng lỗ
+
+
+def _tri(*pts):
+    return np.array(pts, float), np.array([[0, 1, 2]])
+
+
+def test_min_rho_clipped_analytic():
+    from ivn.guide_body import min_rho_clipped
+    p0, u = np.zeros(3), np.array([0.0, 0.0, 1.0])
+    v, f = _tri((-1, -1, 2), (1, -1, 2), (0, 1, 2))
+    assert min_rho_clipped(v, f, p0, u, 0, 5) == 0.0                       # trục xuyên tam giác trong lát
+    assert min_rho_clipped(v, f, p0, u, 3, 5) == np.inf                    # ngoài lát
+    v, f = _tri((3, 0, 1), (4, 0, 1), (3, 1, 1))
+    assert min_rho_clipped(v, f, p0, u, 0, 5) == pytest.approx(3.0)
+    v, f = _tri((2, -1, -5), (2, 1, -5), (2, 0, 10))                       # tam giác dọc, cắt lát hai đầu
+    assert min_rho_clipped(v, f, p0, u, 0, 5) == pytest.approx(2.0)
+    v, f = _tri((1, 0, -1), (1, 0, 1), (5, 0, 1))                          # cắt mặt t=0
+    assert min_rho_clipped(v, f, p0, u, 0, 5) == pytest.approx(1.0)
+
+
+def _slab(c, half_xy, th):
+    v, f = box((half_xy, half_xy, th / 2.0))
+    return v + np.array(c, float), f
+
+
+def _with_slab(c, half_xy, th):
+    v, f = _tooth()
+    sv, sf = _slab(c, half_xy, th)
+    return np.vstack([v, sv]), np.vstack([f, sf + len(v)])
+
+
+_FP_SLAB = lambda: FootprintSpec([(-8, -8), (7.5, -8), (7.5, 8), (-8, 8)], (0, 0, 0), (0, 0, 1), -6.0, 6.0)  # noqa: E731
+
+
+@pytest.mark.parametrize("c,half,th,msg", [
+    ((10.5, 0.0, 1.03), 0.5, 0.05, "giải phẫu chặn"),       # trên trục, dày 0.05 < spacing 0.25, lọt giữa hai lớp nút
+    ((10.5, 0.0, 1.0), 0.5, 0.02, "giải phẫu chặn"),        # mỏng hơn nữa
+    ((11.2, 0.0, 1.03), 0.4, 0.05, "giải phẫu chặn"),       # lệch trục nhưng nằm trong lòng lỗ
+])
+def test_thin_anatomy_phantom_in_bore_fail_closed(c, half, th, msg):
+    v, f = _with_slab(c, half, th)
+    with pytest.raises(GuideBodyError, match=msg):
+        _build(v, f, footprint=_FP_SLAB())
+
+
+def test_thin_phantom_outside_sleeve_segment_not_a_false_positive():
+    # cùng tấm mỏng nhưng ở phía apex ngoài đoạn sleeve (z=7 > 4): lỗ khoan không bị chặn trong đoạn sleeve
+    v, f = _with_slab((10.5, 0.0, 7.03), 0.5, 0.05)
+    # kết quả có thể bị từ chối bởi lý do KHÁC (không phải lỗ khoan bị giải phẫu chặn) nhưng không phải thông báo này
+    try:
+        _build(v, f, footprint=_FP_SLAB())
+    except GuideBodyError as exc:
+        assert "giải phẫu chặn" not in str(exc)
+
+
+def test_guide_bore_collapsed_by_postprocess_fail_closed():
+    # hậu xử lý (hugging callable) kéo một vòng đỉnh thành lòng lỗ vào trục: phép đo liên tục/độc lập trên mesh guide bắt được
+    sp = _sleeve()
+
+    def collapse(vv, ff, ctx):
+        out = vv.copy()
+        m = (np.hypot(out[:, 0] - 10.5, out[:, 1]) < 3.0) & (np.abs(out[:, 2] - 1.0) < 0.2)
+        out[m, 0], out[m, 1] = 10.5, 0.0
+        return out
+
+    with pytest.raises(GuideBodyError, match="lỗ khoan"):
+        _build(sleeves=[sp], hugging=collapse)
