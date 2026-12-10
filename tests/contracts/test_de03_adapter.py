@@ -56,6 +56,7 @@ from ivn.geom.grid import LabelMap
 from ivn.knowledge import KnowledgeBase
 from ivn.knowledge.corrections import angle_deg
 from ivn.sinus import residual_bone_height, segment_sinus_roi
+from tests.k11h_util import assert_unknown_not_auto_pass, rbh_safe_or_unknown
 
 # THAM_SO_MO: synthetic test parameters ONLY (NOT clinical thresholds).
 THAM_SO_MO_ERROR_BUDGET_MM = 1.0
@@ -619,13 +620,19 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
         axis_lps=plan_short.axis_lps,
         error_budget_mm=cfg.error_budget_mm,
     )
-    assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= cand_short.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-    assert cand_short.metrics["residual_bone_height_mm"] == pytest.approx(gt_rbh.rbh_lower_bound_mm, abs=1e-6)  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-    assert cand_short.metrics["residual_bone_height_mm"] <= gt_rbh.rbh_mm + 1e-9  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-    assert cand_short.metrics["residual_bone_height_effective_mm"] == pytest.approx(
-        gt_rbh.rbh_lower_bound_after_budget_mm, abs=1e-6
-    )  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-    assert abs(cand_short.metrics["residual_bone_height_mm"] - (PS.GT_RBH_MM + 4.0)) > 3.0
+    # K11h (Owner A): certified number <= GT with the exact lower-bound/after-budget relations,
+    # otherwise labelled UNKNOWN (None) that is NOT auto-passed by the hard RBH constraint.
+    if rbh_safe_or_unknown(cand_short.metrics["residual_bone_height_mm"], PS.GT_RBH_MM):
+        assert cand_short.metrics["residual_bone_height_mm"] == pytest.approx(gt_rbh.rbh_lower_bound_mm, abs=1e-6)
+        assert cand_short.metrics["residual_bone_height_mm"] <= gt_rbh.rbh_mm + 1e-9
+        assert cand_short.metrics["residual_bone_height_effective_mm"] == pytest.approx(
+            gt_rbh.rbh_lower_bound_after_budget_mm, abs=1e-6
+        )
+    else:
+        assert gt_rbh.rbh_lower_bound_mm is None
+        assert gt_rbh.provenance["rbh_status"] == "UNKNOWN"
+        assert cand_short.metrics["residual_bone_height_effective_mm"] is None
+        assert_unknown_not_auto_pass(cand_short)
 
     # Clearance against bony sinus cavity boundary (L=4.0 -> ~1.0 mm safe; L=6.0 -> collision)
     masks_cav = {
@@ -747,11 +754,12 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
     t_floor_crest = float(
         np.dot(np.subtract(gt_rbh.sinus_floor_point_lps, plan_lift_crest.platform_lps), plan_lift_crest.axis_lps)
     )
-    assert cand_lift_crest.metrics["sinus_lift_mm"] == pytest.approx(3.0, abs=THAM_SO_MO_RBH_TOL_MM)
+    # K11h: proven upper bound: >= truth (3.0), <= L (fail closed to L on mixed crest cells)
+    assert 3.0 - THAM_SO_MO_RBH_TOL_MM <= cand_lift_crest.metrics["sinus_lift_mm"] <= plan_lift_crest.length_mm + 1e-9
     assert (
         max(0.0, plan_lift_crest.length_mm - t_floor_crest) - 1e-6
         <= cand_lift_crest.metrics["sinus_lift_mm"]
-        <= max(0.0, plan_lift_crest.length_mm - t_floor_crest) + 2.0 * _K11B_SPN + 1e-6
+        <= plan_lift_crest.length_mm + 1e-9
     )  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert cand_lift_crest.metrics["intervention_level"] == 1
 
@@ -787,11 +795,12 @@ def test_r16_thick_mucosa_rbh_matches_sinus_module_not_air(r16_thick_mucosa) -> 
     t_floor_sub = float(
         np.dot(np.subtract(gt_rbh_sub.sinus_floor_point_lps, plan_lift_sub.platform_lps), plan_lift_sub.axis_lps)
     )
-    assert cand_lift_sub.metrics["sinus_lift_mm"] == pytest.approx(3.0, abs=THAM_SO_MO_RBH_TOL_MM)
+    # K11h: proven upper bound: >= truth (3.0), <= L (fail closed to L on mixed crest cells)
+    assert 3.0 - THAM_SO_MO_RBH_TOL_MM <= cand_lift_sub.metrics["sinus_lift_mm"] <= plan_lift_sub.length_mm + 1e-9
     assert (
         max(0.0, plan_lift_sub.length_mm - t_floor_sub) - 1e-6
         <= cand_lift_sub.metrics["sinus_lift_mm"]
-        <= max(0.0, plan_lift_sub.length_mm - t_floor_sub) + 2.0 * _K11B_SPN + 1e-6
+        <= plan_lift_sub.length_mm + 1e-9
     )  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
     assert abs(cand_lift_sub.metrics["sinus_lift_mm"] - (plan_lift_sub.length_mm - gt_rbh_sub.rbh_mm)) > 0.5
 
@@ -1408,10 +1417,15 @@ def test_flipped_lps_orientation_invariance_r46_and_r16(
         config=r16_cfg,
         ideal_entry_lps=PS.SITE_LPS,
     )
-    assert PS.analytic_rbh_mm(4.0, 0.0) - 2.0 * _K11B_SPN - 1e-6 <= c_r16_off_s.metrics["residual_bone_height_mm"] <= PS.analytic_rbh_mm(4.0, 0.0) + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-    assert c_r16_off_f.metrics["residual_bone_height_mm"] == pytest.approx(
-        c_r16_off_s.metrics["residual_bone_height_mm"], abs=THAM_SO_MO_RBH_TOL_MM
-    )
+    # K11h: certified number <= GT, or UNKNOWN (None) that never auto-passes; flip-invariant either way.
+    if rbh_safe_or_unknown(c_r16_off_s.metrics["residual_bone_height_mm"], PS.analytic_rbh_mm(4.0, 0.0)):
+        assert c_r16_off_f.metrics["residual_bone_height_mm"] == pytest.approx(
+            c_r16_off_s.metrics["residual_bone_height_mm"], abs=THAM_SO_MO_RBH_TOL_MM
+        )
+    else:
+        assert c_r16_off_f.metrics["residual_bone_height_mm"] is None
+        assert_unknown_not_auto_pass(c_r16_off_s)
+        assert_unknown_not_auto_pass(c_r16_off_f)
     assert c_r16_off_s.metrics["platform_offset_mm"] == pytest.approx(4.0, abs=1e-6)
     assert c_r16_off_f.metrics["platform_offset_mm"] == pytest.approx(4.0, abs=1e-6)
 

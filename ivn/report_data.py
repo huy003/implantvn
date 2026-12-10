@@ -503,6 +503,15 @@ def build_warnings(case: Dict[str, Any], sites: Optional[List[Dict[str, Any]]] =
             if m.get("collision") is True:
                 out.append(_warn(LEVEL_VIOLATION, "-", "Phép đo %s: báo va chạm" % mid, "collision"))
             mtype = str(m.get("type") or "")
+            if mtype == "residual_bone_height" and (
+                _is_missing(m.get("value_mm")) or "UNKNOWN" in str(m.get("note") or "")
+            ):
+                # K11h (Owner A): no certified lower bound -> UNKNOWN, clinician confirmation needed.
+                out.append(_warn(
+                    LEVEL_NOT_COMPUTABLE, "-",
+                    "Phép đo %s: UNKNOWN - chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận "
+                    "(số hiển thị là ước lượng CHƯA chứng nhận, không dùng cho cổng an toàn)" % mid,
+                    "other"))
             if mtype.startswith("clearance") and "value_mm" in m and _is_missing(m.get("value_mm")):
                 out.append(_warn(LEVEL_NOT_COMPUTABLE, "-", "Phép đo %s: không tính được khoảng cách" % mid, kind_of_metric(mtype)))
 

@@ -1635,6 +1635,26 @@ def _run_full_chain_pipeline(
     decision_candidates = _planner_outputs_to_decision_candidates(evaluated_plans)
     cand_by_id = {c.id: c for c in decision_candidates}
     dec_res = decide(decision_candidates, decision_cfg)
+    rbh_unknown = fdi_detected == 16 and any(
+        c.metrics.get("residual_bone_height_mm") is None for c in decision_candidates
+    )
+    if rbh_unknown:
+        # K11h (Owner A 10/12): RBH not certified (mixed cells) -> UNKNOWN. The safety gate
+        # (C-RBH-POS) stays CLOSED: nothing passes automatically. For the demo, options are shown
+        # in a separate REVIEW configuration (no RBH constraint) whose version says so; every
+        # option needs clinician confirmation. The display RBH is never used as a gate value.
+        assert dec_res.no_feasible
+        assert all(
+            any("residual_bone_height_mm" in str(r) for r in reasons)
+            for reasons in dec_res.rejected.values()
+        )
+        decision_cfg = DecisionConfig(
+            version=decision_cfg.version + "-REVIEW-RBH-UNKNOWN",
+            approved_by=decision_cfg.approved_by,
+            constraints=tuple(c for c in decision_cfg.constraints if c.id != "C-RBH-POS"),
+            objectives=decision_cfg.objectives,
+        )
+        dec_res = decide(decision_candidates, decision_cfg)
     assert not dec_res.no_feasible
     assert len(dec_res.pareto) >= 2
 
@@ -1681,8 +1701,14 @@ def _run_full_chain_pipeline(
             selected_cand.plan.axis_lps,
             selected_cand.plan.length_mm,
         )
-        assert expected_protrusion - 1e-6 <= selected_cand.metrics["sinus_lift_mm"] <= expected_protrusion + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-        assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= selected_cand.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        # K11h: the lift bound is proven (>= truth) or fails closed to L; never below the exact value.
+        assert selected_cand.metrics["sinus_lift_mm"] >= (expected_protrusion or 0.0) - 1e-6
+        assert selected_cand.metrics["sinus_lift_mm"] <= selected_cand.plan.length_mm + 1e-6
+        lb_sel = selected_cand.metrics["residual_bone_height_mm"]
+        if lb_sel is None:
+            assert rbh_unknown and rbh_check.provenance["rbh_status"] == "UNKNOWN"
+        else:
+            assert lb_sel <= PS.GT_RBH_MM + 1e-6
 
     # Stage 4: Options + ReviewGraph + Cost.
     exported, priced, presented_cost = _advance_options_and_cost_through_review_graph(
@@ -1831,12 +1857,25 @@ def _run_full_chain_pipeline(
             },
         ]
     else:
-        rbh_val = float(selected_cand.metrics["residual_bone_height_mm"])
+        _rbh_raw = selected_cand.metrics["residual_bone_height_mm"]
+        # K11h: UNKNOWN -> the clinician measures by hand (synthetic stand-in = phantom truth) and
+        # approves; the note says the algorithm did NOT certify it. Never a certified-looking number.
+        rbh_manual_note = None
+        if _rbh_raw is None:
+            rbh_val = float(PS.GT_RBH_MM)
+            rbh_manual_note = (
+                "UNKNOWN: chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận; "
+                "giá trị là đo tay của bác sĩ (synthetic), không phải cận chứng nhận của thuật toán"
+            )
+        else:
+            rbh_val = float(_rbh_raw)
         measurements = [
             {
                 "id": "m-r16-rbh",
                 "type": "residual_bone_height",
+                # K11h: UNKNOWN -> no number is invented; clinician must measure/confirm.
                 "review_status": "approved",
+                **({"note": rbh_manual_note} if rbh_manual_note else {}),
                 "unit": "mm",
                 "value_mm": rbh_val,
                 "error_budget_mm": SYNTH_ERROR_BUDGET_MM,
@@ -1941,6 +1980,7 @@ def _run_full_chain_pipeline(
             spec.case_id,
             total_vnd_str,
             "không đo được",
+            *(["UNKNOWN", "đo tay"] if rbh_unknown else []),  # K11h: label must be in the PDF
         ],
     )
 

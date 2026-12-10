@@ -1507,6 +1507,7 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
     # and discarding surface point clouds immediately so peak RAM is O(1) w.r.t. N_candidates.
     lift_ub_cache: dict[tuple[int, str], float | None] = {}
     rbh_display_by_cand: dict[str, float] = {}
+    rbh_status_by_cand: dict[str, str] = {}  # K11h: CERTIFIED / UNKNOWN per pose-item
     nk, nj, ni = vol.data.shape
     shape_ijk = np.array([ni, nj, nk], dtype=np.float64)
 
@@ -1719,6 +1720,9 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
                     rbh_display_by_cand[
                         f"{item.safe_ref}__p{pose.pose_idx:04d}"
                     ] = float(rbh_res.rbh_mm)
+                    rbh_status_by_cand[f"{item.safe_ref}__p{pose.pose_idx:04d}"] = (
+                        "CERTIFIED" if rbh_res.rbh_lower_bound_mm is not None else "UNKNOWN"
+                    )
                 disc_rbh: float | None = (
                     float(rbh_res.discretization_mm) if rbh_res is not None else None
                 )
@@ -1841,6 +1845,9 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
         "zero_ranking_enforced": True,
     }
     provenance["rbh_display_mm_by_pose_item"] = rbh_display_by_cand  # K11b: display only
+    # K11h (Owner A): None bound = UNKNOWN; the display value above is UNCERTIFIED, never a gate.
+    provenance["rbh_status_by_pose_item"] = rbh_status_by_cand
+    provenance["rbh_unknown_reason"] = "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận"
     if config.safety is not None:
         provenance["safety_link_metrics"] = list(config.safety.enabled_metric_names())
 

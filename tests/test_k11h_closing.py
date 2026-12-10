@@ -149,3 +149,19 @@ def test_staircase_wall_tilted_axis_fuzz(seed):
         assert lb is None or lb <= _rbh_gt(p0, ax, fn) + 1e-9
     except (S.SinusError, GeometryError):
         pass
+
+
+def test_report_data_warns_unknown_rbh_measurement():
+    """Owner A: an RBH measurement flagged UNKNOWN (or with no value) shows the clinician-confirmation label."""
+    from ivn.report_data import LEVEL_NOT_COMPUTABLE, build_warnings
+
+    base = {"review_status": "approved", "decision": {"rejected": {}}, "qc": {}}
+    for meas in (
+        {"id": "m1", "type": "residual_bone_height", "value_mm": None},
+        {"id": "m1", "type": "residual_bone_height", "value_mm": 5.0, "note": "UNKNOWN: đo tay"},
+    ):
+        w = build_warnings({**base, "measurements": [meas]})
+        hits = [x for x in w if "cần bác sĩ đo tay xác nhận" in x["text"]]
+        assert hits and hits[0]["level"] == LEVEL_NOT_COMPUTABLE
+    w = build_warnings({**base, "measurements": [{"id": "m1", "type": "residual_bone_height", "value_mm": 5.0}]})
+    assert not [x for x in w if "cần bác sĩ đo tay xác nhận" in x["text"]]

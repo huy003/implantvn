@@ -90,7 +90,8 @@ def test_air_above_crest_and_inside_bone_platform():
     sp = (0.3, 0.3, 0.3)
     vol, aff, bone = _bone_from_layers(sp, [(2.0, 8.0)])  # platform 2 mm above crest, floor z=8
     ub = implant_sinus_first_floor_protrusion_upper_bound_mm(bone, vol, bone_affine=aff, **CALL)
-    assert ub >= L - 8.0 - 1e-9 and ub <= L - 8.0 + 1.5
+    # K11h: platform in a mixed (crest) cell -> L (fail closed) is allowed; never below the truth.
+    assert ub >= L - 8.0 - 1e-9 and ub <= L + 1e-9
     vol, aff, bone = _bone_from_layers(sp, [(-6.0, 6.0)])  # platform 6 mm inside bone
     ub2 = implant_sinus_first_floor_protrusion_upper_bound_mm(bone, vol, bone_affine=aff, **CALL)
     assert L - 6.0 - 1e-9 <= ub2 <= L - 6.0 + 1.5

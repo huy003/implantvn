@@ -62,6 +62,11 @@ _PROTRUSION_AXIS_ALIGN_MIN_DOT = 0.999
 _MIN_NOISE_FILTER_VOXELS = 8
 
 
+RBH_STATUS_CERTIFIED = "CERTIFIED"
+RBH_STATUS_UNKNOWN = "UNKNOWN"
+RBH_UNKNOWN_REASON = "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận"
+
+
 class SinusError(Exception):
     """Raised when sinus segmentation or RBH measurement cannot proceed safely (fail closed)."""
 
@@ -898,7 +903,13 @@ def residual_bone_height(
         lb_mm = None
         lb_after = None
         lb_pt = None
-        lb_prov: dict[str, Any] = {"rbh_lower_bound_certified": False}
+        lb_prov: dict[str, Any] = {
+            "rbh_lower_bound_certified": False,
+            # K11h (Owner A, 10/12): UNKNOWN is an explicit state, never 0 and never ``rbh_mm``.
+            "rbh_status": RBH_STATUS_UNKNOWN,
+            "rbh_unknown_reason": RBH_UNKNOWN_REASON,
+            "rbh_display_uncertified": True,
+        }
     else:
         # 1e-9 mm margin absorbs float noise in the exact cell-plane crossings.
         lb_mm = float(max(0.0, (run[1] - run[0]) - 1e-9))
@@ -907,6 +918,7 @@ def residual_bone_height(
         lb_pt = (float(end_lb[0]) + 0.0, float(end_lb[1]) + 0.0, float(end_lb[2]) + 0.0)
         lb_prov = {
             "rbh_lower_bound_certified": True,
+            "rbh_status": RBH_STATUS_CERTIFIED,
             "t_lower_bound_start_mm": float(run[0]),
             "t_lower_bound_end_mm": float(run[1]),
             "lower_bound_model": "union of voxel cells with all 8 corner centres in bone_mask",

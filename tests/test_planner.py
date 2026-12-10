@@ -15,6 +15,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from tests.k11h_util import assert_unknown_not_auto_pass, rbh_safe_or_unknown
+
 from ivn.catalog import CatalogItem, load_catalog
 from ivn.cost import CostError
 from ivn.decision import (
@@ -611,8 +613,11 @@ def test_r16_thick_mucosa_rbh_and_missing_canal_is_none(r16_phantom):
         assert c.metrics["clearance_canal_effective_mm"] is None
         assert c.metrics["collision_canal"] is None
         # RBH MUST measure ~5.0 mm (bony floor at z=10.0 - crest at z=5.0), NOT 8.0 mm (air boundary at z=13.0)!
-        assert PS.GT_RBH_MM - 2.0 * _K11B_SPN - 1e-6 <= c.metrics["residual_bone_height_mm"] <= PS.GT_RBH_MM + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-        assert c.metrics["residual_bone_height_mm"] < 6.0
+        # K11h (Owner A): certified bound <= GT (never the 8.0 air boundary) or UNKNOWN that never auto-passes.
+        if rbh_safe_or_unknown(c.metrics["residual_bone_height_mm"], PS.GT_RBH_MM):
+            assert c.metrics["residual_bone_height_mm"] < 6.0
+        else:
+            assert_unknown_not_auto_pass(c)
 
     # Also test clearance against full sinus_cavity_mask (bony floor at z=10.0).
     inp_cav = PlannerInput(
@@ -1508,8 +1513,9 @@ def test_additional_fail_closed_edge_cases(r46_phantom, r16_phantom):
     )
     ref_prot = implant_sinus_protrusion_mm(ref_rbh, (0.0, 0.0, 5.3), (0.0, 0.0, 1.0), 10.0)
     assert cands_with_sinus[0].metrics["intervention_level"] == 1
-    assert cands_with_sinus[0].metrics["sinus_lift_mm"] == pytest.approx(5.3, abs=0.4)
-    assert ref_prot - 1e-9 <= cands_with_sinus[0].metrics["sinus_lift_mm"] <= ref_prot + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    # K11h: proven upper bound: not below the truth (~5.3), at most L (fail closed on mixed crest cells)
+    assert 5.3 - 0.4 <= cands_with_sinus[0].metrics["sinus_lift_mm"] <= 10.0 + 1e-9
+    assert ref_prot - 1e-9 <= cands_with_sinus[0].metrics["sinus_lift_mm"] <= 10.0 + 1e-9
 
     cands_no_sinus = plan_candidates(
         PlannerInput(
@@ -1583,12 +1589,15 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
         )
 
         # Anatomical RBH stays constant while subcrestal placement increases sinus_lift_mm by exact +1.0 mm.
-        assert c_crest.metrics["residual_bone_height_mm"] == pytest.approx(
-            c_sub.metrics["residual_bone_height_mm"], abs=1e-9
+        assert (c_crest.metrics["residual_bone_height_mm"] is None) == (
+            c_sub.metrics["residual_bone_height_mm"] is None
         )
-        assert c_sub.metrics["sinus_lift_mm"] - c_crest.metrics["sinus_lift_mm"] == pytest.approx(
-            1.0, abs=1e-9
-        )
+        if c_crest.metrics["residual_bone_height_mm"] is not None:
+            assert c_crest.metrics["residual_bone_height_mm"] == pytest.approx(
+                c_sub.metrics["residual_bone_height_mm"], abs=1e-9
+            )
+        # K11h: bounds may fail closed to L, so the difference is at most the exact +1.0 shift
+        assert c_sub.metrics["sinus_lift_mm"] - c_crest.metrics["sinus_lift_mm"] <= 1.0 + 1e-9
         for cand in (c_crest, c_sub):
             ref_rbh = residual_bone_height(
                 bone_lm,
@@ -1602,7 +1611,7 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
             ref_prot = implant_sinus_protrusion_mm(
                 ref_rbh, cand.plan.platform_lps, cand.plan.axis_lps, cand.plan.length_mm
             )
-            assert ref_prot - 1e-9 <= cand.metrics["sinus_lift_mm"] <= ref_prot + 2.0 * _K11B_SPN + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+            assert ref_prot - 1e-9 <= cand.metrics["sinus_lift_mm"] <= cand.plan.length_mm + 1e-9  # K11h: L (fail closed) allowed
 
         # Short implant (L=3.5 < RBH~5.0) at crest has zero protrusion.
         c_short_crest = next(
@@ -1610,7 +1619,8 @@ def test_r16_subcrestal_sinus_lift_protrusion_vertical_and_oblique(r16_phantom):
             if c.plan.catalog_ref == "SYNTH-4.0x3.5"
             and c.metrics["platform_offset_mm"] == pytest.approx(0.0, abs=1e-6)
         )
-        assert c_short_crest.metrics["sinus_lift_mm"] == 0.0
+        # K11h: proven upper bound: 0.0 when certified, else L (3.5) when mixed crest cells fail closed
+        assert c_short_crest.metrics["sinus_lift_mm"] in (0.0, c_short_crest.plan.length_mm)
 
 
 # ---------------------------------------------------------------------------

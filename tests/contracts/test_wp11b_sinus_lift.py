@@ -49,6 +49,25 @@ THAM_SO_MO_PEAK_MEM_LIMIT_BYTES = 100 * 1024 * 1024  # 100 MiB (vs ~824 MiB full
 
 
 # K11b: analytic bound of the RBH lower-bound shortfall (2*||spacing||) / lift overshoot (4*rho = 2*||spacing||) of the default synthetic grid
+
+def _rbh_ok(res, gt):
+    """K11h (Owner A): certified RBH <= GT, or explicit UNKNOWN (None, labelled, no after-budget)."""
+    if res.residual_bone_height_mm is None:
+        assert res.rbh_status == "UNKNOWN" and res.rbh_after_budget_mm is None
+        assert "cần bác sĩ đo tay xác nhận" in str(res.rbh_unknown_reason)
+        assert math.isfinite(res.residual_bone_height_display_mm)  # display only, uncertified
+        return False
+    assert res.rbh_status == "CERTIFIED" and res.residual_bone_height_mm <= gt + 1e-6
+    return True
+
+
+def _after_budget_ok(res):
+    if res.residual_bone_height_mm is not None:
+        assert res.rbh_after_budget_mm == pytest.approx(
+            res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
+        )
+
+
 _K11B_SPN = (0.30 ** 2 + 0.25 ** 2 + 0.40 ** 2) ** 0.5
 
 
@@ -274,6 +293,8 @@ def test_sinus_lift_stub_contract_zero_clinical_thresholds_and_py39_dataclasses(
         "rbh_lower_bound_mm",  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
         "rbh_lower_bound_after_budget_mm",  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
         "sinus_floor_lower_bound_point_lps",  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        "rbh_status",  # K11h: explicit CERTIFIED/UNKNOWN label (not a clinical threshold)
+        "rbh_unknown_reason",  # K11h
     )
     for name, f in res_fields.items():
         if name == "frame":
@@ -284,6 +305,10 @@ def test_sinus_lift_stub_contract_zero_clinical_thresholds_and_py39_dataclasses(
             "rbh_lower_bound_after_budget_mm",
             "sinus_floor_lower_bound_point_lps",
         ):
+            assert f.default is None
+        elif name == "rbh_status":  # K11h: label, not a clinical value
+            assert f.default == "CERTIFIED"
+        elif name == "rbh_unknown_reason":
             assert f.default is None
         else:
             assert f.default is dataclasses.MISSING
@@ -460,11 +485,9 @@ def test_contract_cylinder_and_dome_volumes_no_mucosa(
             res.planned_volume_mm3 / 1000.0, abs=1e-6
         )
         assert res.discretization_uncertainty_mm3 > 0.0
-        assert gt["gt_rbh_mm"] - 2.0 * _K11B_SPN - 1e-6 <= res.residual_bone_height_mm <= gt["gt_rbh_mm"] + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+        _ = _rbh_ok(res, gt["gt_rbh_mm"])  # K11h: certified <= GT or labelled UNKNOWN
         assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
-        assert res.rbh_after_budget_mm == pytest.approx(
-            res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
-        )
+        _after_budget_ok(res)
         assert res.not_a_biological_prediction is True
         assert isinstance(res.note, str) and len(res.note.strip()) > 0
 
@@ -517,14 +540,14 @@ def test_contract_thick_mucosa_invariance(
         assert res4.planned_volume_mm3 == pytest.approx(
             res0.planned_volume_mm3, rel=THAM_SO_MO_VOLUME_REL_TOL
         )
-        assert gt4["gt_rbh_mm"] - 2.0 * _K11B_SPN - 1e-6 <= res4.residual_bone_height_mm <= gt4["gt_rbh_mm"] + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
-        assert res4.residual_bone_height_mm == pytest.approx(
-            res0.residual_bone_height_mm, abs=1e-6
-        )
+        _ = _rbh_ok(res4, gt4["gt_rbh_mm"])  # K11h: certified <= GT or labelled UNKNOWN
+        assert (res4.residual_bone_height_mm is None) == (res0.residual_bone_height_mm is None)
+        if res4.residual_bone_height_mm is not None:
+            assert res4.residual_bone_height_mm == pytest.approx(
+                res0.residual_bone_height_mm, abs=1e-6
+            )
         assert res4.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
-        assert res4.rbh_after_budget_mm == pytest.approx(
-            res4.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
-        )
+        _after_budget_ok(res4)
         assert res4.not_a_biological_prediction is True
 
         # Prove the ENTIRE graft is anchored to the bony floor (not a hybrid
@@ -597,9 +620,11 @@ def test_contract_flipped_acquisition_invariant(
     assert res_flip.planned_volume_mm3 == pytest.approx(
         res_std.planned_volume_mm3, rel=THAM_SO_MO_VOLUME_REL_TOL
     )
-    assert res_flip.residual_bone_height_mm == pytest.approx(
-        res_std.residual_bone_height_mm, abs=THAM_SO_MO_RBH_TOL_MM
-    )
+    assert (res_flip.residual_bone_height_mm is None) == (res_std.residual_bone_height_mm is None)
+    if res_flip.residual_bone_height_mm is not None:
+        assert res_flip.residual_bone_height_mm == pytest.approx(
+            res_std.residual_bone_height_mm, abs=THAM_SO_MO_RBH_TOL_MM
+        )
     assert res_flip.not_a_biological_prediction is True
 
     _assert_graft_mask_geometry(res_flip, vol_flip, spec_flip, bone_mask=gt_flip["bone_mask"])
@@ -648,11 +673,9 @@ def test_contract_tilted_15deg_axis_volumes(
     assert res.planned_volume_cm3 == pytest.approx(
         res.planned_volume_mm3 / 1000.0, abs=1e-6
     )
-    assert t_gt - 2.0 * _K11B_SPN - 1e-6 <= res.residual_bone_height_mm <= t_gt + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    _ = _rbh_ok(res, t_gt)  # K11h: certified <= GT or labelled UNKNOWN
     assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
-    assert res.rbh_after_budget_mm == pytest.approx(
-        res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
-    )
+    _after_budget_ok(res)
     assert res.not_a_biological_prediction is True
 
     pts = _assert_graft_mask_geometry(res, vol, spec, bone_mask=gt["bone_mask"])
@@ -1042,11 +1065,9 @@ def test_contract_600_cubed_memory_safety() -> None:
     assert res.graft_mask.shape == shape
     assert np.allclose(res.graft_mask.affine, affine, atol=1e-6)
     assert res.not_a_biological_prediction is True
-    assert 5.0 - 2.0 * _K11B_SPN - 1e-6 <= res.residual_bone_height_mm <= 5.0 + 1e-6  # Lead K11b 2026-12-10: một chiều, cận bảo thủ
+    _ = _rbh_ok(res, 5.0)  # K11h: certified <= GT or labelled UNKNOWN
     assert res.error_budget_mm == pytest.approx(THAM_SO_MO_ERROR_BUDGET_MM)
-    assert res.rbh_after_budget_mm == pytest.approx(
-        res.residual_bone_height_mm - THAM_SO_MO_ERROR_BUDGET_MM, abs=1e-6
-    )
+    _after_budget_ok(res)
 
     expected_dome = _analytic_dome_volume_mm3(
         THAM_SO_MO_LIFT_RADIUS_MM, THAM_SO_MO_LIFT_HEIGHT_MM
