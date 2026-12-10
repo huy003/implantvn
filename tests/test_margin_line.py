@@ -30,7 +30,7 @@ def trace(V, F, cp, p, **kw):
     return trace_margin_line(V, F, cp, p, **kw)
 
 
-_EXTRA = dict(min_perimeter_mm=20.0, max_perimeter_mm=45.0, max_angle_excess=0.05, ridge_dev_flag_mm=0.5)
+_EXTRA = dict(min_perimeter_mm=20.0, max_perimeter_mm=45.0, max_angle_excess=0.05, ridge_dev_flag_mm=0.5, max_axial_range_mm=1.5, ridge_sign="abs")
 
 
 def bsr_params(**kw):
@@ -246,13 +246,13 @@ def test_open_mesh_control_on_boundary_fails_but_open_elsewhere_ok():
     # mở đáy: bỏ các mặt chứa đỉnh 0 (cực dưới) -> lỗ ở đáy, xa gờ
     keep = ~np.any(F == 0, axis=1)
     F_open = F[keep]
-    r = trace(V, F_open, ring_points(5.0, 3.0), dataclasses.replace(bsr_params(), max_control_distance_mm=0.5))
+    r = trace(V, F_open, ring_points(5.0, 3.0), dataclasses.replace(bsr_params(), max_control_distance_mm=0.5), normals_outward=True)
     assert r.provenance["normal_orientation"].startswith("outward")
     # điểm điều khiển ngay trên vòng biên lỗ -> từ chối
     ring0 = np.unique(F[~keep])
     ring0 = ring0[ring0 != 0]
     with pytest.raises(MarginLineError, match="biên"):
-        trace(V, F_open, None, bsr_params(), control_vertex_ids=ring0[[0, 10, 20]])
+        trace(V, F_open, None, bsr_params(), control_vertex_ids=ring0[[0, 10, 20]], normals_outward=True)
 
 
 def test_nonmanifold_in_used_component_fails():
@@ -319,9 +319,11 @@ def test_flipped_faces_give_same_loop_and_are_reoriented(model):
     assert a.vertex_ids.tolist() == b.vertex_ids.tolist()
     assert "flipped" in b.provenance["normal_orientation"] and "flipped" not in a.provenance["normal_orientation"]
     assert mesh_topology_report(b.V, b.F).signed_volume > 0
-    # mesh hở lật: định hướng theo thông lượng quanh trục
+    # mesh hở: KHÔNG tự suy hướng (raise); người gọi khẳng định hướng thì lật theo khẳng định
     keep = ~np.any(F == 0, axis=1)
-    c = trace(V, F[keep][:, ::-1].copy(), CP4, p)
+    with pytest.raises(MarginLineError, match="normals_outward"):
+        trace(V, F[keep][:, ::-1].copy(), CP4, p)
+    c = trace(V, F[keep][:, ::-1].copy(), CP4, p, normals_outward=False)
     assert c.vertex_ids.tolist() == a.vertex_ids.tolist() and "flipped" in c.provenance["normal_orientation"]
 
 
@@ -341,7 +343,7 @@ def test_loop_validation_uses_user_axis_not_loop_centroid():
     p = dataclasses.replace(bsr_params(), **P05)
     r = trace(V, F, CP4, p)
     assert r.length_mm == pytest.approx(2 * math.pi * 5, rel=0.03)
-    with pytest.raises(MarginLineError, match="quấn"):
+    with pytest.raises(MarginLineError, match="quấn|dao động"):
         trace(V, F, CP4, p, axis=[1, 0, 0])
 
 
@@ -391,8 +393,166 @@ def test_quality_flags():
     cen = V[F].mean(axis=1)
     ang = np.arctan2(cen[:, 1], cen[:, 0])
     hole = (np.hypot(cen[:, 0], cen[:, 1]) > 4.9) & (np.abs(cen[:, 2] - 3.0) < 0.35) & (ang > 0.5) & (ang < 0.7)
-    r2 = trace(V, F[~hole], CP4, p)
+    r2 = trace(V, F[~hole], CP4, p, normals_outward=True)
     assert r2.quality["flag_loop_touches_hole_ring"] is True and r2.quality["min_dist_to_boundary_mm"] is not None
     # đường vòng quanh lỗ lệch khỏi vùng |H| cao ~0.4 mm: ngưỡng cờ nhỏ hơn -> cờ lệch bật
-    r3 = trace(V, F[~hole], CP4, dataclasses.replace(p, ridge_dev_flag_mm=0.2))
+    r3 = trace(V, F[~hole], CP4, dataclasses.replace(p, ridge_dev_flag_mm=0.2), normals_outward=True)
     assert r3.quality["max_dist_to_high_curvature_mm"] > 0.2 and r3.quality["flag_far_from_high_curvature"] is True
+
+
+# ------------------------------------------------------------------------------------------------
+# K21b: tái hiện + sửa các mục audit chéo XA-K21 (mỗi test là một ca THẬT đã tái hiện trên bản cũ)
+# ------------------------------------------------------------------------------------------------
+import ivn.margin_line as ml  # noqa: E402
+from tests.margin_line_meshes import resample, revolve_open  # noqa: E402
+
+
+def test_xa1_pinch_vertex_shared_with_other_component_fails():
+    """Bản cũ: vert_comp bị ghi đè tại đỉnh thắt nên kiểm pinch bị bỏ qua (chu vi 31.41 mm, trả kết quả)."""
+    V, F = stump_with_shoulder(0.3, 100)
+    vp = int(F[500, 0])
+    V1 = np.vstack([V, [[0, 0, 30.0], [1, 0, 30.0]]])
+    F1 = np.vstack([F, [[len(V), len(V) + 1, vp]]])
+    p = dataclasses.replace(bsr_params(), **P05)
+    with pytest.raises(MarginLineError, match="thắt"):
+        trace(V1, F1, CP4, p)
+    with pytest.raises(MarginLineError, match="thắt"):
+        trace(V1, F1, None, p, control_vertex_ids=[vp, int(F[0, 0]), int(F[300, 1])])
+
+
+def _open_25d():
+    pts = np.array([(11, 10.5), (5, 2.5), (5, 3), (4, 3), (4, 7), (0, 7)], float)  # viền nướu dốc ra ngoài + vai
+    return revolve_open(resample(pts, 0.15), 240)
+
+
+def test_xa2_open_mesh_orientation_not_guessed_and_convex_ridge_found():
+    """Bản cũ: thông lượng quanh trục báo 'inward' trên mặt hở 2.5D, lật mặt, dentcraft bám góc lõm r=4.0 thay gờ lồi r=5.0."""
+    V, F = _open_25d()
+    cp = np.array([[4.6 * math.cos(a), 4.6 * math.sin(a), 3.0] for a in np.arange(4) * math.pi / 2])
+    p = dataclasses.replace(dc_params(), max_control_distance_mm=1.0, max_perimeter_mm=60.0, max_axial_range_mm=2.0)
+    with pytest.raises(MarginLineError, match="normals_outward"):
+        trace(V, F, cp, p)
+    r = trace(V, F, cp, p, normals_outward=True)
+    rr = np.hypot(r.points[:, 0], r.points[:, 1])
+    assert rr.min() == pytest.approx(5.0, abs=0.02) and rr.max() == pytest.approx(5.0, abs=0.02)  # gờ lồi
+    assert r.provenance["normal_orientation"] == "outward:caller_asserted"
+    # khẳng định ngược hướng -> mặt bị lật -> gờ (r=5) thành lõm: kết quả khác, không bám gờ lồi cũ
+    r2 = trace(V, F, cp, p, normals_outward=False)
+    assert "flipped" in r2.provenance["normal_orientation"] and np.hypot(r2.points[:, 0], r2.points[:, 1]).max() < 4.5
+
+
+def test_xa2_closed_component_orientation_still_automatic_and_contradiction_raises():
+    V, F = stump_with_shoulder(0.2, 160)
+    p = dataclasses.replace(dc_params(), **P05)
+    a = trace(V, F[:, ::-1].copy(), CP4, p)
+    assert "flipped" in a.provenance["normal_orientation"]
+    with pytest.raises(MarginLineError, match="mâu thuẫn"):
+        trace(V, F, CP4, p, normals_outward=False)
+
+
+def _strip(n=6):
+    V = np.array([[i, j, 0.0] for i in range(n) for j in range(2)])
+    F = []
+    for i in range(n - 1):
+        a, b, c, d = 2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3
+        F += [[a, c, d], [a, d, b]]
+    return V, np.array(F)
+
+
+def test_xa3_snap_signed_picks_convex_not_concave():
+    """Bản cũ: |score| nên chọn góc lõm (-5) trước gờ lồi (+2); DentCraft so sánh ridge có dấu."""
+    V, F = _strip()
+    g = ml._build_graph(V, F)
+    score = np.zeros(len(V))
+    score[4] = -5.0  # lõm
+    score[6] = 2.0  # lồi
+    usable = np.ones(len(V), bool)
+    assert ml._snap(V, g, 5, 2.5, score, usable, False) == 4
+    assert ml._snap(V, g, 5, 2.5, score, usable, True) == 6
+
+
+def test_xa3_snap_neighbourhood_is_connected_patch_not_euclid_ball():
+    """Hai tấm cách nhau 0.2 mm nhưng không nối: bản cũ (cầu Euclid) thấy tấm kia."""
+    V1, F1 = _strip()
+    V = np.vstack([V1, V1 + [0, 0, 0.2]])
+    F = np.vstack([F1, F1 + len(V1)])
+    g = ml._build_graph(V, F)
+    patch = ml._ball_patch(V, g, 5, 0.45 + 2.0)
+    assert max(patch) < len(V1)  # không có đỉnh tấm trên dù nằm trong bán kính
+    ball = np.flatnonzero(np.linalg.norm(V - V[5], axis=1) < 2.45)
+    assert ball.max() >= len(V1)
+
+
+def test_xa3_vertex_normals_are_area_weighted():
+    # đỉnh 0 có hai mặt: mặt lớn pháp +z, mặt nhỏ pháp +x; trọng số diện tích nghiêng về +z
+    V = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0.1, 0.1]], float)
+    F = np.array([[0, 1, 2], [0, 2, 3]])
+    n = ml._vertex_normals(V, F, np.zeros((2, 3)))[0]
+    big = np.cross(V[1] - V[0], V[2] - V[0])
+    small = np.cross(V[2] - V[0], V[3] - V[0])
+    want = (big + small) / np.linalg.norm(big + small)
+    assert np.allclose(n, want)
+
+
+def test_xa3_loop_validation_rejects_2d_self_intersection_and_axial_climb():
+    ax = np.array([0.0, 0, 1])
+    bow = np.array([[0, 0, 0], [2, 2, 0], [2, 0, 0], [0, 2, 0]], float)  # nơ: cạnh 0-1 cắt cạnh 2-3
+    sq = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0]], float)
+    assert ml._polygon_self_intersects(bow, ax) is True
+    assert ml._polygon_self_intersects(sq, ax) is False
+    V, F = stump_with_shoulder(0.2, 160, noise=0.02, seed=1)
+    p = dataclasses.replace(bsr_params(), **P05, max_axial_range_mm=1e-4)
+    with pytest.raises(MarginLineError, match="dao động|leo"):
+        trace(V, F, CP4, p)
+
+
+def test_xa4_bsr_deferred_legs_are_assembled_in_leg_order():
+    """Bản cũ: nối theo thứ tự pop -> đoạn bị hoãn nằm sau, đường rời rạc (không liên tục)."""
+    V, F = stump_with_shoulder(0.2, 160)
+    g = ml._build_graph(V, F)
+    h, _ = mean_curvature_meyer(V, F, convention="sum")
+    ang = [0, 90, 45, 180]  # đoạn 0->90 đi qua điểm điều khiển 45 -> bị hoãn
+    wp = [int(np.argmin(np.linalg.norm(V - np.array([5 * math.cos(math.radians(a)), 5 * math.sin(math.radians(a)), 3.0]), axis=1)))
+          for a in ang]
+    allowed = np.ones(len(V), bool)
+    p = bsr_params()
+    notes = []
+    loop = ml._route_bsr(g, np.abs(h), wp, allowed, p, np.array([0.0, 0, 1]), np.zeros(3), V, notes)
+    n = len(loop)
+    for i in range(n):
+        ml._edge_index(g, loop[i], loop[(i + 1) % n])  # mọi cặp liên tiếp (kể cả khép vòng) phải là cạnh
+    assert loop[0] == wp[0] and all(w in loop for w in wp)
+
+
+def test_xa5_bsr_concave_corner_flagged_and_convex_option_available():
+    """BSR dùng |H|: trên vai r_up=4.5 vòng bám góc lõm r=4.5 (không phải gờ lồi r=5); cờ chất lượng báo, ridge_sign='convex' có sẵn."""
+    V, F = stump_with_shoulder(0.1, 320, r_low=5.0, r_up=4.5, aligned=True)
+    cp = np.array([[4.68 * math.cos(a), 4.68 * math.sin(a), 3.0] for a in np.arange(4) * math.pi / 2])
+    p = dataclasses.replace(bsr_params(), **P05)
+    r = trace(V, F, cp, p)
+    assert r.quality["flag_loop_mostly_concave"] is True and r.quality["loop_mean_signed_h"] < 0
+    rc = trace(V, F, cp, dataclasses.replace(p, ridge_sign="convex"))
+    assert rc.quality["loop_mean_signed_h"] > r.quality["loop_mean_signed_h"]
+
+
+def test_xa6_control_point_nearest_face_exact_with_huge_triangle():
+    """Bản cũ (k=16 đỉnh gần nhất): tam giác lớn thưa đỉnh bị bỏ sót -> khoảng cách sai."""
+    big_V = np.array([[-100, -100, 0], [100, -100, 0], [0, 100, 0]], float)
+    rs = np.random.RandomState(0)
+    small = rs.uniform(-0.5, 0.5, (60, 3)) * [1, 1, 0.1] + [0, 0, 3.0]
+    smallF = np.array([[3 + i, 3 + (i + 1) % 20, 3 + 20 + i] for i in range(20)])
+    V = np.vstack([big_V, small])
+    F = np.vstack([[[0, 1, 2]], smallF])
+    from scipy.spatial import cKDTree
+
+    pt = np.array([0.0, 0.0, 0.5])
+    vid, d = ml._closest_face_vertex(V, F, cKDTree(V), ml._vertex_face_lists(F, len(V)), pt)
+    assert d == pytest.approx(0.5, abs=1e-9)  # mặt lớn, không phải cụm nhỏ (>= 2.5 mm)
+
+
+def test_xa6_no_normal_sign_is_not_defined_returns_nan():
+    """Pháp tuyến đỉnh triệt tiêu: dấu H không xác định -> NaN (trước đây mặc định +1)."""
+    # đỉnh 0 giữa hai mặt đối nhau hoàn toàn (nếp gấp phẳng): tổng diện tích có hướng = 0
+    V = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [-1, 1, 0], [-1, 0, 0], [0, -1, 0], [1, -1, 0]], float)
+    n = ml._vertex_normals(V, np.array([[0, 1, 2], [0, 2, 1]]), np.zeros((2, 3)))
+    assert np.allclose(n[0], 0.0)  # pháp tuyến 0, không bịa +Z
