@@ -548,3 +548,172 @@ def test_hugging_not_converged_flag_and_require_converged():
         Hugger(_hug_params(1))                       # require_converged bắt buộc
     with pytest.raises(HuggingError):
         Hugger(_hug_params(1), require_converged="yes")
+
+
+# ------------------------------------------------------------------ K18c: vật mỏng hơn bước lưới lọt giữa hai lớp nút trong lòng lỗ
+
+
+def _tri(*pts):
+    return np.array(pts, float), np.array([[0, 1, 2]])
+
+
+def test_min_rho_clipped_analytic():
+    from ivn.guide_body import min_rho_clipped
+    p0, u = np.zeros(3), np.array([0.0, 0.0, 1.0])
+    v, f = _tri((-1, -1, 2), (1, -1, 2), (0, 1, 2))
+    assert min_rho_clipped(v, f, p0, u, 0, 5) == 0.0                       # trục xuyên tam giác trong lát
+    assert min_rho_clipped(v, f, p0, u, 3, 5) == np.inf                    # ngoài lát
+    v, f = _tri((3, 0, 1), (4, 0, 1), (3, 1, 1))
+    assert min_rho_clipped(v, f, p0, u, 0, 5) == pytest.approx(3.0)
+    v, f = _tri((2, -1, -5), (2, 1, -5), (2, 0, 10))                       # tam giác dọc, cắt lát hai đầu
+    assert min_rho_clipped(v, f, p0, u, 0, 5) == pytest.approx(2.0)
+    v, f = _tri((1, 0, -1), (1, 0, 1), (5, 0, 1))                          # cắt mặt t=0
+    assert min_rho_clipped(v, f, p0, u, 0, 5) == pytest.approx(1.0)
+
+
+def _slab(c, half_xy, th):
+    v, f = box((half_xy, half_xy, th / 2.0))
+    return v + np.array(c, float), f
+
+
+def _with_slab(c, half_xy, th):
+    v, f = _tooth()
+    sv, sf = _slab(c, half_xy, th)
+    return np.vstack([v, sv]), np.vstack([f, sf + len(v)])
+
+
+_FP_SLAB = lambda: FootprintSpec([(-8, -8), (7.5, -8), (7.5, 8), (-8, 8)], (0, 0, 0), (0, 0, 1), -6.0, 6.0)  # noqa: E731
+
+
+@pytest.mark.parametrize("c,half,th,msg", [
+    ((10.5, 0.0, 1.03), 0.5, 0.05, "giải phẫu chặn"),       # trên trục, dày 0.05 < spacing 0.25, lọt giữa hai lớp nút
+    ((10.5, 0.0, 1.0), 0.5, 0.02, "giải phẫu chặn"),        # mỏng hơn nữa
+    ((11.2, 0.0, 1.03), 0.4, 0.05, "giải phẫu chặn"),       # lệch trục nhưng nằm trong lòng lỗ
+])
+def test_thin_anatomy_phantom_in_bore_fail_closed(c, half, th, msg):
+    v, f = _with_slab(c, half, th)
+    with pytest.raises(GuideBodyError, match=msg):
+        _build(v, f, footprint=_FP_SLAB())
+
+
+def test_thin_phantom_outside_sleeve_segment_not_a_false_positive():
+    # cùng tấm mỏng nhưng ở phía apex ngoài đoạn sleeve (z=7 > 4): lỗ khoan không bị chặn trong đoạn sleeve
+    v, f = _with_slab((10.5, 0.0, 7.03), 0.5, 0.05)
+    # kết quả có thể bị từ chối bởi lý do KHÁC (không phải lỗ khoan bị giải phẫu chặn) nhưng không phải thông báo này
+    try:
+        _build(v, f, footprint=_FP_SLAB())
+    except GuideBodyError as exc:
+        assert "giải phẫu chặn" not in str(exc)
+
+
+def test_guide_bore_collapsed_by_postprocess_fail_closed():
+    # hậu xử lý (hugging callable) kéo một vòng đỉnh thành lòng lỗ vào trục: phép đo liên tục/độc lập trên mesh guide bắt được
+    sp = _sleeve()
+
+    def collapse(vv, ff, ctx):
+        out = vv.copy()
+        m = (np.hypot(out[:, 0] - 10.5, out[:, 1]) < 3.0) & (np.abs(out[:, 2] - 1.0) < 0.2)
+        out[m, 0] = 10.5 + 0.5 * (out[m, 0] - 10.5)       # co bán kính còn 1/2: lòng lỗ hẹp lại, không suy biến
+        out[m, 1] = 0.5 * out[m, 1]
+        return out
+
+    with pytest.raises(GuideBodyError):          # bị chặn bởi cận độ lệch hậu xử lý hoặc phép đo lỗ: dù lý do nào cũng fail closed
+        _build(sleeves=[sp], hugging=collapse)
+
+
+# ------------------------------------------------------------------ K18c/R3: min_rho_clipped ở ca suy biến chính xác
+
+
+def _ref_min_rho(tri, p0, u, t0, t1):
+    """Tham chiếu độc lập: cắt đa giác theo lát (khoảng đóng) + khoảng cách đoạn-trục + xuyên trục."""
+    def clip(poly, keep):
+        out = []
+        for i in range(len(poly)):
+            A, B = poly[i], poly[(i + 1) % len(poly)]
+            ta, tb = keep(A), keep(B)
+            if ta >= 0:
+                out.append(A)
+            if (ta > 0 and tb < 0) or (ta < 0 and tb > 0):
+                out.append(A + (B - A) * (ta / (ta - tb)))
+        return out
+    poly = [np.array(x, float) for x in tri]
+    poly = clip(poly, lambda X: (X - p0) @ u - t0)
+    if poly:
+        poly = clip(poly, lambda X: t1 - (X - p0) @ u)
+    if not poly:
+        return np.inf
+
+    def rho(P):
+        w = P - p0
+        return float(np.linalg.norm(w - (w @ u) * u))
+
+    def seg(P, Q):
+        d, w = Q - P, P - p0
+        dp, wp = d - (d @ u) * u, w - (w @ u) * u
+        den = dp @ dp
+        lam = 0.0 if den == 0 else float(np.clip(-(wp @ dp) / den, 0, 1))
+        return float(np.linalg.norm(wp + lam * dp))
+    best = min(seg(poly[i], poly[(i + 1) % len(poly)]) for i in range(len(poly)))
+    n = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+    nn = np.linalg.norm(n)
+    if nn > 0 and abs((n / nn) @ u) > 1e-12:
+        tau = ((n / nn) @ (tri[0] - p0)) / ((n / nn) @ u)
+        if t0 - 1e-12 <= tau <= t1 + 1e-12:
+            x = p0 + tau * u
+            a, b, c = tri
+            v0, v1, v2 = b - a, c - a, x - a
+            d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1
+            D = d00 * d11 - d01 * d01
+            if D != 0:
+                bb, cc = (d11 * d20 - d01 * d21) / D, (d00 * d21 - d01 * d20) / D
+                if bb >= -1e-12 and cc >= -1e-12 and bb + cc <= 1 + 1e-12:
+                    return 0.0
+    return best
+
+
+def test_min_rho_clipped_vertex_on_slab_plane_and_coplanar():
+    from ivn.guide_body import min_rho_clipped
+    p0, u = np.zeros(3), np.array([0.0, 0.0, 1.0])
+    # đỉnh nằm ĐÚNG trên mặt lát t=0 (ca fail-open của bản trước): tam giác (1,0,0),(3,0,2),(3,0,4) chạm lát [0,5] tại đỉnh/cạnh
+    v, f = _tri((1, 0, 0), (3, 0, -2), (3, 0, -4))
+    assert min_rho_clipped(v, f, p0, u, 0.0, 5.0) == pytest.approx(1.0)       # chỉ đỉnh (1,0,0) trong lát
+    v, f = _tri((1, 0, 0), (3, 0, 2), (0.5, 1.0, -3))
+    assert min_rho_clipped(v, f, p0, u, 0.0, 5.0) == pytest.approx(_ref_min_rho(v, p0, u, 0.0, 5.0))
+    # tam giác đồng phẳng với mặt lát t=2 (nằm trọn trong mặt lát), trục xuyên / không xuyên
+    v, f = _tri((-1, -1, 2), (2, -1, 2), (0, 2, 2))
+    assert min_rho_clipped(v, f, p0, u, 2.0, 4.0) == 0.0
+    v, f = _tri((2, 0, 2), (4, 0, 2), (2, 2, 2))
+    assert min_rho_clipped(v, f, p0, u, 2.0, 4.0) == pytest.approx(2.0)
+    assert min_rho_clipped(v, f, p0, u, 0.0, 2.0) == pytest.approx(2.0)       # mặt lát là biên trên
+    assert min_rho_clipped(v, f, p0, u, 2.5, 4.0) == np.inf
+
+
+def test_min_rho_clipped_lattice_fuzz_2000():
+    from ivn.guide_body import min_rho_clipped
+    rng = np.random.default_rng(20261210)
+    nbad = 0
+    n_diff = 0
+    for _ in range(2000):
+        tri = rng.integers(-3, 4, (3, 3)).astype(float)
+        if np.linalg.norm(np.cross(tri[1] - tri[0], tri[2] - tri[0])) < 1e-9:
+            continue
+        u = rng.choice([-1, 0, 1], 3).astype(float)
+        if not u.any():
+            continue
+        u /= np.linalg.norm(u)
+        p0 = rng.integers(-2, 3, 3).astype(float)
+        t0, t1 = sorted(rng.integers(-4, 5, 2) * 1.0)
+        if t0 == t1:
+            t1 += 1.0
+        a = min_rho_clipped(tri, np.array([[0, 1, 2]]), p0, u, t0, t1)
+        b = _ref_min_rho(tri, p0, u, t0, t1)
+        # không được fail-open: a <= b (b là tham chiếu; ca đỉnh đúng trên mặt lát, tham chiếu có thể mất đỉnh vì nhiễu dấu phẩy động
+        # 1e-17 nên a < b được phép và là hướng an toàn); a > b hoặc a = inf khi b hữu hạn = lỗi
+        if np.isfinite(b) and (not np.isfinite(a) or a > b + 1e-9):
+            nbad += 1
+        if np.isfinite(a) and np.isfinite(b) and abs(a - b) > 1e-9 and a > b:
+            nbad += 1
+        if np.isfinite(a) != np.isfinite(b) or (np.isfinite(a) and abs(a - b) > 1e-9):
+            n_diff += 1
+    assert nbad == 0
+    assert n_diff <= 20                  # khác biệt (hướng an toàn) chỉ ở ca chạm biên chính xác: hiếm

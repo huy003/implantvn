@@ -314,6 +314,110 @@ def _winding_numbers(points: np.ndarray, v: np.ndarray, f: np.ndarray, budget: i
     return out
 
 
+def _seg_min_dist0_2d(a: np.ndarray, b: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """Khoảng cách nhỏ nhất từ gốc 2D tới đoạn a + lam*(b-a), lam trong [lo, hi] (vector hóa; lo>hi -> +inf)."""
+    valid = lo <= hi
+    lo = np.where(valid, lo, 0.0)
+    hi = np.where(valid, hi, 0.0)
+    d = b - a
+    dd = np.einsum("ij,ij->i", d, d)
+    lam = np.where(dd > 0, -np.einsum("ij,ij->i", a, d) / np.where(dd > 0, dd, 1.0), 0.0)
+    lam = np.clip(lam, lo, hi)
+    pt = a + lam[:, None] * d
+    out = np.linalg.norm(pt, axis=1)
+    return np.where(valid, out, np.inf)
+
+
+def min_rho_clipped(vertices: np.ndarray, faces: np.ndarray, p0: np.ndarray, u: np.ndarray, t0: float, t1: float) -> float:
+    """Khoảng cách NHỎ NHẤT CHÍNH XÁC (liên tục, không lấy mẫu) từ trục (p0, u) tới phần bề mặt mesh nằm trong lát t0 <= t <= t1.
+
+    rho (khoảng cách tới đường thẳng) là hàm lồi nên cực tiểu trên đa giác (tam giác ∩ lát) nằm trên biên hoặc bằng 0 nếu trục
+    xuyên qua nó: xét (i) 3 cạnh tam giác cắt lát (khoảng đóng, kể cả cạnh song song mặt lát/nằm trong mặt lát), (ii) các điểm
+    cạnh cắt mặt t=t0, t=t1 (đỉnh nằm đúng trên mặt lát coi là điểm cắt; tam giác đồng phẳng với mặt lát được phủ bởi (i) và
+    (iii)), (iii) đường thẳng trục đâm tam giác tại t trong [t0, t1] (kiểm tra bao hàm đóng, dung sai tương đối 1e-12).
+    Mọi so sánh dùng bất đẳng thức ĐÓNG với dung sai ε (thiên về báo gần hơn: lệch an toàn, không bỏ sót). Trả +inf nếu không có gì
+    trong lát.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    u = np.asarray(u, dtype=np.float64) / np.linalg.norm(u)
+    e1 = np.cross(u, [1.0, 0.0, 0.0] if abs(u[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(u, e1)
+    d = v - np.asarray(p0, dtype=np.float64)
+    t = d @ u
+    x2 = np.stack([d @ e1, d @ e2], axis=1)
+    ext = max(1.0, abs(float(t0)), abs(float(t1)), float(np.abs(t).max()) if t.size else 1.0)
+    eps = 1e-12 * ext
+    tt = t[f]
+    keep = (tt.max(axis=1) >= t0 - eps) & (tt.min(axis=1) <= t1 + eps)
+    if not np.any(keep):
+        return float("inf")
+    fk = f[keep]
+    tk = t[fk]                                  # (m,3)
+    pk = x2[fk]                                 # (m,3,2)
+    best = np.inf
+    # (i) cạnh tam giác ∩ lát (khoảng đóng)
+    for i in range(3):
+        j = (i + 1) % 3
+        ta, tb = tk[:, i], tk[:, j]
+        a, b = pk[:, i], pk[:, j]
+        dt = tb - ta
+        par = np.abs(dt) <= eps
+        with np.errstate(divide="ignore", invalid="ignore"):
+            l0 = np.where(par, 0.0, (t0 - ta) / np.where(par, 1.0, dt))
+            l1 = np.where(par, 0.0, (t1 - ta) / np.where(par, 1.0, dt))
+        in_par = (ta >= t0 - eps) & (ta <= t1 + eps)
+        lo = np.where(par, np.where(in_par, 0.0, np.inf), np.maximum(np.minimum(l0, l1), 0.0))
+        hi = np.where(par, np.where(in_par, 1.0, -np.inf), np.minimum(np.maximum(l0, l1), 1.0))
+        touch = np.isfinite(lo) & np.isfinite(hi) & (lo > hi) & (lo - hi <= 1e-12)
+        hi = np.where(touch, lo, hi)
+        best = min(best, float(_seg_min_dist0_2d(a, b, lo, hi).min()))
+    # (ii) điểm cạnh cắt mặt t=c (đóng): đỉnh trên mặt cũng là điểm cắt; nối mọi cặp điểm + từng điểm riêng
+    for c in (t0, t1):
+        pts = []
+        for i in range(3):
+            j = (i + 1) % 3
+            ra, rb = tk[:, i] - c, tk[:, j] - c
+            flag = ((ra <= eps) & (rb >= -eps)) | ((ra >= -eps) & (rb <= eps))
+            den = ra - rb
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lam = np.where(np.abs(den) > 0, ra / np.where(np.abs(den) > 0, den, 1.0), 0.0)
+            lam = np.clip(lam, 0.0, 1.0)
+            pt = pk[:, i] + lam[:, None] * (pk[:, j] - pk[:, i])
+            pts.append((flag, pt))
+            if np.any(flag):
+                best = min(best, float(np.linalg.norm(pt[flag], axis=1).min()))
+        for (ia, ib) in ((0, 1), (1, 2), (0, 2)):
+            both = pts[ia][0] & pts[ib][0]
+            if np.any(both):
+                n_b = int(both.sum())
+                best = min(best, float(_seg_min_dist0_2d(pts[ia][1][both], pts[ib][1][both],
+                                                         np.zeros(n_b), np.ones(n_b)).min()))
+    # (iii) trục (gốc 2D) nằm trong hình chiếu tam giác, giao điểm có t trong lát (bao hàm đóng)
+    a, b, c = pk[:, 0], pk[:, 1], pk[:, 2]
+
+    def cr(p, q):
+        return p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0]
+    o = np.zeros_like(a)
+    area = cr(b - a, c - a)
+    scale2 = max(1.0, float(np.abs(pk).max())) ** 2
+    ok = np.abs(area) > 1e-18 * scale2
+    if np.any(ok):
+        idx = np.flatnonzero(ok)
+        ar = area[idx]
+        w0 = cr(b[idx] - o[idx], c[idx] - o[idx]) / ar          # tọa độ trọng tâm của gốc
+        w1 = cr(c[idx] - o[idx], a[idx] - o[idx]) / ar
+        w2 = 1.0 - w0 - w1
+        ins = (w0 >= -1e-12) & (w1 >= -1e-12) & (w2 >= -1e-12)
+        if np.any(ins):
+            ii = idx[ins]
+            tc = w0[ins] * tk[ii, 0] + w1[ins] * tk[ii, 1] + w2[ins] * tk[ii, 2]
+            if np.any((tc >= t0 - eps) & (tc <= t1 + eps)):
+                return 0.0
+    return best
+
+
 def _axis_probe_points(sp: SleevePlacement, vw: np.ndarray, r_ring: float, spacing_mm: float,
                        max_axis_samples: int = 120) -> np.ndarray:
     """Điểm kiểm lỗ khoan độc lập: dọc TRỤC (và vòng bán kính ``r_ring``, 4 hướng) trên đoạn trục phủ bbox mesh."""
@@ -622,6 +726,16 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
                          lo_i[2] - slj[2].start:hi_i[2] - slj[2].start]
                 if j > i and np.any((a_ < 0) & (b_ < 0)):
                     raise GuideBodyError(f"ống {i} và {j} chồng lấn")
+    # đường khoan vs giải phẫu: đo LIÊN TỤC (chính xác, không lấy mẫu lưới) trên mesh răng đầu vào dọc đoạn sleeve; bắt vật mỏng
+    # hơn bước lưới nằm lọt giữa hai lớp nút trong lòng lỗ (lưới chỉ thấy nút có D<0)
+    for i, sp in enumerate(sleeves):
+        pb_w = np.asarray(sp.bottom_center_lps, dtype=np.float64)
+        up = np.asarray(sp.reference_point_lps, dtype=np.float64) - pb_w
+        L_i = float(np.linalg.norm(up))
+        rm = min_rho_clipped(V, F, pb_w, up, 0.0, L_i)
+        if rm < bore_r[i]:
+            raise GuideBodyError(f"lỗ khoan {i} bị giải phẫu chặn (đo liên tục trên mesh răng): khoảng cách tối thiểu "
+                                 f"từ trục tới mesh trong đoạn sleeve {rm:.4f} mm < bán kính lỗ {bore_r[i]:.4f} mm")
     # hợp ống rồi trừ lỗ khoan
     for sl, ft, _ in tubes:
         np.minimum(Fld[sl], ft, out=Fld[sl])
@@ -719,6 +833,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     # lỗ khoan: (a) bán kính theo công thức trụ trên đỉnh + mẫu dày đặc; (b) ĐỘC LẬP: số quấn của mesh cuối dọc trục + vòng
     bore_min = []
     bore_axis_wn = []
+    bore_exact = []
     all_pts = np.concatenate([vw, sp_pts]) if sp_pts.shape[0] else vw
     for i, sp in enumerate(sleeves):
         rho = _rho(all_pts, np.asarray(sp.bottom_center_lps), np.asarray(sp.axis_lps))
@@ -726,6 +841,13 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         bore_min.append(rmin)
         if rmin < bore_r[i] - tol:
             raise GuideBodyError(f"lỗ khoan {i} bị chặn/hẹp: bán kính đo {rmin:.4f} < {bore_r[i]:.4f} - cận {tol:.4f}")
+        a_u = np.asarray(sp.axis_lps, dtype=np.float64)
+        tproj = (vw - np.asarray(sp.bottom_center_lps)) @ a_u
+        rho_exact = min_rho_clipped(vw, fi, np.asarray(sp.bottom_center_lps), a_u, float(tproj.min()) - 1.0, float(tproj.max()) + 1.0)
+        bore_exact.append(float(rho_exact))
+        if rho_exact < bore_r[i] - tol:
+            raise GuideBodyError(f"lỗ khoan {i} bị chặn (đo liên tục theo trục trên mesh guide): rho min {rho_exact:.4f} < "
+                                 f"{bore_r[i]:.4f} - cận {tol:.4f}")
         probe = _axis_probe_points(sp, vw, 0.5 * max(bore_r[i] - tol, 0.0), s)
         wn = _winding_numbers(probe, vw, fi)
         wmax = float(np.abs(wn).max())
@@ -749,7 +871,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         "n_dense_samples": int(sp_pts.shape[0]), "bore_axis_winding_max": bore_axis_wn,
         "max_grid_bound_fraction": frac, "axis_unit_tol": aut,
         "tolerance_mm": tol, "grid_bound_mm": _BOUND * s, "post_process_dev_mm": dev, "taubin_max_displacement_mm": smooth_disp,
-        "bore_radius_min_mm": bore_min, "bore_radius_nominal_mm": list(bore_r),
+        "bore_radius_min_mm": bore_min, "bore_rho_exact_min_mm": bore_exact, "bore_radius_nominal_mm": list(bore_r),
         "min_thickness_mm": tmin, "thickness_required_mm": T, "thickness_tolerance_mm": tol_t,
         "undercut_mode": undercut, "decimation": dec_info, "hugging": _hug_summary(hugging),
         "bore_scope": "trụ vô hạn đồng trục sleeve",
