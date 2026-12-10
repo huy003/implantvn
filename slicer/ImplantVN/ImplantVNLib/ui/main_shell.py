@@ -26,6 +26,12 @@ from ..logic.shell_logic import ShellSession
 from ..logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
 
 
+ACTOR_REQUIRED_MESSAGE_VI = (
+    "Nhập mã bác sĩ vào ô 'Bác sĩ thực hiện' trước khi rà soát/duyệt "
+    "(bản demo: SYNTHETIC-REVIEWER-1)"
+)
+
+
 class ImplantVNShellView:
     """Builds and refreshes the Vietnamese 9-step UI + mode toggle + 10-layer panel."""
 
@@ -238,6 +244,14 @@ class ImplantVNShellView:
             return ""
         return str(self._clinician_input.text).strip()
 
+    def _require_actor(self) -> Optional[str]:
+        """Trả mã bác sĩ nếu đã nhập; nếu trống thì báo hướng dẫn và trả None (không gọi gate)."""
+        actor = self._actor_id()
+        if not actor:
+            self._set_status(ACTOR_REQUIRED_MESSAGE_VI)
+            return None
+        return actor
+
     def _set_status(self, message: str) -> None:
         if self._status_label is not None:
             self._status_label.setText(message)
@@ -315,13 +329,18 @@ class ImplantVNShellView:
                     self._set_status(f"BLOCKED: không nối bảng quyết định: {bind_exc}")
                     self.refresh()
                     return
-            self._set_status(f"Đang mở Bước {step_idx}.")
+            if step_idx == 8 and not self._actor_id():
+                self._set_status(ACTOR_REQUIRED_MESSAGE_VI)
+            else:
+                self._set_status(f"Đang mở Bước {step_idx}.")
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
         self.refresh()
 
     def _on_begin_review(self, step_idx: int) -> None:
-        actor = self._actor_id()
+        actor = self._require_actor()
+        if actor is None:
+            return
         try:
             for aid in self.session.gate.step_artifacts(step_idx):
                 self.session.gate.begin_review(aid, actor=actor)
@@ -331,7 +350,9 @@ class ImplantVNShellView:
         self.refresh()
 
     def _on_mark_edited(self, step_idx: int) -> None:
-        actor = self._actor_id()
+        actor = self._require_actor()
+        if actor is None:
+            return
         try:
             hit_all: List[str] = []
             for aid in self.session.gate.step_artifacts(step_idx):
@@ -345,7 +366,9 @@ class ImplantVNShellView:
         self.refresh()
 
     def _on_approve_step(self, step_idx: int) -> None:
-        actor = self._actor_id()
+        actor = self._require_actor()
+        if actor is None:
+            return
         try:
             self.session.gate.approve_step(step_idx, actor=actor)
             self._set_status(f"Bước {step_idx} đã được bác sĩ '{actor}' duyệt.")
@@ -354,7 +377,9 @@ class ImplantVNShellView:
         self.refresh()
 
     def _on_reject_step(self, step_idx: int) -> None:
-        actor = self._actor_id()
+        actor = self._require_actor()
+        if actor is None:
+            return
         try:
             for aid in self.session.gate.step_artifacts(step_idx):
                 self.session.gate.reject_step(aid, actor=actor)
