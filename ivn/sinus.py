@@ -588,7 +588,10 @@ def _certified_bone_run(
     mid = 0.5 * (ts[:-1] + ts[1:])
     c = o_ijk[None, :] + mid[:, None] * d_ijk[None, :]
     maxc = (ni - 2, nj - 2, nk - 2)
-    good = np.zeros(mid.shape[0], dtype=bool)
+    # K11h: a segment within 1e-9 of an index plane is ambiguous between the two cells; it is
+    # certified only if EVERY candidate cell is (AND). K11..K11g used OR, which let a ray 5e-10
+    # to the wrong side of a bone wall borrow the all-bone cell on the other side.
+    good = np.ones(mid.shape[0], dtype=bool)
     lo = np.floor(c - 1e-9)
     hi = np.floor(c + 1e-9)
     for combo in range(8):
@@ -603,7 +606,7 @@ def _certified_bone_run(
             cell_ok &= bone_arr[
                 sel[2] + ((off >> 2) & 1), sel[1] + ((off >> 1) & 1), sel[0] + (off & 1)
             ]
-        good |= cell_ok
+        good &= cell_ok
     first = np.flatnonzero(good)
     if first.size == 0:
         return None
@@ -613,6 +616,22 @@ def _certified_bone_run(
         # corners strictly BEFORE bone corners along the ray). Any non-bone corner centre that
         # lies after a bone corner centre in those cells may hide a cavity/hole crossed by the
         # ray (the value-interpolating display trace jumps over it): not certifiable -> None.
+        # K11h (closing rule): a mixed cell (some corner centre bone) between the first bone
+        # entry and the certified run may hide a lateral wall (assumption G certifies only
+        # all-bone cells), so the ray must reach the certified run through all-air cells only.
+        # Any bone-possible cell in the leading gap -> not certifiable -> None (fail closed).
+        any_bone = np.zeros(a0, dtype=bool)
+        for combo in range(8):
+            sel = []
+            for dim in range(3):
+                vv = hi[:a0, dim] if (combo >> dim) & 1 else lo[:a0, dim]
+                sel.append(np.clip(vv, 0, maxc[dim]).astype(np.int64))
+            for off in range(8):
+                any_bone |= bone_arr[
+                    sel[2] + ((off >> 2) & 1), sel[1] + ((off >> 1) & 1), sel[0] + (off & 1)
+                ]
+        if bool(any_bone.any()):
+            return None
         ok_corner_b = []
         ok_corner_n = []
         for combo in range(8):
@@ -1228,6 +1247,68 @@ def _first_floor_alternation(
     return False
 
 
+def _mixed_cell_chain(
+    bone_arr: np.ndarray,
+    aff: np.ndarray,
+    p0: np.ndarray,
+    ax: np.ndarray,
+    radius: float,
+    t_max: float,
+    rho: float,
+) -> bool:
+    """True when an axis-parallel line of the padded cylinder may cross TWO or more mixed cells
+    (K11h, closing rule: ANY mixed cell in the window -> True) on ``w in [-2*rho, t_max + 2*rho]``.
+
+    A mixed cell (some corner centre bone, some not) may contain a lateral wall. K11b..K11g
+    inferred bone continuity from the axial ORDER of the corner centres, which does not see a
+    line leaving the bone sideways through such a wall (Codex2 K11g cases 1-3). The data cannot
+    exclude it (assumption G only certifies all-bone cells), so a line that traverses a chain of
+    mixed cells is not certifiable: the caller fails closed (``L``). Necessary condition for one
+    axis-parallel line to meet two cells: cell centres within ``2*rho`` laterally; ordered by
+    centre ``w`` (strictly increasing, so side-by-side cells of one layer under an axis-aligned
+    axis do not count). Cells outside the array cannot be assessed -> True.
+    """
+    from scipy.spatial import cKDTree
+
+    inv = np.linalg.inv(aff)
+    pad = radius + 2.0 * rho
+    w_lo, w_hi = -2.0 * rho, t_max + 2.0 * rho
+    ends = np.array([p0 + w_lo * ax, p0 + w_hi * ax])
+    lo_l = ends.min(axis=0) - pad
+    hi_l = ends.max(axis=0) + pad
+    corners = np.array(
+        [[x, y, z] for x in (lo_l[0], hi_l[0]) for y in (lo_l[1], hi_l[1]) for z in (lo_l[2], hi_l[2])]
+    )
+    cijk = (inv[:3, :3] @ corners.T).T + inv[:3, 3]
+    nk, nj, ni = bone_arr.shape
+    lo = np.maximum(np.floor(cijk.min(axis=0)).astype(np.int64) - 1, 0)
+    hi = np.minimum(np.ceil(cijk.max(axis=0)).astype(np.int64) + 1, [ni - 1, nj - 1, nk - 1])
+    if np.any(hi < lo + 1):
+        return True
+    sub = bone_arr[lo[2] : hi[2] + 1, lo[1] : hi[1] + 1, lo[0] : hi[0] + 1]
+    cnt = np.zeros(tuple(np.array(sub.shape) - 1), dtype=np.int64)
+    for off in range(8):
+        cnt += sub[
+            (off >> 2) & 1 : sub.shape[0] - 1 + ((off >> 2) & 1),
+            (off >> 1) & 1 : sub.shape[1] - 1 + ((off >> 1) & 1),
+            off & 1 : sub.shape[2] - 1 + (off & 1),
+        ]
+    kk, jj, ii = np.nonzero((cnt > 0) & (cnt < 8))
+    if kk.size == 0:
+        return False
+    cen = np.stack([ii + lo[0] + 0.5, jj + lo[1] + 0.5, kk + lo[2] + 0.5], 0)
+    pts = (aff[:3, :3] @ cen).T + aff[:3, 3]
+    d = pts - p0[None, :]
+    w = d @ ax
+    helper = np.array([1.0, 0.0, 0.0]) if abs(float(ax[0])) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(ax, helper)
+    u /= np.linalg.norm(u)
+    v = np.cross(ax, u)
+    lat = np.stack([d @ u, d @ v], axis=1)
+    sel = (np.linalg.norm(lat, axis=1) <= radius + 2.0 * rho + 1e-9) & (w >= w_lo) & (w <= w_hi)
+    return bool(sel.any())
+
+
 def implant_sinus_first_floor_protrusion_upper_bound_mm(
     bone_mask: np.ndarray | Any,
     vol: Volume,
@@ -1273,8 +1354,9 @@ def implant_sinus_first_floor_protrusion_upper_bound_mm(
         raise SinusError("no certified bone interval on the implant cylinder — fail closed")
     a0, b0 = runs[0]
     spacing_min = float(min(np.linalg.norm(aff[:3, k]) for k in range(3)))
-    if a0 > 1e-9 and _first_floor_alternation(
-        bone_arr, aff, p0, ax, radius, min(length, a0), rho, spacing_min
+    if a0 > 1e-9 and (
+        _first_floor_alternation(bone_arr, aff, p0, ax, radius, min(length, a0), rho, spacing_min)
+        or _mixed_cell_chain(bone_arr, aff, p0, ax, radius, min(length, a0), rho)
     ):
         out = float(length)
     elif b0 >= length - 1e-12:
