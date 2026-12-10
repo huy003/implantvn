@@ -101,19 +101,19 @@ except ImportError:
             pass
 
 
-from logic.demo_case import DEMO_CASE_KEYS, DemoCaseBundle, build_demo_bundle
-from logic.demo_scene import load_demo_scene
-from logic.env_check import EnvCheckResult, run_env_check
-from logic.mrml_bridge import sync_layer_display_nodes
-from logic.pano_step import (
+from ImplantVNLib.logic.demo_case import DEMO_CASE_KEYS, DemoCaseBundle, get_demo_bundle
+from ImplantVNLib.logic.demo_scene import load_demo_scene
+from ImplantVNLib.logic.env_check import EnvCheckResult, run_env_check
+from ImplantVNLib.logic.mrml_bridge import sync_layer_display_nodes
+from ImplantVNLib.logic.pano_step import (
     PanoStepPresenter,
     PanoStepState,
     PanoStepWidget,
     extract_markups_control_points_lps,
 )
-from logic.reslice import ReslicePlanes, apply_reslice_to_slicer_nodes
-from logic.shell_logic import ShellSession
-from ui.main_shell import ImplantVNShellView
+from ImplantVNLib.logic.reslice import ReslicePlanes, apply_reslice_to_slicer_nodes
+from ImplantVNLib.logic.shell_logic import ShellSession
+from ImplantVNLib.ui.main_shell import ImplantVNShellView
 
 REGISTERED_STEPS: Dict[int, Dict[str, Any]] = {
     2: {
@@ -282,7 +282,7 @@ class ImplantVNLogic(ScriptedLoadableModuleLogic):
         """Chạy pipeline demo phantom R46/R16, dựng cảnh MRML và gắn vào phiên (chưa duyệt bước nào)."""
         if case_key not in DEMO_CASE_KEYS:
             raise ValueError(f"Mã ca demo không hợp lệ: {case_key!r}")
-        bundle = build_demo_bundle(case_key)
+        bundle = get_demo_bundle(case_key)
         old_scene = self.session.demo_scene
         scene = None
         if _HAS_SLICER:

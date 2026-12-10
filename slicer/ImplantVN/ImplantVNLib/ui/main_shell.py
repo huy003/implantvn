@@ -19,11 +19,11 @@ except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
 
-from decision_panel import DecisionPanelPlaceholder
-from logic.demo_case import DEMO_DISCLAIMER_VI
-from logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
-from logic.shell_logic import ShellSession
-from logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
+from ..decision_panel import DecisionPanelPlaceholder
+from ..logic.demo_case import DEMO_DISCLAIMER_VI
+from ..logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
+from ..logic.shell_logic import ShellSession
+from ..logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
 
 
 class ImplantVNShellView:

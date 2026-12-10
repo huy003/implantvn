@@ -21,25 +21,25 @@ if str(_EXT_DIR) not in sys.path:
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from decision_panel import DecisionPanelPlaceholder, DecisionSlotContext, I017_SPEC_REF  # noqa: E402
+from ImplantVNLib.decision_panel import DecisionPanelPlaceholder, DecisionSlotContext, I017_SPEC_REF  # noqa: E402
 from ivn.frames import FrameError, assert_rigid, lps_to_ras_points  # noqa: E402
 from ivn.review import ReviewError  # noqa: E402
-from logic.env_check import check_python_numpy_compat, run_env_check  # noqa: E402
-from logic.layers import (  # noqa: E402
+from ImplantVNLib.logic.env_check import check_python_numpy_compat, run_env_check  # noqa: E402
+from ImplantVNLib.logic.layers import (  # noqa: E402
     AUGMENTATION_DISCLAIMER_VI,
     LAYER_SPECS,
     LayerError,
     LayerManager,
 )
-from logic.mrml_bridge import (  # noqa: E402
+from ImplantVNLib.logic.mrml_bridge import (  # noqa: E402
     ijk_lps_to_ijk_ras,
     ijk_ras_to_ijk_lps,
     transform_lps_to_ras,
     transform_ras_to_lps,
 )
-from logic.reslice import compute_reslice_matrices  # noqa: E402
-from logic.shell_logic import ShellSession  # noqa: E402
-from logic.workflow_gate import STEPS, WorkflowGate, WorkflowGateError  # noqa: E402
+from ImplantVNLib.logic.reslice import compute_reslice_matrices  # noqa: E402
+from ImplantVNLib.logic.shell_logic import ShellSession  # noqa: E402
+from ImplantVNLib.logic.workflow_gate import STEPS, WorkflowGate, WorkflowGateError  # noqa: E402
 
 
 def _approve_up_to_step(gate: WorkflowGate, max_step: int, actor: str = "bs_linh") -> None:

@@ -33,7 +33,7 @@ from ivn.pano import (  # noqa: E402
     PanoConfig,
     PanoError,
 )
-from logic.pano_step import (  # noqa: E402
+from ImplantVNLib.logic.pano_step import (  # noqa: E402
     CBCT_DOMAIN_SHIFT_WARNING_VI,
     PANO_WIDTH_WARNING_VI,
     VALID_PERMANENT_FDI,
@@ -614,7 +614,7 @@ def test_implantvn_registers_f02_step_cleanly(
 
 
 def test_pano_step_delegates_to_ivn_pano_and_has_no_duplicated_math() -> None:
-    pano_step_path = _EXT_DIR / "logic" / "pano_step.py"
+    pano_step_path = _EXT_DIR / "ImplantVNLib" / "logic" / "pano_step.py"
     implant_vn_path = _EXT_DIR / "ImplantVN.py"
 
     neg_one_pattern = re.compile(r"(?:\*\s*" + "-1" + r"\b|\b" + "-1" + r"\s*\*)")

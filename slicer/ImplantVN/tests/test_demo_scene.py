@@ -21,18 +21,18 @@ for _p in (_EXT_DIR, _REPO_ROOT):
 
 pytest.importorskip("matplotlib")
 
-from decision_panel import DecisionPanelPlaceholder  # noqa: E402
-from logic.demo_case import (  # noqa: E402
+from ImplantVNLib.decision_panel import DecisionPanelPlaceholder  # noqa: E402
+from ImplantVNLib.logic.demo_case import (  # noqa: E402
     DEMO_DISCLAIMER_VI,
     SEGMENT_SPECS,
     DemoCaseBundle,
     build_demo_bundle,
 )
-from logic.demo_scene import build_implant_cylinder_mesh, load_demo_scene  # noqa: E402
-from logic.demo_steps import step_lines  # noqa: E402
-from logic.mrml_bridge import ijk_ras_to_ijk_lps, points_ras_to_lps  # noqa: E402
-from logic.shell_logic import ShellSession  # noqa: E402
-from logic.workflow_gate import WorkflowGateError  # noqa: E402
+from ImplantVNLib.logic.demo_scene import build_implant_cylinder_mesh, load_demo_scene  # noqa: E402
+from ImplantVNLib.logic.demo_steps import step_lines  # noqa: E402
+from ImplantVNLib.logic.mrml_bridge import ijk_ras_to_ijk_lps, points_ras_to_lps  # noqa: E402
+from ImplantVNLib.logic.shell_logic import ShellSession  # noqa: E402
+from ImplantVNLib.logic.workflow_gate import WorkflowGateError  # noqa: E402
 
 
 # --------------------------- fake slicer / vtk ---------------------------
@@ -264,7 +264,7 @@ def test_scene_roundtrip_and_colors(bundles: Dict[str, DemoCaseBundle], fake_sli
 
 
 def test_cylinder_geometry_analytic() -> None:
-    from logic.demo_case import ImplantPose
+    from ImplantVNLib.logic.demo_case import ImplantPose
 
     pose = ImplantPose(4.0, 10.0, (1.0, 2.0, 3.0), (0.0, 0.0, -2.0), None, "none")
     v, f = build_implant_cylinder_mesh(pose)
@@ -339,6 +339,6 @@ def test_step_texts_always_show_disclaimer_and_key_numbers(bundles: Dict[str, De
 
 
 def test_main_shell_has_always_on_warning_and_demo_button() -> None:
-    src = (_EXT_DIR / "ui" / "main_shell.py").read_text(encoding="utf-8")
+    src = (_EXT_DIR / "ImplantVNLib" / "ui" / "main_shell.py").read_text(encoding="utf-8")
     assert "DEMO_DISCLAIMER_VI" in src and "Nạp ca demo (phantom R46/R16)" in src
     assert "approve_step" in src and "self.session.gate.approve" not in src.replace("approve_step", "")

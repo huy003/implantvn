@@ -96,3 +96,12 @@ Trước khi gửi, kiểm tra lại để đảm bảo **không có tên bệnh
      ```
      *(trên Windows thay `p = Path(r"C:\implant\implantvn")` nếu đặt ở ổ `C:` — lưu ý `workstation_check.py` có gọi `slicer.util.exit(0)` nên sẽ đóng Slicer sau khi ghi xong `scripts/workstation_report.json`)*.
 3. **Slicer Application Log:** trong Slicer vào `Help` → `Report a bug` → chép nội dung log của phiên hiện tại (hoặc mở thư mục log của Slicer), xóa nếu có tên thư mục cá nhân nhạy cảm rồi gửi kèm.
+
+---
+
+## Ghi chú chạy Slicer 5.8.1 thật (A9-13)
+
+- Chạy không cửa sổ: `Slicer --no-splash --no-main-window --additional-module-paths <repo>/slicer/ImplantVN --python-script scripts/slicer_smoke.py --repo <repo>` (script tự thoát với mã 0/1). Chụp ảnh demo (có cửa sổ): `scripts/slicer_demo_capture.py` -> `outputs/demo_screens/`.
+- Gói mã nằm ở `slicer/ImplantVN/ImplantVNLib/` (tránh trùng module `logic` của Slicer); cấp đầu chỉ có `ImplantVN.py`.
+- Slicer thiếu `matplotlib` thì `demo_scene_*` SKIP; có thể đặt `IMPLANTVN_DEMO_BUNDLE_DIR` trỏ tới thư mục `r46.pkl`/`r16.pkl` dựng sẵn (`save_bundle_pickle`).
+- Các dòng `Error #1 while writing setting ...` và `Failed to create extensions directory` do sandbox không ghi được Preferences/Extensions; không ảnh hưởng smoke.
