@@ -336,6 +336,12 @@ class Constraint:
             raise DecisionError(f"ràng buộc {self.id}: thiếu metric")
         if self.op not in OPS:
             raise DecisionError(f"ràng buộc {self.id}: toán tử {self.op!r} không hỗ trợ")
+        # K11h: a display / uncertified number must never gate a decision (fail closed).
+        if "uncertified" in self.metric or self.metric == "residual_bone_height_display_mm":
+            raise DecisionError(
+                f"ràng buộc {self.id}: metric {self.metric!r} là số hiển thị CHƯA chứng nhận, "
+                "không được dùng làm cổng an toàn"
+            )
         if not isinstance(self.source, str) or not self.source.strip():
             raise DecisionError(f"ràng buộc {self.id}: thiếu nguồn ngưỡng")
         if self.op in ("<=", ">=", "<", ">"):

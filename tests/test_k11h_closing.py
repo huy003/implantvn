@@ -165,3 +165,23 @@ def test_report_data_warns_unknown_rbh_measurement():
         assert hits and hits[0]["level"] == LEVEL_NOT_COMPUTABLE
     w = build_warnings({**base, "measurements": [{"id": "m1", "type": "residual_bone_height", "value_mm": 5.0}]})
     assert not [x for x in w if "cần bác sĩ đo tay xác nhận" in x["text"]]
+
+
+@pytest.mark.parametrize(
+    "metric", ["residual_bone_height_display_uncertified_mm", "residual_bone_height_display_mm"]
+)
+def test_constraint_on_uncertified_display_rbh_raises(metric):
+    """Owner A / K11hR MED: the uncertified display RBH can never be a decision gate."""
+    from ivn.decision import Constraint
+    from ivn.decision.model import DecisionError
+
+    with pytest.raises(DecisionError):
+        Constraint("C-BAD", metric, ">=", 4.0, source="synthetic-test")
+
+
+def test_adapter_display_rbh_metric_is_renamed_uncertified():
+    from ivn.decision import adapter
+
+    src = open(adapter.__file__, encoding="utf-8").read()
+    assert "residual_bone_height_display_uncertified_mm" in src
+    assert '"residual_bone_height_display_mm"' not in src

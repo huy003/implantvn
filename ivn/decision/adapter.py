@@ -121,7 +121,7 @@ CANONICAL_METRIC_NAMES: frozenset[str] = frozenset({
     "collision_root",
     "residual_bone_height_mm",
     "residual_bone_height_effective_mm",
-    "residual_bone_height_display_mm",
+    "residual_bone_height_display_uncertified_mm",
     "min_ridge_width_mm",
     "max_width_deficit_mm",
     "planned_graft_volume_mm3",
@@ -658,7 +658,7 @@ def build_candidate(
     need_rbh = (
         "residual_bone_height_mm" in requested
         or "residual_bone_height_effective_mm" in requested
-        or "residual_bone_height_display_mm" in requested
+        or "residual_bone_height_display_uncertified_mm" in requested
         or ("sinus_lift_mm" in requested and plan.graft_type in _SINUS_GRAFT_TYPES)
     )
     rbh_res = None
@@ -685,7 +685,7 @@ def build_candidate(
     # K11b: decision values use PROVEN bounds. RBH = lower bound (<= true height; None when it
     # cannot be certified -> fail closed, a Constraint on a None metric is a violation); lift
     # height = upper bound of the protrusion past the first sinus floor. ``rbh_mm`` (display
-    # estimate that can exceed the truth) is only exposed as ``residual_bone_height_display_mm``.
+    # estimate that can exceed the truth) is only exposed as ``residual_bone_height_display_uncertified_mm``.
     if "residual_bone_height_mm" in requested:
         computed["residual_bone_height_mm"] = (
             _clean_float(rbh_res.rbh_lower_bound_mm)
@@ -698,8 +698,8 @@ def build_candidate(
             if rbh_res is not None and rbh_res.rbh_lower_bound_after_budget_mm is not None
             else None
         )
-    if "residual_bone_height_display_mm" in requested:
-        computed["residual_bone_height_display_mm"] = (
+    if "residual_bone_height_display_uncertified_mm" in requested:
+        computed["residual_bone_height_display_uncertified_mm"] = (
             _clean_float(float(rbh_res.rbh_mm)) if rbh_res is not None else None
         )
     if "sinus_lift_mm" in requested:

@@ -1850,13 +1850,15 @@ def test_e2e_r16_maxillary_sinus_full_pipeline(
     rbh_after_budget = round(rbh_val - SYNTH_ERROR_BUDGET_MM, 6)
     measurements_r16 = [
         {
-            "id": "m-r16-rbh",
+            "id": (
+                "m-r16-rbh" if not rbh_unknown else "m-r16-rbh đo tay mô phỏng (synthetic, reviewer tổng hợp), KHÔNG phải số chứng nhận"
+            ),
             "type": "residual_bone_height",
             "review_status": "approved",
             **(
                 {
                     "note": "UNKNOWN: chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận; "
-                    "giá trị là đo tay của bác sĩ (synthetic), không phải cận chứng nhận của thuật toán"
+                    "giá trị là đo tay MÔ PHỎNG (synthetic, lấy từ phantom, reviewer tổng hợp), không phải cận chứng nhận của thuật toán"
                 }
                 if rbh_unknown
                 else {}
@@ -1930,7 +1932,7 @@ def test_e2e_r16_maxillary_sinus_full_pipeline(
             format_value(rbh_val, "mm"),
             total_vnd_str,
             "không đo được",
-            *(["UNKNOWN", "đo tay"] if rbh_unknown else []),  # K11h: label must appear in the PDF
+            *(["UNKNOWN", "đo tay", "mô phỏng", "synthetic", "KHÔNG phải số chứng nhận"] if rbh_unknown else []),  # K11h: label must appear in the PDF
         ],
         monkeypatch=monkeypatch,
     )

@@ -1865,13 +1865,15 @@ def _run_full_chain_pipeline(
             rbh_val = float(PS.GT_RBH_MM)
             rbh_manual_note = (
                 "UNKNOWN: chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận; "
-                "giá trị là đo tay của bác sĩ (synthetic), không phải cận chứng nhận của thuật toán"
+                "giá trị là đo tay MÔ PHỎNG (synthetic, lấy từ phantom, reviewer tổng hợp), không phải cận chứng nhận của thuật toán"
             )
         else:
             rbh_val = float(_rbh_raw)
         measurements = [
             {
-                "id": "m-r16-rbh",
+                "id": (
+                    "m-r16-rbh" if not (rbh_manual_note is not None) else "m-r16-rbh đo tay mô phỏng (synthetic, reviewer tổng hợp), KHÔNG phải số chứng nhận"
+                ),
                 "type": "residual_bone_height",
                 # K11h: UNKNOWN -> no number is invented; clinician must measure/confirm.
                 "review_status": "approved",
@@ -1980,7 +1982,7 @@ def _run_full_chain_pipeline(
             spec.case_id,
             total_vnd_str,
             "không đo được",
-            *(["UNKNOWN", "đo tay"] if rbh_unknown else []),  # K11h: label must be in the PDF
+            *(["UNKNOWN", "đo tay", "mô phỏng", "synthetic", "KHÔNG phải số chứng nhận"] if rbh_unknown else []),  # K11h: label must be in the PDF
         ],
     )
 
