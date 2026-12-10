@@ -520,3 +520,39 @@ def test_empty_actor_gets_guidance_and_gate_not_called():
     session.gate = real_gate
     after = {a: session.gate.graph.a[a].state for a in session.gate.graph.a}
     assert before == after
+
+
+def test_locked_step_message_names_real_blockers_and_next_hint():
+    session = ShellSession()
+    # Duyệt tuần tự 1..4 rồi chỉ Bước 6 (Bước 5 còn nháp): Bước 7 phải nêu Bước 5, không nêu Bước 6.
+    for i in range(1, 5):
+        session.gate.approve_step(i, actor="SYNTHETIC-REVIEWER-1")
+    session.gate.begin_review("prosthetic_plan", actor="SYNTHETIC-REVIEWER-1")
+    session.gate.approve_step(6, actor="SYNTHETIC-REVIEWER-1")
+    assert session.blocking_steps(7) == [5]
+    msg = session.locked_message(7)
+    assert msg.startswith("Bước 7 đang khóa: cần duyệt trước Bước 5 (")
+    assert "Bước 6" not in msg
+    assert session.next_step_hint() == "Bước tiếp theo cần làm: Bước 5"
+    with pytest.raises(Exception, match="Bước 5"):
+        session.select_step(7)
+
+    from ImplantVNLib.ui.main_shell import ImplantVNShellView
+
+    class Label:
+        text = ""
+
+        def setText(self, t):
+            self.text = t
+
+    class Inp:
+        text = "SYNTHETIC-REVIEWER-1"
+
+    view = ImplantVNShellView(session)
+    view.refresh = lambda: None
+    view._status_label, view._clinician_input = Label(), Inp()
+    for fn in (view._on_select_step, view._on_begin_review, view._on_approve_step):
+        view._status_label.text = ""
+        fn(7)
+        assert "Bước 5" in view._status_label.text and "BLOCKED" not in view._status_label.text
+    assert session.gate.step_status(7).state != "approved"

@@ -15,7 +15,7 @@ from ivn.report_guard import guard as report_guard_text
 from .env_check import EnvCheckResult, run_env_check
 from .layers import LayerManager, LayerState
 from .reslice import ReslicePlanes, compute_reslice_matrices
-from .workflow_gate import CLINICAL_DISCLAIMER_VI, StepStatus, WorkflowGate, WorkflowGateError, is_ai_actor
+from .workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS, StepStatus, WorkflowGate, WorkflowGateError, is_ai_actor
 
 
 class ShellSession:
@@ -66,6 +66,33 @@ class ShellSession:
             return {}
         return self.demo_scene.apply_gate_visibility(self.gate.can_open_step)
 
+    def blocking_steps(self, step_idx: int) -> List[int]:
+        """Các bước còn chặn *step_idx*, lấy từ phụ thuộc thật của cổng (không gán cứng)."""
+        gate = self.gate
+        owner = {aid: spec.index for spec in STEPS for aid in spec.artifacts}
+        out = set()
+        for dep in gate._step_upstream_deps(step_idx):
+            if gate.graph.a[dep].state != "approved" and dep in owner:
+                out.add(owner[dep])
+        out.discard(step_idx)
+        return sorted(out)
+
+    def locked_message(self, step_idx: int) -> str:
+        """Câu nói rõ vì sao bước đang khóa và cần duyệt bước nào trước."""
+        blockers = self.blocking_steps(step_idx)
+        if not blockers:
+            status = self.gate.step_status(step_idx)
+            return f"Bước {step_idx} đang khóa: {'; '.join(status.blocked_reasons)}"
+        parts = ", ".join(f"Bước {b} ({STEPS[b - 1].title_vi})" for b in blockers)
+        return f"Bước {step_idx} đang khóa: cần duyệt trước {parts}"
+
+    def next_step_hint(self) -> str:
+        """Dòng gợi ý bước kế tiếp: bước mở khóa đầu tiên chưa được duyệt."""
+        for spec in STEPS:
+            if self.gate.can_open_step(spec.index) and self.gate.step_status(spec.index).state != "approved":
+                return f"Bước tiếp theo cần làm: Bước {spec.index}"
+        return "Đã duyệt xong cả 9 bước."
+
     def bind_demo_decision_panel(self, panel: Any, actor: str) -> bool:
         """Nối Bước 8 với ca demo khi Bước 8 đã mở khóa; trả True nếu vừa nối mới."""
         if self.demo_bundle is None or is_ai_actor(actor):
@@ -110,10 +137,7 @@ class ShellSession:
 
     def select_step(self, step_idx: int) -> StepStatus:
         if not self.gate.can_open_step(step_idx):
-            status = self.gate.step_status(step_idx)
-            raise WorkflowGateError(
-                f"Bước {step_idx} bị khóa: {'; '.join(status.blocked_reasons)}"
-            )
+            raise WorkflowGateError(self.locked_message(step_idx))
         self.current_step = step_idx
         return self.gate.step_status(step_idx)
 
