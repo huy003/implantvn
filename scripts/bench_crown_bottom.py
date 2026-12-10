@@ -40,8 +40,9 @@ def main() -> None:
         for s in (0.12, 0.08, 0.06, 0.05):
             p = CrownBottomParams(cement_spacer_mm=A, no_cement_gap_mm=G, transition_len_mm=L, profile=prof,
                                   bias_c=C if prof == "bsr_rational" else None, spacing_mm=s,
-                                  geodesic_method="dijkstra_ks", gap_tol_mm=0.2, max_grid_to_gap_ratio=2.0,
-                                  n_monotone_bins=5)
+                                  geodesic_method="dijkstra_ks", gap_tol_mm=0.1, max_grid_to_gap_ratio=2.0,
+                                  n_monotone_bins=5, max_penetration_mm=0.05, max_edge_to_transition_ratio=1.2,
+                                  max_concave_dihedral_deg=60.0, min_margin_vertices=8, min_margin_perimeter_mm=1.0)
             t = time.perf_counter()
             r = build_crown_bottom(V, F, ids, p)
             dt = time.perf_counter() - t

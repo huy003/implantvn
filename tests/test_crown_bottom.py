@@ -38,7 +38,8 @@ def cylinder(R=2.0, H=4.0, zm=2.0, nth=40, dz=0.25, slope=0.0):
 def params(**kw):
     base = dict(cement_spacer_mm=A_, no_cement_gap_mm=G_, transition_len_mm=L_, profile="bsr_rational", bias_c=C_,
                 spacing_mm=0.08, geodesic_method="dijkstra_ks", gap_tol_mm=0.05, max_grid_to_gap_ratio=0.7,
-                n_monotone_bins=5)
+                n_monotone_bins=5, max_penetration_mm=0.03, max_edge_to_transition_ratio=1.2,
+                max_concave_dihedral_deg=60.0, min_margin_vertices=8, min_margin_perimeter_mm=1.0)
     base.update(kw)
     return CrownBottomParams(**base)
 
@@ -301,7 +302,7 @@ def test_fail_grid_bound_vs_smallest_gap():
     with pytest.raises(CrownBottomError, match="cận lưới"):
         build_crown_bottom(V, F, ids, params(spacing_mm=0.2))
     with pytest.raises(CrownBottomError, match="cận lưới"):  # khe nhỏ nhất khác 0 là a
-        build_crown_bottom(V, F, ids, params(min_thickness=MinThicknessParams(0.02, 0.5)))
+        build_crown_bottom(V, F, ids, params(min_thickness=MinThicknessParams(0.02, 0.5), gap_tol_mm=0.01))
 
 
 def test_fail_when_remeasured_gap_off_tolerance():
@@ -314,3 +315,115 @@ def test_fail_voxel_limit():
     V, F, ids = cylinder()
     with pytest.raises(CrownBottomError):
         build_crown_bottom(V, F, ids, params(max_voxels=1000))
+
+
+# ------------------------------------------------------------------ K23R: các phát hiện kiểm toán
+import ivn.crown_bottom as cb  # noqa: E402
+from tests.crown_bottom_meshes import shoulder_profile, stagger_cyl  # noqa: E402
+
+
+def test_k23r_h1_plain_dijkstra_not_allowed():
+    V, F, ids = cylinder()
+    with pytest.raises(CrownBottomError, match="dijkstra_ks"):
+        build_crown_bottom(V, F, ids, params(geodesic_method="dijkstra"))
+
+
+def test_k23r_h1_independent_euclid_check_catches_edge_path_bias(monkeypatch):
+    """Trụ so-le: Dijkstra thuần sai 13-45% (đáp án = |z - zm|); cận dưới Euclid độc lập phải bắt (trước đây báo 0.012)."""
+    zs = np.round(np.arange(0, 4.0 + 1e-9, 0.2), 9)
+    V, F, rings = stagger_cyl(2.0, zs, 60, True)
+    ids = np.array(rings[int(np.argmin(np.abs(zs - 2.0)))])
+    w = geodesic_from_margin(V, F, ids, cutoff_mm=0.8, method="dijkstra")
+    true = np.abs(V[:, 2] - 2.0)
+    side = (np.hypot(V[:, 0], V[:, 1]) > 1e-6) & np.isfinite(w) & (true < 0.79) & (true > 0.05)
+    assert np.max((w[side] - true[side]) / true[side]) > 0.1  # đáp án giải tích: sai > 10%
+    monkeypatch.setattr(cb, "geodesic_from_margin", lambda V_, F_, ids_, cutoff_mm, method: geodesic_from_margin(
+        V_, F_, ids_, cutoff_mm=cutoff_mm, method="dijkstra"))
+    with pytest.raises(CrownBottomError, match="sai số trắc địa ước lượng"):
+        build_crown_bottom(V, F, ids, params())
+
+
+def test_k23r_h1_ks_on_staggered_cylinder_reports_certified_bound():
+    zs = np.round(np.arange(0, 4.0 + 1e-9, 0.2), 9)
+    V, F, rings = stagger_cyl(2.0, zs, 60, True)
+    ids = np.array(rings[int(np.argmin(np.abs(zs - 2.0)))])
+    r = build_crown_bottom(V, F, ids, params())
+    ver = r.verification["intaglio"]
+    assert ver["geodesic_error_estimate_mm"] < 0.01
+    assert ver["certified_gap_error_bound_mm"] >= ver["max_abs_gap_error_mm"]
+    assert ver["certified_gap_error_bound_mm"] <= 0.05
+    assert r.provenance["label"].startswith("RESEARCH ONLY")
+
+
+def test_k23r_h1_unreached_vertices_raise_not_gap_A(monkeypatch):
+    V, F, ids = cylinder()
+    def fake(V_, F_, ids_, cutoff_mm, method):
+        w = np.full(V_.shape[0], np.inf)
+        w[ids_] = 0.0
+        return w
+    monkeypatch.setattr(cb, "geodesic_from_margin", fake)
+    with pytest.raises(CrownBottomError, match="không tới được"):
+        build_crown_bottom(V, F, ids, params())
+
+
+def test_k23r_h1_coarse_mesh_rejected():
+    V, F, ids = cylinder(dz=1.0, zm=2.0, H=4.0)  # cạnh 1.0 mm >> L = g = 0.4
+    with pytest.raises(CrownBottomError, match="cạnh mesh"):
+        build_crown_bottom(V, F, ids, params())
+
+
+def test_k23r_h2_gap_tol_must_be_below_half_gap():
+    V, F, ids = cylinder()
+    with pytest.raises(CrownBottomError, match="vô hiệu"):
+        build_crown_bottom(V, F, ids, params(gap_tol_mm=5.0))
+    with pytest.raises(CrownBottomError, match="vô hiệu"):
+        build_crown_bottom(V, F, ids, params(gap_tol_mm=0.11))  # > 0.5 A
+
+
+def test_k23r_h2_penetration_at_convex_corner_raises():
+    """Trụ có vai, margin ở góc lồi: trước đây 'ok' dù mặt trong mão xuyên vào trụ 0.039 mm (khoảng cách có dấu)."""
+    sp = shoulder_profile(r_up=1.8, dr=0.1)
+    Vm, Fm = revolve(sp, 120)
+    ids = np.nonzero((np.abs(np.hypot(Vm[:, 0], Vm[:, 1]) - 3.0) < 1e-6) & (np.abs(Vm[:, 2] - 2.0) < 1e-9))[0]
+    ids = ids[np.argsort(np.arctan2(Vm[ids, 1], Vm[ids, 0]))]
+    with pytest.raises(CrownBottomError, match="xuyên"):
+        build_crown_bottom(Vm, Fm, ids, params(max_edge_to_transition_ratio=2.0))
+
+
+def test_k23r_m3_min_thickness_deficit_raises():
+    """a=0.3, T=0.6: bề dày thật thấp hơn a(1-S) tới ~0.066 mm (K23R); cận 0.05 phải raise đúng lý do bề dày."""
+    V, F, ids = cylinder(R=1.5, H=3.2, zm=1.6, nth=32, dz=0.2)
+    p = params(min_thickness=MinThicknessParams(a_mm=0.3, T_mm=0.6), spacing_mm=0.1, gap_tol_mm=0.05,
+               max_grid_to_gap_ratio=1.5)
+    with pytest.raises(CrownBottomError, match="bề dày thật"):
+        build_crown_bottom(V, F, ids, p)
+
+
+def test_k23r_m4_concave_corner_in_active_zone_raises():
+    sp = shoulder_profile()
+    Vs, Fs = revolve(sp, 120)
+    ids = np.nonzero((np.abs(np.hypot(Vs[:, 0], Vs[:, 1]) - 2.5) < 1e-6) & (np.abs(Vs[:, 2] - 2.0) < 1e-9))[0]
+    ids = ids[np.argsort(np.arctan2(Vs[ids, 1], Vs[ids, 0]))]
+    with pytest.raises(CrownBottomError, match="cạnh lõm"):
+        build_crown_bottom(Vs, Fs, ids, params(max_edge_to_transition_ratio=2.0))
+
+
+def test_k23r_l5_small_margin_and_two_components_raise():
+    V, F, ids = cylinder()
+    tri = F[0]
+    with pytest.raises(CrownBottomError, match="min_margin_vertices"):
+        build_crown_bottom(V, F, tri, params())
+    with pytest.raises(CrownBottomError, match="chu vi margin"):
+        build_crown_bottom(V, F, ids, params(min_margin_perimeter_mm=1000.0))
+    V2 = np.vstack([V, V + np.array([20.0, 0, 0])])
+    F2 = np.vstack([F, F + V.shape[0]])
+    with pytest.raises(CrownBottomError, match="thành phần"):
+        build_crown_bottom(V2, F2, ids, params())
+
+
+def test_k23r_l5_new_params_required_and_validated():
+    V, F, ids = cylinder()
+    for kw in (dict(max_penetration_mm=-1.0), dict(max_edge_to_transition_ratio=0.0), dict(max_concave_dihedral_deg=180.0),
+               dict(min_margin_vertices=2), dict(min_margin_perimeter_mm=0.0)):
+        with pytest.raises(CrownBottomError):
+            build_crown_bottom(V, F, ids, params(**kw))
