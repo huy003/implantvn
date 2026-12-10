@@ -45,6 +45,8 @@ class ShellSession:
         self.demo_bundle: Any = None
         self.demo_scene: Any = None
         self._demo_panel_actor: Optional[str] = None
+        self.real_fdi_confirmed: Optional[int] = None
+        self.real_fdi_confirmed_by: Optional[str] = None
 
     def check_environment(self, *, check_slicer: bool = False) -> EnvCheckResult:
         self.env_status = run_env_check(check_slicer=check_slicer)
@@ -59,6 +61,8 @@ class ShellSession:
         self.demo_bundle = bundle
         self.demo_scene = scene
         self._demo_panel_actor = None
+        self.real_fdi_confirmed = None
+        self.real_fdi_confirmed_by = None
 
     def sync_demo_scene(self) -> Dict[str, bool]:
         """Ẩn/hiện node MRML theo bước đã mở khóa (cổng duyệt quyết định)."""
@@ -78,6 +82,25 @@ class ShellSession:
         if not self.is_real_case():
             return None
         return self.demo_bundle.locks.get(step_idx)
+
+    def confirm_real_fdi(self, fdi: Any, actor: str) -> int:
+        """Bác sĩ xác nhận FDI (ca thật). Gợi ý AI không tự có hiệu lực; AI/agent bị từ chối."""
+        from .pano_step import _validate_fdi_choice, _validate_reviewer_id
+        from .demo_case import _find_repo_root
+
+        if not self.is_real_case() or not self.demo_bundle.fdi_suggestion:
+            raise WorkflowGateError("Chưa có gợi ý FDI (cần ca thật đã phân đoạn)")
+        clinician = _validate_reviewer_id(actor, _find_repo_root() / "config" / "reviewers.json")
+        value = _validate_fdi_choice(fdi)
+        self.real_fdi_confirmed, self.real_fdi_confirmed_by = value, clinician
+        self.site_fdi = value
+        return value
+
+    def step_precondition_message(self, step_idx: int) -> Optional[str]:
+        """Điều kiện bắt buộc trước khi duyệt bước (ngoài cổng): Bước 2 ca thật cần bác sĩ xác nhận FDI."""
+        if self.is_real_case() and step_idx == 2 and self.real_fdi_confirmed is None:
+            return "Bước 2: chọn mã FDI và bấm 'Xác nhận vị trí mất răng' trước khi duyệt (gợi ý AI chưa có hiệu lực)."
+        return None
 
     def step_available(self, step_idx: int) -> bool:
         """Cổng cho phép mở VÀ không bị khóa vì thiếu dữ liệu."""

@@ -9,9 +9,17 @@ from typing import Any, Callable, Dict, List
 
 import numpy as np
 
-from .mrml_bridge import array_and_affine_lps_to_volume_node, points_lps_to_ras
+from .demo_case import SegmentSpec
+from .mrml_bridge import array_and_affine_lps_to_volume_node, points_lps_to_ras, segmentation_node_from_masks_lps
 from .real_sample import REAL_BANNER_VI, RealSampleBundle
 
+REAL_SEGMENT_SPECS = {
+    "mandible": SegmentSpec("mandible", "ivn_mandible", "Xương hàm dưới (AI nháp)", (0.93, 0.86, 0.66), "bone"),
+    "maxilla_skull": SegmentSpec("maxilla_skull", "ivn_maxilla", "Xương hàm trên/sọ (AI nháp)", (0.85, 0.80, 0.60), "bone"),
+    "lower_teeth": SegmentSpec("lower_teeth", "ivn_lower_teeth", "Răng dưới (AI nháp)", (1.0, 1.0, 0.95), "teeth"),
+    "upper_teeth": SegmentSpec("upper_teeth", "ivn_upper_teeth", "Răng trên (AI nháp)", (0.95, 0.95, 0.85), "teeth"),
+    "mandibular_canal": SegmentSpec("mandibular_canal", "ivn_canal", "Ống thần kinh hàm dưới (AI nháp)", (1.0, 0.85, 0.10), "canal"),
+}
 _COLORS = ((0.85, 0.80, 0.75), (0.70, 0.78, 0.90), (0.90, 0.75, 0.75), (0.75, 0.90, 0.75))
 
 
@@ -53,7 +61,8 @@ class RealSampleSceneRefs:
     groups: Dict[str, List[Any]] = field(default_factory=dict)
 
     def all_nodes(self) -> List[Any]:
-        return ([self.volume_node] if self.volume_node is not None else []) + list(self.mesh_nodes)
+        seg = [self.segmentation_node] if self.segmentation_node is not None else []
+        return ([self.volume_node] if self.volume_node is not None else []) + list(self.mesh_nodes) + seg
 
     def remove_all(self) -> None:
         import slicer  # type: ignore
@@ -86,6 +95,12 @@ def load_real_sample_scene(bundle: RealSampleBundle) -> RealSampleSceneRefs:
             )
         )
     refs.groups = {"volume": [refs.volume_node], "meshes": list(refs.mesh_nodes)}
+    if bundle.masks:
+        refs.segmentation_node = segmentation_node_from_masks_lps(
+            {k: v for k, v in bundle.masks.items() if k in REAL_SEGMENT_SPECS}, REAL_SEGMENT_SPECS,
+            refs.volume_node, name=f"{prefix}_Segmentation_DentalSegmentator_AI_NHAP",
+        )
+        refs.groups["segmentation"] = [refs.segmentation_node]
     return refs
 
 
