@@ -4,6 +4,7 @@ Không tính toán: chỉ định dạng số liệu đã có trong :class:`Demo
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Optional
 
 from .demo_case import SEGMENT_SPECS, DemoCaseBundle
@@ -37,6 +38,25 @@ def _measure_value(row: Dict[str, Any]) -> str:
     return _fmt(row["value"], row["unit"])
 
 
+def _manual_rbh_lines(bundle: DemoCaseBundle) -> List[str]:
+    """RBH chứng nhận = UNKNOWN (K11h) + số đo tay MÔ PHỎNG lấy từ case JSON (nếu có)."""
+    try:
+        data = json.loads(bundle.case_json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    lines: List[str] = []
+    for m in data.get("measurements", []):
+        if "UNKNOWN" in str(m.get("note") or ""):
+            val = m.get("value_mm")
+            lines.append("- RBH chứng nhận: UNKNOWN (chưa chứng nhận, ô hỗn hợp)")
+            if val is not None:
+                lines.append(
+                    f"- RBH đo tay MÔ PHỎNG (synthetic, reviewer tổng hợp): {float(val):.2f} mm — "
+                    "KHÔNG phải số chứng nhận; thực tế cần bác sĩ đo tay xác nhận"
+                )
+    return lines
+
+
 def step_lines(bundle: DemoCaseBundle, step_idx: int) -> List[str]:
     """Các dòng nội dung cho Bước *step_idx* (1..9)."""
     head = [bundle.disclaimer_vi]
@@ -68,7 +88,10 @@ def step_lines(bundle: DemoCaseBundle, step_idx: int) -> List[str]:
         ]
     if step_idx == 5:
         lines = head + [f"Số đo cho phương án tham chiếu của pipeline ({bundle.selected_option_id}):"]
+        lines.extend(_manual_rbh_lines(bundle))
         for row in bundle.measurement_rows:
+            if row["key"] == "residual_bone_height_mm" and row["value"] is None and len(lines) > 2:
+                continue  # đã hiện dòng RBH UNKNOWN / đo tay mô phỏng ở trên
             flag = "  <-- CỜ" if row["flag"] else ""
             lines.append(f"- {row['label_vi']}: {_measure_value(row)}{flag}")
         return lines

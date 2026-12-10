@@ -200,6 +200,7 @@ class ImplantVNShellView:
         if step.index in self.DEMO_STEPS:
             text = qt.QPlainTextEdit()
             text.setReadOnly(True)
+            text.setMinimumHeight(180)
             text.setPlainText(DEMO_DISCLAIMER_VI)
             layout.addWidget(text)
             self._demo_texts[step.index] = text
