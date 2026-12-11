@@ -18,7 +18,7 @@ Không phải CAD giá rẻ, không phải công cụ chốt sale. Phần mềm 
 - Expert Knowledge Base: lưu đề xuất AI, hiệu chỉnh (sửa gì, bao nhiêu, vì sao), kết quả theo dõi. **V1 chưa huấn luyện model từ dữ liệu này**; lưu ≠ đã học.
 - Bác sĩ hiệu chỉnh được mọi bước quan trọng, và giao diện phải cho thấy bước nào có người sửa.
 - Tận dụng tối đa mã nguồn mở, pretrained model, thuật toán GitHub (ghi license vào `THIRD_PARTY.md`).
-- **Phát triển dựa trên khai thác triệt để kho BlueSkyResearch (`/Users/dinhphuhuy/Desktop/blue`, Owner 08–11/12/2026):** Đây là kho tri thức chiến lược (211.352 hàm của 7 binary chuyên môn + database 14.2 GB + Anatomy + cấu hình `wizard.xml`/`models.xml`/13 `catalog_*.bsc`). Với từng bài toán implant, surgical guide và phục hình, giải mã sâu lời giải BlueSky Plan, đối chiếu OSS, và **chuyển giao trực tiếp vào đường chạy chính (`pipeline` + `Slicer UI`)** — không để tồn đọng ở mức hàm nghiên cứu opt-in rời rạc. Quy trình và phân loại giới hạn thực tế: `docs/knowledge/README.md`.
+- **Phát triển dựa trên khai thác triệt để kho BlueSkyResearch (`/Users/dinhphuhuy/Desktop/blue`, Owner 08–11/12/2026):** Đây là kho tri thức chiến lược (211.352 hàm của 7 binary chuyên môn + database 14.2 GB + Anatomy + cấu hình `wizard.xml`/`models.xml`/13 `catalog_*.bsc`). Với từng bài toán implant, surgical guide và phục hình: giải mã sát logic & công thức BlueSky làm chuẩn gốc, kiểm 1 nhịp xem có phương án tối ưu hơn hẳn bằng VTK C++/OSS có benchmark (hoặc né bug BSR đã xác minh) không; nếu không chứng minh được hơn hẳn thì viết sát BSR luôn và **chuyển giao trực tiếp vào đường chạy chính (`pipeline` + `Slicer UI`)** — không tự chế cách khác và không để tồn đọng ở mức opt-in rời rạc. Quy trình chuẩn tại `docs/knowledge/README.md`.
 - Mục tiêu trước mắt: **kiểm thử nội bộ dưới giám sát chuyên gia implant**. Không làm thương mại hóa, gọi vốn, pháp lý ở giai đoạn này.
 - **Không dùng prototype chưa kiểm chứng để quyết định phẫu thuật thật.**
 - Chỉ số đánh giá engine: Top-1/Top-3 agreement, tỷ lệ vi phạm ràng buộc, tỷ lệ chấp nhận, mức hiệu chỉnh, thời gian lập kế hoạch. Đồng thuận giữa chuyên gia là mốc tham chiếu, không phải trần.
@@ -30,12 +30,13 @@ Không phải CAD giá rẻ, không phải công cụ chốt sale. Phần mềm 
 |---|---|---|
 | **Huy** | AI Lead / Product Owner, điều phối Claude ↔ Gemini ↔ phòng khám | **Quyền quyết định tối cao** về mục tiêu, kiến trúc, lựa chọn thuật toán BSR/OSS, ưu tiên WP và xử lý bất đồng với Technical Lead |
 | **Claude Opus (phiên chính)** | Chief Architect / Technical Lead | Kiến trúc, chia việc, interface + tiêu chí nghiệm thu, đánh giá nghiên cứu, review/audit thuật toán, kiểm thử độc lập, kiểm soát git và merge `main`. Không tự implement (ngoại lệ ghi `DECISIONS.md`) và **không được bác bỏ quyết định áp dụng BSR của Owner**. Xem `CLAUDE.md` |
-| **Claude sub-agent** (Haiku; Sonnet Research / Development / Reviewer) — từ 08/12/2026 | Nghiên cứu BSR + implementation + audit | Haiku: khảo sát diện rộng, dossier, coverage. Sonnet: phân tích sâu, triển khai độc lập trên `wp/<ID>`, audit độc lập. Theo `AGENTS.md` + `docs/knowledge/README.md` |
+| **Claude sub-agent & `Claude Pro` (`ivn_team`)** | Nghiên cứu BSR + implementation + audit | Haiku khảo sát diện rộng; Sonnet Research + `Claude Pro` (`team/R-*`) phân tích sâu BSR tới L3; Sonnet Dev + Reviewer code/audit trên worktree riêng. Theo `AGENTS.md` + `docs/knowledge/README.md` |
+| **Codex (`codex2` qua `ivn_team`)** | Nối pipeline & audit khác hãng | Nối các WP Đợt 2 không trùng file (`wp/A11-01`, `team/A11-04`...) và chạy audit độc lập khác hãng trên bản clone sau các đợt merge an toàn/BSR lớn |
 | **Gemini Ultra / Google Antigravity** (Neon, Carbon, Hydrogen, Orchestrator, sub-agent) | Implementation Team | Nghiên cứu/clone repo GitHub, implement, chạy song song, build/debug/test, tích hợp theo contract, bàn giao commit + test log. Xem `AGENTS.md`, `HANDOFF.md` |
 | Bạn của Huy (nha sĩ) | Chuyên môn nha khoa, dữ liệu, kiểm thử ở phòng khám | Thời gian chưa cam kết |
 | Chú của bạn (≈20 năm implant) | Đánh giá khi demo đạt | **Chưa cam kết, chưa nghiệm thu gì** |
 
-Sol, Astra (Codex) và Claude headless qua dispatcher (cc, Fable) **không còn trong đội** (Owner 05/12). Sonnet/Haiku được dùng lại làm sub-agent do Lead điều phối (Owner 08/12/2026).
+Nhánh dispatcher cũ (Sol, Astra, cc, Fable) đã dừng từ 05/12; từ 10–11/12 dùng lại **`Claude Pro` (`pro`)** và **`Codex` (`codex2`)** qua `~/Desktop/implant/orchestrator-poc/ivn_team/` (mỗi acc 1 vai, không tự xoay tài khoản cùng hãng).
 
 ## 4. Máy và tài nguyên (chi tiết: `ENVIRONMENT.md`)
 
