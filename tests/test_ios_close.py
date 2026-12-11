@@ -175,3 +175,112 @@ def test_vtk_backend_requested_but_missing_fails_closed():
     V, F = hemisphere()
     with pytest.raises(ic.IOSCloseError, match="VTK"):
         ic.close_open_scan(V, F, params=P(backend="vtk"))
+
+
+# ---------------------------------------------------------------------------
+# A11-10: nắp cắt tai, kiểm tự cắt, vòng đáy nhăn
+# ---------------------------------------------------------------------------
+from ivn.mesh_offset import signed_distance_grid  # noqa: E402
+from ivn.mesh_selfint import self_intersections  # noqa: E402
+
+
+def c_polygon(r_in=4.0, r_out=8.0, n=40, gap_deg=60.0):
+    """Đa giác hình chữ C (lõm mạnh): cung ngoài đi, cung trong về; trọng tâm đỉnh nằm NGOÀI đa giác."""
+    half = math.radians(gap_deg / 2.0)
+    ang = np.linspace(half, 2 * math.pi - half, n)
+    outer = np.stack([r_out * np.cos(ang), r_out * np.sin(ang)], axis=1)
+    inner = np.stack([r_in * np.cos(ang[::-1]), r_in * np.sin(ang[::-1])], axis=1)
+    return np.vstack([outer, inner])
+
+
+def c_tube(h=12.0, wavy=0.0, rows=6):
+    """Ống tiết diện chữ C, hở hai đầu (hai vòng biên). ``wavy`` = biên độ sóng của vành dưới (đơn điệu theo trục z)."""
+    poly = c_polygon()
+    m = len(poly)
+    V = []
+    for k in range(rows + 1):
+        for i in range(m):
+            z = h * k / rows
+            if k == 0 and wavy:
+                z += wavy * math.sin(2.0 * math.atan2(poly[i, 1], poly[i, 0]))
+            V.append([poly[i, 0], poly[i, 1], z])
+    F = []
+    for k in range(rows):
+        for i in range(m):
+            i2 = (i + 1) % m
+            a, b, c, d = k * m + i, k * m + i2, (k + 1) * m + i2, (k + 1) * m + i
+            F += [[a, c, b], [a, d, c]]
+    return np.asarray(V), np.asarray(F, dtype=np.int64)
+
+
+def _poly_area(xy):
+    return 0.5 * abs(float(np.sum(xy[:, 0] * np.roll(xy[:, 1], -1) - np.roll(xy[:, 0], -1) * xy[:, 1])))
+
+
+def test_triangulate_polygon_concave_area_and_orientation():
+    xy = c_polygon()
+    for poly in (xy, xy[::-1], xy * np.array([1.0, -1.0])):
+        tri = ic.triangulate_polygon(poly)
+        assert tri.shape == (len(poly) - 2, 3)
+        a = poly[tri]
+        cr = (a[:, 1, 0] - a[:, 0, 0]) * (a[:, 2, 1] - a[:, 0, 1]) - (a[:, 1, 1] - a[:, 0, 1]) * (a[:, 2, 0] - a[:, 0, 0])
+        assert abs(0.5 * np.abs(cr).sum() - _poly_area(poly)) < 1e-9       # phủ đúng đa giác, không chồng
+        assert np.all(np.sign(cr) == np.sign(cr[0]))                      # cùng chiều (không đảo)
+
+
+def test_triangulate_polygon_rejects_self_crossing():
+    bow = np.array([[0.0, 0.0], [2.0, 2.0], [2.0, 0.0], [0.0, 2.0]])      # nơ: tự cắt
+    with pytest.raises(ic.IOSCloseError):
+        ic.triangulate_polygon(bow)
+
+
+def test_selfint_detector_analytic():
+    v = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0], [0.5, 0.5, -1], [0.5, 0.5, 1], [1.5, 1.5, 1.0]], dtype=float)
+    assert self_intersections(v, np.array([[0, 1, 2], [3, 4, 5]]))[0] == 1       # xuyên qua
+    v2 = v.copy()
+    v2[3:, 2] += 5.0
+    assert self_intersections(v2, np.array([[0, 1, 2], [3, 4, 5]]))[0] == 0      # tách rời
+    assert self_intersections(v, np.array([[0, 1, 2], [0, 3, 4]]))[0] == 0       # chung đỉnh = kề
+    V, F = hemisphere()
+    assert self_intersections(V, F)[0] == 0
+
+
+def test_fan_cap_on_c_polygon_self_intersects_but_ear_cap_closes_clean():
+    V, F = c_tube()
+    # nắp quạt trọng tâm cũ (chứng minh bài toán): đảo chiều/chồng lên mặt ống -> phát hiện được
+    loops = ic.boundary_loops(F, len(V))
+    assert len(loops) == 2
+    base = [lp for lp in loops if V[lp][:, 2].mean() < 6][0]
+    vf, ff = ic._fan_fill(V, F, [base])
+    assert self_intersections(vf, ff, query=np.arange(len(F), len(ff)))[0] > 0
+    # bản mới: kín, không tự cắt, thể tích = diện tích C x (cao + 2 x độ sâu) vì tường thẳng đứng
+    v, f, rep = ic.close_open_scan(V, F, params=P(max_hole_diameter_mm=5.0, base_extrusion_depth_mm=3.0, max_base_loops=2))
+    assert rep.is_closed and rep.n_base_loops_extruded == 2 and rep.n_self_intersections_added == 0
+    assert _euler_closed(f) == 2
+    assert abs(rep.signed_volume_mm3 - _poly_area(c_polygon()) * (12.0 + 6.0)) < 1e-6
+    assert self_intersections(v, f)[0] == 0
+    validate_closed_mesh(v, f)
+
+
+def test_wavy_rim_closed_mesh_winding_ok_for_guide_sdf():
+    V, F = c_tube(wavy=1.5)
+    v, f, rep = ic.close_open_scan(V, F, params=P(max_hole_diameter_mm=5.0, base_extrusion_depth_mm=3.0, max_base_loops=2))
+    assert rep.n_self_intersections_added == 0 and self_intersections(v, f)[0] == 0
+    lo = v.min(axis=0) - 2.0
+    shape = tuple(int(x) for x in np.ceil((v.max(axis=0) + 2.0 - lo) / 0.7) + 1)
+    g = signed_distance_grid(v, f, origin=lo, shape=shape, spacing_mm=0.7, band_mm=2.0, backend="numpy")  # raise nếu quấn ngoài {0,1}
+    assert g.phi.shape == shape
+
+
+def test_obstructed_base_column_fails_closed_with_explicit_error():
+    V, F = c_tube()
+    # hộp kín nhỏ nằm ngay trên đường đùn đáy (ngoài ống, dọc trục z phía dưới vành): tường đáy sẽ xuyên hộp
+    bx = np.array([[x, y, z] for z in (-2.5, -1.0) for y in (-1.0, 1.0) for x in (-9.0, -7.0)], dtype=float)
+    q = [[0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2],
+         [1, 3, 7], [1, 7, 5]]
+    Vb = np.vstack([V, bx])
+    Fb = np.vstack([F, np.asarray(q) + len(V)])
+    with pytest.raises(ic.IOSCloseError, match="tự cắt|cắt nhau|không dựng được đáy"):
+        ic.close_open_scan(Vb, Fb, params=P(max_hole_diameter_mm=5.0, base_extrusion_depth_mm=3.0, max_base_loops=2))
+    # tắt kiểm tra là quyết định tường minh của người gọi (mặc định BẬT, fail closed)
+    assert ic.IOSCloseParams.__dataclass_fields__["check_self_intersections"].default is True
