@@ -1,0 +1,287 @@
+"""Research measurements on crown surfaces in CBCT_LPS, millimetres.
+
+CrownBench (442dfb2) informed the metric definitions. The implementation uses
+ImplantVN mesh queries and independent NumPy/SciPy sampling and clustering.
+"""
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
+from numbers import Integral, Real
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+from .crown import (
+    CrownError,
+    _MeshQueryAccel,
+    _max_penetration_bnb,
+    _validate_closed_outward_mesh,
+)
+from .crown_tibase import CrownTiBaseResult
+from .mesh_offset import validate_closed_mesh
+from .mesh_qc import MeshError, check_mesh
+
+
+class CrownEvalError(CrownError):
+    """The requested crown measurement is unavailable."""
+
+
+def _number(value, name):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not np.isfinite(value):
+        raise CrownEvalError(f"{name} must be a finite real number")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class CrownEvalConfig:
+    """THAM_SO_MO. Signed contact bands use negative penetration and positive gap."""
+
+    occlusal_band_mm: tuple[float, float]
+    proximal_band_mm: tuple[float, float]
+    occlusal_region_max_gap_mm: float
+    cluster_radius_mm: float
+    cluster_min_samples: int
+    max_penetration_mm: float
+    max_margin_gap_mm: float
+    min_wall_mm: float
+    surface_sample_count: int
+
+    def __post_init__(self):
+        for name in ("occlusal_band_mm", "proximal_band_mm"):
+            band = getattr(self, name)
+            if not isinstance(band, tuple) or len(band) != 2:
+                raise CrownEvalError(f"{name} must be a pair")
+            low, high = (_number(edge, name) for edge in band)
+            if low > high:
+                raise CrownEvalError(f"{name} must be ordered")
+        region = _number(self.occlusal_region_max_gap_mm, "occlusal_region_max_gap_mm")
+        if region < max(0.0, self.occlusal_band_mm[1]):
+            raise CrownEvalError("occlusal region must include the full occlusal contact band")
+        for name in ("cluster_radius_mm", "min_wall_mm"):
+            if _number(getattr(self, name), name) <= 0:
+                raise CrownEvalError(f"{name} must be positive")
+        for name in ("max_penetration_mm", "max_margin_gap_mm"):
+            if _number(getattr(self, name), name) < 0:
+                raise CrownEvalError(f"{name} must be nonnegative")
+        for name in ("cluster_min_samples", "surface_sample_count"):
+            value = getattr(self, name)
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral) or value < 1:
+                raise CrownEvalError(f"{name} must be a positive integer")
+        if self.cluster_min_samples > self.surface_sample_count:
+            raise CrownEvalError("cluster_min_samples exceeds the surface sample count")
+
+
+@dataclass(frozen=True)
+class ContactCluster:
+    sample_count: int
+    center_lps: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class ContactAudit:
+    contact_samples: int
+    clusters: tuple[ContactCluster, ...]
+    noise_samples: int
+    max_penetration_mm: float
+    deep_penetration: bool
+
+
+@dataclass(frozen=True)
+class CrownContactAudit:
+    occlusal_contact_ratio: float
+    occlusal_region_samples: int
+    opposing: ContactAudit
+    adjacent: dict[str, ContactAudit]
+
+
+@dataclass(frozen=True)
+class MarginSealAudit:
+    margin_seal_gap_mm: float
+    max_gap_mm: float
+    exceeds_max_gap: bool
+
+
+@dataclass(frozen=True)
+class WallThicknessAudit:
+    min_sampled_wall_mm: float
+    below_minimum: bool
+
+
+def _array(value, name, ndim):
+    raw = np.asarray(value)
+    if raw.ndim != ndim or not raw.size or raw.dtype.kind not in "iuf":
+        raise CrownEvalError(f"{name} must be a nonempty real array with ndim={ndim}")
+    arr = raw.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(arr)):
+        raise CrownEvalError(f"{name} must be finite")
+    return arr
+
+
+def _points(value, name):
+    arr = _array(value, name, 2)
+    if arr.shape[1] != 3:
+        raise CrownEvalError(f"{name} must have shape (N, 3)")
+    return arr
+
+
+def _require_config(config):
+    if not isinstance(config, CrownEvalConfig):
+        raise CrownEvalError("CrownEvalConfig is required")
+
+
+def _in_band(distances, band):
+    low, high = band
+    return (distances >= low) & (distances <= high)
+
+
+def occlusal_contact_ratio(opposing_signed_mm, config: CrownEvalConfig) -> float:
+    """Fraction of equally area-weighted occlusal samples within the inclusive band."""
+    _require_config(config)
+    distances = _array(opposing_signed_mm, "opposing_signed_mm", 1)
+    region = distances <= config.occlusal_region_max_gap_mm
+    count = np.count_nonzero(region)
+    if count == 0:
+        raise CrownEvalError("no samples in the configured occlusal region")
+    return float(np.count_nonzero(_in_band(distances[region], config.occlusal_band_mm)) / count)
+
+
+def _cluster(points, config):
+    """Grow density-connected components via core points. Border points never bridge them."""
+    if len(points) < config.cluster_min_samples:
+        return (), len(points)
+    tree = cKDTree(points)
+    core = tree.query_ball_point(points, config.cluster_radius_mm, return_length=True) >= config.cluster_min_samples
+    labels = np.full(len(points), -1, dtype=np.intp)
+    clusters = []
+    for seed in np.flatnonzero(core):
+        if labels[seed] >= 0:
+            continue
+        label = len(clusters)
+        queue = deque([seed])
+        labels[seed] = label
+        members = [seed]
+        while queue:
+            point = queue.popleft()
+            for neighbor in tree.query_ball_point(points[point], config.cluster_radius_mm):
+                if labels[neighbor] >= 0:
+                    continue
+                labels[neighbor] = label
+                members.append(neighbor)
+                if core[neighbor]:
+                    queue.append(neighbor)
+        clusters.append(ContactCluster(len(members), tuple(map(float, points[members].mean(axis=0)))))
+    return tuple(clusters), int(np.count_nonzero(labels < 0))
+
+
+def _mesh_query(mesh, role):
+    try:
+        vertices, faces = mesh
+        v, f, _ = _validate_closed_outward_mesh(_points(vertices, role), faces, role=role)
+    except (CrownError, TypeError, ValueError) as exc:
+        raise CrownEvalError(f"{role} must be a closed outward mesh") from exc
+    return _MeshQueryAccel(v, f)
+
+
+def _crown_query(mesh):
+    if not isinstance(mesh, CrownTiBaseResult):
+        return _mesh_query(mesh, "crown")
+    if not mesh.closed or mesh.frame != "CBCT_LPS":
+        raise CrownEvalError("Ti-base crown must be closed and in CBCT_LPS")
+    # The builder orients the material boundary, including inward-facing cavity
+    # shells. Preserve that winding when measuring penetration into the material.
+    try:
+        v, f, _ = validate_closed_mesh(mesh.vertices_lps, mesh.faces)
+    except MeshError as exc:
+        raise CrownEvalError("invalid Ti-base material boundary") from exc
+    return _MeshQueryAccel(v, f)
+
+
+def _surface_sample(mesh, count, seed):
+    rng = np.random.default_rng(seed)
+    ids = rng.choice(len(mesh.areas), size=count, p=mesh.areas / mesh.areas.sum())
+    # A square-root change of variables gives uniform barycentric samples per triangle.
+    radius = np.sqrt(rng.random((count, 1)))
+    fraction = rng.random((count, 1))
+    return (1 - radius) * mesh.v0[ids] + radius * ((1 - fraction) * mesh.v1[ids] + fraction * mesh.v2[ids])
+
+
+def _contact_audit(crown, other, points, distances, band, config):
+    contacts = points[_in_band(distances, band)]
+    clusters, noise = _cluster(contacts, config)
+    depth = 0.0
+    if np.all(np.maximum(crown.bbox_min, other.bbox_min) < np.minimum(crown.bbox_max, other.bbox_max)):
+        depth, _, _ = _max_penetration_bnb(crown, other)
+        depth, _, _ = _max_penetration_bnb(other, crown, initial_depth=depth)
+    if not np.isfinite(depth):
+        raise CrownEvalError("mesh penetration is unavailable")
+    return ContactAudit(len(contacts), clusters, noise, depth, depth > config.max_penetration_mm)
+
+
+def evaluate_crown_contacts(crown_mesh, opposing_mesh, adjacent_meshes, *,
+                            config: CrownEvalConfig, seed: int) -> CrownContactAudit:
+    """Measure area-sampled contacts and two-sided mesh penetration.
+
+    Meshes are ``(vertices_lps, faces)`` pairs. The crown can also be a
+    ``CrownTiBaseResult``, whose material boundary includes any cavity shells.
+    Supply a separate mesh for each proximal context. A closed, consistently
+    oriented solid is required for each signed query.
+    """
+    _require_config(config)
+    if not isinstance(adjacent_meshes, Mapping) or not adjacent_meshes or any(
+        not isinstance(name, str) or not name.strip() for name in adjacent_meshes
+    ):
+        raise CrownEvalError("adjacent_meshes must contain at least one named proximal context")
+    if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, Integral) or seed < 0:
+        raise CrownEvalError("seed must be a nonnegative integer")
+    crown = _crown_query(crown_mesh)
+    opposing = _mesh_query(opposing_mesh, "opposing")
+    points = _surface_sample(crown, config.surface_sample_count, seed)
+    opposing_dist = opposing.signed_distances(points)[0]
+    ratio = occlusal_contact_ratio(opposing_dist, config)
+    opposing_result = _contact_audit(crown, opposing, points, opposing_dist, config.occlusal_band_mm, config)
+    adjacent = {}
+    for name, mesh in adjacent_meshes.items():
+        other = _mesh_query(mesh, "adjacent")
+        distances = _array(other.signed_distances(points)[0], "proximal signed distances", 1)
+        adjacent[name] = _contact_audit(crown, other, points, distances, config.proximal_band_mm, config)
+    return CrownContactAudit(
+        ratio, int(np.count_nonzero(opposing_dist <= config.occlusal_region_max_gap_mm)), opposing_result, adjacent
+    )
+
+
+def margin_seal_gap_mm(reference_margin_lps, crown_margin_mesh, *, config: CrownEvalConfig) -> MarginSealAudit:
+    """Mean and max point-to-triangle gap at the caller-designated cervical surface."""
+    _require_config(config)
+    points = _points(reference_margin_lps, "reference margin")
+    try:
+        vertices, faces = crown_margin_mesh
+        vertices = _points(vertices, "crown margin surface")
+        faces = np.asarray(faces)
+        qc = check_mesh(vertices, faces)
+    except (MeshError, TypeError, ValueError) as exc:
+        raise CrownEvalError("invalid crown margin surface") from exc
+    if not qc["ok"]:
+        raise CrownEvalError("invalid crown margin surface")
+    query = _MeshQueryAccel(vertices.astype(np.float64, copy=False), faces.astype(np.int64, copy=False))
+    distances = _array(query.closest_points(points)[0], "margin distances", 1)
+    max_gap = float(distances.max())
+    return MarginSealAudit(float(distances.mean()), max_gap, max_gap > config.max_margin_gap_mm)
+
+
+def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEvalConfig) -> WallThicknessAudit:
+    """Shortest measured inner-to-exterior separation on the designated wall samples.
+
+    The outer envelope encloses the material and the cavity. The caller selects
+    corresponding wall regions and excludes intentional opening rims. A sampled
+    minimum can reveal a thin wall and depends on coverage of the inner surface.
+    """
+    _require_config(config)
+    points = _points(inner_wall_lps, "inner wall")
+    outer = _mesh_query(outer_envelope_mesh, "outer envelope")
+    signed = _array(outer.signed_distances(points)[0], "wall distances", 1)
+    if np.any(signed > 0):
+        raise CrownEvalError("inner wall samples leave the outer envelope")
+    thickness = float(np.abs(signed).min())
+    return WallThicknessAudit(thickness, thickness < config.min_wall_mm)
