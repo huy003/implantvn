@@ -1,14 +1,15 @@
-# A10-06 DONE — scripts/test_py39.py (Python 3.9 + numpy 1.26.4)
-- Branch: `wp/A10-06` · Model tier: `flash` (Hydrogen role) · Mức kiểm chứng: **synthetic/py39-venv-mac**.
-- Files created: `scripts/test_py39.py`, `outputs/agent_mailbox/to_claude/A10-06_DONE.md`.
-- Py3.9 venv (`uv`): `python=3.9.6`, `numpy=1.26.4`, `scipy=1.13.1`, `pydicom=2.4.4`, `matplotlib=3.9.4`, `pytest=8.4.2`.
-- Py3.9 command: `python scripts/test_py39.py` (runs `-q tests slicer/ImplantVN/tests` with `PYTHONPATH=<repo>`, temp venv auto-cleaned).
-- Py3.9 pytest result (exit 1): `21 failed, 743 passed, 59 xfailed, 14 warnings, 127 errors in 27.63s`.
-- Root cause (148/148 failures+errors): `TypeError: dcmwrite() got an unexpected keyword argument 'enforce_file_format'` (`pydicom==2.4.4` on Py3.9 lacks `enforce_file_format`, called at `ivn/geom/phantom.py:115`, `phantom_sinus.py:253`, `phantom_ios.py:409`). 0 `numpy 1.26.4` or Python 3.9 syntax errors.
-- Failed (21): `tests/contracts/test_wp01c_case_store.py::test_dicom_identifier_scan`; `tests/contracts/test_wp07_reg.py::{test_phantom_zero_tooth_interpenetration_and_clean_surface_to_dicom, test_phantom_dicom_series_loads_cleanly_and_metal_artifact_preserves_gt, test_contract_coarse_landmark_noise_requires_icp_on_surface_and_volume[True], test_contract_missing_tooth_and_metal_artifact_dicom_volume_still_passes}`; `tests/test_schema.py::test_integration_with_pipeline_decision_and_cost`;
-  `tests/geom/test_geometry.py::{test_missing_slice_fails_closed, test_mixed_series_fails_closed, test_non_unit_orientation_rejected, test_left_handed_orientation_rejected}`; `tests/test_case_store_extra.py::{test_register_directory_cbct_and_detect_file_add_delete_tamper, test_dicom_scan_detects_private_burned_in_and_never_leaks_phi_values, test_register_dicom_dir_canonicalizes_and_warns_on_suspicious_names, test_register_dicom_dir_canonical_names_have_zero_warnings_and_scan_safe}`;
-  `tests/test_reg_extra.py::{test_cbct_shifted_and_scaled_gray_values_auto_and_explicit_metal_threshold[1.0-5000.0|2.5-5000.0|0.05-100.0|1.0--10000.0], test_landmark_placed_directly_on_metal_crown_still_recovers_transform, test_overly_low_metal_threshold_fails_closed_safely, test_volume_roi_cropping_ignores_far_outside_nans_and_bounds_memory}`.
-- Errors (127 setup/fixture): `tests/geom/test_grid.py` (68), `tests/contracts/test_wp04b_sinus.py` (18), `tests/test_sinus_extra.py` (15), `tests/geom/test_geometry.py` (13), `tests/geom/test_roi_crop.py` (13).
-- Main `.venv` pytest: `PYTHONPATH=. /Users/dinhphuhuy/Desktop/implant/implantvn/.venv/bin/python -m pytest -q` -> `868 passed, 59 xfailed in 42.95s`.
-- Portability & AST: `scripts/check_portability.py scripts/test_py39.py` -> `OK: 0 portability violations found.` (exit 0); `ast.parse(..., feature_version=(3, 9))` -> `AST_PY39_OK`.
-TIẾP: Lead review wp/A10-06
+# A10-06 + A10-07 DONE — Parity Đợt 1
+- Nhánh `team/A10-06`. Thư A10-06 của đợt Python 3.9 còn trong lịch sử tại `9cf7e03`.
+- `ivn.guide_pipeline.run_guide_pipeline` nối đóng IOS → kiểm undercut và dấu theo hàm → CSG thân, cửa sổ, sleeve → `guide.stl` + `metadata.json` trong thư mục xuất mới.
+- Nạp hai preset hiện có, giữ nguồn và xác nhận bác sĩ. Artifact `RESEARCH ONLY`, `ESTIMATED`, `draft`. Ngưỡng undercut do người gọi nhập. Dùng ROI của footprint ở lớp CAD, đóng trên lưới đầu vào.
+- Bước 7 dùng `attach_guide_export_panel(layout, session)` hoặc `register_guide_export_step(session)`. Phần gắn vào shell do Lead thực hiện.
+- Tái dùng R-F/K18 (CSG), R-H/K22 (dấu hướng lắp, epsilon) và R-02/A11-05 (cửa sổ/hốc) sau khi đối chiếu DenCT.
+- Hai suite synthetic trong venv đạt `6 passed in 7.08s`. Portability báo `OK: 0 portability violations found.`
+- Synthetic trên Slicer 5.8.1 `python-real` (Python 3.9.10, VTK 9.2) đạt `6 passed in 5.24s`. Phantom hở dùng `vtkFillHolesFilter` + `flying_edges` trong 1,729 s. Phantom kín dùng `flying_edges` trong 1,523 s. Cả hai xuất 9.096 tam giác, STL đọc lại khớp float32.
+- Model MRML có transform cứng và MarkupsClosedCurve thật xuất qua VTK trong 1,256 s.
+- Phantom dùng preset thử riêng cho hộp nhỏ. Slicer GUI báo lỗi PasteBoard khi khởi động trong sandbox. Chưa bấm widget trên GUI, chưa chạy Windows hay ca thật.
+
+| Đại lượng phantom | Giải tích | Đo |
+|---|---:|---:|
+| Diện tích vá / thể tích IOS / tỉ lệ undercut | 36 mm² / 288 mm³ / 0 | 36 mm² / 288 mm³ / 0 |
+| Winding tại tâm cửa sổ, nắp cạnh, trục khoan, hốc trên, vai dưới | 0, 1, 0, 0, 1 | 0, 1, 0, 0, 1 |
