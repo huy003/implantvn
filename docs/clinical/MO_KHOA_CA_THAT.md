@@ -162,6 +162,6 @@ Ngoài ra: `DecisionConfig.approved_by` (mã bác sĩ thật), bảng giá có n
 ## 6. Nguồn
 
 - Mã: các file:dòng ở trên (đã đối chiếu trên commit 1b76478).
-- BSR: `/Users/dinhphuhuy/Desktop/blue/x/kb/findings/R_B_registration_safety_L3.md` §2.2; `R_G2_verification.md`; BSR User Manual BS-LS-0161 Rev 3 tr. 76.
+- BSR: `~/Desktop/blue/x/kb/findings/R_B_registration_safety_L3.md` §2.2; `R_G2_verification.md`; BSR User Manual BS-LS-0161 Rev 3 tr. 76.
 - OSS: `opensource/dentistry-implant-planner/dentistry/plan_safety.py:24,30`, `plan_metrics.py:37-38`; `opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts:22-26`; `opensource/SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py:49`.
 - Tài liệu: https://www.dentalcare.com/en-us/ce-courses/ce626/evaluation-edentulous-site (thành xương má, khoảng cách 2 mm tới ống thần kinh). Ngưỡng RBH 10 mm cho cấy ghép không nâng xoang: không tìm được văn bản đồng thuận, không đưa vào đề xuất.
