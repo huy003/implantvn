@@ -32,7 +32,44 @@ from ImplantVNLib.logic.demo_scene import build_implant_cylinder_mesh, load_demo
 from ImplantVNLib.logic.demo_steps import step_lines  # noqa: E402
 from ImplantVNLib.logic.mrml_bridge import ijk_ras_to_ijk_lps, points_ras_to_lps  # noqa: E402
 from ImplantVNLib.logic.shell_logic import ShellSession  # noqa: E402
+from ImplantVNLib.logic.view_fit import fit_views  # noqa: E402
 from ImplantVNLib.logic.workflow_gate import WorkflowGateError  # noqa: E402
+
+
+def test_fit_views_targets_cbct_center_in_world_ras(monkeypatch) -> None:
+    calls = {}
+
+    def make_widget(name):
+        node = types.SimpleNamespace(
+            GetDimensions=lambda: (600, 450, 1),
+            JumpSliceByCentering=lambda *ras: calls[name].append(ras),
+            UpdateMatrices=lambda: calls[name].append("updated"),
+        )
+        logic = types.SimpleNamespace(
+            GetSliceNode=lambda: node,
+            FitSliceToVolume=lambda *args: calls[name].append(args),
+            FitSliceToAll=lambda: pytest.fail("Fit should use only the background CBCT"),
+        )
+        return types.SimpleNamespace(sliceLogic=lambda: logic)
+
+    names = ("Red", "Yellow", "Green")
+    widgets = {name: make_widget(name) for name in names}
+    calls.update({name: [] for name in names})
+    lm = types.SimpleNamespace(layout=3, sliceWidget=widgets.get, threeDWidget=lambda _: None)
+    cbct = types.SimpleNamespace(GetRASBounds=lambda b: b.__setitem__(slice(None), (11, 31, -6, 8, 10, 20)))
+    ios = types.SimpleNamespace(GetRASBounds=lambda b: b.__setitem__(slice(None), (400, 420, 30, 40, 50, 60)))
+    monkeypatch.setitem(sys.modules, "slicer", types.SimpleNamespace(
+        app=types.SimpleNamespace(layoutManager=lambda: lm, processEvents=lambda: None),
+        vtkMRMLLayoutNode=types.SimpleNamespace(SlicerLayoutFourUpView=3),
+        util=types.SimpleNamespace(setSliceViewerLayers=lambda **kw: calls.update(layers=kw)),
+    ))
+
+    result = fit_views(cbct, [ios])
+
+    assert result["slice_views"] == list(names)
+    assert calls["layers"] == {"background": cbct, "fit": False}
+    assert all(calls[name] == [(cbct, 600, 450), (21.0, 1.0, 15.0), "updated"] for name in names)
+    assert result["bounds"] == [400.0, 420.0, 30.0, 40.0, 50.0, 60.0]
 
 
 # --------------------------- fake slicer / vtk ---------------------------

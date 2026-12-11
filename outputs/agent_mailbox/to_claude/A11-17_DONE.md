@@ -1,0 +1,11 @@
+# A11-17 — Bàn giao kiểm tra Slicer
+- Fit Red/Yellow/Green theo CBCT nền trong RAS, giữ hướng lát cắt hiện có. Camera 3D bám IOS sau ghép.
+- Panel chỉnh implant và mốc L8 vừa 420 px. Tay kéo 3D/MPR và ô số cùng cập nhật pose.
+- Ca có L8 dùng mốc bác sĩ đặt. Bản xem thử Trải nghiệm dùng tâm CBCT, ghi ESTIMATED / CHƯA DUYỆT, giữ UNKNOWN và nằm ngoài hồ sơ duyệt.
+- Đối chiếu BSR K4 (implant dragger) và mã Slicer-FSP (model/trục cùng transform). Dùng tay kéo MRML có sẵn.
+- Slicer 5.8.1 macOS, 12/12/2026, hai bundle mẫu real_lower và real_upper. Sau reg_auto, cả ba lát có tương phản và offset trong miền CBCT, kể cả khi thêm lớp phủ lệch vùng làm Yellow đồng màu ở bản cũ.
+- Cả hai mẫu qua sự kiện kéo tay cầm VTK trong 3D và Red, đồng bộ spinbox/MPR, đặt L8, dọn scene và kiểm không phát sinh duyệt. Probe chỉ ghi cờ kiểm thử.
+- Phantom giải tích, tâm IJK (2, 3, 4) cho LPS (71, −16, 116) mm. Kết quả đo (71, −16, 116) mm.
+- Pytest bắt buộc với 2 worker đạt 51 passed in 59.16s.
+- Pytest toàn repo với 2 worker đạt 3180 passed, 36 skipped, 44 cảnh báo deprecation pydicom in 1090.78s.
+- Portability đạt 0 vi phạm. Kiểm chứng runtime trên macOS, còn xác nhận máy trạm Windows.

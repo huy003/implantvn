@@ -17,6 +17,7 @@ except ImportError:
     _HAS_QT = False
 
 from ..logic.implant_edit import (
+    ESTIMATED_POSE_VI,
     FAIL,
     PASS,
     PlacementEditError,
@@ -34,7 +35,7 @@ _COORD_RANGE = 5000.0
 
 
 class ImplantEditPanel:
-    """Widget chỉnh tay implant; tạo ``PlacementEditor`` lười khi ca phantom đã nạp."""
+    """Widget chỉnh tay implant; tạo editor khi ca đang nạp đủ điều kiện hiển thị."""
 
     def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None],
                  on_commit: Optional[Callable[[Any], None]] = None) -> None:
@@ -43,6 +44,7 @@ class ImplantEditPanel:
         self._actor_provider = actor_provider
         self._shell_refresh = shell_refresh
         self._bundle_ref: Any = None
+        self._error = ""
         self._syncing = False
         self.widget: Any = None
         self.editor: Optional[PlacementEditor] = None
@@ -71,53 +73,57 @@ class ImplantEditPanel:
         sp.setDecimals(decimals)
         sp.setSingleStep(step)
         sp.setSuffix(suffix)
+        sp.setMaximumWidth(115)
         sp.setKeyboardTracking(False)
         self._edit_widgets.append(sp)
         return sp
 
     def _build(self) -> None:
-        box = qt.QGroupBox("Chỉnh tay implant (bác sĩ chỉnh tay) — kéo/xoay 3D && MPR hoặc nhập số")
+        box = qt.QGroupBox("Chỉnh tay implant")
         lay = qt.QVBoxLayout(box)
         self.info_label = qt.QLabel("")
         self.info_label.setWordWrap(True)
         lay.addWidget(self.info_label)
 
-        self.handles_check = qt.QCheckBox("Hiện tay kéo/xoay (3D và lát cắt MPR)")
+        self.handles_check = qt.QCheckBox("Hiện tay kéo/xoay 3D và MPR")
         self.handles_check.setChecked(True)
         self.handles_check.toggled.connect(self._on_handles_toggled)
         lay.addWidget(self.handles_check)
 
         grid = qt.QGridLayout()
-        grid.addWidget(qt.QLabel("Platform LPS X/Y/Z"), 0, 0)
-        grid.addWidget(qt.QLabel("Đỉnh (tip) LPS X/Y/Z"), 1, 0)
+        grid.addWidget(qt.QLabel("Nền implant LPS (X / Y / Z)"), 0, 0, 1, 3)
+        grid.addWidget(qt.QLabel("Chóp implant LPS (X / Y / Z)"), 2, 0, 1, 3)
         for i in range(3):
+            grid.setColumnStretch(i, 1)
             sp = self._spin(-_COORD_RANGE, _COORD_RANGE, 0.1)
             sp.valueChanged.connect(lambda _v, self=self: self._on_platform())
             self.platform_spins.append(sp)
-            grid.addWidget(sp, 0, i + 1)
+            grid.addWidget(sp, 1, i)
             tp = self._spin(-_COORD_RANGE, _COORD_RANGE, 0.1)
             tp.valueChanged.connect(lambda _v, self=self: self._on_tip())
             self.tip_spins.append(tp)
-            grid.addWidget(tp, 1, i + 1)
+            grid.addWidget(tp, 3, i)
         self.theta_spin = self._spin(0.0, 180.0, 0.5, 2, " °")
         self.phi_spin = self._spin(-180.0, 180.0, 1.0, 1, " °")
         self.theta_spin.valueChanged.connect(lambda _v: self._on_tilt())
         self.phi_spin.valueChanged.connect(lambda _v: self._on_tilt())
-        grid.addWidget(qt.QLabel("Nghiêng trục / hướng nghiêng (so với đề xuất AI)"), 2, 0)
-        grid.addWidget(self.theta_spin, 2, 1)
-        grid.addWidget(self.phi_spin, 2, 2)
+        grid.addWidget(qt.QLabel("Góc nghiêng / hướng (so với vị trí ban đầu)"), 4, 0, 1, 3)
+        grid.addWidget(self.theta_spin, 5, 0)
+        grid.addWidget(self.phi_spin, 5, 1)
         self.diameter_spin = self._spin(0.1, 100.0, 0.1)
         self.length_spin = self._spin(0.1, 100.0, 0.5)
         self.diameter_spin.valueChanged.connect(lambda _v: self._on_size())
         self.length_spin.valueChanged.connect(lambda _v: self._on_size())
-        grid.addWidget(qt.QLabel("Đường kính / Chiều dài"), 3, 0)
-        grid.addWidget(self.diameter_spin, 3, 1)
-        grid.addWidget(self.length_spin, 3, 2)
+        grid.addWidget(qt.QLabel("Đường kính / chiều dài"), 6, 0, 1, 3)
+        grid.addWidget(self.diameter_spin, 7, 0)
+        grid.addWidget(self.length_spin, 7, 1)
         self.catalog_combo = qt.QComboBox()
+        self.catalog_combo.setSizeAdjustPolicy(qt.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.catalog_combo.setMinimumContentsLength(22)
         self.catalog_combo.currentIndexChanged.connect(self._on_catalog)
         self._edit_widgets.append(self.catalog_combo)
-        grid.addWidget(qt.QLabel("Chọn hàng catalog"), 4, 0)
-        grid.addWidget(self.catalog_combo, 4, 1, 1, 3)
+        grid.addWidget(qt.QLabel("Chọn hàng catalog"), 8, 0, 1, 3)
+        grid.addWidget(self.catalog_combo, 9, 0, 1, 3)
         lay.addLayout(grid)
 
         row = qt.QHBoxLayout()
@@ -146,17 +152,19 @@ class ImplantEditPanel:
     # --- editor ---------------------------------------------------------
     def _ensure_editor(self) -> Optional[PlacementEditor]:
         bundle = self.session.demo_bundle
-        if bundle is not None and self.session.is_real_case():  # A11-14: ca thật chỉ chỉnh khi Bước 7 đủ dữ liệu
-            if not self.session.step_available(7) or self.session.real_seed is None:
-                if self.editor is not None:
-                    self.session.drop_plan_edit()
-                    self.editor = None
-                self._error = ""
-                return None
-        elif bundle is None:
+        real = self.session.is_real_case()
+        preview = real and self.session.real_seed is None
+        if bundle is None or (real and not self.session.step_available(7)) or (
+            preview and (not self.session.demo_mode or self.session.current_step != 7
+                         or self.session.layers.mode != "clinician")
+        ):
+            self._drop_editor()
+            self._error = ""
             return None
-        if self.editor is not None and bundle is self._bundle_ref and self.session.plan_edit is self.editor:
-            return self.editor
+        if self.editor is not None and bundle is self._bundle_ref:
+            if (preview and self.editor.preview_only) or self.session.plan_edit is self.editor:
+                return self.editor
+        self._drop_editor()
         self.session.drop_plan_edit()
         self._bundle_ref = bundle
         try:
@@ -172,12 +180,26 @@ class ImplantEditPanel:
             self.editor = None
             self._error = str(exc)
             return None
-        self.session.plan_edit = self.editor
-        self._fill_catalog()
+        self._error = ""
+        if not self.editor.preview_only:
+            self.session.plan_edit = self.editor
+        if self.catalog_combo is not None:
+            self._fill_catalog()
         return self.editor
+
+    def _drop_editor(self) -> None:
+        editor, self.editor = self.editor, None
+        if editor is None:
+            return
+        if self.session.plan_edit is editor:
+            self.session.drop_plan_edit()
+        elif editor.preview_only:
+            editor.dispose()
 
     def ensure_editor(self) -> Optional[PlacementEditor]:
         """Dựng (lười) editor cho ca đang nạp; dùng khi mở phiên/undo cần áp pose lên editor."""
+        if self.session.is_real_case() and self.session.real_seed is None:
+            return None
         return self._ensure_editor()
 
     @staticmethod
@@ -185,11 +207,9 @@ class ImplantEditPanel:
         try:
             import slicer  # type: ignore  # noqa: F401
 
-            return True
+            return hasattr(slicer, "mrmlScene")
         except ImportError:
             return False
-
-    _error = ""
 
     def _fill_catalog(self) -> None:
         self._syncing = True
@@ -235,11 +255,15 @@ class ImplantEditPanel:
 
     def _on_handles_toggled(self, checked: bool) -> None:
         if self.editor is not None and self.editor.scene is not None:
-            self.editor.scene.set_handles_visible(bool(checked))
+            self.editor.scene.set_handles_visible(bool(checked) and self._handles_allowed(self.editor))
 
     def _on_editor_change(self) -> None:
         self.refresh()
-        self._shell_refresh()
+        if self.editor is not None and not self.editor.preview_only:
+            self._shell_refresh()
+
+    def _handles_allowed(self, editor: PlacementEditor) -> bool:
+        return editor.edit_blocker() is None and (not self.session.is_real_case() or self.session.current_step == 7)
 
     def _set_info(self, text: str) -> None:
         if self.info_label is not None:
@@ -266,13 +290,22 @@ class ImplantEditPanel:
         for w in self._edit_widgets:
             w.setEnabled(can_edit)
         self.undo_btn.setEnabled(can_edit and editor.can_undo())
+        real = self.session.is_real_case()
+        self.restore_btn.setText("Về vị trí ban đầu" if real else "Khôi phục đề xuất AI")
         self.restore_btn.setEnabled(can_edit and editor.is_edited)
-        self.handles_check.setEnabled(editor.scene is not None)
+        handles_allowed = self._handles_allowed(editor)
+        self.handles_check.setEnabled(editor.scene is not None and handles_allowed)
         if editor.scene is not None:
-            editor.scene.set_handles_visible(bool(self.handles_check.checked) and can_edit)
+            if real:
+                editor.scene.set_model_visible(self.session.layers.mode == "clinician")
+            editor.scene.set_handles_visible(bool(self.handles_check.checked) and handles_allowed)
         info = blocker or "Bước 7 mở: kéo/xoay mô hình implant hoặc nhập số. Mỗi chỉnh sửa tạo phiên bản mới cần rà soát → duyệt lại."
         if editor.last_error:
             info = "BLOCKED: " + editor.last_error
+        if editor.preview_only:
+            info = (f"{ESTIMATED_POSE_VI} · Kéo/xoay hoặc nhập số để xem thử. "
+                    "Xác nhận vị trí và kích thước ở Bước 5 (L8) để lập kế hoạch."
+                    + (f" {editor.last_error}" if editor.last_error else ""))
         self._set_info(info)
 
         pose = editor.current_pose
@@ -294,11 +327,16 @@ class ImplantEditPanel:
             self._syncing = False
 
         rep = editor.last_report
-        if editor.pending or not editor.report_is_current:
+        if editor.preview_only:
+            self.verdict_label.setText(f"{ESTIMATED_POSE_VI} · An toàn: UNKNOWN")
+            self.verdict_label.setStyleSheet(_UNKNOWN_STYLE)
+            self.report_text.setPlainText("")
+        elif editor.pending or not editor.report_is_current:
             self.verdict_label.setText("Đang kiểm tra an toàn sau chỉnh sửa... (kết quả cũ không còn hiệu lực)")
             self.verdict_label.setStyleSheet(_UNKNOWN_STYLE)
         elif rep is not None:
-            self.verdict_label.setText(("[ĐÃ CHỈNH TAY] " if editor.is_edited else "[ĐỀ XUẤT AI] ") + "KẾT LUẬN: " + rep.verdict_vi)
+            source = "[MỐC L8] " if real else "[ĐỀ XUẤT AI] "
+            self.verdict_label.setText(("[ĐÃ CHỈNH TAY] " if editor.is_edited else source) + "KẾT LUẬN: " + rep.verdict_vi)
             self.verdict_label.setStyleSheet(_VERDICT_STYLE.get(rep.verdict, _UNKNOWN_STYLE))
             self.report_text.setPlainText("\n".join(rep.lines_vi()))
         self.history_text.setPlainText("\n".join(editor.history_lines_vi()))
