@@ -16,9 +16,12 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from ivn.prosthetic import ProstheticInputs, ProstheticResult
 
 DEMO_DISCLAIMER_VI = "PHANTOM TỔNG HỢP — KHÔNG DÙNG LÂM SÀNG"
 DEMO_DISCLAIMER_EN = "Synthetic phantom, not for clinical use"
@@ -149,6 +152,8 @@ class DemoCaseBundle:
     # A10-01: tham số đo cho kiểm tra an toàn khi bác sĩ chỉnh tay (lấy từ config đã duyệt của ca
     # + ProstheticTarget; rỗng = bundle cũ -> các số đo cần chúng báo UNKNOWN, không đoán).
     measurement_params: Dict[str, Any] = field(default_factory=dict)
+    # Kết quả nghiên cứu trong phiên hiện tại, khi pipeline cung cấp prep và điểm điều khiển.
+    prosthetic_result: Optional[ProstheticResult] = None
 
     @property
     def title_vi(self) -> str:
@@ -404,7 +409,11 @@ def build_bundle_from_pipeline(
     *,
     out_dir: Path,
 ) -> DemoCaseBundle:
-    """Đóng gói kết quả ``run_case_pipeline`` (không chạy lại pipeline)."""
+    """Đóng gói ca demo và chạy bước phục hình khi trace có ``prosthetic_inputs``.
+
+    ``trace["prosthetic_inputs"]`` nhận một ``ivn.prosthetic.ProstheticInputs`` trong CBCT_LPS.
+    Ca demo cũ không cung cấp bước này.
+    """
     key = case_key.lower()
     if key not in PATHWAY_BY_CASE:
         raise DemoCaseError(f"Mã ca không hợp lệ: {case_key!r} (chỉ hỗ trợ {DEMO_CASE_KEYS})")
@@ -412,6 +421,15 @@ def build_bundle_from_pipeline(
     site_fdi = int(result["fdi_detected"])
     selected_cand = result["selected_cand"]
     selected_id = str(selected_cand.id)
+
+    prosthetic_result = None
+    if "prosthetic_inputs" in trace:
+        from ivn.prosthetic import ProstheticError, run_prosthetic_pipeline
+
+        try:
+            prosthetic_result = run_prosthetic_pipeline(trace["prosthetic_inputs"])
+        except ProstheticError as exc:
+            raise DemoCaseError(f"Bước phục hình không tính được: {exc}") from exc
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -462,15 +480,23 @@ def build_bundle_from_pipeline(
         reviewer_id=str(trace.get("reviewer", "")),
         notes=notes,
         measurement_params=_build_measurement_params(trace),
+        prosthetic_result=prosthetic_result,
     )
 
 
-def build_demo_bundle(case_key: str, out_dir: Optional[Path] = None) -> DemoCaseBundle:
-    """Chạy pipeline demo cho ``r46``/``r16`` và trả về :class:`DemoCaseBundle` (mất ~10 s)."""
+def build_demo_bundle(
+    case_key: str,
+    out_dir: Optional[Path] = None,
+    *,
+    prosthetic_inputs: Optional[ProstheticInputs] = None,
+) -> DemoCaseBundle:
+    """Chạy pipeline demo R46/R16, nhận đầu vào phục hình của ca khi có."""
     run_demo = _load_run_demo_module()
     dest = Path(out_dir) if out_dir is not None else Path(tempfile.mkdtemp(prefix=f"implantvn_demo_{case_key}_"))
     with tempfile.TemporaryDirectory(prefix=f"implantvn_demo_work_{case_key}_") as work:
         result, trace, spec = run_demo.run_case_pipeline(case_key, Path(work))
+        if prosthetic_inputs is not None:
+            trace["prosthetic_inputs"] = prosthetic_inputs
         return build_bundle_from_pipeline(case_key, result, trace, spec, out_dir=dest)
 
 
