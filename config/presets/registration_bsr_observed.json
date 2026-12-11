@@ -1,0 +1,59 @@
+{
+  "preset_source": "bsr_observed",
+  "requires_doctor_confirmation": true,
+  "default_mode": "triplet",
+  "bsr_observations": {
+    "source": "K16 / R_B_verification, BlueSkyPlan.exe!0x140b888c0 and !0x141a2cf60",
+    "triplet": {
+      "method": "bsr_d2_perm",
+      "match_tol_mm": 30.0,
+      "normal_angle_tol_deg": 45.0
+    }
+  },
+  "ivn_parameters": {
+    "source": "K16/K19/K13 synthetic benchmarks and draft UI settings. Unvalidated for clinical use.",
+    "triplet": {
+      "edge_tol_mm": 3.0,
+      "inlier_tol_mm": 0.3,
+      "min_edge_mm": 15.0,
+      "max_edge_mm": 70.0,
+      "min_inlier_fraction": 0.5,
+      "ambiguity_score_ratio": 0.9,
+      "distinct_angle_deg": 10.0,
+      "distinct_shift_mm": 8.0,
+      "mirror_score_ratio": 0.9,
+      "n_keypoints": 45,
+      "normals_sign": 0.0
+    },
+    "registration": {
+      "max_heldout_tre_mm": 0.5,
+      "max_surface_rms_mm": 0.5,
+      "min_icp_fitness": 0.4,
+      "max_landmark_drift_mm": 2.5,
+      "min_landmark_pairs": 3,
+      "min_landmark_spread_ratio": 0.1,
+      "max_scale_deviation": 0.08,
+      "min_reference_teeth": 4
+    },
+    "crown": {
+      "min_crown_share": 0.2,
+      "crown_min_icp_fitness": 0.4,
+      "crown_max_surface_rms_mm": 0.5
+    },
+    "stability": {
+      "n_starts": 3,
+      "seed": 7,
+      "max_perturb_translation_mm": 1.0,
+      "max_perturb_rotation_deg": 4.0,
+      "max_dispersion_translation_mm": 0.1,
+      "max_dispersion_rotation_deg": 0.3,
+      "competing_min_separation_mm": 1.0,
+      "competing_fitness_margin": 0.1,
+      "competing_rms_margin_mm": 0.2,
+      "max_points": 2000,
+      "max_target_points": 30000
+    },
+    "surface_match_radius_mm": 1.0,
+    "crown_mask_match_radius_mm": 0.8
+  }
+}

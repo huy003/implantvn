@@ -48,6 +48,9 @@ class ShellSession:
         self.real_fdi_confirmed: Optional[int] = None
         self.real_fdi_confirmed_by: Optional[str] = None
         self.plan_edit: Any = None  # A10-01: ``logic.implant_edit.PlacementEditor`` (tạo lười ở UI Bước 7)
+        self.registration_enabled = False
+        self.registration_panel: Any = None
+        self.registration_qc: Any = None
 
     def drop_plan_edit(self) -> None:
         editor, self.plan_edit = self.plan_edit, None
@@ -58,7 +61,10 @@ class ShellSession:
         return self.plan_edit is not None and bool(self.plan_edit.is_edited)
 
     def approval_blocker(self, step_idx: int) -> Optional[str]:
-        """Lý do chặn duyệt (A10-01): Bước 7 khi vị trí chỉnh tay chưa kiểm xong hoặc FAIL."""
+        """Lý do chặn duyệt khi QC chưa hoàn tất hoặc phát hiện lỗi."""
+        if step_idx == 4 and self.registration_enabled and self.is_real_case():
+            if self.registration_qc is None or self.registration_qc.failed_checks:
+                return "Bước 4: cần kết quả đăng ký với QC TRE, RMS và độ ổn định đạt yêu cầu."
         if step_idx == 7 and self.plan_edit is not None:
             return self.plan_edit.approval_blocker()
         return None
@@ -70,6 +76,9 @@ class ShellSession:
     def load_demo_bundle(self, bundle: Any, scene: Any = None) -> None:
         """Gắn ca demo: tạo cổng duyệt MỚI (mọi bước chưa duyệt, không tự approve)."""
         self.drop_plan_edit()
+        if self.registration_panel is not None:
+            self.registration_panel.clear_scene()
+        self.registration_qc = None
         self.case_id = bundle.case_id
         self.site_fdi = bundle.site_fdi
         self.gate = WorkflowGate(pathway=bundle.pathway)
@@ -82,6 +91,8 @@ class ShellSession:
 
     def sync_demo_scene(self) -> Dict[str, bool]:
         """Ẩn/hiện node MRML theo bước đã mở khóa (cổng duyệt quyết định)."""
+        if self.registration_panel is not None:
+            self.registration_panel.refresh()
         if self.demo_scene is None:
             return {}
         return self.demo_scene.apply_gate_visibility(self.step_available)
@@ -96,6 +107,11 @@ class ShellSession:
     def step_lock_reason(self, step_idx: int) -> Optional[str]:
         """Lý do khóa vì THIẾU DỮ LIỆU (ca thật); None nếu không có khóa này."""
         if not self.is_real_case():
+            return None
+        if step_idx == 4 and self.registration_enabled:
+            bundle = self.demo_bundle
+            if not bundle.meshes or getattr(bundle, "volume_data", None) is None:
+                return "Thiếu lưới IOS hoặc volume CBCT."
             return None
         return self.demo_bundle.locks.get(step_idx)
 
@@ -177,6 +193,8 @@ class ShellSession:
         if self.demo_bundle is None:
             return []
         if self.is_real_case():
+            if step_idx == 4 and self.registration_enabled:
+                return [self.demo_bundle.disclaimer_vi]
             from .real_sample import step_lines as real_step_lines
 
             return real_step_lines(self.demo_bundle, step_idx)

@@ -1,0 +1,275 @@
+"""Bước 4: tư thế IOS → CBCT_LPS và các số đo nháp để bác sĩ xem lại."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import numpy as np
+from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.spatial.transform import Rotation
+
+from ivn import frames, reg, reg_crown, reg_init_triplet, reg_metrics, reg_stability
+from ivn.geom.dicom_io import Volume
+
+from .demo_case import _find_repo_root
+
+MODES = ("triplet", "landmark", "crown")
+Mesh = tuple[np.ndarray, np.ndarray]
+
+
+@dataclass(frozen=True)
+class RegistrationPreset:
+    default_mode: str
+    registration: reg.RegistrationConfig
+    triplet: dict
+    crown: dict
+    stability: reg_stability.StabilityConfig
+    surface_match_radius_mm: float
+    crown_mask_match_radius_mm: float
+    preset_source: str
+
+
+def load_registration_preset(path: Optional[Path] = None) -> RegistrationPreset:
+    if path is None:
+        path = _find_repo_root() / "config" / "presets" / "registration_bsr_observed.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (data["preset_source"] != "bsr_observed"
+            or data["requires_doctor_confirmation"] is not True
+            or data["default_mode"] not in MODES):
+        raise reg.RegistrationError("Preset đăng ký thiếu nguồn hoặc yêu cầu bác sĩ xác nhận")
+    ivn = data["ivn_parameters"]
+    config = reg.RegistrationConfig(**ivn["registration"])
+    reg._validate_config(config)
+    stability = reg_stability.StabilityConfig(**ivn["stability"])
+    reg_stability._validate_stability_config(stability, has_poi=False)
+    return RegistrationPreset(
+        data["default_mode"], config,
+        {**ivn["triplet"], **data["bsr_observations"]["triplet"]},
+        ivn["crown"], stability,
+        reg_init_triplet._require_pos(ivn["surface_match_radius_mm"], "surface_match_radius_mm"),
+        reg_init_triplet._require_pos(ivn["crown_mask_match_radius_mm"], "crown_mask_match_radius_mm"),
+        data["preset_source"],
+    )
+
+
+def _pairs(ios: Any, cbct: Any, *, minimum: int, name: str) -> Mesh:
+    source = reg._validate_points(ios, f"{name} IOS", min_count=minimum)
+    target = reg._validate_points(cbct, f"{name} CBCT", min_count=minimum)
+    if source.shape != target.shape:
+        raise reg.RegistrationError(f"{name}: số điểm IOS và CBCT phải bằng nhau")
+    for points in (source, target):
+        if len(np.unique(points, axis=0)) != len(points):
+            raise reg.RegistrationError(f"{name}: có điểm trùng")
+    return source, target
+
+
+def fit_landmark_pairs(ios: Any, cbct: Any, config: reg.RegistrationConfig) -> Mesh:
+    source, target = _pairs(ios, cbct, minimum=config.min_landmark_pairs, name="Landmark khớp")
+    if min(reg._landmark_spread_ratio(source), reg._landmark_spread_ratio(target)) < config.min_landmark_spread_ratio:
+        raise reg.RegistrationError("Landmark khớp suy biến hoặc gần thẳng hàng")
+    return source, target
+
+
+def _checked_pose(pose: np.ndarray) -> np.ndarray:
+    mat = np.asarray(pose, dtype=np.float64)
+    if not np.all(np.isfinite(mat)):
+        raise frames.FrameError("Tư thế đăng ký chứa NaN hoặc Inf")
+    frames.assert_rigid(mat, tol=1e-9, name="transform_ios_to_cbct")
+    return mat
+
+
+def manual_transform(
+    base_pose: np.ndarray,
+    translation_mm: Sequence[float],
+    rotation_deg: Sequence[float],
+    pivot_lps: Sequence[float],
+) -> np.ndarray:
+    """Xoay quanh mốc đích (LPS cố định, lần lượt X/Y/Z), rồi dịch trong CBCT_LPS."""
+    base = _checked_pose(base_pose)
+    values = np.asarray([translation_mm, rotation_deg, pivot_lps], dtype=np.float64)
+    if values.shape != (3, 3) or not np.all(np.isfinite(values)):
+        raise reg.RegistrationError("Dịch, xoay và tâm xoay phải là 3-vector hữu hạn")
+    translation, angles, pivot = values
+    delta = np.eye(4)
+    rotation = Rotation.from_euler("xyz", angles, degrees=True).as_matrix()
+    delta[:3, :3] = rotation
+    delta[:3, 3] = pivot - rotation @ pivot + translation
+    frames.assert_rigid(delta, name="manual_delta_lps")
+    return _checked_pose(delta @ base)
+
+
+def _triplet_seed(ios: Mesh, target: Mesh, preset: RegistrationPreset) -> np.ndarray:
+    points = []
+    for vertices, faces in (ios, target):
+        normals = reg._compute_vertex_normals(vertices, faces)
+        valid = np.linalg.norm(normals, axis=1) > 1e-9
+        points.extend((vertices[valid], normals[valid]))
+    result = reg_init_triplet.triplet_initial_pose(*points, **preset.triplet)
+    if not result.ok:
+        raise reg.RegistrationError(f"Triplet không tìm được tư thế đủ tin cậy ({result.reason}). Chọn landmark + ICP.")
+    return _checked_pose(result.transform)
+
+
+@dataclass(frozen=True)
+class RegistrationQC:
+    registration: reg.RegistrationResult
+    fit_rms_mm: float
+    surface: reg_metrics.SurfaceDistanceStats
+    stability: reg_stability.StabilityReport
+    failed_checks: tuple[str, ...]
+    mode: str
+    user_edited: bool
+    preset_source: str
+    requires_doctor_confirmation: bool = True
+
+    @property
+    def status(self) -> str:
+        return "QC_FAILED" if self.failed_checks else "AWAITING_DOCTOR_CONFIRMATION"
+
+
+def evaluate_registration(
+    ios_mesh: Mesh,
+    cbct_mesh: Mesh,
+    fit_ios: np.ndarray,
+    fit_cbct: np.ndarray,
+    *,
+    preset: RegistrationPreset,
+    mode: Optional[str] = None,
+    eval_ios: Optional[np.ndarray] = None,
+    eval_cbct: Optional[np.ndarray] = None,
+    reference_tooth_count: Optional[int] = None,
+    crown_vertex_mask: Optional[np.ndarray] = None,
+    fixed_pose: Optional[np.ndarray] = None,
+    user_edited: bool = False,
+) -> RegistrationQC:
+    """Run the selected registration or recompute all QC at the exact manual pose."""
+    mode = preset.default_mode if mode is None else mode
+    if mode not in MODES:
+        raise reg.RegistrationError(f"Chế độ đăng ký không hợp lệ: {mode}")
+    fit_ios, fit_cbct = fit_landmark_pairs(fit_ios, fit_cbct, preset.registration)
+    if eval_ios is not None or eval_cbct is not None:
+        eval_ios, eval_cbct = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
+        if np.any((fit_ios[:, None] == eval_ios).all(axis=2)) or np.any((fit_cbct[:, None] == eval_cbct).all(axis=2)):
+            raise reg.RegistrationError("Landmark kiểm định phải độc lập với landmark khớp")
+    if ios_mesh is None or cbct_mesh is None:
+        raise reg.RegistrationError("Thiếu lưới IOS hoặc bề mặt CBCT")
+    ios = reg._validate_mesh(*ios_mesh, "ios")
+    target = reg._validate_mesh(*cbct_mesh, "cbct")
+    kwargs = dict(
+        fit_landmarks_ios=fit_ios, fit_landmarks_cbct=fit_cbct,
+        eval_landmarks_ios=eval_ios, eval_landmarks_cbct=eval_cbct,
+        config=preset.registration, reference_tooth_count=reference_tooth_count,
+    )
+    if fixed_pose is not None:
+        kwargs["fixed_transform_ios_to_cbct"] = _checked_pose(fixed_pose)
+    elif mode == "triplet":
+        kwargs["initial_transform_ios_to_cbct"] = _triplet_seed(ios, target, preset)
+
+    qc_mesh = ios
+    actual_mode = mode
+    if mode == "crown":
+        crown = reg_crown.register_ios_to_cbct_crowns(
+            *ios, target, crown_vertex_mask=crown_vertex_mask, **preset.crown, **kwargs,
+        )
+        result = crown.result
+        actual_mode = crown.provenance["registration_mode"]
+        if crown.used_crown_mask:
+            qc_mesh = reg_crown.crown_submesh(*ios, crown_vertex_mask)
+    else:
+        result = reg.register_ios_to_cbct(*ios, target, **kwargs)
+
+    pose = _checked_pose(result.transform_ios_to_cbct)
+    fit_rms = reg._rms_distance(frames.apply(pose, fit_ios), fit_cbct)
+    surface = reg_metrics.surface_distance_stats(qc_mesh[0], pose, target[0],
+                                                 match_radius_mm=preset.surface_match_radius_mm)
+    stability = reg_stability.check_registration_stability(*qc_mesh, *target, pose, config=preset.stability)
+    failed = [gate for gate in result.gate.failed_gates if gate != reg.FIXED_POSE_REQUIRES_STABILITY]
+    if result.heldout_tre_mm is None and "heldout_tre_mm" not in failed:
+        failed.append("heldout_tre_mm")
+    if reference_tooth_count is None:
+        failed.append("reference_tooth_count")
+    if surface.rms_mm is None:
+        failed.append("surface_distance_unavailable")
+    failed.extend(stability.reasons)
+    if stability.n_converged != stability.n_starts:
+        failed.append("stability_not_converged")
+    return RegistrationQC(result, fit_rms, surface, stability, tuple(failed), actual_mode,
+                          user_edited or fixed_pose is not None, preset.preset_source)
+
+
+def volume_from_bundle(bundle: Any) -> Volume:
+    data = getattr(bundle, "volume_data", None)
+    affine = np.asarray(getattr(bundle, "volume_affine_lps", None), dtype=np.float64)
+    if data is None or affine.shape != (4, 4):
+        raise reg.RegistrationError("Thiếu volume CBCT hoặc affine IJK→LPS")
+    vol = Volume(data, affine, tuple(np.linalg.norm(affine[:3, :3], axis=0)), "")
+    reg._validate_volume(vol)
+    return vol
+
+
+def cbct_surface_from_volume(volume: Volume, ios: Mesh, fit_ios: np.ndarray, fit_cbct: np.ndarray) -> Mesh:
+    """Lưới men răng trong ROI: ngưỡng theo landmark của ivn.reg, isosurface VTK."""
+    import vtk
+    from vtk.util import numpy_support
+
+    ios_v, _ = reg._validate_mesh(*ios, "ios")
+    affine, spacing = reg._validate_volume(volume)
+    seed = _checked_pose(reg._kabsch_se3(fit_ios, fit_cbct))
+    anchors = np.vstack((fit_cbct, frames.apply(seed, ios_v)))
+    roi, roi_affine = reg._crop_volume_roi(volume, affine, anchors, margin_mm=reg._VOLUME_ROI_MARGIN_MM)
+    estimate = reg._estimate_iso_and_metal_mask(roi, roi_affine, spacing, fit_cbct, None)
+    if estimate is None:
+        raise reg.RegistrationError("Không tách được bề mặt men răng quanh các landmark CBCT")
+    iso, enamel, _, metal, valid = estimate
+    smooth = gaussian_filter(np.where(metal, enamel, roi),
+                             sigma=reg._VOLUME_SMOOTH_SIGMA_MM / np.asarray(spacing)[::-1])
+    image = vtk.vtkImageData()
+    image.SetDimensions(*reversed(roi.shape))
+    image.GetPointData().SetScalars(numpy_support.numpy_to_vtk(smooth.ravel(), deep=True))
+    contour = vtk.vtkFlyingEdges3D()
+    contour.SetInputData(image)
+    contour.ComputeNormalsOff()
+    contour.SetValue(0, iso)
+    contour.Update()
+    poly = contour.GetOutput()
+    if not poly.GetNumberOfPolys():
+        raise reg.RegistrationError("Không tìm thấy bề mặt CBCT trong ROI")
+    ijk = numpy_support.vtk_to_numpy(poly.GetPoints().GetData())
+    faces = numpy_support.vtk_to_numpy(poly.GetPolys().GetConnectivityArray()).reshape(-1, 3)
+    # Loại tam giác cắt qua halo kim loại để phép đo bề mặt không lấy lõi kim loại làm đích.
+    usable = map_coordinates(valid, ijk.T[::-1], order=0, mode="constant", cval=0)
+    faces = faces[usable[faces].all(axis=1)]
+    used, indices = np.unique(faces, return_inverse=True)
+    points = ijk[used] @ roi_affine[:3, :3].T + roi_affine[:3, 3]
+    return reg._validate_mesh(points, indices.reshape(-1, 3), "cbct")
+
+
+def crown_mask_from_cbct(
+    tooth_mask: np.ndarray, volume: Volume, ios_vertices: np.ndarray, seed_pose: np.ndarray, radius_mm: float,
+) -> np.ndarray:
+    """Chiếu nhãn răng CBCT lên đỉnh IOS ở tư thế khởi tạo để chọn thân răng."""
+    from scipy.ndimage import binary_dilation
+
+    mask = np.asarray(tooth_mask)
+    if mask.dtype != bool or mask.shape != volume.data.shape:
+        raise reg.RegistrationError("Mặt nạ răng phải là mảng bool chung lưới với CBCT")
+    posed = frames.apply(_checked_pose(seed_pose), ios_vertices)
+    volume_roi, crop_aff = reg._crop_volume_roi(volume, volume.affine, posed, margin_mm=radius_mm)
+    offset = np.rint(volume.lps_to_index(crop_aff[:3, 3])[0]).astype(int)
+    # Cắt mặt nạ cùng ROI, không tạo mảng dilation trên toàn volume.
+    i, j, k = offset
+    nk, nj, ni = volume_roi.shape
+    roi = mask[k:k + nk, j:j + nj, i:i + ni]
+    if not roi.any():
+        raise reg.RegistrationError("Mặt nạ răng rỗng trong ROI của IOS")
+    halo = reg._build_ellipsoid_struct(volume.spacing, radius_mm)
+    expanded = binary_dilation(roi, structure=halo)
+    ijk = volume.lps_to_index(posed) - offset
+    return map_coordinates(expanded, ijk.T[::-1], order=0, mode="constant", cval=0)
+
+
+def register_reg_step(session: Any) -> None:
+    """Bật adapter Bước 4 trên ShellSession, giữ nguyên ReviewGraph."""
+    session.registration_enabled = True
