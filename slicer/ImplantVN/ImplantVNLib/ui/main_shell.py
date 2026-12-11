@@ -85,6 +85,7 @@ class ImplantVNShellView:
         self.canal_panel: Any = None  # A10-03
         self.reg_panel: Any = None  # A10-05
         self.sinus_panel: Any = None  # A10-08
+        self.xnav_export_button: Any = None  # A11-12
         self.guide_export_panel: Any = None  # A10-06
         self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
@@ -250,6 +251,11 @@ class ImplantVNShellView:
             export_btn.clicked.connect(lambda _c=False: self._on_export_pdf())
             layout.addWidget(export_btn)
             self._edit_controls.append(export_btn)
+            xnav_btn = qt.QPushButton("Xuất XNav (NGHIÊN CỨU)")  # A11-12 G02/G05: RESEARCH ONLY, qua cổng duyệt như PDF
+            xnav_btn.clicked.connect(lambda _c=False: self._on_export_xnav())
+            layout.addWidget(xnav_btn)
+            self._edit_controls.append(xnav_btn)
+            self.xnav_export_button = xnav_btn
         if step.index == 7:  # A10-01: chỉnh tay implant (panel riêng ở ui/implant_edit.py)
             self.implant_edit_panel = ImplantEditPanel(
                 self.session, self._actor_id, self.refresh, on_commit=self._on_implant_commit
@@ -454,6 +460,15 @@ class ImplantVNShellView:
             dest = Path.home() / "ImplantVN_demo_reports"
             out = self.session.export_demo_report(dest, self._actor_id())
             self._set_status(f"Đã xuất PDF: {out}")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+
+    def _on_export_xnav(self) -> None:
+        try:
+            dest = Path.home() / "ImplantVN_demo_reports"
+            out = self.session.export_xnav_research(dest, self._actor_id())
+            folder = next(iter(out.values())).parent
+            self._set_status(f"Đã xuất XNav NGHIÊN CỨU (RESEARCH ONLY, không dùng dẫn đường): {folder}")
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
 

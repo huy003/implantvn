@@ -228,6 +228,29 @@ class ShellSession:
         shutil.copy2(self.demo_bundle.pdf_path, out)
         return out
 
+    def export_xnav_research(self, dest_dir: Path, actor: str) -> Dict[str, Path]:
+        """G02/G05: xuất gói XNav NGHIÊN CỨU (RESEARCH ONLY) của implant đã chọn; cùng cổng duyệt như xuất PDF."""
+        if self.demo_bundle is None:
+            raise WorkflowGateError("Chưa nạp ca demo")
+        if self.is_real_case():
+            raise WorkflowGateError("Ca mẫu thật chưa có kế hoạch implant đã duyệt: Bước 9 đang khóa vì thiếu dữ liệu")
+        if is_ai_actor(actor):
+            raise WorkflowGateError("Cần mã bác sĩ để xuất XNav nghiên cứu")
+        if self.plan_is_hand_edited():
+            raise WorkflowGateError("Vị trí implant đã được bác sĩ chỉnh tay: gói XNav dựng từ đề xuất AI gốc, không xuất")
+        if not self.gate.can_export_report():
+            raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất XNav nghiên cứu")
+        from ivn.xnav_case_export import export_xnav_research
+
+        b = self.demo_bundle
+        imp = b.selected_implant
+        return export_xnav_research(
+            Path(dest_dir) / f"XNav_RESEARCH_ONLY_{b.case_key}", case_id=b.case_id, site_fdi=b.site_fdi,
+            volume=b.volume_data, implant_id=b.selected_option_id, platform_lps=imp.platform_lps, axis_lps=imp.axis_lps,
+            diameter_mm=imp.diameter_mm, length_mm=imp.length_mm, catalog_ref=imp.catalog_ref,
+            image_affine_lps=b.volume_affine_lps,
+        )
+
     def disclaimer(self) -> str:
         return CLINICAL_DISCLAIMER_VI
 

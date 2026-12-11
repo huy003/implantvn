@@ -516,3 +516,30 @@ def test_decision_panel_rebind_leaves_single_panel_with_new_case(
     assert len(live()) == 1
     assert "R16" in panel.presenter.context.decision_config.version
     assert panel.context.case_id == bundles["r16"].case_id
+
+
+def test_step7_shows_catalog_ref_and_vns_provenance(bundles: Dict[str, DemoCaseBundle]) -> None:
+    """A11-12: Bước 7 hiển thị ref catalog được chọn + provenance VNS (số lượt đo, giây), nhãn ESTIMATED."""
+    for key, ref in (("r46", "SYNTH-3.0x10.0"), ("r16", "SYNTH-3.5x8.5")):
+        pv = bundles[key].planning_provenance
+        assert pv["refine"]["method"] == "bsr_vns" and pv["catalog_select"]["selected_ref"] == ref
+        text = "\n".join(step_lines(bundles[key], 7))
+        assert ref in text and "lượt đo" in text and "ESTIMATED" in text and "bsr_vns" in text
+
+
+def test_xnav_research_export_goes_through_review_gate(bundles: Dict[str, DemoCaseBundle], tmp_path: Path) -> None:
+    b = bundles["r46"]
+    session = ShellSession()
+    session.load_demo_bundle(b)
+    with pytest.raises(WorkflowGateError):
+        session.export_xnav_research(tmp_path, "bs_demo")
+    _approve_all(session, 8)
+    with pytest.raises(WorkflowGateError):
+        session.export_xnav_research(tmp_path, "bs_demo")
+    session.gate.approve_step(9, actor="bs_demo")
+    with pytest.raises(WorkflowGateError):
+        session.export_xnav_research(tmp_path, "ai")
+    assert not any(tmp_path.iterdir())
+    out = session.export_xnav_research(tmp_path, "bs_demo")
+    assert out and all(p.is_file() for p in out.values())
+    assert all("RESEARCH_ONLY" in p.name for p in out.values())

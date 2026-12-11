@@ -19,6 +19,7 @@ T_LOAD = "ca demo (phantom"
 T_REVIEW = "B\u1eaft \u0111\u1ea7u r\u00e0 so\u00e1t"
 T_APPROVE = "Duy\u1ec7t b\u01b0\u1edbc n\u00e0y"
 T_EXPORT = "Xu\u1ea5t b\u00e1o c\u00e1o PDF"
+T_XNAV = "Xu\u1ea5t XNav (NGHI\u00caN C\u1ee8U)"  # A11-12
 T_PANEL_APPROVE = "Duy\u1ec7t (Approve)"
 T_DONE = "[\u0110\u00e3 duy\u1ec7t]"
 T_SELECT = "Ch\u1ecdn"
@@ -160,6 +161,11 @@ def run_case(ck, key, tmp_home):
             if st.startswith("BLOCKED"):
                 raise AssertionError("xuat PDF: " + _ascii(st))
             ck.notes.append("PDF[%s]: %s" % (key, _ascii(st)))
+            ck.click(ck.find_btn(page, T_XNAV))  # A11-12: xuat XNav NGHIEN CUU qua cung cong duyet
+            st = ck.status()
+            if st.startswith("BLOCKED") or "RESEARCH ONLY" not in st:
+                raise AssertionError("xuat XNav: " + _ascii(st))
+            ck.notes.append("XNAV[%s]: %s" % (key, _ascii(st)))
     for step in range(1, 10):
         if T_DONE not in ck.step_text(step):
             raise AssertionError("buoc %d chua [Da duyet]: %s" % (step, _ascii(ck.step_text(step))))

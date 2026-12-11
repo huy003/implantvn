@@ -1,0 +1,12 @@
+{
+  "preset_id": "planning_demo_synthetic",
+  "preset_source": "synthetic_demo",
+  "requires_doctor_confirmation": true,
+  "status_label": "ESTIMATED",
+  "disclaimer_vi": "Kích thước implant kế hoạch của CA DEMO PHANTOM TỔNG HỢP (khớp phương án tham chiếu của demo). KHÔNG phải số đo lâm sàng. Ca thật: bác sĩ nhập kích thước kế hoạch; thiếu kích thước thì chọn catalog là UNKNOWN. RESEARCH ONLY.",
+  "dossier": "docs/knowledge/K24.md §3; tests/e2e/test_e2e_full_chain.py (phương án tham chiếu demo)",
+  "values": {
+    "planned_size.fdi46": {"value": {"diameter_mm": 3.0, "length_mm": 10.0}, "unit": "mm", "source": "demo R46: phương án tham chiếu SYNTH-3.0x10.0", "level": "synthetic"},
+    "planned_size.fdi16": {"value": {"diameter_mm": 3.5, "length_mm": 8.5}, "unit": "mm", "source": "demo R16: phương án tham chiếu SYNTH-3.5x8.5", "level": "synthetic"}
+  }
+}

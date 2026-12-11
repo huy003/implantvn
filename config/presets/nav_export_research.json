@@ -1,0 +1,11 @@
+{
+  "preset_id": "nav_export_research",
+  "preset_source": "ivn_assumption",
+  "requires_doctor_confirmation": true,
+  "status_label": "ESTIMATED",
+  "disclaimer_vi": "RESEARCH ONLY - NOT FOR CLINICAL USE. Phép tương đương hệ tọa độ bệnh nhân BSP <-> CBCT_LPS CHƯA giải mã (K22 §8) nên image_position là GIẢ ĐỊNH ghi rõ trong tệp; tệp KHÔNG phải XNav/XGuide/Mininavident hợp lệ và không dùng để dẫn đường.",
+  "dossier": "docs/knowledge/K22.md §3/§8; ivn/nav_export.py (xnav_export_dict, mininavident_style_tar)",
+  "values": {
+    "xnav.image_position_mm": {"value": [0.0, 0.0, 0.0], "unit": "mm", "source": "GIẢ ĐỊNH ImplantVN (tịnh tiến không); bộ phân tích BSP cộng imageposition vào origin, tương đương với CBCT_LPS chưa giải mã", "level": "giả định, chưa kiểm"}
+  }
+}
