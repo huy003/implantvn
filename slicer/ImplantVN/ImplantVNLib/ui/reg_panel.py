@@ -1,0 +1,448 @@
+"""Bước 4 trong Slicer: đặt cặp mốc, xem tư thế IOS và kiểm tra QC."""
+from __future__ import annotations
+
+from functools import partial
+from typing import Any, Callable
+
+import numpy as np
+
+from ivn import frames, reg, reg_init_triplet, reg_metrics
+from ivn.review import ReviewError
+from ..logic import mrml_bridge as mrml
+from ..logic import reg_step as step
+from ..logic.workflow_gate import assert_human_clinician
+
+_MODES = ("Bộ ba BSR + ICP", "Landmark + ICP", "Thân răng + ICP")
+_LISTS = ("Khớp trên IOS", "Khớp trên CBCT", "Kiểm định trên IOS", "Kiểm định trên CBCT")
+_QC_ERRORS = (ValueError, RuntimeError, OSError, TypeError, KeyError, reg.RegistrationError,
+              frames.FrameError, reg_init_triplet.TripletInitError, reg_metrics.SurfaceMetricsError,
+              np.linalg.LinAlgError, ReviewError)
+
+
+def _distance(value: Any) -> str:
+    return "chưa đo được" if value is None else f"{value:.3f} mm"
+
+
+class RegistrationPanel:
+    def __init__(self, session: Any, actor_id: Callable[[], str], shell_refresh: Callable[[], None]) -> None:
+        import qt
+
+        self.session = session
+        self._actor_id = actor_id
+        self._shell_refresh = shell_refresh
+        self._bundle = None
+        self._markup_nodes = []
+        self._transform_node = None
+        self._model = None
+        self._model_name = None
+        self._mesh_index = 0
+        self._base_pose = None
+        self._preview_pose = None
+        self._target = None
+        self._crown_mask = None
+        self._need_surface = True
+        self._updating = False
+        self._scene_observer = None
+
+        self.widget = qt.QGroupBox("Khớp hàm IOS ↔ CBCT")
+        layout = qt.QVBoxLayout(self.widget)
+        form = qt.QFormLayout()
+        self._mesh = qt.QComboBox()
+        self._mesh.currentIndexChanged.connect(self._select_mesh)
+        form.addRow("Lưới IOS", self._mesh)
+        self._mode = qt.QComboBox()
+        for label in _MODES:
+            self._mode.addItem(label)
+        self._mode.currentIndexChanged.connect(self._change_mode)
+        form.addRow("Cách khớp", self._mode)
+        self._tooth_count = qt.QSpinBox()
+        self._tooth_count.setRange(0, 32)
+        self._tooth_count.setSpecialValueText("Chưa nhập")
+        self._tooth_count.valueChanged.connect(self._landmarks_changed)
+        form.addRow("Số răng tham chiếu", self._tooth_count)
+        layout.addLayout(form)
+
+        grid = qt.QGridLayout()
+        for index, label in enumerate(_LISTS):
+            button = qt.QPushButton(f"Đặt mốc {label.lower()}")
+            button.clicked.connect(partial(self._place, index))
+            grid.addWidget(button, index // 2, index % 2)
+        for index, label in ((0, "Xóa cặp khớp cuối"), (2, "Xóa cặp kiểm định cuối")):
+            button = qt.QPushButton(label)
+            button.clicked.connect(partial(self._remove_pair, index))
+            grid.addWidget(button, 2, index // 2)
+        layout.addLayout(grid)
+        help_text = qt.QLabel("Đặt mốc theo cùng thứ tự ở hai bên. Kéo mốc để sửa. "
+                              "Đặt mốc kiểm định riêng để đo TRE.")
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        self._count = qt.QLabel("")
+        layout.addWidget(self._count)
+
+        run = qt.QPushButton("Chạy khớp IOS ↔ CBCT")
+        run.clicked.connect(self._run)
+        layout.addWidget(run)
+
+        self._manual = qt.QGroupBox("Tinh chỉnh tay theo trục LPS, xoay quanh tâm mốc CBCT")
+        manual_layout = qt.QGridLayout(self._manual)
+        self._axes = []
+        for i, label in enumerate(("dx (mm)", "dy (mm)", "dz (mm)", "rx (°)", "ry (°)", "rz (°)")):
+            field = qt.QDoubleSpinBox()
+            field.setDecimals(2)
+            field.setSingleStep(0.1 if i < 3 else 1.0)
+            bounds = 1000.0 if i < 3 else 180.0
+            field.setRange(-bounds, bounds)
+            field.setKeyboardTracking(False)
+            field.valueChanged.connect(self._manual_changed)
+            self._axes.append(field)
+            manual_layout.addWidget(qt.QLabel(label), 2 * (i // 3), i % 3)
+            manual_layout.addWidget(field, 2 * (i // 3) + 1, i % 3)
+        reset = qt.QPushButton("Đặt lại tinh chỉnh")
+        reset.clicked.connect(self._reset_manual)
+        manual_layout.addWidget(reset, 4, 0, 1, 3)
+        layout.addWidget(self._manual)
+
+        self._status = qt.QLabel("Chọn lưới IOS để bắt đầu.")
+        self._status.setWordWrap(True)
+        layout.addWidget(self._status)
+        self._timer = qt.QTimer(self.widget)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(120)
+        self._timer.timeout.connect(self._recheck_pose)
+        try:
+            self._preset = step.load_registration_preset()
+            self._mode.setCurrentIndex(step.MODES.index(self._preset.default_mode))
+        except _QC_ERRORS as exc:
+            self._preset = None
+            self._show_error(exc)
+        self.widget.destroyed.connect(self.clear_scene)
+
+    def _enabled(self) -> bool:
+        return (self.session.is_real_case() and self.session.current_step == 4
+                and self.session.step_available(4) and self.session.layers.mode == "clinician")
+
+    def _actor(self) -> str:
+        if not self._enabled():
+            raise reg.RegistrationError("Cần mở Bước 4 trong chế độ Bác sĩ")
+        return assert_human_clinician(self._actor_id(), action="đăng ký IOS")
+
+    def refresh(self) -> None:
+        bundle = self.session.demo_bundle
+        if bundle is not self._bundle:
+            self.clear_scene()
+            self._bundle = bundle
+            self._mesh.blockSignals(True)
+            self._mesh.clear()
+            self._mesh.addItem("Chọn lưới IOS của hàm đang khớp")
+            if self.session.is_real_case():
+                for mesh in bundle.meshes:
+                    self._mesh.addItem(mesh.name)
+            self._mesh.blockSignals(False)
+            self._tooth_count.blockSignals(True)
+            self._tooth_count.setValue(0)
+            self._tooth_count.blockSignals(False)
+            if self._preset is not None:
+                self._status.setText("Chọn lưới IOS để bắt đầu.")
+        enabled = self._enabled()
+        self.widget.setVisible(self.session.is_real_case())
+        self.widget.setEnabled(enabled and self._preset is not None)
+        self._manual.setEnabled(self._base_pose is not None)
+        approved = self.session.gate.graph.a["registration"].state == "approved"
+        for node in self._markup_nodes:
+            node.SetLocked(not enabled)
+            node.GetDisplayNode().SetVisibility(enabled)
+        self._display_pose(self._preview_pose if enabled or approved else None)
+
+    def clear_scene(self, *_args: Any) -> None:
+        self._timer.stop()
+        self._display_pose(None)
+        if self._scene_observer is not None:
+            import slicer
+
+            slicer.mrmlScene.RemoveObserver(self._scene_observer)
+            self._scene_observer = None
+        for node in [*self._markup_nodes, self._transform_node]:
+            if node is not None and node.GetScene() is not None:
+                node.GetScene().RemoveNode(node)
+        self._markup_nodes = []
+        self._transform_node = self._model = self._model_name = None
+        self._mesh_index = 0
+        self._drop_pose()
+        self._count.setText("")
+
+    def _drop_pose(self) -> None:
+        self._base_pose = self._preview_pose = self._target = self._crown_mask = None
+        self._need_surface = True
+        self._zero_axes()
+        self._manual.setEnabled(False)
+
+    def _invalidate(self, actor: str, *, user_edit: bool) -> None:
+        self.session.registration_qc = None
+        gate = self.session.gate
+        art = gate.graph.a["registration"]
+        if art.state in ("approved", "under_review", "rejected", "superseded"):
+            if user_edit:
+                gate.mark_clinician_edited("registration", actor, note="Hiệu chỉnh đăng ký IOS")
+            else:
+                gate.mark_ai_regenerated("registration")
+
+    def _select_mesh(self, index: int) -> None:
+        if not self._enabled():
+            return
+        try:
+            actor = self._actor()
+            self._invalidate(actor, user_edit=True)
+            self.clear_scene()
+            if index == 0:
+                return
+            import slicer
+
+            refs = self.session.demo_scene
+            if refs is None or index > len(refs.mesh_nodes):
+                raise reg.RegistrationError("Thiếu lưới IOS trong cảnh Slicer")
+            if refs.volume_node is None or refs.volume_node.GetParentTransformNode() is not None:
+                raise reg.RegistrationError("Cần volume CBCT ở hệ chuẩn của ca")
+            self._model = refs.mesh_nodes[index - 1]
+            if self._model.GetParentTransformNode() is not None:
+                self._model = None
+                raise reg.RegistrationError("Lưới IOS đã có transform trong cảnh Slicer")
+            self._model_name = self._model.GetName()
+            self._mesh_index = index
+            self._transform_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode", "Đăng ký IOS nháp")
+            self._scene_observer = slicer.mrmlScene.AddObserver(slicer.mrmlScene.StartCloseEvent, self._scene_closing)
+            for idx, label in enumerate(_LISTS):
+                node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", label)
+                node.SetControlPointLabelFormat(f"{label} %d")
+                if idx % 2 == 0:
+                    node.SetAndObserveTransformNodeID(self._transform_node.GetID())
+                node.CreateDefaultDisplayNodes()
+                self._markup_nodes.append(node)
+                for event in (node.PointModifiedEvent, node.PointAddedEvent, node.PointRemovedEvent):
+                    node.AddObserver(event, partial(self._landmarks_changed, fit=idx < 2))
+            self._show_counts()
+            self._status.setText("Đặt mốc khớp trên IOS và CBCT.")
+        except _QC_ERRORS as exc:
+            self._show_error(exc)
+            self._mesh.blockSignals(True)
+            self._mesh.setCurrentIndex(self._mesh_index)
+            self._mesh.blockSignals(False)
+
+    def _scene_closing(self, *_args: Any) -> None:
+        self._timer.stop()
+        self._invalidate("", user_edit=False)
+        self._markup_nodes = []
+        self._model = self._transform_node = None
+        self._mesh_index = 0
+        self._drop_pose()
+        self._mesh.blockSignals(True)
+        self._mesh.setCurrentIndex(0)
+        self._mesh.blockSignals(False)
+
+    def _change_mode(self, *_args: Any) -> None:
+        if not self._enabled():
+            return
+        try:
+            self._invalidate(self._actor(), user_edit=True)
+            self._status.setText("Chạy lại với chế độ đã chọn.")
+        except _QC_ERRORS as exc:
+            self._invalidate("", user_edit=False)
+            self._show_error(exc)
+        self._timer.stop()
+        self._drop_pose()
+        self._display_pose(None)
+
+    def _place(self, index: int, *_args: Any) -> None:
+        try:
+            self._actor()
+            if not self._markup_nodes:
+                raise reg.RegistrationError("Chọn lưới IOS trước khi đặt mốc")
+            import slicer
+
+            node = self._markup_nodes[index]
+            logic = slicer.modules.markups.logic()
+            logic.SetActiveList(node)
+            if not logic.StartPlaceMode(False):
+                raise reg.RegistrationError("Slicer chưa mở được chế độ đặt mốc")
+        except _QC_ERRORS as exc:
+            self._show_error(exc)
+
+    def _remove_pair(self, index: int, *_args: Any) -> None:
+        try:
+            self._actor()
+            if self._markup_nodes:
+                nodes = self._markup_nodes[index:index + 2]
+                last = max(node.GetNumberOfControlPoints() for node in nodes) - 1
+                for node in nodes:
+                    if node.GetNumberOfControlPoints() > last >= 0:
+                        node.RemoveNthControlPoint(last)
+        except _QC_ERRORS as exc:
+            self._show_error(exc)
+
+    def _points(self, index: int) -> np.ndarray:
+        node = self._markup_nodes[index]
+        points = []
+        for i in range(node.GetNumberOfControlPoints()):
+            if node.GetNthControlPointPositionStatus(i) != node.PositionDefined:
+                raise reg.RegistrationError("Có mốc chưa được đặt xong")
+            position = [0.0, 0.0, 0.0]
+            node.GetNthControlPointPosition(i, position)
+            points.append(position)
+        return mrml.points_ras_to_lps(points) if points else np.empty((0, 3))
+
+    def _show_counts(self) -> None:
+        if self._markup_nodes:
+            a, b, c, d = (node.GetNumberOfControlPoints() for node in self._markup_nodes)
+            self._count.setText(f"Mốc IOS / CBCT ({a} / {b} khớp, {c} / {d} kiểm định)")
+
+    def _landmarks_changed(self, *_args: Any, fit: bool = False) -> None:
+        if self._updating or not self._enabled():
+            return
+        self._show_counts()
+        if self._base_pose is not None:
+            if fit:
+                self._need_surface = True
+            self._queue_recheck()
+
+    def _display_pose(self, pose: Any) -> None:
+        if self._model is None or self._model.GetScene() is None:
+            return
+        self._updating = True
+        try:
+            if pose is None:
+                self._model.SetAndObserveTransformNodeID(None)
+                self._model.SetName(self._model_name)
+                mrml.set_linear_transform_from_lps(self._transform_node, np.eye(4))
+            else:
+                mrml.set_linear_transform_from_lps(self._transform_node, pose)
+                self._model.SetAndObserveTransformNodeID(self._transform_node.GetID())
+                approved = self.session.gate.graph.a["registration"].state == "approved"
+                self._model.SetName("IOS đã duyệt" if approved else "IOS đăng ký nháp")
+        finally:
+            self._updating = False
+
+    def _inputs(self) -> tuple:
+        if self._model is None or not self._markup_nodes:
+            raise reg.RegistrationError("Chọn lưới IOS trước")
+        mesh = self._bundle.meshes[self._mesh_index - 1]
+        ios = (mesh.vertices_lps, mesh.faces)
+        fit_ios, fit_cbct = step.fit_landmark_pairs(self._points(0), self._points(1), self._preset.registration)
+        eval_ios, eval_cbct = self._points(2), self._points(3)
+        return ios, fit_ios, fit_cbct, eval_ios if len(eval_ios) else None, eval_cbct if len(eval_cbct) else None
+
+    def _evaluate(self, fixed: bool) -> step.RegistrationQC:
+        ios, fit_ios, fit_cbct, eval_ios, eval_cbct = self._inputs()
+        volume = step.volume_from_bundle(self._bundle)
+        mode = step.MODES[self._mode.currentIndex]
+        if self._need_surface:
+            self._target = step.cbct_surface_from_volume(volume, ios, fit_ios, fit_cbct)
+            if mode == "crown":
+                jaw = "lower" if self._bundle.pathway == "mandible" else "upper"
+                mask = self._bundle.masks.get(f"{jaw}_teeth")
+                if mask is None:
+                    raise reg.RegistrationError("Chế độ thân răng cần mặt nạ răng của đúng hàm")
+                init = reg._fit_initial_kabsch_with_loo(
+                    fit_ios, fit_cbct, min_keep=self._preset.registration.min_landmark_pairs,
+                    min_spread_ratio=self._preset.registration.min_landmark_spread_ratio,
+                )
+                self._crown_mask = step.crown_mask_from_cbct(
+                    mask, volume, ios[0], init, self._preset.crown_mask_match_radius_mm,
+                )
+            self._need_surface = False
+        pose = self._manual_pose(fit_cbct) if fixed else None
+        return step.evaluate_registration(
+            ios, self._target, fit_ios, fit_cbct, preset=self._preset, mode=mode,
+            eval_ios=eval_ios, eval_cbct=eval_cbct, crown_vertex_mask=self._crown_mask,
+            reference_tooth_count=int(self._tooth_count.value) or None, fixed_pose=pose, user_edited=True,
+        )
+
+    def _show_error(self, exc: Exception) -> None:
+        self._status.setText(f"CHƯA ĐẠT · {exc}")
+
+    def _show_result(self, qc: step.RegistrationQC) -> None:
+        self.session.registration_qc = qc
+        result = qc.registration
+        self._preview_pose = result.transform_ios_to_cbct
+        self._display_pose(self._preview_pose)
+        if qc.failed_checks:
+            state = "CHƯA ĐẠT · " + ", ".join(qc.failed_checks)
+        else:
+            state = "Chờ bác sĩ xác nhận và duyệt bước"
+        self._status.setText(
+            f"{state}\n"
+            f"TRE kiểm định {_distance(result.heldout_tre_mm)} · RMS mốc khớp {_distance(qc.fit_rms_mm)}\n"
+            f"RMS khớp bề mặt {_distance(result.surface_rms_mm)} · RMS lân cận {_distance(qc.surface.rms_mm)} "
+            f"({qc.surface.matched_fraction:.0%} điểm khớp)\n"
+            f"Khởi động lại ICP hội tụ {qc.stability.n_converged}/{qc.stability.n_starts} · "
+            f"độ lệch dịch lớn nhất {_distance(qc.stability.max_translation_dev_mm)}\n"
+            f"Chế độ thực tế {qc.mode} · Preset {qc.preset_source} · Bác sĩ đã đặt/sửa mốc"
+        )
+        self._shell_refresh()
+
+    def _run(self, *_args: Any) -> None:
+        try:
+            actor = self._actor()
+            self._timer.stop()
+            self._invalidate(actor, user_edit=False)
+            self._drop_pose()
+            self._display_pose(None)
+            qc = self._evaluate(fixed=False)
+            self._base_pose = qc.registration.transform_ios_to_cbct
+            self.session.gate.mark_clinician_edited("registration", actor, note="Đặt mốc đăng ký IOS")
+            self._show_result(qc)
+            self._manual.setEnabled(True)
+        except _QC_ERRORS as exc:
+            self._show_error(exc)
+
+    def _queue_recheck(self) -> bool:
+        try:
+            self._invalidate(self._actor(), user_edit=True)
+            self._status.setText("Đang kiểm tra lại tư thế đã chỉnh…")
+            self._timer.start()
+            return True
+        except _QC_ERRORS as exc:
+            self._invalidate("", user_edit=False)
+            self._preview_pose = None
+            self._display_pose(None)
+            self._show_error(exc)
+            return False
+
+    def _manual_changed(self, *_args: Any) -> None:
+        if not self._updating and self._base_pose is not None:
+            if self._queue_recheck():
+                try:
+                    self._preview_pose = self._manual_pose(self._points(1))
+                    self._display_pose(self._preview_pose)
+                except _QC_ERRORS as exc:
+                    self._show_error(exc)
+
+    def _manual_pose(self, fit_cbct: np.ndarray) -> np.ndarray:
+        values = [axis.value for axis in self._axes]
+        return step.manual_transform(self._base_pose, values[:3], values[3:], fit_cbct.mean(axis=0))
+
+    def _zero_axes(self) -> None:
+        for axis in self._axes:
+            axis.blockSignals(True)
+            axis.setValue(0.0)
+            axis.blockSignals(False)
+
+    def _reset_manual(self, *_args: Any) -> None:
+        self._zero_axes()
+        self._manual_changed()
+
+    def _recheck_pose(self) -> None:
+        try:
+            self._actor()
+            self._show_result(self._evaluate(fixed=True))
+        except _QC_ERRORS as exc:
+            self._preview_pose = None
+            self._display_pose(None)
+            self._show_error(exc)
+
+
+def attach_reg_panel(shell: Any, layout: Any) -> RegistrationPanel:
+    """Gắn trong nhánh Bước 4 của ImplantVNShellView._build_step_page."""
+    step.register_reg_step(shell.session)
+    panel = RegistrationPanel(shell.session, shell._actor_id, shell.refresh)
+    shell.session.registration_panel = panel
+    layout.addWidget(panel.widget)
+    return panel

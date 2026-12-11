@@ -45,6 +45,9 @@ class RegistrationError(Exception):
     """Lỗi fail-closed khi dữ liệu đầu vào hoặc phép đăng ký không hợp lệ."""
 
 
+FIXED_POSE_REQUIRES_STABILITY = "fixed_pose_requires_stability"
+
+
 @dataclass(frozen=True)
 class RegistrationConfig:
     """Tham số cổng kiểm định chất lượng registration — TẤT CẢ đều BẮT BUỘC.
@@ -1246,16 +1249,22 @@ def _icp_single_sign(
     # Đánh giá chất lượng cuối cùng tại ngưỡng tinh (_ICP_FINAL_MAX_DIST_MM)
     p_end = src_pts @ t_icp[:3, :3].T + t_icp[:3, 3][None, :]
     n_end = src_normals @ t_icp[:3, :3].T
-    dists, idx = tree.query(p_end, k=1)
+    fitness, rms, n_inliers = _score_icp_pose(p_end, n_end, dst_normals, tree, normal_sign)
+    return t_icp, converged and n_inliers >= 6, fitness, rms, n_inliers
+
+
+def _score_icp_pose(
+    points: np.ndarray, normals: np.ndarray, dst_normals: np.ndarray,
+    tree: cKDTree, normal_sign: float,
+) -> tuple[float, float | None, int]:
+    dists, idx = tree.query(points, k=1)
     n_match = normal_sign * dst_normals[idx]
-    cos_ang = np.einsum("ij,ij->i", n_end, n_match)
+    cos_ang = np.einsum("ij,ij->i", normals, n_match)
     inliers = (dists < _ICP_FINAL_MAX_DIST_MM) & (cos_ang >= _MIN_NORMAL_AGREEMENT)
     n_inliers = int(np.sum(inliers))
-    fitness = float(n_inliers) / float(len(src_pts))
+    fitness = float(n_inliers) / float(len(points))
     rms = float(np.sqrt(np.mean(dists[inliers] ** 2))) if n_inliers >= 3 else None
-    if n_inliers < 6:
-        converged = False
-    return t_icp, converged, fitness, rms, n_inliers
+    return fitness, rms, n_inliers
 
 
 def _icp_candidate_rank_key(
@@ -2012,6 +2021,8 @@ def register_ios_to_cbct(
     eval_landmarks_cbct: np.ndarray | None = None,
     reference_tooth_count: int | None = None,
     metal_gray_threshold: float | None = None,
+    initial_transform_ios_to_cbct: np.ndarray | None = None,
+    fixed_transform_ios_to_cbct: np.ndarray | None = None,
 ) -> RegistrationResult:
     """Đăng ký cứng (rigid SE(3)) lưới IOS vào CBCT trong hệ tọa độ ``CBCT_LPS`` (mm).
 
@@ -2029,8 +2040,20 @@ def register_ios_to_cbct(
         metal_gray_threshold: Ngưỡng giá trị xám (trong thang cường độ của ``Volume``) để
             loại vùng kim loại trước khi trích bề mặt. Nếu ``None``, dùng ước lượng thống kê
             bất biến dịch chuyển/tỷ lệ cường độ quanh ``fit_landmarks_cbct`` (không hardcode HU).
+        initial_transform_ios_to_cbct: Tư thế khởi tạo ICP được cung cấp từ bên ngoài.
+        fixed_transform_ios_to_cbct: Chỉ đo các cổng tại tư thế chỉnh tay đã khóa.
+            Chế độ này không chạy ICP và không báo hội tụ ICP. Độ trôi luôn đo so với Kabsch.
     """
     _validate_config(config)
+    if initial_transform_ios_to_cbct is not None and fixed_transform_ios_to_cbct is not None:
+        raise RegistrationError("Chỉ được truyền một tư thế khởi tạo hoặc tư thế cố định")
+    supplied_pose = (fixed_transform_ios_to_cbct if fixed_transform_ios_to_cbct is not None
+                     else initial_transform_ios_to_cbct)
+    if supplied_pose is not None:
+        supplied_pose = np.asarray(supplied_pose, dtype=np.float64)
+        if not np.all(np.isfinite(supplied_pose)):
+            raise RegistrationError("Tư thế đăng ký chứa NaN hoặc Inf")
+        assert_rigid(supplied_pose, tol=1e-9, name="supplied_registration_transform")
 
     metal_thresh: float | None = None
     if metal_gray_threshold is not None:
@@ -2108,7 +2131,8 @@ def register_ios_to_cbct(
     pre_teeth_bad = (ref_teeth is not None) and (ref_teeth < int(config.min_reference_teeth))
 
     if pre_det_bad or pre_scale_bad or pre_pairs_bad or pre_spread_bad or pre_teeth_bad:
-        t_final = _orthonormalize_se3(t_init, name="transform_ios_to_cbct")
+        t_final = (supplied_pose.copy() if fixed_transform_ios_to_cbct is not None
+                   else _orthonormalize_se3(t_init, name="transform_ios_to_cbct"))
         heldout_tre: float | None = None
         if eval_ios is not None and eval_cbct is not None:
             heldout_tre = _rms_distance(apply_transform(t_final, eval_ios), eval_cbct)
@@ -2139,12 +2163,13 @@ def register_ios_to_cbct(
         )
 
     # Tinh chỉnh khởi tạo bằng lọc ngoại lai leave-one-out nếu có dư cặp landmark
-    t_init = _fit_initial_kabsch_with_loo(
+    t_landmark = _fit_initial_kabsch_with_loo(
         fit_ios,
         fit_cbct,
         min_keep=int(config.min_landmark_pairs),
         min_spread_ratio=float(config.min_landmark_spread_ratio),
     )
+    t_init = t_landmark if supplied_pose is None else supplied_pose
 
     # Bước 3: Chuẩn bị bề mặt mục tiêu CBCT (cắt ROI trước nếu là Volume)
     ios_pts_valid = ios_v[valid_ios_mask]
@@ -2196,19 +2221,33 @@ def register_ios_to_cbct(
         spread_ratio = min(intrinsic_spread_ratio, lm_target_extent_ratio)
 
     # Bước 4: ICP point-to-plane hai chiều pháp tuyến kháng ngoại lai (+ multi-start khi cần)
-    t_icp, icp_converged, icp_fitness, surface_rms_mm, normal_sign, icp_tree = _run_dual_winding_icp(
-        ios_pts_init,
-        ios_normals_init,
-        dst_pts,
-        dst_normals,
-        t_init=t_init,
-        fit_ios=fit_ios,
-        fit_cbct=fit_cbct,
-        min_keep=int(config.min_landmark_pairs),
-        min_spread_ratio=float(config.min_landmark_spread_ratio),
-    )
-
-    t_total = _orthonormalize_se3(t_icp @ t_init, name="transform_ios_to_cbct")
+    if fixed_transform_ios_to_cbct is not None:
+        if len(ios_pts_init) < 6 or len(dst_pts) < 6:
+            raise RegistrationError("Không đủ điểm bề mặt để kiểm định tư thế chỉnh tay")
+        icp_tree = cKDTree(dst_pts)
+        scores = []
+        for sign in (1.0, -1.0):
+            fitness, rms, n = _score_icp_pose(ios_pts_init, ios_normals_init, dst_normals, icp_tree, sign)
+            rank = _icp_candidate_rank_key(fitness, rms, False, n)
+            scores.append((rank, (fitness, rms, n, sign)))
+        _, (icp_fitness, surface_rms_mm, n_inliers, normal_sign) = max(scores, key=lambda item: item[0])
+        if n_inliers < 6:
+            surface_rms_mm = None
+        icp_converged = None
+        t_total = t_init.copy()
+    else:
+        t_icp, icp_converged, icp_fitness, surface_rms_mm, normal_sign, icp_tree = _run_dual_winding_icp(
+            ios_pts_init,
+            ios_normals_init,
+            dst_pts,
+            dst_normals,
+            t_init=t_init,
+            fit_ios=fit_ios,
+            fit_cbct=fit_cbct,
+            min_keep=int(config.min_landmark_pairs),
+            min_spread_ratio=float(config.min_landmark_spread_ratio),
+        )
+        t_total = _orthonormalize_se3(t_icp @ t_init, name="transform_ios_to_cbct")
     ios_pts_final = apply_transform(t_total, ios_pts_valid)
     ios_normals_final = ios_normals_valid @ t_total[:3, :3].T
 
@@ -2326,7 +2365,7 @@ def register_ios_to_cbct(
                 estimated_scale = worst_aniso
 
     # Bước 5: Đo drift landmark và TRE trên eval_landmarks_* (chỉ sau khi T_total đã khóa cứng)
-    lm_init_lps = apply_transform(t_init, fit_ios)
+    lm_init_lps = apply_transform(t_landmark, fit_ios)
     lm_final_lps = apply_transform(t_total, fit_ios)
     landmark_drift_mm = _rms_distance(lm_final_lps, lm_init_lps)
 
@@ -2363,6 +2402,8 @@ def register_ios_to_cbct(
         target_coverage_ratio=target_coverage_ratio,
         extra_metrics=extra_gate_metrics,
     )
+    if fixed_transform_ios_to_cbct is not None:
+        gate = GateReport(False, (*gate.failed_gates, FIXED_POSE_REQUIRES_STABILITY), gate.metrics)
 
     return RegistrationResult(
         transform_ios_to_cbct=t_total,
