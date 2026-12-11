@@ -322,7 +322,7 @@ class EditContext:
     def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = ()) -> "EditContext":
         """Dựng từ ``DemoCaseBundle``; tham số đo lấy từ ``bundle.measurement_params`` (config đã duyệt)."""
         if getattr(bundle, "is_real", False):
-            raise PlacementEditError("Ca thật: chưa có đủ dữ liệu (mask/ràng buộc) để chỉnh tay và kiểm tra an toàn")
+            return cls._from_real_bundle(bundle, catalog)
         affine = np.asarray(bundle.volume_affine_lps, dtype=float)
         data = np.asarray(bundle.volume_data, dtype=np.float32)
         spacing = tuple(float(np.linalg.norm(affine[:3, i])) for i in range(3))
@@ -350,6 +350,28 @@ class EditContext:
         for name, val in (("error_budget_mm", ctx.error_budget_mm), ("min_wall_mm", ctx.min_wall_mm), ("bl_dir_lps", ctx.bl_dir_lps)):
             if val is None:
                 ctx.notes.append(f"thiếu tham số đo {name} trong config của ca -> các số đo phụ thuộc báo UNKNOWN")
+        return ctx
+
+    @classmethod
+    def _from_real_bundle(cls, bundle: Any, catalog: Sequence[Any] = ()) -> "EditContext":
+        """Ca THẬT (A9-21): mask AI nháp + KHÔNG có ràng buộc/tham số đo đã duyệt -> mọi số an toàn UNKNOWN.
+
+        Không đặt error_budget/min_wall/ràng buộc thay Owner; verdict luôn UNKNOWN (không gating, không PASS).
+        """
+        if not getattr(bundle, "masks", None):
+            raise PlacementEditError("Ca thật chưa có phân đoạn (chạy scripts/run_real_segmentation.py)")
+        affine = np.asarray(bundle.volume_affine_lps, dtype=float)
+        spacing = tuple(float(np.linalg.norm(affine[:3, i])) for i in range(3))
+        vol = Volume(data=np.asarray(bundle.volume_data, dtype=np.float32), affine=affine, spacing=spacing,
+                     series_uid="ivn-edit-real", provenance={})
+        bone_key = "mandible" if bundle.pathway == "mandible" else "maxilla_skull"
+        masks: Dict[str, LabelMap] = {}
+        for src, dst in ((bone_key, "bone"), ("mandibular_canal", "mandibular_canal")):
+            if src in bundle.masks and np.asarray(bundle.masks[src]).any():
+                masks[dst] = LabelMap(np.asarray(bundle.masks[src], dtype=bool), affine)
+        ctx = cls(volume=vol, masks=masks, graft_bone=None, constraints=(), pathway=str(bundle.pathway),
+                  error_budget_mm=None, min_wall_mm=None, bl_dir_lps=None, catalog=tuple(catalog))
+        ctx.notes.append("ca thật: chưa có config đo/ràng buộc đã duyệt (error_budget_mm, min_wall_mm, ràng buộc) -> số an toàn UNKNOWN")
         return ctx
 
     def catalog_ref_for(self, diameter_mm: float, length_mm: float) -> Optional[str]:

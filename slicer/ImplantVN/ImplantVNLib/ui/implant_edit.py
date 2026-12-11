@@ -241,7 +241,8 @@ class ImplantEditPanel:
         editor = self._ensure_editor()
         if editor is None:
             msg = self._error or (
-                "Chưa nạp ca phantom hoặc ca thật chưa đủ dữ liệu: chưa chỉnh tay được."
+                self.session.locked_message(7) if self.session.is_real_case()
+                else "Chưa nạp ca phantom hoặc ca thật chưa đủ dữ liệu: chưa chỉnh tay được."
             )
             self._set_info(msg)
             for w in self._edit_widgets + [self.undo_btn, self.restore_btn, self.handles_check]:
