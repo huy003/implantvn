@@ -507,7 +507,6 @@ def test_empty_actor_gets_guidance_and_gate_not_called():
     view._status_label = Label()
     real_gate = session.gate
     session.gate = Gate()
-    assert "SYNTHETIC-REVIEWER-1" in ACTOR_REQUIRED_MESSAGE_VI
     assert "AI" not in ACTOR_REQUIRED_MESSAGE_VI
     for txt in ("", "   "):
         view._clinician_input = Inp(txt)
@@ -556,3 +555,18 @@ def test_locked_step_message_names_real_blockers_and_next_hint():
         fn(7)
         assert "Bước 5" in view._status_label.text and "BLOCKED" not in view._status_label.text
     assert session.gate.step_status(7).state != "approved"
+
+
+def test_no_clinician_id_field_default_local_reviewer_still_manual_approve():
+    """Huy 11/12: không còn ô nhập mã; người duyệt mặc định có trong reviewers.json, vẫn phải bấm Duyệt (không tự duyệt)."""
+    from ivn.decision.model import _validate_reviewer
+    from ImplantVNLib.logic.shell_logic import ShellSession
+    from ImplantVNLib.ui.main_shell import LOCAL_CLINICIAN_ID, ImplantVNShellView
+
+    view = ImplantVNShellView(ShellSession())
+    assert view._clinician_input is None
+    assert view._actor_id() == LOCAL_CLINICIAN_ID
+    assert _validate_reviewer(LOCAL_CLINICIAN_ID, err_cls=ValueError, context="t") == LOCAL_CLINICIAN_ID
+    assert view.session.gate.step_status(1).state != "approved"  # không tự duyệt
+    with pytest.raises(Exception):
+        _validate_reviewer("ai", err_cls=ValueError, context="t")

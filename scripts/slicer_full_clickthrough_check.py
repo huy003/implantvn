@@ -14,7 +14,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
-ACTOR = "SYNTHETIC-REVIEWER-1"
+ACTOR = "BAC-SI-TAI-MAY"  # khong con o nhap ma (Huy 11/12)
 T_LOAD = "ca demo (phantom"
 T_REVIEW = "B\u1eaft \u0111\u1ea7u r\u00e0 so\u00e1t"
 T_APPROVE = "Duy\u1ec7t b\u01b0\u1edbc n\u00e0y"
@@ -96,7 +96,7 @@ def run_case(ck, key, tmp_home):
     st = ck.status()
     if st.startswith("BLOCKED"):
         raise AssertionError("nap ca loi: " + _ascii(st))
-    shell._clinician_input.setText(ACTOR)
+    assert shell._actor_id() == ACTOR, "o bac si khong tu chon san: %r" % shell._actor_id()
     ck.pump()
 
     # Negative: duyet Buoc 6 khi Buoc 5 con nhap -> Buoc 7 phai khoa va noi ro Buoc 5.

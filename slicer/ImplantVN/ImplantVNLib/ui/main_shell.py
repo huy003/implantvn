@@ -30,10 +30,10 @@ from .guide_window_panel import GuideWindowPanel
 from .ios_close_panel import IOSClosePanel
 
 
-ACTOR_REQUIRED_MESSAGE_VI = (
-    "Nhập mã bác sĩ vào ô 'Bác sĩ thực hiện' trước khi rà soát/duyệt "
-    "(bản demo: SYNTHETIC-REVIEWER-1)"
-)
+ACTOR_REQUIRED_MESSAGE_VI = "Chưa xác định được người duyệt tại máy — không gọi cổng duyệt."
+# Huy 11/12: bỏ ô nhập mã bác sĩ. Người duyệt = người đang ngồi máy (mã cố định trong config/reviewers.json);
+# cổng duyệt tay từng bước giữ nguyên (người dùng vẫn phải tự bấm Duyệt), AI/agent vẫn bị chặn trong gate.
+LOCAL_CLINICIAN_ID = "BAC-SI-TAI-MAY"
 
 
 class ImplantVNShellView:
@@ -128,11 +128,6 @@ class ImplantVNShellView:
         self._build_session_panel(main_layout)  # A11-09: Lưu/Mở phiên + Hoàn tác/Làm lại CAD (mọi bước)
 
         top_bar = qt.QHBoxLayout()
-        top_bar.addWidget(qt.QLabel("Bác sĩ thực hiện:"))
-        self._clinician_input = qt.QLineEdit()
-        self._clinician_input.setPlaceholderText("Mã bác sĩ (không dùng 'ai'/'agent')")
-        top_bar.addWidget(self._clinician_input)
-
         top_bar.addWidget(qt.QLabel("Chế độ:"))
         self._mode_combo = qt.QComboBox()
         self._mode_combo.addItem("Chế độ Bác sĩ", "clinician")
@@ -411,8 +406,9 @@ class ImplantVNShellView:
             canal_points=canal, sinus_seed=lambda: sinus("seed"), crest_point=lambda: sinus("site"))
 
     def _actor_id(self) -> str:
+        # Ô nhập mã đã bỏ; ``_clinician_input`` chỉ còn để test/script ghi đè người duyệt.
         if self._clinician_input is None:
-            return ""
+            return LOCAL_CLINICIAN_ID
         return str(self._clinician_input.text).strip()
 
     def _require_actor(self) -> Optional[str]:

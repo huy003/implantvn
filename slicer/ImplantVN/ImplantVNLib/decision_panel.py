@@ -266,7 +266,7 @@ def verify_clinician_identity(
     except DecisionPanelError as exc:
         msg = str(exc)
         if "không có trong danh sách người duyệt" in msg:
-            msg += " — bản demo dùng mã SYNTHETIC-REVIEWER-1"
+            msg += " — người duyệt mặc định tại máy: BAC-SI-TAI-MAY"
         return False, msg
     return True, ""
 
@@ -1401,7 +1401,7 @@ class DecisionPanelPresenter:
         except DecisionPanelError as exc:
             msg = str(exc)
             if "không có trong danh sách người duyệt" in msg:
-                msg += " — bản demo dùng mã SYNTHETIC-REVIEWER-1"
+                msg += " — người duyệt mặc định tại máy: BAC-SI-TAI-MAY"
             raise DecisionPanelError(msg) from exc
         if self.review_graph is not None:
             if "approved_plan" not in self.review_graph.a:

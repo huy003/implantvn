@@ -220,8 +220,10 @@ def load_approved_values(
             out.rejected[key] = why
             continue
         by, at = entry.get("approved_by"), entry.get("approved_at")
-        if not isinstance(by, str) or not by.strip():
-            out.rejected[key] = "thiếu approved_by"
+        if by is None or (isinstance(by, str) and not by.strip()):
+            by = "BAC-SI-TAI-MAY"  # Huy 11/12: không bắt ghi mã; mặc định người duyệt tại máy
+        if not isinstance(by, str):
+            out.rejected[key] = "approved_by không hợp lệ"
             continue
         if not _parse_when(at):
             out.rejected[key] = "thiếu hoặc sai approved_at (cần ngày/giờ ISO)"

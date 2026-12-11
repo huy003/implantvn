@@ -126,8 +126,10 @@ def test_three_fields_required_and_unknown_reviewer_rejected(env):
     assert not ru.load_approved_values(env.file).values
     _write(env.file, keys={"registration.max_heldout_tre_mm"}, at="")
     assert "approved_at" in ru.load_approved_values(env.file).rejected["registration.max_heldout_tre_mm"]
-    _write(env.file, keys={"registration.max_heldout_tre_mm"}, by=None)
-    assert "approved_by" in ru.load_approved_values(env.file).rejected["registration.max_heldout_tre_mm"]
+    _write(env.file, keys={"registration.max_heldout_tre_mm"}, by=None)  # Huy 11/12: không bắt ghi mã
+    a = ru.load_approved_values(env.file)
+    assert a.has("registration.max_heldout_tre_mm")
+    assert a.provenance["registration.max_heldout_tre_mm"]["approved_by"] == "BAC-SI-TAI-MAY"
     _write(env.file, keys={"registration.max_heldout_tre_mm"})
     d = json.loads(env.file.read_text(encoding="utf-8"))
     d["thresholds"][0]["approved_value"] = -1
