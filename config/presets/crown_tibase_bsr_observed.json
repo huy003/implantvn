@@ -1,0 +1,35 @@
+{
+  "preset_source": "bsr_observed",
+  "requires_doctor_confirmation": true,
+  "bsr_observations": {
+    "crown_tibase": {
+      "source": "R-03 dossier 4.1/4.2: CAD!0x18013ec50 pipeline, ctor CAD!0x18013ab60, CAD!0x18027fca0, carve CAD!0x1801c9a80/0x1800f0b60. Observed values, not clinical thresholds.",
+      "parameters": {
+        "min_thickness_mm": {"value": 0.5, "range": [0.05, 2.5], "source": "CAD!0x18013ab60 +0x2a0..+0x2b0"},
+        "tibase_margin_mm": {"value": 1.0, "range": [-3.0, 3.0], "source": "CAD!0x18013ab60 ('Titanium base margin'); use in geometry still L2"},
+        "chimney_cut_below_top_mm": {"value": 0.05, "source": "CAD!0x18027fca0 const 0x180e2d978 (cut at h - 0.05)"},
+        "chimney_extension_mm": {"value": 1.0, "source": "CAD!0x18027fca0 const 0x180e23050 (vtkLinearExtrusionFilter)"},
+        "local_tolerance_mm": {"value": 1.0, "source": "CAD!0x1800f0b60 +0x38 (carve tolerance; unit [S])"},
+        "screw_channel_enabled": {"value": true, "source": "CAD!0x18013ab60 +0x4b9 (default on)"},
+        "screw_channel_polygon_sides": {"value": 100, "source": "CAD!0x18016fd00/0x1801cf750 (closed cylinder N=100)"},
+        "simplify_factor": {"value": 0.5, "source": "0x180e23030 (not applied: iso-surface from field)"}
+      }
+    }
+  },
+  "ivn_parameters": {
+    "crown_tibase": {
+      "source": "ImplantVN research settings (A11-06). chimney_reach = tibase_top theo giải mã dossier 4.1 (vtkLinearExtrusionFilter đùn tới quá đỉnh Ti-base 1.0 mm); crown_top vẫn chọn được để A/B (Lead 11/12).",
+      "parameters": {
+        "chimney_reach": "tibase_top",
+        "spacing_mm": 0.1,
+        "backend": "sdf",
+        "min_thickness_shell_clip": true,
+        "iso_method": null
+      }
+    }
+  },
+  "case_parameters": {
+    "gap_mm": "Required (case cement spacer; BSR +0x3f0 shares source with cement_spacer, dossier 4.1).",
+    "screw_channel": "Required when enabled: diameter_mm, length_mm, center_lps, direction_lps (axis of abutment)."
+  }
+}
