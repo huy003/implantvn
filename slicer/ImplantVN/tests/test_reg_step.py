@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -196,3 +197,61 @@ def test_vtk_cbct_surface_preserves_ijk_to_lps_affine():
     probes = center + [[0, 0, 3.9], [0, 0, 5.2], [0, 0, 0]]
     projected = step.crown_mask_from_cbct(mask, volume, probes, np.eye(4), radius_mm=0.8)
     np.testing.assert_array_equal(projected, [True, False, True])
+
+
+# --- A11-16: đề xuất đăng ký tự động từ mặt nạ răng AI (synthetic) ------------------------------------------
+
+def _solid_arch_bundle(phantom, truth):
+    from scipy.ndimage import binary_fill_holes
+
+    rng = np.random.default_rng(0)
+    v, f = phantom["cbct_surface_vertices"], phantom["cbct_surface_faces"]
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    u = rng.random((len(f) * 12, 2))
+    fl = u.sum(1) > 1
+    u[fl] = 1 - u[fl]
+    fi = np.repeat(np.arange(len(f)), 12)
+    pts = a[fi] + u[:, :1] * (b - a)[fi] + u[:, 1:] * (c - a)[fi]
+    lo = pts.min(axis=0) - 4.0
+    sp = 0.5
+    idx = np.floor((pts - lo) / sp).astype(int)
+    shape = tuple(idx.max(axis=0)[::-1] + 6)
+    mask = np.zeros(shape, bool)
+    mask[idx[:, 2] + 2, idx[:, 1] + 2, idx[:, 0] + 2] = True
+    from scipy.ndimage import binary_closing
+
+    mask = binary_fill_holes(binary_closing(mask, iterations=2))
+    affine = np.diag([sp, sp, sp, 1.0])
+    affine[:3, 3] = lo - 2 * sp
+    inv = np.linalg.inv(truth)
+    ios_v = v @ inv[:3, :3].T + inv[:3, 3]
+    mesh = SimpleNamespace(name="Mandibular_Jaw_Scan", vertices_lps=ios_v, faces=f)
+    other = SimpleNamespace(name="Maxilla_Jaw_Scan", vertices_lps=ios_v, faces=f)
+    return SimpleNamespace(pathway="mandible", masks={"lower_teeth": mask}, volume_affine_lps=affine,
+                           meshes=[other, mesh]), ios_v
+
+
+def test_auto_proposal_recovers_pose_from_teeth_mask(phantom, preset):
+    truth = np.eye(4)
+    truth[:3, :3] = Rotation.from_euler("xz", [90.0, 40.0], degrees=True).as_matrix()
+    truth[:3, 3] = (12.0, -8.0, 20.0)
+    bundle, ios_v = _solid_arch_bundle(phantom, truth)
+    assert step.auto_mesh_index(bundle) == 1
+    small = dict(preset.auto["config"], use_bsr_triplet=False, check_mirror=False, yaw_step_deg=10.0, n_stage_b=20,
+                 coarse_target_points=4000, coarse_ios_points=500, final_ios_points=1600)
+    p2 = step.RegistrationPreset(**{**preset.__dict__, "auto": {**preset.auto, "config": small}})
+    prop = step.propose_auto_registration(bundle, 1, p2)
+    assert prop.review_status == "draft_ai"
+    assert prop.status == "ESTIMATED", prop.reasons
+    pose = prop.transform_ios_to_cbct
+    err = np.linalg.norm((ios_v @ pose[:3, :3].T + pose[:3, 3]) - (ios_v @ truth[:3, :3].T + truth[:3, 3]), axis=1)
+    assert float(np.sqrt(np.mean(err ** 2))) < 0.6        # mặt nạ voxel 0,5 mm: sai số lượng tử hóa
+    assert set(prop.seconds) >= {"teeth_surface", "coarse_pca_yaw", "icp_refine", "stability", "total"}
+
+
+def test_auto_proposal_fails_closed_without_segmentation(preset):
+    bundle = SimpleNamespace(pathway="mandible", masks={}, volume_affine_lps=np.eye(4), meshes=[])
+    with pytest.raises(reg.RegistrationError):
+        step.propose_auto_registration(bundle, 0, preset)
+    two = SimpleNamespace(pathway="mandible", meshes=[SimpleNamespace(name="scan_a"), SimpleNamespace(name="scan_b")])
+    assert step.auto_mesh_index(two) == -1            # không đoán hàm khi tên lưới không rõ

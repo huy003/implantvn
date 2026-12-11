@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -10,7 +10,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.spatial.transform import Rotation
 
-from ivn import frames, reg, reg_crown, reg_init_triplet, reg_metrics, reg_stability
+from ivn import frames, reg, reg_auto, reg_crown, reg_init_triplet, reg_metrics, reg_stability
 from ivn.geom.dicom_io import Volume
 
 from .demo_case import _find_repo_root
@@ -29,6 +29,7 @@ class RegistrationPreset:
     surface_match_radius_mm: float
     crown_mask_match_radius_mm: float
     preset_source: str
+    auto: dict = field(default_factory=dict)  # A11-16: tham so de xuat tu dong (config/presets, can bac si duyet)
 
 
 def load_registration_preset(path: Optional[Path] = None, approved: Any = None) -> RegistrationPreset:
@@ -58,6 +59,7 @@ def load_registration_preset(path: Optional[Path] = None, approved: Any = None) 
         reg_init_triplet._require_pos(ivn["surface_match_radius_mm"], "surface_match_radius_mm"),
         reg_init_triplet._require_pos(ivn["crown_mask_match_radius_mm"], "crown_mask_match_radius_mm"),
         data["preset_source"],
+        dict(ivn.get("auto", {})),
     )
 
 
@@ -280,3 +282,53 @@ def crown_mask_from_cbct(
 def register_reg_step(session: Any) -> None:
     """Bật adapter Bước 4 trên ShellSession, giữ nguyên ReviewGraph."""
     session.registration_enabled = True
+
+
+# --- A11-16: đề xuất đăng ký IOS -> CBCT tự động (không landmark) -------------------------------------
+
+def teeth_target_from_bundle(bundle: Any, preset: RegistrationPreset) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Điểm + pháp tuyến bề mặt răng của đúng hàm từ phân đoạn AI (``seg.npz``, nhãn ``draft_ai``)."""
+    if not preset.auto:
+        raise reg.RegistrationError("Preset thiếu mục auto (đề xuất tự động)")
+    jaw = "lower" if bundle.pathway == "mandible" else "upper"
+    mask = bundle.masks.get(f"{jaw}_teeth") if getattr(bundle, "masks", None) else None
+    if mask is None:
+        raise reg.RegistrationError("Chưa có phân đoạn răng của hàm này (chạy DentalSegmentator ở Bước 3)")
+    arr = np.asarray(getattr(mask, "data", mask))
+    affine = np.asarray(getattr(bundle, "volume_affine_lps", None), dtype=np.float64)
+    return reg_auto.teeth_surface_from_mask(arr.astype(bool), affine, **preset.auto["surface"])
+
+
+def propose_auto_registration(
+    bundle: Any, mesh_index: int, preset: RegistrationPreset,
+) -> reg_auto.AutoRegProposal:
+    """Chạy đề xuất tự động cho lưới IOS ``bundle.meshes[mesh_index]``; trả ESTIMATED/draft_ai hoặc UNKNOWN."""
+    import time
+
+    t0 = time.perf_counter()
+    pts, nrm, info = teeth_target_from_bundle(bundle, preset)
+    t_surface = time.perf_counter() - t0
+    mesh = bundle.meshes[mesh_index]
+    cfg = reg_auto.AutoRegConfig(**preset.auto["config"])
+    triplet = {**preset.triplet, **preset.auto["triplet_overrides"]}
+    prop = reg_auto.propose_ios_to_cbct(
+        np.asarray(mesh.vertices_lps, dtype=np.float64), np.asarray(mesh.faces), pts, nrm,
+        config=cfg, gates=preset.registration, stability=preset.stability, triplet_params=triplet,
+    )
+    prop.seconds["teeth_surface"] = t_surface
+    prop.seconds["total"] = prop.seconds.get("total", 0.0) + t_surface
+    prop.metrics["target_surface"] = info
+    return prop
+
+
+def auto_mesh_index(bundle: Any) -> int:
+    """Chỉ số lưới IOS ứng với hàm của ca; -1 nếu không xác định duy nhất (không đoán).
+
+    Hàm dưới: tên chứa 'mandib'/'lower' hoặc kết thúc '_l'; hàm trên: 'maxill'/'upper' hoặc kết thúc '_u'.
+    """
+    lower = bundle.pathway == "mandible"
+    words = ("mandib", "lower") if lower else ("maxill", "upper")
+    suffix = "_l" if lower else "_u"
+    hits = [i for i, m in enumerate(bundle.meshes)
+            if any(w in m.name.lower() for w in words) or m.name.lower().endswith(suffix)]
+    return hits[0] if len(hits) == 1 else -1
