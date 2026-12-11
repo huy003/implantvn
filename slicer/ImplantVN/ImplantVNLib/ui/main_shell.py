@@ -277,7 +277,12 @@ class ImplantVNShellView:
         if step.index == 5:  # A10-02/A10-04: MPR trục implant + đo xương thủ công
             from .reslice_measure_panel import attach_reslice_measure_panel
 
-            self.reslice_measure_panel = attach_reslice_measure_panel(self, layout)
+            from .real_seed_panel import RealSeedPanel  # A11-14: mốc L8 ca thật
+
+            self.real_seed_panel = RealSeedPanel(self.session, self._actor_id, self.refresh)
+            layout.addWidget(self.real_seed_panel.widget)
+            self.reslice_measure_panel = attach_reslice_measure_panel(
+                self, layout, pose_provider=lambda: self.session.real_seed if self.session.is_real_case() else None)
         if step.index == 4:  # A10-05/A11-02: đăng ký IOS-CBCT (QC chặn duyệt qua session.approval_blocker)
             from .reg_panel import attach_reg_panel
 
@@ -391,6 +396,19 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
         self.refresh()
+
+    def _register_real_inputs(self) -> None:
+        """A11-14: cho ShellSession biết mốc Bước 3 đã đặt (ống thần kinh, hạt giống xoang, mào xương) để tính khóa."""
+        def canal() -> int:
+            d = self.canal_panel.draft if self.canal_panel is not None else None
+            return 0 if d is None else len(d.path.points)
+
+        def sinus(kind: str) -> int:
+            node = (getattr(self.sinus_panel, "_points", {}) or {}).get(kind) if self.sinus_panel is not None else None
+            return 0 if node is None or node.GetScene() is None else int(node.GetNumberOfControlPoints() > 0)
+
+        self.session.real_inputs.update(
+            canal_points=canal, sinus_seed=lambda: sinus("seed"), crest_point=lambda: sinus("site"))
 
     def _actor_id(self) -> str:
         if self._clinician_input is None:
@@ -675,6 +693,9 @@ class ImplantVNShellView:
 
         if self.implant_edit_panel is not None:
             self.implant_edit_panel.refresh()
+        self._register_real_inputs()
+        if getattr(self, "real_seed_panel", None) is not None:
+            self.real_seed_panel.refresh()
         if self.canal_panel is not None:
             self.canal_panel.refresh()
         if self.sinus_panel is not None:

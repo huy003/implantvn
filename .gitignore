@@ -23,3 +23,8 @@ outputs/demo_video/
 *.bsp
 outputs/real_samples/
 config/external_samples.local.json
+
+# Giá trị ca thật do bác sĩ duyệt + catalog/bảng giá thật (A11-14; không bao giờ commit)
+config/real_case_unlock.local.json
+config/real_price_list.local.json
+config/catalogs/real_catalog.local.json

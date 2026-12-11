@@ -146,10 +146,14 @@ class ImplantEditPanel:
     # --- editor ---------------------------------------------------------
     def _ensure_editor(self) -> Optional[PlacementEditor]:
         bundle = self.session.demo_bundle
-        if bundle is None or self.session.is_real_case():
-            if self.editor is not None and bundle is not self._bundle_ref:
-                self.session.drop_plan_edit()
-                self.editor = None
+        if bundle is not None and self.session.is_real_case():  # A11-14: ca thật chỉ chỉnh khi Bước 7 đủ dữ liệu
+            if not self.session.step_available(7) or self.session.real_seed is None:
+                if self.editor is not None:
+                    self.session.drop_plan_edit()
+                    self.editor = None
+                self._error = ""
+                return None
+        elif bundle is None:
             return None
         if self.editor is not None and bundle is self._bundle_ref and self.session.plan_edit is self.editor:
             return self.editor

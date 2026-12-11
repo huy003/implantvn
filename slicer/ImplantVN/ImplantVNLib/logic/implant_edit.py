@@ -319,10 +319,10 @@ class EditContext:
     notes: List[str] = field(default_factory=list)
 
     @classmethod
-    def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = ()) -> "EditContext":
+    def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None) -> "EditContext":
         """Dựng từ ``DemoCaseBundle``; tham số đo lấy từ ``bundle.measurement_params`` (config đã duyệt)."""
         if getattr(bundle, "is_real", False):
-            return cls._from_real_bundle(bundle, catalog)
+            return cls._from_real_bundle(bundle, catalog, approved)
         affine = np.asarray(bundle.volume_affine_lps, dtype=float)
         data = np.asarray(bundle.volume_data, dtype=np.float32)
         spacing = tuple(float(np.linalg.norm(affine[:3, i])) for i in range(3))
@@ -353,11 +353,9 @@ class EditContext:
         return ctx
 
     @classmethod
-    def _from_real_bundle(cls, bundle: Any, catalog: Sequence[Any] = ()) -> "EditContext":
-        """Ca THẬT (A9-21): mask AI nháp + KHÔNG có ràng buộc/tham số đo đã duyệt -> mọi số an toàn UNKNOWN.
-
-        Không đặt error_budget/min_wall/ràng buộc thay Owner; verdict luôn UNKNOWN (không gating, không PASS).
-        """
+    def _from_real_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None) -> "EditContext":
+        """Ca THẬT: mask AI nháp; error_budget_mm / min_wall_mm / ràng buộc CHỈ lấy từ giá trị bác sĩ đã duyệt
+        (``approved`` = ``real_unlock.ApprovedValues``). Thiếu thì giữ None/() -> số an toàn UNKNOWN, không đoán."""
         if not getattr(bundle, "masks", None):
             raise PlacementEditError("Ca thật chưa có phân đoạn (chạy scripts/run_real_segmentation.py)")
         affine = np.asarray(bundle.volume_affine_lps, dtype=float)
@@ -369,9 +367,20 @@ class EditContext:
         for src, dst in ((bone_key, "bone"), ("mandibular_canal", "mandibular_canal")):
             if src in bundle.masks and np.asarray(bundle.masks[src]).any():
                 masks[dst] = LabelMap(np.asarray(bundle.masks[src], dtype=bool), affine)
-        ctx = cls(volume=vol, masks=masks, graft_bone=None, constraints=(), pathway=str(bundle.pathway),
-                  error_budget_mm=None, min_wall_mm=None, bl_dir_lps=None, catalog=tuple(catalog))
-        ctx.notes.append("ca thật: chưa có config đo/ràng buộc đã duyệt (error_budget_mm, min_wall_mm, ràng buộc) -> số an toàn UNKNOWN")
+        budget = wall = None
+        constraints: Tuple[Any, ...] = ()
+        if approved is not None:
+            from .real_unlock import constraints_from_approved
+
+            budget = approved.get("measurement.error_budget_mm")
+            wall = approved.get("measurement.min_wall_mm")
+            constraints = constraints_from_approved(approved, str(bundle.pathway))
+        ctx = cls(volume=vol, masks=masks, graft_bone=None, constraints=constraints, pathway=str(bundle.pathway),
+                  error_budget_mm=budget, min_wall_mm=wall, bl_dir_lps=None, catalog=tuple(catalog))
+        if budget is None or wall is None:
+            ctx.notes.append("ca thật: error_budget_mm/min_wall_mm chưa được bác sĩ duyệt -> số an toàn UNKNOWN")
+        if not constraints:
+            ctx.notes.append("ca thật: chưa có ràng buộc đã duyệt -> kết luận UNKNOWN (không PASS)")
         return ctx
 
     def catalog_ref_for(self, diameter_mm: float, length_mm: float) -> Optional[str]:
@@ -1048,6 +1057,10 @@ class SlicerImplantScene:
 
 def load_catalog_for_bundle(bundle: Any, repo_root: Optional[Path] = None) -> Tuple[Any, ...]:
     """Catalog cho hàng chọn nhanh: chỉ ca phantom dùng ``config/catalogs/SYNTHETIC.json``; ca khác -> rỗng."""
+    if getattr(bundle, "is_real", False):
+        from .real_unlock import real_catalog_status
+
+        return real_catalog_status(repo_root)[0]
     if str(getattr(bundle, "data_kind", "")) != "SYNTHETIC_PHANTOM":
         return ()
     try:
@@ -1074,11 +1087,17 @@ def build_editor_for_session(
     bundle = session.demo_bundle
     if bundle is None:
         raise PlacementEditError("Chưa nạp ca")
-    ctx = EditContext.from_bundle(bundle, load_catalog_for_bundle(bundle))
-    ai = EditPose.from_pose(bundle.selected_implant)
+    real = bool(getattr(bundle, "is_real", False))
+    ctx = EditContext.from_bundle(bundle, load_catalog_for_bundle(bundle), session.approved_values() if real else None)
+    if real:  # ca thật: "đề xuất ban đầu" = vị trí bác sĩ đặt (mốc L8), không có đề xuất AI
+        if session.real_seed is None:
+            raise PlacementEditError("Chưa đặt nền và trục implant (mốc L8, Bước 5)")
+        ai = EditPose.from_pose(session.real_seed)
+    else:
+        ai = EditPose.from_pose(bundle.selected_implant)
     scene = None
     refs = session.demo_scene
-    if scene_factory is not None and refs is not None:
+    if scene_factory is not None and refs is not None and not real:
         model = refs.implant_nodes.get(bundle.selected_option_id)
         if model is not None:
             scene = scene_factory(model, refs.axis_node, ai)
