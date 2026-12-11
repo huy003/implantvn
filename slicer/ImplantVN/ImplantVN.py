@@ -154,6 +154,7 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.shell_view: Optional[ImplantVNShellView] = None
         self.pano_step_widget: Optional[PanoStepWidget] = None
         self._parameter_node: Any = None
+        self._chrome_saved: Any = None
 
     def setup(self) -> None:
         ScriptedLoadableModuleWidget.setup(self)
@@ -183,6 +184,7 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.initializeParameterNode()
 
     def cleanup(self) -> None:
+        self.restoreChrome()
         self.removeObservers()
         if getattr(self, "shell_view", None) is not None:
             self.shell_view.dispose_panels()
@@ -190,9 +192,99 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def enter(self) -> None:
         if _HAS_SLICER:
             self.initializeParameterNode()
+            self.applyCompactChrome()
+            self.applyPanelWidth()
+            self._scheduleAutoLoad()
+
+    # Thanh/logo Slicer ít dùng ẩn tạm khi ở module ImplantVN (chế độ Trải nghiệm) để 3D + MPR >= 70% diện tích cửa sổ.
+    _HIDE_TOOLBARS = ("CaptureToolBar", "ViewersToolBar", "MouseModeToolBar", "UndoRedoToolBar", "DialogToolBar")
+
+    def applyCompactChrome(self) -> None:
+        if getattr(self, "_chrome_saved", None) is not None or self.logic is None or not self.logic.session.demo_mode:
+            return
+        try:
+            win = slicer.util.mainWindow()
+            if win is None:
+                return
+            saved: Dict[str, Any] = {"toolbars": []}
+            bar = win.statusBar()
+            saved["status"] = bool(bar.isVisible())
+            bar.hide()
+            slicer.util.setApplicationLogoVisible(False)
+            slicer.util.setModulePanelTitleVisible(False)
+            for name in self._HIDE_TOOLBARS:
+                for tb in win.findChildren("QToolBar", name):
+                    if tb.isVisible():
+                        saved["toolbars"].append(tb)
+                        tb.hide()
+            self._chrome_saved = saved
+            for i in range(self.layout.count()):
+                w = self.layout.itemAt(i).widget()
+                if w is not None and str(getattr(w, "text", "")).startswith("Help"):
+                    w.hide()  # Help & Acknowledgement của module (chỉ trong panel này)
+                    self._help_widget = w
+                    break
+        except Exception:  # noqa: BLE001 - chỉ tối ưu bố cục
+            pass
+
+    def restoreChrome(self) -> None:
+        saved = getattr(self, "_chrome_saved", None)
+        if saved is None:
+            return
+        self._chrome_saved = None
+        try:
+            win = slicer.util.mainWindow()
+            if saved.get("status") and win is not None:
+                win.statusBar().show()
+            slicer.util.setApplicationLogoVisible(True)
+            slicer.util.setModulePanelTitleVisible(True)
+            if getattr(self, "_help_widget", None) is not None:
+                self._help_widget.show()
+            for tb in saved["toolbars"]:
+                tb.show()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def applyPanelWidth(self) -> None:
+        """Thu hẹp panel trái về ~28% cửa sổ (tối đa 30%) để 3D + MPR chiếm >= 70%."""
+        try:
+            import qt  # type: ignore
+            from ImplantVNLib.ui.main_shell import PANEL_MAX_FRACTION, panel_width_for
+
+            win = slicer.util.mainWindow()
+            dock = win.findChild("QDockWidget", "PanelDockWidget") if win is not None else None
+            if dock is None:
+                return
+            probe = win.findChild("ctkCollapsibleButton", "DataProbeCollapsibleWidget")
+            if probe is not None:
+                probe.collapsed = True  # nhường chiều cao cho panel ImplantVN
+            width = panel_width_for(win.width)
+            dock.setMaximumWidth(int(PANEL_MAX_FRACTION * win.width) + 24)
+            win.resizeDocks([dock], [width], qt.Qt.Horizontal)
+        except Exception:  # noqa: BLE001 - chỉ là tối ưu bố cục, không được làm hỏng việc mở module
+            pass
+
+    def _scheduleAutoLoad(self) -> None:
+        """Mở module lần đầu: tự nạp ca thật hàm dưới (nếu có), trừ khi IMPLANTVN_NO_AUTOLOAD=1."""
+        if getattr(self, "_autoloaded", False) or os.environ.get("IMPLANTVN_NO_AUTOLOAD", "") == "1":
+            return
+        self._autoloaded = True
+        import qt  # type: ignore
+
+        qt.QTimer.singleShot(300, self.autoLoadDefaultCase)
+
+    def autoLoadDefaultCase(self) -> None:
+        from ImplantVNLib.logic.real_sample import real_samples_available
+        from ImplantVNLib.ui.main_shell import DEFAULT_CASE_KEY
+
+        view = self.shell_view
+        if view is None or view.session.demo_bundle is not None or not real_samples_available():
+            return
+        view.open_case(DEFAULT_CASE_KEY)
 
     def exit(self) -> None:
         self._parameter_node = None
+        self.restoreChrome()
 
     def onSceneStartClose(self, _caller: Any = None, _event: Any = None) -> None:
         self._parameter_node = None
@@ -209,9 +301,10 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 class ImplantVNLogic(ScriptedLoadableModuleLogic):
     """Slicer Logic orchestrating ``ShellSession`` and MRML synchronization."""
 
-    def __init__(self, parent: Any = None, *, pathway: str = "mandible") -> None:
+    def __init__(self, parent: Any = None, *, pathway: str = "mandible", workflow_mode: str = "demo") -> None:
         ScriptedLoadableModuleLogic.__init__(self, parent)
-        self.session = ShellSession(pathway=pathway)
+        # A11-15: giao diện Slicer mặc định "Trải nghiệm/Demo"; ShellSession tự nó mặc định "audit" (test, kiểm định).
+        self.session = ShellSession(pathway=pathway, workflow_mode=workflow_mode)
         self.pano_step = PanoStepPresenter()
         self.step_presenters: Dict[int, Any] = {2: self.pano_step}
 
@@ -302,6 +395,7 @@ class ImplantVNLogic(ScriptedLoadableModuleLogic):
         if scene is not None:
             self.syncLayerNodes(scene.layer_node_map())
         self.session.sync_demo_scene()
+        self.fitViews(scene)
         return bundle
 
     def loadRealSampleCase(self, case_key: str) -> Any:
@@ -320,7 +414,19 @@ class ImplantVNLogic(ScriptedLoadableModuleLogic):
         if scene is not None:
             self.syncLayerNodes(scene.layer_node_map())
         self.session.sync_demo_scene()
+        self.fitViews(scene)
         return bundle
+
+    def fitViews(self, scene: Any) -> Any:
+        """Sau khi nạp ca: layout 4 khung, ResetFieldOfView Red/Yellow/Green, camera 3D vào giữa vòng răng."""
+        if not _HAS_SLICER or scene is None:
+            return None
+        from ImplantVNLib.logic.view_fit import fit_views
+
+        arch = list(getattr(scene, "mesh_nodes", []) or [])
+        if not arch:
+            arch = [n for k, ns in (getattr(scene, "groups", {}) or {}).items() if k != "volume" for n in ns]
+        return fit_views(getattr(scene, "volume_node", None), arch)
 
     def stageBundleScene(self, bundle: Any) -> Any:
         """A11-09: dựng cảnh MRML cho bundle đã xác minh (mở phiên); gỡ cảnh cũ. Không có Slicer -> None."""

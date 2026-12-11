@@ -14,8 +14,8 @@ import tempfile
 import traceback
 from pathlib import Path
 
-ACTOR = "SYNTHETIC-REVIEWER-1"
-T_LOAD = "ca demo (phantom"
+ACTOR = "BAC-SI-TAI-MAY"  # khong con o nhap ma (Huy 11/12)
+T_LOAD = "N\u1ea1p ca \u0111\u00e3 ch\u1ecdn"  # A11-15: nut nap ca da chon
 T_REVIEW = "B\u1eaft \u0111\u1ea7u r\u00e0 so\u00e1t"
 T_APPROVE = "Duy\u1ec7t b\u01b0\u1edbc n\u00e0y"
 T_EXPORT = "Xu\u1ea5t b\u00e1o c\u00e1o PDF"
@@ -96,7 +96,7 @@ def run_case(ck, key, tmp_home):
     st = ck.status()
     if st.startswith("BLOCKED"):
         raise AssertionError("nap ca loi: " + _ascii(st))
-    shell._clinician_input.setText(ACTOR)
+    assert shell._actor_id() == ACTOR, "o bac si khong tu chon san: %r" % shell._actor_id()
     ck.pump()
 
     # Negative: duyet Buoc 6 khi Buoc 5 con nhap -> Buoc 7 phai khoa va noi ro Buoc 5.
@@ -175,6 +175,10 @@ def run_case(ck, key, tmp_home):
 def main():
     import slicer
 
+    # A11-15: duong kiem dinh (audit) + phantom R46/R16 hien trong o chon ca, khong tu nap ca thuc.
+    os.environ["IVN_SHOW_PHANTOM"] = "1"
+    os.environ["IMPLANTVN_NO_AUTOLOAD"] = "1"
+
     repo = Path(_arg("--repo") or Path(__file__).resolve().parents[1]).resolve()
     for p in (str(repo / "slicer" / "ImplantVN"), str(repo)):
         if p not in sys.path:
@@ -185,6 +189,8 @@ def main():
     else:
         rep = slicer.modules.implantvn.createNewWidgetRepresentation()
     shell = rep.self().shell_view
+    shell.set_workflow_mode("audit")  # A11-15: chuoi khoa + duyet tung buoc
+    assert shell.session.workflow_mode == "audit"
     ck = Check(slicer, shell)
     tmp = tempfile.mkdtemp(prefix="ivn_clickthrough_")
     for key in ("r46", "r16"):

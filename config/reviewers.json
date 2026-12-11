@@ -1,7 +1,8 @@
 {
   "schema_version": "1.0",
-  "note": "SYNTHETIC — thay bằng danh sách bác sĩ thật trên máy trạm phòng khám.",
+  "note": "Huy 11/12: không yêu cầu nhập mã bác sĩ. Người duyệt mặc định là 'BAC-SI-TAI-MAY' = người đang ngồi máy và tự bấm Duyệt từng bước; AI/agent vẫn bị chặn ở cổng. SYNTHETIC-REVIEWER-1 giữ cho test/script cũ.",
   "reviewers": [
+    "BAC-SI-TAI-MAY",
     "SYNTHETIC-REVIEWER-1"
   ]
 }

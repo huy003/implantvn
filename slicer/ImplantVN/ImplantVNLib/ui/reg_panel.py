@@ -131,6 +131,12 @@ class RegistrationPanel:
         if bundle is not self._bundle:
             self.clear_scene()
             self._bundle = bundle
+            if self.session.is_real_case():  # A11-14: ngưỡng đã duyệt ghi đè preset
+                try:
+                    self._preset = step.load_registration_preset(approved=self.session.approved_values())
+                except _QC_ERRORS as exc:
+                    self._preset = None
+                    self._show_error(exc)
             self._mesh.blockSignals(True)
             self._mesh.clear()
             self._mesh.addItem("Chọn lưới IOS của hàm đang khớp")

@@ -17,7 +17,7 @@ import time
 import traceback
 from pathlib import Path
 
-ACTOR = "SYNTHETIC-REVIEWER-1"
+ACTOR = "BAC-SI-TAI-MAY"  # khong con o nhap ma (Huy 11/12)
 T_LOAD = "ca demo (phantom"
 T_REVIEW = "Bắt đầu rà soát"
 T_APPROVE = "Duyệt bước này"
@@ -88,7 +88,7 @@ def main():
         pump()
         click(btn(root, T_LOAD))
         need(not status().startswith("BLOCKED"), "nap ca loi: " + status())
-        shell._clinician_input.setText(ACTOR)
+        assert shell._actor_id() == ACTOR, "o bac si khong tu chon san: %r" % shell._actor_id()
         pump()
         sp = shell.session_panel
         need(sp is not None and set(sp._buttons) == {"save", "open", "undo", "redo"}, "thieu SessionPanel")

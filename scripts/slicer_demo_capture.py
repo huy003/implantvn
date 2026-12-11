@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Chup anh man hinh demo ImplantVN (phantom R46/R16) trong 3D Slicer CO cua so chinh.
+"""Chup anh cua so chinh ImplantVN (CO main window) + do ti le dien tich cac khung nhin.
 
-Chay (ASCII only, doc duoc boi --python-script):
-    Slicer --python-script scripts/slicer_demo_capture.py [--repo <repo>] [--out <dir>]
+Chay (ASCII only):
+    IMPLANTVN_NO_AUTOLOAD=1 Slicer --no-splash --additional-module-paths <repo>/slicer/ImplantVN \
+        --python-script scripts/slicer_demo_capture.py --out <dir> [--cases real_lower,real_upper]
+        [--mode demo|audit] [--steps 3,5,7] [--phantom] [--no-exit]
 
-Nap lan luot ca R46 va R16 qua module ImplantVN (cung duong nap voi nut "Nap ca demo"),
-dat layout Four-Up (3D + MPR), canh slice vao platform implant, roi luu anh vao
-outputs/demo_screens/. Cac node 3D duoc bat het chi de chup (bo qua cong duyet);
-thao tac that van phai duyet tung buoc. Phantom tong hop - khong dung lam sang.
-Neu Slicer thieu matplotlib: chay scripts/build_demo_bundles.py ngoai Slicer truoc
-(bundle o outputs/demo_bundles/, hoac IMPLANTVN_DEMO_BUNDLE_DIR).
+Voi moi ca: chon qua o chon ca + nut mo ca (cung duong nguoi dung), cho dung hinh, luu anh
+cua so chinh, roi (neu co --steps) bam tung nut buoc va chup tiep. In JSON do hinh hoc:
+panel_fraction (be rong panel/cua so) va views_fraction (3D + 3 MPR / dien tich cua so).
+Anh co the chua hinh anh benh nhan noi bo: chi ghi vao thu muc --out ngoai repo. Che do demo
+KHONG duyet gi. Phantom R46/R16 chi hien khi co --phantom (IVN_SHOW_PHANTOM=1).
 """
+import json
 import os
 import sys
 import traceback
@@ -25,84 +27,73 @@ def _arg(name, default=None):
     return default
 
 
+def _flag(name):
+    return name in sys.argv
+
+
 def _repo_root():
     cand = _arg("--repo") or os.environ.get("IMPLANTVN_ROOT")
     if cand:
         return Path(cand).expanduser().resolve()
     here = globals().get("__file__")
-    if here:
-        return Path(here).resolve().parents[1]
-    return Path.cwd()
+    return Path(here).resolve().parents[1] if here else Path.cwd()
 
 
-def _process(n=5):
+def _process(n=8, ms=300):
+    import qt
     import slicer
 
     for _ in range(n):
         slicer.app.processEvents()
     slicer.util.forceRenderAllViews()
+    # cho cac timer 0 ms (refresh gop) + render
+    loop = qt.QEventLoop()
+    qt.QTimer.singleShot(ms, loop.quit)
+    loop.exec_()
     slicer.app.processEvents()
+    slicer.util.forceRenderAllViews()
 
 
-def _grab_widget(widget, path):
-    pix = widget.grab()
-    return bool(pix.save(str(path)))
-
-
-def _capture_case(key, widget, out_dir):
+def _geometry():
+    """Ti le be rong panel va dien tich 4 khung nhin so voi cua so chinh (toa do man hinh)."""
+    import qt
     import slicer
-    import vtk  # noqa: F401
-    from ImplantVNLib.logic.mrml_bridge import points_lps_to_ras
 
-    # Chon ca qua chinh o chon trong UI roi bam nut nap (cung duong voi nguoi dung).
-    widget.shell_view.select_demo_case(key)
-    if str(widget.shell_view._demo_case_combo.currentData) != key:
-        raise RuntimeError("o chon ca khong dat duoc %s" % key)
-    widget.shell_view.load_selected_demo()
-    if widget.logic.session.demo_bundle is None:
-        raise RuntimeError("nap ca %s that bai (xem thanh trang thai)" % key)
-    widget.shell_view.refresh()
-    if str(widget.shell_view._demo_case_combo.currentData) != key:
-        raise RuntimeError("o chon ca khong dong bo voi ca dang nap")
-    session = widget.logic.session
-    refs = session.demo_scene
-    bundle = session.demo_bundle
-    # Chi de chup: hien moi nhom node (bo qua cong duyet), khong duyet thay bac si.
-    refs.apply_gate_visibility(lambda _step: True)
-    seg = refs.segmentation_node
-    seg.GetDisplayNode().SetVisibility(1)
-    seg.GetDisplayNode().SetVisibility3D(True)
-
+    win = slicer.util.mainWindow()
     lm = slicer.app.layoutManager()
-    lm.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
-    slicer.util.setSliceViewerLayers(background=refs.volume_node, fit=True)
-    plat_ras = points_lps_to_ras([list(bundle.selected_implant.platform_lps)])[0]
-    slicer.modules.markups.logic().JumpSlicesToLocation(
-        float(plat_ras[0]), float(plat_ras[1]), float(plat_ras[2]), True
-    )
-    view3d = lm.threeDWidget(0).threeDView()
-    view3d.resetFocalPoint()
-    view3d.resetCamera()
-    _process()
+    wrect = (win.mapToGlobal(qt.QPoint(0, 0)).x(), win.mapToGlobal(qt.QPoint(0, 0)).y(), win.width, win.height)
+    dock = win.findChild("QDockWidget", "PanelDockWidget")
+    panel_w = dock.width if dock is not None and dock.isVisible() else 0
+    views = [lm.threeDWidget(0)] + [lm.sliceWidget(n) for n in ("Red", "Yellow", "Green")]
+    area = sum(v.width * v.height for v in views if v is not None and v.isVisible())
+    return {
+        "window": [win.width, win.height],
+        "panel_width_px": int(panel_w),
+        "panel_fraction": round(panel_w / float(win.width), 4),
+        "views_area_fraction": round(area / float(win.width * win.height), 4),
+        "view_sizes": {
+            n: [v.width, v.height] for n, v in zip(("3D", "Red", "Yellow", "Green"), views) if v is not None
+        },
+    }
 
-    paths = {}
-    p = out_dir / ("demo_%s_fourup_window.png" % key)
-    if not _grab_widget(slicer.util.mainWindow(), p):
-        raise RuntimeError("khong luu duoc anh cua so chinh: %s" % p)
-    paths["window"] = p
 
-    import ScreenCapture
+def _save(path):
+    import slicer
 
-    cap = ScreenCapture.ScreenCaptureLogic()
-    p3 = out_dir / ("demo_%s_3d.png" % key)
-    cap.captureImageFromView(view3d, str(p3))
-    paths["3d"] = p3
-    for color in ("Red", "Green", "Yellow"):
-        sw = lm.sliceWidget(color)
-        ps = out_dir / ("demo_%s_slice_%s.png" % (key, color.lower()))
-        cap.captureImageFromView(sw.sliceView(), str(ps))
-        paths[color.lower()] = ps
-    return paths
+    pix = slicer.util.mainWindow().grab()
+    if not pix.save(str(path)):
+        raise RuntimeError("khong luu duoc anh: %s" % path)
+    return str(path)
+
+
+def _open_case(shell, key):
+    shell.select_demo_case(key)
+    if str(shell._demo_case_combo.currentData) != key:
+        raise RuntimeError("o chon ca khong co %s" % key)
+    shell.session.demo_bundle = None if shell.session.demo_bundle is None else shell.session.demo_bundle
+    shell.open_case(key)
+    if shell.session.demo_bundle is None or shell.session.demo_bundle.case_key != key:
+        raise RuntimeError("nap ca %s that bai: %s" % (key, shell._status_label.text))
 
 
 def main():
@@ -111,8 +102,10 @@ def main():
     repo = _repo_root()
     out_dir = Path(_arg("--out") or (repo / "outputs" / "demo_screens"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    ext = repo / "slicer" / "ImplantVN"
-    for p in (str(ext), str(repo)):
+    os.environ["IMPLANTVN_NO_AUTOLOAD"] = "1"
+    if _flag("--phantom"):
+        os.environ["IVN_SHOW_PHANTOM"] = "1"
+    for p in (str(repo / "slicer" / "ImplantVN"), str(repo)):
         if p not in sys.path:
             sys.path.insert(0, p)
     os.environ.setdefault("IMPLANTVN_ROOT", str(repo))
@@ -120,11 +113,28 @@ def main():
     slicer.util.selectModule("ImplantVN")
     _process()
     widget = slicer.modules.implantvn.widgetRepresentation().self()
-    results = {}
-    for key in ("r46", "r16"):
-        results[key] = _capture_case(key, widget, out_dir)
-        print("[CAPTURE] %s: %s" % (key, ", ".join(str(v) for v in results[key].values())))
-    return results
+    widget.applyPanelWidth()
+    shell = widget.shell_view
+    shell.set_workflow_mode(_arg("--mode", "demo"))
+    _process()
+    steps = [int(s) for s in (_arg("--steps", "") or "").split(",") if s.strip()]
+    report = {}
+    for key in [c.strip() for c in (_arg("--cases", "real_lower") or "").split(",") if c.strip()]:
+        _open_case(shell, key)
+        _process(ms=900)
+        shots = {"load": _save(out_dir / ("%s_%s_load.png" % (key, shell.session.workflow_mode)))}
+        geo = _geometry()
+        for st in steps:
+            btn = shell._step_buttons[st]
+            if not btn.checked:
+                btn.toggle()
+            _process()
+            shots["step%d" % st] = _save(out_dir / ("%s_%s_step%d.png" % (key, shell.session.workflow_mode, st)))
+        approved = [i for i in range(1, 10) if shell.session.gate.step_status(i).state == "approved"]
+        report[key] = {"shots": shots, "geometry": geo, "approved_steps": approved,
+                       "status": str(shell._status_label.text)[:160]}
+    print("[CAPTURE] " + json.dumps(report, ensure_ascii=True))
+    return report
 
 
 if __name__ == "__main__":
@@ -137,7 +147,7 @@ if __name__ == "__main__":
     try:
         import slicer
 
-        if _arg("--no-exit") is None:
+        if not _flag("--no-exit"):
             slicer.util.exit(rc)
     except ImportError:
         pass

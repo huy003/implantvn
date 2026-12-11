@@ -4,6 +4,15 @@ Phiên bản: A11-11, 11/12/2026. Nhãn: NỘI BỘ, NGHIÊN CỨU, KHÔNG DÙNG
 **ĐỀ XUẤT — cần bác sĩ duyệt**, không phải sự thật lâm sàng. Bản máy đọc: `config/presets/real_case_unlock_TEMPLATE.json`
 (không loader nào nạp file này).
 
+## 0a. Cập nhật A11-14 (11/12/2026): khóa theo dữ liệu
+
+Khóa cứng Bước 4–9 đã được thay bằng danh sách THIẾU tính từ dữ liệu (`logic/real_unlock.py`). Bác sĩ sao chép TEMPLATE thành
+`config/real_case_unlock.local.json` (gitignored; đổi đường dẫn bằng `IVN_REAL_UNLOCK_FILE`), đổi `preset_source` thành
+`REAL_CASE_UNLOCK_APPROVED`, rồi điền cho từng ngưỡng `approved_value` + `approved_at` (`approved_by` không bắt buộc, mặc định `BAC-SI-TAI-MAY` — Huy 11/12 bỏ yêu cầu mã bác sĩ)
+(ISO). Thiếu một trong ba, hoặc chỉ có `proposed`, thì ngưỡng KHÔNG tính. Catalog implant thật: `config/catalogs/real_catalog.local.json`
+(`IVN_REAL_CATALOG_FILE`); bảng giá: `config/real_price_list.local.json` (`IVN_REAL_PRICE_FILE`). Mốc L8 (nền/trục implant) nhập ở Bước 5.
+Các mục §0.1 và §1 bên dưới mô tả trạng thái TRƯỚC A11-14.
+
 ## 0. Kết luận trước cho người chuyển tài liệu
 
 1. Chỉ có cấu hình thì **chưa mở được** Bước 5–9 của ca thật. Khóa Bước 5–9 là chuỗi cố định trong
@@ -150,7 +159,7 @@ Ngoài ra: `DecisionConfig.approved_by` (mã bác sĩ thật), bảng giá có n
 
 ## 5. Điền giá trị đã duyệt ở đâu và chạy lại thế nào
 
-1. Bác sĩ điền `approved_value`, `approved_by`, `approved_at` trong bản sao của `config/presets/real_case_unlock_TEMPLATE.json` (đặt ngoài git, ví dụ `config/real_case_unlock.local.json`, không được commit). Không sửa giá trị trong file mẫu.
+1. Bác sĩ điền `approved_value`, `approved_at` (`approved_by` tùy chọn) trong bản sao của `config/presets/real_case_unlock_TEMPLATE.json` (đặt ngoài git, ví dụ `config/real_case_unlock.local.json`, không được commit). Không sửa giá trị trong file mẫu.
 2. Chuyển giá trị đã duyệt vào các file thật theo bảng:
    - T01-T08, T09-T10: `config/presets/registration_bsr_observed.json`, khối `ivn_parameters.registration` / `ivn_parameters.stability`. Giữ `preset_source: "bsr_observed"` và `requires_doctor_confirmation: true` (loader từ chối nếu khác, `reg_step.py:37-40`). Hoặc truyền `path` mới vào `load_registration_preset`.
    - T11: `config/presets/canal_bsr_observed.json` khóa `radius_mm`. T12-T14: `config/presets/sinus_bsr_observed.json` (`SinusPreset`, `sinus_step.py:21`; đổi `preset_source` thành `bsr_observed` hoặc `ivn_synthetic_check`).
