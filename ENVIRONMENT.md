@@ -42,3 +42,6 @@
 
 ## 6. Dữ liệu bệnh nhân
 Chỉ nằm trên máy trạm (`cases/` đã gitignore). Không vào repo, prompt, log, Colab, ảnh trong PR. Tên file gốc có thể chứa tên bệnh nhân → đổi tên khi nhập (A1-02).
+
+## Chạy test nhanh (song song, Lead 11/12/2026)
+`pytest-xdist` trong nhóm `dev`: `python -m pytest -q -n auto --dist loadfile tests slicer/ImplantVN/tests` (Mac 10 lõi: 16 phút thay vì 30 phút, 3107 passed khi máy đang tải thêm việc khác). `--dist loadfile` giữ các test cùng file trên một worker. Python của Slicer không cần xdist; chạy tuần tự như cũ.

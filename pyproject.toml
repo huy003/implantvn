@@ -15,6 +15,7 @@ pdf = [
 ]
 dev = [
     "pytest>=7.4",
+    "pytest-xdist>=3.6",  # chạy song song: pytest -n auto --dist loadfile (Lead 11/12)
 ]
 
 [tool.pytest.ini_options]
