@@ -97,6 +97,7 @@ class RealSampleBundle:
     seg_meta: Dict[str, Any] = field(default_factory=dict)
     fdi_suggestion: Dict[str, Any] = field(default_factory=dict)
     frames: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    cad_meshes: Dict[str, MeshData] = field(default_factory=dict)  # A11-07: lưới IOS đã đóng cho CAD (ESTIMATED)
 
     @property
     def title_vi(self) -> str:
@@ -237,7 +238,7 @@ def build_real_sample_bundle(key: str, root: Optional[Path] = None) -> RealSampl
         "meshes": mesh_info,
         "dcm_sha256_16": _sha256_16(files["dcm"]),
     }
-    return RealSampleBundle(
+    bundle = RealSampleBundle(
         case_key=key,
         case_id=f"BLUESKY-{_SUBDIR[key].upper()}-{meta['dcm_sha256_16'][:8]}",
         pathway=_PATHWAY[key],
@@ -250,6 +251,11 @@ def build_real_sample_bundle(key: str, root: Optional[Path] = None) -> RealSampl
         locks=_locks_for(key, frames),
         frames=frames,
     )
+    # A11-07: lưới IOS hở được đóng ở lớp CAD (ESTIMATED) trước mọi phép CAD; lỗi chỉ ghi nhãn UNKNOWN, không chặn nạp ca.
+    from .ios_close_step import close_bundle_meshes
+
+    close_bundle_meshes(bundle)
+    return bundle
 
 
 def _sha256_16(path: Path) -> str:

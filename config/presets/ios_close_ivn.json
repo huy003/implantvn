@@ -1,0 +1,12 @@
+{
+  "preset_source": "ivn_estimated_no_bsr_formula",
+  "requires_doctor_confirmation": true,
+  "status": "ESTIMATED",
+  "note": "Khong co cong thuc BSR (chi nhan Holes Closing Tool, Hole Diameter do nguoi dung nhap). Gia tri la tham so mo, bac si/Owner chinh va xac nhan truoc khi approved.",
+  "max_hole_diameter_mm": 30.0,
+  "base_extrusion_depth_mm": 8.0,
+  "max_base_loops": 1,
+  "max_filled_area_fraction": 4.0,
+  "min_component_faces": 200,
+  "backend": "auto"
+}
