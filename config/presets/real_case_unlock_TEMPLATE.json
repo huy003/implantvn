@@ -1,0 +1,397 @@
+{
+  "_README": "MẪU, KHÔNG PHẢI CẤU HÌNH. Không loader nào đọc file này (tên *_TEMPLATE, preset_source không hợp lệ). Bác sĩ điền 'approved_value' (hoặc xác nhận 'proposed.value'), ghi người duyệt, rồi chuyển giá trị vào file cấu hình thật (xem docs/clinical/MO_KHOA_CA_THAT.md §5). Giá trị trong 'proposed' là ĐỀ XUẤT, không phải sự thật lâm sàng.",
+  "preset_source": "TEMPLATE_NOT_FOR_LOADING",
+  "requires_doctor_confirmation": true,
+  "approved_by": null,
+  "approved_at": null,
+  "case_scope": [
+    "real_lower",
+    "real_upper"
+  ],
+  "proposed_source_labels": {
+    "BSR-observed": "giá trị đọc từ binary BlueSky Plan (R_B_registration_safety_L3.md, K-dossier)",
+    "OSS": "mã nguồn mở trong ~/Desktop/implant/opensource",
+    "preset": "preset hiện có trong config/presets",
+    "synthetic": "giá trị test/demo",
+    "literature": "tài liệu công bố/tổng quan"
+  },
+  "thresholds": [
+    {
+      "key": "registration.max_heldout_tre_mm",
+      "defined_at": "ivn/reg.py:77",
+      "unit": "mm",
+      "step": 4,
+      "current_synthetic_or_preset": 0.5,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Giữ giá trị đang dùng (preset registration_bsr_observed.json ivn_parameters; chưa kiểm chứng lâm sàng). Voxel ca thật 0,2/0,35 mm."
+      }
+    },
+    {
+      "key": "registration.max_surface_rms_mm",
+      "defined_at": "ivn/reg.py:78",
+      "unit": "mm",
+      "step": 4,
+      "current_synthetic_or_preset": 0.5,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Như trên (preset ivn_parameters)."
+      }
+    },
+    {
+      "key": "registration.min_icp_fitness",
+      "defined_at": "ivn/reg.py:79",
+      "unit": "tỉ lệ (0,1]",
+      "step": 4,
+      "current_synthetic_or_preset": 0.4,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.4,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Như trên (preset ivn_parameters)."
+      }
+    },
+    {
+      "key": "registration.max_landmark_drift_mm",
+      "defined_at": "ivn/reg.py:80",
+      "unit": "mm",
+      "step": 4,
+      "current_synthetic_or_preset": 2.5,
+      "approved_value": null,
+      "proposed": {
+        "value": 2.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Như trên (preset ivn_parameters)."
+      }
+    },
+    {
+      "key": "registration.min_landmark_pairs",
+      "defined_at": "ivn/reg.py:81",
+      "unit": "cặp",
+      "step": 4,
+      "current_synthetic_or_preset": 3,
+      "approved_value": null,
+      "proposed": {
+        "value": 4,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "reg.py docstring: tối thiểu 3, khuyến nghị >=4 khi lọc ngoại lai."
+      }
+    },
+    {
+      "key": "registration.min_landmark_spread_ratio",
+      "defined_at": "ivn/reg.py:82",
+      "unit": "tỉ số sigma2/sigma1",
+      "step": 4,
+      "current_synthetic_or_preset": 0.1,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.1,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "OSS SlicerAutomatedDentalTools AREG_IOSCBCT.py:49 MIN_LANDMARK_SPREAD_RATIO=0.10."
+      }
+    },
+    {
+      "key": "registration.max_scale_deviation",
+      "defined_at": "ivn/reg.py:83",
+      "unit": "tỉ lệ",
+      "step": 4,
+      "current_synthetic_or_preset": 0.08,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.08,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Preset ivn_parameters; chỉ để chặn sai đơn vị/méo tỉ lệ."
+      }
+    },
+    {
+      "key": "registration.min_reference_teeth",
+      "defined_at": "ivn/reg.py:84",
+      "unit": "răng",
+      "step": 4,
+      "current_synthetic_or_preset": 4,
+      "approved_value": null,
+      "proposed": {
+        "value": 4,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Preset ivn_parameters."
+      }
+    },
+    {
+      "key": "stability.max_dispersion_translation_mm",
+      "defined_at": "ivn/reg_stability.py:80",
+      "unit": "mm",
+      "step": 4,
+      "current_synthetic_or_preset": 0.1,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.1,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Preset ivn_parameters.stability."
+      }
+    },
+    {
+      "key": "stability.max_dispersion_rotation_deg",
+      "defined_at": "ivn/reg_stability.py:81",
+      "unit": "độ",
+      "step": 4,
+      "current_synthetic_or_preset": 0.3,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.3,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Preset ivn_parameters.stability."
+      }
+    },
+    {
+      "key": "canal.radius_mm",
+      "defined_at": "config/presets/canal_bsr_observed.json:4",
+      "unit": "mm",
+      "step": 3,
+      "current_synthetic_or_preset": 1.25,
+      "approved_value": null,
+      "proposed": {
+        "value": 1.25,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "BSR User Manual BS-LS-0161 Rev3 tr.76: ví dụ Nerve rộng 2,5 mm chia đôi (giá trị ví dụ quan sát, không phải khuyến cáo). Bác sĩ nên đo trên ca."
+      }
+    },
+    {
+      "key": "sinus.air_threshold",
+      "defined_at": "config/presets/sinus_bsr_observed.json (SinusPreset logic/sinus_step.py:21-26)",
+      "unit": "giá trị xám",
+      "step": 3,
+      "current_synthetic_or_preset": -400.0,
+      "approved_value": null,
+      "proposed": {
+        "value": null,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Không có nguồn BSR (K5 chưa xác minh). real_upper: p1/p50/p99 = -1000/-50/1678 (HU khai báo, chưa hiệu chuẩn). Bác sĩ chọn trên histogram vùng xoang."
+      }
+    },
+    {
+      "key": "sinus.bone_threshold",
+      "defined_at": "logic/sinus_step.py:25",
+      "unit": "giá trị xám",
+      "step": 3,
+      "current_synthetic_or_preset": 600.0,
+      "approved_value": null,
+      "proposed": {
+        "value": null,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Như trên; chỉ cần cho hàm trên."
+      }
+    },
+    {
+      "key": "sinus.error_budget_mm",
+      "defined_at": "logic/sinus_step.py:26",
+      "unit": "mm",
+      "step": 3,
+      "current_synthetic_or_preset": 0.5,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Preset hiện tại; >= 1 voxel (0,35 mm) cộng sai số phân đoạn."
+      }
+    },
+    {
+      "key": "measurement.error_budget_mm",
+      "defined_at": "ivn/planner.py:553 ; ivn/decision/adapter.py:176",
+      "unit": "mm",
+      "step": 5,
+      "current_synthetic_or_preset": 0.2,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Test e2e 0,20 / planner test 1,0. Đề xuất 0,5: ~1,5 voxel hàm trên (0,35) và sai số phân đoạn AI (OSS dentistry-implant-planner plan_safety.py:30 đo ống IAC lệch trong p95=0,46 mm trên mô hình của họ, không phải của ta)."
+      }
+    },
+    {
+      "key": "measurement.min_wall_mm",
+      "defined_at": "ivn/planner.py:552 ; ivn/decision/adapter.py:177",
+      "unit": "mm",
+      "step": 5,
+      "current_synthetic_or_preset": 1.0,
+      "approved_value": null,
+      "proposed": {
+        "value": 1.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Test e2e 1,0 / planner test 1,5. Tài liệu: thành xương má khoảng 1,8-2 mm giúp hạn chế tiêu xương (tổng quan nha khoa dentalcare.com ce626; chưa có ngưỡng đã chứng minh). Đề xuất 1,5, miền 1,0-2,0."
+      }
+    },
+    {
+      "key": "prosthetic.cement_spacer_mm",
+      "defined_at": "config/presets/prosthetic_bsr_observed.json case_parameters ; logic/prosthetic_step.py:160",
+      "unit": "mm",
+      "step": 6,
+      "current_synthetic_or_preset": null,
+      "approved_value": null,
+      "proposed": {
+        "value": null,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "BSR đọc từ cấu hình ca, không có mặc định cứng (R_G2_verification). Cần giá trị theo hệ thống xi măng/labo."
+      }
+    },
+    {
+      "key": "prosthetic.screw_channel_diameter_mm",
+      "defined_at": "logic/prosthetic_step.py default_screw_channel ; ui/prosthetic_panel.py:84",
+      "unit": "mm",
+      "step": 6,
+      "current_synthetic_or_preset": null,
+      "approved_value": null,
+      "proposed": {
+        "value": null,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Theo catalog hãng implant/Ti-base thật; không có giá trị chung."
+      }
+    },
+    {
+      "key": "crown_tibase.min_thickness_mm",
+      "defined_at": "config/presets/crown_tibase_bsr_observed.json ; prosthetic_panel.py:81",
+      "unit": "mm",
+      "step": 6,
+      "current_synthetic_or_preset": 0.5,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "BSR quan sát CAD!0x18013ab60 (+0x2a0), miền 0,05-2,5; K23 xác nhận a=0,5."
+      }
+    },
+    {
+      "key": "safety.min_implant_nerve_distance_mm",
+      "defined_at": "ivn/decision constraint clearance_canal_effective_mm (model.py:324) ; safety_link.py:84-123",
+      "unit": "mm",
+      "step": 8,
+      "current_synthetic_or_preset": 2.0,
+      "approved_value": null,
+      "proposed": {
+        "value": 2.0,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "BSR CImplantValidator ctor 0x140b2ade0 +0x18=2,0 mm (R_B_registration_safety_L3.md §2.2); OSS dentistry-implant-planner plan_safety.py:24 SAFETY_MARGIN_MM=2,00. Chú ý: ta áp lên giá trị SAU trừ sai số."
+      }
+    },
+    {
+      "key": "safety.min_implant_implant_distance_mm",
+      "defined_at": "ivn/safety_link.py:123 PairSafetyConfig.min_surface_distance_mm",
+      "unit": "mm",
+      "step": 7,
+      "current_synthetic_or_preset": null,
+      "approved_value": null,
+      "proposed": {
+        "value": 3.0,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "BSR +0x08=3,0 mm; OSS plan_metrics.py:38 INTER_IMPLANT_MIN_MM=3,00. Chỉ cần nếu ca có >1 implant."
+      }
+    },
+    {
+      "key": "safety.max_implant_axis_angle_deg",
+      "defined_at": "ivn/safety_link.py:123 PairSafetyConfig.max_axis_angle_deg",
+      "unit": "độ",
+      "step": 7,
+      "current_synthetic_or_preset": null,
+      "approved_value": null,
+      "proposed": {
+        "value": 15.0,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "BSR +0x0c=15 độ (cùng file R_B). Chỉ cần nếu >1 implant."
+      }
+    },
+    {
+      "key": "safety.min_adjacent_tooth_distance_mm",
+      "defined_at": "Constraint clearance_root_effective_mm (ivn/decision/model.py:324)",
+      "unit": "mm",
+      "step": 8,
+      "current_synthetic_or_preset": null,
+      "approved_value": null,
+      "proposed": {
+        "value": 1.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "OSS dentistry-implant-planner plan_metrics.py:37 ADJACENT_MIN_MM=1,50 (BSR có kiểm chân răng nhưng chưa giải mã ngưỡng)."
+      }
+    },
+    {
+      "key": "safety.drill_tip_length_mm",
+      "defined_at": "ivn/guide.py:109 DrillKitSpec.drill_tip_length_mm",
+      "unit": "mm",
+      "step": 7,
+      "current_synthetic_or_preset": 3.0,
+      "approved_value": null,
+      "proposed": {
+        "value": null,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Theo kit khoan thật của hãng. Tham khảo OSS Dental-CBCT-Viewer guideValidate.ts:26 DRILL_OVERSHOOT_MM=2 (mũi vượt đỉnh implant)."
+      }
+    },
+    {
+      "key": "decision.min_bone_wall_effective_mm",
+      "defined_at": "Constraint C-WALL-EFF (ivn/decision/model.py:324)",
+      "unit": "mm",
+      "step": 8,
+      "current_synthetic_or_preset": 0.25,
+      "approved_value": null,
+      "proposed": {
+        "value": null,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Hiện là giá trị synthetic; không có nguồn BSR/OSS. Bác sĩ phải chọn; gợi ý nhất quán với min_wall_mm - error_budget_mm."
+      }
+    },
+    {
+      "key": "decision.bone_containment_ratio_min",
+      "defined_at": "Constraint C-CONTAINMENT (hàm trên)",
+      "unit": "tỉ lệ",
+      "step": 8,
+      "current_synthetic_or_preset": 0.95,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.95,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Test e2e synthetic; không có nguồn ngoài."
+      }
+    },
+    {
+      "key": "plan_tolerance.position_mm",
+      "defined_at": "ivn/knowledge/corrections.py:24 ; logic/demo_case.py:591",
+      "unit": "mm",
+      "step": 8,
+      "current_synthetic_or_preset": 0.5,
+      "approved_value": null,
+      "proposed": {
+        "value": 0.5,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Giá trị demo."
+      }
+    },
+    {
+      "key": "plan_tolerance.angle_deg",
+      "defined_at": "ivn/knowledge/corrections.py:26 ; logic/demo_case.py:592",
+      "unit": "độ",
+      "step": 8,
+      "current_synthetic_or_preset": 3.0,
+      "approved_value": null,
+      "proposed": {
+        "value": 3.0,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Giá trị demo."
+      }
+    },
+    {
+      "key": "layers.safety_margin_mm",
+      "defined_at": "logic/layers.py:208 configure_safety_margin ; shell_logic.py:27-28",
+      "unit": "mm",
+      "step": 8,
+      "current_synthetic_or_preset": null,
+      "approved_value": null,
+      "proposed": {
+        "value": 2.0,
+        "status": "ĐỀ XUẤT — cần bác sĩ duyệt",
+        "source": "Đồng nhất với khoảng cách tối thiểu implant-nerve (BSR 2,0 mm)."
+      }
+    }
+  ]
+}
