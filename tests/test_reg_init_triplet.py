@@ -9,7 +9,7 @@ from ivn.geom.phantom_ios import make_ios_cbct_phantom
 from ivn.reg_init_triplet import TripletInitError, triplet_initial_pose
 from ivn.reg_metrics import SurfaceMetricsError, surface_distance_stats
 
-KW = dict(edge_tol_mm=3.0, inlier_tol_mm=0.3, min_edge_mm=15.0, max_edge_mm=70.0, n_keypoints=45,
+KW = dict(method="ivn_edge_1map", edge_tol_mm=3.0, inlier_tol_mm=0.3, min_edge_mm=15.0, max_edge_mm=70.0, n_keypoints=45,
           min_inlier_fraction=0.5, ambiguity_score_ratio=0.9, distinct_angle_deg=10.0,
           distinct_shift_mm=8.0, mirror_score_ratio=0.9)
 

@@ -27,6 +27,19 @@ Nguon khoa hoc: Mladenovic N., Hansen P., Comput. Oper. Res. 24(11):1097-1100 (1
 doi:10.1016/S0305-0548(97)00031-2; Hansen P., Mladenovic N., Eur. J. Oper. Res. 130(3):449-467
 (2001), doi:10.1016/S0377-2217(00)00100-4.
 
+P-01 (A06): hai phuong phap, chon bang ``method`` cua ``refine_candidates_vns``:
+
+* ``"bsr_vns"`` (MAC DINH, tai hien cau truc BSR da giai ma, K15 §2/§4 + P-01): 6 bien (3 vi tri mm, 2 goc do, 1 "ban kinh"),
+  5 lang gieng CO DINH theo thu tu [vi tri lon, vi tri nho, goc lon, goc nho, ban kinh], VND moi lang gieng lap toi khi het
+  cai thien, khong restart; lac U(-s, s) k toa do ngau nhien (k = 0..kmax), nhan neu cai thien > epsilon, k := 1 khi nhan;
+  dung sau > ``max_stall_rounds`` vong that bai lien tiep. Khong co giai doan K6 truoc. Buoc/hang so lay tu K15 §2 (L3/L2),
+  xem ``BsrVnsConfig``. Bien "ban kinh" cua BSR la R lien tuc (buoc 0.1 mm); ImplantVN chi co duong kinh catalog roi rac nen
+  bien thu 6 la CHI SO muc duong kinh (cung hang/model/chieu dai) va buoc = muc ke can (khong noi suy, khong snap lai).
+* ``"ivn_k6_vns"`` (bien the ImplantVN cu, giu de benchmark doi chieu): K6 compass roi VNS lang gieng la compass.
+
+Bo sinh ngau nhien ``bsr_vns``: ``numpy.random.Generator`` co hat giong (tat dinh); KHONG khop tung bit voi mt19937 cua BSR
+(khong yeu cau). Phan phoi lac U(-s, s) va chon toa do dong deu la dang da giai ma muc L2 (K15 §2).
+
 Python 3.9, chi dung numpy + thu vien chuan (``random.Random`` = Mersenne Twister, tat dinh).
 """
 from __future__ import annotations
@@ -34,9 +47,11 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
+import numpy as np
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from .plan_refine import (
+    _PoseEvaluator,
     RefineConfig,
     RefineError,
     RefineResult,
@@ -199,20 +214,324 @@ def vns_maximize(
             "termination": termination, "moves": moves, "shakes": shakes}
 
 
+# ---------------------------------------------------------------------------
+# P-01 / A06: VNS cau truc BSR (6 bien, 5 lang gieng co dinh, khong restart)
+# ---------------------------------------------------------------------------
+
+METHOD_BSR = "bsr_vns"
+METHOD_IVN = "ivn_k6_vns"
+METHODS = (METHOD_BSR, METHOD_IVN)
+
+
+@dataclass(frozen=True)
+class BsrVnsConfig:
+    """Tham so VNS cau truc BSR. Gia tri mac dinh = HANG SO THUAT TOAN da giai ma (K15 §2), KHONG phai nguong lam sang.
+
+    Don vi: vi tri mm, goc do (cung tham so ``tan`` nhu BSR: truc ~ (tan a1, tan a2, 1)), epsilon theo don vi muc tieu
+    cua ImplantVN (mm do du). LUU Y: epsilon = 0.001 cua BSR la don vi tong phat co trong so cua BSR, KHONG cung don vi
+    do du mm; day chi la dung sai cai thien, tuong thich ve cap do, khong tuong duong ve nghia.
+
+    Attributes:
+        rng_seed: BAT BUOC (hat giong ``numpy.random.Generator``).
+        kmax: so lan lac toi da trong mot vong (k = 0..kmax); BSR quan sat 15.
+        max_stall_rounds: dung khi so vong that bai lien tiep > gia tri nay; BSR quan sat 5.
+        epsilon: nhan nghiem moi khi cai thien > epsilon; BSR quan sat 0.001.
+        pos_large_mm / pos_small_mm: buoc lang gieng vi tri lon / nho (2.0 / 0.5 mm).
+        ang_large_deg / ang_small_deg: buoc lang gieng goc lon / nho (4 / 1 do).
+        shake_pos_mm / shake_ang_deg: nua do rong lac U(-s, s): 0.5 mm / 1 do; ban kinh KHONG lac (s = 0, da giai ma).
+        radius_candidate_refs: cac ``ref`` catalog duoc phep lam muc "ban kinh". ``None`` = chi cac ref nam trong
+            ``catalog_subset_refs`` cua luoi planner (neu luoi khong gioi han thi ca catalog), luon loc cung hang/model/
+            chieu dai voi seed. Truyen tuple ro rang de mo rong tap duoc phep (nguoi duyet quyet).
+    """
+
+    rng_seed: int
+    kmax: int = 15
+    max_stall_rounds: int = 5
+    epsilon: float = 0.001
+    pos_large_mm: float = 2.0
+    pos_small_mm: float = 0.5
+    ang_large_deg: float = 4.0
+    ang_small_deg: float = 1.0
+    shake_pos_mm: float = 0.5
+    shake_ang_deg: float = 1.0
+    radius_candidate_refs: Optional[Tuple[str, ...]] = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.rng_seed, bool) or not isinstance(self.rng_seed, int):
+            raise RefineError(f"rng_seed: phai la so nguyen, nhan {self.rng_seed!r}")
+        for nm in ("kmax", "max_stall_rounds"):
+            object.__setattr__(self, nm, _pos_int(getattr(self, nm), nm))
+        for nm in ("epsilon", "pos_large_mm", "pos_small_mm", "ang_large_deg", "ang_small_deg", "shake_pos_mm",
+                   "shake_ang_deg"):
+            object.__setattr__(self, nm, _finite(getattr(self, nm), nm, strictly_positive=True))
+        if self.radius_candidate_refs is not None:
+            if isinstance(self.radius_candidate_refs, (str, bytes)):
+                raise RefineError("radius_candidate_refs: phai la tuple cac ref")
+            refs = tuple(self.radius_candidate_refs)
+            if not all(isinstance(r, str) and r for r in refs):
+                raise RefineError("radius_candidate_refs: moi phan tu phai la ref khong rong")
+            object.__setattr__(self, "radius_candidate_refs", refs)
+
+
+def bsr_neighborhoods(cfg: BsrVnsConfig, n_pos: int = 3, n_ang: int = 2, with_radius: bool = True):
+    """5 lang gieng co dinh theo thu tu BSR: (cac toa do, buoc). Toa do: vi tri [0, n_pos), goc, roi bien cuoi (muc ban kinh)."""
+    pos = tuple(range(n_pos))
+    ang = tuple(range(n_pos, n_pos + n_ang))
+    nb = [(pos, cfg.pos_large_mm), (pos, cfg.pos_small_mm), (ang, cfg.ang_large_deg), (ang, cfg.ang_small_deg)]
+    if with_radius:
+        nb.append(((n_pos + n_ang,), 1.0))
+    return tuple(nb)
+
+
+def vns_bsr_maximize(
+    evaluate: _EvalFn,
+    q0: Sequence[float],
+    lower: Sequence[float],
+    upper: Sequence[float],
+    neighborhoods: Sequence[Tuple[Sequence[int], float]],
+    shake_steps: Sequence[float],
+    *,
+    kmax: int,
+    max_stall_rounds: int,
+    epsilon: float,
+    max_evaluations: int,
+    rng_seed: int,
+    accept: Optional[Callable[[Tuple[float, ...]], bool]] = None,
+    start: Optional[Tuple[float, Any]] = None,
+) -> Dict[str, Any]:
+    """VNS cau truc BSR, TOI DA HOA ``evaluate(q)[0]`` (``-inf`` = khong hop le, khong bao gio duoc nhan).
+
+    Vong chinh: k = 0..kmax; ``x' = shake(best, k)``; ``x'' = VND(x')``; nhan khi ``f(x'') > f(best) + epsilon`` va dat
+    k := 1. Vong that bai lien tiep > ``max_stall_rounds`` thi dung (khong restart). Lac: k lan, moi lan chon DONG DEU mot
+    toa do roi cong U(-s_i, s_i); neu ra ngoai hop thi bo qua toa do do (``shake_steps[i] == 0`` => toa do bat dong).
+    VND: lan luot tung lang gieng theo thu tu co dinh, KHONG quay lai lang gieng dau sau khi cai thien; moi lang gieng lap:
+    thu +/-buoc tren tung toa do (diem ngoai hop bi bo, khong kep), lay thu tot nhat cai thien > epsilon, den khi het.
+    ``evaluations`` dem so lan goi ``evaluate`` THAT, khong vuot ``max_evaluations``. Tat dinh theo ``rng_seed``.
+    """
+    n = len(q0)
+    if not (len(lower) == len(upper) == len(shake_steps) == n):
+        raise RefineError("vns_bsr_maximize: do dai tham so khong khop")
+    for coords, step in neighborhoods:
+        if not coords or any(not (0 <= int(i) < n) for i in coords) or not (math.isfinite(step) and step > 0.0):
+            raise RefineError("vns_bsr_maximize: lang gieng khong hop le")
+    if not (math.isfinite(epsilon) and epsilon >= 0.0):
+        raise RefineError("epsilon phai >= 0")
+    lo = [float(x) for x in lower]
+    hi = [float(x) for x in upper]
+    rng = np.random.default_rng(int(rng_seed))
+    cache: Dict[Tuple[float, ...], Tuple[float, Any]] = {}
+    evals = 0
+    exhausted = False
+    box_tol = 1e-9
+
+    def key_of(q: Sequence[float]) -> Tuple[float, ...]:
+        return tuple(round(float(x), 12) for x in q)
+
+    def inside(q: Sequence[float]) -> bool:
+        return all(lo[i] - box_tol <= q[i] <= hi[i] + box_tol for i in range(n))
+
+    def ev(q: Tuple[float, ...]) -> Tuple[float, Any]:
+        nonlocal evals, exhausted
+        kq = key_of(q)
+        if kq in cache:
+            return cache[kq]
+        if evals >= max_evaluations:
+            exhausted = True
+            return -math.inf, None
+        evals += 1
+        val, payload = evaluate(q)
+        if val != val:
+            val = -math.inf
+        cache[kq] = (float(val), payload)
+        return cache[kq]
+
+    cur = tuple(float(x) for x in q0)
+    if start is not None:
+        cache[key_of(cur)] = (float(start[0]), start[1])
+    f_best, p_best = ev(cur)
+    if f_best == -math.inf:
+        return {"q": cur, "value": f_best, "payload": p_best, "evaluations": evals,
+                "termination": "start_invalid", "moves": 0, "shakes": 0, "rounds": 0}
+
+    def vnd(x: Tuple[float, ...], fx: float, px: Any):
+        for coords, step in neighborhoods:
+            while True:
+                bt = None
+                bf = fx
+                for i in coords:
+                    for sgn in (1.0, -1.0):
+                        cand = list(x)
+                        cand[i] = cand[i] + sgn * step
+                        cand_t = tuple(cand)
+                        if not inside(cand_t) or (accept is not None and not accept(cand_t)):
+                            continue
+                        f, p = ev(cand_t)
+                        if exhausted:
+                            return x, fx, px
+                        if f > bf + epsilon:
+                            bt, bf, bp = cand_t, f, p
+                if bt is None:
+                    break
+                x, fx, px = bt, bf, bp
+        return x, fx, px
+
+    best = cur
+    moves = shakes = rounds = 0
+    stall = 0
+    termination = "stalled"
+    while stall <= max_stall_rounds:
+        rounds += 1
+        improved_round = False
+        k = 0
+        while k <= kmax:
+            if exhausted or evals >= max_evaluations:
+                termination = "budget"
+                return {"q": best, "value": f_best, "payload": p_best, "evaluations": evals,
+                        "termination": termination, "moves": moves, "shakes": shakes, "rounds": rounds}
+            x = list(best)
+            for _ in range(k):
+                i = int(rng.integers(n))
+                v = x[i] + float(rng.uniform(-shake_steps[i], shake_steps[i])) if shake_steps[i] > 0.0 else x[i]
+                if lo[i] - box_tol <= v <= hi[i] + box_tol:
+                    x[i] = v
+            if k >= 1:
+                shakes += 1
+            x_t = tuple(x)
+            if accept is not None and not accept(x_t):
+                k += 1
+                continue
+            fx, px = ev(x_t)
+            if exhausted:
+                continue  # vong dau vong se thoat voi "budget"
+            if fx == -math.inf:
+                k += 1
+                continue
+            x_t, fx, px = vnd(x_t, fx, px)
+            if exhausted:
+                if fx > f_best + epsilon:
+                    best, f_best, p_best = x_t, fx, px
+                    moves += 1
+                termination = "budget"
+                return {"q": best, "value": f_best, "payload": p_best, "evaluations": evals,
+                        "termination": termination, "moves": moves, "shakes": shakes, "rounds": rounds}
+            if fx > f_best + epsilon:
+                best, f_best, p_best = x_t, fx, px
+                moves += 1
+                improved_round = True
+                k = 1
+            else:
+                k += 1
+        stall = 0 if improved_round else stall + 1
+    return {"q": best, "value": f_best, "payload": p_best, "evaluations": evals,
+            "termination": termination, "moves": moves, "shakes": shakes, "rounds": rounds}
+
+
+def _radius_levels(planner_input: PlannerInput, seed_ref: str, cfg: BsrVnsConfig) -> Tuple[Tuple[str, ...], int]:
+    """Cac ref (cung hang + model + chieu dai voi seed) xep theo duong kinh tang; tra (refs, chi so cua seed)."""
+    items = {str(getattr(it, "ref", "")): it for it in planner_input.catalog}
+    if seed_ref not in items:
+        raise RefineError(f"seed ref {seed_ref!r} khong co trong catalog cua planner_input")
+    base = items[seed_ref]
+    if cfg.radius_candidate_refs is not None:
+        allowed = set(cfg.radius_candidate_refs)
+    else:
+        sub = planner_input.config.search_grid.catalog_subset_refs
+        allowed = set(sub) if sub is not None else set(items)
+    allowed.add(seed_ref)
+    pool = []
+    for ref in allowed:
+        it = items.get(ref)
+        if it is None:
+            continue
+        if (it.manufacturer == base.manufacturer and it.model == base.model
+                and abs(float(it.length_mm) - float(base.length_mm)) < 1e-9):
+            pool.append((float(it.diameter_mm), ref))
+    pool.sort()
+    refs = tuple(r for _, r in pool)
+    return refs, refs.index(seed_ref)
+
+
 def refine_candidates_vns(
     planner_input: PlannerInput,
     seeds: Sequence[Candidate],
     config: RefineConfig,
-    vns: VnsConfig,
+    vns: Any,
+    *,
+    method: str = METHOD_BSR,
 ) -> RefineResult:
-    """Nhu ``plan_refine.refine_candidates`` nhung loi tim kiem la VNS (OPT-IN, K15).
+    """Nhu ``plan_refine.refine_candidates`` nhung loi tim kiem la VNS (OPT-IN).
 
-    Hop tin cay, cong an toan bat buoc, parity R1, gop trung pose: dung chung voi K6 (cung ham).
-    Ung vien them co id ``<seed>__vns``. Bo sinh ngau nhien tat dinh: moi seed dung
-    ``vns.rng_seed`` + thu tu goi (tat dinh theo thu tu seed).
+    ``method="bsr_vns"`` (mac dinh): ``vns`` la ``BsrVnsConfig``; VNS cau truc BSR, 6 bien (3 vi tri, 2 goc, muc duong kinh
+    catalog), ung vien them co id ``<seed>__vns_bsr`` (co the doi ``catalog_ref``). ``method="ivn_k6_vns"``: ``vns`` la
+    ``VnsConfig``; K6 compass roi VNS (K15 cu), id ``<seed>__vns``. Hop tin cay, cong an toan bat buoc (ke ca khi doi
+    duong kinh: moi metric khong xau hon seed), parity R1, gop trung pose: dung chung voi K6. Tat dinh theo hat giong.
     """
+    if method not in METHODS:
+        raise RefineError(f"method: phai la mot trong {METHODS}, nhan {method!r}")
+    if method == METHOD_BSR:
+        if not isinstance(vns, BsrVnsConfig):
+            raise RefineError("vns: phai la BsrVnsConfig khi method='bsr_vns'")
+        return _refine_bsr(planner_input, seeds, config, vns)
+    return _refine_k6_vns(planner_input, seeds, config, vns)
+
+
+def _refine_bsr(planner_input: PlannerInput, seeds: Sequence[Candidate], config: RefineConfig,
+                vns: BsrVnsConfig) -> RefineResult:
+    if isinstance(seeds, (str, bytes)):
+        raise RefineError("seeds: phai la sequence Candidate")
+    state = {"calls": 0, "levels": {}}
+
+    def optimizer(evaluator, q0, lower, upper, steps, mins, *, max_evaluations, accept, contraction,
+                  expansion, improvement_tol, start):
+        idx = state["calls"]
+        state["calls"] += 1
+        refs, lvl0 = _radius_levels(planner_input, evaluator._ref, vns)
+        evs = {lvl0: evaluator}
+
+        def ev_for(level: int):
+            if level not in evs:
+                evs[level] = _PoseEvaluator(evaluator._inp, refs[level], evaluator._scenario_key, evaluator._cfg,
+                                            evaluator._seed_metrics)
+            return evs[level]
+
+        def ev6(q):
+            level = int(round(q[5]))
+            if not 0 <= level < len(refs):
+                return -math.inf, None
+            return ev_for(level)(tuple(q[:5]))
+
+        lo6 = tuple(lower) + (0.0,)
+        hi6 = tuple(upper) + (float(len(refs) - 1),)
+        shake = (vns.shake_pos_mm,) * 3 + (vns.shake_ang_deg,) * 2 + (0.0,)
+        acc6 = None if accept is None else (lambda q: accept(tuple(q[:5])))
+        r = vns_bsr_maximize(
+            ev6, tuple(q0) + (float(lvl0),), lo6, hi6, bsr_neighborhoods(vns, with_radius=len(refs) > 1), shake,
+            kmax=vns.kmax, max_stall_rounds=vns.max_stall_rounds, epsilon=vns.epsilon,
+            max_evaluations=max_evaluations, rng_seed=vns.rng_seed + idx, accept=acc6, start=start,
+        )
+        return r
+
+    res = refine_candidates(planner_input, seeds, config, optimizer=optimizer, id_suffix="__vns_bsr",
+                            algorithm_name="bsr_vns_6var_5nbr_no_restart")
+    prov = dict(res.provenance)
+    prov.update({
+        "vns_version": VNS_VERSION,
+        "vns_method": METHOD_BSR,
+        "vns": {"kmax": vns.kmax, "max_stall_rounds": vns.max_stall_rounds, "rng_seed": vns.rng_seed,
+                "epsilon": vns.epsilon, "pos_large_mm": vns.pos_large_mm, "pos_small_mm": vns.pos_small_mm,
+                "ang_large_deg": vns.ang_large_deg, "ang_small_deg": vns.ang_small_deg,
+                "shake_pos_mm": vns.shake_pos_mm, "shake_ang_deg": vns.shake_ang_deg,
+                "radius_moves": "adjacent catalog diameters (same manufacturer/model/length)",
+                "rng": "numpy.random.Generator (not bit-identical to mt19937)"},
+        "bsr_source": "K15 §2/§4 (structure L3, VND detail L2); Mladenovic-Hansen 1997",
+    })
+    return RefineResult(refined=res.refined, reports=res.reports, provenance=prov)
+
+
+def _refine_k6_vns(planner_input: PlannerInput, seeds: Sequence[Candidate], config: RefineConfig,
+                   vns: VnsConfig) -> RefineResult:
     if not isinstance(vns, VnsConfig):
-        raise RefineError("vns: phai la VnsConfig")
+        raise RefineError("vns: phai la VnsConfig khi method='ivn_k6_vns'")
     if isinstance(seeds, (str, bytes)):
         raise RefineError("seeds: phai la sequence Candidate")
     state = {"calls": 0}
@@ -254,9 +573,11 @@ def refine_candidates_vns(
         "vns_version": VNS_VERSION,
         "vns": {"kmax": vns.kmax, "max_stall_rounds": vns.max_stall_rounds, "rng_seed": vns.rng_seed,
                 "shake_step_mm": vns.shake_step_mm, "shake_step_deg": vns.shake_step_deg},
-        "bsr_source": "BlueSkyPlan.exe!0x141477ad0 (L3 cau truc); Mladenovic-Hansen 1997",
+        "vns_method": METHOD_IVN,
+        "bsr_source": "K15 §2 (cau truc L3, chi muon vong lac + dung sau vong that bai); Mladenovic-Hansen 1997",
     })
     return RefineResult(refined=res.refined, reports=res.reports, provenance=prov)
 
 
-__all__ = ["VNS_VERSION", "VnsConfig", "vns_maximize", "refine_candidates_vns"]
+__all__ = ["VNS_VERSION", "VnsConfig", "BsrVnsConfig", "METHOD_BSR", "METHOD_IVN", "bsr_neighborhoods",
+           "vns_maximize", "vns_bsr_maximize", "refine_candidates_vns"]

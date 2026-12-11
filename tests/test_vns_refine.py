@@ -80,8 +80,8 @@ def test_refine_vns_never_worse_than_k6_same_budget_and_parity(env):  # noqa: F8
     cfg = _cfg(max_evaluations=120, max_total_evaluations=1000)
     seeds = select_seed_candidates(env["cands"], cfg, 2)
     k6 = refine_candidates(env["inp"], seeds, cfg)
-    vn = refine_candidates_vns(env["inp"], seeds, cfg, _vcfg())
-    again = refine_candidates_vns(env["inp"], seeds, cfg, _vcfg())
+    vn = refine_candidates_vns(env["inp"], seeds, cfg, _vcfg(), method="ivn_k6_vns")
+    again = refine_candidates_vns(env["inp"], seeds, cfg, _vcfg(), method="ivn_k6_vns")
     assert [(r.seed_id, r.slack_after, r.q_after) for r in vn.reports] == \
         [(r.seed_id, r.slack_after, r.q_after) for r in again.reports]
     for a, b in zip(k6.reports, vn.reports):
@@ -112,6 +112,8 @@ def test_default_refine_bit_identical_and_py39(env):  # noqa: F811
         ast.parse((REPO / "ivn" / f).read_text(encoding="utf-8"), feature_version=(3, 9))
     with pytest.raises(RefineError):
         refine_candidates_vns(env["inp"], seeds, cfg, "khong_phai_VnsConfig")  # type: ignore[arg-type]
+    with pytest.raises(RefineError):
+        refine_candidates_vns(env["inp"], seeds, cfg, "khong_phai_VnsConfig", method="ivn_k6_vns")  # type: ignore[arg-type]
 
 
 def test_untrusted_optimizer_result_is_reverified_fail_closed(env):  # noqa: F811

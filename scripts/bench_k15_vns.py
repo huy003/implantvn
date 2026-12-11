@@ -15,7 +15,7 @@ from ivn.geom.grid import LabelMap
 from ivn.plan_refine import RefineConfig, SlackTerm, refine_candidates, select_seed_candidates
 from ivn.planner import (AnatomyMasks, CatalogMetadata, MeasurementConfig, PlannerConfig, PlannerInput,
                          ProstheticTarget, SearchGridConfig, plan_with_diagnostics)
-from ivn.vns_refine import VnsConfig, refine_candidates_vns
+from ivn.vns_refine import BsrVnsConfig, VnsConfig, refine_candidates_vns
 
 ROOT = Path(__file__).resolve().parent.parent
 REF = "SYNTH-3.0x10.0"
@@ -72,6 +72,14 @@ def rcfg():
                         min_step_mm=0.01, min_step_deg=0.05, forbidden_true_flags=("collision_canal",))
 
 
+RADIUS_REFS = ("SYNTH-3.0x10.0", "SYNTH-4.0x10.0", "SYNTH-4.5x10.0", "SYNTH-5.0x10.0")
+
+
+def bcfg(radius=False):
+    # Hang so thuat toan BSR da giai ma (K15 §2) la mac dinh cua BsrVnsConfig; chi hat giong do nguoi goi dat.
+    return BsrVnsConfig(rng_seed=15, radius_candidate_refs=RADIUS_REFS if radius else None)
+
+
 def main() -> None:
     rows = []
     with tempfile.TemporaryDirectory() as td:
@@ -81,14 +89,18 @@ def main() -> None:
             cfg = rcfg()
             cands = plan_with_diagnostics(inp).candidates
             seeds = select_seed_candidates(cands, cfg, 2)
-            for label, fn in (("K6", lambda: refine_candidates(inp, seeds, cfg)),
-                              ("VNS", lambda: refine_candidates_vns(inp, seeds, cfg, vcfg()))):
+            for label, fn in (
+                ("K6", lambda: refine_candidates(inp, seeds, cfg)),
+                ("ivn_k6_vns", lambda: refine_candidates_vns(inp, seeds, cfg, vcfg(), method="ivn_k6_vns")),
+                ("bsr_vns", lambda: refine_candidates_vns(inp, seeds, cfg, bcfg())),
+                ("bsr_vns+radius", lambda: refine_candidates_vns(inp, seeds, cfg, bcfg(radius=True))),
+            ):
                 t = time.perf_counter()
                 res = fn()
                 dt = time.perf_counter() - t
                 for r in res.reports:
                     rows.append((name, label, r.seed_id[-24:], r.slack_before, r.slack_after, r.evaluations, dt))
-    print("variant | alg | seed | slack_before | slack_after | evals | t_total_s")
+    print("variant | alg | seed | slack_before | slack_after | evals | t_total_s (2 seeds)")
     for r in rows:
         print(" | ".join(f"{v:.4f}" if isinstance(v, float) else str(v) for v in r))
 

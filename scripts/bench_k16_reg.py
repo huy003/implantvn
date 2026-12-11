@@ -19,6 +19,13 @@ from ivn.reg_init_triplet import triplet_initial_pose
 PARAMS = dict(edge_tol_mm=3.0, inlier_tol_mm=0.3, min_edge_mm=15.0, max_edge_mm=70.0, n_keypoints=45,
               min_inlier_fraction=0.5, ambiguity_score_ratio=0.9, distinct_angle_deg=10.0,
               distinct_shift_mm=8.0, mirror_score_ratio=0.9)
+# P-01: so hai phuong phap khop bo ba. match_tol_mm chi dung cho bsr_d2_perm (tau = tol^2 tren d^2); 30.0 la gia tri
+# quan sat trong BSR (tham khao), 14.0 cho dung sai hieu dung tol^2/(2d) ~ 2 mm o d ~ 40 mm (gan edge_tol 3 mm tuyen tinh).
+VARIANTS = (
+    ("ivn_edge_1map", dict(method="ivn_edge_1map")),
+    ("bsr_d2_perm tol=14", dict(method="bsr_d2_perm", match_tol_mm=14.0)),
+    ("bsr_d2_perm tol=30", dict(method="bsr_d2_perm", match_tol_mm=30.0)),
+)
 ANGLES = (30, 60, 90, 120, 150, 180)
 N_TRIALS = 12
 WRONG_MM = 1.0
@@ -86,35 +93,35 @@ def run_icp(src, srcn, dst, dstn, t0):
 
 
 def main():
-    print("scenario | n | ICP-only đúng | triplet ok | ok&đúng | FALSE-OK (ok nhưng sai) | thời gian triplet TB (s)")
+    print("scenario | variant | n | ICP-only dung | triplet ok | ok&dung | FALSE-OK | thoi gian triplet TB (s)")
     for scen in ("clean", "noisy", "partial", "ellipse_closed"):
-        n_icp = n_ok = n_good = n_false = 0
-        tt = 0.0
-        for s in range(N_TRIALS):
-            ang = ANGLES[s % len(ANGLES)]
-            src, srcn, dst, dstn, gt = make_case(scen, s, ang)
-            if pose_err(run_icp(src, srcn, dst, dstn, np.eye(4)), gt, src) < WRONG_MM:
-                n_icp += 1
-            t0 = time.time()
-            res = triplet_initial_pose(src, srcn, dst, dstn, **PARAMS)
-            tt += time.time() - t0
-            if not res.ok:
-                continue
-            n_ok += 1
-            tree = cKDTree(dst)
-            best = None
-            for cand in res.candidates[:3]:
-                tr = run_icp(src, srcn, dst, dstn, cand)
-                d, _ = tree.query(src @ tr[:3, :3].T + tr[:3, 3])
-                e = float(np.mean(np.minimum(d, 1.0) ** 2))
-                if best is None or e < best[0]:
-                    best = (e, tr)
-            if pose_err(best[1], gt, src) < WRONG_MM:
-                n_good += 1
-            else:
-                n_false += 1
-        print("%s | %d | %d | %d | %d | %d | %.1f" % (scen, N_TRIALS, n_icp, n_ok, n_good, n_false, tt / N_TRIALS))
-        sys.stdout.flush()
+        cases = [make_case(scen, s, ANGLES[s % len(ANGLES)]) for s in range(N_TRIALS)]
+        n_icp = sum(1 for src, srcn, dst, dstn, gt in cases
+                    if pose_err(run_icp(src, srcn, dst, dstn, np.eye(4)), gt, src) < WRONG_MM)
+        for label, extra in VARIANTS:
+            n_ok = n_good = n_false = 0
+            tt = 0.0
+            for src, srcn, dst, dstn, gt in cases:
+                t0 = time.time()
+                res = triplet_initial_pose(src, srcn, dst, dstn, **PARAMS, **extra)
+                tt += time.time() - t0
+                if not res.ok:
+                    continue
+                n_ok += 1
+                tree = cKDTree(dst)
+                best = None
+                for cand in res.candidates[:3]:
+                    tr = run_icp(src, srcn, dst, dstn, cand)
+                    d, _ = tree.query(src @ tr[:3, :3].T + tr[:3, 3])
+                    e = float(np.mean(np.minimum(d, 1.0) ** 2))
+                    if best is None or e < best[0]:
+                        best = (e, tr)
+                if pose_err(best[1], gt, src) < WRONG_MM:
+                    n_good += 1
+                else:
+                    n_false += 1
+            print("%s | %s | %d | %d | %d | %d | %d | %.1f" % (scen, label, N_TRIALS, n_icp, n_ok, n_good, n_false, tt / N_TRIALS))
+            sys.stdout.flush()
 
 
 if __name__ == "__main__":

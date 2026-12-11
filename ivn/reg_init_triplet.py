@@ -3,6 +3,19 @@
 Bài toán: cho hai bề mặt có pháp tuyến (nguồn = IOS, đích = CBCT) chưa biết tư thế ban đầu
 (xoay có thể tới 180 độ), tìm ứng viên biến đổi cứng đủ gần để ICP cục bộ hội tụ đúng.
 
+Hai phương pháp khớp bộ ba (``method``):
+
+* ``"bsr_d2_perm"`` (MẶC ĐỊNH; tái hiện lời giải BSR đã giải mã, ``docs/knowledge/K16.md`` §Sai lệch + P-01): so sánh BÌNH PHƯƠNG
+  khoảng cách ``|d2_A - d2_B| < tau`` với ``tau = tol^2`` (``tol`` = ``match_tol_mm``, mm; giá trị quan sát trong BSR là
+  30.0 mm nên ``tau`` = 900 mm^2 - rất lỏng, CHỈ là giá trị tham khảo, không mặc định), thử MỌI ánh xạ đỉnh (cả 6 hoán vị của
+  bộ ba nguồn so với bộ ba đích), ba cạnh theo vòng (v0v1, v1v2, v2v0), và kiểm hai cặp pháp tuyến (v0,v1), (v1,v2) với
+  ``|chênh góc| <= 45`` độ.
+* ``"ivn_edge_1map"`` (biến thể ImplantVN cũ, giữ để benchmark đối chiếu): so cạnh tuyến tính (mm), một ánh xạ đỉnh mỗi tam
+  giác, kiểm ba cặp pháp tuyến.
+
+Phần còn lại (Kabsch ba điểm, kiểm pháp tuyến sau biến đổi, chấm điểm KD-tree, tinh chỉnh ngắn, cờ mơ hồ/gương) dùng chung
+cho hai phương pháp và KHÔNG phải của BSR.
+
 Phương pháp (mô tả bằng lời, viết độc lập):
 1. Lấy ``n_keypoints`` điểm đặc trưng mỗi phía bằng farthest-point sampling (tất định).
 2. Liệt kê MỌI bộ ba điểm (không ngẫu nhiên, không chọn thử), mô tả bằng ba cạnh sắp tăng dần;
@@ -17,7 +30,7 @@ Phương pháp (mô tả bằng lời, viết độc lập):
 Nguồn học (Integrated R&D, K16): BlueSkyPlan.exe!0x140b888c0 (liệt kê bộ ba) +
 BlueSkyPlan.exe!0x141a2cf60 (khớp cạnh + hai kiểm tra góc pháp tuyến <= 45 độ, hằng 0x14279f940)
 + BlueSkyPlan.exe!0x140b88580 (chấm điểm: đếm inlier rồi tổng d^2); mức L3 theo dossier R_B.
-Khác BSR: so cạnh theo khoảng cách tuyến tính (mm) thay cho d^2; dùng KD-tree thay quét tuyến tính
+Khác BSR (chỉ còn ở ``ivn_edge_1map``): so cạnh theo khoảng cách tuyến tính (mm) thay cho d^2; dùng KD-tree thay quét tuyến tính
 cho bước chấm điểm; khung biến đổi lấy từ Kabsch ba điểm thay cho khung tâm+pháp tuyến.
 Đối chiếu khoa học: Fischler & Bolles 1981 (DOI 10.1145/358669.358692); Besl & McKay 1992
 (DOI 10.1109/34.121791) cho bước ICP tinh chỉnh sau đó.
@@ -27,6 +40,7 @@ cổng fail-closed (ICP + ``evaluate_registration_gates``) như mọi tư thế 
 """
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -46,6 +60,13 @@ _MAX_TOL_FRAC_OF_MIN_EDGE = 0.5  # edge_tol, inlier_tol phải < nửa min_edge 
 _MAX_INLIER_TOL_FRAC_OF_DIAG = 0.1  # inlier_tol < 10% đường chéo bbox đích
 _REFINE_TOP = 12                # số ứng viên khác nhau được tinh chỉnh ngắn trước khi chấm dung sai chặt
 _REFINE_ITERS = 8               # vòng Kabsch điểm-điểm giảm dần bán kính từ edge_tol về inlier_tol
+
+
+METHOD_BSR = "bsr_d2_perm"
+METHOD_IVN = "ivn_edge_1map"
+METHODS = (METHOD_BSR, METHOD_IVN)
+_BSR_PERMS = tuple(itertools.permutations(range(3)))  # 6 ánh xạ đỉnh
+_BSR_QUERY_CHUNK = 60000  # chỉ để giới hạn bộ nhớ khi khớp
 
 
 class TripletInitError(Exception):
@@ -72,6 +93,9 @@ class TripletInitResult:
     ambiguous: bool = False
     mirror_inliers: int = 0
     mirror_competes: bool = False
+    method: str = ""
+    n_matched_triplets: int = 0      # số cặp (bộ ba nguồn có thứ tự, bộ ba đích) qua kiểm cạnh + góc, trước khi bốc bớt
+    n_match_truncated: int = 0       # số truy vấn bị chặn bởi _TOP_K_PER_TRIPLET (BSR duyệt hết); >0 => có thể bỏ sót
 
 
 def _require_pts(arr: object, name: str) -> np.ndarray:
@@ -154,10 +178,85 @@ def _kabsch_batch(src: np.ndarray, dst: np.ndarray) -> Tuple[np.ndarray, np.ndar
     return r, t
 
 
+def _valid_combos(pts: np.ndarray, min_edge: float, max_edge: float) -> np.ndarray:
+    """Mọi tổ hợp (a<b<c) có ba cạnh trong [min_edge, max_edge] và không (gần) thẳng hàng (bảo vệ của ImplantVN)."""
+    comb = _combinations3(len(pts))
+    a, b, c = comb[:, 0], comb[:, 1], comb[:, 2]
+    e = np.stack([np.linalg.norm(pts[a] - pts[b], axis=1), np.linalg.norm(pts[b] - pts[c], axis=1),
+                  np.linalg.norm(pts[c] - pts[a], axis=1)], axis=1)
+    srt = np.sort(e, axis=1)
+    sp_ = 0.5 * e.sum(axis=1)
+    area = np.sqrt(np.maximum(sp_ * (sp_ - e[:, 0]) * (sp_ - e[:, 1]) * (sp_ - e[:, 2]), 0.0))
+    height = 2.0 * area / np.maximum(srt[:, 2], 1e-12)
+    keep = (srt[:, 0] >= min_edge) & (srt[:, 2] <= max_edge) & (height >= _MIN_TRIPLET_HEIGHT_FRAC * srt[:, 2])
+    return comb[keep]
+
+
+def _cyc_d2(pts: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Bình phương khoảng cách ba cạnh theo vòng (v0v1, v1v2, v2v0) cho các bộ ba có thứ tự ``v`` (m,3)."""
+    p0, p1, p2 = pts[v[:, 0]], pts[v[:, 1]], pts[v[:, 2]]
+    return np.stack([np.sum((p0 - p1) ** 2, axis=1), np.sum((p1 - p2) ** 2, axis=1),
+                     np.sum((p2 - p0) ** 2, axis=1)], axis=1)
+
+
+def _pair_ang(nrm: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Góc (độ) giữa pháp tuyến của hai cặp đỉnh (v0,v1) và (v1,v2); BSR chỉ kiểm hai cặp này."""
+    n0, n1, n2 = nrm[v[:, 0]], nrm[v[:, 1]], nrm[v[:, 2]]
+    c = np.stack([np.einsum("ti,ti->t", n0, n1), np.einsum("ti,ti->t", n1, n2)], axis=1)
+    return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+
+
+def _bsr_match(ksp, ksn, kdp, kdn, tau, min_e, max_e, ang_tol, k_cap):
+    """Khớp bộ ba kiểu BSR: |d2_A - d2_B| < tau trên ba cạnh theo vòng, MỌI hoán vị đỉnh nguồn, hai cặp góc <= ang_tol.
+
+    Trả (nguồn[m,3], đích[m,3] chỉ số keypoint theo đúng tương ứng đỉnh-đỉnh, n_khớp, n_truy_vấn_bị_chặn, lý do).
+    """
+    sc = _valid_combos(ksp, min_e, max_e)
+    dc = _valid_combos(kdp, min_e, max_e)
+    no = np.zeros((0, 3), dtype=np.int64)
+    if len(sc) == 0 or len(dc) == 0:
+        return no, no, 0, 0, "không có bộ ba hợp lệ trong dải cạnh"
+    d_d2 = _cyc_d2(kdp, dc)
+    d_ang = _pair_ang(kdn, dc)
+    tree = cKDTree(d_d2)
+    kq = min(k_cap, len(dc))
+    out_a, out_b = [], []
+    n_trunc = 0
+    for perm in _BSR_PERMS:
+        sv = sc[:, list(perm)]
+        s_d2 = _cyc_d2(ksp, sv)
+        s_ang = _pair_ang(ksn, sv)
+        for c0 in range(0, len(sv), _BSR_QUERY_CHUNK):
+            q = s_d2[c0:c0 + _BSR_QUERY_CHUNK]
+            # Cận trên nới rất nhẹ rồi lọc '<' nghiêm ngặt bằng chính phép trừ, để không phụ thuộc quy ước biên của cKDTree.
+            dist, nbr = tree.query(q, k=kq, p=np.inf, distance_upper_bound=tau * (1.0 + 1e-9))
+            dist = dist.reshape(len(q), -1)
+            nbr = nbr.reshape(len(q), -1)
+            ok = np.isfinite(dist) & (nbr < len(dc))
+            ok &= np.all(np.abs(q[:, None, :] - d_d2[np.minimum(nbr, len(dc) - 1)]) < tau, axis=2)
+            if kq == k_cap and kq < len(dc):
+                n_trunc += int(np.sum(np.isfinite(dist).all(axis=1)))  # đủ k láng giềng trong tau: có thể còn nữa
+            qi, ki = np.nonzero(ok)
+            if len(qi) == 0:
+                continue
+            tj = nbr[qi, ki]
+            gi = c0 + qi
+            good = np.all(np.abs(s_ang[gi] - d_ang[tj]) <= ang_tol, axis=1)
+            out_a.append(sv[gi[good]])
+            out_b.append(dc[tj[good]])
+    if not out_a:
+        return no, no, 0, n_trunc, "không khớp được bộ ba nào (cạnh d^2 / góc pháp tuyến)"
+    a = np.vstack(out_a)
+    b = np.vstack(out_b)
+    return a, b, int(len(a)), n_trunc, ""
+
+
 def _rank_one_sign(
     sp: np.ndarray, sn: np.ndarray, dp: np.ndarray, dn: np.ndarray, *, edge_tol: float, in_tol: float,
     min_e: float, max_e: float, n_keypoints: int, n_score_points: int, ang_tol: float,
     max_candidates: int, normals_sign: float, seed: int, d_ang: float, d_shift: float,
+    method: str = METHOD_IVN, match_tol_mm: float = 0.0, diag: Optional[dict] = None,
+    k_cap: int = _TOP_K_PER_TRIPLET,
 ):
     """Trả (rot, trn, n_in, sums, order, n_scored, reason). rot rỗng nếu không có ứng viên."""
     s_sign = 1.0 if normals_sign == 0.0 else float(normals_sign)
@@ -167,38 +266,48 @@ def _rank_one_sign(
     ksp, ksn = sp[ks], sn[ks]
     kdp, kdn = dp[kd], dn[kd]
     empty = (np.zeros((0, 3, 3)), np.zeros((0, 3)), np.zeros(0, dtype=np.int64), np.zeros(0), np.zeros(0, dtype=np.int64), 0)
-    sv, ss = _triplet_descriptors(ksp, min_e, max_e)
-    dv, ds = _triplet_descriptors(kdp, min_e, max_e)
-    if len(sv) == 0 or len(dv) == 0:
-        return empty + ("không có bộ ba hợp lệ trong dải cạnh",)
-    tree = cKDTree(ds)
-    kq = min(_TOP_K_PER_TRIPLET, len(ds))
-    dist, nbr = tree.query(ss, k=kq, p=np.inf, distance_upper_bound=edge_tol)
-    ti = np.repeat(np.arange(len(ss)), kq)
-    tj = nbr.reshape(-1)
-    ok = np.isfinite(dist.reshape(-1)) & (tj < len(ds))
-    ti, tj = ti[ok], tj[ok]
-    if len(ti) == 0:
-        return empty + ("không khớp được bộ ba nào",)
+    diag = diag if diag is not None else {}
+    if method == METHOD_BSR:
+        ai, bi, n_matched, n_trunc, why = _bsr_match(ksp, ksn, kdp, kdn, match_tol_mm ** 2, min_e, max_e, ang_tol, k_cap)
+        diag["n_matched"] = diag.get("n_matched", 0) + n_matched
+        diag["n_trunc"] = diag.get("n_trunc", 0) + n_trunc
+        if len(ai) == 0:
+            return empty + (why,)
+    else:
+        sv, ss = _triplet_descriptors(ksp, min_e, max_e)
+        dv, ds = _triplet_descriptors(kdp, min_e, max_e)
+        if len(sv) == 0 or len(dv) == 0:
+            return empty + ("không có bộ ba hợp lệ trong dải cạnh",)
+        tree = cKDTree(ds)
+        kq = min(k_cap, len(ds))
+        dist, nbr = tree.query(ss, k=kq, p=np.inf, distance_upper_bound=edge_tol)
+        ti = np.repeat(np.arange(len(ss)), kq)
+        tj = nbr.reshape(-1)
+        ok = np.isfinite(dist.reshape(-1)) & (tj < len(ds))
+        ti, tj = ti[ok], tj[ok]
+        if len(ti) == 0:
+            return empty + ("không khớp được bộ ba nào",)
 
-    def pair_angles(nrm, verts):
-        nv = nrm[verts]
-        c = np.stack([np.einsum("ti,ti->t", nv[:, 0], nv[:, 1]), np.einsum("ti,ti->t", nv[:, 1], nv[:, 2]),
-                      np.einsum("ti,ti->t", nv[:, 2], nv[:, 0])], axis=1)
-        return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+        def pair_angles(nrm, verts):
+            nv = nrm[verts]
+            c = np.stack([np.einsum("ti,ti->t", nv[:, 0], nv[:, 1]), np.einsum("ti,ti->t", nv[:, 1], nv[:, 2]),
+                          np.einsum("ti,ti->t", nv[:, 2], nv[:, 0])], axis=1)
+            return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
 
-    sa, da = pair_angles(ksn, sv), pair_angles(kdn, dv)
-    good = np.all(np.abs(sa[ti] - da[tj]) <= ang_tol, axis=1)
-    ti, tj = ti[good], tj[good]
-    if len(ti) == 0:
-        return empty + ("mọi ứng viên bị loại do góc pháp tuyến",)
-    if len(ti) > max_candidates:
+        sa, da = pair_angles(ksn, sv), pair_angles(kdn, dv)
+        good = np.all(np.abs(sa[ti] - da[tj]) <= ang_tol, axis=1)
+        ti, tj = ti[good], tj[good]
+        if len(ti) == 0:
+            return empty + ("mọi ứng viên bị loại do góc pháp tuyến",)
+        diag["n_matched"] = diag.get("n_matched", 0) + int(len(ti))
+        ai, bi = sv[ti], dv[tj]
+    if len(ai) > max_candidates:
         rng = np.random.default_rng(int(seed))
-        sel = np.sort(rng.choice(len(ti), size=max_candidates, replace=False))
-        ti, tj = ti[sel], tj[sel]
-    rot, trn = _kabsch_batch(ksp[sv[ti]], kdp[dv[tj]])
-    sn3 = np.einsum("mij,mkj->mki", rot, ksn[sv[ti]])
-    cosv = np.einsum("mki,mki->mk", sn3 * s_sign, kdn[dv[tj]])
+        sel = np.sort(rng.choice(len(ai), size=max_candidates, replace=False))
+        ai, bi = ai[sel], bi[sel]
+    rot, trn = _kabsch_batch(ksp[ai], kdp[bi])
+    sn3 = np.einsum("mij,mkj->mki", rot, ksn[ai])
+    cosv = np.einsum("mki,mki->mk", sn3 * s_sign, kdn[bi])
     if normals_sign == 0.0:
         cosv = np.abs(cosv)
     keep = np.all(cosv >= cos_tol, axis=1)
@@ -298,6 +407,9 @@ def triplet_initial_pose(
     top_k: int = 5,
     normals_sign: float = 1.0,
     seed: int = 0,
+    method: str = METHOD_BSR,
+    match_tol_mm: Optional[float] = None,
+    max_matches_per_triplet: int = _TOP_K_PER_TRIPLET,
 ) -> TripletInitResult:
     """Tìm ứng viên biến đổi cứng nguồn -> đích không cần landmark; FAIL-CLOSED.
 
@@ -307,8 +419,21 @@ def triplet_initial_pose(
     KHÁC khi lệch xoay hoặc dịch từ ngưỡng này), ``mirror_score_ratio`` (nguồn phản chiếu đạt >= tỉ lệ này *
     hạng 1 -> nghi gương/đối xứng cải). ``ok=False`` khi: dưới ``min_inlier_fraction``, mơ hồ, gương cạnh
     tranh, đám điểm đồng phẳng/thẳng hàng, hoặc dung sai vô nghĩa. ``seed`` chỉ dùng khi bốc bớt ứng viên.
+
+    ``method="bsr_d2_perm"`` (mặc định) BẮT BUỘC ``match_tol_mm`` (tol, mm; ``tau = tol^2`` so trên d^2; BSR quan sát 30.0
+    mm, KHÔNG phải mặc định). ``max_matches_per_triplet``: BSR duyệt HẾT mọi cặp khớp; ở đây chặn k láng giềng gần nhất cho mỗi bộ ba có thứ tự để bộ nhớ có cận
+    (``n_match_truncated`` đếm truy vấn có thể bị cắt; tăng tham số này để tiến gần hơn BSR). ``edge_tol_mm`` khi đó chỉ còn là bán kính inlier thô của bước chấm điểm đầu.
+    ``method="ivn_edge_1map"``: ``edge_tol_mm`` là dung sai cạnh tuyến tính (mm); ``match_tol_mm`` bị bỏ qua.
     ``ok=True`` chỉ nghĩa "đủ tin để làm khởi tạo ICP"; KHÔNG phải tư thế đã được chấp nhận (cổng reg vẫn bắt buộc).
     """
+    if method not in METHODS:
+        raise TripletInitError("method: phải là một trong %s, nhận %r" % (METHODS, method))
+    if method == METHOD_BSR:
+        if match_tol_mm is None:
+            raise TripletInitError("method=bsr_d2_perm: match_tol_mm là bắt buộc (không có mặc định lâm sàng)")
+        match_tol = _require_pos(match_tol_mm, "match_tol_mm")
+    else:
+        match_tol = 0.0
     sp = _require_pts(src_pts, "src_pts")
     dp = _require_pts(dst_pts, "dst_pts")
     sn = _unit_rows(_require_pts(src_normals, "src_normals"))
@@ -331,7 +456,7 @@ def triplet_initial_pose(
         raise TripletInitError("edge_tol_mm và inlier_tol_mm phải < %.2f * min_edge_mm" % _MAX_TOL_FRAC_OF_MIN_EDGE)
     if normals_sign not in (1.0, -1.0, 0.0):
         raise TripletInitError("normals_sign phải là +1, -1 hoặc 0")
-    for nm, v in (("n_keypoints", n_keypoints), ("n_score_points", n_score_points),
+    for nm, v in (("n_keypoints", n_keypoints), ("max_matches_per_triplet", max_matches_per_triplet), ("n_score_points", n_score_points),
                   ("max_candidates", max_candidates), ("top_k", top_k)):
         if isinstance(v, bool) or not isinstance(v, int) or v < 1:
             raise TripletInitError("%s: cần số nguyên >= 1" % nm)
@@ -342,9 +467,12 @@ def triplet_initial_pose(
         raise TripletInitError("inlier_tol_mm phải < %.2f * đường chéo bbox đích" % _MAX_INLIER_TOL_FRAC_OF_DIAG)
 
     fail = np.eye(4)
+    diag: dict = {}
 
     def bad(reason: str) -> TripletInitResult:
-        return TripletInitResult(False, fail, 0, 0.0, float("inf"), 0, (), reason)
+        return TripletInitResult(False, fail, 0, 0.0, float("inf"), 0, (), reason, method=method,
+                             n_matched_triplets=int(diag.get("n_matched", 0)),
+                             n_match_truncated=int(diag.get("n_trunc", 0)))
 
     for nm, pts in (("nguồn", sp), ("đích", dp)):
         sv_ = np.linalg.svd(pts - pts.mean(axis=0), compute_uv=False)
@@ -353,8 +481,9 @@ def triplet_initial_pose(
 
     kw = dict(edge_tol=edge_tol, in_tol=in_tol, min_e=min_e, max_e=max_e, n_keypoints=n_keypoints,
               n_score_points=n_score_points, ang_tol=ang_tol, max_candidates=max_candidates,
-              normals_sign=normals_sign, seed=seed, d_ang=d_ang, d_shift=d_shift)
-    rot, trn, n_in, sums, order, n_scored, reason = _rank_one_sign(sp, sn, dp, dn, **kw)
+              normals_sign=normals_sign, seed=seed, d_ang=d_ang, d_shift=d_shift, method=method,
+              match_tol_mm=match_tol, k_cap=int(max_matches_per_triplet))
+    rot, trn, n_in, sums, order, n_scored, reason = _rank_one_sign(sp, sn, dp, dn, diag=diag, **kw)
     if len(rot) == 0:
         return bad(reason)
 
@@ -408,4 +537,7 @@ def triplet_initial_pose(
         ambiguous=ambiguous,
         mirror_inliers=mirror_best,
         mirror_competes=mirror_competes,
+        method=method,
+        n_matched_triplets=int(diag.get("n_matched", 0)),
+        n_match_truncated=int(diag.get("n_trunc", 0)),
     )
