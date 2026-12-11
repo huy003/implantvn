@@ -1,0 +1,9 @@
+{
+  "preset_source": "ivn_synthetic_check",
+  "requires_doctor_confirmation": true,
+  "note_vi": "Thông số phantom ImplantVN. Dossier BSR K5 chưa xác minh ngưỡng xoang. Bác sĩ cần hiệu chỉnh giá trị xám và sai số theo ảnh CBCT đang xem.",
+  "roi_size_mm": [28.0, 28.0, 32.0],
+  "air_threshold": -400.0,
+  "bone_threshold": 600.0,
+  "error_budget_mm": 0.5
+}
