@@ -24,10 +24,11 @@ def merge_bounds(boxes: Iterable[Optional[Sequence[float]]]) -> Optional[List[fl
 
 
 def _node_bounds(node: Any) -> Optional[List[float]]:
-    if node is None or not hasattr(node, "GetBounds"):
+    getter = "GetRASBounds" if hasattr(node, "GetRASBounds") else "GetBounds"  # RAS: kể cả node có transform cha
+    if node is None or not hasattr(node, getter):
         return None
     b = [0.0] * 6
-    node.GetBounds(b)
+    getattr(node, getter)(b)
     return b
 
 

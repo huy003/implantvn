@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from ivn import frames, reg, reg_init_triplet, reg_metrics
+from ivn import frames, reg, reg_auto, reg_init_triplet, reg_metrics
 from ivn.review import ReviewError
 from ..logic import mrml_bridge as mrml
 from ..logic import reg_step as step
@@ -79,6 +79,15 @@ class RegistrationPanel:
         self._count = qt.QLabel("")
         layout.addWidget(self._count)
 
+        auto = qt.QPushButton("Ghép tự động IOS–CBCT (đề xuất)")
+        auto.setToolTip("Không cần đặt mốc: lấy bề mặt răng từ phân đoạn AI, khớp thô rồi ICP. Kết quả chỉ là đề xuất "
+                        "ESTIMATED (nháp AI), không tự duyệt; bấm 'Đặt lại' để hoàn tác.")
+        auto.clicked.connect(self._auto_propose)
+        layout.addWidget(auto)
+        self._auto_btn = auto
+        self._auto_pose = None
+        self._auto_done_for = None
+        self.last_proposal = None
         run = qt.QPushButton("Chạy khớp IOS ↔ CBCT")
         run.clicked.connect(self._run)
         layout.addWidget(run)
@@ -157,7 +166,12 @@ class RegistrationPanel:
         for node in self._markup_nodes:
             node.SetLocked(not enabled)
             node.GetDisplayNode().SetVisibility(enabled)
-        self._display_pose(self._preview_pose if enabled or approved else None)
+        if (self.session.demo_mode and self.session.is_real_case() and self._preset is not None
+                and self.session.layers.mode == "clinician" and self._auto_done_for is not bundle):
+            self._auto_done_for = bundle  # Chế độ Trải nghiệm: tự đề xuất một lần/ca để hiện IOS đã ghép trên CBCT
+            self._auto_propose(from_demo=True)
+        keep = enabled or approved or (self.session.demo_mode and self._auto_pose is not None)
+        self._display_pose(self._preview_pose if keep else None)
 
     def clear_scene(self, *_args: Any) -> None:
         self._timer.stop()
@@ -178,6 +192,7 @@ class RegistrationPanel:
 
     def _drop_pose(self) -> None:
         self._base_pose = self._preview_pose = self._target = self._crown_mask = None
+        self._auto_pose = None
         self._need_surface = True
         self._zero_axes()
         self._manual.setEnabled(False)
@@ -195,8 +210,11 @@ class RegistrationPanel:
     def _select_mesh(self, index: int) -> None:
         if not self._enabled():
             return
+        self._select_mesh_impl(index)
+
+    def _select_mesh_impl(self, index: int, actor: Any = None) -> None:
         try:
-            actor = self._actor()
+            actor = actor or self._actor()
             self._invalidate(actor, user_edit=True)
             self.clear_scene()
             if index == 0:
@@ -322,7 +340,9 @@ class RegistrationPanel:
                 mrml.set_linear_transform_from_lps(self._transform_node, pose)
                 self._model.SetAndObserveTransformNodeID(self._transform_node.GetID())
                 approved = self.session.gate.graph.a["registration"].state == "approved"
-                self._model.SetName("IOS đã duyệt" if approved else "IOS đăng ký nháp")
+                auto = self._auto_pose is not None and pose is self._auto_pose
+                self._model.SetName("IOS đã duyệt" if approved else
+                                    "IOS ghép tự động (ESTIMATED, nháp AI)" if auto else "IOS đăng ký nháp")
         finally:
             self._updating = False
 
@@ -399,6 +419,72 @@ class RegistrationPanel:
         except _QC_ERRORS as exc:
             self._show_error(exc)
 
+    def _auto_propose(self, *_args: Any, from_demo: bool = False) -> None:
+        """A11-16: đề xuất tư thế IOS bằng bề mặt răng AI; áp dụng qua transform node (hoàn tác được), không duyệt."""
+        try:
+            if not self.session.is_real_case():
+                raise reg.RegistrationError("Chỉ dùng cho ca thật có phân đoạn AI")
+            if self._enabled():
+                actor = self._actor()
+            elif self.session.demo_mode and self.session.layers.mode == "clinician":
+                actor = assert_human_clinician(self._actor_id(), action="đăng ký IOS")  # Trải nghiệm: hiện ở mọi bước
+            else:
+                raise reg.RegistrationError("Cần mở Bước 4 trong chế độ Bác sĩ")
+            if self._preset is None:
+                raise reg.RegistrationError("Chưa nạp được preset đăng ký")
+            if self._mesh_index == 0:
+                idx = step.auto_mesh_index(self._bundle)
+                if idx < 0:
+                    raise reg.RegistrationError("Không xác định được lưới IOS của hàm này; chọn lưới ở ô 'Lưới IOS'")
+                self._mesh.blockSignals(True)
+                self._mesh.setCurrentIndex(idx + 1)
+                self._mesh.blockSignals(False)
+                self._select_mesh_impl(idx + 1, actor)  # tạo transform node + danh sách mốc
+                if self._model is None:
+                    raise reg.RegistrationError("Không chọn được lưới IOS: " + str(self._status.text))
+            import slicer
+
+            self._timer.stop()
+            self._invalidate(actor, user_edit=False)
+            self._drop_pose()
+            self._display_pose(None)
+            self._status.setText("Đang ghép tự động… (khoảng 15–40 giây)")
+            slicer.app.processEvents()
+            prop = step.propose_auto_registration(self._bundle, self._mesh_index - 1, self._preset)
+            self.last_proposal = prop
+            m, secs = prop.metrics, prop.seconds
+            lines = []
+            if prop.status == reg_auto.STATUS_ESTIMATED:
+                self._auto_pose = prop.transform_ios_to_cbct
+                self._base_pose = self._preview_pose = self._auto_pose
+                self._display_pose(self._auto_pose)
+                self._manual.setEnabled(True)
+                lines.append("ĐỀ XUẤT ESTIMATED (nháp AI, CHƯA DUYỆT) · bác sĩ đặt mốc kiểm định rồi bấm Chạy khớp để QC")
+            else:
+                lines.append("UNKNOWN (không áp dụng) · " + "; ".join(prop.reasons))
+            lines.append(f"RMS bề mặt {_distance(m.get('surface_rms_mm'))} · fitness {m.get('fitness', 0):.2f} · "
+                         f"overlap {m.get('overlap_fraction', 0):.2f} · phủ răng CBCT {m.get('target_coverage', 0):.2f}")
+            stab = m.get("stability") or {}
+            if stab:
+                lines.append(f"Ổn định: lệch dịch {_distance(stab.get('max_translation_dev_mm'))}, lệch xoay "
+                             f"{stab.get('max_rotation_dev_deg', 0):.3f}° ({stab.get('n_converged')}/{stab.get('n_starts')} hội tụ)")
+            lines.append(f"Nhánh {prop.method} · {secs.get('total', 0):.1f} s")
+            self._status.setText("\n".join(lines))
+            self._shell_refresh()
+            self._refit_views()
+        except _QC_ERRORS as exc:
+            self._show_error(exc)
+
+    def _refit_views(self) -> None:
+        try:
+            from ..logic.view_fit import fit_views
+
+            refs = self.session.demo_scene
+            if refs is not None and self._model is not None:
+                fit_views(refs.volume_node, [self._model])
+        except ImportError:
+            pass
+
     def _queue_recheck(self) -> bool:
         try:
             self._invalidate(self._actor(), user_edit=True)
@@ -440,8 +526,12 @@ class RegistrationPanel:
             self._actor()
             self._show_result(self._evaluate(fixed=True))
         except _QC_ERRORS as exc:
-            self._preview_pose = None
-            self._display_pose(None)
+            if self._auto_pose is not None and self._base_pose is self._auto_pose:  # chưa chỉnh tay: giữ đề xuất AI
+                self._preview_pose = self._auto_pose
+                self._display_pose(self._auto_pose)
+            else:
+                self._preview_pose = None
+                self._display_pose(None)
             self._show_error(exc)
 
 

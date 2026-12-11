@@ -54,6 +54,40 @@
       "max_target_points": 30000
     },
     "surface_match_radius_mm": 1.0,
-    "crown_mask_match_radius_mm": 0.8
+    "crown_mask_match_radius_mm": 0.8,
+    "auto": {
+      "source": "WP A11-16: tham so thuat toan de xuat tu dong IOS->CBCT (khong phai nguong lam sang). Do tren 2 ca that (mot ham moi ca) + ham sai; can bac si duyet. Nguong RMS/fitness/on dinh lay tu registration/stability (gia tri da duyet ghi de).",
+      "surface": {
+        "min_component_fraction": 0.05,
+        "smooth_sigma_vox": 1.0,
+        "cell_mm": 0.4
+      },
+      "triplet_overrides": {
+        "min_inlier_fraction": 0.05,
+        "ambiguity_score_ratio": 1.0,
+        "mirror_score_ratio": 1.0,
+        "inlier_tol_mm": 1.0
+      },
+      "config": {
+        "coarse_ios_points": 600,
+        "coarse_target_points": 8000,
+        "yaw_step_deg": 5.0,
+        "coarse_trim_fraction": 0.4,
+        "n_stage_b": 40,
+        "n_stage_c": 3,
+        "final_ios_points": 4000,
+        "roi_margin_mm": 3.0,
+        "min_overlap_fraction": 0.45,
+        "min_target_coverage": 0.5,
+        "ambiguity_score_ratio": 0.9,
+        "distinct_angle_deg": 10.0,
+        "distinct_shift_mm": 8.0,
+        "mirror_score_ratio": 0.9,
+        "use_bsr_triplet": true,
+        "use_pca_yaw": true,
+        "check_mirror": true,
+        "seed": 0
+      }
+    }
   }
 }
