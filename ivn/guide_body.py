@@ -15,7 +15,12 @@ Pipeline (độc lập; đối chiếu BSR/DenCT/Slicer-FSP ở docs/knowledge/K
 5. Hợp ống: F = min(F, F_ống) với F_ống là SDF chính xác của vật tròn xoay đặc (``guide._signed_distance``: thân sleeve +
    lip); trừ lỗ khoan: F = max(F, r_bore - rho), rho = khoảng cách tới trục sleeve (trụ vô hạn, đồng trục implant),
    r_bore = (inner_diameter + bore_gap) / 2.
-6. Iso-surface (marching tetrahedra, ``mesh_offset.iso_surface_closed``), Taubin tùy chọn (``mesh_ops``), decimation
+5b. (A11-05, dossier R-02 §1-§3) Hốc sleeve bậc thang ``SleeveSeatSpec``: kênh (trụ vô hạn) + hốc seat (trụ NỬA VÔ HẠN
+   từ vai về phía mở) đều là "TRỪ CỨNG" (``BSP!0x140df77c0`` bước 1). Cửa sổ ``WindowSpec`` = hộp có hướng
+   (``guide::CBoxGenerator``) trừ ở mức TRƯỜNG trước iso-surface (bước 2: thắng thân/ống, chỉ thua trừ cứng). Thứ tự ưu
+   tiên 9 bước của BSR viết thành CSG trường: F = max(F_trừ_cứng, F_cửa_sổ, min(F_ống, F_vỏ)); vì max giao hoán nên
+   "cửa sổ xóa vật liệu ống, lỗ khoan vẫn thông" đúng như BSR.
+6. Iso-surface (``mesh_offset.iso_surface``: FlyingEdges VTK khi chạy trong Slicer, ngược lại marching tets), Taubin tùy chọn (``mesh_ops``), decimation
    quadric tùy chọn (``mesh_decimate``), chỗ gắn hugging (chưa triển khai: chờ kiểm chứng R-F).
 7. Kiểm in trên mesh CUỐI: kín/đa tạp/một thành phần/thể tích dương, khe hở thực đo >= offset - cận, lỗ khoan sạch,
    độ dày tối thiểu đo bằng tia pháp tuyến vào trong >= thickness - cận. Sai -> ``GuideBodyError`` (fail closed).
@@ -38,19 +43,26 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError, SleevePlacement, _signed_distance
 from ivn.guide_hug import TriIndex
 from ivn.mesh_decimate import decimate_quadric
 from ivn.mesh_io import write_stl_binary
-from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, iso_surface_closed,
+from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, iso_surface,
                              signed_distance_grid, unsigned_distance_to_mesh, validate_closed_mesh)
 from ivn.mesh_ops import mesh_topology_report, taubin_smooth
 from ivn.mesh_qc import MeshError
 
 __all__ = [
     "GuideBodyError", "FootprintSpec", "SmoothSpec", "DecimateSpec", "HuggingContext", "GuideBodyResult",
+    "WindowSpec", "SleeveSeatSpec", "seat_spec_bsr", "WINDOW_LIMIT_MM", "SEAT_OPENING_SIDES",
     "build_guide_body", "write_guide_body_stl", "bsr_observed_taubin", "min_wall_thickness",
 ]
+
+# Giới hạn HỢP LỆ DỮ LIỆU cửa sổ của BSR (không phải ngưỡng lâm sàng): ``BSP!0x140b27cc0`` — mỗi thành phần tịnh tiến
+# |t_i| <= 1000.0 (double ``BSP!0x14279fab0``) và mỗi kích thước 0 < size <= 1000.0 (float ``BSP!0x14279fcb8``).
+WINDOW_LIMIT_MM = 1000.0
+SEAT_OPENING_SIDES = ("coronal", "apical")
 
 _BOUND = math.sqrt(3.0) / 2.0     # cận sai số phi tại đỉnh theo spacing (K17)
 _MIN_RES_SHELL = 2.0              # độ phân giải số: thickness >= 2*spacing, r_bore >= 2*spacing
@@ -234,6 +246,140 @@ class GuideBodyResult:
 
 
 LABEL = "RESEARCH ONLY - NOT FOR CLINICAL USE"
+
+
+# ---------------------------------------------------------------------------- A11-05: cửa sổ + hốc bậc thang
+
+
+@dataclass(frozen=True)
+class WindowSpec:
+    """Cửa sổ kiểm tra = hộp có hướng trừ ở mức trường (dossier R-02 §1.2, ``guide::CBoxGenerator``).
+
+    ``matrix_lps`` (4x4, cứng, qua ``frames.assert_rigid``): khung cục bộ hộp -> LPS (cột 0..2 = trục X/Y/Z, cột 3 = tâm).
+    ``size_mm`` (X, Y, Z): kích thước TOÀN PHẦN; nửa kích thước h = 0.5·(X, Y, Z) (BSR nhân 0.5 qua ``0x14027a7f0``).
+    Hợp lệ (``BSP!0x140b27cc0``): |t_i| <= 1000, 0 < size <= 1000; BSR bỏ qua cửa sổ sai (đếm, không dừng) — ImplantVN
+    FAIL CLOSED (``GuideBodyError``) để người dùng không tưởng đã có cửa sổ. Mọi trường BẮT BUỘC, không mặc định.
+
+    Phép thử của BSR (``BSP!0x140e0f650``) là NGHIÊM NGẶT |x| < h. Ở đây dùng SDF hộp chính xác (âm trong hộp) và trừ
+    F = max(F, -sd): biên hộp có độ đo 0 nên "nghiêm ngặt hay không" chỉ đổi giá trị tại các nút nằm đúng trên mặt hộp;
+    vị trí mặt cắt sau iso vẫn trong cận lưới sqrt(3)/2·s (lệch có lý do: SDF cho mặt cắt chính xác hơn phân loại voxel
+    nhị phân — K18 §5).
+    """
+
+    matrix_lps: Any
+    size_mm: Any
+
+    def __post_init__(self) -> None:
+        try:
+            m = np.asarray(self.matrix_lps, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise GuideBodyError("WindowSpec.matrix_lps: cần ma trận 4x4 số") from exc
+        if m.shape != (4, 4) or not np.all(np.isfinite(m)):
+            raise GuideBodyError("WindowSpec.matrix_lps: cần ma trận 4x4 hữu hạn")
+        try:
+            assert_rigid(m, name="WindowSpec.matrix_lps")
+        except FrameError as exc:
+            raise GuideBodyError(str(exc)) from exc
+        if np.any(np.abs(m[:3, 3]) > WINDOW_LIMIT_MM):
+            raise GuideBodyError(f"WindowSpec: tịnh tiến vượt giới hạn hợp lệ BSR |t| <= {WINDOW_LIMIT_MM} mm")
+        if isinstance(self.size_mm, (str, bytes)):
+            raise GuideBodyError("WindowSpec.size_mm: cần 3 số")
+        try:
+            sz = [float(_num_any(x, "WindowSpec.size_mm")) for x in self.size_mm]
+        except TypeError as exc:
+            raise GuideBodyError("WindowSpec.size_mm: cần 3 số") from exc
+        if len(sz) != 3:
+            raise GuideBodyError("WindowSpec.size_mm: cần đúng 3 số (X, Y, Z)")
+        for k, x in zip("XYZ", sz):
+            if not (0.0 < x <= WINDOW_LIMIT_MM):
+                raise GuideBodyError(f"WindowSpec.size_mm {k} = {x}: phải trong (0, {WINDOW_LIMIT_MM}] (BSP!0x140b27cc0)")
+        object.__setattr__(self, "matrix_lps", m)
+        object.__setattr__(self, "size_mm", (sz[0], sz[1], sz[2]))
+
+    @property
+    def half_mm(self) -> np.ndarray:
+        return 0.5 * np.asarray(self.size_mm, dtype=np.float64)
+
+    def local(self, pts_lps: Any) -> np.ndarray:
+        """Tọa độ trong khung hộp: q = M^-1 p (M cứng nên M^-1 = [R^T | -R^T t])."""
+        p = np.atleast_2d(np.asarray(pts_lps, dtype=np.float64))
+        return (p - self.matrix_lps[:3, 3]) @ self.matrix_lps[:3, :3]
+
+    def signed_distance(self, pts_lps: Any) -> np.ndarray:
+        """SDF chính xác tới hộp (âm trong hộp)."""
+        return _box_sd(self.local(pts_lps), self.half_mm)
+
+    def corners_lps(self) -> np.ndarray:
+        h = self.half_mm
+        c = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], dtype=np.float64) * h
+        return c @ self.matrix_lps[:3, :3].T + self.matrix_lps[:3, 3]
+
+
+def _box_sd(q: np.ndarray, h: np.ndarray) -> np.ndarray:
+    d = np.abs(q) - h
+    outside = np.linalg.norm(np.maximum(d, 0.0), axis=-1)
+    inside = np.minimum(d.max(axis=-1), 0.0)
+    return outside + inside
+
+
+@dataclass(frozen=True)
+class SleeveSeatSpec:
+    """Hốc sleeve bậc thang (dossier R-02 §2.1, §3.1; DenCT ``planSleeveSeat`` chỉ đối chiếu).
+
+    Hai trụ đồng trục sleeve, cả hai là "TRỪ CỨNG" (BSR danh sách ``+0x4e8``, bước 1 của ``BSP!0x140df77c0``: không gì
+    lấp được):
+    - kênh (channel) Ø ``channel_diameter_mm``: trụ VÔ HẠN (đường khoan luôn thông; BSR: trừ mềm d₂+g ``+0x500`` bị
+      phần tử ống r=1 che, lòng ống do mã r=3 của chính phần tử ống — ImplantVN gộp thành trừ cứng vô hạn như lỗ khoan K18,
+      lệch có lý do: an toàn hơn, đường khoan không bao giờ bị lấp);
+    - hốc seat Ø ``seat_diameter_mm``: trụ NỬA VÔ HẠN (``BSP!0x140df9b50`` không chặn: (p-P₀)·u <= 0) bắt đầu ở VAI.
+    ``opening_side``: "coronal" (seat mở về phía miệng, -trục implant) hoặc "apical". BẮT BUỘC vì dấu của u trong BSR
+    chưa probe (dossier §8, [CXM]) — không đoán.
+    ``shoulder_from_bottom_mm``: vị trí vai đo dọc phía coronal (-trục) từ tâm mặt dưới sleeve (``bottom_center_lps``),
+    trong [0, tổng chiều cao sleeve]. BẮT BUỘC: BSR đặt P₀ = tâm - u·h₈ với h₈ = float ``+8`` của bản ghi sleeve catalog
+    (R-F §3) mà nghĩa của ``+8`` chưa xác minh [CXM] — người gọi phải cho rõ, không tự chế.
+    Công thức đường kính sát BSR có ở :func:`seat_spec_bsr`.
+    """
+
+    seat_diameter_mm: float
+    channel_diameter_mm: float
+    opening_side: str
+    shoulder_from_bottom_mm: float
+
+    def __post_init__(self) -> None:
+        seat = _num(self.seat_diameter_mm, "seat_diameter_mm")
+        ch = _num(self.channel_diameter_mm, "channel_diameter_mm")
+        if not seat > ch:
+            raise GuideBodyError(f"seat_diameter_mm {seat} phải > channel_diameter_mm {ch} (hốc bậc thang)")
+        if self.opening_side not in SEAT_OPENING_SIDES:
+            raise GuideBodyError(f"opening_side phải là một trong {SEAT_OPENING_SIDES} (bắt buộc; dấu trục BSR [CXM])")
+        sh = _num(self.shoulder_from_bottom_mm, "shoulder_from_bottom_mm", positive=False)
+        object.__setattr__(self, "seat_diameter_mm", seat)
+        object.__setattr__(self, "channel_diameter_mm", ch)
+        object.__setattr__(self, "shoulder_from_bottom_mm", sh)
+
+
+def seat_spec_bsr(d1_mm: float, d2_mm: float, g_mm: float, lip_mm: float, *, opening_side: str,
+                  shoulder_from_bottom_mm: float) -> SleeveSeatSpec:
+    """Đường kính hốc theo BSR (``BSP!0x140b13140``, dossier §3.1): seat (trừ cứng) D = d₁ + g + 2·lip; kênh D = d₂ + g.
+
+    d₁, d₂ = float ``+0xc``/``+0x10`` của bản ghi sleeve catalog; g = ``GuideTubeDistance`` (quan sát 0.2, nối ``+0x578`` [S]);
+    lip = ``DrillLipWidth`` (0.5 khi bật lip, 0 khi tắt). Mọi tham số bắt buộc (giá trị quan sát ở
+    ``config/presets/guide_bsr_observed.json``, cần bác sĩ xác nhận). Trường hợp drill-stop (``BSP!0x140b595d0``:
+    D = 2·f₄₀₀ + d₁, f₄₀₀ chưa tìm thấy nơi ghi [CXM]) KHÔNG hỗ trợ ở đây — xem ``ivn.guide_window`` (fail closed).
+    """
+    d1 = _num(d1_mm, "d1_mm")
+    d2 = _num(d2_mm, "d2_mm")
+    g = _num(g_mm, "g_mm", positive=False)
+    lip = _num(lip_mm, "lip_mm", positive=False)
+    return SleeveSeatSpec(d1 + g + 2.0 * lip, d2 + g, opening_side, shoulder_from_bottom_mm)
+
+
+def _seat_sd(rho: np.ndarray, t_cor: np.ndarray, r_seat: float, shoulder: float, opening: str) -> np.ndarray:
+    """SDF chính xác của trụ nửa vô hạn {rho < r_seat, s' > 0}, s' = khoảng cách vào hốc tính từ vai."""
+    sp = (t_cor - shoulder) if opening == "coronal" else (shoulder - t_cor)
+    dx = rho - r_seat
+    dy = -sp
+    return np.hypot(np.maximum(dx, 0.0), np.maximum(dy, 0.0)) + np.minimum(np.maximum(dx, dy), 0.0)
 
 
 # ---------------------------------------------------------------------------- hình học phụ
@@ -553,12 +699,19 @@ def build_guide_body(
     hugging: Optional[Callable[[np.ndarray, np.ndarray, HuggingContext], np.ndarray]] = None,
     max_voxels: int = MAX_VOXELS_DEFAULT,
     max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT,
+    windows: Optional[Sequence[WindowSpec]] = None,
+    seats: Optional[Sequence[Optional[SleeveSeatSpec]]] = None,
+    iso_method: Optional[str] = None,
 ) -> GuideBodyResult:
     """Dựng thân máng (xem docstring module). Mọi tham số hình học bắt buộc; fail closed bằng ``GuideBodyError``.
 
     ``axis_unit_tol`` (BẮT BUỘC): sai lệch tối đa của |axis_lps| so với 1 (axis ngoài dung sai -> lỗi; trong dung sai -> chuẩn hóa).
     ``max_grid_bound_fraction`` (BẮT BUỘC, 0 < f <= 1): lỗi nếu cận đo (lưới + lệch hậu xử lý) > f*offset hoặc > f*thickness;
     giá trị là lựa chọn của người gọi, KHÔNG phải mặc định hay ngưỡng lâm sàng.
+    ``windows`` (A11-05): dãy ``WindowSpec`` trừ ở mức trường (None/rỗng = không cửa sổ; không có cửa sổ ngầm).
+    ``seats`` (A11-05): None hoặc dãy cùng độ dài ``sleeves``, phần tử ``SleeveSeatSpec`` hoặc None (None = lỗ khoan K18
+    bán kính (inner + bore_gap)/2). ``iso_method``: backend iso (None = tự động: FlyingEdges VTK khi có, xem
+    ``mesh_offset.iso_surface``); backend đã dùng ghi ở ``checks["iso_method"]``.
     ``undercut``: ``"block"`` (loại vật liệu trong bóng giải phẫu theo hướng chèn; ống trong bóng -> lỗi) hoặc ``"none"``
     (không xử lý; máng có thể không đặt được nếu giải phẫu có undercut theo hướng chèn). ``hugging``: callable
     ``(V, F, HuggingContext) -> V'`` gắn sau decimation (mặc định không có); kết quả vẫn qua mọi kiểm tra cuối.
@@ -568,7 +721,7 @@ def build_guide_body(
     try:
         return _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing_mm, bore_gap_mm,
                       undercut, axis_unit_tol, max_grid_bound_fraction, smooth, decimate, hugging, max_voxels,
-                      max_pair_evals, tm, t_all)
+                      max_pair_evals, tm, t_all, windows, seats, iso_method)
     except GuideBodyError:
         raise
     except MeshError as exc:
@@ -576,7 +729,8 @@ def build_guide_body(
 
 
 def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing_mm, bore_gap_mm, undercut,
-           axis_unit_tol, max_grid_bound_fraction, smooth, decimate, hugging, max_voxels, max_pair_evals, tm, t_all):
+           axis_unit_tol, max_grid_bound_fraction, smooth, decimate, hugging, max_voxels, max_pair_evals, tm, t_all,
+           windows=None, seats=None, iso_method=None):
     if not isinstance(footprint, FootprintSpec):
         raise GuideBodyError("footprint phải là FootprintSpec")
     if isinstance(sleeves, (str, bytes)) or not hasattr(sleeves, "__len__") or len(sleeves) == 0:
@@ -616,7 +770,43 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         raise GuideBodyError("decimate phải là DecimateSpec hoặc None")
     if T < _MIN_RES_SHELL * s:
         raise GuideBodyError(f"thickness_mm {T} < {_MIN_RES_SHELL}*spacing_mm: lưới quá thô để phân giải vỏ (giảm spacing)")
-    bore_r = [0.5 * (sp.sleeve.inner_diameter_mm + gap) for sp in sleeves]
+    win_list: List[WindowSpec] = []
+    if windows is not None:
+        if isinstance(windows, (str, bytes, WindowSpec)) or not hasattr(windows, "__len__"):
+            raise GuideBodyError("windows: cần dãy WindowSpec (hoặc None)")
+        for k, wsp in enumerate(windows):
+            if not isinstance(wsp, WindowSpec):
+                raise GuideBodyError(f"windows[{k}]: phải là WindowSpec")
+            if min(wsp.size_mm) < _MIN_RES_SHELL * s:
+                raise GuideBodyError(f"cửa sổ {k}: kích thước nhỏ nhất {min(wsp.size_mm)} < {_MIN_RES_SHELL}*spacing_mm: "
+                                     f"lưới quá thô để phân giải cửa sổ (giảm spacing)")
+            win_list.append(wsp)
+    if seats is None:
+        seat_list: List[Optional[SleeveSeatSpec]] = [None] * len(sleeves)
+    else:
+        if isinstance(seats, (str, bytes, SleeveSeatSpec)) or not hasattr(seats, "__len__") or len(seats) != len(sleeves):
+            raise GuideBodyError("seats: cần dãy cùng độ dài sleeves (phần tử SleeveSeatSpec hoặc None)")
+        seat_list = list(seats)
+        for k, st in enumerate(seat_list):
+            if st is not None and not isinstance(st, SleeveSeatSpec):
+                raise GuideBodyError(f"seats[{k}]: phải là SleeveSeatSpec hoặc None")
+    bore_r = []
+    seat_r: List[Optional[float]] = []
+    for i, (sp, st) in enumerate(zip(sleeves, seat_list)):
+        if st is None:
+            bore_r.append(0.5 * (sp.sleeve.inner_diameter_mm + gap))
+            seat_r.append(None)
+            continue
+        rc, rs = 0.5 * st.channel_diameter_mm, 0.5 * st.seat_diameter_mm
+        if rs - rc < _MIN_RES_SHELL * s:
+            raise GuideBodyError(f"hốc {i}: bậc (r_seat - r_kênh = {rs - rc:.4g}) < {_MIN_RES_SHELL}*spacing_mm: lưới quá thô")
+        if rs >= 0.5 * sp.sleeve.outer_diameter_mm:
+            raise GuideBodyError(f"hốc {i}: bán kính seat {rs:.4g} >= bán kính ngoài ống {0.5 * sp.sleeve.outer_diameter_mm:.4g}"
+                                 " (hốc xóa hết thành ống)")
+        if st.shoulder_from_bottom_mm > sp.sleeve.total_height_mm:
+            raise GuideBodyError(f"hốc {i}: vai {st.shoulder_from_bottom_mm} mm nằm ngoài sleeve (0..{sp.sleeve.total_height_mm})")
+        bore_r.append(rc)
+        seat_r.append(rs)
     for i, r in enumerate(bore_r):
         if r < _MIN_RES_SHELL * s:
             raise GuideBodyError(f"lỗ khoan {i}: bán kính {r:.4g} < {_MIN_RES_SHELL}*spacing_mm: lưới quá thô")
@@ -747,7 +937,32 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             tt = dx * a_r[0] + DY * a_r[1] + DZ * a_r[2]
             rho = np.sqrt(np.maximum(dx * dx + DY * DY + DZ * DZ - tt * tt, 0.0)).astype(np.float32)
             np.maximum(Fld[ix], r - rho, out=Fld[ix])
+            if seat_r[i] is not None:
+                st = seat_list[i]
+                sd = _seat_sd(rho.astype(np.float64), -tt, seat_r[i], st.shoulder_from_bottom_mm, st.opening_side)
+                np.maximum(Fld[ix], (-sd).astype(np.float32), out=Fld[ix])
     tm["tubes_bores"] = time.perf_counter() - t0
+    # --- cửa sổ: hộp có hướng trừ ở trường (BSR bước 2), chỉ tính trên hộp con bao cửa sổ + 3 ô (ngoài đó -sd < -3s
+    # nên max(F, -sd) không đổi dấu tại bất kỳ cạnh lưới nào cắt mức 0)
+    t0 = time.perf_counter()
+    win_checks: List[Dict[str, Any]] = []
+    for k, wsp in enumerate(win_list):
+        cf = (wsp.corners_lps() - org) @ R.T
+        i0 = np.maximum(np.floor((cf.min(axis=0) - 3.0 * s - lo) / s).astype(int), 0)
+        i1 = np.minimum(np.ceil((cf.max(axis=0) + 3.0 * s - lo) / s).astype(int) + 1, np.asarray(shape))
+        if np.any(i1 <= i0):
+            raise GuideBodyError(f"cửa sổ {k} nằm ngoài lưới thân máng (không cắt gì): kiểm vị trí cửa sổ")
+        gx, gy, gz = np.meshgrid(xs[i0[0]:i1[0]], ys[i0[1]:i1[1]], zs[i0[2]:i1[2]], indexing="ij")
+        pf = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+        sd = wsp.signed_distance(pf @ R + org).reshape(gx.shape)
+        sub = Fld[i0[0]:i1[0], i0[1]:i1[1], i0[2]:i1[2]]
+        before = int(np.count_nonzero(sub < 0))
+        np.maximum(sub, (-sd).astype(np.float32), out=sub)
+        if before == int(np.count_nonzero(sub < 0)):
+            raise GuideBodyError(f"cửa sổ {k} không cắt vật liệu máng nào (đặt sai chỗ?): từ chối thay vì bỏ qua âm thầm")
+        win_checks.append({"size_mm": list(wsp.size_mm), "center_lps": [float(x) for x in wsp.matrix_lps[:3, 3]],
+                           "nodes_removed": before - int(np.count_nonzero(sub < 0))})
+    tm["windows"] = time.perf_counter() - t0
 
     edge_neg = (Fld[0] < 0).any() or (Fld[-1] < 0).any() or (Fld[:, 0] < 0).any() or (Fld[:, -1] < 0).any() \
         or (Fld[:, :, 0] < 0).any() or (Fld[:, :, -1] < 0).any()
@@ -757,7 +972,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         raise GuideBodyError("thân rỗng: footprint/w-range không giao với vùng cách mesh [offset, offset+thickness]")
 
     t0 = time.perf_counter()
-    vi, fi, _, _ = iso_surface_closed(Fld, s, lo, empty_msg="iso-surface rỗng", iso_shift=_ISO_SHIFT)
+    iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", iso_shift=_ISO_SHIFT, method=iso_method)
+    vi, fi = iso_res.vertices, iso_res.faces
     del Fld, D, Dsh
     tm["iso"] = time.perf_counter() - t0
     n_iso_v, n_iso_f = int(vi.shape[0]), int(fi.shape[0])
@@ -768,7 +984,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     def protected_mask(vv: np.ndarray) -> np.ndarray:
         m = np.zeros(vv.shape[0], dtype=bool)
         for i, sp in enumerate(sleeves):
-            m |= _rho(vv, np.asarray(sp.bottom_center_lps), np.asarray(sp.axis_lps)) <= bore_r[i] + _PROTECT_BAND * s
+            r_prot = seat_r[i] if seat_r[i] is not None else bore_r[i]
+            m |= _rho(vv, np.asarray(sp.bottom_center_lps), np.asarray(sp.axis_lps)) <= r_prot + _PROTECT_BAND * s
         return m
 
     smooth_disp = 0.0
@@ -855,6 +1072,30 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         if wmax > 0.5:
             raise GuideBodyError(f"lỗ khoan {i} không thông theo phép đo độc lập: có vật liệu trên trục/trong lòng lỗ "
                                  f"(số quấn {wmax:.2f} > 0.5)")
+    # cửa sổ: không còn vật liệu bên trong hộp quá cận (đo độc lập trên đỉnh + mẫu dày đặc của mesh cuối)
+    for k, wsp in enumerate(win_list):
+        sdv = float(wsp.signed_distance(all_pts).min())
+        win_checks[k]["min_signed_distance_mm"] = sdv
+        if sdv < -tol:
+            raise GuideBodyError(f"cửa sổ {k}: còn mặt máng sâu {-sdv:.4f} mm trong hộp (> cận {tol:.4f})")
+    # hốc seat: bán kính đo trong đoạn seat (cách vai > cận) >= r_seat - cận
+    seat_checks: List[Optional[Dict[str, Any]]] = []
+    for i, sp in enumerate(sleeves):
+        st = seat_list[i]
+        if st is None:
+            seat_checks.append(None)
+            continue
+        a_u = np.asarray(sp.axis_lps, dtype=np.float64)
+        p0 = np.asarray(sp.bottom_center_lps, dtype=np.float64)
+        t_cor = -((all_pts - p0) @ a_u)
+        into = (t_cor - st.shoulder_from_bottom_mm) if st.opening_side == "coronal" else (st.shoulder_from_bottom_mm - t_cor)
+        msk = into > tol
+        rmin = float(_rho(all_pts[msk], p0, a_u).min()) if np.any(msk) else float("inf")
+        seat_checks.append({"seat_radius_nominal_mm": seat_r[i], "seat_radius_min_mm": rmin,
+                            "channel_radius_nominal_mm": bore_r[i], "opening_side": st.opening_side,
+                            "shoulder_from_bottom_mm": st.shoulder_from_bottom_mm})
+        if rmin < seat_r[i] - tol:
+            raise GuideBodyError(f"hốc {i}: bán kính seat đo {rmin:.4f} < {seat_r[i]:.4f} - cận {tol:.4f}")
     tol_t = 2.0 * tol
     if tol_t >= T:
         raise GuideBodyError(f"cận đo độ dày {tol_t:.4f} mm >= thickness {T}: giảm spacing_mm để kiểm được")
@@ -875,9 +1116,11 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         "min_thickness_mm": tmin, "thickness_required_mm": T, "thickness_tolerance_mm": tol_t,
         "undercut_mode": undercut, "decimation": dec_info, "hugging": _hug_summary(hugging),
         "bore_scope": "trụ vô hạn đồng trục sleeve",
+        "windows": win_checks, "seats": seat_checks, "iso_method": iso_res.method,
     }
     params = {"thickness_mm": T, "offset_mm": off, "spacing_mm": s, "bore_gap_mm": gap, "undercut": undercut,
-              "n_sleeves": len(sleeves)}
+              "n_sleeves": len(sleeves), "n_windows": len(win_list),
+              "seats": [None if st is None else dataclasses.asdict(st) for st in seat_list]}
     return GuideBodyResult(vw, fi, LABEL, params, shape, n_iso_v, n_iso_f, checks, tm)
 
 

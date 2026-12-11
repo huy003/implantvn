@@ -1,0 +1,17 @@
+# A11-05 DONE — WP-A: cửa sổ máng + hốc sleeve bậc thang trong trường SDF (nhánh `team/A11-05`, chưa push)
+Commit code `addbbd1` (+ commit thư này). SYNTHETIC + benchmark tốc độ trên mesh ca mẫu (chỉ đọc); chưa ca thật/Windows. RESEARCH ONLY.
+- Lõi `ivn/guide_body.py`: `WindowSpec(matrix_lps, size_mm)` (`assert_rigid`, |t|≤1000, size∈(0,1000] `BSP!0x140b27cc0`, h=0.5·size), `SleeveSeatSpec(seat_diameter_mm, channel_diameter_mm, opening_side, shoulder_from_bottom_mm)`, `seat_spec_bsr` (seat d₁+g+2lip, kênh d₂+g, `BSP!0x140b13140`). `build_guide_body(..., windows=, seats=, iso_method=)`: F = max(trừ cứng[kênh ∞ + seat nửa ∞], −sd_hộp, min(ống, vỏ)) = thứ tự 9 bước `BSP!0x140df77c0` (cửa sổ xóa ống, lỗ khoan thông). Kiểm cuối mới: không mặt trong hộp quá cận, bán kính seat đo, cửa sổ không cắt gì/ngoài lưới → fail closed. Iso qua `mesh_offset.iso_surface` (backend ghi `checks["iso_method"]`).
+- Điều phối `ivn/guide_window.py:build_guide_with_windows` (seats/windows bắt buộc tường minh; `drill_stop` ≠ None → fail closed), `bsr_window_auto_size` (0.9w_t, 1.5T+5, max(2,3T), T=max(endo,guide) `BSP!0x140b540e0`), `auto_window_specs` (mỗi X răng), `load_guide_preset` (kiểm `preset_source`/`requires_doctor_confirmation`/source từng khóa).
+- Preset `config/presets/guide_bsr_observed.json` (14 khóa §6, mỗi khóa có địa chỉ nguồn + mức L).
+- Slicer: `logic/guide_window_step.py:GuideWindowStep` (add/set_size/remove/auto_generate/build/show_in_scene LPS→RAS qua `ivn.frames`, `mark_approved` → lỗi, luôn `draft`) + `ui/guide_window_panel.py:GuideWindowPanel` (Thêm cửa sổ, spin X/Y/Z, Áp kích thước, Xóa, Tự sinh cửa sổ (mỗi 3 răng), Dựng máng nháp; nhãn ESTIMATED | bsr_observed | cần bác sĩ duyệt). `ui/main_shell.py`: +3 dòng (Bước 7).
+- Benchmark giây thật, runtime Slicer 5.8 (`python-real` py3.9.10 + env launcher; launcher `PythonSlicer` báo "NOT executable" trên Mac arm64/Rosetta), máy đang tải nặng:
+| ca | backend | mặt iso | iso (s) | tổng (s) |
+|---|---|---|---|---|
+| phantom cửa sổ+hốc s=0.2 (1.48M nút, build đầy đủ) | flying_edges | 79 368 | 0.22 | 29.3 |
+| 〃 | marching_tets | 292 084 | 0.84 | 139.8 |
+| mesh hàm ca mẫu 466 789 mặt, s=0.3, 4.95M nút (trường |d| VTK 89 s, trừ cửa sổ 0.007 s) | flying_edges | 472 754 | 0.77 | — |
+| 〃 | marching_tets | 1 441 550 | 4.15 | — |
+Ca thật chỉ đo TỐC ĐỘ trên trường vỏ không dấu (IOS hở → không dựng được máng hợp lệ; cần A10-06 đóng lưới). Kiểm cuối Python vẫn là nút thắt (27 s).
+- Test: `tests/test_guide_window.py` 19 (6 test giải tích §7: cắt |x|,|y|=2±c, xoay 30°, cửa sổ trùm ống + trục thông, fail closed, hốc seat/kênh/vai ± c, ΔV=32±64c) + `slicer/ImplantVN/tests/test_guide_window_step.py` 5. Toàn bộ `pytest -q tests slicer/ImplantVN/tests`: **2964 passed, 21 skipped** (28 phút); `check_portability.py`: 0 vi phạm; AST py3.9 OK. Probe FlyingEdges trong Slicer: test 1 đạt, ΔV = 32.94 (vát cạnh MC), seat r_min 2.492/2.5.
+- Còn L2/[CXM] (ghi docstring, không tự chế): h₈ vị trí vai → tham số bắt buộc `shoulder_from_bottom_mm`; dấu trục u → `opening_side` bắt buộc; drill-stop f₄₀₀/H_ds/D_ds → fail closed; quy tắc chọn răng `0x140b532d0` → `start_index` bắt buộc; tịnh tiến cửa sổ tự sinh 1.0/1.5 theo nhóm răng chưa tái hiện (tâm = trung điểm mốc, ESTIMATED). Lệch BSR có lý do: kênh coi là trừ cứng vô hạn (BSR: mềm d₂+g/lòng ống r=3) để đường khoan không bao giờ bị lấp; BSR bỏ qua cửa sổ sai, ImplantVN fail closed.
+- Lưu ý: preset mặc định X10/Y5/Z10 đặt tay giữa răng demo có thể tạo mép mỏng → kiểm độ dày từ chối (đúng fail closed); bác sĩ chỉnh kích thước.
