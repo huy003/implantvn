@@ -1,0 +1,12 @@
+# A11-09 DONE — Lưu/Mở phiên + Hoàn tác/Làm lại nối vào shell Slicer thật
+- Nhánh `team/A11-09` (chưa push). Commit: xem `git log -1` của nhánh.
+- Nút sống (mọi bước, dưới ô nạp ca): Lưu phiên, Mở phiên, Hoàn tác, Làm lại (SessionPanel). can_edit = chế độ Bác sĩ + đã nạp ca.
+- Điểm nối: `ui/main_shell.py:_build_session_panel` (dựng panel+adapter), `_on_load_demo` -> `_bind_session_case` (demo và ca thật), `_on_implant_commit`, `_on_windows_changed`.
+- Bộ nối cảnh: `ui/session_adapter.py:ShellSessionAdapter` (capture/install/apply_cad/bind_case/record). apply_cad chạy với `suppressed=True`: không record_edit, không duyệt.
+- Chốt chỉnh sửa: `logic/implant_edit.py:PlacementEditor._commit` -> `on_commit` (kể cả undo/restore AI của editor); `ui/guide_window_panel.py` on_add/on_apply_size/on_remove/on_auto -> `on_change`.
+- Mới: `PlacementEditor.restore_pose`, `GuideWindowStep.restore_windows`, `CADCommandStack.record(applied=True)` (editor đã ghi version, stack chỉ nhận lịch sử: không version đôi). Undo/Redo vẫn tạo version mới qua ReviewGraph, không phục hồi duyệt cũ.
+- `ImplantVN.py`: `stageBundleScene` + `syncSceneLayers` dựng lại cảnh MRML khi Mở phiên.
+- Lỗi kích hoạt (thiếu mã bác sĩ/chế độ chỉ đọc) ở cửa sổ máng: báo BLOCKED và trả cảnh về snapshot đã ghi.
+- Smoke Slicer thật `scripts/slicer_session_check.py` (đặt IMPLANTVN_DEMO_BUNDLE_DIR hoặc --bundles tới thư mục có r46) PASS (R46, thư mục tạm): platform (0,0,-21) -> (1.5,-0.75,-20.75), implant v1->v2; Lưu 13359 B; Hoàn tác x2 về pose AI (đỉnh khớp 1e-9); Làm lại x2 về (1.5,-0.75,-20.75), đỉnh (1.5,-0.75,-30.75); Mở phiên: pose/đỉnh/1 cửa sổ khớp, 0 dòng chỉnh sửa mới, Bước 7 chưa duyệt, tâm mô hình trong cảnh lệch 0.000 mm.
+- Test offline `tests/test_session_adapter.py` (6): round-trip pose+cửa sổ+gate, undo/redo pose giải tích, restore không record_edit/không duyệt, chế độ chỉ đọc, thiếu actor.
+- Tồn đọng: hộp thoại Lưu phiên bắt buộc tệp nằm ở thư mục cha của bundle (quy tắc A10-09); CADState chưa gắn ống TK/đăng ký (panel của các bước đó chưa gọi record_edit); chưa kiểm Windows/ca thật.

@@ -118,10 +118,12 @@ class SessionPanel:
         """Return a detached baseline for the next editor command."""
         return self._active().current
 
-    def record_edit(self, target: CADState) -> CADState:
-        """Apply and track a completed CAD command from an editor."""
+    def record_edit(self, target: CADState, *, applied: bool = False) -> CADState:
+        """Apply and track a completed CAD command from an editor.
+
+        ``applied=True`` when the editor has already versioned the gate and shown the change."""
         self._assert_editable()
-        result = self._active().record(target, actor=self._actor())
+        result = self._active().record(target, actor=self._actor(), applied=applied)
         self._notify_shell()
         return result
 

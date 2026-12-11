@@ -36,8 +36,10 @@ _COORD_RANGE = 5000.0
 class ImplantEditPanel:
     """Widget chỉnh tay implant; tạo ``PlacementEditor`` lười khi ca phantom đã nạp."""
 
-    def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None]) -> None:
+    def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None],
+                 on_commit: Optional[Callable[[Any], None]] = None) -> None:
         self.session = session
+        self._on_commit = on_commit
         self._actor_provider = actor_provider
         self._shell_refresh = shell_refresh
         self._bundle_ref: Any = None
@@ -160,6 +162,7 @@ class ImplantEditPanel:
                 timer_factory=(lambda: qt.QTimer()) if _HAS_QT else None,
                 actor_provider=self._actor_provider,
                 on_change=self._on_editor_change,
+                on_commit=self._on_commit,
             )
         except Exception as exc:  # noqa: BLE001 — fail closed: không có chỉnh tay, báo lý do
             self.editor = None
@@ -168,6 +171,10 @@ class ImplantEditPanel:
         self.session.plan_edit = self.editor
         self._fill_catalog()
         return self.editor
+
+    def ensure_editor(self) -> Optional[PlacementEditor]:
+        """Dựng (lười) editor cho ca đang nạp; dùng khi mở phiên/undo cần áp pose lên editor."""
+        return self._ensure_editor()
 
     @staticmethod
     def _has_slicer() -> bool:

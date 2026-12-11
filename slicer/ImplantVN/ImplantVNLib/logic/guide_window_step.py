@@ -152,6 +152,15 @@ class GuideWindowStep:
         self.last_result = None
         return d
 
+    def restore_windows(self, windows: Any) -> None:
+        """Đặt lại danh sách cửa sổ từ snapshot CAD (undo/redo/mở phiên); không phát sinh sự kiện chỉnh sửa."""
+        items = list(windows)
+        for d in items:
+            self._validate(d)
+        self.windows = items
+        self._next_id = max([self._next_id] + [d.window_id + 1 for d in items])
+        self.last_result = None
+
     def remove_window(self, window_id: int) -> None:
         self.windows.remove(self._find(window_id))
         self.last_result = None
