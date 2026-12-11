@@ -19,7 +19,7 @@ vào trong bị TỪ CHỐI (``InsertionError``), không xử lý mặt hở (t�
 phẳng vuông góc d) để điểm thoát bóng, tìm bằng dò bậc + chia đôi tới ``depth_resolution_mm``; ``NaN`` khi không tính
 được trong cận (không trả 0 thay cho "không biết"); 0.0 chỉ cho đỉnh không undercut (đúng định nghĩa).
 
-Hiệu lực hướng lắp theo cung hàm (P-02 / E10, K22 §10): ``insertion_direction_check`` kiểm DẤU thành phần z của hướng
+Hiệu lực hướng lắp theo cung hàm (P-02 / E10, K22 §3, §8): ``insertion_direction_check`` kiểm DẤU thành phần z của hướng
 theo hàm (hàm trên: z > 0; hàm dưới: z < 0; z = 0 luôn không hợp lệ), cộng tỉ lệ undercut như một kiểm tra bổ sung.
 Không biết hàm -> UNKNOWN, không bao giờ PASS (``passed`` = False). Biến thể ImplantVN cũ (chỉ tỉ lệ undercut) vẫn gọi
 được: ``insertion_direction_check_ratio_only``.
@@ -304,7 +304,7 @@ def _norm_jaw(jaw: Any) -> Optional[str]:
 
 
 def insertion_direction_sign_check(direction: Any, jaw: Any = None) -> SignCheck:
-    """Hiệu lực hướng lắp theo dấu thành phần z (K22 §10, tái hiện kiểm tra đã giải mã của BSR, ``R_H_verification`` K7).
+    """Hiệu lực hướng lắp theo dấu thành phần z (K22 §3, §8, tái hiện kiểm tra đã giải mã của BSR, ``R_H_verification`` K7).
 
     ``direction`` = d của module này (hướng ĐẶT, miệng -> mô) trong hệ có +z là hướng lên của bệnh nhân (CBCT_LPS).
     Hàm trên: hợp lệ <=> d_z > 0 (nghiêm ngặt); hàm dưới: hợp lệ <=> d_z < 0 (nghiêm ngặt); d_z = 0 luôn FAIL. Không có

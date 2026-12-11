@@ -21,7 +21,7 @@ cột z != axis / t != platform, axis != chuẩn hóa(apex - platform), length_m
 Dung sai số học (``NavTolerances``) là dung sai làm tròn số thực, KHÔNG phải ngưỡng lâm sàng.
 Đọc lại -> ghi lại là bit-identical (JSON float64 repr khứ hồi chính xác; thứ tự khóa cố định).
 
-P-02 (G02/G05, K22 §10-§11): thêm đường xuất kiểu XNav NGHIÊN CỨU (``xnav_*``): hoán trục C = M·B đã giải mã, bảng FDI -> Universal,
+P-02 (G02/G05, K22 §3, §8): thêm đường xuất kiểu XNav NGHIÊN CỨU (``xnav_*``): hoán trục C = M·B đã giải mã, bảng FDI -> Universal,
 bộ mã hóa protobuf wire (stdlib) cho các trường ĐÃ giải mã, và đóng gói tar (ustar) KHÔNG mã hóa. Trường/bước chưa giải mã
 bị từ chối rõ ràng (``XNavUndecodedError``), không đoán. Mọi đầu ra gắn nhãn RESEARCH ONLY.
 
@@ -518,12 +518,12 @@ def read_nav_plan(path: "str | Path", *, tol: NavTolerances = NavTolerances(), m
 
 
 # ======================================================================================================
-# P-02 / G02 + G05 - đường xuất kiểu XNav (RESEARCH ONLY). Xem docs/knowledge/K22.md §10-§11.
+# P-02 / G02 + G05 - đường xuất kiểu XNav (RESEARCH ONLY). Xem docs/knowledge/K22.md §3, §8.
 # ======================================================================================================
 
 XNAV_RESEARCH_LABEL = "RESEARCH ONLY - NOT FOR CLINICAL USE - NOT A VALIDATED XNAV/XGUIDE/MININAVIDENT FILE"
 
-# B giải mã từ byte hằng của bộ xuất XNav (R_H_verification K15; K22 §10): C = M·B, B hàng chính (row-major).
+# B giải mã từ byte hằng của bộ xuất XNav (R_H_verification K15; K22 §3, §8): C = M·B, B hàng chính (row-major).
 # Hàng: (1,0,0,0), (0,0,1,0), (0,-1,0,0), (0,0,0,1)  =>  C = [x | -z | y | t] khi M = [x | y | z | t] (theo cột).
 XNAV_AXIS_SWAP_B: Tuple[Tuple[float, ...], ...] = (
     (1.0, 0.0, 0.0, 0.0),

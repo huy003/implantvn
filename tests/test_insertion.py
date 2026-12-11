@@ -235,7 +235,7 @@ def test_consistent_with_guide_body_blockout():
     assert m.is_undercut.sum() > 0 and (~m.is_undercut).sum() > 0
 
 
-# ---------------------------------------------------------------- P-02 / E10: kiểm dấu z theo hàm (K22 §10)
+# ---------------------------------------------------------------- P-02 / E10: kiểm dấu z theo hàm (K22 §3, §8)
 from ivn.insertion import insertion_direction_check_ratio_only, insertion_direction_sign_check  # noqa: E402
 
 

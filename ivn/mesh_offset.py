@@ -8,7 +8,7 @@ Quy trình (thiết kế độc lập; xem docs/knowledge/K17.md):
    w = |d| + 2*spacing (tam giác phát tán lên các nút trong hộp bao mở rộng w); nút xa hơn giữ w.
 4. Dấu: đếm giao tia theo +x (chẵn/lẻ) trên cả lưới, tia dịch nhẹ để tránh trúng cạnh/đỉnh; kiểm
    chẵn lẻ từng tia, thử lại với dịch khác, vẫn lỗi -> raise (fail closed).
-5. phi = dấu * khoảng cách (âm = trong). Trích iso-surface phi = d. Mặc định (P-02, K17 §9): ``vtkFlyingEdges3D``
+5. phi = dấu * khoảng cách (âm = trong). Trích iso-surface phi = d. Mặc định (P-02, K17 §3, §7): ``vtkFlyingEdges3D``
    khi ``vtk`` import được (runtime Slicer), tái hiện hậu xử lý lưới của BSR; thiếu VTK -> marching TETRAHEDRA trên
    phân hoạch Kuhn (6 tứ diện/ô, đường chéo nhất quán; không bảng tra, không ca mơ hồ, đóng kín theo cấu trúc).
    Biến thể marching tets vẫn gọi được bằng ``method="marching_tets"``; kết quả luôn mang nhãn ``method``
@@ -594,7 +594,7 @@ def vtk_available() -> bool:
 
 
 def _extract_isosurface_vtk(phi: np.ndarray, s: float, origin: np.ndarray):
-    """Mặt phi = 0 bằng ``vtkFlyingEdges3D`` (K17 §9). Cùng quy ước với ``_extract_isosurface``: phi < 0 là trong,
+    """Mặt phi = 0 bằng ``vtkFlyingEdges3D`` (K17 §3, §7). Cùng quy ước với ``_extract_isosurface``: phi < 0 là trong,
     pháp tuyến hướng phía phi tăng. Lưới VTK đặt gốc (0,0,0) rồi cộng ``origin`` bằng float64 (đỉnh VTK là float32,
     tọa độ tương đối nhỏ nên mất chính xác không đáng kể). Thứ tự phi (x nhanh nhất) = ``ravel(order="F")``."""
     mods = _vtk_modules()
