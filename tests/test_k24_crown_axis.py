@@ -382,7 +382,7 @@ CAT = [item("A", 4.0, 10.0), item("B", 3.5, 10.0), item("C", 4.5, 10.0), item("D
 
 
 def sel(items=CAT, **kw):
-    base = dict(rel_tol_d=0.125, rel_tol_l=0.2, allow_wider=True, allow_longer=True)
+    base = dict(method="ivn_maxscore", rel_tol_d=0.125, rel_tol_l=0.2, allow_wider=True, allow_longer=True)
     base.update(kw)
     return select_catalog_refs(items, 4.0, 10.0, **base)
 
@@ -413,7 +413,7 @@ def test_i1_one_sided_and_fail_closed():
     assert {x.ref for x in sel(allow_longer=False)} == {"A", "B", "C", "E"}
     assert {x.ref for x in sel(allow_wider=False, allow_longer=False)} == {"A", "B", "E"}
     with pytest.raises(CatalogSelectError):          # không lùi về mục gần nhất
-        select_catalog_refs([item("F", 5.0, 13.0)], 4.0, 10.0, rel_tol_d=0.1, rel_tol_l=0.1, allow_wider=True, allow_longer=True)
+        select_catalog_refs([item("F", 5.0, 13.0)], 4.0, 10.0, method="ivn_maxscore", rel_tol_d=0.1, rel_tol_l=0.1, allow_wider=True, allow_longer=True)
     with pytest.raises(CatalogSelectError):
         sel(allow_wider=False, items=[item("C", 4.5, 10.0)])
     with pytest.raises(CatalogSelectError):
@@ -430,12 +430,12 @@ def test_i1_invalid_params_raise(kw):
 @pytest.mark.parametrize("d,l", [(float("nan"), 10.0), (0.0, 10.0), (4.0, -1.0), (True, 10.0), (4.0, float("inf"))])
 def test_i1_invalid_targets_raise(d, l):
     with pytest.raises(CatalogSelectError):
-        select_catalog_refs(CAT, d, l, rel_tol_d=0.1, rel_tol_l=0.1, allow_wider=True, allow_longer=True)
+        select_catalog_refs(CAT, d, l, method="ivn_maxscore", rel_tol_d=0.1, rel_tol_l=0.1, allow_wider=True, allow_longer=True)
 
 
 def test_i1_required_args_and_nan_item():
-    with pytest.raises(TypeError):
-        select_catalog_refs(CAT, 4.0, 10.0)  # type: ignore[call-arg]
+    with pytest.raises(CatalogSelectError):  # ivn_maxscore: thiếu dung sai bắt buộc -> fail closed
+        select_catalog_refs(CAT, 4.0, 10.0, method="ivn_maxscore")
     bad = type("I", (), {"ref": "N", "diameter_mm": float("nan"), "length_mm": 10.0})()
     with pytest.raises(CatalogSelectError):
         sel(items=[bad])
