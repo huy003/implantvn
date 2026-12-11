@@ -74,6 +74,8 @@ class ImplantVNShellView:
         self._aug_phase_combo: Any = None
         self._margin_status_label: Any = None
         self.implant_edit_panel: Optional[ImplantEditPanel] = None
+        self.canal_panel: Any = None  # A10-03
+        self.reg_panel: Any = None  # A10-05
         self.ios_close_panel: Optional[IOSClosePanel] = None
 
         if _HAS_QT:
@@ -241,6 +243,14 @@ class ImplantVNShellView:
             layout.addWidget(self.implant_edit_panel.widget)
             self.guide_window_panel = GuideWindowPanel()  # A11-05: cửa sổ máng + hốc bậc thang (nháp)
             layout.addWidget(self.guide_window_panel.widget)
+        if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
+            from .canal_panel import attach_canal_panel
+
+            self.canal_panel = attach_canal_panel(layout, self.session, self._actor_id, self.refresh)
+        if step.index == 4:  # A10-05/A11-02: đăng ký IOS-CBCT (QC chặn duyệt qua session.approval_blocker)
+            from .reg_panel import attach_reg_panel
+
+            self.reg_panel = attach_reg_panel(self, layout)
         if step.index == 4:  # A11-07: đóng lưới IOS hở (ESTIMATED)
             self.ios_close_panel = IOSClosePanel(self.session, self.refresh)
             layout.addWidget(self.ios_close_panel.widget)
@@ -452,6 +462,8 @@ class ImplantVNShellView:
         if actor is None or not self._step_open_or_explain(step_idx):
             return
         blocked = self.session.approval_blocker(step_idx)
+        if not blocked and step_idx == 3 and self.canal_panel is not None:
+            blocked = self.canal_panel.approval_blocker()
         if blocked:
             self._set_status("BLOCKED: " + blocked)
             return
@@ -567,6 +579,8 @@ class ImplantVNShellView:
 
         if self.implant_edit_panel is not None:
             self.implant_edit_panel.refresh()
+        if self.canal_panel is not None:
+            self.canal_panel.refresh()
 
         if self._margin_status_label is not None:
             margin = self.session.layers.safety_margin_mm
