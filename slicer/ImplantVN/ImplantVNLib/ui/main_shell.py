@@ -239,6 +239,12 @@ class ImplantVNShellView:
         if step.index == 8 and self.decision_panel.widget is not None:
             layout.addWidget(self.decision_panel.widget)
 
+        if step.index == 6:  # A11-06: phục hình (margin / đáy mão / mão trên Ti-base), panel riêng ở ui/prosthetic_panel.py
+            from .prosthetic_panel import ProstheticPanel
+
+            self.prosthetic_panel = ProstheticPanel(self.session, self._actor_id, self.refresh)
+            layout.addWidget(self.prosthetic_panel.widget)
+
         btn_row = qt.QHBoxLayout()
         review_btn = qt.QPushButton("Bắt đầu rà soát")
         edit_btn = qt.QPushButton("Đánh dấu đã sửa")

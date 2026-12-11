@@ -1,4 +1,4 @@
-"""Research workflow for prep margin, crown intaglio and optional static contacts."""
+"""Research workflow for prep margin, crown intaglio, optional Ti-base crown (WP-B) and static contacts."""
 from __future__ import annotations
 
 import json
@@ -10,6 +10,14 @@ import numpy as np
 
 from ivn.crown import CrownAnalysisResult, CrownError, analyze_crown_contacts
 from ivn.crown_bottom import CrownBottomParams, CrownBottomResult, crown_bottom_from_margin
+from ivn.crown_tibase import (
+    DEFAULT_TIBASE_PRESET,
+    CrownTiBaseError,
+    CrownTiBaseResult,
+    ScrewChannelSpec,
+    build_crown_on_tibase,
+    load_crown_tibase_params,
+)
 from ivn.margin_line import MarginLineResult, MarginParams, trace_margin_line
 from ivn.mesh_qc import MeshError
 
@@ -33,6 +41,26 @@ class CrownContactInputs:
 
 
 @dataclass(frozen=True)
+class CrownTiBaseInputs:
+    """WP-B (tùy chọn): mão ngoài + Ti-base kín trong CBCT_LPS (mm), trục abutment, kênh vít (bắt buộc khi preset bật kênh).
+
+    Khe xi măng của bước này là ``ProstheticInputs.cement_spacer_mm`` (BSR: cùng nguồn ``+0x3f0``/cement_spacer).
+    """
+
+    crown_vertices_lps: np.ndarray
+    crown_faces: np.ndarray
+    tibase_vertices_lps: np.ndarray
+    tibase_faces: np.ndarray
+    axis_lps: np.ndarray
+    axis_origin_lps: np.ndarray
+    screw_channel: Optional[ScrewChannelSpec] = None
+    backend: Optional[str] = None
+    chimney_reach: Optional[str] = None
+    min_thickness_mm: Optional[float] = None
+    screw_channel_enabled: Optional[bool] = None
+
+
+@dataclass(frozen=True)
 class ProstheticInputs:
     """Closed prep mesh, ordered margin control points and prep axis in CBCT_LPS (mm)."""
 
@@ -43,6 +71,7 @@ class ProstheticInputs:
     axis_origin_lps: np.ndarray
     cement_spacer_mm: Optional[float]
     contacts: Optional[CrownContactInputs] = None
+    tibase: Optional[CrownTiBaseInputs] = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +79,7 @@ class ProstheticResult:
     margin: MarginLineResult
     crown_bottom: CrownBottomResult
     contacts: Optional[CrownAnalysisResult]
+    crown_tibase: Optional[CrownTiBaseResult] = None
     status: str = field(init=False, default="ESTIMATED")
     label: str = field(init=False, default="RESEARCH ONLY")
     preset_source: str = field(init=False, default=PRESET_SOURCE)
@@ -78,7 +108,7 @@ def _load_params(preset_path: Path, cement_spacer_mm: float) -> tuple[MarginPara
 
 
 def run_prosthetic_pipeline(
-    inputs: ProstheticInputs, *, preset_path: Path = DEFAULT_PRESET
+    inputs: ProstheticInputs, *, preset_path: Path = DEFAULT_PRESET, tibase_preset_path: Path = DEFAULT_TIBASE_PRESET
 ) -> ProstheticResult:
     """Trace K21, then pass its mesh and loop to K23. Raise on any requested stage failure.
 
@@ -126,4 +156,21 @@ def run_prosthetic_pipeline(
         except CrownError as exc:
             raise ProstheticError(f"Crown contact analysis failed: {exc}") from exc
 
-    return ProstheticResult(margin=margin, crown_bottom=bottom, contacts=contacts)
+    crown_tibase = None
+    tb = inputs.tibase
+    if tb is not None:
+        if not isinstance(tb, CrownTiBaseInputs):
+            raise ProstheticError("Ti-base stage requires CrownTiBaseInputs")
+        try:
+            tb_params = load_crown_tibase_params(
+                tibase_preset_path, gap_mm=inputs.cement_spacer_mm, backend=tb.backend, chimney_reach=tb.chimney_reach,
+                min_thickness_mm=tb.min_thickness_mm, screw_channel_enabled=tb.screw_channel_enabled,
+            )
+            crown_tibase = build_crown_on_tibase(
+                tb.crown_vertices_lps, tb.crown_faces, tb.tibase_vertices_lps, tb.tibase_faces,
+                axis_lps=tb.axis_lps, axis_origin_lps=tb.axis_origin_lps, params=tb_params, screw_channel=tb.screw_channel,
+            )
+        except CrownTiBaseError as exc:
+            raise ProstheticError(f"Crown on Ti-base (WP-B) failed: {exc}") from exc
+
+    return ProstheticResult(margin=margin, crown_bottom=bottom, contacts=contacts, crown_tibase=crown_tibase)

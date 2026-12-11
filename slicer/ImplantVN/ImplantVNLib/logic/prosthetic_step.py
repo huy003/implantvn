@@ -1,0 +1,289 @@
+"""A11-06: bước phục hình trong Slicer (K21 margin -> K23 đáy mão -> mão trên Ti-base + kênh vít, WP-B).
+
+Tách hai lớp:
+- Lớp thuần Python (không Qt/Slicer, test offline): :class:`ProstheticStepPresenter`, ``default_screw_channel``,
+  ``axis_from_points``, ``mesh_arrays_to_lps``. Mọi hình học đi qua ``ivn.margin_line`` / ``ivn.crown_bottom`` /
+  ``ivn.crown_tibase``; không có công thức hay ngưỡng lâm sàng trong file này.
+- Cầu nối MRML (nhập lười ``slicer``/``vtk``): ``extract_mesh_from_model_node``, ``extract_points_from_markups``,
+  ``publish_mesh``.
+
+Nhãn bắt buộc cho mọi kết quả: ESTIMATED / RESEARCH ONLY / preset bsr_observed / cần bác sĩ duyệt. Kết quả là NHÁP:
+panel không bao giờ duyệt bước (``ReviewGraph`` giữ fail-closed). Tham số bắt buộc (khe xi măng, D kênh) không có
+giá trị mặc định: thiếu -> ``ProstheticStepError``. Mọi tọa độ trong CBCT_LPS (mm); đổi RAS<->LPS chỉ qua ``ivn.frames``.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from ivn.crown_bottom import CrownBottomError, CrownBottomResult, crown_bottom_from_margin
+from ivn.crown_tibase import (
+    BACKENDS,
+    CHIMNEY_REACHES,
+    DEFAULT_TIBASE_PRESET,
+    CrownTiBaseError,
+    CrownTiBaseResult,
+    ScrewChannelSpec,
+    build_crown_on_tibase,
+    load_crown_tibase_params,
+)
+from ivn.frames import ras_to_lps_points
+from ivn.margin_line import MarginLineResult, trace_margin_line
+from ivn.mesh_qc import MeshError
+from ivn.prosthetic import DEFAULT_PRESET, ProstheticError, _load_params
+
+__all__ = [
+    "PROSTHETIC_LABELS_VI",
+    "ProstheticStepError",
+    "ProstheticStepPresenter",
+    "axis_from_points",
+    "default_screw_channel",
+    "extract_mesh_from_model_node",
+    "extract_points_from_markups",
+    "mesh_arrays_to_lps",
+    "publish_mesh",
+]
+
+PROSTHETIC_LABELS_VI = (
+    "ESTIMATED — RESEARCH ONLY — preset bsr_observed — cần bác sĩ duyệt (NHÁP, chưa qua ReviewGraph; không dùng điều trị)"
+)
+
+
+class ProstheticStepError(RuntimeError):
+    """Lỗi fail-closed của bước phục hình trong Slicer (thông điệp tiếng Việt cho bác sĩ)."""
+
+
+def _positive(name_vi: str, value: Any) -> float:
+    if isinstance(value, (bool, np.bool_, str, bytes)) or value is None:
+        raise ProstheticStepError(f"{name_vi}: cần số > 0 (bắt buộc, không có mặc định)")
+    x = float(value)
+    if not math.isfinite(x) or x <= 0.0:
+        raise ProstheticStepError(f"{name_vi}: cần số > 0 (bắt buộc, không có mặc định), nhận {value!r}")
+    return x
+
+
+def mesh_arrays_to_lps(vertices: Any, faces: Any, *, frame: str, name: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Kiểm (N,3) hữu hạn + (M,3) chỉ số; ``frame`` ``SLICER_RAS`` -> ``CBCT_LPS`` qua ``ivn.frames``."""
+    if frame not in ("CBCT_LPS", "SLICER_RAS"):
+        raise ProstheticStepError(f"{name}: frame phải là CBCT_LPS hoặc SLICER_RAS")
+    try:
+        v = np.asarray(vertices, dtype=np.float64)
+        f = np.asarray(faces, dtype=np.int64)
+    except (TypeError, ValueError) as exc:
+        raise ProstheticStepError(f"{name}: mảng đỉnh/mặt không hợp lệ") from exc
+    if v.ndim != 2 or v.shape[1] != 3 or v.shape[0] < 4 or not np.all(np.isfinite(v)):
+        raise ProstheticStepError(f"{name}: đỉnh cần (N>=4, 3) hữu hạn")
+    if f.ndim != 2 or f.shape[1] != 3 or f.shape[0] < 4 or f.min() < 0 or f.max() >= v.shape[0]:
+        raise ProstheticStepError(f"{name}: mặt cần (M>=4, 3) tam giác với chỉ số hợp lệ")
+    return (ras_to_lps_points(v) if frame == "SLICER_RAS" else v), f
+
+
+def axis_from_points(p0_lps: Any, p1_lps: Any) -> Tuple[np.ndarray, np.ndarray]:
+    """Trục từ hai điểm (p0 -> p1) trong CBCT_LPS; trả (trục đơn vị, gốc = p0)."""
+    p0 = np.asarray(p0_lps, dtype=np.float64).reshape(-1)
+    p1 = np.asarray(p1_lps, dtype=np.float64).reshape(-1)
+    if p0.shape != (3,) or p1.shape != (3,) or not (np.all(np.isfinite(p0)) and np.all(np.isfinite(p1))):
+        raise ProstheticStepError("trục: cần hai điểm 3D hữu hạn")
+    d = p1 - p0
+    n = float(np.linalg.norm(d))
+    if n < 1e-6:
+        raise ProstheticStepError("trục: hai điểm trùng nhau")
+    return d / n, p0
+
+
+def default_screw_channel(tibase_vertices_lps: Any, crown_vertices_lps: Any, axis: Any, axis_origin: Any, *, diameter_mm: Any,
+                          extension_mm: float) -> ScrewChannelSpec:
+    """Đặt trụ kênh vít theo trục abutment: từ đỉnh Ti-base tới đỉnh mão + ``extension_mm`` (đặt chỗ của ImplantVN, truyền tường
+    minh vào ``ivn.crown_tibase``; BSR lấy chiều dài L từ khung label của implant/abutment)."""
+    d = _positive("Đường kính kênh vít", diameter_mm)
+    a = np.asarray(axis, dtype=np.float64).reshape(3)
+    a = a / np.linalg.norm(a)
+    o = np.asarray(axis_origin, dtype=np.float64).reshape(3)
+    h = float(((np.asarray(tibase_vertices_lps, dtype=np.float64) - o) @ a).max())
+    top = float(((np.asarray(crown_vertices_lps, dtype=np.float64) - o) @ a).max()) + float(extension_mm)
+    if top <= h:
+        raise ProstheticStepError("đỉnh mão không cao hơn đỉnh Ti-base theo trục: không đặt được kênh vít")
+    c = o + a * (0.5 * (h + top))
+    return ScrewChannelSpec(d, top - h, (float(c[0]), float(c[1]), float(c[2])), (float(a[0]), float(a[1]), float(a[2])))
+
+
+@dataclass
+class ProstheticStepState:
+    prep_vertices_lps: Optional[np.ndarray] = None
+    prep_faces: Optional[np.ndarray] = None
+    control_points_lps: Optional[np.ndarray] = None
+    axis_lps: Optional[np.ndarray] = None
+    axis_origin_lps: Optional[np.ndarray] = None
+    margin: Optional[MarginLineResult] = None
+    crown_bottom: Optional[CrownBottomResult] = None
+    crown_tibase: Optional[CrownTiBaseResult] = None
+    messages: List[str] = field(default_factory=list)
+    review_status: str = "draft"
+
+
+class ProstheticStepPresenter:
+    """Điều phối ba nút: "Vẽ đường viền (margin)" (K21), "Tạo đáy mão" (K23), "Tạo mão trên Ti-base" (WP-B)."""
+
+    def __init__(self, *, preset_path: Path = DEFAULT_PRESET, tibase_preset_path: Path = DEFAULT_TIBASE_PRESET) -> None:
+        self.preset_path = Path(preset_path)
+        self.tibase_preset_path = Path(tibase_preset_path)
+        self.state = ProstheticStepState()
+
+    # --- nạp đầu vào ---
+    def set_prep_mesh(self, vertices: Any, faces: Any, *, frame: str = "CBCT_LPS") -> None:
+        v, f = mesh_arrays_to_lps(vertices, faces, frame=frame, name="mesh trụ mài")
+        self.state.prep_vertices_lps, self.state.prep_faces = v, f
+        self.state.margin = self.state.crown_bottom = self.state.crown_tibase = None
+
+    def set_control_points(self, points: Any, *, frame: str = "CBCT_LPS") -> None:
+        p = np.asarray(points, dtype=np.float64)
+        if p.ndim != 2 or p.shape[1] != 3 or p.shape[0] < 1 or not np.all(np.isfinite(p)):
+            raise ProstheticStepError("điểm điều khiển margin: cần (n>=1, 3) hữu hạn")
+        self.state.control_points_lps = ras_to_lps_points(p) if frame == "SLICER_RAS" else p
+        self.state.margin = self.state.crown_bottom = None
+
+    def set_axis(self, axis: Any, origin: Any, *, frame: str = "CBCT_LPS") -> None:
+        a = np.asarray(axis, dtype=np.float64).reshape(-1)
+        o = np.asarray(origin, dtype=np.float64).reshape(-1)
+        if a.shape != (3,) or o.shape != (3,) or not (np.all(np.isfinite(a)) and np.all(np.isfinite(o))) or np.linalg.norm(a) < 1e-9:
+            raise ProstheticStepError("trục: cần vectơ khác 0 và gốc 3D hữu hạn")
+        if frame == "SLICER_RAS":
+            a, o = ras_to_lps_points(a)[0], ras_to_lps_points(o)[0]
+        self.state.axis_lps, self.state.axis_origin_lps = a / np.linalg.norm(a), o
+        self.state.margin = self.state.crown_bottom = None
+
+    # --- nút 1: K21 ---
+    def trace_margin(self, *, cement_spacer_mm: Any) -> MarginLineResult:
+        st = self.state
+        gap = _positive("Khe xi măng", cement_spacer_mm)
+        if st.prep_vertices_lps is None:
+            raise ProstheticStepError("Chưa chọn mesh trụ mài (prep)")
+        if st.control_points_lps is None:
+            raise ProstheticStepError("Chưa có điểm điều khiển margin (đặt điểm trên đường viền theo thứ tự đi quanh)")
+        if st.axis_lps is None:
+            raise ProstheticStepError("Chưa có trục trụ mài (đường 2 điểm); không tự suy trục")
+        try:
+            margin_params, _ = _load_params(self.preset_path, gap)
+            st.margin = trace_margin_line(st.prep_vertices_lps, st.prep_faces, st.control_points_lps, margin_params,
+                                          axis=st.axis_lps, axis_origin=st.axis_origin_lps)
+        except (ProstheticError, MeshError) as exc:
+            st.margin = None
+            raise ProstheticStepError(f"Vẽ đường viền (K21) thất bại: {exc}") from exc
+        st.crown_bottom = None
+        st.messages = [f"Margin: {len(st.margin.vertex_ids)} đỉnh, chu vi {st.margin.length_mm:.2f} mm — " + PROSTHETIC_LABELS_VI]
+        return st.margin
+
+    # --- nút 2: K23 ---
+    def build_crown_bottom(self, *, cement_spacer_mm: Any) -> CrownBottomResult:
+        st = self.state
+        gap = _positive("Khe xi măng", cement_spacer_mm)
+        if st.margin is None:
+            raise ProstheticStepError("Cần vẽ đường viền (margin) trước khi tạo đáy mão")
+        try:
+            _, bottom_params = _load_params(self.preset_path, gap)
+            st.crown_bottom = crown_bottom_from_margin(st.margin, bottom_params)
+        except (ProstheticError, MeshError) as exc:
+            st.crown_bottom = None
+            raise ProstheticStepError(f"Tạo đáy mão (K23) thất bại: {exc}") from exc
+        vf = st.crown_bottom.verification
+        st.messages = [f"Đáy mão: {st.crown_bottom.faces.shape[0]} mặt — " + PROSTHETIC_LABELS_VI]
+        if isinstance(vf, dict) and vf:
+            st.messages.append("Kiểm tra: " + ", ".join(f"{k}={v}" for k, v in list(vf.items())[:6]))
+        return st.crown_bottom
+
+    # --- nút 3: WP-B ---
+    def build_crown_tibase(self, crown_vertices: Any, crown_faces: Any, tibase_vertices: Any, tibase_faces: Any, *,
+                           cement_spacer_mm: Any, screw_channel_enabled: bool, screw_channel_diameter_mm: Any = None,
+                           min_thickness_mm: Optional[float] = None, chimney_reach: Optional[str] = None,
+                           backend: Optional[str] = None, frame: str = "CBCT_LPS") -> CrownTiBaseResult:
+        st = self.state
+        gap = _positive("Khe xi măng", cement_spacer_mm)
+        if st.axis_lps is None:
+            raise ProstheticStepError("Chưa có trục abutment (đường 2 điểm); không tự suy trục")
+        if backend is not None and backend not in BACKENDS:
+            raise ProstheticStepError(f"backend phải thuộc {BACKENDS}")
+        if chimney_reach is not None and chimney_reach not in CHIMNEY_REACHES:
+            raise ProstheticStepError(f"ống khói phải thuộc {CHIMNEY_REACHES}")
+        cv, cf = mesh_arrays_to_lps(crown_vertices, crown_faces, frame=frame, name="mão ngoài")
+        tv, tf = mesh_arrays_to_lps(tibase_vertices, tibase_faces, frame=frame, name="Ti-base")
+        try:
+            params = load_crown_tibase_params(self.tibase_preset_path, gap_mm=gap, backend=backend, chimney_reach=chimney_reach,
+                                              min_thickness_mm=min_thickness_mm, screw_channel_enabled=bool(screw_channel_enabled))
+            spec = None
+            if params.screw_channel_enabled:
+                spec = default_screw_channel(tv, cv, st.axis_lps, st.axis_origin_lps, diameter_mm=screw_channel_diameter_mm,
+                                             extension_mm=params.chimney_extension_mm)
+            st.crown_tibase = build_crown_on_tibase(cv, cf, tv, tf, axis_lps=st.axis_lps, axis_origin_lps=st.axis_origin_lps,
+                                                    params=params, screw_channel=spec)
+        except CrownTiBaseError as exc:
+            st.crown_tibase = None
+            raise ProstheticStepError(f"Tạo mão trên Ti-base thất bại: {exc}") from exc
+        r = st.crown_tibase
+        st.messages = [
+            f"Mão trên Ti-base: {r.faces.shape[0]} mặt, thể tích {r.volume_mm3:.1f} mm³, backend {r.backend}/{r.iso_method}, "
+            f"{r.timings_s.get('total', 0.0):.1f} s — " + PROSTHETIC_LABELS_VI,
+        ] + [f"CẢNH BÁO: {w}" for w in r.warnings]
+        return r
+
+    # --- hiển thị ---
+    def status_lines_vi(self) -> List[str]:
+        st = self.state
+        lines = [PROSTHETIC_LABELS_VI, f"Trạng thái duyệt: {st.review_status} (panel không duyệt bước)"]
+        lines += st.messages
+        if st.crown_tibase is not None:
+            lines += [f"L2 còn mở: {x}" for x in st.crown_tibase.unresolved_l2]
+        return lines
+
+
+# --------------------------------------------------------------------------------------------------
+# Cầu nối MRML (nhập lười)
+# --------------------------------------------------------------------------------------------------
+def extract_mesh_from_model_node(model_node: Any) -> Tuple[np.ndarray, np.ndarray]:
+    """Đỉnh (CBCT_LPS) + mặt tam giác của ``vtkMRMLModelNode``. Có transform cha -> từ chối (harden trước)."""
+    if model_node is None:
+        raise ProstheticStepError("Chưa chọn model")
+    if getattr(model_node, "GetParentTransformNode", None) is not None and model_node.GetParentTransformNode() is not None:
+        raise ProstheticStepError("Model có transform cha: hãy Harden transform trước (tránh sai lệch hình học)")
+    try:
+        from vtkmodules.util import numpy_support as ns
+        from vtkmodules.vtkFiltersCore import vtkTriangleFilter
+    except Exception as exc:  # noqa: BLE001
+        raise ProstheticStepError(f"cần VTK (runtime Slicer): {exc}") from exc
+    poly = model_node.GetPolyData()
+    if poly is None or poly.GetNumberOfPoints() == 0:
+        raise ProstheticStepError("Model rỗng")
+    tri = vtkTriangleFilter()
+    tri.SetInputData(poly)
+    tri.PassLinesOff()
+    tri.PassVertsOff()
+    tri.Update()
+    out = tri.GetOutput()
+    v = ns.vtk_to_numpy(out.GetPoints().GetData()).astype(np.float64)
+    f = ns.vtk_to_numpy(out.GetPolys().GetConnectivityArray()).astype(np.int64).reshape(-1, 3)
+    return mesh_arrays_to_lps(v, f, frame="SLICER_RAS", name=str(getattr(model_node, "GetName", lambda: "model")()))
+
+
+def extract_points_from_markups(markups_node: Any, *, min_points: int = 1) -> np.ndarray:
+    """Điểm điều khiển của node markups (thế giới RAS) -> CBCT_LPS (ivn.frames)."""
+    if markups_node is None:
+        raise ProstheticStepError("Chưa chọn node markups")
+    n = int(markups_node.GetNumberOfControlPoints())
+    if n < min_points:
+        raise ProstheticStepError(f"Node markups cần >= {min_points} điểm (hiện {n})")
+    pts = []
+    for i in range(n):
+        pos = [0.0, 0.0, 0.0]
+        markups_node.GetNthControlPointPositionWorld(i, pos)
+        pts.append(pos)
+    return ras_to_lps_points(np.asarray(pts, dtype=np.float64))
+
+
+def publish_mesh(vertices_lps: Any, faces: Any, *, name: str, color_rgb: Sequence[float], opacity: float = 1.0) -> Any:
+    """Thêm mesh kết quả vào scene (model node mới; nháp, không ghi đè dữ liệu gốc)."""
+    from .mrml_bridge import model_node_from_mesh_lps
+
+    return model_node_from_mesh_lps(vertices_lps, faces, name=name, color_rgb=color_rgb, opacity=opacity)
