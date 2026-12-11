@@ -298,3 +298,60 @@ def test_ratio_only_variant_keeps_legacy_semantics():
     assert r.passed and r.ratio_passed and r.fraction == pytest.approx(0.5, abs=0.05)
     r2 = insertion_direction_check_ratio_only((V, F), DOWN, eps=EPS, max_undercut_fraction=0.4, region_faces=np.arange(len(F)))
     assert not r2.passed
+
+
+# ---------------------------------------------------------------------------
+# A11-18: backend VTK C++ (vtkStaticCellLocator) = cùng kết quả với NumPy; provenance backend=
+# ---------------------------------------------------------------------------
+from ivn.insertion import vtk_available  # noqa: E402
+
+needs_vtk = pytest.mark.skipif(not vtk_available(), reason="VTK C++ chỉ có trong runtime Slicer")
+
+
+def test_backend_provenance_numpy_forced_and_bad_name():
+    V, F = icosphere(5.0, 3)
+    assert undercut_map((V, F), DOWN, EPS, backend="numpy").backend == "numpy"
+    chk = insertion_direction_check((V, F), DOWN, eps=EPS, max_undercut_fraction=1.0, jaw="lower",
+                                    region_faces=np.arange(len(F)), backend="numpy")
+    assert chk.backend == "numpy"
+    with pytest.raises(InsertionError):
+        undercut_map((V, F), DOWN, EPS, backend="gpu")
+    auto = undercut_map((V, F), DOWN, EPS)
+    assert auto.backend == ("vtk" if vtk_available() else "numpy")
+
+
+@needs_vtk
+def test_vtk_matches_numpy_sphere_mushroom_and_check_and_depth():
+    V, F = icosphere(5.0, 4)
+    th = math.radians(35.0)
+    for d in (DOWN, (math.sin(th), 0.0, -math.cos(th))):
+        a = undercut_map((V, F), d, EPS, backend="numpy")
+        b = undercut_map((V, F), d, EPS, backend="vtk")
+        assert b.backend == "vtk" and np.array_equal(a.is_undercut, b.is_undercut)
+    # độ sâu undercut (dò bậc + chia đôi) cũng trùng
+    a = undercut_map((V, F), DOWN, EPS, depth_cap_mm=6.0, depth_resolution_mm=0.01, backend="numpy")
+    b = undercut_map((V, F), DOWN, EPS, depth_cap_mm=6.0, depth_resolution_mm=0.01, backend="vtk")
+    np.testing.assert_allclose(np.nan_to_num(a.depth_mm, nan=-1.0), np.nan_to_num(b.depth_mm, nan=-1.0), atol=0.02)
+    va, fa = revolve([(0, 0.0), (1.0, 0.0), (1.0, 3.0), (4.0, 3.0), (4.0, 4.0), (0, 4.0)], nseg=32)
+    ra = undercut_map((va, fa), DOWN, EPS, backend="numpy").is_undercut
+    rb = undercut_map((va, fa), DOWN, EPS, backend="vtk").is_undercut
+    assert np.array_equal(ra, rb)
+    ca = insertion_direction_check((V, F), DOWN, eps=EPS, max_undercut_fraction=1.0, jaw="lower",
+                                   region_faces=np.arange(len(F)), backend="numpy")
+    cb = insertion_direction_check((V, F), DOWN, eps=EPS, max_undercut_fraction=1.0, jaw="lower",
+                                   region_faces=np.arange(len(F)), backend="vtk")
+    assert cb.backend == "vtk" and cb.status == ca.status
+    assert cb.fraction == pytest.approx(ca.fraction, abs=1e-9)
+    assert cb.undercut_area_mm2 == pytest.approx(ca.undercut_area_mm2, rel=1e-9)
+    # nửa dưới của cầu: đáp án giải tích = 50 % diện tích (lưới đều: sai số rời rạc nhỏ)
+    assert cb.fraction == pytest.approx(0.5, abs=0.02)
+
+
+@needs_vtk
+def test_vtk_search_direction_same_winner_as_numpy():
+    V, F = icosphere(5.0, 3)
+    kw = dict(eps=EPS, max_tilt_deg=20.0, n_rings=2, n_azimuth=4, region_faces=np.arange(len(F)))
+    a = search_insertion_direction((V, F), DOWN, backend="numpy", **kw)
+    b = search_insertion_direction((V, F), DOWN, backend="vtk", **kw)
+    assert a.direction == pytest.approx(b.direction, abs=1e-12)
+    assert a.fraction == pytest.approx(b.fraction, abs=1e-9)

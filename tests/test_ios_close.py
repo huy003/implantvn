@@ -473,3 +473,40 @@ def test_min_unsigned_distance_equals_full_min_and_analytic_plane():
     assert abs(min_unsigned_distance_to_mesh(v, f, pts) - full) < 1e-12
     # điểm (0,0,6-3) dưới nắp phẳng z=6 (R=10, mặt cầu xa): khoảng cách giải tích = 3
     assert abs(min_unsigned_distance_to_mesh(v, f, np.array([[0.0, 0.0, 3.0]])) - 3.0) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# A11-18: broadphase VTK C++ của kiểm tự cắt = cùng kết quả NumPy (zero false-negative), backend rơi về NumPy khi thiếu VTK
+# ---------------------------------------------------------------------------
+from ivn import mesh_selfint as _msi  # noqa: E402
+
+
+def test_selfint_backend_resolution_and_bad_name():
+    assert _msi.resolve_backend("numpy") == "numpy"
+    assert _msi.resolve_backend("auto") == ("vtk" if _msi.vtk_available() else "numpy")
+    with pytest.raises(ValueError):
+        _msi.resolve_backend("gpu")
+    v = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0], [0.5, 0.5, -1], [0.5, 0.5, 1], [1.5, 1.5, 1.0]], dtype=float)
+    assert self_intersections(v, np.array([[0, 1, 2], [3, 4, 5]]), backend="numpy")[0] == 1
+
+
+@pytest.mark.skipif(not _msi.vtk_available(), reason="VTK C++ chỉ có trong runtime Slicer")
+def test_selfint_vtk_matches_numpy_analytic_and_query():
+    v = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0], [0.5, 0.5, -1], [0.5, 0.5, 1], [1.5, 1.5, 1.0]], dtype=float)
+    f = np.array([[0, 1, 2], [3, 4, 5]])
+    assert self_intersections(v, f, backend="vtk")[0] == 1
+    v2 = v.copy()
+    v2[3:, 2] += 5.0
+    assert self_intersections(v2, f, backend="vtk")[0] == 0
+    assert self_intersections(v, np.array([[0, 1, 2], [0, 3, 4]]), backend="vtk")[0] == 0     # chung đỉnh = kề
+    V, F = c_tube()
+    loops = ic.boundary_loops(F, len(V))
+    base = [lp for lp in loops if V[lp][:, 2].mean() < 6][0]
+    vf, ff = ic._fan_fill(V, F, [base])
+    q = np.arange(len(F), len(ff))
+    a = self_intersections(vf, ff, query=q, backend="numpy", return_pairs=True)
+    b = self_intersections(vf, ff, query=q, backend="vtk", return_pairs=True)
+    assert a[0] > 0 and a[0] == b[0] and np.array_equal(a[2], b[2])
+    a = self_intersections(vf, ff, backend="numpy", return_pairs=True)
+    b = self_intersections(vf, ff, backend="vtk", return_pairs=True)
+    assert a[0] == b[0] and np.array_equal(a[2], b[2])

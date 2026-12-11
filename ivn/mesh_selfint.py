@@ -3,6 +3,12 @@
 Broadphase = lưới đều băm hộp bao (tam giác quá lớn được chia 4 chỉ để băm); narrowphase = Möller (1997)
 tam giác-tam giác, vector hóa. Cặp chung đỉnh (kề nhau) bị bỏ qua; cặp đồng phẳng không tính là cắt
 (``n_coplanar`` báo riêng). Dùng cho :func:`ivn.ios_close.close_open_scan` (fail closed) và chẩn đoán.
+
+A11-18: broadphase thứ hai bằng VTK C++ (``vtkStaticCellLocator.FindCellsWithinBounds``: hộp bao của TỪNG mặt truy vấn so với
+cây ô tĩnh của toàn lưới, kể cả tam giác khổng lồ của mảnh vá) rồi cùng narrowphase Möller. Khi có ``query`` (cách dùng của
+``close_open_scan``: chỉ mặt vá) việc quét lưới băm toàn bộ lưới bị bỏ -> nhanh hơn nhiều; narrowphase giữ nguyên nên kết quả
+(số cắt, đồng phẳng, cặp) trùng backend NumPy (zero false-negative: mọi cặp có hộp bao giao nhau đều là ứng viên). Không có VTK
+-> rơi về NumPy (``backend="auto"``).
 """
 from __future__ import annotations
 
@@ -11,6 +17,28 @@ from typing import Optional, Tuple
 import numpy as np
 
 MAX_CELLS_PER_PIECE = 64
+BACKENDS = ("auto", "vtk", "numpy")
+
+
+def vtk_available() -> bool:
+    try:
+        from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator, vtkPolyData  # noqa: F401
+    except Exception:  # noqa: BLE001 - thiếu gói/thư viện native
+        return False
+    return True
+
+
+def resolve_backend(backend: str = "auto") -> str:
+    """Backend thực dùng cho broadphase: ``"vtk"`` hoặc ``"numpy"``."""
+    if backend not in BACKENDS:
+        raise ValueError("backend: một trong %s" % (BACKENDS,))
+    if backend == "numpy":
+        return "numpy"
+    if vtk_available():
+        return "vtk"
+    if backend == "vtk":
+        raise ValueError("backend='vtk' nhưng không import được vtk (chỉ có trong runtime Slicer)")
+    return "numpy"
 
 
 def _pieces(tri: np.ndarray, owner: np.ndarray, h: float):
@@ -99,6 +127,52 @@ def _candidate_pairs(tri: np.ndarray, query: Optional[np.ndarray]) -> np.ndarray
     return np.stack([p // n, p % n], axis=1)
 
 
+def _candidate_pairs_vtk(v: np.ndarray, f: np.ndarray, query: Optional[np.ndarray], pad: float) -> np.ndarray:
+    """Cặp (a<b) có hộp bao giao nhau (đệm ``pad``), ít nhất một mặt trong ``query`` (None = mọi mặt), bằng VTK C++."""
+    from vtkmodules.util import numpy_support as ns
+    from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData, vtkStaticCellLocator
+    n = f.shape[0]
+    poly = vtkPolyData()
+    pts = vtkPoints()
+    pts.SetData(ns.numpy_to_vtk(np.ascontiguousarray(v, dtype=np.float64), deep=True))
+    poly.SetPoints(pts)
+    conn = np.hstack([np.full((n, 1), 3, dtype=np.int64), f]).ravel()
+    ca = vtkCellArray()
+    ca.ImportLegacyFormat(ns.numpy_to_vtkIdTypeArray(conn, deep=True))
+    poly.SetPolys(ca)
+    loc = vtkStaticCellLocator()
+    loc.SetDataSet(poly)
+    loc.AutomaticOn()
+    loc.SetNumberOfCellsPerNode(8)
+    loc.BuildLocator()
+    tri = v[f]
+    lo = (tri.min(axis=1) - pad)
+    hi = (tri.max(axis=1) + pad)
+    qs = np.arange(n, dtype=np.int64) if query is None else np.unique(query)
+    ids = vtkIdList()
+    boxes = np.column_stack([lo[qs, 0], hi[qs, 0], lo[qs, 1], hi[qs, 1], lo[qs, 2], hi[qs, 2]]).tolist()
+    find = loc.FindCellsWithinBounds
+    get = ids.GetId
+    out_a, out_b = [], []
+    for k, i in enumerate(qs.tolist()):
+        find(boxes[k], ids)
+        m = ids.GetNumberOfIds()
+        if m <= 1:
+            continue
+        js = [get(t) for t in range(m)]
+        for j in js:
+            if j != i:
+                out_a.append(i)
+                out_b.append(j)
+    if not out_a:
+        return np.zeros((0, 2), dtype=np.int64)
+    a = np.asarray(out_a, dtype=np.int64)
+    b = np.asarray(out_b, dtype=np.int64)
+    key = np.unique(np.minimum(a, b) * n + np.maximum(a, b))
+    return np.stack([key // n, key % n], axis=1)
+
+
 def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float) -> Tuple[np.ndarray, np.ndarray]:
     """Möller: trả (cắt, đồng phẳng) cho từng cặp (m,3,3)."""
     a0, a1, a2 = t1[:, 0], t1[:, 1], t1[:, 2]
@@ -141,16 +215,25 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float) -> Tuple[np.ndarray, np
 
 
 def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarray] = None,
-                       eps: Optional[float] = None, return_pairs: bool = False):
+                       eps: Optional[float] = None, return_pairs: bool = False, backend: str = "auto"):
     """Số cặp tam giác không kề nhau cắt nhau (``query`` = chỉ số mặt; chỉ xét cặp có ít nhất 1 mặt trong đó).
 
-    Trả ``(n_hits, n_coplanar_overlaps_candidate)`` hoặc thêm mảng cặp khi ``return_pairs``."""
+    Trả ``(n_hits, n_coplanar_overlaps_candidate)`` hoặc thêm mảng cặp khi ``return_pairs``. ``backend``: ``"auto"`` (VTK C++
+    nếu có VÀ ``query`` chỉ là phần nhỏ (<= 25 %) của lưới; quét toàn lưới dùng lưới băm NumPy vì nhanh hơn - đo A11-18),
+    ``"vtk"``, ``"numpy"`` (ép; xem :func:`resolve_backend`)."""
     f = np.asarray(f, dtype=np.int64)
     v = np.asarray(v, dtype=np.float64)
     tri = v[f]
     if eps is None:
         eps = 1e-9 * float(max((v.max(axis=0) - v.min(axis=0)).max(), 1.0))
-    pairs = _candidate_pairs(tri, None if query is None else np.asarray(query, dtype=np.int64))
+    q = None if query is None else np.asarray(query, dtype=np.int64)
+    use_vtk = resolve_backend(backend) == "vtk"
+    if backend == "auto" and use_vtk and (q is None or len(q) > 0.25 * len(f)):
+        use_vtk = False        # đo thật (A11-18): vòng Python theo từng mặt chỉ có lợi khi truy vấn là phần nhỏ của lưới
+    if use_vtk:
+        pairs = _candidate_pairs_vtk(v, f, q, 1e-9 * float(max((v.max(axis=0) - v.min(axis=0)).max(), 1.0)))
+    else:
+        pairs = _candidate_pairs(tri, q)
     if len(pairs):
         fa, fb = f[pairs[:, 0]], f[pairs[:, 1]]
         share = (fa[:, :, None] == fb[:, None, :]).any(axis=(1, 2))
