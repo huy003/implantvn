@@ -77,6 +77,7 @@ class ImplantVNShellView:
         self.canal_panel: Any = None  # A10-03
         self.reg_panel: Any = None  # A10-05
         self.sinus_panel: Any = None  # A10-08
+        self.guide_export_panel: Any = None  # A10-06
         self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
 
@@ -245,6 +246,9 @@ class ImplantVNShellView:
             layout.addWidget(self.implant_edit_panel.widget)
             self.guide_window_panel = GuideWindowPanel()  # A11-05: cửa sổ máng + hốc bậc thang (nháp)
             layout.addWidget(self.guide_window_panel.widget)
+            from .guide_export_panel import attach_guide_export_panel  # A10-06: luồng máng đầu-cuối -> STL (nháp)
+
+            self.guide_export_panel = attach_guide_export_panel(layout, self.session)
         if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
             from .canal_panel import attach_canal_panel
 
