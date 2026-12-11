@@ -107,7 +107,8 @@ def _footprint(points: np.ndarray, direction: Any, extension_mm: float) -> Footp
     )
 
 
-def _prepare_scan(vertices: Any, faces: Any, params: ios_close.IOSCloseParams):
+def _prepare_scan(vertices: Any, faces: Any, params: ios_close.IOSCloseParams,
+                  crop_roi: Optional[ios_close.CropROI] = None):
     try:
         v, f, _ = validate_closed_mesh(vertices, faces)
     except MeshError:
@@ -117,11 +118,11 @@ def _prepare_scan(vertices: Any, faces: Any, params: ios_close.IOSCloseParams):
         if params.backend == "auto" and ios_close.vtk_available():
             actual = replace(params, backend="vtk")
         try:
-            v, f, report = ios_close.close_open_scan(vertices, faces, params=actual)
+            v, f, report = ios_close.close_open_scan(vertices, faces, params=actual, crop_roi=crop_roi)
         except ios_close.IOSCloseError:
             if actual is params:
                 raise
-            v, f, report = ios_close.close_open_scan(vertices, faces, params=params)
+            v, f, report = ios_close.close_open_scan(vertices, faces, params=params, crop_roi=crop_roi)
             return v, f, {**report.as_dict(), "vtk_retry_used": True}
         return v, f, report.as_dict()
     return v, f, {
@@ -166,6 +167,7 @@ def run_guide_pipeline(
     guide_preset_path: Optional[Path] = None,
     ios_close_preset_path: Optional[Path] = None,
     iso_method: Optional[str] = None,
+    ios_crop: Optional[ios_close.CropROI] = None,
 ) -> GuidePipelineResult:
     """Close the IOS, check insertion, build the guide and export into a new directory.
 
@@ -215,7 +217,7 @@ def run_guide_pipeline(
 
         stage = "Chuẩn bị lưới IOS"
         t0 = perf_counter()
-        v, f, close_report = _prepare_scan(vertices, faces, close_params)
+        v, f, close_report = _prepare_scan(vertices, faces, close_params, ios_crop)
         timings = {"ios_close": perf_counter() - t0}
 
         stage = "Kiểm hướng lắp"

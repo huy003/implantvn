@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ivn.mesh_qc import MeshError
+from ivn.mesh_selfint import self_intersections
 
 STATUS = "ESTIMATED"
 BACKENDS = ("auto", "vtk", "numpy")
@@ -44,6 +45,21 @@ class IOSCloseParams:
     backend: str                       # "auto" (= numpy, xem close_open_scan) | "vtk" | "numpy"
     preset_source: str                 # nhãn nguồn bắt buộc (vd "ivn_estimated")
     requires_doctor_confirmation: bool = True
+    check_self_intersections: bool = True   # fail closed nếu phần vá cắt lưới (A11-10)
+
+
+@dataclass(frozen=True)
+class CropROI:
+    """A11-10 (ESTIMATED): cắt lưới IOS theo mặt phẳng ngang qua vùng quan tâm của máng trước khi đóng.
+
+    ``up_lps``: hướng nhai (từ chân răng lên mặt nhai); ``depth_mm``: mặt phẳng cắt nằm dưới điểm cao nhất của lưới
+    trong cửa sổ ROI (hộp quanh ``points_lps`` + ``buffer_mm`` trong mặt phẳng ngang) ``depth_mm``; phần giữ lại là phía mặt nhai.
+    Phần chân (nếp gấp vành tiền đình) bị loại, đường cắt phẳng được đóng bằng nắp phẳng (cắt tai, có lỗ).
+    Chưa cắt theo cạnh bên của hộp (chỉ chiều cao)."""
+    up_lps: Tuple[float, float, float]
+    depth_mm: float
+    points_lps: Optional[Any] = None
+    buffer_mm: float = 12.0
 
 
 _REQUIRED = (
@@ -93,6 +109,12 @@ class IOSCloseReport:
     signed_volume_mm3: float
     flipped_orientation: bool
     is_closed: bool
+    n_self_intersections_added: int = 0
+    base_smooth_iterations: int = 0
+    crop_applied: bool = False
+    crop_plane_height_mm: float = 0.0
+    crop_faces_removed_fraction: float = 0.0
+    n_crop_loops_capped: int = 0
 
     def as_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -348,22 +370,330 @@ def _orient_patches(f2: np.ndarray, n0: int, nv: int) -> np.ndarray:
     return np.vstack([f2[:n0], new])
 
 
-def _extrude_base(v: np.ndarray, f: np.ndarray, loop: np.ndarray, axis: np.ndarray, depth: float) -> Tuple[np.ndarray, np.ndarray]:
-    """Đùn vòng lớn dọc ``axis`` (đơn vị) tới mặt phẳng cách điểm xa nhất ``depth``, rồi đóng bằng nắp quạt."""
+def _polygon_crossings(xy: np.ndarray) -> int:
+    """Số cặp cạnh không kề cắt nhau thật sự của đa giác 2D (0 = đơn giản)."""
+    m = len(xy)
+    A, B = xy, np.roll(xy, -1, axis=0)
+
+    def orient(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> np.ndarray:
+        return (q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1]) - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0])
+
+    cnt = 0
+    for i in range(m - 2):
+        j = np.arange(i + 2, m if i > 0 else m - 1)
+        if len(j) == 0:
+            continue
+        a, b = A[i], B[i]
+        c, d = A[j], B[j]
+        cnt += int(np.count_nonzero((orient(a, b, c) * orient(a, b, d) < 0) & (orient(c, d, a) * orient(c, d, b) < 0)))
+    return cnt
+
+
+def _smooth_polygon(xy: np.ndarray, iters: int, lam: float = 0.5) -> np.ndarray:
+    """Làm trơn Laplace đa giác kín (BSR "Clean and smooth boundary": chỉ nhãn, công thức là phương án IVN)."""
+    q = xy.copy()
+    for _ in range(iters):
+        q = q + lam * (0.5 * (np.roll(q, 1, axis=0) + np.roll(q, -1, axis=0)) - q)
+    return q
+
+
+def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
+    """Cắt tai đa giác 2D đơn giản (hướng bất kỳ) -> (n-2,3) chỉ số THEO CHIỀU duyệt của đa giác.
+    Raise IOSCloseError nếu không còn tai (đa giác không đơn giản/suy biến)."""
+    n = len(xy)
+    if n < 3:
+        raise IOSCloseError("đa giác < 3 đỉnh")
+    area2 = float(np.sum(xy[:, 0] * np.roll(xy[:, 1], -1) - np.roll(xy[:, 0], -1) * xy[:, 1]))
+    if area2 == 0.0:
+        raise IOSCloseError("đa giác nắp có diện tích 0")
+    p = xy.copy() if area2 > 0 else xy * np.array([-1.0, 1.0])  # gương => CCW; thứ tự chỉ số giữ nguyên
+    prv = (np.arange(n) - 1) % n
+    nxt = (np.arange(n) + 1) % n
+    alive = np.ones(n, dtype=bool)
+
+    def cross3(a: int, b: int, c: int) -> float:
+        return float((p[b, 0] - p[a, 0]) * (p[c, 1] - p[a, 1]) - (p[b, 1] - p[a, 1]) * (p[c, 0] - p[a, 0]))
+
+    refl = np.array([cross3(prv[i], i, nxt[i]) <= 0.0 for i in range(n)])
+    out: List[Tuple[int, int, int]] = []
+    rem = n
+    i = 0
+    stall = 0
+    while rem > 3:
+        a, c = int(prv[i]), int(nxt[i])
+        ear = False
+        if not refl[i]:
+            cand = np.flatnonzero(refl & alive)
+            cand = cand[(cand != a) & (cand != i) & (cand != c)]
+            if len(cand):   # đỉnh trùng TỌA ĐỘ với a/i/c (cầu nối lỗ) không tính là nằm trong tai
+                same = np.zeros(len(cand), dtype=bool)
+                for k in (a, i, c):
+                    same |= np.all(p[cand] == p[k], axis=1)
+                cand = cand[~same]
+            ear = True
+            if len(cand):
+                q = p[cand]
+                d1 = (p[i, 0] - p[a, 0]) * (q[:, 1] - p[a, 1]) - (p[i, 1] - p[a, 1]) * (q[:, 0] - p[a, 0])
+                d2 = (p[c, 0] - p[i, 0]) * (q[:, 1] - p[i, 1]) - (p[c, 1] - p[i, 1]) * (q[:, 0] - p[i, 0])
+                d3 = (p[a, 0] - p[c, 0]) * (q[:, 1] - p[c, 1]) - (p[a, 1] - p[c, 1]) * (q[:, 0] - p[c, 0])
+                if np.any((d1 > 0) & (d2 > 0) & (d3 > 0)):
+                    ear = False
+        if ear:
+            out.append((a, i, c))
+            alive[i] = False
+            nxt[a], prv[c] = c, a
+            rem -= 1
+            for k in (a, c):
+                refl[k] = cross3(int(prv[k]), k, int(nxt[k])) <= 0.0
+            i = c
+            stall = 0
+        else:
+            i = int(nxt[i])
+            stall += 1
+            if stall > rem + 1:
+                raise IOSCloseError("cắt tai thất bại: đa giác nắp không đơn giản")
+    a = int(np.flatnonzero(alive)[0])
+    out.append((a, int(nxt[a]), int(nxt[nxt[a]])))
+    return np.asarray(out, dtype=np.int64)
+
+
+def _column_obstruction(v: np.ndarray, f: np.ndarray, loop: np.ndarray, axis: np.ndarray, a_: np.ndarray,
+                        b_: np.ndarray) -> np.ndarray:
+    """Với từng đỉnh vòng: t nhỏ nhất của mặt lưới nằm TRÊN đỉnh đó dọc ``axis`` (tia cột), +inf nếu không có.
+    Bỏ mặt chứa chính đỉnh. Lưới băm 2D trên mặt phẳng (a_, b_)."""
+    X = np.stack([v @ a_, v @ b_, v @ axis], axis=1)
+    T = X[f]                                  # (m,3,3)
+    lo, hi = T[:, :, :2].min(axis=1), T[:, :, :2].max(axis=1)
+    h = float(max(2.0 * np.median((hi - lo).max(axis=1)), 1e-6))
+    org = lo.min(axis=0)
+    i0 = np.floor((lo - org) / h).astype(np.int64)
+    i1 = np.floor((hi - org) / h).astype(np.int64)
+    dim = i1.max(axis=0) + 2
+    cnt = i1 - i0 + 1
+    nc = cnt.prod(axis=1)
+    pid = np.repeat(np.arange(len(f), dtype=np.int64), nc)
+    st = np.cumsum(nc) - nc
+    loc = np.arange(int(nc.sum()), dtype=np.int64) - np.repeat(st, nc)
+    cx, cy = cnt[pid, 0], cnt[pid, 1]
+    key = ((i0[pid, 0] + loc % cx) * dim[1] + (i0[pid, 1] + (loc // cx) % cy))
+    order = np.argsort(key, kind="stable")
+    key, pid = key[order], pid[order]
+    P = X[loop]
+    pk = np.floor((P[:, :2] - org) / h).astype(np.int64)
+    pkey = pk[:, 0] * dim[1] + pk[:, 1]
+    lo_i = np.searchsorted(key, pkey, side="left")
+    hi_i = np.searchsorted(key, pkey, side="right")
+    ln = hi_i - lo_i
+    qi = np.repeat(np.arange(len(loop)), ln)
+    ti = pid[np.repeat(lo_i - (np.cumsum(ln) - ln), ln) + np.arange(int(ln.sum()))]
+    tri = T[ti]                               # (k,3,3)
+    p = P[qi]
+    (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = [(tri[:, j, 0], tri[:, j, 1], tri[:, j, 2]) for j in range(3)]
+    den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    ok = np.abs(den) > 1e-18
+    den = np.where(ok, den, 1.0)
+    l0 = ((y1 - y2) * (p[:, 0] - x2) + (x2 - x1) * (p[:, 1] - y2)) / den
+    l1 = ((y2 - y0) * (p[:, 0] - x2) + (x0 - x2) * (p[:, 1] - y2)) / den
+    l2 = 1.0 - l0 - l1
+    tt = l0 * z0 + l1 * z1 + l2 * z2
+    inside = ok & (l0 >= -1e-9) & (l1 >= -1e-9) & (l2 >= -1e-9)
+    own = (f[ti] == loop[qi][:, None]).any(axis=1)
+    good = inside & ~own & (tt > P[qi, 2] + 1e-6)
+    out = np.full(len(loop), np.inf)
+    np.minimum.at(out, qi[good], tt[good])
+    return out
+
+
+def _build_base(v: np.ndarray, f: np.ndarray, loop: np.ndarray, axis: np.ndarray, depth: float,
+                smooth_iters: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Đáy: chiếu vòng lên mặt phẳng khớp nhất (pháp tuyến ``axis``) cách điểm xa nhất ``depth``, làm trơn 2D
+    ``smooth_iters`` lần (đa giác chiếu phải đơn giản), tường nối vòng -> vòng đã chiếu, nắp = cắt tai
+    (:func:`triangulate_polygon`, đa giác lõm vẫn đúng; quạt trọng tâm cũ bị đảo chiều trên hàm hình móng ngựa)."""
     p = v[loop]
     t = p @ axis
     t_plane = float(t.max()) + depth
-    q = p + (t_plane - t)[:, None] * axis[None, :]
+    a_ = np.cross(axis, np.array([1.0, 0.0, 0.0]))
+    if float(np.linalg.norm(a_)) < 1e-6:
+        a_ = np.cross(axis, np.array([0.0, 1.0, 0.0]))
+    a_ /= float(np.linalg.norm(a_))
+    b_ = np.cross(axis, a_)
+    xy = np.stack([p @ a_, p @ b_], axis=1)
+    xs = _smooth_polygon(xy, smooth_iters)
+    if _polygon_crossings(xs):
+        raise IOSCloseError("vòng đáy chiếu vẫn tự cắt sau làm trơn")
+    q = xs[:, 0:1] * a_[None, :] + xs[:, 1:2] * b_[None, :] + t_plane * axis[None, :]
     n = len(loop)
     nv = v.shape[0]
     qi = nv + np.arange(n, dtype=np.int64)
-    cidx = nv + n
-    c = q.mean(axis=0)
     u, w = loop, np.roll(loop, -1)
     qu, qw = qi, np.roll(qi, -1)
-    tri = [np.stack([u, w, qw], axis=1), np.stack([u, qw, qu], axis=1),
-           np.stack([qu, qw, np.full(n, cidx, dtype=np.int64)], axis=1)]
-    return np.vstack([v, q, c[None, :]]), np.vstack([f] + tri)
+    cap = qi[triangulate_polygon(xs)]
+    tri = [np.stack([u, w, qw], axis=1), np.stack([u, qw, qu], axis=1), cap]
+    return np.vstack([v, q]), np.vstack([f] + tri)
+
+
+SMOOTH_SCHEDULE = (0, 10, 30, 100, 300)
+
+
+def _extrude_base(v: np.ndarray, f: np.ndarray, loop: np.ndarray, axis: np.ndarray, depth: float,
+                  *, smooth_iters: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+    return _build_base(v, f, loop, axis, depth, smooth_iters)
+
+
+def clip_below_plane(v: np.ndarray, f: np.ndarray, normal: np.ndarray, level: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Giữ phần ``v @ normal >= level`` (cắt chính xác tam giác theo mặt phẳng; đỉnh mới nằm đúng trên mặt phẳng)."""
+    h = v @ normal - level
+    h = np.where(np.abs(h) < 1e-9, 0.0, h)     # đỉnh nằm đúng trên mặt phẳng: giữ nguyên, không sinh đỉnh trùng
+    keep = h >= 0.0
+    nin = keep[f].sum(axis=1)
+    cache: Dict[Tuple[int, int], int] = {}
+    pts: List[np.ndarray] = []
+    nv = v.shape[0]
+
+    def cut(a: int, b: int) -> int:
+        k = (a, b) if a < b else (b, a)
+        if h[a] == 0.0:
+            return a
+        if h[b] == 0.0:
+            return b
+        i = cache.get(k)
+        if i is None:
+            sp = h[a] / (h[a] - h[b])
+            i = nv + len(pts)
+            pts.append(v[a] + sp * (v[b] - v[a]))
+            cache[k] = i
+        return i
+
+    new: List[List[int]] = []
+    for tri in f[nin == 1].tolist():        # một đỉnh trong
+        j = [q for q in range(3) if keep[tri[q]]][0]
+        a, b, c = tri[j], tri[(j + 1) % 3], tri[(j + 2) % 3]
+        new.append([a, cut(a, b), cut(c, a)])
+    for tri in f[nin == 2].tolist():        # một đỉnh ngoài
+        j = [q for q in range(3) if not keep[tri[q]]][0]
+        a, b, c = tri[j], tri[(j + 1) % 3], tri[(j + 2) % 3]
+        ab, ca = cut(a, b), cut(c, a)
+        new.append([ab, b, c])
+        new.append([ab, c, ca])
+    parts = [f[nin == 3]]
+    if new:
+        nw = np.asarray(new, dtype=np.int64)
+        nw = nw[(nw[:, 0] != nw[:, 1]) & (nw[:, 1] != nw[:, 2]) & (nw[:, 0] != nw[:, 2])]
+        parts.append(nw)
+    v2 = np.vstack([v, np.asarray(pts)]) if pts else v
+    return v2, np.vstack(parts)
+
+
+def _segments_cross_any(p: np.ndarray, q: np.ndarray, A: np.ndarray, B: np.ndarray) -> bool:
+    """Đoạn p-q có cắt (chặt) cạnh A-B nào không (bỏ cạnh chạm đầu mút)."""
+    def orient(a, b, c):
+        return (b[..., 0] - a[..., 0]) * (c[..., 1] - a[..., 1]) - (b[..., 1] - a[..., 1]) * (c[..., 0] - a[..., 0])
+    o1, o2 = orient(p, q, A), orient(p, q, B)
+    o3, o4 = orient(A, B, p), orient(A, B, q)
+    return bool(np.any((o1 * o2 < 0) & (o3 * o4 < 0)))
+
+
+def _merge_holes(outer_xy: np.ndarray, holes_xy: List[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+    """Nối lỗ vào đa giác ngoài bằng cầu (đỉnh phải nhất của lỗ -> đỉnh ngoài nhìn thấy). Trả (xy_gộp, chỉ số gốc);
+    chỉ số gốc >= len(outer) thuộc lỗ k theo offset. Đa giác ngoài và lỗ cùng chiều quy ước: ngoài ngược chiều lỗ."""
+    xy = outer_xy
+    idx = np.arange(len(outer_xy))
+    off = len(outer_xy)
+    allx = [outer_xy] + holes_xy
+    for hxy in sorted(holes_xy, key=lambda h: -float(h[:, 0].max())):
+        base = off
+        # tìm offset của lỗ này theo danh sách gốc
+        k = [i for i, h in enumerate(holes_xy) if h is hxy][0]
+        base = len(outer_xy) + sum(len(holes_xy[i]) for i in range(k))
+        m = int(np.argmax(hxy[:, 0]))
+        order = np.argsort(np.linalg.norm(xy - hxy[m], axis=1))
+        A_all = np.vstack([np.roll(x, 0, axis=0) for x in allx])
+        B_all = np.vstack([np.roll(x, -1, axis=0) for x in allx])
+        done = False
+        for cand in order[:400].tolist():
+            if not _segments_cross_any(hxy[m], xy[cand], A_all, B_all):
+                hi = np.roll(np.arange(len(hxy)), -m)       # bắt đầu từ m, đi hết vòng lỗ
+                hx = hxy[hi]
+                hidx = base + hi
+                xy = np.vstack([xy[:cand + 1], hx, hxy[m][None, :], xy[cand:]])
+                idx = np.concatenate([idx[:cand + 1], hidx, [base + m], idx[cand:]])
+                done = True
+                break
+        if not done:
+            raise IOSCloseError("không nối được lỗ vào đa giác nắp phẳng")
+    return xy, idx
+
+
+def _cap_planar_loops(v: np.ndarray, f: np.ndarray, loops: List[np.ndarray], normal: np.ndarray) -> np.ndarray:
+    """Nắp phẳng cho các vòng cùng nằm trên một mặt phẳng; vòng nằm trong vòng khác (ngược chiều) là lỗ."""
+    a_ = np.cross(normal, np.array([1.0, 0.0, 0.0]))
+    if float(np.linalg.norm(a_)) < 1e-6:
+        a_ = np.cross(normal, np.array([0.0, 1.0, 0.0]))
+    a_ /= float(np.linalg.norm(a_))
+    b_ = np.cross(normal, a_)
+    xys = [np.stack([v[lp] @ a_, v[lp] @ b_], axis=1) for lp in loops]
+    ar = [0.5 * float(np.sum(x[:, 0] * np.roll(x[:, 1], -1) - np.roll(x[:, 0], -1) * x[:, 1])) for x in xys]
+    big = int(np.argmax(np.abs(ar)))
+    sgn = np.sign(ar[big])
+    out: List[np.ndarray] = []
+    outers = [i for i in range(len(loops)) if np.sign(ar[i]) == sgn]
+    holes = [i for i in range(len(loops)) if np.sign(ar[i]) != sgn]
+
+    def inside(pt: np.ndarray, poly: np.ndarray) -> bool:
+        x, y = pt
+        xa, ya = poly[:, 0], poly[:, 1]
+        xb, yb = np.roll(xa, -1), np.roll(ya, -1)
+        c = ((ya > y) != (yb > y)) & (x < (xb - xa) * (y - ya) / np.where(yb != ya, yb - ya, 1.0) + xa)
+        return bool(np.count_nonzero(c) % 2)
+
+    own: Dict[int, List[int]] = {i: [] for i in outers}
+    for h in holes:
+        cand = [o for o in outers if inside(xys[h][0], xys[o])]
+        if not cand:
+            raise IOSCloseError("vòng cắt ngược chiều nằm ngoài mọi vòng ngoài (lỗ mồ côi)")
+        own[min(cand, key=lambda o: abs(ar[o]))].append(h)
+    for o in outers:
+        hs = own[o]
+        if not hs:
+            tri = triangulate_polygon(xys[o])
+            out.append(loops[o][tri])
+            continue
+        xy, idx = _merge_holes(xys[o], [xys[h] for h in hs])
+        gl = np.concatenate([loops[o]] + [loops[h] for h in hs])
+        tri = triangulate_polygon(xy)
+        out.append(gl[idx[tri]])
+    return np.vstack(out)
+
+
+def _roi_cut_level(v: np.ndarray, f: np.ndarray, roi: CropROI) -> Tuple[np.ndarray, float]:
+    up = np.asarray(roi.up_lps, dtype=np.float64).reshape(-1)
+    if up.shape != (3,) or not np.all(np.isfinite(up)) or float(np.linalg.norm(up)) <= 0.0:
+        raise IOSCloseError("crop_roi.up_lps: cần vector 3 số khác 0")
+    up = up / float(np.linalg.norm(up))
+    for nm, x in (("depth_mm", roi.depth_mm), ("buffer_mm", roi.buffer_mm)):
+        if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)) \
+                or not math.isfinite(float(x)) or float(x) <= 0.0:
+            raise IOSCloseError(f"crop_roi.{nm}: cần số hữu hạn > 0")
+    used = np.unique(f)
+    pts = v[used]
+    sel = np.ones(len(pts), dtype=bool)
+    if roi.points_lps is not None:
+        rp = np.asarray(roi.points_lps, dtype=np.float64)
+        if rp.ndim != 2 or rp.shape[1] != 3 or len(rp) < 1 or not np.all(np.isfinite(rp)):
+            raise IOSCloseError("crop_roi.points_lps: cần (n,3) số hữu hạn")
+        a_ = np.cross(up, np.array([1.0, 0.0, 0.0]))
+        if float(np.linalg.norm(a_)) < 1e-6:
+            a_ = np.cross(up, np.array([0.0, 1.0, 0.0]))
+        a_ /= float(np.linalg.norm(a_))
+        b_ = np.cross(up, a_)
+        lo = np.array([(rp @ a_).min(), (rp @ b_).min()]) - float(roi.buffer_mm)
+        hi = np.array([(rp @ a_).max(), (rp @ b_).max()]) + float(roi.buffer_mm)
+        xy = np.stack([pts @ a_, pts @ b_], axis=1)
+        sel = np.all((xy >= lo) & (xy <= hi), axis=1)
+        if not np.any(sel):
+            raise IOSCloseError("ROI không chứa đỉnh nào của lưới")
+    u_ref = float((pts[sel] @ up).max())
+    return up, u_ref - float(roi.depth_mm)
 
 
 def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
@@ -381,7 +711,7 @@ def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
     return chi, vol
 
 
-def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams) -> Tuple[np.ndarray, np.ndarray, IOSCloseReport]:
+def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optional[CropROI] = None) -> Tuple[np.ndarray, np.ndarray, IOSCloseReport]:
     """Đóng mesh hở thành mesh kín đa tạp. Trả ``(V_out, F_out, report)``; ``report.status == "ESTIMATED"``."""
     if not isinstance(params, IOSCloseParams):
         raise IOSCloseError("params: cần IOSCloseParams")
@@ -393,7 +723,24 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams) -> Tuple[np.ndarr
     if np.unique(_dir_edges(f, nv0)).shape[0] != 3 * f.shape[0]:
         raise IOSCloseError("đầu vào không đa tạp/định hướng nhất quán (cạnh có hướng lặp): không đóng được an toàn")
     f, n_drop = _drop_small_components(v, f, int(params.min_component_faces))
-    area0 = _area(v, f)
+    crop_info = {"applied": False, "level": 0.0, "removed_fraction": 0.0, "n_capped": 0}
+    n_pre_crop = int(f.shape[0])
+    if crop_roi is not None:
+        up, level = _roi_cut_level(v, f, crop_roi)
+        v, f = clip_below_plane(v, f, up, level)
+        if f.shape[0] == 0:
+            raise IOSCloseError("crop_roi: mặt phẳng cắt loại hết lưới")
+        f, n_drop2 = _drop_small_components(v, f, int(params.min_component_faces))
+        n_drop += n_drop2
+        nv0 = v.shape[0]
+        cut_loops = [lp for lp in boundary_loops(f, nv0) if float(np.abs(v[lp] @ up - level).max()) < 1e-6]
+        if cut_loops:
+            cap = _cap_planar_loops(v, f, cut_loops, up)
+            f = np.vstack([f, cap])
+        crop_info = {"applied": True, "level": float(level),
+                     "removed_fraction": 1.0 - float(f.shape[0] - (0 if not cut_loops else len(cap))) / max(n_pre_crop, 1),
+                     "n_capped": len(cut_loops)}
+    area0 = _area(v, f) if crop_roi is None else _area(v, f[:f.shape[0] - (len(cap) if crop_info["n_capped"] else 0)])
     if area0 <= 0.0:
         raise IOSCloseError("diện tích mesh = 0")
     loops = boundary_loops(f, nv0)
@@ -410,7 +757,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams) -> Tuple[np.ndarr
     if big and params.base_extrusion_depth_mm is None:
         raise IOSCloseError("có vòng biên lớn nhưng base_extrusion_depth_mm = None: không đóng được")
 
-    f_orig_count = int(f.shape[0])
+    f_orig_count = int(f.shape[0]) if not crop_info["n_capped"] else int(f.shape[0]) - len(cap)
     backend_used = "numpy"
     # "auto" = numpy: đo thật trên 2 scan IOS (docs/research/A11-07_ios_close.md) VTK không nhanh hơn (chi phí chuyển
     # đổi mảng) và còn có ca vá sai chiều; theo luật BSR-floor chỉ dùng VTK khi chọn tường minh backend="vtk".
@@ -439,6 +786,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams) -> Tuple[np.ndarr
             backend_used = "numpy"
 
     n_extruded = 0
+    smooth_used = 0
     if big:
         # các vòng lớn còn lại sau bước vá nhỏ (đỉnh gốc không đổi chỉ số)
         big_loops = [lp for lp in boundary_loops(f, v.shape[0]) if _loop_diameter(v, lp) > params.max_hole_diameter_mm]
@@ -451,8 +799,44 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams) -> Tuple[np.ndarr
                 ax = -ax  # hướng ra xa thân lưới
             if not np.all(np.isfinite(ax)) or float(np.linalg.norm(ax)) <= 0.0:
                 raise IOSCloseError("không xác định được hướng đùn đáy")
-            v, f = _extrude_base(v, f, lp, ax / float(np.linalg.norm(ax)), float(params.base_extrusion_depth_mm))
+            ax = ax / float(np.linalg.norm(ax))
+            if params.check_self_intersections:
+                # chẩn đoán sớm: cột đùn thẳng từ đỉnh vòng bị chính lưới chắn thì tường đáy chắc chắn xuyên lưới
+                # (đo thật: làm trơn/loe/hạ đáy không cứu được) => bỏ vòng thử tốn ~10 s/lần
+                fa = np.cross(ax, np.array([1.0, 0.0, 0.0]))
+                if float(np.linalg.norm(fa)) < 1e-6:
+                    fa = np.cross(ax, np.array([0.0, 1.0, 0.0]))
+                fa /= float(np.linalg.norm(fa))
+                blocked = int(np.isfinite(_column_obstruction(v, f, lp, ax, fa, np.cross(ax, fa))).sum())
+                if blocked:
+                    raise IOSCloseError(
+                        f"đáy phẳng không khả thi: {blocked}/{len(lp)} cột đùn của vòng biên bị chính lưới chắn "
+                        f"(nếp gấp/undercut); thử crop_roi để cắt bỏ phần chân trước khi đóng")
+            last = ""
+            for it in SMOOTH_SCHEDULE:
+                try:
+                    v_try, f_try = _build_base(v, f, lp, ax, float(params.base_extrusion_depth_mm), it)
+                except IOSCloseError as exc:
+                    last = str(exc)
+                    continue
+                if params.check_self_intersections:
+                    nf = int(f.shape[0])
+                    hits = int(self_intersections(v_try, f_try, query=np.arange(nf, f_try.shape[0]))[0])
+                    if hits:
+                        last = f"đáy làm trơn {it} lần còn {hits} cặp tam giác cắt nhau"
+                        continue
+                v, f = v_try, f_try
+                smooth_used = max(smooth_used, it)
+                break
+            else:
+                raise IOSCloseError(f"không dựng được đáy không tự cắt (lần thử cuối: {last})")
             n_extruded += 1
+
+    n_si_new = 0
+    if params.check_self_intersections and f.shape[0] > f_orig_count:
+        n_si_new = int(self_intersections(v, f, query=np.arange(f_orig_count, f.shape[0]))[0])
+        if n_si_new:
+            raise IOSCloseError(f"phần vá thêm {n_si_new} cặp tam giác cắt nhau (tự cắt): không đóng được an toàn")
 
     chi, vol = _validate_closed(v, f)
     a_, b_, c_ = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
@@ -498,5 +882,11 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams) -> Tuple[np.ndarr
         signed_volume_mm3=vol,
         flipped_orientation=flipped,
         is_closed=True,
+        n_self_intersections_added=n_si_new,
+        base_smooth_iterations=smooth_used,
+        crop_applied=bool(crop_info["applied"]),
+        crop_plane_height_mm=float(crop_info["level"]),
+        crop_faces_removed_fraction=float(crop_info["removed_fraction"]),
+        n_crop_loops_capped=int(crop_info["n_capped"]),
     )
     return v_out, f_out, rep
