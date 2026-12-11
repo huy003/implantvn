@@ -92,6 +92,20 @@ GUARDED_NO_WORSE: Tuple[str, ...] = tuple(
     m for m in HIGHER_IS_BETTER_MM if m not in ("buccal_wall_mm", "lingual_wall_mm")
 )
 COLLISION_FLAGS: Tuple[str, ...] = ("collision_canal", "collision_sinus", "collision_root")
+# K10 / safety_link (opt-in): khi seed DO DUOC cac metric nay thi ung vien tinh chinh cung bi chan khong xau di.
+# Ly do (audit Lead 11/12 sau P-01): ``bsr_vns`` co the doi duong kinh + vi tri, nen khoang cach be mat toi implant
+# lan can (GJK ``multi_implant``, KHONG dung capsule truc-truc cua BSR ``CImplantValidator`` vi sai o ca song song)
+# va khoang cach mui khoan/duong khoan-ong phai duoc giu, khong chi metric giai phau co ban.
+GUARDED_OPTIONAL_NO_WORSE: Tuple[str, ...] = (
+    "pair_min_surface_distance_mm",
+    "clearance_canal_path_mm",
+    "clearance_canal_path_effective_mm",
+    "clearance_drill_canal_mm",
+    "clearance_drill_canal_effective_mm",
+    "clearance_canal_min_effective_mm",
+)
+GUARDED_OPTIONAL_FALSE: Tuple[str, ...] = ("pair_overlap", "collision_drill_canal")
+GUARDED_OPTIONAL_COUNT: Tuple[str, ...] = ("pair_violation_count",)
 _DEDUP_POS_MM = 1e-6
 _DEDUP_AXIS = 1e-9
 
@@ -410,11 +424,19 @@ def safety_guard_ok(metrics: Dict[str, Any], seed_metrics: Dict[str, Any], confi
       (tru khi co san tuyet doi ``absolute_floors`` cho metric do: khi do phai >= san).
     - Metric do duoc o seed ma thanh None / khong huu han / bool => loai.
     """
-    for flag in COLLISION_FLAGS:
+    for flag in COLLISION_FLAGS + GUARDED_OPTIONAL_FALSE:
         if seed_metrics.get(flag) is False and metrics.get(flag) is not False:
             return False
+    for name in GUARDED_OPTIONAL_COUNT:
+        sv = seed_metrics.get(name)
+        if isinstance(sv, bool) or not isinstance(sv, (int, np.integer)):
+            continue
+        v = metrics.get(name)
+        if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) > int(sv):
+            return False
     floors = {t.metric: t.required for t in config.absolute_floors}
-    for name in GUARDED_NO_WORSE + tuple(m for m in floors if m not in GUARDED_NO_WORSE):
+    guarded = GUARDED_NO_WORSE + tuple(m for m in GUARDED_OPTIONAL_NO_WORSE if m not in GUARDED_NO_WORSE)
+    for name in guarded + tuple(m for m in floors if m not in guarded):
         sv = seed_metrics.get(name)
         measured_seed = sv is not None and not isinstance(sv, bool) and isinstance(sv, _REAL) \
             and math.isfinite(float(sv))
