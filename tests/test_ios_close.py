@@ -379,3 +379,97 @@ def test_blocked_column_diagnosis_fails_fast_and_helper_counts():
     assert blocked.any() and np.array_equal(blocked, expect)
     with pytest.raises(ic.IOSCloseError, match="không khả thi"):
         ic.close_open_scan(Vb, Fb, params=P(max_hole_diameter_mm=5.0, base_extrusion_depth_mm=3.0, max_base_loops=2))
+
+
+def test_crop_roi_lateral_box_dome_volume_and_bounds():
+    """A11-13: hộp bên quanh điểm ROI: vòm cầu R=10 cắt ở z=6 và |x|,|y|<=5 => thể tích = tích phân giải tích số."""
+    V, F = hemisphere(R=10.0, n_lat=48, n_lon=96)
+    roi = ic.CropROI(up_lps=(0.0, 0.0, 1.0), depth_mm=4.0, points_lps=[[0.0, 0.0, 10.0]], buffer_mm=3.0,
+                     lateral_buffer_mm=5.0)
+    v, f, rep = ic.close_open_scan(V, F, params=P(max_hole_diameter_mm=1.0), crop_roi=roi)
+    assert rep.crop_applied and rep.is_closed and _euler_closed(f) == 2 and rep.n_self_intersections_added == 0
+    assert rep.n_crop_loops_capped == 5
+    assert np.abs(v[:, :2]).max() <= 5.0 + 1e-9 and v[:, 2].min() >= 6.0 - 1e-9
+    g = np.linspace(-5, 5, 2001)
+    xx, yy = np.meshgrid((g[1:] + g[:-1]) / 2, (g[1:] + g[:-1]) / 2)
+    exact = float(np.sum(np.sqrt(100.0 - xx ** 2 - yy ** 2) - 6.0) * (g[1] - g[0]) ** 2)
+    assert abs(rep.signed_volume_mm3 - exact) / exact < 0.01
+    with pytest.raises(ic.IOSCloseError):
+        ic.close_open_scan(V, F, params=P(max_hole_diameter_mm=1.0),
+                           crop_roi=ic.CropROI((0, 0, 1), 4.0, None, 3.0, 5.0))
+
+
+def test_derive_crop_roi_provenance_and_auto_trigger(monkeypatch, tmp_path):
+    from ivn import guide_pipeline as gp
+    from ivn import ios_crop
+
+    pre = ios_crop.load_crop_preset()
+    assert pre.preset_source == "ivn_default" and pre.requires_doctor_confirmation
+    roi = ios_crop.derive_crop_roi((0, 0, -2.0), [[0, 0, 0], [10, 0, 0], [0, 10, 0]], [[3, 3, 0]], preset=pre)
+    assert roi.up_lps == (0.0, 0.0, 1.0) and roi.depth_mm == pre.depth_mm and len(roi.points_lps) == 4
+    prov = ios_crop.crop_provenance(roi, pre, "t")
+    assert prov["status"] == "ESTIMATED" and prov["requires_doctor_confirmation"] is True
+    assert "ESTIMATED" in ios_crop.provenance_text(prov)
+    with pytest.raises(ic.IOSCloseError):
+        ios_crop.derive_crop_roi((0, 0, 0), [[0, 0, 0]] * 3)
+
+    V, F = hemisphere(R=10.0)
+    calls = []
+    real = ic.close_open_scan
+
+    def fake(Vv, Ff, *, params, crop_roi=None):
+        calls.append(crop_roi)
+        if crop_roi is None:
+            raise ic.IOSCloseError("đáy phẳng không khả thi: x")
+        return real(Vv, Ff, params=params, crop_roi=crop_roi)
+
+    monkeypatch.setattr(ic, "close_open_scan", fake)
+    params = P(max_hole_diameter_mm=1.0, backend="numpy")
+    _, _, rep = gp._prepare_scan(V, F, params, None, lambda: (roi, ios_crop.crop_provenance(roi, pre, "x")))
+    assert calls[0] is None and calls[1] is roi and rep["crop"]["trigger"] == "x" and "no_crop_failure" in rep
+    calls.clear()
+    with pytest.raises(ic.IOSCloseError):                 # không có auto_crop: fail closed, không tự cắt
+        gp._prepare_scan(V, F, params, None, None)
+    assert calls == [None]
+    other = lambda *a, **k: (_ for _ in ()).throw(ic.IOSCloseError("lý do khác"))
+    monkeypatch.setattr(ic, "close_open_scan", other)     # lỗi khác đáy phẳng không kích hoạt crop
+    with pytest.raises(ic.IOSCloseError):
+        gp._prepare_scan(V, F, params, None, lambda: pytest.fail("không được gọi"))
+
+
+def test_refine_long_interior_edges_keeps_closed_manifold_and_volume():
+    """A11-13: nắp phẳng lớn bị chia nhỏ; thể tích/độ kín không đổi; mọi cạnh trong của nắp <= ngưỡng."""
+    V, F = hemisphere(R=10.0)
+    v, f, rep = ic.close_open_scan(V, F, params=P(max_hole_diameter_mm=1.0),
+                                   crop_roi=ic.CropROI((0, 0, 1.0), 4.0))
+    assert rep.is_closed and _euler_closed(f) == 2
+    cap = np.all(np.abs(v[f][:, :, 2] - 6.0) < 1e-6, axis=1)
+    assert cap.any()
+    e = np.concatenate([f[cap][:, [0, 1]], f[cap][:, [1, 2]], f[cap][:, [2, 0]]])
+    key = np.sort(e, axis=1)
+    u, cnt = np.unique(key[:, 0] * v.shape[0] + key[:, 1], return_counts=True)
+    inter = set(u[cnt == 2].tolist())
+    for k, (a, b) in zip(key[:, 0] * v.shape[0] + key[:, 1], key):
+        if int(k) in inter:
+            assert np.linalg.norm(v[a] - v[b]) <= ic.CAP_MAX_EDGE_MM + 1e-9
+    h = 4.0
+    assert abs(rep.signed_volume_mm3 - math.pi * h * h * (3 * 10.0 - h) / 3.0) / rep.signed_volume_mm3 < 0.02
+    # đơn vị: tam giác 20x20 lớn chia nhỏ giữ diện tích
+    v0 = np.array([[0, 0, 0], [20, 0, 0], [0, 20, 0], [20, 20, 0.0]])
+    f0 = np.array([[0, 1, 2], [1, 3, 2]])
+    v1, f1 = ic.refine_long_interior_edges(v0, f0, 0, 1.5)
+    ar = 0.5 * np.linalg.norm(np.cross(v1[f1[:, 1]] - v1[f1[:, 0]], v1[f1[:, 2]] - v1[f1[:, 0]]), axis=1)
+    assert abs(ar.sum() - 400.0) < 1e-9 and np.all(ar > 0)
+
+
+def test_min_unsigned_distance_equals_full_min_and_analytic_plane():
+    """A11-13: cực tiểu chính xác = min(khoảng cách đầy đủ); bề mặt nắp phẳng khổng lồ + điểm ở cách 3 mm."""
+    from ivn.mesh_offset import min_unsigned_distance_to_mesh, unsigned_distance_to_mesh
+    V, F = hemisphere(R=10.0)
+    v, f, _ = ic.close_open_scan(V, F, params=P(max_hole_diameter_mm=1.0), crop_roi=ic.CropROI((0, 0, 1.0), 4.0))
+    rng = np.random.default_rng(3)
+    pts = rng.uniform(-14, 14, (3000, 3)) + np.array([0, 0, 6.0])
+    full = unsigned_distance_to_mesh(v, f, pts).min()
+    assert abs(min_unsigned_distance_to_mesh(v, f, pts) - full) < 1e-12
+    # điểm (0,0,6-3) dưới nắp phẳng z=6 (R=10, mặt cầu xa): khoảng cách giải tích = 3
+    assert abs(min_unsigned_distance_to_mesh(v, f, np.array([[0.0, 0.0, 3.0]])) - 3.0) < 1e-9
