@@ -26,6 +26,7 @@ from ..logic.layers import AUGMENTATION_DISCLAIMER_VI, LAYER_SPECS
 from ..logic.shell_logic import ShellSession
 from ..logic.workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS
 from .implant_edit import ImplantEditPanel
+from .guide_window_panel import GuideWindowPanel
 
 
 ACTOR_REQUIRED_MESSAGE_VI = (
@@ -236,6 +237,8 @@ class ImplantVNShellView:
         if step.index == 7:  # A10-01: chỉnh tay implant (panel riêng ở ui/implant_edit.py)
             self.implant_edit_panel = ImplantEditPanel(self.session, self._actor_id, self.refresh)
             layout.addWidget(self.implant_edit_panel.widget)
+            self.guide_window_panel = GuideWindowPanel()  # A11-05: cửa sổ máng + hốc bậc thang (nháp)
+            layout.addWidget(self.guide_window_panel.widget)
         if step.index == 8 and self.decision_panel.widget is not None:
             layout.addWidget(self.decision_panel.widget)
 
