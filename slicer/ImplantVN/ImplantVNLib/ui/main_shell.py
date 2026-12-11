@@ -76,6 +76,8 @@ class ImplantVNShellView:
         self.implant_edit_panel: Optional[ImplantEditPanel] = None
         self.canal_panel: Any = None  # A10-03
         self.reg_panel: Any = None  # A10-05
+        self.sinus_panel: Any = None  # A10-08
+        self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
 
         if _HAS_QT:
@@ -247,6 +249,14 @@ class ImplantVNShellView:
             from .canal_panel import attach_canal_panel
 
             self.canal_panel = attach_canal_panel(layout, self.session, self._actor_id, self.refresh)
+        if step.index == 3:  # A10-08: hạt giống xoang + ROI + RBH xem trước (ESTIMATED, đường hàm trên)
+            from .sinus_panel import register_sinus_step
+
+            self.sinus_panel = register_sinus_step(self.session, layout)
+        if step.index == 5:  # A10-02/A10-04: MPR trục implant + đo xương thủ công
+            from .reslice_measure_panel import attach_reslice_measure_panel
+
+            self.reslice_measure_panel = attach_reslice_measure_panel(self, layout)
         if step.index == 4:  # A10-05/A11-02: đăng ký IOS-CBCT (QC chặn duyệt qua session.approval_blocker)
             from .reg_panel import attach_reg_panel
 
@@ -529,6 +539,16 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
 
+    def dispose_panels(self) -> None:
+        """Gỡ node MRML/observer của các panel bước (gọi từ cleanup của module)."""
+        for name in ("sinus_panel", "reslice_measure_panel", "canal_panel"):
+            panel = getattr(self, name, None)
+            if panel is not None and hasattr(panel, "dispose"):
+                try:
+                    panel.dispose()
+                except Exception:  # noqa: BLE001 - dọn dẹp không được làm hỏng việc đóng module
+                    pass
+
     def refresh(self) -> None:
         """Synchronize UI buttons, read-only guards, layers, and audit log with state."""
         if not _HAS_QT:
@@ -581,6 +601,10 @@ class ImplantVNShellView:
             self.implant_edit_panel.refresh()
         if self.canal_panel is not None:
             self.canal_panel.refresh()
+        if self.sinus_panel is not None:
+            self.sinus_panel.refresh()
+        if self.reslice_measure_panel is not None:  # sau panel sửa implant (theo A10-02)
+            self.reslice_measure_panel.refresh()
 
         if self._margin_status_label is not None:
             margin = self.session.layers.safety_margin_mm

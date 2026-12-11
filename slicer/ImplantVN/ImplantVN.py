@@ -183,6 +183,8 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def cleanup(self) -> None:
         self.removeObservers()
+        if getattr(self, "shell_view", None) is not None:
+            self.shell_view.dispose_panels()
 
     def enter(self) -> None:
         if _HAS_SLICER:
