@@ -154,6 +154,7 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.shell_view: Optional[ImplantVNShellView] = None
         self.pano_step_widget: Optional[PanoStepWidget] = None
         self._parameter_node: Any = None
+        self._chrome_saved: Any = None
 
     def setup(self) -> None:
         ScriptedLoadableModuleWidget.setup(self)
@@ -183,6 +184,7 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.initializeParameterNode()
 
     def cleanup(self) -> None:
+        self.restoreChrome()
         self.removeObservers()
         if getattr(self, "shell_view", None) is not None:
             self.shell_view.dispose_panels()
@@ -190,8 +192,58 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def enter(self) -> None:
         if _HAS_SLICER:
             self.initializeParameterNode()
+            self.applyCompactChrome()
             self.applyPanelWidth()
             self._scheduleAutoLoad()
+
+    # Thanh/logo Slicer ít dùng ẩn tạm khi ở module ImplantVN (chế độ Trải nghiệm) để 3D + MPR >= 70% diện tích cửa sổ.
+    _HIDE_TOOLBARS = ("CaptureToolBar", "ViewersToolBar", "MouseModeToolBar", "UndoRedoToolBar", "DialogToolBar")
+
+    def applyCompactChrome(self) -> None:
+        if getattr(self, "_chrome_saved", None) is not None or self.logic is None or not self.logic.session.demo_mode:
+            return
+        try:
+            win = slicer.util.mainWindow()
+            if win is None:
+                return
+            saved: Dict[str, Any] = {"toolbars": []}
+            bar = win.statusBar()
+            saved["status"] = bool(bar.isVisible())
+            bar.hide()
+            slicer.util.setApplicationLogoVisible(False)
+            slicer.util.setModulePanelTitleVisible(False)
+            for name in self._HIDE_TOOLBARS:
+                for tb in win.findChildren("QToolBar", name):
+                    if tb.isVisible():
+                        saved["toolbars"].append(tb)
+                        tb.hide()
+            self._chrome_saved = saved
+            for i in range(self.layout.count()):
+                w = self.layout.itemAt(i).widget()
+                if w is not None and str(getattr(w, "text", "")).startswith("Help"):
+                    w.hide()  # Help & Acknowledgement của module (chỉ trong panel này)
+                    self._help_widget = w
+                    break
+        except Exception:  # noqa: BLE001 - chỉ tối ưu bố cục
+            pass
+
+    def restoreChrome(self) -> None:
+        saved = getattr(self, "_chrome_saved", None)
+        if saved is None:
+            return
+        self._chrome_saved = None
+        try:
+            win = slicer.util.mainWindow()
+            if saved.get("status") and win is not None:
+                win.statusBar().show()
+            slicer.util.setApplicationLogoVisible(True)
+            slicer.util.setModulePanelTitleVisible(True)
+            if getattr(self, "_help_widget", None) is not None:
+                self._help_widget.show()
+            for tb in saved["toolbars"]:
+                tb.show()
+        except Exception:  # noqa: BLE001
+            pass
 
     def applyPanelWidth(self) -> None:
         """Thu hẹp panel trái về ~28% cửa sổ (tối đa 30%) để 3D + MPR chiếm >= 70%."""
@@ -232,6 +284,7 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def exit(self) -> None:
         self._parameter_node = None
+        self.restoreChrome()
 
     def onSceneStartClose(self, _caller: Any = None, _event: Any = None) -> None:
         self._parameter_node = None

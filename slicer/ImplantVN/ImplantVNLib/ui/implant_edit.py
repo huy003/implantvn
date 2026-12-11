@@ -76,7 +76,7 @@ class ImplantEditPanel:
         return sp
 
     def _build(self) -> None:
-        box = qt.QGroupBox("Chỉnh tay implant (bác sĩ chỉnh tay) — kéo/xoay 3D & MPR hoặc nhập số")
+        box = qt.QGroupBox("Chỉnh tay implant (bác sĩ chỉnh tay) — kéo/xoay 3D && MPR hoặc nhập số")
         lay = qt.QVBoxLayout(box)
         self.info_label = qt.QLabel("")
         self.info_label.setWordWrap(True)

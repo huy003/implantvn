@@ -1,6 +1,6 @@
 # A11-15 DONE (Sonnet) - UX khan: panel hep, 2 che do, tu nap ca that
 - Layout (ui/main_shell.py): 1 huy hieu mong (thay 2 banner do), combo che do (Trai nghiem = MAC DINH / Kiem dinh chat), 1 cot buoc, QStackedWidget chi tiet, 2 tab "Quy trinh" | "Kiem dinh / Audit" (nhat ky + bang goi loi), lop/phien/chi tiet buoc gap san, QSS gon.
-- Do that (Slicer 1728x936): panel 449px = 26.0% cua so (policy 26% uu tien, toi da 30%); 3D+3 MPR = 67.6% DIEN TICH cua so (phan con lai la thanh cong cu/trang thai; 72-74% be rong; Data Probe duoc gap).
+- Do that (round 2, Slicer 1728x946): panel 449px = 26.0% be rong; 3D+3 MPR = 70.5% DIEN TICH cua so (an status bar, logo, tieu de panel, 5 toolbar it dung khi o module; khoi phuc khi exit/cleanup).
 - Ca: combo chi co 2 ca that (BlueSky); phantom chi khi IVN_SHOW_PHANTOM=1 (hoac khong co ca that - du phong). Mo module tu nap real_lower (IMPLANTVN_NO_AUTOLOAD=1 tat). Nut "Mo Ca Mau That: Ham duoi/tren".
 - Anti-lag: request_refresh() gop bang QTimer don-phat + chan refresh long nhau; bang chi tiet/nhat ky chi dung lai khi doi/ dang xem; mo ca khong mo trung.
 - Auto-fit (logic/view_fit.py, goi sau khi nap): layout 4 khung 1 lan, FitSliceToAll Red/Yellow/Green, camera 3D ResetFocalPoint + vao giua bounds IOS (Dolly 1.2).
