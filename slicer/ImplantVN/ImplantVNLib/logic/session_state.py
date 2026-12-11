@@ -507,13 +507,21 @@ class CADCommandStack:
         finally:
             self._applying = False
 
-    def record(self, target: CADState, *, actor: str) -> CADState:
+    def record(self, target: CADState, *, actor: str, applied: bool = False) -> CADState:
+        """Track a CAD change. ``applied=True``: the editor already versioned the gate and
+        updated the scene (for example PlacementEditor commit), so only history is pushed."""
         target = self._checked(target)
         old = self._current
         if all(getattr(target, field) == getattr(old, field) for field in _FIELDS_TO_ARTIFACTS):
             return self.current
         target = replace(target, user_edited=True, requires_doctor_confirmation=True)
-        self._apply(target, actor)
+        if applied:
+            if self._applying:
+                raise SessionStateError("Không thể thay đổi CAD trong lúc phiên đang khóa.")
+            assert_human_clinician(actor, action="chỉnh sửa CAD")
+            self._current = target
+        else:
+            self._apply(target, actor)
         self._past.append(old)
         self._future.clear()
         return self.current

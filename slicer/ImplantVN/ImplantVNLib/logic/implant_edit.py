@@ -684,6 +684,7 @@ class PlacementEditor:
         timer_factory: Optional[Callable[[], Any]] = None,
         delay_ms: int = DEFAULT_DEBOUNCE_MS,
         on_change: Optional[Callable[[], None]] = None,
+        on_commit: Optional[Callable[[EditPose], None]] = None,
     ) -> None:
         self.ctx = ctx
         self.gate = gate
@@ -692,6 +693,7 @@ class PlacementEditor:
         self._actor_provider = actor_provider
         self._step_available = step_available
         self._on_change = on_change
+        self._on_commit = on_commit
         self.current_pose = ai_pose
         self._committed = ai_pose
         self._history: List[EditPose] = [ai_pose]
@@ -838,6 +840,22 @@ class PlacementEditor:
                 verdict=report.verdict,
             )
         )
+        if self._on_commit is not None:
+            self._on_commit(pose)
+
+    def restore_pose(self, pose: EditPose) -> None:
+        """Hiện một pose đã lưu (undo/redo/mở phiên) mà KHÔNG ghi version, KHÔNG gọi on_commit/on_change.
+
+        Gate do lớp gọi (CADCommandStack) quản lý; ở đây chỉ đặt lại trạng thái editor + cảnh."""
+        self._debounce.cancel()
+        self.current_pose = pose
+        self._committed = pose
+        self._history = [self.ai_pose] if pose.same_as(self.ai_pose) else [self.ai_pose, pose]
+        if self.scene is not None:
+            self.scene.show_pose(pose, rebuild=True)
+        self.last_report = evaluate_pose(self.ctx, pose)
+        self.report_pose = pose
+        self.last_error = ""
 
     def undo(self) -> bool:
         """Hoàn tác chỉnh sửa gần nhất (về pose đã ghi trước đó). Trả False nếu không còn gì để hoàn tác."""
@@ -1049,6 +1067,7 @@ def build_editor_for_session(
     timer_factory: Optional[Callable[[], Any]] = None,
     actor_provider: Callable[[], str],
     on_change: Optional[Callable[[], None]] = None,
+    on_commit: Optional[Callable[[EditPose], None]] = None,
     delay_ms: int = DEFAULT_DEBOUNCE_MS,
 ) -> PlacementEditor:
     """Dựng :class:`PlacementEditor` cho ca đang nạp trong ``ShellSession`` (Bước 7, ca phantom)."""
@@ -1073,6 +1092,7 @@ def build_editor_for_session(
         timer_factory=timer_factory,
         delay_ms=delay_ms,
         on_change=on_change,
+        on_commit=on_commit,
     )
 
 

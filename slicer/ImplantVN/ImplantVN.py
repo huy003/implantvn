@@ -159,7 +159,8 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         ScriptedLoadableModuleWidget.setup(self)
         self.logic = ImplantVNLogic()
         self.shell_view = ImplantVNShellView(
-            self.logic.session, parent=self.parent, demo_loader=self.logic.loadDemoCase
+            self.logic.session, parent=self.parent, demo_loader=self.logic.loadDemoCase,
+            scene_loader=self.logic.stageBundleScene, scene_sync=self.logic.syncSceneLayers,
         )
         self.pano_step_widget = PanoStepWidget(
             self.logic.pano_step,
@@ -320,6 +321,23 @@ class ImplantVNLogic(ScriptedLoadableModuleLogic):
             self.syncLayerNodes(scene.layer_node_map())
         self.session.sync_demo_scene()
         return bundle
+
+    def stageBundleScene(self, bundle: Any) -> Any:
+        """A11-09: dựng cảnh MRML cho bundle đã xác minh (mở phiên); gỡ cảnh cũ. Không có Slicer -> None."""
+        if not _HAS_SLICER:
+            return None
+        old_scene = self.session.demo_scene
+        if old_scene is not None:
+            old_scene.remove_all()
+        if getattr(bundle, "is_real", False):
+            from ImplantVNLib.logic.real_sample_scene import load_real_sample_scene
+
+            return load_real_sample_scene(bundle)
+        return load_demo_scene(bundle)
+
+    def syncSceneLayers(self, scene: Any) -> None:
+        self.syncLayerNodes(scene.layer_node_map())
+        self.session.sync_demo_scene()
 
     def syncLayerNodes(self, node_map: Dict[str, Any]) -> None:
         effective = self.session.effective_layers()

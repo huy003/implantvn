@@ -46,8 +46,15 @@ class ImplantVNShellView:
         session: ShellSession,
         parent: Any = None,
         demo_loader: Optional[Callable[[str], Any]] = None,
+        scene_loader: Optional[Callable[[Any], Any]] = None,
+        scene_sync: Optional[Callable[[Any], None]] = None,
     ) -> None:
         self.session = session
+        self._scene_loader = scene_loader  # A11-09: dựng cảnh MRML cho bundle khi mở phiên
+        self._scene_sync = scene_sync
+        self.session_adapter: Any = None
+        self.session_panel: Any = None
+        self.session_bundle_dir_provider: Optional[Callable[[Any], Path]] = None
         self.parent = parent
         self.demo_loader = demo_loader
         self._demo_case_combo: Any = None
@@ -74,6 +81,7 @@ class ImplantVNShellView:
         self._aug_phase_combo: Any = None
         self._margin_status_label: Any = None
         self.implant_edit_panel: Optional[ImplantEditPanel] = None
+        self.guide_window_panel: Any = None
         self.canal_panel: Any = None  # A10-03
         self.reg_panel: Any = None  # A10-05
         self.sinus_panel: Any = None  # A10-08
@@ -116,6 +124,7 @@ class ImplantVNShellView:
         demo_bar.addWidget(self._demo_case_combo)
         demo_bar.addWidget(demo_btn)
         main_layout.addLayout(demo_bar)
+        self._build_session_panel(main_layout)  # A11-09: Lưu/Mở phiên + Hoàn tác/Làm lại CAD (mọi bước)
 
         top_bar = qt.QHBoxLayout()
         top_bar.addWidget(qt.QLabel("Bác sĩ thực hiện:"))
@@ -242,9 +251,11 @@ class ImplantVNShellView:
             layout.addWidget(export_btn)
             self._edit_controls.append(export_btn)
         if step.index == 7:  # A10-01: chỉnh tay implant (panel riêng ở ui/implant_edit.py)
-            self.implant_edit_panel = ImplantEditPanel(self.session, self._actor_id, self.refresh)
+            self.implant_edit_panel = ImplantEditPanel(
+                self.session, self._actor_id, self.refresh, on_commit=self._on_implant_commit
+            )
             layout.addWidget(self.implant_edit_panel.widget)
-            self.guide_window_panel = GuideWindowPanel()  # A11-05: cửa sổ máng + hốc bậc thang (nháp)
+            self.guide_window_panel = GuideWindowPanel(on_change=self._on_windows_changed)  # A11-05: cửa sổ máng + hốc bậc thang (nháp)
             layout.addWidget(self.guide_window_panel.widget)
             from .guide_export_panel import attach_guide_export_panel  # A10-06: luồng máng đầu-cuối -> STL (nháp)
 
@@ -295,6 +306,51 @@ class ImplantVNShellView:
         layout.addLayout(btn_row)
         layout.addStretch(1)
         return page
+
+    # --- A11-09: phiên ca + Hoàn tác/Làm lại (logic ở ui/session_adapter.py) ---------
+    def _build_session_panel(self, layout: Any) -> None:
+        from .session_adapter import ShellSessionAdapter, default_bundle_dir
+        from .session_panel import attach_session_panel
+
+        self.session_adapter = ShellSessionAdapter(
+            self.session,
+            editor_provider=lambda: self.implant_edit_panel.ensure_editor() if self.implant_edit_panel else None,
+            window_step_provider=lambda: self.guide_window_panel._ensure_step() if self.guide_window_panel else None,
+            actor_provider=self._actor_id,
+            status=self._set_status,
+            refresh=self.refresh,
+            scene_loader=self._scene_loader,
+            scene_sync=self._scene_sync,
+            bundle_dir_provider=lambda b: (self.session_bundle_dir_provider or default_bundle_dir)(b),
+            on_applied=self._refresh_cad_panels,
+            on_installed=self._after_session_install,
+        )
+        self.session_panel = attach_session_panel(layout, self.session_adapter.panel)
+
+    def _bind_session_case(self) -> None:
+        if self.session_adapter is not None:
+            self.session_adapter.bind_case()
+
+    def _on_implant_commit(self, pose: Any) -> None:
+        if self.session_adapter is not None:
+            self.session_adapter.on_implant_commit(pose)
+
+    def _on_windows_changed(self) -> None:
+        if self.session_adapter is not None:
+            self.session_adapter.on_windows_changed()
+
+    def _refresh_cad_panels(self) -> None:
+        if self.guide_window_panel is not None:
+            self.guide_window_panel.refresh()
+        if self.implant_edit_panel is not None:
+            self.implant_edit_panel.refresh()
+
+    def _after_session_install(self) -> None:
+        self.decision_panel.clear()  # ca mở lại: bỏ bảng quyết định cũ
+        if self._mode_combo is not None:
+            self._mode_combo.blockSignals(True)
+            self._mode_combo.setCurrentIndex(0)  # restore_shell_session đặt chế độ Bác sĩ
+            self._mode_combo.blockSignals(False)
 
     def _build_real_fdi_box(self, layout: Any) -> None:
         """Ca thật: gợi ý AI + ô chọn FDI + nút xác nhận (ẩn khi không phải ca thật)."""
@@ -383,6 +439,7 @@ class ImplantVNShellView:
         try:
             self.demo_loader(key)
             self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
+            self._bind_session_case()  # A11-09: lịch sử Hoàn tác mới cho ca vừa nạp
             self._set_status(
                 f"Đã nạp ca {str(key).upper()} — {self._loaded_disclaimer()}. "
                 "Mọi bước vẫn chờ bác sĩ rà soát và duyệt."

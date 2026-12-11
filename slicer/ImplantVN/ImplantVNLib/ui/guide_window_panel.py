@@ -24,7 +24,9 @@ class GuideWindowPanel:
     """Widget cửa sổ máng; ``context_provider`` trả ``GuideBuildContext`` (mặc định: phantom tổng hợp)."""
 
     def __init__(self, context_provider: Optional[Callable[[], GuideBuildContext]] = None,
-                 step: Optional[GuideWindowStep] = None) -> None:
+                 step: Optional[GuideWindowStep] = None,
+                 on_change: Optional[Callable[[], None]] = None) -> None:
+        self.on_change = on_change
         self.context_provider = context_provider or synthetic_demo_context
         self.step = step
         self.widget: Any = None
@@ -95,6 +97,10 @@ class GuideWindowPanel:
         idx = int(self.window_combo.currentIndex)
         return st.windows[idx].window_id if 0 <= idx < len(st.windows) else None
 
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
+
     def _report(self, msg: str) -> str:
         if self.info_text is not None:
             self.refresh(extra=msg)
@@ -110,6 +116,7 @@ class GuideWindowPanel:
             d = st.add_window(center, x_axis_lps=ctx.window_x_axis_lps, up_axis_lps=ctx.insertion_axis_lps)
         except GuideWindowStepError as exc:
             return self._report(f"LỖI: {exc}")
+        self._changed()
         return self._report(f"Đã thêm cửa sổ #{d.window_id} (kích thước preset bsr_observed, cần bác sĩ chỉnh/duyệt)")
 
     def on_apply_size(self) -> str:
@@ -121,6 +128,7 @@ class GuideWindowPanel:
             st.set_size(wid, [float(sp.value) for sp in self.size_spins])
         except GuideWindowStepError as exc:
             return self._report(f"LỖI: {exc}")
+        self._changed()
         return self._report(f"Đã đổi kích thước cửa sổ #{wid}")
 
     def on_remove(self) -> str:
@@ -129,6 +137,7 @@ class GuideWindowPanel:
         if wid is None:
             return self._report("Chưa có cửa sổ")
         st.remove_window(wid)
+        self._changed()
         return self._report(f"Đã xóa cửa sổ #{wid}")
 
     def on_auto(self) -> str:
@@ -137,6 +146,7 @@ class GuideWindowPanel:
             out = st.auto_generate(self.context_provider(), start_index=0)
         except GuideWindowStepError as exc:
             return self._report(f"LỖI: {exc}")
+        self._changed()
         return self._report(f"Tự sinh {len(out)} cửa sổ (ESTIMATED: kích thước BSR L3, vị trí [CXM] — bác sĩ kiểm)")
 
     def on_build(self) -> str:
