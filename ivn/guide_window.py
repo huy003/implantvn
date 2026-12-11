@@ -232,6 +232,6 @@ def build_guide_with_windows(vertices: Any, faces: Any, *, footprint: Any, sleev
     seat_t = tuple(seats) if seats is not None else tuple(None for _ in sleeves)
     prov = {"window_csg": "trừ ở mức trường trước iso (guide::CBoxGenerator, BSP!0x140b14680 slot 17; BSP!0x140df77c0 bước 2)",
             "seat_csg": "trụ trừ cứng +0x4e8 (BSP!0x140df77c0 bước 1; BSP!0x140b13140)",
-            "iso_method": body.checks.get("iso_method"), "preset_source": "bsr_observed",
+            "iso_method": body.checks.get("iso_method"), "sdf_backend": body.checks.get("sdf_backend"), "preset_source": "bsr_observed",
             "verification": "SYNTHETIC/ESTIMATED — chưa chạy ca thật, chưa so trực tiếp BlueSky"}
     return GuideWindowResult(body, wins, seat_t, prov, timings_s=dict(body.timings_s))

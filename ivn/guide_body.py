@@ -860,6 +860,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     sdg = signed_distance_grid(Vr, F, origin=lo, shape=shape, spacing_mm=s, band_mm=band,
                                max_voxels=max_voxels, max_pair_evals=max_pair_evals)
     D = sdg.phi
+    sdf_backend_used = sdg.backend  # provenance (A11-08)
     tm["sdf"] = time.perf_counter() - t0
 
     # --- vỏ ∩ footprint; block: vỏ của vật "đã chặn undercut" S_sw (giải phẫu quét theo +w)
@@ -1116,7 +1117,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         "min_thickness_mm": tmin, "thickness_required_mm": T, "thickness_tolerance_mm": tol_t,
         "undercut_mode": undercut, "decimation": dec_info, "hugging": _hug_summary(hugging),
         "bore_scope": "trụ vô hạn đồng trục sleeve",
-        "windows": win_checks, "seats": seat_checks, "iso_method": iso_res.method,
+        "windows": win_checks, "seats": seat_checks, "iso_method": iso_res.method, "sdf_backend": sdf_backend_used,
     }
     params = {"thickness_mm": T, "offset_mm": off, "spacing_mm": s, "bore_gap_mm": gap, "undercut": undercut,
               "n_sleeves": len(sleeves), "n_windows": len(win_list),
