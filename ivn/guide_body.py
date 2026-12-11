@@ -49,7 +49,8 @@ from ivn.guide_hug import TriIndex
 from ivn.mesh_decimate import decimate_quadric
 from ivn.mesh_io import write_stl_binary
 from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, iso_surface,
-                             signed_distance_grid, unsigned_distance_to_mesh, validate_closed_mesh)
+                             signed_distance_grid, unsigned_distance_to_mesh, validate_closed_mesh,
+                             min_unsigned_distance_to_mesh)
 from ivn.mesh_ops import mesh_topology_report, taubin_smooth
 from ivn.mesh_qc import MeshError
 
@@ -1042,10 +1043,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     if tol > frac * T:
         raise GuideBodyError(f"cận {tol:.4f} mm > max_grid_bound_fraction {frac} * thickness {T} mm")
     # khe hở: đỉnh + mẫu dày đặc trong mặt/cạnh
-    dist_v = unsigned_distance_to_mesh(V, F, vw)
-    dist_s = unsigned_distance_to_mesh(V, F, sp_pts) if sp_pts.shape[0] else np.empty(0)
-    min_gap_vertices = float(dist_v.min())
-    min_gap = float(min(dist_v.min(), dist_s.min() if dist_s.size else np.inf))
+    min_gap_vertices = float(min_unsigned_distance_to_mesh(V, F, vw))
+    min_gap = float(min(min_gap_vertices, min_unsigned_distance_to_mesh(V, F, sp_pts) if sp_pts.shape[0] else np.inf))
     if min_gap < off - tol:
         raise GuideBodyError(f"khe hở đo được {min_gap:.4f} mm < offset {off} mm - cận {tol:.4f} mm")
     # lỗ khoan: (a) bán kính theo công thức trụ trên đỉnh + mẫu dày đặc; (b) ĐỘC LẬP: số quấn của mesh cuối dọc trục + vòng

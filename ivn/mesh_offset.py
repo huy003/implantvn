@@ -50,6 +50,7 @@ __all__ = [
     "ISO_METHODS",
     "validate_closed_mesh",
     "unsigned_distance_to_mesh",
+    "min_unsigned_distance_to_mesh",
     "closest_point_on_triangles",
     "MAX_VOXELS_DEFAULT",
     "MAX_PAIR_EVALS_DEFAULT",
@@ -206,6 +207,67 @@ def closest_point_on_triangles(p: Any, a: Any, b: Any, c: Any) -> np.ndarray:
     return _point_tri_closest(*(np.asarray(x, dtype=np.float64) for x in (p, a, b, c)))
 
 
+def _bisect_big_triangles(a: np.ndarray, b: np.ndarray, c: np.ndarray, factor: float = 8.0, max_levels: int = 14):
+    """Chia đôi theo cạnh dài nhất các tam giác có bán kính ``> factor x`` trung vị (chỉ cho cấu trúc truy vấn; hình học
+    bề mặt không đổi). Tam giác khổng lồ (nắp phẳng) làm bán kính truy vấn KD-tree bùng nổ."""
+    cent = (a + b + c) / 3.0
+    rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
+    lim = max(float(np.median(rad)) * factor, 1e-12)
+    for _ in range(max_levels):
+        big = rad > lim
+        if not np.any(big):
+            break
+        ta, tb, tc = a[big], b[big], c[big]
+        e = np.stack([np.linalg.norm(tb - ta, axis=1), np.linalg.norm(tc - tb, axis=1), np.linalg.norm(ta - tc, axis=1)], 1)
+        k = e.argmax(axis=1)
+        pts = np.stack([ta, tb, tc], 1)
+        r = np.arange(len(ta))
+        p_, q_, o_ = pts[r, k], pts[r, (k + 1) % 3], pts[r, (k + 2) % 3]
+        m = 0.5 * (p_ + q_)
+        a = np.concatenate([a[~big], p_, m])
+        b = np.concatenate([b[~big], m, q_])
+        c = np.concatenate([c[~big], o_, o_])
+        cent = (a + b + c) / 3.0
+        rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
+    return a, b, c
+
+
+def min_unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> float:
+    """``min(unsigned_distance_to_mesh(V, F, points))`` CHÍNH XÁC nhưng chỉ tính chính xác cho điểm có thể là nhỏ nhất.
+
+    Cận trên ub(p) = khoảng cách chính xác tới ``knn`` tam giác có tâm gần nhất; cận dưới = |p - tâm gần nhất| - R_max.
+    Điểm có cận dưới > min ub không thể là cực tiểu nên bị loại (A11-13: điểm ở mặt ngoài máng cách IOS ~3 mm chiếm gần
+    hết điểm và làm truy vấn bán kính lớn bùng nổ)."""
+    v = np.asarray(V, dtype=np.float64)
+    f = np.asarray(F, dtype=np.int64)
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
+        raise MeshOffsetError("points: cần (K,3) hữu hạn")
+    if pts.shape[0] == 0:
+        return float("inf")
+    a, b, c = _bisect_big_triangles(v[f[:, 0]], v[f[:, 1]], v[f[:, 2]])
+    cent = (a + b + c) / 3.0
+    rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
+    tree = cKDTree(cent)
+    k = min(int(knn), a.shape[0])
+    rmax = float(rad.max())
+    ub = np.empty(pts.shape[0])
+    d1 = np.empty(pts.shape[0])
+    step = 50000
+    for s0 in range(0, pts.shape[0], step):
+        p = pts[s0:s0 + step]
+        dd, nn = tree.query(p, k=k)
+        nn = np.asarray(nn).reshape(p.shape[0], k)
+        d1[s0:s0 + step] = np.asarray(dd).reshape(p.shape[0], k)[:, 0]
+        best = np.full(p.shape[0], np.inf)
+        for j in range(k):
+            t = nn[:, j]
+            best = np.minimum(best, _point_tri_dist2(p, a[t], b[t], c[t]))
+        ub[s0:s0 + step] = np.sqrt(best)
+    cand = np.flatnonzero(d1 - rmax <= float(ub.min()) + 1e-12)
+    return float(unsigned_distance_to_mesh(v, f, pts[cand], knn=knn).min())
+
+
 def unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> np.ndarray:
     """Khoảng cách CHÍNH XÁC (không dấu) từ ``points`` (K,3) tới mặt mesh.
 
@@ -219,10 +281,11 @@ def unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> n
     if pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
         raise MeshOffsetError("points: cần (K,3) hữu hạn")
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    a, b, c = _bisect_big_triangles(a, b, c)
     cent = (a + b + c) / 3.0
     rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
     tree = cKDTree(cent)
-    nt = f.shape[0]
+    nt = a.shape[0]
     k = min(int(knn), nt)
     out = np.empty(pts.shape[0], dtype=np.float64)
     rmax = float(rad.max())

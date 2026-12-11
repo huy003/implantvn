@@ -10,6 +10,7 @@ import numpy as np
 from ivn.decision.model import DecisionError, ImplantPlan
 from ivn.guide import GuideError, SleeveSpec
 from ivn.guide_body import SleeveSeatSpec, WindowSpec
+from ivn.ios_crop import provenance_text
 from ivn.guide_pipeline import GuidePipelineError, GuidePipelineSettings, SleeveInput
 from ivn.guide_window import load_guide_preset, window_matrix
 
@@ -173,7 +174,12 @@ class GuideExportPanel:
                 settings=settings, insertion_direction=direction, windows=windows, output_dir=output_dir,
             )
             seconds = result.metadata["timings_s"]["total"]
-            self.status.setText(f"{STATUS_TEXT}\nĐã xuất trong {seconds:.2f} giây\n{result.stl_path}")
+            lines = [STATUS_TEXT, f"Đã xuất trong {seconds:.2f} giây"]
+            crop = (result.metadata.get("ios_close") or {}).get("crop")
+            if crop:
+                lines.append(provenance_text(crop))      # A11-13: nguồn gốc crop IOS (ESTIMATED, cần bác sĩ xác nhận)
+            lines.append(str(result.stl_path))
+            self.status.setText("\n".join(lines))
         except (DecisionError, GuideError, ValueError, OSError) as exc:
             self.status.setText(f"Xuất STL thất bại — {exc}")
         finally:

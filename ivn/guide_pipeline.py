@@ -11,7 +11,7 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
-from ivn import insertion, ios_close, mesh_io
+from ivn import insertion, ios_close, ios_crop as ios_crop_mod, mesh_io
 from ivn.decision.model import ImplantPlan
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError, SleeveSpec, place_sleeve
@@ -108,23 +108,41 @@ def _footprint(points: np.ndarray, direction: Any, extension_mm: float) -> Footp
 
 
 def _prepare_scan(vertices: Any, faces: Any, params: ios_close.IOSCloseParams,
-                  crop_roi: Optional[ios_close.CropROI] = None):
+                  crop_roi: Optional[ios_close.CropROI] = None, auto_crop=None):
+    """``auto_crop``: ``None`` hoặc hàm ``() -> (CropROI, provenance)`` chỉ gọi khi đóng không crop thất bại do đáy phẳng."""
     try:
         v, f, _ = validate_closed_mesh(vertices, faces)
     except MeshError:
-        # The closure module validates topology, welds exact duplicates and checks
-        # the filled surface before it can be used by insertion and guide CAD.
-        actual = params
-        if params.backend == "auto" and ios_close.vtk_available():
-            actual = replace(params, backend="vtk")
+        def close(roi):
+            # The closure module validates topology, welds exact duplicates and checks
+            # the filled surface before it can be used by insertion and guide CAD.
+            actual = params
+            if params.backend == "auto" and ios_close.vtk_available():
+                actual = replace(params, backend="vtk")
+            try:
+                v, f, report = ios_close.close_open_scan(vertices, faces, params=actual, crop_roi=roi)
+            except ios_close.IOSCloseError:
+                if actual is params:
+                    raise
+                v, f, report = ios_close.close_open_scan(vertices, faces, params=params, crop_roi=roi)
+                return v, f, {**report.as_dict(), "vtk_retry_used": True}
+            return v, f, report.as_dict()
+
+        if crop_roi is not None:
+            v, f, rep = close(crop_roi)
+            rep["crop"] = {"status": "ESTIMATED", "trigger": "supplied_roi", "provenance": "caller",
+                           "requires_doctor_confirmation": True}
+            return v, f, rep
         try:
-            v, f, report = ios_close.close_open_scan(vertices, faces, params=actual, crop_roi=crop_roi)
-        except ios_close.IOSCloseError:
-            if actual is params:
+            return close(None)
+        except ios_close.IOSCloseError as exc:
+            if auto_crop is None or ios_crop_mod.FLAT_BASE_MARKER not in str(exc):
                 raise
-            v, f, report = ios_close.close_open_scan(vertices, faces, params=params, crop_roi=crop_roi)
-            return v, f, {**report.as_dict(), "vtk_retry_used": True}
-        return v, f, report.as_dict()
+            roi, prov = auto_crop()
+            v, f, rep = close(roi)
+            rep["crop"] = prov
+            rep["no_crop_failure"] = str(exc)
+            return v, f, rep
     return v, f, {
         "status": "NOT_NEEDED",
         "preset_source": params.preset_source,
@@ -168,6 +186,9 @@ def run_guide_pipeline(
     ios_close_preset_path: Optional[Path] = None,
     iso_method: Optional[str] = None,
     ios_crop: Optional[ios_close.CropROI] = None,
+    auto_ios_crop: bool = True,
+    ios_crop_preset_path: Optional[Path] = None,
+    footprint_extension_mm: Optional[float] = None,
 ) -> GuidePipelineResult:
     """Close the IOS, check insertion, build the guide and export into a new directory.
 
@@ -212,12 +233,27 @@ def run_guide_pipeline(
         if type(offset_mm) not in (float, int) or not math.isfinite(offset_mm) or offset_mm < 0:
             raise GuidePipelineError("Khe hở máng trong preset phải là số hữu hạn không âm")
         extension_mm = thickness_mm + offset_mm
+        if footprint_extension_mm is not None:   # A11-13: bề dày w của khối footprint >= thickness+offset (địa hình thật có độ lồi lõm lớn hơn vỏ)
+            if type(footprint_extension_mm) not in (float, int) or not math.isfinite(footprint_extension_mm) \
+                    or footprint_extension_mm < extension_mm:
+                raise GuidePipelineError("footprint_extension_mm phải là số hữu hạn >= thickness + offset")
+            extension_mm = float(footprint_extension_mm)
         if not math.isfinite(extension_mm) or extension_mm <= 0:
             raise GuidePipelineError("Tổng chiều dày và khe hở máng phải hữu hạn và dương")
 
         stage = "Chuẩn bị lưới IOS"
         t0 = perf_counter()
-        v, f, close_report = _prepare_scan(vertices, faces, close_params, ios_crop)
+        auto_crop = None
+        if auto_ios_crop and ios_crop is None:
+            crop_dir = insertion_search.center_direction_lps if insertion_search is not None else insertion_direction
+
+            def auto_crop():
+                cp = ios_crop_mod.load_crop_preset(ios_crop_preset_path)
+                roi = ios_crop_mod.derive_crop_roi(
+                    crop_dir, points, [p.platform_lps for p in placements], preset=cp)
+                return roi, ios_crop_mod.crop_provenance(roi, cp, "no_crop_flat_base_failure")
+
+        v, f, close_report = _prepare_scan(vertices, faces, close_params, ios_crop, auto_crop)
         timings = {"ios_close": perf_counter() - t0}
 
         stage = "Kiểm hướng lắp"
