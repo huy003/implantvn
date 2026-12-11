@@ -340,7 +340,7 @@ def test_step_texts_always_show_disclaimer_and_key_numbers(bundles: Dict[str, De
 
 def test_main_shell_has_always_on_warning_and_demo_button() -> None:
     src = (_EXT_DIR / "ImplantVNLib" / "ui" / "main_shell.py").read_text(encoding="utf-8")
-    assert "DEMO_DISCLAIMER_VI" in src and "Nạp ca demo (phantom R46/R16)" in src
+    assert "DEMO_DISCLAIMER_VI" in src and "Nạp ca đã chọn" in src
     assert "approve_step" in src and "self.session.gate.approve" not in src.replace("approve_step", "")
 
 

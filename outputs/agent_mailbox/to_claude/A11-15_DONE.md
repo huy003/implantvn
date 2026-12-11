@@ -1,0 +1,11 @@
+# A11-15 DONE (Sonnet) - UX khan: panel hep, 2 che do, tu nap ca that
+- Layout (ui/main_shell.py): 1 huy hieu mong (thay 2 banner do), combo che do (Trai nghiem = MAC DINH / Kiem dinh chat), 1 cot buoc, QStackedWidget chi tiet, 2 tab "Quy trinh" | "Kiem dinh / Audit" (nhat ky + bang goi loi), lop/phien/chi tiet buoc gap san, QSS gon.
+- Do that (round 2, Slicer 1728x946): panel 449px = 26.0% be rong; 3D+3 MPR = 70.5% DIEN TICH cua so (an status bar, logo, tieu de panel, 5 toolbar it dung khi o module; khoi phuc khi exit/cleanup).
+- Ca: combo chi co 2 ca that (BlueSky); phantom chi khi IVN_SHOW_PHANTOM=1 (hoac khong co ca that - du phong). Mo module tu nap real_lower (IMPLANTVN_NO_AUTOLOAD=1 tat). Nut "Mo Ca Mau That: Ham duoi/tren".
+- Anti-lag: request_refresh() gop bang QTimer don-phat + chan refresh long nhau; bang chi tiet/nhat ky chi dung lai khi doi/ dang xem; mo ca khong mo trung.
+- Auto-fit (logic/view_fit.py, goi sau khi nap): layout 4 khung 1 lan, FitSliceToAll Red/Yellow/Green, camera 3D ResetFocalPoint + vao giua bounds IOS (Dolly 1.2).
+- Che do (logic/shell_logic.py): ShellSession(workflow_mode="audit" mac dinh -> moi test cu giu nguyen); Slicer logic dung "demo". Demo: step_available=True 1-9, khong duyet, khong ghi ReviewGraph, nut ra soat/duyet an+tat, thieu du lieu hien khung vang "Thieu de dung day du"; xuat PDF/XNav van qua cong 9 buoc + thong bao ro. Audit: khoa + duyet nhu A11-14 (step_available_strict).
+- BlueSky/Dental-CBCT-Viewer: tham chieu y tuong (khong sao chep): 4 khung chinh + thanh ben hep, buoc la danh sach don cot, tai lieu goi loi tach khoi luong chinh.
+- mo_demo_mac.command: kiem tra/dung bundle real_lower+real_upper (build_real_sample_bundles.py, bo qua neu co), khong dung/mo r46/r16, neu Slicer+ImplantVN dang chay thi chi activate.
+- Test: tests/slicer moi test_workflow_modes.py (13); clickthrough audit R46/R16 PASS 9/9; check_portability OK. Anh: scratchpad a1115_shots/ (ngoai repo).
+- Mo: IOS chua dang ky voi CBCT nen mesh/lat cat khong trung (dung ban chat, Buoc 4); panel implant_edit con ky tu & bi nuot (file khong thuoc quyen sua); chua kiem Slicer tren man hinh nho <1280.

@@ -18,8 +18,20 @@ from .reslice import ReslicePlanes, compute_reslice_matrices
 from .workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS, StepStatus, WorkflowGate, WorkflowGateError, is_ai_actor
 
 
+WORKFLOW_MODES = ("audit", "demo")
+DEMO_MODE_BADGE_VI = "NHÁP / NGHIÊN CỨU — CHƯA DUYỆT"
+EXPORT_BLOCKED_DEMO_VI = (
+    "Chế độ Trải nghiệm: xuất PDF/XNav chính thức vẫn cần duyệt đủ chuỗi 9 bước "
+    "(chuyển sang 'Kiểm định chặt' để rà soát và duyệt)."
+)
+
+
 class ShellSession:
-    """Headless-testable coordinator backing ``ImplantVNLogic``."""
+    """Headless-testable coordinator backing ``ImplantVNLogic``.
+
+    ``workflow_mode``: ``"audit"`` (mặc định cho mọi test/đường kiểm định) = khóa + duyệt từng bước (A11-14);
+    ``"demo"`` = điều hướng tự do 9 bước để xem/thử, KHÔNG duyệt gì, KHÔNG đổi ReviewGraph; xuất chính thức vẫn qua cổng duyệt.
+    """
 
     def __init__(
         self,
@@ -30,7 +42,11 @@ class ShellSession:
         case_dir: Optional[Path] = None,
         safety_margin_mm: Optional[float] = None,
         safety_margin_approved_by: Optional[str] = None,
+        workflow_mode: str = "audit",
     ) -> None:
+        if workflow_mode not in WORKFLOW_MODES:
+            raise WorkflowGateError(f"Chế độ quy trình không hợp lệ: {workflow_mode!r}")
+        self.workflow_mode = workflow_mode
         self.case_id = case_id
         self.site_fdi = site_fdi
         self.case_dir = Path(case_dir) if case_dir is not None else None
@@ -56,6 +72,18 @@ class ShellSession:
         self.real_inputs: Dict[str, Callable[[], Any]] = {}  # panel đăng ký: canal_points / sinus_seed / crest_point
         self.real_seed: Any = None  # mốc L8: ImplantPose do bác sĩ đặt
         self.real_decision_pose: Any = None
+
+    @property
+    def demo_mode(self) -> bool:
+        return self.workflow_mode == "demo"
+
+    def set_workflow_mode(self, mode: str) -> None:
+        """Đổi chế độ quy trình. Không chạm vào ReviewGraph/cổng duyệt (không duyệt, không hủy duyệt)."""
+        if mode not in WORKFLOW_MODES:
+            raise WorkflowGateError(f"Chế độ quy trình không hợp lệ: {mode!r}")
+        self.workflow_mode = mode
+        if mode == "audit" and not self.step_available_strict(self.current_step):
+            self.current_step = 1  # chế độ chặt: về bước đang mở hợp lệ
 
     def drop_plan_edit(self) -> None:
         editor, self.plan_edit = self.plan_edit, None
@@ -202,9 +230,21 @@ class ShellSession:
             return "Bước 2: chọn mã FDI và bấm 'Xác nhận vị trí mất răng' trước khi duyệt (gợi ý AI chưa có hiệu lực)."
         return None
 
-    def step_available(self, step_idx: int) -> bool:
-        """Cổng cho phép mở VÀ không bị khóa vì thiếu dữ liệu."""
+    def step_available_strict(self, step_idx: int) -> bool:
+        """Ngữ nghĩa kiểm định: cổng cho phép mở VÀ không bị khóa vì thiếu dữ liệu (dùng cho rà soát/duyệt)."""
         return self.gate.can_open_step(step_idx) and self.step_lock_reason(step_idx) is None
+
+    def step_available(self, step_idx: int) -> bool:
+        """Chế độ Trải nghiệm: mở xem mọi bước 1–9 (không duyệt). Chế độ kiểm định: như ``step_available_strict``."""
+        if self.demo_mode:
+            return 1 <= step_idx <= len(STEPS)
+        return self.step_available_strict(step_idx)
+
+    def missing_note(self, step_idx: int) -> Optional[str]:
+        """Chế độ Trải nghiệm: bước đang thiếu gì (dữ liệu/duyệt thượng nguồn) để panel báo thay vì lỗi; None nếu đủ."""
+        if self.step_available_strict(step_idx):
+            return None
+        return self.locked_message(step_idx)
 
     def blocking_steps(self, step_idx: int) -> List[int]:
         """Các bước còn chặn *step_idx*, lấy từ phụ thuộc thật của cổng (không gán cứng)."""
@@ -231,6 +271,8 @@ class ShellSession:
 
     def next_step_hint(self) -> str:
         """Dòng gợi ý bước kế tiếp: bước mở khóa đầu tiên chưa được duyệt."""
+        if self.demo_mode:
+            return "Chế độ Trải nghiệm: bấm bất kỳ bước nào để xem; chưa có gì được duyệt."
         for spec in STEPS:
             if self.step_available(spec.index) and self.gate.step_status(spec.index).state != "approved":
                 return f"Bước tiếp theo cần làm: Bước {spec.index}"
@@ -244,14 +286,14 @@ class ShellSession:
         if self.demo_bundle is None or is_ai_actor(actor):
             return False
         if self.is_real_case():
-            if not self.step_available(8) or self._demo_panel_actor == actor:
+            if not self.step_available_strict(8) or self._demo_panel_actor == actor:
                 return False
             from .real_plan import build_real_decision_context
 
             panel.bind_context(build_real_decision_context(self, actor))
             self._demo_panel_actor = actor
             return True
-        if not self.gate.can_open_step(8) or self._demo_panel_actor == actor:
+        if not (self.demo_mode or self.gate.can_open_step(8)) or self._demo_panel_actor == actor:
             return False
         from .demo_case import build_decision_slot_context
 
