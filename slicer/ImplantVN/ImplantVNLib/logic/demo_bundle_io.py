@@ -135,6 +135,7 @@ def save_bundle(bundle: DemoCaseBundle, dest_dir: Path) -> Path:
             "reviewer_id": bundle.reviewer_id,
             "notes": list(bundle.notes),
             "measurement_params": bundle.measurement_params,
+            "planning_provenance": bundle.planning_provenance,
         }
     )
     (dest / "meta.json").write_text(
@@ -252,6 +253,7 @@ def load_bundle(bundle_dir: Path) -> DemoCaseBundle:
             reviewer_id=meta["reviewer_id"],
             notes=list(meta["notes"]),
             measurement_params=dict(meta.get("measurement_params", {})),
+            planning_provenance=dict(meta.get("planning_provenance", {})),
         )
     except DemoCaseError:
         raise

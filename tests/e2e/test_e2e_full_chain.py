@@ -136,6 +136,7 @@ from ivn.planner import (  # noqa: E402
     SearchGridConfig,
     plan_candidates,
 )
+from ivn.plan_default import load_planning_presets, plan_default, planned_size_for_fdi  # noqa: E402
 from ivn.reg import RegistrationConfig, RegistrationResult, register_ios_to_cbct  # noqa: E402
 from ivn.report_guard import check_text as guard_check_text  # noqa: E402
 from ivn.report_pdf import (  # noqa: E402
@@ -1667,7 +1668,15 @@ def _run_full_chain_pipeline(
     else:
         raise ValueError(f"Unsupported fdi_detected from ivn.pano: {fdi_detected!r}")
 
-    evaluated_plans = plan_candidates(planner_input)
+    # A11-12: đường MẶC ĐỊNH = lưới planner + chọn catalog BSR (A12) + tinh chỉnh VNS BSR (A06), tham số từ preset có nhãn.
+    _presets = load_planning_presets()
+    _plan_res = plan_default(
+        planner_input,
+        planned_size=planned_size_for_fdi(_presets, fdi_detected),
+        presets=_presets,
+    )
+    evaluated_plans = list(_plan_res.candidates)
+    state["planning_provenance"] = _plan_res.provenance
     for c in evaluated_plans:
         assert set(c.metrics.keys()) == set(PLANNER_CANONICAL_METRIC_NAMES)
 

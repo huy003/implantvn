@@ -154,6 +154,8 @@ class DemoCaseBundle:
     measurement_params: Dict[str, Any] = field(default_factory=dict)
     # Kết quả nghiên cứu trong phiên hiện tại, khi pipeline cung cấp prep và điểm điều khiển.
     prosthetic_result: Optional[ProstheticResult] = None
+    # A11-12: provenance chọn catalog BSR (A12) + tinh chỉnh VNS BSR (A06) của ``ivn.plan_default``; rỗng = bundle cũ (UNKNOWN).
+    planning_provenance: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def title_vi(self) -> str:
@@ -481,6 +483,7 @@ def build_bundle_from_pipeline(
         notes=notes,
         measurement_params=_build_measurement_params(trace),
         prosthetic_result=prosthetic_result,
+        planning_provenance=dict(trace.get("planning_provenance") or {}),
     )
 
 

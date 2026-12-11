@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
+from ivn.plan_default import provenance_summary_vi
+
 from .demo_case import SEGMENT_SPECS, DemoCaseBundle
 
 UNAVAILABLE_VI = "không tính được"
@@ -112,6 +114,7 @@ def step_lines(bundle: DemoCaseBundle, step_idx: int) -> List[str]:
                 f"- {opt.option_id}: D{opt.diameter_mm:g} x L{opt.length_mm:g} mm, "
                 f"{_GRAFT_VI.get(opt.graft_type, opt.graft_type)}, {_fmt_vnd(opt.total_vnd)}{mark}"
             )
+        lines.extend(provenance_summary_vi(bundle.planning_provenance))  # A11-12: ref catalog chọn + provenance VNS
         return lines
     if step_idx == 8:
         return head + ["Dùng bảng quyết định (Pareto, bị loại kèm lý do, chi phí) bên dưới; bác sĩ tự duyệt."]

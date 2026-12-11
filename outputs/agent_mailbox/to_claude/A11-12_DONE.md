@@ -1,0 +1,11 @@
+# A11-12 DONE (Sonnet Dev) - nhánh team/A11-12, chưa push
+- Nối A06 `bsr_vns` + A12 `catalog_select` (bsr_euclid) + G02/G05 XNav nghiên cứu vào đường mặc định + Slicer.
+- Điểm nối: `ivn/plan_default.py::plan_default` (lưới -> catalog -> VNS; cổng `safety_guard_ok` kiểm 2 lần); gọi từ `tests/e2e/test_e2e_full_chain.py::_run_full_chain_pipeline` (= `run_demo.run_case_pipeline` = Slicer `demo_case`).
+- Xuất XNav: `ivn/xnav_case_export.py` <- `shell_logic.ShellSession.export_xnav_research` <- `main_shell._on_export_xnav` (nút Bước 9 "Xuất XNav (NGHIÊN CỨU)", cùng cổng duyệt như PDF).
+- Bước 7 (demo_steps) hiển thị ref catalog chọn + VNS (lượt đo, giây); bundle lưu `planning_provenance` (bundle cũ -> UNKNOWN).
+- Preset (nhãn, cần bác sĩ duyệt): planning_vns_bsr_observed (bsr_observed), planning_refine_ivn (ivn_engineering_default), planning_demo_synthetic, nav_export_research (image_position = GIẢ ĐỊNH).
+- Thiếu preset/kích thước kế hoạch -> UNKNOWN_* trong provenance, lưới giữ nguyên. Biến thể cũ gọi được: catalog_method=ivn_maxscore; refine_method=ivn_k6_vns|k6|none.
+- Thời gian pipeline demo (máy tải ~45-65, nhiễu): trước 5.8-6.4 s (R46) / 6.3-7.5 s (R16); sau 9.2-12.5 / 10-12.2 s (+3-5 s). Bước VNS 50 lượt x 1 seed ~0.15-0.3 s/lượt. Ngân sách ban đầu 80x2 làm 42-62 s nên đã giảm.
+- Tests: +6 unit (tests/test_plan_default.py), +1 e2e, +2 slicer; full 3125 passed/36 skipped (16:18); check_portability 0 vi phạm.
+- Slicer thật: clickthrough PASS 9/9 R46+R16 (bundle dựng lại), thêm bấm nút XNav, ghi RESEARCH_ONLY.
+- Mở: planned size ca thật phải do bác sĩ nhập (chưa có UI); slack/trust-region là tham số IVN chưa duyệt; image_position XNav chưa giải mã; bundle outputs/demo_bundles cũ cần dựng lại để thấy provenance; VNS chưa đo ca thật.

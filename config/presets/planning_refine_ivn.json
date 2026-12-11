@@ -1,0 +1,22 @@
+{
+  "preset_id": "planning_refine_ivn",
+  "preset_source": "ivn_engineering_default",
+  "requires_doctor_confirmation": true,
+  "status_label": "ESTIMATED",
+  "disclaimer_vi": "Tham số do ImplantVN đặt (KHÔNG phải quan sát BSR, KHÔNG phải ngưỡng lâm sàng đã duyệt): hộp tin cậy, ngân sách đánh giá và số hạng độ dư dùng để tinh chỉnh vị trí. Cổng an toàn plan_refine.safety_guard_ok luôn bật và không tắt được. Bác sĩ phải xác nhận trước khi dùng cho ca thật. RESEARCH ONLY.",
+  "dossier": "docs/knowledge/K15.md §4-§5 (giá trị lấy từ scripts/bench_k15_vns.py), docs/PARITY_BACKLOG.md A06",
+  "values": {
+    "refine.max_seeds": {"value": 1, "unit": "ứng viên", "source": "scripts/bench_k15_vns.py (2 seed/biến thể): chỉ chia ngân sách, không xếp hạng", "level": "ImplantVN"},
+    "refine.max_evaluations_per_seed": {"value": 50, "unit": "lượt đo planner", "source": "ngân sách ImplantVN (bench K15 dùng 150); giảm xuống 50 và 1 seed vì ~0.15 s/lượt trên demo (80 lượt x 2 seed làm pipeline 6 s -> 42-62 s)", "level": "ImplantVN"},
+    "refine.max_total_evaluations": {"value": 1000, "unit": "lượt đo", "source": "scripts/bench_k15_vns.py", "level": "ImplantVN"},
+    "refine.max_abs_offset_mm": {"value": [1.5, 1.5, 1.5], "unit": "mm (apical, buccolingual, mesiodistal)", "source": "scripts/bench_k15_vns.py rcfg()", "level": "ImplantVN, cần bác sĩ duyệt"},
+    "refine.max_tilt_deg": {"value": 10.0, "unit": "độ", "source": "scripts/bench_k15_vns.py rcfg()", "level": "ImplantVN, cần bác sĩ duyệt"},
+    "refine.step": {"value": {"initial_step_mm": 0.5, "initial_step_deg": 2.0, "min_step_mm": 0.01, "min_step_deg": 0.05}, "unit": "mm / độ", "source": "scripts/bench_k15_vns.py rcfg()", "level": "ImplantVN (tham số thuật toán)"},
+    "refine.slack_terms.mandible": {"value": [{"metric": "min_bone_wall_mm", "required": 0.0}, {"metric": "clearance_canal_mm", "required": 1.0}], "unit": "mm", "source": "scripts/bench_k15_vns.py rcfg() (hàm mục tiêu maximin độ dư)", "level": "ImplantVN, cần bác sĩ duyệt"},
+    "refine.slack_terms.maxilla": {"value": [{"metric": "min_bone_wall_mm", "required": 0.0}], "unit": "mm", "source": "ImplantVN: đường hàm trên chỉ dùng thành xương làm hàm mục tiêu; RBH/xoang là UNKNOWN (K11h), cổng an toàn giữ mọi số đo đo được không xấu đi", "level": "ImplantVN, cần bác sĩ duyệt"},
+    "refine.forbidden_true_flags.mandible": {"value": ["collision_canal"], "unit": "-", "source": "scripts/bench_k15_vns.py rcfg()", "level": "ImplantVN"},
+    "refine.forbidden_true_flags.maxilla": {"value": [], "unit": "-", "source": "ImplantVN: ca nâng xoang có thể chạm xoang theo thiết kế; cổng an toàn vẫn chặn False->True", "level": "ImplantVN"},
+    "ivn_k6_vns": {"value": {"shake_step_mm": 0.4, "shake_step_deg": 1.5, "kmax": 4, "max_stall_rounds": 2, "rng_seed": 15, "local_step_mm": 0.2, "local_step_deg": 0.8, "local_min_step_mm": 0.02, "local_min_step_deg": 0.1, "local_max_evaluations": 25}, "unit": "mm / độ", "source": "scripts/bench_k15_vns.py vcfg() (biến thể IVN cũ, chỉ để A/B)", "level": "ImplantVN"},
+    "rng_seed": {"value": 15, "unit": "-", "source": "hạt giống tất định của VNS (K15)", "level": "ImplantVN"}
+  }
+}

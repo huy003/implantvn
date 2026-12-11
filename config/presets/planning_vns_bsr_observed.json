@@ -1,0 +1,21 @@
+{
+  "preset_id": "planning_vns_bsr_observed",
+  "preset_source": "bsr_observed",
+  "requires_doctor_confirmation": true,
+  "status_label": "ESTIMATED",
+  "disclaimer_vi": "Hằng số thuật toán QUAN SÁT từ BlueSky Plan (giải mã nhị phân, K15 §2 và K24 §2-§3), KHÔNG phải ngưỡng lâm sàng. Kết quả tinh chỉnh/chọn catalog chỉ là NHÁP (draft_ai, ESTIMATED), bác sĩ phải xác nhận. RESEARCH ONLY.",
+  "dossier": "docs/knowledge/K15.md §2/§4; docs/knowledge/K24.md §2/§3/§8",
+  "values": {
+    "vns.kmax": {"value": 15, "unit": "lần lắc/vòng (k = 0..kmax)", "source": "R_A autoplacement L3 (BlueSkyPlan.exe_7427C8405226), K15 §2", "level": "L3 cấu trúc, giá trị quan sát"},
+    "vns.max_stall_rounds": {"value": 5, "unit": "vòng thất bại liên tiếp", "source": "R_A autoplacement L3, K15 §2", "level": "L3 cấu trúc, giá trị quan sát"},
+    "vns.epsilon": {"value": 0.001, "unit": "đơn vị mục tiêu (mm độ dư ở ImplantVN)", "source": "R_A autoplacement, K15 §2 (BSR dùng đơn vị tổng phạt có trọng số, không cùng nghĩa mm: chỉ tương thích cấp độ)", "level": "L2 giá trị, đơn vị khác"},
+    "vns.pos_large_mm": {"value": 2.0, "unit": "mm", "source": "láng giềng vị trí lớn, K15 §2", "level": "L3"},
+    "vns.pos_small_mm": {"value": 0.5, "unit": "mm", "source": "láng giềng vị trí nhỏ, K15 §2", "level": "L3"},
+    "vns.ang_large_deg": {"value": 4.0, "unit": "độ", "source": "láng giềng góc lớn, K15 §2", "level": "L3"},
+    "vns.ang_small_deg": {"value": 1.0, "unit": "độ", "source": "láng giềng góc nhỏ, K15 §2", "level": "L3"},
+    "vns.shake_pos_mm": {"value": 0.5, "unit": "mm (nửa độ rộng U(-s,s))", "source": "vòng lắc vị trí, K15 §2", "level": "L3"},
+    "vns.shake_ang_deg": {"value": 1.0, "unit": "độ (nửa độ rộng U(-s,s))", "source": "vòng lắc góc, K15 §2; bán kính không lắc (s = 0)", "level": "L3"},
+    "catalog_select.method": {"value": "bsr_euclid", "unit": "-", "source": "K24 §3: dist = sqrt(eL^2 + eD^2), eD = (D-D*)/D*, eL = (L-L*)/L*, sắp (D tăng, L tăng) rồi '<' nghiêm ngặt từ FLT_MAX (R_I_verification #14)", "level": "L3"},
+    "catalog_select.subset_top_n": {"value": null, "unit": "số mục", "source": "ImplantVN: null = không cắt catalog (không lọc ngầm); số nguyên = chỉ giữ n mục gần nhất cho lưới planner", "level": "tham số vận hành, không lâm sàng"}
+  }
+}
