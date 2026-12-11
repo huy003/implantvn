@@ -47,6 +47,21 @@ class ShellSession:
         self._demo_panel_actor: Optional[str] = None
         self.real_fdi_confirmed: Optional[int] = None
         self.real_fdi_confirmed_by: Optional[str] = None
+        self.plan_edit: Any = None  # A10-01: ``logic.implant_edit.PlacementEditor`` (tạo lười ở UI Bước 7)
+
+    def drop_plan_edit(self) -> None:
+        editor, self.plan_edit = self.plan_edit, None
+        if editor is not None:
+            editor.dispose()
+
+    def plan_is_hand_edited(self) -> bool:
+        return self.plan_edit is not None and bool(self.plan_edit.is_edited)
+
+    def approval_blocker(self, step_idx: int) -> Optional[str]:
+        """Lý do chặn duyệt (A10-01): Bước 7 khi vị trí chỉnh tay chưa kiểm xong hoặc FAIL."""
+        if step_idx == 7 and self.plan_edit is not None:
+            return self.plan_edit.approval_blocker()
+        return None
 
     def check_environment(self, *, check_slicer: bool = False) -> EnvCheckResult:
         self.env_status = run_env_check(check_slicer=check_slicer)
@@ -54,6 +69,7 @@ class ShellSession:
 
     def load_demo_bundle(self, bundle: Any, scene: Any = None) -> None:
         """Gắn ca demo: tạo cổng duyệt MỚI (mọi bước chưa duyệt, không tự approve)."""
+        self.drop_plan_edit()
         self.case_id = bundle.case_id
         self.site_fdi = bundle.site_fdi
         self.gate = WorkflowGate(pathway=bundle.pathway)
@@ -166,7 +182,13 @@ class ShellSession:
             return real_step_lines(self.demo_bundle, step_idx)
         from .demo_steps import step_lines
 
-        return step_lines(self.demo_bundle, step_idx)
+        lines = step_lines(self.demo_bundle, step_idx)
+        if self.plan_is_hand_edited() and step_idx in (7, 8, 9):
+            lines = list(lines) + [
+                "CẢNH BÁO: implant đã được bác sĩ chỉnh tay. Bảng phương án/chi phí/PDF ở bước này vẫn tính "
+                "từ đề xuất AI gốc, chưa gồm vị trí chỉnh tay: " + self.plan_edit.current_pose.summary_vi()
+            ]
+        return lines
 
     def export_demo_report(self, dest_dir: Path, actor: str) -> Path:
         """Chép PDF demo ra *dest_dir*; chỉ khi cổng Bước 9 cho phép và actor là bác sĩ."""
@@ -176,6 +198,10 @@ class ShellSession:
             raise WorkflowGateError("Ca mẫu thật chưa có báo cáo: Bước 9 đang khóa vì thiếu dữ liệu")
         if is_ai_actor(actor):
             raise WorkflowGateError("Cần mã bác sĩ để xuất báo cáo")
+        if self.plan_is_hand_edited():
+            raise WorkflowGateError(
+                "Vị trí implant đã được bác sĩ chỉnh tay: PDF dựng sẵn là của đề xuất AI gốc, không xuất"
+            )
         if not self.gate.can_export_report():
             raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất PDF")
         dest = Path(dest_dir)
