@@ -1,0 +1,334 @@
+"""Step 5 controls for implant-axis views, manual rulers, and bone morphology."""
+from __future__ import annotations
+
+from typing import Any, Callable
+
+import numpy as np
+
+from ivn.bone_quality import BoneQualityError, FIXED_INDICATORS
+from ivn.frames import FrameError
+
+from ..logic.reslice_measure_step import (
+    RAW_INTENSITY_LABEL,
+    ResliceMeasureError,
+    ResliceMeasureStep,
+    defined_markup_points_lps,
+    implant_mpr,
+    measure_angle_deg,
+    measure_distance_mm,
+    register_reslice_measure_step,
+    sample_raw_intensity,
+    volume_affine_lps,
+)
+from ..logic.workflow_gate import WorkflowGateError
+
+_VIEW_NAMES = {"long_mesiodistal": "Yellow", "long_buccolingual": "Green", "cross_axial": "Red"}
+_RULERS = {
+    "distance": ("vtkMRMLMarkupsLineNode", 2, "Đặt 2 điểm đo khoảng cách"),
+    "angle": ("vtkMRMLMarkupsFiducialNode", 4, "Đặt 4 điểm theo thứ tự hai đoạn 1→2 và 3→4"),
+}
+_OPTIONS = {
+    "cortical": ("Vỏ xương", {
+        "thick": "Dày", "moderate": "Vừa", "thin": "Mỏng", "not_assessable": "Chưa đánh giá được",
+    }),
+    "trabecular": ("Bè xương (quan sát)", {
+        "dense_visual": "Dày", "moderate_visual": "Vừa", "sparse_visual": "Thưa",
+        "not_assessable": "Chưa đánh giá được",
+    }),
+    "defect": ("Hình thái khuyết xương", {
+        "none_observed": "Chưa thấy", "buccal_concavity": "Lõm mặt ngoài",
+        "crestal_narrowing": "Hẹp mào xương", "fenestration_suspected": "Nghi khuyết cửa sổ",
+        "dehiscence_suspected": "Nghi hở xương", "other_qualitative": "Khác (ghi chú)",
+    }),
+}
+_GEOMETRY_ERRORS = (ValueError, FrameError, np.linalg.LinAlgError)
+
+
+class ResliceMeasurePanel:
+    def __init__(
+        self, step: ResliceMeasureStep, actor_provider: Callable[[], str],
+        on_saved: Callable[[], None] | None = None,
+    ) -> None:
+        import qt  # type: ignore
+
+        self.step = step
+        self._actor = actor_provider
+        self._on_saved = on_saved
+        self._views: list[tuple[Any, Any, Any, Any, str]] = []
+        self._rulers: dict[str, Any] = {}
+        self._mpr_key = self._profile_key = None
+        self.widget = qt.QGroupBox("MPR implant và đo xương")
+        layout = qt.QFormLayout(self.widget)
+
+        self.follow = qt.QCheckBox("Bám theo implant (gần–xa, ngoài–trong, ngang trục)")
+        self.follow.toggled.connect(self._follow_toggled)
+        layout.addRow(self.follow)
+        self.angle = qt.QDoubleSpinBox()
+        self.angle.setRange(-180.0, 180.0)
+        self.angle.setSuffix(" °")
+        self.angle.valueChanged.connect(self._sync_mpr)
+        layout.addRow("Góc xoay quanh trục", self.angle)
+        self.depth = qt.QDoubleSpinBox()
+        self.depth.setSuffix(" mm")
+        self.depth.setKeyboardTracking(False)
+        self.depth.valueChanged.connect(self._sync_mpr)
+        layout.addRow("Độ sâu lát ngang từ platform", self.depth)
+        self.mpr_status = qt.QLabel()
+        self.mpr_status.setWordWrap(True)
+        layout.addRow(self.mpr_status)
+
+        self._ruler_labels = {}
+        for key, (_, _, prompt) in _RULERS.items():
+            button = qt.QPushButton(prompt)
+            button.clicked.connect(lambda _checked=False, kind=key: self._place_ruler(kind))
+            layout.addRow(button)
+            label = self._ruler_labels[key] = qt.QLabel()
+            label.setWordWrap(True)
+            layout.addRow(label)
+        clear = qt.QPushButton("Xóa điểm đo")
+        clear.clicked.connect(self._clear_rulers)
+        layout.addRow(clear)
+
+        profile_button = qt.QPushButton("Lấy mẫu dọc trục implant")
+        profile_button.clicked.connect(self._sample_profile)
+        layout.addRow(profile_button)
+        self.profile = qt.QPlainTextEdit()
+        self.profile.setReadOnly(True)
+        self.profile.setPlaceholderText(RAW_INTENSITY_LABEL)
+        self.profile.setMaximumHeight(130)
+        layout.addRow(self.profile)
+
+        form = qt.QGroupBox("Chất lượng xương định tính")
+        form_layout = qt.QFormLayout(form)
+        self._choices = {}
+        for key, (title, options) in _OPTIONS.items():
+            combo = self._choices[key] = qt.QComboBox()
+            combo.addItem("Chọn đánh giá", None)
+            for value, label in options.items():
+                combo.addItem(label, value)
+            form_layout.addRow(title, combo)
+        self.notes = qt.QPlainTextEdit()
+        self.notes.setMaximumHeight(80)
+        form_layout.addRow("Ghi chú", self.notes)
+        fixed = qt.QLabel("\n".join(FIXED_INDICATORS.values()))
+        fixed.setWordWrap(True)
+        form_layout.addRow(fixed)
+        sign = qt.QPushButton("Ký và ghi đánh giá định tính")
+        sign.clicked.connect(self._save_assessment)
+        form_layout.addRow(sign)
+        self.assessment_status = qt.QLabel()
+        self.assessment_status.setTextFormat(qt.Qt.PlainText)
+        self.assessment_status.setWordWrap(True)
+        form_layout.addRow(self.assessment_status)
+        layout.addRow(form)
+
+    def refresh(self) -> None:
+        if self.step.sync_case():
+            self.follow.setChecked(False)
+            self._clear_rulers()
+            self.angle.setValue(0.0)
+            self.depth.setValue(0.0)
+            for combo in self._choices.values():
+                combo.setCurrentIndex(0)
+            self.notes.clear()
+            self.assessment_status.clear()
+            self.mpr_status.clear()
+        self.step.bind_editor(self._on_implant_changed)
+        self._on_implant_changed()
+
+    def _on_implant_changed(self) -> None:
+        try:
+            pose = self.step.pose()
+            key = (tuple(pose.platform_lps), tuple(pose.axis_lps), pose.length_mm, self.step.volume_node)
+        except _GEOMETRY_ERRORS:
+            key = None
+        if key != self._profile_key:
+            self.profile.clear()
+            self._profile_key = key
+        self._sync_mpr()
+
+    def _follow_toggled(self, checked: bool) -> None:
+        if checked:
+            self._sync_mpr()
+        else:
+            self._restore_views()
+            self.mpr_status.clear()
+
+    @staticmethod
+    def _slice_widgets() -> dict[str, Any]:
+        import slicer  # type: ignore
+
+        manager = slicer.app.layoutManager()
+        names = set(manager.sliceViewNames()) if manager is not None else set()
+        if not set(_VIEW_NAMES.values()).issubset(names):
+            raise ResliceMeasureError("Chọn bố cục có ba lát cắt Red, Yellow và Green")
+        widgets = {key: manager.sliceWidget(name) for key, name in _VIEW_NAMES.items()}
+        if any(widget is None for widget in widgets.values()):
+            raise ResliceMeasureError("Chọn bố cục có ba lát cắt Red, Yellow và Green")
+        return widgets
+
+    def _sync_mpr(self, *_args: Any) -> None:
+        if not self.follow.checked:
+            return
+        try:
+            pose = self.step.pose()
+            self.depth.blockSignals(True)
+            try:
+                self.depth.setRange(0.0, pose.length_mm)
+            finally:
+                self.depth.blockSignals(False)
+            bl, warning = self.step.bl_direction()
+            widgets = self._slice_widgets()
+            nodes = {key: widget.mrmlSliceNode() for key, widget in widgets.items()}
+            volume = self.step.volume_node
+            key = (tuple(pose.platform_lps), tuple(pose.axis_lps), tuple(bl) if bl is not None else None,
+                   self.angle.value, self.depth.value, volume, tuple(nodes.values()))
+            if key == self._mpr_key:
+                return
+            planes = implant_mpr(pose.platform_lps, pose.axis_lps, bl,
+                                 angle_deg=self.angle.value, depth_mm=self.depth.value)
+            if not self._views or tuple(row[0] for row in self._views) != tuple(nodes.values()):
+                self._restore_views()
+                self._capture_views(widgets)
+            self.step.apply_mpr(planes, nodes)
+            for _, _, composite, _, volume_id in self._views:
+                if composite.GetBackgroundVolumeID() != volume_id:
+                    composite.SetBackgroundVolumeID(volume_id)
+            self._mpr_key = key
+            self.mpr_status.setText(warning or planes.frame.warning or "")
+        except _GEOMETRY_ERRORS as exc:
+            self._restore_views()
+            self.mpr_status.setText(str(exc))
+
+    def _capture_views(self, widgets: dict[str, Any]) -> None:
+        import vtk  # type: ignore
+
+        volume = self.step.volume_node
+        if volume is None:
+            raise ResliceMeasureError("Chưa có volume CBCT hợp lệ")
+        for widget in widgets.values():
+            node, composite = widget.mrmlSliceNode(), widget.mrmlSliceCompositeNode()
+            old = vtk.vtkMatrix4x4()
+            old.DeepCopy(node.GetSliceToRAS())
+            self._views.append((node, old, composite, composite.GetBackgroundVolumeID(), volume.GetID()))
+
+    def _restore_views(self) -> None:
+        for node, matrix, composite, background, volume_id in self._views:
+            node.GetSliceToRAS().DeepCopy(matrix)
+            node.UpdateMatrices()
+            if composite.GetBackgroundVolumeID() == volume_id:
+                composite.SetBackgroundVolumeID(background)
+        if self._views:
+            self.step.session.last_reslice = None
+        self._views.clear()
+        self._mpr_key = None
+
+    def _place_ruler(self, kind: str) -> None:
+        import slicer  # type: ignore
+
+        label = self._ruler_labels[kind]
+        cls, count, prompt = _RULERS[kind]
+        try:
+            volume_affine_lps(self.step.volume_node)
+        except _GEOMETRY_ERRORS as exc:
+            label.setText(str(exc))
+            return
+        node = self._rulers.get(kind)
+        if node is None or node.GetScene() is None:
+            node = slicer.mrmlScene.AddNewNodeByClass(cls, "ImplantVN " + prompt)
+            self._rulers[kind] = node
+            node.CreateDefaultDisplayNodes()
+            node.SetMaximumNumberOfControlPoints(count)
+            node.SetRequiredNumberOfControlPoints(count)
+            node.SetControlPointLabelFormat("%d")
+            for event in (node.PointModifiedEvent, node.PointPositionDefinedEvent, node.PointPositionUndefinedEvent):
+                node.AddObserver(event, lambda *_, ruler=kind: self._read_ruler(ruler))
+        node.RemoveAllControlPoints()
+        node.SetLastUsedControlPointNumber(0)
+        markups = slicer.modules.markups.logic()
+        markups.SetActiveList(node)
+        label.setText(prompt if markups.StartPlaceMode(True) else "Không mở được chế độ đặt điểm đo")
+
+    def _read_ruler(self, kind: str) -> None:
+        import slicer  # type: ignore
+
+        node = self._rulers[kind]
+        _, count, prompt = _RULERS[kind]
+        if node.GetNumberOfDefinedControlPoints() != count:
+            self._ruler_labels[kind].setText(prompt)
+            return
+        self._stop_placing_ruler(slicer, node)
+        try:
+            volume_affine_lps(self.step.volume_node)
+            points = defined_markup_points_lps(node, count)
+            text = (
+                f"{measure_distance_mm(*points):.3f} mm" if kind == "distance"
+                else f"{measure_angle_deg(*points):.2f} °"
+            )
+        except _GEOMETRY_ERRORS as exc:
+            text = str(exc)
+        self._ruler_labels[kind].setText(text)
+
+    @staticmethod
+    def _stop_placing_ruler(slicer: Any, node: Any) -> None:
+        app_logic = slicer.app.applicationLogic()
+        if app_logic.GetSelectionNode().GetActivePlaceNodeID() == node.GetID():
+            app_logic.GetInteractionNode().SwitchToViewTransformMode()
+
+    def _clear_rulers(self, *_args: Any) -> None:
+        if self._rulers:
+            import slicer  # type: ignore
+
+            for node in self._rulers.values():
+                scene = node.GetScene()
+                if scene is not None:
+                    self._stop_placing_ruler(slicer, node)
+                    scene.RemoveNode(node)
+            self._rulers.clear()
+        for label in self._ruler_labels.values():
+            label.clear()
+
+    def _sample_profile(self, *_args: Any) -> None:
+        import slicer  # type: ignore
+
+        try:
+            pose = self.step.pose()
+            volume = self.step.volume_node
+            affine = volume_affine_lps(volume)
+            report = sample_raw_intensity(
+                slicer.util.arrayFromVolume(volume), affine,
+                pose.platform_lps, pose.axis_lps, np.linspace(0.0, pose.length_mm, 11),
+            )
+            self.profile.setPlainText("\n".join(
+                [report.label] + [f"{depth:.2f} mm   {value:g}"
+                                  for depth, value in zip(report.depths_mm, report.raw_intensity)]
+            ))
+        except _GEOMETRY_ERRORS as exc:
+            self.profile.setPlainText(str(exc))
+
+    def _save_assessment(self, *_args: Any) -> None:
+        payload = {key: combo.currentData for key, combo in self._choices.items()}
+        payload["notes"] = self.notes.toPlainText()
+        try:
+            signed = self.step.save_assessment(payload, actor=self._actor())
+        except (BoneQualityError, WorkflowGateError, ResliceMeasureError) as exc:
+            self.assessment_status.setText(str(exc))
+            return
+        self.assessment_status.setText(f"Đã ký bởi {signed.assessment.assessor}. Cần bác sĩ xác nhận.")
+        if self._on_saved is not None:
+            self._on_saved()
+
+    def dispose(self) -> None:
+        self.step.unbind_editor()
+        self._restore_views()
+        self._clear_rulers()
+
+
+def attach_reslice_measure_panel(
+    shell: Any, layout: Any, *, pose_provider: Callable[[], Any] | None = None,
+) -> ResliceMeasurePanel:
+    """Add to the Step 5 layout; call refresh after editor refresh, dispose on cleanup."""
+    step = register_reslice_measure_step(shell.session, pose_provider=pose_provider)
+    panel = ResliceMeasurePanel(step, shell._actor_id, shell.refresh)
+    layout.addWidget(panel.widget)
+    return panel
