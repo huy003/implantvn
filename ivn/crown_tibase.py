@@ -48,10 +48,10 @@ from ivn.mesh_offset import (
     MAX_PAIR_EVALS_DEFAULT,
     MAX_VOXELS_DEFAULT,
     MeshOffsetError,
-    _band_distance2,
     _closed_manifold_stats,
     iso_surface,
     signed_distance_grid,
+    unsigned_distance_grid,
     validate_closed_mesh,
     vtk_available,
 )
@@ -137,6 +137,7 @@ class CrownTiBaseParams:
     iso_method: Optional[str] = None    # None = tự động (FlyingEdges khi có VTK)
     max_voxels: int = MAX_VOXELS_DEFAULT
     max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT
+    sdf_backend: Optional[str] = None   # A11-08: None = tự động (vtk_band khi có VTK, ngược lại numpy); xem mesh_offset.SDF_BACKENDS
 
     def validate(self) -> None:
         def num(name: str, v: Any) -> float:
@@ -394,7 +395,8 @@ def _section_dist_inside(segs: np.ndarray, xs: np.ndarray, ys: np.ndarray, budge
 
 
 def _chimney_field(tb_v: np.ndarray, tb_f: np.ndarray, z0: float, ztop: float, origin: np.ndarray, s: float, shape,
-                   w: float, max_pair_evals: int) -> np.ndarray:
+                   w: float, max_pair_evals: int, sdf_backend: Optional[str] = None,
+                   used: Optional[list] = None) -> np.ndarray:
     """phi float32 của ống khói (âm = trong), chính xác trong dải ``w`` quanh mặt (xa hơn: giữ ±w)."""
     tri = tb_v[tb_f]
     soup, segs = _clip_below(tri, z0)
@@ -403,13 +405,16 @@ def _chimney_field(tb_v: np.ndarray, tb_f: np.ndarray, z0: float, ztop: float, o
     xs, ys, zs = _axes(origin, s, shape)
     d2d, in2d = _section_dist_inside(segs, xs, ys)
     sd = signed_distance_grid(tb_v, tb_f, origin=origin, shape=shape, spacing_mm=s, band_mm=w, max_voxels=int(np.prod(shape)) + 1,
-                              max_pair_evals=max_pair_evals)
+                              max_pair_evals=max_pair_evals, backend=sdf_backend)
     z = zs[None, None, :]
     inside_lower = (sd.phi < 0.0) & (z <= z0)
+    sd_backend = sd.backend
     del sd
-    d2_soup, _ = _band_distance2(soup, origin, s, shape, w, max_pair_evals)
-    dist = np.sqrt(d2_soup)
-    del d2_soup
+    dist, _, soup_backend = unsigned_distance_grid(soup.reshape(-1, 3), np.arange(soup.shape[0] * 3, dtype=np.int64).reshape(-1, 3),
+                                                   origin=origin, shape=shape, spacing_mm=s, band_mm=w, backend=sdf_backend, max_pair_evals=max_pair_evals)
+    if used is not None:
+        used.extend([sd_backend, soup_backend])
+    dist = dist.astype(np.float32)
     dz = np.maximum(np.maximum(z0 - z, z - ztop), 0.0)
     dwall = np.sqrt(d2d[:, :, None] ** 2 + dz ** 2).astype(np.float32)
     np.minimum(dist, dwall, out=dist)
@@ -713,7 +718,8 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
 
     t = time.perf_counter()
     try:
-        phi_ch = _chimney_field(tv_l, tf, z0, ztop, origin, s, shape, w, params.max_pair_evals)
+        sdf_used: list = []
+        phi_ch = _chimney_field(tv_l, tf, z0, ztop, origin, s, shape, w, params.max_pair_evals, params.sdf_backend, sdf_used)
     except MeshOffsetError as exc:
         raise CrownTiBaseError(f"ống khói: {exc}") from exc
     timings["chimney_field"] = time.perf_counter() - t
@@ -734,8 +740,11 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
     if params.backend == "sdf":
         t = time.perf_counter()
         try:
-            phi_crown = signed_distance_grid(cv_l, cf, origin=origin, shape=shape, spacing_mm=s, band_mm=3.0 * s,
-                                             max_voxels=params.max_voxels, max_pair_evals=params.max_pair_evals).phi
+            sdg_crown = signed_distance_grid(cv_l, cf, origin=origin, shape=shape, spacing_mm=s, band_mm=3.0 * s,
+                                             max_voxels=params.max_voxels, max_pair_evals=params.max_pair_evals,
+                                             backend=params.sdf_backend)
+            phi_crown = sdg_crown.phi
+            sdf_used.append(sdg_crown.backend)
         except MeshOffsetError as exc:
             raise CrownTiBaseError(f"SDF mão: {exc}") from exc
         timings["crown_sdf"] = time.perf_counter() - t
@@ -850,6 +859,8 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
     if ncomp > 1:
         warnings.append(f"n_components={ncomp}: kết quả nhiều thành phần (cần bác sĩ duyệt)")
     verification.update({"closed": closed, "euler": euler, "n_components": ncomp})
+    if params.backend == "sdf":
+        verification["sdf_backend"] = ",".join(sorted(set(sdf_used)))  # provenance (A11-08)
     timings["total"] = time.perf_counter() - t_all
     return CrownTiBaseResult(
         vertices_lps=wld(verts_l), faces=np.asarray(faces, dtype=np.int64), backend=params.backend, iso_method=iso_name,

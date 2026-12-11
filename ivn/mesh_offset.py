@@ -53,6 +53,10 @@ __all__ = [
     "closest_point_on_triangles",
     "MAX_VOXELS_DEFAULT",
     "MAX_PAIR_EVALS_DEFAULT",
+    "SDF_BACKENDS",
+    "VTK_FULL_MAX_NODES",
+    "resolve_sdf_backend",
+    "unsigned_distance_grid",
 ]
 
 # Giới hạn tài nguyên (không phải ngưỡng lâm sàng).
@@ -68,6 +72,10 @@ _TIE_EPS = 1e-6  # (theo bước lưới) đẩy phi == iso sang phía ngoài đ
 
 
 _LOG = logging.getLogger("ivn.mesh_offset")
+# A11-08: backend tính trường SDF. "numpy" = Ericson + số quấn (baseline, luôn có); "vtk_band" = |d| chính xác bằng
+# vtkImplicitPolyDataDistance + vtkSampleFunction (đa luồng) CHỈ trên khối nút trong dải; "vtk_full" = cả lưới một lần.
+# Dấu luôn là số quấn 3 trục (cùng kiểm fail-closed) nên mọi backend cho cùng dấu/ngoại lệ.
+SDF_BACKENDS = ("numpy", "vtk_band", "vtk_full")
 ISO_METHODS = ("flying_edges", "marching_tets")
 _WARNED_NO_VTK = False
 
@@ -93,6 +101,7 @@ class MeshOffsetResult:
     signed_volume_mm3: float
     n_degenerate_faces: int         # mặt diện tích ~0 (giữ nguyên, không xóa để không mở lỗ)
     iso_method: str = "marching_tets"  # provenance: backend trích iso thực sự đã dùng ("flying_edges" | "marching_tets")
+    sdf_backend: str = "numpy"         # provenance: backend SDF thực sự đã dùng (A11-08; xem SDF_BACKENDS)
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +577,84 @@ def _signed_field(tri, origin, s, shape, w, max_pair_evals):
     return phi, n_band
 
 
+def resolve_sdf_backend(backend: Optional[str], n_nodes: Optional[int] = None) -> str:
+    """``None``/``"auto"`` -> khi VTK import được (runtime Slicer): ``"vtk_full"`` nếu lưới nhỏ (``n_nodes`` <= ``VTK_FULL_MAX_NODES``,
+    đo A11-08: mặt nạ dải không đáng chi phí), ngược lại ``"vtk_band"``; không có VTK -> ``"numpy"``. Backend tường minh
+    không có VTK -> ``MeshOffsetError`` (không rơi âm thầm). Kết quả luôn mang nhãn backend đã dùng."""
+    if backend is None or backend == "auto":
+        from ivn import sdf_vtk
+        if sdf_vtk.available():
+            return "vtk_full" if (n_nodes is not None and int(n_nodes) <= VTK_FULL_MAX_NODES) else "vtk_band"
+        global _WARNED_NO_VTK_SDF
+        if not _WARNED_NO_VTK_SDF:
+            _WARNED_NO_VTK_SDF = True
+            _LOG.warning("vtk không có: SDF rơi về numpy (provenance 'numpy')")
+        return "numpy"
+    if backend not in SDF_BACKENDS:
+        raise MeshOffsetError(f"sdf backend không hợp lệ: {backend!r}; chọn None/'auto' hoặc một trong {SDF_BACKENDS}")
+    if backend != "numpy":
+        from ivn import sdf_vtk
+        if not sdf_vtk.available():
+            raise MeshOffsetError(f"sdf backend {backend!r} cần vtk (có trong runtime Slicer); vtk không import được")
+    return backend
+
+
+VTK_FULL_MAX_NODES = 400_000  # lưới nhỏ hơn: cả lưới một lần vtkSampleFunction nhanh hơn mặt nạ + khối (đo A11-08)
+_WARNED_NO_VTK_SDF = False
+
+
+def _vtk_abs_distance(v, f, origin, s, shape, w, backend):
+    """|d| float32 (chặn ở w) bằng VTK; trả ``(d, số nút đã đánh giá)``."""
+    from ivn import sdf_vtk
+    try:
+        if backend == "vtk_full":
+            d = sdf_vtk.ipd_full_distance(v, f, origin, s, shape, w)
+            return d, int(d.size)
+        v2, f2 = sdf_vtk.refine_long_triangles(v, f, max(_VTK_MASK_EDGE_MM, 2.0 * s))
+        mask = sdf_vtk.near_mask(v2, f2, origin, s, shape, w)
+        return sdf_vtk.ipd_block_distance(v, f, origin, s, shape, w, mask)
+    except sdf_vtk.SdfBackendError as exc:
+        raise MeshOffsetError(f"sdf backend {backend}: {exc}") from exc
+
+
+_VTK_MASK_EDGE_MM = 1.0  # cạnh tối đa (mm; tối thiểu 2*spacing) của mẫu lập mặt nạ dải (chia đôi tam giác dài; không đổi khoảng cách)
+
+
+def _signed_field_ex(v, f, origin, s, shape, w, max_pair_evals, backend="numpy"):
+    """Như ``_signed_field`` nhưng chọn backend; trả ``(phi, n_band, backend_đã_dùng)``. ``v``,``f`` đã qua ``_check_closed_mesh``."""
+    backend = resolve_sdf_backend(backend, int(np.prod(shape, dtype=np.int64)))
+    tri = v[f]
+    if backend == "numpy":
+        phi, n_band = _signed_field(tri, origin, s, shape, w, max_pair_evals)
+        return phi, n_band, "numpy"
+    d, _ = _vtk_abs_distance(v, f, origin, s, shape, w, backend)
+    # chặn xa: nút xa hơn w giữ đúng w (cùng hợp đồng numpy: d2 < w2 là "trong dải")
+    n_band = int(np.count_nonzero(d < np.float32(w)))
+    d2 = d * d
+    inside = _inside_by_winding(tri, origin, s, shape, d2)
+    phi = d.copy()
+    phi[inside] *= -1.0
+    return phi, n_band, backend
+
+
+def unsigned_distance_grid(vertices: Any, faces: Any, *, origin: Any, shape: Any, spacing_mm: float, band_mm: float,
+                           backend: Optional[str] = None, max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT):
+    """|d| (float32, chặn ở ``band_mm``) tới mesh BẤT KỲ (kể cả hở) trên lưới đều; trả ``(d, n_band, backend_đã_dùng)``.
+    Dùng cho trường vỏ không dấu trên IOS hở (benchmark A11-05). Không kiểm mesh kín; không có dấu."""
+    s = _scalar(spacing_mm, "spacing_mm")
+    w = _scalar(band_mm, "band_mm")
+    o = np.asarray(origin, dtype=np.float64).reshape(3)
+    sh = tuple(int(x) for x in shape)
+    v = np.asarray(vertices, dtype=np.float64)
+    f = np.asarray(faces, dtype=np.int64)
+    b = resolve_sdf_backend(backend, int(np.prod(sh, dtype=np.int64)))
+    if b == "numpy":
+        d2, n_band = _band_distance2(v[f], o, s, sh, w, int(max_pair_evals))
+        return np.sqrt(d2.astype(np.float64)).astype(np.float32), n_band, "numpy"
+    d, _ = _vtk_abs_distance(v, f, o, s, sh, w, b)
+    return d, int(np.count_nonzero(d < np.float32(w))), b
+
+
 @dataclass(frozen=True)
 class IsoSurfaceResult:
     vertices: np.ndarray   # (V, 3) float64, hệ lưới (gốc ``origin``)
@@ -733,6 +820,7 @@ class SignedDistanceGrid:
     spacing_mm: float
     band_mm: float
     n_band_voxels: int
+    backend: str = "numpy"          # provenance: backend SDF thực sự đã dùng (A11-08)
 
 
 def signed_distance_grid(
@@ -745,12 +833,16 @@ def signed_distance_grid(
     band_mm: float,
     max_voxels: int = MAX_VOXELS_DEFAULT,
     max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT,
+    backend: Optional[str] = None,
 ) -> SignedDistanceGrid:
     """SDF của mesh kín trên lưới đều tùy ý (gốc ``origin``, ``shape`` nút, bước ``spacing_mm``).
 
     Cùng lõi với :func:`offset_mesh` (khoảng cách chính xác tới tam giác trong ``band_mm`` + dấu bằng số quấn
     3 trục). Nút xa mặt hơn ``band_mm`` nhận ±band_mm. Lưới có thể chỉ phủ một phần mesh (số quấn vẫn đúng vì
     dùng toàn bộ tam giác). Fail closed như ``offset_mesh``.
+
+    ``backend`` (A11-08): ``None``/``"auto"`` = ``vtk_band`` khi VTK import được, ngược lại ``numpy``; hoặc một trong
+    ``SDF_BACKENDS``. Dấu luôn là số quấn 3 trục; backend đã dùng nằm ở ``SignedDistanceGrid.backend``.
     """
     s = _scalar(spacing_mm, "spacing_mm")
     w = _scalar(band_mm, "band_mm")
@@ -773,8 +865,8 @@ def signed_distance_grid(
     if n_vox > float(max_voxels):
         raise MeshOffsetError(f"lưới {n_vox:.3g} nút vượt giới hạn bộ nhớ {int(max_voxels)}: tăng spacing_mm")
     v, f, _, _ = _check_closed_mesh(vertices, faces)
-    phi, n_band = _signed_field(v[f], o, s, sh, w, int(max_pair_evals))
-    return SignedDistanceGrid(phi, (float(o[0]), float(o[1]), float(o[2])), s, w, n_band)
+    phi, n_band, used = _signed_field_ex(v, f, o, s, sh, w, int(max_pair_evals), backend)
+    return SignedDistanceGrid(phi, (float(o[0]), float(o[1]), float(o[2])), s, w, n_band, used)
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +883,7 @@ def offset_mesh(
     max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT,
     verify: bool = True,
     iso_method: Optional[str] = None,
+    sdf_backend: Optional[str] = None,
 ) -> MeshOffsetResult:
     """Offset mesh kín một khoảng ``offset_mm`` (>0 nở ra; <0 co vào khi ``allow_negative``).
 
@@ -802,6 +895,8 @@ def offset_mesh(
 
     ``iso_method``: backend trích iso (xem :func:`iso_surface`); ``None`` = tự động (FlyingEdges khi có VTK).
     Backend thực sự đã dùng nằm ở ``MeshOffsetResult.iso_method``.
+    ``sdf_backend``: backend trường SDF (``None`` = tự động: ``vtk_band`` khi có VTK, ngược lại ``numpy``); đã dùng ở
+    ``MeshOffsetResult.sdf_backend``.
     """
     d = _scalar(offset_mm, "offset_mm")
     s = _scalar(spacing_mm, "spacing_mm")
@@ -834,7 +929,7 @@ def offset_mesh(
     origin = lo.astype(np.float64)
     tri = v[f]
 
-    phi, n_band = _signed_field(tri, origin, s, shape, w, int(max_pair_evals))
+    phi, n_band, sdf_used = _signed_field_ex(v, f, origin, s, shape, w, int(max_pair_evals), sdf_backend)
     phi -= np.float32(d)
     iso = iso_surface(
         phi, s, origin,
@@ -873,4 +968,5 @@ def offset_mesh(
         signed_volume_mm3=out_vol,
         n_degenerate_faces=n_degen,
         iso_method=iso.method,
+        sdf_backend=sdf_used,
     )
