@@ -180,6 +180,107 @@ class _Occluder:
         return res
 
 
+
+# ------------------------------------------------------------------ VTK C++ backend (A11-18)
+
+_BACKENDS = ("auto", "vtk", "numpy")
+
+
+def vtk_available() -> bool:
+    """VTK C++ (runtime Slicer) có import được không (``vtkStaticCellLocator`` + ``vtkPolyData``)."""
+    try:
+        from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator  # noqa: F401
+        from vtkmodules.vtkCommonDataModel import vtkPolyData  # noqa: F401
+    except Exception:  # noqa: BLE001 - thiếu gói/thư viện native = không có VTK
+        return False
+    return True
+
+
+def _resolve_backend(backend: str) -> str:
+    if backend not in _BACKENDS:
+        raise InsertionError("backend: một trong %s" % (_BACKENDS,))
+    if backend == "numpy":
+        return "numpy"
+    if vtk_available():
+        return "vtk"
+    if backend == "vtk":
+        raise InsertionError("backend='vtk' nhưng không import được vtk (chỉ có trong runtime Slicer)")
+    return "numpy"
+
+
+class _VtkLocator:
+    """``vtkStaticCellLocator`` trên lưới (dựng MỘT lần, dùng lại cho mọi hướng/bước)."""
+
+    def __init__(self, V: np.ndarray, F: np.ndarray):
+        from vtkmodules.util import numpy_support as ns
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData, vtkStaticCellLocator
+        poly = vtkPolyData()
+        pts = vtkPoints()
+        pts.SetData(ns.numpy_to_vtk(np.ascontiguousarray(V, dtype=np.float64), deep=True))
+        poly.SetPoints(pts)
+        conn = np.hstack([np.full((len(F), 1), 3, dtype=np.int64), np.asarray(F, dtype=np.int64)]).ravel()
+        ca = vtkCellArray()
+        ca.ImportLegacyFormat(ns.numpy_to_vtkIdTypeArray(conn, deep=True))
+        poly.SetPolys(ca)
+        self._poly = poly                         # giữ tham chiếu
+        loc = vtkStaticCellLocator()
+        loc.SetDataSet(poly)
+        loc.AutomaticOn()
+        loc.SetNumberOfCellsPerNode(8)
+        loc.BuildLocator()
+        self.loc = loc
+        self.diag = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))) * 1.05 + 1.0
+
+
+class _VtkOccluder:
+    """Cùng giao diện :class:`_Occluder` (``occluded(P)``): tia theo r từ P + eps*r, có trúng tam giác nào không.
+
+    Tương đương định nghĩa NumPy (trúng ở độ cao > eps phía trên P); khác biệt duy nhất là dung sai chạm cạnh/đỉnh
+    của VTK (không làm thay đổi kết quả với lưới đa tạp kín vì 5 tia thăm dò đã loại bóng sượt)."""
+
+    def __init__(self, vloc: _VtkLocator, r: np.ndarray, eps: float):
+        self.vloc, self.r, self.eps = vloc, r, eps
+        self.u, self.v = _frame(r)
+
+    def _hit(self, P: np.ndarray) -> np.ndarray:
+        loc = self.vloc.loc
+        r, eps, L = self.r, self.eps, self.vloc.diag
+        n = len(P)
+        out = np.zeros(n, bool)
+        p1 = (P + eps * r).tolist()
+        p2 = (P + L * r).tolist()
+        tol = 1e-9
+        from vtkmodules.vtkCommonCore import reference
+        t, sub, cid = reference(0.0), reference(0), reference(0)
+        x = [0.0, 0.0, 0.0]
+        pc = [0.0, 0.0, 0.0]
+        isect = loc.IntersectWithLine
+        for i in range(n):
+            if isect(p1[i], p2[i], tol, t, x, pc, sub, cid):
+                out[i] = True
+        return out
+
+    def occluded(self, P: np.ndarray) -> np.ndarray:
+        P = np.asarray(P, float)
+        res = self._hit(P)
+        for du, dv in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            idx = np.nonzero(res)[0]
+            if idx.size == 0:
+                break
+            q = P[idx] + self.eps * (du * self.u + dv * self.v)
+            res[idx] = self._hit(q)
+        return res
+
+
+def _make_occluder(V: np.ndarray, F: np.ndarray, r: np.ndarray, eps: float, backend: str, vloc=None):
+    """Trả (occluder, tên backend thực dùng). ``vloc`` = ``_VtkLocator`` dùng lại (tùy chọn)."""
+    be = _resolve_backend(backend)
+    if be == "vtk":
+        return _VtkOccluder(vloc if vloc is not None else _VtkLocator(V, F), r, eps), "vtk"
+    return _Occluder(V, F, r, eps), "numpy"
+
+
 # ------------------------------------------------------------------ public
 
 
@@ -189,6 +290,7 @@ class UndercutMap:
     depth_mm: Optional[np.ndarray]       # (nV,) float; 0 cho đỉnh không undercut, NaN = không tính được; None nếu không yêu cầu
     direction: Tuple[float, float, float]
     eps: float
+    backend: str = "numpy"             # backend tia thực dùng: "vtk" (C++ Slicer) | "numpy"
 
 
 def _vertex_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
@@ -201,17 +303,19 @@ def _vertex_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
 
 
 def undercut_map(mesh: Any, direction: Any, eps: float, *, depth_cap_mm: Optional[float] = None,
-                 depth_resolution_mm: Optional[float] = None, depth_steps: int = 64) -> UndercutMap:
+                 depth_resolution_mm: Optional[float] = None, depth_steps: int = 64,
+                 backend: str = "auto") -> UndercutMap:
     """Bool undercut mỗi đỉnh theo hướng lắp ``direction`` (xem quy ước ở đầu file) + độ sâu tùy chọn.
 
     ``eps`` (mm, > 0): bỏ qua va chạm gần hơn eps (tự trúng mặt kề) và là bán kính tia thăm dò.
     ``depth_cap_mm``/``depth_resolution_mm`` (cùng có hoặc cùng không): bật độ sâu ngang tối đa/độ phân giải.
+    ``backend``: "auto" (VTK C++ nếu có, rồi NumPy), "vtk" (lỗi nếu thiếu), "numpy" (ép NumPy).
     """
     V, F = _mesh(mesh)
     d = _unit(direction, "direction")
     e = _pos(eps, "eps")
     _check_closed_outward(V, F)
-    occ = _Occluder(V, F, -d, e)
+    occ, used = _make_occluder(V, F, -d, e, backend)
     under = occ.occluded(V)
     depth = None
     if (depth_cap_mm is None) != (depth_resolution_mm is None):
@@ -219,7 +323,7 @@ def undercut_map(mesh: Any, direction: Any, eps: float, *, depth_cap_mm: Optiona
     if depth_cap_mm is not None:
         depth = _depth(V, F, d, occ, under, _pos(depth_cap_mm, "depth_cap_mm"),
                        _pos(depth_resolution_mm, "depth_resolution_mm"), int(depth_steps))
-    return UndercutMap(under, depth, (float(d[0]), float(d[1]), float(d[2])), e)
+    return UndercutMap(under, depth, (float(d[0]), float(d[1]), float(d[2])), e, used)
 
 
 def _depth(V, F, d, occ, under, cap, res, steps) -> np.ndarray:
@@ -276,6 +380,7 @@ class InsertionCheck:
     z_component: float = float("nan")
     status: str = "UNKNOWN"         # kết luận: "PASS" | "FAIL" | "UNKNOWN"
     passed: bool = False            # True <=> status == "PASS" (UNKNOWN không bao giờ là PASS)
+    backend: str = "numpy"          # A11-18: backend tia thực dùng ("vtk" | "numpy")
 
 
 @dataclass(frozen=True)
@@ -363,7 +468,7 @@ def _mask(V, F, region_faces, footprint) -> np.ndarray:
     return m
 
 
-def _face_undercut_area(V, F, d, eps, mask) -> Tuple[float, float]:
+def _face_undercut_area(V, F, d, eps, mask, backend: str = "auto", vloc=None) -> Tuple[float, float, str]:
     cen, area, _ = _face_geom(V, F)
     if not np.all(np.isfinite(area)):
         raise InsertionError("diện tích mặt không hữu hạn")
@@ -371,12 +476,12 @@ def _face_undercut_area(V, F, d, eps, mask) -> Tuple[float, float]:
     tot = float(area[sel].sum())
     if tot <= 0.0:
         raise InsertionError("vùng phủ rỗng hoặc diện tích 0 (không tính được tỉ lệ)")
-    occ = _Occluder(V, F, -d, eps)
+    occ, used = _make_occluder(V, F, -d, eps, backend, vloc)
     u = occ.occluded(cen[sel])
-    return float(area[sel][u].sum()), tot
+    return float(area[sel][u].sum()), tot, used
 
 
-def _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint):
+def _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint, backend="auto"):
     V, F = _mesh(mesh)
     d = _unit(direction, "direction")
     e = _pos(eps, "eps")
@@ -385,23 +490,26 @@ def _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footp
         raise InsertionError("max_undercut_fraction phải trong [0, 1]")
     _check_closed_outward(V, F)
     mask = _mask(V, F, region_faces, footprint)
-    ua, tot = _face_undercut_area(V, F, d, e, mask)
+    ua, tot, used = _face_undercut_area(V, F, d, e, mask, backend)
     fr = ua / tot
-    return d, ua, tot, fr, mx, int(mask.sum())
+    return d, ua, tot, fr, mx, int(mask.sum()), used
 
 
 def insertion_direction_check_ratio_only(mesh: Any, direction: Any, *, eps: float, max_undercut_fraction: float,
-                                         region_faces: Any = None, footprint: Any = None) -> InsertionCheck:
+                                         region_faces: Any = None, footprint: Any = None,
+                                         backend: str = "auto") -> InsertionCheck:
     """Biến thể ImplantVN cũ (đo hình học, KHÔNG kiểm dấu theo hàm): ``passed`` <=> fraction <= ngưỡng.
     ``sign_status`` = "UNKNOWN" và ``status`` = "PASS"/"FAIL" chỉ theo tỉ lệ. Giữ để đối chứng với biến thể mặc định."""
-    d, ua, tot, fr, mx, n = _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint)
+    d, ua, tot, fr, mx, n, used = _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint,
+                                              backend)
     ok = bool(fr <= mx)
     return InsertionCheck(ua, tot, fr, mx, ok, n, (float(d[0]), float(d[1]), float(d[2])),
-                          "UNKNOWN", None, float(d[2]), "PASS" if ok else "FAIL", ok)
+                          "UNKNOWN", None, float(d[2]), "PASS" if ok else "FAIL", ok, used)
 
 
 def insertion_direction_check(mesh: Any, direction: Any, *, eps: float, max_undercut_fraction: float,
-                              jaw: Any = None, region_faces: Any = None, footprint: Any = None) -> InsertionCheck:
+                              jaw: Any = None, region_faces: Any = None, footprint: Any = None,
+                              backend: str = "auto") -> InsertionCheck:
     """Hiệu lực hướng lắp = kiểm dấu z theo hàm (BSR, :func:`insertion_direction_sign_check`) VÀ tỉ lệ diện tích undercut
     (ImplantVN, bổ sung).
 
@@ -410,7 +518,8 @@ def insertion_direction_check(mesh: Any, direction: Any, *, eps: float, max_unde
     dấu PASS -> PASS <=> fraction <= ngưỡng. Vùng rỗng -> lỗi. Biến thể chỉ-tỉ-lệ cũ:
     :func:`insertion_direction_check_ratio_only`.
     """
-    d, ua, tot, fr, mx, n = _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint)
+    d, ua, tot, fr, mx, n, used = _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint,
+                                              backend)
     sg = insertion_direction_sign_check(d, jaw)
     ratio_ok = bool(fr <= mx)
     if sg.status == "FAIL":
@@ -420,7 +529,7 @@ def insertion_direction_check(mesh: Any, direction: Any, *, eps: float, max_unde
     else:
         status = "PASS" if ratio_ok else "FAIL"
     return InsertionCheck(ua, tot, fr, mx, ratio_ok, n, (float(d[0]), float(d[1]), float(d[2])),
-                          sg.status, sg.jaw, sg.z_component, status, status == "PASS")
+                          sg.status, sg.jaw, sg.z_component, status, status == "PASS", used)
 
 
 @dataclass(frozen=True)
@@ -433,7 +542,7 @@ class DirectionSearchResult:
 
 def search_insertion_direction(mesh: Any, center_direction: Any, *, eps: float, max_tilt_deg: float,
                                n_rings: int, n_azimuth: int, region_faces: Any = None,
-                               footprint: Any = None) -> DirectionSearchResult:
+                               footprint: Any = None, backend: str = "auto") -> DirectionSearchResult:
     """(Tùy chọn, mặc định KHÔNG gọi) Lưới nón quanh ``center_direction`` (vd. trục trung bình các implant):
     tâm + ``n_rings`` vòng nghiêng k*max/n_rings, mỗi vòng ``n_azimuth`` hướng. Chọn tỉ lệ undercut nhỏ nhất;
     hòa (<= 1e-12 tương đối) -> nghiêng nhỏ hơn. Tìm trên lưới rời rạc, KHÔNG bảo đảm tối ưu toàn cục."""
@@ -457,8 +566,9 @@ def search_insertion_direction(mesh: Any, center_direction: Any, *, eps: float, 
             dd = math.cos(th) * c + math.sin(th) * (math.cos(ph) * u + math.sin(ph) * v)
             cand.append((dd / np.linalg.norm(dd), math.degrees(th)))
     rows = []
+    vloc = _VtkLocator(V, F) if _resolve_backend(backend) == "vtk" else None   # dựng locator MỘT lần cho mọi hướng
     for dd, tilt in cand:
-        ua, tot = _face_undercut_area(V, F, dd, e, mask)
+        ua, tot, _ = _face_undercut_area(V, F, dd, e, mask, backend, vloc)
         rows.append(((float(dd[0]), float(dd[1]), float(dd[2])), ua / tot, tilt))
     best = min(rows, key=lambda r: (round(r[1], 12), r[2]))
     return DirectionSearchResult(best[0], best[1], best[2], tuple(rows))
