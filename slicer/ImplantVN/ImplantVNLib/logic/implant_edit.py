@@ -29,6 +29,7 @@ import numpy as np
 from ivn.decision.adapter import AdapterError, AdapterMeasurementConfig, build_candidate
 from ivn.decision.constraints import check as check_constraint
 from ivn.decision.model import Candidate, DecisionError, ImplantPlan
+from ivn.frames import FrameError, assert_rigid
 from ivn.geom.batch import surface_containment_ratio
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
@@ -47,6 +48,8 @@ ARTIFACT_ID = "implant_candidates"
 STEP_INDEX = 7
 LABEL_MANUAL_EDIT_VI = "bác sĩ chỉnh tay"
 LABEL_AI_RESTORE_VI = "khôi phục đề xuất AI"
+LABEL_SEED_RESTORE_VI = "khôi phục vị trí ban đầu (L8)"
+ESTIMATED_POSE_VI = "ESTIMATED / CHƯA DUYỆT"
 RBH_MANUAL_VI = "bác sĩ đo tay xác nhận"
 DEFAULT_DEBOUNCE_MS = 350
 
@@ -212,12 +215,25 @@ def apply_transform(m_lps: np.ndarray, base: EditPose) -> EditPose:
     m = np.asarray(m_lps, dtype=float)
     if m.shape != (4, 4) or not np.all(np.isfinite(m)):
         raise PlacementEditError("Ma trận biến đổi phải là 4x4 hữu hạn")
+    try:
+        assert_rigid(m, name="implant_edit")
+    except FrameError as exc:
+        raise PlacementEditError(f"Biến đổi không cứng: {exc}") from exc
     rot = m[:3, :3]
-    if not np.allclose(rot.T @ rot, np.eye(3), atol=1e-4) or abs(np.linalg.det(rot) - 1.0) > 1e-4:
-        raise PlacementEditError("Biến đổi không cứng (có scale/shear): từ chối")
     plat = rot @ np.asarray(base.platform_lps) + m[:3, 3]
     axis = rot @ np.asarray(base.axis_lps)
     return base.replaced(platform_lps=tuple(float(x) for x in plat), axis_lps=tuple(float(x) for x in axis))
+
+
+def estimated_view_pose(bundle: Any) -> EditPose:
+    """Đặt mô hình xem thử tại tâm voxel của CBCT, dùng kích thước minh họa của ô nhập L8."""
+    center_ijk = (np.asarray(bundle.volume_data.shape[::-1], dtype=float) - 1.0) / 2.0
+    affine = np.asarray(bundle.volume_affine_lps, dtype=float)
+    if center_ijk.shape != (3,) or np.any(center_ijk < 0) or affine.shape != (4, 4):
+        raise PlacementEditError("Chưa xác định được tâm thể tích CBCT")
+    center_lps = affine[:3, :3] @ center_ijk + affine[:3, 3]
+    axis = (0.0, 0.0, -1.0 if bundle.pathway == "mandible" else 1.0)
+    return EditPose(tuple(center_lps), axis, 4.0, 10.0)
 
 
 # ---------------------------------------------------------------------------
@@ -319,10 +335,11 @@ class EditContext:
     notes: List[str] = field(default_factory=list)
 
     @classmethod
-    def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None) -> "EditContext":
+    def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None,
+                    *, preview_only: bool = False) -> "EditContext":
         """Dựng từ ``DemoCaseBundle``; tham số đo lấy từ ``bundle.measurement_params`` (config đã duyệt)."""
         if getattr(bundle, "is_real", False):
-            return cls._from_real_bundle(bundle, catalog, approved)
+            return cls._from_real_bundle(bundle, catalog, approved, preview_only=preview_only)
         affine = np.asarray(bundle.volume_affine_lps, dtype=float)
         data = np.asarray(bundle.volume_data, dtype=np.float32)
         spacing = tuple(float(np.linalg.norm(affine[:3, i])) for i in range(3))
@@ -353,15 +370,19 @@ class EditContext:
         return ctx
 
     @classmethod
-    def _from_real_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None) -> "EditContext":
+    def _from_real_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None,
+                         *, preview_only: bool = False) -> "EditContext":
         """Ca THẬT: mask AI nháp; error_budget_mm / min_wall_mm / ràng buộc CHỈ lấy từ giá trị bác sĩ đã duyệt
         (``approved`` = ``real_unlock.ApprovedValues``). Thiếu thì giữ None/() -> số an toàn UNKNOWN, không đoán."""
-        if not getattr(bundle, "masks", None):
+        if not preview_only and not getattr(bundle, "masks", None):
             raise PlacementEditError("Ca thật chưa có phân đoạn (chạy scripts/run_real_segmentation.py)")
         affine = np.asarray(bundle.volume_affine_lps, dtype=float)
         spacing = tuple(float(np.linalg.norm(affine[:3, i])) for i in range(3))
-        vol = Volume(data=np.asarray(bundle.volume_data, dtype=np.float32), affine=affine, spacing=spacing,
+        vol = Volume(data=np.asarray(bundle.volume_data, dtype=None if preview_only else np.float32),
+                     affine=affine, spacing=spacing,
                      series_uid="ivn-edit-real", provenance={})
+        if preview_only:
+            return cls(vol, {}, None, (), str(bundle.pathway), None, None, None)
         bone_key = "mandible" if bundle.pathway == "mandible" else "maxilla_skull"
         masks: Dict[str, LabelMap] = {}
         for src, dst in ((bone_key, "bone"), ("mandibular_canal", "mandibular_canal")):
@@ -694,11 +715,15 @@ class PlacementEditor:
         delay_ms: int = DEFAULT_DEBOUNCE_MS,
         on_change: Optional[Callable[[], None]] = None,
         on_commit: Optional[Callable[[EditPose], None]] = None,
+        preview_only: bool = False,
+        initial_pose_is_ai: bool = True,
     ) -> None:
         self.ctx = ctx
         self.gate = gate
         self.ai_pose = ai_pose
         self.scene = scene
+        self.preview_only = preview_only
+        self._initial_pose_is_ai = initial_pose_is_ai
         self._actor_provider = actor_provider
         self._step_available = step_available
         self._on_change = on_change
@@ -711,11 +736,20 @@ class PlacementEditor:
         self.report_pose: Optional[EditPose] = None
         self.last_error: str = ""
         self._debounce = Debouncer(self._settle, delay_ms, timer_factory)
-        if scene is not None:
-            scene.attach(self)
-            scene.show_pose(ai_pose, rebuild=True)
-        self.last_report = evaluate_pose(ctx, ai_pose)
+        self.last_report = self._evaluate(ai_pose)
         self.report_pose = ai_pose
+        if scene is not None:
+            try:
+                scene.attach(self)
+                scene.show_pose(ai_pose, rebuild=True)
+            except Exception:
+                scene.dispose()
+                raise
+
+    def _evaluate(self, pose: EditPose) -> SafetyReport:
+        if self.preview_only:
+            return SafetyReport((), UNKNOWN, {}, {})
+        return evaluate_pose(self.ctx, pose)
 
     # --- trạng thái ---------------------------------------------------
     @property
@@ -742,6 +776,8 @@ class PlacementEditor:
         """Lý do KHÔNG được chỉnh (None = được). Fail closed: cần bác sĩ có mã và Bước 7 đã mở khóa."""
         if not self._step_available(STEP_INDEX):
             return "Bước 7 đang khóa: duyệt các bước trước (1-6) rồi mới chỉnh implant"
+        if self.preview_only:
+            return None
         try:
             from .workflow_gate import assert_human_clinician
 
@@ -752,6 +788,8 @@ class PlacementEditor:
 
     def approval_blocker(self) -> Optional[str]:
         """Lý do chặn nút 'Duyệt' Bước 7 (None = không chặn). FAIL hoặc chưa kiểm xong -> chặn."""
+        if self.preview_only:
+            return "Cần bác sĩ xác nhận mốc L8 ở Bước 5."
         if self.pending or not self.report_is_current:
             return "Kiểm tra an toàn sau chỉnh tay chưa chạy xong: chờ kết quả rồi mới duyệt"
         if self.last_report is not None and self.last_report.verdict == FAIL and self.is_edited:
@@ -765,7 +803,7 @@ class PlacementEditor:
             self.last_error = reason
             raise PlacementEditError(reason)
         self.last_error = ""
-        return self._actor_provider().strip()
+        return "" if self.preview_only else self._actor_provider().strip()
 
     def _apply(self, new_pose: EditPose, *, from_scene: bool = False, rebuild: bool = False) -> None:
         self._require_allowed()
@@ -820,7 +858,7 @@ class PlacementEditor:
 
     def _settle(self) -> None:
         pose = self.current_pose
-        self.last_report = evaluate_pose(self.ctx, pose)
+        self.last_report = self._evaluate(pose)
         self.report_pose = pose
         if not pose.same_as(self._committed):
             self._commit(pose, self.last_report)
@@ -830,15 +868,16 @@ class PlacementEditor:
     def _commit(self, pose: EditPose, report: SafetyReport) -> None:
         actor = self._require_allowed()
         restored = pose.same_as(self.ai_pose)
-        if restored:
+        if self.preview_only:
+            self._record_pose(pose)
+            return
+        if restored and self._initial_pose_is_ai:
             self.gate.record_ai_restore(ARTIFACT_ID, actor)
             label = LABEL_AI_RESTORE_VI
         else:
-            self.gate.record_placement_edit(ARTIFACT_ID, actor, note=LABEL_MANUAL_EDIT_VI)
-            label = LABEL_MANUAL_EDIT_VI
-        self._committed = pose
-        if self._history[-1] is not pose and not self._history[-1].same_as(pose):
-            self._history.append(pose)
+            label = LABEL_SEED_RESTORE_VI if restored else LABEL_MANUAL_EDIT_VI
+            self.gate.record_placement_edit(ARTIFACT_ID, actor, note=label)
+        self._record_pose(pose)
         self.ledger.append(
             EditLedgerEntry(
                 version=self.gate.graph.a[ARTIFACT_ID].version,
@@ -852,6 +891,11 @@ class PlacementEditor:
         if self._on_commit is not None:
             self._on_commit(pose)
 
+    def _record_pose(self, pose: EditPose) -> None:
+        self._committed = pose
+        if not self._history[-1].same_as(pose):
+            self._history.append(pose)
+
     def restore_pose(self, pose: EditPose) -> None:
         """Hiện một pose đã lưu (undo/redo/mở phiên) mà KHÔNG ghi version, KHÔNG gọi on_commit/on_change.
 
@@ -862,7 +906,7 @@ class PlacementEditor:
         self._history = [self.ai_pose] if pose.same_as(self.ai_pose) else [self.ai_pose, pose]
         if self.scene is not None:
             self.scene.show_pose(pose, rebuild=True)
-        self.last_report = evaluate_pose(self.ctx, pose)
+        self.last_report = self._evaluate(pose)
         self.report_pose = pose
         self.last_error = ""
 
@@ -877,7 +921,7 @@ class PlacementEditor:
         self.current_pose = target
         if self.scene is not None:
             self.scene.show_pose(target, rebuild=True)
-        self.last_report = evaluate_pose(self.ctx, target)
+        self.last_report = self._evaluate(target)
         self.report_pose = target
         self._commit_after_undo(target)
         if self._on_change is not None:
@@ -898,7 +942,7 @@ class PlacementEditor:
         self.current_pose = self.ai_pose
         if self.scene is not None:
             self.scene.show_pose(self.ai_pose, rebuild=True)
-        self.last_report = evaluate_pose(self.ctx, self.ai_pose)
+        self.last_report = self._evaluate(self.ai_pose)
         self.report_pose = self.ai_pose
         self._history.append(self.ai_pose)
         self._commit(self.ai_pose, self.last_report)
@@ -936,22 +980,38 @@ class SlicerImplantScene:
         self.transform_node: Any = None
         self._observer_tag: Any = None
         self._updating = False
+        self._owns_model = model_node is None
+        self._shown_pose = False
         self._editor: Optional[PlacementEditor] = None
 
     def attach(self, editor: PlacementEditor) -> None:
         import slicer  # type: ignore
 
         self._editor = editor
+        if self._owns_model:
+            label = ESTIMATED_POSE_VI if editor.preview_only else "mốc L8"
+            self.model_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", f"Implant ({label})")
+            self.model_node.CreateDefaultDisplayNodes()
+            self.model_node.GetDisplayNode().SetColor(0.20, 0.75, 0.95)
+            self.model_node.SetSaveWithScene(False)
+            self.axis_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", f"Trục implant ({label})")
+            self.axis_node.CreateDefaultDisplayNodes()
+            self.axis_node.SetLocked(True)
+            self.axis_node.GetDisplayNode().SetPropertiesLabelVisibility(False)
+            self.axis_node.GetDisplayNode().SetPointLabelsVisibility(False)
+            self.axis_node.SetSaveWithScene(False)
         tf = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTransformNode", self.TRANSFORM_NAME)
-        tf.CreateDefaultDisplayNodes()
         self.transform_node = tf
+        tf.CreateDefaultDisplayNodes()
+        if self._owns_model:
+            tf.SetSaveWithScene(False)
         for node in (self.model_node, self.axis_node):
             if node is not None:
                 node.SetAndObserveTransformNodeID(tf.GetID())
         self.set_handles_visible(True)
         disp = self.model_node.GetDisplayNode() if self.model_node is not None else None
-        if disp is not None and hasattr(disp, "SetSliceIntersectionVisibility"):
-            disp.SetSliceIntersectionVisibility(True)
+        if disp is not None:
+            disp.SetVisibility2D(True)
         self._observer_tag = tf.AddObserver(slicer.vtkMRMLTransformNode.TransformModifiedEvent, self._on_modified)
 
     def set_handles_visible(self, visible: bool) -> None:
@@ -966,9 +1026,14 @@ class SlicerImplantScene:
             return
         for name, value in (
             ("SetEditorVisibility", visible),
+            ("SetEditorVisibility3D", visible),
+            ("SetEditorSliceIntersectionVisibility", visible),
             ("SetEditorTranslationEnabled", True),
             ("SetEditorRotationEnabled", True),
             ("SetEditorScalingEnabled", False),
+            ("SetEditorTranslationSliceEnabled", True),
+            ("SetEditorRotationSliceEnabled", True),
+            ("SetEditorScalingSliceEnabled", False),
         ):
             if hasattr(disp, name):
                 getattr(disp, name)(bool(value))
@@ -977,20 +1042,29 @@ class SlicerImplantScene:
         disp = self.transform_node.GetDisplayNode() if self.transform_node is not None else None
         return bool(disp.GetEditorVisibility()) if disp is not None and hasattr(disp, "GetEditorVisibility") else False
 
+    def set_model_visible(self, visible: bool) -> None:
+        if self._owns_model:
+            for node in (self.model_node, self.axis_node):
+                node.GetDisplayNode().SetVisibility(visible)
+
     def _matrix_lps(self) -> np.ndarray:
         import slicer  # type: ignore
         import vtk  # type: ignore
         from .mrml_bridge import transform_ras_to_lps
 
         m = vtk.vtkMatrix4x4()
-        self.transform_node.GetMatrixTransformToParent(m)
+        if not self.transform_node.GetMatrixTransformToParent(m):
+            raise PlacementEditError("Biến đổi implant phải tuyến tính và cứng")
         return transform_ras_to_lps(np.array(slicer.util.arrayFromVTKMatrix(m), dtype=float, copy=True), name="implant_edit")
 
     def _on_modified(self, _caller: Any = None, _event: Any = None) -> None:
         if self._updating or self._editor is None:
             return
+        before = self._editor.current_pose.platform_lps
         try:
             self._editor.on_scene_transform(self._matrix_lps())
+            if self._editor.current_pose.platform_lps != before:
+                self._follow_platform(self._editor.current_pose)
         except Exception as exc:  # noqa: BLE001 — từ chối (chưa nhập bác sĩ, bước khóa, không cứng): trả mô hình về pose đang ghi
             self._editor.last_error = str(exc)
             self.show_pose(self._editor.current_pose, rebuild=False)
@@ -1009,6 +1083,28 @@ class SlicerImplantScene:
                 set_linear_transform_from_lps(self.transform_node, transform_between(self.base_pose, pose))
         finally:
             self._updating = False
+        self._follow_platform(pose, center=not self._shown_pose)
+        self._shown_pose = True
+
+    def _follow_platform(self, pose: EditPose, *, center: bool = False) -> None:
+        """Đi theo nền implant, giữ pan trong mặt phẳng khi kéo tay MPR."""
+        if not self._owns_model:
+            return
+        import slicer  # type: ignore
+        from .mrml_bridge import points_lps_to_ras
+        from .view_fit import SLICE_VIEWS
+
+        lm = slicer.app.layoutManager()
+        if lm is None:
+            return
+        point = points_lps_to_ras(pose.platform_lps)[0]
+        for name in SLICE_VIEWS:
+            sw = lm.sliceWidget(name)
+            if sw is None:
+                continue
+            node = sw.sliceLogic().GetSliceNode()
+            jump = node.JumpSliceByCentering if center else node.JumpSliceByOffsetting
+            jump(*point)
 
     def _rebuild(self, pose: EditPose) -> None:
         import vtk  # type: ignore
@@ -1033,26 +1129,42 @@ class SlicerImplantScene:
         poly.SetPolys(cells)
         self.model_node.SetAndObservePolyData(poly)
         if self.axis_node is not None:
-            apex_ras = points_lps_to_ras([list(pose.platform_lps), list(pose.apex_lps)])
-            for i in range(min(2, self.axis_node.GetNumberOfControlPoints())):
-                self.axis_node.SetNthControlPointPositionFromArray(i, [float(c) for c in apex_ras[i]])
+            axis_ras = points_lps_to_ras([pose.platform_lps, pose.apex_lps])
+            for i, point in enumerate(axis_ras):
+                if i < self.axis_node.GetNumberOfControlPoints():
+                    self.axis_node.SetNthControlPointPositionFromArray(i, point.tolist())
+                elif self._owns_model:
+                    self.axis_node.AddControlPoint(vtk.vtkVector3d(*point))
+            if self._owns_model:
+                self.transform_node.SetCenterOfTransformation(*axis_ras[0])
         self.base_pose = pose
 
     def dispose(self) -> None:
         import slicer  # type: ignore
 
         tf, self.transform_node = self.transform_node, None
-        if tf is None:
-            return
+        self._editor = None
         try:
-            if self._observer_tag is not None:
+            if tf is not None and self._observer_tag is not None:
                 tf.RemoveObserver(self._observer_tag)
             for node in (self.model_node, self.axis_node):
                 if node is not None and slicer.mrmlScene.IsNodePresent(node):
-                    node.SetAndObserveTransformNodeID(None)
-            slicer.mrmlScene.RemoveNode(tf)
+                    if self._owns_model:
+                        self._remove_owned_node(node)
+                    elif tf is not None:
+                        node.SetAndObserveTransformNodeID(None)
+            if tf is not None and slicer.mrmlScene.IsNodePresent(tf):
+                self._remove_owned_node(tf)
         except Exception:  # noqa: BLE001 — cảnh đã bị đóng
             pass
+
+    @staticmethod
+    def _remove_owned_node(node: Any) -> None:
+        scene = node.GetScene()
+        display = node.GetDisplayNode()
+        scene.RemoveNode(node)
+        if display is not None and scene.IsNodePresent(display):
+            scene.RemoveNode(display)
 
 
 def load_catalog_for_bundle(bundle: Any, repo_root: Optional[Path] = None) -> Tuple[Any, ...]:
@@ -1083,35 +1195,49 @@ def build_editor_for_session(
     on_commit: Optional[Callable[[EditPose], None]] = None,
     delay_ms: int = DEFAULT_DEBOUNCE_MS,
 ) -> PlacementEditor:
-    """Dựng :class:`PlacementEditor` cho ca đang nạp trong ``ShellSession`` (Bước 7, ca phantom)."""
+    """Dựng editor Bước 7. Ca thật thiếu L8 chỉ có bản xem thử trong chế độ Trải nghiệm."""
     bundle = session.demo_bundle
     if bundle is None:
         raise PlacementEditError("Chưa nạp ca")
     real = bool(getattr(bundle, "is_real", False))
-    ctx = EditContext.from_bundle(bundle, load_catalog_for_bundle(bundle), session.approved_values() if real else None)
-    if real:  # ca thật: "đề xuất ban đầu" = vị trí bác sĩ đặt (mốc L8), không có đề xuất AI
-        if session.real_seed is None:
+    preview = real and session.real_seed is None
+    if real:
+        if preview and not session.demo_mode:
             raise PlacementEditError("Chưa đặt nền và trục implant (mốc L8, Bước 5)")
-        ai = EditPose.from_pose(session.real_seed)
+        initial_pose = estimated_view_pose(bundle) if preview else EditPose.from_pose(session.real_seed)
     else:
-        ai = EditPose.from_pose(bundle.selected_implant)
+        initial_pose = EditPose.from_pose(bundle.selected_implant)
+    ctx = EditContext.from_bundle(
+        bundle,
+        () if preview else load_catalog_for_bundle(bundle),
+        session.approved_values() if real and not preview else None,
+        preview_only=preview,
+    )
     scene = None
     refs = session.demo_scene
-    if scene_factory is not None and refs is not None and not real:
-        model = refs.implant_nodes.get(bundle.selected_option_id)
-        if model is not None:
-            scene = scene_factory(model, refs.axis_node, ai)
+    if scene_factory is not None and refs is not None:
+        if real and refs.volume_node is not None:
+            scene = scene_factory(None, None, initial_pose)
+        elif not real:
+            model = refs.implant_nodes.get(bundle.selected_option_id)
+            if model is not None:
+                scene = scene_factory(model, refs.axis_node, initial_pose)
     return PlacementEditor(
         ctx,
         session.gate,
-        ai,
+        initial_pose,
         actor_provider=actor_provider,
-        step_available=session.step_available,
+        step_available=(
+            (lambda idx: session.layers.mode == "clinician" and session.step_available(idx))
+            if real else session.step_available
+        ),
         scene=scene,
         timer_factory=timer_factory,
         delay_ms=delay_ms,
         on_change=on_change,
         on_commit=on_commit,
+        preview_only=preview,
+        initial_pose_is_ai=not real,
     )
 
 

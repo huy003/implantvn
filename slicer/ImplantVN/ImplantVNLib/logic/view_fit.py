@@ -1,6 +1,7 @@
 """Fit 3D camera + 2D slice views sau khi nạp ca (cần Slicer; import lười, an toàn khi gọi ngoài Slicer)."""
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any, Iterable, List, Optional, Sequence
 
 SLICE_VIEWS = ("Red", "Yellow", "Green")
@@ -10,7 +11,7 @@ def merge_bounds(boxes: Iterable[Optional[Sequence[float]]]) -> Optional[List[fl
     """Gộp các hộp (xmin,xmax,ymin,ymax,zmin,zmax); bỏ hộp rỗng/không hợp lệ. Thuần Python (có test)."""
     out: Optional[List[float]] = None
     for b in boxes:
-        if b is None or len(b) != 6:
+        if b is None or len(b) != 6 or not all(isfinite(x) for x in b):
             continue
         if not all(b[i] <= b[i + 1] for i in (0, 2, 4)):
             continue
@@ -45,6 +46,9 @@ def fit_views(volume_node: Any = None, arch_nodes: Sequence[Any] = (), *, four_u
         return result
     if four_up and lm.layout != slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView:
         lm.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
+        slicer.app.processEvents()  # cập nhật kích thước widget trước khi fit
+    volume_bounds = merge_bounds([_node_bounds(volume_node)])
+    volume_center = _center(volume_bounds) if volume_bounds is not None else None
     if volume_node is not None:
         slicer.util.setSliceViewerLayers(background=volume_node, fit=False)
     for name in SLICE_VIEWS:
@@ -52,11 +56,20 @@ def fit_views(volume_node: Any = None, arch_nodes: Sequence[Any] = (), *, four_u
         if sw is None:
             continue
         logic = sw.sliceLogic()
-        logic.FitSliceToAll()  # ResetFieldOfView + canh theo volume nền
-        logic.GetSliceNode().UpdateMatrices()
+        node = logic.GetSliceNode()
+        if volume_center is not None:
+            width, height = node.GetDimensions()[:2]
+            if width > 0 and height > 0:
+                logic.FitSliceToVolume(volume_node, width, height)
+            # Fit có thể snap offset theo lớp khác. Đặt mặt phẳng qua tâm CBCT
+            # trong RAS chung, kể cả lát cắt nghiêng hoặc volume có transform cha.
+            node.JumpSliceByCentering(*volume_center)
+        else:
+            logic.FitSliceToAll()
+        node.UpdateMatrices()
         result["slice_views"].append(name)
     arch = merge_bounds(_node_bounds(n) for n in arch_nodes)
-    bounds = arch or merge_bounds([_node_bounds(volume_node)])
+    bounds = arch or volume_bounds
     result["bounds"] = bounds
     w3 = lm.threeDWidget(0)
     if w3 is not None:
@@ -68,9 +81,8 @@ def fit_views(volume_node: Any = None, arch_nodes: Sequence[Any] = (), *, four_u
             view.lookFromAxis(ctk.ctkAxesWidget.Anterior)
             ren = view.renderWindow().GetRenderers().GetFirstRenderer()
             ren.ResetCamera(*bounds)
-            cx, cy, cz = ((bounds[0] + bounds[1]) / 2, (bounds[2] + bounds[3]) / 2, (bounds[4] + bounds[5]) / 2)
             cam = ren.GetActiveCamera()
-            cam.SetFocalPoint(cx, cy, cz)
+            cam.SetFocalPoint(*_center(bounds))
             cam.Dolly(1.2)  # vòng răng chiếm ~60% khung 3D
             ren.ResetCameraClippingRange()
         else:
@@ -79,3 +91,8 @@ def fit_views(volume_node: Any = None, arch_nodes: Sequence[Any] = (), *, four_u
         result["view3d"] = True
     slicer.app.processEvents()
     return result
+
+
+def _center(bounds: Sequence[float]) -> tuple[float, float, float]:
+    xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    return (xmin + xmax) / 2, (ymin + ymax) / 2, (zmin + zmax) / 2

@@ -177,6 +177,10 @@ def test_transform_between_and_apply_roundtrip() -> None:
     bad[0, 0] = 2.0  # scale -> không cứng -> từ chối
     with pytest.raises(PlacementEditError):
         apply_transform(bad, base)
+    bad = np.eye(4)
+    bad[3, 1] = 0.5  # phép chiếu phối cảnh, dù block xoay là ma trận đơn vị
+    with pytest.raises(PlacementEditError):
+        apply_transform(bad, base)
 
 
 def test_pose_rejects_degenerate() -> None:
