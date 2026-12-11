@@ -94,6 +94,9 @@ class RealSampleBundle:
     is_real: bool = True
     masks: Dict[str, Any] = field(default_factory=dict)
     out_dir: Path = Path(".")
+    seg_meta: Dict[str, Any] = field(default_factory=dict)
+    fdi_suggestion: Dict[str, Any] = field(default_factory=dict)
+    frames: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     @property
     def title_vi(self) -> str:
@@ -130,26 +133,50 @@ def mesh_frame_report(vertices_lps: np.ndarray, vol_data: np.ndarray, affine: np
     return {"inside_fov_fraction": float(ok.mean())}
 
 
-def _locks_for(key: str, frames: Dict[str, Dict[str, Any]]) -> Dict[int, str]:
+def _locks_for(key: str, frames: Dict[str, Dict[str, Any]], has_seg: bool = False) -> Dict[int, str]:
     worst = max((f["inside_fov_fraction"] for f in frames.values()), default=0.0)
-    reg = (
-        "Lưới IOS (PLY/STL) chưa có phép đăng ký với CBCT: "
-        f"chỉ {worst * 100:.0f}% đỉnh lưới nằm trong FOV khi giả định cùng hệ tọa độ; "
-        "cần đăng ký từ bề mặt đã phân đoạn (Bước 3)."
+    frame_note = (
+        f"chỉ {worst * 100:.0f}% đỉnh lưới IOS nằm trong FOV CBCT (khác hệ tọa độ)"
         if worst < 0.99
-        else "Lưới IOS nằm trong FOV nhưng chưa kiểm chứng căn chỉnh với CBCT; cần đăng ký từ bề mặt đã phân đoạn (Bước 3)."
+        else "lưới IOS nằm trong FOV nhưng căn chỉnh với CBCT chưa được kiểm chứng"
     )
-    return {
-        2: "Chưa xác định vị trí mất răng (FDI): dữ liệu không ghi vị trí kế hoạch và hệ thống không đoán; bác sĩ phải chỉ định.",
-        3: "Chưa có phân đoạn xương/răng/ống thần kinh/xoang: thiếu DentalSegmentator (nnU-Net + PyTorch + trọng số) "
-        "và chưa có ngưỡng xám đã duyệt (CBCT chưa hiệu chuẩn HU nên không tự đặt ngưỡng).",
-        4: reg,
-        5: "Cần phân đoạn xương (Bước 3) và đăng ký (Bước 4) trước khi đo xương.",
-        6: "Cần vị trí FDI (Bước 2) và đăng ký IOS-CBCT (Bước 4) để dựng mão ảo.",
-        7: "Cần số đo xương (Bước 5) và mão ảo (Bước 6) trước khi tạo ứng viên implant.",
-        8: "Cần ứng viên implant (Bước 7) trước khi so sánh phương án.",
-        9: "Cần kế hoạch đã chốt (Bước 8) trước khi xuất báo cáo; chưa có báo cáo cho ca thật.",
+    locks: Dict[int, str] = {
+        4: "Chưa đăng ký IOS-CBCT: ivn.reg bắt buộc có ≥ N cặp landmark IOS↔CBCT do bác sĩ đặt và 8 ngưỡng cổng "
+        "(THAM_SO_MO: TRE, RMS bề mặt, fitness...) đã được duyệt; hiện chưa có cả hai nên không chạy và không "
+        f"hạ ngưỡng. Ghi chú: {frame_note}.",
+        5: "Cần đăng ký IOS-CBCT (Bước 4) và cấu hình đo xương đã duyệt (ngưỡng bề rộng/chiều cao/mật độ là THAM_SO_MO, "
+        "CBCT chưa hiệu chuẩn HU nên D1–D4 = UNKNOWN) trước khi đo xương.",
+        6: "Cần vị trí FDI đã duyệt (Bước 2) và đăng ký IOS-CBCT (Bước 4) để dựng mão ảo.",
+        7: "Cần số đo xương (Bước 5) và mão ảo (Bước 6); sinh ứng viên implant cũng cần catalog implant + biên an toàn đã duyệt.",
+        8: "Cần ứng viên implant (Bước 7) và cấu hình quyết định đã duyệt (ràng buộc/mục tiêu); RBH chứng nhận = UNKNOWN "
+        "(bác sĩ đo tay xác nhận), phương án phụ thuộc RBH không tự PASS.",
+        9: "Cần kế hoạch đã chốt (Bước 8) và bảng giá đã duyệt trước khi xuất báo cáo; chưa có báo cáo cho ca thật.",
     }
+    if not has_seg:
+        locks[2] = ("Chưa có phân đoạn răng để gợi ý vị trí mất răng (FDI): chạy `python scripts/run_real_segmentation.py "
+                    f"--case {key}` (DentalSegmentator). Hệ thống không tự đoán FDI.")
+        locks[3] = ("Chưa có phân đoạn xương/răng/ống thần kinh: thiếu DentalSegmentator (nnU-Net + PyTorch + weights); "
+                    "không tự đặt ngưỡng xám (CBCT chưa hiệu chuẩn HU).")
+    return locks
+
+
+def attach_segmentation(bundle: "RealSampleBundle", seg: Optional[Dict[str, Any]]) -> "RealSampleBundle":
+    """Gắn mask AI (draft_ai) + gợi ý FDI; mở khóa Bước 2/3 nếu có phân đoạn. Các khóa còn lại giữ nguyên."""
+    if seg is None:
+        return bundle
+    from .real_fdi import suggest_edentulous_site
+
+    bundle.masks = dict(seg["masks"])
+    bundle.seg_meta = dict(seg["meta"])
+    jaw = "lower" if bundle.pathway == "mandible" else "upper"
+    teeth = bundle.masks.get(f"{jaw}_teeth")
+    bundle.fdi_suggestion = (
+        suggest_edentulous_site(teeth, bundle.volume_affine_lps, jaw)
+        if teeth is not None
+        else {"ok": False, "suggested_fdi": None, "gaps": [], "evidence_vi": "Thiếu mask răng: không gợi ý FDI."}
+    )
+    bundle.locks = _locks_for(bundle.case_key, bundle.frames, has_seg=True)
+    return bundle
 
 
 def build_real_sample_bundle(key: str, root: Optional[Path] = None) -> RealSampleBundle:
@@ -221,6 +248,7 @@ def build_real_sample_bundle(key: str, root: Optional[Path] = None) -> RealSampl
         meshes=meshes,
         meta=meta,
         locks=_locks_for(key, frames),
+        frames=frames,
     )
 
 
@@ -305,6 +333,7 @@ def load_real_bundle(bundle_dir: Path) -> RealSampleBundle:
         meta=meta["info"],
         locks={int(k): v for k, v in meta["locks"].items()},
         out_dir=root,
+        frames={m["name"]: {"inside_fov_fraction": m["inside_fov_fraction"]} for m in meta["info"]["meshes"] if "error" not in m},
     )
 
 
@@ -315,7 +344,9 @@ def get_real_bundle(key: str) -> RealSampleBundle:
         raise RealSampleError(f"Mã ca thật không hợp lệ: {key!r}")
     bdir = real_bundle_dir(key)
     if (bdir / "manifest.json").is_file():
-        return load_real_bundle(bdir)
+        from .real_segmentation import load_segmentation
+
+        return attach_segmentation(load_real_bundle(bdir), load_segmentation(bdir))
     root = external_samples_dir()
     if root is None or not root.is_dir():
         raise RealSampleError(
@@ -355,6 +386,18 @@ def step_lines(bundle: RealSampleBundle, step_idx: int) -> List[str]:
                     f"{mi['inside_fov_fraction'] * 100:.0f}% đỉnh trong FOV CBCT (chưa đăng ký)"
                 )
         return lines + ["Bác sĩ rà soát và duyệt Bước 1 (nhập hồ sơ & QC đầu vào) để tiếp tục."]
+    if step_idx == 2 and bundle.fdi_suggestion:
+        fs = bundle.fdi_suggestion
+        lines = head + [f"Nguồn: {bundle.seg_meta.get('source', '')}", fs.get("evidence_vi", "")]
+        for g in fs.get("gaps", []):
+            lines.append(f"- khe {g['width_mm']} mm cách đường giữa {g['distance_from_midline_mm']} mm "
+                         f"({'phải' if g['side'] == 'right' else 'trái'}) -> FDI {g['suggested_fdi']}")
+        return lines + ["Bác sĩ chọn mã FDI ở ô bên dưới và bấm 'Xác nhận vị trí mất răng' trước khi duyệt Bước 2."]
+    if step_idx == 3 and bundle.seg_meta:
+        sm = bundle.seg_meta
+        lines = head + [f"Nguồn: {sm.get('source')} (review_status={sm.get('review_status')})", str(sm.get("sinus", ""))]
+        lines += [f"- {k}: {v} voxel" for k, v in sorted(sm.get("voxels", {}).items())]
+        return lines + ["AI chỉ là bản nháp: bác sĩ rà soát từng cấu trúc rồi mới duyệt Bước 3."]
     reason = bundle.locks.get(step_idx)
     if reason:
         return head + [f"BƯỚC {step_idx} ĐANG KHÓA: {reason}"]
@@ -363,7 +406,7 @@ def step_lines(bundle: RealSampleBundle, step_idx: int) -> List[str]:
 
 __all__ = [
     "BUILD_REAL_HINT", "ENV_VAR", "REAL_BANNER_VI", "REAL_CASE_KEYS", "REAL_COMBO_LABELS", "REAL_DATA_KIND",
-    "RealSampleBundle", "RealSampleError", "build_real_sample_bundle", "external_samples_dir", "find_case_files",
+    "RealSampleBundle", "RealSampleError", "attach_segmentation", "build_real_sample_bundle", "external_samples_dir", "find_case_files",
     "get_real_bundle", "is_real_key", "load_real_bundle", "real_bundle_dir", "real_samples_available",
     "save_real_bundle", "step_lines",
 ]

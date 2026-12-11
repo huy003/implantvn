@@ -61,6 +61,10 @@ class ImplantVNShellView:
         self._banner_label: Any = None
         self._status_label: Any = None
         self._next_step_label: Any = None
+        self._real_fdi_box: Any = None
+        self._real_fdi_label: Any = None
+        self._real_fdi_combo: Any = None
+        self._real_fdi_btn: Any = None
         self._audit_text: Any = None
         self._layer_checkboxes: Dict[str, Any] = {}
         self._layer_sliders: Dict[str, Any] = {}
@@ -222,6 +226,8 @@ class ImplantVNShellView:
             text.setPlainText(DEMO_DISCLAIMER_VI)
             layout.addWidget(text)
             self._demo_texts[step.index] = text
+        if step.index == 2:
+            self._build_real_fdi_box(layout)
         if step.index == 9:
             export_btn = qt.QPushButton("Xuất báo cáo PDF (qua cổng duyệt)")
             export_btn.clicked.connect(lambda _c=False: self._on_export_pdf())
@@ -251,6 +257,40 @@ class ImplantVNShellView:
         layout.addLayout(btn_row)
         layout.addStretch(1)
         return page
+
+    def _build_real_fdi_box(self, layout: Any) -> None:
+        """Ca thật: gợi ý AI + ô chọn FDI + nút xác nhận (ẩn khi không phải ca thật)."""
+        box = qt.QWidget()
+        v = qt.QVBoxLayout(box)
+        self._real_fdi_label = qt.QLabel("")
+        self._real_fdi_label.setWordWrap(True)
+        row = qt.QHBoxLayout()
+        row.addWidget(qt.QLabel("Vị trí mất răng FDI (ca thật):"))
+        self._real_fdi_combo = qt.QComboBox()
+        self._real_fdi_combo.addItem("-- Chọn mã FDI --", None)
+        for q in (1, 2, 3, 4):
+            for n in range(1, 9):
+                self._real_fdi_combo.addItem(f"FDI {q}{n}", q * 10 + n)
+        self._real_fdi_btn = qt.QPushButton("Xác nhận vị trí mất răng (ca thật)")
+        self._real_fdi_btn.clicked.connect(lambda _c=False: self._on_confirm_real_fdi())
+        row.addWidget(self._real_fdi_combo)
+        row.addWidget(self._real_fdi_btn)
+        v.addWidget(self._real_fdi_label)
+        v.addLayout(row)
+        box.setVisible(False)
+        self._real_fdi_box = box
+        layout.addWidget(box)
+
+    def _on_confirm_real_fdi(self) -> None:
+        actor = self._require_actor()
+        if actor is None:
+            return
+        try:
+            fdi = self.session.confirm_real_fdi(self._real_fdi_combo.currentData, actor)
+            self._set_status(f"Bác sĩ {actor} đã xác nhận vị trí mất răng FDI {fdi} (gợi ý AI không tự có hiệu lực).")
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(f"BLOCKED: {exc}")
+        self.refresh()
 
     def _actor_id(self) -> str:
         if self._clinician_input is None:
@@ -402,6 +442,10 @@ class ImplantVNShellView:
             self._set_status("BLOCKED: " + blocked)
             return
         try:
+            pre = self.session.step_precondition_message(step_idx)
+            if pre is not None:
+                self._set_status(pre)
+                return
             self.session.gate.approve_step(step_idx, actor=actor)
             self._set_status(f"Bước {step_idx} đã được bác sĩ '{actor}' duyệt.")
         except Exception as exc:  # noqa: BLE001
@@ -483,6 +527,16 @@ class ImplantVNShellView:
 
         if self._next_step_label is not None:
             self._next_step_label.setText(self.session.next_step_hint())
+        if self._real_fdi_box is not None:
+            bundle = self.session.demo_bundle
+            real = bool(getattr(bundle, "fdi_suggestion", None)) and self.session.is_real_case()
+            self._real_fdi_box.setVisible(real)
+            if real:
+                conf = self.session.real_fdi_confirmed
+                self._real_fdi_label.setText(
+                    "GỢI Ý AI: " + str(bundle.fdi_suggestion.get("evidence_vi", ""))
+                    + (f" | Đã xác nhận: FDI {conf} bởi {self.session.real_fdi_confirmed_by}" if conf else " | Chưa xác nhận")
+                )
 
         for idx, widget in self._demo_texts.items():
             lines = self.session.demo_step_lines(idx)
