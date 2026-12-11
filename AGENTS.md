@@ -11,7 +11,7 @@
 | **Implementation** | Claude sub-agent Sonnet (Development) từ 08/12/2026; Gemini / Antigravity (Neon, Carbon, Hydrogen, Orchestrator, sub-agent) khi Owner mở — model theo `TASK_BOARD.md` | Làm đúng WP được giao trong worktree riêng, commit trên nhánh `wp/<ID>` | Merge vào `main`; push; sửa contract của việc mình đang làm |
 | **Research / Review** | Claude sub-agent Haiku (khảo sát BSR), Sonnet Research (phân tích sâu), Sonnet Reviewer (audit độc lập) | Đọc trực tiếp dữ liệu gốc BSR; viết dossier ngoài repo; audit + probe | Chép pseudocode/assembly BSR vào repo (xem `docs/knowledge/README.md` mục B) |
 | **Agent (dispatcher, tùy chọn)** | Neon, Carbon chạy headless qua `agy -p` (chưa từng chạy) | Làm đúng 1 việc trong hàng đợi, chỉ sửa file trong phạm vi | Chạy lệnh git ghi (dispatcher dùng thư mục chung); đụng file ngoài phạm vi |
-| **Product / điều phối** | Huy | Ưu tiên WP, chạy smoke test trên máy trạm, quyết định khi bất đồng | — |
+| **Product / điều phối** | Huy | Quyết mục tiêu, kiến trúc, lựa chọn thuật toán BSR/OSS, ưu tiên WP, smoke test trên máy trạm; **quyết định của Huy thắng tuyệt đối khi bất đồng với Technical Lead** | — |
 | **Clinical tester** | Bác sĩ (bạn của Huy) | Chạy ca trên máy trạm, đo tay đối chiếu, duyệt mask/kế hoạch | — |
 | **Clinical validator** | Chuyên gia implant | Kiểm định khi demo đạt yêu cầu, ký ngưỡng lâm sàng | — |
 
@@ -21,13 +21,13 @@
 2. **Một frame chuẩn: `CBCT_LPS`, đơn vị mm.** Đổi LPS↔RAS chỉ qua `ivn.frames`. Cấm `* -1` lên tọa độ ở bất kỳ chỗ nào khác. Mọi transform phải qua `frames.assert_rigid`.
 3. **Không merge nếu `pytest` có test fail.** Mọi module có hình học phải có test phantom với **đáp án giải tích**, không chỉ test "chạy không lỗi".
 4. **Agent viết code không viết acceptance test cho chính nó.** Contract test do Technical Lead viết (hoặc do một agent khác model viết và Technical Lead duyệt). Sub-agent được thêm unit test riêng, nhưng không được sửa hay xóa contract test.
-5. **Fail closed.** Không tính được thì raise hoặc trả `null`, **không bao giờ trả 0 hay "an toàn"**. Mask rỗng, ngoài FOV, lưới lệch, đơn vị lạ → lỗi.
-6. **Không ngưỡng lâm sàng mặc định trong code.** `min_wall_mm`, `error_budget_mm`, ngưỡng clearance, trọng số xếp hạng là tham số bắt buộc, đọc từ config có người duyệt.
+5. **Fail closed ở cổng quyết định, chạy được ở lớp CAD/Slicer.** Không tính được ở cổng an toàn / `ReviewGraph` thì raise hoặc trả `null`, **không bao giờ trả 0 hay "an toàn"**. Tuy nhiên ở lớp xử lý CAD/hiển thị trên ca thật, phải bổ sung tiền xử lý hợp lệ (ví dụ cắt ROI & đóng lưới IOS hở trước khi dựng máng) và cho phép hiển thị giá trị ước lượng (`ESTIMATED`) có nhãn cảnh báo rõ ràng, tránh khóa chết toàn bộ quy trình.
+6. **Minh bạch ngưỡng & preset quan sát BSR.** Không giấu ngưỡng lâm sàng cứng không rõ nguồn trong logic code; các tham số thực nghiệm/quan sát từ BSR (`offset`, `lip`, `wall`, `cement_spacer`, validation...) được phép cấu hình tập trung tại `config/presets/` (gắn nhãn `preset_source="bsr_observed"` và yêu cầu bác sĩ xác nhận trước khi `approved`) để hệ thống chạy thông suốt thay vì bắt nhập tay mọi trường.
 7. **AI/agent không bao giờ chuyển artifact sang `approved`.** Code `ivn.review` đã chặn việc này.
 8. **Chữ do LLM sinh vào báo cáo phải qua `ivn.report_guard`.** Số không có trong case JSON → dùng văn mẫu.
-9. **Không thêm dependency** khi chưa ghi vào `THIRD_PARTY.md` (tên, version/commit, license code, license weights/data). Được dùng code/weights license nghiên cứu cho mục đích nội bộ, nhưng phải ghi lại.
+9. **Không thêm dependency lạ; tận dụng VTK C++ sẵn có của Slicer.** Mọi thư viện bên ngoài phải ghi vào `THIRD_PARTY.md` (tên, version/commit, license code, license weights/data). Riêng **VTK C++ và các thành phần sẵn có bên trong runtime 3D Slicer 5.8** được phép gọi trực tiếp từ `slicer/` hoặc lớp tăng tốc CAD (`R-01`) mà không phải viết lại thuật toán chậm bằng Python thuần.
 10. **Chạy được trên Windows** (máy trạm) và macOS (dev): dùng `pathlib`, không hardcode `/`, không shell-only script.
-11. **WP dùng BlueSkyResearch (Integrated R&D):** nghiên cứu sâu phương pháp BSR trước (tới công thức/hằng số), đối chiếu tài liệu và code ImplantVN hiện có (giữ nếu đã tốt, cải tiến khi có lợi ích đo được, triển khai mới khi thiếu), rồi triển khai độc lập; không chép pseudocode/assembly/tài sản BSR vào repo. Mục tiêu và giới hạn thực sự áp dụng: `docs/knowledge/README.md` (không tự thêm giới hạn khác). Đồng thời đọc mã nguồn thực tế của repo tương ứng trong `~/Desktop/implant/opensource/` (index `INDEX.md`); tái dùng code khi giấy phép MIT/Apache/BSD (ghi `THIRD_PARTY.md`), repo không LICENSE hoặc NC/SA chỉ tham khảo thuật toán — chi tiết `docs/knowledge/README.md`.
+11. **WP dùng BlueSkyResearch (`/Users/dinhphuhuy/Desktop/blue`) & OSS:** Khai thác triệt để kho BSR (`x/kb/`, `x/tech/functions.sqlite`, `x/tools/output/`, `01_Original_Archive-004.7z` configs/wizard/models) và `~/Desktop/implant/opensource/` (`INDEX.md`). Ưu tiên chuyển giao các thuật toán BSR đã giải mã L3 vào **đường chạy chính (`pipeline` + `Slicer UI`)** thay vì để ở trạng thái opt-in/standalone; không chép nguyên văn pseudocode/assembly hay tài sản nhị phân BSR vào repo. Chi tiết tại `docs/knowledge/README.md` và `~/Desktop/implant/parity_audit/ALGORITHM_TRANSFER_MATRIX.csv`.
 
 ## 3. Quy trình một việc (worktree, Owner 05/12)
 
