@@ -19,5 +19,5 @@ Con mo: (1) mandible can thuat toan dong khac (de xuat: Boolean/dai bien VTK hoa
 | mat con lai / loop cat dong | 144.620 f (cat 69,6% mat), 2 loop | 88.032 f (cat 81,6%), 3 loop |
 | cat them / SDF (winding {0,1}, ham raise neu sai) | 0 / OK | 0 / OK |
 | giay close / SDF (may tai 38-44) | 42 / 39 | 3,0-3,6 / 19,8 |
-Maxilla khong doi (khong crop): close ok, cat them 0. Phuong an B (winding tong quat) khong can. Test moi 4 (nap phang co lo: ong rong thể tich giai tich, chom cau, cat bo day bi che, chan doan som). Full suite: ban chay truoc cua vong 1 het sach (khong F); vong 2 chi chay file lien quan (30 pass) vi Lead tu chay full.
+Maxilla khong doi (khong crop): close ok, cat them 0. Phuong an B (winding tong quat) khong can. Test moi 4 (nap phang co lo: ong rong thể tich giai tich, chom cau, cat bo day bi che, chan doan som). Full suite: ban chay truoc cua vong 1 het sach (khong F); vong 2 chi chay file lien quan (29 pass, 1 skip) vi Lead tu chay full.
 Con mo: up_lps/depth_mm cho ca that phai lay tu guide_body/footprint (hien do tu hinh hoc vanh trong dung thu); cat canh ben hop; kiem tra tren guide day du (cua so/sleeve) tren mandible.
