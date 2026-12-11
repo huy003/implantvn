@@ -1,0 +1,246 @@
+"""Manual canal drafts in CBCT_LPS mm, with a lazy Slicer MRML adapter."""
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import numpy as np
+
+from ivn import canal, frames
+from ivn.canal import CanalClearance, CanalPath, implant_canal_clearance_mm
+from ivn.geom.grid import GeometryError, assert_affine_matches
+
+from .mrml_bridge import _parent_world_matrix_ras, ijk_ras_to_ijk_lps
+
+STEP_INDEX = 3
+ARTIFACT_ID = "anatomy_canal"
+PRESET_SOURCE = "bsr_observed"
+
+
+class CanalStepError(ValueError):
+    """The canal editor cannot produce a usable result from its current inputs."""
+
+
+GEOMETRY_ERRORS = (CanalStepError, frames.FrameError, GeometryError)
+
+
+def load_canal_radius_mm(preset_path: Optional[Path] = None) -> float:
+    if preset_path is None:
+        preset_path = Path(canal.__file__).resolve().parents[1] / "config" / "presets" / "canal_bsr_observed.json"
+    with preset_path.open(encoding="utf-8") as stream:
+        preset = json.load(stream)
+    if preset.get("preset_source") != PRESET_SOURCE or preset.get("requires_doctor_confirmation") is not True:
+        raise CanalStepError("Preset ống thần kinh thiếu nguồn hoặc cờ xác nhận của bác sĩ.")
+    radius = preset.get("radius_mm")
+    if type(radius) not in (float, int) or not math.isfinite(radius) or radius <= 0:
+        raise CanalStepError("Bán kính trong preset phải hữu hạn và lớn hơn 0 mm.")
+    return float(radius)
+
+
+@dataclass(frozen=True)
+class CanalDraft:
+    path: CanalPath
+    centerline_lps: np.ndarray
+    user_edited: bool = True
+    requires_doctor_confirmation: bool = True
+
+    def clearance_for_implant(self, implant: Any) -> Optional[CanalClearance]:
+        """Measure a CBCT_LPS implant pose in the same case as the draft."""
+        if implant is None:
+            return None
+        diameter = np.asarray(implant.diameter_mm)
+        if diameter.ndim != 0 or diameter.dtype.kind not in "iuf":
+            raise CanalStepError("Cần đường kính implant hợp lệ theo mm.")
+        return implant_canal_clearance_mm(
+            self.path,
+            platform_lps=implant.platform_lps,
+            axis=implant.axis_lps,
+            length_mm=implant.length_mm,
+            radius_mm=float(diameter) / 2,
+        )
+
+
+def build_canal_draft(points: Any, radius_mm: float, *, input_frame: str) -> CanalDraft:
+    """Build an editable canal using K17's benchmarked centripetal spline."""
+    if not isinstance(input_frame, str) or input_frame not in ("CBCT_LPS", "SLICER_RAS"):
+        raise CanalStepError("Cần hệ tọa độ CBCT_LPS hoặc SLICER_RAS (mm).")
+    if not np.isscalar(radius_mm):
+        raise CanalStepError("Cần một bán kính chung cho ống thần kinh.")
+    # Let CanalPath validate the original numeric inputs before any conversion.
+    provenance = {"frame": "CBCT_LPS", "user_edited": True, "requires_doctor_confirmation": True}
+    path = CanalPath(points, radius_mm, source="manual", provenance=provenance)
+    if len(np.unique(path.points, axis=0)) != path.n_points:
+        raise CanalStepError("Chuỗi ống thần kinh có điểm điều khiển trùng nhau.")
+    if input_frame == "SLICER_RAS":
+        path = CanalPath(frames.ras_to_lps_points(path.points), radius_mm, source="manual", provenance=provenance)
+    centerline, _, _, arc_mm = path.bounded_polyline(conservative=False)
+    if not np.isfinite(arc_mm).all() or np.any(np.diff(arc_mm) <= 0):
+        raise CanalStepError("Đường tâm ống thần kinh suy biến.")
+    centerline.setflags(write=False)
+    return CanalDraft(path, centerline)
+
+
+def tube_polydata_ras(draft: CanalDraft) -> Any:
+    """Build the display tube in world RAS using Slicer's VTK pipeline."""
+    import vtk  # type: ignore
+
+    points = vtk.vtkPoints()
+    points.SetDataTypeToDouble()
+    line = vtk.vtkPolyLine()
+    ras = frames.lps_to_ras_points(draft.centerline_lps)
+    line.GetPointIds().SetNumberOfIds(len(ras))
+    for index, point in enumerate(ras):
+        points.InsertNextPoint(*point)
+        line.GetPointIds().SetId(index, index)
+    cells = vtk.vtkCellArray()
+    cells.InsertNextCell(line)
+    centerline = vtk.vtkPolyData()
+    centerline.SetPoints(points)
+    centerline.SetLines(cells)
+
+    tube = vtk.vtkTubeFilter()
+    tube.SetInputData(centerline)
+    tube.SetRadius(float(draft.path.radii_mm[0]))
+    tube.SetNumberOfSides(32)  # Display tessellation.
+    tube.CappingOn()
+    triangles = vtk.vtkTriangleFilter()
+    triangles.SetInputConnection(tube.GetOutputPort())
+    mesh = vtk.vtkCleanPolyData()
+    mesh.SetInputConnection(triangles.GetOutputPort())
+    mesh.Update()
+    result = mesh.GetOutput()
+    if not result.GetNumberOfPolys() or not np.isfinite(result.GetBounds()).all():
+        raise CanalStepError("VTK không dựng được lưới ống thần kinh.")
+    return result
+
+
+class SlicerCanalScene:
+    """Own the ordered fiducial and the derived tube model for one CBCT volume."""
+
+    def __init__(
+        self,
+        volume_node: Any,
+        affine_lps: np.ndarray,
+        radius_mm: float,
+        on_change: Callable[..., None],
+    ) -> None:
+        self.volume_node = volume_node
+        self.affine_lps = affine_lps
+        self.scene = volume_node.GetScene()
+        self._check_reference()
+        self.draft: Optional[CanalDraft] = None
+        self.error: Optional[str] = None
+        self.user_edited = False
+        self._inputs: Any = ((), radius_mm)
+        self.markups = self.scene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", "IVN · Điểm ống thần kinh")
+        self.markups.CreateDefaultDisplayNodes()
+        self.model = self.scene.AddNewNodeByClass("vtkMRMLModelNode", "IVN · Ống thần kinh (ESTIMATED)")
+        self.model.CreateDefaultDisplayNodes()
+        display = self.model.GetDisplayNode()
+        display.SetColor(1.0, 0.83, 0.15)
+        display.SetOpacity(0.55)
+        display.SetVisibility2D(True)
+        display.SetVisibility(False)
+        self._display_nodes = (self.markups.GetDisplayNode(), display)
+        self._observers = [
+            (node, node.AddObserver(event, on_change))
+            for node, events in (
+                (self.markups, (self.markups.PointModifiedEvent, self.markups.PointAddedEvent,
+                                self.markups.PointRemovedEvent, self.markups.PointPositionDefinedEvent,
+                                self.markups.PointPositionUndefinedEvent,
+                                self.markups.TransformModifiedEvent)),
+                (volume_node, (volume_node.TransformModifiedEvent, "ModifiedEvent")),
+                (self.scene, (self.scene.NodeRemovedEvent,)),
+            )
+            for event in events
+        ]
+
+    def _check_reference(self) -> None:
+        import slicer.util  # type: ignore
+        import vtk  # type: ignore
+
+        if self.scene is None or self.volume_node.GetScene() != self.scene or self.volume_node.GetImageData() is None:
+            raise CanalStepError("Cần volume CBCT đang nạp trong scene.")
+        if self.volume_node.GetParentTransformNode() is not None:
+            raise CanalStepError("Volume CBCT phải ở hệ tọa độ gốc của ca.")
+        matrix = vtk.vtkMatrix4x4()
+        self.volume_node.GetIJKToRASMatrix(matrix)
+        ras = slicer.util.arrayFromVTKMatrix(matrix)
+        lps = ijk_ras_to_ijk_lps(ras)
+        assert_affine_matches(lps, self.affine_lps, "Hệ tọa độ MRML của CBCT")
+
+    def read_points_ras(self) -> np.ndarray:
+        self._check_reference()
+        if self.markups.GetScene() != self.scene or self.model.GetScene() != self.scene:
+            raise CanalStepError("Thiếu node ống thần kinh trong scene.")
+        _parent_world_matrix_ras(self.markups)
+        points = []
+        for index in range(self.markups.GetNumberOfControlPoints()):
+            status = self.markups.GetNthControlPointPositionStatus(index)
+            if status == self.markups.PositionPreview:
+                continue
+            point = [math.nan, math.nan, math.nan]
+            if (
+                status != self.markups.PositionDefined
+                or not self.markups.GetNthControlPointPositionWorld(index, point)
+                or not np.isfinite(point).all()
+            ):
+                raise CanalStepError(f"Điểm thứ {index + 1} chưa có tọa độ RAS hợp lệ.")
+            points.append(point)
+        return np.asarray(points, dtype=float).reshape((-1, 3))
+
+    def update(self, radius_mm: float) -> bool:
+        """Read the latest edit and replace the draft and tube together."""
+        try:
+            points = self.read_points_ras()
+            inputs = (tuple(map(tuple, points)), radius_mm)
+            error = None
+        except GEOMETRY_ERRORS as exc:
+            points = None
+            error = str(exc)
+            inputs = (error, radius_mm)
+        if inputs == self._inputs:
+            return False
+
+        self._inputs = inputs
+        self.user_edited = True
+        self.draft = None
+        self.model.SetAndObservePolyData(None)
+        display = self.model.GetDisplayNode()
+        if display is not None:
+            display.SetVisibility(False)
+        for node in (self.markups, self.model):
+            node.SetAttribute("ImplantVN.user_edited", "true")
+            node.SetAttribute("ImplantVN.requires_doctor_confirmation", "true")
+
+        self.error = error
+        if points is not None:
+            try:
+                if len(points) < 2:
+                    raise CanalStepError("Cần ít nhất hai điểm điều khiển theo thứ tự dọc ống.")
+                draft = build_canal_draft(points, radius_mm, input_frame="SLICER_RAS")
+                self.model.SetAndObservePolyData(tube_polydata_ras(draft))
+                self.draft = draft
+            except GEOMETRY_ERRORS as exc:
+                self.error = str(exc)
+        return True
+
+    def set_visible(self, visible: bool, *, editable: bool) -> None:
+        self.markups.SetLocked(not editable)
+        markup_display = self.markups.GetDisplayNode()
+        if markup_display is not None:
+            markup_display.SetVisibility(editable)
+        display = self.model.GetDisplayNode()
+        if display is not None:
+            display.SetVisibility(visible and self.model.GetPolyData() is not None)
+
+    def dispose(self) -> None:
+        for node, tag in self._observers:
+            node.RemoveObserver(tag)
+        self._observers.clear()
+        for node in (self.markups, self.model, *self._display_nodes):
+            if node is not None and node.GetScene() == self.scene:
+                self.scene.RemoveNode(node)
