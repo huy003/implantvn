@@ -21,6 +21,10 @@ cột z != axis / t != platform, axis != chuẩn hóa(apex - platform), length_m
 Dung sai số học (``NavTolerances``) là dung sai làm tròn số thực, KHÔNG phải ngưỡng lâm sàng.
 Đọc lại -> ghi lại là bit-identical (JSON float64 repr khứ hồi chính xác; thứ tự khóa cố định).
 
+P-02 (G02/G05, K22 §3, §8): thêm đường xuất kiểu XNav NGHIÊN CỨU (``xnav_*``): hoán trục C = M·B đã giải mã, bảng FDI -> Universal,
+bộ mã hóa protobuf wire (stdlib) cho các trường ĐÃ giải mã, và đóng gói tar (ustar) KHÔNG mã hóa. Trường/bước chưa giải mã
+bị từ chối rõ ràng (``XNavUndecodedError``), không đoán. Mọi đầu ra gắn nhãn RESEARCH ONLY.
+
 Python 3.9, numpy; không GPU.
 """
 from __future__ import annotations
@@ -29,6 +33,9 @@ import hashlib
 import json
 import math
 import re
+import struct
+import tarfile
+import io
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -508,3 +515,232 @@ def read_nav_plan(path: "str | Path", *, tol: NavTolerances = NavTolerances(), m
     except UnicodeDecodeError as exc:
         raise _fail("file không phải UTF-8") from exc
     return loads(text, tol=tol, max_bytes=max_bytes, max_depth=max_depth)
+
+
+# ======================================================================================================
+# P-02 / G02 + G05 - đường xuất kiểu XNav (RESEARCH ONLY). Xem docs/knowledge/K22.md §3, §8.
+# ======================================================================================================
+
+XNAV_RESEARCH_LABEL = "RESEARCH ONLY - NOT FOR CLINICAL USE - NOT A VALIDATED XNAV/XGUIDE/MININAVIDENT FILE"
+
+# B giải mã từ byte hằng của bộ xuất XNav (R_H_verification K15; K22 §3, §8): C = M·B, B hàng chính (row-major).
+# Hàng: (1,0,0,0), (0,0,1,0), (0,-1,0,0), (0,0,0,1)  =>  C = [x | -z | y | t] khi M = [x | y | z | t] (theo cột).
+XNAV_AXIS_SWAP_B: Tuple[Tuple[float, ...], ...] = (
+    (1.0, 0.0, 0.0, 0.0),
+    (0.0, 0.0, 1.0, 0.0),
+    (0.0, -1.0, 0.0, 0.0),
+    (0.0, 0.0, 0.0, 1.0),
+)
+
+
+class XNavUndecodedError(NavExportError):
+    """Trường/bước của định dạng XNav chưa được giải mã: từ chối thay vì đoán."""
+
+
+def _m33_check(R: np.ndarray, name: str, tol: float) -> None:
+    if not np.all(np.isfinite(R)):
+        raise _fail(f"{name}: NaN/Inf")
+    if float(np.max(np.abs(R.T @ R - np.eye(3)))) > tol or abs(float(np.linalg.det(R)) - 1.0) > tol:
+        raise _fail(f"{name}: không trực chuẩn tay phải (det != +1)")
+
+
+def bsp_matrix(origin: Any, yaxis: Any, zaxis: Any, image_position: Any) -> np.ndarray:
+    """Ma trận implant M kiểu BSP (R_H_verification K14): x = y × z, các cột [x | y | z | t], t = origin + imageposition.
+    KHÔNG chuẩn hóa (đúng như giải mã). ``yaxis`` là trục implant của BSP (chiều từ chóp về phía thân răng theo
+    cách NavidentExport dựng Collar/Apex: chóp = Collar - (P1 - Collar)·Length với P1 = M·(0,1,0))."""
+    o = np.asarray(_vec3(origin, "origin"), float)
+    y = np.asarray(_vec3(yaxis, "yaxis"), float)
+    z = np.asarray(_vec3(zaxis, "zaxis"), float)
+    ip = np.asarray(_vec3(image_position, "image_position"), float)
+    x = np.array([y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0]])
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = x, y, z, o + ip
+    return m
+
+
+def xnav_matrix(m: Any) -> np.ndarray:
+    """C = M·B (hoán trục XNav: trục y của BSP thành trục z của XNav, trục z thành -y). Tích 4x4 chuẩn (out = A·B)."""
+    M = np.asarray(m, dtype=float)
+    if M.shape != (4, 4) or not np.all(np.isfinite(M)):
+        raise _fail("xnav_matrix: cần ma trận 4x4 hữu hạn")
+    return M @ np.asarray(XNAV_AXIS_SWAP_B, dtype=float)
+
+
+def xnav_row_major(c: Any) -> Tuple[float, ...]:
+    """16 double theo hàng chính (cách bộ xuất ghi RowMajorMatrixPB 4x4)."""
+    C = np.asarray(c, dtype=float)
+    if C.shape != (4, 4) or not np.all(np.isfinite(C)):
+        raise _fail("xnav_row_major: cần ma trận 4x4 hữu hạn")
+    return tuple(float(v) for v in C.reshape(-1))
+
+
+def fdi_to_universal(fdi: Any) -> int:
+    """FDI -> Universal (1..32), công thức theo góc phần tư 1..4: 9-n, 8+n, 25-n, 24+n (bảng 32 cặp XN đã đối chiếu 32/32)."""
+    f = validate_fdi(fdi)
+    q, n = divmod(f, 10)
+    return {1: 9 - n, 2: 8 + n, 3: 25 - n, 4: 24 + n}[q]
+
+
+def xnav_implant_matrix(im: NavImplant, *, image_position: Any, tol: float = 1e-9) -> np.ndarray:
+    """Ma trận XNav cho một implant ImplantVN: dựng M kiểu BSP rồi C = M·B.
+
+    Ánh xạ trục (quy ước của module này, dựa trên cách NavidentExport tính chóp): y_bsp = -axis_lps (hướng chóp -> thân,
+    vì chóp nằm theo -y), z_bsp = cột y của ``matrix_4x4`` (⟂ trục), x_bsp = y_bsp × z_bsp; origin = platform_lps.
+    ``image_position`` BẮT BUỘC (cộng vào origin như bộ phân tích BSP); phép tương đương giữa hệ tọa độ bệnh nhân của BSP
+    và CBCT_LPS CHƯA giải mã nên không có mặc định. Kết quả: cột 2 của C (trục z XNav) = y_bsp = -axis_lps."""
+    A = np.asarray(im.matrix_4x4, dtype=float)
+    ax = np.asarray(im.axis_lps, dtype=float)
+    y = -ax
+    z = A[:3, 1]
+    M = bsp_matrix(im.platform_lps, y, z, image_position)
+    _m33_check(M[:3, :3], "xnav_implant_matrix", max(tol, 1e-9))
+    return xnav_matrix(M)
+
+
+def xnav_export_dict(plan: NavPlan, *, image_position: Any) -> Dict[str, Any]:
+    """Danh sách implant đã hoán trục theo bố cục ImplantPB ĐÃ giải mã (identifier = Universal; transform 4x4 hàng chính;
+    length). Các trường chưa có dữ liệu tương ứng hoặc chưa giải mã KHÔNG được điền (apicalDiam/occlusalDiam: ImplantVN chỉ có
+    một ``diameter_mm``; stlFile/uuid/...: ngoài phạm vi). Chỉ để nghiên cứu."""
+    _check_plan(plan, NavTolerances())
+    out = []
+    for im in plan.implants:
+        C = xnav_implant_matrix(im, image_position=image_position)
+        out.append({"identifier": fdi_to_universal(im.fdi),
+                    "transform": {"row": 4, "col": 4, "data": list(xnav_row_major(C))},
+                    "length": float(im.length_mm), "source_id": im.id})
+    return {"label": XNAV_RESEARCH_LABEL, "implants": out,
+            "not_populated": ["apicalDiam", "occlusalDiam", "color", "stlFile", "manufacturer", "abutment", "uuid",
+                              "interactorTransform", "generalImplant", "modelType", "deepestDrilledDepth", "isLocked",
+                              "offset", "virtualToothUUID", "tooltipError", "initialAxialRotationInDeg",
+                              "angledProjection", "favoritesDescription", "subIdentifier", "subDescription"]}
+
+
+# ------------------------------------------------------------------ protobuf wire (stdlib), chỉ trường đã giải mã
+
+# Đã giải mã (K18, độc lập): ImplantPB.identifier = field 1, sint32; ImplantPB.transform = field 2, RowMajorMatrixPB;
+# RowMajorMatrixPB{row = 1, col = 2, data = 3 (repeated double)}; ImplantPB.length = field 3 (KIỂU CHƯA GHI).
+# CHƯA giải mã (không đoán): kiểu của row/col; proto2 hay proto3 (quyết định ``data`` có packed hay không); kiểu của
+# length/apicalDiam/occlusalDiam; toàn bộ trường 4..23 của ImplantPB (chỉ biết tên/số); PlanPB (49 trường), SurgeryPB,
+# TransformPB, DrillBitPB, NervePointPB (chỉ biết tên/số một phần); tên tệp `pat_`/`case_`/`plan_`/`surgery_` + `.dat` có
+# phần định danh chưa rõ; bước bọc zip + mã hóa (ECDSA/Crypto++, khóa) chưa phân tích.
+XNAV_UNDECODED = (
+    "RowMajorMatrixPB.row/col: kiểu số nguyên",
+    "RowMajorMatrixPB.data: packed hay không (proto2/proto3)",
+    "ImplantPB.length/apicalDiam/occlusalDiam: kiểu float/double",
+    "ImplantPB trường 4..23 (trừ tên/số), PlanPB, SurgeryPB, TransformPB, DrillBitPB, NervePointPB: kiểu và quy tắc dựng",
+    "tên tệp pat_/case_/plan_/surgery_ .dat: phần định danh",
+    "bọc zip/mã hóa XGuide (Crypto++ ECDSA/SHA256) và khóa",
+)
+
+
+def _varint(n: int) -> bytes:
+    if n < 0:
+        raise _fail("varint âm (chỉ dùng cho số không âm; sint dùng zigzag)")
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _zigzag32(n: int) -> int:
+    if not -(1 << 31) <= n < (1 << 31):
+        raise _fail("sint32 ngoài miền")
+    return ((n << 1) ^ (n >> 31)) & 0xFFFFFFFF
+
+
+def pb_sint32(field: int, value: int) -> bytes:
+    """Trường sint32 (wire type 0, zigzag)."""
+    return _varint(field << 3) + _varint(_zigzag32(int(value)))
+
+
+def pb_uint(field: int, value: int) -> bytes:
+    """Trường số nguyên không âm kiểu varint (int32/uint32/int64 mã hóa giống nhau với giá trị không âm; KHÔNG dùng cho sint)."""
+    return _varint(field << 3) + _varint(int(value))
+
+
+def pb_double(field: int, value: float) -> bytes:
+    """Trường double (wire type 1, little-endian IEEE 754)."""
+    return _varint((field << 3) | 1) + struct.pack("<d", _num(value, "double"))
+
+
+def pb_message(field: int, payload: bytes) -> bytes:
+    """Trường message/bytes (wire type 2, độ dài + nội dung)."""
+    return _varint((field << 3) | 2) + _varint(len(payload)) + payload
+
+
+def pb_packed_doubles(field: int, values: Sequence[float]) -> bytes:
+    """repeated double dạng packed (wire type 2): proto3 mặc định."""
+    return pb_message(field, b"".join(struct.pack("<d", _num(v, "double")) for v in values))
+
+
+def encode_row_major_matrix_pb(data16: Sequence[float], *, packed_doubles: Optional[bool] = None,
+                               row_col_as_varint: bool = False) -> bytes:
+    """RowMajorMatrixPB{row=4, col=4, data} cho ma trận 4x4. Hai điều chưa giải mã phải được người gọi KHẲNG ĐỊNH rõ:
+    ``packed_doubles`` (True = proto3 packed; False = từng double một thẻ) và ``row_col_as_varint=True`` (kiểu row/col là
+    số nguyên không-zigzag). Thiếu -> ``XNavUndecodedError`` (không đoán)."""
+    if packed_doubles is None or not row_col_as_varint:
+        raise XNavUndecodedError("RowMajorMatrixPB: chưa giải mã " + "; ".join(XNAV_UNDECODED[:2])
+                                 + " - cần packed_doubles=True/False và row_col_as_varint=True do người gọi khẳng định")
+    vals = [_num(v, "data") for v in data16]
+    if len(vals) != 16:
+        raise _fail("data: cần 16 số")
+    body = pb_uint(1, 4) + pb_uint(2, 4)
+    body += pb_packed_doubles(3, vals) if packed_doubles else b"".join(pb_double(3, v) for v in vals)
+    return body
+
+
+def encode_implant_pb(identifier_universal: int, data16: Sequence[float], *, packed_doubles: Optional[bool] = None,
+                      row_col_as_varint: bool = False) -> bytes:
+    """ImplantPB chỉ với trường đã giải mã đủ: identifier (1, sint32) + transform (2, RowMajorMatrixPB). ``length`` (3) CHƯA
+    được mã hóa vì kiểu chưa giải mã; mọi trường khác bỏ trống. Kết quả KHÔNG phải tệp XGuide hợp lệ."""
+    uid = int(identifier_universal)
+    if not 1 <= uid <= 32:
+        raise _fail("identifier Universal phải trong 1..32")
+    return pb_sint32(1, uid) + pb_message(2, encode_row_major_matrix_pb(
+        data16, packed_doubles=packed_doubles, row_col_as_varint=row_col_as_varint))
+
+
+# ------------------------------------------------------------------ đóng gói tar (ustar), KHÔNG mã hóa
+
+_XNAV_TAR_LABEL_NAME = "RESEARCH_ONLY.txt"
+
+
+def mininavident_style_tar(files: Dict[str, bytes], *, mtime: int = 0) -> bytes:
+    """Gói tar ustar (định dạng container của MininavidentExport, chế độ không mã hóa) từ ``files`` {tên: byte}, thứ tự tên
+    tăng dần, mtime cố định (tất định), thêm ``RESEARCH_ONLY.txt``. KHÔNG mã hóa: container ``Salted__``/EVP_BytesToKey của
+    BSR dùng mật khẩu cứng và tham số cipher/digest chưa ghi nhận (chính sách: không sao chép khóa) -> chưa triển khai.
+    Nội dung planning.xml (cách lồng phần tử/thuộc tính), thuật toán checksum và định dạng tiêu đề ảnh chưa giải mã đủ để
+    sinh: người gọi tự cung cấp byte từng tệp."""
+    if not files:
+        raise _fail("tar rỗng")
+    members = dict(files)
+    if _XNAV_TAR_LABEL_NAME in members:
+        raise _fail(f"tên tệp dành riêng: {_XNAV_TAR_LABEL_NAME}")
+    members[_XNAV_TAR_LABEL_NAME] = (XNAV_RESEARCH_LABEL + "\n").encode("ascii")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for name in sorted(members):
+            if not isinstance(name, str) or not name or name.startswith("/") or ".." in name.split("/") or "\\" in name:
+                raise _fail(f"tên tệp không hợp lệ trong tar: {name!r}")
+            data = members[name]
+            if not isinstance(data, (bytes, bytearray)):
+                raise _fail(f"{name}: nội dung phải là bytes")
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            ti.mtime = int(mtime)
+            ti.mode = 0o644
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = ""
+            tf.addfile(ti, io.BytesIO(bytes(data)))
+    return buf.getvalue()
+
+
+def mininavident_encrypted_tar(*_a: Any, **_k: Any) -> bytes:
+    """Chưa triển khai có chủ ý: xem docstring của :func:`mininavident_style_tar`."""
+    raise XNavUndecodedError("Salted__/EVP_BytesToKey: mật khẩu và tham số cipher/digest chưa giải mã/không sao chép; "
+                             "stdlib không có AES; chỉ hỗ trợ gói không mã hóa")
