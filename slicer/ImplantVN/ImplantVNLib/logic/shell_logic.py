@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ivn.cost import CostError, load_price_catalog, present_options
 from ivn.report_guard import guard as report_guard_text
@@ -51,6 +51,11 @@ class ShellSession:
         self.registration_enabled = False
         self.registration_panel: Any = None
         self.registration_qc: Any = None
+        # A11-14: khóa ca thật theo dữ liệu
+        self._approved: Any = None
+        self.real_inputs: Dict[str, Callable[[], Any]] = {}  # panel đăng ký: canal_points / sinus_seed / crest_point
+        self.real_seed: Any = None  # mốc L8: ImplantPose do bác sĩ đặt
+        self.real_decision_pose: Any = None
 
     def drop_plan_edit(self) -> None:
         editor, self.plan_edit = self.plan_edit, None
@@ -88,6 +93,9 @@ class ShellSession:
         self._demo_panel_actor = None
         self.real_fdi_confirmed = None
         self.real_fdi_confirmed_by = None
+        self._approved = None  # nạp lại file giá trị đã duyệt cho ca mới
+        self.real_seed = None
+        self.real_decision_pose = None
 
     def sync_demo_scene(self) -> Dict[str, bool]:
         """Ẩn/hiện node MRML theo bước đã mở khóa (cổng duyệt quyết định)."""
@@ -100,19 +108,79 @@ class ShellSession:
     def load_real_bundle(self, bundle: Any, scene: Any = None) -> None:
         """Gắn ca THẬT: cổng duyệt mới + khóa thêm các bước thiếu dữ liệu (chỉ siết chặt, không nới)."""
         self.load_demo_bundle(bundle, scene)
+        ap = self.approved_values()
+        if ap.has("layers.safety_margin_mm"):  # T25 đã duyệt -> vùng an toàn hiển thị
+            self.layers.configure_safety_margin(ap.get("layers.safety_margin_mm"),
+                                                approved_by=ap.provenance["layers.safety_margin_mm"]["approved_by"])
+        else:
+            self.layers.clear_safety_margin()
 
     def is_real_case(self) -> bool:
         return bool(getattr(self.demo_bundle, "is_real", False))
 
+    # --- A11-14: khóa theo dữ liệu (logic/real_unlock.py) ---------------------------------------
+    def approved_values(self) -> Any:
+        if self._approved is None:
+            from .real_unlock import load_approved_values
+
+            self._approved = load_approved_values()
+        return self._approved
+
+    def reload_approved_values(self) -> Any:
+        self._approved = None
+        return self.approved_values()
+
+    def real_facts(self) -> Any:
+        from .real_unlock import RealFacts, price_list_status, real_catalog_status
+
+        def num(name: str) -> int:
+            fn = self.real_inputs.get(name)
+            try:
+                return int(fn()) if fn is not None else 0
+            except Exception:  # noqa: BLE001 - panel chưa sẵn sàng = chưa đặt
+                return 0
+
+        done = frozenset(i for i in range(1, 10) if self.gate.step_status(i).state == "approved")
+        return RealFacts(
+            pathway=str(self.demo_bundle.pathway), approved_steps=done, canal_points=num("canal_points"),
+            sinus_seed=bool(num("sinus_seed")), crest_point=bool(num("crest_point")), implant_seed=self.real_seed is not None,
+            catalog_missing=real_catalog_status()[1], price_missing=price_list_status()[1],
+        )
+
+    def real_missing(self, step_idx: int) -> List[str]:
+        from .real_unlock import missing_for_step
+
+        if not self.is_real_case():
+            return []
+        return missing_for_step(step_idx, self.approved_values(), self.real_facts())
+
+    def set_real_implant_seed(self, platform_lps: Sequence[float], axis_lps: Sequence[float], diameter_mm: float,
+                              length_mm: float, actor: str) -> Any:
+        """Mốc L8: bác sĩ đặt nền + trục implant (ca thật). AI/agent bị từ chối; đặt lại -> bỏ editor cũ."""
+        from .demo_case import ImplantPose
+        from .implant_edit import EditPose
+        from .workflow_gate import assert_human_clinician
+
+        if not self.is_real_case():
+            raise WorkflowGateError("Chỉ dùng cho ca thật")
+        assert_human_clinician(actor, action="đặt vị trí implant")
+        p = EditPose(tuple(platform_lps), tuple(axis_lps), diameter_mm, length_mm)
+        self.drop_plan_edit()
+        self.real_seed = ImplantPose(p.diameter_mm, p.length_mm, p.platform_lps, p.axis_lps, None, "none")
+        return self.real_seed
+
     def step_lock_reason(self, step_idx: int) -> Optional[str]:
-        """Lý do khóa vì THIẾU DỮ LIỆU (ca thật); None nếu không có khóa này."""
+        """Lý do khóa vì THIẾU DỮ LIỆU (ca thật); None nếu không có khóa này. Bước 4–9: danh sách thiếu tính được."""
         if not self.is_real_case():
             return None
-        if step_idx == 4 and self.registration_enabled:
+        if step_idx >= 4:
             bundle = self.demo_bundle
-            if not bundle.meshes or getattr(bundle, "volume_data", None) is None:
+            if step_idx == 4 and (not bundle.meshes or getattr(bundle, "volume_data", None) is None):
                 return "Thiếu lưới IOS hoặc volume CBCT."
-            return None
+            from .real_unlock import lock_text_vi
+
+            miss = self.real_missing(step_idx)
+            return lock_text_vi(step_idx, miss) if miss else None
         return self.demo_bundle.locks.get(step_idx)
 
     def confirm_real_fdi(self, fdi: Any, actor: str) -> int:
@@ -167,14 +235,22 @@ class ShellSession:
             if self.step_available(spec.index) and self.gate.step_status(spec.index).state != "approved":
                 return f"Bước tiếp theo cần làm: Bước {spec.index}"
         if self.is_real_case():
-            first = next((i for i in sorted(self.demo_bundle.locks) if self.step_lock_reason(i)), None)
+            first = next((i for i in range(2, 10) if self.step_lock_reason(i)), None)
             return f"Các bước còn lại đang khóa vì thiếu dữ liệu (bắt đầu từ Bước {first})." if first else "Đã duyệt xong."
         return "Đã duyệt xong cả 9 bước."
 
     def bind_demo_decision_panel(self, panel: Any, actor: str) -> bool:
         """Nối Bước 8 với ca demo khi Bước 8 đã mở khóa; trả True nếu vừa nối mới."""
-        if self.demo_bundle is None or is_ai_actor(actor) or self.is_real_case():
+        if self.demo_bundle is None or is_ai_actor(actor):
             return False
+        if self.is_real_case():
+            if not self.step_available(8) or self._demo_panel_actor == actor:
+                return False
+            from .real_plan import build_real_decision_context
+
+            panel.bind_context(build_real_decision_context(self, actor))
+            self._demo_panel_actor = actor
+            return True
         if not self.gate.can_open_step(8) or self._demo_panel_actor == actor:
             return False
         from .demo_case import build_decision_slot_context
@@ -197,7 +273,17 @@ class ShellSession:
                 return [self.demo_bundle.disclaimer_vi]
             from .real_sample import step_lines as real_step_lines
 
-            return real_step_lines(self.demo_bundle, step_idx)
+            lines = list(real_step_lines(self.demo_bundle, step_idx))
+            if step_idx >= 4:
+                from .real_unlock import PROVENANCE_LABEL_VI, inside_step_todo_vi
+
+                miss = self.real_missing(step_idx)
+                if miss:
+                    lines += [f"BƯỚC {step_idx} ĐANG KHÓA, còn thiếu:"] + [f"- {m}" for m in miss]
+                else:
+                    lines.append(f"Bước {step_idx} đã đủ dữ liệu để mở. {PROVENANCE_LABEL_VI}")
+                lines += inside_step_todo_vi(step_idx, self.approved_values())
+            return lines
         from .demo_steps import step_lines
 
         lines = step_lines(self.demo_bundle, step_idx)
@@ -213,7 +299,9 @@ class ShellSession:
         if self.demo_bundle is None:
             raise WorkflowGateError("Chưa nạp ca demo")
         if self.is_real_case():
-            raise WorkflowGateError("Ca mẫu thật chưa có báo cáo: Bước 9 đang khóa vì thiếu dữ liệu")
+            from .real_plan import export_real_report
+
+            return export_real_report(self, dest_dir, actor)
         if is_ai_actor(actor):
             raise WorkflowGateError("Cần mã bác sĩ để xuất báo cáo")
         if self.plan_is_hand_edited():
@@ -233,7 +321,9 @@ class ShellSession:
         if self.demo_bundle is None:
             raise WorkflowGateError("Chưa nạp ca demo")
         if self.is_real_case():
-            raise WorkflowGateError("Ca mẫu thật chưa có kế hoạch implant đã duyệt: Bước 9 đang khóa vì thiếu dữ liệu")
+            from .real_plan import export_real_xnav
+
+            return export_real_xnav(self, dest_dir, actor)
         if is_ai_actor(actor):
             raise WorkflowGateError("Cần mã bác sĩ để xuất XNav nghiên cứu")
         if self.plan_is_hand_edited():

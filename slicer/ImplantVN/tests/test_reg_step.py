@@ -157,6 +157,9 @@ def test_no_heldout_landmarks_yields_missing_tre_and_blocked_review(phantom, pre
         locks={4: "legacy lock"}, meshes=[object()], volume_data=np.empty((3, 3, 3)),
     ))
     step.register_reg_step(session)
+    from ImplantVNLib.logic import real_unlock as _ru  # A11-14: Bước 4 mở khi 10 ngưỡng đăng ký đã duyệt
+
+    session._approved = _ru.ApprovedValues(values={k: 1.0 for k in _ru.STEP_KEYS[4]})
     assert session.step_lock_reason(4) is None
     session.registration_qc = qc
     assert session.approval_blocker(4)

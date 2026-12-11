@@ -41,7 +41,7 @@ def test_banner_and_data_kind_not_phantom():
     b = _fake_bundle()
     assert "NGƯỜI THẬT ĐÃ ẨN DANH" in b.disclaimer_vi and "CHỈ NỘI BỘ" in b.disclaimer_vi
     assert b.data_kind != "SYNTHETIC_PHANTOM"
-    assert set(b.locks) == set(range(2, 10))  # chỉ Bước 1 mở; mọi bước thiếu dữ liệu đều có lý do
+    assert set(b.locks) == {2, 3}  # A11-14: Bước 4–9 khóa theo dữ liệu (real_unlock), không còn chuỗi cố định
 
 
 def test_roundtrip_and_tamper(tmp_path):
@@ -110,7 +110,6 @@ def test_build_with_fake_readers(monkeypatch, tmp_path):
     b = rs.build_real_sample_bundle("real_upper", tmp_path)
     assert b.pathway == "maxilla" and b.volume_data.dtype == np.int16
     assert b.meta["meshes"][0]["inside_fov_fraction"] == 1.0
-    assert "chưa được kiểm chứng" in b.locks[4]  # trong FOV nhưng KHÔNG coi là đã đăng ký
     assert 2 in b.locks and 3 in b.locks and "không tự đặt ngưỡng" in b.locks[3]
 
 
@@ -125,7 +124,7 @@ def test_session_locks_steps_but_never_loosens_gate():
     assert "FDI" in s.locked_message(2)
     assert "khóa" in s.next_step_hint()
     assert s.bind_demo_decision_panel(object(), "SYNTHETIC-REVIEWER-1") is False
-    with pytest.raises(WorkflowGateError, match="chưa có báo cáo"):
+    with pytest.raises(WorkflowGateError, match="chưa xuất được"):
         s.export_demo_report(Path("."), "SYNTHETIC-REVIEWER-1")
     lines = s.demo_step_lines(1)
     assert lines[0] == rs.REAL_BANNER_VI and any("CBCT" in x for x in lines)
@@ -218,8 +217,7 @@ def _seg_bundle():
 
 def test_attach_segmentation_unlocks_2_and_3_only():
     b = _seg_bundle()
-    assert set(b.locks) == set(range(4, 10))  # 2,3 mở; 4..9 vẫn khóa
-    assert "THAM_SO_MO" in b.locks[4] and "UNKNOWN" in b.locks[8]
+    assert b.locks == {}  # 2,3 mở; Bước 4–9 khóa theo dữ liệu ở ShellSession
     assert b.seg_meta["review_status"] == "draft_ai" and "AI, cần bác sĩ duyệt" in b.seg_meta["source"]
     lines2 = rs.step_lines(b, 2)
     assert any("gợi ý AI" in x for x in lines2)

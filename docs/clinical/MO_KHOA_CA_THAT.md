@@ -4,6 +4,15 @@ Phiên bản: A11-11, 11/12/2026. Nhãn: NỘI BỘ, NGHIÊN CỨU, KHÔNG DÙNG
 **ĐỀ XUẤT — cần bác sĩ duyệt**, không phải sự thật lâm sàng. Bản máy đọc: `config/presets/real_case_unlock_TEMPLATE.json`
 (không loader nào nạp file này).
 
+## 0a. Cập nhật A11-14 (11/12/2026): khóa theo dữ liệu
+
+Khóa cứng Bước 4–9 đã được thay bằng danh sách THIẾU tính từ dữ liệu (`logic/real_unlock.py`). Bác sĩ sao chép TEMPLATE thành
+`config/real_case_unlock.local.json` (gitignored; đổi đường dẫn bằng `IVN_REAL_UNLOCK_FILE`), đổi `preset_source` thành
+`REAL_CASE_UNLOCK_APPROVED`, rồi điền cho từng ngưỡng `approved_value` + `approved_by` (mã trong `config/reviewers.json`) + `approved_at`
+(ISO). Thiếu một trong ba, hoặc chỉ có `proposed`, thì ngưỡng KHÔNG tính. Catalog implant thật: `config/catalogs/real_catalog.local.json`
+(`IVN_REAL_CATALOG_FILE`); bảng giá: `config/real_price_list.local.json` (`IVN_REAL_PRICE_FILE`). Mốc L8 (nền/trục implant) nhập ở Bước 5.
+Các mục §0.1 và §1 bên dưới mô tả trạng thái TRƯỚC A11-14.
+
 ## 0. Kết luận trước cho người chuyển tài liệu
 
 1. Chỉ có cấu hình thì **chưa mở được** Bước 5–9 của ca thật. Khóa Bước 5–9 là chuỗi cố định trong

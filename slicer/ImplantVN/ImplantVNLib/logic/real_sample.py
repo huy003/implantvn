@@ -135,24 +135,9 @@ def mesh_frame_report(vertices_lps: np.ndarray, vol_data: np.ndarray, affine: np
 
 
 def _locks_for(key: str, frames: Dict[str, Dict[str, Any]], has_seg: bool = False) -> Dict[int, str]:
-    worst = max((f["inside_fov_fraction"] for f in frames.values()), default=0.0)
-    frame_note = (
-        f"chỉ {worst * 100:.0f}% đỉnh lưới IOS nằm trong FOV CBCT (khác hệ tọa độ)"
-        if worst < 0.99
-        else "lưới IOS nằm trong FOV nhưng căn chỉnh với CBCT chưa được kiểm chứng"
-    )
-    locks: Dict[int, str] = {
-        4: "Chưa đăng ký IOS-CBCT: ivn.reg bắt buộc có ≥ N cặp landmark IOS↔CBCT do bác sĩ đặt và 8 ngưỡng cổng "
-        "(THAM_SO_MO: TRE, RMS bề mặt, fitness...) đã được duyệt; hiện chưa có cả hai nên không chạy và không "
-        f"hạ ngưỡng. Ghi chú: {frame_note}.",
-        5: "Cần đăng ký IOS-CBCT (Bước 4) và cấu hình đo xương đã duyệt (ngưỡng bề rộng/chiều cao/mật độ là THAM_SO_MO, "
-        "CBCT chưa hiệu chuẩn HU nên D1–D4 = UNKNOWN) trước khi đo xương.",
-        6: "Cần vị trí FDI đã duyệt (Bước 2) và đăng ký IOS-CBCT (Bước 4) để dựng mão ảo.",
-        7: "Cần số đo xương (Bước 5) và mão ảo (Bước 6); sinh ứng viên implant cũng cần catalog implant + biên an toàn đã duyệt.",
-        8: "Cần ứng viên implant (Bước 7) và cấu hình quyết định đã duyệt (ràng buộc/mục tiêu); RBH chứng nhận = UNKNOWN "
-        "(bác sĩ đo tay xác nhận), phương án phụ thuộc RBH không tự PASS.",
-        9: "Cần kế hoạch đã chốt (Bước 8) và bảng giá đã duyệt trước khi xuất báo cáo; chưa có báo cáo cho ca thật.",
-    }
+    # A11-14: Bước 4–9 KHÔNG còn chuỗi khóa cố định; khóa tính theo dữ liệu ở logic/real_unlock.py (ShellSession).
+    # frame_note chỉ là ghi chú hiển thị ở Bước 1/4.
+    locks: Dict[int, str] = {}
     if not has_seg:
         locks[2] = ("Chưa có phân đoạn răng để gợi ý vị trí mất răng (FDI): chạy `python scripts/run_real_segmentation.py "
                     f"--case {key}` (DentalSegmentator). Hệ thống không tự đoán FDI.")
@@ -404,7 +389,7 @@ def step_lines(bundle: RealSampleBundle, step_idx: int) -> List[str]:
         lines = head + [f"Nguồn: {sm.get('source')} (review_status={sm.get('review_status')})", str(sm.get("sinus", ""))]
         lines += [f"- {k}: {v} voxel" for k, v in sorted(sm.get("voxels", {}).items())]
         return lines + ["AI chỉ là bản nháp: bác sĩ rà soát từng cấu trúc rồi mới duyệt Bước 3."]
-    reason = bundle.locks.get(step_idx)
+    reason = bundle.locks.get(step_idx) if step_idx in (2, 3) else None  # chỉ Bước 2/3 (thiếu phân đoạn); Bước 4–9 do ShellSession tính từ dữ liệu
     if reason:
         return head + [f"BƯỚC {step_idx} ĐANG KHÓA: {reason}"]
     return head

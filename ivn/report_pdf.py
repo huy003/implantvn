@@ -888,7 +888,11 @@ def generate_report_pdf(
         require_approved=require_approved,
         narrative_text=narrative_text,
     )
+    return render_sections_pdf(sections, str(case_data["case_id"]), out_path)
 
+
+def render_sections_pdf(sections: list[dict[str, Any]], case_id: str, out_path: str | Path) -> Path:
+    """Vẽ các mục đã dựng (id/title/notes/items/tables) ra PDF; dùng chung với báo cáo ca thật (A11-14)."""
     if not isinstance(out_path, (str, Path)) or not str(out_path).strip():
         raise ReportPDFError("Đường dẫn xuất PDF (out_path) không được rỗng")
 
@@ -898,7 +902,7 @@ def generate_report_pdf(
 
     matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
     font_regular, font_bold = _resolve_bundled_dejavu_fonts()
-    case_id = str(case_data["case_id"])
+    case_id = str(case_id)
     builder = _PDFPageBuilder(
         case_id=case_id,
         font_regular=font_regular,

@@ -31,7 +31,7 @@ class RegistrationPreset:
     preset_source: str
 
 
-def load_registration_preset(path: Optional[Path] = None) -> RegistrationPreset:
+def load_registration_preset(path: Optional[Path] = None, approved: Any = None) -> RegistrationPreset:
     if path is None:
         path = _find_repo_root() / "config" / "presets" / "registration_bsr_observed.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -40,9 +40,16 @@ def load_registration_preset(path: Optional[Path] = None) -> RegistrationPreset:
             or data["default_mode"] not in MODES):
         raise reg.RegistrationError("Preset đăng ký thiếu nguồn hoặc yêu cầu bác sĩ xác nhận")
     ivn = data["ivn_parameters"]
-    config = reg.RegistrationConfig(**ivn["registration"])
+    reg_params, stab_params = dict(ivn["registration"]), dict(ivn["stability"])
+    if approved is not None:  # A11-14: giá trị bác sĩ đã duyệt (real_unlock) ghi đè preset quan sát BSR
+        for key, val in approved.values.items():
+            group, name = key.split(".", 1)
+            tgt = reg_params if group == "registration" else stab_params if group == "stability" else None
+            if tgt is not None and name in tgt:
+                tgt[name] = int(val) if isinstance(tgt[name], int) and not isinstance(tgt[name], bool) else float(val)
+    config = reg.RegistrationConfig(**reg_params)
     reg._validate_config(config)
-    stability = reg_stability.StabilityConfig(**ivn["stability"])
+    stability = reg_stability.StabilityConfig(**stab_params)
     reg_stability._validate_stability_config(stability, has_poi=False)
     return RegistrationPreset(
         data["default_mode"], config,
