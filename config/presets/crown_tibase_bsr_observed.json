@@ -18,9 +18,9 @@
   },
   "ivn_parameters": {
     "crown_tibase": {
-      "source": "ImplantVN research settings (A11-06). chimney_reach follows the WP-B brief; dossier 4.1 literal reading is 'tibase_top'.",
+      "source": "ImplantVN research settings (A11-06). chimney_reach = tibase_top theo giải mã dossier 4.1 (vtkLinearExtrusionFilter đùn tới quá đỉnh Ti-base 1.0 mm); crown_top vẫn chọn được để A/B (Lead 11/12).",
       "parameters": {
-        "chimney_reach": "crown_top",
+        "chimney_reach": "tibase_top",
         "spacing_mm": 0.1,
         "backend": "sdf",
         "min_thickness_shell_clip": true,
