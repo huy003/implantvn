@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 import ivn.decision.model as _decision_model
+from ivn.fdi_assign import FdiAssignConfig
 from ivn.frames import ras_to_lps_points
 from ivn.geom.dicom_io import Volume
 from ivn.pano import (
@@ -93,6 +94,11 @@ CBCT_DOMAIN_SHIFT_WARNING_VI = (
 )
 
 _FLAG_REASONS_VI: Dict[str, str] = {
+    "missing_teeth_mask": "Thiếu mặt nạ phân đoạn răng",
+    "no_usable_teeth_mask": "Mặt nạ không có thành phần răng phù hợp",
+    "missing_fdi_config": "Thiếu cấu hình đánh số răng FDI",
+    "ambiguous_jaw": "Không xác định được hàm của các thành phần răng",
+    "unresolved_tooth_labels": "Không xác định được số FDI của một hoặc nhiều thành phần răng",
     "multiple_missing_sites": "Phát hiện nhiều vị trí mất răng ứng viên — cần bác sĩ chọn đúng 1 vị trí mục tiêu",
     "duplicate_fdi": "Trùng số răng FDI (duplicate_fdi)",
     "anatomy_order_violation": "Vi phạm thứ tự giải phẫu dọc cung răng (anatomy_order_violation)",
@@ -451,7 +457,9 @@ def _build_state(
         or fdi_result.target_site_fdi is None
         or "low_confidence_detections" in fdi_result.flags
     )
-    step_status = "needs_manual_selection" if requires_manual else "ok"
+    step_status = fdi_result.status
+    if requires_manual and step_status == "ok":
+        step_status = "needs_manual_selection"
     suggested = None if requires_manual else int(fdi_result.target_site_fdi)  # type: ignore[arg-type]
     # Never auto-pick when manual selection is required; never auto-confirm in any case.
     selected = None if requires_manual else suggested
@@ -504,13 +512,14 @@ class PanoStepPresenter:
         teeth_mask: Any,
         *,
         config: PanoConfig,
+        fdi_config: Optional[FdiAssignConfig] = None,
         input_frame: str = "CBCT_LPS",
         arch_jaw: str = "combined",
         teeth_affine: Optional[np.ndarray] = None,
         pano_source: str = "cbct_reconstruction",
         render_cpr: bool = True,
     ) -> PanoStepState:
-        """Run F02 arch fit, curved panoramic CPR, and FDI numbering via ``ivn.pano``."""
+        """Run F02 via ``ivn.pano`` with a tooth mask or post-processed SegmentationResult."""
         if not isinstance(config, PanoConfig):
             raise PanoStepError(
                 f"Thiếu PanoConfig hợp lệ (không dùng ngưỡng mặc định): nhận {type(config).__name__}"
@@ -538,6 +547,7 @@ class PanoStepPresenter:
             volume,
             arch_curve,
             config=config,
+            fdi_config=fdi_config,
             panoramic=panoramic,
             teeth_affine=teeth_affine,
             pano_source=pano_source,
@@ -557,6 +567,7 @@ class PanoStepPresenter:
         teeth_mask: Any,
         *,
         config: PanoConfig,
+        fdi_config: Optional[FdiAssignConfig] = None,
         arch_jaw: str = "combined",
         teeth_affine: Optional[np.ndarray] = None,
         pano_source: str = "cbct_reconstruction",
@@ -569,6 +580,7 @@ class PanoStepPresenter:
             volume,
             teeth_mask,
             config=config,
+            fdi_config=fdi_config,
             input_frame="CBCT_LPS",
             arch_jaw=arch_jaw,
             teeth_affine=teeth_affine,

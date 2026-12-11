@@ -1,7 +1,7 @@
-"""K20: opt-in global minimum-cost FDI numbering of tooth instances (``draft_ai``).
+"""K20: global minimum-cost FDI numbering of tooth instances (``draft_ai``).
 
-NGHIEN CUU, KHONG DUNG DIEU TRI.  Module moi, KHONG duoc goi tu luong mac dinh
-(``ivn.pano.assign_fdi_numbers`` va ``ivn.seg_runner`` giu nguyen hanh vi).
+NGHIEN CUU, KHONG DUNG DIEU TRI.  Pano goi bo gan nhan sau khi phan doan rang
+khi co ``FdiAssignConfig`` duoc cap tuong minh.
 
 Phuong phap
 -----------
