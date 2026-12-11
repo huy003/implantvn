@@ -280,7 +280,102 @@ def test_obstructed_base_column_fails_closed_with_explicit_error():
          [1, 3, 7], [1, 7, 5]]
     Vb = np.vstack([V, bx])
     Fb = np.vstack([F, np.asarray(q) + len(V)])
-    with pytest.raises(ic.IOSCloseError, match="tự cắt|cắt nhau|không dựng được đáy"):
+    with pytest.raises(ic.IOSCloseError, match="tự cắt|cắt nhau|không dựng được đáy|không khả thi"):
         ic.close_open_scan(Vb, Fb, params=P(max_hole_diameter_mm=5.0, base_extrusion_depth_mm=3.0, max_base_loops=2))
     # tắt kiểm tra là quyết định tường minh của người gọi (mặc định BẬT, fail closed)
     assert ic.IOSCloseParams.__dataclass_fields__["check_self_intersections"].default is True
+
+
+# ---------------------------------------------------------------------------
+# A11-10 vòng 2: crop_roi (cắt phẳng + nắp phẳng, có lỗ), chẩn đoán cột bị chắn
+# ---------------------------------------------------------------------------
+def hollow_cylinder(R=8.0, r=4.0, h=12.0, n=48, rows=6):
+    """Ống đặc rỗng KÍN (thành ngoài, thành trong hướng vào trục, vành trên, vành dưới), thể tích = pi (R^2-r^2) h."""
+    V, F = [], []
+
+    def ring(rad, z):
+        i0 = len(V)
+        V.extend([[rad * math.cos(2 * math.pi * i / n), rad * math.sin(2 * math.pi * i / n), z] for i in range(n)])
+        return i0
+
+    outer = [ring(R, h * k / rows) for k in range(rows + 1)]
+    inner = [ring(r, h * k / rows) for k in range(rows + 1)]
+    for k in range(rows):
+        for i in range(n):
+            i2 = (i + 1) % n
+            a, b, c, d = outer[k] + i, outer[k] + i2, outer[k + 1] + i2, outer[k + 1] + i
+            F += [[a, b, c], [a, c, d]]
+            a, b, c, d = inner[k] + i, inner[k] + i2, inner[k + 1] + i2, inner[k + 1] + i
+            F += [[a, c, b], [a, d, c]]
+    for i in range(n):
+        i2 = (i + 1) % n
+        o0, o1, i0_, i1 = outer[-1] + i, outer[-1] + i2, inner[-1] + i, inner[-1] + i2
+        F += [[o0, o1, i1], [o0, i1, i0_]]          # vành trên, pháp tuyến +z
+        o0, o1, i0_, i1 = outer[0] + i, outer[0] + i2, inner[0] + i, inner[0] + i2
+        F += [[o0, i1, o1], [o0, i0_, i1]]          # vành dưới, pháp tuyến -z
+    return np.asarray(V, dtype=float), np.asarray(F, dtype=np.int64)
+
+
+def test_crop_roi_hollow_cylinder_cap_with_hole_exact_volume():
+    V, F = hollow_cylinder()
+    validate_closed_mesh(V, F)
+    roi = ic.CropROI(up_lps=(0.0, 0.0, 1.0), depth_mm=6.0)
+    v, f, rep = ic.close_open_scan(V, F, params=P(min_component_faces=0), crop_roi=roi)
+    assert rep.crop_applied and rep.n_crop_loops_capped == 2 and rep.n_self_intersections_added == 0
+    assert abs(rep.crop_plane_height_mm - 6.0) < 1e-9
+    # đa giác n=48 cạnh: diện tích vành = (n/2) sin(2pi/n) (R^2 - r^2); thể tích = diện tích x 6
+    area = 0.5 * 48 * math.sin(2 * math.pi / 48) * (8.0 ** 2 - 4.0 ** 2)
+    assert abs(rep.signed_volume_mm3 - area * 6.0) < 1e-6
+    assert _euler_closed(f) == 0          # hình xuyến (vành khuyên)
+    assert self_intersections(v, f)[0] == 0
+
+
+def test_crop_roi_hemisphere_cap_volume_and_validation():
+    V, F = hemisphere(R=10.0)
+    roi = ic.CropROI(up_lps=(0.0, 0.0, 1.0), depth_mm=4.0)
+    v, f, rep = ic.close_open_scan(V, F, params=P(max_hole_diameter_mm=1.0), crop_roi=roi)
+    assert rep.crop_applied and rep.is_closed and _euler_closed(f) == 2
+    h = 4.0
+    assert abs(rep.signed_volume_mm3 - math.pi * h * h * (3 * 10.0 - h) / 3.0) / rep.signed_volume_mm3 < 0.02
+    for bad in (dict(up_lps=(0, 0, 0), depth_mm=1.0), dict(up_lps=(0, 0, 1), depth_mm=-1.0),
+                dict(up_lps=(0, 0, 1), depth_mm=1.0, points_lps=[[1e6, 1e6, 0]])):
+        with pytest.raises(ic.IOSCloseError):
+            ic.close_open_scan(V, F, params=P(), crop_roi=ic.CropROI(**bad))
+
+
+def test_crop_roi_removes_obstructed_base_and_closes():
+    """Cùng ca bị chặn (hộp dưới vành) ở test fail-closed: cắt phẳng giữ nửa trên thì đóng được, 0 tự cắt."""
+    V, F = c_tube()
+    bx = np.array([[x, y, z] for z in (-2.5, -1.0) for y in (-1.0, 1.0) for x in (-9.0, -7.0)], dtype=float)
+    q = [[0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2],
+         [1, 3, 7], [1, 7, 5]]
+    Vb = np.vstack([V, bx])
+    Fb = np.vstack([F, np.asarray(q) + len(V)])
+    # up = -z (nhai hướng xuống) không áp dụng; giữ nửa z >= 6 (up = +z), vành trên z=12 còn lại được đùn lên trên
+    roi = ic.CropROI(up_lps=(0.0, 0.0, 1.0), depth_mm=6.0)
+    v, f, rep = ic.close_open_scan(Vb, Fb, params=P(max_hole_diameter_mm=5.0, base_extrusion_depth_mm=3.0,
+                                                    max_base_loops=1, min_component_faces=50), crop_roi=roi)
+    assert rep.crop_applied and rep.n_self_intersections_added == 0 and rep.is_closed
+    assert abs(rep.signed_volume_mm3 - _poly_area(c_polygon()) * (6.0 + 3.0)) < 1e-6
+
+
+def test_blocked_column_diagnosis_fails_fast_and_helper_counts():
+    V, F = c_tube()
+    bx = np.array([[x, y, z] for z in (-2.5, -1.0) for y in (-1.0, 1.0) for x in (-9.0, -7.0)], dtype=float)
+    q = [[0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2],
+         [1, 3, 7], [1, 7, 5]]
+    Vb = np.vstack([V, bx])
+    Fb = np.vstack([F, np.asarray(q) + len(V)])
+    loops = ic.boundary_loops(Fb, len(Vb))
+    low = [lp for lp in loops if Vb[lp][:, 2].mean() < 6][0]
+    ax = np.array([0.0, 0.0, -1.0])
+    a_ = np.array([1.0, 0.0, 0.0])
+    b_ = np.cross(ax, a_)
+    ob = ic._column_obstruction(Vb, Fb, low, ax, a_, b_)
+    blocked = np.isfinite(ob)
+    x = Vb[low][:, 0]
+    y = Vb[low][:, 1]
+    expect = (x >= -9.0) & (x <= -7.0) & (np.abs(y) <= 1.0)       # đúng các đỉnh vành nằm trong chân hộp
+    assert blocked.any() and np.array_equal(blocked, expect)
+    with pytest.raises(ic.IOSCloseError, match="không khả thi"):
+        ic.close_open_scan(Vb, Fb, params=P(max_hole_diameter_mm=5.0, base_extrusion_depth_mm=3.0, max_base_loops=2))
