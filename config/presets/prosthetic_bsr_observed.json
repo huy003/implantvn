@@ -1,0 +1,62 @@
+{
+  "preset_source": "bsr_observed",
+  "requires_doctor_confirmation": true,
+  "bsr_observations": {
+    "margin": {
+      "source": "K21 / R_G_verification: BSP_CAD!0x180ca5b80, 0x180cb0fb0, 0x180ca6ac0, 0x1800e3b80",
+      "parameters": {
+        "cost_model": "bsr",
+        "snap_radius_mm": 0.25,
+        "c_chain": 2.875,
+        "c_pair": 0.0078125,
+        "c_single": 0.001,
+        "used_edge_penalty": 100.0,
+        "subdivision_max_edge_mm": 0.1,
+        "h_convention": "sum",
+        "ridge_sign": "abs"
+      }
+    },
+    "crown_bottom": {
+      "source": "K23 / R_G2_verification: BSP_CAD!0x1800fc3a0 (g, L), 0x180169670 and 0x180e340d8 (profile and bias)",
+      "parameters": {
+        "profile": "bsr_rational",
+        "bias_c": -0.28,
+        "no_cement_gap_mm": 1.0,
+        "transition_len_mm": 0.5
+      }
+    }
+  },
+  "ivn_parameters": {
+    "margin": {
+      "source": "K21 synthetic phantom settings with mixed Meyer areas and a 1 mm minimum for small stumps. Research settings.",
+      "parameters": {
+        "area_mode": "meyer_mixed",
+        "max_control_distance_mm": 0.3,
+        "max_faces": 3000000,
+        "min_perimeter_mm": 1.0,
+        "max_perimeter_mm": 45.0,
+        "max_angle_excess": 0.05,
+        "ridge_dev_flag_mm": 0.5,
+        "max_axial_range_mm": 1.5
+      }
+    },
+    "crown_bottom": {
+      "source": "K23 synthetic phantom sampling and verification settings. Research settings.",
+      "parameters": {
+        "spacing_mm": 0.08,
+        "geodesic_method": "dijkstra_ks",
+        "gap_tol_mm": 0.05,
+        "max_grid_to_gap_ratio": 0.7,
+        "n_monotone_bins": 5,
+        "max_penetration_mm": 0.03,
+        "max_edge_to_transition_ratio": 1.0,
+        "max_concave_dihedral_deg": 60.0,
+        "min_margin_vertices": 8,
+        "min_margin_perimeter_mm": 1.0
+      }
+    }
+  },
+  "case_parameters": {
+    "cement_spacer_mm": "Required. R_G2_verification confirms BSP_CAD!0x1800fc3a0 reads A from case configuration."
+  }
+}
