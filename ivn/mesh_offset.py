@@ -665,6 +665,10 @@ def iso_surface(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: s
         phi[tie] = np.float32(_TIE_EPS * s)
     if not np.all(np.isfinite(phi)):
         raise MeshOffsetError("SDF chứa giá trị không hữu hạn")
+    if phi.ndim == 3 and min(float(phi[0].min()), float(phi[-1].min()), float(phi[:, 0].min()),
+                             float(phi[:, -1].min()), float(phi[:, :, 0].min()), float(phi[:, :, -1].min())) <= 0.0:
+        # Hợp đồng đầu vào (audit Codex 11/12): mặt chạm/cắt biên lưới phải bị từ chối kể cả khi gộp đỉnh vô tình vá kín lỗ.
+        raise MeshOffsetError("iso-surface chạm biên lưới (nút biên phi <= 0): hình học bị cắt, từ chối")
 
     def _run(kind: str) -> IsoSurfaceResult:
         if kind == "flying_edges":

@@ -434,6 +434,11 @@ def safety_guard_ok(metrics: Dict[str, Any], seed_metrics: Dict[str, Any], confi
         v = metrics.get(name)
         if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) > int(sv):
             return False
+    for name in GUARDED_OPTIONAL_NO_WORSE:
+        # Metric K10 đã cấu hình (khóa có mặt) nhưng không đo được ở seed: không tinh chỉnh dựa trên nó (fail closed,
+        # audit Codex 11/12); seed giữ UNKNOWN của nó cho cổng duyệt.
+        if name in seed_metrics and seed_metrics[name] is None:
+            return False
     floors = {t.metric: t.required for t in config.absolute_floors}
     guarded = GUARDED_NO_WORSE + tuple(m for m in GUARDED_OPTIONAL_NO_WORSE if m not in GUARDED_NO_WORSE)
     for name in guarded + tuple(m for m in floors if m not in guarded):

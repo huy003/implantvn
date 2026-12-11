@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from ivn.guide_hug import _unit_vertex_normals  # noqa: F401  (bảo đảm module tồn tại)
@@ -90,3 +91,19 @@ def test_no_repo_preset_selects_bsr_voronoi_only_margin():
     for p in presets.glob("*.json"):
         data = json.loads(p.read_text(encoding="utf-8"))
         assert "bsr_voronoi_only" not in json.dumps(data), p.name
+
+
+def test_refine_gate_rejects_when_configured_optional_metric_unmeasurable(cfg):
+    # audit Codex 11/12: mũi khoan ngắn hơn implant -> clearance_drill_canal_mm None ở seed lẫn ứng viên
+    seed = dict(_base(), clearance_drill_canal_mm=None, clearance_canal_min_effective_mm=None)
+    assert not safety_guard_ok(dict(seed), seed, cfg)
+
+
+def test_iso_surface_rejects_geometry_cut_by_grid_boundary():
+    from ivn.mesh_offset import MeshOffsetError, iso_surface
+
+    ax = np.arange(9, dtype=np.float64)
+    X, Y, Z = np.meshgrid(ax, ax, ax, indexing="ij")
+    phi = (np.sqrt((X - 4) ** 2 + (Y - 4) ** 2 + (Z - 2.19999) ** 2) - 2.2).astype(np.float32)
+    with pytest.raises(MeshOffsetError):
+        iso_surface(phi, 1.0, (0.0, 0.0, 0.0), method="marching_tets")
