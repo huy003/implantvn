@@ -19,6 +19,11 @@ vào trong bị TỪ CHỐI (``InsertionError``), không xử lý mặt hở (t�
 phẳng vuông góc d) để điểm thoát bóng, tìm bằng dò bậc + chia đôi tới ``depth_resolution_mm``; ``NaN`` khi không tính
 được trong cận (không trả 0 thay cho "không biết"); 0.0 chỉ cho đỉnh không undercut (đúng định nghĩa).
 
+Hiệu lực hướng lắp theo cung hàm (P-02 / E10, K22 §10): ``insertion_direction_check`` kiểm DẤU thành phần z của hướng
+theo hàm (hàm trên: z > 0; hàm dưới: z < 0; z = 0 luôn không hợp lệ), cộng tỉ lệ undercut như một kiểm tra bổ sung.
+Không biết hàm -> UNKNOWN, không bao giờ PASS (``passed`` = False). Biến thể ImplantVN cũ (chỉ tỉ lệ undercut) vẫn gọi
+được: ``insertion_direction_check_ratio_only``.
+
 Mọi ngưỡng (eps, tỉ lệ tối đa, cận nghiêng, bước lưới) là tham số BẮT BUỘC, không mặc định lâm sàng.
 Ý tưởng tham khảo (viết độc lập, không port): DentCraft ``axis.rs`` (MIT OR Apache-2.0: bản đồ khuất bằng tia +
 độ sâu ngang + tìm trục trong nón); Slicer-FSP RegisterModule (chỉ đọc: lọc góc pháp tuyến theo trục cố định, không có
@@ -263,9 +268,57 @@ class InsertionCheck:
     region_area_mm2: float
     fraction: float
     max_fraction: float
-    passed: bool
+    ratio_passed: bool              # kiểm tỉ lệ undercut (biến thể ImplantVN cũ): fraction <= max_fraction
     n_region_faces: int
     direction: Tuple[float, float, float]
+    sign_status: str = "UNKNOWN"    # kiểm dấu z theo hàm: "PASS" | "FAIL" | "UNKNOWN"
+    jaw: Optional[str] = None       # "upper" | "lower" | None (chưa biết)
+    z_component: float = float("nan")
+    status: str = "UNKNOWN"         # kết luận: "PASS" | "FAIL" | "UNKNOWN"
+    passed: bool = False            # True <=> status == "PASS" (UNKNOWN không bao giờ là PASS)
+
+
+@dataclass(frozen=True)
+class SignCheck:
+    status: str                     # "PASS" | "FAIL" | "UNKNOWN"
+    jaw: Optional[str]
+    z_component: float
+    reason: str
+
+
+_JAW_UPPER = ("upper", "maxilla", "maxillary")
+_JAW_LOWER = ("lower", "mandible", "mandibular")
+
+
+def _norm_jaw(jaw: Any) -> Optional[str]:
+    if jaw is None:
+        return None
+    if not isinstance(jaw, str):
+        raise InsertionError("jaw: chuỗi 'upper'|'lower' hoặc None")
+    k = jaw.strip().lower()
+    if k in _JAW_UPPER:
+        return "upper"
+    if k in _JAW_LOWER:
+        return "lower"
+    raise InsertionError("jaw không hợp lệ: %r (chấp nhận upper/maxilla, lower/mandible, hoặc None)" % (jaw,))
+
+
+def insertion_direction_sign_check(direction: Any, jaw: Any = None) -> SignCheck:
+    """Hiệu lực hướng lắp theo dấu thành phần z (K22 §10, tái hiện kiểm tra đã giải mã của BSR, ``R_H_verification`` K7).
+
+    ``direction`` = d của module này (hướng ĐẶT, miệng -> mô) trong hệ có +z là hướng lên của bệnh nhân (CBCT_LPS).
+    Hàm trên: hợp lệ <=> d_z > 0 (nghiêm ngặt); hàm dưới: hợp lệ <=> d_z < 0 (nghiêm ngặt); d_z = 0 luôn FAIL. Không có
+    kiểm tra độ lớn hay độ lệch so với trục đứng. ``jaw=None`` -> ``UNKNOWN`` (không phải PASS; BSR coi hàm không rõ là hàm
+    trên, ImplantVN từ chối đoán). Hướng NaN/Inf/0-vector -> ``InsertionError``.
+    """
+    d = _unit(direction, "direction")
+    j = _norm_jaw(jaw)
+    z = float(d[2])
+    if j is None:
+        return SignCheck("UNKNOWN", None, z, "thiếu thông tin hàm (upper/lower): không kết luận được")
+    ok = z > 0.0 if j == "upper" else z < 0.0
+    return SignCheck("PASS" if ok else "FAIL", j, z,
+                     "d_z=%+.6g, hàm %s cần d_z %s 0" % (z, j, ">" if j == "upper" else "<"))
 
 
 def _point_in_polygon(pts: np.ndarray, poly: np.ndarray) -> np.ndarray:
@@ -323,14 +376,7 @@ def _face_undercut_area(V, F, d, eps, mask) -> Tuple[float, float]:
     return float(area[sel][u].sum()), tot
 
 
-def insertion_direction_check(mesh: Any, direction: Any, *, eps: float, max_undercut_fraction: float,
-                              region_faces: Any = None, footprint: Any = None) -> InsertionCheck:
-    """Tỉ lệ diện tích undercut (tâm mặt bị che theo hướng tháo) trong vùng phủ guide.
-
-    Vùng phủ: ``region_faces`` (chỉ số hoặc mask bool) HOẶC ``footprint`` (``guide_body.FootprintSpec``, mặt có
-    tâm chiếu trong đa giác và w trong [w_min, w_max]). ``max_undercut_fraction`` in [0, 1] bắt buộc: ``passed``
-    <=> fraction <= ngưỡng. Vùng rỗng -> lỗi.
-    """
+def _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint):
     V, F = _mesh(mesh)
     d = _unit(direction, "direction")
     e = _pos(eps, "eps")
@@ -341,7 +387,40 @@ def insertion_direction_check(mesh: Any, direction: Any, *, eps: float, max_unde
     mask = _mask(V, F, region_faces, footprint)
     ua, tot = _face_undercut_area(V, F, d, e, mask)
     fr = ua / tot
-    return InsertionCheck(ua, tot, fr, mx, bool(fr <= mx), int(mask.sum()), (float(d[0]), float(d[1]), float(d[2])))
+    return d, ua, tot, fr, mx, int(mask.sum())
+
+
+def insertion_direction_check_ratio_only(mesh: Any, direction: Any, *, eps: float, max_undercut_fraction: float,
+                                         region_faces: Any = None, footprint: Any = None) -> InsertionCheck:
+    """Biến thể ImplantVN cũ (đo hình học, KHÔNG kiểm dấu theo hàm): ``passed`` <=> fraction <= ngưỡng.
+    ``sign_status`` = "UNKNOWN" và ``status`` = "PASS"/"FAIL" chỉ theo tỉ lệ. Giữ để đối chứng với biến thể mặc định."""
+    d, ua, tot, fr, mx, n = _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint)
+    ok = bool(fr <= mx)
+    return InsertionCheck(ua, tot, fr, mx, ok, n, (float(d[0]), float(d[1]), float(d[2])),
+                          "UNKNOWN", None, float(d[2]), "PASS" if ok else "FAIL", ok)
+
+
+def insertion_direction_check(mesh: Any, direction: Any, *, eps: float, max_undercut_fraction: float,
+                              jaw: Any = None, region_faces: Any = None, footprint: Any = None) -> InsertionCheck:
+    """Hiệu lực hướng lắp = kiểm dấu z theo hàm (BSR, :func:`insertion_direction_sign_check`) VÀ tỉ lệ diện tích undercut
+    (ImplantVN, bổ sung).
+
+    Vùng phủ: ``region_faces`` (chỉ số hoặc mask bool) HOẶC ``footprint`` (``guide_body.FootprintSpec``). ``max_undercut_fraction``
+    in [0, 1] bắt buộc. Kết luận (fail closed): dấu FAIL -> FAIL; dấu UNKNOWN (``jaw=None``) -> UNKNOWN, ``passed`` False;
+    dấu PASS -> PASS <=> fraction <= ngưỡng. Vùng rỗng -> lỗi. Biến thể chỉ-tỉ-lệ cũ:
+    :func:`insertion_direction_check_ratio_only`.
+    """
+    d, ua, tot, fr, mx, n = _ratio_part(mesh, direction, eps, max_undercut_fraction, region_faces, footprint)
+    sg = insertion_direction_sign_check(d, jaw)
+    ratio_ok = bool(fr <= mx)
+    if sg.status == "FAIL":
+        status = "FAIL"
+    elif sg.status == "UNKNOWN":
+        status = "UNKNOWN"
+    else:
+        status = "PASS" if ratio_ok else "FAIL"
+    return InsertionCheck(ua, tot, fr, mx, ratio_ok, n, (float(d[0]), float(d[1]), float(d[2])),
+                          sg.status, sg.jaw, sg.z_component, status, status == "PASS")
 
 
 @dataclass(frozen=True)

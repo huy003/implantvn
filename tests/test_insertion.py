@@ -139,16 +139,16 @@ def test_depth_nan_when_unresolved():
 def test_check_fraction_sphere_and_box():
     V, F = icosphere(5.0, 4)
     r = insertion_direction_check((V, F), DOWN, eps=EPS, max_undercut_fraction=0.6, region_faces=np.arange(len(F)))
-    assert r.fraction == pytest.approx(0.5, abs=0.02) and r.passed
+    assert r.fraction == pytest.approx(0.5, abs=0.02) and r.ratio_passed
     r2 = insertion_direction_check((V, F), DOWN, eps=EPS, max_undercut_fraction=0.4, region_faces=np.arange(len(F)))
-    assert not r2.passed
+    assert not r2.ratio_passed
     # hộp lồi, bỏ mặt đáy (mặt có pháp tuyến cùng chiều d): chỉ còn mặt nghiêng không có
     bv, bf = box((5, 5, 5))
     cen = bv[bf].mean(1)
     n = np.cross(bv[bf[:, 1]] - bv[bf[:, 0]], bv[bf[:, 2]] - bv[bf[:, 0]])
     keep = n[:, 2] > -1e-9                    # bỏ mặt đáy
     r3 = insertion_direction_check((bv, bf), DOWN, eps=EPS, max_undercut_fraction=0.0, region_faces=keep)
-    assert r3.fraction == 0.0 and r3.passed
+    assert r3.fraction == 0.0 and r3.ratio_passed
 
 
 def test_check_footprint_region():
@@ -233,3 +233,68 @@ def test_consistent_with_guide_body_blockout():
     assert clear.sum() > 0.5 * len(V)
     assert np.array_equal(m.is_undercut[clear], dsw[clear] < 0)
     assert m.is_undercut.sum() > 0 and (~m.is_undercut).sum() > 0
+
+
+# ---------------------------------------------------------------- P-02 / E10: kiểm dấu z theo hàm (K22 §10)
+from ivn.insertion import insertion_direction_check_ratio_only, insertion_direction_sign_check  # noqa: E402
+
+
+@pytest.mark.parametrize("jaw,d,expect", [
+    ("upper", (0, 0, 1), "PASS"), ("upper", (0, 0, -1), "FAIL"), ("upper", (1, 0, 0), "FAIL"),       # z = 0 luôn FAIL
+    ("lower", (0, 0, -1), "PASS"), ("lower", (0, 0, 1), "FAIL"), ("lower", (0, 1, 0), "FAIL"),
+    ("maxilla", (0.3, 0.1, 0.9), "PASS"), ("mandible", (0.3, 0.1, -0.9), "PASS"),
+    ("upper", (1, 0, 1e-9), "PASS"),            # nghiêm ngặt: bất kỳ z > 0, không có độ lệch tối thiểu so với trục đứng
+    ("lower", (1, 0, 1e-9), "FAIL"),
+])
+def test_sign_check_table(jaw, d, expect):
+    assert insertion_direction_sign_check(d, jaw).status == expect
+
+
+def test_sign_check_default_30deg_both_jaws_valid_90deg_not():
+    """Hướng mặc định BSR: trục -z quay quanh x góc a (hàm dưới a=30°, hàm trên 180-a=150°) -> z = -cos(a)."""
+    for jaw, a in (("lower", 30.0), ("upper", 150.0)):
+        r = math.radians(a)
+        d = (0.0, math.sin(r), -math.cos(r))
+        assert insertion_direction_sign_check(d, jaw).status == "PASS"
+    for jaw in ("upper", "lower"):  # 90°: z = 0 chính xác -> không hợp lệ cho cả hai hàm
+        assert insertion_direction_sign_check((0.0, 1.0, 0.0), jaw).status == "FAIL"
+
+
+def test_sign_check_unknown_jaw_is_not_pass():
+    s = insertion_direction_sign_check((0, 0, 1), None)
+    assert s.status == "UNKNOWN" and s.jaw is None
+
+
+def test_sign_check_rejects_bad_input():
+    for bad in ((0, 0, 0), (float("nan"), 0, 1), (0, 0), "abc"):
+        with pytest.raises(InsertionError):
+            insertion_direction_sign_check(bad, "upper")
+    with pytest.raises(InsertionError):
+        insertion_direction_sign_check((0, 0, 1), "both")
+    with pytest.raises(InsertionError):
+        insertion_direction_sign_check((0, 0, 1), 3)
+
+
+def test_check_combines_sign_and_ratio_fail_closed():
+    V, F = icosphere(5.0, 2)
+    kw = dict(eps=EPS, region_faces=np.arange(len(F)))
+    # hàm trên đặt từ dưới lên d=+z: nửa trên bị undercut (0.5); ngưỡng 0.6 -> tỉ lệ đạt, dấu đạt -> PASS
+    r = insertion_direction_check((V, F), (0, 0, 1), max_undercut_fraction=0.6, jaw="upper", **kw)
+    assert r.sign_status == "PASS" and r.ratio_passed and r.status == "PASS" and r.passed
+    # dấu đạt nhưng tỉ lệ vượt -> FAIL (kiểm tỉ lệ là kiểm tra BỔ SUNG, vẫn có hiệu lực)
+    r = insertion_direction_check((V, F), (0, 0, 1), max_undercut_fraction=0.4, jaw="upper", **kw)
+    assert r.sign_status == "PASS" and not r.ratio_passed and r.status == "FAIL" and not r.passed
+    # tỉ lệ đạt nhưng dấu sai (hàm dưới mà d_z > 0) -> FAIL
+    r = insertion_direction_check((V, F), (0, 0, 1), max_undercut_fraction=0.6, jaw="lower", **kw)
+    assert r.ratio_passed and r.sign_status == "FAIL" and r.status == "FAIL" and not r.passed
+    # thiếu hàm -> UNKNOWN, KHÔNG PASS dù tỉ lệ rất tốt (max=1.0)
+    r = insertion_direction_check((V, F), (0, 0, 1), max_undercut_fraction=1.0, **kw)
+    assert r.ratio_passed and r.sign_status == "UNKNOWN" and r.status == "UNKNOWN" and not r.passed
+
+
+def test_ratio_only_variant_keeps_legacy_semantics():
+    V, F = icosphere(5.0, 2)
+    r = insertion_direction_check_ratio_only((V, F), DOWN, eps=EPS, max_undercut_fraction=0.6, region_faces=np.arange(len(F)))
+    assert r.passed and r.ratio_passed and r.fraction == pytest.approx(0.5, abs=0.05)
+    r2 = insertion_direction_check_ratio_only((V, F), DOWN, eps=EPS, max_undercut_fraction=0.4, region_faces=np.arange(len(F)))
+    assert not r2.passed

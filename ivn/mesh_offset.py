@@ -8,10 +8,11 @@ Quy trình (thiết kế độc lập; xem docs/knowledge/K17.md):
    w = |d| + 2*spacing (tam giác phát tán lên các nút trong hộp bao mở rộng w); nút xa hơn giữ w.
 4. Dấu: đếm giao tia theo +x (chẵn/lẻ) trên cả lưới, tia dịch nhẹ để tránh trúng cạnh/đỉnh; kiểm
    chẵn lẻ từng tia, thử lại với dịch khác, vẫn lỗi -> raise (fail closed).
-5. phi = dấu * khoảng cách (âm = trong). Trích iso-surface phi = d bằng marching TETRAHEDRA trên phân
-   hoạch Kuhn (6 tứ diện/ô, đường chéo nhất quán): không cần bảng tra, không có ca mơ hồ, bề mặt
-   đóng kín theo cấu trúc (đỉnh gắn theo cạnh lưới). Ghi chú: BSR dùng FlyingEdges (marching cubes)
-   — iso-surface tương đương, khác phân hoạch tam giác (xem K17.md).
+5. phi = dấu * khoảng cách (âm = trong). Trích iso-surface phi = d. Mặc định (P-02, K17 §9): ``vtkFlyingEdges3D``
+   khi ``vtk`` import được (runtime Slicer), tái hiện hậu xử lý lưới của BSR; thiếu VTK -> marching TETRAHEDRA trên
+   phân hoạch Kuhn (6 tứ diện/ô, đường chéo nhất quán; không bảng tra, không ca mơ hồ, đóng kín theo cấu trúc).
+   Biến thể marching tets vẫn gọi được bằng ``method="marching_tets"``; kết quả luôn mang nhãn ``method``
+   (provenance), nên việc rơi về marching tets không bao giờ im lặng.
 
 Không có giá trị mặc định cho ``offset_mm`` và ``spacing_mm``. Offset <= 0 bị từ chối (âm chỉ khi
 ``allow_negative=True``; 0 luôn bị từ chối). KHÔNG decimate (hằng 1.1x số đỉnh của BSR chỉ là giá
@@ -26,6 +27,7 @@ Chỉ dùng numpy + scipy; tương thích Python 3.9 / numpy 1.26.
 """
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import Any, Optional, Tuple
@@ -42,6 +44,10 @@ __all__ = [
     "offset_mesh",
     "signed_distance_grid",
     "iso_surface_closed",
+    "iso_surface",
+    "IsoSurfaceResult",
+    "vtk_available",
+    "ISO_METHODS",
     "validate_closed_mesh",
     "unsigned_distance_to_mesh",
     "closest_point_on_triangles",
@@ -59,6 +65,11 @@ _VERTEX_BOUND_FACTOR = math.sqrt(3.0) / 2.0  # cạnh chéo marching tets dài t
 _AMBIG_RADIUS = 0.25  # (theo bước lưới) nút sát mặt hơn mức này được bỏ phiếu đa số giữa 3 trục
 _WELD_TOL = 1e-4  # (theo bước lưới) gộp đỉnh trùng khi iso chạm nút lưới
 _TIE_EPS = 1e-6  # (theo bước lưới) đẩy phi == iso sang phía ngoài để tránh ca suy biến
+
+
+_LOG = logging.getLogger("ivn.mesh_offset")
+ISO_METHODS = ("flying_edges", "marching_tets")
+_WARNED_NO_VTK = False
 
 
 class MeshOffsetError(MeshError):
@@ -81,6 +92,7 @@ class MeshOffsetResult:
     euler_characteristic: int
     signed_volume_mm3: float
     n_degenerate_faces: int         # mặt diện tích ~0 (giữ nguyên, không xóa để không mở lỗ)
+    iso_method: str = "marching_tets"  # provenance: backend trích iso thực sự đã dùng ("flying_edges" | "marching_tets")
 
 
 # ---------------------------------------------------------------------------
@@ -556,16 +568,94 @@ def _signed_field(tri, origin, s, shape, w, max_pair_evals):
     return phi, n_band
 
 
-def iso_surface_closed(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: str = "iso-surface rỗng",
-                       iso_shift: float = 0.0):
-    """Mặt phi = 0 (phi < 0 = trong) của trường lưới: đẩy phi == 0 sang phía ngoài, marching tets, gộp đỉnh,
-    kiểm kín/đa tạp/Euler. Trả ``(vertices, faces, is_closed, euler)`` (hệ lưới, gốc ``origin``); sai -> raise.
+@dataclass(frozen=True)
+class IsoSurfaceResult:
+    vertices: np.ndarray   # (V, 3) float64, hệ lưới (gốc ``origin``)
+    faces: np.ndarray      # (F, 3) int64, pháp tuyến hướng phía phi tăng (ra ngoài khi phi < 0 là trong)
+    is_closed: bool
+    euler: int
+    method: str            # provenance: backend đã dùng ("flying_edges" | "marching_tets")
 
-    ``iso_shift`` (theo bước lưới, mặc định 0): cộng ``iso_shift * spacing`` vào phi trước khi trích (dời iso vào phía trong
-    một đoạn nhỏ). Dùng khi hình học thẳng hàng với lưới (nhiều nút phi == 0 đúng): đẩy đỉnh iso tách khỏi nút lưới hơn
-    dung sai gộp đỉnh để không tạo đỉnh thắt (không đa tạp). Sửa ``phi`` tại chỗ (ca phi == 0). Yêu cầu: phi hữu hạn; mọi nút biên lưới phi > 0 (mặt phải nằm gọn
-    trong lưới, nếu không mặt hở -> bị từ chối ở bước kiểm kín).
+
+def _vtk_modules():
+    """Trả ``(vtkImageData, vtkFlyingEdges3D, numpy_support)`` hoặc ``None`` nếu không import được VTK."""
+    try:
+        from vtkmodules.vtkCommonDataModel import vtkImageData
+        from vtkmodules.vtkFiltersCore import vtkFlyingEdges3D
+        from vtkmodules.util import numpy_support
+    except Exception:  # noqa: BLE001 - mọi lỗi import (thiếu gói, thiếu thư viện native) đều = không có VTK
+        return None
+    return vtkImageData, vtkFlyingEdges3D, numpy_support
+
+
+def vtk_available() -> bool:
+    """True nếu ``vtkFlyingEdges3D`` dùng được (runtime Slicer)."""
+    return _vtk_modules() is not None
+
+
+def _extract_isosurface_vtk(phi: np.ndarray, s: float, origin: np.ndarray):
+    """Mặt phi = 0 bằng ``vtkFlyingEdges3D`` (K17 §9). Cùng quy ước với ``_extract_isosurface``: phi < 0 là trong,
+    pháp tuyến hướng phía phi tăng. Lưới VTK đặt gốc (0,0,0) rồi cộng ``origin`` bằng float64 (đỉnh VTK là float32,
+    tọa độ tương đối nhỏ nên mất chính xác không đáng kể). Thứ tự phi (x nhanh nhất) = ``ravel(order="F")``."""
+    mods = _vtk_modules()
+    if mods is None:
+        raise MeshOffsetError("vtk không import được: không thể dùng method='flying_edges'")
+    vtkImageData, vtkFlyingEdges3D, ns = mods
+    nx, ny, nz = phi.shape
+    img = vtkImageData()
+    img.SetDimensions(int(nx), int(ny), int(nz))
+    img.SetSpacing(float(s), float(s), float(s))
+    img.SetOrigin(0.0, 0.0, 0.0)
+    arr = ns.numpy_to_vtk(np.ascontiguousarray(phi.ravel(order="F")), deep=True)
+    arr.SetName("phi")
+    img.GetPointData().SetScalars(arr)
+    fe = vtkFlyingEdges3D()
+    fe.SetInputData(img)
+    fe.SetNumberOfContours(1)
+    fe.SetValue(0, 0.0)
+    fe.ComputeNormalsOff()
+    fe.ComputeGradientsOff()
+    fe.ComputeScalarsOff()
+    fe.Update()
+    out = fe.GetOutput()
+    if out.GetNumberOfPoints() == 0 or out.GetNumberOfPolys() == 0:
+        return np.empty((0, 3)), np.empty((0, 3), dtype=np.int64)
+    pts = ns.vtk_to_numpy(out.GetPoints().GetData()).astype(np.float64)
+    conn = ns.vtk_to_numpy(out.GetPolys().GetConnectivityArray()).astype(np.int64)
+    if conn.shape[0] % 3 != 0:
+        raise MeshOffsetError("vtkFlyingEdges3D trả đa giác không phải tam giác")
+    faces = conn.reshape(-1, 3)
+    verts = pts + origin
+    a, b, c = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+    vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
+    if vol < 0.0:  # VTK đặt pháp tuyến về phía phi giảm: đảo để khớp quy ước (hướng ra ngoài)
+        faces = faces[:, ::-1].copy()
+    return verts, faces
+
+
+def iso_surface(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: str = "iso-surface rỗng",
+                iso_shift: float = 0.0, method: Optional[str] = None) -> IsoSurfaceResult:
+    """Mặt phi = 0 (phi < 0 = trong) của trường lưới, có nhãn backend.
+
+    ``method``: ``None``/``"auto"`` (mặc định) = ``flying_edges`` nếu VTK import được, ngược lại ``marching_tets``;
+    ``"flying_edges"`` = ``vtkFlyingEdges3D`` (thiếu VTK -> ``MeshOffsetError``, không rơi âm thầm);
+    ``"marching_tets"`` = biến thể marching tetrahedra Kuhn gốc của ImplantVN (K17).
+    Ở chế độ tự động: VTK có nhưng mặt FlyingEdges không kín/đa tạp (ca mơ hồ của marching cubes) hoặc VTK thiếu
+    -> rơi về marching tets, ghi log WARNING và ``result.method == "marching_tets"``. Mọi backend cùng qua gộp đỉnh và kiểm
+    kín/đa tạp/Euler; sai -> raise. Hợp đồng đầu vào: phi hữu hạn, mọi nút biên lưới phi > 0 (mặt chạm biên lưới -> hở -> bị
+    từ chối; KHÔNG đệm tự động vì sẽ che hình học bị cắt). ``iso_shift`` (theo bước lưới) cộng ``iso_shift * spacing`` vào
+    phi trước khi trích (dời iso vào trong; sửa ``phi`` tại chỗ), dùng khi hình học thẳng hàng lưới để đỉnh iso tách khỏi
+    nút hơn dung sai gộp đỉnh.
     """
+    global _WARNED_NO_VTK
+    if method is None or method == "auto":
+        want = "auto"
+    elif method in ISO_METHODS:
+        want = method
+    else:
+        raise MeshOffsetError(f"method không hợp lệ: {method!r}; chọn None/'auto' hoặc một trong {ISO_METHODS}")
+    if want == "flying_edges" and not vtk_available():
+        raise MeshOffsetError("method='flying_edges' cần vtk (có trong runtime Slicer); vtk không import được")
     s = float(spacing_mm)
     org = np.asarray(origin, dtype=np.float64)
     if iso_shift != 0.0:
@@ -575,17 +665,55 @@ def iso_surface_closed(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty
         phi[tie] = np.float32(_TIE_EPS * s)
     if not np.all(np.isfinite(phi)):
         raise MeshOffsetError("SDF chứa giá trị không hữu hạn")
-    verts, fcs = _extract_isosurface(phi, s, org)
-    if fcs.shape[0] == 0:
-        raise MeshOffsetError(empty_msg)
-    verts, fcs = _weld(verts, fcs, _WELD_TOL * s)
-    if fcs.shape[0] == 0:
-        raise MeshOffsetError("iso-surface rỗng sau khi gộp đỉnh")
-    closed, euler = _closed_manifold_stats(fcs, verts.shape[0])
-    if not closed:
-        raise MeshOffsetError("iso-surface không kín/không đa tạp (bất thường): từ chối kết quả")
-    _check_euler(fcs, verts.shape[0])
-    return verts, fcs, closed, euler
+
+    def _run(kind: str) -> IsoSurfaceResult:
+        if kind == "flying_edges":
+            verts, fcs = _extract_isosurface_vtk(phi, s, org)
+        else:
+            verts, fcs = _extract_isosurface(phi, s, org)
+        if fcs.shape[0] == 0:
+            raise MeshOffsetError(empty_msg)
+        verts, fcs = _weld(verts, fcs, _WELD_TOL * s)
+        if fcs.shape[0] == 0:
+            raise MeshOffsetError("iso-surface rỗng sau khi gộp đỉnh")
+        closed, euler = _closed_manifold_stats(fcs, verts.shape[0])
+        if not closed:
+            raise MeshOffsetError(f"iso-surface ({kind}) không kín/không đa tạp (bất thường): từ chối kết quả")
+        _check_euler(fcs, verts.shape[0])
+        return IsoSurfaceResult(verts, fcs, closed, euler, kind)
+
+    if want == "marching_tets":
+        return _run("marching_tets")
+    if want == "flying_edges":
+        res = _run("flying_edges")
+    else:
+        if not vtk_available():
+            if not _WARNED_NO_VTK:
+                _WARNED_NO_VTK = True
+                _LOG.warning("vtk không có: trích iso-surface rơi về marching_tets (provenance 'marching_tets')")
+            return _run("marching_tets")
+        try:
+            res = _run("flying_edges")
+        except MeshOffsetError as exc:
+            if "không kín" not in str(exc) and "Euler" not in str(exc):
+                raise
+            _LOG.warning("flying_edges cho mặt không kín/đa tạp (%s): rơi về marching_tets", exc)
+            return _run("marching_tets")
+    if res.faces.shape[0] and float(np.einsum("ij,ij->", res.vertices[res.faces[:, 0]],
+                                              np.cross(res.vertices[res.faces[:, 1]], res.vertices[res.faces[:, 2]]))) <= 0.0:
+        raise MeshOffsetError("iso-surface (flying_edges): thể tích có dấu <= 0 (định hướng sai)")
+    return res
+
+
+def iso_surface_closed(phi: np.ndarray, spacing_mm: float, origin: Any, *, empty_msg: str = "iso-surface rỗng",
+                       iso_shift: float = 0.0, method: Optional[str] = None):
+    """Như :func:`iso_surface` nhưng trả ``(vertices, faces, is_closed, euler)`` (API cũ; mất nhãn backend).
+
+    ``method`` mặc định ``None`` = tự động (``flying_edges`` khi có VTK, ngược lại ``marching_tets``); đặt
+    ``method="marching_tets"`` để giữ biến thể ImplantVN. Cần provenance -> gọi :func:`iso_surface`.
+    """
+    r = iso_surface(phi, spacing_mm, origin, empty_msg=empty_msg, iso_shift=iso_shift, method=method)
+    return r.vertices, r.faces, r.is_closed, r.euler
 
 
 def validate_closed_mesh(vertices: Any, faces: Any):
@@ -658,6 +786,7 @@ def offset_mesh(
     max_voxels: int = MAX_VOXELS_DEFAULT,
     max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT,
     verify: bool = True,
+    iso_method: Optional[str] = None,
 ) -> MeshOffsetResult:
     """Offset mesh kín một khoảng ``offset_mm`` (>0 nở ra; <0 co vào khi ``allow_negative``).
 
@@ -666,6 +795,9 @@ def offset_mesh(
     ``max_pair_evals``, kết quả rỗng (offset âm lớn hơn bề dày) -> ``MeshOffsetError``.
     Chất lượng: sai số hình học cỡ ``spacing_mm`` (xem ``MeshOffsetResult``); chọn spacing nhỏ hơn
     dung sai cần thiết — giá trị cụ thể do người gọi quyết định.
+
+    ``iso_method``: backend trích iso (xem :func:`iso_surface`); ``None`` = tự động (FlyingEdges khi có VTK).
+    Backend thực sự đã dùng nằm ở ``MeshOffsetResult.iso_method``.
     """
     d = _scalar(offset_mm, "offset_mm")
     s = _scalar(spacing_mm, "spacing_mm")
@@ -700,10 +832,12 @@ def offset_mesh(
 
     phi, n_band = _signed_field(tri, origin, s, shape, w, int(max_pair_evals))
     phi -= np.float32(d)
-    verts, fcs, closed, euler = iso_surface_closed(
+    iso = iso_surface(
         phi, s, origin,
         empty_msg="iso-surface rỗng: offset âm vượt bề dày mesh hoặc spacing_mm quá thô so với |offset|",
+        method=iso_method,
     )
+    verts, fcs, closed, euler = iso.vertices, iso.faces, iso.is_closed, iso.euler
     a, b, c = verts[fcs[:, 0]], verts[fcs[:, 1]], verts[fcs[:, 2]]
     out_vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
     area2 = np.linalg.norm(np.cross(b - a, c - a), axis=1)
@@ -734,4 +868,5 @@ def offset_mesh(
         euler_characteristic=euler,
         signed_volume_mm3=out_vol,
         n_degenerate_faces=n_degen,
+        iso_method=iso.method,
     )
