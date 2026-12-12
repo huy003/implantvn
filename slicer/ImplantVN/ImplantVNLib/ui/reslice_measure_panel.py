@@ -56,6 +56,8 @@ class ResliceMeasurePanel:
         self._on_saved = on_saved
         self._views: list[tuple[Any, Any, Any, Any, str]] = []
         self._rulers: dict[str, Any] = {}
+        self._preview_editor: Callable[[], Any] | None = None
+        self._preview_transform = self._preview_tag = None
         self._mpr_key = self._profile_key = None
         self.widget = qt.QGroupBox("MPR implant và đo xương")
         layout = qt.QFormLayout(self.widget)
@@ -134,7 +136,21 @@ class ResliceMeasurePanel:
             self.assessment_status.clear()
             self.mpr_status.clear()
         self.step.bind_editor(self._on_implant_changed)
+        editor = self._preview_editor() if self._preview_editor else None
+        self._bind_preview(getattr(getattr(editor, "scene", None), "transform_node", None))
         self._on_implant_changed()
+
+    def _bind_preview(self, transform: Any) -> None:
+        # The demo editor is intentionally never stored in session.plan_edit.
+        if transform is self._preview_transform:
+            return
+        if self._preview_transform is not None:
+            self._preview_transform.RemoveObserver(self._preview_tag)
+        self._preview_transform, self._preview_tag = transform, None
+        self._mpr_key = None  # the editor may have recentered the views
+        if transform is not None:
+            self._preview_tag = transform.AddObserver(
+                transform.TransformModifiedEvent, lambda *_: self._on_implant_changed(), -1.0)
 
     def _on_implant_changed(self) -> None:
         try:
@@ -238,8 +254,10 @@ class ResliceMeasurePanel:
             node = slicer.mrmlScene.AddNewNodeByClass(cls, "ImplantVN " + prompt)
             self._rulers[kind] = node
             node.CreateDefaultDisplayNodes()
-            node.SetMaximumNumberOfControlPoints(count)
-            node.SetRequiredNumberOfControlPoints(count)
+            # Slicer 5.8 lines have two fixed endpoints and no point-count setters.
+            if kind == "angle":
+                node.SetMaximumNumberOfControlPoints(count)
+                node.SetRequiredNumberOfControlPoints(count)
             node.SetControlPointLabelFormat("%d")
             for event in (node.PointModifiedEvent, node.PointPositionDefinedEvent, node.PointPositionUndefinedEvent):
                 node.AddObserver(event, lambda *_, ruler=kind: self._read_ruler(ruler))
@@ -320,6 +338,7 @@ class ResliceMeasurePanel:
 
     def dispose(self) -> None:
         self.step.unbind_editor()
+        self._bind_preview(None)
         self._restore_views()
         self._clear_rulers()
 
@@ -328,7 +347,24 @@ def attach_reslice_measure_panel(
     shell: Any, layout: Any, *, pose_provider: Callable[[], Any] | None = None,
 ) -> ResliceMeasurePanel:
     """Add to the Step 5 layout; call refresh after editor refresh, dispose on cleanup."""
-    step = register_reslice_measure_step(shell.session, pose_provider=pose_provider)
+    def preview_editor():
+        session = shell.session
+        if session.demo_mode and session.is_real_case() and session.real_seed is None:
+            panel = shell.implant_edit_panel
+            if panel is not None and panel._bundle_ref is session.demo_bundle:
+                return panel.editor
+        return None
+
+    def pose():
+        editor = preview_editor()
+        if editor is not None:
+            return editor.current_pose
+        if shell.session.demo_mode and shell.session.is_real_case():
+            return shell.session.current_real_pose()
+        return pose_provider() if pose_provider else None
+
+    step = register_reslice_measure_step(shell.session, pose_provider=pose)
     panel = ResliceMeasurePanel(step, shell._actor_id, shell.refresh)
+    panel._preview_editor = preview_editor
     layout.addWidget(panel.widget)
     return panel
