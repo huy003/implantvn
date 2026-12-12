@@ -54,6 +54,33 @@ def test_demo_mode_blocks_official_export_until_approved(tmp_path) -> None:
     assert "PDF/XNav" in ms.EXPORT_BLOCKED_DEMO_VI
 
 
+def test_preview_pose_is_scoped_to_demo_and_current_case() -> None:
+    from types import SimpleNamespace
+
+    from ImplantVNLib.logic.implant_edit import EditPose
+
+    session = ShellSession(workflow_mode="demo")
+    bundle = SimpleNamespace(case_id="SYNTHETIC", pathway="mandible", is_real=True, site_fdi=None, locks={})
+    session.load_real_bundle(bundle)
+    preview = EditPose((10, 10, 10), (0, 0, -1), 4.0, 10.0)
+    edited = preview.replaced(platform_lps=(11, 10, 10))
+    session.draft_implant_pose = preview
+    assert session.current_real_pose() == preview
+    session.real_seed = preview
+    session.plan_edit = SimpleNamespace(current_pose=edited, dispose=lambda: None)
+    assert session.current_real_pose() == edited
+    session.drop_plan_edit()
+    assert session.current_real_pose() == preview
+    session.real_seed = None
+    session.set_workflow_mode("audit")
+    assert session.current_real_pose() is None
+    session.set_workflow_mode("demo")
+    assert session.current_real_pose() is None
+    session.draft_implant_pose = preview
+    session.load_real_bundle(bundle)
+    assert session.current_real_pose() is None
+
+
 def test_switching_mode_never_changes_review_graph() -> None:
     s = ShellSession(workflow_mode="demo")
     s.select_step(7)
