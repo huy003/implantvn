@@ -299,3 +299,73 @@ def test_selfint_ignores_disjoint_nearly_coplanar_triangles_but_keeps_true_cross
     c = np.array([[[0.5, 0.5, -1.0], [0.5, 0.5, 1.0], [1.0, 0.5, 1.0]]])
     hit2, _ = _tri_tri(h, c, 1e-9)
     assert bool(hit2[0])
+
+
+# --------------------------------------------------------------------------- A11-21: kiểm tự cắt nắp rút gọn == quét đầy đủ (đáp án giải tích)
+
+
+def _crop_parts(lateral=5.0):
+    """Vòm cầu cắt ở z=6 (nắp trên) + hộp bên: trả (v, f, n_keep, n_cap, planes) như ``close_open_scan`` dựng trước khi kiểm."""
+    V, F = hemisphere(R=10.0, n_lat=48, n_lon=96)
+    roi = ic.CropROI(up_lps=(0.0, 0.0, 1.0), depth_mm=4.0, points_lps=[[0.0, 0.0, 10.0]], buffer_mm=3.0, lateral_buffer_mm=lateral)
+    up, level = ic._roi_cut_level(V, F, roi)
+    planes = [(up, level)]
+    v, f = ic.clip_below_plane(V, F, up, level)
+    f = np.vstack([f, ic._cap_planar_loops(v, f, [lp for lp in ic.boundary_loops(f, v.shape[0])], up)])
+    for nrm, lev in ic._lateral_planes(roi, up):
+        planes.append((nrm, lev))
+        v, f = ic.clip_below_plane(v, f, nrm, lev)
+        f = np.vstack([f, ic._cap_planar_loops(v, f, [lp for lp in ic.boundary_loops(f, v.shape[0])
+                                                      if float(np.abs(v[lp] @ nrm - lev).max()) < 1e-6], nrm)])
+    on = np.zeros(f.shape[0], dtype=bool)
+    for nrm, lev in planes:
+        on |= np.all(np.abs(v[f] @ nrm - lev) < 1e-6, axis=1)
+    f = np.vstack([f[~on], f[on]])
+    return v, f, int((~on).sum()), int(on.sum()), planes
+
+
+def test_cap_selfint_reduced_check_matches_full_scan_clean_and_defective():
+    from ivn.mesh_selfint import self_intersections
+
+    v, f, n_keep, n_cap, planes = _crop_parts()
+    assert n_cap > 100 and len(planes) == 5
+    full = int(self_intersections(v, f, query=np.arange(n_keep, f.shape[0]))[0])
+    assert full == 0 and ic._selfint_new_faces(v, f, n_keep, n_cap, planes) == 0
+    # lỗi cài sẵn: kéo đỉnh vòm (z > 9,5, giữa hộp) xuống dưới mặt phẳng nắp z=6 -> mặt gốc xuyên nắp; quét rút gọn phải thấy y như quét đầy đủ
+    top = np.flatnonzero((v[:, 2] > 9.5) & (np.hypot(v[:, 0], v[:, 1]) < 3.0))
+    assert top.size
+    bad = v.copy()
+    bad[top[0], 2] = 5.0
+    full_bad = int(self_intersections(bad, f, query=np.arange(n_keep, f.shape[0]))[0])
+    assert full_bad > 0 and ic._selfint_new_faces(bad, f, n_keep, n_cap, planes) == full_bad
+
+
+# --------------------------------------------------------------------------- A11-21: đo độ dày tia (broadphase theo đoạn) đúng đáp án giải tích
+
+
+def _slab(t, w=30.0):
+    """Hộp w x w x t kín, 12 tam giác (mặt trên/dưới là tam giác LỚN so với mặt bên: đi qua nhánh duyệt vét cạn)."""
+    x, y, z = w / 2, w / 2, t / 2
+    V = np.array([[sx * x, sy * y, sz * z] for sz in (-1, 1) for sy in (-1, 1) for sx in (-1, 1)], dtype=np.float64)
+    quads = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+    F = []
+    for a, b, c, d in quads:
+        F += [[a, b, c], [a, c, d]]
+    F = np.asarray(F, dtype=np.int64)
+    n = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    if float(np.einsum("ij,ij->", n, V[F].mean(axis=1) - V.mean(axis=0))) < 0:      # hướng ra ngoài
+        F = F[:, ::-1].copy()
+    return V, F
+
+
+def test_min_wall_thickness_slab_exact_and_fail_fast():
+    from ivn.guide_body import min_wall_thickness
+
+    for t in (2.0, 2.9):
+        V, F = _slab(t)
+        tmin, per = min_wall_thickness(V, F, cap_mm=3.0, spacing_mm=0.25, fail_below_mm=2.6, sample_spacing_mm=0.5)
+        assert abs(tmin - t) < 0.05 * t, (t, tmin)      # cổng đo có phép nón 20 độ ở mẫu nghi mỏng: sai lệch nhỏ phía dày, không bao giờ phía mỏng hơn đáp án
+    V, F = _slab(0.5)
+    fast, per_fast = min_wall_thickness(V, F, cap_mm=3.0, spacing_mm=0.25, fail_below_mm=2.6, sample_spacing_mm=0.5, fail_fast=True)
+    full, per_full = min_wall_thickness(V, F, cap_mm=3.0, spacing_mm=0.25, fail_below_mm=2.6, sample_spacing_mm=0.5)
+    assert fast < 2.6 and full < 2.6 and full <= fast + 1e-12   # fail_fast chỉ dừng sớm khi đỉnh đã dưới ngưỡng; nếu không thì làm đủ (kết quả như nhau)

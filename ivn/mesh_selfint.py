@@ -252,6 +252,15 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
         fa, fb = f[pairs[:, 0]], f[pairs[:, 1]]
         share = (fa[:, :, None] == fb[:, None, :]).any(axis=(1, 2))
         pairs = pairs[~share]
+    if len(pairs):
+        # A11-21: loại sớm cặp có hộp bao rời nhau (đệm eps): ``_tri_tri`` cũng loại các cặp này ở bước cuối (không cắt, không đồng phẳng được tính),
+        # nên kết quả không đổi; nhưng lưới băm với tam giác dài mảnh sinh hàng triệu ứng viên giả (đo: 6 triệu cặp -> ~10 s Möller).
+        tlo, thi = tri.min(axis=1), tri.max(axis=1)
+        keep = np.zeros(len(pairs), dtype=bool)
+        for s in range(0, len(pairs), 2_000_000):
+            pp = pairs[s:s + 2_000_000]
+            keep[s:s + 2_000_000] = (tlo[pp[:, 0]] <= thi[pp[:, 1]] + eps).all(axis=1) & (tlo[pp[:, 1]] <= thi[pp[:, 0]] + eps).all(axis=1)
+        pairs = pairs[keep]
     hits, cops = [], 0
     for s in range(0, len(pairs), 500_000):
         pp = pairs[s:s + 500_000]
