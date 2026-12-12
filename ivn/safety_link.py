@@ -27,12 +27,15 @@ from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ivn.canal import CanalPath, implant_canal_clearance_from_implant, implant_canal_clearance_mm
+from ivn.canal import (
+    CanalPath, canal_continuity_from_mask, implant_canal_clearance_from_implant, implant_canal_clearance_mm,
+)
 from ivn.decision.model import ImplantPlan
-from ivn.geom.geometry import Implant
-from ivn.geom.grid import GeometryError
+from ivn.geom.geometry import CanalContinuity, Implant
+from ivn.geom.grid import GeometryError, LabelMap
 from ivn.guide import DrillKitSpec, GuideError, SleeveSpec, drill_depth_mm
 from ivn.multi_implant import ImplantSolid, MultiImplantError, check_implant_pairs
+from ivn.pano import ArchCurve
 
 CANAL_PATH_METRICS: Tuple[str, ...] = (
     "clearance_canal_path_mm",
@@ -107,16 +110,30 @@ class DrillSafetyConfig:
 
 @dataclass(frozen=True)
 class CanalSafetyConfig:
-    """Ống thần kinh dạng đường ống (``CanalPath``, LPS mm cùng frame với plan) + mũi khoan tùy chọn."""
+    """Đường ống LPS, mũi khoan và kiểm liên tục cho một vị trí trên cung hàm."""
 
     path: CanalPath
     drill: Optional[DrillSafetyConfig] = None
+    canal_continuity: Optional[CanalContinuity] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, CanalPath):
             raise SafetyLinkError("CanalSafetyConfig.path: cần ivn.canal.CanalPath")
         if self.drill is not None and not isinstance(self.drill, DrillSafetyConfig):
             raise SafetyLinkError("CanalSafetyConfig.drill: cần DrillSafetyConfig hoặc None")
+        if self.canal_continuity is not None and not isinstance(self.canal_continuity, CanalContinuity):
+            raise SafetyLinkError("CanalSafetyConfig.canal_continuity: cần CanalContinuity hoặc None")
+
+    @classmethod
+    def from_mask(
+        cls, path: CanalPath, mask: LabelMap, arch: ArchCurve, *,
+        site_s_mm: float, window_mm: float, max_gap_mm: float, drill: Optional[DrillSafetyConfig] = None,
+    ) -> CanalSafetyConfig:
+        """Lấy mẫu mask gốc một lần cho các phương án cùng vị trí, kể cả khi path đã làm trơn."""
+        continuity = canal_continuity_from_mask(
+            mask, arch, site_s_mm=site_s_mm, window_mm=window_mm, max_gap_mm=max_gap_mm,
+        )
+        return cls(path, drill, continuity)
 
 
 @dataclass(frozen=True)
@@ -251,8 +268,19 @@ def measure_safety(
     out: Dict[str, Any] = {}
     why: Dict[str, str] = {}
 
-    if config.canal is not None:
-        path = config.canal.path
+    canal = config.canal
+    if canal is not None and canal.canal_continuity is not None:
+        try:
+            canal.canal_continuity.require_continuous()
+        except GeometryError as exc:
+            # Không cho đường nội suy hay số đo mask hữu hạn che lấp đoạn đứt.
+            for k in CANAL_PATH_METRICS + COMBINED_METRICS + (DRILL_METRICS if canal.drill else ()):
+                out[k] = None
+                why[k] = str(exc)
+            canal = None  # vẫn đo cặp implant độc lập
+
+    if canal is not None:
+        path = canal.path
         eff_sources: list = []
         if mask_canal_supplied:
             # None hoặc không hữu hạn (NaN/±inf) = "mask không đo được" (khớp _clean_float của adapter)
@@ -282,8 +310,8 @@ def measure_safety(
             eff_sources.append(out["clearance_canal_path_effective_mm"])
 
         # 2. mũi khoan tới đầu mũi
-        if config.canal.drill is not None:
-            drill = config.canal.drill
+        if canal.drill is not None:
+            drill = canal.drill
             extent, reason = drill_tip_extent_mm(plan, drill)
             d_val: Optional[float] = None
             d_col: Optional[bool] = None
