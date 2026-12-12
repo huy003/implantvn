@@ -14,11 +14,11 @@
         "BlueSkyPlan.exe!0x140bbe0d0",
         "BSP_CAD.dll!0x18027fca0"
       ],
-      "status": "OPEN",
+      "status": "DECODED_L3",
       "note": "Decoded on team/R-07; flips to DECODED_L3 once R-07 merges to main and PORTED_OR_REJECTED once wired into ivn/.",
-      "evidence_doc": null,
-      "decision": null,
-      "ported_to": null
+      "evidence_doc": "docs/research/R-07_bsr_oss_blueprint.md",
+      "decision": "HYBRID",
+      "ported_to": "ivn/guide_window.py, ivn/ios_close.py, ivn/guide_body.py (WP A11-26)"
     },
     {
       "id": "BSR-SINUS-GRAFT",
