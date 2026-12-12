@@ -1,0 +1,13 @@
+# AUDIT-29 — `team/A11-29` (`c8bf406`): **PASS** (không lỗi chặn merge; M1–M3 xử lý sau). RESEARCH ONLY / ESTIMATED
+- Báo cáo: `docs/audit/AUDIT_A11_29.md`; probe: `tests/test_audit_a1129.py` (tự skip trên `main` cho tới khi merge A11-29). Không sửa code sản phẩm.
+- Ngưỡng 2,60117 giữ nguyên. STL lower/upper kín, 1 mảnh, 0 tự cắt; t_⊥ 2,638/2,622, tia riêng 2,753/2,689; thước đo của `main` cũng đạt 2,638/2,739.
+- G3 hộp 2,59/0,1116/0,01 nhiều pose: đúng 1e-15. G1 255 mặt 120 biến thể: từ chối hết. Gộp thử `main` + A11-29 không xung đột.
+- M1: lòng ống/hốc/đỉnh không đổi, Ø ngoài 11,6 → ~12,11. BSR nới cả hai bán kính + chiều dài, e=1,1/res=0,07–0,12 mm; IVN 0,253 mm chỉ nới ngoài: sửa câu "theo BSP", ghi Ø hiệu dụng, bác sĩ xác nhận.
+- M2: làm trơn SDF làm khe tựa max 0,350→0,453 (lower), 0,349→0,430 (upper); 1,7%/0,5% điểm hở thêm >0,1 mm. Chưa có cổng khe tối đa.
+- M3: VTK bỏ sót giao điểm đúng đỉnh/cạnh (mẫu lệch tới 0,41 mm trên lưới đối kháng); min toàn mesh không lạc quan hơn KD, STL thật 0 khác.
+- BSR_READ: `/Users/dinhphuhuy/Desktop/blue/x/tech/functions.sqlite` BlueSkyPlan.exe 0x140b0f150, 0x140b13140, 0x140df7d20, 0x140eaec80, 0x140df85f0, 0x140b142c0, 0x140b14520, 0x140e0fc80; `x/kb/findings/R_F_bsp_guide_body_L3.md` §2–3, `R_E_splint_guide_L3.md` §10.1. Không đọc lại `x/tools/output`, `01_Original_Archive-004.7z` (không cần cho các hàm này).
+- OSS_READ: không mở lại mã OSS (audit không đổi thuật toán; tác giả dẫn `guideBuilder.ts`, `bvh.rs`).
+- BSR_VS_OSS: không chọn thuật toán mới.
+- REAL_CASES: PythonSlicer bench s=0,23 real_lower EXPORTED 26,9 s / real_upper EXPORTED 23,0 s; `slicer_e2e_real_chain.py` (preview 0,38) PASS cả real_lower và real_upper.
+- Kiểm chứng: macOS; chưa Windows; chưa nghiệm thu lâm sàng.
+- Pytest bản gộp thử `main`+A11-29+probe: 3422 passed, 43 skipped, 2 xfailed (1109 s); probe trên nhánh A11-29: 18 passed, 2 skipped (VTK chạy riêng bằng PythonSlicer, 1 xfail M3); check_portability 0 vi phạm.
