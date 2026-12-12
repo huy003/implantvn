@@ -1,17 +1,15 @@
-# Backlog triển khai theo Feature Parity (baseline 10/12/2026)
+# Backlog triển khai theo Feature Parity (cập nhật 12/12/2026)
 
-Nguồn baseline: `~/Desktop/implant/parity_audit/` (Gemini, FULL FEATURE PARITY AUDIT, `main @ 72c3e11`).
-Ma trận sống: `~/Desktop/implant/parity_audit/IMPLANTVN_PARITY_MATRIX.csv`. Ma trận để ngoài repo vì cột `bsr_evidence` chứa tham chiếu BSR.
-Mẫu số: phạm vi Implant, N = 35.
+Mốc gốc 10/12 lấy từ FULL FEATURE PARITY AUDIT (Gemini, `main @ 72c3e11`). Ma trận gốc có tham chiếu BSR được lưu ngoài repo. Mốc 12/12 ghi bằng chứng trong repo tại `main @ 53f797c`. Mẫu số của cả hai mốc là **N = 35** tính năng Implant. [Ma trận 12/12](audit/IMPLANTVN_PARITY_MATRIX_2026-12-12.csv) · [Báo cáo cập nhật](audit/FEATURE_PARITY_UPDATE_2026-12-12.md)
 
-| Mức | Baseline 10/12 |
-|---|---|
-| L2+ | 30/35 (85,7%) |
-| L3+ | 28/35 (80,0%) |
-| L4+ | 15/35 (42,9%) |
-| L5+ | 6/35 (17,1%) |
-| L6+ | 3/35 (8,6%) |
-| L7 | 0/35 |
+| Mức | Baseline 10/12 · `72c3e11` | Rà soát 12/12 · `53f797c` |
+|---|---:|---:|
+| L2+ | 30/35 (85,7%) | 33/35 (94,3%) |
+| L3+ | 28/35 (80,0%) | 33/35 (94,3%) |
+| L4+ | 15/35 (42,9%) | 30/35 (85,7%) |
+| L5+ | 6/35 (17,1%) | 8/35 (22,9%) |
+| L6+ | 3/35 (8,6%) | 4/35 (11,4%) |
+| L7 | 0/35 (0,0%) | 0/35 (0,0%) |
 
 Demo chạy được chỉ là một mốc. Nó không có nghĩa là sản phẩm đã hoàn thành.
 
@@ -41,6 +39,8 @@ Ký hiệu cột Người làm:
 - **Lead**: nghiệm thu mọi WP.
 
 ### Đợt 1: đường găng ca thật và bộ CAD thủ công cho bác sĩ
+
+Các mức trong bảng WP là mục tiêu theo kế hoạch 10/12. Mức đã xác minh ngày 12/12 được ghi theo từng ID trong ma trận và nhật ký.
 
 | WP | Feature ID | Mức hiện tại → mục tiêu | Nội dung | Người làm |
 |---|---|---|---|---|
@@ -96,3 +96,11 @@ Ký hiệu cột Người làm:
 | Ngày | WP / commit | Feature | Mức cũ → mới | Bằng chứng (commit · wiring · UI runtime · real-data) |
 |---|---|---|---|---|
 | 10/12 | baseline `72c3e11` | — | — | Gemini audit |
+| 12/12 | A10-05/06, A11-06 | BSP-M4-04, BSP-M6-02, BSP-M7-04 | L0 → L4 | Đường chỉnh registration, biên máng và Ti-base có điểm gọi và kiểm tích hợp. Probe MRML hoặc offline. |
+| 12/12 | A10-04 | BSP-M2-04 | L2 → L4 | Đo đạc nối Bước 5, có probe số giải tích. |
+| 12/12 | A11-19 | BSP-M7-05 | L2 → L3 | Audit tiếp xúc và xuyên thấu có test giải tích. Còn thiếu giải va chạm và cắt/gộp cầu. |
+| 12/12 | A9-21, A10-03/06/08, A11-01/04/05/07/08/10/16/18/20 | BSP-M3-01/03/04/05, BSP-M4-01, BSP-M6-01/03, BSP-M7-02/03, BSP-M8-02 | L3 → L4 | Đã xác minh điểm gọi và chuỗi kiểm tích hợp. Ghép tự động và undercut có số ở hai mẫu. A11-20 xuất thân+sleeve cả hai mẫu, chưa có cửa sổ hoặc script click-through tổ hợp. |
+| 12/12 | P-02, A11-12 | BSP-M9-03 | L3 → L5 | Click-through nút XNav nghiên cứu ở Bước 9 PASS trên phantom R46/R16. |
+| 12/12 | A10-01/09, A11-09 | BSP-M1-02, BSP-M5-04 | L4 → L5 | Script kiểm Lưu/Mở, Undo/Redo và đo lại an toàn trên phantom. |
+| 12/12 | A10-01, A11-17 | BSP-M5-02 | L4 → L6 | Kéo implant qua 3D/Red trên cả hai mẫu ở chế độ Trải nghiệm, có kiểm đồng bộ MPR và ô số. |
+| 12/12 | A10-02, A11-17, A11-23 | BSP-M2-02, BSP-M2-03 | L5 → L4 | Rà lại phạm vi L5. Còn thiếu click-through bộ điều khiển reslice theo implant và thao tác dựng/sửa cung Pano/CPR. |
