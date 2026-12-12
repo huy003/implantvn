@@ -1,0 +1,15 @@
+# R-15 DONE — đọc sâu BlueSkyPlan.exe phần 2 (chỉ nghiên cứu, không sửa code)
+- BSR_READ: x/tech/functions.sqlite (pseudocode, meta_calls), hằng .rdata của BlueSkyPlan.exe, cephalometry.xml và danh sách file trong 01_Original_Archive-004.7z, grep x/tools/output
+- OSS_READ: dentistry-implant-planner worker/rtstruct.py (_derived_series), dentistry/metrics.py; AREG_IOS_utils/orientation.py; DentCraft topology.rs, measure.rs
+- BSR_VS_OSS: ghi DICOM theo OSS (đủ ImageOrientationPatient); kiểm mesh DentCraft đầy đủ hơn; căn hàm BSR không cần nhãn răng nhưng phải A/B; phạt mật độ implant (chưa port, Owner quyết) chỉ nên làm xếp hạng phụ
+- TRACKER_IDS: BSR-SLICE-DICOM BSR-SEG-AIRWAY BSR-MESH-REPAIR BSR-WIZARD-BITE-CATALOG BSR-VNS-BITE-UNCLASSIFIED
+- Tracker: 5 ID đã DECODED_L3 từ trước; R-15 không kiểm lại và không sửa
+- Coverage: ghi 62 mục wp=R-15 = 32 L3 + 30 L2
+- KHÔNG ĐẠT mục tiêu: shard lớp mới 25/710, shard FUN mới 11/3491; 6 lớp hiển thị chỉ quét lướt
+- Chính: UI tự đặt implant (0x1406d5470) luôn bật cờ => chạy VNS + phạt voxel (0x1414368c0), KHÔNG chạy 0x141438510 => xét lại R11-AUTOPLAN-*
+- Lưu ý: không thấy lời gọi nơ-ron trong CrownPlanning (khác mô tả R-11), cần kiểm lại
+- CXM_EXHAUSTED: điểm chưa chắc (mã TransferSyntax/multiframe, ngưỡng xương lệch K6, nơi tính đo sọ) đã tra functions.sqlite; grep tên lớp trong x/tools/output không ra; 7z mới xem danh sách và cephalometry.xml; OSS không có mã tương ứng trong phần đã đọc. Chưa tra assembly
+- Đề xuất: 4 gap (1 P1, 3 P3) trong docs/research/R-15_new_gaps.json
+- Chưa làm: probe L4, đối chiếu assembly, ca thật real_lower/real_upper và pytest (không đổi code)
+- Báo cáo: docs/research/R-15_blueskyplan_l3_part2.md
+- Cần thanh tra độc lập (codex2/gpro) trước khi nghiệm thu
