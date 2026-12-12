@@ -1,20 +1,21 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "updated_at": "2026-12-12",
-  "purpose": "Single source of truth tracking full exhaustion of BlueSkyResearch (BSR) and the 13 cloned OSS repositories. No agent or Lead may claim full extraction while any required item remains OPEN.",
+  "purpose": "Complete 100% tracker covering all 18 technical categories in BSR coverage_manifest.md and all 13 cloned OSS repositories in opensource/. No agent or Lead may claim full extraction while any item remains OPEN.",
   "items": [
     {
       "id": "BSR-WINDOW-X",
       "source": "BSR",
-      "area": "guideWindows auto-generation + tooth group offsets + narrowCurved",
+      "area": "guideWindows auto-generation, tooth group offsets, narrowCurved & Ti-base Euclidean offset",
       "targets": [
         "BlueSkyPlan.exe!0x140b532d0",
         "BlueSkyPlan.exe!0x140b51fb0",
         "BlueSkyPlan.exe!0x140b53a30",
-        "BlueSkyPlan.exe!0x140bbe0d0"
+        "BlueSkyPlan.exe!0x140bbe0d0",
+        "BSP_CAD.dll!0x18027fca0"
       ],
       "status": "OPEN",
-      "note": "Decoded on team/R-07; flips to DECODED_L3 once R-07 merges to main and PORTED_OR_REJECTED once wired into ivn/guide_window.py.",
+      "note": "Decoded on team/R-07; flips to DECODED_L3 once R-07 merges to main and PORTED_OR_REJECTED once wired into ivn/.",
       "evidence_doc": null,
       "decision": null,
       "ported_to": null
@@ -22,7 +23,7 @@
     {
       "id": "BSR-SINUS-GRAFT",
       "source": "BSR",
-      "area": "Sinus floor / RBH / sinus lift / bone graft & socket defect (re-query non-matching keywords)",
+      "area": "Sinus floor / RBH / sinus lift / bone graft & socket defect (re-query broader keywords)",
       "targets": [
         "functions.sqlite (Maxill/Antrum/Sinus/Lift/Graft/Socket/Ridge/Bone)",
         "01_Original_Archive-004.7z"
@@ -46,6 +47,57 @@
       ],
       "status": "OPEN",
       "note": "Compare directly with ivn/bone_quality.py & slicer reslice_measure_panel.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-SLICE-DICOM",
+      "source": "BSR",
+      "area": "Compressed DICOM ingest, implant-axis MPR/CPR reslicing & 3D slice draggers (209 dicom_volume + 555 coordinate/visualization classes)",
+      "targets": [
+        "BlueSkyPlan.exe!0x140783ea0 (gdcm::*)",
+        "BlueSkyPlan.exe!CCurvedPlaneImplantVisualizer",
+        "BlueSkyPlan.exe!CImplantSliceModelDraggerHolder",
+        "BlueSkyPlan.exe!CModelCutVisualizerForSlice",
+        "BlueSkyPlan.exe!CImplantPlaneRotationDragger",
+        "BlueSkyPlan.exe!PartitionedMatrixView"
+      ],
+      "status": "OPEN",
+      "note": "Covers MPR/CPR slicing along implant axis, compressed DICOM (J2K/RLE) and 4-up matrix management.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-WIZARD-BITE-CATALOG",
+      "source": "BSR",
+      "area": "85-step wizard workflow, 112 planning + 20 bite registration classes, and 13 vendor catalog/models schemas",
+      "targets": [
+        "01_Original_Archive-004.7z!wizard.xml",
+        "01_Original_Archive-004.7z!models.xml",
+        "01_Original_Archive-004.7z!catalog_*.bsc",
+        "BlueSkyPlan.exe!COcclusalPlaneDragger",
+        "BlueSkyPlan.exe!CBuccalBiteRegistrationWidget"
+      ],
+      "status": "OPEN",
+      "note": "Extract schema/workflow rules only (no proprietary catalog copying) vs ivn/catalog.py & ivn/bite.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-REPORT-DRILL",
+      "source": "BSR",
+      "area": "Drill sequence, depth/tube/deviation table & export dialogs (23 report classes)",
+      "targets": [
+        "BlueSkyPlan.exe!0x1405eb930",
+        "BlueSkyPlan.exe!0x1407c15d0",
+        "BlueSkyPlan.exe!0x1407c4190",
+        "BlueSkyPlan.exe!CExportDataDialog"
+      ],
+      "status": "OPEN",
+      "note": "Resolve L2 tube/deviation columns in K14 and treatment/cost summary structure.",
       "evidence_doc": null,
       "decision": null,
       "ported_to": null
@@ -103,8 +155,7 @@
       "targets": [
         "BlueSkyPlan.exe!0x1402f7820 (CBSPModelCurve)",
         "BlueSkyPlan.exe!0x140b595d0 (+0x400 xrefs)",
-        "BSP_CAD.dll!0x1802582e0 (.rdata constants)",
-        "01_Original_Archive-004.7z (models.xml / catalog_*.bsc)"
+        "BSP_CAD.dll!0x1802582e0 (.rdata constants)"
       ],
       "status": "OPEN",
       "note": "Extract DLL constants cleanly to temp dir per R-02/R-07 method.",
@@ -223,6 +274,23 @@
       "evidence_doc": null,
       "decision": null,
       "ported_to": null
+    }
+  ],
+  "product_gaps_outside_bsr_oss": [
+    {
+      "id": "EXT-GRAFT-ALGO",
+      "area": "Anatomical bone graft & sinus lift 3D volume synthesis",
+      "reason": "Sparse or manual-only in both BSR and all 13 cloned OSS repos; requires dedicated geometric formulation + clinician validation."
+    },
+    {
+      "id": "EXT-SINUS-AI-GPU",
+      "area": "Dedicated maxillary sinus 3D AI segmentation & Windows CUDA inference",
+      "reason": "SlicerDentalSegmentator outputs bone/teeth/canal without maxillary sinus; CPU runs take ~2h/jaw and require CUDA workstation."
+    },
+    {
+      "id": "EXT-CATALOG-PRICING-L7",
+      "area": "Licensed Vietnam-market implant/drill-kit catalogs, clinic fee schedules & L7 doctor sign-off",
+      "reason": "BSR vendor catalogs are proprietary; clinical pricing and L7 acceptance cannot be synthesized by agents."
     }
   ]
 }
