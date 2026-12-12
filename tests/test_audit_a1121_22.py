@@ -213,7 +213,6 @@ def test_history_reset_both_directions(session):
         assert adapter.panel.current_cad.implant_pose is session.current_real_pose() is None
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="U1: preview editor changes bypass shell refresh")
 def test_drag_without_navigation_invalidates_running_preview(session, monkeypatch):
     shell = ImplantVNShellView(session)
     panel = _pending_preview(session, monkeypatch)
@@ -229,7 +228,6 @@ def test_drag_without_navigation_invalidates_running_preview(session, monkeypatc
     assert (session.current_real_pose(), panel.preview_node) == (edit.editor.current_pose, None)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="U2: old research export survives case change")
 def test_export_result_cleared_on_case_change(session, monkeypatch):
     panel = _pending_preview(session, monkeypatch)
     panel.last_result = panel.step.last_result = object()
@@ -238,7 +236,6 @@ def test_export_result_cleared_on_case_change(session, monkeypatch):
     assert panel.last_result is panel.step.last_result is None
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="U3: demo Ti-base remains in audit scene")
 def test_auto_tibase_removed_when_leaving_demo(session):
     panel = ProstheticPanel(session, lambda: "", lambda: None)
     node = panel._tibase_node = Mock()
@@ -247,7 +244,6 @@ def test_auto_tibase_removed_when_leaving_demo(session):
     node.GetScene().RemoveNode.assert_called_once_with(node)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="U4: draft files published before labelling")
 def test_stl_relabel_failure_leaves_no_unmarked_preview(tmp_path, monkeypatch):
     panel = object.__new__(GuideExportPanel)
     v, f = cylinder_mesh(2., 4., (0, 0, 0), (0, 0, 1), sides=12)
