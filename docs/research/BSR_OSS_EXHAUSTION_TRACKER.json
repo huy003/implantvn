@@ -187,11 +187,11 @@
         "opensource/dentistry-implant-planner/dentistry/ridge.py",
         "opensource/dentistry-implant-planner/dentistry/models.py"
       ],
-      "status": "OPEN",
+      "status": "DECODED_L3",
       "note": "Verify inward p95 subtraction, edit_penalty, gap disqualification, 1.35 ratio vs ivn/geom/geometry.py & safety_link.py.",
-      "evidence_doc": null,
-      "decision": null,
-      "ported_to": null
+      "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
+      "decision": "HYBRID",
+      "ported_to": "Existing counterparts only (R-10 §1): ivn/bone_audit.py, ivn/geom/geometry.py, ivn/safety_link.py, ivn/sinus.py"
     },
     {
       "id": "OSS-DCV",
@@ -204,11 +204,11 @@
         "opensource/Dental-CBCT-Viewer/src/core/registration.ts",
         "opensource/Dental-CBCT-Viewer/src/core/safety.ts"
       ],
-      "status": "OPEN",
+      "status": "DECODED_L3",
       "note": "Compare CPR & arch spline vs ivn/pano.py; compare guide shell/overshoot vs BSR & guide_body.py.",
-      "evidence_doc": null,
-      "decision": null,
-      "ported_to": null
+      "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
+      "decision": "HYBRID",
+      "ported_to": "Existing counterparts only (R-10 §2): ivn/pano.py, ivn/guide_body.py, ivn/reg_auto.py"
     },
     {
       "id": "OSS-SLICER-FSP",
@@ -220,11 +220,11 @@
         "opensource/Slicer-FSP/Modules/DentImplImaging/DentImplImaging.py",
         "opensource/Slicer-FSP/Modules/VirtualProsth/VirtualProsth.py"
       ],
-      "status": "OPEN",
+      "status": "DECODED_L3",
       "note": "Check neck ring reinforcement, reslice SetSliceToRASByNTP & catalog JSON fields (Apache-2.0 attribution needed).",
-      "evidence_doc": null,
-      "decision": null,
-      "ported_to": null
+      "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
+      "decision": "BSR_FLOOR",
+      "ported_to": "Existing counterparts only (R-10 §3): ivn/guide_body.py, ivn/catalog.py, slicer/ImplantVN/ImplantVNLib/logic/reslice.py"
     },
     {
       "id": "OSS-SADT",
@@ -236,11 +236,11 @@
         "opensource/SlicerAutomatedDentalTools/AMASSS_CLI/AMASSS_CLI.py",
         "opensource/SlicerAutomatedDentalTools/Visor/CrownSeg/CrownSeg.py"
       ],
-      "status": "OPEN",
+      "status": "DECODED_L3",
       "note": "Extract 5 hardening safeguards from AREG_IOSCBCT@ceebe4e and check ivn/reg.py & reg_auto.py.",
-      "evidence_doc": null,
-      "decision": null,
-      "ported_to": null
+      "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
+      "decision": "HYBRID",
+      "ported_to": "Existing counterparts only (R-10 §4): ivn/reg.py, ivn/reg_auto.py, ivn/reg_crown.py, ivn/reg_stability.py"
     },
     {
       "id": "OSS-DENTCRAFT",
@@ -252,11 +252,11 @@
         "opensource/DentCraft/crates/dentcraft-design/src/contacts.rs",
         "opensource/DentCraft/crates/dentcraft-mesh/src/bvh.rs"
       ],
-      "status": "OPEN",
+      "status": "DECODED_L3",
       "note": "Compare MIT/Apache code directly against ivn/margin_line.py, ivn/crown.py, ivn/ios_close.py, ivn/guide_body.py.",
-      "evidence_doc": null,
-      "decision": null,
-      "ported_to": null
+      "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
+      "decision": "HYBRID",
+      "ported_to": "Existing counterparts only (R-10 §5): ivn/margin_line.py, ivn/crown.py, ivn/crown_eval.py, ivn/ios_close.py"
     },
     {
       "id": "OSS-PANO-SEG-CROWN",
@@ -269,11 +269,11 @@
         "opensource/mouthtwin/src/features/pipeline/model/restorations.ts",
         "opensource/CrownBench/evaluators.py"
       ],
-      "status": "OPEN",
+      "status": "DECODED_L3",
       "note": "Audit remaining instance-splitting, no-mirror FDI, restoration detection and crown KPI formulas.",
-      "evidence_doc": null,
-      "decision": null,
-      "ported_to": null
+      "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
+      "decision": "HYBRID",
+      "ported_to": "Existing counterparts only (R-10 §6): ivn/fdi_assign.py, ivn/pano.py, ivn/seg_runner.py, ivn/seg_post.py, ivn/crown_eval.py"
     }
   ],
   "product_gaps_outside_bsr_oss": [
