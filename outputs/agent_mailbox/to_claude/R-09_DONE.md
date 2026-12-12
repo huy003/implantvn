@@ -1,0 +1,9 @@
+# R-09 · Bàn giao nghiên cứu tĩnh L3
+Hồ sơ tại docs/research/R-09_bsr_exhaustion_part2.md. Chỉ cập nhật năm mục được giao, ported_to là WP đích đề nghị.
+TRACKER_IDS: BSR-SLICE-DICOM, BSR-WIZARD-BITE-CATALOG, BSR-SEG-AIRWAY, BSR-MESH-REPAIR, BSR-VNS-BITE-UNCLASSIFIED
+BSR_READ: /Users/dinhphuhuy/Desktop/blue/x/tech/functions.sqlite và x/metadata/export/*/assembly.tsv, BSP!0x140783ea0, 0x140de6140, 0x140638850, 0x14016dc30, 0x140835920, 0x1402f74e0, 0x140302f90, 0x140ed9ab0, 0x140ec5700, 0x1409399e0, CAD!0x1805283f0. x/tools/output/BlueSkyPlan_Anatomy/report.json và snippets/texts, 01_Original_Archive-004.7z (wizard.xml, models.xml, schema 13 gói, .rdata), x/kb/coverage_manifest.json.
+OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/ gồm Slicer-FSP/Modules/VirtualProsth/VirtualProsth.py, Slicer-FSP/Modules/DentImplImaging/DentImplImaging.py, Dental-CBCT-Viewer/src/core/cprEngine.ts, SlicerDentalSegmentator/DentalSegmentator/DentalSegmentatorLib/SegmentationWidget.py, ToothSeg/toothseg/toothseg/postprocess_predictions/border_core_to_instances.py, DentCraft/crates/dentcraft-mesh/src/bvh.rs, SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py và bảy repo ở §6.
+BSR_VS_OSS: Giữ kiểm affine/rigid, kiểm tương ứng bite và topology riêng. BSP dùng flood fill theo đoạn, ngưỡng thể tích và VNS 6-DOF. Scanbody so mean trên tối đa 15 tổ hợp. 414/1.823 lớp khớp bộ lọc, có cả hạ tầng.
+GENERALIZATION: §6 ghi oracle cho pose, DICOM, spacing, pinch, thiếu đối sánh và biên VNS. Chưa chạy benchmark hay đánh giá lâm sàng.
+CXM_EXHAUSTED: Đối chiếu SQL, RTTI, xrefs và assembly với x/tools/output/BlueSkyPlan_Anatomy, PE .rdata và XML từ 01_Original_Archive-004.7z cùng mã thật 13 repo OSS. Quét tĩnh một cạnh không loại trừ lời gọi gián tiếp.
+Chỉ tài liệu theo lệnh R-09. Không chạy Slicer hoặc pytest. Không lưu dữ liệu catalog hay binary trong git.
