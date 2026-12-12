@@ -1,12 +1,15 @@
-"""Pure-Python session coordinator for ImplantVN Slicer shell.
+"""Session coordinator for ImplantVN Slicer shell, importable without Qt.
 
 Delegates all calculations and state rules to ``ivn.*`` and ``logic/*``.
 Zero geometry, decision, or cost calculations are implemented here.
 """
 from __future__ import annotations
 
+import html
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ivn.cost import CostError, load_price_catalog, present_options
@@ -20,10 +23,92 @@ from .workflow_gate import CLINICAL_DISCLAIMER_VI, STEPS, StepStatus, WorkflowGa
 
 WORKFLOW_MODES = ("audit", "demo")
 DEMO_MODE_BADGE_VI = "NHÁP / NGHIÊN CỨU — CHƯA DUYỆT"
+DRAFT_REPORT_STAMP_VI = "BẢN NHÁP TRẢI NGHIỆM — CHƯA DUYỆT — GIÁ: CHƯA ĐỊNH (UNKNOWN)"
 EXPORT_BLOCKED_DEMO_VI = (
     "Chế độ Trải nghiệm: xuất PDF/XNav chính thức vẫn cần duyệt đủ chuỗi 9 bước "
     "(chuyển sang 'Kiểm định chặt' để rà soát và duyệt)."
 )
+
+
+def _draft_measurement_items(bundle: Any, pose: Any) -> List[Dict[str, str]]:
+    import numpy as np
+
+    from ivn.geom.batch import surface_containment_ratio
+    from ivn.geom.geometry import GeometryError, Implant, LabelMap, clearance_to_structure
+
+    from .implant_edit import EditContext
+
+    vol = EditContext.from_bundle(bundle, (), preview_only=True).volume
+    implant = Implant(pose.platform_lps, pose.apex_lps, pose.diameter_mm)
+    lower = bundle.pathway == "mandible"
+    measures = (
+        ("mandibular_canal", "Khoảng cách tới ống thần kinh") if lower else ("maxillary_sinus", "Khoảng cách tới xoang"),
+        ("adjacent_roots", "Khoảng cách tới chân răng kề"),
+        ("mandible" if lower else "maxilla_skull", "Bề mặt trụ nằm trong xương"),
+    )
+    items = []
+    for key, label in measures:
+        mask = bundle.masks.get(key)
+        value = "UNKNOWN (thiếu phân đoạn)"
+        if mask is not None:
+            try:
+                data = np.asarray(mask, dtype=bool)
+                if not data.any():
+                    raise GeometryError("phân đoạn rỗng")
+                structure = LabelMap(data, vol.affine)
+                if key in ("mandible", "maxilla_skull"):
+                    ratio = surface_containment_ratio(structure, vol, implant)
+                    value = f"{ratio:.1%} (ước lượng)"
+                    if ratio < 1.0:
+                        value += " — có điểm bề mặt trụ ngoài mask xương"
+                else:
+                    # Chỉ đọc số đo hình học thô. Không sử dụng số sau ngân sách sai số.
+                    measured = clearance_to_structure(implant, structure, vol, error_budget_mm=0.0, structure_name=key)
+                    value = f"{measured['value_mm']:.2f} mm (cận dưới trích từ mask)"
+                    if measured["collision"]:
+                        value += " — CẢNH BÁO: implant giao với mask cấu trúc"
+                    elif measured["contact_within_discretization"]:
+                        value += " — CẢNH BÁO: trong giới hạn phân giải voxel"
+            except GeometryError as exc:
+                value = f"UNKNOWN ({exc})"
+        items.append({"label": label, "value": value})
+    return items
+
+
+def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path) -> Path:
+    try:
+        import qt
+    except ImportError:
+        from ivn.report_pdf import render_sections_pdf
+
+        return render_sections_pdf(sections, case_id, target)
+
+    # QPrinter có sẵn trong Slicer 5.8.1, kể cả khi chưa cài matplotlib.
+    escape = html.escape
+    markup = ['<meta charset="utf-8"><h1 style="margin:0">ImplantVN · Báo cáo ca mẫu</h1>']
+    for section in sections:
+        markup.append(f'<h2 style="margin:10px 0 4px">{escape(section["title"])}</h2>')
+        for note in section["notes"]:
+            markup.append(f'<p style="margin:3px 0; color:#8a3000; background-color:#fff0ce"><b>{escape(note)}</b></p>')
+        for item in section["items"]:
+            markup.append(f'<p style="margin:2px 0"><b>{escape(item["label"])}</b> · {escape(str(item["value"]))}</p>')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".implantvn-draft-", dir=target.parent) as work:
+        staged = Path(work) / target.name
+        printer = qt.QPrinter()
+        printer.setPageSize(qt.QPrinter.A4)
+        printer.setOutputFormat(qt.QPrinter.PdfFormat)
+        printer.setOutputFileName(str(staged))
+        printer.setDocName(f"{DRAFT_REPORT_STAMP_VI} — {case_id}")
+        doc = qt.QTextDocument()
+        doc.setDefaultFont(qt.QFont("Arial", 10))
+        doc.setHtml("".join(markup))
+        doc.print_(printer)
+        with staged.open("rb") as stream:
+            if stream.read(5) != b"%PDF-":
+                raise WorkflowGateError("Qt không ghi được báo cáo PDF")
+        staged.replace(target)
+    return target
 
 
 class ShellSession:
@@ -71,6 +156,7 @@ class ShellSession:
         self._approved: Any = None
         self.real_inputs: Dict[str, Callable[[], Any]] = {}  # panel đăng ký: canal_points / sinus_seed / crest_point
         self.real_seed: Any = None  # mốc L8: ImplantPose do bác sĩ đặt
+        self.draft_implant_pose: Any = None
         self.real_decision_pose: Any = None
 
     @property
@@ -82,6 +168,8 @@ class ShellSession:
         if mode not in WORKFLOW_MODES:
             raise WorkflowGateError(f"Chế độ quy trình không hợp lệ: {mode!r}")
         self.workflow_mode = mode
+        if not self.demo_mode:
+            self.draft_implant_pose = None
         if mode == "audit" and not self.step_available_strict(self.current_step):
             self.current_step = 1  # chế độ chặt: về bước đang mở hợp lệ
 
@@ -123,6 +211,7 @@ class ShellSession:
         self.real_fdi_confirmed_by = None
         self._approved = None  # nạp lại file giá trị đã duyệt cho ca mới
         self.real_seed = None
+        self.draft_implant_pose = None
         self.real_decision_pose = None
 
     def sync_demo_scene(self) -> Dict[str, bool]:
@@ -195,7 +284,20 @@ class ShellSession:
         p = EditPose(tuple(platform_lps), tuple(axis_lps), diameter_mm, length_mm)
         self.drop_plan_edit()
         self.real_seed = ImplantPose(p.diameter_mm, p.length_mm, p.platform_lps, p.axis_lps, None, "none")
+        self.draft_implant_pose = None
         return self.real_seed
+
+    def current_real_pose(self) -> Any:
+        """Pose dùng cho CAD và báo cáo nháp. Pose xem thử chỉ có hiệu lực trong demo."""
+        from .implant_edit import EditPose
+
+        if not self.is_real_case():
+            return None
+        if self.plan_edit is not None:
+            return self.plan_edit.current_pose
+        if self.real_seed is not None:
+            return EditPose.from_pose(self.real_seed)
+        return self.draft_implant_pose if self.demo_mode else None
 
     def step_lock_reason(self, step_idx: int) -> Optional[str]:
         """Lý do khóa vì THIẾU DỮ LIỆU (ca thật); None nếu không có khóa này. Bước 4–9: danh sách thiếu tính được."""
@@ -357,6 +459,45 @@ class ShellSession:
         out = dest / self.demo_bundle.pdf_path.name
         shutil.copy2(self.demo_bundle.pdf_path, out)
         return out
+
+    def export_draft_report(self, dest_dir: Path) -> Path:
+        """PDF nháp ca thật, dùng pose hiện tại và không ghi trạng thái duyệt."""
+        if not self.demo_mode or not self.is_real_case():
+            raise WorkflowGateError("PDF nháp chỉ dành cho ca mẫu thật ở chế độ Trải nghiệm")
+        pose = self.current_real_pose()
+        if pose is None:
+            raise WorkflowGateError("Mở Bước 7 để đặt vị trí implant trước khi xuất PDF nháp")
+
+        b = self.demo_bundle
+        meta = b.meta
+        fdi = self.real_fdi_confirmed
+        source = "Vị trí xem thử ở Bước 7" if self.plan_edit is None and self.real_seed is None else "Mốc L8 / chỉnh sửa Bước 7"
+        sections = [
+            {"title": "Hồ sơ ca mẫu và trạng thái duyệt",
+             "notes": [DRAFT_REPORT_STAMP_VI, b.disclaimer_vi],
+             "items": [
+                 {"label": "Mã hồ sơ", "value": b.case_id},
+                 {"label": "Hàm", "value": "Hàm dưới" if b.pathway == "mandible" else "Hàm trên"},
+                 {"label": "Loại dữ liệu", "value": b.data_kind},
+                 {"label": "FDI đã xác nhận", "value": fdi if fdi is not None else "UNKNOWN"},
+                 {"label": "CBCT (I × J × K)", "value": " × ".join(map(str, b.volume_data.shape[::-1])) + " voxel"},
+                 {"label": "Bước voxel", "value": " × ".join(f"{v:.3f}" for v in meta["spacing_mm"]) + " mm"
+                  if meta.get("spacing_mm") else "UNKNOWN"},
+                 {"label": "IOS đã nạp", "value": f"{len(b.meshes)} lưới"},
+                 {"label": "Thời điểm xuất (UTC)", "value": datetime.now(timezone.utc).isoformat(timespec="seconds")},
+             ]},
+            {"title": "Vị trí implant và kích thước",
+             "notes": ["ESTIMATED — " + source],
+             "items": [
+                 {"label": "Implant", "value": pose.summary_vi()},
+                 {"label": "Chóp trụ CBCT_LPS (mm)", "value": ", ".join(f"{x:.2f}" for x in pose.apex_lps)},
+                 {"label": "Mã catalog", "value": pose.catalog_ref or "UNKNOWN"},
+             ]},
+            {"title": "Số đo tham khảo từ phân đoạn",
+             "notes": ["ESTIMATED — Số đo từ mask nháp. Kết luận an toàn: UNKNOWN."],
+             "items": _draft_measurement_items(b, pose)},
+        ]
+        return _render_draft_pdf(sections, b.case_id, Path(dest_dir) / f"report_{b.case_key}_DRAFT.pdf")
 
     def export_xnav_research(self, dest_dir: Path, actor: str) -> Dict[str, Path]:
         """G02/G05: xuất gói XNav NGHIÊN CỨU (RESEARCH ONLY) của implant đã chọn; cùng cổng duyệt như xuất PDF."""

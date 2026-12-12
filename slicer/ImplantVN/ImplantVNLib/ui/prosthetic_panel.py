@@ -21,6 +21,7 @@ from ..logic.prosthetic_step import (
     ProstheticStepError,
     ProstheticStepPresenter,
     axis_from_points,
+    draft_tibase_inputs,
     extract_mesh_from_model_node,
     extract_points_from_markups,
     publish_mesh,
@@ -37,10 +38,14 @@ _COLOR_CROWN = (0.95, 0.9, 0.4)
 class ProstheticPanel:
     """Widget phục hình; ``presenter`` giữ trạng thái, panel chỉ đọc node MRML, gọi presenter và hiển thị nhãn."""
 
-    def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None]) -> None:
+    def __init__(self, session: Any, actor_provider: Callable[[], str], shell_refresh: Callable[[], None],
+                 ios_provider: Optional[Callable[[], Any]] = None) -> None:
         self.session = session
         self._actor_provider = actor_provider
         self._shell_refresh = shell_refresh
+        self._ios_provider = ios_provider
+        self._bundle = session.demo_bundle
+        self._tibase_node: Any = None
         self.presenter = ProstheticStepPresenter()
         self.widget: Any = None
         self.combos: dict = {}
@@ -88,6 +93,12 @@ class ProstheticPanel:
         banner.setWordWrap(True)
         banner.setStyleSheet(_WARN_STYLE)
         lay.addWidget(banner)
+        self._auto_note = qt.QLabel(
+            "Trải nghiệm: khi để trống model hoặc trục, dùng IOS đã ghép ở Bước 4 và vị trí Bước 7. "
+            "Mão ảo và Ti-base dạng trụ minh họa (ngoài catalog). Nhập khe xi măng và đường kính kênh vít khi bật."
+        )
+        self._auto_note.setWordWrap(True)
+        lay.addWidget(self._auto_note)
 
         grid = qt.QGridLayout()
         self._node_combo("Mesh trụ mài (model)", "vtkMRMLModelNode", grid, 0)
@@ -176,14 +187,48 @@ class ProstheticPanel:
         self._show("Đã tạo đáy mão (nháp).", _OK_STYLE)
 
     def _on_tibase(self) -> None:
-        cv, cf = extract_mesh_from_model_node(self._selected("Mão ngoài (model kín)"))
-        tv, tf = extract_mesh_from_model_node(self._selected("Ti-base (model kín)"))
-        self._load_common()
+        crown = self._selected("Mão ngoài (model kín)")
+        tibase = self._selected("Ti-base (model kín)")
+        manual_axis = self._selected("Trục (đường 2 điểm: gốc → hướng +)")
+        auto = self.session.demo_mode and self.session.is_real_case() and any(
+            node is None for node in (crown, tibase, manual_axis)
+        )
+        if auto:
+            from ..logic.guide_export_step import mesh_from_model_node
+
+            pose = self.session.current_real_pose()
+            if pose is None:
+                raise ProstheticStepError("Mở Bước 7 để đặt vị trí implant trước khi tạo mão")
+            if manual_axis is not None:
+                self._load_common()
+                state = self.presenter.state
+                pose = pose.replaced(platform_lps=state.axis_origin_lps, axis_lps=-state.axis_lps)
+            else:
+                # Implant hướng về chóp, trục abutment hướng về phía mặt nhai.
+                self.presenter.set_axis(tuple(-v for v in pose.axis_lps), pose.platform_lps)
+            if crown is None or tibase is None:
+                model = self._ios_provider() if self._ios_provider is not None else None
+                if model is None or model.GetParentTransformNode() is None:
+                    raise ProstheticStepError("Cần ghép IOS–CBCT ở Bước 4 trước khi tạo mão từ vị trí implant")
+                vertices, _ = mesh_from_model_node(model)
+                # FDI mặc định chỉ chọn dạng mão ảo minh họa, không ghi nhận vị trí mất răng.
+                site = self.session.real_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16)
+                draft_crown, draft_base = draft_tibase_inputs(vertices, pose, site_fdi=site)
+            cv, cf = draft_crown if crown is None else extract_mesh_from_model_node(crown)
+            tv, tf = draft_base if tibase is None else extract_mesh_from_model_node(tibase)
+        else:
+            cv, cf = extract_mesh_from_model_node(crown)
+            tv, tf = extract_mesh_from_model_node(tibase)
+            self._load_common()
         res = self.presenter.build_crown_tibase(
             cv, cf, tv, tf, cement_spacer_mm=self.cement_spin.value, screw_channel_enabled=self.channel_check.isChecked(),
             screw_channel_diameter_mm=self.channel_d_spin.value, min_thickness_mm=self.min_thk_spin.value,
             chimney_reach=self.reach_combo.currentData, backend=self.backend_combo.currentData)
-        self._nodes.append(publish_mesh(res.vertices_lps, res.faces, name="ImplantVN_CrownOnTiBase_DRAFT", color_rgb=_COLOR_CROWN))
+        node = publish_mesh(res.vertices_lps, res.faces, name="ImplantVN_CrownOnTiBase_DRAFT", color_rgb=_COLOR_CROWN)
+        node.SetAttribute("ImplantVN.Provenance", PROSTHETIC_LABELS_VI)
+        if self._tibase_node is not None and self._tibase_node.GetScene() is not None:
+            self._tibase_node.GetScene().RemoveNode(self._tibase_node)
+        self._tibase_node = node
         self._show("Đã tạo mão trên Ti-base (nháp)." + (" CÓ CẢNH BÁO — xem bên dưới." if res.warnings else ""),
                    _WARN_STYLE if res.warnings else _OK_STYLE)
 
@@ -193,6 +238,18 @@ class ProstheticPanel:
         self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
 
     def refresh(self) -> None:
+        if self._bundle is not self.session.demo_bundle:
+            for node in self._nodes + [self._tibase_node]:
+                if node is not None and node.GetScene() is not None:
+                    node.GetScene().RemoveNode(node)
+            self._nodes.clear()
+            self._tibase_node = None
+            self.presenter = ProstheticStepPresenter()
+            self._bundle = self.session.demo_bundle
+            if self.status_label is not None:
+                self.status_label.setText("")
+        if self.widget is not None:
+            self._auto_note.setVisible(self.session.demo_mode and self.session.is_real_case())
         if self.report_text is not None:
             self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
 

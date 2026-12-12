@@ -149,6 +149,9 @@ class ImplantVNShellView:
         self.sinus_panel: Any = None  # A10-08
         self.xnav_export_button: Any = None  # A11-12
         self.guide_export_panel: Any = None  # A10-06
+        self.prosthetic_panel: Any = None
+        self.pdf_export_button: Any = None
+        self.pdf_output_dir = Path.home() / "ImplantVN_demo_reports"
         self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
 
@@ -356,6 +359,7 @@ class ImplantVNShellView:
             export_btn.clicked.connect(lambda _c=False: self._on_export_pdf())
             layout.addWidget(export_btn)
             self._edit_controls.append(export_btn)
+            self.pdf_export_button = export_btn
             xnav_btn = qt.QPushButton("Xuất XNav (NGHIÊN CỨU)")  # A11-12 G02/G05: RESEARCH ONLY, qua cổng duyệt như PDF
             xnav_btn.clicked.connect(lambda _c=False: self._on_export_xnav())
             layout.addWidget(xnav_btn)
@@ -371,8 +375,7 @@ class ImplantVNShellView:
             from .guide_export_panel import attach_guide_export_panel  # A10-06: luồng máng đầu-cuối -> STL (nháp)
 
             self.guide_export_panel = attach_guide_export_panel(
-                layout, self.session, ios_provider=lambda: getattr(getattr(self, "reg_panel", None), "_model", None),
-                pose_provider=lambda: getattr(getattr(getattr(self, "implant_edit_panel", None), "editor", None), "current_pose", None))
+                layout, self.session, ios_provider=self._registered_ios_model, pose_provider=self.session.current_real_pose)
         if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
             from .canal_panel import attach_canal_panel
 
@@ -403,7 +406,8 @@ class ImplantVNShellView:
         if step.index == 6:  # A11-06: phục hình (margin / đáy mão / mão trên Ti-base), panel riêng ở ui/prosthetic_panel.py
             from .prosthetic_panel import ProstheticPanel
 
-            self.prosthetic_panel = ProstheticPanel(self.session, self._actor_id, self.request_refresh)
+            self.prosthetic_panel = ProstheticPanel(
+                self.session, self._actor_id, self.request_refresh, ios_provider=self._registered_ios_model)
             layout.addWidget(self.prosthetic_panel.widget)
 
         # Rà soát/duyệt: chỉ cho chế độ "Kiểm định chặt" (ẩn trong chế độ Trải nghiệm).
@@ -457,6 +461,9 @@ class ImplantVNShellView:
     def _on_implant_commit(self, pose: Any) -> None:
         if self.session_adapter is not None:
             self.session_adapter.on_implant_commit(pose)
+
+    def _registered_ios_model(self) -> Any:
+        return getattr(getattr(self, "reg_panel", None), "_model", None)
 
     def _on_windows_changed(self) -> None:
         if self.session_adapter is not None:
@@ -665,9 +672,12 @@ class ImplantVNShellView:
 
     def _on_export_pdf(self) -> None:
         try:
-            dest = Path.home() / "ImplantVN_demo_reports"
-            out = self.session.export_demo_report(dest, self._actor_id())
-            self._set_status(f"Đã xuất PDF: {out}")
+            if self.session.demo_mode and self.session.is_real_case():
+                out = self.session.export_draft_report(self.pdf_output_dir)
+                self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {out}")
+            else:
+                out = self.session.export_demo_report(self.pdf_output_dir, self._actor_id())
+                self._set_status(f"Đã xuất PDF: {out}")
         except Exception as exc:  # noqa: BLE001
             self._set_status(self._export_blocked_text(exc))
 
@@ -940,7 +950,24 @@ class ImplantVNShellView:
             self._step_stack.setCurrentIndex(max(0, self.session.current_step - 1))
 
         if self.implant_edit_panel is not None:
-            self.implant_edit_panel.refresh()
+            panel = self.implant_edit_panel
+            before = panel.editor
+            if (demo and self.session.real_seed is None and before is not None
+                    and before.preview_only and panel._bundle_ref is self.session.demo_bundle):
+                self.session.draft_implant_pose = before.current_pose
+            panel.refresh()
+            after = panel.editor
+            saved = self.session.draft_implant_pose
+            if after is not None and after is not before and after.preview_only and saved is not None:
+                after.restore_pose(saved)
+                panel.refresh()
+        if self.guide_export_panel is not None:
+            self.guide_export_panel.refresh()
+        if self.prosthetic_panel is not None:
+            self.prosthetic_panel.refresh()
+        if self.pdf_export_button is not None:
+            self.pdf_export_button.setText("Xuất PDF Nháp (Trải nghiệm)" if demo and self.session.is_real_case()
+                                           else "Xuất báo cáo PDF (qua cổng duyệt)")
         self._register_real_inputs()
         if getattr(self, "real_seed_panel", None) is not None:
             self.real_seed_panel.refresh()

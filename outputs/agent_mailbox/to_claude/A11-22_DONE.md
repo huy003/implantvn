@@ -1,0 +1,12 @@
+# A11-22 — Luồng Trải nghiệm từ đăng ký IOS tới PDF nháp
+- Bước 6 dùng IOS đã ghép trong CBCT_LPS và pose Bước 7. Mão ảo/Ti-base dạng trụ minh họa được gắn nhãn ESTIMATED / RESEARCH ONLY / NHÁP.
+- Bước 7 dựng máng xem trước trên worker ở 0,38 mm. Khe nháp 0,38 mm vượt cận lưới ~0,33 mm. Đường Xuất máng vẫn mặc định 0,23 mm với preset và cổng kiểm cũ.
+- Bước 9 dùng Qt tạo PDF tiếng Việt từ pose hiện tại và các số đo có mask. Giá và số đo thiếu hiện UNKNOWN. Audit giữ nguyên export_demo_report và ReviewGraph.
+- Phantom giải tích hàm dưới/trên đạt chiều cao mão 6,0 mm, chiều cao Ti-base 3,0 mm, bán kính Ti-base 2,0 mm và gốc tại platform.
+- Pytest bộ yêu cầu: `56 passed, 1 skipped`. Portability: `OK: 0 portability violations found.`
+- Pytest toàn bộ `tests slicer/ImplantVN/tests`: `3227 passed, 41 skipped, 44 warnings`.
+- Slicer 5.8.1 headless: hai phantom giữ pose khi đi 7 → 6 → 7. PDFKit đọc đúng dấu nháp, pose và cảnh báo trên mỗi PDF một trang.
+- Hai IOS bán cầu giải tích trong CBCT_LPS qua nút Qt tạo ảnh 3D, STL nháp 17.000/16.968 tam giác và PDF. Artifact nằm trong thư mục tạm.
+- Phantom cung hàm qua ghép IOS, kéo pose và dựng mão. Cổng crop từ chối bản vá IOS tự cắt khi thử dựng máng trên phantom đó.
+- Runner `scripts/slicer_e2e_real_chain.py` kiểm widget Qt, capture 3D, STL nháp và PDF trong thư mục tạm.
+- Còn mở: E2E trên đúng hai bundle nội bộ real_lower/real_upper. K27 chưa xác nhận nguồn công khai của chúng; AGENTS.md giới hạn dữ liệu agent ở public/synthetic.

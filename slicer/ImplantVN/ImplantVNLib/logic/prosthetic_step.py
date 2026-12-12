@@ -29,6 +29,7 @@ from ivn.crown_tibase import (
     CrownTiBaseResult,
     ScrewChannelSpec,
     build_crown_on_tibase,
+    cylinder_mesh,
     load_crown_tibase_params,
 )
 from ivn.frames import ras_to_lps_points
@@ -93,6 +94,32 @@ def axis_from_points(p0_lps: Any, p1_lps: Any) -> Tuple[np.ndarray, np.ndarray]:
     if n < 1e-6:
         raise ProstheticStepError("trục: hai điểm trùng nhau")
     return d / n, p0
+
+
+def draft_tibase_inputs(ios_vertices_lps: Any, pose: Any, *, site_fdi: int) -> Tuple[tuple, tuple]:
+    """Mão ảo và Ti-base minh họa ở platform, giới hạn chiều cao theo IOS đã ghép."""
+    from ivn.crown import VirtualCrownSpec, generate_virtual_crown
+    from ivn.guide_pipeline import GuidePipelineError, axis_point_at_surface, default_arch_site_params
+
+    from .demo_case import DEMO_CROWN_BUCCOLINGUAL_MM, DEMO_CROWN_MESIODISTAL_MM
+
+    origin = np.asarray(pose.platform_lps)
+    axis = np.asarray(pose.axis_lps)
+    try:
+        occlusal = axis_point_at_surface(origin, axis, ios_vertices_lps, default_arch_site_params())
+    except GuidePipelineError as exc:
+        raise ProstheticStepError(f"Không xác định được mức mặt nhai từ IOS: {exc}") from exc
+    height = float((origin - occlusal) @ axis)
+    if height <= 0:
+        raise ProstheticStepError("Không có khoảng phục hình dọc trục implant")
+    crown = generate_virtual_crown(VirtualCrownSpec(
+        site_fdi=site_fdi, center_lps=tuple((origin + occlusal) / 2.0), axis_lps=pose.axis_lps,
+        buccolingual_mm=DEMO_CROWN_BUCCOLINGUAL_MM,
+        mesiodistal_mm=DEMO_CROWN_MESIODISTAL_MM, height_mm=height,
+    ))
+    # Hình trụ minh họa: đường kính platform, chiều cao bằng nửa khoảng phục hình đo từ IOS.
+    base = cylinder_mesh(pose.diameter_mm / 2.0, height / 2.0, origin - axis * (height / 4.0), -axis)
+    return crown, base
 
 
 def default_screw_channel(tibase_vertices_lps: Any, crown_vertices_lps: Any, axis: Any, axis_origin: Any, *, diameter_mm: Any,

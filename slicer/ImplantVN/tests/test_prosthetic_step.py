@@ -119,6 +119,29 @@ def test_axis_and_default_screw_channel_analytic():
         ps.default_screw_channel(tv, cv, [0, 0, 1], [0, 0, 0], diameter_mm=None, extension_mm=1.0)
 
 
+@pytest.mark.parametrize("direction", [-1.0, 1.0])
+def test_draft_tibase_inputs_follow_platform_and_ios_height(direction):
+    from ImplantVNLib.logic.implant_edit import EditPose
+
+    pose = EditPose((10.0, 20.0, 30.0), (0.0, 0.0, direction), 4.0, 10.0)
+    origin = np.asarray(pose.platform_lps)
+    axis = np.asarray(pose.axis_lps)
+    ios = origin + np.array([[0, 0, -6 * direction], [1, 2, -4 * direction], [20, 20, -15 * direction]])
+    (crown, cf), (base, bf) = ps.draft_tibase_inputs(ios, pose, site_fdi=46 if direction < 0 else 16)
+    for points, expected_height in ((crown, 6.0), (base, 3.0)):
+        projected = (points - origin) @ (-axis)
+        assert projected.min() == pytest.approx(0.0)
+        assert projected.max() == pytest.approx(expected_height)
+    np.testing.assert_allclose(np.max(np.linalg.norm((base - origin)[:, :2], axis=1)), 2.0)
+    presenter = ps.ProstheticStepPresenter()
+    presenter.set_axis(-axis, origin)
+    result = presenter.build_crown_tibase(
+        crown, cf, base, bf, cement_spacer_mm=0.05, screw_channel_enabled=True,
+        screw_channel_diameter_mm=2.0, chimney_reach="tibase_top",
+    )
+    assert result.closed and result.n_components == 1 and result.removed_by_channel_mm3 > 0
+
+
 def test_extract_points_from_markups_fake_node():
     class Node:
         pts = [(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]
@@ -192,7 +215,11 @@ def _panel(monkeypatch, *, cement, channel_d, with_axis=True):
 
     monkeypatch.setattr(panel_mod, "extract_points_from_markups", pts_of)
     published = []
-    monkeypatch.setattr(panel_mod, "publish_mesh", lambda v, f, **kw: published.append(kw["name"]) or kw["name"])
+    def publish(v, f, *, name, **_):
+        published.append(name)
+        return SimpleNamespace(SetAttribute=lambda *_: None, GetScene=lambda: None)
+
+    monkeypatch.setattr(panel_mod, "publish_mesh", publish)
     pan.cement_spin = SimpleNamespace(value=cement)
     pan.min_thk_spin = SimpleNamespace(value=0.5)
     pan.channel_check = SimpleNamespace(isChecked=lambda: True)
