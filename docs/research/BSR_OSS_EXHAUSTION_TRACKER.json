@@ -1,0 +1,228 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-12",
+  "purpose": "Single source of truth tracking full exhaustion of BlueSkyResearch (BSR) and the 13 cloned OSS repositories. No agent or Lead may claim full extraction while any required item remains OPEN.",
+  "items": [
+    {
+      "id": "BSR-WINDOW-X",
+      "source": "BSR",
+      "area": "guideWindows auto-generation + tooth group offsets + narrowCurved",
+      "targets": [
+        "BlueSkyPlan.exe!0x140b532d0",
+        "BlueSkyPlan.exe!0x140b51fb0",
+        "BlueSkyPlan.exe!0x140b53a30",
+        "BlueSkyPlan.exe!0x140bbe0d0"
+      ],
+      "status": "OPEN",
+      "note": "Decoded on team/R-07; flips to DECODED_L3 once R-07 merges to main and PORTED_OR_REJECTED once wired into ivn/guide_window.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-SINUS-GRAFT",
+      "source": "BSR",
+      "area": "Sinus floor / RBH / sinus lift / bone graft & socket defect (re-query non-matching keywords)",
+      "targets": [
+        "functions.sqlite (Maxill/Antrum/Sinus/Lift/Graft/Socket/Ridge/Bone)",
+        "01_Original_Archive-004.7z"
+      ],
+      "status": "OPEN",
+      "note": "coverage_manifest showed 0 class due to narrow keyword search; must re-scan symbols, xrefs, RTTI.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-BONE-MEASURE",
+      "source": "BSR",
+      "area": "Manual ruler, angle, density/HU sampling & bone volume measurement (56 classes)",
+      "targets": [
+        "BSP_CAD.dll!xDistanceMap",
+        "BlueSkyPlan.exe!CBDRulerWidget",
+        "BlueSkyPlan.exe!COIScaleMeasureAO",
+        "BlueSkyPlan.exe!CMeasurementsEH",
+        "BlueSkyPlan.exe!COIDensity"
+      ],
+      "status": "OPEN",
+      "note": "Compare directly with ivn/bone_quality.py & slicer reslice_measure_panel.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-SEG-AIRWAY",
+      "source": "BSR",
+      "area": "Jaw/tooth/airway 3D segmentation refinement & post-processing (214 classes)",
+      "targets": [
+        "BlueSkyPlan.exe!0x140835920 (segmentationwidgetAutJawAirwaysSeg 1402 lines)",
+        "coverage_manifest segmentation top40"
+      ],
+      "status": "OPEN",
+      "note": "Read full refinement pipeline and compare with SlicerDentalSegmentator & ToothSeg.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-MESH-REPAIR",
+      "source": "BSR",
+      "area": "Mesh hole-filling, watertight QC, OpenMesh ModQuadricT & offset curve (131 classes)",
+      "targets": [
+        "BlueSkyPlan.exe!0x1402f74e0",
+        "BSP_CAD.dll!0x1805283f0",
+        "coverage_manifest mesh top40"
+      ],
+      "status": "OPEN",
+      "note": "Cross-check against ivn/ios_close.py, ivn/mesh_ops.py, ivn/mesh_decimate.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-COLLISION",
+      "source": "BSR",
+      "area": "Crown collision resolution & CutCrownIntersection / MergeCrownWithCrownBottom",
+      "targets": [
+        "BSP_CAD.dll!0x180108510",
+        "BSP_CAD.dll!0x180106b10",
+        "BSP_CAD.dll!0x180105200",
+        "BSP_CAD.dll!0x180049e00",
+        "BSP_CAD.dll!0x18004ae70"
+      ],
+      "status": "OPEN",
+      "note": "1651 + 880 lines in xCrownCollision; upgrade from L2 to L3 + compare with DentCraft.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-GUIDE-CURVE-DS",
+      "source": "BSR",
+      "area": "Manual guide footprint curve, drill-stop +0x400, Ti-base auxiliary solid & .rdata constants",
+      "targets": [
+        "BlueSkyPlan.exe!0x1402f7820 (CBSPModelCurve)",
+        "BlueSkyPlan.exe!0x140b595d0 (+0x400 xrefs)",
+        "BSP_CAD.dll!0x1802582e0 (.rdata constants)",
+        "01_Original_Archive-004.7z (models.xml / catalog_*.bsc)"
+      ],
+      "status": "OPEN",
+      "note": "Extract DLL constants cleanly to temp dir per R-02/R-07 method.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "BSR-VNS-BITE-UNCLASSIFIED",
+      "source": "BSR",
+      "area": "6-DOF VNSPositionFittingAlg, scanbody registration & 1823 unclassified implant-adjacent classes",
+      "targets": [
+        "BlueSkyPlan.exe!0x140ed9ab0 (runLocalSearch)",
+        "BlueSkyPlan.exe!0x1409399e0 (scanbody)",
+        "coverage_manifest.json chua-phan-loai sweep"
+      ],
+      "status": "OPEN",
+      "note": "Sweep unclassified RTTI/callgraphs to confirm no hidden implant/bite/surgical algorithms remain.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "OSS-DENTISTRY-PLANNER",
+      "source": "OSS",
+      "area": "dentistry-implant-planner safety bounds, ridge socket rules & U-Mamba2 architecture",
+      "targets": [
+        "opensource/dentistry-implant-planner/dentistry/plan_safety.py",
+        "opensource/dentistry-implant-planner/dentistry/ridge.py",
+        "opensource/dentistry-implant-planner/dentistry/models.py"
+      ],
+      "status": "OPEN",
+      "note": "Verify inward p95 subtraction, edit_penalty, gap disqualification, 1.35 ratio vs ivn/geom/geometry.py & safety_link.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "OSS-DCV",
+      "source": "OSS",
+      "area": "Dental-CBCT-Viewer 3D CPR, arch detect, guide builder/validator & registration",
+      "targets": [
+        "opensource/Dental-CBCT-Viewer/src/core/cprEngine.ts",
+        "opensource/Dental-CBCT-Viewer/src/core/archDetect.ts",
+        "opensource/Dental-CBCT-Viewer/src/core/guideBuilder.ts",
+        "opensource/Dental-CBCT-Viewer/src/core/registration.ts",
+        "opensource/Dental-CBCT-Viewer/src/core/safety.ts"
+      ],
+      "status": "OPEN",
+      "note": "Compare CPR & arch spline vs ivn/pano.py; compare guide shell/overshoot vs BSR & guide_body.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "OSS-SLICER-FSP",
+      "source": "OSS",
+      "area": "Slicer-FSP SurgicalGuide Boolean/SegmentEditor workflow, ring reinforcement & catalog JSON schema",
+      "targets": [
+        "opensource/Slicer-FSP/Modules/SurgicalGuide/SurgicalGuide.py",
+        "opensource/Slicer-FSP/Modules/GenericImplCreator/Resources/Libraries/Mis-7.json",
+        "opensource/Slicer-FSP/Modules/DentImplImaging/DentImplImaging.py",
+        "opensource/Slicer-FSP/Modules/VirtualProsth/VirtualProsth.py"
+      ],
+      "status": "OPEN",
+      "note": "Check neck ring reinforcement, reslice SetSliceToRASByNTP & catalog JSON fields (Apache-2.0 attribution needed).",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "OSS-SADT",
+      "source": "OSS",
+      "area": "SlicerAutomatedDentalTools AREG_IOSCBCT hardening (@ceebe4e), FlexReg & AMASSS/CrownSeg",
+      "targets": [
+        "opensource/SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py",
+        "opensource/SlicerAutomatedDentalTools/FlexReg_CLI/FlexReg_CLI.py",
+        "opensource/SlicerAutomatedDentalTools/AMASSS_CLI/AMASSS_CLI.py",
+        "opensource/SlicerAutomatedDentalTools/Visor/CrownSeg/CrownSeg.py"
+      ],
+      "status": "OPEN",
+      "note": "Extract 5 hardening safeguards from AREG_IOSCBCT@ceebe4e and check ivn/reg.py & reg_auto.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "OSS-DENTCRAFT",
+      "source": "OSS",
+      "area": "DentCraft Rust geometry/CAD (margin, crown morphing, contacts, BVH watertight ray-tri)",
+      "targets": [
+        "opensource/DentCraft/crates/dentcraft-design/src/margin.rs",
+        "opensource/DentCraft/crates/dentcraft-design/src/crown.rs",
+        "opensource/DentCraft/crates/dentcraft-design/src/contacts.rs",
+        "opensource/DentCraft/crates/dentcraft-mesh/src/bvh.rs"
+      ],
+      "status": "OPEN",
+      "note": "Compare MIT/Apache code directly against ivn/margin_line.py, ivn/crown.py, ivn/ios_close.py, ivn/guide_body.py.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    },
+    {
+      "id": "OSS-PANO-SEG-CROWN",
+      "source": "OSS",
+      "area": "ToothSeg, Dental-Segment, SlicerDentalSegmentator, mouthtwin, DENTEX, HierarchicalDet, CrownBench, CrownFusion",
+      "targets": [
+        "opensource/ToothSeg/toothseg/postprocess_predictions/border_core_to_instances.py",
+        "opensource/Dental-Segment/code/nnUNetTrainer_noMirror.py",
+        "opensource/mouthtwin/src/features/pipeline/model/segModel.ts",
+        "opensource/mouthtwin/src/features/pipeline/model/restorations.ts",
+        "opensource/CrownBench/evaluators.py"
+      ],
+      "status": "OPEN",
+      "note": "Audit remaining instance-splitting, no-mirror FDI, restoration detection and crown KPI formulas.",
+      "evidence_doc": null,
+      "decision": null,
+      "ported_to": null
+    }
+  ]
+}

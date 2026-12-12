@@ -34,7 +34,7 @@
 1. Lấy WP trạng thái `ready` trong `TASK_BOARD.md`. Tạo worktree riêng: `git worktree add ../implantvn-wt/<ID> -b wp/<ID> main`.
 2. Chỉ sửa file trong cột "File" của WP. Commit trên nhánh `wp/<ID>` (được phép). **Không merge/rebase `main`, không push, không đụng nhánh agent khác.**
 3. `python -m pytest -q` toàn bộ pass. Gỡ dòng xfail contract của chính WP nếu thư cho phép.
-4. Ghi `outputs/agent_mailbox/to_claude/<ID>_DONE.md` (≤25 dòng) kèm đủ các trường bắt buộc tương ứng loại file sửa (`BSR_READ:`, `OSS_READ:`, `BSR_VS_OSS:`, `GENERALIZATION:` cho thuật toán/CAD, `REAL_CASES:` cho UI/Slicer/CAD, và `CXM_EXHAUSTED:` nếu còn `[CXM]`) rồi chạy `python scripts/check_wp_gate.py --wp <ID>` PASS trước khi commit; báo Huy. (Các file thuần hạ tầng như `cost.py`, `review.py`, `report_guard.py`, `case_store.py`, `schema/` được miễn `BSR_READ`/`REAL_CASES`.)
+4. Ghi `outputs/agent_mailbox/to_claude/<ID>_DONE.md` (≤25 dòng) kèm đủ các trường bắt buộc tương ứng loại file sửa (`BSR_READ:`, `OSS_READ:`, `BSR_VS_OSS:`, `GENERALIZATION:` cho thuật toán/CAD, `REAL_CASES:` cho UI/Slicer/CAD, `TRACKER_IDS:` + cập nhật `docs/research/BSR_OSS_EXHAUSTION_TRACKER.json` nếu là `R-*`, và `CXM_EXHAUSTED:` nếu còn `[CXM]`) rồi chạy `python scripts/check_wp_gate.py --wp <ID>` PASS trước khi commit; báo Huy. (Các file thuần hạ tầng như `cost.py`, `review.py`, `report_guard.py`, `case_store.py`, `schema/` được miễn `BSR_READ`/`REAL_CASES`.)
 5. Module không lõi: Carbon kiểm sơ bộ. Code lõi (`geom`, `frames`, `reg`, `decision`, `knowledge`, planner, sinus): Lead kiểm từng dòng. Lead merge. Đụng `geom`/`reg`/`frames` → còn phải xác nhận trên máy trạm trước khi coi là xong ca thật.
 6. Cross-platform: tuân `ENVIRONMENT.md` §2 (code viết trên Mac, chạy thật trên Windows).
 

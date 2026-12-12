@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from scripts.check_wp_gate import validate_wp_gate
@@ -81,6 +82,47 @@ REAL_CASES: PythonSlicer bench real_lower PASS 2.59mm, real_upper PASS 2.60mm
     ok, errs = validate_wp_gate(tmp_path, "A11-97", changed_files=["ivn/guide_body.py"])
     assert not ok
     assert any("GENERALIZATION" in e for e in errs)
+
+
+def test_requires_tracker_update_for_research_wp(tmp_path: Path) -> None:
+    tracker = tmp_path / "docs" / "research" / "BSR_OSS_EXHAUSTION_TRACKER.json"
+    tracker.parent.mkdir(parents=True, exist_ok=True)
+    tracker.write_text(
+        json.dumps({"items": [{"id": "BSR-SINUS-GRAFT", "status": "OPEN"}]}),
+        encoding="utf-8",
+    )
+    _write_done(
+        tmp_path,
+        "R-08",
+        """
+# R-08 DONE
+BSR_READ: x/tech/functions.sqlite Maxill/Antrum
+OSS_READ: dentistry-implant-planner/dentistry/ridge.py
+BSR_VS_OSS: Kept ridge.py socket rule with BSR sinus bounds
+TRACKER_IDS: BSR-SINUS-GRAFT
+""",
+    )
+    ok, errs = validate_wp_gate(tmp_path, "R-08", changed_files=["docs/research/R-08.md"])
+    assert not ok
+    assert any("still has status 'OPEN'" in e for e in errs)
+
+    tracker.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "BSR-SINUS-GRAFT",
+                        "status": "DECODED_L3",
+                        "evidence_doc": "docs/research/R-08.md",
+                        "decision": "HYBRID",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok2, errs2 = validate_wp_gate(tmp_path, "R-08", changed_files=["docs/research/R-08.md"])
+    assert ok2, errs2
 
 
 def test_passes_complete_ui_and_algo_evidence(tmp_path: Path) -> None:

@@ -16,7 +16,7 @@ Nguyên tắc bắt buộc để tận dụng triệt để `/Users/dinhphuhuy/D
 4. **Không thu hẹp phạm vi BSR:** Ngoài `x/kb/` và `x/tech/functions.sqlite` (14.2 GB), khai thác cả `x/tools/output/` (`AppAnatomy`, `BlueSkyPlan_Anatomy`, `reconstructed`, `callgraphs`, `assembly`) và cấu hình trong `01_Original_Archive-004.7z` (`wizard.xml`, `models.xml`, `catalog_*.bsc`, `ChangeLog.txt`). Trở ngại kỹ thuật/năng lực phải báo Owner quyết, không tự thu hẹp mục tiêu.
 
 ## Mỗi phiên mới
-1. Đọc `PROJECT_CONTEXT.md`, `CURRENT_STATE.md`, `TASK_BOARD.md`, 20 dòng cuối `outputs/agent_mailbox/DECISIONS.md`, các thư mới trong `outputs/agent_mailbox/to_claude/`.
+1. Đọc `PROJECT_CONTEXT.md`, `CURRENT_STATE.md`, `TASK_BOARD.md`, 20 dòng cuối `outputs/agent_mailbox/DECISIONS.md`, các thư mới trong `outputs/agent_mailbox/to_claude/`, **và chạy `python scripts/check_wp_gate.py --exhaustion-status`** để thấy ngay các mục `OPEN` chưa vắt hết trong `docs/research/BSR_OSS_EXHAUSTION_TRACKER.json`. Lead **BẮT BUỘC** giao tiếp WP từ danh sách `OPEN` đó song song với đường găng sản phẩm, và **CẤM** kết luận đã khai thác hết BSR + 13 repo OSS khi `python scripts/check_wp_gate.py --require-exhausted` vẫn báo còn mục `OPEN`.
 2. `git -C ~/Desktop/implant/implantvn log --oneline --all -15`, `git worktree list` và `git branch -a -vv`: kiểm đủ cả nhánh của Gemini (`wp/*`) lẫn nhánh của đội `ivn_team` (`Claude Pro` / `Codex`: `team/*`, `wp/A11-*`) đang chờ review/merge.
 3. Không kết luận theo báo cáo cũ: kiểm lại bằng code + test + hiệu năng chạy thật. Sau mỗi đợt merge thuật toán/an toàn lớn, cho `Codex` audit độc lập khác hãng trên bản clone.
 
