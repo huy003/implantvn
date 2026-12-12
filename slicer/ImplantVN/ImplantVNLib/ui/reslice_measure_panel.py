@@ -5,9 +5,10 @@ from typing import Any, Callable
 
 import numpy as np
 
-from ivn.bone_quality import BoneQualityError, FIXED_INDICATORS
+from ivn.bone_quality import BoneQualityError, FIXED_INDICATORS, GRAY_VALUE_LABEL, implant_gray_profile
 from ivn.frames import FrameError
 
+from ..logic.reslice import build_implant_frame
 from ..logic.reslice_measure_step import (
     RAW_INTENSITY_LABEL,
     ResliceMeasureError,
@@ -24,8 +25,9 @@ from ..logic.workflow_gate import WorkflowGateError
 
 _VIEW_NAMES = {"long_mesiodistal": "Yellow", "long_buccolingual": "Green", "cross_axial": "Red"}
 _RULERS = {
-    "distance": ("vtkMRMLMarkupsLineNode", 2, "Đặt 2 điểm đo khoảng cách"),
+    "distance": ("vtkMRMLMarkupsLineNode", 2, "Đo khoảng cách thẳng giữa 2 điểm bề mặt (mm)"),
     "angle": ("vtkMRMLMarkupsFiducialNode", 4, "Đặt 4 điểm theo thứ tự hai đoạn 1→2 và 3→4"),
+    "gray": ("vtkMRMLMarkupsFiducialNode", 1, "Đọc giá trị xám tại 1 điểm (GV)"),
 }
 _OPTIONS = {
     "cortical": ("Vỏ xương", {
@@ -91,12 +93,12 @@ class ResliceMeasurePanel:
         clear.clicked.connect(self._clear_rulers)
         layout.addRow(clear)
 
-        profile_button = qt.QPushButton("Lấy mẫu dọc trục implant")
-        profile_button.clicked.connect(self._sample_profile)
-        layout.addRow(profile_button)
+        self.profile_button = qt.QPushButton("Lấy mẫu GV dọc trục và quanh chóp implant")
+        self.profile_button.clicked.connect(self._sample_profile)
+        layout.addRow(self.profile_button)
         self.profile = qt.QPlainTextEdit()
         self.profile.setReadOnly(True)
-        self.profile.setPlaceholderText(RAW_INTENSITY_LABEL)
+        self.profile.setPlaceholderText(GRAY_VALUE_LABEL)
         self.profile.setMaximumHeight(130)
         layout.addRow(self.profile)
 
@@ -155,7 +157,8 @@ class ResliceMeasurePanel:
     def _on_implant_changed(self) -> None:
         try:
             pose = self.step.pose()
-            key = (tuple(pose.platform_lps), tuple(pose.axis_lps), pose.length_mm, self.step.volume_node)
+            key = (tuple(pose.platform_lps), tuple(pose.axis_lps), pose.length_mm,
+                   pose.diameter_mm, self.step.volume_node)
         except _GEOMETRY_ERRORS:
             key = None
         if key != self._profile_key:
@@ -255,7 +258,7 @@ class ResliceMeasurePanel:
             self._rulers[kind] = node
             node.CreateDefaultDisplayNodes()
             # Slicer 5.8 lines have two fixed endpoints and no point-count setters.
-            if kind == "angle":
+            if kind != "distance":
                 node.SetMaximumNumberOfControlPoints(count)
                 node.SetRequiredNumberOfControlPoints(count)
             node.SetControlPointLabelFormat("%d")
@@ -277,12 +280,18 @@ class ResliceMeasurePanel:
             return
         self._stop_placing_ruler(slicer, node)
         try:
-            volume_affine_lps(self.step.volume_node)
+            volume = self.step.volume_node
+            affine = volume_affine_lps(volume)
             points = defined_markup_points_lps(node, count)
-            text = (
-                f"{measure_distance_mm(*points):.3f} mm" if kind == "distance"
-                else f"{measure_angle_deg(*points):.2f} °"
-            )
+            if kind == "gray":
+                reading = sample_raw_intensity(
+                    slicer.util.arrayFromVolume(volume), affine, points[0], (0, 0, 1), (0,),
+                )
+                text = f"{reading.raw_intensity[0]:g} {GRAY_VALUE_LABEL}"
+            elif kind == "distance":
+                text = f"Khoảng cách thẳng giữa hai điểm đã chọn · {measure_distance_mm(*points):.3f} mm"
+            else:
+                text = f"{measure_angle_deg(*points):.2f} °"
         except _GEOMETRY_ERRORS as exc:
             text = str(exc)
         self._ruler_labels[kind].setText(text)
@@ -313,15 +322,26 @@ class ResliceMeasurePanel:
             pose = self.step.pose()
             volume = self.step.volume_node
             affine = volume_affine_lps(volume)
-            report = sample_raw_intensity(
-                slicer.util.arrayFromVolume(volume), affine,
-                pose.platform_lps, pose.axis_lps, np.linspace(0.0, pose.length_mm, 11),
+            data = slicer.util.arrayFromVolume(volume)
+            frame = build_implant_frame(pose.platform_lps, pose.axis_lps)
+            report = implant_gray_profile(
+                frame.T_lps, pose.length_mm, pose.diameter_mm,
+                lambda start, axis, depths: sample_raw_intensity(
+                    data, affine, start, axis, depths,
+                ).raw_intensity,
             )
-            self.profile.setPlainText("\n".join(
-                [report.label] + [f"{depth:.2f} mm   {value:g}"
-                                  for depth, value in zip(report.depths_mm, report.raw_intensity)]
-            ))
-        except _GEOMETRY_ERRORS as exc:
+            lines = [GRAY_VALUE_LABEL, RAW_INTENSITY_LABEL,
+                     f"Độ sâu (mm) | Trục (GV) | TB 4 điểm vòng r = {report.ring_radius_mm:.2f} mm (GV)"]
+            for depth, center, ring in zip(report.depths_mm, report.axis_gv, report.ring_mean_gv):
+                lines.append(f"{depth:.2f} | {center:g} | {ring:g}")
+            lines[-1] += "  (chóp)"
+            self.profile.setPlainText("\n".join(lines))
+        except ResliceMeasureError as exc:
+            message = str(exc)
+            if self._profile_key is None:
+                message += ". Đặt trục implant ở Bước 7 rồi quay lại lấy mẫu."
+            self.profile.setPlainText(message)
+        except (*_GEOMETRY_ERRORS, BoneQualityError) as exc:
             self.profile.setPlainText(str(exc))
 
     def _save_assessment(self, *_args: Any) -> None:

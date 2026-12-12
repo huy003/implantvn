@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import math
 import os
+from dataclasses import asdict, dataclass
+from numbers import Real
 from pathlib import PurePath
 from typing import Any
 
@@ -27,6 +29,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
+from ivn.bone_audit import SocketAudit, SocketAuditConfig, audit_extraction_socket
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
     CroppedMask,
@@ -186,6 +189,79 @@ def _validate_label_map(mask: Any, vol: Volume, name: str) -> LabelMap:
     except GeometryError as exc:
         raise GraftRegionError(f"{name} affine mismatch: {exc}") from exc
     return mask
+
+
+@dataclass(frozen=True)
+class RidgeProbe:
+    """Research-only crest audit using references from the same scan.
+
+    The ratio comes from dentistry/ridge.py (4934dc0). It is a configurable
+    contrast heuristic, never a calibrated density or a floor detector.
+    """
+
+    config: SocketAuditConfig
+    air_gv: float
+    cancellous_gv: float
+    cortical_ratio: float = 1.35
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.config, SocketAuditConfig):
+            raise GraftRegionError("Cần cấu hình khảo sát mào xương")
+        for value in (self.air_gv, self.cancellous_gv, self.cortical_ratio):
+            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+                raise GraftRegionError("Cần các mốc GV và tỷ lệ hữu hạn")
+        contrast = float(self.cancellous_gv) - float(self.air_gv)
+        if not math.isfinite(contrast) or contrast <= 0 or self.cortical_ratio <= 1:
+            raise GraftRegionError("Cần GV xương xốp > GV khí và tỷ lệ vỏ > 1")
+
+    def audit(self, bone: LabelMap, vol: Volume, site_lps, axis_lps) -> SocketAudit:
+        """Start coronal to the crest. Keep all shell samples in the original FOV."""
+        _validate_volume(vol)
+        _validate_label_map(bone, vol, "bone")
+        try:
+            site = np.asarray(site_lps, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise GraftRegionError("Điểm bắt đầu khảo sát không hợp lệ") from exc
+        if site.shape != (3,) or not np.isfinite(site).all():
+            raise GraftRegionError("Cần điểm bắt đầu khảo sát hữu hạn trong CBCT_LPS")
+        # Bound the entire disk sweep for any orientation, without a full float volume.
+        center = vol.lps_to_index(site)[0]
+        extent = math.hypot(self.config.search_depth_mm, self.config.probe_radius_mm)
+        margin = extent * np.linalg.norm(np.linalg.inv(vol.affine[:3, :3]), axis=1)
+        shape = np.asarray(bone.shape[::-1])
+        if np.any(center < 0) or np.any(center > shape - 1):
+            raise GraftRegionError("Điểm bắt đầu nằm ngoài FOV")
+        lo = np.maximum(0, np.floor(center - margin)).astype(int)
+        hi = np.minimum(shape, np.ceil(center + margin) + 1).astype(int)
+        crop = tuple(slice(a, b) for a, b in zip(lo[::-1], hi[::-1]))
+        affine = bone.affine.copy()
+        affine[:3, 3] = vol.index_to_lps(lo)[0]
+        local = LabelMap(bone.data[crop], affine)
+        if vol.data.dtype.kind not in "fiu":
+            raise GraftRegionError("Cần volume CBCT số")
+        gray = vol.data[crop].astype(float, copy=False)
+        ratio = (gray - self.air_gv) / (float(self.cancellous_gv) - float(self.air_gv))
+        if not np.isfinite(ratio[local.data]).all():
+            raise GraftRegionError("Thiếu giá trị xám trong vùng khảo sát")
+        cortical = LabelMap(local.data & (ratio >= self.cortical_ratio), affine)
+        try:
+            return audit_extraction_socket(
+                local, cortical, site_lps=site, apical_axis_lps=axis_lps, config=self.config,
+            )
+        except GeometryError as exc:
+            raise GraftRegionError(str(exc)) from exc
+
+
+def ridge_review_note(audit: SocketAudit | None) -> str:
+    notes = ["ESTIMATED · cần bác sĩ duyệt"]
+    if audit is None:
+        notes.append("Chưa khảo sát vỏ mào và ổ nhổ răng")
+    else:
+        if audit.missing_cortical_cap:
+            notes.append("Nghi thiếu vỏ mào")
+        if audit.open_socket_suspected:
+            notes.append("Cần kiểm tra ổ nhổ răng")
+    return ". ".join(notes)
 
 
 def _validate_closed_mesh(
@@ -878,11 +954,16 @@ def plan_graft_from_mesh(
     supersample: int = 5,
     min_size_mm: float,
     max_size_mm: float,
+    ridge: RidgeProbe | None = None,
+    site_lps: tuple[float, float, float] | None = None,
+    axis_lps: tuple[float, float, float] | None = None,
 ) -> tuple[CroppedMask, dict[str, Any]]:
     """Compute planned augmentation mask and volume from a clinician-drawn graft mesh.
 
     Forms ``TargetBone = CurrentBone union GraftRegion`` without allocating full-volume
     float arrays and delegates strictly to :func:`ivn.geom.geometry.planned_augmentation`.
+    Supply the probe, coronal site and apical axis together for a labelled
+    morphology review. Geometry-only callers retain the original volume dict.
     """
     ss = _validate_supersample(supersample)
     min_mm, max_mm = _validate_size_bounds(min_size_mm, max_size_mm)
@@ -890,6 +971,11 @@ def plan_graft_from_mesh(
     _validate_label_map(current_bone, vol, "current_bone")
     if roi is not None:
         _validate_label_map(roi, vol, "roi")
+    audit = None
+    if ridge is not None or site_lps is not None or axis_lps is not None:
+        if not isinstance(ridge, RidgeProbe) or site_lps is None or axis_lps is None:
+            raise GraftRegionError("Cần đủ ridge, site_lps và axis_lps")
+        audit = ridge.audit(current_bone, vol, site_lps, axis_lps)
 
     if isinstance(mesh_path_or_vf, (str, os.PathLike, PurePath)):
         occ = load_graft_mesh_to_occupancy(
@@ -917,6 +1003,10 @@ def plan_graft_from_mesh(
 
     try:
         target = occ.union_with(current_bone)
-        return planned_augmentation(target, current_bone, vol, roi=roi)
+        mask, info = planned_augmentation(target, current_bone, vol, roi=roi)
     except GeometryError as exc:
         raise GraftRegionError(f"Failed to compute planned graft augmentation: {exc}") from exc
+    if audit is not None:
+        info.update(ridge_audit=asdict(audit), cortical_ratio=ridge.cortical_ratio,
+                    status="ESTIMATED", review_required=True, review_note=ridge_review_note(audit))
+    return mask, info

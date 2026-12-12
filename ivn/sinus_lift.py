@@ -63,6 +63,8 @@ from typing import Optional, Tuple, Union
 import numpy as np
 from scipy import ndimage
 
+from ivn.bone_audit import audit_sinus_fov
+from ivn.graft_region import GraftRegionError, RidgeProbe, ridge_review_note
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import CroppedMask, planned_augmentation, rasterize_occupancy
 from ivn.geom.grid import (
@@ -123,6 +125,13 @@ class SinusLiftPlanSpec:
 
 
 @dataclass(frozen=True)
+class RidgeLiftPlanSpec(SinusLiftPlanSpec):
+    """Include a crest audit from a coronal site along the same lift axis."""
+
+    ridge: Optional[RidgeProbe] = None
+
+
+@dataclass(frozen=True)
 class SinusLiftResult:
     """Result of planned maxillary sinus floor elevation geometry simulation in ``CBCT_LPS``.
 
@@ -136,8 +145,8 @@ class SinusLiftResult:
         residual_bone_height_mm: DECISION value (K11b): PROVEN lower bound of the Residual
             Bone Height (mm) along ``spec.axis_lps`` via ``ivn.sinus.residual_bone_height``
             strictly through ``bone`` (NOT air boundary): ``<=`` true height under assumption
-            G (``docs/knowledge/K11.md``). ``None`` when the bound cannot be certified (bone
-            thinner than one voxel cell): consumers must fail closed. The legacy estimate
+            G (``docs/knowledge/K11.md``). ``None`` when the bound cannot be certified or
+            a requested ridge audit flags the crest for review. The legacy estimate
             (can exceed the truth by up to ~one voxel) is ``residual_bone_height_display_mm``.
         rbh_after_budget_mm: ``residual_bone_height_mm - error_budget_mm`` (mm; may be negative
             when the bound is below the budget); ``None`` iff ``residual_bone_height_mm`` is.
@@ -1167,6 +1176,16 @@ def simulate_sinus_lift(
     budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
     ss = _validate_positive_int(supersample, "supersample")
 
+    audit = None
+    try:
+        audit_sinus_fov(sinus_cavity).require_untruncated()
+        if isinstance(spec, RidgeLiftPlanSpec):
+            if not isinstance(spec.ridge, RidgeProbe):
+                raise SinusLiftError("RidgeLiftPlanSpec cần cấu hình RidgeProbe")
+            audit = spec.ridge.audit(bone, vol, site_tuple, axis_unit_tuple)
+    except (GeometryError, GraftRegionError) as exc:
+        raise SinusLiftError(str(exc)) from exc
+
     # Single source of truth for RBH: delegate strictly to ivn.sinus.residual_bone_height.
     try:
         rbh_res = residual_bone_height(
@@ -1287,6 +1306,13 @@ def simulate_sinus_lift(
         if rbh_res.rbh_lower_bound_after_budget_mm is not None
         else None
     )
+    review = ridge_review_note(audit)
+    reason = rbh_res.provenance.get("rbh_unknown_reason")
+    if audit is not None and audit.open_socket_suspected:
+        # A recessed or uncapped crest requires review. Keep the geometric
+        # display estimate, never use a gray-value crossing to certify RBH.
+        lb_mm = lb_after_budget_mm = None
+        reason = f"{review}. {reason or 'Cần bác sĩ đo tay xác nhận RBH.'}"
     return SinusLiftResult(
         planned_volume_mm3=planned_volume_mm3,
         planned_volume_cm3=planned_volume_cm3,
@@ -1298,14 +1324,14 @@ def simulate_sinus_lift(
         approach=approach,
         graft_mask=graft_mask,
         not_a_biological_prediction=bool(aug_info["not_a_biological_prediction"]),
-        note=_DISCLAIMER_NOTE,
+        note=f"{_DISCLAIMER_NOTE} {review}",
         frame="CBCT_LPS",
         residual_bone_height_display_mm=float(rbh_res.rbh_mm),
         rbh_lower_bound_mm=lb_mm,
         rbh_lower_bound_after_budget_mm=lb_after_budget_mm,
-        sinus_floor_lower_bound_point_lps=rbh_res.sinus_floor_lower_bound_point_lps,
+        sinus_floor_lower_bound_point_lps=rbh_res.sinus_floor_lower_bound_point_lps if lb_mm is not None else None,
         rbh_status="CERTIFIED" if lb_mm is not None else "UNKNOWN",
         rbh_unknown_reason=(
-            None if lb_mm is not None else str(rbh_res.provenance.get("rbh_unknown_reason") or "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận")
+            None if lb_mm is not None else str(reason or "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận")
         ),
     )

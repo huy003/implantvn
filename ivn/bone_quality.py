@@ -13,13 +13,57 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 
+import numpy as np
+
+from ivn.frames import assert_rigid
+
+
 class BoneQualityError(Exception):
     """Lỗi xác thực đánh giá chất lượng xương định tính (F06)."""
+
+
+# Display only. Keep voxel readings outside the signed F06 assessment.
+GRAY_VALUE_LABEL = "GV chưa hiệu chuẩn · UNVERIFIED / ESTIMATED · cần bác sĩ duyệt"
+
+
+@dataclass(frozen=True)
+class GrayProfile:
+    depths_mm: tuple[float, ...]
+    axis_gv: tuple[float, ...]
+    ring_mean_gv: tuple[float, ...]
+    ring_radius_mm: float
+
+
+def implant_gray_profile(
+    implant_to_lps: np.ndarray, length_mm: float, diameter_mm: float,
+    sample_column: Callable[[np.ndarray, np.ndarray, np.ndarray], Sequence[float]],
+) -> GrayProfile:
+    """Sample platform through apex at the 11 Step 5 depths in CBCT_LPS.
+
+    Four perpendicular offsets at 60% of the radius (DenCT boneQuality.ts).
+    Use the same voxel sampler on every ray. Never average a partial ring.
+    """
+    frame = np.asarray(implant_to_lps, dtype=float)
+    if not np.isfinite(frame).all():
+        raise BoneQualityError("Tọa độ implant phải hữu hạn")
+    assert_rigid(frame, name="implant_to_lps")
+    for value in (length_mm, diameter_mm):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not np.isfinite(value) or value <= 0):
+            raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
+    depths = np.linspace(0.0, length_mm, 11)
+    u, v, axis, origin = frame[:3].T
+    radius = 0.6 * diameter_mm / 2
+    starts = (origin, origin + radius * u, origin - radius * u, origin + radius * v, origin - radius * v)
+    values = np.asarray([sample_column(p, axis, depths) for p in starts], dtype=float)
+    if values.shape != (5, len(depths)) or not np.isfinite(values).all():
+        raise BoneQualityError("Thiếu giá trị xám dọc trục hoặc quanh implant")
+    return GrayProfile(tuple(depths), tuple(values[0]), tuple(values[1:].mean(axis=0)), radius)
 
 
 FIXED_INDICATORS: Mapping[str, str] = MappingProxyType({
