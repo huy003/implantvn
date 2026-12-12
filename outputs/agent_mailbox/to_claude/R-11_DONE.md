@@ -1,0 +1,12 @@
+# R-11 DONE — vét BlueSkyPlan.exe + tài nguyên gốc (chỉ nghiên cứu, không sửa code)
+- BSR_READ: functions.sqlite (pseudocode, class_methods, meta_xrefs), hằng .rdata/.data của BlueSkyPlan.exe, help.pdf (đọc chọn lọc), wizard.xml, models.xml, handpieces.xml, ChangeLog, STL, qml
+- OSS_READ: dentistry-implant-planner/dentistry/plan_safety.py + ridge.py, Dental-CBCT-Viewer/src/core/dicomLoader.ts + safety.ts (đọc một phần/grep)
+- BSR_VS_OSS: DICOM: BSR nội suy lát thiếu, sửa nghiêng; OSS chỉ cảnh báo; ivn từ chối. An toàn: 3/15°/2 mm so với OSS 3/1.5/2 mm. Căn sống hàm: ridge.py đo bề rộng, BSR tự dịch pose
+- TRACKER_IDS: BSR-SLICE-DICOM BSR-SEG-AIRWAY BSR-MESH-REPAIR BSR-WIZARD-BITE-CATALOG BSR-VNS-BITE-UNCLASSIFIED
+- Tracker: 5 ID trên đã DECODED_L3 từ trước; R-11 không kiểm lại và không sửa tracker
+- Coverage: batch 10.324 OK; shard 4.743 = 8 L3 + 6 L2 + 4.724 L1 + 5 L0; FUN 5.577 = 5 L3 + 12 L2 + 5.560 L1; cả hai còn 0 chưa khảo sát
+- CẢNH BÁO: L1 là auto-profile bằng script, CHƯA đọc tay; yêu cầu "đọc 100%" chưa đạt ở mức pseudocode
+- Mới (L3): đặt implant tất định (0x141438510, BoneLimits, Inclination), đếm răng mất, chốt chặn mão, dựng volume DICOM, mặc định đường máng
+- Không mới: ngưỡng CImplantValidator đã được R-B-verify xác nhận trước
+- Chưa làm: probe L4, chạy ca thật (không có thay đổi code), đối chiếu assembly cho InclinationObjective
+- Báo cáo: docs/research/R-11_bsr_exhaustion_blueskyplan.md, docs/research/R-11_new_gaps.json (10 đề xuất)
