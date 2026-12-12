@@ -869,7 +869,6 @@ def residual_bone_height(
 
     sinus_fov = audit_sinus_fov(LabelMap(sinus_arr, aff))
     bone_fov = audit_sinus_fov(LabelMap(bone_arr, aff))
-    truncated = sinus_fov.truncated or bone_fov.truncated
     inward = _validate_finite_float(inward_p95_mm, "inward_p95_mm")
     if inward < 0.0:
         raise SinusError("inward_p95_mm must be >= 0")
@@ -909,7 +908,9 @@ def residual_bone_height(
         raise SinusError(str(exc)) from exc
 
     run = None
-    if not truncated:
+    # The skull can extend beyond the scan far from this site. The axial
+    # trace checks the local bone boundaries. Keep skull contact as provenance.
+    if not sinus_fov.truncated:
         t_win = _nearest_bone_window_start(bone_arr, aff, site_vec, axis_unit, float(trace.t_crest_mm))
         run = _certified_bone_run(bone_arr, aff, site_vec, axis_unit, t_win, trace.t_bone_exit_mm)
     if run is None:
@@ -920,8 +921,8 @@ def residual_bone_height(
             "rbh_lower_bound_certified": False,
             # K11h (Owner A, 10/12): UNKNOWN is an explicit state, never 0 and never ``rbh_mm``.
             "rbh_status": RBH_STATUS_UNKNOWN,
-            "rbh_unknown_reason": ("Mask chạm biên FOV, cần bác sĩ đo tay xác nhận"
-                                   if truncated else RBH_UNKNOWN_REASON),
+            "rbh_unknown_reason": ("Mask xoang chạm biên FOV, cần bác sĩ đo tay xác nhận"
+                                   if sinus_fov.truncated else RBH_UNKNOWN_REASON),
             "rbh_display_uncertified": True,
         }
     else:
@@ -1001,7 +1002,7 @@ def implant_sinus_protrusion_mm(
 
     Returns:
         Unrounded non-negative protrusion in mm (``0.0`` when ``length_mm <= t_floor``),
-        or ``None`` when ``rbh_result is None``.
+        or ``None`` when the result is missing or the sinus mask touches the FOV.
 
     Raises:
         SinusError: Fail closed (never returns ``0.0`` for bad inputs) on invalid
@@ -1031,7 +1032,7 @@ def implant_sinus_protrusion_mm(
             f"rbh_result: expected ResidualBoneHeightResult or None, got {type(rbh_result).__name__}"
         )
 
-    if rbh_result.provenance.get("truncated_sinus") or rbh_result.provenance.get("truncated_bone"):
+    if rbh_result.provenance.get("truncated_sinus"):
         return None
     rbh_val = _validate_finite_float(rbh_result.rbh_mm, "rbh_result.rbh_mm")
     if rbh_val <= 0.0:

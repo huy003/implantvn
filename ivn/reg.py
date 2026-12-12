@@ -2269,6 +2269,13 @@ def register_ios_to_cbct(
         heldout_tre: float | None = None
         if eval_ios is not None and eval_cbct is not None:
             heldout_tre = _rms_distance(apply_transform(t_final, eval_ios), eval_cbct)
+        # Report the returned pose on the supported pairs only. No ICP delta
+        # exists on this path, and a fallback identity is not a landmark fit.
+        if not pre_pairs_bad:
+            support_metrics["landmark_rms_at_pose_mm"] = _rms_distance(
+                apply_transform(t_final, fit_ios), fit_cbct
+            )
+            support_metrics["landmark_rms_pairs"] = n_pairs
         gate = evaluate_registration_gates(
             config=config,
             det_rotation=det_rotation,

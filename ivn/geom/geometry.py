@@ -1077,7 +1077,8 @@ class CanalContinuity:
             # half a sample at each end. Never clip the measured run length.
             if (a + 0.5 - site) * step <= window and (site - b + 0.5) * step <= window:
                 longest = max(longest, float(b - a - 1) * step)
-        if longest > limit:
+        # Allow one rounding unit for the product (e.g. 3 * 0.1 vs 0.3).
+        if longest > limit and (limit == 0 or longest - limit > math.ulp(limit)):
             raise GeometryError(f"canal_gap: {longest} mm exceeds {limit} mm")
         return longest
 
@@ -1845,10 +1846,8 @@ def axial_height_to_structure(
     struct_mask = _unpack_mask(structure, vol, struct_name, require_bool=True)
     inward = _validate_non_negative_float(inward_p95_mm, "inward_p95_mm")
     gap = _check_canal(canal_continuity)
-    if "sinus" in struct_name.casefold() and (
-        isinstance(struct_mask, _TruncatedSinusMask) or _touches_fov(bone_mask, vol)
-    ):
-        raise GeometryError("Mask xương hoặc xoang chạm biên FOV")
+    if isinstance(struct_mask, _TruncatedSinusMask):
+        raise GeometryError("truncated_sinus: mask xoang chạm biên FOV")
     entry, _apex, axis, _length, _diameter = _validate_implant(imp)
 
     trace = _trace_axial_bone_height(

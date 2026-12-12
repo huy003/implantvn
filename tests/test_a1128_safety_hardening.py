@@ -1,5 +1,6 @@
 """A11-28 technical probes. All dimensions and budgets here are synthetic."""
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -119,6 +120,61 @@ def test_icp_delta_uses_actual_seed_and_loo_subset_but_drift_keeps_kabsch_refere
     assert result.landmark_drift_mm == pytest.approx(0, abs=1e-7)
 
 
+@pytest.fixture
+def reg_step(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "slicer" / "ImplantVN"))
+    from ImplantVNLib.logic import reg_step
+
+    return reg_step
+
+
+@pytest.mark.parametrize("reason", ["reference_tooth_count", "landmark_spread_ratio", "landmark_pairs"])
+def test_pre_icp_failure_keeps_reason_after_enamel_filtering(reg_step, reason):
+    v, points, target, other = _arch()
+    v = reg_step.RegistrationVolume(v.data, v.affine, v.spacing, "", target_teeth=target, opposing_teeth=other)
+    if reason == "landmark_spread_ratio":
+        points = np.vstack((points[:2], points[:2] + [0, 0.4, 0], points[4:]))
+    elif reason == "landmark_pairs":
+        points = np.vstack((points[:2], points[4:]))
+    p = make_ios_cbct_phantom(noise_sd_mm=0, seed=4)
+    mesh = p["cbct_surface_vertices"], p["cbct_surface_faces"]
+    source = points.copy()
+    source[-1, 0] += 5  # rejected outside FOV, must not inflate pose RMS
+
+    def evaluate():
+        return reg_step.evaluate_registration(
+            mesh, mesh, source, points, preset=reg_step.load_registration_preset(),
+            reference_tooth_count=1 if reason == "reference_tooth_count" else p["tooth_count"],
+            landmark_volume=v, mode="landmark",
+        )
+
+    if reason == "landmark_pairs":
+        with pytest.raises(reg.RegistrationError, match="Không đủ mốc.*landmark_pairs"):
+            evaluate()
+        return
+    qc = evaluate()
+    assert qc.status == "QC_FAILED"
+    assert reason in qc.failed_checks
+    assert "landmark_pairs" not in qc.failed_checks
+    assert qc.fit_rms_mm == pytest.approx(0, abs=1e-9)
+    assert qc.registration.gate.metrics["landmark_rms_pairs"] == 4
+    assert "landmark_delta_rms_mm" not in qc.registration.gate.metrics
+
+
+def test_low_target_coverage_keeps_specific_qc_failure(reg_step):
+    arch = make_ios_cbct_phantom(noise_sd_mm=0, missing_teeth=(), seed=0)
+    tooth = make_ios_cbct_phantom(noise_sd_mm=0, missing_teeth=tuple(range(1, 12)), seed=0)
+    qc = reg_step.evaluate_registration(
+        (tooth["ios_vertices"], tooth["ios_faces"]),
+        (arch["cbct_surface_vertices"], arch["cbct_surface_faces"]),
+        tooth["fit_landmarks_ios"], tooth["fit_landmarks_cbct"],
+        preset=reg_step.load_registration_preset(), mode="landmark",
+    )
+    assert qc.status == "QC_FAILED"
+    assert "target_coverage_ratio" in qc.failed_checks
+    assert "landmark_pairs" not in qc.failed_checks
+
+
 def _slab():
     v = Volume(np.zeros((25, 25, 25), np.float32), np.eye(4), (1., 1., 1.), "")
     bone = np.zeros_like(v.data, bool)
@@ -138,26 +194,63 @@ def _height(v, bone, air, inward=0.0):
 
 @pytest.mark.parametrize("axis", range(3))
 @pytest.mark.parametrize("side", [0, -1])
-@pytest.mark.parametrize("label", ["bone", "sinus"])
-def test_truncated_label_on_any_acquisition_face_cannot_certify_a_local_ray(axis, side, label):
+def test_remote_skull_contact_preserves_local_trace_on_each_face(axis, side):
     v, bone, air = _slab()
-    mask = bone if label == "bone" else air
-    np.moveaxis(mask.data, axis, 0)[side, 4, 4] = True
+    baseline = _height(v, bone, air)
+    np.moveaxis(bone.data, axis, 0)[side, 4, 4] = True
     r = _height(v, bone, air)
-    assert r.provenance["truncated_" + label]
+    assert r.provenance["truncated_bone"] and not r.provenance["truncated_sinus"]
+    assert r.provenance["rbh_unknown_reason"] == baseline.provenance["rbh_unknown_reason"]
+    assert r.rbh_lower_bound_mm == baseline.rbh_lower_bound_mm
+    assert r.rbh_mm == pytest.approx(7)
+    assert sinus.implant_sinus_protrusion_mm(r, IMPLANT.entry_lps, (0, 0, 1), 12) == pytest.approx(3.5)
+    axial = geom.axial_height_to_structure(bone, air, v, IMPLANT, error_budget_mm=0, structure_name="sinus")
+    assert axial["height_mm"] == pytest.approx(7)
+
+
+@pytest.mark.parametrize("axis", range(3))
+@pytest.mark.parametrize("side", [0, -1])
+def test_truncated_sinus_on_any_acquisition_face_cannot_certify_a_local_ray(axis, side):
+    v, bone, air = _slab()
+    np.moveaxis(air.data, axis, 0)[side, 4, 4] = True
+    r = _height(v, bone, air)
+    assert r.provenance["truncated_sinus"]
     assert r.provenance["rbh_status"] == "UNKNOWN"
+    assert "FOV" in r.provenance["rbh_unknown_reason"]
     assert r.rbh_lower_bound_mm is None and r.rbh_lower_bound_after_budget_mm is None
-    assert sinus.implant_sinus_protrusion_mm(r, IMPLANT.entry_lps, (0, 0, 1), 4) is None
-    with pytest.raises(GeometryError):
+    assert sinus.implant_sinus_protrusion_mm(r, IMPLANT.entry_lps, (0, 0, 1), 12) is None
+    with pytest.raises(GeometryError, match="truncated_sinus"):
         geom.axial_height_to_structure(bone, air, v, IMPLANT, error_budget_mm=0, structure_name="sinus")
-    if label == "sinus":
-        with pytest.raises(GeometryError):
-            geom.clearance_to_structure(IMPLANT, air, v, error_budget_mm=0, structure_name="maxillary_sinus")
-        batch = BatchClearanceEvaluator(air, v, ((1, 1, 1), (24, 24, 24)), structure_name="maxillary_sinus")
-        with pytest.raises(GeometryError, match="truncated_sinus"):
-            batch.measure(IMPLANT, error_budget_mm=0)
-        overlap = replace(IMPLANT, apex_lps=(12., 12., 14.))
-        assert batch.measure(overlap, error_budget_mm=0)["collision"]
+    with pytest.raises(GeometryError):
+        geom.clearance_to_structure(IMPLANT, air, v, error_budget_mm=0, structure_name="maxillary_sinus")
+    batch = BatchClearanceEvaluator(air, v, ((1, 1, 1), (24, 24, 24)), structure_name="maxillary_sinus")
+    with pytest.raises(GeometryError, match="truncated_sinus"):
+        batch.measure(IMPLANT, error_budget_mm=0)
+    overlap = replace(IMPLANT, apex_lps=(12., 12., 14.))
+    assert batch.measure(overlap, error_budget_mm=0)["collision"]
+
+
+def test_crest_cut_on_the_measurement_ray_still_fails_closed():
+    v, bone, air = _slab()
+    bone.data[:5, 12, 12] = True
+    with pytest.raises(sinus.SinusError, match="FOV"):
+        _height(v, bone, air)
+
+
+def test_canal_continuity_and_inward_are_explicit_inputs_at_decimal_limit():
+    v, _, air = _slab()
+    kwargs = dict(error_budget_mm=0.25, structure_name="canal")
+    base = geom.clearance_to_structure(IMPLANT, air, v, **kwargs)
+    assert "canal_gap_mm" not in base and "inward_p95_mm" not in base
+    evidence = geom.CanalContinuity((1, 0, 0, 0, 1), 0.1, 2., 1, 5., 0.3)
+    measured = geom.clearance_to_structure(IMPLANT, air, v, canal_continuity=evidence,
+                                           inward_p95_mm=0.46, **kwargs)
+    assert measured["canal_gap_mm"] == pytest.approx(0.3)
+    truth = 5 - geom.conservative_clearance_bound_mm(IMPLANT, v.spacing)
+    assert measured["value_after_budget_mm"] == pytest.approx(truth - 0.25 - 0.46)
+    for over in (replace(evidence, max_gap_mm=0.3 - 1e-12), replace(evidence, sides=(1, 0, 0, 0, 0, 1))):
+        with pytest.raises(GeometryError, match="canal_gap"):
+            over.require_continuous()
 
 
 def test_inward_is_additive_to_existing_bounds_before_rounding():

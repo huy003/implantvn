@@ -230,10 +230,13 @@ def evaluate_registration(
         result = reg.register_ios_to_cbct(*ios, target, **kwargs)
 
     pose = _checked_pose(result.transform_ios_to_cbct)
-    fit_rms = result.gate.metrics.get("landmark_rms_after_mm")
-    if fit_rms is None:
+    if "landmark_pairs" in result.gate.failed_gates:
         raise reg.RegistrationError("Không đủ mốc hợp lệ để khớp. " + _rejections(result.enamel_support)
                                     + " " + ", ".join(result.gate.failed_gates))
+    metrics = result.gate.metrics
+    fit_rms = metrics.get("landmark_rms_after_mm", metrics.get("landmark_rms_at_pose_mm"))
+    if fit_rms is None:
+        raise reg.RegistrationError("Thiếu RMS mốc khớp. " + ", ".join(result.gate.failed_gates))
     surface = reg_metrics.surface_distance_stats(qc_mesh[0], pose, target[0],
                                                  match_radius_mm=preset.surface_match_radius_mm)
     stability = reg_stability.check_registration_stability(*qc_mesh, *target, pose, config=preset.stability)
