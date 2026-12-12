@@ -181,7 +181,13 @@ class ImplantEditPanel:
             self._error = str(exc)
             return None
         self._error = ""
-        if not self.editor.preview_only:
+        if self.editor.preview_only:
+            # Keep demo edits out of plan_edit (review, ledger and session history).
+            saved = self.session.draft_implant_pose
+            if saved is not None:
+                self.editor.restore_pose(saved)
+            self.session.draft_implant_pose = self.editor.current_pose
+        else:
             self.session.plan_edit = self.editor
         if self.catalog_combo is not None:
             self._fill_catalog()
@@ -258,9 +264,15 @@ class ImplantEditPanel:
             self.editor.scene.set_handles_visible(bool(checked) and self._handles_allowed(self.editor))
 
     def _on_editor_change(self) -> None:
+        editor = self.editor
+        if editor is None or self._bundle_ref is not self.session.demo_bundle:
+            return
+        if editor.preview_only:
+            if not self.session.demo_mode or self.session.real_seed is not None:
+                return
+            self.session.draft_implant_pose = editor.current_pose
+        self._shell_refresh()
         self.refresh()
-        if self.editor is not None and not self.editor.preview_only:
-            self._shell_refresh()
 
     def _handles_allowed(self, editor: PlacementEditor) -> bool:
         return editor.edit_blocker() is None and (not self.session.is_real_case() or self.session.current_step == 7)

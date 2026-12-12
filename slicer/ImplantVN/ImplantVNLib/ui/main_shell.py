@@ -367,7 +367,7 @@ class ImplantVNShellView:
             self.xnav_export_button = xnav_btn
         if step.index == 7:  # A10-01: chỉnh tay implant (panel riêng ở ui/implant_edit.py)
             self.implant_edit_panel = ImplantEditPanel(
-                self.session, self._actor_id, self.request_refresh, on_commit=self._on_implant_commit
+                self.session, self._actor_id, self._on_pose_change, on_commit=self._on_implant_commit
             )
             layout.addWidget(self.implant_edit_panel.widget)
             self.guide_window_panel = GuideWindowPanel(on_change=self._on_windows_changed)  # A11-05: cửa sổ máng + hốc bậc thang (nháp)
@@ -464,6 +464,14 @@ class ImplantVNShellView:
 
     def _registered_ios_model(self) -> Any:
         return getattr(getattr(self, "reg_panel", None), "_model", None)
+
+    def _on_pose_change(self) -> None:
+        # Invalidate now, even if drag and Undo occur in the same Qt event loop.
+        if self.guide_export_panel is not None:
+            self.guide_export_panel.refresh()
+        if self.prosthetic_panel is not None:
+            self.prosthetic_panel.refresh()
+        self.request_refresh()
 
     def _on_windows_changed(self) -> None:
         if self.session_adapter is not None:
@@ -844,7 +852,7 @@ class ImplantVNShellView:
 
     def dispose_panels(self) -> None:
         """Gỡ node MRML/observer của các panel bước (gọi từ cleanup của module)."""
-        for name in ("sinus_panel", "reslice_measure_panel", "canal_panel"):
+        for name in ("guide_export_panel", "prosthetic_panel", "sinus_panel", "reslice_measure_panel", "canal_panel"):
             panel = getattr(self, name, None)
             if panel is not None and hasattr(panel, "dispose"):
                 try:
@@ -950,17 +958,7 @@ class ImplantVNShellView:
             self._step_stack.setCurrentIndex(max(0, self.session.current_step - 1))
 
         if self.implant_edit_panel is not None:
-            panel = self.implant_edit_panel
-            before = panel.editor
-            if (demo and self.session.real_seed is None and before is not None
-                    and before.preview_only and panel._bundle_ref is self.session.demo_bundle):
-                self.session.draft_implant_pose = before.current_pose
-            panel.refresh()
-            after = panel.editor
-            saved = self.session.draft_implant_pose
-            if after is not None and after is not before and after.preview_only and saved is not None:
-                after.restore_pose(saved)
-                panel.refresh()
+            self.implant_edit_panel.refresh()
         if self.guide_export_panel is not None:
             self.guide_export_panel.refresh()
         if self.prosthetic_panel is not None:

@@ -67,9 +67,27 @@ def points_from_markups_node(node: Any, *, minimum: int = 3) -> np.ndarray:
     return frames.ras_to_lps_points(points)
 
 
+def registered_ios_key(model: Any) -> Any:
+    """Identify both the registered mesh and its world pose without copying triangles."""
+    transform = model.GetParentTransformNode() if model is not None else None
+    if transform is None:
+        return None
+    import vtk
+
+    matrix = vtk.vtkMatrix4x4()
+    if not transform.GetMatrixTransformToWorld(matrix):
+        return None
+    values = tuple(matrix.GetElement(i, j) for i in range(4) for j in range(4))
+    mesh = model.GetPolyData() if hasattr(model, "GetPolyData") else None
+    return model.GetID(), mesh.GetMTime() if mesh is not None else None, values
+
+
 class GuideExportStep:
     def __init__(self) -> None:
         self.last_result: Optional[GuidePipelineResult] = None
+
+    def reset(self) -> None:
+        self.last_result = None
 
     def export(
         self,
@@ -80,7 +98,7 @@ class GuideExportStep:
         footprint_points_lps: Any = None,
         **pipeline_inputs: Any,
     ) -> GuidePipelineResult:
-        self.last_result = None
+        self.reset()
         if (footprint_node is None) == (footprint_points_lps is None):
             raise GuidePipelineError("Chọn một đường viền Closed Curve hoặc danh sách điểm LPS")
         if footprint_node is not None:

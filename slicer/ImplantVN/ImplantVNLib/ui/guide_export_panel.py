@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tempfile import TemporaryDirectory, gettempdir
+from tempfile import TemporaryDirectory
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
@@ -14,20 +15,20 @@ from ivn.decision.model import DecisionError, ImplantPlan
 from ivn.guide import GuideError, SleeveSpec
 from ivn.guide_body import SleeveSeatSpec, WindowSpec
 from ivn.ios_crop import provenance_text
-from ivn.guide_pipeline import (GuidePipelineError, GuidePipelineSettings, POSE_LABEL, SleeveInput, default_arch_site_params,
-                                run_guide_from_pose)
+from ivn.guide_pipeline import (GuidePipelineError, GuidePipelineSettings, POSE_LABEL, PREVIEW_SPACING_MM,
+                                SleeveInput, default_arch_site_params, export_guide_preview, run_guide_from_pose)
 from ivn.guide_window import PRESET_PATH, load_guide_preset, window_matrix
 
 from ..logic.guide_export_step import (
     STATUS_TEXT,
     mesh_from_model_node,
     points_from_markups_node,
+    registered_ios_key,
     register_guide_export_step,
 )
 
 EXPORT_BUTTON_TEXT = "Xuất máng (RESEARCH ONLY)"
-PREVIEW_LABEL = "XEM TRƯỚC NHÁP (0.38mm) — KHÔNG DÙNG IN STL"
-PREVIEW_SPACING_MM = 0.38
+PREVIEW_LABEL = f"XEM TRƯỚC NHÁP ({PREVIEW_SPACING_MM:g}mm) — KHÔNG DÙNG IN STL"
 AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác sĩ đặt/kéo ở Bước 7 (ESTIMATED) + ghép IOS-CBCT tự động; "
              "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
 
@@ -41,10 +42,12 @@ class GuideExportPanel:
         self.ios_provider = ios_provider          # A11-20: () -> model IOS đã ghép (reg_panel._model)
         self.pose_provider = pose_provider        # A11-20: () -> EditPose hiện tại của editor Bước 7 (kể cả bản xem thử ESTIMATED)
         self.output_dir_provider = None           # A11-20: () -> thư mục (probe/test không mở hộp thoại)
-        self.last_result: Any = None
+        self._context = self._export_key()
+        self._preview_dir: Any = None
         self.last_preview: Any = None
         self.preview_node: Any = None
         self._preview_future: Any = None
+        self._executor = ThreadPoolExecutor(max_workers=1)
         self._preview_inputs: Any = None
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
@@ -125,6 +128,14 @@ class GuideExportPanel:
         layout.addWidget(self.status)
         self.refresh()
 
+    @property
+    def last_result(self) -> Any:
+        return self.step.last_result
+
+    @last_result.setter
+    def last_result(self, result: Any) -> None:
+        self.step.last_result = result
+
     def _draw_rim(self) -> None:
         import slicer
 
@@ -186,7 +197,7 @@ class GuideExportPanel:
 
     @staticmethod
     def _run_from_pose(bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path, undercut: float,
-                       eps: float, spacing: float, *, preset_path: Any = None) -> Any:
+                       eps: float, spacing: float, *, preset_path: Any = None, publish: bool = False) -> Any:
         # Worker nhận mảng LPS và dữ liệu ca thuần Python, không đọc/ghi node MRML.
         from ..logic import reg_step
 
@@ -199,12 +210,14 @@ class GuideExportPanel:
             *mesh, platform_lps=plan.platform_lps, axis_lps=plan.axis_lps, diameter_mm=plan.diameter_mm,
             length_mm=plan.length_mm, teeth_points_lps=teeth, jaw=jaw, output_dir=output_dir,
             max_undercut_fraction=undercut, insertion_eps_mm=eps, spacing_mm=spacing,
-            site_params=default_arch_site_params(), guide_preset_path=preset_path,
+            site_params=default_arch_site_params(), guide_preset_path=preset_path, prepare_only=not publish,
         )
 
     def _run_preview(self, bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path,
                      undercut: float, eps: float) -> Any:
-        from ivn.mesh_io import write_stl_binary
+        started = perf_counter()
+        if output_dir.exists() or output_dir.is_symlink():
+            raise GuidePipelineError("Thư mục xem thử đã tồn tại")
 
         # Khe BSR 0,2 mm nhỏ hơn cận sai số của lưới 0,38 mm (~0,33 mm).
         # Dùng một voxel khe hở để dựng hình xem thử qua cùng cổng kiểm tra thân máng.
@@ -212,36 +225,39 @@ class GuideExportPanel:
         preset["values"]["guide.offset_mm"].update(
             value=PREVIEW_SPACING_MM, source="ImplantVN preview only: one voxel, not a BSR offset",
         )
-        with TemporaryDirectory(prefix="ivn-preview-preset-") as folder:
+        output_dir.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".ivn-preview-", dir=output_dir.parent) as folder:
             path = Path(folder) / "guide_preview_draft.json"
             path.write_text(json.dumps(preset, ensure_ascii=False), encoding="utf-8")
             result = self._run_from_pose(
-                bundle, plan, mesh, output_dir, undercut, eps, PREVIEW_SPACING_MM, preset_path=path)
-        result.metadata.update(preview_only=True, preview_label=PREVIEW_LABEL,
-                               offset_source=preset["values"]["guide.offset_mm"]["source"])
-        body = result.guide.body
-        write_stl_binary(result.stl_path, body.vertices, body.faces, note="DRAFT PREVIEW 0.38 mm - DO NOT PRINT")
-        result.metadata_path.write_text(json.dumps(result.metadata, ensure_ascii=False, allow_nan=False, indent=2),
-                                        encoding="utf-8")
-        return result
+                bundle, plan, mesh, Path(folder) / "build", undercut, eps, PREVIEW_SPACING_MM, preset_path=path)
+            # Discard files from an eager adapter if it wrote directly to the requested
+            # destination. Only the prepared geometry is used for the atomic publication.
+            if (getattr(result, "stl_path", None) == output_dir / "guide.stl"
+                    and result.metadata_path == output_dir / "metadata.json" and not output_dir.is_symlink()):
+                for artifact in (result.stl_path, result.metadata_path):
+                    artifact.rename(Path(folder) / artifact.name)
+                output_dir.rmdir()
+            return export_guide_preview(output_dir, result, label=PREVIEW_LABEL,
+                                        offset_source=preset["values"]["guide.offset_mm"]["source"], started=started)
 
     def _export_from_pose(self, bundle: Any) -> None:
         """Máng từ pose implant bác sĩ kéo + ghép IOS-CBCT tự động (A11-20, K28)."""
         import qt
 
-        plan, mesh = self._implant_plan(), self._registered_mesh()
+        inputs = self._export_key()
         if self.output_dir_provider is not None:
             folder = self.output_dir_provider()
         else:
             folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
-        if not folder:
+        if not folder or inputs != self._export_key():
             return
         output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
         self.status.setText("Đang dựng máng từ vị trí implant (ESTIMATED)…")
-        qt.QApplication.processEvents()
+        plan, mesh = self._implant_plan(), self._registered_mesh()
         result = self._run_from_pose(bundle, plan, mesh, output_dir, self._opt("undercut", 0.5),
-                                     self._opt("eps", 0.05), self._opt("spacing", 0.23))
-        self.step.last_result = self.last_result = result
+                                     self._opt("eps", 0.05), self._opt("spacing", 0.23), publish=True)
+        self.last_result = result
         md = result.metadata
         crop = (md.get("ios_close") or {}).get("crop")
         tm = md["timings_s"]
@@ -255,30 +271,52 @@ class GuideExportPanel:
         lines.append(str(result.stl_path))
         self.status.setText("\n".join(lines))
 
+    def _export_key(self) -> tuple:
+        model = self.ios_provider() if self.ios_provider is not None else None
+        return (id(self.session.demo_bundle), self.session.demo_mode, self.session.current_real_pose(),
+                registered_ios_key(model))
+
     def _preview_key(self) -> Any:
         if not self.session.demo_mode or not self.session.is_real_case():
             return None
-        pose = self.session.current_real_pose()
-        model = self.ios_provider() if self.ios_provider is not None else None
-        transform = model.GetParentTransformNode() if model is not None else None
-        if pose is None or transform is None:
-            return None
-        import vtk
-
-        matrix = vtk.vtkMatrix4x4()
-        if not transform.GetMatrixTransformToWorld(matrix):
-            return None
-        values = tuple(matrix.GetElement(i, j) for i in range(4) for j in range(4))
-        return (id(self.session.demo_bundle), pose, model.GetID(), values)
+        key = self._export_key()
+        return key if key[2] is not None and key[3] is not None else None
 
     def refresh(self) -> None:
         demo = self.session.demo_mode and self.session.is_real_case() and self.session.layers.mode == "clinician"
+        context = self._export_key()
+        if getattr(self, "_context", None) != context:
+            self._context = context
+            self.step.reset()
+            self.status.setText("")
+        if self._preview_inputs is not None and (not demo or self._preview_inputs != context):
+            self._clear_preview()
+            self.status.setText("")
         self.preview_button.setVisible(demo)
         self.preview_button.setEnabled(demo and self._preview_future is None)
-        if self.preview_node is not None and (not demo or self._preview_inputs != self._preview_key()):
-            self._clear_preview()
+
+    def dispose(self) -> None:
+        self._reset()
+        self._executor.shutdown(wait=False)
+
+    def _reset(self) -> None:
+        self._clear_preview()
+        self.step.reset()
+        self.status.setText("")
 
     def _clear_preview(self) -> None:
+        self._preview_timer.stop()
+        self._preview_inputs = None
+        future, self._preview_future = self._preview_future, None
+        folder, self._preview_dir = getattr(self, "_preview_dir", None), None
+        if future is not None:
+            future.cancel()
+            if folder is not None:
+                # Running CAD cannot be interrupted. Only the worker's private files
+                # survive until completion, and the callback never touches Qt/MRML.
+                future.add_done_callback(lambda _done: folder.cleanup())
+        elif folder is not None:
+            folder.cleanup()
         if self.preview_node is not None and self.preview_node.GetScene() is not None:
             self.preview_node.GetScene().RemoveNode(self.preview_node)
         self.preview_node = self.last_preview = None
@@ -293,18 +331,18 @@ class GuideExportPanel:
             plan, mesh = self.session.current_real_pose().to_plan(), self._registered_mesh()
             # Tách mảng khỏi vòng đời model MRML trước khi đưa vào worker.
             mesh = tuple(a.copy() for a in mesh)
-            output_dir = Path(gettempdir()) / f"guide-preview-draft-0.38-{uuid4().hex[:12]}"
+            self._clear_preview()
+            self._preview_dir = TemporaryDirectory(prefix="guide-preview-draft-")
+            output_dir = Path(self._preview_dir.name) / "preview"
             args = (self.session.demo_bundle, plan, mesh, output_dir, self._opt("undercut", 0.5),
                     self._opt("eps", 0.05))
-            self._clear_preview()
             self._preview_inputs = key
-            executor = ThreadPoolExecutor(max_workers=1)
-            self._preview_future = executor.submit(self._run_preview, *args)
-            executor.shutdown(wait=False)
+            self._preview_future = self._executor.submit(self._run_preview, *args)
             self.status.setText(f"{PREVIEW_LABEL}\nĐang dựng máng…")
             self._preview_timer.start()
             self.refresh()
-        except (DecisionError, GuideError, ValueError, OSError) as exc:
+        except (DecisionError, GuideError, ValueError, OSError, RuntimeError) as exc:
+            self._clear_preview()
             self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
 
     def _finish_preview(self) -> None:
@@ -316,15 +354,19 @@ class GuideExportPanel:
         self._preview_timer.stop()
         try:
             if self._preview_inputs != self._preview_key() or self.session.layers.mode != "clinician":
+                self._clear_preview()
+                self.status.setText("")
                 return
             result = future.result()
             body = result.guide.body
             node = publish_mesh(body.vertices, body.faces, name=PREVIEW_LABEL, color_rgb=(1.0, 0.65, 0.15), opacity=0.7)
+            self.preview_node = node
             node.SetAttribute("ImplantVN.Provenance", PREVIEW_LABEL)
             node.SetSaveWithScene(False)
-            self.preview_node, self.last_preview = node, result
+            self.last_preview = result
             self.status.setText(f"{PREVIEW_LABEL}\nĐã hiển thị máng xem thử trong cảnh 3D.")
         except Exception as exc:  # noqa: BLE001 - báo lỗi worker trên UI, không chuyển sang kết quả xuất
+            self._clear_preview()
             self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
         finally:
             self.refresh()
@@ -333,8 +375,8 @@ class GuideExportPanel:
         import qt
 
         self._place.setPlaceModeEnabled(False)
-        self.step.last_result = None
-        self.status.setText("")
+        self._reset()
+        self.refresh()
         self.export_button.setEnabled(False)
         try:
             bundle = self.session.demo_bundle
@@ -367,8 +409,9 @@ class GuideExportPanel:
                 windows = (WindowSpec(matrix, load_guide_preset().window_default_size()),)
             vertices, faces = mesh_from_model_node(self.ios.currentNode())
             rim = points_from_markups_node(self.rim.currentNode())
+            inputs = self._export_key()
             folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
-            if not folder:
+            if not folder or inputs != self._export_key():
                 return
             output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
             result = self.step.export(
