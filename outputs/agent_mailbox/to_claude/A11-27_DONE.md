@@ -1,0 +1,15 @@
+# A11-27 · Vòng đời pose, máng và phục hình nháp
+- U1: callback cập nhật draft_implant_pose đồng bộ trước debounce và sau Undo. Không đưa nháp vào plan_edit, lịch sử duyệt hay mốc L8.
+- U1/U2: tách Future cũ ngay khi đầu vào đổi, hủy tác vụ chờ, dọn thư mục sau khi tác vụ đang chạy kết thúc. Panel và step dùng chung last_result, xóa khi đổi ca/chế độ hoặc hủy.
+- U3: gỡ node nháp, observer và presenter khi đổi ca, chế độ, pose, FDI, model IOS, mesh hoặc ma trận đăng ký. Ti-base minh họa không lưu cùng scene.
+- U4: chuẩn bị hình học trong bộ nhớ, ghi STL với DO NOT PRINT và JSON preview_only=true trước một lần đổi tên thư mục cùng ổ. Xuất nghiên cứu vẫn dựng riêng.
+BSR_READ: /Users/dinhphuhuy/Desktop/blue/x/kb/{K3_guide_dossier.md,coverage_manifest.json}, x/tech/functions.sqlite BSP scene::CImplantSlicePanelVisualizer slot 76 0x140cf6260 và guide::CGuideGenerator slot 2 0x140b0fd10, x/tools/output/BlueSkyPlan_Anatomy/snippets/texts/BlueSkyPlan4_wizard.xml và 01_Original_Archive-004.7z!BlueSkyPlan/BlueSkyPlan4/wizard.xml (removeGeneratedData, allowundo, saveProjectGuideAndReport).
+OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/ gồm Slicer-FSP/Modules/VirtualProsth/VirtualProsth.py:898-903,1062-1088, Dental-CBCT-Viewer/src/utils/rafThrottle.ts:16-39, DentCraft/crates/dentcraft-io/src/stl.rs:120-139, dentistry-implant-planner/dentistry/plan_geometry.py:96-106.
+BSR_VS_OSS: Giữ luồng chỉnh/hoàn tác trước khi dựng và lưu của wizard BSR. Dọn theo tham chiếu node MRML như FSP, hủy tác vụ chờ như rafThrottle. Ghi nhãn ngay trong header 80 byte theo cấu trúc DentCraft, giữ nhãn nghiên cứu của IVN. Công bố cặp file nguyên tử là yêu cầu riêng của IVN.
+GENERALIZATION: synthetic x=10→12→Undo=10 mm, kiểm đúng 12 rồi 10 ở đầu vào xuất, đổi số khi debounce chưa xong, worker đang chạy và đang chờ, đổi pose/ma trận/mesh, lỗi ghi STL/JSON/rename không còn file, duy nhất một lần ghi. Không sửa phép đo hoặc ngưỡng G1–G3.
+REAL_CASES: LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1 trên macOS, PythonSlicer kiểm logic pose/Undo/reset PASS real_lower và real_upper. Slicer 5.8.1 scripts/slicer_e2e_real_chain.py sau lần sửa cuối PASS real_lower (14.132 mặt, PDF 23.817 byte) và real_upper (17.892 mặt, PDF 23.655 byte).
+- PYTHONPATH=$PWD ../../implantvn/.venv/bin/python -c "import ivn; print(ivn.__file__)" → /Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/A11-27/ivn/__init__.py
+- pytest -q slicer/ImplantVN/tests/ tests/test_audit_a1121_22.py --runxfail -k 'u1 or u2 or u3 or u4' → 17 passed, 310 deselected. Bộ lọc chỉ chọn test Slicer.
+- Chạy riêng tests/test_audit_a1121_22.py --runxfail -k 'drag_without_navigation or export_result_cleared or auto_tibase_removed or stl_relabel_failure' → 4 passed, 22 deselected. Mặc định cả 4 báo XPASS(strict). Giữ nguyên marker để Lead kiểm chéo.
+- pytest -q slicer/ImplantVN/tests/ → 297 passed, 4 skipped. check_portability.py mặc định và trên 8 tệp Python thay đổi đều không có vi phạm.
+- Chờ kiểm chéo của Lead. Chưa kiểm trên Windows hay nghiệm thu lâm sàng.

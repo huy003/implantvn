@@ -16,6 +16,7 @@ except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
 
+from ..logic.guide_export_step import registered_ios_key
 from ..logic.prosthetic_step import (
     PROSTHETIC_LABELS_VI,
     ProstheticStepError,
@@ -44,7 +45,8 @@ class ProstheticPanel:
         self._actor_provider = actor_provider
         self._shell_refresh = shell_refresh
         self._ios_provider = ios_provider
-        self._bundle = session.demo_bundle
+        self._inputs = self._input_key()
+        self._ios_observers: list = []
         self._tibase_node: Any = None
         self.presenter = ProstheticStepPresenter()
         self.widget: Any = None
@@ -187,6 +189,7 @@ class ProstheticPanel:
         self._show("Đã tạo đáy mão (nháp).", _OK_STYLE)
 
     def _on_tibase(self) -> None:
+        self.refresh()
         crown = self._selected("Mão ngoài (model kín)")
         tibase = self._selected("Ti-base (model kín)")
         manual_axis = self._selected("Trục (đường 2 điểm: gốc → hướng +)")
@@ -226,6 +229,9 @@ class ProstheticPanel:
             chimney_reach=self.reach_combo.currentData, backend=self.backend_combo.currentData)
         node = publish_mesh(res.vertices_lps, res.faces, name="ImplantVN_CrownOnTiBase_DRAFT", color_rgb=_COLOR_CROWN)
         node.SetAttribute("ImplantVN.Provenance", PROSTHETIC_LABELS_VI)
+        if auto:
+            node.SetSaveWithScene(False)
+            self._watch_ios()
         if self._tibase_node is not None and self._tibase_node.GetScene() is not None:
             self._tibase_node.GetScene().RemoveNode(self._tibase_node)
         self._tibase_node = node
@@ -237,17 +243,43 @@ class ProstheticPanel:
         self.status_label.setStyleSheet(style)
         self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
 
+    def _input_key(self) -> tuple:
+        model = self._ios_provider() if self._ios_provider else None
+        return (id(self.session.demo_bundle), self.session.demo_mode, self.session.current_real_pose(),
+                self.session.real_fdi_confirmed, registered_ios_key(model))
+
+    def _watch_ios(self) -> None:
+        self._unwatch_ios()
+        model = self._ios_provider() if self._ios_provider else None
+        if model is not None:
+            for event in (model.TransformModifiedEvent, model.MeshModifiedEvent):
+                tag = model.AddObserver(event, self._on_ios_change)
+                self._ios_observers.append((model, tag))
+
+    def _on_ios_change(self, *_args: Any) -> None:
+        self.refresh()
+
+    def _unwatch_ios(self) -> None:
+        for model, tag in self._ios_observers:
+            model.RemoveObserver(tag)
+        self._ios_observers.clear()
+
+    def dispose(self) -> None:
+        self._unwatch_ios()
+        for node in self._nodes + [self._tibase_node]:
+            if node is not None and node.GetScene() is not None:
+                node.GetScene().RemoveNode(node)
+        self._nodes.clear()
+        self._tibase_node = None
+        self.presenter = ProstheticStepPresenter()
+        if self.status_label is not None:
+            self.status_label.setText("")
+
     def refresh(self) -> None:
-        if self._bundle is not self.session.demo_bundle:
-            for node in self._nodes + [self._tibase_node]:
-                if node is not None and node.GetScene() is not None:
-                    node.GetScene().RemoveNode(node)
-            self._nodes.clear()
-            self._tibase_node = None
-            self.presenter = ProstheticStepPresenter()
-            self._bundle = self.session.demo_bundle
-            if self.status_label is not None:
-                self.status_label.setText("")
+        inputs = self._input_key()
+        if self._inputs != inputs:
+            self._inputs = inputs
+            self.dispose()
         if self.widget is not None:
             self._auto_note.setVisible(self.session.demo_mode and self.session.is_real_case())
         if self.report_text is not None:

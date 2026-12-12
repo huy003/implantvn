@@ -157,6 +157,7 @@ class ShellSession:
         self.real_inputs: Dict[str, Callable[[], Any]] = {}  # panel đăng ký: canal_points / sinus_seed / crest_point
         self.real_seed: Any = None  # mốc L8: ImplantPose do bác sĩ đặt
         self.draft_implant_pose: Any = None
+        self.guide_export_step: Any = None
         self.real_decision_pose: Any = None
 
     @property
@@ -167,6 +168,8 @@ class ShellSession:
         """Đổi chế độ quy trình. Không chạm vào ReviewGraph/cổng duyệt (không duyệt, không hủy duyệt)."""
         if mode not in WORKFLOW_MODES:
             raise WorkflowGateError(f"Chế độ quy trình không hợp lệ: {mode!r}")
+        if self.workflow_mode != mode and self.guide_export_step is not None:
+            self.guide_export_step.reset()
         self.workflow_mode = mode
         if not self.demo_mode:
             self.draft_implant_pose = None
@@ -196,6 +199,8 @@ class ShellSession:
 
     def load_demo_bundle(self, bundle: Any, scene: Any = None) -> None:
         """Gắn ca demo: tạo cổng duyệt MỚI (mọi bước chưa duyệt, không tự approve)."""
+        if self.guide_export_step is not None:
+            self.guide_export_step.reset()
         self.drop_plan_edit()
         if self.registration_panel is not None:
             self.registration_panel.clear_scene()

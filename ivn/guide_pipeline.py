@@ -28,6 +28,9 @@ from ivn.mesh_offset import validate_closed_mesh
 from ivn.mesh_qc import MeshError
 
 
+PREVIEW_SPACING_MM = 0.38
+
+
 class GuidePipelineError(GuideError):
     """The guide could not pass a required stage or be exported."""
 
@@ -66,6 +69,14 @@ class InsertionSearch:
 class AutoWindows:
     teeth: Sequence[ToothLandmarks]
     start_index: int
+
+
+@dataclass(frozen=True)
+class PreparedGuide:
+    """Checked geometry and provenance in memory. No STL or sidecar has been written."""
+
+    guide: GuideWindowResult
+    metadata: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -166,8 +177,14 @@ def _export(output_dir: Path, guide: GuideWindowResult, metadata: dict[str, Any]
     with TemporaryDirectory(prefix=".guide-", dir=output_dir.parent) as temporary:
         staging = Path(temporary) / "export"
         staging.mkdir()
+        note = "ESTIMATED"
+        if metadata.get("preview_only"):
+            spacing = metadata.get("guide_parameters", {}).get("spacing_mm", PREVIEW_SPACING_MM)
+            note = f"DRAFT PREVIEW {float(spacing):g} mm - DO NOT PRINT"
+            if len(mesh_io.STL_RESEARCH_LABEL + " | " + note) > 80:
+                note = "DRAFT PREVIEW - DO NOT PRINT"
         metadata["triangles_written"] = mesh_io.write_stl_binary(
-            staging / "guide.stl", guide.body.vertices, guide.body.faces, note="ESTIMATED",
+            staging / "guide.stl", guide.body.vertices, guide.body.faces, note=note,
         )
         metadata["timings_s"]["total"] = perf_counter() - started
         (staging / "metadata.json").write_text(
@@ -175,6 +192,14 @@ def _export(output_dir: Path, guide: GuideWindowResult, metadata: dict[str, Any]
         )
         staging.rename(output_dir)
     return GuidePipelineResult(guide, output_dir / "guide.stl", output_dir / "metadata.json", metadata)
+
+
+def export_guide_preview(output_dir: Path, prepared: PreparedGuide, *,
+                         label: str, offset_source: str, started: float) -> GuidePipelineResult:
+    """Publish a prepared draft and its provenance together, without a research export."""
+    draft = dict(prepared.metadata, preview_only=True, preview_label=label, offset_source=offset_source)
+    draft["timings_s"] = dict(draft.get("timings_s", {}))
+    return _export(output_dir, prepared.guide, draft, started)
 
 
 def run_guide_pipeline(
@@ -199,13 +224,15 @@ def run_guide_pipeline(
     prepared_scan: Optional[Tuple[Any, Any, dict]] = None,
     extra_metadata: Optional[dict] = None,
     extra_timings_s: Optional[dict] = None,
-) -> GuidePipelineResult:
+    prepare_only: bool = False,
+) -> GuidePipelineResult | PreparedGuide:
     """Close the IOS, check insertion, build the guide and export into a new directory.
 
     Polygon points follow the outline in order. Explicit windows can be omitted,
     or generated from ordered tooth landmarks and a caller-selected start index.
     Exactly one of a fixed insertion direction and a cone search is required.
     The metadata and STL are emitted only after the geometry checks succeed.
+    With prepare_only, return the checked geometry in memory for draft publication.
     """
     started = perf_counter()
     stage = "Đầu vào máng"
@@ -365,6 +392,8 @@ def run_guide_pipeline(
         if extra_timings_s:
             timings.update({k: float(x) for k, x in extra_timings_s.items()})
         stage = "Xuất STL và metadata"
+        if prepare_only:
+            return PreparedGuide(guide, metadata)
         return _export(output_dir, guide, metadata, started)
     except (GuideError, FrameError, MeshError, mesh_io.MeshIOError, ValueError, TypeError, OSError) as exc:
         raise GuidePipelineError(f"{stage} — {exc}") from exc
@@ -792,7 +821,8 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
                         teeth_points_lps: Any, jaw: str, output_dir: Path, max_undercut_fraction: float = 0.5,
                         insertion_eps_mm: float = 0.05, spacing_mm: float = 0.23, site_params: Optional[ArchSiteParams] = None,
                         thin_opening: bool = True, iso_method: Optional[str] = None,
-                        crop_preset_path: Optional[Path] = None, guide_preset_path: Optional[Path] = None) -> GuidePipelineResult:
+                        crop_preset_path: Optional[Path] = None, guide_preset_path: Optional[Path] = None,
+                        prepare_only: bool = False) -> GuidePipelineResult | PreparedGuide:
     """Đường dựng máng từ pose implant của bác sĩ (``platform -> chóp`` = ``axis_lps``) + IOS ĐÃ ĐĂNG KÝ (LPS của CBCT) + điểm bề mặt răng CBCT.
 
     ``occlusal_axis`` (PCA) -> ``close_research_scan`` (cùng đường crop ``ios_crop``, quét độ sâu/pháp tuyến, nắp phẳng chỉ khi vòng cắt đơn giản và
@@ -831,5 +861,5 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
         V, F, footprint_points_lps=closure.footprint_points_lps, sleeves=(sleeve,), settings=settings, output_dir=output_dir,
         insertion_direction=tuple(-closure.site.up_lps), footprint_extension_mm=closure.extension_mm, iso_method=iso_method,
         prepared_scan=(closure.vertices, closure.faces, closure.report), extra_metadata=meta,
-        extra_timings_s={"research_prepare": t_prep}, guide_preset_path=guide_preset_path,
+        extra_timings_s={"research_prepare": t_prep}, guide_preset_path=guide_preset_path, prepare_only=prepare_only,
     )
