@@ -51,6 +51,38 @@ CXM_EXHAUSTED: khong doc them duoc trong WP nay
     assert any("CXM_EXHAUSTED" in e for e in errs)
 
 
+def test_exempts_pure_infra_modules_from_fake_bsr_checklist(tmp_path: Path) -> None:
+    _write_done(
+        tmp_path,
+        "A11-98",
+        """
+# A11-98 DONE
+Fixed currency rounding and report guard placeholder formatting. pytest 42 passed.
+""",
+    )
+    ok, errs = validate_wp_gate(
+        tmp_path, "A11-98", changed_files=["ivn/cost.py", "ivn/report_guard.py"]
+    )
+    assert ok, errs
+
+
+def test_blocks_missing_generalization_on_algo_changes(tmp_path: Path) -> None:
+    _write_done(
+        tmp_path,
+        "A11-97",
+        """
+# A11-97 DONE
+BSR_READ: BSP!0x140df77c0
+OSS_READ: DentCraft/crates/dentcraft-mesh/src/bvh.rs
+BSR_VS_OSS: Edge projection for thin wall thickness
+REAL_CASES: PythonSlicer bench real_lower PASS 2.59mm, real_upper PASS 2.60mm
+""",
+    )
+    ok, errs = validate_wp_gate(tmp_path, "A11-97", changed_files=["ivn/guide_body.py"])
+    assert not ok
+    assert any("GENERALIZATION" in e for e in errs)
+
+
 def test_passes_complete_ui_and_algo_evidence(tmp_path: Path) -> None:
     _write_done(
         tmp_path,
@@ -60,7 +92,8 @@ def test_passes_complete_ui_and_algo_evidence(tmp_path: Path) -> None:
 BSR_READ: BSP!0x140df77c0, BSP_CAD.dll!0x18013ec50
 OSS_READ: DentCraft/crates/dentcraft-mesh/src/bvh.rs, CrownBench/evaluators.py
 BSR_VS_OSS: Adopted DentCraft edge/vertex projection to eliminate oblique wall overestimate
-REAL_CASES: PythonSlicer real_lower PASS (STL 14132 faces), real_upper PASS (STL 17892 faces)
+GENERALIZATION: Analytic 2.59mm thin box + 64 random rigid poses + 255-face 1e-6mm probe PASS
+REAL_CASES: PythonSlicer bench real_lower PASS (STL 14132 faces), real_upper PASS (STL 17892 faces)
 """,
     )
     ok, errs = validate_wp_gate(

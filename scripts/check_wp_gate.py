@@ -1,15 +1,18 @@
-"""Mechanical WP gate checking anti-shortcut rules before Lead merges a branch.
+"""Mechanical WP gate checking anti-shortcut and anti-overfit rules before merge.
 
-Enforces three rules directly from git diff + ``outputs/agent_mailbox/to_claude/<ID>_DONE.md``:
-1. Geometry/CAD/algorithm changes must cite real files/addresses read in both
+Enforces four balanced rules from git diff + ``outputs/agent_mailbox/to_claude/<ID>_DONE.md``:
+1. Targeted scope: only geometry/CAD/clinical/Slicer modules trigger BSR+OSS checks;
+   pure infrastructure modules (``cost.py``, ``review.py``, ``report_guard.py``, etc.) are exempt.
+2. Geometry/CAD/algorithm changes must cite real files/addresses read in both
    BlueSkyResearch (``BSR_READ:``) and cloned OSS repos (``OSS_READ:``), plus a
-   concrete choice rationale (``BSR_VS_OSS:``).
-2. UI/Slicer/CAD/registration/guide changes must report real execution evidence
-   on both ``real_lower`` and ``real_upper`` (``REAL_CASES:``), blocking synthetic
-   or hemisphere-only substitutions.
-3. Leaving ``[CXM]`` (unverified) requires ``CXM_EXHAUSTED:`` documenting the
-   BSR layers (``functions.sqlite``, ``x/tools/output``, ``01_Original_Archive-004.7z``)
-   and OSS files actually checked, banning vague "out of scope" excuses.
+   concrete choice rationale (``BSR_VS_OSS:``), AND ``GENERALIZATION:`` proof
+   (analytic edge cases / multi-seed / adversarial probes beyond the 2 sample cases)
+   to prevent overfitting to ``real_lower``/``real_upper``.
+3. UI/Slicer/CAD/registration/guide changes must report real ``PythonSlicer`` or
+   module benchmark results on BOTH ``real_lower`` and ``real_upper`` (``REAL_CASES:``),
+   blocking analytic-hemisphere or synthetic-only substitutions.
+4. Leaving ``[CXM]`` requires ``CXM_EXHAUSTED:`` documenting the 3 BSR layers
+   (``functions.sqlite``, ``x/tools/output``, ``01_Original_Archive-004.7z``) + OSS source.
 """
 from __future__ import annotations
 
@@ -21,7 +24,27 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 ALGO_PREFIXES = (
-    "ivn/",
+    "ivn/geom/",
+    "ivn/guide",
+    "ivn/ios_",
+    "ivn/reg",
+    "ivn/crown",
+    "ivn/prosthetic",
+    "ivn/bone_",
+    "ivn/canal",
+    "ivn/sinus",
+    "ivn/pano",
+    "ivn/planner",
+    "ivn/multi_implant",
+    "ivn/seg_",
+    "ivn/fdi_assign",
+    "ivn/margin_line",
+    "ivn/mesh_",
+    "ivn/insertion",
+    "ivn/sdf_vtk",
+    "ivn/vns_refine",
+    "ivn/safety_link",
+    "ivn/bite",
     "slicer/ImplantVN/ImplantVNLib/logic/",
 )
 UI_REAL_CASE_PREFIXES = (
@@ -52,6 +75,7 @@ _EMPTY_VALUES = {"", "n/a", "na", "none", "khong", "không", "-", "tbd", "unknow
 _CXM_RE = re.compile(r"\[CXM\]|chưa xác minh|chua xac minh", re.IGNORECASE)
 _VAGUE_CXM_RE = re.compile(r"không đọc thêm được|khong doc them duoc|để sau|de sau", re.IGNORECASE)
 _FAKE_ONLY_RE = re.compile(r"bán cầu giải tích|ban cau giai tich|synthetic[- ]?only", re.IGNORECASE)
+_REAL_RUN_RE = re.compile(r"slicer|pythonslicer|bench|pass|stl|pdf", re.IGNORECASE)
 
 
 def _git_changed_files(repo: Path, base: str) -> List[str]:
@@ -131,6 +155,14 @@ def validate_wp_gate(
         if (touches_algo or touches_research) and not _is_nonempty_evidence(decision):
             errors.append("Missing BSR_VS_OSS: state which source won (BSR floor vs OSS/VTK optimization) and why.")
 
+    if touches_algo and not pure_audit_or_test:
+        gen = _extract_field(done_text, "GENERALIZATION")
+        if not _is_nonempty_evidence(gen):
+            errors.append(
+                "Missing GENERALIZATION: cite analytic edge cases / multi-seed / adversarial tests "
+                "beyond real_lower/real_upper to guard against overfitting."
+            )
+
     if touches_ui_real and not pure_audit_or_test:
         real_cases = _extract_field(done_text, "REAL_CASES")
         low = real_cases.lower()
@@ -138,10 +170,9 @@ def validate_wp_gate(
             errors.append("REAL_CASES must report verified results on BOTH real_lower and real_upper.")
         if _FAKE_ONLY_RE.search(real_cases):
             errors.append("REAL_CASES cannot substitute analytic hemispheres or synthetic-only mocks.")
-        if "slicer" not in low and "pythonslicer" not in low and "pass" not in low:
-            errors.append("REAL_CASES must record real Slicer/PythonSlicer verification outcome.")
+        if not _REAL_RUN_RE.search(real_cases):
+            errors.append("REAL_CASES must record real Slicer/PythonSlicer or module bench outcome.")
 
-    # Check if [CXM] remains in DONE or modified research/knowledge docs without exhaustion proof
     cxm_sources: List[str] = []
     if _CXM_RE.search(done_text):
         cxm_sources.append(done_path.name)
@@ -163,7 +194,7 @@ def validate_wp_gate(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Enforce ImplantVN anti-shortcut WP gate.")
+    ap = argparse.ArgumentParser(description="Enforce ImplantVN anti-shortcut and anti-overfit WP gate.")
     ap.add_argument("--wp", required=True, help="Work package ID, e.g. R-07 or A11-26")
     ap.add_argument("--repo", default=".", help="Path to git repo/worktree")
     ap.add_argument("--base", default="main", help="Base git ref for diff")
@@ -171,9 +202,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     ok, errs = validate_wp_gate(Path(args.repo).resolve(), args.wp, base=args.base)
     if ok:
-        print(f"OK: WP {args.wp} passed anti-shortcut gate.")
+        print(f"OK: WP {args.wp} passed anti-shortcut & anti-overfit gate.")
         return 0
-    print(f"FAIL: WP {args.wp} blocked by anti-shortcut gate:", file=sys.stderr)
+    print(f"FAIL: WP {args.wp} blocked by WP gate:", file=sys.stderr)
     for err in errs:
         print(f"  - {err}", file=sys.stderr)
     return 1
