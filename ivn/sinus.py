@@ -36,6 +36,7 @@ from typing import Any
 import numpy as np
 from scipy import ndimage
 
+from ivn.bone_audit import audit_sinus_fov
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import _trace_axial_bone_height
 from ivn.geom.grid import (
@@ -108,8 +109,7 @@ class ResidualBoneHeightResult:
     Attributes:
         rbh_mm: Measured bone height along ``axis_lps`` from the alveolar crestal
             bone surface to the bony sinus floor cortical surface of ``bone_mask``.
-        rbh_after_budget_mm: Conservative residual height ``rbh_mm - error_budget_mm``
-            (may be negative when ``rbh_mm < error_budget_mm``).
+        rbh_after_budget_mm: Display estimate less the error budget and optional inward p95.
         error_budget_mm: Caller-supplied mandatory safety/error budget (mm).
         discretization_mm: Voxel discretization uncertainty (mm, positive).
         crest_point_lps: Measured crestal bone entry point in ``CBCT_LPS`` (mm).
@@ -123,7 +123,7 @@ class ResidualBoneHeightResult:
             height by up to ~one voxel step along the ray; use this field for decisions.
             Assumption: cell-regular bone (a voxel cell whose 8 corner centres are all in
             ``bone_mask`` lies entirely in true bone). ``None`` = not certifiable.
-        rbh_lower_bound_after_budget_mm: ``rbh_lower_bound_mm - error_budget_mm`` (may be
+        rbh_lower_bound_after_budget_mm: Lower bound less budget and inward p95 (may be
             negative); ``None`` iff ``rbh_lower_bound_mm`` is ``None``.
         sinus_floor_lower_bound_point_lps: Ray point such that true bone reaches AT LEAST
             this far along the MEASUREMENT RAY only. Do NOT project it onto another axis /
@@ -750,8 +750,13 @@ def residual_bone_height(
     bone_affine: np.ndarray | None = None,
     sinus_affine: np.ndarray | None = None,
     step_mm: float = 0.05,
+    inward_p95_mm: float = 0.0,
 ) -> ResidualBoneHeightResult:
     """Measure full anatomical Residual Bone Height (RBH) beneath the maxillary sinus.
+
+    A clipped label invalidates both K11 decision bounds. Only the
+    explicitly uncertified display estimate remains. Caller-calibrated
+    inward_p95_mm reduces both after-budget values, never the raw geometry.
 
     Delegates ray-casting strictly to the single shared geometry core
     :func:`ivn.geom.geometry._trace_axial_bone_height` with
@@ -862,6 +867,11 @@ def residual_bone_height(
         affine_name="sinus_affine",
     )
 
+    sinus_fov = audit_sinus_fov(LabelMap(sinus_arr, aff))
+    bone_fov = audit_sinus_fov(LabelMap(bone_arr, aff))
+    inward = _validate_finite_float(inward_p95_mm, "inward_p95_mm")
+    if inward < 0.0:
+        raise SinusError("inward_p95_mm must be >= 0")
     site_tuple = _validate_vec3(site_lps, "site_lps")
     axis_tuple = _validate_vec3(axis_lps, "axis_lps")
     budget = _validate_finite_float(error_budget_mm, "error_budget_mm")
@@ -897,8 +907,12 @@ def residual_bone_height(
     except GeometryError as exc:
         raise SinusError(str(exc)) from exc
 
-    t_win = _nearest_bone_window_start(bone_arr, aff, site_vec, axis_unit, float(trace.t_crest_mm))
-    run = _certified_bone_run(bone_arr, aff, site_vec, axis_unit, t_win, trace.t_bone_exit_mm)
+    run = None
+    # The skull can extend beyond the scan far from this site. The axial
+    # trace checks the local bone boundaries. Keep skull contact as provenance.
+    if not sinus_fov.truncated:
+        t_win = _nearest_bone_window_start(bone_arr, aff, site_vec, axis_unit, float(trace.t_crest_mm))
+        run = _certified_bone_run(bone_arr, aff, site_vec, axis_unit, t_win, trace.t_bone_exit_mm)
     if run is None:
         lb_mm = None
         lb_after = None
@@ -907,13 +921,14 @@ def residual_bone_height(
             "rbh_lower_bound_certified": False,
             # K11h (Owner A, 10/12): UNKNOWN is an explicit state, never 0 and never ``rbh_mm``.
             "rbh_status": RBH_STATUS_UNKNOWN,
-            "rbh_unknown_reason": RBH_UNKNOWN_REASON,
+            "rbh_unknown_reason": ("Mask xoang chạm biên FOV, cần bác sĩ đo tay xác nhận"
+                                   if sinus_fov.truncated else RBH_UNKNOWN_REASON),
             "rbh_display_uncertified": True,
         }
     else:
         # 1e-9 mm margin absorbs float noise in the exact cell-plane crossings.
         lb_mm = float(max(0.0, (run[1] - run[0]) - 1e-9))
-        lb_after = float(lb_mm - budget)
+        lb_after = float(lb_mm - budget - inward)
         end_lb = site_vec + run[1] * axis_unit
         lb_pt = (float(end_lb[0]) + 0.0, float(end_lb[1]) + 0.0, float(end_lb[2]) + 0.0)
         lb_prov = {
@@ -929,7 +944,7 @@ def residual_bone_height(
         rbh_lower_bound_after_budget_mm=lb_after,
         sinus_floor_lower_bound_point_lps=lb_pt,
         rbh_mm=trace.height_mm,
-        rbh_after_budget_mm=trace.height_after_budget_mm,
+        rbh_after_budget_mm=trace.height_after_budget_mm - inward,
         error_budget_mm=trace.error_budget_mm,
         discretization_mm=trace.discretization_mm,
         crest_point_lps=trace.crest_point_lps,
@@ -946,6 +961,11 @@ def residual_bone_height(
             "sinus_gap_mm": float(max(0.0, trace.struct_contact_t_mm - trace.t_end_mm)),
             "bone_mask_source": bone_source,
             "sinus_mask_source": sinus_source,
+            "truncated_sinus": sinus_fov.truncated,
+            "truncated_bone": bone_fov.truncated,
+            "sinus_fov_faces": sinus_fov.touched_faces,
+            "bone_fov_faces": bone_fov.touched_faces,
+            "inward_p95_mm": inward,
             **lb_prov,
         },
     )
@@ -982,7 +1002,7 @@ def implant_sinus_protrusion_mm(
 
     Returns:
         Unrounded non-negative protrusion in mm (``0.0`` when ``length_mm <= t_floor``),
-        or ``None`` when ``rbh_result is None``.
+        or ``None`` when the result is missing or the sinus mask touches the FOV.
 
     Raises:
         SinusError: Fail closed (never returns ``0.0`` for bad inputs) on invalid
@@ -1012,6 +1032,8 @@ def implant_sinus_protrusion_mm(
             f"rbh_result: expected ResidualBoneHeightResult or None, got {type(rbh_result).__name__}"
         )
 
+    if rbh_result.provenance.get("truncated_sinus"):
+        return None
     rbh_val = _validate_finite_float(rbh_result.rbh_mm, "rbh_result.rbh_mm")
     if rbh_val <= 0.0:
         raise SinusError(f"rbh_result.rbh_mm must be > 0, got {rbh_val}")

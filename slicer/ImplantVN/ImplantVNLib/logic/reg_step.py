@@ -12,11 +12,45 @@ from scipy.spatial.transform import Rotation
 
 from ivn import frames, reg, reg_auto, reg_crown, reg_init_triplet, reg_metrics, reg_stability
 from ivn.geom.dicom_io import Volume
+from ivn.geom.grid import LabelMap
 
 from .demo_case import _find_repo_root
 
 MODES = ("triplet", "landmark", "crown")
 Mesh = tuple[np.ndarray, np.ndarray]
+
+
+@dataclass
+class RegistrationVolume(Volume):
+    target_teeth: Optional[LabelMap] = None
+    opposing_teeth: Optional[LabelMap] = None
+
+
+@dataclass(frozen=True)
+class RegistrationSurface:
+    """Keep acquisition evidence with the cached VTK surface across manual edits."""
+
+    mesh: Mesh
+    volume: Volume
+
+    def __iter__(self):
+        return iter(self.mesh)
+
+
+def _enamel_options(volume: Optional[Volume]) -> dict:
+    if isinstance(volume, RegistrationVolume):
+        return dict(target_teeth=volume.target_teeth, opposing_teeth=volume.opposing_teeth)
+    return {}
+
+
+def _rejections(support: tuple[reg.LandmarkSupport, ...]) -> str:
+    labels = {
+        "outside_fov": "ngoài FOV", "soft_tissue": "mô mềm", "metal": "kim loại",
+        "opposing_enamel": "men hàm đối diện", "ambiguous_jaw": "không phân biệt được hai hàm",
+        "jaw_unconfirmed": "thiếu bằng chứng đúng hàm", "indeterminate": "không đánh giá được men",
+        "no_volume": "thiếu volume, không đánh giá được men",
+    }
+    return ", ".join(f"mốc {s.landmark_id} ({labels[s.reason]})" for s in support if not s.supported)
 
 
 @dataclass(frozen=True)
@@ -140,7 +174,7 @@ class RegistrationQC:
 
 def evaluate_registration(
     ios_mesh: Mesh,
-    cbct_mesh: Mesh,
+    cbct_mesh: Mesh | RegistrationSurface,
     fit_ios: np.ndarray,
     fit_cbct: np.ndarray,
     *,
@@ -152,6 +186,7 @@ def evaluate_registration(
     crown_vertex_mask: Optional[np.ndarray] = None,
     fixed_pose: Optional[np.ndarray] = None,
     user_edited: bool = False,
+    landmark_volume: Optional[Volume] = None,
 ) -> RegistrationQC:
     """Run the selected registration or recompute all QC at the exact manual pose."""
     mode = preset.default_mode if mode is None else mode
@@ -165,11 +200,16 @@ def evaluate_registration(
     if ios_mesh is None or cbct_mesh is None:
         raise reg.RegistrationError("Thiếu lưới IOS hoặc bề mặt CBCT")
     ios = reg._validate_mesh(*ios_mesh, "ios")
+    if isinstance(cbct_mesh, RegistrationSurface):
+        if landmark_volume is not None and landmark_volume is not cbct_mesh.volume:
+            raise reg.RegistrationError("Volume không khớp bề mặt CBCT")
+        landmark_volume = cbct_mesh.volume
     target = reg._validate_mesh(*cbct_mesh, "cbct")
     kwargs = dict(
         fit_landmarks_ios=fit_ios, fit_landmarks_cbct=fit_cbct,
         eval_landmarks_ios=eval_ios, eval_landmarks_cbct=eval_cbct,
         config=preset.registration, reference_tooth_count=reference_tooth_count,
+        landmark_volume=landmark_volume, **_enamel_options(landmark_volume),
     )
     if fixed_pose is not None:
         kwargs["fixed_transform_ios_to_cbct"] = _checked_pose(fixed_pose)
@@ -190,7 +230,13 @@ def evaluate_registration(
         result = reg.register_ios_to_cbct(*ios, target, **kwargs)
 
     pose = _checked_pose(result.transform_ios_to_cbct)
-    fit_rms = reg._rms_distance(frames.apply(pose, fit_ios), fit_cbct)
+    if "landmark_pairs" in result.gate.failed_gates:
+        raise reg.RegistrationError("Không đủ mốc hợp lệ để khớp. " + _rejections(result.enamel_support)
+                                    + " " + ", ".join(result.gate.failed_gates))
+    metrics = result.gate.metrics
+    fit_rms = metrics.get("landmark_rms_after_mm", metrics.get("landmark_rms_at_pose_mm"))
+    if fit_rms is None:
+        raise reg.RegistrationError("Thiếu RMS mốc khớp. " + ", ".join(result.gate.failed_gates))
     surface = reg_metrics.surface_distance_stats(qc_mesh[0], pose, target[0],
                                                  match_radius_mm=preset.surface_match_radius_mm)
     stability = reg_stability.check_registration_stability(*qc_mesh, *target, pose, config=preset.stability)
@@ -204,27 +250,50 @@ def evaluate_registration(
     failed.extend(stability.reasons)
     if stability.n_converged != stability.n_starts:
         failed.append("stability_not_converged")
+    if failed and _rejections(result.enamel_support):
+        failed.append(_rejections(result.enamel_support))
     return RegistrationQC(result, fit_rms, surface, stability, tuple(failed), actual_mode,
                           user_edited or fixed_pose is not None, preset.preset_source)
 
 
-def volume_from_bundle(bundle: Any) -> Volume:
+def volume_from_bundle(bundle: Any) -> RegistrationVolume:
     data = getattr(bundle, "volume_data", None)
     affine = np.asarray(getattr(bundle, "volume_affine_lps", None), dtype=np.float64)
     if data is None or affine.shape != (4, 4):
         raise reg.RegistrationError("Thiếu volume CBCT hoặc affine IJK→LPS")
-    vol = Volume(data, affine, tuple(np.linalg.norm(affine[:3, :3], axis=0)), "")
+    vol = RegistrationVolume(data, affine, tuple(np.linalg.norm(affine[:3, :3], axis=0)), "")
     reg._validate_volume(vol)
+    masks = getattr(bundle, "masks", None) or {}
+
+    def teeth(key: str) -> Optional[LabelMap]:
+        layer = masks.get(key)
+        if layer is None or isinstance(layer, LabelMap):
+            return layer
+        if isinstance(layer, np.ndarray):
+            return LabelMap(layer, affine)
+        return LabelMap(layer.data, layer.affine_ijk_to_lps)
+
+    if getattr(bundle, "pathway", None) in ("mandible", "maxilla"):
+        lower = bundle.pathway == "mandible"
+        vol.target_teeth = teeth("lower_teeth" if lower else "upper_teeth")
+        vol.opposing_teeth = teeth("upper_teeth" if lower else "lower_teeth")
     return vol
 
 
-def cbct_surface_from_volume(volume: Volume, ios: Mesh, fit_ios: np.ndarray, fit_cbct: np.ndarray) -> Mesh:
+def cbct_surface_from_volume(
+    volume: Volume, ios: Mesh, fit_ios: np.ndarray, fit_cbct: np.ndarray,
+) -> RegistrationSurface:
     """Lưới men răng trong ROI: ngưỡng theo landmark của ivn.reg, isosurface VTK."""
     import vtk
     from vtk.util import numpy_support
 
     ios_v, _ = reg._validate_mesh(*ios, "ios")
     affine, spacing = reg._validate_volume(volume)
+    support = reg.landmark_enamel_support(volume, fit_cbct, **_enamel_options(volume))
+    keep = np.array([s.supported is True for s in support])
+    if keep.sum() < 3:
+        raise reg.RegistrationError("Thiếu mốc có men. " + _rejections(support))
+    fit_ios, fit_cbct = fit_ios[keep], fit_cbct[keep]
     seed = _checked_pose(reg._kabsch_se3(fit_ios, fit_cbct))
     anchors = np.vstack((fit_cbct, frames.apply(seed, ios_v)))
     roi, roi_affine = reg._crop_volume_roi(volume, affine, anchors, margin_mm=reg._VOLUME_ROI_MARGIN_MM)
@@ -252,7 +321,7 @@ def cbct_surface_from_volume(volume: Volume, ios: Mesh, fit_ios: np.ndarray, fit
     faces = faces[usable[faces].all(axis=1)]
     used, indices = np.unique(faces, return_inverse=True)
     points = ijk[used] @ roi_affine[:3, :3].T + roi_affine[:3, 3]
-    return reg._validate_mesh(points, indices.reshape(-1, 3), "cbct")
+    return RegistrationSurface(reg._validate_mesh(points, indices.reshape(-1, 3), "cbct"), volume)
 
 
 def crown_mask_from_cbct(

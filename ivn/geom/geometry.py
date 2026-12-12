@@ -420,6 +420,14 @@ class CroppedOccupancy:
         )
 
 
+class _TruncatedSinusMask(np.ndarray):
+    """Zero-copy marker retained through the batch EDT cache and its ROI views.
+
+    Only a witnessed intersection is conclusive on this mask. Wait for the
+    implant pose before refusing clearance, so other poses can still be checked.
+    """
+
+
 def _unpack_mask(
     mask: LabelMap | np.ndarray,
     vol: Volume,
@@ -459,7 +467,17 @@ def _unpack_mask(
         raise GeometryError(f"{name}: shape {arr.shape} khác volume {vol.data.shape}")
     if require_bool and arr.dtype != np.dtype(bool):
         raise GeometryError(f"{name}: phải là mask bool, nhận {arr.dtype}")
+    # Shared with BatchClearanceEvaluator. Check the acquisition faces before
+    # the planner creates any EDT crop. Empty masks retain K7's null handling.
+    if "sinus" in name.casefold() and arr.any() and _touches_fov(arr, vol):
+        return arr.view(_TruncatedSinusMask)
     return arr
+
+
+def _touches_fov(arr: np.ndarray, vol: Volume) -> bool:
+    from ivn.bone_audit import audit_sinus_fov
+
+    return audit_sinus_fov(LabelMap(arr, vol.affine)).truncated
 
 
 def _slab_step(nk: int, nj: int, ni: int) -> int:
@@ -1023,6 +1041,56 @@ def _edt_distances_at_points(
     return ndimage.map_coordinates(dist_q, coords_q, order=1)
 
 
+@dataclass(frozen=True)
+class CanalContinuity:
+    """Equally spaced stations on the original mask, before centreline interpolation.
+
+    Each station records -1 (right), +1 (left) or 0 (absent). The site index
+    may be fractional. The caller supplies both physical limits from config.
+    """
+
+    sides: tuple[int, ...]
+    step_mm: float
+    site_index: float
+    site_side: int
+    window_mm: float
+    max_gap_mm: float
+
+    def require_continuous(self) -> float:
+        step = _validate_positive_float(self.step_mm, "step_mm")
+        site = _validate_non_negative_float(self.site_index, "site_index")
+        window = _validate_non_negative_float(self.window_mm, "window_mm")
+        limit = _validate_non_negative_float(self.max_gap_mm, "max_gap_mm")
+        if not isinstance(self.sides, tuple) or any(
+            isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or s not in (-1, 0, 1)
+            for s in (self.site_side, *self.sides)
+        ) or self.site_side == 0:
+            raise GeometryError("canal_side: expected -1 or +1, 0 only for absent samples")
+        stations = np.flatnonzero(np.asarray(self.sides) == self.site_side)
+        if len(stations) < 2 or not stations[0] <= site <= stations[-1]:
+            raise GeometryError("canal_terminal: missing side or site outside its measured extent")
+        longest = 0.0
+        for a, b in zip(stations, stations[1:]):
+            if b == a + 1:
+                continue
+            # Intersect the window with the full missing interval, including
+            # half a sample at each end. Never clip the measured run length.
+            if (a + 0.5 - site) * step <= window and (site - b + 0.5) * step <= window:
+                longest = max(longest, float(b - a - 1) * step)
+        # Allow one rounding unit for the product (e.g. 3 * 0.1 vs 0.3).
+        if longest > limit and (limit == 0 or longest - limit > math.ulp(limit)):
+            raise GeometryError(f"canal_gap: {longest} mm exceeds {limit} mm")
+        return longest
+
+
+def _check_canal(canal: CanalContinuity | None) -> float | None:
+    if canal is None:
+        return None
+    if not isinstance(canal, CanalContinuity):
+        raise GeometryError("canal_continuity requires CanalContinuity")
+    return canal.require_continuous()
+
+
 def clearance_to_structure(
     imp: Implant,
     structure: LabelMap | np.ndarray,
@@ -1031,6 +1099,8 @@ def clearance_to_structure(
     error_budget_mm: float,
     structure_name: str,
     mask_affine: np.ndarray | None = None,
+    inward_p95_mm: float = 0.0,
+    canal_continuity: CanalContinuity | None = None,
 ) -> dict:
     """Khoảng cách nhỏ nhất từ bề mặt implant tới bề mặt cấu trúc (mm, ``CBCT_LPS``).
 
@@ -1038,8 +1108,8 @@ def clearance_to_structure(
     lưới (shape + affine) với ``vol``. Lệch affine, thiếu affine (``ndarray`` trần), hoặc lệch
     shape sẽ raise ``GeometryError`` (fail closed). ``error_budget_mm`` là tham số bắt buộc.
 
-    Định nghĩa phép đo: trường khoảng cách là EDT Euclid (mm, theo spacing thật) tới tâm voxel
-    thuộc cấu trúc, trừ nửa voxel lớn nhất ``0.5 * max(spacing)`` để xấp xỉ bề mặt mask.
+    Inward p95 là phần trừ bổ sung do caller hiệu chuẩn theo model và cấu trúc.
+    Không thay cận rời rạc K7, không phải bảo đảm sai số cực đại.
 
     Chứng minh chính xác khi cắt ROI (trùng khớp bản EDT toàn volume ``<= 1e-9``, không bao giờ
     cấp phát mảng float toàn volume):
@@ -1066,12 +1136,16 @@ def clearance_to_structure(
       chính xác trên ``Q`` với bộ đệm chỉ 2D (~4–6 MiB ngay cả trên CBCT 600³).
     """
     budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
+    inward = _validate_non_negative_float(inward_p95_mm, "inward_p95_mm")
+    if not isinstance(structure_name, str) or not structure_name.strip():
+        raise GeometryError("structure_name: phải là chuỗi không rỗng")
     struct_mask = _unpack_mask(
         structure, vol, structure_name, mask_affine=mask_affine, require_bool=True
     )
     if not bool(struct_mask.any()):
         raise GeometryError(f"{structure_name}: mask rỗng — không thể đo, không được báo 'an toàn'")
 
+    gap = _check_canal(canal_continuity)
     pts = implant_surface_points(imp)
     ijk = vol.lps_to_index(pts)
     nk, nj, ni = vol.data.shape
@@ -1108,7 +1182,9 @@ def clearance_to_structure(
         "interior_overlap": bool(interior_hit),
         "contact_within_discretization": (not collision) and measured < half_voxel,
         "error_budget_mm": budget,
-        "value_after_budget_mm": round(measured - budget, 3),
+        "value_after_budget_mm": (measured - budget - inward if inward else round(measured - budget, 3)),
+        **({"inward_p95_mm": inward} if inward else {}),
+        **({"canal_gap_mm": gap} if gap is not None else {}),
         "discretization_mm": round(half_voxel, 3),
         "closest_implant_point_lps": [round(float(x), 3) for x in pts[k]],
     }
@@ -1120,6 +1196,7 @@ def clearance_to_adjacent_roots(
     vol: Volume,
     *,
     error_budget_mm: float,
+    inward_p95_mm: float = 0.0,
 ) -> dict:
     """Khoảng cách nhỏ nhất từ bề mặt trụ implant tới chân răng kế cận (mm, CBCT_LPS).
 
@@ -1138,12 +1215,20 @@ def clearance_to_adjacent_roots(
         vol,
         error_budget_mm=budget,
         structure_name="adjacent_roots",
+        inward_p95_mm=inward_p95_mm,
     )
 
 
 def _structure_inside_implant(imp: Implant, structure: np.ndarray, vol: Volume) -> bool:
     """Có voxel cấu trúc nào nằm TRONG khối trụ implant không (bắt ca cấu trúc nhỏ nằm gọn trong thân,
     mà lấy mẫu bề mặt bỏ sót)."""
+    hit = _contains_structure_voxel(imp, structure, vol)
+    if not hit and isinstance(structure, _TruncatedSinusMask):
+        raise GeometryError("truncated_sinus: không xác định khoảng hở khi mask chạm biên FOV")
+    return hit
+
+
+def _contains_structure_voxel(imp: Implant, structure: np.ndarray, vol: Volume) -> bool:
     e, a, r = np.array(imp.entry_lps), np.array(imp.apex_lps), imp.diameter_mm / 2
     corners = np.array([[x, y, z] for x in (min(e[0], a[0]) - r, max(e[0], a[0]) + r)
                         for y in (min(e[1], a[1]) - r, max(e[1], a[1]) + r)
@@ -1709,6 +1794,8 @@ def axial_height_to_structure(
     error_budget_mm: float,
     structure_name: str,
     step_mm: float = 0.05,
+    inward_p95_mm: float = 0.0,
+    canal_continuity: CanalContinuity | None = None,
 ) -> dict:
     """Chiều cao xương khả dụng dọc theo ``imp.axis`` từ ``imp.entry_lps`` tới ranh giới cấu trúc.
 
@@ -1757,6 +1844,10 @@ def axial_height_to_structure(
 
     bone_mask = _unpack_mask(bone, vol, "bone", require_bool=True)
     struct_mask = _unpack_mask(structure, vol, struct_name, require_bool=True)
+    inward = _validate_non_negative_float(inward_p95_mm, "inward_p95_mm")
+    gap = _check_canal(canal_continuity)
+    if isinstance(struct_mask, _TruncatedSinusMask):
+        raise GeometryError("truncated_sinus: mask xoang chạm biên FOV")
     entry, _apex, axis, _length, _diameter = _validate_implant(imp)
 
     trace = _trace_axial_bone_height(
@@ -1781,7 +1872,9 @@ def axial_height_to_structure(
         "structure_name": struct_name,
         "height_mm": trace.height_mm,
         "error_budget_mm": trace.error_budget_mm,
-        "height_after_budget_mm": trace.height_after_budget_mm,
+        "height_after_budget_mm": trace.height_after_budget_mm - inward,
+        **({"inward_p95_mm": inward} if inward else {}),
+        **({"canal_gap_mm": gap} if gap is not None else {}),
         "discretization_mm": trace.discretization_mm,
         "crest_point_lps": [
             trace.crest_point_lps[0],
