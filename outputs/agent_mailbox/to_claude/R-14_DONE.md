@@ -1,0 +1,14 @@
+# R-14 DONE — đọc sâu BlueSkyPlan.exe (chỉ nghiên cứu, không sửa code)
+- BSR_READ: functions.sqlite (pseudocode, meta_calls), hằng .rdata của BlueSkyPlan.exe, help.pdf (trang chọn lọc), Panel.qml, liệt kê 7z Deep1-2Implant
+- OSS_READ: AREG_IOSCBCT.py, registration.ts, guideBuilder.ts, guideGeom.ts, guideValidate.ts, smooth.rs, dentistry-implant-planner/worker/meshes.py (đọc một phần)
+- BSR_VS_OSS: đăng ký BSR khởi tạo theo mã răng + phạt góc, AREG lọc thân răng/pháp tuyến/trôi; máng BSR phân loại voxel, DenCT CSG; làm trơn BSR có trọng số, OSS đồng đều
+- TRACKER_IDS: BSR-SLICE-DICOM BSR-SEG-AIRWAY BSR-MESH-REPAIR BSR-WIZARD-BITE-CATALOG BSR-VNS-BITE-UNCLASSIFIED
+- Tracker: 5 ID đã DECODED_L3 từ trước; R-14 không kiểm lại và không sửa
+- Coverage: ghi 54 mục wp=R-14 = 32 L3 + 22 L2
+- KHÔNG ĐẠT mục tiêu: shard 732 lớp mới 9 L3 + 19 L2 (704 còn L1); FUN 3504 mới 8 L3 + 11 L2 (3485 còn L1)
+- 5 mục "chưa hiểu rõ": đã chốt cả 5 ở L3
+- Chính: JawMeshFitting khởi tạo theo mã răng; bộ phân loại voxel máng; điều kiện lỗi góc implant; đầu dò HU
+- Đề xuất: 5 gap (1 P1, 3 P2, 1 P3) trong docs/research/R-14_new_gaps.json
+- Chưa làm: probe L4, đối chiếu assembly, ca thật real_lower/real_upper và pytest (không đổi code)
+- Báo cáo: docs/research/R-14_blueskyplan_deep_l3.md
+- Cần thanh tra độc lập (codex2/gpro) trước khi nghiệm thu
