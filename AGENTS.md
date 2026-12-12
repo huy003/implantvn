@@ -34,13 +34,13 @@
 1. Lấy WP trạng thái `ready` trong `TASK_BOARD.md`. Tạo worktree riêng: `git worktree add ../implantvn-wt/<ID> -b wp/<ID> main`.
 2. Chỉ sửa file trong cột "File" của WP. Commit trên nhánh `wp/<ID>` (được phép). **Không merge/rebase `main`, không push, không đụng nhánh agent khác.**
 3. `python -m pytest -q` toàn bộ pass. Gỡ dòng xfail contract của chính WP nếu thư cho phép.
-4. Ghi `outputs/agent_mailbox/to_claude/<ID>_DONE.md` (≤15 dòng) trong nhánh; báo Huy.
+4. Ghi `outputs/agent_mailbox/to_claude/<ID>_DONE.md` (≤25 dòng) kèm đủ các trường bắt buộc (`BSR_READ:`, `OSS_READ:`, `BSR_VS_OSS:`, `REAL_CASES:` và `CXM_EXHAUSTED:` nếu còn `[CXM]`) rồi chạy `python scripts/check_wp_gate.py --wp <ID>` PASS trước khi commit; báo Huy.
 5. Module không lõi: Carbon kiểm sơ bộ. Code lõi (`geom`, `frames`, `reg`, `decision`, `knowledge`, planner, sinus): Lead kiểm từng dòng. Lead merge. Đụng `geom`/`reg`/`frames` → còn phải xác nhận trên máy trạm trước khi coi là xong ca thật.
 6. Cross-platform: tuân `ENVIRONMENT.md` §2 (code viết trên Mac, chạy thật trên Windows).
 
 ## 4. Đầu ra WP phải có
 - Code + test pass (dán output `pytest -q`; nếu chạy trong worktree dùng `.venv` chung phải kèm bằng chứng `import ivn` trỏ đúng worktree hiện tại).
 - Số liệu quy trình: Lead lấy từ `outputs/agent_mailbox/tools/metrics.py` + ghi `docs/metrics.csv` (agent không sửa file này).
-- Nếu đụng hình học / thuật toán / dung sai: bảng "đáp án giải tích vs đo được", chứng minh không nới điều kiện biên (`G1–G3`), và liệt kê **cụ thể đường dẫn file đã đọc** trong `/Users/dinhphuhuy/Desktop/blue` và `~/Desktop/implant/opensource/`.
-- Nếu đụng UI / Slicer / pose / state / CAD: bắt buộc kèm kết quả chạy liên hoàn nhiều bước bằng **`LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1` + `PythonSlicer`** trên cả **`real_lower` và `real_upper`** (không chấp nhận chỉ pass Qt/MRML mock hoặc bán cầu giải tích).
+- Nếu đụng hình học / thuật toán / dung sai: bảng "đáp án giải tích vs đo được", chứng minh không nới điều kiện biên (`G1–G3`), và bắt buộc điền `BSR_READ:`, `OSS_READ:`, `BSR_VS_OSS:` liệt kê **địa chỉ BSR + đường dẫn file thật** trong `/Users/dinhphuhuy/Desktop/blue` (đủ 3 tầng `x/tech/functions.sqlite`, `x/tools/output/`, `01_Original_Archive-004.7z`) và `~/Desktop/implant/opensource/` (.rs/.py/.ts, không chỉ `INDEX.md`). Nếu còn `[CXM]`, bắt buộc có `CXM_EXHAUSTED:` chứng minh đã truy đủ 3 tầng BSR + OSS (cấm viết "không đọc thêm được").
+- Nếu đụng UI / Slicer / pose / state / CAD: bắt buộc điền `REAL_CASES:` với kết quả chạy liên hoàn nhiều bước bằng **`LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1` + `PythonSlicer`** trên cả **`real_lower` và `real_upper`** (không chấp nhận chỉ pass Qt/MRML mock hoặc bán cầu giải tích). Chạy `python scripts/check_wp_gate.py --wp <ID>` phải đạt `OK`.
 - Ghi rõ mức kiểm chứng: **synthetic** vs **chạy trên 2 ca mẫu `real_lower`/`real_upper` trong Slicer thật** vs **đã nghiệm thu lâm sàng (máy trạm, ngày, bác sĩ xác nhận)**. Không đánh đồng các mức này.
