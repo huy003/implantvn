@@ -244,9 +244,13 @@ class ProstheticPanel:
         self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
 
     def _input_key(self) -> tuple:
+        # Trong kiểm định, cả margin, đáy mão và Ti-base đều dùng model và
+        # markups chọn tay. Chỉ nháp demo phụ thuộc pose, FDI và IOS tự ghép.
+        key = (id(self.session.demo_bundle), self.session.demo_mode)
+        if not self.session.demo_mode:
+            return key
         model = self._ios_provider() if self._ios_provider else None
-        return (id(self.session.demo_bundle), self.session.demo_mode, self.session.current_real_pose(),
-                self.session.real_fdi_confirmed, registered_ios_key(model))
+        return key + (self.session.current_real_pose(), self.session.real_fdi_confirmed, registered_ios_key(model))
 
     def _watch_ios(self) -> None:
         self._unwatch_ios()

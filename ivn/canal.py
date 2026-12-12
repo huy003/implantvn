@@ -34,9 +34,11 @@ import numpy as np
 from scipy import ndimage
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
 
-from .geom.geometry import Implant
+from .geom.geometry import CanalContinuity, Implant, _validate_non_negative_float
 from .geom.grid import GeometryError, LabelMap, validate_voxel_affine
+from .pano import ArchCurve, PanoError, _validate_arch_curve
 
 VALID_SOURCES = ("manual", "from_mask", "imported")
 _MAX_POLYLINE_POINTS = 5_000_000
@@ -733,6 +735,49 @@ def _slice_pair(n: int, d: int) -> Tuple[slice, slice]:
     return slice(-d, n), slice(0, n + d)
 
 
+def canal_continuity_from_mask(
+    mask: LabelMap,
+    arch: ArchCurve,
+    *,
+    site_s_mm: float,
+    window_mm: float,
+    max_gap_mm: float,
+) -> CanalContinuity:
+    """Chiếu tâm voxel ống gốc lên các trạm cách đều của cung pano (phải → trái).
+
+    Dùng XY trong LPS như pano, gom toàn chiều cao của mặt cắt. Không nội suy
+    mask, nối các mảnh hay suy bên từ gốc tọa độ máy. Độ phân giải phép kiểm
+    là bước cung do caller chọn. Lấy mẫu lại khi đổi mask, cung hoặc vị trí.
+    """
+    if not isinstance(mask, LabelMap):
+        raise GeometryError("mask: cần LabelMap")
+    try:
+        _validate_arch_curve(arch)
+    except PanoError as exc:
+        raise GeometryError(str(exc)) from exc
+    if arch.arch_jaw == "upper":
+        raise GeometryError("canal: cần cung hàm dưới hoặc cung chung")
+    site = _validate_non_negative_float(site_s_mm, "site_s_mm")
+    s = arch.sample_s_mm
+    step = float(arch.arc_length_mm) / (len(s) - 1)
+    if not np.allclose(s, np.linspace(0.0, arch.arc_length_mm, len(s)), rtol=0, atol=math.ulp(float(arch.arc_length_mm))):
+        raise GeometryError("canal: cần các trạm cách đều theo độ dài cung")
+    if site == arch.midline_s_mm or site > arch.arc_length_mm:
+        raise GeometryError("canal_terminal: vị trí nằm trên đường giữa hoặc ngoài cung")
+
+    # Tìm trạm gần nhất cho từng voxel dương. Trạm không có voxel giữ giá trị 0.
+    ijk = np.argwhere(mask.data)[:, ::-1]
+    xy = ijk @ mask.affine[:2, :3].T + mask.affine[:2, 3]
+    _, indices = cKDTree(arch.sample_points_lps[:, :2]).query(xy)
+    sides = np.zeros(len(s), dtype=np.int8)
+    sides[indices] = np.sign(s[indices] - arch.midline_s_mm)
+    return CanalContinuity(
+        sides=tuple(map(int, sides)), step_mm=step, site_index=site / step,
+        site_side=-1 if site < arch.midline_s_mm else 1,
+        window_mm=window_mm, max_gap_mm=max_gap_mm,
+    )
+
+
 def centerline_from_mask(
     mask: LabelMap,
     start_lps: Sequence[float],
@@ -742,6 +787,7 @@ def centerline_from_mask(
     smooth_sigma_mm: Optional[float] = None,
     control_spacing_mm: Optional[float] = None,
     max_voxels: int = 2_000_000,
+    canal_continuity: Optional[CanalContinuity] = None,
 ) -> CanalPath:
     """Trục giữa + bán kính của ống từ mask (đường đi chi phí nhỏ nhất, Deschamps-Cohen 2001).
 
@@ -766,6 +812,10 @@ def centerline_from_mask(
     """
     if not isinstance(mask, LabelMap):
         raise GeometryError("mask: cần LabelMap")
+    if canal_continuity is not None:
+        if not isinstance(canal_continuity, CanalContinuity):
+            raise GeometryError("canal_continuity: cần CanalContinuity")
+        canal_continuity.require_continuous()
     s_lps = _finite_vec3(start_lps, "start_lps")
     e_lps = _finite_vec3(end_lps, "end_lps")
     if isinstance(center_bias, (bool, np.bool_, str, bytes)):

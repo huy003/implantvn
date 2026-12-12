@@ -78,7 +78,6 @@ def test_canal_gap_reversal_and_side_swap_invariant():
 
 
 @a28
-@pytest.mark.xfail(strict=True, reason="A1: CanalContinuity chưa được đường chạy nào truyền vào")
 def test_canal_continuity_is_wired_into_a_runtime_path():
     sources = [*(ROOT / "ivn").rglob("*.py"), *(ROOT / "slicer" / "ImplantVN" / "ImplantVNLib").rglob("*.py")]
     callers = [p.name for p in sources
@@ -235,7 +234,6 @@ def test_undo_after_restarted_debounce_returns_to_last_settled_pose():
 
 
 @a27
-@pytest.mark.xfail(strict=True, reason="A4: xác nhận FDI/đổi pose xóa cả margin, đáy mão làm tay (chế độ kiểm định)")
 def test_manual_crown_bottom_survives_fdi_confirmation_in_audit_mode():
     from ImplantVNLib.ui.prosthetic_panel import ProstheticPanel
 
