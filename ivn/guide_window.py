@@ -221,7 +221,7 @@ def build_guide_with_windows(vertices: Any, faces: Any, *, footprint: Any, sleev
     if windows is None or isinstance(windows, (str, bytes)):
         raise GuideWindowError("windows: bắt buộc (dùng [] khi không có cửa sổ)")
     wins = tuple(windows)
-    allowed = {"smooth", "decimate", "hugging", "max_voxels", "max_pair_evals"}
+    allowed = {"smooth", "decimate", "hugging", "max_voxels", "max_pair_evals", "opening_radius_mm", "final_opening"}
     bad = set(post) - allowed
     if bad:
         raise GuideWindowError(f"tham số lạ: {sorted(bad)}")

@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -15,7 +15,7 @@ from ivn import insertion, ios_close, ios_crop as ios_crop_mod, mesh_io
 from ivn.decision.model import ImplantPlan
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError, SleeveSpec, place_sleeve
-from ivn.guide_body import FootprintSpec, SleeveSeatSpec, WindowSpec, seat_spec_bsr
+from ivn.guide_body import FootprintSpec, SleeveSeatSpec, WindowSpec, default_opening_radius, seat_spec_bsr
 from ivn.guide_window import (
     REVIEW_STATUS_DRAFT,
     GuideWindowResult,
@@ -41,6 +41,7 @@ class GuidePipelineSettings:
     axis_unit_tol: float
     max_grid_bound_fraction: float
     undercut_mode: str = "block"
+    thin_opening: bool = False        # A11-20: mở hình thái bán kính thickness/2 - nửa cận lưới trước khi iso (K28); bật cho ca thật
     insertion_backend: str = "auto"   # A11-18: "auto" (VTK C++ nếu có) | "vtk" | "numpy"; ghi vào metadata.insertion.backend
 
 
@@ -108,40 +109,45 @@ def _footprint(points: np.ndarray, direction: Any, extension_mm: float) -> Footp
     )
 
 
+def _close_scan(vertices: Any, faces: Any, params: ios_close.IOSCloseParams, roi: Optional[ios_close.CropROI] = None,
+                strict_cut: bool = False):
+    """Đóng lưới: VTK trước (nếu có), lùi numpy khi VTK không vá được; trả ``(v, f, report_dict)``."""
+    # The closure module validates topology, welds exact duplicates and checks the filled surface before it can be
+    # used by insertion and guide CAD.
+    actual = params
+    if params.backend == "auto" and ios_close.vtk_available():
+        actual = replace(params, backend="vtk")
+    try:
+        v, f, report = ios_close.close_open_scan(vertices, faces, params=actual, crop_roi=roi, strict_cut=strict_cut)
+    except ios_close.IOSCloseError:
+        if actual is params:
+            raise
+        v, f, report = ios_close.close_open_scan(vertices, faces, params=params, crop_roi=roi, strict_cut=strict_cut)
+        return v, f, {**report.as_dict(), "vtk_retry_used": True}
+    return v, f, report.as_dict()
+
+
 def _prepare_scan(vertices: Any, faces: Any, params: ios_close.IOSCloseParams,
                   crop_roi: Optional[ios_close.CropROI] = None, auto_crop=None):
-    """``auto_crop``: ``None`` hoặc hàm ``() -> (CropROI, provenance)`` chỉ gọi khi đóng không crop thất bại do đáy phẳng."""
+    """``auto_crop``: ``None`` hoặc hàm ``(vertices, faces) -> (candidates, provenance_fn)`` chỉ gọi khi đóng không crop thất bại do
+    đáy phẳng (A11-20: ứng viên = pháp tuyến x độ sâu, đóng với ``strict_cut``; ứng viên đầu tiên 0 tự cắt thêm thắng)."""
     try:
         v, f, _ = validate_closed_mesh(vertices, faces)
     except MeshError:
-        def close(roi):
-            # The closure module validates topology, welds exact duplicates and checks
-            # the filled surface before it can be used by insertion and guide CAD.
-            actual = params
-            if params.backend == "auto" and ios_close.vtk_available():
-                actual = replace(params, backend="vtk")
-            try:
-                v, f, report = ios_close.close_open_scan(vertices, faces, params=actual, crop_roi=roi)
-            except ios_close.IOSCloseError:
-                if actual is params:
-                    raise
-                v, f, report = ios_close.close_open_scan(vertices, faces, params=params, crop_roi=roi)
-                return v, f, {**report.as_dict(), "vtk_retry_used": True}
-            return v, f, report.as_dict()
-
         if crop_roi is not None:
-            v, f, rep = close(crop_roi)
+            v, f, rep = _close_scan(vertices, faces, params, crop_roi)
             rep["crop"] = {"status": "ESTIMATED", "trigger": "supplied_roi", "provenance": "caller",
                            "requires_doctor_confirmation": True}
             return v, f, rep
         try:
-            return close(None)
+            return _close_scan(vertices, faces, params)
         except ios_close.IOSCloseError as exc:
             if auto_crop is None or ios_crop_mod.FLAT_BASE_MARKER not in str(exc):
                 raise
-            roi, prov = auto_crop()
-            v, f, rep = close(roi)
-            rep["crop"] = prov
+            candidates, provenance = auto_crop(vertices, faces)
+            v, f, rep, roi, attempts = ios_crop_mod.close_with_crop_search(
+                candidates, lambda r: _close_scan(vertices, faces, params, r, strict_cut=True))
+            rep["crop"] = {**provenance(roi), "attempts": attempts}
             rep["no_crop_failure"] = str(exc)
             return v, f, rep
     return v, f, {
@@ -190,6 +196,9 @@ def run_guide_pipeline(
     auto_ios_crop: bool = True,
     ios_crop_preset_path: Optional[Path] = None,
     footprint_extension_mm: Optional[float] = None,
+    prepared_scan: Optional[Tuple[Any, Any, dict]] = None,
+    extra_metadata: Optional[dict] = None,
+    extra_timings_s: Optional[dict] = None,
 ) -> GuidePipelineResult:
     """Close the IOS, check insertion, build the guide and export into a new directory.
 
@@ -248,13 +257,16 @@ def run_guide_pipeline(
         if auto_ios_crop and ios_crop is None:
             crop_dir = insertion_search.center_direction_lps if insertion_search is not None else insertion_direction
 
-            def auto_crop():
+            def auto_crop(vs, fs):
                 cp = ios_crop_mod.load_crop_preset(ios_crop_preset_path)
-                roi = ios_crop_mod.derive_crop_roi(
-                    crop_dir, points, [p.platform_lps for p in placements], preset=cp)
-                return roi, ios_crop_mod.crop_provenance(roi, cp, "no_crop_flat_base_failure")
+                cands = ios_crop_mod.crop_candidates(
+                    -np.asarray(crop_dir, dtype=np.float64), points, cp, vs, fs, [p.platform_lps for p in placements])
+                return cands, (lambda roi: ios_crop_mod.crop_provenance(roi, cp, "no_crop_flat_base_failure"))
 
-        v, f, close_report = _prepare_scan(vertices, faces, close_params, ios_crop, auto_crop)
+        if prepared_scan is not None:       # A11-20: lưới đã đóng sẵn bởi plan_research_guide (cùng đường crop)
+            v, f, close_report = prepared_scan
+        else:
+            v, f, close_report = _prepare_scan(vertices, faces, close_params, ios_crop, auto_crop)
         timings = {"ios_close": perf_counter() - t0}
 
         stage = "Kiểm hướng lắp"
@@ -292,13 +304,33 @@ def run_guide_pipeline(
                 start_index=auto_windows.start_index, up_axis_lps=check.direction,
             )
             windows = generated.windows
-        guide = build_guide_with_windows(
-            v, f, footprint=footprint, sleeves=placements, seats=tuple(s.seat for s in sleeves),
-            windows=windows, thickness_mm=thickness_mm, offset_mm=offset_mm,
-            spacing_mm=settings.spacing_mm, bore_gap_mm=preset.value("guide.tube_gap_g_mm"),
-            undercut=settings.undercut_mode, axis_unit_tol=settings.axis_unit_tol,
-            max_grid_bound_fraction=settings.max_grid_bound_fraction, iso_method=iso_method,
-        )
+        def build(final_opening: bool):
+            return build_guide_with_windows(
+                v, f, footprint=footprint, sleeves=placements, seats=tuple(s.seat for s in sleeves),
+                windows=windows, thickness_mm=thickness_mm, offset_mm=offset_mm,
+                spacing_mm=settings.spacing_mm, bore_gap_mm=preset.value("guide.tube_gap_g_mm"),
+                undercut=settings.undercut_mode, axis_unit_tol=settings.axis_unit_tol,
+                max_grid_bound_fraction=settings.max_grid_bound_fraction, iso_method=iso_method,
+                **({"opening_radius_mm": default_opening_radius(thickness_mm, settings.spacing_mm), "final_opening": final_opening}
+                   if settings.thin_opening else {}),
+            )
+
+        opening_attempts: List[Dict[str, Any]] = []
+        if settings.thin_opening:
+            # Quét cấu hình mở (K28): mở cả trường cuối trước (loại nêm đáy ống/vành lỗ), rồi chỉ mở vỏ; cấu hình đầu tiên qua MỌI cổng của guide_body thắng.
+            # Cổng không đổi; không cấu hình nào qua -> lỗi của cấu hình cuối (fail closed).
+            guide = None
+            for mode in (True, False):
+                try:
+                    guide = build(mode)
+                    opening_attempts.append({"final_opening": mode, "ok": True})
+                    break
+                except GuideError as exc:
+                    opening_attempts.append({"final_opening": mode, "ok": False, "reason": str(exc)[:120]})
+                    if not mode:
+                        raise
+        else:
+            guide = build(True)
         timings["build"] = guide.timings_s["total"]
         metadata = {
             "label": mesh_io.STL_RESEARCH_LABEL,
@@ -315,6 +347,9 @@ def run_guide_pipeline(
             "insertion": {**asdict(check), "eps_mm": float(settings.insertion_eps_mm)},
             "insertion_search_tilt_deg": None if search is None else search.tilt_deg,
             "iso_method": guide.body.checks["iso_method"],
+            "thin_opening": guide.body.checks.get("thin_opening"),
+            "opening_attempts": opening_attempts,
+            "min_thickness_mm": guide.body.checks["min_thickness_mm"],
             "guide_parameters": guide.body.params,
             "axis_unit_tol": guide.body.checks["axis_unit_tol"],
             "max_grid_bound_fraction": guide.body.checks["max_grid_bound_fraction"],
@@ -325,6 +360,10 @@ def run_guide_pipeline(
             },
             "timings_s": timings,
         }
+        if extra_metadata:
+            metadata.update(extra_metadata)
+        if extra_timings_s:
+            timings.update({k: float(x) for k, x in extra_timings_s.items()})
         stage = "Xuất STL và metadata"
         return _export(output_dir, guide, metadata, started)
     except (GuideError, FrameError, MeshError, mesh_io.MeshIOError, ValueError, TypeError, OSError) as exc:
@@ -494,10 +533,15 @@ def footprint_with_levels(site: ArchSite, ios_vertices_lps: Any, shell_mm: float
         # mặt cắt crop (nắp phẳng) tại độ cao crop_cap_h: mặt phẳng apical của lăng trụ nằm PHÍA TRÊN nắp quá bề dày vỏ, để
         # (i) không cắt tấm vỏ nằm ngang trên nắp (nêm mỏng), (ii) cắt vuông góc qua thân răng thẳng đứng (hở đáy, một mảnh)
         h_apical = float(crop_cap_h) + shell_mm + params.apical_margin_mm
+        # ca thật: mô phẳng trong footprint chỉ cao hơn nắp vài mm (< bề dày vỏ + biên) thì mặt apical ở trên sẽ nằm TRÊN bề mặt nhai và loại cả vỏ;
+        # hạ mặt apical xuống ``h_occ - biên`` (vẫn trên tấm vỏ phía đáy nắp; nêm mỏng do cắt xiên đã có phép mở hình thái xử lý)
+        if h_apical > h_occ - 0.25 * shell_mm:          # chỉ khi mặt apical sát/trên bề mặt nhai (sống hàm thấp); ca sống hàm cao giữ công thức A11-13
+            h_apical = h_occ - 0.5 * shell_mm
+        h_apical = max(h_apical, float(crop_cap_h) - 0.2 * shell_mm)   # không hạ sát/ dưới tấm vỏ đáy nắp (nằm ở [cap - shell - ..., cap - offset])
     else:
         h_apical = float(hh[inside].min()) - params.apical_margin_mm
     h_mouth = max(h_mouth, h_apical + 2.0 * shell_mm)   # pipeline yêu cầu nửa chiều cao >= bề dày vỏ
-    mid, ext = 0.5 * (h_mouth + h_apical), 0.5 * (h_mouth - h_apical)
+    mid, ext = 0.5 * (h_mouth + h_apical), max(0.5 * (h_mouth - h_apical), float(shell_mm))   # max: sai số làm tròn không được kéo ext dưới shell_mm
     base_h = site.height_of(site.footprint_points_lps)       # đưa độ cao các điểm về ``mid``
     pts = site.footprint_points_lps + (mid - base_h)[:, None] * site.up_lps
     return pts, float(ext), {"crop_cap_h": crop_cap_h, "occlusal_extreme_h": h_occ, "mouth_end_h": h_mouth, "apical_end_h": h_apical,
@@ -515,6 +559,177 @@ def research_crop(site: ArchSite, footprint_points_lps: Any, ios_vertices_lps: A
         roi = replace(roi, depth_mm=float(depth_mm))
     _, level = ios_close._roi_cut_level(np.asarray(ios_vertices_lps, dtype=np.float64), np.asarray(ios_faces, dtype=np.int64), roi)
     return roi, float(level - site.center_lps @ site.up_lps), {**ios_crop_mod.crop_provenance(roi, cp, "research_site_crop"), "depth_override": depth_mm is not None}
+
+
+def crop_cap_height(site: ArchSite, roi: ios_close.CropROI, ios_vertices_lps: Any, ios_faces: Any,
+                    closed_vertices_lps: Any = None) -> float:
+    """Độ cao CAO NHẤT (dọc ``site.up_lps``, gốc ``site.center_lps``) của NẮP crop nằm trong đa giác footprint.
+
+    Mặt cắt vuông góc ``site.up_lps`` -> hằng số (như :func:`research_crop`). Mặt cắt theo trục vành hở (nghiêng tới ~16 độ so với trục
+    nhai, K28) -> độ cao đổi theo vị trí: lấy đỉnh nắp (đỉnh của lưới đã đóng nằm trên mặt phẳng cắt) bên trong đa giác, để mặt apical của
+    lăng trụ nằm phía trên mọi chỗ của nắp. Không có đỉnh nắp trong đa giác -> độ cao mặt phẳng tại tâm khe."""
+    from ivn.insertion import _point_in_polygon
+
+    V = np.asarray(ios_vertices_lps, dtype=np.float64)
+    n, level = ios_close._roi_cut_level(V, np.asarray(ios_faces, dtype=np.int64), roi)
+    u = site.up_lps
+    denom = float(n @ u)
+    if denom <= 1e-6:
+        raise GuidePipelineError("mặt cắt crop song song hướng nhai: không đặt được mặt apical của footprint")
+    if closed_vertices_lps is not None:
+        C = np.asarray(closed_vertices_lps, dtype=np.float64)
+        C = C[np.abs(C @ n - level) < 1e-5]
+        if len(C):
+            e1, e2 = _basis(u)
+            rel = C - site.center_lps
+            P = site.footprint_points_lps - site.center_lps
+            inside = _point_in_polygon(np.column_stack([rel @ e1, rel @ e2]), np.column_stack([P @ e1, P @ e2]))
+            if inside.any():
+                return float(site.height_of(C[inside]).max())
+    t = (level - site.center_lps @ n) / denom             # tại tâm khe: n.(c + t u) = level
+    return float(t)
+
+
+@dataclass(frozen=True)
+class ResearchClosure:
+    """Kết quả :func:`close_research_scan`: lưới đóng + mặt cắt thắng + khe/footprint khớp mặt cắt đó (ESTIMATED)."""
+
+    vertices: np.ndarray
+    faces: np.ndarray
+    report: dict
+    roi: ios_close.CropROI
+    site: ArchSite                     # khung nhai của ứng viên thắng (trục nhai CBCT, hoặc trục vành hở của scan)
+    cap_h: float
+    footprint_points_lps: np.ndarray
+    extension_mm: float
+    levels: dict
+    attempts: list
+
+
+def close_research_scan(site_factory, up_lps: Any, ios_vertices_lps: Any, ios_faces: Any, shell_mm: float, params: ArchSiteParams, *,
+                        close_preset_path: Optional[Path] = None, crop_preset_path: Optional[Path] = None) -> ResearchClosure:
+    """Một đường duy nhất cho ca thật (A11-20, K28): ``ios_crop.crop_plan`` (preset ``ios_crop_ivn``: quét độ sâu x pháp tuyến nhai/vành
+    hở) -> với mỗi ứng viên dựng lại khe/footprint trong khung nhai của nó (``site_factory(up) -> ArchSite``), đóng ``strict_cut``
+    (vòng cắt phải phẳng, đơn giản, không chạm vành hở) -> ứng viên đầu tiên 0 tự cắt thêm thắng -> footprint ``footprint_with_levels``
+    đặt trên nắp thật. Không ứng viên nào đạt -> ``GuidePipelineError`` (fail closed, kèm lý do từng lần).
+    Hướng lắp của máng PHẢI là ``-closure.site.up_lps`` (nắp vuông góc trục lắp)."""
+    V = np.asarray(ios_vertices_lps, dtype=np.float64)
+    F = np.asarray(ios_faces, dtype=np.int64)
+    cp_params = ios_close.load_preset(close_preset_path or ios_close.default_preset_path())
+    cp = ios_crop_mod.load_crop_preset(crop_preset_path)
+    plan = ios_crop_mod.crop_plan(up_lps, cp, V, F)
+    sites: dict = {}
+    cands = []
+    for label, nrm, depth in plan:
+        key = tuple(np.round(nrm, 9))
+        if key not in sites:
+            sites[key] = site_factory(nrm)
+        st = sites[key]
+        pts = np.vstack([st.footprint_points_lps, st.center_lps[None, :]])
+        roi = replace(ios_crop_mod.derive_crop_roi(-nrm, pts, None, preset=cp), depth_mm=depth)
+        cands.append((label, (roi, st)))
+    def close_candidate(it):
+        roi_, st_ = it
+        # Nắp crop phải nằm DƯỚI mô quanh khe ít nhất ``apical_margin_mm``: nếu mặt phẳng cắt cao tới mức xóa luôn mô/răng quanh vị trí implant (mô ở đây thấp
+        # hơn đỉnh răng kề trong ROI) thì máng không còn gì để ôm và ống sleeve đứng lơ lửng (thân 2 mảnh). Kiểm trước khi đóng (rẻ), thử độ sâu khác.
+        n_, level_ = ios_close._roi_cut_level(V, F, roi_)
+        near = st_.radial_of(V) <= params.occlusal_radius_mm
+        surf = float((V[near] @ n_).max()) if near.any() else -np.inf
+        clear = surf - level_
+        if not clear >= params.apical_margin_mm:
+            raise ios_close.IOSCloseError(f"nắp crop chỉ thấp hơn mô quanh khe {max(clear, 0.0):.1f} mm < {params.apical_margin_mm:.1f} mm")
+        return _close_scan(V, F, cp_params, roi_, strict_cut=True)
+
+    try:
+        v, f, rep, (roi, st), attempts = ios_crop_mod.close_with_crop_search(cands, close_candidate)
+    except ios_close.IOSCloseError as exc:
+        raise GuidePipelineError(f"Đóng lưới IOS có crop — {exc}") from exc
+    cap_h = crop_cap_height(st, roi, V, F, v)
+    pts, ext, levels = footprint_with_levels(st, V, shell_mm, params, crop_cap_h=cap_h)
+    prov = {**ios_crop_mod.crop_provenance(roi, cp, "research_site_crop"), "attempts": attempts, "cap_h_mm": cap_h,
+            "plane_normal_source": attempts[-1]["candidate"].split("@")[0]}
+    return ResearchClosure(v, f, {**rep, "crop": prov}, roi, st, cap_h, pts, ext, levels, attempts)
+
+
+def site_from_pose(teeth_points_lps: Any, params: ArchSiteParams, up: Any, platform_lps: Any) -> ArchSite:
+    """Khe/footprint quanh VỊ TRÍ IMPLANT do bác sĩ đặt (platform) thay vì tự tìm khe: cùng khung góc quanh cung và cùng đường viền
+    hai cung đồng tâm như :func:`find_arch_site`; nửa khe = đường kính implant / 2 + ``arch_margin_mm`` (độ rộng khe = đường kính).
+    ESTIMATED: bác sĩ phải xác nhận đường viền."""
+    P = np.asarray(teeth_points_lps, dtype=np.float64)
+    if P.ndim != 2 or P.shape[1] != 3 or len(P) < 1000 or not np.all(np.isfinite(P)):
+        raise GuidePipelineError("Điểm răng cần (N>=1000, 3) hữu hạn")
+    up = np.asarray(up, dtype=np.float64)
+    up = up / np.linalg.norm(up)
+    plat = np.asarray(platform_lps, dtype=np.float64).reshape(3)
+    e1, e2 = _basis(up)
+    cen3 = P.mean(axis=0)
+    d = plat - cen3
+    a, b = float(d @ e1), float(d @ e2)
+    r_g = math.hypot(a, b)
+    if r_g < 5.0:
+        raise GuidePipelineError("Vị trí implant quá gần tâm cung hàm: không dựng được footprint theo cung")
+    th_g = math.degrees(math.atan2(a, b))
+    gap_w = float(params.implant_diameter_mm)
+    half = 0.5 * math.degrees(gap_w / r_g) + math.degrees(params.arch_margin_mm / r_g)
+    ths = np.arange(th_g - half, th_g + half + 1e-9, params.arc_step_deg)
+    if len(ths) < 3:
+        raise GuidePipelineError("Footprint quá ngắn")
+    ang = np.radians(ths)
+    ro, ri = r_g + params.band_half_width_mm, max(r_g - params.band_half_width_mm, 1.0)
+
+    def ring(r, angs):
+        return cen3 + r * (np.sin(angs)[:, None] * e1 + np.cos(angs)[:, None] * e2)
+
+    poly = np.vstack([ring(ro, ang), ring(ri, ang[::-1])])
+    center = cen3 + r_g * (math.sin(math.radians(th_g)) * e1 + math.cos(math.radians(th_g)) * e2)
+    return ArchSite(center, up, float(th_g), float(r_g), gap_w, poly,
+                    label="ESTIMATED / RESEARCH ONLY: footprint quanh vị trí implant do bác sĩ đặt/kéo, cần bác sĩ xác nhận")
+
+
+def _pose_tissue_along(pose_platform_lps: Any, pose_axis_lps: Any, ios_vertices_lps: Any, params: ArchSiteParams):
+    """``(platform, axis_đơn_vị, tissue)``: ``tissue`` = độ dài dọc trục (về phía miệng) từ platform tới điểm IOS cao nhất trong ống bán kính
+    ``occlusal_radius_mm`` quanh trục implant (mô/răng che trục)."""
+    axis = np.asarray(pose_axis_lps, dtype=np.float64).reshape(3)
+    n = float(np.linalg.norm(axis))
+    if not math.isfinite(n) or n <= 0.0:
+        raise GuidePipelineError("Trục implant cần vector khác 0")
+    axis = axis / n
+    plat = np.asarray(pose_platform_lps, dtype=np.float64).reshape(3)
+    V = np.asarray(ios_vertices_lps, dtype=np.float64)
+    rel = V - plat
+    along = rel @ (-axis)                                   # dọc trục về phía miệng
+    rad = np.linalg.norm(rel - (rel @ axis)[:, None] * axis, axis=1)
+    near = (rad <= params.occlusal_radius_mm) & (along > -2.0)
+    if not near.any():
+        raise GuidePipelineError("Không có đỉnh IOS quanh trục implant (vị trí có nằm trong vùng quét?)")
+    tissue = float(along[near].max())
+    if not math.isfinite(tissue) or tissue < 0:
+        raise GuidePipelineError("Platform nằm phía miệng của đường bao IOS: kiểm lại vị trí implant")
+    return plat, axis, tissue
+
+
+def axis_point_at_surface(pose_platform_lps: Any, pose_axis_lps: Any, ios_vertices_lps: Any, params: ArchSiteParams) -> np.ndarray:
+    """Điểm trên TRỤC implant ở mức mô/răng (:func:`_pose_tissue_along`). Footprint/khe phải đặt quanh điểm này chứ không phải quanh platform: trục
+    nghiêng so với hướng lắp (tới ~16 độ ở hàm dưới, K28) nên ở mức mô ống sleeve lệch ngang vài mm khỏi hình chiếu của platform."""
+    plat, axis, tissue = _pose_tissue_along(pose_platform_lps, pose_axis_lps, ios_vertices_lps, params)
+    return plat + tissue * (-axis)
+
+
+def sleeve_input_for_pose(pose_platform_lps: Any, pose_axis_lps: Any, diameter_mm: float, length_mm: float,
+                          ios_vertices_lps: Any, params: ArchSiteParams, guide_preset_path: Optional[Path] = None) -> "SleeveInput":
+    """Sleeve cho pose implant TÙY Ý của bác sĩ (``axis`` = platform -> chóp): đáy ống ngay phía miệng đường bao IOS cao nhất (dọc trục
+    implant) trong ống bán kính ``occlusal_radius_mm`` quanh trục; kích thước ống/hốc theo BSR như :func:`research_sleeve_input`."""
+    plat, axis, tissue = _pose_tissue_along(pose_platform_lps, pose_axis_lps, ios_vertices_lps, params)
+    plan = ImplantPlan("standard", float(diameter_mm), float(length_mm), tuple(float(x) for x in plat),
+                       tuple(float(x) for x in axis), "none")
+    preset = load_guide_preset(guide_preset_path)
+    g, lip, wall = (preset.value("guide.tube_gap_g_mm"), preset.value("guide.lip_width_mm"),
+                    preset.value("guide.sw_tube_wall_mm"))
+    seat = seat_spec_bsr(params.sleeve_seat_mm, params.sleeve_channel_mm, g, lip, opening_side="coronal",
+                         shoulder_from_bottom_mm=params.seat_shoulder_mm)
+    outer = seat.seat_diameter_mm + 2.0 * wall
+    sleeve = SleeveSpec(params.sleeve_channel_mm, outer, params.sleeve_height_mm, tissue + params.sleeve_occlusal_gap_mm)
+    return SleeveInput(plan, sleeve, seat)
 
 
 def bone_crest_height(mask: Any, affine_lps: Any, site: ArchSite, window_mm: float) -> float:
@@ -561,3 +776,58 @@ def research_sleeve_input(site: ArchSite, crest_h: float, occlusal_h: float, par
     outer = seat.seat_diameter_mm + 2.0 * wall          # thành ống >= sw_tube_wall (BSR): đạt cổng độ dày thân
     sleeve = SleeveSpec(params.sleeve_channel_mm, outer, params.sleeve_height_mm, tissue + params.sleeve_occlusal_gap_mm)
     return SleeveInput(plan, sleeve, seat)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# A11-20: máng từ vị trí implant do bác sĩ đặt/kéo (ESTIMATED / RESEARCH ONLY, không ngụ ý duyệt)
+# --------------------------------------------------------------------------------------------------------------------
+
+POSE_LABEL = ("ESTIMATED / RESEARCH ONLY: máng dựng từ vị trí implant bác sĩ đặt/kéo trên ca thật; footprint, sleeve, crop IOS và ghép IOS-CBCT "
+              "đều ước lượng, CHƯA được duyệt, KHÔNG dùng lâm sàng")
+
+
+def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axis_lps: Any, diameter_mm: float, length_mm: float,
+                        teeth_points_lps: Any, jaw: str, output_dir: Path, max_undercut_fraction: float = 0.5,
+                        insertion_eps_mm: float = 0.05, spacing_mm: float = 0.23, site_params: Optional[ArchSiteParams] = None,
+                        thin_opening: bool = True, iso_method: Optional[str] = None,
+                        crop_preset_path: Optional[Path] = None, guide_preset_path: Optional[Path] = None) -> GuidePipelineResult:
+    """Đường dựng máng từ pose implant của bác sĩ (``platform -> chóp`` = ``axis_lps``) + IOS ĐÃ ĐĂNG KÝ (LPS của CBCT) + điểm bề mặt răng CBCT.
+
+    ``occlusal_axis`` (PCA) -> ``close_research_scan`` (cùng đường crop ``ios_crop``, quét độ sâu/pháp tuyến, nắp phẳng chỉ khi vòng cắt đơn giản và
+    0 tự cắt thêm) -> ``site_from_pose`` + ``footprint_with_levels`` quanh pose -> sleeve theo trục implant -> ``run_guide_pipeline`` với mở hình thái
+    (``thin_opening``). Hướng lắp = ``-up`` của mặt cắt thắng. Mọi cổng an toàn của ``guide_body`` (thân mỏng, khe hở, lỗ khoan, kín/một mảnh)
+    và cổng undercut giữ nguyên; thất bại -> ``GuidePipelineError`` (không xuất STL)."""
+    from time import perf_counter as clock
+
+    t0 = clock()
+    prm = site_params or default_arch_site_params()
+    preset = load_guide_preset(guide_preset_path)
+    shell_mm = float(preset.value("guide.thickness_mm")) + float(preset.value("guide.offset_mm"))
+    V = np.asarray(vertices_lps, dtype=np.float64)
+    F = np.asarray(faces, dtype=np.int64)
+    try:
+        up = occlusal_axis(teeth_points_lps, jaw)
+        q_surface = axis_point_at_surface(platform_lps, axis_lps, V, prm)
+        closure = close_research_scan(lambda u: site_from_pose(teeth_points_lps, prm, u, q_surface), up, V, F, shell_mm, prm,
+                                      crop_preset_path=crop_preset_path)
+        sleeve = sleeve_input_for_pose(platform_lps, axis_lps, diameter_mm, length_mm, V, prm, guide_preset_path)
+    except (GuideError, FrameError, MeshError, ValueError) as exc:
+        if isinstance(exc, GuidePipelineError):
+            raise
+        raise GuidePipelineError(f"Chuẩn bị máng từ pose — {exc}") from exc
+    t_prep = clock() - t0
+    settings = GuidePipelineSettings(jaw, max_undercut_fraction, insertion_eps_mm, spacing_mm, 1e-6, 1.0, thin_opening=thin_opening)
+    meta = {
+        "label_pose": POSE_LABEL, "pose_source": "doctor_placed_or_dragged", "pose_status": "ESTIMATED",
+        "approval_implied": False,
+        "arch_site": {"theta_deg": closure.site.theta_deg, "radius_mm": closure.site.radius_mm, "up_lps": closure.site.up_lps.tolist(),
+                      "label": closure.site.label, "levels": closure.levels, "cap_h_mm": closure.cap_h},
+        "crop_attempts": closure.attempts,
+        "site_params": asdict(prm),
+    }
+    return run_guide_pipeline(
+        V, F, footprint_points_lps=closure.footprint_points_lps, sleeves=(sleeve,), settings=settings, output_dir=output_dir,
+        insertion_direction=tuple(-closure.site.up_lps), footprint_extension_mm=closure.extension_mm, iso_method=iso_method,
+        prepared_scan=(closure.vertices, closure.faces, closure.report), extra_metadata=meta,
+        extra_timings_s={"research_prepare": t_prep}, guide_preset_path=guide_preset_path,
+    )

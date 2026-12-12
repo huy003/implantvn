@@ -2,9 +2,14 @@
   "preset_source": "ivn_default",
   "requires_doctor_confirmation": true,
   "status": "ESTIMATED",
-  "note": "Khong tim thay gia tri crop/do sau trong docs/knowledge hay ~/Desktop/blue/x/kb (BSR chi nhan Holes Closing Tool). Gia tri IVN tu thu tren 2 scan IOS that (A11-10/A11-13); bac si/Owner chinh va xac nhan.",
+  "note": "Khong tim thay gia tri crop/do sau trong docs/knowledge hay ~/Desktop/blue/x/kb (BSR chi nhan Holes Closing Tool). Gia tri IVN tu thu tren 2 scan IOS that (A11-10/A11-13); bac si/Owner chinh va xac nhan. A11-20: depth_sweep_mm = khoang thu khi mat cat cham vanh ho/tu cat (ivn_default, cung nhan ESTIMATED).",
   "depth_mm": 6.3,
   "height_window_buffer_mm": 12.0,
   "lateral_buffer_mm": 15.0,
-  "lateral_crop": true
+  "lateral_crop": true,
+  "depth_sweep_mm": {
+    "min": 4.0,
+    "max": 10.0,
+    "step": 1.0
+  }
 }
