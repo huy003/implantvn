@@ -1,6 +1,6 @@
 # AGENTS.md — Luật cho mọi AI agent làm việc trong repo ImplantVN
 
-> Đọc theo thứ tự TRƯỚC khi viết dòng code đầu tiên: `PROJECT_CONTEXT.md` → file này → `ENVIRONMENT.md` → `docs/PARITY_BACKLOG.md` → `docs/research/BSR_OSS_EXHAUSTION_TRACKER.json` → `scripts/check_wp_gate.py` → nguồn đối chiếu BSR (`/Users/dinhphuhuy/Desktop/blue`) + mã nguồn thật trong `~/Desktop/implant/opensource/` (`INDEX.md`) → `docs/ARCHITECTURE.md` / `CURRENT_STATE.md` → thư việc của mình. Vi phạm mục "Luật cứng" hoặc rớt `check_wp_gate.py` → Technical Lead từ chối/revert, không thương lượng.
+> Đọc theo thứ tự TRƯỚC khi viết dòng code đầu tiên: `PROJECT_CONTEXT.md` → file này → `ENVIRONMENT.md` → `docs/PARITY_BACKLOG.md` → `docs/research/BSR_OSS_EXHAUSTION_TRACKER.json` → `~/Desktop/implant/parity_audit/ALGORITHM_TRANSFER_MATRIX.csv` → `scripts/check_wp_gate.py` → nguồn đối chiếu BSR (`/Users/dinhphuhuy/Desktop/blue`: `x/kb/` → `x/tech/functions.sqlite` → `x/tools/output/` → `01_Original_Archive-004.7z`) + mã nguồn thật (`.rs`/`.py`/`.ts`) trong `~/Desktop/implant/opensource/` (`INDEX.md`) → `docs/ARCHITECTURE.md` / `CURRENT_STATE.md` → thư việc của mình. Vi phạm mục "Luật cứng", rớt `check_wp_gate.py`, hoặc tự nghiệm thu khi thiếu kiểm chéo độc lập → Technical Lead từ chối/revert, không thương lượng.
 > Dự án: prototype nội bộ hỗ trợ lập kế hoạch implant một răng, dùng dưới giám sát của chuyên gia. **Không dùng điều trị thật.**
 
 ## 1. Vai trò

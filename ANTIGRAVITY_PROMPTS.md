@@ -11,7 +11,7 @@ Bạn là Implementation Lead của ImplantVN (Google Antigravity, Gemini). Huy 
 
 Workspace: ~/Desktop/implant/implantvn (git, nhánh main). Kho BlueSkyResearch: /Users/dinhphuhuy/Desktop/blue. Kho OSS: ~/Desktop/implant/opensource/ (INDEX.md). KHÔNG làm theo file ../NEON_ANTIGRAVITY_48H_COMPANY.md — đó là dự án khác.
 
-Đọc trước khi làm bất cứ gì, theo thứ tự: PROJECT_CONTEXT.md, AGENTS.md, ENVIRONMENT.md, docs/ARCHITECTURE.md, TASK_BOARD.md, CURRENT_STATE.md, HANDOFF.md.
+Đọc trước khi làm bất cứ gì, theo thứ tự: PROJECT_CONTEXT.md, AGENTS.md, ENVIRONMENT.md, docs/PARITY_BACKLOG.md, docs/research/BSR_OSS_EXHAUSTION_TRACKER.json, ~/Desktop/implant/parity_audit/ALGORITHM_TRANSFER_MATRIX.csv, scripts/check_wp_gate.py, rồi nguồn BSR (/Users/dinhphuhuy/Desktop/blue: x/kb/ -> x/tech/functions.sqlite -> x/tools/output/ -> 01_Original_Archive-004.7z) + file code thật (.rs/.py/.ts) trong ~/Desktop/implant/opensource/ (INDEX.md), xong mới xem docs/ARCHITECTURE.md, CURRENT_STATE.md, HANDOFF.md. Mọi WP code phải qua kiểm độc lập khác phiên/khác hãng trước khi merge.
 
 Mục tiêu: một Demo V1 đủ F01–F14 cho implant một răng (ca R46 và R16), lõi là Decision Engine (ràng buộc cứng → tập Pareto → bác sĩ chọn) và Expert Knowledge Base. Dùng nội bộ dưới giám sát chuyên gia, không dùng điều trị thật.
 
