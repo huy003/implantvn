@@ -1,0 +1,69 @@
+[
+ {
+  "id": "R14-REG-TOOTH-ID-INIT",
+  "priority": "P1",
+  "title": "Khởi tạo đăng ký IOS-CBCT bằng tâm răng ghép theo mã số (>=3 cặp) và crop quanh răng",
+  "va": [
+   "0x140b6bb90",
+   "0x140b6fbb0",
+   "0x140b6f660"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3",
+  "clinical_effect": "Giảm nguy cơ khớp lệch một răng hoặc nhầm hàm",
+  "note": "Cần nguồn mã răng trên cả CBCT và IOS; ivn/reg_auto.py chưa dùng. Chỉ thêm ứng viên, giữ cổng QC; chưa có probe L4"
+ },
+ {
+  "id": "R14-REG-ROTATION-PENALTY",
+  "priority": "P2",
+  "title": "Phạt lệch xoay so với khởi tạo trong tối ưu đăng ký",
+  "va": [
+   "0x140b6a910",
+   "0x140b6b760",
+   "0x140e26340"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3 (phạt góc); L2 (Huber hướng)",
+  "clinical_effect": "Hạn chế tối ưu trượt khỏi tư thế đúng",
+  "note": "Ngưỡng quan sát 3 hoặc 15 độ; phải benchmark trên real_lower/real_upper trước khi dùng"
+ },
+ {
+  "id": "R14-PAIR-ANGLE-SCOPE",
+  "priority": "P2",
+  "title": "Chỉ kiểm góc giữa implant cùng hướng hàm và trong 100 mm",
+  "va": [
+   "0x140b2e640"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3",
+  "clinical_effect": "Tránh báo lỗi góc giả giữa implant hàm trên và hàm dưới",
+  "note": "multi_implant.py kiểm mọi cặp; undirected_axes không thay thế điều kiện này. Cần bác sĩ duyệt; không nới cổng âm thầm"
+ },
+ {
+  "id": "R14-GUIDE-OPEN-TUBE",
+  "priority": "P2",
+  "title": "Ống dẫn hở chữ C theo cửa góc (cửa sổ bên)",
+  "va": [
+   "0x140eb10a0",
+   "0x140df85f0"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3 (phân loại); 0x140df85f0 chưa đọc sâu",
+  "clinical_effect": "Đưa mũi khoan từ bên khi há miệng hạn chế",
+  "note": "guide_body.py chưa thấy tham số cửa góc"
+ },
+ {
+  "id": "R14-GUIDE-COMPONENT-FILTER",
+  "priority": "P3",
+  "title": "Lọc thành phần rời sau marching cubes (giữ lớn nhất, xóa <50% số mặt)",
+  "va": [
+   "0x140b585d0",
+   "0x140aa1210",
+   "0x140aa1c50"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3",
+  "clinical_effect": "STL máng không kèm mảnh rời",
+  "note": "guide_body.py dùng drop_thin_islands; có sẵn mesh_ops.remove_small_components. Nếu áp dụng phải báo số thành phần đã xóa"
+ }
+]
