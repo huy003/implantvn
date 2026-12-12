@@ -11,7 +11,8 @@ from ivn.decision.model import DecisionError, ImplantPlan
 from ivn.guide import GuideError, SleeveSpec
 from ivn.guide_body import SleeveSeatSpec, WindowSpec
 from ivn.ios_crop import provenance_text
-from ivn.guide_pipeline import GuidePipelineError, GuidePipelineSettings, SleeveInput
+from ivn.guide_pipeline import (GuidePipelineError, GuidePipelineSettings, POSE_LABEL, SleeveInput, default_arch_site_params,
+                                run_guide_from_pose)
 from ivn.guide_window import load_guide_preset, window_matrix
 
 from ..logic.guide_export_step import (
@@ -22,20 +23,29 @@ from ..logic.guide_export_step import (
 )
 
 EXPORT_BUTTON_TEXT = "Dựng & Xuất STL Máng (RESEARCH ONLY)"
+AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác sĩ đặt/kéo ở Bước 7 (ESTIMATED) + ghép IOS-CBCT tự động; "
+             "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
 
 
 class GuideExportPanel:
-    def __init__(self, session: Any) -> None:
+    def __init__(self, session: Any, ios_provider: Any = None, pose_provider: Any = None) -> None:
         import qt
         import slicer
 
         self.session = session
+        self.ios_provider = ios_provider          # A11-20: () -> model IOS đã ghép (reg_panel._model)
+        self.pose_provider = pose_provider        # A11-20: () -> EditPose hiện tại của editor Bước 7 (kể cả bản xem thử ESTIMATED)
+        self.output_dir_provider = None           # A11-20: () -> thư mục (probe/test không mở hộp thoại)
+        self.last_result: Any = None
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
         layout = qt.QVBoxLayout(self.widget)
         banner = qt.QLabel(STATUS_TEXT)
         banner.setWordWrap(True)
         layout.addWidget(banner)
+        note = qt.QLabel(AUTO_NOTE)
+        note.setWordWrap(True)
+        layout.addWidget(note)
         form = qt.QFormLayout()
         layout.addLayout(form)
 
@@ -125,10 +135,74 @@ class GuideExportPanel:
             )
         if self.session.plan_edit is not None:
             return self.session.plan_edit.current_pose.to_plan()
+        edit_pose = self.pose_provider() if self.pose_provider is not None else None
+        if edit_pose is not None:
+            return edit_pose.to_plan()
         pose = getattr(self.session.demo_bundle, "selected_implant", None)
         if pose is None:
             raise GuidePipelineError("Chọn trục implant thủ công hoặc dùng vị trí implant ở Bước 7")
         return EditPose.from_pose(pose).to_plan()
+
+    def _auto_mode(self) -> bool:
+        """Không chọn model/đường viền/trục thủ công và phiên có pose implant bác sĩ (editor Bước 7 hoặc mốc L8) -> đường tự động (A11-20)."""
+        if self.ios.currentNode() is not None or self.rim.currentNode() is not None or self.implant_axis.currentNode() is not None:
+            return False
+        if not self.session.is_real_case():
+            return False
+        if self.session.plan_edit is not None or getattr(self.session, "real_seed", None) is not None:
+            return True
+        return self.pose_provider is not None and self.pose_provider() is not None
+
+    def _opt(self, key: str, default: float) -> float:
+        field, _label = self.fields[key]
+        text = field.text.strip()
+        return default if not text else self._value(key)
+
+    def _export_from_pose(self, bundle: Any) -> None:
+        """Máng từ pose implant bác sĩ kéo + ghép IOS-CBCT tự động (A11-20, K28). Nhãn ESTIMATED / RESEARCH ONLY, không ngụ ý duyệt."""
+        import qt
+
+        from ..logic import reg_step
+
+        model = self.ios_provider() if self.ios_provider is not None else None
+        if model is None or model.GetParentTransformNode() is None:
+            raise GuidePipelineError("Chưa có model IOS đã ghép CBCT (chạy ghép IOS ở Bước 4): máng cần IOS trong hệ CBCT")
+        jaw = "lower" if bundle.pathway == "mandible" else "upper"
+        plan = self._implant_plan()
+        vertices, faces = mesh_from_model_node(model)
+        try:
+            teeth, _normals, _info = reg_step.teeth_target_from_bundle(bundle, reg_step.load_registration_preset())
+        except Exception as exc:  # noqa: BLE001 - fail closed: không có răng CBCT thì không dựng khung nhai
+            raise GuidePipelineError(f"Không lấy được bề mặt răng CBCT — {exc}") from exc
+        if self.output_dir_provider is not None:
+            folder = self.output_dir_provider()
+        else:
+            folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
+        if not folder:
+            return
+        output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
+        self.status.setText("Đang dựng máng từ vị trí implant (ESTIMATED)…")
+        qt.QApplication.processEvents()
+        defaults = default_arch_site_params()
+        result = run_guide_from_pose(
+            vertices, faces, platform_lps=plan.platform_lps, axis_lps=plan.axis_lps, diameter_mm=plan.diameter_mm,
+            length_mm=plan.length_mm, teeth_points_lps=teeth, jaw=jaw, output_dir=output_dir,
+            max_undercut_fraction=self._opt("undercut", 0.5), insertion_eps_mm=self._opt("eps", 0.05),
+            spacing_mm=self._opt("spacing", 0.23), site_params=defaults,
+        )
+        self.step.last_result = self.last_result = result
+        md = result.metadata
+        crop = (md.get("ios_close") or {}).get("crop")
+        tm = md["timings_s"]
+        lines = [STATUS_TEXT, POSE_LABEL,
+                 "Đã xuất trong %.1f giây (chuẩn bị %.1f, kiểm hướng lắp %.1f, dựng thân %.1f)" % (
+                     tm["total"], tm.get("research_prepare", 0.0), tm.get("insertion", 0.0), tm.get("build", 0.0)),
+                 "Độ dày tối thiểu đo %.2f mm (yêu cầu %.1f mm)" % (md.get("min_thickness_mm", float("nan")),
+                                                                    md["guide_parameters"]["thickness_mm"])]
+        if crop:
+            lines.append(provenance_text(crop))
+        lines.append(str(result.stl_path))
+        self.status.setText("\n".join(lines))
 
     def _on_export(self) -> None:
         import qt
@@ -141,6 +215,9 @@ class GuideExportPanel:
             bundle = self.session.demo_bundle
             if bundle is None:
                 raise GuidePipelineError("Cần nạp ca để xác định hàm trên hay hàm dưới")
+            if self._auto_mode():
+                self._export_from_pose(bundle)
+                return
             opening = {1: "coronal", 2: "apical"}.get(self.opening_side.currentIndex)
             if opening is None:
                 raise GuidePipelineError("Cần chọn phía mở hốc sleeve")
@@ -180,14 +257,14 @@ class GuideExportPanel:
                 lines.append(provenance_text(crop))      # A11-13: nguồn gốc crop IOS (ESTIMATED, cần bác sĩ xác nhận)
             lines.append(str(result.stl_path))
             self.status.setText("\n".join(lines))
-        except (DecisionError, GuideError, ValueError, OSError) as exc:
+        except (DecisionError, GuideError, ValueError, OSError) as exc:        # GuidePipelineError là GuideError
             self.status.setText(f"Xuất STL thất bại — {exc}")
         finally:
             self.export_button.setEnabled(True)
 
 
-def attach_guide_export_panel(layout: Any, session: Any) -> GuideExportPanel:
+def attach_guide_export_panel(layout: Any, session: Any, ios_provider: Any = None, pose_provider: Any = None) -> GuideExportPanel:
     """Attach at Step 7 using `attach_guide_export_panel(layout, session)`."""
-    panel = GuideExportPanel(session)
+    panel = GuideExportPanel(session, ios_provider, pose_provider)
     layout.addWidget(panel.widget)
     return panel

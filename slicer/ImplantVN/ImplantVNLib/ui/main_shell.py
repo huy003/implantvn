@@ -370,7 +370,9 @@ class ImplantVNShellView:
             layout.addWidget(self.guide_window_panel.widget)
             from .guide_export_panel import attach_guide_export_panel  # A10-06: luồng máng đầu-cuối -> STL (nháp)
 
-            self.guide_export_panel = attach_guide_export_panel(layout, self.session)
+            self.guide_export_panel = attach_guide_export_panel(
+                layout, self.session, ios_provider=lambda: getattr(getattr(self, "reg_panel", None), "_model", None),
+                pose_provider=lambda: getattr(getattr(getattr(self, "implant_edit_panel", None), "editor", None), "current_pose", None))
         if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
             from .canal_panel import attach_canal_panel
 

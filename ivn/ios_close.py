@@ -625,6 +625,19 @@ def _merge_holes(outer_xy: np.ndarray, holes_xy: List[np.ndarray]) -> Tuple[np.n
     return xy, idx
 
 
+CROP_MIXED_MARKER = "mặt cắt chạm vành hở"
+CROP_NONSIMPLE_MARKER = "vòng cắt không đơn giản"
+
+
+def _plane_axes(normal: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Cùng cặp trục 2D với ``_cap_planar_loops`` (kiểm đơn giản trước khi cắt tai)."""
+    a_ = np.cross(normal, np.array([1.0, 0.0, 0.0]))
+    if float(np.linalg.norm(a_)) < 1e-6:
+        a_ = np.cross(normal, np.array([0.0, 1.0, 0.0]))
+    a_ /= float(np.linalg.norm(a_))
+    return a_, np.cross(normal, a_)
+
+
 def _cap_planar_loops(v: np.ndarray, f: np.ndarray, loops: List[np.ndarray], normal: np.ndarray) -> np.ndarray:
     """Nắp phẳng cho các vòng cùng nằm trên một mặt phẳng; vòng nằm trong vòng khác (ngược chiều) là lỗ."""
     a_ = np.cross(normal, np.array([1.0, 0.0, 0.0]))
@@ -795,8 +808,14 @@ def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
     return chi, vol
 
 
-def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optional[CropROI] = None) -> Tuple[np.ndarray, np.ndarray, IOSCloseReport]:
-    """Đóng mesh hở thành mesh kín đa tạp. Trả ``(V_out, F_out, report)``; ``report.status == "ESTIMATED"``."""
+def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optional[CropROI] = None,
+                    strict_cut: bool = False) -> Tuple[np.ndarray, np.ndarray, IOSCloseReport]:
+    """Đóng mesh hở thành mesh kín đa tạp. Trả ``(V_out, F_out, report)``; ``report.status == "ESTIMATED"``.
+
+    ``strict_cut`` (A11-20, chỉ có nghĩa khi có ``crop_roi``): mỗi vòng biên LỚN sau một nhát cắt phải nằm trọn trên mặt phẳng cắt
+    (nếu không, mặt cắt chạm vành hở của scan: vòng hỗn hợp không nắp phẳng được => nắp/đùn đáy sinh hàng nghìn cặp tự cắt);
+    vi phạm -> ``IOSCloseError`` chứa ``CROP_MIXED_MARKER`` ngay (~1 s) thay vì chạy tới kiểm tự cắt (10-40 s). Vòng phẳng không đơn giản
+    trong mặt phẳng luôn bị từ chối (``CROP_NONSIMPLE_MARKER``) trước khi cắt tai."""
     if not isinstance(params, IOSCloseParams):
         raise IOSCloseError("params: cần IOSCloseParams")
     _check_params(params)
@@ -821,9 +840,21 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
         n_capped = 0
 
         def _cap_plane(v, f, nrm, lev):
-            lps = [lp for lp in boundary_loops(f, v.shape[0]) if float(np.abs(v[lp] @ nrm - lev).max()) < 1e-6]
+            lps = []
+            for lp in boundary_loops(f, v.shape[0]):
+                if float(np.abs(v[lp] @ nrm - lev).max()) < 1e-6:
+                    lps.append(lp)
+                elif strict_cut and _loop_diameter(v, lp) > params.max_hole_diameter_mm:
+                    raise IOSCloseError(
+                        f"{CROP_MIXED_MARKER}: vòng biên {len(lp)} đỉnh (đường kính {_loop_diameter(v, lp):.1f} mm) không nằm trọn "
+                        f"trên mặt phẳng cắt (lệch tới {float(np.abs(v[lp] @ nrm - lev).max()):.2f} mm)")
             if not lps:
                 return f, 0
+            a2, b2 = _plane_axes(nrm)
+            for lp in lps:
+                nx = _polygon_crossings(np.stack([v[lp] @ a2, v[lp] @ b2], axis=1))
+                if nx:
+                    raise IOSCloseError(f"{CROP_NONSIMPLE_MARKER}: vòng cắt {len(lp)} đỉnh tự cắt {nx} chỗ trong mặt phẳng; không cắt tai được")
             return np.vstack([f, _cap_planar_loops(v, f, lps, nrm)]), len(lps)
 
         f, k = _cap_plane(v, f, up, level)

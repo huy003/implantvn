@@ -211,6 +211,11 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float) -> Tuple[np.ndarray, np
     lo1, hi1 = interval(t1, d1)
     lo2, hi2 = interval(t2, d2)
     hit = (~sep) & (~cop) & ok & (np.maximum(lo1, lo2) < np.minimum(hi1, hi2) - eps)
+    # hai tam giác gần đồng phẳng (làm tròn float32 trên mặt phẳng lưới) cho giao tuyến D = n1 x n2 suy biến: khoảng chiếu rác có thể trùng nhau dù hai hộp bao rời hẳn.
+    # Hộp bao không giao (đệm eps) thì KHÔNG thể cắt nhau: loại các "trúng" giả đó (không bao giờ loại cắt thật).
+    bl1, bh1 = t1.min(axis=1), t1.max(axis=1)
+    bl2, bh2 = t2.min(axis=1), t2.max(axis=1)
+    hit &= (bl1 <= bh2 + eps).all(axis=1) & (bl2 <= bh1 + eps).all(axis=1)
     return hit, cop & ~sep & ok
 
 
@@ -230,6 +235,15 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
     use_vtk = resolve_backend(backend) == "vtk"
     if backend == "auto" and use_vtk and (q is None or len(q) > 0.25 * len(f)):
         use_vtk = False        # đo thật (A11-18): vòng Python theo từng mặt chỉ có lợi khi truy vấn là phần nhỏ của lưới
+    if backend == "auto" and use_vtk and q is not None and len(q) > 0:
+        # A11-20: nắp phẳng cắt tai sinh tam giác dài mảnh (hộp bao khổng lồ): VTK ``FindCellsWithinBounds`` trả hàng chục triệu ứng viên giả
+        # (đo ca thật: 184 s so với 1,8 s lưới băm NumPy, cùng kết quả). Truy vấn có mặt dài hơn 8 lần cạnh trung vị của lưới -> NumPy.
+        step = max(1, len(f) // 20000)
+        smp = tri[::step]
+        med = float(np.median(np.linalg.norm(smp - smp[:, [1, 2, 0]], axis=2)))
+        qe = np.linalg.norm(tri[q] - tri[q][:, [1, 2, 0]], axis=2).max(axis=1)
+        if med > 0.0 and float(np.quantile(qe, 0.99)) > 8.0 * med:
+            use_vtk = False
     if use_vtk:
         pairs = _candidate_pairs_vtk(v, f, q, 1e-9 * float(max((v.max(axis=0) - v.min(axis=0)).max(), 1.0)))
     else:

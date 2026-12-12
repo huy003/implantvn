@@ -417,15 +417,15 @@ def test_derive_crop_roi_provenance_and_auto_trigger(monkeypatch, tmp_path):
     calls = []
     real = ic.close_open_scan
 
-    def fake(Vv, Ff, *, params, crop_roi=None):
+    def fake(Vv, Ff, *, params, crop_roi=None, strict_cut=False):
         calls.append(crop_roi)
         if crop_roi is None:
             raise ic.IOSCloseError("đáy phẳng không khả thi: x")
-        return real(Vv, Ff, params=params, crop_roi=crop_roi)
+        return real(Vv, Ff, params=params, crop_roi=crop_roi, strict_cut=strict_cut)
 
     monkeypatch.setattr(ic, "close_open_scan", fake)
     params = P(max_hole_diameter_mm=1.0, backend="numpy")
-    _, _, rep = gp._prepare_scan(V, F, params, None, lambda: (roi, ios_crop.crop_provenance(roi, pre, "x")))
+    _, _, rep = gp._prepare_scan(V, F, params, None, lambda v_, f_: ([("x@6.3", roi)], lambda r_: ios_crop.crop_provenance(r_, pre, "x")))
     assert calls[0] is None and calls[1] is roi and rep["crop"]["trigger"] == "x" and "no_crop_failure" in rep
     calls.clear()
     with pytest.raises(ic.IOSCloseError):                 # không có auto_crop: fail closed, không tự cắt
@@ -434,7 +434,7 @@ def test_derive_crop_roi_provenance_and_auto_trigger(monkeypatch, tmp_path):
     other = lambda *a, **k: (_ for _ in ()).throw(ic.IOSCloseError("lý do khác"))
     monkeypatch.setattr(ic, "close_open_scan", other)     # lỗi khác đáy phẳng không kích hoạt crop
     with pytest.raises(ic.IOSCloseError):
-        gp._prepare_scan(V, F, params, None, lambda: pytest.fail("không được gọi"))
+        gp._prepare_scan(V, F, params, None, lambda v_, f_: pytest.fail("không được gọi"))
 
 
 def test_refine_long_interior_edges_keeps_closed_manifold_and_volume():
