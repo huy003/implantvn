@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import math
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -396,11 +397,84 @@ def _pixel_error(ds, name: str, exc: Exception) -> str:
     return f"{name}: không đọc được pixel data (Transfer Syntax {_ts_name(ts)}): {detail}"
 
 
-def _decode(ds, name: str, n_frames: int) -> np.ndarray:
+_RLE = "1.2.840.10008.1.2.5"
+_JLS = {"1.2.840.10008.1.2.4.80", "1.2.840.10008.1.2.4.81"}
+_J2K = {"1.2.840.10008.1.2.4.90", "1.2.840.10008.1.2.4.91"}
+
+
+def _check_compressed(ds, ts, n_frames):
+    """Reject incomplete encapsulation before passing bytes to native codecs."""
+    from pydicom import encaps
+
+    if hasattr(encaps, "generate_frames"):
+        frames = encaps.generate_frames(ds.PixelData, number_of_frames=n_frames)
+    else:  # Slicer 5.8 / pydicom 2.4
+        frames = encaps.generate_pixel_data_frame(ds.PixelData, nr_frames=n_frames)
+    count = 0
+    for count, frame in enumerate(frames, 1):
+        if ts == _RLE:
+            segments = int(ds.BitsAllocated) // 8
+            offsets = np.frombuffer(frame, dtype="<u4", count=16)
+            if (offsets[0] != segments or offsets[1] != 64
+                    or offsets[segments] >= len(frame)
+                    or (segments == 2 and offsets[2] <= offsets[1])):
+                raise ValueError("invalid RLE segments")
+        else:
+            start = b"\xff\x4f\xff\x51" if ts in _J2K else b"\xff\xd8"
+            if not frame.startswith(start) or not frame.endswith((b"\xff\xd9", b"\xff\xd9\x00")):
+                raise ValueError("incomplete compressed frame")
+    if count != n_frames:
+        raise ValueError("compressed frame count mismatch")
+
+
+def _decode_via_sitk(ds):
+    """GDCM pixel-only adapter. Never let ITK apply a LUT, invert or sort frames.
+
+    A private temporary Part-10 object carries only the compressed pixel module.
+    In particular no patient tags, rescale or functional groups are copied.
+    Geometry and per-frame modality conversion remain exclusively in load_series.
+    """
+    import SimpleITK as sitk
+    from .dicom_write import write_dicom
+
+    raw = pydicom.dataset.Dataset()
+    raw.file_meta = pydicom.dataset.FileMetaDataset()
+    raw.file_meta.TransferSyntaxUID = _transfer_syntax(ds)
+    if int(pydicom.__version__.split(".")[0]) < 3:
+        raw.is_little_endian, raw.is_implicit_VR = True, False
+    raw.SOPClassUID = pydicom.uid.SecondaryCaptureImageStorage
+    raw.SOPInstanceUID = pydicom.uid.generate_uid()
+    raw.PhotometricInterpretation = "MONOCHROME2"
+    for key in ("Rows", "Columns", "BitsAllocated", "BitsStored", "HighBit",
+                "SamplesPerPixel", "PixelRepresentation", "NumberOfFrames"):
+        if key in ds:
+            setattr(raw, key, ds.get(key))
+    raw.PixelData = ds.PixelData
+    raw["PixelData"].VR = "OB"
+    raw["PixelData"].is_undefined_length = True
+    with tempfile.TemporaryDirectory(prefix="ivn_decode_") as tmp:
+        path = Path(tmp) / "pixels.dcm"
+        write_dicom(path, raw)
+        image = sitk.ReadImage(str(path), imageIO="GDCMImageIO")
+        return sitk.GetArrayFromImage(image)
+
+
+def _decode(ds, name: str, n_frames: int, decoders: set) -> np.ndarray:
     if "PixelData" not in ds:
         raise IngestError(f"{name}: không có PixelData")
+    ts = _transfer_syntax(ds)
+    supported = ts == _RLE or ts in _JLS or ts in _J2K
     try:
-        arr = ds.pixel_array
+        if supported:
+            _check_compressed(ds, ts, n_frames)
+        try:
+            arr = ds.pixel_array
+            decoders.add("pydicom")
+        except (RuntimeError, ImportError, NotImplementedError):
+            if not supported:
+                raise
+            arr = _decode_via_sitk(ds)
+            decoders.add("SimpleITK/GDCM")
     except Exception as e:  # noqa: BLE001
         raise IngestError(_pixel_error(ds, name, e)) from e
     rows, cols = int(ds.Rows), int(ds.Columns)
@@ -410,8 +484,9 @@ def _decode(ds, name: str, n_frames: int) -> np.ndarray:
     expect = (rows, cols) if n_frames == 1 else (n_frames, rows, cols)
     if arr.shape != expect:
         raise IngestError(f"{name}: pixel_array có shape {arr.shape}, kỳ vọng {expect} theo Rows/Columns/NumberOfFrames")
-    if arr.dtype.kind not in "iu":
-        raise IngestError(f"{name}: pixel_array kiểu {arr.dtype} không phải số nguyên")
+    if (arr.dtype.kind != ("i" if ds.PixelRepresentation else "u")
+            or arr.dtype.itemsize * 8 != ds.BitsAllocated):
+        raise IngestError(f"{name}: pixel_array kiểu {arr.dtype} không khớp định dạng lưu trữ")
     return arr
 
 
@@ -582,6 +657,8 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
     n_forced = sum(1 for _, _, info in series[uid] if info["forced"])
 
     nframes = [int(_need(ds, "NumberOfFrames", n)) if "NumberOfFrames" in ds else 1 for n, ds in dss]
+    if min(nframes) < 1:
+        raise IngestError("NumberOfFrames không hợp lệ")
     multiframe = any(nf > 1 for nf in nframes)
     if multiframe:
         if len(dss) != 1:
@@ -662,22 +739,31 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
     if not np.allclose(R.T @ R, np.eye(3), atol=1e-3) or np.linalg.det(R) < 0.999:
         raise IngestError("Affine không trực chuẩn hoặc không thuận tay phải")
 
-    # Pixel -> stored -> (MONOCHROME1 đảo) -> Modality LUT tuyến tính theo TỪNG lát.
+    # MONOCHROME1 only affects display. Apply modality rescale once per frame.
     n = len(recs)
-    data = np.empty((n, shape0[0], shape0[1]), np.float32)
+    decoders = set()
+    syntaxes = sorted({_transfer_syntax(ds) for _, ds in dss})
+    lossy = (any(ts in _TS_HINTS and ts.endswith((".50", ".51", ".81", ".91")) for ts in syntaxes)
+             or any(str(ds.get("LossyImageCompression", "")) == "01" for _, ds in dss))
+    try:
+        data = np.empty((n, shape0[0], shape0[1]), np.float32)
+    except MemoryError as exc:
+        raise IngestError("Không đủ bộ nhớ cho volume") from exc
     cache: dict = {}
     for k, r in enumerate(recs):
         if multiframe:
             if "arr" not in cache:
-                cache["arr"] = _decode(r.ds, r.name.split("[")[0], nframes[0])
+                cache["arr"] = _decode(r.ds, r.name.split("[")[0], nframes[0], decoders)
             arr = cache["arr"][r.frame]
         else:
-            arr = _decode(r.ds, r.name, 1)
+            arr = _decode(r.ds, r.name, 1, decoders)
         v = fmt.to_float(arr)
         if r.slope != 1.0:
             v *= r.slope
         if r.intercept != 0.0:
             v += r.intercept
+        if not np.isfinite(v).all():
+            raise IngestError(f"{r.name}: giá trị sau rescale không hữu hạn")
         data[k] = v
 
     slopes = [r.slope for r in recs]
@@ -714,6 +800,10 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
             "source_kind": "multi_frame" if multiframe else "multi_file",
             "sop_class_uid": chosen.sop_class_uid,
             "transfer_syntax_uid": chosen.transfer_syntax_uid,
+            "transfer_syntax_uids": syntaxes,
+            "pixel_decoder": "+".join(sorted(decoders)),
+            "lossy": lossy,
+            "warnings": ["LOSSY_COMPRESSION"] if lossy else [],
             "modality": modality,
             "photometric_interpretation": fmt.photometric,
             "display_inverted": fmt.photometric == "MONOCHROME1",   # chỉ cho UI; giá trị đo không đảo

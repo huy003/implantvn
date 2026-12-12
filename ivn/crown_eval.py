@@ -18,6 +18,8 @@ from .crown import (
     _MeshQueryAccel,
     _max_penetration_bnb,
     _validate_closed_outward_mesh,
+    _unit_direction,
+    required_thickness,
 )
 from .crown_tibase import CrownTiBaseResult
 from .mesh_offset import validate_closed_mesh
@@ -270,7 +272,34 @@ def margin_seal_gap_mm(reference_margin_lps, crown_margin_mesh, *, config: Crown
     return MarginSealAudit(float(distances.mean()), max_gap, max_gap > config.max_margin_gap_mm)
 
 
-def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEvalConfig) -> WallThicknessAudit:
+@dataclass(frozen=True)
+class ThicknessProfile:
+    """DentCraft material targets and closed margin polyline without repeated endpoint."""
+    margin_lps: np.ndarray
+    occlusal_direction_lps: np.ndarray
+    margin_mm: float
+    wall_mm: float
+    occlusal_mm: float
+    ramp_mm: float
+
+    def targets(self, points, normals):
+        ring = _points(self.margin_lps, "margin")
+        edges = np.roll(ring, -1, axis=0) - ring
+        lengths2 = np.einsum("ij,ij->i", edges, edges)
+        if len(ring) < 3 or np.any(lengths2 <= 0) or not np.isfinite(lengths2).all():
+            raise CrownEvalError("Invalid margin polyline")
+        axis = _unit_direction(self.occlusal_direction_lps, "occlusal direction")
+        distance = np.full(len(points), np.inf)
+        for a, edge, length2 in zip(ring, edges, lengths2):
+            delta = points - a
+            t = np.clip((delta @ edge) / length2, 0, 1)
+            distance = np.minimum(distance, np.linalg.norm(delta - t[:, None] * edge, axis=1))
+        return required_thickness(distance, normals @ axis, margin_mm=self.margin_mm,
+                                  wall_mm=self.wall_mm, occlusal_mm=self.occlusal_mm, ramp_mm=self.ramp_mm)
+
+
+def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEvalConfig,
+                         profile: ThicknessProfile | None = None) -> WallThicknessAudit:
     """Shortest measured inner-to-exterior separation on the designated wall samples.
 
     The outer envelope encloses the material and the cavity. The caller selects
@@ -280,8 +309,13 @@ def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEv
     _require_config(config)
     points = _points(inner_wall_lps, "inner wall")
     outer = _mesh_query(outer_envelope_mesh, "outer envelope")
-    signed = _array(outer.signed_distances(points)[0], "wall distances", 1)
+    signed, _, _, triangles = outer.signed_distances_with_tri(points)
+    signed = _array(signed, "wall distances", 1)
     if np.any(signed > 0):
         raise CrownEvalError("inner wall samples leave the outer envelope")
-    thickness = float(np.abs(signed).min())
-    return WallThicknessAudit(thickness, thickness < config.min_wall_mm)
+    required = config.min_wall_mm
+    if profile is not None:
+        if not isinstance(profile, ThicknessProfile):
+            raise CrownEvalError("Invalid thickness profile")
+        required = np.maximum(required, profile.targets(points, outer.unit_normals[triangles]))
+    return WallThicknessAudit(float((-signed).min()), bool(np.any(-signed < required)))

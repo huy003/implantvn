@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import struct
+import warnings
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
@@ -415,6 +416,8 @@ def _parse_ply_ascii(
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     line_idx = 0
     n_lines = len(lines)
+    if sum(el["count"] for el in elements) != n_lines:
+        raise MeshIOError("ASCII PLY row count differs from header")
 
     vertices_out: np.ndarray | None = None
     faces_out: list[tuple[int, int, int]] = []
@@ -552,7 +555,8 @@ def _parse_ply_binary(
                         faces_out.extend(_fan_triangulate(items))
                     offset += n_items * i_size
 
-    assert vertices_out is not None
+    if offset != len(data) or vertices_out is None:
+        raise MeshIOError("Binary PLY payload differs from header")
     return _finalize_mesh(vertices_out, np.asarray(faces_out, dtype=np.int64))
 
 
@@ -563,6 +567,8 @@ def _load_ply(path: Path) -> tuple[np.ndarray, np.ndarray]:
 
     fmt, elements, payload_offset = _parse_ply_header(data)
     face_prop_name = _validate_ply_schema(elements)
+    if any(p["kind"] == "list" for el in elements if el["name"] == "vertex" for p in el["props"]):
+        raise MeshIOError("PLY vertex list properties are unsupported")
 
     if fmt == "ascii":
         return _parse_ply_ascii(data[payload_offset:], elements, face_prop_name)
@@ -657,7 +663,55 @@ def _load_obj(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return _finalize_mesh(np.asarray(vertices, dtype=np.float64), np.asarray(faces, dtype=np.int64))
 
 
-def load_mesh(path: str | os.PathLike[str] | PurePath) -> tuple[np.ndarray, np.ndarray]:
+def _check_indexed_faces(v, f, strict):
+    """Never silently drop or reindex triangles from an IOS scan."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        a, b, c = v[f].transpose(1, 0, 2)
+        cross = np.cross(b - a, c - a)
+    if not np.isfinite(cross).all():
+        raise MeshIOError("Non-finite triangle area")
+    count = int(np.count_nonzero(~cross.any(axis=1)))
+    if count:
+        message = f"{count} degenerate faces among {len(f)} triangles"
+        if strict or count == len(f):
+            raise MeshIOError(message)
+        warnings.warn(message + " retained for mesh QC", RuntimeWarning, stacklevel=3)
+
+
+def write_mesh(path, vertices, faces, *, strict=True) -> int:
+    """Lossless indexed PLY/OBJ in input units. Set strict=False for raw IOS archival."""
+    dest = Path(path)
+    ext = dest.suffix.lower()
+    if ext not in (".obj", ".ply"):
+        raise MeshIOError("Expected .obj or .ply")
+    try:
+        if np.asarray(faces).dtype.kind not in "iu":
+            raise MeshIOError("Expected integer face indices")
+        v, f = _finalize_mesh(vertices, faces)
+        _check_indexed_faces(v, f, strict)
+        if ext == ".obj":
+            with dest.open("w", encoding="utf-8") as out:
+                out.write(f"# {STL_RESEARCH_LABEL}\n")
+                np.savetxt(out, v, fmt="v %.17g %.17g %.17g")
+                np.savetxt(out, f + 1, fmt="f %d %d %d")
+        else:
+            if f.max() > np.iinfo(np.int32).max:
+                raise MeshIOError("PLY vertex index exceeds int32")
+            records = np.empty(len(f), dtype=[("count", "u1"), ("indices", "<i4", (3,))])
+            records["count"] = 3
+            records["indices"] = f
+            with dest.open("wb") as out:
+                out.write((f"ply\nformat binary_little_endian 1.0\ncomment {STL_RESEARCH_LABEL}\n"
+                           f"element vertex {len(v)}\nproperty double x\nproperty double y\nproperty double z\n"
+                           f"element face {len(f)}\nproperty list uchar int vertex_indices\nend_header\n").encode("ascii"))
+                v.astype("<f8", copy=False).tofile(out)
+                records.tofile(out)
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        raise MeshIOError(f"Invalid mesh or output path: {exc}") from exc
+    return len(f)
+
+
+def load_mesh(path: str | os.PathLike[str] | PurePath, *, strict=False) -> tuple[np.ndarray, np.ndarray]:
     """Load an STL, PLY, or OBJ triangle mesh without altering coordinate units.
 
     Supports:
@@ -671,6 +725,8 @@ def load_mesh(path: str | os.PathLike[str] | PurePath) -> tuple[np.ndarray, np.n
       ``v/vt/vn`` or ``v//vn`` syntax, negative 1-based indices, and polygon fan
       triangulation.
 
+    Mixed zero-area faces in raw PLY/OBJ are retained with a warning for QC.
+    Set strict=True to reject any degenerate face. All-degenerate scans always fail.
     Returns ``(vertices, faces)`` with ``vertices`` of shape ``(N, 3)`` and
     dtype ``np.float64``, and ``faces`` of shape ``(M, 3)`` and dtype ``np.int64``.
     Raises :class:`MeshIOError` on invalid files or malformed mesh data.
@@ -683,9 +739,12 @@ def load_mesh(path: str | os.PathLike[str] | PurePath) -> tuple[np.ndarray, np.n
         )
     if ext == ".stl":
         return _load_stl(resolved)
-    if ext == ".ply":
-        return _load_ply(resolved)
-    return _load_obj(resolved)
+    try:
+        v, f = _load_ply(resolved) if ext == ".ply" else _load_obj(resolved)
+    except (OSError, ValueError, OverflowError) as exc:
+        raise MeshIOError(f"Invalid mesh file: {exc}") from exc
+    _check_indexed_faces(v, f, strict)
+    return v, f
 
 
 def load_and_qc_mesh(
