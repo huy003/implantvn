@@ -45,7 +45,6 @@ def _protrusion(v, bone, air):
 
 
 @a28
-@pytest.mark.xfail(strict=True, reason="B1: mask xương hàm luôn chạm biên FOV (maxilla_skull ca thật), RBH bị tắt")
 def test_bone_leaving_fov_away_from_site_keeps_height():
     v, bone, air = _slab()
     baseline = _protrusion(v, bone, air)
@@ -66,7 +65,6 @@ def test_clipped_sinus_still_fails_closed_for_height():
 
 # --------------------------------------------------------------------------- A11-28: đứt ống
 @a28
-@pytest.mark.xfail(strict=True, raises=GeometryError, reason="A2: 3*0.1 > 0.3 do dấu phẩy động, từ chối đúng ngưỡng")
 def test_canal_gap_exactly_at_limit_is_allowed():
     geom.CanalContinuity((1, 0, 0, 0, 1), 0.1, 2.0, 1, 5.0, 0.3).require_continuous()
 
@@ -133,8 +131,6 @@ def test_too_few_supported_landmarks_never_passes_or_crashes(n_supported):
 
 
 @a28
-@pytest.mark.xfail(strict=True, raises=reg.RegistrationError,
-                   reason="A3: cổng tiền ICP nay ném 'không đủ mốc' thay vì trả QC_FAILED")
 def test_low_tooth_count_reports_qc_failed_not_missing_landmarks():
     from ImplantVNLib.logic import reg_step
     from ivn.geom.phantom_ios import make_ios_cbct_phantom
