@@ -793,6 +793,56 @@ def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edg
     return vout, np.vstack([head, tail])
 
 
+CAP_NEAR_PLANE_MM = 0.05   # A11-21: mặt gốc cách mặt phẳng cắt xa hơn mức này (về phía phần được giữ) không thể chạm nắp (đệm gấp ~5e4 lần eps của kiểm cắt)
+
+
+def _selfint_new_faces(v: np.ndarray, f: np.ndarray, n_keep: int, n_cap: int,
+                       planes: List[Tuple[np.ndarray, float]]) -> int:
+    """Số cặp tam giác cắt nhau mà ít nhất một mặt thuộc phần THÊM (``f[n_keep:]`` = nắp phẳng + mặt vá/đáy đùn).
+
+    Không có nắp -> quét ``f[n_keep:]`` với toàn lưới như cũ. Có nắp (A11-21), tương đương quét đầy đủ về tập cặp cắt thật (đo: nắp hàm dưới
+    ~70k mặt, quét đầy đủ ~75 s, chủ yếu liệt kê ứng viên giữa các tam giác nắp cùng mặt phẳng):
+    - Hai tam giác nắp CÙNG mặt phẳng là đồng phẳng: ``mesh_selfint`` không bao giờ tính chúng là cắt, nên không cần liệt kê cặp đó.
+    - Sau khi cắt, mọi đỉnh lưới gốc nằm trong nửa không gian ``n.v >= level`` (phần được giữ) của MỌI mặt phẳng cắt và mỗi nắp nằm trọn
+      trên mặt phẳng của nó, nên một mặt (gốc hoặc nắp khác mặt phẳng) chỉ có thể cắt nắp k khi nó chạm tới mặt phẳng k
+      (``min n.v <= level + CAP_NEAR_PLANE_MM``).
+    Do đó: (1) mặt vá/đùn (``f[n_keep + n_cap:]``) so với TOÀN lưới; (2) với từng mặt phẳng k: tập truy vấn Q_k = mặt gốc/nắp khác mặt phẳng
+    chạm mặt phẳng k, lưới = Q_k + nắp k (cặp nắp k - nắp k bị loại vì chỉ cặp có ít nhất một mặt trong Q_k được xét). Cặp lấy theo chỉ số
+    toàn cục và khử trùng lặp (cặp nắp-nắp khác mặt phẳng xuất hiện ở hai mặt phẳng)."""
+    nf = int(f.shape[0])
+    if n_cap == 0 or not planes:
+        return int(self_intersections(v, f, query=np.arange(n_keep, nf))[0])
+    pairs = []
+    if nf > n_keep + n_cap:
+        pairs.append(self_intersections(v, f, query=np.arange(n_keep + n_cap, nf), return_pairs=True)[2])
+    eps = 1e-9 * float(max((v.max(axis=0) - v.min(axis=0)).max(), 1.0))     # cùng eps với quét toàn lưới
+    tri = v[f[:n_keep + n_cap]]
+    cap_idx = np.arange(n_keep, n_keep + n_cap)
+    group = np.full(n_keep + n_cap, -1, dtype=np.int64)
+    for k, (nrm, lev) in enumerate(planes):
+        on = np.all(np.abs(tri[n_keep:] @ np.asarray(nrm, dtype=np.float64) - float(lev)) < 1e-6, axis=1)
+        sel = on & (group[n_keep:] < 0)
+        group[n_keep:][sel] = k
+    for k, (nrm, lev) in enumerate(planes):
+        mine = cap_idx[group[n_keep:] == k]
+        if mine.size == 0:
+            continue
+        touch = (tri @ np.asarray(nrm, dtype=np.float64)).min(axis=1) <= float(lev) + CAP_NEAR_PLANE_MM
+        q_idx = np.flatnonzero(touch & (group != k))
+        if q_idx.size == 0:
+            continue
+        keep = np.concatenate([q_idx, mine])
+        used, inv = np.unique(f[keep], return_inverse=True)
+        sub_f = inv.reshape(-1, 3)
+        _, _, hp = self_intersections(v[used], sub_f, query=np.arange(q_idx.size), eps=eps, return_pairs=True)
+        if len(hp):
+            pairs.append(keep[hp])
+    if not pairs:
+        return 0
+    allp = np.concatenate([np.sort(p, axis=1) for p in pairs if len(p)] or [np.zeros((0, 2), dtype=np.int64)])
+    return int(len(np.unique(allp[:, 0] * nf + allp[:, 1]))) if len(allp) else 0
+
+
 def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
     nv = v.shape[0]
     k = _dir_edges(f, nv)
@@ -828,6 +878,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
     f, n_drop = _drop_small_components(v, f, int(params.min_component_faces))
     crop_info = {"applied": False, "level": 0.0, "removed_fraction": 0.0, "n_capped": 0}
     n_cap_faces = 0
+    cut_planes: List[Tuple[np.ndarray, float]] = []
     n_pre_crop = int(f.shape[0])
     if crop_roi is not None:
         up, level = _roi_cut_level(v, f, crop_roi)
@@ -870,6 +921,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
                 f, k = _cap_plane(v, f, nrm, lev)
                 n_capped += k
         nv0 = v.shape[0]
+        cut_planes = list(planes)
         # mặt nắp (nằm trọn trên một mặt cắt) xếp cuối: phần "gốc" = mặt còn lại; dùng cho diện tích gốc và kiểm tự cắt
         on_plane = np.zeros(f.shape[0], dtype=bool)
         for nrm, lev in planes:
@@ -976,7 +1028,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
 
     n_si_new = 0
     if params.check_self_intersections and f.shape[0] > f_orig_count:
-        n_si_new = int(self_intersections(v, f, query=np.arange(f_orig_count, f.shape[0]))[0])
+        n_si_new = _selfint_new_faces(v, f, f_orig_count, n_cap_faces, cut_planes)
         if n_si_new:
             raise IOSCloseError(f"phần vá thêm {n_si_new} cặp tam giác cắt nhau (tự cắt): không đóng được an toàn")
 

@@ -71,6 +71,7 @@ _MIN_RES_SHELL = 2.0              # độ phân giải số: thickness >= 2*spac
 _PROTECT_BAND = math.sqrt(3.0)    # (theo spacing) đỉnh gần thành lỗ khoan hơn mức này được bảo vệ khỏi Taubin/decimation
 _ISO_SHIFT = 1e-3                 # (theo spacing) dời iso vào trong để tách đỉnh khỏi nút lưới khi hình học thẳng hàng lưới
 _RAY_EPS = 0.05
+_RAY_SEGMENTS = 4                  # A11-21: số đoạn broadphase của tia đo độ dày (min_wall_thickness)
 _CONE_DEG = 20.0                   # (theo spacing) bỏ giao điểm tia quá gần điểm xuất phát (tự chạm mặt kề)
 
 
@@ -723,13 +724,52 @@ def _axis_probe_points(sp: SleevePlacement, vw: np.ndarray, r_ring: float, spaci
     return np.concatenate(pts)
 
 
+_SDF_CACHE: Dict[str, Any] = {}
+
+
+def _cached_sdf(Vr: np.ndarray, F: np.ndarray, lo: np.ndarray, shape: Tuple[int, int, int], s: float, band: float,
+                max_voxels: Any, max_pair_evals: Any):
+    """``signed_distance_grid`` có nhớ MỘT kết quả gần nhất (A11-21): quét cấu hình mở (``final_opening`` True rồi False) dựng lại cùng thân với
+    CÙNG lưới + cùng mesh, nên SDF (3-5 s) giống hệt; khóa = băm byte của đỉnh/mặt + hộp lưới + tham số. Mảng trả về chỉ-đọc (mọi bước sau chỉ tạo mảng mới)."""
+    import hashlib
+
+    h = hashlib.sha1()
+    for a in (np.ascontiguousarray(Vr, dtype=np.float64), np.ascontiguousarray(F, dtype=np.int64), np.asarray(lo, dtype=np.float64)):
+        h.update(a.tobytes())
+    h.update(repr((tuple(shape), float(s), float(band), max_voxels, max_pair_evals)).encode())
+    key = h.hexdigest()
+    hit = _SDF_CACHE.get(key)
+    if hit is not None:
+        return hit
+    sdg = signed_distance_grid(Vr, F, origin=lo, shape=shape, spacing_mm=s, band_mm=band, max_voxels=max_voxels, max_pair_evals=max_pair_evals)
+    sdg.phi.setflags(write=False)
+    _SDF_CACHE.clear()
+    _SDF_CACHE[key] = sdg
+    return sdg
+
+
+def clear_sdf_cache() -> None:
+    """Giải phóng SDF nhớ tạm của :func:`_cached_sdf` (~vài chục MB)."""
+    _SDF_CACHE.clear()
+
+
+class _BigOnly:
+    """Khung nhìn của ``TriIndex`` chỉ giữ nhánh tam giác lớn (duyệt vét cạn): dùng lại ``TriIndex.pairs`` mà không đụng KD-tree."""
+
+    def __init__(self, idx: TriIndex):
+        self.tree = None
+        self.big_idx, self.cent, self.rad = idx.big_idx, idx.cent, idx.rad
+
+
 def min_wall_thickness(
     vertices: np.ndarray, faces: np.ndarray, *, cap_mm: float, spacing_mm: float,
     fail_below_mm: Optional[float] = None, chunk: int = 4000, sample_spacing_mm: Optional[float] = None,
+    fail_fast: bool = False,
 ) -> Tuple[float, np.ndarray]:
     """Độ dày cục bộ tại MỌI đỉnh: khoảng cách tia từ đỉnh theo -pháp tuyến tới mặt thoát đầu tiên (tối đa ``cap_mm``).
 
     Trả ``(min, per_vertex)``; đỉnh không gặp mặt thoát trong ``cap_mm`` nhận ``cap_mm`` (đủ dày so với cap).
+    ``fail_fast``: dừng ngay sau bước đỉnh khi đã dưới ``fail_below_mm`` (cổng chắc chắn từ chối; min đầy đủ chỉ có thể nhỏ hơn).
     Giao điểm: Moller-Trumbore, chỉ tính mặt hướng cùng chiều tia (thoát khỏi vật rắn), bỏ t < 0.05*spacing.
     Cạnh lồi/đỉnh góc: pháp tuyến đỉnh là trung bình nên có thể trùng hướng một mặt kề và cho tia ngắn giả (nêm thực sự
     nhọn ở mép). Nếu ``fail_below_mm`` được cho, đỉnh có kết quả < ngưỡng được đo lại theo pháp tuyến TỪNG mặt kề và lấy
@@ -746,18 +786,54 @@ def min_wall_thickness(
     e1, e2 = b - a, c - a
     t_eps = _RAY_EPS * spacing_mm
 
+    # A11-21: broadphase theo đoạn tia. Trước đây một quả cầu bán kính cap/2 quanh trung điểm tia (chứa vài trăm tam giác của cả hai tấm vỏ); nay
+    # cap_mm chia K đoạn, mỗi đoạn một quả cầu bán kính cap/(2K) quanh trung điểm của nó (hợp các cầu phủ trọn đoạn tia => vẫn là tập ứng viên đầy đủ),
+    # truy vấn bằng ``sparse_distance_matrix`` (C, không có danh sách Python), rồi lọc: (i) mặt hướng cùng chiều tia, (ii) tâm tam giác cách đường tia
+    # <= bán kính tam giác (tam giác cắt đoạn tia thì khoảng cách từ tâm tới tia <= bán kính ngoại tiếp-tâm). Chỉ sau đó mới tính Moller-Trumbore.
+    # Trùng (tia, tam giác) giữa các đoạn vô hại (min). Kết quả từng tia giống hệt bản cũ (kiểm: tests/test_guide_body.py).
+    from scipy.spatial import cKDTree
+
+    n_seg = _RAY_SEGMENTS
+    seg_frac = (np.arange(n_seg) + 0.5) * (cap_mm / n_seg)
+    r_seg = cap_mm / (2.0 * n_seg)
+
+    def candidates(p: np.ndarray, d: np.ndarray):
+        qs, ts = [], []
+        if index.tree is not None:
+            qpts = (p[:, None, :] + d[:, None, :] * seg_frac[None, :, None]).reshape(-1, 3)
+            sp = cKDTree(qpts).sparse_distance_matrix(index.tree, r_seg + index.rmax_small, output_type="ndarray")
+            ti = index.small_idx[sp["j"]]
+            keep = sp["v"] - index.rad[ti] <= r_seg
+            qs.append(sp["i"][keep] // n_seg)
+            ts.append(ti[keep])
+            # distance 0 exactly is dropped by sparse output only when the segment midpoint equals a centroid bit for bit; the neighbouring
+            # segment ball (radius >= half the spacing of centres) still contains that triangle, so no ray loses a candidate
+        if index.big_idx.size:
+            qi, ti = TriIndex.pairs(_BigOnly(index), p + d * (cap_mm / 2.0), cap_mm / 2.0)
+            qs.append(qi)
+            ts.append(ti)
+        if not qs:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+        return np.concatenate(qs), np.concatenate(ts)
+
     def rays(p_all: np.ndarray, d_all: np.ndarray) -> np.ndarray:
         out = np.full(p_all.shape[0], float(cap_mm))
         for s0 in range(0, p_all.shape[0], chunk):
             p, d = p_all[s0:s0 + chunk], d_all[s0:s0 + chunk]
-            mid = p + d * (cap_mm / 2.0)
-            qi, ti = index.pairs(mid, cap_mm / 2.0)
+            qi, ti = candidates(p, d)
             if qi.size == 0:
                 continue
             dd = d[qi]
+            ok = np.einsum("ij,ij->i", dd, fn_u[ti]) > 0.0
+            qi, ti, dd = qi[ok], ti[ok], dd[ok]
+            rel = index.cent[ti] - p[qi]
+            sproj = np.einsum("ij,ij->i", rel, dd)
+            perp2 = np.einsum("ij,ij->i", rel, rel) - sproj * sproj
+            near = perp2 <= (index.rad[ti] * (1.0 + 1e-9) + 1e-9) ** 2
+            qi, ti, dd = qi[near], ti[near], dd[near]
             pvec = np.cross(dd, e2[ti])
             det = np.einsum("ij,ij->i", e1[ti], pvec)
-            ok = (np.einsum("ij,ij->i", dd, fn_u[ti]) > 0.0) & (np.abs(det) > 1e-14)
+            ok = np.abs(det) > 1e-14
             qi, ti, dd, pvec, det = qi[ok], ti[ok], dd[ok], pvec[ok], det[ok]
             inv = 1.0 / det
             tvec = p[qi] - a[ti]
@@ -789,6 +865,10 @@ def min_wall_thickness(
                 r = rays(v[vi[sel]], -fn_u[fi[sel]])
                 np.maximum.at(best, vi[sel], r)
             per = best
+    if fail_fast and fail_below_mm is not None and float(per.min()) < fail_below_mm:
+        # A11-21: các mẫu dày đặc phía sau chỉ THÊM giá trị vào ``per`` nên ``per.min()`` chỉ có thể giảm: đã dưới ngưỡng ở bước đỉnh thì cổng chắc chắn từ chối;
+        # bỏ qua bước mẫu (tốn nhiều nhất) để cấu hình mở thất bại không mất thêm thời gian. Giá trị trả về là min trên đỉnh (>= min đầy đủ).
+        return float(per.min()), per
     if sample_spacing_mm is not None:
         # mẫu dày đặc trong mặt/cạnh: tia theo -pháp tuyến MẶT (không có mép nêm giả vì dùng pháp tuyến mặt)
         sp_, sf_ = _surface_samples(v, f, float(sample_spacing_mm))
@@ -1002,8 +1082,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     ys = lo[1] + s * np.arange(shape[1])
     zs = lo[2] + s * np.arange(shape[2])
 
-    sdg = signed_distance_grid(Vr, F, origin=lo, shape=shape, spacing_mm=s, band_mm=band,
-                               max_voxels=max_voxels, max_pair_evals=max_pair_evals)
+    sdg = _cached_sdf(Vr, F, lo, shape, s, band, max_voxels, max_pair_evals)
     D = sdg.phi
     sdf_backend_used = sdg.backend  # provenance (A11-08)
     tm["sdf"] = time.perf_counter() - t0
@@ -1296,7 +1375,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     tol_t = 2.0 * tol
     if tol_t >= T:
         raise GuideBodyError(f"cận đo độ dày {tol_t:.4f} mm >= thickness {T}: giảm spacing_mm để kiểm được")
-    tmin, _ = min_wall_thickness(vw, fi, cap_mm=T, spacing_mm=s, fail_below_mm=T - tol_t, sample_spacing_mm=s)
+    tmin, _ = min_wall_thickness(vw, fi, cap_mm=T, spacing_mm=s, fail_below_mm=T - tol_t, sample_spacing_mm=s, fail_fast=True)
     if tmin < T - tol_t:
         raise GuideBodyError(f"thân mỏng hơn thickness: đo {tmin:.4f} mm < {T} mm - cận {tol_t:.4f} mm")
     tm["final_checks"] = time.perf_counter() - t0

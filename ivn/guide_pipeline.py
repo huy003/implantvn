@@ -15,7 +15,7 @@ from ivn import insertion, ios_close, ios_crop as ios_crop_mod, mesh_io
 from ivn.decision.model import ImplantPlan
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError, SleeveSpec, place_sleeve
-from ivn.guide_body import FootprintSpec, SleeveSeatSpec, WindowSpec, default_opening_radius, seat_spec_bsr
+from ivn.guide_body import FootprintSpec, SleeveSeatSpec, WindowSpec, clear_sdf_cache, default_opening_radius, seat_spec_bsr
 from ivn.guide_window import (
     REVIEW_STATUS_DRAFT,
     GuideWindowResult,
@@ -368,6 +368,8 @@ def run_guide_pipeline(
         return _export(output_dir, guide, metadata, started)
     except (GuideError, FrameError, MeshError, mesh_io.MeshIOError, ValueError, TypeError, OSError) as exc:
         raise GuidePipelineError(f"{stage} — {exc}") from exc
+    finally:
+        clear_sdf_cache()
 
 
 # --------------------------------------------------------------------------------------------------------------------
