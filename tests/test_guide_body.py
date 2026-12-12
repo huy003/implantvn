@@ -805,3 +805,38 @@ def test_wedge_20_degrees_keeps_legacy_retry_and_counts_nothing_invalid():
     st = {}
     m, _ = min_wall_thickness(v, f, cap_mm=3.0, spacing_mm=0.25, fail_below_mm=2.6, stats=st)      # chỉ đỉnh
     assert m >= 2.6 - 1e-9 and st["n_invalid"] == 0
+
+
+@pytest.mark.parametrize("angle,spacing", [(0., .1), (35., .23), (79., .32)])
+def test_rounded_housing_has_exact_end_planes_and_radial_allowance(angle, spacing):
+    from ivn.guide_body import _housing_field
+
+    rotation = _rot((1., 2., 3.), angle)
+    up, radial = -rotation[:, 2], rotation[:, 0]
+    plan = ImplantPlan("standard", 4., 10., (11., -8., 3.), tuple(-up), "none")
+    sp = place_sleeve(plan, SleeveSpec(3., 10., 7., 1.))
+    e = 1.1 * spacing
+    r, h = 5., 7.
+    # Quarter circle in a section through the axis. Flat annulus stays at
+    # both design planes, and the outside wall grows by e only radially.
+    q = e / math.sqrt(2.)
+    samples = [(r, 0.), (r + q, e - q), (r + e, h/2), (r + q, h - e + q),
+               (r, h), (r - e, h + e), (r - e, -e), (r, h/2)]
+    p = np.array([sp.bottom_center_lps + x * radial + z * up for x, z in samples])
+    np.testing.assert_allclose(_housing_field(p, sp, e), [0., 0., 0., 0., 0., e, e, -e], atol=1e-12)
+    assert _housing_field(p[2:3], sp, 0.)[0] == pytest.approx(e)
+
+
+def test_opening_smoothing_preserves_plane_and_rounds_fold():
+    from ivn.guide_body import _smooth_opening
+
+    s = .2
+    x, y, z = np.mgrid[-9:10, -9:10, -9:10] * s
+    for plane in (z, (x + z) / math.sqrt(2.)):
+        smooth = _smooth_opening(plane, s)
+        np.testing.assert_allclose(smooth[np.abs(plane) < 1e-12], 0., atol=1e-12)
+    folded = z - np.abs(x)
+    smooth = _smooth_opening(folded, s)
+    # A symmetric right-angle crease has a jump of 2 in its x-derivative.
+    assert abs(np.diff(smooth[8:11, 9, 9], n=2)[0]) < s
+    assert smooth[9, 9, 9] < 0.

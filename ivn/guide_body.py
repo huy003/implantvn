@@ -766,6 +766,42 @@ class _BigOnly:
         self.big_idx, self.cent, self.rad = idx.big_idx, idx.cent, idx.rad
 
 
+def _vtk_ray_candidates(v: np.ndarray, f: np.ndarray, pad: float):
+    """Broadphase only. Keep both sides and all hits, including ties at shared edges."""
+    try:
+        from vtkmodules.util import numpy_support as ns
+        from vtkmodules.vtkCommonCore import vtkIdList, vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData, vtkStaticCellLocator
+    except ImportError:
+        return None
+
+    points = vtkPoints()
+    points.SetData(ns.numpy_to_vtk(np.ascontiguousarray(v), deep=True))
+    cells = vtkCellArray()
+    conn = np.column_stack((np.full(len(f), 3, dtype=np.int64), f))
+    cells.ImportLegacyFormat(ns.numpy_to_vtkIdTypeArray(conn.ravel(), deep=True))
+    poly = vtkPolyData()
+    poly.SetPoints(points)
+    poly.SetPolys(cells)
+    locator = vtkStaticCellLocator()
+    locator.SetDataSet(poly)
+    locator.SetNumberOfCellsPerNode(2)
+    locator.BuildLocator()
+    ids = vtkIdList()
+
+    def candidates(p: np.ndarray, d: np.ndarray, reach: float):
+        find, get = locator.FindCellsAlongLine, ids.GetId
+        lengths, faces = [], []
+        for start, end in zip(p.tolist(), (p + d * reach).tolist()):
+            find(start, end, pad, ids)
+            n = ids.GetNumberOfIds()
+            lengths.append(n)
+            faces.extend([get(i) for i in range(n)])
+        return np.repeat(np.arange(len(p)), lengths), np.asarray(faces, dtype=np.int64)
+
+    return candidates
+
+
 def min_wall_thickness(
     vertices: np.ndarray, faces: np.ndarray, *, cap_mm: float, spacing_mm: float,
     fail_below_mm: Optional[float] = None, chunk: int = 4000, sample_spacing_mm: Optional[float] = None,
@@ -813,7 +849,7 @@ def min_wall_thickness(
     seg_len = cap_mm / _RAY_SEGMENTS
     r_seg = seg_len / 2.0
 
-    def candidates(p: np.ndarray, d: np.ndarray, reach: float):
+    def kd_candidates(p: np.ndarray, d: np.ndarray, reach: float):
         n_seg = max(1, int(math.ceil(reach / seg_len - 1e-9)))
         qs, ts = [], []
         if index.tree is not None:
@@ -831,6 +867,12 @@ def min_wall_thickness(
         if not qs:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
         return np.concatenate(qs), np.concatenate(ts)
+
+    # The barycentric test accepts two weights as low as -1e-9. Pad the
+    # broadphase by their maximum extrapolation. Keep the same narrowphase.
+    candidates = _vtk_ray_candidates(v, f, 2e-9 * max(diag, 1.0)) if len(f) >= chunk else None
+    if candidates is None:
+        candidates = kd_candidates
 
     def first_hits(p: np.ndarray, d: np.ndarray, reach: float, own_v: Optional[np.ndarray], own_f: Optional[np.ndarray]):
         """(t đầu tiên <= reach hoặc inf, mặt THOÁT tại t đó hoặc -1)."""
@@ -1037,6 +1079,50 @@ def min_wall_thickness(
 # ---------------------------------------------------------------------------- pipeline
 
 
+def _housing_field(points: np.ndarray, sp: SleevePlacement, inflate: float) -> np.ndarray:
+    """BSR BSP!0x140b0f150 radial allowance, with rounded ends inside the axial limits.
+
+    Dilate a cylinder shortened at both ends by the same radius. This retains
+    the nominal flat annulus and adds material outside it, without raising the
+    top plane, lowering the bottom or moving the seat or channel.
+    """
+    if inflate == 0.0:
+        return _signed_distance(points, sp)
+    axis = np.asarray(sp.axis_lps)
+    core = dataclasses.replace(
+        sp, sleeve=dataclasses.replace(sp.sleeve, height_mm=sp.sleeve.height_mm - 2.0 * inflate),
+        bottom_center_lps=tuple(np.asarray(sp.bottom_center_lps) - inflate * axis),
+        top_center_lps=tuple(np.asarray(sp.top_center_lps) + inflate * axis),
+        reference_point_lps=tuple(np.asarray(sp.reference_point_lps) + inflate * axis),
+    )
+    return _signed_distance(points, core) - inflate
+
+
+def _smooth_opening(fld: np.ndarray, s: float) -> np.ndarray:
+    """Regularize the medial-ball seams before extracting the zero set.
+
+    Filter a signed band of three grid steps (the opening's exact zone).
+    Two standard deviations span that band. Reapply the hard constraints
+    after filtering so no smoothing can fill a bore or cross the IOS.
+    """
+    from scipy.ndimage import gaussian_filter
+
+    return gaussian_filter(np.clip(fld, -3.0 * s, 3.0 * s), sigma=1.5)
+
+
+def _condition_iso_nodes(fld: np.ndarray, s: float) -> None:
+    """Condition edge interpolation in-place without changing any cell sign.
+
+    A cut at fraction q from a grid corner can give a triangle with
+    squared area of order q**4 in cell units. Use float32 precision (STL)
+    to regularize the near-zero field samples before interpolation. Keep
+    the extractor's outside convention for exact ties. No vertex welding.
+    """
+    floor = np.float32(s * np.finfo(np.float32).eps ** 0.25)
+    near = np.abs(fld) < floor
+    fld[near] = np.where(fld[near] < 0, -floor, floor)
+
+
 def build_guide_body(
     vertices: Any,
     faces: Any,
@@ -1072,7 +1158,8 @@ def build_guide_body(
     ``mesh_offset.iso_surface``); backend đã dùng ghi ở ``checks["iso_method"]``.
     ``opening_radius_mm`` (A11-20, K28; None = tắt): mở hình thái bán kính này trên vỏ ∩ footprint TRƯỚC khi hợp ống/trừ lỗ (xem
     ``morphological_opening_field``; bán kính gợi ý ``default_opening_radius``): xóa nêm/gai mỏng ở tường lăng trụ cắt xiên vỏ để cổng độ dày
-    cuối (KHÔNG đổi) đạt vì phần mỏng đã biến mất. Số nút/thể tích bị xóa ghi ở ``checks["thin_opening"]``.
+    cuối (KHÔNG đổi) đạt vì phần mỏng đã biến mất. A11-29: làm trơn trường sau mở, gia cường ngoài ống có hốc và không lip
+    thêm 1.1 bước lưới theo bán kính (khi chiều cao đủ cho hai mép bo), giữ mặt đáy, vai và lỗ. Ghi ở ``checks["thin_opening"]``.
     ``undercut``: ``"block"`` (loại vật liệu trong bóng giải phẫu theo hướng chèn; ống trong bóng -> lỗi) hoặc ``"none"``
     (không xử lý; máng có thể không đặt được nếu giải phẫu có undercut theo hướng chèn). ``hugging``: callable
     ``(V, F, HuggingContext) -> V'`` gắn sau decimation (mặc định không có); kết quả vẫn qua mọi kiểm tra cuối.
@@ -1189,18 +1276,27 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     margin = off + T + 3.0 * s
     band = off + T + 2.0 * s
 
+    # Only the material surrounding an unflanged seat is reinforced. Plain
+    # sleeves and explicit lip profiles retain their specified outer surface.
+    allowance = 1.1 * s
+    housing_inflate = [allowance if opening_radius_mm is not None and st is not None
+                       and sp.sleeve.lip is None and sp.sleeve.height_mm > 2.0 * allowance else 0.0
+                       for sp, st in zip(sleeves, seat_list)]
+
     # --- hộp lưới trong khung (u, v, w)
     lo = np.array([poly[:, 0].min() - margin, poly[:, 1].min() - margin, footprint.w_min_mm - margin])
     hi = np.array([poly[:, 0].max() + margin, poly[:, 1].max() + margin, footprint.w_max_mm + margin])
     tube_geo = []
-    for sp in sleeves:
+    for sp, inflate in zip(sleeves, housing_inflate):
         a_w = np.asarray(sp.axis_lps, dtype=np.float64)
         pb = R @ (np.asarray(sp.bottom_center_lps) - org)
         pr = R @ (np.asarray(sp.reference_point_lps) - org)
         rr = 0.5 * (sp.sleeve.lip.diameter_mm if sp.sleeve.lip is not None else sp.sleeve.outer_diameter_mm)
+        # The existing two-step pad contains the radial allowance. Keep
+        # the sampling lattice anchored to the nominal housing.
         tlo = np.minimum(pb, pr) - rr - 2.0 * s
         thi = np.maximum(pb, pr) + rr + 2.0 * s
-        tube_geo.append((pb, R @ a_w, tlo, thi))
+        tube_geo.append((pb, R @ a_w, tlo - inflate, thi + inflate))
         lo = np.minimum(lo, tlo)
         hi = np.maximum(hi, thi)
     if undercut == "block":
@@ -1243,27 +1339,40 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     if undercut == "block":
         # khoảng cách tới S_sw = min_{t>=0} D(x - t w) (khoảng cách tới hợp = min khoảng cách) = min chạy theo cột
         Dsh = np.minimum.accumulate(D, axis=2)
-    Fld = np.maximum(np.float32(off) - Dsh, Dsh - np.float32(off + T))
-    np.maximum(Fld, _polygon_sd(xs, ys, poly)[:, :, None], out=Fld)
-    np.maximum(Fld, (np.float32(footprint.w_min_mm) - zs.astype(np.float32))[None, None, :], out=Fld)
-    np.maximum(Fld, (zs.astype(np.float32) - np.float32(footprint.w_max_mm))[None, None, :], out=Fld)
+    polygon = _polygon_sd(xs, ys, poly)[:, :, None]
+    zlo = (np.float32(footprint.w_min_mm) - zs.astype(np.float32))[None, None, :]
+    zhi = (zs.astype(np.float32) - np.float32(footprint.w_max_mm))[None, None, :]
+
+    def constrain_shell(fld: np.ndarray) -> None:
+        np.maximum(fld, np.float32(off) - Dsh, out=fld)
+        np.maximum(fld, polygon, out=fld)
+        np.maximum(fld, zlo, out=fld)
+        np.maximum(fld, zhi, out=fld)
+
+    Fld = Dsh - np.float32(off + T)
+    constrain_shell(Fld)
     thin_info: Optional[Dict[str, Any]] = None
     if opening_radius_mm is not None:
+        if not final_opening:
+            # Shell-only pass: cut before opening, otherwise the channel
+            # creates an unprocessed knife edge under the housing.
+            carve_bores_and_seats(Fld, with_seats=True)
         Fld, thin_info = morphological_opening_field(Fld, s, float(opening_radius_mm))
+        thin_info["housing_inflate_mm"] = housing_inflate
     tm["shell"] = time.perf_counter() - t0
 
     # --- ống: trường, kiểm va chạm trên hộp con
     t0 = time.perf_counter()
     cap = np.float32(2.0 * s)
     tubes: List[Tuple[Tuple[slice, slice, slice], np.ndarray, np.ndarray]] = []
-    for sp, (pb, a_r, tlo, thi) in zip(sleeves, tube_geo):
+    for sp, (pb, a_r, tlo, thi), inflate in zip(sleeves, tube_geo, housing_inflate):
         i0 = np.maximum(np.floor((tlo - lo) / s).astype(int), 0)
         i1 = np.minimum(np.ceil((thi - lo) / s).astype(int) + 1, np.asarray(shape))
         sl = (slice(i0[0], i1[0]), slice(i0[1], i1[1]), slice(i0[2], i1[2]))
         gx, gy, gz = np.meshgrid(xs[sl[0]], ys[sl[1]], zs[sl[2]], indexing="ij")
         pr_pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
         pw = pr_pts @ R + org
-        ft = np.minimum(_signed_distance(pw, sp), float(cap)).astype(np.float32).reshape(gx.shape)
+        ft = np.minimum(_housing_field(pw, sp, inflate), float(cap)).astype(np.float32).reshape(gx.shape)
         tubes.append((sl, ft, pr_pts))
     for i, (sp, (pb, a_r, _, _)) in enumerate(zip(sleeves, tube_geo)):
         sl, ft, pts = tubes[i]
@@ -1305,14 +1414,18 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             raise GuideBodyError(f"lỗ khoan {i} bị giải phẫu chặn (đo liên tục trên mesh răng): khoảng cách tối thiểu "
                                  f"từ trục tới mesh trong đoạn sleeve {rm:.4f} mm < bán kính lỗ {bore_r[i]:.4f} mm")
     # hợp ống rồi trừ lỗ khoan
-    for sl, ft, _ in tubes:
-        np.minimum(Fld[sl], ft, out=Fld[sl])
-    carve_bores_and_seats(Fld, with_seats=True)
+    def apply_housings(fld: np.ndarray) -> None:
+        for sl, ft, _ in tubes:
+            np.minimum(fld[sl], ft, out=fld[sl])
+        carve_bores_and_seats(fld, with_seats=True)
+
+    apply_housings(Fld)
     tm["tubes_bores"] = time.perf_counter() - t0
     # --- cửa sổ: hộp có hướng trừ ở trường (BSR bước 2), chỉ tính trên hộp con bao cửa sổ + 3 ô (ngoài đó -sd < -3s
     # nên max(F, -sd) không đổi dấu tại bất kỳ cạnh lưới nào cắt mức 0)
     t0 = time.perf_counter()
     win_checks: List[Dict[str, Any]] = []
+    window_cuts = []
     for k, wsp in enumerate(win_list):
         cf = (wsp.corners_lps() - org) @ R.T
         i0 = np.maximum(np.floor((cf.min(axis=0) - 3.0 * s - lo) / s).astype(int), 0)
@@ -1322,39 +1435,29 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         gx, gy, gz = np.meshgrid(xs[i0[0]:i1[0]], ys[i0[1]:i1[1]], zs[i0[2]:i1[2]], indexing="ij")
         pf = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
         sd = wsp.signed_distance(pf @ R + org).reshape(gx.shape)
-        sub = Fld[i0[0]:i1[0], i0[1]:i1[1], i0[2]:i1[2]]
+        sl = tuple(slice(int(a), int(b)) for a, b in zip(i0, i1))
+        cut = (-sd).astype(np.float32)
+        window_cuts.append((sl, cut))
+        sub = Fld[sl]
         before = int(np.count_nonzero(sub < 0))
-        np.maximum(sub, (-sd).astype(np.float32), out=sub)
+        np.maximum(sub, cut, out=sub)
         if before == int(np.count_nonzero(sub < 0)):
             raise GuideBodyError(f"cửa sổ {k} không cắt vật liệu máng nào (đặt sai chỗ?): từ chối thay vì bỏ qua âm thầm")
         win_checks.append({"size_mm": list(wsp.size_mm), "center_lps": [float(x) for x in wsp.matrix_lps[:3, 3]],
                            "nodes_removed": before - int(np.count_nonzero(sub < 0))})
     tm["windows"] = time.perf_counter() - t0
 
-    if opening_radius_mm is not None and final_opening:
-        # Mở lần hai trên trường CUỐI (đã có ống, lỗ khoan, seat, cửa sổ): lỗ khoan xuyên tấm vỏ và mép đáy ống để lại vành/màng mỏng sát thành lỗ.
-        # Vùng ống (trụ ngoài của sleeve, từ đáy tới đỉnh) được GIỮ NGUYÊN từng nút: vai seat, mép ống và lip không bị làm tròn.
-        zone = np.zeros(shape, dtype=bool)
-        for sp, (sl_z, _ft, pts_z), (pb_z, _a, _, _) in zip(sleeves, tubes, tube_geo):
-            up_w = np.asarray(sp.reference_point_lps, dtype=np.float64) - np.asarray(sp.bottom_center_lps, dtype=np.float64)
-            L_z = float(np.linalg.norm(up_w))
-            u_z = (R @ up_w) / L_z
-            rr_z = 0.5 * (sp.sleeve.lip.diameter_mm if sp.sleeve.lip is not None else sp.sleeve.outer_diameter_mm)
-            rel_z = pts_z - pb_z
-            tz = rel_z @ u_z
-            rho_z = np.linalg.norm(rel_z - tz[:, None] * u_z[None, :], axis=1)
-            # lớp nút ngay DƯỚI mặt đáy ống (tz < 0.5*spacing) KHÔNG được giữ: đáy ống cắt tấm vỏ rất xiên tại mép hốc và để lại nêm mỏng (đo ca thật: 0,11 mm);
-            # từ mặt đáy trở lên (đáy ống, vai seat, thành hốc, mép ống) giữ nguyên từng nút (mở làm tròn mép đáy sẽ làm mỏng đoạn dưới vai seat 3 mm)
-            t_lo = 0.5 * s
-            inz = ((tz >= t_lo) & (tz <= L_z + 0.5 * s) & (rho_z <= rr_z + s)).reshape(zone[sl_z].shape)
-            zone[sl_z] |= inz
-        Fld_open, thin2 = morphological_opening_field(Fld, s, float(opening_radius_mm))
-        n_zone_kept = int(np.count_nonzero(zone & (Fld_open != Fld)))
-        Fld = np.where(zone, Fld, Fld_open)
-        thin_info = {**(thin_info or {}), "final": {"nodes_removed": thin2["nodes_removed"], "volume_removed_mm3": thin2["volume_removed_mm3"],
-                                                    "tube_zone_nodes_protected": n_zone_kept}}
-        del Fld_open
     if opening_radius_mm is not None:
+        # Reconstruct the analytic housing instead of splicing two unrelated
+        # fields at a binary mask. The old splice left sub-cell folds at the
+        # bottom edge. Restore all hard cuts in the original CSG order.
+        if final_opening:
+            Fld, thin_info["final"] = morphological_opening_field(Fld, s, float(opening_radius_mm))
+        Fld = _smooth_opening(Fld, s)
+        constrain_shell(Fld)
+        apply_housings(Fld)
+        for sl, cut in window_cuts:
+            np.maximum(Fld[sl], cut, out=Fld[sl])
         Fld, isl = drop_thin_islands(Fld, float(opening_radius_mm), _ISO_SHIFT * s)
         thin_info = {**(thin_info or {}), **isl, "final_opening": bool(final_opening)}
     edge_neg = (Fld[0] < 0).any() or (Fld[-1] < 0).any() or (Fld[:, 0] < 0).any() or (Fld[:, -1] < 0).any() \
@@ -1365,7 +1468,11 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         raise GuideBodyError("thân rỗng: footprint/w-range không giao với vùng cách mesh [offset, offset+thickness]")
 
     t0 = time.perf_counter()
-    iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", iso_shift=_ISO_SHIFT, method=iso_method)
+    # Apply the same inward shift exactly once, including on the tets retry.
+    Fld += np.float32(_ISO_SHIFT * s)
+    if opening_radius_mm is not None:
+        _condition_iso_nodes(Fld, s)
+    iso_res = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method=iso_method)
     vi, fi = iso_res.vertices, iso_res.faces
     # tự cắt: hai tấm bề mặt gần chạm nhau (khe/nêm dưới một ô lưới) làm iso-surface cắt chính nó dù đóng kín/đa tạp. Kiểm NGAY (mẫu hẹp, rẻ); nếu có và backend tự
     # động thì thử lại bằng marching tets (không có ca mơ hồ của marching cubes) trên CÙNG trường; còn tự cắt -> từ chối (không xuất mesh tự cắt).
@@ -1378,7 +1485,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     si_iso = _n_self_int(vi, fi)
     iso_si_info: Dict[str, Any] = {"method": iso_res.method, "self_intersections": si_iso}
     if si_iso > 0 and iso_method in (None, "auto") and iso_res.method != "marching_tets":
-        alt = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", iso_shift=_ISO_SHIFT, method="marching_tets")
+        alt = iso_surface(Fld, s, lo, empty_msg="iso-surface rỗng", method="marching_tets")
         si_alt = _n_self_int(alt.vertices, alt.faces)
         iso_si_info.update(retry_method="marching_tets", retry_self_intersections=si_alt)
         if si_alt < si_iso:

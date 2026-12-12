@@ -369,3 +369,29 @@ def test_min_wall_thickness_slab_exact_and_fail_fast():
     fast, per_fast = min_wall_thickness(V, F, cap_mm=3.0, spacing_mm=0.25, fail_below_mm=2.6, sample_spacing_mm=0.5, fail_fast=True)
     full, per_full = min_wall_thickness(V, F, cap_mm=3.0, spacing_mm=0.25, fail_below_mm=2.6, sample_spacing_mm=0.5)
     assert fast < 2.6 and full < 2.6 and full <= fast + 1e-12   # fail_fast chỉ dừng sớm khi đỉnh đã dưới ngưỡng; nếu không thì làm đủ (kết quả như nhau)
+
+
+@pytest.mark.parametrize("s", [.125, .23, .5])
+def test_near_corner_cut_preserves_connectivity_and_avoids_slivers(s):
+    from ivn.guide_body import _condition_iso_nodes
+    from ivn.mesh_offset import iso_surface
+    from ivn.mesh_ops import mesh_topology_report
+
+    # A single negative node just inside the surface. On a regular
+    # outgoing edge the analytic crossing is q = |inside| / (outside + |inside|).
+    phi = np.full((5, 5, 5), s, dtype=np.float32)
+    phi[2, 2, 2] = -1.e-7 * s
+    phi[1, 1, 1] = 0.
+    inside = phi < 0.
+    _condition_iso_nodes(phi, s)
+    np.testing.assert_array_equal(phi < 0., inside)
+    assert phi[1, 1, 1] > 0.
+    q = abs(float(phi[2, 2, 2])) / (float(phi[2, 2, 3]) + abs(float(phi[2, 2, 2])))
+    assert q ** 4 > np.finfo(np.float32).eps / 2
+    mesh = iso_surface(phi, s, np.zeros(3), method="marching_tets")
+    report = mesh_topology_report(mesh.vertices, mesh.faces)
+    assert report.is_closed_manifold and report.n_components == 1 and report.n_zero_area_faces == 0
+    np.testing.assert_allclose(mesh.vertices.max(axis=0), s * (2. + q), atol=1e-8)
+    # The Kuhn diagonal joins the negative node to the conditioned exact
+    # tie. Equal magnitudes with opposite signs put this cut at its midpoint.
+    np.testing.assert_allclose(mesh.vertices.min(axis=0), s * 1.5, atol=1e-8)
