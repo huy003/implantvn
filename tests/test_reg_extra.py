@@ -961,6 +961,17 @@ def test_coplanar_mirror_fails_chirality_on_dicom_volume_and_noisy_mesh(tmp_path
         seed=3,
     )
     vol = load_series(p_vol_base["cbct_dicom_dir"])
+    # The original two posterior probes (±15, 12) are in soft tissue, ~9 mm
+    # from this phantom's crowns. They must fail before chirality can be tested.
+    off = register_ios_to_cbct(
+        p_vol_base["ios_vertices"], p_vol_base["ios_faces"], vol,
+        fit_landmarks_ios=ios_copl_mesh, fit_landmarks_cbct=cbct_copl, config=loose_cfg,
+    )
+    assert not off.gate.passed and "landmark_pairs" in off.gate.failed_gates
+    assert [s.reason for s in off.enamel_support[2:]] == ["soft_tissue", "soft_tissue"]
+    # Keep z=-15 and sample the four crown surfaces on that same plane.
+    cbct_copl = np.array([[-19.7, -8.4, -15.], [20.3, -11.5, -15.],
+                         [24.3, 10.7, -15.], [-23.8, 8., -15.]])
     for sigma in (0.05, 0.25):
         pm = make_ios_cbct_phantom(reflect=True, noise_sd_mm=sigma, landmark_noise_sd_mm=0.0, seed=3)
         ios_copl_raw = apply(np.linalg.inv(pm["gt_transform_ios_to_cbct"]), cbct_copl) * np.array([-1.0, 1.0, 1.0])

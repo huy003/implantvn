@@ -39,6 +39,7 @@ from scipy.spatial.transform import Rotation
 from ivn.frames import apply as apply_transform
 from ivn.frames import assert_rigid
 from ivn.geom.dicom_io import Volume
+from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
 
 
 class RegistrationError(Exception):
@@ -94,6 +95,20 @@ class GateReport:
 
 
 @dataclass(frozen=True)
+class LandmarkSupport:
+    """Per-pair CBCT evidence in input order. Intensity alone cannot identify the jaw."""
+
+    landmark_id: str
+    reason: str
+
+    @property
+    def supported(self) -> bool | None:
+        if self.reason in ("no_volume", "indeterminate"):
+            return None
+        return self.reason in ("target_enamel", "intensity_only")
+
+
+@dataclass(frozen=True)
 class RegistrationResult:
     """Kết quả trả về từ :func:`register_ios_to_cbct`.
 
@@ -115,6 +130,7 @@ class RegistrationResult:
             (kỳ vọng ``+1.0``; giá trị âm ``≈ -1.0`` phát hiện phản chiếu gương).
         gate: Báo cáo chi tiết các cổng kiểm định an toàn (:class:`GateReport`).
         frame: Hệ tọa độ đầu ra — bắt buộc là ``"CBCT_LPS"``.
+        enamel_support: Kết quả theo ID mốc khớp đầu vào, thiếu volume trả no_volume.
     """
 
     transform_ios_to_cbct: np.ndarray
@@ -126,6 +142,7 @@ class RegistrationResult:
     det_rotation: float
     gate: GateReport
     frame: str = "CBCT_LPS"
+    enamel_support: tuple[LandmarkSupport, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +544,12 @@ def _fit_initial_kabsch_with_loo(
     min_spread_ratio: float,
 ) -> np.ndarray:
     """Khởi tạo cứng SE(3) theo Kabsch có lọc outlier leave-one-out kiểu AREG."""
+    return _fit_with_indices(src, dst, min_keep=min_keep, min_spread_ratio=min_spread_ratio)[0]
+
+
+def _fit_with_indices(
+    src: np.ndarray, dst: np.ndarray, *, min_keep: int, min_spread_ratio: float,
+) -> tuple[np.ndarray, list[int]]:
     keep = list(range(len(src)))
     floor_keep = max(_LOO_MIN_KEPT, min_keep)
     t_mat = _kabsch_se3(src[keep], dst[keep])
@@ -569,7 +592,7 @@ def _fit_initial_kabsch_with_loo(
         else:
             break
 
-    return _orthonormalize_se3(t_mat, name="T_init")
+    return _orthonormalize_se3(t_mat, name="T_init"), keep
 
 
 def _best_loo_kabsch_candidate(
@@ -658,17 +681,17 @@ def _build_ellipsoid_struct(spacing: tuple[float, float, float], radius_mm: floa
     return struct
 
 
-def _estimate_iso_and_metal_mask(
+def _estimate_levels(
     roi: np.ndarray,
     roi_affine: np.ndarray,
     spacing: tuple[float, float, float],
     fit_landmarks_cbct: np.ndarray,
     metal_gray_threshold: float | None,
-) -> tuple[float, float, float, np.ndarray, np.ndarray] | None:
-    """Ước lượng mức isosurface men răng và mặt nạ kim loại bất biến dịch chuyển/tỷ lệ cường độ.
+) -> tuple[float, float, float] | None:
+    """Ước lượng mức isosurface men răng và ngưỡng kim loại bất biến dịch chuyển/tỷ lệ cường độ.
 
     Không hardcode bất kỳ hằng số HU hay giá trị xám cố định nào (vd 3000, 400, -300..300).
-    Trả về ``(iso_level, enamel_est, metal_cutoff, metal_raw_mask, valid_surface_mask)`` hoặc
+    Trả về ``(iso_level, enamel_est, metal_cutoff)`` hoặc
     ``None`` nếu không thể phân tách bề mặt men răng khỏi nền.
     """
     rk, rj, ri = roi.shape
@@ -685,10 +708,6 @@ def _estimate_iso_and_metal_mask(
     r_lo_j = max(2, int(math.ceil(_BG_PROBE_RADIUS_MM / sy)))
     r_lo_k = max(2, int(math.ceil(_BG_PROBE_RADIUS_MM / sz)))
 
-    explicit_metal: np.ndarray | None = (
-        (roi >= float(metal_gray_threshold)) if metal_gray_threshold is not None else None
-    )
-
     hi_samples: list[float] = []
     lo_samples: list[float] = []
     for i_f, j_f, k_f in lm_ijk:
@@ -702,8 +721,8 @@ def _estimate_iso_and_metal_mask(
         j0_hi, j1_hi = max(0, cj - r_hi_j), min(rj, cj + r_hi_j + 1)
         i0_hi, i1_hi = max(0, ci - r_hi_i), min(ri, ci + r_hi_i + 1)
         sub_hi = roi[k0_hi:k1_hi, j0_hi:j1_hi, i0_hi:i1_hi]
-        if explicit_metal is not None:
-            sub_hi_metal = explicit_metal[k0_hi:k1_hi, j0_hi:j1_hi, i0_hi:i1_hi]
+        if metal_gray_threshold is not None:
+            sub_hi_metal = sub_hi >= metal_gray_threshold
             # Bỏ qua landmark nằm trực tiếp trên hoặc sát lõi kim loại khi ước lượng cường độ men
             if float(np.mean(sub_hi_metal)) > 0.10:
                 continue
@@ -717,8 +736,8 @@ def _estimate_iso_and_metal_mask(
         j0_lo, j1_lo = max(0, cj - r_lo_j), min(rj, cj + r_lo_j + 1)
         i0_lo, i1_lo = max(0, ci - r_lo_i), min(ri, ci + r_lo_i + 1)
         sub_lo = roi[k0_lo:k1_lo, j0_lo:j1_lo, i0_lo:i1_lo]
-        if explicit_metal is not None:
-            sub_lo_vals = sub_lo[~explicit_metal[k0_lo:k1_lo, j0_lo:j1_lo, i0_lo:i1_lo]]
+        if metal_gray_threshold is not None:
+            sub_lo_vals = sub_lo[sub_lo < metal_gray_threshold]
         else:
             sub_lo_vals = sub_lo.ravel()
         if sub_lo_vals.size < 8:
@@ -758,13 +777,23 @@ def _estimate_iso_and_metal_mask(
 
     iso_level = 0.5 * (enamel_est + bg_est)
 
-    if explicit_metal is not None:
-        metal_cutoff = float(metal_gray_threshold)  # type: ignore[arg-type]
-        metal_raw = explicit_metal
+    if metal_gray_threshold is not None:
+        metal_cutoff = metal_gray_threshold
     else:
         # Ngưỡng ngoại lai kim loại hoàn toàn bất biến theo phép biến đổi cường độ a*I + b (a > 0)
         metal_cutoff = float(enamel_est + max(0.30 * contrast, 6.0 * 1.4826 * enamel_mad))
-        metal_raw = roi >= metal_cutoff
+    return iso_level, enamel_est, metal_cutoff
+
+
+def _estimate_iso_and_metal_mask(
+    roi: np.ndarray, roi_affine: np.ndarray, spacing: tuple[float, float, float],
+    fit_landmarks_cbct: np.ndarray, metal_gray_threshold: float | None,
+) -> tuple[float, float, float, np.ndarray, np.ndarray] | None:
+    levels = _estimate_levels(roi, roi_affine, spacing, fit_landmarks_cbct, metal_gray_threshold)
+    if levels is None:
+        return None
+    iso_level, enamel_est, metal_cutoff = levels
+    metal_raw = roi >= metal_cutoff
 
     if np.any(metal_raw):
         halo_struct = _build_ellipsoid_struct(spacing, _METAL_HALO_MM)
@@ -774,6 +803,82 @@ def _estimate_iso_and_metal_mask(
         valid_mask = np.ones(roi.shape, dtype=bool)
 
     return iso_level, enamel_est, metal_cutoff, metal_raw, valid_mask
+
+
+def landmark_enamel_support(
+    volume: Volume | None, fit_landmarks_cbct: np.ndarray, *,
+    landmark_ids: tuple[str, ...] | None = None,
+    target_teeth: LabelMap | None = None, opposing_teeth: LabelMap | None = None,
+    metal_gray_threshold: float | None = None,
+) -> tuple[LandmarkSupport, ...]:
+    """Probe only fit landmarks on the acquisition grid (AREG_IOSCBCT, R-10 §4).
+
+    Reuse the surface estimator's physical neighbourhoods and metal cutoff.
+    When labels are available, require bright voxels of the intended jaw
+    closer than the opposing jaw. Ties in a closed bite are ambiguous.
+    """
+    points = _validate_points(fit_landmarks_cbct, "fit_landmarks_cbct")
+    ids = landmark_ids if landmark_ids is not None else tuple(str(i + 1) for i in range(len(points)))
+    if (not isinstance(ids, (tuple, list)) or len(ids) != len(points)
+            or any(not isinstance(i, str) or not i.strip() for i in ids) or len(set(ids)) != len(ids)):
+        raise RegistrationError("ID landmark phải đủ, không rỗng và không trùng")
+    if metal_gray_threshold is not None:
+        metal_gray_threshold = _require_finite_float(metal_gray_threshold, "metal_gray_threshold")
+    if volume is None:
+        if target_teeth is not None or opposing_teeth is not None:
+            raise RegistrationError("Thiếu volume CBCT để kiểm mặt nạ răng")
+        return tuple(LandmarkSupport(i, "no_volume") for i in ids)
+
+    affine, spacing = _validate_volume(volume)
+    for mask in (target_teeth, opposing_teeth):
+        if mask is not None:
+            if not isinstance(mask, LabelMap) or mask.shape != volume.data.shape:
+                raise RegistrationError("Mặt nạ răng phải là LabelMap chung lưới CBCT")
+            try:
+                assert_affine_matches(mask.affine, affine, "teeth")
+            except GeometryError as exc:
+                raise RegistrationError(str(exc)) from exc
+
+    kji = volume.lps_to_index(points)[:, ::-1]
+    shape = np.array(volume.data.shape)
+    inside = np.all((kji >= 0) & (kji <= shape - 1), axis=1)
+    levels = _estimate_levels(volume.data, affine, spacing, points[inside], metal_gray_threshold)
+    radius = np.ceil(_ENAMEL_PROBE_RADIUS_MM / np.asarray(spacing[::-1])).astype(int)
+
+    def probe(pos: np.ndarray) -> str:
+        center = np.rint(pos).astype(int)
+        lo = np.maximum(0, center - radius)
+        hi = np.minimum(shape, center + radius + 1)
+        box = tuple(slice(a, b) for a, b in zip(lo, hi))
+        patch = volume.data[box]
+        if not np.isfinite(patch).all():
+            raise RegistrationError("Volume CBCT chứa NaN hoặc Inf quanh landmark")
+        cutoff = levels[2] if levels is not None else metal_gray_threshold
+        if cutoff is not None and (volume.data[tuple(center)] >= cutoff or np.mean(patch >= cutoff) > 0.10):
+            return "metal"
+        if levels is None or not all(map(math.isfinite, levels)):
+            return "indeterminate"
+        bright = (patch >= levels[0]) & (patch < levels[2])
+        if not bright.any():
+            return "metal" if (patch >= levels[2]).any() else "soft_tissue"
+        if target_teeth is None and opposing_teeth is None:
+            return "intensity_only"
+
+        def nearest(mask: LabelMap | None) -> float:
+            if mask is None:
+                return math.inf
+            offsets = np.argwhere(bright & mask.data[box]) + lo - pos
+            return float(np.min(np.linalg.norm(offsets * spacing[::-1], axis=1), initial=np.inf))
+
+        target, opposing = nearest(target_teeth), nearest(opposing_teeth)
+        if opposing < target:
+            return "opposing_enamel"
+        if target == opposing:
+            return "jaw_unconfirmed" if math.isinf(target) else "ambiguous_jaw"
+        return "target_enamel"
+
+    return tuple(LandmarkSupport(i, probe(pos) if ok else "outside_fov")
+                 for i, pos, ok in zip(ids, kji, inside))
 
 
 def _extract_volume_arch_coverage_probe(
@@ -1764,10 +1869,12 @@ def _check_surface_chirality(
     # 1) Mặt phẳng khớp tốt nhất của landmark (trên cả pose tiền ICP lẫn pose hậu ICP)
     # 2) Ba mặt phẳng chính PCA của bề mặt IOS đã căn chỉnh
     c_final = np.mean(ios_pts_final, axis=0)
-    _, _, vt_final = np.linalg.svd(ios_pts_final - c_final[None, :], full_matrices=True)
+    # Only the three right singular vectors are used. Full U is N×N
+    # (80 GB at 100k IOS vertices) and can terminate the Slicer process.
+    _, _, vt_final = np.linalg.svd(ios_pts_final - c_final[None, :], full_matrices=False)
 
     c_lm = np.mean(fit_cbct, axis=0)
-    _, _, vt_lm = np.linalg.svd(fit_cbct - c_lm[None, :], full_matrices=True)
+    _, _, vt_lm = np.linalg.svd(fit_cbct - c_lm[None, :], full_matrices=False)
     n_lm = vt_lm[-1]
 
     # (source_tag, center, normal_unit) với source_tag=0 -> ios_pts_final, source_tag=1 -> ios_pts_init
@@ -2023,6 +2130,10 @@ def register_ios_to_cbct(
     metal_gray_threshold: float | None = None,
     initial_transform_ios_to_cbct: np.ndarray | None = None,
     fixed_transform_ios_to_cbct: np.ndarray | None = None,
+    landmark_volume: Volume | None = None,
+    landmark_ids: tuple[str, ...] | None = None,
+    target_teeth: LabelMap | None = None,
+    opposing_teeth: LabelMap | None = None,
 ) -> RegistrationResult:
     """Đăng ký cứng (rigid SE(3)) lưới IOS vào CBCT trong hệ tọa độ ``CBCT_LPS`` (mm).
 
@@ -2043,6 +2154,10 @@ def register_ios_to_cbct(
         initial_transform_ios_to_cbct: Tư thế khởi tạo ICP được cung cấp từ bên ngoài.
         fixed_transform_ios_to_cbct: Chỉ đo các cổng tại tư thế chỉnh tay đã khóa.
             Chế độ này không chạy ICP và không báo hội tụ ICP. Độ trôi luôn đo so với Kabsch.
+        landmark_volume: Volume nguồn khi đích ICP là lưới. Nếu thiếu thì chỉ kiểm hình học.
+        landmark_ids: ID mốc khớp theo thứ tự cặp, mặc định đánh số từ 1.
+        target_teeth: Nhãn răng đúng hàm trong lưới CBCT.
+        opposing_teeth: Nhãn răng hàm đối diện trong cùng lưới.
     """
     _validate_config(config)
     if initial_transform_ios_to_cbct is not None and fixed_transform_ios_to_cbct is not None:
@@ -2099,6 +2214,24 @@ def register_ios_to_cbct(
     else:
         raise RegistrationError("cbct_volume_or_surface phải là Volume hoặc tuple (vertices, faces)")
 
+    if is_volume:
+        if landmark_volume is not None and landmark_volume is not cbct_volume_or_surface:
+            raise RegistrationError("Hai volume CBCT khác nhau")
+        landmark_volume = cbct_volume_or_surface
+    support = landmark_enamel_support(
+        landmark_volume, fit_cbct, landmark_ids=landmark_ids, target_teeth=target_teeth,
+        opposing_teeth=opposing_teeth, metal_gray_threshold=metal_thresh,
+    )
+    if all(s.reason == "outside_fov" for s in support):
+        raise RegistrationError("Tất cả landmark ngoài FOV CBCT: " + ", ".join(s.landmark_id for s in support))
+    # Mesh-only callers still receive geometric QC, explicitly without an enamel verdict.
+    if landmark_volume is not None:
+        keep = np.array([s.supported is True for s in support])
+        fit_ios, fit_cbct = fit_ios[keep], fit_cbct[keep]
+    support_metrics = {
+        "landmark_enamel_evaluated": landmark_volume is not None and all(s.supported is not None for s in support),
+        "landmark_enamel_rejected": len(support) - len(fit_cbct) if landmark_volume is not None else None,
+    }
     ios_normals = _compute_vertex_normals(ios_v, ios_f)
     valid_ios_mask = np.linalg.norm(ios_normals, axis=1) > 1e-9
     if int(np.sum(valid_ios_mask)) < 3:
@@ -2149,6 +2282,7 @@ def register_ios_to_cbct(
             reference_tooth_count=ref_teeth,
             require_heldout_tre=(eval_ios is not None),
             icp_converged=None,
+            extra_metrics=support_metrics,
         )
         return RegistrationResult(
             transform_ios_to_cbct=t_final,
@@ -2159,11 +2293,12 @@ def register_ios_to_cbct(
             estimated_scale=lm_scale,
             det_rotation=det_rotation,
             gate=gate,
+            enamel_support=support,
             frame="CBCT_LPS",
         )
 
     # Tinh chỉnh khởi tạo bằng lọc ngoại lai leave-one-out nếu có dư cặp landmark
-    t_landmark = _fit_initial_kabsch_with_loo(
+    t_landmark, retained = _fit_with_indices(
         fit_ios,
         fit_cbct,
         min_keep=int(config.min_landmark_pairs),
@@ -2368,6 +2503,11 @@ def register_ios_to_cbct(
     lm_init_lps = apply_transform(t_landmark, fit_ios)
     lm_final_lps = apply_transform(t_total, fit_ios)
     landmark_drift_mm = _rms_distance(lm_final_lps, lm_init_lps)
+    # Compare the actual ICP seed to the result. A manual pose has no ICP
+    # stage, so its reference stays the landmark solution, as for drift.
+    before = lm_init_lps if initial_transform_ios_to_cbct is None else apply_transform(t_init, fit_ios)
+    rms_before = _rms_distance(before[retained], fit_cbct[retained])
+    rms_after = _rms_distance(lm_final_lps[retained], fit_cbct[retained])
 
     heldout_tre_mm: float | None = None
     if eval_ios is not None and eval_cbct is not None:
@@ -2375,6 +2515,11 @@ def register_ios_to_cbct(
         heldout_tre_mm = _rms_distance(pred_eval, eval_cbct)
 
     extra_gate_metrics: dict[str, float | int | bool | None] = {
+        **support_metrics,
+        "landmark_rms_before_mm": rms_before,
+        "landmark_rms_after_mm": rms_after,
+        "landmark_delta_rms_mm": rms_after - rms_before,
+        "landmark_rms_pairs": len(retained),
         "landmark_intrinsic_spread_ratio": intrinsic_spread_ratio,
         "landmark_target_extent_ratio": lm_target_extent_ratio,
         "raw_target_coverage_ratio": raw_target_coverage_ratio,
@@ -2414,5 +2559,6 @@ def register_ios_to_cbct(
         estimated_scale=estimated_scale,
         det_rotation=det_rotation,
         gate=gate,
+        enamel_support=support,
         frame="CBCT_LPS",
     )
