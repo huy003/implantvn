@@ -51,7 +51,6 @@ def test_cap_crossing_original_or_patch(kept):
     assert _counts(triangles, kept, 1) == (1, 1)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G1: 1e-6 grouping skips noncoplanar faces")
 def test_cap_band_is_not_exact_coplanarity():
     # Both pass the crop's on_plane predicate. Intersection x=.5, 0<y<.5.
     a = [(0, 0, 2e-7), (1, 0, 8e-7), (0, 1, 2e-7)]
@@ -61,7 +60,6 @@ def test_cap_band_is_not_exact_coplanarity():
     assert reduced == full
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G2: original-original pair counted as new")
 def test_original_pair_above_cap_is_excluded():
     a = [(0, 0, .02), (1, 0, .02), (0, 1, .02)]
     b = [(.25, .1, .01), (.25, .1, .03), (.25, .6, .03)]
@@ -80,7 +78,6 @@ def test_four_segment_midpoints_joins_and_threshold(t):
         assert measured == pytest.approx(t, abs=1e-10)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="G3: max over oblique retries masks thin wall")
 def test_flat_box_below_gate_stays_below_gate():
     v = np.array([(x, y, z) for z in (-1.295, 1.295) for y in (-4, 4) for x in (-4, 4)])
     quads = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]

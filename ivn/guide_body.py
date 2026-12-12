@@ -50,7 +50,7 @@ from ivn.mesh_decimate import decimate_quadric
 from ivn.mesh_io import write_stl_binary
 from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, iso_surface,
                              signed_distance_grid, unsigned_distance_to_mesh, validate_closed_mesh,
-                             min_unsigned_distance_to_mesh)
+                             min_unsigned_distance_to_mesh, closest_point_on_triangles)
 from ivn.mesh_ops import mesh_topology_report, taubin_smooth
 from ivn.mesh_qc import MeshError
 
@@ -70,9 +70,14 @@ _BOUND = math.sqrt(3.0) / 2.0     # cận sai số phi tại đỉnh theo spacin
 _MIN_RES_SHELL = 2.0              # độ phân giải số: thickness >= 2*spacing, r_bore >= 2*spacing
 _PROTECT_BAND = math.sqrt(3.0)    # (theo spacing) đỉnh gần thành lỗ khoan hơn mức này được bảo vệ khỏi Taubin/decimation
 _ISO_SHIFT = 1e-3                 # (theo spacing) dời iso vào trong để tách đỉnh khỏi nút lưới khi hình học thẳng hàng lưới
-_RAY_EPS = 0.05
+_RAY_EPS = 0.05                     # (theo spacing) A11-26: chỉ để ĐẾM hit ngắn (``n_sub_eps``), KHÔNG còn bỏ hit
 _RAY_SEGMENTS = 4                  # A11-21: số đoạn broadphase của tia đo độ dày (min_wall_thickness)
-_CONE_DEG = 20.0                   # (theo spacing) bỏ giao điểm tia quá gần điểm xuất phát (tự chạm mặt kề)
+_CONE_DEG = 20.0                   # độ mở nón đo lại mẫu nghi mỏng
+_RAY_T_MIN = 1e-9                  # (theo đường chéo lưới) chỉ để loại giao điểm trùng gốc tia; tự chạm mặt chứa gốc loại bằng CHỈ SỐ mặt
+_RAY_REACH = (1.25, 4.0)           # (theo cap) tầm tia lượt 1, 2; lượt cuối = đường chéo lưới (mọi tia phải tìm được mặt đầu tiên)
+_OPPOSING_COS = 0.96               # mặt thoát song song ngược (<= ~16°) với một mặt tại gốc = thành đối diện: số đo CHẮC, không đo lại
+_SHEET_COS = 0.866                  # mặt cùng "tấm" với mặt thoát (vành 1, lệch <= 30°) khi tìm điểm thật gần nhất
+_RETRY_MIN_COS = 0.1               # tia đo lại phải đi VÀO vật rắn so với MỌI mặt kề gốc (-d.n >= mức này): tia tiếp tuyến mặt kề không phải bề dày
 
 
 class GuideBodyError(GuideError):
@@ -764,16 +769,25 @@ class _BigOnly:
 def min_wall_thickness(
     vertices: np.ndarray, faces: np.ndarray, *, cap_mm: float, spacing_mm: float,
     fail_below_mm: Optional[float] = None, chunk: int = 4000, sample_spacing_mm: Optional[float] = None,
-    fail_fast: bool = False,
+    fail_fast: bool = False, stats: Optional[Dict[str, int]] = None,
 ) -> Tuple[float, np.ndarray]:
-    """Độ dày cục bộ tại MỌI đỉnh: khoảng cách tia từ đỉnh theo -pháp tuyến tới mặt thoát đầu tiên (tối đa ``cap_mm``).
+    """Độ dày cục bộ tại MỌI đỉnh (và mẫu mặt/cạnh): bề dày CHIẾU VUÔNG GÓC ``t_perp = t * (d . n_g)`` của tia theo
+    -pháp tuyến tới mặt ĐẦU TIÊN, chặn ở ``cap_mm``. Mesh phải kín, pháp tuyến hướng ra (A11-26, R-07 §3 W-1..W-4).
 
-    Trả ``(min, per_vertex)``; đỉnh không gặp mặt thoát trong ``cap_mm`` nhận ``cap_mm`` (đủ dày so với cap).
-    ``fail_fast``: dừng ngay sau bước đỉnh khi đã dưới ``fail_below_mm`` (cổng chắc chắn từ chối; min đầy đủ chỉ có thể nhỏ hơn).
-    Giao điểm: Moller-Trumbore, chỉ tính mặt hướng cùng chiều tia (thoát khỏi vật rắn), bỏ t < 0.05*spacing.
-    Cạnh lồi/đỉnh góc: pháp tuyến đỉnh là trung bình nên có thể trùng hướng một mặt kề và cho tia ngắn giả (nêm thực sự
-    nhọn ở mép). Nếu ``fail_below_mm`` được cho, đỉnh có kết quả < ngưỡng được đo lại theo pháp tuyến TỪNG mặt kề và lấy
-    GIÁ TRỊ LỚN NHẤT: đỉnh trên tấm mỏng thật (mọi hướng đều ngắn) vẫn bị báo, đỉnh ở mép nêm không bị báo giả.
+    - W-1: mặt thoát là THÀNH ĐỐI DIỆN (song song ngược <= ~16° với một mặt tại gốc) -> ``t_perp = t*(d.n_g)``: tia xiên qua
+      tấm phẳng dày tau dài tau/cos(phi) nhưng ``t_perp = tau``; số đo này CHẮC, không tia nào khác được che. Khi dưới
+      ngưỡng, kiểm bằng điểm THẬT trên tấm thoát (vành 1) để không ngoại suy mặt phẳng. Mặt thoát khác (thành bên ở
+      mép/vành, mặt xiên) không định nghĩa bề dày -> dây cung ``t``, được đo lại.
+    - W-2: không bỏ hit ngắn (``t > 1e-9 * đường chéo``); mặt chứa chính đỉnh gốc (mẫu: mặt chủ) bị loại bằng chỉ số.
+    - W-3/W-4: xét CẢ HAI chiều mặt. Mặt đầu tiên là mặt VÀO hoặc không gặp mặt nào (đến tận đường chéo lưới) => tia không
+      đi trong vật rắn => phép đo KHÔNG hợp lệ (không bao giờ trả ``cap_mm``). ``cap_mm`` chỉ khi đã xác nhận mặt đầu tiên là
+      mặt thoát và ``t_perp >= cap_mm``.
+    - Đo lại (đỉnh/mẫu không hợp lệ, hoặc < ``fail_below_mm`` mà KHÔNG chắc) theo pháp tuyến mặt kề / đỉnh mặt chủ + nón; lấy
+      GIÁ TRỊ LỚN NHẤT (mép nêm không báo giả). Tia cứu phép đo không hợp lệ phải đi thật sự vào vật rắn.
+    - Vẫn không hợp lệ sau đo lại: giá trị = cận bảo thủ (khoảng cách tới mặt quay ngược gần nhất, ngoài vành-2; không có
+      thì 0) và đếm ``n_invalid`` -> người gọi phải fail closed.
+    ``stats`` (tùy chọn, ghi vào): ``n_invalid``, ``n_sub_eps`` (hit < 0.05*spacing, vẫn lấy giá trị thật), ``n_unbounded``
+    (đạt ``cap_mm``). ``fail_fast``: dừng ngay sau bước đỉnh khi đã dưới ``fail_below_mm`` (min đầy đủ chỉ có thể nhỏ hơn).
     """
     v = np.asarray(vertices, dtype=np.float64)
     f = np.asarray(faces, dtype=np.int64)
@@ -784,118 +798,240 @@ def min_wall_thickness(
     fn_u = fn / np.where(area2 > 0, area2, 1.0)[:, None]
     index = TriIndex(a, b, c)
     e1, e2 = b - a, c - a
-    t_eps = _RAY_EPS * spacing_mm
+    diag = float(np.linalg.norm(v.max(axis=0) - v.min(axis=0))) if len(v) else 1.0
+    t_min = _RAY_T_MIN * max(diag, 1.0)
+    cnt = {"n_invalid": 0, "n_sub_eps": 0, "n_unbounded": 0}
+    # vành đỉnh -> mặt (CSR) để kiểm tia đo lại và loại vành-2 ở cận bảo thủ
+    vf_order = np.argsort(f.ravel(), kind="stable")
+    vf_face = vf_order // 3
+    vf_start = np.concatenate([[0], np.cumsum(np.bincount(f.ravel(), minlength=len(v)))])
 
-    # A11-21: broadphase theo đoạn tia. Trước đây một quả cầu bán kính cap/2 quanh trung điểm tia (chứa vài trăm tam giác của cả hai tấm vỏ); nay
-    # cap_mm chia K đoạn, mỗi đoạn một quả cầu bán kính cap/(2K) quanh trung điểm của nó (hợp các cầu phủ trọn đoạn tia => vẫn là tập ứng viên đầy đủ),
-    # truy vấn bằng ``sparse_distance_matrix`` (C, không có danh sách Python), rồi lọc: (i) mặt hướng cùng chiều tia, (ii) tâm tam giác cách đường tia
-    # <= bán kính tam giác (tam giác cắt đoạn tia thì khoảng cách từ tâm tới tia <= bán kính ngoại tiếp-tâm). Chỉ sau đó mới tính Moller-Trumbore.
-    # Trùng (tia, tam giác) giữa các đoạn vô hại (min). Kết quả từng tia giống hệt bản cũ (kiểm: tests/test_guide_body.py).
+    # A11-21: broadphase theo đoạn tia: tầm L chia các đoạn dài cap/K, mỗi đoạn một quả cầu quanh trung điểm (hợp các cầu phủ trọn đoạn tia),
+    # truy vấn bằng ``sparse_distance_matrix``, lọc tâm tam giác cách đường tia <= bán kính tam giác rồi mới Moller-Trumbore.
     from scipy.spatial import cKDTree
 
-    n_seg = _RAY_SEGMENTS
-    seg_frac = (np.arange(n_seg) + 0.5) * (cap_mm / n_seg)
-    r_seg = cap_mm / (2.0 * n_seg)
+    seg_len = cap_mm / _RAY_SEGMENTS
+    r_seg = seg_len / 2.0
 
-    def candidates(p: np.ndarray, d: np.ndarray):
+    def candidates(p: np.ndarray, d: np.ndarray, reach: float):
+        n_seg = max(1, int(math.ceil(reach / seg_len - 1e-9)))
         qs, ts = [], []
         if index.tree is not None:
-            qpts = (p[:, None, :] + d[:, None, :] * seg_frac[None, :, None]).reshape(-1, 3)
+            qpts = (p[:, None, :] + d[:, None, :] * ((np.arange(n_seg) + 0.5) * seg_len)[None, :, None]).reshape(-1, 3)
             sp = cKDTree(qpts).sparse_distance_matrix(index.tree, r_seg + index.rmax_small, output_type="ndarray")
             ti = index.small_idx[sp["j"]]
             keep = sp["v"] - index.rad[ti] <= r_seg
             qs.append(sp["i"][keep] // n_seg)
             ts.append(ti[keep])
-            # distance 0 exactly is dropped by sparse output only when the segment midpoint equals a centroid bit for bit; the neighbouring
-            # segment ball (radius >= half the spacing of centres) still contains that triangle, so no ray loses a candidate
         if index.big_idx.size:
-            qi, ti = TriIndex.pairs(_BigOnly(index), p + d * (cap_mm / 2.0), cap_mm / 2.0)
+            half = n_seg * seg_len / 2.0
+            qi, ti = TriIndex.pairs(_BigOnly(index), p + d * half, half)
             qs.append(qi)
             ts.append(ti)
         if not qs:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
         return np.concatenate(qs), np.concatenate(ts)
 
-    def rays(p_all: np.ndarray, d_all: np.ndarray) -> np.ndarray:
-        out = np.full(p_all.shape[0], float(cap_mm))
-        for s0 in range(0, p_all.shape[0], chunk):
-            p, d = p_all[s0:s0 + chunk], d_all[s0:s0 + chunk]
-            qi, ti = candidates(p, d)
-            if qi.size == 0:
-                continue
-            dd = d[qi]
-            ok = np.einsum("ij,ij->i", dd, fn_u[ti]) > 0.0
-            qi, ti, dd = qi[ok], ti[ok], dd[ok]
-            rel = index.cent[ti] - p[qi]
-            sproj = np.einsum("ij,ij->i", rel, dd)
-            perp2 = np.einsum("ij,ij->i", rel, rel) - sproj * sproj
-            near = perp2 <= (index.rad[ti] * (1.0 + 1e-9) + 1e-9) ** 2
-            qi, ti, dd = qi[near], ti[near], dd[near]
-            pvec = np.cross(dd, e2[ti])
-            det = np.einsum("ij,ij->i", e1[ti], pvec)
-            ok = np.abs(det) > 1e-14
-            qi, ti, dd, pvec, det = qi[ok], ti[ok], dd[ok], pvec[ok], det[ok]
-            inv = 1.0 / det
-            tvec = p[qi] - a[ti]
-            u = np.einsum("ij,ij->i", tvec, pvec) * inv
-            qv = np.cross(tvec, e1[ti])
-            w = np.einsum("ij,ij->i", dd, qv) * inv
-            tt = np.einsum("ij,ij->i", e2[ti], qv) * inv
-            hit = (u >= -1e-9) & (w >= -1e-9) & (u + w <= 1.0 + 1e-9) & (tt > t_eps) & (tt <= cap_mm)
-            if np.any(hit):
-                res = np.full(p.shape[0], float(cap_mm))
-                np.minimum.at(res, qi[hit], tt[hit])
-                out[s0:s0 + chunk] = res
+    def first_hits(p: np.ndarray, d: np.ndarray, reach: float, own_v: Optional[np.ndarray], own_f: Optional[np.ndarray]):
+        """(t đầu tiên <= reach hoặc inf, mặt THOÁT tại t đó hoặc -1)."""
+        t1 = np.full(p.shape[0], np.inf)
+        face = np.full(p.shape[0], -1, dtype=np.int64)
+        qi, ti = candidates(p, d, reach)
+        if qi.size == 0:
+            return t1, face
+        rel = index.cent[ti] - p[qi]
+        dd = d[qi]
+        sproj = np.einsum("ij,ij->i", rel, dd)
+        perp2 = np.einsum("ij,ij->i", rel, rel) - sproj * sproj
+        keep = perp2 <= (index.rad[ti] * (1.0 + 1e-9) + 1e-9) ** 2
+        if own_v is not None:
+            keep &= ~(f[ti] == own_v[qi][:, None]).any(axis=1)
+        if own_f is not None:
+            keep &= ti != own_f[qi]
+        qi, ti, dd = qi[keep], ti[keep], dd[keep]
+        pvec = np.cross(dd, e2[ti])
+        det = np.einsum("ij,ij->i", e1[ti], pvec)
+        ok = np.abs(det) > 1e-14
+        qi, ti, dd, pvec, det = qi[ok], ti[ok], dd[ok], pvec[ok], det[ok]
+        inv = 1.0 / det
+        tvec = p[qi] - a[ti]
+        u = np.einsum("ij,ij->i", tvec, pvec) * inv
+        qv = np.cross(tvec, e1[ti])
+        w = np.einsum("ij,ij->i", dd, qv) * inv
+        tt = np.einsum("ij,ij->i", e2[ti], qv) * inv
+        hit = (u >= -1e-9) & (w >= -1e-9) & (u + w <= 1.0 + 1e-9) & (tt > t_min) & (tt <= reach)
+        qi, ti, dd, tt = qi[hit], ti[hit], dd[hit], tt[hit]
+        np.minimum.at(t1, qi, tt)
+        cos = np.einsum("ij,ij->i", dd, fn_u[ti])
+        first = (tt <= t1[qi] + t_min) & (cos > 0.0)        # mặt thoát tại giao điểm đầu tiên (kể cả trùng cạnh chung)
+        qi, ti, cos = qi[first], ti[first], cos[first]
+        order = np.lexsort((cos, qi))                       # mỗi tia: mặt thoát có cos nhỏ nhất
+        qi, ti = qi[order], ti[order]
+        head = np.ones(qi.size, dtype=bool)
+        head[1:] = qi[1:] != qi[:-1]
+        face[qi[head]] = ti[head]
+        return t1, face
+
+    def sheet_distance(p: np.ndarray, face: np.ndarray, own_v: Optional[np.ndarray], own_f: Optional[np.ndarray]) -> np.ndarray:
+        """Khoảng cách THẬT từ p tới phần "tấm" quanh mặt thoát (mặt đó + vành 1 cùng hướng)."""
+        fv = f[face].ravel()
+        ln = vf_start[fv + 1] - vf_start[fv]
+        qi = np.repeat(np.repeat(np.arange(face.size), 3), ln)
+        fi = vf_face[np.repeat(vf_start[fv] - (np.cumsum(ln) - ln), ln) + np.arange(int(ln.sum()))]
+        keep = np.einsum("ij,ij->i", fn_u[fi], fn_u[face[qi]]) >= _SHEET_COS
+        if own_v is not None:
+            keep &= ~(f[fi] == own_v[qi][:, None]).any(axis=1)
+        if own_f is not None:
+            keep &= fi != own_f[qi]
+        qi, fi = qi[keep], fi[keep]
+        near = closest_point_on_triangles(p[qi], a[fi], b[fi], c[fi])
+        out = np.full(face.size, np.inf)
+        np.minimum.at(out, qi, np.linalg.norm(near - p[qi], axis=1))
         return out
 
-    per = rays(v, -n_v)
-    if fail_below_mm is not None:
-        sus = np.flatnonzero(per < fail_below_mm)
-        if sus.size:
-            best = per.copy()
-            is_sus = np.zeros(v.shape[0], dtype=bool)
-            is_sus[sus] = True
-            fm = is_sus[f[:, 0]] | is_sus[f[:, 1]] | is_sus[f[:, 2]]
-            fi = np.flatnonzero(fm)
-            for k in range(3):
-                vi = f[fi, k]
-                sel = is_sus[vi]
-                if not np.any(sel):
-                    continue
-                r = rays(v[vi[sel]], -fn_u[fi[sel]])
-                np.maximum.at(best, vi[sel], r)
-            per = best
-    if fail_fast and fail_below_mm is not None and float(per.min()) < fail_below_mm:
-        # A11-21: các mẫu dày đặc phía sau chỉ THÊM giá trị vào ``per`` nên ``per.min()`` chỉ có thể giảm: đã dưới ngưỡng ở bước đỉnh thì cổng chắc chắn từ chối;
-        # bỏ qua bước mẫu (tốn nhiều nhất) để cấu hình mở thất bại không mất thêm thời gian. Giá trị trả về là min trên đỉnh (>= min đầy đủ).
+    def rays(p_all: np.ndarray, d_all: np.ndarray, own_v: Optional[np.ndarray] = None,
+             own_f: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """(bề dày từng tia chặn ở cap, cờ CHẮC). NaN = không hợp lệ (mặt đầu tiên là mặt vào / không gặp mặt nào).
+        CHẮC = mặt thoát là thành đối diện của một mặt tại gốc: giá trị = ``t_perp`` (kiểm bằng điểm thật trên tấm khi nghi
+        mỏng). Không chắc (thành bên ở mép/vành, mặt xiên): giá trị = dây cung ``t``, được phép đo lại."""
+        out = np.full(p_all.shape[0], np.nan)
+        firm = np.zeros(p_all.shape[0], dtype=bool)
+        todo = np.arange(p_all.shape[0])
+        reaches = [k * cap_mm for k in _RAY_REACH if k * cap_mm < diag] + [diag * 1.01 + seg_len]
+        refine_below = cap_mm if fail_below_mm is None else min(float(fail_below_mm), cap_mm)
+        for reach in reaches:
+            step = max(1, int(chunk * _RAY_REACH[0] * cap_mm / max(reach, cap_mm)))
+            miss = []
+            for s0 in range(0, todo.size, step):
+                sel = todo[s0:s0 + step]
+                ov = None if own_v is None else own_v[sel]
+                of = None if own_f is None else own_f[sel]
+                t1, face = first_hits(p_all[sel], d_all[sel], reach, ov, of)
+                found = np.isfinite(t1)
+                good = np.flatnonzero(found & (face >= 0))
+                if good.size:
+                    g = face[good]
+                    t = t1[good]
+                    if of is not None:
+                        anti = -np.einsum("ij,ij->i", fn_u[g], fn_u[of[good]])
+                    else:                                   # gốc là đỉnh: so với mọi mặt kề
+                        ids = ov[good]
+                        ln = vf_start[ids + 1] - vf_start[ids]
+                        qi = np.repeat(np.arange(ids.size), ln)
+                        fi = vf_face[np.repeat(vf_start[ids] - (np.cumsum(ln) - ln), ln) + np.arange(int(ln.sum()))]
+                        anti = np.full(ids.size, -1.0)
+                        np.maximum.at(anti, qi, -np.einsum("ij,ij->i", fn_u[g][qi], fn_u[fi]))
+                    opp = anti >= _OPPOSING_COS
+                    val = np.where(opp, t * np.einsum("ij,ij->i", d_all[sel[good]], fn_u[g]), t)
+                    chk = np.flatnonzero(opp & (val < refine_below) & (val < t - t_min))
+                    if chk.size:
+                        j = good[chk]
+                        sd = sheet_distance(p_all[sel[j]], g[chk], None if ov is None else ov[j], None if of is None else of[j])
+                        val[chk] = np.clip(sd, val[chk], t[chk])
+                    out[sel[good]] = np.minimum(val, cap_mm)
+                    firm[sel[good]] = opp
+                    cnt["n_sub_eps"] += int(np.count_nonzero(t < _RAY_EPS * spacing_mm))
+                miss.append(sel[~found])
+            todo = np.concatenate(miss) if miss else todo[:0]
+            if todo.size == 0:
+                break
+        return out, firm
+
+    def inward(d: np.ndarray, vids: np.ndarray) -> np.ndarray:
+        """Tia d[i] từ đỉnh vids[i] đi vào vật rắn so với mọi mặt kề (điều kiện cho tia CỨU phép đo không hợp lệ)."""
+        ln = vf_start[vids + 1] - vf_start[vids]
+        qi = np.repeat(np.arange(vids.size), ln)
+        fi = vf_face[np.repeat(vf_start[vids] - (np.cumsum(ln) - ln), ln) + np.arange(int(ln.sum()))]
+        bad = (np.einsum("ij,ij->i", d[qi], fn_u[fi]) > -_RETRY_MIN_COS) & (area2[fi] > 0)
+        ok = np.ones(vids.size, dtype=bool)
+        ok[qi[bad]] = False
+        return ok
+
+    def bound(points: np.ndarray, normals: np.ndarray, ring_seed: np.ndarray) -> np.ndarray:
+        """Cận bảo thủ cho phép đo không hợp lệ: khoảng cách tới mặt quay ngược gần nhất ngoài vành-2; không có -> 0."""
+        out = np.zeros(points.shape[0])
+        for i in range(points.shape[0]):
+            ring = np.zeros(v.shape[0], dtype=bool)
+            ring[ring_seed[i]] = True
+            for _ in range(2):
+                ring[f[ring[f].any(axis=1)].ravel()] = True
+            sel = (~ring[f].any(axis=1)) & (fn_u @ normals[i] < 0.0)
+            if np.any(sel):
+                out[i] = min(float(unsigned_distance_to_mesh(v, f[sel], points[i:i + 1])[0]), cap_mm)
+        return out
+
+    def finish(per: np.ndarray) -> Tuple[float, np.ndarray]:
+        cnt["n_unbounded"] = int(np.count_nonzero(per >= cap_mm))
+        if stats is not None:
+            stats.update(cnt)
         return float(per.min()), per
+
+    limit = -np.inf if fail_below_mm is None else float(fail_below_mm)
+    vid = np.arange(v.shape[0])
+    used = vf_start[1:] > vf_start[:-1]
+    per = np.full(v.shape[0], float(cap_mm))        # đỉnh không thuộc mặt nào: không phải bề mặt
+    firm = np.zeros(v.shape[0], dtype=bool)
+    per[used], firm[used] = rays(v[used], -n_v[used], own_v=vid[used])
+    invalid = np.isnan(per)
+    sus = np.flatnonzero(invalid | ((per < limit) & ~firm))
+    if sus.size:
+        best = np.where(np.isnan(per), -np.inf, per)
+        is_sus = np.zeros(v.shape[0], dtype=bool)
+        is_sus[sus] = True
+        fi = np.flatnonzero((is_sus[f[:, 0]] | is_sus[f[:, 1]] | is_sus[f[:, 2]]) & (area2 > 0))
+        for k in range(3):
+            sel = fi[is_sus[f[fi, k]]]
+            if not sel.size:
+                continue
+            vi = f[sel, k]
+            d = -fn_u[sel]
+            ok = ~invalid[vi] | inward(d, vi)
+            if not np.any(ok):
+                continue
+            r, _ = rays(v[vi[ok]], d[ok], own_v=vi[ok])
+            np.fmax.at(best, vi[ok], r)          # fmax bỏ NaN
+        bad = np.flatnonzero(best == -np.inf)
+        if bad.size:
+            cnt["n_invalid"] += int(bad.size)
+            best[bad] = bound(v[bad], n_v[bad], bad[:, None])
+        per = best
+    if fail_fast and fail_below_mm is not None and float(per.min()) < fail_below_mm:
+        # A11-21: các mẫu dày đặc phía sau chỉ THÊM giá trị vào ``per`` nên ``per.min()`` chỉ có thể giảm: đã dưới ngưỡng ở bước đỉnh thì cổng chắc
+        # chắn từ chối. Giá trị trả về là min trên đỉnh (>= min đầy đủ).
+        return finish(per)
     if sample_spacing_mm is not None:
         # mẫu dày đặc trong mặt/cạnh: tia theo -pháp tuyến MẶT (không có mép nêm giả vì dùng pháp tuyến mặt)
         sp_, sf_ = _surface_samples(v, f, float(sample_spacing_mm))
         if sp_.shape[0]:
-            per_s = rays(sp_, -fn_u[sf_])
-            if fail_below_mm is not None:
-                # mẫu nghi mỏng (thường ở nếp gấp: mặt nhỏ nghiêng làm tia theo pháp tuyến MẶT sượt qua mặt kề): đo lại theo
-                # pháp tuyến 3 đỉnh của mặt và lấy GIÁ TRỊ LỚN NHẤT; tấm mỏng thật thì mọi hướng đều ngắn
-                sus_s = np.flatnonzero(per_s < fail_below_mm)
-                if sus_s.size:
-                    for k in range(3):
-                        r = rays(sp_[sus_s], -n_v[f[sf_[sus_s], k]])
-                        per_s[sus_s] = np.maximum(per_s[sus_s], r)
-                    # nón _CONE_DEG quanh -pháp tuyến mặt: ở mép cắt phẳng, tia thẳng đứng sượt qua mặt cong kề (kết quả ngắn
-                    # giả); tấm mỏng thật có độ dày t cho tia nghiêng góc a dài t/cos(a) nên nhân cos(a) để KHÔNG đánh giá cao
-                    nf = -fn_u[sf_[sus_s]]
-                    e1_ = np.cross(nf, np.where(np.abs(nf[:, :1]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 1.0, 0]])))
-                    e1_ /= np.linalg.norm(e1_, axis=1)[:, None]
-                    e2_ = np.cross(nf, e1_)
-                    ca, sa = math.cos(math.radians(_CONE_DEG)), math.sin(math.radians(_CONE_DEG))
-                    cone = np.zeros(sus_s.size)
-                    for ph in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi):
-                        d = ca * nf + sa * (math.cos(ph) * e1_ + math.sin(ph) * e2_)
-                        cone = np.maximum(cone, rays(sp_[sus_s], d))
-                    per_s[sus_s] = np.maximum(per_s[sus_s], ca * cone)
+            keep = area2[sf_] > 0
+            sp_, sf_ = sp_[keep], sf_[keep]
+        if sp_.shape[0]:
+            per_s, firm_s = rays(sp_, -fn_u[sf_], own_f=sf_)
+            inv_s = np.isnan(per_s)
+            sus_s = np.flatnonzero(inv_s | ((per_s < limit) & ~firm_s))
+            if sus_s.size:
+                # mẫu nghi (thường ở nếp gấp/mép: tia pháp tuyến MẶT sượt mặt kề): đo lại theo pháp tuyến 3 đỉnh của mặt chủ và nón
+                best = np.where(inv_s[sus_s], -np.inf, per_s[sus_s])
+                nf = -fn_u[sf_[sus_s]]
+                e1_ = np.cross(nf, np.where(np.abs(nf[:, :1]) < 0.9, np.array([[1.0, 0, 0]]), np.array([[0, 1.0, 0]])))
+                e1_ /= np.linalg.norm(e1_, axis=1)[:, None]
+                e2_ = np.cross(nf, e1_)
+                ca, sa = math.cos(math.radians(_CONE_DEG)), math.sin(math.radians(_CONE_DEG))
+                dirs = [-n_v[f[sf_[sus_s], k]] for k in range(3)]
+                dirs += [ca * nf + sa * (math.cos(ph) * e1_ + math.sin(ph) * e2_) for ph in (0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi)]
+                for d in dirs:
+                    ok = np.einsum("ij,ij->i", d, nf) >= _RETRY_MIN_COS
+                    if not np.any(ok):
+                        continue
+                    r, _ = rays(sp_[sus_s][ok], d[ok], own_f=sf_[sus_s][ok])
+                    best[ok] = np.fmax(best[ok], r)
+                bad = np.flatnonzero(best == -np.inf)
+                if bad.size:
+                    cnt["n_invalid"] += int(bad.size)
+                    best[bad] = bound(sp_[sus_s][bad], -nf[bad], f[sf_[sus_s][bad]])
+                per_s[sus_s] = best
             per = np.concatenate([per, per_s])
-    return float(per.min()), per
+    return finish(per)
 
 
 # ---------------------------------------------------------------------------- pipeline
@@ -1375,9 +1511,13 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     tol_t = 2.0 * tol
     if tol_t >= T:
         raise GuideBodyError(f"cận đo độ dày {tol_t:.4f} mm >= thickness {T}: giảm spacing_mm để kiểm được")
-    tmin, _ = min_wall_thickness(vw, fi, cap_mm=T, spacing_mm=s, fail_below_mm=T - tol_t, sample_spacing_mm=s, fail_fast=True)
+    wall_stats: Dict[str, int] = {}
+    tmin, _ = min_wall_thickness(vw, fi, cap_mm=T, spacing_mm=s, fail_below_mm=T - tol_t, sample_spacing_mm=s, fail_fast=True,
+                                 stats=wall_stats)
     if tmin < T - tol_t:
         raise GuideBodyError(f"thân mỏng hơn thickness: đo {tmin:.4f} mm < {T} mm - cận {tol_t:.4f} mm")
+    if wall_stats["n_invalid"]:
+        raise GuideBodyError(f"không đo được độ dày tại {wall_stats['n_invalid']} điểm (tia không đi trong vật rắn): fail closed")
     tm["final_checks"] = time.perf_counter() - t0
     tm["total"] = time.perf_counter() - t_all
 
@@ -1389,7 +1529,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         "max_grid_bound_fraction": frac, "axis_unit_tol": aut,
         "tolerance_mm": tol, "grid_bound_mm": _BOUND * s, "post_process_dev_mm": dev, "taubin_max_displacement_mm": smooth_disp,
         "bore_radius_min_mm": bore_min, "bore_rho_exact_min_mm": bore_exact, "bore_radius_nominal_mm": list(bore_r),
-        "min_thickness_mm": tmin, "thickness_required_mm": T, "thickness_tolerance_mm": tol_t,
+        "min_thickness_mm": tmin, "thickness_required_mm": T, "thickness_tolerance_mm": tol_t, "thickness_stats": wall_stats,
         "undercut_mode": undercut, "decimation": dec_info, "hugging": _hug_summary(hugging),
         "bore_scope": "trụ vô hạn đồng trục sleeve",
         "windows": win_checks, "seats": seat_checks, "thin_opening": thin_info, "iso_self_intersection": iso_si_info, "iso_method": iso_res.method, "sdf_backend": sdf_backend_used,

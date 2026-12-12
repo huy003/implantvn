@@ -510,3 +510,111 @@ def test_selfint_vtk_matches_numpy_analytic_and_query():
     a = self_intersections(vf, ff, backend="numpy", return_pairs=True)
     b = self_intersections(vf, ff, backend="vtk", return_pairs=True)
     assert a[0] == b[0] and np.array_equal(a[2], b[2])
+
+
+# ------------------------------------------------------------------ A11-26 (R-07 §2 S-1..S-3): kiểm tự cắt nắp
+
+
+def _soup(tris):
+    v = np.asarray(tris, dtype=float).reshape(-1, 3)
+    return v, np.arange(len(v)).reshape(-1, 3)
+
+
+_QUAD = [[(0, 0, 0), (10, 0, 0), (10, 10, 0)], [(0, 0, 0), (10, 10, 0), (0, 10, 0)]]      # nắp z = 0
+_UP = [(np.array([0.0, 0.0, 1.0]), 0.0)]
+
+
+@pytest.mark.parametrize("off", [1e-7, 1e-6, 1e-5, 1e-4, 1e-3])
+def test_a1126_original_piercing_cap_by_tiny_offset_is_counted(off):
+    from ivn import ios_close as ic
+    pierce = [(2, 1, -off), (4, 1, 2.0), (3, 3, 2.0)]                     # một đỉnh chọc dưới nắp `off`
+    v, f = _soup([pierce] + _QUAD)
+    assert ic._selfint_new_faces(v, f, 1, 2, _UP, [(1, 3)]) == 1
+    assert ic._selfint_new_faces(v, f, 1, 2, _UP) == 1
+
+
+def test_a1126_preexisting_original_pair_not_counted_as_new():
+    from ivn import ios_close as ic
+    a = [(20, 0, 0.005), (21, 0, 0.005), (20, 1, 0.005)]
+    b = [(20.2, 0.2, 0.001), (20.2, 0.2, 0.012), (20.2, 0.8, 0.012)]      # cắt a, trong 0,012 mm của mặt cắt, xa nắp
+    v, f = _soup([a, b] + _QUAD)
+    assert ic.self_intersections(v, f, query=np.arange(2), backend="numpy")[0] == 1
+    assert ic._selfint_new_faces(v, f, 2, 2, _UP, [(2, 4)]) == 0
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a1126_noisy_cap_equals_full_scan_new_pairs(seed):
+    from ivn import ios_close as ic
+    rng = np.random.default_rng(seed)
+    cap = np.array(_QUAD, float)
+    cap[..., 2] = rng.uniform(-1e-3, 1e-3) * rng.integers(0, 2, cap.shape[:2])      # đỉnh nắp nhiễu tới 1e-3 mm
+    base = rng.uniform((0, 0, 0), (10, 10, 1.0), (30, 1, 3))
+    orig = base + rng.uniform(-1.5, 1.5, (30, 3, 3))
+    orig[..., 2] = np.abs(orig[..., 2]) - rng.uniform(0, 0.2)
+    v, f = _soup(list(orig) + list(cap))
+    _, _, pairs = ic.self_intersections(v, f, query=np.arange(30, 32), return_pairs=True, backend="numpy")
+    assert ic._selfint_new_faces(v, f, 30, 2, _UP, [(30, 32)]) == len(pairs)
+
+
+@pytest.mark.parametrize("z,hit", [(0.0, True), (1e-6, True), (1e-4, True), (1e-3, True), (0.01, False)])
+def test_a1126_coplanar_layer_over_cap_fails_closed(z, hit):
+    from ivn import ios_close as ic
+    layer = [(2, 1, z), (6, 1, z), (4, 4, z)]
+    v, f = _soup([layer] + _QUAD)
+    assert (ic._coplanar_cap_overlap(v, f, [(1, 3)], _UP) is not None) == hit
+
+
+def test_a1126_coplanar_check_ignores_side_by_side_and_steep_slivers():
+    from ivn import ios_close as ic
+    beside = [(20, 1, 1e-4), (26, 1, 1e-4), (24, 4, 1e-4)]                # cùng dải cao nhưng không chồng
+    sliver = [(2, 1, 0.0), (6, 1, 0.0), (4, 1.0001, 9e-4)]                # mảnh cắt của thành gần dựng đứng
+    v, f = _soup([beside, sliver] + _QUAD)
+    assert ic._coplanar_cap_overlap(v, f, [(2, 4)], _UP) is None
+
+
+def test_a1126_overlap_area_analytic():
+    from ivn import ios_close as ic
+    a = np.array([(0, 0), (4, 0), (0, 4)], float) + 1e5
+    b = np.array([(1, 1), (5, 1), (1, 5)], float) + 1e5
+    assert ic._overlap_area_2d(a, b) == pytest.approx(2.0, abs=1e-6)          # tam giác (1,1),(3,1),(1,3)
+    assert ic._overlap_area_2d(a, b[::-1]) == pytest.approx(2.0, abs=1e-6)
+    assert ic._overlap_area_2d(a, a + 10.0) == 0.0
+
+
+def _three_ring_mesh():
+    """Phản ví dụ A11-25 G1: 255 mặt, ba vòng tam giác gần phẳng (z = 5e-7/8e-7/2e-7 mm)."""
+    base = np.array([(0, 0), (1, 0), (0, 1)], float)
+    base -= base.mean(axis=0)
+    v = []
+    for scale, z in ((0.60, 5e-7), (0.45, 8e-7), (0.25, 2e-7)):
+        v += [(*(p * scale), z) for p in base]
+    f = []
+    for ring in (0, 3):
+        for i in range(3):
+            j = (i + 1) % 3
+            o0, o1, i0, i1 = ring + i, ring + j, ring + 3 + i, ring + 3 + j
+            f += [(o0, o1, i1), (o0, i1, i0)]
+    f.append((6, 7, 8))
+
+    def split(face, z=None):
+        p = np.mean([v[i] for i in face], axis=0)
+        v.append((p[0], p[1], p[2] if z is None else z))
+        n = len(v) - 1
+        return [(face[0], face[1], n), (face[1], face[2], n), (face[2], face[0], n)]
+
+    k = f.index((0, 1, 4))
+    top = split(f.pop(k), z=1.0)
+    for _ in range(4):
+        top = [s for t in top for s in split(t)]
+    f += top
+    return np.array(v, float), np.array(f)
+
+
+def test_a1126_255_face_epsilon_cap_is_rejected():
+    from pathlib import Path
+    from ivn import ios_close as ic
+    v, f = _three_ring_mesh()
+    assert len(f) == 255 and len(v) == 130
+    preset = ic.load_preset(ic.default_preset_path())
+    with pytest.raises(ic.IOSCloseError, match="tự cắt|đồng phẳng"):
+        ic.close_open_scan(v, f, params=preset, crop_roi=ic.CropROI(up_lps=(0, 0, 1), depth_mm=1.0), strict_cut=True)

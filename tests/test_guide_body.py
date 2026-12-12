@@ -17,6 +17,7 @@ from ivn.guide_hug import HugParams, Hugger, HuggingError, bsr_observed_hug_para
 from ivn.mesh_decimate import MeshDecimateError, decimate_quadric
 from ivn.mesh_offset import closest_point_on_triangles, signed_distance_grid, unsigned_distance_to_mesh
 from ivn.mesh_ops import mesh_topology_report
+from ivn.mesh_selfint import self_intersections
 from tests.test_mesh_offset import box, icosphere
 
 S = 0.25         # spacing (mm)
@@ -391,9 +392,25 @@ def test_hugging_in_pipeline_remeasures_thickness():
     h = Hugger(HugParams(reach_mm=0.5, target_gap_mm=OFF, max_iterations=15, tol_mm=0.01, angle0_rad=0.349066,
                          angle_end_ratio=0.33, step_cap_factor=1.1, smooth_a=0.5, smooth_b=0.3, pull_a=0.8,
                          pull_b=0.2, ramp_rings=3), require_converged=False)
-    r = _build(hugging=h, smooth=SmoothSpec(4, 0.5, -0.53))
+    # A11-26 (W-2): SmoothSpec(4, 0.5, -0.53) đã GẬP mặt phantom này ngay cả khi không có hook (tự cắt), hugging không gỡ được
+    # -> không còn bỏ hit ngắn nên cổng độ dày phải từ chối, thay vì bỏ qua giao điểm < 0.05*spacing như trước
+    seen = []
+
+    def spy(vw, fi, ctx):
+        out = h(vw, fi, ctx)
+        seen.append(self_intersections(out, fi, backend="numpy")[0])
+        return out
+
+    with pytest.raises(GuideBodyError, match="thân mỏng"):
+        _build(hugging=spy, smooth=SmoothSpec(4, 0.5, -0.53))
     assert h.last is not None and h.last.iterations >= 1
-    assert r.checks["hugging"]["iterations"] == h.last.iterations
+    assert seen and seen[0] > 0
+
+
+def test_hook_in_pipeline_remeasures_thickness():
+    # đường nối hugging vào pipeline: hook không gập mặt (dịch cứng 0,05 mm) -> dựng được và độ dày được đo lại trên mesh cuối
+    r = _build(hugging=lambda vw, fi, ctx: vw + np.array([0.0, 0.0, -0.05]))   # không Taubin: smooth trên gập mặt phantom
+    assert r.checks["hugging"] is True
     assert r.checks["min_thickness_mm"] >= THK - r.checks["thickness_tolerance_mm"]
     assert r.checks["post_process_dev_mm"] > 0.0
 
@@ -537,9 +554,9 @@ def _hug_params(n_iter):
 def test_hugging_not_converged_flag_and_require_converged():
     # N=1: không thể hội tụ -> cờ converged=False, vẫn dựng được khi require_converged=False
     h = Hugger(_hug_params(1), require_converged=False)
-    r = _build(hugging=h, smooth=SmoothSpec(4, 0.5, -0.53))
+    with pytest.raises(GuideBodyError, match="thân mỏng"):       # A11-26: mesh sau hugging bị gập -> cổng độ dày từ chối
+        _build(hugging=h, smooth=SmoothSpec(4, 0.5, -0.53))
     assert h.last.exit_reason == "max_iterations" and h.last.converged is False
-    assert r.checks["hugging"]["converged"] is False
     # require_converged=True -> fail closed
     h2 = Hugger(_hug_params(1), require_converged=True)
     with pytest.raises(GuideBodyError, match="hội tụ"):
@@ -717,3 +734,74 @@ def test_min_rho_clipped_lattice_fuzz_2000():
             n_diff += 1
     assert nbad == 0
     assert n_diff <= 20                  # khác biệt (hướng an toàn) chỉ ở ca chạm biên chính xác: hiếm
+
+
+# ------------------------------------------------------------------ A11-26 (R-07 §3 W-1..W-4): độ dày chiếu vuông góc, không trả cap giả
+
+
+def _plate(t, w=8.0, rot=None, shift=(0.0, 0.0, 0.0)):
+    v = np.array([(x, y, z) for z in (-t / 2, t / 2) for y in (-w / 2, w / 2) for x in (-w / 2, w / 2)], dtype=np.float64)
+    quads = [(0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)]
+    f = np.array([face for a, b, c, d in quads for face in ((a, b, c), (a, c, d))])
+    if rot is not None:
+        v = v @ rot.T
+    return v + np.asarray(shift), f
+
+
+def _rot(axis, deg):
+    a = np.asarray(axis, float) / np.linalg.norm(axis)
+    k = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+    th = math.radians(deg)
+    return np.eye(3) + math.sin(th) * k + (1 - math.cos(th)) * (k @ k)
+
+
+def _measure(v, f, fail=2.6, **kw):
+    st = {}
+    t, per = min_wall_thickness(v, f, cap_mm=3.0, spacing_mm=0.25, fail_below_mm=fail, sample_spacing_mm=0.25, stats=st, **kw)
+    return t, per, st
+
+
+@pytest.mark.parametrize("t", [2.59, 0.4, 0.05, 0.0125, 0.01])
+@pytest.mark.parametrize("fail", [2.6, None])
+def test_thin_plate_and_membrane_exact(t, fail):
+    v, f = _plate(t)
+    m, per, st = _measure(v, f, fail)
+    assert m == pytest.approx(t, abs=1e-9) and st["n_invalid"] == 0
+    assert (st["n_sub_eps"] > 0) == (t < 0.05 * 0.25)        # màng mỏng hơn 0.05*spacing: đo thật, không bỏ hit
+
+
+@pytest.mark.parametrize("deg", [30.0, 60.0])
+@pytest.mark.parametrize("t", [0.01, 1.0, 2.59, 2.61])
+def test_tilted_plate_perpendicular_thickness(deg, t):
+    v, f = _plate(t, rot=_rot((1.0, 0.3, 0.0), deg), shift=(40.0, -30.0, 55.0))
+    m, _, st = _measure(v, f)
+    assert m == pytest.approx(t, abs=1e-9) and st["n_invalid"] == 0
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_random_pose_plate_both_gate_modes(seed):
+    rng = np.random.default_rng(seed)
+    t = float(rng.uniform(0.02, 2.95))
+    v, f = _plate(t, w=float(rng.uniform(6.0, 14.0)), rot=_rot(rng.normal(size=3), float(rng.uniform(0, 180))),
+                  shift=rng.uniform(-80, 80, 3))
+    for fast in (False, True):
+        m, _, st = _measure(v, f, fail_fast=fast)
+        assert m == pytest.approx(t, abs=1e-8) and st["n_invalid"] == 0
+        assert (m < 2.6) == (t < 2.6)
+
+
+def test_inverted_surface_is_invalid_never_cap():
+    v, f = _plate(1.0)
+    m, per, st = _measure(v, f[:, ::-1])              # pháp tuyến hướng vào: mọi tia đi ra ngoài vật rắn
+    assert st["n_invalid"] > 0 and m < 3.0 and not np.any(per >= 3.0)
+
+
+def test_wedge_20_degrees_keeps_legacy_retry_and_counts_nothing_invalid():
+    # lăng trụ nêm 20°: mặt xiên không phải "thành đối diện" (> 16°) nên vẫn được đo lại như K18, không khóa cứng số mỏng ở mép
+    h = 8.0 * math.tan(math.radians(20.0))
+    v = np.array([(0, 0, 0), (8, 0, 0), (8, 0, h), (0, 6, 0), (8, 6, 0), (8, 6, h)], float)
+    f = np.array([(0, 1, 2), (3, 5, 4), (0, 3, 4), (0, 4, 1), (1, 4, 5), (1, 5, 2), (0, 2, 5), (0, 5, 3)])
+    assert mesh_topology_report(v, f).is_closed_manifold
+    st = {}
+    m, _ = min_wall_thickness(v, f, cap_mm=3.0, spacing_mm=0.25, fail_below_mm=2.6, stats=st)      # chỉ đỉnh
+    assert m >= 2.6 - 1e-9 and st["n_invalid"] == 0
