@@ -1,0 +1,12 @@
+# A11-25 · team/A11-25 · 12/12/2026 · Cần WP sửa
+- Audit `53f797c..8abe0af` trong `docs/audit/AUDIT_A11_21_22_23.md`. Chỉ sửa tài liệu và test.
+- G1/G2 quét nắp bỏ 6 cặp tự cắt trên phantom 255 mặt và có thể đếm nhầm cặp gốc–gốc.
+- G3 hộp 2,59 mm đo lại 2,657 mm ở cả hai bản. Broadphase 4 đoạn trùng 103616/103616 giá trị.
+- U1 kéo/Undo cùng bước có thể dùng pose cũ. U2 giữ last_result ca trước. U3 Ti-base nháp còn trong audit. U4 lỗi ghi nhãn lần hai để STL tạm thiếu DO NOT PRINT.
+- PASS tách preview khỏi last_result, chặn preview khi audit, xóa preview_node/pose khi đổi ca, PDF nháp giữ UNKNOWN và CHƯA DUYỆT, ReviewGraph không đổi.
+- `tests/test_audit_a1121_22.py` đạt 19 passed, 7 xfailed strict. Với --runxfail tái hiện đúng 7 lỗi.
+- Worktree thiếu .venv riêng, dùng ../../implantvn/.venv/bin/python (macOS, Python 3.14.6) từ worktree.
+- `python -m pytest -q -n 4 --dist loadfile tests slicer/ImplantVN/tests` → 3248 passed, 41 skipped, 7 xfailed, 44 warnings in 548.79s (0:09:08).
+- `python scripts/check_portability.py` → OK: 0 portability violations found.
+- Parity 35 ID, chỉ M7-04 lên L5. L4+ 30/35, L5+ 9/35, L6+ 4/35, L7 0. CSV khớp Markdown.
+- A11-25 chỉ chạy synthetic. Số 32,7/21,8 s từ A11-21. PASS hai mẫu A11-22 do bên giao việc cung cấp, chưa kiểm định bác sĩ.

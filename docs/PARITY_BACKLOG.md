@@ -1,17 +1,25 @@
 # Backlog triển khai theo Feature Parity (cập nhật 12/12/2026)
 
-Mốc gốc 10/12 lấy từ FULL FEATURE PARITY AUDIT (Gemini, `main @ 72c3e11`). Ma trận gốc có tham chiếu BSR được lưu ngoài repo. Mốc 12/12 ghi bằng chứng trong repo tại `main @ 53f797c`. Mẫu số của cả hai mốc là **N = 35** tính năng Implant. [Ma trận 12/12](audit/IMPLANTVN_PARITY_MATRIX_2026-12-12.csv) · [Báo cáo cập nhật](audit/FEATURE_PARITY_UPDATE_2026-12-12.md)
+Mốc gốc 10/12 lấy từ FULL FEATURE PARITY AUDIT (Gemini, `main @ 72c3e11`). Ma trận gốc có tham chiếu BSR được lưu ngoài repo. A11-23 chấm tại `53f797c`. A11-25 rà lại tại `8abe0af` với cùng **N = 35** tính năng Implant. [Ma trận 12/12](audit/IMPLANTVN_PARITY_MATRIX_2026-12-12.csv) · [Báo cáo cập nhật](audit/FEATURE_PARITY_UPDATE_2026-12-12.md) · [Audit A11-25](audit/AUDIT_A11_21_22_23.md)
 
-| Mức | Baseline 10/12 · `72c3e11` | Rà soát 12/12 · `53f797c` |
-|---|---:|---:|
-| L2+ | 30/35 (85,7%) | 33/35 (94,3%) |
-| L3+ | 28/35 (80,0%) | 33/35 (94,3%) |
-| L4+ | 15/35 (42,9%) | 30/35 (85,7%) |
-| L5+ | 6/35 (17,1%) | 8/35 (22,9%) |
-| L6+ | 3/35 (8,6%) | 4/35 (11,4%) |
-| L7 | 0/35 (0,0%) | 0/35 (0,0%) |
+| Mức tích lũy | 10/12 · `72c3e11` | 12/12 · `53f797c` | 12/12 · `8abe0af` |
+|---|---:|---:|---:|
+| L0+ | 35/35 (100,0%) | 35/35 (100,0%) | 35/35 (100,0%) |
+| L1+ | 30/35 (85,7%) | 33/35 (94,3%) | 33/35 (94,3%) |
+| L2+ | 30/35 (85,7%) | 33/35 (94,3%) | 33/35 (94,3%) |
+| L3+ | 28/35 (80,0%) | 33/35 (94,3%) | 33/35 (94,3%) |
+| L4+ | 15/35 (42,9%) | 30/35 (85,7%) | 30/35 (85,7%) |
+| L5+ | 6/35 (17,1%) | 8/35 (22,9%) | 9/35 (25,7%) |
+| L6+ | 3/35 (8,6%) | 4/35 (11,4%) | 4/35 (11,4%) |
+| L7 | 0/35 (0,0%) | 0/35 (0,0%) | 0/35 (0,0%) |
 
-Demo chạy được chỉ là một mốc. Nó không có nghĩa là sản phẩm đã hoàn thành.
+Tại `8abe0af`, số ID ở **đúng từng mức** từ L0 đến L7 lần lượt là **2, 0, 0, 3, 21, 5, 4, 0**. Chỉ BSP-M7-04 tăng một mức so với `53f797c`.
+
+## Bằng chứng mới và việc cần mở sau A11-25
+
+- [K29](knowledge/K29_guide_speed.md) và [A11-21](../outputs/agent_mailbox/to_claude/A11-21_DONE.md) đo xuất máng nghiên cứu 0,23 mm trong PythonSlicer với cùng pose mô phỏng. Hàm dưới giảm từ 137,9 xuống **32,7 s**, hàm trên từ 52,4 xuống **21,8 s**. Mốc GUI K28 dùng điều kiện khác.
+- [Runner A11-22](../scripts/slicer_e2e_real_chain.py) đi 4→7→6→7→9 qua ghép IOS, thay pose, tạo mão trên Ti-base, xem trước máng 0,38 mm và xuất PDF nháp. Theo kết quả được cung cấp cho A11-25, `real_lower` PASS với STL 14132 mặt và PDF 23824 byte, `real_upper` PASS với STL 17892 mặt và PDF 23658 byte. Cổng xuất PDF chính thức vẫn đóng.
+- Ưu tiên WP sửa quét nắp và đo lại thành mỏng (G1–G3), đồng bộ pose khi kéo/Undo, xóa kết quả cũ và ghi nhãn nháp trước khi công bố file (U1–U4). [Probe synthetic](../tests/test_audit_a1121_22.py) ghi nhận bảy phản ví dụ. Mức L mô tả bằng chứng thực thi, chưa xác nhận an toàn.
 
 ## Quy tắc nâng L-level (chỉ nâng khi có bằng chứng)
 
@@ -104,3 +112,7 @@ Các mức trong bảng WP là mục tiêu theo kế hoạch 10/12. Mức đã x
 | 12/12 | A10-01/09, A11-09 | BSP-M1-02, BSP-M5-04 | L4 → L5 | Script kiểm Lưu/Mở, Undo/Redo và đo lại an toàn trên phantom. |
 | 12/12 | A10-01, A11-17 | BSP-M5-02 | L4 → L6 | Kéo implant qua 3D/Red trên cả hai mẫu ở chế độ Trải nghiệm, có kiểm đồng bộ MPR và ô số. |
 | 12/12 | A10-02, A11-17, A11-23 | BSP-M2-02, BSP-M2-03 | L5 → L4 | Rà lại phạm vi L5. Còn thiếu click-through bộ điều khiển reslice theo implant và thao tác dựng/sửa cung Pano/CPR. |
+| 12/12 | A11-21 `92156fa` | BSP-M6-03, BSP-M8-02 | L4 → L4 | Tăng tốc xuất và chuẩn bị lưới. Còn thiếu cửa sổ và luồng xử lý mesh tổng quát. |
+| 12/12 | A11-22 `98d04ac`, A11-25 | BSP-M7-04 | L4 → L5 | Bấm tạo mão trên Ti-base, kiểm kín, trục và node. Chưa có số đo kênh vít riêng trên hai mẫu. |
+| 12/12 | A11-22 `98d04ac`, A11-25 | BSP-M4-01, BSP-M6-01/02/03, BSP-M7-01 | L4 → L4 | Nút ghép có điều kiện. Hướng lắp, contour và mão sinh tự động. Preview chưa kiểm cửa sổ. |
+| 12/12 | A11-22 `98d04ac`, A11-25 | BSP-M1-01, BSP-M5-02, BSP-M8-01, BSP-M9-01 | L6, L6, L6, L5 giữ nguyên | Hai lượt qua widget Trải nghiệm có STL và PDF nháp. Chưa xuất PDF phẫu thuật qua chuỗi duyệt. |
