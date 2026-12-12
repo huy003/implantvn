@@ -9,10 +9,12 @@ Thành phần (sát BSR, ``docs/research/R-02_R-03_bsr_dossier.md``):
   Drill-stop (``BSP!0x140b595d0``) chưa đủ dữ liệu (f₄₀₀ [CXM], H_ds/D_ds [S]) -> truyền ``drill_stop`` = FAIL CLOSED.
 - :func:`bsr_window_auto_size` — kích thước cửa sổ tự sinh ``BSP!0x140b540e0`` [L3]: X = 0.9·w_t, Y = 1.5·T + 5.0,
   Z = max(2.0, 3.0·T), T = max(endo, guide thickness) (``BSP!0x140279680``).
-- :func:`auto_window_specs` — "mỗi X răng" (``GuideWindowGeneratedEveryXTooth``, quan sát 3). Chỗ chưa giải mã:
-  chỉ số răng bắt đầu (``0x140b532d0``, [CXM]) -> tham số ``start_index`` BẮT BUỘC; vị trí/hướng hộp (tịnh tiến 1.0/1.5
-  theo nhóm răng {3,4,11,12}, [P] nghĩa [S]) KHÔNG tái hiện: tâm = trung điểm hai mốc răng, X dọc mốc gần→xa, Y dọc
-  ``up_axis_lps`` (hướng chèn), Z = X×Y — mọi cửa sổ tự sinh gắn nhãn ESTIMATED, cần bác sĩ chỉnh/duyệt.
+- :func:`select_window_teeth` — quy tắc chọn răng "mỗi X răng" của BSR (``BSP!0x140b532d0`` + ``0x140b51fb0``, đối chiếu
+  pseudocode + assembly): KHÔNG có "chỉ số bắt đầu", neo vào các răng implant.
+- :func:`auto_window_specs` — cửa sổ tự sinh. ``implant_fdi`` -> quy tắc BSR; răng có khung ``frame_lps`` -> vị trí hộp
+  ``BSP!0x140b53a30`` (nhóm thứ tự {3,4,11,12}: hằng ở preset; nghĩa nhóm và hướng khung [S]), không có khung -> tâm =
+  trung điểm hai mốc (ESTIMATED). ``start_index`` (cũ, KHÔNG phải BSR) còn giữ cho caller chưa nối răng implant, có
+  ``DeprecationWarning``.
 - :func:`load_guide_preset` — preset quan sát ``config/presets/guide_bsr_observed.json`` (``preset_source="bsr_observed"``,
   ``requires_doctor_confirmation=true``); preset sai nhãn -> lỗi.
 """
@@ -20,19 +22,21 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ivn.frames import FrameError, assert_rigid
 from ivn.guide_body import (GuideBodyError, GuideBodyResult, SleeveSeatSpec, WindowSpec, build_guide_body,
                             seat_spec_bsr)
 
 __all__ = [
     "GuideWindowError", "GuidePreset", "ToothLandmarks", "AutoWindowResult", "GuideWindowResult",
     "PRESET_PATH", "REVIEW_STATUS_DRAFT", "STATUS_LABELS", "load_guide_preset", "bsr_window_auto_size",
-    "window_matrix", "auto_window_specs", "build_guide_with_windows", "seat_spec_bsr",
+    "window_matrix", "auto_window_specs", "select_window_teeth", "arch_ordinal", "bsr_window_local_offset", "build_guide_with_windows", "seat_spec_bsr",
 ]
 
 PRESET_PATH = Path(__file__).resolve().parents[1] / "config" / "presets" / "guide_bsr_observed.json"
@@ -138,6 +142,7 @@ class ToothLandmarks:
     fdi: int
     mesial_lps: Any
     distal_lps: Any
+    frame_lps: Any = None   # 4x4 cứng: khung răng (cục bộ -> LPS); None = chưa có khung (vị trí cửa sổ ESTIMATED theo mốc)
 
 
 @dataclass(frozen=True)
@@ -149,26 +154,106 @@ class AutoWindowResult:
     labels: Tuple[str, ...] = STATUS_LABELS
 
 
-def auto_window_specs(teeth: Sequence[ToothLandmarks], *, guide_thickness_mm: float, endo_thickness_mm: float,
-                      every_x_tooth: int, start_index: int, up_axis_lps: Any) -> AutoWindowResult:
-    """Cửa sổ tự sinh mỗi ``every_x_tooth`` răng theo THỨ TỰ CUNG người gọi đưa vào (chỉ số start_index, +X, +2X...).
+def arch_ordinal(fdi: int) -> int:
+    """Thứ tự răng 0..15 trong cung: 18..11,21..28 (hàm trên) / 48..41,31..38 (hàm dưới). Chiều đếm của BSR là [S]."""
+    if isinstance(fdi, (bool, np.bool_)) or not isinstance(fdi, (int, np.integer)):
+        raise GuideWindowError(f"FDI phải là số nguyên, nhận {fdi!r}")
+    q, n = divmod(int(fdi), 10)
+    if q not in (1, 2, 3, 4) or not 1 <= n <= 8:
+        raise GuideWindowError(f"FDI {fdi} không phải răng vĩnh viễn (11..48)")
+    return 8 - n if q in (1, 4) else 7 + n
 
-    ``start_index`` BẮT BUỘC (quy tắc chọn răng của BSR ``0x140b532d0`` mới L2 [CXM]). Răng có w_t² < DBL_MIN bị bỏ
-    (như BSR trả vector rỗng) và ghi vào ``skipped``. Không chọn được răng nào -> ``GuideWindowError`` (fail closed).
+
+def select_window_teeth(present: Sequence[int], implants: Sequence[int], every_x_tooth: int) -> Tuple[int, ...]:
+    """Thứ tự răng cần cửa sổ theo ``BSP!0x140b532d0`` -> ``0x140b51fb0``.
+
+    ``present``/``implants``: thứ tự răng (số nguyên, tăng theo cung). S = hợp hai tập, đánh rank 0..N-1; ô implant = 'o'.
+    Trước implant đầu: p0 - k*X; sau implant cuối: p_last + k*X; giữa hai implant a < b, mid = (a+b)//2: từ a đi +X khi
+    ``< mid``, từ b đi -X khi ``> mid``; cuối cùng ô mid (nếu còn trống) nhận cửa sổ khi khoảng hở tới cửa sổ/implant GẦN NHẤT
+    mỗi bên >= 0.5*X - 1 (assembly: thanh ghi a, b được ghi đè bằng vị trí đánh dấu cuối). Không có implant -> rỗng."""
+    if isinstance(every_x_tooth, (bool, np.bool_)) or not isinstance(every_x_tooth, (int, np.integer)) or every_x_tooth < 1:
+        raise GuideWindowError("every_x_tooth phải là số nguyên >= 1")
+    for x in list(present) + list(implants):
+        if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)):
+            raise GuideWindowError(f"thứ tự răng phải là số nguyên, nhận {x!r}")
+    x = int(every_x_tooth)
+    ids = sorted(set(int(i) for i in present) | set(int(i) for i in implants))
+    imp = set(int(i) for i in implants)
+    n = len(ids)
+    pos = [r for r, t in enumerate(ids) if t in imp]
+    if not pos:
+        return ()
+    mark = set()
+    mark.update(range(pos[0] - x, -1, -x))
+    mark.update(range(pos[-1] + x, n, x))
+    half = 0.5 * x - 1.0
+    for a, b in zip(pos, pos[1:]):
+        mid = (a + b) // 2
+        left, right = a, b
+        for r in range(a + x, mid, x):
+            mark.add(r)
+            left = r
+        for r in range(b - x, mid, -x):
+            mark.add(r)
+            right = r
+        if mid not in pos and mid not in mark and mid - left - 1 >= half and right - mid - 1 >= half:
+            mark.add(mid)
+    return tuple(ids[r] for r in sorted(mark) if ids[r] not in imp)
+
+
+def bsr_window_local_offset(ordinal: int, size_mm: Sequence[float], preset: GuidePreset) -> np.ndarray:
+    """``BSP!0x140b53a30``: tâm hộp trong khung răng = (0, delta - 0.5*H, 0.5*D - c), tức Y thuộc [delta-H, delta], Z thuộc
+    [-c, D-c]; delta = delta_group cho thứ tự răng trong nhóm, ngược lại delta_default (preset quan sát)."""
+    cfg = preset.value("guide.window.position")
+    delta = float(cfg["delta_group_mm"] if int(ordinal) in cfg["group_ordinals"] else cfg["delta_default_mm"])
+    _, h, d = (float(x) for x in size_mm)
+    return np.array([0.0, delta - 0.5 * h, 0.5 * d - float(cfg["c_mm"])])
+
+
+def auto_window_specs(teeth: Sequence[ToothLandmarks], *, guide_thickness_mm: float, endo_thickness_mm: float,
+                      every_x_tooth: int, up_axis_lps: Any, implant_fdi: Optional[Sequence[int]] = None,
+                      start_index: Optional[int] = None, preset: Optional[GuidePreset] = None) -> AutoWindowResult:
+    """Cửa sổ tự sinh "mỗi ``every_x_tooth`` răng".
+
+    ``implant_fdi`` (đường BSR): danh sách FDI răng đặt implant (cùng hàm với ``teeth``) -> :func:`select_window_teeth`. Không
+    có implant -> không có cửa sổ (như BSR). ``start_index`` (CŨ, không phải BSR, ``DeprecationWarning``): chỉ số start_index,
+    +X, +2X... theo thứ tự ``teeth``. Phải cho đúng một trong hai. Răng có w_t^2 < DBL_MIN bị bỏ (như BSR) và ghi vào
+    ``skipped``; mọi răng được chọn đều suy biến -> ``GuideWindowError``.
     """
     if isinstance(teeth, (str, bytes)) or not hasattr(teeth, "__len__") or len(teeth) == 0:
         raise GuideWindowError("teeth: cần dãy ToothLandmarks không rỗng")
+    for i, t in enumerate(teeth):
+        if not isinstance(t, ToothLandmarks):
+            raise GuideWindowError(f"teeth[{i}]: phải là ToothLandmarks")
     if isinstance(every_x_tooth, bool) or not isinstance(every_x_tooth, (int, np.integer)) or every_x_tooth < 1:
         raise GuideWindowError("every_x_tooth phải là số nguyên >= 1")
-    if isinstance(start_index, bool) or not isinstance(start_index, (int, np.integer)) or not 0 <= start_index < len(teeth):
-        raise GuideWindowError(f"start_index phải là số nguyên trong [0, {len(teeth) - 1}]")
+    if (implant_fdi is None) == (start_index is None):
+        raise GuideWindowError("cần đúng một trong implant_fdi (quy tắc BSR) hoặc start_index (cũ)")
+    ordinals: Dict[int, int] = {}
+    if implant_fdi is not None:
+        if isinstance(implant_fdi, (str, bytes)) or not hasattr(implant_fdi, "__len__") or len(implant_fdi) == 0:
+            raise GuideWindowError("implant_fdi: cần dãy FDI không rỗng (BSR cần >= 1 implant)")
+        ordinals = {int(t.fdi): arch_ordinal(t.fdi) for t in teeth}
+        if len(ordinals) != len(teeth):
+            raise GuideWindowError("teeth: FDI trùng nhau")
+        impl = [arch_ordinal(x) for x in implant_fdi]
+        if len({int(x) // 10 <= 2 for x in list(ordinals) + list(implant_fdi)}) != 1:
+            raise GuideWindowError("teeth và implant_fdi phải cùng một hàm")
+        by_ord = {ordinals[int(t.fdi)]: t for t in teeth}
+        chosen = [by_ord[o] for o in select_window_teeth(list(by_ord), impl, int(every_x_tooth))]
+        rule = "BSP!0x140b532d0 + 0x140b51fb0 (L3): neo vào răng implant; thứ tự răng theo FDI [S]"
+    else:
+        if isinstance(start_index, bool) or not isinstance(start_index, (int, np.integer)) or not 0 <= start_index < len(teeth):
+            raise GuideWindowError(f"start_index phải là số nguyên trong [0, {len(teeth) - 1}]")
+        warnings.warn("auto_window_specs(start_index=...) không phải quy tắc BSR; truyền implant_fdi", DeprecationWarning,
+                      stacklevel=2)
+        chosen = [teeth[i] for i in range(int(start_index), len(teeth), int(every_x_tooth))]
+        rule = "CŨ (không phải BSR): start_index do người gọi chọn; quy tắc BSR cần implant_fdi — caller này chưa nối [CXM]"
     wins: List[WindowSpec] = []
     sel: List[int] = []
     skipped: List[Tuple[int, str]] = []
-    for idx in range(int(start_index), len(teeth), int(every_x_tooth)):
-        t = teeth[idx]
-        if not isinstance(t, ToothLandmarks):
-            raise GuideWindowError(f"teeth[{idx}]: phải là ToothLandmarks")
+    framed: List[int] = []
+    for t in chosen:
         a = np.asarray(t.mesial_lps, dtype=np.float64).reshape(-1)
         b = np.asarray(t.distal_lps, dtype=np.float64).reshape(-1)
         if a.shape != (3,) or b.shape != (3,) or not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
@@ -179,14 +264,28 @@ def auto_window_specs(teeth: Sequence[ToothLandmarks], *, guide_thickness_mm: fl
             skipped.append((int(t.fdi), "w_t^2 < DBL_MIN (BSP!0x140b540e0 trả rỗng)"))
             continue
         size = bsr_window_auto_size(math.sqrt(w2), guide_thickness_mm, endo_thickness_mm)
-        wins.append(WindowSpec(window_matrix(0.5 * (a + b), d, up_axis_lps), size))
+        if implant_fdi is not None and t.frame_lps is not None:
+            try:
+                assert_rigid(np.asarray(t.frame_lps, dtype=np.float64), name=f"frame_lps răng {t.fdi}")
+            except (FrameError, TypeError, ValueError) as exc:
+                raise GuideWindowError(str(exc)) from exc
+            frame = np.array(t.frame_lps, dtype=np.float64)
+            local = bsr_window_local_offset(ordinals[int(t.fdi)], size, preset if preset is not None else load_guide_preset())
+            m = frame.copy()
+            m[:3, 3] = frame[:3, 3] + frame[:3, :3] @ local
+            framed.append(int(t.fdi))
+        else:
+            m = window_matrix(0.5 * (a + b), d, up_axis_lps)
+        wins.append(WindowSpec(m, size))
         sel.append(int(t.fdi))
-    if not wins:
+    if chosen and not wins:
         raise GuideWindowError("không sinh được cửa sổ nào (mọi răng được chọn đều suy biến)")
     prov = {"size_formula": "BSP!0x140b540e0 (L3)", "every_x_tooth_source": "GuideWindowGeneratedEveryXTooth BSP!0x140279680",
-            "selection_rule": "start_index do người gọi chọn — quy tắc BSR 0x140b532d0 [CXM]",
-            "placement": "tâm = trung điểm mốc, X dọc mốc, Y dọc up_axis — tịnh tiến 1.0/1.5 của BSR chưa tái hiện [CXM]",
-            "every_x_tooth": int(every_x_tooth), "start_index": int(start_index)}
+            "selection_rule": rule,
+            "placement": "răng có frame_lps: BSP!0x140b53a30 (hướng khung [S]); còn lại: tâm = trung điểm mốc, X dọc mốc, Y dọc up_axis (ESTIMATED)",
+            "bsr_placed_fdi": tuple(framed), "every_x_tooth": int(every_x_tooth),
+            "start_index": None if start_index is None else int(start_index),
+            "implant_fdi": None if implant_fdi is None else tuple(int(x) for x in implant_fdi)}
     return AutoWindowResult(tuple(wins), tuple(sel), tuple(skipped), prov)
 
 

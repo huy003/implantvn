@@ -1,0 +1,17 @@
+# A11-26 — code/test xong; 2 ca thật FAIL CLOSED ở cổng độ dày → CHƯA MERGE (Lead chọn phương án A). RESEARCH ONLY / ESTIMATED
+- G1–G3 PASS (gỡ đúng 3 xfail), U1–U4 giữ xfail. Full suite: 3329 passed, 41 skipped, 4 xfailed; check_portability 0 vi phạm.
+- S-1..S-3 (`ios_close.py`): nắp theo `cap_slices`, cận chạm đo từ dữ liệu, chỉ đếm cặp có mặt mới, chồng lớp đồng phẳng → IOSCloseError. Thêm điều kiện gần song song ≤5° (không có thì mảnh cắt hợp lệ trên vách dốc bị báo nhầm).
+- W-1..W-4 (`guide_body.py`): t_⊥ khi mặt thoát đối diện (≤~16°, kiểm lại bằng điểm thật trên tấm thoát), còn lại lấy dây cung rồi đo lại; giữ mọi hit; hit đầu là mặt vào/không có mặt thoát → `n_invalid` → fail closed. KHÔNG nới cổng/ngưỡng.
+- `guide_window.py`: thêm quy tắc BSR theo `implant_fdi`; `start_index` còn lại kèm DeprecationWarning vì `guide_pipeline.py`, logic/ui (cấm sửa) vẫn truyền → quy tắc CHƯA nối vào luồng chính; tracker BSR-WINDOW-X giữ DECODED_L3.
+- Ngoài danh sách file: `config/presets/guide_bsr_observed.json` (thêm `guide.window.position`, do yêu cầu 3 bắt hằng nằm ở đây).
+- Sửa 2 test hugging cũ sang đòi "thân mỏng": Taubin (4, .5, -.53) gập phantom (39 cặp tự cắt, không cần hook), build cũ vẫn cho qua. Thêm test hook không Taubin.
+- Errata R-07 §1.1: theo assembly, bước giữa đo khoảng cách tới cửa sổ/implant gần nhất (không chỉ implant a,b) và tập răng = hiện diện ∪ implant; đã port theo assembly.
+- REAL_CASES: PythonSlicer bench 2 ca. real_lower BLOCKED 2.5078 < 2.601 (HEAD cũ: xuất, 2.6030). real_upper BLOCKED: opening lần 1 min 0.0080, lần 2 min 0.1116 (thông báo fail-fast ghi 1.4000; HEAD cũ: xuất, 2.6038). Thân máng cả 2 ca, 2 lần thử: kín, 1 thành phần, 0 tự cắt; không có STL xuất.
+- Thời gian (máy rảnh, cũ → mới): real_lower 33.9 → 32.8–33.0 s; real_upper 22.1 → 30.6–31.0 s (1.39×, VƯỢT 1.3×; bản mới chạy cả 2 lần opening). Riêng phép đo độ dày chậm ~3× (1.5–1.9 → 4.1–5.5 s).
+- WP kế (hình học máng): (1) lower: 9 đỉnh 2.50–2.60 ở nếp gấp ~90°, mặt đối diện gần nhất 1.78–2.56 mm; (2) upper lần 1: cụm tam giác diện tích ~0 (0.008/0.348) + 5 đỉnh 2.40–2.60; (3) upper lần 2: mỏng thật 0.1116 (code cũ cũng đo ra).
+- Đã cân nhắc và loại: chỉ chiếu khi ≤5.7° (lower qua, nhưng lỏng hơn W-1); dày shell thêm 0.2 (không giúp).
+- BSR_READ: BlueSkyPlan.exe `0x140b532d0`, `0x140b51fb0` (pseudocode + assembly), `0x140b52310`, `0x140b52af0`, `0x140b53a30`, `0x140df77c0` qua x/kb/bsr.py.
+- OSS_READ: DentCraft `crates/dentcraft-mesh/src/bvh.rs`; Dental-CBCT-Viewer `src/core/guideValidate.ts`, `guideGeom.ts`; R-10 §5.
+- BSR_VS_OSS: cửa sổ theo BSR (OSS không có quy tắc này); độ dày/tự cắt giữ NumPy riêng theo R-07, chỉ lấy nguyên tắc loại theo chỉ số + dung sai tương đối từ bvh.rs (không port code); guideValidate.ts chỉ kiểm tham số, không đo mesh.
+- GENERALIZATION: hộp/tấm 2.59 mm, màng 0.01 mm, tấm nghiêng 30°/60°, nêm 20°, mesh đảo, lưới 255 mặt, nhiều seed nhiễu, so quét đầy đủ; bảng chọn răng BSR giải tích.
+- Kiểm chứng: macOS; chưa chạy Windows; chưa thanh tra độc lập; chưa nghiệm thu lâm sàng.

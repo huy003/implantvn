@@ -12,8 +12,9 @@ import numpy as np
 import pytest
 
 from ivn.guide_body import (GuideBodyError, SleeveSeatSpec, WindowSpec, build_guide_body, seat_spec_bsr)
-from ivn.guide_window import (GuideWindowError, ToothLandmarks, auto_window_specs, bsr_window_auto_size,
-                              build_guide_with_windows, load_guide_preset, window_matrix)
+from ivn.guide_window import (GuideWindowError, ToothLandmarks, arch_ordinal, auto_window_specs, bsr_window_auto_size,
+                              bsr_window_local_offset, build_guide_with_windows, load_guide_preset, select_window_teeth,
+                              window_matrix)
 from tests.test_guide_body import _fp, _sleeve, _tooth, winding
 
 S = 0.3
@@ -275,3 +276,68 @@ def test_preset_labels_and_sources(tmp_path):
     bad.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(GuideWindowError):
         load_guide_preset(bad)
+
+
+# ---------------------------------------------------------------- A11-26: chọn răng BSR (BSP!0x140b532d0 + 0x140b51fb0)
+
+
+@pytest.mark.parametrize("implants,expect", [((4,), (1, 7)),
+                                             # o={2,9}: mid=5 KHÔNG nhận cửa sổ vì cửa sổ 6 kề bên (assembly đo khoảng hở tới cửa sổ gần nhất)
+                                             ((2, 9), (6,)),
+                                             ((4, 5), (1, 8)),
+                                             # o={0,9}: +3 -> 3 (<4), -3 -> 6 (>4); mid=4: hở trái 4-3-1=0 < 0.5 -> không
+                                             ((0, 9), (3, 6)),
+                                             # o={0,6}: mid=3, không bước X nào lọt; hở mỗi bên 2 >= 0.5 -> mid; sau implant cuối 9
+                                             ((0, 6), (3, 9))])
+def test_bsr_window_selection_analytic(implants, expect):
+    assert select_window_teeth(range(10), implants, 3) == expect
+
+
+def test_bsr_window_selection_edges():
+    assert select_window_teeth(range(10), (), 3) == ()
+    assert select_window_teeth([0, 1, 2], (5,), 3) == (0,)      # S = {0,1,2,5}: implant rank 3 -> rank 0
+    # răng implant không có mặt vẫn được đếm (S = hợp): 4 răng 0,1,3,4 + implant 2 -> rank đủ 0..4, X=2 -> rank 0 và 4
+    assert select_window_teeth([0, 1, 3, 4], (2,), 2) == (0, 4)
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(GuideWindowError):
+            select_window_teeth(range(4), (1,), bad)
+
+
+def test_arch_ordinal():
+    assert [arch_ordinal(x) for x in (18, 11, 21, 28, 48, 41, 31, 38)] == [0, 7, 8, 15, 0, 7, 8, 15]
+    assert [arch_ordinal(x) for x in (15, 14, 24, 25)] == [3, 4, 11, 12]       # nhóm preset = 4 răng tiền hàm
+    with pytest.raises(GuideWindowError):
+        arch_ordinal(51)
+
+
+def _arch(fdis):
+    return [ToothLandmarks(n, (10.0 * i, 0.0, 0.0), (10.0 * i + 8.0, 0.0, 0.0)) for i, n in enumerate(fdis)]
+
+
+def test_auto_bsr_anchored_on_implant():
+    fdis = (48, 47, 46, 45, 44, 43, 42, 41, 31, 32)                        # thứ tự 0..9
+    r = auto_window_specs(_arch(fdis), guide_thickness_mm=3.0, endo_thickness_mm=0.5, every_x_tooth=3,
+                          implant_fdi=(44,), up_axis_lps=(0.0, 0.0, 1.0))
+    assert r.selected_fdi == (47, 41)                                        # implant ở rank 4 -> rank 1 và 7
+    assert "0x140b51fb0" in r.provenance["selection_rule"] and r.provenance["start_index"] is None
+    kw = dict(guide_thickness_mm=3.0, endo_thickness_mm=0.5, every_x_tooth=3, up_axis_lps=(0.0, 0.0, 1.0))
+    for bad in ({}, {"implant_fdi": (44,), "start_index": 0}, {"implant_fdi": ()}, {"implant_fdi": (14,)}):
+        with pytest.raises(GuideWindowError):
+            auto_window_specs(_arch(fdis), **kw, **bad)
+    with pytest.deprecated_call():
+        auto_window_specs(_arch(fdis), **kw, start_index=0)
+
+
+def test_bsr_window_position_in_tooth_frame():
+    p = load_guide_preset()
+    size = (7.2, 9.5, 9.0)
+    assert np.allclose(bsr_window_local_offset(5, size, p), (0.0, 1.5 - 4.75, 4.5 - 1.0))
+    assert np.allclose(bsr_window_local_offset(4, size, p), (0.0, 1.0 - 4.75, 4.5 - 1.0))
+    frame = _rotz(90.0, (1.0, 2.0, 3.0))
+    teeth = _arch((47, 46, 45, 44))
+    teeth[0] = ToothLandmarks(47, (0.0, 0.0, 0.0), (8.0, 0.0, 0.0), frame)
+    r = auto_window_specs(teeth, guide_thickness_mm=3.0, endo_thickness_mm=0.5, every_x_tooth=3, implant_fdi=(44,),
+                          up_axis_lps=(0.0, 0.0, 1.0))
+    assert r.selected_fdi == (47,) and r.provenance["bsr_placed_fdi"] == (47,)
+    # xoay 90° quanh z: Y cục bộ (-3.25) -> +X thế giới (3.25); thứ tự 1 không thuộc nhóm nên delta = 1.5
+    assert np.allclose(r.windows[0].matrix_lps[:3, 3], (1.0 + 3.25, 2.0, 3.0 + 3.5))

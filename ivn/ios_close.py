@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ivn.mesh_qc import MeshError
-from ivn.mesh_selfint import self_intersections
+from ivn.mesh_selfint import _candidate_pairs, self_intersections
 
 STATUS = "ESTIMATED"
 BACKENDS = ("auto", "vtk", "numpy")
@@ -201,9 +201,10 @@ def _area(v: np.ndarray, f: np.ndarray) -> float:
     return float(0.5 * np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1).sum())
 
 
-def _drop_small_components(v: np.ndarray, f: np.ndarray, min_faces: int) -> Tuple[np.ndarray, int]:
+def _drop_small_components(v: np.ndarray, f: np.ndarray, min_faces: int, labels: Optional[np.ndarray] = None):
+    """Trả ``(f, số thành phần bỏ)``; có ``labels`` (một nhãn/mặt) thì trả thêm nhãn của các mặt được giữ."""
     if min_faces <= 0 or len(f) == 0:
-        return f, 0
+        return (f, 0) if labels is None else (f, 0, labels)
     nv = v.shape[0]
     try:
         from scipy.sparse import coo_matrix
@@ -227,7 +228,7 @@ def _drop_small_components(v: np.ndarray, f: np.ndarray, min_faces: int) -> Tupl
     if not np.any(keep):
         raise IOSCloseError("min_component_faces loại hết mọi thành phần")
     dropped = int(np.unique(fl[~keep]).shape[0])
-    return f[keep], dropped
+    return (f[keep], dropped) if labels is None else (f[keep], dropped, labels[keep])
 
 
 def boundary_loops(f: np.ndarray, nv: int) -> List[np.ndarray]:
@@ -541,8 +542,10 @@ def _extrude_base(v: np.ndarray, f: np.ndarray, loop: np.ndarray, axis: np.ndarr
     return _build_base(v, f, loop, axis, depth, smooth_iters)
 
 
-def clip_below_plane(v: np.ndarray, f: np.ndarray, normal: np.ndarray, level: float) -> Tuple[np.ndarray, np.ndarray]:
-    """Giữ phần ``v @ normal >= level`` (cắt chính xác tam giác theo mặt phẳng; đỉnh mới nằm đúng trên mặt phẳng)."""
+def clip_below_plane(v: np.ndarray, f: np.ndarray, normal: np.ndarray, level: float, labels: Optional[np.ndarray] = None):
+    """Giữ phần ``v @ normal >= level`` (cắt chính xác tam giác theo mặt phẳng; đỉnh mới nằm đúng trên mặt phẳng).
+
+    Trả ``(v, f)``; có ``labels`` (một nhãn/mặt) thì trả ``(v, f, labels)``: mảnh cắt ra mang nhãn của mặt cha."""
     h = v @ normal - level
     h = np.where(np.abs(h) < 1e-9, 0.0, h)     # đỉnh nằm đúng trên mặt phẳng: giữ nguyên, không sinh đỉnh trùng
     keep = h >= 0.0
@@ -566,6 +569,7 @@ def clip_below_plane(v: np.ndarray, f: np.ndarray, normal: np.ndarray, level: fl
         return i
 
     new: List[List[int]] = []
+    lab = np.zeros(f.shape[0], dtype=np.int64) if labels is None else np.asarray(labels, dtype=np.int64)
     for tri in f[nin == 1].tolist():        # một đỉnh trong
         j = [q for q in range(3) if keep[tri[q]]][0]
         a, b, c = tri[j], tri[(j + 1) % 3], tri[(j + 2) % 3]
@@ -577,12 +581,16 @@ def clip_below_plane(v: np.ndarray, f: np.ndarray, normal: np.ndarray, level: fl
         new.append([ab, b, c])
         new.append([ab, c, ca])
     parts = [f[nin == 3]]
+    lparts = [lab[nin == 3]]
     if new:
         nw = np.asarray(new, dtype=np.int64)
-        nw = nw[(nw[:, 0] != nw[:, 1]) & (nw[:, 1] != nw[:, 2]) & (nw[:, 0] != nw[:, 2])]
-        parts.append(nw)
+        ok = (nw[:, 0] != nw[:, 1]) & (nw[:, 1] != nw[:, 2]) & (nw[:, 0] != nw[:, 2])
+        parts.append(nw[ok])
+        lparts.append(np.concatenate([lab[nin == 1], np.repeat(lab[nin == 2], 2)])[ok])
     v2 = np.vstack([v, np.asarray(pts)]) if pts else v
-    return v2, np.vstack(parts)
+    if labels is None:
+        return v2, np.vstack(parts)
+    return v2, np.vstack(parts), np.concatenate(lparts)
 
 
 def _segments_cross_any(p: np.ndarray, q: np.ndarray, A: np.ndarray, B: np.ndarray) -> bool:
@@ -734,9 +742,11 @@ def _roi_cut_level(v: np.ndarray, f: np.ndarray, roi: CropROI) -> Tuple[np.ndarr
 CAP_MAX_EDGE_MM = 1.5   # A11-13: cạnh trong của mặt vá/nắp dài hơn mức này bị chia nhỏ (tam giác nắp khổng lồ làm hỏng kiểm khoảng cách KD-tree)
 
 
-def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edge: float) -> Tuple[np.ndarray, np.ndarray]:
+def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edge: float,
+                               labels: Optional[np.ndarray] = None):
     """Chia nhỏ các cạnh dài > ``max_edge`` của tập mặt ``f[start:]`` mà cả hai mặt kề đều thuộc tập đó (cạnh trong); cạnh biên
-    của tập (giáp lưới gốc) giữ nguyên nên lưới vẫn kín/đa tạp. Chia điểm giữa, 1/2/3 cạnh => 2/3/4 tam giác; lặp tới khi hết."""
+    của tập (giáp lưới gốc) giữ nguyên nên lưới vẫn kín/đa tạp. Chia điểm giữa, 1/2/3 cạnh => 2/3/4 tam giác; lặp tới khi hết.
+    ``labels`` (một nhãn cho mỗi mặt của ``f[start:]``): trả thêm nhãn của các mặt sau khi chia (theo mặt cha)."""
     head, tail = f[:start], f[start:]
     pts = [v]
     nv = v.shape[0]
@@ -767,7 +777,9 @@ def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edg
             newp.append(0.5 * (vv[a] + vv[b]))
         pts.append(np.asarray(newp))
         out: List[List[int]] = []
+        counts: List[int] = []
         for tri in tail.tolist():
+            before = len(out)
             m = []
             for j in range(3):
                 a, b = tri[j], tri[(j + 1) % 3]
@@ -788,59 +800,161 @@ def refine_long_interior_edges(v: np.ndarray, f: np.ndarray, start: int, max_edg
                 j = ns[0]
                 p0, p1, p2 = tri[j], tri[(j + 1) % 3], tri[(j + 2) % 3]
                 out += [[p0, m[j], p2], [m[j], p1, p2]]
+            counts.append(len(out) - before)
         tail = np.asarray(out, dtype=np.int64)
+        if labels is not None:
+            labels = np.repeat(labels, counts)
     vout = np.vstack(pts) if len(pts) > 1 else v
-    return vout, np.vstack([head, tail])
+    if labels is None:
+        return vout, np.vstack([head, tail])
+    return vout, np.vstack([head, tail]), labels
 
 
-CAP_NEAR_PLANE_MM = 0.05   # A11-21: mặt gốc cách mặt phẳng cắt xa hơn mức này (về phía phần được giữ) không thể chạm nắp (đệm gấp ~5e4 lần eps của kiểm cắt)
+CAP_NEAR_PLANE_MM = 0.05   # A11-26: chỉ còn là TRẦN của cận chạm đo từ dữ liệu; nắp lệch mặt phẳng hơn mức này => quét đầy đủ (không rút gọn)
+CAP_FLAT_EPS = 4.0         # A11-26: mặt nắp lệch mặt phẳng <= 4*eps mới coi là đồng phẳng chính xác (được bỏ cặp nắp-nắp cùng mặt phẳng)
+COPLANAR_BAND_MM = 1e-3    # A11-26 (R-07 S-3): lớp mặt nằm trọn trong dải này quanh mặt cắt và chồng diện tích lên nắp => fail closed
+COPLANAR_COS = 0.996        # "lớp" = mặt gần song song mặt cắt (<= ~5°); mảnh cắt của thành dốc chỉ là nêm kề đường cắt, không phải lớp chồng
+COPLANAR_MARKER = "chồng lớp đồng phẳng"
 
 
 def _selfint_new_faces(v: np.ndarray, f: np.ndarray, n_keep: int, n_cap: int,
-                       planes: List[Tuple[np.ndarray, float]]) -> int:
+                       planes: List[Tuple[np.ndarray, float]], cap_slices: Optional[List[Tuple[int, int]]] = None) -> int:
     """Số cặp tam giác cắt nhau mà ít nhất một mặt thuộc phần THÊM (``f[n_keep:]`` = nắp phẳng + mặt vá/đáy đùn).
 
-    Không có nắp -> quét ``f[n_keep:]`` với toàn lưới như cũ. Có nắp (A11-21), tương đương quét đầy đủ về tập cặp cắt thật (đo: nắp hàm dưới
-    ~70k mặt, quét đầy đủ ~75 s, chủ yếu liệt kê ứng viên giữa các tam giác nắp cùng mặt phẳng):
-    - Hai tam giác nắp CÙNG mặt phẳng là đồng phẳng: ``mesh_selfint`` không bao giờ tính chúng là cắt, nên không cần liệt kê cặp đó.
-    - Sau khi cắt, mọi đỉnh lưới gốc nằm trong nửa không gian ``n.v >= level`` (phần được giữ) của MỌI mặt phẳng cắt và mỗi nắp nằm trọn
-      trên mặt phẳng của nó, nên một mặt (gốc hoặc nắp khác mặt phẳng) chỉ có thể cắt nắp k khi nó chạm tới mặt phẳng k
-      (``min n.v <= level + CAP_NEAR_PLANE_MM``).
-    Do đó: (1) mặt vá/đùn (``f[n_keep + n_cap:]``) so với TOÀN lưới; (2) với từng mặt phẳng k: tập truy vấn Q_k = mặt gốc/nắp khác mặt phẳng
-    chạm mặt phẳng k, lưới = Q_k + nắp k (cặp nắp k - nắp k bị loại vì chỉ cặp có ít nhất một mặt trong Q_k được xét). Cặp lấy theo chỉ số
-    toàn cục và khử trùng lặp (cặp nắp-nắp khác mặt phẳng xuất hiện ở hai mặt phẳng)."""
+    ``cap_slices[k] = (s, e)``: mặt ``f[s:e]`` là nắp của ``planes[k]`` (chỉ số CẤU TRÚC, do ``close_open_scan`` theo dõi qua
+    cắt/chia cạnh; không đoán bằng ngưỡng hình học). Không cho ``cap_slices`` thì mỗi mặt nắp gán vào mặt phẳng gần nhất.
+
+    Có nắp (A11-21) thì quét rút gọn, tương đương quét đầy đủ: với mặt phẳng k, chỉ mặt có ``min n.v <= level + tau_k``
+    (``tau_k = delta_k + 4*eps``, ``delta_k`` = độ lệch ĐO THẬT của nắp k) mới có thể chạm nắp k; ``tau_k`` vượt
+    ``CAP_NEAR_PLANE_MM`` thì quay về quét đầy đủ. Chỉ bỏ cặp giữa hai mặt nắp k PHẲNG (lệch <= 4*eps): ``mesh_selfint``
+    không bao giờ tính hai mặt đồng phẳng là cắt. Cặp gốc-gốc (khuyết tật có sẵn) không tính là lỗi mới."""
     nf = int(f.shape[0])
-    if n_cap == 0 or not planes:
+
+    def full_scan() -> int:
         return int(self_intersections(v, f, query=np.arange(n_keep, nf))[0])
-    pairs = []
-    if nf > n_keep + n_cap:
-        pairs.append(self_intersections(v, f, query=np.arange(n_keep + n_cap, nf), return_pairs=True)[2])
+
+    if n_cap == 0 or not planes:
+        return full_scan()
     eps = 1e-9 * float(max((v.max(axis=0) - v.min(axis=0)).max(), 1.0))     # cùng eps với quét toàn lưới
-    tri = v[f[:n_keep + n_cap]]
-    cap_idx = np.arange(n_keep, n_keep + n_cap)
-    group = np.full(n_keep + n_cap, -1, dtype=np.int64)
+    nb = n_keep + n_cap
+    tri = v[f[:nb]]
+    cap_idx = np.arange(n_keep, nb)
+    group = np.full(n_cap, -1, dtype=np.int64)
+    if cap_slices is not None:
+        for k, (s0, s1) in enumerate(cap_slices):
+            group[s0 - n_keep:s1 - n_keep] = k
+    else:
+        dev = np.stack([np.abs(tri[n_keep:] @ np.asarray(n, dtype=np.float64) - float(lv)).max(axis=1) for n, lv in planes])
+        group = dev.argmin(axis=0)
+    if np.any(group < 0):
+        return full_scan()
+    pairs = []
+    if nf > nb:
+        pairs.append(self_intersections(v, f, query=np.arange(nb, nf), return_pairs=True)[2])
     for k, (nrm, lev) in enumerate(planes):
-        on = np.all(np.abs(tri[n_keep:] @ np.asarray(nrm, dtype=np.float64) - float(lev)) < 1e-6, axis=1)
-        sel = on & (group[n_keep:] < 0)
-        group[n_keep:][sel] = k
-    for k, (nrm, lev) in enumerate(planes):
-        mine = cap_idx[group[n_keep:] == k]
+        mine = cap_idx[group == k]
         if mine.size == 0:
             continue
-        touch = (tri @ np.asarray(nrm, dtype=np.float64)).min(axis=1) <= float(lev) + CAP_NEAR_PLANE_MM
-        q_idx = np.flatnonzero(touch & (group != k))
+        h = tri @ np.asarray(nrm, dtype=np.float64) - float(lev)
+        dev_k = np.abs(h[mine]).max(axis=1)
+        tau = float(dev_k.max()) + 4.0 * eps
+        if tau > CAP_NEAR_PLANE_MM:
+            return full_scan()
+        flat = mine[dev_k <= CAP_FLAT_EPS * eps]
+        touch = h.min(axis=1) <= tau
+        touch[flat] = False
+        q_idx = np.flatnonzero(touch)
         if q_idx.size == 0:
             continue
-        keep = np.concatenate([q_idx, mine])
+        keep = np.concatenate([q_idx, flat])
         used, inv = np.unique(f[keep], return_inverse=True)
-        sub_f = inv.reshape(-1, 3)
+        sub_f = np.asarray(inv).reshape(-1, 3)
         _, _, hp = self_intersections(v[used], sub_f, query=np.arange(q_idx.size), eps=eps, return_pairs=True)
         if len(hp):
             pairs.append(keep[hp])
+    pairs = [p for p in pairs if len(p)]
     if not pairs:
         return 0
-    allp = np.concatenate([np.sort(p, axis=1) for p in pairs if len(p)] or [np.zeros((0, 2), dtype=np.int64)])
-    return int(len(np.unique(allp[:, 0] * nf + allp[:, 1]))) if len(allp) else 0
+    allp = np.sort(np.concatenate(pairs), axis=1)
+    allp = allp[allp[:, 1] >= n_keep]           # ít nhất một mặt MỚI
+    return int(len(np.unique(allp[:, 0] * nf + allp[:, 1])))
+
+
+def _overlap_area_2d(a: np.ndarray, b: np.ndarray) -> float:
+    """Diện tích giao của hai tam giác 2D (Sutherland-Hodgman)."""
+    def area(p: List[Tuple[float, float]]) -> float:
+        return 0.5 * sum(p[i][0] * p[(i + 1) % len(p)][1] - p[(i + 1) % len(p)][0] * p[i][1] for i in range(len(p)))
+
+    o = a[0]                                    # dời gốc: giảm sai số triệt tiêu ở tọa độ lớn
+    poly = [(float(x - o[0]), float(y - o[1])) for x, y in a]
+    clip = [(float(x - o[0]), float(y - o[1])) for x, y in b]
+    sign = 1.0 if area(clip) >= 0 else -1.0
+    for i in range(3):
+        (x0, y0), (x1, y1) = clip[i], clip[(i + 1) % 3]
+        side = [sign * ((x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)) for x, y in poly]
+        out: List[Tuple[float, float]] = []
+        for j, (cur, sc) in enumerate(zip(poly, side)):
+            nxt, sn = poly[(j + 1) % len(poly)], side[(j + 1) % len(poly)]
+            if sc >= 0.0:
+                out.append(cur)
+            if sc * sn < 0.0:
+                t = sc / (sc - sn)
+                out.append((cur[0] + t * (nxt[0] - cur[0]), cur[1] + t * (nxt[1] - cur[1])))
+        poly = out
+        if len(poly) < 3:
+            return 0.0
+    return abs(area(poly))
+
+
+def _coplanar_cap_overlap(v: np.ndarray, f: np.ndarray, cap_slices: List[Tuple[int, int]],
+                          planes: List[Tuple[np.ndarray, float]]) -> Optional[Tuple[int, int, float]]:
+    """R-07 S-3: tìm cặp (mặt nắp, mặt khác KHÔNG chung đỉnh, gần song song) cùng nằm trong ``COPLANAR_BAND_MM`` quanh mặt cắt và có giao
+    đa giác 2D diện tích > (8*eps)^2 (hai lớp chồng nhau mà phép kiểm cắt bỏ qua hoặc không thấy). Trả cặp đầu tiên
+    ``(mặt nắp, mặt khác, diện tích)`` hoặc None. Cặp chung đỉnh (kề theo đường cắt) không xét, như ``mesh_selfint``."""
+    eps = 1e-9 * float(max((v.max(axis=0) - v.min(axis=0)).max(), 1.0))
+    min_area = (8.0 * eps) ** 2
+    tri = v[f]
+    for k, ((nrm, lev), (s0, s1)) in enumerate(zip(planes, cap_slices)):
+        if s1 <= s0:
+            continue
+        nrm = np.asarray(nrm, dtype=np.float64)
+        near = np.flatnonzero((np.abs(tri @ nrm - float(lev)) <= COPLANAR_BAND_MM).all(axis=1))
+        other = near[(near < s0) | (near >= s1)]
+        if other.size:
+            fnrm = np.cross(tri[other, 1] - tri[other, 0], tri[other, 2] - tri[other, 0])
+            ln = np.linalg.norm(fnrm, axis=1)
+            other = other[np.abs(fnrm @ nrm) >= COPLANAR_COS * np.where(ln > 0.0, ln, np.inf)] if np.any(ln > 0.0) else other[:0]
+        if other.size == 0:
+            continue
+        ids = np.concatenate([other, np.arange(s0, s1)])
+        pr = _candidate_pairs(tri[ids], np.arange(other.size))
+        if not len(pr):
+            continue
+        pr = pr[(pr[:, 0] < other.size) != (pr[:, 1] < other.size)]     # đúng một mặt nắp k, một mặt ngoài nắp k
+        if not len(pr):
+            continue
+        g = ids[pr]                                                     # cột 0 = mặt ngoài (chỉ số con nhỏ hơn)
+        share = (f[g[:, 0]][:, :, None] == f[g[:, 1]][:, None, :]).any(axis=(1, 2))
+        g = g[~share]
+        if not len(g):
+            continue
+        a_, b_ = _plane_axes(nrm)
+        basis = np.stack([a_, b_], axis=1)
+        A, B = tri[g[:, 0]] @ basis, tri[g[:, 1]] @ basis
+        sep = np.zeros(len(g), dtype=bool)
+        for T in (A, B):                                                # trục phân tách (SAT) loại nhanh
+            for i in range(3):
+                e = T[:, (i + 1) % 3] - T[:, i]
+                ax = np.stack([-e[:, 1], e[:, 0]], axis=1)
+                ax = ax / np.maximum(np.linalg.norm(ax, axis=1), 1e-300)[:, None]
+                pa = np.einsum("mj,mij->mi", ax, A)
+                pb = np.einsum("mj,mij->mi", ax, B)
+                sep |= (pa.max(axis=1) <= pb.min(axis=1) + 8.0 * eps) | (pb.max(axis=1) <= pa.min(axis=1) + 8.0 * eps)
+        for i in np.flatnonzero(~sep).tolist():
+            ar = _overlap_area_2d(A[i], B[i])
+            if ar > min_area:
+                return int(g[i, 1]), int(g[i, 0]), float(ar)
+    return None
 
 
 def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
@@ -878,19 +992,20 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
     f, n_drop = _drop_small_components(v, f, int(params.min_component_faces))
     crop_info = {"applied": False, "level": 0.0, "removed_fraction": 0.0, "n_capped": 0}
     n_cap_faces = 0
+    cap_slices: List[Tuple[int, int]] = []     # A11-26: nắp của cut_planes[k] = f[s:e] (chỉ số cấu trúc)
     cut_planes: List[Tuple[np.ndarray, float]] = []
     n_pre_crop = int(f.shape[0])
     if crop_roi is not None:
         up, level = _roi_cut_level(v, f, crop_roi)
         planes = [(up, level)]
-        v, f = clip_below_plane(v, f, up, level)
+        v, f, lab = clip_below_plane(v, f, up, level, np.full(f.shape[0], -1, dtype=np.int64))   # -1 = mặt gốc
         if f.shape[0] == 0:
             raise IOSCloseError("crop_roi: mặt phẳng cắt loại hết lưới")
-        f, n_drop2 = _drop_small_components(v, f, int(params.min_component_faces))
+        f, n_drop2, lab = _drop_small_components(v, f, int(params.min_component_faces), lab)
         n_drop += n_drop2
         n_capped = 0
 
-        def _cap_plane(v, f, nrm, lev):
+        def _cap_plane(v, f, lab, nrm, lev, k_plane):
             lps = []
             for lp in boundary_loops(f, v.shape[0]):
                 if float(np.abs(v[lp] @ nrm - lev).max()) < 1e-6:
@@ -900,35 +1015,36 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
                         f"{CROP_MIXED_MARKER}: vòng biên {len(lp)} đỉnh (đường kính {_loop_diameter(v, lp):.1f} mm) không nằm trọn "
                         f"trên mặt phẳng cắt (lệch tới {float(np.abs(v[lp] @ nrm - lev).max()):.2f} mm)")
             if not lps:
-                return f, 0
+                return f, lab, 0
             a2, b2 = _plane_axes(nrm)
             for lp in lps:
                 nx = _polygon_crossings(np.stack([v[lp] @ a2, v[lp] @ b2], axis=1))
                 if nx:
                     raise IOSCloseError(f"{CROP_NONSIMPLE_MARKER}: vòng cắt {len(lp)} đỉnh tự cắt {nx} chỗ trong mặt phẳng; không cắt tai được")
-            return np.vstack([f, _cap_planar_loops(v, f, lps, nrm)]), len(lps)
+            cap = _cap_planar_loops(v, f, lps, nrm)
+            return np.vstack([f, cap]), np.concatenate([lab, np.full(len(cap), k_plane, dtype=np.int64)]), len(lps)
 
-        f, k = _cap_plane(v, f, up, level)
+        f, lab, k = _cap_plane(v, f, lab, up, level, 0)
         n_capped += k
         if crop_roi.lateral_buffer_mm is not None:
             for nrm, lev in _lateral_planes(crop_roi, up):
                 planes.append((nrm, lev))
-                v, f = clip_below_plane(v, f, nrm, lev)
+                v, f, lab = clip_below_plane(v, f, nrm, lev, lab)
                 if f.shape[0] == 0:
                     raise IOSCloseError("crop_roi: hộp bên loại hết lưới")
-                f, n_drop2 = _drop_small_components(v, f, int(params.min_component_faces))
+                f, n_drop2, lab = _drop_small_components(v, f, int(params.min_component_faces), lab)
                 n_drop += n_drop2
-                f, k = _cap_plane(v, f, nrm, lev)
+                f, lab, k = _cap_plane(v, f, lab, nrm, lev, len(planes) - 1)
                 n_capped += k
         nv0 = v.shape[0]
         cut_planes = list(planes)
-        # mặt nắp (nằm trọn trên một mặt cắt) xếp cuối: phần "gốc" = mặt còn lại; dùng cho diện tích gốc và kiểm tự cắt
-        on_plane = np.zeros(f.shape[0], dtype=bool)
-        for nrm, lev in planes:
-            on_plane |= np.all(np.abs(v[f] @ nrm - lev) < 1e-6, axis=1)
-        f = np.vstack([f[~on_plane], f[on_plane]])
-        n_keep = int(f.shape[0]) - int(on_plane.sum())
-        v, f = refine_long_interior_edges(v, f, n_keep, CAP_MAX_EDGE_MM)
+        # mặt nắp (theo nhãn cấu trúc, gom theo mặt phẳng) xếp cuối: phần "gốc" = mặt còn lại; dùng cho diện tích gốc và kiểm tự cắt
+        order = np.argsort(lab, kind="stable")          # -1 (gốc, giữ thứ tự) trước, rồi nắp 0, 1, ...
+        f, lab = f[order], lab[order]
+        n_keep = int(np.count_nonzero(lab < 0))
+        v, f, cap_lab = refine_long_interior_edges(v, f, n_keep, CAP_MAX_EDGE_MM, lab[n_keep:])
+        cap_slices = [(n_keep + int(np.searchsorted(cap_lab, i)), n_keep + int(np.searchsorted(cap_lab, i, side="right")))
+                      for i in range(len(planes))]
         nv0 = v.shape[0]
         n_cap_faces = int(f.shape[0]) - n_keep
         crop_info = {"applied": True, "level": float(level),
@@ -1028,9 +1144,15 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
 
     n_si_new = 0
     if params.check_self_intersections and f.shape[0] > f_orig_count:
-        n_si_new = _selfint_new_faces(v, f, f_orig_count, n_cap_faces, cut_planes)
+        n_si_new = _selfint_new_faces(v, f, f_orig_count, n_cap_faces, cut_planes, cap_slices if n_cap_faces else None)
         if n_si_new:
             raise IOSCloseError(f"phần vá thêm {n_si_new} cặp tam giác cắt nhau (tự cắt): không đóng được an toàn")
+        if n_cap_faces:
+            lap = _coplanar_cap_overlap(v, f, cap_slices, cut_planes)
+            if lap is not None:
+                raise IOSCloseError(
+                    f"{COPLANAR_MARKER}: mặt nắp {lap[0]} và mặt {lap[1]} lệch <= {COPLANAR_BAND_MM} mm, chồng {lap[2]:.3g} mm²: "
+                    "không đóng được an toàn")
 
     chi, vol = _validate_closed(v, f)
     a_, b_, c_ = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
