@@ -1,0 +1,57 @@
+[
+ {
+  "id": "R15-AUTOPLAN-UI-BRANCH",
+  "priority": "P1",
+  "title": "Đường UI tự đặt implant chạy nhánh VNS + phạt voxel, không phải pipeline 0x141438510",
+  "va": [
+   "0x1406d5470",
+   "0x14143b0e0",
+   "0x1414368c0",
+   "0x141439020",
+   "0x141487f40",
+   "0x141487840"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3 (cờ, lớp voxel, phạt); L2 (bước gộp)",
+  "clinical_effect": "Quyết định đúng nhánh BSR cần bám khi tự đặt implant",
+  "note": "Xét lại ưu tiên R11-AUTOPLAN-CENTERING/INCLINATION. Cấu trúc VNS đã có ở ivn/vns_refine.py; phạt mật độ chưa port (K15 loại có chủ ý). Nếu áp dụng: preset_source=bsr_observed, không thay cổng ReviewGraph, HU CBCT không chuẩn hoá. Chưa có probe L4, chưa đối chiếu assembly"
+ },
+ {
+  "id": "R15-SEG-ARCH-ORIENT-CROP",
+  "priority": "P3",
+  "title": "Căn hướng cung hàm và cắt đế trước phân đoạn khi chưa có nhãn răng",
+  "va": [
+   "0x14147c4c0",
+   "0x14148ed10",
+   "0x14148f660"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3 (hàm chính); L2 (tìm góc đối xứng)",
+  "clinical_effect": "Giảm lỗi phân đoạn do mesh sai hướng hoặc đế dày",
+  "note": "ivn/seg_runner.py không thấy bước này; cần A/B trên real_lower/real_upper"
+ },
+ {
+  "id": "R15-DICOM-CLINICAL-EXPORT",
+  "priority": "P3",
+  "title": "Xuất series DICOM của thể tích đã cắt/ẩn vùng",
+  "va": [
+   "0x140f08570"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3",
+  "clinical_effect": "Chuyển dữ liệu sang phần mềm khác",
+  "note": "ivn/geom/dicom_write.py chỉ cho test. Theo cách ghi hình học của rtstruct.py (MIT), ghi đủ 0020,0037; phải kèm khử định danh. Owner quyết có cần không"
+ },
+ {
+  "id": "R15-CEPH-ANALYSIS",
+  "priority": "P3",
+  "title": "Đo sọ mặt khai báo bằng dữ liệu (9 bộ phân tích)",
+  "va": [
+   "cephalometry.xml (7z gốc)"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L2 (hiển thị); phần tính trị số chưa tìm ra",
+  "clinical_effect": "Ngoài đường găng implant",
+  "note": "Không thấy module tương ứng trong ivn/. Owner quyết phạm vi; không chép nguyên XML vào repo"
+ }
+]
