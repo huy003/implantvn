@@ -1,0 +1,131 @@
+[
+ {
+  "id": "R11-AUTOPLAN-CENTERING",
+  "priority": "P1",
+  "title": "Tự căn implant giữa sống hàm bằng hai tia + giới hạn xương",
+  "va": [
+   "0x141438510",
+   "0x141453bf0",
+   "0x141458510",
+   "0x1414532a0"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3",
+  "clinical_effect": "Pose khởi đầu đúng giữa sống hàm, giảm chỉnh tay",
+  "note": "Cần probe L4; đối chiếu dentistry-implant-planner/dentistry/ridge.py"
+ },
+ {
+  "id": "R11-AUTOPLAN-INCLINATION",
+  "priority": "P2",
+  "title": "Tối ưu góc nghiêng theo profile HU dọc trục",
+  "va": [
+   "0x14145ca80",
+   "0x14145d160",
+   "0x14145c4e0",
+   "0x141458230"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3 (0x141458230: L2)",
+  "clinical_effect": "Trục khởi đầu theo mật độ xương",
+  "note": "Thứ tự mở cửa sổ độ sâu cần đối chiếu assembly"
+ },
+ {
+  "id": "R11-MISSING-TEETH-COUNT",
+  "priority": "P2",
+  "title": "Đếm răng mất theo khoảng cách răng lân cận và bảng bề rộng",
+  "va": [
+   "0x14143d420"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3",
+  "clinical_effect": "Gợi ý số vị trí cần implant",
+  "note": "Gán bảng hàm trên/dưới là suy luận; cần bác sĩ duyệt"
+ },
+ {
+  "id": "R11-CROWN-SIZE-GUARD",
+  "priority": "P2",
+  "title": "Chốt chặn kích thước và độ dịch mão tự sinh",
+  "va": [
+   "0x1414444d0"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3 (chốt chặn)",
+  "clinical_effect": "Loại mão hỏng trước khi hiển thị/xuất",
+  "note": "x 2.5..25, y 1..20, z 3..25 mm, dịch <=15 mm; gắn nhãn bsr_observed"
+ },
+ {
+  "id": "R11-GUIDE-CURVE-SUGGEST",
+  "priority": "P2",
+  "title": "Tự gợi ý đường viền máng theo viền nướu và số răng mở rộng",
+  "va": [
+   "0x140276f50"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3 (mặc định)",
+  "clinical_effect": "Giảm vẽ tay đường máng",
+  "note": "buccal 1, lingual 2, mesial/distal 2 răng"
+ },
+ {
+  "id": "R11-HANDPIECE-PRESET",
+  "priority": "P2",
+  "title": "Bảng chiều dài khoan theo tay khoan",
+  "va": [
+   "handpieces.xml"
+  ],
+  "module": "01_Original_Archive-004.7z",
+  "level": "tài nguyên gốc",
+  "clinical_effect": "Sai tay khoan làm lệch tính độ sâu khoan",
+  "note": "Mặc định Saeshin ACL 28.39/20.39; cần bác sĩ duyệt"
+ },
+ {
+  "id": "R11-AUTO-IMPLANT-FROM-CT-TEETH",
+  "priority": "P3",
+  "title": "Đặt implant tại vị trí mất theo răng dò từ CT",
+  "va": [
+   "0x14084fc10",
+   "0x14083f090",
+   "0x14084c880",
+   "0x14084e150"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L2",
+  "clinical_effect": "Gợi ý vị trí ban đầu, chống dò trùng",
+  "note": "Phụ thuộc phân đoạn răng CT"
+ },
+ {
+  "id": "R11-DICOM-GANTRY-TILT",
+  "priority": "P2",
+  "title": "Hiệu chỉnh volume nghiêng gantry thay vì chỉ từ chối",
+  "va": [
+   "0x140ad1cd0"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3",
+  "clinical_effect": "Ca CT nghiêng nạp được",
+  "note": "ImplantVN hiện fail-closed; cần đáp án giải tích trước khi mở"
+ },
+ {
+  "id": "R11-DICOM-MISSING-SLICE",
+  "priority": "P3",
+  "title": "Nội suy lát thiếu có cảnh báo",
+  "va": [
+   "0x140ad1cd0"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L3",
+  "clinical_effect": "Nạp được series thiếu lát; có rủi ro che lỗi dữ liệu",
+  "note": "Owner quyết; bắt buộc nhãn ESTIMATED"
+ },
+ {
+  "id": "R11-COORD-EXPORT",
+  "priority": "P3",
+  "title": "Xuất tọa độ implant theo marker (GPI)",
+  "va": [
+   "0x1404d3ec0"
+  ],
+  "module": "BlueSkyPlan.exe",
+  "level": "L2",
+  "clinical_effect": "Trao đổi với hệ định vị ngoài",
+  "note": "Định dạng khác ivn/nav_export.py"
+ }
+]
