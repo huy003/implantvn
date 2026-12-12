@@ -24,8 +24,8 @@ def _wait_until(predicate, description, *, timeout=1200):
     while not predicate():
         if time.monotonic() >= deadline:
             raise TimeoutError(description)
-        # PythonQt giữ GIL khi gọi QEventLoop.exec_() từ script Slicer 5.8.
-        # Nhả GIL giữa các lượt xử lý event để worker CAD có thời gian chạy.
+        # PythonQt giu GIL khi goi QEventLoop.exec_() tu script Slicer 5.8.
+        # Nha GIL giua cac luot xu ly event de worker CAD co thoi gian chay.
         time.sleep(0.04)
         slicer.app.processEvents()
 
@@ -64,7 +64,7 @@ def _drag_pose(shell, registered_model):
     editor = shell.implant_edit_panel.editor
     assert editor is not None and editor.preview_only and editor.scene is not None
     assert not editor.current_pose.same_as(target)
-    # Thay đổi transform MRML như tay kéo 3D, để observer Bước 7 nhận pose.
+    # Thay doi transform MRML nhu tay keo 3D, de observer Buoc 7 nhan pose.
     scene = editor.scene
     set_linear_transform_from_lps(scene.transform_node, transform_between(scene.base_pose, target))
     assert np.allclose(editor.current_pose.platform_lps, target.platform_lps)
@@ -72,12 +72,51 @@ def _drag_pose(shell, registered_model):
     return editor.current_pose
 
 
-def _run_case(shell, key, case_dir, layout_manager):
+def check_tibase(pro, pose):
+    import numpy as np
+    import slicer
+
+    assert all(combo.currentNode() is None for combo in pro.combos.values())
+    pro.cement_spin.setValue(0.05)
+    pro.channel_d_spin.setValue(2.0)  # tham so thu nghiem cua runner
+    assert pro.tibase_btn.enabled
+    pro.tibase_btn.click()
+    res = pro.presenter.state.crown_tibase
+    assert res is not None and res.closed and pro._tibase_node.GetScene() is slicer.mrmlScene, str(pro.status_label.text)
+    np.testing.assert_allclose(pro.presenter.state.axis_origin_lps, pose.platform_lps)
+    np.testing.assert_allclose(pro.presenter.state.axis_lps, -np.asarray(pose.axis_lps))
+
+
+def check_preview(guide, key, pose, case_dir, layout_manager):
     import numpy as np
     import slicer
 
     from ImplantVNLib.ui.guide_export_panel import PREVIEW_LABEL
 
+    previous_export = guide.step.last_result
+    assert guide.preview_button.enabled
+    guide.preview_button.click()
+    assert guide._preview_future is not None
+    _wait_until(lambda: guide._preview_future is None, f"{key}: ch\u1edd d\u1ef1ng m\u00e1ng nh\u00e1p")
+    preview = guide.last_preview
+    assert preview is not None, str(guide.status.text)
+    assert guide.preview_node.GetDisplayNode().GetVisibility()
+    assert guide.preview_node.GetAttribute("ImplantVN.Provenance") == PREVIEW_LABEL
+    assert preview.metadata["guide_parameters"]["spacing_mm"] == 0.38
+    np.testing.assert_allclose(preview.metadata["sleeves"][0]["platform_lps"], pose.platform_lps)
+    # The export panel can retain the previous case's result. Preview must never replace it.
+    assert guide.step.last_result is previous_export and preview is not previous_export
+    stl_path = case_dir / "guide_preview_draft.stl"
+    shutil.copyfile(preview.stl_path, stl_path)
+    shutil.copyfile(preview.metadata_path, case_dir / "guide_preview_metadata.json")
+    view = layout_manager.threeDWidget(0).threeDView()
+    slicer.app.processEvents()
+    view.forceRender()
+    assert view.grab().save(str(case_dir / "guide_preview_3d.png"))
+    return stl_path
+
+
+def _run_case(shell, key, case_dir, layout_manager):
     session = shell.session
     assert session.demo_mode and session.demo_bundle.case_key == key
     shell._step_buttons[4].click()
@@ -93,40 +132,15 @@ def _run_case(shell, key, case_dir, layout_manager):
     pose = _drag_pose(shell, model)
     shell._step_buttons[6].click()
     assert session.current_step == 6 and session.current_real_pose().same_as(pose)
-    pro = shell.prosthetic_panel
-    assert all(combo.currentNode() is None for combo in pro.combos.values())
-    pro.cement_spin.setValue(0.05)
-    pro.channel_d_spin.setValue(2.0)  # tham số thử nghiệm của runner
-    pro.tibase_btn.click()
-    res = pro.presenter.state.crown_tibase
-    assert res is not None and res.closed and pro._tibase_node.GetScene() is slicer.mrmlScene, str(pro.status_label.text)
-    np.testing.assert_allclose(pro.presenter.state.axis_origin_lps, pose.platform_lps)
-    np.testing.assert_allclose(pro.presenter.state.axis_lps, -np.asarray(pose.axis_lps))
-
+    check_tibase(shell.prosthetic_panel, pose)
     shell._step_buttons[7].click()
     assert shell.implant_edit_panel.editor.current_pose.same_as(pose)
-    guide = shell.guide_export_panel
-    guide.preview_button.click()
-    assert guide._preview_future is not None
-    _wait_until(lambda: guide._preview_future is None, f"{key}: chờ dựng máng nháp")
-    preview = guide.last_preview
-    assert preview is not None, str(guide.status.text)
-    assert guide.preview_node.GetDisplayNode().GetVisibility()
-    assert guide.preview_node.GetAttribute("ImplantVN.Provenance") == PREVIEW_LABEL
-    assert preview.metadata["guide_parameters"]["spacing_mm"] == 0.38
-    np.testing.assert_allclose(preview.metadata["sleeves"][0]["platform_lps"], pose.platform_lps)
-    assert guide.step.last_result is None  # preview không phải kết quả của đường xuất
-    stl_path = case_dir / "guide_preview_draft.stl"
-    shutil.copyfile(preview.stl_path, stl_path)
-    shutil.copyfile(preview.metadata_path, case_dir / "guide_preview_metadata.json")
-    view = layout_manager.threeDWidget(0).threeDView()
-    slicer.app.processEvents()
-    view.forceRender()
-    assert view.grab().save(str(case_dir / "guide_preview_3d.png"))
+    assert shell.guide_export_panel.step.last_result is None
+    stl_path = check_preview(shell.guide_export_panel, key, pose, case_dir, layout_manager)
 
     shell._step_buttons[9].click()
     assert session.current_step == 9 and session.current_real_pose().same_as(pose)
-    assert shell.pdf_export_button.text == "Xuất PDF Nháp (Trải nghiệm)"
+    assert shell.pdf_export_button.text == "Xu\u1ea5t PDF Nh\u00e1p (Tr\u1ea3i nghi\u1ec7m)"
     shell.pdf_output_dir = case_dir
     shell.pdf_export_button.click()
     pdf_path = case_dir / f"report_{key}_DRAFT.pdf"
@@ -137,15 +151,15 @@ def _run_case(shell, key, case_dir, layout_manager):
     print(f"[A11-22] {key}: PASS (STL {triangles} faces, PDF {pdf_path.stat().st_size} bytes)", flush=True)
 
 
-def main():
+def run_cases(run_case, tag):
     import qt
     import slicer
 
-    out = Path(tempfile.mkdtemp(prefix="implantvn-a11-22-"))
-    print(f"[A11-22] Slicer {slicer.app.applicationVersion}, output: {out}", flush=True)
+    out = Path(tempfile.mkdtemp(prefix=f"implantvn-{tag.lower()}-"))
+    print(f"[{tag}] Slicer {slicer.app.applicationVersion}, output: {out}", flush=True)
     layout_manager = slicer.app.layoutManager()
     if layout_manager is None:
-        # --no-main-window không tạo sẵn viewport. Tạo widget MRML thật để mô hình render được.
+        # --no-main-window khong tao san viewport. Tao widget MRML that de mo hinh render duoc.
         viewport = qt.QWidget()
         viewport.resize(960, 720)
         layout_manager = slicer.qSlicerLayoutManager(viewport)
@@ -157,14 +171,20 @@ def main():
     widget = slicer.util.getModuleWidget("ImplantVN")
     widget.enter()
     shell = widget.shell_view
-    _wait_until(lambda: shell.session.demo_bundle is not None, "Module chưa tự nạp real_lower", timeout=180)
+    _wait_until(lambda: shell.session.demo_bundle is not None, "Module ch\u01b0a t\u1ef1 n\u1ea1p real_lower", timeout=180)
     assert shell.session.demo_bundle.case_key == "real_lower"
     for key in ("real_lower", "real_upper"):
         if key != shell.session.demo_bundle.case_key:
             shell._quick_buttons[key].click()
         case_dir = out / key
         case_dir.mkdir()
-        _run_case(shell, key, case_dir, layout_manager)
+        assert shell.session.demo_bundle.case_key == key
+        print(f"[{tag}] {key} source={shell.session.demo_bundle.meta.get('source_kind')}", flush=True)
+        run_case(shell, key, case_dir, layout_manager)
+
+
+def main():
+    run_cases(_run_case, "A11-22")
 
 
 if __name__ == "__main__":

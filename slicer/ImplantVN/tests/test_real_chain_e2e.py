@@ -95,3 +95,80 @@ def test_preview_uses_temporary_preset_without_changing_export(monkeypatch, tmp_
     assert json.loads(preview.metadata_path.read_text(encoding="utf-8"))["preview_only"] is True
     assert b"DO NOT PRINT" in preview.stl_path.read_bytes()[:80]
     assert load_guide_preset().value("guide.offset_mm") == 0.2
+
+
+@pytest.mark.parametrize("name", ["slicer_e2e_real_chain.py", "slicer_l5_widgets_check.py"])
+def test_headless_sources_decode_under_c_locale(name):
+    source = (_EXT.parents[1] / "scripts" / name).read_bytes().decode("ascii")
+    compile(source, name, "exec")
+
+
+def test_reslice_follows_live_preview_then_saved_draft_only_in_demo(monkeypatch):
+    from ImplantVNLib.ui import reslice_measure_panel as ui
+
+    session = shell_logic.ShellSession(workflow_mode="demo")
+    bundle = synthetic_bundle("lower")
+    session.load_real_bundle(bundle)
+    saved = EditPose((24, 24, 24), (0, 0, -1), 4, 10)
+    live = saved.replaced(platform_lps=(24.5, 24, 24))
+    session.draft_implant_pose = saved
+    edit = SimpleNamespace(_bundle_ref=bundle, editor=None)
+    shell = SimpleNamespace(session=session, implant_edit_panel=edit, _actor_id=None, refresh=None)
+
+    def init(panel, step, *_):
+        panel.step, panel.widget = step, None
+        panel._preview_transform = panel._preview_tag = None
+
+    monkeypatch.setattr(ui.ResliceMeasurePanel, "__init__", init)
+    panel = ui.attach_reslice_measure_panel(shell, SimpleNamespace(addWidget=lambda _: None),
+                                            pose_provider=lambda: session.real_seed)
+    assert panel.step.pose() is saved
+    edit.editor = SimpleNamespace(current_pose=live, preview_only=True)
+    assert panel.step.pose() is live and session.plan_edit is None
+    calls = []
+    observers = {}
+
+    def observe(event, callback, priority):
+        assert event == "modified" and priority < 0
+        assert not observers
+        observers[1] = callback
+        return 1
+
+    tf = SimpleNamespace(TransformModifiedEvent="modified", AddObserver=observe, RemoveObserver=observers.pop)
+    panel._on_implant_changed = lambda: calls.append(panel.step.pose())
+    panel._bind_preview(tf)
+    panel._bind_preview(tf)
+    observers[1]()
+    assert calls == [live]
+    edit.editor = None
+    panel._bind_preview(None)
+    assert not observers and panel.step.pose() is saved
+    session.set_workflow_mode("audit")
+    with pytest.raises(ui.ResliceMeasureError):
+        panel.step.pose()
+
+
+def test_distance_button_accepts_fixed_two_point_slicer_line(monkeypatch):
+    from ImplantVNLib.ui import reslice_measure_panel as ui
+
+    observed = []
+    line = SimpleNamespace(
+        CreateDefaultDisplayNodes=lambda: None,
+        SetControlPointLabelFormat=lambda fmt: None,
+        PointModifiedEvent=1, PointPositionDefinedEvent=2, PointPositionUndefinedEvent=3,
+        AddObserver=lambda event, callback: observed.append(event),
+        RemoveAllControlPoints=lambda: None, SetLastUsedControlPointNumber=lambda number: None,
+    )  # vtkMRMLMarkupsLineNode in Slicer 5.8 has no setters for the point counts
+    active, labels = [], []
+    logic = SimpleNamespace(SetActiveList=active.append, StartPlaceMode=lambda persistent: True)
+    scene = SimpleNamespace(AddNewNodeByClass=lambda cls, name: line)
+    modules = SimpleNamespace(markups=SimpleNamespace(logic=lambda: logic))
+    monkeypatch.setitem(sys.modules, "slicer", SimpleNamespace(mrmlScene=scene, modules=modules))
+    monkeypatch.setattr(ui, "volume_affine_lps", lambda node: np.eye(4))
+    panel = object.__new__(ui.ResliceMeasurePanel)
+    panel.step = SimpleNamespace(volume_node=object())
+    panel._rulers = {}
+    panel._ruler_labels = {"distance": SimpleNamespace(setText=labels.append)}
+    panel._place_ruler("distance")
+    assert active == [line] and observed == [1, 2, 3]
+    assert labels == [ui._RULERS["distance"][2]]
