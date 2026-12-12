@@ -26,7 +26,7 @@ Nguyên tắc bắt buộc để tận dụng triệt để `/Users/dinhphuhuy/D
 | Code lõi: `ivn/geom/`, `ivn/frames.py`, `ivn/reg.py`, `ivn/decision/`, `ivn/knowledge/`, planner, sinus/sinus_lift | Đọc từng dòng, chạy toàn bộ test, tự viết probe độc lập (đáp án giải tích) trước khi merge |
 | Module không lõi (UI, báo cáo, script, schema, form) có Carbon đã kiểm PASS | Đọc diff lướt, chạy test, kiểm phạm vi file + luật cứng; không review từng dòng |
 | Tài liệu, nghiên cứu | Kiểm ngẫu nhiên ≥3 trích dẫn |
-Từ chối khi: test fail; sửa file ngoài phạm vi; sửa contract của chính mình; gán ngưỡng lâm sàng ngầm không có nguồn/không gắn nhãn; âm thầm trả `0` khi chưa tính được tại cổng an toàn (`ReviewGraph`); thiếu đáp án giải tích ở code hình học lõi; dữ liệu bệnh nhân trong repo/log; vi phạm cross-platform (`ENVIRONMENT.md`). **Không từ chối** chỉ vì thuật toán dùng preset trong `config/presets/` có nhãn, dùng VTK C++ sẵn có của Slicer, bổ sung bước đóng mesh IOS hở để chạy được ca thật, hoặc áp dụng công thức/luồng BSR do Owner chỉ định.
+Từ chối khi: test fail; sửa file ngoài phạm vi; sửa contract của chính mình; gán ngưỡng lâm sàng ngầm không có nguồn/không gắn nhãn; âm thầm trả `0` khi chưa tính được tại cổng an toàn (`ReviewGraph`); thiếu đáp án giải tích ở code hình học lõi; dữ liệu bệnh nhân trong repo/log; vi phạm cross-platform (`ENVIRONMENT.md`); **WP thuộc UI/Slicer/CAD mà chỉ chạy Qt mock hoặc bán cầu giải tích, né `real_lower`/`real_upper`**; **WP sửa hình học/dung sai mà thiếu đối chiếu file cụ thể trong `/Users/dinhphuhuy/Desktop/blue` + `~/Desktop/implant/opensource/`**. **Không từ chối** chỉ vì thuật toán dùng preset trong `config/presets/` có nhãn, dùng VTK C++ sẵn có của Slicer, bổ sung bước đóng mesh IOS hở để chạy được ca thật, hoặc áp dụng công thức/luồng BSR do Owner chỉ định.
 
 ## Công cụ thực tế (đã kiểm 05/12/2026)
 - Lead đọc/ghi repo qua folder access của Claude vào `~/Desktop/implant`. Shell của Lead là **VM Linux** nhìn folder qua lớp chia sẻ: có `git`, Python 3.10 nhưng **không có numpy/scipy và không có mạng** → chạy pytest trong container đám mây của Lead (chép nội dung nhánh qua `git archive | base64`), hoặc nhờ Huy/Gemini chạy trên Mac.
@@ -36,4 +36,4 @@ Từ chối khi: test fail; sửa file ngoài phạm vi; sửa contract của ch
 
 ## Merge
 - Gemini làm trên nhánh `wp/<ID>` trong worktree riêng (`HANDOFF.md`). Lead lấy đúng file trong phạm vi (`git checkout wp/<ID> -- <files>`) hoặc `git merge --no-ff` khi nhánh sạch; commit vào `main` với dòng tóm tắt review + kết quả pytest; cập nhật `TASK_BOARD.md`, `CURRENT_STATE.md`, `docs/metrics.csv`.
-- Ghi đúng mức kiểm chứng: synthetic ≠ đã chạy Windows ≠ đã chạy ca thật (máy trạm, ngày, ai xác nhận).
+- Ghi đúng mức kiểm chứng: synthetic ≠ chạy `PythonSlicer` (`LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1`) trên `real_lower`/`real_upper` ≠ đã chạy Windows ≠ đã nghiệm thu lâm sàng (máy trạm, ngày, ai xác nhận).

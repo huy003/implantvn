@@ -17,7 +17,7 @@
 
 ## 2. Luật cứng
 
-1. **Không dữ liệu bệnh nhân trong agent, Colab, cloud, chat.** Agent chỉ làm việc với phantom synthetic và dữ liệu public. Ca thật chỉ nằm trên máy trạm phòng khám. Log, test fixture và ảnh trong PR không được chứa dữ liệu thật.
+1. **Không dữ liệu bệnh nhân (PHI) trong agent, Colab, cloud, chat; NHƯNG 2 ca mẫu BlueSky (`real_lower`, `real_upper`) là kiểm thử BẮT BUỘC tại chỗ.** Dữ liệu bệnh nhân thật của phòng khám tuyệt đối không đưa vào repo, cloud, chat hay test. Riêng **2 bộ ca mẫu BlueSky tại chỗ (`real_lower`, `real_upper`, nạp qua `IMPLANTVN_DEMO_BUNDLE_DIR`)** là tài liệu kiểm chứng kỹ thuật nội bộ bắt buộc cho mọi WP thuộc UI, Slicer, pipeline, đăng ký, CAD và xuất máng — **CẤM viện cớ luật "public/synthetic" để né chạy 2 ca này hoặc thay bằng khối vuông / bán cầu giải tích** rồi báo xong. Vẫn cấm commit binary, dữ liệu gốc hay ảnh chụp ca mẫu vào git PR hoặc gửi lên cloud/chat.
 2. **Một frame chuẩn: `CBCT_LPS`, đơn vị mm.** Đổi LPS↔RAS chỉ qua `ivn.frames`. Cấm `* -1` lên tọa độ ở bất kỳ chỗ nào khác. Mọi transform phải qua `frames.assert_rigid`.
 3. **Không merge nếu `pytest` có test fail.** Mọi module có hình học phải có test phantom với **đáp án giải tích**, không chỉ test "chạy không lỗi".
 4. **Agent viết code không viết acceptance test cho chính nó.** Contract test do Technical Lead viết (hoặc do một agent khác model viết và Technical Lead duyệt). Sub-agent được thêm unit test riêng, nhưng không được sửa hay xóa contract test.
@@ -39,7 +39,8 @@
 6. Cross-platform: tuân `ENVIRONMENT.md` §2 (code viết trên Mac, chạy thật trên Windows).
 
 ## 4. Đầu ra WP phải có
-- Code + test pass (dán output `pytest -q`).
+- Code + test pass (dán output `pytest -q`; nếu chạy trong worktree dùng `.venv` chung phải kèm bằng chứng `import ivn` trỏ đúng worktree hiện tại).
 - Số liệu quy trình: Lead lấy từ `outputs/agent_mailbox/tools/metrics.py` + ghi `docs/metrics.csv` (agent không sửa file này).
-- Nếu đụng hình học: bảng "đáp án giải tích vs đo được".
-- Ghi rõ: **synthetic** hay **đã chạy trên ca thật (máy trạm, ngày, ai xác nhận)**. Không đánh đồng hai loại.
+- Nếu đụng hình học / thuật toán / dung sai: bảng "đáp án giải tích vs đo được", chứng minh không nới điều kiện biên (`G1–G3`), và liệt kê **cụ thể đường dẫn file đã đọc** trong `/Users/dinhphuhuy/Desktop/blue` và `~/Desktop/implant/opensource/`.
+- Nếu đụng UI / Slicer / pose / state / CAD: bắt buộc kèm kết quả chạy liên hoàn nhiều bước bằng **`LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1` + `PythonSlicer`** trên cả **`real_lower` và `real_upper`** (không chấp nhận chỉ pass Qt/MRML mock hoặc bán cầu giải tích).
+- Ghi rõ mức kiểm chứng: **synthetic** vs **chạy trên 2 ca mẫu `real_lower`/`real_upper` trong Slicer thật** vs **đã nghiệm thu lâm sàng (máy trạm, ngày, bác sĩ xác nhận)**. Không đánh đồng các mức này.
