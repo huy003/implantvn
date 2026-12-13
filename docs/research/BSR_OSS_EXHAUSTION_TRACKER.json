@@ -71,7 +71,8 @@
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Follow GDCM buffer/codec dispatch and shared implant frame. Use BSP 0x140638850 for scene management. PartitionedMatrixView belongs to Ceres.",
       "ported_to": "Proposed: R-04, A10-02, A11-17, A11-23",
-      "supplemental_evidence_r32": "docs/research/R-32_final864.md — BP 1409e05b0 clamps density window width against both bounds. 140f028e0 repairs selected pixel metadata only after a failed check."
+      "supplemental_evidence_r32": "docs/research/R-32_final864.md — BP 1409e05b0 clamps density window width against both bounds. 140f028e0 repairs selected pixel metadata only after a failed check.",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — R-19-03/04 và R32-01 · Spacing, kéo pose và cửa sổ hiển thị."
     },
     {
       "id": "BSR-WIZARD-BITE-CATALOG",
@@ -90,7 +91,8 @@
       "supplemental_evidence_r28": "docs/research/R-28_exhaust_tail_part1.md — BP 140276740 and 140271260 distinguish manager policy, persisted checkbox and per-implant state.",
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Transfer conditional steps, single/dual bite validation and versioned kit relations only. Exclude proprietary records and assets.",
-      "ported_to": "Proposed: A5-02, K3, A3-05, K13"
+      "ported_to": "Proposed: A5-02, K3, A3-05, K13",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — R-21-02 và R-26-01/02 · Kiểm catalog và kit khi mở ca."
     },
     {
       "id": "BSR-REPORT-DRILL",
@@ -107,7 +109,8 @@
       "note": "Resolve L2 tube/deviation columns in K14 and treatment/cost summary structure.",
       "evidence_doc": "docs/research/R-08_bsr_exhaustion_part1.md",
       "decision": "PORT cột Drill Type, mã ống, góc implant-abutment; thêm độ sâu chế độ drill-stop L+stop-H. 0x140974d90 là mũi khoan dài nhất (đính chính K14).",
-      "ported_to": "WP đích report_data.py + guide.py - chưa triển khai"
+      "ported_to": "WP đích report_data.py + guide.py - chưa triển khai",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — R-13-01 và R-18-04 · Giữ chặn xuất khi chưa xác minh encoding và hiệu chuẩn."
     },
     {
       "id": "BSR-SEG-AIRWAY",
@@ -122,7 +125,8 @@
       "note": "Read full refinement pipeline and compare with SlicerDentalSegmentator & ToothSeg.",
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Separate local and multi-view modes. Preserve seed, 6-connected fill, residual passes and explicit failure states for comparison with reviewed masks.",
-      "ported_to": "Proposed: A9-21, R-05"
+      "ported_to": "Proposed: A9-21, R-05",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — R-25-04/05/06 · Nhãn implant, tổng mã và Universal. EXE!140dc9890 theo vết ống."
     },
     {
       "id": "BSR-MESH-REPAIR",
@@ -141,7 +145,8 @@
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Trace tooth boundaries to 0x140302f90. Retain independent topology and intersection checks beyond VTK edge incidence. Keep quadric units distinct.",
       "ported_to": "Proposed: K9, K18, A11-10",
-      "supplemental_evidence_r32": "docs/research/R-32_final864.md — CAD 1801a5bc0 triangle area, 1800d3040 last equal vertex and 180171850 STL write status. Keep independent export checks."
+      "supplemental_evidence_r32": "docs/research/R-32_final864.md — CAD 1801a5bc0 triangle area, 1800d3040 last equal vertex and 180171850 STL write status. Keep independent export checks.",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — R-19-01, R-25-07 và R33-03 · Khoảng cách suy biến, co cạnh, đỉnh thắt."
     },
     {
       "id": "BSR-COLLISION",
@@ -158,7 +163,8 @@
       "note": "1651 + 880 lines in xCrownCollision; upgrade from L2 to L3 + compare with DentCraft.",
       "evidence_doc": "docs/research/R-08_bsr_exhaustion_part1.md",
       "decision": "PORT hai tầng: vòng dời/co của BSR làm sàn (signed distance VTK), rồi biến dạng cục bộ kiểu DentCraft + cổng độ dày; nhãn ESTIMATED.",
-      "ported_to": "A11-31: ivn/crown.py resolve_collisions_bsr (0/1/2) trong analyze_crown_contacts khi có dữ liệu thành trong, ivn/crown_eval.py kiểm độ dày mẫu. ESTIMATED, khoảng cách có dấu NumPy/SciPy. Chưa port biến dạng cục bộ và Cut/Merge."
+      "ported_to": "A11-31: ivn/crown.py resolve_collisions_bsr (0/1/2) trong analyze_crown_contacts khi có dữ liệu thành trong, ivn/crown_eval.py kiểm độ dày mẫu. ESTIMATED, khoảng cách có dấu NumPy/SciPy. Chưa port biến dạng cục bộ và Cut/Merge.",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — R-25-01 · CAD!18004ae70 MergeCrownWithCrownBottom. M2 còn mở, chưa nối Cut và Merge."
     },
     {
       "id": "BSR-GUIDE-CURVE-DS",
@@ -175,7 +181,8 @@
       "evidence_doc": "docs/research/R-08_bsr_exhaustion_part1.md",
       "decision": "PORT Catmull-Rom đều, đóng, bám mặt cho footprint; +0x400 luôn 0; hằng Ti-base đã giải mã. CBSPModelCurve 0x1402f7820 thuộc Splint.exe.",
       "ported_to": "WP đích guide UI footprint + crown_tibase - chưa triển khai",
-      "supplemental_evidence_r32": "docs/research/R-32_final864.md — BP 140a80150 and two callers use strict squared endpoint distance <2.25. Scope is interactive curve closure. Guide association remains a research question."
+      "supplemental_evidence_r32": "docs/research/R-32_final864.md — BP 140a80150 and two callers use strict squared endpoint distance <2.25. Scope is interactive curve closure. Guide association remains a research question.",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — R-25-03 · Tách chiều cao lip và bề rộng. R-27-01 và R-28-02 giữ chặn drill_stop."
     },
     {
       "id": "BSR-VNS-BITE-UNCLASSIFIED",
@@ -191,7 +198,8 @@
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Evaluate 6-DOF fitting separately from placement. Scanbody compares mean distance over a 3 by 5 search. Retain RTTI and callgraph candidates from the 1823-class sweep.",
       "ported_to": "Proposed: R-06, K13, A3-05",
-      "supplemental_evidence_r32": "docs/research/R-32_final864.md — BP 14093e680 transposes a float matrix into doubles. 14144cba0 placement defaults are overwritten by 14144eef0 before scoring."
+      "supplemental_evidence_r32": "docs/research/R-32_final864.md — BP 14093e680 transposes a float matrix into doubles. 14144cba0 placement defaults are overwritten by 14144eef0 before scoring.",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — R15-AUTOPLAN-UI-BRANCH và R-17-04 · VNS, khởi tạo và dừng ICP."
     },
     {
       "id": "OSS-DENTISTRY-PLANNER",
@@ -206,7 +214,8 @@
       "note": "Verify inward p95 subtraction, edit_penalty, gap disqualification, 1.35 ratio vs ivn/geom/geometry.py & safety_link.py.",
       "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
       "decision": "HYBRID",
-      "ported_to": "Existing counterparts only (R-10 §1): ivn/bone_audit.py, ivn/geom/geometry.py, ivn/safety_link.py, ivn/sinus.py"
+      "ported_to": "Existing counterparts only (R-10 §1): ivn/bone_audit.py, ivn/geom/geometry.py, ivn/safety_link.py, ivn/sinus.py",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — V2-03/10 · Dữ liệu kích thước, giới hạn so sánh an toàn."
     },
     {
       "id": "OSS-DCV",
@@ -223,7 +232,8 @@
       "note": "Compare CPR & arch spline vs ivn/pano.py; compare guide shell/overshoot vs BSR & guide_body.py.",
       "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
       "decision": "HYBRID",
-      "ported_to": "Existing counterparts only (R-10 §2): ivn/pano.py, ivn/guide_body.py, ivn/reg_auto.py"
+      "ported_to": "Existing counterparts only (R-10 §2): ivn/pano.py, ivn/guide_body.py, ivn/reg_auto.py",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — V2-03/04/12 · Kiểm ống, hướng hàm và điểm cung."
     },
     {
       "id": "OSS-SLICER-FSP",
@@ -255,7 +265,8 @@
       "note": "Extract 5 hardening safeguards from AREG_IOSCBCT@ceebe4e and check ivn/reg.py & reg_auto.py.",
       "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
       "decision": "HYBRID",
-      "ported_to": "Existing counterparts only (R-10 §4): ivn/reg.py, ivn/reg_auto.py, ivn/reg_crown.py, ivn/reg_stability.py"
+      "ported_to": "Existing counterparts only (R-10 §4): ivn/reg.py, ivn/reg_auto.py, ivn/reg_crown.py, ivn/reg_stability.py",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — V2-06/09 · AREG và giới hạn của nhãn MCAN."
     },
     {
       "id": "OSS-DENTCRAFT",
@@ -271,7 +282,8 @@
       "note": "Compare MIT/Apache code directly against ivn/margin_line.py, ivn/crown.py, ivn/ios_close.py, ivn/guide_body.py.",
       "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
       "decision": "HYBRID",
-      "ported_to": "A11-31: ivn/margin_line.py đề xuất waypoint từ mặt trên, ivn/crown.py required_thickness, ivn/crown_eval.py ThicknessProfile + sàn vật liệu. Kiểm thử tests/test_a1131_dicom_crown.py. Chưa port BVH Rust hay biến dạng tiếp xúc cục bộ."
+      "ported_to": "A11-31: ivn/margin_line.py đề xuất waypoint từ mặt trên, ivn/crown.py required_thickness, ivn/crown_eval.py ThicknessProfile + sàn vật liệu. Kiểm thử tests/test_a1131_dicom_crown.py. Chưa port BVH Rust hay biến dạng tiếp xúc cục bộ.",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — V2-01/02/07 · BVH, ghép bờ và vòng kín."
     },
     {
       "id": "OSS-PANO-SEG-CROWN",
@@ -288,7 +300,8 @@
       "note": "Audit remaining instance-splitting, no-mirror FDI, restoration detection and crown KPI formulas.",
       "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
       "decision": "HYBRID",
-      "ported_to": "Existing counterparts only (R-10 §6): ivn/fdi_assign.py, ivn/pano.py, ivn/seg_runner.py, ivn/seg_post.py, ivn/crown_eval.py"
+      "ported_to": "Existing counterparts only (R-10 §6): ivn/fdi_assign.py, ivn/pano.py, ivn/seg_runner.py, ivn/seg_post.py, ivn/crown_eval.py",
+      "supplemental_evidence_r34": "docs/research/EXHAUST_GAP_BACKLOG.md — V2-02/05 · Vùng đo khe và nhãn từng instance."
     }
   ],
   "product_gaps_outside_bsr_oss": [
@@ -307,5 +320,1800 @@
       "area": "Licensed Vietnam-market implant/drill-kit catalogs, clinic fee schedules & L7 doctor sign-off",
       "reason": "BSR vendor catalogs are proprietary; clinical pricing and L7 acceptance cannot be synthesized by agents."
     }
-  ]
+  ],
+  "exhaust_gap_backlog": {
+    "wp": "R-34",
+    "evidence_doc": "docs/research/EXHAUST_GAP_BACKLOG.md",
+    "main_commit": "6617bd7379ca94cbfcd7849be7a36e7000cb31f3",
+    "independent_review": "pending",
+    "TRACKER_IDS": [
+      "BSR-COLLISION",
+      "BSR-GUIDE-CURVE-DS",
+      "BSR-WIZARD-BITE-CATALOG",
+      "BSR-SEG-AIRWAY",
+      "BSR-MESH-REPAIR",
+      "BSR-SLICE-DICOM",
+      "BSR-VNS-BITE-UNCLASSIFIED",
+      "BSR-REPORT-DRILL",
+      "OSS-DENTCRAFT",
+      "OSS-DCV",
+      "OSS-SADT",
+      "OSS-DENTISTRY-PLANNER",
+      "OSS-PANO-SEG-CROWN"
+    ],
+    "BSR_READ": "x/kb/coverage_manifest.json, x/tech/functions.sqlite, x/tools/output/inventory/unique_binaries.csv, 01_Original_Archive-004.7z (BlueSkyPlan/BlueSkyPlan4/wizard.xml). CAD!18004ae70, EXE!140845040/140856130/140dc9890/14025d990.",
+    "OSS_READ": "opensource/DentCraft/crates/dentcraft-design/src/crown.rs, opensource/ToothSeg/toothseg/toothseg/postprocess_predictions/assign_majority_tooth_labels.py, opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts",
+    "BSR_VS_OSS": "BSR xác định nhánh. OSS đối chiếu vòng ghép, nhãn và lỗ dẫn. Giữ cổng IVN, chưa có benchmark thay thuật toán.",
+    "GENERALIZATION": "Đối soát ID và đường dẫn. Tính lại ví dụ đổi thứ tự nút, float32 kề hai mốc, D² và t cắt. Đề xuất kiểm vòng 7/11, nhiều pose và đỉnh thắt. Giữ G1–G3.",
+    "manifest": {
+      "total": 20994,
+      "L2": 18736,
+      "L3": 2258,
+      "below_L2": 0,
+      "r33_recheck": {
+        "previous_wp": "R-29",
+        "keys": 347,
+        "L2": 98,
+        "L3": 249,
+        "promoted": 204,
+        "shard_sha256": "c8baf68d7cade9395c612b37d5fe193fcdbe85eeff45f7a4f878c63719326fc0",
+        "notes_sha256": "7251635c6a5311667afedc306715395edbb836156dab1c736f7ba825a8686345"
+      }
+    },
+    "sources": [
+      {
+        "wp": "R-11",
+        "path": "docs/research/R-11_new_gaps.json",
+        "collection": "root",
+        "A": 9,
+        "B": 1
+      },
+      {
+        "wp": "R-12",
+        "path": "docs/research/R-12_new_gaps.json",
+        "collection": "gaps",
+        "A": 7,
+        "B": 1
+      },
+      {
+        "wp": "R-13",
+        "path": "docs/research/R-13_new_gaps.json",
+        "collection": "gaps",
+        "A": 2,
+        "B": 5
+      },
+      {
+        "wp": "R-14",
+        "path": "docs/research/R-14_new_gaps.json",
+        "collection": "root",
+        "A": 4,
+        "B": 1
+      },
+      {
+        "wp": "R-15",
+        "path": "docs/research/R-15_new_gaps.json",
+        "collection": "root",
+        "A": 2,
+        "B": 2
+      },
+      {
+        "wp": "R-16",
+        "path": "docs/research/R-16_new_gaps.json",
+        "collection": "root",
+        "A": 1,
+        "B": 2
+      },
+      {
+        "wp": "R-17",
+        "path": "docs/research/R-17_new_gaps.json",
+        "collection": "gaps",
+        "A": 9,
+        "B": 1
+      },
+      {
+        "wp": "R-18",
+        "path": "docs/research/R-18_new_gaps.json",
+        "collection": "gaps",
+        "A": 0,
+        "B": 6
+      },
+      {
+        "wp": "R-19",
+        "path": "docs/research/R-19_new_gaps.json",
+        "collection": "gaps",
+        "A": 2,
+        "B": 5
+      },
+      {
+        "wp": "R-20",
+        "path": "docs/research/R-20_new_gaps.json",
+        "collection": "gaps",
+        "A": 2,
+        "B": 3
+      },
+      {
+        "wp": "R-21",
+        "path": "docs/research/R-21_new_gaps.json",
+        "collection": "gaps",
+        "A": 3,
+        "B": 1
+      },
+      {
+        "wp": "R-22",
+        "path": "docs/research/R-22_new_gaps.json",
+        "collection": "gaps",
+        "A": 3,
+        "B": 0
+      },
+      {
+        "wp": "R-23",
+        "path": "docs/research/R-23_new_gaps.json",
+        "collection": "gaps",
+        "A": 0,
+        "B": 4
+      },
+      {
+        "wp": "R-25",
+        "path": "R-25/docs/research/R-25_new_gaps.json",
+        "collection": "gaps",
+        "A": 6,
+        "B": 1
+      },
+      {
+        "wp": "R-26",
+        "path": "docs/research/R-26_new_gaps.json",
+        "collection": "gaps",
+        "A": 2,
+        "B": 0
+      },
+      {
+        "wp": "R-27",
+        "path": "docs/research/R-27_new_gaps.json",
+        "collection": "gaps",
+        "A": 1,
+        "B": 5
+      },
+      {
+        "wp": "R-28",
+        "path": "docs/research/R-28_new_gaps.json",
+        "collection": "new_gaps",
+        "A": 0,
+        "B": 2
+      },
+      {
+        "wp": "R-31",
+        "path": "docs/research/R-31_new_gaps.json",
+        "collection": "new_gaps",
+        "A": 3,
+        "B": 0
+      },
+      {
+        "wp": "R-32",
+        "path": "docs/research/R-32_new_gaps.json",
+        "collection": "new_gaps",
+        "A": 1,
+        "B": 1
+      },
+      {
+        "wp": "R-33",
+        "path": "docs/research/R-33_new_gaps.json",
+        "collection": "new_gaps",
+        "A": 3,
+        "B": 0
+      }
+    ],
+    "no_gap_json_on_main_or_supplement": [
+      "R-24",
+      "R-29",
+      "R-30"
+    ],
+    "counts": {
+      "total": 101,
+      "A": 60,
+      "B": 41,
+      "P0": 19,
+      "P1": 23,
+      "P2": 18,
+      "source_status": {
+        "OPEN": 3,
+        "REVIEW": 5,
+        "unspecified": 93
+      }
+    },
+    "proposed_work_packages": [
+      {
+        "wp": "V2-01",
+        "priority": "P0",
+        "title": "Tính khoảng cách và kiểm lưới",
+        "goal": "Kiểm cả hai API khoảng cách và topology trước khi dùng kết quả cho mão hay máng."
+      },
+      {
+        "wp": "V2-02",
+        "priority": "P0",
+        "title": "Mão sau va chạm",
+        "goal": "Dùng kết quả V2-01. Đo thời gian phát hiện va chạm (M1) riêng với kiểm biến dạng bờ (M2). Chỉ trả hình học đã đo lại sau ghép."
+      },
+      {
+        "wp": "V2-03",
+        "priority": "P0",
+        "title": "Catalog, ống dẫn và kit",
+        "goal": "Giữ bản ghi gốc khi mở ca. Hiện sai khác từng trường và khóa đầu ra phụ thuộc nếu không xác minh được."
+      },
+      {
+        "wp": "V2-04",
+        "priority": "P0",
+        "title": "Va chạm và hướng hàm",
+        "goal": "Dùng kết quả V2-01 và V2-03. Đổi hàm, pose hoặc kit phải vô hiệu kết quả cũ và đo lại trước xuất."
+      },
+      {
+        "wp": "V2-05",
+        "priority": "P0",
+        "title": "Nhãn, trạng thái và dữ liệu cũ",
+        "goal": "Kiểm tra danh tính, phiên xử lý và kết quả cuối trước khi chuyển từ giao diện sang kế hoạch."
+      },
+      {
+        "wp": "V2-06",
+        "priority": "P1",
+        "title": "Khởi tạo, đăng ký và bite",
+        "goal": "So sai số trên landmark độc lập, độ ổn định và thời gian với cùng bộ cặp. Duy trì kiểm tra rigid và nghiệm cạnh tranh."
+      },
+      {
+        "wp": "V2-07",
+        "priority": "P1",
+        "title": "Đường hoàn tất và đáy mão",
+        "goal": "Đối chiếu trên cùng lưới, ghi ID, khoảng cách hai chiều, topology và thời gian. Chạy lại V2-02 khi đổi đường biên."
+      },
+      {
+        "wp": "V2-08",
+        "priority": "P1",
+        "title": "Tiền xử lý và đường viền máng",
+        "goal": "Đo sai lệch sau đóng, loại undercut và bám mặt. Chạy lại V2-04 sau mọi thay đổi."
+      },
+      {
+        "wp": "V2-09",
+        "priority": "P1",
+        "title": "Dữ liệu ảnh và phân đoạn",
+        "goal": "Kiểm chứng affine, kiểu nhãn, ROI và sai số sau đổi hướng trước khi dùng cho đăng ký."
+      },
+      {
+        "wp": "V2-10",
+        "priority": "P1",
+        "title": "Đặt implant và kiểm mão gợi ý",
+        "goal": "Dùng kết quả V2-05, V2-06 và V2-09. Đo lỗi pose theo seed, ghi đường gọi thực tế và giữ bác sĩ chọn."
+      },
+      {
+        "wp": "V2-11",
+        "priority": "P2",
+        "title": "Đối chiếu thuật toán CAD",
+        "goal": "Đo theo nhiều độ phân giải và kích thước lưới. Chỉ thay thuật toán khi có lợi thế đo được và không giảm độ chính xác."
+      },
+      {
+        "wp": "V2-12",
+        "priority": "P2",
+        "title": "Gợi ý vị trí và tương tác",
+        "goal": "Thử trên giao diện với dữ liệu đã xác minh. Tách gợi ý khỏi kết quả bác sĩ xác nhận."
+      },
+      {
+        "wp": "V2-13",
+        "priority": "P2",
+        "title": "Trao đổi dữ liệu nghiên cứu",
+        "goal": "Kiểm đọc lại schema và frame bằng bộ đọc độc lập. Chỉ dùng dữ liệu tổng hợp, giữ chặn gói hãng."
+      }
+    ],
+    "gaps": [
+      {
+        "id": "R11-AUTOPLAN-CENTERING",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!141438510",
+        "group": "A",
+        "wp": "V2-12",
+        "priority": "P2",
+        "ivn": [
+          "ivn/plan_default.py",
+          "ivn/planner.py"
+        ],
+        "oss": [
+          "opensource/dentistry-implant-planner/dentistry/ridge.py"
+        ],
+        "action": "Thử căn giữa sống hàm bằng hai tia và giới hạn xương trên sống đối xứng, lệch, thiếu một giao. Chỉ thêm ứng viên sau so sánh với nhánh UI của R15-AUTOPLAN-UI-BRANCH."
+      },
+      {
+        "id": "R11-AUTOPLAN-INCLINATION",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!14145ca80",
+        "group": "A",
+        "wp": "V2-12",
+        "priority": "P2",
+        "ivn": [
+          "ivn/vns_refine.py"
+        ],
+        "oss": [
+          "opensource/dentistry-implant-planner/dentistry/ridge.py"
+        ],
+        "action": "Đối chiếu góc theo profile dọc trục với gradient đã biết. Xác minh thứ tự cửa sổ độ sâu và độ nhạy với gain trước khi dùng."
+      },
+      {
+        "id": "R11-MISSING-TEETH-COUNT",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!14143d420",
+        "group": "A",
+        "wp": "V2-12",
+        "priority": "P2",
+        "ivn": [
+          "ivn/fdi_assign.py"
+        ],
+        "oss": [
+          "opensource/dentistry-implant-planner/dentistry/arch.py"
+        ],
+        "action": "Ước lượng số vị trí trống từ khoảng cách và bề rộng. Thử mất liền kề, đổi hàm và bảng chưa rõ nguồn. Hiện mơ hồ."
+      },
+      {
+        "id": "R11-CROWN-SIZE-GUARD",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!1414444d0",
+        "group": "A",
+        "wp": "V2-10",
+        "priority": "P1",
+        "ivn": [
+          "ivn/crown.py",
+          "ivn/crown_eval.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/toothSetup.ts"
+        ],
+        "action": "Kiểm từng chiều và độ dời của mão tự sinh ngay hai phía biên preset. Chặn hình học hỏng và ghi lý do, không tự co cho vừa."
+      },
+      {
+        "id": "R11-GUIDE-CURVE-SUGGEST",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!140276f50",
+        "group": "A",
+        "wp": "V2-08",
+        "priority": "P1",
+        "ivn": [
+          "ivn/guide_pipeline.py",
+          "ivn/guide_window.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/guideBuilder.ts"
+        ],
+        "action": "Gợi ý đường theo nướu và số răng mở rộng từng phía. Thử mất răng đầu cung, vòng tự cắt và sửa tay."
+      },
+      {
+        "id": "R11-HANDPIECE-PRESET",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "handpieces.xml",
+        "group": "A",
+        "wp": "V2-03",
+        "priority": "P0",
+        "ivn": [
+          "ivn/catalog.py",
+          "ivn/guide.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts"
+        ],
+        "action": "Ràng buộc tay khoan với cặp chiều dài ngắn/dài có nguồn. Thử đảo cặp, thiếu tay khoan và đổi kit. Không lấy giá trị UI làm độ sâu."
+      },
+      {
+        "id": "R11-AUTO-IMPLANT-FROM-CT-TEETH",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!14084fc10",
+        "group": "A",
+        "wp": "V2-12",
+        "priority": "P2",
+        "ivn": [
+          "ivn/planner.py",
+          "ivn/fdi_assign.py"
+        ],
+        "oss": [
+          "opensource/dentistry-implant-planner/dentistry/arch.py"
+        ],
+        "action": "Chỉ gợi ý vị trí từ răng CT khi đủ nhãn cùng hàm. Thử nhãn trùng, danh sách rỗng và đảo thứ tự. Không tự đặt khi mơ hồ."
+      },
+      {
+        "id": "R11-DICOM-GANTRY-TILT",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!140ad1cd0",
+        "group": "A",
+        "wp": "V2-09",
+        "priority": "P1",
+        "ivn": [
+          "ivn/geom/dicom_io.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/dicomLoader.ts"
+        ],
+        "action": "Đối chiếu resample gantry nghiêng trên phantom có landmark và spacing bất đẳng hướng. Giữ từ chối nếu affine hay sai số chưa kiểm được."
+      },
+      {
+        "id": "R11-DICOM-MISSING-SLICE",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!140ad1cd0",
+        "group": "B",
+        "reason": "Giữ từ chối series thiếu lát trong geom/dicom_io. Nội suy có thể che vùng mất dữ liệu. Nếu mở xem riêng phải ghi ESTIMATED."
+      },
+      {
+        "id": "R11-COORD-EXPORT",
+        "source_wp": "R-11",
+        "source_status": null,
+        "bsr": "EXE!1404d3ec0",
+        "group": "A",
+        "wp": "V2-13",
+        "priority": "P2",
+        "ivn": [
+          "ivn/nav_export.py",
+          "ivn/frames.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/fiducials.ts"
+        ],
+        "action": "Đối chiếu GPI với tọa độ marker qua hai pose đã biết và nghịch đảo. Tách schema, từ chối thiếu marker hoặc frame."
+      },
+      {
+        "id": "R-12-01",
+        "source_wp": "R-12",
+        "source_status": null,
+        "bsr": "CAD!1800bc070",
+        "group": "A",
+        "wp": "V2-07",
+        "priority": "P1",
+        "ivn": [
+          "ivn/margin_line.py",
+          "ivn/crown_bottom.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/path.rs"
+        ],
+        "action": "So Gaussian, chi phí đỉnh đến và phục hồi khi greedy kẹt. Với vòng lõm, điểm lặp và hai lá sát nhau, đo Hausdorff và số thành phần."
+      },
+      {
+        "id": "R-12-02",
+        "source_wp": "R-12",
+        "source_status": null,
+        "bsr": "CAD!1800fc800",
+        "group": "A",
+        "wp": "V2-07",
+        "priority": "P1",
+        "ivn": [
+          "ivn/crown_bottom.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/inner.rs"
+        ],
+        "action": "So seed do caller truyền với mọi scalar ≤0 trên lưới phẳng xoay và tam giác tù. Kiểm trùng seed, ID lỗi và mẫu số suy biến."
+      },
+      {
+        "id": "R-12-03",
+        "source_wp": "R-12",
+        "source_status": null,
+        "bsr": "CAD!18024b3b0",
+        "group": "A",
+        "wp": "V2-02",
+        "priority": "P0",
+        "ivn": [
+          "ivn/crown.py",
+          "ivn/crown_eval.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/contacts.rs"
+        ],
+        "action": "Phân biệt cờ ComputeContact, GJK và khoảng hở thực. So một răng với hai răng đổi thứ tự, nửa offset, ID thiếu và xuyên sau dịch."
+      },
+      {
+        "id": "R-12-04",
+        "source_wp": "R-12",
+        "source_status": null,
+        "bsr": "Worker!1400ecaf0",
+        "group": "A",
+        "wp": "V2-02",
+        "priority": "P0",
+        "ivn": [
+          "ivn/crown_tibase.py",
+          "ivn/mesh_decimate.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/topology.rs"
+        ],
+        "action": "Đảo thứ tự toán hạng và số luồng cho PlaneCut, MeshCut, Boolean, refine. Ghi bước lỗi, Euler và thể tích khi lồng, rời, chung cạnh, đồng phẳng."
+      },
+      {
+        "id": "R-12-05",
+        "source_wp": "R-12",
+        "source_status": null,
+        "bsr": "Worker!140047b00",
+        "group": "A",
+        "wp": "V2-06",
+        "priority": "P1",
+        "ivn": [
+          "ivn/reg.py",
+          "ivn/reg_auto.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/registration.ts"
+        ],
+        "action": "Đối chiếu SAC → ICP scanbody đối xứng, thiếu mặt và đảo normal. Dùng R-17-01 để kiểm score và tái hiện nhánh thất bại."
+      },
+      {
+        "id": "R-12-06",
+        "source_wp": "R-12",
+        "source_status": null,
+        "bsr": "Launcher!1403c00a0",
+        "group": "A",
+        "wp": "V2-06",
+        "priority": "P1",
+        "ivn": [
+          "ivn/bite.py",
+          "ivn/reg.py"
+        ],
+        "oss": [
+          "opensource/SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py"
+        ],
+        "action": "So ICP plane-plane của Launcher ở cả hai hàm với pose biết trước. Kiểm mất một hàm và vùng bite ngắn."
+      },
+      {
+        "id": "R-12-07",
+        "source_wp": "R-12",
+        "source_status": null,
+        "bsr": "Launcher!1403f01c0",
+        "group": "A",
+        "wp": "V2-08",
+        "priority": "P1",
+        "ivn": [
+          "ivn/insertion.py",
+          "ivn/guide_hug.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/inner.rs"
+        ],
+        "action": "Đo lại bề mặt sau block-out, giảm mặt và làm khít trên lõm, khóa biên và nếp gấp. Kiểm tự giao cả khi bản đồ undercut hợp lệ."
+      },
+      {
+        "id": "R-12-08",
+        "source_wp": "R-12",
+        "source_status": null,
+        "bsr": "Launcher!140176460",
+        "group": "B",
+        "reason": "Chỉ dùng schema linh kiện làm đối chứng. Tín dụng Launcher nằm ngoài sản phẩm và đường xuất STL hoàn chỉnh chưa được chứng minh."
+      },
+      {
+        "id": "R-13-01",
+        "source_wp": "R-13",
+        "source_status": null,
+        "bsr": "XN!1405e3959",
+        "group": "B",
+        "reason": "Giữ chặn RowMajorMatrixPB. Chiều là sint32 ZigZag, double packed theo hàng. Nhánh ép uint 4 giải thành 2. Trước mọi sửa phải giải I₄ độc lập ra 4×4, 16 double, 135 byte."
+      },
+      {
+        "id": "R-13-02",
+        "source_wp": "R-13",
+        "source_status": null,
+        "bsr": "XN!1405daadd",
+        "group": "A",
+        "wp": "V2-13",
+        "priority": "P2",
+        "ivn": [
+          "ivn/nav_export.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/planIO.ts"
+        ],
+        "action": "Sửa chú thích và kiểm descriptor độc lập. ImplantPB 3–5 là double, PlanPB có 47 trường tới tag 49. Phân biệt khai báo và trường phát, OSS chỉ đối chiếu version."
+      },
+      {
+        "id": "R-13-03",
+        "source_wp": "R-13",
+        "source_status": null,
+        "bsr": "XN!14016c440",
+        "group": "B",
+        "reason": "Giữ ESTIMATED cho frame CT. XNav cộng imageposition, Navident dùng nghịch đảo, Mininavident ghi trục nguồn. Chưa chứng minh cùng LPS, xem R-18-01…03."
+      },
+      {
+        "id": "R-13-04",
+        "source_wp": "R-13",
+        "source_status": null,
+        "bsr": "XN!1405db7f4",
+        "group": "B",
+        "reason": "Kiểu fiducial và calibration chưa chứng minh payload đã phát hay thiết bị đã hiệu chuẩn. Fit landmark không thay validity."
+      },
+      {
+        "id": "R-13-05",
+        "source_wp": "R-13",
+        "source_status": null,
+        "bsr": "SP!1403cf460",
+        "group": "B",
+        "reason": "Tách Splint khỏi guide. D+2/res giới hạn miền, D dùng giãn, 0,001 dùng cache. Không chuyển sang khe máng."
+      },
+      {
+        "id": "R-13-06",
+        "source_wp": "R-13",
+        "source_status": null,
+        "bsr": "SP!1403da610",
+        "group": "A",
+        "wp": "V2-11",
+        "priority": "P2",
+        "ivn": [
+          "ivn/seg_post.py"
+        ],
+        "oss": [
+          "opensource/ToothSeg/toothseg/toothseg/postprocess_predictions/border_core_to_instances.py"
+        ],
+        "action": "So truyền nhãn gần nhất bằng khoảng cách bình phương với vét cạn khi hai seed hòa, mask rỗng, một cột và vượt uint16. Không thay SDF có dấu."
+      },
+      {
+        "id": "R-13-07",
+        "source_wp": "R-13",
+        "source_status": null,
+        "bsr": "EXE!140e897e0",
+        "group": "B",
+        "reason": "Tên Ortho có thể chỉ lớp dùng chung. Kiểm đích gọi và vtable khi phân loại nghiên cứu, không tạo tính năng sản phẩm theo tên."
+      },
+      {
+        "id": "R14-REG-TOOTH-ID-INIT",
+        "source_wp": "R-14",
+        "source_status": null,
+        "bsr": "EXE!140b6bb90",
+        "group": "A",
+        "wp": "V2-06",
+        "priority": "P1",
+        "ivn": [
+          "ivn/reg_auto.py",
+          "ivn/reg.py"
+        ],
+        "oss": [
+          "opensource/SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py"
+        ],
+        "action": "Tạo ứng viên từ ít nhất ba tâm răng cùng mã trên IOS và CBCT rồi crop. Thử sai một răng, thẳng hàng, thiếu nhãn và nhầm hàm."
+      },
+      {
+        "id": "R14-REG-ROTATION-PENALTY",
+        "source_wp": "R-14",
+        "source_status": null,
+        "bsr": "EXE!140b6a910",
+        "group": "A",
+        "wp": "V2-06",
+        "priority": "P1",
+        "ivn": [
+          "ivn/reg.py",
+          "ivn/reg_stability.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/registration.ts"
+        ],
+        "action": "So có và không phạt xoay quanh khởi tạo đúng và sai. Đo lỗi pose ở hai phía các mốc quan sát, không nới QC."
+      },
+      {
+        "id": "R14-PAIR-ANGLE-SCOPE",
+        "source_wp": "R-14",
+        "source_status": null,
+        "bsr": "EXE!140b2e640",
+        "group": "B",
+        "reason": "Giữ kiểm góc mọi cặp trong multi_implant. Lọc theo dấu trục z và khoảng cách 100 của BSR có thể bỏ sót cặp. Xem R-20-02."
+      },
+      {
+        "id": "R14-GUIDE-OPEN-TUBE",
+        "source_wp": "R-14",
+        "source_status": null,
+        "bsr": "EXE!140eb10a0",
+        "group": "A",
+        "wp": "V2-11",
+        "priority": "P2",
+        "ivn": [
+          "ivn/guide_body.py",
+          "ivn/guide.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/guideBuilder.ts"
+        ],
+        "action": "Thử ống chữ C theo cửa góc trên nhiều hướng chèn, đo thành và liên thông tại hai mép. Giữ chặn xuất khi chưa kiểm được."
+      },
+      {
+        "id": "R14-GUIDE-COMPONENT-FILTER",
+        "source_wp": "R-14",
+        "source_status": null,
+        "bsr": "EXE!140b585d0",
+        "group": "A",
+        "wp": "V2-08",
+        "priority": "P1",
+        "ivn": [
+          "ivn/guide_body.py",
+          "ivn/mesh_ops.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/topology.rs"
+        ],
+        "action": "So drop_thin_islands với lọc theo số mặt. Thử hai khối ngang nhau và mảnh nhỏ sát sleeve. Báo số mảnh, không tự xóa theo mốc 50%."
+      },
+      {
+        "id": "R15-AUTOPLAN-UI-BRANCH",
+        "source_wp": "R-15",
+        "source_status": null,
+        "bsr": "EXE!1406d5470",
+        "group": "A",
+        "wp": "V2-10",
+        "priority": "P1",
+        "ivn": [
+          "ivn/plan_default.py",
+          "ivn/plan_refine.py",
+          "ivn/vns_refine.py"
+        ],
+        "oss": [
+          "opensource/dentistry-implant-planner/dentistry/plan_safety.py"
+        ],
+        "action": "Truy UI tới VNS và phạt voxel. So với K15 cùng seed khi đổi gain. Tách thử nghiệm R11 khỏi đường UI này, giữ loại phạt mật độ chưa chuẩn hóa khỏi quyết định."
+      },
+      {
+        "id": "R15-SEG-ARCH-ORIENT-CROP",
+        "source_wp": "R-15",
+        "source_status": null,
+        "bsr": "EXE!14147c4c0",
+        "group": "A",
+        "wp": "V2-09",
+        "priority": "P1",
+        "ivn": [
+          "ivn/seg_runner.py",
+          "ivn/seg_post.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/toothSetup.ts"
+        ],
+        "action": "So căn hướng cung và cắt đế với đầu vào nguyên khi thiếu nhãn. Thử quay, lật, đế dày và kiểm bảo toàn trái/phải."
+      },
+      {
+        "id": "R15-DICOM-CLINICAL-EXPORT",
+        "source_wp": "R-15",
+        "source_status": null,
+        "bsr": "EXE!140f08570",
+        "group": "B",
+        "reason": "Giữ geom/dicom_write trong test. Xuất DICOM đã cắt cần phạm vi riêng, kiểm hướng ảnh, định danh và khử định danh."
+      },
+      {
+        "id": "R15-CEPH-ANALYSIS",
+        "source_wp": "R-15",
+        "source_status": null,
+        "bsr": "cephalometry.xml (7z gốc)",
+        "group": "B",
+        "reason": "Chín bộ đo sọ ngoài phạm vi một răng. Không chép cephalometry.xml hoặc dùng mặc định làm chuẩn."
+      },
+      {
+        "id": "R16-GUIDE-SLEEVE-MODEL-COLLISION",
+        "source_wp": "R-16",
+        "source_status": null,
+        "bsr": "EXE!140b2f340",
+        "group": "A",
+        "wp": "V2-04",
+        "priority": "P0",
+        "ivn": [
+          "ivn/guide.py",
+          "ivn/guide_pipeline.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts"
+        ],
+        "action": "Nối sleeve_clearance_to_mesh với mô hình khi đổi pose và trước xuất. Thử chạm, xuyên, hở, mô hình thiếu. Không có số đo phải báo UNKNOWN dù cảnh báo UI tắt."
+      },
+      {
+        "id": "R16-GUIDE-METAL-LIP",
+        "source_wp": "R-16",
+        "source_status": null,
+        "bsr": "EXE!140b5ab40",
+        "group": "B",
+        "reason": "R-20-01 đã sửa diễn giải. Bốn giá trị là chiều dài driver, không lập bảng lip theo ngưỡng đường kính 4,3. Xem riêng R-25-03."
+      },
+      {
+        "id": "R16-CEPH-ENGINE",
+        "source_wp": "R-16",
+        "source_status": null,
+        "bsr": "EXE!140a3c2e0",
+        "group": "B",
+        "reason": "Bộ tính sọ bổ sung R15-CEPH-ANALYSIS, ngoài phạm vi. Các kiểu 7–9 không có phép tính để chuyển."
+      },
+      {
+        "id": "R-17-01",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "Worker!14003bbe0",
+        "group": "A",
+        "wp": "V2-06",
+        "priority": "P1",
+        "ivn": [
+          "ivn/reg.py",
+          "ivn/margin_line.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/margin.rs"
+        ],
+        "action": "Bổ sung R-12-05. Đối chiếu chiếu có dấu, che biên dài theo số đỉnh và hạng 5–95%. Thử hai lỗ, winding đảo, mẫu rỗng, đồng hạng và hai đầu đóng 0,60/0,95."
+      },
+      {
+        "id": "R-17-02",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "Worker!140049420",
+        "group": "A",
+        "wp": "V2-06",
+        "priority": "P1",
+        "ivn": [
+          "ivn/reg.py",
+          "ivn/reg_auto.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/registration.ts"
+        ],
+        "action": "So dịch tâm hộp với centroid khi đổi mật độ B, kiểm cạnh quanh 40° và bước voxel A phụ thuộc B. Báo số keypoint và lỗi rigid."
+      },
+      {
+        "id": "R-17-03",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "Worker!14004a4c0",
+        "group": "A",
+        "wp": "V2-06",
+        "priority": "P1",
+        "ivn": [
+          "ivn/reg.py",
+          "ivn/reg_auto.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/registration.ts"
+        ],
+        "action": "Kiểm SHOT và lân cận bằng NaN riêng từng bin, trục và xyz. So điều kiện nghiêm của heap với reciprocal tại bán kính, hòa và k lớn hơn số mẫu."
+      },
+      {
+        "id": "R-17-04",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "Worker!140047b00",
+        "group": "A",
+        "wp": "V2-06",
+        "priority": "P1",
+        "ivn": [
+          "ivn/reg.py",
+          "ivn/reg_stability.py"
+        ],
+        "oss": [
+          "opensource/SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py"
+        ],
+        "action": "Thử SAC thất bại vẫn vào ICP, thiếu cặp, LLS phẳng, MSE trước bằng 0 và hết lượt. Kiểm thứ tự nhân, hạng và chirality, không tự nhận hội tụ."
+      },
+      {
+        "id": "R-17-05",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "Worker!140087810",
+        "group": "A",
+        "wp": "V2-01",
+        "priority": "P0",
+        "ivn": [
+          "ivn/mesh_selfint.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/bvh.rs"
+        ],
+        "action": "So cặp tam giác với vét cạn khi tia có t âm, trúng đỉnh chung hoặc đồng phẳng. Phân biệt đường thẳng với tia, loại ID không hợp lệ."
+      },
+      {
+        "id": "R-17-06",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "CAD!18003d3f0",
+        "group": "A",
+        "wp": "V2-02",
+        "priority": "P0",
+        "ivn": [
+          "ivn/crown_eval.py",
+          "ivn/crown.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/contacts.rs"
+        ],
+        "action": "Tách cờ contact tắt và ID sai khỏi khoảng xuyên. So hộp xoay chạm, hở, xuyên và mặt hở với khoảng cách bề mặt thật."
+      },
+      {
+        "id": "R-17-07",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "CAD!1800e1550",
+        "group": "A",
+        "wp": "V2-07",
+        "priority": "P1",
+        "ivn": [
+          "ivn/margin_line.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/margin.rs"
+        ],
+        "action": "Thử ghép waxup lệch π với số điểm chẵn/lẻ và trục đối song song. Kiểm vòng kín khi quay chung và hòa độ cao."
+      },
+      {
+        "id": "R-17-08",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "CAD!1800d3180",
+        "group": "A",
+        "wp": "V2-07",
+        "priority": "P1",
+        "ivn": [
+          "ivn/margin_line.py",
+          "ivn/crown_bottom.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/region.rs"
+        ],
+        "action": "Theo dõi ID gần nhất khi hòa, index âm dù khoảng cách hữu hạn và thay topology sau clean. Kiểm giao tuyến hở, lồng và khe hẹp."
+      },
+      {
+        "id": "R-17-09",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "CAD!1801be530",
+        "group": "B",
+        "reason": "Widget có thể scale, trong khi đăng ký đòi rigid. Giữ assert_rigid, tách biến dạng và kiểm chiều nghịch đảo kể cả gần 0, π và Undo."
+      },
+      {
+        "id": "R-17-10",
+        "source_wp": "R-17",
+        "source_status": null,
+        "bsr": "CAD!18009d850",
+        "group": "A",
+        "wp": "V2-07",
+        "priority": "P1",
+        "ivn": [
+          "ivn/margin_line.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/path.rs"
+        ],
+        "action": "So seed GW với vét cạn ở n=9, 10 và trên 10.000. Ghi seed hợp lệ bị bỏ qua do ngân sách floor(n/10) và chặn danh sách rỗng."
+      },
+      {
+        "id": "R-18-01",
+        "source_wp": "R-18",
+        "source_status": null,
+        "bsr": "EXE!14077e180",
+        "group": "B",
+        "reason": "Hai lần đọc V có thể khác nhau. Lưu G,V và kiểm dịch gốc đúng một lần với quay kèm dịch, w=0. Chưa gán A=((G·V)⁻¹)ᵀ cho LPS."
+      },
+      {
+        "id": "R-18-02",
+        "source_wp": "R-18",
+        "source_status": null,
+        "bsr": "EXE!140781c40",
+        "group": "B",
+        "reason": "Hàng âm của H và cột local IVN chưa cùng cơ sở. Không đổi trục theo suy đoán. So cả ba trục, det và hai pose cùng chóp khác roll."
+      },
+      {
+        "id": "R-18-03",
+        "source_wp": "R-18",
+        "source_status": null,
+        "bsr": "MN!140132610",
+        "group": "B",
+        "reason": "Mininavident dịch nửa voxel theo loại dữ liệu và cờ. Chưa áp chung cho curve, nerve, XML và STL. Cần đếm lần dịch với spacing lệch."
+      },
+      {
+        "id": "R-18-04",
+        "source_wp": "R-18",
+        "source_status": null,
+        "bsr": "XN!1405e2192",
+        "group": "B",
+        "reason": "Mask Plan 0x10 kèm count dương và Surgery 0x1000 chỉ cho phép ghi tag 9 và 4. Giữ calibration chưa xác định nếu thiếu payload hoặc validity."
+      },
+      {
+        "id": "R-18-05",
+        "source_wp": "R-18",
+        "source_status": null,
+        "bsr": "SP!1403b9710",
+        "group": "B",
+        "reason": "Trường +780h chưa định danh. Giữ D, D+2/res, cache 0,001 và tầm tác động guide độc lập, kể cả khi đổi độ phân giải."
+      },
+      {
+        "id": "R-18-06",
+        "source_wp": "R-18",
+        "source_status": null,
+        "bsr": "SP!140313f10",
+        "group": "B",
+        "reason": "Giữ kiểm owner và kiểu node. Hai điểm trùng cho vector 0 làm góc không xác định, không trả 0° hay dùng node hết hạn."
+      },
+      {
+        "id": "R-19-01",
+        "source_wp": "R-19",
+        "source_status": null,
+        "bsr": "EXE!140942940",
+        "group": "A",
+        "wp": "V2-01",
+        "priority": "P0",
+        "ivn": [
+          "ivn/mesh_offset.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/bvh.rs"
+        ],
+        "action": "Tái hiện 6/39 cấu hình lỗi của unsigned_distance_to_mesh và min_unsigned_distance_to_mesh. So ba hình chiếu đoạn, kể cả cạnh dài 0, hoán vị A=B≠C và trộn mặt tốt/xấu. Giữ cổng lưới kín."
+      },
+      {
+        "id": "R-19-02",
+        "source_wp": "R-19",
+        "source_status": null,
+        "bsr": "EXE!1403e9490",
+        "group": "B",
+        "reason": "Thiếu khởi tạo và chuẩn hóa +0x0c. Không đổi kiểm diện tích và hướng ở cosine bằng 0 theo dấu so sánh BSR. Xem thử nghiệm R-25-07."
+      },
+      {
+        "id": "R-19-03",
+        "source_wp": "R-19",
+        "source_status": null,
+        "bsr": "EXE!141228850",
+        "group": "B",
+        "reason": "Giữ spacing per-frame, shared rồi top-level có kiểm nhất quán. Không suy mm từ fallback (1,1,1) khi thiếu hoặc xung đột."
+      },
+      {
+        "id": "R-19-04",
+        "source_wp": "R-19",
+        "source_status": null,
+        "bsr": "EXE!140557390",
+        "group": "A",
+        "wp": "V2-05",
+        "priority": "P0",
+        "ivn": [
+          "ivn/frames.py",
+          "slicer/ImplantVN/ImplantVNLib/logic/implant_edit.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/implantGeometry.ts"
+        ],
+        "action": "Tách giảm tần suất vẽ khỏi chốt pose cuối. Đổi DPI, nhả ngay trước mốc thời gian và Undo. So transform và kết quả phụ thuộc sau từng sự kiện."
+      },
+      {
+        "id": "R-19-05",
+        "source_wp": "R-19",
+        "source_status": null,
+        "bsr": "EXE!140d56430",
+        "group": "B",
+        "reason": "Giữ membership theo bit nhãn, tách màu và alpha. Đổi alpha 0/255 hoặc hủy lọc không chứng minh mask hợp lệ."
+      },
+      {
+        "id": "R-19-06",
+        "source_wp": "R-19",
+        "source_status": null,
+        "bsr": "EXE!140a12e30",
+        "group": "B",
+        "reason": "Hai khối bite 4×4 chưa cho biết chiều. Giữ nguồn, đích và assert_rigid, không tự nhân khi thiếu frame. Dùng phép quay dịch không giao hoán để phân biệt."
+      },
+      {
+        "id": "R-19-07",
+        "source_wp": "R-19",
+        "source_status": null,
+        "bsr": "EXE!1409b22e0",
+        "group": "B",
+        "reason": "16/32 mã mouthtwin khác Universal. Giữ ánh xạ qua FDI có kiểm miền, tách nền và sáu nhãn đệm. Chưa có bằng chứng lỗi xuất."
+      },
+      {
+        "id": "R-20-01",
+        "source_wp": "R-20",
+        "source_status": null,
+        "bsr": "EXE!1406fbc80",
+        "group": "B",
+        "reason": "Thay diễn giải R16-GUIDE-METAL-LIP. D(O) chọn Thin/Thick, offset chọn Short/Long. Hai ngưỡng chiều cao khác nhau. Không suy hốc drill_stop từ driver hay LipSpec."
+      },
+      {
+        "id": "R-20-02",
+        "source_wp": "R-20",
+        "source_status": null,
+        "bsr": "EXE!140b2d340",
+        "group": "B",
+        "reason": "Mask 6, OR cờ và icon 0x40 không biểu diễn đủ vi phạm từng cặp. Giữ đo mọi cặp, kể cả khi xóa lỗi của một trong ba implant."
+      },
+      {
+        "id": "R-20-03",
+        "source_wp": "R-20",
+        "source_status": null,
+        "bsr": "EXE!140eae0c0",
+        "group": "A",
+        "wp": "V2-11",
+        "priority": "P2",
+        "ivn": [
+          "ivn/guide_body.py",
+          "ivn/sdf_vtk.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/inner.rs"
+        ],
+        "action": "Đối chiếu phân lớp theo 0,49h với block-out cùng spacing. Thử 0/1/9/10/20 cột có dữ liệu, span sát 1 và hướng chèn nghiêng. Không giả định SDF tương đương."
+      },
+      {
+        "id": "R-20-04",
+        "source_wp": "R-20",
+        "source_status": null,
+        "bsr": "EXE!140307db0",
+        "group": "B",
+        "reason": "Quadric nhân diện tích đổi thứ nguyên. Giữ cận mm hiện có, so thứ tự co và khoảng cách BVH riêng khi chia nhỏ mặt."
+      },
+      {
+        "id": "R-20-05",
+        "source_wp": "R-20",
+        "source_status": null,
+        "bsr": "EXE!140835920",
+        "group": "A",
+        "wp": "V2-05",
+        "priority": "P0",
+        "ivn": [
+          "ivn/seg_runner.py",
+          "slicer/ImplantVN/ImplantVNLib/logic/real_segmentation.py"
+        ],
+        "oss": [
+          "opensource/SlicerDentalSegmentator/DentalSegmentator/DentalSegmentatorLib/SegmentationWidget.py"
+        ],
+        "action": "Hủy có thể báo 100/100. Thử hủy cuối, hết bộ nhớ, lỗi tensor và cache cũ. Chỉ dùng volume đã kiểm đúng phiên, không ánh xạ mã lỗi giữa runner."
+      },
+      {
+        "id": "R-21-01",
+        "source_wp": "R-21",
+        "source_status": null,
+        "bsr": "CAD!1801b7a50",
+        "group": "A",
+        "wp": "V2-11",
+        "priority": "P2",
+        "ivn": [
+          "ivn/margin_line.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/path.rs"
+        ],
+        "action": "So HC chống co với Jacobi trên vòng tròn, đo bán kính theo R′=R·(1−(1−k)²) và lệch mặt. Bộ 10/5/6,0 chưa xác nhận."
+      },
+      {
+        "id": "R-21-02",
+        "source_wp": "R-21",
+        "source_status": null,
+        "bsr": "EXE!140d477b0",
+        "group": "A",
+        "wp": "V2-03",
+        "priority": "P0",
+        "ivn": [
+          "ivn/case_store.py",
+          "ivn/catalog.py",
+          "ivn/multi_implant.py"
+        ],
+        "oss": [
+          "opensource/dentistry-implant-planner/dentistry/implants.py"
+        ],
+        "action": "Khi mở ca, đối chiếu kích thước scanbody và sleeve với phiên bản catalog. Thử thiếu ref và đổi kích thước. Báo lệch, không tự ghi đè. Mở rộng ở R-26-01."
+      },
+      {
+        "id": "R-21-03",
+        "source_wp": "R-21",
+        "source_status": null,
+        "bsr": "SP!1400dee50",
+        "group": "B",
+        "reason": "Dialog Splint 1,5 và observer K18 3,0 chưa có đường nối xác nhận. Không chọn một số làm độ dày guide."
+      },
+      {
+        "id": "R-21-04",
+        "source_wp": "R-21",
+        "source_status": null,
+        "bsr": "EXE!1402f15f0",
+        "group": "A",
+        "wp": "V2-12",
+        "priority": "P2",
+        "ivn": [
+          "ivn/mesh_ops.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/region.rs"
+        ],
+        "action": "Thử chọn vùng bằng BFS theo bán kính và loại mặt sau trên hai lá gần nhau. So với vùng liên thông và kiểm ID biên trước chỉnh."
+      },
+      {
+        "id": "R-22-01",
+        "source_wp": "R-22",
+        "source_status": null,
+        "bsr": "SP!1403ee000",
+        "group": "A",
+        "wp": "V2-11",
+        "priority": "P2",
+        "ivn": [
+          "ivn/bite.py",
+          "ivn/guide_body.py",
+          "ivn/mesh_offset.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/inner.rs"
+        ],
+        "action": "Đối chiếu giãn D rồi trừ hàm đối bằng SDF trên hai mặt phẳng có khe biết trước. Kiểm thành và xuyên sau cắt. Chưa chuyển mặc định Splint sang guide."
+      },
+      {
+        "id": "R-22-02",
+        "source_wp": "R-22",
+        "source_status": null,
+        "bsr": "SP!1405eb1c0",
+        "group": "A",
+        "wp": "V2-11",
+        "priority": "P2",
+        "ivn": [
+          "ivn/mesh_offset.py",
+          "ivn/sdf_vtk.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/inner.rs"
+        ],
+        "action": "So dexel ellipsoid H=D, R=D+0,51/res hoặc 0,5/res với SDF trên tấm và cầu. Đo sai số, bộ nhớ và thời gian khi đổi res."
+      },
+      {
+        "id": "R-22-03",
+        "source_wp": "R-22",
+        "source_status": null,
+        "bsr": "SP!1406c6b20",
+        "group": "A",
+        "wp": "V2-12",
+        "priority": "P2",
+        "ivn": [
+          "ivn/mesh_ops.py",
+          "ivn/guide_hug.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/contacts.rs"
+        ],
+        "action": "Thử biến dạng cục bộ cos²(πt/2), t=d²/R², tâm 1 và biên 0. Khóa ngoài vùng, đo lại thành và tự giao. Không gán hệ số +1a0h chưa rõ."
+      },
+      {
+        "id": "R-23-01",
+        "source_wp": "R-23",
+        "source_status": null,
+        "bsr": "CAD!180ca7df0",
+        "group": "B",
+        "reason": "Lấy tám điểm theo floor(N/8) phụ thuộc điểm bắt đầu. Cùng vòng chèn hai điểm đổi kết quả khi xoay chỉ số. Giữ kiểm hình học, không áp L>20."
+      },
+      {
+        "id": "R-23-02",
+        "source_wp": "R-23",
+        "source_status": null,
+        "bsr": "CAD!180ca840a",
+        "group": "B",
+        "reason": "Phạt cạnh ×100 và đảo cặp theo cờ half-path chưa bảo đảm vòng đơn. Giữ từ chối snap trùng và cấm chung đỉnh trong giữa hai đường."
+      },
+      {
+        "id": "R-23-03",
+        "source_wp": "R-23",
+        "source_status": null,
+        "bsr": "CAD!180263bb0",
+        "group": "B",
+        "reason": "Undercut có nhánh seal riêng. Chưa rõ trường A/B/d/h và đơn vị nên giữ block-out theo hướng chèn, không áp offset mão cho máng."
+      },
+      {
+        "id": "R-23-04",
+        "source_wp": "R-23",
+        "source_status": null,
+        "bsr": "CAD!18084ca80",
+        "group": "B",
+        "reason": "Giữ kích thước STL binary 84+50n. Đọc đủ bản ghi đến EOF có thể che header sai hoặc phần dư. Không tự sửa."
+      },
+      {
+        "id": "R-25-01",
+        "source_wp": "R-25",
+        "source_status": null,
+        "bsr": "CAD!180108510",
+        "group": "A",
+        "wp": "V2-02",
+        "priority": "P0",
+        "ivn": [
+          "ivn/crown.py",
+          "ivn/crown_bottom.py",
+          "ivn/crown_eval.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/crown.rs",
+          "opensource/DentCraft/crates/dentcraft-design/src/contacts.rs"
+        ],
+        "action": "Giữ M2 mở. Lưu bờ gốc, tách pose và biến dạng, báo tổng dịch/co. Ghép lại rồi đo khe hai chiều, thành, xuyên và manifold. Vòng 7/11 phải có 18 mặt nếu ghép kiểu DentCraft."
+      },
+      {
+        "id": "R-25-02",
+        "source_wp": "R-25",
+        "source_status": null,
+        "bsr": "CAD!18004c3e0",
+        "group": "A",
+        "wp": "V2-07",
+        "priority": "P1",
+        "ivn": [
+          "ivn/margin_line.py",
+          "ivn/crown_bottom.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/region.rs"
+        ],
+        "action": "Chọn cell khi cả ba scalar hữu hạn ≤0. Thử bit ID 31/32, 0 và số dương kế tiếp. Kiểm riêng giao tuyến rỗng, hở, nhiều thành phần và tính đơn của vòng."
+      },
+      {
+        "id": "R-25-03",
+        "source_wp": "R-25",
+        "source_status": null,
+        "bsr": "EXE!14025d990",
+        "group": "A",
+        "wp": "V2-03",
+        "priority": "P0",
+        "ivn": [
+          "ivn/guide_body.py",
+          "ivn/guide.py",
+          "ivn/catalog.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts"
+        ],
+        "action": "Ghi nguồn chiều cao lip riêng/chung và cờ, kiểm lưu rồi nạp lại khi thiếu, âm, 0, dương. Tách chiều cao khỏi bề rộng hướng kính và gap."
+      },
+      {
+        "id": "R-25-04",
+        "source_wp": "R-25",
+        "source_status": null,
+        "bsr": "EXE!140845040",
+        "group": "A",
+        "wp": "V2-05",
+        "priority": "P0",
+        "ivn": [
+          "ivn/fdi_assign.py",
+          "ivn/planner.py"
+        ],
+        "oss": [
+          "opensource/ToothSeg/toothseg/toothseg/postprocess_predictions/assign_majority_tooth_labels.py"
+        ],
+        "action": "Lưu mọi ứng viên implant kèm hệ mã. Đảo thứ tự nút và kiểm d=T, cờ tắt. Báo mơ hồ thay vì lấy lần ghi cuối hoặc nhãn instance."
+      },
+      {
+        "id": "R-25-05",
+        "source_wp": "R-25",
+        "source_status": null,
+        "bsr": "EXE!140856130",
+        "group": "B",
+        "reason": "Giữ thể tích mask bool theo trị tuyệt đối định thức affine. Tổng hai vùng int32 chưa chắc đếm voxel. Không dùng 50 và 1851,8516845703125 để duyệt."
+      },
+      {
+        "id": "R-25-06",
+        "source_wp": "R-25",
+        "source_status": null,
+        "bsr": "EXE!140847b80",
+        "group": "A",
+        "wp": "V2-05",
+        "priority": "P0",
+        "ivn": [
+          "ivn/fdi_assign.py"
+        ],
+        "oss": [
+          "opensource/ToothSeg/toothseg/datasets/toothfairy2/gt_instances.py"
+        ],
+        "action": "Loại trùng và khác hàm trước đếm. Kiểm Universal 1/15/16/17/18/32, ngoài miền và nơi dùng cả hai danh sách. Không lấy số FDI liền nhau làm láng giềng."
+      },
+      {
+        "id": "R-25-07",
+        "source_wp": "R-25",
+        "source_status": null,
+        "bsr": "CAD!180042f90",
+        "group": "A",
+        "wp": "V2-11",
+        "priority": "P2",
+        "ivn": [
+          "ivn/mesh_decimate.py",
+          "ivn/crown_tibase.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/decimate.rs"
+        ],
+        "action": "Đo biến dạng bờ trước Boolean với cosine 0,1/0,2 và độ thẳng 0,999, cost=T và P>0 khi K=E. Giữ kiểm topology, diện tích, sai số."
+      },
+      {
+        "id": "R-26-01",
+        "source_wp": "R-26",
+        "source_status": null,
+        "bsr": "EXE!14096d9e0",
+        "group": "A",
+        "wp": "V2-03",
+        "priority": "P0",
+        "ivn": [
+          "ivn/multi_implant.py",
+          "ivn/safety_link.py",
+          "ivn/catalog.py"
+        ],
+        "oss": [
+          "opensource/dentistry-implant-planner/dentistry/implants.py"
+        ],
+        "action": "Mở rộng R-21-02 sang implant, abutment và pin. So chóp, cổ theo version và chiều dài khi nạp catalog_ref. Thử bỏ catalog_item, báo từng sai khác, không sửa plan."
+      },
+      {
+        "id": "R-26-02",
+        "source_wp": "R-26",
+        "source_status": null,
+        "bsr": "EXE!1407ebe50",
+        "group": "A",
+        "wp": "V2-03",
+        "priority": "P0",
+        "ivn": [
+          "ivn/catalog.py",
+          "ivn/guide.py",
+          "ivn/guide_pipeline.py"
+        ],
+        "oss": [
+          "opensource/dentistry-implant-planner/dentistry/implants.py",
+          "opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts"
+        ],
+        "action": "Biểu diễn tập implant tương thích từng kit, kiểm toàn plan trước dựng. Thử mất kit cũ và chỉ khớp một phần. Không tự dùng kit hiện tại. Xác minh helper 1407eb900."
+      },
+      {
+        "id": "R-27-01",
+        "source_wp": "R-27",
+        "source_status": null,
+        "bsr": "EXE!140970a70",
+        "group": "B",
+        "reason": "Giữ chặn drill_stop. D=max(B,A+2m) và điều kiện cập nhật H mode 2 không xác định trường +400h trong generator. Không ghi đè H sửa tay."
+      },
+      {
+        "id": "R-27-02",
+        "source_wp": "R-27",
+        "source_status": null,
+        "bsr": "EXE!140c527e0",
+        "group": "A",
+        "wp": "V2-08",
+        "priority": "P1",
+        "ivn": [
+          "ivn/margin_line.py",
+          "ivn/guide_pipeline.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-design/src/margin_smooth.rs"
+        ],
+        "action": "Lọc theo điểm cuối được giữ phải bảo toàn cặp điểm–vector. Với x=0/0,30/0,31/0,62 so ID điểm 0/2/3 và vector 0/1/2. Kiểm sau quay và dịch."
+      },
+      {
+        "id": "R-27-03",
+        "source_wp": "R-27",
+        "source_status": null,
+        "bsr": "EXE!140b16c00",
+        "group": "B",
+        "reason": "Mẫu thiếu vẫn có trong mẫu số khi chấm điểm đường vẽ. Mã 0 không chứng minh đăng ký đúng. Giữ frame và độ phủ tường minh."
+      },
+      {
+        "id": "R-27-04",
+        "source_wp": "R-27",
+        "source_status": null,
+        "bsr": "EXE!140262c90",
+        "group": "B",
+        "reason": "Trọng số ShoeTree dùng R=3/r và d², đếm cả w=0. Chưa khớp thứ nguyên với K18, giữ bán kính guide_hug."
+      },
+      {
+        "id": "R-27-05",
+        "source_wp": "R-27",
+        "source_status": null,
+        "bsr": "EXE!140b8a2c0",
+        "group": "B",
+        "reason": "Sai phân chỉ số và nội suy int16 bỏ góc ngoài không chuẩn hóa khác đạo hàm/mm và mask bool. Giữ ngữ nghĩa riêng tại biên."
+      },
+      {
+        "id": "R-27-06",
+        "source_wp": "R-27",
+        "source_status": null,
+        "bsr": "EXE!14011ab70",
+        "group": "B",
+        "reason": "Theo R-20-04, nhân đôi chiều dài làm cost có diện tích ×16, không trọng số ×4. Giữ cận mặt phẳng, không đọc E như mm."
+      },
+      {
+        "id": "R-28-01",
+        "source_wp": "R-28",
+        "source_status": null,
+        "bsr": "SP!14054b3f0",
+        "group": "B",
+        "reason": "Splint AboveLimit so trực tiếp min D² chiếu với +260, bằng mốc thì tắt. Δ ngang 0,25 cho 0,0625 dù dọc 3. Chưa rõ đơn vị cấu hình, giữ phép thoát theo pháp tuyến."
+      },
+      {
+        "id": "R-28-02",
+        "source_wp": "R-28",
+        "source_status": null,
+        "bsr": "EXE!140276740",
+        "group": "B",
+        "reason": "Manager ép bật/tắt hoặc đọc UseDrillStops. Visible chi phối lưu, enabled chi phối byte +708, ID thiếu trả −1. Chưa xác định hốc nên giữ chặn drill_stop."
+      },
+      {
+        "id": "R31-01",
+        "source_wp": "R-31",
+        "source_status": "OPEN",
+        "bsr": "EXE!140aa34c0",
+        "group": "A",
+        "wp": "V2-11",
+        "priority": "P2",
+        "ivn": [
+          "ivn/canal.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/archCurve.ts"
+        ],
+        "action": "Đối chiếu riêng slot 12/13 giữ 0<t<1, batch từ 0 và clip hai đầu. Tái kiểm 157 đoạn ×64 bước, chênh báo cáo 4,644×10⁻⁶ mm. Giữ đường chính."
+      },
+      {
+        "id": "R31-02",
+        "source_wp": "R-31",
+        "source_status": "OPEN",
+        "bsr": "EXE!140d4e2d0",
+        "group": "A",
+        "wp": "V2-12",
+        "priority": "P2",
+        "ivn": [
+          "ivn/pano.py",
+          "slicer/ImplantVN/ImplantVNLib/logic/pano_step.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/archDetect.ts"
+        ],
+        "action": "So trung vị từng trục của mẫu int16 (>527 khi trị tuyệt đối dx lớn hơn trị tuyệt đối dy, còn lại >749, giữ v≥μ+0,1σ) với tâm MIP và điểm nhập tay. Thử đổi hướng tại đường chéo, gain, σ=30 và mẫu rỗng. Ghi nguồn hiệu chuẩn."
+      },
+      {
+        "id": "R31-03",
+        "source_wp": "R-31",
+        "source_status": "OPEN",
+        "bsr": "EXE!140275540",
+        "group": "A",
+        "wp": "V2-04",
+        "priority": "P0",
+        "ivn": [
+          "ivn/guide_pipeline.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/implantGeometry.ts"
+        ],
+        "action": "Kiểm dấu PCA theo hàm khai báo với hướng implant và model. Thử hai hàm, đảo trục, thiếu nhãn và tỷ phần z>0,1 sát 0,3/0,7. Cảnh báo để xác nhận, không tự đổi hàm."
+      },
+      {
+        "id": "R32-01",
+        "source_wp": "R-32",
+        "source_status": "REVIEW",
+        "bsr": "EXE!1409e05b0",
+        "group": "A",
+        "wp": "V2-12",
+        "priority": "P2",
+        "ivn": [
+          "ivn/geom/dicom_io.py",
+          "slicer/ImplantVN/ImplantVNLib/logic/layers.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/volume3DPreset.ts"
+        ],
+        "action": "Đối chiếu thu hẹp cửa sổ ở hai biên trên Slicer. Kiểm width=0 và tâm sát biên. So hash voxel và phép đo trước/sau, chỉ đổi hiển thị."
+      },
+      {
+        "id": "R32-02",
+        "source_wp": "R-32",
+        "source_status": "REVIEW",
+        "bsr": "EXE!140a80150",
+        "group": "B",
+        "reason": "Khép đường mở hơn hai điểm bằng trung điểm khi d²<2,25 phụ thuộc caller và đơn vị chưa rõ. Giữ FootprintSpec với đa giác đơn đã xác định."
+      },
+      {
+        "id": "R33-01",
+        "source_wp": "R-33",
+        "source_status": "REVIEW",
+        "bsr": "EXE!1405db110",
+        "group": "A",
+        "wp": "V2-03",
+        "priority": "P0",
+        "ivn": [
+          "ivn/guide.py",
+          "ivn/guide_body.py",
+          "ivn/guide_pipeline.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/guideBuilder.ts"
+        ],
+        "action": "Truy thời điểm nạp và ghi đè SleeveSpec. So bộ chung 9/4,95/6,95/4 với đường kính ngoài 4,95+2h khi h=1 và h khác 1. Tách lòng, gap và thành."
+      },
+      {
+        "id": "R33-02",
+        "source_wp": "R-33",
+        "source_status": "REVIEW",
+        "bsr": "EXE!140d749e0",
+        "group": "A",
+        "wp": "V2-09",
+        "priority": "P1",
+        "ivn": [
+          "ivn/seg_post.py",
+          "ivn/pano.py"
+        ],
+        "oss": [
+          "opensource/Dental-CBCT-Viewer/src/core/measureStats.ts"
+        ],
+        "action": "Xác minh tín hiệu từ hai helper trước khi chọn điểm. Thử dãy >0,1f dài nhất hòa lấy đầu, chẵn lấy giữa thấp, float kề và mẫu cuối. Không đổi mốc sang HU."
+      },
+      {
+        "id": "R33-03",
+        "source_wp": "R-33",
+        "source_status": "REVIEW",
+        "bsr": "EXE!1404e5510",
+        "group": "A",
+        "wp": "V2-01",
+        "priority": "P0",
+        "ivn": [
+          "ivn/ios_close.py",
+          "ivn/mesh_ops.py",
+          "ivn/mesh_selfint.py"
+        ],
+        "oss": [
+          "opensource/DentCraft/crates/dentcraft-mesh/src/fill.rs",
+          "opensource/DentCraft/crates/dentcraft-mesh/src/topology.rs"
+        ],
+        "action": "Truy nhánh quạt n mặt và tam giác hóa n−2 trên vòng lõm. Kiểm hướng, tự giao và hai khối chung một đỉnh bằng mesh_topology_report dù mọi cạnh có hai mặt."
+      }
+    ],
+    "r25_snapshot": {
+      "worktree": "team/R-25",
+      "ivn_base": "33e0ea9",
+      "merged_at_base": false,
+      "json_sha256": "ccc37c1cae7ea423656aabb04481997fdf1f484502b4cbe2edd7b6050686e4bd",
+      "dossier": "R-25_named_and_top_fun_l3.md",
+      "dossier_sha256": "a5b5e63b9ccedefed4af640d419412939f1454108596ed198406be8c6216217c",
+      "coverage": {
+        "shard": "R-25_codex4_named_and_topFUN.jsonl",
+        "sha256": "55b89deef93459456c767ebf15ed6dc473c420510e163121937e919f7514e899",
+        "shards_exhausted": false,
+        "batches": [
+          36,
+          36,
+          25,
+          25,
+          25,
+          25,
+          25,
+          25,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          37,
+          37
+        ],
+        "named": {
+          "total": 72,
+          "l3": 11,
+          "l2": 61
+        },
+        "top_fun": {
+          "total": 664,
+          "l3": 96,
+          "l2": 568
+        },
+        "remaining": 336,
+        "next_key": "BlueSkyPlan.exe_7427C8405226!1414c4450"
+      },
+      "manifest_by_wp": {
+        "R-25": 921,
+        "R-31": 151
+      },
+      "gaps": [
+        {
+          "id": "R-25-01",
+          "title": "Bờ cổ sau hiệu chỉnh va chạm chưa được ghép và kiểm lại",
+          "bsr": [
+            "CAD!180108510",
+            "CAD!180049e00",
+            "CAD!18004ae70",
+            "CAD!180043ff0",
+            "CAD!180180f60"
+          ],
+          "ivn": "ivn/crown.py:1728-1759, ivn/crown_eval.py:256, ivn/crown_bottom.py:757",
+          "oss": [
+            "DentCraft/crates/dentcraft-design/src/crown.rs:995-1028",
+            "DentCraft/crates/dentcraft-design/src/contacts.rs:491-596",
+            "CrownBench/evaluators.py:75-102"
+          ],
+          "action": "Giữ mở M2. Lưu bờ gốc, tách pose và biến dạng, báo tổng dời/co, đo sai lệch sau nối và kiểm lại thành, va chạm, manifold.",
+          "probe": "Vòng 7/11 đỉnh, dịch 0,1 mm, xoay chung, kẹp hai bên. Đối chiếu khe cực đại và 18 mặt dải nếu ghép kiểu DentCraft.",
+          "caveat": "Chưa chứng minh BSR tự giới hạn co hoặc luôn gọi Merge."
+        },
+        {
+          "id": "R-25-02",
+          "title": "Chọn toàn tam giác nằm trong vòng khác với kiểm tính hợp lệ của vòng",
+          "bsr": [
+            "CAD!18004c3e0",
+            "CAD!180181b20"
+          ],
+          "ivn": "ivn/margin_line.py:1103",
+          "oss": [
+            "DentCraft/crates/dentcraft-design/src/crown.rs:848-854"
+          ],
+          "action": "Tách chọn cell theo ba scalar khỏi kiểm vòng và đường giao. Từ chối dữ liệu không hữu hạn.",
+          "probe": "ID 31/32, dấu âm, đúng zero và dương rất nhỏ. Kiểm riêng giao rỗng và nhiều thành phần."
+        },
+        {
+          "id": "R-25-03",
+          "title": "Nguồn chiều cao lip thay đổi theo bản ghi riêng và cờ chung",
+          "bsr": [
+            "EXE!14025d990",
+            "EXE!1401c5ba0",
+            "EXE!1401c68e0"
+          ],
+          "ivn": "ivn/guide_body.py:369-382, config/presets/guide_bsr_observed.json",
+          "oss": [
+            "Dental-CBCT-Viewer/src/core/guideValidate.ts:92-117"
+          ],
+          "action": "Bảo toàn nguồn giá trị và phân biệt chiều cao với bề rộng. Không thay tham số hình học chỉ từ metadata.",
+          "probe": "Bản ghi vắng, giá trị âm, 0, dương nhân hai trạng thái cờ +520. Kiểm round-trip trường metadata."
+        },
+        {
+          "id": "R-25-04",
+          "title": "Gán số implant có thể phụ thuộc thứ tự duyệt",
+          "bsr": [
+            "EXE!140845040"
+          ],
+          "ivn": "ivn/fdi_assign.py",
+          "oss": [
+            "ToothSeg/toothseg/toothseg/postprocess_predictions/assign_majority_tooth_labels.py:28-53"
+          ],
+          "action": "Giữ ứng viên và nguồn hệ số răng, báo mơ hồ. Tách nhãn implant khỏi nhãn instance răng.",
+          "probe": "T=3 giả định, d=1,2,3 và hoán vị hai nút đầu. Kiểm d=T và cờ tắt."
+        },
+        {
+          "id": "R-25-05",
+          "title": "Tổng voxel trên hai mảng sau phân đoạn có ý nghĩa khác số voxel theo nhãn",
+          "bsr": [
+            "EXE!140856130",
+            "EXE!140857560",
+            "EXE!141a234e0"
+          ],
+          "ivn": "ivn/seg_post.py:72-73,99-100",
+          "oss": [
+            "ToothSeg/toothseg/toothseg/postprocess_predictions/assign_majority_tooth_labels.py:50-55"
+          ],
+          "action": "Xác định nguồn hai mảng, kiểu mã hóa và quy đổi thể tích trước khi đối chiếu. Không thay ngưỡng.",
+          "probe": "Hai voxel mã 2 so với hai voxel bool, spacing không đều, kiểm hai biên float và cờ đối số 3."
+        },
+        {
+          "id": "R-25-06",
+          "title": "Universal 16 và 17 có thể sinh láng giềng trùng và khác hàm",
+          "bsr": [
+            "EXE!140847b80",
+            "EXE!1400a04f0",
+            "EXE!140848bc0"
+          ],
+          "ivn": "ivn/fdi_assign.py:291-305",
+          "oss": [
+            "ToothSeg/toothseg/datasets/toothfairy2/gt_instances.py:92-115"
+          ],
+          "action": "Xét láng giềng trong cùng hàm, loại trùng trước khi đếm. Xác minh consumer của cả hai danh sách.",
+          "probe": "Universal 1,15,16,17,18,32 và ngoài miền. Khi n=16,17 hai vector rỗng ban đầu cho tổng suy từ nhánh là 5."
+        },
+        {
+          "id": "R-25-07",
+          "title": "Khác tiêu chí co cạnh trước Boolean mão",
+          "bsr": [
+            "CAD!180042f90",
+            "CAD!1801ddb90",
+            "CAD!1801e3f80",
+            "CAD!1801e3920"
+          ],
+          "ivn": "ivn/mesh_decimate.py:179-226",
+          "oss": [
+            "dentistry-implant-planner/api/mesh_lod.py:49-50,161",
+            "SlicerAutomatedDentalTools/BATCHDENTALSEG/BATCHDENTALSEGLib/SegmentationWidget.py:2866-2882"
+          ],
+          "action": "Đo bờ cổ khi thử bộ lọc pháp tuyến BSR, giữ kiểm topology, diện tích và cận chi phí IVN.",
+          "probe": "Cosine 0,1 và 0,2, hai hướng có |dot|=0,999 và sát biên, chi phí cạnh bằng T, thử P>0 và K=E."
+        }
+      ],
+      "additional_evidence": {
+        "EXE!140dc9890": "A · P1 · V2-09 · ivn/canal.py · opensource/SlicerAutomatedDentalTools/ALI/ALI_Method/CBCT.py · Kiểm bước và hướng theo vết, không dùng ngưỡng ảnh để duyệt.",
+        "CAD!1808eac70": "A · P0 · V2-02 · Kiểm tiếp xúc hộp và trục gần song song.",
+        "EXE!140266700": "A · P0 · V2-04 · Tách ẩn cảnh báo khỏi kết luận va chạm."
+      }
+    }
+  }
 }
