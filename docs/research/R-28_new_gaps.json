@@ -1,0 +1,62 @@
+{
+  "wp": "R-28",
+  "scope": "static_research_only",
+  "ivn_base": "ee636b91481529b999ab2fc23bf07eefb662468e",
+  "evidence_doc": "docs/research/R-28_exhaust_tail_part1.md",
+  "tracker_ids": ["BSR-SLICE-DICOM", "BSR-MESH-REPAIR", "BSR-WIZARD-BITE-CATALOG"],
+  "coverage": {
+    "unit": "manifest_key",
+    "shard": "x/kb/exhaust/shards/R-28_codex1.jsonl",
+    "shard_sha256": "6c55539edac3fe349a8c2aeb117d6d73b64e61c6379ec2dc58a473bd73c77718",
+    "notes_sha256": "6b7451483b786ba751cfb6cd7422927ea9c0f664da994ea33fa7bbc856385173",
+    "read": 1503,
+    "marked": 1503,
+    "classes": 3,
+    "functions": 1500,
+    "l2": 1134,
+    "l3": 369,
+    "l1_or_auto_in_shard": 0,
+    "readback_mismatches": 0,
+    "batches": 31,
+    "replayed_last_batch": true,
+    "by_module_l2_l3": {
+      "BlueSkyPlan.exe": [858, 332],
+      "BSP_CAD.dll": [161, 24],
+      "BSPWorker.exe": [31, 5],
+      "Splint.exe": [30, 4],
+      "XNavExport.exe": [24, 2],
+      "NavidentExport.exe": [12, 0],
+      "MininavidentExport.exe": [18, 2]
+    }
+  },
+  "new_gaps": [
+    {
+      "id": "R-28-01",
+      "title": "Đại lượng dùng cho AboveLimit của Splint",
+      "rows": [1503],
+      "bsr": ["Splint.exe!14054b3f0", "14087d400", "14087d8c0", "1403dcf40", "14082e850", "14082ed50", "141059e60", "14105a1e0", "140833c50", "1408372d0", "140837030", "140836100", "14082fc80", "14082fb10", "14087eeaa"],
+      "evidence": "Min bình phương khoảng cách chiếu của tập kết quả được so trực tiếp với +260, bằng ngưỡng tắt. Chỉ tìm khi bán kính bao dương. Còn thiếu xác nhận đơn vị tại nơi ghi cấu hình.",
+      "ivn": "ivn/insertion.py:305–360 đo dịch chuyển theo pháp tuyến chiếu để thoát vùng che.",
+      "oss": "Slicer-FSP/Modules/RegisterModule/RegisterModule.py:874–900 so góc giữa pháp tuyến và hướng.",
+      "decision": "Giữ riêng phép đo hiện tại. Nếu thử nghiệm đối chiếu, lưu D và trạng thái tính được, không gán ngưỡng mm từ tên property.",
+      "probe": "So Δ ngang 0.25 và Δ dọc 3 ở ba trục và hai gốc. D=0.0625. Bổ sung nhóm đồng vị trí, cụm rời và thay đổi tỉ lệ khi có đối chứng động."
+    },
+    {
+      "id": "R-28-02",
+      "title": "Ưu tiên cấu hình chặn khoan và trạng thái thực tế từng implant",
+      "rows": [30, 556, 902, 1047, 1231],
+      "bsr": ["BlueSkyPlan.exe!140276740", "140251330", "140265340", "140271260", "14095f4d0", "14095f660"],
+      "evidence": "Manager +5c8 ép bật/tắt hoặc đọc UseDrillStops. Ghi cài đặt phụ thuộc visible, ghi byte +708 phụ thuộc enabled. Hàm đếm chênh lệch trả −1 khi không có ID.",
+      "ivn": "ivn/guide_window.py:317 chặn drill_stop. config/presets/guide_bsr_observed.json có góc mặc định, chưa biểu diễn hai lớp trạng thái.",
+      "oss": "Dental-CBCT-Viewer/src/core/guideBuilder.ts:167–215 có nhánh sleeveSeat và bậc tựa.",
+      "decision": "Tách bằng chứng UI khỏi khoảng thiếu hình học R-27. Duy trì chặn khi chưa xác định kích thước hốc.",
+      "probe": "Đối chiếu manager 1, 2 và giá trị khác với hai giá trị tùy chọn, ẩn, vô hiệu hóa, ID −1, độ lệch bằng và vượt 1e−5."
+    }
+  ],
+  "other_findings": [
+    {"rows": [453], "result": "Đã có kiểm lỗ trên đường một răng. Kiểm hồi quy trạng thái hiển thị khi thay đổi cách chọn sleeve."},
+    {"rows": [466, 529, 709, 868, 894], "result": "So sánh bộ giải chiều dài cung và phép ngoại suy. Chưa chứng minh lỗi ở đường CPR của ImplantVN."},
+    {"rows": [516, 617, 687, 1211], "result": "Giữ phạm vi bridge, kernel CBilateralFilter, gradient chỉ số và codec đóng gói bit. Chưa có cơ sở tạo preset mới."}
+  ],
+  "verification": {"static_only": true, "clinical_validation": false, "independent_review": "pending"}
+}
