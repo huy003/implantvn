@@ -46,11 +46,20 @@ __all__ = [
     "FdiAssignResult",
     "assign_fdi_mincost",
     "FDI_ORDER",
+    "ImplantLabelCandidate",
+    "ImplantLabelResult",
+    "assign_implant_label",
+    "tooth_neighbors",
 ]
 
 #: thu tu cot cua vector xac suat 32 lop (FDI), tuy chon dau vao
 FDI_ORDER: Tuple[int, ...] = tuple(q * 10 + k for q in (1, 2, 3, 4) for k in range(1, 9))
 _INF = float("inf")
+
+# Universal 1..16 (upper right to left), 17..32 (lower left to right).
+# FDI_ORDER above is a classifier channel order and must remain unchanged.
+_ARCH_FDI = (18, 17, 16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26, 27, 28,
+             38, 37, 36, 35, 34, 33, 32, 31, 41, 42, 43, 44, 45, 46, 47, 48)
 
 
 class FdiAssignError(ValueError):
@@ -110,6 +119,77 @@ def _fin(x: object, name: str) -> float:
     if not math.isfinite(v):
         raise FdiAssignError("%s must be finite" % name)
     return v
+
+
+def _arch_index(number: int, system: str) -> int:
+    if isinstance(number, (int, np.integer)) and not isinstance(number, bool):
+        if system == "FDI" and number in _ARCH_FDI:
+            return _ARCH_FDI.index(number)
+        if system == "Universal" and 1 <= number <= 32:
+            return int(number) - 1
+    raise FdiAssignError(f"Invalid permanent tooth number {number!r} in {system!r}")
+
+
+def tooth_neighbors(number: int, *, system: str) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """First and second neighbors, in arch order, returned in the input system."""
+    i = _arch_index(number, system)
+    arch = range(1, 33) if system == "Universal" else _ARCH_FDI
+
+    def at_gap(gap: int) -> Tuple[int, ...]:
+        return tuple(arch[j] for j in (i - gap, i + gap) if j // 16 == i // 16)
+
+    return at_gap(1), at_gap(2)
+
+
+@dataclass(frozen=True)
+class ImplantLabelCandidate:
+    """One numbered node and its measured distance to the implant site in CBCT_LPS."""
+
+    number: int
+    system: str
+    distance_mm: float
+
+    def __post_init__(self) -> None:
+        _arch_index(self.number, self.system)
+        distance = _fin(self.distance_mm, "distance_mm")
+        if distance < 0:
+            raise FdiAssignError("distance_mm must be non-negative")
+        object.__setattr__(self, "number", int(self.number))
+        object.__setattr__(self, "distance_mm", distance)
+
+
+@dataclass(frozen=True)
+class ImplantLabelResult:
+    candidates: Tuple[ImplantLabelCandidate, ...]
+    threshold_mm: float
+    enabled: bool
+    status: str
+    fdi: Optional[int]
+
+
+def assign_implant_label(
+    candidates: Sequence[ImplantLabelCandidate], *, threshold_mm: float, enabled: bool
+) -> ImplantLabelResult:
+    """Keep all nodes, including ties and d=T. Never infer a label from an instance ID."""
+    threshold = _fin(threshold_mm, "threshold_mm")
+    if threshold < 0 or not isinstance(enabled, bool):
+        raise FdiAssignError("Expected non-negative threshold_mm and boolean enabled")
+    nodes = tuple(candidates)
+    if not all(isinstance(c, ImplantLabelCandidate) for c in nodes):
+        raise FdiAssignError("Expected numbered implant candidates")
+    nodes = tuple(sorted(nodes, key=lambda c: (c.distance_mm, c.system, c.number)))
+    hits = [c for c in nodes if c.distance_mm < threshold]
+    fdi = None
+    if not enabled:
+        status = "disabled"
+    elif not hits:
+        status = "unassigned"
+    elif len(hits) > 1:
+        status = "ambiguous"
+    else:
+        status = "ok"
+        fdi = _ARCH_FDI[_arch_index(hits[0].number, hits[0].system)]
+    return ImplantLabelResult(nodes, threshold, enabled, status, fdi)
 
 
 def _validate_config(cfg: object) -> FdiAssignConfig:

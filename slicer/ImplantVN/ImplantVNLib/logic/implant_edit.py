@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -118,14 +119,17 @@ def rotation_between(a: Sequence[float], b: Sequence[float]) -> np.ndarray:
     """Ma trận quay 3x3 nhỏ nhất đưa hướng ``a`` về hướng ``b`` (Rodrigues; xử lý a ~ -b)."""
     ua, ub = _unit(a), _unit(b)
     c = float(np.dot(ua, ub))
-    if c > 1.0 - 1e-12:
-        return np.eye(3)
-    if c < -1.0 + 1e-12:
+    v = np.cross(ua, ub)
+    s = float(np.linalg.norm(v))
+    if s <= np.finfo(float).eps:
+        if c >= 0:
+            return np.eye(3)
         u, _v = perpendicular_basis(ua)
         return 2.0 * np.outer(u, u) - np.eye(3)  # quay 180 độ quanh u (u vuông góc a)
-    v = np.cross(ua, ub)
+    # Do not round small final tilts to identity or divide by 1 + cos near pi.
+    v /= s
     k = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
-    return np.eye(3) + k + (k @ k) / (1.0 + c)
+    return np.eye(3) + s * k + (1.0 - c) * (k @ k)
 
 
 @dataclass(frozen=True)
@@ -207,6 +211,7 @@ def transform_between(base: EditPose, target: EditPose) -> np.ndarray:
     m = np.eye(4)
     m[:3, :3] = rot
     m[:3, 3] = np.asarray(target.platform_lps) - rot @ np.asarray(base.platform_lps)
+    assert_rigid(m, name="implant_edit")
     return m
 
 
@@ -736,6 +741,7 @@ class PlacementEditor:
         self.report_pose: Optional[EditPose] = None
         self.last_error: str = ""
         self._debounce = Debouncer(self._settle, delay_ms, timer_factory)
+        self._dragging = False
         self.last_report = self._evaluate(ai_pose)
         self.report_pose = ai_pose
         if scene is not None:
@@ -754,7 +760,7 @@ class PlacementEditor:
     # --- trạng thái ---------------------------------------------------
     @property
     def pending(self) -> bool:
-        return self._debounce.pending
+        return self._dragging or self._debounce.pending
 
     @property
     def is_edited(self) -> bool:
@@ -766,11 +772,11 @@ class PlacementEditor:
             not self.pending
             and self.last_report is not None
             and self.report_pose is not None
-            and self.report_pose.same_as(self.current_pose)
+            and self.report_pose == self.current_pose == self._committed
         )
 
     def can_undo(self) -> bool:
-        return len(self._history) > 1
+        return self.pending or len(self._history) > 1
 
     def edit_blocker(self) -> Optional[str]:
         """Lý do KHÔNG được chỉnh (None = được). Fail closed: cần bác sĩ có mã và Bước 7 đã mở khóa."""
@@ -807,12 +813,13 @@ class PlacementEditor:
 
     def _apply(self, new_pose: EditPose, *, from_scene: bool = False, rebuild: bool = False) -> None:
         self._require_allowed()
-        if new_pose.same_as(self.current_pose):
+        if new_pose == self.current_pose:
             return
         self.current_pose = new_pose
         if self.scene is not None and not from_scene:
             self.scene.show_pose(new_pose, rebuild=rebuild)
-        self._debounce.schedule()
+        if not self._dragging:
+            self._debounce.schedule()
         if self._on_change is not None:
             self._on_change()
 
@@ -851,13 +858,50 @@ class PlacementEditor:
         base = self.scene.base_pose
         self._apply(apply_transform(m_lps, base), from_scene=True)
 
+    def begin_drag(self) -> None:
+        """Interaction events delimit one edit even if the pointer pauses."""
+        if not self._dragging:
+            self.flush()
+            self._dragging = True
+
+    def end_drag(self, m_lps: np.ndarray) -> None:
+        """Read the final world transform independently of DPI and preview cadence."""
+        pose = apply_transform(m_lps, self.scene.base_pose)
+        self._require_allowed()
+        self._debounce.cancel()
+        self._dragging = False
+        self.current_pose = pose
+        self._settle(sync_scene=True)
+
+    def _reject_drag(self, error: Exception) -> None:
+        self._dragging = False
+        self._debounce.cancel()
+        self.current_pose = self._committed
+        self.last_error = str(error)
+        self.scene.show_pose(self.current_pose, rebuild=False)
+        if self.report_pose != self.current_pose:
+            self.last_report = self._evaluate(self.current_pose)
+            self.report_pose = self.current_pose
+        if self._on_change is not None:
+            self._on_change()
+
     # --- debounce: đo lại + ghi version ------------------------------
     def flush(self) -> None:
         """Chạy ngay phần kiểm an toàn đang chờ debounce (dùng cho test/hoàn tác)."""
-        self._debounce.flush()
+        if self._dragging:
+            self._dragging = False
+            self._settle(sync_scene=True)
+        else:
+            self._debounce.flush()
 
-    def _settle(self) -> None:
+    def _settle(self, *, sync_scene: bool = False) -> None:
+        # Snap numerical no-ops back to the exact stored pose, including the MRML transform.
+        if self.current_pose.same_as(self._committed):
+            sync_scene = sync_scene or self.current_pose != self._committed
+            self.current_pose = self._committed
         pose = self.current_pose
+        if self.scene is not None and sync_scene:
+            self.scene.show_pose(pose, rebuild=False)
         self.last_report = self._evaluate(pose)
         self.report_pose = pose
         if not pose.same_as(self._committed):
@@ -900,6 +944,7 @@ class PlacementEditor:
         """Hiện một pose đã lưu (undo/redo/mở phiên) mà KHÔNG ghi version, KHÔNG gọi on_commit/on_change.
 
         Gate do lớp gọi (CADCommandStack) quản lý; ở đây chỉ đặt lại trạng thái editor + cảnh."""
+        self._dragging = False
         self._debounce.cancel()
         self.current_pose = pose
         self._committed = pose
@@ -912,18 +957,23 @@ class PlacementEditor:
 
     def undo(self) -> bool:
         """Hoàn tác chỉnh sửa gần nhất (về pose đã ghi trước đó). Trả False nếu không còn gì để hoàn tác."""
-        self.flush()
         if not self.can_undo():
             return False
         self._require_allowed()
-        self._history.pop()
-        target = self._history[-1]
+        # A pending preview was never committed. Do not publish it as an intermediate version.
+        discard_preview = self.pending
+        self._dragging = False
+        self._debounce.cancel()
+        if not discard_preview:
+            self._history.pop()
+        target = self._committed if discard_preview else self._history[-1]
         self.current_pose = target
         if self.scene is not None:
             self.scene.show_pose(target, rebuild=True)
         self.last_report = self._evaluate(target)
         self.report_pose = target
-        self._commit_after_undo(target)
+        if not discard_preview:
+            self._commit_after_undo(target)
         if self._on_change is not None:
             self._on_change()
         return True
@@ -950,6 +1000,7 @@ class PlacementEditor:
             self._on_change()
 
     def dispose(self) -> None:
+        self._dragging = False
         self._debounce.cancel()
         if self.scene is not None:
             self.scene.dispose()
@@ -979,6 +1030,9 @@ class SlicerImplantScene:
         self.base_pose = base_pose
         self.transform_node: Any = None
         self._observer_tag: Any = None
+        self._interaction_tags: List[Tuple[Any, Any]] = []
+        self._pointer_down = False
+        self._last_preview = -math.inf
         self._updating = False
         self._owns_model = model_node is None
         self._shown_pose = False
@@ -1013,6 +1067,22 @@ class SlicerImplantScene:
         if disp is not None:
             disp.SetVisibility2D(True)
         self._observer_tag = tf.AddObserver(slicer.vtkMRMLTransformNode.TransformModifiedEvent, self._on_modified)
+        for node in (tf, tf.GetDisplayNode()):
+            if node is not None:
+                for event in ("StartInteractionEvent", "EndInteractionEvent"):
+                    self._interaction_tags.append((node, node.AddObserver(event, self._on_interaction)))
+        # Some handles only emit TransformModifiedEvent. Observe release on the actual
+        # 3D/MPR interactor as well, without converting screen coordinates to mm.
+        manager = slicer.app.layoutManager()
+        if manager is not None:
+            views = [manager.sliceWidget(name).sliceView() for name in manager.sliceViewNames()]
+            views.extend(manager.threeDWidget(i).threeDView() for i in range(manager.threeDViewCount))
+            for view in views:
+                interactor = view.interactor()
+                if interactor is not None:
+                    for event in ("LeftButtonPressEvent", "LeftButtonReleaseEvent"):
+                        tag = interactor.AddObserver(event, self._on_pointer, 1.0)
+                        self._interaction_tags.append((interactor, tag))
 
     def set_handles_visible(self, visible: bool) -> None:
         tf = self.transform_node
@@ -1057,19 +1127,40 @@ class SlicerImplantScene:
             raise PlacementEditError("Biến đổi implant phải tuyến tính và cứng")
         return transform_ras_to_lps(np.array(slicer.util.arrayFromVTKMatrix(m), dtype=float, copy=True), name="implant_edit")
 
+    def _on_pointer(self, caller: Any, event: str) -> None:
+        self._pointer_down = event == "LeftButtonPressEvent"
+        if not self._pointer_down and self._editor is not None and self._editor._dragging:
+            self._on_interaction(caller, "EndInteractionEvent")
+
+    def _on_interaction(self, _caller: Any, event: str) -> None:
+        if self._updating or self._editor is None:
+            return
+        if event == "StartInteractionEvent":
+            self._last_preview = -math.inf
+            self._editor.begin_drag()
+        elif self._editor.pending:
+            self._on_modified(_caller, event)
+
     def _on_modified(self, _caller: Any = None, _event: Any = None) -> None:
         if self._updating or self._editor is None:
             return
         before = self._editor.current_pose.platform_lps
         try:
+            if _event == "EndInteractionEvent":
+                self._editor.end_drag(self._matrix_lps())
+                return
+            if self._pointer_down and not self._editor._dragging:
+                self._on_interaction(_caller, "StartInteractionEvent")
             self._editor.on_scene_transform(self._matrix_lps())
-            if self._editor.current_pose.platform_lps != before:
+            # Throttle slice redraw only. Always feed the full LPS pose to dependent panels.
+            now = time.monotonic()
+            if self._editor.current_pose.platform_lps != before and (
+                not self._editor._dragging or now - self._last_preview >= 1 / 60
+            ):
+                self._last_preview = now
                 self._follow_platform(self._editor.current_pose)
         except Exception as exc:  # noqa: BLE001 — từ chối (chưa nhập bác sĩ, bước khóa, không cứng): trả mô hình về pose đang ghi
-            self._editor.last_error = str(exc)
-            self.show_pose(self._editor.current_pose, rebuild=False)
-            if self._editor._on_change is not None:
-                self._editor._on_change()
+            self._editor._reject_drag(exc)
 
     def show_pose(self, pose: EditPose, *, rebuild: bool) -> None:
         from .mrml_bridge import set_linear_transform_from_lps
@@ -1145,6 +1236,9 @@ class SlicerImplantScene:
         tf, self.transform_node = self.transform_node, None
         self._editor = None
         try:
+            for node, tag in self._interaction_tags:
+                node.RemoveObserver(tag)
+            self._interaction_tags.clear()
             if tf is not None and self._observer_tag is not None:
                 tf.RemoveObserver(self._observer_tag)
             for node in (self.model_node, self.axis_node):

@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Protocol, Sequence
 
 import numpy as np
@@ -47,6 +47,9 @@ from ivn.decision.model import (
     DecisionError,
     ImplantPlan,
     _validate_reviewer,
+)
+from ivn.fdi_assign import (
+    FdiAssignError, ImplantLabelCandidate, ImplantLabelResult, assign_implant_label, tooth_neighbors,
 )
 from ivn.geom.batch import (
     BatchClearanceEvaluator,
@@ -708,6 +711,11 @@ class PlannerInput:
     config: PlannerConfig
     graft_scenarios: tuple[GraftScenario, ...] = ()
     frame: str = REQUIRED_FRAME
+    # Distances refer to the requested site, independent of catalog/tilt search.
+    implant_label_candidates: tuple[ImplantLabelCandidate, ...] = ()
+    implant_label_threshold_mm: float | None = None
+    implant_label_enabled: bool = True
+    implant_label: ImplantLabelResult | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         if not isinstance(self.case_ref, str) or not _CASE_REF_RE.match(self.case_ref):
@@ -740,6 +748,23 @@ class PlannerInput:
             if not isinstance(sc, GraftScenario):
                 raise PlannerError(f"PlannerInput.graft_scenarios[{idx}]: phải là GraftScenario")
         object.__setattr__(self, "graft_scenarios", scenarios)
+        try:
+            nodes = tuple(self.implant_label_candidates)
+        except TypeError as exc:
+            raise PlannerError("Expected implant label candidates") from exc
+        if nodes and self.implant_label_threshold_mm is None:
+            raise PlannerError("Missing implant_label_threshold_mm")
+        if not isinstance(self.implant_label_enabled, bool):
+            raise PlannerError("implant_label_enabled must be bool")
+        if self.implant_label_threshold_mm is not None:
+            try:
+                label = assign_implant_label(nodes, threshold_mm=self.implant_label_threshold_mm,
+                                             enabled=self.implant_label_enabled)
+            except FdiAssignError as exc:
+                raise PlannerError(str(exc)) from exc
+            object.__setattr__(self, "implant_label", label)
+            nodes = label.candidates
+        object.__setattr__(self, "implant_label_candidates", nodes)
 
 
 @dataclass(frozen=True)
@@ -1901,6 +1926,11 @@ def plan_with_diagnostics(planner_input: PlannerInput) -> PlannerOutput:
         "zero_ranking_enforced": True,
     }
     provenance["rbh_display_mm_by_pose_item"] = rbh_display_by_cand  # K11b: display only
+    # Preserve the explicit site even when the separate draft suggestion is ambiguous.
+    if planner_input.implant_label is not None:
+        first, second = tooth_neighbors(prosthetic.site_fdi, system="FDI")
+        provenance["site_neighbors_fdi"] = {"first": list(first), "second": list(second)}
+        provenance["implant_label"] = asdict(planner_input.implant_label)
     if search_grid.extra_axes_lps:  # K24: chỉ thêm khóa khi bật, để mặc định bit-identical
         provenance["pose_sources"] = {
             str(p.pose_idx): p.source for p in poses if p.source != "grid"
