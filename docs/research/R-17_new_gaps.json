@@ -1,0 +1,3078 @@
+{
+  "wp": "R-17",
+  "scope": "static_research",
+  "base": "09b972c",
+  "independent_review": "pending",
+  "shards": {
+    "R-17_BSPCAD_Worker_L23.jsonl": {
+      "sha256": "c737956056faaf616097853ab9f09b988cab15590769def00e5893c6b24e82a0",
+      "count": 93,
+      "levels": {
+        "L3": 12,
+        "L2": 81
+      },
+      "remaining": 0
+    },
+    "R-17_hidden_FUN_L23.jsonl": {
+      "sha256": "d84f8735dbba00960f990ee096f9ab52eedd23aadbab9b976f9f21c562fabb62",
+      "count": 1366,
+      "levels": {
+        "L2": 220,
+        "L3": 24
+      },
+      "remaining": 1122
+    }
+  },
+  "batches": [
+    25,
+    25,
+    25,
+    25,
+    28,
+    28,
+    28,
+    28,
+    25,
+    25,
+    25,
+    25,
+    25
+  ],
+  "hidden_remaining": {
+    "module": "BSP_CAD.dll_0A36E0CD3BAC",
+    "one_hop_only": 586,
+    "size_ge_2500_only": 536,
+    "rows_1_based_inclusive": [
+      "19-23",
+      "25",
+      "29-51",
+      "55-57",
+      "59-60",
+      "63",
+      "65-67",
+      "69-75",
+      "77-80",
+      "85-89",
+      "92-98",
+      "100",
+      "102-105",
+      "107-109",
+      "112",
+      "114-116",
+      "118-119",
+      "124",
+      "126-127",
+      "129-136",
+      "141",
+      "143-145",
+      "148-151",
+      "153-154",
+      "156-157",
+      "160-161",
+      "163",
+      "167",
+      "170",
+      "173",
+      "177-178",
+      "181-183",
+      "185",
+      "187-211",
+      "213-217",
+      "219-220",
+      "222-226",
+      "228-236",
+      "238-253",
+      "255-263",
+      "265-267",
+      "269-276",
+      "278",
+      "280",
+      "284-285",
+      "287-292",
+      "294-297",
+      "299-307",
+      "309-316",
+      "318-320",
+      "322-323",
+      "325-331",
+      "334-337",
+      "339-350",
+      "352-358",
+      "360-362",
+      "364-365",
+      "367",
+      "369-378",
+      "380-391",
+      "393",
+      "395-396",
+      "399-400",
+      "402-422",
+      "425-428",
+      "430-451",
+      "453-454",
+      "457-459",
+      "461",
+      "466-467",
+      "469",
+      "471-472",
+      "474-485",
+      "488",
+      "491-493",
+      "495-513",
+      "515",
+      "517-610",
+      "612-619",
+      "621-623",
+      "625-629",
+      "632-638",
+      "642-643",
+      "645-646",
+      "652-653",
+      "655-660",
+      "663-666",
+      "668",
+      "670-671",
+      "673-681",
+      "686",
+      "688-693",
+      "697-700",
+      "702-703",
+      "706-707",
+      "710-711",
+      "715",
+      "717-727",
+      "729-730",
+      "733",
+      "739",
+      "743-745",
+      "747-748",
+      "750-755",
+      "757-758",
+      "760-766",
+      "768-775",
+      "777-781",
+      "784-789",
+      "791",
+      "795-807",
+      "809",
+      "811",
+      "815-817",
+      "819-825",
+      "827-828",
+      "830-834",
+      "836-839",
+      "841-851",
+      "853-867",
+      "869-879",
+      "881-885",
+      "887",
+      "889-891",
+      "894-895",
+      "897",
+      "899-911",
+      "914-918",
+      "920-921",
+      "923-924",
+      "927-942",
+      "944-951",
+      "954-958",
+      "961-967",
+      "971",
+      "973-979",
+      "982",
+      "984-989",
+      "992-998",
+      "1000-1001",
+      "1003-1017",
+      "1019-1031",
+      "1033-1034",
+      "1036-1045",
+      "1048-1054",
+      "1056-1057",
+      "1059",
+      "1061-1062",
+      "1064-1065",
+      "1067-1068",
+      "1070-1072",
+      "1074-1366"
+    ]
+  },
+  "gaps": [
+    {
+      "id": "R-17-01",
+      "area": "Điểm chọn đỉnh",
+      "module": "BSPWorker.exe_C0CF729C7B3A",
+      "va": [
+        "14003bbe0",
+        "140046d60",
+        "140049100",
+        "140049700"
+      ],
+      "compare": [
+        "ivn/margin_line.py",
+        "ivn/reg.py",
+        "DentCraft/crates/dentcraft-design/src/margin.rs"
+      ],
+      "finding": "Worker lấy hình chiếu có dấu, che dãy biên dài nhất theo số đỉnh, chuẩn hóa theo hạng 5% và 95% rồi chọn cả hai đầu 0,60 và 0,95. IVN margin dùng độ lớn có dấu và che mọi biên.",
+      "verification": "Đối chiếu trọng số từng góc tam giác tù, đảo winding, hai lỗ cùng số đỉnh khác chu vi, hằng số, N=0 và b=a. So id giữ sau chuẩn hóa."
+    },
+    {
+      "id": "R-17-02",
+      "area": "Khởi tạo bất đối xứng",
+      "module": "BSPWorker.exe_C0CF729C7B3A",
+      "va": [
+        "140049420",
+        "1400571e0",
+        "140048c30",
+        "14004c860",
+        "140054760"
+      ],
+      "compare": [
+        "ivn/reg.py",
+        "SlicerAutomatedDentalTools/ASO_IOS/ASO_IOS_utils/icp.py"
+      ],
+      "finding": "Dịch tâm hộp, chọn cạnh trên B bằng góc lớn hơn 40°, bước voxel của A phụ thuộc độ dài cạnh B.",
+      "verification": "Thay mật độ B, giữ nguyên miền hình học. Đo thay đổi bước, số keypoint, sai số rigid và thời gian so với khớp centroid."
+    },
+    {
+      "id": "R-17-03",
+      "area": "SHOT và láng giềng",
+      "module": "BSPWorker.exe_C0CF729C7B3A",
+      "va": [
+        "14004a4c0",
+        "14005de30",
+        "1402311c0",
+        "14024b1d0",
+        "140239370",
+        "1400621e0"
+      ],
+      "compare": [
+        "ivn/reg.py"
+      ],
+      "finding": "Vòng kiểm chín float bắt đầu ở +580 hex. So sánh nghiêm trong heap FLANN khác điều kiện kể bằng ở kiểm reciprocal.",
+      "verification": "Tiêm NaN riêng ở bin, trục và xyz. Thử đúng bán kính, hai khoảng cách bằng nhau và k lớn hơn số điểm."
+    },
+    {
+      "id": "R-17-04",
+      "area": "Căn thô thất bại và dừng ICP",
+      "module": "BSPWorker.exe_C0CF729C7B3A",
+      "va": [
+        "140047b00",
+        "140049700",
+        "14004aa40",
+        "1400521b0",
+        "140053380",
+        "140067bd0"
+      ],
+      "compare": [
+        "ivn/reg.py",
+        "Dental-CBCT-Viewer/src/core/registration.ts"
+      ],
+      "finding": "SAC thất bại có thể vẫn chuyển dịch tâm sang ICP. Đường LLS cần kiểm hạng riêng. Mã hết lượt phụ thuộc cấu hình.",
+      "verification": "Thử thiếu cặp, một mặt phẳng, MSE trước bằng 0, hết lượt, ΔT khác TΔ. Đối chiếu với pose đã biết và giữ kiểm chirality."
+    },
+    {
+      "id": "R-17-05",
+      "area": "Tia, hộp và cặp mặt",
+      "module": "BSPWorker.exe_C0CF729C7B3A",
+      "va": [
+        "140087810",
+        "140087ae0",
+        "1400aada0",
+        "1400aab30",
+        "1400b16f0"
+      ],
+      "compare": [
+        "ivn/mesh_selfint.py"
+      ],
+      "finding": "Kernel tam giác chấp nhận biên barycentric và ghi được t âm. Trường chọn min tại +1c của ứng viên cây chưa xác định đơn vị.",
+      "verification": "Thử phía sau gốc tia, trúng đỉnh chung, đồng phẳng và record id âm. So danh sách cặp với vét cạn tam giác."
+    },
+    {
+      "id": "R-17-06",
+      "area": "Cờ contact và khoảng cách",
+      "module": "BSP_CAD.dll_0A36E0CD3BAC",
+      "va": [
+        "18003d3f0",
+        "1801726e0",
+        "180279cb0",
+        "180284970",
+        "18024b300"
+      ],
+      "compare": [
+        "ivn/crown_eval.py",
+        "DentCraft/crates/dentcraft-design/src/contacts.rs",
+        "CrownBench/utils.py"
+      ],
+      "finding": "Cờ truy vấn nhãn và hộp biến đổi chưa xác định khoảng xuyên. Slot hủy GJK không xác định tiêu chuẩn dừng.",
+      "verification": "Tách lỗi id khỏi contact tắt. Thử hai hộp xoay chạm, hở và xuyên, tam giác đảo chiều, cạnh mở và tập rỗng."
+    },
+    {
+      "id": "R-17-07",
+      "area": "Ghép mẫu waxup",
+      "module": "BSP_CAD.dll_0A36E0CD3BAC",
+      "va": [
+        "1800e1550",
+        "1800caf10",
+        "1800ca6a0",
+        "1800cab60"
+      ],
+      "compare": [
+        "ivn/margin_line.py",
+        "DentCraft/crates/dentcraft-design/src/margin.rs"
+      ],
+      "finding": "Hai pha cách π và ghép cặp theo n/2 có rủi ro khi n lẻ. Trung điểm có z thấp nhất phụ thuộc hệ trục.",
+      "verification": "So n chẵn và lẻ, trục đối song song, hai trung điểm cùng độ cao và đường kín sau quay."
+    },
+    {
+      "id": "R-17-08",
+      "area": "Chọn abutment và giao tuyến",
+      "module": "BSP_CAD.dll_0A36E0CD3BAC",
+      "va": [
+        "1800d3180",
+        "1800d9210",
+        "18012b810",
+        "1801d8f30",
+        "180132550"
+      ],
+      "compare": [
+        "ivn/margin_line.py",
+        "Slicer-FSP/Modules/RegisterModule/RegisterModule.py"
+      ],
+      "finding": "Chọn gần nhất hòa lấy cuối. Index âm có thể đi cùng khoảng cách hữu hạn. Làm sạch trước giao tuyến có thể thay topology.",
+      "verification": "Kiểm lưới rỗng, đỉnh trùng, hai vòng lồng, khe hẹp, giao tuyến hở sau giảm mặt. Đo số vòng và bảo toàn id."
+    },
+    {
+      "id": "R-17-09",
+      "area": "Biến đổi nhãn và chuỗi",
+      "module": "BSP_CAD.dll_0A36E0CD3BAC",
+      "va": [
+        "1801be530",
+        "1801af7e0",
+        "1804a7230",
+        "1800cbdf0",
+        "180250300",
+        "1801790e0"
+      ],
+      "compare": [
+        "ivn/reg.py",
+        "dentistry-implant-planner/dentistry/arch.py"
+      ],
+      "finding": "Widget cho scale. Phép gần nhất hai đường dùng định thức chưa chuẩn hóa. Chuỗi dùng trục dự phòng khi gần π.",
+      "verification": "Thử scale khác 1, đường song song ở nhiều tỷ lệ, hướng gần 0 và π, id ngoài dãy sau undo. Kiểm nghịch đảo và tính rigid."
+    },
+    {
+      "id": "R-17-10",
+      "area": "Chọn seed GW",
+      "module": "BSP_CAD.dll_0A36E0CD3BAC",
+      "va": [
+        "18009d850",
+        "18009fe10"
+      ],
+      "compare": [
+        "ivn/margin_line.py",
+        "DentCraft/crates/dentcraft-design/src/margin.rs"
+      ],
+      "finding": "Ngân sách floor(n/10) và lấy mẫu rời rạc qua 10000 mức có thể bỏ qua đỉnh hợp lệ.",
+      "verification": "So n=9,10 và trên 10000 đỉnh, loại ứng viên bằng cờ. Kiểm seed rỗng trước tìm đường."
+    }
+  ],
+  "evidence": [
+    {
+      "shard": "main",
+      "row": 1,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xAbutmentWaxup",
+      "level": "L3",
+      "note": "[L3] 0x1800e1550 +90 chọn nhánh, thử +94 trước xử lý bán kính. tan(+98·π/180), sin/cos π/4 và max(0.5h,h−0.15) ở bước dựng. Float e2da5c/6c/60,e23030. Lặp hàng khi +74>1."
+    },
+    {
+      "shard": "main",
+      "row": 2,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xDentureWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801616a0 Load DOM bỏ node rỗng, trả 0 khi thiếu ActiveJaw, TeethIds hoặc UdercutOffset. Bước >0 kiểm UndercutId/Direction có điều kiện, >1 đọc VolumeMask."
+    },
+    {
+      "shard": "main",
+      "row": 3,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCustomAbutmentReductionWidget",
+      "level": "L2",
+      "note": "[L2] 0x18012a950 +104 xét khoảng cách bình phương dưới bán kính bình phương, +105 chuyển nhánh biến đổi, +120 chặn trước tịnh tiến ngược. Sự kiện đã xử lý trả 1."
+    },
+    {
+      "shard": "main",
+      "row": 4,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshGlobalReshapeWidget",
+      "level": "L2",
+      "note": "[L2] 0x18019df70 Thiếu xPickWidget thoát, duyệt visual object và lọc xMeshLabel, chỉ số −1 bỏ nhánh đo góc. Tách khởi đầu Global Deform với kéo tiếp."
+    },
+    {
+      "shard": "main",
+      "row": 5,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xTeethChainToothRotateWidget",
+      "level": "L2",
+      "note": "[L2] 0x180246140 Khi kéo, index −1 trả 0. Nhánh +210=0 kiểm vtkTransform, so độ lệch góc khỏi π/2 với 0.01 (e249e8/e249a0). Nhánh chọn chỉ nhận 0..2."
+    },
+    {
+      "shard": "main",
+      "row": 6,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCrownForSTLBaseWidget",
+      "level": "L2",
+      "note": "[L2] 0x18011de10 Chặn đối tượng rỗng, kiểm NumberOfTuples trước khi xét crown_bottom. Nhánh vượt số tuple vẫn trả 1 nên không lấy return làm QC."
+    },
+    {
+      "shard": "main",
+      "row": 7,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshLocalReshapeWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801e8030 Ép kiểu picker, lọc nhãn khi +88 tắt, phân nhánh mode 0..4. Mode 3 nhận cả event 3, atan2 theo chuẩn và tích vô hướng."
+    },
+    {
+      "shard": "main",
+      "row": 8,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshGlobalReshapeCPWidget",
+      "level": "L2",
+      "note": "[L2] 0x18019c1e0 Quét CP khi các cờ +8/9/10 tắt, đổi highlight khi index +6c thay đổi, −1 bỏ chọn. Event 0 với CP hợp lệ vào Global Deform."
+    },
+    {
+      "shard": "main",
+      "row": 9,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xTeethChainWidgetUndo",
+      "level": "L2",
+      "note": "[L2] 0x18024faa0 Thiếu pseudo slot 1. ASM 24facc nhảy ra nếu 171e10 trả null, vòng fb10..fc7f so rbx/rdi bỏ qua cụm cập nhật transform c86c90/c84b50 khi bằng. Slot 3 trả 10."
+    },
+    {
+      "shard": "main",
+      "row": 10,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCustomCrownConnectionWidget",
+      "level": "L2",
+      "note": "[L2] 0x18013c9b0 Khi idle tìm ứng viên bằng hai so sánh, đổi index +c8 và xử lý −1. Event <2 và có chọn mới vào nhánh sửa, event 0 lặp cập nhật."
+    },
+    {
+      "shard": "main",
+      "row": 11,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCustomAbutmentConnectionWidget",
+      "level": "L2",
+      "note": "[L2] 0x180124d10 Index +108 đổi thì bỏ highlight cũ, bỏ qua −1. Event <2 xét cờ +128, event 0 đi qua hai vòng theo số điểm."
+    },
+    {
+      "shard": "main",
+      "row": 12,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xBridgeSegment",
+      "level": "L2",
+      "note": "[L2] 0x1800eea60 Trả 0 khi thiếu nguồn, so bridge_contour, lặp qua phần tử và kiểm kết quả đọc trước khi cập nhật mảng chia sẻ +10."
+    },
+    {
+      "shard": "main",
+      "row": 13,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xAbutmentParametricsWidget",
+      "level": "L2",
+      "note": "[L2] 0x1800cd5b0 Chặn index −1 và loại event 2 trong 0..3. atan2 theo chuẩn và dot, mode 1 bỏ điểm chọn, mode 3 xử lý chỉ số âm trong vòng."
+    },
+    {
+      "shard": "main",
+      "row": 14,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshLabelOrientateWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801bb2f0 Trạng thái +fc bật kiểm d²≤r², nhánh kéo kiểm thêm +118 trước khi tiếp tục. Không xử lý trả 0."
+    },
+    {
+      "shard": "main",
+      "row": 15,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xAddMeshLabelWidget",
+      "level": "L2",
+      "note": "[L2] 0x1800e6110 Sau cast xPickWidget, hit −1 rẽ nhánh riêng cho sự kiện 3/4 và cờ kéo. Khi +80 tắt còn phân biệt 1/4."
+    },
+    {
+      "shard": "main",
+      "row": 16,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshLabel",
+      "level": "L2",
+      "note": "[L2] 0x1801af7e0 Ghi mesh_label với Origin, UndercutDir và Mesh, lưu cả Transform và TransformInv kèm array_size và EnableScale, không thấy kiểm nghịch đảo tại slot ghi."
+    },
+    {
+      "shard": "main",
+      "row": 17,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCustomCrownAbutmentReshapeWidget",
+      "level": "L2",
+      "note": "[L2] 0x18013a210 Nếu đối tượng vắng nhảy ra. Mảng shared tách khi ref>1, nhánh dồn bộ nhớ phân biệt 3n<2cap và 3n<cap trước sao chép."
+    },
+    {
+      "shard": "main",
+      "row": 18,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshReshapeWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801eb060 Chỉ thêm vào container khi +38 có giá trị, kiểm chia sẻ và sức chứa trước dồn mảng. +40 và con +10 kiểm riêng."
+    },
+    {
+      "shard": "main",
+      "row": 19,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCrownCutIntersectionsWidget",
+      "level": "L2",
+      "note": "[L2] 0x18011a7b0 Bỏ nhánh đầu khi null, khi đủ chỗ dồn dữ liệu theo cờ và 3n<2cap, xử lý +40 chỉ với local_60 hợp lệ. Slot này không phải kernel cắt."
+    },
+    {
+      "shard": "main",
+      "row": 20,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCrownBottomWidget",
+      "level": "L2",
+      "note": "[L2] 0x180102dd0 Thiếu đích đi nhánh riêng. Kiểm buffer độc quyền và chỗ trống 0x20, tách ref chia sẻ, kiểm nguồn/đích trước di chuyển."
+    },
+    {
+      "shard": "main",
+      "row": 21,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xPlaneWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801f4eb0 Nhánh null riêng, so khoảng trống căn hàng với 32 byte và dung lượng theo hướng chèn, gọi sao chép khi nguồn/đích khác và đều có."
+    },
+    {
+      "shard": "main",
+      "row": 22,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshLabelAppliedTransformUndo",
+      "level": "L2",
+      "note": "[L2] 0x1801aacf0 Xóa cờ +128, xử lý hai transform (hiện tại +d8 và bản lưu +10), mỗi lượt ép xCrownProperties có điều kiện để đồng bộ."
+    },
+    {
+      "shard": "main",
+      "row": 23,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshLabelUpdateUndo",
+      "level": "L2",
+      "note": "[L2] 0x1801ab3c0 So begin/end vùng +1e0/+1e8, tránh tự sao chép. Hoán đổi buffer với +40, kiểm kích thước cấp phát lớn trước giải phóng."
+    },
+    {
+      "shard": "main",
+      "row": 24,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xAbutmentSelectionManualUndo",
+      "level": "L2",
+      "note": "[L2] 0x1800d8140 Đổi cờ +160 và giá trị +168 với snapshot, bật tắt hai đối tượng theo cờ đối nhau, đặt lại +60 thành −1 trước vòng duyệt."
+    },
+    {
+      "shard": "main",
+      "row": 25,
+      "batch": 1,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180181f80",
+      "level": "L2",
+      "note": "[L2] 0x180181f80 Đếm phần tử double qua stride 8, cấp buffer stride 4 riêng, chặn quá 0x3fffffffffffffff và kiểm biên lúc chuyển rồi gọi 1dbcb0."
+    },
+    {
+      "shard": "main",
+      "row": 26,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCustomAbutmentConnectionWidgetUndo",
+      "level": "L2",
+      "note": "[L2] 0x1801254b0 Duyệt điểm khi count>0, gọi 123540, nhánh +a0 tồn tại còn kiểm cờ +2d1 và index khác −1."
+    },
+    {
+      "shard": "main",
+      "row": 27,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18003d8e0",
+      "level": "L2",
+      "note": "[L2] 0x18003d8e0 Thiếu global 181283fe0 đi nhánh rỗng. Duyệt lựa chọn, kiểm phần tử null và dynamic cast xObject sang xMeshLabel trước thêm."
+    },
+    {
+      "shard": "main",
+      "row": 28,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCustomCrownConnectionWidgetUndo",
+      "level": "L2",
+      "note": "[L2] 0x18013d170 Lấy index từ +30 và lặp theo count, đích +98 qua 29f410. Sau sao chép kiểm +30 rồi mới xét index cũ −1."
+    },
+    {
+      "shard": "main",
+      "row": 29,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!CoredFileMeshData<...>",
+      "level": "L3",
+      "note": "[L3] 0x180220ad0 Đọc mảng chỉ số có kiểm biên, record 8 byte. Với int âm ghi bitwise NOT và cờ 0 ở +4, không âm giữ index. Rỗng không vào vòng."
+    },
+    {
+      "shard": "main",
+      "row": 30,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xAbutmentBase",
+      "level": "L3",
+      "note": "[L3] 0x1800c9cd0 Ghi InsDir và InsDirPer mỗi trường 3 thành phần ở +18/+24, chỉ lưu ShrinkedLabel kèm array_size nếu +8 có đối tượng."
+    },
+    {
+      "shard": "main",
+      "row": 31,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshLabelOrientationUndo",
+      "level": "L2",
+      "note": "[L2] 0x1801ab090 Hạ cờ +128, kiểm trạng thái transform +150/+4 trước khi ghép bản đã lưu qua c86fe0, phục hồi +128."
+    },
+    {
+      "shard": "main",
+      "row": 32,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!QFilterTreeProxyModel",
+      "level": "L2",
+      "note": "[L2] 0x180590fd0 Kiểm index Qt rỗng bằng −1 cùng con trỏ null, so hai chiều với trường +10, nhánh bằng còn xét local_98."
+    },
+    {
+      "shard": "main",
+      "row": 33,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xAbutmentSelectionAutomaticUndo",
+      "level": "L2",
+      "note": "[L2] 0x1800d7f70 Đổi +168 với bản lưu, vô hiệu +60, duyệt khi count>0 rồi đặt +11c/+120/+144 về −1 và gọi d9210."
+    },
+    {
+      "shard": "main",
+      "row": 34,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180c96220",
+      "level": "L2",
+      "note": "[L2] 0x180c96220 So byte đầu và quanh best length trước vòng so chuỗi, tăng best khi dài hơn, dừng khi đủ độ dài hoặc hết chain budget. Không phải mesh matching."
+    },
+    {
+      "shard": "main",
+      "row": 35,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshGlobalReshapeCPSelectionWidget",
+      "level": "L2",
+      "note": "[L2] 0x180199710 Slot hủy tìm phần tử khớp tới cuối dãy trước thu hồi, phân nhánh theo container có dữ liệu. Chỉ free object nếu bit 0 bật."
+    },
+    {
+      "shard": "main",
+      "row": 36,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18003d640",
+      "level": "L2",
+      "note": "[L2] 0x18003d640 Khi global tồn tại, tách mảng shared +58. Lặp stride 16 lấy tên qua 279ce0 và trường qua 279cc0, chèn bằng 0394a0."
+    },
+    {
+      "shard": "main",
+      "row": 37,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18003e5d0",
+      "level": "L2",
+      "note": "[L2] 0x18003e5d0 Không có global trả false ở byte thấp. Chuyển hai mảng vào 1790e0 rồi xử lý ref từng bản và trả bool từ callee."
+    },
+    {
+      "shard": "main",
+      "row": 38,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xAddMeshLabelParams",
+      "level": "L2",
+      "note": "[L2] 0x180032830 qt_metacall thoát nếu id âm, phân biệt Call 0/7 và id<7, kiểm vùng trả QObject hoặc QString trước ghi."
+    },
+    {
+      "shard": "main",
+      "row": 39,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshGlobalReshapeCPUndo",
+      "level": "L3",
+      "note": "[L3] 0x18019cab0 Khi 3n>0 memmove 12n byte cho CP sau lấy buffer, sau đó gọi cập nhật gián tiếp ngay cả khi không có điểm."
+    },
+    {
+      "shard": "main",
+      "row": 40,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshLabelTransformUndo",
+      "level": "L2",
+      "note": "[L2] 0x1801ab290 Slot 1 cập nhật transform +d8 qua c88eb0 và thay ba trường lưu +18/+20/+28 không có nhánh xác thực ma trận."
+    },
+    {
+      "shard": "main",
+      "row": 41,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCustomAbutmentParams",
+      "level": "L2",
+      "note": "[L2] 0x180125cf0 Hủy bốn QObject nếu khác null, cập nhật dấu tại +188/+128/+c8/+68 rồi hủy chuỗi, bit thấp quyết định giải phóng."
+    },
+    {
+      "shard": "main",
+      "row": 42,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCustomCrownParams",
+      "level": "L2",
+      "note": "[L2] 0x18013d800 Dọn các thuộc tính crown theo thứ tự +188 xuống +68, bốn kiểm tra QObject null, sau destructor chỉ free khi param2 lẻ."
+    },
+    {
+      "shard": "main",
+      "row": 43,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xDentureParams",
+      "level": "L2",
+      "note": "[L2] 0x180157250 Kiểm từng QObject trước dọn theo các cụm +158/+118/+b0/+70, bit 0 của cờ hủy kiểm soát free cuối."
+    },
+    {
+      "shard": "main",
+      "row": 44,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMeshGlobalReshapeParams",
+      "level": "L2",
+      "note": "[L2] 0x18019d3e0 Hủy các nhóm +138/+d8/+98/+58 có kiểm null, không suy mặc định reshape từ sentinel 4de1 trong destructor."
+    },
+    {
+      "shard": "main",
+      "row": 45,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xPosteriorPalatalSealProgress",
+      "level": "L2",
+      "note": "[L2] 0x18022db20 So góc atan2 với π/2. Duyệt mẫu và bước qua lưới, kiểm cả ba trục trong [0,dim−1], dừng khi ra ngoài. Cần thử n<25 vì phép dư theo n/25."
+    },
+    {
+      "shard": "main",
+      "row": 46,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180237c00",
+      "level": "L2",
+      "note": "[L2] 0x180237c00 xReplayData ghi MethodName, nếu tập có dữ liệu thì duyệt cây theo thứ tự và ghi cặp Name/Path dưới Meshes và Curves, phân tiền tố Mesh_/Curve_."
+    },
+    {
+      "shard": "main",
+      "row": 47,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xUnitBridgeEditWidget",
+      "level": "L2",
+      "note": "[L2] 0x18026b620 Kiểm ba chỉ số +30/+34/+38, thiếu bất kỳ trả 0. Khi +34=1 phân biệt event 1/3 và kiểm chuẩn khác 0 trước cập nhật."
+    },
+    {
+      "shard": "main",
+      "row": 48,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180236160",
+      "level": "L2",
+      "note": "[L2] 0x180236160 Đọc XML theo MethodName/Meshes/Curves. Mỗi tập chỉ lặp khi count dương, đọc Name/Path, xét cả separator 0x5c và 0x2f."
+    },
+    {
+      "shard": "main",
+      "row": 49,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xGingivaSelectionWidget",
+      "level": "L2",
+      "note": "[L2] 0x180186240 Khi kéo kiểm event 1/3 và vtkFloatArray. Idle lấy min khoảng cách bình phương qua điểm, so căn với 1811613c0 rồi tìm đoạn nếu +98=−1."
+    },
+    {
+      "shard": "main",
+      "row": 50,
+      "batch": 2,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xDocument",
+      "level": "L2",
+      "note": "[L2] 0x18016c910 Tạo lệnh AddMeshLabel, xét tham số 5 và vị trí hiện tại +50 trước nhánh REVERT/POP, cast widget rồi ghi END."
+    },
+    {
+      "shard": "main",
+      "row": 51,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!CarveTriangulator<...>",
+      "level": "L2",
+      "note": "[L2] 0x1800f2ac0 Kiểm từng face, <3 đỉnh dẫn tới assertion, ==3 đi nhánh giữ tam giác, nhiều hơn xử lý riêng. Kiểm tràn trước mở rộng dãy."
+    },
+    {
+      "shard": "main",
+      "row": 52,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xUnitBridgeWidget",
+      "level": "L2",
+      "note": "[L2] 0x180273ed0 Không có nguồn trả 0. Load unit_bridge_widget/unit_bridge, số number_of_labels điều khiển vòng dựng mảng, tách các mảng +60/+48 khi shared."
+    },
+    {
+      "shard": "main",
+      "row": 53,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xPosteriorPalatalSealWidget",
+      "level": "L2",
+      "note": "[L2] 0x180230b70 Khi idle tìm khoảng cách nhỏ nhất rồi so căn với 181161508. Đổi highlight +94 có sentinel −1. Event 1 kiểm số điểm <2."
+    },
+    {
+      "shard": "main",
+      "row": 54,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180238d50",
+      "level": "L2",
+      "note": "[L2] 0x180238d50 Chọn open/closed qua so đầu cuối, duyệt bản ghi 24 byte, kiểm đủ 3/2/1 thành phần trước định dạng. Cần xem lại format do decompiler hiển thị wchar bất thường."
+    },
+    {
+      "shard": "main",
+      "row": 55,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xTransform",
+      "level": "L3",
+      "note": "[L3] 0x180c90740 Bốn cặp kiểu 10/11, tách đường n≥350000 và n<1. Vòng tuần tự tính chuẩn sqrt và chỉ chuẩn hoá khi khác 0."
+    },
+    {
+      "shard": "main",
+      "row": 56,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCarveProgress",
+      "level": "L2",
+      "note": "[L2] 0x1800f10c0 Kiểm cả hai input có dữ liệu và phân biệt +10/+20 trùng, cờ +35 và mã thao tác 2,0,5,1 dẫn đến xử lý container khác nhau."
+    },
+    {
+      "shard": "main",
+      "row": 57,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xGrid3D",
+      "level": "L2",
+      "note": "[L2] 0x180279d30 Slot chung 279d30 đi từ Id qua Type, Name, Color, kiểm từng kết quả trước nhánh ComputeContacts và Jaw. Đây là metadata của grid."
+    },
+    {
+      "shard": "main",
+      "row": 58,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xVisualObject",
+      "level": "L2",
+      "note": "[L2] 0x180279d30 Nhánh thuộc tính Id và chuỗi thử Visible/Pickable/Locked, ComputeContacts tách RenderOverlay và InJawPosition. Slot dùng chung Grid3D."
+    },
+    {
+      "shard": "main",
+      "row": 59,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xUndercutWidget",
+      "level": "L2",
+      "note": "[L2] 0x180262e40 Đòi +188. Idle so d²≤r² rồi xét cờ +198. Kéo với +198 bật kiểm +1b8, nhánh không xử lý trả 0."
+    },
+    {
+      "shard": "main",
+      "row": 60,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xInteractorStyle",
+      "level": "L3",
+      "note": "[L3] 0x18018f870 Góc atan2 so π−1e−5 (e23058), bỏ góc ≤1e−5 (e23028) trong nhánh thường. Trường hợp gần π xét các thành phần bằng 0 riêng."
+    },
+    {
+      "shard": "main",
+      "row": 61,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xComputeContact",
+      "level": "L2",
+      "note": "[L2] 0x1800f4320 +28 tắt và lấy được tài liệu mới duyệt hai tập stride 16. Loại null, test 279cb0 và bỏ cặp trùng con trỏ trước tích lũy."
+    },
+    {
+      "shard": "main",
+      "row": 62,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xPolyData",
+      "level": "L2",
+      "note": "[L2] 0x18046e320 Dispatch theo 4 bit cao (shift 60), khởi tạo đối tượng còn thiếu vào +138/+140/+148/+150 theo case. Lặp phần tử chỉ nếu số dương."
+    },
+    {
+      "shard": "main",
+      "row": 63,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xUnitBridgePointsWidget",
+      "level": "L2",
+      "note": "[L2] 0x18026d940 Idle duyệt lấy min rồi đổi chỉ số +70, −1 trả 0. Khi có điểm xét +90 trước tạo mục Unit Bridge."
+    },
+    {
+      "shard": "main",
+      "row": 64,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xOrientationMarkerWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801f0cf0 Kiểm viewport nửa mở theo x, duyệt 6 ứng viên, kiểm khoảng cách bình phương theo scale +c0 rồi cập nhật chọn +c4 với −1 là trượt."
+    },
+    {
+      "shard": "main",
+      "row": 65,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xTransformSelectionWidget",
+      "level": "L2",
+      "note": "[L2] 0x18025c430 Duyệt tập +18, kiểm index +68 và bộ sưu tập +58, lấy xPickWidget rồi chỉ đổi khi chỉ số mới hợp lệ và khác trước."
+    },
+    {
+      "shard": "main",
+      "row": 66,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xSelectAreaWidget",
+      "level": "L2",
+      "note": "[L2] 0x18023b950 Trả 0 khi cờ +9/+10 bật, thiếu +68 hoặc index −1 bỏ nhánh kéo. Khi +8 bật phân nhánh +70 rồi duyệt danh sách chọn."
+    },
+    {
+      "shard": "main",
+      "row": 67,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xGingivaReshapeWidget",
+      "level": "L2",
+      "note": "[L2] 0x180184710 Nhánh thêm phần tử kiểm null, refcount và vùng trống. Dồn buffer khi 3n<2cap hoặc 3n<cap theo hướng. Không suy ra phép biến dạng từ slot này."
+    },
+    {
+      "shard": "main",
+      "row": 68,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xMirrorSelectionWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801ec950 Kiểm chỗ trống 32 byte sau căn hàng, nhánh ref>1 đi tách vùng. Trước dồn kiểm cả hai địa chỉ có và khác nhau."
+    },
+    {
+      "shard": "main",
+      "row": 69,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!Uniform1fv",
+      "level": "L2",
+      "note": "[L2] 0x1807d9c80 Duyệt tên uniform float tới NUL, nối phần dựng qua 7d95c0. Thiếu 3 byte dùng 28b520, đủ thì memmove 3 byte từ ea0fa8."
+    },
+    {
+      "shard": "main",
+      "row": 70,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!Uniform1iv",
+      "level": "L2",
+      "note": "[L2] 0x1807d9ff0 Slot 5 dựng chuỗi cho mảng int. Kiểm capacity sau tên, thêm 1 rồi nhánh thiếu 3 byte cấp lại. Dọn heap khi vượt 15."
+    },
+    {
+      "shard": "main",
+      "row": 71,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xPickWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801f2cb0 param4 bằng 0 thì duyệt tập +58. Index khác −1 xét trạng thái trước khi chọn tên lệnh Select hoặc Deselect và cập nhật tập."
+    },
+    {
+      "shard": "main",
+      "row": 72,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xSplineInterpolation",
+      "level": "L2",
+      "note": "[L2] 0x180243210 Slot in thông tin kiểm null riêng cho Points và spline X/Y/Z, in (none) khi vắng, tách Closed và ràng buộc hai đầu."
+    },
+    {
+      "shard": "main",
+      "row": 73,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!UniformScalarf",
+      "level": "L2",
+      "note": "[L2] 0x1807dd490 Slot 9 ghi ostream, khi số phần tử dương xét riêng trường hợp 2 qua căn, vòng theo nhóm gọi 7dd970 và kiểm nhóm cuối."
+    },
+    {
+      "shard": "main",
+      "row": 74,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!PropertyT<...>",
+      "level": "L3",
+      "note": "[L3] 0x180cb1850 Property bit, xét mask 1,2,4,... theo byte, chặn mỗi index≥+68. Bit 0 xóa bằng AND phủ định, bit 1 OR vào word."
+    },
+    {
+      "shard": "main",
+      "row": 75,
+      "batch": 3,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xWorldPointPicker",
+      "level": "L2",
+      "note": "[L2] 0x1802833e0 Pick3DPoint đi nhánh log thiếu implementation, xử lý null object và thu hồi chuỗi rồi trả 0. Không giả định có điểm world."
+    },
+    {
+      "shard": "main",
+      "row": 76,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xViewWidget",
+      "level": "L2",
+      "note": "[L2] 0x180277bd0 Duyệt riêng hai tập +58 và +30, tách nếu shared trước mỗi vòng stride 16. Kiểm ref đích trước sửa."
+    },
+    {
+      "shard": "main",
+      "row": 77,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xGingivaSelectionUndo",
+      "level": "L2",
+      "note": "[L2] 0x180186ea0 Đổi cờ +b9 và +c0 với snapshot. Đặt +60 thành −1, lặp khi count dương chép từng bộ 3 byte từ 1811613e4."
+    },
+    {
+      "shard": "main",
+      "row": 78,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!AMRIndexIterator",
+      "level": "L2",
+      "note": "[L2] 0x18028dda0 Slot chuỗi dùng 28af60, chỉ nối thuộc tính +38 khi độ dài +48 khác 0, chọn heap khi +50>15. Không suy ra bước AMR."
+    },
+    {
+      "shard": "main",
+      "row": 79,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!AMRLoadedDataIndexIterator",
+      "level": "L2",
+      "note": "[L2] 0x18028dda0 Cùng 28dda0 như AMRIndexIterator. Phân biệt tên rỗng và tên heap, xét mask 0x22 và bit 4 khi lấy vùng stream."
+    },
+    {
+      "shard": "main",
+      "row": 80,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xCallbackCommand",
+      "level": "L2",
+      "note": "[L2] 0x18028af60 Hàm mô tả gọi vtable đầu lấy tên rồi in địa chỉ p. Kiểm cờ stream và cận con trỏ trước trả buffer, không phải dispatch callback."
+    },
+    {
+      "shard": "main",
+      "row": 81,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!UniformScalari",
+      "level": "L2",
+      "note": "[L2] 0x1807db6f0 Vòng đếm tên tới NUL, nối hậu tố 2 byte từ e95188, thiếu chỗ dùng 28b520. Tách dọn chuỗi dài >15."
+    },
+    {
+      "shard": "main",
+      "row": 82,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xDocumentV5",
+      "level": "L2",
+      "note": "[L2] 0x18017bf60 Tạo đối tượng qua 1a0ed0 rồi chèn vào mảng +10 qua 17bbd0, kiểm null hoặc ref>1 để tách, nhánh thành công trả 1."
+    },
+    {
+      "shard": "main",
+      "row": 83,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180227930",
+      "level": "L2",
+      "note": "[L2] 0x180227930 Kiểm vtkFloatArray, khi components khác 3 đặt lại 3, nếu số tuple (maxId+1)/components sai thì chỉnh theo số mặt."
+    },
+    {
+      "shard": "main",
+      "row": 84,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xOrientateSelectionWidget",
+      "level": "L2",
+      "note": "[L2] 0x1801efda0 Trong destructor tìm phần tử khớp hoặc hết danh sách, kiểm con trỏ trước dọn. Chỉ free khi cờ bit thấp bật."
+    },
+    {
+      "shard": "main",
+      "row": 85,
+      "batch": 4,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!xUndercutWidgetUndo",
+      "level": "L2",
+      "note": "[L2] 0x1802635a0 Hoán đổi dữ liệu +f8 và bộ giá trị từ +150 tới +160 với bản lưu, kiểm alias trước cập nhật lại qua 2603d0."
+    },
+    {
+      "shard": "main",
+      "row": 86,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!TransformationEstimationSVD<...>",
+      "level": "L3",
+      "note": "[L3] 0x140060290 06ba00 khai triển det 3×3 cho hai khối. Tích hai det âm thì nhân 3 phần tử liên tiếp từ stack_18c với −1f (2cf914) trước dựng transform."
+    },
+    {
+      "shard": "main",
+      "row": 87,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!SHOTEstimationBase<...>",
+      "level": "L2",
+      "note": "[L2] 0x14004f100 Dừng nếu init lỗi, không có normals hoặc số điểm surface khác normals. +c0 khác 0 báo k-neighborhood không hợp lệ, yêu cầu radius."
+    },
+    {
+      "shard": "main",
+      "row": 88,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!CorrespondenceEstimation<...>",
+      "level": "L3",
+      "note": "[L3] 0x1400621e0 Sau init hai phía, bình phương ngưỡng một lần. Duyệt source indices, chỉ ghi cặp nếu cả hai d²≤ngưỡng² và index tìm ngược bằng index ban đầu."
+    },
+    {
+      "shard": "main",
+      "row": 89,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!SHOTLocalReferenceFrameEstimation<...>",
+      "level": "L2",
+      "note": "[L2] 0x140050160 init thất bại trả 0. Chọn search theo tổ chức cloud và kiểm loại trừ radius/K, báo lỗi cả hai bằng 0 hoặc đều đặt."
+    },
+    {
+      "shard": "main",
+      "row": 90,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!CorrespondenceEstimationBase<...>",
+      "level": "L3",
+      "note": "[L3] 0x14025a920 setIndices kiểm chiều cao/rộng và biên cuối hàng/cột trước sinh index row·width+col. Lỗi ghi rõ chiều vượt."
+    },
+    {
+      "shard": "main",
+      "row": 91,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!PropertyT<...>",
+      "level": "L3",
+      "note": "[L3] 0x1400050a0 Worker OpenMesh đọc mask byte từng bit, chặn index≥+68 từng bước. Ghi word qua OR hoặc AND với mặt nạ đảo, cùng cấu trúc CAD cb1850."
+    },
+    {
+      "shard": "main",
+      "row": 92,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!KNNRadiusResultSet<...>",
+      "level": "L3",
+      "note": "[L3] 0x140239370 Chỉ nhận dist<+18. Khi đủ k (+10), nhánh chưa lập heap đặt cờ +8, lấy đầu heap cập nhật +18. Điểm bằng bound bị loại."
+    },
+    {
+      "shard": "main",
+      "row": 93,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!codecvt_utf8<...>",
+      "level": "L2",
+      "note": "[L2] 0x1400fb6c0 Đọc lead byte theo mốc 80/c0/e0/f0/f8, thiếu chuỗi dừng, sai continuation hoặc vượt 10ffff vào nhánh lỗi."
+    },
+    {
+      "shard": "hidden",
+      "row": 1,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18048cf40",
+      "level": "L2",
+      "note": "[L2] 0x18048cf40 Kiểm tuple (maxId+1)/components theo extent. Cờ thứ năm bật và số tuple lệch dẫn log Input extent does not match array length, sau đó dispatch theo mã kiểu."
+    },
+    {
+      "shard": "hidden",
+      "row": 2,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14004cc00",
+      "level": "L3",
+      "note": "[L3] 0x14004cc00 Nhánh thẳng từ 049700 bung tích các khối 4×4, từng hàng tổ hợp 4 số float cách stride 4 ở toán hạng kia, chuyển double trước 012f00."
+    },
+    {
+      "shard": "hidden",
+      "row": 3,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800b66d0",
+      "level": "L2",
+      "note": "[L2] 0x1800b66d0 Từ Waxup 0e2730, kiểm splines, points, tangents và n≥2. Số điểm khác số tiếp tuyến đi đường báo lỗi. Phân nhánh +d0 và +f0 trong vòng."
+    },
+    {
+      "shard": "hidden",
+      "row": 4,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180197f30",
+      "level": "L2",
+      "note": "[L2] 0x180197f30 Kiểm param14, nguồn thứ hai và số tuple ở +90. Dựng Temp, lấy mảng Weights từ +80 hai lần rồi thay mảng cùng tên trên đích."
+    },
+    {
+      "shard": "hidden",
+      "row": 5,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18001f940",
+      "level": "L2",
+      "note": "[L2] 0x18001f940 Qt phân call 0 với 5, so con trỏ 02fa50/02faf0 trước chọn index, activate qua e09eb0 với args null."
+    },
+    {
+      "shard": "hidden",
+      "row": 6,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18002ca70",
+      "level": "L2",
+      "note": "[L2] 0x18002ca70 Qt call 5 dò 031380/031400 và các slot tiếp theo, call 0 phát signal qua e0a830, không suy thuật toán từ signal."
+    },
+    {
+      "shard": "hidden",
+      "row": 7,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180caef40",
+      "level": "L2",
+      "note": "[L2] 0x180caef40 Dãy thứ tư không rỗng mới xử lý, tạo property first_halfedge, lặp đến hết cặp mesh/index. Cuối kiểm cờ và handle không âm trước tháo."
+    },
+    {
+      "shard": "hidden",
+      "row": 8,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18018bbf0",
+      "level": "L2",
+      "note": "[L2] 0x18018bbf0 Cờ byte +99 thập phân chặn sớm. Sau kiểm picker, tùy đường yêu cầu có chain, model được chọn hoặc ít nhất một crown."
+    },
+    {
+      "shard": "hidden",
+      "row": 9,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18014fce0",
+      "level": "L2",
+      "note": "[L2] 0x18014fce0 CutMeshInsideLoop kiểm +4 và +3e, dựng bộ lọc 0bbbe0 ở các nhánh khác nhau và có đường Mesh Clean, không chứng minh Weights luôn bật."
+    },
+    {
+      "shard": "hidden",
+      "row": 10,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801d3490",
+      "level": "L2",
+      "note": "[L2] 0x1801d3490 Kiểm đối tượng và +190 rồi cấp mảng có kiểm tràn. So 4 cặp cách nhau 4, vòng sau tăng +68 đến +70 và kiểm cờ hủy."
+    },
+    {
+      "shard": "hidden",
+      "row": 11,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18028e0b0",
+      "level": "L2",
+      "note": "[L2] 0x18028e0b0 Duyệt observer theo danh sách khi hai đầu khác nhau, kiểm cờ +24, nhánh cảnh báo passive callback thay đổi đăng ký."
+    },
+    {
+      "shard": "hidden",
+      "row": 12,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18002b390",
+      "level": "L2",
+      "note": "[L2] 0x18002b390 Qt dispatch theo mã 0/5, tra cặp 02fc10/02fc50 rồi 031720/031760 để lấy signal index, activate dùng e0a730."
+    },
+    {
+      "shard": "hidden",
+      "row": 13,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180ca6ac0",
+      "level": "L2",
+      "note": "[L2] 0x180ca6ac0 Dãy param3 rỗng trả ngay. Đọc biến môi trường BSP_AIF_IndentFromMidHalfedgeCoefficient có điều kiện rồi duyệt halfedge với hằng 0.5 e23048."
+    },
+    {
+      "shard": "hidden",
+      "row": 14,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18016d990",
+      "level": "L2",
+      "note": "[L2] 0x18016d990 Kiểm index trong [0,+68), ngoài miền có đường trả −1. Xét mảng thứ 3 không rỗng, tách shared và ép từ xVisualObject sang xMeshLabel."
+    },
+    {
+      "shard": "hidden",
+      "row": 15,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801a8ae0",
+      "level": "L2",
+      "note": "[L2] 0x1801a8ae0 Kiểm vtkFloatArray và tràn trước cấp scratch. Lặp theo param5, chặn đại lượng 0 và nhánh param6 tắt so atan2 với π/2 từ e249e8."
+    },
+    {
+      "shard": "hidden",
+      "row": 16,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801a9420",
+      "level": "L3",
+      "note": "[L3] 0x1801a9420 Kiểm vtkFloatArray, count dương mới lặp. Hệ số tại một đỉnh là (1−m_i/s)·(1/t) (float e23040=1), ghi theo stride 12. Không suy biến s là bán kính."
+    },
+    {
+      "shard": "hidden",
+      "row": 17,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180021600",
+      "level": "L2",
+      "note": "[L2] 0x180021600 Phân Qt call 0/5, dò slot 02fe20 rồi 02fe00 và cặp 02fda0/02fd80, activate dùng meta e09fb0."
+    },
+    {
+      "shard": "hidden",
+      "row": 18,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18002c130",
+      "level": "L2",
+      "note": "[L2] 0x18002c130 Qt call 5 so 02fcc0/02fd00 và 02fa70/02fb10 trước lấy index, nhánh phát dùng e0a7f0 và không có đối số."
+    },
+    {
+      "shard": "hidden",
+      "row": 24,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140007d50",
+      "level": "L2",
+      "note": "[L2] 0x140007d50 Duyệt thuộc tính tìm chuỗi position đúng 8 byte, xét trường delete, mở rộng vector khi hết chỗ, kiểm phần tử trước lấy handle 13c310 và ghi qua 0118a0."
+    },
+    {
+      "shard": "hidden",
+      "row": 26,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180244e10",
+      "level": "L2",
+      "note": "[L2] 0x180244e10 Khởi tạo xTeethChainToothRotateWidget, hai xPolyData::New, thông số kích thước nhân p[0x43]. Vòng 3 bước tách bước 0/1 khỏi bước cuối."
+    },
+    {
+      "shard": "hidden",
+      "row": 27,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1802416b0",
+      "level": "L2",
+      "note": "[L2] 0x1802416b0 Duyệt tới count−1 của nguồn, đọc 228c80 hai phía cùng pha. Xử lý riêng đầu và cuối theo +24, lấy mẫu 241e50 gồm cả bước cuối. Kiểm mẫu chia là số bước."
+    },
+    {
+      "shard": "hidden",
+      "row": 28,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18012b810",
+      "level": "L2",
+      "note": "[L2] 0x18012b810 Chặn null trước tính offset. Có Mesh Clean trước IntersectionCurve, ExtractMinZCurve rồi xCutSelection. Tính lại normals với cờ false."
+    },
+    {
+      "shard": "hidden",
+      "row": 52,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400b0180",
+      "level": "L2",
+      "note": "[L2] 0x1400b0180 aa630 gọi duyệt stack cây AABB node 64 byte. Khi b1410 đạt và cờ lá +38=1, kiểm +20 trước trả phần tử đầu danh sách +18."
+    },
+    {
+      "shard": "hidden",
+      "row": 53,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180c84ca0",
+      "level": "L2",
+      "note": "[L2] 0x180c84ca0 DeepCopy bỏ tự sao chép, hai nhánh lỗi khác nhau cho kiểu không tương thích và tham chiếu vòng."
+    },
+    {
+      "shard": "hidden",
+      "row": 54,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400af7d0",
+      "level": "L2",
+      "note": "[L2] 0x1400af7d0 aa580 dùng af270, cây +10=+18 rỗng thoát. Pop kiểm chỉ số node 64 byte, lá hợp lệ phải có danh sách trước lấy id."
+    },
+    {
+      "shard": "hidden",
+      "row": 58,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800d9210",
+      "level": "L2",
+      "note": "[L2] 0x1800d9210 Sau khôi phục chọn abutment, lấy +168 qua dbf50, cấu hình ca9440 rồi ca7df0 cho Two Point Margin Line Detection. Kiểm vector và cấp n·4 trước dc3a0."
+    },
+    {
+      "shard": "hidden",
+      "row": 61,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140048c30",
+      "level": "L3",
+      "note": "[L3] 0x140048c30 Đổi độ sang rad bằng π/180 (2cf828/878), 049700 truyền 40 (868). Chỉ góc acosf(056fd0)>mốc mới thêm hai đầu qua 2e và 2e xor 1 vào set."
+    },
+    {
+      "shard": "hidden",
+      "row": 62,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400563c0",
+      "level": "L2",
+      "note": "[L2] 0x1400563c0 Nếu khác input sao chép metadata và resize. Với dense tắt, kiểm _fdclass trên cả xyz trước xử lý, nhánh dense bỏ kiểm tra này. Record 48 byte."
+    },
+    {
+      "shard": "hidden",
+      "row": 64,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18019efb0",
+      "level": "L2",
+      "note": "[L2] 0x18019efb0 Kiểm mảng tại +58 và tách khi dùng chung. Kiểm vtkDoubleArray trước vòng theo danh sách chỉ số, có nhánh riêng khi cờ +60 của đối tượng tắt."
+    },
+    {
+      "shard": "hidden",
+      "row": 68,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801a8200",
+      "level": "L2",
+      "note": "[L2] 0x1801a8200 Chặn thiếu vtkFloatArray, kiểm tràn hai buffer. Gọi 1aec20, tách local_118 khi shared, kẹp trên min(0.25·param3,1) theo e23020/e23040."
+    },
+    {
+      "shard": "hidden",
+      "row": 76,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801a8690",
+      "level": "L2",
+      "note": "[L2] 0x1801a8690 Kiểm index không âm và ≤n−1 cùng cờ 1 của 0d2680 trước sửa. Sau 1aec20 lặp param5 lần nếu dương, chia nhánh theo 292170 và có xử lý cờ dừng."
+    },
+    {
+      "shard": "hidden",
+      "row": 81,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180023ef0",
+      "level": "L2",
+      "note": "[L2] 0x180023ef0 Qt Call 5 đối chiếu 031140/0311c0 và sáu hàm khác. Call 0 activate 0..7 qua e0a1b0, kiểm vùng nhận QObject/QString."
+    },
+    {
+      "shard": "hidden",
+      "row": 82,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180026a40",
+      "level": "L2",
+      "note": "[L2] 0x180026a40 Qt Call 5 dùng bộ con trỏ khác 031120/0311a0. Call 0 activate qua e0a3b0 cho 0..7, kiểm null trước gán kết quả."
+    },
+    {
+      "shard": "hidden",
+      "row": 83,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801790e0",
+      "level": "L2",
+      "note": "[L2] 0x1801790e0 SetTeethChain kiểm cả hai danh sách int, từng id phải trong [0,count tại +68). Đường lỗi dọn hai Qt array trả 0, đường ghi tách +8/+20 và trả 1."
+    },
+    {
+      "shard": "hidden",
+      "row": 84,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801e8cb0",
+      "level": "L2",
+      "note": "[L2] 0x1801e8cb0 Cập nhật transform +150 qua c84b50. Sau 1aec20 kiểm vtkDoubleArray, tách danh sách dùng chung và phân hai nhánh theo byte +60 trước 471150."
+    },
+    {
+      "shard": "hidden",
+      "row": 90,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400afd60",
+      "level": "L2",
+      "note": "[L2] 0x1400afd60 aa600 duyệt stack theo b1410, tại lá +38=1 lặp id qua afcf0, không dừng ngay ở phần tử đầu như b0180."
+    },
+    {
+      "shard": "hidden",
+      "row": 91,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800c8a70",
+      "level": "L2",
+      "note": "[L2] 0x1800c8a70 Kiểm index cũ rồi khôi phục 3 byte màu trong record 4 byte. Nếu căn d²≤+4c chọn id mới, đổi màu khi id hợp lệ, ngược lại id=−1. Trả id khác −1."
+    },
+    {
+      "shard": "hidden",
+      "row": 99,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14004c490",
+      "level": "L2",
+      "note": "[L2] 0x14004c490 Lặp đến cặp mesh và index cuối, áp 0568b0 ba lượt và ghi float xyz qua handle +1a8. Cờ local_2b0 điều khiển bước iterator."
+    },
+    {
+      "shard": "hidden",
+      "row": 101,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400af400",
+      "level": "L2",
+      "note": "[L2] 0x1400af400 af400 cây rỗng trả vùng rỗng, stack pop node 64 byte, kiểm af270 rồi phân biệt node trong và lá ở +38 trước đẩy tiếp."
+    },
+    {
+      "shard": "hidden",
+      "row": 106,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180250300",
+      "level": "L3",
+      "note": "[L3] 0x180250300 Góc atan2(norm cross,dot) ≤1e−5 bỏ quay. Trên π−1e−5 dùng trục dự phòng và 180°, còn lại chuẩn hóa cross và nhân 57.29578f. e23028/58/6c,e23478."
+    },
+    {
+      "shard": "hidden",
+      "row": 110,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801bad70",
+      "level": "L2",
+      "note": "[L2] 0x1801bad70 Khi p[30] có mới đi qua 28f120. Tìm phần tử và xử lý iterator trước 0dd060, kiểm 173f80 trước dọn từng nhóm con qua 277ee0."
+    },
+    {
+      "shard": "hidden",
+      "row": 111,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14004a140",
+      "level": "L2",
+      "note": "[L2] 0x14004a140 Dựng SHOT qua 054a10, gắn input 25ac50, ép tham số 4 float sang double trước 04f8d0. Kiểm ref trước giảm và hủy hai đầu vào."
+    },
+    {
+      "shard": "hidden",
+      "row": 113,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180127fe0",
+      "level": "L2",
+      "note": "[L2] 0x180127fe0 Hủy xCustomAbutmentReductionWidget duyệt danh sách tới khớp hoặc hết, dọn riêng từng nhóm con có dữ liệu, trả vtable phụ về IxActiveCameraEvent."
+    },
+    {
+      "shard": "hidden",
+      "row": 117,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14013b7d0",
+      "level": "L2",
+      "note": "[L2] 0x14013b7d0 Dọn bốn dãy con trỏ property, bỏ null từng slot, gọi 13bfa0 rồi xử lý vùng heap lớn trước free. Không phải phép sửa topology."
+    },
+    {
+      "shard": "hidden",
+      "row": 120,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180281a80",
+      "level": "L2",
+      "note": "[L2] 0x180281a80 Yêu cầu cả hai đối tượng, duyệt hai dãy stride16 và 24, kiểm dynamic cast. Tìm param2 trong +60 rồi dồn qua các phần tử không khớp."
+    },
+    {
+      "shard": "hidden",
+      "row": 121,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180023ac0",
+      "level": "L2",
+      "note": "[L2] 0x180023ac0 Call 5 đối chiếu bốn hàm, activate e0a170. Nhánh đọc dùng 1f4e90 hoặc QString tại +e0, kiểm vùng trả trước gán."
+    },
+    {
+      "shard": "hidden",
+      "row": 122,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180123540",
+      "level": "L2",
+      "note": "[L2] 0x180123540 Cờ +90 tắt lấy nguồn từ +30 qua 0b2320, bật lấy +48. Hai nhánh gắn 125b60, trả kết quả 17cd70 sau nhả ref và dọn 281590."
+    },
+    {
+      "shard": "hidden",
+      "row": 123,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800caf10",
+      "level": "L3",
+      "note": "[L3] 0x1800caf10 Với n=+7c, i<floor(n/2) gọi 228610 theo hai pha θ và θ+π chia 2π, θ=iπ/(0.5n) qua float. Ghi lệch n/2 mẫu stride12, chú ý n lẻ. e23060/30,e23558."
+    },
+    {
+      "shard": "hidden",
+      "row": 125,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140006ed0",
+      "level": "L2",
+      "note": "[L2] 0x140006ed0 Gán năm nhóm thuộc tính qua 005580, kiểm tự gán trước copy dãy +e8 stride 32 và +190. Copy nhiều dãy phụ qua 00ac00."
+    },
+    {
+      "shard": "hidden",
+      "row": 128,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180123180",
+      "level": "L2",
+      "note": "[L2] 0x180123180 Kiểm 173f80 trước gỡ nhiều nhóm với 277ee0. Bốn cụm ref kiểm cả lúc hủy và lúc nhả, kết thúc 281820."
+    },
+    {
+      "shard": "hidden",
+      "row": 137,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180233770",
+      "level": "L2",
+      "note": "[L2] 0x180233770 Kết quả gọi gián tiếp bằng 0 có nhánh qua 044560 cho param5. Nhánh kia lấy hai bộ ba double qua đối tượng và chuyển từng trục sang float."
+    },
+    {
+      "shard": "hidden",
+      "row": 138,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180282b30",
+      "level": "L2",
+      "note": "[L2] 0x180282b30 Loader thử nhiều khóa UUID qua 036290 rồi nối hậu tố e3e348 và lấy QByteArray data. Dọn QString ở cả đường 1 và 0."
+    },
+    {
+      "shard": "hidden",
+      "row": 139,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140049420",
+      "level": "L2",
+      "note": "[L2] 0x140049420 Tính hai bộ mốc qua 0571e0, lấy ba hiệu local_128−14c,124−148,120−144. In Translation rồi 0563c0 áp tại chỗ."
+    },
+    {
+      "shard": "hidden",
+      "row": 140,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800ca6a0",
+      "level": "L3",
+      "note": "[L3] 0x1800ca6a0 atan2f(norm cross,dot), chuẩn cross nếu khác 0. Khi có trục và góc, quaternion cos(θ/2),sin(θ/2)·axis qua cb900 với bản sao +24. Lấy cross với +18 rồi 044560."
+    },
+    {
+      "shard": "hidden",
+      "row": 142,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180159520",
+      "level": "L2",
+      "note": "[L2] 0x180159520 Nhánh tách khi shared, tìm khóa trong cây. Thiếu khóa tạo cặp QString/QByteArray có kiểm max size, trả địa chỉ node+38."
+    },
+    {
+      "shard": "hidden",
+      "row": 146,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14004a4c0",
+      "level": "L2",
+      "note": "[L2] 0x14004a4c0 Lặp đồng bộ feature stride 0x5a4 và điểm 0x30. Kiểm 9 thành phần và xyz qua 038570, loại bản ghi lỗi trước thêm cả cặp, đặt cờ +50."
+    },
+    {
+      "shard": "hidden",
+      "row": 147,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801d5060",
+      "level": "L2",
+      "note": "[L2] 0x1801d5060 Kiểm p, count và trường 400, chặn tràn cấp phát stride8. So bốn phần tử trước 1d4940, duyệt bản ghi 16 byte vào 1c5160 rồi log Elapsed và count."
+    },
+    {
+      "shard": "hidden",
+      "row": 152,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140054490",
+      "level": "L3",
+      "note": "[L3] 0x140054490 Sau init 25a5a0, tách trường hợp input trùng output. Nếu width·height khác số phần tử sau lọc thì đặt width=n,height=1 trước chép."
+    },
+    {
+      "shard": "hidden",
+      "row": 155,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18013ba60",
+      "level": "L2",
+      "note": "[L2] 0x18013ba60 Gọi gián tiếp p[8] với e23050 và 1, kiểm 173f80, gỡ p[5], p[23] và p[18] có điều kiện, giảm ref trước 281820."
+    },
+    {
+      "shard": "hidden",
+      "row": 158,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18001f650",
+      "level": "L2",
+      "note": "[L2] 0x18001f650 Call 5 phân biệt 030220/200/1e0/1c0. Nhánh e09e70 kiểm thay đổi ở +11 và +b9, xét đối tượng +70 hoặc +118."
+    },
+    {
+      "shard": "hidden",
+      "row": 159,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400084e0",
+      "level": "L2",
+      "note": "[L2] 0x1400084e0 Duyệt bung 16 lời gọi 0040e0 cho cặp tọa độ từ (3,3) về (0,0), chép khối 128 byte liền, không có kiểm rigid trong hàm."
+    },
+    {
+      "shard": "hidden",
+      "row": 162,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180245570",
+      "level": "L2",
+      "note": "[L2] 0x180245570 Khi có đối tượng, qua 28f120 cho cả 0e36c0 và 1a6de0. Nếu có 173f80 gỡ p[4] và dãy con qua 277ee0, kết thúc 25d1d0."
+    },
+    {
+      "shard": "hidden",
+      "row": 164,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1804a7230",
+      "level": "L3",
+      "note": "[L3] 0x1804a7230 Hai đường thẳng, D=aa·bb−ab². D≥1e−6 (e23bd0 double) giải hai tham số tự do. D nhỏ đặt s=0, chọn mẫu bb hoặc ab, trả d². Không kẹp đoạn, coi chừng bb=0."
+    },
+    {
+      "shard": "hidden",
+      "row": 165,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18003abc0",
+      "level": "L2",
+      "note": "[L2] 0x18003abc0 GetSelectedMeshLabels gọi cấp qua 039bd0 khi thiếu vùng. Kiểm n dương nhưng không cấp được, phân nhánh shared và dọn ref từng bản ghi 16 byte."
+    },
+    {
+      "shard": "hidden",
+      "row": 166,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800cab60",
+      "level": "L3",
+      "note": "[L3] 0x1800cab60 Với i<n/2, trung điểm hai đỉnh i,i+n/2 được biến đổi rồi chọn z nhỏ nhất bằng <, hòa giữ đầu, mốc float 1e38 e2ca60. Biến đổi lại điểm đã chọn."
+    },
+    {
+      "shard": "hidden",
+      "row": 168,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14004c860",
+      "level": "L2",
+      "note": "[L2] 0x14004c860 Tách trường hợp rỗng, duyệt cạnh theo cặp halfedge kiểm bounds, cộng bình phương ba hiệu trước 003dd0, chỉ chia số mẫu nếu dương."
+    },
+    {
+      "shard": "hidden",
+      "row": 169,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801a9d00",
+      "level": "L2",
+      "note": "[L2] 0x1801a9d00 Kiểm count và kiểu vtkFloatArray, kiểm tràn cấp theo float. Khi 3n dương tách dãy +1f8 và duyệt theo +208."
+    },
+    {
+      "shard": "hidden",
+      "row": 171,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801f3cd0",
+      "level": "L2",
+      "note": "[L2] 0x1801f3cd0 Tìm trong container trước 0dd060. Nhánh p[3] rỗng gọi 264980, khi 173f80 có thì gỡ đối tượng 0b2430 qua 277ee0, cuối dọn 281820."
+    },
+    {
+      "shard": "hidden",
+      "row": 172,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180c86fe0",
+      "level": "L2",
+      "note": "[L2] 0x180c86fe0 Concatenate có nhánh từ chối tham chiếu vòng, dựng lỗi theo đối tượng hoặc nullptr. Không thấy kiểm trực chuẩn tại đây."
+    },
+    {
+      "shard": "hidden",
+      "row": 174,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18019a410",
+      "level": "L2",
+      "note": "[L2] 0x18019a410 Tách nhánh khi cần chỗ đầu hoặc có param4, kiểm vùng trả 039bd0. Dọn vùng cũ theo n·16 qua 039420 chỉ khi ref cuối."
+    },
+    {
+      "shard": "hidden",
+      "row": 175,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800cbdf0",
+      "level": "L3",
+      "note": "[L3] 0x1800cbdf0 Phiên bản float của 4a7230. D=aa·bb−ab² tính float, so double ≥1e−6 ở e23bd0 rồi giải hai tham số. Nếu nhỏ, s=0 và chọn mẫu theo ab≤bb. Trả d²."
+    },
+    {
+      "shard": "hidden",
+      "row": 176,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18003a470",
+      "level": "L2",
+      "note": "[L2] 0x18003a470 GetMeshLabels dùng 039a50 và record 32 byte. Nhánh yêu cầu dương nhưng cấp lỗi tách riêng, kiểm shared trước di chuyển, giải phóng khi ref cuối."
+    },
+    {
+      "shard": "hidden",
+      "row": 179,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18003f890",
+      "level": "L2",
+      "note": "[L2] 0x18003f890 Hàm xuất stream kiểm stream liên kết và mask 1c0 so với 40 để đệm. Kiểm ghi đủ param3 byte và lỗi −1 trong vòng đệm. Trả stream đầu vào."
+    },
+    {
+      "shard": "hidden",
+      "row": 180,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400678f0",
+      "level": "L3",
+      "note": "[L3] 0x1400678f0 Duyệt correspondence stride 12, cờ thứ tư 0 lấy int +4, ngược lại lấy int +0. Kiểm tràn số phần tử trước cấp vector chỉ số."
+    },
+    {
+      "shard": "hidden",
+      "row": 184,
+      "batch": 13,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18003a6f0",
+      "level": "L2",
+      "note": "[L2] 0x18003a6f0 Kiểm cấp lỗi khi n>0. Nếu vùng độc quyền xét 03a3b0 với bước 32 byte, tách nhánh shared, giảm ref và dọn từng record 32 khi hết ref."
+    },
+    {
+      "shard": "hidden",
+      "row": 186,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400633c0",
+      "level": "L3",
+      "note": "[L3] 0x1400633c0 Khởi tạo hai search và ba ma trận identity. Ghi 10 tại +74, +178 từ căn và +180=0.05. Giá trị constructor có thể bị ghi đè ở caller."
+    },
+    {
+      "shard": "hidden",
+      "row": 212,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140062b90",
+      "level": "L2",
+      "note": "[L2] 0x140062b90 Khởi tạo CorrespondenceEstimation, dựng hai search qua 217090, đặt 0x101 tại word +c8. Nới chuỗi khi không đủ 24 byte cho tên."
+    },
+    {
+      "shard": "hidden",
+      "row": 218,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400b16f0",
+      "level": "L2",
+      "note": "[L2] 0x1400b16f0 beb90 tìm ứng viên, bef90 xử lý record 32 byte. Tìm id âm đầu tiên rồi dồn các record còn id không âm về trước."
+    },
+    {
+      "shard": "hidden",
+      "row": 221,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400b1040",
+      "level": "L2",
+      "note": "[L2] 0x1400b1040 be790 tạo tập ứng viên, lặp gọi aa6f0. Bỏ id âm và dồn phần tử hợp lệ stride 8 int trước thu hồi."
+    },
+    {
+      "shard": "hidden",
+      "row": 227,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140048820",
+      "level": "L2",
+      "note": "[L2] 0x140048820 Reset end khi cloud đang có dữ liệu, duyệt vertex lấy property +1a8 và +1ac, kiểm capacity trước append record 48 byte."
+    },
+    {
+      "shard": "hidden",
+      "row": 237,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140048a30",
+      "level": "L2",
+      "note": "[L2] 0x140048a30 Với tập id cho sẵn, mỗi id lấy xyz và normal qua hai handle. Khi hết capacity đi nhánh tăng. Cuối gán height=1, dense=1,width theo số record."
+    },
+    {
+      "shard": "hidden",
+      "row": 254,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140007a30",
+      "level": "L2",
+      "note": "[L2] 0x140007a30 Đếm chuỗi tới NUL, tính padding theo width, phân cờ căn lề mask 1c0, ngừng khi ghi trả −1. Dùng in Translation ở 049420."
+    },
+    {
+      "shard": "hidden",
+      "row": 264,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14000beb0",
+      "level": "L2",
+      "note": "[L2] 0x14000beb0 Sao chép qua 00c080 rồi gắn vtable AttribKernelT và cuối TriMeshT float TriConnectivity. Sao chép handle từ +1a8, không lặp sửa mặt."
+    },
+    {
+      "shard": "hidden",
+      "row": 268,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1804a7610",
+      "level": "L2",
+      "note": "[L2] 0x1804a7610 Xử lý mẫu bằng 0 và so trị tuyệt đối trước chia, phân nhánh tham số trong [0,1] hoặc hai đầu. Ghi điểm khi param5 có, trả bình phương khoảng cách."
+    },
+    {
+      "shard": "hidden",
+      "row": 277,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400b1250",
+      "level": "L2",
+      "note": "[L2] 0x1400b1250 be790 cho danh sách, nếu begin=end bỏ vòng. Test từng ứng viên bằng aa6f0 và xét id local_68≥0 trước trả."
+    },
+    {
+      "shard": "hidden",
+      "row": 279,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14004c2e0",
+      "level": "L3",
+      "note": "[L3] 0x14004c2e0 Chuyển layout 4×4 float→double, nhóm đầu lần lượt 0,4,8,12 rồi 1,5,9,13. Chép 0x80 byte, không chứng minh đổi frame."
+    },
+    {
+      "shard": "hidden",
+      "row": 281,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180282940",
+      "level": "L2",
+      "note": "[L2] 0x180282940 Thử khóa e3e348 và bốn UUID có điều kiện trong loader Denture. Theo dõi cờ để hủy đúng từng QString tạm."
+    },
+    {
+      "shard": "hidden",
+      "row": 282,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400b1910",
+      "level": "L2",
+      "note": "[L2] 0x1400b1910 Sau beb90 phân biệt dãy rỗng. Khi có ứng viên gọi aaf10 và kiểm local_50[0]≥0, thu hồi mảng tạm."
+    },
+    {
+      "shard": "hidden",
+      "row": 283,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18024a850",
+      "level": "L2",
+      "note": "[L2] 0x18024a850 xTeethChainWidgetUndo tách dãy khi shared rồi duyệt stride8. Kiểm độ dài trước cấp vùng mới và chỉ deallocate khi ref cuối."
+    },
+    {
+      "shard": "hidden",
+      "row": 286,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801e3de0",
+      "level": "L2",
+      "note": "[L2] 0x1801e3de0 Nhánh tái cấp phát khi hai vùng thêm đều 0 và có dữ liệu, kiểm yêu cầu dương nhưng cấp thất bại. Thu hồi mảng phần tử 1 byte khi hết ref."
+    },
+    {
+      "shard": "hidden",
+      "row": 293,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140009f20",
+      "level": "L2",
+      "note": "[L2] 0x140009f20 Lặp đọc khi còn attached, so marker 3d023d023d023d và giới hạn trước dispatch. Thiếu bộ nhớ vào lỗi Memory not attached."
+    },
+    {
+      "shard": "hidden",
+      "row": 298,
+      "batch": 4,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140072b10",
+      "level": "L3",
+      "note": "[L3] 0x140072b10 CorrespondenceRejectorPoly khởi tạo 10000, cardinality 3, similarity 0.75 và bình phương 0.5625 (float 2cf750). Nhánh nới chuỗi nếu dưới 26 byte."
+    },
+    {
+      "shard": "hidden",
+      "row": 308,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140009db0",
+      "level": "L2",
+      "note": "[L2] 0x140009db0 Chọn chuỗi theo ngưỡng SSO 15, lấy QSharedMemory qua 007d20, thất bại nối Failed to attach với lý do và dựng lỗi."
+    },
+    {
+      "shard": "hidden",
+      "row": 317,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801e0840",
+      "level": "L2",
+      "note": "[L2] 0x1801e0840 Hai nhánh trao đổi qua bản sao 469eb0. Cờ 0 ghép 46f5d0 với 471070, cờ bật ghép 46f1c0 với 470d80. Nhả cả hai bản tạm cuối."
+    },
+    {
+      "shard": "hidden",
+      "row": 321,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800d3180",
+      "level": "L3",
+      "note": "[L3] 0x1800d3180 Tìm đỉnh gần bằng d²≤best nên hòa lấy id cuối. Trả căn d² qua output. Count rỗng trả id −1 nhưng khoảng cách vẫn sqrt(1e299)."
+    },
+    {
+      "shard": "hidden",
+      "row": 324,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180c84b50",
+      "level": "L2",
+      "note": "[L2] 0x180c84b50 Theo cờ +4 chọn nhánh trước hoặc sau. Khi thiếu đối tượng thì tạo vtkSimpleTransform ở cả hai nhánh."
+    },
+    {
+      "shard": "hidden",
+      "row": 332,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1402311c0",
+      "level": "L3",
+      "note": "[L3] 0x1402311c0 KdTreeFLANN SHOT352 L2_Simple float xóa 16 byte, tạo hai SearchParams checks=−1, cờ sort 1 và param2. Log cảnh báo cấp phát thêm do kiểu index."
+    },
+    {
+      "shard": "hidden",
+      "row": 333,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18019ee60",
+      "level": "L2",
+      "note": "[L2] 0x18019ee60 Tách +58 nếu shared, duyệt id 8 byte, lấy điểm gốc tại 12·id chép đúng 12 byte vào đích liên tiếp rồi gọi cập nhật."
+    },
+    {
+      "shard": "hidden",
+      "row": 338,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801669d0",
+      "level": "L2",
+      "note": "[L2] 0x1801669d0 Kiểm sức chứa, bit cờ và ref trước giữ vùng cũ. Nhánh cấp QArrayData stride4 kiểm null khi n>0, chép rồi giảm ref cũ."
+    },
+    {
+      "shard": "hidden",
+      "row": 351,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18026e600",
+      "level": "L2",
+      "note": "[L2] 0x18026e600 Khởi tạo xUnitBridgeWidget. Nếu có planning mở lựa chọn tiếp tục hoặc tạo mới, lỗi đọc bản lưu có thông báo riêng trước xử lý collision shape."
+    },
+    {
+      "shard": "hidden",
+      "row": 359,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1802421b0",
+      "level": "L2",
+      "note": "[L2] 0x1802421b0 Spline kiểm +b8 và +a8, rỗng báo cần ít nhất một điểm, sau guard n<2 trả 1. Nhánh nhiều điểm cộng chuẩn khoảng cách từng đoạn vào +f8."
+    },
+    {
+      "shard": "hidden",
+      "row": 363,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18012d6e0",
+      "level": "L2",
+      "note": "[L2] 0x18012d6e0 Khởi tạo xCustomAbutmentWidget nhãn 4/10. Planning đã có tách tiếp tục restoration và lập mới qua wizard, có đường thoát sớm."
+    },
+    {
+      "shard": "hidden",
+      "row": 366,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140017870",
+      "level": "L2",
+      "note": "[L2] 0x140017870 Kiểm từng slot có khớp 005910/30/50/70 hay cần dispatch, duyệt bỏ phần tử null rồi gọi 005630 cho các dãy +1,+5,+9,+d."
+    },
+    {
+      "shard": "hidden",
+      "row": 368,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180042f90",
+      "level": "L2",
+      "note": "[L2] 0x180042f90 Chỉ nhận mesh thứ tư qua HasPointsPolys, các nhánh đặt tiến độ Mesh offset, Mesh Simplify rồi Boolean. Không suy dung sai từ nhãn."
+    },
+    {
+      "shard": "hidden",
+      "row": 379,
+      "batch": 12,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801d8f30",
+      "level": "L2",
+      "note": "[L2] 0x1801d8f30 Kiểm BSP_CAD_ReplayMethod bằng strcmp IntersectionCurve. Bật replay ghi hai mesh và curve rồi Save. Gọi xGeometryUtilities::IntersectionCurve cả khi tắt."
+    },
+    {
+      "shard": "hidden",
+      "row": 392,
+      "batch": 5,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14003bbe0",
+      "level": "L2",
+      "note": "[L2] 0x14003bbe0 ASM không pseudo. 03bc86 tính 2A qua 03a5f0, 3F mẫu, 0437f0 so âm và blend. 044dd1 quay vòng, 044e0d chuyển ba dãy vào 04b630 dựng sparse vuông. Score nằm ở 046d60."
+    },
+    {
+      "shard": "hidden",
+      "row": 394,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801cdf10",
+      "level": "L2",
+      "note": "[L2] 0x1801cdf10 Kiểm mesh và số tuple đầu vào, param2 null và param8<1 có nhánh riêng. Kiểm +150/+4 trước thao tác transform."
+    },
+    {
+      "shard": "hidden",
+      "row": 397,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801bbfc0",
+      "level": "L3",
+      "note": "[L3] 0x1801bbfc0 Constructor MeshLabelTransformWidget lặp phân trạng thái +70 bằng 0/1, nạp màu từ byte 1811614ac..ae chia 255 (e29ce0 double)."
+    },
+    {
+      "shard": "hidden",
+      "row": 398,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180a04450",
+      "level": "L2",
+      "note": "[L2] 0x180a04450 Duyệt khi count>0, xét bit cao 0x3... và các mẫu 0x4/8/c ở nibble đầu, nhánh chưa hỗ trợ log DataSet."
+    },
+    {
+      "shard": "hidden",
+      "row": 401,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400bd5d0",
+      "level": "L2",
+      "note": "[L2] 0x1400bd5d0 Trong nhánh cờ bật, lặp bộ ba tránh phần tử trùng, xét bất đẳng thức tích với local_174[5], thoát khi tổng nhỏ hơn hoặc vượt chỉ số 35."
+    },
+    {
+      "shard": "hidden",
+      "row": 423,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180c69590",
+      "level": "L2",
+      "note": "[L2] 0x180c69590 Null tham số 3 trả 0. Phân lỗi index mảng input chưa chỉ định và truy xuất point/cell không hợp kiểu data object."
+    },
+    {
+      "shard": "hidden",
+      "row": 424,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1804e6880",
+      "level": "L2",
+      "note": "[L2] 0x1804e6880 BuildLocatorFromPoints chỉ lặp khi count dương, chặn >0x7ffffffe bằng lỗi 64 bit riêng trước giai đoạn build KdTree."
+    },
+    {
+      "shard": "hidden",
+      "row": 429,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400665c0",
+      "level": "L2",
+      "note": "[L2] 0x1400665c0 Merge hai cột sparse theo index, dùng +20 nếu chưa nén, cộng cả hai khi trùng. Hệ số toán hạng hai lấy từ descriptor +30, cập nhật cuối +18 nếu nén."
+    },
+    {
+      "shard": "hidden",
+      "row": 452,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140255c80",
+      "level": "L2",
+      "note": "[L2] 0x140255c80 Bộ đệm tạm null đi nhánh lỗi. Tách mode 2 và kích thước dưới 4096, giới hạn cửa sổ lùi 65535 khi chênh ≥65536, xét chiều dài mã hóa theo 255."
+    },
+    {
+      "shard": "hidden",
+      "row": 455,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140250290",
+      "level": "L2",
+      "note": "[L2] 0x140250290 Từ 259240, trả 0 với mode 2 thiếu chỗ hoặc input>0x7e000000. Nhánh nhỏ kiểm 12 trước quét và giới hạn offset 16 bit."
+    },
+    {
+      "shard": "hidden",
+      "row": 456,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401ace50",
+      "level": "L2",
+      "note": "[L2] 0x1401ace50 PCL applyFilter từ chối thiếu xyz, cảnh báo leaf quá nhỏ. Khi +1a0=0 kiểm thuộc đoạn đóng [+190,+198] cho trường chọn. Không mặc định đồng nhất với mọi VoxelGrid."
+    },
+    {
+      "shard": "hidden",
+      "row": 460,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180713de0",
+      "level": "L2",
+      "note": "[L2] 0x180713de0 Kiểm loại qua slot +110, phân 2 và 6 rồi duyệt nếu +5c dương. Nhánh values/thresholds cần tên array."
+    },
+    {
+      "shard": "hidden",
+      "row": 462,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140137000",
+      "level": "L2",
+      "note": "[L2] 0x140137000 Kiểm cấu hình hiệu bằng 0, xử lý riêng từng thành phần 0. Nhánh chính xác gọi 105d10 gộp rồi trả dấu thành phần cuối bằng so sánh hai phía với 0."
+    },
+    {
+      "shard": "hidden",
+      "row": 463,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14007db10",
+      "level": "L2",
+      "note": "[L2] 0x14007db10 Kernel double phân biệt stride tham số 9/10 bằng −1, chia khối và vòng phần dư khi chiều con nhỏ hơn param6. Tích lũy tích hai double."
+    },
+    {
+      "shard": "hidden",
+      "row": 464,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140076c20",
+      "level": "L2",
+      "note": "[L2] 0x140076c20 Kernel float từ 075400, tách khối theo param6/7, vòng phần dư nhân cộng từng float theo stride param2[1]."
+    },
+    {
+      "shard": "hidden",
+      "row": 465,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140253340",
+      "level": "L2",
+      "note": "[L2] 0x140253340 Cùng guard size 0x7e000000 như 250290. Nhánh mode khác 2 điều chỉnh cửa sổ 0x10000, dừng khi độ dài còn lại dưới 1, có đường gọi 255c80."
+    },
+    {
+      "shard": "hidden",
+      "row": 468,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400f5350",
+      "level": "L3",
+      "note": "[L3] 0x1400f5350 Tách high bằng splitter 134217729 (2cf898). Tích lũy nhóm 4 và đuôi. Nếu |tổng|≥param5·3.330669073875473e−16 (2cf6e0) trả sớm."
+    },
+    {
+      "shard": "hidden",
+      "row": 470,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140107cb0",
+      "level": "L2",
+      "note": "[L2] 0x140107cb0 Gọi 105740 cho tích các dãy, khi kích thước vượt 16 cấp heap theo 8 byte/phần tử. 105d10 gộp trước 105450."
+    },
+    {
+      "shard": "hidden",
+      "row": 473,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14014ebf0",
+      "level": "L2",
+      "note": "[L2] 0x14014ebf0 PLY bỏ CR cuối, kiểm magic 3 byte, phân ascii/binary_little_endian/binary_big_endian, báo Unsupported nếu khác, dừng end_header."
+    },
+    {
+      "shard": "hidden",
+      "row": 486,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180188a20",
+      "level": "L2",
+      "note": "[L2] 0x180188a20 Tách dấu từng float bằng mask e296c0, so phần dư e36360 trước ghép dấu và ép int. Có nhánh cả bốn bằng 0 rồi xử lý nhóm 4."
+    },
+    {
+      "shard": "hidden",
+      "row": 487,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14005de30",
+      "level": "L2",
+      "note": "[L2] 0x14005de30 Sau lọc nếu local_2510<5 nhảy nhánh lỗi dùng 0385e0 điền 3×3. Nhánh còn lại dựng trục qua hiệu hai tích theo cặp rồi ghi frame."
+    },
+    {
+      "shard": "hidden",
+      "row": 489,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18041cbd0",
+      "level": "L2",
+      "note": "[L2] 0x18041cbd0 Tách trường hợp param3=4 và phần tử 15≥1 (e23050). Kiểm không dương trước vòng param4 và đường riêng cho một thành phần."
+    },
+    {
+      "shard": "hidden",
+      "row": 490,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18041f280",
+      "level": "L2",
+      "note": "[L2] 0x18041f280 MapScalarsToColors kiểm unsigned(param8−1)>3 báo format không nhận, trong nhánh 4 phân biệt số thành phần nguồn 1/2."
+    },
+    {
+      "shard": "hidden",
+      "row": 494,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400c93d0",
+      "level": "L2",
+      "note": "[L2] 0x1400c93d0 So số record 24 byte vùng +130/+138, duyệt index khi cờ bật. Chặn local_f0≤index trước ghi các biên buffer kết quả int."
+    },
+    {
+      "shard": "hidden",
+      "row": 514,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14013ea70",
+      "level": "L2",
+      "note": "[L2] 0x14013ea70 Điều kiện bit 3 options +40 và mode 31c9f4 chọn nhánh ghi. Ghi khối 4 và 1 byte, bit 4 kiểm riêng, báo số byte cuối."
+    },
+    {
+      "shard": "hidden",
+      "row": 516,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14006d5c0",
+      "level": "L3",
+      "note": "[L3] 0x14006d5c0 Tính trung bình theo 1/n, tách vòng nhóm 4 và đuôi. Tích hai det qua 06ba00 âm đặt hệ số cuối −1f từ 2cf914 trước ghép."
+    },
+    {
+      "shard": "hidden",
+      "row": 611,
+      "batch": 9,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1807eb990",
+      "level": "L2",
+      "note": "[L2] 0x1807eb990 Tra thuộc tính normalMC, kiểm capacity +be và cặp begin/end của từng mảng. Khi rỗng báo Refusing to upload empty array."
+    },
+    {
+      "shard": "hidden",
+      "row": 620,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18084b110",
+      "level": "L2",
+      "note": "[L2] 0x18084b110 STLReader kiểm null trước vòng đọc, dừng khi cờ lỗi bật, phân trạng thái local_218 và báo lỗi đọc kèm file."
+    },
+    {
+      "shard": "hidden",
+      "row": 624,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18015acc0",
+      "level": "L2",
+      "note": "[L2] 0x18015acc0 Lấy xGingivaSelectionWidget, thiếu đối tượng hoặc document thoát sớm. Dựng Temp, có các bước Mesh Clean và Finalize gingiva."
+    },
+    {
+      "shard": "hidden",
+      "row": 630,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14023de20",
+      "level": "L2",
+      "note": "[L2] 0x14023de20 Đệ quy chia tập chỉ số. n<param5 đi nhánh duyệt từng mẫu, kiểm số nhóm tạo được, lặp đệ quy qua con ở cuối, chuẩn hóa trường +c."
+    },
+    {
+      "shard": "hidden",
+      "row": 631,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140155bb0",
+      "level": "L2",
+      "note": "[L2] 0x140155bb0 Reader kiểm EOF từng record, phân mã 13/14 và bit 13 options +40, nhánh unsupported type ghi cerr. Bước record 0x12 int."
+    },
+    {
+      "shard": "hidden",
+      "row": 639,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401d2ff0",
+      "level": "L2",
+      "note": "[L2] 0x1401d2ff0 estimateProjectionMatrix yêu cầu cả width,height khác 1. Duyệt qua 1f2f80, loại trường hợp không organized bằng log và nhánh trả riêng."
+    },
+    {
+      "shard": "hidden",
+      "row": 640,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400c2bf0",
+      "level": "L2",
+      "note": "[L2] 0x1400c2bf0 Hai vòng iterator lồng, so cả container và index, kiểm +68 trước đọc property bit qua word index>>5. Không coi bitset là tọa độ."
+    },
+    {
+      "shard": "hidden",
+      "row": 641,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180978080",
+      "level": "L2",
+      "note": "[L2] 0x180978080 Kiểm vtkImageData, ép từng Scale dưới 1 lên 1. Yêu cầu cửa sổ thuộc vtkRenderWindow hoặc lớp dẫn xuất."
+    },
+    {
+      "shard": "hidden",
+      "row": 644,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140139fb0",
+      "level": "L2",
+      "note": "[L2] 0x140139fb0 Dựng map chỉ số cho ba tập, nếu param5 và slot +8 hợp lệ thì quét hai đầu theo bit 0 để dồn phần tử đánh dấu."
+    },
+    {
+      "shard": "hidden",
+      "row": 647,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140126300",
+      "level": "L2",
+      "note": "[L2] 0x140126300 Nhánh đuôi khác 0 mới nhân qua 105740. Nếu dài >32 cấp heap n×8, dấu lấy từ double cuối của kết quả."
+    },
+    {
+      "shard": "hidden",
+      "row": 648,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140127ca0",
+      "level": "L2",
+      "note": "[L2] 0x140127ca0 Kiểm hai thành phần cuối trước nhánh mở rộng. Tích 105740 với dãy local_3878, so kích thước với 32 trước malloc, đầu ra mã dấu."
+    },
+    {
+      "shard": "hidden",
+      "row": 649,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14012ad30",
+      "level": "L2",
+      "note": "[L2] 0x14012ad30 Nhánh chính xác dùng buffer 32 double, n lớn chuyển heap. Khi kết hợp hai mảng cấp theo tổng chiều dài, xét dấu phần tử n−1."
+    },
+    {
+      "shard": "hidden",
+      "row": 650,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14012f290",
+      "level": "L2",
+      "note": "[L2] 0x14012f290 Caller 12f240 dẫn vào kiểm đuôi khác 0. Tách ngưỡng 32 cho từng tích, lấy double cuối và quy về mã âm/dương."
+    },
+    {
+      "shard": "hidden",
+      "row": 651,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401347d0",
+      "level": "L2",
+      "note": "[L2] 0x1401347d0 Từ 134780, kiểm điều kiện zero trước chuỗi tích và gộp dãy, quá 32 số hạng dùng heap. Trả 0xffffffff ở nhánh âm."
+    },
+    {
+      "shard": "hidden",
+      "row": 654,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180972750",
+      "level": "L2",
+      "note": "[L2] 0x180972750 Kiểm NaN trước vòng nhóm 4 và đuôi. Nhánh +d4=1 có pow cơ số 10 từ e23460. Không dùng NaN như giá trị thường."
+    },
+    {
+      "shard": "hidden",
+      "row": 661,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180840780",
+      "level": "L2",
+      "note": "[L2] 0x180840780 FreeType chặn param2/5 null, ảnh tối đa 4 kênh. Báo lỗi riêng ở chuẩn bị metadata, bounding box và vẽ shadow."
+    },
+    {
+      "shard": "hidden",
+      "row": 662,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14008c050",
+      "level": "L2",
+      "note": "[L2] 0x14008c050 Đường 09c400 đọc bộ ba chỉ số, kiểm đủ i+2 rồi so từng id với cận. Nhánh riêng khi tập local_90 có đúng 2 phần tử."
+    },
+    {
+      "shard": "hidden",
+      "row": 667,
+      "batch": 6,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140026000",
+      "level": "L3",
+      "note": "[L3] 0x140026000 Init có guard, hằng π/180, π/4, π/6 từ 2cf828/878/830/840. Nhánh cuối xóa bit bằng AND NOT trong property word, không suy mốc lâm sàng."
+    },
+    {
+      "shard": "hidden",
+      "row": 669,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18083a200",
+      "level": "L2",
+      "note": "[L2] 0x18083a200 Khi cursor tới cuối +1b thì qua 839580 mở vùng, kiểm +1c và chuyển giá trị nhân 255 (e29ce0) trước lưu."
+    },
+    {
+      "shard": "hidden",
+      "row": 672,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1806c3100",
+      "level": "L2",
+      "note": "[L2] 0x1806c3100 Append filter duyệt khi số dương, xét riêng các trường [30..32 hex] có dữ liệu. Báo Memory allocation failed cho từng nhánh cấp."
+    },
+    {
+      "shard": "hidden",
+      "row": 682,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14008f6d0",
+      "level": "L2",
+      "note": "[L2] 0x14008f6d0 Từ 09c400 duyệt bộ ba khi n/3 khác 0, kiểm chỉ số vào vector 24 byte rồi thử 103b60 theo các cặp cạnh, nhánh riêng nếu kết quả <1."
+    },
+    {
+      "shard": "hidden",
+      "row": 683,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18015c450",
+      "level": "L2",
+      "note": "[L2] 0x18015c450 Xác minh GingivaSelectionWidget qua 185eb0 trước lấy tài liệu. Nhánh CreateGingivaBase ghi replay xóa danh sách rồi push từng path id."
+    },
+    {
+      "shard": "hidden",
+      "row": 684,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400e8730",
+      "level": "L2",
+      "note": "[L2] 0x1400e8730 Đường 0e7a20 chọn nhánh kích thước 8n<32001, vòng nhóm bốn và phần dư theo param2, tích lũy double rồi bước theo stride param4[1]."
+    },
+    {
+      "shard": "hidden",
+      "row": 685,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401548d0",
+      "level": "L2",
+      "note": "[L2] 0x1401548d0 Reader phân nhánh khi +a8=3, duyệt tới +c8, nếu không đọc đủ phát Unexpected end of file. Xét riêng trường đầu null."
+    },
+    {
+      "shard": "hidden",
+      "row": 687,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180848c70",
+      "level": "L2",
+      "note": "[L2] 0x180848c70 Mở file thất bại log lý do. Writer STL nhị phân kiểm header bắt đầu bằng solid và thay để tránh nhận nhầm ASCII."
+    },
+    {
+      "shard": "hidden",
+      "row": 694,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14008dd70",
+      "level": "L2",
+      "note": "[L2] 0x14008dd70 Kiểm giới hạn bộ ba trước gọi 0863d0 lần lượt hai id. Phân loại 2..4 gọi 09f030, tách mã 6 với nhánh khác."
+    },
+    {
+      "shard": "hidden",
+      "row": 695,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401b82d0",
+      "level": "L2",
+      "note": "[L2] 0x1401b82d0 Từ 1b94f0, hai phía lặp theo predicate đến khi đổi trạng thái. Chuyển phần tử qua 1bebf0/1bebb0 rồi gọi 1b7090 với cờ kết quả."
+    },
+    {
+      "shard": "hidden",
+      "row": 696,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140098540",
+      "level": "L2",
+      "note": "[L2] 0x140098540 Xét hai danh sách rỗng trước duyệt. Kiểm chiều dài và id trước truy cập đỉnh, vi phạm dẫn Failed FastTrimesh::vert."
+    },
+    {
+      "shard": "hidden",
+      "row": 701,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400cb5b0",
+      "level": "L2",
+      "note": "[L2] 0x1400cb5b0 Kiểm vector stride 24, nếu +1b0 có thì thử bit từ +198 theo word i>>5. Ghi ánh xạ int tại 3i+j."
+    },
+    {
+      "shard": "hidden",
+      "row": 704,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400824c0",
+      "level": "L2",
+      "note": "[L2] 0x1400824c0 Nhánh size<32001, khi số dư >3 xử lý nhóm rồi phần lẻ. Cộng alpha·dot vào double đã có, không ghi đè bằng dot trần."
+    },
+    {
+      "shard": "hidden",
+      "row": 705,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800b0690",
+      "level": "L3",
+      "note": "[L3] 0x1800b0690 Dự trù 1024, nếu n>1023 thay bằng n. Có pow mũ 0.75 (e249e0). Rẽ theo mode 2 và kiểu vtkPointSet, xét vtkDoubleArray riêng."
+    },
+    {
+      "shard": "hidden",
+      "row": 708,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18052c740",
+      "level": "L2",
+      "note": "[L2] 0x18052c740 Kiểm số cell và trạng thái trước contour polyhedron. Tam giác hóa non-manifold không contour, báo riêng khi thiếu global id."
+    },
+    {
+      "shard": "hidden",
+      "row": 709,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18098f470",
+      "level": "L2",
+      "note": "[L2] 0x18098f470 Kiểm vtkPolyData, trả 0 khi thiếu input. Báo riêng thiếu điểm, point data hoặc line ở các nhánh tiếp theo."
+    },
+    {
+      "shard": "hidden",
+      "row": 712,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800d32e0",
+      "level": "L2",
+      "note": "[L2] 0x1800d32e0 Nếu thiếu +168 trả output sớm. Kiểm số điểm trước làm việc với mảng Weights, dùng hệ số float 1.5 tại e2d980."
+    },
+    {
+      "shard": "hidden",
+      "row": 713,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1804e8ef0",
+      "level": "L2",
+      "note": "[L2] 0x1804e8ef0 Chỉ xử lý N dương, kiểm +2c và yêu cầu build locator trước FindClosestNPoints. Cảnh báo nếu yêu cầu vượt tổng điểm."
+    },
+    {
+      "shard": "hidden",
+      "row": 714,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14016c4a0",
+      "level": "L2",
+      "note": "[L2] 0x14016c4a0 Parser vật liệu qua stringstream. So đúng độ dài 6 cho newmtl và map_Kd, đường đọc lỗi có Warning riêng."
+    },
+    {
+      "shard": "hidden",
+      "row": 716,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1806f8640",
+      "level": "L2",
+      "note": "[L2] 0x1806f8640 So 1023 sau pow mũ 0.75 (e249e0), phân mode 1/2 và vtkPointSet. Lỗi Unknown cell type có đường log riêng."
+    },
+    {
+      "shard": "hidden",
+      "row": 728,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1807c4d20",
+      "level": "L2",
+      "note": "[L2] 0x1807c4d20 Chặn thiếu shader program và program chưa bind khi thêm attribute, hai lỗi có thông báo riêng cùng trả 0."
+    },
+    {
+      "shard": "hidden",
+      "row": 731,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140079f40",
+      "level": "L3",
+      "note": "[L3] 0x140079f40 Kernel float phân param2<128, <1 và 4n<32000. Duyệt khối 64 và đuôi, đích += param7·tích vô hướng."
+    },
+    {
+      "shard": "hidden",
+      "row": 732,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400a5af0",
+      "level": "L2",
+      "note": "[L2] 0x1400a5af0 OpenMesh TriMesh_ArrayKernelT float, bỏ tập rỗng, nhánh khi số record 16 byte vượt 150. Không gán 150 cho ICP."
+    },
+    {
+      "shard": "hidden",
+      "row": 734,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400813d0",
+      "level": "L3",
+      "note": "[L3] 0x1400813d0 Kernel double phân param2<128 và 8n<32000. Vòng khối 32 theo chiều thứ nhất rồi đuôi, cộng tích đã scale vào đích."
+    },
+    {
+      "shard": "hidden",
+      "row": 735,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140124ce0",
+      "level": "L2",
+      "note": "[L2] 0x140124ce0 Từ 124bd0, kiểm các phần tử cuối khác 0. Nhánh 2n>32 dùng vùng lớn hơn, gộp qua 105450 trước trả mã dấu."
+    },
+    {
+      "shard": "hidden",
+      "row": 736,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140129700",
+      "level": "L2",
+      "note": "[L2] 0x140129700 Từ 1295f0, độ dài nhân đôi so 32 riêng từng dãy. Đuôi khác 0 mới tiếp tục nhánh ghép số hạng qua 105450."
+    },
+    {
+      "shard": "hidden",
+      "row": 737,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14012dc70",
+      "level": "L2",
+      "note": "[L2] 0x14012dc70 Từ 12db60, guard hai đuôi local_2c78/2b78, cấp vùng tích dài khi 2n vượt 32, kết quả dùng chiều dài từ 105450."
+    },
+    {
+      "shard": "hidden",
+      "row": 738,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401334b0",
+      "level": "L2",
+      "note": "[L2] 0x1401334b0 Từ 1333d0, kiểm đuôi khác zero và cận 32 của từng dãy mở rộng. Nhánh gộp cuối qua 105450 trả mã thay vì độ dài."
+    },
+    {
+      "shard": "hidden",
+      "row": 740,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14020dd60",
+      "level": "L2",
+      "note": "[L2] 0x14020dd60 Từ 1da900 vòng ngoài tới local_2d8, vòng con chia trước và từ local_308. Nhân param6 với tổng đã cộng số hiệu chỉnh."
+    },
+    {
+      "shard": "hidden",
+      "row": 741,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180105670",
+      "level": "L2",
+      "note": "[L2] 0x180105670 Kiểm số tuple và transform +150 rồi Cut With Cylinder. Vòng duyệt tách số điểm tổng và bên trong. e231b8=100 là hệ số theo vector."
+    },
+    {
+      "shard": "hidden",
+      "row": 742,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401b94f0",
+      "level": "L2",
+      "note": "[L2] 0x1401b94f0 Tách đoạn <24 và <129, cờ param5 quyết định nhánh sớm. Hai phần sau chia đều có kiểm >23 và >128 trước gọi đệ quy."
+    },
+    {
+      "shard": "hidden",
+      "row": 746,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1800ade10",
+      "level": "L2",
+      "note": "[L2] 0x1800ade10 Kiểm số phần tử so 1023, mode 2 kiểm vtkPointSet, các nhánh dưới kiểm vtkPolyData riêng. Dùng pow mũ 0.75."
+    },
+    {
+      "shard": "hidden",
+      "row": 749,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18076e5b0",
+      "level": "L2",
+      "note": "[L2] 0x18076e5b0 Nếu nhiều request chỉ xử lý request đầu, cảnh báo khi bộ đếm sau tăng còn <10. Sau vòng có nhánh lỗi trả 0."
+    },
+    {
+      "shard": "hidden",
+      "row": 756,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400c8560",
+      "level": "L2",
+      "note": "[L2] 0x1400c8560 Nếu vector +d0/+d8 không rỗng thì kiểm i+1 trước lấy cặp, tăng buffer khi chạm end và chặn tràn max 1555555555555555."
+    },
+    {
+      "shard": "hidden",
+      "row": 759,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14016ef20",
+      "level": "L2",
+      "note": "[L2] 0x14016ef20 Đọc bằng stringstream từ 16e440, có nhánh báo Error in file format theo colorType. Không suy mọi dòng hợp lệ từ return 1 cuối."
+    },
+    {
+      "shard": "hidden",
+      "row": 767,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180992050",
+      "level": "L2",
+      "note": "[L2] 0x180992050 Kiểm trạng thái trước cast vtkPolyData. Khi local_1e8 có dữ liệu mới vào đường duyệt, có mask e231c0 bỏ dấu."
+    },
+    {
+      "shard": "hidden",
+      "row": 776,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180955530",
+      "level": "L3",
+      "note": "[L3] 0x180955530 Tăng số màu thêm 2, nếu vượt 0x10002 thì thay bằng 8192. Bước theo span/(n−2), có nhánh báo không thể tô màu bằng bit array."
+    },
+    {
+      "shard": "hidden",
+      "row": 782,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1809b8db0",
+      "level": "L2",
+      "note": "[L2] 0x1809b8db0 Dispatcher kiểm vtkStructuredGrid và vtkImageData, nhánh sau thêm vtkRectilinearGrid, còn lại có chẩn đoán kiểu dữ liệu."
+    },
+    {
+      "shard": "hidden",
+      "row": 783,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1809b9b10",
+      "level": "L2",
+      "note": "[L2] 0x1809b9b10 Cùng thứ tự thử grid/image như 9b8db0. Sau kiểm structured còn rẽ theo rectilinear, không suy hỗ trợ polydata từ wrapper."
+    },
+    {
+      "shard": "hidden",
+      "row": 790,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1804eb720",
+      "level": "L2",
+      "note": "[L2] 0x1804eb720 GenerateRepresentation gặp +12 (index qword) null thì log empty tree hoặc trả thẳng nếu tắt log. Kiểm tham số mức dương riêng."
+    },
+    {
+      "shard": "hidden",
+      "row": 792,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401238a0",
+      "level": "L2",
+      "note": "[L2] 0x1401238a0 Từ 1236f0 kiểm đuôi hai dãy local_2288/2188 khác 0 trước nhánh mở rộng. 2n>32 dùng vùng riêng, gộp 105450."
+    },
+    {
+      "shard": "hidden",
+      "row": 793,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14012c830",
+      "level": "L2",
+      "note": "[L2] 0x14012c830 Từ 12c680 kiểm đuôi khác 0 theo hai chiều dài riêng, so 32 với số hạng nhân đôi. Dùng độ dài đầu ra 105450 để xét kết quả."
+    },
+    {
+      "shard": "hidden",
+      "row": 794,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140132090",
+      "level": "L2",
+      "note": "[L2] 0x140132090 Từ 131ee0 đi chuỗi mở rộng chỉ khi cả hai đuôi khác 0. Phân vùng nhỏ/lớn tại 2n>32, gộp qua 105450 trước mã trả."
+    },
+    {
+      "shard": "hidden",
+      "row": 808,
+      "batch": 10,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1804f08d0",
+      "level": "L2",
+      "note": "[L2] 0x1804f08d0 Trừ selections kiểm cùng kiểu +5c và cùng 1 component +68, có nhánh mã 12, nhiều component báo lỗi riêng."
+    },
+    {
+      "shard": "hidden",
+      "row": 810,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1804638e0",
+      "level": "L2",
+      "note": "[L2] 0x1804638e0 Spline kiểm các con trỏ [16,17 hex], thiếu báo lỗi. Sau kiểm đầu vào nhánh count<2 trả 1 và phân cờ [1d] với [19] cho chuỗi dài."
+    },
+    {
+      "shard": "hidden",
+      "row": 812,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1804f15e0",
+      "level": "L2",
+      "note": "[L2] 0x1804f15e0 Union kiểm số array rồi tìm theo tên, từ chối thiếu counterpart, khác kiểu +5c hoặc khác số thành phần."
+    },
+    {
+      "shard": "hidden",
+      "row": 813,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140173810",
+      "level": "L2",
+      "note": "[L2] 0x140173810 Đường 002420 dựng chuỗi, khi còn dưới 2 byte thì 142210 tăng vùng. Kiểm dung lượng local_c0 trước nối, kết thúc nhóm bằng dấu ngoặc và hai chấm phẩy."
+    },
+    {
+      "shard": "hidden",
+      "row": 814,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1401744d0",
+      "level": "L2",
+      "note": "[L2] 0x1401744d0 Từ 002300, xét hai con trỏ khác nhau trước nối, kiểm phần trống 2 byte và độ dài cần thêm. Hậu tố 4 byte đóng nhóm như 173810."
+    },
+    {
+      "shard": "hidden",
+      "row": 818,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140166e30",
+      "level": "L2",
+      "note": "[L2] 0x140166e30 Reader STL qua stringstream kiểm facet normal độ dài 12 rồi so cả outer và OUTER, tách lỗi cú pháp khỏi đọc số."
+    },
+    {
+      "shard": "hidden",
+      "row": 826,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18075df60",
+      "level": "L2",
+      "note": "[L2] 0x18075df60 Kiểm slot [27 hex], mode [25]=1, duyệt theo [18] và phân >1. Có nhánh Sanity check failed và Unexpected DataSet type."
+    },
+    {
+      "shard": "hidden",
+      "row": 829,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400956e0",
+      "level": "L2",
+      "note": "[L2] 0x1400956e0 Khi kích thước bình phương khác 0 duyệt cây và kiểm cả chỉ số đỉnh và edge, báo lỗi FastTrimesh::vert và triEdgeID riêng."
+    },
+    {
+      "shard": "hidden",
+      "row": 835,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180804dd0",
+      "level": "L2",
+      "note": "[L2] 0x180804dd0 Dựng SSAO từ depth, normal và position. Trong shader lặp theo kernelSize, nhánh build lỗi có cảnh báo trước bind texture."
+    },
+    {
+      "shard": "hidden",
+      "row": 840,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1801177d0",
+      "level": "L2",
+      "note": "[L2] 0x1801177d0 Tách danh sách chia sẻ khi >1, duyệt tới local_f8, tạo Temp và có đường Mesh Clean. Không suy ngưỡng làm sạch từ tên."
+    },
+    {
+      "shard": "hidden",
+      "row": 852,
+      "batch": 7,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140161e40",
+      "level": "L2",
+      "note": "[L2] 0x140161e40 Writer kiểm bit 1 từng lượt ghi 4 byte. Bit 4 của options +40 mở thêm nhóm ghi, kết thúc trả 1."
+    },
+    {
+      "shard": "hidden",
+      "row": 868,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140024ca0",
+      "level": "L2",
+      "note": "[L2] 0x140024ca0 Guard hằng π/180, cộng bình phương thành phần. Khi danh sách không rỗng so hai double để cập nhật, dọn từng vùng tạm khác null."
+    },
+    {
+      "shard": "hidden",
+      "row": 880,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18098c3d0",
+      "level": "L2",
+      "note": "[L2] 0x18098c3d0 Duyệt tới NUL, log lỗi lấy text metrics. Kiểm riêng cận trái/phải và hai cận dọc qua bốn so sánh trước đặt kích thước."
+    },
+    {
+      "shard": "hidden",
+      "row": 886,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400e0ee0",
+      "level": "L2",
+      "note": "[L2] 0x1400e0ee0 Nhánh căn hàng kiểm 3 bit thấp rồi tách đoạn chính và phần dư. Hệ số nhân tính 1−*param3 (2cf7d0)."
+    },
+    {
+      "shard": "hidden",
+      "row": 888,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1802886b0",
+      "level": "L2",
+      "note": "[L2] 0x1802886b0 Phân kiểu scalar, báo Unknown scalar type cho kiểu lạ, vòng lặp có nhận giới hạn cuối local_11c≤local_f8."
+    },
+    {
+      "shard": "hidden",
+      "row": 892,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18012f3b0",
+      "level": "L2",
+      "note": "[L2] 0x18012f3b0 Ép kiểu xCustomAbutmentConnectionWidget, kiểm polydata trước hai bước Simplify. Boolean có nhiều nhánh quanh bước Apply minimal thickness."
+    },
+    {
+      "shard": "hidden",
+      "row": 893,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180119c30",
+      "level": "L2",
+      "note": "[L2] 0x180119c30 Chỉ khi HasPointsPolys mới đi Protection Offset và hai lượt Mesh Simplify. Min. Thickness có chỉ báo phân hai bước."
+    },
+    {
+      "shard": "hidden",
+      "row": 896,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400e1a70",
+      "level": "L2",
+      "note": "[L2] 0x1400e1a70 Kiểm chia hết cho 8 và parity chỉ số double. Khi count dương xử lý cả phần dư. Trọng số 1−double(*param3)."
+    },
+    {
+      "shard": "hidden",
+      "row": 898,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18095cd80",
+      "level": "L2",
+      "note": "[L2] 0x18095cd80 So dung lượng [20 hex] trước lấy mảng texture coordinate. Thiếu array có nhánh log riêng, không suy lỗi hình học."
+    },
+    {
+      "shard": "hidden",
+      "row": 912,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400c1180",
+      "level": "L2",
+      "note": "[L2] 0x1400c1180 So với +128/+108, rẽ theo danh sách stride 24 rỗng. Khi +98 khác 0 thử bit qua +80 theo word i>>5."
+    },
+    {
+      "shard": "hidden",
+      "row": 913,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1806f6680",
+      "level": "L2",
+      "note": "[L2] 0x1806f6680 pow mũ 0.75 rồi so 1023, mode 2 xét vtkPointSet, loại mode khác 0/1 ở nhánh tiếp, kiểm [20 hex] trước dựng tiếp."
+    },
+    {
+      "shard": "hidden",
+      "row": 919,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400e4900",
+      "level": "L2",
+      "note": "[L2] 0x1400e4900 Từ e38a0, căn hàng theo 8 và parity trước hai vòng, dùng 1−*param3, có nhánh riêng khi cờ thứ hai tắt."
+    },
+    {
+      "shard": "hidden",
+      "row": 922,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180848120",
+      "level": "L2",
+      "note": "[L2] 0x180848120 STL ASCII mở output rồi ghi solid, duyệt khi số phần tử dương, dừng khi chạm +60, xét riêng cờ param4+60."
+    },
+    {
+      "shard": "hidden",
+      "row": 925,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14006a300",
+      "level": "L2",
+      "note": "[L2] 0x14006a300 Từ 065c50 mask SIMD rồi lấy max bằng vmaxps. Xét nhóm 4 và đuôi, cờ +5b..5e điều khiển tính các khối."
+    },
+    {
+      "shard": "hidden",
+      "row": 926,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400717b0",
+      "level": "L2",
+      "note": "[L2] 0x1400717b0 Đường SVD 06d5c0 khởi tạo 3×3 bằng 073290, reduce max bằng SIMD, xử lý nhóm 4 trước đuôi rồi xét riêng cờ +5b..5e."
+    },
+    {
+      "shard": "hidden",
+      "row": 943,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14016fdb0",
+      "level": "L2",
+      "note": "[L2] 0x14016fdb0 Vòng đọc từ 16e440 dừng theo cờ lỗi, so các bit 4/5 tại +48 với tập tùy chọn +90 gồm cả bit 12 trước nhận trường."
+    },
+    {
+      "shard": "hidden",
+      "row": 952,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140122660",
+      "level": "L2",
+      "note": "[L2] 0x140122660 Từ 1223f0, đuôi cuối khác 0 mới nhân qua 1057a0 với param8. Tích cần 2n hoặc tổng chiều dài >64 đi nhánh cấp vùng lớn."
+    },
+    {
+      "shard": "hidden",
+      "row": 953,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140130e50",
+      "level": "L2",
+      "note": "[L2] 0x140130e50 Caller 130be0 kiểm đuôi và cận 0x40 cho ba lần nhân đôi lẫn tổng hai dãy. Độ dài từ 1057a0 tham gia nhánh gộp."
+    },
+    {
+      "shard": "hidden",
+      "row": 959,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180131a60",
+      "level": "L2",
+      "note": "[L2] 0x180131a60 Xét +e8, +100 và trạng thái đối tượng +188 trước xử lý. Kiểm polydata khác null và qua các bước Boolean, Mesh Simplify."
+    },
+    {
+      "shard": "hidden",
+      "row": 960,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1808040e0",
+      "level": "L2",
+      "note": "[L2] 0x1808040e0 Nhánh shader combine SSAO chọn lấy mẫu trực tiếp hoặc lọc lân cận. RGB nhân ao, giữ alpha và ghi depth, log nếu build lỗi."
+    },
+    {
+      "shard": "hidden",
+      "row": 968,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18049e8f0",
+      "level": "L2",
+      "note": "[L2] 0x18049e8f0 Duyệt point array, số tuple dưới số điểm có lỗi trả 1. Trên số điểm xét cờ log riêng, hết vòng bình thường trả 0."
+    },
+    {
+      "shard": "hidden",
+      "row": 969,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14000df60",
+      "level": "L2",
+      "note": "[L2] 0x14000df60 OpenMesh mutable appendMeshellProperty xử lý Scale<float> theo vertex và InitialBoundaryEdge theo edge. Xét cờ local_44 và handle≥0 trước gắn."
+    },
+    {
+      "shard": "hidden",
+      "row": 970,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400a83d0",
+      "level": "L2",
+      "note": "[L2] 0x1400a83d0 Đường mesh const cũng phân vertex Scale và edge InitialBoundaryEdge, mỗi property kiểm cờ và handle âm riêng, không mặc định có cả hai."
+    },
+    {
+      "shard": "hidden",
+      "row": 972,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400f7d30",
+      "level": "L2",
+      "note": "[L2] 0x1400f7d30 Dựng CFStreamAppender với chuỗi chọn vùng theo capacity>15. Ghi Logging enabled for pid và nối thông tin qua QString, không phải metric."
+    },
+    {
+      "shard": "hidden",
+      "row": 980,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14009a210",
+      "level": "L2",
+      "note": "[L2] 0x14009a210 Kiểm index trước lấy đối tượng, khi mã đầu=3 còn kiểm mã phần tử kia bằng 3 mới đi nhánh chuyên biệt 105220."
+    },
+    {
+      "shard": "hidden",
+      "row": 981,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140106ad0",
+      "level": "L2",
+      "note": "[L2] 0x140106ad0 Tích dãy hai phần tử qua 105740, kiểm từng tổng chiều dài và chiều dài nhân đôi, chuyển vùng khi vượt 128."
+    },
+    {
+      "shard": "hidden",
+      "row": 983,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400bf8d0",
+      "level": "L2",
+      "note": "[L2] 0x1400bf8d0 Nếu dãy local_238 không rỗng kiểm id trước đọc. Tách cờ byte −38 và nhánh dưới 4, trả sớm khi buffer null."
+    },
+    {
+      "shard": "hidden",
+      "row": 990,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!18083ea50",
+      "level": "L2",
+      "note": "[L2] 0x18083ea50 Kiểm null cả param2 và param3, báo Wrong parameters. Trường hợp mã 4 đi nhánh riêng rồi duyệt chuỗi tới NUL."
+    },
+    {
+      "shard": "hidden",
+      "row": 991,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140168520",
+      "level": "L2",
+      "note": "[L2] 0x140168520 Writer từ 168340 kiểm options +40 bit 12, 4, 5. Nhánh bit 11 và 6 quyết định các trường trong vòng ghi."
+    },
+    {
+      "shard": "hidden",
+      "row": 999,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400da2e0",
+      "level": "L2",
+      "note": "[L2] 0x1400da2e0 Từ 0d9430 dựng OpenMesh TriMesh float, lỗi đầu dọn TriConnectivity trả 1. Xét cờ param5, kiểm bounds stride 32 và thuộc tính 3 thành phần."
+    },
+    {
+      "shard": "hidden",
+      "row": 1002,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400f9970",
+      "level": "L2",
+      "note": "[L2] 0x1400f9970 Đường chẩn đoán tách mã 0/9 rồi thử dbghelp.dll. Chỉ tra StackWalk64 khi module hợp lệ, không tham gia tính tọa độ."
+    },
+    {
+      "shard": "hidden",
+      "row": 1018,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140094c80",
+      "level": "L2",
+      "note": "[L2] 0x140094c80 Cây param3 không rỗng mới duyệt, kiểm vector con trỏ trước xử lý, báo Failed FastTrimesh::vert khi lấy đỉnh lỗi."
+    },
+    {
+      "shard": "hidden",
+      "row": 1032,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!1807b96f0",
+      "level": "L2",
+      "note": "[L2] 0x1807b96f0 Lưu trạng thái OpenGL vào phần tử chỉ theo (size−1)&(offset+count−1), đọc 0xc22 bốn float và 0xb73,0xb74 riêng. Cuối kiểm heap trước free."
+    },
+    {
+      "shard": "hidden",
+      "row": 1035,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140136390",
+      "level": "L2",
+      "note": "[L2] 0x140136390 Khi dấu 1063c0 chưa quyết định xét bốn số dư bằng 0, cần tinh chỉnh tiếp thì gộp ba lượt 105d10 để lấy dấu."
+    },
+    {
+      "shard": "hidden",
+      "row": 1046,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14007d100",
+      "level": "L2",
+      "note": "[L2] 0x14007d100 Từ 082330 kiểm TLS và kích thước trước cấp. Phân size<0x20001 và biên cộng 31, gọi 07db10 theo từng khối."
+    },
+    {
+      "shard": "hidden",
+      "row": 1047,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180132550",
+      "level": "L2",
+      "note": "[L2] 0x180132550 Sau cast widget, nếu thiếu hoặc 0d4340 false đòi closed intersection curve. Nếu tạo thất bại và +198 rỗng báo lỗi wizard riêng."
+    },
+    {
+      "shard": "hidden",
+      "row": 1055,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140168fb0",
+      "level": "L2",
+      "note": "[L2] 0x140168fb0 Writer từ 168340 lặp qua record theo tùy chọn bit 4/5/12, trong nhánh bit 9 kiểm tiếp 11 và 12 trước ghi."
+    },
+    {
+      "shard": "hidden",
+      "row": 1058,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400f0280",
+      "level": "L2",
+      "note": "[L2] 0x1400f0280 Từ 0ef730 kiểm +f8 trước đọc bitset +e0, sau nhánh âm xét đồng thời hai bit thấp bằng 0 rồi ghi map int."
+    },
+    {
+      "shard": "hidden",
+      "row": 1060,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400f0c80",
+      "level": "L2",
+      "note": "[L2] 0x1400f0c80 Từ 0efcc0 cũng kiểm +f8 nhưng nhánh không âm xét bit 1 tắt HOẶC bit 0 bật, còn guard tránh nhận sai tổ hợp hai bit."
+    },
+    {
+      "shard": "hidden",
+      "row": 1063,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!14016d4d0",
+      "level": "L2",
+      "note": "[L2] 0x14016d4d0 Đọc token tọa độ texture, báo lỗi khi ngoài trường hợp một tọa độ 2D hoặc 3D cho mỗi vertex, có cảnh báo stream đọc lỗi."
+    },
+    {
+      "shard": "hidden",
+      "row": 1066,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!1400c6460",
+      "level": "L2",
+      "note": "[L2] 0x1400c6460 Từ 0b4640 bỏ dãy rỗng, kiểm +f8 và bitset +e0. Nhánh id âm hoặc một trong hai bit thấp bật phân biệt trước ghi buffer."
+    },
+    {
+      "shard": "hidden",
+      "row": 1069,
+      "batch": 11,
+      "key": "BSP_CAD.dll_0A36E0CD3BAC!180272a60",
+      "level": "L2",
+      "note": "[L2] 0x180272a60 Có widget và tài liệu mới duyệt dãy. Khi mode từ 1ef6a0 bằng 7 đi Initialize/Remove protected area, kiểm polydata trước tiếp tục."
+    },
+    {
+      "shard": "hidden",
+      "row": 1073,
+      "batch": 8,
+      "key": "BSPWorker.exe_C0CF729C7B3A!140028840",
+      "level": "L2",
+      "note": "[L2] 0x140028840 Từ 024ca0 kiểm null và handle +b8 âm khi lập iterator, so cả mesh và index cuối. Ghi index vào slot theo mask 3 có kiểm cận."
+    }
+  ]
+}
