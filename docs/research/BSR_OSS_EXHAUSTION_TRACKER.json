@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_at": "2026-12-12",
+  "updated_at": "2026-12-13",
   "purpose": "Complete 100% tracker covering all 18 technical categories in BSR coverage_manifest.md and all 13 cloned OSS repositories in opensource/. No agent or Lead may claim full extraction while any item remains OPEN.",
   "items": [
     {
@@ -65,6 +65,7 @@
       ],
       "status": "DECODED_L3",
       "note": "Covers MPR/CPR slicing along implant axis, compressed DICOM (J2K/RLE) and 4-up matrix management.",
+      "supplemental_evidence_r28": "docs/research/R-28_exhaust_tail_part1.md — BP 140a893a0 signed arc inversion, 140dcc3b0 spacing and 14121c390 packed buffer lengths.",
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Follow GDCM buffer/codec dispatch and shared implant frame. Use BSP 0x140638850 for scene management. PartitionedMatrixView belongs to Ceres.",
       "ported_to": "Proposed: R-04, A10-02, A11-17, A11-23"
@@ -82,6 +83,7 @@
       ],
       "status": "DECODED_L3",
       "note": "Extract schema/workflow rules only (no proprietary catalog copying) vs ivn/catalog.py & ivn/bite.py.",
+      "supplemental_evidence_r28": "docs/research/R-28_exhaust_tail_part1.md — BP 140276740 and 140271260 distinguish manager policy, persisted checkbox and per-implant state.",
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Transfer conditional steps, single/dual bite validation and versioned kit relations only. Exclude proprietary records and assets.",
       "ported_to": "Proposed: A5-02, K3, A3-05, K13"
@@ -127,6 +129,7 @@
       ],
       "status": "DECODED_L3",
       "note": "Cross-check against ivn/ios_close.py, ivn/mesh_ops.py, ivn/mesh_decimate.py.",
+      "supplemental_evidence_r28": "docs/research/R-28_exhaust_tail_part1.md — BP UniformRemesherT 14093f710 and 14093f630 compare squared edge lengths. SP 14087d8c0 compares squared projected distances.",
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Trace tooth boundaries to 0x140302f90. Retain independent topology and intersection checks beyond VTK edge incidence. Keep quadric units distinct.",
       "ported_to": "Proposed: K9, K18, A11-10"
