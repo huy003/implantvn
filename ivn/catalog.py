@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ class CatalogItem:
     length_mm: float
     kind: str
     platform: str
+    apex_diameter_mm: float | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("manufacturer", "model", "ref", "kind", "platform"):
@@ -54,6 +56,8 @@ class CatalogItem:
             if stripped != value:
                 object.__setattr__(self, field_name, stripped)
 
+        if self.apex_diameter_mm is not None:
+            _dimension(self.apex_diameter_mm, "apex_diameter_mm")
         for field_name in ("diameter_mm", "length_mm"):
             value = getattr(self, field_name)
             if (
@@ -122,6 +126,7 @@ def _read_and_validate_raw_catalog(path: str | os.PathLike[str]) -> tuple[dict[s
                 length_mm=entry["length_mm"],
                 kind=entry["kind"],
                 platform=entry["platform"],
+                apex_diameter_mm=entry.get("apex_diameter_mm"),
             )
         except CatalogError as exc:
             raise CatalogError(f"Item #{idx} không hợp lệ: {exc}") from exc
@@ -147,3 +152,216 @@ def load_catalog_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Nạp phần metadata của catalog sau khi đã xác thực toàn bộ file fail-closed."""
     metadata, _ = _read_and_validate_raw_catalog(path)
     return metadata
+
+
+def _identifier(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _dimension(value: Any, field: str) -> None:
+    if type(value) not in (int, float) or abs(value) > sys.float_info.max or not math.isfinite(value):
+        raise CatalogError(f"{field}: cần số hữu hạn")
+    if field in ("angle_deg", "offset_mm"):
+        return
+    if value < 0 or (value == 0 and field != "handle_length_mm"):
+        raise CatalogError(f"{field}: kích thước không hợp lệ")
+
+
+@dataclass(frozen=True)
+class HandpiecePreset:
+    """Sourced short/long settings, never the working lengths or depth of a drill."""
+
+    ref: str
+    kit_ref: str
+    short_mm: float
+    long_mm: float
+    source: str
+
+    def __post_init__(self) -> None:
+        if not all(_identifier(v) for v in (self.ref, self.kit_ref, self.source)):
+            raise CatalogError("Thiếu mã tay khoan, kit hoặc nguồn")
+        _dimension(self.short_mm, "short_mm")
+        _dimension(self.long_mm, "long_mm")
+        if self.short_mm >= self.long_mm:
+            raise CatalogError("Tay khoan cần short_mm < long_mm")
+
+
+@dataclass(frozen=True)
+class CatalogDifference:
+    index: int | None
+    component: str
+    catalog_ref: str | None
+    field: str
+    saved: Any
+    current: Any
+
+
+@dataclass(frozen=True)
+class ReviewedImplant:
+    ref: str
+    diameter_mm: float  # platform / occlusal
+    apex_diameter_mm: float
+    length_mm: float
+
+    def matches(self, plan: Any) -> bool:
+        return (self.ref, self.diameter_mm, self.length_mm) == (
+            plan.catalog_ref, plan.diameter_mm, plan.length_mm
+        )
+
+
+@dataclass(frozen=True)
+class ReviewedSleeve:
+    ref: str
+    dimensions: tuple[float, ...]
+    lip: tuple[float, float] | None
+
+
+@dataclass(frozen=True)
+class CatalogReview:
+    """Immutable values from the saved plan, usable only after exact comparison."""
+
+    catalog_version: str
+    differences: tuple[CatalogDifference, ...]
+    implants: tuple[ReviewedImplant, ...]
+    sleeves: tuple[ReviewedSleeve, ...]
+    kit_ref: str | None
+    handpiece: HandpiecePreset | None
+
+    def require_match(self) -> None:
+        if self.differences:
+            fields = ", ".join(f"{d.component}[{d.index}].{d.field}" for d in self.differences)
+            raise CatalogError(f"Không xác minh được catalog: {fields}")
+        if not self.implants:
+            raise CatalogError("Thiếu implant trong plan")
+
+    def implant_for(self, plan: Any) -> ReviewedImplant:
+        self.require_match()
+        for item in self.implants:
+            if item.matches(plan):
+                return item
+        raise CatalogError("Implant không khớp catalog_ref hoặc kích thước đã lưu")
+
+
+_COMPONENT_FIELDS = {
+    "implant": ("diameter_mm", "apex_diameter_mm", "length_mm"),
+    "scanbody": ("diameter_mm", "length_mm", "offset_mm"),
+    "sleeve": ("inner_diameter_mm", "outer_diameter_mm", "height_mm", "offset_mm"),
+    "abutment": ("diameter_mm", "length_mm", "angle_deg"),
+    "pin": ("diameter_mm", "length_mm", "handle_length_mm"),
+}
+
+
+def _index_catalog(catalog: dict) -> dict:
+    lookup = {}
+    for group in ("items", "components"):
+        entries = catalog.get(group, [])
+        if not isinstance(entries, list):
+            raise CatalogError(f"catalog.{group} phải là danh sách")
+        for item in entries:
+            if not isinstance(item, dict):
+                raise CatalogError("Mục catalog không hợp lệ")
+            kind = item.get("component", "implant" if group == "items" else None)
+            if group == "items" and kind != "implant":
+                raise CatalogError("catalog.items chỉ chứa implant")
+            ref = item.get("ref")
+            if not _identifier(kind) or kind not in _COMPONENT_FIELDS or not _identifier(ref) or (kind, ref) in lookup:
+                raise CatalogError("Loại hoặc ref catalog không hợp lệ hoặc trùng")
+            lookup[kind, ref] = item
+    return lookup
+
+
+def _equal_dimension(old: Any, new: Any, field: str) -> bool:
+    try:
+        _dimension(old, field)
+        _dimension(new, field)
+    except CatalogError:
+        return False
+    return old == new
+
+
+def _compare_flange(saved: dict, current: dict, index: int, problems: list) -> tuple[float, float] | None:
+    """Compare the physical flange independently from the display setting."""
+    ref = saved["catalog_ref"]
+    old, new = saved.get("lip"), current.get("lip")
+    if old is None and new is None:
+        return None
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        problems.append(CatalogDifference(index, "sleeve", ref, "lip", old, new))
+        return None
+    before = len(problems)
+    for name in ("diameter_mm", "height_mm"):
+        a, b = old.get(name), new.get(name)
+        if not _equal_dimension(a, b, name):
+            problems.append(CatalogDifference(index, "sleeve", ref, "lip." + name, a, b))
+    if before == len(problems):
+        return old["diameter_mm"], old["height_mm"]
+    return None
+
+
+def review_catalog(plan: dict, catalog: dict) -> CatalogReview:
+    """Compare saved components in plan order, without editing either document.
+
+    The mm catalog has implant 'items' and optional accessory 'components' keyed
+    by (component, ref). The plan uses 'components' with catalog_ref instead.
+    Project schema <=10 did not persist the neck. Never infer it from a new
+    catalog for downstream geometry.
+    """
+    if not isinstance(plan, dict) or not isinstance(catalog, dict):
+        raise CatalogError("Plan và catalog phải là object")
+    problems = []
+    version = plan.get("catalog_version")
+    if not _identifier(version) or version != catalog.get("catalog_version"):
+        problems.append(CatalogDifference(None, "plan", None, "catalog_version",
+                                          version, catalog.get("catalog_version")))
+    if catalog.get("units") != "mm" or plan.get("units") != "mm":
+        problems.append(CatalogDifference(None, "plan", None, "units", plan.get("units"), catalog.get("units")))
+    schema = plan.get("schema_version")
+    if type(schema) is not int or schema < 1:
+        raise CatalogError("Thiếu schema_version của plan")
+    lookup = _index_catalog(catalog)
+    components = plan.get("components")
+    if not isinstance(components, list) or not components:
+        raise CatalogError("Thiếu components trong plan")
+    implants, sleeves = [], []
+    for i, saved in enumerate(components):
+        if not isinstance(saved, dict):
+            raise CatalogError(f"components[{i}] không hợp lệ")
+        kind, ref = saved.get("component"), saved.get("catalog_ref")
+        if not _identifier(kind) or kind not in _COMPONENT_FIELDS:
+            raise CatalogError(f"components[{i}].component không hợp lệ")
+        if not _identifier(ref) or (kind, ref) not in lookup:
+            field = "catalog_ref" if not _identifier(ref) else "catalog_item"
+            problems.append(CatalogDifference(i, kind, ref, field, ref, None))
+            continue
+        current = lookup[kind, ref]
+        before = len(problems)
+        for field in _COMPONENT_FIELDS[kind]:
+            old, new = saved.get(field), current.get(field)
+            if kind == "implant" and field == "diameter_mm" and schema <= 10 and field not in saved:
+                # Missing neck in legacy projects is not evidence of a changed size.
+                problems.append(CatalogDifference(i, kind, ref, "unverified_neck", None, new))
+                continue
+            if not _equal_dimension(old, new, field):
+                problems.append(CatalogDifference(i, kind, ref, field, old, new))
+        if kind == "sleeve":
+            lip = _compare_flange(saved, current, i, problems)
+        if before != len(problems):
+            continue
+        values = tuple(saved[f] for f in _COMPONENT_FIELDS[kind])
+        if kind == "implant":
+            implants.append(ReviewedImplant(ref, *values))
+        elif kind == "sleeve":
+            inner, outer, _, offset = values
+            if inner >= outer or offset < 0 or (lip is not None and lip[0] <= outer):
+                problems.append(CatalogDifference(i, kind, ref, "sleeve_geometry", values, None))
+            sleeves.append(ReviewedSleeve(ref, values, lip))
+
+    handpiece = None
+    if "handpiece" in plan or "kit_ref" in plan:
+        try:
+            handpiece = HandpiecePreset(**plan.get("handpiece", {}))
+            if handpiece.kit_ref != plan.get("kit_ref"):
+                raise CatalogError("Sai kit")
+        except (TypeError, CatalogError):
+            problems.append(CatalogDifference(None, "plan", None, "handpiece", plan.get("handpiece"), None))
+    return CatalogReview(version, tuple(problems), tuple(implants), tuple(sleeves), plan.get("kit_ref"), handpiece)

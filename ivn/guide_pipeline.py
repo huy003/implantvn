@@ -12,9 +12,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ivn import insertion, ios_close, ios_crop as ios_crop_mod, mesh_io
+from ivn.catalog import CatalogError, CatalogReview
 from ivn.decision.model import ImplantPlan
 from ivn.frames import FrameError, assert_rigid
-from ivn.guide import GuideError, SleeveSpec, place_sleeve
+from ivn.guide import (
+    DrillKitSpec, GuideError, LipHeight, SleeveSpec, check_catalog_guide, place_sleeve, resolve_sleeve,
+)
 from ivn.guide_body import FootprintSpec, SleeveSeatSpec, WindowSpec, clear_sdf_cache, default_opening_radius, seat_spec_bsr
 from ivn.guide_window import (
     REVIEW_STATUS_DRAFT,
@@ -55,6 +58,14 @@ class SleeveInput:
     plan: ImplantPlan
     sleeve: SleeveSpec
     seat: Optional[SleeveSeatSpec] = None
+    lip_height: Optional[LipHeight] = None
+    source: str = "explicit"
+
+    @classmethod
+    def from_records(cls, plan: ImplantPlan, *, saved: Optional[SleeveSpec], catalog: Optional[SleeveSpec],
+                     per_implant: bool, wall_mm: float, lip_height: Optional[LipHeight] = None) -> SleeveInput:
+        sleeve, source = resolve_sleeve(saved=saved, catalog=catalog, per_implant=per_implant, wall_mm=wall_mm)
+        return cls(plan, sleeve, lip_height=lip_height, source=source)
 
 
 @dataclass(frozen=True)
@@ -208,6 +219,8 @@ def run_guide_pipeline(
     *,
     footprint_points_lps: Any,
     sleeves: Sequence[SleeveInput],
+    catalog_review: Optional[CatalogReview] = None,
+    kit: Optional[DrillKitSpec] = None,
     settings: GuidePipelineSettings,
     output_dir: Path,
     insertion_direction: Optional[Sequence[float]] = None,
@@ -245,6 +258,13 @@ def run_guide_pipeline(
                 entry.seat is not None and not isinstance(entry.seat, SleeveSeatSpec)
             ):
                 raise GuidePipelineError("Cần SleeveSpec và thông số hốc SleeveSeatSpec nếu có")
+            if entry.lip_height is not None and not isinstance(entry.lip_height, LipHeight):
+                raise GuidePipelineError("Cần LipHeight")
+            if not isinstance(entry.plan, ImplantPlan):
+                raise GuidePipelineError("Cần ImplantPlan")
+        plans = tuple(s.plan for s in sleeves)
+        if catalog_review is not None or kit is not None or any(p.catalog_ref is not None for p in plans):
+            check_catalog_guide(catalog_review, plans, tuple(s.sleeve for s in sleeves), kit)
         placements = tuple(place_sleeve(s.plan, s.sleeve) for s in sleeves)
         if (insertion_direction is None) == (insertion_search is None):
             raise GuidePipelineError("Chọn một hướng lắp hoặc cấu hình tìm hướng lắp")
@@ -389,13 +409,22 @@ def run_guide_pipeline(
         }
         if extra_metadata:
             metadata.update(extra_metadata)
+        metadata["catalog_version"] = catalog_review.catalog_version if catalog_review else None
+        metadata["kit_ref"] = kit.kit_ref if kit else None
+        metadata["handpiece"] = asdict(kit.handpiece) if kit else None
+        metadata["sleeve_sources"] = [
+            {"catalog_ref": s.plan.catalog_ref, "source": s.source,
+             "sleeve_ref": catalog_review.sleeves[i].ref if catalog_review else None,
+             "lip_height": s.lip_height.to_dict() if s.lip_height else None,
+             "seat": asdict(s.seat) if s.seat else None} for i, s in enumerate(sleeves)
+        ]
         if extra_timings_s:
             timings.update({k: float(x) for k, x in extra_timings_s.items()})
         stage = "Xuất STL và metadata"
         if prepare_only:
             return PreparedGuide(guide, metadata)
         return _export(output_dir, guide, metadata, started)
-    except (GuideError, FrameError, MeshError, mesh_io.MeshIOError, ValueError, TypeError, OSError) as exc:
+    except (CatalogError, GuideError, FrameError, MeshError, mesh_io.MeshIOError, ValueError, TypeError, OSError) as exc:
         raise GuidePipelineError(f"{stage} — {exc}") from exc
     finally:
         clear_sdf_cache()
@@ -760,7 +789,7 @@ def sleeve_input_for_pose(pose_platform_lps: Any, pose_axis_lps: Any, diameter_m
                          shoulder_from_bottom_mm=params.seat_shoulder_mm)
     outer = seat.seat_diameter_mm + 2.0 * wall
     sleeve = SleeveSpec(params.sleeve_channel_mm, outer, params.sleeve_height_mm, tissue + params.sleeve_occlusal_gap_mm)
-    return SleeveInput(plan, sleeve, seat)
+    return SleeveInput(plan, sleeve, seat, source="research_stepped_seat")
 
 
 def bone_crest_height(mask: Any, affine_lps: Any, site: ArchSite, window_mm: float) -> float:
@@ -806,7 +835,7 @@ def research_sleeve_input(site: ArchSite, crest_h: float, occlusal_h: float, par
                          shoulder_from_bottom_mm=params.seat_shoulder_mm)
     outer = seat.seat_diameter_mm + 2.0 * wall          # thành ống >= sw_tube_wall (BSR): đạt cổng độ dày thân
     sleeve = SleeveSpec(params.sleeve_channel_mm, outer, params.sleeve_height_mm, tissue + params.sleeve_occlusal_gap_mm)
-    return SleeveInput(plan, sleeve, seat)
+    return SleeveInput(plan, sleeve, seat, source="research_stepped_seat")
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -822,6 +851,8 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
                         insertion_eps_mm: float = 0.05, spacing_mm: float = 0.23, site_params: Optional[ArchSiteParams] = None,
                         thin_opening: bool = True, iso_method: Optional[str] = None,
                         crop_preset_path: Optional[Path] = None, guide_preset_path: Optional[Path] = None,
+                        saved_input: Optional[SleeveInput] = None,
+                        catalog_review: Optional[CatalogReview] = None, kit: Optional[DrillKitSpec] = None,
                         prepare_only: bool = False) -> GuidePipelineResult | PreparedGuide:
     """Đường dựng máng từ pose implant của bác sĩ (``platform -> chóp`` = ``axis_lps``) + IOS ĐÃ ĐĂNG KÝ (LPS của CBCT) + điểm bề mặt răng CBCT.
 
@@ -838,12 +869,24 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
     V = np.asarray(vertices_lps, dtype=np.float64)
     F = np.asarray(faces, dtype=np.int64)
     try:
+        if saved_input is not None or catalog_review is not None or kit is not None:
+            if not isinstance(saved_input, SleeveInput) or not isinstance(saved_input.plan, ImplantPlan):
+                raise GuidePipelineError("Thiếu pose và sleeve đã lưu")
+            sleeve = saved_input
+            check_catalog_guide(catalog_review, (sleeve.plan,), (sleeve.sleeve,), kit)
+            # Saved poses are already normalized. A changed pose requires
+            # an explicit new selection before any IOS or CAD work.
+            if (not np.array_equal(sleeve.plan.platform_lps, platform_lps) or
+                    not np.array_equal(sleeve.plan.axis_lps, axis_lps) or
+                    (diameter_mm, length_mm) != (sleeve.plan.diameter_mm, sleeve.plan.length_mm)):
+                raise GuidePipelineError("Pose hoặc kích thước implant lệch plan đã lưu")
+        else:
+            sleeve = sleeve_input_for_pose(platform_lps, axis_lps, diameter_mm, length_mm, V, prm, guide_preset_path)
         up = occlusal_axis(teeth_points_lps, jaw)
         q_surface = axis_point_at_surface(platform_lps, axis_lps, V, prm)
         closure = close_research_scan(lambda u: site_from_pose(teeth_points_lps, prm, u, q_surface), up, V, F, shell_mm, prm,
                                       crop_preset_path=crop_preset_path)
-        sleeve = sleeve_input_for_pose(platform_lps, axis_lps, diameter_mm, length_mm, V, prm, guide_preset_path)
-    except (GuideError, FrameError, MeshError, ValueError) as exc:
+    except (CatalogError, GuideError, FrameError, MeshError, ValueError) as exc:
         if isinstance(exc, GuidePipelineError):
             raise
         raise GuidePipelineError(f"Chuẩn bị máng từ pose — {exc}") from exc
@@ -859,6 +902,7 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
     }
     return run_guide_pipeline(
         V, F, footprint_points_lps=closure.footprint_points_lps, sleeves=(sleeve,), settings=settings, output_dir=output_dir,
+        catalog_review=catalog_review, kit=kit,
         insertion_direction=tuple(-closure.site.up_lps), footprint_extension_mm=closure.extension_mm, iso_method=iso_method,
         prepared_scan=(closure.vertices, closure.faces, closure.report), extra_metadata=meta,
         extra_timings_s={"research_prepare": t_prep}, guide_preset_path=guide_preset_path, prepare_only=prepare_only,
