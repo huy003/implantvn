@@ -1,0 +1,87 @@
+{
+  "wp": "R-23",
+  "scope": "static_research_only",
+  "evidence_doc": "docs/research/R-23_p2_p3_exhaustion_l3.md",
+  "ivn_base": "31c8ae5",
+  "modules": {
+    "bp": "BlueSkyPlan.exe_7427C8405226",
+    "cad": "BSP_CAD.dll_0A36E0CD3BAC",
+    "sp": "Splint.exe_8B5BB9FCAD06"
+  },
+  "coverage": {
+    "shards_exhausted": true,
+    "unit": "manifest_key",
+    "class_evidence": "representative_method",
+    "batches": 59,
+    "shards_sha256": {
+      "R-23_P2_P3_cls_fn.jsonl": "892a5f221a85021caaf7ef3cd4f447e10918a78142318a5609792807691464fd",
+      "R-23_1hop_FUN_ge400.jsonl": "6ed5211b8c894dc87c987a71994999ec82e8772b7bb64c83b41fd1fbae350b24"
+    },
+    "p2_connected": {"total": 39, "l2": 28, "l3": 11},
+    "p3_classes": {"total": 249, "l2": 230, "l3": 19},
+    "p3_named_functions": {"total": 1233, "l2": 1229, "l3": 4},
+    "one_hop_functions": {"total": 1206, "l2": 1170, "l3": 36, "cad": 440, "sp": 766},
+    "total": 2727,
+    "l2": 2657,
+    "l3": 70,
+    "remaining": 0
+  },
+  "gaps": [
+    {
+      "id": "R-23-01",
+      "title": "Bộ lọc ứng viên đường hoàn tất phụ thuộc điểm bắt đầu",
+      "bsr": ["cad!180ca7df0", "cad!180ca9b00", "cad!180cae040", "cad!180caef40", "cad!180cab980", "cad!180cabbe0", "cad!180cac180"],
+      "evidence": "L > 20, N >= 8, s = floor(N/8). Với j = 0..7 chọn j*s. Mọi cặp không kề theo vòng cần d² >= L²/(8*pi²).",
+      "oss": ["DentCraft/crates/dentcraft-design/src/margin.rs:275-357,498,1503"],
+      "ivn": "ivn/margin_line.py:830-875,982-1018 dựng vòng quấn trục và kiểm tự cắt, chu vi cấu hình.",
+      "probe": {
+        "kind": "synthetic_formula_replay",
+        "geometry": "Bát giác đều R=4, chèn thêm hai điểm thẳng hàng ở 5% và 10% cạnh đầu.",
+        "perimeter": 24.49174,
+        "threshold": 2.756289,
+        "min_distance_start_0": 0.306147,
+        "min_distance_start_3": 5.656854,
+        "filter_start_0": false,
+        "filter_start_3": true
+      },
+      "action": "Giữ kiểm tra hình học IVN. Khi tái hiện BSR ghi chỉ số, cặp vi phạm và chu vi để giải thích khác biệt.",
+      "caveat": "Trượt một ứng viên có thể dẫn đến tìm tiếp. Chưa chạy binary BSR. Không chuyển 20 thành ngưỡng lâm sàng."
+    },
+    {
+      "id": "R-23-02",
+      "title": "Hai cách tìm đường cho hai điểm điều khiển",
+      "bsr": ["cad!180ca840a", "cad!180ca9f90", "cad!180cafcf0", "cad!180ca9b00", "cad!180cae040"],
+      "evidence": "BSP_AIF_UseHalfPathsApproach qua atoi, cờ khác 0 gọi 180ca9f90 với phạt cạnh x100 và đảo cặp. Cờ 0 gọi 180ca9b00, hai chỉ số trùng đi vào 180caef40.",
+      "oss": ["DentCraft/crates/dentcraft-design/src/margin.rs:280-350"],
+      "ivn": "ivn/margin_line.py:812-825,1189-1199 cấm đỉnh trong của đường đi khi tìm đường về và từ chối hai điểm snap trùng.",
+      "action": "Giữ bảo vệ vòng đơn. Kiểm chéo hai mốc trùng và hai đường chỉ chung đỉnh trong, ghi cờ BSR khi so.",
+      "caveat": "Không kết luận từ wrapper rằng mọi helper bên dưới cho phép chạm đỉnh."
+    },
+    {
+      "id": "R-23-03",
+      "title": "Undercut có nhánh dùng đối tượng seal",
+      "bsr": ["cad!180263bb0", "cad!18025fee0", "cad!18025fca0", "cad!1802600a0", "cad!18025ffb0"],
+      "evidence": "B<=A chọn -1f. Với p5 hiện diện, đối số của 1801c8e30 là d+max(0.1,h-d+0.1) theo float32, sau đó có 1801cf670 giữa hai lần biến đổi.",
+      "oss": ["DentCraft/crates/dentcraft-design/src/inner.rs:68-102,325-351"],
+      "ivn": "ivn/guide_body.py:1336-1344 dùng min tích lũy theo hướng chèn.",
+      "action": "Tách ca có và không có seal. Truy nguồn trường A, B, d, h trước khi cân nhắc đối chiếu với máng.",
+      "caveat": "Không suy đơn vị, ngưỡng lâm sàng hoặc quan hệ tương đương giữa mão, hàm giả và máng."
+    },
+    {
+      "id": "R-23-04",
+      "title": "STL binary có số mặt khai báo sai",
+      "bsr": ["cad!18084ca80"],
+      "evidence": "Vòng đọc lấy các bản ghi 50 byte nguyên vẹn đến khi fread không đủ, số khai báo tham gia cấp trước.",
+      "oss": ["DentCraft/crates/dentcraft-io/src/stl.rs:9-40"],
+      "ivn": "ivn/mesh_io.py:266-282 nhận dạng binary bằng 84+50*n. Probe một file đúng và năm file lệch kích thước hoặc số mặt cho kết quả dự kiến.",
+      "action": "Giữ kiểm tra chặt kích thước. Không tự sửa header hoặc bỏ qua phần dư.",
+      "caveat": "Chỉ xác nhận vòng đọc BSR, chưa xác nhận hành vi của cả importer."
+    }
+  ],
+  "verification": {
+    "synthetic_only": true,
+    "bsr_executed": false,
+    "real_cases_run": false,
+    "independent_review": "pending"
+  }
+}
