@@ -309,13 +309,21 @@ def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEv
     _require_config(config)
     points = _points(inner_wall_lps, "inner wall")
     outer = _mesh_query(outer_envelope_mesh, "outer envelope")
-    signed, _, _, triangles = outer.signed_distances_with_tri(points)
+    priority = None
+    if profile is not None:
+        if not isinstance(profile, ThicknessProfile):
+            raise CrownEvalError("Invalid thickness profile")
+        # For a fixed sample the ramp is constant and smoothstep is monotone.
+        # Select the most demanding normal, even for a thicker lateral wall.
+        axis = _unit_direction(profile.occlusal_direction_lps, "occlusal direction")
+        priority = outer.unit_normals @ axis
+        if _number(profile.wall_mm, "wall_mm") > _number(profile.occlusal_mm, "occlusal_mm"):
+            priority = -priority
+    signed, _, _, triangles = outer.signed_distances_with_tri(points, tie_priority=priority)
     signed = _array(signed, "wall distances", 1)
     if np.any(signed > 0):
         raise CrownEvalError("inner wall samples leave the outer envelope")
     required = config.min_wall_mm
     if profile is not None:
-        if not isinstance(profile, ThicknessProfile):
-            raise CrownEvalError("Invalid thickness profile")
         required = np.maximum(required, profile.targets(points, outer.unit_normals[triangles]))
     return WallThicknessAudit(float((-signed).min()), bool(np.any(-signed < required)))

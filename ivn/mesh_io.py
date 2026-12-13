@@ -555,7 +555,9 @@ def _parse_ply_binary(
                         faces_out.extend(_fan_triangulate(items))
                     offset += n_items * i_size
 
-    if offset != len(data) or vertices_out is None:
+    # Consume exactly the declared fields before accepting one line ending.
+    # Stripping first could remove a legitimate final byte of a binary index.
+    if vertices_out is None or data[offset:] not in (b"", b"\n", b"\r\n"):
         raise MeshIOError("Binary PLY payload differs from header")
     return _finalize_mesh(vertices_out, np.asarray(faces_out, dtype=np.int64))
 
@@ -725,7 +727,7 @@ def load_mesh(path: str | os.PathLike[str] | PurePath, *, strict=False) -> tuple
       ``v/vt/vn`` or ``v//vn`` syntax, negative 1-based indices, and polygon fan
       triangulation.
 
-    Mixed zero-area faces in raw PLY/OBJ are retained with a warning for QC.
+    Mixed zero-area faces in raw STL/PLY/OBJ are retained with a warning for QC.
     Set strict=True to reject any degenerate face. All-degenerate scans always fail.
     Returns ``(vertices, faces)`` with ``vertices`` of shape ``(N, 3)`` and
     dtype ``np.float64``, and ``faces`` of shape ``(M, 3)`` and dtype ``np.int64``.
@@ -737,10 +739,9 @@ def load_mesh(path: str | os.PathLike[str] | PurePath, *, strict=False) -> tuple
         raise MeshIOError(
             f"Unsupported mesh extension {resolved.suffix!r}; expected one of {sorted(SUPPORTED_EXTENSIONS)}"
         )
-    if ext == ".stl":
-        return _load_stl(resolved)
     try:
-        v, f = _load_ply(resolved) if ext == ".ply" else _load_obj(resolved)
+        loader = {".stl": _load_stl, ".ply": _load_ply, ".obj": _load_obj}[ext]
+        v, f = loader(resolved)
     except (OSError, ValueError, OverflowError) as exc:
         raise MeshIOError(f"Invalid mesh file: {exc}") from exc
     _check_indexed_faces(v, f, strict)

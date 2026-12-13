@@ -1,7 +1,4 @@
 """AUDIT-31: thanh tra độc lập A11-31 (RESEARCH ONLY, dữ liệu tổng hợp).
-
-Test thường = tính chất phải giữ. ``xfail(strict=True)`` = lưu ý M* trong docs/audit/AUDIT_A11_31.md;
-khi thợ sửa xong, XPASS sẽ báo để gỡ marker.
 """
 from dataclasses import replace
 
@@ -99,7 +96,6 @@ def test_mesh_truncated_or_all_degenerate_rejected(tmp_path, ext):
         load_mesh(path)
 
 
-@pytest.mark.xfail(strict=True, reason="M3: PLY nhị phân thừa 1 newline cuối bị từ chối (bản trước nhận)")
 def test_ply_trailing_newline_accepted(tmp_path):
     path = tmp_path / "a.ply"
     write_mesh(path, *CROWN)
@@ -107,7 +103,6 @@ def test_ply_trailing_newline_accepted(tmp_path):
     assert len(load_mesh(path)[1]) == len(CROWN[1])
 
 
-@pytest.mark.xfail(strict=True, reason="M4: strict=True không áp dụng cho STL")
 def test_stl_strict_rejects_degenerate(tmp_path):
     v = CROWN[0]
     triangles = v[CROWN[1]].tolist() + [[v[0], v[0], v[1]]]
@@ -143,7 +138,6 @@ def test_dentcraft_without_proposal_fails_closed(points):
         trace(v, f, points, dc_params())
 
 
-@pytest.mark.xfail(strict=True, reason="M2 (có từ trước): click mép mặt nhai trả vòng z=7, không phải bờ z=3")
 def test_occlusal_rim_click_does_not_return_wrong_loop():
     v, f = stump_with_shoulder(0.2, 144, aligned=True)
     try:
@@ -188,14 +182,12 @@ def test_static_analysis_without_settings_reports_penetration(tmp_path):
     assert result.mesial_contact is None and "collision" not in result.qc_reports
 
 
-@pytest.mark.xfail(strict=True, reason="M5: không có trần dời/co; co 80% bề rộng vẫn trả ESTIMATED")
 def test_extreme_squeeze_is_rejected():
     left, right = box((-10, -5, -5), (-1, 5, 5)), box((1, -5, -5), (10, 5, 5))
     with pytest.raises(crown.CrownError):
         crown.resolve_collisions_bsr(CROWN, [left, right], settings=SETTINGS)
 
 
-@pytest.mark.xfail(strict=True, reason="M6: yêu cầu bề dày phụ thuộc thứ tự mặt khi mẫu cách đều thành và mặt nhai")
 def test_thickness_requirement_independent_of_face_order():
     ring = np.array([[5, -5, -5], [5, 5, -5], [-5, 5, -5], [-5, -5, -5]], float)
     profile = ThicknessProfile(ring, np.array([0, 0, 1]), 0.5, 1.0, 2.0, 1.0)

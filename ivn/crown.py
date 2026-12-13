@@ -39,6 +39,7 @@ from __future__ import annotations
 import os
 import typing
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import PurePath
 from typing import Any
 
@@ -559,13 +560,22 @@ class _MeshQueryAccel:
         self.unit_normals = self.n2 / np.where(n2_norm > 0.0, n2_norm, 1.0)[:, None]
         self.used_vertex_indices = np.unique(faces)
         self.used_vertices = vertices[self.used_vertex_indices]
-        self.edges = _extract_unique_edges(faces, len(vertices))
+
+    def _prepare_edges(self):
+        # Collision-only iterations do not need the edge-distance index.
+        if hasattr(self, "edges"):
+            return
+        vertices = self.vertices
+        self.edges = _extract_unique_edges(self.faces, len(vertices))
         self.edge_p = vertices[self.edges[:, 0]]
         self.edge_q = vertices[self.edges[:, 1]]
         self.edge_min = np.minimum(self.edge_p, self.edge_q)
         self.edge_max = np.maximum(self.edge_p, self.edge_q)
 
-        # Sample cloud of guaranteed on-surface points + incident triangle IDs for tight upper bounds.
+    @cached_property
+    def _ub_tree(self):
+        # Build the nearest-surface index only for actual distance queries.
+        vertices, faces = self.vertices, self.faces
         vert_to_tri = np.empty(len(vertices), dtype=np.int64)
         face_arange = np.arange(len(faces), dtype=np.int64)
         vert_to_tri[faces[:, 0]] = face_arange
@@ -573,13 +583,15 @@ class _MeshQueryAccel:
         vert_to_tri[faces[:, 2]] = face_arange
         self._ub_points = np.vstack((self.used_vertices, self.centroids))
         self._ub_tri_ids = np.concatenate((vert_to_tri[self.used_vertex_indices], face_arange))
-        self._ub_tree = cKDTree(self._ub_points)
+        return cKDTree(self._ub_points)
 
     def closest_points_with_tri(
         self,
         points: np.ndarray,
+        *,
+        tie_priority: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Return exact ``(distances, closest_points, closest_tri_ids)`` from ``points (K, 3)``."""
+        """Return distance, projection and face ID. Optional priority breaks numerical ties."""
         pts = np.asarray(points, dtype=np.float64)
         n_pts = len(pts)
         if n_pts == 0:
@@ -653,6 +665,17 @@ class _MeshQueryAccel:
                 best_pts[global_q[improved]] = p_best[improved]
                 best_tri[global_q[improved]] = t_best[improved]
 
+            if tie_priority is not None:
+                # Include ties with the initial KD seed (including shared vertices).
+                # Keep the true minimum distance even when the more conservative
+                # normal belongs to a face a numerical zero farther away.
+                tied = np.sqrt(pair_d2) <= np.sqrt(ub2_chunk[cand_q]) + _ZERO_DIST_EPS
+                q, t = cand_q[tied], cand_t[tied]
+                priority = np.full(len(p_chunk), -np.inf)
+                np.maximum.at(priority, q, tie_priority[t])
+                take = tie_priority[t] == priority[q]
+                best_tri[start + q[take]] = t[take]
+
         return np.sqrt(np.maximum(best_d2, 0.0)), best_pts, best_tri
 
     def closest_points(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -707,9 +730,11 @@ class _MeshQueryAccel:
     def signed_distances_with_tri(
         self,
         points: np.ndarray,
+        *,
+        tie_priority: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return ``(signed_dist, closest_pts, strictly_inside, closest_tri_ids)``."""
-        dist, closest, tri_ids = self.closest_points_with_tri(points)
+        dist, closest, tri_ids = self.closest_points_with_tri(points, tie_priority=tie_priority)
         inside = np.zeros(len(points), dtype=bool)
         if len(points) == 0:
             return dist, closest, inside, tri_ids
@@ -788,6 +813,8 @@ def _min_edge_to_edge(
     best_pa: np.ndarray | None = None
     best_pb: np.ndarray | None = None
 
+    accel_a._prepare_edges()
+    accel_b._prepare_edges()
     n_a = len(accel_a.edges)
     n_b = len(accel_b.edges)
     if n_a == 0 or n_b == 0 or best_d2 <= 0.0:
@@ -1653,6 +1680,9 @@ class CollisionSettings:
 
     R-08 CAD 0x180105200 algorithm steps. The shrink direction defaults to
     BSR X. Pass the local mesiodistal direction for an oriented restoration.
+    Algorithmic bounds, not material or clinical criteria: DentCraft max_move
+    (1 mm) and an IVN relative cap (10% of input span, also for small crowns).
+    Supply a ThicknessProfile to identify the actual fixed cervical line.
     """
     direction_lps: Any
     inner_wall_lps: Any
@@ -1660,6 +1690,8 @@ class CollisionSettings:
     profile: ThicknessProfile | None = None
     mesiodistal_lps: Any = (1., 0., 0.)
     max_iterations: int = 1000
+    max_move_mm: float = 1.0
+    max_shrink_fraction: float = 0.1
 
 
 @dataclass(frozen=True)
@@ -1669,6 +1701,9 @@ class CollisionResult:
     modes: tuple[int, ...]
     min_sampled_wall_mm: float
     status: str = "ESTIMATED"
+    translation_mm: float = 0.0
+    shrink_fraction: float = 0.0
+    max_displacement_mm: float = 0.0
 
 
 def _unit_direction(value, name):
@@ -1677,6 +1712,96 @@ def _unit_direction(value, name):
     if not np.isfinite(norm) or norm < _MIN_VECTOR_NORM:
         raise CrownError(f"{name} has no usable direction")
     return vector / norm
+
+
+def _collision_candidates(mesh, other):
+    """BVH over triangle boxes in KD order. Leaves retain the original face IDs."""
+    ids = np.flatnonzero(np.all((mesh.tri_min <= other.bbox_max)
+                               & (mesh.tri_max >= other.bbox_min), axis=1))
+    ids = ids[cKDTree(mesh.centroids[ids]).indices]
+    lo, hi = mesh.tri_min[ids], mesh.tri_max[ids]
+    levels = [(lo, hi)]
+    while len(lo) > 1:
+        starts = np.arange(0, len(lo), 2)
+        lo, hi = np.minimum.reduceat(lo, starts), np.maximum.reduceat(hi, starts)
+        levels.append((lo, hi))
+    return ids, levels
+
+
+def _box_pairs(a, b):
+    """Descend both hierarchies in bounded NumPy batches, pruning disjoint pairs."""
+    ai, al = _collision_candidates(a, b)
+    bi, bl = _collision_candidates(b, a)
+    if not len(ai) or not len(bi):
+        return
+    stack = [(len(al) - 1, len(bl) - 1, np.zeros(1, int), np.zeros(1, int))]
+    while stack:
+        i, j, u, v = stack.pop()
+        amin, amax = al[i]
+        bmin, bmax = bl[j]
+        keep = np.all((amin[u] <= bmax[v]) & (bmin[v] <= amax[u]), axis=1)
+        if not keep.any():
+            continue
+        u, v = u[keep], v[keep]
+        if i == j == 0:
+            yield ai[u], bi[v]
+            continue
+        # Split one level at a time so the candidate array grows by at most 2x.
+        if i >= j:
+            i -= 1
+            u, v = (2 * u[:, None] + [0, 1]).ravel(), v.repeat(2)
+            valid = u < len(al[i][0])
+        else:
+            j -= 1
+            u, v = u.repeat(2), (2 * v[:, None] + [0, 1]).ravel()
+            valid = v < len(bl[j][0])
+        u, v = u[valid], v[valid]
+        for start in range(0, len(u), _PAIR_BATCH_TARGET):
+            stack.append((i, j, u[start:start + _PAIR_BATCH_TARGET], v[start:start + _PAIR_BATCH_TARGET]))
+
+
+def _surface_crossing(a, b):
+    """True for a transverse intersection, False for disjoint surfaces, None if ambiguous."""
+    ambiguous = False
+    eps = _ZERO_DIST_EPS
+    for i, j in _box_pairs(a, b):
+        ta, tb = a.vertices[a.faces[i]], b.vertices[b.faces[j]]
+        na, nb = a.unit_normals[i], b.unit_normals[j]
+        da = np.einsum("ijk,ik->ij", ta - tb[:, :1], nb)
+        db = np.einsum("ijk,ik->ij", tb - ta[:, :1], na)
+        lo = np.maximum(da.min(axis=1), db.min(axis=1))
+        hi = np.minimum(da.max(axis=1), db.max(axis=1))
+        possible = (lo <= eps) & (hi >= -eps)
+        direction = np.cross(na, nb)
+        norm = np.linalg.norm(direction, axis=1)
+        strict = possible & (lo < -eps) & (hi > eps) & (norm > _SURFACE_EPS)
+        ambiguous |= bool(np.any(possible & ~strict))
+        if not strict.any():
+            continue
+        line = direction[strict] / norm[strict, None]
+        a0, a1 = _plane_cut_interval(*ta[strict].transpose(1, 0, 2), *da[strict].T, line, eps)
+        b0, b1 = _plane_cut_interval(*tb[strict].transpose(1, 0, 2), *db[strict].T, line, eps)
+        length = np.minimum(a1, b1) - np.maximum(a0, b0)
+        if np.any(length > eps):
+            return True
+        ambiguous |= bool(np.any(length >= -eps))
+    return None if ambiguous else False
+
+
+def _contains_shell(src, dst):
+    # Only valid after proving the surfaces disjoint. Winding is constant
+    # on each connected shell, so one representative per shell suffices.
+    f = src.faces
+    graph = csr_matrix((np.ones(2 * len(f), np.uint8),
+                        (f[:, 0].repeat(2), f[:, 1:].ravel())),
+                       shape=(len(src.vertices),) * 2)
+    _, labels = connected_components(graph, directed=False)
+    _, first = np.unique(labels[src.used_vertex_indices], return_index=True)
+    points = src.used_vertices[first]
+    winding = dst.winding_numbers(points)
+    if not np.isfinite(winding).all():
+        raise CrownError("Indeterminate shell containment")
+    return bool(np.any(winding > 0.5))
 
 
 def _overlaps(a, b, local_axes):
@@ -1689,6 +1814,10 @@ def _overlaps(a, b, local_axes):
         pa, pb = a.used_vertices @ axis, b.used_vertices @ axis
         if min(pa.max() - pb.min(), pb.max() - pa.min()) <= _ZERO_DIST_EPS:
             return False
+    crossing = _surface_crossing(a, b)
+    if crossing is not None:
+        return crossing or _contains_shell(a, b) or _contains_shell(b, a)
+    # Coplanar faces and shared edges need the original signed-depth test.
     # Identical surfaces have no strictly interior vertices.
     if (np.array_equal(a.bbox_min, b.bbox_min) and np.array_equal(a.bbox_max, b.bbox_max)
             and all(np.all(dst.closest_points(src.used_vertices)[0] <= _ZERO_DIST_EPS)
@@ -1703,6 +1832,31 @@ def _overlaps(a, b, local_axes):
     return False
 
 
+def _cervical_weights(vertices, axis, settings):
+    """Blend a proposed outer shape into a fixed base along the insertion axis."""
+    from .crown_bottom import smoothstep_s
+
+    wall = np.asarray(settings.inner_wall_lps, dtype=float)
+    if settings.profile is not None:
+        profile = settings.profile
+        axis = _unit_direction(profile.occlusal_direction_lps, "occlusal direction")
+        # Freeze the entire collar through the most occlusal margin point.
+        level = (np.asarray(profile.margin_lps) @ axis).max()
+        ramp = profile.ramp_mm
+    elif len(wall) >= 3 and np.linalg.matrix_rank(wall - wall[0]) >= 2:
+        # With only intaglio samples the cervical end is a conservative
+        # estimate. Use the configured wall floor for the transition length.
+        level = (wall @ axis).min()
+        ramp = settings.config.min_wall_mm
+    else:
+        # Sparse probes cannot define a collar. Bound the whole surface by
+        # the configured seal tolerance instead.
+        return None
+    height = vertices @ axis - level
+    height[height <= _ZERO_DIST_EPS] = 0
+    return smoothstep_s(np.clip(height / ramp, 0, 1))[:, None]
+
+
 def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                            settings: CollisionSettings) -> CollisionResult:
     """R-08 CAD 0x180106b10 on a closed outer envelope, without mutating inputs.
@@ -1711,13 +1865,17 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
     The fixed intaglio is sampled before and after the proposed adjustment.
     Failure to converge or to preserve material raises without returning a candidate.
     """
-    from .crown_eval import _mesh_query, audit_wall_thickness
+    from .crown_eval import _mesh_query, audit_wall_thickness, margin_seal_gap_mm
 
     if not isinstance(settings, CollisionSettings):
         raise CrownError("CollisionSettings required")
     limit = settings.max_iterations
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         raise CrownError("max_iterations must be in 1..1000")
+    max_move = _validate_finite_float("max_move_mm", settings.max_move_mm, min_value=0)
+    max_shrink = _validate_finite_float("max_shrink_fraction", settings.max_shrink_fraction, min_value=0)
+    if max_shrink >= 1:
+        raise CrownError("max_shrink_fraction must be less than one")
     axis = _unit_direction(settings.direction_lps, "direction_lps")
     x = _unit_direction(settings.mesiodistal_lps, "mesiodistal_lps")
     original = _mesh_query(crown_mesh, "crown")
@@ -1728,11 +1886,14 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
     center = original.used_vertices.mean(axis=0)
     directions = [other.used_vertices.mean(axis=0) - center for other in neighbours]
     faces = original.faces
-    shape = original.vertices.copy()
+    vertices = original.vertices.copy()
     pose = np.eye(4)
     modes = []
+    scale = 1.0
+    translations = 0
+    max_displacement = 0.0
+    lateral = np.outer((vertices - center) @ x, x)
     for iteration in range(limit + 1):
-        vertices = shape + pose[:3, 3]
         current = original if not iteration else _MeshQueryAccel(vertices, faces)
         if opposing is not None and _overlaps(current, opposing, (axis, x)):
             mode = 0
@@ -1746,18 +1907,40 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                                         config=settings.config, profile=settings.profile)
             if wall.below_minimum:
                 raise CrownError("Insufficient wall thickness")
+            if settings.profile is not None:
+                seal = margin_seal_gap_mm(settings.profile.margin_lps, (vertices, faces), config=settings.config)
+                if seal.exceeds_max_gap:
+                    raise CrownError("The thickness profile margin exceeds the configured seal gap")
         if mode is None:
-            return CollisionResult(vertices, faces.copy(), tuple(modes), wall.min_sampled_wall_mm)
+            return CollisionResult(vertices, faces.copy(), tuple(modes), wall.min_sampled_wall_mm,
+                                   translation_mm=translations * 0.005, shrink_fraction=1 - scale,
+                                   max_displacement_mm=max_displacement)
+        if not iteration:
+            weights = _cervical_weights(original.vertices, axis, settings)
+            if weights is None:
+                max_move = min(max_move, settings.config.max_margin_gap_mm)
         if iteration == limit:
             raise CrownError("Collision correction did not converge")
         modes.append(mode)
         if mode == 2:
             # Anisotropic shape edit, separate from the rigid pose.
-            shape -= 0.005 * np.outer((shape - center) @ x, x)
+            scale *= 0.995
+            if scale < 1 - max_shrink:
+                raise CrownError("Collision correction exceeds shrink limit")
         else:
+            translations += 1
+            if translations * 0.005 > max_move:
+                raise CrownError("Collision correction exceeds translation limit")
             direction = axis if mode == 0 else _unit_direction(directions[hits[0]], "neighbour direction")
             pose[:3, 3] -= 0.005 * direction
             assert_rigid(pose)
+        delta = pose[:3, 3] + (scale - 1) * lateral
+        if weights is not None:
+            delta *= weights
+        max_displacement = float(np.linalg.norm(delta, axis=1).max())
+        if not np.isfinite(max_displacement) or max_displacement > max_move:
+            raise CrownError("Collision correction exceeds displacement limit")
+        vertices = original.vertices + delta
 
 
 def analyze_crown_contacts(
@@ -1847,7 +2030,10 @@ def analyze_crown_contacts(
             raise CrownError("Adjusted crown outside configured size limits") from exc
         qc_reports["crown"] = check_mesh(crown_v, crown_f)
         qc_reports["collision"] = dict(status=adjusted.status, modes=adjusted.modes,
-                                       min_sampled_wall_mm=adjusted.min_sampled_wall_mm)
+                                       min_sampled_wall_mm=adjusted.min_sampled_wall_mm,
+                                       translation_mm=adjusted.translation_mm,
+                                       shrink_fraction=adjusted.shrink_fraction,
+                                       max_displacement_mm=adjusted.max_displacement_mm)
     occlusal_contact = _compute_contact_validated(crown_v, crown_f, opp_v, opp_f, tol)
     mesial_contact = (
         _compute_contact_validated(crown_v, crown_f, mesial_mesh[0], mesial_mesh[1], tol)

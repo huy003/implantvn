@@ -1300,9 +1300,12 @@ def trace_margin_line(
     adj = sparse.csr_matrix((np.ones(len(g.indices)), g.indices, g.indptr), shape=(n, n))
     deg = np.diff(g.indptr).astype(float)
     proposal = False
-    if n_ctrl == 1 and _vertex_normals(v, f, None)[start[0]] @ ax > 0.9:
-        # A horizontal ledge can have the same normal as the occlusal cap.
+    if n_ctrl == 1:
+        # At a rim the vertex normal averages cap and wall normals. Compare
+        # axial height to the local cap instead, independently of tessellation.
         central = in_comp & (np.linalg.norm(np.cross(rel0, ax), axis=1) <= params.snap_radius_mm)
+        if not central.any():
+            raise MarginLineError("cannot locate the occlusal cap near the supplied axis")
         proposal = not np.any((v[central] - v[start[0]]) @ ax > params.snap_radius_mm)
     if proposal:
         ridge = _dentcraft_ridge_strength(v, f, g, h_mean)
