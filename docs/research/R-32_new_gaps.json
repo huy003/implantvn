@@ -1,0 +1,146 @@
+{
+  "wp": "R-32",
+  "scope": "static_research_only",
+  "ivn_base": "d7220d603300f4f11efcfd576388dcce9c64b3b3",
+  "evidence_doc": "docs/research/R-32_final864.md",
+  "tracker_ids": [
+    "BSR-SLICE-DICOM",
+    "BSR-MESH-REPAIR",
+    "BSR-GUIDE-CURVE-DS",
+    "BSR-VNS-BITE-UNCLASSIFIED"
+  ],
+  "coverage": {
+    "unit": "manifest_key",
+    "shard": "x/kb/exhaust/shards/R-32_final864.jsonl",
+    "shard_sha256": "d1c5e4bdf2fb3374afd58c69affb4b1d356999e42460913beb107e61804a97e5",
+    "notes_sha256": "e995b837be582283378f5a328858f5f870529a09e14cea52b643b4bcec22278d",
+    "read": 864,
+    "marked": 864,
+    "l2": 835,
+    "l3": 29,
+    "remaining": 0,
+    "next_line_index": 864,
+    "next_key": null,
+    "readback_mismatches": 0,
+    "batches": [
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48,
+      48
+    ],
+    "batch_notes_sha256": [
+      "4054969a040175e33c4cc4219f8f2408ddaa38fafbad3f1edc00c69dd9fd6703",
+      "7c7524a1d382f6eb5f5a6b9edcc216d23dd2f0ca8ed00e21d74640ccd5e94a77",
+      "3bd37a8e9b3b20a9d51d983e0760fd397f73dffce1efa4611d8292231110832a",
+      "5a4fc842270ebc0128691702e0bf73701d67b277ec2809c38238a10a6e3e2d8a",
+      "5731c2ad6ce7be26b7ebfc4a1e9551144029801f4e94bf174a1ab8543e613776",
+      "54a5bbf69f6ac83462722fa71e6396533ae056bf788882492fa3c8eaa2d6e186",
+      "83d768b8b89790382480a79ab76c6d02809156b7c6efa926a46ada7af6b13b73",
+      "4788790b46a3122aa12b3186ba11fc226cf90664aa1041b06b31b40b5987c904",
+      "93ca2a511b98990b98d949cbfa465d12318de1ba48def242b3a99a31bd7303fc",
+      "0e12a36d22ab45b6ac4839200d58d50d9e45b17fa5e65eccd513fd2e6527ecf5",
+      "d50b7843a1e683418d6fa7730bea46450622cb63cd3380f53ca67e949a57f5bc",
+      "0931dd246ef3feabd9fdc1fe6435718954a3ed2ef13aee9c1341e5a41044984b",
+      "2e524ce58e6acb2c72e0749116b4ac962fc79dd90bd4153b6be54c1dcebd07e4",
+      "cfa67a2c13d61f8bd7d604ea21649b5d8ed82be3f2fbe304ac32241da0535eb3",
+      "c5e0b948b5db83a01ee95475f8a98e1e99fe37bff8ed3266fa025525da8e1692",
+      "662ad1ebb870113932b4310e77ef2fdfb7125dbe91f1730b6b192306577fcc7d",
+      "ca3d06cd7978e9d5bc2b39849c12d818c8de76c81fcf2eb5171b1934e07f105f",
+      "e8768415f7ef90a5046eec0eab163888b2fabbf906915125cd230e318be07143"
+    ],
+    "by_module": {
+      "BSP_CAD.dll": {
+        "total": 271,
+        "l2": 261,
+        "l3": 10
+      },
+      "BlueSkyPlan.exe": {
+        "total": 386,
+        "l2": 367,
+        "l3": 19
+      },
+      "BSPWorker.exe": {
+        "total": 56,
+        "l2": 56,
+        "l3": 0
+      },
+      "MininavidentExport.exe": {
+        "total": 25,
+        "l2": 25,
+        "l3": 0
+      },
+      "NavidentExport.exe": {
+        "total": 27,
+        "l2": 27,
+        "l3": 0
+      },
+      "XNavExport.exe": {
+        "total": 39,
+        "l2": 39,
+        "l3": 0
+      },
+      "Splint.exe": {
+        "total": 60,
+        "l2": 60,
+        "l3": 0
+      }
+    },
+    "manifest_total": 20994,
+    "manifest_l2_plus_before": 20130,
+    "manifest_l2": 18940,
+    "manifest_l3_plus": 2054,
+    "manifest_l2_plus": 20994,
+    "manifest_below_l2": 0,
+    "manifest_percent": 100.0
+  },
+  "new_gap_count": 2,
+  "new_gaps": [
+    {
+      "id": "R32-01",
+      "area": "Cửa sổ mật độ",
+      "tracker_id": "BSR-SLICE-DICOM",
+      "lines": [
+        11,
+        160
+      ],
+      "bsr": [
+        "BlueSkyPlan.exe!1409e05b0",
+        "BlueSkyPlan.exe!1409e0a60",
+        "BlueSkyPlan.exe!140ea0060"
+      ],
+      "finding": "Chưa thấy quy tắc thu hẹp độ rộng theo cả hai biên trong mã hiển thị của dự án.",
+      "decision": "Đối chiếu riêng hiển thị trên Slicer, kể cả độ rộng bằng 0. Giữ nguyên dữ liệu voxel và cổng đo.",
+      "status": "REVIEW"
+    },
+    {
+      "id": "R32-02",
+      "area": "Khép đường tương tác",
+      "tracker_id": "BSR-GUIDE-CURVE-DS",
+      "lines": [
+        223
+      ],
+      "bsr": [
+        "BlueSkyPlan.exe!140a80150",
+        "BlueSkyPlan.exe!140aea040",
+        "BlueSkyPlan.exe!140b18340"
+      ],
+      "finding": "Hai caller truyền 2,25 cho hàm khép đường. Khi d² < 2,25 trên đường mở có hơn hai điểm, hàm bỏ điểm cuối và thay điểm đầu bằng trung điểm. FootprintSpec nhận đa giác đã xác định.",
+      "decision": "Xác định công cụ và đơn vị trước khi cân nhắc áp dụng cho biên máng. Giữ kiểm đa giác đơn.",
+      "status": "REVIEW"
+    }
+  ]
+}
