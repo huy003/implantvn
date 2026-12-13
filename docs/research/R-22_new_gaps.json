@@ -1,0 +1,57 @@
+{
+  "wp": "R-22",
+  "scope": "static_research_only",
+  "evidence_doc": "docs/research/R-22_p3_and_fun_part2.md",
+  "modules": {
+    "bp": "BlueSkyPlan.exe_7427C8405226",
+    "cad": "BSP_CAD.dll_0A36E0CD3BAC",
+    "sp": "Splint.exe_8B5BB9FCAD06"
+  },
+  "coverage": {
+    "p3_shard_classes_total": 383,
+    "p3_shard_classes_marked_r22": 134,
+    "p3_shard_functions_total": 1242,
+    "p3_shard_functions_marked_r22": 9,
+    "one_hop_shard_total": 1470,
+    "one_hop_shard_marked_r22": 85,
+    "one_hop_only_old_l1": 522,
+    "one_hop_without_manifest_key": 863,
+    "shards_exhausted": false
+  },
+  "gaps": [
+    {
+      "id": "R-22-01",
+      "priority": "P2",
+      "title": "Tru ham doi khang khoi mang (gian D roi Boolean)",
+      "bsr": ["sp!1403ee000", "sp!1403d3cd0"],
+      "oss": [],
+      "ivn": "bite.py chi do khe khop; grep guide*.py khong thay buoc tru ham doi.",
+      "action": "Them buoc tuy chon trong guide/splint: offset luoi ham doi bang SDF VTK roi tru; test giai tich 2 mat phang; chay real_lower va real_upper.",
+      "caveat": "Nguon gia tri +768h/+770h (UI hay preset) chua lan toi; luong goi tu UI chua doc."
+    },
+    {
+      "id": "R-22-02",
+      "priority": "P2",
+      "title": "Gian/co dexel voi SE ellipsoid (R=D+0.51/res hoac 0.5/res, H=D)",
+      "bsr": ["sp!1405eb1c0", "sp!1405ea290", "sp!1405eac20", "sp!1405ebc90", "sp!1405ec7f0", "sp!1405e0610", "sp!1405ead70"],
+      "oss": ["DentCraft/crates/dentcraft-design/src/inner.rs:325"],
+      "ivn": "ivn/mesh_offset.py (SDF) va ivn/guide_body.py:411 (block-out EDT).",
+      "action": "Lam backend doi chieu (kernel theo cong thuc), do sai so tren tam phang/cau va giay tren real_lower so voi sdf vtk; Lead/Owner quyet.",
+      "caveat": "Ti le bucket (1405ea6e0) moi o L2; sai so luong tu la suy luan tu cong thuc."
+    },
+    {
+      "id": "R-22-03",
+      "priority": "P3",
+      "title": "Co bien dang cuc bo w=cos^2(pi*t/2), t=d^2/R^2",
+      "bsr": ["sp!1406c6b20"],
+      "oss": ["DentCraft/crates/dentcraft-design/src/contacts.rs:193"],
+      "ivn": "Khong thay cong cu co tuong tac (grep guide_body/guide_hug/margin_line).",
+      "action": "Neu UI Slicer can co sua mang: port cong thuc, test w(0)=1, w(R)=0.",
+      "caveat": "He so f32(+1a0h) chua biet y nghia."
+    }
+  ],
+  "confirmations_not_gaps": [
+    "CatmullRom 8 mau/doan: ivn/pano.py dung CubicSpline + Gauss-Legendre chinh xac hon.",
+    "Giu vung lon nhat (1405e1ed0): ivn/guide_body.py da bo dao nho va co cong mot manh."
+  ]
+}
