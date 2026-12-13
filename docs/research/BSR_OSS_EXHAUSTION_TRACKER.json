@@ -63,6 +63,7 @@
         "BlueSkyPlan.exe!CImplantPlaneRotationDragger",
         "BlueSkyPlan.exe!PartitionedMatrixView"
       ],
+      "supplemental_evidence_r33": "docs/research/R-33_verify_r29_347.md — BP 140f01f80 and 140efeb50 read frame positions. 140236570 indexes a short and a LUT.",
       "status": "DECODED_L3",
       "note": "Covers MPR/CPR slicing along implant axis, compressed DICOM (J2K/RLE) and 4-up matrix management.",
       "supplemental_evidence_r31": "docs/research/R-31_final_exhaust.md — BP 140d4e2d0 filters scan samples by direction and returns coordinate medians. 140aa34c0 and 140aa2fc0 use distinct endpoint rules.",
@@ -83,6 +84,7 @@
         "BlueSkyPlan.exe!COcclusalPlaneDragger",
         "BlueSkyPlan.exe!CBuccalBiteRegistrationWidget"
       ],
+      "supplemental_evidence_r33": "docs/research/R-33_verify_r29_347.md — BP 140a135b0 and 140a14b80 check three and four objects respectively. 140ff6e50 parses two integers and a file path.",
       "status": "DECODED_L3",
       "note": "Extract schema/workflow rules only (no proprietary catalog copying) vs ivn/catalog.py & ivn/bite.py.",
       "supplemental_evidence_r28": "docs/research/R-28_exhaust_tail_part1.md — BP 140276740 and 140271260 distinguish manager policy, persisted checkbox and per-implant state.",
@@ -115,6 +117,7 @@
         "BlueSkyPlan.exe!0x140835920 (segmentationwidgetAutJawAirwaysSeg 1402 lines)",
         "coverage_manifest segmentation top40"
       ],
+      "supplemental_evidence_r33": "docs/research/R-33_verify_r29_347.md — BP 140d749e0 selects a discrete run above 0.1f. 140843600 selects a second neighbor before calling 140847130.",
       "status": "DECODED_L3",
       "note": "Read full refinement pipeline and compare with SlicerDentalSegmentator & ToothSeg.",
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
@@ -130,6 +133,7 @@
         "BSP_CAD.dll!0x1805283f0",
         "coverage_manifest mesh top40"
       ],
+      "supplemental_evidence_r33": "docs/research/R-33_verify_r29_347.md — CAD 1801f73b0 triangulation branches and 1805283f0 edge incidence. Synthetic pinched vertex requires a separate vertex test.",
       "status": "DECODED_L3",
       "note": "Cross-check against ivn/ios_close.py, ivn/mesh_ops.py, ivn/mesh_decimate.py.",
       "supplemental_evidence_r31": "docs/research/R-31_final_exhaust.md — BP 140944e40 strictly reduces squared valence error before flipping. 1403056c0 applies two passes per iteration.",
@@ -165,6 +169,7 @@
         "BlueSkyPlan.exe!0x140b595d0 (+0x400 xrefs)",
         "BSP_CAD.dll!0x1802582e0 (.rdata constants)"
       ],
+      "supplemental_evidence_r33": "docs/research/R-33_verify_r29_347.md — BP 140099980, 1405db110 and 14094bd80 separate UI gap subtraction from per-implant and shared tube defaults.",
       "status": "DECODED_L3",
       "note": "Extract DLL constants cleanly to temp dir per R-02/R-07 method.",
       "evidence_doc": "docs/research/R-08_bsr_exhaustion_part1.md",
