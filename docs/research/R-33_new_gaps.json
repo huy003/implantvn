@@ -1,0 +1,94 @@
+{
+  "wp": "R-33",
+  "scope": "static_research_only",
+  "ivn_base": "376c8277baee2c6c1883f7fb21ef68a042b970c1",
+  "evidence_doc": "docs/research/R-33_verify_r29_347.md",
+  "tracker_ids": [
+    "BSR-SLICE-DICOM",
+    "BSR-WIZARD-BITE-CATALOG",
+    "BSR-SEG-AIRWAY",
+    "BSR-MESH-REPAIR",
+    "BSR-GUIDE-CURVE-DS"
+  ],
+  "coverage": {
+    "unit": "manifest_key",
+    "shard": "x/kb/exhaust/shards/R-33_verify_R29_347.jsonl",
+    "shard_sha256": "c8baf68d7cade9395c612b37d5fe193fcdbe85eeff45f7a4f878c63719326fc0",
+    "notes_sha256": "7251635c6a5311667afedc306715395edbb836156dab1c736f7ba825a8686345",
+    "notes_encoding": "UTF-8 compact JSONL in shard order, key/wp/status/note, ensure_ascii=False, LF after every row",
+    "read": 347,
+    "marked": 347,
+    "l2": 98,
+    "l3": 249,
+    "original_l2": 302,
+    "original_l3": 45,
+    "promoted_l2_to_l3": 204,
+    "remaining": 0,
+    "next_key": null,
+    "readback_mismatches": 0,
+    "batches": [
+      {
+        "shard_lines": [1, 206],
+        "action": "mark-batch",
+        "count": 206,
+        "l2": 61,
+        "l3": 145,
+        "promoted_l2_to_l3": 117,
+        "notes_sha256": "932a6bd9766e8c67f9cebe50b9d7f6393f44e6f89c99ba27b50855c060642037"
+      },
+      {
+        "shard_lines": [207, 347],
+        "action": "preserved",
+        "count": 141,
+        "l2": 37,
+        "l3": 104,
+        "promoted_l2_to_l3": 87,
+        "notes_sha256": "51bdcb840f932db4c1ddcd20e952f7bee67943b9db70ba40f19f33bdbbedc222"
+      }
+    ],
+    "by_module": {
+      "BlueSkyPlan.exe": {"total": 321, "l2": 95, "l3": 226},
+      "BSP_CAD.dll": {"total": 25, "l2": 3, "l3": 22},
+      "BSPWorker.exe": {"total": 1, "l2": 0, "l3": 1}
+    },
+    "manifest_total": 20994,
+    "manifest_l2": 18736,
+    "manifest_l3_plus": 2258,
+    "manifest_l2_plus": 20994,
+    "manifest_below_l2": 0,
+    "manifest_percent": 100.0
+  },
+  "new_gap_count": 3,
+  "new_gaps": [
+    {
+      "id": "R33-01",
+      "area": "Nguồn giá trị ống dẫn",
+      "tracker_id": "BSR-GUIDE-CURVE-DS",
+      "lines": [146, 179, 201],
+      "bsr": ["BlueSkyPlan.exe!1405db110", "BlueSkyPlan.exe!140099980", "BlueSkyPlan.exe!14094bd80"],
+      "finding": "Khi thiếu bản ghi, đối tượng chung có bộ cố định 9/4.95/6.95/4. Nhánh từng implant dùng đường kính ngoài 4.95+2h. Hai giá trị chỉ trùng khi h=1.",
+      "decision": "Kiểm lịch sử nạp và thời điểm ghi đè trước khi ánh xạ vào SleeveSpec. Giữ tách đường kính trong, gap và độ dày thành.",
+      "status": "REVIEW"
+    },
+    {
+      "id": "R33-02",
+      "area": "Điểm giữa trên lát",
+      "tracker_id": "BSR-SEG-AIRWAY",
+      "lines": [100],
+      "bsr": ["BlueSkyPlan.exe!140d749e0"],
+      "finding": "Dãy đầu dài nhất với giá trị trên 0.1f thắng khi hòa. Độ dài chẵn chọn chỉ số giữa nhỏ hơn. Không xác định được đơn vị tín hiệu chỉ từ hàm chọn.",
+      "decision": "Đối chiếu dữ liệu đầu vào của hai helper và mẫu cuối bị bỏ qua trước khi so với điểm đại diện của mask. Không chuyển ngưỡng sang HU.",
+      "status": "REVIEW"
+    },
+    {
+      "id": "R33-03",
+      "area": "Lấp vòng biên lõm",
+      "tracker_id": "BSR-MESH-REPAIR",
+      "lines": [35, 118, 132],
+      "bsr": ["BlueSkyPlan.exe!1404e5510", "BSP_CAD.dll!1805283f0", "BSP_CAD.dll!1801f73b0"],
+      "finding": "Nhánh quạt thêm tâm trung bình và n mặt, nhánh tam giác hóa khác trả n−2. Đếm hai mặt mỗi cạnh không phát hiện hai khối chung đúng một đỉnh.",
+      "decision": "Xác định caller chọn nhánh nào cho biên lõm. So với DentCraft và kiểm tự giao, hướng mặt, đỉnh thắt bằng kiểm tra riêng. Giữ mesh_topology_report.",
+      "status": "REVIEW"
+    }
+  ]
+}
