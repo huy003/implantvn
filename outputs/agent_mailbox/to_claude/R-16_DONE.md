@@ -1,0 +1,15 @@
+# R-16 DONE — đọc sâu BlueSkyPlan.exe phần 3 (chỉ nghiên cứu, không sửa code)
+- BSR_READ: x/tech/functions.sqlite (pseudocode, meta_calls, class_methods); hằng .rdata và vài đoạn assembly BlueSkyPlan.exe (trích từ 01_Original_Archive-004.7z, không chạy); x/kb/findings/R_B_registration_safety_L3.md
+- OSS_READ: dentistry-implant-planner/dentistry/plan_safety.py; Dental-CBCT-Viewer/src/core/safety.ts, guideValidate.ts
+- BSR_VS_OSS: cổng an toàn giữ ImplantVN/OSS (GJK, trừ sai số, tính mũi khoan bảo thủ hơn BSR); số BSR 3mm/15°/2mm chỉ là preset đề xuất; va chạm sleeve-mô hình BSR có, ImplantVN có hàm nhưng chưa nối
+- TRACKER_IDS: BSR-SLICE-DICOM BSR-SEG-AIRWAY BSR-MESH-REPAIR BSR-WIZARD-BITE-CATALOG BSR-VNS-BITE-UNCLASSIFIED
+- Tracker: 5 ID đã DECODED_L3 từ trước; không kiểm lại, không sửa
+- Coverage: 151 mục wp=R-16 (43 L3, 108 L2); có thể ghi đè ghi chú cũ ở một số khoá đã được WP trước phân tích
+- KHÔNG ĐẠT mục tiêu: shard lớp 110/685, shard FUN 8/3475; L2 lớp hiển thị nhiều chỗ đọc rút gọn
+- Chính: nơi tính đo sọ = 0x140a3c2e0; mã TransferSyntax/multiframe đã giải; dung sai 1.5 (+0x1c) dùng cho kiểm ống dẫn
+- Cổng an toàn implant phần lớn ĐÃ BIẾT (R-B/R-11/R-14, B07-B10), không phải phát hiện mới
+- CXM_EXHAUSTED: +0x14 validator, mask bit0, hình học 0x140b2c690 đã tra functions.sqlite + .rdata + finding R-B; grep địa chỉ trong docs/research không có thêm; OSS (3 file trên) không có trường tương ứng. grep x/tools/output (CImplantValidator, ImplantValidation, 140b2c690) không ra; wizard.xml, handpieces.xml, models.xml, labs.xml trong 01_Original_Archive-004.7z không có khoá liên quan
+- Đề xuất: 3 gap (1 P2, 2 P3) trong docs/research/R-16_new_gaps.json
+- Chưa làm: probe L4, ca thật real_lower/real_upper, pytest (không đổi code)
+- Báo cáo: docs/research/R-16_blueskyplan_l3_part3.md
+- Cần thanh tra độc lập (codex2/gpro) trước khi nghiệm thu
