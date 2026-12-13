@@ -1,0 +1,69 @@
+{
+  "wp": "R-21",
+  "scope": "static_research_only",
+  "evidence_doc": "docs/research/R-21_p3_and_hidden_fun_l3.md",
+  "modules": {
+    "bp": "BlueSkyPlan.exe_7427C8405226",
+    "cad": "BSP_CAD.dll_0A36E0CD3BAC",
+    "sp": "Splint.exe_8B5BB9FCAD06"
+  },
+  "coverage": {
+    "one_hop_shard_total": 1561,
+    "one_hop_shard_marked_r21": 91,
+    "one_hop_ge_2500b_total": 15,
+    "one_hop_ge_2500b_opened": 15,
+    "p3_shard_total": 1660,
+    "p3_shard_classes_marked_r21": 35,
+    "p3_shard_function_items_marked_r21": 0,
+    "manifest_keys_wp_r21": 152,
+    "manifest_l2": 132,
+    "manifest_l3": 20,
+    "shards_exhausted": false
+  },
+  "gaps": [
+    {
+      "id": "R-21-01",
+      "priority": "P2",
+      "title": "Lam muot polyline tren mat co chong co (HCSmoothPoints)",
+      "bsr": ["cad!1801b7a50", "cad!1801b5f80", "cad!1801b6290", "cad!1801b6fc0"],
+      "oss": ["DentCraft/crates/dentcraft-mesh/src/path.rs:177", "dentistry-implant-planner/worker/meshes.py:68"],
+      "ivn": "Khong thay ham tuong duong trong ivn/ (grep).",
+      "action": "Port ban Jacobi (khong chep buoc ghi tai cho), test giai tich R'=R(1-(1-k)^2), benchmark tren margin that.",
+      "caveat": "Bo tham so (10,5,6.0) la suy luan tu thu tu bien stack."
+    },
+    {
+      "id": "R-21-02",
+      "priority": "P2",
+      "title": "Kiem lech catalog khi nap lai ca",
+      "bsr": ["bp!140d477b0"],
+      "oss": [],
+      "ivn": "ivn/multi_implant.py:155-162 chi kiem khi truyen catalog_item; grep khong thay duong nap lai ca.",
+      "action": "So kich thuoc implant/sleeve da luu voi catalog hien hanh khi nap ca; canh bao va chan approved.",
+      "caveat": "Ket luan phia ivn dua tren grep, can Lead kiem lai."
+    },
+    {
+      "id": "R-21-03",
+      "priority": "P3",
+      "title": "Hai gia tri do day toi thieu cua Splint khac nhau (dialog 1.5, K18 3.0)",
+      "bsr": ["sp!1400dee50", "sp!14036e520"],
+      "oss": [],
+      "ivn": "Chua co module splint khong phau thuat.",
+      "action": "Chi ghi nhan; truy lien ket truoc khi dua vao preset.",
+      "caveat": "Chua chung minh dialog noi voi MinimalThicknessObserver."
+    },
+    {
+      "id": "R-21-04",
+      "priority": "P3",
+      "title": "Chon dinh cho co: BFS tren be mat trong ban kinh, tuy chon bo mat sau",
+      "bsr": ["bp!1402f15f0", "sp!1406c3330"],
+      "oss": [],
+      "ivn": "Khong co chuc nang co (grep).",
+      "action": "Tham chieu neu them cong cu sua luoi trong Slicer; Slicer co san Dynamic Modeler/Segment Editor nen khong uu tien.",
+      "caveat": "Chua doi chieu OSS cho phan nay."
+    }
+  ],
+  "confirmations_not_gaps": [
+    "cad!1800fc3a0/1800fcd60/180169670 khop ivn/crown_bottom.py (K23)",
+    "bp!140ec5700 khung luan phien translation/rotation khop R-09"
+  ]
+}
