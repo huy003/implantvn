@@ -1,0 +1,58 @@
+{
+  "wp": "R-26",
+  "scope": "static_research_only",
+  "evidence_doc": "docs/research/R-26_blueskyplan_last_classes_funA.md",
+  "coverage": {
+    "classes": {
+      "total": 285,
+      "l3": 1,
+      "l2": 275,
+      "l1": 9
+    },
+    "functions": {
+      "total": 1369,
+      "l2": 129,
+      "l1": 1234,
+      "kept_ge_l2": 6
+    },
+    "target_all_l2_met": false
+  },
+  "gaps": [
+    {
+      "id": "R-26-01",
+      "title": "Không đối chiếu kích thước implant đã lưu với catalog hiện hành khi mở lại",
+      "bsr": [
+        "BlueSkyPlan.exe!0x14096d9e0",
+        "BlueSkyPlan.exe!0x14096cc70"
+      ],
+      "evidence": "So float != cho đường kính chóp, cổ (version > 10) và chiều dài; lệch thì cảnh báo, nạp tiếp.",
+      "oss": [
+        "dentistry-implant-planner/dentistry/implants.py",
+        "DentCraft/crates/dentcraft-case/src/case.rs"
+      ],
+      "ivn": "ivn/multi_implant.py:from_plan chỉ so khi có catalog_item; ivn/safety_link.py:351 không truyền.",
+      "probe": null,
+      "action": "Khi nạp plan đã lưu, so theo catalog_ref và hiện cảnh báo từng trường; không tự ghi đè plan.",
+      "caveat": "Đọc tĩnh. Mở rộng phát hiện CScanbody đã ghi ở R-21 sang CImplant, abutment, pin."
+    },
+    {
+      "id": "R-26-02",
+      "title": "Không có cổng tương thích drill kit với implant",
+      "bsr": [
+        "BlueSkyPlan.exe!0x1407ebe50",
+        "BlueSkyPlan.exe!0x1407d4410",
+        "BlueSkyPlan.exe!0x1400be8f0"
+      ],
+      "evidence": "Cảnh báo và hỏi tiếp tục khi kit không tương thích mọi implant; kit đã lưu không còn thì báo và dùng kit hiện tại.",
+      "oss": [],
+      "ivn": "ivn/guide.py:DrillKitSpec không có danh sách implant tương thích.",
+      "probe": null,
+      "action": "Thêm trường tương thích vào catalog/kit và cảnh báo trước khi dựng máng.",
+      "caveat": "Chưa đọc hàm kiểm tương thích con 0x1407eb900."
+    }
+  ],
+  "verification": {
+    "runtime": "none",
+    "real_cases": "not run"
+  }
+}
