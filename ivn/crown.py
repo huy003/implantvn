@@ -1683,6 +1683,7 @@ class CollisionSettings:
     Algorithmic bounds, not material or clinical criteria: DentCraft max_move
     (1 mm) and an IVN relative cap (10% of input span, also for small crowns).
     Supply a ThicknessProfile to identify the actual fixed cervical line.
+    An ambiguous basal surface requires an explicit profile for deformation.
     """
     direction_lps: Any
     inner_wall_lps: Any
@@ -1899,10 +1900,11 @@ def _overlaps(a, b, local_axes):
 
 
 def _cervical_weights(mesh, axis, settings):
-    """Blend a proposed outer shape into a fixed base along the insertion axis."""
+    """Return blend weights and independent vertices to audit without a profile."""
     from .crown_bottom import smoothstep_s
 
     wall = np.asarray(settings.inner_wall_lps, dtype=float)
+    collar = None
     if settings.profile is not None:
         profile = settings.profile
         axis = _unit_direction(profile.occlusal_direction_lps, "occlusal direction")
@@ -1917,18 +1919,26 @@ def _cervical_weights(mesh, axis, settings):
     else:
         # Sparse probes cannot define a collar. Bound the whole surface by
         # the configured seal tolerance instead.
-        return None
+        return None, mesh.used_vertex_indices
     height = mesh.vertices @ axis - level
     height[height <= _ZERO_DIST_EPS] = 0
     if settings.profile is None:
-        # Follow a sloping base beyond the band only through facets whose
-        # downward component dominates the transverse one. An isolated
-        # undercut or a slightly noisy axial wall is not a cervical anchor.
-        basal = mesh.faces[mesh.unit_normals @ axis < -np.sqrt(0.5)]
-        if len(basal):
-            labels = _vertex_components(basal, len(height))
-            height[np.isin(labels, labels[height == 0])] = 0
-    return smoothstep_s(np.clip(height / ramp, 0, 1))[:, None]
+        # A detached downward patch may be a bevel, a second floor or a
+        # base missed because a spike lowered the minimum. Do not guess.
+        axial = mesh.unit_normals @ axis
+        basal = mesh.faces[axial < -np.sqrt(0.5)]
+        labels = _vertex_components(basal, len(height))
+        if not len(basal) or not np.isin(labels[basal[:, 0]], labels[height == 0]).all():
+            raise CrownError("Ambiguous cervical surface requires a thickness profile")
+        # Protect the full band through the highest point of a tilted base.
+        # Audit every downward-facing triangle too, including steep chamfers
+        # and noisy walls outside the fixed band.
+        potential = height <= height[basal].max()
+        height[potential] = 0
+        # A rigid rotation can put an axis-parallel wall just below zero.
+        potential[mesh.faces[axial < -_PARALLEL_EDGE_EPS]] = True
+        collar = mesh.used_vertex_indices[potential[mesh.used_vertex_indices]]
+    return smoothstep_s(np.clip(height / ramp, 0, 1))[:, None], collar
 
 
 def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
@@ -1988,21 +1998,12 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                 margin_motion = seal.max_displacement_mm
                 if seal.exceeds_max_gap:
                     raise CrownError("The thickness profile margin exceeds the configured seal gap")
-            elif iteration:
-                # Without enough samples, every vertex could be cervical.
-                collar = original.used_vertex_indices
-                if weights is not None:
-                    collar = collar[weights[collar, 0] == 0]
-                motion = np.linalg.norm(vertices[collar] - original.vertices[collar], axis=1)
-                margin_motion = float(motion.max())
-                if not np.isfinite(margin_motion) or margin_motion > settings.config.max_margin_gap_mm:
-                    raise CrownError("Estimated cervical displacement exceeds the seal limit")
         if mode is None:
             return CollisionResult(vertices, faces.copy(), tuple(modes), wall.min_sampled_wall_mm,
                                    translation_mm=translations * 0.005, shrink_fraction=1 - scale,
                                    max_displacement_mm=max_displacement, max_margin_displacement_mm=margin_motion)
         if not iteration:
-            weights = _cervical_weights(original, axis, settings)
+            weights, collar = _cervical_weights(original, axis, settings)
             if weights is None:
                 max_move = min(max_move, settings.config.max_margin_gap_mm)
         if iteration == limit:
@@ -2027,6 +2028,11 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
         if not np.isfinite(max_displacement) or max_displacement > max_move:
             raise CrownError("Collision correction exceeds displacement limit")
         vertices = original.vertices + delta
+        if collar is not None:
+            motion = np.linalg.norm(vertices[collar] - original.vertices[collar], axis=1)
+            margin_motion = float(motion.max())
+            if not np.isfinite(margin_motion) or margin_motion > settings.config.max_margin_gap_mm:
+                raise CrownError("Estimated cervical displacement exceeds the seal limit")
 
 
 def analyze_crown_contacts(

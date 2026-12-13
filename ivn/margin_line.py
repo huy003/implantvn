@@ -992,7 +992,7 @@ def _is_cap_click(v, in_comp, start, axis, origin, snap):
     return not np.any(delta @ axis > np.maximum(snap, run * (math.sqrt(1 - c * c) / c)))
 
 
-def _check_single_ridge(points, axis, origin, snap):
+def _check_single_ridge(points, axis, origin, snap, loop, adj, curvature):
     """Reject local excursions even if the *mean* curvature looks convex."""
     # DentCraft margin_smooth.rs PEAK_REACH_MM. Compare in radius and
     # height at equal arc distances, independent of mesh subdivision.
@@ -1002,7 +1002,15 @@ def _check_single_ridge(points, axis, origin, snap):
     profile = (np.linalg.norm(np.cross(rel, axis), axis=1), rel @ axis)
     offsets = arc[:, None] + np.array([-reach, reach])
     residual = [x - np.interp(offsets, arc, x, period=arc[-1]).mean(axis=1) for x in profile]
-    if np.any(np.hypot(*residual) > snap):
+    if not np.any(np.hypot(*residual) > snap):
+        return
+    # A corner or step can bend a real ridge away from its chord. Require
+    # a strictly convex crest above the off-loop one-ring all the way round.
+    neighbors = adj[loop].tocoo()
+    outside = ~np.isin(neighbors.col, loop)
+    peaks = np.full(len(loop), -np.inf)
+    np.maximum.at(peaks, neighbors.row[outside], curvature[neighbors.col[outside]])
+    if not np.all(np.isfinite(peaks) & (curvature[loop] > np.maximum(peaks, 0))):
         raise MarginLineError("single-point loop deviates from the local ridge")
 
 
@@ -1389,7 +1397,7 @@ def trace_margin_line(
     if n_ctrl == 1:
         if h_vals[loop].mean() <= 0:
             raise MarginLineError("single-point margin requires a convex ridge")
-        _check_single_ridge(v[loop], ax, org, params.snap_radius_mm)
+        _check_single_ridge(v[loop], ax, org, params.snap_radius_mm, loop, adj, h_vals)
     if proposal:
         _validate_loop(loop, g, v, boundary, ax, v[start[0]], params)
         # Removing the loop must isolate the clicked cap from the rest of the scan.

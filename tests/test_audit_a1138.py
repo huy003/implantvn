@@ -45,7 +45,6 @@ def _resolve_shell(slope, intaglio_r, sample_r, neighbour_x):
     return result, np.linalg.norm(result.vertices_lps - v, axis=1)[rim].max()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="P1: viền thật dịch 0,035–0,42 mm nhưng max_margin_displacement_mm=0")
 @pytest.mark.parametrize("slope,intaglio_r,sample_r,neighbour_x", [
     (0.1, 3.5, 4.3, 4.97), (0.2, 3.5, 4.3, 4.97), (0.4, 3.5, 4.3, 4.97),
     (0.1, 2.5, 3.3, 4.6), (0.4, 2.5, 3.3, 4.6),
@@ -78,7 +77,6 @@ def _resolve_solid(min_wall, spike=0.0, tilt=0.0):
     return result, np.linalg.norm(result.vertices_lps - v, axis=1)[rim].max()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="P1: một gai đáy hạ mốc min(z), cả viền phẳng được dời mà báo 0")
 def test_single_basal_spike_does_not_release_the_margin():
     try:
         _, moved = _resolve_solid(0.7, spike=1.2)
@@ -154,8 +152,6 @@ def _warped_shoulder(kind, amount):
     return warp(v), f, ring
 
 
-@pytest.mark.xfail(strict=True, raises=MarginLineError,
-                   reason="P2: viền góc vuông/bậc hợp lệ bị từ chối 'deviates from the local ridge' (A11-36 đúng)")
 @pytest.mark.parametrize("kind,amount", [("squircle", 10), ("step", 0.6)])
 def test_cornered_or_stepped_margin_click_is_accepted(kind, amount):
     v, f, ring = _warped_shoulder(kind, amount)
