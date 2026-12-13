@@ -30,6 +30,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
+from itertools import combinations, islice
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -39,7 +40,8 @@ from scipy.spatial.transform import Rotation
 
 from . import reg, reg_init_triplet
 from .reg import RegistrationConfig, RegistrationError
-from .reg_stability import StabilityConfig
+from .reg_stability import StabilityConfig, _validate_stability_config
+from .frames import assert_rigid
 
 STATUS_ESTIMATED = "ESTIMATED"
 STATUS_UNKNOWN = "UNKNOWN"
@@ -165,14 +167,14 @@ def teeth_surface_from_mask(
 # Tiện ích
 # ---------------------------------------------------------------------------
 
-def _validate_cfg(cfg: AutoRegConfig) -> None:
+def _validate_cfg(cfg: AutoRegConfig, *, supplied_features: bool = False) -> None:
     ints = ("coarse_ios_points", "coarse_target_points", "n_stage_b", "n_stage_c", "final_ios_points", "seed")
     pos = ("yaw_step_deg", "roi_margin_mm", "distinct_angle_deg", "distinct_shift_mm")
     frac = ("coarse_trim_fraction", "min_overlap_fraction", "min_target_coverage", "ambiguity_score_ratio",
             "mirror_score_ratio")
     for n in ints:
         v = getattr(cfg, n)
-        if isinstance(v, bool) or not isinstance(v, int) or (v < 1 and n != "seed"):
+        if isinstance(v, bool) or not isinstance(v, int) or v < (0 if n == "seed" else 1):
             raise AutoRegError(f"{n}: cần số nguyên >= 1")
     for n in pos:
         v = getattr(cfg, n)
@@ -187,7 +189,7 @@ def _validate_cfg(cfg: AutoRegConfig) -> None:
     for n in ("use_bsr_triplet", "use_pca_yaw", "check_mirror"):
         if not isinstance(getattr(cfg, n), bool):
             raise AutoRegError(f"{n}: cần bool")
-    if not (cfg.use_bsr_triplet or cfg.use_pca_yaw):
+    if not (cfg.use_bsr_triplet or cfg.use_pca_yaw or supplied_features):
         raise AutoRegError("Cần bật ít nhất một nhánh khởi tạo")
 
 
@@ -200,6 +202,8 @@ def _pts_nrm(pts: Any, nrm: Any, name: str) -> Tuple[np.ndarray, np.ndarray]:
         raise AutoRegError(f"{name}: chứa NaN/Inf")
     ln = np.linalg.norm(n, axis=1)
     ok = ln > 1e-9
+    if ok.sum() < 100 or not np.isfinite(ln).all():
+        raise AutoRegError(f"{name}: insufficient valid normals")
     return p[ok], n[ok] / ln[ok, None]
 
 
@@ -229,6 +233,8 @@ def _apply(t: np.ndarray, p: np.ndarray) -> np.ndarray:
 
 
 def _compose_delta(delta: np.ndarray, t: np.ndarray) -> np.ndarray:
+    assert_rigid(delta, name="auto_delta")
+    assert_rigid(t, name="auto_seed")
     return reg._orthonormalize_se3(delta @ t, name="auto_pose")
 
 
@@ -275,8 +281,9 @@ def _trimmed_score(p: np.ndarray, n: np.ndarray, tree: cKDTree, dst_n: np.ndarra
 
 def _short_icp(p0: np.ndarray, n0: np.ndarray, t0: np.ndarray, tree: cKDTree, dst: np.ndarray,
                dst_n: np.ndarray, sign: float, stages: Tuple[Tuple[float, int], ...],
-               trim_cap: float) -> np.ndarray:
+               trim_cap: float) -> Optional[np.ndarray]:
     """ICP ngắn nhiều mức bán kính (point-to-plane IRLS) bắt đầu từ ``t0``; trả tư thế tích lũy."""
+    assert_rigid(t0, name="short_icp_seed")
     t = t0.copy()
     for si, (rad, iters) in enumerate(stages):
         for _ in range(iters):
@@ -287,7 +294,7 @@ def _short_icp(p0: np.ndarray, n0: np.ndarray, t0: np.ndarray, tree: cKDTree, ds
             cos = np.einsum("ij,ij->i", n, nm)
             valid = (d < rad) & (cos >= reg._MIN_NORMAL_AGREEMENT)
             if int(valid.sum()) < 20:
-                break
+                return None
             if trim_cap < 1.0:
                 dv = d[valid]
                 cut = np.quantile(dv, trim_cap)
@@ -297,7 +304,10 @@ def _short_icp(p0: np.ndarray, n0: np.ndarray, t0: np.ndarray, tree: cKDTree, ds
             pi, qi, ni = p[sel], dst[idx[sel]], nm[sel]
             r = np.einsum("ij,ij->i", qi - pi, ni)
             w = reg._compute_irls_weights(r, use_tukey=si >= 1)
-            delta = reg._point_to_plane_step(pi, qi, ni, w, max_trans_mm=2.0 * rad)
+            try:
+                delta = reg._point_to_plane_step(pi, qi, ni, w, max_trans_mm=2.0 * rad)
+            except reg._UnobservableStep:
+                return None
             t = _compose_delta(delta, t)
             if float(np.max(np.abs(delta - np.eye(4)))) < 1e-5:
                 break
@@ -343,6 +353,8 @@ def _pca_yaw_candidates(
     out = []
     for sc, t in chosen:
         t2 = _short_icp(ios_p, ios_n, t, tree, dst_p, dst_n, sign, stages, trim_cap=cfg.coarse_trim_fraction)
+        if t2 is None:
+            continue
         s2 = _trimmed_score(_apply(t2, ios_p), ios_n @ t2[:3, :3].T, tree, dst_n, cfg.coarse_trim_fraction, sign)
         out.append((s2, t2))
     out.sort(key=lambda x: x[0])
@@ -357,7 +369,152 @@ def _triplet_candidates(
     info = {"ok": bool(res.ok), "reason": res.reason, "inlier_fraction": float(res.inlier_fraction),
             "n_matched_triplets": int(res.n_matched_triplets), "ambiguous": bool(res.ambiguous),
             "mirror_competes": bool(res.mirror_competes)}
+    if not res.ok or res.ambiguous or res.mirror_competes or res.n_inliers < 3:
+        info["ok"] = False
+        return [], info
     return list(res.candidates), info
+
+
+@dataclass(frozen=True)
+class ScanbodyFeatures:
+    """Worker-style input. Each row holds 352 SHOT bins and 9 frame entries.
+
+    Rows MUST correspond to original mesh vertices, before any filtering.
+    Descriptor distances are dimensionless, separate from mm consensus errors.
+    """
+
+    target_faces: np.ndarray
+    source_shot: np.ndarray
+    target_shot: np.ndarray
+    descriptor_radius: float
+
+
+def _shot_rows(xyz: np.ndarray, shot: np.ndarray) -> np.ndarray:
+    if shot.shape != (len(xyz), 361):
+        raise AutoRegError("SHOT352 requires 352 bins and a 3x3 frame per vertex")
+    return np.isfinite(xyz).all(1) & np.isfinite(shot).all(1)
+
+
+def _neighbors(query, reference, radius, k, *, reciprocal=False):
+    """Worker 140239370 strict heap vs 1400621e0 inclusive reciprocal 1-NN.
+
+    No arbitrary tie winner for reciprocal matches. Return row pairs,
+    retaining the original IDs even when k exceeds the reference size.
+    """
+    radius = reg._require_finite_float(radius, "descriptor radius")
+    k = reg._require_strict_int(k, "k")
+    if not len(query) or not len(reference) or radius <= 0 or k < 1:
+        raise AutoRegError("Invalid neighbor search")
+    tree = cKDTree(reference)
+    if reciprocal:
+        d, j = tree.query(query, k=2)
+        back, i = cKDTree(query).query(reference, k=2)
+        hit = j[:, 0]
+        keep = ((d[:, 0] <= radius) & (d[:, 0] < d[:, 1])
+                & (back[hit, 0] <= radius) & (back[hit, 0] < back[hit, 1])
+                & (i[hit, 0] == np.arange(len(query))))
+        return np.column_stack((np.flatnonzero(keep), hit[keep]))
+    d, j = tree.query(query, k=list(range(1, min(k, len(reference)) + 1)))
+    row, col = np.nonzero(d < radius)
+    return np.column_stack((row, j[row, col]))
+
+
+def _box_translation(src, dst):
+    t = np.eye(4)
+    t[:3, 3] = (dst.min(0) + dst.max(0) - src.min(0) - src.max(0)) / 2
+    assert_rigid(t, name="scanbody_box")
+    return t
+
+
+def _scanbody_consensus(src, dst, cfg, gates):
+    """SAC over reciprocal descriptor matches. A box translation is never a result."""
+    if len(src) < 3:
+        raise AutoRegError("Insufficient reciprocal SHOT pairs")
+    # Sample across the whole mesh. A prefix of lexicographically ordered
+    # triples would repeatedly select the same first (possibly bad) feature.
+    rng = np.random.default_rng(cfg.seed)
+    if math.comb(len(src), 3) <= 125000:
+        triples = combinations(range(len(src)), 3)
+    else:
+        samples = rng.integers(len(src), size=(125000, 3))
+        samples.sort(axis=1)
+        triples = samples[(np.diff(samples, axis=1) > 0).all(axis=1)]
+    best = None
+    seen = set()
+    tolerance = float(np.float32(0.6))
+    for keep in _consensus_masks(src, dst, iter(triples), gates, tolerance):
+        n = int(keep.sum())
+        if n < 3 or n < gates.min_icp_fitness * len(src):
+            continue
+        key = np.packbits(keep).tobytes()
+        if key in seen:
+            continue
+        seen.add(key)
+        det, scale, spread = reg._analyze_landmarks(src[keep], dst[keep])
+        if (det <= 0 or scale is None or max(scale, 1 / scale) - 1 > gates.max_scale_deviation
+                or spread < gates.min_landmark_spread_ratio):
+            continue
+        t = reg._kabsch_se3(src[keep], dst[keep])
+        if np.any(np.linalg.norm(_apply(t, src[keep]) - dst[keep], axis=1) > tolerance):
+            continue
+        if best is not None:
+            angle, shift = _pose_separation(t, best[1], src)
+            if (min(best[0], n) >= max(best[0], n) * cfg.ambiguity_score_ratio
+                    and (angle >= cfg.distinct_angle_deg or shift >= cfg.distinct_shift_mm)):
+                raise AutoRegError("Ambiguous scanbody SAC")
+        if best is None or n > best[0]:
+            best = n, t
+        if n == len(src):
+            break
+    if best is None:
+        raise AutoRegError("Scanbody SAC failed")
+    return best
+
+
+def _consensus_masks(src, dst, triples, gates, tolerance):
+    """Vectorized polygon rejection and Kabsch, with bounded working memory."""
+    block = min(1024, max(1, 100000 // len(src)))
+    while True:
+        ids = np.asarray(list(islice(triples, block)))
+        if not ids.size:
+            return
+        x, y = src[ids], dst[ids]
+        a = np.linalg.norm(x - np.roll(x, 1, axis=1), axis=2)
+        b = np.linalg.norm(y - np.roll(y, 1, axis=1), axis=2)
+        good = (np.minimum(a, b) >= float(np.float32(.85)) * np.maximum(a, b)).all(1)
+        if not good.any():
+            continue
+        x, y = x[good], y[good]
+        valid = np.ones(len(x), bool)
+        for triangle in (x, y):
+            s = np.linalg.svd(triangle - triangle.mean(1, keepdims=True), compute_uv=False)
+            valid &= (s[:, 0] > 0) & (s[:, 1] >= gates.min_landmark_spread_ratio * s[:, 0])
+        if valid.any():
+            r, t = reg_init_triplet._kabsch_batch(x[valid], y[valid])
+            err = src @ r.transpose(0, 2, 1) + t[:, None, :] - dst
+            yield from np.linalg.norm(err, axis=2) <= tolerance
+
+
+def _scanbody_seed(v, f, dst, features, cfg, gates):
+    """A is the target surface, B the moving scanbody. Preserve original IDs."""
+    _, faces = reg._validate_mesh(dst, features.target_faces, "scanbody_target")
+    b, step = reg._scanbody_source_edges(v, f)
+    scores = reg._scanbody_target_scores(dst, faces)
+    a = np.flatnonzero(reg._scanbody_score_mask(scores))
+    bs, ts = np.asarray(features.source_shot, float), np.asarray(features.target_shot, float)
+    b = b[_shot_rows(v, bs)[b]]
+    a = a[_shot_rows(dst, ts)[a]]
+    # Precomputed descriptors cannot be averaged. Keep one original ID per cell.
+    _, unique = np.unique(np.floor(dst[a] / step), axis=0, return_index=True)
+    a = a[unique]
+    info = dict(source_keypoints=len(b), target_keypoints=len(a), voxel_mm=step)
+    if min(len(a), len(b)) < 3:
+        raise AutoRegError("Insufficient scanbody keypoints")
+    pairs = _neighbors(bs[b, :352], ts[a, :352], features.descriptor_radius, 1, reciprocal=True)
+    box = _box_translation(v, dst)
+    n, sac = _scanbody_consensus(_apply(box, v[b[pairs[:, 0]]]), dst[a[pairs[:, 1]]], cfg, gates)
+    info.update(reciprocal_pairs=len(pairs), sac_inliers=n)
+    return _compose_delta(sac, box), info
 
 
 # ---------------------------------------------------------------------------
@@ -393,7 +550,8 @@ def _measure(
 
 def _energy(m: Dict[str, Any]) -> float:
     """Điểm ứng viên (lớn = tốt): số điểm khớp 1 mm ưu tiên, hòa thì RMS nhỏ hơn (như chấm điểm BSR)."""
-    return float(m["n_inliers"]) * (1.0 - 0.05 * min(float(m["surface_rms_mm"] or 1.0), 1.0))
+    rms = m["surface_rms_mm"]
+    return float(m["n_inliers"]) * (1.0 - 0.05 * min(float(rms) if rms is not None else 1.0, 1.0))
 
 
 def _stability(
@@ -440,12 +598,46 @@ def propose_ios_to_cbct(
     gates: RegistrationConfig,
     stability: StabilityConfig,
     triplet_params: Optional[Dict[str, Any]] = None,
+    teeth_ios: Optional[reg.ToothCenters] = None,
+    teeth_cbct: Optional[reg.ToothCenters] = None,
+    tooth_jaw: Optional[str] = None,
+    scanbody: Optional[ScanbodyFeatures] = None,
 ) -> AutoRegProposal:
     """Đề xuất tư thế IOS->CBCT_LPS không cần landmark. Luôn ``draft_ai``; ``UNKNOWN`` khi không đủ tin cậy."""
-    _validate_cfg(config)
+    _validate_cfg(config, supplied_features=teeth_ios is not None or scanbody is not None)
     reg._validate_config(gates)
+    _validate_stability_config(stability, has_poi=False)
     v, f = reg._validate_mesh(ios_vertices, ios_faces, "ios")
     dst_p, dst_n = _pts_nrm(target_points, target_normals, "target")
+    tooth_seed = None
+    scan_seed = None
+    if scanbody is not None:
+        if any(x is not None for x in (teeth_ios, teeth_cbct, tooth_jaw)):
+            raise AutoRegError("Conflicting initialization modes")
+        if len(dst_p) != len(target_points):
+            raise AutoRegError("Scanbody target normals lost vertex correspondence")
+        try:
+            scan_seed, scan_info = _scanbody_seed(v, f, dst_p, scanbody, config, gates)
+        except RegistrationError as exc:
+            return AutoRegProposal(STATUS_UNKNOWN, REVIEW_STATUS, None, None, (str(exc),), {}, {}, "scanbody")
+    crop = None
+    if teeth_ios is not None or teeth_cbct is not None or tooth_jaw is not None:
+        if teeth_ios is None or teeth_cbct is None or tooth_jaw is None:
+            raise AutoRegError("Missing tooth centers or expected jaw")
+        try:
+            tooth_seed, centers, target_centers = reg.tooth_initial_pose(
+                teeth_ios, teeth_cbct, jaw=tooth_jaw, config=gates,
+            )
+        except RegistrationError as exc:
+            raise AutoRegError(str(exc)) from exc
+        # BSR 140b6f660. LPS +Z points superiorly, towards maxillary roots.
+        # Crop only for initialization. Coverage and QC retain the whole target.
+        below, above = (7.5, 30.0) if tooth_jaw == "upper" else (30.0, 7.5)
+        lo = target_centers.min(0) - [25.0, 25.0, below]
+        hi = target_centers.max(0) + [25.0, 25.0, above]
+        crop = ((dst_p >= lo) & (dst_p <= hi)).all(axis=1)
+        if crop.sum() < 100:
+            raise AutoRegError("Insufficient target after tooth crop")
     secs: Dict[str, float] = {}
     notes: List[str] = []
     rng = np.random.default_rng(config.seed)
@@ -458,17 +650,31 @@ def propose_ios_to_cbct(
     ios_p_all, ios_n_all = v[okn], nrm_all[okn] / np.linalg.norm(nrm_all[okn], axis=1)[:, None]
     ci = _grid_sample(ios_p_all, config.coarse_ios_points, rng)
     fi = _grid_sample(ios_p_all, config.final_ios_points, rng)
-    cd = _grid_sample(dst_p, config.coarse_target_points, rng)
+    coarse_p, coarse_n = (dst_p[crop], dst_n[crop]) if crop is not None else (dst_p, dst_n)
+    cd = _grid_sample(coarse_p, config.coarse_target_points, rng)
     ios_c, ios_cn = ios_p_all[ci], ios_n_all[ci]
     ios_f_p, ios_f_n = ios_p_all[fi], ios_n_all[fi]
-    dst_c, dst_cn = dst_p[cd], dst_n[cd]
+    dst_c, dst_cn = coarse_p[cd], coarse_n[cd]
     tree_c = cKDTree(dst_c)
     tree = cKDTree(dst_p)
     secs["prepare"] = time.perf_counter() - t0
 
     pool: List[Tuple[str, np.ndarray, float, float]] = []
     branch_info: Dict[str, Any] = {}
-    if config.use_pca_yaw:
+    if tooth_seed is not None or scan_seed is not None:
+        if tooth_seed is not None:
+            branch, seed = "tooth_id", tooth_seed
+            branch_info[branch] = {"pairs": len(centers), "crop_points": len(coarse_p)}
+        else:
+            branch, seed = "scanbody", scan_seed
+            branch_info[branch] = scan_info
+        p = _apply(seed, ios_c)
+        n = ios_cn @ seed[:3, :3].T
+        sign = min((1.0, -1.0), key=lambda s: _trimmed_score(
+            p, n, tree_c, dst_cn, config.coarse_trim_fraction, s))
+        pool.append((branch, seed, sign, _trimmed_score(
+            p, n, tree_c, dst_cn, config.coarse_trim_fraction, sign)))
+    elif config.use_pca_yaw:
         t1 = time.perf_counter()
         best_signs = []
         for sign in (1.0, -1.0):
@@ -480,7 +686,7 @@ def propose_ios_to_cbct(
         branch_info["pca_yaw_sign"] = best_signs[0][1]
         branch_info["pca_yaw_best_trimmed_mm"] = float(best_signs[0][0])
         secs["coarse_pca_yaw"] = time.perf_counter() - t1
-    if config.use_bsr_triplet:
+    if config.use_bsr_triplet and tooth_seed is None and scan_seed is None:
         if triplet_params is None:
             raise AutoRegError("use_bsr_triplet=True cần triplet_params (preset BSR)")
         t1 = time.perf_counter()
@@ -491,17 +697,19 @@ def propose_ios_to_cbct(
                 best_c = None
                 for sg in (1.0, -1.0):
                     t2 = _short_icp(ios_c, ios_cn, c, tree_c, dst_c, dst_cn, sg, stages, trim_cap=config.coarse_trim_fraction)
+                    if t2 is None:
+                        continue
                     s2 = _trimmed_score(_apply(t2, ios_c), ios_cn @ t2[:3, :3].T, tree_c, dst_cn,
                                         config.coarse_trim_fraction, sg)
                     if best_c is None or s2 < best_c[0]:
                         best_c = (s2, t2, sg)
-                pool.append(("bsr_triplet", best_c[1], best_c[2], best_c[0]))
+                if best_c is not None:
+                    pool.append(("bsr_triplet", best_c[1], best_c[2], best_c[0]))
             branch_info["bsr_triplet"] = info
         except reg_init_triplet.TripletInitError as exc:
             branch_info["bsr_triplet"] = {"ok": False, "reason": str(exc)}
         secs["coarse_bsr_triplet"] = time.perf_counter() - t1
 
-    best_overall: Optional[Tuple[float, str, np.ndarray, Dict[str, Any], float]] = None
     refined: List[Tuple[float, str, np.ndarray, Dict[str, Any], float]] = []
     t1 = time.perf_counter()
     pool.sort(key=lambda x: x[3])
@@ -520,6 +728,8 @@ def propose_ios_to_cbct(
         t_end = _compose_delta(t_icp, t_init)
         m = _measure(t_end, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign, config, {})
         m["converged"] = bool(conv)
+        m["rotation_weight_3deg"] = reg.rotation_penalty(t_init, t_end, threshold_deg=3)
+        m["rotation_weight_15deg"] = reg.rotation_penalty(t_init, t_end, threshold_deg=15)
         refined.append((_energy(m), src, t_end, m, sign))
     secs["icp_refine"] = time.perf_counter() - t1
     refined.sort(key=lambda x: -x[0])
@@ -529,6 +739,27 @@ def propose_ios_to_cbct(
     best_energy, best_src, t_best, m_best, sign_best = best
 
     reasons: List[str] = []
+    if tooth_seed is not None:
+        drift = np.linalg.norm(_apply(t_best, centers) - _apply(tooth_seed, centers), axis=1)
+        residual = np.linalg.norm(_apply(t_best, centers) - target_centers, axis=1)
+        m_best["tooth_max_drift_mm"] = float(drift.max())
+        m_best["tooth_max_residual_mm"] = float(residual.max())
+        if max(drift.max(), residual.max()) > gates.max_landmark_drift_mm:
+            reasons.append("tooth_landmark_drift")
+    if scan_seed is not None:
+        # Even apparently unique descriptors can belong to a symmetric body.
+        # Probe half turns about all principal axes. These may veto, never
+        # replace, the SAC pose. No point-to-point or box fallback.
+        center, axes = _pca_frame(ios_p_all)
+        for axis in axes:
+            turn = np.eye(4)
+            turn[:3, :3] = Rotation.from_rotvec(np.pi * axis).as_matrix()
+            turn[:3, 3] = center - turn[:3, :3] @ center
+            alt = _compose_delta(t_best, turn)
+            other = _measure(alt, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign_best, config, {})
+            if _energy(other) >= config.ambiguity_score_ratio * best_energy:
+                reasons.append("mo_ho: scanbody half-turn")
+                break
     # mơ hồ: ứng viên khác xa có điểm gần ngang
     probe = ios_f_p[:: max(len(ios_f_p) // 400, 1)]
     second = None
@@ -549,7 +780,7 @@ def propose_ios_to_cbct(
         mir = np.diag([-1.0, 1.0, 1.0])
         mp = (ios_c - cen) @ mir.T + cen
         mn = ios_cn @ mir.T
-        mc = _pca_yaw_candidates(mp, mn, dst_c, dst_cn, tree_c, config, sign_best) if config.use_pca_yaw else []
+        mc = _pca_yaw_candidates(mp, mn, dst_c, dst_cn, tree_c, config, sign_best)
         if mc:
             mf = (ios_f_p - cen) @ mir.T + cen
             mfn = ios_f_n @ mir.T

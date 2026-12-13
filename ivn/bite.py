@@ -60,6 +60,7 @@ from ivn.frames import FrameError, apply as apply_transform, assert_rigid
 from ivn.mesh_qc import MeshError, check_mesh, check_units
 from ivn.reg import (
     RegistrationError,
+    _UnobservableStep,
     _analyze_landmarks,
     _compute_irls_weights,
     _compute_vertex_normals,
@@ -1009,7 +1010,10 @@ def _icp_kd_refine(
             n_in = q_nrm[valid]
             r_plane = np.einsum("ij,ij->i", q_in - p_in, n_in)
             weights = _compute_irls_weights(r_plane, use_tukey=use_tukey)
-            delta = _centered_point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_d)
+            try:
+                delta = _centered_point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_d)
+            except _UnobservableStep:
+                break
             t_next = _fast_project_se3(delta @ t_cur)
 
             p_next = src_pts @ t_next[:3, :3].T + t_next[:3, 3][None, :]
@@ -1079,13 +1083,13 @@ def _icp_tri_refine(
         r_plane = np.einsum("ij,ij->i", q_in - p_in, n_in)
         weights = _compute_irls_weights(r_plane, use_tukey=True)
         origin = np.mean(p_in, axis=0)
-        delta_c = _point_to_plane_step(
-            p_in - origin[None, :],
-            q_in - origin[None, :],
-            n_in,
-            weights,
-            max_trans_mm=2.0 * max_dist_mm,
-        )
+        try:
+            delta_c = _point_to_plane_step(
+                p_in - origin[None, :], q_in - origin[None, :], n_in,
+                weights, max_trans_mm=2.0 * max_dist_mm,
+            )
+        except _UnobservableStep:
+            break
         r_full = delta_c[:3, :3]
         rotvec_full = Rotation.from_matrix(r_full).as_rotvec()
         t_full = delta_c[:3, 3]
@@ -2426,6 +2430,36 @@ def evaluate_bite_gates(
     return (len(reasons) == 0), tuple(reasons)
 
 
+def _plane_pair_probe(
+    points: np.ndarray, normals: np.ndarray, arch: _MeshQueryAccel, radius: float,
+) -> float | None:
+    """Independent symmetric plane ICP check at the final pose, per disjoint arch.
+
+    Project both tangent planes onto their common bisector. Keep the exact
+    triangle fit for QC. Report the RMS displacement of the proposed update
+    (mm), never a fabricated zero for an unobservable bite patch.
+    """
+    if len(points) < max(6, _MIN_EVAL_INLIERS):
+        return None
+    d, q, ids = arch.closest_points_with_tri(points)
+    target = arch.unit_normals[ids]
+    valid = (d <= radius) & (np.einsum("ij,ij->i", normals, target) >= _MIN_NORMAL_AGREEMENT)
+    if np.count_nonzero(valid) < max(6, _MIN_EVAL_INLIERS):
+        return None
+    p, q = points[valid], q[valid]
+    bisector = normals[valid] + target[valid]
+    bisector /= np.linalg.norm(bisector, axis=1)[:, None]
+    residual = np.einsum("ij,ij->i", q - p, bisector)
+    try:
+        delta = _centered_point_to_plane_step(
+            p, q, bisector, _compute_irls_weights(residual, use_tukey=True), 2 * radius,
+        )
+    except _UnobservableStep:
+        return None
+    assert_rigid(delta, name="plane_pair_delta")
+    return float(np.sqrt(np.mean(np.sum((apply_transform(delta, p) - p) ** 2, axis=1))))
+
+
 def align_bite(
     upper_vertices: np.ndarray,
     upper_faces: np.ndarray,
@@ -2848,7 +2882,16 @@ def align_bite(
         passed = False
         reasons = reasons + ("ambiguous_pose",)
 
+    plane_steps = {}
+    for role, mask, arch in (("upper", in_u, upper_accel), ("lower", in_l, lower_cbct_accel)):
+        step = _plane_pair_probe(bite_v_cbct[mask], bite_n_cbct[mask], arch, inlier_dist)
+        plane_steps[role] = step
+        if step is None:
+            passed = False
+            reasons += (f"{role}_plane_pair_unobservable",)
+
     provenance: dict[str, Any] = {
+        "plane_pair_step_rms_mm": plane_steps,
         "algorithm": "ppf_p2pl_tri_icp_se3",
         "version": "1.0",
         "frame": "CBCT_LPS",
