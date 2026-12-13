@@ -275,7 +275,7 @@ class RidgeProbe:
 
 
 def ridge_review_note(audit: SocketAudit | None, *, cap_assessable: bool = True,
-                      crest_depth_mm: float | None = None) -> str:
+                      crest_depth_mm: float | None = None, depth_mismatch: bool = False) -> str:
     notes = ["ESTIMATED · cần bác sĩ duyệt"]
     if audit is None:
         notes.append("Chưa khảo sát vỏ mào và ổ nhổ răng")
@@ -287,7 +287,10 @@ def ridge_review_note(audit: SocketAudit | None, *, cap_assessable: bool = True,
         elif audit.missing_cortical_cap:
             notes.append("Nghi thiếu vỏ mào")
         if audit.open_socket_suspected:
-            notes.append("Cần kiểm tra ổ nhổ răng")
+            warning = "Cần kiểm tra ổ nhổ răng"
+            if depth_mismatch:
+                warning += " — platform có thể nằm trong khoảng rỗng"
+            notes.append(warning)
     return ". ".join(notes)
 
 

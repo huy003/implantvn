@@ -237,11 +237,6 @@ def run_sinus_step(
 
     bone = LabelMap(seg.bone_mask, seg.affine)
     cavity = LabelMap(seg.air_mask, seg.affine)
-    if lift_spec is not None and implant is not None:
-        try:
-            sinus_lift.require_connected_air_in_fov(vol, seg)
-        except sinus_lift.SinusLiftError as exc:
-            return replace(result, lift_error=str(exc))
     try:
         if not _inside_roi(site, seg.roi_lps):
             raise sinus.SinusError("Điểm đo nằm ngoài ROI. Mở rộng hộp ROI.")
@@ -255,11 +250,19 @@ def run_sinus_step(
             raise sinus.SinusError("Mào hoặc đáy xoang quá sát biên ROI. Mở rộng hộp ROI.")
     except sinus.SinusError as exc:
         reason = "Chưa xác định được đáy xoang dọc trục implant."
+        lift_error = reason if lift_spec is not None else None
+        if lift_spec is not None and implant is not None:
+            try:
+                warning = sinus_lift.require_connected_air_in_fov(vol, seg)
+            except sinus_lift.SinusFovError as fov:
+                warning = str(fov)
+            if warning:
+                lift_error = f"{reason} {warning}"
         return replace(
             result,
             rbh_reason=str(exc),
             protrusion_error=reason if implant is not None else None,
-            lift_error=reason if lift_spec is not None else None,
+            lift_error=lift_error,
         )
 
     result = replace(
@@ -291,7 +294,7 @@ def run_sinus_step(
         return result
     try:
         lift = sinus_lift.simulate_sinus_lift(
-            bone, cavity, vol, _align_lift(lift_spec, site, rbh.axis_lps, seg),
+            bone, seg, vol, _align_lift(lift_spec, site, rbh.axis_lps, seg),
             error_budget_mm=preset.error_budget_mm,
         )
     except (sinus_lift.SinusLiftError, sinus.SinusError, GeometryError) as exc:
@@ -300,7 +303,7 @@ def run_sinus_step(
         if isinstance(exc.__cause__, GraftRegionError) and ridge_note is None:
             error = ("Không khảo sát được mào xương. Kiểm tra mốc GV, vùng ảnh và điểm bắt đầu "
                      "ngoài xương về phía thân răng.")
-        if isinstance(lift_spec, sinus_lift.RidgeLiftPlanSpec):
+        if isinstance(lift_spec, sinus_lift.RidgeLiftPlanSpec) or isinstance(exc, sinus_lift.SinusFovError):
             return replace(result, lift_error=error, ridge_note=ridge_note,
                            rbh_lower_bound_mm=None, rbh_lower_bound_after_budget_mm=None)
         return replace(result, lift_error=error)

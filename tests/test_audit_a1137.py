@@ -1,6 +1,6 @@
 """AUDIT-37: independent hostile probes for A11-37 (``3f0d814``).
 
-Strict xfails are open findings, see docs/audit/AUDIT_A11_37.md. All data is
+Regression cases from docs/audit/AUDIT_A11_37.md. All data is
 synthetic and reuses the AUDIT-35 phantom.
 """
 from __future__ import annotations
@@ -99,9 +99,8 @@ def test_unassessable_cap_is_still_reported_when_the_lift_fails_later():
     assert "Không đánh giá được vỏ mào" in base._text(result)
 
 
-# --- Open findings -----------------------------------------------------------
+# --- E1–E3 ------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="E1: the B1 early return discards RBH and implant protrusion")
 def test_enabling_the_lift_keeps_the_implant_measurements():
     volume = base._phantom(tunnel=("x", 1))
     off = base._run(volume, None, base.FULL_FOV)
@@ -110,9 +109,25 @@ def test_enabling_the_lift_keeps_the_implant_measurements():
     assert on.lift is None
     assert on.protrusion_upper_bound_mm == off.protrusion_upper_bound_mm
     assert on.rbh_display_uncertified_mm == off.rbh_display_uncertified_mm
+    assert on.rbh_reason == off.rbh_reason and on.rbh_status == "UNKNOWN"
+    assert on.protrusion_error == off.protrusion_error
 
 
-@pytest.mark.xfail(strict=True, reason="E2: air draining to the nasal cavity is reported as a clipped mask")
+def test_clipped_mask_keeps_the_ridge_survey():
+    result = base._run(base._phantom(socket=True, tunnel=("x", 1)), base._survey(3.0), base.FULL_FOV)
+    assert result.lift is None and "Mặt nạ xoang chạm biên" in result.lift_error
+    assert "Cần kiểm tra ổ nhổ răng" in result.ridge_note
+    assert "Mào khảo sát" in result.ridge_note
+
+
+def test_missing_floor_and_boundary_are_both_reported():
+    volume = base._phantom(tunnel=("x", 1))
+    volume.data[(base.Z >= 0) & (base.Z <= 5)] = base.SOFT
+    result = base._run(volume, PLAIN, base.FULL_FOV)
+    assert result.rbh_reason and result.protrusion_error
+    assert result.lift is None and "Mặt nạ xoang chạm biên" in result.lift_error
+
+
 def test_complete_sinus_with_an_ostium_is_not_called_clipped():
     volume = base._phantom()
     z, y, x = _zyx()
@@ -121,9 +136,13 @@ def test_complete_sinus_with_an_ostium_is_not_called_clipped():
     result = base._run(volume, base._survey(3.0), (16.0, 16.0, 32.0))
     assert not result.segmentation.air_mask[:, :, -1].any()
     assert "Mặt nạ xoang chạm biên" not in base._text(result)
+    assert result.lift is not None, result.lift_error
+    assert "Khí liên thông tới biên ảnh CBCT" in result.lift.note
+    assert "ESTIMATED" in result.lift.note
+    assert result.rbh_status == result.lift.rbh_status == "UNKNOWN"
+    assert result.lift.residual_bone_height_mm is result.lift.rbh_after_budget_mm is None
 
 
-@pytest.mark.xfail(strict=True, reason="E3: a deep socket fails the depth window and loses its warning")
 @pytest.mark.parametrize("depth", [3.0, 4.0])
 def test_deep_extraction_socket_is_named(depth):
     volume = base._phantom()
@@ -131,3 +150,5 @@ def test_deep_extraction_socket_is_named(depth):
     volume.data[(z >= 0) & (z < depth) & (np.hypot(x, y) <= 1.0)] = base.SOFT
     result = base._run(volume, base._survey(3.0))
     assert "Cần kiểm tra ổ nhổ răng" in base._text(result)
+    assert "platform có thể nằm trong khoảng rỗng" in result.ridge_note
+    assert result.lift is None and result.rbh_status == "UNKNOWN"

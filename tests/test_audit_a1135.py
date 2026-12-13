@@ -130,6 +130,18 @@ def test_sinus_cut_by_the_scan_is_refused_when_the_roi_stops_one_voxel_short():
     # The same air reaches the x=+12 face of the image; the ROI ends at x=+11.5.
     result = _run(_phantom(tunnel=("x", 1)), PLAIN, (23.0, 24.0, 36.0))
     assert result.lift is None
+    assert "Vùng khí liên thông chạm biên" in result.lift_error
+    assert result.rbh_status == "UNKNOWN"
+
+
+def test_broad_cut_beyond_roi_is_not_a_separate_air_chamber():
+    volume = _phantom()
+    z, y, x = np.ogrid[:len(Z), :len(X), :len(X)]
+    volume.data[(Z[z] >= 6) & (Z[z] <= 11) & (abs(X[y]) <= 2) & (X[x] >= 3)] = AIR
+    result = _run(volume, _survey(3.0), (16.0, 16.0, 32.0))
+    assert not result.segmentation.air_mask[:, :, -1].any()
+    assert result.lift is None and result.rbh_status == "UNKNOWN"
+    assert "Vùng khí liên thông chạm biên" in result.lift_error
 
 
 # --- Survey origin and ROI boundary -----------------------------------------
