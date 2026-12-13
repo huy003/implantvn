@@ -126,7 +126,6 @@ def test_connected_air_on_each_face_reaches_the_ui_in_vietnamese(tunnel):
     assert "scan boundary" not in _text(result)
 
 
-@pytest.mark.xfail(strict=True, reason="B1: the FOV check sees only the ROI-cropped mask")
 def test_sinus_cut_by_the_scan_is_refused_when_the_roi_stops_one_voxel_short():
     # The same air reaches the x=+12 face of the image; the ROI ends at x=+11.5.
     result = _run(_phantom(tunnel=("x", 1)), PLAIN, (23.0, 24.0, 36.0))
@@ -171,7 +170,6 @@ def test_socket_is_flagged_and_an_intact_crest_is_not():
         assert ("Cần kiểm tra ổ nhổ răng" in result.lift.note) is socket, result.lift.note
 
 
-@pytest.mark.xfail(strict=True, reason="B2: nothing ties the surveyed crest to the implant site")
 def test_bone_coronal_to_the_site_cannot_stand_in_for_the_crest():
     # Same socket. A longer pull-back makes the probe stop on the plate at z=-5..-4.
     result = _run(_phantom(socket=True, opposing=True), _survey(7.0))
@@ -188,7 +186,6 @@ def test_cap_flag_follows_the_typed_cancellous_value_on_the_same_image():
     assert "Nghi thiếu vỏ mào" in high.lift.note
 
 
-@pytest.mark.xfail(strict=True, reason="B3: cortical cut-off below the bone threshold makes the cap test vacuous")
 def test_cap_test_that_cannot_fail_is_not_reported_as_passed():
     # Cut-off 567.5 is under the preset bone threshold 600: every bone voxel is "cortex".
     result = _run(_phantom(bone_gv=700), _survey(3.0, cancellous=200))
@@ -196,7 +193,6 @@ def test_cap_test_that_cannot_fail_is_not_reported_as_passed():
     assert result.lift is None or "vỏ mào" in text
 
 
-@pytest.mark.xfail(strict=True, reason="B4: audit result is dropped when the lift fails after the audit")
 def test_socket_warning_survives_a_later_lift_failure():
     tall = SinusLiftPlanSpec(PLATFORM, AXIS, 50.0, 1.5, "lateral")
     result = _run(_phantom(socket=True), _survey(3.0, spec=tall))

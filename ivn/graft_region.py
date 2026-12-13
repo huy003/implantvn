@@ -214,6 +214,28 @@ class RidgeProbe:
         if not math.isfinite(contrast) or contrast <= 0 or self.cortical_ratio <= 1:
             raise GraftRegionError("Cần GV xương xốp > GV khí và tỷ lệ vỏ > 1")
 
+    def can_assess_cap(self, bone_threshold: float | None) -> bool:
+        """A threshold-derived mask must still admit non-cortical bone."""
+        if bone_threshold is None:  # Independent binary mask, e.g. a manually drawn graft.
+            return True
+        cutoff = self.air_gv + self.cortical_ratio * (self.cancellous_gv - self.air_gv)
+        return math.isfinite(cutoff) and cutoff > bone_threshold
+
+    def crest_depth_mm(self, audit: SocketAudit, offset_mm: float, rbh_crest_mm: float) -> float:
+        """Locate the peripheral entry along the implant axis, relative to the platform."""
+        depth = audit.peripheral_bone_depth_mm - offset_mm
+        # Compare the annulus with the central RBH entry. Allow one probe radius
+        # for local relief (including a socket) and one axial sampling interval.
+        # Never increase this window with the user-selected pull-back distance.
+        window = self.config.probe_radius_mm + self.config.sample_step_mm
+        mismatch = abs(depth - rbh_crest_mm)
+        if not math.isfinite(mismatch) or mismatch > window:
+            raise GraftRegionError(
+                f"Mào khảo sát ở {depth:+.2f} mm so với platform, lệch quá {window:g} mm "
+                f"so với mào RBH ({rbh_crest_mm:+.2f} mm). Kiểm tra lại khoảng lùi."
+            )
+        return depth
+
     def audit(self, bone: LabelMap, vol: Volume, site_lps, axis_lps) -> SocketAudit:
         """Start coronal to the crest. Keep all shell samples in the original FOV."""
         _validate_volume(vol)
@@ -252,12 +274,17 @@ class RidgeProbe:
             raise GraftRegionError(str(exc)) from exc
 
 
-def ridge_review_note(audit: SocketAudit | None) -> str:
+def ridge_review_note(audit: SocketAudit | None, *, cap_assessable: bool = True,
+                      crest_depth_mm: float | None = None) -> str:
     notes = ["ESTIMATED · cần bác sĩ duyệt"]
     if audit is None:
         notes.append("Chưa khảo sát vỏ mào và ổ nhổ răng")
     else:
-        if audit.missing_cortical_cap:
+        if crest_depth_mm is not None:
+            notes.append(f"Mào khảo sát ở {crest_depth_mm:+.2f} mm so với platform (chiều dương về phía chóp)")
+        if not cap_assessable:
+            notes.append("Không đánh giá được vỏ mào vì ngưỡng vỏ không cao hơn ngưỡng xương")
+        elif audit.missing_cortical_cap:
             notes.append("Nghi thiếu vỏ mào")
         if audit.open_socket_suspected:
             notes.append("Cần kiểm tra ổ nhổ răng")

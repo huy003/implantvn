@@ -78,6 +78,7 @@ class SinusStepResult:
     protrusion_error: str | None = None
     lift: sinus_lift.SinusLiftResult | None = None
     lift_error: str | None = None
+    ridge_note: str | None = None
 
     @property
     def rbh_status(self) -> str:
@@ -101,7 +102,7 @@ class SinusStepResult:
             lines.append(f"Thể tích mô phỏng nâng xoang (ESTIMATED) {self.lift.planned_volume_mm3:.1f} mm³")
             lines.append(self.lift.note)
         else:
-            lines.append(ridge_review_note(None))
+            lines.append(self.ridge_note or ridge_review_note(None))
         if self.lift_error:
             lines.append(f"Mô phỏng nâng xoang UNKNOWN • {self.lift_error}")
         return lines
@@ -199,7 +200,7 @@ def _align_lift(spec, site, axis, seg):
         pad = config.probe_radius_mm + np.abs(seg.affine[:3, :3]).sum(axis=1) / 2
         if not _inside_roi((origin, end), seg.roi_lps, pad):
             raise sinus_lift.SinusLiftError("Hộp ROI chưa phủ toàn bộ vùng khảo sát mào xương.")
-        spec = replace(spec, ridge_site_lps=origin)
+        spec = replace(spec, ridge_site_lps=origin, bone_threshold=seg.bone_threshold)
     return replace(spec, site_lps=site, axis_lps=axis)
 
 
@@ -236,6 +237,11 @@ def run_sinus_step(
 
     bone = LabelMap(seg.bone_mask, seg.affine)
     cavity = LabelMap(seg.air_mask, seg.affine)
+    if lift_spec is not None and implant is not None:
+        try:
+            sinus_lift.require_connected_air_in_fov(vol, seg)
+        except sinus_lift.SinusLiftError as exc:
+            return replace(result, lift_error=str(exc))
     try:
         if not _inside_roi(site, seg.roi_lps):
             raise sinus.SinusError("Điểm đo nằm ngoài ROI. Mở rộng hộp ROI.")
@@ -290,11 +296,13 @@ def run_sinus_step(
         )
     except (sinus_lift.SinusLiftError, sinus.SinusError, GeometryError) as exc:
         error = str(exc)
-        if isinstance(exc.__cause__, GraftRegionError):
+        ridge_note = getattr(exc, "ridge_note", None)
+        if isinstance(exc.__cause__, GraftRegionError) and ridge_note is None:
             error = ("Không khảo sát được mào xương. Kiểm tra mốc GV, vùng ảnh và điểm bắt đầu "
                      "ngoài xương về phía thân răng.")
         if isinstance(lift_spec, sinus_lift.RidgeLiftPlanSpec):
-            return replace(result, lift_error=error, rbh_lower_bound_mm=None, rbh_lower_bound_after_budget_mm=None)
+            return replace(result, lift_error=error, ridge_note=ridge_note,
+                           rbh_lower_bound_mm=None, rbh_lower_bound_after_budget_mm=None)
         return replace(result, lift_error=error)
     if lift.rbh_status == "UNKNOWN":
         result = replace(result, rbh_lower_bound_mm=None, rbh_lower_bound_after_budget_mm=None)
