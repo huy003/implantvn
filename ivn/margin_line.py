@@ -979,11 +979,31 @@ def _is_cap_click(v, in_comp, start, axis, origin, snap):
     A tilted cap can rise across the disk without any such wall.
     """
     radius = np.linalg.norm(np.cross(v - origin, axis), axis=1)
+    # A central click can see the steep sides of a fossa within the snap
+    # patch. It cannot anchor a peripheral ridge around this axis.
+    if radius[start] <= snap:
+        return True
     disk = in_comp & (radius <= radius[start] + snap)
     delta = v[disk] - v[start]
     run = np.linalg.norm(np.cross(delta, axis), axis=1)
     c = _WALL_BANDS[-1][0]
-    return not np.any(delta @ axis > snap + run * (math.sqrt(1 - c * c) / c))
+    # Height above snap noise and wall slope are independent requirements.
+    # Adding the noise allowance to the rise hides short walls across a ledge.
+    return not np.any(delta @ axis > np.maximum(snap, run * (math.sqrt(1 - c * c) / c)))
+
+
+def _check_single_ridge(points, axis, origin, snap):
+    """Reject local excursions even if the *mean* curvature looks convex."""
+    # DentCraft margin_smooth.rs PEAK_REACH_MM. Compare in radius and
+    # height at equal arc distances, independent of mesh subdivision.
+    reach = 0.75
+    arc = np.cumsum(np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1))
+    rel = points - origin
+    profile = (np.linalg.norm(np.cross(rel, axis), axis=1), rel @ axis)
+    offsets = arc[:, None] + np.array([-reach, reach])
+    residual = [x - np.interp(offsets, arc, x, period=arc[-1]).mean(axis=1) for x in profile]
+    if np.any(np.hypot(*residual) > snap):
+        raise MarginLineError("single-point loop deviates from the local ridge")
 
 
 def _propose_pass(v, f, allowed, ridge, axis, center):
@@ -1366,6 +1386,10 @@ def trace_margin_line(
     else:
         loop = _route_dentcraft(v, g, ridge, waypoints, allowed, boundary, neighborhood, params, notes)  # type: ignore[arg-type]
     length = _validate_loop(loop, g, v, boundary, ax, org, params)
+    if n_ctrl == 1:
+        if h_vals[loop].mean() <= 0:
+            raise MarginLineError("single-point margin requires a convex ridge")
+        _check_single_ridge(v[loop], ax, org, params.snap_radius_mm)
     if proposal:
         _validate_loop(loop, g, v, boundary, ax, v[start[0]], params)
         # Removing the loop must isolate the clicked cap from the rest of the scan.

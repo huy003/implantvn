@@ -1831,14 +1831,18 @@ def _surface_crossing(a, b, boundary=None):
     return None if ambiguous else False
 
 
+def _vertex_components(f, n_vertices):
+    graph = csr_matrix((np.ones(2 * len(f), np.uint8),
+                        (f[:, 0].repeat(2), f[:, 1:].ravel())),
+                       shape=(n_vertices, n_vertices))
+    _, labels = connected_components(graph, directed=False)
+    return labels
+
+
 def _contains_shell(src, dst):
     # Only valid after proving the surfaces disjoint. Winding is constant
     # on each connected shell, so one representative per shell suffices.
-    f = src.faces
-    graph = csr_matrix((np.ones(2 * len(f), np.uint8),
-                        (f[:, 0].repeat(2), f[:, 1:].ravel())),
-                       shape=(len(src.vertices),) * 2)
-    _, labels = connected_components(graph, directed=False)
+    labels = _vertex_components(src.faces, len(src.vertices))
     _, first = np.unique(labels[src.used_vertex_indices], return_index=True)
     points = src.used_vertices[first]
     winding = dst.winding_numbers(points)
@@ -1906,10 +1910,10 @@ def _cervical_weights(mesh, axis, settings):
         level = (np.asarray(profile.margin_lps) @ axis).max()
         ramp = profile.ramp_mm
     elif len(wall) >= 3 and np.linalg.matrix_rank(wall - wall[0]) >= 2:
-        # Unlabelled samples do not identify which ones belong to the high
-        # side of a sloping collar. Protect the full sampled height range.
-        level = (wall @ axis).max()
+        # Intaglio samples can include the ceiling. Estimate the collar from
+        # the outer envelope instead, protecting one wall thickness at its foot.
         ramp = settings.config.min_wall_mm
+        level = (mesh.used_vertices @ axis).min() + ramp
     else:
         # Sparse probes cannot define a collar. Bound the whole surface by
         # the configured seal tolerance instead.
@@ -1917,9 +1921,13 @@ def _cervical_weights(mesh, axis, settings):
     height = mesh.vertices @ axis - level
     height[height <= _ZERO_DIST_EPS] = 0
     if settings.profile is None:
-        # Also pin basal facets extending above the sampled range.
-        basal = mesh.unit_normals @ axis < -_ZERO_DIST_EPS
-        height[mesh.faces[basal]] = 0
+        # Follow a sloping base beyond the band only through facets whose
+        # downward component dominates the transverse one. An isolated
+        # undercut or a slightly noisy axial wall is not a cervical anchor.
+        basal = mesh.faces[mesh.unit_normals @ axis < -np.sqrt(0.5)]
+        if len(basal):
+            labels = _vertex_components(basal, len(height))
+            height[np.isin(labels, labels[height == 0])] = 0
     return smoothstep_s(np.clip(height / ramp, 0, 1))[:, None]
 
 
