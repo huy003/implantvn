@@ -1,0 +1,99 @@
+{
+  "wp": "R-31",
+  "scope": "static_research_only",
+  "ivn_base": "feb604489a89090950ffff7a51f4862393edec37",
+  "evidence_doc": "docs/research/R-31_final_exhaust.md",
+  "tracker_ids": [
+    "BSR-SLICE-DICOM",
+    "BSR-REPORT-DRILL",
+    "BSR-MESH-REPAIR"
+  ],
+  "coverage": {
+    "unit": "manifest_key",
+    "shard": "x/kb/exhaust/shards/R-31_final_exhaust.jsonl",
+    "shard_sha256": "1d1e3fcaeb9429708438008e7c3c207d4c7aa4c34ab10dedbe798cf799ee1297",
+    "read": 892,
+    "marked": 892,
+    "l2": 814,
+    "l3": 78,
+    "next_line_index": 892,
+    "next_key": "BSP_CAD.dll_0A36E0CD3BAC!1801cffd0",
+    "remaining": 864,
+    "notes_sha256": "f90f87d28bdac8e1921a980c3971281851a609280e6c1711758abeb19e5f8441",
+    "readback_mismatches": 0,
+    "batches": [
+      44,
+      42,
+      42,
+      44,
+      43,
+      50,
+      43,
+      42,
+      44,
+      44,
+      44,
+      44,
+      45,
+      45,
+      47,
+      45,
+      47,
+      45,
+      46,
+      46
+    ],
+    "manifest_total": 20994,
+    "manifest_l2_plus": 20130,
+    "manifest_l2_plus_before": 19238
+  },
+  "new_gaps": [
+    {
+      "id": "R31-01",
+      "status": "OPEN",
+      "area": "Phân biệt ba cách lấy mẫu tại đầu mút trong chế độ đối chiếu",
+      "bsr": [
+        "BlueSkyPlan.exe!140aa34c0",
+        "BlueSkyPlan.exe!140aa3550",
+        "BlueSkyPlan.exe!140aa2fc0",
+        "BlueSkyPlan.exe!140730e80"
+      ],
+      "oss": "Dental-CBCT-Viewer/src/core/archCurve.ts:23-40",
+      "ivn": "ivn/canal.py:238-258",
+      "evidence": "Slot 12/13 giữ 0<t<1. Lấy mẫu hàng loạt đi thẳng từ t=0. np.clip thay cả giá trị trong khoảng mở gần hai biên. Với 157 đoạn cách đều 1 mm và 64 bước, chênh lớn nhất so với mô phỏng slot 12 là 4,644e-6 mm.",
+      "decision": "Kiểm riêng hai caller trước khi đổi bản đối chiếu. Không thay đổi pipeline hoặc ngưỡng an toàn."
+    },
+    {
+      "id": "R31-02",
+      "status": "OPEN",
+      "area": "Điểm ứng viên trên đường quét trước khớp cung răng",
+      "bsr": [
+        "BlueSkyPlan.exe!140d4e2d0",
+        "BlueSkyPlan.exe!140d4c110",
+        "BlueSkyPlan.exe!140d491f0",
+        "BlueSkyPlan.exe!1406ff110",
+        "BlueSkyPlan.exe!140d4dcd0",
+        "BlueSkyPlan.exe!140d4e0a0"
+      ],
+      "oss": "Dental-CBCT-Viewer/src/core/archDetect.ts:47-97",
+      "ivn": "ivn/pano.py:1122-1149, slicer/ImplantVN/ImplantVNLib/logic/pano_step.py:531-543",
+      "evidence": "BP so int16 >527 nếu |dx|>|dy|, còn lại >749. Đòi sigma >=30, giữ v>=m+0,1 sigma rồi lấy trung vị từng trục. Cùng caller có phép tách theo độ lệch nhân trọng số. OSS dùng tâm MIP, ivn nhận điểm có sẵn.",
+      "decision": "Kiểm phép hiệu chuẩn, độ nhạy hướng và provenance trước khi cân nhắc tích hợp."
+    },
+    {
+      "id": "R31-03",
+      "status": "OPEN",
+      "area": "Đối chiếu hàm khai báo với hướng implant và model",
+      "bsr": [
+        "BlueSkyPlan.exe!140275540",
+        "BlueSkyPlan.exe!140269860",
+        "BlueSkyPlan.exe!14095bf80",
+        "BlueSkyPlan.exe!1409eb110"
+      ],
+      "oss": "Dental-CBCT-Viewer/src/core/implantGeometry.ts:98-111",
+      "ivn": "ivn/guide_pipeline.py:313-321,440-455",
+      "evidence": "BP hỏi lại khi Maxilla <0,3 hoặc Mandible >0,7. Điểm theo tỉ phần trục z>0,1 với nhánh dự phòng theo model. ivn định dấu PCA theo hàm khai báo.",
+      "decision": "Kiểm quy ước trục và ca hai hàm trước khi cân nhắc cảnh báo. Không tự đổi hàm."
+    }
+  ]
+}

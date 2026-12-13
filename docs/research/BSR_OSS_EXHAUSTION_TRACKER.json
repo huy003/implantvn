@@ -65,6 +65,7 @@
       ],
       "status": "DECODED_L3",
       "note": "Covers MPR/CPR slicing along implant axis, compressed DICOM (J2K/RLE) and 4-up matrix management.",
+      "supplemental_evidence_r31": "docs/research/R-31_final_exhaust.md — BP 140d4e2d0 filters scan samples by direction and returns coordinate medians. 140aa34c0 and 140aa2fc0 use distinct endpoint rules.",
       "supplemental_evidence_r28": "docs/research/R-28_exhaust_tail_part1.md — BP 140a893a0 signed arc inversion, 140dcc3b0 spacing and 14121c390 packed buffer lengths.",
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Follow GDCM buffer/codec dispatch and shared implant frame. Use BSP 0x140638850 for scene management. PartitionedMatrixView belongs to Ceres.",
@@ -99,6 +100,7 @@
         "BlueSkyPlan.exe!CExportDataDialog"
       ],
       "status": "DECODED_L3",
+      "supplemental_evidence_r31": "docs/research/R-31_final_exhaust.md — BP 1407c4190 confirms eight header columns. 1407d4410 warns about fallback when a kit is missing.",
       "note": "Resolve L2 tube/deviation columns in K14 and treatment/cost summary structure.",
       "evidence_doc": "docs/research/R-08_bsr_exhaustion_part1.md",
       "decision": "PORT cột Drill Type, mã ống, góc implant-abutment; thêm độ sâu chế độ drill-stop L+stop-H. 0x140974d90 là mũi khoan dài nhất (đính chính K14).",
@@ -129,6 +131,7 @@
       ],
       "status": "DECODED_L3",
       "note": "Cross-check against ivn/ios_close.py, ivn/mesh_ops.py, ivn/mesh_decimate.py.",
+      "supplemental_evidence_r31": "docs/research/R-31_final_exhaust.md — BP 140944e40 strictly reduces squared valence error before flipping. 1403056c0 applies two passes per iteration.",
       "supplemental_evidence_r28": "docs/research/R-28_exhaust_tail_part1.md — BP UniformRemesherT 14093f710 and 14093f630 compare squared edge lengths. SP 14087d8c0 compares squared projected distances.",
       "evidence_doc": "docs/research/R-09_bsr_exhaustion_part2.md",
       "decision": "Trace tooth boundaries to 0x140302f90. Retain independent topology and intersection checks beyond VTK edge incidence. Keep quadric units distinct.",
