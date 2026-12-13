@@ -37,6 +37,7 @@ Core geometric and clinical-safety invariants:
 from __future__ import annotations
 
 import os
+import typing
 from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Any
@@ -46,8 +47,12 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
+from ivn.frames import assert_rigid
 from ivn.mesh_io import MeshIOError, load_mesh
 from ivn.mesh_qc import MeshError, check_mesh, check_units
+
+if typing.TYPE_CHECKING:
+    from .crown_eval import CrownEvalConfig, ThicknessProfile
 
 # Internal numerical/structural constants (NOT clinical thresholds; underscore-prefixed).
 _VALID_PERMANENT_FDI = frozenset(
@@ -984,6 +989,7 @@ def _max_penetration_bnb(
     dst: _MeshQueryAccel,
     *,
     initial_depth: float = 0.0,
+    stop_on_contact: bool = False,
 ) -> tuple[float, np.ndarray | None, np.ndarray | None]:
     """SE(3)-invariant 1-Lipschitz + convex-triangle branch-and-bound for max penetration depth.
 
@@ -993,6 +999,7 @@ def _max_penetration_bnb(
     destination triangle ``T_dst(c)``:
         ``ub(T) = min(R_T - s(c, dst), max_{i=0..2} d(v_i, T_dst(c)))``
     is a mathematically exact, SE(3)-invariant upper bound on interior depth over ``T``.
+    With stop_on_contact, only a positive witness is needed, not the maximum.
     """
     best_depth = float(initial_depth)
     best_src_pt: np.ndarray | None = None
@@ -1107,6 +1114,8 @@ def _max_penetration_bnb(
 
     # Seed from exact vertices of src inside dst AABB (immediately hits vertex peaks).
     _update_from_points(src.used_vertices)
+    if stop_on_contact and best_depth > 0:
+        return best_depth, best_src_pt, best_dst_pt
 
     # Conservative exact filter: triangles whose AABB cannot touch dst AABB have zero interior points.
     t_ov = np.all((src.tri_min <= dst.bbox_max) & (src.tri_max >= dst.bbox_min), axis=1)
@@ -1119,10 +1128,12 @@ def _max_penetration_bnb(
     )
 
     for _ in range(_BNB_MAX_ITERS):
-        if len(pool_tris) == 0:
+        if len(pool_tris) == 0 or (stop_on_contact and best_depth > 0):
             break
 
         thresh = _prune_thresh()
+        if stop_on_contact and np.any((pool_ubs > thresh) & (pool_depths >= _BNB_MAX_DEPTH)):
+            raise CrownError("Could not exclude collision at subdivision limit")
         alive = (pool_ubs > thresh) & (pool_depths < _BNB_MAX_DEPTH)
         if not np.any(alive):
             break
@@ -1167,6 +1178,8 @@ def _max_penetration_bnb(
                 pool_ubs = np.concatenate((pool_ubs, new_ubs), axis=0)
                 pool_depths = np.concatenate((pool_depths, new_deps), axis=0)
 
+    if stop_on_contact and best_depth == 0 and np.any(pool_ubs > _prune_thresh()):
+        raise CrownError("Could not exclude collision at iteration limit")
     return best_depth, best_src_pt, best_dst_pt
 
 
@@ -1613,6 +1626,140 @@ def _load_and_validate_mesh_role(
     return v, f, qc
 
 
+def required_thickness(d_margin_mm, normal_dot_axis, *, margin_mm, wall_mm, occlusal_mm, ramp_mm):
+    """DentCraft 70882f9 crown.rs target at inner samples (mm), before material floor."""
+    from .crown_bottom import smoothstep_s
+
+    margin, wall, occlusal, ramp = (
+        _validate_finite_float(name, value, min_value=0, strict_min=True)
+        for name, value in (("margin_mm", margin_mm), ("wall_mm", wall_mm),
+                            ("occlusal_mm", occlusal_mm), ("ramp_mm", ramp_mm))
+    )
+    d, dot = np.asarray(d_margin_mm), np.asarray(normal_dot_axis)
+    if (d.dtype.kind not in "iuf" or dot.dtype.kind not in "iuf" or not d.size or not dot.size
+            or not np.isfinite(d).all() or not np.isfinite(dot).all() or np.any(d < 0)
+            or np.any(dot < -1 - 1e-12) or np.any(dot > 1 + 1e-12)):
+        raise CrownError("Expected finite nonnegative distances and unit-vector dot products")
+    try:
+        full = wall + (occlusal - wall) * smoothstep_s(np.clip(2.0 * dot, 0, 1))
+        return margin + (full - margin) * smoothstep_s(np.clip(d / ramp, 0, 1))
+    except ValueError as exc:
+        raise CrownError("Incompatible thickness sample shapes") from exc
+
+
+@dataclass(frozen=True)
+class CollisionSettings:
+    """Fixed inner samples and direction toward the antagonist, in CBCT_LPS (mm).
+
+    R-08 CAD 0x180105200 algorithm steps. The shrink direction defaults to
+    BSR X. Pass the local mesiodistal direction for an oriented restoration.
+    """
+    direction_lps: Any
+    inner_wall_lps: Any
+    config: CrownEvalConfig
+    profile: ThicknessProfile | None = None
+    mesiodistal_lps: Any = (1., 0., 0.)
+    max_iterations: int = 1000
+
+
+@dataclass(frozen=True)
+class CollisionResult:
+    vertices_lps: np.ndarray
+    faces: np.ndarray
+    modes: tuple[int, ...]
+    min_sampled_wall_mm: float
+    status: str = "ESTIMATED"
+
+
+def _unit_direction(value, name):
+    vector = _validate_vec3(name, value)
+    norm = np.linalg.norm(vector)
+    if not np.isfinite(norm) or norm < _MIN_VECTOR_NORM:
+        raise CrownError(f"{name} has no usable direction")
+    return vector / norm
+
+
+def _overlaps(a, b, local_axes):
+    """Two-sided containment and edge/face penetration, including hidden neighbours."""
+    if np.any(a.bbox_max <= b.bbox_min) or np.any(b.bbox_max <= a.bbox_min):
+        return False
+    # A support plane also certifies separation for tilted, coplanar faces.
+    # Reuse the mesh query's numerical zero, never the clinical contact band.
+    for axis in local_axes:
+        pa, pb = a.used_vertices @ axis, b.used_vertices @ axis
+        if min(pa.max() - pb.min(), pb.max() - pa.min()) <= _ZERO_DIST_EPS:
+            return False
+    # Identical surfaces have no strictly interior vertices.
+    if (np.array_equal(a.bbox_min, b.bbox_min) and np.array_equal(a.bbox_max, b.bbox_max)
+            and all(np.all(dst.closest_points(src.used_vertices)[0] <= _ZERO_DIST_EPS)
+                    for src, dst in ((a, b), (b, a)))):
+        return True
+    for src, dst in ((a, b), (b, a)):
+        depth = _max_penetration_bnb(src, dst, stop_on_contact=True)[0]
+        if not np.isfinite(depth):
+            raise CrownError("Indeterminate collision depth")
+        if depth > 0:
+            return True
+    return False
+
+
+def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
+                           settings: CollisionSettings) -> CollisionResult:
+    """R-08 CAD 0x180106b10 on a closed outer envelope, without mutating inputs.
+
+    One update per iteration. Opposing contact overrides the proximal mode.
+    The fixed intaglio is sampled before and after the proposed adjustment.
+    Failure to converge or to preserve material raises without returning a candidate.
+    """
+    from .crown_eval import _mesh_query, audit_wall_thickness
+
+    if not isinstance(settings, CollisionSettings):
+        raise CrownError("CollisionSettings required")
+    limit = settings.max_iterations
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise CrownError("max_iterations must be in 1..1000")
+    axis = _unit_direction(settings.direction_lps, "direction_lps")
+    x = _unit_direction(settings.mesiodistal_lps, "mesiodistal_lps")
+    original = _mesh_query(crown_mesh, "crown")
+    neighbours = [_mesh_query(mesh, "adjacent") for mesh in adjacent_meshes]
+    opposing = _mesh_query(opposing_mesh, "opposing") if opposing_mesh is not None else None
+    if len(neighbours) > 2 or (not neighbours and opposing is None):
+        raise CrownError("Expected one or two neighbours and/or an opposing mesh")
+    center = original.used_vertices.mean(axis=0)
+    directions = [other.used_vertices.mean(axis=0) - center for other in neighbours]
+    faces = original.faces
+    shape = original.vertices.copy()
+    pose = np.eye(4)
+    modes = []
+    for iteration in range(limit + 1):
+        vertices = shape + pose[:3, 3]
+        current = original if not iteration else _MeshQueryAccel(vertices, faces)
+        if opposing is not None and _overlaps(current, opposing, (axis, x)):
+            mode = 0
+        else:
+            hits = [j for j, other in enumerate(neighbours) if _overlaps(current, other, (x, axis))]
+            mode = len(hits) if hits else None
+        if not iteration or mode is None:
+            if np.any(np.einsum("ij,ij->i", current.n2, original.n2) <= 0):
+                raise CrownError("Collision correction inverted a face")
+            wall = audit_wall_thickness(settings.inner_wall_lps, (vertices, faces),
+                                        config=settings.config, profile=settings.profile)
+            if wall.below_minimum:
+                raise CrownError("Insufficient wall thickness")
+        if mode is None:
+            return CollisionResult(vertices, faces.copy(), tuple(modes), wall.min_sampled_wall_mm)
+        if iteration == limit:
+            raise CrownError("Collision correction did not converge")
+        modes.append(mode)
+        if mode == 2:
+            # Anisotropic shape edit, separate from the rigid pose.
+            shape -= 0.005 * np.outer((shape - center) @ x, x)
+        else:
+            direction = axis if mode == 0 else _unit_direction(directions[hits[0]], "neighbour direction")
+            pose[:3, 3] -= 0.005 * direction
+            assert_rigid(pose)
+
+
 def analyze_crown_contacts(
     crown_mesh_path: str | os.PathLike[str] | PurePath,
     opposing_mesh_path: str | os.PathLike[str] | PurePath,
@@ -1623,6 +1770,7 @@ def analyze_crown_contacts(
     min_size_mm: float,
     max_size_mm: float,
     spec: VirtualCrownSpec | None = None,
+    collision_settings: CollisionSettings | None = None,
 ) -> CrownAnalysisResult:
     """Load crown/opposing/optional adjacent meshes and analyze static contacts.
 
@@ -1630,6 +1778,8 @@ def analyze_crown_contacts(
     via ``ivn.mesh_qc.check_mesh`` and ``ivn.mesh_qc.check_units`` with caller-supplied
     ``min_size_mm`` / ``max_size_mm``, plus closed watertightness and outward normals.
     Missing optional adjacent meshes yield ``None`` contacts (never ``0.0``).
+    With collision_settings the returned mesh and contacts describe an ESTIMATED
+    proposal. The optional spec describes the original, unadjusted template.
     """
     tol = _validate_finite_float(
         "contact_tolerance_mm",
@@ -1685,6 +1835,19 @@ def analyze_crown_contacts(
         qc_reports["distal"] = dist_qc
         distal_mesh = (dist_v, dist_f)
 
+    if collision_settings is not None:
+        adjusted = resolve_collisions_bsr(
+            (crown_v, crown_f), [mesh for mesh in (mesial_mesh, distal_mesh) if mesh is not None],
+            opposing_mesh=(opp_v, opp_f), settings=collision_settings,
+        )
+        crown_v, crown_f = adjusted.vertices_lps, adjusted.faces
+        try:
+            check_units(crown_v, min_extent_mm=min_sz, max_extent_mm=max_sz)
+        except MeshError as exc:
+            raise CrownError("Adjusted crown outside configured size limits") from exc
+        qc_reports["crown"] = check_mesh(crown_v, crown_f)
+        qc_reports["collision"] = dict(status=adjusted.status, modes=adjusted.modes,
+                                       min_sampled_wall_mm=adjusted.min_sampled_wall_mm)
     occlusal_contact = _compute_contact_validated(crown_v, crown_f, opp_v, opp_f, tol)
     mesial_contact = (
         _compute_contact_validated(crown_v, crown_f, mesial_mesh[0], mesial_mesh[1], tol)

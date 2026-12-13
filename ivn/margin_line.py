@@ -28,7 +28,7 @@ Hai mô hình chi phí (cùng giao diện, chọn bằng ``MarginParams.cost_mod
   curvature/smooth/path), MIT OR Apache-2.0, commit 70882f9 (xem THIRD_PARTY.md): chi phí theo độ cong chính
   lồi k1 đã khử nhiễu (Laplacian 2 vòng) nhân bình phương hỗ trợ ngang gờ, làm mịn 2 vòng 1-ring, chuẩn hóa
   theo phân vị 95 cục bộ, chi phí cạnh = độ dài x (c + 0.5(cv + cw)); đỉnh các đoạn trước bị chặn.
-  Phần KHÔNG port (ghi trong provenance): hành lang góc/chiều-rộng theo trục, đề xuất tự động từ một điểm,
+  Đề xuất waypoint từ một click mặt trên theo 36 sector. Phần KHÔNG port: hành lang góc/chiều-rộng theo trục,
   làm mịn polyline, region.
 
 Căn cứ khoa học: Meyer, Desbrun, Schroder, Barr 2003 (https://doi.org/10.1007/978-3-662-05105-4_2)
@@ -876,6 +876,132 @@ def _route_single_point(
     return verts[:-1]
 
 
+def _join_ring(choices, radius, depth, strength):
+    """DentCraft 70882f9 margin.rs, cyclic ridge costs including the closing seam."""
+    sectors = np.array([s for s, ids in enumerate(choices) if ids])
+    if len(sectors) < 24 or np.diff(np.r_[sectors, sectors[0] + 36]).max() > 7:
+        raise MarginLineError("insufficient shoulder coverage around top click")
+    ids = np.array([i for group in choices for i in group])
+    sector = np.repeat(np.arange(36), [len(group) for group in choices])
+    reward = np.concatenate([strength[group] / strength[group].max() for group in choices if group])
+    unary = -reward - 0.6 * depth[ids]
+    # Unroll one turn as a DAG. Try each possible first peak, keeping the
+    # cheapest chain ending at each peak and charging skipped non-empty sectors.
+    rank = np.searchsorted(sectors, sector)
+    best, ring = math.inf, None
+    for first in np.flatnonzero(sector < 7):
+        nodes = np.r_[first, np.flatnonzero(sector > sector[first]), first]
+        s = sector[nodes].copy()
+        s[-1] += 36
+        ranks = rank[nodes].copy()
+        ranks[-1] += len(sectors)
+        peaks = ids[nodes]
+        score = np.full(len(nodes), np.inf)
+        score[0] = 0.0
+        pred = np.full(len(nodes), -1)
+        for j in range(1, len(nodes)):
+            prev = np.flatnonzero((s[:j] < s[j]) & (s[:j] >= s[j] - 7))
+            steps = s[j] - s[prev]
+            dr = radius[peaks[j]] - radius[peaks[prev]]
+            dz = depth[peaks[j]] - depth[peaks[prev]]
+            cost = score[prev] + 3 * (dr**2 + dz**2) / steps + 4 * (ranks[j] - ranks[prev] - 1)
+            cost[(abs(dr) > 1 + 0.3 * (steps - 1)) | (abs(dz) > steps)] = np.inf
+            if len(prev):
+                k = int(cost.argmin())
+                pred[j], score[j] = prev[k], cost[k] + unary[nodes[j]]
+        if score[-1] < best:
+            chain = []
+            j = len(nodes) - 1
+            while j > 0:
+                j = pred[j]
+                chain.append(int(peaks[j]))
+            if len(chain) >= 24:
+                best, ring = score[-1], chain[::-1]
+    if ring is None:
+        raise MarginLineError("no continuous ring of shoulder ridges")
+    return ring
+
+
+def _wall_profile(tri, axis, radial, limit):
+    """Nearest radial intersection at each DentCraft 0.25 mm axial sample."""
+    a, b, c = tri.transpose(1, 0, 2)
+    ab, ac = b - a, c - a
+    normal = np.cross(ab, ac)
+    denom = normal @ radial
+    keep = denom != 0
+    normal = normal[keep]
+    normal /= np.linalg.norm(normal, axis=1)[:, None]
+    depths = np.arange(1, int(limit / 0.25) + 1) * 0.25
+    delta = -depths[:, None, None] * axis - a[keep]
+    cross = np.cross(radial, delta)
+    u = (cross * ac[keep]).sum(axis=2) / denom[keep]
+    v = -(cross * ab[keep]).sum(axis=2) / denom[keep]
+    t = -(delta * normal).sum(axis=2) / (normal @ radial)
+    t[(u < 0) | (v < 0) | (u + v > 1) | (t <= 0)] = np.inf
+    if not t.shape[1]:
+        return np.empty((0, 4))
+    hit = t.argmin(axis=1)
+    r = t.min(axis=1)
+    return np.column_stack((depths, r, normal[hit] @ axis, normal[hit] @ radial))[(r >= 0.3) & (r < 8)]
+
+
+def _wall_band(profile, max_axial, min_radial, limit):
+    good = (abs(profile[:, 2]) < max_axial) & (profile[:, 3] > min_radial)
+    for i in range(3, len(profile)):
+        if good[i - 3:i + 1].all():
+            top = profile[i, 0] + 0.5
+            for j in range(i + 1, len(profile)):
+                dz, dr = profile[j - 2, :2] - profile[j - 4, :2]
+                slope = np.clip(dr / dz, -0.6, 0.6)
+                z, r = profile[j - 2, :2]
+                if profile[j, 1] > r + slope * (profile[j, 0] - z) + 0.3:
+                    return top, profile[j, 0] + 0.5, r + 1.1
+            return top, limit, profile[-1, 1] + 1.1
+    return None
+
+
+def _propose_pass(v, f, allowed, ridge, axis, center):
+    """DentCraft margin.rs first pass, anchored to the supplied abutment axis."""
+    rel = v - center
+    depth = -(rel @ axis)
+    radius = np.linalg.norm(np.cross(rel, axis), axis=1)
+    u = np.cross(axis, np.eye(3)[np.argmin(abs(axis))])
+    u /= np.linalg.norm(u)
+    w = np.cross(axis, u)
+    step = math.tau / 36
+    sector = np.floor(np.arctan2(rel @ w, rel @ u) / step).astype(int) % 36
+    local = allowed & (radius <= 8)
+    limit = np.clip(0.75 * depth[local].max(initial=0), 6, 12)
+    eligible = local & (radius >= 0.5) & (depth >= 0.3) & (depth <= limit) & (ridge > 0)
+    profiles = []
+    for s in range(36):
+        angle = (s + 0.5) * step
+        radial = u * math.cos(angle) + w * math.sin(angle)
+        side = (rel @ np.cross(axis, radial))[f]
+        cut = (side.min(axis=1) <= 0) & (side.max(axis=1) >= 0)
+        profiles.append(_wall_profile(rel[f[cut]], axis, radial, limit))
+    for wall in ((0.65, 0.5), (0.9, 0.3)):
+        choices = [[] for _ in profiles]
+        for s, profile in enumerate(profiles):
+            band = _wall_band(profile, *wall, limit)
+            if band is None:
+                continue
+            top, bottom, outer = band
+            ids = np.flatnonzero(eligible & (sector == s) & (depth >= top)
+                                 & (depth <= bottom) & (radius <= outer))
+            peaks = choices[s]
+            for i in ids[np.argsort(-ridge[ids], kind="stable")]:
+                if peaks and (ridge[i] < 0.05 * ridge[peaks[0]] or len(peaks) == 24):
+                    break
+                if all(math.hypot(radius[i] - radius[j], depth[i] - depth[j]) > 0.35 for j in peaks):
+                    peaks.append(i)
+        try:
+            return _join_ring(choices, radius, depth, ridge)
+        except MarginLineError:
+            if wall == (0.9, 0.3):
+                raise
+
+
 def _route_dentcraft(
     V: np.ndarray,
     g: _Graph,
@@ -1067,7 +1193,8 @@ def trace_margin_line(
     ``axis`` + ``axis_origin``: BẮT BUỘC, do người dùng/abutment cung cấp (không suy từ vòng). Vòng phải quấn đúng một
     lần quanh trục, tổng |dtheta| <= 2pi(1+max_angle_excess), chu vi trong [min_perimeter_mm, max_perimeter_mm]; vi phạm
     -> lỗi. Nhánh 1 điểm (BSR chưa xác minh) định nghĩa vòng khép là chu trình rẻ nhất quấn một lần quanh trục này;
-    nhánh 1-2 điểm có thể lỗi "đỉnh lặp" trên lưới sạch (fail closed). Với cost_model="dentcraft", n >= 3.
+    Với 1 click trên mặt nhai, axis hướng về mặt nhai, đề xuất waypoint theo DentCraft trước khi nối.
+    Với cost_model="dentcraft" và click trực tiếp lên bờ, n >= 3.
     Thứ tự điểm điều khiển là thứ tự đi quanh vòng. Pháp tuyến: thành phần KÍN tự định hướng ra ngoài bằng thể tích có dấu
     (lật mặt nếu cần; ``result.F`` là bản đã lật). Thành phần HỞ: không suy hướng từ hình học (viền nướu dốc làm
     heuristic thông lượng sai) -> BẮT BUỘC ``normals_outward`` (True: mặt đã hướng ra ngoài; False: lật), nếu không lỗi.
@@ -1111,7 +1238,7 @@ def trace_margin_line(
     if org.shape != (3,) or not np.all(np.isfinite(org)):
         raise MarginLineError("axis_origin phải là điểm 3 hữu hạn")
     ax = ax / np.linalg.norm(ax)
-    if params.cost_model == "dentcraft" and n_ctrl < 3:
+    if params.cost_model == "dentcraft" and n_ctrl == 2:
         raise MarginLineError("cost_model='dentcraft' cần >= 3 điểm điều khiển")
 
     # subdivision (hình học không đổi)
@@ -1172,7 +1299,18 @@ def trace_margin_line(
 
     adj = sparse.csr_matrix((np.ones(len(g.indices)), g.indices, g.indptr), shape=(n, n))
     deg = np.diff(g.indptr).astype(float)
-    if params.cost_model == "bsr":
+    proposal = False
+    if n_ctrl == 1 and _vertex_normals(v, f, None)[start[0]] @ ax > 0.9:
+        # A horizontal ledge can have the same normal as the occlusal cap.
+        central = in_comp & (np.linalg.norm(np.cross(rel0, ax), axis=1) <= params.snap_radius_mm)
+        proposal = not np.any((v[central] - v[start[0]]) @ ax > params.snap_radius_mm)
+    if proposal:
+        ridge = _dentcraft_ridge_strength(v, f, g, h_mean)
+        center = org + ax * ((v[start[0]] - org) @ ax)
+        waypoints = _propose_pass(v, f, allowed, ridge, ax, center)
+        notes.append("dentcraft_propose_pass=ESTIMATED")
+        neighborhood = np.flatnonzero(allowed & (cKDTree(v[waypoints]).query(v)[0] <= 0.5))
+    elif params.cost_model == "bsr":
         score = (h_vals + adj @ h_vals) / (1.0 + deg)  # H trung bình đỉnh + 1-ring
         convex = params.ridge_sign == "convex"
         waypoints = [_snap(v, g, s, params.snap_radius_mm, score, allowed, convex) for s in start]
@@ -1195,6 +1333,17 @@ def trace_margin_line(
     else:
         loop = _route_dentcraft(v, g, ridge, waypoints, allowed, boundary, neighborhood, params, notes)  # type: ignore[arg-type]
     length = _validate_loop(loop, g, v, boundary, ax, org, params)
+    if proposal:
+        _validate_loop(loop, g, v, boundary, ax, v[start[0]], params)
+        # Removing the loop must isolate the clicked cap from the rest of the scan.
+        remaining = in_comp.copy()
+        remaining[loop] = False
+        count, labels = csgraph.connected_components(adj[remaining][:, remaining], directed=False)
+        if count != 2 or not remaining[start[0]]:
+            raise MarginLineError("proposed margin does not separate two regions")
+        cap = labels == labels[np.count_nonzero(remaining[:start[0]])]
+        if boundary[remaining][cap].any():
+            raise MarginLineError("proposed cap touches an open scan boundary")
     quality = _quality(v, g, loop, h_vals, allowed, boundary, params)
     pts_out = v[np.asarray(loop, dtype=np.int64)]
     if not np.all(np.isfinite(pts_out)):
@@ -1265,6 +1414,6 @@ def _provenance(
         ]
         prov["not_ported"] = [
             "hành lang góc/chiều rộng quanh trục vòng (corridor_path allowed/monotone)",
-            "propose/follow/region, làm mịn và lấy mẫu lại polyline",
+            "propose refinement, follow/region, làm mịn và lấy mẫu lại polyline",
         ]
     return prov
