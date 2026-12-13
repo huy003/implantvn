@@ -1,7 +1,6 @@
 """AUDIT-34: thanh tra độc lập A11-34 (RESEARCH ONLY, dữ liệu tổng hợp, CBCT_LPS mm).
 
-Test thường = tính chất phải giữ. ``xfail(strict=True)`` = lưu ý M* trong docs/audit/AUDIT_A11_34.md;
-khi thợ sửa xong, XPASS sẽ báo để gỡ marker.
+M1, M2, M4 là các hồi quy đã ghi trong docs/audit/AUDIT_A11_34.md.
 """
 import numpy as np
 import pytest
@@ -118,7 +117,6 @@ def test_tilted_margin_with_profile_stays_fixed(penetration):
     assert result.max_displacement_mm == pytest.approx(penetration)
 
 
-@pytest.mark.xfail(strict=True, reason="M2: không profile, nửa cao của bờ cổ nghiêng bị kéo đủ liều dời")
 @pytest.mark.parametrize("penetration", [0.1, 0.8])
 def test_tilted_margin_without_profile_does_not_move(penetration):
     moved, _ = _squash(False, penetration)
@@ -172,7 +170,6 @@ def _channel_stump(radius):
     return revolve(profile, 144, 0, 0)
 
 
-@pytest.mark.xfail(strict=True, reason="M1 (hồi quy): trụ có lỗ giữa, click đúng bờ vai nay bị từ chối")
 @pytest.mark.parametrize("radius", [1.0, 2.0])
 def test_shoulder_click_with_central_channel_still_traces(radius):
     v, f = _channel_stump(radius)
@@ -187,7 +184,6 @@ def _tilted_cap(slope):
     return v, f
 
 
-@pytest.mark.xfail(strict=True, reason="M4 (có từ trước): mép nhai phía thấp của mặt nhai nghiêng trả vòng nhai")
 @pytest.mark.parametrize("slope", [0.1, 0.15])
 def test_low_side_rim_of_tilted_cap_never_returns_occlusal_loop(slope):
     v, f = _tilted_cap(slope)

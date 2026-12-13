@@ -824,6 +824,11 @@ def _route_bsr(
             raise MarginLineError("không có đường quay về (nhánh 2 điểm)")
         return p1 + p2[1:-1]
     # n_pts == 1: đường khép từ một điểm. Thân hàm BSR chưa xác minh -> dùng phủ kép theo số vòng quanh trục.
+    # A legal loop through the snapped point cannot leave its axial range.
+    # Prune before Dijkstra so a cheap detour around a channel or pole cannot
+    # displace the valid cycle and return down the same chain of vertices.
+    in_range = np.abs((V - V[waypoints[0]]) @ axis) <= params.max_axial_range_mm
+    edge_ok &= in_range[g.eu] & in_range[g.ev]
     return _route_single_point(g, _bsr_edge_weights(g, h, params.c_single), edge_ok, waypoints[0], axis, origin, V)
 
 
@@ -930,13 +935,15 @@ def _wall_profile(tri, axis, radial, limit):
     denom = normal @ radial
     keep = denom != 0
     normal = normal[keep]
-    normal /= np.linalg.norm(normal, axis=1)[:, None]
     depths = np.arange(1, int(limit / 0.25) + 1) * 0.25
     delta = -depths[:, None, None] * axis - a[keep]
     cross = np.cross(radial, delta)
     u = (cross * ac[keep]).sum(axis=2) / denom[keep]
     v = -(cross * ab[keep]).sum(axis=2) / denom[keep]
-    t = -(delta * normal).sum(axis=2) / (normal @ radial)
+    # Use the same nonzero determinant as the barycentric tests. Recomputing
+    # it after normalization can round a grazing intersection to zero.
+    t = -(delta * normal).sum(axis=2) / denom[keep]
+    normal /= np.linalg.norm(normal, axis=1)[:, None]
     t[(u < 0) | (v < 0) | (u + v > 1) | (t <= 0)] = np.inf
     if not t.shape[1]:
         return np.empty((0, 4))
@@ -960,6 +967,25 @@ def _wall_band(profile, max_axial, min_radial, limit):
     return None
 
 
+_WALL_BANDS = ((0.65, 0.5), (0.9, 0.3))  # DentCraft STEEP_WALL, TAPERED_WALL
+
+
+def _is_cap_click(v, in_comp, start, axis, origin, snap):
+    """Look for a rise steeper than the shallowest wall above the click.
+
+    Search the whole disk out to the click, including its snap neighbourhood.
+    The axis may pass through a screw channel or through a gap in the sampling.
+    For a wall whose normal has axial component c, rise/run = sqrt(1-c²)/c.
+    A tilted cap can rise across the disk without any such wall.
+    """
+    radius = np.linalg.norm(np.cross(v - origin, axis), axis=1)
+    disk = in_comp & (radius <= radius[start] + snap)
+    delta = v[disk] - v[start]
+    run = np.linalg.norm(np.cross(delta, axis), axis=1)
+    c = _WALL_BANDS[-1][0]
+    return not np.any(delta @ axis > snap + run * (math.sqrt(1 - c * c) / c))
+
+
 def _propose_pass(v, f, allowed, ridge, axis, center):
     """DentCraft margin.rs first pass, anchored to the supplied abutment axis."""
     rel = v - center
@@ -980,7 +1006,7 @@ def _propose_pass(v, f, allowed, ridge, axis, center):
         side = (rel @ np.cross(axis, radial))[f]
         cut = (side.min(axis=1) <= 0) & (side.max(axis=1) >= 0)
         profiles.append(_wall_profile(rel[f[cut]], axis, radial, limit))
-    for wall in ((0.65, 0.5), (0.9, 0.3)):
+    for wall in _WALL_BANDS:
         choices = [[] for _ in profiles]
         for s, profile in enumerate(profiles):
             band = _wall_band(profile, *wall, limit)
@@ -998,7 +1024,7 @@ def _propose_pass(v, f, allowed, ridge, axis, center):
         try:
             return _join_ring(choices, radius, depth, ridge)
         except MarginLineError:
-            if wall == (0.9, 0.3):
+            if wall == _WALL_BANDS[-1]:
                 raise
 
 
@@ -1299,14 +1325,7 @@ def trace_margin_line(
 
     adj = sparse.csr_matrix((np.ones(len(g.indices)), g.indices, g.indptr), shape=(n, n))
     deg = np.diff(g.indptr).astype(float)
-    proposal = False
-    if n_ctrl == 1:
-        # At a rim the vertex normal averages cap and wall normals. Compare
-        # axial height to the local cap instead, independently of tessellation.
-        central = in_comp & (np.linalg.norm(np.cross(rel0, ax), axis=1) <= params.snap_radius_mm)
-        if not central.any():
-            raise MarginLineError("cannot locate the occlusal cap near the supplied axis")
-        proposal = not np.any((v[central] - v[start[0]]) @ ax > params.snap_radius_mm)
+    proposal = n_ctrl == 1 and _is_cap_click(v, in_comp, start[0], ax, org, params.snap_radius_mm)
     if proposal:
         ridge = _dentcraft_ridge_strength(v, f, g, h_mean)
         center = org + ax * ((v[start[0]] - org) @ ax)
@@ -1333,6 +1352,17 @@ def trace_margin_line(
     if params.cost_model == "bsr":
         hw = np.maximum(h_vals, 0.0) if params.ridge_sign == "convex" else h_vals
         loop = _route_bsr(g, hw, waypoints, allowed, params, ax, org, v, notes)
+        if n_ctrl == 1 and not proposal and params.ridge_sign == "abs":
+            # |H| can reward a shortcut from the snapped shoulder to the
+            # opposite (concave) ridge after subdivision. In a one-click trace
+            # the snapped one-ring is the only indication of the intended sign.
+            sign = np.sign(score[waypoints[0]])
+            if sign * h_vals[loop].mean() < 0:
+                notes.append("single_point_retry_snap_sign=ESTIMATED")
+                signed = np.maximum(sign * h_vals, 0.0)
+                loop = _route_bsr(g, signed, waypoints, allowed, params, ax, org, v, notes)
+                if sign * h_vals[loop].mean() <= 0:
+                    raise MarginLineError("single-point loop left the selected ridge")
     else:
         loop = _route_dentcraft(v, g, ridge, waypoints, allowed, boundary, neighborhood, params, notes)  # type: ignore[arg-type]
     length = _validate_loop(loop, g, v, boundary, ax, org, params)

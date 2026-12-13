@@ -103,6 +103,7 @@ class MarginSealAudit:
     margin_seal_gap_mm: float
     max_gap_mm: float
     exceeds_max_gap: bool
+    max_displacement_mm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -253,8 +254,14 @@ def evaluate_crown_contacts(crown_mesh, opposing_mesh, adjacent_meshes, *,
     )
 
 
-def margin_seal_gap_mm(reference_margin_lps, crown_margin_mesh, *, config: CrownEvalConfig) -> MarginSealAudit:
-    """Mean and max point-to-triangle gap at the caller-designated cervical surface."""
+def margin_seal_gap_mm(reference_margin_lps, crown_margin_mesh, *, config: CrownEvalConfig,
+                       original_vertices_lps=None) -> MarginSealAudit:
+    """Measure the gap at a designated cervical surface.
+
+    For a deformation with unchanged connectivity, supply the original vertices
+    in the same order. Track each original projection in its triangle so that
+    sliding along a wall cannot be hidden by a new nearest point on that wall.
+    """
     _require_config(config)
     points = _points(reference_margin_lps, "reference margin")
     try:
@@ -266,10 +273,31 @@ def margin_seal_gap_mm(reference_margin_lps, crown_margin_mesh, *, config: Crown
         raise CrownEvalError("invalid crown margin surface") from exc
     if not qc["ok"]:
         raise CrownEvalError("invalid crown margin surface")
-    query = _MeshQueryAccel(vertices.astype(np.float64, copy=False), faces.astype(np.int64, copy=False))
-    distances = _array(query.closest_points(points)[0], "margin distances", 1)
+    before = vertices if original_vertices_lps is None else _points(original_vertices_lps, "original surface")
+    if before.shape != vertices.shape:
+        raise CrownEvalError("margin tracking requires corresponding vertices")
+    query = _MeshQueryAccel(before, faces.astype(np.int64, copy=False))
+    distances, anchors, ids = query.closest_points_with_tri(points)
+    displacement = None
+    if original_vertices_lps is not None:
+        # Oriented subtriangle areas give the two independent barycentric weights.
+        tri = faces[ids]
+        a, b, c = before[tri].transpose(1, 0, 2)
+        normal = query.n2[ids]
+        area2 = np.einsum("ij,ij->i", normal, normal)
+        if np.any(area2 <= 0) or not np.isfinite(area2).all():
+            raise CrownEvalError("degenerate margin anchor triangle")
+        ab = np.einsum("ij,ij->i", np.cross(anchors - a, c - a), normal) / area2
+        ac = np.einsum("ij,ij->i", np.cross(b - a, anchors - a), normal) / area2
+        da, db, dc = (vertices[tri] - before[tri]).transpose(1, 0, 2)
+        shift = da + ab[:, None] * (db - da) + ac[:, None] * (dc - da)
+        displacement = float(_array(np.linalg.norm(shift, axis=1), "margin motion", 1).max())
+        distances = np.linalg.norm((anchors - points) + shift, axis=1)
+    distances = _array(distances, "margin distances", 1)
     max_gap = float(distances.max())
-    return MarginSealAudit(float(distances.mean()), max_gap, max_gap > config.max_margin_gap_mm)
+    exceeds = max_gap > config.max_margin_gap_mm or (
+        displacement is not None and displacement > config.max_margin_gap_mm)
+    return MarginSealAudit(float(distances.mean()), max_gap, exceeds, displacement)
 
 
 @dataclass(frozen=True)
