@@ -33,6 +33,31 @@ Kiểm cả hai API khoảng cách và topology trước khi dùng kết quả c
 | `R-19-01`<br>`EXE!140942940` | `ivn/mesh_offset.py` | `opensource/DentCraft/crates/dentcraft-mesh/src/bvh.rs` | Tái hiện 6/39 cấu hình lỗi của unsigned_distance_to_mesh và min_unsigned_distance_to_mesh. So ba hình chiếu đoạn, kể cả cạnh dài 0, hoán vị A=B≠C và trộn mặt tốt/xấu. Giữ cổng lưới kín. |
 | `R33-03` · REVIEW<br>`EXE!1404e5510` | `ivn/ios_close.py`<br>`ivn/mesh_ops.py`<br>`ivn/mesh_selfint.py` | `opensource/DentCraft/crates/dentcraft-mesh/src/fill.rs`<br>`opensource/DentCraft/crates/dentcraft-mesh/src/topology.rs` | Truy nhánh quạt n mặt và tam giác hóa n−2 trên vòng lõm. Kiểm hướng, tự giao và hai khối chung một đỉnh bằng mesh_topology_report dù mọi cạnh có hai mặt. |
 
+#### Kết quả V2-01 ngày 14/12/2026 · chờ kiểm chéo độc lập
+
+- **R-17-05.** Worker `140087810` nhận biên barycentric và có thể ghi `t < 0`. Với `TriangleBVH.intersections`, đường thẳng giữ mọi t, tia giữ t ≥ 0, đoạn giữ 0 ≤ t ≤ 1. Mỗi mặt trúng giữ ID riêng. Đường nằm trong mặt phẳng không có giao cắt ngang duy nhất. Phép chiếu theo trục chính tham khảo DentCraft `bvh.rs`. Khi dấu sát sai số làm tròn, tính lại bằng phân số chính xác của đầu vào. Khi kiểm mảnh vá, `check_patch=True` xét cả cặp chung đỉnh và kiểm diện tích chồng đồng phẳng theo trục phân tách. Mặc định vẫn báo ứng viên đồng phẳng riêng.
+- **R-19-01.** EXE `140942940` có thể chọn BC dài 0 khi AB và AC hòa. Ở IVN cũ, cạnh AB dài 0 có thể gây 0/0. Bản mới chiếu vào mặt nếu ở trong, so ba đoạn đóng với đầu mút khi cạnh co thành điểm. Giữ kiểm diện tích và hướng của lưới kín. VTK kiểm giới hạn theo số nút lấy mẫu vì không cung cấp số cặp trong locator.
+- **R33-03.** EXE `1404e5510 → 1404e8de0` gọi `1404ea440` rồi `140302f90` với refine bật. Đường CAD riêng `1801faef0 → 1801f9d90 → 1801fbe60 → 1801f73b0` truyền cờ thứ 3/4 bằng 0/1 (PE tại `1801fb733`, `1801fa88f`, `1801fd10c`). Khi n ≥ 4, có hai đỉnh không kề bằng nhau ở ít nhất một tọa độ float thì chọn quạt n mặt, ngược lại đi qua `180209f20` và `18021b650` trả n−2. Điều kiện này có thể chọn quạt trên vòng lõm nằm ngang. IVN dùng quạt cho vòng lồi, cắt tai cho vòng lõm ở nhánh NumPy, kiểm chồng sau vá cả VTK và quy hoạch động. Báo riêng số đỉnh thắt bằng số quạt rời quanh đỉnh. Giữ nghĩa `is_watertight` theo cạnh, dùng `is_closed_manifold` để xét cả đỉnh.
+- **Nguồn.** Đối chiếu tĩnh SQLite, bảng gọi và PE 5.1.1.1 từ kho BlueSky. SHA-256 của ba binary khớp inventory. Chưa chạy ứng dụng BlueSky. DentCraft `70882f9` (MIT), xem `THIRD_PARTY.md`. Không đổi trạng thái nguồn R-34.
+
+| Phép thử tổng hợp | Đáp án giải tích hoặc vét cạn | Đo trên IVN |
+|---|---|---|
+| Hoán vị R-19, 3 tư thế | 36 × 1 mm và 3 × √3,25 mm | Gốc 6 NaN và 6 lỗi min, sau sửa cả hai API đúng 39/39 |
+| Lưới trộn, 24 phép cứng ngẫu nhiên (seed 147) | Cực tiểu trên đỉnh, đoạn, mặt | 480 điểm, sai số lớn nhất 4,27 × 10⁻¹⁴ mm (làm tròn lên) |
+| Ba seed, mỗi seed 42 tam giác, 15 đường × 3 miền t | Giải hệ tuyến tính từng mặt, vét cạn 861 cặp/seed | Trùng ID và cặp cắt. Thử thêm 2.000 đoạn xiên chạm biên chung ở t = 1 đều giữ hai ID |
+| Vòng chữ C 8 đỉnh, lăng trụ cao 2 mm | 10 mm² mỗi nắp, 20 mm³ | Quạt 8 mặt có 3 mặt đảo, tổng diện tích 18,5 mm², 7 cặp chồng. Cắt tai và quy hoạch động 6 mặt đạt 10 mm², 0 cặp chồng |
+| Hai tứ diện chung đúng một đỉnh | 0 cạnh biên, 1 đỉnh thắt | Đúng 0 và 1, IOS và offset đều từ chối |
+| G1–G3 theo `test_audit_a1121_22.py` | 1 cặp gần phẳng, 0 cặp mới gốc–gốc, thành 2,59 mm dưới 2,60 mm | 15/15 qua kể cả hai phía của ngưỡng |
+
+**PythonSlicer 3.9.10, VTK 9.2, UTF-8 trên macOS.** Dùng `bench_a11_21_guide_speed.prepare` và `guide_pipeline.close_research_scan` quanh vị trí mô phỏng với vỏ 3,2 mm. Đo lại ở trọng tâm 32 mặt cách đều theo ID, tia từ 1 mm dọc pháp tuyến về từng trọng tâm, đối chiếu cặp cắt với `check_patch=True`. RSS đỉnh cả tiến trình khoảng 1.518 MiB. Thời gian một lượt có tải pytest đồng thời, chỉ để tham khảo.
+
+| Ca nội bộ | Đóng IOS | Mặt | Biên / thắt / tự giao mới | max khoảng cách tới mặt (mm) | Dựng BVH và 32 tia | Truy vấn 32 mặt VTK / BVH / NumPy |
+|---|---:|---:|---|---:|---:|---|
+| real_lower | 17,934 s | 160.720 | 0 / 0 / 0 | 7,95 × 10⁻¹⁵ | 1,084 s | 0,181 / 1,051 / 1,968 s |
+| real_upper | 13,335 s | 94.592 | 0 / 0 / 0 | 1,64 × 10⁻¹⁴ | 0,768 s | 0,195 / 1,189 / 0,904 s |
+
+Hai ca đều trúng 32/32 mặt đích, min 0 mm và cùng 0 cặp giao trong truy vấn. VTK/BVH giữ 3.129 và 2.360 ứng viên đồng phẳng, lưới băm chia nhỏ hộp bao còn 2.678 và 2.322. Số ứng viên phụ thuộc cách chia hộp. Giữ VTK cho truy vấn nhỏ khi phù hợp, dùng BVH để tránh chia quá nhiều mảnh khi kích thước mặt chênh lớn. Kết quả chỉ ở mức ESTIMATED, chưa nghiệm thu Windows hay lâm sàng.
+
 ### V2-02 · P0 · Mão sau va chạm (4)
 
 Dùng kết quả V2-01. Đo thời gian phát hiện va chạm (M1) riêng với kiểm biến dạng bờ (M2). Chỉ trả hình học đã đo lại sau ghép.

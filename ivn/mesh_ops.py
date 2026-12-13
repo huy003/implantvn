@@ -60,8 +60,8 @@ class MeshOpsError(MeshError):
 # --------------------------------------------------------------------------------------------------
 def _check_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
     raw_v = np.asarray(V)
-    if raw_v.dtype == bool:
-        raise MeshOpsError("V không được có kiểu bool")
+    if raw_v.dtype.kind not in "fiu":
+        raise MeshOpsError("V phải có kiểu số thực hoặc nguyên")
     try:
         v = np.asarray(raw_v, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -177,6 +177,11 @@ def _pinch_vertices(F: np.ndarray, et: _EdgeTable, n_vertices: int) -> np.ndarra
     return fans > 1
 
 
+def _has_pinch(f: np.ndarray, nv: int) -> bool:
+    """For closed-mesh gates after checking edge incidence and index ranges."""
+    return bool(_pinch_vertices(f, _build_edge_table(f, nv), nv).any())
+
+
 # --------------------------------------------------------------------------------------------------
 # 1. Báo cáo topology
 # --------------------------------------------------------------------------------------------------
@@ -212,6 +217,7 @@ class TopologyReport:
     n_boundary_edges: int
     n_nonmanifold_edges: int  # cạnh có > 2 mặt
     n_inconsistent_edges: int  # cạnh 2 mặt nhưng hai mặt đi cùng chiều (định hướng mâu thuẫn)
+    n_pinch_vertices: int  # nhiều quạt mặt rời nhau tại cùng một đỉnh
     n_nonmanifold_vertices: int  # đỉnh thắt hoặc nằm trên cạnh non-manifold
     n_components: int  # theo mặt chung cạnh
     component_face_counts: np.ndarray
@@ -354,6 +360,7 @@ def mesh_topology_report(V: Any, F: Any, *, area_tol_mm2: float = 0.0) -> Topolo
         n_boundary_edges=n_boundary,
         n_nonmanifold_edges=n_nm_edges,
         n_inconsistent_edges=n_incons,
+        n_pinch_vertices=int(pinch.sum()),
         n_nonmanifold_vertices=n_nm_verts,
         n_components=ncomp,
         component_face_counts=comp_faces,
@@ -735,6 +742,8 @@ def fill_small_holes(V: Any, F: Any, *, max_boundary_edges: int) -> HoleFillResu
     mesh định hướng mâu thuẫn, không có tam giác hóa hợp lệ) được giữ nguyên và ghi vào ``skipped`` kèm lý do.
     Mặt vá nằm cuối ``faces`` và được đánh dấu trong ``new_face_mask``.
     """
+    from ivn.mesh_selfint import self_intersections
+
     mb = _require_pos_int("max_boundary_edges", max_boundary_edges, minimum=3)
     if mb > _HOLE_DP_MAX_EDGES:
         raise MeshOpsError(f"max_boundary_edges tối đa {_HOLE_DP_MAX_EDGES} (giới hạn quy hoạch động O(n^3))")
@@ -745,6 +754,7 @@ def fill_small_holes(V: Any, F: Any, *, max_boundary_edges: int) -> HoleFillResu
     et = _build_edge_table(f, nv)
     forbidden = {(int(a), int(b)) for a, b in et.unique_edges()}
     loops = _trace_boundary_loops(v, et)
+    pinch = _pinch_vertices(f, et, nv)
     filled: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
     new_faces: List[Tuple[int, int, int]] = []
@@ -760,7 +770,7 @@ def fill_small_holes(V: Any, F: Any, *, max_boundary_edges: int) -> HoleFillResu
         if not lp.closed:
             skipped.append({**info, "reason": "vòng biên không khép kín (định hướng mâu thuẫn hoặc non-manifold)"})
             continue
-        if not lp.simple:
+        if not lp.simple or pinch[lp.vertices].any():
             skipped.append({**info, "reason": "vòng biên có đỉnh lặp/thắt (không xác định duy nhất)"})
             continue
         if inconsistent:
@@ -775,6 +785,11 @@ def fill_small_holes(V: Any, F: Any, *, max_boundary_edges: int) -> HoleFillResu
             skipped.append({**info, "reason": "không có tam giác hóa hợp lệ (đường chéo trùng cạnh có sẵn hoặc suy biến)"})
             continue
         patch = [(int(loop[i]), int(loop[j]), int(loop[k])) for (i, j, k) in tris]
+        trial = np.vstack((f, new_faces + patch))
+        ids = np.arange(len(trial) - len(patch), len(trial))
+        if self_intersections(v, trial, query=ids, check_patch=True)[0]:
+            skipped.append({**info, "reason": "mặt vá tự cắt hoặc chồng đồng phẳng"})
+            continue
         for a, b, c in patch:
             for p, q in ((a, b), (b, c), (c, a)):
                 forbidden.add((min(p, q), max(p, q)))

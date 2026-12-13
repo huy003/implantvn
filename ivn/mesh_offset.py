@@ -4,7 +4,7 @@ Quy trình (thiết kế độc lập; xem docs/knowledge/K17.md):
 1. Kiểm tra mesh: hữu hạn, mọi cạnh đúng 2 mặt với hướng ngược nhau (đa tạp kín, định hướng được),
    không mặt suy biến, thể tích có dấu > 0 (pháp tuyến hướng ra ngoài). Sai -> ``MeshOffsetError``.
 2. Lưới đều bước ``spacing_mm`` phủ mesh + lề (|d| + 3*spacing).
-3. Khoảng cách CHÍNH XÁC tới tam giác (Ericson 2005, §5.1.5) cho mọi nút trong bán kính
+3. Khoảng cách CHÍNH XÁC tới tam giác (chiếu mặt và ba đoạn đóng) cho mọi nút trong bán kính
    w = |d| + 2*spacing (tam giác phát tán lên các nút trong hộp bao mở rộng w); nút xa hơn giữ w.
 4. Dấu: đếm giao tia theo +x (chẵn/lẻ) trên cả lưới, tia dịch nhẹ để tránh trúng cạnh/đỉnh; kiểm
    chẵn lẻ từng tia, thử lại với dịch khác, vẫn lỗi -> raise (fail closed).
@@ -36,6 +36,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from ivn.mesh_qc import MeshError
+from ivn.mesh_ops import MeshOpsError, _check_mesh, _has_pinch, _require_pos_int
 
 __all__ = [
     "MeshOffsetError",
@@ -73,7 +74,7 @@ _TIE_EPS = 1e-6  # (theo bước lưới) đẩy phi == iso sang phía ngoài đ
 
 
 _LOG = logging.getLogger("ivn.mesh_offset")
-# A11-08: backend tính trường SDF. "numpy" = Ericson + số quấn (baseline, luôn có); "vtk_band" = |d| chính xác bằng
+# A11-08: backend tính trường SDF. "numpy" = chiếu mặt/cạnh + số quấn (baseline, luôn có); "vtk_band" = |d| chính xác bằng
 # vtkImplicitPolyDataDistance + vtkSampleFunction (đa luồng) CHỈ trên khối nút trong dải; "vtk_full" = cả lưới một lần.
 # Dấu luôn là số quấn 3 trục (cùng kiểm fail-closed) nên mọi backend cho cùng dấu/ngoại lệ.
 SDF_BACKENDS = ("numpy", "vtk_band", "vtk_full")
@@ -151,6 +152,8 @@ def _check_closed_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray, float, i
     rkey = d[:, 1] * nv + d[:, 0]
     if not np.all(np.isin(rkey, dkey)):
         raise MeshOffsetError("mesh không kín (có cạnh biên): offset theo SDF cần mesh kín")
+    if _has_pinch(f, nv):
+        raise MeshOffsetError("mesh có đỉnh thắt (non-manifold vertex)")
     vol = float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
     if not math.isfinite(vol) or vol <= 0.0:
         raise MeshOffsetError(f"thể tích có dấu <= 0 ({vol:.6g}): pháp tuyến phải hướng ra ngoài")
@@ -160,40 +163,39 @@ def _check_closed_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray, float, i
 
 
 # ---------------------------------------------------------------------------
-# Khoảng cách điểm-tam giác chính xác (Ericson, Real-Time Collision Detection §5.1.5)
+# Khoảng cách điểm-tam giác, kể cả mặt suy biến trong phép đo không dấu.
 # ---------------------------------------------------------------------------
 def _point_tri_closest(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
-    """Điểm gần nhất trên tam giác (Ericson 2005, §5.1.5), vector hóa theo hàng."""
-    ab, ac, ap = b - a, c - a, p - a
-    d1 = np.einsum("ij,ij->i", ab, ap)
-    d2 = np.einsum("ij,ij->i", ac, ap)
-    bp = p - b
-    d3 = np.einsum("ij,ij->i", ab, bp)
-    d4 = np.einsum("ij,ij->i", ac, bp)
-    cp = p - c
-    d5 = np.einsum("ij,ij->i", ab, cp)
-    d6 = np.einsum("ij,ij->i", ac, cp)
-    vc = d1 * d4 - d3 * d2
-    vb = d5 * d2 - d1 * d6
-    va = d3 * d6 - d5 * d4
-    with np.errstate(divide="ignore", invalid="ignore"):
-        denom = 1.0 / (va + vb + vc)
-        q = a + ab * (vb * denom)[:, None] + ac * (vc * denom)[:, None]
-        done = np.zeros(p.shape[0], dtype=bool)
+    """Project onto the face when inside, otherwise minimize over its closed edges.
 
-        def put(mask, val):
-            m = mask & ~done
-            if np.any(m):
-                q[m] = val[m]
-                done[m] = True
+    As in DentCraft bvh.rs, all three segments participate even when two tie for
+    longest. A collapsed segment is its endpoint. No area tolerance in mm.
+    """
+    def dot(x, y):
+        return np.einsum("ij,ij->i", x, y)
 
-        put((d1 <= 0) & (d2 <= 0), a)
-        put((d3 >= 0) & (d4 <= d3), b)
-        put((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + ab * (d1 / (d1 - d3))[:, None])
-        put((d6 >= 0) & (d5 <= d6), c)
-        put((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + ac * (d2 / (d2 - d6))[:, None])
-        put((va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0),
-            b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)))[:, None])
+    normal = np.cross(b - a, c - a)
+    area2 = dot(normal, normal)
+    inside = area2 > 0
+    best = np.full(len(p), np.inf)
+    q = np.empty_like(p)
+    for start, end in ((a, b), (b, c), (c, a)):
+        edge = end - start
+        delta = p - start
+        inside &= dot(np.cross(edge, delta), normal) >= 0
+        length2 = dot(edge, edge)
+        t = np.divide(dot(delta, edge), length2, out=np.zeros_like(length2), where=length2 > 0)
+        candidate = start + edge * np.clip(t, 0, 1)[:, None]
+        diff = p - candidate
+        dist2 = dot(diff, diff)
+        better = dist2 < best
+        np.copyto(q, candidate, where=better[:, None])
+        np.minimum(best, dist2, out=best)
+    if np.any(inside):
+        height = np.divide(dot(p - a, normal), area2, out=np.zeros_like(area2), where=inside)
+        np.copyto(q, p - normal * height[:, None], where=inside[:, None])
+    if not np.all(np.isfinite(best)) or not np.all(np.isfinite(q)):
+        raise MeshOffsetError("khoảng cách điểm-tam giác không hữu hạn")
     return q
 
 
@@ -212,7 +214,10 @@ def _bisect_big_triangles(a: np.ndarray, b: np.ndarray, c: np.ndarray, factor: f
     bề mặt không đổi). Tam giác khổng lồ (nắp phẳng) làm bán kính truy vấn KD-tree bùng nổ."""
     cent = (a + b + c) / 3.0
     rad = np.max(np.stack([np.linalg.norm(x - cent, axis=1) for x in (a, b, c)]), axis=0)
-    lim = max(float(np.median(rad)) * factor, 1e-12)
+    positive = rad[rad > 0]
+    if not len(positive):
+        return a, b, c
+    lim = max(float(np.median(positive)) * factor, 1e-12)
     for _ in range(max_levels):
         big = rad > lim
         if not np.any(big):
@@ -232,17 +237,25 @@ def _bisect_big_triangles(a: np.ndarray, b: np.ndarray, c: np.ndarray, factor: f
     return a, b, c
 
 
+def _distance_inputs(V, F, points, knn):
+    try:
+        v, f = _check_mesh(V, F)
+        _require_pos_int("knn", knn)
+    except MeshOpsError as exc:
+        raise MeshOffsetError(str(exc)) from exc
+    pts = np.asarray(points)
+    if pts.dtype.kind not in "fiu" or pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
+        raise MeshOffsetError("points: cần (K,3) hữu hạn")
+    return v, f, np.asarray(pts, dtype=np.float64)
+
+
 def min_unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> float:
     """``min(unsigned_distance_to_mesh(V, F, points))`` CHÍNH XÁC nhưng chỉ tính chính xác cho điểm có thể là nhỏ nhất.
 
     Cận trên ub(p) = khoảng cách chính xác tới ``knn`` tam giác có tâm gần nhất; cận dưới = |p - tâm gần nhất| - R_max.
     Điểm có cận dưới > min ub không thể là cực tiểu nên bị loại (A11-13: điểm ở mặt ngoài máng cách IOS ~3 mm chiếm gần
     hết điểm và làm truy vấn bán kính lớn bùng nổ)."""
-    v = np.asarray(V, dtype=np.float64)
-    f = np.asarray(F, dtype=np.int64)
-    pts = np.asarray(points, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
-        raise MeshOffsetError("points: cần (K,3) hữu hạn")
+    v, f, pts = _distance_inputs(V, F, points, knn)
     if pts.shape[0] == 0:
         return float("inf")
     a, b, c = _bisect_big_triangles(v[f[:, 0]], v[f[:, 1]], v[f[:, 2]])
@@ -275,11 +288,7 @@ def unsigned_distance_to_mesh(V: Any, F: Any, points: Any, *, knn: int = 8) -> n
     |p - tâm_t| - R_t, nên chỉ cần xét tam giác có |p - tâm_t| <= U + R_t với U là cận trên
     (khoảng cách chính xác tới ``knn`` tam giác có tâm gần nhất). Kết quả chính xác, không xấp xỉ.
     """
-    v = np.asarray(V, dtype=np.float64)
-    f = np.asarray(F, dtype=np.int64)
-    pts = np.asarray(points, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
-        raise MeshOffsetError("points: cần (K,3) hữu hạn")
+    v, f, pts = _distance_inputs(V, F, points, knn)
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
     a, b, c = _bisect_big_triangles(a, b, c)
     cent = (a + b + c) / 3.0
@@ -627,7 +636,7 @@ def _closed_manifold_stats(f: np.ndarray, nv: int):
     dkey = d[:, 0] * nv + d[:, 1]
     closed = (np.unique(dkey).shape[0] == dkey.shape[0]) and bool(np.all(np.isin(d[:, 1] * nv + d[:, 0], dkey)))
     used = np.unique(f).shape[0]
-    return closed, int(used - dkey.shape[0] // 2 + f.shape[0])
+    return closed and not _has_pinch(f, nv), int(used - dkey.shape[0] // 2 + f.shape[0])
 
 
 
@@ -666,16 +675,25 @@ VTK_FULL_MAX_NODES = 400_000  # lưới nhỏ hơn: cả lưới một lần vtk
 _WARNED_NO_VTK_SDF = False
 
 
-def _vtk_abs_distance(v, f, origin, s, shape, w, backend):
+def _vtk_abs_distance(v, f, origin, s, shape, w, backend, max_pair_evals):
     """|d| float32 (chặn ở w) bằng VTK; trả ``(d, số nút đã đánh giá)``."""
     from ivn import sdf_vtk
+    # VTK does not expose locator pair counts. Every sampled node requires
+    # at least one distance evaluation, including nodes outside the band.
+    if backend == "vtk_full" and math.prod(shape) > max_pair_evals:
+        raise MeshOffsetError("số nút VTK vượt max_pair_evals")
     try:
         if backend == "vtk_full":
             d = sdf_vtk.ipd_full_distance(v, f, origin, s, shape, w)
             return d, int(d.size)
         v2, f2 = sdf_vtk.refine_long_triangles(v, f, max(_VTK_MASK_EDGE_MM, 2.0 * s))
         mask = sdf_vtk.near_mask(v2, f2, origin, s, shape, w)
-        return sdf_vtk.ipd_block_distance(v, f, origin, s, shape, w, mask)
+        if np.count_nonzero(mask) > max_pair_evals:
+            raise MeshOffsetError("số nút VTK vượt max_pair_evals")
+        d, evaluated = sdf_vtk.ipd_block_distance(v, f, origin, s, shape, w, mask)
+        if evaluated > max_pair_evals:
+            raise MeshOffsetError("số nút VTK vượt max_pair_evals")
+        return d, evaluated
     except sdf_vtk.SdfBackendError as exc:
         raise MeshOffsetError(f"sdf backend {backend}: {exc}") from exc
 
@@ -690,7 +708,7 @@ def _signed_field_ex(v, f, origin, s, shape, w, max_pair_evals, backend="numpy")
     if backend == "numpy":
         phi, n_band = _signed_field(tri, origin, s, shape, w, max_pair_evals)
         return phi, n_band, "numpy"
-    d, _ = _vtk_abs_distance(v, f, origin, s, shape, w, backend)
+    d, _ = _vtk_abs_distance(v, f, origin, s, shape, w, backend, max_pair_evals)
     # chặn xa: nút xa hơn w giữ đúng w (cùng hợp đồng numpy: d2 < w2 là "trong dải")
     n_band = int(np.count_nonzero(d < np.float32(w)))
     d2 = d * d
@@ -714,7 +732,7 @@ def unsigned_distance_grid(vertices: Any, faces: Any, *, origin: Any, shape: Any
     if b == "numpy":
         d2, n_band = _band_distance2(v[f], o, s, sh, w, int(max_pair_evals))
         return np.sqrt(d2.astype(np.float64)).astype(np.float32), n_band, "numpy"
-    d, _ = _vtk_abs_distance(v, f, o, s, sh, w, b)
+    d, _ = _vtk_abs_distance(v, f, o, s, sh, w, b, max_pair_evals)
     return d, int(np.count_nonzero(d < np.float32(w))), b
 
 

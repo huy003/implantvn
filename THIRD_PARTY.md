@@ -18,9 +18,10 @@
 | DentalSegmentator weights `Dataset112_DentalSegmentator_v100.zip` (~230 MB) + nnU-Net v2 (`nnunetv2`) + PyTorch | Zenodo 10829675 (md5 b71cd523…); nnunetv2/torch từ PyPI | Apache-2.0 (mã extension gaudot/SlicerDentalSegmentator); nnunetv2 Apache-2.0; PyTorch BSD-3 | CC BY 4.0 (weights, Zenodo 10829675) — ghi công tác giả DentalSegmentator | A9-21 `scripts/run_real_segmentation.py`, `ivn/seg_runner.py` | Owner đã duyệt cài (10/12). Cài NGOÀI bundle Slicer (macOS chặn ghi vào Slicer.app) trong `~/ImplantVN_seg/venv`; weights ở `~/ImplantVN_seg/nnUNet_results`; KHÔNG commit weights/model. Kết quả luôn `draft_ai`, chỉ nội bộ |
 | dentistry-implant-planner | 4934dc0 | MIT (© 2026 Gustavo Formento) | — | A11-19 `ivn/bone_audit.py` | Đối chiếu sự hiện diện của vỏ mào, quy tắc FOV và công thức p95 sai số biên có hướng từ `dentistry/{ridge,plan_safety,metrics}.py`. Triển khai bằng NumPy/SciPy. |
 | DentCraft `crates/dentcraft-design/src/{margin,crown,contacts}.rs` | 70882f9 | MIT (chọn từ MIT OR Apache-2.0) | Không dùng weights/data | A11-31 `ivn/margin_line.py`, `ivn/crown.py`, `ivn/crown_eval.py` | Chuyển đề xuất waypoint theo sector và join_ring sang NumPy, dùng trục do người gọi cung cấp và kiểm vòng IVN. Tính required_thickness tại mẫu thành trong theo pháp tuyến mặt ngoài gần nhất. Tham khảo kiểm lộn mặt trong contacts, không dùng Rust runtime. |
+| DentCraft `crates/dentcraft-mesh/src/{bvh,fill,topology}.rs` | 70882f9 | MIT (chọn từ MIT OR Apache-2.0) | Không dùng weights/data | V2-01 `ivn/mesh_selfint.py`, `mesh_offset.py`, `ios_close.py`, `mesh_ops.py` | Chuyển ý tưởng BVH chia trung vị, chiếu theo trục tia và so ba đoạn suy biến sang NumPy. Đối chiếu vá lỗ, quạt mặt và cạnh chung. |
 | SimpleITK / GDCM trong 3D Slicer | 2.4.0rc2.dev213 (ITK 5.4, Slicer 5.8.1) | Apache-2.0 / BSD-3-Clause | Không dùng weights/data | A11-31 `ivn/geom/dicom_io.py` | GDCMImageIO tùy chọn khi thiếu codec pydicom. Không cài gói vào core. |
 
-### DentCraft — MIT (A11-31)
+### DentCraft — MIT (A11-31, V2-01)
 
 MIT License
 

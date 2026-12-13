@@ -7,8 +7,8 @@ Nguồn phương pháp (``method_source``): bằng chứng BSR chỉ ở mức n
 (xem docs/research/A11-07_ios_close.md): BSR có "Holes Closing Tool" (đóng từng lỗ / tất cả, lỗ tính theo
 "Hole Diameter" do người dùng nhập, bước "Clean and smooth boundary"; lỗi "Failed to close all holes").
 Bản này làm sát luồng đó: lỗ có đường kính <= ``max_hole_diameter_mm`` được vá
-(``vtkFillHolesFilter`` khi có VTK; quạt đỉnh trọng tâm bằng numpy khi không), vòng biên lớn hơn (đáy cắt của
-hàm quét) đóng bằng đùn đáy ``base_extrusion_depth_mm`` + nắp quạt. Phần đùn đáy là phương án IVN (không có
+(``vtkFillHolesFilter`` khi có VTK; NumPy dùng quạt trọng tâm cho vòng lồi và cắt tai cho vòng lõm), vòng biên lớn hơn (đáy cắt của
+hàm quét) đóng bằng đùn đáy ``base_extrusion_depth_mm`` + nắp cắt tai. Phần đùn đáy là phương án IVN (không có
 bằng chứng BSR).
 
 Tham số: tất cả bắt buộc (:class:`IOSCloseParams`), không có ngưỡng lâm sàng ngầm. Fail closed
@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ivn.mesh_qc import MeshError
+from ivn.mesh_ops import _has_pinch
 from ivn.mesh_selfint import _candidate_pairs, self_intersections
 
 STATUS = "ESTIMATED"
@@ -306,6 +307,33 @@ def _fan_fill(v: np.ndarray, f: np.ndarray, loops: List[np.ndarray]) -> Tuple[np
     return v, f
 
 
+def _fill_small_loops(v, f, loops):
+    """Keep the centroid fan for convex rims. Clip ears on concave projections."""
+    fans, ears = [], []
+    for loop in loops:
+        pts = v[loop]
+        p = pts - pts.mean(axis=0)
+        edges = np.roll(p, -1, axis=0) - p
+        area = np.cross(p, edges).sum(axis=0)
+        length = np.linalg.norm(area)
+        if not length:
+            raise IOSCloseError("vòng vá suy biến hoặc tự cắt")
+        xy = p @ np.column_stack(_plane_axes(area / length))
+        if _polygon_crossings(xy):
+            raise IOSCloseError("vòng vá tự cắt khi chiếu")
+        if np.all(np.cross(edges, np.roll(edges, -1, axis=0)) @ area > 0):
+            fans.append(loop)
+        else:
+            patch = loop[triangulate_polygon(xy)]
+            a, b, c = v[patch].transpose(1, 0, 2)
+            if np.any(np.cross(b - a, c - a) @ area <= 0):
+                raise IOSCloseError("tam giác vá suy biến hoặc đảo hướng")
+            ears.append(patch)
+    if ears:
+        f = np.vstack([f] + ears)
+    return _fan_fill(v, f, fans)
+
+
 def _vtk_fill(v: np.ndarray, f: np.ndarray, hole_size_mm: float) -> Tuple[np.ndarray, np.ndarray]:
     from vtkmodules.vtkCommonCore import vtkPoints
     from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
@@ -438,7 +466,9 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
                 d1 = (p[i, 0] - p[a, 0]) * (q[:, 1] - p[a, 1]) - (p[i, 1] - p[a, 1]) * (q[:, 0] - p[a, 0])
                 d2 = (p[c, 0] - p[i, 0]) * (q[:, 1] - p[i, 1]) - (p[c, 1] - p[i, 1]) * (q[:, 0] - p[i, 0])
                 d3 = (p[a, 0] - p[c, 0]) * (q[:, 1] - p[c, 1]) - (p[a, 1] - p[c, 1]) * (q[:, 0] - p[c, 0])
-                if np.any((d1 > 0) & (d2 > 0) & (d3 > 0)):
+                # A reflex vertex on the proposed diagonal also blocks the ear.
+                # Coincident copies of bridge endpoints were excluded above.
+                if np.any((d1 >= 0) & (d2 >= 0) & (d3 >= 0)):
                     ear = False
         if ear:
             out.append((a, i, c))
@@ -965,6 +995,8 @@ def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
     d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
     if not np.all(np.isin(d[:, 1] * nv + d[:, 0], k)):
         raise IOSCloseError("kết quả vẫn còn cạnh biên (không kín)")
+    if _has_pinch(f, nv):
+        raise IOSCloseError("kết quả có đỉnh thắt (non-manifold vertex)")
     used = np.unique(f).shape[0]
     chi = int(used - k.shape[0] // 2 + f.shape[0])
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
@@ -1075,6 +1107,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
     if params.backend == "vtk" and not use_vtk:
         raise IOSCloseError("backend='vtk' nhưng VTK không import được")
     if small:
+        start_small = len(f)
         done = False
         if use_vtk:
             try:
@@ -1082,7 +1115,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
                 if v2.shape[0] == nv0 and np.unique(_dir_edges(f2, nv0)).shape[0] == 3 * f2.shape[0]:
                     rest = [lp for lp in boundary_loops(f2, nv0) if _loop_diameter(v2, lp) <= params.max_hole_diameter_mm]
                     if rest:
-                        v2, f2 = _fan_fill(v2, f2, rest)
+                        v2, f2 = _fill_small_loops(v2, f2, rest)
                     v, f, done = v2, f2, True
                     backend_used = "vtk"
             except IOSCloseError:
@@ -1092,8 +1125,13 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
             if not done and params.backend == "vtk":
                 raise IOSCloseError("vtkFillHolesFilter không cho kết quả hợp lệ")
         if not done:
-            v, f = _fan_fill(v, f, small)
+            v, f = _fill_small_loops(v, f, small)
             backend_used = "numpy"
+
+        if params.check_self_intersections and len(f) > start_small:
+            ids = np.arange(start_small, len(f))
+            if self_intersections(v, f, query=ids, check_patch=True)[0]:
+                raise IOSCloseError("mặt vá lỗ nhỏ tự cắt hoặc chồng đồng phẳng")
 
     n_extruded = 0
     smooth_used = 0
