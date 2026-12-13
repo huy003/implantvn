@@ -5,5 +5,15 @@
   "roi_size_mm": [28.0, 28.0, 32.0],
   "air_threshold": -400.0,
   "bone_threshold": 600.0,
-  "error_budget_mm": 0.5
+  "error_budget_mm": 0.5,
+  "ridge_config": {
+    "probe_radius_mm": 2.0,
+    "search_depth_mm": 6.0,
+    "sample_step_mm": 0.5,
+    "min_bone_run_mm": 1.0,
+    "cortical_cap_depth_mm": 0.5,
+    "min_capped_fraction": 0.75,
+    "min_center_recess_mm": 1.0,
+    "peripheral_inner_radius_mm": 1.5
+  }
 }

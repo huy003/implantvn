@@ -15,7 +15,7 @@ from ImplantVNLib.logic import sinus_step
 from ImplantVNLib.ui.sinus_panel import attach_sinus_panel, register_sinus_step
 from ivn.geom.dicom_io import Volume
 from ivn.sinus import SinusError
-from ivn.sinus_lift import SinusLiftPlanSpec
+from ivn.sinus_lift import RidgeLiftPlanSpec, SinusLiftPlanSpec
 
 SEED = (22.5, -12.5, 8.0)
 AXIS = (0.0, 0.0, 1.0)
@@ -74,6 +74,57 @@ def test_seeded_sinus_with_implant(phantom):
     assert result.lift is not None, result.lift_error
     assert result.lift.rbh_lower_bound_mm is None
     assert result.lift.planned_volume_mm3 == pytest.approx(np.pi * 1.5**2 / 2, abs=0.3)
+    assert result.lift.note in result.display_lines()
+    assert "Chưa khảo sát vỏ mào và ổ nhổ răng" in result.lift.note
+
+
+def test_connected_air_reaching_scan_face_refuses_lift_in_vietnamese(phantom):
+    volume, preset, implant, _ = phantom
+    # Connect the picked chamber to the final slice away from the measurement axis.
+    volume.data[44:, 40, 45] = -850
+    result = sinus_step.run_sinus_step(
+        volume, seed_lps=SEED, preset=replace(preset, roi_size_mm=(24, 24, 32)),
+        implant=implant, lift_spec=SinusLiftPlanSpec(PLATFORM, AXIS, 1, 1.5, "lateral"),
+    )
+    assert result.rbh_status == "UNKNOWN" and result.lift is None
+    lines = "\n".join(result.display_lines())
+    assert "chạm biên ảnh CBCT" in lines and "scan boundary" not in lines
+
+
+def test_coronal_probe_does_not_move_platform_or_hide_socket_warning(phantom):
+    volume, preset, implant, _ = phantom
+    spec = sinus_step.with_ridge_probe(
+        SinusLiftPlanSpec(PLATFORM, AXIS, 1.0, 1.5, "lateral"), preset.ridge_config,
+        coronal_offset_mm=3, air_gv=-850, cancellous_gv=950,
+    )
+    assert spec.ridge_site_lps == (22.5, -12.5, -1.5)
+    assert spec.site_lps == PLATFORM
+    args = dict(seed_lps=SEED, preset=preset, implant=implant)
+    plain = sinus_step.run_sinus_step(volume, **args, lift_spec=SinusLiftPlanSpec(PLATFORM, AXIS, 1, 1.5, "lateral"))
+    legacy = RidgeLiftPlanSpec(spec.ridge_site_lps, AXIS, 1, 1.5, "lateral", ridge=spec.ridge)
+    for plan in (spec, legacy):
+        result = sinus_step.run_sinus_step(volume, **args, lift_spec=plan)
+        assert result.lift is not None, result.lift_error
+        assert result.lift.note in result.display_lines()
+        assert "Nghi thiếu vỏ mào" in result.lift.note and "kiểm tra ổ nhổ răng" in result.lift.note
+        assert result.rbh_status == "UNKNOWN" and result.rbh_lower_bound_after_budget_mm is None
+        assert result.lift.planned_volume_mm3 == plain.lift.planned_volume_mm3
+        assert result.protrusion_upper_bound_mm == plain.protrusion_upper_bound_mm
+
+
+@pytest.mark.parametrize("origin", [PLATFORM, (22.5, -12.5, -5), (23, -12.5, -1.5)])
+def test_invalid_ridge_origin_never_silently_skips_audit(phantom, origin):
+    volume, preset, implant, _ = phantom
+    spec = sinus_step.with_ridge_probe(
+        SinusLiftPlanSpec(PLATFORM, AXIS, 1, 1.5, "lateral"), preset.ridge_config,
+        coronal_offset_mm=3, air_gv=-850, cancellous_gv=950,
+    )
+    result = sinus_step.run_sinus_step(
+        volume, seed_lps=SEED, preset=preset, implant=implant, lift_spec=replace(spec, ridge_site_lps=origin),
+    )
+    assert result.lift is None and result.lift_error
+    assert result.rbh_status == "UNKNOWN"
+    assert "Chưa khảo sát" in "\n".join(result.display_lines())
 
 
 @pytest.mark.parametrize(

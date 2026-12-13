@@ -1,6 +1,6 @@
 """AUDIT-33: independent hostile probes for A11-33 (``6360a31``).
 
-Strict xfails are open findings, see docs/audit/AUDIT_A11_33.md. Passing tests
+For the original findings see docs/audit/AUDIT_A11_33.md. Passing tests
 either verify a claim against an analytical answer or pin current behaviour that
 the Lead should know about. All data is synthetic except the upstream schema
 check, which reads a local OSS clone and skips when it is absent. Real-case
@@ -184,8 +184,7 @@ def test_ridge_lift_refuses_a_probe_without_config_and_a_site_inside_bone(sinus_
     spec = RidgeLiftPlanSpec((0, 0, 3), ps.AXIS_LPS, 2, 2, "crestal")
     with pytest.raises(SinusLiftError, match="RidgeProbe"):
         simulate_sinus_lift(bone, sinus, vol, spec, error_budget_mm=0.2)
-    # An implant platform sits at or under the crest. run_sinus_step substitutes
-    # exactly that point, so a RidgeLiftPlanSpec cannot pass through the UI path.
+    # A platform inside bone cannot itself serve as the coronal probe origin.
     inside = replace(spec, site_lps=(0, 0, 6), ridge=PROBE)
     with pytest.raises(SinusLiftError, match="coronal"):
         simulate_sinus_lift(bone, sinus, vol, inside, error_budget_mm=0.2)
@@ -200,7 +199,6 @@ def test_lift_on_truncated_sinus_is_refused_outright(sinus_case):
         simulate_sinus_lift(bone, sinus, vol, spec, error_budget_mm=0.2)
 
 
-@pytest.mark.xfail(strict=True, reason="M2: English exception text reaches the Vietnamese UI")
 def test_truncated_sinus_refusal_is_worded_for_the_clinician(sinus_case):
     bone, sinus, vol = _sinus_masks(sinus_case)
     sinus.data[-1, 0, 0] = True
@@ -209,7 +207,6 @@ def test_truncated_sinus_refusal_is_worded_for_the_clinician(sinus_case):
         simulate_sinus_lift(bone, sinus, vol, spec, error_budget_mm=0.2)
 
 
-@pytest.mark.xfail(strict=True, reason="M1: RidgeProbe has no caller in the pipeline or Slicer UI")
 def test_ridge_audit_is_reachable_from_the_application():
     own = {"graft_region.py", "sinus_lift.py"}
     files = [*(REPO / "ivn").rglob("*.py"), *(REPO / "slicer" / "ImplantVN" / "ImplantVNLib").rglob("*.py")]
@@ -256,7 +253,6 @@ def test_overflowing_float_literal_is_refused(tmp_path):
         load_fsp_catalog(path, **META)
 
 
-@pytest.mark.xfail(strict=True, raises=OverflowError, reason="M3: huge JSON integer escapes CatalogError")
 def test_huge_integer_is_a_catalog_error(tmp_path):
     path = _library(tmp_path / "a.json", [(4, 10)])
     path.write_text(path.read_text(encoding="utf-8").replace('"Offset": 9', '"Offset": ' + "9" * 400),

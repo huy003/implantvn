@@ -85,9 +85,8 @@ _BOUND_EPS_MM = 1e-6
 _VALID_APPROACHES = ("crestal", "lateral")
 _VALID_SHAPES = ("dome", "cylinder")
 _DISCLAIMER_NOTE = (
-    "Planned geometric maxillary sinus floor elevation envelope above the bony "
-    "sinus floor (CBCT_LPS); not graft material quantity and not a biological "
-    "bone regeneration or resorption prediction."
+    "Thể tích mô phỏng chỉ mô tả hình học vùng nâng trên sàn xương xoang (CBCT_LPS). "
+    "Không dùng để tính lượng vật liệu ghép hay dự đoán tái tạo hoặc tiêu xương."
 )
 
 
@@ -126,9 +125,10 @@ class SinusLiftPlanSpec:
 
 @dataclass(frozen=True)
 class RidgeLiftPlanSpec(SinusLiftPlanSpec):
-    """Include a crest audit from a coronal site along the same lift axis."""
+    """Probe from a coronal point along the lift axis. Legacy callers start at site_lps."""
 
     ridge: Optional[RidgeProbe] = None
+    ridge_site_lps: Optional[tuple[float, float, float]] = None
 
 
 @dataclass(frozen=True)
@@ -1178,11 +1178,20 @@ def simulate_sinus_lift(
 
     audit = None
     try:
-        audit_sinus_fov(sinus_cavity).require_untruncated()
+        if audit_sinus_fov(sinus_cavity).truncated:
+            raise SinusLiftError(
+                "Mặt nạ xoang chạm biên ảnh CBCT. Xoang có thể bị cắt nên không thể mô phỏng nâng xoang."
+            )
         if isinstance(spec, RidgeLiftPlanSpec):
             if not isinstance(spec.ridge, RidgeProbe):
                 raise SinusLiftError("RidgeLiftPlanSpec cần cấu hình RidgeProbe")
-            audit = spec.ridge.audit(bone, vol, site_tuple, axis_unit_tuple)
+            origin = site_tuple
+            if spec.ridge_site_lps is not None:
+                origin = _validate_vec3(spec.ridge_site_lps, "spec.ridge_site_lps")
+                delta = np.asarray(site_tuple) - origin
+                if np.dot(delta, a_hat) < 0 or np.linalg.norm(np.cross(delta, a_hat)) > _BOUND_EPS_MM:
+                    raise SinusLiftError("Điểm khảo sát phải nằm trên trục implant về phía thân răng.")
+            audit = spec.ridge.audit(bone, vol, origin, axis_unit_tuple)
     except (GeometryError, GraftRegionError) as exc:
         raise SinusLiftError(str(exc)) from exc
 

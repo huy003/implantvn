@@ -11,8 +11,10 @@ import numpy as np
 from scipy import ndimage
 
 from ivn import sinus, sinus_lift
+from ivn.bone_audit import SocketAuditConfig
 from ivn.geom.dicom_io import Volume
 from ivn.geom.grid import GeometryError, LabelMap
+from ivn.graft_region import GraftRegionError, RidgeProbe, ridge_review_note
 
 from . import mrml_bridge
 
@@ -30,6 +32,7 @@ class SinusPreset:
     air_threshold: float
     bone_threshold: float
     error_budget_mm: float
+    ridge_config: SocketAuditConfig | None = None
 
     def __post_init__(self) -> None:
         if self.preset_source not in ("bsr_observed", "ivn_synthetic_check"):
@@ -48,7 +51,10 @@ class SinusPreset:
 
 
 def load_sinus_preset(path: Path = DEFAULT_PRESET) -> SinusPreset:
-    return SinusPreset(**json.loads(Path(path).read_text(encoding="utf-8")))
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if data.get("ridge_config") is not None:
+        data["ridge_config"] = SocketAuditConfig(**data["ridge_config"])
+    return SinusPreset(**data)
 
 
 def _vec3(values: Any, label: str) -> tuple[float, float, float]:
@@ -93,6 +99,9 @@ class SinusStepResult:
             lines.append(f"Độ nhô implant UNKNOWN • {self.protrusion_error}")
         if self.lift is not None:
             lines.append(f"Thể tích mô phỏng nâng xoang (ESTIMATED) {self.lift.planned_volume_mm3:.1f} mm³")
+            lines.append(self.lift.note)
+        else:
+            lines.append(ridge_review_note(None))
         if self.lift_error:
             lines.append(f"Mô phỏng nâng xoang UNKNOWN • {self.lift_error}")
         return lines
@@ -155,6 +164,43 @@ def _inside_roi(points: Any, roi_lps: Any, pad: Any = 0.0) -> bool:
     lo, hi = map(np.asarray, roi_lps)
     xyz = np.asarray(points)
     return bool(np.all(xyz >= lo + pad) and np.all(xyz <= hi - pad))
+
+
+def with_ridge_probe(
+    spec: sinus_lift.SinusLiftPlanSpec, config: SocketAuditConfig | None, *,
+    coronal_offset_mm: float, air_gv: float, cancellous_gv: float,
+) -> sinus_lift.RidgeLiftPlanSpec:
+    """Locate the survey on the implant axis without moving the lift or inventing GV references."""
+    if config is None:
+        raise ValueError("Thiếu cấu hình khảo sát mào xương trong bộ thông số.")
+    if not math.isfinite(coronal_offset_mm) or coronal_offset_mm <= 0:
+        raise ValueError("Khoảng lùi về phía thân răng phải hữu hạn và lớn hơn 0 mm.")
+    try:
+        probe = RidgeProbe(config, air_gv, cancellous_gv)
+    except GraftRegionError as exc:
+        raise ValueError(str(exc)) from exc
+    origin = np.asarray(spec.site_lps) - coronal_offset_mm * np.asarray(spec.axis_lps)
+    return sinus_lift.RidgeLiftPlanSpec(
+        spec.site_lps, spec.axis_lps, spec.elevation_height_mm, spec.lift_radius_mm,
+        spec.approach, spec.shape, spec.frame, ridge=probe, ridge_site_lps=tuple(origin),
+    )
+
+
+def _align_lift(spec, site, axis, seg):
+    """Retain a caller's coronal origin while anchoring geometry to the current implant."""
+    if isinstance(spec, sinus_lift.RidgeLiftPlanSpec):
+        if not isinstance(spec.ridge, RidgeProbe):
+            raise sinus_lift.SinusLiftError("Thiếu cấu hình khảo sát mào xương.")
+        origin = _vec3(spec.site_lps if spec.ridge_site_lps is None else spec.ridge_site_lps,
+                       "Điểm khảo sát mào xương")
+        config = spec.ridge.config
+        # Outside the thresholded ROI, unset voxels must not count as extraosseous space.
+        end = origin + config.search_depth_mm * np.asarray(axis)
+        pad = config.probe_radius_mm + np.abs(seg.affine[:3, :3]).sum(axis=1) / 2
+        if not _inside_roi((origin, end), seg.roi_lps, pad):
+            raise sinus_lift.SinusLiftError("Hộp ROI chưa phủ toàn bộ vùng khảo sát mào xương.")
+        spec = replace(spec, ridge_site_lps=origin)
+    return replace(spec, site_lps=site, axis_lps=axis)
 
 
 def run_sinus_step(
@@ -239,11 +285,19 @@ def run_sinus_step(
         return result
     try:
         lift = sinus_lift.simulate_sinus_lift(
-            bone, cavity, vol, replace(lift_spec, site_lps=site, axis_lps=axis),
+            bone, cavity, vol, _align_lift(lift_spec, site, rbh.axis_lps, seg),
             error_budget_mm=preset.error_budget_mm,
         )
-    except (sinus_lift.SinusLiftError, GeometryError) as exc:
-        return replace(result, lift_error=str(exc))
+    except (sinus_lift.SinusLiftError, sinus.SinusError, GeometryError) as exc:
+        error = str(exc)
+        if isinstance(exc.__cause__, GraftRegionError):
+            error = ("Không khảo sát được mào xương. Kiểm tra mốc GV, vùng ảnh và điểm bắt đầu "
+                     "ngoài xương về phía thân răng.")
+        if isinstance(lift_spec, sinus_lift.RidgeLiftPlanSpec):
+            return replace(result, lift_error=error, rbh_lower_bound_mm=None, rbh_lower_bound_after_budget_mm=None)
+        return replace(result, lift_error=error)
+    if lift.rbh_status == "UNKNOWN":
+        result = replace(result, rbh_lower_bound_mm=None, rbh_lower_bound_after_budget_mm=None)
     return replace(result, lift=lift)
 
 

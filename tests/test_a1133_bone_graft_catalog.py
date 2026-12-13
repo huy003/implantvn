@@ -134,7 +134,7 @@ def test_lift_missing_cap_keeps_display_only_and_truncated_mask_refused(tmp_path
     assert "ô hỗn hợp" in capped.rbh_unknown_reason
     assert capped.planned_volume_mm3 == res.planned_volume_mm3
     sinus.data[-1, 0, 0] = True
-    with pytest.raises(SinusLiftError, match="boundary"):
+    with pytest.raises(SinusLiftError, match="chạm biên ảnh CBCT"):
         simulate_sinus_lift(bone, sinus, vol, spec, error_budget_mm=0.2)
 
 

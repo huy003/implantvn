@@ -32,6 +32,15 @@ class CatalogError(Exception):
     """Lỗi khi cấu trúc hoặc dữ liệu catalog implant không hợp lệ."""
 
 
+def _positive_finite(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:  # JSON integers can exceed the range of a float.
+        return False
+
+
 @dataclass(frozen=True)
 class CatalogItem:
     """Một mục implant trong catalog (kích thước tính theo mm)."""
@@ -57,12 +66,7 @@ class CatalogItem:
 
         for field_name in ("diameter_mm", "length_mm"):
             value = getattr(self, field_name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value <= 0
-            ):
+            if not _positive_finite(value):
                 raise CatalogError(
                     f"Trường '{field_name}' phải là số thực hữu hạn > 0 (mm), nhận {value!r}"
                 )
@@ -173,8 +177,7 @@ def load_fsp_catalog(
             raise CatalogError(f"Cỡ FSP không hợp lệ {size!r}")
         for field in ("D_top", "D_base", "L", "Offset", "Ring_OD", "Ring_ID", "Ring_H"):
             value = row.get(field)
-            if (isinstance(value, bool) or not isinstance(value, (int, float))
-                    or not math.isfinite(value) or value <= 0):
+            if not _positive_finite(value):
                 raise CatalogError(f"{size} cần {field} hữu hạn, dương")
         if tuple(map(float, size.split("/"))) != (row["D_top"], row["L"]):
             raise CatalogError(f"{size} không khớp D_top/L")
