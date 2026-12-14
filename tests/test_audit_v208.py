@@ -1,7 +1,7 @@
 """AUDIT-V208: independent counterexample probes for team/V2-08 (f4f463e). CBCT_LPS mm, synthetic only.
 
-xfail(strict=True) entries record defects found by the audit; they must be
-removed by the work package that fixes them.
+AUDIT-V208R removed the three xfail markers (P1-1, P2-1, P2-2) after d9e9cea
+and added the re-audit probes at the end of this file.
 """
 from dataclasses import replace
 
@@ -104,8 +104,6 @@ def test_pipeline_manual_wins_and_bad_manual_never_falls_back(guide_inputs):  # 
     assert not options["output_dir"].exists()
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-V208 P2-1: a dense trace is rejected when the last sample is "
-                                       "<=0.3 mm after the last kept one")
 def test_dense_gingival_trace_is_accepted():
     x = np.arange(102) * 0.1
     b = np.c_[x, np.full(102, 5.0), 0 * x]
@@ -199,8 +197,6 @@ def test_polygon_simplicity(poly, ok):
     assert _simple_polygon(np.array(poly, float)[::-1] * 1e-2 + 500.0) is ok
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-V208 P2-2: only an independent vertex set stays movable, "
-                                       "so DecimateSpec silently stops near 70 % of the faces")
 def test_decimation_reaches_requested_fraction():
     v, f = icosphere(10.0, 4)
     lock = _collapse_locks(v, f, np.zeros(len(v), bool))
@@ -227,9 +223,69 @@ def _flat_fan_pair():
     return degs, v, np.array([[0, 1, 2], [0, 3, 4], [5, 6, 7]])
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-V208 P1-1: the new block-out gate reports a flat vertex fan as "
-                                       "self-intersecting and blocks a guide that 73459bb exported")
 def test_flat_fan_sharing_one_corner_is_not_an_intersection():
     degs, v, f = _flat_fan_pair()
     assert degs[0] < degs[1] < degs[2] < degs[3] < degs[0] + 360    # sectors cannot overlap
     assert _brush_intersection_count(v, f) == 0
+
+
+# --- AUDIT-V208R probes (d9e9cea) -------------------------------------------------
+
+FAR = [[30.0, 0.0, 0.0], [30.0, 1.0, 0.0], [31.0, 0.0, 0.0]]   # only sets the extent (contact eps)
+
+
+def _ray(deg, r=1.0):
+    return [r * np.cos(np.radians(deg)), r * np.sin(np.radians(deg)), 0.0]
+
+
+def _count(a, b, seed, scale):
+    """Contact count of two triangles sharing corner 0 (and corner 1 if b starts [1, 0])."""
+    r, shift = _pose(seed)
+    v = np.array(a + FAR, float) * scale @ r + shift
+    n = len(a)
+    return _brush_intersection_count(v, np.array([[0, 1, 2], b, [n, n + 1, n + 2]]))
+
+
+@pytest.mark.parametrize("scale", [0.1, 1.0, 10.0])
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("delta", [30.0, 1.0, 0.01])
+def test_shared_corner_angular_overlap_and_gap(seed, scale, delta):
+    for start, want in ((60.0 - delta, 1), (60.0 + delta, 0)):
+        v = [[0.0, 0.0, 0.0], _ray(0), _ray(60), _ray(start, 0.7), _ray(120)]
+        assert _count(v, [0, 3, 4], seed, scale) == want
+
+
+@pytest.mark.parametrize("scale", [0.1, 1.0, 10.0])
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("depth", [0.5, 0.005, 0.0005])
+def test_shared_corner_piercing_and_clear(seed, scale, depth):
+    base = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
+    assert _count(base + [[0.5, 0.5, -depth], [0.6, 0.4, depth]], [0, 3, 4], seed, scale) == 1
+    assert _count(base + [[1.0, 1.0 - depth, 1.0], [1.0, 1.0 - depth, -1.0]], [0, 3, 4], seed, scale) == 1
+    assert _count(base + [[0.5, 0.5, depth], [0.6, 0.4, 2 * depth]], [0, 3, 4], seed, scale) == 0
+
+
+@pytest.mark.parametrize("scale", [0.1, 1.0, 10.0])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_shared_simplex_flat_neighbours_are_clean(seed, scale):
+    o = [0.0, 0.0, 0.0]
+    quadrants = [o, _ray(0), _ray(90), _ray(180), _ray(270)]
+    assert _count(quadrants, [0, 3, 4], seed, scale) == 0
+    edge = [o, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    assert _count(edge + [[0.5, -1.0, 0.0]], [1, 0, 3], seed, scale) == 0
+    assert _count(edge + [[0.5, 0.25, 0.0]], [1, 0, 3], seed, scale) == 1
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("angle", [44.9, 45.1, 60.0, 89.9])
+def test_configurable_crease_below_right_angle(seed, angle):
+    r, shift = _pose(seed)
+    x, y = np.mgrid[-6:7, -5:6]
+    i = np.arange(x.size).reshape(x.shape)[:-1, :-1].ravel()
+    f = np.vstack([np.c_[i, i + 11, i + 12], np.c_[i, i + 12, i + 1]])
+    x, y = x.ravel(), y.ravel()
+    v = np.c_[x, y, np.abs(x) * np.tan(np.radians(angle / 2))].astype(float) @ r + shift
+    rim = (np.abs(x) == 6) | (np.abs(y) == 5)
+    np.testing.assert_array_equal(surface_feature_locks(v, f), rim)     # default 90 deg
+    np.testing.assert_array_equal(surface_feature_locks(v, f, crease_angle_deg=45.0),
+                                  rim | (x == 0) if angle > 45 else rim)
