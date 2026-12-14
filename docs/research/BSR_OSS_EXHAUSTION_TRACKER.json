@@ -1123,7 +1123,12 @@
         "oss": [
           "opensource/Dental-CBCT-Viewer/src/core/guideValidate.ts"
         ],
-        "action": "Nối sleeve_clearance_to_mesh với mô hình khi đổi pose và trước xuất. Thử chạm, xuyên, hở, mô hình thiếu. Không có số đo phải báo UNKNOWN dù cảnh báo UI tắt."
+        "action": "Nối sleeve_clearance_to_mesh với mô hình khi đổi pose và trước xuất. Thử chạm, xuyên, hở, mô hình thiếu. Không có số đo phải báo UNKNOWN dù cảnh báo UI tắt.",
+        "implementation": "V2-04 · guide.sleeve_clearance_to_mesh dùng phép chiếu tam giác V2-01. guide_pipeline.check_sleeve_model kiểm khối kín, cả bề mặt IOS trước crop, và trường hợp chứa trọn ống. Đo mới trước CAD và trước ghi STL, kể cả bản xem thử. Chặn CONTACT, COLLISION và UNKNOWN.",
+        "decision": "Giữ kiểm hình học theo từng ống và kit của R-16, không lấy cờ UI hay dung sai quan sát làm phép thông qua.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-04_DONE.md",
+        "tests": "tests/test_v2_04_sleeve_collision_jaw_axis.py",
+        "independent_review": "pending"
       },
       {
         "id": "R16-GUIDE-METAL-LIP",
@@ -1901,7 +1906,12 @@
         "oss": [
           "opensource/Dental-CBCT-Viewer/src/core/implantGeometry.ts"
         ],
-        "action": "Kiểm dấu PCA theo hàm khai báo với hướng implant và model. Thử hai hàm, đảo trục, thiếu nhãn và tỷ phần z>0,1 sát 0,3/0,7. Cảnh báo để xác nhận, không tự đổi hàm."
+        "action": "Kiểm dấu PCA theo hàm khai báo với hướng implant và model. Thử hai hàm, đảo trục, thiếu nhãn và tỷ phần z>0,1 sát 0,3/0,7. Cảnh báo để xác nhận, không tự đổi hàm.",
+        "implementation": "V2-04 · guide_pipeline.check_jaw_orientation đối chiếu dấu PCA với trục platform → apex trong CBCT_LPS. Tỉ phần z > 0,1 nằm trong [0,3, 0,7] hoặc thiếu implant thì xét nhãn mô hình hay diện tích mặt hướng xuống.",
+        "decision": "Giữ biên nghiêm ngặt R-31. Khi sai hướng hoặc thiếu nhãn, dừng và báo bác sĩ xác nhận, không tự đổi hàm.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-04_DONE.md",
+        "tests": "tests/test_v2_04_sleeve_collision_jaw_axis.py",
+        "independent_review": "pending"
       },
       {
         "id": "R32-01",

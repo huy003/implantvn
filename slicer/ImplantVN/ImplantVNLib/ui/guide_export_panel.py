@@ -42,7 +42,7 @@ class GuideExportPanel:
         self.ios_provider = ios_provider          # A11-20: () -> model IOS đã ghép (reg_panel._model)
         self.pose_provider = pose_provider        # A11-20: () -> EditPose hiện tại của editor Bước 7 (kể cả bản xem thử ESTIMATED)
         self.output_dir_provider = None           # A11-20: () -> thư mục (probe/test không mở hộp thoại)
-        self._context = self._export_key()
+        self._context = None
         self._preview_dir: Any = None
         self.last_preview: Any = None
         self.preview_node: Any = None
@@ -126,6 +126,14 @@ class GuideExportPanel:
         self.status.setWordWrap(True)
         self.status.setTextFormat(qt.Qt.PlainText)
         layout.addWidget(self.status)
+        for field, _ in self.fields.values():
+            field.connect("textChanged(QString)", self._input_changed)
+        self.opening_side.connect("currentIndexChanged(int)", self._input_changed)
+        for picker_widget in (self.ios, self.rim, self.implant_axis, self.direction, self.window):
+            picker_widget.connect("currentNodeChanged(vtkMRMLNode*)", self._input_changed)
+        self.refresh()
+
+    def _input_changed(self, *_args: Any) -> None:
         self.refresh()
 
     @property
@@ -201,7 +209,9 @@ class GuideExportPanel:
         # Worker nhận mảng LPS và dữ liệu ca thuần Python, không đọc/ghi node MRML.
         from ..logic import reg_step
 
-        jaw = "lower" if bundle.pathway == "mandible" else "upper"
+        jaw = {"mandible": "lower", "maxilla": "upper"}.get(getattr(bundle, "pathway", None))
+        if jaw is None:
+            raise GuidePipelineError("UNKNOWN — Bác sĩ cần xác nhận hàm trên hoặc hàm dưới trước khi dựng máng")
         try:
             teeth, _normals, _info = reg_step.teeth_target_from_bundle(bundle, reg_step.load_registration_preset())
         except Exception as exc:  # noqa: BLE001 - fail closed: không có răng CBCT thì không dựng khung nhai
@@ -268,13 +278,30 @@ class GuideExportPanel:
                                                                     md["guide_parameters"]["thickness_mm"])]
         if crop:
             lines.append(provenance_text(crop))
+        lines.extend(self._clearance_lines(md))
         lines.append(str(result.stl_path))
         self.status.setText("\n".join(lines))
 
+    @staticmethod
+    def _clearance_lines(metadata: dict) -> list:
+        return [f"Ống dẫn {i} — cận dưới khoảng hở với mô hình {check['lower_bound_mm']:.4g} mm (ESTIMATED)"
+                for i, check in enumerate(metadata.get("sleeve_model", ()), 1)
+                if check["status"] == "CLEAR" and check["lower_bound_mm"] is not None]
+
     def _export_key(self) -> tuple:
         model = self.ios_provider() if self.ios_provider is not None else None
+        manual = []
+        for name in ("ios", "rim", "implant_axis", "direction", "window"):
+            picker = getattr(self, name, None)
+            node = picker.currentNode() if picker is not None else None
+            if node is not None:
+                mesh = node.GetPolyData() if name == "ios" else None
+                manual.append((name, node.GetID(), node.GetMTime(), registered_ios_key(node),
+                               mesh.GetMTime() if mesh is not None else None))
         return (id(self.session.demo_bundle), self.session.demo_mode, self.session.current_real_pose(),
-                registered_ios_key(model))
+                registered_ios_key(model), getattr(self.session.demo_bundle, "pathway", None),
+                tuple(manual), tuple(field.text for field, _ in getattr(self, "fields", {}).values()),
+                getattr(getattr(self, "opening_side", None), "currentIndex", None))
 
     def _preview_key(self) -> Any:
         if not self.session.demo_mode or not self.session.is_real_case():
@@ -420,6 +447,7 @@ class GuideExportPanel:
             )
             seconds = result.metadata["timings_s"]["total"]
             lines = [STATUS_TEXT, f"Đã xuất trong {seconds:.2f} giây"]
+            lines.extend(self._clearance_lines(result.metadata))
             crop = (result.metadata.get("ios_close") or {}).get("crop")
             if crop:
                 lines.append(provenance_text(crop))      # A11-13: nguồn gốc crop IOS (ESTIMATED, cần bác sĩ xác nhận)

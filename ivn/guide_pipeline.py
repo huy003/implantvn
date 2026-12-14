@@ -3,22 +3,25 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ivn import insertion, ios_close, ios_crop as ios_crop_mod, mesh_io
+from ivn import guide as guide_geometry, insertion, ios_close, ios_crop as ios_crop_mod, mesh_io
 from ivn.catalog import CatalogError, CatalogReview
 from ivn.decision.model import ImplantPlan
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import (
-    DrillKitSpec, GuideError, LipHeight, SleeveSpec, check_catalog_guide, place_sleeve, resolve_sleeve,
+    DrillKitSpec, GuideError, LipHeight, SleevePlacement, SleeveSpec, check_catalog_guide, place_sleeve, resolve_sleeve,
 )
-from ivn.guide_body import FootprintSpec, SleeveSeatSpec, WindowSpec, clear_sdf_cache, default_opening_radius, seat_spec_bsr
+from ivn.guide_body import (
+    FootprintSpec, SleeveSeatSpec, WindowSpec, _winding_numbers, clear_sdf_cache,
+    default_opening_radius, min_rho_clipped, seat_spec_bsr,
+)
 from ivn.guide_window import (
     REVIEW_STATUS_DRAFT,
     GuideWindowResult,
@@ -27,7 +30,7 @@ from ivn.guide_window import (
     build_guide_with_windows,
     load_guide_preset,
 )
-from ivn.mesh_offset import validate_closed_mesh
+from ivn.mesh_offset import min_unsigned_distance_to_mesh, validate_closed_mesh
 from ivn.mesh_qc import MeshError
 
 
@@ -88,6 +91,7 @@ class PreparedGuide:
 
     guide: GuideWindowResult
     metadata: dict[str, Any]
+    recheck: Optional[Callable[[], dict]] = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -96,6 +100,229 @@ class GuidePipelineResult:
     stl_path: Path
     metadata_path: Path
     metadata: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class SleeveModelCheck:
+    """Bounds on the gap to the solid outer envelope, including the lip (mm)."""
+
+    status: str
+    min_signed_mm: Optional[float]
+    lower_bound_mm: Optional[float]
+    reason: str
+
+
+@dataclass(frozen=True)
+class JawOrientationCheck:
+    """R31-03 evidence in CBCT_LPS. No label or pose is edited by this check."""
+
+    jaw: Optional[str]
+    status: str
+    implant_fraction: Optional[float]
+    score: Optional[float]
+    source: str
+    occlusal_up_lps: Optional[Tuple[float, ...]]
+    warning: str
+
+
+def _jaw_model_fraction(vertices: Any, faces: Any) -> float:
+    """1409eb110/1409d03e0. Area of normals with non-positive LPS Z, without synthetic caps."""
+    v, f = np.asarray(vertices, dtype=float), np.asarray(faces)
+    if (v.ndim != 2 or v.shape[1] != 3 or not np.isfinite(v).all() or
+            f.ndim != 2 or f.shape[1] != 3 or f.dtype.kind not in "iu" or
+            not len(f) or f.min() < 0 or f.max() >= len(v)):
+        raise GuideError("Mô hình hàm không hợp lệ")
+    a, b, c = v[f].transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    area2 = np.linalg.norm(normals, axis=1)
+    total = float(area2.sum())
+    if not math.isfinite(total) or total <= 0:
+        raise GuideError("Mô hình hàm thiếu diện tích")
+    return float(area2[normals[:, 2] <= 0].sum()) / total
+
+
+def check_jaw_orientation(jaw: Optional[str], implant_axes_lps: Any, *,
+                          teeth_points_lps: Any = None, model_jaw: Optional[str] = None,
+                          model_vertices_lps: Any = None, model_faces: Any = None) -> JawOrientationCheck:
+    """Compare the declared arch, PCA and platform-to-apex axes (or rigid local +Z poses).
+
+    EXE 140275540/140269860: strict z > 0.1, and the model breaks ties on
+    the *closed* [0.3, 0.7] interval. These are observed orientation heuristics,
+    never clinical limits or permission to reverse the declared jaw.
+    """
+    try:
+        label = insertion._norm_jaw(jaw)
+        if label is None:
+            raise GuideError("Thiếu nhãn hàm trên/dưới")
+        axes = np.asarray([] if implant_axes_lps is None else implant_axes_lps, dtype=float)
+        if not axes.size:
+            axes = np.empty((0, 3))
+        if axes.shape == (3,):
+            axes = axes[None]
+        if axes.shape == (4, 4):
+            axes = axes[None]
+        if axes.ndim == 3 and axes.shape[1:] == (4, 4):
+            for transform in axes:
+                assert_rigid(transform, name="implant_to_cbct_lps")
+            axes = axes[:, :3, 2]  # translation cancels when transforming a direction
+        if axes.ndim != 2 or axes.shape[1] != 3 or not np.isfinite(axes).all():
+            raise GuideError("Trục implant không hợp lệ")
+        lengths = np.array([math.hypot(*axis) for axis in axes])
+        if not np.isfinite(lengths).all() or np.any(lengths <= 0):
+            raise GuideError("Trục implant suy biến")
+        axes = axes / lengths[:, None]
+        fraction = float(np.mean(axes[:, 2] > 0.1)) if len(axes) else None
+        score, source = fraction, "implant"
+        model_label = insertion._norm_jaw(model_jaw)
+        if fraction is None or 0.3 <= fraction <= 0.7:
+            if model_label is not None:
+                score, source = float(model_label == "upper"), "model_label"
+            elif model_vertices_lps is not None or model_faces is not None:
+                score, source = _jaw_model_fraction(model_vertices_lps, model_faces), "model_area"
+        if score is None:
+            raise GuideError("Thiếu hướng implant và mô hình hàm")
+        up = None
+        conflict = ((label == "upper" and score < 0.3) or (label == "lower" and score > 0.7)
+                    or (model_label is not None and model_label != label))
+        if teeth_points_lps is not None:
+            normal = occlusal_axis(teeth_points_lps, label)
+            up = tuple(float(x) for x in normal)
+            # Occlusal up points *away* from the apex. A sign chosen from the
+            # declaration alone cannot validate a reversed or oblique implant.
+            if len(axes) and not np.any(axes @ normal < 0.):
+                conflict = True
+        warning = ""
+        if conflict:
+            warning = (f"Hướng implant hoặc mô hình không khớp hàm {label} (điểm {score:.4g}). "
+                       "Bác sĩ cần xác nhận lại hàm và hướng trục implant trước khi xuất.")
+        return JawOrientationCheck(label, "WARNING" if conflict else "CONSISTENT", fraction, score,
+                                   source, up, warning)
+    except (GuideError, ValueError, TypeError, FrameError, ArithmeticError, np.linalg.LinAlgError) as exc:
+        return JawOrientationCheck(jaw, "UNKNOWN", None, None, "unknown", None,
+                                   f"UNKNOWN — {exc}. Bác sĩ cần xác nhận lại hàm và hướng implant.")
+
+
+def _require_orientation(check: JawOrientationCheck) -> None:
+    if check.warning:
+        raise GuidePipelineError(check.warning)
+
+
+def _slab_gap(placement: SleevePlacement, v: np.ndarray, f: np.ndarray, upper: float, eps: float) -> float:
+    """Resolve ambiguous sampling bounds with the continuous K18 triangle/slab test.
+
+    Expanding the radius and both ends by d contains the Euclidean d-offset.
+    Conversely a point in the contracted cylinder is at least d inside.
+    Bisect only when a single expanded slab cannot certify a positive gap.
+    """
+    o = np.asarray(placement.bottom_center_lps)
+    up = -np.asarray(placement.axis_lps)
+    s = placement.sleeve
+    pieces = [(0., s.height_mm, s.outer_diameter_mm / 2)]
+    if s.lip:
+        pieces.append((s.height_mm, s.total_height_mm, s.lip.diameter_mm / 2))
+
+    def separated(d: float) -> bool:
+        for start, end, radius in pieces:
+            if start - d > end + d or radius + d < 0:
+                continue
+            rho = min_rho_clipped(v, f, o, up, start - d, end + d)
+            if math.isnan(rho) or rho < 0:
+                raise GuideError("Không đo được khoảng cách đến trục sleeve")
+            if rho <= radius + d:
+                return False
+        return True
+
+    if separated(eps):
+        d = max(upper, eps)
+        while d > eps:
+            if separated(d):
+                return d
+            d /= 2
+        return eps
+    if separated(-eps):
+        return 0.
+    lo, hi = -s.total_height_mm, -eps
+    while hi - lo > eps:
+        mid = (hi + lo) / 2
+        if separated(mid):
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def check_sleeve_model(placement: SleevePlacement, vertices: Any, faces: Any, *,
+                       original_scan: Optional[Tuple[Any, Any]] = None) -> SleeveModelCheck:
+    """R16. Check the closed solid and any original surface excluded by a crop."""
+    try:
+        v, f, _ = validate_closed_mesh(vertices, faces)
+        result = _solid_gap(placement, v, f)
+        if result.status != "CLEAR":
+            return result
+        if original_scan is not None:
+            raw_v, raw_f = ios_close._check_input(*original_scan)
+            try:
+                validate_closed_mesh(raw_v, raw_f)
+            except MeshError:
+                # Open IOS can veto, never replace the validated closed solid.
+                raw = _surface_gap(placement, raw_v, raw_f)
+            else:
+                raw = _solid_gap(placement, raw_v, raw_f)
+            if raw.status != "CLEAR":
+                return raw
+            result = replace(result, min_signed_mm=min(result.min_signed_mm, raw.min_signed_mm),
+                             lower_bound_mm=min(result.lower_bound_mm, raw.lower_bound_mm))
+        return result
+    except Exception as exc:  # A failed/cancelled geometry backend must never preserve a previous measurement.
+        return SleeveModelCheck("UNKNOWN", None, None, str(exc))
+
+
+def _solid_gap(placement: SleevePlacement, v: np.ndarray, f: np.ndarray) -> SleeveModelCheck:
+    result = _surface_gap(placement, v, f)
+    if result.status != "CLEAR":
+        return result
+    # A closed model can contain the whole sleeve without crossing its surface.
+    o = np.asarray(placement.bottom_center_lps)
+    center = ((o + np.asarray(placement.top_center_lps)) / 2)[None]
+    winding = float(_winding_numbers(center, v, f)[0])
+    if not math.isfinite(winding):
+        raise GuideError("Không xác định được phía trong mô hình")
+    if abs(winding) > 0.5:
+        depth = min_unsigned_distance_to_mesh(v, f, center)
+        if not math.isfinite(depth) or depth <= 0:
+            raise GuideError("Không đo được độ sâu tâm ống")
+        return SleeveModelCheck("COLLISION", -depth, None, "Tâm ống dẫn nằm trong mô hình")
+    return result
+
+
+def _surface_gap(placement: SleevePlacement, v: np.ndarray, f: np.ndarray) -> SleeveModelCheck:
+    sample = guide_geometry.sleeve_clearance_to_mesh(placement, v, faces=f)
+    upper, lower = sample.min_signed_mm, sample.lower_bound_mm
+    if lower is None or not math.isfinite(upper) or not math.isfinite(lower) or lower > upper:
+        raise GuideError("Thiếu cận khoảng hở hữu hạn")
+    # Keep K18's relative clipping uncertainty on the blocked side of zero.
+    o = np.asarray(placement.bottom_center_lps)
+    scale = max(1., float(np.max(np.linalg.norm(v - o, axis=1))), placement.sleeve.total_height_mm)
+    eps = 1e-12 * scale + 32 * np.spacing(max(1., float(np.abs(v).max())))
+    if not math.isfinite(eps):
+        raise GuideError("Tọa độ vượt miền đo")
+    if upper >= -eps and lower <= eps:
+        gap = _slab_gap(placement, v, f, upper, eps)
+        if gap < -eps:
+            upper = min(upper, gap)
+        elif gap > eps:
+            lower = max(lower, min(gap, upper))
+        elif gap <= 0:
+            # An edge can touch the rim between samples. The expanded slab
+            # intersects but no depth larger than clipping uncertainty was found.
+            return SleeveModelCheck("CONTACT", 0., min(lower, 0.), "Ống dẫn chạm mô hình")
+    if upper < -eps:
+        return SleeveModelCheck("COLLISION", upper, lower, "Ống dẫn xuyên mô hình")
+    if lower > eps:
+        return SleeveModelCheck("CLEAR", upper, lower, "Có khoảng hở hình học")
+    if abs(upper) <= eps:
+        return SleeveModelCheck("CONTACT", 0., min(lower, 0.), "Ống dẫn chạm mô hình")
+    raise GuideError("Không chứng minh được cận dưới khoảng hở dương")
 
 
 def _footprint_points(points: Any) -> np.ndarray:
@@ -210,6 +437,14 @@ def export_guide_preview(output_dir: Path, prepared: PreparedGuide, *,
     """Publish a prepared draft and its provenance together, without a research export."""
     draft = dict(prepared.metadata, preview_only=True, preview_label=label, offset_source=offset_source)
     draft["timings_s"] = dict(draft.get("timings_s", {}))
+    recheck = getattr(prepared, "recheck", None)
+    if recheck is not None:
+        draft.update(recheck())
+    elif isinstance(prepared.guide, GuideWindowResult) or "sleeves" in draft or "sleeve_model" in draft:
+        raise GuidePipelineError("UNKNOWN — Thiếu mô hình để đo lại khoảng hở ống dẫn trước khi xem thử")
+    else:
+        # Geometry-only previews have no measurement or manufacturing claim.
+        draft.update(status="UNKNOWN", requires_doctor_confirmation=True)
     return _export(output_dir, prepared.guide, draft, started)
 
 
@@ -235,6 +470,8 @@ def run_guide_pipeline(
     ios_crop_preset_path: Optional[Path] = None,
     footprint_extension_mm: Optional[float] = None,
     prepared_scan: Optional[Tuple[Any, Any, dict]] = None,
+    teeth_points_lps: Any = None,
+    model_jaw: Optional[str] = None,
     extra_metadata: Optional[dict] = None,
     extra_timings_s: Optional[dict] = None,
     prepare_only: bool = False,
@@ -262,7 +499,8 @@ def run_guide_pipeline(
                 raise GuidePipelineError("Cần LipHeight")
             if not isinstance(entry.plan, ImplantPlan):
                 raise GuidePipelineError("Cần ImplantPlan")
-        plans = tuple(s.plan for s in sleeves)
+        inputs = tuple(sleeves)
+        plans = tuple(s.plan for s in inputs)
         if catalog_review is not None or kit is not None or any(p.catalog_ref is not None for p in plans):
             check_catalog_guide(catalog_review, plans, tuple(s.sleeve for s in sleeves), kit)
         placements = tuple(place_sleeve(s.plan, s.sleeve) for s in sleeves)
@@ -298,7 +536,7 @@ def run_guide_pipeline(
         if not math.isfinite(extension_mm) or extension_mm <= 0:
             raise GuidePipelineError("Tổng chiều dày và khe hở máng phải hữu hạn và dương")
 
-        stage = "Chuẩn bị lưới IOS"
+        stage = "Chuẩn bị lưới IOS (khoảng hở UNKNOWN)"
         t0 = perf_counter()
         auto_crop = None
         if auto_ios_crop and ios_crop is None:
@@ -315,6 +553,30 @@ def run_guide_pipeline(
         else:
             v, f, close_report = _prepare_scan(vertices, faces, close_params, ios_crop, auto_crop)
         timings = {"ios_close": perf_counter() - t0}
+
+        def recheck() -> dict:
+            """No cached result or UI warning flag participates in the export decision."""
+            if tuple(sleeves) != inputs:
+                raise GuidePipelineError("UNKNOWN — Pose hoặc ống dẫn đã đổi, cần dựng lại máng")
+            if catalog_review is not None or kit is not None or any(p.catalog_ref is not None for p in plans):
+                check_catalog_guide(catalog_review, plans, tuple(s.sleeve for s in sleeves), kit)
+            orientation = check_jaw_orientation(
+                settings.jaw, [p.axis_lps for p in placements], teeth_points_lps=teeth_points_lps,
+                model_jaw=model_jaw, model_vertices_lps=vertices, model_faces=faces,
+            )
+            _require_orientation(orientation)
+            original = None if v is vertices and f is faces else (vertices, faces)
+            checks = [check_sleeve_model(p, v, f, original_scan=original) for p in placements]
+            for index, result in enumerate(checks):
+                if result.status != "CLEAR":
+                    value = "" if result.min_signed_mm is None else f" ({result.min_signed_mm:.6g} mm)"
+                    raise GuidePipelineError(f"Sleeve[{index}] {result.status} — {result.reason}{value}")
+            return {"jaw_orientation": asdict(orientation), "sleeve_model": [asdict(c) for c in checks]}
+
+        stage = "Kiểm hàm và khoảng hở ống dẫn"
+        t0 = perf_counter()
+        measurements = recheck()
+        timings["sleeve_model"] = perf_counter() - t0
 
         stage = "Kiểm hướng lắp"
         t0 = perf_counter()
@@ -382,6 +644,7 @@ def run_guide_pipeline(
         metadata = {
             "label": mesh_io.STL_RESEARCH_LABEL,
             "status": "ESTIMATED",
+            "approval_implied": False,
             "review_status": REVIEW_STATUS_DRAFT,
             "frame": "CBCT_LPS",
             "units": "mm",
@@ -408,7 +671,7 @@ def run_guide_pipeline(
             "timings_s": timings,
         }
         if extra_metadata:
-            metadata.update(extra_metadata)
+            metadata = {**extra_metadata, **metadata}
         metadata["catalog_version"] = catalog_review.catalog_version if catalog_review else None
         metadata["kit_ref"] = kit.kit_ref if kit else None
         metadata["handpiece"] = asdict(kit.handpiece) if kit else None
@@ -422,7 +685,11 @@ def run_guide_pipeline(
             timings.update({k: float(x) for k, x in extra_timings_s.items()})
         stage = "Xuất STL và metadata"
         if prepare_only:
-            return PreparedGuide(guide, metadata)
+            metadata.update(measurements)
+            return PreparedGuide(guide, metadata, recheck)
+        t0 = perf_counter()
+        metadata.update(recheck())
+        timings["sleeve_model"] += perf_counter() - t0
         return _export(output_dir, guide, metadata, started)
     except (CatalogError, GuideError, FrameError, MeshError, mesh_io.MeshIOError, ValueError, TypeError, OSError) as exc:
         raise GuidePipelineError(f"{stage} — {exc}") from exc
@@ -475,6 +742,8 @@ def occlusal_axis(teeth_points_lps: Any, jaw: str) -> np.ndarray:
     if jaw not in ("upper", "lower"):
         raise GuidePipelineError("jaw phải là upper|lower")
     w, v = np.linalg.eigh(np.cov((P - P.mean(axis=0)).T))
+    if not np.isfinite(w).all() or w[1] - w[0] <= np.finfo(float).eps * w[2] * 3:
+        raise GuidePipelineError("Không xác định được pháp tuyến PCA duy nhất")
     n = v[:, 0]
     if abs(n[2]) < 0.5:
         raise GuidePipelineError("Pháp tuyến cung hàm lệch quá xa trục z (PCA không tin cậy)")
@@ -866,8 +1135,6 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
     prm = site_params or default_arch_site_params()
     preset = load_guide_preset(guide_preset_path)
     shell_mm = float(preset.value("guide.thickness_mm")) + float(preset.value("guide.offset_mm"))
-    V = np.asarray(vertices_lps, dtype=np.float64)
-    F = np.asarray(faces, dtype=np.int64)
     try:
         if saved_input is not None or catalog_review is not None or kit is not None:
             if not isinstance(saved_input, SleeveInput) or not isinstance(saved_input.plan, ImplantPlan):
@@ -880,16 +1147,19 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
                     not np.array_equal(sleeve.plan.axis_lps, axis_lps) or
                     (diameter_mm, length_mm) != (sleeve.plan.diameter_mm, sleeve.plan.length_mm)):
                 raise GuidePipelineError("Pose hoặc kích thước implant lệch plan đã lưu")
-        else:
+        orientation = check_jaw_orientation(jaw, [axis_lps], teeth_points_lps=teeth_points_lps)
+        _require_orientation(orientation)
+        if orientation.occlusal_up_lps is None:
+            raise GuidePipelineError("UNKNOWN — Thiếu điểm răng CBCT để kiểm hướng hàm")
+        up = np.asarray(orientation.occlusal_up_lps)
+        V, F = ios_close._check_input(vertices_lps, faces)
+        if saved_input is None:
             sleeve = sleeve_input_for_pose(platform_lps, axis_lps, diameter_mm, length_mm, V, prm, guide_preset_path)
-        up = occlusal_axis(teeth_points_lps, jaw)
         q_surface = axis_point_at_surface(platform_lps, axis_lps, V, prm)
         closure = close_research_scan(lambda u: site_from_pose(teeth_points_lps, prm, u, q_surface), up, V, F, shell_mm, prm,
                                       crop_preset_path=crop_preset_path)
-    except (CatalogError, GuideError, FrameError, MeshError, ValueError) as exc:
-        if isinstance(exc, GuidePipelineError):
-            raise
-        raise GuidePipelineError(f"Chuẩn bị máng từ pose — {exc}") from exc
+    except (CatalogError, GuideError, FrameError, MeshError, ValueError, TypeError) as exc:
+        raise GuidePipelineError(f"Chuẩn bị máng từ pose (khoảng hở UNKNOWN) — {exc}") from exc
     t_prep = clock() - t0
     settings = GuidePipelineSettings(jaw, max_undercut_fraction, insertion_eps_mm, spacing_mm, 1e-6, 1.0, thin_opening=thin_opening)
     meta = {
@@ -904,6 +1174,6 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
         V, F, footprint_points_lps=closure.footprint_points_lps, sleeves=(sleeve,), settings=settings, output_dir=output_dir,
         catalog_review=catalog_review, kit=kit,
         insertion_direction=tuple(-closure.site.up_lps), footprint_extension_mm=closure.extension_mm, iso_method=iso_method,
-        prepared_scan=(closure.vertices, closure.faces, closure.report), extra_metadata=meta,
+        prepared_scan=(closure.vertices, closure.faces, closure.report), teeth_points_lps=teeth_points_lps, extra_metadata=meta,
         extra_timings_s={"research_prepare": t_prep}, guide_preset_path=guide_preset_path, prepare_only=prepare_only,
     )
