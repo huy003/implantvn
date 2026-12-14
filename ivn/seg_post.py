@@ -46,6 +46,7 @@ __all__ = [
     "mask_qc_report",
     "arch_support_roi",
     "slice_signal_seed",
+    "nearest_seed_labels_2d",
 ]
 
 _VOLUME_RTOL = 1e-9
@@ -56,6 +57,54 @@ _FOV_FACES = ("k_min", "k_max", "j_min", "j_max", "i_min", "i_max")
 
 class SegPostError(Exception):
     """Lỗi hậu xử lý/QC mask — fail closed."""
+
+
+def nearest_seed_labels_2d(seed_mask: np.ndarray, labels: np.ndarray):
+    """SP!1403da610, 2D isotropic attribute probe. Return (IDs, distance² in pixels).
+
+    Empty support is unknown. Equal distances prefer the leftmost seed,
+    then the greater row index (reverse vertical sweep). No signed distance
+    or physical spacing is inferred from this slice.
+    """
+    mask, ids = np.asarray(seed_mask), np.asarray(labels)
+    if (mask.ndim != 2 or mask.dtype != bool or ids.shape != mask.shape
+            or ids.dtype.kind not in "iu" or (ids < 0).any()):
+        raise SegPostError("Expected a boolean seed mask and matching non-negative integer IDs")
+    if not mask.any():
+        return None
+    height, width = mask.shape
+    # Avoid the original unsigned-short sentinel W+H and its overflow.
+    y = np.arange(height, dtype=np.int64)[:, None]
+    above = np.maximum.accumulate(np.where(mask, y, -height), axis=0)
+    below = np.minimum.accumulate(np.where(mask, y, 2 * height)[::-1], axis=0)[::-1]
+    row = np.where(y - above < below - y, above, below)
+    d2 = (y - row) ** 2
+    columns = np.flatnonzero(mask.any(axis=0)).tolist()
+    x = np.arange(width, dtype=np.int64)
+    if len(columns) == 1:
+        col = columns[0]
+        return np.broadcast_to(ids[row[:, col], col, None], mask.shape).copy(), (
+            d2[:, col, None] + (x - col) ** 2)
+    out = np.empty_like(ids)
+    for j, costs in enumerate(d2):
+        # Lower envelope of parabolas. The new column wins strictly
+        # *after* the intersection, including for negative numerators.
+        sites, starts = [], []
+        for b in columns:
+            while sites:
+                a = sites[-1]
+                delta = b*b + int(costs[b]) - a*a - int(costs[a])
+                start = delta // (2 * (b - a)) + 1
+                if start > starts[-1]:
+                    break
+                sites.pop()
+                starts.pop()
+            starts.append(start if sites else 0)
+            sites.append(b)
+        winner = np.asarray(sites)[np.searchsorted(starts, x, side="right") - 1]
+        out[j] = ids[row[j, winner], winner]
+        d2[j] = costs[winner] + (x - winner) ** 2
+    return out, d2
 
 
 # --------------------------------------------------------------------------- helpers
