@@ -223,12 +223,17 @@ class ShellSession:
 
     def load_demo_bundle(self, bundle: Any, scene: Any = None) -> None:
         """Gắn ca demo: tạo cổng duyệt MỚI (mọi bước chưa duyệt, không tự approve)."""
+        if self.is_clinic_case(bundle):
+            from .clinic_case_import import validate_clinic_identity
+
+            validate_clinic_identity(bundle)
         if self.guide_export_step is not None:
             self.guide_export_step.reset()
         self.drop_plan_edit()
         if self.registration_panel is not None:
             self.registration_panel.clear_scene()
         self.registration_qc = None
+        self.case_dir = self.last_reslice = None
         self.case_id = bundle.case_id
         self.site_fdi = bundle.site_fdi
         self.gate = WorkflowGate(pathway=bundle.pathway)
@@ -263,6 +268,14 @@ class ShellSession:
 
     def is_real_case(self) -> bool:
         return bool(getattr(self.demo_bundle, "is_real", False))
+
+    def is_clinic_case(self, bundle: Any = None) -> bool:
+        from .real_sample import CLINIC_DATA_KIND
+
+        return getattr(self.demo_bundle if bundle is None else bundle, "data_kind", None) == CLINIC_DATA_KIND
+
+    def needs_clinic_segmentation(self) -> bool:
+        return self.is_clinic_case() and not self.demo_bundle.masks
 
     # --- A11-14: khóa theo dữ liệu (logic/real_unlock.py) ---------------------------------------
     def approved_values(self) -> Any:
@@ -310,7 +323,7 @@ class ShellSession:
         if not self.is_real_case():
             raise WorkflowGateError("Chỉ dùng cho ca thật")
         assert_human_clinician(actor, action="đặt vị trí implant")
-        if self.layers.mode != "clinician" or self.gate.is_intake_blocked:
+        if self.layers.mode != "clinician" or self.gate.is_intake_blocked or self.needs_clinic_segmentation():
             raise WorkflowGateError("Không được thay vị trí implant khi chỉ đọc hoặc hồ sơ bị khóa.")
         p = EditPose(tuple(platform_lps), tuple(axis_lps), diameter_mm, length_mm)
         if self.real_seed is not None and p != self.current_real_pose():
@@ -337,6 +350,8 @@ class ShellSession:
         """Lý do khóa vì THIẾU DỮ LIỆU (ca thật); None nếu không có khóa này. Bước 4–9: danh sách thiếu tính được."""
         if not self.is_real_case():
             return None
+        if step_idx > 1 and self.needs_clinic_segmentation():
+            return self.demo_bundle.locks[2]
         if step_idx >= 4:
             bundle = self.demo_bundle
             if step_idx == 4 and (not bundle.meshes or getattr(bundle, "volume_data", None) is None):
@@ -383,6 +398,8 @@ class ShellSession:
 
     def step_available(self, step_idx: int) -> bool:
         """Chế độ Trải nghiệm: mở xem mọi bước 1–9 (không duyệt). Chế độ kiểm định: như ``step_available_strict``."""
+        if step_idx > 1 and self.needs_clinic_segmentation():
+            return False
         if self.demo_mode:
             return 1 <= step_idx <= len(STEPS)
         return self.step_available_strict(step_idx)
@@ -418,6 +435,8 @@ class ShellSession:
 
     def next_step_hint(self) -> str:
         """Dòng gợi ý bước kế tiếp: bước mở khóa đầu tiên chưa được duyệt."""
+        if self.needs_clinic_segmentation():
+            return self.demo_bundle.locks[2]
         if self.demo_mode:
             return "Chế độ Trải nghiệm: bấm bất kỳ bước nào để xem; chưa có gì được duyệt."
         for spec in STEPS:
