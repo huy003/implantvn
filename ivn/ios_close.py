@@ -7,7 +7,7 @@ Nguồn phương pháp (``method_source``): bằng chứng BSR chỉ ở mức n
 (xem docs/research/A11-07_ios_close.md): BSR có "Holes Closing Tool" (đóng từng lỗ / tất cả, lỗ tính theo
 "Hole Diameter" do người dùng nhập, bước "Clean and smooth boundary"; lỗi "Failed to close all holes").
 Bản này làm sát luồng đó: lỗ có đường kính <= ``max_hole_diameter_mm`` được vá
-(``vtkFillHolesFilter`` khi có VTK; NumPy dùng quạt trọng tâm cho vòng lồi và cắt tai cho vòng lõm), vòng biên lớn hơn (đáy cắt của
+(``vtkFillHolesFilter`` khi chọn VTK; NumPy dùng quạt nếu trọng tâm thấy toàn bộ biên, nếu không thì cắt tai), vòng biên lớn hơn (đáy cắt của
 hàm quét) đóng bằng đùn đáy ``base_extrusion_depth_mm`` + nắp cắt tai. Phần đùn đáy là phương án IVN (không có
 bằng chứng BSR).
 
@@ -308,26 +308,25 @@ def _fan_fill(v: np.ndarray, f: np.ndarray, loops: List[np.ndarray]) -> Tuple[np
 
 
 def _fill_small_loops(v, f, loops):
-    """Keep the centroid fan for convex rims. Clip ears on concave projections."""
+    """Use a centroid fan when the projected centroid sees every rim edge."""
     fans, ears = [], []
     for loop in loops:
         pts = v[loop]
         p = pts - pts.mean(axis=0)
         edges = np.roll(p, -1, axis=0) - p
-        area = np.cross(p, edges).sum(axis=0)
+        fan_normals = np.cross(p, edges)
+        area = fan_normals.sum(axis=0)
         length = np.linalg.norm(area)
         if not length:
             raise IOSCloseError("vòng vá suy biến hoặc tự cắt")
-        xy = p @ np.column_stack(_plane_axes(area / length))
+        normal = area / length
+        xy = p @ np.column_stack(_plane_axes(normal))
         if _polygon_crossings(xy):
             raise IOSCloseError("vòng vá tự cắt khi chiếu")
-        normal = area / length
-        turns = np.cross(edges, np.roll(edges, -1, axis=0)) @ normal
-        edge2 = np.sum(edges * edges, axis=1)
-        tol = _CROSS_ROUNDOFF * np.maximum(edge2, np.roll(edge2, -1))
-        # A straight subdivision is convex. Independently require each fan
-        # triangle to face forward, so a reversal cannot pass as a flat turn.
-        if np.all(turns >= -tol) and np.all(np.cross(p, edges) @ normal > 0):
+        # A strictly positive signed area puts the centroid inside every
+        # edge half-plane. Local turns on subdivided straight edges can
+        # change sign under translation without invalidating this fan.
+        if np.all(fan_normals @ normal > 0):
             fans.append(loop)
         else:
             patch = loop[triangulate_polygon(xy)]
@@ -1140,9 +1139,14 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
             backend_used = "numpy"
 
         if params.check_self_intersections and len(f) > start_small:
-            ids = np.arange(start_small, len(f))
+            # Include the original faces incident on the rim. After float32
+            # rounding two walls can intersect even when the cap is clear.
+            # This local validity check is separate from counting new pairs.
+            patch_vertices = np.zeros(len(v), dtype=bool)
+            patch_vertices[f[start_small:]] = True
+            ids = np.flatnonzero(patch_vertices[f].any(axis=1))
             if self_intersections(v, f, query=ids, check_patch=True)[0]:
-                raise IOSCloseError("mặt vá lỗ nhỏ tự cắt hoặc chồng đồng phẳng")
+                raise IOSCloseError("mặt vá lỗ nhỏ hoặc mặt sát biên tự cắt hoặc chồng đồng phẳng")
 
     n_extruded = 0
     smooth_used = 0

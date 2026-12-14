@@ -228,6 +228,25 @@ def test_concave_prism_fan_folds_ears_and_dp_close(k):
         assert mesh_selfint.self_intersections(vertices, faces, check_patch=True)[0] == 0
 
 
+def test_float32_crossing_walls_at_simple_rims_are_rejected():
+    # Twist two simple pentagonal rims. The caps themselves stay clear,
+    # but the side walls cross halfway between the two planes.
+    xy = [(0, 0), (2, 0), (3, 2), (1, 3), (-1, 2)]
+    v = np.array([(x, y, z) for z, rim in enumerate((xy, xy[2:] + xy[:2]))
+                  for x, y in rim], dtype=np.float32)
+    f = []
+    for i in range(5):
+        j = (i + 1) % 5
+        f.extend([(i, j, j + 5), (i, j + 5, i + 5)])
+    f = np.asarray(f)
+    assert mesh_selfint.self_intersections(v, f)[0] > 0
+    vf, ff = ios_close._fan_fill(v, f, ios_close.boundary_loops(f, len(v)))
+    assert mesh_selfint.self_intersections(vf, ff, query=np.arange(len(f), len(ff)), check_patch=True)[0] == 0
+    params = ios_close.IOSCloseParams(10., None, 0, 2., 0, "numpy", "test")
+    with pytest.raises(ios_close.IOSCloseError, match="tự cắt"):
+        ios_close.close_open_scan(v, f, params=params)
+
+
 def test_oblique_ray_shared_boundary_across_leaves_and_ulp_limits():
     v = [[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0]]
     f = [[0, 1, 2], [0, 2, 3]]
