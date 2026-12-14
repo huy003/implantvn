@@ -50,7 +50,7 @@ from ivn.mesh_offset import (
     validate_closed_mesh,
 )
 from ivn.margin_line import (
-    MarginLineError, MarginLineResult, _margin_digest, _partition_margin, _selection_distance2, _selection_mask,
+    MarginLineError, MarginLineResult, _margin_digest, _partition_margin, _selection_mask,
 )
 from ivn.mesh_ops import _check_mesh, mesh_topology_report
 from ivn.mesh_qc import MeshError
@@ -274,7 +274,8 @@ def _edge_graph(V: np.ndarray, F: np.ndarray):
 
 
 def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarray,
-                local_distance: Optional[np.ndarray] = None) -> np.ndarray:
+                margin_next: Optional[np.ndarray] = None,
+                distance_floor: Optional[np.ndarray] = None) -> np.ndarray:
     """Cho mỗi tam giác (trong ``tri_mask``) và mỗi đỉnh C: cực tiểu theo điểm p trên cạnh đối AB của
     d_A + lam (d_B - d_A) + |C - p| (lam in [0,1]); nghiệm kín x* = s0 - m h / sqrt(1 - m^2) (m = độ dốc dọc AB).
     Trả mảng (V,) giá trị ứng viên nhỏ nhất (inf nếu không có)."""
@@ -288,6 +289,12 @@ def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarra
         b_i = F[idx, (r + 2) % 3]
         da, db = d[a_i], d[b_i]
         ok = np.isfinite(da) & np.isfinite(db)
+        if margin_next is not None:
+            # Two seeds give zero along all of AB only on a true margin
+            # edge. A mesh chord between them has just two zero endpoints,
+            # already handled by Dijkstra, even when another sheet is near.
+            ok &= ((da != 0) | (db != 0)
+                   | (margin_next[a_i] == b_i) | (margin_next[b_i] == a_i))
         if not np.any(ok):
             continue
         c_i, a_i, b_i, da, db = c_i[ok], a_i[ok], b_i[ok], da[ok], db[ok]
@@ -304,12 +311,10 @@ def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarra
         x = np.where(valid, s0 - m * h / np.where(valid, sq, 1.0), -1.0)
         inside = valid & (x >= 0.0) & (x <= ln)
         cand = da + m * s0 + h * sq
-        if local_distance is not None:
-            # Interpolating arrivals from different fronts can turn a chord
-            # between two nonconsecutive seeds into a fictitious zero edge.
-            # Reject such shortcuts per triangle, keeping all other candidates
-            # and the graph path. Never substitute a Euclidean distance for d.
-            inside &= cand >= local_distance[c_i] - _KS_TOL
+        if distance_floor is not None:
+            # Later fronts can also meet across AB. Reject an impossible
+            # interpolation before reduction, never replace it by the bound.
+            inside &= cand >= distance_floor[c_i] - _KS_TOL
         if np.any(inside):
             np.minimum.at(out, c_i[inside], cand[inside])
     return out
@@ -333,8 +338,8 @@ def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any = None, *, cutoff_
 
     Dùng đúng một nguồn. ID vòng K21 trên mesh gốc, hoặc mọi đỉnh có scalar chọn
     hữu hạn ≤ 0 trên mesh đã có vùng đệm (CAD 1800fc800). Không suy vùng đệm.
-    Với ID tạo vòng cạnh kín theo thứ tự truyền, kiểm từng cập nhật KS theo
-    hai đoạn kề mẫu gần nhất. Tập scalar không có thứ tự đường biên.
+    Với ID tạo vòng cạnh kín theo thứ tự truyền, chỉ nội suy hai nguồn
+    dọc cạnh của vòng, kể cả cạnh nối cuối với đầu. Tập scalar không có thứ tự.
     ``dijkstra``: đường đi theo cạnh (cận trên của trắc địa thật).
     ``dijkstra_ks``: khởi tạo bằng Dijkstra rồi lặp cập nhật tam giác Kimmel-Sethian (chỉ giảm giá trị) tới
     hội tụ (``_KS_TOL``) hoặc ``_KS_MAX_ITERS`` (không hội tụ -> raise). Không phải trắc địa chính xác.
@@ -381,16 +386,18 @@ def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any = None, *, cutoff_
     d = dijkstra(graph, directed=False, indices=seeds, min_only=True, limit=lim)
     d = np.asarray(d, dtype=np.float64)
     if method == "dijkstra_ks":
-        local_distance = None
+        margin_next = None
+        distance_floor = None
         if ordered is not None and len(ordered) >= 3 and np.all(graph[ordered, np.roll(ordered, -1)] > 0):
-            # CAD 1800badc0 is a conservative local check. For a nonuniform
-            # loop it may skip a valid relaxation. The all-segment Euclidean
-            # check in build_crown_bottom remains independent and mandatory.
-            local_distance = np.sqrt(_selection_distance2(v, v[ordered]))
+            margin_next = np.full(len(v), -1, dtype=np.int64)
+            margin_next[ordered] = np.roll(ordered, -1)
+            # The nearest vertex need not touch the nearest segment. Use
+            # the whole loop, retaining the Dijkstra buffer beyond cutoff.
+            distance_floor = np.minimum(_euclid_to_margin(v, v[ordered], cutoff_mm), cutoff_mm)
         changed = np.isfinite(d)
         for it in range(_KS_MAX_ITERS):
             tri_mask = changed[f].any(axis=1)
-            cand = _ks_updates(v, f, d, tri_mask, local_distance)
+            cand = _ks_updates(v, f, d, tri_mask, margin_next, distance_floor)
             better = cand < d - _KS_TOL
             better[seeds] = False
             if not np.any(better):

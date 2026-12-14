@@ -132,6 +132,31 @@ def test_ks_does_not_turn_a_concave_corner_chord_into_a_source(seed):
         assert np.all(w[ring] == 0)
 
 
+def test_ks_long_closing_edge_in_both_directions():
+    v = np.array([[0., 0., 0.], [4., 0., 0.], [4., 2., 0.],
+                  [2., 1.7, 0.], [0., 2., 0.], [2., .2, 0.]])
+    f = np.array([[i, (i + 1) % 5, 5] for i in range(5)])
+    # The closest vertex is 1.5 mm away, the interior of edge 0-1 only 0.2.
+    for ids in ([1, 2, 3, 4, 0], [0, 4, 3, 2, 1]):
+        w = cb.geodesic_from_margin(apply(_pose(17), v), f, ids, cutoff_mm=.3, method="dijkstra_ks")
+        assert w[5] == pytest.approx(.2, abs=1e-12)
+
+
+def test_ks_later_fronts_obey_distance_to_entire_planar_loop():
+    v, f = _grid()
+    v[:, :2] += np.random.default_rng(0).uniform(-.25, .25, (len(v), 2))
+    ring = [30, 31, 40, 41, 32, 23, 22, 21]
+    # A planar path cannot be shorter than the closest point on any segment.
+    # Check independently even where the interpolated arrivals are nonzero.
+    exact = np.full(len(v), np.inf)
+    for a, b in zip(v[ring], np.roll(v[ring], -1, axis=0)):
+        ab = b - a
+        t = np.clip((v - a) @ ab / (ab @ ab), 0., 1.)
+        exact = np.minimum(exact, np.linalg.norm(v - (a + t[:, None] * ab), axis=1))
+    w = cb.geodesic_from_margin(v, f, ring, cutoff_mm=20., method="dijkstra_ks")
+    assert np.isfinite(w).all() and np.all(w >= exact - 1e-12)
+
+
 @pytest.mark.parametrize("bad", [[], [-1], [81], [1.25], [True], [False, 1], [[0]], [np.nan], [2**63]])
 def test_seed_ids_do_not_coerce_or_wrap(bad):
     with pytest.raises(cb.CrownBottomError):

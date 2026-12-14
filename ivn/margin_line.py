@@ -1423,15 +1423,15 @@ def _opposite_pairs(p: np.ndarray, axis: np.ndarray) -> Tuple[np.ndarray, int]:
         opposite = 0.5 * opposite + 0.5 * np.roll(opposite, -1, axis=0)
     heights = ((p - p[0]) + (opposite - p[0])) @ axis
     # CAD 1800cab60 retains the first equal minimum. A common rigid rotation
-    # introduces roundoff in the projections of coplanar points. Bound the
-    # subtraction, addition and 3-term dot product in floating-point arithmetic
-    # only, without a geometric tolerance. A coordinate axis needs no dot sum.
+    # can mix roundoff from all three coordinates, even after rotating
+    # back to a coordinate axis. Bound the projection error by the input
+    # norms, without a geometric tolerance in mm.
     low = int(np.argmin(heights))
-    if np.count_nonzero(axis) > 1:
-        u = np.finfo(float).eps / 2
-        gamma = (7 * u) / (1 - 7 * u)
-        error = gamma * ((np.abs(p) + np.abs(opposite) + 2 * np.abs(p[0])) @ np.abs(axis))
-        low = int(np.flatnonzero(heights - error <= heights[low] + error[low])[0])
+    u = np.finfo(float).eps / 2
+    gamma = (7 * u) / (1 - 7 * u)
+    norms = np.linalg.norm(p, axis=1)
+    error = gamma * (norms + np.linalg.norm(opposite, axis=1) + 2 * norms[0])
+    low = int(np.flatnonzero(heights - error <= heights[low] + error[low])[0])
     return opposite, low
 
 

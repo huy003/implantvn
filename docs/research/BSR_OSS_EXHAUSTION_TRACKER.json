@@ -799,9 +799,9 @@
           "opensource/DentCraft/crates/dentcraft-design/src/inner.rs"
         ],
         "action": "So seed do caller truyền với mọi scalar ≤0 trên lưới phẳng xoay và tam giác tù. Kiểm trùng seed, ID lỗi và mẫu số suy biến.",
-        "implementation": "ivn/crown_bottom.py geodesic_from_margin nhận đúng một nguồn, ID tường minh hoặc mọi scalar hữu hạn ≤0. Kiểm ID trước ép kiểu, loại trùng và chặn mẫu số suy biến. K23 dùng ID vòng trên mesh gốc vì không có vùng đệm gắn nhãn. Với vòng có thứ tự, loại cập nhật KS đi tắt qua dây cung bằng kiểm hai đoạn kề mẫu gần nhất. Giữ kiểm độc lập toàn vòng.",
+        "implementation": "ivn/crown_bottom.py geodesic_from_margin nhận đúng một nguồn, ID tường minh hoặc mọi scalar hữu hạn ≤0. Kiểm ID trước ép kiểu, loại trùng và chặn mẫu số suy biến. K23 dùng ID vòng trên mesh gốc vì không có vùng đệm gắn nhãn. Với vòng kín có thứ tự, KS chỉ nội suy hai nguồn trên cạnh liên tiếp theo một trong hai chiều. Kiểm cận Euclid trên toàn vòng trước khi lấy cực tiểu từng đỉnh. Giữ kiểm độc lập sau lan truyền.",
         "evidence_doc": "outputs/agent_mailbox/to_claude/V2-07_DONE.md",
-        "tests": "tests/test_v2_07_margin_crown_bottom.py",
+        "tests": "tests/test_v2_07_margin_crown_bottom.py, tests/test_audit_v207.py",
         "independent_review": "pending"
       },
       {
@@ -1249,9 +1249,9 @@
           "opensource/DentCraft/crates/dentcraft-design/src/margin.rs"
         ],
         "action": "Thử ghép waxup lệch π với số điểm chẵn/lẻ và trục đối song song. Kiểm vòng kín khi quay chung và hòa độ cao.",
-        "implementation": "ivn/margin_line.py waxup_opposites kiểm phép ghép theo pha trên vòng kín. N lẻ nội suy tuần hoàn, lấy độ cao trung điểm theo trục cục bộ và giữ cặp đầu khi hòa. K21 lưu ID chẩn đoán, không dời bờ.",
+        "implementation": "ivn/margin_line.py waxup_opposites kiểm phép ghép theo pha trên vòng kín. N lẻ nội suy tuần hoàn, lấy độ cao trung điểm theo trục cục bộ và giữ cặp đầu khi hòa trong cận làm tròn theo chuẩn tọa độ, kể cả khi quay khứ hồi về trục tọa độ. K21 lưu ID chẩn đoán, không dời bờ.",
         "evidence_doc": "outputs/agent_mailbox/to_claude/V2-07_DONE.md",
-        "tests": "tests/test_v2_07_margin_crown_bottom.py",
+        "tests": "tests/test_v2_07_margin_crown_bottom.py, tests/test_audit_v207.py",
         "independent_review": "pending"
       },
       {
