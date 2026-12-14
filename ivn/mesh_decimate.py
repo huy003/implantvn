@@ -87,6 +87,11 @@ def _err(Q: np.ndarray, p: np.ndarray) -> float:
     return float(h @ Q @ h)
 
 
+def _pre_boolean_angles(cosine: float, direction_dot: float, minimum: float) -> bool:
+    """CAD!1801e3920. Equality is allowed at both angular limits."""
+    return math.isfinite(cosine) and cosine >= minimum and abs(direction_dot) <= 0.999
+
+
 def decimate_quadric(
     vertices: Any,
     faces: Any,
@@ -95,17 +100,24 @@ def decimate_quadric(
     max_error_mm: float,
     protected_vertices: Optional[Any] = None,
     preserve_stl: bool = False,
+    pre_boolean_min_cosine: Optional[float] = None,
 ) -> DecimateResult:
     """Giảm còn khoảng ``keep_fraction`` số mặt (0 < keep_fraction < 1), không vượt ``max_error_mm`` (xem docstring module).
 
     ``protected_vertices``: chỉ số đỉnh không được dời/gộp (cạnh có đầu mút được bảo vệ chỉ co vào đỉnh đó nếu đầu
     kia không được bảo vệ). Trả ``stopped_by`` cho biết có đạt mục tiêu hay không (không đạt = không lỗi).
     ``preserve_stl`` kiểm thêm cận làm tròn float32 trên từng mặt thay đổi ở mỗi lần co.
+    ``pre_boolean_min_cosine`` chỉ để đối chiếu bộ lọc góc CAD!1801e3920 trước Boolean.
+    Khi chỉ định, kiểm thêm cả hai quạt mặt sau các điều kiện gốc. Không thay cận sai số.
     """
     kf = _positive(keep_fraction, "keep_fraction")
     if kf >= 1.0:
         raise MeshDecimateError("keep_fraction phải < 1")
     tol = _positive(max_error_mm, "max_error_mm")
+    if pre_boolean_min_cosine is not None:
+        pre_boolean_min_cosine = _positive(pre_boolean_min_cosine, "pre_boolean_min_cosine")
+        if pre_boolean_min_cosine > 1.0:
+            raise MeshDecimateError("pre_boolean_min_cosine phải <= 1")
     v = np.array(vertices, dtype=np.float64)
     f = np.array(faces)
     if v.ndim != 2 or v.shape[1] != 3 or f.ndim != 2 or f.shape[1] != 3 or f.shape[0] < 8:
@@ -251,6 +263,17 @@ def decimate_quadric(
                 if ln_ <= _MIN_AREA_FRACTION * lo or dot <= _MIN_NORMAL_COS * lo * ln_:
                     ok = False
                     break
+                if pre_boolean_min_cosine is not None:
+                    # Measure the two rays *from the collapse point*, which
+                    # need not be corner 0 of this surviving triangle.
+                    r, s = (_sub3(vl[i], pp) for i in t if i != x)
+                    denom = math.hypot(*r) * math.hypot(*s)
+                    if not denom or not _pre_boolean_angles(
+                        dot / (lo * ln_), sum(a1 * b1 for a1, b1 in zip(r, s)) / denom,
+                        pre_boolean_min_cosine,
+                    ):
+                        ok = False
+                        break
                 if preserve_stl and pp != vl[x]:
                     # Bound |(u+du) x (w+dw) - u x w| on the current
                     # one-ring, including previously collapsed neighbours.
