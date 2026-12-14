@@ -117,17 +117,17 @@ def _measure(shell, key, manager, pose):
         assert node.GetNumberOfDefinedControlPoints() == 0
         node.RemoveAllControlPoints()
         _add_points(node, origin + offsets)
-        label = f"Khoảng cách thẳng giữa hai điểm đã chọn · {expected}" if kind == "distance" else expected
+        label = f"Kho\u1ea3ng c\u00e1ch th\u1eb3ng gi\u1eefa hai \u0111i\u1ec3m \u0111\u00e3 ch\u1ecdn \u00b7 {expected}" if kind == "distance" else expected
         assert panel._ruler_labels[kind].text == label, ascii(str(panel._ruler_labels[kind].text))
         _log(key, f"M2-04 {kind}", "PASS " + expected.replace("\u00b0", "deg"))
 
-    _click(buttons["Lấy mẫu GV dọc trục và quanh chóp implant"])
+    _click(buttons["L\u1ea5y m\u1eabu GV d\u1ecdc tr\u1ee5c v\u00e0 quanh ch\u00f3p implant"])
     rows = panel.profile.toPlainText().splitlines()
     assert len(rows) == 14 and rows[:2] == [GRAY_VALUE_LABEL, RAW_INTENSITY_LABEL]
     radius = 0.6 * pose.diameter_mm / 2
-    assert rows[2] == f"Độ sâu (mm) | Trục (GV) | TB 4 điểm vòng r = {radius:.2f} mm (GV)"
-    assert rows[-1].endswith("  (chóp)")
-    rows[-1] = rows[-1].removesuffix("  (chóp)")
+    assert rows[2] == f"\u0110\u1ed9 s\u00e2u (mm) | Tr\u1ee5c (GV) | TB 4 \u0111i\u1ec3m v\u00f2ng r = {radius:.2f} mm (GV)"
+    assert rows[-1].endswith("  (ch\u00f3p)")
+    rows[-1] = rows[-1].removesuffix("  (ch\u00f3p)")
     for row, depth in zip(rows[3:], np.linspace(0, pose.length_mm, 11)):
         position, center, ring = row.split(" | ")
         assert position == f"{depth:.2f}" and np.isfinite([float(center), float(ring)]).all()

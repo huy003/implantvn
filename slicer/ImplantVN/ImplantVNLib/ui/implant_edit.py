@@ -119,21 +119,29 @@ class ImplantEditPanel:
         grid.addWidget(qt.QLabel("Góc nghiêng / hướng (so với vị trí ban đầu)"), 4, 0, 1, 3)
         grid.addWidget(self.theta_spin, 5, 0)
         grid.addWidget(self.phi_spin, 5, 1)
+        lay.addLayout(grid)
+        # This group moves as a unit between S7 and the compact view.
+        self.size_box = qt.QGroupBox("Cỡ trụ")
+        sizes = qt.QVBoxLayout(self.size_box)
+        self.size_home = lay
+        size_row = qt.QHBoxLayout()
         self.diameter_spin = self._spin(0.1, 100.0, 0.1)
         self.length_spin = self._spin(0.1, 100.0, 0.5)
         self.diameter_spin.valueChanged.connect(lambda _v: self._on_size())
         self.length_spin.valueChanged.connect(lambda _v: self._on_size())
-        grid.addWidget(qt.QLabel("Đường kính / chiều dài"), 6, 0, 1, 3)
-        grid.addWidget(self.diameter_spin, 7, 0)
-        grid.addWidget(self.length_spin, 7, 1)
+        for spin in (self.diameter_spin, self.length_spin):
+            size_row.addWidget(spin)
+        sizes.addWidget(qt.QLabel("Đường kính / chiều dài"))
+        sizes.addLayout(size_row)
         self.catalog_combo = qt.QComboBox()
         self.catalog_combo.setSizeAdjustPolicy(qt.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.catalog_combo.setMinimumContentsLength(22)
         self.catalog_combo.currentIndexChanged.connect(self._on_catalog)
         self._edit_widgets.append(self.catalog_combo)
-        grid.addWidget(qt.QLabel("Chọn hàng catalog"), 8, 0, 1, 3)
-        grid.addWidget(self.catalog_combo, 9, 0, 1, 3)
-        lay.addLayout(grid)
+        self.catalog_title = qt.QLabel("Chọn hàng catalog")
+        sizes.addWidget(self.catalog_title)
+        sizes.addWidget(self.catalog_combo)
+        lay.addWidget(self.size_box)
 
         row = qt.QHBoxLayout()
         self.undo_btn = qt.QPushButton("Hoàn tác chỉnh sửa")
@@ -151,7 +159,7 @@ class ImplantEditPanel:
         self.autoplan_label.setTextFormat(qt.Qt.PlainText)
         for control in (self.autoplan_btn, self.autoplan_label):
             control.hide()
-            lay.addWidget(control)
+            sizes.addWidget(control)
         self._autoplan_timer = qt.QTimer(box)
         self._autoplan_timer.setInterval(75)
         self._autoplan_timer.timeout.connect(self._finish_autoplan)
@@ -250,7 +258,7 @@ class ImplantEditPanel:
             self._syncing = False
 
     def _guard(self, fn: Callable[[], None]) -> None:
-        if self._syncing or self.editor is None:
+        if self._syncing or self.editor is None or self.session.layers.mode != "clinician":
             return
         try:
             fn()
@@ -286,6 +294,13 @@ class ImplantEditPanel:
         self._autoplan_key = None
         if self.autoplan_label is not None:
             self.autoplan_label.setText("")
+
+    def dispose(self) -> None:
+        self._drop_editor()
+        self._autoplan_timer.stop()
+        if self._autoplan_future is not None:
+            self._autoplan_future.cancel()
+            self._autoplan_future = None
 
     def _on_autoplan(self) -> None:
         key = autoplan_preview_key(self.session, self.editor)
@@ -344,7 +359,8 @@ class ImplantEditPanel:
         self.refresh()
 
     def _handles_allowed(self, editor: PlacementEditor) -> bool:
-        return editor.edit_blocker() is None and (not self.session.is_real_case() or self.session.current_step == 7)
+        return (self.session.layers.mode == "clinician" and editor.edit_blocker() is None
+                and (not self.session.is_real_case() or self.session.current_step == 7))
 
     def _set_info(self, text: str) -> None:
         if self.info_label is not None:
@@ -373,7 +389,7 @@ class ImplantEditPanel:
             self.report_text.setPlainText("")
             return
         blocker = editor.edit_blocker()
-        can_edit = blocker is None
+        can_edit = blocker is None and self.session.layers.mode == "clinician"
         for w in self._edit_widgets:
             w.setEnabled(can_edit)
         self.undo_btn.setEnabled(can_edit and editor.can_undo())
@@ -421,9 +437,11 @@ class ImplantEditPanel:
         elif editor.pending or not editor.report_is_current:
             self.verdict_label.setText("Đang kiểm tra an toàn sau chỉnh sửa... (kết quả cũ không còn hiệu lực)")
             self.verdict_label.setStyleSheet(_UNKNOWN_STYLE)
+            self.report_text.setPlainText("")
         elif rep is not None:
             source = "[MỐC L8] " if real else "[ĐỀ XUẤT AI] "
             self.verdict_label.setText(("[ĐÃ CHỈNH TAY] " if editor.is_edited else source) + "KẾT LUẬN: " + rep.verdict_vi)
-            self.verdict_label.setStyleSheet(_VERDICT_STYLE.get(rep.verdict, _UNKNOWN_STYLE))
+            estimated = rep.verdict == PASS and (real or self.session.demo_mode)
+            self.verdict_label.setStyleSheet(_UNKNOWN_STYLE if estimated else _VERDICT_STYLE.get(rep.verdict, _UNKNOWN_STYLE))
             self.report_text.setPlainText("\n".join(rep.lines_vi()))
         self.history_text.setPlainText("\n".join(editor.history_lines_vi()))

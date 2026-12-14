@@ -104,6 +104,10 @@ class SessionPanel:
         self._bound = state
         self.refresh()
 
+    def unbind(self) -> None:
+        self._stack = self._bound = None
+        self.refresh()
+
     def _active(self) -> CADCommandStack:
         if self._stack is None:
             raise SessionStateError("Chưa nạp ca.")

@@ -1,0 +1,538 @@
+"""Compact Slicer navigation. A page selection is local to this view."""
+from __future__ import annotations
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+from ..logic.chairside_flow import PAGE_STEPS, TITLES, case_line, page_for_step, page_state, safety_feedback
+from ..logic.workflow_gate import STEPS
+from .guide_export_panel import PREVIEW_LABEL
+
+
+def _label(layout, name):
+    import qt
+
+    label = qt.QLabel()
+    label.setObjectName("ivn" + name)
+    label.setWordWrap(True)
+    label.setTextFormat(qt.Qt.PlainText)
+    label.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Preferred)
+    layout.addWidget(label)
+    return label
+
+
+def _row(layout):
+    import qt
+
+    row = qt.QHBoxLayout()
+    row.setSpacing(4)
+    layout.addLayout(row)
+    return row
+
+
+def _button(layout, name, title, run=None):
+    import qt
+
+    button = qt.QPushButton(title)
+    button.setObjectName("ivn" + name)
+    button.setAccessibleName(title)
+    button.setToolTip(title)
+    button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
+    if run is not None:
+        button.clicked.connect(lambda _checked=False: run())
+    layout.addWidget(button)
+    return button
+
+
+def _section(layout):
+    import qt
+
+    box = qt.QWidget()
+    inner = qt.QVBoxLayout(box)
+    inner.setContentsMargins(0, 0, 0, 0)
+    inner.setSpacing(4)
+    layout.addWidget(box)
+    return box, inner
+
+
+def _move(widget, layout, index):
+    if layout.indexOf(widget) < 0:
+        layout.insertWidget(index, widget)
+        widget.show()
+
+
+class ChairsidePanel:
+    def __init__(self, shell: Any, layout: Any) -> None:
+        import qt
+
+        self.shell = shell
+        self.session = shell.session
+        self.page = 1
+        self.tool = None
+        self._context = None
+        self._repair = None
+        self._seg_job = None
+        self._seg_timer = qt.QTimer(shell._advanced)
+        self._seg_timer.setInterval(200)
+        self._seg_timer.timeout.connect(self._finish_segmentation)
+        self._syncing = False
+        self.case = _label(layout, "CaseSummary")
+        bar = _row(layout)
+        self.back = _button(bar, "Back", "Lùi", self._back)
+        self.undo = _button(bar, "Undo", "Hoàn tác", self._undo)
+        self.change = _button(bar, "ChangeCase", "Đổi ca", self._change_case)
+        self.advanced = _button(layout, "Advanced", "Nâng cao / Kiểm định")
+        self.advanced.setCheckable(True)
+        self.advanced.toggled.connect(self._toggle)
+        self.nav, nav_layout = _section(layout)
+        row = _row(nav_layout)
+        self.pages = {}
+        for i, title in enumerate(TITLES, 1):
+            b = _button(row, f"Page{i}", str(i))
+            b.setAccessibleName(f"{i}. {title}")
+            b.setToolTip(title)
+            b.setCheckable(True)
+            b.toggled.connect(lambda checked, n=i: self._select(n, checked))
+            self.pages[i] = b
+        self.title = _label(nav_layout, "ChairsideTitle")
+        self.title.setStyleSheet("font-size: 15px; font-weight: bold;")
+        self.scroll = qt.QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(qt.QFrame.NoFrame)
+        self.scroll.setMinimumHeight(310)
+        self.scroll.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Expanding)
+        layout.addWidget(self.scroll, 1)
+        content = qt.QWidget()
+        self.scroll.setWidget(content)
+        inner = qt.QVBoxLayout(content)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(5)
+        self.body, body = _section(inner)
+        self.summary = _label(body, "ChairsideSummary")
+        self.intake, self.intake_layout = _section(body)
+        self.segment = _button(self.intake_layout, "Segment", "Chạy lại phân đoạn", self._segment)
+        self.implant, self.implant_layout = _section(body)
+        edit = shell.implant_edit_panel
+        edit.diameter_spin.setAccessibleName("Đường kính")
+        edit.length_spin.setAccessibleName("Chiều dài")
+        edit.catalog_combo.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
+        self.safety = _label(self.implant_layout, "Safety")
+        controls = _row(self.implant_layout)
+        self.follow = _button(controls, "Follow", "Bám trục")
+        self.follow.setCheckable(True)
+        self.follow.toggled.connect(shell.reslice_measure_panel.follow.setChecked)
+        shell.reslice_measure_panel.follow.toggled.connect(self.follow.setChecked)
+        self.restore = _button(controls, "Restore", "Về ban đầu", shell.implant_edit_panel.restore_btn.click)
+        self.use_pose = _button(self.implant_layout, "UsePose", "Dùng vị trí này làm mốc L8", self._use_pose)
+        self.tools, tools = _section(body)
+        self.tool_buttons = {}
+        for group in ((2, 3, 4), (5, 6, 7, 8)):
+            row = _row(tools)
+            for n in group:
+                label = {2: "Chọn răng", 3: "Giải phẫu", 4: "Kiểm khớp", 5: "Đo / L8",
+                         6: "Mão", 7: "Tọa độ", 8: "So sánh"}[n]
+                self.tool_buttons[n] = _button(row, f"Tool{n}", label, lambda i=n: self.open_tool(i))
+        self.review, review = _section(body)
+        self.review_text = _label(review, "ReviewSummary")
+        self.approve = _button(review, "ReviewOne", "Duyệt mục đang xem", self._approve)
+        self.message = _label(body, "ActionMessage")
+        self.message.setStyleSheet("color:#78350f; background:#fef3c7; padding:5px;")
+        self.repair = _button(body, "Repair", "Đến mục còn thiếu", self._fix)
+        self.primary = _button(body, "Primary", "Tiếp", self._primary)
+        self.primary.setStyleSheet("QPushButton:enabled {background:#155e75; color:white; font-weight:bold;"
+                                   " padding:7px; border-radius:4px;} QPushButton:focus {border:2px solid #38bdf8;}")
+        self.cancel_btn = _button(body, "Cancel", "Hủy tác vụ", self._cancel_clicked)
+        self.inline, self.inline_layout = _section(inner)
+        self.close_tool = _button(self.inline_layout, "CloseTool", "Trở về", self._back)
+        self.inline_status = _label(self.inline_layout, "ToolMessage")
+        inner.addWidget(shell._advanced)
+        inner.addStretch(1)
+        self.message.hide()
+        self.repair.hide()
+
+    def _toggle(self, checked):
+        self.tool = None
+        self.refresh()
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def _select(self, page, checked):
+        if self._syncing:
+            return
+        if checked:
+            self.go(page)
+        else:
+            self.refresh()
+
+    def technical_step(self, step):
+        self.tool = None
+        self.page = page_for_step(step)
+        self.show_message("")
+
+    def show_message(self, text):
+        if text.startswith(("Đang mở Bước", "Đã nạp ca", "Chế độ Trải nghiệm: xem tự do")):
+            text = ""
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
+        self.inline_status.setText(text)
+        self.inline_status.setVisible(bool(text))
+        self.repair.hide()
+        self._repair = None
+
+    def _block(self, text, repair=None):
+        self.show_message(text)
+        self._repair = repair
+        if repair is not None:
+            label = "Mở ca" if repair == 1 else self.tool_buttons[repair].text
+            self.repair.setText(f"Đến mục cần sửa · {label}")
+            self.repair.show()
+            self.repair.setFocus()
+
+    def _fix(self):
+        if self._repair == 1:
+            self._change_case()
+        elif self._repair is not None:
+            self.open_tool(self._repair)
+
+    def _change_case(self):
+        self.advanced.setChecked(False)
+        self.go(1)
+        self.shell._demo_case_combo.setFocus()
+
+    def _back(self):
+        if self.advanced.checked:
+            self.advanced.setChecked(False)
+        else:
+            self.go(self.page if self.tool else max(1, self.page - 1))
+
+    def _undo_target(self):
+        edit = self.shell.implant_edit_panel
+        if edit.editor is not None and (edit.editor.preview_only or edit.editor.pending):
+            return edit.undo_btn
+        return self.shell.session_panel._buttons["undo"]
+
+    def _undo(self):
+        if self.session.layers.mode == "clinician":
+            self._undo_target().click()
+
+    def _use_pose(self):
+        s = self.session
+        editor = self.shell.implant_edit_panel.editor
+        if (editor is None or not editor.preview_only or s.layers.mode != "clinician" or not s.demo_mode
+                or not s.step_available(5) or s.current_step != 7 or s.gate.is_intake_blocked):
+            return
+        try:
+            editor.flush()
+            if not editor.is_edited or editor.current_pose.platform_lps == editor.ai_pose.platform_lps:
+                raise ValueError("Cần đặt trụ trên ảnh trước khi xác nhận.")
+            p = editor.current_pose
+            s.set_real_implant_seed(p.platform_lps, p.axis_lps, p.diameter_mm, p.length_mm, self.shell._actor_id())
+            self.shell.refresh()
+            self.show_message("Đã đặt mốc L8. Kế hoạch vẫn cần rà soát.")
+        except Exception as exc:
+            self._block(str(exc), 5)
+
+    def open_tool(self, step):
+        page = 2 if step == 2 and self.page == 2 else page_for_step(step)
+        self.go(page, step)
+
+    def go(self, page, tool=None):
+        """One guarded selection, including the two views of the same S7."""
+        s, shell = self.session, self.shell
+        try:
+            if shell._loading or shell._closing:
+                return
+            state = page_state(s, page, tool)
+            if not state.available:
+                self._block(state.blocked, state.repair)
+                return
+            edit = shell.implant_edit_panel.editor
+            if edit is not None and edit.pending:
+                edit.flush()
+            self.show_message("")
+            if state.step != s.current_step or state.step == 8:
+                shell._on_select_step(state.step, chairside=True)
+            if s.current_step != state.step:
+                return
+            self.page, self.tool = page, tool
+            self.scroll.verticalScrollBar().setValue(0)
+        except Exception as exc:
+            self._block(f"Không mở được trang. {exc}")
+        finally:
+            self.refresh()
+
+    def _approve(self):
+        s = self.session
+        step = s.current_step
+        if s.demo_mode or step == 8 or s.demo_bundle is None or s.layers.mode != "clinician":
+            return
+        self.shell._on_approve_step(step)
+        if s.gate.step_status(step).state == "approved":
+            self.primary.setFocus()
+
+    def _primary(self):
+        shell, s = self.shell, self.session
+        guide = shell.guide_export_panel
+        if s.layers.mode != "clinician" or shell._closing or shell._loading:
+            return
+        try:
+            self.show_message("")
+            if s.demo_bundle is None:
+                shell._load_btn.click()
+                return
+            if not s.demo_mode:
+                step = page_state(s, self.page).next_step
+                if step is not None and self.page != 3:
+                    if step == 9 and self.page == 2:
+                        self.go(3)
+                    elif step == s.current_step:
+                        self.open_tool(step)
+                    else:
+                        self.go(page_for_step(step), step)
+                    return
+            if self.page == 1:
+                self.go(2)
+            elif self.page == 2:
+                self.go(3)
+            elif self.page == 3:
+                if not s.demo_mode or self._preview_ready():
+                    self.go(4)
+                else:
+                    problem = self._guide_problem()
+                    if problem:
+                        self._block(*problem)
+                    else:
+                        guide.preview_button.click()
+            elif not s.is_real_case():
+                shell.pdf_export_button.click()
+            elif s.demo_mode and not self._preview_ready():
+                self.go(3)
+            else:
+                if s.plan_edit is not None:
+                    s.plan_edit.flush()
+                guide.start_package(shell._actor_id())
+        except Exception as exc:
+            self._block(f"Không thể tiếp tục. {exc}")
+        finally:
+            self.refresh()
+
+    def _preview_ready(self):
+        g = self.shell.guide_export_panel
+        return (g.last_preview is not None and g.preview_node is not None
+                and g.preview_node.GetScene() is not None and g._preview_inputs is not None
+                and g._preview_inputs == g._preview_key())
+
+    def _guide_problem(self):
+        s, g = self.session, self.shell.guide_export_panel
+        if not s.is_real_case():
+            return "Xem trước tự động chỉ dành cho ca mẫu thật.", 1
+        if s.current_real_pose() is None:
+            return "Đặt implant trước khi tạo máng.", 7
+        if g._export_key()[5]:
+            return "Đã chọn dữ liệu thủ công. Xem và xuất riêng trong Nâng cao.", 7
+        if g._preview_key() is None:
+            return "Cần ghép IOS với CBCT của hàm đang mở.", 4
+        return None
+
+    def prepare_masks(self):
+        """Only start on a successful load. A refresh must never retry inference."""
+        if (self.session.is_real_case() and self.session.demo_mode and not self.session.demo_bundle.masks
+                and not self.advanced.checked):
+            self._segment()
+
+    def _segment(self):
+        from ..logic.real_segmentation import run_real_segmentation
+
+        s, bundle = self.session, self.session.demo_bundle
+        if (self._seg_job or not s.demo_mode or s.layers.mode != "clinician"
+                or not s.is_real_case() or bundle.masks):
+            return
+        flag = Event()
+        worker = ThreadPoolExecutor(max_workers=1)
+        try:
+            home = Path(os.environ.get("IVN_SEG_HOME", Path.home() / "ImplantVN_seg"))
+            job = worker.submit(run_real_segmentation, bundle.case_key, seg_home=home, cancel_requested=flag.is_set)
+            self._seg_job = (job, flag, bundle)
+            self._seg_timer.start()
+            self.refresh()
+        finally:
+            worker.shutdown(wait=False)
+
+    def _finish_segmentation(self):
+        if not self._seg_job or not self._seg_job[0].done():
+            return
+        job, flag, bundle = self._seg_job
+        self._seg_timer.stop()
+        self._seg_job = None
+        try:
+            job.result()
+            if (not flag.is_set() and self.session.demo_bundle is bundle and self.session.demo_mode
+                    and self.session.layers.mode == "clinician"):
+                self.shell.select_demo_case(bundle.case_key)
+                self.shell.load_selected_demo()
+        except Exception as exc:
+            self._block(f"Kiểm tra DentalSegmentator tại máy và thử lại. {exc}")
+        self.refresh()
+
+    def cancel(self):
+        if self._seg_job:
+            job, flag, _ = self._seg_job
+            self._seg_job = None
+            self._seg_timer.stop()
+            flag.set()
+            job.cancel()
+        guide = self.shell.guide_export_panel
+        guide.cancel_package()
+        if guide._preview_future is not None:
+            guide._clear_preview()
+            guide.status.clear()
+
+    def _cancel_clicked(self):
+        self.cancel()
+        self.show_message("Đã hủy tác vụ.")
+        self.shell.refresh()
+
+    def before_load(self):
+        self.cancel()
+        self.shell.implant_edit_panel._clear_autoplan()
+        self.show_message("Đang kiểm tra dữ liệu và chuẩn bị ảnh chồng IOS…")
+        self.body.setEnabled(False)
+
+    def _summary(self):
+        shell, s = self.shell, self.session
+        b = s.demo_bundle
+        if b is None:
+            return "Chọn ca mẫu để mở. Chỉ dùng cho nghiên cứu nội bộ."
+        if self.page == 1:
+            if not s.is_real_case():
+                return "Ca phantom · kiểm tra quy trình trên dữ liệu tổng hợp."
+            if self._seg_job:
+                return "Đang phân đoạn tại máy…"
+            if not b.masks:
+                return "Chưa có phân đoạn. Kiểm tra DentalSegmentator tại máy."
+            if shell.reg_panel._model is not None and shell.reg_panel._model.GetParentTransformNode() is not None:
+                return "CBCT và IOS · Khớp tạm, cần kiểm tra. Chưa xác nhận sai số độc lập."
+            return "Chưa ghép IOS. " + str(shell.reg_panel._status.text).split("\n")[0]
+        if self.page == 2:
+            hint = getattr(b, "fdi_suggestion", {}).get("suggested_fdi")
+            suggestion = f"Gợi ý FDI {hint}, chưa xác nhận. " if hint and not s.real_fdi_confirmed else ""
+            if s.is_real_case() and s.demo_mode and not s.real_seed:
+                return suggestion + "Kéo trụ trên ảnh hoặc đổi cỡ. Tâm ảnh chỉ dùng minh họa."
+            return suggestion + "Kiểm tra vị trí, trục và cỡ trụ."
+        pose = s.current_real_pose()
+        guide = shell.guide_export_panel
+        lines = ["Từ vị trí trụ hiện tại" if guide._auto_mode() else "Chưa có vị trí hoặc đang dùng đường viền thủ công"]
+        if pose:
+            lines.append(pose.summary_vi())
+        lines.append("Kit chưa xác nhận · Chỉ dùng nghiên cứu.")
+        if self.page == 3:
+            if s.demo_mode:
+                lines.append(PREVIEW_LABEL)
+            else:
+                lines.append("Kiểm định không dùng bản xem thử Trải nghiệm.")
+        else:
+            version = s.gate.graph.a["implant_candidates"].version
+            lines.append(f"Trụ v{version} · STL nghiên cứu, metadata và PDF " + ("nháp" if s.demo_mode else "qua kiểm định"))
+        if guide.status.text:
+            lines.append(str(guide.status.text))
+        return "\n".join(lines)
+
+    def refresh(self):
+        if self._syncing or self.shell._closing or self.shell._loading:
+            return
+        self._syncing = True
+        try:
+            self._sync()
+        finally:
+            self._syncing = False
+
+    def _sync(self):
+        s, shell = self.session, self.shell
+        step = s.current_step
+        readonly = s.layers.mode != "clinician"
+        context = (id(s.gate), s.workflow_mode, s.layers.mode)
+        if context != self._context:
+            self.cancel()
+            self.technical_step(step)
+            self._context = context
+        if step not in PAGE_STEPS[self.page - 1] and step != self.tool:
+            self.technical_step(step)
+        expanded = self.advanced.checked
+        inline = self.tool is not None and not expanded
+        compact = not inline and not expanded
+        self.case.setText("Tư vấn · chỉ đọc" if readonly else case_line(s))
+        self.body.setVisible(compact and not readonly)
+        self.body.setEnabled(not readonly and not shell._loading)
+        self.nav.setVisible(not expanded and not readonly)
+        self.inline.setVisible(inline and not readonly)
+        shell._advanced.setVisible(expanded)
+        self.change.setEnabled(not readonly and not shell._loading)
+        self.back.setEnabled(expanded or inline or self.page > 1)
+        self.undo.setEnabled(not readonly and self._undo_target().enabled)
+        if readonly:
+            self.show_message("")
+        for i, button in self.pages.items():
+            button.setChecked(i == self.page)
+            button.setStyleSheet("font-weight:bold; color:white; background:#155e75;" if button.checked else "")
+        self.title.setText(f"{self.page}/4 · {TITLES[self.page-1]}")
+        if inline:
+            _move(shell._step_stack, self.inline_layout, 2)
+            self.close_tool.setText("Trở về · " + TITLES[self.page-1])
+        else:
+            _move(shell._step_stack, shell._flow_layout, len(STEPS) + 1)
+        _move(shell._case_picker, shell._advanced.layout() if expanded else self.intake_layout, 2 if expanded else 0)
+        self.intake.setVisible(self.page == 1)
+        edit = shell.implant_edit_panel
+        sizing = compact and self.page == 2 and step == 7 and edit.editor is not None
+        self.implant.setVisible(sizing)
+        _move(edit.size_box, self.implant_layout if sizing else edit.size_home, 1 if sizing else 3)
+        for widget in (edit.catalog_title, edit.catalog_combo):
+            widget.setVisible(not sizing or edit.catalog_combo.count > 1)
+        if not compact or readonly:
+            return
+        self.summary.setText(self._summary())
+        if sizing:
+            level, text = safety_feedback(edit.editor, s)
+            color = {"fail": "#991b1b", "wait": "#92400e", "pass": "#166534"}[level]
+            self.safety.setStyleSheet(f"background:{color};color:white;padding:5px;")
+            self.safety.setText(text)
+            self.restore.setEnabled(edit.restore_btn.enabled)
+            self.use_pose.setVisible(edit.editor.preview_only and edit.editor.is_edited
+                                     and edit.editor.current_pose.platform_lps != edit.editor.ai_pose.platform_lps)
+        loaded = s.demo_bundle is not None
+        self.tools.setVisible(loaded and self.page < 3)
+        for i, button in self.tool_buttons.items():
+            button.setVisible(i in PAGE_STEPS[self.page - 1] or (i == 2 and self.page == 2))
+        self.segment.setVisible(s.demo_mode and s.is_real_case() and not s.demo_bundle.masks and not self._seg_job)
+        self.review.setVisible(loaded and not s.demo_mode and self.page != 3)
+        status = s.gate.step_status(step)
+        if not s.demo_mode:
+            versions = ", ".join(f"v{s.gate.graph.a[a].version}" for a in status.artifacts)
+            self.review_text.setText(f"{step}. {status.title_vi} · {versions}\n{status.state_label_vi} {status.provenance_badge}")
+            self.approve.setVisible(step != 8 and status.state != "approved")
+            self.approve.setEnabled(s.step_available_strict(step))
+        guide = shell.guide_export_panel
+        busy = bool(self._seg_job or guide._preview_future or guide._package_job)
+        self.cancel_btn.setVisible(busy)
+        self.primary.setEnabled(not busy and not s.gate.is_intake_blocked)
+        self.primary.setVisible(loaded)
+        title = ("Đặt implant", "Tạo máng", "Xem trước và kiểm tra", "Xuất gói nháp")[self.page - 1]
+        if not s.demo_mode:
+            todo = page_state(s, self.page).next_step
+            if self.page == 3:
+                title = "Kiểm tra quyền xuất"
+            elif todo and not (todo == 9 and self.page == 2):
+                title = f"Mở mục {todo} để kiểm tra"
+            elif self.page == 4:
+                title = "Xuất gói nghiên cứu" if s.is_real_case() else "Xuất báo cáo PDF"
+        elif self.page == 3:
+            title = "Kiểm tra gói xuất" if self._preview_ready() else "Tạo máng xem trước"
+        elif self.page == 4:
+            if not s.is_real_case():
+                title = "Kiểm tra quyền xuất PDF"
+            elif not self._preview_ready():
+                title = "Xem lại máng trước khi xuất"
+        self.primary.setText(title)
+        self.primary.setAccessibleName(title)
