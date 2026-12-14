@@ -21,7 +21,7 @@ Pipeline (độc lập; đối chiếu BSR/DenCT/Slicer-FSP ở docs/knowledge/K
    tiên 9 bước của BSR viết thành CSG trường: F = max(F_trừ_cứng, F_cửa_sổ, min(F_ống, F_vỏ)); vì max giao hoán nên
    "cửa sổ xóa vật liệu ống, lỗ khoan vẫn thông" đúng như BSR.
 6. Iso-surface (``mesh_offset.iso_surface``: FlyingEdges VTK khi chạy trong Slicer, ngược lại marching tets), Taubin tùy chọn (``mesh_ops``), decimation
-   quadric tùy chọn (``mesh_decimate``), chỗ gắn hugging (chưa triển khai: chờ kiểm chứng R-F).
+   quadric tùy chọn (``mesh_decimate``), làm khít (``guide_hug``). Đo lại bề mặt và tự giao sau xử lý.
 7. Kiểm in trên mesh CUỐI: kín/đa tạp/một thành phần/thể tích dương, khe hở thực đo >= offset - cận, lỗ khoan sạch,
    độ dày tối thiểu đo bằng tia pháp tuyến vào trong >= thickness - cận. Sai -> ``GuideBodyError`` (fail closed).
 
@@ -45,13 +45,14 @@ import numpy as np
 
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError, SleevePlacement, _signed_distance
-from ivn.guide_hug import TriIndex
+from ivn.guide_hug import TriIndex, surface_feature_locks
+from ivn.insertion import InsertionError, check_prepared_surface
 from ivn.mesh_decimate import decimate_quadric
 from ivn.mesh_io import write_stl_binary
 from ivn.mesh_offset import (MAX_PAIR_EVALS_DEFAULT, MAX_VOXELS_DEFAULT, iso_surface,
                              signed_distance_grid, unsigned_distance_to_mesh, validate_closed_mesh,
                              min_unsigned_distance_to_mesh, closest_point_on_triangles)
-from ivn.mesh_ops import mesh_topology_report, taubin_smooth
+from ivn.mesh_ops import component_face_report, mesh_topology_report, taubin_smooth
 from ivn.mesh_qc import MeshError
 
 __all__ = [
@@ -133,13 +134,7 @@ class FootprintSpec:
             poly = np.asarray(self.polygon_uv_mm, dtype=np.float64)
         except (TypeError, ValueError) as exc:
             raise GuideBodyError("polygon_uv_mm: cần mảng (N,2) số") from exc
-        if poly.ndim != 2 or poly.shape[1] != 2 or poly.shape[0] < 3 or not np.all(np.isfinite(poly)):
-            raise GuideBodyError("polygon_uv_mm: cần (N>=3, 2) số hữu hạn")
-        a2 = 0.5 * float(np.sum(poly[:, 0] * np.roll(poly[:, 1], -1) - np.roll(poly[:, 0], -1) * poly[:, 1]))
-        if abs(a2) <= 1e-12:
-            raise GuideBodyError("polygon_uv_mm: diện tích 0")
-        if not _simple_polygon(poly):
-            raise GuideBodyError("polygon_uv_mm: đa giác tự cắt")
+        _validate_polygon(poly)
         o = _vec3(self.origin_lps, "origin_lps")
         w = _vec3(self.insertion_axis_lps, "insertion_axis_lps")
         nw = float(np.linalg.norm(w))
@@ -183,21 +178,43 @@ def _num_any(x: Any, name: str) -> float:
     return v
 
 
+def _validate_polygon(poly: np.ndarray) -> None:
+    if poly.ndim != 2 or poly.shape[1] != 2 or poly.shape[0] < 3 or not np.all(np.isfinite(poly)):
+        raise GuideBodyError("polygon_uv_mm: cần (N>=3, 2) số hữu hạn")
+    x, y = (poly - poly[0]).T
+    area = 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    if not math.isfinite(area) or abs(area) <= 1e-12:
+        raise GuideBodyError("polygon_uv_mm: diện tích 0")
+    if not _simple_polygon(poly):
+        raise GuideBodyError("polygon_uv_mm: đa giác tự cắt")
+
+
 def _simple_polygon(p: np.ndarray) -> bool:
-    n = p.shape[0]
-    a, b = p, np.roll(p, -1, axis=0)
+    """Reject touches and backtracking, allow disjoint collinear segments."""
+    q = np.roll(p, -1, axis=0)
+    edges = q - p
+    scale = np.linalg.norm(np.ptp(p, axis=0))
+    eps = 64 * np.finfo(float).eps * scale
+    area_eps = eps * scale
 
-    def orient(p1, p2, p3):
-        return (p2[0] - p1[0]) * (p3[1] - p1[1]) - (p2[1] - p1[1]) * (p3[0] - p1[0])
+    def cross(a, b):
+        return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            if j == i + 1 or (i == 0 and j == n - 1):
-                continue
-            d1, d2 = orient(a[i], b[i], a[j]), orient(a[i], b[i], b[j])
-            d3, d4 = orient(a[j], b[j], a[i]), orient(a[j], b[j], b[i])
-            if d1 * d2 <= 0.0 and d3 * d4 <= 0.0:
-                return False
+    prev = np.roll(edges, 1, axis=0)
+    if (np.any(np.linalg.norm(edges, axis=1) <= eps)
+            or np.any((np.abs(cross(prev, edges)) <= area_eps) & ((prev * edges).sum(axis=1) < 0))):
+        return False
+    lo, hi = np.minimum(p, q), np.maximum(p, q)
+    for i in range(len(p) - 2):
+        j = np.arange(i + 2, len(p) - int(i == 0))
+        j = j[((lo[i] <= hi[j] + eps) & (lo[j] <= hi[i] + eps)).all(axis=1)]
+        if not len(j):
+            continue
+        a, b = cross(edges[i], p[j] - p[i]), cross(edges[i], q[j] - p[i])
+        c, d = cross(edges[j], p[i] - p[j]), cross(edges[j], q[i] - p[j])
+        if np.any((np.minimum(a, b) <= area_eps) & (np.maximum(a, b) >= -area_eps)
+                  & (np.minimum(c, d) <= area_eps) & (np.maximum(c, d) >= -area_eps)):
+            return False
     return True
 
 
@@ -218,6 +235,44 @@ class DecimateSpec:
     max_error_mm: float
 
 
+def _collapse_locks(v, f, protected):
+    """One independent set of movable vertices per guide decimation.
+
+    Each face can lose at most one original corner. A collapse goes to an
+    existing locked neighbour, so a second collapse cannot move the same
+    patch again. This avoids chains of near-collinear midpoint collapses
+    which can round to inverted STL triangles.
+    """
+    from scipy.sparse import coo_matrix
+
+    edges = f.ravel(), np.roll(f, -1, axis=1).ravel()
+    graph = coo_matrix((np.ones(len(edges[0]), bool), edges), shape=(len(v), len(v))).tocsr()
+    locks = protected | surface_feature_locks(v, f)
+    # Every edge of a closed oriented input occurs in both directions.
+    for i in np.lexsort(v.T[::-1]):
+        if not locks[i]:
+            locks[graph.indices[graph.indptr[i]:graph.indptr[i + 1]]] = True
+    # Each candidate replaces the free corner with one of its neighbours.
+    # Lock that corner if any resulting face could flip on the STL lattice.
+    # One ulp per edge coordinate bounds the two endpoint rounding errors.
+    edge_error = np.linalg.norm(np.spacing(np.max(np.abs(v), axis=0).astype(np.float32)).astype(float))
+    ids, corners = np.nonzero(~locks[f])
+    src = f[ids, corners]
+    counts = np.diff(graph.indptr)[src]
+    for k in range(int(counts.max(initial=0))):
+        i = np.flatnonzero(counts > k)
+        to = graph.indices[graph.indptr[src[i]] + k]
+        a = f[ids[i], (corners[i] + 1) % 3]
+        b = f[ids[i], (corners[i] + 2) % 3]
+        old = np.cross(v[a] - v[src[i]], v[b] - v[src[i]])
+        u, w = v[a] - v[to], v[b] - v[to]
+        new = np.cross(u, w)
+        error = edge_error * (np.linalg.norm(u, axis=1) + np.linalg.norm(w, axis=1) + edge_error)
+        unsafe = ((new * old).sum(axis=1) > 0) & ((new * old).sum(axis=1) <= np.linalg.norm(old, axis=1) * error)
+        locks[src[i[unsafe]]] = True
+    return locks
+
+
 def bsr_observed_taubin(res_vox_per_mm: float) -> SmoothSpec:
     """Lịch Taubin QUAN SÁT ở BSR (R-E #10-12): lam = 0.35 + 0.0333 res, mu = -lam - 0.01, 15 vòng.
 
@@ -230,7 +285,7 @@ def bsr_observed_taubin(res_vox_per_mm: float) -> SmoothSpec:
 
 @dataclass(frozen=True)
 class HuggingContext:
-    """Dữ liệu cho bước hugging cắm thêm (chưa có thuật toán mặc định; chờ kiểm chứng R-F)."""
+    """Dữ liệu làm khít, kèm vùng khóa và phạm vi kiểm lại của bộ dựng."""
 
     target_vertices: np.ndarray     # mesh giải phẫu (LPS)
     target_faces: np.ndarray
@@ -238,6 +293,7 @@ class HuggingContext:
     thickness_mm: float
     spacing_mm: float
     protected: np.ndarray           # bool (V,): đỉnh trong vùng ống/lỗ khoan, không được dịch
+    checked_by_builder: bool = False
 
 
 @dataclass(frozen=True)
@@ -488,25 +544,42 @@ def morphological_opening_field(fld: np.ndarray, spacing_mm: float, radius_mm: f
     return out, info
 
 
-def drop_thin_islands(fld: np.ndarray, radius_mm: float, iso_shift_mm: float = 0.0) -> Tuple[np.ndarray, Dict[str, Any]]:
+def drop_thin_islands(fld: np.ndarray, radius_mm: float, iso_shift_mm: float = 0.0, *,
+                      protected: Optional[np.ndarray] = None) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Dọn mảnh vụn mỏng hơn ~2r của trường CUỐI (sau hợp ống, trừ lỗ khoan, cửa sổ), cùng tiêu chí với :func:`morphological_opening_field`:
     (a) cụm vật liệu rời (``fld < -iso_shift_mm``, liên thông 6) KHÔNG chứa nổi quả cầu nội tiếp bán kính ``radius_mm`` (``max(-fld) < radius_mm``) bị bỏ;
     (b) khoang kín (vùng NGOÀI liên thông 6 không chạm biên lưới) cũng không chứa nổi quả cầu ``radius_mm`` thì được lấp. Mép ống chạm vỏ có thể để lại
     một-hai nút rời hoặc bọt khí một nút; iso-surface biến chúng thành thành phần rời nên cổng "một mảnh" cuối sẽ từ chối. Cụm/khoang đủ lớn KHÔNG bị đụng:
-    vỏ rời thật hay khoang thật vẫn bị cổng cuối từ chối (cổng không đổi)."""
+    vỏ rời thật hay khoang thật vẫn bị cổng cuối từ chối. Giữ nguyên mọi cụm/khoang chạm vùng bảo vệ ống
+    và mọi cụm lớn nhất theo số nút, kể cả khi hòa. Không dùng tỷ lệ số mặt để xóa."""
     from scipy import ndimage
 
-    sh = float(iso_shift_mm)
+    fld = np.asarray(fld)
+    if fld.ndim != 3 or not fld.size or fld.dtype.kind != "f" or not np.isfinite(fld).all():
+        raise GuideBodyError("Cần trường 3D số thực hữu hạn")
+    radius_mm = _num(radius_mm, "radius_mm")
+    sh = _num_any(iso_shift_mm, "iso_shift_mm")
+    if protected is not None:
+        protected = np.asarray(protected)
+        if protected.shape != fld.shape or protected.dtype.kind != "b":
+            raise GuideBodyError("Cần mặt nạ bảo vệ bool cùng kích thước trường")
     lvl = np.float32(-sh)                 # iso_surface cộng ``iso_shift`` vào trường: bề mặt thật ở fld = -iso_shift (nút -iso_shift <= fld < 0 là NGOÀI)
     neg = fld < lvl
-    info: Dict[str, Any] = {"islands_removed": 0, "island_nodes_removed": 0, "cavities_filled": 0, "cavity_nodes_filled": 0}
+    info: Dict[str, Any] = {"islands_removed": 0, "island_nodes_removed": 0, "cavities_filled": 0, "cavity_nodes_filled": 0,
+                            "components_before": 0, "components_after": 0, "protected_islands": 0}
     if not neg.any():
         return fld, info
     out = fld
     lab, n = ndimage.label(neg)
+    info["components_before"] = int(n)
     if n > 1:
         depth = np.asarray(ndimage.maximum(-fld - sh, lab, index=np.arange(1, n + 1)))
-        thin = np.flatnonzero(depth < float(radius_mm)) + 1
+        sizes = np.bincount(lab.ravel())[1:]
+        thin = np.flatnonzero((depth < radius_mm) & (sizes < sizes.max())) + 1
+        if protected is not None:
+            keep = np.unique(lab[protected])
+            info["protected_islands"] = int(np.intersect1d(thin, keep).size)
+            thin = np.setdiff1d(thin, keep)
         if thin.size:
             kill = np.isin(lab, thin)
             out = fld.copy()
@@ -527,12 +600,15 @@ def drop_thin_islands(fld: np.ndarray, radius_mm: float, iso_shift_mm: float = 0
         if cav.size:
             dd = np.asarray(ndimage.maximum(out + sh, labp, index=cav))        # độ sâu khoang (>= 0 trong khoang): max(fld + shift)
             fill_ids = cav[dd < float(radius_mm)]
+            if protected is not None:
+                fill_ids = np.setdiff1d(fill_ids, np.unique(labp[protected]))
             if fill_ids.size:
                 fill = np.isin(labp, fill_ids)
                 if out is fld:
                     out = fld.copy()
                 out[fill] = np.minimum(out[fill], np.float32(-sh - 1e-3))
                 info.update(cavities_filled=int(fill_ids.size), cavity_nodes_filled=int(np.count_nonzero(fill)))
+    info["components_after"] = int(ndimage.label(out < lvl)[1]) if info["cavities_filled"] else int(n - info["islands_removed"])
     return out, info
 
 
@@ -1463,7 +1539,12 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         apply_housings(Fld)
         for sl, cut in window_cuts:
             np.maximum(Fld[sl], cut, out=Fld[sl])
-        Fld, isl = drop_thin_islands(Fld, float(opening_radius_mm), _ISO_SHIFT * s)
+        # Full cell diagonal around the analytic housing, including seat and bore.
+        sleeve_nodes = np.zeros(shape, dtype=bool)
+        for sl, ft, _ in tubes:
+            sleeve_nodes[sl] |= ft <= _PROTECT_BAND * s
+        Fld, isl = drop_thin_islands(Fld, float(opening_radius_mm), _ISO_SHIFT * s, protected=sleeve_nodes)
+        del sleeve_nodes
         thin_info = {**(thin_info or {}), **isl, "final_opening": bool(final_opening)}
     edge_neg = (Fld[0] < 0).any() or (Fld[-1] < 0).any() or (Fld[:, 0] < 0).any() or (Fld[:, -1] < 0).any() \
         or (Fld[:, :, 0] < 0).any() or (Fld[:, :, -1] < 0).any()
@@ -1497,7 +1578,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             iso_res, vi, fi = alt, alt.vertices, alt.faces
             iso_si_info["used"] = "marching_tets"
             si_iso = si_alt
-    del Fld, D, Dsh
+    del Fld, D
     if si_iso > 0:
         raise GuideBodyError(f"iso-surface tự cắt {si_iso} cặp tam giác (thử lại marching tets: {iso_si_info.get('retry_self_intersections', 'không thử')}): "
                              "từ chối xuất mesh tự cắt")
@@ -1514,6 +1595,41 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             m |= _rho(vv, np.asarray(sp.bottom_center_lps), np.asarray(sp.axis_lps)) <= r_prot + _PROTECT_BAND * s
         return m
 
+    def component_check(vv, ff):
+        near = protected_mask(vv)
+        for sp, inflate in zip(sleeves, housing_inflate):
+            near |= _housing_field(vv, sp, inflate) <= _PROTECT_BAND * s
+        info = component_face_report(vv, ff, protected=near)
+        if info["n_components"] != 1:
+            raise GuideBodyError(f"thân gồm {info['n_components']} mảnh rời (ống không nối thân hoặc vỏ bị tách), "
+                                 f"số mặt {info['face_counts']}, gần ống {info['protected_ids']}, "
+                                 f"dưới ngưỡng BSR {info['below_cutoff_ids']}, không xóa theo số mặt")
+        return info
+
+    stages: Dict[str, Any] = {}
+
+    def measure(stage, vv, ff, previous=None):
+        from scipy.ndimage import map_coordinates
+
+        try:
+            report = check_prepared_surface((vv, ff), previous_vertices=previous)
+        except InsertionError as exc:
+            raise GuideBodyError(f"{stage}: không thể loại trừ thân mỏng hoặc gập — {exc}") from exc
+        if undercut == "block":
+            # Measure against the swept field, not just the unswept anatomy.
+            # Include face interiors and edges where a chord can enter a recess.
+            samples, _ = _surface_samples(vv, ff, s)
+            coords = ((np.vstack((vv, samples)) - org) @ R.T - lo) / s
+            gap = float(map_coordinates(Dsh, coords.T, order=1, mode="constant", cval=np.nan).min())
+            if not math.isfinite(gap) or gap < off - bound0:
+                raise GuideBodyError(f"{stage}: khe hở sau block-out {gap:.6g} mm ngoài cận lưới")
+            report["min_blockout_gap_mm"] = gap
+        stages[stage] = report
+
+    components = component_check(vw, fi)
+    if undercut == "block":
+        measure("block_out", vw, fi)
+
     smooth_disp = 0.0
     t0 = time.perf_counter()
     if smooth is not None:
@@ -1525,14 +1641,21 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     t0 = time.perf_counter()
     dec_info: Dict[str, Any] = {}
     if decimate is not None:
+        locks = _collapse_locks(vw, fi, protected_mask(vw))
         dr = decimate_quadric(vw, fi, keep_fraction=decimate.keep_fraction, max_error_mm=decimate.max_error_mm,
-                              protected_vertices=np.flatnonzero(protected_mask(vw)))
+                              protected_vertices=np.flatnonzero(locks))
+        if locks.any():
+            from scipy.spatial import cKDTree
+            if np.any(cKDTree(dr.vertices).query(vw[locks])[0] != 0):
+                raise GuideBodyError("Giảm mặt làm mất đỉnh khóa")
         vw, fi = dr.vertices, dr.faces
+        components = component_check(vw, fi)
+        measure("decimate", vw, fi)
         dec_info = {"faces_before": dr.faces_before, "faces_after": dr.faces_after, "stopped_by": dr.stopped_by,
-                    "max_collapse_error_mm": dr.max_collapse_error_mm}
+                    "max_collapse_error_mm": dr.max_collapse_error_mm, "n_locked": int(locks.sum())}
     tm["decimate"] = time.perf_counter() - t0
     if hugging is not None:
-        ctx = HuggingContext(V, F, off, T, s, protected_mask(vw))
+        ctx = HuggingContext(V, F, off, T, s, protected_mask(vw), checked_by_builder=True)
         try:
             vh = np.asarray(hugging(vw.copy(), fi.copy(), ctx), dtype=np.float64)
         except GuideBodyError:
@@ -1541,7 +1664,11 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
             raise GuideBodyError(f"hugging thất bại: {exc}") from exc
         if vh.shape != vw.shape or not np.all(np.isfinite(vh)):
             raise GuideBodyError("hugging trả về đỉnh sai hình dạng hoặc không hữu hạn")
+        measure("hug", vh, fi, vw)
         vw = vh
+    elif smooth is not None and decimate is None:
+        measure("smooth", vw, fi, v_iso)
+    del Dsh
     if not np.all(np.isfinite(vw)):
         raise GuideBodyError("đỉnh không hữu hạn sau hậu xử lý")
 
@@ -1634,6 +1761,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     tm["total"] = time.perf_counter() - t_all
 
     checks: Dict[str, Any] = {
+        "components": components, "surface_stages": stages,
         "closed_manifold": True, "n_components": 1, "genus": rep.genus, "signed_volume_mm3": float(rep.signed_volume),
         "surface_area_mm2": float(rep.surface_area),
         "min_gap_mm": min_gap, "min_gap_vertices_only_mm": min_gap_vertices, "gap_required_mm": off,
@@ -1659,6 +1787,7 @@ def _hug_summary(h: Any) -> Any:
     if last is None:
         return True
     return {"iterations": last.iterations, "exit_reason": last.exit_reason, "converged": last.converged, "rms_gap_mm": last.rms_gap_mm,
+            "n_locked": last.n_locked,
             "max_displacement_mm": last.max_displacement_mm, "n_huggable": last.n_huggable}
 
 

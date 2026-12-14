@@ -42,7 +42,7 @@ from ivn.guide import GuideError
 from ivn.mesh_offset import closest_point_on_triangles, unsigned_distance_to_mesh
 
 __all__ = ["TriIndex", "HuggingError", "HugParams", "HugResult", "Hugger", "bsr_observed_hug_params", "hug_mesh",
-           "preview_guide_brush"]
+           "preview_guide_brush", "surface_feature_locks"]
 
 _ANG_NN = 1e-5  # BSR: tích |nu|^2 |m|^2 <= ngưỡng này thì góc := 0 (không phải epsilon mẫu số)
 _TINY = 1.1754944e-38  # FLT_MIN: ngưỡng "w > 0"
@@ -144,7 +144,7 @@ class HugResult:
     vertices: np.ndarray
     iterations: int
     exit_reason: str            # "max_iterations" | "good_enough" | "stagnation" | "no_target" | "no_pull"
-    rms_gap_mm: float           # sqrt(mean d^2) vòng cuối (khoảng cách đỉnh kéo -> đích, chưa tính s)
+    rms_gap_mm: float           # measured again after the last move on the last pulled vertex IDs
     n_pulled_last: int
     n_huggable: int
     n_locked: int
@@ -286,7 +286,52 @@ def _stats(d2: np.ndarray):
     return {"n": n, "mean": float(d2.mean()), "sigma": sd, "min": float(d2.min()), "max": float(d2.max())}
 
 
-def hug_mesh(
+def surface_feature_locks(vertices, faces) -> np.ndarray:
+    """Preserve open rims and folds where the adjacent normals cease to agree."""
+    from ivn.mesh_ops import _build_edge_table, _check_mesh
+    from ivn.mesh_qc import MeshError
+
+    try:
+        v, f = _check_mesh(vertices, faces)
+    except MeshError as exc:
+        raise HuggingError(str(exc)) from exc
+    a, b, c = v[f.T]
+    normals = np.cross(b - a, c - a)
+    lengths = np.linalg.norm(normals, axis=1)
+    if not np.isfinite(lengths).all() or np.any(lengths <= 0):
+        raise HuggingError("Mặt suy biến hoặc không hữu hạn")
+    normals /= lengths[:, None]
+    table = _build_edge_table(f, len(v))
+    if np.any(table.group_count > 2):
+        raise HuggingError("Cạnh không đa tạp")
+    rim = table.group_count == 1
+    starts = table.group_start[~rim]
+    h1, h2 = table.order[starts], table.order[starts + 1]
+    if np.any(table.a[h1] == table.a[h2]):
+        raise HuggingError("Hướng mặt không nhất quán")
+    # Include a right angle up to rounding of unit normals.
+    sharp = np.einsum("ij,ij->i", normals[h1 // 3], normals[h2 // 3]) <= 64 * np.finfo(float).eps
+    half = np.concatenate((table.order[table.group_start[rim]], h1[sharp]))
+    locked = np.zeros(len(v), dtype=bool)
+    locked[table.a[half]] = locked[table.b[half]] = True
+    return locked
+
+
+def hug_mesh(vertices, faces, target_vertices, target_faces, *, params: HugParams, locked) -> HugResult:
+    """Fit an open patch or closed mesh and reject folded or intersecting output."""
+    from ivn.mesh_ops import _brush_intersection_count
+
+    result = _hug_candidate(vertices, faces, target_vertices, target_faces, params=params, locked=locked)
+    f = np.asarray(faces)
+    a, b, c = np.asarray(vertices, dtype=float)[f.T]
+    x, y, z = result.vertices[f.T]
+    dot = np.einsum("ij,ij->i", np.cross(b - a, c - a), np.cross(y - x, z - x))
+    if not np.isfinite(dot).all() or np.any(dot <= 0) or _brush_intersection_count(result.vertices, f):
+        raise HuggingError("Mặt làm khít bị gập hoặc tự cắt")
+    return result
+
+
+def _hug_candidate(
     vertices: Any,
     faces: Any,
     target_vertices: Any,
@@ -299,17 +344,19 @@ def hug_mesh(
     (``HuggingError``): tham số sai, NaN, không có đỉnh nào ép được ở vòng 1, kết quả không hữu hạn."""
     if not isinstance(params, HugParams):
         raise HuggingError("params phải là HugParams")
-    v = np.array(vertices, dtype=np.float64)
-    f = np.asarray(faces, dtype=np.int64)
-    tv = np.asarray(target_vertices, dtype=np.float64)
-    tf = np.asarray(target_faces, dtype=np.int64)
-    if v.ndim != 2 or v.shape[1] != 3 or f.ndim != 2 or f.shape[1] != 3 or not np.all(np.isfinite(v)):
-        raise HuggingError("vertices/faces không hợp lệ")
-    if tv.ndim != 2 or tf.ndim != 2 or not np.all(np.isfinite(tv)):
-        raise HuggingError("mesh đích không hợp lệ")
+    from ivn.mesh_ops import _check_mesh
+    from ivn.mesh_qc import MeshError
+
+    features = surface_feature_locks(vertices, faces)
+    v, f = _check_mesh(vertices, faces)
+    v = v.copy()
+    try:
+        tv, tf = _check_mesh(target_vertices, target_faces)
+    except MeshError as exc:
+        raise HuggingError(str(exc)) from exc
     nv = v.shape[0]
-    lock = np.asarray(locked, dtype=bool).reshape(-1)
-    if lock.shape[0] != nv:
+    lock = np.asarray(locked)
+    if lock.shape != (nv,) or lock.dtype.kind != "b":
         raise HuggingError("locked phải có độ dài bằng số đỉnh")
     P = params
     R, s, N, tol = P.reach_mm, P.target_gap_mm, int(P.max_iterations), P.tol_mm
@@ -337,6 +384,11 @@ def hug_mesh(
     cross = (adjm @ cls > 0) & ~hug | (adjm @ (1.0 - cls) > 0) & hug
     ring = P.ramp_rings
     D = _ring_dist(f, nv, np.flatnonzero(cross & referenced), ring).astype(np.float64)
+    # Geometric locks are hard constraints, not a second transition ramp.
+    lock = lock | features
+    free &= ~features
+    if not np.any(hug & free):
+        raise HuggingError("Không còn đỉnh tự do ngoài biên và nếp gấp")
     w = np.where(hug, D / ring, 0.0)
     sw = np.where(hug, 1.0, np.where(D < ring, (ring - D) / ring, 0.0))
     sw[lock | ~referenced] = 0.0
@@ -389,6 +441,7 @@ def hug_mesh(
         step[big] *= (m_max / ln[big])[:, None]
         fk = P.pull_a + P.pull_b / k
         v[gi] = v[gi] + (w[gi] * fk)[:, None] * step
+        last_ids = gi
         done = k
         st = _stats(D2)
         last_rms, last_n = math.sqrt(st["mean"]), int(st["n"])
@@ -412,8 +465,16 @@ def hug_mesh(
         raise HuggingError("hugging thất bại ở vòng 1 (không tìm được đích hoặc không kéo được đỉnh nào)")
     if not np.all(np.isfinite(v)):
         raise HuggingError("hugging cho đỉnh không hữu hạn")
+    if not np.array_equal(v[lock], v0[lock]):
+        raise HuggingError("Đỉnh khóa đã dịch")
+    final_gap = unsigned_distance_to_mesh(tv, tf, v[last_ids])
+    last_rms = float(np.sqrt(np.mean(final_gap ** 2)))
+    if not math.isfinite(last_rms):
+        raise HuggingError("Không đo được khe hở sau làm khít")
+    if exit_reason == "good_enough" and abs(last_rms - s) > tol:
+        exit_reason = "gap_outside_tolerance"
     disp = np.linalg.norm(v - v0, axis=1)
-    return HugResult(v, done, exit_reason, last_rms, last_n, int(hug.sum()), int(lock.sum()),
+    return HugResult(v, done, exit_reason, last_rms, last_n, int((hug & free).sum()), int(lock.sum()),
                      float(disp.max()), hist, converged=(exit_reason == "good_enough"))
 
 
@@ -432,8 +493,12 @@ class Hugger:
         self.last: Optional[HugResult] = None
 
     def __call__(self, vertices: np.ndarray, faces: np.ndarray, ctx: Any) -> np.ndarray:
-        self.last = hug_mesh(vertices, faces, ctx.target_vertices, ctx.target_faces, params=self.params,
-                             locked=ctx.protected)
+        self.last = None
+        # The guide builder checks the complete hook output, including any
+        # edits by a wrapper around this fit, in both LPS and STL precision.
+        fit = _hug_candidate if getattr(ctx, "checked_by_builder", False) else hug_mesh
+        self.last = fit(vertices, faces, ctx.target_vertices, ctx.target_faces, params=self.params,
+                        locked=ctx.protected)
         if self.require_converged and not self.last.converged:
             raise HuggingError(f"hugging chưa hội tụ (thoát '{self.last.exit_reason}' sau {self.last.iterations} vòng, "
                                f"RMS khe {self.last.rms_gap_mm:.4f} mm, đích {self.params.target_gap_mm} mm): require_converged=True")

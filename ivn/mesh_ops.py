@@ -43,6 +43,7 @@ __all__ = [
     "SmoothResult",
     "HoleFillResult",
     "mesh_topology_report",
+    "component_face_report",
     "remove_small_components",
     "taubin_smooth",
     "fill_small_holes",
@@ -165,6 +166,29 @@ def _face_labels(et: _EdgeTable) -> Tuple[int, np.ndarray]:
     return int(n), lab.astype(np.int64)
 
 
+def component_face_report(vertices, faces, *, protected=None) -> Dict[str, Any]:
+    """Compare EXE!140b585d0 by edge-connected face counts, never discard faces.
+
+    Report all ties and all components incident to a protected vertex. The
+    observed integer cutoff is diagnostic only. It cannot establish thickness
+    or distinguish a sleeve from an island.
+    """
+    v, f = _check_mesh(vertices, faces)
+    if np.any(_face_areas(v, f) <= 0):
+        raise MeshOpsError("Thành phần chứa mặt suy biến")
+    mask = np.zeros(len(v), dtype=bool) if protected is None else np.asarray(protected)
+    if mask.shape != (len(v),) or mask.dtype.kind != "b":
+        raise MeshOpsError("Cần mặt nạ bool bảo vệ từng đỉnh")
+    n, labels = _face_labels(_build_edge_table(f, len(v)))
+    sizes = np.bincount(labels, minlength=n)
+    cutoff = int(np.float32(len(f)) * np.float32(0.5))
+    return dict(n_components=n, face_counts=sizes.tolist(),
+                largest_ids=np.flatnonzero(sizes == sizes.max()).tolist(),
+                protected_ids=np.unique(labels[mask[f].any(axis=1)]).tolist(),
+                bsr_cutoff_faces=cutoff, below_cutoff_ids=np.flatnonzero(sizes < cutoff).tolist(),
+                removed_by_face_count=0)
+
+
 def _pinch_vertices(F: np.ndarray, et: _EdgeTable, n_vertices: int) -> np.ndarray:
     """Đỉnh mà vành mặt quanh nó rời thành >1 quạt (đỉnh thắt/non-manifold)."""
     n = et.n_faces
@@ -265,8 +289,31 @@ def brush_region(V, F, *, face_id: int, center_lps, radius_mm: float, view_direc
     return BrushRegion(ids, boundary[inside[boundary]], np.cos((np.pi / 2) * t[ids]) ** 2)
 
 
+def _separated_projection(first, second):
+    """Prove disjointness by a strict separating line in a coordinate plane.
+
+    Near-parallel triangles can produce an ill-conditioned line of intersection.
+    Use exact binary inputs for the few narrow-phase candidates. Equality
+    never proves separation.
+    """
+    from fractions import Fraction
+
+    a, b = ([[Fraction(float(x)) for x in point] for point in tri] for tri in (first, second))
+    for tri, other in ((a, b), (b, a)):
+        for i, p in enumerate(tri):
+            q, tip = tri[i - 2], tri[i - 1]
+            for x, y in ((0, 1), (1, 2), (2, 0)):
+                def side(t):
+                    return (q[x] - p[x]) * (t[y] - p[y]) - (q[y] - p[y]) * (t[x] - p[x])
+
+                sign = side(tip)
+                if sign and all(sign * side(t) < 0 for t in other):
+                    return True
+    return False
+
+
 def _brush_intersection_count(vertices, faces, *, query=None) -> int:
-    """Recheck apparent overlaps at a single shared vertex without a distance tolerance."""
+    """Recheck apparent overlaps without a distance tolerance."""
     from fractions import Fraction
     from ivn.mesh_selfint import self_intersections
 
@@ -284,6 +331,8 @@ def _brush_intersection_count(vertices, faces, *, query=None) -> int:
     f = np.asarray(faces)
     for i, j in pairs:
         common = set(f[i]).intersection(f[j])
+        if not common and _separated_projection(np.asarray(vertices)[f[i]], np.asarray(vertices)[f[j]]):
+            count -= 1
         if len(common) != 1:
             continue
         origin = common.pop()

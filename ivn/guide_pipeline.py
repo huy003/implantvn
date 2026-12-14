@@ -19,16 +19,18 @@ from ivn.guide import (
     DrillKitSpec, GuideError, LipHeight, SleevePlacement, SleeveSpec, check_catalog_guide, place_sleeve, resolve_sleeve,
 )
 from ivn.guide_body import (
-    FootprintSpec, SleeveSeatSpec, WindowSpec, _winding_numbers, clear_sdf_cache,
+    DecimateSpec, FootprintSpec, HuggingContext, SleeveSeatSpec, WindowSpec, _winding_numbers, clear_sdf_cache,
     default_opening_radius, min_rho_clipped, seat_spec_bsr,
 )
 from ivn.guide_window import (
     REVIEW_STATUS_DRAFT,
+    GingivalCurve,
     GuideWindowResult,
     ToothLandmarks,
     auto_window_specs,
     build_guide_with_windows,
     load_guide_preset,
+    suggest_guide_curve,
 )
 from ivn.mesh_offset import min_unsigned_distance_to_mesh, validate_closed_mesh
 from ivn.mesh_qc import MeshError
@@ -326,7 +328,10 @@ def _surface_gap(placement: SleevePlacement, v: np.ndarray, f: np.ndarray) -> Sl
 
 
 def _footprint_points(points: Any) -> np.ndarray:
-    p = np.asarray(points, dtype=np.float64)
+    p = np.asarray(points)
+    if p.dtype.kind not in "fiu":
+        raise GuidePipelineError("Đường viền máng cần tọa độ số")
+    p = p.astype(np.float64, copy=True)
     if p.ndim == 2 and p.shape[1] == 3 and len(p) > 1 and np.array_equal(p[0], p[-1]):
         p = p[:-1]
     if p.ndim != 2 or p.shape[1] != 3 or len(p) < 3 or not np.all(np.isfinite(p)):
@@ -452,7 +457,10 @@ def run_guide_pipeline(
     vertices: Any,
     faces: Any,
     *,
-    footprint_points_lps: Any,
+    footprint_points_lps: Any = None,
+    gingival_curve: Optional[GingivalCurve] = None,
+    decimate: Optional[DecimateSpec] = None,
+    hugging: Optional[Callable[[np.ndarray, np.ndarray, HuggingContext], np.ndarray]] = None,
     sleeves: Sequence[SleeveInput],
     catalog_review: Optional[CatalogReview] = None,
     kit: Optional[DrillKitSpec] = None,
@@ -478,8 +486,9 @@ def run_guide_pipeline(
 ) -> GuidePipelineResult | PreparedGuide:
     """Close the IOS, check insertion, build the guide and export into a new directory.
 
-    Polygon points follow the outline in order. Explicit windows can be omitted,
-    or generated from ordered tooth landmarks and a caller-selected start index.
+    Explicit polygon points always take precedence over gingival suggestions.
+    An invalid edit aborts the build, even if a valid suggestion is available.
+    Windows can be generated from ordered tooth landmarks and a start index.
     Exactly one of a fixed insertion direction and a cone search is required.
     The metadata and STL are emitted only after the geometry checks succeed.
     With prepare_only, return the checked geometry in memory for draft publication.
@@ -487,7 +496,14 @@ def run_guide_pipeline(
     started = perf_counter()
     stage = "Đầu vào máng"
     try:
-        points = _footprint_points(footprint_points_lps)
+        def resolve_curve(axis):
+            if footprint_points_lps is not None or gingival_curve is None:
+                return _footprint_points(footprint_points_lps), {"source": "explicit"}
+            ring, info = suggest_guide_curve(gingival_curve, insertion_direction=axis)
+            if insertion._norm_jaw(settings.jaw) != ("upper" if info["site_fdi"] < 30 else "lower"):
+                raise GuidePipelineError("Mốc nướu khác hàm với máng")
+            return ring, info
+
         if not sleeves or any(not isinstance(s, SleeveInput) for s in sleeves):
             raise GuidePipelineError("Thiếu thông số sleeve và vị trí implant")
         for entry in sleeves:
@@ -508,6 +524,8 @@ def run_guide_pipeline(
             raise GuidePipelineError("Chọn một hướng lắp hoặc cấu hình tìm hướng lắp")
         if not isinstance(settings, GuidePipelineSettings):
             raise GuidePipelineError("Cần cấu hình kiểm hướng lắp và lưới CAD")
+        direction = insertion_search.center_direction_lps if insertion_search is not None else insertion_direction
+        points, curve_info = resolve_curve(direction)
         if isinstance(windows, WindowSpec):
             windows = (windows,)
         if auto_windows is not None and windows:
@@ -536,6 +554,7 @@ def run_guide_pipeline(
         if not math.isfinite(extension_mm) or extension_mm <= 0:
             raise GuidePipelineError("Tổng chiều dày và khe hở máng phải hữu hạn và dương")
 
+        footprint = _footprint(points, direction, extension_mm)
         stage = "Chuẩn bị lưới IOS (khoảng hở UNKNOWN)"
         t0 = perf_counter()
         auto_crop = None
@@ -580,8 +599,6 @@ def run_guide_pipeline(
 
         stage = "Kiểm hướng lắp"
         t0 = perf_counter()
-        direction = insertion_search.center_direction_lps if insertion_search is not None else insertion_direction
-        footprint = _footprint(points, direction, extension_mm)
         direction = footprint.insertion_axis_lps
         search = None
         if insertion_search is not None:
@@ -591,6 +608,7 @@ def run_guide_pipeline(
                 n_azimuth=insertion_search.n_azimuth, backend=settings.insertion_backend,
             )
             direction = search.direction
+            points, curve_info = resolve_curve(direction)
             footprint = _footprint(points, direction, extension_mm)
         check = insertion.insertion_direction_check(
             (v, f), direction, eps=settings.insertion_eps_mm, max_undercut_fraction=settings.max_undercut_fraction,
@@ -620,6 +638,7 @@ def run_guide_pipeline(
                 spacing_mm=settings.spacing_mm, bore_gap_mm=preset.value("guide.tube_gap_g_mm"),
                 undercut=settings.undercut_mode, axis_unit_tol=settings.axis_unit_tol,
                 max_grid_bound_fraction=settings.max_grid_bound_fraction, iso_method=iso_method,
+                decimate=decimate, hugging=hugging,
                 **({"opening_radius_mm": default_opening_radius(thickness_mm, settings.spacing_mm), "final_opening": final_opening}
                    if settings.thin_opening else {}),
             )
@@ -654,6 +673,12 @@ def run_guide_pipeline(
             "guide_preset": preset.path,
             "ios_close": close_report,
             "footprint_points_lps": points.tolist(),
+            "guide_curve": curve_info,
+            "surface_stages": guide.body.checks.get("surface_stages"),
+            "components": guide.body.checks.get("components"),
+            "decimation": guide.body.checks.get("decimation"),
+            "hugging": guide.body.checks.get("hugging"),
+            "post_process_dev_mm": guide.body.checks.get("post_process_dev_mm"),
             "insertion": {**asdict(check), "eps_mm": float(settings.insertion_eps_mm)},
             "insertion_search_tilt_deg": None if search is None else search.tilt_deg,
             "iso_method": guide.body.checks["iso_method"],

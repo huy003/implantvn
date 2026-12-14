@@ -116,6 +116,44 @@ def _check_closed_outward(V: np.ndarray, F: np.ndarray) -> None:
         raise InsertionError("mesh: thể tích có dấu <= 0 (pháp tuyến phải hướng ra ngoài)")
 
 
+def check_prepared_surface(mesh: Any, *, previous_vertices: Any = None) -> dict:
+    """Validate the actual closed guide independently of the IOS undercut map.
+
+    previous_vertices is for moves with unchanged connectivity only. Also
+    check STL precision, where nearby sheets can meet or faces can collapse.
+    """
+    from ivn.mesh_ops import _brush_intersection_count, mesh_topology_report
+
+    v, f = _mesh(mesh)
+    report = mesh_topology_report(v, f)
+    if (not report.is_closed_manifold or report.n_components != 1
+            or report.n_index_degenerate_faces or report.n_zero_area_faces
+            or report.n_duplicate_vertices or report.n_unreferenced_vertices
+            or report.signed_volume is None or not math.isfinite(report.signed_volume)
+            or report.signed_volume <= 0):
+        raise InsertionError(f"Cần một mặt kín đa tạp hướng ra ngoài, nhận {report.n_components} mảnh")
+    normals = _face_geom(v, f)[2]
+    if previous_vertices is not None:
+        prev, _ = _mesh((previous_vertices, f))
+        if prev.shape != v.shape:
+            raise InsertionError("Không thể kiểm nếp gấp khi số đỉnh thay đổi")
+        dots = np.einsum("ij,ij->i", normals, _face_geom(prev, f)[2])
+        if not np.isfinite(dots).all() or np.any(dots <= 0):
+            raise InsertionError("Mặt bị gập hoặc đảo hướng sau khi dịch đỉnh")
+    rounded = v.astype(np.float32).astype(np.float64)
+    if not np.isfinite(rounded).all() or len(np.unique(rounded, axis=0)) != len(v):
+        raise InsertionError("Đỉnh trùng hoặc không hữu hạn ở độ chính xác STL")
+    dots = np.einsum("ij,ij->i", normals, _face_geom(rounded, f)[2])
+    if not np.isfinite(dots).all() or np.any(dots <= 0):
+        raise InsertionError("Tam giác suy biến hoặc đảo hướng ở độ chính xác STL")
+    hits = _brush_intersection_count(v, f)
+    stl_hits = hits if np.array_equal(v, rounded) else _brush_intersection_count(rounded, f)
+    if hits or stl_hits:
+        raise InsertionError(f"Mặt tự cắt {hits} cặp tam giác, STL {stl_hits} cặp")
+    return dict(faces=len(f), components=report.n_components, volume_mm3=float(report.signed_volume),
+                self_intersections=hits, stl_self_intersections=stl_hits)
+
+
 # ------------------------------------------------------------------ ray core
 
 
