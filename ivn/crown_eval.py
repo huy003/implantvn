@@ -16,6 +16,7 @@ from scipy.spatial import cKDTree
 from .crown import (
     CrownError,
     _MeshQueryAccel,
+    _ZERO_DIST_EPS,
     _max_penetration_bnb,
     _overlaps,
     _surface_distance_mm,
@@ -255,8 +256,13 @@ def _measure_pair(crown, other, offset, *, solid=True):
     if not solid:
         return MeshContact("OPEN_SURFACE", True, offset / 2, distance)
     depth = _penetration_mm(crown, other)
-    if not depth and _overlaps(crown, other, ()):
-        raise CrownEvalError("Overlap with indeterminate penetration depth")
+    if not depth:
+        try:
+            overlap = _overlaps(crown, other, ())
+        except CrownError as exc:
+            raise CrownEvalError(str(exc)) from exc
+        if overlap:
+            raise CrownEvalError("Overlap with indeterminate penetration depth")
     gap = -depth if depth else distance
     return MeshContact("MEASURED", True, offset / 2, distance, gap, depth, gap - offset)
 
@@ -414,6 +420,11 @@ def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEv
     _require_config(config)
     points = _points(inner_wall_lps, "inner wall")
     outer = _mesh_query(outer_envelope_mesh, "outer envelope")
+    return _sample_wall(points, outer, config, profile)
+
+
+def _sample_wall(points, outer, config, profile, *, bottom_faces=0):
+    """Measure against the exterior while retaining closed-solid checks for bulk samples."""
     priority = None
     if profile is not None:
         if not isinstance(profile, ThicknessProfile):
@@ -428,9 +439,22 @@ def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEv
     signed = _array(signed, "wall distances", 1)
     if np.any(signed > 0):
         raise CrownEvalError("inner wall samples leave the outer envelope")
+    normals = outer.unit_normals[triangles].copy()
+    if bottom_faces:
+        # stitch_cervical_band emits the fixed bottom, outer patch, then band.
+        # Only samples verified on the intaglio may omit the bottom itself.
+        # Samples strictly inside the material still see all its boundaries.
+        on_bottom = (triangles < bottom_faces) & (signed == 0)
+        if on_bottom.any():
+            exterior = _MeshQueryAccel(outer.vertices, outer.faces[bottom_faces:])
+            distances, _, ids = exterior.closest_points_with_tri(
+                points[on_bottom], tie_priority=priority[bottom_faces:])
+            distances = _array(distances, "joined exterior distances", 1)
+            signed[on_bottom] = -np.where(distances <= _ZERO_DIST_EPS, 0.0, distances)
+            normals[on_bottom] = exterior.unit_normals[ids]
     required = config.min_wall_mm
     if profile is not None:
-        required = np.maximum(required, profile.targets(points, outer.unit_normals[triangles]))
+        required = np.maximum(required, profile.targets(points, normals))
     return WallThicknessAudit(float((-signed).min()), bool(np.any(-signed < required)))
 
 
@@ -468,10 +492,11 @@ def audit_cervical_join(mesh, rim, strip_faces, contexts, settings):
     forward, reverse = directed(reference, rim), directed(rim, reference)
     if max(forward, reverse) > settings.config.max_margin_gap_mm:
         raise CrownEvalError("Joined margin exceeds seal limit")
-    wall = audit_wall_thickness(settings.inner_wall_lps, mesh, config=settings.config, profile=settings.profile)
+    joined = _mesh_query(mesh, "joined crown")
+    wall = _sample_wall(_points(settings.inner_wall_lps, "inner wall"), joined,
+                        settings.config, settings.profile, bottom_faces=len(settings.cervical_join.bottom_faces))
     if wall.below_minimum:
         raise CrownEvalError("Insufficient wall after join")
-    joined = _mesh_query(mesh, "joined crown")
     depths = []
     for other in contexts:
         depth = _penetration_mm(joined, other)

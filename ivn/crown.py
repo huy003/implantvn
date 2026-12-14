@@ -40,6 +40,7 @@ import os
 import typing
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import chain
 from pathlib import PurePath
 from typing import Any
 
@@ -1140,9 +1141,17 @@ def _max_penetration_bnb(
 
         return surv_tris, ub, surv_dep
 
+    # The distance from an interior point to any supporting box plane of
+    # dst bounds its depth from above. A measured witness can exhaust that
+    # bound on shallow contacts, avoiding subdivision of an entire plateau.
+    # Never use a box estimate in place of a positive distance measurement.
+    box_bound = np.minimum(src.bbox_max - dst.bbox_min, dst.bbox_max - src.bbox_min).min()
+    if best_depth > 0 and best_depth + _ZERO_DIST_EPS >= box_bound:
+        return best_depth, best_src_pt, best_dst_pt
+
     # Seed from exact vertices of src inside dst AABB (immediately hits vertex peaks).
     _update_from_points(src.used_vertices)
-    if stop_on_contact and best_depth > 0:
+    if best_depth > 0 and (stop_on_contact or best_depth + _ZERO_DIST_EPS >= box_bound):
         return best_depth, best_src_pt, best_dst_pt
 
     # Conservative exact filter: triangles whose AABB cannot touch dst AABB have zero interior points.
@@ -1787,15 +1796,16 @@ def _box_pairs(a, b):
             stack.append((i, j, u[start:start + _PAIR_BATCH_TARGET], v[start:start + _PAIR_BATCH_TARGET]))
 
 
-def _coplanar_overlap(ta, tb, na, nb):
-    """Strict area overlap on the common plane, excluding a shared edge or vertex."""
+def _coplanar_overlap(ta, tb, na, nb, *, include_touch=False):
+    """Separating-edge test on the common plane."""
     overlap = np.ones(len(ta), dtype=bool)
     for src, dst, normals in ((ta, tb, na), (tb, ta, nb)):
         for k in range(3):
             edge = src[:, (k + 1) % 3] - src[:, k]
             inward = np.cross(normals, edge)
             offset = np.einsum("ijk,ik->ij", dst - src[:, k:k + 1], inward)
-            overlap &= offset.max(axis=1) > _ZERO_DIST_EPS * np.linalg.norm(edge, axis=1)
+            eps = _ZERO_DIST_EPS * np.linalg.norm(edge, axis=1)
+            overlap &= offset.max(axis=1) >= -eps if include_touch else offset.max(axis=1) > eps
     return overlap
 
 
@@ -1806,11 +1816,21 @@ class _BoundaryFaces:
     patch_axis: np.ndarray | None = None
 
 
-def _surface_crossing(a, b, boundary=None, *, include_touch=False):
-    """True for proven overlap, False for disjoint surfaces, None for boundary candidates."""
+def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indices=False):
+    """True for proven overlap, False for disjoint surfaces, None for boundary candidates.
+
+    For a stitched mesh allow only the common simplex of incident triangles.
+    Both query objects must use the same vertex table in this mode.
+    """
     ambiguous = False
     eps = _ZERO_DIST_EPS
     for i, j in _box_pairs(a, b):
+        if shared_indices:
+            shared = (a.faces[i, :, None] == b.faces[j, None, :]).sum(axis=(1, 2))
+            # The band is queried against the whole mesh, including itself.
+            i, j, shared = i[shared < 3], j[shared < 3], shared[shared < 3]
+            if not len(i):
+                continue
         ta, tb = a.vertices[a.faces[i]], b.vertices[b.faces[j]]
         na, nb = a.unit_normals[i], b.unit_normals[j]
         da = np.einsum("ijk,ik->ij", ta - tb[:, :1], nb)
@@ -1825,6 +1845,11 @@ def _surface_crossing(a, b, boundary=None, *, include_touch=False):
         flat = np.flatnonzero(possible & (norm <= eps) & (np.abs(da).max(axis=1) <= eps)
                               & (np.abs(db).max(axis=1) <= eps))
         if len(flat):
+            if include_touch:
+                unrelated = flat[shared[flat] == 0] if shared_indices else flat
+                if len(unrelated) and _coplanar_overlap(
+                        ta[unrelated], tb[unrelated], na[unrelated], nb[unrelated], include_touch=True).any():
+                    return True
             patch = flat[_coplanar_overlap(ta[flat], tb[flat], na[flat], nb[flat])]
             if len(patch) and (include_touch or np.any(np.einsum("ij,ij->i", na[patch], nb[patch]) > 0)):
                 return True
@@ -1845,8 +1870,16 @@ def _surface_crossing(a, b, boundary=None, *, include_touch=False):
             a0, a1 = _plane_cut_interval(*ta[cut].transpose(1, 0, 2), *da[cut].T, line, eps)
             b0, b1 = _plane_cut_interval(*tb[cut].transpose(1, 0, 2), *db[cut].T, line, eps)
             length = np.minimum(a1, b1) - np.maximum(a0, b0)
-            if include_touch and np.any(length >= -eps):
-                return True
+            if include_touch:
+                if not shared_indices and np.any(length >= -eps):
+                    return True
+                if shared_indices:
+                    # Non-coplanar triangles sharing an edge meet only there.
+                    # At a common vertex a positive-length cut is a crossing.
+                    common = shared[cut]
+                    if np.any(((common == 0) & (length >= -eps)) | ((common == 1) & (length > eps))):
+                        return True
+                    continue
             if np.any((length > eps) & (lo[cut] < -eps) & (hi[cut] > eps)):
                 return True
             possible[cut] = length >= -eps
@@ -1866,16 +1899,20 @@ def _vertex_components(f, n_vertices):
     return labels
 
 
-def _contains_shell(src, dst):
+def _faces_inside(src, dst):
     # Only valid after proving the surfaces disjoint. Winding is constant
     # on each connected shell, so one representative per shell suffices.
     labels = _vertex_components(src.faces, len(src.vertices))
-    _, first = np.unique(labels[src.used_vertex_indices], return_index=True)
-    points = src.used_vertices[first]
+    _, first, inverse = np.unique(labels[src.faces[:, 0]], return_index=True, return_inverse=True)
+    points = src.vertices[src.faces[first, 0]]
     winding = dst.winding_numbers(points)
     if not np.isfinite(winding).all():
         raise CrownError("Indeterminate shell containment")
-    return bool(np.any(winding > 0.5))
+    return winding[inverse] > 0.5
+
+
+def _contains_shell(src, dst):
+    return bool(_faces_inside(src, dst).any())
 
 
 def _boundary_overlap(a, b, boundary):
@@ -1886,8 +1923,11 @@ def _boundary_overlap(a, b, boundary):
     """
     ia, ib = np.flatnonzero(boundary.first), np.flatnonzero(boundary.second)
     na, nb = a.unit_normals[ia], b.unit_normals[ib]
-    for direction in (boundary.patch_axis, na.mean(axis=0) - nb.mean(axis=0),
-                      b.used_vertices.mean(axis=0) - a.used_vertices.mean(axis=0)):
+    # A vertex touching a face can have asymmetric incident normals. Try the
+    # actual supporting face from either operand, independent of triangulation.
+    axes = (boundary.patch_axis, na.mean(axis=0) - nb.mean(axis=0),
+            b.used_vertices.mean(axis=0) - a.used_vertices.mean(axis=0))
+    for direction in chain(axes, na, -nb):
         if direction is None:
             continue
         norm = np.linalg.norm(direction)

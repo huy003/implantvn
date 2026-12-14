@@ -70,6 +70,37 @@ def _carve(a, b, op):
     return carve_meshes(*a, *b, op=op, tolerance_mm=0.05, spacing_mm=0.1)
 
 
+@pytest.mark.parametrize("backend", ["vtk_boolean", "vtk_loop"])
+def test_hollow_operand_classifies_each_disconnected_shell(backend):
+    outer, faces = box((-4,) * 3, (4,) * 3)
+    cavity, _ = box((-2,) * 3, (2,) * 3)
+    hollow = np.vstack((outer, cavity)), np.vstack((faces, faces[:, ::-1] + 8))
+    cube, _ = box((2.5,) * 3, (3.5,) * 3)
+    # One unit cube is in material and one is in the void.
+    pair = np.vstack((cube, cube - 3)), np.vstack((faces, faces + 8))
+    for op, count, volume in [(0, 3, 449), (1, 1, 1), (2, 3, 447), (3, 1, 1)]:
+        result = carve_meshes(*hollow, *pair, op=op, backend=backend, tolerance_mm=0.05, spacing_mm=0.1)
+        assert result.n_components == count
+        assert result.volume_mm3 == pytest.approx(volume)
+
+
+def test_intaglio_samples_keep_exact_occlusal_wall_and_material_limit():
+    v, f = revolve([(0, 0), (3, 0), (3, 1), (3, 5), (0, 5)], 24)
+    base, bf = revolve([(0, 0), (2, 0), (2, 2), (2.95, 3), (0, 3)], 24)
+    dome = base[:-1].copy()
+    dome[:, 2] = 4 - dome[:, 2]
+    join = CervicalJoin(np.flatnonzero(v[f, 2].min(axis=1) >= 1), dome, bf[:120])
+    profile = ThicknessProfile(dome[-24:], np.array([0, 0, 1]), 0.04, 0.04, 0.7, 1)
+    settings = CollisionSettings([0, 0, 1], [[0, 0, 4], [0.25, 0, 4]], config(), profile, cervical_join=join)
+    for height, expected in [(5.1, 1.0), (4.99, 0.99)]:
+        opposing = box((-1, -1, height), (1, 1, 6))
+        result = resolve_collisions_bsr((v, f), [], opposing_mesh=opposing, settings=settings)
+        assert result.join_audit.min_sampled_wall_mm == pytest.approx(expected)
+    with pytest.raises(CrownError, match="wall"):
+        resolve_collisions_bsr((v, f), [], opposing_mesh=opposing,
+                               settings=replace(settings, profile=replace(profile, occlusal_mm=1.0)))
+
+
 @pytest.mark.parametrize("op,euler,volume", [(0, 2, 64), (1, 2, 8), (2, 4, 56)])
 def test_meshcut_nested_orders_and_workers(op, euler, volume):
     a, b = box((-2,)*3, (2,)*3), box((-1,)*3, (1,)*3)

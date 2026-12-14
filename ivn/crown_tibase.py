@@ -58,7 +58,7 @@ from ivn.mesh_offset import (
 from ivn.mesh_qc import MeshError
 from ivn.mesh_ops import mesh_topology_report
 from ivn.crown import (
-    CrownError, _MeshQueryAccel, _contains_shell, _overlaps, _surface_crossing, _surface_distance_mm,
+    CrownError, _MeshQueryAccel, _contains_shell, _faces_inside, _overlaps, _surface_crossing, _surface_distance_mm,
 )
 
 __all__ = [
@@ -537,28 +537,33 @@ def _vtk_boolean(av, af, bv, bf, op: int, kind: str) -> Tuple[np.ndarray, np.nda
 def _nested_result(av, af, bv, bf, op: int) -> Tuple[np.ndarray, np.ndarray]:
     """Only use shell containment after certifying no surface intersection."""
     a, b = _MeshQueryAccel(av, af), _MeshQueryAccel(bv, bf)
-    if (count_components(af, len(av)) != 1 or count_components(bf, len(bv)) != 1
-            or _surface_crossing(a, b, include_touch=True)):
+    if _surface_crossing(a, b, include_touch=True):
         raise CrownTiBaseError("MeshCut: cannot classify empty filter output as nested")
-    a_has_b, b_has_a = _contains_shell(b, a), _contains_shell(a, b)
-    na = av.shape[0]
+    return _combine_shells(a, b, _faces_inside(a, b), _faces_inside(b, a), op)
+
+
+def _combine_shells(a, b, inside_b, inside_a, op):
+    """Keep whole boundary components according to the opposite solid's winding."""
     if op == CARVE_UNION:
-        if a_has_b:
-            return av.copy(), af.copy()
-        if b_has_a:
-            return bv.copy(), bf.copy()
-        return np.concatenate([av, bv]), np.concatenate([af, bf + na])
+        keep_a, keep_b = ~inside_b, ~inside_a
+    elif op == CARVE_INTERSECTION:
+        keep_a, keep_b = inside_b, inside_a
+    elif op == CARVE_DIFFERENCE:
+        keep_a, keep_b = ~inside_b, inside_a
+    elif op == CARVE_REVERSE_DIFFERENCE:
+        return _combine_shells(b, a, inside_a, inside_b, CARVE_DIFFERENCE)
+    else:
+        raise CrownTiBaseError("Boolean: unsupported operation")
+    if not keep_a.any() and not keep_b.any():
+        raise CrownTiBaseError("Boolean: empty result (rỗng)")
+    # Each retained boundary of the subtrahend bounds a void. Reversing
+    # it also restores outward normals on any island inside a cavity.
+    bf = b.faces[keep_b]
     if op == CARVE_DIFFERENCE:
-        if b_has_a:
-            raise CrownTiBaseError("Boolean: A nằm trọn trong B: A-B rỗng")
-        if a_has_b:  # hốc kín bên trong A: thêm B với pháp tuyến đảo
-            return np.concatenate([av, bv]), np.concatenate([af, bf[:, ::-1] + na])
-        return av.copy(), af.copy()
-    if a_has_b:
-        return bv.copy(), bf.copy()
-    if b_has_a:
-        return av.copy(), af.copy()
-    raise CrownTiBaseError("Boolean: giao của hai mesh rời nhau là rỗng")
+        bf = bf[:, ::-1]
+    faces = np.vstack((a.faces[keep_a], bf + len(a.vertices)))
+    used = np.unique(faces)
+    return np.vstack((a.vertices, b.vertices))[used], np.searchsorted(used, faces)
 
 
 def _vtk_near(av, af, bv, bf, tol: float) -> bool:
@@ -623,16 +628,12 @@ def carve_meshes(a_vertices: Any, a_faces: Any, b_vertices: Any, b_faces: Any, *
     a, b = _MeshQueryAccel(av, af), _MeshQueryAccel(bv, bf)
     try:
         if not _surface_crossing(a, b, include_touch=True):
-            nested = _contains_shell(a, b) or _contains_shell(b, a)
-            if not nested and _surface_distance_mm(a, b) > tolerance_mm:
+            inside_b, inside_a = _faces_inside(a, b), _faces_inside(b, a)
+            if not (inside_b.any() or inside_a.any()) and _surface_distance_mm(a, b) > tolerance_mm:
                 return disjoint_result()
-            if count_components(af, len(av)) == count_components(bf, len(bv)) == 1:
-                notes.append("MeshCut: separate boundaries, exact shell classification")
-                if op == CARVE_REVERSE_DIFFERENCE:
-                    v, f = _nested_result(bv, bf, av, af, CARVE_DIFFERENCE)
-                else:
-                    v, f = _nested_result(av, af, bv, bf, op)
-                return finish(v, f, False, False)
+            notes.append("MeshCut: separate boundaries, exact shell classification")
+            v, f = _combine_shells(a, b, inside_b, inside_a, op)
+            return finish(v, f, False, False)
         elif not _overlaps(a, b, ()):
             if op in (CARVE_UNION, CARVE_INTERSECTION):
                 raise CrownTiBaseError("MeshCut: tangential or coplanar contact without shared interior")

@@ -892,7 +892,7 @@ class CervicalJoin:
 
 
 def stitch_cervical_band(vertices, faces, join: CervicalJoin, axis):
-    """Join two oriented, star-shaped boundaries in CBCT_LPS without resampling.
+    """Join two oriented boundaries in CBCT_LPS without resampling.
 
     The polar sweep consumes one edge at a time (DentCraft crown.rs).
     Return the assembled envelope and indices of its original basal rim.
@@ -930,10 +930,14 @@ def stitch_cervical_band(vertices, faces, join: CervicalJoin, axis):
     def ordered(v, ring):
         p = v[ring] - origin
         angle = np.arctan2(p @ y, p @ x)
-        steps = np.mod(np.roll(angle, -1) - angle, 2 * np.pi)
-        if (np.any(steps <= 0) or np.any(steps >= np.pi)
-                or round(steps.sum() / (2 * np.pi)) != 1):
+        steps = np.mod(np.roll(angle, -1) - angle + np.pi, 2 * np.pi) - np.pi
+        if np.any(np.abs(steps) >= np.pi) or round(steps.sum() / (2 * np.pi)) != 1:
             raise CrownBottomError("Rim winding or angular order is invalid")
+        if np.any(steps <= 0):
+            return None
+        # Advance at the angular bisector of each edge. Using its endpoint
+        # can fold a coplanar strip back over a much denser inner polygon.
+        angle = np.mod(angle - np.roll(steps, 1) / 2, 2 * np.pi)
         start = np.argmin(angle)
         ring = np.roll(ring, -start)
         angle = np.roll(angle, -start)
@@ -941,8 +945,23 @@ def stitch_cervical_band(vertices, faces, join: CervicalJoin, axis):
         # when the first vertices do not have the same polar angle.
         return np.r_[ring[-1], ring], angle
 
-    a, ta = ordered(bottom, lower[::-1])
-    b, tb = ordered(top, upper)
+    def by_length(v, ring, start):
+        ring = np.roll(ring, -start)
+        walk = np.r_[ring, ring[0]]
+        lengths = np.linalg.norm(np.diff(v[walk], axis=0), axis=1)
+        return walk, (np.cumsum(lengths) - lengths / 2) / lengths.sum()
+
+    low, high = ordered(bottom, lower[::-1]), ordered(top, upper)
+    if low is None or high is None:
+        # Voxel cuts may double back in angle. Only bridge axially separated
+        # rims, retaining their exact directed edge walks and one full turn.
+        if (bottom[lower] @ axis).max() >= (top[upper] @ axis).min():
+            raise CrownBottomError("Nonpolar rims require axial separation")
+        start = np.argmin(np.linalg.norm(top[upper] - bottom[lower[0]], axis=1))
+        low = by_length(bottom, np.roll(lower[::-1], 1), 0)
+        high = by_length(top, upper, start)
+    a, ta = low
+    b, tb = high
     b += len(bottom)
     i = j = 0
     strip = []
@@ -961,4 +980,10 @@ def stitch_cervical_band(vertices, faces, join: CervicalJoin, axis):
     if (not report.is_closed_manifold or report.n_components != 1 or report.n_duplicate_vertices
             or report.n_zero_area_faces or not np.isfinite(report.signed_volume) or report.signed_volume <= 0):
         raise CrownBottomError("Invalid stitched material boundary")
+    # Incidence and signed volume alone cannot detect a folded band. Keep
+    # original indices so the intersection test can distinguish seam edges
+    # from penetrations into either patch or another part of the band.
+    if _surface_crossing(_MeshQueryAccel(v, f[-len(strip):]), _MeshQueryAccel(v, f),
+                         include_touch=True, shared_indices=True):
+        raise CrownBottomError("Self-intersection at cervical band")
     return v, f, lower, len(strip)
