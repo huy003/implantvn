@@ -5,7 +5,15 @@ nhãn ESTIMATED / bsr_observed / cần bác sĩ duyệt luôn hiển thị. Khô
 """
 from __future__ import annotations
 
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, List, Optional
+from uuid import uuid4
+
+from ivn.guide import GuideError
+from ivn.guide_pipeline import GuidePipelineSettings, default_arch_site_params
+from ..logic.guide_export_step import points_from_markups_node
 
 try:
     import qt  # type: ignore
@@ -25,9 +33,17 @@ class GuideWindowPanel:
 
     def __init__(self, context_provider: Optional[Callable[[], GuideBuildContext]] = None,
                  step: Optional[GuideWindowStep] = None,
-                 on_change: Optional[Callable[[], None]] = None) -> None:
+                 on_change: Optional[Callable[[], None]] = None,
+                 guide_provider: Optional[Callable[[], Any]] = None) -> None:
         self.on_change = on_change
         self.context_provider = context_provider or synthetic_demo_context
+        # The existing shell constructs this panel before its guide panel and
+        # supplies only its bound CAD change callback. Resolve the peer lazily.
+        host = getattr(on_change, "__self__", None)
+        self.guide_provider = guide_provider or (lambda: getattr(host, "guide_export_panel", None))
+        self.output_dir_provider = None
+        self._draft = self._preview_key = self._job = None
+        self.last_directory = None
         self.step = step
         self.widget: Any = None
         self.size_spins: List[Any] = []
@@ -39,6 +55,7 @@ class GuideWindowPanel:
         self.remove_btn: Any = None
         self.auto_btn: Any = None
         self.build_btn: Any = None
+        self.export_btn = self.reference_line = None
         if _HAS_QT:
             self._build()
 
@@ -48,39 +65,83 @@ class GuideWindowPanel:
         return self.step
 
     def _build(self) -> None:
-        box = qt.QGroupBox("Cửa sổ kiểm tra máng + hốc sleeve bậc thang (A11-05, NHÁP)")
+        import slicer
+        box = qt.QGroupBox("Cửa sổ kiểm tra máng · NHÁP")
         lay = qt.QVBoxLayout(box)
         self.status_label = qt.QLabel("ESTIMATED | bsr_observed | cần bác sĩ duyệt | RESEARCH ONLY")
         self.status_label.setStyleSheet(_LABEL_STYLE)
         self.status_label.setWordWrap(True)
         lay.addWidget(self.status_label)
-        row = qt.QHBoxLayout()
-        for name in ("X", "Y", "Z"):
-            row.addWidget(qt.QLabel(name))
+        form = qt.QFormLayout()
+        lay.addLayout(form)
+        self.implant_combo, self.tooth_combo = qt.QComboBox(), qt.QComboBox()
+        for combo in (self.implant_combo, self.tooth_combo):
+            combo.addItem("Chọn FDI", 0)
+            for q in range(1, 5):
+                for n in range(1, 9):
+                    combo.addItem(str(10*q + n), 10*q + n)
+        form.addRow("Implant", self.implant_combo)
+        form.addRow("Răng đối chứng", self.tooth_combo)
+        self.reference_line = slicer.qMRMLNodeComboBox()
+        self.reference_line.nodeTypes = ["vtkMRMLMarkupsLineNode"]
+        self.reference_line.noneEnabled = True
+        self.reference_line.addEnabled = self.reference_line.removeEnabled = False
+        self.reference_line.selectNodeUponCreation = False
+        self.reference_line.setMRMLScene(slicer.mrmlScene)
+        form.addRow("Trục rộng qua tâm", self.reference_line)
+        self.mark_btn = qt.QPushButton("Chấm hai mốc trên răng đối chứng")
+        self.mark_btn.clicked.connect(self._mark)
+        lay.addWidget(self.mark_btn)
+        self.every_spin = qt.QSpinBox()
+        self.every_spin.setRange(1, 16)
+        self.every_spin.setValue(int(self._ensure_step().preset.value("guide.window.auto_every_x_tooth")))
+        form.addRow("Tự sinh mỗi (răng)", self.every_spin)
+
+        def mm_spin(minimum, value):
             sp = qt.QDoubleSpinBox()
-            sp.setRange(0.1, 1000.0)    # giới hạn hợp lệ dữ liệu BSR (0, 1000] (BSP!0x140b27cc0)
             sp.setDecimals(2)
-            sp.setSingleStep(0.5)
+            sp.setRange(minimum, 1000.0)
+            sp.setSingleStep(0.1)
             sp.setSuffix(" mm")
+            sp.setValue(value)
+            return sp
+
+        for name, value in zip(("Rộng X", "Cao Y", "Sâu Z"), self.step.default_size()):
+            sp = mm_spin(0.1, value)
             self.size_spins.append(sp)
-            row.addWidget(sp)
-        lay.addLayout(row)
+            form.addRow(name, sp)
+        self.clearance_spin = mm_spin(0., 0.)
+        self.wall_spin = mm_spin(0.01, self.step.preset.value("guide.sw_tube_wall_mm"))
+        margin = default_arch_site_params().arch_margin_mm
+        self.arch_margin_spin = mm_spin(margin, margin)
+        self.arch_margin_spin.setToolTip("Kéo dài vùng đỡ theo cung từ mỗi bên khe implant. Dựng lại vùng cắt IOS.")
+        form.addRow("Vùng đỡ mỗi bên", self.arch_margin_spin)
+        form.addRow("Cách mép sleeve ≥", self.clearance_spin)
+        form.addRow("Thành tối thiểu", self.wall_spin)
+        self.wall_spin.setToolTip("Giá trị thử theo thành ống BSR. Luôn kiểm thêm cận độ dày thân máng.")
         self.window_combo = qt.QComboBox()
         self.window_combo.currentIndexChanged.connect(lambda _i: self._on_select())
         lay.addWidget(self.window_combo)
-        btns = qt.QHBoxLayout()
+        btns = qt.QGridLayout()
         self.add_btn = qt.QPushButton("Thêm cửa sổ")
         self.apply_btn = qt.QPushButton("Áp kích thước")
         self.remove_btn = qt.QPushButton("Xóa cửa sổ")
-        self.auto_btn = qt.QPushButton("Tự sinh cửa sổ (mỗi 3 răng)")
-        self.build_btn = qt.QPushButton("Dựng máng nháp")
+        self.auto_btn = qt.QPushButton("Tự sinh theo FDI")
+        self.build_btn = qt.QPushButton("Xem trước 3D")
+        self.export_btn = qt.QPushButton("Xuất và đo STL")
+        self.export_btn.setEnabled(False)
+        self.export_btn.clicked.connect(lambda _c=False: self.on_export())
+        self._timer = qt.QTimer(box)
+        self._timer.setInterval(200)
+        self._timer.timeout.connect(self._poll)
         self.add_btn.clicked.connect(lambda _c=False: self.on_add())
         self.apply_btn.clicked.connect(lambda _c=False: self.on_apply_size())
         self.remove_btn.clicked.connect(lambda _c=False: self.on_remove())
         self.auto_btn.clicked.connect(lambda _c=False: self.on_auto())
         self.build_btn.clicked.connect(lambda _c=False: self.on_build())
-        for b in (self.add_btn, self.apply_btn, self.remove_btn, self.auto_btn, self.build_btn):
-            btns.addWidget(b)
+        for i, b in enumerate((self.add_btn, self.apply_btn, self.remove_btn, self.auto_btn,
+                               self.build_btn, self.export_btn)):
+            btns.addWidget(b, i // 2, i % 2)
         lay.addLayout(btns)
         self.info_text = qt.QPlainTextEdit()
         self.info_text.setReadOnly(True)
@@ -106,18 +167,68 @@ class GuideWindowPanel:
             self.refresh(extra=msg)
         return msg
 
+    def _live(self):
+        guide = self.guide_provider()
+        if guide is None:
+            return None
+        session = guide.session
+        if session.demo_bundle is None or session.layers.mode != "clinician" or session.gate.is_intake_blocked:
+            raise GuideWindowStepError("Nạp ca và mở chế độ bác sĩ trước khi chỉnh máng")
+        if not session.is_real_case():
+            return None
+        if session.current_real_pose() is None:
+            raise GuideWindowStepError("Đặt implant ở Bước 7 trước khi tạo cửa sổ")
+        return guide
+
+    def _mark(self):
+        import slicer
+        try:
+            guide = self._live()
+            if guide is None:
+                raise GuideWindowStepError("Chọn IOS đã ghép")
+            line = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsLineNode", "IVN_WindowAxis")
+            line.SetSaveWithScene(False)
+            self.reference_line.setCurrentNode(line)
+            guide._place.setCurrentNode(line)
+            guide._place.setPlaceModePersistency(False)
+            guide._place.setPlaceModeEnabled(True)
+        except GuideWindowStepError as exc:
+            self._report(str(exc))
+
+    def _implant(self, guide):
+        fdi = int(self.implant_combo.currentData)
+        confirmed = guide.session.real_fdi_confirmed
+        jaw = guide.session.demo_bundle.pathway
+        if (not fdi or (confirmed is not None and fdi != confirmed)
+                or (fdi < 30) != (jaw == "maxilla")):
+            raise GuideWindowStepError("Chọn FDI implant đúng hàm và khớp vị trí đã xác nhận")
+        return fdi
+
+    def _reference(self, guide):
+        node = self.reference_line.currentNode()
+        if node is None or node.GetNumberOfControlPoints() != 2:
+            raise GuideWindowStepError("Chấm hai mốc qua tâm cửa sổ trên răng đối chứng")
+        return self.step.reference(self._implant(guide), int(self.tooth_combo.currentData),
+                                   points_from_markups_node(node, minimum=2),
+                                   guide.session.current_real_pose().axis_lps)
+
     def on_add(self) -> str:
         st = self._ensure_step()
-        ctx = self.context_provider()
-        center = tuple(float(x) for x in ctx.footprint.origin_lps)
-        if ctx.teeth:
-            center = tuple(0.5 * (a + b) for a, b in zip(ctx.teeth[0].mesial_lps, ctx.teeth[0].distal_lps))
         try:
-            d = st.add_window(center, x_axis_lps=ctx.window_x_axis_lps, up_axis_lps=ctx.insertion_axis_lps)
-        except GuideWindowStepError as exc:
+            guide = self._live()
+            ctx = self._reference(guide) if guide else self.context_provider()
+            if ctx.teeth:
+                tooth = ctx.teeth[0]
+                center = tuple(0.5 * (a + b) for a, b in zip(tooth.mesial_lps, tooth.distal_lps))
+            else:
+                center = ctx.footprint.origin_lps
+            d = st.add_window(center, x_axis_lps=tooth.distal_lps - tooth.mesial_lps if guide else ctx.window_x_axis_lps,
+                              up_axis_lps=ctx.insertion_axis_lps, fdi=tooth.fdi if guide else None,
+                              size_mm=[float(sp.value) for sp in self.size_spins] or None)
+        except (GuideError, GuideWindowStepError) as exc:
             return self._report(f"LỖI: {exc}")
         self._changed()
-        return self._report(f"Đã thêm cửa sổ #{d.window_id} (kích thước preset bsr_observed, cần bác sĩ chỉnh/duyệt)")
+        return self._report(f"Đã thêm cửa sổ #{d.window_id}. Xem trước để kiểm tra.")
 
     def on_apply_size(self) -> str:
         st = self._ensure_step()
@@ -143,20 +254,118 @@ class GuideWindowPanel:
     def on_auto(self) -> str:
         st = self._ensure_step()
         try:
-            out = st.auto_generate(self.context_provider(), start_index=0)
-        except GuideWindowStepError as exc:
+            guide = self._live()
+            ctx = self._reference(guide) if guide else self.context_provider()
+            implant = self._implant(guide) if guide else (int(self.implant_combo.currentData) if self.widget else 47)
+            out = st.auto_generate(ctx, implant_fdi=(implant,), every_x_tooth=int(self.every_spin.value) if self.widget else None)
+        except (GuideError, GuideWindowStepError) as exc:
             return self._report(f"LỖI: {exc}")
         self._changed()
-        return self._report(f"Tự sinh {len(out)} cửa sổ (ESTIMATED: kích thước BSR L3, vị trí [CXM] — bác sĩ kiểm)")
+        return self._report(f"Tự sinh {len(out)} cửa sổ theo FDI (ESTIMATED, cần bác sĩ kiểm tra)")
 
     def on_build(self) -> str:
         st = self._ensure_step()
+        if self._job is not None:
+            return "Đang dựng máng"
+        self._clear()
         try:
-            res = st.build(self.context_provider())
+            guide = self._live()
+            if guide:
+                if not st.windows:
+                    raise GuideWindowStepError("Cần ít nhất một cửa sổ")
+                if not guide._auto_mode() or guide._using_suggestion():
+                    raise GuideWindowStepError("Cần dùng IOS và viền tự động theo pose, bỏ các lựa chọn thủ công")
+                plan = guide.session.current_real_pose().to_plan()
+                teeth, jaw = guide._teeth_and_jaw(guide.session.demo_bundle, plan)
+                settings = GuidePipelineSettings(jaw, guide._opt("undercut", 0.5), guide._opt("eps", 0.05),
+                                                 guide._opt("spacing", 0.23), 1e-6, 1., thin_opening=True)
+                self._preview_key = self._key(guide)
+                mesh = tuple(a.copy() for a in guide._registered_mesh())
+                self._job = guide._executor.submit(st.prepare_inspection, mesh, plan, teeth, settings, guide._options(),
+                                                   deepcopy(st.windows), self._implant(guide),
+                                                   float(self.clearance_spin.value), float(self.wall_spin.value),
+                                                   float(self.arch_margin_spin.value))
+                self._timer.start()
+                self.build_btn.setEnabled(False)
+                return self._report("Đang dựng máng có cửa sổ…")
+            res = st.build(self.context_provider(), minimum_clearance_mm=float(self.clearance_spin.value)
+                           if self.widget else 0.)
             st.show_in_scene(res)
-        except GuideWindowStepError as exc:
-            return self._report(str(exc))
+        except Exception as exc:
+            return self._fail(exc)
         return self._report("Đã dựng máng NHÁP (chưa duyệt)")
+
+    def _key(self, guide):
+        return (guide._export_key(), self.step.revision, self._implant(guide),
+                float(self.clearance_spin.value), float(self.wall_spin.value), float(self.arch_margin_spin.value))
+
+    def _clear(self):
+        self._draft = self._preview_key = self.last_directory = None
+        self._ensure_step().invalidate()
+        if self.widget is not None:
+            self.export_btn.setEnabled(False)
+            if self._job is None:
+                self._timer.stop()
+
+    def _fail(self, exc):
+        self._clear()
+        self.step.last_error = str(exc)
+        return self._report(f"Không thể tạo máng có cửa sổ: {exc}")
+
+    def on_export(self) -> str:
+        if self._job is not None:
+            return "Đang xử lý"
+        try:
+            guide = self._live()
+            if self._draft is None or not guide or self._preview_key != self._key(guide):
+                raise GuideWindowStepError("Cần xem trước với các thông số hiện tại")
+            folder = (self.output_dir_provider() if self.output_dir_provider else
+                      qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu STL nghiên cứu"))
+            if not folder:
+                return "Đã hủy"
+            if self._draft is None or self._preview_key != self._key(guide):
+                raise GuideWindowStepError("Dữ liệu đã thay đổi")
+            self._temp = TemporaryDirectory(prefix=".ivn-windows-", dir=folder)
+            self._target = Path(folder) / f"guide-windows-{uuid4().hex}"
+            self._job = guide._executor.submit(self._draft.write, Path(self._temp.name) / "inspection")
+            self.export_btn.setEnabled(False)
+            self.build_btn.setEnabled(False)
+            return self._report("Đang đo lỗ, độ dày và kiểm tra STL…")
+        except Exception as exc:
+            return self._fail(exc)
+
+    def _poll(self):
+        if self._job is not None and not self._job.done():
+            return
+        job, self._job = self._job, None
+        try:
+            guide = self._live()
+            if guide is None or self._preview_key != self._key(guide):
+                raise GuideWindowStepError("Đã đổi ca, pose hoặc thông số. Cần xem trước lại.")
+            if job is None:
+                return
+            result = job.result()
+            if self._draft is None:
+                self._draft = result
+                self.step.last_result = result.prepared.guide
+                self.step.show_in_scene()
+                self._report("Đã xem trước máng nháp. Xuất và đo STL để kiểm tra lỗ xuyên.")
+            else:
+                if self._target.exists() or self._target.is_symlink():
+                    raise GuideWindowStepError("Thư mục xuất đã tồn tại")
+                (Path(self._temp.name) / "inspection").rename(self._target)
+                self.last_directory = self._target
+                self.step.last_export = result
+                self._report(f"Đã xuất bản nghiên cứu {self._target.name}")
+            self.export_btn.setEnabled(True)
+        except Exception as exc:
+            self._fail(exc)
+        finally:
+            if job is not None:
+                self.build_btn.setEnabled(True)
+                if getattr(self, "_temp", None) is not None:
+                    self._temp.cleanup()
+                    self._temp = None
 
     def _on_select(self) -> None:
         st = self._ensure_step()
@@ -177,7 +386,7 @@ class GuideWindowPanel:
         self.window_combo.blockSignals(True)
         self.window_combo.clear()
         for w in st.windows:
-            self.window_combo.addItem(f"Cửa sổ #{w.window_id} ({w.source})")
+            self.window_combo.addItem(f"Cửa sổ #{w.window_id} ({w.source}, FDI {w.fdi or '—'})")
         if st.windows:
             self.window_combo.setCurrentIndex(len(st.windows) - 1)
         self.window_combo.blockSignals(False)

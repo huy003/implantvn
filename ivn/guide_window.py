@@ -31,10 +31,13 @@ import numpy as np
 
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide_body import (GuideBodyError, GuideBodyResult, SleeveSeatSpec, WindowSpec, build_guide_body,
-                            seat_spec_bsr)
+                            min_rho_clipped, min_wall_thickness, seat_spec_bsr)
+from ivn.mesh_io import MeshIOError, load_mesh
+from ivn.mesh_ops import _brush_intersection_count, mesh_topology_report
 
 __all__ = [
     "GingivalCurve", "suggest_guide_curve",
+    "check_window_clearance", "measure_window_stl",
     "GuideWindowError", "GuidePreset", "ToothLandmarks", "AutoWindowResult", "GuideWindowResult",
     "PRESET_PATH", "REVIEW_STATUS_DRAFT", "STATUS_LABELS", "load_guide_preset", "bsr_window_auto_size",
     "window_matrix", "auto_window_specs", "select_window_teeth", "arch_ordinal", "bsr_window_local_offset", "build_guide_with_windows", "seat_spec_bsr",
@@ -133,6 +136,7 @@ def window_matrix(center_lps: Any, x_axis_lps: Any, up_axis_lps: Any) -> np.ndar
     y = y / ny
     m = np.eye(4)
     m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = x, y, np.cross(x, y), c
+    assert_rigid(m, name="window_lps")
     return m
 
 
@@ -390,6 +394,160 @@ def auto_window_specs(teeth: Sequence[ToothLandmarks], *, guide_thickness_mm: fl
     return AutoWindowResult(tuple(wins), tuple(sel), tuple(skipped), prov)
 
 
+# The corner order follows WindowSpec.corners_lps (binary XYZ, Z varies fastest).
+_BOX_FACES = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                       [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+
+
+def check_window_clearance(window: WindowSpec, sleeves: Sequence[Any], minimum_mm: float, *,
+                           inflation_mm: Optional[Sequence[float]] = None, tolerance_mm: float = 0.) -> float:
+    """Conservative clearance to the entire sleeve axis, including lip and CAD reinforcement.
+
+    A box can straddle the axis even when *all* corners are clear. Minimize over
+    its triangles, not just the vertices. Reserve grid error on both surfaces.
+    """
+    def nonnegative(v):
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)) or not (
+                math.isfinite(v) and v >= 0):
+            raise GuideWindowError("Khoảng cách sleeve phải hữu hạn và không âm")
+        return float(v)
+
+    required = nonnegative(minimum_mm)
+    error = nonnegative(tolerance_mm)
+    if inflation_mm is None:
+        inflation_mm = [0.] * len(sleeves)
+    if not sleeves or len(sleeves) != len(inflation_mm) or not isinstance(window, WindowSpec):
+        raise GuideWindowError("Thiếu cửa sổ hoặc dữ liệu sleeve")
+    box = window.corners_lps()
+    gaps = []
+    for sp, extra in zip(sleeves, inflation_mm):
+        axis = np.asarray(sp.axis_lps, dtype=float)
+        origin = np.asarray(sp.bottom_center_lps, dtype=float)
+        if not np.isfinite(origin).all() or not np.isfinite(axis).all() or not np.linalg.norm(axis):
+            raise GuideWindowError("Trục sleeve không hợp lệ")
+        axis = axis / np.linalg.norm(axis)
+        t = (box - origin) @ axis
+        rho = min_rho_clipped(box, _BOX_FACES, origin, axis, float(t.min()), float(t.max()))
+        diameter = sp.sleeve.outer_diameter_mm
+        if sp.sleeve.lip is not None:
+            diameter = max(diameter, sp.sleeve.lip.diameter_mm)
+        gap = rho - _pos(diameter, "sleeve") / 2 - nonnegative(extra) - 2 * error
+        if not math.isfinite(gap) or gap <= 0 or gap < required:
+            raise GuideWindowError(f"Cửa sổ chạm sleeve hoặc thiếu khoảng cách ({gap:.3f} mm, cần {required:g} mm)")
+        gaps.append(gap)
+    return float(min(gaps))
+
+
+def _opening_profile(vertices, faces, window, tolerance):
+    """Measure the unobstructed aperture projected along local Z, in mm.
+
+    Test the full inner rectangle against every projected triangle with the
+    separating axis theorem. This catches slivers and bridges between sections.
+    The section endpoints below come from intersections with STL edges.
+    """
+    q = window.local(vertices)
+    half = window.half_mm
+    inner = half[:2] - tolerance
+    if np.any(inner <= 0):
+        raise GuideWindowError("Không phân giải được mép cửa sổ")
+    tri = q[faces]
+    near = (tri[:, :, :2].min(axis=1) <= half[:2] + tolerance).all(axis=1)
+    near &= (tri[:, :, :2].max(axis=1) >= -half[:2] - tolerance).all(axis=1)
+    tri = tri[near]
+    xy = tri[:, :, :2]
+    overlap = (xy.min(axis=1) < inner).all(axis=1) & (xy.max(axis=1) > -inner).all(axis=1)
+    for i in range(3):
+        edge = xy[:, i] - xy[:, i-1]
+        normal = np.column_stack((-edge[:, 1], edge[:, 0]))
+        radius = abs(normal) @ inner
+        dots = np.einsum("ijk,ik->ij", xy, normal)
+        overlap &= (radius == 0) | ((dots.min(axis=1) < radius) & (dots.max(axis=1) > -radius))
+    if overlap.any():
+        raise GuideWindowError("Cửa sổ bị bít hoặc không xuyên hết thân máng")
+
+    a, b = tri.reshape(-1, 3), np.roll(tri, 1, axis=1).reshape(-1, 3)
+
+    def section(axis, position):
+        j = 1 - axis
+        use = (a[:, j] <= position) & (b[:, j] >= position) & (a[:, j] != b[:, j])
+        use |= (a[:, j] >= position) & (b[:, j] <= position) & (a[:, j] != b[:, j])
+        start, delta = a[use], b[use] - a[use]
+        points = start + ((position - start[:, j]) / delta[:, j])[:, None] * delta
+        sides = []
+        for sign in (-1, 1):
+            side = points[points[:, axis] * sign > 0]
+            if not len(side):
+                raise GuideWindowError("Thiếu mép cửa sổ trên STL")
+            tip = side[np.argmin(side[:, axis] * sign)]
+            if abs(tip[axis] * sign - half[axis]) > tolerance or abs(tip[2]) > half[2] + tolerance:
+                raise GuideWindowError("Mép cửa sổ STL sai vị trí hoặc vượt cận lưới")
+            sides.append(tip)
+        return np.array(sides)
+
+    horizontal, vertical = section(0, 0.), section(1, 0.)
+    # Measure the width axis using the midpoints between the two height edges.
+    left, right = (section(1, sign * inner[0] / 2).mean(axis=0) for sign in (-1, 1))
+    for sign in (-1, 1):
+        section(0, sign * inner[1] / 2)
+    frame = window.matrix_lps
+    x_direction = frame[:3, :2] @ (right - left)[:2]
+    center = np.array([horizontal[:, 0].mean(), vertical[:, 1].mean(),
+                       np.concatenate((horizontal, vertical))[:, 2].mean()])
+    # Nearest actual STL corner vertices, counterclockwise in the aperture plane.
+    corners = []
+    for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+        distance = np.max(abs(q[:, :2] - half[:2] * [sx, sy]), axis=1)
+        distance[abs(q[:, 2]) > half[2] + tolerance] = np.inf
+        k = int(np.argmin(distance))
+        if distance[k] > tolerance:
+            raise GuideWindowError("Không xác định được bốn góc cửa sổ trên STL")
+        corners.append(vertices[k].tolist())
+    return dict(width_mm=float(horizontal[1, 0] - horizontal[0, 0]),
+                height_mm=float(vertical[1, 1] - vertical[0, 1]),
+                center_lps=(frame[:3, :3] @ center + frame[:3, 3]).tolist(),
+                corners_lps=corners, x_axis_lps=(x_direction / np.linalg.norm(x_direction)).tolist(),
+                azimuth_deg=math.degrees(math.atan2(x_direction[1], x_direction[0])),
+                source="STL", through=True)
+
+
+def measure_window_stl(path: Path, body: GuideBodyResult, windows: Sequence[WindowSpec],
+                       sleeves: Sequence[Any], *, minimum_clearance_mm: float, minimum_wall_mm: float) -> dict:
+    """Reopen the binary draft. Any missing evidence blocks publication."""
+    try:
+        v, f = load_mesh(path, strict=True)
+    except MeshIOError as exc:
+        raise GuideWindowError(f"STL không hợp lệ: {exc}") from exc
+    params, checks = body.params, body.checks
+    if not windows or len(windows) != params["n_windows"] or len(sleeves) != params["n_sleeves"]:
+        raise GuideWindowError("Số cửa sổ hoặc sleeve không khớp")
+    topology = mesh_topology_report(v, f)
+    if (not topology.is_closed_manifold or topology.n_components != 1 or topology.n_zero_area_faces
+            or topology.signed_volume is None or topology.signed_volume <= 0
+            or topology.genus != len(windows) + len(sleeves)):
+        raise GuideWindowError(f"STL phải kín một mảnh và đúng số lỗ xuyên (Euler={topology.euler_characteristic})")
+    tolerance = _pos(checks["tolerance_mm"], "tolerance_mm")
+    inflation = (checks.get("thin_opening") or {}).get("housing_inflate_mm")
+    measurements = []
+    for window in windows:
+        gap = check_window_clearance(window, sleeves, minimum_clearance_mm, inflation_mm=inflation,
+                                     tolerance_mm=tolerance)
+        measurements.append(dict(_opening_profile(v, f, window, tolerance), sleeve_clearance_bound_mm=gap))
+    if _brush_intersection_count(v, f):
+        raise GuideWindowError("STL tự giao")
+    thickness = _pos(params["thickness_mm"], "thickness_mm")
+    spacing = _pos(params["spacing_mm"], "spacing_mm")
+    minimum = max(_pos(minimum_wall_mm, "Thành tối thiểu"), thickness - checks["thickness_tolerance_mm"])
+    stats = {}
+    measured, _ = min_wall_thickness(v, f, cap_mm=thickness, spacing_mm=spacing, sample_spacing_mm=spacing,
+                                     fail_below_mm=minimum, stats=stats, fail_fast=True)
+    if stats["n_invalid"] or not math.isfinite(measured) or measured < minimum:
+        raise GuideWindowError(f"Thành STL mỏng hoặc không đo được ({measured:.3f} mm, cần {minimum:.3f} mm)")
+    return dict(n_windows=len(windows), window_measurements=measurements, min_wall_stl_mm=float(measured),
+                required_wall_mm=minimum, required_clearance_mm=minimum_clearance_mm,
+                closed_manifold=True, n_components=topology.n_components, n_boundary_edges=topology.n_boundary_edges,
+                euler_characteristic=topology.euler_characteristic, self_intersections=0)
+
+
 # ---------------------------------------------------------------------------- điều phối
 
 
@@ -425,6 +583,8 @@ def build_guide_with_windows(vertices: Any, faces: Any, *, footprint: Any, sleev
     bad = set(post) - allowed
     if bad:
         raise GuideWindowError(f"tham số lạ: {sorted(bad)}")
+    for window in wins:
+        check_window_clearance(window, sleeves, 0.)
     body = build_guide_body(vertices, faces, footprint=footprint, sleeves=sleeves, thickness_mm=thickness_mm,
                             offset_mm=offset_mm, spacing_mm=spacing_mm, bore_gap_mm=bore_gap_mm, undercut=undercut,
                             axis_unit_tol=axis_unit_tol, max_grid_bound_fraction=max_grid_bound_fraction,
@@ -433,5 +593,5 @@ def build_guide_with_windows(vertices: Any, faces: Any, *, footprint: Any, sleev
     prov = {"window_csg": "trừ ở mức trường trước iso (guide::CBoxGenerator, BSP!0x140b14680 slot 17; BSP!0x140df77c0 bước 2)",
             "seat_csg": "trụ trừ cứng +0x4e8 (BSP!0x140df77c0 bước 1; BSP!0x140b13140)",
             "iso_method": body.checks.get("iso_method"), "sdf_backend": body.checks.get("sdf_backend"), "preset_source": "bsr_observed",
-            "verification": "SYNTHETIC/ESTIMATED — chưa chạy ca thật, chưa so trực tiếp BlueSky"}
+            "verification": "ESTIMATED — hình học nháp, cần bác sĩ kiểm tra"}
     return GuideWindowResult(body, wins, seat_t, prov, timings_s=dict(body.timings_s))

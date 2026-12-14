@@ -10,17 +10,22 @@ Ca demo: phantom TỔNG HỢP (răng hộp + một sleeve có hốc bậc thang)
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from ivn.decision.model import ImplantPlan
 from ivn.frames import lps_to_ras_points
-from ivn.guide import SleeveSpec, place_sleeve
-from ivn.guide_body import FootprintSpec, GuideBodyError, SleeveSeatSpec, WindowSpec
+from ivn import guide_pipeline as gp, ios_close
+from ivn.guide import GuideError, SleeveSpec, place_sleeve
+from ivn.guide_body import FootprintSpec, GuideBodyError, SleeveSeatSpec, WindowSpec, write_guide_body_stl
 from ivn.guide_window import (REVIEW_STATUS_DRAFT, STATUS_LABELS, GuidePreset, GuideWindowResult, ToothLandmarks,
-                              auto_window_specs, build_guide_with_windows, load_guide_preset, window_matrix)
+                              arch_ordinal, auto_window_specs, build_guide_with_windows, check_window_clearance,
+                              load_guide_preset, measure_window_stl, window_matrix)
 
 SYNTHETIC_LABEL_VI = "PHANTOM TỔNG HỢP — KHÔNG DÙNG LÂM SÀNG"
 MODEL_NODE_NAME = "IVN_GuideBody_Draft"
@@ -69,6 +74,53 @@ class GuideBuildContext:
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class WindowReference:
+    """A selected mesial/distal pair. Local Z is the viewing direction."""
+
+    teeth: Tuple[ToothLandmarks, ...]
+    insertion_axis_lps: Tuple[float, float, float]
+    thickness_mm: float
+    endo_thickness_mm: float
+
+
+@dataclass(frozen=True)
+class InspectionDraft:
+    prepared: gp.PreparedGuide
+    sleeves: tuple
+    clearance: float
+    wall: float
+    fdis: tuple
+
+    def write(self, directory: Path) -> dict:
+        """Stage only. The panel checks the live pose again before publishing."""
+        guide = self.prepared.guide
+        metadata = dict(self.prepared.metadata)
+        if self.prepared.recheck is None:
+            raise GuideWindowStepError("Thiếu kiểm tra sleeve và IOS trước khi xuất")
+        metadata.update(self.prepared.recheck())
+        directory.mkdir()
+        path = directory / "guide.stl"
+        metadata["triangles_written"] = write_guide_body_stl(path, guide.body)
+        metadata.update(measure_window_stl(path, guide.body, guide.windows, self.sleeves,
+                                           minimum_clearance_mm=self.clearance, minimum_wall_mm=self.wall))
+        for measurement, fdi in zip(metadata["window_measurements"], self.fdis):
+            measurement["reference_fdi"] = fdi
+        (directory / "metadata.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        return metadata
+
+    def export(self, directory: Path) -> dict:
+        """Atomic standalone export, with the same read-back checks as Qt."""
+        if directory.exists() or directory.is_symlink():
+            raise GuideWindowStepError("Thư mục xuất đã tồn tại")
+        with TemporaryDirectory(dir=directory.parent) as tmp:
+            staging = Path(tmp) / "inspection"
+            metadata = self.write(staging)
+            staging.rename(directory)
+        return metadata
+
+
 def _t3(x: Any) -> Tuple[float, float, float]:
     a = np.asarray(x, dtype=np.float64).reshape(-1)
     if a.shape != (3,) or not np.all(np.isfinite(a)):
@@ -106,6 +158,16 @@ class GuideWindowStep:
         self.last_result: Optional[GuideWindowResult] = None
         self.last_error: Optional[str] = None
         self.last_auto: Any = None
+        self.preview_node: Any = None
+        self.last_export: Optional[dict] = None
+        self.revision = 0
+
+    def invalidate(self) -> None:
+        self.revision += 1
+        self.last_result = self.last_error = self.last_export = None
+        node, self.preview_node = self.preview_node, None
+        if node is not None and node.GetScene() is not None:
+            node.GetScene().RemoveNode(node)
 
     # --- trạng thái duyệt -------------------------------------------------
     @property
@@ -129,15 +191,15 @@ class GuideWindowStep:
         raise GuideWindowStepError(f"không có cửa sổ id={window_id}")
 
     def add_window(self, center_lps: Any, *, x_axis_lps: Any, up_axis_lps: Any,
-                   size_mm: Optional[Sequence[float]] = None) -> WindowDraft:
+                   size_mm: Optional[Sequence[float]] = None, fdi: Optional[int] = None) -> WindowDraft:
         """Thêm cửa sổ tay. ``size_mm=None`` -> mặc định preset quan sát BSR (X10/Y5/Z10, ``BSP!0x1406fbc80``)."""
         size_src = "bsr_observed_preset" if size_mm is None else "user"
         size = self.default_size() if size_mm is None else _t3(size_mm)
-        d = WindowDraft(self._next_id, _t3(center_lps), _t3(x_axis_lps), _t3(up_axis_lps), size, "manual", size_src)
+        d = WindowDraft(self._next_id, _t3(center_lps), _t3(x_axis_lps), _t3(up_axis_lps), size, "manual", size_src, fdi)
         self._validate(d)
         self.windows.append(d)
         self._next_id += 1
-        self.last_result = None
+        self.invalidate()
         return d
 
     def set_size(self, window_id: int, size_mm: Sequence[float]) -> WindowDraft:
@@ -149,7 +211,7 @@ class GuideWindowStep:
         except GuideWindowStepError:
             d.size_mm, d.size_source = old
             raise
-        self.last_result = None
+        self.invalidate()
         return d
 
     def restore_windows(self, windows: Any) -> None:
@@ -157,29 +219,56 @@ class GuideWindowStep:
         items = list(windows)
         for d in items:
             self._validate(d)
+        # The session adapter immediately echoes an accepted edit. Keep its
+        # FDI provenance, but discard it on undo, redo or a new case.
+        if not items or items != self.windows:
+            self.last_auto = None
         self.windows = items
         self._next_id = max([self._next_id] + [d.window_id + 1 for d in items])
-        self.last_result = None
+        self.invalidate()
 
     def remove_window(self, window_id: int) -> None:
         self.windows.remove(self._find(window_id))
-        self.last_result = None
+        self.invalidate()
 
     def _validate(self, d: WindowDraft) -> None:
         try:
+            if d.fdi is not None:
+                arch_ordinal(d.fdi)
             d.spec()
         except GuideBodyError as exc:
             raise GuideWindowStepError(f"cửa sổ không hợp lệ: {exc}") from exc
 
-    def auto_generate(self, ctx: GuideBuildContext, *, start_index: int,
+    def reference(self, implant_fdi: int, reference_fdi: int, points: Any, axis: Any) -> WindowReference:
+        """Project the marked tooth axis into the plane normal to the implant."""
+        try:
+            arch_ordinal(implant_fdi)
+            arch_ordinal(reference_fdi)
+            if (implant_fdi < 30) != (reference_fdi < 30) or implant_fdi == reference_fdi:
+                raise GuideBodyError("Chọn răng đối chứng khác implant trên cùng hàm")
+            a, b = np.asarray(points, dtype=float)
+            center = (a + b) / 2
+            frame = window_matrix(center, -np.asarray(axis), b - a)
+            half = frame[:3, 1] * np.linalg.norm(b - a) / 2
+            tooth = ToothLandmarks(reference_fdi, center - half, center + half)
+            return WindowReference((tooth,), _t3(frame[:3, 2]), self.preset.value("guide.thickness_mm"),
+                                   self.preset.value("guide.endo_thickness_mm"))
+        except (GuideError, ValueError, TypeError) as exc:
+            raise GuideWindowStepError(f"Mốc răng không hợp lệ: {exc}") from exc
+
+    def auto_generate(self, ctx: GuideBuildContext | WindowReference, *, implant_fdi: Optional[Sequence[int]] = None,
+                      start_index: Optional[int] = None,
                       every_x_tooth: Optional[int] = None) -> List[WindowDraft]:
         """Thay các cửa sổ tự sinh cũ bằng cửa sổ mỗi X răng (X mặc định = preset quan sát 3)."""
         ex = int(self.preset.value("guide.window.auto_every_x_tooth")) if every_x_tooth is None else every_x_tooth
         try:
             r = auto_window_specs(ctx.teeth, guide_thickness_mm=ctx.thickness_mm, endo_thickness_mm=ctx.endo_thickness_mm,
-                                  every_x_tooth=ex, start_index=start_index, up_axis_lps=ctx.insertion_axis_lps)
+                                  every_x_tooth=ex, implant_fdi=implant_fdi, start_index=start_index,
+                                  up_axis_lps=ctx.insertion_axis_lps, preset=self.preset)
         except GuideBodyError as exc:
             raise GuideWindowStepError(f"tự sinh cửa sổ thất bại: {exc}") from exc
+        if not r.windows:
+            raise GuideWindowStepError("Tự sinh không chọn được răng. Kiểm tra mốc và số răng mỗi bước.")
         self.windows = [w for w in self.windows if w.source != "auto"]
         out = []
         for spec, fdi in zip(r.windows, r.selected_fdi):
@@ -190,12 +279,109 @@ class GuideWindowStep:
             self.windows.append(d)
             out.append(d)
         self.last_auto = r
-        self.last_result = None
+        self.invalidate()
         return out
 
+    @staticmethod
+    def inspection_support(vertices, faces, teeth, up, surface, shell, params):
+        """Extend the rim on the validated IOS without trimming the original support."""
+        base = replace(params, arch_margin_mm=gp.default_arch_site_params().arch_margin_mm)
+
+        def close(region):
+            return gp.close_research_scan(
+                lambda normal: gp.site_from_pose(teeth, region, normal, surface),
+                up, vertices, faces, shell, region)
+
+        closed = close(base)
+        if params.arch_margin_mm == base.arch_margin_mm:
+            return closed
+        # A fresh lateral cut can densely triangulate a flat cap. Keep the
+        # original crop if its side planes clear the ENTIRE wider band plus
+        # the shell. A plane's minimum over each straight edge is at a vertex.
+        extended = gp.site_from_pose(teeth, params, closed.site.up_lps, surface)
+        roi = closed.roi
+        if roi is not None and roi.lateral_buffer_mm is not None and any(
+                np.min(extended.footprint_points_lps @ n) - level <= shell
+                for n, level in ios_close._lateral_planes(roi, closed.site.up_lps)):
+            closed = close(params)
+        else:
+            points, extent, levels = gp.footprint_with_levels(
+                extended, vertices, shell, params, crop_cap_h=closed.cap_h)
+            closed = replace(closed, site=extended, footprint_points_lps=points,
+                             extension_mm=extent, levels=levels)
+        # A taller tooth on the extended arc can raise the apical trim plane.
+        # Evaluate both rims against the same cap and insertion direction.
+        normal = closed.site.up_lps
+        original = gp.site_from_pose(teeth, base, normal, surface)
+        _, _, levels = gp.footprint_with_levels(original, vertices, shell, base, crop_cap_h=closed.cap_h)
+        delta = closed.levels["apical_end_h"] - levels["apical_end_h"]
+        if delta <= 0:
+            return closed
+        # Shift the midpoint and increase the half-height equally, leaving
+        # the new occlusal limit unchanged.
+        extent = closed.extension_mm + delta / 2
+        return replace(closed, footprint_points_lps=closed.footprint_points_lps - (delta / 2) * normal,
+                       extension_mm=extent, levels=dict(closed.levels, apical_end_h=levels["apical_end_h"],
+                                                       w_half_height_mm=extent))
+
+    @staticmethod
+    def prepare_inspection(mesh, plan, teeth, settings, options, windows: Sequence[WindowDraft],
+                           implant_fdi: int, clearance: float, wall: float,
+                           arch_margin_mm: Optional[float] = None) -> InspectionDraft:
+        """Detached inputs only. Share the pose workflow's closure, seat and CAD gates."""
+        preset = load_guide_preset()
+        params = gp.default_arch_site_params()
+        if arch_margin_mm is not None:
+            if not np.isfinite(arch_margin_mm) or arch_margin_mm < params.arch_margin_mm:
+                raise GuideWindowStepError("Chiều dài vùng đỡ không hợp lệ")
+            params = replace(params, arch_margin_mm=float(arch_margin_mm))
+        arch_ordinal(implant_fdi)
+        if not windows or (implant_fdi < 30) != (settings.jaw == "upper"):
+            raise GuideWindowStepError("Thiếu cửa sổ hoặc FDI implant sai hàm")
+        if not np.isfinite(wall) or wall <= 0 or wall > preset.value("guide.thickness_mm"):
+            raise GuideWindowStepError("Thành máng quá mỏng so với độ dày tối thiểu yêu cầu")
+        if plan.catalog_ref is not None:
+            raise GuideWindowStepError("Cần đối chiếu catalog, sleeve và kit đã lưu.")
+        check = gp.check_jaw_orientation(settings.jaw, [plan.axis_lps], teeth_points_lps=teeth)
+        if check.status != "CONSISTENT" or check.occlusal_up_lps is None:
+            raise GuideWindowStepError(check.warning or "UNKNOWN — Thiếu hướng hàm")
+        vertices, faces = ios_close._check_input(*mesh)
+        specs = []
+        sleeve = gp.sleeve_input_for_pose(plan.platform_lps, plan.axis_lps, plan.diameter_mm,
+                                          plan.length_mm, vertices, params)
+        placements = (place_sleeve(sleeve.plan, sleeve.sleeve),)
+        for draft in windows:
+            arch_ordinal(draft.fdi)
+            if (draft.fdi < 30) != (implant_fdi < 30) or draft.fdi == implant_fdi:
+                raise GuideWindowStepError("FDI răng đối chứng không phù hợp")
+            spec = draft.spec()
+            check_window_clearance(spec, placements, clearance)
+            specs.append(spec)
+        surface = gp.axis_point_at_surface(plan.platform_lps, plan.axis_lps, vertices, params)
+        shell = preset.value("guide.thickness_mm") + preset.value("guide.offset_mm")
+        closed = GuideWindowStep.inspection_support(
+            vertices, faces, teeth, check.occlusal_up_lps, surface, shell, params)
+        inputs = options.postprocess(settings.spacing_mm, preset)
+        inputs.setdefault("extra_metadata", {}).update(
+            implant_fdi=implant_fdi, pose_status="ESTIMATED", pose_source="doctor_placed_or_dragged",
+            label_pose=gp.POSE_LABEL, site_params=asdict(params), crop_attempts=closed.attempts,
+            arch_site=dict(levels=closed.levels, up_lps=closed.site.up_lps.tolist(),
+                           theta_deg=closed.site.theta_deg, radius_mm=closed.site.radius_mm,
+                           label=closed.site.label, cap_h_mm=closed.cap_h))
+        prepared = gp.run_guide_pipeline(
+            vertices, faces, footprint_points_lps=closed.footprint_points_lps, windows=specs, sleeves=(sleeve,),
+            settings=settings, output_dir=Path("inspection-draft"), prepare_only=True,
+            insertion_direction=-closed.site.up_lps, footprint_extension_mm=closed.extension_mm,
+            prepared_scan=(closed.vertices, closed.faces, closed.report), teeth_points_lps=teeth, **inputs)
+        return InspectionDraft(prepared, placements, clearance, wall, tuple(w.fdi for w in windows))
+
     # --- dựng -------------------------------------------------------------
-    def build(self, ctx: GuideBuildContext, *, iso_method: Optional[str] = None) -> GuideWindowResult:
+    def build(self, ctx: GuideBuildContext, *, iso_method: Optional[str] = None,
+              minimum_clearance_mm: float = 0.) -> GuideWindowResult:
+        self.invalidate()
         try:
+            for w in self.windows:
+                check_window_clearance(w.spec(), ctx.sleeves, minimum_clearance_mm)
             res = build_guide_with_windows(
                 ctx.vertices, ctx.faces, footprint=ctx.footprint, sleeves=list(ctx.sleeves), seats=list(ctx.seats),
                 windows=[w.spec() for w in self.windows], thickness_mm=ctx.thickness_mm, offset_mm=ctx.offset_mm,
@@ -222,6 +408,12 @@ class GuideWindowStep:
             b = self.last_result.body
             lines.append(f"Máng nháp: {b.faces.shape[0]} mặt, iso={b.checks.get('iso_method')}, "
                          f"{b.timings_s.get('total', 0.0):.1f} s; dày min {b.checks['min_thickness_mm']:.3f} mm")
+            if self.last_export is not None:
+                for m in self.last_export["window_measurements"]:
+                    lines.append(f"STL · FDI {m['reference_fdi']} · lỗ xuyên {m['width_mm']:.3f} × "
+                                 f"{m['height_mm']:.3f} mm · góc LPS {m['azimuth_deg']:.2f}° · "
+                                 f"cách sleeve ≥ {m['sleeve_clearance_bound_mm']:.3f} mm")
+                lines.append(f"Thành tối thiểu đo trên STL {self.last_export['min_wall_stl_mm']:.3f} mm")
         elif self.last_error:
             lines.append(f"LỖI (fail closed): {self.last_error}")
         return lines
@@ -248,12 +440,15 @@ class GuideWindowStep:
         ca = vtk.vtkCellArray()
         ca.SetCells(f.shape[0], numpy_support.numpy_to_vtkIdTypeArray(cells, deep=True))
         poly.SetPolys(ca)
-        node = slicer.mrmlScene.GetFirstNodeByName(MODEL_NODE_NAME)
-        if node is None:
+        node = self.preview_node
+        if node is None or node.GetScene() is None:
             node = slicer.modules.models.logic().AddModel(poly)
             node.SetName(MODEL_NODE_NAME)
+            node.SetSaveWithScene(False)
+            self.preview_node = node
         else:
             node.SetAndObservePolyData(poly)
         node.SetAttribute("ImplantVN.review_status", REVIEW_STATUS_DRAFT)
         node.SetAttribute("ImplantVN.labels", ";".join(STATUS_LABELS))
+        node.SetAttribute("ImplantVN.n_windows", str(len(res.windows)))
         return node
