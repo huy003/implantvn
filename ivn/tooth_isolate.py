@@ -1,0 +1,376 @@
+"""Seeded single-tooth measurements in CBCT_LPS mm for research review.
+
+Arrays are indexed [k,j,i]. The affine maps voxel centres [i,j,k] to LPS.
+The first click selects the tooth. Further clicks identify competing teeth
+in the same fused label. No snapping to foreground or inferred FDI numbering.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable, Mapping, Optional
+
+import numpy as np
+from scipy import ndimage as ndi
+from scipy.signal import find_peaks
+
+from . import frames
+from .fdi_assign import FDI_ORDER
+from .geom.grid import LabelMap, assert_affine_matches, validate_voxel_affine
+from .mesh_offset import iso_surface
+from .mesh_ops import mesh_topology_report
+from .mesh_selfint import self_intersections
+from .seg_post import fill_holes, nearest_seed_labels_2d
+from .seg_runner import check_cancelled
+
+
+class ToothIsolationError(ValueError):
+    """A click, label or geometric measurement is not usable."""
+
+
+@dataclass(frozen=True, eq=False)
+class ToothIsolation:
+    """Voxel volume excludes cavities. Mesh volume measures the closed outer shell.
+
+    The long axis points from the apical end to the coronal end. Both
+    endpoints lie on that axis at the extreme mesh projections. The neck
+    is a geometric estimate and is absent without evidence of a transition.
+    """
+
+    target_fdi: int
+    jaw: str
+    mask: LabelMap
+    vertices_lps: np.ndarray
+    faces: np.ndarray
+    volume_mm3: float
+    mesh_volume_mm3: float
+    enclosed_void_mm3: float
+    axis_lps: np.ndarray
+    apex_lps: np.ndarray
+    crown_tip_lps: np.ndarray
+    neck_lps: Optional[np.ndarray]
+    neck_method: Optional[str]
+    n_components: int
+    euler_characteristic: int
+    self_intersections: int
+    mesh_method: str
+    status: str = field(default="ESTIMATED", init=False)
+    review_status: str = field(default="draft_ai", init=False)
+    requires_doctor_confirmation: bool = field(default=True, init=False)
+
+
+def validate_target(target_fdi: int, jaw: str) -> int:
+    if (not isinstance(target_fdi, (int, np.integer)) or isinstance(target_fdi, bool)
+            or target_fdi not in FDI_ORDER):
+        raise ToothIsolationError("Expected a permanent FDI number")
+    if not isinstance(jaw, str) or jaw != ("upper" if target_fdi < 30 else "lower"):
+        raise ToothIsolationError("FDI and jaw disagree")
+    return int(target_fdi)
+
+
+def _clicks(seed_lps, affine, shape):
+    raw = np.asarray(seed_lps)
+    if raw.ndim == 1:
+        raw = raw[None, :]
+    if (raw.ndim != 2 or raw.shape[1] != 3 or not len(raw)
+            or raw.dtype.kind not in "iuf" or not np.isfinite(raw).all()):
+        raise ToothIsolationError("Expected finite seed_lps of shape (3,) or (N,3)")
+    basis, origin = affine[:3, :3], affine[:3, 3]
+    ijk = np.linalg.solve(basis, (raw - origin).T).T
+    # A click exactly on a voxel face has two candidate centres. Subtracting
+    # the LPS origin and solving for IJK can round it to either side after a
+    # rigid motion. Reject faces within the floating-point round-trip error.
+    scale = np.abs(raw.astype(float)) + np.abs(origin) + np.abs(ijk) @ np.abs(basis.T)
+    uncertainty = 16 * np.finfo(float).eps * (scale @ np.abs(np.linalg.inv(basis)).T)
+    if np.any(np.abs(ijk - np.floor(ijk) - 0.5) <= uncertainty):
+        raise ToothIsolationError("Ambiguous seed on a voxel face")
+    kji = np.floor(ijk[:, ::-1] + 0.5)
+    if not np.all((kji >= 0) & (kji < shape)):
+        raise ToothIsolationError("Seed outside volume")
+    if len(np.unique(kji, axis=0)) != len(kji):
+        raise ToothIsolationError("Competing seeds occupy the same voxel")
+    return raw.astype(float), kji.astype(np.intp)
+
+
+def _component(mask, seed):
+    source = np.zeros_like(mask)
+    source[tuple(seed)] = True
+    return ndi.binary_propagation(source, mask=mask, structure=ndi.generate_binary_structure(3, 1))
+
+
+def _partition(component, clicks, spacing, cancel_requested):
+    """3-D nearest seed on voxel centres, constrained to the selected component.
+
+    V2-11 exactly solves each isotropic seed plane. Adding the squared
+    through-plane separation gives physical distance in 3-D. For unequal
+    in-plane spacing, compare physical distances directly. Ties prefer
+    smaller i, then larger j, then smaller k, independent of click order.
+    """
+    sites = clicks[component[tuple(clicks.T)]]
+    if len(sites) <= 1:
+        return component
+    sites = sites[np.lexsort((sites[:, 0], -sites[:, 1], sites[:, 2]))]
+    target = np.flatnonzero((sites == clicks[0]).all(axis=1))[0] + 1
+    k, j, i = np.nonzero(component)
+    best = np.full(len(k), np.inf)
+    owner = np.zeros(len(k), dtype=np.intp)
+    sx, sy, sz = spacing
+    # Roundoff in squared spacing after SO(3) can reverse an exact bisector.
+    # Bound the relative error of each cost (3-term column norm, sqrt,
+    # squaring, scale and 3-term sum). Only overlapping arithmetic intervals
+    # use the deterministic rank. No physical margin or dilation is applied.
+    eps = np.finfo(float).eps
+    gamma = 8 * eps / (1 - 8 * eps)
+
+    def offer(cost, rank):
+        nearer = cost * (1 + gamma) < best * (1 - gamma)
+        tied_or_nearer = cost * (1 - gamma) <= best * (1 + gamma)
+        win = nearer | (tied_or_nearer & (rank < owner))
+        best[win] = cost[win]
+        owner[win] = rank[win] if isinstance(rank, np.ndarray) else rank
+
+    if np.isclose(sx, sy, atol=0, rtol=gamma):
+        isotropic = np.isclose(sx, sz, atol=0, rtol=gamma)
+        for z in np.unique(sites[:, 0]):
+            check_cancelled(cancel_requested)
+            ids = np.zeros(component.shape[1:], dtype=np.intp)
+            which = np.flatnonzero(sites[:, 0] == z)
+            ids[sites[which, 1], sites[which, 2]] = which + 1
+            nearest, d2 = nearest_seed_labels_2d(ids != 0, ids)
+            cost = (d2[j, i] + (k-z)**2 if isotropic
+                    else d2[j, i] * sx**2 + (k-z)**2 * sz**2)
+            offer(cost, nearest[j, i])
+    else:
+        for rank, (z, y, x) in enumerate(sites, 1):
+            check_cancelled(cancel_requested)
+            cost = (i-x)**2 * sx**2 + (j-y)**2 * sy**2 + (k-z)**2 * sz**2
+            offer(cost, rank)
+    component[k, j, i] = owner == target
+    return _component(component, clicks[0])
+
+
+def _contact_transition(exterior, jaw_labels, bone_id, center, axis, spacing, edges):
+    """Fit a step from root-side bone contact to exposed crown on the outer shell.
+
+    This estimates the crest level. The actual CEJ requires separate review.
+    Weight by observed samples per bin. Accept only a decrease in contact.
+    """
+    shell = ndi.binary_dilation(exterior) & ~exterior
+    labels = jaw_labels[shell]
+    offsets = (np.argwhere(shell)[:, ::-1] - 1) * spacing - center
+    heights = offsets @ axis
+    n = np.histogram(heights, bins=edges)[0].cumsum().astype(float)
+    contacts = np.histogram(heights[labels == bone_id], bins=edges)[0].cumsum().astype(float)
+    # Reduction in least-squares error from fitting two separate means.
+    valid = (n[:-1] > 0) & (n[:-1] < n[-1])
+    splits = np.flatnonzero(valid)
+    if not len(splits):
+        return None
+    left = n[splits]
+    right = n[-1] - left
+    drop = contacts[splits] / left - (contacts[-1] - contacts[splits]) / right
+    gain = left * right * np.maximum(drop, 0.)**2
+    if gain.max() <= 0:
+        return None
+    return center + axis * edges[splits[gain.argmax()] + 1]
+
+
+def _landmarks(points, vertices, direction, spacing, exterior, jaw_labels, bone_id):
+    """Area-profile waist and axial support points, all estimates.
+
+    Use the covariance of the occupied voxel boxes, including each box's
+    own variance. Without a bone-contact transition, look for the most
+    prominent interior waist on a one-voxel smoothed axial histogram.
+    A monotone or single-lobed profile has no identifiable waist. The
+    mesh supports along the PCA line describe the overall axial extent,
+    including for multi-root teeth.
+    """
+    center = points.mean(axis=0)
+    offset = points - center
+    cov = (offset.T @ offset) / len(points) + np.diag(spacing**2 / 12)
+    values, vectors = np.linalg.eigh(cov)
+    axis = vectors[:, -1]
+    eps = 16 * np.finfo(float).eps
+    if values[-1] - values[-2] <= eps * values[-1] or abs(axis @ direction) <= eps:
+        raise ToothIsolationError("Ambiguous long axis or crown direction")
+    if axis @ direction < 0:
+        axis = -axis
+    support = (vertices - center) @ axis
+    ends = np.array([support.min(), support.max()])
+    heights = offset @ axis
+    step = np.linalg.norm(axis * spacing)
+    bins = max(1, int(np.rint((ends[1] - ends[0]) / step)))
+    counts, edges = np.histogram(heights, bins=bins, range=tuple(ends))
+    neck, method = None, None
+    if jaw_labels is not None:
+        neck = _contact_transition(exterior, jaw_labels, bone_id, center, axis, spacing, edges)
+    if neck is not None:
+        method = "bone_contact_transition"
+    else:
+        profile = ndi.gaussian_filter1d(counts.astype(float), 1, mode="constant")
+        valleys, info = find_peaks(-profile, prominence=0)
+        if len(valleys):
+            index = valleys[info["prominences"].argmax()]
+            neck = center + axis * ((edges[index] + edges[index + 1]) / 2)
+            method = "axial_profile_waist"
+    return axis, center + ends[0]*axis, center + ends[1]*axis, neck, method
+
+
+def _crown_direction(occlusal_direction_lps, pose, jaw):
+    direction = np.array([0., 0., 1. if jaw == "lower" else -1.])
+    if occlusal_direction_lps is not None:
+        vec = np.asarray(occlusal_direction_lps)
+        if vec.shape != (3,) or vec.dtype.kind not in "iuf" or not np.isfinite(vec).all():
+            raise ToothIsolationError("Invalid occlusal direction")
+        norm = np.linalg.norm(vec.astype(float))
+        if not np.isfinite(norm) or not norm:
+            raise ToothIsolationError("Invalid occlusal direction")
+        direction = pose[:3, :3].T @ (vec / norm)
+    return direction
+
+
+def _source(labels, instances, instance_fdi, seed_lps, affine, fdi, jaw):
+    if (labels is None) == (instances is None) or (instance_fdi is not None and instances is None):
+        raise ToothIsolationError("Supply labels or instances with their FDI mapping")
+    data = np.asarray(instances if instances is not None else labels)
+    if (data.ndim != 3 or not data.size or data.dtype.kind not in "biu"
+            or (data.dtype.kind == "i" and data.min() < 0)):
+        raise ToothIsolationError("Expected non-negative integer or boolean 3-D labels")
+    seeds, clicks = _clicks(seed_lps, affine, data.shape)
+    ids = data[tuple(clicks.T)]
+    if not ids.all():
+        raise ToothIsolationError("Seed outside tooth mask")
+    if instances is not None:
+        if instance_fdi is not None and not isinstance(instance_fdi, Mapping):
+            raise ToothIsolationError("Expected an instance ID to FDI mapping")
+        if data.dtype.kind == "b":
+            raise ToothIsolationError("Expected integer instance IDs")
+        numbers = [validate_target(int(i) if instance_fdi is None else instance_fdi.get(int(i)), jaw)
+                   for i in ids]
+        if numbers[0] != fdi:
+            raise ToothIsolationError("Selected instance disagrees with target FDI")
+    elif data.dtype.kind != "b" and not np.all(ids == (3 if jaw == "upper" else 4)):
+        raise ToothIsolationError("Seed does not hit the requested tooth jaw label")
+
+    return data, seeds, clicks, ids[0]
+
+
+def _select_roi(source, clicks, spacing, cancel_requested):
+    roi = ndi.find_objects(source, max_label=1)[0]
+    local = clicks - np.array([s.start for s in roi])
+    local = local[source[tuple(clicks.T)]]
+    part = _component(source[roi], local[0])
+    part = _partition(part, local, spacing, cancel_requested)
+    check_cancelled(cancel_requested)
+    tight = ndi.find_objects(part, max_label=1)[0]
+    box = tuple(slice(r.start+b.start, r.start+b.stop) for r, b in zip(roi, tight))
+    if any(s.start == 0 or s.stop == n for s, n in zip(box, source.shape)):
+        raise ToothIsolationError("Tooth touches the volume boundary")
+    tooth = part[tight]
+    if min(tooth.shape) < 2:
+        raise ToothIsolationError("Tooth has no resolved 3-D extent")
+    return tooth, box
+
+
+def _surface(padded, spacing, pose, cancel_requested):
+    # The collar is known background of the selected component, inside FOV.
+    # Preserve signed distance (negative inside), independent of seed ranks.
+    check_cancelled(cancel_requested)
+    phi = ndi.distance_transform_edt(~padded, sampling=spacing)
+    phi -= ndi.distance_transform_edt(padded, sampling=spacing)
+    surface = iso_surface(phi, 1., np.full(3, -1.))
+    check_cancelled(cancel_requested)
+    vertices = surface.vertices * spacing
+    faces = surface.faces
+    vertices_lps = frames.apply(pose, vertices)
+    qc = mesh_topology_report(vertices_lps, faces)
+    if (not qc.is_closed_manifold or qc.n_components != 1 or qc.euler_characteristic != 2
+            or qc.n_zero_area_faces or qc.n_duplicate_vertices or qc.n_index_degenerate_faces
+            or not np.isfinite(qc.signed_volume) or qc.signed_volume <= 0):
+        raise ToothIsolationError(f"Invalid tooth mesh: components={qc.n_components}, Euler={qc.euler_characteristic}")
+    hits = self_intersections(vertices_lps, faces, check_patch=True)[0]
+    if hits:
+        raise ToothIsolationError("Self-intersecting tooth surface")
+    check_cancelled(cancel_requested)
+
+    return vertices, vertices_lps, faces, qc, hits, surface.method
+
+
+def isolate_tooth(labels=None, affine_lps_mm=None, seed_lps=None, target_fdi=None, *,
+                  jaw: str, instances=None, instance_fdi: Optional[Mapping[int, int]] = None,
+                  occlusal_direction_lps=None, runner_fn: Optional[Callable] = None,
+                  cancel_requested: Optional[Callable[[], bool]] = None) -> ToothIsolation:
+    """Select a tooth from one label volume on the CBCT grid.
+
+    Supply either DentalSegmentator labels (upper teeth 3, lower 4), a
+    jaw-specific boolean teeth mask, or FDI-coded instances. Opaque instance
+    IDs require an explicit ID -> FDI mapping. All clicks must hit teeth of
+    this jaw. Only clicks within the selected component compete. A single
+    click keeps the whole connected component, which may contain fused
+    teeth in a semantic mask. In that case supply neighbouring clicks or
+    a runner. A jaw mask alone cannot verify the individual FDI number.
+
+    An optional segmentation runner receives keyword arguments mask
+    (LabelMap), seed_lps (N,3), target_fdi, jaw and cancel_requested. It
+    must return a same-grid LabelMap refining the source. It may capture
+    the corresponding CBCT in its closure. The axis points apex to crown.
+    The default assumes increasing k is superior in the acquisition frame.
+    Supply the occlusal direction in LPS for other acquisitions.
+    """
+    check_cancelled(cancel_requested)
+    fdi = validate_target(target_fdi, jaw)
+    affine = validate_voxel_affine(affine_lps_mm)
+    spacing = np.linalg.norm(affine[:3, :3], axis=0)
+    pose = affine.copy()
+    pose[:3, :3] /= spacing
+    frames.assert_rigid(pose, name="tooth grid orientation")
+    direction = _crown_direction(occlusal_direction_lps, pose, jaw)
+    data, seeds, clicks, label_id = _source(labels, instances, instance_fdi, seed_lps, affine, fdi, jaw)
+    source = data == label_id
+    check_cancelled(cancel_requested)
+    if runner_fn is not None:
+        source.setflags(write=False)
+        result = runner_fn(mask=LabelMap(source, affine), seed_lps=seeds, target_fdi=fdi,
+                           jaw=jaw, cancel_requested=cancel_requested)
+        check_cancelled(cancel_requested)
+        if not isinstance(result, LabelMap) or result.shape != source.shape:
+            raise ToothIsolationError("Runner must return a same-grid LabelMap")
+        assert_affine_matches(result.affine, affine, "tooth runner")
+        if not result.data[tuple(clicks[0])] or np.any(result.data & (data != label_id)):
+            raise ToothIsolationError("Runner lost the seed or exceeded the source mask")
+        source = result.data
+
+    tooth, box = _select_roi(source, clicks, spacing, cancel_requested)
+    # Extract only the outer surface. Keep any sealed cavities in the raw
+    # mask, PCA and voxel count. Even a diagonal opening remains exterior.
+    roi_affine = affine.copy()
+    roi_affine[:3, 3] = frames.apply(affine, [s.start for s in box[::-1]])[0]
+    exterior, voids = fill_holes(LabelMap(tooth, roi_affine), "tooth", structure_role="support",
+                                 background_connectivity=26)
+    if np.any(exterior.data & ~tooth & (data[box] != 0)):
+        raise ToothIsolationError("Tooth envelope encloses another label")
+    pose[:3, 3] = roi_affine[:3, 3]
+    frames.assert_rigid(pose, name="tooth ROI")
+    padded = np.pad(exterior.data.T, 1)
+    vertices, vertices_lps, faces, qc, hits, method = _surface(padded, spacing, pose, cancel_requested)
+    points = np.argwhere(tooth)[:, ::-1] * spacing
+    jaw_labels = None
+    if labels is not None and data.dtype.kind != "b":
+        jaw_labels = data[tuple(slice(s.start-1, s.stop+1) for s in box)]
+    axis, apex, tip, neck, neck_method = _landmarks(
+        points, vertices, direction, spacing, padded.T, jaw_labels, 1 if jaw == "upper" else 2)
+    mask = np.zeros(data.shape, dtype=bool)
+    mask[box] = tooth
+    mask.setflags(write=False)
+    vertices_lps.setflags(write=False)
+    faces.setflags(write=False)
+    check_cancelled(cancel_requested)
+    return ToothIsolation(
+        target_fdi=fdi, jaw=jaw, mask=LabelMap(mask, affine), vertices_lps=vertices_lps, faces=faces,
+        volume_mm3=float(len(points) * abs(np.linalg.det(affine[:3, :3]))),
+        mesh_volume_mm3=qc.signed_volume, enclosed_void_mm3=voids.volume_added_mm3,
+        axis_lps=pose[:3, :3] @ axis, apex_lps=frames.apply(pose, apex)[0],
+        crown_tip_lps=frames.apply(pose, tip)[0],
+        neck_lps=None if neck is None else frames.apply(pose, neck)[0], neck_method=neck_method,
+        n_components=qc.n_components, euler_characteristic=qc.euler_characteristic,
+        self_intersections=hits, mesh_method=method,
+    )
