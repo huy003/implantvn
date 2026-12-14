@@ -1,7 +1,10 @@
 {
   "preset_source": "ivn_synthetic_check",
   "requires_doctor_confirmation": true,
-  "note_vi": "Thông số phantom ImplantVN. Dossier BSR K5 chưa xác minh ngưỡng xoang. Bác sĩ cần hiệu chỉnh giá trị xám và sai số theo ảnh CBCT đang xem.",
+  "note_vi": "ESTIMATED · Phantom ImplantVN. Cổ nối 1 mm theo AUDIT-40. Lõi chứa hạt phải chiếm ít nhất 5% vùng khí liên thông, mỗi cửa biên phải chứa khối khí rộng hơn cổ trên cả ba trục. Chỉ dùng trung điểm hai ngưỡng khí và xương để chọn lời cảnh báo. BSR K5 không cung cấp các ngưỡng này. Bác sĩ cần xác nhận thông số trên ảnh CBCT đang xem.",
+  "outlet_preset_source": "ivn_synthetic_check",
+  "min_chamber_core_fraction": 0.05,
+  "max_outlet_width_mm": 1.0,
   "roi_size_mm": [28.0, 28.0, 32.0],
   "air_threshold": -400.0,
   "bone_threshold": 600.0,
