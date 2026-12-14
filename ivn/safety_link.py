@@ -34,7 +34,7 @@ from ivn.canal import (
 from ivn.decision.model import ImplantPlan
 from ivn.geom.geometry import CanalContinuity, Implant
 from ivn.geom.grid import GeometryError, LabelMap
-from ivn.guide import DrillKitSpec, GuideError, SleeveSpec, check_catalog_guide, drill_depth_mm
+from ivn.guide import DrillKitSpec, GuideError, SleeveSpec, check_catalog_drill, drill_depth_mm
 from ivn.multi_implant import ImplantSolid, MultiImplantError, check_implant_pairs
 from ivn.pano import ArchCurve
 
@@ -68,10 +68,17 @@ class SafetyLinkError(Exception):
     """Cấu hình/đầu vào an toàn không hợp lệ hoặc thiếu ngưỡng bắt buộc (fail closed)."""
 
 
-def _finite(value: object, name: str, *, positive: bool = False, non_negative: bool = False) -> float:
+def _as_float(value: object, name: str) -> float:
     if isinstance(value, _BOOL_TYPES) or not isinstance(value, _REAL):
         raise SafetyLinkError("%s: cần số hữu hạn (không bool/None/chuỗi), nhận %r" % (name, value))
-    v = float(value)
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise SafetyLinkError(f"{name}: số vượt phạm vi float") from exc
+
+
+def _finite(value: object, name: str, *, positive: bool = False, non_negative: bool = False) -> float:
+    v = _as_float(value, name)
     if not math.isfinite(v):
         raise SafetyLinkError("%s: không hữu hạn (%r)" % (name, value))
     if positive and v <= 0.0:
@@ -275,10 +282,11 @@ def measure_safety(
         raise SafetyLinkError("Thiếu đối chiếu catalog cho kit")
     if config.catalog_review is not None:
         try:
-            item = config.catalog_review.implant_for(plan)
             if config.canal is not None and config.canal.drill is not None:
                 drill = config.canal.drill
-                check_catalog_guide(config.catalog_review, (plan,), (drill.sleeve,), drill.kit)
+                item = check_catalog_drill(config.catalog_review, plan, drill.sleeve, drill.kit)
+            else:
+                item = config.catalog_review.implant_for(plan)
         except (CatalogError, GuideError) as exc:
             raise SafetyLinkError(str(exc)) from exc
     budget = _finite(error_budget_mm, "error_budget_mm", non_negative=True)
@@ -304,11 +312,7 @@ def measure_safety(
             # -> tổng hợp là None. bool/chuỗi/kiểu lạ -> raise (lỗi lập trình, không đoán).
             mval: Optional[float] = None
             if mask_canal_effective_mm is not None:
-                if isinstance(mask_canal_effective_mm, _BOOL_TYPES) or not isinstance(mask_canal_effective_mm, _REAL):
-                    raise SafetyLinkError(
-                        "mask_canal_effective_mm: cần số thực hoặc None, nhận %r" % (mask_canal_effective_mm,)
-                    )
-                fv = float(mask_canal_effective_mm)
+                fv = _as_float(mask_canal_effective_mm, "mask_canal_effective_mm")
                 mval = fv if math.isfinite(fv) else None
             eff_sources.append(mval)
 

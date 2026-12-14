@@ -23,7 +23,7 @@ from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
-from ivn.catalog import CatalogReview, HandpiecePreset
+from ivn.catalog import CatalogReview, HandpiecePreset, ReviewedImplant, ReviewedSleeve
 from ivn.decision.model import ImplantPlan
 from ivn.mesh_io import write_stl_binary
 
@@ -36,12 +36,20 @@ class GuideError(Exception):
     """Input không hợp lệ hoặc không tính được (fail closed)."""
 
 
-def _num(x: object, name: str, *, positive: bool = True) -> float:
+def _finite(x: object, name: str) -> float:
     if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)):
         raise GuideError(f"{name}: {x!r} phải là số hữu hạn")
-    v = float(x)
+    try:
+        v = float(x)
+    except OverflowError as exc:
+        raise GuideError(f"{name}: số vượt phạm vi float") from exc
     if not math.isfinite(v):
         raise GuideError(f"{name}: {x!r} không hữu hạn")
+    return v
+
+
+def _num(x: object, name: str, *, positive: bool = True) -> float:
+    v = _finite(x, name)
     if positive and v <= 0.0:
         raise GuideError(f"{name}: {v} phải > 0")
     if not positive and v < 0.0:
@@ -72,10 +80,10 @@ class LipHeight:
     def __post_init__(self) -> None:
         if type(self.for_all) is not bool:
             raise GuideError("lip.for_all phải là bool")
-        if self.local_mm is not None and (
-            type(self.local_mm) not in (float, int) or not math.isfinite(self.local_mm)
-        ):
-            raise GuideError("lip.local_mm phải hữu hạn")
+        if self.local_mm is not None:
+            if type(self.local_mm) not in (float, int):
+                raise GuideError("lip.local_mm phải hữu hạn")
+            _finite(self.local_mm, "lip.local_mm")
         if self.shared_mm is not None:
             _num(self.shared_mm, "lip.shared_mm", positive=False)
         if self.source == "shared" and self.shared_mm is None:
@@ -200,21 +208,50 @@ class DrillKitSpec:
 def check_kit_compatibility(plans: Sequence[ImplantPlan], kit: Optional[DrillKitSpec], *,
                             saved_kit_ref: str, saved_handpiece: HandpiecePreset) -> None:
     """1407eb900 checks kit membership for every implant. No current-kit fallback."""
+    refs = tuple(p.catalog_ref if isinstance(p, ImplantPlan) else None for p in plans)
+    _check_kit_refs(refs, kit, saved_kit_ref, saved_handpiece)
+
+
+def _check_kit_refs(implant_refs: Sequence[Optional[str]], kit: Optional[DrillKitSpec],
+                    saved_kit_ref: Optional[str], saved_handpiece: Optional[HandpiecePreset]) -> None:
     if not isinstance(kit, DrillKitSpec) or not saved_kit_ref or saved_kit_ref != kit.kit_ref:
         raise GuideError("Không tìm thấy đúng kit đã lưu")
     if not isinstance(saved_handpiece, HandpiecePreset) or saved_handpiece != kit.handpiece:
         raise GuideError("Tay khoan hoặc cặp chiều dài không khớp kit đã lưu")
-    if not plans:
+    if not implant_refs:
         raise GuideError("Thiếu implant để kiểm kit")
     refs = set(kit.compatible_implant_refs)
-    for i, plan in enumerate(plans):
-        if not isinstance(plan, ImplantPlan) or plan.catalog_ref not in refs:
+    for i, ref in enumerate(implant_refs):
+        if ref not in refs:
             raise GuideError(f"Kit không tương thích implant[{i}]")
+
+
+def _check_sleeve(spec: SleeveSpec, record: ReviewedSleeve) -> None:
+    if not isinstance(spec, SleeveSpec):
+        raise GuideError("Cần SleeveSpec")
+    dimensions = (spec.inner_diameter_mm, spec.outer_diameter_mm, spec.height_mm, spec.offset_mm)
+    lip = None if spec.lip is None else (spec.lip.diameter_mm, spec.lip.height_mm)
+    if dimensions != record.dimensions or lip != record.lip:
+        raise GuideError(f"Sleeve {record.ref} không khớp plan đã lưu")
+
+
+def check_catalog_drill(review: CatalogReview, plan: ImplantPlan, sleeve: SleeveSpec,
+                        kit: DrillKitSpec) -> ReviewedImplant:
+    """Measure one site against a complete, catalog-verified set of kit slots."""
+    item = review.implant_for(plan)
+    if len(review.sleeves) != len(review.implants):
+        raise GuideError("Số sleeve không khớp plan đã lưu")
+    _check_kit_refs(tuple(i.ref for i in review.implants), kit, review.kit_ref, review.handpiece)
+    for implant, record in zip(review.implants, review.sleeves):
+        # With no pose in the snapshot, indistinguishable implants must agree on sleeve geometry.
+        if implant == item:
+            _check_sleeve(sleeve, record)
+    return item
 
 
 def check_catalog_guide(review: CatalogReview, plans: Sequence[ImplantPlan],
                         sleeves: Sequence[SleeveSpec], kit: Optional[DrillKitSpec]) -> None:
-    """Validate the complete saved plan before manufacturing or drill safety checks."""
+    """Validate every runtime pose and sleeve before manufacturing."""
     if not isinstance(review, CatalogReview):
         raise GuideError("Thiếu đối chiếu catalog")
     review.require_match()
@@ -226,12 +263,7 @@ def check_catalog_guide(review: CatalogReview, plans: Sequence[ImplantPlan],
     if len(sleeves) != len(plans) or len(sleeves) != len(review.sleeves):
         raise GuideError("Số sleeve không khớp plan đã lưu")
     for spec, record in zip(sleeves, review.sleeves):
-        if not isinstance(spec, SleeveSpec):
-            raise GuideError("Cần SleeveSpec")
-        dimensions = (spec.inner_diameter_mm, spec.outer_diameter_mm, spec.height_mm, spec.offset_mm)
-        lip = None if spec.lip is None else (spec.lip.diameter_mm, spec.lip.height_mm)
-        if dimensions != record.dimensions or lip != record.lip:
-            raise GuideError(f"Sleeve {record.ref} không khớp plan đã lưu")
+        _check_sleeve(spec, record)
     check_kit_compatibility(plans, kit, saved_kit_ref=review.kit_ref, saved_handpiece=review.handpiece)
 
 

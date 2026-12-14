@@ -71,7 +71,10 @@ class MultiImplantError(Exception):
 def _num(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise MultiImplantError("%s phải là số thực, nhận %r" % (name, value))
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError as exc:
+        raise MultiImplantError(f"{name}: số vượt phạm vi float") from exc
     if not math.isfinite(v):
         raise MultiImplantError("%s phải hữu hạn, nhận %r" % (name, value))
     return v

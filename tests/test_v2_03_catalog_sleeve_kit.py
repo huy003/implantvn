@@ -170,6 +170,42 @@ def test_kit_checks_every_implant_and_saved_selection_before_cad(tmp_path):
         assert not (tmp_path / "bad").exists()
 
 
+def test_drill_checks_selected_sleeve_and_all_saved_kit_slots():
+    import numpy as np
+
+    from ivn.canal import CanalPath
+    from ivn.safety_link import CanalSafetyConfig, DrillSafetyConfig
+
+    saved, catalog = documents()
+    second = replace(PLAN, catalog_ref="J", platform_lps=(12, 0, 0))
+    sleeve = replace(SLEEVE, offset_mm=4)
+    saved["components"].extend([dict(saved["components"][0], catalog_ref="J"),
+                                dict(saved["components"][2], catalog_ref="T", offset_mm=4)])
+    catalog["items"].append(dict(catalog["items"][0], ref="J"))
+    catalog["components"].append(dict(saved["components"][-1], ref="T"))
+    path = CanalPath(np.array([[-20, 0, 14], [20, 0, 14]], float), 1.0)
+
+    def measure(plan, spec, kit=KIT):
+        cfg = SafetyLinkConfig(canal=CanalSafetyConfig(path, DrillSafetyConfig(spec, kit)),
+                               catalog_review=review_catalog(saved, catalog))
+        return measure_safety(plan, cfg, error_budget_mm=0).metrics
+
+    assert measure(PLAN, SLEEVE)["collision_drill_canal"] is True
+    # Working length 26 minus 8 reaches past z=14, so the axes intersect.
+    assert measure(second, sleeve)["clearance_drill_canal_mm"] == pytest.approx(0 - 2 - 1)
+    with pytest.raises(SafetyLinkError, match="Sleeve T"):
+        measure(second, SLEEVE)
+    with pytest.raises(SafetyLinkError, match=r"implant\[1\]"):
+        measure(PLAN, SLEEVE, replace(KIT, compatible_implant_refs=("I",)))
+    saved["components"][-2]["length_mm"] = math.nextafter(10, 11)
+    with pytest.raises(SafetyLinkError, match="length_mm"):
+        measure(PLAN, SLEEVE)
+    saved["components"][-2]["length_mm"] = 10
+    saved["components"].pop()
+    with pytest.raises(SafetyLinkError, match="sleeve"):
+        measure(PLAN, SLEEVE)
+
+
 def test_physical_flange_and_display_metadata_are_independent():
     from ivn.guide import LipSpec
 

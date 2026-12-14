@@ -11,9 +11,9 @@ from __future__ import annotations
 import json
 import math
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
+from sys import float_info
 from typing import Any
 
 REQUIRED_UNIT = "mm"
@@ -30,6 +30,15 @@ REQUIRED_ITEM_FIELDS: tuple[str, ...] = (
 
 class CatalogError(Exception):
     """Lỗi khi cấu trúc hoặc dữ liệu catalog implant không hợp lệ."""
+
+
+def _positive_finite(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:  # JSON integers can exceed the range of a float.
+        return False
 
 
 @dataclass(frozen=True)
@@ -60,14 +69,9 @@ class CatalogItem:
             _dimension(self.apex_diameter_mm, "apex_diameter_mm")
         for field_name in ("diameter_mm", "length_mm"):
             value = getattr(self, field_name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value <= 0
-            ):
+            if not _positive_finite(value):
                 raise CatalogError(
-                    f"Trường '{field_name}' phải là số thực hữu hạn > 0 (mm), nhận {value!r}"
+                    f"Trường '{field_name}' phải là số thực hữu hạn > 0 (mm)"
                 )
             object.__setattr__(self, field_name, float(value))
 
@@ -158,8 +162,15 @@ def _identifier(value: Any) -> bool:
     return isinstance(value, str) and bool(value) and value == value.strip()
 
 
+class _DimensionOverflow(CatalogError):
+    """Reject unreadable numbers even where ordinary mismatches are reportable."""
+
+
 def _dimension(value: Any, field: str) -> None:
-    if type(value) not in (int, float) or abs(value) > sys.float_info.max or not math.isfinite(value):
+    # Compare before conversion, even for integers that would round down to max.
+    if type(value) is int and abs(value) > float_info.max:
+        raise _DimensionOverflow(f"{field}: số vượt phạm vi float")
+    if type(value) not in (int, float) or not math.isfinite(value):
         raise CatalogError(f"{field}: cần số hữu hạn")
     if field in ("angle_deg", "offset_mm"):
         return
@@ -274,6 +285,8 @@ def _equal_dimension(old: Any, new: Any, field: str) -> bool:
     try:
         _dimension(old, field)
         _dimension(new, field)
+    except _DimensionOverflow:
+        raise
     except CatalogError:
         return False
     return old == new
@@ -362,6 +375,8 @@ def review_catalog(plan: dict, catalog: dict) -> CatalogReview:
             handpiece = HandpiecePreset(**plan.get("handpiece", {}))
             if handpiece.kit_ref != plan.get("kit_ref"):
                 raise CatalogError("Sai kit")
+        except _DimensionOverflow:
+            raise
         except (TypeError, CatalogError):
             problems.append(CatalogDifference(None, "plan", None, "handpiece", plan.get("handpiece"), None))
     return CatalogReview(version, tuple(problems), tuple(implants), tuple(sleeves), plan.get("kit_ref"), handpiece)
