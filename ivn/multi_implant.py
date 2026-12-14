@@ -18,10 +18,19 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import combinations, product
 from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+from ivn import frames
+from ivn.catalog import CatalogReview
+from ivn.decision.model import ImplantPlan
+from ivn.fdi_assign import _arch_index
+from ivn.guide import (
+    DrillDepth, DrillKitSpec, SleeveSpec, check_catalog_guide, drill_depth_mm, place_sleeve,
+)
 
 __all__ = [
     "CONTACT_TOL_MM",
@@ -34,6 +43,10 @@ __all__ = [
     "implant_surface_distance_mm",
     "inter_axis_angle_deg",
     "check_implant_pairs",
+    "ImplantSite",
+    "GuidePair",
+    "CommonPathCheck",
+    "check_common_insertion_path",
     "VIOLATION_TOO_CLOSE",
     "VIOLATION_OVERLAP",
     "VIOLATION_ANGLE_EXCEEDED",
@@ -571,3 +584,133 @@ def check_implant_pairs(
                 )
             )
     return out
+
+
+@dataclass(frozen=True)
+class ImplantSite:
+    """One saved implant and the maximum correction from its axis to the common path."""
+
+    site_fdi: int
+    plan: ImplantPlan
+    sleeve: SleeveSpec
+    max_abutment_angle_deg: float
+
+    def __post_init__(self):
+        _arch_index(self.site_fdi, "FDI")
+        if not isinstance(self.plan, ImplantPlan) or not isinstance(self.sleeve, SleeveSpec):
+            raise MultiImplantError("ImplantPlan and SleeveSpec required")
+        if _threshold(self.max_abutment_angle_deg, "max_abutment_angle_deg") >= 90:
+            raise MultiImplantError("Abutment correction must be less than 90 degrees")
+
+
+@dataclass(frozen=True)
+class GuidePair:
+    """Distances between platform centres, finite centre lines and actual outer solids."""
+
+    implant: PairCheckResult
+    platform_distance_mm: float
+    center_distance_mm: float
+    sleeve: SurfaceDistanceResult
+    violations: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CommonPathCheck:
+    """Static axis and sleeve compatibility only. Does not certify guide seating on tissue."""
+
+    jaw: str
+    insertion_axis_lps: Tuple[float, float, float]
+    deviations_deg: Tuple[float, ...]
+    drill_depths: Tuple[DrillDepth, ...]
+    pairs: Tuple[GuidePair, ...]
+    violations: Tuple[str, ...]
+    status: str = field(default="ESTIMATED", init=False)
+    requires_doctor_confirmation: bool = field(default=True, init=False)
+
+    @property
+    def compatible(self) -> bool:
+        return not self.violations
+
+    @property
+    def min_center_distance_mm(self) -> float:
+        return min(p.center_distance_mm for p in self.pairs)
+
+    @property
+    def min_surface_distance_mm(self) -> float:
+        return min(p.implant.surface_distance_mm for p in self.pairs)
+
+
+def _sleeve_solids(site: ImplantSite) -> List[ImplantSolid]:
+    """Conservative outer envelopes. The bore is reserved for the tool, including at the lip."""
+    p = place_sleeve(site.plan, site.sleeve)
+    spec = p.sleeve
+    label = str(site.site_fdi)
+    solids = [ImplantSolid.cylinder(label, p.top_center_lps, p.axis_lps,
+                                    spec.height_mm, spec.outer_diameter_mm)]
+    if spec.lip is not None:
+        solids.append(ImplantSolid.cylinder(label, p.reference_point_lps, p.axis_lps,
+                                            spec.lip.height_mm, spec.lip.diameter_mm))
+    return solids
+
+
+def check_common_insertion_path(
+    sites: Sequence[ImplantSite], *, insertion_pose_lps: np.ndarray,
+    catalog_review: CatalogReview, kit: DrillKitSpec,
+    min_surface_distance_mm: float, max_axis_angle_deg: float, min_sleeve_gap_mm: float,
+) -> CommonPathCheck:
+    """Check every pair and every directed axis, including distant and reversed axes.
+
+    Column +Z of the supplied rigid frame is the proposed direction of insertion
+    (platform to apex). It is independent of the implants, so even a whole group
+    pointing the wrong way cannot pass by defining its own average as the path.
+    The saved catalog order binds the sites, sleeves and drill lengths.
+    """
+    if not 2 <= len(sites) <= 6 or not all(isinstance(s, ImplantSite) for s in sites):
+        raise MultiImplantError("Expected 2–6 implant sites")
+    jaws = {_arch_index(s.site_fdi, "FDI") // 16 for s in sites}
+    if len(jaws) != 1 or len({s.site_fdi for s in sites}) != len(sites):
+        raise MultiImplantError("Expected distinct FDI sites on one arch")
+    if np.iscomplexobj(insertion_pose_lps):
+        raise MultiImplantError("Invalid insertion pose")
+    frames.assert_rigid(insertion_pose_lps, name="insertion_pose_lps")
+    axis = _unit(np.asarray(insertion_pose_lps)[:3, 2], "insertion_axis_lps")
+    sleeve_gap = _threshold(min_sleeve_gap_mm, "min_sleeve_gap_mm")
+    if _threshold(max_axis_angle_deg, "max_axis_angle_deg") > 180:
+        raise MultiImplantError("Expected a divergence limit in [0, 180]")
+    check_catalog_guide(catalog_review, [s.plan for s in sites], [s.sleeve for s in sites], kit)
+    solids, sleeves, depths, deviations, violations = [], [], [], [], []
+    for site, item in zip(sites, catalog_review.implants):
+        depth = drill_depth_mm(site.plan, site.sleeve, kit)
+        if depth.selected_drill_length_mm is None or depth.selected_drill_length_mm < depth.total_mm:
+            raise MultiImplantError(f"R{site.site_fdi}: no suitable drill length")
+        depths.append(depth)
+        _size(item.apex_diameter_mm, "apex_diameter_mm")
+        solid = ImplantSolid.from_plan(site.plan, str(site.site_fdi), catalog_item=item)
+        solids.append(solid)
+        sleeves.append(_sleeve_solids(site))
+        dot = float(axis @ solid.axis_lps)
+        angle = math.degrees(math.atan2(np.linalg.norm(np.cross(axis, solid.axis_lps)), dot))
+        deviations.append(angle)
+        if dot <= 0:
+            violations.append(f"R{site.site_fdi}:reversed_axis")
+        if angle > site.max_abutment_angle_deg:
+            violations.append(f"R{site.site_fdi}:abutment_limit")
+
+    checked = check_implant_pairs(solids, min_surface_distance_mm=min_surface_distance_mm,
+                                  max_axis_angle_deg=max_axis_angle_deg)
+    pairs = []
+    for (i, j), pair in zip(combinations(range(len(sites)), 2), checked):
+        a, b = sites[i].plan, sites[j].plan
+        pa, pb = np.asarray(a.platform_lps), np.asarray(b.platform_lps)
+        center = _seg_seg_dist(pa, np.asarray(a.apex_lps), pb, np.asarray(b.apex_lps))
+        sleeve = min((implant_surface_distance_mm(x, y) for x, y in product(sleeves[i], sleeves[j])),
+                     key=lambda d: d.distance_mm)
+        reasons = list(pair.violations)
+        if sleeve.overlap:
+            reasons.append("sleeve_collision")
+        elif sleeve.distance_mm < sleeve_gap:
+            reasons.append("sleeve_clearance")
+        violations.extend(f"R{pair.id_a}/R{pair.id_b}:{reason}" for reason in reasons)
+        pairs.append(GuidePair(pair, float(np.linalg.norm(pa - pb)), center, sleeve, tuple(reasons)))
+    return CommonPathCheck("upper" if jaws == {0} else "lower", tuple(axis), tuple(deviations),
+                           tuple(depths), tuple(pairs), tuple(violations))
