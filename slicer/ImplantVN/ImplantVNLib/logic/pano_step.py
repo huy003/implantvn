@@ -29,7 +29,8 @@ import numpy as np
 import ivn.decision.model as _decision_model
 from ivn.fdi_assign import FdiAssignConfig
 from ivn.frames import ras_to_lps_points
-from ivn.geom.dicom_io import Volume
+from ivn.geom.dicom_io import DISPLAY_RANGE, Volume
+from ivn.planner import suggest_ct_site
 from ivn.pano import (
     ArchCurve,
     FdiNumberingResult,
@@ -39,6 +40,7 @@ from ivn.pano import (
     PanoError,
     PanoramicResult,
     assign_fdi_numbers,
+    compare_arch_control,
     fit_arch_curve,
     render_panoramic,
     validate_pano_fdi_detections,
@@ -449,6 +451,8 @@ def _build_state(
     arch_curve: Optional[ArchCurve],
     panoramic: Optional[PanoramicResult],
     fdi_result: FdiNumberingResult,
+    comparison: Optional[dict] = None,
+    ct_teeth: Optional[Sequence[FdiToothDetection]] = None,
 ) -> PanoStepState:
     _assert_draft_ai_only(arch_curve, panoramic, fdi_result)
 
@@ -464,12 +468,27 @@ def _build_state(
     # Never auto-pick when manual selection is required; never auto-confirm in any case.
     selected = None if requires_manual else suggested
     base_warning = _build_manual_selection_warning(fdi_result, requires_manual)
+    meta = _build_pano_metadata(arch_curve, panoramic, fdi_result)
+    if comparison is not None:
+        meta["arch_comparison"] = comparison
+    if (suggested is not None and fdi_result.pano_source == "cbct_reconstruction"
+            and not fdi_result.duplicate_fdi and not fdi_result.anatomy_order_violation
+            and not fdi_result.partial_fov_suspected):
+        # Keep input order for external labels. Never let sorting repair a reversed CT list.
+        detections = fdi_result.detections if ct_teeth is None else ct_teeth
+        jaw = [d for d in detections if (d.fdi < 30) == (suggested < 30)]
+        meta["ct_site"] = suggest_ct_site(suggested, jaw)
+        if ct_teeth is not None and meta["ct_site"]["center_lps"] is None:
+            suggested = selected = None
+            requires_manual = True
+            step_status = "needs_manual_selection"
+            base_warning = "Nhãn CT hoặc bề rộng khe chưa đủ rõ. Bác sĩ cần chọn thủ công (needs_manual_selection)."
 
     return PanoStepState(
         arch_curve=arch_curve,
         panoramic=panoramic,
         pano_image=panoramic.image if panoramic is not None else None,
-        pano_metadata=_build_pano_metadata(arch_curve, panoramic, fdi_result),
+        pano_metadata=meta,
         fdi_result=fdi_result,
         fdi_table_rows=_build_fdi_table_rows(fdi_result.detections),
         third_molar_absent_info=tuple(int(x) for x in fdi_result.third_molar_absent_info),
@@ -557,6 +576,8 @@ class PanoStepPresenter:
             arch_curve=arch_curve,
             panoramic=panoramic,
             fdi_result=fdi_result,
+            comparison=compare_arch_control(volume, control_points_lps)
+            if pano_source == "cbct_reconstruction" and len(control_points_lps) >= 3 else None,
         )
         return self._state
 
@@ -614,6 +635,7 @@ class PanoStepPresenter:
             arch_curve=arch,
             panoramic=panoramic,
             fdi_result=fdi_result,
+            ct_teeth=detections,
         )
         return self._state
 
@@ -682,11 +704,13 @@ class PanoStepWidget:
         *,
         reviewer_provider: Optional[Callable[[], str]] = None,
         reviewers_path: Optional[Union[Path, str]] = None,
+        display_node: Any = None,
     ) -> None:
         self.presenter = presenter
         self.parent = parent
         self._reviewer_provider = reviewer_provider
         self._reviewers_path = reviewers_path
+        self._display_node = display_node
         self._pending_error_text: str = ""
         self.widget: Any = None
         self._width_warning_label: Any = None
@@ -727,6 +751,21 @@ class PanoStepWidget:
         self._summary_label.setWordWrap(True)
         layout.addWidget(self._summary_label)
 
+        if self._display_node is not None:
+            # The caller owns the binding. Never pick an arbitrary scene volume.
+            row = qt.QHBoxLayout()
+            self._level = qt.QSpinBox()
+            self._level.setRange(*DISPLAY_RANGE)
+            self._level.setValue(round(self._display_node.GetLevel()))
+            self._window = qt.QSpinBox()
+            self._window.setRange(0, DISPLAY_RANGE[1] - DISPLAY_RANGE[0])
+            self._window.setValue(round(self._display_node.GetWindow()))
+            self._window_button = qt.QPushButton("Áp dụng cửa sổ CBCT")
+            self._window_button.clicked.connect(self._apply_window)
+            for item in (qt.QLabel("Tâm"), self._level, qt.QLabel("Độ rộng"), self._window, self._window_button):
+                row.addWidget(item)
+            layout.addLayout(row)
+
         self._fdi_table = qt.QTableWidget()
         self._fdi_table.setColumnCount(6)
         self._fdi_table.setHorizontalHeaderLabels(
@@ -753,6 +792,28 @@ class PanoStepWidget:
         layout.addWidget(self._status_label)
 
         self.widget = root
+
+    def dispose(self) -> None:
+        """Disconnect PythonQt callbacks before the owning scene is released."""
+        if self.widget is None:
+            return
+        self._confirm_btn.clicked.disconnect(self._on_confirm_clicked)
+        if self._display_node is not None:
+            self._window_button.clicked.disconnect(self._apply_window)
+            self._display_node = None
+        self.widget.close()
+        self.widget.deleteLater()
+        self.widget = None
+
+    def _apply_window(self) -> None:
+        from .layers import apply_density_window
+        result = apply_density_window(self._display_node, center=self._level.value, width=self._window.value)
+        lo, hi = result.bounds
+        if lo == hi:
+            self._status_label.setText("Hai biên trùng nhau, giữ nguyên hiển thị.")
+            return
+        self._window.setValue(hi - lo)
+        self._status_label.setText(f"Chỉ đổi hiển thị CBCT từ {lo} đến {hi}.")
 
     def _on_confirm_clicked(self) -> None:
         if not _HAS_QT or self._fdi_combo is None:
@@ -791,9 +852,21 @@ class PanoStepWidget:
             cands = ", ".join(str(c.fdi) for c in st.missing_site_candidates) or "không có"
             m3 = ", ".join(str(x) for x in st.third_molar_absent_info) or "không có"
             confirmed = str(st.confirmed_target_fdi) if st.confirmed_target_fdi is not None else "chưa xác nhận"
+            note = ""
+            comparison = st.pano_metadata.get("arch_comparison")
+            if comparison:
+                distances = []
+                for key, label in (("median", "trung vị"), ("mip", "tâm MIP")):
+                    mm = comparison[f"{key}_to_manual_mm"]
+                    distances.append(f"{label} {mm:.2f} mm" if mm is not None else f"{label} chưa rõ")
+                note = "\nESTIMATED · So với mốc tay: " + ", ".join(distances) + ". Chưa xác minh hiệu chuẩn."
+            site = st.pano_metadata.get("ct_site")
+            if site:
+                message = "có gợi ý, cần kiểm tra" if site["center_lps"] else "mơ hồ, không tự đặt"
+                note += f"\nESTIMATED · Vị trí CT {message}. Bảng bề rộng chưa xác minh theo hàm."
             self._summary_label.setText(
                 f"Ứng viên mất răng: {cands} | Răng khôn vắng (không gợi ý): {m3} | "
-                f"Đã xác nhận: {confirmed} | Trạng thái: {st.review_status}"
+                f"Đã xác nhận: {confirmed} | Trạng thái: {st.review_status}{note}"
             )
 
         if self._fdi_table is not None:

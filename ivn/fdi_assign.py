@@ -50,6 +50,8 @@ __all__ = [
     "ImplantLabelResult",
     "assign_implant_label",
     "tooth_neighbors",
+    "estimate_missing_teeth",
+    "ct_gap_neighbors",
 ]
 
 #: thu tu cot cua vector xac suat 32 lop (FDI), tuy chon dau vao
@@ -139,6 +141,69 @@ def tooth_neighbors(number: int, *, system: str) -> Tuple[Tuple[int, ...], Tuple
         return tuple(arch[j] for j in (i - gap, i + gap) if j // 16 == i // 16)
 
     return at_gap(1), at_gap(2)
+
+
+# R11 / EXE!14143d420. The table addresses are known, the jaw selector is not.
+_OBSERVED_WIDTHS = {
+    "A": (8.5, 6.5, 7.5, 6.6, 6.3, 9.9, 8.5, 8.5),
+    "B": (5.2, 5.6, 6.6, 6.7, 6.7, 10.7, 9.0, 9.0),
+}
+
+
+def estimate_missing_teeth(site_fdi: int, gap_mm: float, *, width_mm: Optional[float] = None,
+                           width_source: Optional[str] = None) -> dict:
+    """Compare a free span (not centre spacing) with the width of one slot.
+
+    No jaw is assigned to either observed table. Only a supplied, sourced
+    width can resolve a disagreement. Two is the upper *bin*, not a diagnosis.
+    """
+    _arch_index(site_fdi, "FDI")
+    gap = _fin(gap_mm, "gap_mm")
+    if gap <= 0:
+        raise FdiAssignError("gap_mm must be positive")
+    result = dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
+                  preset_source="bsr_observed", site_fdi=int(site_fdi), gap_mm=gap, count=None,
+                  warning="unverified_table_jaw", width_source=None)
+    slot = int(site_fdi) % 10
+    if slot < 2:
+        return dict(result, warning="unsupported_slot")
+    if width_mm is None:
+        counts = {k: 1 if gap <= 1.4 * widths[slot - 1] else 2
+                  for k, widths in _OBSERVED_WIDTHS.items()}
+        return dict(result, table_counts=counts,
+                    count=counts["A"] if counts["A"] == counts["B"] else None)
+    width = _fin(width_mm, "width_mm")
+    if width <= 0:
+        raise FdiAssignError("width_mm must be positive")
+    if not isinstance(width_source, str) or width_source.strip().lower() in ("", "unknown", "unverified"):
+        return dict(result, warning="missing_width_source")
+    return dict(result, width_mm=width, width_source=width_source.strip(),
+                count=1 if gap <= 1.4 * width else 2, warning=None)
+
+
+def ct_gap_neighbors(site_fdi: int, labels: Sequence[int], s_mm: Sequence[float]) -> Optional[Tuple[int, int]]:
+    """Indices bracketing exactly one absent slot, in CT right-to-left order."""
+    idx = _arch_index(site_fdi, "FDI")
+    if len(labels) < 2 or len(labels) != len(s_mm) or site_fdi % 10 == 8:
+        return None
+    # Universal order runs in the opposite direction on the mandible.
+    order = _ARCH_FDI[:16] if idx < 16 else _ARCH_FDI[16:][::-1]
+    try:
+        if any(_arch_index(label, "FDI") // 16 != idx // 16 for label in labels):
+            return None
+        ranks = [order.index(label) for label in labels]
+        positions = [_fin(x, "s_mm") for x in s_mm]
+    except FdiAssignError:
+        return None
+    if (site_fdi in labels
+            or any(a >= b for a, b in zip(ranks, ranks[1:]))
+            or any(a >= b for a, b in zip(positions, positions[1:]))):
+        return None
+    target = order.index(site_fdi)
+    for i, (left, right) in enumerate(zip(ranks, ranks[1:])):
+        if left == target - 1 and right == target + 1:
+            return i, i + 1
+    return None
 
 
 @dataclass(frozen=True)

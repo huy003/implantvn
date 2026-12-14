@@ -54,10 +54,10 @@ from .plan_refine import (
     safety_guard_ok,
     select_seed_candidates,
 )
-from .planner import PlannerInput, plan_with_diagnostics
+from .planner import PlannerInput, plan_with_diagnostics, suggest_ridge_center
 from .vns_refine import METHOD_BSR as REFINE_METHOD_BSR
 from .vns_refine import METHOD_IVN as REFINE_METHOD_IVN
-from .vns_refine import BsrVnsConfig, VnsConfig, refine_candidates_vns
+from .vns_refine import BsrVnsConfig, VnsConfig, refine_candidates_vns, compare_inclinations
 
 PLAN_DEFAULT_VERSION = "A11-12-1"
 PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
@@ -402,6 +402,20 @@ def plan_default(
                                 vns_override, refine_config)
     prov["catalog_select"] = cat_info
     prov["refine"] = ref_info
+    # R15 EXE!1406d5470 sets +2e1. R11 is a separate comparison after
+    # selection and safety checks. Neither centering nor grey cost adds a pose.
+    ridge = suggest_ridge_center(pi2.volume, pi2.masks.bone, pi2.prosthetic,
+                                 affine_tol=pi2.config.measurement.affine_tol)
+    center = ridge["center_lps"]
+    prov["r11_comparison"] = {
+        "ui_method": refine_method, "applied": False, "ridge": ridge,
+        "inclination": compare_inclinations(pi2.volume, pi2.prosthetic, pi2.config.search_grid, center)
+        if center is not None else None,
+        "ui_center_distances_mm": [
+            {"candidate_id": c.id, "distance_mm": math.dist(c.plan.platform_lps, center)}
+            for c in refined if center is not None
+        ],
+    }
     prov["total_seconds"] = round(time.perf_counter() - t_all, 3)
     # JSON-an toàn (provenance đi vào bundle/meta.json)
     prov = json.loads(json.dumps(prov, allow_nan=False, default=_json_default))
@@ -438,6 +452,13 @@ def provenance_summary_vi(prov: Optional[Dict[str, Any]]) -> List[str]:
         )
     else:
         lines.append(f"Tinh chỉnh ({ref.get('method', '?')}): {ref.get('status', 'UNKNOWN')}")
+    comparison = prov.get("r11_comparison")
+    if comparison:
+        offset = comparison["ridge"]["offset_mm"]
+        angle = (comparison["inclination"] or {}).get("angle_deg")
+        shift = "chưa đủ hai giao" if offset is None else f"dịch ngoài–trong {offset:+.2f} mm"
+        tilt = "chưa rõ góc" if angle is None else f"nghiêng {angle:g}°"
+        lines.append(f"R11 ESTIMATED · {shift}, {tilt}. Phụ thuộc gain, chưa áp dụng. Bác sĩ cần kiểm tra.")
     lines.append(f"Nhãn: {prov.get('label', LABEL)}")
     return lines
 

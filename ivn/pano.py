@@ -112,6 +112,8 @@ __all__ = [
     "fit_arch_curve",
     "render_panoramic",
     "validate_pano_fdi_detections",
+    "scan_arch_median",
+    "compare_arch_control",
 ]
 
 # --- Private anatomical & numerical constants (NOT clinical thresholds) ----
@@ -782,6 +784,93 @@ def _validate_control_points(
     if not np.all(np.isfinite(pts)):
         raise PanoError("control_points_lps: contains NaN or Inf values")
     return pts
+
+
+def scan_arch_median(image: np.ndarray, start_xy, end_xy) -> tuple[float, float] | None:
+    """R31-02, EXE!140d4e2d0. Half-open line in a native signed 16-bit slice."""
+    if not isinstance(image, np.ndarray) or image.ndim != 2 or image.dtype != np.int16:
+        raise PanoError("expected an int16 [y,x] slice")
+    for point in (start_xy, end_xy):
+        if len(point) != 2 or any(isinstance(x, bool) or not isinstance(x, (int, np.integer))
+                                  or not -(2**31) <= x < 2**31 for x in point):
+            raise PanoError("line endpoints must be integer xy pairs")
+    x, y = map(int, start_xy)
+    u, v = map(int, end_xy)
+    along_x = abs(u-x) > abs(v-y)
+    a, b, size = (x, u, image.shape[1]) if along_x else (y, v, image.shape[0])
+    # Bound the scan before allocation, even with off-image endpoints.
+    if a < b:
+        major = np.arange(max(a, 0), min(b, size))
+    else:
+        major = np.arange(min(a, size - 1), max(b, -1), -1)
+    if not len(major):
+        return None
+    if v < y:
+        x, y, u, v = u, v, x, y
+    offset, span = (x, u-x) if along_x else (y, v-y)
+    base, rise = (y, v-y) if along_x else (x, u-x)
+    minor = base + ((major - offset).astype(np.float32) * np.float32(rise) / np.float32(span)).astype(np.int64)
+    i, j = (major, minor) if along_x else (minor, major)
+    valid = (i >= 0) & (i < image.shape[1]) & (j >= 0) & (j < image.shape[0])
+    i, j = i[valid], j[valid]
+    samples = image[j, i]
+    good = samples > (527 if along_x else 749)
+    if not good.any():
+        return None
+    vals = samples[good].astype(np.float64)
+    mu = int(vals.mean())
+    sigma = float(np.sqrt(np.float32(np.mean((vals - mu) ** 2))))
+    if sigma < 30:
+        return None
+    keep = vals >= mu + 0.1 * sigma
+    if not keep.any():
+        return None
+    return float(np.median(i[good][keep])), float(np.median(j[good][keep]))
+
+
+def compare_arch_control(volume: Volume, control_points_lps) -> dict:
+    """Compare the middle manual control with a native-plane scan and OSS slab MIP.
+
+    The scan runs normal to the local tangent in physical slice coordinates.
+    Preserve all manual controls and never reinterpret arbitrary grey values as HU.
+    """
+    data, _, spacing = _validate_volume(volume)
+    points = _validate_control_points(control_points_lps, 3)
+    _check_points_in_volume_fov(points, np.linalg.inv(volume.affine), data.shape, label="control_points_lps")
+    ijk = volume.lps_to_index(points)
+    mid = len(points) // 2
+    k = int(round(ijk[mid, 2]))
+    nz, ny, nx = data.shape
+    sx, sy, sz = spacing
+    half = int(math.floor(6 / sz + 0.5))  # archDetect.ts, comparison only
+    mip = data[max(0, k-half):min(nz, k+half+1)].max(axis=0)
+    report = dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
+                  preset_source="bsr_observed", calibration_source="native_int16" if data.dtype == np.int16
+                  else "volume_grey_exact_int16", warning="unverified_bsr_calibration",
+                  manual_lps=points[mid].tolist(), median_lps=None, mip_lps=None,
+                  median_to_manual_mm=None, mip_to_manual_mm=None)
+    if not np.isfinite(mip).all():
+        return dict(report, reason="invalid_slab")
+    rows, cols = np.nonzero(mip > 400)
+    if min(nx, ny) >= 4 and len(rows) >= max(50, 0.002 * nx * ny):
+        centroid = volume.index_to_lps(np.array([cols.mean(), rows.mean(), k]))[0]
+        report.update(mip_lps=centroid.tolist(), mip_to_manual_mm=math.dist(centroid, points[mid]))
+    plane = data[k]
+    if (not np.isfinite(plane).all() or plane.min() < -32768 or plane.max() > 32767
+            or (plane.dtype.kind == "f" and not np.array_equal(plane, np.trunc(plane)))):
+        return dict(report, calibration_source="unsupported_volume_grey", reason="not_exact_int16")
+    dx, dy = (ijk[mid+1, :2] - ijk[mid-1, :2]) * [sx, sy]
+    normal = np.array([-dy / sx, dx / sy])
+    scale = np.max(np.abs(normal))
+    if not scale:
+        return dict(report, reason="undefined_normal")
+    extent = normal / scale * max(nx, ny)
+    a, b = np.rint(ijk[mid, :2] + np.array([-extent, extent])).astype(np.int64)
+    median = scan_arch_median(plane.astype(np.int16, copy=False), a, b)
+    if median is None:
+        return dict(report, reason="no_supported_samples")
+    point = volume.index_to_lps(np.array([*median, k]))[0]
+    return dict(report, median_lps=point.tolist(), median_to_manual_mm=math.dist(point, points[mid]))
 
 
 def _cross2d(a: np.ndarray, b: np.ndarray) -> float:

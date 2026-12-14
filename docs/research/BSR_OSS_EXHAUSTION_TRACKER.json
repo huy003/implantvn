@@ -616,7 +616,11 @@
         "oss": [
           "opensource/dentistry-implant-planner/dentistry/ridge.py"
         ],
-        "action": "Thử căn giữa sống hàm bằng hai tia và giới hạn xương trên sống đối xứng, lệch, thiếu một giao. Chỉ thêm ứng viên sau so sánh với nhánh UI của R15-AUTOPLAN-UI-BRANCH."
+        "action": "Thử căn giữa sống hàm bằng hai tia và giới hạn xương trên sống đối xứng, lệch, thiếu một giao. Chỉ thêm ứng viên sau so sánh với nhánh UI của R15-AUTOPLAN-UI-BRANCH.",
+        "implementation": "suggest_ridge_center đo biên voxel của mask xương theo hai tia BL từ 1,5 đến 2,5 mm. Chỉ giữ cặp trong [0,5, 10) mm. plan_default so với nhánh UI VNS sau safety_guard_ok, không thêm pose.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-12_DONE.md",
+        "tests": "tests/test_v2_12_autoplan_interaction.py",
+        "independent_review": "pending"
       },
       {
         "id": "R11-AUTOPLAN-INCLINATION",
@@ -632,7 +636,11 @@
         "oss": [
           "opensource/dentistry-implant-planner/dentistry/ridge.py"
         ],
-        "action": "Đối chiếu góc theo profile dọc trục với gradient đã biết. Xác minh thứ tự cửa sổ độ sâu và độ nhạy với gain trước khi dùng."
+        "action": "Đối chiếu góc theo profile dọc trục với gradient đã biết. Xác minh thứ tự cửa sổ độ sâu và độ nhạy với gain trước khi dùng.",
+        "implementation": "compare_inclinations trên lưới góc hiện hành, đĩa Gauss, cửa sổ 10 mm từ mẫu đạt 1 và hồi quy sau làm trơn. Chi phí phụ thuộc gain chỉ để so sánh ESTIMATED, tách khỏi K15.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-12_DONE.md",
+        "tests": "tests/test_v2_12_autoplan_interaction.py",
+        "independent_review": "pending"
       },
       {
         "id": "R11-MISSING-TEETH-COUNT",
@@ -648,7 +656,11 @@
         "oss": [
           "opensource/dentistry-implant-planner/dentistry/arch.py"
         ],
-        "action": "Ước lượng số vị trí trống từ khoảng cách và bề rộng. Thử mất liền kề, đổi hàm và bảng chưa rõ nguồn. Hiện mơ hồ."
+        "action": "Ước lượng số vị trí trống từ khoảng cách và bề rộng. Thử mất liền kề, đổi hàm và bảng chưa rõ nguồn. Hiện mơ hồ.",
+        "implementation": "estimate_missing_teeth so khe trống với 1,4 lần bề rộng. Bảng A/B chưa xác minh theo hàm, ghi cả hai và cảnh báo, không chọn nếu bất đồng. Hỗ trợ chiều rộng có nguồn.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-12_DONE.md",
+        "tests": "tests/test_v2_12_autoplan_interaction.py",
+        "independent_review": "pending"
       },
       {
         "id": "R11-CROWN-SIZE-GUARD",
@@ -716,7 +728,11 @@
         "oss": [
           "opensource/dentistry-implant-planner/dentistry/arch.py"
         ],
-        "action": "Chỉ gợi ý vị trí từ răng CT khi đủ nhãn cùng hàm. Thử nhãn trùng, danh sách rỗng và đảo thứ tự. Không tự đặt khi mơ hồ."
+        "action": "Chỉ gợi ý vị trí từ răng CT khi đủ nhãn cùng hàm. Thử nhãn trùng, danh sách rỗng và đảo thứ tự. Không tự đặt khi mơ hồ.",
+        "implementation": "ct_gap_neighbors và suggest_ct_site cần hai răng kề đúng thứ tự và cùng hàm. PanoStepPresenter tách tâm gợi ý ESTIMATED khỏi xác nhận, không đặt implant khi thiếu nhãn.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-12_DONE.md",
+        "tests": "tests/test_v2_12_autoplan_interaction.py",
+        "independent_review": "pending"
       },
       {
         "id": "R11-DICOM-GANTRY-TILT",
@@ -1518,7 +1534,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-mesh/src/region.rs"
         ],
-        "action": "Thử chọn vùng bằng BFS theo bán kính và loại mặt sau trên hai lá gần nhau. So với vùng liên thông và kiểm ID biên trước chỉnh."
+        "action": "Thử chọn vùng bằng BFS theo bán kính và loại mặt sau trên hai lá gần nhau. So với vùng liên thông và kiểm ID biên trước chỉnh.",
+        "implementation": "brush_region lan theo nửa cạnh từ mặt chọn, kiểm mặt sau, bán kính mở và ID gốc. Kiểm đa tạp toàn vành lân cận đỉnh chọn, cô lập lá gần.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-12_DONE.md",
+        "tests": "tests/test_v2_12_autoplan_interaction.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-22-01",
@@ -1570,7 +1590,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-design/src/contacts.rs"
         ],
-        "action": "Thử biến dạng cục bộ cos²(πt/2), t=d²/R², tâm 1 và biên 0. Khóa ngoài vùng, đo lại thành và tự giao. Không gán hệ số +1a0h chưa rõ."
+        "action": "Thử biến dạng cục bộ cos²(πt/2), t=d²/R², tâm 1 và biên 0. Khóa ngoài vùng, đo lại thành và tự giao. Không gán hệ số +1a0h chưa rõ.",
+        "implementation": "local_brush_deform dùng cos²(πd²/2R²), hướng chung và độ dịch mm tường minh. preview_guide_brush đo lại W-1..4, topology và tự giao, không suy hệ số +1a0h. Với hai tam giác chung một đỉnh, kiểm định thức hữu tỉ để loại báo giả khi hai đỉnh còn lại nằm cùng phía nghiêm ngặt của mặt phẳng kia.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-12_DONE.md",
+        "tests": "tests/test_v2_12_autoplan_interaction.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-23-01",
@@ -1857,7 +1881,11 @@
         "oss": [
           "opensource/Dental-CBCT-Viewer/src/core/archDetect.ts"
         ],
-        "action": "So trung vị từng trục của mẫu int16 (>527 khi trị tuyệt đối dx lớn hơn trị tuyệt đối dy, còn lại >749, giữ v≥μ+0,1σ) với tâm MIP và điểm nhập tay. Thử đổi hướng tại đường chéo, gain, σ=30 và mẫu rỗng. Ghi nguồn hiệu chuẩn."
+        "action": "So trung vị từng trục của mẫu int16 (>527 khi trị tuyệt đối dx lớn hơn trị tuyệt đối dy, còn lại >749, giữ v≥μ+0,1σ) với tâm MIP và điểm nhập tay. Thử đổi hướng tại đường chéo, gain, σ=30 và mẫu rỗng. Ghi nguồn hiệu chuẩn.",
+        "implementation": "scan_arch_median trên đường nửa mở int16 và compare_arch_control đối chiếu tâm MIP cùng mốc nhập tay. Ghi nguồn, giữ cảnh báo chưa xác minh hiệu chuẩn. Không đổi cung hay FDI.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-12_DONE.md",
+        "tests": "tests/test_v2_12_autoplan_interaction.py",
+        "independent_review": "pending"
       },
       {
         "id": "R31-03",
@@ -1890,7 +1918,11 @@
         "oss": [
           "opensource/Dental-CBCT-Viewer/src/core/volume3DPreset.ts"
         ],
-        "action": "Đối chiếu thu hẹp cửa sổ ở hai biên trên Slicer. Kiểm width=0 và tâm sát biên. So hash voxel và phép đo trước/sau, chỉ đổi hiển thị."
+        "action": "Đối chiếu thu hẹp cửa sổ ở hai biên trên Slicer. Kiểm width=0 và tâm sát biên. So hash voxel và phép đo trước/sau, chỉ đổi hiển thị.",
+        "implementation": "density_window thu hẹp đối xứng ở hai biên, dải rỗng giữ hiển thị cũ. PanoStepWidget gọi apply_density_window trên nút hiển thị MRML, không đổi voxel.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-12_DONE.md",
+        "tests": "tests/test_v2_12_autoplan_interaction.py",
+        "independent_review": "pending"
       },
       {
         "id": "R32-02",
