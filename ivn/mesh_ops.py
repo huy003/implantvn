@@ -43,6 +43,7 @@ __all__ = [
     "SmoothResult",
     "HoleFillResult",
     "mesh_topology_report",
+    "component_face_report",
     "remove_small_components",
     "taubin_smooth",
     "fill_small_holes",
@@ -165,6 +166,29 @@ def _face_labels(et: _EdgeTable) -> Tuple[int, np.ndarray]:
     return int(n), lab.astype(np.int64)
 
 
+def component_face_report(vertices, faces, *, protected=None) -> Dict[str, Any]:
+    """Compare EXE!140b585d0 by edge-connected face counts, never discard faces.
+
+    Report all ties and all components incident to a protected vertex. The
+    observed integer cutoff is diagnostic only. It cannot establish thickness
+    or distinguish a sleeve from an island.
+    """
+    v, f = _check_mesh(vertices, faces)
+    if np.any(_face_areas(v, f) <= 0):
+        raise MeshOpsError("Thành phần chứa mặt suy biến")
+    mask = np.zeros(len(v), dtype=bool) if protected is None else np.asarray(protected)
+    if mask.shape != (len(v),) or mask.dtype.kind != "b":
+        raise MeshOpsError("Cần mặt nạ bool bảo vệ từng đỉnh")
+    n, labels = _face_labels(_build_edge_table(f, len(v)))
+    sizes = np.bincount(labels, minlength=n)
+    cutoff = int(np.float32(len(f)) * np.float32(0.5))
+    return dict(n_components=n, face_counts=sizes.tolist(),
+                largest_ids=np.flatnonzero(sizes == sizes.max()).tolist(),
+                protected_ids=np.unique(labels[mask[f].any(axis=1)]).tolist(),
+                bsr_cutoff_faces=cutoff, below_cutoff_ids=np.flatnonzero(sizes < cutoff).tolist(),
+                removed_by_face_count=0)
+
+
 def _pinch_vertices(F: np.ndarray, et: _EdgeTable, n_vertices: int) -> np.ndarray:
     """Đỉnh mà vành mặt quanh nó rời thành >1 quạt (đỉnh thắt/non-manifold)."""
     n = et.n_faces
@@ -265,8 +289,30 @@ def brush_region(V, F, *, face_id: int, center_lps, radius_mm: float, view_direc
     return BrushRegion(ids, boundary[inside[boundary]], np.cos((np.pi / 2) * t[ids]) ** 2)
 
 
+def _separated_projection(points, first, second, common):
+    """Prove separation outside the shared simplex in a coordinate plane.
+
+    Near-parallel triangles can produce an ill-conditioned line of intersection.
+    Compute signs exactly for the few narrow-phase candidates. Only shared
+    vertex IDs may lie on the separating line. By convexity, any contact
+    must then belong to their convex hull, even for non-coplanar triangles.
+    """
+    for tri, other in ((first, second), (second, first)):
+        for i in range(3):
+            p, q, tip = points[tri[i]], points[tri[i - 2]], points[tri[i - 1]]
+            for x, y in ((0, 1), (1, 2), (2, 0)):
+                def side(t):
+                    return (q[x] - p[x]) * (t[y] - p[y]) - (q[y] - p[y]) * (t[x] - p[x])
+
+                sign = side(tip)
+                if sign and all(side(points[k]) == 0 if k in common else sign * side(points[k]) < 0
+                                for k in other):
+                    return True
+    return False
+
+
 def _brush_intersection_count(vertices, faces, *, query=None) -> int:
-    """Recheck apparent overlaps at a single shared vertex without a distance tolerance."""
+    """Recheck apparent overlaps using exact signs and input precision."""
     from fractions import Fraction
     from ivn.mesh_selfint import self_intersections
 
@@ -274,23 +320,36 @@ def _brush_intersection_count(vertices, faces, *, query=None) -> int:
     if not count:
         return 0
 
-    def det(a, b, c):
-        return (a[0] * (b[1]*c[2] - b[2]*c[1]) + a[1] * (b[2]*c[0] - b[0]*c[2])
-                + a[2] * (b[0]*c[1] - b[1]*c[0]))
+    def same_side(a, b, c, d, ulp):
+        normal = np.cross(a, b)
+        dc, dd = normal @ c, normal @ d
+        if dc * dd <= 0:
+            return False
+        # Rigid motion can round both tips of a coplanar overlap to
+        # the same side. Account for one ulp per edge coordinate in
+        # each of the three first-order terms of the triple product.
+        def resolved(tip, distance):
+            sensitivity = abs(normal) + abs(np.cross(b, tip)) + abs(np.cross(tip, a))
+            return abs(distance) > sensitivity @ ulp
+
+        return resolved(c, dc) and resolved(d, dd)
 
     # Nearly coplanar faces may overlap in projection. If the two remaining
     # vertices lie strictly on one side of the other plane, convexity proves
     # the common vertex is the only contact. Convert before subtracting.
-    f = np.asarray(faces)
+    v, f = np.asarray(vertices, dtype=float), np.asarray(faces)
     for i, j in pairs:
         common = set(f[i]).intersection(f[j])
-        if len(common) != 1:
-            continue
-        origin = common.pop()
-        base = [Fraction(float(x)) for x in vertices[origin]]
-        a, b, c, d = ([Fraction(float(x)) - o for x, o in zip(vertices[k], base)]
-                      for k in (*f[i], *f[j]) if k != origin)
-        if det(a, b, c) * det(a, b, d) > 0 or det(c, d, a) * det(c, d, b) > 0:
+        ids = (*f[i], *f[j])
+        points = {k: np.array([Fraction(float(x)) for x in v[k]]) for k in ids}
+        if len(common) == 1:
+            origin = next(iter(common))
+            a, b, c, d = (points[k] - points[origin] for k in ids if k != origin)
+            ulp = np.spacing(np.max(np.abs(v[list(ids)]), axis=0))
+            if same_side(a, b, c, d, ulp) or same_side(c, d, a, b, ulp):
+                count -= 1
+                continue
+        if _separated_projection(points, f[i], f[j], common):
             count -= 1
     return count
 

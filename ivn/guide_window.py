@@ -34,6 +34,7 @@ from ivn.guide_body import (GuideBodyError, GuideBodyResult, SleeveSeatSpec, Win
                             seat_spec_bsr)
 
 __all__ = [
+    "GingivalCurve", "suggest_guide_curve",
     "GuideWindowError", "GuidePreset", "ToothLandmarks", "AutoWindowResult", "GuideWindowResult",
     "PRESET_PATH", "REVIEW_STATUS_DRAFT", "STATUS_LABELS", "load_guide_preset", "bsr_window_auto_size",
     "window_matrix", "auto_window_specs", "select_window_teeth", "arch_ordinal", "bsr_window_local_offset", "build_guide_with_windows", "seat_spec_bsr",
@@ -162,6 +163,106 @@ def arch_ordinal(fdi: int) -> int:
     if q not in (1, 2, 3, 4) or not 1 <= n <= 8:
         raise GuideWindowError(f"FDI {fdi} không phải răng vĩnh viễn (11..48)")
     return 8 - n if q in (1, 4) else 7 + n
+
+
+@dataclass(frozen=True)
+class GingivalCurve:
+    """Ordered pairs of gingival landmarks, including the edentulous site.
+
+    A tooth may have multiple consecutive samples. The site FDI identifies
+    the supplied ridge landmarks, not a claim that a tooth is present there.
+    EXE!140276f50 exposes two margins and two tooth counts. All are explicit.
+    """
+
+    fdi: Sequence[int]
+    buccal_lps: Any
+    lingual_lps: Any
+    site_fdi: int
+    mesial_teeth: int
+    distal_teeth: int
+    buccal_margin_mm: float
+    lingual_margin_mm: float
+    smoothing: float = 0.0
+
+
+def suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Draft LPS rim. Extend only as far as the supplied arch, never wrap around."""
+    from ivn.guide_body import _validate_polygon
+    from ivn.margin_line import filter_margin_pairs
+
+    if not isinstance(curve, GingivalCurve):
+        raise GuideWindowError("Cần mốc nướu cho đường viền máng")
+    site = arch_ordinal(curve.site_fdi)
+    ranks = np.array([arch_ordinal(i) for i in curve.fdi])
+    if (site not in ranks or any((i < 30) != (curve.site_fdi < 30) for i in curve.fdi)
+            or not (np.all(np.diff(ranks) >= 0) or np.all(np.diff(ranks) <= 0))):
+        raise GuideWindowError("Thiếu mốc vị trí mất răng hoặc sai thứ tự FDI trong cung hàm")
+    for count in (curve.mesial_teeth, curve.distal_teeth):
+        if isinstance(count, (bool, np.bool_)) or not isinstance(count, (int, np.integer)) or count < 0:
+            raise GuideWindowError("Số răng mở rộng phải là số nguyên không âm")
+    for value in (curve.buccal_margin_mm, curve.lingual_margin_mm, curve.smoothing):
+        if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating))
+                or not math.isfinite(value) or value < 0):
+            raise GuideWindowError("Biên nướu và hệ số làm trơn phải hữu hạn, không âm")
+    if curve.smoothing > 1:
+        raise GuideWindowError("Hệ số làm trơn phải nằm trong [0,1]")
+    b, l, w = map(np.asarray, (curve.buccal_lps, curve.lingual_lps, insertion_direction))
+    if (b.shape != (len(ranks), 3) or l.shape != b.shape or w.shape != (3,)
+            or any(a.dtype.kind not in "fiu" or not np.isfinite(a).all() for a in (b, l, w))):
+        raise GuideWindowError("Cần từng cặp mốc nướu LPS và hướng lắp hữu hạn")
+    b, l, w = b.astype(float), l.astype(float), w.astype(float)
+    norm = np.linalg.norm(w)
+    if not np.isfinite(norm) or norm == 0:
+        raise GuideWindowError("Hướng lắp không hợp lệ")
+    w /= norm
+    across = b - l
+    across -= np.outer(across @ w, w)
+    widths = np.linalg.norm(across, axis=1)
+    if not np.all(np.isfinite(widths)) or np.any(widths <= 1e-12):
+        raise GuideWindowError("Cặp mốc nướu trùng khi chiếu dọc trục lắp")
+    directions = across / widths[:, None]
+    basis = np.column_stack((directions[0], np.cross(w, directions[0]), w))
+    transform = np.eye(4)
+    transform[:3, :3] = basis
+    assert_rigid(transform, name="gingival_curve_lps")
+
+    def checked(outer, inner):
+        ring = np.vstack((outer, inner[::-1]))
+        uv = (ring - ring[0]) @ basis[:, :2]
+        _validate_polygon(uv)
+        return ring
+
+    checked(b, l)  # a crop or a short edge filter must not hide a crossing
+    arch = sorted(set(ranks))
+    center = arch.index(site)
+    # Moving toward the midline increases rank on quadrants 1 and 4 only.
+    left, right = int(curve.distal_teeth), int(curve.mesial_teeth)
+    if site >= 8:
+        left, right = right, left
+    selected = np.isin(ranks, arch[max(0, center - left):center + right + 1])
+    b, l, directions = b[selected], l[selected], directions[selected]
+    checked(b, l)
+    checked(b + curve.buccal_margin_mm * directions, l - curve.lingual_margin_mm * directions)
+
+    def side(points, margin):
+        pairs = filter_margin_pairs(points, directions, preserve_endpoints=True)
+        if len(pairs.points) < 2:
+            raise GuideWindowError("Không đủ mốc để giữ hai đầu đường viền nướu")
+        return pairs.points + margin * pairs.vectors, np.flatnonzero(selected)[pairs.point_ids].tolist()
+
+    outer, outer_ids = side(b, curve.buccal_margin_mm)
+    inner, inner_ids = side(l, -float(curve.lingual_margin_mm))
+    ring = checked(outer, inner)
+    if curve.smoothing:
+        # One Jacobi pass per flank. Preserve terminal landmarks and end caps.
+        for flank in (outer, inner):
+            flank[1:-1] += curve.smoothing * ((flank[:-2] + flank[2:]) * 0.5 - flank[1:-1])
+        ring = checked(outer, inner)
+    return ring, dict(source="gingival", status="ESTIMATED", site_fdi=int(curve.site_fdi),
+                      selected_fdi=list(dict.fromkeys(int(i) for i in np.asarray(curve.fdi)[selected])),
+                      buccal_ids=outer_ids, lingual_ids=inner_ids, smoothing=float(curve.smoothing),
+                      mesial_teeth=int(curve.mesial_teeth), distal_teeth=int(curve.distal_teeth),
+                      buccal_margin_mm=float(curve.buccal_margin_mm), lingual_margin_mm=float(curve.lingual_margin_mm))
 
 
 def select_window_teeth(present: Sequence[int], implants: Sequence[int], every_x_tooth: int) -> Tuple[int, ...]:

@@ -698,7 +698,11 @@
         "oss": [
           "opensource/Dental-CBCT-Viewer/src/core/guideBuilder.ts"
         ],
-        "action": "Gợi ý đường theo nướu và số răng mở rộng từng phía. Thử mất răng đầu cung, vòng tự cắt và sửa tay."
+        "action": "Gợi ý đường theo nướu và số răng mở rộng từng phía. Thử mất răng đầu cung, vòng tự cắt và sửa tay.",
+        "implementation": "guide_window.suggest_guide_curve dùng cặp mốc nướu theo cung FDI, vị trí mất răng tường minh, biên má/lưỡi và hai số răng mở rộng. guide_pipeline ưu tiên đường sửa tay và kiểm vòng đơn trước crop, trước/sau lọc và làm trơn.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-08_DONE.md",
+        "tests": "tests/test_v2_08_guide_prep_margin.py",
+        "independent_review": "pending"
       },
       {
         "id": "R11-HANDPIECE-PRESET",
@@ -907,7 +911,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-design/src/inner.rs"
         ],
-        "action": "Đo lại bề mặt sau block-out, giảm mặt và làm khít trên lõm, khóa biên và nếp gấp. Kiểm tự giao cả khi bản đồ undercut hợp lệ."
+        "action": "Đo lại bề mặt sau block-out, giảm mặt và làm khít trên lõm, khóa biên và nếp gấp. Kiểm tự giao cả khi bản đồ undercut hợp lệ.",
+        "implementation": "insertion.check_prepared_surface đo lại đa tạp và tự giao LPS/STL sau block-out, decimate và hug. guide_body đo khe với trường quét tại đỉnh, cạnh và trong mặt. guide_hug khóa biên, nếp gấp và đo lại khe sau bước kéo cuối.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-08_DONE.md",
+        "tests": "tests/test_v2_08_guide_prep_margin.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-12-08",
@@ -1067,7 +1075,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-mesh/src/topology.rs"
         ],
-        "action": "So drop_thin_islands với lọc theo số mặt. Thử hai khối ngang nhau và mảnh nhỏ sát sleeve. Báo số mảnh, không tự xóa theo mốc 50%."
+        "action": "So drop_thin_islands với lọc theo số mặt. Thử hai khối ngang nhau và mảnh nhỏ sát sleeve. Báo số mảnh, không tự xóa theo mốc 50%.",
+        "implementation": "guide_body.drop_thin_islands đếm thành phần trước/sau, giữ mảnh và khoang sát ống, bảo toàn đồng hạng lớn nhất. mesh_ops.component_face_report báo số mặt và so mốc BSR, không xóa theo tỷ lệ. Từ chối máng nhiều mảnh.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-08_DONE.md",
+        "tests": "tests/test_v2_08_guide_prep_margin.py",
+        "independent_review": "pending"
       },
       {
         "id": "R15-AUTOPLAN-UI-BRANCH",
@@ -1837,7 +1849,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-design/src/margin_smooth.rs"
         ],
-        "action": "Lọc theo điểm cuối được giữ phải bảo toàn cặp điểm–vector. Với x=0/0,30/0,31/0,62 so ID điểm 0/2/3 và vector 0/1/2. Kiểm sau quay và dịch."
+        "action": "Lọc theo điểm cuối được giữ phải bảo toàn cặp điểm–vector. Với x=0/0,30/0,31/0,62 so ID điểm 0/2/3 và vector 0/1/2. Kiểm sau quay và dịch.",
+        "implementation": "margin_line.filter_margin_pairs so d² với float32(0,3f²) từ điểm cuối đã giữ. Báo riêng ID vector quan sát BSR 0/1/2. Điểm và hướng theo đỉnh dùng chung ID 0/2/3 trước khi bù biên nướu và làm trơn trong pipeline.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-08_DONE.md",
+        "tests": "tests/test_v2_08_guide_prep_margin.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-27-03",

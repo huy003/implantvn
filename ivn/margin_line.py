@@ -62,6 +62,8 @@ __all__ = [
     "project_selection_loop",
     "waxup_opposites",
     "compare_gw_seeds",
+    "MarginPairs",
+    "filter_margin_pairs",
 ]
 
 MODULE_VERSION = "K21-2"
@@ -84,6 +86,53 @@ _MAX_SUBDIVISION_PASSES = 16
 
 class MarginLineError(MeshError):
     """Đầu vào/tham số không hợp lệ hoặc không dò được đường biên một cách an toàn."""
+
+
+@dataclass(frozen=True)
+class MarginPairs:
+    points: np.ndarray
+    vectors: np.ndarray
+    point_ids: np.ndarray
+    bsr_vector_ids: np.ndarray  # comparison only, NOT the indices for vertex data
+
+
+def filter_margin_pairs(points: Any, vectors: Any, *, preserve_endpoints: bool = False) -> MarginPairs:
+    """EXE!140c527e0 → 140b09d30. Keep a single index stream for vertex pairs.
+
+    The observed second cursor starts one record behind the point cursor.
+    Expose that trace for comparisons without applying it to vertex normals.
+    The 0.3f sampling step and its square are both binary32, distances binary64.
+    For an open guide flank the end cap is fixed. Replace nearby interior
+    samples with its endpoint, keeping the same index for point and vector.
+    """
+    p, v = np.asarray(points), np.asarray(vectors)
+    if (p.ndim != 2 or p.shape[1] != 3 or not len(p) or v.shape != p.shape
+            or any(a.dtype.kind not in "fiu" or not np.isfinite(a).all() for a in (p, v))):
+        raise MarginLineError("Cần các cặp điểm và vector hữu hạn, cùng kích thước (N,3)")
+    p, v = p.astype(np.float64, copy=False), v.astype(np.float64, copy=False)
+    step = np.float32(0.3)
+    limit2 = float(step * step)
+
+    def spaced(i, j):
+        delta = p[i] - p[j]
+        distance2 = float(delta @ delta)
+        if not math.isfinite(distance2):
+            raise MarginLineError("Khoảng cách giữa hai điểm không hữu hạn")
+        return distance2 > limit2
+
+    keep = [0]
+    for i in range(1, len(p)):
+        if spaced(i, keep[-1]) or len(p) <= 2:
+            keep.append(i)
+    observed = np.asarray(keep, dtype=np.int64)
+    if len(p) > 2:
+        observed[1:] -= 1
+    if preserve_endpoints and keep[-1] != len(p) - 1:
+        while len(keep) > 1 and not spaced(len(p) - 1, keep[-1]):
+            keep.pop()
+        keep.append(len(p) - 1)
+    ids = np.asarray(keep, dtype=np.int64)
+    return MarginPairs(p[ids], v[ids], ids, observed)
 
 
 # --------------------------------------------------------------------------------------------------
