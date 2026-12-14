@@ -72,6 +72,8 @@ class ImplantEditPanel:
         self.report_text: Any = None
         self.history_text: Any = None
         self._edit_widgets: List[Any] = []
+        self.multi_box = None
+        self.multi_panel = None
         if _HAS_QT:
             self._build()
 
@@ -176,7 +178,47 @@ class ImplantEditPanel:
         self.history_text.setReadOnly(True)
         self.history_text.setMaximumHeight(80)
         lay.addWidget(self.history_text)
+        if self._has_slicer():
+            import ctk
+
+            self.multi_box = ctk.ctkCollapsibleButton()
+            self.multi_box.text = "Đa-Implant & Cầu"
+            self.multi_box.collapsed = True
+            self.multi_layout = qt.QVBoxLayout(self.multi_box)
+            self.multi_box.toggled.connect(self._refresh_multi)
+            lay.addWidget(self.multi_box)
         self.widget = box
+
+    def _close_multi(self):
+        panel, self.multi_panel = self.multi_panel, None
+        if self.multi_box is not None:
+            self.multi_box.collapsed = True
+        if panel is not None:
+            self.multi_layout.removeWidget(panel.widget)
+            panel.dispose()
+
+    def _refresh_multi(self, *_):
+        if self.multi_box is None:
+            return
+        allowed = (self.editor is not None and self.session.current_step == 7
+                   and self._handles_allowed(self.editor) and not self.session.gate.is_intake_blocked)
+        self.multi_box.setEnabled(allowed)
+        if not allowed or (self.multi_panel is not None and not self.multi_panel.same_context()):
+            self._close_multi()
+            return
+        if self.multi_box.collapsed:
+            if self.multi_panel is not None:
+                self.multi_panel.show_drafts(False)
+            return
+        if self.multi_panel is None:
+            from .multi_implant_panel import MultiImplantPanel
+
+            self.multi_panel = MultiImplantPanel(self)
+            self.multi_layout.addWidget(self.multi_panel.widget)
+        elif self.multi_panel.primary_pose != self.editor.current_pose:
+            self.multi_panel.primary_pose = self.editor.current_pose
+            self.multi_panel.invalidate()
+        self.multi_panel.show_drafts(True)
 
     # --- editor ---------------------------------------------------------
     def _ensure_editor(self) -> Optional[PlacementEditor]:
@@ -223,6 +265,7 @@ class ImplantEditPanel:
         return self.editor
 
     def _drop_editor(self) -> None:
+        self._close_multi()
         self._clear_autoplan()
         editor, self.editor = self.editor, None
         if editor is None:
@@ -290,6 +333,10 @@ class ImplantEditPanel:
         self._guard(lambda: self.editor.restore_ai())
 
     def _clear_autoplan(self) -> None:
+        # Chairside calls this hook before loading another case, while the old
+        # editor and bundle can still be current during a nested event loop.
+        if self.multi_panel is not None:
+            self.multi_panel.invalidate()
         self._autoplan_cancel.set()
         self._autoplan_key = None
         if self.autoplan_label is not None:
@@ -343,7 +390,9 @@ class ImplantEditPanel:
         self.autoplan_label.setText("VNS · ESTIMATED · An toàn UNKNOWN\n" + text)
 
     def _on_handles_toggled(self, checked: bool) -> None:
-        if self.editor is not None and self.editor.scene is not None:
+        if self.multi_panel is not None and self.multi_panel.active():
+            self.multi_panel._handles(self.multi_panel.listing.currentRow)
+        elif self.editor is not None and self.editor.scene is not None:
             self.editor.scene.set_handles_visible(bool(checked) and self._handles_allowed(self.editor))
 
     def _on_editor_change(self) -> None:
@@ -355,6 +404,8 @@ class ImplantEditPanel:
             if not self.session.demo_mode or self.session.real_seed is not None:
                 return
             self.session.draft_implant_pose = editor.current_pose
+        elif self.multi_panel is not None:
+            self.multi_panel.invalidate()
         self._shell_refresh()
         self.refresh()
 
@@ -371,6 +422,7 @@ class ImplantEditPanel:
         if not _HAS_QT or self.widget is None:
             return
         editor = self._ensure_editor()
+        self._refresh_multi()
         key = autoplan_preview_key(self.session, editor)
         if key != self._autoplan_key and self._autoplan_key is not None:
             self._clear_autoplan()
@@ -401,7 +453,7 @@ class ImplantEditPanel:
         if editor.scene is not None:
             if real:
                 editor.scene.set_model_visible(self.session.layers.mode == "clinician")
-            editor.scene.set_handles_visible(bool(self.handles_check.checked) and handles_allowed)
+            self._on_handles_toggled(self.handles_check.checked)
         info = blocker or "Bước 7 mở: kéo/xoay mô hình implant hoặc nhập số. Mỗi chỉnh sửa tạo phiên bản mới cần rà soát → duyệt lại."
         if editor.last_error:
             info = "BLOCKED: " + editor.last_error
