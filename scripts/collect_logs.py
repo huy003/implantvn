@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -152,6 +153,7 @@ def _run_command(cmd: list[str], cwd: Path, timeout: int = 30) -> subprocess.Com
         return subprocess.run(
             cmd,
             cwd=str(cwd),
+            env={**os.environ, "PYTHONUTF8": "1"},
             capture_output=True,
             text=True,
             encoding="utf-8",

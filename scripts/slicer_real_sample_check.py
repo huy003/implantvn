@@ -12,7 +12,7 @@ import traceback
 from pathlib import Path
 
 BANNER_PART = "NG\u01af\u1edcI TH\u1eacT"
-T_LOAD = "N\u1ea1p ca \u0111\u00e3 ch\u1ecdn"
+LOAD_LABELS = {"N\u1ea1p ca \u0111\u00e3 ch\u1ecdn", "N\u1ea1p ca m\u1eabu \u0111\u00e3 ch\u1ecdn"}
 T_REVIEW = "B\u1eaft \u0111\u1ea7u r\u00e0 so\u00e1t"
 T_APPROVE = "Duy\u1ec7t b\u01b0\u1edbc n\u00e0y"
 LOCKED = "thi\u1ebfu d\u1eef li\u1ec7u"
@@ -63,7 +63,7 @@ def main():
             raise AssertionError("combo thieu muc " + key)
         combo.setCurrentIndex(idx)
         pump()
-        if str(shell._load_btn.text) != T_LOAD or not shell._load_btn.enabled:
+        if str(shell._load_btn.text) not in LOAD_LABELS or not shell._load_btn.enabled:
             raise AssertionError("nut nap ca sai nhan hoac dang tat")
         shell._load_btn.click()
         pump()

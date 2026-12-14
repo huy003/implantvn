@@ -1120,7 +1120,7 @@ def _run_subprocess_backend(
             check_cancelled(cancel_requested)
             proc = subprocess.run(
                 cmd,
-                env=env,
+                env={**env, "PYTHONUTF8": "1"},
                 shell=False,
                 check=False,
                 capture_output=True,
