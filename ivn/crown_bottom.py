@@ -54,6 +54,8 @@ from ivn.mesh_qc import MeshError
 
 __all__ = [
     "CrownBottomError",
+    "CervicalJoin",
+    "stitch_cervical_band",
     "MinThicknessParams",
     "CrownBottomParams",
     "CrownBottomResult",
@@ -875,3 +877,88 @@ def crown_bottom_from_margin(margin_result: Any, params: CrownBottomParams) -> C
         if not hasattr(margin_result, attr):
             raise CrownBottomError(f"margin_result thiếu thuộc tính {attr}")
     return build_crown_bottom(margin_result.V, margin_result.F, margin_result.vertex_ids, params)
+
+
+@dataclass(frozen=True)
+class CervicalJoin:
+    """Designated crown faces to retain and a fixed, oriented open bottom patch.
+
+    Faces are selected by the caller before deformation. No plane, automatic
+    trimming threshold or inferred intaglio is substituted for that cut.
+    """
+    outer_face_ids: Any
+    bottom_vertices_lps: Any
+    bottom_faces: Any
+
+
+def stitch_cervical_band(vertices, faces, join: CervicalJoin, axis):
+    """Join two oriented, star-shaped boundaries in CBCT_LPS without resampling.
+
+    The polar sweep consumes one edge at a time (DentCraft crown.rs).
+    Return the assembled envelope and indices of its original basal rim.
+    """
+    from .crown import _MeshQueryAccel, _surface_crossing, _unit_direction
+
+    if not isinstance(join, CervicalJoin):
+        raise CrownBottomError("CervicalJoin required")
+    ids = np.asarray(join.outer_face_ids)
+    if (ids.ndim != 1 or not ids.size or ids.dtype.kind not in "iu" or ids.min() < 0
+            or ids.max() >= len(faces) or len(np.unique(ids)) != len(ids)):
+        raise CrownBottomError("Invalid outer face selection")
+
+    def patch(v, f):
+        report = mesh_topology_report(v, f)
+        if (report.n_components != 1 or len(report.boundary_loops) != 1
+                or not report.boundary_loops[0].simple or report.n_nonmanifold_edges
+                or report.n_nonmanifold_vertices or not report.is_oriented
+                or report.n_index_degenerate_faces or report.n_zero_area_faces):
+            raise CrownBottomError("Expected a single oriented patch with one simple rim")
+        used = np.unique(f)
+        return (np.asarray(v, float)[used], np.searchsorted(used, f),
+                np.searchsorted(used, report.boundary_loops[0].vertices))
+
+    bottom, bf, lower = patch(join.bottom_vertices_lps, join.bottom_faces)
+    top, tf, upper = patch(vertices, np.asarray(faces)[ids])
+    if _surface_crossing(_MeshQueryAccel(bottom, bf), _MeshQueryAccel(top, tf), include_touch=True):
+        raise CrownBottomError("Cervical patches intersect before stitching")
+    axis = _unit_direction(axis, "occlusal direction")
+    origin = bottom[lower].mean(axis=0)
+    radial = bottom[lower[0]] - origin
+    x = _unit_direction(radial - axis * (radial @ axis), "margin radius")
+    y = np.cross(axis, x)
+
+    def ordered(v, ring):
+        p = v[ring] - origin
+        angle = np.arctan2(p @ y, p @ x)
+        steps = np.mod(np.roll(angle, -1) - angle, 2 * np.pi)
+        if (np.any(steps <= 0) or np.any(steps >= np.pi)
+                or round(steps.sum() / (2 * np.pi)) != 1):
+            raise CrownBottomError("Rim winding or angular order is invalid")
+        start = np.argmin(angle)
+        ring = np.roll(ring, -start)
+        angle = np.roll(angle, -start)
+        # Start both walks just before the same angular seam, even
+        # when the first vertices do not have the same polar angle.
+        return np.r_[ring[-1], ring], angle
+
+    a, ta = ordered(bottom, lower[::-1])
+    b, tb = ordered(top, upper)
+    b += len(bottom)
+    i = j = 0
+    strip = []
+    for advance_lower in np.argsort(np.r_[ta, tb], kind="stable") < len(ta):
+        left, right = a[i], b[j]
+        if advance_lower:
+            i += 1
+            tip = a[i]
+        else:
+            j += 1
+            tip = b[j]
+        strip.append((left, tip, right))
+    v = np.vstack((bottom, top))
+    f = np.vstack((bf, tf + len(bottom), strip))
+    report = mesh_topology_report(v, f)
+    if (not report.is_closed_manifold or report.n_components != 1 or report.n_duplicate_vertices
+            or report.n_zero_area_faces or not np.isfinite(report.signed_volume) or report.signed_volume <= 0):
+        raise CrownBottomError("Invalid stitched material boundary")
+    return v, f, lower, len(strip)
