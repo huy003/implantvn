@@ -95,6 +95,7 @@ from ivn.geom.grid import (
     assert_affine_matches,
     validate_voxel_affine,
 )
+from ivn.seg_post import arch_support_roi, slice_signal_seed
 from ivn.seg_runner import SegmentationResult
 
 __all__ = [
@@ -2477,6 +2478,20 @@ def _number_segmented_teeth(
 # ---------------------------------------------------------------------------
 
 
+def _mask_seed_lps(mask: np.ndarray, affine: np.ndarray) -> tuple[float, ...] | None:
+    """Diagnostic R33 point on the fullest mask plane, independent of FDI.
+
+    The choice of plane is local. Do not apply this segmentation threshold
+    to a CBCT projection or to the separate R31-02 int16 line profile.
+    """
+    k = int(np.count_nonzero(mask, axis=(1, 2)).argmax())
+    seed = slice_signal_seed(mask[k])
+    if seed is None:
+        return None
+    xyz = affine[:3, :3] @ (*seed, k) + affine[:3, 3]
+    return tuple(float(v) for v in xyz)
+
+
 def assign_fdi_numbers(
     teeth_mask: object,
     volume: Volume,
@@ -2541,18 +2556,40 @@ def assign_fdi_numbers(
         jaws = ("upper", "lower") if valid_arch.arch_jaw == "combined" else (valid_arch.arch_jaw,)
         masks = {jaw: teeth_mask.labels.get(f"{jaw}_teeth") for jaw in jaws}
         if any(mask is None for mask in masks.values()):
-            return _unresolved_numbering(src, FdiSuggestion("not_computable", reason="missing_teeth_mask"))
+            # Compare with the intact support without substituting bone for
+            # teeth or mutating the SegmentationResult / its cached labels.
+            comparisons = {}
+            for jaw, mask in masks.items():
+                if mask is not None:
+                    continue
+                support = teeth_mask.labels.get("mandible" if jaw == "lower" else "maxilla_upper_skull")
+                if jaw == "upper" and support is None:
+                    support = teeth_mask.labels.get("maxilla_skull")  # Slicer bundle name
+                if support is None:
+                    continue
+                _unpack_and_validate_teeth_mask(support, vol_shape, vol_aff, allow_empty=True)
+                roi, report = arch_support_roi(
+                    support, jaw=jaw, arch_lps=valid_arch.sample_points_lps, structure_role="support"
+                )
+                comparisons[jaw] = {**report, "roi_seed_lps": _mask_seed_lps(roi.data, vol_aff)}
+            return _unresolved_numbering(
+                src, FdiSuggestion("not_computable", reason="missing_teeth_mask"),
+                provenance={"arch_support_comparison": comparisons},
+            )
         mask_source = "SegmentationResult"
     else:
         masks = {valid_arch.arch_jaw: teeth_mask}
 
     n_raw = n_filtered_vox = n_filtered_off = 0
+    mask_seeds = {}
     for jaw, mask in masks.items():
         mask_arr, source = _unpack_and_validate_teeth_mask(
             mask, vol_shape, vol_aff, teeth_affine=teeth_affine, allow_empty=use_mincost
         )
         if not segmented:
             mask_source = source
+        else:
+            mask_seeds[jaw] = _mask_seed_lps(mask_arr, vol_aff)
         comps, raw_count, filtered_vox, filtered_off = _project_tooth_components(
             mask_arr, vol_aff, valid_arch, cs_arch, cfg, sp_s_pano, sp_z_pano, z_top_pano
         )
@@ -2565,6 +2602,7 @@ def assign_fdi_numbers(
         provenance = {
             "series_uid": str(volume.series_uid),
             "mask_source": mask_source,
+            **({"mask_seeds_lps": mask_seeds} if segmented else {}),
             "n_raw_components": n_raw,
             "n_filtered_voxel_count": n_filtered_vox,
             "n_filtered_arch_offset": n_filtered_off,

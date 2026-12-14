@@ -28,6 +28,7 @@ from typing import Any, Mapping, Optional, Sequence, Tuple
 import numpy as np
 from scipy import ndimage as ndi
 
+from .frames import assert_rigid
 from .geom.grid import GeometryError, LabelMap
 
 __all__ = [
@@ -43,6 +44,8 @@ __all__ = [
     "fill_holes",
     "morph",
     "mask_qc_report",
+    "arch_support_roi",
+    "slice_signal_seed",
 ]
 
 _VOLUME_RTOL = 1e-9
@@ -140,6 +143,134 @@ def _label_components(mask: np.ndarray, structure: np.ndarray):
     labeled, n = ndi.label(sub, structure=structure)
     sizes = np.bincount(labeled.ravel(), minlength=n + 1)[1:]
     return labeled, int(n), bb, sizes
+
+
+def slice_signal_seed(signal_ji: np.ndarray) -> Optional[Tuple[int, int]]:
+    """R33-02 representative (i, j) on a raw segmentation tensor, never HU.
+
+    140d74620 sums a half-open row and 140d76e50 truncates to int32.
+    140d74840/140d76ee0 read a single float. Both loops in 140d749e0
+    exclude the final index. A missing run has no representative.
+    """
+    if (not isinstance(signal_ji, np.ndarray) or signal_ji.ndim != 2
+            or signal_ji.dtype.kind not in "bf"):
+        raise SegPostError("Expected a 2D bool mask or floating segmentation signal")
+    with np.errstate(over="ignore", invalid="ignore"):
+        values = signal_ji[:-1, :-1].astype(np.float32, copy=False)
+        if not values.size:
+            return None
+        sums = values.sum(axis=1, dtype=np.float32)
+    if (not np.isfinite(sums).all() or np.any(sums >= 2**31)
+            or np.any(sums < -(2**31))):
+        raise SegPostError("Invalid segmentation row sum")
+    # Strict increase from initial score 0, with row 0 as the fallback.
+    j = int(np.maximum(sums.astype(np.int32), 0).argmax())
+    above = values[j] > np.float32(0.1)
+    edges = np.flatnonzero(np.diff(above, prepend=False, append=False))
+    if not edges.size:
+        return None
+    starts, stops = edges[::2], edges[1::2]
+    winner = int((stops - starts).argmax())
+    return int((starts[winner] + stops[winner] - 1) // 2), j
+
+
+def arch_support_roi(
+    support: LabelMap, *, jaw: str, arch_lps: Optional[np.ndarray], structure_role: str,
+) -> Tuple[LabelMap, dict]:
+    """Compare a tentative base cut with the intact jaw on the SAME LPS grid.
+
+    R15, 14147c4c0. Use the fitted R→L arch instead of assigning anatomical
+    signs to PCA axes. Only a working ROI is returned, never a replacement
+    for the source segmentation or evidence for numbering a tooth.
+    """
+    lm = _require_labelmap(support)
+    if _require_role(structure_role) != "support":
+        raise SegPostError("Base crop is forbidden for hazards")
+    if jaw not in ("upper", "lower"):
+        raise SegPostError("Expected one jaw")
+    count = int(np.count_nonzero(lm.data))
+    report = {"original_voxels": count, "roi_voxels": count, "status": "unchanged"}
+
+    def unchanged(reason):
+        return _wrap(lm.data.copy(), lm), {**report, "reason": reason}
+
+    if arch_lps is None or not count:
+        return unchanged("missing_arch_or_support")
+    if (not isinstance(arch_lps, np.ndarray) or arch_lps.ndim != 2 or arch_lps.shape[1] != 3
+            or len(arch_lps) < 3 or arch_lps.dtype.kind not in "fiu"
+            or not np.isfinite(arch_lps).all()):
+        raise SegPostError("Invalid CBCT_LPS arch")
+    points = arch_lps.astype(float, copy=False)
+    right, left = points[0], points[-1]
+    chord = left - right
+    if chord[0] <= 0:
+        raise SegPostError("Arch must run from patient right to left in LPS")
+    center = (right + left) / 2
+    x = chord / np.linalg.norm(chord)
+    # Fit an occlusal plane from posterior endpoints and the anterior bend.
+    cross = np.cross(x, center - points)
+    z = cross[np.argmax(np.linalg.norm(cross, axis=1))]
+    if z[2] <= 0:
+        return unchanged("ambiguous_plane")
+    z = z / np.linalg.norm(z)
+    frame = np.eye(4)
+    frame[:3, :3] = np.column_stack((x, np.cross(z, x), z))
+    frame[:3, 3] = center
+    assert_rigid(frame, name="arch_to_lps")
+
+    # Project foreground centres only. No voxel is moved, mirrored or relabelled.
+    kji = np.argwhere(lm.data)
+    linear = frame[:3, :3].T @ lm.affine[:3, :3]
+    xyz = kji[:, ::-1] @ linear.T + frame[:3, :3].T @ (lm.affine[:3, 3] - center)
+    xy, height = xyz[:, :2], xyz[:, 2]
+    depth = height.max() - height if jaw == "lower" else height - height.min()
+    span = np.ptp(xy, axis=0)
+    if np.any(span <= 0):
+        return unchanged("degenerate_span")
+    # Observed BSR cut search (mm), not a clinical margin. Retain all
+    # components in the slab, using the largest only to verify its extent.
+    required = np.minimum(50.0, 0.8 * span)
+    lo, hi = 7.0, 20.0
+    best = None
+    for _ in range(5):
+        trial = (lo + hi) / 2
+        keep = depth <= trial
+        indices = kji[keep]
+        local = indices - indices.min(axis=0)
+        slab = np.zeros(local.max(axis=0) + 1, dtype=bool)
+        slab[tuple(local.T)] = True
+        components, _ = ndi.label(slab)
+        ids = components[tuple(local.T)]
+        del components, slab
+        largest = np.bincount(ids).argmax()
+        region = xy[keep][ids == largest]
+        if (np.all(np.ptp(region, axis=0) >= required)
+                and region[:, 0].min() < 0 < region[:, 0].max()):
+            best = trial, region
+            hi = trial
+        else:
+            lo = trial
+    if best is None:
+        return unchanged("insufficient_bilateral_span")
+    cut, region = best
+    if cut >= depth.max():
+        return unchanged("no_base")
+    # A solid base can itself satisfy the span test. Require the observed
+    # BSR horseshoe opening (>60° in 360 bins) on the proposed ROI, towards
+    # posterior in the anchored frame. Never rotate an ambiguous mask to fit.
+    centered = region - (region.min(axis=0) + region.max(axis=0)) / 2
+    angles = np.degrees(np.arctan2(centered[:, 1], centered[:, 0])) % 360
+    bins = np.unique(np.floor(angles).astype(int))
+    gaps = np.diff(bins, append=bins[0] + 360) - 1
+    gap = int(gaps.argmax())
+    opening = (bins[gap] + 1 + gaps[gap] / 2) % 360
+    if gaps[gap] <= 60 or not 0 < opening < 180 or np.count_nonzero(gaps == gaps[gap]) > 1:
+        return unchanged("ambiguous_horseshoe")
+    out = np.zeros(lm.shape, dtype=bool)
+    out[tuple(kji[depth <= cut].T)] = True
+    report.update(status="ESTIMATED", roi_voxels=int(out.sum()), depth_mm=cut,
+                  preset_source="bsr_observed")
+    return _wrap(out, lm), report
 
 
 # --------------------------------------------------------------------------- filter_islands
