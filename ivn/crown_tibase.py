@@ -512,6 +512,11 @@ def _vtk_boolean(av, af, bv, bf, op: int, kind: str) -> Tuple[np.ndarray, np.nda
     if op not in (CARVE_UNION, CARVE_INTERSECTION, CARVE_DIFFERENCE):
         raise CrownTiBaseError(f"op {op} chưa hỗ trợ ở backend vtk_*")
     if kind == "vtk_loop":
+        # Loop can silently drop a cavity or a disconnected shell while
+        # still returning a closed, positive-volume mesh. Bypass the filter
+        # only when shell containment can determine the exact result.
+        if count_components(af, len(av)) > 1 or count_components(bf, len(bv)) > 1:
+            return _nested_result(av, af, bv, bf, op, backend=kind)
         flt = Loop()
         {CARVE_UNION: flt.SetOperationToUnion, CARVE_INTERSECTION: flt.SetOperationToIntersection,
          CARVE_DIFFERENCE: flt.SetOperationToDifference}[op]()
@@ -534,10 +539,12 @@ def _vtk_boolean(av, af, bv, bf, op: int, kind: str) -> Tuple[np.ndarray, np.nda
     return v, f
 
 
-def _nested_result(av, af, bv, bf, op: int) -> Tuple[np.ndarray, np.ndarray]:
+def _nested_result(av, af, bv, bf, op: int, *, backend=None) -> Tuple[np.ndarray, np.ndarray]:
     """Only use shell containment after certifying no surface intersection."""
     a, b = _MeshQueryAccel(av, af), _MeshQueryAccel(bv, bf)
     if _surface_crossing(a, b, include_touch=True):
+        if backend == "vtk_loop":
+            raise CrownTiBaseError("vtk_loop: không hỗ trợ toán hạng nhiều vỏ có giao tuyến")
         raise CrownTiBaseError("MeshCut: cannot classify empty filter output as nested")
     return _combine_shells(a, b, _faces_inside(a, b), _faces_inside(b, a), op)
 

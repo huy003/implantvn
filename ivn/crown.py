@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import os
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import chain
 from pathlib import PurePath
@@ -80,6 +80,7 @@ _CONTACT_SUBDIV_MAX_DEPTH = 12
 _CONTACT_MAX_ACTIVE_TRIS = 32768
 _CONTACT_MIN_LEAF_AREA_MM2 = 1e-6
 _PAIR_BATCH_TARGET = 200000
+_BOUNDARY_PAIR_LIMIT = 32  # At most nine edge axes per candidate triangle pair.
 
 
 class CrownError(Exception):
@@ -1814,6 +1815,7 @@ class _BoundaryFaces:
     first: np.ndarray
     second: np.ndarray
     patch_axis: np.ndarray | None = None
+    pairs: list[tuple[int, int]] = field(default_factory=list)
 
 
 def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indices=False):
@@ -1886,8 +1888,11 @@ def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indice
         if possible.any():
             ambiguous = True
             if boundary is not None:
-                boundary.first[i[possible]] = True
-                boundary.second[j[possible]] = True
+                ia, ib = i[possible], j[possible]
+                boundary.first[ia] = True
+                boundary.second[ib] = True
+                remaining = _BOUNDARY_PAIR_LIMIT - len(boundary.pairs)
+                boundary.pairs.extend(zip(ia[:remaining], ib[:remaining]))
     return None if ambiguous else False
 
 
@@ -1915,11 +1920,25 @@ def _contains_shell(src, dst):
     return bool(_faces_inside(src, dst).any())
 
 
+def _boundary_edge_axes(a, b, pairs):
+    """Try only edges from the same BVH candidate pair, after the face tests."""
+    def directions(mesh, face):
+        tri = mesh.vertices[mesh.faces[face]]
+        edges = np.roll(tri, -1, axis=0) - tri
+        lengths = np.linalg.norm(edges, axis=1)
+        valid = lengths > _ZERO_DIST_EPS
+        return edges[valid] / lengths[valid, None]
+
+    for i, j in pairs:
+        ea, eb = directions(a, i), directions(b, j)
+        yield from np.cross(ea[:, None, :], eb[None, :, :]).reshape(-1, 3)
+
+
 def _boundary_overlap(a, b, boundary):
     """Certify a separating plane or find an interior witness at BVH boundary faces.
 
-    Local normals propose directions only. Separation must hold on both whole
-    meshes. A missed witness can never certify clearance.
+    Local normals and edge pairs propose directions only. Separation must
+    hold on both whole meshes. A missed witness can never certify clearance.
     """
     ia, ib = np.flatnonzero(boundary.first), np.flatnonzero(boundary.second)
     na, nb = a.unit_normals[ia], b.unit_normals[ib]
@@ -1927,13 +1946,15 @@ def _boundary_overlap(a, b, boundary):
     # actual supporting face from either operand, independent of triangulation.
     axes = (boundary.patch_axis, na.mean(axis=0) - nb.mean(axis=0),
             b.used_vertices.mean(axis=0) - a.used_vertices.mean(axis=0))
-    for direction in chain(axes, na, -nb):
+    for direction in chain(axes, na, -nb, _boundary_edge_axes(a, b, boundary.pairs)):
         if direction is None:
             continue
         norm = np.linalg.norm(direction)
         if norm > _ZERO_DIST_EPS:
             axis = direction / norm
-            if (a.used_vertices @ axis).max() - (b.used_vertices @ axis).min() <= _ZERO_DIST_EPS:
+            # Edge orientation is arbitrary, so either projection can come first.
+            pa, pb = a.used_vertices @ axis, b.used_vertices @ axis
+            if min(pa.max() - pb.min(), pb.max() - pa.min()) <= _ZERO_DIST_EPS:
                 return False
 
     # Seek a positive witness on the boundary triangle nearest the opposite
