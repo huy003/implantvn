@@ -677,7 +677,11 @@
         "oss": [
           "opensource/Dental-CBCT-Viewer/src/core/toothSetup.ts"
         ],
-        "action": "Kiểm từng chiều và độ dời của mão tự sinh ngay hai phía biên preset. Chặn hình học hỏng và ghi lý do, không tự co cho vừa."
+        "action": "Kiểm từng chiều và độ dời của mão tự sinh ngay hai phía biên preset. Chặn hình học hỏng và ghi lý do, không tự co cho vừa.",
+        "implementation": "V2-10 kiểm ba chiều cục bộ của lưới trước khi xoay, chỉ trừ 0,2 mm ở số đo X. Kiểm khoảng cách 3D giữa tâm sinh và tâm tham chiếu. Giữ nguyên lưới, từ chối có lý do nếu vượt biên preset crown_size_bsr_observed, thiếu nguồn hoặc hỏng hình học. Bước Ti-base dùng tham chiếu theo trục tại nền implant.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-10_DONE.md",
+        "tests": "tests/test_v2_10_crown_guard_autoplan.py",
+        "independent_review": "pending"
       },
       {
         "id": "R11-GUIDE-CURVE-SUGGEST",
@@ -1073,7 +1077,11 @@
         "oss": [
           "opensource/dentistry-implant-planner/dentistry/plan_safety.py"
         ],
-        "action": "Truy UI tới VNS và phạt voxel. So với K15 cùng seed khi đổi gain. Tách thử nghiệm R11 khỏi đường UI này, giữ loại phạt mật độ chưa chuẩn hóa khỏi quyết định."
+        "action": "Truy UI tới VNS và phạt voxel. So với K15 cùng seed khi đổi gain. Tách thử nghiệm R11 khỏi đường UI này, giữ loại phạt mật độ chưa chuẩn hóa khỏi quyết định.",
+        "implementation": "EXE!1406d5470 → 14143b0e0(1) → 141439880 → 1414368c0. Chia sẻ tìm kiếm VNS K15 giữa plan_default và nút xem gợi ý Bước 7. Kiểm lại độ dư hình học và safety_guard_ok, không dùng phạt voxel 141487840. R11 chạy riêng qua compare_r11. Xem thử ESTIMATED cố định kích thước, bỏ kết quả cũ khi đổi pose, giữ an toàn UNKNOWN và không ghi L8.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-10_DONE.md",
+        "tests": "tests/test_v2_10_crown_guard_autoplan.py",
+        "independent_review": "pending"
       },
       {
         "id": "R15-SEG-ARCH-ORIENT-CROP",

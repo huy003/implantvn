@@ -6,12 +6,14 @@ Spin box vị trí platform / đỉnh (tip) / nghiêng trục, đường kính, 
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from typing import Any, Callable, List, Optional
 
 try:
     import qt  # type: ignore
 
-    _HAS_QT = True
+    _HAS_QT = hasattr(qt, "QGroupBox")
 except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
@@ -23,7 +25,9 @@ from ..logic.implant_edit import (
     PlacementEditError,
     PlacementEditor,
     SlicerImplantScene,
+    autoplan_preview_key,
     build_editor_for_session,
+    prepare_autoplan,
 )
 
 _VERDICT_STYLE = {
@@ -57,6 +61,11 @@ class ImplantEditPanel:
         self.catalog_combo: Any = None
         self.undo_btn: Any = None
         self.restore_btn: Any = None
+        self.autoplan_btn: Any = None
+        self.autoplan_label: Any = None
+        self._autoplan_key = None
+        self._autoplan_future = None
+        self._autoplan_cancel = Event()
         self.handles_check: Any = None
         self.verdict_label: Any = None
         self.info_label: Any = None
@@ -135,6 +144,18 @@ class ImplantEditPanel:
         row.addWidget(self.restore_btn)
         lay.addLayout(row)
 
+        self.autoplan_btn = qt.QPushButton("Xem gợi ý VNS (ESTIMATED)")
+        self.autoplan_btn.clicked.connect(lambda _c=False: self._on_autoplan())
+        self.autoplan_label = qt.QLabel("")
+        self.autoplan_label.setWordWrap(True)
+        self.autoplan_label.setTextFormat(qt.Qt.PlainText)
+        for control in (self.autoplan_btn, self.autoplan_label):
+            control.hide()
+            lay.addWidget(control)
+        self._autoplan_timer = qt.QTimer(box)
+        self._autoplan_timer.setInterval(75)
+        self._autoplan_timer.timeout.connect(self._finish_autoplan)
+
         self.verdict_label = qt.QLabel("")
         self.verdict_label.setWordWrap(True)
         lay.addWidget(self.verdict_label)
@@ -194,6 +215,7 @@ class ImplantEditPanel:
         return self.editor
 
     def _drop_editor(self) -> None:
+        self._clear_autoplan()
         editor, self.editor = self.editor, None
         if editor is None:
             return
@@ -259,6 +281,52 @@ class ImplantEditPanel:
     def _on_restore(self) -> None:
         self._guard(lambda: self.editor.restore_ai())
 
+    def _clear_autoplan(self) -> None:
+        self._autoplan_cancel.set()
+        self._autoplan_key = None
+        if self.autoplan_label is not None:
+            self.autoplan_label.setText("")
+
+    def _on_autoplan(self) -> None:
+        key = autoplan_preview_key(self.session, self.editor)
+        if key is None or self._autoplan_future is not None:
+            return
+        self._autoplan_cancel = Event()
+        job = prepare_autoplan(self.session, self.editor, cancelled=self._autoplan_cancel)
+        self._autoplan_key = key
+        self.autoplan_btn.setEnabled(False)
+        self.autoplan_label.setText("Đang tìm gợi ý từ hình học xương. An toàn UNKNOWN.")
+        worker = ThreadPoolExecutor(max_workers=1)
+        try:
+            self._autoplan_future = worker.submit(job)
+        finally:
+            worker.shutdown(wait=False)
+        self._autoplan_timer.start()
+
+    def _finish_autoplan(self) -> None:
+        future = self._autoplan_future
+        if future is None or not future.done():
+            return
+        self._autoplan_timer.stop()
+        self._autoplan_future = None
+        key = autoplan_preview_key(self.session, self.editor)
+        self.autoplan_btn.setEnabled(key is not None)
+        if key is None or key != self._autoplan_key:
+            self._clear_autoplan()
+            return
+        try:
+            result = future.result()
+            if result["status"] == "ESTIMATED" and result["suggestion"]:
+                proposal = self.editor.current_pose.replaced(**result["suggestion"])
+                text = "Chỉ xem, chưa áp dụng. Cần bác sĩ kiểm tra.\n" + proposal.summary_vi()
+            elif result["status"] == "NO_IMPROVEMENT":
+                text = "Không tìm thấy vị trí cải thiện độ dư hình học."
+            else:
+                text = "Chưa đủ số đo ở vị trí hiện tại để gợi ý."
+        except Exception as exc:  # fail closed, report worker errors on the UI thread
+            text = f"Không tính được gợi ý VNS. {exc}"
+        self.autoplan_label.setText("VNS · ESTIMATED · An toàn UNKNOWN\n" + text)
+
     def _on_handles_toggled(self, checked: bool) -> None:
         if self.editor is not None and self.editor.scene is not None:
             self.editor.scene.set_handles_visible(bool(checked) and self._handles_allowed(self.editor))
@@ -268,6 +336,7 @@ class ImplantEditPanel:
         if editor is None or self._bundle_ref is not self.session.demo_bundle:
             return
         if editor.preview_only:
+            self._clear_autoplan()
             if not self.session.demo_mode or self.session.real_seed is not None:
                 return
             self.session.draft_implant_pose = editor.current_pose
@@ -286,6 +355,12 @@ class ImplantEditPanel:
         if not _HAS_QT or self.widget is None:
             return
         editor = self._ensure_editor()
+        key = autoplan_preview_key(self.session, editor)
+        if key != self._autoplan_key and self._autoplan_key is not None:
+            self._clear_autoplan()
+        self.autoplan_btn.setVisible(key is not None)
+        self.autoplan_label.setVisible(key is not None)
+        self.autoplan_btn.setEnabled(key is not None and self._autoplan_future is None)
         if editor is None:
             msg = self._error or (
                 self.session.locked_message(7) if self.session.is_real_case()
