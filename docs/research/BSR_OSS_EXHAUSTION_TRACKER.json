@@ -794,7 +794,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-mesh/src/path.rs"
         ],
-        "action": "So Gaussian, chi phí đỉnh đến và phục hồi khi greedy kẹt. Với vòng lõm, điểm lặp và hai lá sát nhau, đo Hausdorff và số thành phần."
+        "action": "So Gaussian, chi phí đỉnh đến và phục hồi khi greedy kẹt. Với vòng lõm, điểm lặp và hai lá sát nhau, đo Hausdorff và số thành phần.",
+        "implementation": "ivn/margin_line.py project_selection_loop dùng hai đoạn kề mẫu gần nhất, chi phí có hướng theo đỉnh đến. Greedy kẹt chạy lại Dijkstra từ đầu đoạn. K21 giữ chi phí độ cong, dùng Gaussian khi kẹt qua mốc thứ ba. Đối chiếu vtkSelectPolyData trong PythonSlicer.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-07_DONE.md",
+        "tests": "tests/test_v2_07_margin_crown_bottom.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-12-02",
@@ -810,7 +814,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-design/src/inner.rs"
         ],
-        "action": "So seed do caller truyền với mọi scalar ≤0 trên lưới phẳng xoay và tam giác tù. Kiểm trùng seed, ID lỗi và mẫu số suy biến."
+        "action": "So seed do caller truyền với mọi scalar ≤0 trên lưới phẳng xoay và tam giác tù. Kiểm trùng seed, ID lỗi và mẫu số suy biến.",
+        "implementation": "ivn/crown_bottom.py geodesic_from_margin nhận đúng một nguồn, ID tường minh hoặc mọi scalar hữu hạn ≤0. Kiểm ID trước ép kiểu, loại trùng và chặn mẫu số suy biến. K23 dùng ID vòng trên mesh gốc vì không có vùng đệm gắn nhãn. Với vòng kín có thứ tự, KS chỉ nội suy hai nguồn trên cạnh liên tiếp theo một trong hai chiều. Kiểm cận Euclid trên toàn vòng trước khi lấy cực tiểu từng đỉnh. Giữ kiểm độc lập sau lan truyền.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-07_DONE.md",
+        "tests": "tests/test_v2_07_margin_crown_bottom.py, tests/test_audit_v207.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-12-03",
@@ -1261,7 +1269,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-design/src/margin.rs"
         ],
-        "action": "Thử ghép waxup lệch π với số điểm chẵn/lẻ và trục đối song song. Kiểm vòng kín khi quay chung và hòa độ cao."
+        "action": "Thử ghép waxup lệch π với số điểm chẵn/lẻ và trục đối song song. Kiểm vòng kín khi quay chung và hòa độ cao.",
+        "implementation": "ivn/margin_line.py waxup_opposites kiểm phép ghép theo pha trên vòng kín. N lẻ nội suy tuần hoàn, lấy độ cao trung điểm theo trục cục bộ và giữ cặp đầu khi hòa trong cận làm tròn theo chuẩn tọa độ, kể cả khi quay khứ hồi về trục tọa độ. K21 lưu ID chẩn đoán, không dời bờ.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-07_DONE.md",
+        "tests": "tests/test_v2_07_margin_crown_bottom.py, tests/test_audit_v207.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-17-08",
@@ -1278,7 +1290,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-mesh/src/region.rs"
         ],
-        "action": "Theo dõi ID gần nhất khi hòa, index âm dù khoảng cách hữu hạn và thay topology sau clean. Kiểm giao tuyến hở, lồng và khe hẹp."
+        "action": "Theo dõi ID gần nhất khi hòa, index âm dù khoảng cách hữu hạn và thay topology sau clean. Kiểm giao tuyến hở, lồng và khe hẹp.",
+        "implementation": "ivn/margin_line.py kiểm ID gần nhất, giữ ID cuối khi hòa trong các mặt gần nhất. ivn/crown_bottom.py kiểm dấu SHA-256 của mesh K21 và ID sau chia nhỏ trước K23. Sau clean đổi topology phải dò lại. Thử hai lá gần nhau bằng vtkCleanPolyData.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-07_DONE.md",
+        "tests": "tests/test_v2_07_margin_crown_bottom.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-17-09",
@@ -1302,7 +1318,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-mesh/src/path.rs"
         ],
-        "action": "So seed GW với vét cạn ở n=9, 10 và trên 10.000. Ghi seed hợp lệ bị bỏ qua do ngân sách floor(n/10) và chặn danh sách rỗng."
+        "action": "So seed GW với vét cạn ở n=9, 10 và trên 10.000. Ghi seed hợp lệ bị bỏ qua do ngân sách floor(n/10) và chặn danh sách rỗng.",
+        "implementation": "ivn/margin_line.py compare_gw_seeds phát lại mức rand modulo 10000, báo ID bỏ sót so với vét cạn ở n=9, 10 và 10001. K23 không dùng chọn ngẫu nhiên và từ chối tập nguồn rỗng.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-07_DONE.md",
+        "tests": "tests/test_v2_07_margin_crown_bottom.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-18-01",
@@ -1667,7 +1687,11 @@
         "oss": [
           "opensource/DentCraft/crates/dentcraft-mesh/src/region.rs"
         ],
-        "action": "Chọn cell khi cả ba scalar hữu hạn ≤0. Thử bit ID 31/32, 0 và số dương kế tiếp. Kiểm riêng giao tuyến rỗng, hở, nhiều thành phần và tính đơn của vòng."
+        "action": "Chọn cell khi cả ba scalar hữu hạn ≤0. Thử bit ID 31/32, 0 và số dương kế tiếp. Kiểm riêng giao tuyến rỗng, hở, nhiều thành phần và tính đơn của vòng.",
+        "implementation": "ivn/margin_line.py inside_cell_ids chọn trọn tam giác có ba scalar hữu hạn ≤0. intersection_loop kiểm riêng bậc, số thành phần và hình chiếu đơn. K21 và K23 cắt đồ thị mặt theo cạnh của vòng và kiểm hai miền độc lập với số cell được chọn.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-07_DONE.md",
+        "tests": "tests/test_v2_07_margin_crown_bottom.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-25-03",

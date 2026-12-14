@@ -1,6 +1,6 @@
 """RESEARCH ONLY - KHÔNG DÙNG ĐIỀU TRỊ. K23 - mặt trong mão (intaglio) với khe xi măng BIẾN THIÊN theo khoảng cách trắc địa từ đường margin.
 
-Opt-in, module mới; không đổi hành vi ``mesh_offset`` / ``crown`` / ``margin_line``.
+K21 → K23 trong pipeline phục hình. Không suy dấu vùng đệm từ hình học mặt chuẩn bị.
 
 Phương pháp (viết độc lập từ mô tả toán học; nguồn: dossier R_G2 §1, §2, §4, §5 đã kiểm R_G2_verification,
 chỉ dùng mục XÁC NHẬN; không chép mã BSR):
@@ -49,7 +49,10 @@ from ivn.mesh_offset import (
     signed_distance_grid,
     validate_closed_mesh,
 )
-from ivn.mesh_ops import mesh_topology_report
+from ivn.margin_line import (
+    MarginLineError, MarginLineResult, _margin_digest, _partition_margin, _selection_mask,
+)
+from ivn.mesh_ops import _check_mesh, mesh_topology_report
 from ivn.mesh_qc import MeshError
 
 __all__ = [
@@ -270,7 +273,9 @@ def _edge_graph(V: np.ndarray, F: np.ndarray):
     return g, e
 
 
-def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarray) -> np.ndarray:
+def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarray,
+                margin_next: Optional[np.ndarray] = None,
+                distance_floor: Optional[np.ndarray] = None) -> np.ndarray:
     """Cho mỗi tam giác (trong ``tri_mask``) và mỗi đỉnh C: cực tiểu theo điểm p trên cạnh đối AB của
     d_A + lam (d_B - d_A) + |C - p| (lam in [0,1]); nghiệm kín x* = s0 - m h / sqrt(1 - m^2) (m = độ dốc dọc AB).
     Trả mảng (V,) giá trị ứng viên nhỏ nhất (inf nếu không có)."""
@@ -284,6 +289,12 @@ def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarra
         b_i = F[idx, (r + 2) % 3]
         da, db = d[a_i], d[b_i]
         ok = np.isfinite(da) & np.isfinite(db)
+        if margin_next is not None:
+            # Two seeds give zero along all of AB only on a true margin
+            # edge. A mesh chord between them has just two zero endpoints,
+            # already handled by Dijkstra, even when another sheet is near.
+            ok &= ((da != 0) | (db != 0)
+                   | (margin_next[a_i] == b_i) | (margin_next[b_i] == a_i))
         if not np.any(ok):
             continue
         c_i, a_i, b_i, da, db = c_i[ok], a_i[ok], b_i[ok], da[ok], db[ok]
@@ -292,45 +303,101 @@ def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarra
         ln = np.linalg.norm(e, axis=1)
         ac = C_ - A_
         s0 = np.einsum("ij,ij->i", ac, e) / ln
-        h2 = np.maximum(np.einsum("ij,ij->i", ac, ac) - s0 * s0, 0.0)
-        h = np.sqrt(h2)
+        # Avoid cancellation of two nearly equal squares on obtuse triangles.
+        h = np.linalg.norm(np.cross(ac, e), axis=1) / ln
         m = (db - da) / ln
         valid = np.abs(m) < 1.0 - 1e-12
         sq = np.sqrt(np.maximum(1.0 - m * m, 0.0))
         x = np.where(valid, s0 - m * h / np.where(valid, sq, 1.0), -1.0)
         inside = valid & (x >= 0.0) & (x <= ln)
         cand = da + m * s0 + h * sq
-        sel = inside
-        if np.any(sel):
-            np.minimum.at(out, c_i[sel], cand[sel])
+        if distance_floor is not None:
+            # Later fronts can also meet across AB. Reject an impossible
+            # interpolation before reduction, never replace it by the bound.
+            inside &= cand >= distance_floor[c_i] - _KS_TOL
+        if np.any(inside):
+            np.minimum.at(out, c_i[inside], cand[inside])
     return out
 
 
-def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any, *, cutoff_mm: float, method: str) -> np.ndarray:
+def _distance_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
+    try:
+        v, f = _check_mesh(V, F)
+    except (MeshError, TypeError, ValueError, OverflowError) as exc:
+        raise CrownBottomError(f"invalid distance mesh: {exc}") from exc
+    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    area2 = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    if not np.isfinite(area2).all() or np.any(area2 <= 0):
+        raise CrownBottomError("degenerate distance triangle")
+    return v, f
+
+
+def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any = None, *, cutoff_mm: float,
+                         method: str, selection_scalars: Any = None) -> np.ndarray:
     """Khoảng cách trắc địa xấp xỉ từ tập đỉnh nguồn (khoảng cách 0), cắt ở ``cutoff_mm`` (xa hơn: inf).
 
+    Dùng đúng một nguồn. ID vòng K21 trên mesh gốc, hoặc mọi đỉnh có scalar chọn
+    hữu hạn ≤ 0 trên mesh đã có vùng đệm (CAD 1800fc800). Không suy vùng đệm.
+    Với ID tạo vòng cạnh kín theo thứ tự truyền, chỉ nội suy hai nguồn
+    dọc cạnh của vòng, kể cả cạnh nối cuối với đầu. Tập scalar không có thứ tự.
     ``dijkstra``: đường đi theo cạnh (cận trên của trắc địa thật).
     ``dijkstra_ks``: khởi tạo bằng Dijkstra rồi lặp cập nhật tam giác Kimmel-Sethian (chỉ giảm giá trị) tới
     hội tụ (``_KS_TOL``) hoặc ``_KS_MAX_ITERS`` (không hội tụ -> raise). Không phải trắc địa chính xác.
     """
-    v = np.asarray(V, dtype=np.float64)
-    f = np.asarray(F, dtype=np.int64)
-    seeds = np.unique(np.asarray(seed_vertex_ids, dtype=np.int64))
+    v, f = _distance_mesh(V, F)
+    if (seed_vertex_ids is None) == (selection_scalars is None):
+        raise CrownBottomError("supply exactly one geodesic seed source")
+    ordered = None
+    if selection_scalars is not None:
+        try:
+            mask = _selection_mask(selection_scalars)
+        except MarginLineError as exc:
+            raise CrownBottomError(str(exc)) from exc
+        if len(mask) != len(v):
+            raise CrownBottomError("one selection scalar required per vertex")
+        seeds = np.flatnonzero(mask)
+    else:
+        try:
+            raw = np.asarray(seed_vertex_ids)
+        except (TypeError, ValueError) as exc:
+            raise CrownBottomError("invalid seed IDs") from exc
+        # NumPy coerces a mixed Python sequence such as [False, 2] to integers.
+        if (raw.ndim != 1 or raw.dtype.kind not in "iu"
+                or (not isinstance(seed_vertex_ids, np.ndarray)
+                    and any(isinstance(i, (bool, np.bool_)) for i in seed_vertex_ids))):
+            raise CrownBottomError("seed IDs must be a vector of integers")
+        seeds, first = np.unique(raw, return_index=True)
+        ordered = raw[np.sort(first)].astype(np.int64, copy=False)
     if method not in _GEODESIC_METHODS:
         raise CrownBottomError(f"geodesic_method phải thuộc {_GEODESIC_METHODS}")
-    if not (math.isfinite(cutoff_mm) and cutoff_mm > 0):
+    if (isinstance(cutoff_mm, (bool, np.bool_))
+            or not isinstance(cutoff_mm, (int, float, np.integer, np.floating))
+            or not (math.isfinite(cutoff_mm) and cutoff_mm > 0)):
         raise CrownBottomError("cutoff_mm phải hữu hạn và > 0")
-    if seeds.size == 0 or seeds.min() < 0 or seeds.max() >= v.shape[0]:
+    if seeds.size == 0 or int(seeds.min()) < 0 or int(seeds.max()) >= v.shape[0]:
         raise CrownBottomError("đỉnh nguồn rỗng hoặc ngoài phạm vi")
+    seeds = seeds.astype(np.int64, copy=False)
     graph, _ = _edge_graph(v, f)
+    if np.any(np.diff(graph.indptr)[seeds] == 0):
+        raise CrownBottomError("isolated geodesic seed")
+    if not np.isfinite(graph.data).all() or np.any(graph.data <= 0):
+        raise CrownBottomError("invalid geodesic edge length")
     lim = cutoff_mm * _DIJKSTRA_CUT_FACTOR
     d = dijkstra(graph, directed=False, indices=seeds, min_only=True, limit=lim)
     d = np.asarray(d, dtype=np.float64)
     if method == "dijkstra_ks":
+        margin_next = None
+        distance_floor = None
+        if ordered is not None and len(ordered) >= 3 and np.all(graph[ordered, np.roll(ordered, -1)] > 0):
+            margin_next = np.full(len(v), -1, dtype=np.int64)
+            margin_next[ordered] = np.roll(ordered, -1)
+            # The nearest vertex need not touch the nearest segment. Use
+            # the whole loop, retaining the Dijkstra buffer beyond cutoff.
+            distance_floor = np.minimum(_euclid_to_margin(v, v[ordered], cutoff_mm), cutoff_mm)
         changed = np.isfinite(d)
         for it in range(_KS_MAX_ITERS):
             tri_mask = changed[f].any(axis=1)
-            cand = _ks_updates(v, f, d, tri_mask)
+            cand = _ks_updates(v, f, d, tri_mask, margin_next, distance_floor)
             better = cand < d - _KS_TOL
             better[seeds] = False
             if not np.any(better):
@@ -352,8 +419,7 @@ def closest_on_mesh(V: Any, F: Any, points: Any, *, knn: int = 8, _cache: Option
     KD-tree trên tâm tam giác; xác nhận chính xác: tam giác ngoài ``knn`` láng giềng có khoảng cách >=
     d_k - r_max; điểm chưa được xác nhận quét lại bằng truy vấn bán kính (kết quả luôn chính xác).
     """
-    v = np.asarray(V, dtype=np.float64)
-    f = np.asarray(F, dtype=np.int64)
+    v, f = _distance_mesh(V, F)
     pts = np.asarray(points, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 3 or not np.all(np.isfinite(pts)):
         raise CrownBottomError("points: cần (K,3) hữu hạn")
@@ -442,11 +508,14 @@ def closest_on_mesh(V: Any, F: Any, points: Any, *, knn: int = 8, _cache: Option
     d20 = np.einsum("ij,ij->i", v2, v0)
     d21 = np.einsum("ij,ij->i", v2, v1)
     den = d00 * d11 - d01 * d01
-    with np.errstate(divide="ignore", invalid="ignore"):
-        bv = (d11 * d20 - d01 * d21) / den
-        bw = (d00 * d21 - d01 * d20) / den
+    if not np.isfinite(den).all() or np.any(den <= 0):
+        raise CrownBottomError("degenerate barycentric denominator")
+    bv = (d11 * d20 - d01 * d21) / den
+    bw = (d00 * d21 - d01 * d20) / den
     bary = np.stack([1.0 - bv - bw, bv, bw], axis=1)
-    bary = np.clip(np.nan_to_num(bary, nan=1.0 / 3.0), 0.0, None)
+    if not np.isfinite(bary).all() or not np.isfinite(dist).all():
+        raise CrownBottomError("nonfinite nearest point")
+    bary = np.clip(bary, 0.0, None)
     bary /= bary.sum(axis=1, keepdims=True)
     return dist, tri, bary
 
@@ -470,15 +539,8 @@ def _check_margin(V: np.ndarray, F: np.ndarray, ids: Any) -> np.ndarray:
         raise CrownBottomError("margin: chỉ số đỉnh ngoài mesh (margin không nằm trên mesh)")
     if np.unique(m).size != m.size:
         raise CrownBottomError("margin: đỉnh lặp trong vòng (không phải vòng đơn)")
-    nv = V.shape[0]
-    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
-    e.sort(axis=1)
-    keys = np.unique(e[:, 0] * nv + e[:, 1])
-    nxt = np.roll(m, -1)
-    lo, hi = np.minimum(m, nxt), np.maximum(m, nxt)
-    ek = lo * nv + hi
-    if not np.all(np.isin(ek, keys)):
-        raise CrownBottomError("margin: có cặp đỉnh liên tiếp không là cạnh của mesh (margin không nằm trên mesh)")
+    if np.unique(V[m], axis=0).shape[0] != m.size:
+        raise CrownBottomError("margin: repeated coordinates")
     return m
 
 
@@ -784,6 +846,10 @@ def build_crown_bottom(
     if mt is not None:
         reach = max(reach, float(mt.T_mm))
     E = _input_gates(V, F, margin, params, reach)
+    try:
+        partition = _partition_margin(V, F, margin)
+    except MarginLineError as exc:
+        raise CrownBottomError(str(exc)) from exc
     w_vertex = geodesic_from_margin(V, F, margin, cutoff_mm=reach, method=params.geodesic_method)
     geo_err = _check_geodesic_independent(E, w_vertex, params, reach)
     f_g = _remap_threshold(w_vertex, g, L)
@@ -855,6 +921,9 @@ def build_crown_bottom(
         "formula": "gap = A*(1-S(f)); f(w) = 1 (w<=g) | 1-(w-g)/L | 0; surface = {d_signed = gap}",
         "profile": params.profile,
         "geodesic_method": params.geodesic_method,
+        "seed_source": "margin_vertex_ids",
+        "seed_count": int(margin.size),
+        "margin_partition": partition,
         "geodesic_is_exact": False,
         "grid_bound_estimate_mm": grid_bound,
         "grid_shape": [int(x) for x in shape],
@@ -876,6 +945,14 @@ def crown_bottom_from_margin(margin_result: Any, params: CrownBottomParams) -> C
     for attr in ("V", "F", "vertex_ids"):
         if not hasattr(margin_result, attr):
             raise CrownBottomError(f"margin_result thiếu thuộc tính {attr}")
+    if getattr(margin_result, "closed", True) is not True:
+        raise CrownBottomError("open margin")
+    if isinstance(margin_result, MarginLineResult):
+        # After clean/remesh even an in-range ID can point at a different sheet.
+        v, f, ids = margin_result.V, margin_result.F, margin_result.vertex_ids
+        if (margin_result.provenance.get("margin_mesh_sha256") != _margin_digest(v, f, ids)
+                or not np.array_equal(v[ids], margin_result.points)):
+            raise CrownBottomError("margin mesh or vertex IDs changed, trace again")
     return build_crown_bottom(margin_result.V, margin_result.F, margin_result.vertex_ids, params)
 
 
