@@ -44,6 +44,7 @@ def nvidia():
         return {"present": False}
     try:
         out = subprocess.run([exe, "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+                             env={**os.environ, "PYTHONUTF8": "1"},
                              capture_output=True, text=True, timeout=20).stdout.strip()
         return {"present": True, "gpus": [l.strip() for l in out.splitlines()]}
     except Exception as e:  # noqa: BLE001

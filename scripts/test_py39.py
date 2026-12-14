@@ -50,7 +50,7 @@ def _run(
     return subprocess.run(
         list(cmd),
         cwd=str(cwd) if cwd is not None else None,
-        env=env,
+        env={**(os.environ if env is None else env), "PYTHONUTF8": "1"},
         shell=False,
         check=False,
         text=True,

@@ -18,7 +18,7 @@ import traceback
 from pathlib import Path
 
 ACTOR = "BAC-SI-TAI-MAY"  # khong con o nhap ma (Huy 11/12)
-T_LOAD = "N\u1ea1p ca \u0111\u00e3 ch\u1ecdn"
+LOAD_LABELS = {"N\u1ea1p ca \u0111\u00e3 ch\u1ecdn", "N\u1ea1p ca m\u1eabu \u0111\u00e3 ch\u1ecdn"}
 T_REVIEW = "B\u1eaft \u0111\u1ea7u r\u00e0 so\u00e1t"
 T_APPROVE = "Duy\u1ec7t b\u01b0\u1edbc n\u00e0y"
 
@@ -93,7 +93,7 @@ def main():
         need(idx >= 0, "combo thieu muc r46")
         combo.setCurrentIndex(idx)
         pump()
-        need(str(shell._load_btn.text) == T_LOAD, "sai nhan nut nap ca")
+        need(str(shell._load_btn.text) in LOAD_LABELS, "sai nhan nut nap ca")
         click(shell._load_btn)
         need(not status().startswith("BLOCKED"), "nap ca loi: " + status())
         need(shell.session.demo_bundle.case_key == "r46", "nap sai ca")

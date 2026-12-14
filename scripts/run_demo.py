@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -156,6 +157,7 @@ def _get_git_commit() -> str:
         proc = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
             cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONUTF8": "1"},
             capture_output=True,
             text=True,
             encoding="utf-8",

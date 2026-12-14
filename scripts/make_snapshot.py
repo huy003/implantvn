@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ def _run_git(args: list[str], repo_root: Path) -> subprocess.CompletedProcess[st
     return subprocess.run(
         ["git", *args],
         cwd=str(repo_root),
+        env={**os.environ, "PYTHONUTF8": "1"},
         capture_output=True,
         text=True,
         encoding="utf-8",

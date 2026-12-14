@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Optional
+from typing import BinaryIO, Optional
 from uuid import uuid4
 
 import numpy as np
@@ -159,6 +161,22 @@ def import_clinic_case(dicom_dir: Path, ios_path: Path, jaw: str,
     return bundle
 
 
+def _segmentator_diagnostic(stream: Optional[BinaryIO]) -> str:
+    """Drain stderr even after a match. Only fixed messages may leave this reader."""
+    reason = "Kiểm tra môi trường và bộ nhớ."
+    if stream is None:
+        return reason
+    overlap = b""
+    while chunk := stream.read(4096):
+        data = overlap + chunk.lower()
+        if re.search(rb"\boom\b|out of memory|outofmemory|memoryerror|cannot allocate memory|bad_alloc", data):
+            reason = "Không đủ bộ nhớ (OOM)."
+        elif re.search(rb"modulenotfounderror|no module named|importerror|dll load failed", data):
+            reason = "Thiếu hoặc không nạp được thư viện phụ thuộc."
+        overlap = data[-64:]  # A diagnostic may straddle two reads.
+    return reason
+
+
 def _run_segmentator(key, seg_home, cancel_requested):
     from ivn.seg_runner import check_cancelled
     from .real_segmentation import _segmentator_paths, run_real_segmentation
@@ -174,13 +192,19 @@ def _run_segmentator(key, seg_home, cancel_requested):
     _segmentator_paths(seg_home)
     python = Path(home) / "bin" / ("python-real.exe" if os.name == "nt" else "python-real")
     root = _find_repo_root()
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join((str(root), str(root / "slicer" / "ImplantVN"),
-                                         env.get("PYTHONPATH", "")))
+    paths = [str(root), str(root / "slicer" / "ImplantVN")]
+    paths.extend(p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)
     with TemporaryDirectory() as tmp:
         stop = Path(tmp) / "cancel"
         cmd = [str(python), "-m", __name__, key, str(seg_home), str(stop)]
-        with subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+        try:
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join(paths), "PYTHONUTF8": "1"}
+            child = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except OSError:
+            raise ClinicImportError("Không khởi chạy được DentalSegmentator. Kiểm tra Python của Slicer.") from None
+        with child as proc, ThreadPoolExecutor(max_workers=1) as reader:
+            # Drain concurrently so a full pipe cannot block cancellation or child exit.
+            diagnostic = reader.submit(_segmentator_diagnostic, getattr(proc, "stderr", None))
             while proc.poll() is None:
                 if cancel_requested and cancel_requested() and not stop.exists():
                     # Let the runner clean up temporary volumes and refuse publication.
@@ -191,7 +215,7 @@ def _run_segmentator(key, seg_home, cancel_requested):
                     continue
         check_cancelled(cancel_requested)
         if proc.returncode:
-            raise ClinicImportError("DentalSegmentator không chạy thành công tại máy. Kiểm tra môi trường và bộ nhớ.")
+            raise ClinicImportError(f"DentalSegmentator dừng với mã thoát {proc.returncode}. {diagnostic.result()}")
 
 
 def segment_clinic_case(bundle: rs.RealSampleBundle, *, seg_home: Path, cancel_requested=None):

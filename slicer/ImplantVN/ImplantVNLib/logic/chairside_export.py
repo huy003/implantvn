@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import sys
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +27,31 @@ def require_export(session: Any, actor: str) -> None:
         _require_export(session, actor, "gói nghiên cứu")
 
 
+def _validate_postprocessing(md: dict, options: GuideOptions) -> None:
+    """Verify the V2-08 settings emitted by GuideOptions.postprocess before publication."""
+    decimation, hugging = md.get("decimation"), md.get("hugging")
+    if options.decimate:
+        if not isinstance(decimation, dict) or decimation.get("requested_fraction") != 0.975:
+            raise ValueError("Tỷ lệ giảm mặt không khớp tùy chọn đã chọn.")
+    elif decimation is not None and decimation != {}:
+        raise ValueError("Dữ liệu giảm mặt không khớp tùy chọn đã chọn.")
+
+    if not options.hugging:
+        if hugging is not None and hugging is not False:
+            raise ValueError("Dữ liệu làm khít không khớp tùy chọn đã chọn.")
+        return
+    params = md.get("hugging_parameters")
+    if not isinstance(hugging, dict) or not isinstance(params, dict):
+        raise ValueError("Thiếu thông số làm khít hoặc RMS.")
+    offset = md["guide_parameters"].get("offset_mm")
+    gap, reach = params.get("target_gap_mm"), params.get("reach_mm")
+    values = (offset, gap, reach, hugging.get("rms_gap_mm"), hugging.get("initial_rms_gap_mm"))
+    if (not all(type(v) in (int, float) and 0 <= v <= sys.float_info.max for v in values)
+            or gap != offset
+            or not math.isclose(reach, offset + 0.005, rel_tol=0, abs_tol=1e-9)):
+        raise ValueError("Không xác nhận được thông số làm khít và RMS.")
+
+
 def validate_package(folder: Path, pdf: Path, spacing: float, *, options: GuideOptions | None = None) -> None:
     stl, metadata = folder / "guide.stl", folder / "metadata.json"
     if (pdf.parent != folder or pdf.suffix.lower() != ".pdf"
@@ -46,20 +72,15 @@ def validate_package(folder: Path, pdf: Path, spacing: float, *, options: GuideO
         raise ValueError("STL hoặc thông tin xác nhận bản nháp không hợp lệ.")
     if options is not None:
         expected = "gingival" if options.gingival_curve is not None and options.edited_rim is None else "explicit"
-        if (md["guide_curve"]["source"] != expected
-                or bool(md.get("decimation")) != options.decimate
-                or bool(md.get("hugging")) != options.hugging):
+        if md["guide_curve"]["source"] != expected:
             raise ValueError("Dữ liệu máng không khớp tùy chọn đã chọn.")
+        _validate_postprocessing(md, options)
         if options.edited_rim is not None:
             points = options.edited_rim.tolist()
             if points and points[0] == points[-1]:
                 points.pop()  # The pipeline strips the repeated closing point.
             if md["footprint_points_lps"] != points:
                 raise ValueError("Đường viền đã chỉnh không khớp với bản xuất.")
-        if options.hugging and (md["hugging_parameters"]["target_gap_mm"] != md["guide_parameters"]["offset_mm"]
-                                or not math.isfinite(md["hugging"]["rms_gap_mm"])
-                                or not math.isfinite(md["hugging"]["initial_rms_gap_mm"])):
-            raise ValueError("Không xác nhận được thông số làm khít và RMS.")
     data = pdf.read_bytes()
     if not data.startswith(b"%PDF-") or not data.rstrip().endswith(b"%%EOF"):
         raise ValueError("Tệp PDF không hoàn chỉnh.")

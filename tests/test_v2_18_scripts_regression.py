@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -37,8 +37,15 @@ def test_current_shell_controls_and_audit_mode(name):
     assert "_clinician_input" not in attrs
     assert {"_demo_case_combo", "_load_btn", "_step_buttons", "_step_stack", "_status_label"} <= attrs
     assert {"_require_actor", "_actor_id"} & attrs
-    labels = {"Nạp ca đã chọn", "Bắt đầu rà soát", "Duyệt bước này", "BAC-SI-TAI-MAY"}
+    load_labels = {"Nạp ca đã chọn", "Nạp ca mẫu đã chọn"}
+    labels = load_labels | {"Bắt đầu rà soát", "Duyệt bước này", "BAC-SI-TAI-MAY"}
     assert labels <= strings & _strings(shell)
+    assert any(isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "LOAD_LABELS"
+               and ast.literal_eval(n.value) == load_labels for n in tree.body)
+    operator = ast.NotIn if name == "slicer_real_sample_check.py" else ast.In
+    assert any(isinstance(n, ast.Compare) and ast.unparse(n.left) == "str(shell._load_btn.text)"
+               and isinstance(n.ops[0], operator) and ast.unparse(n.comparators[0]) == "LOAD_LABELS"
+               for n in ast.walk(tree))
     assert any(c.func.attr == "set_workflow_mode" and c.args and isinstance(c.args[0], ast.Constant)
                and c.args[0].value == "audit" for c in calls)
     created = next(c.lineno for c in calls if c.func.attr == "createNewWidgetRepresentation")
@@ -71,11 +78,14 @@ def _scan(tmp_path, code):
 
 
 def test_paths_and_posix_apis_ignore_comments_and_docstrings(tmp_path):
-    assert _scan(tmp_path, '''"""Example /Users/foo and os.fork()."""
+    # Generate the macOS paths in the probe, including on a Windows host.
+    users = PurePosixPath("/", "Users")
+    app = PurePosixPath("/", "Applications", "Slicer.app")
+    assert _scan(tmp_path, f'''"""Example {users}/foo and os.fork()."""
 # signal.SIGKILL
 import os as system, signal as sig
-path = f"/Users/{user}/demo"
-launcher = "/Applications/Slicer.app/Contents/MacOS/Slicer"
+path = f"{users}/{{user}}/demo"
+launcher = "{app}/Contents/MacOS/Slicer"
 system.fork()
 sig.signal(sig.SIGUSR1, handle)
 from signal import SIGALRM as alarm_signal

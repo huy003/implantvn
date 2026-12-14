@@ -115,6 +115,7 @@ def build(frames_dir: Path, out_mp4: Path) -> Path:
         [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
          "-vf", "fps=24,format=yuv420p", "-c:v", "libx264", "-crf", "23", "-preset", "medium",
          "-movflags", "+faststart", str(out_mp4)],
+        env={**os.environ, "PYTHONUTF8": "1"},
         check=True,
     )
     size_mb = out_mp4.stat().st_size / 1e6

@@ -66,7 +66,6 @@ class GuideExportPanel:
         self._suggested_rim = None
         self._suggestion = None
         self._suggestion_job = None
-        self._option_case_id = id(session.demo_bundle)
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
         layout = qt.QVBoxLayout(self.widget)
@@ -209,7 +208,8 @@ class GuideExportPanel:
 
     def _reset_case_options(self):
         """Detach the previous case's markups without deleting a clinician's edits."""
-        self._option_case_id = id(self.session.demo_bundle)
+        # Set before changing controls, whose signals can re-enter refresh().
+        self._option_bundle = self.session.demo_bundle
         self._cancel_suggestion()
         draft = self._suggested_rim
         if draft is not None and draft.GetScene() is not None:
@@ -626,8 +626,11 @@ class GuideExportPanel:
 
     def refresh(self) -> None:
         demo = self.session.demo_mode and self.session.is_real_case() and self.session.layers.mode == "clinician"
-        if hasattr(self, "_option_case_id") and self._option_case_id != id(self.session.demo_bundle):
-            self._reset_case_options()
+        if hasattr(self, "gingival_marks"):
+            if not hasattr(self, "_option_bundle"):
+                self._option_bundle = self.session.demo_bundle
+            elif self._option_bundle is not self.session.demo_bundle:
+                self._reset_case_options()
         if hasattr(self, "_watched"):
             nodes = [self.ios_provider() if self.ios_provider else None]
             nodes.extend(c.currentNode() for c in (self.ios, self.rim, self.implant_axis, self.direction, self.window))
@@ -693,6 +696,8 @@ class GuideExportPanel:
         if (self.session.layers.mode != "clinician" or self._preview_future is not None
                 or getattr(self, "_package_job", None) or getattr(self, "_suggestion_job", None)):
             return
+        if hasattr(self, "_place"):
+            self._place.setPlaceModeEnabled(False)
         try:
             key = self._preview_key()
             if key is None:
@@ -727,14 +732,19 @@ class GuideExportPanel:
                 self.status.setText("")
                 return
             result = future.result()
+            # A geometry-only preview can omit the optional processing summary.
+            # Publishing always rebuilds the guide and validates its own metadata.
+            metadata = getattr(result, "metadata", None)
+            if metadata is None and any(self._processing_flags()):
+                raise GuidePipelineError("Thiếu thông tin xử lý máng xem thử.")
+            details = self._option_lines(metadata) if metadata is not None else []
             body = result.guide.body
             node = publish_mesh(body.vertices, body.faces, name=PREVIEW_LABEL, color_rgb=(1.0, 0.65, 0.15), opacity=0.7)
             self.preview_node = node
             node.SetAttribute("ImplantVN.Provenance", PREVIEW_LABEL)
             node.SetSaveWithScene(False)
             self.last_preview = result
-            self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.",
-                                           *self._option_lines(result.metadata)]))
+            self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.", *details]))
         except Exception as exc:  # noqa: BLE001 - báo lỗi worker trên UI, không chuyển sang kết quả xuất
             self._clear_preview()
             self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
@@ -758,6 +768,7 @@ class GuideExportPanel:
 
         if self._package_job or self._preview_future or getattr(self, "_suggestion_job", None):
             return
+        self._place.setPlaceModeEnabled(False)
         self.refresh()
         require_export(self.session, actor)
         key = (self._revision, self._export_key())

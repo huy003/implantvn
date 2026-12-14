@@ -68,7 +68,7 @@ def _default_runner(
     return subprocess.run(
         list(cmd),
         cwd=str(cwd),
-        env=env,
+        env={**env, "PYTHONUTF8": "1"},
         shell=False,
         check=False,
         capture_output=True,
