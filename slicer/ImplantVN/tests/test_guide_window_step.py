@@ -91,3 +91,87 @@ def test_panel_without_qt_headless():
     assert "Đã thêm" in msg and len(panel.step.windows) == 1
     assert "Tự sinh" in panel.on_auto()
     assert "Đã xóa" in panel.on_remove()
+
+
+def test_anchored_reference_and_legacy_warning(step):
+    ctx = synthetic_demo_context()
+    with pytest.warns(DeprecationWarning):
+        step.auto_generate(ctx, start_index=0)
+    ref = step.reference(47, 46, [(-2., 1., 0.), (2., 1., 0.)], (0., 0., -1.))
+    generated = step.auto_generate(ref, implant_fdi=(47,), every_x_tooth=1)
+    assert generated[0].fdi == 46 and generated[0].center_lps == (0., 1., 0.)
+    assert step.last_auto.provenance["implant_fdi"] == (47,)
+    assert step.last_auto.provenance["start_index"] is None
+    assert generated[0].size_mm == pytest.approx((3.6, 9.5, 9.))
+    for pair in ((47, 47), (47, 16), (47, 40)):
+        with pytest.raises(GuideWindowStepError):
+            step.reference(*pair, [(0, 0, 0), (1, 0, 0)], (0, 0, 1))
+    with pytest.raises(GuideWindowStepError):
+        step.auto_generate(ctx, implant_fdi=(47,), start_index=0)
+
+
+def test_no_preview_when_window_overlaps_or_crowds_sleeve(step):
+    ctx = synthetic_demo_context()
+    draft = step.add_window((4., 0., -1.), x_axis_lps=(1, 0, 0), up_axis_lps=(0, 1, 0), size_mm=(4, 3, 8))
+    with pytest.raises(GuideWindowStepError, match="sleeve"):
+        step.build(ctx, minimum_clearance_mm=1.1)
+    step.set_size(draft.window_id, (6, 3, 8))
+    with pytest.raises(GuideWindowStepError, match="sleeve"):
+        step.build(ctx)
+    assert step.last_result is None and step.review_status == "draft"
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+def test_longer_arch_keeps_original_support_and_covers_taller_tooth(step, monkeypatch, sign):
+    from dataclasses import replace
+    from ivn import guide_pipeline as gp
+
+    up = np.array([0., 0., sign])
+    surface = np.array([30., 0., 0.])
+    teeth = np.tile([surface, -surface], (500, 1))
+    # A second peak at arc length 14 is outside the original 11 mm half-arc.
+    extra = np.array([30. * np.cos(14/30), 30. * np.sin(14/30), 0.])
+    vertices = np.array([surface + 6 * up, extra + 7.5 * up])
+
+    def closure(factory, normal, v, f, shell, params):
+        site = factory(normal)
+        pts, extent, levels = gp.footprint_with_levels(site, v, shell, params, crop_cap_h=4.)
+        return gp.ResearchClosure(v, f, {}, None, site, 4., pts, extent, levels, [])
+
+    monkeypatch.setattr(gp, "close_research_scan", closure)
+    base = gp.default_arch_site_params()
+    # Shallow ridges use h_occ - shell/2 and a minimum span of 2 * shell.
+    for params, top in ((base, 10.8), (replace(base, arch_margin_mm=16.), 12.3)):
+        support = step.inspection_support(vertices, None, teeth, up, surface, 3.2, params)
+        mid = support.site.height_of(support.footprint_points_lps)
+        np.testing.assert_allclose(mid - support.extension_mm, 4.4)
+        np.testing.assert_allclose(mid + support.extension_mm, top)
+        assert support.levels["apical_end_h"] == pytest.approx(4.4)
+
+
+@pytest.mark.parametrize("buffer, expected_crops", [(15., 1), (5., 2)])
+def test_extended_rim_checks_all_lateral_planes(step, monkeypatch, buffer, expected_crops):
+    from dataclasses import replace
+    from ivn import guide_pipeline as gp, ios_close
+
+    # The outer radius is 37 mm. Extending the arc from 11 to 18 mm at
+    # radius 30 moves the outer corners about 7.6 mm along the tangent.
+    up = np.array([0., 0., 1.])
+    surface = np.array([30., 0., 0.])
+    teeth = np.tile([surface, -surface], (500, 1))
+    vertices = np.array([surface + 6 * up])
+    calls = []
+
+    def close(factory, normal, v, f, shell, params):
+        site = factory(normal)
+        calls.append(params.arch_margin_mm)
+        roi = ios_close.CropROI(tuple(normal), 6., site.footprint_points_lps, lateral_buffer_mm=buffer)
+        points, extent, levels = gp.footprint_with_levels(site, v, shell, params, crop_cap_h=4.)
+        return gp.ResearchClosure(v, f, {}, roi, site, 4., points, extent, levels, [])
+
+    monkeypatch.setattr(gp, "close_research_scan", close)
+    params = replace(gp.default_arch_site_params(), arch_margin_mm=16.)
+    result = step.inspection_support(vertices, None, teeth, up, surface, 3.2, params)
+    assert calls == [9., 16.][:expected_crops]
+    np.testing.assert_allclose(result.footprint_points_lps[:, :2],
+                               gp.site_from_pose(teeth, params, up, surface).footprint_points_lps[:, :2])
