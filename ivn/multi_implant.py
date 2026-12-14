@@ -71,7 +71,10 @@ class MultiImplantError(Exception):
 def _num(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise MultiImplantError("%s phải là số thực, nhận %r" % (name, value))
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError as exc:
+        raise MultiImplantError(f"{name}: số vượt phạm vi float") from exc
     if not math.isfinite(v):
         raise MultiImplantError("%s phải hữu hạn, nhận %r" % (name, value))
     return v
@@ -157,17 +160,23 @@ class ImplantSolid:
     ) -> "ImplantSolid":
         """Dựng từ ``ImplantPlan`` (duck-typing: platform_lps, axis_lps, diameter_mm, length_mm, catalog_ref).
 
-        ``ImplantPlan``/``CatalogItem`` chỉ có MỘT đường kính -> trụ, trừ khi truyền ``apex_diameter_mm``
-        (khi đó ``plan.diameter_mm`` là đường kính platform). Có ``catalog_item`` thì phải khớp
-        ``catalog_ref``, đường kính và chiều dài (sai khác > 1e-6 mm -> raise, không đoán).
+        Catalog dimensions match exactly. A manually supplied apex remains
+        available for standalone geometry without a catalog lookup.
         """
+        ref = getattr(plan, "catalog_ref", None)
+        if ref is not None and catalog_item is None and apex_diameter_mm is None:
+            raise MultiImplantError("Thiếu catalog_item cho plan.catalog_ref")
         if catalog_item is not None:
-            ref = getattr(plan, "catalog_ref", None)
             if ref is None or ref != getattr(catalog_item, "ref", None):
                 raise MultiImplantError("catalog_item.ref không khớp plan.catalog_ref")
-            for pa, ca in (("diameter_mm", "diameter_mm"), ("length_mm", "length_mm")):
-                if abs(_num(getattr(plan, pa), pa) - _num(getattr(catalog_item, ca), ca)) > 1e-6:
-                    raise MultiImplantError("plan.%s lệch catalog_item.%s" % (pa, ca))
+            for field in ("diameter_mm", "length_mm"):
+                if _num(getattr(plan, field), field) != _num(getattr(catalog_item, field, None), field):
+                    raise MultiImplantError(f"plan.{field} lệch catalog_item.{field}")
+            apex = getattr(catalog_item, "apex_diameter_mm", None)
+            if apex is not None:
+                if apex_diameter_mm is not None and apex != apex_diameter_mm:
+                    raise MultiImplantError("apex_diameter_mm lệch catalog_item")
+                apex_diameter_mm = apex
         d_plat = getattr(plan, "diameter_mm")
         d_apex = d_plat if apex_diameter_mm is None else apex_diameter_mm
         return cls(

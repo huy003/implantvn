@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pydicom
 
+from ivn.catalog import CatalogError, CatalogReview, review_catalog
+
 SOURCE_KINDS = ("cbct_dicom", "pano", "ios_upper", "ios_lower", "bite")
 PANO_SOURCES = ("radiograph", "cbct_reconstruction")
 CASE_SALT_FILENAME = ".case_salt"
@@ -677,3 +679,15 @@ def assert_purpose(case_dir: Path, purpose: str) -> None:
         raise CaseError("consent_and_rights.json thiếu danh sách hợp lệ 'purposes_allowed'")
     if purpose not in allowed:
         raise CaseError(f"Mục đích '{purpose}' không nằm trong purposes_allowed của ca")
+
+
+def load_case_plan(case_dir: Path, catalog: dict) -> tuple[dict, CatalogReview]:
+    """Read plan/plan.json unchanged and report every catalog discrepancy."""
+    path = Path(case_dir) / "plan" / "plan.json"
+    if path.parent.is_symlink() or path.is_symlink():
+        raise CaseError("Từ chối symlink trong đường dẫn plan")
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+        return plan, review_catalog(plan, catalog)
+    except (OSError, ValueError, CatalogError) as exc:
+        raise CaseError(f"Không thể đối chiếu plan: {exc}") from exc

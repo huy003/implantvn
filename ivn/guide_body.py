@@ -366,6 +366,11 @@ class SleeveSeatSpec:
         object.__setattr__(self, "shoulder_from_bottom_mm", sh)
 
 
+def bore_diameter_mm(inner_mm: float, gap_mm: float) -> float:
+    """Diametral clearance, independent of radial wall and axial lip height."""
+    return _num(inner_mm, "inner_mm") + _num(gap_mm, "gap_mm", positive=False)
+
+
 def seat_spec_bsr(d1_mm: float, d2_mm: float, g_mm: float, lip_mm: float, *, opening_side: str,
                   shoulder_from_bottom_mm: float) -> SleeveSeatSpec:
     """Đường kính hốc theo BSR (``BSP!0x140b13140``, dossier §3.1): seat (trừ cứng) D = d₁ + g + 2·lip; kênh D = d₂ + g.
@@ -379,7 +384,7 @@ def seat_spec_bsr(d1_mm: float, d2_mm: float, g_mm: float, lip_mm: float, *, ope
     d2 = _num(d2_mm, "d2_mm")
     g = _num(g_mm, "g_mm", positive=False)
     lip = _num(lip_mm, "lip_mm", positive=False)
-    return SleeveSeatSpec(d1 + g + 2.0 * lip, d2 + g, opening_side, shoulder_from_bottom_mm)
+    return SleeveSeatSpec(d1 + g + 2.0 * lip, bore_diameter_mm(d2, g), opening_side, shoulder_from_bottom_mm)
 
 
 def _seat_sd(rho: np.ndarray, t_cor: np.ndarray, r_seat: float, shoulder: float, opening: str) -> np.ndarray:
@@ -1242,7 +1247,7 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     seat_r: List[Optional[float]] = []
     for i, (sp, st) in enumerate(zip(sleeves, seat_list)):
         if st is None:
-            bore_r.append(0.5 * (sp.sleeve.inner_diameter_mm + gap))
+            bore_r.append(0.5 * bore_diameter_mm(sp.sleeve.inner_diameter_mm, gap))
             seat_r.append(None)
             continue
         rc, rs = 0.5 * st.channel_diameter_mm, 0.5 * st.seat_diameter_mm

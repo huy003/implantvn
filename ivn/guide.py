@@ -19,10 +19,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
+from ivn.catalog import CatalogReview, HandpiecePreset, ReviewedImplant, ReviewedSleeve
 from ivn.decision.model import ImplantPlan
 from ivn.mesh_io import write_stl_binary
 
@@ -35,12 +36,20 @@ class GuideError(Exception):
     """Input không hợp lệ hoặc không tính được (fail closed)."""
 
 
-def _num(x: object, name: str, *, positive: bool = True) -> float:
+def _finite(x: object, name: str) -> float:
     if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating)):
         raise GuideError(f"{name}: {x!r} phải là số hữu hạn")
-    v = float(x)
+    try:
+        v = float(x)
+    except OverflowError as exc:
+        raise GuideError(f"{name}: số vượt phạm vi float") from exc
     if not math.isfinite(v):
         raise GuideError(f"{name}: {x!r} không hữu hạn")
+    return v
+
+
+def _num(x: object, name: str, *, positive: bool = True) -> float:
+    v = _finite(x, name)
     if positive and v <= 0.0:
         raise GuideError(f"{name}: {v} phải > 0")
     if not positive and v < 0.0:
@@ -58,6 +67,50 @@ class LipSpec:
     def __post_init__(self) -> None:
         object.__setattr__(self, "diameter_mm", _num(self.diameter_mm, "lip.diameter_mm"))
         object.__setattr__(self, "height_mm", _num(self.height_mm, "lip.height_mm"))
+
+
+@dataclass(frozen=True)
+class LipHeight:
+    """14025d990 metadata only. Zero is explicit, negative local is a sentinel."""
+
+    local_mm: Optional[float]
+    shared_mm: Optional[float]
+    for_all: bool
+
+    def __post_init__(self) -> None:
+        if type(self.for_all) is not bool:
+            raise GuideError("lip.for_all phải là bool")
+        if self.local_mm is not None:
+            if type(self.local_mm) not in (float, int):
+                raise GuideError("lip.local_mm phải hữu hạn")
+            _finite(self.local_mm, "lip.local_mm")
+        if self.shared_mm is not None:
+            _num(self.shared_mm, "lip.shared_mm", positive=False)
+        if self.source == "shared" and self.shared_mm is None:
+            raise GuideError("Thiếu chiều cao lip chung")
+
+    @property
+    def source(self) -> str:
+        return "shared" if self.for_all or self.local_mm is None or self.local_mm < 0 else "local"
+
+    @property
+    def value_mm(self) -> float:
+        return self.shared_mm if self.source == "shared" else self.local_mm
+
+    def to_dict(self) -> dict:
+        return dict(local_mm=self.local_mm, shared_mm=self.shared_mm, for_all=self.for_all,
+                    source=self.source, value_mm=self.value_mm)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> LipHeight:
+        if not isinstance(data, dict):
+            raise GuideError("Metadata lip phải là object")
+        result = cls(data.get("local_mm"), data.get("shared_mm"), data.get("for_all"))
+        if "value_mm" in data:
+            _num(data["value_mm"], "lip.value_mm", positive=False)
+        if data.get("source", result.source) != result.source or data.get("value_mm", result.value_mm) != result.value_mm:
+            raise GuideError("Nguồn hoặc chiều cao lip không khớp")
+        return result
 
 
 @dataclass(frozen=True)
@@ -96,6 +149,22 @@ class SleeveSpec:
         return self.height_mm + self.lip_height_mm
 
 
+def resolve_sleeve(*, saved: Optional[SleeveSpec], catalog: Optional[SleeveSpec],
+                   wall_mm: float, per_implant: bool) -> Tuple[SleeveSpec, str]:
+    """1405db110 research fallback at initialization only. Never overwrite a saved spec."""
+    if type(per_implant) is not bool:
+        raise GuideError("per_implant phải là bool")
+    for spec, source in ((saved, "saved"), (catalog, "catalog")):
+        if spec is not None:
+            if not isinstance(spec, SleeveSpec):
+                raise GuideError("Cần SleeveSpec")
+            return spec, source
+    wall = _num(wall_mm, "wall_mm")
+    outer = 4.95 + 2 * wall if per_implant else 6.95
+    source = "bsr_observed_slot" if per_implant else "bsr_observed_common"
+    return SleeveSpec(4.95, outer, 4.0, 9.0), source
+
+
 @dataclass(frozen=True)
 class DrillKitSpec:
     """Thông số kit khoan (bắt buộc).
@@ -108,10 +177,22 @@ class DrillKitSpec:
 
     drill_tip_length_mm: float
     available_drill_lengths_mm: Optional[Tuple[float, ...]] = None
+    kit_ref: Optional[str] = None
+    compatible_implant_refs: Optional[Tuple[str, ...]] = None
+    handpiece: Optional[HandpiecePreset] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "drill_tip_length_mm",
                            _num(self.drill_tip_length_mm, "drill_tip_length_mm", positive=False))
+        if any(x is not None for x in (self.kit_ref, self.compatible_implant_refs, self.handpiece)):
+            if not isinstance(self.handpiece, HandpiecePreset) or self.handpiece.kit_ref != self.kit_ref:
+                raise GuideError("Thiếu tay khoan hoặc sai kit")
+            refs = self.compatible_implant_refs
+            if not isinstance(refs, (list, tuple, set, frozenset)) or not refs or any(
+                not isinstance(r, str) or not r or r != r.strip() for r in refs
+            ):
+                raise GuideError("Thiếu danh sách implant tương thích kit")
+            object.__setattr__(self, "compatible_implant_refs", tuple(sorted(set(refs))))
         if self.available_drill_lengths_mm is not None:
             if isinstance(self.available_drill_lengths_mm, (str, bytes)):
                 raise GuideError("available_drill_lengths_mm phải là dãy số")
@@ -122,6 +203,68 @@ class DrillKitSpec:
             if not vals:
                 raise GuideError("available_drill_lengths_mm rỗng (dùng None nếu không có danh sách)")
             object.__setattr__(self, "available_drill_lengths_mm", tuple(sorted(vals)))
+
+
+def check_kit_compatibility(plans: Sequence[ImplantPlan], kit: Optional[DrillKitSpec], *,
+                            saved_kit_ref: str, saved_handpiece: HandpiecePreset) -> None:
+    """1407eb900 checks kit membership for every implant. No current-kit fallback."""
+    refs = tuple(p.catalog_ref if isinstance(p, ImplantPlan) else None for p in plans)
+    _check_kit_refs(refs, kit, saved_kit_ref, saved_handpiece)
+
+
+def _check_kit_refs(implant_refs: Sequence[Optional[str]], kit: Optional[DrillKitSpec],
+                    saved_kit_ref: Optional[str], saved_handpiece: Optional[HandpiecePreset]) -> None:
+    if not isinstance(kit, DrillKitSpec) or not saved_kit_ref or saved_kit_ref != kit.kit_ref:
+        raise GuideError("Không tìm thấy đúng kit đã lưu")
+    if not isinstance(saved_handpiece, HandpiecePreset) or saved_handpiece != kit.handpiece:
+        raise GuideError("Tay khoan hoặc cặp chiều dài không khớp kit đã lưu")
+    if not implant_refs:
+        raise GuideError("Thiếu implant để kiểm kit")
+    refs = set(kit.compatible_implant_refs)
+    for i, ref in enumerate(implant_refs):
+        if ref not in refs:
+            raise GuideError(f"Kit không tương thích implant[{i}]")
+
+
+def _check_sleeve(spec: SleeveSpec, record: ReviewedSleeve) -> None:
+    if not isinstance(spec, SleeveSpec):
+        raise GuideError("Cần SleeveSpec")
+    dimensions = (spec.inner_diameter_mm, spec.outer_diameter_mm, spec.height_mm, spec.offset_mm)
+    lip = None if spec.lip is None else (spec.lip.diameter_mm, spec.lip.height_mm)
+    if dimensions != record.dimensions or lip != record.lip:
+        raise GuideError(f"Sleeve {record.ref} không khớp plan đã lưu")
+
+
+def check_catalog_drill(review: CatalogReview, plan: ImplantPlan, sleeve: SleeveSpec,
+                        kit: DrillKitSpec) -> ReviewedImplant:
+    """Measure one site against a complete, catalog-verified set of kit slots."""
+    item = review.implant_for(plan)
+    if len(review.sleeves) != len(review.implants):
+        raise GuideError("Số sleeve không khớp plan đã lưu")
+    _check_kit_refs(tuple(i.ref for i in review.implants), kit, review.kit_ref, review.handpiece)
+    for implant, record in zip(review.implants, review.sleeves):
+        # With no pose in the snapshot, indistinguishable implants must agree on sleeve geometry.
+        if implant == item:
+            _check_sleeve(sleeve, record)
+    return item
+
+
+def check_catalog_guide(review: CatalogReview, plans: Sequence[ImplantPlan],
+                        sleeves: Sequence[SleeveSpec], kit: Optional[DrillKitSpec]) -> None:
+    """Validate every runtime pose and sleeve before manufacturing."""
+    if not isinstance(review, CatalogReview):
+        raise GuideError("Thiếu đối chiếu catalog")
+    review.require_match()
+    if len(plans) != len(review.implants) or any(
+        not isinstance(plan, ImplantPlan) or not item.matches(plan)
+        for plan, item in zip(plans, review.implants)
+    ):
+        raise GuideError("Thiếu hoặc thay đổi implant trong plan")
+    if len(sleeves) != len(plans) or len(sleeves) != len(review.sleeves):
+        raise GuideError("Số sleeve không khớp plan đã lưu")
+    for spec, record in zip(sleeves, review.sleeves):
+        _check_sleeve(spec, record)
+    check_kit_compatibility(plans, kit, saved_kit_ref=review.kit_ref, saved_handpiece=review.handpiece)
 
 
 def _unit_axis(plan: ImplantPlan) -> np.ndarray:
@@ -196,6 +339,8 @@ def drill_depth_mm(plan: ImplantPlan, sleeve: SleeveSpec, kit: DrillKitSpec) -> 
     if not isinstance(sleeve, SleeveSpec):
         raise GuideError("sleeve phải là SleeveSpec")
     a = _unit_axis(plan)
+    if kit.kit_ref is not None and plan.catalog_ref not in kit.compatible_implant_refs:
+        raise GuideError("Kit không tương thích implant")
     length = float(plan.length_mm)
     if not (math.isfinite(length) and length > 0.0):
         raise GuideError("length_mm của plan không hợp lệ")
@@ -203,6 +348,8 @@ def drill_depth_mm(plan: ImplantPlan, sleeve: SleeveSpec, kit: DrillKitSpec) -> 
     total = length + sleeve.offset_mm + sleeve.height_mm + lip_h + kit.drill_tip_length_mm
     tip = np.asarray(plan.platform_lps, dtype=np.float64) + (length + kit.drill_tip_length_mm) * a
 
+    if not math.isfinite(total) or not np.isfinite(tip).all():
+        raise GuideError("Độ sâu khoan không hữu hạn")
     status, sel, spare, reason = "no_list", None, None, None
     lengths = kit.available_drill_lengths_mm
     if lengths is not None:

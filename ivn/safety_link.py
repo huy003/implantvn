@@ -27,13 +27,14 @@ from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ivn.catalog import CatalogError, CatalogReview
 from ivn.canal import (
     CanalPath, canal_continuity_from_mask, implant_canal_clearance_from_implant, implant_canal_clearance_mm,
 )
 from ivn.decision.model import ImplantPlan
 from ivn.geom.geometry import CanalContinuity, Implant
 from ivn.geom.grid import GeometryError, LabelMap
-from ivn.guide import DrillKitSpec, GuideError, SleeveSpec, drill_depth_mm
+from ivn.guide import DrillKitSpec, GuideError, SleeveSpec, check_catalog_drill, drill_depth_mm
 from ivn.multi_implant import ImplantSolid, MultiImplantError, check_implant_pairs
 from ivn.pano import ArchCurve
 
@@ -67,10 +68,17 @@ class SafetyLinkError(Exception):
     """Cấu hình/đầu vào an toàn không hợp lệ hoặc thiếu ngưỡng bắt buộc (fail closed)."""
 
 
-def _finite(value: object, name: str, *, positive: bool = False, non_negative: bool = False) -> float:
+def _as_float(value: object, name: str) -> float:
     if isinstance(value, _BOOL_TYPES) or not isinstance(value, _REAL):
         raise SafetyLinkError("%s: cần số hữu hạn (không bool/None/chuỗi), nhận %r" % (name, value))
-    v = float(value)
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise SafetyLinkError(f"{name}: số vượt phạm vi float") from exc
+
+
+def _finite(value: object, name: str, *, positive: bool = False, non_negative: bool = False) -> float:
+    v = _as_float(value, name)
     if not math.isfinite(v):
         raise SafetyLinkError("%s: không hữu hạn (%r)" % (name, value))
     if positive and v <= 0.0:
@@ -186,8 +194,11 @@ class SafetyLinkConfig:
 
     canal: Optional[CanalSafetyConfig] = None
     pairs: Optional[PairSafetyConfig] = None
+    catalog_review: Optional[CatalogReview] = None
 
     def __post_init__(self) -> None:
+        if self.catalog_review is not None and not isinstance(self.catalog_review, CatalogReview):
+            raise SafetyLinkError("Cần CatalogReview")
         if self.canal is not None and not isinstance(self.canal, CanalSafetyConfig):
             raise SafetyLinkError("SafetyLinkConfig.canal: cần CanalSafetyConfig hoặc None")
         if self.pairs is not None and not isinstance(self.pairs, PairSafetyConfig):
@@ -216,11 +227,12 @@ class SafetyMetrics:
     reasons: Dict[str, str] = field(default_factory=dict)
 
 
-def _implant_of(plan: ImplantPlan) -> Implant:
+def _implant_of(plan: ImplantPlan, apex_diameter_mm: Optional[float]) -> Implant:
+    # Canal distance uses a cylindrical envelope. Enclose both ends of a taper.
     return Implant(
         entry_lps=plan.platform_lps,
         apex_lps=plan.apex_lps,
-        diameter_mm=plan.diameter_mm,
+        diameter_mm=max(plan.diameter_mm, apex_diameter_mm) if apex_diameter_mm is not None else plan.diameter_mm,
         catalog_ref=plan.catalog_ref,
     )
 
@@ -264,6 +276,19 @@ def measure_safety(
         raise SafetyLinkError("plan: cần ImplantPlan")
     if not isinstance(config, SafetyLinkConfig):
         raise SafetyLinkError("config: cần SafetyLinkConfig")
+    item = None
+    if (config.catalog_review is None and config.canal is not None and config.canal.drill is not None
+            and config.canal.drill.kit.kit_ref is not None):
+        raise SafetyLinkError("Thiếu đối chiếu catalog cho kit")
+    if config.catalog_review is not None:
+        try:
+            if config.canal is not None and config.canal.drill is not None:
+                drill = config.canal.drill
+                item = check_catalog_drill(config.catalog_review, plan, drill.sleeve, drill.kit)
+            else:
+                item = config.catalog_review.implant_for(plan)
+        except (CatalogError, GuideError) as exc:
+            raise SafetyLinkError(str(exc)) from exc
     budget = _finite(error_budget_mm, "error_budget_mm", non_negative=True)
     out: Dict[str, Any] = {}
     why: Dict[str, str] = {}
@@ -287,17 +312,14 @@ def measure_safety(
             # -> tổng hợp là None. bool/chuỗi/kiểu lạ -> raise (lỗi lập trình, không đoán).
             mval: Optional[float] = None
             if mask_canal_effective_mm is not None:
-                if isinstance(mask_canal_effective_mm, _BOOL_TYPES) or not isinstance(mask_canal_effective_mm, _REAL):
-                    raise SafetyLinkError(
-                        "mask_canal_effective_mm: cần số thực hoặc None, nhận %r" % (mask_canal_effective_mm,)
-                    )
-                fv = float(mask_canal_effective_mm)
+                fv = _as_float(mask_canal_effective_mm, "mask_canal_effective_mm")
                 mval = fv if math.isfinite(fv) else None
             eff_sources.append(mval)
 
         # 1. thân implant ↔ đường ống (cận dưới bảo thủ, KHÔNG dùng clearance_estimate_mm)
         try:
-            res = implant_canal_clearance_from_implant(path, _implant_of(plan))
+            implant = _implant_of(plan, item.apex_diameter_mm if item is not None else None)
+            res = implant_canal_clearance_from_implant(path, implant)
         except GeometryError as exc:
             for k in CANAL_PATH_METRICS:
                 out[k] = None
@@ -348,7 +370,12 @@ def measure_safety(
     if config.pairs is not None:
         pc = config.pairs
         try:
-            cand = ImplantSolid.from_plan(plan, _CANDIDATE_SOLID_ID)
+            if item is not None:
+                cand = ImplantSolid.from_plan(plan, _CANDIDATE_SOLID_ID, catalog_item=item)
+            else:
+                # Fresh planner candidates have only the cylindrical envelope.
+                cand = ImplantSolid.cylinder(_CANDIDATE_SOLID_ID, plan.platform_lps, plan.axis_lps,
+                                             plan.length_mm, plan.diameter_mm)
             results = [
                 check_implant_pairs(
                     [cand, other],
