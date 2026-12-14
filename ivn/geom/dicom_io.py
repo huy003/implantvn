@@ -11,7 +11,8 @@ Phạm vi (WP K1):
   ``load_series(series_uid=...)`` chọn; không truyền mà có >1 series ảnh thì từ chối (không tự đoán).
 - Series nhiều file (CT Image Storage) và một file nhiều frame (Enhanced CT, đọc qua
   Shared/Per-frame Functional Groups) đi chung một đường kiểm hình học.
-- Mọi lỗi đọc đều là ``IngestError`` với thông điệp rõ. Không resample ngầm (gantry tilt bị từ chối).
+- Gantry nghiêng chỉ được hiệu chỉnh khi tag và hình học khớp. Ghi vùng giao và sai số
+  vào provenance, từ chối shear chưa kiểm được.
 
 Căn cứ chuẩn: DICOM PS3.3 C.7.6.2 (Image Plane), C.7.6.3 (Image Pixel), C.8.15 (CT),
 C.7.6.16 (Multi-frame Functional Groups), C.11.1 (Modality LUT); PS3.5 8.1.1/8.2 (pixel data).
@@ -613,6 +614,89 @@ def _recs_multiframe(ds, name: str, n_frames: int) -> list:
     return recs
 
 
+def _gantry_angle(recs) -> float:
+    """Require a consistent nominal tilt, including Enhanced CT (PS3.3 C.8.15.3.3)."""
+    angles = set()
+    for r in recs:
+        sources = [r.ds]
+        if r.frame is not None:
+            groups = [r.ds.PerFrameFunctionalGroupsSequence[r.frame]]
+            groups.extend(r.ds.get("SharedFunctionalGroupsSequence", []))
+            for group in groups:
+                sources.extend(group.get("CTAcquisitionDetailsSequence", []))
+        values = [s.get("GantryDetectorTilt") for s in sources if "GantryDetectorTilt" in s]
+        for value in values or [None]:
+            try:
+                angle = 0.0 if value is None else float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise IngestError(f"{r.name}: GantryDetectorTilt không hợp lệ") from exc
+            if not math.isfinite(angle) or abs(angle) >= 90:
+                raise IngestError(f"{r.name}: GantryDetectorTilt ngoài miền hiệu chỉnh")
+            angles.add(angle)
+    if len(angles) != 1:
+        raise IngestError("GantryDetectorTilt không đồng nhất giữa các lát")
+    return angles.pop()
+
+
+_POSITION_TOL_MM = 0.01  # existing K1 maximum transverse position error
+
+
+def _gantry_grid(recs, pos, shape_ji, affine, angle):
+    """Inverse map from the common rectilinear FOV to each original plane.
+
+    IPP determines the direction and magnitude. The nominal angle is only a
+    cross-check. No padding, extrapolation, or interpolation across slices.
+    """
+    from ivn.frames import FrameError, assert_rigid
+
+    steps = affine[:3, :3]
+    spacing = np.linalg.norm(steps, axis=0)
+    rotation = np.eye(4)
+    rotation[:3, :3] = steps / spacing
+    try:
+        assert_rigid(rotation, name="gantry tilt")
+    except FrameError as exc:
+        raise IngestError(str(exc)) from exc
+    if len(recs) < 3 or np.any(spacing <= 1e-6):
+        raise IngestError("gantry tilt: không đủ dữ liệu để kiểm affine")
+    span = pos[-1] - pos[0]
+    delta_ij = span @ rotation[:3, :2]
+    expected = math.tan(math.radians(abs(angle))) * (len(recs) - 1) * spacing[2]
+    if abs(np.linalg.norm(delta_ij) - expected) > _POSITION_TOL_MM:
+        raise IngestError("GantryDetectorTilt không khớp ImagePositionPatient")
+
+    # Only use lattice centres covered by every plane. Remove floating-point
+    # noise at an integral endpoint before rounding the intersection inward.
+    drift = np.round(delta_ij / spacing[:2], 10)
+    size = np.array(shape_ji[::-1]) - np.ceil(np.abs(drift))
+    if not np.all(np.isfinite(size)) or np.any(size < 2):
+        raise IngestError("gantry tilt: không đủ vùng giao giữa các lát")
+    size = size.astype(int)
+    start = np.ceil(np.maximum(drift, 0))
+    output = affine.copy()
+    output[:3, 3] += steps[:, :2] @ start
+    offsets = start - np.linspace(np.zeros(2), drift, len(recs))
+
+    # Disagreement is affine over each plane, so the corner maximum bounds
+    # the entire rectangle, including effects of IOP and PixelSpacing drift.
+    corners = np.array([[0, 0], [1, 0], [0, 1], [1, 1]]) * (size - 1)
+    worst = 0.0
+    for k, r in enumerate(recs):
+        src = r.iop.reshape(2, 3) * r.ps[::-1, None]
+        original = r.ipp + (corners + offsets[k]) @ src
+        target = output[:3, 3] + k * steps[:, 2] + corners @ steps[:, :2].T
+        error = np.linalg.norm(original - target, axis=1).max()
+        if not np.isfinite(error) or error > _POSITION_TOL_MM:
+            raise IngestError("gantry tilt: sai số affine vượt giới hạn K1")
+        worst = max(worst, float(error))
+    report = {
+        "angle_deg": angle, "drift_ij_voxels": drift.tolist(),
+        "source_shape_ji": list(shape_ji), "start_ij": start.tolist(),
+        "max_position_error_mm": worst, "method": "bilinear_common_fov",
+    }
+    return output, tuple(size[::-1]), offsets[:, ::-1], report
+
+
 # --- nạp series --------------------------------------------------------------
 def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None, salt: bytes | None = None) -> Volume:
     """Nạp một series CBCT thành ``Volume`` (fail closed).
@@ -692,6 +776,13 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
         raise IngestError("ImageOrientationPatient không phải vector đơn vị")
     if abs(np.dot(row_dir, col_dir)) > 1e-4:
         raise IngestError("Hướng hàng/cột không trực giao")
+    angle = _gantry_angle(recs)
+    if angle:
+        # Make the output exactly orthogonal. Check against the original
+        # direction cosines at all four corners in _gantry_grid.
+        row_dir = row_dir / np.linalg.norm(row_dir)
+        col_dir = col_dir - row_dir * np.dot(row_dir, col_dir)
+        col_dir = col_dir / np.linalg.norm(col_dir)
     normal = np.cross(row_dir, col_dir)
 
     ps = recs[0].ps                               # DICOM: [khoảng cách giữa hàng, giữa cột]
@@ -720,7 +811,11 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
     # Gantry tilt/shear: bước vị trí giữa các lát phải song song pháp tuyến lát.
     lateral = (pos - pos[0]) - np.outer(d - d[0], normal)
     lat_max = float(np.max(np.linalg.norm(lateral, axis=1)))
-    if lat_max > 0.01:
+    if not np.isfinite(lat_max) or not math.isfinite(sz):
+        raise IngestError("Hình học lát không hữu hạn")
+    if angle and lat_max <= _POSITION_TOL_MM:
+        raise IngestError("GantryDetectorTilt khác 0 nhưng không xác minh được độ nghiêng")
+    if not angle and lat_max > _POSITION_TOL_MM:
         step = pos[-1] - pos[0]
         cosv = abs(float(step @ normal)) / max(float(np.linalg.norm(step)), 1e-12)
         tilt = math.degrees(math.acos(min(1.0, cosv)))
@@ -738,6 +833,12 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
     R = affine[:3, :3] / np.array([sx, sy, sz])
     if not np.allclose(R.T @ R, np.eye(3), atol=1e-3) or np.linalg.det(R) < 0.999:
         raise IngestError("Affine không trực chuẩn hoặc không thuận tay phải")
+
+    gantry = {}
+    if angle:
+        from scipy.ndimage import affine_transform
+
+        affine, shape0, offsets, gantry = _gantry_grid(recs, pos, shape0, affine, angle)
 
     # MONOCHROME1 only affects display. Apply modality rescale once per frame.
     n = len(recs)
@@ -764,7 +865,13 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
             v += r.intercept
         if not np.isfinite(v).all():
             raise IngestError(f"{r.name}: giá trị sau rescale không hữu hạn")
-        data[k] = v
+        if angle:
+            affine_transform(v, np.eye(2), offset=offsets[k], output_shape=shape0,
+                             output=data[k], order=1, cval=np.nan, prefilter=False)
+            if not np.isfinite(data[k]).all():
+                raise IngestError("gantry tilt: nội suy ngoài vùng ảnh")
+        else:
+            data[k] = v
 
     slopes = [r.slope for r in recs]
     icpts = [r.intercept for r in recs]
@@ -803,7 +910,9 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
             "transfer_syntax_uids": syntaxes,
             "pixel_decoder": "+".join(sorted(decoders)),
             "lossy": lossy,
-            "warnings": ["LOSSY_COMPRESSION"] if lossy else [],
+            "warnings": (["LOSSY_COMPRESSION"] if lossy else [])
+                        + (["GANTRY_TILT_RESAMPLED_COMMON_FOV"] if angle else []),
+            **({"gantry_tilt": gantry} if angle else {}),
             "modality": modality,
             "photometric_interpretation": fmt.photometric,
             "display_inverted": fmt.photometric == "MONOCHROME1",   # chỉ cho UI; giá trị đo không đảo
