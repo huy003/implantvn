@@ -236,3 +236,33 @@ def test_slanted_face_touches_rim_between_samples(delta, status):
         assert check.status == status, check
         if delta > 0:
             assert check.min_signed_mm == pytest.approx(delta * math.cos(angle), abs=1e-12)
+
+
+def test_panel_blocks_unlabelled_jaw_and_invalidates_manual_inputs(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "slicer" / "ImplantVN"))
+    from ImplantVNLib.logic.guide_export_step import GuideExportStep
+    from ImplantVNLib.ui.guide_export_panel import GuideExportPanel
+
+    panel = object.__new__(GuideExportPanel)
+    panel.step = GuideExportStep()
+    bundle = NS(pathway="mandible")
+    panel.session = NS(demo_bundle=bundle, demo_mode=False, current_real_pose=lambda: None)
+    panel.ios_provider = panel._preview_inputs = panel._preview_future = None
+    panel.fields = {"outer": (NS(text="6.6"), "outer")}
+    panel.opening_side = NS(currentIndex=1)
+    panel.status, panel.preview_button = Mock(), Mock()
+    panel.refresh()
+    for obj, field, value in [(panel.fields["outer"][0], "text", "7"), (panel.opening_side, "currentIndex", 2),
+                              (bundle, "pathway", "maxilla"), (bundle, "pathway", None)]:
+        panel.last_result = object()
+        setattr(obj, field, value)
+        panel._input_changed()
+        assert panel.last_result is None
+        panel.status.setText.assert_called_with("")
+    for label in (None, "both", "other"):
+        with pytest.raises(gp.GuidePipelineError, match="UNKNOWN.*xác nhận"):
+            panel._run_from_pose(NS(pathway=label), None, (), None, .5, .05, .23)
