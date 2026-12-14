@@ -25,6 +25,9 @@ P-02 (G02/G05, K22 §3, §8): thêm đường xuất kiểu XNav NGHIÊN CỨU (
 bộ mã hóa protobuf wire (stdlib) cho các trường ĐÃ giải mã, và đóng gói tar (ustar) KHÔNG mã hóa. Trường/bước chưa giải mã
 bị từ chối rõ ràng (``XNavUndecodedError``), không đoán. Mọi đầu ra gắn nhãn RESEARCH ONLY.
 
+V2-13: ``gpi_dumps`` / ``gpi_loads`` đối chiếu cổ và chóp theo marker trên dữ liệu tổng hợp.
+Schema nghiên cứu riêng của ImplantVN. Không suy ra frame CT của hãng hoặc hiệu chuẩn thiết bị.
+
 Python 3.9, numpy; không GPU.
 """
 from __future__ import annotations
@@ -38,7 +41,7 @@ import tarfile
 import io
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -124,7 +127,10 @@ def _is_num(x: Any) -> bool:
 def _num(x: Any, name: str, *, positive: bool = False) -> float:
     if not _is_num(x):
         raise _fail(f"{name}: {x!r} phải là số")
-    v = float(x)
+    try:
+        v = float(x)
+    except OverflowError as exc:
+        raise _fail(f"{name}: ngoài miền float64") from exc
     if not math.isfinite(v):
         raise _fail(f"{name}: NaN/Inf")
     if positive and v <= 0.0:
@@ -203,9 +209,12 @@ def _mat4(x: Any, name: str) -> Tuple[Tuple[float, ...], ...]:
 
 
 def _check_implant(im: NavImplant, tol: NavTolerances) -> None:
-    p = np.asarray(im.platform_lps, float)
-    a = np.asarray(im.apex_lps, float)
-    z = np.asarray(im.axis_lps, float)
+    # NavPlan cũng có thể được dựng trực tiếp, không qua make_implant hoặc loads.
+    p = np.asarray(_vec3(im.platform_lps, "platform_lps"))
+    a = np.asarray(_vec3(im.apex_lps, "apex_lps"))
+    z = np.asarray(_vec3(im.axis_lps, "axis_lps"))
+    _num(im.diameter_mm, "diameter_mm", positive=True)
+    length = _num(im.length_mm, "length_mm", positive=True)
     d = a - p
     n = float(np.linalg.norm(d))
     if n <= 1e-9:
@@ -214,9 +223,9 @@ def _check_implant(im: NavImplant, tol: NavTolerances) -> None:
         raise _fail(f"implant {im.id}: axis không đơn vị")
     if float(np.max(np.abs(z - d / n))) > tol.axis:
         raise _fail(f"implant {im.id}: axis != chuẩn hóa(apex - platform)")
-    if abs(im.length_mm - n) > tol.length_mm:
+    if abs(length - n) > tol.length_mm:
         raise _fail(f"implant {im.id}: length_mm {im.length_mm} != |apex - platform| {n}")
-    m = np.asarray(im.matrix_4x4, float)
+    m = np.asarray(_mat4(im.matrix_4x4, "matrix_4x4"))
     if not np.allclose(m[3], [0, 0, 0, 1], atol=0.0, rtol=0.0):
         raise _fail(f"implant {im.id}: hàng cuối ma trận phải là (0,0,0,1)")
     R = m[:3, :3]
@@ -423,9 +432,7 @@ def _max_depth(text: str) -> int:
     return best
 
 
-def loads(text: "str | bytes", *, tol: NavTolerances = NavTolerances(), max_bytes: int = 8_000_000,
-          max_depth: int = 16) -> NavPlan:
-    """Đọc + kiểm. ``max_bytes``/``max_depth`` giới hạn kích thước và độ sâu lồng (chống tài nguyên cạn)."""
+def _json_object(text: "str | bytes", max_bytes: int, max_depth: int) -> Dict[str, Any]:
     if isinstance(text, bytes):
         try:
             text = text.decode("utf-8")
@@ -445,6 +452,13 @@ def loads(text: "str | bytes", *, tol: NavTolerances = NavTolerances(), max_byte
         raise _fail(f"JSON hỏng: {exc}") from exc
     if not isinstance(d, dict):
         raise _fail("gốc phải là object")
+    return d
+
+
+def loads(text: "str | bytes", *, tol: NavTolerances = NavTolerances(), max_bytes: int = 8_000_000,
+          max_depth: int = 16) -> NavPlan:
+    """Đọc + kiểm. ``max_bytes``/``max_depth`` giới hạn kích thước và độ sâu lồng (chống tài nguyên cạn)."""
+    d = _json_object(text, max_bytes, max_depth)
     extra = set(d) - _TOP_KEYS
     miss = _TOP_KEYS - set(d)
     if extra or miss:
@@ -515,6 +529,123 @@ def read_nav_plan(path: "str | Path", *, tol: NavTolerances = NavTolerances(), m
     except UnicodeDecodeError as exc:
         raise _fail("file không phải UTF-8") from exc
     return loads(text, tol=tol, max_bytes=max_bytes, max_depth=max_depth)
+
+
+# -------------------------------------------------------- R11-COORD-EXPORT (EXE!1404d3ec0)
+
+GPI_SCHEMA_NAME = "implantvn.gpi_research"
+GPI_SCHEMA_VERSION = "1.0.0"
+_GPI_HEADER = {"schema": GPI_SCHEMA_NAME, "schema_version": GPI_SCHEMA_VERSION,
+               "status": "ESTIMATED", "label": RESEARCH_LABEL, "approval": "not_approved",
+               "calibration": None}
+
+
+def _gpi_frame(frame: Any) -> Tuple[np.ndarray, np.ndarray]:
+    if not isinstance(frame, dict) or set(frame) != {"source", "target", "unit", "matrix_4x4", "marker_ids"}:
+        raise _fail("GPI frame: thiếu hoặc sai khóa")
+    if frame["source"] != COORDINATE_SYSTEM or frame["target"] != "GPI_MARKER" or frame["unit"] != UNIT:
+        raise _fail("GPI frame: cần CBCT_LPS → GPI_MARKER (mm)")
+    ids = frame["marker_ids"]
+    if not isinstance(ids, list) or len(ids) < 3 or any(_str(i, "marker id").strip() != i for i in ids):
+        raise _fail("GPI frame: cần ít nhất 3 marker có ID")
+    if len(set(ids)) != len(ids):
+        raise _fail("GPI frame: trùng ID marker")
+    m = np.asarray(_mat4(frame["matrix_4x4"], "GPI frame"))
+    try:
+        inverse = frames.inverse_rigid(m, name="GPI frame")
+    except frames.FrameError as exc:
+        raise _fail(str(exc)) from exc
+    _m33_check(m[:3, :3], "GPI frame", NavTolerances().ortho)
+    return m, inverse
+
+
+def _gpi_markers(markers: Any, ids: List[str], m: np.ndarray, inverse: np.ndarray) -> List[Dict[str, Any]]:
+    """Mỗi ID của mẫu phải có đúng một cặp điểm đo độc lập. Không tự ghép hay fit lại."""
+    if not isinstance(markers, list) or len(markers) != len(ids):
+        raise _fail("GPI: số marker không khớp với frame")
+    pairs = {}
+    for row in markers:
+        if not isinstance(row, dict) or set(row) != {"id", "lps_mm", "gpi_mm"}:
+            raise _fail("GPI: thiếu hoặc sai trường marker")
+        key = _str(row["id"], "marker id")
+        if key in pairs:
+            raise _fail("GPI: trùng ID marker")
+        pairs[key] = {"id": key, "lps_mm": _vec3(row["lps_mm"], "lps_mm"),
+                      "gpi_mm": _vec3(row["gpi_mm"], "gpi_mm")}
+    if set(pairs) != set(ids):
+        raise _fail("GPI: ID marker không khớp với frame")
+    ordered = [pairs[key] for key in ids]
+    lps = np.array([p["lps_mm"] for p in ordered])
+    gpi = np.array([p["gpi_mm"] for p in ordered])
+    atol = NavTolerances().translation_mm
+    for pts in (lps, gpi):
+        with np.errstate(over="ignore"):
+            delta = pts - pts[0]
+        if not np.isfinite(delta).all() or len(np.unique(pts, axis=0)) != len(ids):
+            raise _fail("GPI: marker trùng hoặc hiệu tọa độ tràn")
+        # Dùng cả sai số tuyệt đối theo mm và ngưỡng hạng số mặc định của numpy.matrix_rank.
+        try:
+            s = np.linalg.svd(delta, compute_uv=False)
+        except np.linalg.LinAlgError as exc:
+            raise _fail("GPI: không xác định được hạng tập marker") from exc
+        if not np.isfinite(s).all() or s[1] <= max(atol, s[0] * np.finfo(float).eps * max(delta.shape)):
+            raise _fail("GPI: marker trùng hoặc thẳng hàng")
+    if not (np.allclose(frames.apply(m, lps), gpi, rtol=0, atol=atol)
+            and np.allclose(frames.apply(inverse, gpi), lps, rtol=0, atol=atol)):
+        raise _fail("GPI: tọa độ marker không khớp với frame")
+    return ordered
+
+
+def gpi_dumps(plan: NavPlan, *, frame: Dict[str, Any], markers: List[Dict[str, Any]]) -> str:
+    """JSON nghiên cứu với transform cột CBCT_LPS → GPI_MARKER, theo mm.
+
+    Frame khai báo source, target, unit, matrix_4x4 và marker_ids theo thứ tự mẫu.
+    Mỗi marker gồm id, lps_mm và gpi_mm. Cả hai tọa độ phải có từ trước.
+    """
+    _check_plan(plan, NavTolerances())
+    m, inverse = _gpi_frame(frame)
+    rows = _gpi_markers(markers, frame["marker_ids"], m, inverse)
+    implants = []
+    for im in plan.implants:
+        source = [im.platform_lps, im.apex_lps]
+        ends = frames.apply(m, source)
+        if not np.allclose(frames.apply(inverse, ends), source, rtol=0, atol=NavTolerances().translation_mm):
+            raise _fail("GPI: mất chính xác khi đổi frame")
+        implants.append({"id": _str(im.id, "id"), "fdi": validate_fdi(im.fdi),
+                         "cervical_gpi_mm": ends[0].tolist(), "apical_gpi_mm": ends[1].tolist()})
+    data = {**_GPI_HEADER, "volume_sha256": plan.image.volume_sha256,
+            "frame": {**frame, "matrix_4x4": m.tolist()}, "markers": rows, "implants": implants}
+    try:
+        return json.dumps(data, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n"
+    except (TypeError, ValueError) as exc:
+        raise _fail(f"GPI: không ghi được JSON: {exc}") from exc
+
+
+def gpi_loads(text: "str | bytes", *, plan: NavPlan) -> Dict[str, Any]:
+    """Đọc độc lập với đường ghi. Dùng nghịch đảo đối chiếu mỗi đầu mút với kế hoạch gốc."""
+    d = _json_object(text, 8_000_000, 16)
+    if set(d) != set(_GPI_HEADER) | {"volume_sha256", "frame", "markers", "implants"} or any(
+            d[k] != v for k, v in _GPI_HEADER.items()):
+        raise _fail("GPI: schema hoặc nhãn nghiên cứu sai")
+    _check_plan(plan, NavTolerances())
+    if d["volume_sha256"] != plan.image.volume_sha256:
+        raise _fail("GPI: sai thể tích nguồn")
+    m, inverse = _gpi_frame(d["frame"])
+    _gpi_markers(d["markers"], d["frame"]["marker_ids"], m, inverse)
+    expected = {im.id: im for im in plan.implants}
+    if not isinstance(d["implants"], list) or len(d["implants"]) != len(expected):
+        raise _fail("GPI: số implant sai")
+    for row in d["implants"]:
+        if not isinstance(row, dict) or set(row) != {"id", "fdi", "cervical_gpi_mm", "apical_gpi_mm"}:
+            raise _fail("GPI: trường implant sai")
+        im = expected.pop(_str(row["id"], "id"), None)
+        if im is None or validate_fdi(row["fdi"]) != im.fdi:
+            raise _fail("GPI: implant không khớp")
+        ends = [_vec3(row[k], k) for k in ("cervical_gpi_mm", "apical_gpi_mm")]
+        if not np.allclose(frames.apply(inverse, ends), [im.platform_lps, im.apex_lps],
+                           rtol=0, atol=NavTolerances().translation_mm):
+            raise _fail("GPI: tọa độ implant không khớp với kế hoạch gốc")
+    return d
 
 
 # ======================================================================================================
@@ -608,7 +739,7 @@ def xnav_export_dict(plan: NavPlan, *, image_position: Any) -> Dict[str, Any]:
         out.append({"identifier": fdi_to_universal(im.fdi),
                     "transform": {"row": 4, "col": 4, "data": list(xnav_row_major(C))},
                     "length": float(im.length_mm), "source_id": im.id})
-    return {"label": XNAV_RESEARCH_LABEL, "implants": out,
+    return {"label": XNAV_RESEARCH_LABEL, "frame_status": "ESTIMATED", "approval": "not_approved", "implants": out,
             "not_populated": ["apicalDiam", "occlusalDiam", "color", "stlFile", "manufacturer", "abutment", "uuid",
                               "interactorTransform", "generalImplant", "modelType", "deepestDrilledDepth", "isLocked",
                               "offset", "virtualToothUUID", "tooltipError", "initialAxialRotationInDeg",
@@ -617,20 +748,144 @@ def xnav_export_dict(plan: NavPlan, *, image_position: Any) -> Dict[str, Any]:
 
 # ------------------------------------------------------------------ protobuf wire (stdlib), chỉ trường đã giải mã
 
-# Đã giải mã (K18, độc lập): ImplantPB.identifier = field 1, sint32; ImplantPB.transform = field 2, RowMajorMatrixPB;
-# RowMajorMatrixPB{row = 1, col = 2, data = 3 (repeated double)}; ImplantPB.length = field 3 (KIỂU CHƯA GHI).
-# CHƯA giải mã (không đoán): kiểu của row/col; proto2 hay proto3 (quyết định ``data`` có packed hay không); kiểu của
-# length/apicalDiam/occlusalDiam; toàn bộ trường 4..23 của ImplantPB (chỉ biết tên/số); PlanPB (49 trường), SurgeryPB,
-# TransformPB, DrillBitPB, NervePointPB (chỉ biết tên/số một phần); tên tệp `pat_`/`case_`/`plan_`/`surgery_` + `.dat` có
-# phần định danh chưa rõ; bước bọc zip + mã hóa (ECDSA/Crypto++, khóa) chưa phân tích.
+# R-13-02, XN!1405daadd: ImplantPB có 23 trường. 3–5 (length, apicalDiam, occlusalDiam) đều double.
+# XN!1405e2192: PlanPB có 47 trường tới tag 49, khuyết 21 và 27. protoVersion (12) required sint32.
+# Khai báo không bảo đảm có payload. 14015f760 chỉ ghi tag 9 nếu có bit 0x10 và count dương.
+# JSON nghiên cứu có length. Encoder thử nghiệm bên dưới chỉ phát ImplantPB 1,2 và không phát PlanPB.
 XNAV_UNDECODED = (
-    "RowMajorMatrixPB.row/col: kiểu số nguyên",
-    "RowMajorMatrixPB.data: packed hay không (proto2/proto3)",
-    "ImplantPB.length/apicalDiam/occlusalDiam: kiểu float/double",
-    "ImplantPB trường 4..23 (trừ tên/số), PlanPB, SurgeryPB, TransformPB, DrillBitPB, NervePointPB: kiểu và quy tắc dựng",
+    "RowMajorMatrixPB: nhánh thử uint không khớp row/col sint32 ZigZag (XN!1405e3959)",
+    "frame CT, dữ liệu fiducial, hiệu chuẩn và validity của thiết bị",
+    "quy tắc điền các trường tùy chọn của gói hãng",
     "tên tệp pat_/case_/plan_/surgery_ .dat: phần định danh",
     "bọc zip/mã hóa XGuide (Crypto++ ECDSA/SHA256) và khóa",
 )
+
+
+# Bộ đọc một tầng cho hai DescriptorProto và payload tổng hợp. Không dùng bộ ghi ở dưới.
+_PB_TYPES = {1: "double", 8: "bool", 9: "string", 11: "message", 14: "enum", 17: "sint32", 18: "sint64"}
+_PB_LABELS = {1: "optional", 2: "required", 3: "repeated"}
+
+
+@dataclass(frozen=True)
+class XNavField:
+    name: str
+    kind: str
+    label: str
+    type_name: str = ""
+
+
+def _pb_fields(data: bytes) -> Iterator[Tuple[int, int, Any]]:
+    """Wire types dùng trong hai descriptor. Giới hạn mỗi đầu vào nghiên cứu ở 1 MiB."""
+    if not isinstance(data, bytes) or len(data) > 1 << 20:
+        raise _fail("protobuf: cần bytes, tối đa 1 MiB")
+    pos = 0
+
+    def read_varint() -> int:
+        nonlocal pos
+        value = 0
+        for shift in range(0, 64, 7):
+            if pos == len(data):
+                raise _fail("protobuf: thiếu byte varint")
+            b = data[pos]
+            pos += 1
+            value |= (b & 127) << shift
+            if b < 128 and value < 1 << 64:
+                return value
+        raise _fail("protobuf: varint tràn")
+
+    while pos < len(data):
+        tag, wire = divmod(read_varint(), 8)
+        if not 1 <= tag < 1 << 29 or wire not in (0, 1, 2):
+            raise _fail("protobuf: tag hoặc wire type không hỗ trợ")
+        if wire == 0:
+            yield tag, wire, read_varint()
+        else:
+            size = 8 if wire == 1 else read_varint()
+            if size > len(data) - pos:
+                raise _fail("protobuf: payload bị cắt")
+            yield tag, wire, data[pos:pos + size]
+            pos += size
+
+
+def _pb_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _fail("protobuf: chuỗi sai UTF-8") from exc
+
+
+def read_xnav_descriptor(data: bytes) -> Tuple[str, Dict[int, XNavField]]:
+    """Kiểm tên message, tập tag và các trường đối chiếu R-13-02 của một DescriptorProto."""
+    name = None
+    fields: Dict[int, XNavField] = {}
+    names = set()
+    for tag, wire, raw in _pb_fields(data):
+        if tag == 1 and wire == 2 and name is None:
+            name = _pb_text(raw)
+            continue
+        if tag != 2 or wire != 2 or len(fields) >= 47:
+            raise _fail("DescriptorProto: trường sai hoặc trùng")
+        props = {}
+        for key, kind, value in _pb_fields(raw):
+            # FieldDescriptorProto: name, number, label, type, type_name và default_value.
+            if key in props or kind != {1: 2, 3: 0, 4: 0, 5: 0, 6: 2, 7: 2}.get(key):
+                raise _fail("FieldDescriptorProto: trường sai hoặc trùng")
+            props[key] = _pb_text(value) if kind == 2 else value
+        try:
+            number = props[3]
+            spec = XNavField(_str(props[1], "name"), _PB_TYPES[props[5]], _PB_LABELS[props[4]], props.get(6, ""))
+        except KeyError as exc:
+            raise _fail("FieldDescriptorProto: thiếu trường hoặc sai kiểu") from exc
+        if number in fields or spec.name in names or bool(spec.type_name) != (spec.kind in ("message", "enum")):
+            raise _fail("FieldDescriptorProto: trùng tag/tên hoặc sai type_name")
+        fields[number] = spec
+        names.add(spec.name)
+
+    if name == "ImplantPB":
+        tags = set(range(1, 24))
+        check = {1: XNavField("identifier", "sint32", "optional"),
+                 2: XNavField("transform", "message", "optional", ".xnav.RowMajorMatrixPB"),
+                 3: XNavField("length", "double", "optional"),
+                 4: XNavField("apicalDiam", "double", "optional"),
+                 5: XNavField("occlusalDiam", "double", "optional")}
+    elif name == "PlanPB":
+        tags = set(range(1, 50)) - {21, 27}
+        check = {5: XNavField("implants", "message", "repeated", ".xnav.ImplantPB"),
+                 9: XNavField("fiducialData", "message", "repeated", ".xnav.FiducialsDataPB"),
+                 12: XNavField("protoVersion", "sint32", "required"),
+                 49: XNavField("activeQuadStripMaxilla", "string", "optional")}
+    else:
+        raise _fail("DescriptorProto: chỉ hỗ trợ ImplantPB và PlanPB")
+    if set(fields) != tags or any(fields[k] != v for k, v in check.items()):
+        raise _fail(f"{name}: descriptor khác R-13-02")
+    return name, fields
+
+
+def inspect_xnav_payload(descriptor: bytes, payload: bytes) -> Dict[str, Any]:
+    """Phân biệt khai báo với trường có mặt trên wire, kể cả giá trị 0.
+
+    Message lồng chỉ được đếm. Không kiểm nội dung ma trận, validity hay hiệu chuẩn.
+    Không điền giá trị mặc định cho trường vắng mặt.
+    """
+    name, fields = read_xnav_descriptor(descriptor)
+    emitted: Dict[int, int] = {}
+    doubles = {}
+    for tag, wire, value in _pb_fields(payload):
+        spec = fields.get(tag)
+        if spec is None or (tag in emitted and spec.label != "repeated"):
+            raise _fail(f"{name}: tag {tag} lạ hoặc trùng")
+        if wire != {"double": 1, "message": 2, "string": 2}.get(spec.kind, 0):
+            raise _fail(f"{name}: sai wire type cho {spec.name}")
+        if spec.kind == "double":
+            doubles[tag] = _num(struct.unpack("<d", value)[0], spec.name)
+        elif spec.kind == "string":
+            _pb_text(value)
+        elif (spec.kind == "sint32" and value >= 1 << 32) or (spec.kind == "bool" and value > 1):
+            raise _fail(f"{name}: giá trị ngoài miền cho {spec.name}")
+        emitted[tag] = emitted.get(tag, 0) + 1
+    if any(f.label == "required" and k not in emitted for k, f in fields.items()):
+        raise _fail(f"{name}: thiếu trường bắt buộc")
+    return {"message": name, "declared": fields, "emitted_counts": emitted, "doubles": doubles}
 
 
 def _varint(n: int) -> bytes:
@@ -680,12 +935,10 @@ def pb_packed_doubles(field: int, values: Sequence[float]) -> bytes:
 
 def encode_row_major_matrix_pb(data16: Sequence[float], *, packed_doubles: Optional[bool] = None,
                                row_col_as_varint: bool = False) -> bytes:
-    """RowMajorMatrixPB{row=4, col=4, data} cho ma trận 4x4. Hai điều chưa giải mã phải được người gọi KHẲNG ĐỊNH rõ:
-    ``packed_doubles`` (True = proto3 packed; False = từng double một thẻ) và ``row_col_as_varint=True`` (kiểu row/col là
-    số nguyên không-zigzag). Thiếu -> ``XNavUndecodedError`` (không đoán)."""
+    """Probe cũ, mặc định chặn. R-13-01 yêu cầu hai sint32 và repeated double packed.
+    Nhánh ép uint ghi 4, giải ZigZag thành 2. Chỉ giữ để kiểm sai khác trên dữ liệu tổng hợp."""
     if packed_doubles is None or not row_col_as_varint:
-        raise XNavUndecodedError("RowMajorMatrixPB: chưa giải mã " + "; ".join(XNAV_UNDECODED[:2])
-                                 + " - cần packed_doubles=True/False và row_col_as_varint=True do người gọi khẳng định")
+        raise XNavUndecodedError(XNAV_UNDECODED[0])
     vals = [_num(v, "data") for v in data16]
     if len(vals) != 16:
         raise _fail("data: cần 16 số")
@@ -696,8 +949,8 @@ def encode_row_major_matrix_pb(data16: Sequence[float], *, packed_doubles: Optio
 
 def encode_implant_pb(identifier_universal: int, data16: Sequence[float], *, packed_doubles: Optional[bool] = None,
                       row_col_as_varint: bool = False) -> bytes:
-    """ImplantPB chỉ với trường đã giải mã đủ: identifier (1, sint32) + transform (2, RowMajorMatrixPB). ``length`` (3) CHƯA
-    được mã hóa vì kiểu chưa giải mã; mọi trường khác bỏ trống. Kết quả KHÔNG phải tệp XGuide hợp lệ."""
+    """Probe chỉ phát identifier (1, sint32) và transform (2, RowMajorMatrixPB thử nghiệm).
+    Các trường 3–5 là double tùy chọn, không phát ở đây. Kết quả không dùng cho thiết bị."""
     uid = int(identifier_universal)
     if not 1 <= uid <= 32:
         raise _fail("identifier Universal phải trong 1..32")
