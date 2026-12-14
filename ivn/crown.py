@@ -49,7 +49,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-from ivn.frames import assert_rigid
+from ivn.frames import FrameError, assert_rigid
 from ivn.mesh_io import MeshIOError, load_mesh
 from ivn.mesh_qc import MeshError, check_mesh, check_units
 
@@ -202,17 +202,17 @@ def _validate_finite_float(
 ) -> float:
     if _is_bool_like(value):
         raise CrownError(f"{name} must be a real float, not bool ({value!r})")
-    if isinstance(value, (str, bytes, dict, list, tuple)):
-        raise CrownError(f"{name} must be a scalar float, got {type(value).__name__}")
     if isinstance(value, np.ndarray):
         if value.ndim != 0:
             raise CrownError(f"{name} must be a scalar float, got ndarray of shape {value.shape}")
         value = value.item()
         if _is_bool_like(value):
             raise CrownError(f"{name} must be a real float, not bool ({value!r})")
+    if isinstance(value, (str, bytes, dict, list, tuple, complex, np.complexfloating)):
+        raise CrownError(f"{name} must be a scalar float, got {type(value).__name__}")
     try:
         fval = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise CrownError(f"{name} must be a finite float, got {value!r}") from exc
     if not np.isfinite(fval):
         raise CrownError(f"{name} must be finite, got {value!r}")
@@ -235,15 +235,14 @@ def _validate_vec3(name: str, value: Any) -> np.ndarray:
         for item in value:
             if _is_bool_like(item):
                 raise CrownError(f"{name} must not contain bool elements: {value!r}")
-    raw = np.asarray(value)
-    if raw.dtype == bool or raw.ndim != 1 or raw.shape[0] != 3:
+    try:
+        raw = np.asarray(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownError(f"{name} must be a finite numeric vector") from exc
+    if raw.dtype.kind not in "iuf" or raw.ndim != 1 or raw.shape[0] != 3:
         raise CrownError(
             f"{name} must have shape (3,) and numeric dtype, got shape={raw.shape}, dtype={raw.dtype}"
         )
-    if raw.dtype == object:
-        for item in raw.tolist():
-            if _is_bool_like(item):
-                raise CrownError(f"{name} must not contain bool elements: {value!r}")
     try:
         arr = np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -1506,7 +1505,9 @@ def _compute_contact_validated(
 # ===========================================================================
 
 
-def generate_virtual_crown(spec: VirtualCrownSpec) -> tuple[np.ndarray, np.ndarray]:
+def generate_virtual_crown(
+    spec: VirtualCrownSpec, *, reference_center_lps: tuple[float, float, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Generate a closed, watertight virtual crown mesh in ``CBCT_LPS`` (mm).
 
     Validates ``spec`` fail-closed (raising ``CrownError`` on any invalid field)
@@ -1516,7 +1517,13 @@ def generate_virtual_crown(spec: VirtualCrownSpec) -> tuple[np.ndarray, np.ndarr
     centered at ``spec.center_lps`` with exact extents ``(spec.buccolingual_mm,
     spec.mesiodistal_mm, spec.height_mm)`` along the local right-handed
     orthonormal frame ``(b_hat, m_hat, a_hat)``.
+
+    For a proposed repositioning, pass the original center as
+    ``reference_center_lps``. For direct generation the target is the center
+    requested by the caller. The observed size guard never rescales a crown.
     """
+    from .crown_eval import check_generated_crown
+
     center, b_hat, m_hat, a_hat, bl_mm, md_mm, h_mm = _validate_spec(spec)
 
     nx = 8
@@ -1548,7 +1555,9 @@ def generate_virtual_crown(spec: VirtualCrownSpec) -> tuple[np.ndarray, np.ndarr
                 taper = 1.0 - 0.10 * t * t
                 u = u_n * half_bl * taper
                 v = v_n * half_md * taper
-                w = w_occ + t * (half_h - w_occ)
+                # Preserve the exact cervical plane at t=1. Cancellation in
+                # interpolation can otherwise move a boundary by one ULP.
+                w = half_h if k == nz else w_occ + t * (half_h - w_occ)
                 idx_map[(i, j, k)] = len(local_verts)
                 local_verts.append([u, v, w])
 
@@ -1619,8 +1628,21 @@ def generate_virtual_crown(spec: VirtualCrownSpec) -> tuple[np.ndarray, np.ndarr
             )
 
     # Proper rotation R = [b_hat, m_hat, a_hat] (det = +1) preserves outward winding.
-    rot = np.column_stack((b_hat, m_hat, a_hat))
+    pose = np.eye(4)
+    pose[:3, :3] = np.column_stack((b_hat, m_hat, a_hat))
+    pose[:3, 3] = center
+    try:
+        assert_rigid(pose, name="generated_crown")
+    except FrameError as exc:
+        raise CrownError(str(exc)) from exc
+    rot = pose[:3, :3]
     local_arr = np.asarray(local_verts, dtype=np.float64)
+    # Check actual extrema before rotation: a world AABB depends on pose,
+    # and projecting back would lose precision at inclusive preset limits.
+    lo, hi = local_arr.min(axis=0), local_arr.max(axis=0)
+    generated_center = center + rot @ ((lo + hi) * 0.5)
+    check_generated_crown(hi - lo, generated_center,
+                          center if reference_center_lps is None else reference_center_lps)
     vertices = np.ascontiguousarray(local_arr @ rot.T + center[None, :], dtype=np.float64)
     vertices[vertices == 0.0] = 0.0
     faces = np.ascontiguousarray(faces_list, dtype=np.int64)

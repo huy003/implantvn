@@ -416,6 +416,15 @@ def slack_of_metrics(metrics: Dict[str, Any], config: RefineConfig) -> float:
     return worst
 
 
+def improves_seed(metrics: Dict[str, Any], seed_metrics: Dict[str, Any], config: RefineConfig) -> bool:
+    """K15 acceptance uses measured mm and collision flags, never an optimizer's score."""
+    before = slack_of_metrics(seed_metrics, config)
+    after = slack_of_metrics(metrics, config)
+    return (math.isfinite(before) and math.isfinite(after)
+            and after > before + config.improvement_tol
+            and safety_guard_ok(metrics, seed_metrics, config))
+
+
 def safety_guard_ok(metrics: Dict[str, Any], seed_metrics: Dict[str, Any], config: RefineConfig) -> bool:
     """Rang buoc an toan BAT BUOC (khong tat duoc), tinh theo chi so cua seed.
 
@@ -673,11 +682,11 @@ def refine_candidates(
         n_ev = res["evaluations"]
         total_evals += n_ev
         best_cand: Optional[Candidate] = res["payload"]
-        improved = (
-            best_cand is not None
-            and res["value"] > base_val + config.improvement_tol
-        )
-        rejected = False
+        # A third-party optimizer may return a composite score. Only the
+        # measured geometry may change the candidate or the reported slack.
+        best_slack = slack_of_metrics(best_cand.metrics, config) if best_cand is not None else -math.inf
+        improved = best_slack > base_val + config.improvement_tol
+        rejected = not improved and res["value"] > base_val + config.improvement_tol
         if improved and best_cand is not None:
             # K15 (LOW-1): KHONG tin ket qua optimizer ngoai; kiem lai doc lap tu ung vien tra ve.
             try:
@@ -687,8 +696,7 @@ def refine_candidates(
                     and abs(qc[3]) <= config.max_tilt_deg + 1e-6
                     and abs(qc[4]) <= config.max_tilt_deg + 1e-6
                     and in_cone(qc)
-                    and safety_guard_ok(best_cand.metrics, seed.metrics, config)
-                    and slack_of_metrics(best_cand.metrics, config) > base_val + config.improvement_tol
+                    and improves_seed(best_cand.metrics, seed.metrics, config)
                 )
             except RefineError:
                 ok = False
@@ -705,11 +713,11 @@ def refine_candidates(
                     dup = prev.id
                     break
             if dup is not None:
-                reports.append(SeedReport(seed.id, "improved_duplicate", base_val, float(res["value"]), q0,
+                reports.append(SeedReport(seed.id, "improved_duplicate", base_val, best_slack, q0,
                                           tuple(res["q"]), n_ev + 1, res["termination"], None, dup))
                 continue
             refined.append(Candidate(id=rid, plan=best_cand.plan, metrics=dict(best_cand.metrics)))
-            reports.append(SeedReport(seed.id, "improved", base_val, float(res["value"]), q0,
+            reports.append(SeedReport(seed.id, "improved", base_val, best_slack, q0,
                                       tuple(res["q"]), n_ev + 1, res["termination"], rid))
         else:
             reports.append(SeedReport(seed.id, "optimizer_rejected" if rejected else "no_improvement",
@@ -719,6 +727,7 @@ def refine_candidates(
         "refine_version": REFINE_VERSION,
         "algorithm": algorithm_name,
         "objective": "maximin_slack",
+        "density_penalty_applied": False,
         "slack_terms": [{"metric": t.metric, "required": t.required} for t in config.slack_terms],
         "forbidden_true_flags": list(config.forbidden_true_flags),
         "absolute_floors": [{"metric": t.metric, "required": t.required} for t in config.absolute_floors],
@@ -747,6 +756,7 @@ __all__ = [
     "pose_from_plan",
     "pattern_search_maximize",
     "slack_of_metrics",
+    "improves_seed",
     "safety_guard_ok",
     "HIGHER_IS_BETTER_MM",
     "COLLISION_FLAGS",

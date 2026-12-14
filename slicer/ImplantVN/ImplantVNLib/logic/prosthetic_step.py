@@ -98,7 +98,7 @@ def axis_from_points(p0_lps: Any, p1_lps: Any) -> Tuple[np.ndarray, np.ndarray]:
 
 def draft_tibase_inputs(ios_vertices_lps: Any, pose: Any, *, site_fdi: int) -> Tuple[tuple, tuple]:
     """Mão ảo và Ti-base minh họa ở platform, giới hạn chiều cao theo IOS đã ghép."""
-    from ivn.crown import VirtualCrownSpec, generate_virtual_crown
+    from ivn.crown import CrownError, VirtualCrownSpec, generate_virtual_crown
     from ivn.guide_pipeline import GuidePipelineError, axis_point_at_surface, default_arch_site_params
 
     from .demo_case import DEMO_CROWN_BUCCOLINGUAL_MM, DEMO_CROWN_MESIODISTAL_MM
@@ -112,11 +112,16 @@ def draft_tibase_inputs(ios_vertices_lps: Any, pose: Any, *, site_fdi: int) -> T
     height = float((origin - occlusal) @ axis)
     if height <= 0:
         raise ProstheticStepError("Không có khoảng phục hình dọc trục implant")
-    crown = generate_virtual_crown(VirtualCrownSpec(
+    spec = VirtualCrownSpec(
         site_fdi=site_fdi, center_lps=tuple((origin + occlusal) / 2.0), axis_lps=pose.axis_lps,
         buccolingual_mm=DEMO_CROWN_BUCCOLINGUAL_MM,
         mesiodistal_mm=DEMO_CROWN_MESIODISTAL_MM, height_mm=height,
-    ))
+    )
+    # Anchor to the selected platform and axis, never the volume origin.
+    try:
+        crown = generate_virtual_crown(spec, reference_center_lps=tuple(origin - axis * (height / 2.0)))
+    except CrownError as exc:
+        raise ProstheticStepError(f"Không tạo được mão ESTIMATED: {exc}") from exc
     # Hình trụ minh họa: đường kính platform, chiều cao bằng nửa khoảng phục hình đo từ IOS.
     base = cylinder_mesh(pose.diameter_mm / 2.0, height / 2.0, origin - axis * (height / 4.0), -axis)
     return crown, base

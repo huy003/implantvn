@@ -19,7 +19,9 @@ hoặc thiếu kích thước kế hoạch -> trạng thái ``UNKNOWN_*`` trong 
 không trả 0). Biến thể cũ vẫn gọi được để A/B: ``catalog_method="ivn_maxscore"``, ``refine_method`` ``"ivn_k6_vns"`` / ``"k6"`` /
 ``"none"``.
 
-Provenance báo số lượt đo và số giây của bước tinh chỉnh (``provenance["refine"]["evaluations"|"seconds"]``).
+R15: EXE!1406d5470 → 14143b0e0(1) → 141439880 → 1414368c0. Giữ VNS,
+dùng độ dư K15 (mm), loại hẳn phạt voxel 14144e590 → 141487f40 → 141487840.
+Nhánh 141438510 (R11) chỉ chạy riêng qua ``vns_refine.compare_r11``.
 
 Đối chiếu OSS (``opensource/``): ``dentistry-implant-planner/dentistry/implants.py`` coi catalog là "menu, không phải cổng",
 không có thuật toán chọn theo kích thước hay tinh chỉnh VNS (chỉ lưới cố định) và ``plan_safety.py`` giữ biên 3.0 mm
@@ -50,16 +52,16 @@ from .plan_refine import (
     RefineConfig,
     RefineError,
     SlackTerm,
+    improves_seed,
     refine_candidates,
-    safety_guard_ok,
     select_seed_candidates,
 )
-from .planner import PlannerInput, plan_with_diagnostics, suggest_ridge_center
+from .planner import PlannerInput, plan_with_diagnostics
 from .vns_refine import METHOD_BSR as REFINE_METHOD_BSR
 from .vns_refine import METHOD_IVN as REFINE_METHOD_IVN
-from .vns_refine import BsrVnsConfig, VnsConfig, refine_candidates_vns, compare_inclinations
+from .vns_refine import BsrVnsConfig, VnsConfig, refine_candidates_vns
 
-PLAN_DEFAULT_VERSION = "A11-12-1"
+PLAN_DEFAULT_VERSION = "V2-10-1"
 PRESET_DIR = Path(__file__).resolve().parents[1] / "config" / "presets"
 PRESET_VNS = "planning_vns_bsr_observed.json"
 PRESET_REFINE = "planning_refine_ivn.json"
@@ -331,25 +333,37 @@ def _refine(planner_input: PlannerInput, grid: Sequence[Candidate], presets: Opt
 
     by_seed = {s.id: s for s in seeds}
     kept: List[Candidate] = []
-    id_to_seed = {r.refined_id: r.seed_id for r in res.reports if r.refined_id}
+    id_to_seed = {r.refined_id: r.seed_id for r in res.reports if r.refined_id and r.status == "improved"}
+    pose_changes = {}
     for cand in res.refined:
         seed = by_seed.get(id_to_seed.get(cand.id, ""))
-        # Phòng thủ chiều sâu: kiểm lại cổng an toàn (kể cả K10) độc lập với bên trong refine_candidates.
-        if seed is None or not safety_guard_ok(cand.metrics, seed.metrics, cfg):
+        # Recompute geometric improvement and safety even if the optimizer
+        # reports success. A voxel score cannot break a tie or replace a metric.
+        if seed is None or not improves_seed(cand.metrics, seed.metrics, cfg):
             info["guard_rejected"] += 1
             continue
         kept.append(cand)
+        # Unit vectors: the chord length gives the angle even near zero.
+        chord = math.dist(seed.plan.axis_lps, cand.plan.axis_lps)
+        pose_changes[cand.id] = {
+            "platform_shift_mm": math.dist(seed.plan.platform_lps, cand.plan.platform_lps),
+            "axis_change_deg": math.degrees(2 * math.asin(min(1.0, chord / 2))),
+        }
     info["seconds"] = round(time.perf_counter() - t0, 3)
     info["evaluations"] = int(res.provenance.get("total_evaluations", sum(r.evaluations for r in res.reports)))
     info["n_refined"] = len(kept)
     info["algorithm"] = res.provenance.get("algorithm")
+    info["objective"] = res.provenance.get("objective")
+    info["slack_terms"] = res.provenance.get("slack_terms")
+    info["density_penalty_applied"] = res.provenance.get("density_penalty_applied")
     if "vns" in res.provenance:
         info["vns_params"] = res.provenance["vns"]
         info["vns_method"] = res.provenance.get("vns_method")
         info["bsr_source"] = res.provenance.get("bsr_source")
     info["reports"] = [
         {"seed_id": r.seed_id, "status": r.status, "slack_before": r.slack_before, "slack_after": r.slack_after,
-         "evaluations": r.evaluations, "termination": r.termination, "refined_id": r.refined_id}
+         "evaluations": r.evaluations, "termination": r.termination, "refined_id": r.refined_id,
+         "retained": r.refined_id in pose_changes, "pose_change": pose_changes.get(r.refined_id)}
         for r in res.reports
     ]
     return kept, info
@@ -402,20 +416,9 @@ def plan_default(
                                 vns_override, refine_config)
     prov["catalog_select"] = cat_info
     prov["refine"] = ref_info
-    # R15 EXE!1406d5470 sets +2e1. R11 is a separate comparison after
-    # selection and safety checks. Neither centering nor grey cost adds a pose.
-    ridge = suggest_ridge_center(pi2.volume, pi2.masks.bone, pi2.prosthetic,
-                                 affine_tol=pi2.config.measurement.affine_tol)
-    center = ridge["center_lps"]
-    prov["r11_comparison"] = {
-        "ui_method": refine_method, "applied": False, "ridge": ridge,
-        "inclination": compare_inclinations(pi2.volume, pi2.prosthetic, pi2.config.search_grid, center)
-        if center is not None else None,
-        "ui_center_distances_mm": [
-            {"candidate_id": c.id, "distance_mm": math.dist(c.plan.platform_lps, center)}
-            for c in refined if center is not None
-        ],
-    }
+    # Keep the V2-12 provenance key. No R11 sampling, even after refinement:
+    # failure of a gain-dependent experiment must not abort the UI path.
+    prov["r11_comparison"] = {"ui_method": refine_method, "applied": False, "status": STATUS_SKIPPED}
     prov["total_seconds"] = round(time.perf_counter() - t_all, 3)
     # JSON-an toàn (provenance đi vào bundle/meta.json)
     prov = json.loads(json.dumps(prov, allow_nan=False, default=_json_default))
@@ -452,8 +455,10 @@ def provenance_summary_vi(prov: Optional[Dict[str, Any]]) -> List[str]:
         )
     else:
         lines.append(f"Tinh chỉnh ({ref.get('method', '?')}): {ref.get('status', 'UNKNOWN')}")
+    if ref.get("objective") == "maximin_slack" and ref.get("density_penalty_applied") is False:
+        lines.append("Độ dư hình học (mm). Không dùng mật độ CBCT để chọn hoặc duyệt vị trí.")
     comparison = prov.get("r11_comparison")
-    if comparison:
+    if comparison and comparison.get("ridge"):  # older bundles with an R11 measurement
         offset = comparison["ridge"]["offset_mm"]
         angle = (comparison["inclination"] or {}).get("angle_deg")
         shift = "chưa đủ hai giao" if offset is None else f"dịch ngoài–trong {offset:+.2f} mm"

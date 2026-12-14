@@ -20,9 +20,12 @@ from __future__ import annotations
 import dataclasses
 import math
 import time
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -31,7 +34,7 @@ from ivn.decision.adapter import AdapterError, AdapterMeasurementConfig, build_c
 from ivn.decision.constraints import check as check_constraint
 from ivn.decision.model import Candidate, DecisionError, ImplantPlan
 from ivn.frames import FrameError, assert_rigid
-from ivn.geom.batch import surface_containment_ratio
+from ivn.geom.batch import BatchClearanceEvaluator, surface_containment_ratio
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import (
     Implant,
@@ -241,6 +244,93 @@ def estimated_view_pose(bundle: Any) -> EditPose:
     return EditPose(tuple(center_lps), axis, 4.0, 10.0)
 
 
+def autoplan_preview_key(session: Any, editor: Optional[PlacementEditor]) -> Optional[tuple]:
+    """Identify the exact demo preview that may receive a read-only suggestion."""
+    from .real_sample import is_real_key
+
+    bundle = session.demo_bundle
+    if (editor is None or not editor.preview_only or not session.demo_mode or session.real_seed is not None
+            or session.current_step != STEP_INDEX or not session.is_real_case()
+            or not is_real_key(getattr(bundle, "case_key", None))
+            or editor.gate is not session.gate or editor.ctx.pathway != bundle.pathway
+            or editor.ctx.volume.data is not bundle.volume_data
+            or not np.array_equal(editor.ctx.volume.affine, bundle.volume_affine_lps)
+            or not editor.report_is_current or editor.edit_blocker() is not None):
+        return None
+    return (id(bundle), id(editor), editor.current_pose, id(bundle.volume_data),
+            tuple((name, id(mask)) for name, mask in (bundle.masks or {}).items()))
+
+
+def prepare_autoplan(session: Any, editor: PlacementEditor, *, cancelled=None) -> Callable[[], dict]:
+    """Capture the immutable pose and array references on the UI thread, without Qt/MRML objects."""
+    if autoplan_preview_key(session, editor) is None:
+        raise PlacementEditError("Gợi ý chỉ dành cho vị trí xem thử hiện tại ở Bước 7, trước khi đặt L8.")
+    bundle = session.demo_bundle
+    vol = dataclasses.replace(editor.ctx.volume, affine=editor.ctx.volume.affine.copy())
+    inputs = SimpleNamespace(pathway=bundle.pathway, volume_affine_lps=vol.affine, masks=dict(bundle.masks or {}))
+    return partial(_preview_autoplan, inputs, vol, editor.current_pose, cancelled)
+
+
+def preview_autoplan(session: Any, editor: PlacementEditor) -> dict:
+    """Synchronous entry for PythonSlicer. The Qt panel schedules the same job on a worker."""
+    return prepare_autoplan(session, editor)()
+
+
+def _preview_autoplan(bundle, vol: Volume, pose: EditPose, cancelled) -> dict:
+    from ivn.plan_default import build_bsr_vns_config, build_refine_config, load_planning_presets
+    from ivn.vns_refine import preview_pose_vns
+    from .reg_step import load_registration_preset, teeth_target_from_bundle
+
+    presets = load_planning_presets()
+    config = build_refine_config(presets, bundle.pathway)
+    lower = bundle.pathway == "mandible"
+    bone_key = "mandible" if lower else "maxilla_skull"
+    if not bundle.masks or bone_key not in bundle.masks or (lower and "mandibular_canal" not in bundle.masks):
+        raise PlacementEditError("Thiếu phân đoạn xương hoặc ống thần kinh.")
+    bone = LabelMap(bundle.masks[bone_key], vol.affine)
+    # Radial direction relative to this jaw, projected into the seed plane.
+    # No FDI inference and no grey-value orientation.
+    teeth, _, _ = teeth_target_from_bundle(bundle, load_registration_preset())
+    axis = np.asarray(pose.axis_lps)
+    radial = np.asarray(pose.platform_lps) - teeth.mean(axis=0)
+    bl = _unit(radial - axis * (radial @ axis))
+    basis = (bl, np.cross(axis, bl), axis)
+    structures = {}
+    for key, name in (("mandibular_canal", "canal"), ("maxillary_sinus", "sinus"), ("adjacent_roots", "root")):
+        if key not in bundle.masks or (name == "canal" and not lower) or (name == "sinus" and lower):
+            continue
+        structures[name] = BatchClearanceEvaluator(
+            LabelMap(bundle.masks[key], vol.affine), vol, ((0, 0, 0), vol.data.shape[::-1]), structure_name=key)
+    depths = _sampling_depths(pose.length_mm, _DEPTH_STEP_MM)
+
+    def measure(platform, direction):
+        if cancelled is not None and cancelled.is_set():
+            raise CancelledError()
+        implant = Implant(tuple(platform), tuple(platform + direction * pose.length_mm), pose.diameter_mm)
+        try:
+            rows = bone_wall_profile(bone, vol, implant, bl, depths,
+                                     step_mm=_WIDTH_STEP_MM, max_half_mm=_WIDTH_MAX_HALF_MM)
+            if not rows or any(row["min_wall_mm"] is None for row in rows):
+                return {}
+            points = implant_surface_points(implant, step_mm=_SURFACE_STEP_MM)
+            ijk = vol.lps_to_index(points)
+            if not np.all((ijk >= 0) & (ijk <= np.array(vol.data.shape[::-1]) - 1)):
+                return {}
+            metrics = {"min_bone_wall_mm": min(row["min_wall_mm"] for row in rows),
+                       "min_ridge_width_mm": min(row["buccal_bone_mm"] + row["lingual_bone_mm"] for row in rows)}
+            for name, evaluator in structures.items():
+                # Only the raw K7 lower bound. No effective or certified measurement.
+                measured = evaluator.measure(implant, error_budget_mm=0., surface_pts=points,
+                                             ijk_pts=ijk, surface_step_mm=_SURFACE_STEP_MM)
+                metrics[f"collision_{name}"] = measured["collision"]
+                metrics[f"clearance_{name}_mm"] = measured["value_mm"]
+            return metrics
+        except GeometryError:
+            return {}
+
+    return preview_pose_vns(pose.platform_lps, basis, measure, config, build_bsr_vns_config(presets))
+
+
 # ---------------------------------------------------------------------------
 # Bối cảnh + báo cáo an toàn
 # ---------------------------------------------------------------------------
@@ -381,7 +471,7 @@ class EditContext:
         (``approved`` = ``real_unlock.ApprovedValues``). Thiếu thì giữ None/() -> số an toàn UNKNOWN, không đoán."""
         if not preview_only and not getattr(bundle, "masks", None):
             raise PlacementEditError("Ca thật chưa có phân đoạn (chạy scripts/run_real_segmentation.py)")
-        affine = np.asarray(bundle.volume_affine_lps, dtype=float)
+        affine = np.array(bundle.volume_affine_lps, dtype=float, copy=True)
         spacing = tuple(float(np.linalg.norm(affine[:3, i])) for i in range(3))
         vol = Volume(data=np.asarray(bundle.volume_data, dtype=None if preview_only else np.float32),
                      affine=affine, spacing=spacing,
@@ -1355,6 +1445,9 @@ __all__ = [
     "apply_transform",
     "axis_tilt_deg",
     "build_editor_for_session",
+    "autoplan_preview_key",
+    "prepare_autoplan",
+    "preview_autoplan",
     "evaluate_pose",
     "load_catalog_for_bundle",
     "measure_pose",

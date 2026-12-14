@@ -1,4 +1,4 @@
-"""K15 - Variable Neighborhood Search (VNS) lien tuc cho tinh chinh pose implant (OPT-IN).
+"""K15 - Variable Neighborhood Search (VNS) cho tinh chinh pose implant.
 
 NGHIEN CUU, KHONG DUNG DIEU TRI. Muc kiem chung: SYNTHETIC.
 
@@ -57,13 +57,19 @@ from .plan_refine import (
     RefineResult,
     _finite,
     _pos_int,
+    improves_seed,
     pattern_search_maximize,
+    pose_axis,
     refine_candidates,
+    safety_guard_ok,
+    slack_of_metrics,
+    tilt_to_theta_phi_deg,
 )
 from .decision.model import Candidate
+from .frames import assert_rigid
 from .geom.dicom_io import Volume
 from .planner import (PlannerInput, ProstheticTarget, SearchGridConfig, _build_local_basis,
-                      _build_unique_tilt_pairs, _require_vec3, _validate_volume)
+                      _build_unique_tilt_pairs, _require_vec3, _validate_volume, suggest_ridge_center)
 
 VNS_VERSION = "K15-1"
 
@@ -154,6 +160,23 @@ def compare_inclinations(volume: Volume, target: ProstheticTarget, grid: SearchG
     if not ranked or (len(ranked) > 1 and ranked[0]["cost"] == ranked[1]["cost"]):
         return dict(report, reason="missing_or_tied_profile")
     return dict(report, angle_deg=ranked[0]["angle_deg"], azimuth_deg=ranked[0]["azimuth_deg"])
+
+
+def compare_r11(planner_input: PlannerInput, refined: Sequence[Candidate]) -> dict:
+    """Offline R11 comparison against already retained K15 poses, never a plan input."""
+    pi = planner_input
+    ridge = suggest_ridge_center(pi.volume, pi.masks.bone, pi.prosthetic,
+                                 affine_tol=pi.config.measurement.affine_tol)
+    center = ridge["center_lps"]
+    return {
+        "label": "ESTIMATED", "applied": False, "ridge": ridge,
+        "inclination": compare_inclinations(pi.volume, pi.prosthetic, pi.config.search_grid, center)
+        if center is not None else None,
+        "ui_center_distances_mm": [
+            {"candidate_id": c.id, "distance_mm": math.dist(c.plan.platform_lps, center)}
+            for c in refined if center is not None
+        ],
+    }
 
 
 @dataclass(frozen=True)
@@ -514,6 +537,61 @@ def vns_bsr_maximize(
             "termination": termination, "moves": moves, "shakes": shakes, "rounds": rounds}
 
 
+def _search_bsr(evaluate, q0, lower, upper, vns, *, with_radius, max_evaluations, rng_seed, accept, start):
+    """Shared K15 search, with a fixed sixth coordinate for a single diameter."""
+    shake = (vns.shake_pos_mm,) * 3 + (vns.shake_ang_deg,) * 2 + (0.0,)
+    return vns_bsr_maximize(
+        evaluate, q0, lower, upper, bsr_neighborhoods(vns, with_radius=with_radius), shake,
+        kmax=vns.kmax, max_stall_rounds=vns.max_stall_rounds, epsilon=vns.epsilon,
+        max_evaluations=max_evaluations, rng_seed=rng_seed, accept=accept, start=start,
+    )
+
+
+def preview_pose_vns(platform_lps, basis, measure, config: RefineConfig, vns: BsrVnsConfig) -> dict:
+    """Read-only, fixed-size K15 search for an unreviewed preview without a catalog.
+
+    The callback supplies only raw geometric measurements. No invented reviewer,
+    effective clearance, Candidate or decision is produced for a preview.
+    """
+    bl, md, axis = (np.asarray(_require_vec3(v, "preview basis")) for v in basis)
+    basis = (bl, md, axis)
+    origin = np.asarray(_require_vec3(platform_lps, "platform_lps"))
+    pose = np.eye(4)
+    pose[:3, :3] = np.column_stack(basis)
+    pose[:3, 3] = origin
+    assert_rigid(pose, name="preview_pose_vns")
+    seed = measure(origin, axis)
+    base = slack_of_metrics(seed, config)
+    report = dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
+                  method=METHOD_BSR, rng_seed=vns.rng_seed, density_penalty_applied=False,
+                  safety="UNKNOWN", evaluations=1, suggestion=None)
+    if not math.isfinite(base) or not safety_guard_ok(seed, seed, config):
+        return dict(report, status="NO_MEASURABLE_SEED")
+
+    def evaluate(q):
+        location = origin + q[0] * axis + q[1] * bl + q[2] * md
+        direction = pose_axis(basis, q[3], q[4])
+        metrics = measure(location, direction)
+        if not safety_guard_ok(metrics, seed, config):
+            return -math.inf, None
+        return slack_of_metrics(metrics, config), (location, direction, metrics)
+
+    bounds = config.max_abs_offset_mm + (config.max_tilt_deg,) * 2 + (0.,)
+    result = _search_bsr(
+        evaluate, (0.,) * 6, tuple(-x for x in bounds), bounds, vns, with_radius=False,
+        max_evaluations=min(config.max_evaluations, config.max_total_evaluations) - 1,
+        rng_seed=vns.rng_seed, start=(base, None),
+        accept=lambda q: tilt_to_theta_phi_deg(q[3], q[4])[0] <= config.max_tilt_deg,
+    )
+    report["evaluations"] += result["evaluations"]
+    if result["payload"] is None:
+        return dict(report, status="NO_IMPROVEMENT")
+    location, direction, metrics = result["payload"]
+    if not improves_seed(metrics, seed, config):
+        return dict(report, status="NO_IMPROVEMENT")
+    return dict(report, status="ESTIMATED", suggestion=dict(platform_lps=tuple(location), axis_lps=tuple(direction)))
+
+
 def _radius_levels(planner_input: PlannerInput, seed_ref: str, cfg: BsrVnsConfig) -> Tuple[Tuple[str, ...], int]:
     """Cac ref (cung hang + model + chieu dai voi seed) xep theo duong kinh tang; tra (refs, chi so cua seed)."""
     items = {str(getattr(it, "ref", "")): it for it in planner_input.catalog}
@@ -547,7 +625,7 @@ def refine_candidates_vns(
     *,
     method: str = METHOD_BSR,
 ) -> RefineResult:
-    """Nhu ``plan_refine.refine_candidates`` nhung loi tim kiem la VNS (OPT-IN).
+    """Nhu ``plan_refine.refine_candidates`` nhung loi tim kiem la VNS.
 
     ``method="bsr_vns"`` (mac dinh): ``vns`` la ``BsrVnsConfig``; VNS cau truc BSR, 6 bien (3 vi tri, 2 goc, muc duong kinh
     catalog), ung vien them co id ``<seed>__vns_bsr`` (co the doi ``catalog_ref``). ``method="ivn_k6_vns"``: ``vns`` la
@@ -590,14 +668,11 @@ def _refine_bsr(planner_input: PlannerInput, seeds: Sequence[Candidate], config:
 
         lo6 = tuple(lower) + (0.0,)
         hi6 = tuple(upper) + (float(len(refs) - 1),)
-        shake = (vns.shake_pos_mm,) * 3 + (vns.shake_ang_deg,) * 2 + (0.0,)
         acc6 = None if accept is None else (lambda q: accept(tuple(q[:5])))
-        r = vns_bsr_maximize(
-            ev6, tuple(q0) + (float(lvl0),), lo6, hi6, bsr_neighborhoods(vns, with_radius=len(refs) > 1), shake,
-            kmax=vns.kmax, max_stall_rounds=vns.max_stall_rounds, epsilon=vns.epsilon,
+        return _search_bsr(
+            ev6, tuple(q0) + (float(lvl0),), lo6, hi6, vns, with_radius=len(refs) > 1,
             max_evaluations=max_evaluations, rng_seed=vns.rng_seed + idx, accept=acc6, start=start,
         )
-        return r
 
     res = refine_candidates(planner_input, seeds, config, optimizer=optimizer, id_suffix="__vns_bsr",
                             algorithm_name="bsr_vns_6var_5nbr_no_restart")
@@ -667,6 +742,6 @@ def _refine_k6_vns(planner_input: PlannerInput, seeds: Sequence[Candidate], conf
     return RefineResult(refined=res.refined, reports=res.reports, provenance=prov)
 
 
-__all__ = ["inclination_profile", "compare_inclinations",
+__all__ = ["inclination_profile", "compare_inclinations", "compare_r11", "preview_pose_vns",
            "VNS_VERSION", "VnsConfig", "BsrVnsConfig", "METHOD_BSR", "METHOD_IVN", "bsr_neighborhoods",
            "vns_maximize", "vns_bsr_maximize", "refine_candidates_vns"]

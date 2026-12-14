@@ -1,0 +1,12 @@
+{
+  "preset_id": "crown_size_bsr_observed",
+  "preset_source": "bsr_observed",
+  "source": "BlueSkyPlan.exe_7427C8405226!1414444d0, R-11 §4, R-15 §4",
+  "requires_doctor_confirmation": true,
+  "status_label": "ESTIMATED",
+  "description": "Kiểm hình học mão tự sinh trong hệ trục cục bộ BL, MD, chiều cao. Chỉ hiệu chỉnh số đo x khi kiểm, giữ nguyên lưới. Không phải ngưỡng lâm sàng.",
+  "min_xyz_mm": [2.5, 1.0, 3.0],
+  "max_xyz_mm": [25.0, 20.0, 25.0],
+  "x_correction_mm": -0.2,
+  "max_shift_mm": 15.0
+}

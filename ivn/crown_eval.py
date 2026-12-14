@@ -5,10 +5,13 @@ ImplantVN mesh queries and independent NumPy/SciPy sampling and clustering.
 """
 from __future__ import annotations
 
+import json
+import math
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from numbers import Integral, Real
+from pathlib import Path
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -21,6 +24,7 @@ from .crown import (
     _overlaps,
     _surface_distance_mm,
     _validate_closed_outward_mesh,
+    _validate_vec3,
     _unit_direction,
     required_thickness,
 )
@@ -32,6 +36,72 @@ from .mesh_qc import MeshError, check_mesh
 
 class CrownEvalError(CrownError):
     """The requested crown measurement is unavailable."""
+
+
+@dataclass(frozen=True)
+class CrownSizePreset:
+    """Observed bounds on generated geometry, not clinical acceptance criteria."""
+
+    min_xyz_mm: tuple[float, float, float]
+    max_xyz_mm: tuple[float, float, float]
+    x_correction_mm: float
+    max_shift_mm: float
+    preset_source: str
+    requires_doctor_confirmation: bool
+
+
+_SIZE_PRESET = Path(__file__).resolve().parents[1] / "config" / "presets" / "crown_size_bsr_observed.json"
+
+
+def load_crown_size_preset(path: Path) -> CrownSizePreset:
+    """Require the research label and ordered, finite bounds. No fallback."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(data, dict) or data.get("preset_source") != "bsr_observed"
+                or data.get("preset_id") != "crown_size_bsr_observed"
+                or data.get("requires_doctor_confirmation") is not True
+                or data.get("status_label") != "ESTIMATED"
+                or not isinstance(data.get("source"), str) or not data["source"].strip()):
+            raise CrownEvalError("Invalid generated crown preset provenance")
+        lo = _validate_vec3("min_xyz_mm", data["min_xyz_mm"])
+        hi = _validate_vec3("max_xyz_mm", data["max_xyz_mm"])
+        correction = _number(data["x_correction_mm"], "x_correction_mm")
+        maximum = _number(data["max_shift_mm"], "max_shift_mm")
+        if np.any(lo <= 0) or np.any(lo > hi) or maximum < 0 or correction > 0:
+            raise CrownEvalError("Invalid generated crown preset bounds")
+        return CrownSizePreset(tuple(lo), tuple(hi), correction, maximum, data["preset_source"], True)
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise CrownEvalError(f"Cannot load generated crown preset: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class CrownSizeAudit:
+    checked_size_mm: tuple[float, float, float]
+    shift_mm: float
+    preset_source: str
+    requires_doctor_confirmation: bool
+    label: str
+
+
+def check_generated_crown(size_xyz_mm, center_lps, reference_center_lps) -> CrownSizeAudit:
+    """Check local (BL, MD, axial) spans and 3D center displacement in CBCT_LPS."""
+    preset = load_crown_size_preset(_SIZE_PRESET)
+    # EXE!1414444d0: DAT_14279fdf8 applies only to the measured local x.
+    x, y, z = _validate_vec3("generated crown size_xyz_mm", size_xyz_mm)
+    checked = (float(x) + preset.x_correction_mm, float(y), float(z))
+    fields = ("buccolingual_mm", "mesiodistal_mm", "height_mm")
+    for name, value, low, high in zip(fields, checked, preset.min_xyz_mm, preset.max_xyz_mm):
+        if not low <= value <= high:
+            raise CrownEvalError(
+                f"Mão tự sinh: {name} sau hiệu chỉnh = {value!r} mm, ngoài [{low}, {high}] mm "
+                f"({preset.preset_source})"
+            )
+    shift = math.dist(_validate_vec3("center_lps", center_lps),
+                      _validate_vec3("reference_center_lps", reference_center_lps))
+    if not math.isfinite(shift) or shift > preset.max_shift_mm:
+        raise CrownEvalError(f"Mão tự sinh: độ dời (shift) {shift!r} mm vượt {preset.max_shift_mm} mm "
+                             f"({preset.preset_source})")
+    return CrownSizeAudit(checked, shift, preset.preset_source, preset.requires_doctor_confirmation, "ESTIMATED")
 
 
 def _number(value, name):
