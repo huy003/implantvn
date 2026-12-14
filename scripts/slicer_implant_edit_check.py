@@ -4,7 +4,7 @@
     LANG=C Slicer --no-splash --no-main-window --additional-module-paths <repo>/slicer/ImplantVN \
         --python-script scripts/slicer_implant_edit_check.py --repo <repo> [--bundles <dir co r46/>]
 
-Nap ca R46 -> go SYNTHETIC-REVIEWER-1 -> duyet Buoc 1-6 -> mo Buoc 7 -> doi o so (platform) tien 2 mm ve phia ong
+Kiem dinh -> nap ca R46 -> duyet Buoc 1-6 -> mo Buoc 7 -> doi o so (platform) tien 2 mm ve phia ong
 than kinh, keo transform node (mo phong tay keo) -> doi duong kinh -> khoi phuc/hoan tac -> kiem cong duyet.
 File ASCII-only (LANG=C): chuoi tieng Viet viet bang \\uXXXX.
 """
@@ -14,8 +14,8 @@ import time
 import traceback
 from pathlib import Path
 
-ACTOR = "SYNTHETIC-REVIEWER-1"
-T_LOAD = "ca demo (phantom"
+ACTOR = "BAC-SI-TAI-MAY"
+T_LOAD = "N\u1ea1p ca \u0111\u00e3 ch\u1ecdn"
 T_REVIEW = "B\u1eaft \u0111\u1ea7u r\u00e0 so\u00e1t"
 T_APPROVE = "Duy\u1ec7t b\u01b0\u1edbc n\u00e0y"
 T_UNDO = "Ho\u00e0n t\u00e1c"
@@ -94,18 +94,27 @@ def main():
     bundles = _arg("--bundles")
     if bundles:
         os.environ["IMPLANTVN_DEMO_BUNDLE_DIR"] = bundles
+    os.environ["IVN_SHOW_PHANTOM"] = "1"
+    os.environ["IMPLANTVN_NO_AUTOLOAD"] = "1"
     rep = slicer.modules.implantvn.createNewWidgetRepresentation()
     shell = rep.self().shell_view
     ck = Ck(slicer, shell)
-    root = shell.root_widget
+    shell.chairside.advanced.setChecked(True)
+    shell.set_workflow_mode("audit")
+    ck.pump()
+    need(shell.session.workflow_mode == "audit", "khong vao duoc che do kiem dinh")
 
     # Nap ca R46 qua nut that
     combo = shell._demo_case_combo
-    combo.setCurrentIndex(combo.findData("r46"))
+    idx = combo.findData("r46")
+    need(idx >= 0, "combo thieu muc r46")
+    combo.setCurrentIndex(idx)
     ck.pump()
-    ck.click(ck.btn(root, T_LOAD))
+    need(str(shell._load_btn.text) == T_LOAD, "sai nhan nut nap ca")
+    ck.click(shell._load_btn)
     need(not ck.status().startswith("BLOCKED"), "nap ca loi: " + _ascii(ck.status()))
-    shell._clinician_input.setText(ACTOR)
+    need(shell.session.demo_bundle.case_key == "r46", "nap sai ca")
+    need(shell._require_actor() == ACTOR, "sai ma bac si tai may")
     ck.pump()
 
     panel = shell.implant_edit_panel
@@ -209,9 +218,11 @@ def main():
     print("[EDIT] diameter %.1f->%.1f; width %.2f->%.2f; verdict=%s" % (dia0, dia0 + 1.0, b0[1] - b0[0], b1[1] - b1[0], r2.verdict))
 
     # Hoan tac, roi khoi phuc de xuat AI
-    ck.click(ck.btn(ck.page(7), T_UNDO))
+    need(T_UNDO in str(panel.undo_btn.text), "sai nhan nut hoan tac")
+    ck.click(panel.undo_btn)
     ck.settle(editor)
-    ck.click(ck.btn(ck.page(7), T_RESTORE))
+    need(T_RESTORE in str(panel.restore_btn.text), "sai nhan nut khoi phuc")
+    ck.click(panel.restore_btn)
     ck.settle(editor)
     need(editor.current_pose.same_as(editor.ai_pose), "khoi phuc phai tra ve pose AI")
     rb = editor.last_report

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Kiem tra ca MAU THAT (BlueSky, an danh, chi noi bo) qua UI Slicer that, headless. Bo qua neu thieu bien moi truong.
+"""Kiem tra ca MAU THAT (BlueSky, an danh, chi noi bo) qua UI Slicer that, headless.
 
-    IVN_EXTERNAL_SAMPLES_DIR=<dir> LANG=C Slicer --no-splash --no-main-window \
+    IMPLANTVN_DEMO_BUNDLE_DIR=<dir> LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1 Slicer --no-splash --no-main-window \
         --additional-module-paths <repo>/slicer/ImplantVN --python-script scripts/slicer_real_sample_check.py --repo <repo>
 
 Chi dung widget Qt that (combo, nut). ASCII-only: chuoi tieng Viet viet bang \\uXXXX.
@@ -11,9 +11,8 @@ import sys
 import traceback
 from pathlib import Path
 
-ENV = "IVN_EXTERNAL_SAMPLES_DIR"
 BANNER_PART = "NG\u01af\u1edcI TH\u1eacT"
-T_LOAD = "ca demo (phantom"
+T_LOAD = "N\u1ea1p ca \u0111\u00e3 ch\u1ecdn"
 T_REVIEW = "B\u1eaft \u0111\u1ea7u r\u00e0 so\u00e1t"
 T_APPROVE = "Duy\u1ec7t b\u01b0\u1edbc n\u00e0y"
 LOCKED = "thi\u1ebfu d\u1eef li\u1ec7u"
@@ -34,9 +33,6 @@ def _a(s):
 
 
 def main():
-    if not os.environ.get(ENV, "").strip():
-        print("[REAL] SKIP: %s chua dat" % ENV)
-        return
     import slicer
     from qt import QPushButton
 
@@ -44,10 +40,15 @@ def main():
     for p in (str(repo / "slicer" / "ImplantVN"), str(repo)):
         if p not in sys.path:
             sys.path.insert(0, p)
+    os.environ["IMPLANTVN_NO_AUTOLOAD"] = "1"
     rep = slicer.modules.implantvn.createNewWidgetRepresentation()
     shell = rep.self().shell_view
-    root = shell.root_widget
     pump = slicer.app.processEvents
+    shell.chairside.advanced.setChecked(True)
+    shell.set_workflow_mode("audit")
+    pump()
+    if shell.session.workflow_mode != "audit":
+        raise AssertionError("khong vao duoc che do kiem dinh")
 
     def btn(parent, text):
         for b in parent.findChildren(QPushButton):
@@ -62,11 +63,15 @@ def main():
             raise AssertionError("combo thieu muc " + key)
         combo.setCurrentIndex(idx)
         pump()
-        btn(root, T_LOAD).click()
+        if str(shell._load_btn.text) != T_LOAD or not shell._load_btn.enabled:
+            raise AssertionError("nut nap ca sai nhan hoac dang tat")
+        shell._load_btn.click()
         pump()
         st = str(shell._status_label.text)
         if st.startswith("BLOCKED"):
             raise AssertionError("nap " + key + ": " + _a(st))
+        if shell.session.demo_bundle.case_key != key:
+            raise AssertionError("nap sai ca " + key)
         banner = str(shell._demo_warning_label.text)
         if BANNER_PART not in banner:
             raise AssertionError("banner khong phai du lieu that: " + _a(banner))
@@ -79,8 +84,9 @@ def main():
         vol.GetBounds(b)
         print("[REAL] %s: volume dims=%s spacing=%s bounds=%s models=%d" % (
             key, vol.GetImageData().GetDimensions(), vol.GetSpacing(), [round(x, 1) for x in b], len(models)))
-        # Buoc 1..3 bang nut that; Buoc 2 can bac si xac nhan FDI (script tu nhan la bac si demo SYNTHETIC-REVIEWER-1)
-        shell._clinician_input.setText("SYNTHETIC-REVIEWER-1")
+        # Buoc 1..3 bang nut that; Buoc 2 can xac nhan FDI.
+        if shell._require_actor() != "BAC-SI-TAI-MAY":
+            raise AssertionError("sai ma bac si tai may")
         pump()
 
         def do_step(step):
