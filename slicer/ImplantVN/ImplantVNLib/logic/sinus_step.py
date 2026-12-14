@@ -14,7 +14,9 @@ from ivn import sinus, sinus_lift
 from ivn.bone_audit import SocketAuditConfig
 from ivn.geom.dicom_io import Volume
 from ivn.geom.grid import GeometryError, LabelMap
-from ivn.graft_region import GraftRegionError, RidgeProbe, platform_in_void, ridge_review_note
+from ivn.graft_region import (
+    GraftRegionError, PlatformSupport, RidgeProbe, platform_support, ridge_review_note,
+)
 
 from . import mrml_bridge
 
@@ -35,6 +37,7 @@ class SinusPreset:
     ridge_config: SocketAuditConfig | None = None
     max_outlet_width_mm: float | None = None
     outlet_preset_source: str | None = None
+    min_chamber_core_fraction: float | None = None
 
     def __post_init__(self) -> None:
         if self.preset_source not in ("bsr_observed", "ivn_synthetic_check"):
@@ -45,8 +48,11 @@ class SinusPreset:
         if width is not None:
             if type(width) not in (int, float) or not math.isfinite(width) or width <= 0:
                 raise sinus.SinusError("Bề rộng cổ nối phải hữu hạn và lớn hơn 0 mm.")
-            if self.outlet_preset_source not in ("bsr_observed", "ivn_synthetic_check"):
+            if self.outlet_preset_source != "ivn_synthetic_check":
                 raise sinus.SinusError("Thiếu nguồn thông số cổ nối.")
+            fraction = self.min_chamber_core_fraction
+            if type(fraction) not in (int, float) or not 0 < fraction < 1:
+                raise sinus.SinusError("Tỷ lệ thể tích lõi khoang phải nằm giữa 0 và 1.")
         size = _vec3(self.roi_size_mm, "Kích thước ROI")
         if min(size) <= 0:
             raise sinus.SinusError("Kích thước ROI phải lớn hơn 0 mm ở cả ba chiều.")
@@ -166,6 +172,7 @@ def _seeded_segmentation(
             "preset_source": preset.preset_source,
             "max_outlet_width_mm": preset.max_outlet_width_mm,
             "outlet_preset_source": preset.outlet_preset_source,
+            "min_chamber_core_fraction": preset.min_chamber_core_fraction,
             "error_budget_mm": preset.error_budget_mm,
         },
     )
@@ -247,14 +254,18 @@ def run_sinus_step(
 
     bone = LabelMap(seg.bone_mask, seg.affine)
     cavity = LabelMap(seg.air_mask, seg.affine)
-    platform_void = False
+    outside_mask = False
     try:
         if not _inside_roi(site, seg.roi_lps):
             raise sinus.SinusError("Điểm đo nằm ngoài ROI. Mở rộng hộp ROI.")
         if implant is not None:
-            platform_void = platform_in_void(bone, vol, site, roi_lps=seg.roi_lps)
-            if platform_void:
-                result = replace(result, ridge_note=ridge_review_note(None, platform_void=True))
+            support = platform_support(
+                bone, vol, site, roi_lps=seg.roi_lps,
+                air_threshold=seg.air_threshold, bone_threshold=seg.bone_threshold,
+            )
+            outside_mask = support is not PlatformSupport.BONE
+            if outside_mask:
+                result = replace(result, ridge_note=ridge_review_note(None, support=support))
         rbh = sinus.residual_bone_height(
             bone, cavity, vol, site_lps=site, axis_lps=axis, error_budget_mm=preset.error_budget_mm,
         )
@@ -283,8 +294,8 @@ def run_sinus_step(
     result = replace(
         result,
         rbh_display_uncertified_mm=rbh.rbh_mm,
-        rbh_lower_bound_mm=None if platform_void else rbh.rbh_lower_bound_mm,
-        rbh_lower_bound_after_budget_mm=None if platform_void else rbh.rbh_lower_bound_after_budget_mm,
+        rbh_lower_bound_mm=None if outside_mask else rbh.rbh_lower_bound_mm,
+        rbh_lower_bound_after_budget_mm=None if outside_mask else rbh.rbh_lower_bound_after_budget_mm,
         rbh_reason=rbh.provenance.get("rbh_unknown_reason") if rbh.rbh_lower_bound_mm is None else None,
     )
     if implant is None:

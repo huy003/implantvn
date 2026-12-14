@@ -21,6 +21,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import asdict, dataclass
+from enum import Enum
 from numbers import Real
 from pathlib import PurePath
 from typing import Any
@@ -274,11 +275,19 @@ class RidgeProbe:
             raise GraftRegionError(str(exc)) from exc
 
 
-def platform_in_void(bone: LabelMap, vol: Volume, site_lps, *, roi_lps=None) -> bool:
-    """Check the platform voxel on the validated grid, independently of the survey disk.
+class PlatformSupport(Enum):
+    BONE = "bone"
+    POSSIBLE_VOID = "possible_void"
+    INDETERMINATE = "indeterminate"
 
-    A wide recess can put both the centre and annulus on the same socket floor.
-    Absence from the bone mask warrants review, not a diagnosis of extraction.
+
+def platform_support(bone: LabelMap, vol: Volume, site_lps, *, roi_lps=None,
+                     air_threshold=None, bone_threshold=None) -> PlatformSupport:
+    """Only a positive mask voxel can retain K11 bounds.
+
+    The midpoint of the two preset GV references is a synthetic wording
+    check only. A subthreshold value nearer the bone reference may represent
+    cancellous bone. It cannot establish bone support or exclude a socket.
     """
     kji = np.floor(vol.lps_to_index(site_lps)[0, ::-1] + 0.5)
     if not np.all((kji >= 0) & (kji < bone.data.shape)):
@@ -287,14 +296,22 @@ def platform_in_void(bone: LabelMap, vol: Volume, site_lps, *, roi_lps=None) -> 
         # A segmented mask is zero outside its ROI, even in intact bone.
         center = vol.index_to_lps(kji[::-1])[0]
         lo, hi = roi_lps
-        if not np.all((center >= lo) & (center <= hi)):
+        points = np.asarray([site_lps, center])
+        if not np.all((points >= lo) & (points <= hi)):
             raise GraftRegionError("Voxel tại platform nằm ngoài biên ROI. Mở rộng hộp ROI.")
-    return not bone.data[tuple(kji.astype(int))]
+    index = tuple(kji.astype(int))
+    if bone.data[index]:
+        return PlatformSupport.BONE
+    if air_threshold is not None and bone_threshold is not None:
+        gv = float(vol.data[index])
+        if (air_threshold + bone_threshold) / 2 < gv < bone_threshold:
+            return PlatformSupport.INDETERMINATE
+    return PlatformSupport.POSSIBLE_VOID
 
 
 def ridge_review_note(audit: SocketAudit | None, *, cap_assessable: bool = True,
                       crest_depth_mm: float | None = None, depth_mismatch: bool = False,
-                      platform_void: bool = False) -> str:
+                      support: PlatformSupport | None = None) -> str:
     notes = ["ESTIMATED · cần bác sĩ duyệt"]
     if audit is None:
         notes.append("Chưa khảo sát vỏ mào và ổ nhổ răng")
@@ -305,9 +322,11 @@ def ridge_review_note(audit: SocketAudit | None, *, cap_assessable: bool = True,
             notes.append("Không đánh giá được vỏ mào vì ngưỡng vỏ không cao hơn ngưỡng xương")
         elif audit.missing_cortical_cap:
             notes.append("Nghi thiếu vỏ mào")
-    if platform_void or (audit is not None and audit.open_socket_suspected):
+    if support is PlatformSupport.INDETERMINATE:
+        notes.append("Platform ngoài mặt nạ xương, có thể là xương xốp. Cần kiểm tra trên lát cắt")
+    if support is PlatformSupport.POSSIBLE_VOID or (audit is not None and audit.open_socket_suspected):
         warning = "Cần kiểm tra ổ nhổ răng"
-        if platform_void or depth_mismatch:
+        if support is PlatformSupport.POSSIBLE_VOID or depth_mismatch:
             warning += " — platform có thể nằm trong khoảng rỗng"
         notes.append(warning)
     return ". ".join(notes)
