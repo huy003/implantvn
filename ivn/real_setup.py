@@ -1,0 +1,337 @@
+"""Validate and install clinic-supplied research settings. Never infer approvals."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .catalog import (
+    REQUIRED_ITEM_FIELDS, CatalogError, CatalogItem, HandpiecePreset, review_catalog,
+)
+from .decision.model import _validate_reviewer
+from .guide import DrillKitSpec, GuideError
+
+CONFIG = Path(__file__).resolve().parents[1] / "config"
+TEMPLATE = CONFIG / "presets" / "real_case_unlock_TEMPLATE.json"
+APPROVED_SOURCE = "REAL_CASE_UNLOCK_APPROVED"
+WARNING = "NGHIÊN CỨU — BÁC SĨ TỰ CHỊU TRÁCH NHIỆM PHÊ DUYỆT"
+
+
+class SetupError(ValueError):
+    """Invalid input or a destination that cannot be used by the real loader."""
+
+
+def catalog_path() -> Path:
+    override = os.environ.get("IVN_REAL_CATALOG_FILE", "").strip()
+    return Path(override).expanduser() if override else CONFIG / "catalogs" / "real_catalog.local.json"
+
+
+def unlock_path() -> Path:
+    override = os.environ.get("IVN_REAL_UNLOCK_FILE", "").strip()
+    return Path(override).expanduser() if override else CONFIG / "real_case_unlock.local.json"
+
+
+def _unique(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise SetupError(f"Trùng khóa JSON {key!r}")
+        result[key] = value
+    return result
+
+
+def _finite_float(token: str) -> float:
+    number = float(token)
+    if not math.isfinite(number):
+        raise SetupError("JSON chứa số không hữu hạn")
+    return number
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique,
+                          parse_constant=_finite_float, parse_float=_finite_float)
+    except (ValueError, RecursionError) as exc:
+        raise SetupError(f"JSON UTF-8 không hợp lệ ({exc})") from exc
+    if not isinstance(data, dict):
+        raise SetupError("Cần một đối tượng JSON")
+    return data
+
+
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
+def _finite(value: Any) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _check_labels(value: Any, field: str = "catalog") -> None:
+    if isinstance(value, str) and "synthetic" in value.casefold():
+        raise SetupError(f"{field} mang nhãn SYNTHETIC")
+    if isinstance(value, dict):
+        if value.get("not_real_clinical_products", False) is not False:
+            raise SetupError("Không nhận catalog SYNTHETIC hoặc sản phẩm thử")
+        for name, child in value.items():
+            _check_labels(child, name)
+    elif isinstance(value, list):
+        for child in value:
+            _check_labels(child, field)
+
+
+def _check_kit(data: dict, refs: set) -> None:
+    kit = data.get("drill_kit")
+    if not isinstance(kit, dict) or not isinstance(kit.get("handpiece"), dict):
+        raise SetupError("Thiếu drill_kit hoặc tay khoan handpiece")
+    if not _finite(kit.get("drill_tip_length_mm")) or kit["drill_tip_length_mm"] <= 0:
+        raise SetupError("drill_kit.drill_tip_length_mm phải hữu hạn và > 0")
+    lengths = kit.get("available_drill_lengths_mm")
+    if lengths is not None and not isinstance(lengths, list):
+        raise SetupError("available_drill_lengths_mm phải là danh sách")
+    try:
+        hp = HandpiecePreset(**kit["handpiece"])
+        spec = DrillKitSpec(**dict(kit, handpiece=hp))
+    except (TypeError, CatalogError, GuideError) as exc:
+        raise SetupError(f"drill_kit không hợp lệ ({exc})") from exc
+    compatible = spec.compatible_implant_refs
+    if set(compatible) != refs or len(kit["compatible_implant_refs"]) != len(compatible):
+        raise SetupError("compatible_implant_refs phải khớp từng ref implant của kit, không trùng")
+
+
+def validate_catalog(data: dict) -> dict:
+    """Check one versioned kit. Normalize component names for V2-03 without altering the input."""
+    if not isinstance(data, dict):
+        raise SetupError("Catalog phải là đối tượng JSON")
+    _check_labels(data)
+    for key in ("manufacturer", "system", "source_note", "catalog_version"):
+        if not _text(data.get(key)):
+            raise SetupError(f"Thiếu hoặc sai {key}")
+    if data.get("units") != "mm":
+        raise SetupError("Cần units = mm")
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        raise SetupError("Thiếu danh sách items")
+    refs = set()
+    for index, row in enumerate(items):
+        if not isinstance(row, dict) or row.get("manufacturer") != data["manufacturer"]:
+            raise SetupError(f"items[{index}].manufacturer không khớp nguồn hãng")
+        if row.get("system", data["system"]) != data["system"]:
+            raise SetupError(f"items[{index}].system không khớp")
+        try:
+            CatalogItem(**{k: row.get(k) for k in REQUIRED_ITEM_FIELDS},
+                        apex_diameter_mm=row.get("apex_diameter_mm"))
+        except CatalogError as exc:
+            raise SetupError(f"items[{index}] {exc}") from exc
+        refs.add(row["ref"])
+
+    aliases = {"drill_sleeve": "sleeve", "model_pin": "pin"}
+    components = data.get("components")
+    if not isinstance(components, list):
+        raise SetupError("Thiếu components với ống dẫn khoan (sleeve)")
+    parts = []
+    for index, row in enumerate(components):
+        if not isinstance(row, dict) or not _text(row.get("component")):
+            raise SetupError(f"Thiếu components[{index}].component")
+        kind = aliases.get(row["component"], row["component"])
+        if kind == "implant":
+            raise SetupError("Implant phải khai báo trong items")
+        parts.append(dict(row, component=kind))
+    catalog = dict(data, components=parts)
+    # Reuse V2-03 field and geometry checks. This is a schema projection only,
+    # never evidence of a match with an actual patient plan.
+    entries = [dict(row, catalog_ref=row["ref"], component="implant") for row in items]
+    entries.extend(dict(row, catalog_ref=row.get("ref")) for row in parts)
+    snapshot = dict(schema_version=11, catalog_version=data["catalog_version"],
+                    units="mm", components=entries)
+    try:
+        review = review_catalog(snapshot, catalog)
+        review.require_match()
+    except CatalogError as exc:
+        raise SetupError(str(exc)) from exc
+    if not review.sleeves:
+        raise SetupError("Thiếu ống dẫn khoan (sleeve)")
+    _check_kit(data, refs)
+    return catalog
+
+
+@dataclass(frozen=True)
+class Check:
+    key: str
+    status: str
+    detail: str = ""
+
+
+def _check_threshold(key: str, entry: dict) -> Check:
+    value, at = entry.get("approved_value"), entry.get("approved_at")
+    if value is None:
+        return Check(key, "Thiếu", "Cần approved_value do bác sĩ nhập")
+    if not _finite(value):
+        return Check(key, "Lỗi", "approved_value phải là số hữu hạn")
+    # T12/T13 are signed image intensities. Match real_unlock._KIND even
+    # when the scanner's origin makes both grey levels negative.
+    if key not in {"sinus.air_threshold", "sinus.bone_threshold"} and value <= 0:
+        return Check(key, "Lỗi", "approved_value phải > 0")
+    if key in {"registration.min_icp_fitness", "registration.min_landmark_spread_ratio",
+               "registration.max_scale_deviation", "decision.bone_containment_ratio_min"} and value > 1:
+        return Check(key, "Lỗi", "Tỉ lệ phải thuộc (0, 1]")
+    minimum = {"registration.min_landmark_pairs": 3, "registration.min_reference_teeth": 1}.get(key)
+    if minimum and (value < minimum or int(value) != value):
+        return Check(key, "Lỗi", f"Cần số nguyên ≥ {minimum}")
+    if at is None or at == "":
+        return Check(key, "Thiếu", "Cần approved_at cho từng mục")
+    try:
+        if not isinstance(at, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}.*)?", at):
+            raise ValueError
+        datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except ValueError:
+        return Check(key, "Lỗi", "approved_at phải là ngày hoặc ngày giờ ISO")
+    reviewer = entry.get("approved_by")
+    if reviewer is None or (isinstance(reviewer, str) and not reviewer.strip()):
+        reviewer = "BAC-SI-TAI-MAY"
+    try:
+        _validate_reviewer(reviewer, err_cls=ValueError)
+    except ValueError as exc:
+        return Check(key, "Lỗi", str(exc))
+    return Check(key, "Hợp lệ", f"{value} · {at} · {reviewer}")
+
+
+def unlock_checks(data: dict) -> list[Check]:
+    """Report every template key, including omissions, independently of input order."""
+    specs = read_json(TEMPLATE)["thresholds"]
+    expected = {row["key"]: row["unit"] for row in specs}
+    if len(expected) != 29 or len(specs) != len(expected):
+        raise SetupError("Mẫu gốc phải có đúng 29 khóa khác nhau")
+    if not isinstance(data, dict) or not isinstance(data.get("thresholds"), list):
+        raise SetupError("Thiếu danh sách thresholds")
+    checks = []
+    if data.get("preset_source") != APPROVED_SOURCE:
+        checks.append(Check("preset_source", "Lỗi", f"Cần {APPROVED_SOURCE}"))
+    rows = {}
+    for i, entry in enumerate(data["thresholds"]):
+        key = entry.get("key") if isinstance(entry, dict) else None
+        if not isinstance(key, str) or key not in expected:
+            checks.append(Check(f"thresholds[{i}]", "Lỗi", "Khóa ngoài mẫu"))
+        elif key in rows:
+            rows[key] = None
+        else:
+            rows[key] = entry
+    for key, unit in expected.items():
+        row = rows.get(key)
+        if key not in rows:
+            checks.append(Check(key, "Thiếu", "Chưa khai báo"))
+        elif row is None:
+            checks.append(Check(key, "Lỗi", "Trùng khóa"))
+        elif row.get("unit", unit) != unit:
+            checks.append(Check(key, "Lỗi", f"Đơn vị phải là {unit}"))
+        else:
+            checks.append(_check_threshold(key, row))
+    return checks
+
+
+def validate_unlock(data: dict) -> dict:
+    errors = [f"{c.key} — {c.detail}" for c in unlock_checks(data) if c.status != "Hợp lệ"]
+    if errors:
+        raise SetupError("\n".join(errors))
+    return data
+
+
+def check_pair(catalog: dict, unlock: dict) -> None:
+    """Cross-check already validated documents, without deriving T24 from the kit."""
+    tip = next(row["approved_value"] for row in unlock["thresholds"]
+               if row["key"] == "safety.drill_tip_length_mm")
+    if catalog["drill_kit"]["drill_tip_length_mm"] != tip:
+        raise SetupError("T24 safety.drill_tip_length_mm không khớp drill_kit của hãng")
+
+
+def _write(path: Path, data: dict) -> Path:
+    payload = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=".ivn-", suffix=".tmp", delete=False)
+    try:
+        with tmp:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return path
+
+
+def install(*, catalog: dict | None = None, unlock: dict | None = None,
+            catalog_file: Path | None = None, unlock_file: Path | None = None) -> list[Path]:
+    """Check the final pair before replacing any file. Replacement is atomic per file."""
+    if catalog is None and unlock is None:
+        raise SetupError("Chưa chọn cấu hình cần lưu")
+    cat = Path(catalog_file) if catalog_file is not None else catalog_path()
+    thresholds = Path(unlock_file) if unlock_file is not None else unlock_path()
+    if cat.resolve() == thresholds.resolve():
+        raise SetupError("Catalog và cấu hình mở khóa phải dùng hai file riêng")
+    if "TEMPLATE" in thresholds.name.upper():
+        raise SetupError("Bộ đọc Slicer từ chối file mở khóa mang tên TEMPLATE")
+    for target in (cat, thresholds):
+        resolved = target.resolve()
+        if CONFIG in resolved.parents and not resolved.name.endswith(".local.json"):
+            raise SetupError("Chỉ lưu file *.local.json trong config để bảo vệ cấu hình mặc định")
+        if target.is_dir():
+            raise SetupError(f"Đích là thư mục {target}")
+
+    pending = []
+    if catalog is not None:
+        catalog = validate_catalog(catalog)
+        pending.append((cat, catalog))
+    elif cat.exists():
+        catalog = validate_catalog(read_json(cat))
+    if unlock is not None:
+        unlock = validate_unlock(unlock)
+        pending.append((thresholds, unlock))
+    elif thresholds.exists():
+        unlock = validate_unlock(read_json(thresholds))
+    if catalog is not None and unlock is not None:
+        check_pair(catalog, unlock)
+    return [_write(target, data) for target, data in pending]
+
+
+def save_catalog(data: dict, path: Path | None = None) -> Path:
+    return install(catalog=data, catalog_file=path)[0]
+
+
+def save_unlock(data: dict, path: Path | None = None) -> Path:
+    return install(unlock=data, unlock_file=path)[0]
+
+
+def write_templates(directory: Path) -> tuple[Path, Path]:
+    """Produce blank, non-loadable worksheets, never overwrite a clinic's edits."""
+    catalog = Path(directory) / "real_catalog_TEMPLATE.json"
+    unlock = Path(directory) / TEMPLATE.name
+    if catalog.exists() or unlock.exists():
+        raise SetupError("Thư mục đã có file mẫu. Chọn thư mục khác để giữ bản đã nhập.")
+    blank = dict(_README="Một hãng, một hệ, một phiên bản và một kit. Dùng ref duy nhất cho từng loại. "
+                 "Liệt kê đủ ref implant trong compatible_implant_refs. Chỉ nhập thông số từ tài liệu hãng.",
+                 units="mm", catalog_version="", manufacturer="", system="", source_note="",
+                 items=[dict(manufacturer="", model="", ref="", kind="", platform="",
+                             diameter_mm=None, apex_diameter_mm=None, length_mm=None)],
+                 components=[dict(component="sleeve", ref="", inner_diameter_mm=None,
+                                  outer_diameter_mm=None, height_mm=None, offset_mm=None)],
+                 drill_kit=dict(kit_ref="", compatible_implant_refs=[], drill_tip_length_mm=None,
+                                available_drill_lengths_mm=[],
+                                handpiece=dict(ref="", kit_ref="", short_mm=None, long_mm=None, source="")))
+    worksheet = read_json(TEMPLATE)
+    worksheet["_README"] = (
+        "Mẫu nghiên cứu. Điền approved_value và approved_at (ngày hoặc ngày giờ ISO) ở từng mục. "
+        "Không dùng proposed thay cho approved_value. Khi bác sĩ đã duyệt đủ 29 mục, "
+        f"đặt preset_source = {APPROVED_SOURCE} trên bản sao."
+    )
+    for row in worksheet["thresholds"]:
+        row.update(approved_value=None, approved_at=None, approved_by=None)
+    return _write(catalog, blank), _write(unlock, worksheet)
