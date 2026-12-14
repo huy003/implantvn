@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from ivn import frames
 from ivn.decision.model import DecisionError, ImplantPlan
 from ivn.guide import GuideError, SleeveSpec
 from ivn.guide_body import SleeveSeatSpec, WindowSpec
@@ -19,13 +20,18 @@ from ivn.ios_crop import provenance_text
 from ivn.guide_pipeline import (GuidePipelineError, GuidePipelineSettings, POSE_LABEL, PREVIEW_SPACING_MM,
                                 SleeveInput, default_arch_site_params, export_guide_preview, run_guide_from_pose)
 from ivn.guide_window import PRESET_PATH, load_guide_preset, window_matrix
+from ivn.mesh_qc import MeshError
 
 from ..logic.guide_export_step import (
     STATUS_TEXT,
+    GuideOptions,
+    gingival_suggestion,
     mesh_from_model_node,
     points_from_markups_node,
+    prepare_pose,
     registered_ios_key,
     register_guide_export_step,
+    run_pose_with_options,
 )
 from ..logic.chairside_export import Package, require_export
 
@@ -37,6 +43,7 @@ AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác
 
 class GuideExportPanel:
     def __init__(self, session: Any, ios_provider: Any = None, pose_provider: Any = None) -> None:
+        import ctk
         import qt
         import slicer
 
@@ -56,6 +63,10 @@ class GuideExportPanel:
         self._watched = ()
         self.on_change = None
         self._revision = 0
+        self._suggested_rim = None
+        self._suggestion = None
+        self._suggestion_job = None
+        self._option_case_id = id(session.demo_bundle)
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
         layout = qt.QVBoxLayout(self.widget)
@@ -68,7 +79,7 @@ class GuideExportPanel:
         form = qt.QFormLayout()
         layout.addLayout(form)
 
-        def picker(label: str, node_type: str) -> Any:
+        def picker(label: str, node_type: str, rows=form) -> Any:
             combo = slicer.qMRMLNodeComboBox()
             combo.nodeTypes = [node_type]
             combo.noneEnabled = True
@@ -76,7 +87,7 @@ class GuideExportPanel:
             combo.addEnabled = False
             combo.removeEnabled = False
             combo.setMRMLScene(slicer.mrmlScene)
-            form.addRow(label, combo)
+            rows.addRow(label, combo)
             return combo
 
         self.ios = picker("Model IOS đã đăng ký", "vtkMRMLModelNode")
@@ -117,6 +128,36 @@ class GuideExportPanel:
         self.opening_side.addItems(["Chọn phía mở hốc", "Về phía miệng (coronal)", "Về phía chóp (apical)"])
         form.addRow("Phía mở hốc", self.opening_side)
 
+        self.advanced = ctk.ctkCollapsibleButton()
+        self.advanced.text = "Nâng cao · Đường nướu và bề mặt"
+        self.advanced.collapsed = True
+        layout.addWidget(self.advanced)
+        details = qt.QFormLayout(self.advanced)
+        details.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
+        hint = qt.QLabel("Theo vị trí trụ hiện tại, chấm lần lượt má rồi lưỡi trên IOS đã ghép "
+                         "(ít nhất hai cặp dọc cung). Kéo đường gợi ý để sửa. "
+                         "Bỏ chọn đường viền máng để trở về đường tự động.")
+        hint.setWordWrap(True)
+        details.addRow(hint)
+        self.gingival_marks = picker("Mốc nướu má – lưỡi", "vtkMRMLMarkupsFiducialNode", details)
+        mark = qt.QPushButton("Chấm mốc nướu trên IOS")
+        mark.clicked.connect(self._draw_marks)
+        details.addRow(mark)
+        self.margins = (qt.QDoubleSpinBox(), qt.QDoubleSpinBox())
+        for side, spin in zip(("má", "lưỡi"), self.margins):
+            spin.setSuffix(" mm")
+            spin.setSingleStep(.1)
+            details.addRow(f"Mở rộng phía {side}", spin)
+            spin.connect("valueChanged(double)", self._input_changed)
+        self.gingival_button = qt.QPushButton("Gợi ý đường nướu")
+        self.gingival_button.clicked.connect(self._suggest_gingival)
+        details.addRow(self.gingival_button)
+        self.decimate_check = qt.QCheckBox("Giảm mặt · giữ 97,5 %")
+        self.hugging_check = qt.QCheckBox("Làm khít · tầm kéo = khe + 0,005 mm")
+        for toggle in (self.decimate_check, self.hugging_check):
+            details.addRow(toggle)
+            toggle.connect("toggled(bool)", self._input_changed)
+
         self.export_button = qt.QPushButton(EXPORT_BUTTON_TEXT)
         self.export_button.clicked.connect(self._on_export)
         self.preview_button = qt.QPushButton("Xem trước nhanh (nháp)")
@@ -132,6 +173,9 @@ class GuideExportPanel:
         self._package_timer = qt.QTimer(self.widget)
         self._package_timer.setInterval(100)
         self._package_timer.timeout.connect(self._finish_package)
+        self._suggestion_timer = qt.QTimer(self.widget)
+        self._suggestion_timer.setInterval(100)
+        self._suggestion_timer.timeout.connect(self._finish_suggestion)
         self.status = qt.QLabel("")
         self.status.setWordWrap(True)
         self.status.setTextFormat(qt.Qt.PlainText)
@@ -139,7 +183,7 @@ class GuideExportPanel:
         for field, _ in self.fields.values():
             field.connect("textChanged(QString)", self._input_changed)
         self.opening_side.connect("currentIndexChanged(int)", self._input_changed)
-        for picker_widget in (self.ios, self.rim, self.implant_axis, self.direction, self.window):
+        for picker_widget in (self.ios, self.rim, self.implant_axis, self.direction, self.window, self.gingival_marks):
             picker_widget.connect("currentNodeChanged(vtkMRMLNode*)", self._input_changed)
         self.refresh()
 
@@ -157,10 +201,31 @@ class GuideExportPanel:
         self._observers = []
         for node in nodes:
             for attr in ("PointModifiedEvent", "PointAddedEvent", "PointRemovedEvent",
+                         "PointPositionDefinedEvent", "PointPositionUndefinedEvent",
                          "MeshModifiedEvent", "TransformModifiedEvent"):
                 event = getattr(node, attr, None)
                 if event is not None:
                     self._observers.append((node, node.AddObserver(event, self._geometry_changed)))
+
+    def _reset_case_options(self):
+        """Detach the previous case's markups without deleting a clinician's edits."""
+        self._option_case_id = id(self.session.demo_bundle)
+        self._cancel_suggestion()
+        draft = self._suggested_rim
+        if draft is not None and draft.GetScene() is not None:
+            if self._using_suggestion():
+                self.rim.setCurrentNode(None)
+            if self._rim_edited():
+                draft.SetDisplayVisibility(False)
+            else:
+                draft.GetScene().RemoveNode(draft)
+        self._suggested_rim = self._suggestion = None
+        self.gingival_marks.setCurrentNode(None)
+        for spin in self.margins:
+            spin.setValue(0.)
+        self.decimate_check.setChecked(False)
+        self.hugging_check.setChecked(False)
+        self.advanced.collapsed = True
 
     def _geometry_changed(self, *_args: Any) -> None:
         # Re-read world coordinates. The registration panel also emits events
@@ -186,6 +251,137 @@ class GuideExportPanel:
         self._place.setCurrentNode(node)
         self._place.setPlaceModePersistency(True)
         self._place.setPlaceModeEnabled(True)
+
+    def _draw_marks(self) -> None:
+        import slicer
+
+        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
+            return
+        node = self.gingival_marks.currentNode()
+        if node is None:
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", "IVN_GingivalPairs")
+            self.gingival_marks.setCurrentNode(node)
+        self._place.setCurrentNode(node)
+        self._place.setPlaceModePersistency(True)
+        self._place.setPlaceModeEnabled(True)
+
+    def _site_fdi(self):
+        confirmed = getattr(self.session, "real_fdi_confirmed", None)
+        if confirmed is None and self.session.demo_mode:
+            return (getattr(self.session.demo_bundle, "fdi_suggestion", None) or {}).get("suggested_fdi")
+        return confirmed
+
+    def _landmark_key(self):
+        marks = self.gingival_marks.currentNode() if hasattr(self, "gingival_marks") else None
+        return self._node_key(marks), tuple(s.value for s in getattr(self, "margins", ()))
+
+    def _processing_flags(self):
+        return (bool(self.decimate_check.checked) if hasattr(self, "decimate_check") else False,
+                bool(self.hugging_check.checked) if hasattr(self, "hugging_check") else False)
+
+    def _suggestion_key(self):
+        source = (id(self.session.demo_bundle), self.session.current_real_pose(),
+                  registered_ios_key(self.ios_provider() if self.ios_provider else None),
+                  self._site_fdi(), self.session.demo_mode, self.session.demo_bundle.pathway)
+        return source, self._landmark_key()
+
+    def _using_suggestion(self):
+        node = getattr(self, "_suggested_rim", None)
+        return node is not None and self.rim.currentNode() is node
+
+    @staticmethod
+    def _make_suggestion(bundle, plan, mesh, points, fdi, margins):
+        teeth, jaw = GuideExportPanel._teeth_and_jaw(bundle, plan)
+        closed = prepare_pose(mesh, plan, teeth, jaw, load_guide_preset())
+        return gingival_suggestion(mesh, closed, points, fdi, jaw, margins)
+
+    def _suggest_gingival(self) -> None:
+        if (self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked
+                or self._suggestion_job is not None or self._preview_future or self._package_job):
+            return
+        self._place.setPlaceModeEnabled(False)
+        self.refresh()
+        try:
+            rim = self.rim.currentNode()
+            if rim is not None and (not self._using_suggestion() or self._rim_edited()):
+                raise GuidePipelineError("Giữ đường viền sửa tay. Bỏ chọn đường viền để tạo gợi ý mới.")
+            if not self._auto_mode() or self.session.current_real_pose() is None:
+                raise GuidePipelineError("Cần vị trí trụ hiện tại và IOS ghép tự động để gợi ý.")
+            node = self.gingival_marks.currentNode()
+            if node is None or node.GetNumberOfDefinedControlPoints() != node.GetNumberOfControlPoints():
+                raise GuidePipelineError("Thiếu cặp mốc nướu má – lưỡi trên IOS.")
+            points = points_from_markups_node(node, minimum=4)
+            if len(points) % 2 or self._site_fdi() is None:
+                raise GuidePipelineError("Cần đủ cặp má – lưỡi và vị trí FDI.")
+            mesh = tuple(a.copy() for a in self._registered_mesh())
+            future = self._executor.submit(self._make_suggestion, self._snapshot(for_suggestion=True),
+                                           self._implant_plan(), mesh, points, self._site_fdi(),
+                                           tuple(s.value for s in self.margins))
+            self._suggestion_job = future, self._revision, self._export_key()
+            self._suggestion_timer.start()
+            self.refresh()
+            self.status.setText("Đang kiểm tra mốc nướu và vùng IOS…")
+        except (GuideError, MeshError, ValueError, RuntimeError) as exc:
+            self.status.setText(f"Không tạo gợi ý. {exc}")
+        if self.on_change:
+            self.on_change()
+
+    def _cancel_suggestion(self):
+        if getattr(self, "_suggestion_job", None) is not None:
+            self._suggestion_timer.stop()
+            self._suggestion_job[0].cancel()
+            self._suggestion_job = None
+
+    def _finish_suggestion(self):
+        import slicer
+        import vtk
+
+        job = self._suggestion_job
+        if job is None or not job[0].done():
+            return
+        self._suggestion_job = None
+        self._suggestion_timer.stop()
+        try:
+            if job[1:] != (self._revision, self._export_key()):
+                return
+            curve, ring = job[0].result()
+            rim = self.rim.currentNode()
+            draft = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsClosedCurveNode", "IVN_Gingival_ESTIMATED")
+            draft.SetSaveWithScene(False)
+            draft.SetCurveTypeToLinear()
+            for point in frames.lps_to_ras_points(ring):
+                draft.AddControlPointWorld(vtk.vtkVector3d(*point))
+            previous = self._suggested_rim
+            self._suggestion = (self._suggestion_key(), curve, self._node_key(draft))
+            self._suggested_rim = draft
+            self.rim.setCurrentNode(draft)
+            if previous is rim and previous is not None:
+                slicer.mrmlScene.RemoveNode(previous)
+            self.status.setText(f"Đường nướu FDI {curve.site_fdi} · ESTIMATED · Kiểm tra và kéo điểm để sửa.")
+        except Exception as exc:  # Surface worker failure on the UI thread, without a fallback rim.
+            self.status.setText(f"Không tạo gợi ý. {exc}")
+        finally:
+            self.refresh()
+            if self.on_change:
+                self.on_change()
+
+    def _rim_edited(self):
+        return self._node_key(self._suggested_rim) != self._suggestion[2]
+
+    def _options(self) -> GuideOptions:
+        curve = edited = None
+        if self._using_suggestion():
+            (source, landmarks), curve, _ = self._suggestion
+            current_source, current_landmarks = self._suggestion_key()
+            changed_by_hand = self._rim_edited()
+            if source != current_source or (not changed_by_hand and landmarks != current_landmarks):
+                raise GuidePipelineError("Đầu vào đường nướu đã đổi. Kiểm tra lại đường viền trước khi dựng.")
+            if changed_by_hand:
+                edited = points_from_markups_node(self._suggested_rim)
+                if len(edited) != self._suggested_rim.GetNumberOfControlPoints():
+                    raise GuidePipelineError("Đường viền đang sửa có điểm chưa đặt.")
+                edited.setflags(write=False)
+        return GuideOptions(*self._processing_flags(), curve, edited)
 
     def _value(self, key: str) -> float:
         field, label = self.fields[key]
@@ -217,7 +413,7 @@ class GuideExportPanel:
     def _auto_mode(self) -> bool:
         """Không chọn model/đường viền/trục thủ công và phiên có pose implant bác sĩ (editor Bước 7 hoặc mốc L8) -> đường tự động (A11-20)."""
         if any(picker.currentNode() is not None for picker in
-               (self.ios, self.rim, self.implant_axis, getattr(self, "direction", None),
+               (self.ios, None if self._using_suggestion() else self.rim, self.implant_axis, getattr(self, "direction", None),
                 getattr(self, "window", None)) if picker is not None):
             return False
         if not self.session.is_real_case():
@@ -247,18 +443,17 @@ class GuideExportPanel:
                 raise GuidePipelineError("Cần kiểm tra lại lưới và phép ghép IOS của hàm đang mở.")
         return mesh_from_model_node(model)
 
-    def _snapshot(self) -> Any:
+    def _snapshot(self, *, for_suggestion=False) -> Any:
         bundle = self.session.demo_bundle
         jaw = {"mandible": "lower", "maxilla": "upper"}.get(bundle.pathway)
         mask = f"{jaw}_teeth"
         masks = {mask: bundle.masks[mask].copy()} if mask in bundle.masks else {}
         return SimpleNamespace(pathway=bundle.pathway, masks=masks,
+                               guide_options=None if for_suggestion else self._options(),
                                volume_affine_lps=bundle.volume_affine_lps.copy())
 
     @staticmethod
-    def _run_from_pose(bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path, undercut: float,
-                       eps: float, spacing: float, *, preset_path: Any = None, publish: bool = False) -> Any:
-        # Worker nhận mảng LPS và dữ liệu ca thuần Python, không đọc/ghi node MRML.
+    def _teeth_and_jaw(bundle, plan):
         from ..logic import reg_step
 
         if getattr(plan, "catalog_ref", None) is not None:
@@ -270,6 +465,18 @@ class GuideExportPanel:
             teeth, _normals, _info = reg_step.teeth_target_from_bundle(bundle, reg_step.load_registration_preset())
         except Exception as exc:  # noqa: BLE001 - fail closed: không có răng CBCT thì không dựng khung nhai
             raise GuidePipelineError(f"Không lấy được bề mặt răng CBCT — {exc}") from exc
+        return teeth, jaw
+
+    @staticmethod
+    def _run_from_pose(bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path, undercut: float,
+                       eps: float, spacing: float, *, preset_path: Any = None, publish: bool = False,
+                       options: Any = None) -> Any:
+        # Only detached inputs cross the thread boundary.
+        teeth, jaw = GuideExportPanel._teeth_and_jaw(bundle, plan)
+        options = options or getattr(bundle, "guide_options", None)
+        if options and options.active:
+            settings = GuidePipelineSettings(jaw, undercut, eps, spacing, 1e-6, 1., thin_opening=True)
+            return run_pose_with_options(mesh, plan, teeth, settings, output_dir, preset_path, publish, options)
         return run_guide_from_pose(
             *mesh, platform_lps=plan.platform_lps, axis_lps=plan.axis_lps, diameter_mm=plan.diameter_mm,
             length_mm=plan.length_mm, teeth_points_lps=teeth, jaw=jaw, output_dir=output_dir,
@@ -309,18 +516,19 @@ class GuideExportPanel:
         """Máng từ pose implant bác sĩ kéo + ghép IOS-CBCT tự động (A11-20, K28)."""
         import qt
 
-        inputs = self._export_key()
+        inputs = (self._revision, self._export_key())
         if self.output_dir_provider is not None:
             folder = self.output_dir_provider()
         else:
             folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
-        if not folder or inputs != self._export_key():
+        if not folder or inputs != (self._revision, self._export_key()):
             return
         output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
         self.status.setText("Đang dựng máng từ vị trí implant (ESTIMATED)…")
         plan, mesh = self._implant_plan(), self._registered_mesh()
         result = self._run_from_pose(bundle, plan, mesh, output_dir, self._opt("undercut", 0.5),
-                                     self._opt("eps", 0.05), self._opt("spacing", 0.23), publish=True)
+                                     self._opt("eps", 0.05), self._opt("spacing", 0.23), publish=True,
+                                     options=self._options())
         self.last_result = result
         md = result.metadata
         crop = (md.get("ios_close") or {}).get("crop")
@@ -333,8 +541,42 @@ class GuideExportPanel:
         if crop:
             lines.append(provenance_text(crop))
         lines.extend(self._clearance_lines(md))
+        lines.extend(self._option_lines(md))
         lines.append(str(result.stl_path))
         self.status.setText("\n".join(lines))
+
+    @staticmethod
+    def _option_lines(metadata):
+        lines = []
+        curve = metadata.get("guide_curve", {})
+        if curve.get("source") == "gingival":
+            lines.append(f"Đường nướu FDI {curve['site_fdi']} · ESTIMATED")
+        elif metadata.get("gingival_input", {}).get("edited"):
+            lines.append("Đã dùng đường viền sửa tay.")
+        dec = metadata.get("decimation")
+        if dec:
+            lines.append(f"Giảm mặt {dec['faces_before']} → {dec['faces_after']} "
+                         f"(giữ {dec['achieved_fraction']:.2%}, đích {dec['requested_fraction']:.2%}, "
+                         f"{dec['stopped_by']})")
+        hug = metadata.get("hugging")
+        if hug:
+            params = metadata["hugging_parameters"]
+            state = "hội tụ" if hug["converged"] else "chưa hội tụ"
+            lines.append(f"Làm khít · khe đích {params['target_gap_mm']:g} mm, tầm {params['reach_mm']:g} mm. "
+                         f"RMS {hug['initial_rms_gap_mm']:.6f} → {hug['rms_gap_mm']:.6f} mm "
+                         f"({hug['iterations']} vòng, {state}, {hug['exit_reason']}).")
+        return lines
+
+    @staticmethod
+    def _node_key(node):
+        if node is None:
+            return None
+        points = []
+        for i in range(node.GetNumberOfControlPoints()):
+            xyz = [0.0, 0.0, 0.0]
+            node.GetNthControlPointPositionWorld(i, xyz)
+            points.append((node.GetNthControlPointPositionStatus(i), tuple(xyz)))
+        return node.GetID(), registered_ios_key(node), tuple(points)
 
     @staticmethod
     def _clearance_lines(metadata: dict) -> list:
@@ -344,20 +586,19 @@ class GuideExportPanel:
 
     def _export_key(self) -> tuple:
         model = self.ios_provider() if self.ios_provider is not None else None
-        manual = []
+        manual, suggested = [], None
         for name in ("ios", "rim", "implant_axis", "direction", "window"):
             picker = getattr(self, name, None)
             node = picker.currentNode() if picker is not None else None
             if node is not None:
-                mesh = node.GetPolyData() if name == "ios" else None
-                points = []
-                if name != "ios":
-                    for i in range(node.GetNumberOfControlPoints()):
-                        xyz = [0.0, 0.0, 0.0]
-                        node.GetNthControlPointPositionWorld(i, xyz)
-                        points.append((node.GetNthControlPointPositionStatus(i), tuple(xyz)))
-                manual.append((name, node.GetID(), node.GetMTime(), registered_ios_key(node),
-                               mesh.GetMTime() if mesh is not None else None, tuple(points)))
+                if name == "ios":
+                    mesh = node.GetPolyData()
+                    manual.append((name, node.GetID(), node.GetMTime(), registered_ios_key(node),
+                                   mesh.GetMTime() if mesh is not None else None))
+                elif name == "rim" and self._using_suggestion():
+                    suggested = self._node_key(node)
+                else:
+                    manual.append((name, node.GetMTime(), self._node_key(node)))
         bundle = self.session.demo_bundle
         gate = getattr(self.session, "gate", None)
         graph = getattr(gate, "graph", None)
@@ -373,7 +614,8 @@ class GuideExportPanel:
                 getattr(getattr(self.session, "_approved", None), "source_sha256_16", None),
                 id(getattr(bundle, "volume_data", None)), seg.get("volume_sha256"), seg.get("mask_sha256"),
                 seg.get("input_sha256"),
-                tuple((k, id(v)) for k, v in getattr(bundle, "masks", {}).items()))
+                tuple((k, id(v)) for k, v in getattr(bundle, "masks", {}).items()),
+                self._processing_flags(), self._site_fdi(), self._landmark_key(), suggested)
 
     def _preview_key(self) -> Any:
         if (not self.session.demo_mode or not self.session.is_real_case()
@@ -384,13 +626,18 @@ class GuideExportPanel:
 
     def refresh(self) -> None:
         demo = self.session.demo_mode and self.session.is_real_case() and self.session.layers.mode == "clinician"
+        if hasattr(self, "_option_case_id") and self._option_case_id != id(self.session.demo_bundle):
+            self._reset_case_options()
         if hasattr(self, "_watched"):
             nodes = [self.ios_provider() if self.ios_provider else None]
             nodes.extend(c.currentNode() for c in (self.ios, self.rim, self.implant_axis, self.direction, self.window))
+            if hasattr(self, "gingival_marks"):
+                nodes.append(self.gingival_marks.currentNode())
             self._watch(tuple(n for n in nodes if n is not None))
         context = self._export_key()
         if getattr(self, "_context", None) != context:
             self._revision = getattr(self, "_revision", 0) + 1
+            self._cancel_suggestion()
             self.cancel_package()
             self._context = context
             self.step.reset()
@@ -399,10 +646,14 @@ class GuideExportPanel:
             self._clear_preview()
             self.status.setText("")
         self.preview_button.setVisible(demo)
-        idle = self._preview_future is None and not getattr(self, "_package_job", None)
+        idle = (self._preview_future is None and not getattr(self, "_package_job", None)
+                and not getattr(self, "_suggestion_job", None))
         self.preview_button.setEnabled(demo and idle)
         if hasattr(self, "export_button"):
             self.export_button.setEnabled(self.session.layers.mode == "clinician" and idle)
+        if hasattr(self, "advanced"):
+            self.gingival_button.setEnabled(idle)
+            self.advanced.setEnabled(self.session.layers.mode == "clinician" and not self.session.gate.is_intake_blocked)
 
     def dispose(self) -> None:
         self.clear_scene()
@@ -411,6 +662,8 @@ class GuideExportPanel:
     def clear_scene(self) -> None:
         self._place.setPlaceModeEnabled(False)
         self._watch(())
+        self._cancel_suggestion()
+        self._suggested_rim = self._suggestion = None
         self.cancel_package()
         self._reset()
 
@@ -438,7 +691,7 @@ class GuideExportPanel:
 
     def _on_preview(self) -> None:
         if (self.session.layers.mode != "clinician" or self._preview_future is not None
-                or getattr(self, "_package_job", None)):
+                or getattr(self, "_package_job", None) or getattr(self, "_suggestion_job", None)):
             return
         try:
             key = self._preview_key()
@@ -480,7 +733,8 @@ class GuideExportPanel:
             node.SetAttribute("ImplantVN.Provenance", PREVIEW_LABEL)
             node.SetSaveWithScene(False)
             self.last_preview = result
-            self.status.setText(f"{PREVIEW_LABEL}\nĐã hiển thị máng xem thử trong cảnh 3D.")
+            self.status.setText("\n".join([PREVIEW_LABEL, "Đã hiển thị máng xem thử trong cảnh 3D.",
+                                           *self._option_lines(result.metadata)]))
         except Exception as exc:  # noqa: BLE001 - báo lỗi worker trên UI, không chuyển sang kết quả xuất
             self._clear_preview()
             self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
@@ -502,7 +756,7 @@ class GuideExportPanel:
     def start_package(self, actor: str) -> None:
         import qt
 
-        if self._package_job or self._preview_future:
+        if self._package_job or self._preview_future or getattr(self, "_suggestion_job", None):
             return
         self.refresh()
         require_export(self.session, actor)
@@ -520,10 +774,11 @@ class GuideExportPanel:
             raise GuidePipelineError("Đầu vào đã đổi khi chọn thư mục. Hãy kiểm tra lại.")
         plan = self._implant_plan()
         mesh = tuple(a.copy() for a in self._registered_mesh())
-        package = Package(Path(folder), self._opt("spacing", 0.23))
+        snapshot = self._snapshot()
+        package = Package(Path(folder), self._opt("spacing", 0.23), options=snapshot.guide_options)
         try:
             future = self._executor.submit(
-                self._run_from_pose, self._snapshot(), plan, mesh, package.folder,
+                self._run_from_pose, snapshot, plan, mesh, package.folder,
                 self._opt("undercut", 0.5), self._opt("eps", 0.05), package.spacing, publish=True)
         except Exception:
             package.discard()
@@ -553,7 +808,8 @@ class GuideExportPanel:
 
         try:
             self.last_result = package.publish(future.result(), render, check)
-            self.status.setText(f"Đã lưu STL nghiên cứu, metadata và PDF tại {package.destination}")
+            self.status.setText("\n".join([f"Đã lưu STL nghiên cứu, metadata và PDF tại {package.destination}",
+                                           *self._option_lines(self.last_result.metadata)]))
         except Exception as exc:
             package.discard()
             self.status.setText(f"Không xuất được gói. {exc}")
@@ -567,7 +823,7 @@ class GuideExportPanel:
         import qt
 
         if (self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked
-                or getattr(self, "_package_job", None)):
+                or getattr(self, "_package_job", None) or getattr(self, "_suggestion_job", None)):
             return
         self._place.setPlaceModeEnabled(False)
         self._reset()
@@ -580,6 +836,9 @@ class GuideExportPanel:
             if self._auto_mode():
                 self._export_from_pose(bundle)
                 return
+            if self._using_suggestion():
+                raise GuidePipelineError("Đường nướu gắn với IOS đã ghép và vị trí trụ hiện tại. "
+                                         "Bỏ chọn model, trục, hướng lắp và cửa sổ thủ công.")
             opening = {1: "coronal", 2: "apical"}.get(self.opening_side.currentIndex)
             if opening is None:
                 raise GuidePipelineError("Cần chọn phía mở hốc sleeve")
@@ -604,24 +863,26 @@ class GuideExportPanel:
                 windows = (WindowSpec(matrix, load_guide_preset().window_default_size()),)
             vertices, faces = mesh_from_model_node(self.ios.currentNode())
             rim = points_from_markups_node(self.rim.currentNode())
-            inputs = self._export_key()
+            inputs = (self._revision, self._export_key())
             folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
-            if not folder or inputs != self._export_key():
+            if not folder or inputs != (self._revision, self._export_key()):
                 return
             output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
             result = self.step.export(
                 vertices, faces, footprint_points_lps=rim, sleeves=(SleeveInput(plan, sleeve, seat),),
                 settings=settings, insertion_direction=direction, windows=windows, output_dir=output_dir,
+                **self._options().postprocess(settings.spacing_mm, load_guide_preset()),
             )
             seconds = result.metadata["timings_s"]["total"]
             lines = [STATUS_TEXT, f"Đã xuất trong {seconds:.2f} giây"]
             lines.extend(self._clearance_lines(result.metadata))
+            lines.extend(self._option_lines(result.metadata))
             crop = (result.metadata.get("ios_close") or {}).get("crop")
             if crop:
                 lines.append(provenance_text(crop))      # A11-13: nguồn gốc crop IOS (ESTIMATED, cần bác sĩ xác nhận)
             lines.append(str(result.stl_path))
             self.status.setText("\n".join(lines))
-        except (DecisionError, GuideError, ValueError, OSError) as exc:        # GuidePipelineError là GuideError
+        except (DecisionError, GuideError, MeshError, ValueError, OSError) as exc:
             self.status.setText(f"Xuất STL thất bại — {exc}")
         finally:
             self.export_button.setEnabled(True)
