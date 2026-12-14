@@ -44,6 +44,7 @@ from ivn.reg import (
     _orthonormalize_se3,
     _validate_mesh,
     _validate_points,
+    rotation_penalty,
 )
 
 
@@ -104,6 +105,8 @@ class StabilityRun:
     pose_rms_separation_mm: Optional[float]
     poi_dev_mm: Optional[Tuple[float, ...]]
     competing: bool
+    rotation_weight_3deg: Optional[float]
+    rotation_weight_15deg: Optional[float]
 
 
 @dataclass(frozen=True)
@@ -357,7 +360,7 @@ def check_registration_stability(
         nrm_k = ios_nrm @ t_start[:3, :3].T
         t_icp, conv, fit, rms, n_in = _icp_single_sign(src_k, nrm_k, dst_pts, dst_nrm, tree, sign)
         t_k = _orthonormalize_se3(t_icp @ t_start, name="stab_result")
-        failed = bool(n_in < 6 or rms is None)
+        failed = bool(not conv or n_in < 6 or rms is None)
 
         tr_dev = rot_dev = sep = None
         poi_dev: Optional[Tuple[float, ...]] = None
@@ -389,6 +392,8 @@ def check_registration_stability(
                 pose_rms_separation_mm=sep,
                 poi_dev_mm=poi_dev,
                 competing=competing,
+                rotation_weight_3deg=None if failed else rotation_penalty(t_start, t_k, threshold_deg=3),
+                rotation_weight_15deg=None if failed else rotation_penalty(t_start, t_k, threshold_deg=15),
             )
         )
 

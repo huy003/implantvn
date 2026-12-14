@@ -46,6 +46,10 @@ class RegistrationError(Exception):
     """Lỗi fail-closed khi dữ liệu đầu vào hoặc phép đăng ký không hợp lệ."""
 
 
+class _AmbiguousToothPose(RegistrationError):
+    """Planar centers cannot distinguish a reflected arch from a rigid flip."""
+
+
 FIXED_POSE_REQUIRES_STABILITY = "fixed_pose_requires_stability"
 
 
@@ -490,6 +494,152 @@ def _kabsch_se3(src: np.ndarray, dst: np.ndarray, weights: np.ndarray | None = N
 
 def _rms_distance(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.sum((a - b) ** 2, axis=1))))
+
+
+@dataclass(frozen=True)
+class ToothCenters:
+    """One row per permanent tooth. Keep IDs separate to detect duplicate labels."""
+
+    fdi: tuple[int, ...]
+    points: np.ndarray
+
+
+def tooth_initial_pose(
+    ios: ToothCenters, cbct: ToothCenters, *, jaw: str, config: RegistrationConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Match complete FDI sets before crop. Return SE(3) and pairs in IOS order."""
+    _validate_config(config)
+    if jaw not in ("upper", "lower"):
+        raise RegistrationError("Expected upper or lower jaw")
+
+    def checked(data: ToothCenters, name: str):
+        if not isinstance(data, ToothCenters) or not isinstance(data.fdi, (list, tuple)):
+            raise RegistrationError(f"{name}: missing FDI labels")
+        points = _validate_points(data.points, name, min_count=max(3, config.min_landmark_pairs))
+        ids = tuple(_require_strict_int(i, "FDI") for i in data.fdi)
+        if len(ids) != len(points) or len(set(ids)) != len(ids):
+            raise RegistrationError(f"{name}: missing or duplicate FDI labels")
+        quadrants = (1, 2) if jaw == "upper" else (3, 4)
+        if any(i // 10 not in quadrants or not 1 <= i % 10 <= 8 for i in ids):
+            raise RegistrationError(f"{name}: invalid FDI or wrong jaw")
+        if len(np.unique(points, axis=0)) != len(points):
+            raise RegistrationError(f"{name}: duplicate centers")
+        return ids, points
+
+    ids, src = checked(ios, "ios")
+    other, dst = checked(cbct, "cbct")
+    if set(ids) != set(other):
+        raise RegistrationError("IOS/CBCT FDI mismatch")
+    dst = dst[[other.index(i) for i in ids]]
+    det, scale, spread = _analyze_landmarks(src, dst)
+    if (det <= 0 or not math.isfinite(det) or scale is None
+            or max(scale, 1 / scale) - 1 > config.max_scale_deviation
+            or spread < config.min_landmark_spread_ratio
+            or np.linalg.matrix_rank((src - src.mean(0)).T @ (dst - dst.mean(0))) < 2):
+        raise RegistrationError("Degenerate, mirrored or inconsistent tooth centers")
+    pose = _kabsch_se3(src, dst)
+    if _landmarks_chirality_degenerate(src, dst):
+        # For planar FDI seeds assume the two arches face the same way.
+        # In-plane yaw preserves the normal, even at 180 degrees. A mirror
+        # can fit with zero residual and det +1 only by flipping it over.
+        normal = np.linalg.svd(src - src.mean(0), full_matrices=False)[2][-1]
+        if normal @ pose[:3, :3] @ normal <= 0:
+            raise _AmbiguousToothPose("Ambiguous planar tooth orientation")
+    # A bad label must not disappear through leave-one-out or a mean residual.
+    if np.max(np.linalg.norm(apply_transform(pose, src) - dst, axis=1)) > config.max_landmark_drift_mm:
+        raise RegistrationError("Inconsistent tooth correspondence")
+    return pose, src, dst
+
+
+def rotation_penalty(initial: np.ndarray, pose: np.ndarray, *, threshold_deg: float) -> float:
+    """BSR 140b6a810/140b6a910 multiplicative cost weight, independent of QC.
+
+    140b6bb90 selects either 3 or 15 degrees. The call at 140b6b70c passes
+    (pi, threshold, abs(angle)) to smoothstep. The multiplier rises from 1
+    to 2. Report both modes because a bad seed can bias the score.
+    """
+    if _require_finite_float(threshold_deg, "threshold_deg") not in (3., 15.):
+        raise RegistrationError("Expected an observed 3 or 15 degree threshold")
+    assert_rigid(initial, name="initial")
+    assert_rigid(pose, name="pose")
+    angle = Rotation.from_matrix(pose[:3, :3] @ initial[:3, :3].T).magnitude()
+    limit = math.radians(threshold_deg)
+    if angle <= limit:
+        return 1.0
+    u = (angle - math.pi) / (limit - math.pi)
+    return 2.0 - u * u * (3.0 - 2.0 * u)
+
+
+def _scanbody_scores(h: np.ndarray, boundary: np.ndarray) -> np.ndarray:
+    """Worker 140046d60. The longest loop participates as zero in BOTH ranks."""
+    h = np.array(h, dtype=float, copy=True)
+    if h.ndim != 1 or not h.size or not np.isfinite(h).all():
+        raise RegistrationError("Invalid signed curvature")
+    h[boundary] = 0.0
+    ranks = [int(0.05 * len(h)), int(0.95 * len(h))]
+    if ranks[0] == 0:
+        # Otherwise a single negative extreme can promote flat vertices.
+        raise RegistrationError("Insufficient samples for scanbody curvature ranks")
+    a, b = np.partition(h, ranks)[ranks]
+    if not b > a:
+        raise RegistrationError("Indeterminate scanbody curvature ranks")
+    s = 2 * (np.clip(h, a, b) - a) / (b - a) - 1
+    s[boundary] = 0.0
+    return s
+
+
+def _scanbody_score_mask(scores: np.ndarray) -> np.ndarray:
+    return (scores >= 0.60) & (scores <= 0.95)
+
+
+def _scanbody_geometry(v: np.ndarray, f: np.ndarray):
+    from .mesh_ops import _build_edge_table, _pinch_vertices
+
+    et = _build_edge_table(f, len(v))
+    start = et.group_start[et.group_count == 2]
+    left, right = et.order[start], et.order[start + 1]
+    if np.any(et.group_count > 2) or np.any(et.a[left] == et.a[right]):
+        raise RegistrationError("Non-manifold or inconsistent scanbody winding")
+    face = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    length = np.linalg.norm(face, axis=1)
+    if np.any(length <= 0) or len(np.unique(f)) != len(v):
+        raise RegistrationError("Degenerate or unreferenced scanbody geometry")
+    if _pinch_vertices(f, et, len(v)).any():
+        raise RegistrationError("Non-manifold scanbody vertex")
+    return et, left, right, face / length[:, None]
+
+
+def _scanbody_target_scores(v: np.ndarray, f: np.ndarray) -> np.ndarray:
+    """Signed projection on A, using mixed Voronoi mass for Worker 14003bbe0."""
+    from .margin_line import _corner_geometry, _vertex_areas
+    from .mesh_ops import _cotangent_weights, _trace_boundary_loops
+
+    et, _, _, _ = _scanbody_geometry(v, f)
+    loops = _trace_boundary_loops(v, et)
+    if any(not lp.simple or not lp.closed for lp in loops):
+        raise RegistrationError("Invalid scanbody boundary")
+    boundary = max(loops, key=lambda lp: lp.n_edges).vertices if loops else np.empty(0, int)
+    cot, cross, _ = _corner_geometry(v, f)
+    area = _vertex_areas(v, f, cot, cross, "meyer_mixed")
+    normals = _compute_vertex_normals(v, f)
+    if np.any(area <= 0) or np.any(np.linalg.norm(normals, axis=1) < 0.5):
+        raise RegistrationError("Undefined scanbody area or normal")
+    weights = _cotangent_weights(v, f, clamp_negative=False)
+    x = v - v.mean(0)
+    lv = weights @ x - np.asarray(weights.sum(axis=1)) * x
+    h = -0.5 * np.einsum("ij,ij->i", normals, lv) / (area + 1e-8)
+    return _scanbody_scores(h, boundary)
+
+
+def _scanbody_source_edges(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, float]:
+    """Worker 140048c30. Interior edges strictly above 40°, voxel step from B."""
+    et, left, right, normals = _scanbody_geometry(v, f)
+    dot = np.einsum("ij,ij->i", normals[left // 3], normals[right // 3])
+    sharp = left[np.arccos(np.clip(dot, -1, 1)) > math.radians(40)]
+    ids = np.unique(np.concatenate([et.a[sharp], et.b[sharp]]))
+    edges = et.unique_edges()
+    mean_length = np.linalg.norm(v[edges[:, 0]] - v[edges[:, 1]], axis=1).mean()
+    return ids, float(np.float32(0.6)) * float(mean_length)
 
 
 def _analyze_landmarks(
@@ -1236,6 +1386,10 @@ def _extract_cbct_surface_from_volume(
 # ---------------------------------------------------------------------------
 # ICP Point-to-Plane hai chiều pháp tuyến kháng ngoại lai (thuần numpy + scipy)
 # ---------------------------------------------------------------------------
+class _UnobservableStep(RegistrationError):
+    """Point-to-plane constraints do not determine all six rigid degrees of freedom."""
+
+
 def _point_to_plane_step(
     src_in: np.ndarray,
     dst_in: np.ndarray,
@@ -1243,10 +1397,10 @@ def _point_to_plane_step(
     weights: np.ndarray,
     max_trans_mm: float,
 ) -> np.ndarray:
-    """Giải 1 bước ICP point-to-plane có trọng số IRLS, fallback về Kabsch có trọng số nếu suy biến."""
+    """Solve a full-rank weighted plane step. Never invent tangential constraints."""
     w_sum = float(np.sum(weights))
-    if w_sum <= 1e-15 or len(src_in) < 6:
-        return _kabsch_se3(src_in, dst_in, weights=weights)
+    if not np.isfinite(w_sum) or w_sum <= 1e-15 or len(src_in) < 6 or np.any(weights < 0):
+        raise _UnobservableStep("Insufficient weighted correspondences")
 
     centroid = np.sum(src_in * weights[:, None], axis=0) / w_sum
     dp = src_in - centroid[None, :]
@@ -1260,18 +1414,19 @@ def _point_to_plane_step(
 
     sol, _, rank, _ = np.linalg.lstsq(aw, bw, rcond=1e-6)
     if rank < 6 or not np.all(np.isfinite(sol)):
-        return _kabsch_se3(src_in, dst_in, weights=weights)
+        raise _UnobservableStep("Rank-deficient plane system")
 
     omega = sol[:3]
     t_centered = sol[3:]
     rot_norm = float(np.linalg.norm(omega))
-    if rot_norm > _ICP_MAX_ROT_STEP_RAD:
-        return _kabsch_se3(src_in, dst_in, weights=weights)
+    # Limit a large but observable update without switching cost functions.
+    # Centered displacement is independent of the coordinate origin.
+    divisor = max(1.0, rot_norm / _ICP_MAX_ROT_STEP_RAD, np.linalg.norm(t_centered) / max_trans_mm)
+    omega = omega / divisor
+    t_centered = t_centered / divisor
 
     r_delta = Rotation.from_rotvec(omega).as_matrix()
     t_delta = (centroid - r_delta @ centroid) + t_centered
-    if float(np.linalg.norm(t_delta)) > max_trans_mm:
-        return _kabsch_se3(src_in, dst_in, weights=weights)
 
     delta = np.eye(4, dtype=np.float64)
     delta[:3, :3] = r_delta
@@ -1335,7 +1490,10 @@ def _icp_single_sign(
             r_plane = np.einsum("ij,ij->i", q_in - p_in, n_in)
             weights = _compute_irls_weights(r_plane, use_tukey=use_tukey)
 
-            delta = _point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_dist)
+            try:
+                delta = _point_to_plane_step(p_in, q_in, n_in, weights, max_trans_mm=2.0 * max_dist)
+            except _UnobservableStep:
+                return t_icp, False, 0.0, None, 0
             t_next = _orthonormalize_se3(delta @ t_icp, name="icp_accum")
 
             p_next = src_pts @ t_next[:3, :3].T + t_next[:3, 3][None, :]
@@ -2134,6 +2292,9 @@ def register_ios_to_cbct(
     landmark_ids: tuple[str, ...] | None = None,
     target_teeth: LabelMap | None = None,
     opposing_teeth: LabelMap | None = None,
+    tooth_ids_ios: tuple[int, ...] | None = None,
+    tooth_ids_cbct: tuple[int, ...] | None = None,
+    tooth_jaw: str | None = None,
 ) -> RegistrationResult:
     """Đăng ký cứng (rigid SE(3)) lưới IOS vào CBCT trong hệ tọa độ ``CBCT_LPS`` (mm).
 
@@ -2158,6 +2319,8 @@ def register_ios_to_cbct(
         landmark_ids: ID mốc khớp theo thứ tự cặp, mặc định đánh số từ 1.
         target_teeth: Nhãn răng đúng hàm trong lưới CBCT.
         opposing_teeth: Nhãn răng hàm đối diện trong cùng lưới.
+        tooth_ids_ios, tooth_ids_cbct, tooth_jaw: FDI for fit centers and expected
+            jaw ("upper"/"lower"). Both sets are mandatory in this mode.
     """
     _validate_config(config)
     if initial_transform_ios_to_cbct is not None and fixed_transform_ios_to_cbct is not None:
@@ -2183,6 +2346,15 @@ def register_ios_to_cbct(
     ios_v, ios_f = _validate_mesh(ios_vertices, ios_faces, "ios")
     fit_ios = _validate_points(fit_landmarks_ios, "fit_landmarks_ios", min_count=1)
     fit_cbct = _validate_points(fit_landmarks_cbct, "fit_landmarks_cbct", min_count=1)
+    if tooth_ids_ios is not None or tooth_ids_cbct is not None or tooth_jaw is not None:
+        if tooth_ids_ios is None or tooth_ids_cbct is None or tooth_jaw is None:
+            raise RegistrationError("Missing FDI labels or expected jaw")
+        _, fit_ios, fit_cbct = tooth_initial_pose(
+            ToothCenters(tooth_ids_ios, fit_ios), ToothCenters(tooth_ids_cbct, fit_cbct),
+            jaw=tooth_jaw, config=config,
+        )
+        if landmark_ids is None:
+            landmark_ids = tuple(map(str, tooth_ids_ios))
     if fit_ios.shape != fit_cbct.shape:
         raise RegistrationError(
             f"fit_landmarks_ios {fit_ios.shape} và fit_landmarks_cbct {fit_cbct.shape} phải cùng shape"
@@ -2526,6 +2698,8 @@ def register_ios_to_cbct(
         "landmark_rms_before_mm": rms_before,
         "landmark_rms_after_mm": rms_after,
         "landmark_delta_rms_mm": rms_after - rms_before,
+        "rotation_weight_3deg": rotation_penalty(t_init, t_total, threshold_deg=3),
+        "rotation_weight_15deg": rotation_penalty(t_init, t_total, threshold_deg=15),
         "landmark_rms_pairs": len(retained),
         "landmark_intrinsic_spread_ratio": intrinsic_spread_ratio,
         "landmark_target_extent_ratio": lm_target_extent_ratio,
