@@ -36,6 +36,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, Sequence
 
 import numpy as np
 
+from ivn.bone_audit import audit_sinus_fov
+from ivn.bridge import BridgeCollisionSettings, BridgeDesign, BridgeResult, BridgeSupport, build_bridge
+from ivn.catalog import CatalogReview
 from ivn.cost import (
     CostError,
     GRAFT_ITEM_KEY,
@@ -74,8 +77,11 @@ from ivn.geom.grid import (
     assert_affine_matches,
     validate_voxel_affine,
 )
+from ivn.guide import DrillKitSpec
 from ivn.knowledge.corrections import angle_deg
 from ivn.mesh_qc import MeshError, check_mesh
+from ivn.mesh_selfint import TriangleBVH
+from ivn.multi_implant import CommonPathCheck, ImplantSite, check_common_insertion_path
 from ivn.safety_link import SafetyLinkConfig, measure_safety
 from ivn.sinus import (
     ResidualBoneHeightResult,
@@ -2037,6 +2043,152 @@ def plan_candidates(planner_input: PlannerInput) -> list[Candidate]:
     return plan_with_diagnostics(planner_input).candidates
 
 
+@dataclass(frozen=True)
+class MultiImplantLimits:
+    """Caller-sourced limits for this assessment. No clinical defaults."""
+
+    source: str
+    min_surface_distance_mm: float
+    max_axis_angle_deg: float
+    min_sleeve_gap_mm: float
+    min_canal_mm: float
+    min_sinus_mm: float
+    min_bone_wall_mm: float
+    error_budget_mm: float
+
+    def __post_init__(self):
+        _require_non_empty_str(self.source, "source")
+        for name, value in vars(self).items():
+            if name != "source":
+                if np.iscomplexobj(value):
+                    raise PlannerError(f"Invalid {name}")
+                _require_finite_float(value, name, min_value=0.0)
+
+
+@dataclass(frozen=True)
+class SiteClearances:
+    """Conservative lower bounds after the error budget. None means unavailable."""
+
+    site_fdi: int
+    canal_mm: float | None
+    sinus_mm: float | None
+    bone_wall_mm: float | None
+    violations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MultiImplantAssessment:
+    path: CommonPathCheck
+    clearances: tuple[SiteClearances, ...]
+    bridge: BridgeResult | None
+    frame: str = field(default=REQUIRED_FRAME, init=False)
+    status: str = field(default="ESTIMATED", init=False)
+    requires_doctor_confirmation: bool = field(default=True, init=False)
+
+    @property
+    def blocked(self) -> bool:
+        return not self.path.compatible or self.bridge is None or any(c.violations for c in self.clearances)
+
+
+def _site_clearances(sites, jaw, review, volume, masks, limits):
+    inverse, spacing = _validate_volume(volume, 0.)
+    # Shortest clearance in *any* direction to the exterior of the supplied
+    # bone volume, including a cortical breach at a cap or an interior defect.
+    bone = _coerce_label_map(masks.bone, volume, "bone", affine_tol=0.)
+    if not bone.data.any():
+        raise PlannerError("Empty bone mask")
+    sources = {"canal": masks.mandibular_canal, "sinus": masks.maxillary_sinus,
+               "bone_wall": LabelMap(~bone.data, bone.affine)}
+    evaluators = {}
+    for name, mask in sources.items():
+        if mask is None:
+            continue
+        lm = _coerce_label_map(mask, volume, name, affine_tol=0.)
+        if name == "sinus" and lm.data.any() and audit_sinus_fov(lm).truncated:
+            continue
+        evaluators[name] = BatchClearanceEvaluator(
+            lm, volume, ((0, 0, 0), volume.data.shape[::-1]), structure_name=name)
+
+    for site, item in zip(sites, review.implants):
+        plan = site.plan
+        # K7 uses cylinders. Enclose the entire taper even for a wider apex.
+        imp = Implant(plan.platform_lps, plan.apex_lps, max(item.diameter_mm, item.apex_diameter_mm),
+                      plan.catalog_ref)
+        # Along each physical voxel direction, project the full disks at
+        # both ends, not just the sampled rim. Beyond the FOV is unknown.
+        ends = volume.lps_to_index([imp.entry_lps, imp.apex_lps])
+        cosines = (inverse[:3, :3] @ imp.axis) * spacing
+        radial = imp.diameter_mm / 2 * np.sqrt(np.maximum(0., 1 - cosines**2))
+        margins = np.minimum(ends, np.asarray(volume.data.shape[::-1]) - 1 - ends)
+        fov_gap = float(np.min(margins * spacing - radial))
+        if not math.isfinite(fov_gap) or fov_gap <= 0:
+            yield SiteClearances(site.site_fdi, None, None, None, ("outside_fov",))
+            continue
+        points = implant_surface_points(imp)
+        ijk = volume.lps_to_index(points)
+        values, violations = {}, []
+        for name, mask in sources.items():
+            _, effective, hit, _ = _eval_clearance_optional(
+                evaluators.get(name), imp, error_budget_mm=limits.error_budget_mm,
+                surface_pts=points, ijk_pts=ijk, surface_step_mm=0.1)
+            if (effective is None or not math.isfinite(effective) or hit is None
+                    or (not hit and effective + limits.error_budget_mm > fov_gap)):
+                values[name] = None
+                if mask is not None or name == ("canal" if jaw == "lower" else "sinus"):
+                    violations.append(name + "_unknown")
+                continue
+            values[name] = effective
+            # The canonical EDT reports to 3 decimals. Do not pass an upward
+            # rounding across a requested boundary.
+            if hit or effective <= 0 or effective - 0.0005 < getattr(limits, f"min_{name}_mm"):
+                violations.append(name + "_clearance")
+        yield SiteClearances(site.site_fdi, values["canal"], values["sinus"],
+                             values["bone_wall"], tuple(violations))
+
+
+def evaluate_multi_implant_plan(
+    sites: Sequence[ImplantSite], *, catalog_review: CatalogReview, kit: DrillKitSpec,
+    insertion_pose_lps: np.ndarray, volume: Volume, masks: AnatomyMasks, limits: MultiImplantLimits,
+    bridge_design: BridgeDesign, collision_settings: BridgeCollisionSettings,
+) -> MultiImplantAssessment:
+    """Evaluate saved poses and their bridge without replacing any plan.
+
+    For this straight common path, the coronal ray from each platform must
+    reach its own confirmed support. Missing or unsafe anatomy blocks the
+    assessment, but a collision-checked CAD preview can still be inspected.
+    A failed prosthetic audit raises and returns no bridge.
+    """
+    if (not isinstance(limits, MultiImplantLimits) or not isinstance(masks, AnatomyMasks)
+            or not isinstance(volume, Volume)):
+        raise PlannerError("MultiImplantLimits, Volume and AnatomyMasks required")
+    if not isinstance(collision_settings, BridgeCollisionSettings) or not isinstance(bridge_design, BridgeDesign):
+        raise PlannerError("Bridge design and collision_settings required")
+    collision_settings.validate()
+    path = check_common_insertion_path(
+        sites, insertion_pose_lps=insertion_pose_lps, kit=kit, catalog_review=catalog_review,
+        min_surface_distance_mm=limits.min_surface_distance_mm, max_axis_angle_deg=limits.max_axis_angle_deg,
+        min_sleeve_gap_mm=limits.min_sleeve_gap_mm)
+    supports = [u for u in bridge_design.units if isinstance(u, BridgeSupport)]
+    if (sorted(u.site_fdi for u in supports) != sorted(s.site_fdi for s in sites)
+            or any(u.confirmed is not True for u in supports)):
+        raise PlannerError("Confirmed bridge supports must match the implant sites")
+    clearances = tuple(_site_clearances(sites, path.jaw, catalog_review, volume, masks, limits))
+    bridge = None
+    if path.compatible:
+        # A site ID alone does not bind a previously confirmed crown to a
+        # new implant pose. Recheck actual geometry before meshing.
+        by_fdi = {u.site_fdi: u for u in supports}
+        coronal = -np.asarray(path.insertion_axis_lps)
+        for site in sites:
+            support = by_fdi[site.site_fdi]
+            _, t = TriangleBVH(*support.crown_mesh).intersections(site.plan.platform_lps, coronal)
+            if not np.any(t > 0):
+                raise PlannerError(f"R{site.site_fdi}: common path misses the confirmed support")
+        bridge = build_bridge(bridge_design, insertion_pose_lps=insertion_pose_lps,
+                              collision_settings=collision_settings)
+    return MultiImplantAssessment(path, clearances, bridge)
+
+
 __all__ = [
     "PLANNER_VERSION",
     "REQUIRED_FRAME",
@@ -2058,6 +2210,10 @@ __all__ = [
     "PlannerOutput",
     "plan_with_diagnostics",
     "plan_candidates",
+    "MultiImplantLimits",
+    "SiteClearances",
+    "MultiImplantAssessment",
+    "evaluate_multi_implant_plan",
     "suggest_ct_site",
     "suggest_ridge_center",
 ]
