@@ -1,4 +1,4 @@
-"""Vietnamese 9-step workflow UI shell for 3D Slicer >= 5.8 (pure presentation).
+"""Four chairside pages backed by the nine technical steps in Slicer >= 5.8.
 
 Strictly zero geometry, decision, or cost calculations in this module:
 all state transitions, gate checks, coordinate conversions, and layer rules
@@ -120,6 +120,9 @@ class ImplantVNShellView:
         self._review_boxes: List[Any] = []
         self._refresh_timer: Any = None
         self._refreshing = False
+        self.chairside: Any = None
+        self._loading = False
+        self._closing = False
         self._text_cache: Dict[int, str] = {}
         self._demo_texts: Dict[int, Any] = {}
         self._syncing_step_buttons = False
@@ -175,6 +178,9 @@ class ImplantVNShellView:
         self._badge_label.setWordWrap(True)
         main_layout.addWidget(self._badge_label)
 
+        self._advanced = qt.QWidget()
+        advanced = qt.QVBoxLayout(self._advanced)
+        advanced.setContentsMargins(0, 0, 0, 0)
         wf_row = qt.QHBoxLayout()
         wf_row.addWidget(qt.QLabel("Chế độ:"))
         self._workflow_combo = qt.QComboBox()
@@ -183,14 +189,17 @@ class ImplantVNShellView:
         self._workflow_combo.setCurrentIndex(max(0, self._workflow_combo.findData(self.session.workflow_mode)))
         self._workflow_combo.currentIndexChanged.connect(self._on_workflow_changed)
         wf_row.addWidget(self._workflow_combo, 1)
-        main_layout.addLayout(wf_row)
+        advanced.addLayout(wf_row)
 
         # 2. Chọn ca: ca thật mặc định; nút mở nhanh hàm dưới/trên.
         self._demo_case_combo = qt.QComboBox()
         self._demo_case_combo.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
         for label, key in case_combo_entries(real_samples_available(), show_phantom_enabled()):
             self._demo_case_combo.addItem(label, key)
-        main_layout.addWidget(self._demo_case_combo)
+        self._case_picker = qt.QWidget()
+        picker = qt.QVBoxLayout(self._case_picker)
+        picker.setContentsMargins(0, 0, 0, 0)
+        picker.addWidget(self._demo_case_combo)
         quick = qt.QHBoxLayout()
         self._quick_buttons: Dict[str, Any] = {}
         for key, text in (("real_lower", "Mở Ca Mẫu Thật: Hàm dưới"), ("real_upper", "Mở Ca Mẫu Thật: Hàm trên")):
@@ -200,17 +209,18 @@ class ImplantVNShellView:
             quick.addWidget(b)
             self._quick_buttons[key] = b
             b.setVisible(self._demo_case_combo.findData(key) >= 0)
-        main_layout.addLayout(quick)
+        advanced.addLayout(quick)
         self._load_btn = qt.QPushButton("Nạp ca đã chọn")
         self._load_btn.clicked.connect(lambda _c=False: self._on_load_demo())
-        main_layout.addWidget(self._load_btn)
+        picker.addWidget(self._load_btn)
+        advanced.addWidget(self._case_picker)
 
         self._status_label = qt.QLabel("")
         self._status_label.setWordWrap(True)
         self._status_label.setObjectName("ivnStatus")
         self._status_label.setAlignment(qt.Qt.AlignTop | qt.Qt.AlignLeft)
         self._status_label.setMaximumHeight(3 * LINE_PX + 4)
-        main_layout.addWidget(self._status_label)
+        advanced.addWidget(self._status_label)
 
         # 3. Hai tab: Quy trình | Kiểm định / Audit
         self._tabs = qt.QTabWidget()
@@ -240,6 +250,7 @@ class ImplantVNShellView:
         for step in STEPS:
             self._step_stack.addWidget(self._build_step_page(step))
         flow_layout.addWidget(self._step_stack)
+        self._flow_layout = flow_layout
 
         # Lưu/Mở phiên + Hoàn tác/Làm lại (A11-09): nhóm gập, mặc định gập.
         sess_box = self._collapsible("Phiên ca: Lưu / Mở / Hoàn tác", collapsed=True)
@@ -308,8 +319,11 @@ class ImplantVNShellView:
         audit_layout.addStretch(1)
         self._tabs.addTab(audit_tab, "Kiểm định / Audit")
         self._tabs.currentChanged.connect(lambda _i: self._refresh_audit_text())
-        main_layout.addWidget(self._tabs)
-        main_layout.addStretch(1)
+        advanced.addWidget(self._tabs)
+        from .chairside_panel import ChairsidePanel
+
+        self.chairside = ChairsidePanel(self, main_layout)
+        self.guide_export_panel.on_change = self.chairside.refresh
 
         self._refresh_timer = qt.QTimer()
         self._refresh_timer.setSingleShot(True)
@@ -467,10 +481,15 @@ class ImplantVNShellView:
 
     def _on_pose_change(self) -> None:
         # Invalidate now, even if drag and Undo occur in the same Qt event loop.
+        if self.session.is_real_case() and self.session.real_decision_pose is not None:
+            self.session.clear_decision()
+            self.decision_panel.clear()
         if self.guide_export_panel is not None:
             self.guide_export_panel.refresh()
         if self.prosthetic_panel is not None:
             self.prosthetic_panel.refresh()
+        if self.chairside is not None:
+            self.chairside.refresh()
         self.request_refresh()
 
     def _on_windows_changed(self) -> None:
@@ -485,6 +504,8 @@ class ImplantVNShellView:
 
     def _after_session_install(self) -> None:
         self.decision_panel.clear()  # ca mở lại: bỏ bảng quyết định cũ
+        if self.chairside is not None:
+            self.chairside.technical_step(self.session.current_step)
         if self._mode_combo is not None:
             self._mode_combo.blockSignals(True)
             self._mode_combo.setCurrentIndex(0)  # restore_shell_session đặt chế độ Bác sĩ
@@ -497,7 +518,7 @@ class ImplantVNShellView:
         self._real_fdi_label = qt.QLabel("")
         self._real_fdi_label.setWordWrap(True)
         row = qt.QHBoxLayout()
-        row.addWidget(qt.QLabel("Vị trí mất răng FDI (ca thật):"))
+        row.addWidget(qt.QLabel("Răng mất"))
         self._real_fdi_combo = qt.QComboBox()
         self._real_fdi_combo.addItem("-- Chọn mã FDI --", None)
         for q in (1, 2, 3, 4):
@@ -506,14 +527,16 @@ class ImplantVNShellView:
         self._real_fdi_btn = qt.QPushButton("Xác nhận vị trí mất răng (ca thật)")
         self._real_fdi_btn.clicked.connect(lambda _c=False: self._on_confirm_real_fdi())
         row.addWidget(self._real_fdi_combo)
-        row.addWidget(self._real_fdi_btn)
         v.addWidget(self._real_fdi_label)
         v.addLayout(row)
+        v.addWidget(self._real_fdi_btn)
         box.setVisible(False)
         self._real_fdi_box = box
         layout.addWidget(box)
 
     def _on_confirm_real_fdi(self) -> None:
+        if self.session.layers.mode != "clinician" or not self.session.step_available(2):
+            return
         actor = self._require_actor()
         if actor is None:
             return
@@ -565,6 +588,8 @@ class ImplantVNShellView:
 
     def _review_allowed(self) -> bool:
         """Rà soát/duyệt/từ chối chỉ ở chế độ Kiểm định chặt; chế độ Trải nghiệm không duyệt gì."""
+        if self.session.layers.mode != "clinician":
+            return False
         if self.session.demo_mode:
             self._set_status("Chế độ Trải nghiệm không duyệt bước. Chuyển sang 'Kiểm định chặt' để rà soát và duyệt.")
             return False
@@ -572,7 +597,7 @@ class ImplantVNShellView:
 
     # --- A11-15: chế độ quy trình, mở ca nhanh, làm mới gộp -----------------------------
     def _on_workflow_changed(self, _index: int = 0) -> None:
-        if self._workflow_combo is None:
+        if self._workflow_combo is None or self.session.layers.mode != "clinician":
             return
         mode = self._workflow_combo.currentData
         try:
@@ -605,6 +630,8 @@ class ImplantVNShellView:
 
     def request_refresh(self) -> None:
         """Gộp nhiều yêu cầu làm mới trong cùng một lượt sự kiện thành MỘT lần ``refresh()``."""
+        if self._closing:
+            return
         if self._refresh_timer is None:
             self.refresh()
         elif not self._refresh_timer.isActive():
@@ -631,6 +658,8 @@ class ImplantVNShellView:
             if hasattr(self._status_label, "setToolTip"):
                 self._status_label.setToolTip(text)
             self._status_label.setText(text)  # nguyên văn (script đọc .text); nhãn bị chặn chiều cao, đủ chữ ở tooltip
+            if self.chairside is not None:
+                self.chairside.show_message(text)
 
     def select_demo_case(self, key: str) -> None:
         """Đặt ô chọn ca theo mã ca (``r46``/``r16``) mà không kích hoạt nạp."""
@@ -652,15 +681,22 @@ class ImplantVNShellView:
         return bundle.disclaimer_vi if bundle is not None else DEMO_DISCLAIMER_VI
 
     def _on_load_demo(self) -> None:
+        if self._loading or self._closing or self.session.layers.mode != "clinician":
+            return
         if self.demo_loader is None or self._demo_case_combo is None:
             self._set_status("BLOCKED: chưa cấu hình trình nạp ca demo.")
             return
         key = self._demo_case_combo.currentData
+        self._loading = True
+        if self.chairside is not None:
+            self.chairside.before_load()
         self._set_status(f"Đang nạp ca {str(key).upper()} (~10-20 giây)...")
+        loaded = False
         try:
             self.demo_loader(key)
             self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
             self._bind_session_case()  # A11-09: lịch sử Hoàn tác mới cho ca vừa nạp
+            loaded = True
             self._set_status(
                 f"Đã nạp ca {str(key).upper()} — {self._loaded_disclaimer()}. "
                 + (
@@ -672,13 +708,19 @@ class ImplantVNShellView:
             )
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: không nạp được ca demo: {exc}")
+        finally:
+            self._loading = False
         self.refresh()
+        if loaded and self.chairside is not None:
+            self.chairside.prepare_masks()
 
     def _export_blocked_text(self, exc: Exception) -> str:
         text = f"BLOCKED: {exc}"
         return text + " | " + EXPORT_BLOCKED_DEMO_VI if self.session.demo_mode else text
 
     def _on_export_pdf(self) -> None:
+        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
+            return
         try:
             if self.session.demo_mode and self.session.is_real_case():
                 out = self.session.export_draft_report(self.pdf_output_dir)
@@ -690,6 +732,8 @@ class ImplantVNShellView:
             self._set_status(self._export_blocked_text(exc))
 
     def _on_export_xnav(self) -> None:
+        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
+            return
         try:
             dest = Path.home() / "ImplantVN_demo_reports"
             out = self.session.export_xnav_research(dest, self._actor_id())
@@ -706,6 +750,8 @@ class ImplantVNShellView:
             # Bấm lại nút đang chọn làm nó tắt -> bật lại (không đổi bước).
             if step_idx == self.session.current_step:
                 self._set_step_button_checked(step_idx, True)
+                if self.chairside is not None:
+                    self.chairside.technical_step(step_idx)
             return
         if step_idx == self.session.current_step:
             return
@@ -721,11 +767,15 @@ class ImplantVNShellView:
         finally:
             self._syncing_step_buttons = False
 
-    def _on_select_step(self, step_idx: int) -> None:
+    def _on_select_step(self, step_idx: int, *, chairside: bool = False) -> None:
+        if self.session.layers.mode != "clinician" or self._loading or self._closing:
+            return
         if not self._step_open_or_explain(step_idx):
             return
         try:
             self.session.select_step(step_idx)
+            if not chairside and self.chairside is not None:
+                self.chairside.technical_step(step_idx)
             if step_idx == 8:
                 try:
                     self.session.bind_demo_decision_panel(self.decision_panel, self._actor_id())
@@ -850,9 +900,34 @@ class ImplantVNShellView:
         except Exception as exc:  # noqa: BLE001
             self._set_status(f"BLOCKED: {exc}")
 
+    def scene_closing(self) -> None:
+        self._closing = True
+        self._refresh_timer.stop()
+        self.chairside.cancel()
+        self.guide_export_panel.clear_scene()
+        self.reslice_measure_panel.dispose()
+        self.implant_edit_panel.dispose()
+        self.prosthetic_panel.dispose()
+        self.canal_panel.dispose()
+        self.reg_panel.clear_scene()
+        self.decision_panel.clear()
+        self.session_panel.unbind()
+        self.session.close_case()
+
+    def scene_closed(self) -> None:
+        self._closing = False
+        self._mode_combo.setCurrentIndex(0)
+        self.refresh()
+
     def dispose_panels(self) -> None:
         """Gỡ node MRML/observer của các panel bước (gọi từ cleanup của module)."""
-        for name in ("guide_export_panel", "prosthetic_panel", "sinus_panel", "reslice_measure_panel", "canal_panel"):
+        self._closing = True
+        if self._refresh_timer is not None:
+            self._refresh_timer.stop()
+        if self.chairside is not None:
+            self.chairside.cancel()
+        for name in ("guide_export_panel", "prosthetic_panel", "sinus_panel", "reslice_measure_panel", "canal_panel",
+                     "implant_edit_panel"):
             panel = getattr(self, name, None)
             if panel is not None and hasattr(panel, "dispose"):
                 try:
@@ -862,7 +937,7 @@ class ImplantVNShellView:
 
     def refresh(self) -> None:
         """Synchronize UI buttons, read-only guards, layers, and audit log with state."""
-        if not _HAS_QT or self._refreshing:
+        if not _HAS_QT or self._refreshing or self._closing:
             return
         self._refreshing = True
         try:
@@ -878,13 +953,21 @@ class ImplantVNShellView:
     def _refresh_impl(self) -> None:
         demo = self.session.demo_mode
         is_patient = self.session.layers.mode == "patient_consultation"
+        if self.chairside is not None:
+            for widget in (self._case_picker, self._workflow_combo, self._step_stack,
+                           self.session_panel.widget, *self._quick_buttons.values()):
+                widget.setEnabled(not is_patient)
         for ctrl in self._edit_controls:
             ctrl.setEnabled(not is_patient)
         for ctrl in self._review_controls:
             ctrl.setEnabled(not is_patient and not demo)  # chế độ Trải nghiệm: không duyệt gì
         for box in self._review_boxes:
             box.setVisible(not demo)
-        self.decision_panel.set_read_only(is_patient)
+        if (self.session.is_real_case() and self.decision_panel.context is not None
+                and self.session._decision_inputs != self.session.decision_inputs()):
+            self.decision_panel.clear()
+            self.session.clear_decision()
+        self.decision_panel.set_read_only(is_patient or demo)
 
         if self._workflow_combo is not None:
             want = self._workflow_combo.findData(self.session.workflow_mode)
@@ -933,6 +1016,10 @@ class ImplantVNShellView:
             self._next_step_label.setText(self.session.next_step_hint())
         if self._real_fdi_box is not None:
             bundle = self.session.demo_bundle
+            if getattr(self, "_fdi_bundle", None) is not bundle:
+                self._fdi_bundle = bundle
+                confirmed = self.session.real_fdi_confirmed
+                self._real_fdi_combo.setCurrentIndex(max(0, self._real_fdi_combo.findData(confirmed)) if confirmed else 0)
             real = bool(getattr(bundle, "fdi_suggestion", None)) and self.session.is_real_case()
             self._real_fdi_box.setVisible(real)
             if real:
@@ -1000,3 +1087,5 @@ class ImplantVNShellView:
                 slider.setEnabled(not is_patient)
 
         self._refresh_audit_text()
+        if self.chairside is not None:
+            self.chairside.refresh()

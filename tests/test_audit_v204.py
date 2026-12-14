@@ -184,7 +184,6 @@ def test_one_reversed_implant_among_several_is_flagged():
     assert check.warning
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-V204 P2-2: moving a closed-curve point does not bump MTime (Slicer 5.8.1)")
 def test_panel_key_follows_rim_control_points(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "slicer" / "ImplantVN"))
     from ImplantVNLib.logic.guide_export_step import GuideExportStep

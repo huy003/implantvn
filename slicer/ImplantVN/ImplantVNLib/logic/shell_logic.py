@@ -146,6 +146,7 @@ class ShellSession:
         self.demo_bundle: Any = None
         self.demo_scene: Any = None
         self._demo_panel_actor: Optional[str] = None
+        self._decision_inputs = None
         self.real_fdi_confirmed: Optional[int] = None
         self.real_fdi_confirmed_by: Optional[str] = None
         self.plan_edit: Any = None  # A10-01: ``logic.implant_edit.PlacementEditor`` (tạo lười ở UI Bước 7)
@@ -181,6 +182,29 @@ class ShellSession:
         if editor is not None:
             editor.dispose()
 
+    def clear_decision(self) -> None:
+        self._demo_panel_actor = self._decision_inputs = self.real_decision_pose = None
+
+    def decision_inputs(self) -> tuple:
+        graph = self.gate.graph
+        upstream = graph.upstream("approved_plan")
+        return (id(graph), self.site_fdi, self.current_real_pose(), self.workflow_mode,
+                tuple((k, a.version, a.state) for k, a in graph.a.items() if k in upstream))
+
+    def close_case(self) -> None:
+        """Detach the closed scene without replacing the session bound to the UI."""
+        self.drop_plan_edit()
+        self.clear_decision()
+        self.layers.set_mode("clinician", gate=self.gate)
+        self.layers.clear_safety_margin()
+        self.demo_scene = self.demo_bundle = self.last_reslice = None
+        self.real_seed = self.draft_implant_pose = self.registration_qc = None
+        self.site_fdi = self.real_fdi_confirmed = self.real_fdi_confirmed_by = None
+        self._approved = self.case_dir = None
+        self.case_id = ""
+        self.gate = WorkflowGate()
+        self.current_step = 1
+
     def plan_is_hand_edited(self) -> bool:
         return self.plan_edit is not None and bool(self.plan_edit.is_edited)
 
@@ -211,7 +235,7 @@ class ShellSession:
         self.current_step = 1
         self.demo_bundle = bundle
         self.demo_scene = scene
-        self._demo_panel_actor = None
+        self.clear_decision()
         self.real_fdi_confirmed = None
         self.real_fdi_confirmed_by = None
         self._approved = None  # nạp lại file giá trị đã duyệt cho ca mới
@@ -286,7 +310,12 @@ class ShellSession:
         if not self.is_real_case():
             raise WorkflowGateError("Chỉ dùng cho ca thật")
         assert_human_clinician(actor, action="đặt vị trí implant")
+        if self.layers.mode != "clinician" or self.gate.is_intake_blocked:
+            raise WorkflowGateError("Không được thay vị trí implant khi chỉ đọc hoặc hồ sơ bị khóa.")
         p = EditPose(tuple(platform_lps), tuple(axis_lps), diameter_mm, length_mm)
+        if self.real_seed is not None and p != self.current_real_pose():
+            self.gate.record_placement_edit("implant_candidates", actor, note="Đặt lại mốc L8")
+        self.clear_decision()
         self.drop_plan_edit()
         self.real_seed = ImplantPose(p.diameter_mm, p.length_mm, p.platform_lps, p.axis_lps, None, "none")
         self.draft_implant_pose = None
@@ -327,6 +356,17 @@ class ShellSession:
             raise WorkflowGateError("Chưa có gợi ý FDI (cần ca thật đã phân đoạn)")
         clinician = _validate_reviewer_id(actor, _find_repo_root() / "config" / "reviewers.json")
         value = _validate_fdi_choice(fdi)
+        if self.layers.mode != "clinician" or not self.step_available(2) or self.gate.is_intake_blocked:
+            raise WorkflowGateError("Cần mở khóa bước chọn răng trong chế độ bác sĩ.")
+        if (value // 10 in (1, 2)) != (self.demo_bundle.pathway == "maxilla"):
+            raise WorkflowGateError("Mã FDI không thuộc hàm đang mở.")
+        if self.real_fdi_confirmed is not None and value != self.real_fdi_confirmed:
+            self.gate.record_placement_edit("fdi_site", clinician, note="Đổi răng FDI")
+            self.drop_plan_edit()
+            self.clear_decision()
+            self.registration_qc = self.real_seed = self.draft_implant_pose = None
+            if self.guide_export_step is not None:
+                self.guide_export_step.reset()
         self.real_fdi_confirmed, self.real_fdi_confirmed_by = value, clinician
         self.site_fdi = value
         return value
@@ -393,12 +433,14 @@ class ShellSession:
         if self.demo_bundle is None or is_ai_actor(actor):
             return False
         if self.is_real_case():
-            if not self.step_available_strict(8) or self._demo_panel_actor == actor:
+            inputs = self.decision_inputs()
+            if not self.step_available_strict(8) or (self._demo_panel_actor == actor and self._decision_inputs == inputs):
                 return False
             from .real_plan import build_real_decision_context
 
             panel.bind_context(build_real_decision_context(self, actor))
             self._demo_panel_actor = actor
+            self._decision_inputs = inputs
             return True
         if not (self.demo_mode or self.gate.can_open_step(8)) or self._demo_panel_actor == actor:
             return False

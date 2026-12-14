@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ from ..logic.guide_export_step import (
     registered_ios_key,
     register_guide_export_step,
 )
+from ..logic.chairside_export import Package, require_export
 
 EXPORT_BUTTON_TEXT = "Xuất máng (RESEARCH ONLY)"
 PREVIEW_LABEL = f"XEM TRƯỚC NHÁP ({PREVIEW_SPACING_MM:g}mm) — KHÔNG DÙNG IN STL"
@@ -49,6 +51,11 @@ class GuideExportPanel:
         self._preview_future: Any = None
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._preview_inputs: Any = None
+        self._package_job = None
+        self._observers = []
+        self._watched = ()
+        self.on_change = None
+        self._revision = 0
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
         layout = qt.QVBoxLayout(self.widget)
@@ -122,6 +129,9 @@ class GuideExportPanel:
         self._preview_timer = qt.QTimer(self.widget)
         self._preview_timer.setInterval(75)
         self._preview_timer.timeout.connect(self._finish_preview)
+        self._package_timer = qt.QTimer(self.widget)
+        self._package_timer.setInterval(100)
+        self._package_timer.timeout.connect(self._finish_package)
         self.status = qt.QLabel("")
         self.status.setWordWrap(True)
         self.status.setTextFormat(qt.Qt.PlainText)
@@ -135,6 +145,28 @@ class GuideExportPanel:
 
     def _input_changed(self, *_args: Any) -> None:
         self.refresh()
+        if getattr(self, "on_change", None):
+            self.on_change()
+
+    def _watch(self, nodes: tuple) -> None:
+        if nodes == self._watched:
+            return
+        for node, tag in self._observers:
+            node.RemoveObserver(tag)
+        self._watched = nodes
+        self._observers = []
+        for node in nodes:
+            for attr in ("PointModifiedEvent", "PointAddedEvent", "PointRemovedEvent",
+                         "MeshModifiedEvent", "TransformModifiedEvent"):
+                event = getattr(node, attr, None)
+                if event is not None:
+                    self._observers.append((node, node.AddObserver(event, self._geometry_changed)))
+
+    def _geometry_changed(self, *_args: Any) -> None:
+        # Re-read world coordinates. The registration panel also emits events
+        # when reapplying an unchanged transform during a shell refresh.
+        if self._export_key() != self._context:
+            self._input_changed()
 
     @property
     def last_result(self) -> Any:
@@ -184,7 +216,9 @@ class GuideExportPanel:
 
     def _auto_mode(self) -> bool:
         """Không chọn model/đường viền/trục thủ công và phiên có pose implant bác sĩ (editor Bước 7 hoặc mốc L8) -> đường tự động (A11-20)."""
-        if self.ios.currentNode() is not None or self.rim.currentNode() is not None or self.implant_axis.currentNode() is not None:
+        if any(picker.currentNode() is not None for picker in
+               (self.ios, self.rim, self.implant_axis, getattr(self, "direction", None),
+                getattr(self, "window", None)) if picker is not None):
             return False
         if not self.session.is_real_case():
             return False
@@ -201,7 +235,25 @@ class GuideExportPanel:
         model = self.ios_provider() if self.ios_provider is not None else None
         if model is None or model.GetParentTransformNode() is None:
             raise GuidePipelineError("Chưa có model IOS đã ghép CBCT (chạy ghép IOS ở Bước 4): máng cần IOS trong hệ CBCT")
+        reg = getattr(self.session, "registration_panel", None)
+        if reg is not None:
+            from ..logic.reg_step import auto_mesh_index
+
+            bundle = self.session.demo_bundle
+            expected = auto_mesh_index(bundle)
+            if (reg._bundle is not bundle or reg._model is not model or model.GetScene() is None
+                    or model.GetParentTransformNode() is not reg._transform_node or reg._preview_pose is None
+                    or (expected >= 0 and expected != reg._mesh_index - 1)):
+                raise GuidePipelineError("Cần kiểm tra lại lưới và phép ghép IOS của hàm đang mở.")
         return mesh_from_model_node(model)
+
+    def _snapshot(self) -> Any:
+        bundle = self.session.demo_bundle
+        jaw = {"mandible": "lower", "maxilla": "upper"}.get(bundle.pathway)
+        mask = f"{jaw}_teeth"
+        masks = {mask: bundle.masks[mask].copy()} if mask in bundle.masks else {}
+        return SimpleNamespace(pathway=bundle.pathway, masks=masks,
+                               volume_affine_lps=bundle.volume_affine_lps.copy())
 
     @staticmethod
     def _run_from_pose(bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path, undercut: float,
@@ -209,6 +261,8 @@ class GuideExportPanel:
         # Worker nhận mảng LPS và dữ liệu ca thuần Python, không đọc/ghi node MRML.
         from ..logic import reg_step
 
+        if getattr(plan, "catalog_ref", None) is not None:
+            raise GuidePipelineError("Cần đối chiếu catalog, sleeve và kit đã lưu. Không thay bằng bộ minh họa.")
         jaw = {"mandible": "lower", "maxilla": "upper"}.get(getattr(bundle, "pathway", None))
         if jaw is None:
             raise GuidePipelineError("UNKNOWN — Bác sĩ cần xác nhận hàm trên hoặc hàm dưới trước khi dựng máng")
@@ -296,23 +350,48 @@ class GuideExportPanel:
             node = picker.currentNode() if picker is not None else None
             if node is not None:
                 mesh = node.GetPolyData() if name == "ios" else None
+                points = []
+                if name != "ios":
+                    for i in range(node.GetNumberOfControlPoints()):
+                        xyz = [0.0, 0.0, 0.0]
+                        node.GetNthControlPointPositionWorld(i, xyz)
+                        points.append((node.GetNthControlPointPositionStatus(i), tuple(xyz)))
                 manual.append((name, node.GetID(), node.GetMTime(), registered_ios_key(node),
-                               mesh.GetMTime() if mesh is not None else None))
+                               mesh.GetMTime() if mesh is not None else None, tuple(points)))
+        bundle = self.session.demo_bundle
+        gate = getattr(self.session, "gate", None)
+        graph = getattr(gate, "graph", None)
+        seg = getattr(bundle, "seg_meta", {})
         return (id(self.session.demo_bundle), self.session.demo_mode, self.session.current_real_pose(),
                 registered_ios_key(model), getattr(self.session.demo_bundle, "pathway", None),
                 tuple(manual), tuple(field.text for field, _ in getattr(self, "fields", {}).values()),
-                getattr(getattr(self, "opening_side", None), "currentIndex", None))
+                getattr(getattr(self, "opening_side", None), "currentIndex", None),
+                getattr(getattr(self.session, "layers", None), "mode", None),
+                getattr(self.session, "real_fdi_confirmed", None), id(graph),
+                tuple((a.version, a.state) for a in graph.a.values()) if graph else None,
+                getattr(gate, "is_intake_blocked", None),
+                getattr(getattr(self.session, "_approved", None), "source_sha256_16", None),
+                id(getattr(bundle, "volume_data", None)), seg.get("volume_sha256"), seg.get("mask_sha256"),
+                seg.get("input_sha256"),
+                tuple((k, id(v)) for k, v in getattr(bundle, "masks", {}).items()))
 
     def _preview_key(self) -> Any:
-        if not self.session.demo_mode or not self.session.is_real_case():
+        if (not self.session.demo_mode or not self.session.is_real_case()
+                or self.session.gate.is_intake_blocked or self.session.layers.mode != "clinician"):
             return None
         key = self._export_key()
-        return key if key[2] is not None and key[3] is not None else None
+        return key if key[2] is not None and key[3] is not None and not key[5] else None
 
     def refresh(self) -> None:
         demo = self.session.demo_mode and self.session.is_real_case() and self.session.layers.mode == "clinician"
+        if hasattr(self, "_watched"):
+            nodes = [self.ios_provider() if self.ios_provider else None]
+            nodes.extend(c.currentNode() for c in (self.ios, self.rim, self.implant_axis, self.direction, self.window))
+            self._watch(tuple(n for n in nodes if n is not None))
         context = self._export_key()
         if getattr(self, "_context", None) != context:
+            self._revision = getattr(self, "_revision", 0) + 1
+            self.cancel_package()
             self._context = context
             self.step.reset()
             self.status.setText("")
@@ -320,11 +399,20 @@ class GuideExportPanel:
             self._clear_preview()
             self.status.setText("")
         self.preview_button.setVisible(demo)
-        self.preview_button.setEnabled(demo and self._preview_future is None)
+        idle = self._preview_future is None and not getattr(self, "_package_job", None)
+        self.preview_button.setEnabled(demo and idle)
+        if hasattr(self, "export_button"):
+            self.export_button.setEnabled(self.session.layers.mode == "clinician" and idle)
 
     def dispose(self) -> None:
-        self._reset()
+        self.clear_scene()
         self._executor.shutdown(wait=False)
+
+    def clear_scene(self) -> None:
+        self._place.setPlaceModeEnabled(False)
+        self._watch(())
+        self.cancel_package()
+        self._reset()
 
     def _reset(self) -> None:
         self._clear_preview()
@@ -349,7 +437,8 @@ class GuideExportPanel:
         self.preview_node = self.last_preview = None
 
     def _on_preview(self) -> None:
-        if self.session.layers.mode != "clinician" or self._preview_future is not None:
+        if (self.session.layers.mode != "clinician" or self._preview_future is not None
+                or getattr(self, "_package_job", None)):
             return
         try:
             key = self._preview_key()
@@ -361,7 +450,7 @@ class GuideExportPanel:
             self._clear_preview()
             self._preview_dir = TemporaryDirectory(prefix="guide-preview-draft-")
             output_dir = Path(self._preview_dir.name) / "preview"
-            args = (self.session.demo_bundle, plan, mesh, output_dir, self._opt("undercut", 0.5),
+            args = (self._snapshot(), plan, mesh, output_dir, self._opt("undercut", 0.5),
                     self._opt("eps", 0.05))
             self._preview_inputs = key
             self._preview_future = self._executor.submit(self._run_preview, *args)
@@ -397,10 +486,89 @@ class GuideExportPanel:
             self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
         finally:
             self.refresh()
+            if getattr(self, "on_change", None):
+                self.on_change()
+
+    def cancel_package(self) -> None:
+        if getattr(self, "_package_job", None) is None:
+            return
+        self._package_timer.stop()
+        future, package, *_ = self._package_job
+        self._package_job = None
+        future.cancel()
+        future.add_done_callback(lambda _done: package.discard())
+        self.status.setText("Đã hủy xuất gói.")
+
+    def start_package(self, actor: str) -> None:
+        import qt
+
+        if self._package_job or self._preview_future:
+            return
+        self.refresh()
+        require_export(self.session, actor)
+        key = (self._revision, self._export_key())
+        if not self._auto_mode() or key[1][5]:
+            raise GuidePipelineError("Đường viền thủ công cần xuất riêng trong Nâng cao.")
+        if self.session.demo_mode and (self.last_preview is None or self._preview_inputs != self._preview_key()):
+            raise GuidePipelineError("Cần xem trước máng đúng vị trí hiện tại.")
+        folder = (self.output_dir_provider() if self.output_dir_provider else
+                  qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu gói nghiên cứu"))
+        if not folder:
+            return
+        require_export(self.session, actor)
+        if key != (self._revision, self._export_key()):
+            raise GuidePipelineError("Đầu vào đã đổi khi chọn thư mục. Hãy kiểm tra lại.")
+        plan = self._implant_plan()
+        mesh = tuple(a.copy() for a in self._registered_mesh())
+        package = Package(Path(folder), self._opt("spacing", 0.23))
+        try:
+            future = self._executor.submit(
+                self._run_from_pose, self._snapshot(), plan, mesh, package.folder,
+                self._opt("undercut", 0.5), self._opt("eps", 0.05), package.spacing, publish=True)
+        except Exception:
+            package.discard()
+            raise
+        self.step.reset()
+        self._package_job = (future, package, key, actor)
+        self.status.setText("Đang dựng lại STL và kiểm tra gói…")
+        self._package_timer.start()
+        self.refresh()
+
+    def _finish_package(self) -> None:
+        job = self._package_job
+        if job is None or not job[0].done():
+            return
+        future, package, key, actor = job
+        self._package_timer.stop()
+
+        def check() -> None:
+            require_export(self.session, actor)
+            if self._package_job is not job or key != (self._revision, self._export_key()):
+                raise GuidePipelineError("Dữ liệu hoặc quyền đã đổi. Không công bố gói.")
+
+        def render(folder: Path) -> Path:
+            if self.session.demo_mode:
+                return self.session.export_draft_report(folder)
+            return self.session.export_demo_report(folder, actor)
+
+        try:
+            self.last_result = package.publish(future.result(), render, check)
+            self.status.setText(f"Đã lưu STL nghiên cứu, metadata và PDF tại {package.destination}")
+        except Exception as exc:
+            package.discard()
+            self.status.setText(f"Không xuất được gói. {exc}")
+        finally:
+            self._package_job = None
+            self.refresh()
+            if self.on_change:
+                self.on_change()
 
     def _on_export(self) -> None:
         import qt
 
+        if (self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked
+                or getattr(self, "_package_job", None)):
+            return
         self._place.setPlaceModeEnabled(False)
         self._reset()
         self.refresh()

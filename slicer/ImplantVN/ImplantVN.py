@@ -288,8 +288,12 @@ class ImplantVNWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onSceneStartClose(self, _caller: Any = None, _event: Any = None) -> None:
         self._parameter_node = None
+        if self.shell_view is not None and self.shell_view.chairside is not None:
+            self.shell_view.scene_closing()
 
     def onSceneEndClose(self, _caller: Any = None, _event: Any = None) -> None:
+        if self.shell_view is not None and self.shell_view.chairside is not None:
+            self.shell_view.scene_closed()
         if self.parent is not None and getattr(self.parent, "isEntered", False):
             self.initializeParameterNode()
 

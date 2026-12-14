@@ -1,0 +1,8 @@
+VERDICT: PASS
+# AUDIT-V2UX · thanh tra độc lập team/V2-UX (c45fb60, gốc main 4a33133) · 14/12/2026 · 0 P0, 0 P1, 0 P2
+Báo cáo: docs/audit/AUDIT_V2UX.md. Probe mới: tests/test_audit_v2ux.py (21/21 passed). Gỡ @pytest.mark.xfail ở tests/test_audit_v204.py::test_panel_key_follows_rim_control_points sau khi xác minh fix AUDIT-V204 P2-2. Không sửa mã sản phẩm (ivn/, slicer/, config/).
+AST scripts/slicer_l5_widgets_check.py so với main: trùng khớp (chỉ đổi escape Unicode).
+GENERALIZATION: tests/test_audit_v2ux.py (21 probes: CBCT_LPS + assert_rigid, kéo điểm đường viền + Undo cùng 1 event loop khi GetMTime cố định, hủy worker preview/package/seg khi đổi ca hoặc chế độ, hủy VNS V2-10 khi đổi step hoặc kéo pose, ReviewGraph không tự duyệt / chặn AI, Audit 9 bước & 4 trang fail-closed khi S1 chưa duyệt, Package.publish fail-closed trên 14 lỗi thiếu/hỏng/symlink STL & PDF).
+REAL_CASES: .venv & PythonSlicer import ivn -> /Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/AUDIT-V2UX/ivn/__init__.py. Slicer 5.8.1 Qt/MRML PASS cả real_lower & real_upper: slicer_chairside_check.py (lower four 6 clicks 125.80s / nine-demo 7 clicks 130.65s / audit BLOCKED S2 25.87s; upper four 6 clicks 83.31s / nine-demo 7 clicks 78.51s / audit BLOCKED S2 8.50s; scene close PASS), slicer_l5_widgets_check.py (0 traceback), slicer_e2e_real_chain.py (lower 14556 faces/23825 B, upper 17868 faces/23653 B).
+pytest -q -n 1 (13 tệp chỉ định): 241 passed, 1 skipped, 1 xfailed in 75.89s.
+check_portability.py -> OK: 0 portability violations found. check_wp_gate.py --wp AUDIT-V2UX --base team/V2-UX -> OK. Chưa chạy Windows/inference lạnh/lâm sàng.

@@ -139,6 +139,7 @@ class RegistrationPanel:
         bundle = self.session.demo_bundle
         if bundle is not self._bundle:
             self.clear_scene()
+            self.last_proposal = None
             self._bundle = bundle
             if self.session.is_real_case():  # A11-14: ngưỡng đã duyệt ghi đè preset
                 try:
@@ -166,7 +167,8 @@ class RegistrationPanel:
         for node in self._markup_nodes:
             node.SetLocked(not enabled)
             node.GetDisplayNode().SetVisibility(enabled)
-        if (self.session.demo_mode and self.session.is_real_case() and self._preset is not None
+        if (self.session.demo_mode and self.session.is_real_case() and bundle.masks and self._preset is not None
+                and not approved
                 and self.session.layers.mode == "clinician" and self._auto_done_for is not bundle):
             self._auto_done_for = bundle  # Chế độ Trải nghiệm: tự đề xuất một lần/ca để hiện IOS đã ghép trên CBCT
             self._auto_propose(from_demo=True)
@@ -449,7 +451,12 @@ class RegistrationPanel:
             self._drop_pose()
             self._display_pose(None)
             self._status.setText("Đang ghép tự động… (khoảng 15–40 giây)")
+            context = (self._bundle, self._model, self._mesh_index, self.session.workflow_mode)
             slicer.app.processEvents()
+            if (context[0] is not self.session.demo_bundle or context[1] is not self._model
+                    or context[2:] != (self._mesh_index, self.session.workflow_mode)
+                    or self.session.layers.mode != "clinician"):
+                return
             prop = step.propose_auto_registration(self._bundle, self._mesh_index - 1, self._preset)
             self.last_proposal = prop
             m, secs = prop.metrics, prop.seconds
