@@ -7,13 +7,19 @@ Khong co xoang (DentalSegmentator khong phan doan xoang): RBH chung nhan = UNKNO
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import tempfile
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 
-from .real_sample import RealSampleBundle, RealSampleError, load_real_bundle, real_bundle_dir
+from ivn.seg_runner import (
+    SegRunnerConfig, SegmentationError, check_cancelled, compute_volume_hash, run_segmentation,
+)
+from .real_sample import RealSampleBundle, RealSampleError, _SUBDIR, _sha256, load_real_bundle, real_bundle_dir
 
 SEG_SOURCE_VI = "DentalSegmentator (AI, cần bác sĩ duyệt)"
 SEG_DATASET = "Dataset112_DentalSegmentator_v100"
@@ -41,8 +47,8 @@ def _downsample_volume(vol: Any, target_mm: float):
     shape = vol.data.shape
     sp_kji = (float(vol.spacing[2]), float(vol.spacing[1]), float(vol.spacing[0]))
     new_shape = tuple(max(2, int(round(n * s / target_mm))) for n, s in zip(shape, sp_kji))
-    data = ndimage.zoom(np.asarray(vol.data, np.float32), [m / n for m, n in zip(new_shape, shape)],
-                        order=1, grid_mode=True, mode="nearest")
+    data = ndimage.zoom(vol.data, [m / n for m, n in zip(new_shape, shape)],
+                        output=np.float32, order=1, grid_mode=True, mode="nearest")
     aff = np.array(vol.affine, float)
     new_aff = aff.copy()
     # grid_mode=True: mép voxel căn nhau -> bước mới = bước cũ x f, gốc dịch (f-1)/2 voxel cũ
@@ -80,13 +86,46 @@ def _segmentator_paths(seg_home: Path) -> Dict[str, Path]:
     return {"exe": exe, "results": results}
 
 
-def run_real_segmentation(case_key: str, *, seg_home: Path, device: str = "cpu", runner_fn: Any = None) -> Dict[str, Any]:
+def _input_volume(bundle: RealSampleBundle):
     from ivn.geom.dicom_io import Volume
-    from ivn.seg_runner import SegRunnerConfig, run_segmentation
 
+    big = bundle.volume_data.size > MAX_DIRECT_VOXELS
+    vol = Volume(
+        data=bundle.volume_data if big else np.asarray(bundle.volume_data, dtype=np.float32),
+        affine=np.asarray(bundle.volume_affine_lps, float),
+        spacing=tuple(float(s) for s in bundle.meta["spacing_mm"]), series_uid=bundle.case_id,
+        provenance={"source": "real_sample_bundle"},
+    )
+    if big:
+        return _downsample_volume(vol, RESAMPLE_SPACING_MM)
+    return vol, None
+
+
+def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
+    hashes = man["sha256"]
+    for name in ("meta.json", "arrays.npz"):
+        if hashes.get(name) != _sha256(d / name):
+            raise RealSampleError(f"Sai sha256 volume ở {name}")
+    info = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    if not info.get("case_id") or not info.get("case_key"):
+        raise RealSampleError("Thiếu ID ca")
+    return {"case_id": info["case_id"], "case_key": info["case_key"],
+            "volume_sha256": hashes["arrays.npz"], "meta_sha256": hashes["meta.json"]}
+
+
+def run_real_segmentation(
+    case_key: str, *, seg_home: Path, device: str = "cpu", runner_fn: Any = None,
+    cancel_requested: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    check_cancelled(cancel_requested)
     bdir = real_bundle_dir(case_key)
+    man = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    identity = _identity(bdir, man)
     bundle = load_real_bundle(bdir)
-    cache = Path(bdir) / "seg_cache"
+    if bundle.case_key != case_key or bundle.case_id != identity["case_id"]:
+        raise RealSampleError("Sai phiên volume")
+    # Different full-resolution volumes can yield identical resampled tensors.
+    cache = bdir / "seg_cache" / identity["volume_sha256"]
     if runner_fn is None:
         paths = _segmentator_paths(Path(seg_home))
         cfg = SegRunnerConfig(
@@ -97,54 +136,127 @@ def run_real_segmentation(case_key: str, *, seg_home: Path, device: str = "cpu",
         )
     else:  # test: runner giả
         cfg = SegRunnerConfig(device="cpu", backend="nnunet_cli", cache_dir=cache, model_version="fake", dataset_name=SEG_DATASET)
-    vol = Volume(
-        data=np.asarray(bundle.volume_data, dtype=np.float32), affine=np.asarray(bundle.volume_affine_lps, float),
-        spacing=tuple(float(s) for s in bundle.meta["spacing_mm"]), series_uid=bundle.case_id,
-        provenance={"source": "real_sample_bundle"},
-    )
-    big = vol.data.size > MAX_DIRECT_VOXELS
-    run_vol, shape_orig = (vol, None)
-    if big:
-        run_vol, shape_orig = _downsample_volume(vol, RESAMPLE_SPACING_MM)
-    res = run_segmentation(run_vol, cfg, runner_fn=runner_fn)
+    run_vol, shape_orig = _input_volume(bundle)
+    check_cancelled(cancel_requested)
+    res = run_segmentation(run_vol, cfg, runner_fn=runner_fn, cancel_requested=cancel_requested)
+    check_cancelled(cancel_requested)
+    if (res.model_version != cfg.model_version or res.metadata.get("review_status") != "draft_ai"
+            or res.metadata.get("series_sha256") != hashlib.sha256(bundle.case_id.encode("utf-8")).hexdigest()
+            or res.input_sha256 != res.metadata.get("input_sha256")
+            or res.input_sha256 != compute_volume_hash(run_vol, model_version=cfg.model_version)):
+        raise SegmentationUnavailable("Kết quả phân đoạn sai phiên hoặc mô hình")
     masks = {}
     for name, lm in res.labels.items():
+        check_cancelled(cancel_requested)
         key = LABEL_TO_MASK_KEY.get(name)
         if key is None:
             raise SegmentationUnavailable(f"Nhãn lạ từ DentalSegmentator: {name!r} (từ chối, không đoán).")
         m = np.asarray(lm.data, dtype=bool)
-        masks[key] = _upsample_mask(m, shape_orig) if big else m
-    save_segmentation(bdir, masks, {
-        "source": SEG_SOURCE_VI, "review_status": res.metadata.get("review_status"), "model_version": res.model_version,
+        masks[key] = _upsample_mask(m, shape_orig) if shape_orig is not None else m
+    meta = {
+        **identity, "input_sha256": res.input_sha256,
+        "source": SEG_SOURCE_VI, "review_status": "draft_ai", "model_version": res.model_version,
         "device_used": res.device_used, "runtime_seconds": res.runtime_seconds,
         "voxels": {k: int(v.sum()) for k, v in masks.items()},
-        "input_resampled_mm": RESAMPLE_SPACING_MM if big else None,
+        "input_resampled_mm": RESAMPLE_SPACING_MM if shape_orig is not None else None,
         "sinus": "KHÔNG có (DentalSegmentator không phân đoạn xoang) — RBH chứng nhận = UNKNOWN",
-    })
-    return json.loads((Path(bdir) / "seg_meta.json").read_text(encoding="utf-8"))
+    }
+    return save_segmentation(bdir, masks, meta, cancel_requested=cancel_requested)
 
 
-def save_segmentation(bundle_dir: Path, masks: Dict[str, np.ndarray], meta: Dict[str, Any]) -> None:
+def save_segmentation(
+    bundle_dir: Path, masks: Dict[str, np.ndarray], meta: Dict[str, Any], *,
+    cancel_requested: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    """Stage both files, then check the source and cancellation before publishing manifest last."""
     d = Path(bundle_dir)
-    np.savez_compressed(d / "seg.npz", **{f"mask__{k}": np.asarray(v, bool) for k, v in masks.items()})
-    (d / "seg_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    man_path = d / "manifest.json"
-    man = json.loads(man_path.read_text(encoding="utf-8"))
-    for n in SEG_FILES:
-        man["sha256"][n] = hashlib.sha256((d / n).read_bytes()).hexdigest()
-    man_path.write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+    check_cancelled(cancel_requested)
+    with tempfile.TemporaryDirectory(dir=d) as tmp:
+        stage = Path(tmp)
+        np.savez_compressed(stage / "seg.npz", **{f"mask__{k}": np.asarray(v, bool) for k, v in masks.items()})
+        bound = dict(meta, mask_sha256=_sha256(stage / "seg.npz"))
+        (stage / "seg_meta.json").write_text(json.dumps(bound, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+        if any(meta.get(k) != v for k, v in _identity(d, man).items()):
+            raise RealSampleError("Volume thay đổi trong khi phân đoạn")
+        man["seg_input_sha256"] = meta["input_sha256"]
+        for name in SEG_FILES:
+            man["sha256"][name] = _sha256(stage / name)
+        (stage / "manifest.json").write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+        check_cancelled(cancel_requested)
+        for name in (*SEG_FILES, "manifest.json"):
+            (stage / name).replace(d / name)
+    return bound
 
 
-def load_segmentation(bundle_dir: Path) -> Optional[Dict[str, Any]]:
-    """None nếu chưa có phân đoạn; sai sha256 -> raise (không lặng lẽ bỏ qua)."""
+def _legacy_cache(d: Path, meta: Dict[str, Any]):
+    """Old exports lack source fields. Validate the case and recompute the cache key first."""
+    from ivn.seg_runner import _load_from_cache
+
+    bundle = load_real_bundle(d)
+    source = bundle.meta.get("dcm_sha256_16")
+    if (not source or bundle.case_key != d.name or bundle.case_key not in _SUBDIR or
+            bundle.case_id != f"BLUESKY-{_SUBDIR[bundle.case_key].upper()}-{source[:8]}"):
+        raise RealSampleError("Không xác thực được ID volume cũ")
+    vol, shape = _input_volume(bundle)
+    cfg = SegRunnerConfig(device="cpu", backend="nnunet_cli", cache_dir=d / "seg_cache",
+                          model_version=meta["model_version"], dataset_name=SEG_DATASET)
+    digest = compute_volume_hash(vol, model_version=cfg.model_version)
+    try:
+        cached = _load_from_cache(vol, cfg, digest, "cpu", time.perf_counter(), legacy=True)
+    except SegmentationError as exc:
+        raise RealSampleError("Cache cũ không hợp lệ") from exc
+    if cached is None:
+        raise RealSampleError("Không có cache khớp volume cũ")
+    return cached, shape
+
+
+def load_segmentation(
+    bundle_dir: Path, *, cancel_requested: Optional[Callable[[], bool]] = None,
+) -> Optional[Dict[str, Any]]:
+    check_cancelled(cancel_requested)
     d = Path(bundle_dir)
     if not (d / "seg.npz").is_file():
         return None
     man = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-    for n in SEG_FILES:
-        h = hashlib.sha256((d / n).read_bytes()).hexdigest()
-        if man["sha256"].get(n) != h:
-            raise RealSampleError(f"Phân đoạn ca thật {d}: sai sha256 ở {n}")
-    with np.load(d / "seg.npz", allow_pickle=False) as npz:
-        masks = {k[len("mask__"):]: npz[k].astype(bool) for k in npz.files}
-    return {"masks": masks, "meta": json.loads((d / "seg_meta.json").read_text(encoding="utf-8"))}
+    identity = _identity(d, man)
+    payload = {name: (d / name).read_bytes() for name in SEG_FILES}
+    for name, data in payload.items():
+        if man["sha256"].get(name) != hashlib.sha256(data).hexdigest():
+            raise RealSampleError(f"Phân đoạn ca thật {d}: sai sha256 ở {name}")
+    meta = json.loads(payload["seg_meta.json"])
+    if meta.get("review_status") != "draft_ai":
+        raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")
+    source_fields = set(identity) | {"mask_sha256", "input_sha256"}
+    cached = None
+    if "seg_input_sha256" not in man and source_fields.isdisjoint(meta):
+        cached, shape = _legacy_cache(d, meta)
+        meta.update(identity, input_sha256=cached.input_sha256, mask_sha256=man["sha256"]["seg.npz"])
+    elif (any(meta.get(k) != v for k, v in identity.items())
+          or not meta.get("input_sha256") or meta["input_sha256"] != man.get("seg_input_sha256")
+          or meta.get("mask_sha256") != man["sha256"]["seg.npz"]):
+        raise RealSampleError("Phân đoạn sai phiên volume hoặc mask")
+    check_cancelled(cancel_requested)
+    masks = {}
+    dims = json.loads((d / "meta.json").read_text(encoding="utf-8"))["info"]["dims_kji"]
+    with np.load(io.BytesIO(payload["seg.npz"]), allow_pickle=False) as npz:
+        for name, key in LABEL_TO_MASK_KEY.items():
+            field = f"mask__{key}"
+            if field not in npz.files:
+                continue
+            check_cancelled(cancel_requested)
+            mask = npz[field]
+            if mask.dtype != np.bool_ or mask.shape != tuple(dims):
+                raise RealSampleError("Sai kiểu hoặc kích thước mask")
+            if cached is not None:
+                if name not in cached.labels:
+                    raise RealSampleError("Nhãn không có trong cache")
+                data = cached.labels[name].data
+                expected = _upsample_mask(data, shape) if shape is not None else data
+                if not np.array_equal(mask, expected):
+                    raise RealSampleError("Mask cũ khác cache của volume")
+            masks[key] = mask
+        if not masks or len(masks) != len(npz.files) or (cached is not None and len(masks) != len(cached.labels)):
+            raise RealSampleError("Danh sách mask không khớp")
+    check_cancelled(cancel_requested)
+    return {"masks": masks, "meta": meta}

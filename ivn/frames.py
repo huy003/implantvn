@@ -36,7 +36,7 @@ ras_to_lps_matrix = lps_to_ras_matrix
 def assert_rigid(m: np.ndarray, *, tol: float = 1e-6, name: str = "transform") -> None:
     """Rigid = xoay thuần + tịnh tiến. Phản chiếu (det=-1) = đảo trái/phải -> lỗi."""
     m = np.asarray(m, float)
-    if m.shape != (4, 4) or not np.allclose(m[3], [0, 0, 0, 1]):
+    if m.shape != (4, 4) or not np.isfinite(m).all() or not np.allclose(m[3], [0, 0, 0, 1]):
         raise FrameError(f"{name}: không phải ma trận đồng nhất 4x4")
     R = m[:3, :3]
     if not np.allclose(R @ R.T, np.eye(3), atol=tol * 100):

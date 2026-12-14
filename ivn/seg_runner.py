@@ -23,13 +23,16 @@ Key invariants (AGENTS.md & ENVIRONMENT.md):
 """
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
+import re
 from pathlib import Path, PurePath, PureWindowsPath
 import struct
 import subprocess
@@ -59,6 +62,10 @@ __all__ = [
     "VALID_DEVICES",
     "SegRunnerConfig",
     "SegmentationError",
+    "SegmentationCancelled",
+    "SegmentationOutOfMemory",
+    "SegmentationTensorError",
+    "check_cancelled",
     "SegmentationResult",
     "apply_island_filter",
     "build_command",
@@ -71,6 +78,39 @@ __all__ = [
 
 class SegmentationError(Exception):
     """Segmentation execution, validation, or cache error — fail closed."""
+
+
+class SegmentationCancelled(SegmentationError):
+    """Explicit user cancellation, including a request during inference."""
+
+
+class SegmentationOutOfMemory(SegmentationError):
+    """Runner exhausted host or device memory."""
+
+
+class SegmentationTensorError(SegmentationError):
+    """Invalid tensor or incompatible tensor dimensions."""
+
+
+def check_cancelled(cancel_requested: Callable[[], bool] | None) -> None:
+    if cancel_requested is not None and cancel_requested():
+        raise SegmentationCancelled("Segmentation cancelled")
+
+
+def _failure_type(detail: str) -> type[SegmentationError]:
+    # Runner exit codes are backend-specific. Only classify explicit diagnostics.
+    text = detail.lower()
+    if re.search(r"\boom\b|out of memory|outofmemoryerror|cannot allocate memory|memoryerror", text):
+        return SegmentationOutOfMemory
+    if re.search(r"\btensors?\b|tensorerror", text):
+        return SegmentationTensorError
+    return SegmentationError
+
+
+def _series_hash(vol: Volume) -> str:
+    if not isinstance(vol.series_uid, str) or not vol.series_uid.strip():
+        raise SegmentationError("Missing volume series_uid")
+    return hashlib.sha256(vol.series_uid.encode("utf-8")).hexdigest()
 
 
 # Verified label mapping from gaudot/SlicerDentalSegmentator@90e1ecc
@@ -929,15 +969,15 @@ def _zlib_or_gzip_error() -> tuple[type[BaseException], ...]:
 def _validate_raw_labels(raw: object, vol: Volume) -> tuple[np.ndarray, list[int]]:
     """Validate raw multi-label segmentation array against input volume geometry and schema."""
     if not isinstance(raw, np.ndarray):
-        raise SegmentationError(
+        raise SegmentationTensorError(
             f"Segmentation output must be numpy.ndarray, got {type(raw).__name__}"
         )
     if raw.dtype == np.dtype(bool) or not np.issubdtype(raw.dtype, np.integer):
-        raise SegmentationError(
+        raise SegmentationTensorError(
             f"Segmentation output must have integer dtype (not bool/float), got {raw.dtype}"
         )
     if raw.ndim != 3 or raw.shape != vol.data.shape:
-        raise SegmentationError(
+        raise SegmentationTensorError(
             f"Segmentation output shape {raw.shape} does not match input volume shape {vol.data.shape}"
         )
 
@@ -1043,6 +1083,7 @@ def _run_subprocess_backend(
     vol: Volume,
     resolved_device: str,
     config: SegRunnerConfig,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     """Run ``nnunet_cli`` or ``slicer_headless`` via ``subprocess.run(..., shell=False)``."""
     with tempfile.TemporaryDirectory(prefix="ivn_seg_") as tmp_root:
@@ -1076,6 +1117,7 @@ def _run_subprocess_backend(
         sanitized_cmd = _sanitize_command_for_metadata(cmd)
 
         try:
+            check_cancelled(cancel_requested)
             proc = subprocess.run(
                 cmd,
                 env=env,
@@ -1097,9 +1139,10 @@ def _run_subprocess_backend(
                 f"Failed to launch segmentation executable '{sanitized_cmd[0]}': {exc}"
             ) from exc
 
+        check_cancelled(cancel_requested)
         if proc.returncode != 0:
             detail = _truncate_text(proc.stderr or proc.stdout)
-            raise SegmentationError(
+            raise _failure_type(proc.stderr or proc.stdout or "")(
                 f"Segmentation subprocess ({sanitized_cmd[0]}) failed with exit code "
                 f"{proc.returncode}: {detail}"
             )
@@ -1141,6 +1184,8 @@ def _load_from_cache(
     input_sha256: str,
     resolved_device: str,
     start_time: float,
+    *,
+    legacy: bool = False,
 ) -> SegmentationResult | None:
     npz_path = config.cache_dir / f"{input_sha256}.npz"
     meta_path = config.cache_dir / f"{input_sha256}.meta.json"
@@ -1173,6 +1218,8 @@ def _load_from_cache(
         )
     if meta.get("input_sha256") != input_sha256:
         raise SegmentationError("Cache metadata input_sha256 mismatch.")
+    if ("series_sha256" in meta or not legacy) and meta.get("series_sha256") != _series_hash(vol):
+        raise SegmentationError("Cache volume series mismatch")
     if meta.get("model_version") != config.model_version:
         raise SegmentationError(
             f"Cache metadata model_version mismatch: "
@@ -1194,7 +1241,8 @@ def _load_from_cache(
         raise SegmentationError("Cache metadata missing required SHA-256 integrity fields.")
 
     try:
-        actual_npz_sha = _sha256_bytes(npz_path.read_bytes())
+        payload = npz_path.read_bytes()
+        actual_npz_sha = _sha256_bytes(payload)
     except OSError as exc:
         raise SegmentationError(f"Failed to read cached npz file: {exc}") from exc
     if actual_npz_sha != expected_npz_sha:
@@ -1203,7 +1251,7 @@ def _load_from_cache(
         )
 
     try:
-        with np.load(npz_path, allow_pickle=False) as archive:
+        with np.load(io.BytesIO(payload), allow_pickle=False) as archive:
             if "raw_labels" not in archive.files or "affine" not in archive.files:
                 raise SegmentationError(
                     "Corrupt segmentation cache: .npz missing 'raw_labels' or 'affine'."
@@ -1267,6 +1315,7 @@ def _write_cache_atomic(
     raw_labels: np.ndarray,
     affine: np.ndarray,
     metadata: dict[str, Any],
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Atomically persist ``<sha256>.npz`` and ``<sha256>.meta.json`` via tmp + ``os.replace``."""
     try:
@@ -1297,16 +1346,18 @@ def _write_cache_atomic(
         with tmp_meta.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(meta_json)
 
+        check_cancelled(cancel_requested)
         os.replace(tmp_npz, npz_path)
         os.replace(tmp_meta, meta_path)
     except OSError as exc:
+        raise SegmentationError(f"Failed to write segmentation cache atomically: {exc}") from exc
+    finally:
         for leftover in (tmp_npz, tmp_meta):
             try:
                 if leftover.exists():
                     leftover.unlink()
             except OSError:
                 pass
-        raise SegmentationError(f"Failed to write segmentation cache atomically: {exc}") from exc
     return full_meta
 
 
@@ -1315,6 +1366,7 @@ def _run_segmentation_core(
     config: SegRunnerConfig,
     *,
     runner_fn: Callable[[Volume, str, SegRunnerConfig], Any] | None = None,
+    cancel_requested: Callable[[], bool] | None = None,
     cuda_available: bool | Callable[[], bool] | None = None,
     mps_available: bool | Callable[[], bool] | None = None,
 ) -> SegmentationResult:
@@ -1341,7 +1393,9 @@ def _run_segmentation_core(
 
     if not isinstance(config, SegRunnerConfig):
         raise SegmentationError(f"Expected SegRunnerConfig, got {type(config).__name__}")
+    check_cancelled(cancel_requested)
     validated_affine = _validate_volume(vol)
+    series_hash = _series_hash(vol)
 
     resolved_device = resolve_device(
         config.device,
@@ -1353,19 +1407,33 @@ def _run_segmentation_core(
     # Semantic cache key excludes device/OS/hostname so CPU & CUDA caches are deterministic.
     input_sha256 = compute_volume_hash(vol, model_version=config.model_version)
 
+    def check_session() -> None:
+        check_cancelled(cancel_requested)
+        if (_series_hash(vol) != series_hash
+                or compute_volume_hash(vol, model_version=config.model_version) != input_sha256):
+            raise SegmentationError("Volume changed during segmentation")
+
+    check_cancelled(cancel_requested)
     cached = _load_from_cache(vol, config, input_sha256, resolved_device, start_time)
     if cached is not None:
+        check_session()
         return cached
 
+    check_cancelled(cancel_requested)
     if runner_fn is not None:
         if not callable(runner_fn):
             raise SegmentationError(f"runner_fn must be callable, got {type(runner_fn).__name__}")
         try:
             runner_out = runner_fn(vol, resolved_device, config)
+            check_cancelled(cancel_requested)
         except SegmentationError:
             raise
+        except CancelledError as exc:
+            raise SegmentationCancelled("Segmentation cancelled") from exc
         except Exception as exc:
-            raise SegmentationError(f"Injected segmentation runner failed: {exc}") from exc
+            check_cancelled(cancel_requested)
+            error = SegmentationOutOfMemory if isinstance(exc, MemoryError) else _failure_type(str(exc))
+            raise error(f"Injected segmentation runner failed: {exc}") from exc
 
         if isinstance(runner_out, tuple) and len(runner_out) == 2:
             raw_obj, out_affine = runner_out
@@ -1379,7 +1447,9 @@ def _run_segmentation_core(
             raw_obj = runner_out
         sanitized_cmd: list[str] = ["<injected_runner_fn>"]
     else:
-        raw_obj, sanitized_cmd = _run_subprocess_backend(vol, resolved_device, config)
+        raw_obj, sanitized_cmd = _run_subprocess_backend(vol, resolved_device, config, cancel_requested)
+
+    check_session()
 
     validated_raw, present_ids = _validate_raw_labels(raw_obj, vol)
     labels, label_ids = _build_label_maps(validated_raw, present_ids, vol)
@@ -1392,6 +1462,7 @@ def _run_segmentation_core(
         "device_requested": config.device,
         "device_used": resolved_device,
         "input_sha256": input_sha256,
+        "series_sha256": series_hash,
         "shape_kji": [int(d) for d in vol.data.shape],
         "label_ids": {str(lid): name for lid, name in label_ids.items()},
         "present_label_ids": list(present_ids),
@@ -1414,6 +1485,7 @@ def _run_segmentation_core(
         validated_raw,
         validated_affine,
         metadata,
+        cancel_requested,
     )
 
     elapsed = max(0.0, time.perf_counter() - start_time)
@@ -1496,17 +1568,24 @@ def run_segmentation(
     config: SegRunnerConfig,
     *,
     runner_fn: Callable[[Volume, str, SegRunnerConfig], Any] | None = None,
+    cancel_requested: Callable[[], bool] | None = None,
     cuda_available: bool | Callable[[], bool] | None = None,
     mps_available: bool | Callable[[], bool] | None = None,
     island_filter_min_volume_mm3: float | None = None,
     island_filter_connectivity: int = 26,
 ) -> SegmentationResult:
-    """Như trước; thêm lọc đảo opt-in (mặc định None = không lọc, hành vi cũ)."""
-    res = _run_segmentation_core(
-        vol, config, runner_fn=runner_fn, cuda_available=cuda_available, mps_available=mps_available,
-    )
-    if island_filter_min_volume_mm3 is None:
+    """Cooperative cancellation at cache, inference and publication boundaries."""
+    try:
+        res = _run_segmentation_core(
+            vol, config, runner_fn=runner_fn, cancel_requested=cancel_requested,
+            cuda_available=cuda_available, mps_available=mps_available,
+        )
+        check_cancelled(cancel_requested)
+        if island_filter_min_volume_mm3 is not None:
+            res = apply_island_filter(
+                res, min_volume_mm3=island_filter_min_volume_mm3, connectivity=island_filter_connectivity,
+            )
+            check_cancelled(cancel_requested)
         return res
-    return apply_island_filter(
-        res, min_volume_mm3=island_filter_min_volume_mm3, connectivity=island_filter_connectivity,
-    )
+    except MemoryError as exc:
+        raise SegmentationOutOfMemory("Segmentation out of memory") from exc
