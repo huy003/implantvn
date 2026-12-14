@@ -97,6 +97,8 @@ class SessionPanel:
         self._bound: Optional[SessionState] = None
         self.widget: Any = None
         self._buttons: dict[str, Any] = {}
+        self.setup_button: Any = None
+        self.setup_dialog: Any = None
 
     def bind_case(self, state: SessionState) -> None:
         """Start a fresh command history after an ordinary bundle load."""
@@ -208,6 +210,14 @@ class SessionPanel:
         else:
             self._run(lambda: self.open(path), "Đã mở phiên ca.")
 
+    def _open_setup(self) -> None:
+        from .real_setup_dialog import RealSetupDialog
+
+        if self.setup_dialog is not None:
+            self.setup_dialog.widget.deleteLater()
+        self.setup_dialog = RealSetupDialog(self.widget)
+        self.setup_dialog.widget.show()
+
     def attach(self, layout: Any) -> None:
         import qt
 
@@ -223,6 +233,10 @@ class SessionPanel:
             button.clicked.connect(lambda _checked=False, run=action: run())
             row.addWidget(button)
             self._buttons[key] = button
+        self.setup_button = qt.QPushButton("Kit và ngưỡng…")
+        self.setup_button.setToolTip("Thiết lập catalog hãng và ngưỡng mở khóa ca thật")
+        self.setup_button.clicked.connect(self._open_setup)
+        row.addWidget(self.setup_button)
         layout.addWidget(self.widget)
         self.refresh()
 
