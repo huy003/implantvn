@@ -1,8 +1,8 @@
-"""Ca mau THAT da an danh (BlueSky) cho demo noi bo: nap CBCT + luoi IOS, KHONG tu suy dien.
+"""Bundle CBCT và IOS. Ca mẫu BlueSky và ca nhập tại máy có mã và nơi lưu riêng.
 
 Thuan Python (khong cham slicer/qt). Du lieu doc tu thu muc ngoai repo
 (``$IVN_EXTERNAL_SAMPLES_DIR`` hoac ``config/external_samples.local.json`` da gitignore) va CHI
-ghi bundle vao ``outputs/demo_bundles/`` (gitignored). Khong bao gio commit du lieu that.
+ghi ca mẫu vao ``outputs/demo_bundles/`` (gitignored). Khong bao gio commit du lieu that.
 
 Nguyen tac fail-closed: moi buoc can du lieu chua co (phan doat AI, vi tri FDI, nguong xam da
 duyet, dang ky IOS-CBCT) bi KHOA kem ly do tieng Viet; khong ha nguong, khong tu dat mac dinh.
@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,9 @@ from .demo_case import DemoCaseError, MeshData, _find_repo_root, default_bundle_
 ENV_VAR = "IVN_EXTERNAL_SAMPLES_DIR"
 LOCAL_CONFIG_NAME = "external_samples.local.json"
 REAL_DATA_KIND = "REAL_ANONYMIZED_CBCT"
+CLINIC_DATA_KIND = "LOCAL_CLINIC_CBCT"
+CLINIC_BANNER_VI = "CA PHÒNG KHÁM · CHỈ LƯU TẠI MÁY · NGHIÊN CỨU, KHÔNG DÙNG LÂM SÀNG"
+_CLINIC_KEY = re.compile(r"clinic_(lower|upper)_[0-9a-f]{32}")
 REAL_BANNER_VI = "DỮ LIỆU MẪU NGƯỜI THẬT ĐÃ ẨN DANH – CHỈ NỘI BỘ – KHÔNG DÙNG LÂM SÀNG"
 REAL_CASE_KEYS: Tuple[str, ...] = ("real_lower", "real_upper")
 REAL_COMBO_LABELS: Dict[str, str] = {
@@ -65,6 +69,11 @@ def external_samples_dir() -> Optional[Path]:
 
 
 def real_bundle_dir(key: str) -> Path:
+    if _CLINIC_KEY.fullmatch(key):
+        # The segmentation runner also resolves its input by key. Never put a
+        # clinic volume under the shared BlueSky demo root or in the checkout.
+        root = os.environ.get("IVN_CLINIC_CASE_DIR") or Path.home() / "ImplantVN" / "cases"
+        return Path(root).expanduser().resolve() / key
     return default_bundle_root() / key.lower()
 
 
@@ -98,6 +107,7 @@ class RealSampleBundle:
     fdi_suggestion: Dict[str, Any] = field(default_factory=dict)
     frames: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     cad_meshes: Dict[str, MeshData] = field(default_factory=dict)  # A11-07: lưới IOS đã đóng cho CAD (ESTIMATED)
+    source_hashes: Dict[str, str] = field(default_factory=dict)
 
     @property
     def title_vi(self) -> str:
@@ -139,6 +149,9 @@ def _locks_for(key: str, frames: Dict[str, Dict[str, Any]], has_seg: bool = Fals
     # frame_note chỉ là ghi chú hiển thị ở Bước 1/4.
     locks: Dict[int, str] = {}
     if not has_seg:
+        if _CLINIC_KEY.fullmatch(key):
+            message = "Chưa có phân đoạn hợp lệ. Kiểm tra DentalSegmentator và chạy lại ở Bước 1."
+            return {2: message, 3: message}
         locks[2] = ("Chưa có phân đoạn răng để gợi ý vị trí mất răng (FDI): chạy `python scripts/run_real_segmentation.py "
                     f"--case {key}` (DentalSegmentator). Hệ thống không tự đoán FDI.")
         locks[3] = ("Chưa có phân đoạn xương/răng/ống thần kinh: thiếu DentalSegmentator (nnU-Net + PyTorch + weights); "
@@ -269,8 +282,9 @@ def save_real_bundle(bundle: RealSampleBundle, dest_dir: Path) -> Path:
         "volume_data": bundle.volume_data,
         "volume_affine_lps": bundle.volume_affine_lps,
     }
+    dtype = np.float64 if bundle.data_kind == CLINIC_DATA_KIND else np.float32
     for i, m in enumerate(bundle.meshes):
-        arrays[f"mesh{i}_vertices"] = np.asarray(m.vertices_lps, np.float32)
+        arrays[f"mesh{i}_vertices"] = np.asarray(m.vertices_lps, dtype)
         arrays[f"mesh{i}_faces"] = np.asarray(m.faces, np.int32)
     np.savez(dest / "arrays.npz", **arrays)
     meta = {
@@ -287,6 +301,7 @@ def save_real_bundle(bundle: RealSampleBundle, dest_dir: Path) -> Path:
     (dest / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     man = {"format": BUNDLE_FORMAT, "sha256": {n: _sha256(dest / n) for n in _FILES}}
     (dest / "manifest.json").write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+    bundle.source_hashes = man["sha256"]
     return dest
 
 
@@ -304,15 +319,18 @@ def load_real_bundle(bundle_dir: Path) -> RealSampleBundle:
         if n not in hashes or not f.is_file() or _sha256(f) != hashes[n]:
             raise RealSampleError(f"Bundle ca thật {root}: thiếu hoặc sai sha256 ở {n}")
     meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
-    if meta.get("data_kind") == "SYNTHETIC_PHANTOM" or meta.get("data_kind") != REAL_DATA_KIND:
+    clinic = meta.get("data_kind") == CLINIC_DATA_KIND
+    if not clinic and meta.get("data_kind") != REAL_DATA_KIND:
         raise RealSampleError(f"Bundle ca thật {root}: data_kind không phải {REAL_DATA_KIND}")
+    if clinic != bool(_CLINIC_KEY.fullmatch(meta["case_key"])):
+        raise RealSampleError("Mã ca không khớp loại dữ liệu.")
     with np.load(root / "arrays.npz", allow_pickle=False) as npz:
         arrays = {k: npz[k] for k in npz.files}
     meshes = [
         MeshData(name=n, vertices_lps=arrays[f"mesh{i}_vertices"].astype(float), faces=arrays[f"mesh{i}_faces"].astype(np.int64))
         for i, n in enumerate(meta["mesh_names"])
     ]
-    return RealSampleBundle(
+    bundle = RealSampleBundle(
         case_key=meta["case_key"],
         case_id=meta["case_id"],
         pathway=meta["pathway"],
@@ -324,8 +342,15 @@ def load_real_bundle(bundle_dir: Path) -> RealSampleBundle:
         meta=meta["info"],
         locks={int(k): v for k, v in meta["locks"].items()},
         out_dir=root,
+        source_hashes={n: hashes[n] for n in _FILES},
         frames={m["name"]: {"inside_fov_fraction": m["inside_fov_fraction"]} for m in meta["info"]["meshes"] if "error" not in m},
     )
+    if clinic:
+        from .clinic_case_import import validate_clinic_identity
+
+        validate_clinic_identity(bundle)
+        bundle.locks = _locks_for(bundle.case_key, bundle.frames)
+    return bundle
 
 
 def get_real_bundle(key: str) -> RealSampleBundle:
@@ -337,7 +362,10 @@ def get_real_bundle(key: str) -> RealSampleBundle:
     if (bdir / "manifest.json").is_file():
         from .real_segmentation import load_segmentation
 
-        return attach_segmentation(load_real_bundle(bdir), load_segmentation(bdir))
+        bundle = load_real_bundle(bdir)
+        if bundle.case_key != key:
+            raise RealSampleError("Bundle không khớp ca mẫu đã chọn.")
+        return attach_segmentation(bundle, load_segmentation(bdir))
     root = external_samples_dir()
     if root is None or not root.is_dir():
         raise RealSampleError(
@@ -359,7 +387,7 @@ def get_real_bundle(key: str) -> RealSampleBundle:
 
 def step_lines(bundle: RealSampleBundle, step_idx: int) -> List[str]:
     m = bundle.meta
-    head = [REAL_BANNER_VI]
+    head = [bundle.disclaimer_vi]
     if step_idx == 1:
         dims = m["dims_kji"]
         lines = head + [
@@ -368,6 +396,11 @@ def step_lines(bundle: RealSampleBundle, step_idx: int) -> List[str]:
             f"Giá trị xám: {m['gray_min']:.0f} … {m['gray_max']:.0f} (đơn vị: {m['intensity_unit']}; "
             "chưa chứng minh hiệu chuẩn HU — không dùng làm ngưỡng lâm sàng)",
         ]
+        if bundle.data_kind == CLINIC_DATA_KIND:
+            lines.append("Kiểm tra đúng hàm và chiều trái/phải của IOS trước khi đăng ký.")
+            if m.get("requested_fdi") is not None:
+                lines.append(f"FDI nhập ban đầu: {m['requested_fdi']} (chưa xác nhận).")
+            lines.extend(m.get("warnings", []))
         for mi in m["meshes"]:
             if "error" in mi:
                 lines.append(f"- Lưới {mi['name']}: KHÔNG ĐỌC ĐƯỢC ({mi['error']})")

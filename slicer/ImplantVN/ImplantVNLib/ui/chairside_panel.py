@@ -113,6 +113,8 @@ class ChairsidePanel:
         self.body, body = _section(inner)
         self.summary = _label(body, "ChairsideSummary")
         self.intake, self.intake_layout = _section(body)
+        self.open_clinic_button = _button(shell._case_picker.layout(), "OpenClinicCase",
+                                          "Mở ca DICOM + IOS mới...", shell.open_clinic_case)
         self.segment = _button(self.intake_layout, "Segment", "Chạy lại phân đoạn", self._segment)
         self.implant, self.implant_layout = _section(body)
         edit = shell.implant_edit_panel
@@ -338,23 +340,29 @@ class ChairsidePanel:
 
     def prepare_masks(self):
         """Only start on a successful load. A refresh must never retry inference."""
-        if (self.session.is_real_case() and self.session.demo_mode and not self.session.demo_bundle.masks
+        if self.session.needs_clinic_segmentation() or (
+                self.session.is_real_case() and self.session.demo_mode and not self.session.demo_bundle.masks
                 and not self.advanced.checked):
             self._segment()
 
     def _segment(self):
+        from ..logic.clinic_case_import import segment_clinic_case
         from ..logic.real_segmentation import run_real_segmentation
 
         s, bundle = self.session, self.session.demo_bundle
-        if (self._seg_job or not s.demo_mode or s.layers.mode != "clinician"
+        if (self._seg_job or not (s.demo_mode or s.is_clinic_case()) or s.layers.mode != "clinician"
                 or not s.is_real_case() or bundle.masks):
             return
         flag = Event()
         worker = ThreadPoolExecutor(max_workers=1)
         try:
             home = Path(os.environ.get("IVN_SEG_HOME", Path.home() / "ImplantVN_seg"))
-            job = worker.submit(run_real_segmentation, bundle.case_key, seg_home=home, cancel_requested=flag.is_set)
+            run, source = ((segment_clinic_case, bundle) if s.is_clinic_case()
+                           else (run_real_segmentation, bundle.case_key))
+            job = worker.submit(run, source, seg_home=home, cancel_requested=flag.is_set)
             self._seg_job = (job, flag, bundle)
+            if s.is_clinic_case():
+                self.shell._set_status("Đang phân đoạn CBCT tại máy bằng DentalSegmentator…")
             self._seg_timer.start()
             self.refresh()
         finally:
@@ -366,14 +374,32 @@ class ChairsidePanel:
         job, flag, bundle = self._seg_job
         self._seg_timer.stop()
         self._seg_job = None
+        if flag.is_set() or self.session.demo_bundle is not bundle or self.session.layers.mode != "clinician":
+            self.refresh()
+            return
         try:
-            job.result()
-            if (not flag.is_set() and self.session.demo_bundle is bundle and self.session.demo_mode
-                    and self.session.layers.mode == "clinician"):
+            result = job.result()
+            if self.session.is_clinic_case():
+                if (not result.masks or result.case_key != bundle.case_key or result.pathway != bundle.pathway
+                        or result.source_hashes != bundle.source_hashes):
+                    raise ValueError("Phân đoạn sai ca hoặc hàm.")
+                self.shell.install_clinic_case(result)
+            elif self.session.demo_mode:
                 self.shell.select_demo_case(bundle.case_key)
                 self.shell.load_selected_demo()
         except Exception as exc:
-            self._block(f"Kiểm tra DentalSegmentator tại máy và thử lại. {exc}")
+            if self.session.is_clinic_case():
+                from ..logic.clinic_case_import import ClinicImportError
+                from ..logic.real_segmentation import SegmentationUnavailable
+
+                detail = "Phân đoạn thất bại. Kiểm tra DentalSegmentator tại máy và thử lại."
+                if isinstance(exc, SegmentationUnavailable):
+                    detail = "Kiểm tra cài đặt nnU-Net và trọng số DentalSegmentator tại máy."
+                elif isinstance(exc, ClinicImportError):
+                    detail = str(exc)
+                self.shell._set_status("Chưa có phân đoạn. " + detail)
+            else:
+                self._block(f"Kiểm tra DentalSegmentator tại máy và thử lại. {exc}")
         self.refresh()
 
     def cancel(self):
@@ -404,7 +430,7 @@ class ChairsidePanel:
         shell, s = self.shell, self.session
         b = s.demo_bundle
         if b is None:
-            return "Chọn ca mẫu để mở. Chỉ dùng cho nghiên cứu nội bộ."
+            return "Mở ca DICOM + IOS hoặc chọn ca mẫu. Chỉ dùng cho nghiên cứu nội bộ."
         if self.page == 1:
             if not s.is_real_case():
                 return "Ca phantom · kiểm tra quy trình trên dữ liệu tổng hợp."
@@ -505,7 +531,8 @@ class ChairsidePanel:
         self.tools.setVisible(loaded and self.page < 3)
         for i, button in self.tool_buttons.items():
             button.setVisible(i in PAGE_STEPS[self.page - 1] or (i == 2 and self.page == 2))
-        self.segment.setVisible(s.demo_mode and s.is_real_case() and not s.demo_bundle.masks and not self._seg_job)
+        self.segment.setVisible((s.demo_mode or s.is_clinic_case()) and s.is_real_case()
+                                and not s.demo_bundle.masks and not self._seg_job)
         self.review.setVisible(loaded and not s.demo_mode and self.page != 3)
         status = s.gate.step_status(step)
         if not s.demo_mode:
@@ -516,7 +543,7 @@ class ChairsidePanel:
         guide = shell.guide_export_panel
         busy = bool(self._seg_job or guide._preview_future or guide._package_job)
         self.cancel_btn.setVisible(busy)
-        self.primary.setEnabled(not busy and not s.gate.is_intake_blocked)
+        self.primary.setEnabled(not busy and not s.gate.is_intake_blocked and not s.needs_clinic_segmentation())
         self.primary.setVisible(loaded)
         title = ("Đặt implant", "Tạo máng", "Xem trước và kiểm tra", "Xuất gói nháp")[self.page - 1]
         if not s.demo_mode:

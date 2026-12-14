@@ -106,6 +106,7 @@ class ImplantVNShellView:
         self.session_adapter: Any = None
         self.session_panel: Any = None
         self.session_bundle_dir_provider: Optional[Callable[[Any], Path]] = None
+        self.clinic_case_provider: Optional[Callable[[], Optional[tuple]]] = None
         self.parent = parent
         self.demo_loader = demo_loader
         self._demo_case_combo: Any = None
@@ -469,8 +470,27 @@ class ImplantVNShellView:
         self.session_panel = attach_session_panel(layout, self.session_adapter.panel)
 
     def _bind_session_case(self) -> None:
+        self._text_cache.clear()
         if self.session_adapter is not None:
             self.session_adapter.bind_case()
+
+    def _before_case_change(self, *, opening_clinic: bool = False) -> None:
+        if self.chairside is not None:
+            self.chairside.before_load()
+        if not (opening_clinic or self.session.is_clinic_case()):
+            return
+        # User-created markups may outlive their volume. Detach the selectors
+        # without deleting unrelated nodes from the user's Slicer scene.
+        guide = self.guide_export_panel
+        if guide is not None:
+            guide.clear_scene()
+            for selector in (guide.ios, guide.rim, guide.implant_axis, guide.direction, guide.window):
+                selector.setCurrentNode(None)
+        if self.prosthetic_panel is not None:
+            for selector in self.prosthetic_panel.combos.values():
+                selector.setCurrentNode(None)
+        if self.ios_close_panel is not None and self.ios_close_panel.report_text is not None:
+            self.ios_close_panel.report_text.clear()
 
     def _on_implant_commit(self, pose: Any) -> None:
         if self.session_adapter is not None:
@@ -680,6 +700,110 @@ class ImplantVNShellView:
         bundle = self.session.demo_bundle
         return bundle.disclaimer_vi if bundle is not None else DEMO_DISCLAIMER_VI
 
+    def _pick_clinic_case(self) -> Optional[tuple]:
+        folder = qt.QFileDialog.getExistingDirectory(self.root_widget, "Thư mục chứa một series DICOM CBCT")
+        if not folder:
+            return None
+        ios = qt.QFileDialog.getOpenFileName(self.root_widget, "Lưới IOS cùng ca (mm)", "",
+                                            "IOS (*.stl *.ply *.STL *.PLY)")
+        if not ios:
+            return None
+        return self._pick_clinic_site(folder, ios)
+
+    def _pick_clinic_site(self, folder: str, ios: str) -> Optional[tuple]:
+        dialog = qt.QDialog(self.root_widget)
+        dialog.setObjectName("ivnClinicSite")
+        dialog.setWindowTitle("Xác định hàm của IOS")
+        form = qt.QFormLayout(dialog)
+        jaw, fdi = qt.QComboBox(), qt.QComboBox()
+        jaw.setObjectName("ivnClinicJaw")
+        fdi.setObjectName("ivnClinicFDI")
+        jaw.addItem("Chọn hàm…", None)
+        jaw.addItem("Hàm dưới", "lower")
+        jaw.addItem("Hàm trên", "upper")
+        form.addRow("Hàm của IOS", jaw)
+        form.addRow("FDI (tùy chọn, chưa xác nhận)", fdi)
+        form.addRow(qt.QLabel("Chỉ lưu tại máy. Kiểm tra đúng ca và chiều trái/phải."))
+        buttons = qt.QDialogButtonBox()
+        buttons.setStandardButtons(qt.QDialogButtonBox.Ok | qt.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+
+        def choose_jaw(*_args):
+            selected = jaw.currentData in ("lower", "upper")
+            buttons.button(qt.QDialogButtonBox.Ok).setEnabled(selected)
+            fdi.clear()
+            fdi.addItem("Chưa chọn", None)
+            fdi.setEnabled(selected)
+            if selected:
+                for quadrant in ((3, 4) if jaw.currentData == "lower" else (1, 2)):
+                    for tooth in range(1, 9):
+                        code = 10 * quadrant + tooth
+                        fdi.addItem(str(code), code)
+
+        jaw.currentIndexChanged.connect(choose_jaw)
+        choose_jaw()
+        try:
+            if not dialog.exec_():
+                return None
+            return folder, ios, jaw.currentData, fdi.currentData
+        finally:
+            dialog.deleteLater()
+
+    def open_clinic_case(self) -> None:
+        """Keep the current case intact if selection is cancelled or either input fails QC."""
+        from ..logic.clinic_case_import import ClinicImportError, import_clinic_case
+
+        if self._loading or self._closing or self.session.layers.mode != "clinician":
+            return
+        try:
+            choice = (self.clinic_case_provider or self._pick_clinic_case)()
+            if not choice or self._closing or self.session.layers.mode != "clinician":
+                return
+            bundle = import_clinic_case(*choice)
+        except ClinicImportError as exc:
+            self._set_status(f"Không mở được ca mới. {exc}")
+            return
+        except Exception:
+            self._set_status("Không mở được ca mới. Kiểm tra thư mục DICOM và tệp IOS.")
+            return
+        self.install_clinic_case(bundle)
+
+    def install_clinic_case(self, bundle: Any) -> None:
+        from ..logic.clinic_case_import import validate_clinic_identity
+        from ..logic.view_fit import fit_views
+
+        if self._loading or self._closing or self.session.layers.mode != "clinician":
+            return
+        validate_clinic_identity(bundle)
+        self._loading = True
+        scene = None
+        try:
+            self._before_case_change(opening_clinic=True)
+            scene = self._scene_loader(bundle) if self._scene_loader else None
+            self.session.load_real_bundle(bundle, scene)
+            self.decision_panel.clear()
+            self._bind_session_case()
+            if scene is not None and self._scene_sync is not None:
+                self._scene_sync(scene)
+                fit_views(scene.volume_node, scene.mesh_nodes)
+            self._set_status(f"Đã nạp ca phòng khám. {bundle.disclaimer_vi}")
+        except Exception:
+            # stageBundleScene may already have removed the previous volume.
+            if scene is not None:
+                scene.remove_all()
+            if self.session_panel is not None:
+                self.session_panel.unbind()
+            self.session.close_case()
+            self.decision_panel.clear()
+            self._set_status("Không dựng được cảnh CBCT và IOS. Cần mở lại ca.")
+        finally:
+            self._loading = False
+        self.refresh()
+        if self.chairside is not None and self.session.demo_bundle is bundle:
+            self.chairside.prepare_masks()
+
     def _on_load_demo(self) -> None:
         if self._loading or self._closing or self.session.layers.mode != "clinician":
             return
@@ -688,11 +812,10 @@ class ImplantVNShellView:
             return
         key = self._demo_case_combo.currentData
         self._loading = True
-        if self.chairside is not None:
-            self.chairside.before_load()
         self._set_status(f"Đang nạp ca {str(key).upper()} (~10-20 giây)...")
         loaded = False
         try:
+            self._before_case_change()
             self.demo_loader(key)
             self.decision_panel.clear()  # ca mới: bỏ bảng quyết định của ca cũ
             self._bind_session_case()  # A11-09: lịch sử Hoàn tác mới cho ca vừa nạp
@@ -954,6 +1077,12 @@ class ImplantVNShellView:
         demo = self.session.demo_mode
         is_patient = self.session.layers.mode == "patient_consultation"
         if self.chairside is not None:
+            # The portable session format accepts only phantoms and anonymized samples.
+            # Never relabel local clinic volumes to make them exportable.
+            save = self.session_panel._buttons["save"]
+            clinic = self.session.is_clinic_case()
+            save.setVisible(not clinic)
+            self._load_btn.setText("Nạp ca mẫu đã chọn" if clinic else "Nạp ca đã chọn")
             for widget in (self._case_picker, self._workflow_combo, self._step_stack,
                            self.session_panel.widget, *self._quick_buttons.values()):
                 widget.setEnabled(not is_patient)
@@ -1019,6 +1148,8 @@ class ImplantVNShellView:
             if getattr(self, "_fdi_bundle", None) is not bundle:
                 self._fdi_bundle = bundle
                 confirmed = self.session.real_fdi_confirmed
+                if not confirmed and self.session.is_clinic_case():
+                    confirmed = bundle.meta.get("requested_fdi")
                 self._real_fdi_combo.setCurrentIndex(max(0, self._real_fdi_combo.findData(confirmed)) if confirmed else 0)
             real = bool(getattr(bundle, "fdi_suggestion", None)) and self.session.is_real_case()
             self._real_fdi_box.setVisible(real)
