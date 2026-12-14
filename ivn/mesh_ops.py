@@ -50,6 +50,10 @@ __all__ = [
 # Giới hạn thuật toán (không phải ngưỡng lâm sàng): quy hoạch động tam giác hóa O(n^3) theo độ dài vòng.
 _HOLE_DP_MAX_EDGES = 256
 
+# Relative roundoff budget for cross products after rotation, centering and
+# projection. Multiply by local squared lengths, never by a fixed mm² cutoff.
+_CROSS_ROUNDOFF = 64 * np.finfo(np.float64).eps
+
 
 class MeshOpsError(MeshError):
     """Đầu vào/tham số không hợp lệ hoặc phép xử lý không thể thực hiện an toàn."""
@@ -58,10 +62,10 @@ class MeshOpsError(MeshError):
 # --------------------------------------------------------------------------------------------------
 # Kiểm tra đầu vào
 # --------------------------------------------------------------------------------------------------
-def _check_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
+def _check_mesh(V: Any, F: Any, *, allow_empty_faces: bool = False) -> Tuple[np.ndarray, np.ndarray]:
     raw_v = np.asarray(V)
-    if raw_v.dtype == bool:
-        raise MeshOpsError("V không được có kiểu bool")
+    if raw_v.dtype.kind not in "fiu":
+        raise MeshOpsError("V phải có kiểu số thực hoặc nguyên")
     try:
         v = np.asarray(raw_v, dtype=np.float64)
     except (TypeError, ValueError) as exc:
@@ -73,6 +77,8 @@ def _check_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
     if not np.all(np.isfinite(v)):
         raise MeshOpsError("V chứa NaN hoặc vô cực")
     f = np.asarray(F)
+    if allow_empty_faces and f.shape in ((0,), (0, 3)):
+        return v, np.empty((0, 3), dtype=np.int64)
     if f.ndim != 2 or f.shape[1] != 3:
         raise MeshOpsError(f"F phải là mặt tam giác, shape (M, 3), nhận {f.shape}")
     if len(f) == 0:
@@ -177,6 +183,11 @@ def _pinch_vertices(F: np.ndarray, et: _EdgeTable, n_vertices: int) -> np.ndarra
     return fans > 1
 
 
+def _has_pinch(f: np.ndarray, nv: int) -> bool:
+    """For closed-mesh gates after checking edge incidence and index ranges."""
+    return bool(_pinch_vertices(f, _build_edge_table(f, nv), nv).any())
+
+
 # --------------------------------------------------------------------------------------------------
 # 1. Báo cáo topology
 # --------------------------------------------------------------------------------------------------
@@ -212,6 +223,7 @@ class TopologyReport:
     n_boundary_edges: int
     n_nonmanifold_edges: int  # cạnh có > 2 mặt
     n_inconsistent_edges: int  # cạnh 2 mặt nhưng hai mặt đi cùng chiều (định hướng mâu thuẫn)
+    n_pinch_vertices: int  # nhiều quạt mặt rời nhau tại cùng một đỉnh
     n_nonmanifold_vertices: int  # đỉnh thắt hoặc nằm trên cạnh non-manifold
     n_components: int  # theo mặt chung cạnh
     component_face_counts: np.ndarray
@@ -354,6 +366,7 @@ def mesh_topology_report(V: Any, F: Any, *, area_tol_mm2: float = 0.0) -> Topolo
         n_boundary_edges=n_boundary,
         n_nonmanifold_edges=n_nm_edges,
         n_inconsistent_edges=n_incons,
+        n_pinch_vertices=int(pinch.sum()),
         n_nonmanifold_vertices=n_nm_verts,
         n_components=ncomp,
         component_face_counts=comp_faces,
@@ -693,6 +706,7 @@ def _min_area_triangulation(
     n = len(loop)
     inf = np.inf
     cost = np.full((n, n), inf)
+    min_area = np.full_like(cost, inf)
     split = np.full((n, n), -1, dtype=np.int64)
     for i in range(n - 1):
         cost[i, i + 1] = 0.0
@@ -704,11 +718,20 @@ def _min_area_triangulation(
                 if (min(a, b), max(a, b)) in forbidden:
                     continue
             ks = np.arange(i + 1, j)
-            tri = 0.5 * np.linalg.norm(np.cross(pts[ks] - pts[i], pts[j] - pts[i]), axis=1)
-            tri = np.where(tri > 0.0, tri, inf)
+            u, w = pts[ks] - pts[i], pts[j] - pts[i]
+            tri = 0.5 * np.linalg.norm(np.cross(u, w), axis=1)
+            scale2 = np.maximum(np.sum(u*u, axis=1), np.sum((u-w)**2, axis=1))
+            scale2 = np.maximum(scale2, w @ w)
+            tri = np.where(2 * tri > _CROSS_ROUNDOFF * scale2, tri, inf)
             tot = cost[i, ks] + cost[ks, j] + tri
             m = int(np.argmin(tot))
             if np.isfinite(tot[m]):
+                # Planar triangulations tie in total area. Avoid slivers by
+                # maximizing the smallest triangle among numerical ties.
+                weakest = np.minimum(tri, np.minimum(min_area[i, ks], min_area[ks, j]))
+                tied = tot <= tot[m] * (1 + _CROSS_ROUNDOFF)
+                m = int(np.argmax(np.where(tied, weakest, -1.0)))
+                min_area[i, j] = weakest[m]
                 cost[i, j] = tot[m]
                 split[i, j] = ks[m]
     if not np.isfinite(cost[0, n - 1]):
@@ -735,6 +758,8 @@ def fill_small_holes(V: Any, F: Any, *, max_boundary_edges: int) -> HoleFillResu
     mesh định hướng mâu thuẫn, không có tam giác hóa hợp lệ) được giữ nguyên và ghi vào ``skipped`` kèm lý do.
     Mặt vá nằm cuối ``faces`` và được đánh dấu trong ``new_face_mask``.
     """
+    from ivn.mesh_selfint import self_intersections
+
     mb = _require_pos_int("max_boundary_edges", max_boundary_edges, minimum=3)
     if mb > _HOLE_DP_MAX_EDGES:
         raise MeshOpsError(f"max_boundary_edges tối đa {_HOLE_DP_MAX_EDGES} (giới hạn quy hoạch động O(n^3))")
@@ -745,6 +770,7 @@ def fill_small_holes(V: Any, F: Any, *, max_boundary_edges: int) -> HoleFillResu
     et = _build_edge_table(f, nv)
     forbidden = {(int(a), int(b)) for a, b in et.unique_edges()}
     loops = _trace_boundary_loops(v, et)
+    pinch = _pinch_vertices(f, et, nv)
     filled: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
     new_faces: List[Tuple[int, int, int]] = []
@@ -760,7 +786,7 @@ def fill_small_holes(V: Any, F: Any, *, max_boundary_edges: int) -> HoleFillResu
         if not lp.closed:
             skipped.append({**info, "reason": "vòng biên không khép kín (định hướng mâu thuẫn hoặc non-manifold)"})
             continue
-        if not lp.simple:
+        if not lp.simple or pinch[lp.vertices].any():
             skipped.append({**info, "reason": "vòng biên có đỉnh lặp/thắt (không xác định duy nhất)"})
             continue
         if inconsistent:
@@ -775,6 +801,11 @@ def fill_small_holes(V: Any, F: Any, *, max_boundary_edges: int) -> HoleFillResu
             skipped.append({**info, "reason": "không có tam giác hóa hợp lệ (đường chéo trùng cạnh có sẵn hoặc suy biến)"})
             continue
         patch = [(int(loop[i]), int(loop[j]), int(loop[k])) for (i, j, k) in tris]
+        trial = np.vstack((f, new_faces + patch))
+        ids = np.arange(len(trial) - len(patch), len(trial))
+        if self_intersections(v, trial, query=ids, check_patch=True)[0]:
+            skipped.append({**info, "reason": "mặt vá tự cắt hoặc chồng đồng phẳng"})
+            continue
         for a, b, c in patch:
             for p, q in ((a, b), (b, c), (c, a)):
                 forbidden.add((min(p, q), max(p, q)))

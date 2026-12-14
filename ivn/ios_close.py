@@ -7,8 +7,8 @@ Nguồn phương pháp (``method_source``): bằng chứng BSR chỉ ở mức n
 (xem docs/research/A11-07_ios_close.md): BSR có "Holes Closing Tool" (đóng từng lỗ / tất cả, lỗ tính theo
 "Hole Diameter" do người dùng nhập, bước "Clean and smooth boundary"; lỗi "Failed to close all holes").
 Bản này làm sát luồng đó: lỗ có đường kính <= ``max_hole_diameter_mm`` được vá
-(``vtkFillHolesFilter`` khi có VTK; quạt đỉnh trọng tâm bằng numpy khi không), vòng biên lớn hơn (đáy cắt của
-hàm quét) đóng bằng đùn đáy ``base_extrusion_depth_mm`` + nắp quạt. Phần đùn đáy là phương án IVN (không có
+(``vtkFillHolesFilter`` khi chọn VTK; NumPy dùng quạt nếu trọng tâm thấy toàn bộ biên, nếu không thì cắt tai), vòng biên lớn hơn (đáy cắt của
+hàm quét) đóng bằng đùn đáy ``base_extrusion_depth_mm`` + nắp cắt tai. Phần đùn đáy là phương án IVN (không có
 bằng chứng BSR).
 
 Tham số: tất cả bắt buộc (:class:`IOSCloseParams`), không có ngưỡng lâm sàng ngầm. Fail closed
@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ivn.mesh_qc import MeshError
+from ivn.mesh_ops import _CROSS_ROUNDOFF, _has_pinch
 from ivn.mesh_selfint import _candidate_pairs, self_intersections
 
 STATUS = "ESTIMATED"
@@ -306,6 +307,38 @@ def _fan_fill(v: np.ndarray, f: np.ndarray, loops: List[np.ndarray]) -> Tuple[np
     return v, f
 
 
+def _fill_small_loops(v, f, loops):
+    """Use a centroid fan when the projected centroid sees every rim edge."""
+    fans, ears = [], []
+    for loop in loops:
+        pts = v[loop]
+        p = pts - pts.mean(axis=0)
+        edges = np.roll(p, -1, axis=0) - p
+        fan_normals = np.cross(p, edges)
+        area = fan_normals.sum(axis=0)
+        length = np.linalg.norm(area)
+        if not length:
+            raise IOSCloseError("vòng vá suy biến hoặc tự cắt")
+        normal = area / length
+        xy = p @ np.column_stack(_plane_axes(normal))
+        if _polygon_crossings(xy):
+            raise IOSCloseError("vòng vá tự cắt khi chiếu")
+        # A strictly positive signed area puts the centroid inside every
+        # edge half-plane. Local turns on subdivided straight edges can
+        # change sign under translation without invalidating this fan.
+        if np.all(fan_normals @ normal > 0):
+            fans.append(loop)
+        else:
+            patch = loop[triangulate_polygon(xy)]
+            a, b, c = v[patch].transpose(1, 0, 2)
+            if np.any(np.cross(b - a, c - a) @ area <= 0):
+                raise IOSCloseError("tam giác vá suy biến hoặc đảo hướng")
+            ears.append(patch)
+    if ears:
+        f = np.vstack([f] + ears)
+    return _fan_fill(v, f, fans)
+
+
 def _vtk_fill(v: np.ndarray, f: np.ndarray, hole_size_mm: float) -> Tuple[np.ndarray, np.ndarray]:
     from vtkmodules.vtkCommonCore import vtkPoints
     from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
@@ -413,10 +446,12 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
     nxt = (np.arange(n) + 1) % n
     alive = np.ones(n, dtype=bool)
 
-    def cross3(a: int, b: int, c: int) -> float:
-        return float((p[b, 0] - p[a, 0]) * (p[c, 1] - p[a, 1]) - (p[b, 1] - p[a, 1]) * (p[c, 0] - p[a, 0]))
+    def nonconvex(a: int, b: int, c: int) -> bool:
+        x, y = p[b, 0] - p[a, 0], p[b, 1] - p[a, 1]
+        u, w = p[c, 0] - p[b, 0], p[c, 1] - p[b, 1]
+        return x * w - y * u <= _CROSS_ROUNDOFF * max(x*x + y*y, u*u + w*w)
 
-    refl = np.array([cross3(prv[i], i, nxt[i]) <= 0.0 for i in range(n)])
+    refl = np.array([nonconvex(prv[i], i, nxt[i]) for i in range(n)])
     out: List[Tuple[int, int, int]] = []
     rem = n
     i = 0
@@ -438,7 +473,10 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
                 d1 = (p[i, 0] - p[a, 0]) * (q[:, 1] - p[a, 1]) - (p[i, 1] - p[a, 1]) * (q[:, 0] - p[a, 0])
                 d2 = (p[c, 0] - p[i, 0]) * (q[:, 1] - p[i, 1]) - (p[c, 1] - p[i, 1]) * (q[:, 0] - p[i, 0])
                 d3 = (p[a, 0] - p[c, 0]) * (q[:, 1] - p[c, 1]) - (p[a, 1] - p[c, 1]) * (q[:, 0] - p[c, 0])
-                if np.any((d1 > 0) & (d2 > 0) & (d3 > 0)):
+                # A reflex vertex on the proposed diagonal also blocks the ear.
+                # Coincident copies of bridge endpoints were excluded above.
+                tol = _CROSS_ROUNDOFF * max(np.sum((p[j] - p[k])**2) for j, k in ((a, i), (i, c), (c, a)))
+                if np.any((d1 >= -tol) & (d2 >= -tol) & (d3 >= -tol)):
                     ear = False
         if ear:
             out.append((a, i, c))
@@ -446,7 +484,7 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
             nxt[a], prv[c] = c, a
             rem -= 1
             for k in (a, c):
-                refl[k] = cross3(int(prv[k]), k, int(nxt[k])) <= 0.0
+                refl[k] = nonconvex(int(prv[k]), k, int(nxt[k]))
             i = c
             stall = 0
         else:
@@ -455,6 +493,8 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
             if stall > rem + 1:
                 raise IOSCloseError("cắt tai thất bại: đa giác nắp không đơn giản")
     a = int(np.flatnonzero(alive)[0])
+    if nonconvex(a, int(nxt[a]), int(nxt[nxt[a]])):
+        raise IOSCloseError("tam giác cuối của nắp suy biến hoặc đảo hướng")
     out.append((a, int(nxt[a]), int(nxt[nxt[a]])))
     return np.asarray(out, dtype=np.int64)
 
@@ -965,6 +1005,8 @@ def _validate_closed(v: np.ndarray, f: np.ndarray) -> Tuple[int, float]:
     d = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
     if not np.all(np.isin(d[:, 1] * nv + d[:, 0], k)):
         raise IOSCloseError("kết quả vẫn còn cạnh biên (không kín)")
+    if _has_pinch(f, nv):
+        raise IOSCloseError("kết quả có đỉnh thắt (non-manifold vertex)")
     used = np.unique(f).shape[0]
     chi = int(used - k.shape[0] // 2 + f.shape[0])
     a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
@@ -1075,6 +1117,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
     if params.backend == "vtk" and not use_vtk:
         raise IOSCloseError("backend='vtk' nhưng VTK không import được")
     if small:
+        start_small = len(f)
         done = False
         if use_vtk:
             try:
@@ -1082,7 +1125,7 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
                 if v2.shape[0] == nv0 and np.unique(_dir_edges(f2, nv0)).shape[0] == 3 * f2.shape[0]:
                     rest = [lp for lp in boundary_loops(f2, nv0) if _loop_diameter(v2, lp) <= params.max_hole_diameter_mm]
                     if rest:
-                        v2, f2 = _fan_fill(v2, f2, rest)
+                        v2, f2 = _fill_small_loops(v2, f2, rest)
                     v, f, done = v2, f2, True
                     backend_used = "vtk"
             except IOSCloseError:
@@ -1092,8 +1135,18 @@ def close_open_scan(V: Any, F: Any, *, params: IOSCloseParams, crop_roi: Optiona
             if not done and params.backend == "vtk":
                 raise IOSCloseError("vtkFillHolesFilter không cho kết quả hợp lệ")
         if not done:
-            v, f = _fan_fill(v, f, small)
+            v, f = _fill_small_loops(v, f, small)
             backend_used = "numpy"
+
+        if params.check_self_intersections and len(f) > start_small:
+            # Include the original faces incident on the rim. After float32
+            # rounding two walls can intersect even when the cap is clear.
+            # This local validity check is separate from counting new pairs.
+            patch_vertices = np.zeros(len(v), dtype=bool)
+            patch_vertices[f[start_small:]] = True
+            ids = np.flatnonzero(patch_vertices[f].any(axis=1))
+            if self_intersections(v, f, query=ids, check_patch=True)[0]:
+                raise IOSCloseError("mặt vá lỗ nhỏ hoặc mặt sát biên tự cắt hoặc chồng đồng phẳng")
 
     n_extruded = 0
     smooth_used = 0
