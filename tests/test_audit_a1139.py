@@ -1,6 +1,6 @@
 """AUDIT-39: thanh tra độc lập A11-39 (RESEARCH ONLY, dữ liệu tổng hợp, CBCT_LPS mm).
 
-``xfail(strict=True)`` = phát hiện P3 trong docs/audit/AUDIT_A11_39.md; gỡ marker khi đã sửa.
+P3-1 trong docs/audit/AUDIT_A11_39.md đã sửa ở V2-02.
 """
 import numpy as np
 import pytest
@@ -64,8 +64,6 @@ def test_cornered_margin_clicks_all_round_never_return_a_wrong_loop(kind, amount
     assert accepted >= 8
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="P3 (có từ A11-38): bậc 0,205 mm tại đỉnh đáy cao nhất, không có dải chuyển tiếp")
 def test_tilted_base_correction_leaves_no_ledge():
     v, f, _ = _flat_solid(tilt=0.3)
     result = _resolve(v, f, 5 * 0.3 + 0.8, 4.8)

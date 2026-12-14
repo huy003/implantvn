@@ -16,13 +16,17 @@ from scipy.spatial import cKDTree
 from .crown import (
     CrownError,
     _MeshQueryAccel,
+    _ZERO_DIST_EPS,
     _max_penetration_bnb,
+    _overlaps,
+    _surface_distance_mm,
     _validate_closed_outward_mesh,
     _unit_direction,
     required_thickness,
 )
 from .crown_tibase import CrownTiBaseResult
 from .mesh_offset import validate_closed_mesh
+from .mesh_ops import mesh_topology_report
 from .mesh_qc import MeshError, check_mesh
 
 
@@ -88,6 +92,7 @@ class ContactAudit:
     noise_samples: int
     max_penetration_mm: float
     deep_penetration: bool
+    measurement: MeshContact
 
 
 @dataclass(frozen=True)
@@ -210,16 +215,94 @@ def _surface_sample(mesh, count, seed):
     return (1 - radius) * mesh.v0[ids] + radius * ((1 - fraction) * mesh.v1[ids] + fraction * mesh.v2[ids])
 
 
-def _contact_audit(crown, other, points, distances, band, config):
-    contacts = points[_in_band(distances, band)]
-    clusters, noise = _cluster(contacts, config)
+@dataclass(frozen=True)
+class MeshContact:
+    """Per-label query. Unsigned surface distance survives loss of solid sign."""
+    status: str
+    compute_contact: bool | None
+    half_offset_mm: float | None = None
+    surface_distance_mm: float | None = None
+    signed_clearance_mm: float | None = None
+    max_penetration_mm: float | None = None
+    offset_clearance_mm: float | None = None
+
+
+def _penetration_mm(crown, other):
     depth = 0.0
     if np.all(np.maximum(crown.bbox_min, other.bbox_min) < np.minimum(crown.bbox_max, other.bbox_max)):
         depth, _, _ = _max_penetration_bnb(crown, other)
         depth, _, _ = _max_penetration_bnb(other, crown, initial_depth=depth)
     if not np.isfinite(depth):
         raise CrownEvalError("mesh penetration is unavailable")
-    return ContactAudit(len(contacts), clusters, noise, depth, depth > config.max_penetration_mm)
+    return depth
+
+
+def _contact_surface(mesh, name):
+    try:
+        v, f = mesh
+        v, f = _points(v, name), np.asarray(f)
+        report = mesh_topology_report(v, f)
+        if not check_mesh(v, f)["ok"] or report.n_nonmanifold_vertices or not report.is_oriented:
+            raise CrownEvalError(f"Invalid {name} surface")
+    except (TypeError, ValueError, MeshError) as exc:
+        raise CrownEvalError(f"Invalid {name} surface") from exc
+    if report.is_watertight:
+        return _mesh_query((v, f), name), True
+    return _MeshQueryAccel(v, f.astype(np.int64)), False
+
+
+def _measure_pair(crown, other, offset, *, solid=True):
+    distance = _surface_distance_mm(crown, other)
+    if not solid:
+        return MeshContact("OPEN_SURFACE", True, offset / 2, distance)
+    depth = _penetration_mm(crown, other)
+    if not depth:
+        try:
+            overlap = _overlaps(crown, other, ())
+        except CrownError as exc:
+            raise CrownEvalError(str(exc)) from exc
+        if overlap:
+            raise CrownEvalError("Overlap with indeterminate penetration depth")
+    gap = -depth if depth else distance
+    return MeshContact("MEASURED", True, offset / 2, distance, gap, depth, gap - offset)
+
+
+def measure_mesh_contacts(crown_mesh, meshes, *, compute_contact, offset_mm):
+    """Measure one or two requested labels without treating flags as distances.
+
+    CAD 1801726e0 separates lookup success from the flag. CAD 18024b3b0
+    assigns half the offset per object. Here offset clearance is the scalar
+    budget left over, never a measurement on a remeshed or convexified hull.
+    BVH tests triangle crossings before vertex/face and edge/edge distances.
+    Open surfaces have no signed depth. Neither input is modified.
+    """
+    offset = _number(offset_mm, "offset_mm")
+    if offset < 0 or not isinstance(meshes, Mapping) or not isinstance(compute_contact, Mapping) or not (
+            1 <= len(compute_contact) <= 2):
+        raise CrownEvalError("Expected one or two label flags and a nonnegative offset")
+    crown, solid = _contact_surface(crown_mesh, "crown")
+    result = {}
+    for key, enabled in compute_contact.items():
+        if not isinstance(enabled, (bool, np.bool_)):
+            raise CrownEvalError("ComputeContact must be boolean")
+        valid = ((isinstance(key, str) and key.strip()) or
+                 (isinstance(key, Integral) and not isinstance(key, (bool, np.bool_)) and key >= 0))
+        if not valid or key not in meshes:
+            result[key] = MeshContact("MISSING_ID", None)
+        elif not enabled:
+            result[key] = MeshContact("DISABLED", False)
+        else:
+            other, closed = _contact_surface(meshes[key], "neighbour")
+            result[key] = _measure_pair(crown, other, offset, solid=solid and closed)
+    return result
+
+
+def _contact_audit(crown, other, points, distances, band, config):
+    contacts = points[_in_band(distances, band)]
+    clusters, noise = _cluster(contacts, config)
+    measurement = _measure_pair(crown, other, 0.0)
+    depth = measurement.max_penetration_mm
+    return ContactAudit(len(contacts), clusters, noise, depth, depth > config.max_penetration_mm, measurement)
 
 
 def evaluate_crown_contacts(crown_mesh, opposing_mesh, adjacent_meshes, *,
@@ -337,6 +420,11 @@ def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEv
     _require_config(config)
     points = _points(inner_wall_lps, "inner wall")
     outer = _mesh_query(outer_envelope_mesh, "outer envelope")
+    return _sample_wall(points, outer, config, profile)
+
+
+def _sample_wall(points, outer, config, profile, *, bottom_faces=0):
+    """Measure against the exterior while retaining closed-solid checks for bulk samples."""
     priority = None
     if profile is not None:
         if not isinstance(profile, ThicknessProfile):
@@ -351,7 +439,74 @@ def audit_wall_thickness(inner_wall_lps, outer_envelope_mesh, *, config: CrownEv
     signed = _array(signed, "wall distances", 1)
     if np.any(signed > 0):
         raise CrownEvalError("inner wall samples leave the outer envelope")
+    normals = outer.unit_normals[triangles].copy()
+    if bottom_faces:
+        # stitch_cervical_band emits the fixed bottom, outer patch, then band.
+        # Only samples verified on the intaglio may omit the bottom itself.
+        # Samples strictly inside the material still see all its boundaries.
+        on_bottom = (triangles < bottom_faces) & (signed == 0)
+        if on_bottom.any():
+            exterior = _MeshQueryAccel(outer.vertices, outer.faces[bottom_faces:])
+            distances, _, ids = exterior.closest_points_with_tri(
+                points[on_bottom], tie_priority=priority[bottom_faces:])
+            distances = _array(distances, "joined exterior distances", 1)
+            signed[on_bottom] = -np.where(distances <= _ZERO_DIST_EPS, 0.0, distances)
+            normals[on_bottom] = exterior.unit_normals[ids]
     required = config.min_wall_mm
     if profile is not None:
-        required = np.maximum(required, profile.targets(points, outer.unit_normals[triangles]))
+        required = np.maximum(required, profile.targets(points, normals))
     return WallThicknessAudit(float((-signed).min()), bool(np.any(-signed < required)))
+
+
+@dataclass(frozen=True)
+class JoinAudit:
+    strip_faces: int
+    reference_to_rim_mm: float
+    rim_to_reference_mm: float
+    min_sampled_wall_mm: float
+    max_penetration_mm: float
+    euler: int
+    volume_mm3: float
+
+
+def audit_cervical_join(mesh, rim, strip_faces, contexts, settings):
+    """Recheck the actual joined envelope, including the new triangles.
+
+    Both directed seal measurements use vertices and edge midpoints against
+    the opposite closed polyline. These are sampled maxima, not continuous
+    Hausdorff bounds. Inner wall samples exclude intentional rim openings.
+    """
+    def directed(source, target):
+        points = np.vstack((source, (source + np.roll(source, 1, axis=0)) / 2))
+        best = np.full(len(points), np.inf)
+        for p, q in zip(target, np.roll(target, -1, axis=0)):
+            edge = q - p
+            if edge @ edge <= 0:
+                raise CrownEvalError("Degenerate rim")
+            delta = points - p
+            t = np.clip((delta @ edge) / (edge @ edge), 0, 1)
+            best = np.minimum(best, np.linalg.norm(delta - t[:, None] * edge, axis=1))
+        return float(_array(best, "rim distances", 1).max())
+
+    reference = _points(settings.profile.margin_lps, "original margin")
+    forward, reverse = directed(reference, rim), directed(rim, reference)
+    if max(forward, reverse) > settings.config.max_margin_gap_mm:
+        raise CrownEvalError("Joined margin exceeds seal limit")
+    joined = _mesh_query(mesh, "joined crown")
+    wall = _sample_wall(_points(settings.inner_wall_lps, "inner wall"), joined,
+                        settings.config, settings.profile, bottom_faces=len(settings.cervical_join.bottom_faces))
+    if wall.below_minimum:
+        raise CrownEvalError("Insufficient wall after join")
+    depths = []
+    for other in contexts:
+        depth = _penetration_mm(joined, other)
+        if depth > 0 or _overlaps(joined, other, ()):
+            raise CrownEvalError("Penetration after join")
+        depths.append(depth)
+    if not depths:
+        raise CrownEvalError("Missing contact context after join")
+    report = mesh_topology_report(*mesh)
+    if not report.is_closed_manifold or report.n_components != 1:
+        raise CrownEvalError("Non-manifold joined crown")
+    return JoinAudit(strip_faces, forward, reverse, wall.min_sampled_wall_mm, max(depths),
+                     report.euler_characteristic, report.signed_volume)

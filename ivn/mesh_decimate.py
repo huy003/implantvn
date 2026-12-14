@@ -23,6 +23,7 @@ from typing import Any, Optional
 import numpy as np
 
 from ivn.mesh_qc import MeshError
+from ivn.mesh_ops import mesh_topology_report
 
 __all__ = ["MeshDecimateError", "DecimateResult", "decimate_quadric"]
 
@@ -42,6 +43,8 @@ class DecimateResult:
     faces_after: int
     n_collapses: int
     max_collapse_error_mm: float   # sqrt(quadric cost) lớn nhất đã chấp nhận
+    euler: int
+    volume_mm3: float
     stopped_by: str                # "target" | "error_bound" | "no_valid_collapse"
 
 
@@ -112,11 +115,19 @@ def decimate_quadric(
         raise MeshDecimateError("vertices chứa NaN/Inf")
     if f.min() < 0 or f.max() >= v.shape[0]:
         raise MeshDecimateError("chỉ số mặt ngoài phạm vi")
+    # Stabilize floating-point accumulation and heap tie breaks under
+    # vertex, face and cyclic corner permutations. Remap protected IDs too.
+    order = np.lexsort(v.T[::-1])
+    v = v[order]
+    f = np.argsort(order)[f]
+    f = np.take_along_axis(f, (np.argmin(f, axis=1)[:, None] + np.arange(3)) % 3, axis=1)
+    f = f[np.lexsort(f.T[::-1])]
+    before = mesh_topology_report(v, f)
+    if (not before.is_closed_manifold or before.n_zero_area_faces or before.n_duplicate_vertices
+            or not np.isfinite(before.signed_volume) or before.signed_volume == 0):
+        raise MeshDecimateError("Decimate input: expected a closed oriented manifold")
     nv, nf0 = v.shape[0], f.shape[0]
     e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
-    dkey = e[:, 0] * nv + e[:, 1]
-    if np.unique(dkey).shape[0] != dkey.shape[0] or not np.all(np.isin(e[:, 1] * nv + e[:, 0], dkey)):
-        raise MeshDecimateError("mesh phải kín, đa tạp, định hướng nhất quán")
     prot = np.zeros(nv, dtype=bool)
     if protected_vertices is not None:
         pv = np.asarray(protected_vertices)
@@ -125,6 +136,7 @@ def decimate_quadric(
                 raise MeshDecimateError("protected_vertices: chỉ số nguyên trong phạm vi")
             prot[pv.astype(np.int64)] = True
 
+    prot = prot[order]
     K, _, _ = _plane_quadrics(v, f)
     Q = np.zeros((nv, 4, 4))
     for k in range(3):
@@ -205,7 +217,11 @@ def decimate_quadric(
         for fi in both:
             opp.update(y for y in tri[fi] if y != a and y != b)
         na, nb = nbrs(a), nbrs(b)
+        # In a tetrahedron the opposite edge is also shared by both
+        # links. Collapsing would leave two coincident triangles.
         if (na & nb) != opp:
+            continue
+        if all(any(opp.issubset(tri[fi]) for fi in fan - both) for fan in (fa, fb)):
             continue
         ok = True
         pa, pb_, pp = vl[a], vl[b], (float(pos[0]), float(pos[1]), float(pos[2]))
@@ -263,7 +279,15 @@ def decimate_quadric(
     used = np.unique(nf)
     remap = np.full(nv, -1, dtype=np.int64)
     remap[used] = np.arange(used.shape[0])
+    after = mesh_topology_report(v[used], remap[nf])
+    if (not after.is_closed_manifold or after.n_zero_area_faces or after.n_duplicate_vertices
+            or after.euler_characteristic != before.euler_characteristic
+            or after.n_components != before.n_components or not np.isfinite(after.signed_volume)
+            or before.signed_volume * after.signed_volume <= 0):
+        raise MeshDecimateError("Decimate output: invalid topology or volume")
     return DecimateResult(
+        euler=after.euler_characteristic,
+        volume_mm3=after.signed_volume,
         vertices=v[used].copy(),
         faces=remap[nf],
         faces_before=nf0,

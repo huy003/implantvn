@@ -38,8 +38,9 @@ from __future__ import annotations
 
 import os
 import typing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
+from itertools import chain
 from pathlib import PurePath
 from typing import Any
 
@@ -53,7 +54,8 @@ from ivn.mesh_io import MeshIOError, load_mesh
 from ivn.mesh_qc import MeshError, check_mesh, check_units
 
 if typing.TYPE_CHECKING:
-    from .crown_eval import CrownEvalConfig, ThicknessProfile
+    from .crown_eval import CrownEvalConfig, ThicknessProfile, JoinAudit
+    from .crown_bottom import CervicalJoin
 
 # Internal numerical/structural constants (NOT clinical thresholds; underscore-prefixed).
 _VALID_PERMANENT_FDI = frozenset(
@@ -78,6 +80,7 @@ _CONTACT_SUBDIV_MAX_DEPTH = 12
 _CONTACT_MAX_ACTIVE_TRIS = 32768
 _CONTACT_MIN_LEAF_AREA_MM2 = 1e-6
 _PAIR_BATCH_TARGET = 200000
+_BOUNDARY_PAIR_LIMIT = 32  # At most nine edge axes per candidate triangle pair.
 
 
 class CrownError(Exception):
@@ -1139,9 +1142,17 @@ def _max_penetration_bnb(
 
         return surv_tris, ub, surv_dep
 
+    # The distance from an interior point to any supporting box plane of
+    # dst bounds its depth from above. A measured witness can exhaust that
+    # bound on shallow contacts, avoiding subdivision of an entire plateau.
+    # Never use a box estimate in place of a positive distance measurement.
+    box_bound = np.minimum(src.bbox_max - dst.bbox_min, dst.bbox_max - src.bbox_min).min()
+    if best_depth > 0 and best_depth + _ZERO_DIST_EPS >= box_bound:
+        return best_depth, best_src_pt, best_dst_pt
+
     # Seed from exact vertices of src inside dst AABB (immediately hits vertex peaks).
     _update_from_points(src.used_vertices)
-    if stop_on_contact and best_depth > 0:
+    if best_depth > 0 and (stop_on_contact or best_depth + _ZERO_DIST_EPS >= box_bound):
         return best_depth, best_src_pt, best_dst_pt
 
     # Conservative exact filter: triangles whose AABB cannot touch dst AABB have zero interior points.
@@ -1378,18 +1389,8 @@ def _compute_contact_area_mm2(
     return float(min(max(area_acc, 0.0), total_crown_area))
 
 
-def _compute_contact_validated(
-    crown_v: np.ndarray,
-    crown_f: np.ndarray,
-    other_v: np.ndarray,
-    other_f: np.ndarray,
-    tol: float,
-) -> ContactResult:
-    """Core two-sided signed distance + contact area on already-validated closed outward meshes."""
-    accel_a = _MeshQueryAccel(crown_v, crown_f)
-    accel_b = _MeshQueryAccel(other_v, other_f)
-
-    # 1. Exact two-sided unsigned surface-to-surface distance:
+def _closest_features(accel_a, accel_b):
+    """Closest vertex/face or edge/edge pair (crossing interiors handled separately)."""
     #    min(V_A -> F_B, V_B -> F_A, E_A <-> E_B).
     d_ab, proj_b_from_a = accel_b.closest_points(accel_a.used_vertices)
     idx_ab = int(np.argmin(d_ab))
@@ -1411,6 +1412,32 @@ def _compute_contact_validated(
             best_dist = edge_dist
             best_crown_pt = edge_pa
             best_other_pt = edge_pb
+
+    return best_dist, best_crown_pt, best_other_pt
+
+
+def _surface_distance_mm(a, b):
+    """Unsigned triangle separation, including edge-through-face on open meshes."""
+    if _surface_crossing(a, b, include_touch=True):
+        return 0.0
+    distance, _, _ = _closest_features(a, b)
+    if not np.isfinite(distance):
+        raise CrownError("Nonfinite surface separation")
+    return 0.0 if distance <= _ZERO_DIST_EPS else distance
+
+
+def _compute_contact_validated(
+    crown_v: np.ndarray,
+    crown_f: np.ndarray,
+    other_v: np.ndarray,
+    other_f: np.ndarray,
+    tol: float,
+) -> ContactResult:
+    """Core two-sided signed distance + contact area on already-validated closed outward meshes."""
+    accel_a = _MeshQueryAccel(crown_v, crown_f)
+    accel_b = _MeshQueryAccel(other_v, other_f)
+
+    best_dist, best_crown_pt, best_other_pt = _closest_features(accel_a, accel_b)
 
     # 2. Exact two-sided SE(3)-invariant penetration depth via 1-Lipschitz triangle BnB.
     ov_min = np.maximum(accel_a.bbox_min, accel_b.bbox_min)
@@ -1693,6 +1720,7 @@ class CollisionSettings:
     max_iterations: int = 1000
     max_move_mm: float = 1.0
     max_shrink_fraction: float = 0.1
+    cervical_join: CervicalJoin | None = None
 
 
 @dataclass(frozen=True)
@@ -1705,8 +1733,14 @@ class CollisionResult:
     translation_mm: float = 0.0
     shrink_fraction: float = 0.0
     max_displacement_mm: float = 0.0
-    # Tracked profile, or a conservative bound on the estimated collar.
+    # Tracked profile or conservative collar bound. After a topology
+    # change include both sampled distances to the fixed reference rim.
     max_margin_displacement_mm: float = 0.0
+    # Decomposition on the original vertices, before any remeshing.
+    rigid_pose_lps: np.ndarray | None = None
+    local_deformation_lps: np.ndarray | None = None
+    original_margin_lps: np.ndarray | None = None
+    join_audit: JoinAudit | None = None
 
 
 def _unit_direction(value, name):
@@ -1763,15 +1797,16 @@ def _box_pairs(a, b):
             stack.append((i, j, u[start:start + _PAIR_BATCH_TARGET], v[start:start + _PAIR_BATCH_TARGET]))
 
 
-def _coplanar_overlap(ta, tb, na, nb):
-    """Strict area overlap on the common plane, excluding a shared edge or vertex."""
+def _coplanar_overlap(ta, tb, na, nb, *, include_touch=False):
+    """Separating-edge test on the common plane."""
     overlap = np.ones(len(ta), dtype=bool)
     for src, dst, normals in ((ta, tb, na), (tb, ta, nb)):
         for k in range(3):
             edge = src[:, (k + 1) % 3] - src[:, k]
             inward = np.cross(normals, edge)
             offset = np.einsum("ijk,ik->ij", dst - src[:, k:k + 1], inward)
-            overlap &= offset.max(axis=1) > _ZERO_DIST_EPS * np.linalg.norm(edge, axis=1)
+            eps = _ZERO_DIST_EPS * np.linalg.norm(edge, axis=1)
+            overlap &= offset.max(axis=1) >= -eps if include_touch else offset.max(axis=1) > eps
     return overlap
 
 
@@ -1780,13 +1815,24 @@ class _BoundaryFaces:
     first: np.ndarray
     second: np.ndarray
     patch_axis: np.ndarray | None = None
+    pairs: list[tuple[int, int]] = field(default_factory=list)
 
 
-def _surface_crossing(a, b, boundary=None):
-    """True for proven overlap, False for disjoint surfaces, None for boundary candidates."""
+def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indices=False):
+    """True for proven overlap, False for disjoint surfaces, None for boundary candidates.
+
+    For a stitched mesh allow only the common simplex of incident triangles.
+    Both query objects must use the same vertex table in this mode.
+    """
     ambiguous = False
     eps = _ZERO_DIST_EPS
     for i, j in _box_pairs(a, b):
+        if shared_indices:
+            shared = (a.faces[i, :, None] == b.faces[j, None, :]).sum(axis=(1, 2))
+            # The band is queried against the whole mesh, including itself.
+            i, j, shared = i[shared < 3], j[shared < 3], shared[shared < 3]
+            if not len(i):
+                continue
         ta, tb = a.vertices[a.faces[i]], b.vertices[b.faces[j]]
         na, nb = a.unit_normals[i], b.unit_normals[j]
         da = np.einsum("ijk,ik->ij", ta - tb[:, :1], nb)
@@ -1801,8 +1847,13 @@ def _surface_crossing(a, b, boundary=None):
         flat = np.flatnonzero(possible & (norm <= eps) & (np.abs(da).max(axis=1) <= eps)
                               & (np.abs(db).max(axis=1) <= eps))
         if len(flat):
+            if include_touch:
+                unrelated = flat[shared[flat] == 0] if shared_indices else flat
+                if len(unrelated) and _coplanar_overlap(
+                        ta[unrelated], tb[unrelated], na[unrelated], nb[unrelated], include_touch=True).any():
+                    return True
             patch = flat[_coplanar_overlap(ta[flat], tb[flat], na[flat], nb[flat])]
-            if len(patch) and np.any(np.einsum("ij,ij->i", na[patch], nb[patch]) > 0):
+            if len(patch) and (include_touch or np.any(np.einsum("ij,ij->i", na[patch], nb[patch]) > 0)):
                 return True
             if boundary is not None:
                 # An opposing plane can support edge contacts too. Prefer a
@@ -1815,20 +1866,33 @@ def _surface_crossing(a, b, boundary=None):
                         boundary.patch_axis = na[opposed[0]].copy()
         if not possible.any():
             continue
-        cut = possible & (norm > _SURFACE_EPS)
+        cut = possible & (norm > (eps if include_touch else _SURFACE_EPS))
         if cut.any():
             line = direction[cut] / norm[cut, None]
             a0, a1 = _plane_cut_interval(*ta[cut].transpose(1, 0, 2), *da[cut].T, line, eps)
             b0, b1 = _plane_cut_interval(*tb[cut].transpose(1, 0, 2), *db[cut].T, line, eps)
             length = np.minimum(a1, b1) - np.maximum(a0, b0)
+            if include_touch:
+                if not shared_indices and np.any(length >= -eps):
+                    return True
+                if shared_indices:
+                    # Non-coplanar triangles sharing an edge meet only there.
+                    # At a common vertex a positive-length cut is a crossing.
+                    common = shared[cut]
+                    if np.any(((common == 0) & (length >= -eps)) | ((common == 1) & (length > eps))):
+                        return True
+                    continue
             if np.any((length > eps) & (lo[cut] < -eps) & (hi[cut] > eps)):
                 return True
             possible[cut] = length >= -eps
         if possible.any():
             ambiguous = True
             if boundary is not None:
-                boundary.first[i[possible]] = True
-                boundary.second[j[possible]] = True
+                ia, ib = i[possible], j[possible]
+                boundary.first[ia] = True
+                boundary.second[ib] = True
+                remaining = _BOUNDARY_PAIR_LIMIT - len(boundary.pairs)
+                boundary.pairs.extend(zip(ia[:remaining], ib[:remaining]))
     return None if ambiguous else False
 
 
@@ -1840,34 +1904,57 @@ def _vertex_components(f, n_vertices):
     return labels
 
 
-def _contains_shell(src, dst):
+def _faces_inside(src, dst):
     # Only valid after proving the surfaces disjoint. Winding is constant
     # on each connected shell, so one representative per shell suffices.
     labels = _vertex_components(src.faces, len(src.vertices))
-    _, first = np.unique(labels[src.used_vertex_indices], return_index=True)
-    points = src.used_vertices[first]
+    _, first, inverse = np.unique(labels[src.faces[:, 0]], return_index=True, return_inverse=True)
+    points = src.vertices[src.faces[first, 0]]
     winding = dst.winding_numbers(points)
     if not np.isfinite(winding).all():
         raise CrownError("Indeterminate shell containment")
-    return bool(np.any(winding > 0.5))
+    return winding[inverse] > 0.5
+
+
+def _contains_shell(src, dst):
+    return bool(_faces_inside(src, dst).any())
+
+
+def _boundary_edge_axes(a, b, pairs):
+    """Try only edges from the same BVH candidate pair, after the face tests."""
+    def directions(mesh, face):
+        tri = mesh.vertices[mesh.faces[face]]
+        edges = np.roll(tri, -1, axis=0) - tri
+        lengths = np.linalg.norm(edges, axis=1)
+        valid = lengths > _ZERO_DIST_EPS
+        return edges[valid] / lengths[valid, None]
+
+    for i, j in pairs:
+        ea, eb = directions(a, i), directions(b, j)
+        yield from np.cross(ea[:, None, :], eb[None, :, :]).reshape(-1, 3)
 
 
 def _boundary_overlap(a, b, boundary):
     """Certify a separating plane or find an interior witness at BVH boundary faces.
 
-    Local normals propose directions only. Separation must hold on both whole
-    meshes. A missed witness can never certify clearance.
+    Local normals and edge pairs propose directions only. Separation must
+    hold on both whole meshes. A missed witness can never certify clearance.
     """
     ia, ib = np.flatnonzero(boundary.first), np.flatnonzero(boundary.second)
     na, nb = a.unit_normals[ia], b.unit_normals[ib]
-    for direction in (boundary.patch_axis, na.mean(axis=0) - nb.mean(axis=0),
-                      b.used_vertices.mean(axis=0) - a.used_vertices.mean(axis=0)):
+    # A vertex touching a face can have asymmetric incident normals. Try the
+    # actual supporting face from either operand, independent of triangulation.
+    axes = (boundary.patch_axis, na.mean(axis=0) - nb.mean(axis=0),
+            b.used_vertices.mean(axis=0) - a.used_vertices.mean(axis=0))
+    for direction in chain(axes, na, -nb, _boundary_edge_axes(a, b, boundary.pairs)):
         if direction is None:
             continue
         norm = np.linalg.norm(direction)
         if norm > _ZERO_DIST_EPS:
             axis = direction / norm
-            if (a.used_vertices @ axis).max() - (b.used_vertices @ axis).min() <= _ZERO_DIST_EPS:
+            # Edge orientation is arbitrary, so either projection can come first.
+            pa, pb = a.used_vertices @ axis, b.used_vertices @ axis
+            if min(pa.max() - pb.min(), pb.max() - pa.min()) <= _ZERO_DIST_EPS:
                 return False
 
     # Seek a positive witness on the boundary triangle nearest the opposite
@@ -1933,7 +2020,13 @@ def _cervical_weights(mesh, axis, settings):
         # Protect the full band through the highest point of a tilted base.
         # Audit every downward-facing triangle too, including steep chamfers
         # and noisy walls outside the fixed band.
-        potential = height <= height[basal].max()
+        # Start the transition at the top of the protected band. Clamping
+        # just the basal vertices would leave a full step on the next edge.
+        # max smoothstep derivative = 3/2. Preserve the linear slope
+        # bound 1/min_wall_mm even on the steepest part of the ramp.
+        ramp *= 1.5
+        height -= height[basal].max()
+        potential = height <= _ZERO_DIST_EPS
         height[potential] = 0
         # A rigid rotation can put an axis-parallel wall just below zero.
         potential[mesh.faces[axial < -_PARALLEL_EDGE_EPS]] = True
@@ -1949,10 +2042,13 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
     The fixed intaglio is sampled before and after the proposed adjustment.
     Failure to converge or to preserve material raises without returning a candidate.
     """
-    from .crown_eval import _mesh_query, audit_wall_thickness, margin_seal_gap_mm
+    from .crown_eval import _mesh_query, audit_wall_thickness, margin_seal_gap_mm, audit_cervical_join
+    from .crown_bottom import stitch_cervical_band
 
     if not isinstance(settings, CollisionSettings):
         raise CrownError("CollisionSettings required")
+    if settings.cervical_join is not None and settings.profile is None:
+        raise CrownError("Cervical join requires a thickness profile")
     limit = settings.max_iterations
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
         raise CrownError("max_iterations must be in 1..1000")
@@ -1972,6 +2068,7 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
     faces = original.faces
     vertices = original.vertices.copy()
     pose = np.eye(4)
+    assert_rigid(pose)
     modes = []
     scale = 1.0
     translations = 0
@@ -1999,7 +2096,24 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                 if seal.exceeds_max_gap:
                     raise CrownError("The thickness profile margin exceeds the configured seal gap")
         if mode is None:
-            return CollisionResult(vertices, faces.copy(), tuple(modes), wall.min_sampled_wall_mm,
+            local = (vertices - original.vertices) - pose[:3, 3]
+            reference = (np.array(settings.profile.margin_lps, float, copy=True)
+                         if settings.profile is not None else None)
+            audit = None
+            minimum = wall.min_sampled_wall_mm
+            if settings.cervical_join is not None:
+                try:
+                    vertices, faces, rim, count = stitch_cervical_band(
+                        vertices, faces, settings.cervical_join, settings.profile.occlusal_direction_lps)
+                except MeshError as exc:
+                    raise CrownError(f"Cervical join: {exc}") from exc
+                contexts = neighbours + ([] if opposing is None else [opposing])
+                audit = audit_cervical_join((vertices, faces), vertices[rim], count, contexts, settings)
+                minimum = audit.min_sampled_wall_mm
+                margin_motion = max(margin_motion, audit.reference_to_rim_mm, audit.rim_to_reference_mm)
+            return CollisionResult(vertices, faces.copy(), tuple(modes), minimum,
+                                   rigid_pose_lps=pose, local_deformation_lps=local,
+                                   original_margin_lps=reference, join_audit=audit,
                                    translation_mm=translations * 0.005, shrink_fraction=1 - scale,
                                    max_displacement_mm=max_displacement, max_margin_displacement_mm=margin_motion)
         if not iteration:
@@ -2123,6 +2237,8 @@ def analyze_crown_contacts(
         qc_reports["crown"] = check_mesh(crown_v, crown_f)
         qc_reports["collision"] = dict(status=adjusted.status, modes=adjusted.modes,
                                        min_sampled_wall_mm=adjusted.min_sampled_wall_mm,
+                                       rigid_pose_lps=adjusted.rigid_pose_lps.tolist(),
+                                       join_audit=vars(adjusted.join_audit) if adjusted.join_audit else None,
                                        translation_mm=adjusted.translation_mm,
                                        shrink_fraction=adjusted.shrink_fraction,
                                        max_displacement_mm=adjusted.max_displacement_mm,

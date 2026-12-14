@@ -56,6 +56,10 @@ from ivn.mesh_offset import (
     vtk_available,
 )
 from ivn.mesh_qc import MeshError
+from ivn.mesh_ops import mesh_topology_report
+from ivn.crown import (
+    CrownError, _MeshQueryAccel, _contains_shell, _faces_inside, _overlaps, _surface_crossing, _surface_distance_mm,
+)
 
 __all__ = [
     "CrownTiBaseError",
@@ -189,6 +193,8 @@ class CarveResult:
     n_components: int
     closed: bool
     seconds: float
+    euler: int
+    volume_mm3: float
     notes: Tuple[str, ...] = ()
 
 
@@ -332,6 +338,8 @@ def _axes(origin: np.ndarray, s: float, shape) -> Tuple[np.ndarray, np.ndarray, 
 # --------------------------------------------------------------------------------------------------
 def _clip_below(tri: np.ndarray, z0: float):
     """Cắt tam giác theo z <= z0. Trả (tam giác giữ lại (M,3,3), đoạn tiết diện (S,2,2) trong xy)."""
+    if not np.isfinite(z0) or not np.isfinite(tri).all():
+        raise CrownTiBaseError("PlaneCut: nonfinite input")
     zr = tri[:, :, 2] - z0
     below = zr <= 0.0
     cnt = below.sum(axis=1)
@@ -365,6 +373,11 @@ def _clip_below(tri: np.ndarray, z0: float):
         segs.append(np.stack([p1[:, :2], p2[:, :2]], axis=1))
     soup = np.concatenate(out) if out else np.empty((0, 3, 3))
     seg = np.concatenate(segs) if segs else np.empty((0, 2, 2))
+    # At a vertex on the cutting plane a clipped polygon may have
+    # collapsed to a point or line. Never pass these to the distance grid.
+    normal = np.cross(soup[:, 1] - soup[:, 0], soup[:, 2] - soup[:, 0])
+    soup = soup[np.any(normal != 0, axis=1)]
+    seg = seg[np.any(seg[:, 0] != seg[:, 1], axis=1)]
     return soup, seg
 
 
@@ -401,7 +414,7 @@ def _chimney_field(tb_v: np.ndarray, tb_f: np.ndarray, z0: float, ztop: float, o
     tri = tb_v[tb_f]
     soup, segs = _clip_below(tri, z0)
     if segs.shape[0] == 0 or soup.shape[0] == 0:
-        raise CrownTiBaseError("mặt phẳng cắt h - 0.05 không cắt Ti-base (tiết diện rỗng): kiểm tra Ti-base/trục")
+        raise CrownTiBaseError("PlaneCut: mặt phẳng cắt h - 0.05 không cắt Ti-base (tiết diện rỗng): kiểm tra Ti-base/trục")
     xs, ys, zs = _axes(origin, s, shape)
     d2d, in2d = _section_dist_inside(segs, xs, ys)
     sd = signed_distance_grid(tb_v, tb_f, origin=origin, shape=shape, spacing_mm=s, band_mm=w, max_voxels=int(np.prod(shape)) + 1,
@@ -491,11 +504,19 @@ def _from_pd(pd) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def _vtk_boolean(av, af, bv, bf, op: int, kind: str) -> Tuple[np.ndarray, np.ndarray]:
+    # Use a stable input order for commutative filters, never for subtraction.
+    if op in (CARVE_UNION, CARVE_INTERSECTION) and (av.tobytes(), af.tobytes()) > (bv.tobytes(), bf.tobytes()):
+        av, af, bv, bf = bv, bf, av, af
     mods = _vtk_mods()
     Bool, Loop = mods[-2], mods[-1]
     if op not in (CARVE_UNION, CARVE_INTERSECTION, CARVE_DIFFERENCE):
         raise CrownTiBaseError(f"op {op} chưa hỗ trợ ở backend vtk_*")
     if kind == "vtk_loop":
+        # Loop can silently drop a cavity or a disconnected shell while
+        # still returning a closed, positive-volume mesh. Bypass the filter
+        # only when shell containment can determine the exact result.
+        if count_components(af, len(av)) > 1 or count_components(bf, len(bv)) > 1:
+            return _nested_result(av, af, bv, bf, op, backend=kind)
         flt = Loop()
         {CARVE_UNION: flt.SetOperationToUnion, CARVE_INTERSECTION: flt.SetOperationToIntersection,
          CARVE_DIFFERENCE: flt.SetOperationToDifference}[op]()
@@ -518,47 +539,43 @@ def _vtk_boolean(av, af, bv, bf, op: int, kind: str) -> Tuple[np.ndarray, np.nda
     return v, f
 
 
-def _point_inside(pv: np.ndarray, qv: np.ndarray, qf: np.ndarray) -> bool:
-    """Đỉnh đầu tiên của P có nằm trong mesh kín Q không (vtkSelectEnclosedPoints)."""
-    from vtkmodules.vtkFiltersModeling import vtkSelectEnclosedPoints
+def _nested_result(av, af, bv, bf, op: int, *, backend=None) -> Tuple[np.ndarray, np.ndarray]:
+    """Only use shell containment after certifying no surface intersection."""
+    a, b = _MeshQueryAccel(av, af), _MeshQueryAccel(bv, bf)
+    if _surface_crossing(a, b, include_touch=True):
+        if backend == "vtk_loop":
+            raise CrownTiBaseError("vtk_loop: không hỗ trợ toán hạng nhiều vỏ có giao tuyến")
+        raise CrownTiBaseError("MeshCut: cannot classify empty filter output as nested")
+    return _combine_shells(a, b, _faces_inside(a, b), _faces_inside(b, a), op)
 
-    sel = vtkSelectEnclosedPoints()
-    sel.SetInputData(_to_pd(pv[:1], np.zeros((0, 3), dtype=np.int64)))
-    sel.SetSurfaceData(_to_pd(qv, qf))
-    sel.Update()
-    return bool(sel.IsInside(0))
 
-
-def _nested_result(av, af, bv, bf, op: int) -> Tuple[np.ndarray, np.ndarray]:
-    """Boolean khi hai mặt không giao nhau: A chứa B, B chứa A hoặc rời nhau (mesh kín)."""
-    a_has_b, b_has_a = _point_inside(bv, av, af), _point_inside(av, bv, bf)
-    na = av.shape[0]
+def _combine_shells(a, b, inside_b, inside_a, op):
+    """Keep whole boundary components according to the opposite solid's winding."""
     if op == CARVE_UNION:
-        if a_has_b:
-            return av.copy(), af.copy()
-        if b_has_a:
-            return bv.copy(), bf.copy()
-        return np.concatenate([av, bv]), np.concatenate([af, bf + na])
+        keep_a, keep_b = ~inside_b, ~inside_a
+    elif op == CARVE_INTERSECTION:
+        keep_a, keep_b = inside_b, inside_a
+    elif op == CARVE_DIFFERENCE:
+        keep_a, keep_b = ~inside_b, inside_a
+    elif op == CARVE_REVERSE_DIFFERENCE:
+        return _combine_shells(b, a, inside_a, inside_b, CARVE_DIFFERENCE)
+    else:
+        raise CrownTiBaseError("Boolean: unsupported operation")
+    if not keep_a.any() and not keep_b.any():
+        raise CrownTiBaseError("Boolean: empty result (rỗng)")
+    # Each retained boundary of the subtrahend bounds a void. Reversing
+    # it also restores outward normals on any island inside a cavity.
+    bf = b.faces[keep_b]
     if op == CARVE_DIFFERENCE:
-        if b_has_a:
-            raise CrownTiBaseError("A nằm trọn trong B: A-B rỗng")
-        if a_has_b:  # hốc kín bên trong A: thêm B với pháp tuyến đảo
-            return np.concatenate([av, bv]), np.concatenate([af, bf[:, ::-1] + na])
-        return av.copy(), af.copy()
-    if a_has_b:
-        return bv.copy(), bf.copy()
-    if b_has_a:
-        return av.copy(), af.copy()
-    raise CrownTiBaseError("giao của hai mesh rời nhau là rỗng")
+        bf = bf[:, ::-1]
+    faces = np.vstack((a.faces[keep_a], bf + len(a.vertices)))
+    used = np.unique(faces)
+    return np.vstack((a.vertices, b.vertices))[used], np.searchsorted(used, faces)
 
 
 def _vtk_near(av, af, bv, bf, tol: float) -> bool:
-    from scipy.spatial import cKDTree
-
-    d, _ = cKDTree(bv).query(av, k=1)
-    if float(np.min(d)) <= tol:
-        return True
-    return _point_inside(bv, av, af) or _point_inside(av, bv, bf)
+    a, b = _MeshQueryAccel(av, af), _MeshQueryAccel(bv, bf)
+    return (_surface_distance_mm(a, b) <= tol or _contains_shell(a, b) or _contains_shell(b, a))
 
 
 # --------------------------------------------------------------------------------------------------
@@ -582,6 +599,8 @@ def carve_meshes(a_vertices: Any, a_faces: Any, b_vertices: Any, b_faces: Any, *
         raise CrownTiBaseError("spacing_mm phải > 0")
     av, af, _ = _closed(a_vertices, a_faces, "A")
     bv, bf, _ = _closed(b_vertices, b_faces, "B")
+    if op in (CARVE_UNION, CARVE_INTERSECTION) and (av.tobytes(), af.tobytes()) > (bv.tobytes(), bf.tobytes()):
+        av, af, bv, bf = bv, bf, av, af
     s = float(spacing_mm)
     w = float(tolerance_mm) + 3.0 * s
     lo_gap = np.maximum(bv.min(0) - av.max(0), av.min(0) - bv.max(0))
@@ -589,9 +608,12 @@ def carve_meshes(a_vertices: Any, a_faces: Any, b_vertices: Any, b_faces: Any, *
     notes: List[str] = []
 
     def finish(v, f, disjoint, kept):
-        comps = count_components(f, v.shape[0])
-        closed, _ = _closed_manifold_stats(f, v.shape[0])
-        return CarveResult(v, f, op, backend, disjoint, kept, comps, closed, time.perf_counter() - t0, tuple(notes))
+        report = mesh_topology_report(v, f)
+        if (not report.is_closed_manifold or report.n_zero_area_faces or report.n_duplicate_vertices
+                or not np.isfinite(report.signed_volume) or report.signed_volume <= 0):
+            raise CrownTiBaseError("Boolean output: invalid manifold or volume")
+        return CarveResult(v, f, op, backend, disjoint, kept, report.n_components, True,
+                           time.perf_counter() - t0, report.euler_characteristic, report.signed_volume, tuple(notes))
 
     def disjoint_result():
         notes.append("A, B rời nhau (> tolerance)")
@@ -602,27 +624,44 @@ def carve_meshes(a_vertices: Any, a_faces: Any, b_vertices: Any, b_faces: Any, *
             return finish(av.copy(), af.copy(), True, True)
         if op == CARVE_REVERSE_DIFFERENCE:
             return finish(bv.copy(), bf.copy(), True, False)
-        raise CrownTiBaseError("giao của hai mesh rời nhau là rỗng")
+        raise CrownTiBaseError("Boolean: giao của hai mesh rời nhau là rỗng")
+
+    if bbox_far:
+        return disjoint_result()
+    if np.array_equal(av, bv) and np.array_equal(af, bf):
+        if op in (CARVE_DIFFERENCE, CARVE_REVERSE_DIFFERENCE):
+            raise CrownTiBaseError("Boolean: identical operands give empty difference")
+        return finish(av.copy(), af.copy(), False, True)
+    a, b = _MeshQueryAccel(av, af), _MeshQueryAccel(bv, bf)
+    try:
+        if not _surface_crossing(a, b, include_touch=True):
+            inside_b, inside_a = _faces_inside(a, b), _faces_inside(b, a)
+            if not (inside_b.any() or inside_a.any()) and _surface_distance_mm(a, b) > tolerance_mm:
+                return disjoint_result()
+            notes.append("MeshCut: separate boundaries, exact shell classification")
+            v, f = _combine_shells(a, b, inside_b, inside_a, op)
+            return finish(v, f, False, False)
+        elif not _overlaps(a, b, ()):
+            if op in (CARVE_UNION, CARVE_INTERSECTION):
+                raise CrownTiBaseError("MeshCut: tangential or coplanar contact without shared interior")
+            if op == CARVE_DIFFERENCE:
+                return finish(av.copy(), af.copy(), False, True)
+            return finish(bv.copy(), bf.copy(), False, False)
+    except CrownError as exc:
+        raise CrownTiBaseError(f"MeshCut: {exc}") from exc
 
     if backend != "sdf":
-        near = (not bbox_far) and _vtk_near(av, af, bv, bf, float(tolerance_mm))
-        if not near:
-            return disjoint_result()
         if op == CARVE_REVERSE_DIFFERENCE:
             v, f = _vtk_boolean(bv, bf, av, af, CARVE_DIFFERENCE, backend)
         else:
             v, f = _vtk_boolean(av, af, bv, bf, op, backend)
         return finish(v, f, False, False)
 
-    if bbox_far:
-        return disjoint_result()
     lo = np.minimum(av.min(0), bv.min(0)) - (w + 2.0 * s)
     hi = np.maximum(av.max(0), bv.max(0)) + (w + 2.0 * s)
     origin, shape = _grid(lo, hi, s, max_voxels)
     pa = signed_distance_grid(av, af, origin=origin, shape=shape, spacing_mm=s, band_mm=w, max_voxels=max_voxels).phi
     pb = signed_distance_grid(bv, bf, origin=origin, shape=shape, spacing_mm=s, band_mm=w, max_voxels=max_voxels).phi
-    if not _near(pa, pb, float(tolerance_mm)) and not _near(pb, pa, float(tolerance_mm)):
-        return disjoint_result()
     phi = {CARVE_UNION: np.minimum(pa, pb), CARVE_INTERSECTION: np.maximum(pa, pb),
            CARVE_DIFFERENCE: np.maximum(pa, -pb), CARVE_REVERSE_DIFFERENCE: np.maximum(pb, -pa)}[op]
     try:
