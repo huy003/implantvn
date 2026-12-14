@@ -1,7 +1,7 @@
 """AUDIT-40: independent hostile probes for A11-40 (``2ad2df3``).
 
 Plain tests pin behaviour the audit accepts, including fail-closed limits.
-Strict xfails are open findings, see docs/audit/AUDIT_A11_40.md. All data is
+See docs/audit/AUDIT_A11_40.md for the original findings. All data is
 synthetic.
 """
 from __future__ import annotations
@@ -176,23 +176,20 @@ def test_e3_socket_narrower_than_the_probe_disk_is_named(depth, radius):
     assert "platform có thể nằm trong khoảng rỗng" in result.ridge_note
 
 
-# --- Open findings -----------------------------------------------------------
+# --- F1–F3 regressions -----------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="F1: the neck limit is two voxels, so it shrinks with voxel size")
 def test_a_millimetre_ostium_is_allowed_on_a_fine_grid():
     # 5 voxels x 0.2 mm = 1 mm. The same opening on a 0.5 mm grid is allowed.
     spacing = (0.2, 0.2, 0.2)
     assert _verdict(_air("neck", 2, 1, 5), spacing) == "WARN"
 
 
-@pytest.mark.xfail(strict=True, reason="F2: a seed on the sinus wall is not in the eroded core")
 def test_verdict_does_not_depend_on_where_the_seed_sits_in_the_chamber():
     air = _air("neck", 2, 1, 2)
     assert _verdict(air) == "WARN"
     assert _verdict(air, seed_voxels=(-5, 0, 0), roi_voxels=24) == "WARN"
 
 
-@pytest.mark.xfail(strict=True, reason="F3: a socket wider than the 2 mm probe disk raises no warning")
 @pytest.mark.parametrize("depth,radius", [(3.0, 2.5), (3.0, 3.0), (3.5, 5.0)])
 def test_platform_in_a_wide_socket_is_flagged(depth, radius):
     result = base._run(_socket(depth, radius), base._survey(3.0))

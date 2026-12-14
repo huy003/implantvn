@@ -1,7 +1,9 @@
 {
   "preset_source": "ivn_synthetic_check",
   "requires_doctor_confirmation": true,
-  "note_vi": "Thông số phantom ImplantVN. Dossier BSR K5 chưa xác minh ngưỡng xoang. Bác sĩ cần hiệu chỉnh giá trị xám và sai số theo ảnh CBCT đang xem.",
+  "note_vi": "ESTIMATED · Thông số phantom ImplantVN. Bề rộng cổ nối lấy từ phép thử AUDIT-40 (2 voxel × 0,5 mm). BSR K5 không cung cấp ngưỡng lâm sàng. Bác sĩ cần xác nhận bề rộng, giá trị xám và sai số theo ảnh CBCT đang xem.",
+  "outlet_preset_source": "bsr_observed",
+  "max_outlet_width_mm": 1.0,
   "roi_size_mm": [28.0, 28.0, 32.0],
   "air_threshold": -400.0,
   "bone_threshold": 600.0,

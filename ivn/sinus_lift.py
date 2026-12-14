@@ -64,7 +64,7 @@ import numpy as np
 from scipy import ndimage
 
 from ivn.bone_audit import audit_sinus_fov
-from ivn.graft_region import GraftRegionError, RidgeProbe, ridge_review_note
+from ivn.graft_region import GraftRegionError, RidgeProbe, platform_in_void, ridge_review_note
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import CroppedMask, planned_augmentation, rasterize_occupancy
 from ivn.geom.grid import (
@@ -1255,25 +1255,55 @@ def _lift_geometry(
     return graft_mask, aug_info
 
 
-def _separate_outlets(connected, seed, faces):
-    """Require a distinct air space beyond a narrow connection on every open face.
+def _air_core(air, limits):
+    """Keep centres of axial air runs strictly wider than the configured opening.
 
-    A core voxel has all six air neighbours. A straight thin tunnel has no
-    outlet core. A broad cut stays connected to the seed core. Neither is
-    evidence of a second chamber. This grid test cannot identify anatomy.
+    Each axis is tested against the original air (a cross, not a box). For an
+    even run the centre lies between voxels, so retain both adjacent centres
+    to avoid a preferred direction. Only boolean work arrays are needed.
     """
-    core = ndimage.binary_erosion(connected)
-    if any(i < 0 or i >= n for i, n in zip(seed, core.shape)) or not core[seed]:
+    core = air.copy()
+    for axis, limit in enumerate(limits):
+        if limit == 0:
+            continue
+        run = ndimage.minimum_filter1d(air, limit + 1, axis=axis, mode="constant")
+        if limit % 2:
+            view = np.moveaxis(run, axis, 0)
+            view[:-1] |= view[1:]
+        core &= run
+    return core
+
+
+def _separate_outlets(connected, seed, faces, spacing_kji, width_mm):
+    """Require a separate chamber beyond a narrow passage on every open face."""
+    if any(i < 0 or i >= n for i, n in zip(seed, connected.shape)) or not connected[seed]:
         return False
+    if any(n * step <= width_mm for n, step in zip(connected.shape, spacing_kji)):
+        return False  # no room for a core
+    limits = tuple(math.floor(width_mm / step) for step in spacing_kji)
+    core = _air_core(connected, limits)
+
+    # A wall seed may lie in the shell discarded by the width test. Reach
+    # only through air within that shell, never across bone or a distant neck.
     start = np.zeros_like(core)
     start[seed] = True
+    if not core[seed]:
+        reach = tuple((limit + 1) // 2 for limit in limits)
+        local = tuple(slice(max(0, i - r), i + r + 1) for i, r in zip(seed, reach))
+        nearby = ndimage.binary_propagation(start[local], mask=connected[local]) & core[local]
+        if not nearby.any():
+            raise SinusFovError(f"{_OPEN_AIR} Hãy dời hạt giống vào giữa khoang khí xoang.")
+        start[local] = nearby
     chamber = ndimage.binary_propagation(start, mask=core)
     for axis, side in faces:
         face = np.moveaxis(connected, axis, 0)[side]
-        inner = 1 if side == 0 else -2
+        # First possible core layer measured inward from the acquisition face.
+        inset = limits[axis] // 2
+        inner = inset if side == 0 else -1 - inset
         if np.moveaxis(chamber, axis, 0)[inner].any():
             return False
-        outlets = ndimage.binary_erosion(face) & np.moveaxis(core, axis, 0)[inner]
+        face_limits = limits[:axis] + limits[axis + 1:]
+        outlets = _air_core(face, face_limits) & np.moveaxis(core, axis, 0)[inner]
         if not np.array_equal(ndimage.binary_propagation(outlets, mask=face), face):
             return False
     return True
@@ -1319,10 +1349,14 @@ def require_connected_air_in_fov(vol: Volume, seg: SinusSegmentationResult) -> O
             if not faces:
                 return None
             seed_lps = seg.provenance.get("air_seed_lps")
-            if seed_lps is not None:
+            width = seg.provenance.get("max_outlet_width_mm")
+            if seed_lps is not None and width is not None:
+                width = _validate_positive_float(width, "max_outlet_width_mm")
+                _, _, spacing = _validate_volume(vol)
                 ijk = np.floor(vol.lps_to_index(seed_lps)[0] + 0.5).astype(int)
-                if _separate_outlets(connected, tuple(ijk[::-1] - bounds[:, 0]), faces):
-                    return _AIR_WARNING
+                seed = tuple(ijk[::-1] - bounds[:, 0])
+                if _separate_outlets(connected, seed, faces, spacing[::-1], width):
+                    return f"{_AIR_WARNING} Ngưỡng cổ nối {width:g} mm, cần bác sĩ xác nhận."
             raise SinusFovError(_OPEN_AIR)
 
 
@@ -1369,6 +1403,7 @@ def simulate_sinus_lift(
     audit = None
     cap_assessable = True
     try:
+        platform_void = platform_in_void(bone, vol, site_tuple, roi_lps=seg.roi_lps if seg else None)
         if isinstance(spec, RidgeLiftPlanSpec):
             if not isinstance(spec.ridge, RidgeProbe):
                 raise SinusLiftError("RidgeLiftPlanSpec cần cấu hình RidgeProbe")
@@ -1384,7 +1419,8 @@ def simulate_sinus_lift(
         raise SinusLiftError(str(exc)) from exc
 
     if seg is None and audit_sinus_fov(sinus_cavity).truncated:
-        raise SinusFovError(_TRUNCATED_SINUS, ridge_note=ridge_review_note(audit, cap_assessable=cap_assessable))
+        review = ridge_review_note(audit, cap_assessable=cap_assessable, platform_void=platform_void)
+        raise SinusFovError(_TRUNCATED_SINUS, ridge_note=review)
 
     # Single source of truth for RBH: delegate strictly to ivn.sinus.residual_bone_height.
     try:
@@ -1410,9 +1446,11 @@ def simulate_sinus_lift(
         try:
             depth = spec.ridge.crest_depth_mm(audit, float(np.dot(p0 - origin, a_hat)), w_crest_0)
         except GraftRegionError as exc:
-            review = ridge_review_note(audit, cap_assessable=cap_assessable, depth_mismatch=True)
+            review = ridge_review_note(audit, cap_assessable=cap_assessable, depth_mismatch=True,
+                                       platform_void=platform_void)
             raise SinusLiftError(str(exc), ridge_note=review) from exc
-    review = ridge_review_note(audit, cap_assessable=cap_assessable, crest_depth_mm=depth)
+    review = ridge_review_note(audit, cap_assessable=cap_assessable, crest_depth_mm=depth,
+                               platform_void=platform_void)
     try:
         warning = require_connected_air_in_fov(vol, seg) if seg is not None else None
     except SinusFovError as exc:
@@ -1440,7 +1478,7 @@ def simulate_sinus_lift(
         else None
     )
     reason = rbh_res.provenance.get("rbh_unknown_reason")
-    if warning or (audit is not None and (audit.open_socket_suspected or not cap_assessable)):
+    if warning or platform_void or (audit is not None and (audit.open_socket_suspected or not cap_assessable)):
         # Keep only the display estimate pending review of the cavity or crest.
         lb_mm = lb_after_budget_mm = None
         reason = f"{review}. {reason or 'Cần bác sĩ đo tay xác nhận RBH.'}"
