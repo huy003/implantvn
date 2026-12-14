@@ -45,7 +45,7 @@ import numpy as np
 
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError, SleevePlacement, _signed_distance
-from ivn.guide_hug import TriIndex, surface_feature_locks
+from ivn.guide_hug import ORTHOGONAL_FOLD_DEG, TriIndex, surface_feature_locks
 from ivn.insertion import InsertionError, check_prepared_surface
 from ivn.mesh_decimate import decimate_quadric
 from ivn.mesh_io import write_stl_binary
@@ -233,44 +233,12 @@ class DecimateSpec:
 
     keep_fraction: float
     max_error_mm: float
+    crease_angle_deg: float = ORTHOGONAL_FOLD_DEG
 
 
-def _collapse_locks(v, f, protected):
-    """One independent set of movable vertices per guide decimation.
-
-    Each face can lose at most one original corner. A collapse goes to an
-    existing locked neighbour, so a second collapse cannot move the same
-    patch again. This avoids chains of near-collinear midpoint collapses
-    which can round to inverted STL triangles.
-    """
-    from scipy.sparse import coo_matrix
-
-    edges = f.ravel(), np.roll(f, -1, axis=1).ravel()
-    graph = coo_matrix((np.ones(len(edges[0]), bool), edges), shape=(len(v), len(v))).tocsr()
-    locks = protected | surface_feature_locks(v, f)
-    # Every edge of a closed oriented input occurs in both directions.
-    for i in np.lexsort(v.T[::-1]):
-        if not locks[i]:
-            locks[graph.indices[graph.indptr[i]:graph.indptr[i + 1]]] = True
-    # Each candidate replaces the free corner with one of its neighbours.
-    # Lock that corner if any resulting face could flip on the STL lattice.
-    # One ulp per edge coordinate bounds the two endpoint rounding errors.
-    edge_error = np.linalg.norm(np.spacing(np.max(np.abs(v), axis=0).astype(np.float32)).astype(float))
-    ids, corners = np.nonzero(~locks[f])
-    src = f[ids, corners]
-    counts = np.diff(graph.indptr)[src]
-    for k in range(int(counts.max(initial=0))):
-        i = np.flatnonzero(counts > k)
-        to = graph.indices[graph.indptr[src[i]] + k]
-        a = f[ids[i], (corners[i] + 1) % 3]
-        b = f[ids[i], (corners[i] + 2) % 3]
-        old = np.cross(v[a] - v[src[i]], v[b] - v[src[i]])
-        u, w = v[a] - v[to], v[b] - v[to]
-        new = np.cross(u, w)
-        error = edge_error * (np.linalg.norm(u, axis=1) + np.linalg.norm(w, axis=1) + edge_error)
-        unsafe = ((new * old).sum(axis=1) > 0) & ((new * old).sum(axis=1) <= np.linalg.norm(old, axis=1) * error)
-        locks[src[i[unsafe]]] = True
-    return locks
+def _collapse_locks(v, f, protected, *, crease_angle_deg=ORTHOGONAL_FOLD_DEG):
+    """Only persistent constraints. The decimator rechecks each changed one-ring."""
+    return protected | surface_feature_locks(v, f, crease_angle_deg=crease_angle_deg)
 
 
 def bsr_observed_taubin(res_vox_per_mm: float) -> SmoothSpec:
@@ -1641,9 +1609,9 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     t0 = time.perf_counter()
     dec_info: Dict[str, Any] = {}
     if decimate is not None:
-        locks = _collapse_locks(vw, fi, protected_mask(vw))
+        locks = _collapse_locks(vw, fi, protected_mask(vw), crease_angle_deg=decimate.crease_angle_deg)
         dr = decimate_quadric(vw, fi, keep_fraction=decimate.keep_fraction, max_error_mm=decimate.max_error_mm,
-                              protected_vertices=np.flatnonzero(locks))
+                              protected_vertices=np.flatnonzero(locks), preserve_stl=True)
         if locks.any():
             from scipy.spatial import cKDTree
             if np.any(cKDTree(dr.vertices).query(vw[locks])[0] != 0):
@@ -1652,6 +1620,8 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         components = component_check(vw, fi)
         measure("decimate", vw, fi)
         dec_info = {"faces_before": dr.faces_before, "faces_after": dr.faces_after, "stopped_by": dr.stopped_by,
+                    "requested_fraction": float(decimate.keep_fraction), "achieved_fraction": dr.faces_after / dr.faces_before,
+                    "target_reached": dr.stopped_by == "target", "crease_angle_deg": float(decimate.crease_angle_deg),
                     "max_collapse_error_mm": dr.max_collapse_error_mm, "n_locked": int(locks.sum())}
     tm["decimate"] = time.perf_counter() - t0
     if hugging is not None:
@@ -1787,7 +1757,7 @@ def _hug_summary(h: Any) -> Any:
     if last is None:
         return True
     return {"iterations": last.iterations, "exit_reason": last.exit_reason, "converged": last.converged, "rms_gap_mm": last.rms_gap_mm,
-            "n_locked": last.n_locked,
+            "n_locked": last.n_locked, "n_pulled_last": last.n_pulled_last, "initial_rms_gap_mm": last.initial_rms_gap_mm,
             "max_displacement_mm": last.max_displacement_mm, "n_huggable": last.n_huggable}
 
 

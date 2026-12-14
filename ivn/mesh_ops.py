@@ -289,31 +289,30 @@ def brush_region(V, F, *, face_id: int, center_lps, radius_mm: float, view_direc
     return BrushRegion(ids, boundary[inside[boundary]], np.cos((np.pi / 2) * t[ids]) ** 2)
 
 
-def _separated_projection(first, second):
-    """Prove disjointness by a strict separating line in a coordinate plane.
+def _separated_projection(points, first, second, common):
+    """Prove separation outside the shared simplex in a coordinate plane.
 
     Near-parallel triangles can produce an ill-conditioned line of intersection.
-    Use exact binary inputs for the few narrow-phase candidates. Equality
-    never proves separation.
+    Compute signs exactly for the few narrow-phase candidates. Only shared
+    vertex IDs may lie on the separating line. By convexity, any contact
+    must then belong to their convex hull, even for non-coplanar triangles.
     """
-    from fractions import Fraction
-
-    a, b = ([[Fraction(float(x)) for x in point] for point in tri] for tri in (first, second))
-    for tri, other in ((a, b), (b, a)):
-        for i, p in enumerate(tri):
-            q, tip = tri[i - 2], tri[i - 1]
+    for tri, other in ((first, second), (second, first)):
+        for i in range(3):
+            p, q, tip = points[tri[i]], points[tri[i - 2]], points[tri[i - 1]]
             for x, y in ((0, 1), (1, 2), (2, 0)):
                 def side(t):
                     return (q[x] - p[x]) * (t[y] - p[y]) - (q[y] - p[y]) * (t[x] - p[x])
 
                 sign = side(tip)
-                if sign and all(sign * side(t) < 0 for t in other):
+                if sign and all(side(points[k]) == 0 if k in common else sign * side(points[k]) < 0
+                                for k in other):
                     return True
     return False
 
 
 def _brush_intersection_count(vertices, faces, *, query=None) -> int:
-    """Recheck apparent overlaps without a distance tolerance."""
+    """Recheck apparent overlaps using exact signs and input precision."""
     from fractions import Fraction
     from ivn.mesh_selfint import self_intersections
 
@@ -321,25 +320,36 @@ def _brush_intersection_count(vertices, faces, *, query=None) -> int:
     if not count:
         return 0
 
-    def det(a, b, c):
-        return (a[0] * (b[1]*c[2] - b[2]*c[1]) + a[1] * (b[2]*c[0] - b[0]*c[2])
-                + a[2] * (b[0]*c[1] - b[1]*c[0]))
+    def same_side(a, b, c, d, ulp):
+        normal = np.cross(a, b)
+        dc, dd = normal @ c, normal @ d
+        if dc * dd <= 0:
+            return False
+        # Rigid motion can round both tips of a coplanar overlap to
+        # the same side. Account for one ulp per edge coordinate in
+        # each of the three first-order terms of the triple product.
+        def resolved(tip, distance):
+            sensitivity = abs(normal) + abs(np.cross(b, tip)) + abs(np.cross(tip, a))
+            return abs(distance) > sensitivity @ ulp
+
+        return resolved(c, dc) and resolved(d, dd)
 
     # Nearly coplanar faces may overlap in projection. If the two remaining
     # vertices lie strictly on one side of the other plane, convexity proves
     # the common vertex is the only contact. Convert before subtracting.
-    f = np.asarray(faces)
+    v, f = np.asarray(vertices, dtype=float), np.asarray(faces)
     for i, j in pairs:
         common = set(f[i]).intersection(f[j])
-        if not common and _separated_projection(np.asarray(vertices)[f[i]], np.asarray(vertices)[f[j]]):
-            count -= 1
-        if len(common) != 1:
-            continue
-        origin = common.pop()
-        base = [Fraction(float(x)) for x in vertices[origin]]
-        a, b, c, d = ([Fraction(float(x)) - o for x, o in zip(vertices[k], base)]
-                      for k in (*f[i], *f[j]) if k != origin)
-        if det(a, b, c) * det(a, b, d) > 0 or det(c, d, a) * det(c, d, b) > 0:
+        ids = (*f[i], *f[j])
+        points = {k: np.array([Fraction(float(x)) for x in v[k]]) for k in ids}
+        if len(common) == 1:
+            origin = next(iter(common))
+            a, b, c, d = (points[k] - points[origin] for k in ids if k != origin)
+            ulp = np.spacing(np.max(np.abs(v[list(ids)]), axis=0))
+            if same_side(a, b, c, d, ulp) or same_side(c, d, a, b, ulp):
+                count -= 1
+                continue
+        if _separated_projection(points, f[i], f[j], common):
             count -= 1
     return count
 

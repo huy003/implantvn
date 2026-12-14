@@ -96,12 +96,14 @@ class MarginPairs:
     bsr_vector_ids: np.ndarray  # comparison only, NOT the indices for vertex data
 
 
-def filter_margin_pairs(points: Any, vectors: Any) -> MarginPairs:
+def filter_margin_pairs(points: Any, vectors: Any, *, preserve_endpoints: bool = False) -> MarginPairs:
     """EXE!140c527e0 → 140b09d30. Keep a single index stream for vertex pairs.
 
     The observed second cursor starts one record behind the point cursor.
     Expose that trace for comparisons without applying it to vertex normals.
     The 0.3f sampling step and its square are both binary32, distances binary64.
+    For an open guide flank the end cap is fixed. Replace nearby interior
+    samples with its endpoint, keeping the same index for point and vector.
     """
     p, v = np.asarray(points), np.asarray(vectors)
     if (p.ndim != 2 or p.shape[1] != 3 or not len(p) or v.shape != p.shape
@@ -110,18 +112,26 @@ def filter_margin_pairs(points: Any, vectors: Any) -> MarginPairs:
     p, v = p.astype(np.float64, copy=False), v.astype(np.float64, copy=False)
     step = np.float32(0.3)
     limit2 = float(step * step)
-    keep = [0]
-    for i in range(1, len(p)):
-        delta = p[i] - p[keep[-1]]
+
+    def spaced(i, j):
+        delta = p[i] - p[j]
         distance2 = float(delta @ delta)
         if not math.isfinite(distance2):
             raise MarginLineError("Khoảng cách giữa hai điểm không hữu hạn")
-        if len(p) <= 2 or distance2 > limit2:
+        return distance2 > limit2
+
+    keep = [0]
+    for i in range(1, len(p)):
+        if spaced(i, keep[-1]) or len(p) <= 2:
             keep.append(i)
-    ids = np.asarray(keep, dtype=np.int64)
-    observed = ids.copy()
+    observed = np.asarray(keep, dtype=np.int64)
     if len(p) > 2:
         observed[1:] -= 1
+    if preserve_endpoints and keep[-1] != len(p) - 1:
+        while len(keep) > 1 and not spaced(len(p) - 1, keep[-1]):
+            keep.pop()
+        keep.append(len(p) - 1)
+    ids = np.asarray(keep, dtype=np.int64)
     return MarginPairs(p[ids], v[ids], ids, observed)
 
 

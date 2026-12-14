@@ -46,6 +46,10 @@ __all__ = ["TriIndex", "HuggingError", "HugParams", "HugResult", "Hugger", "bsr_
 
 _ANG_NN = 1e-5  # BSR: tích |nu|^2 |m|^2 <= ngưỡng này thì góc := 0 (không phải epsilon mẫu số)
 _TINY = 1.1754944e-38  # FLT_MIN: ngưỡng "w > 0"
+# IVN geometric guard. At orthogonality adjacent normals no longer
+# have a positive projection on each other. Callers can protect gentler
+# creases too. This is independent of the BSR target search angle.
+ORTHOGONAL_FOLD_DEG = 90.0
 
 
 class HuggingError(GuideError):
@@ -91,7 +95,7 @@ def preview_guide_brush(vertices, faces, *, min_wall_mm: float, spacing_mm: floa
 
 @dataclass(frozen=True)
 class HugParams:
-    """Tham số hugging; TẤT CẢ bắt buộc (không mặc định lâm sàng)."""
+    """Tham số hugging bắt buộc và giới hạn nếp gấp hình học của IVN."""
 
     reach_mm: float            # R: tầm tìm đích
     target_gap_mm: float       # s: khe hở mong muốn tới mesh đích (dọc pháp tuyến mặt đích)
@@ -105,6 +109,7 @@ class HugParams:
     pull_a: float              # f_k = pull_a + pull_b / k
     pull_b: float
     ramp_rings: int            # số vòng dốc trọng số
+    crease_angle_deg: float = ORTHOGONAL_FOLD_DEG
 
     def __post_init__(self) -> None:
         R = _pos(self.reach_mm, "reach_mm")
@@ -125,6 +130,7 @@ class HugParams:
         if r > 1.0:
             raise HuggingError("angle_end_ratio phải <= 1")
         _pos(self.step_cap_factor, "step_cap_factor")
+        _crease_cos(self.crease_angle_deg)
         for nm in ("smooth_a", "smooth_b", "pull_a", "pull_b"):
             _pos(getattr(self, nm), nm, zero_ok=True)
 
@@ -150,6 +156,7 @@ class HugResult:
     n_locked: int
     max_displacement_mm: float
     history: Dict[str, list]
+    initial_rms_gap_mm: float  # same vertex IDs as rms_gap_mm, before any move
     converged: bool = False     # True chỉ khi thoát "good_enough" (|RMS - s| <= tol, sigma nhỏ); mọi lối thoát khác = chưa đạt dung sai
 
 
@@ -286,8 +293,15 @@ def _stats(d2: np.ndarray):
     return {"n": n, "mean": float(d2.mean()), "sigma": sd, "min": float(d2.min()), "max": float(d2.max())}
 
 
-def surface_feature_locks(vertices, faces) -> np.ndarray:
-    """Preserve open rims and folds where the adjacent normals cease to agree."""
+def _crease_cos(angle_deg):
+    angle = _pos(angle_deg, "crease_angle_deg")
+    if angle > ORTHOGONAL_FOLD_DEG:
+        raise HuggingError("crease_angle_deg phải nằm trong (0, 90]")
+    return math.cos(math.radians(angle))
+
+
+def surface_feature_locks(vertices, faces, *, crease_angle_deg=ORTHOGONAL_FOLD_DEG) -> np.ndarray:
+    """Preserve rims and both endpoints of edges at or above the normal angle."""
     from ivn.mesh_ops import _build_edge_table, _check_mesh
     from ivn.mesh_qc import MeshError
 
@@ -309,8 +323,8 @@ def surface_feature_locks(vertices, faces) -> np.ndarray:
     h1, h2 = table.order[starts], table.order[starts + 1]
     if np.any(table.a[h1] == table.a[h2]):
         raise HuggingError("Hướng mặt không nhất quán")
-    # Include a right angle up to rounding of unit normals.
-    sharp = np.einsum("ij,ij->i", normals[h1 // 3], normals[h2 // 3]) <= 64 * np.finfo(float).eps
+    cutoff = _crease_cos(crease_angle_deg)
+    sharp = np.einsum("ij,ij->i", normals[h1 // 3], normals[h2 // 3]) <= cutoff + 64 * np.finfo(float).eps
     half = np.concatenate((table.order[table.group_start[rim]], h1[sharp]))
     locked = np.zeros(len(v), dtype=bool)
     locked[table.a[half]] = locked[table.b[half]] = True
@@ -347,7 +361,7 @@ def _hug_candidate(
     from ivn.mesh_ops import _check_mesh
     from ivn.mesh_qc import MeshError
 
-    features = surface_feature_locks(vertices, faces)
+    features = surface_feature_locks(vertices, faces, crease_angle_deg=params.crease_angle_deg)
     v, f = _check_mesh(vertices, faces)
     v = v.copy()
     try:
@@ -468,14 +482,16 @@ def _hug_candidate(
     if not np.array_equal(v[lock], v0[lock]):
         raise HuggingError("Đỉnh khóa đã dịch")
     final_gap = unsigned_distance_to_mesh(tv, tf, v[last_ids])
+    initial_gap = unsigned_distance_to_mesh(tv, tf, v0[last_ids])
+    initial_rms = float(np.sqrt(np.mean(initial_gap ** 2)))
     last_rms = float(np.sqrt(np.mean(final_gap ** 2)))
-    if not math.isfinite(last_rms):
+    if not math.isfinite(last_rms) or not math.isfinite(initial_rms):
         raise HuggingError("Không đo được khe hở sau làm khít")
     if exit_reason == "good_enough" and abs(last_rms - s) > tol:
         exit_reason = "gap_outside_tolerance"
     disp = np.linalg.norm(v - v0, axis=1)
     return HugResult(v, done, exit_reason, last_rms, last_n, int((hug & free).sum()), int(lock.sum()),
-                     float(disp.max()), hist, converged=(exit_reason == "good_enough"))
+                     float(disp.max()), hist, initial_rms, converged=(exit_reason == "good_enough"))
 
 
 class Hugger:

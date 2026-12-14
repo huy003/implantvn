@@ -94,11 +94,13 @@ def decimate_quadric(
     keep_fraction: float,
     max_error_mm: float,
     protected_vertices: Optional[Any] = None,
+    preserve_stl: bool = False,
 ) -> DecimateResult:
     """Giảm còn khoảng ``keep_fraction`` số mặt (0 < keep_fraction < 1), không vượt ``max_error_mm`` (xem docstring module).
 
     ``protected_vertices``: chỉ số đỉnh không được dời/gộp (cạnh có đầu mút được bảo vệ chỉ co vào đỉnh đó nếu đầu
     kia không được bảo vệ). Trả ``stopped_by`` cho biết có đạt mục tiêu hay không (không đạt = không lỗi).
+    ``preserve_stl`` kiểm thêm cận làm tròn float32 trên từng mặt thay đổi ở mỗi lần co.
     """
     kf = _positive(keep_fraction, "keep_fraction")
     if kf >= 1.0:
@@ -153,6 +155,14 @@ def decimate_quadric(
     ver = np.zeros(nv, dtype=np.int64)
 
     vl = [(float(r[0]), float(r[1]), float(r[2])) for r in v]
+    # All candidates stay inside the original bounding box. One float32
+    # ulp per coordinate bounds the rounding errors of both edge endpoints.
+    edge_error = 0.0
+    if preserve_stl:
+        ulp = np.spacing(np.max(np.abs(v), axis=0).astype(np.float32))
+        edge_error = float(np.linalg.norm(ulp.astype(float)))
+        if not math.isfinite(edge_error):
+            raise MeshDecimateError("Không thể biểu diễn lưới ở độ chính xác STL")
 
     def nbrs(x):
         return {y for fi in vf[x] for y in tri[fi] if y != x}
@@ -233,13 +243,21 @@ def decimate_quadric(
                 p_old = [vl[i] for i in t]
                 p_new = [pp if i == x else vl[i] for i in t]
                 n_old = _cross3(_sub3(p_old[1], p_old[0]), _sub3(p_old[2], p_old[0]))
-                n_new = _cross3(_sub3(p_new[1], p_new[0]), _sub3(p_new[2], p_new[0]))
+                u, w = _sub3(p_new[1], p_new[0]), _sub3(p_new[2], p_new[0])
+                n_new = _cross3(u, w)
                 lo = math.sqrt(n_old[0] * n_old[0] + n_old[1] * n_old[1] + n_old[2] * n_old[2])
                 ln_ = math.sqrt(n_new[0] * n_new[0] + n_new[1] * n_new[1] + n_new[2] * n_new[2])
                 dot = n_old[0] * n_new[0] + n_old[1] * n_new[1] + n_old[2] * n_new[2]
                 if ln_ <= _MIN_AREA_FRACTION * lo or dot <= _MIN_NORMAL_COS * lo * ln_:
                     ok = False
                     break
+                if preserve_stl and pp != vl[x]:
+                    # Bound |(u+du) x (w+dw) - u x w| on the current
+                    # one-ring, including previously collapsed neighbours.
+                    error = edge_error * (math.hypot(*u) + math.hypot(*w) + edge_error)
+                    if dot <= lo * error:
+                        ok = False
+                        break
             if not ok:
                 break
         if not ok:

@@ -245,8 +245,8 @@ def suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> Tu
     checked(b + curve.buccal_margin_mm * directions, l - curve.lingual_margin_mm * directions)
 
     def side(points, margin):
-        pairs = filter_margin_pairs(points, directions)
-        if len(pairs.points) < 2 or pairs.point_ids[-1] != len(points) - 1:
+        pairs = filter_margin_pairs(points, directions, preserve_endpoints=True)
+        if len(pairs.points) < 2:
             raise GuideWindowError("Không đủ mốc để giữ hai đầu đường viền nướu")
         return pairs.points + margin * pairs.vectors, np.flatnonzero(selected)[pairs.point_ids].tolist()
 

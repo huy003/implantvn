@@ -12,11 +12,12 @@ from scipy.spatial.transform import Rotation
 from ivn import guide_pipeline as gp
 from ivn import insertion
 from ivn.frames import assert_rigid
-from ivn.guide_body import GuideBodyError, drop_thin_islands
+from ivn.guide_body import GuideBodyError, _collapse_locks, drop_thin_islands
 from ivn.guide_hug import Hugger, HuggingError, bsr_observed_hug_params, hug_mesh, surface_feature_locks
 from ivn.guide_window import GingivalCurve, suggest_guide_curve
 from ivn.margin_line import MarginLineError, filter_margin_pairs
-from ivn.mesh_ops import MeshOpsError, component_face_report, mesh_topology_report
+from ivn.mesh_decimate import decimate_quadric
+from ivn.mesh_ops import MeshOpsError, _brush_intersection_count, component_face_report, mesh_topology_report
 
 
 def bench_real_guide(key, *, spacing_mm, manual=False, postprocess=True):
@@ -195,6 +196,22 @@ def test_curve_pairs_keep_local_direction_before_smoothing():
     np.testing.assert_allclose(ring[1], .5 * expected + .25 * (ring[0] + ring[2]))
 
 
+@pytest.mark.parametrize("n", [101, 102, 103, 104, 126])
+def test_dense_open_flanks_preserve_end_caps_and_vector_ids(n):
+    x = np.arange(n) * .1
+    b = np.c_[x, np.full(n, 5.), 0 * x]
+    l = np.c_[x * 1.01, np.full(n, -5.), 0 * x]
+    d = (b - l) / np.linalg.norm(b - l, axis=1)[:, None]
+    curve = GingivalCurve([16] * n, b, l, 16, 0, 0, 1., 2.)
+    ring, info = suggest_guide_curve(curve, insertion_direction=[0, 0, 1])
+    outer, inner = info["buccal_ids"], info["lingual_ids"]
+    for points, ids in ((b, outer), (l, inner)):
+        assert ids[0] == 0 and ids[-1] == n - 1
+        assert np.all(np.linalg.norm(np.diff(points[ids], axis=0), axis=1) > .3)
+    expected = np.vstack(((b + d)[outer], (l - 2 * d)[inner[::-1]]))
+    np.testing.assert_allclose(ring, expected, atol=1e-12)
+
+
 @pytest.mark.parametrize("change", [
     dict(site_fdi=13), dict(fdi=[18, 17, 16, 15, 35]), dict(fdi=[18, 16, 17, 15, 14]),
     dict(mesial_teeth=True), dict(distal_teeth=-1), dict(buccal_margin_mm=np.inf),
@@ -272,6 +289,53 @@ def test_gingiva_to_blockout_to_decimation_and_hug(guide_inputs):
     assert result.metadata["hugging"]["rms_gap_mm"] == hug.last.rms_gap_mm
 
 
+@pytest.mark.parametrize("seed", [0, 4, 11])
+@pytest.mark.parametrize("height", [0., 1.e-9, 1.])
+def test_fan_separated_only_at_common_corner(seed, height):
+    # The first sector lies in x <= 0. The other has x > 0 except at
+    # the origin. Tiny z perturbations can confuse plane clipping.
+    r, shift = _pose(seed)
+    v = np.array([[0., 0., 0.], [0., .05, -.5], [-.1, -.45, .5],
+                  [.15, .45, 5.], [.45, -.25, 3.]])
+    v[:, 2] *= height
+    f = np.array([[0, 1, 2], [0, 3, 4]])
+    assert _brush_intersection_count(v @ r + shift, f) == 0
+
+
+@pytest.mark.parametrize("seed", [0, 4, 11, 57, 83])
+@pytest.mark.parametrize("height", [0., 1.e-8, 1.])
+def test_common_corner_never_excuses_overlap_or_piercing(seed, height):
+    # The segment from the shared origin to (0.5, 0.5, 0) belongs
+    # to both triangles for every height, including coplanar overlap.
+    r, shift = _pose(seed)
+    v = np.array([[0., 0., 0.], [2., 0., 0.], [0., 2., 0.],
+                  [.25, .75, height], [.75, .25, -height]])
+    f = np.array([[1, 0, 2], [3, 4, 0]])
+    assert _brush_intersection_count(v @ r + shift, f, query=[1]) == 1
+
+
+def test_shared_edge_is_allowed_only_without_overlap():
+    v = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [.5, -1., 0.]])
+    f = np.array([[0, 1, 2], [1, 0, 3]])
+    assert _brush_intersection_count(v, f) == 0
+    v[3, 1] = .25
+    assert _brush_intersection_count(v, f) == 1
+
+
+@pytest.mark.parametrize("fraction", [.5, .25])
+def test_repeated_collapses_keep_locked_cap_and_stl_topology(fraction):
+    v, f = icosphere(10., 4)
+    protected = v[:, 2] > 9.
+    locks = _collapse_locks(v, f, protected)
+    out = decimate_quadric(v, f, keep_fraction=fraction, max_error_mm=.5,
+                           protected_vertices=np.flatnonzero(locks), preserve_stl=True)
+    assert out.stopped_by == "target" and out.faces_after == fraction * len(f)
+    assert out.euler == 2 and out.max_collapse_error_mm <= .5
+    assert set(map(tuple, v[protected])) <= set(map(tuple, out.vertices))
+    report = insertion.check_prepared_surface((out.vertices, out.faces))
+    assert report["self_intersections"] == report["stl_self_intersections"] == 0
+
+
 @pytest.mark.parametrize("seed", [0, 7])
 def test_closed_mesh_after_valid_undercut_map_can_still_cross(seed):
     v, f = icosphere(2., 2)
@@ -293,25 +357,37 @@ def test_closed_mesh_after_valid_undercut_map_can_still_cross(seed):
 
 
 @pytest.mark.parametrize("seed", [0, 9])
-def test_concave_fold_and_rim_locked_and_inner_plane_gap_remeasured(seed):
+@pytest.mark.parametrize("angle", [45., 60., 89., 90., 2 * np.degrees(np.arctan(1.1)), 100.])
+def test_concave_fold_and_rim_locked_and_inner_plane_gap_remeasured(seed, angle):
     r, shift = _pose(seed)
     x, y = np.mgrid[-12:13, -8:9]
     i = np.arange(x.size).reshape(x.shape)[:-1, :-1].ravel()
     f = np.vstack([np.stack([i, i+17, i+18], 1), np.stack([i, i+18, i+1], 1)])
     x, y = x.ravel(), y.ravel()
-    surface = np.column_stack((x, y, np.abs(x) * 1.1))
+    slope = np.tan(np.radians(angle / 2))
+    surface = np.column_stack((x, y, np.abs(x) * slope))
     v = (surface + [0., 0., .7]) @ r + shift
     target = surface @ r + shift
-    locked = (x == 0) | (np.abs(x) == 12) | (np.abs(y) == 8)
-    np.testing.assert_array_equal(surface_feature_locks(v, f), locked)
-    params = bsr_observed_hug_params(4., 3., .2)
+    rim = (np.abs(x) == 12) | (np.abs(y) == 8)
+    locked = (x == 0) | rim
+    np.testing.assert_array_equal(surface_feature_locks(v, f), locked if angle >= 90 else rim)
+    np.testing.assert_array_equal(surface_feature_locks(v, f, crease_angle_deg=45.), locked)
+    params = replace(bsr_observed_hug_params(4., 3., .2), crease_angle_deg=45.)
     result = hug_mesh(v, f[:, ::-1], target, f, params=params, locked=np.zeros(len(v), bool))
     np.testing.assert_array_equal(result.vertices[locked], v[locked])
     local = (result.vertices - shift) @ r.T
-    gap = (local[:, 2] - 1.1 * np.abs(local[:, 0])) / np.hypot(1., 1.1)
+    gap = (local[:, 2] - slope * np.abs(local[:, 0])) / np.hypot(1., slope)
     np.testing.assert_allclose(gap[(np.abs(x) == 6) & (np.abs(y) < 3)], .2, atol=.02)
+    assert result.initial_rms_gap_mm == pytest.approx(.7 / np.hypot(1., slope))
+    assert abs(result.rms_gap_mm - .2) < abs(result.initial_rms_gap_mm - .2)
     with pytest.raises(HuggingError):
         hug_mesh(v, f, target, f.astype(float), params=params, locked=locked)
+
+
+@pytest.mark.parametrize("angle", [0., -1., 91., np.inf, np.nan, True])
+def test_invalid_crease_angle_rejected(angle):
+    with pytest.raises(HuggingError):
+        replace(bsr_observed_hug_params(4., 3., .2), crease_angle_deg=angle)
 
 
 @pytest.mark.parametrize("seed", [0, 4])
