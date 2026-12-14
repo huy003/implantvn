@@ -430,19 +430,15 @@ def _scanbody_consensus(src, dst, cfg, gates):
     """SAC over reciprocal descriptor matches. A box translation is never a result."""
     if len(src) < 3:
         raise AutoRegError("Insufficient reciprocal SHOT pairs")
-    # Sample across the whole mesh. A prefix of lexicographically ordered
-    # triples would repeatedly select the same first (possibly bad) feature.
-    rng = np.random.default_rng(cfg.seed)
-    if math.comb(len(src), 3) <= 125000:
-        triples = combinations(range(len(src)), 3)
-    else:
-        samples = rng.integers(len(src), size=(125000, 3))
-        samples.sort(axis=1)
-        triples = samples[(np.diff(samples, axis=1) > 0).all(axis=1)]
-    best = None
+    # Canonical pair order also fixes the order of floating-point reductions
+    # in Kabsch and the final tie break when support and residual are identical.
+    order = np.lexsort(np.column_stack((src, dst)).T[::-1])
+    src, dst = src[order], dst[order]
+    triples = combinations(range(len(src)), 3)
+    candidates = []
     seen = set()
     tolerance = float(np.float32(0.6))
-    for keep in _consensus_masks(src, dst, iter(triples), gates, tolerance):
+    for keep in _consensus_masks(src, dst, triples, gates, tolerance):
         n = int(keep.sum())
         if n < 3 or n < gates.min_icp_fitness * len(src):
             continue
@@ -455,20 +451,23 @@ def _scanbody_consensus(src, dst, cfg, gates):
                 or spread < gates.min_landmark_spread_ratio):
             continue
         t = reg._kabsch_se3(src[keep], dst[keep])
-        if np.any(np.linalg.norm(_apply(t, src[keep]) - dst[keep], axis=1) > tolerance):
+        residual = _apply(t, src[keep]) - dst[keep]
+        if np.any(np.linalg.norm(residual, axis=1) > tolerance):
             continue
-        if best is not None:
-            angle, shift = _pose_separation(t, best[1], src)
-            if (min(best[0], n) >= max(best[0], n) * cfg.ambiguity_score_ratio
-                    and (angle >= cfg.distinct_angle_deg or shift >= cfg.distinct_shift_mm)):
-                raise AutoRegError("Ambiguous scanbody SAC")
-        if best is None or n > best[0]:
-            best = n, t
-        if n == len(src):
-            break
-    if best is None:
+        candidates.append((n, float(np.sum(residual ** 2)), t))
+    if not candidates:
         raise AutoRegError("Scanbody SAC failed")
-    return best
+
+    # BSR B02 ranks support first, then total squared inlier error.
+    # Only a rival of the global winner can make the result ambiguous.
+    best_n, _, best_pose = min(candidates, key=lambda c: (-c[0], c[1]))
+    for n, _, pose in candidates:
+        if pose is best_pose or n < best_n * cfg.ambiguity_score_ratio:
+            continue
+        angle, shift = _pose_separation(pose, best_pose, src)
+        if angle >= cfg.distinct_angle_deg or shift >= cfg.distinct_shift_mm:
+            raise AutoRegError("Ambiguous scanbody SAC")
+    return best_n, best_pose
 
 
 def _consensus_masks(src, dst, triples, gates, tolerance):
@@ -628,6 +627,8 @@ def propose_ios_to_cbct(
             tooth_seed, centers, target_centers = reg.tooth_initial_pose(
                 teeth_ios, teeth_cbct, jaw=tooth_jaw, config=gates,
             )
+        except reg._AmbiguousToothPose as exc:
+            return AutoRegProposal(STATUS_UNKNOWN, REVIEW_STATUS, None, None, (str(exc),), {}, {}, "tooth_id")
         except RegistrationError as exc:
             raise AutoRegError(str(exc)) from exc
         # BSR 140b6f660. LPS +Z points superiorly, towards maxillary roots.

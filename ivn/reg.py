@@ -46,6 +46,10 @@ class RegistrationError(Exception):
     """Lỗi fail-closed khi dữ liệu đầu vào hoặc phép đăng ký không hợp lệ."""
 
 
+class _AmbiguousToothPose(RegistrationError):
+    """Planar centers cannot distinguish a reflected arch from a rigid flip."""
+
+
 FIXED_POSE_REQUIRES_STABILITY = "fixed_pose_requires_stability"
 
 
@@ -534,6 +538,13 @@ def tooth_initial_pose(
             or np.linalg.matrix_rank((src - src.mean(0)).T @ (dst - dst.mean(0))) < 2):
         raise RegistrationError("Degenerate, mirrored or inconsistent tooth centers")
     pose = _kabsch_se3(src, dst)
+    if _landmarks_chirality_degenerate(src, dst):
+        # For planar FDI seeds assume the two arches face the same way.
+        # In-plane yaw preserves the normal, even at 180 degrees. A mirror
+        # can fit with zero residual and det +1 only by flipping it over.
+        normal = np.linalg.svd(src - src.mean(0), full_matrices=False)[2][-1]
+        if normal @ pose[:3, :3] @ normal <= 0:
+            raise _AmbiguousToothPose("Ambiguous planar tooth orientation")
     # A bad label must not disappear through leave-one-out or a mean residual.
     if np.max(np.linalg.norm(apply_transform(pose, src) - dst, axis=1)) > config.max_landmark_drift_mm:
         raise RegistrationError("Inconsistent tooth correspondence")
@@ -566,6 +577,9 @@ def _scanbody_scores(h: np.ndarray, boundary: np.ndarray) -> np.ndarray:
         raise RegistrationError("Invalid signed curvature")
     h[boundary] = 0.0
     ranks = [int(0.05 * len(h)), int(0.95 * len(h))]
+    if ranks[0] == 0:
+        # Otherwise a single negative extreme can promote flat vertices.
+        raise RegistrationError("Insufficient samples for scanbody curvature ranks")
     a, b = np.partition(h, ranks)[ranks]
     if not b > a:
         raise RegistrationError("Indeterminate scanbody curvature ranks")
@@ -579,7 +593,7 @@ def _scanbody_score_mask(scores: np.ndarray) -> np.ndarray:
 
 
 def _scanbody_geometry(v: np.ndarray, f: np.ndarray):
-    from .mesh_ops import _build_edge_table
+    from .mesh_ops import _build_edge_table, _pinch_vertices
 
     et = _build_edge_table(f, len(v))
     start = et.group_start[et.group_count == 2]
@@ -590,6 +604,8 @@ def _scanbody_geometry(v: np.ndarray, f: np.ndarray):
     length = np.linalg.norm(face, axis=1)
     if np.any(length <= 0) or len(np.unique(f)) != len(v):
         raise RegistrationError("Degenerate or unreferenced scanbody geometry")
+    if _pinch_vertices(f, et, len(v)).any():
+        raise RegistrationError("Non-manifold scanbody vertex")
     return et, left, right, face / length[:, None]
 
 

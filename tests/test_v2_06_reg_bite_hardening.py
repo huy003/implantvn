@@ -58,6 +58,20 @@ def test_collinear_tooth_and_unpaired_input():
         auto.propose_ios_to_cbct(v, f, v, v, gates=GATES, config=CFG, stability=STAB, teeth_ios=line)
 
 
+def test_planar_fdi_half_turn_preserves_tilted_arch_normal():
+    plane = POINTS.copy()
+    plane[:, 2] = 0
+    tilt = Rotation.from_euler("x", 55, degrees=True)
+    ios = reg.ToothCenters(IDS, tilt.apply(plane))
+    yaw = tilt * Rotation.from_euler("z", 180, degrees=True) * tilt.inv()
+    dst = reg.ToothCenters(IDS, yaw.apply(ios.points))
+    fit, _, _ = reg.tooth_initial_pose(ios, dst, jaw="upper", config=GATES)
+    np.testing.assert_allclose(fit[:3, :3], yaw.as_matrix(), atol=1e-12)
+    mirrored = tilt.apply(plane @ np.diag([1., -1., 1.]))
+    with pytest.raises(reg.RegistrationError, match="planar"):
+        reg.tooth_initial_pose(ios, replace(dst, points=mirrored), jaw="upper", config=GATES)
+
+
 def test_both_public_paths_use_fdi_and_keep_full_qc():
     ph = make_ios_cbct_phantom(noise_sd_mm=0., seed=73)
     v, f = ph["ios_vertices"], ph["ios_faces"]
@@ -146,6 +160,9 @@ def test_rank_indices_clipping_and_closed_score_interval():
     for invalid in ([], [1.] * 20, [1., np.nan]):
         with pytest.raises(reg.RegistrationError):
             reg._scanbody_scores(invalid, np.array([], int))
+    for n in range(2, 20):
+        with pytest.raises(reg.RegistrationError):
+            reg._scanbody_scores(np.linspace(-1, 1, n), np.array([], int))
 
 
 def test_signed_projection_two_holes_and_reversal():
@@ -247,6 +264,23 @@ def test_sac_outlier_and_degenerate_inputs():
     for p in (x[:2], line):
         with pytest.raises(auto.AutoRegError):
             auto._scanbody_consensus(p, p, CFG, GATES)
+
+
+def test_sac_equal_support_uses_squared_error_and_vetoes_distinct_rival():
+    tetra = np.array([[0., 0, 0], [4., 0, 0], [0., 4, 0], [0., 0, 4]])
+    src = np.vstack([tetra - 10, tetra + 10])
+    dst = src.copy()
+    dst[:4, 0] += 3
+    dst[0, 1] += .1  # First tetrahedron has a nonzero fit residual.
+    rng = np.random.default_rng(71)
+    for _ in range(8):
+        order = rng.permutation(len(src))
+        n, pose = auto._scanbody_consensus(src[order], dst[order], CFG, GATES)
+        assert n == 4
+        np.testing.assert_allclose(pose, np.eye(4), atol=1e-12)
+    dst[:4, 0] += 9  # Same support, now beyond distinct_shift_mm.
+    with pytest.raises(auto.AutoRegError, match="Ambiguous"):
+        auto._scanbody_consensus(src, dst, CFG, GATES)
 
 
 @pytest.mark.parametrize("mode", ["clean", "upper_only_bite", "lower_only_bite", "insufficient_overlap"])
