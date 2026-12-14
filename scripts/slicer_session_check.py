@@ -5,7 +5,7 @@
         --additional-module-paths <repo>/slicer/ImplantVN --python-script scripts/slicer_session_check.py \
         --exit-after-startup [--repo <repo>] [--bundles <dir co r46/>]
 
-Nap demo R46 -> go ma bac si -> duyet Buoc 1-6 -> Buoc 7: doi o so platform (chinh tay) + them cua so mang ->
+Kiem dinh -> nap demo R46 -> duyet Buoc 1-6 -> Buoc 7: doi o so platform (chinh tay) + them cua so mang ->
 Luu phien (thu muc tam, ban sao bundle) -> Hoan tac x2 -> Lam lai x2 -> Mo lai phien -> kiem so do pose/cua so/cong duyet.
 Chi du lieu tong hop (phantom), thu muc tam.
 """
@@ -18,9 +18,9 @@ import traceback
 from pathlib import Path
 
 ACTOR = "BAC-SI-TAI-MAY"  # khong con o nhap ma (Huy 11/12)
-T_LOAD = "ca demo (phantom"
-T_REVIEW = "Bắt đầu rà soát"
-T_APPROVE = "Duyệt bước này"
+T_LOAD = "N\u1ea1p ca \u0111\u00e3 ch\u1ecdn"
+T_REVIEW = "B\u1eaft \u0111\u1ea7u r\u00e0 so\u00e1t"
+T_APPROVE = "Duy\u1ec7t b\u01b0\u1edbc n\u00e0y"
 
 
 def _arg(name):
@@ -48,10 +48,15 @@ def main():
     os.environ["IMPLANTVN_DEMO_BUNDLE_DIR"] = bundles
     need((Path(bundles) / "r46" / "manifest.json").is_file(), "khong co bundle r46 tai " + bundles)
 
+    os.environ["IVN_SHOW_PHANTOM"] = "1"
+    os.environ["IMPLANTVN_NO_AUTOLOAD"] = "1"
     rep = slicer.modules.implantvn.createNewWidgetRepresentation()
     shell = rep.self().shell_view
-    root = shell.root_widget
     pump = slicer.app.processEvents
+    shell.chairside.advanced.setChecked(True)
+    shell.set_workflow_mode("audit")
+    pump()
+    need(shell.session.workflow_mode == "audit", "khong vao duoc che do kiem dinh")
 
     def btn(widget, text):
         for b in widget.findChildren(QPushButton):
@@ -84,10 +89,14 @@ def main():
         session_file = case_dir / "r46.ivnsess.json"
 
         combo = shell._demo_case_combo
-        combo.setCurrentIndex(combo.findData("r46"))
+        idx = combo.findData("r46")
+        need(idx >= 0, "combo thieu muc r46")
+        combo.setCurrentIndex(idx)
         pump()
-        click(btn(root, T_LOAD))
+        need(str(shell._load_btn.text) == T_LOAD, "sai nhan nut nap ca")
+        click(shell._load_btn)
         need(not status().startswith("BLOCKED"), "nap ca loi: " + status())
+        need(shell.session.demo_bundle.case_key == "r46", "nap sai ca")
         assert shell._actor_id() == ACTOR, "o bac si khong tu chon san: %r" % shell._actor_id()
         pump()
         sp = shell.session_panel
@@ -125,7 +134,7 @@ def main():
         need(gate.graph.a["implant_candidates"].version == v0 + 1, "phai co dung 1 version sau chinh tay")
         need(sp._stack.can_undo, "Hoan tac phai bat sau chinh tay")
         # 2) them cua so mang
-        click(btn(shell.guide_window_panel.widget, "Thêm cửa sổ"))
+        click(btn(shell.guide_window_panel.widget, "Th\u00eam c\u1eeda s\u1ed5"))
         need(len(shell.guide_window_panel.step.windows) == 1, "chua them duoc cua so")
         win = shell.guide_window_panel.step.windows[0]
         print("[SESSION] edit: platform %s -> %s; windows=%d; implant v%d" % (
