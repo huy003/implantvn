@@ -1,4 +1,4 @@
-"""Slicer 5.8.1, LANG=C, headless Qt check on authorized segmented demo bundles.
+"""Slicer 5.8.1, UTF-8, headless Qt check on authorized segmented demo bundles.
 
 Use the same launch arguments and IMPLANTVN_DEMO_BUNDLE_DIR as slicer_e2e_real_chain.py.
 No approval actions. The prep fixture tests the widgets separately from the IOS:
@@ -84,6 +84,7 @@ def _measure(shell, key, manager, pose):
     from ImplantVNLib.logic.mrml_bridge import set_linear_transform_from_lps
     from ImplantVNLib.logic.reslice_measure_step import RAW_INTENSITY_LABEL
     from ImplantVNLib.ui.reslice_measure_panel import _RULERS
+    from ivn.bone_quality import GRAY_VALUE_LABEL
 
     _step(shell, 5)
     panel = shell.reslice_measure_panel
@@ -116,16 +117,21 @@ def _measure(shell, key, manager, pose):
         assert node.GetNumberOfDefinedControlPoints() == 0
         node.RemoveAllControlPoints()
         _add_points(node, origin + offsets)
-        assert panel._ruler_labels[kind].text == expected, ascii(str(panel._ruler_labels[kind].text))
+        label = f"Khoảng cách thẳng giữa hai điểm đã chọn · {expected}" if kind == "distance" else expected
+        assert panel._ruler_labels[kind].text == label, ascii(str(panel._ruler_labels[kind].text))
         _log(key, f"M2-04 {kind}", "PASS " + expected.replace("\u00b0", "deg"))
 
-    _click(buttons["L\u1ea5y m\u1eabu d\u1ecdc tr\u1ee5c implant"])
+    _click(buttons["Lấy mẫu GV dọc trục và quanh chóp implant"])
     rows = panel.profile.toPlainText().splitlines()
-    assert len(rows) == 12 and rows[0] == RAW_INTENSITY_LABEL
-    for row, depth in zip(rows[1:], np.linspace(0, pose.length_mm, 11)):
-        position, unit, value = row.split()
-        assert position == f"{depth:.2f}" and unit == "mm" and np.isfinite(float(value))
-    _log(key, "M2-04 profile", "PASS 11 raw samples, UNCALIBRATED")
+    assert len(rows) == 14 and rows[:2] == [GRAY_VALUE_LABEL, RAW_INTENSITY_LABEL]
+    radius = 0.6 * pose.diameter_mm / 2
+    assert rows[2] == f"Độ sâu (mm) | Trục (GV) | TB 4 điểm vòng r = {radius:.2f} mm (GV)"
+    assert rows[-1].endswith("  (chóp)")
+    rows[-1] = rows[-1].removesuffix("  (chóp)")
+    for row, depth in zip(rows[3:], np.linspace(0, pose.length_mm, 11)):
+        position, center, ring = row.split(" | ")
+        assert position == f"{depth:.2f}" and np.isfinite([float(center), float(ring)]).all()
+    _log(key, "M2-04 profile", "PASS 11 depths, axis and ring GV, UNCALIBRATED")
 
     _step(shell, 7)
     editor = shell.implant_edit_panel.editor
