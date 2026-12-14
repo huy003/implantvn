@@ -48,6 +48,20 @@ def assert_rigid(m: np.ndarray, *, tol: float = 1e-6, name: str = "transform") -
         raise FrameError(f"{name}: det={d:.6f} ≠ 1")
 
 
+def inverse_rigid(m: np.ndarray, *, name: str = "transform") -> np.ndarray:
+    """Đảo chiều transform affine. Kiểm cả hai chiều trước khi dùng với apply."""
+    m = np.asarray(m, float)
+    assert_rigid(m, name=name)
+    if not np.array_equal(m[3], [0, 0, 0, 1]):
+        raise FrameError(f"{name}: hàng cuối phải là (0,0,0,1)")
+    try:
+        inverse = np.linalg.inv(m)
+    except np.linalg.LinAlgError as exc:
+        raise FrameError(f"{name}: không có nghịch đảo") from exc
+    assert_rigid(inverse, name=f"inverse({name})")
+    return inverse
+
+
 def apply(m: np.ndarray, pts) -> np.ndarray:
     pts = np.atleast_2d(np.asarray(pts, float))
     return (np.c_[pts, np.ones(len(pts))] @ np.asarray(m, float).T)[:, :3]

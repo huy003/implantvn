@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_at": "2026-12-13",
+  "updated_at": "2026-12-14",
   "purpose": "Complete 100% tracker covering all 18 technical categories in BSR coverage_manifest.md and all 13 cloned OSS repositories in opensource/. No agent or Lead may claim full extraction while any item remains OPEN.",
   "items": [
     {
@@ -757,7 +757,11 @@
         "oss": [
           "opensource/Dental-CBCT-Viewer/src/core/fiducials.ts"
         ],
-        "action": "Đối chiếu GPI với tọa độ marker qua hai pose đã biết và nghịch đảo. Tách schema, từ chối thiếu marker hoặc frame."
+        "action": "Đối chiếu GPI với tọa độ marker qua hai pose đã biết và nghịch đảo. Tách schema, từ chối thiếu marker hoặc frame.",
+        "implementation": "ivn/nav_export.py gpi_dumps và gpi_loads kiểm CBCT_LPS → GPI_MARKER (mm) với từng cặp marker theo ID. ivn/frames.py inverse_rigid kiểm cả hai chiều. Schema implantvn.gpi_research chỉ dùng nghiên cứu, ESTIMATED, không hiệu chuẩn.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-13_DONE.md",
+        "tests": "tests/test_v2_13_nav_export_proto.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-12-01",
@@ -907,7 +911,11 @@
         "oss": [
           "opensource/Dental-CBCT-Viewer/src/core/planIO.ts"
         ],
-        "action": "Sửa chú thích và kiểm descriptor độc lập. ImplantPB 3–5 là double, PlanPB có 47 trường tới tag 49. Phân biệt khai báo và trường phát, OSS chỉ đối chiếu version."
+        "action": "Sửa chú thích và kiểm descriptor độc lập. ImplantPB 3–5 là double, PlanPB có 47 trường tới tag 49. Phân biệt khai báo và trường phát, OSS chỉ đối chiếu version.",
+        "implementation": "ivn/nav_export.py read_xnav_descriptor và inspect_xnav_payload đọc riêng DescriptorProto và đếm trường thực phát trong payload tổng hợp. ImplantPB 3–5 double, PlanPB khuyết 21 và 27, 12 bắt buộc. Giữ chặn ma trận mặc định và gói hãng.",
+        "evidence_doc": "outputs/agent_mailbox/to_claude/V2-13_DONE.md",
+        "tests": "tests/test_v2_13_nav_export_proto.py",
+        "independent_review": "pending"
       },
       {
         "id": "R-13-03",
