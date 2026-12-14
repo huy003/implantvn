@@ -57,9 +57,14 @@ __all__ = [
     "mean_curvature_meyer",
     "subdivide_long_edges",
     "trace_margin_line",
+    "inside_cell_ids",
+    "intersection_loop",
+    "project_selection_loop",
+    "waxup_opposites",
+    "compare_gw_seeds",
 ]
 
-MODULE_VERSION = "K21-1"
+MODULE_VERSION = "K21-2"
 _DENTCRAFT_COMMIT = "70882f966a453d9d0ecd60ba3981f9c4897b5555"
 
 # Hằng số port nguyên từ DentCraft margin.rs (không phải ngưỡng lâm sàng): chỉ dùng khi cost_model="dentcraft".
@@ -72,6 +77,8 @@ _DC_COST_FLOOR = 1e-6
 _DC_DETOUR_FACTOR = 1.4
 _DC_DETOUR_SLACK_MM = 0.3
 _BSR_CHAIN_DEFER_FACTOR = 2  # dừng vòng ghép đoạn khi bộ đếm >= 2 x số đoạn còn trong hàng (BSR, đã xác minh)
+# CAD 1800badc0, float 180e2c4b8. Selection weights, independent of ridge curvature.
+_SELECTION_SIGMA2_MM2 = float(np.float32(0.05) ** np.float32(2))
 _MAX_SUBDIVISION_PASSES = 16
 
 
@@ -424,7 +431,8 @@ def _edge_index(g: _Graph, a: int, b: int) -> int:
     return i
 
 
-def _shortest_path(g: _Graph, w: np.ndarray, edge_ok: np.ndarray, src: int, dst: int) -> Optional[List[int]]:
+def _shortest_path(g: _Graph, w: np.ndarray, edge_ok: np.ndarray, src: int, dst: int,
+                   *, destination_weight: Optional[np.ndarray] = None) -> Optional[List[int]]:
     """Dijkstra (scipy) trên các cạnh edge_ok với trọng số w > 0. Trả None nếu không có đường."""
     if src == dst:
         return [src]
@@ -434,7 +442,11 @@ def _shortest_path(g: _Graph, w: np.ndarray, edge_ok: np.ndarray, src: int, dst:
     ww = w[sel]
     r = np.concatenate([g.eu[sel], g.ev[sel]])
     c = np.concatenate([g.ev[sel], g.eu[sel]])
-    gm = sparse.csr_matrix((np.concatenate([ww, ww]), (r, c)), shape=(g.n, g.n))
+    cost = np.concatenate([ww, ww])
+    if destination_weight is not None:
+        # CAD 180167720. Reversing an edge changes the denominator.
+        cost /= destination_weight[c] ** 2
+    gm = sparse.csr_matrix((cost, (r, c)), shape=(g.n, g.n))
     dist, pred = csgraph.dijkstra(gm, directed=True, indices=src, return_predecessors=True)
     if not math.isfinite(float(dist[dst])):
         return None
@@ -446,6 +458,131 @@ def _shortest_path(g: _Graph, w: np.ndarray, edge_ok: np.ndarray, src: int, dst:
         path.append(p)
     path.reverse()
     return path
+
+
+def _selection_mask(scalars: Any) -> np.ndarray:
+    """CAD 18004c3e0 and 1800fc800 share this sign test. Preserve subnormal positives."""
+    s = np.asarray(scalars)
+    if s.ndim != 1 or not s.size or s.dtype.kind not in "fiu" or not np.isfinite(s).all():
+        raise MarginLineError("selection scalars must be a finite real vector")
+    return s <= 0
+
+
+def inside_cell_ids(faces: Any, scalars: Any) -> np.ndarray:
+    """Original cell IDs with all three vertices selected. No clipping or inference of closure."""
+    mask = _selection_mask(scalars)
+    f = np.asarray(faces)
+    if (f.ndim != 2 or f.shape[1] != 3 or f.dtype.kind not in "iu"
+            or np.any(f < 0) or np.any(f >= len(mask))):
+        raise MarginLineError("invalid selection triangle IDs")
+    return np.flatnonzero(mask[f].all(axis=1))
+
+
+def compare_gw_seeds(eligible: Any, draws: Any) -> Dict[str, Any]:
+    """Replay CAD 18009fe10 with caller-supplied rand() results and audit skipped IDs.
+
+    Eligibility includes presence, incident face and state. Production K23 uses
+    every supplied source and never draws random seeds from this mesh helper.
+    """
+    valid = np.asarray(eligible)
+    if valid.ndim != 1 or valid.dtype.kind != "b" or not valid.any():
+        raise MarginLineError("no eligible GW seed")
+    n = len(valid)
+    budget = n // 10
+    r = np.asarray(draws)
+    if (r.ndim != 1 or len(r) < budget
+            or (r.size and (r.dtype.kind not in "iu" or np.any(r < 0)))):
+        raise MarginLineError("invalid GW replay draws")
+    levels = r[:budget].astype(np.uint64, copy=False) % 10000
+    tried = np.floor((levels / 10000.0) * n).astype(np.int64)
+    hits = np.flatnonzero(valid[tried])
+    if hits.size:
+        tried = tried[:hits[0] + 1]
+    all_ids = np.flatnonzero(valid)
+    return {"budget": budget, "tried": tried, "sampled_id": int(tried[-1]) if hits.size else None,
+            "exhaustive_ids": all_ids, "missed_ids": np.setdiff1d(all_ids, tried)}
+
+
+def _axis_unit(axis: Any) -> np.ndarray:
+    a = np.asarray(axis, dtype=float)
+    if a.shape != (3,) or not np.isfinite(a).all() or not np.any(a):
+        raise MarginLineError("axis phải là vector 3 hữu hạn, khác 0")
+    a = a / np.abs(a).max()
+    return a / np.linalg.norm(a)
+
+
+def intersection_loop(vertices: Any, edges: Any, *, axis: Any) -> np.ndarray:
+    """Order a single undirected intersection by original ID. Never weld a narrow gap.
+
+    The caller supplies the actual segments after intersection or cleaning. Separate
+    degree, connectivity and projected simplicity checks also reject nested contours.
+    """
+    v, e = np.asarray(vertices, dtype=float), np.asarray(edges)
+    if v.ndim != 2 or v.shape[1] != 3 or not np.isfinite(v).all():
+        raise MarginLineError("invalid intersection vertices")
+    if not e.size:
+        raise MarginLineError("empty intersection")
+    if (e.ndim != 2 or e.shape[1] != 2 or e.dtype.kind not in "iu"
+            or np.any(e < 0) or np.any(e >= len(v))):
+        raise MarginLineError("invalid intersection edge IDs")
+    adj: Dict[int, List[int]] = {}
+    for a, b in e.tolist():
+        if a == b or b in adj.get(a, ()):
+            raise MarginLineError("degenerate or repeated intersection edge")
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    if any(len(nb) != 2 for nb in adj.values()):
+        raise MarginLineError("open or branched intersection")
+    first = int(e[0, 0])
+    loop = [first]
+    prev, cur = first, int(e[0, 1])
+    while cur != first:
+        loop.append(cur)
+        a, b = adj[cur]
+        prev, cur = cur, b if a == prev else a
+    if len(loop) != len(adj):
+        raise MarginLineError("multiple intersection components")
+    _check_simple_projection(v[loop], _axis_unit(axis))
+    return np.asarray(loop, dtype=np.int64)
+
+
+def _partition_margin(v: np.ndarray, f: np.ndarray, loop: np.ndarray) -> Dict[str, int]:
+    """Cut dual adjacency on exactly the supplied mesh edges, preserving thin faces.
+
+    Report whole-cell selection on the smaller patch separately. A triangle with
+    three boundary vertices satisfies the scalar predicate on either side, so
+    whole-cell selection cannot establish that the contour separates the mesh.
+    """
+    n = len(v)
+    et = _build_edge_table(f, n)
+    nxt = np.roll(loop, -1)
+    keys = np.minimum(loop, nxt) * n + np.maximum(loop, nxt)
+    cut = np.isin(et.sorted_key[et.group_start], keys)
+    if cut.sum() != len(loop) or np.any(et.group_count[cut] != 2):
+        raise MarginLineError("margin must follow interior mesh edges")
+    shared = et.group_start[(et.group_count == 2) & ~cut]
+    left, right = et.order[shared] // 3, et.order[shared + 1] // 3
+    dual = sparse.coo_matrix((np.ones(len(left), np.int8), (left, right)), shape=(len(f), len(f)))
+    count, labels = csgraph.connected_components(dual, directed=False)
+    seam = et.group_start[cut]
+    if count != 2 or np.any(labels[et.order[seam] // 3] == labels[et.order[seam + 1] // 3]):
+        raise MarginLineError("margin does not separate two face components")
+    smaller = labels == np.argmin(np.bincount(labels))
+    signs = np.ones(n, dtype=np.int8)
+    signs[f[smaller]] = -1
+    signs[loop] = 0
+    return {"face_components_after_cut": int(count), "smaller_patch_cells": int(smaller.sum()),
+            "whole_cells_nonpositive": int(len(inside_cell_ids(f, signs)))}
+
+
+def _margin_digest(v: np.ndarray, f: np.ndarray, loop: np.ndarray) -> str:
+    """Bind vertex IDs to the actual post-subdivision mesh, including face order."""
+    h = hashlib.sha256()
+    for values in (v, f, loop):
+        data = np.ascontiguousarray(values)
+        h.update(str((data.shape, data.dtype.str)).encode("ascii"))
+        h.update(data)
+    return h.hexdigest()
 
 
 # --------------------------------------------------------------------------------------------------
@@ -547,6 +684,8 @@ def _closest_face_vertex(
     k = min(16, len(V))
     _, nn = tree.query(pt, k=k)
     nn = np.atleast_1d(nn)
+    if not len(nn) or np.any(nn < 0) or np.any(nn >= len(V)):
+        raise MarginLineError("invalid nearest vertex ID")
     indptr, flist = vert_faces
     faces = np.unique(np.concatenate([flist[indptr[i] : indptr[i + 1]] for i in nn]))
     if len(faces) == 0:
@@ -556,16 +695,22 @@ def _closest_face_vertex(
     rad = float(np.linalg.norm(V[F] - cen[:, None, :], axis=2).max())
     cand = np.flatnonzero(np.linalg.norm(cen - pt, axis=1) <= d0 + rad + 1e-12)
     best_d = np.inf
-    best_f = -1
+    best_id = -1
+    best_d2 = np.inf
     for fi in cand:
         t = V[F[fi]]
         d = _point_triangle_distance(pt, t[0], t[1], t[2])
-        if d < best_d:
-            best_d = d
-            best_f = int(fi)
-    corners = F[best_f]
-    j = int(np.argmin(np.linalg.norm(V[corners] - pt, axis=1)))
-    return int(corners[j]), float(best_d)
+        if d <= best_d:
+            # Preserve the nearest-face constraint on sparse scans. Among tied
+            # corners use the last original vertex ID (CAD 1800d3180, d² <= best).
+            d2 = np.einsum("ij,ij->i", t - pt, t - pt)
+            minimum = float(d2.min())
+            vid = int(F[fi][d2 == minimum].max())
+            if (d, minimum, -vid) < (best_d, best_d2, -best_id):
+                best_d, best_d2, best_id = d, minimum, vid
+    if best_id < 0 or not math.isfinite(best_d2) or not math.isfinite(best_d):
+        raise MarginLineError("no valid nearest face vertex")
+    return best_id, float(best_d)
 
 
 def _point_triangle_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
@@ -747,6 +892,93 @@ def _bsr_edge_weights(g: _Graph, h: np.ndarray, c: float) -> np.ndarray:
     return ew + c * g.elen
 
 
+def _selection_distance2(v: np.ndarray, samples: np.ndarray) -> np.ndarray:
+    """CAD 1800badc0 uses only the two segments incident on the nearest sample."""
+    nxt = np.roll(samples, -1, axis=0)
+    delta = nxt - samples
+    length2 = np.einsum("ij,ij->i", delta, delta)
+    if np.any(length2 <= 0) or not np.isfinite(length2).all():
+        raise MarginLineError("degenerate selection segment")
+    near = cKDTree(samples).query(v)[1]
+    best = np.full(len(v), np.inf)
+    for j in (near, near - 1):
+        q = v - samples[j]
+        t = np.clip(np.einsum("ij,ij->i", q, delta[j]) / length2[j], 0, 1)
+        q -= t[:, None] * delta[j]
+        best = np.minimum(best, np.einsum("ij,ij->i", q, q))
+    return best
+
+
+def _selection_weights(v: np.ndarray, samples: np.ndarray) -> np.ndarray:
+    return 1.0 + 10.0 * np.exp(-_selection_distance2(v, samples) / (2.0 * _SELECTION_SIGMA2_MM2))
+
+
+def _greedy_leg(v: np.ndarray, g: _Graph, allowed: np.ndarray, src: int, dst: int) -> Optional[List[int]]:
+    """Advance along the chord. A dead end invalidates the entire tentative leg."""
+    direction = v[dst] - v[src]
+    path = [src]
+    visited = {src}
+    while path[-1] != dst:
+        a = path[-1]
+        nb = g.indices[g.indptr[a]:g.indptr[a + 1]]
+        if dst in nb:
+            return path + [dst]
+        nb = nb[allowed[nb] & (((v[nb] - v[a]) @ direction) > 0)]
+        if not len(nb):
+            return None
+        distance = np.linalg.norm(np.cross(v[nb] - v[src], direction), axis=1)
+        b = int(nb[distance.argmin()])
+        if b in visited:
+            return None
+        path.append(b)
+        visited.add(b)
+    return path
+
+
+def _selection_path(v: np.ndarray, g: _Graph, ids: List[int], allowed: np.ndarray,
+                    *, mode: str) -> Tuple[List[int], List[int]]:
+    # CAD 1800bc070 has two distinct branches. The greedy retry uses ordinary
+    # edge lengths and restarts at the original source, never at the dead end.
+    if mode not in ("gaussian", "greedy"):
+        raise MarginLineError("selection mode must be gaussian or greedy")
+    if not allowed[ids].all():
+        raise MarginLineError("selection sample outside permitted region")
+    weights = _selection_weights(v, v[ids]) if mode == "gaussian" else None
+    free = allowed.copy()
+    free[ids] = False
+    loop: List[int] = []
+    retries = []
+    for i, a in enumerate(ids):
+        b = ids[(i + 1) % len(ids)]
+        free[a] = free[b] = True
+        path = _greedy_leg(v, g, free, a, b) if mode == "greedy" else None
+        if path is None:
+            if mode == "greedy":
+                retries.append(i)
+            path = _shortest_path(g, g.elen, free[g.eu] & free[g.ev], a, b, destination_weight=weights)
+        if path is None:
+            raise MarginLineError(f"unreachable selection leg {i}")
+        free[path] = False
+        loop.extend(path[:-1])
+    return loop, retries
+
+
+def project_selection_loop(vertices: Any, faces: Any, sample_ids: Any, *, axis: Any,
+                           mode: str) -> Tuple[np.ndarray, List[int]]:
+    """Follow an ordered sparse loop on one sheet. Return vertex IDs and retried leg indices."""
+    v, f = _check_mesh(vertices, faces)
+    ids = np.asarray(sample_ids)
+    if (ids.ndim != 1 or ids.dtype.kind not in "iu" or len(ids) < 3 or ids.min() < 0
+            or ids.max() >= len(v) or len(np.unique(ids)) != len(ids)):
+        raise MarginLineError("invalid or repeated selection sample IDs")
+    ax = _axis_unit(axis)
+    _check_simple_projection(v[ids], ax)
+    region = _analyse_region(v, f, ids, None)
+    loop, retries = _selection_path(v, _build_graph(v, region.F), ids.tolist(), region.in_comp, mode=mode)
+    edges = np.column_stack((loop, np.roll(loop, -1)))
+    return intersection_loop(v, edges, axis=ax), retries
+
+
 def _axis_eps(V: np.ndarray) -> float:
     return 1e-9 * max(float(np.linalg.norm(V.max(axis=0) - V.min(axis=0))), 1e-12)
 
@@ -797,6 +1029,11 @@ def _route_bsr(
                 queue.append((k, a, b))
                 counter += 1
                 continue
+            if third:
+                # A third anchor would be visited twice. Reproject the chain
+                # with the other anchors blocked, then run all normal loop gates.
+                notes.append("bsr_selection_gaussian_retry=ESTIMATED")
+                return _selection_path(V, g, waypoints, allowed, mode="gaussian")[0]
             if deadlock:
                 deadlocks += 1
             legs[k] = path
@@ -1154,6 +1391,50 @@ def _polygon_self_intersects(P3: np.ndarray, axis: np.ndarray) -> bool:
     return False
 
 
+def _check_simple_projection(points: np.ndarray, axis: np.ndarray) -> None:
+    rel = points - points[0]
+    projected = rel - np.outer(rel @ axis, axis)
+    edges = np.roll(projected, -1, axis=0) - projected
+    if (np.any(np.linalg.norm(edges, axis=1) == 0)
+            or not np.any(np.cross(edges, np.roll(edges, 1, axis=0)) @ axis)
+            or _polygon_self_intersects(projected, axis)):
+        raise MarginLineError("đường biên tự cắt trên hình chiếu 2D dọc trục (cung ngược/đè lên nhau)")
+
+
+def waxup_opposites(points: Any, *, axis: Any) -> Tuple[np.ndarray, int]:
+    """Sample a cyclic waxup at phase i/n + 1/2 and find its lowest pair midpoint.
+
+    As in CAD 1800caf10 the phase is the sample parameter. Odd counts need
+    interpolation between two samples, including across the seam. Dotting with
+    the directed local axis avoids an undefined rotation axis at antiparallel.
+    """
+    p = np.asarray(points, dtype=float)
+    if p.ndim != 2 or p.shape[1] != 3 or len(p) < 3 or not np.isfinite(p).all():
+        raise MarginLineError("invalid waxup samples")
+    ax = _axis_unit(axis)
+    _check_simple_projection(p, ax)
+    return _opposite_pairs(p, ax)
+
+
+def _opposite_pairs(p: np.ndarray, axis: np.ndarray) -> Tuple[np.ndarray, int]:
+    half = len(p) // 2
+    opposite = np.roll(p, -half, axis=0)
+    if len(p) % 2:
+        opposite = 0.5 * opposite + 0.5 * np.roll(opposite, -1, axis=0)
+    heights = ((p - p[0]) + (opposite - p[0])) @ axis
+    # CAD 1800cab60 retains the first equal minimum. A common rigid rotation
+    # introduces roundoff in the projections of coplanar points. Bound the
+    # subtraction, addition and 3-term dot product in floating-point arithmetic
+    # only, without a geometric tolerance. A coordinate axis needs no dot sum.
+    low = int(np.argmin(heights))
+    if np.count_nonzero(axis) > 1:
+        u = np.finfo(float).eps / 2
+        gamma = (7 * u) / (1 - 7 * u)
+        error = gamma * ((np.abs(p) + np.abs(opposite) + 2 * np.abs(p[0])) @ np.abs(axis))
+        low = int(np.flatnonzero(heights - error <= heights[low] + error[low])[0])
+    return opposite, low
+
+
 def _validate_loop(
     loop: List[int],
     g: _Graph,
@@ -1188,8 +1469,7 @@ def _validate_loop(
             "đường biên dao động/leo dọc trục %.4g mm > max_axial_range_mm=%g (leo mặt nhai/góc lõm?)"
             % (float(axial.max() - axial.min()), params.max_axial_range_mm)
         )
-    if _polygon_self_intersects(rel - np.outer(axial, axis), axis):
-        raise MarginLineError("đường biên tự cắt trên hình chiếu 2D dọc trục (cung ngược/đè lên nhau)")
+    _check_simple_projection(V[loop], axis)
     dth = _loop_angles(V, loop, axis, origin)  # trục + tâm do người dùng/abutment cung cấp, không phải tâm của vòng
     if abs(abs(float(dth.sum())) - 2 * math.pi) > 1e-6:
         raise MarginLineError("đường không quấn đúng một vòng quanh trục đã cho")
@@ -1287,11 +1567,9 @@ def trace_margin_line(
         org = np.asarray(axis_origin, dtype=np.float64)
     except (TypeError, ValueError) as exc:
         raise MarginLineError(f"axis/axis_origin không chuyển được sang số thực: {exc}") from exc
-    if ax.shape != (3,) or not np.all(np.isfinite(ax)) or np.linalg.norm(ax) <= 0:
-        raise MarginLineError("axis phải là vector 3 hữu hạn, khác 0")
+    ax = _axis_unit(ax)
     if org.shape != (3,) or not np.all(np.isfinite(org)):
         raise MarginLineError("axis_origin phải là điểm 3 hữu hạn")
-    ax = ax / np.linalg.norm(ax)
     if params.cost_model == "dentcraft" and n_ctrl == 2:
         raise MarginLineError("cost_model='dentcraft' cần >= 3 điểm điều khiển")
 
@@ -1314,6 +1592,8 @@ def trace_margin_line(
     if pts is not None:
         for p in pts:
             vid, dist = _closest_face_vertex(v, f, tree, vf, p)
+            if not 0 <= vid < n or not math.isfinite(dist) or dist < 0:
+                raise MarginLineError("invalid nearest vertex or distance")
             if dist > params.max_control_distance_mm:
                 raise MarginLineError(
                     f"điểm điều khiển ngoài mesh: cách mặt {dist:.4g} mm > {params.max_control_distance_mm:g}"
@@ -1415,8 +1695,14 @@ def trace_margin_line(
         raise MarginLineError("đường biên chứa NaN")
 
     prov = _provenance(params, v0, f0, n_sub, n_ctrl, region.orientation, notes)
+    ring = np.asarray(loop, dtype=np.int64)
+    quality.update(_partition_margin(v, f, ring))
+    _, low = _opposite_pairs(pts_out, ax)
+    quality["lowest_phase_pair_vertex_id"] = int(ring[low])
+    prov["control_vertex_ids_before_snap"] = start
+    prov["margin_mesh_sha256"] = _margin_digest(v, f, ring)
     return MarginLineResult(
-        vertex_ids=np.asarray(loop, dtype=np.int64),
+        vertex_ids=ring,
         points=pts_out,
         length_mm=length,
         closed=True,
