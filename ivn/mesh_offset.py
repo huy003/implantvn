@@ -36,7 +36,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from ivn.mesh_qc import MeshError
-from ivn.mesh_ops import MeshOpsError, _check_mesh, _has_pinch, _require_pos_int
+from ivn.mesh_ops import MeshOpsError, _check_mesh, _has_pinch, _require_pos_int, _CROSS_ROUNDOFF
 
 __all__ = [
     "MeshOffsetError",
@@ -176,7 +176,8 @@ def _point_tri_closest(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarra
 
     normal = np.cross(b - a, c - a)
     area2 = dot(normal, normal)
-    inside = area2 > 0
+    inside = np.ones(len(area2), dtype=bool)
+    max_edge2 = np.zeros_like(area2)
     best = np.full(len(p), np.inf)
     q = np.empty_like(p)
     for start, end in ((a, b), (b, c), (c, a)):
@@ -184,6 +185,7 @@ def _point_tri_closest(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarra
         delta = p - start
         inside &= dot(np.cross(edge, delta), normal) >= 0
         length2 = dot(edge, edge)
+        np.maximum(max_edge2, length2, out=max_edge2)
         t = np.divide(dot(delta, edge), length2, out=np.zeros_like(length2), where=length2 > 0)
         candidate = start + edge * np.clip(t, 0, 1)[:, None]
         diff = p - candidate
@@ -191,6 +193,10 @@ def _point_tri_closest(p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarra
         better = dist2 < best
         np.copyto(q, candidate, where=better[:, None])
         np.minimum(best, dist2, out=best)
+    # A rotated segment can acquire a nonzero cross product through rounding.
+    # Compare twice-area to the error scale of the cross product (length²),
+    # independently of mesh units. Keep the nearest segment if unresolved.
+    inside &= area2 > (_CROSS_ROUNDOFF * max_edge2) ** 2
     if np.any(inside):
         height = np.divide(dot(p - a, normal), area2, out=np.zeros_like(area2), where=inside)
         np.copyto(q, p - normal * height[:, None], where=inside[:, None])

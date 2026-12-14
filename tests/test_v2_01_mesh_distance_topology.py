@@ -32,6 +32,43 @@ def test_r19_all_39_permutations_and_poses():
     assert count == 39
 
 
+def test_r19_rotated_segments_and_resolved_thin_faces():
+    rng = np.random.default_rng(201)
+    # Random unit directions rotate the x-axis. The closest point beyond
+    # the end is always the last vertex, irrespective of permutation.
+    u = rng.normal(size=(4096, 3))
+    u /= np.linalg.norm(u, axis=1)[:, None]
+    scale = 10.0 ** rng.uniform(-4, 4, size=(len(u), 1))
+    a, b, c = np.zeros_like(u), 0.7 * u * scale, 2.3 * u * scale
+    for corners in permutations((a, b, c)):
+        q = mesh_offset.closest_point_on_triangles(7 * u * scale, *corners)
+        np.testing.assert_allclose(q / scale, c / scale, atol=2e-14, rtol=0)
+
+    # Interior projection, separated from all three edges even at aspect 1e10.
+    p = np.array([[0.5, 5e-11, 1.]])
+    q = mesh_offset.closest_point_on_triangles(p, [[0., 0., 0.]], [[1., 0., 0.]], [[.5, 1e-10, 0.]])
+    np.testing.assert_allclose(q, [[.5, 5e-11, 0.]], atol=1e-15, rtol=0)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_float32_collapsed_face_preserves_query_and_pair_ids(backend):
+    # Same precision round trip as guide_body._n_self_int. The first face
+    # loses its height in float32, while faces 1 and 2 still cross.
+    v = np.array([[0., 0., 1.], [1., 0., 1.], [.5, 0., 1. + 1e-9],
+                  [0., 0., 0.], [2., 0., 0.], [0., 2., 0.],
+                  [.5, .5, -1.], [.5, .5, 1.], [.5, 1., 0.]])
+    f = np.arange(9).reshape(-1, 3)
+    rounded = v.astype(np.float32).astype(np.float64)
+    n, cop, pairs = mesh_selfint.self_intersections(rounded, f, query=[1], return_pairs=True, backend=backend)
+    assert (n, cop, pairs.tolist()) == (1, 0, [[1, 2]])
+    assert mesh_selfint.self_intersections(rounded, f, query=[0], backend=backend) == (0, 0)
+    assert mesh_selfint.self_intersections(v, f[:0], backend=backend) == (0, 0)
+    with pytest.raises(mesh_ops.MeshOpsError):
+        mesh_ops.fill_small_holes(v, f[:0], max_boundary_edges=3)
+    with pytest.raises(ios_close.IOSCloseError):
+        ios_close.close_open_scan(v, f[:0], params=ios_close.IOSCloseParams(10., None, 0, 2., 0, "numpy", "test"))
+
+
 def _distance(point, tri):
     # Independent exhaustive oracle, no Voronoi region classification.
     candidates = list(tri)
@@ -125,7 +162,7 @@ def test_bvh_random_vs_exhaustive_linear_systems(seed):
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_coplanar_overlap_vs_disjoint_aabb_and_touch(backend):
     tri = np.array([[0., 0., 0.], [2., 0., 0.], [0., 2., 0.]])
-    for shift, expected in ((.75, 1), (1., 0), (1.25, 0)):
+    for shift, expected in ((.75, 1), (1. - 1e-10, 1), (1., 0), (1.25, 0)):
         v = np.vstack((tri, tri + [shift, shift, 0]))
         f = [[0, 1, 2], [3, 4, 5]]
         assert mesh_selfint.self_intersections(v, f, backend=backend) == (0, 1)

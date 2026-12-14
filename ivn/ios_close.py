@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ivn.mesh_qc import MeshError
-from ivn.mesh_ops import _has_pinch
+from ivn.mesh_ops import _CROSS_ROUNDOFF, _has_pinch
 from ivn.mesh_selfint import _candidate_pairs, self_intersections
 
 STATUS = "ESTIMATED"
@@ -321,7 +321,13 @@ def _fill_small_loops(v, f, loops):
         xy = p @ np.column_stack(_plane_axes(area / length))
         if _polygon_crossings(xy):
             raise IOSCloseError("vòng vá tự cắt khi chiếu")
-        if np.all(np.cross(edges, np.roll(edges, -1, axis=0)) @ area > 0):
+        normal = area / length
+        turns = np.cross(edges, np.roll(edges, -1, axis=0)) @ normal
+        edge2 = np.sum(edges * edges, axis=1)
+        tol = _CROSS_ROUNDOFF * np.maximum(edge2, np.roll(edge2, -1))
+        # A straight subdivision is convex. Independently require each fan
+        # triangle to face forward, so a reversal cannot pass as a flat turn.
+        if np.all(turns >= -tol) and np.all(np.cross(p, edges) @ normal > 0):
             fans.append(loop)
         else:
             patch = loop[triangulate_polygon(xy)]
@@ -441,10 +447,12 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
     nxt = (np.arange(n) + 1) % n
     alive = np.ones(n, dtype=bool)
 
-    def cross3(a: int, b: int, c: int) -> float:
-        return float((p[b, 0] - p[a, 0]) * (p[c, 1] - p[a, 1]) - (p[b, 1] - p[a, 1]) * (p[c, 0] - p[a, 0]))
+    def nonconvex(a: int, b: int, c: int) -> bool:
+        x, y = p[b, 0] - p[a, 0], p[b, 1] - p[a, 1]
+        u, w = p[c, 0] - p[b, 0], p[c, 1] - p[b, 1]
+        return x * w - y * u <= _CROSS_ROUNDOFF * max(x*x + y*y, u*u + w*w)
 
-    refl = np.array([cross3(prv[i], i, nxt[i]) <= 0.0 for i in range(n)])
+    refl = np.array([nonconvex(prv[i], i, nxt[i]) for i in range(n)])
     out: List[Tuple[int, int, int]] = []
     rem = n
     i = 0
@@ -468,7 +476,8 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
                 d3 = (p[a, 0] - p[c, 0]) * (q[:, 1] - p[c, 1]) - (p[a, 1] - p[c, 1]) * (q[:, 0] - p[c, 0])
                 # A reflex vertex on the proposed diagonal also blocks the ear.
                 # Coincident copies of bridge endpoints were excluded above.
-                if np.any((d1 >= 0) & (d2 >= 0) & (d3 >= 0)):
+                tol = _CROSS_ROUNDOFF * max(np.sum((p[j] - p[k])**2) for j, k in ((a, i), (i, c), (c, a)))
+                if np.any((d1 >= -tol) & (d2 >= -tol) & (d3 >= -tol)):
                     ear = False
         if ear:
             out.append((a, i, c))
@@ -476,7 +485,7 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
             nxt[a], prv[c] = c, a
             rem -= 1
             for k in (a, c):
-                refl[k] = cross3(int(prv[k]), k, int(nxt[k])) <= 0.0
+                refl[k] = nonconvex(int(prv[k]), k, int(nxt[k]))
             i = c
             stall = 0
         else:
@@ -485,6 +494,8 @@ def triangulate_polygon(xy: np.ndarray) -> np.ndarray:
             if stall > rem + 1:
                 raise IOSCloseError("cắt tai thất bại: đa giác nắp không đơn giản")
     a = int(np.flatnonzero(alive)[0])
+    if nonconvex(a, int(nxt[a]), int(nxt[nxt[a]])):
+        raise IOSCloseError("tam giác cuối của nắp suy biến hoặc đảo hướng")
     out.append((a, int(nxt[a]), int(nxt[nxt[a]])))
     return np.asarray(out, dtype=np.int64)
 

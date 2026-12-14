@@ -37,15 +37,15 @@ def resolve_backend(backend: str = "auto") -> str:
     return "numpy"
 
 
-def _triangles(v, f):
+def _triangles(v, f, *, allow_degenerate=False):
     from ivn.mesh_ops import MeshOpsError, _check_mesh
     try:
-        v, f = _check_mesh(v, f)
+        v, f = _check_mesh(v, f, allow_empty_faces=allow_degenerate)
     except MeshOpsError as exc:
         raise ValueError(str(exc)) from exc
     tri = v[f]
     normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    if not np.isfinite(normals).all() or np.any((normals == 0).all(axis=1)):
+    if not np.isfinite(normals).all() or (not allow_degenerate and np.any((normals == 0).all(axis=1))):
         raise ValueError("tam giác suy biến hoặc pháp tuyến không hữu hạn")
     return v, f, tri
 
@@ -380,6 +380,8 @@ def _tri_tri(t1: np.ndarray, t2: np.ndarray, eps: float) -> Tuple[np.ndarray, np
 
 def _coplanar_overlap(a, b):
     """Strict positive-area overlap via six separating axes in the dominant projection."""
+    from ivn.mesh_ops import _CROSS_ROUNDOFF
+
     normal = np.cross(a[:, 1] - a[:, 0], a[:, 2] - a[:, 0])
     drop = np.abs(normal).argmax(axis=1)
     axes = (drop[:, None, None] + np.array([1, 2])) % 3
@@ -394,7 +396,10 @@ def _coplanar_overlap(a, b):
             side = edge[:, None, 0] * delta[:, :, 1] - edge[:, None, 1] * delta[:, :, 0]
             tip = tri[:, (i + 2) % 3] - start
             sign = np.sign(edge[:, 0] * tip[:, 1] - edge[:, 1] * tip[:, 0])
-            overlap &= (side * sign[:, None] > 0).any(axis=1)
+            # A vertex on the supporting line can move a few ulps to either
+            # side under rotation. Scale the determinant error per vertex.
+            tol = _CROSS_ROUNDOFF * np.linalg.norm(edge, axis=1)[:, None] * np.linalg.norm(delta, axis=2)
+            overlap &= (side * sign[:, None] > tol).any(axis=1)
     return overlap
 
 
@@ -407,7 +412,9 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
     nếu có VÀ ``query`` chỉ là phần nhỏ (<= 25 %) của lưới; quét toàn lưới dùng lưới băm NumPy vì nhanh hơn - đo A11-18),
     ``"vtk"``, ``"numpy"``, ``"bvh"``. Với ``check_patch=True``, kiểm cả cặp chung đỉnh và tính cả
     chồng đồng phẳng có diện tích dương. Cạnh chung đơn thuần không phải tự giao."""
-    v, f, tri = _triangles(v, f)
+    # _tri_tri masks zero normals, including faces collapsed by STL float32
+    # rounding. Keep the original face IDs for query and return_pairs.
+    v, f, tri = _triangles(v, f, allow_degenerate=True)
     if eps is None:
         eps = 1e-9 * float(max((v.max(axis=0) - v.min(axis=0)).max(), 1.0))
     if not isinstance(eps, (float, int, np.floating, np.integer)) or isinstance(eps, bool) or not np.isfinite(eps) or eps < 0:
@@ -418,6 +425,8 @@ def self_intersections(v: np.ndarray, f: np.ndarray, *, query: Optional[np.ndarr
             raise ValueError("query phải là dãy chỉ số mặt hợp lệ")
         q = q.astype(np.int64, copy=False)
     use_vtk = resolve_backend(backend) == "vtk"
+    if not len(f):
+        return (0, 0, np.empty((0, 2), dtype=np.int64)) if return_pairs else (0, 0)
     if backend == "auto" and use_vtk and (q is None or len(q) > 0.25 * len(f)):
         use_vtk = False        # đo thật (A11-18): vòng Python theo từng mặt chỉ có lợi khi truy vấn là phần nhỏ của lưới
     if backend == "auto" and use_vtk and q is not None and len(q) > 0:
