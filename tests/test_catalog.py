@@ -39,6 +39,12 @@ def _write_catalog(tmp_path: Path, payload: object, name: str = "catalog.json") 
     return target
 
 
+def test_huge_json_integer_is_rejected_as_catalog_error(tmp_path):
+    item = _valid_item_dict(length_mm=10 ** 400)
+    with pytest.raises(CatalogError, match="length_mm"):
+        load_catalog(_write_catalog(tmp_path, {"units": "mm", "items": [item]}))
+
+
 def test_load_synthetic_catalog_valid():
     items = load_catalog(SYNTHETIC_CATALOG_PATH)
     assert len(items) == 8

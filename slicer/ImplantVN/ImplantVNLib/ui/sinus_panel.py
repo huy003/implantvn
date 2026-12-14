@@ -73,6 +73,18 @@ class SinusPanel:
         lift_form.addRow("Chiều cao mô phỏng (mm)", self._lift_height)
         lift_form.addRow("Bán kính mô phỏng (mm)", self._lift_radius)
         lift_form.addRow("Đường tiếp cận", self._approach)
+        ridge_note = qt.QLabel(
+            "Khảo sát vỏ mào và ổ nhổ răng (nghiên cứu). Nhập hai mốc GV từ cùng ảnh CBCT "
+            "và lùi từ platform dọc trục tới ngoài xương. Để trống cả ba ô nếu chưa khảo sát."
+        )
+        ridge_note.setWordWrap(True)
+        lift_form.addRow(ridge_note)
+        self._coronal_offset = qt.QLineEdit()
+        self._air_gv = qt.QLineEdit()
+        self._cancellous_gv = qt.QLineEdit()
+        lift_form.addRow("Lùi về phía thân răng (mm)", self._coronal_offset)
+        lift_form.addRow("GV khí", self._air_gv)
+        lift_form.addRow("GV xương xốp", self._cancellous_gv)
         form.addRow(self._lift)
 
         self._run = qt.QPushButton("Phân đoạn xoang và đo RBH")
@@ -82,7 +94,8 @@ class SinusPanel:
         self._status.setTextFormat(qt.Qt.PlainText)
         self._status.setWordWrap(True)
         form.addRow(self._status)
-        for field in (*self._roi, self._air, self._bone, self._budget, self._lift_height, self._lift_radius):
+        for field in (*self._roi, self._air, self._bone, self._budget, self._lift_height, self._lift_radius,
+                      self._coronal_offset, self._air_gv, self._cancellous_gv):
             field.textChanged.connect(self._invalidate)
         self._lift.toggled.connect(self._invalidate)
         self._approach.currentIndexChanged.connect(self._invalidate)
@@ -127,7 +140,10 @@ class SinusPanel:
         volume_changed = volume != self._volume
         if volume_changed:
             self._clear_points()
+            self._air_gv.clear()
+            self._cancellous_gv.clear()
         if volume_changed or implant_key != self._implant_key:
+            self._coronal_offset.clear()
             self._invalidate()
         self._volume, self._implant_key = volume, implant_key
         self._seed_button.setEnabled(volume is not None)
@@ -176,12 +192,22 @@ class SinusPanel:
             return None
         if self._approach.currentIndex == 0:
             raise ValueError("Chọn đường tiếp cận để mô phỏng nâng xoang.")
-        return SinusLiftPlanSpec(
+        spec = SinusLiftPlanSpec(
             site_lps=implant.platform_lps,
             axis_lps=implant.axis_lps,
             elevation_height_mm=self._number(self._lift_height),
             lift_radius_mm=self._number(self._lift_radius),
             approach=("", "crestal", "lateral")[self._approach.currentIndex],
+        )
+        fields = (self._coronal_offset, self._air_gv, self._cancellous_gv)
+        present = [bool(field.text.strip()) for field in fields]
+        if not any(present):
+            return spec
+        if not all(present):
+            raise ValueError("Cần đủ khoảng lùi, GV khí và GV xương xốp để khảo sát mào xương.")
+        return sinus_step.with_ridge_probe(
+            spec, self._preset.ridge_config, coronal_offset_mm=self._number(self._coronal_offset),
+            air_gv=self._number(self._air_gv), cancellous_gv=self._number(self._cancellous_gv),
         )
 
     def run(self) -> None:
@@ -210,7 +236,8 @@ class SinusPanel:
                 volume, seed_lps=seed, preset=preset, site_lps=site, implant=implant, lift_spec=lift_spec,
             )
             if lift_error:
-                result = replace(result, lift_error=lift_error)
+                result = replace(result, lift_error=lift_error, rbh_lower_bound_mm=None,
+                                 rbh_lower_bound_after_budget_mm=None)
             self._preview = sinus_step.create_sinus_preview(result)
             self.result = result
             self._status.setText("\n".join(result.display_lines()))
@@ -237,6 +264,8 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
         return getattr(session.demo_scene, "volume_node", None)
 
     def get_implant() -> Any:
+        if session.is_real_case():
+            return session.current_real_pose()
         if session.plan_edit is not None:
             return session.plan_edit.current_pose
         return getattr(session.demo_bundle, "selected_implant", None)

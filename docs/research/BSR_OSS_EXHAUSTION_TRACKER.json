@@ -28,11 +28,11 @@
         "functions.sqlite (Maxill/Antrum/Sinus/Lift/Graft/Socket/Ridge/Bone)",
         "01_Original_Archive-004.7z"
       ],
-      "status": "DECODED_L3",
-      "note": "coverage_manifest showed 0 class due to narrow keyword search; must re-scan symbols, xrefs, RTTI.",
+      "status": "PORTED_OR_REJECTED",
+      "note": "A11-33 · Không tìm thấy thuật toán BSR tương ứng. Đối chiếu R-10 §1 với ridge.py và SocketAudit.",
       "evidence_doc": "docs/research/R-08_bsr_exhaustion_part1.md",
       "decision": "REJECT port: BSR không có thuật toán xoang/ghép xương (RTTI, strings 4 nhị phân, sổ tay đều 0). Giữ ivn/sinus.py, sinus_lift.py, graft_region.py.",
-      "ported_to": "không port; bảng chiều cao/bề rộng sống hàm là WP tùy chọn (Owner quyết)"
+      "ported_to": "A11-35 · ivn/graft_region.py, ivn/sinus_lift.py và Slicer Bước 3 (ui/sinus_panel.py → logic/sinus_step.py). Khảo sát theo trục implant khi có khoảng lùi và hai mốc GV cùng ca. Thông số khảo sát phantom, cần bác sĩ xác nhận. Hiện cảnh báo khi chưa khảo sát hoặc nghi ổ nhổ, giữ K11h và từ chối nâng xoang khi mặt nạ chạm biên ảnh."
     },
     {
       "id": "BSR-BONE-MEASURE",
@@ -45,11 +45,11 @@
         "BlueSkyPlan.exe!CMeasurementsEH",
         "BlueSkyPlan.exe!COIDensity"
       ],
-      "status": "DECODED_L3",
-      "note": "Compare directly with ivn/bone_quality.py & slicer reslice_measure_panel.py.",
+      "status": "PORTED_OR_REJECTED",
+      "note": "A11-33 · Tách thước mm và GV chưa hiệu chuẩn. Giữ góc 0..180°, không gán phân loại xương từ GV.",
       "evidence_doc": "docs/research/R-08_bsr_exhaustion_part1.md",
       "decision": "ImplantVN đã phủ khoảng cách/góc; giữ góc 0..180. Tùy chọn đọc mật độ 1 voxel, nhãn raw intensity (F06). xDistanceMap không phải HU.",
-      "ported_to": "WP UI reslice_measure_panel (tùy chọn)"
+      "ported_to": "ivn/bone_quality.py, slicer/ImplantVN/ImplantVNLib/ui/reslice_measure_panel.py · GV một điểm, trục và vòng tới chóp. Thử Slicer 5.8.1 trên real_lower và real_upper."
     },
     {
       "id": "BSR-SLICE-DICOM",
@@ -245,11 +245,11 @@
         "opensource/Slicer-FSP/Modules/DentImplImaging/DentImplImaging.py",
         "opensource/Slicer-FSP/Modules/VirtualProsth/VirtualProsth.py"
       ],
-      "status": "DECODED_L3",
-      "note": "Check neck ring reinforcement, reslice SetSliceToRASByNTP & catalog JSON fields (Apache-2.0 attribution needed).",
+      "status": "PORTED_OR_REJECTED",
+      "note": "A11-33 · Chỉ nhận schema catalog R-10 §3, không đưa thư viện hãng vào ứng dụng. Giữ đường dựng máng và reslice hiện hành.",
       "evidence_doc": "docs/research/R-10_oss_vs_bsr_deep_audit.md",
       "decision": "BSR_FLOOR",
-      "ported_to": "Existing counterparts only (R-10 §3): ivn/guide_body.py, ivn/catalog.py, slicer/ImplantVN/ImplantVNLib/logic/reslice.py"
+      "ported_to": "A11-35 · Chỉ API thư viện load_fsp_catalog (ivn/catalog.py), compare_catalog_rankings (ivn/catalog_select.py) và kiểm thử tests/test_a1133_bone_graft_catalog.py, tests/test_audit_a1133.py. Chưa tích hợp nhập FSP hoặc so sánh hai cách xếp hạng vào planner hay giao diện. Không kèm dữ liệu hãng."
     },
     {
       "id": "OSS-SADT",

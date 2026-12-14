@@ -63,6 +63,8 @@ from typing import Optional, Tuple, Union
 import numpy as np
 from scipy import ndimage
 
+from ivn.bone_audit import audit_sinus_fov
+from ivn.graft_region import GraftRegionError, RidgeProbe, ridge_review_note
 from ivn.geom.dicom_io import Volume
 from ivn.geom.geometry import CroppedMask, planned_augmentation, rasterize_occupancy
 from ivn.geom.grid import (
@@ -71,7 +73,7 @@ from ivn.geom.grid import (
     assert_affine_matches,
     validate_voxel_affine,
 )
-from ivn.sinus import SinusError, residual_bone_height
+from ivn.sinus import SinusError, SinusSegmentationResult, residual_bone_height
 
 _AXIS_UNIT_TOL = 1e-3
 _FOV_INDEX_EPS = 1e-6
@@ -82,15 +84,26 @@ _MAX_BATCH_SAMPLES = 150_000
 _BOUND_EPS_MM = 1e-6
 _VALID_APPROACHES = ("crestal", "lateral")
 _VALID_SHAPES = ("dome", "cylinder")
+_TRUNCATED_SINUS = "Mặt nạ xoang chạm biên ảnh CBCT. Xoang có thể bị cắt nên không thể mô phỏng nâng xoang."
+_OPEN_AIR = "Vùng khí liên thông chạm biên ảnh CBCT. Chưa loại trừ xoang bị cắt nên không thể mô phỏng nâng xoang."
+_AIR_WARNING = ("ESTIMATED · Khí liên thông tới biên ảnh CBCT qua chỗ hẹp. "
+                "Cần kiểm tra lỗ thông xoang và phạm vi ảnh, đo tay xác nhận RBH.")
 _DISCLAIMER_NOTE = (
-    "Planned geometric maxillary sinus floor elevation envelope above the bony "
-    "sinus floor (CBCT_LPS); not graft material quantity and not a biological "
-    "bone regeneration or resorption prediction."
+    "Thể tích mô phỏng chỉ mô tả hình học vùng nâng trên sàn xương xoang (CBCT_LPS). "
+    "Không dùng để tính lượng vật liệu ghép hay dự đoán tái tạo hoặc tiêu xương."
 )
 
 
 class SinusLiftError(Exception):
     """Raised fail-closed when sinus lift inputs, grid/affine, or bounds fail validation."""
+
+    def __init__(self, message: str, *, ridge_note: Optional[str] = None):
+        super().__init__(message)
+        self.ridge_note = ridge_note
+
+
+class SinusFovError(SinusLiftError):
+    """The selected cavity may be cut by the acquisition boundary."""
 
 
 @dataclass(frozen=True)
@@ -123,6 +136,15 @@ class SinusLiftPlanSpec:
 
 
 @dataclass(frozen=True)
+class RidgeLiftPlanSpec(SinusLiftPlanSpec):
+    """Probe from a coronal point along the lift axis. Legacy callers start at site_lps."""
+
+    ridge: Optional[RidgeProbe] = None
+    ridge_site_lps: Optional[tuple[float, float, float]] = None
+    bone_threshold: Optional[float] = None  # Only for masks segmented by a GV threshold.
+
+
+@dataclass(frozen=True)
 class SinusLiftResult:
     """Result of planned maxillary sinus floor elevation geometry simulation in ``CBCT_LPS``.
 
@@ -136,8 +158,8 @@ class SinusLiftResult:
         residual_bone_height_mm: DECISION value (K11b): PROVEN lower bound of the Residual
             Bone Height (mm) along ``spec.axis_lps`` via ``ivn.sinus.residual_bone_height``
             strictly through ``bone`` (NOT air boundary): ``<=`` true height under assumption
-            G (``docs/knowledge/K11.md``). ``None`` when the bound cannot be certified (bone
-            thinner than one voxel cell): consumers must fail closed. The legacy estimate
+            G (``docs/knowledge/K11.md``). ``None`` when the bound cannot be certified or
+            a requested ridge audit flags the crest for review. The legacy estimate
             (can exceed the truth by up to ~one voxel) is ``residual_bone_height_display_mm``.
         rbh_after_budget_mm: ``residual_bone_height_mm - error_budget_mm`` (mm; may be negative
             when the bound is below the budget); ``None`` iff ``residual_bone_height_mm`` is.
@@ -1130,62 +1152,15 @@ def _envelope_bbox_lps(
     )
 
 
-# --- Public API ------------------------------------------------------------
-
-
-def simulate_sinus_lift(
-    bone: LabelMap,
-    sinus_cavity: LabelMap,
-    vol: Volume,
-    spec: SinusLiftPlanSpec,
-    *,
-    error_budget_mm: float,
-    supersample: int = 5,
-) -> SinusLiftResult:
-    """Simulate a planned maxillary sinus floor elevation envelope above the bony floor.
-
-    Measures Residual Bone Height strictly via ``ivn.sinus.residual_bone_height``
-    through ``bone`` (never anchored to the air lumen boundary when thickened
-    Schneiderian mucosa is present), tracks the local bony sinus floor surface
-    ``w_floor(u, v)`` in ``CBCT_LPS``, enforces FOV and superior roof/ceiling
-    bounds fail-closed, and evaluates volume and ``graft_mask`` exclusively via
-    ROI-cropped ``ivn.geom.geometry.rasterize_occupancy`` and
-    ``ivn.geom.geometry.planned_augmentation``.
-    """
-    vol_shape, vol_affine, spacing = _validate_volume(vol)
-    bone_arr = _validate_label_map(bone, vol_shape, vol_affine, "bone")
-    sinus_arr = _validate_label_map(sinus_cavity, vol_shape, vol_affine, "sinus_cavity")
-    (
-        site_tuple,
-        axis_unit_tuple,
-        a_hat,
-        elevation_height,
-        lift_radius,
-        approach,
-        shape,
-    ) = _validate_spec(spec)
-    budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
-    ss = _validate_positive_int(supersample, "supersample")
-
-    # Single source of truth for RBH: delegate strictly to ivn.sinus.residual_bone_height.
-    try:
-        rbh_res = residual_bone_height(
-            bone,
-            sinus_cavity,
-            vol,
-            site_lps=site_tuple,
-            axis_lps=axis_unit_tuple,
-            error_budget_mm=budget,
-        )
-    except (SinusError, GeometryError) as exc:
-        raise SinusLiftError(str(exc)) from exc
-
-    p0 = np.array(site_tuple, dtype=np.float64)
-    crest_pt = np.array(rbh_res.crest_point_lps, dtype=np.float64)
-    floor_pt = np.array(rbh_res.sinus_floor_point_lps, dtype=np.float64)
-    w_crest_0 = float(np.dot(crest_pt - p0, a_hat))
-    w_floor_0 = float(np.dot(floor_pt - p0, a_hat))
-
+def _lift_geometry(
+    bone: LabelMap, vol: Volume, sinus_arr: np.ndarray, vol_affine: np.ndarray,
+    spacing: tuple[float, float, float], p0: np.ndarray, a_hat: np.ndarray,
+    w_crest_0: float, w_floor_0: float, elevation_height: float,
+    lift_radius: float, shape: str, ss: int,
+) -> tuple[CroppedMask, dict]:
+    """Trace and rasterize the envelope after the independent ridge review."""
+    bone_arr = bone.data
+    vol_shape = bone.shape
     u_hat, v_hat = _orthonormal_basis(a_hat)
     inv_aff = np.linalg.inv(vol_affine)
     site_ijk = inv_aff[:3, :3] @ p0 + inv_aff[:3, 3]
@@ -1268,8 +1243,6 @@ def simulate_sinus_lift(
         raise SinusLiftError(str(exc)) from exc
 
     planned_volume_mm3 = float(aug_info["planned_volume_mm3"])
-    planned_volume_cm3 = float(aug_info["planned_volume_cm3"])
-    discretization_uncertainty_mm3 = float(aug_info["discretization_uncertainty_mm3"])
     if (
         not math.isfinite(planned_volume_mm3)
         or planned_volume_mm3 <= 0.0
@@ -1279,6 +1252,185 @@ def simulate_sinus_lift(
             "Planned sinus lift produced an empty graft envelope — fail closed"
         )
 
+    return graft_mask, aug_info
+
+
+def _separate_outlets(connected, seed, faces):
+    """Require a distinct air space beyond a narrow connection on every open face.
+
+    A core voxel has all six air neighbours. A straight thin tunnel has no
+    outlet core. A broad cut stays connected to the seed core. Neither is
+    evidence of a second chamber. This grid test cannot identify anatomy.
+    """
+    core = ndimage.binary_erosion(connected)
+    if any(i < 0 or i >= n for i, n in zip(seed, core.shape)) or not core[seed]:
+        return False
+    start = np.zeros_like(core)
+    start[seed] = True
+    chamber = ndimage.binary_propagation(start, mask=core)
+    for axis, side in faces:
+        face = np.moveaxis(connected, axis, 0)[side]
+        inner = 1 if side == 0 else -2
+        if np.moveaxis(chamber, axis, 0)[inner].any():
+            return False
+        outlets = ndimage.binary_erosion(face) & np.moveaxis(core, axis, 0)[inner]
+        if not np.array_equal(ndimage.binary_propagation(outlets, mask=face), face):
+            return False
+    return True
+
+
+# --- Public API ------------------------------------------------------------
+
+
+def require_connected_air_in_fov(vol: Volume, seg: SinusSegmentationResult) -> Optional[str]:
+    """Follow the selected ROI air component on the acquisition grid, preserving the preview.
+
+    Grow the box only across faces reached by six-connected air. Once the
+    component is interior, no path to any original face can leave this box.
+    Return a review warning only for distinct outlets beyond a narrow passage.
+    """
+    bounds = np.array(seg.provenance["roi_voxel_bounds_kji"], dtype=int)
+    shape = np.asarray(vol.data.shape)
+    if audit_sinus_fov(LabelMap(seg.air_mask, vol.affine)).truncated:
+        raise SinusFovError(_TRUNCATED_SINUS)
+    while True:
+        crop = tuple(slice(lo, hi) for lo, hi in bounds)
+        connected = ndimage.binary_propagation(
+            seg.air_mask[crop], mask=vol.data[crop] <= seg.air_threshold,
+        )
+        expand = False
+        faces = []
+        for axis in range(3):
+            view = np.moveaxis(connected, axis, 0)
+            lo, hi = bounds[axis]
+            if view[0].any():
+                if lo == 0:
+                    faces.append((axis, 0))
+                else:
+                    bounds[axis, 0] = max(0, lo - (hi - lo))
+                    expand = True
+            if view[-1].any():
+                if hi == shape[axis]:
+                    faces.append((axis, -1))
+                else:
+                    bounds[axis, 1] = min(shape[axis], hi + (hi - lo))
+                    expand = True
+        if not expand:
+            if not faces:
+                return None
+            seed_lps = seg.provenance.get("air_seed_lps")
+            if seed_lps is not None:
+                ijk = np.floor(vol.lps_to_index(seed_lps)[0] + 0.5).astype(int)
+                if _separate_outlets(connected, tuple(ijk[::-1] - bounds[:, 0]), faces):
+                    return _AIR_WARNING
+            raise SinusFovError(_OPEN_AIR)
+
+
+def simulate_sinus_lift(
+    bone: LabelMap,
+    sinus_cavity: Union[LabelMap, SinusSegmentationResult],
+    vol: Volume,
+    spec: SinusLiftPlanSpec,
+    *,
+    error_budget_mm: float,
+    supersample: int = 5,
+) -> SinusLiftResult:
+    """Simulate a planned maxillary sinus floor elevation envelope above the bony floor.
+
+    Measures Residual Bone Height strictly via ``ivn.sinus.residual_bone_height``
+    through ``bone`` (never anchored to the air lumen boundary when thickened
+    Schneiderian mucosa is present), tracks the local bony sinus floor surface
+    ``w_floor(u, v)`` in ``CBCT_LPS``, enforces FOV and superior roof/ceiling
+    bounds fail-closed, and evaluates volume and ``graft_mask`` exclusively via
+    ROI-cropped ``ivn.geom.geometry.rasterize_occupancy`` and
+    ``ivn.geom.geometry.planned_augmentation``.
+
+    Pass the seeded segmentation to check air beyond the ROI. An independent
+    LabelMap is checked on the six faces of its acquisition grid.
+    """
+    vol_shape, vol_affine, spacing = _validate_volume(vol)
+    _validate_label_map(bone, vol_shape, vol_affine, "bone")
+    seg = sinus_cavity if isinstance(sinus_cavity, SinusSegmentationResult) else None
+    if seg is not None:
+        sinus_cavity = LabelMap(seg.air_mask, seg.affine)
+    sinus_arr = _validate_label_map(sinus_cavity, vol_shape, vol_affine, "sinus_cavity")
+    (
+        site_tuple,
+        axis_unit_tuple,
+        a_hat,
+        elevation_height,
+        lift_radius,
+        approach,
+        shape,
+    ) = _validate_spec(spec)
+    budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
+    ss = _validate_positive_int(supersample, "supersample")
+
+    audit = None
+    cap_assessable = True
+    try:
+        if isinstance(spec, RidgeLiftPlanSpec):
+            if not isinstance(spec.ridge, RidgeProbe):
+                raise SinusLiftError("RidgeLiftPlanSpec cần cấu hình RidgeProbe")
+            origin = site_tuple
+            if spec.ridge_site_lps is not None:
+                origin = _validate_vec3(spec.ridge_site_lps, "spec.ridge_site_lps")
+                delta = np.asarray(site_tuple) - origin
+                if np.dot(delta, a_hat) < 0 or np.linalg.norm(np.cross(delta, a_hat)) > _BOUND_EPS_MM:
+                    raise SinusLiftError("Điểm khảo sát phải nằm trên trục implant về phía thân răng.")
+            audit = spec.ridge.audit(bone, vol, origin, axis_unit_tuple)
+            cap_assessable = spec.ridge.can_assess_cap(spec.bone_threshold)
+    except (GeometryError, GraftRegionError) as exc:
+        raise SinusLiftError(str(exc)) from exc
+
+    if seg is None and audit_sinus_fov(sinus_cavity).truncated:
+        raise SinusFovError(_TRUNCATED_SINUS, ridge_note=ridge_review_note(audit, cap_assessable=cap_assessable))
+
+    # Single source of truth for RBH: delegate strictly to ivn.sinus.residual_bone_height.
+    try:
+        rbh_res = residual_bone_height(
+            bone,
+            sinus_cavity,
+            vol,
+            site_lps=site_tuple,
+            axis_lps=axis_unit_tuple,
+            error_budget_mm=budget,
+        )
+    except (SinusError, GeometryError) as exc:
+        raise SinusLiftError(str(exc)) from exc
+
+    p0 = np.array(site_tuple, dtype=np.float64)
+    crest_pt = np.array(rbh_res.crest_point_lps, dtype=np.float64)
+    floor_pt = np.array(rbh_res.sinus_floor_point_lps, dtype=np.float64)
+    w_crest_0 = float(np.dot(crest_pt - p0, a_hat))
+    w_floor_0 = float(np.dot(floor_pt - p0, a_hat))
+
+    depth = None
+    if audit is not None:
+        try:
+            depth = spec.ridge.crest_depth_mm(audit, float(np.dot(p0 - origin, a_hat)), w_crest_0)
+        except GraftRegionError as exc:
+            review = ridge_review_note(audit, cap_assessable=cap_assessable, depth_mismatch=True)
+            raise SinusLiftError(str(exc), ridge_note=review) from exc
+    review = ridge_review_note(audit, cap_assessable=cap_assessable, crest_depth_mm=depth)
+    try:
+        warning = require_connected_air_in_fov(vol, seg) if seg is not None else None
+    except SinusFovError as exc:
+        raise SinusFovError(str(exc), ridge_note=review) from exc
+    if warning:
+        review = f"{review}. {warning}"
+    try:
+        graft_mask, aug_info = _lift_geometry(
+            bone, vol, sinus_arr, vol_affine, spacing, p0, a_hat,
+            w_crest_0, w_floor_0, elevation_height, lift_radius, shape, ss,
+        )
+    except (SinusLiftError, GeometryError) as exc:
+        error = SinusFovError if warning else SinusLiftError
+        raise error(str(exc), ridge_note=review) from exc
+
+    planned_volume_mm3 = float(aug_info["planned_volume_mm3"])
+    planned_volume_cm3 = float(aug_info["planned_volume_cm3"])
+    discretization_uncertainty_mm3 = float(aug_info["discretization_uncertainty_mm3"])
     lb_mm = (
         float(rbh_res.rbh_lower_bound_mm) if rbh_res.rbh_lower_bound_mm is not None else None
     )
@@ -1287,6 +1439,11 @@ def simulate_sinus_lift(
         if rbh_res.rbh_lower_bound_after_budget_mm is not None
         else None
     )
+    reason = rbh_res.provenance.get("rbh_unknown_reason")
+    if warning or (audit is not None and (audit.open_socket_suspected or not cap_assessable)):
+        # Keep only the display estimate pending review of the cavity or crest.
+        lb_mm = lb_after_budget_mm = None
+        reason = f"{review}. {reason or 'Cần bác sĩ đo tay xác nhận RBH.'}"
     return SinusLiftResult(
         planned_volume_mm3=planned_volume_mm3,
         planned_volume_cm3=planned_volume_cm3,
@@ -1298,14 +1455,14 @@ def simulate_sinus_lift(
         approach=approach,
         graft_mask=graft_mask,
         not_a_biological_prediction=bool(aug_info["not_a_biological_prediction"]),
-        note=_DISCLAIMER_NOTE,
+        note=f"{_DISCLAIMER_NOTE} {review}",
         frame="CBCT_LPS",
         residual_bone_height_display_mm=float(rbh_res.rbh_mm),
         rbh_lower_bound_mm=lb_mm,
         rbh_lower_bound_after_budget_mm=lb_after_budget_mm,
-        sinus_floor_lower_bound_point_lps=rbh_res.sinus_floor_lower_bound_point_lps,
+        sinus_floor_lower_bound_point_lps=rbh_res.sinus_floor_lower_bound_point_lps if lb_mm is not None else None,
         rbh_status="CERTIFIED" if lb_mm is not None else "UNKNOWN",
         rbh_unknown_reason=(
-            None if lb_mm is not None else str(rbh_res.provenance.get("rbh_unknown_reason") or "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận")
+            None if lb_mm is not None else str(reason or "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận")
         ),
     )

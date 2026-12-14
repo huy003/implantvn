@@ -28,9 +28,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import cmp_to_key
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Optional, Tuple, Union
 
-from .catalog import CatalogItem
+from .catalog import CatalogItem, FspSize
+
+Rankable = Union[CatalogItem, FspSize]
 
 
 class CatalogSelectError(Exception):
@@ -81,7 +83,7 @@ class SizeMatch:
 
 
 def _select_ivn_maxscore(
-    items: Iterable[CatalogItem],
+    items: Iterable[Rankable],
     target_diameter_mm: float,
     target_length_mm: float,
     *,
@@ -129,7 +131,7 @@ def _select_ivn_maxscore(
     return tuple(matches)
 
 
-def _cmp_dl(a: CatalogItem, b: CatalogItem) -> int:
+def _cmp_dl(a: Rankable, b: Rankable) -> int:
     """So sánh (D tăng, L tăng) với dung sai ``_SORT_EPS_MM`` trên từng thành phần."""
     if abs(a.diameter_mm - b.diameter_mm) > _SORT_EPS_MM:
         return -1 if a.diameter_mm < b.diameter_mm else 1
@@ -139,7 +141,7 @@ def _cmp_dl(a: CatalogItem, b: CatalogItem) -> int:
 
 
 def _select_bsr_euclid(
-    items: Iterable[CatalogItem],
+    items: Iterable[Rankable],
     target_diameter_mm: float,
     target_length_mm: float,
     *,
@@ -158,7 +160,7 @@ def _select_bsr_euclid(
     longer = None if allow_longer is None else _flag(allow_longer, "allow_longer")
 
     seen: set[str] = set()
-    pool: list[CatalogItem] = []
+    pool: list[Rankable] = []
     for it in items:
         ref = getattr(it, "ref", None)
         if not isinstance(ref, str) or not ref:
@@ -207,7 +209,7 @@ def _select_bsr_euclid(
 
 
 def select_catalog_refs(
-    items: Iterable[CatalogItem],
+    items: Iterable[Rankable],
     target_diameter_mm: float,
     target_length_mm: float,
     *,
@@ -236,6 +238,30 @@ def select_catalog_refs(
                               rel_tol_l=rel_tol_l, allow_wider=allow_wider, allow_longer=allow_longer)
 
 
+@dataclass(frozen=True)
+class RankingComparison:
+    bsr: tuple[SizeMatch, ...]
+    max_score: tuple[SizeMatch, ...]
+
+    @property
+    def same_first(self) -> bool:
+        return self.bsr[0].ref == self.max_score[0].ref
+
+
+def compare_catalog_rankings(
+    items: Iterable[Rankable], target_diameter_mm: float, target_length_mm: float, *,
+    rel_tol_d: float, rel_tol_l: float, allow_wider: bool, allow_longer: bool,
+) -> RankingComparison:
+    """A12 comparison on one snapshot. Keep BSR violations and max-score refusal."""
+    pool = tuple(items)
+    options = dict(rel_tol_d=rel_tol_d, rel_tol_l=rel_tol_l,
+                   allow_wider=allow_wider, allow_longer=allow_longer)
+    return RankingComparison(
+        select_catalog_refs(pool, target_diameter_mm, target_length_mm, method=METHOD_BSR, **options),
+        select_catalog_refs(pool, target_diameter_mm, target_length_mm, method=METHOD_IVN, **options),
+    )
+
+
 def catalog_subset_refs(matches: Iterable[SizeMatch], *, top_n: Optional[int] = None) -> tuple[str, ...]:
     """Giá trị gán vào ``SearchGridConfig.catalog_subset_refs`` (thứ tự xếp hạng); ``top_n`` cắt n mục đầu."""
     refs = tuple(m.ref for m in matches)
@@ -246,4 +272,5 @@ def catalog_subset_refs(matches: Iterable[SizeMatch], *, top_n: Optional[int] = 
     return refs[:top_n]
 
 
-__all__ = ["CatalogSelectError", "SizeMatch", "METHOD_BSR", "METHOD_IVN", "select_catalog_refs", "catalog_subset_refs"]
+__all__ = ["CatalogSelectError", "SizeMatch", "METHOD_BSR", "METHOD_IVN", "select_catalog_refs",
+           "catalog_subset_refs", "RankingComparison", "compare_catalog_rankings"]
