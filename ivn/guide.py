@@ -26,6 +26,7 @@ import numpy as np
 from ivn.catalog import CatalogReview, HandpiecePreset, ReviewedImplant, ReviewedSleeve
 from ivn.decision.model import ImplantPlan
 from ivn.mesh_io import write_stl_binary
+from ivn.mesh_offset import closest_point_on_triangles
 
 Vec3 = Tuple[float, float, float]
 
@@ -441,7 +442,8 @@ def sleeve_clearance_to_mesh(
     """Khoảng cách có dấu nhỏ nhất từ mặt ngoài sleeve (+lip, coi là vật đặc) tới mesh răng/IOS.
 
     Đỉnh: chính xác (điểm -> thân tròn xoay hữu hạn). Có ``faces``: các tam giác có thể chạm tới
-    được lấy mẫu lưới trọng tâm ``subdivisions`` và cho cận dưới chặt (hàm khoảng cách 1-Lipschitz,
+    được lấy mẫu lưới trọng tâm ``subdivisions`` và chiếu tâm/đáy/đỉnh từng bậc lên tam giác.
+    Cận dưới dùng lưới trọng tâm (hàm khoảng cách 1-Lipschitz,
     mọi điểm tam giác cách đỉnh gần nhất không quá cạnh dài nhất). Không có faces: chỉ đỉnh,
     ``lower_bound_mm=None``.
     """
@@ -452,7 +454,7 @@ def sleeve_clearance_to_mesh(
         raise GuideError("vertices chứa NaN/Inf")
     if isinstance(subdivisions, bool) or not isinstance(subdivisions, (int, np.integer)) or subdivisions < 1:
         raise GuideError("subdivisions phải là số nguyên >= 1")
-    _frame(placement)
+    origin, up = _frame(placement)
 
     if faces is None:
         sd = _signed_distance(v, placement)
@@ -481,10 +483,41 @@ def sleeve_clearance_to_mesh(
     bary = np.array([(i / n, j / n, (n - i - j) / n) for i in range(n + 1) for j in range(n + 1 - i)])
     lower = float(sdv[used].min())
     best_pt = v[int(np.argmin(np.where(np.isfinite(sdv), sdv, np.inf)))]
+    # A broad flat face can touch a cap or flank between barycentric samples.
+    # V2-01 projects onto the entire triangle, including all three closed edges.
+    sleeve = placement.sleeve
+    h = sleeve.height_mm
+    pieces = [(0., h, sleeve.outer_diameter_mm / 2)]
+    if sleeve.lip is not None:
+        pieces.append((h, sleeve.total_height_mm, sleeve.lip.diameter_mm / 2))
     chunk = 20000
     for s in range(0, len(cand), chunk):
         idx = cand[s:s + chunk]
-        pts = np.einsum("kb,mbc->mkc", bary, tri[idx])  # (m, K, 3)
+        faces_xyz = tri[idx]
+        a, b, c = faces_xyz.transpose(1, 0, 2)
+        def project(probe: np.ndarray) -> None:
+            nonlocal best, best_pt
+            projected = closest_point_on_triangles(probe, a, b, c)
+            distances = _signed_distance(projected, placement)
+            k = int(np.argmin(distances))
+            if distances[k] < best:
+                best, best_pt = float(distances[k]), projected[k]
+
+        # For an oblique face, project the supporting rim point as well.
+        # The nearest point of a tilted plane need not face an axial sample.
+        normals = np.cross(b - a, c - a)
+        radial = np.cross(up, np.cross(normals, up))
+        lengths = np.linalg.norm(radial, axis=1, keepdims=True)
+        radial = np.divide(radial, lengths, out=np.zeros_like(radial), where=lengths > 0.)
+        project(np.broadcast_to(origin, a.shape))
+        for start, end, radius in pieces:
+            center = origin + ((start + end) / 2) * up
+            project(np.broadcast_to(center, a.shape))
+            project(np.broadcast_to(origin + end * up, a.shape))
+            side = np.sign(np.einsum("ij,ij->i", a - center, normals))
+            level = np.where(side * (normals @ up) > 0., end, start)
+            project(origin + level[:, None] * up + (side * radius)[:, None] * radial)
+        pts = np.einsum("kb,mbc->mkc", bary, faces_xyz)  # (m, K, 3)
         sd = _signed_distance(pts.reshape(-1, 3), placement).reshape(len(idx), -1)
         mn = sd.min(axis=1)
         k = int(np.argmin(mn))
