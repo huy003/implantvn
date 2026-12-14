@@ -41,7 +41,8 @@ from scipy.spatial import cKDTree
 from ivn.guide import GuideError
 from ivn.mesh_offset import closest_point_on_triangles, unsigned_distance_to_mesh
 
-__all__ = ["TriIndex", "HuggingError", "HugParams", "HugResult", "Hugger", "bsr_observed_hug_params", "hug_mesh"]
+__all__ = ["TriIndex", "HuggingError", "HugParams", "HugResult", "Hugger", "bsr_observed_hug_params", "hug_mesh",
+           "preview_guide_brush"]
 
 _ANG_NN = 1e-5  # BSR: tích |nu|^2 |m|^2 <= ngưỡng này thì góc := 0 (không phải epsilon mẫu số)
 _TINY = 1.1754944e-38  # FLT_MIN: ngưỡng "w > 0"
@@ -58,6 +59,34 @@ def _pos(x: Any, name: str, *, zero_ok: bool = False) -> float:
     if not math.isfinite(v) or v < 0.0 or (v == 0.0 and not zero_ok):
         raise HuggingError(f"{name}: phải hữu hạn và {'>= 0' if zero_ok else '> 0'}, nhận {x!r}")
     return v
+
+
+def preview_guide_brush(vertices, faces, *, min_wall_mm: float, spacing_mm: float, **brush):
+    """Return a new draft only after rechecking the entire deformed shell."""
+    from ivn.guide_body import min_wall_thickness
+    from ivn.mesh_ops import _brush_intersection_count, local_brush_deform, mesh_topology_report
+
+    minimum = _pos(min_wall_mm, "min_wall_mm")
+    spacing = _pos(spacing_mm, "spacing_mm")
+    trial, region = local_brush_deform(vertices, faces, **brush)
+    report = mesh_topology_report(trial, faces)
+    if (not report.is_closed_manifold or report.n_components != 1 or report.n_zero_area_faces
+            or report.n_unreferenced_vertices or report.n_index_degenerate_faces
+            or report.signed_volume is None or report.signed_volume <= 0):
+        raise HuggingError("brush requires one closed, outward guide body")
+    intersections = _brush_intersection_count(trial, faces)
+    if intersections:
+        raise HuggingError("self-intersecting guide")
+    stats = {}
+    thickness, _ = min_wall_thickness(
+        trial, faces, cap_mm=max(minimum, float(np.linalg.norm(np.ptp(trial, axis=0)))),
+        spacing_mm=spacing, sample_spacing_mm=spacing, fail_below_mm=minimum, stats=stats,
+    )
+    if stats["n_invalid"] or not math.isfinite(thickness) or thickness < minimum:
+        raise HuggingError("guide wall below minimum or unmeasurable after brush")
+    return trial, dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
+                       min_wall_mm=float(thickness), self_intersections=intersections,
+                       selected_vertices=len(region.vertex_ids))
 
 
 @dataclass(frozen=True)

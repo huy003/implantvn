@@ -35,6 +35,31 @@ class IngestError(Exception):
     """Volume không đủ điều kiện đo — fail closed."""
 
 
+DISPLAY_RANGE = (-1500, 7000)  # bsr_observed, EXE!1409e05b0, display only
+
+
+@dataclass(frozen=True)
+class DensityWindow:
+    """Display metadata only. The voxel pipeline never clips to this range."""
+
+    center: int
+    width: int
+    preset_source: str = field(default="bsr_observed", init=False)
+
+    @property
+    def bounds(self) -> tuple[int, int]:
+        return self.center - self.width // 2, self.center + self.width // 2
+
+
+def density_window(center: int, width: int) -> DensityWindow:
+    """EXE!1409e05b0 and 1409e0a60. Preserve the clamped center, shrink both ends."""
+    if any(isinstance(x, bool) or not isinstance(x, (int, np.integer)) for x in (center, width)):
+        raise ValueError("integer display center and width required")
+    low, high = DISPLAY_RANGE
+    c = min(high, max(low, int(center)))
+    return DensityWindow(c, min(max(0, int(width)), 2 * (c - low), 2 * (high - c)))
+
+
 @dataclass
 class Volume:
     data: np.ndarray            # [k, j, i] = [slice, row, col], float32 (đã rescale)

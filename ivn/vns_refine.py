@@ -61,11 +61,99 @@ from .plan_refine import (
     refine_candidates,
 )
 from .decision.model import Candidate
-from .planner import PlannerInput
+from .geom.dicom_io import Volume
+from .planner import (PlannerInput, ProstheticTarget, SearchGridConfig, _build_local_basis,
+                      _build_unique_tilt_pairs, _require_vec3, _validate_volume)
 
 VNS_VERSION = "K15-1"
 
 _EvalFn = Callable[[Tuple[float, ...]], Tuple[float, Any]]
+
+
+def inclination_profile(values: Sequence[float], step_mm: float) -> Optional[dict]:
+    """EXE!14145ca80. The first disk mean >= 1 starts the full 10 mm window.
+
+    Absent/truncated windows have no score. Raw grey values are gain sensitive
+    and must never enter the K15 objective or safety guard.
+    """
+    step = _finite(step_mm, "step_mm", strictly_positive=True)
+    y = np.asarray(values)
+    if y.ndim != 1 or y.dtype.kind not in "iuf" or not np.isfinite(y).all():
+        raise RefineError("invalid axial profile")
+    starts = np.flatnonzero(y >= 1)
+    if not starts.size or step * (len(y) + 1) < 10:
+        return None
+    first, n = int(starts[0]), int(10 / step)
+    if n < 2 or first + n > len(y):
+        return None
+    y = y[first:first + n].astype(float) / 100
+    x = np.arange(n) * step
+    # Nadaraya-Watson exp(-|dx|), evaluated in two linear sweeps.
+    from scipy.signal import lfilter
+    data = np.column_stack((y, np.ones(n)))
+    kernel = [1, -math.exp(-step)]
+    totals = lfilter([1], kernel, data, axis=0) + lfilter([1], kernel, data[::-1], axis=0)[::-1] - data
+    smoothed = totals[:, 0] / totals[:, 1]
+    x -= x.mean()
+    slope = float(x @ (smoothed - smoothed.mean()) / (x @ x))
+    cost = abs(slope) + 0.5 * float(np.maximum(-np.diff(smoothed), 0).sum())
+    if not math.isfinite(cost):
+        return None
+    return dict(first_depth_mm=first * step, samples=n, slope=slope, cost=cost)
+
+
+def compare_inclinations(volume: Volume, target: ProstheticTarget, grid: SearchGridConfig,
+                         center_lps: Sequence[float]) -> dict:
+    """Compare the configured tilt grid in the local BL/MD frame, apart from VNS."""
+    report = dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
+                  preset_source="bsr_observed", calibration="volume_grey_gain_sensitive", angle_deg=None,
+                  azimuth_deg=None, profiles=[])
+    inverse, spacing = _validate_volume(volume, 1e-4)
+    step = spacing[0]
+    center = volume.lps_to_index(np.asarray(_require_vec3(center_lps, "center_lps")))[0]
+    size = np.array(volume.data.shape[::-1])
+    if not np.isfinite(center).all() or np.any(center < 0) or np.any(center > size - 1):
+        return dict(report, reason="outside_fov")
+    # Guard memory for malformed grids. The disk is in native voxel coordinates.
+    if 4 / step > min(size[:2]) or step > 5 or volume.data.dtype.kind not in "iuf":
+        return dict(report, reason="unsupported_grid")
+    coords = np.arange(-2, np.nextafter(2.0, math.inf), step)
+    disk = np.array([(x, y, 0) for x in coords for y in coords if x*x + y*y <= 4])
+    if not len(disk):
+        return dict(report, reason="empty_disk")
+    weights = np.exp(-0.1 * np.sum(disk**2, axis=1))
+    weights /= weights.sum()
+    bl, md, axial = _build_local_basis(target)
+    for theta, phi in _build_unique_tilt_pairs(grid):
+        if theta >= 90:
+            continue
+        t, p = map(math.radians, (theta, phi))
+        axis = axial * math.cos(t) + (bl * math.cos(p) + md * math.sin(p)) * math.sin(t)
+        delta = inverse[:3, :3] @ axis * step
+        values = []
+        remaining = None
+        # Bounded by actual volume. Never wrap negative indices or pad an incomplete disk.
+        while remaining != 0:
+            points = center + len(values) * delta + disk
+            if np.any(points < 0) or np.any(points > size - 1):
+                break
+            i, j, k = points.astype(np.intp).T
+            samples = volume.data[k, j, i]
+            if not np.isfinite(samples).all():
+                break
+            value = float(samples[0]) if samples.min() == samples.max() else float(samples @ weights)
+            values.append(value)
+            if remaining is None and value >= 1:
+                remaining = int(10 / step)
+            if remaining is not None:
+                remaining -= 1
+        score = inclination_profile(values, step)
+        if score is not None:
+            report["profiles"].append(dict(score, angle_deg=theta, azimuth_deg=phi))
+    ranked = sorted(report["profiles"], key=lambda row: row["cost"])
+    if not ranked or (len(ranked) > 1 and ranked[0]["cost"] == ranked[1]["cost"]):
+        return dict(report, reason="missing_or_tied_profile")
+    return dict(report, angle_deg=ranked[0]["angle_deg"], azimuth_deg=ranked[0]["azimuth_deg"])
 
 
 @dataclass(frozen=True)
@@ -579,5 +667,6 @@ def _refine_k6_vns(planner_input: PlannerInput, seeds: Sequence[Candidate], conf
     return RefineResult(refined=res.refined, reports=res.reports, provenance=prov)
 
 
-__all__ = ["VNS_VERSION", "VnsConfig", "BsrVnsConfig", "METHOD_BSR", "METHOD_IVN", "bsr_neighborhoods",
+__all__ = ["inclination_profile", "compare_inclinations",
+           "VNS_VERSION", "VnsConfig", "BsrVnsConfig", "METHOD_BSR", "METHOD_IVN", "bsr_neighborhoods",
            "vns_maximize", "vns_bsr_maximize", "refine_candidates_vns"]

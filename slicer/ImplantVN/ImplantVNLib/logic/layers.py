@@ -13,6 +13,8 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+from ivn.geom.dicom_io import DensityWindow, density_window
+
 from .workflow_gate import WorkflowGate, is_ai_actor
 
 VIEW_MODES = ("clinician", "patient_consultation")
@@ -25,6 +27,23 @@ AUGMENTATION_DISCLAIMER_VI = (
 
 class LayerError(ValueError):
     """Raised on invalid layer configuration, mode transition, or unapproved margin."""
+
+
+def apply_density_window(display_node, *, center: int, width: int) -> DensityWindow:
+    """Set only MRML scalar display properties. A collapsed range leaves the previous display intact."""
+    window = density_window(center, width)
+    lo, hi = window.bounds
+    if lo == hi:
+        return window
+    if not callable(getattr(display_node, "IsA", None)) or not display_node.IsA("vtkMRMLScalarVolumeDisplayNode"):
+        raise LayerError("Cần nút hiển thị thể tích vô hướng MRML")
+    previous = display_node.StartModify()
+    try:
+        display_node.AutoWindowLevelOff()
+        display_node.SetWindowLevel(hi - lo, window.center)
+    finally:
+        display_node.EndModify(previous)
+    return window
 
 
 @dataclass(frozen=True)

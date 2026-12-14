@@ -25,6 +25,7 @@ Căn cứ khoa học (thiết kế độc lập, không sao chép mã nào):
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -45,6 +46,9 @@ __all__ = [
     "remove_small_components",
     "taubin_smooth",
     "fill_small_holes",
+    "BrushRegion",
+    "brush_region",
+    "local_brush_deform",
 ]
 
 # Giới hạn thuật toán (không phải ngưỡng lâm sàng): quy hoạch động tam giác hóa O(n^3) theo độ dài vòng.
@@ -186,6 +190,155 @@ def _pinch_vertices(F: np.ndarray, et: _EdgeTable, n_vertices: int) -> np.ndarra
 def _has_pinch(f: np.ndarray, nv: int) -> bool:
     """For closed-mesh gates after checking edge incidence and index ranges."""
     return bool(_pinch_vertices(f, _build_edge_table(f, nv), nv).any())
+
+
+@dataclass(frozen=True)
+class BrushRegion:
+    """Original mesh IDs, including the rim of the selected vertex set."""
+
+    vertex_ids: np.ndarray
+    boundary_ids: np.ndarray
+    weights: np.ndarray
+
+
+def _brush_vector(value: Any, name: str) -> np.ndarray:
+    a = np.asarray(value)
+    if a.shape != (3,) or a.dtype.kind not in "iuf" or not np.isfinite(a).all():
+        raise MeshOpsError(f"{name} must be a finite 3-vector")
+    return a.astype(float)
+
+
+def brush_region(V, F, *, face_id: int, center_lps, radius_mm: float, view_direction_lps) -> BrushRegion:
+    """EXE!1402f15f0. BFS over shared half-edges from the picked front face.
+
+    The view vector points from eye to surface. A fold or a second sheet
+    cannot seed another flood merely by being close in Euclidean space.
+    """
+    v, f = _check_mesh(V, F)
+    seed = _require_pos_int("face_id", face_id, minimum=0)
+    center = _brush_vector(center_lps, "center_lps")
+    view = _brush_vector(view_direction_lps, "view_direction_lps")
+    radius = _require_pos_float("radius_mm", radius_mm)
+    if seed >= len(f) or not np.any(view):
+        raise MeshOpsError("invalid pick or zero viewing direction")
+    delta = (v - center) / radius
+    t = np.einsum("ij,ij->i", delta, delta)
+    # Keep the full one-ring of every possible hit. Remote defects in an
+    # open IOS scan cannot invalidate a separate, manifold picked patch.
+    nearby = np.flatnonzero((t < 1)[f].any(axis=1))
+    local = np.searchsorted(nearby, seed)
+    if local == len(nearby) or nearby[local] != seed:
+        return BrushRegion(np.empty(0, int), np.empty(0, int), np.empty(0, float))
+    seed = int(local)
+    f = f[nearby]
+    et = _build_edge_table(f, len(v))
+    first = et.order[et.group_start[et.group_count == 2]]
+    second = et.order[et.group_start[et.group_count == 2] + 1]
+    opposite = np.full(3 * len(f), -1, dtype=np.int64)
+    opposite[first], opposite[second] = second, first
+    inside = np.zeros(len(v), dtype=bool)
+    seen = {seed}
+    queue = deque([seed])
+    while queue:
+        face = queue.popleft()
+        ids = f[face]
+        a, b, c = v[ids]
+        normal = np.cross(b - a, c - a)
+        if not np.any(normal):
+            raise MeshOpsError("degenerate brush face")
+        if normal @ view > 0:
+            continue
+        inside[ids[t[ids] < 1]] = True
+        for h in range(3 * face, 3 * face + 3):
+            neighbor = int(opposite[h] // 3)
+            if neighbor >= 0 and neighbor not in seen and (inside[et.a[h]] or inside[et.b[h]]):
+                seen.add(neighbor)
+                queue.append(neighbor)
+    touches = inside[et.a] | inside[et.b]
+    if np.any(touches & (et.half_count > 2)) or np.any(inside & _pinch_vertices(f, et, len(v))):
+        raise MeshOpsError("ambiguous non-manifold brush patch")
+    if np.any(touches[first] & (et.a[first] == et.a[second])):
+        raise MeshOpsError("inconsistent face winding")
+    rim = (inside[et.a] != inside[et.b]) | (et.half_count == 1)
+    boundary = np.unique(np.r_[et.a[rim], et.b[rim]])
+    ids = np.flatnonzero(inside)
+    return BrushRegion(ids, boundary[inside[boundary]], np.cos((np.pi / 2) * t[ids]) ** 2)
+
+
+def _brush_intersection_count(vertices, faces, *, query=None) -> int:
+    """Recheck apparent overlaps at a single shared vertex without a distance tolerance."""
+    from fractions import Fraction
+    from ivn.mesh_selfint import self_intersections
+
+    count, _, pairs = self_intersections(vertices, faces, query=query, check_patch=True, return_pairs=True)
+    if not count:
+        return 0
+
+    def det(a, b, c):
+        return (a[0] * (b[1]*c[2] - b[2]*c[1]) + a[1] * (b[2]*c[0] - b[0]*c[2])
+                + a[2] * (b[0]*c[1] - b[1]*c[0]))
+
+    # Nearly coplanar faces may overlap in projection. If the two remaining
+    # vertices lie strictly on one side of the other plane, convexity proves
+    # the common vertex is the only contact. Convert before subtracting.
+    f = np.asarray(faces)
+    for i, j in pairs:
+        common = set(f[i]).intersection(f[j])
+        if len(common) != 1:
+            continue
+        origin = common.pop()
+        base = [Fraction(float(x)) for x in vertices[origin]]
+        a, b, c, d = ([Fraction(float(x)) - o for x, o in zip(vertices[k], base)]
+                      for k in (*f[i], *f[j]) if k != origin)
+        if det(a, b, c) * det(a, b, d) > 0 or det(c, d, a) * det(c, d, b) > 0:
+            count -= 1
+    return count
+
+
+def local_brush_deform(V, F, *, displacement_mm: float, locked_ids=(), **pick) -> Tuple[np.ndarray, BrushRegion]:
+    """SP!1406c6b20 preview. Explicit signed mm replace the unknown UI scale.
+
+    Recompute selection from this mesh. A stale ID list cannot expand the
+    editable region. For guide bodies use guide_hug.preview_guide_brush.
+    """
+    v, f = _check_mesh(V, F)
+    region = brush_region(v, f, **pick)
+    if isinstance(displacement_mm, (bool, np.bool_)) or not isinstance(
+        displacement_mm, (int, float, np.integer, np.floating)
+    ) or not np.isfinite(displacement_mm):
+        raise MeshOpsError("displacement_mm must be finite")
+    if any(isinstance(i, (bool, np.bool_)) for i in np.asarray(locked_ids, dtype=object).flat):
+        raise MeshOpsError("invalid locked vertex IDs")
+    locked = np.asarray(locked_ids)
+    if locked.ndim != 1 or (locked.size and (locked.dtype.kind not in "iu"
+                                           or locked.min() < 0 or locked.max() >= len(v))):
+        raise MeshOpsError("invalid locked vertex IDs")
+    movable = ~np.isin(region.vertex_ids, locked)
+    ids, w = region.vertex_ids[movable], region.weights[movable]
+    if not len(ids):
+        raise MeshOpsError("empty front-facing region")
+    affected = np.isin(f, ids).any(axis=1)
+    faces = f[affected]
+    a, b, c = v[faces].transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    vn = np.zeros_like(v)
+    for col in faces.T:
+        np.add.at(vn, col, normals)
+    lengths = np.linalg.norm(vn[ids], axis=1)
+    if np.any(lengths == 0):
+        raise MeshOpsError("undefined vertex normal")
+    common = (w / lengths) @ vn[ids]
+    length = np.linalg.norm(common)
+    if not np.isfinite(length) or length <= _CROSS_ROUNDOFF * w.sum():
+        raise MeshOpsError("ambiguous brush direction")
+    trial = v.copy()
+    trial[ids] += displacement_mm * w[:, None] * (common / length)
+    a, b, c = trial[faces].transpose(1, 0, 2)
+    if not np.isfinite(trial).all() or np.any(np.einsum("ij,ij->i", normals, np.cross(b-a, c-a)) <= 0):
+        raise MeshOpsError("folded or degenerate brush patch")
+    if _brush_intersection_count(trial, f, query=np.flatnonzero(affected)):
+        raise MeshOpsError("brush patch self-intersects")
+    return trial, region
 
 
 # --------------------------------------------------------------------------------------------------

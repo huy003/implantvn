@@ -1,0 +1,10 @@
+VERDICT: PASS — team/V2-12 (e0bd53c, gốc fefbab5) đủ điều kiện merge lên main.
+Thanh tra độc lập Antigravity/Gemini tại worktree AUDIT-V212 (nhánh team/AUDIT-V212); không sửa code sản phẩm.
+BSR_READ: /Users/dinhphuhuy/Desktop/blue/x/kb/findings/R_A_{autoplacement_L3,verification}.md, x/tech/functions.sqlite?immutable=1 (EXE!141438510,141458510,14145ca80,14145d160,14143d420,14084fc10,1402f15f0,140d4e2d0,1409e05b0,1409e0a60; SP!1406c6b20), 01_Original_Archive-004.7z.
+OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/ gồm dentistry-implant-planner/dentistry/{ridge.py,arch.py}, DentCraft/crates/{dentcraft-mesh/src/region.rs,dentcraft-design/src/contacts.rs}, Dental-CBCT-Viewer/src/core/{archDetect.ts,volume3DPreset.ts}.
+BSR_VS_OSS: Xác minh R11 (tâm sống hàm, profile nghiêng Nadaraya-Watson, bảng thiếu răng A/B, site CT) tách biệt ESTIMATED/draft_ai sau safety_guard_ok; BFS nửa cạnh cô lập lá gần + cọ cos² khóa ngoài R + kiểm thành/tự giao; scan_arch_median/density_window giữ bất biến SHA-256 voxel.
+GENERALIZATION: tests/test_audit_v212.py (8/8 probe PASS): sống hàm xoay bất đẳng hướng, thiếu giao, không nhất quán độ sâu, gain 0.47/2.6, slot 1, bảng A/B bất đồng, hai lá 0.05 mm, đỉnh thắt, cắt tự giao, đường chéo |dx|==|dy|, sigma 29/30, SHA-256 & G1-G3/assert_rigid/ReviewGraph.
+REAL_CASES: LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1 PythonSlicer 3.9.10 PASS real_lower (idx=0, brush_moved=284, sha_invar=True, median=2.08 mm) & real_upper (idx=1, brush_moved=334, sha_invar=True, median=0.55 mm); Slicer 5.8.1 Qt PanoStepWidget+dispose PASS (exit 0).
+TESTS: .venv pytest -q -n 1 (11 file: plan_default, planner, vns_refine, fdi_assign, mesh_ops, guide_hug, wp02_pano, pano_extra, pano_step, v2_12, audit_v212) -> 199 passed in 111.85s. import ivn trỏ đúng AUDIT-V212/ivn/__init__.py ở cả .venv và PythonSlicer.
+GATES: check_portability.py -> OK (0 violations); check_wp_gate.py --wp AUDIT-V212 --base team/V2-12 -> OK; git merge-tree --write-tree main team/V2-12 -> clean (7fa46252).
+REPORT: docs/audit/AUDIT_V212.md | PROBES: tests/test_audit_v212.py | 3 P3 non-blocking notes.

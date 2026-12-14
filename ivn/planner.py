@@ -32,7 +32,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Sequence
 
 import numpy as np
 
@@ -50,7 +50,10 @@ from ivn.decision.model import (
 )
 from ivn.fdi_assign import (
     FdiAssignError, ImplantLabelCandidate, ImplantLabelResult, assign_implant_label, tooth_neighbors,
+    ct_gap_neighbors, estimate_missing_teeth,
 )
+if TYPE_CHECKING:
+    from ivn.pano import FdiToothDetection
 from ivn.geom.batch import (
     BatchClearanceEvaluator,
     surface_containment_ratio,
@@ -1082,6 +1085,84 @@ def _build_local_basis(prosthetic: ProstheticTarget) -> tuple[np.ndarray, np.nda
     return b_hat, m_hat, a_hat
 
 
+def suggest_ct_site(site_fdi: int, teeth: Sequence[FdiToothDetection], *,
+                    width_mm: float | None = None, width_source: str | None = None) -> dict:
+    """R11 / EXE!14084fc10. Return a bracketed CT midpoint only, never a pose."""
+    result = dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
+                  frame=REQUIRED_FRAME, center_lps=None, status="ambiguous", site_fdi=site_fdi)
+    pair = ct_gap_neighbors(site_fdi, [t.fdi for t in teeth], [t.s_mm for t in teeth])
+    if pair is None or any(t.quadrant != t.fdi // 10 or t.centroid_lps is None
+                           or not 0 < t.confidence <= 1 or "low_confidence" in t.flags for t in teeth):
+        return result
+    a, b = (teeth[i] for i in pair)
+    if not a.mesiodistal_width_mm or not b.mesiodistal_width_mm:
+        return dict(result, reason="missing_neighbor_width")
+    wa, wb = (_require_finite_float(t.mesiodistal_width_mm, "width", strictly_greater_than=0.0)
+              for t in (a, b))
+    span = float(b.s_mm) - float(a.s_mm)
+    gap = span - (wa + wb) / 2
+    centers = [_require_vec3(t.centroid_lps, "CT centroid") for t in teeth]
+    if not math.isfinite(gap) or gap <= 0 or len(set(centers)) != len(teeth):
+        return dict(result, reason="overlap_or_duplicate")
+    count = estimate_missing_teeth(site_fdi, gap, width_mm=width_mm, width_source=width_source)
+    if count["count"] != 1:
+        return dict(result, estimate=count)
+    # Interpolate the midpoint of the free span, allowing unequal neighbour widths.
+    fraction = (wa + gap) / (2 * span)
+    p, q = (np.asarray(centers[i]) for i in pair)
+    center = (1 - fraction) * p + fraction * q
+    return dict(result, estimate=count, status="suggestion", center_lps=tuple(center.tolist()))
+
+
+def _ridge_exit(mask: np.ndarray, origin: np.ndarray, direction: np.ndarray) -> float | None:
+    """First inside-to-empty cell face along a unit-mm ray expressed in IJK.
+
+    Crossing a grid boundary cannot stand in for a measured cortical exit.
+    Recompute face times from the origin to avoid accumulated stepping error.
+    """
+    cell = np.floor(origin + 0.5).astype(np.int64)
+    size = np.asarray(mask.shape[::-1])
+    step = np.sign(direction).astype(np.int64)
+    distance = 0.0
+    while np.all((cell >= 0) & (cell < size)):
+        if not mask[tuple(cell[::-1])]:
+            return distance if distance >= 0.5 else None
+        times = np.divide(cell + 0.5 * step - origin, direction,
+                          out=np.full(3, np.inf), where=step != 0)
+        distance = float(times.min())
+        if distance >= 10.0:
+            return None
+        crossed = times == distance
+        cell[crossed] += step[crossed]
+    return None
+
+
+def suggest_ridge_center(volume: Volume, bone: LabelMapLike, target: ProstheticTarget, *,
+                         affine_tol: float = 1e-4) -> dict:
+    """R11 / EXE!141438510. Use the segmented bone limits in the target's BL plane."""
+    inv, _ = _validate_volume(volume, affine_tol)
+    mask = _coerce_label_map(bone, volume, "bone", affine_tol=affine_tol).data
+    bl, _, axis = _build_local_basis(target)
+    platform = np.asarray(target.ideal_platform_lps)
+    direction = inv[:3, :3] @ bl
+    pairs = []
+    for depth in range(15, 26):
+        origin = inv[:3, :3] @ (platform + (depth / 10) * axis) + inv[:3, 3]
+        left = _ridge_exit(mask, origin, -direction)
+        right = _ridge_exit(mask, origin, direction)
+        if left is not None and right is not None:
+            pairs.append((-left, right))
+    report = dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
+                  preset_source="bsr_observed", limits_source="segmented_bone", frame=REQUIRED_FRAME,
+                  pair_count=len(pairs), offset_mm=None, center_lps=None)
+    if not pairs:
+        return dict(report, reason="no_paired_limits")
+    offset = math.fsum(a + b for a, b in pairs) / (2 * len(pairs))
+    if not all(a < offset < b for a, b in pairs):
+        return dict(report, reason="inconsistent_limits")
+    return dict(report, offset_mm=offset, center_lps=tuple((platform + offset * bl).tolist()))
+
+
 def _build_unique_tilt_pairs(search_grid: SearchGridConfig) -> list[tuple[float, float]]:
     """Khử trùng góc nghiêng 0° trên các phương vị (SPEC §3.2.1)."""
     pairs: list[tuple[float, float]] = []
@@ -1977,4 +2058,6 @@ __all__ = [
     "PlannerOutput",
     "plan_with_diagnostics",
     "plan_candidates",
+    "suggest_ct_site",
+    "suggest_ridge_center",
 ]
