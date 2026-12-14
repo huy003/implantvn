@@ -1,0 +1,10 @@
+VERDICT: PASS — team/V2-13 (7ea7c2e, gốc 3cc42b5) đủ điều kiện merge lên main.
+Thanh tra độc lập Antigravity/Gemini tại worktree AUDIT-V213 (nhánh team/AUDIT-V213); không sửa code sản phẩm.
+BSR_READ: /Users/dinhphuhuy/Desktop/blue/x/kb/exhaust/shards/{R-11_hidden_FUN.jsonl,R-13_Splint_Exports.jsonl}, x/kb/findings/R_H_insertion_nav_L3.md, x/tech/functions.sqlite?immutable=1 (BlueSkyPlan.exe!1404d3ec0; XNavExport.exe!140146790,140146db0,14015f760,140165340), binaries.csv, 01_Original_Archive-004.7z.
+OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/Dental-CBCT-Viewer/src/core/{fiducials.ts,planIO.ts}.
+BSR_VS_OSS: Xác minh gpi_dumps/gpi_loads kiểm chặt hai chiều CBCT_LPS->GPI_MARKER (mm) theo ID marker ở ngưỡng 1e-9 mm thay cho tự ghép 1.5 mm của fiducials.ts; read_xnav_descriptor/inspect_xnav_payload khớp ImplantPB (23) & PlanPB (47, khuyết 21/27, req 12), không điền mặc định và chặn xuất thương mại.
+GENERALIZATION: tests/test_audit_v213.py (15/15 pytest cases passed): phản xạ det=-1, scale 1±1e-7, hàng cuối, NaN/Inf, thẳng hàng 1e12, biên 1e-9 mm, tráo/thiếu ID, đa pose SO(3) 2 implant + nghịch đảo, tampering, oracle wire stdlib độc lập, cắt byte ngẫu nhiên, tràn varint/uint64, wire giả, lặp thiếu/trùng, giữ chặn R-13-01/03/04, R-18-01..04, ReviewGraph & G1-G3.
+REAL_CASES: Theo phạm vi V2-13 chỉ dùng dữ liệu tổng hợp (không dùng ca bệnh nhân thật). PythonSlicer 3.9.10 UTF-8 (shim tạm ngoài repo) chạy test_nav_export + test_v2_13_nav_export_proto + test_audit_v213: 129 passed, 0 failed.
+TESTS: .venv pytest -q -n 1 (6 file: nav_export, core, k24_crown_axis, audit_v205, v2_13, audit_v213) -> 205 passed in 2.70s. import ivn trỏ đúng /Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/AUDIT-V213/ivn/__init__.py ở cả .venv và PythonSlicer.
+GATES: check_portability.py -> OK (0 violations); check_wp_gate.py --wp AUDIT-V213 --base team/V2-13 -> OK; git merge-tree main team/V2-13 -> clean (3361a7ba).
+REPORT: docs/audit/AUDIT_V213.md | PROBES: tests/test_audit_v213.py | 3 P3 non-blocking notes.
