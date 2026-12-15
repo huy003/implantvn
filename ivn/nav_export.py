@@ -719,13 +719,26 @@ def xnav_implant_matrix(im: NavImplant, *, image_position: Any, tol: float = 1e-
     vì chóp nằm theo -y), z_bsp = cột y của ``matrix_4x4`` (⟂ trục), x_bsp = y_bsp × z_bsp; origin = platform_lps.
     ``image_position`` BẮT BUỘC (cộng vào origin như bộ phân tích BSP); phép tương đương giữa hệ tọa độ bệnh nhân của BSP
     và CBCT_LPS CHƯA giải mã nên không có mặc định. Kết quả: cột 2 của C (trục z XNav) = y_bsp = -axis_lps."""
-    A = np.asarray(im.matrix_4x4, dtype=float)
-    ax = np.asarray(im.axis_lps, dtype=float)
+    M = _bsp_implant_matrix(im, image_position, tol)
+    return xnav_matrix(M)
+
+
+def _bsp_implant_matrix(im: NavImplant, image_position: Any, tol: float = 1e-9) -> np.ndarray:
+    """M kiểu BSP của một implant (dùng chung cho đường XNav và Navident). V2-48: ``image_position`` hữu hạn bắt buộc,
+    M phải là SE(3) đúng nghĩa (det > 0, scale = 1, trực chuẩn); suy biến/phản chiếu/scale/NaN -> ``NavExportError``."""
+    ip = validate_image_position(image_position)
+    try:
+        A = np.asarray(im.matrix_4x4, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise _fail("matrix_4x4: cần 4x4 số") from exc
+    if A.shape != (4, 4) or not np.all(np.isfinite(A)):
+        raise _fail("matrix_4x4: cần 4x4 hữu hạn")
+    ax = np.asarray(_vec3(im.axis_lps, "axis_lps"), dtype=float)
     y = -ax
     z = A[:3, 1]
-    M = bsp_matrix(im.platform_lps, y, z, image_position)
-    _m33_check(M[:3, :3], "xnav_implant_matrix", max(tol, 1e-9))
-    return xnav_matrix(M)
+    M = bsp_matrix(im.platform_lps, y, z, ip)
+    validate_se3(M, "xnav_implant_matrix", tol=max(tol, 1e-9))
+    return M
 
 
 def xnav_export_dict(plan: NavPlan, *, image_position: Any) -> Dict[str, Any]:
@@ -733,17 +746,282 @@ def xnav_export_dict(plan: NavPlan, *, image_position: Any) -> Dict[str, Any]:
     length). Các trường chưa có dữ liệu tương ứng hoặc chưa giải mã KHÔNG được điền (apicalDiam/occlusalDiam: ImplantVN chỉ có
     một ``diameter_mm``; stlFile/uuid/...: ngoài phạm vi). Chỉ để nghiên cứu."""
     _check_plan(plan, NavTolerances())
+    ip = validate_image_position(image_position)
     out = []
     for im in plan.implants:
-        C = xnav_implant_matrix(im, image_position=image_position)
+        C = xnav_implant_matrix(im, image_position=ip)
         out.append({"identifier": fdi_to_universal(im.fdi),
                     "transform": {"row": 4, "col": 4, "data": list(xnav_row_major(C))},
                     "length": float(im.length_mm), "source_id": im.id})
+    result = _xnav_dict_body(out)
+    # V2-48: tự kiểm vòng lặp ngược (platform/apex/trục tái tạo từ chính gói vừa dựng); lệch -> fail closed, không ghi.
+    xnav_roundtrip_report(plan, result, image_position=ip)
+    return result
+
+
+def _xnav_dict_body(out: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"label": XNAV_RESEARCH_LABEL, "frame_status": "ESTIMATED", "approval": "not_approved", "implants": out,
             "not_populated": ["apicalDiam", "occlusalDiam", "color", "stlFile", "manufacturer", "abutment", "uuid",
                               "interactorTransform", "generalImplant", "modelType", "deepestDrilledDepth", "isLocked",
                               "offset", "virtualToothUUID", "tooltipError", "initialAxialRotationInDeg",
                               "angledProjection", "favoritesDescription", "subIdentifier", "subDescription"]}
+
+
+# ------------------------------------------------------------------ V2-48: SE(3), image_position, roundtrip, Navident, DICOM
+#
+# Tất cả là kiểm tra hình học trên dữ liệu ĐÃ có; không hiệu chuẩn thiết bị đích, không suy ra frame CT của hãng.
+# Dung sai 1e-6 mm / 1e-6 deg là ngưỡng khứ hồi số học (làm tròn float64), KHÔNG phải ngưỡng lâm sàng.
+
+XNAV_ROUNDTRIP_TOL_MM = 1e-6
+XNAV_ROUNDTRIP_TOL_DEG = 1e-6
+IMAGE_POSITION_MAX_ABS_MM = 1.0e5            # chặn tràn độ chính xác float64 (eps ~ 1.5e-11 mm ở 1e5 mm)
+IMAGE_AFFINE_ORTHO_TOL = 1e-4                # IOP DICOM ghi dạng text <= 16 chữ số; dung sai số học, không lâm sàng
+NAVIDENT_RESEARCH_LABEL = "RESEARCH ONLY - NOT FOR CLINICAL USE - NOT A VALIDATED NAVIDENT FILE"
+
+
+def validate_image_position(image_position: Any, name: str = "image_position") -> Tuple[float, float, float]:
+    """``image_position`` (mm) phải có mặt, đúng 3 số hữu hạn (không bool, không NaN/Inf) và |giá trị| <= 1e5 mm.
+    Thiếu -> lỗi (UNKNOWN), không bao giờ ngầm thành 0."""
+    if image_position is None:
+        raise _fail(f"{name}: thiếu (UNKNOWN, không đoán 0)")
+    v = _vec3(image_position, name)
+    if max(abs(c) for c in v) > IMAGE_POSITION_MAX_ABS_MM:
+        raise _fail(f"{name}: |giá trị| > {IMAGE_POSITION_MAX_ABS_MM:g} mm (mất độ chính xác khứ hồi)")
+    return v
+
+
+def validate_se3(m: Any, name: str = "matrix", *, tol: float = 1e-9) -> np.ndarray:
+    """Ma trận 4x4 phải là SE(3) đúng nghĩa: hữu hạn, hàng cuối (0,0,0,1), không suy biến, det > 0 (không phản chiếu),
+    scale = 1 (các giá trị suy biến = 1), trực chuẩn. Vi phạm -> ``NavExportError`` nêu rõ lý do. Trả mảng float64 4x4."""
+    try:
+        a = np.asarray(m, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise _fail(f"{name}: cần ma trận số 4x4") from exc
+    if a.shape != (4, 4):
+        raise _fail(f"{name}: cần 4x4, nhận {a.shape}")
+    if not np.all(np.isfinite(a)):
+        raise _fail(f"{name}: NaN/Inf")
+    if float(np.max(np.abs(a[3] - np.array([0.0, 0.0, 0.0, 1.0])))) > tol:
+        raise _fail(f"{name}: hàng cuối phải là (0,0,0,1)")
+    R = a[:3, :3]
+    s = np.linalg.svd(R, compute_uv=False)
+    if s[-1] <= 1e-12 * max(1.0, float(s[0])):
+        raise _fail(f"{name}: suy biến (hạng < 3)")
+    det = float(np.linalg.det(R))
+    if det <= 0.0:
+        raise _fail(f"{name}: det = {det!r} <= 0 (phản chiếu hoặc suy biến)")
+    if float(np.max(np.abs(s - 1.0))) > tol:
+        raise _fail(f"{name}: scale != 1 (giá trị suy biến {s.tolist()})")
+    if float(np.max(np.abs(R.T @ R - np.eye(3)))) > tol:
+        raise _fail(f"{name}: không trực chuẩn (shear)")
+    return a
+
+
+def axis_angle_deg(a: Any, b: Any) -> float:
+    """Góc (độ) giữa hai vector bằng atan2(|a×b|, a·b): chính xác ở góc nhỏ (arccos mất ~1e-6 deg quanh 0)."""
+    u, v = np.asarray(a, float), np.asarray(b, float)
+    return float(np.degrees(np.arctan2(float(np.linalg.norm(np.cross(u, v))), float(u @ v))))
+
+
+def _unit(v: np.ndarray, name: str) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    if not math.isfinite(n) or n <= 1e-12:
+        raise _fail(f"{name}: vector 0/không hữu hạn")
+    return v / n
+
+
+def xnav_decode_matrix(data16: Any, *, image_position: Any, length_mm: Any, tol: float = 1e-9) -> Dict[str, Tuple[float, ...]]:
+    """Giải ngược ``transform.data`` (16 double hàng chính) của gói XNav: M = C·Bᵀ (B trực giao nên B⁻¹ = Bᵀ),
+    platform = M.t - image_position, trục = -M.y (cột 1 của M là y_bsp = -axis), apex = platform + trục·length."""
+    try:
+        vals = [_num(v, "transform.data") for v in data16]
+    except TypeError as exc:
+        raise _fail("transform.data: cần danh sách 16 số") from exc
+    if len(vals) != 16:
+        raise _fail("transform.data: cần 16 số")
+    ip = np.asarray(validate_image_position(image_position))
+    length = _num(length_mm, "length", positive=True)
+    C = np.asarray(vals, dtype=float).reshape(4, 4)
+    M = C @ np.asarray(XNAV_AXIS_SWAP_B, dtype=float).T
+    validate_se3(M, "xnav transform", tol=max(tol, 1e-9))
+    platform = M[:3, 3] - ip
+    axis = -M[:3, 1]
+    apex = platform + axis * length
+    return {"platform_lps": tuple(float(x) for x in platform), "axis_lps": tuple(float(x) for x in axis),
+            "apex_lps": tuple(float(x) for x in apex)}
+
+
+def navident_collar_apex(m_bsp: Any, length_mm: Any, inverse_volume_transform: Any = None) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    """Collar/Apex đúng cách NavidentExport (BSR NV!1401208c0/140110bc0): R = A·M với A = inversevolumetransform (mặc định đơn vị)
+    và M dựng KHÔNG có imageposition; Collar = R·(0,0,0), P1 = R·(0,1,0), Apex = Collar - (P1 - Collar)·Length.
+    ``m_bsp`` và A phải là SE(3)."""
+    M = validate_se3(m_bsp, "navident M")
+    A = validate_se3(np.eye(4) if inverse_volume_transform is None else inverse_volume_transform, "inversevolumetransform")
+    length = _num(length_mm, "length", positive=True)
+    R = A @ M
+    collar = (R @ np.array([0.0, 0.0, 0.0, 1.0]))[:3]
+    p1 = (R @ np.array([0.0, 1.0, 0.0, 1.0]))[:3]
+    apex = collar - (p1 - collar) * length
+    return tuple(float(x) for x in collar), tuple(float(x) for x in apex)
+
+
+def navident_research_dict(plan: NavPlan, *, inverse_volume_transform: Any = None) -> Dict[str, Any]:
+    """Collar/Apex theo NavidentExport: R = A·M, A = inversevolumetransform (mặc định đơn vị, GIẢ ĐỊNH ghi rõ), M không cộng
+    imageposition. RESEARCH ONLY, ESTIMATED, chưa hiệu chuẩn thiết bị đích."""
+    _check_plan(plan, NavTolerances())
+    A = validate_se3(np.eye(4) if inverse_volume_transform is None else inverse_volume_transform, "inversevolumetransform")
+    rows = []
+    for im in plan.implants:
+        collar, apex = navident_collar_apex(_bsp_implant_matrix(im, (0.0, 0.0, 0.0)), im.length_mm, A)
+        rows.append({"id": im.id, "fdi": validate_fdi(im.fdi), "collar_mm": list(collar), "apex_mm": list(apex)})
+    return {"label": NAVIDENT_RESEARCH_LABEL, "frame_status": "ESTIMATED", "approval": "not_approved",
+            "calibration": None, "unit": UNIT, "inverse_volume_transform_4x4": A.tolist(),
+            "frame": "A·M (A = inversevolumetransform, mặc định đơn vị = giả định; M không cộng imageposition)",
+            "implants": rows}
+
+
+def _expect_labels(d: Any, name: str, label_key: str, label_value: str) -> None:
+    if not isinstance(d, dict):
+        raise _fail(f"{name}: cần object")
+    if d.get("frame_status") != "ESTIMATED" or d.get("approval") != "not_approved" or d.get(label_key) != label_value:
+        raise _fail(f"{name}: thiếu nhãn RESEARCH ONLY / ESTIMATED / not_approved")
+
+
+def xnav_roundtrip_report(plan: NavPlan, xnav: Dict[str, Any], navident: Optional[Dict[str, Any]] = None, *,
+                          image_position: Any, tol_mm: float = XNAV_ROUNDTRIP_TOL_MM,
+                          tol_deg: float = XNAV_ROUNDTRIP_TOL_DEG) -> Dict[str, Any]:
+    """Tái tạo platform/apex/trục từ gói XNav (và Navident nếu có) rồi so với kế hoạch LPS đầu vào.
+
+    Sai số > ``tol_mm`` hoặc ``tol_deg`` (mặc định 1e-6) -> ``NavExportError``. Nhãn thiếu -> lỗi. Dữ liệu hãng/thiết bị đích
+    không dùng: chỉ kiểm tính nhất quán số học của chính gói xuất ImplantVN."""
+    _check_plan(plan, NavTolerances())
+    ip = validate_image_position(image_position)
+    tmm, tdeg = _num(tol_mm, "tol_mm", positive=True), _num(tol_deg, "tol_deg", positive=True)
+    _expect_labels(xnav, "xnav", "label", XNAV_RESEARCH_LABEL)
+    rows = xnav.get("implants")
+    if not isinstance(rows, list) or len(rows) != len(plan.implants):
+        raise _fail("xnav: số implant không khớp kế hoạch")
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        if not isinstance(r, dict) or not isinstance(r.get("source_id"), str) or r["source_id"] in by_id:
+            raise _fail("xnav: implant thiếu/trùng source_id")
+        by_id[r["source_id"]] = r
+    nav_by_id: Optional[Dict[str, Dict[str, Any]]] = None
+    if navident is not None:
+        _expect_labels(navident, "navident", "label", NAVIDENT_RESEARCH_LABEL)
+        nrows = navident.get("implants")
+        if navident.get("calibration") is not None or not isinstance(nrows, list) or len(nrows) != len(plan.implants):
+            raise _fail("navident: calibration phải là null và số implant phải khớp kế hoạch")
+        nav_by_id = {}
+        A_inv = frames.inverse_rigid(validate_se3(navident.get("inverse_volume_transform_4x4"), "inversevolumetransform"),
+                                     name="inversevolumetransform")
+
+        def inv_a(pt: Any) -> np.ndarray:
+            return frames.apply(A_inv, [pt])[0]
+        for r in nrows:
+            if not isinstance(r, dict) or not isinstance(r.get("id"), str) or r["id"] in nav_by_id:
+                raise _fail("navident: implant thiếu/trùng id")
+            nav_by_id[r["id"]] = r
+    worst = {"platform_mm": 0.0, "apex_mm": 0.0, "axis_deg": 0.0, "navident_platform_mm": 0.0,
+             "navident_apex_mm": 0.0, "navident_axis_deg": 0.0}
+
+    def compare(key: str, platform: np.ndarray, apex: np.ndarray, p0: np.ndarray, a0: np.ndarray, u0: np.ndarray) -> None:
+        pre = "navident_" if key == "navident" else ""
+        worst[pre + "platform_mm"] = max(worst[pre + "platform_mm"], float(np.linalg.norm(platform - p0)))
+        worst[pre + "apex_mm"] = max(worst[pre + "apex_mm"], float(np.linalg.norm(apex - a0)))
+        worst[pre + "axis_deg"] = max(worst[pre + "axis_deg"], axis_angle_deg(_unit(apex - platform, "axis"), u0))
+
+    for im in plan.implants:
+        r = by_id.pop(im.id, None)
+        if r is None or r.get("identifier") != fdi_to_universal(im.fdi):
+            raise _fail(f"xnav: implant {im.id} thiếu hoặc sai identifier Universal")
+        t = r.get("transform")
+        if not isinstance(t, dict) or t.get("row") != 4 or t.get("col") != 4 or not isinstance(t.get("data"), list):
+            raise _fail(f"xnav: implant {im.id} sai khối transform")
+        p0, a0 = np.asarray(im.platform_lps, float), np.asarray(im.apex_lps, float)
+        u0 = _unit(a0 - p0, "plan axis")
+        dec = xnav_decode_matrix(t["data"], image_position=ip, length_mm=r.get("length"))
+        compare("xnav", np.asarray(dec["platform_lps"]), np.asarray(dec["apex_lps"]), p0, a0, u0)
+        if axis_angle_deg(dec["axis_lps"], u0) > worst["axis_deg"]:
+            worst["axis_deg"] = axis_angle_deg(dec["axis_lps"], u0)
+        if nav_by_id is not None:
+            nr = nav_by_id.pop(im.id, None)
+            if nr is None or nr.get("fdi") != im.fdi:
+                raise _fail(f"navident: implant {im.id} thiếu hoặc sai FDI")
+            collar, apex = _vec3(nr.get("collar_mm"), "collar_mm"), _vec3(nr.get("apex_mm"), "apex_mm")
+            compare("navident", inv_a(collar), inv_a(apex), p0, a0, u0)
+    if by_id or nav_by_id:
+        raise _fail("xnav/navident: implant thừa ngoài kế hoạch")
+    if any(worst[k] > tmm for k in worst if k.endswith("_mm")) or any(worst[k] > tdeg for k in worst if k.endswith("_deg")):
+        raise _fail(f"roundtrip vượt dung sai ({tmm:g} mm / {tdeg:g} deg): {worst}")
+    return {"status": "ESTIMATED", "label": RESEARCH_LABEL, "n_implants": len(plan.implants),
+            "navident_checked": navident is not None, "tol_mm": tmm, "tol_deg": tdeg, **worst, "passed": True}
+
+
+def gpi_roundtrip_error_mm(text: "str | bytes", *, plan: NavPlan) -> float:
+    """Sai số lớn nhất (mm) khi đổi cổ/chóp GPI ngược về CBCT_LPS so với kế hoạch. Đọc qua ``gpi_loads`` (đã kiểm schema)."""
+    d = gpi_loads(text, plan=plan)
+    inverse = frames.inverse_rigid(np.asarray(d["frame"]["matrix_4x4"], float), name="GPI frame")
+    by_id = {im.id: im for im in plan.implants}
+    err = 0.0
+    for row in d["implants"]:
+        im = by_id[row["id"]]
+        back = frames.apply(inverse, [_vec3(row["cervical_gpi_mm"], "cervical_gpi_mm"), _vec3(row["apical_gpi_mm"], "apical_gpi_mm")])
+        err = max(err, float(np.max(np.abs(back - np.array([im.platform_lps, im.apex_lps])))))
+    return err
+
+
+def dicom_geometry_from_affine(affine: Any, *, tol: float = IMAGE_AFFINE_ORTHO_TOL) -> Dict[str, Any]:
+    """Affine ijk -> CBCT_LPS (mm) -> hình học DICOM: ImagePositionPatient, ImageOrientationPatient (6 cosin: hướng chỉ số cột i,
+    rồi hướng chỉ số hàng j), PixelSpacing [hàng, cột], khoảng cách lát. Fail closed: NaN/Inf, suy biến (spacing <= 1e-9),
+    không trực chuẩn/shear > ``tol``, hoặc det(hướng) <= 0 (ijk tay trái -> từ chối, không tự lật)."""
+    try:
+        a = np.asarray(affine, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise _fail("image_affine: cần ma trận số 4x4") from exc
+    if a.shape != (4, 4):
+        raise _fail(f"image_affine: cần 4x4, nhận {a.shape}")
+    if not np.all(np.isfinite(a)):
+        raise _fail("image_affine: NaN/Inf")
+    if float(np.max(np.abs(a[3] - np.array([0.0, 0.0, 0.0, 1.0])))) > 1e-9:
+        raise _fail("image_affine: hàng cuối phải là (0,0,0,1)")
+    spacing = np.linalg.norm(a[:3, :3], axis=0)
+    if float(np.min(spacing)) <= 1e-9:
+        raise _fail("image_affine: suy biến (spacing <= 0)")
+    D = a[:3, :3] / spacing
+    if float(np.max(np.abs(D.T @ D - np.eye(3)))) > tol:
+        raise _fail("image_affine: hướng không trực chuẩn (shear/gantry nghiêng chưa được resample)")
+    det = float(np.linalg.det(D))
+    if det <= 0.0:
+        raise _fail(f"image_affine: det hướng = {det!r} <= 0 (ijk tay trái)")
+    r, c, n = D[:, 0], D[:, 1], D[:, 2]
+    return {"image_position_patient_mm": [float(x) for x in a[:3, 3]],
+            "image_orientation_patient": [float(x) for x in np.concatenate([r, c])],
+            "pixel_spacing_mm": [float(spacing[1]), float(spacing[0])], "slice_spacing_mm": float(spacing[2]),
+            "spacing_ijk_mm": [float(x) for x in spacing], "slice_normal_lps": [float(x) for x in n],
+            "normal_deviation": float(np.linalg.norm(n - np.cross(r, c)))}
+
+
+def affine_from_dicom_geometry(geometry: Dict[str, Any], *, tol: float = IMAGE_AFFINE_ORTHO_TOL) -> np.ndarray:
+    """Ngược lại: IPP + IOP + PixelSpacing + khoảng cách lát -> affine 4x4 (pháp tuyến lát = hàng × cột theo chuẩn DICOM)."""
+    if not isinstance(geometry, dict):
+        raise _fail("dicom geometry: cần object")
+    ipp = np.asarray(_vec3(geometry.get("image_position_patient_mm"), "image_position_patient_mm"))
+    iop = geometry.get("image_orientation_patient")
+    if not isinstance(iop, (list, tuple)) or len(iop) != 6:
+        raise _fail("image_orientation_patient: cần 6 số")
+    r = np.asarray([_num(v, "image_orientation_patient") for v in iop[:3]])
+    c = np.asarray([_num(v, "image_orientation_patient") for v in iop[3:]])
+    if abs(float(np.linalg.norm(r)) - 1.0) > tol or abs(float(np.linalg.norm(c)) - 1.0) > tol or abs(float(r @ c)) > tol:
+        raise _fail("image_orientation_patient: hai cosin hướng phải đơn vị và vuông góc")
+    ps = geometry.get("pixel_spacing_mm")
+    if not isinstance(ps, (list, tuple)) or len(ps) != 2:
+        raise _fail("pixel_spacing_mm: cần [hàng, cột]")
+    row_sp, col_sp = _num(ps[0], "pixel_spacing_mm", positive=True), _num(ps[1], "pixel_spacing_mm", positive=True)
+    slice_sp = _num(geometry.get("slice_spacing_mm"), "slice_spacing_mm", positive=True)
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = r * col_sp, c * row_sp, np.cross(r, c) * slice_sp, ipp
+    return m
 
 
 # ------------------------------------------------------------------ protobuf wire (stdlib), chỉ trường đã giải mã
