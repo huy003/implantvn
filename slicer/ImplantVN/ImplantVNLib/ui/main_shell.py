@@ -151,6 +151,7 @@ class ImplantVNShellView:
         self.canal_panel: Any = None  # A10-03
         self.reg_panel: Any = None  # A10-05
         self.sinus_panel: Any = None  # A10-08
+        self.tooth_seg_box = self.tooth_seg_panel = None
         self.xnav_export_button: Any = None  # A11-12
         self.guide_export_panel: Any = None  # A10-06
         self.prosthetic_panel: Any = None
@@ -324,6 +325,7 @@ class ImplantVNShellView:
         from .chairside_panel import ChairsidePanel
 
         self.chairside = ChairsidePanel(self, main_layout)
+        self.chairside.advanced.toggled.connect(self._drop_tooth_seg)
         self.guide_export_panel.on_change = self.chairside.refresh
 
         self._refresh_timer = qt.QTimer()
@@ -399,6 +401,9 @@ class ImplantVNShellView:
             from .sinus_panel import register_sinus_step
 
             self.sinus_panel = register_sinus_step(self.session, layout)
+            self.tooth_seg_box = self._collapsible("Tách từng răng 3D · NHÁP", collapsed=True)
+            self.tooth_seg_box.toggled.connect(self._refresh_tooth_seg)
+            layout.addWidget(self.tooth_seg_box)
         if step.index == 5:  # A10-02/A10-04: MPR trục implant + đo xương thủ công
             from .reslice_measure_panel import attach_reslice_measure_panel
 
@@ -449,6 +454,34 @@ class ImplantVNShellView:
         layout.addStretch(1)
         return page
 
+    def _drop_tooth_seg(self, *_args: Any) -> None:
+        panel, self.tooth_seg_panel = getattr(self, "tooth_seg_panel", None), None
+        if panel is not None:
+            self.tooth_seg_box.layout().removeWidget(panel.widget)
+            panel.dispose()
+        if getattr(self, "tooth_seg_box", None) is not None:
+            self.tooth_seg_box.collapsed = True
+
+    def _refresh_tooth_seg(self, *_args: Any) -> None:
+        box = getattr(self, "tooth_seg_box", None)
+        if box is None:
+            return
+        if self._closing or self._loading or self.session.current_step != 3:
+            if self.tooth_seg_panel is not None:
+                self._drop_tooth_seg()
+            return
+        from .tooth_seg_panel import ToothSegPanel
+
+        allowed = ToothSegPanel.available(self.session)
+        box.setEnabled(allowed)
+        box.setToolTip("" if allowed else "Cần phân đoạn răng của hàm đang mở ở Bước 3.")
+        panel = self.tooth_seg_panel
+        if panel is not None and (box.collapsed or not panel.active()):
+            self._drop_tooth_seg()
+        elif panel is None and allowed and not box.collapsed:
+            self.tooth_seg_panel = ToothSegPanel(self.session)
+            box.layout().addWidget(self.tooth_seg_panel.widget)
+
     # --- A11-09: phiên ca + Hoàn tác/Làm lại (logic ở ui/session_adapter.py) ---------
     def _build_session_panel(self, layout: Any) -> None:
         from .session_adapter import ShellSessionAdapter, default_bundle_dir
@@ -475,6 +508,7 @@ class ImplantVNShellView:
             self.session_adapter.bind_case()
 
     def _before_case_change(self, *, opening_clinic: bool = False) -> None:
+        self._drop_tooth_seg()
         if self.chairside is not None:
             self.chairside.before_load()
         if not (opening_clinic or self.session.is_clinic_case()):
@@ -523,6 +557,7 @@ class ImplantVNShellView:
             self.implant_edit_panel.refresh()
 
     def _after_session_install(self) -> None:
+        self._drop_tooth_seg()
         self.decision_panel.clear()  # ca mở lại: bỏ bảng quyết định cũ
         if self.chairside is not None:
             self.chairside.technical_step(self.session.current_step)
@@ -1025,6 +1060,7 @@ class ImplantVNShellView:
 
     def scene_closing(self) -> None:
         self._closing = True
+        self._drop_tooth_seg()
         self._refresh_timer.stop()
         self.chairside.cancel()
         self.guide_export_panel.clear_scene()
@@ -1045,6 +1081,7 @@ class ImplantVNShellView:
     def dispose_panels(self) -> None:
         """Gỡ node MRML/observer của các panel bước (gọi từ cleanup của module)."""
         self._closing = True
+        self._drop_tooth_seg()
         if self._refresh_timer is not None:
             self._refresh_timer.stop()
         if self.chairside is not None:
@@ -1191,6 +1228,7 @@ class ImplantVNShellView:
             self.canal_panel.refresh()
         if self.sinus_panel is not None:
             self.sinus_panel.refresh()
+        self._refresh_tooth_seg()
         if self.reslice_measure_panel is not None:  # sau panel sửa implant (theo A10-02)
             self.reslice_measure_panel.refresh()
 
