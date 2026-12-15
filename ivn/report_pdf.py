@@ -593,6 +593,7 @@ def build_report_sections(
     drill_protocol_blocked_reason: str | None = None,
     drill_protocol_status_code: str | None = None,
     include_drill_protocol: bool = False,
+    knowledge_base_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Xác thực ``case_data`` và dựng các mục báo cáo tiếng Việt chuẩn hóa.
 
@@ -629,12 +630,13 @@ def build_report_sections(
                 drill_protocol_blocked_reason=drill_protocol_blocked_reason,
                 drill_protocol_status_code=drill_protocol_status_code,
                 include_drill_protocol_section=True,
+                knowledge_base_path=knowledge_base_path,
             )
         except GuideError as exc:
             raise ReportPDFError(f"Bảng trình tự khoan không hợp lệ: {exc}") from exc
     else:
         try:
-            k14_sections = build_k14_sections(case_data)
+            k14_sections = build_k14_sections(case_data, knowledge_base_path=knowledge_base_path)
         except GuideError as exc:
             raise ReportPDFError(f"Hồ sơ báo cáo không nhất quán: {exc}") from exc
 
@@ -1851,6 +1853,7 @@ def generate_report_pdf(
     drill_protocol_blocked_reason: str | None = None,
     drill_protocol_status_code: str | None = None,
     include_drill_protocol: bool = False,
+    knowledge_base_path: str | Path | None = None,
 ) -> Path:
     """Sinh file báo cáo PDF tiếng Việt từ ``case_data`` đã validate.
 
@@ -1865,6 +1868,7 @@ def generate_report_pdf(
         drill_protocol_blocked_reason=drill_protocol_blocked_reason,
         drill_protocol_status_code=drill_protocol_status_code,
         include_drill_protocol=include_drill_protocol,
+        knowledge_base_path=knowledge_base_path,
     )
     return render_sections_pdf(sections, str(case_data["case_id"]), out_path)
 
@@ -1952,6 +1956,29 @@ def render_sections_pdf(
     return target
 
 
+def _discover_case_kb_path(case_json_path: str | Path, case_data: dict[str, Any]) -> Path | None:
+    """Locate ``<case_dir>/plan/knowledge_base.jsonl`` strictly inside the matching ``IVN-...`` case directory."""
+    case_id = case_data.get("case_id")
+    if not isinstance(case_id, str) or not case_id.strip():
+        return None
+    try:
+        resolved = Path(case_json_path).resolve()
+    except OSError:
+        return None
+    from ivn.knowledge.store import KnowledgeBase, KnowledgeError
+
+    for cand_dir in (resolved.parent, resolved.parent.parent):
+        if cand_dir.name != case_id:
+            continue
+        try:
+            kb = KnowledgeBase.for_case(cand_dir)
+        except KnowledgeError:
+            continue
+        if kb.path.is_file() and not kb.path.is_symlink():
+            return kb.path
+    return None
+
+
 def generate_report_pdf_from_file(
     case_json_path: str | Path,
     out_path: str | Path,
@@ -1962,12 +1989,18 @@ def generate_report_pdf_from_file(
     drill_protocol_blocked_reason: str | None = None,
     drill_protocol_status_code: str | None = None,
     include_drill_protocol: bool = False,
+    knowledge_base_path: str | Path | None = None,
 ) -> Path:
     """Đọc ``case.json`` UTF-8 qua ``validate_case_file`` và xuất báo cáo PDF."""
     try:
         case_data = validate_case_file(case_json_path)
     except SchemaValidationError as exc:
         raise ReportPDFError(f"Không đọc/xác thực được file case JSON: {exc}") from exc
+    resolved_kb = (
+        knowledge_base_path
+        if knowledge_base_path is not None
+        else _discover_case_kb_path(case_json_path, case_data)
+    )
     return generate_report_pdf(
         case_data,
         out_path,
@@ -1977,6 +2010,7 @@ def generate_report_pdf_from_file(
         drill_protocol_blocked_reason=drill_protocol_blocked_reason,
         drill_protocol_status_code=drill_protocol_status_code,
         include_drill_protocol=include_drill_protocol,
+        knowledge_base_path=resolved_kb,
     )
 
 

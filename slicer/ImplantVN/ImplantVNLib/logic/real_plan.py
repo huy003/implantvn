@@ -135,43 +135,40 @@ def _validate_sequence_for_pose(
     return None
 
 
-def _finite_float_equal(a: Any, b: Any, tol: float = 1e-9) -> bool:
+def _safe_finite_float(val: Any) -> Optional[float]:
     import math
 
-    if isinstance(a, bool) or isinstance(b, bool):
-        return False
-    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
-        return False
-    fa, fb = float(a), float(b)
-    return math.isfinite(fa) and math.isfinite(fb) and abs(fa - fb) <= tol
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _finite_float_equal(a: Any, b: Any, tol: float = 1e-9) -> bool:
+    fa = _safe_finite_float(a)
+    fb = _safe_finite_float(b)
+    return fa is not None and fb is not None and abs(fa - fb) <= tol
 
 
 def _strict_positive_float_list(raw: Any) -> Optional[List[float]]:
-    import math
-
     if not isinstance(raw, (list, tuple)) or not raw:
         return None
     out: List[float] = []
     for x in raw:
-        if isinstance(x, bool) or not isinstance(x, (int, float)):
-            return None
-        fx = float(x)
-        if not math.isfinite(fx) or fx <= 0.0:
+        fx = _safe_finite_float(x)
+        if fx is None or fx <= 0.0:
             return None
         out.append(fx)
     return out
 
 
-def _component_sleeve_ref(entry: Dict[str, Any]) -> Optional[str]:
-    r1, r2 = entry.get("ref"), entry.get("catalog_ref")
-    if r1 is not None and (not isinstance(r1, str) or not r1.strip()):
+def _strict_identifier(val: Any) -> Optional[str]:
+    if not isinstance(val, str) or not val or val != val.strip():
         return None
-    if r2 is not None and (not isinstance(r2, str) or not r2.strip()):
-        return None
-    if r1 is not None and r2 is not None and r1.strip() != r2.strip():
-        return None
-    val = r1 if r1 is not None else r2
-    return val.strip() if isinstance(val, str) and val.strip() else None
+    return val
 
 
 def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
@@ -181,13 +178,15 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
     - implant ref / diameter / length (and apex diameter if declared),
     - exact non-empty ``catalog_version`` key matching both ``kit`` and ``catalog_review``
       (never falling back to ``version``),
-    - unique sleeve component ref and full sleeve geometry (inner/outer/height/offset/lip),
-    - unique drill kit entry matching ``kit_ref``, ``implant_ref``, ``sleeve_ref``, trusted ``source``,
-      ``drill_tip_length_mm``, strict element-wise ``available_drill_lengths_mm``, ``handpiece``,
-      ``drill_stop``, and the complete ``drills`` list (ref, role, diameter_mm, working_length_mm).
+    - valid whole-catalog ``components`` indexed uniquely by ``(component, ref)`` (rejecting
+      conflicting ``ref``/``catalog_ref`` aliases, invalid types, or duplicates) and full sleeve
+      geometry (inner/outer/height/offset/lip),
+    - unique ``kit_ref`` across ``drill_kits`` matching ``(kit_ref, implant_ref, sleeve_ref)``,
+      trusted ``source``, ``drill_tip_length_mm``, strictly increasing duplicate-free
+      ``available_drill_lengths_mm`` in exact order, ``handpiece``, ``drill_stop``, and complete
+      ``drills`` list in canonical strictly increasing diameter order (ref, role, diameter, length).
     """
-    import math
-
+    from ivn.catalog import _COMPONENT_FIELDS
     from ivn.report_data import is_simulated_kit, is_untrusted_kit_source
 
     from .real_unlock import DEFAULT_CATALOG_NAME, ENV_CATALOG_FILE, real_catalog_status, resolve_side_file
@@ -236,25 +235,38 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
         return "Không đọc được metadata catalog implant thật của ca"
 
     # Require exact 'catalog_version' string key (matching ivn/catalog.py); never fall back to 'version'.
-    meta_ver = meta.get("catalog_version")
-    if not isinstance(meta_ver, str) or not meta_ver.strip() or meta_ver != meta_ver.strip():
+    meta_ver = _strict_identifier(meta.get("catalog_version"))
+    if meta_ver is None:
         return "Catalog thật của ca thiếu trường catalog_version hợp lệ để đối chiếu bộ khoan"
     if kit.catalog_version != meta_ver or getattr(review, "catalog_version", None) != meta_ver:
         return "Phiên bản bộ khoan không khớp catalog_version của catalog thật"
 
+    # Validate ALL components across the catalog (matching ivn/catalog.py _index_catalog semantics):
+    # reject any invalid/conflicting ref or catalog_ref alias and any duplicate (component, ref).
     meta_comps = meta.get("components")
-    if not isinstance(meta_comps, list) or not meta_comps or any(not isinstance(c, dict) for c in meta_comps):
+    if not isinstance(meta_comps, list) or not meta_comps:
         return "Catalog thật của ca thiếu khai báo ống dẫn (components) hợp lệ để đối chiếu hình học"
-    matching_sleeves = [
-        c
-        for c in meta_comps
-        if c.get("component") == "sleeve" and _component_sleeve_ref(c) == kit.sleeve_ref
-    ]
-    if not matching_sleeves:
+    comp_lookup: Dict[tuple, Dict[str, Any]] = {}
+    for entry in meta_comps:
+        if not isinstance(entry, dict):
+            return "Khai báo components trong catalog thật không hợp lệ"
+        kind = _strict_identifier(entry.get("component"))
+        if kind is None or kind not in _COMPONENT_FIELDS:
+            return "Loại component trong catalog thật không hợp lệ"
+        ref = _strict_identifier(entry.get("ref"))
+        if ref is None:
+            return "Bản ghi component trong catalog thật thiếu mã ref hợp lệ"
+        if "catalog_ref" in entry:
+            alias = _strict_identifier(entry.get("catalog_ref"))
+            if alias is None or alias != ref:
+                return "Bản ghi component trong catalog thật có ref và catalog_ref mâu thuẫn hoặc không hợp lệ"
+        comp_key = (kind, ref)
+        if comp_key in comp_lookup:
+            return "Catalog thật có bản ghi components trùng (component, ref) — từ chối chọn mơ hồ"
+        comp_lookup[comp_key] = entry
+    matched_sleeve = comp_lookup.get(("sleeve", kit.sleeve_ref))
+    if matched_sleeve is None:
         return "Mã sleeve bộ khoan không khớp catalog thật của ca"
-    if len(matching_sleeves) > 1:
-        return "Catalog thật có nhiều bản ghi trùng mã sleeve — từ chối chọn mơ hồ"
-    matched_sleeve = matching_sleeves[0]
     for geom_key in ("inner_diameter_mm", "outer_diameter_mm", "height_mm", "offset_mm"):
         if not _finite_float_equal(matched_sleeve.get(geom_key), getattr(sleeve, geom_key, None)):
             return f"Hình học ống dẫn không khớp catalog thật ({geom_key})"
@@ -272,34 +284,40 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
         ):
             return "Thông số gờ (lip) của ống dẫn không khớp catalog thật"
 
+    # Validate unique kit_ref across all drill_kits entries (reject duplicate kit_ref even if implant_ref/sleeve_ref differ).
     meta_kits = meta.get("drill_kits")
-    if not isinstance(meta_kits, list) or not meta_kits or any(not isinstance(k, dict) for k in meta_kits):
+    if not isinstance(meta_kits, list) or not meta_kits:
         return "Catalog thật của ca thiếu danh mục bộ khoan xác thực (drill_kits)"
-    matching_kits = [
-        k
-        for k in meta_kits
-        if isinstance(k.get("kit_ref"), str)
-        and k["kit_ref"].strip() == kit.kit_ref
-        and isinstance(k.get("implant_ref"), str)
-        and k["implant_ref"].strip() == kit.implant_ref
-        and isinstance(k.get("sleeve_ref"), str)
-        and k["sleeve_ref"].strip() == kit.sleeve_ref
-    ]
-    if not matching_kits:
+    kit_lookup: Dict[str, Dict[str, Any]] = {}
+    for kentry in meta_kits:
+        if not isinstance(kentry, dict):
+            return "Khai báo drill_kits trong catalog thật không hợp lệ"
+        kref = _strict_identifier(kentry.get("kit_ref"))
+        iref = _strict_identifier(kentry.get("implant_ref"))
+        sref = _strict_identifier(kentry.get("sleeve_ref"))
+        if kref is None or iref is None or sref is None:
+            return "Bản ghi drill_kits trong catalog thật thiếu kit_ref, implant_ref hoặc sleeve_ref hợp lệ"
+        if kref in kit_lookup:
+            return "Catalog thật có nhiều bản ghi trùng mã kit_ref — từ chối chọn mơ hồ"
+        kit_lookup[kref] = kentry
+    matched_kit = kit_lookup.get(kit.kit_ref)
+    if (
+        matched_kit is None
+        or matched_kit["implant_ref"] != kit.implant_ref
+        or matched_kit["sleeve_ref"] != kit.sleeve_ref
+    ):
         return "Không tìm thấy bộ khoan khớp (kit_ref, implant_ref, sleeve_ref) trong catalog thật của ca"
-    if len(matching_kits) > 1:
-        return "Catalog thật có nhiều bản ghi trùng bộ khoan (kit_ref, implant_ref, sleeve_ref) — từ chối chọn mơ hồ"
-    matched_kit = matching_kits[0]
     cat_source = matched_kit.get("source")
     if is_untrusted_kit_source(cat_source) or kit.source != str(cat_source).strip():
         return "Nguồn bộ khoan không khớp nguồn xác thực trong catalog thật của ca"
     if "catalog_version" in matched_kit:
-        kit_ver = matched_kit.get("catalog_version")
-        if not isinstance(kit_ver, str) or kit_ver != kit_ver.strip() or kit_ver != meta_ver:
+        kit_ver = _strict_identifier(matched_kit.get("catalog_version"))
+        if kit_ver is None or kit_ver != meta_ver:
             return "Phiên bản trong drill_kits không khớp catalog_version của catalog thật"
     if not _finite_float_equal(matched_kit.get("drill_tip_length_mm"), kit.drill_tip_length_mm):
         return "Chiều dài đầu mũi (drill_tip_length_mm) không khớp catalog thật"
 
+    # Require strictly increasing, duplicate-free available_drill_lengths_mm in exact on-disk order.
     cat_lengths_raw = matched_kit.get("available_drill_lengths_mm")
     cat_lengths = _strict_positive_float_list(cat_lengths_raw) if isinstance(cat_lengths_raw, list) else None
     seq_lengths = _strict_positive_float_list(getattr(kit, "available_drill_lengths_mm", None))
@@ -307,7 +325,9 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
         cat_lengths is None
         or seq_lengths is None
         or len(cat_lengths) != len(seq_lengths)
-        or not all(_finite_float_equal(a, b) for a, b in zip(sorted(cat_lengths), sorted(seq_lengths)))
+        or any(cat_lengths[i] >= cat_lengths[i + 1] for i in range(len(cat_lengths) - 1))
+        or any(seq_lengths[i] >= seq_lengths[i + 1] for i in range(len(seq_lengths) - 1))
+        or not all(_finite_float_equal(a, b) for a, b in zip(cat_lengths, seq_lengths))
     ):
         return "Danh sách chiều dài mũi khả dụng không khớp catalog thật"
 
@@ -333,47 +353,50 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
         if not _finite_float_equal(cat_stop.get(skey), getattr(seq_stop, skey, None)):
             return f"Thông số cữ khoan không khớp catalog thật ({skey})"
 
+    # Require drills in exact canonical strictly-increasing-diameter order (no permutations, no duplicates).
     cat_drills = matched_kit.get("drills")
     if not isinstance(cat_drills, list) or len(cat_drills) != len(kit.drills) or not cat_drills:
         return "Danh sách mũi khoan trong trình tự không khớp catalog thật"
-    cat_rows_unsorted = []
+    cat_rows = []
     seen_drill_refs = set()
     for d in cat_drills:
         if not isinstance(d, dict):
             return "Khai báo danh sách mũi khoan trong catalog thật không hợp lệ"
-        dref, drole = d.get("ref"), d.get("role")
-        ddiam, dlen = d.get("diameter_mm"), d.get("working_length_mm")
+        dref = _strict_identifier(d.get("ref"))
+        drole = _strict_identifier(d.get("role"))
+        ddiam = _safe_finite_float(d.get("diameter_mm"))
+        dlen = _safe_finite_float(d.get("working_length_mm"))
         if (
-            not isinstance(dref, str)
-            or not dref.strip()
-            or dref != dref.strip()
-            or not isinstance(drole, str)
-            or not drole.strip()
-            or drole != drole.strip()
+            dref is None
+            or drole is None
             or dref in seen_drill_refs
-            or isinstance(ddiam, bool)
-            or not isinstance(ddiam, (int, float))
-            or not math.isfinite(float(ddiam))
-            or float(ddiam) <= 0.0
-            or isinstance(dlen, bool)
-            or not isinstance(dlen, (int, float))
-            or not math.isfinite(float(dlen))
-            or float(dlen) <= 0.0
+            or ddiam is None
+            or ddiam <= 0.0
+            or dlen is None
+            or dlen <= 0.0
         ):
             return "Khai báo danh sách mũi khoan trong catalog thật không đầy đủ hoặc không hợp lệ"
         seen_drill_refs.add(dref)
-        cat_rows_unsorted.append((dref, drole, float(ddiam), float(dlen)))
-    cat_rows = sorted(cat_rows_unsorted)
-    seq_rows = sorted(
-        (d.ref, d.role, float(d.diameter_mm), float(d.working_length_mm)) for d in kit.drills
-    )
+        cat_rows.append((dref, drole, ddiam, dlen))
+    if any(cat_rows[i][2] >= cat_rows[i + 1][2] for i in range(len(cat_rows) - 1)):
+        return "Thứ tự đường kính mũi khoan trong catalog thật không tăng nghiêm ngặt"
+    seq_rows = []
+    for d in kit.drills:
+        sd = _safe_finite_float(d.diameter_mm)
+        sl = _safe_finite_float(d.working_length_mm)
+        if sd is None or sl is None:
+            return "Thông số mũi khoan trong trình tự không hữu hạn"
+        seq_rows.append((d.ref, d.role, sd, sl))
     for (cr, crole, cd, cl), (sr, srole, sd, sl) in zip(cat_rows, seq_rows):
         if cr != sr or crole != srole or not _finite_float_equal(cd, sd) or not _finite_float_equal(cl, sl):
-            return "Mũi khoan (mã, vai trò, đường kính hoặc chiều dài) không khớp catalog thật của ca"
-    step_rows = sorted(
-        (s.drill_ref, s.role, float(s.drill_diameter_mm), float(s.working_length_mm))
-        for s in getattr(sequence, "steps", ())
-    )
+            return "Mũi khoan (thứ tự, mã, vai trò, đường kính hoặc chiều dài) không khớp catalog thật của ca"
+    step_rows = []
+    for s in getattr(sequence, "steps", ()):
+        sd = _safe_finite_float(s.drill_diameter_mm)
+        sl = _safe_finite_float(s.working_length_mm)
+        if sd is None or sl is None:
+            return "Thông số bước khoan không hữu hạn"
+        step_rows.append((s.drill_ref, s.role, sd, sl))
     if len(step_rows) != len(cat_rows):
         return "Số bước khoan không khớp danh sách mũi trong catalog thật"
     for (cr, crole, cd, cl), (sr, srole, sd, sl) in zip(cat_rows, step_rows):
