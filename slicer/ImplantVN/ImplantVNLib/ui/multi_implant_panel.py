@@ -188,10 +188,20 @@ class MultiImplantPanel:
             self.invalidate()
             self.status.setText(f"BLOCKED · {exc}")
 
+    def _catalog_ready(self):
+        """Add needs a catalog with at least one implant and one sleeve component."""
+        catalog = self.catalog
+        if not isinstance(catalog, dict):
+            return False
+        items = catalog.get("items") or ()
+        components = catalog.get("components") or ()
+        return bool(len(items) > 0 and any(isinstance(c, dict) and c.get("component") == "sleeve"
+                                           for c in components))
+
     def _sync(self):
         idle = self.step.future is None
         count = len(self.editors)
-        self.add_button.setEnabled(count < 6 and self.catalog is not None)
+        self.add_button.setEnabled(count < 6 and self._catalog_ready())
         self.remove_button.setEnabled(count > 0)
         self.evaluate_button.setEnabled(idle and count >= 2)
         self.preview_button.setEnabled(idle and count >= 2 and self.confirm.checked)
