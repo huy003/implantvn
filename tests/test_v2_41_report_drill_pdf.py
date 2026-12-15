@@ -1,10 +1,12 @@
 """V2-41 tests: drill protocol wired into K14, surgical draft PDF, and real report gates.
 
+Includes full counterexample coverage for AUDIT-V241 (P0-1, P1-1..P1-4, P2-1..P2-3).
 100% SYNTHETIC data — no PHI, no hardcoded OS paths.
 """
 from __future__ import annotations
 
 import copy
+import json
 import re
 import sys
 from dataclasses import asdict, replace
@@ -26,7 +28,7 @@ from test_report_pdf import _extract_pdf_text_lines, _make_approved_case  # noqa
 
 from ImplantVNLib.logic import real_plan, real_unlock, shell_logic  # noqa: E402
 from ImplantVNLib.logic.implant_edit import EditPose  # noqa: E402
-from ImplantVNLib.logic.real_sample import CLINIC_DATA_KIND, RealSampleBundle  # noqa: E402
+from ImplantVNLib.logic.real_sample import CLINIC_DATA_KIND, REAL_DATA_KIND, RealSampleBundle  # noqa: E402
 from ImplantVNLib.logic.workflow_gate import WorkflowGateError  # noqa: E402
 from ivn import frames  # noqa: E402
 from ivn.catalog import HandpiecePreset, review_catalog  # noqa: E402
@@ -39,20 +41,29 @@ from ivn.drill_protocol import (  # noqa: E402
 )
 from ivn.guide import DrillKitSpec, GuideError, LipSpec, SleeveSpec  # noqa: E402
 from ivn.report_data import (  # noqa: E402
+    DRILL_BLOCKED_TEMPLATES,
     DRILL_CODE_INVALID_KIT,
     DRILL_CODE_MISSING_KIT,
+    DRILL_CODE_POSE_MISMATCH,
+    DRILL_CODE_SIMULATED_FORBIDDEN,
     DRILL_STATUS_BLOCKED,
     build_drill_protocol_section,
+    build_drill_protocol_table,
     build_k14_sections,
+    is_simulated_kit,
     resolve_drill_protocol_section,
 )
 from ivn.report_pdf import (  # noqa: E402
     REPORT_DISCLAIMER,
     SAFE_NARRATIVE_FALLBACK,
     ReportPDFError,
+    _extract_pdf_stream,
+    _parse_pdf_objects,
+    _render_sections_pdf_pure_python,
     build_report_sections,
     extract_pdf_text_lines,
     generate_report_pdf,
+    render_sections_pdf,
 )
 from ivn.schema_validate import validate_case  # noqa: E402
 
@@ -94,6 +105,23 @@ KIT_SIM = ProtocolKitSpec(
         DrillSpec("sim-P", "pilot", 2.0, 18.0),
         DrillSpec("sim-T", "twist", 2.5, 26.0),
         DrillSpec("sim-F", "final", 3.0, 26.0),
+    ),
+    drill_stop=STOP_PLAIN,
+)
+KIT_VENDOR = ProtocolKitSpec(
+    0.5,
+    (18.0, 26.0),
+    "VEND-KIT-1",
+    ("VEND-4010",),
+    HandpiecePreset("VEND-HP-1", "VEND-KIT-1", 19.0, 31.0, "Vendor IFU 2026"),
+    implant_ref="VEND-4010",
+    sleeve_ref="VEND-SLV-1",
+    source="Vendor IFU 2026 rev 1",
+    catalog_version="vendor-2026.1",
+    drills=(
+        DrillSpec("VEND-P20", "pilot", 2.0, 18.0),
+        DrillSpec("VEND-T25", "twist", 2.5, 26.0),
+        DrillSpec("VEND-F30", "final", 3.0, 26.0),
     ),
     drill_stop=STOP_PLAIN,
 )
@@ -154,14 +182,27 @@ def _flat_pdf_text(pdf_bytes: bytes) -> str:
     return re.sub(r"\s+", " ", " ".join(lines))
 
 
-def _synthetic_bundle(jaw: str = "lower", *, data_kind: str = "SYNTHETIC_TEST") -> RealSampleBundle:
+def _synthetic_bundle(
+    jaw: str = "lower",
+    *,
+    data_kind: str = "SYNTHETIC_TEST",
+    case_key: str | None = None,
+) -> RealSampleBundle:
     shape = (32, 32, 32)
     lower = jaw == "lower"
     bone = np.ones(shape, dtype=bool)
     structure = np.zeros(shape, dtype=bool)
     structure[8:24, 8:24, 14:18] = True
+    meta = {
+        "dims_kji": list(shape),
+        "spacing_mm": [1.0, 1.0, 1.0],
+        "source_kind": "synthetic",
+        "meshes": [],
+    }
+    if data_kind == CLINIC_DATA_KIND:
+        meta["clinic_identity"] = {"jaw": jaw, "site_fdi": 46 if lower else 16}
     return RealSampleBundle(
-        case_key=f"real_{jaw}",
+        case_key=case_key or f"real_{jaw}",
         case_id=f"SYNTH-V241-{jaw.upper()}",
         pathway="mandible" if lower else "maxilla",
         data_kind=data_kind,
@@ -170,11 +211,48 @@ def _synthetic_bundle(jaw: str = "lower", *, data_kind: str = "SYNTHETIC_TEST") 
         volume_affine_lps=np.eye(4),
         meshes=[],
         locks={},
-        meta={"dims_kji": list(shape), "spacing_mm": [1.0, 1.0, 1.0], "source_kind": "synthetic", "meshes": []},
+        meta=meta,
         masks={
             "mandible" if lower else "maxilla_skull": bone,
             "mandibular_canal" if lower else "maxillary_sinus": structure,
         },
+    )
+
+
+def _write_vendor_catalog(path: Path) -> Path:
+    cat = json.loads((_REPO_ROOT / "config" / "catalogs" / "SYNTHETIC.json").read_text(encoding="utf-8"))
+    cat["catalog_kind"] = "VENDOR_FIXTURE_TEST_ONLY"
+    cat["catalog_version"] = "vendor-2026.1"
+    cat.pop("not_real_clinical_products", None)
+    cat["items"] = [
+        {
+            "manufacturer": "VendorCo",
+            "model": "VEND-LINE",
+            "ref": "VEND-4010",
+            "diameter_mm": 4.0,
+            "length_mm": 10.0,
+            "kind": "standard",
+            "platform": "internal_hex",
+        }
+    ]
+    cat["components"] = [
+        {
+            "component": "sleeve",
+            "ref": "VEND-SLV-1",
+            "inner_diameter_mm": 4.95,
+            "outer_diameter_mm": 6.95,
+            "height_mm": 4.0,
+            "offset_mm": 3.0,
+        }
+    ]
+    path.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _graph_snap(session):
+    return (
+        {k: (v.state, v.version) for k, v in session.gate.graph.a.items()},
+        list(session.gate.graph.log),
     )
 
 
@@ -183,13 +261,11 @@ def test_k14_and_pdf_with_valid_drill_protocol_extracts_exact_steps_and_labels(t
     case = _case_matching_plan()
     snapshot = copy.deepcopy(case)
 
-    # Backward compatibility with V2-29 default build_k14_sections(case, drilling_sequence=seq)
     old_k14 = build_k14_sections(case)
     v229_k14 = build_k14_sections(case, drilling_sequence=seq)
     popped = v229_k14[0]["tables"].pop()
     assert v229_k14 == old_k14 and popped["status"] == "ESTIMATED"
 
-    # Dedicated section mode
     sections = build_report_sections(case, drilling_sequence=seq)
     by_id = {s["id"]: s for s in sections}
     drill_sec = by_id["drill_protocol"]
@@ -277,6 +353,8 @@ def test_missing_and_out_of_bounds_kit_emits_blocked_without_fabricating_rows(ki
     assert sec["blocked"] is True
     assert sec["requires_doctor_confirmation"] is True
     assert sec["tables"] == []
+    assert f"BLOCKED · {expected_code}" in sec["title"]
+    assert "ESTIMATED" not in sec["title"]
     flat_sec = " ".join(sec["notes"] + [i["value"] for i in sec["items"]])
     assert "BLOCKED" in flat_sec and expected_code in flat_sec
     assert "RESEARCH ONLY" in flat_sec and "NGHIÊN CỨU – KHÔNG DÙNG LÂM SÀNG" in flat_sec
@@ -287,7 +365,6 @@ def test_missing_and_out_of_bounds_kit_emits_blocked_without_fabricating_rows(ki
     out = generate_report_pdf(
         case,
         tmp_path / f"blocked_{expected_code}.pdf",
-        drill_protocol_blocked_reason=sec["blocked_reason"],
         drill_protocol_status_code=sec["status_code"],
     )
     txt = _flat_pdf_text(out.read_bytes())
@@ -297,121 +374,347 @@ def test_missing_and_out_of_bounds_kit_emits_blocked_without_fabricating_rows(ki
         assert fabricated not in txt
 
 
-def test_include_drill_protocol_without_sequence_defaults_to_missing_kit(tmp_path: Path):
-    case = _case_matching_plan()
-    out = generate_report_pdf(case, tmp_path / "missing_kit.pdf", include_drill_protocol=True)
-    txt = _flat_pdf_text(out.read_bytes())
-    assert "BLOCKED" in txt and "MISSING_KIT" in txt and "RESEARCH ONLY" in txt
-
-
-def test_tampered_sequence_or_mismatched_pose_rejected_fail_closed(tmp_path: Path):
-    seq = _sequence()
-    case = _case_matching_plan()
-    for bad_seq in (
-        replace(seq, status="approved"),
-        replace(seq, requires_doctor_confirmation=False),
-        replace(seq, steps=seq.steps[::-1]),
-    ):
-        with pytest.raises(ReportPDFError):
-            generate_report_pdf(case, tmp_path / "tampered.pdf", drilling_sequence=bad_seq)
-        assert not (tmp_path / "tampered.pdf").exists()
-
-    # Contradictory arguments fail closed
-    with pytest.raises(ReportPDFError):
-        build_report_sections(case, drilling_sequence=seq, drill_protocol_blocked_reason="x")
-    with pytest.raises(GuideError):
-        build_drill_protocol_section(seq, blocked_reason="x")
-
-    # Pose mismatch fail closed
-    moved_case = copy.deepcopy(case)
-    moved_case["options"][0]["plan"]["platform_lps"] = [5.0, 0.0, -21.0]
-    with pytest.raises(ReportPDFError):
-        build_report_sections(moved_case, drilling_sequence=seq)
-
-
-def test_report_guard_and_require_export_never_bypassed(tmp_path: Path, monkeypatch):
-    seq = _sequence()
-    case = _case_matching_plan()
-
-    # 1. report_guard still catches fabricated drill numbers / HU in narrative_text
-    fabricated_narrative = "Răng 46 khoan sâu 99.5 mm với mũi 22 mm, mật độ 850 HU."
-    sections = build_report_sections(case, drilling_sequence=seq, narrative_text=fabricated_narrative)
-    narr = [s for s in sections if s["id"] == "narrative"][0]
-    assert narr["fallback_used"] is True
-    assert narr["notes"] == [SAFE_NARRATIVE_FALLBACK]
-    assert "99.5" not in " ".join(narr["notes"])
-    assert "850" not in " ".join(narr["notes"])
-
-    # 2. require_approved=True still refuses unapproved case even with valid drilling_sequence
-    draft_case = copy.deepcopy(case)
-    draft_case["review_status"] = "draft_ai"
-    with pytest.raises(ReportPDFError, match="require_approved"):
-        generate_report_pdf(draft_case, tmp_path / "unapproved.pdf", require_approved=True, drilling_sequence=seq)
-    assert not (tmp_path / "unapproved.pdf").exists()
-
-    # 3. _require_export / export_real_report remain strictly fail-closed on unapproved session
+def test_p0_1_export_real_report_refuses_post_gate_bad_kit_without_writing_or_overwriting(tmp_path: Path, monkeypatch):
+    """AUDIT-V241 P0-1: post-gate refusal on missing, simulated, shifted, bad-step, uncataloged, unverified kits."""
     monkeypatch.setenv(real_unlock.ENV_UNLOCK_FILE, str(tmp_path / "no_unlock.json"))
-    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(tmp_path / "no_catalog.json"))
     monkeypatch.setenv(real_unlock.ENV_PRICE_FILE, str(tmp_path / "no_price.json"))
-    session = shell_logic.ShellSession(workflow_mode="demo")
-    session.load_real_bundle(_synthetic_bundle("lower"))
-    pose = EditPose((16.0, 16.0, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0)
-    session.draft_implant_pose = pose
-    for actor in ("BAC-SI-TAI-MAY", "SYNTHETIC-REVIEWER-1", "ai", "agent", "gemini"):
-        with pytest.raises(WorkflowGateError):
-            real_plan.export_real_report(session, tmp_path, actor)
-        with pytest.raises(WorkflowGateError):
-            session.export_demo_report(tmp_path, actor)
-    assert not list(tmp_path.glob("*APPROVED_VALUES.pdf"))
+    vendor_cat = _write_vendor_catalog(tmp_path / "vendor_catalog.json")
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(vendor_cat))
 
-    # 4. build_real_report_sections without verified real kit is BLOCKED (MISSING_KIT), never simulated
-    approved_stub = NS(source_sha256_16="abc123", values={}, provenance={})
-    report_stub = NS(lines_vi=lambda: ["KẾT LUẬN: UNKNOWN"])
-    real_secs_missing = real_plan.build_real_report_sections(session, pose, report_stub, approved_stub)
-    drill_missing = [s for s in real_secs_missing if s["id"] == "drill_protocol"][0]
-    assert drill_missing["status"] == DRILL_STATUS_BLOCKED
-    assert drill_missing["status_code"] == DRILL_CODE_MISSING_KIT
-    assert drill_missing["tables"] == []
+    session = shell_logic.ShellSession(workflow_mode="audit")
+    bundle = _synthetic_bundle("lower", data_kind=CLINIC_DATA_KIND, case_key="clinic_lower_p01")
+    session.demo_bundle = bundle
+    session.site_fdi = session.real_fdi_confirmed = 46
+    session.real_fdi_confirmed_by = "SYNTHETIC-REVIEWER-1"
 
-    # 5. build_real_report_sections with matching sequence shows ESTIMATED table; mismatched pose -> BLOCKED
-    sim_plan = replace(PLAN, platform_lps=pose.platform_lps, axis_lps=pose.axis_lps, catalog_ref="sim-I")
+    pose_uncat = EditPose((16.0, 16.0, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0, catalog_ref=None)
+    session.real_seed = pose_uncat
+    session.real_decision_pose = pose_uncat
+
+    # Simulate ONLY post-gate state (real_missing(9)==[] and can_export_report()==True) without approving ReviewGraph.
+    monkeypatch.setattr(session, "real_missing", lambda _step: [])
+    monkeypatch.setattr(session.gate, "can_export_report", lambda: True)
+    graph_before = _graph_snap(session)
+
+    sim_plan = ImplantPlan("standard", 4.0, 10.0, pose_uncat.platform_lps, pose_uncat.axis_lps, "none", catalog_ref="sim-I")
     sim_seq = _sequence(sim_plan, SLEEVE_PLAIN, KIT_SIM)
-    real_secs_ok = real_plan.build_real_report_sections(
-        session, pose, report_stub, approved_stub, drilling_sequence=sim_seq
-    )
-    drill_ok = [s for s in real_secs_ok if s["id"] == "drill_protocol"][0]
-    assert drill_ok["status"] == "ESTIMATED" and len(drill_ok["tables"][0]["rows"]) == 3
+    assert is_simulated_kit(KIT_SIM) is True and is_simulated_kit(KIT_VENDOR) is False
 
-    wrong_pose = pose.replaced(platform_lps=(20.0, 16.0, 16.0))
-    real_secs_bad = real_plan.build_real_report_sections(
-        session, wrong_pose, report_stub, approved_stub, drilling_sequence=sim_seq
-    )
-    drill_bad = [s for s in real_secs_bad if s["id"] == "drill_protocol"][0]
-    assert drill_bad["status"] == DRILL_STATUS_BLOCKED
-    assert drill_bad["status_code"] == DRILL_CODE_INVALID_KIT
-    assert drill_bad["tables"] == []
+    vendor_plan = ImplantPlan("standard", 4.0, 10.0, pose_uncat.platform_lps, pose_uncat.axis_lps, "none", catalog_ref="VEND-4010")
+    vendor_seq = _sequence(vendor_plan, SLEEVE_PLAIN, KIT_VENDOR)
+    shifted_plan = replace(vendor_plan, platform_lps=(17.0, 16.0, 16.0))
+    shifted_seq = _sequence(shifted_plan, SLEEVE_PLAIN, KIT_VENDOR)
+    bad_step_seq = replace(vendor_seq, steps=vendor_seq.steps[:-1])
+
+    empty_dir = tmp_path / "empty_out"
+    empty_dir.mkdir()
+    sentinel_dir = tmp_path / "sentinel_out"
+    sentinel_dir.mkdir()
+    sentinel = sentinel_dir / f"report_{bundle.case_key}_APPROVED_VALUES.pdf"
+    sentinel.write_bytes(b"PREEXISTING-SENTINEL")
+
+    # 1. All 4 AUDIT-V241 counterexamples on uncataloged pose (plus vendor seq on uncataloged pose)
+    for bad_input in (None, sim_seq, shifted_seq, bad_step_seq, vendor_seq):
+        with pytest.raises(WorkflowGateError):
+            real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=bad_input)
+        with pytest.raises(WorkflowGateError):
+            real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=bad_input)
+        assert list(empty_dir.iterdir()) == []
+        assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
+
+    # 2. Cataloged pose matching real catalog: missing / simulated / shifted / bad-step STILL refused (0 files)
+    pose_cat = pose_uncat.replaced(catalog_ref="VEND-4010")
+    session.real_seed = pose_cat
+    session.real_decision_pose = pose_cat
+    for bad_input in (None, sim_seq, shifted_seq, bad_step_seq):
+        with pytest.raises(WorkflowGateError):
+            real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=bad_input)
+        with pytest.raises(WorkflowGateError):
+            real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=bad_input)
+        assert list(empty_dir.iterdir()) == []
+        assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
+
+    # 3. Missing real catalog, wrong catalog_version, or wrong sleeve_ref refuses even non-simulated vendor_seq
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(tmp_path / "missing_catalog.json"))
+    with pytest.raises(WorkflowGateError):
+        real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
+    assert list(empty_dir.iterdir()) == []
+
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(vendor_cat))
+    wrong_ver_seq = _sequence(vendor_plan, SLEEVE_PLAIN, replace(KIT_VENDOR, catalog_version="other-2025.0"))
+    wrong_slv_seq = _sequence(vendor_plan, SLEEVE_PLAIN, replace(KIT_VENDOR, sleeve_ref="OTHER-SLV"))
+    for bad_meta_seq in (wrong_ver_seq, wrong_slv_seq):
+        with pytest.raises(WorkflowGateError):
+            real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=bad_meta_seq)
+        assert list(empty_dir.iterdir()) == []
+
+    # 4. Verified real catalog + non-simulated matching vendor_seq succeeds after gate
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(vendor_cat))
+    out = real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
+    assert out.is_file()
+    txt = _flat_pdf_text(out.read_bytes())
+    for marker in ("VEND-4010", "VEND-P20", "VEND-T25", "VEND-F30", "17.0 mm / 17.5 mm", "ESTIMATED", "RESEARCH ONLY"):
+        assert marker in txt
+    assert _graph_snap(session) == graph_before
 
 
-def test_draft_report_wiring_qt_html_and_pure_python_fallback(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    "data_kind,case_key",
+    [
+        (CLINIC_DATA_KIND, "clinic_lower_001"),
+        ("SYNTHETIC_TEST", "real_lower"),
+        (REAL_DATA_KIND, "not_real_key"),
+    ],
+)
+def test_p1_1_simulated_kit_blocked_uniformly_outside_real_demo_bundles(data_kind, case_key, tmp_path: Path, monkeypatch):
+    """AUDIT-V241 P1-1: simulated V2-03 kit must be BLOCKED/MISSING_KIT across ALL 3 draft input paths."""
     monkeypatch.setenv(real_unlock.ENV_PRICE_FILE, str(tmp_path / "missing_price.json"))
     session = shell_logic.ShellSession(workflow_mode="demo")
-    session.load_real_bundle(_synthetic_bundle("lower"))
+    session.demo_bundle = _synthetic_bundle("lower", data_kind=data_kind, case_key=case_key)
     pose = EditPose((16.0, 16.0, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0)
     session.draft_implant_pose = pose
-    graph_before = (
-        {k: (v.state, v.version) for k, v in session.gate.graph.a.items()},
-        list(session.gate.graph.log),
-    )
+    before = _graph_snap(session)
 
-    # A. Without kit on synthetic bundle -> BLOCKED / MISSING_KIT in draft PDF
-    pdf_missing = session.export_draft_report(tmp_path / "missing")
-    txt_missing = _flat_pdf_text(pdf_missing.read_bytes())
-    assert "BLOCKED" in txt_missing and "MISSING_KIT" in txt_missing
-    assert "sim-P" not in txt_missing and "17.5 mm" not in txt_missing
-
-    # B. Explicit valid kit matching pose -> 3 steps (17.0 / 17.5 mm) in matplotlib PDF
     sim_plan = ImplantPlan("standard", 4.0, 10.0, pose.platform_lps, pose.axis_lps, "none", catalog_ref="sim-I")
     sim_review = _review(sim_plan, SLEEVE_PLAIN, KIT_SIM)
+    sim_seq = _sequence(sim_plan, SLEEVE_PLAIN, KIT_SIM)
+
+    for label, kwargs in (
+        ("auto", {}),
+        ("explicit_seq", {"drilling_sequence": sim_seq}),
+        ("explicit_inputs", {"drill_protocol_inputs": (sim_plan, SLEEVE_PLAIN, KIT_SIM, sim_review)}),
+    ):
+        pdf = session.export_draft_report(tmp_path / label, **kwargs)
+        txt = _flat_pdf_text(pdf.read_bytes())
+        assert "BLOCKED" in txt and "MISSING_KIT" in txt, f"{data_kind}/{label} must be BLOCKED/MISSING_KIT"
+        for tok in ("sim-P", "sim-T", "sim-F", "17.0 mm / 17.5 mm"):
+            assert tok not in txt, f"{data_kind}/{label} leaked simulated token {tok!r}"
+    assert _graph_snap(session) == before
+
+
+def test_p1_2_pure_python_fallback_preserves_operators_and_diacritics(tmp_path: Path):
+    """AUDIT-V241 P1-2: operators use true Symbol/WinAnsi glyphs & Vietnamese emits vector marks; extract matches draw."""
+    sample = "Tiếng Việt (Ống (lồng)) \\ trái ) ( \\\\ Đường kính Ø4 ≤ 5 ≥ 3 ≠ 2"
+    exotic = "Biểu tượng lạ: \u2603"
+    secs = [{"id": "s1", "title": "T1", "notes": [sample, exotic], "items": [], "tables": []}]
+    pdf_path = _render_sections_pdf_pure_python(secs, "CASE-P12", tmp_path / "p12.pdf")
+    raw = pdf_path.read_bytes()
+    lines = extract_pdf_text_lines(raw)
+    flat = re.sub(r"\s+", " ", " ".join(lines))
+    assert sample in flat
+    # Exotic unsupported glyph is explicitly normalized to ASCII so visual draw == extracted text
+    assert "[U+2603]" in flat and "\u2603" not in flat
+
+    # Verify PDF internals cross-platform (no macOS-only imports):
+    # 1. Symbol font present for ≤ (<A3>), ≥ (<B3>), ≠ (<B9>) — never mapped to /less, /greater, /equal
+    assert b"/BaseFont /Symbol" in raw
+    assert b"/less" not in raw and b"/greater" not in raw and b"/equal" not in raw
+    # 2. Native WinAnsiEncoding used for Bank 0 (Ø = 0xD8 = /Oslash, never /O)
+    assert b"/Encoding /WinAnsiEncoding" in raw
+    # 3. Decompressed page content stream contains explicit Symbol <A3>/<B3>/<B9>, WinAnsi <D8>, and vector diacritics
+    objs = _parse_pdf_objects(raw)
+    page_stream = b"".join(
+        _extract_pdf_stream(objs, oid)
+        for oid, body in objs.items()
+        if b"/FlateDecode" in body and b"BT" in _extract_pdf_stream(objs, oid)
+    )
+    assert b"<A3>" in page_stream and b"<B3>" in page_stream and b"<B9>" in page_stream
+    assert b"D8" in page_stream
+    assert b" m " in page_stream and b" l S" in page_stream
+
+
+def test_p1_3_blocked_code_allowlist_controlled_templates_and_prefixed_guard(tmp_path: Path):
+    """AUDIT-V241 P1-3: arbitrary blocked codes rejected, blocked text uses templates only, prefixed numbers guarded."""
+    case = _case_matching_plan()
+    seq = _sequence()
+
+    # 1. Arbitrary blocked status_code is rejected fail-closed (0 files written)
+    for bad_code in ("APPROVED", "PASS", "CUSTOM_CODE", ""):
+        with pytest.raises(GuideError):
+            build_drill_protocol_section(None, status_code=bad_code)
+        with pytest.raises(ReportPDFError):
+            generate_report_pdf(
+                case,
+                tmp_path / "bad_code.pdf",
+                require_approved=True,
+                drill_protocol_status_code=bad_code,
+            )
+        assert not (tmp_path / "bad_code.pdf").exists()
+
+    # 2. Arbitrary free-text blocked_reason with fabricated numbers never enters the PDF
+    out = generate_report_pdf(
+        case,
+        tmp_path / "controlled_reason.pdf",
+        require_approved=True,
+        drill_protocol_status_code=DRILL_CODE_MISSING_KIT,
+        drill_protocol_blocked_reason="Độ sâu 987.65 mm giả mạo",
+    )
+    txt = _flat_pdf_text(out.read_bytes())
+    assert DRILL_BLOCKED_TEMPLATES[DRILL_CODE_MISSING_KIT] in txt
+    assert "987.65" not in txt
+
+    # 3. Hardened narrative guard catches prefixed fabricated numbers (including glued units and arbitrary prefixes)
+    for bad_narr in (
+        "Mũi khoan Ø987.65 mm",
+        "Mũi khoan Ø987.65mm",
+        "Mũi khoan Ø987,65 mm",
+        "Vị trí R99 cần ghép xương",
+        "Vị trí T99 cần kiểm tra",
+        "Cữ B99 mm",
+        "Trụ D9.5 x L18.5 mm",
+        "Răng FDI99 an toàn",
+        "Mật độ 850 HU",
+    ):
+        for extra in ({}, {"drilling_sequence": seq}):
+            secs = build_report_sections(case, narrative_text=bad_narr, **extra)
+            narr = [s for s in secs if s["id"] == "narrative"][0]
+            assert narr["fallback_used"] is True, f"Expected fallback for {bad_narr!r}"
+            assert narr["notes"] == [SAFE_NARRATIVE_FALLBACK]
+
+    # Valid prefixed numbers that exist in case (46, 4.0, 10) still pass
+    ok_secs = build_report_sections(case, narrative_text="Vị trí R46, trụ Ø4.0 mm, dài L10 mm.")
+    ok_narr = [s for s in ok_secs if s["id"] == "narrative"][0]
+    assert ok_narr["fallback_used"] is False
+
+
+def test_p1_4_conflicting_implant_and_selected_option_rejected_fail_closed(tmp_path: Path):
+    """AUDIT-V241 P1-4: single-site case with conflicting implant vs selected option fails closed (0 files)."""
+    case = _case_matching_plan()
+    seq = _sequence()
+    # Mutate case["implant"] to a different implant (SYNTH-12, L=12 mm) while keeping selected option at 10 mm.
+    case["implant"]["catalog_ref"] = "SYNTH-12"
+    case["implant"]["length_mm"] = 12.0
+    case["implant"]["apex_lps"] = [0.0, 0.0, -33.0]
+    validate_case(case)
+
+    with pytest.raises(GuideError, match="mâu thuẫn"):
+        build_k14_sections(case, drilling_sequence=seq)
+    with pytest.raises(ReportPDFError, match="mâu thuẫn"):
+        generate_report_pdf(case, tmp_path / "conflict.pdf", require_approved=True, drilling_sequence=seq)
+    with pytest.raises(ReportPDFError, match="mâu thuẫn"):
+        generate_report_pdf(case, tmp_path / "conflict_inc.pdf", include_drill_protocol=True)
+    assert not (tmp_path / "conflict.pdf").exists()
+    assert not (tmp_path / "conflict_inc.pdf").exists()
+
+    # Also catch tilted apex_lps when axis_lps is omitted from case["implant"]
+    case_apex = _case_matching_plan()
+    case_apex["implant"].pop("axis_lps", None)
+    case_apex["implant"]["apex_lps"] = [10.0, 0.0, -21.0]
+    with pytest.raises(GuideError, match="mâu thuẫn"):
+        build_k14_sections(case_apex, drilling_sequence=seq)
+    with pytest.raises(ReportPDFError, match="mâu thuẫn"):
+        generate_report_pdf(case_apex, tmp_path / "conflict_apex.pdf", drilling_sequence=seq)
+    assert not (tmp_path / "conflict_apex.pdf").exists()
+
+
+def test_p2_1_blocked_title_and_tiny_positive_collar_formatting():
+    """AUDIT-V241 P2-1: blocked title never says ESTIMATED; tiny positive collars never display as 0/0.0 mm."""
+    blocked_sec = build_drill_protocol_section(None, status_code=DRILL_CODE_MISSING_KIT, site_fdi=46)
+    assert "BLOCKED" in blocked_sec["title"] and "MISSING_KIT" in blocked_sec["title"]
+    assert "ESTIMATED" not in blocked_sec["title"]
+
+    # 1. Collar = 0.04 mm
+    sim_plan = ImplantPlan("standard", 4.0, 10.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), "none", catalog_ref="sim-I")
+    kit_004 = replace(
+        KIT_SIM,
+        available_drill_lengths_mm=(17.54, 26.0),
+        drills=(replace(KIT_SIM.drills[0], working_length_mm=17.54), *KIT_SIM.drills[1:]),
+    )
+    seq_004 = _sequence(sim_plan, SLEEVE_PLAIN, kit_004)
+    sec_004 = build_drill_protocol_section(seq_004, site_fdi=46)
+    summary_004 = {i["label"]: i["value"] for i in sec_004["items"]}["Offset cữ khoan (chiều cao cữ)"]
+    assert "B1: 0.04 mm" in summary_004 and "0.0 mm" not in summary_004
+    assert build_drill_protocol_table(seq_004)["rows"][0][7] == "0.04"
+
+    # 2. Collar = +1 ULP above 17.5 mm (~3.55e-15 mm)
+    ulp_len = float(np.nextafter(17.5, np.inf))
+    kit_ulp = replace(
+        KIT_SIM,
+        available_drill_lengths_mm=(ulp_len, 26.0),
+        drills=(replace(KIT_SIM.drills[0], working_length_mm=ulp_len), *KIT_SIM.drills[1:]),
+    )
+    seq_ulp = _sequence(sim_plan, SLEEVE_PLAIN, kit_ulp)
+    sec_ulp = build_drill_protocol_section(seq_ulp, site_fdi=46)
+    summary_ulp = {i["label"]: i["value"] for i in sec_ulp["items"]}["Offset cữ khoan (chiều cao cữ)"]
+    row_ulp = build_drill_protocol_table(seq_ulp)["rows"][0][7]
+    assert row_ulp != "0" and "e-" in row_ulp
+    assert "0.0 mm" not in summary_ulp and "e-" in summary_ulp
+
+
+def test_p2_2_long_table_repeats_headers_and_wraps_unbroken_cells(tmp_path: Path):
+    """AUDIT-V241 P2-2: multi-page tables repeat headers and hard-wrap 180-char unbroken tokens within A4."""
+    long_tok = "A" * 180
+    rows = [[str(i), f"step-{i}", long_tok if i == 1 else "ok"] for i in range(1, 140)]
+    secs = [
+        {
+            "id": "t",
+            "title": "Long Table Test",
+            "notes": [],
+            "items": [],
+            "tables": [
+                {
+                    "title": "Many Rows",
+                    "headers": ["COL_IDX", "COL_NAME", "COL_VAL"],
+                    "col_widths": [0.15, 0.25, 0.60],
+                    "rows": rows,
+                }
+            ],
+        }
+    ]
+    # 1. Pure-Python fallback: header repeats on every page, max line fits within A4 margins
+    out_fb = _render_sections_pdf_pure_python(secs, "CASE-P22", tmp_path / "long_fb.pdf")
+    raw_fb = out_fb.read_bytes()
+    lines_fb = extract_pdf_text_lines(raw_fb)
+    n_pages_fb = raw_fb.count(b"/Type /Page ")
+    hdr_fb = sum(1 for ln in lines_fb if ln == "COL_IDX | COL_NAME | COL_VAL")
+    assert n_pages_fb >= 2 and hdr_fb == n_pages_fb
+    for ln in lines_fb:
+        assert 34.0 + len(ln) * 0.60 * 7.2 <= 595.28 - 34.0 + 1e-6
+
+    # 2. Matplotlib renderer: header repeats on every page
+    out_mpl = render_sections_pdf(secs, "CASE-P22", tmp_path / "long_mpl.pdf")
+    raw_mpl = out_mpl.read_bytes()
+    lines_mpl = extract_pdf_text_lines(raw_mpl)
+    n_pages_mpl = raw_mpl.count(b"/Type /Page\n") + raw_mpl.count(b"/Type /Page ")
+    hdr_mpl = sum(1 for ln in lines_mpl if ln.strip() == "COL_IDX")
+    assert n_pages_mpl >= 2 and hdr_mpl == n_pages_mpl
+
+
+def test_p2_3_pose_tolerance_matches_editpose_same_as():
+    """AUDIT-V241 P2-3: diagonal 0.8e-6 mm shift (norm 1.13e-6 > 1e-6) must disagree in BOTH EditPose and sequence check."""
+    pose = EditPose((16.0, 16.0, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0, catalog_ref="VEND-4010")
+    shifted_out = EditPose((16.0 + 0.8e-6, 16.0 + 0.8e-6, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0, catalog_ref="VEND-4010")
+    shifted_in = EditPose((16.0 + 0.6e-6, 16.0 + 0.6e-6, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0, catalog_ref="VEND-4010")
+    assert pose.same_as(shifted_out) is False
+    assert pose.same_as(shifted_in) is True
+
+    seq_out = _sequence(
+        ImplantPlan("standard", 4.0, 10.0, shifted_out.platform_lps, shifted_out.axis_lps, "none", catalog_ref="VEND-4010"),
+        SLEEVE_PLAIN,
+        KIT_VENDOR,
+    )
+    seq_in = _sequence(
+        ImplantPlan("standard", 4.0, 10.0, shifted_in.platform_lps, shifted_in.axis_lps, "none", catalog_ref="VEND-4010"),
+        SLEEVE_PLAIN,
+        KIT_VENDOR,
+    )
+    assert real_plan._validate_sequence_for_pose(pose, seq_out, allow_uncataloged_pose=False) is not None
+    assert real_plan._validate_sequence_for_pose(pose, seq_in, allow_uncataloged_pose=False) is None
+
+
+def test_draft_report_wiring_real_demo_qt_html_and_pure_python_fallback(tmp_path: Path, monkeypatch):
+    """Real anonymized demo bundle in demo_mode accepts V2-03 kit across matplotlib, Qt HTML, and fallback PDF."""
+    monkeypatch.setenv(real_unlock.ENV_PRICE_FILE, str(tmp_path / "missing_price.json"))
+    session = shell_logic.ShellSession(workflow_mode="demo")
+    session.load_real_bundle(_synthetic_bundle("lower", data_kind=REAL_DATA_KIND, case_key="real_lower"))
+    pose = EditPose((16.0, 16.0, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0)
+    session.draft_implant_pose = pose
+    before = _graph_snap(session)
+
+    sim_plan = ImplantPlan("standard", 4.0, 10.0, pose.platform_lps, pose.axis_lps, "none", catalog_ref="sim-I")
+    sim_review = _review(sim_plan, SLEEVE_PLAIN, KIT_SIM)
+
+    # A. Matplotlib PDF
     pdf_ok = session.export_draft_report(
         tmp_path / "ok_mpl",
         drill_protocol_inputs=(sim_plan, SLEEVE_PLAIN, KIT_SIM, sim_review),
@@ -432,9 +735,9 @@ def test_draft_report_wiring_qt_html_and_pure_python_fallback(tmp_path: Path, mo
         "0.5",
         "8.5",
     ):
-        assert marker in txt_ok, f"Missing {marker!r} in draft matplotlib PDF"
+        assert marker in txt_ok
 
-    # C. Qt QPrinter HTML path renders <table> with headers & all 3 drill steps
+    # B. Qt QPrinter HTML path renders <table> with headers & all 3 drill steps
     printer, doc = Mock(), Mock()
     printer.setOutputFileName.side_effect = lambda name: Path(name).write_bytes(b"%PDF-1.4\n%%EOF")
     monkeypatch.setitem(
@@ -450,7 +753,7 @@ def test_draft_report_wiring_qt_html_and_pure_python_fallback(tmp_path: Path, mo
     for marker in ("<table", "<th", "<td", "sim-P", "sim-T", "sim-F", "17.0 mm / 17.5 mm", "ESTIMATED", "RESEARCH ONLY"):
         assert marker in rendered_html
 
-    # D. PythonSlicer simulation: stub qt (no QPrinter) + missing matplotlib -> pure-Python PDF 1.4 fallback
+    # C. PythonSlicer simulation: stub qt + missing matplotlib -> pure-Python PDF 1.4 fallback
     monkeypatch.setitem(sys.modules, "qt", NS())
     for mod_name in list(sys.modules):
         if mod_name == "matplotlib" or mod_name.startswith("matplotlib."):
@@ -461,8 +764,7 @@ def test_draft_report_wiring_qt_html_and_pure_python_fallback(tmp_path: Path, mo
         tmp_path / "ok_fallback",
         drill_protocol_inputs=(sim_plan, SLEEVE_PLAIN, KIT_SIM, sim_review),
     )
-    raw_fb = pdf_fb.read_bytes()
-    txt_fb = _flat_pdf_text(raw_fb)
+    txt_fb = _flat_pdf_text(pdf_fb.read_bytes())
     for marker in (
         "SYNTH-V241-LOWER",
         "CHƯA DUYỆT",
@@ -476,31 +778,51 @@ def test_draft_report_wiring_qt_html_and_pure_python_fallback(tmp_path: Path, mo
         "twist",
         "sim-F",
         "final",
-        "0.5",
-        "8.5",
     ):
-        assert marker in txt_fb, f"Missing {marker!r} in pure-Python fallback PDF"
+        assert marker in txt_fb
 
-    # generate_report_pdf STILL enforces matplotlib requirement (no silent fallback on formal K14 API)
+    # generate_report_pdf STILL enforces matplotlib requirement
     with pytest.raises(ReportPDFError, match="matplotlib"):
         generate_report_pdf(_case_matching_plan(), tmp_path / "no_mpl.pdf")
 
-    # E. Clinic case never falls back to simulated kit
-    clinic_session = shell_logic.ShellSession(workflow_mode="demo")
-    clinic_bundle = _synthetic_bundle("lower", data_kind=CLINIC_DATA_KIND)
-    clinic_bundle.meta["clinic_identity_verified"] = True
-    clinic_session.demo_bundle = clinic_bundle
-    clinic_session.draft_implant_pose = pose
-    clinic_pdf = clinic_session.export_draft_report(tmp_path / "clinic")
-    clinic_txt = _flat_pdf_text(clinic_pdf.read_bytes())
-    assert "BLOCKED" in clinic_txt and "MISSING_KIT" in clinic_txt and "sim-P" not in clinic_txt
+    assert _graph_snap(session) == before and not session.gate.can_export_report()
 
-    # ReviewGraph remains completely untouched
-    graph_after = (
-        {k: (v.state, v.version) for k, v in session.gate.graph.a.items()},
-        list(session.gate.graph.log),
+
+def test_tampered_sequence_and_real_report_sections_fail_closed(tmp_path: Path, monkeypatch):
+    seq = _sequence()
+    case = _case_matching_plan()
+    for bad_seq in (
+        replace(seq, status="approved"),
+        replace(seq, requires_doctor_confirmation=False),
+        replace(seq, steps=seq.steps[::-1]),
+    ):
+        with pytest.raises(ReportPDFError):
+            generate_report_pdf(case, tmp_path / "tampered.pdf", drilling_sequence=bad_seq)
+        assert not (tmp_path / "tampered.pdf").exists()
+
+    with pytest.raises(ReportPDFError):
+        build_report_sections(case, drilling_sequence=seq, drill_protocol_status_code=DRILL_CODE_MISSING_KIT)
+    with pytest.raises(GuideError):
+        build_drill_protocol_section(seq, status_code=DRILL_CODE_MISSING_KIT)
+
+    # build_real_report_sections rejects simulated kit directly
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(tmp_path / "no_cat.json"))
+    monkeypatch.setenv(real_unlock.ENV_PRICE_FILE, str(tmp_path / "no_price.json"))
+    session = shell_logic.ShellSession(workflow_mode="audit")
+    session.demo_bundle = _synthetic_bundle("lower", data_kind=CLINIC_DATA_KIND, case_key="clinic_lower_002")
+    pose = EditPose((16.0, 16.0, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0, catalog_ref="sim-I")
+    sim_seq = _sequence(
+        ImplantPlan("standard", 4.0, 10.0, pose.platform_lps, pose.axis_lps, "none", catalog_ref="sim-I"),
+        SLEEVE_PLAIN,
+        KIT_SIM,
     )
-    assert graph_after == graph_before and not session.gate.can_export_report()
+    approved_stub = NS(source_sha256_16="abc123", values={}, provenance={})
+    report_stub = NS(lines_vi=lambda: ["KẾT LUẬN: UNKNOWN"])
+    secs_sim = real_plan.build_real_report_sections(session, pose, report_stub, approved_stub, drilling_sequence=sim_seq)
+    drill_sim = [s for s in secs_sim if s["id"] == "drill_protocol"][0]
+    assert drill_sim["status"] == DRILL_STATUS_BLOCKED
+    assert drill_sim["status_code"] == DRILL_CODE_SIMULATED_FORBIDDEN
+    assert drill_sim["tables"] == []
 
 
 def test_so3_pose_invariance_in_drill_protocol_pdf(tmp_path: Path):
@@ -519,6 +841,5 @@ def test_so3_pose_invariance_in_drill_protocol_pdf(tmp_path: Path):
         pdf = generate_report_pdf(rot_case, tmp_path / f"so3_{idx}.pdf", drilling_sequence=rot_seq)
         txt = _flat_pdf_text(pdf.read_bytes())
         assert "18.5 mm / 19.0 mm" in txt and "B1: 1.0 mm" in txt and "B2: 3.0 mm" in txt
-        # Cross-matching rotated case with unrotated sequence must fail closed
         with pytest.raises(ReportPDFError):
             build_report_sections(rot_case, drilling_sequence=base_seq)

@@ -82,93 +82,108 @@ def _draft_drill_protocol_section(
     drilling_sequence: Any = None,
     drill_protocol_inputs: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
-    """Resolve draft drill protocol table for ``export_draft_report``. Fail closed on missing/invalid kit."""
-    import numpy as np
+    """Resolve draft drill protocol table for ``export_draft_report``.
 
+    Enforces one uniform gate across all three sources (auto-lookup, explicit
+    ``drilling_sequence``, explicit ``drill_protocol_inputs``): simulated kits are
+    allowed ONLY when ``demo_mode=True``, ``data_kind == REAL_ANONYMIZED_CBCT``,
+    and ``case_key in ("real_lower", "real_upper")``.
+    """
     from ivn.catalog import CatalogError
     from ivn.guide import GuideError
     from ivn.report_data import (
+        DRILL_CODE_CONFLICT,
         DRILL_CODE_INVALID_KIT,
         DRILL_CODE_MISSING_KIT,
+        DRILL_CODE_POSE_MISMATCH,
         build_drill_protocol_section,
+        is_simulated_kit,
         resolve_drill_protocol_section,
     )
 
-    from .real_plan import _validate_sequence_for_pose
+    from .real_plan import _plan_matches_pose, _validate_sequence_for_pose
     from .real_sample import REAL_DATA_KIND, is_real_key
 
     fdi = session.real_fdi_confirmed
-    title_ok = "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)"
-    title_blocked = "Bảng trình tự mũi khoan phẫu thuật (BLOCKED)"
+    b = session.demo_bundle
+    sim_allowed = (
+        bool(session.demo_mode)
+        and bool(session.is_real_case())
+        and not bool(session.is_clinic_case())
+        and is_real_key(getattr(b, "case_key", None))
+        and getattr(b, "data_kind", None) == REAL_DATA_KIND
+    )
 
     if drilling_sequence is not None and drill_protocol_inputs is not None:
         return build_drill_protocol_section(
             None,
-            blocked_reason="Không thể đồng thời truyền drilling_sequence và drill_protocol_inputs.",
-            status_code=DRILL_CODE_INVALID_KIT,
-            title=title_blocked,
+            status_code=DRILL_CODE_CONFLICT,
             site_fdi=fdi,
         )
 
     if drilling_sequence is not None:
-        err = _validate_sequence_for_pose(pose, drilling_sequence)
-        if err is not None:
+        sim = is_simulated_kit(getattr(drilling_sequence, "kit", None))
+        if sim and not sim_allowed:
             return build_drill_protocol_section(
                 None,
-                blocked_reason=err,
-                status_code=DRILL_CODE_INVALID_KIT,
-                title=title_blocked,
+                status_code=DRILL_CODE_MISSING_KIT,
                 site_fdi=fdi,
             )
-        return build_drill_protocol_section(drilling_sequence, title=title_ok, site_fdi=fdi)
+        err = _validate_sequence_for_pose(
+            pose,
+            drilling_sequence,
+            allow_uncataloged_pose=(sim and sim_allowed),
+        )
+        if err is not None:
+            code = (
+                DRILL_CODE_POSE_MISMATCH
+                if ("vị trí" in err or "catalog_ref" in err)
+                else DRILL_CODE_INVALID_KIT
+            )
+            return build_drill_protocol_section(None, status_code=code, site_fdi=fdi)
+        return build_drill_protocol_section(drilling_sequence, site_fdi=fdi)
 
     if drill_protocol_inputs is not None:
         if not isinstance(drill_protocol_inputs, (tuple, list)) or len(drill_protocol_inputs) != 4:
             return build_drill_protocol_section(
                 None,
-                blocked_reason="Thiếu bộ 4 đầu vào (plan, sleeve, kit, catalog_review) cho bảng khoan.",
                 status_code=DRILL_CODE_MISSING_KIT,
-                title=title_blocked,
                 site_fdi=fdi,
             )
         plan, sleeve, kit, review = drill_protocol_inputs
-        if plan is not None:
-            try:
-                mismatch = (
-                    abs(float(plan.diameter_mm) - float(pose.diameter_mm)) > 1e-9
-                    or abs(float(plan.length_mm) - float(pose.length_mm)) > 1e-9
-                    or not np.allclose(plan.platform_lps, pose.platform_lps, atol=1e-6, rtol=0.0)
-                    or not np.allclose(plan.axis_lps, pose.axis_lps, atol=1e-7, rtol=0.0)
-                    or (pose.catalog_ref is not None and plan.catalog_ref != pose.catalog_ref)
-                )
-            except (AttributeError, TypeError, ValueError):
-                mismatch = True
-            if mismatch:
-                return build_drill_protocol_section(
-                    None,
-                    blocked_reason="Đầu vào kế hoạch bảng khoan không khớp vị trí/kích thước implant hiện tại.",
-                    status_code=DRILL_CODE_INVALID_KIT,
-                    title=title_blocked,
-                    site_fdi=fdi,
-                )
-        sec = resolve_drill_protocol_section(plan, sleeve, kit, review, site_fdi=fdi, title=title_ok)
-        if sec.get("blocked"):
-            sec["title"] = title_blocked
+        if kit is None or plan is None or sleeve is None or review is None:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_MISSING_KIT,
+                site_fdi=fdi,
+            )
+        sim = is_simulated_kit(kit)
+        if sim and not sim_allowed:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_MISSING_KIT,
+                site_fdi=fdi,
+            )
+        err = _plan_matches_pose(pose, plan, allow_uncataloged_pose=(sim and sim_allowed))
+        if err is not None:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_INVALID_KIT,
+                site_fdi=fdi,
+            )
+        sec = resolve_drill_protocol_section(plan, sleeve, kit, review, site_fdi=fdi)
+        if not sec.get("blocked") and sec.get("status_code") == "SIMULATED_KIT" and not sim_allowed:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_MISSING_KIT,
+                site_fdi=fdi,
+            )
         return sec
 
-    b = session.demo_bundle
-    if not (
-        session.demo_mode
-        and session.is_real_case()
-        and not session.is_clinic_case()
-        and is_real_key(getattr(b, "case_key", None))
-        and getattr(b, "data_kind", None) == REAL_DATA_KIND
-    ):
+    if not sim_allowed:
         return build_drill_protocol_section(
             None,
-            blocked_reason="Chưa có bộ khoan (kit/catalog) xác thực cho ca này; không dùng kit mô phỏng.",
             status_code=DRILL_CODE_MISSING_KIT,
-            title=title_blocked,
             site_fdi=fdi,
         )
 
@@ -182,18 +197,13 @@ def _draft_drill_protocol_section(
         demo_plan, sleeve, kit, review, _opening = guide_export_step.simulated_drill_inputs(
             pose.to_plan(), teeth, jaw
         )
-    except (GuideError, CatalogError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+    except (GuideError, CatalogError, ValueError, KeyError, RuntimeError, TypeError):
         return build_drill_protocol_section(
             None,
-            blocked_reason=str(exc),
             status_code=DRILL_CODE_MISSING_KIT,
-            title=title_blocked,
             site_fdi=fdi,
         )
-    sec = resolve_drill_protocol_section(demo_plan, sleeve, kit, review, site_fdi=fdi, title=title_ok)
-    if sec.get("blocked"):
-        sec["title"] = title_blocked
-    return sec
+    return resolve_drill_protocol_section(demo_plan, sleeve, kit, review, site_fdi=fdi)
 
 
 def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path) -> Path:

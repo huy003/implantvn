@@ -31,6 +31,33 @@ UNMEASURED_TEXT = "không đo được"
 DRILL_STATUS_BLOCKED = "BLOCKED"
 DRILL_CODE_MISSING_KIT = "MISSING_KIT"
 DRILL_CODE_INVALID_KIT = "INVALID_KIT"
+DRILL_CODE_POSE_MISMATCH = "POSE_MISMATCH"
+DRILL_CODE_SIMULATED_FORBIDDEN = "SIMULATED_KIT_FORBIDDEN"
+DRILL_CODE_CONFLICT = "CONFLICTING_INPUTS"
+ALLOWED_DRILL_BLOCKED_CODES = frozenset({
+    DRILL_CODE_MISSING_KIT,
+    DRILL_CODE_INVALID_KIT,
+    DRILL_CODE_POSE_MISMATCH,
+    DRILL_CODE_SIMULATED_FORBIDDEN,
+    DRILL_CODE_CONFLICT,
+})
+DRILL_BLOCKED_TEMPLATES: Dict[str, str] = {
+    DRILL_CODE_MISSING_KIT: (
+        "Thiếu bộ khoan (kit/catalog) hợp lệ; không sinh bước khoan hoặc chiều dài mũi khoan."
+    ),
+    DRILL_CODE_INVALID_KIT: (
+        "Thông số bộ khoan (kit/ống dẫn/cữ khoan) không hợp lệ hoặc vượt biên kiểm định; không sinh bước khoan."
+    ),
+    DRILL_CODE_POSE_MISMATCH: (
+        "Trình tự khoan không khớp vị trí, trục hoặc kích thước implant hiện tại; không sinh bước khoan."
+    ),
+    DRILL_CODE_SIMULATED_FORBIDDEN: (
+        "Bộ khoan mô phỏng chỉ được phép dùng ở bản nháp ca mẫu trải nghiệm; cần bộ khoan hãng đã đối chiếu."
+    ),
+    DRILL_CODE_CONFLICT: (
+        "Đầu vào bảng khoan mâu thuẫn; không sinh bước khoan."
+    ),
+}
 DRILL_PROTOCOL_RESEARCH_LABEL = (
     "ESTIMATED · RESEARCH ONLY · NGHIÊN CỨU – KHÔNG DÙNG LÂM SÀNG · Cần bác sĩ xác nhận"
 )
@@ -342,6 +369,25 @@ def build_drilling_table(sites: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     }
 
 
+def _fmt_positive_mm(value: Any, *, summary: bool = False) -> str:
+    """Format positive drill/collar mm without collapsing tiny positive values (< 0.05) to 0."""
+    v = _finite_number(value)
+    if v is None:
+        return UNMEASURED_TEXT
+    if v == 0.0:
+        return "0.0" if summary else "0"
+    if abs(v) < 1e-6:
+        return "%.2e" % v
+    if summary:
+        if abs(v) < 0.05:
+            return ("%.6f" % v).rstrip("0").rstrip(".")
+        if abs(v - round(v, 1)) <= 1e-9:
+            return "%.1f" % v
+        return ("%.6f" % v).rstrip("0").rstrip(".")
+    txt = ("%.6f" % v).rstrip("0").rstrip(".")
+    return "0" if txt in ("", "-0") else txt
+
+
 def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
     """Read-only draft snapshot shared with Qt. Never take rows from untrusted case JSON."""
     from dataclasses import asdict
@@ -365,14 +411,47 @@ def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
         "col_widths": [0.07, 0.15, 0.12, 0.09, 0.14, 0.16, 0.16, 0.11],
         "rows": [[str(s.step_index), s.drill_ref, s.role, _plain(s.drill_diameter_mm),
                   _plain(s.working_length_mm), _plain(s.drill_stop_depth_mm),
-                  _plain(s.tip_depth_mm), _plain(s.collar_height_mm)] for s in sequence.steps],
+                  _plain(s.tip_depth_mm), _fmt_positive_mm(s.collar_height_mm, summary=False)]
+                 for s in sequence.steps],
     }
 
 
-def _is_simulated_kit(kit: Any) -> bool:
-    ver = str(getattr(kit, "catalog_version", "") or "").lower()
-    src = str(getattr(kit, "source", "") or "").lower()
-    return ver in ("simulation", "synthetic") or "mô phỏng" in src or "synthetic" in src
+_SIM_MARKERS = ("simulation", "synthetic", "mô phỏng", "mo phong", "v2-03", "bsr_observed")
+
+
+def is_simulated_kit(kit: Any) -> bool:
+    """Return True if *kit* carries any simulation/synthetic provenance or fixture identifier."""
+    if kit is None:
+        return False
+    fields = [
+        getattr(kit, "catalog_version", None),
+        getattr(kit, "source", None),
+        getattr(kit, "kit_ref", None),
+        getattr(kit, "implant_ref", None),
+        getattr(kit, "sleeve_ref", None),
+    ]
+    hp = getattr(kit, "handpiece", None)
+    if hp is not None:
+        fields.extend([getattr(hp, "ref", None), getattr(hp, "source", None), getattr(hp, "kit_ref", None)])
+    for drill in getattr(kit, "drills", ()) or ():
+        fields.append(getattr(drill, "ref", None))
+    for val in fields:
+        if not isinstance(val, str):
+            continue
+        low = val.strip().lower()
+        if low.startswith("sim-") or any(tok in low for tok in _SIM_MARKERS):
+            return True
+    return False
+
+
+def _validate_blocked_code(status_code: Optional[str]) -> str:
+    from ivn.guide import GuideError
+
+    if status_code is None:
+        return DRILL_CODE_MISSING_KIT
+    if not isinstance(status_code, str) or status_code.strip() not in ALLOWED_DRILL_BLOCKED_CODES:
+        raise GuideError(f"Mã chặn bảng khoan không nằm trong danh sách cho phép: {status_code!r}")
+    return status_code.strip()
 
 
 def build_drill_protocol_section(
@@ -380,16 +459,20 @@ def build_drill_protocol_section(
     *,
     blocked_reason: Optional[str] = None,
     status_code: Optional[str] = None,
-    title: str = "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)",
+    title: Optional[str] = None,
     section_id: str = "drill_protocol",
     site_fdi: Any = None,
 ) -> Dict[str, Any]:
     """Build a read-only drill protocol section for K14/PDF reports.
 
-    Fail closed: when ``sequence`` is ``None``, emits a ``BLOCKED`` / ``MISSING_KIT``
-    section with zero drill rows and never fabricates steps or lengths.
+    Fail closed: when ``sequence`` is ``None``, emits a ``BLOCKED`` section using
+    only allowlisted ``status_code`` values and controlled reason templates (never
+    injecting arbitrary unguarded numbers or fabricating drill steps/lengths).
     """
     from ivn.guide import GuideError
+
+    if blocked_reason is not None and not isinstance(blocked_reason, str):
+        raise GuideError("blocked_reason phải là chuỗi hoặc None")
 
     if sequence is not None:
         if blocked_reason is not None or status_code is not None:
@@ -398,8 +481,9 @@ def build_drill_protocol_section(
         kit = sequence.kit
         sleeve = sequence.sleeve
         first = sequence.steps[0]
-        simulated = _is_simulated_kit(kit)
+        simulated = is_simulated_kit(kit)
         code = "SIMULATED_KIT" if simulated else sequence.status
+        sec_title = title or "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)"
         state_text = (
             f"{sequence.status} · Kit mô phỏng · RESEARCH ONLY · Cần bác sĩ xác nhận"
             if simulated
@@ -411,7 +495,8 @@ def build_drill_protocol_section(
                 f"Kit mô phỏng ({kit.source}) — KHÔNG phải trình tự hãng lâm sàng đã xác thực."
             )
         collar_summary = ", ".join(
-            f"B{s.step_index}: {s.collar_height_mm:.1f} mm" for s in sequence.steps
+            f"B{s.step_index}: {_fmt_positive_mm(s.collar_height_mm, summary=True)} mm"
+            for s in sequence.steps
         )
         items = [
             {"label": "Trạng thái bảng khoan", "value": state_text},
@@ -437,7 +522,8 @@ def build_drill_protocol_section(
             {
                 "label": "Độ sâu danh định / tới chóp mũi",
                 "value": (
-                    f"{first.drill_stop_depth_mm:.1f} mm / {first.tip_depth_mm:.1f} mm "
+                    f"{_fmt_positive_mm(first.drill_stop_depth_mm, summary=True)} mm / "
+                    f"{_fmt_positive_mm(first.tip_depth_mm, summary=True)} mm "
                     f"(đầu mũi {kit.drill_tip_length_mm:.2f} mm)"
                 ),
             },
@@ -446,7 +532,7 @@ def build_drill_protocol_section(
         ]
         return {
             "id": section_id,
-            "title": title,
+            "title": sec_title,
             "status": sequence.status,
             "status_code": code,
             "blocked": False,
@@ -457,15 +543,12 @@ def build_drill_protocol_section(
             "tables": [table],
         }
 
-    code = (status_code or DRILL_CODE_MISSING_KIT).strip() or DRILL_CODE_MISSING_KIT
-    reason = (
-        blocked_reason.strip()
-        if isinstance(blocked_reason, str) and blocked_reason.strip()
-        else "Thiếu bộ khoan (kit/catalog) hợp lệ; không sinh bước khoan hoặc chiều dài mũi khoan."
-    )
+    code = _validate_blocked_code(status_code)
+    reason = DRILL_BLOCKED_TEMPLATES[code]
+    sec_title = title or f"Bảng trình tự mũi khoan phẫu thuật ({DRILL_STATUS_BLOCKED} · {code})"
     return {
         "id": section_id,
-        "title": title,
+        "title": sec_title,
         "status": DRILL_STATUS_BLOCKED,
         "status_code": code,
         "blocked": True,
@@ -489,7 +572,7 @@ def resolve_drill_protocol_section(
     catalog_review: Any = None,
     *,
     site_fdi: Any = None,
-    title: str = "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)",
+    title: Optional[str] = None,
     section_id: str = "drill_protocol",
 ) -> Dict[str, Any]:
     """Resolve raw protocol inputs into a validated section or fail-closed ``BLOCKED`` section."""
@@ -497,19 +580,9 @@ def resolve_drill_protocol_section(
     from ivn.drill_protocol import ProtocolKitSpec, build_drilling_sequence
     from ivn.guide import GuideError
 
-    if kit is None:
+    if kit is None or plan is None or sleeve is None or catalog_review is None:
         return build_drill_protocol_section(
             None,
-            blocked_reason="Thiếu dữ liệu bộ khoan (kit); không sinh bước khoan hoặc chiều dài mũi khoan.",
-            status_code=DRILL_CODE_MISSING_KIT,
-            title=title,
-            section_id=section_id,
-            site_fdi=site_fdi,
-        )
-    if plan is None or sleeve is None or catalog_review is None:
-        return build_drill_protocol_section(
-            None,
-            blocked_reason="Thiếu dữ liệu kế hoạch implant, ống dẫn hoặc đối chiếu catalog.",
             status_code=DRILL_CODE_MISSING_KIT,
             title=title,
             section_id=section_id,
@@ -517,7 +590,7 @@ def resolve_drill_protocol_section(
         )
     try:
         sequence = build_drilling_sequence(plan, sleeve, kit, catalog_review)
-    except (GuideError, CatalogError, TypeError, ValueError) as exc:
+    except (GuideError, CatalogError, TypeError, ValueError):
         missing_parts = (
             not isinstance(kit, ProtocolKitSpec)
             or not getattr(kit, "drills", ())
@@ -528,7 +601,6 @@ def resolve_drill_protocol_section(
         code = DRILL_CODE_MISSING_KIT if missing_parts else DRILL_CODE_INVALID_KIT
         return build_drill_protocol_section(
             None,
-            blocked_reason=str(exc),
             status_code=code,
             title=title,
             section_id=section_id,
@@ -540,6 +612,101 @@ def resolve_drill_protocol_section(
         section_id=section_id,
         site_fdi=site_fdi,
     )
+
+
+def _vec3_finite(val: Any) -> Optional[Tuple[float, float, float]]:
+    if not isinstance(val, (list, tuple)) or len(val) != 3:
+        return None
+    nums = [_finite_number(x) for x in val]
+    if any(x is None for x in nums):
+        return None
+    return (float(nums[0]), float(nums[1]), float(nums[2]))  # type: ignore[arg-type]
+
+
+def _effective_axis(plan: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+    axis = _vec3_finite(plan.get("axis_lps"))
+    if axis is None:
+        plat = _vec3_finite(plan.get("platform_lps"))
+        apex = _vec3_finite(plan.get("apex_lps"))
+        if plat is not None and apex is not None:
+            axis = tuple(a - p for a, p in zip(apex, plat))  # type: ignore[assignment]
+    if axis is None:
+        return None
+    norm = math.sqrt(sum(x * x for x in axis))
+    if norm <= 1e-12:
+        return None
+    return tuple(x / norm for x in axis)  # type: ignore[return-value]
+
+
+def _effective_apex(plan: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+    apex = _vec3_finite(plan.get("apex_lps"))
+    if apex is not None:
+        return apex
+    plat = _vec3_finite(plan.get("platform_lps"))
+    axis = _effective_axis(plan)
+    length = _finite_number(plan.get("length_mm"))
+    if plat is not None and axis is not None and length is not None and length > 0:
+        return tuple(p + length * a for p, a in zip(plat, axis))  # type: ignore[return-value]
+    return None
+
+
+def _plans_disagree_key(plan_a: Dict[str, Any], plan_b: Dict[str, Any]) -> Optional[str]:
+    for str_key in ("catalog_ref", "implant_kind"):
+        va_s, vb_s = plan_a.get(str_key), plan_b.get(str_key)
+        if isinstance(va_s, str) and va_s.strip() and isinstance(vb_s, str) and vb_s.strip():
+            if va_s.strip() != vb_s.strip():
+                return str_key
+    for key in ("diameter_mm", "length_mm"):
+        va, vb = _finite_number(plan_a.get(key)), _finite_number(plan_b.get(key))
+        if va is not None and vb is not None and abs(va - vb) > 1e-9:
+            return key
+    pa, pb = _vec3_finite(plan_a.get("platform_lps")), _vec3_finite(plan_b.get("platform_lps"))
+    if pa is not None and pb is not None:
+        dist = math.sqrt(sum((x - y) ** 2 for x, y in zip(pa, pb)))
+        if dist > 1e-6:
+            return "platform_lps"
+    ua, ub = _effective_axis(plan_a), _effective_axis(plan_b)
+    if ua is not None and ub is not None:
+        adist = math.sqrt(sum((x - y) ** 2 for x, y in zip(ua, ub)))
+        if adist > 1e-7:
+            return "axis_lps"
+    xa, xb = _effective_apex(plan_a), _effective_apex(plan_b)
+    if xa is not None and xb is not None:
+        xdist = math.sqrt(sum((x - y) ** 2 for x, y in zip(xa, xb)))
+        if xdist > 1e-6:
+            return "apex_lps"
+    return None
+
+
+def _assert_single_site_plan_consistency(case: Dict[str, Any], sites: List[Dict[str, Any]]) -> None:
+    """Reject conflicting implant definitions across ``implant``, selected option, and single ``implant_sites``."""
+    from ivn.guide import GuideError
+
+    raw_sites = case.get("implant_sites")
+    if isinstance(raw_sites, list) and len(raw_sites) > 1:
+        return
+    if len(sites) != 1:
+        return
+    plans: List[Dict[str, Any]] = [sites[0]["plan"]]
+    imp = case.get("implant")
+    if isinstance(imp, dict) and any(
+        imp.get(k) is not None
+        for k in ("catalog_ref", "implant_kind", "diameter_mm", "length_mm", "platform_lps", "apex_lps", "axis_lps")
+    ):
+        plans.append(imp)
+    decision = case.get("decision")
+    sel = decision.get("selected_option_id") if isinstance(decision, dict) else None
+    options = case.get("options")
+    if sel is not None and isinstance(options, list):
+        for opt in options:
+            if isinstance(opt, dict) and opt.get("id") == sel and isinstance(opt.get("plan"), dict):
+                plans.append(opt["plan"])
+                break
+    for i in range(len(plans)):
+        for j in range(i + 1, len(plans)):
+            bad = _plans_disagree_key(plans[i], plans[j])
+            if bad is not None:
+                raise GuideError(f"Hồ sơ một vị trí có kế hoạch implant mâu thuẫn ({bad})")
 
 
 def _site_protocol_table(sites: List[Dict[str, Any]], sequence: DrillingSequence) -> Dict[str, Any]:
@@ -839,6 +1006,8 @@ def build_k14_sections(
     tables_sites = [t for t in (build_implant_table(sites), build_drilling_table(sites), build_distance_table(sites, constraints),
                                 build_pair_table(sites, constraints), build_constraint_table(constraints)) if t]
     drill_section: Optional[Dict[str, Any]] = None
+    if drilling_sequence is not None or want_drill_section:
+        _assert_single_site_plan_consistency(case, sites)
     if drilling_sequence is not None:
         if drill_protocol_blocked_reason is not None or drill_protocol_status_code is not None:
             from ivn.guide import GuideError
@@ -892,10 +1061,11 @@ def build_k14_sections(
 
 
 __all__ = [
-    "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "DRILL_CODE_INVALID_KIT", "DRILL_CODE_MISSING_KIT",
-    "DRILL_PROTOCOL_RESEARCH_LABEL", "DRILL_STATUS_BLOCKED", "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE",
-    "LEVEL_VIOLATION", "LEVEL_WARNING", "UNMEASURED_TEXT", "applicable_limitations", "axis_tilt_deg",
-    "build_drill_protocol_section", "build_drill_protocol_table", "build_k14_sections", "build_warnings",
-    "ceil_str", "collect_constraints", "collect_sites", "floor_str", "resolve_drill_protocol_section",
-    "verification_lines",
+    "ALLOWED_DRILL_BLOCKED_CODES", "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "DRILL_BLOCKED_TEMPLATES",
+    "DRILL_CODE_CONFLICT", "DRILL_CODE_INVALID_KIT", "DRILL_CODE_MISSING_KIT", "DRILL_CODE_POSE_MISMATCH",
+    "DRILL_CODE_SIMULATED_FORBIDDEN", "DRILL_PROTOCOL_RESEARCH_LABEL", "DRILL_STATUS_BLOCKED",
+    "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE", "LEVEL_VIOLATION", "LEVEL_WARNING", "UNMEASURED_TEXT",
+    "applicable_limitations", "axis_tilt_deg", "build_drill_protocol_section", "build_drill_protocol_table",
+    "build_k14_sections", "build_warnings", "ceil_str", "collect_constraints", "collect_sites", "floor_str",
+    "is_simulated_kit", "resolve_drill_protocol_section", "verification_lines",
 ]

@@ -32,7 +32,7 @@ from ivn.bone_quality import (
     reject_quantitative_density,
 )
 from ivn.report_data import UNMEASURED_TEXT as _UNMEASURED, build_k14_sections
-from ivn.report_guard import guard as report_guard
+from ivn.report_guard import allowed_values as _allowed_case_values, guard as report_guard
 from ivn.schema_validate import (
     SchemaValidationError,
     validate_case,
@@ -514,10 +514,64 @@ def _build_decision_cost_section(case_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_PREFIXED_NUM_RE = re.compile(
+    r"(?<![0-9.,])(?:Ø|ø|\u2300|Φ|φ|[A-Za-zÀ-ỹ]+)(\d{1,3}(?:[.\s]\d{3})+|\d+(?:[.,]\d+)?)(?:mm³|mm3|mm|cm³|cm3|%|đ)?(?![0-9.,])"
+)
+_UNIT_EXPONENT_TOKENS = frozenset({"mm2", "mm3", "cm2", "cm3"})
+
+
+def _allowed_case_strings(case_data: dict[str, Any]) -> list[str]:
+    found: set[str] = set()
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, str):
+            tok = obj.strip()
+            if tok and any(ch.isdigit() for ch in tok):
+                found.add(tok)
+        elif isinstance(obj, dict):
+            for val in obj.values():
+                _walk(val)
+        elif isinstance(obj, (list, tuple)):
+            for val in obj:
+                _walk(val)
+
+    _walk(case_data)
+    return sorted(found, key=len, reverse=True)
+
+
+def _check_prefixed_numbers(text: str, case_data: dict[str, Any]) -> list[str]:
+    """Catch fabricated clinical numbers glued after prefixes like ``Ø987.65``, ``Ø987.65mm``, ``R99``, ``T99``."""
+    cleaned = text
+    for known in _allowed_case_strings(case_data):
+        if known in cleaned:
+            cleaned = cleaned.replace(known, " ")
+    allowed = _allowed_case_values(case_data)
+    bad: list[str] = []
+    for match in _PREFIXED_NUM_RE.finditer(cleaned):
+        full = match.group(0)
+        if full.lower() in _UNIT_EXPONENT_TOKENS:
+            continue
+        tok = match.group(1)
+        try:
+            if re.fullmatch(r"\d{1,3}(?:[.\s]\d{3})+", tok):
+                val = float(re.sub(r"[.\s]", "", tok))
+            else:
+                val = float(tok.replace(",", "."))
+        except ValueError:
+            bad.append(full)
+            continue
+        if round(val, 2) not in allowed:
+            bad.append(full)
+    return bad
+
+
 def _guard_narrative(narrative_text: str, case_data: dict[str, Any]) -> tuple[str, bool, list[str]]:
     safe_text, flagged = report_guard(narrative_text, case_data, fallback=SAFE_NARRATIVE_FALLBACK)
     if flagged:
         return safe_text, True, flagged
+    prefixed_bad = _check_prefixed_numbers(safe_text, case_data)
+    if prefixed_bad:
+        return SAFE_NARRATIVE_FALLBACK, True, prefixed_bad
     try:
         reject_quantitative_density(safe_text)
     except BoneQualityError as exc:
@@ -610,6 +664,26 @@ def _wrap_preserving_tokens(text: str, width: int) -> list[str]:
     )
 
 
+def _wrap_with_hard_limit(text: str, width: int, hard_max: int) -> list[str]:
+    """Preserve normal tokens up to *hard_max*, splitting only unbroken runs that would overflow."""
+    cap = max(1, hard_max)
+    raw_lines = _wrap_preserving_tokens(text, width=min(max(1, width), cap))
+    if not raw_lines:
+        return []
+    out: list[str] = []
+    for line in raw_lines:
+        if len(line) <= cap:
+            out.append(line)
+        else:
+            for start in range(0, len(line), cap):
+                out.append(line[start : start + cap])
+    return out
+
+
+def _approx_em_width(line: str) -> float:
+    return sum(1.02 if ch in "MW@" else (0.74 if ch.isupper() else 0.58) for ch in line)
+
+
 def _fit_line_fontsize(
     lines: list[str],
     avail_axes_width: float,
@@ -617,11 +691,11 @@ def _fit_line_fontsize(
     min_fontsize: float = 4.5,
 ) -> float:
     """Co nhẹ cỡ chữ khi một mã dài nguyên vẹn vượt quá bề rộng ô."""
-    max_len = max((len(line) for line in lines), default=0)
-    if max_len <= 0:
+    max_em = max((_approx_em_width(line) for line in lines), default=0.0)
+    if max_em <= 0.0:
         return base_fontsize
     avail_pt = max(12.0, avail_axes_width * _PAGE_WIDTH_IN * 72.0)
-    needed_pt = max_len * 0.63 * base_fontsize
+    needed_pt = max_em * base_fontsize
     if needed_pt <= avail_pt:
         return base_fontsize
     return max(min_fontsize, round(base_fontsize * (avail_pt / needed_pt), 2))
@@ -737,7 +811,7 @@ class _PDFPageBuilder:
         self.y -= 0.032
 
     def draw_note_box(self, text: str) -> None:
-        wrapped = _wrap_preserving_tokens(text, width=92) or [""]
+        wrapped = _wrap_with_hard_limit(text, width=92, hard_max=96) or [""]
         line_h = 0.0155
         box_h = len(wrapped) * line_h + 0.010
         self._ensure_space(box_h + 0.006)
@@ -766,7 +840,7 @@ class _PDFPageBuilder:
         self.y -= box_h + 0.008
 
     def draw_kv_item(self, label: str, value: str) -> None:
-        wrapped = _wrap_preserving_tokens(value, width=62) or [UNMEASURED_TEXT]
+        wrapped = _wrap_with_hard_limit(value, width=62, hard_max=64) or [UNMEASURED_TEXT]
         line_h = 0.015
         needed = len(wrapped) * line_h + 0.003
         self._ensure_space(needed)
@@ -800,7 +874,7 @@ class _PDFPageBuilder:
         col_widths: list[float] = table["col_widths"]
         rows: list[list[str]] = table["rows"]
 
-        title_lines = _wrap_preserving_tokens(title, width=90) or [""]
+        title_lines = _wrap_with_hard_limit(title, width=90, hard_max=110) or [""]
         title_line_h = 0.015
         title_h = len(title_lines) * title_line_h + 0.004
         self._ensure_space(title_h + 0.042)
@@ -820,8 +894,15 @@ class _PDFPageBuilder:
         self.y -= title_h
 
         self._draw_table_row(headers, col_widths, is_header=True)
+        repeat_header = (headers, col_widths) if headers else None
         for idx, row in enumerate(rows):
-            self._draw_table_row(row, col_widths, is_header=False, shaded=(idx % 2 == 1))
+            self._draw_table_row(
+                row,
+                col_widths,
+                is_header=False,
+                shaded=(idx % 2 == 1),
+                repeat_header=repeat_header,
+            )
         self.y -= 0.008
 
     def _draw_table_row(
@@ -831,19 +912,31 @@ class _PDFPageBuilder:
         *,
         is_header: bool,
         shaded: bool = False,
+        repeat_header: tuple[list[str], list[float]] | None = None,
     ) -> None:
         wrapped_cells: list[list[str]] = []
         max_lines = 1
+        x_cursor = _MARGIN_LEFT
         for cell_text, frac in zip(cells, col_widths):
             max_chars = max(8, int(frac * 95))
-            lines = _wrap_preserving_tokens(str(cell_text), width=max_chars) or [""]
+            w = _CONTENT_WIDTH * frac
+            avail_pt = max(12.0, (w - 0.010) * _PAGE_WIDTH_IN * 72.0)
+            right_pt = max(12.0, (_MARGIN_RIGHT - x_cursor - 0.005) * _PAGE_WIDTH_IN * 72.0)
+            col_cap = int(avail_pt / (1.02 * 4.5))
+            right_cap = int(right_pt / (1.02 * 4.5))
+            hard_max = max(8, min(right_cap, max(48, col_cap)))
+            lines = _wrap_with_hard_limit(str(cell_text), width=max_chars, hard_max=hard_max) or [""]
             wrapped_cells.append(lines)
             if len(lines) > max_lines:
                 max_lines = len(lines)
+            x_cursor += w
 
         line_h = 0.0135
         row_h = max_lines * line_h + 0.008
-        self._ensure_space(row_h + 0.002)
+        if self.y - (row_h + 0.002) < _BOTTOM_LIMIT_Y:
+            self._new_page(is_first=False)
+            if not is_header and repeat_header is not None:
+                self._draw_table_row(repeat_header[0], repeat_header[1], is_header=True)
 
         bg_color = "#CBD5E1" if is_header else ("#F8FAFC" if shaded else "#FFFFFF")
         font_prop = self.font_bold if is_header else self.font_regular
@@ -907,31 +1000,158 @@ class _PDFPageBuilder:
             )
 
 
-_FALLBACK_GLYPH_MAP: dict[str, str] = {
-    "\u0110": "D",
-    "\u0111": "d",
-    "\u00d8": "O",
-    "\u00f8": "o",
-    "\u2013": "hyphen",
-    "\u2014": "hyphen",
-    "\u00b7": "periodcentered",
-    "\u00d7": "x",
-    "\u2264": "less",
-    "\u2265": "greater",
-    "\u2260": "equal",
-    "\u00b0": "degree",
-    "\u2026": "period",
+# Standard 14 Symbol font code points for mathematical/clinical operators (visual + ToUnicode exact).
+_SYMBOL_FONT_CODES: dict[str, int] = {
+    "\u2264": 0xA3,  # ≤ lessequal
+    "\u2265": 0xB3,  # ≥ greaterequal
+    "\u2260": 0xB9,  # ≠ notequal
+    "\u2248": 0xBB,  # ≈ approxequal
+    "\u221e": 0xA5,  # ∞ infinity
+    "\u2192": 0xAE,  # → arrowright
+    "\u2190": 0xAC,  # ← arrowleft
+    "\u00b5": 0x6D,  # µ mu
+}
+
+_WINANSI_CIRCUMFLEX_GLYPH: dict[str, str] = {
+    "A": "Acircumflex",
+    "E": "Ecircumflex",
+    "O": "Ocircumflex",
+    "a": "acircumflex",
+    "e": "ecircumflex",
+    "o": "ocircumflex",
+}
+
+_VIET_COMBINING_NAMES: dict[int, str] = {
+    0x0300: "grave",
+    0x0301: "acute",
+    0x0302: "circumflex",
+    0x0303: "tilde",
+    0x0306: "breve",
+    0x0309: "hook",
+    0x031B: "horn",
+    0x0323: "dot_below",
 }
 
 
-def _fallback_ps_glyph_name(ch: str) -> str:
-    if ch in _FALLBACK_GLYPH_MAP:
-        return _FALLBACK_GLYPH_MAP[ch]
-    decomposed = unicodedata.normalize("NFKD", ch)
-    base = "".join(c for c in decomposed if ord(c) < 128 and c.isalnum())
-    if base:
-        return base[0]
-    return "question"
+def _winansi_byte(ch: str) -> int | None:
+    if len(ch) != 1:
+        return None
+    cp = ord(ch)
+    if 0x20 <= cp <= 0x7E:
+        return cp
+    try:
+        raw = ch.encode("cp1252")
+    except UnicodeEncodeError:
+        return None
+    if len(raw) == 1 and raw[0] >= 0x80 and raw[0] not in (0x81, 0x8D, 0x8F, 0x90, 0x9D):
+        return raw[0]
+    return None
+
+
+def _vietnamese_overlay_spec(ch: str) -> tuple[str, tuple[str, ...], bool] | None:
+    """Return ``(ps_base_glyph_name, vector_marks, is_upper)`` for non-WinAnsi Vietnamese chars."""
+    if ch == "\u0110":
+        return ("D", ("bar",), True)
+    if ch == "\u0111":
+        return ("d", ("bar",), False)
+    nfd = unicodedata.normalize("NFD", ch)
+    if len(nfd) < 2:
+        return None
+    base = nfd[0]
+    if base not in "AEIOUYaeiouy":
+        return None
+    marks: list[str] = []
+    for comb in nfd[1:]:
+        name = _VIET_COMBINING_NAMES.get(ord(comb))
+        if name is None:
+            return None
+        marks.append(name)
+    is_upper = base.isupper()
+    if "circumflex" in marks and base in _WINANSI_CIRCUMFLEX_GLYPH:
+        glyph = _WINANSI_CIRCUMFLEX_GLYPH[base]
+        rem = tuple(m for m in marks if m != "circumflex")
+        return (glyph, rem, is_upper)
+    return (base, tuple(marks), is_upper)
+
+
+def _normalize_fallback_text(text: str) -> str:
+    """Keep all WinAnsi/Symbol/Vietnamese chars intact; replace unsupported codepoints with explicit ASCII."""
+    out: list[str] = []
+    for ch in text:
+        if ch in ("\t", "\r", "\n"):
+            out.append(" ")
+        elif _winansi_byte(ch) is not None or ch in _SYMBOL_FONT_CODES or _vietnamese_overlay_spec(ch) is not None:
+            out.append(ch)
+        else:
+            out.append(f"[U+{ord(ch):04X}]")
+    return "".join(out)
+
+
+def _vector_diacritic_ops(
+    cx: float,
+    by: float,
+    size: float,
+    marks: tuple[str, ...],
+    *,
+    is_upper: bool,
+    has_circumflex: bool,
+) -> list[str]:
+    """Emit crisp PDF vector strokes for Vietnamese diacritics on a 0.6*size Courier cell."""
+    if not marks:
+        return []
+    lw = max(0.45, size * 0.075)
+    top = by + (0.62 * size if is_upper else 0.48 * size)
+    mid_x = cx + 0.30 * size
+    stacked = has_circumflex or ("breve" in marks)
+    ops: list[str] = [f"q {lw:.2f} w 1 J 1 j 0 0 0 RG 0 0 0 rg"]
+    for mark in marks:
+        if mark == "bar":
+            if is_upper:
+                ops.append(f"{cx + 0.04 * size:.2f} {by + 0.31 * size:.2f} m {cx + 0.34 * size:.2f} {by + 0.31 * size:.2f} l S")
+            else:
+                ops.append(f"{cx + 0.24 * size:.2f} {by + 0.50 * size:.2f} m {cx + 0.54 * size:.2f} {by + 0.50 * size:.2f} l S")
+        elif mark == "horn":
+            ops.append(
+                f"{cx + 0.44 * size:.2f} {top - 0.06 * size:.2f} m "
+                f"{cx + 0.56 * size:.2f} {top + 0.03 * size:.2f} l "
+                f"{cx + 0.53 * size:.2f} {top + 0.12 * size:.2f} l "
+                f"{cx + 0.47 * size:.2f} {top + 0.09 * size:.2f} l S"
+            )
+        elif mark == "breve":
+            ops.append(
+                f"{mid_x - 0.12 * size:.2f} {top + 0.14 * size:.2f} m "
+                f"{mid_x:.2f} {top + 0.05 * size:.2f} l "
+                f"{mid_x + 0.12 * size:.2f} {top + 0.14 * size:.2f} l S"
+            )
+        elif mark == "acute":
+            y0 = top + (0.16 if stacked else 0.05) * size
+            x0 = mid_x + (0.05 if stacked else -0.02) * size
+            ops.append(f"{x0:.2f} {y0:.2f} m {x0 + 0.13 * size:.2f} {y0 + 0.13 * size:.2f} l S")
+        elif mark == "grave":
+            y0 = top + (0.16 if stacked else 0.05) * size
+            x0 = mid_x - (0.05 if stacked else -0.02) * size
+            ops.append(f"{x0 - 0.13 * size:.2f} {y0 + 0.13 * size:.2f} m {x0:.2f} {y0:.2f} l S")
+        elif mark == "hook":
+            dy = 0.12 * size if stacked else 0.0
+            ops.append(
+                f"{mid_x - 0.06 * size:.2f} {top + 0.21 * size + dy:.2f} m "
+                f"{mid_x + 0.06 * size:.2f} {top + 0.23 * size + dy:.2f} l "
+                f"{mid_x + 0.06 * size:.2f} {top + 0.14 * size + dy:.2f} l "
+                f"{mid_x:.2f} {top + 0.09 * size + dy:.2f} l S"
+            )
+        elif mark == "tilde":
+            dy = 0.11 * size if stacked else 0.0
+            ops.append(
+                f"{mid_x - 0.13 * size:.2f} {top + 0.11 * size + dy:.2f} m "
+                f"{mid_x - 0.04 * size:.2f} {top + 0.18 * size + dy:.2f} l "
+                f"{mid_x + 0.04 * size:.2f} {top + 0.10 * size + dy:.2f} l "
+                f"{mid_x + 0.13 * size:.2f} {top + 0.17 * size + dy:.2f} l S"
+            )
+        elif mark == "dot_below":
+            d = max(0.85, 0.10 * size)
+            ops.append(f"{mid_x - 0.5 * d:.2f} {by - 0.17 * size:.2f} {d:.2f} {d:.2f} re f")
+    ops.append("Q")
+    return ops
 
 
 def _utf16be_hex(ch: str) -> str:
@@ -973,53 +1193,33 @@ def _render_sections_pdf_pure_python(
 ) -> Path:
     """Pure-Python PDF 1.4 fallback for draft reports when matplotlib & Qt are unavailable.
 
-    Uses standard Type 1 Courier font banks with WinAnsi base encoding, ASCII-folded
-    display glyphs, and lossless 1-byte ``/ToUnicode`` CMaps so Vietnamese UTF-8 text
-    and drill protocol tables round-trip deterministically on Python 3.9+ / PythonSlicer.
+    Uses Standard-14 Courier (native WinAnsiEncoding for ASCII, ``Ø``, ``–``, ``×``, ``·``,
+    and Latin-1 accents), Standard-14 Symbol (true ``≤``, ``≥``, ``≠`` glyphs), and crisp
+    vector diacritic overlays for non-WinAnsi Vietnamese characters so visual rendering and
+    ``/ToUnicode`` text extraction match strictly within A4 page bounds.
     """
     page_w = 595.28
     page_h = 841.89
     margin_x = 34.0
+    usable_w = page_w - 2.0 * margin_x
     top_y = page_h - 42.0
     bottom_y = 46.0
 
-    # Collect structured lines: (text, is_bold, font_size)
-    doc_lines: list[tuple[str, bool, float]] = [
-        ("HỒ SƠ CA IMPLANTVN — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH", True, 10.5),
-        (REPORT_DISCLAIMER, False, 8.0),
-        (f"Mã hồ sơ: {case_id}", True, 8.5),
-        ("", False, 6.0),
-    ]
-    for section in sections:
-        doc_lines.append((str(section["title"]), True, 9.5))
-        for note in section.get("notes", ()):
-            for ln in _wrap_preserving_tokens(str(note), width=96) or [""]:
-                doc_lines.append((f"[!] {ln}", False, 8.0))
-        for item in section.get("items", ()):
-            kv_text = f"{item['label']}: {item['value']}"
-            for ln in _wrap_preserving_tokens(kv_text, width=96) or [""]:
-                doc_lines.append((ln, False, 8.0))
-        for table in section.get("tables", ()):
-            t_title = str(table.get("title") or "")
-            if t_title:
-                for ln in _wrap_preserving_tokens(t_title, width=96) or [""]:
-                    doc_lines.append((ln, True, 8.0))
-            headers = [str(h) for h in table.get("headers", ())]
-            if headers:
-                hdr_line = " | ".join(headers)
-                for ln in _wrap_preserving_tokens(hdr_line, width=104) or [""]:
-                    doc_lines.append((ln, True, 7.2))
-            for row in table.get("rows", ()):
-                row_line = " | ".join(str(c) for c in row)
-                for ln in _wrap_preserving_tokens(row_line, width=104) or [""]:
-                    doc_lines.append((ln, False, 7.2))
-        doc_lines.append(("", False, 5.0))
+    def _max_chars_for(size: float) -> int:
+        return max(20, int(usable_w // (0.60 * size)) - 2)
 
-    # Paginate into A4 pages.
+    def _fit_lines(raw_text: str, size: float) -> list[str]:
+        norm = _normalize_fallback_text(raw_text)
+        cap = _max_chars_for(size)
+        return _wrap_with_hard_limit(norm, width=cap, hard_max=cap) or [""]
+
+    # Build paginated items; tables carry repeating header_lines across page breaks.
     pages: list[list[tuple[str, bool, float, float]]] = []
     cur_page: list[tuple[str, bool, float, float]] = []
     y = top_y
-    for text, is_bold, size in doc_lines:
+
+    def _emit_line(text: str, is_bold: bool, size: float) -> None:
+        nonlocal cur_page, y
         step = size + 3.6 if text else size
         if y - step < bottom_y and cur_page:
             pages.append(cur_page)
@@ -1028,42 +1228,112 @@ def _render_sections_pdf_pure_python(
         if text:
             cur_page.append((text, is_bold, size, y))
         y -= step
+
+    def _emit_table_row(row_lines: list[tuple[str, bool, float]], header_lines: list[tuple[str, bool, float]]) -> None:
+        nonlocal cur_page, y
+        needed = sum(s + 3.6 for _t, _b, s in row_lines)
+        if y - needed < bottom_y and cur_page:
+            pages.append(cur_page)
+            cur_page = []
+            y = top_y
+            for h_text, h_bold, h_size in header_lines:
+                _emit_line(h_text, h_bold, h_size)
+        for r_text, r_bold, r_size in row_lines:
+            _emit_line(r_text, r_bold, r_size)
+
+    for text, is_bold, size in (
+        ("HỒ SƠ CA IMPLANTVN — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH", True, 10.5),
+        (REPORT_DISCLAIMER, False, 8.0),
+        (f"Mã hồ sơ: {case_id}", True, 8.5),
+    ):
+        for ln in _fit_lines(text, size):
+            _emit_line(ln, is_bold, size)
+    _emit_line("", False, 6.0)
+
+    for section in sections:
+        for ln in _fit_lines(str(section["title"]), 9.5):
+            _emit_line(ln, True, 9.5)
+        for note in section.get("notes", ()):
+            for ln in _fit_lines(f"[!] {note}", 8.0):
+                _emit_line(ln, False, 8.0)
+        for item in section.get("items", ()):
+            for ln in _fit_lines(f"{item['label']}: {item['value']}", 8.0):
+                _emit_line(ln, False, 8.0)
+        for table in section.get("tables", ()):
+            t_title = str(table.get("title") or "")
+            if t_title:
+                for ln in _fit_lines(t_title, 8.0):
+                    _emit_line(ln, True, 8.0)
+            headers = [str(h) for h in table.get("headers", ())]
+            header_lines: list[tuple[str, bool, float]] = []
+            if headers:
+                for ln in _fit_lines(" | ".join(headers), 7.2):
+                    header_lines.append((ln, True, 7.2))
+                # Keep at least header + 1st row together if possible.
+                hdr_h = sum(s + 3.6 for _t, _b, s in header_lines) + (7.2 + 3.6)
+                if y - hdr_h < bottom_y and cur_page:
+                    pages.append(cur_page)
+                    cur_page = []
+                    y = top_y
+                for h_text, h_bold, h_size in header_lines:
+                    _emit_line(h_text, h_bold, h_size)
+            for row in table.get("rows", ()):
+                row_lines = [(ln, False, 7.2) for ln in _fit_lines(" | ".join(str(c) for c in row), 7.2)]
+                _emit_table_row(row_lines, header_lines)
+        _emit_line("", False, 5.0)
+
     if cur_page or not pages:
         pages.append(cur_page)
 
     total_pages = len(pages)
     for idx, page in enumerate(pages, start=1):
-        footer = f"ImplantVN | {case_id} | Không dùng điều trị thật | Trang {idx}/{total_pages}"
+        footer = _fit_lines(
+            f"ImplantVN | {case_id} | Không dùng điều trị thật | Trang {idx}/{total_pages}",
+            7.5,
+        )[0]
         page.append((footer, False, 7.5, 24.0))
 
-    # Build character -> (bank_idx, byte_code) mapping.
-    # Bank 0 holds printable ASCII 0x20..0x7E plus first 126 non-ASCII chars (0x80..0xFD).
-    # Additional banks handle >126 distinct non-ASCII chars if ever needed.
-    banks: list[dict[int, str]] = [{c: chr(c) for c in range(0x20, 0x7F)}]
-    char_map: dict[str, tuple[int, int]] = {chr(c): (0, c) for c in range(0x20, 0x7F)}
-    next_slot = 0x80
+    # Font bank 0 = native WinAnsiEncoding Courier (ASCII + Ø, –, ×, ·, À, Ô, ...).
+    # Font banks >= 1 = Courier with /Differences for non-WinAnsi Vietnamese base glyphs + vector marks.
+    # Symbol font ("SYM") = Standard-14 Symbol for ≤, ≥, ≠, ≈, ∞, →, ←, µ.
+    winansi_cmap: dict[int, str] = {c: chr(c) for c in range(0x20, 0x7F)}
+    symbol_cmap: dict[int, str] = {}
+    viet_banks: list[dict[int, tuple[str, str]]] = []  # code -> (original_ch, ps_glyph_name)
+    viet_map: dict[str, tuple[int, int, tuple[str, ...], bool, bool]] = {}  # ch -> (bank_idx, code, marks, upper, has_circ)
+    next_viet_slot = 0x80
 
-    def _code_for(ch: str) -> tuple[int, int]:
-        nonlocal next_slot
-        if ch in ("\t", "\r", "\n"):
-            ch = " "
-        hit = char_map.get(ch)
+    def _register_char(ch: str) -> tuple[str, int, tuple[str, ...], bool, bool]:
+        nonlocal next_viet_slot
+        wb = _winansi_byte(ch)
+        if wb is not None:
+            winansi_cmap[wb] = ch
+            return ("WIN", wb, (), False, False)
+        sym = _SYMBOL_FONT_CODES.get(ch)
+        if sym is not None:
+            symbol_cmap[sym] = ch
+            return ("SYM", sym, (), False, False)
+        hit = viet_map.get(ch)
         if hit is not None:
-            return hit
-        if next_slot > 0xFD:
-            banks.append({c: chr(c) for c in range(0x20, 0x7F)})
-            next_slot = 0x80
-        bank_idx = len(banks) - 1
-        code = next_slot
-        next_slot += 1
-        banks[bank_idx][code] = ch
-        char_map[ch] = (bank_idx, code)
-        return bank_idx, code
+            bidx, code, marks, is_upper, has_circ = hit
+            return (f"V{bidx}", code, marks, is_upper, has_circ)
+        spec = _vietnamese_overlay_spec(ch)
+        assert spec is not None, f"Unexpected unnormalized fallback char: {ch!r}"
+        ps_glyph, marks, is_upper = spec
+        has_circ = ps_glyph.endswith("circumflex")
+        if not viet_banks or next_viet_slot > 0xFD:
+            viet_banks.append({})
+            next_viet_slot = 0x80
+        bidx = len(viet_banks) - 1
+        code = next_viet_slot
+        next_viet_slot += 1
+        viet_banks[bidx][code] = (ch, ps_glyph)
+        viet_map[ch] = (bidx, code, marks, is_upper, has_circ)
+        return (f"V{bidx}", code, marks, is_upper, has_circ)
 
     for page in pages:
         for text, _bold, _size, _y in page:
             for ch in text:
-                _code_for(ch)
+                _register_char(ch)
 
     # Assemble PDF objects.
     objects: list[bytes] = []
@@ -1072,8 +1342,8 @@ def _render_sections_pdf_pure_python(
         objects.append(payload)
         return len(objects)
 
-    catalog_id = _add_obj(b"")  # placeholder 1
-    pages_id = _add_obj(b"")  # placeholder 2
+    catalog_id = _add_obj(b"")  # 1
+    pages_id = _add_obj(b"")  # 2
     title_hex = f"Hồ sơ ca ImplantVN — {case_id}".encode("utf-16-be").hex().upper()
     subject_hex = REPORT_DISCLAIMER.encode("utf-16-be").hex().upper()
     info_id = _add_obj(
@@ -1085,57 +1355,97 @@ def _render_sections_pdf_pure_python(
     )
 
     font_resources: dict[str, int] = {}
-    font_key_map: dict[tuple[int, bool], str] = {}
+    font_key_map: dict[tuple[str, bool], str] = {}
     font_counter = 0
-    for bank_idx, code_to_char in enumerate(banks):
-        cmap_bytes = _build_tounicode_cmap_1byte(code_to_char)
-        cmap_compressed = zlib.compress(cmap_bytes)
-        tounicode_id = _add_obj(
-            f"<< /Filter /FlateDecode /Length {len(cmap_compressed)} >>\nstream\n".encode("ascii")
-            + cmap_compressed
+
+    def _add_tounicode(mapping: dict[int, str]) -> int:
+        cmap_comp = zlib.compress(_build_tounicode_cmap_1byte(mapping))
+        return _add_obj(
+            f"<< /Filter /FlateDecode /Length {len(cmap_comp)} >>\nstream\n".encode("ascii")
+            + cmap_comp
             + b"\nendstream"
         )
-        diffs = " ".join(
-            f"/{_fallback_ps_glyph_name(code_to_char[code])}"
-            for code in sorted(code_to_char)
-            if code >= 0x80
+
+    # Bank 0: pure WinAnsi Courier regular & bold.
+    win_tu_id = _add_tounicode(winansi_cmap)
+    for is_bold, base_font in ((False, "Courier"), (True, "Courier-Bold")):
+        font_counter += 1
+        fn = f"F{font_counter}"
+        fid = _add_obj(
+            (
+                f"<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} "
+                f"/Encoding /WinAnsiEncoding /ToUnicode {win_tu_id} 0 R >>"
+            ).encode("ascii")
         )
-        enc_dict = (
-            f"<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [128 {diffs}] >>"
-            if diffs
-            else "<< /Type /Encoding /BaseEncoding /WinAnsiEncoding >>"
+        font_resources[fn] = fid
+        font_key_map[("WIN", is_bold)] = fn
+
+    # Standard-14 Symbol font (only if used).
+    if symbol_cmap:
+        sym_tu_id = _add_tounicode(symbol_cmap)
+        font_counter += 1
+        fn = f"F{font_counter}"
+        fid = _add_obj(
+            f"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /ToUnicode {sym_tu_id} 0 R >>".encode("ascii")
         )
-        enc_id = _add_obj(enc_dict.encode("ascii"))
+        font_resources[fn] = fid
+        font_key_map[("SYM", False)] = fn
+        font_key_map[("SYM", True)] = fn
+
+    # Vietnamese overlay banks (Courier + WinAnsi base + /Differences for base glyph names).
+    for bidx, entries in enumerate(viet_banks):
+        tu_map = {code: orig_ch for code, (orig_ch, _glyph) in entries.items()}
+        tu_id = _add_tounicode(tu_map)
+        diffs = " ".join(f"/{entries[code][1]}" for code in sorted(entries))
+        enc_id = _add_obj(
+            f"<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [128 {diffs}] >>".encode("ascii")
+        )
         for is_bold, base_font in ((False, "Courier"), (True, "Courier-Bold")):
             font_counter += 1
-            fname = f"F{font_counter}"
+            fn = f"F{font_counter}"
             fid = _add_obj(
                 (
                     f"<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} "
-                    f"/Encoding {enc_id} 0 R /ToUnicode {tounicode_id} 0 R >>"
+                    f"/Encoding {enc_id} 0 R /ToUnicode {tu_id} 0 R >>"
                 ).encode("ascii")
             )
-            font_resources[fname] = fid
-            font_key_map[(bank_idx, is_bold)] = fname
+            font_resources[fn] = fid
+            font_key_map[(f"V{bidx}", is_bold)] = fn
 
     font_dict_str = " ".join(f"/{fn} {oid} 0 R" for fn, oid in font_resources.items())
     page_ids: list[int] = []
     for page in pages:
         ops: list[str] = []
         for text, is_bold, size, pos_y in page:
-            runs: list[tuple[str, list[int]]] = []
+            cell_w = 0.60 * size
+            runs: list[tuple[str, float, list[int]]] = []
+            diacritic_ops: list[str] = []
+            cursor_x = margin_x
             for ch in text:
-                bidx, code = _code_for(ch)
-                fn = font_key_map[(bidx, is_bold)]
-                if runs and runs[-1][0] == fn:
-                    runs[-1][1].append(code)
+                kind, code, marks, is_upper, has_circ = _register_char(ch)
+                fn = font_key_map[(kind, is_bold)]
+                if kind == "SYM":
+                    # Position Symbol glyph explicitly on the 0.60*size grid.
+                    runs.append((fn, cursor_x, [code]))
+                elif runs and runs[-1][0] == fn and kind != "SYM" and (
+                    runs[-1][1] + len(runs[-1][2]) * cell_w - cursor_x
+                ) ** 2 < 1e-6:
+                    runs[-1][2].append(code)
                 else:
-                    runs.append((fn, [code]))
-            ops.append(f"BT 1 0 0 1 {margin_x:.2f} {pos_y:.2f} Tm")
-            for fn, codes in runs:
+                    runs.append((fn, cursor_x, [code]))
+                if marks:
+                    diacritic_ops.extend(
+                        _vector_diacritic_ops(
+                            cursor_x, pos_y, size, marks, is_upper=is_upper, has_circumflex=has_circ
+                        )
+                    )
+                cursor_x += cell_w
+            ops.append("BT")
+            for fn, run_x, codes in runs:
                 hex_str = "".join(f"{c:02X}" for c in codes)
-                ops.append(f"/{fn} {size:.2f} Tf <{hex_str}> Tj")
+                ops.append(f"1 0 0 1 {run_x:.2f} {pos_y:.2f} Tm /{fn} {size:.2f} Tf <{hex_str}> Tj")
             ops.append("ET")
+            ops.extend(diacritic_ops)
         stream_raw = ("\n".join(ops) + "\n").encode("ascii")
         stream_comp = zlib.compress(stream_raw)
         content_id = _add_obj(

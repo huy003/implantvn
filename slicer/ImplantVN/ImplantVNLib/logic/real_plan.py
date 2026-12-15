@@ -86,10 +86,40 @@ def _require_export(session: Any, actor: str, what: str) -> EditPose:
     return pose
 
 
-def _validate_sequence_for_pose(pose: EditPose, sequence: Any) -> Optional[str]:
-    """Check detached ``DrillingSequence`` against *pose* (CBCT_LPS, mm). Return error or None."""
-    import numpy as np
+def _plan_matches_pose(pose: EditPose, plan: Any, *, allow_uncataloged_pose: bool = False) -> Optional[str]:
+    """Compare *plan* against *pose* using ``EditPose.same_as`` Euclidean tolerances."""
+    from .implant_edit import PlacementEditError
 
+    try:
+        plan_pose = EditPose.from_pose(plan)
+    except (AttributeError, TypeError, ValueError, PlacementEditError):
+        return "Kế hoạch bảng khoan không hợp lệ"
+    if not allow_uncataloged_pose:
+        if not isinstance(pose.catalog_ref, str) or not pose.catalog_ref.strip():
+            return "Vị trí implant thiếu mã catalog_ref đã xác thực"
+        if not pose.same_as(plan_pose):
+            if pose.catalog_ref != plan_pose.catalog_ref:
+                return "Trình tự khoan không khớp mã catalog_ref"
+            return "Trình tự khoan không khớp vị trí, trục hoặc kích thước implant"
+        return None
+    if pose.catalog_ref is not None:
+        if not pose.same_as(plan_pose):
+            if pose.catalog_ref != plan_pose.catalog_ref:
+                return "Trình tự khoan không khớp mã catalog_ref"
+            return "Trình tự khoan không khớp vị trí, trục hoặc kích thước implant"
+        return None
+    if not pose.replaced(catalog_ref=plan_pose.catalog_ref).same_as(plan_pose):
+        return "Trình tự khoan không khớp vị trí, trục hoặc kích thước implant"
+    return None
+
+
+def _validate_sequence_for_pose(
+    pose: EditPose,
+    sequence: Any,
+    *,
+    allow_uncataloged_pose: bool = False,
+) -> Optional[str]:
+    """Check detached ``DrillingSequence`` against *pose* (CBCT_LPS, mm). Return error or None."""
     from ivn.guide import GuideError
     from ivn.report_data import build_drill_protocol_table
 
@@ -97,18 +127,66 @@ def _validate_sequence_for_pose(pose: EditPose, sequence: Any) -> Optional[str]:
         build_drill_protocol_table(sequence)
     except (GuideError, TypeError, ValueError) as exc:
         return str(exc)
-    plan = sequence.plan
-    if (
-        abs(float(plan.diameter_mm) - float(pose.diameter_mm)) > 1e-9
-        or abs(float(plan.length_mm) - float(pose.length_mm)) > 1e-9
-    ):
-        return "Trình tự khoan không khớp kích thước implant (Ø/L)"
-    if not np.allclose(plan.platform_lps, pose.platform_lps, atol=1e-6, rtol=0.0):
-        return "Trình tự khoan không khớp tọa độ platform_lps"
-    if not np.allclose(plan.axis_lps, pose.axis_lps, atol=1e-7, rtol=0.0):
-        return "Trình tự khoan không khớp trục axis_lps"
-    if pose.catalog_ref is not None and plan.catalog_ref != pose.catalog_ref:
-        return "Trình tự khoan không khớp mã catalog_ref"
+    err = _plan_matches_pose(pose, sequence.plan, allow_uncataloged_pose=allow_uncataloged_pose)
+    if err is not None:
+        return err
+    if sequence.kit.implant_ref != sequence.plan.catalog_ref:
+        return "Trình tự khoan không khớp mã implant của bộ kit"
+    return None
+
+
+def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
+    """Verify *pose* and *sequence* against the clinic's non-simulated real implant catalog."""
+    from ivn.report_data import is_simulated_kit
+
+    from .real_unlock import DEFAULT_CATALOG_NAME, ENV_CATALOG_FILE, real_catalog_status, resolve_side_file
+
+    kit = getattr(sequence, "kit", None)
+    if kit is None or is_simulated_kit(kit):
+        return "Bộ khoan mô phỏng / synthetic bị cấm trong báo cáo chính thức"
+    for field_name in ("source", "catalog_version", "sleeve_ref"):
+        val = getattr(kit, field_name, None)
+        if not isinstance(val, str) or not val.strip() or val.strip().lower() in ("unknown", "none", "n/a"):
+            return f"Bộ khoan thiếu thông tin nguồn gốc xác thực ({field_name})"
+    if not isinstance(pose.catalog_ref, str) or not pose.catalog_ref.strip():
+        return "Vị trí implant thiếu mã catalog_ref thuộc catalog thật"
+    cat_items, cat_err = real_catalog_status()
+    if cat_err or not cat_items:
+        return f"Thiếu catalog implant thật hợp lệ ({cat_err or 'rỗng'})"
+    matched = next(
+        (
+            item
+            for item in cat_items
+            if str(getattr(item, "ref", "")) == pose.catalog_ref
+            and abs(float(item.diameter_mm) - float(pose.diameter_mm)) <= 1e-9
+            and abs(float(item.length_mm) - float(pose.length_mm)) <= 1e-9
+        ),
+        None,
+    )
+    if matched is None:
+        return "Mã và kích thước implant không khớp mục nào trong catalog thật của ca"
+    if sequence.kit.implant_ref != pose.catalog_ref or sequence.plan.catalog_ref != pose.catalog_ref:
+        return "Trình tự khoan không khớp mã implant trong catalog thật"
+    cat_path = resolve_side_file(ENV_CATALOG_FILE, DEFAULT_CATALOG_NAME, "catalogs")
+    if cat_path.is_file():
+        try:
+            from ivn.catalog import load_catalog_metadata
+
+            meta = load_catalog_metadata(cat_path)
+        except Exception:  # noqa: BLE001
+            return "Không đọc được metadata catalog implant thật của ca"
+        meta_ver = meta.get("catalog_version") or meta.get("version")
+        if isinstance(meta_ver, str) and meta_ver.strip() and kit.catalog_version != meta_ver.strip():
+            return "Phiên bản bộ khoan không khớp catalog_version của catalog thật"
+        meta_comps = meta.get("components")
+        if isinstance(meta_comps, list) and meta_comps:
+            sleeve_refs = {
+                str(c.get("ref") or c.get("catalog_ref") or "").strip()
+                for c in meta_comps
+                if isinstance(c, dict) and c.get("component") == "sleeve"
+            }
+            if sleeve_refs and kit.sleeve_ref not in sleeve_refs:
+                return "Mã sleeve bộ khoan không khớp catalog thật của ca"
     return None
 
 
@@ -123,9 +201,13 @@ def build_real_report_sections(
     drill_protocol_status_code: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     from ivn.report_data import (
+        DRILL_CODE_CONFLICT,
         DRILL_CODE_INVALID_KIT,
         DRILL_CODE_MISSING_KIT,
+        DRILL_CODE_POSE_MISMATCH,
+        DRILL_CODE_SIMULATED_FORBIDDEN,
         build_drill_protocol_section,
+        is_simulated_kit,
     )
 
     from .real_unlock import price_list_status, real_catalog_status
@@ -138,36 +220,52 @@ def build_real_report_sections(
         if drill_protocol_blocked_reason is not None or drill_protocol_status_code is not None:
             drill_section = build_drill_protocol_section(
                 None,
-                blocked_reason=drill_protocol_blocked_reason or "Trạng thái bộ khoan mâu thuẫn.",
-                status_code=drill_protocol_status_code or DRILL_CODE_INVALID_KIT,
-                title="6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED)",
+                status_code=DRILL_CODE_CONFLICT,
+                title=f"6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED · {DRILL_CODE_CONFLICT})",
+                site_fdi=session.real_fdi_confirmed,
+            )
+        elif is_simulated_kit(getattr(drilling_sequence, "kit", None)):
+            drill_section = build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_SIMULATED_FORBIDDEN,
+                title=f"6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED · {DRILL_CODE_SIMULATED_FORBIDDEN})",
                 site_fdi=session.real_fdi_confirmed,
             )
         else:
-            err = _validate_sequence_for_pose(pose, drilling_sequence)
+            err = _validate_sequence_for_pose(pose, drilling_sequence, allow_uncataloged_pose=False)
             if err is not None:
+                code = (
+                    DRILL_CODE_POSE_MISMATCH
+                    if ("vị trí" in err or "catalog_ref" in err)
+                    else DRILL_CODE_INVALID_KIT
+                )
                 drill_section = build_drill_protocol_section(
                     None,
-                    blocked_reason=err,
-                    status_code=DRILL_CODE_INVALID_KIT,
-                    title="6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED)",
+                    status_code=code,
+                    title=f"6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED · {code})",
                     site_fdi=session.real_fdi_confirmed,
                 )
             else:
-                drill_section = build_drill_protocol_section(
-                    drilling_sequence,
-                    title="6. Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)",
-                    site_fdi=session.real_fdi_confirmed,
-                )
+                cat_err = _verify_real_catalog_match(pose, drilling_sequence)
+                if cat_err is not None:
+                    drill_section = build_drill_protocol_section(
+                        None,
+                        status_code=DRILL_CODE_INVALID_KIT,
+                        title=f"6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED · {DRILL_CODE_INVALID_KIT})",
+                        site_fdi=session.real_fdi_confirmed,
+                    )
+                else:
+                    drill_section = build_drill_protocol_section(
+                        drilling_sequence,
+                        title="6. Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)",
+                        site_fdi=session.real_fdi_confirmed,
+                    )
     else:
+        code = drill_protocol_status_code or DRILL_CODE_MISSING_KIT
         drill_section = build_drill_protocol_section(
             None,
-            blocked_reason=(
-                drill_protocol_blocked_reason
-                or "Chưa có bộ khoan (kit/catalog) hãng xác thực cho ca thật; không sinh bước khoan."
-            ),
-            status_code=drill_protocol_status_code or DRILL_CODE_MISSING_KIT,
-            title="6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED)",
+            status_code=code,
+            title=f"6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED · {code})",
             site_fdi=session.real_fdi_confirmed,
         )
     sections: List[Dict[str, Any]] = [
@@ -204,6 +302,23 @@ def export_real_report(
     drilling_sequence: Any = None,
 ) -> Path:
     pose = _require_export(session, actor, "báo cáo PDF")
+    from ivn.report_data import DRILL_STATUS_BLOCKED, is_simulated_kit
+
+    if drilling_sequence is None:
+        raise WorkflowGateError(
+            "Không xuất báo cáo chính thức khi thiếu trình tự khoan từ bộ kit hãng đã đối chiếu (MISSING_KIT)"
+        )
+    if is_simulated_kit(getattr(drilling_sequence, "kit", None)):
+        raise WorkflowGateError(
+            "Từ chối xuất báo cáo chính thức với bộ khoan mô phỏng / synthetic (SIMULATED_KIT_FORBIDDEN)"
+        )
+    seq_err = _validate_sequence_for_pose(pose, drilling_sequence, allow_uncataloged_pose=False)
+    if seq_err is not None:
+        raise WorkflowGateError(f"Trình tự khoan không hợp lệ cho báo cáo chính thức: {seq_err}")
+    cat_err = _verify_real_catalog_match(pose, drilling_sequence)
+    if cat_err is not None:
+        raise WorkflowGateError(f"Không đối chiếu được bảng khoan với catalog thật của ca: {cat_err}")
+
     from ivn.report_pdf import render_sections_pdf
 
     ctx, _p, report = evaluate_current(session)
@@ -214,6 +329,15 @@ def export_real_report(
         session.approved_values(),
         drilling_sequence=drilling_sequence,
     )
+    drill_sec = next((s for s in sections if s.get("id") == "drill_protocol"), None)
+    if (
+        drill_sec is None
+        or drill_sec.get("blocked")
+        or drill_sec.get("status") == DRILL_STATUS_BLOCKED
+        or drill_sec.get("status_code") == "SIMULATED_KIT"
+        or not drill_sec.get("tables")
+    ):
+        raise WorkflowGateError("Mục bảng trình tự khoan bị chặn: từ chối ghi báo cáo chính thức")
     return render_sections_pdf(sections, session.demo_bundle.case_id, Path(dest_dir) / f"report_{session.demo_bundle.case_key}_APPROVED_VALUES.pdf")
 
 

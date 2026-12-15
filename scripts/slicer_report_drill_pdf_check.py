@@ -81,6 +81,12 @@ def _verify_draft_pdf(pdf_path: Path, bundle, *, expect_blocked: bool = False) -
         assert marker in flat, f"Missing marker {marker!r} in {pdf_path}"
     if expect_blocked:
         assert "BLOCKED" in flat and "MISSING_KIT" in flat, f"Expected BLOCKED/MISSING_KIT in {pdf_path}"
+        assert "Bảng trình tự mũi khoan phẫu thuật (BLOCKED · MISSING_KIT)" in flat, (
+            f"Blocked drill section heading missing in {pdf_path}"
+        )
+        assert "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED" not in flat, (
+            f"Blocked drill section heading still shows ESTIMATED in {pdf_path}"
+        )
         for fabricated in ("sim-P", "sim-T", "sim-F", "17.0 mm / 17.5 mm"):
             assert fabricated not in flat, f"Unexpected fabricated token {fabricated!r} in blocked PDF"
     else:
