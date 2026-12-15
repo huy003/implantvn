@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy.ndimage import map_coordinates
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import pdist
 from scipy.spatial.transform import Rotation
 
 from ivn import frames, reg
@@ -22,6 +23,10 @@ from ivn.reg import RegistrationError
 # Numerical tolerances in IOS space and on the dimensionless rotation block.
 COINCIDENT_MM = 1e-6
 _SE3_TOL = 1e-9
+# V2-44 coarse seed checks only. A single edge is noisier than the global
+# Umeyama estimate. Neither tolerance applies to a pose or to clinical QC.
+_MAX_SEED_SCALE_DEVIATION = 0.025
+_MAX_SEED_EDGE_DEVIATION = 0.03
 # A square six-equation fit can interpolate every sample even at a wrong pose.
 MIN_IOS_POINTS = 7
 
@@ -89,6 +94,8 @@ def _pairs(ios, lps, name, minimum):
     dst = _points(lps, f"{name}_lps_mm", minimum)
     if src.shape != dst.shape:
         raise RegistrationError(f"Unpaired {name} landmarks")
+    if not distinct_point_mask(src).all() or not distinct_point_mask(dst).all():
+        raise RegistrationError(f"Duplicate {name} landmarks")
     order = np.lexsort(src.T)
     return src[order], dst[order]
 
@@ -111,10 +118,16 @@ def _initial(pose, ios, lps, min_spread):
         return _rigid(_array(pose, "init_T_lps_from_ios"))
     src, dst = _pairs(ios, lps, "init", 3)
     det, scale, spread = reg._analyze_landmarks(src, dst)
-    if (not np.isfinite(det) or det <= 0 or scale is None or abs(scale - 1.) > _SE3_TOL
+    if (not np.isfinite(det) or det <= 0 or scale is None
+            or max(scale, 1. / scale) > 1. + _MAX_SEED_SCALE_DEVIATION
             or spread < min_spread
             or np.linalg.matrix_rank((src - src.mean(0)).T @ (dst - dst.mean(0))) < 2):
         raise RegistrationError("Degenerate, scaled or reflected landmark seed")
+    # Opposing stretches can cancel in the global estimate. Compare every
+    # corresponding edge in both directions before projecting onto SE(3).
+    ratios = pdist(dst) / pdist(src)
+    if not np.all(np.maximum(ratios, 1. / ratios) <= 1. + _MAX_SEED_EDGE_DEVIATION):
+        raise RegistrationError("Distorted landmark seed")
     return _rigid(reg._kabsch_se3(src, dst))
 
 

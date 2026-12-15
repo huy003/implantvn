@@ -6,7 +6,9 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -268,6 +270,35 @@ def _stage(path: Path, payload: bytes, suffix: str = ".tmp") -> Path:
         raise
 
 
+def _make_writable(path: Path) -> int | None:
+    """Clear a copied read-only bit on Windows without following backup links."""
+    try:
+        mode = path.lstat().st_mode
+        if stat.S_ISREG(mode) and not mode & stat.S_IWUSR:
+            os.chmod(path, 0o600)
+            return stat.S_IMODE(mode)
+    except OSError:
+        # Still attempt the actual rename/unlink (e.g. on POSIX).
+        pass
+    return None
+
+
+def _restore_backup(backup: Path, path: Path) -> None:
+    original_mode = _make_writable(backup)
+    published_mode = _make_writable(path)
+    try:
+        os.replace(backup, path)
+    except BaseException:
+        # Keep the backup for recovery and preserve the rollback exception.
+        for file, mode in ((backup, original_mode), (path, published_mode)):
+            if mode is not None:
+                with suppress(OSError):
+                    os.chmod(file, mode)
+        raise
+    if original_mode is not None:
+        os.chmod(path, original_mode)
+
+
 def _write_files(pending: list[tuple[Path, dict]]) -> list[Path]:
     staged = {}
     backups = {}
@@ -297,10 +328,12 @@ def _write_files(pending: list[tuple[Path, dict]]) -> list[Path]:
             if backup is None:
                 path.unlink(missing_ok=True)
             else:
-                os.replace(backup, path)
+                _restore_backup(backup, path)
         raise
     finally:
         for tmp in (*staged.values(), *backups.values()):
+            if tmp.suffix == ".bak":
+                _make_writable(tmp)
             tmp.unlink(missing_ok=True)
 
 

@@ -1,20 +1,20 @@
-# V2-44 · team/V2-44 từ 112f7aa · 4 mục P2
-V215 P2-3 dùng _is_ai trước mọi chuyển trạng thái của bác sĩ, kiểm thêm chữ hoa thường xen kẽ và hậu tố số. V216 P2-1 ghi tạm cùng thư mục, fsync, sao lưu và hoàn tác nếu lần thay thứ hai lỗi. Không bảo đảm cách ly người đọc đồng thời hay mất điện giữa hai lần đổi tên.
-V223 P2-2 kiểm SE(3) với ‖RᵀR−I‖F ≤ 1e-9, det > 0 và scale cặp mốc trước Kabsch. Cần ≥7 mẫu phân biệt cho hệ dư 6 bậc tự do. V236 P2-1 loại HELD-OUT theo khoảng cách Euclid ≤1e-6 mm trước lấy mẫu, ICP và P2V. Giữ G1–G3.
-BSR_READ: /Users/dinhphuhuy/Desktop/blue/x/kb/findings/R_D_bspcad_L3.md §3 và x/tech/functions.sqlite BlueSkyPlan.exe!0x140ed9ab0, !0x140eda090, !0x140b6f860. Đối chiếu x/tools/output/BlueSkyPlan_Anatomy/snippets/texts/BlueSkyPlan4_wizard.xml với 01_Original_Archive-004.7z → BlueSkyPlan/BlueSkyPlan4/wizard.xml.
-OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py L218–223,611–619,756–764 và /Users/dinhphuhuy/Desktop/implant/opensource/Dental-CBCT-Viewer/src/core/registration.ts L108–151,242–263.
-BSR_VS_OSS: Giữ tư thế cứng 6-DOF của BSR, kiểm định thức, đối chiếu cách AREG kiểm chiều quay qua SVD. Dùng cKDTree của SciPy như AREG để kiểm bán kính, không thay bộ giải hay ngưỡng QC.
-GENERALIZATION: Phantom 15% ngoại lai, seed 41/44/51, 1000 → 1600 điểm gồm bản lặp, lệch 5e-7 mm và hoán vị. TRE (mm) 0.006507605905264267 / 0.003932779831405661 / 0.0036930314507946545.
-| Phép thử | Đáp án giải tích | Đo được |
+# V2-44 · team/V2-44 · sửa P1-1, P1-2, P2-2, P2-3 sau AUDIT_V244 tại 35991d2
+P1-1/P2-2 giữ ‖RᵀR−I‖F ≤ 1e-9, det > 0 cho SE(3). Khởi tạo P2V kiểm max(s,1/s)−1 ≤ 2,5% toàn cục và ≤ 3% từng cạnh. Loại mốc trùng ≤ 1e-6 mm ở một trong hai tập. Giữ G1–G3 và cách loại HELD-OUT.
+P1-2 dùng NFKC, bỏ Cf, tách dấu và CamelCase trước casefold, kiểm từng từ trước và sau khi bỏ số cuối. Ngoại lệ đúng token Claudette vì _is_ai dùng tiền tố claude. Giữ kiểm các token còn lại. P2-1 ngoài phạm vi, giữ nguyên review.py và decision/model.py.
+P2-3 gỡ cờ chỉ đọc tệp thường trước khi dọn .bak và hoàn tác. Khôi phục quyền gốc, giữ bản sao nếu hoàn tác lỗi, không chmod đích symlink. Mỗi lần đổi tên nguyên tử, không bảo đảm khi mất điện giữa hai lần ghi.
+BSR_READ: /Users/dinhphuhuy/Desktop/blue/x/kb/findings/R_B_verification.md mục 12 và R_D_bspcad_L3.md §3, x/tech/functions.sqlite BlueSkyPlan.exe!0x141a2cf60, 0x140b888c0, 0x140ed9ab0, 0x140e20a10. x/tools/output/BlueSkyPlan_Anatomy/snippets/texts/BlueSkyPlan4_wizard.xml và 01_Original_Archive-004.7z → BlueSkyPlan/BlueSkyPlan4/wizard.xml.
+OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/SlicerAutomatedDentalTools/AREG_IOSCBCT/AREG_IOSCBCT.py L203–223,611–619 và /Users/dinhphuhuy/Desktop/implant/opensource/Dental-CBCT-Viewer/src/core/registration.ts L108–167.
+BSR_VS_OSS: Giữ khớp cứng 6 bậc tự do và so cạnh như BSR. Với mốc đã ghép dùng tỷ lệ đối xứng V2-44 thay dung sai d² RANSAC. Giữ Kabsch/SVD và kiểm hạng, chiều quay theo AREG. Không dùng RMS FIT thay cho TRE.
+GENERALIZATION: Phantom seed 44, 15% ngoại lai, nhiễu 1e-6 đến 1e-2 mm. So hai chiều, thử mốc lặp, phản chiếu, phi hữu hạn, lỗi ghi/hoàn tác và quyền 0o444 mô phỏng trên macOS.
+| Phép thử | Đáp án | Đo được |
 |---|---|---|
-| max ΔT và Δ(JᵀWJ) sau khử trùng | 0 | 0.0 cả ba seed |
-| 6×20 mẫu ở 0, 5e-7, 1e-6 mm | 6 mẫu, chặn | chặn trước _spread |
-| scale 1.2, det −1, NaN, Inf | loại | RegistrationError tại _initial |
-REAL_CASES: LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1, Slicer 5.8.1 Qt/MRML và PythonSlicer scripts/slicer_reg_fit_bite_check.py PASS real_lower và real_upper, FIT 4/4, HELD-OUT 2/2. Cả hai vẫn chặn duyệt do thiếu độ phủ, số răng tham chiếu và ổn định.
-real_lower TRE (RMS) 0.451601 mm, FIT RMS 0.246102 mm, surface RMS 0.417202 mm. real_upper TRE (RMS) 0.397134 mm, FIT RMS 0.497619 mm, surface RMS 0.400046 mm.
-Slicer 5.8.1 scripts/slicer_reg_drag_check.py PASS, graph unchanged. real_lower Relative TRE 0.696112 -> 0.049571 mm, P2V RMS 0.345374 mm. real_upper Relative TRE 0.853818 -> 0.093154 mm, P2V RMS 0.316796 mm. Mốc tham chiếu ESTIMATED.
-PythonSlicer 3.9.10 độc lập thiếu slicer.modules.implantvn cho script kéo Qt. Probe trực tiếp trên cả hai ca với JSON lệch 5e-7 mm → ICP leakage IOS/CBCT=[(0, 0)], P2V leakage=0 n=4000 identical_sample_and_pose=True.
-PYTHONPATH="$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1. .venv, PythonSlicer và Slicer nạp /Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/V2-44/ivn/__init__.py.
-pytest -q -n 1 trên 8 tệp yêu cầu → 576 passed, 1 skipped in 23.98s. .venv thiếu vtk, chạy bù test_vtk_cbct_surface_preserves_ijk_to_lps_affine bằng PythonSlicer → PYTHON_SLICER_VTK_TEST_PASS.
-check_portability.py → OK: 0 portability violations found. check_windows_readiness.py ivn slicer scripts → Windows readiness: 255 files, 0 findings (advisory). check_wp_gate.py --wp V2-44 --base main OK.
-Chờ kiểm chéo độc lập, máy trạm Windows và nghiệm thu lâm sàng.
+| Tỷ lệ 1,0249/1,0251 và cạnh 1,0299/1,0301, cả nghịch đảo | nhận / loại | đúng cả 4 trường hợp |
+| 0,95/1,05 và diag(1.5, 0.5, 1.0) với s = 1 | loại | 3/3 bị chặn |
+| 66 biến thể gồm 32 chuỗi lọt đã nêu và 27 tên bác sĩ | 66 bị chặn, 0 chặn nhầm | 66/66, 0/27 |
+REAL_CASES: LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1 PythonSlicer 3.9.10 PASS, real_lower / real_upper FIT 4 + HELD-OUT 2, s = 1,003110750 / 0,999043590. Lệch cạnh lớn nhất 0,922% / 2,758%. init_ios_mm + init_lps_mm, 4000 điểm/ca, RMS 0,340266 / 0,323995 mm, TRE 0,489732 / 0,358070 mm.
+Slicer 5.8.1 Qt/MRML slicer_reg_fit_bite_check.py PASS, TRE 0,451601 / 0,397134 mm. Vẫn chặn duyệt vì độ phủ, số răng và ổn định. slicer_reg_drag_check.py PASS, P2V RMS 0,345374 / 0,316796 mm, ReviewGraph bất biến.
+PYTHONPATH="$PWD", .venv và PythonSlicer nạp /Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/V2-44/ivn/__init__.py. Các lượt nặng qua resource_guard.py, 1 luồng.
+pytest -q -n 1 tests → 6116 passed, 42 skipped, 3 xfailed, 50 warnings in 2803.06s (0:46:43).
+pytest -q -n 1 V2-44, V2-23, V2-16 và slicer/ImplantVN/tests → 942 passed, 4 skipped, 3 warnings in 202.27s. PythonSlicer pytest V2-44 + 4 bài VTK → 162 passed gồm 3/4 VTK, 2 ca chạy riêng, 1 failed ngoài WP (test_canal_step.py:115, ảnh VTK rỗng).
+check_portability.py OK, check_windows_readiness.py 255 tệp 0 phát hiện. check_wp_gate.py --repo "$PWD" --wp V2-44 --base 112f7aa OK.
+Tái hiện test_canal_step.py:115 trên bản tạm từ 112f7aa, extent (0,−1,0,−1,0,−1) làm điểm 1 ngoài FOV. Mốc kỹ thuật ESTIMATED. Chờ kiểm chéo độc lập, máy trạm Windows và nghiệm thu lâm sàng.

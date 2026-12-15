@@ -10,6 +10,8 @@ Enforces WP03_slicer_shell_SPEC.md sections 3.2 - 3.4:
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -25,13 +27,42 @@ class WorkflowGateError(ReviewError):
     """Raised when a workflow gate invariant or actor check fails."""
 
 
+def _actor_tokens(name: str) -> Iterable[str]:
+    for word in re.findall(r"[^\W_]+", name):  # Unicode alphanumerics only
+        # Retain the whole word for mixed case (CoDeX), and split both
+        # deskCodex6 and BSAssistant12 while the case boundaries still exist.
+        yield word
+        start = 0
+        for i in range(1, len(word)):
+            if word[i].isupper() and (
+                word[i - 1].islower() or word[i - 1].isdigit()
+                or (word[i - 1].isupper() and word[i + 1:i + 2].islower())
+            ):
+                yield word[start:i]
+                start = i
+        if start:
+            yield word[start:]
+
+
 def is_ai_actor(actor: Optional[str]) -> bool:
     """Return True if *actor* is empty, system, or an AI/agent identity."""
-    if _is_ai(actor):
+    if not isinstance(actor, str):
         return True
-    # Keep the original CamelCase check, then catch mixed case and numbered agents.
-    name = actor.strip().casefold().rstrip("0123456789")
-    return bool(name) and _is_ai(name)
+    name = "".join(ch for ch in unicodedata.normalize("NFKC", actor)
+                   if unicodedata.category(ch) != "Cf")
+    identified = False
+    for token in _actor_tokens(name):
+        identified = True
+        # Dotted capital I folds to two code points. Keep Vietnamese accents.
+        folded = token.casefold().replace("i\u0307", "i")
+        # The shared classifier treats every "claude" prefix as an agent.
+        # Exempt only the given name, never other tokens of the same actor.
+        if folded == "claudette":
+            continue
+        stem = re.sub(r"\d+$", "", folded)
+        if _is_ai(folded) or (stem and stem != folded and _is_ai(stem)):
+            return True
+    return not identified
 
 
 def assert_human_clinician(actor: Optional[str], action: str = "duyệt") -> str:
