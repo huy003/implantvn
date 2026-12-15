@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -89,7 +90,8 @@ def _git_changed_files(repo: Path, base: str) -> List[str]:
         ["git", "-C", str(repo), "diff", "--name-only"],
         ["git", "-C", str(repo), "status", "--porcelain"],
     ):
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False,
+                              env={**os.environ, "PYTHONUTF8": "1"})
         if proc.returncode != 0:
             continue
         for raw in proc.stdout.splitlines():
