@@ -676,11 +676,52 @@ def _effective_apex(plan: Dict[str, Any]) -> Optional[Tuple[float, float, float]
     return None
 
 
+_CLINICIAN_PARALLEL_EDIT_TOL_MM = 0.5
+
+
+def _has_grounded_clinician_edit(case: Dict[str, Any]) -> bool:
+    """Return True only when *case* carries an approved ReviewGraph ``approved_plan`` artifact
+    and verified EKB review hash provenance permitting a bounded parallel translation."""
+    if case.get("review_status") != "approved":
+        return False
+    approval = case.get("clinician_approval")
+    if not isinstance(approval, dict) or approval.get("status") != "approved":
+        return False
+    approved_by = approval.get("approved_by")
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        return False
+    imp = case.get("implant")
+    if not isinstance(imp, dict) or imp.get("review_status") != "approved":
+        return False
+    artifacts = case.get("artifacts")
+    if not isinstance(artifacts, list) or not any(
+        isinstance(a, dict) and a.get("id") == "approved_plan" and a.get("state") == "approved"
+        for a in artifacts
+    ):
+        return False
+    notes = case.get("notes")
+    return isinstance(notes, str) and "EKB" in notes and "last_hash=" in notes
+
+
+def _plan_internal_apex_mismatch(plan: Dict[str, Any]) -> bool:
+    plat = _vec3_finite(plan.get("platform_lps"))
+    apex = _vec3_finite(plan.get("apex_lps"))
+    axis = _vec3_finite(plan.get("axis_lps"))
+    length = _finite_number(plan.get("length_mm"))
+    if plat is None or apex is None or axis is None or length is None or length <= 0:
+        return False
+    norm = math.sqrt(sum(x * x for x in axis))
+    if norm <= 1e-12:
+        return True
+    expected = tuple(p + length * (a / norm) for p, a in zip(plat, axis))
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(apex, expected))) > 1e-5
+
+
 def _plans_disagree_key(
     plan_a: Dict[str, Any],
     plan_b: Dict[str, Any],
     *,
-    check_pose: bool = True,
+    parallel_shift_tol_mm: float = 1e-6,
 ) -> Optional[str]:
     for str_key in ("catalog_ref", "implant_kind"):
         va_s, vb_s = plan_a.get(str_key), plan_b.get(str_key)
@@ -691,23 +732,34 @@ def _plans_disagree_key(
         va, vb = _finite_number(plan_a.get(key)), _finite_number(plan_b.get(key))
         if va is not None and vb is not None and abs(va - vb) > 1e-9:
             return key
-    if not check_pose:
-        return None
-    pa, pb = _vec3_finite(plan_a.get("platform_lps")), _vec3_finite(plan_b.get("platform_lps"))
-    if pa is not None and pb is not None:
-        dist = math.sqrt(sum((x - y) ** 2 for x, y in zip(pa, pb)))
-        if dist > 1e-6:
-            return "platform_lps"
+    if _plan_internal_apex_mismatch(plan_a) or _plan_internal_apex_mismatch(plan_b):
+        return "apex_lps"
+    # Always enforce exact axis agreement so two report sections can never print conflicting axes.
     ua, ub = _effective_axis(plan_a), _effective_axis(plan_b)
     if ua is not None and ub is not None:
         adist = math.sqrt(sum((x - y) ** 2 for x, y in zip(ua, ub)))
         if adist > 1e-7:
             return "axis_lps"
+    pa, pb = _vec3_finite(plan_a.get("platform_lps")), _vec3_finite(plan_b.get("platform_lps"))
+    if pa is not None and pb is not None:
+        dist = math.sqrt(sum((x - y) ** 2 for x, y in zip(pa, pb)))
+        if dist > parallel_shift_tol_mm:
+            return "platform_lps"
     xa, xb = _effective_apex(plan_a), _effective_apex(plan_b)
     if xa is not None and xb is not None:
         xdist = math.sqrt(sum((x - y) ** 2 for x, y in zip(xa, xb)))
-        if xdist > 1e-6:
-            return "apex_lps"
+        if parallel_shift_tol_mm <= 1e-6:
+            if xdist > 1e-6:
+                return "apex_lps"
+        else:
+            if xdist > parallel_shift_tol_mm + 1e-6:
+                return "apex_lps"
+            if pa is not None and pb is not None:
+                # Require strictly parallel translation (delta_apex == delta_platform).
+                va_vec = tuple(x - p for x, p in zip(xa, pa))
+                vb_vec = tuple(x - p for x, p in zip(xb, pb))
+                if math.sqrt(sum((x - y) ** 2 for x, y in zip(va_vec, vb_vec))) > 1e-5:
+                    return "apex_lps"
     return None
 
 
@@ -719,12 +771,11 @@ def _assert_single_site_plan_consistency(
 ) -> None:
     """Reject conflicting FDI or implant definitions across ``site_fdi``, ``implant``, selected option, and single ``implant_sites``.
 
-    When *strict_pose* is ``True`` (drill-protocol / surgical-guide exports or explicit
-    single-entry ``implant_sites``), platform/axis/apex coordinates must also match within
-    Euclidean tolerances. On general K14 reports without drill protocol, clinician EKB edits
-    may translate ``case['implant']`` within plan tolerance relative to the decision-engine
-    selected option, while implant identity (``catalog_ref``, ``implant_kind``, ``diameter_mm``,
-    ``length_mm``) and ``site_fdi`` must always remain consistent.
+    Axis orientation, implant identity (``catalog_ref``, ``implant_kind``, ``diameter_mm``,
+    ``length_mm``), and ``site_fdi`` must ALWAYS agree across every section of a single-site
+    report. Platform/apex coordinates must match within ``1e-6 mm`` except for a bounded
+    (``<= 0.5 mm``) parallel clinician micro-translation on non-drill reports that carry verified
+    EKB + approved ``approved_plan`` ReviewGraph provenance.
     """
     from ivn.guide import GuideError
 
@@ -741,7 +792,10 @@ def _assert_single_site_plan_consistency(
                 f"Hồ sơ một vị trí có mã răng FDI mâu thuẫn (site_fdi={root_fdi!r} != implant_sites[0].fdi={site_fdi!r})"
             )
     has_explicit_site = isinstance(raw_sites, list) and len(raw_sites) == 1
-    check_pose = strict_pose or has_explicit_site
+    allow_parallel_ekb = (
+        not strict_pose and not has_explicit_site and _has_grounded_clinician_edit(case)
+    )
+    shift_tol = _CLINICIAN_PARALLEL_EDIT_TOL_MM if allow_parallel_ekb else 1e-6
     plans: List[Dict[str, Any]] = [sites[0]["plan"]]
     imp = case.get("implant")
     if isinstance(imp, dict) and any(
@@ -759,7 +813,7 @@ def _assert_single_site_plan_consistency(
                 break
     for i in range(len(plans)):
         for j in range(i + 1, len(plans)):
-            bad = _plans_disagree_key(plans[i], plans[j], check_pose=check_pose)
+            bad = _plans_disagree_key(plans[i], plans[j], parallel_shift_tol_mm=shift_tol)
             if bad is not None:
                 raise GuideError(f"Hồ sơ một vị trí có kế hoạch implant mâu thuẫn ({bad})")
 

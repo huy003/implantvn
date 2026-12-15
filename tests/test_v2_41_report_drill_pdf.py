@@ -514,6 +514,72 @@ def test_p0_1_export_real_report_refuses_post_gate_bad_kit_without_writing_or_ov
             real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=bad_meta_seq)
         assert list(empty_dir.iterdir()) == [] and sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
 
+    # 3f. AUDIT-V241R2 Biên A: corrupt/non-numeric entries in catalog available_drill_lengths_mm MUST fail closed
+    base_cat_data = json.loads(vendor_cat.read_text(encoding="utf-8"))
+    for idx, (cat_lens, seq_lens) in enumerate(
+        (
+            ([18.0, 26.0, None], (18.0, 26.0, 30.0)),
+            ([18.0, 26.0, None], (18.0, 26.0, 35.0)),
+            ([18.0, None], (18.0, 26.0)),
+            ([18.0, "25"], (18.0, 26.0)),
+            ([False, "bogus"], (18.0, 26.0)),
+        )
+    ):
+        bad_len_cat = copy.deepcopy(base_cat_data)
+        bad_len_cat["drill_kits"][0]["available_drill_lengths_mm"] = cat_lens
+        p_cat = tmp_path / f"bad_lens_{idx}.json"
+        p_cat.write_text(json.dumps(bad_len_cat, ensure_ascii=False), encoding="utf-8")
+        monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(p_cat))
+        seq_try = build_drilling_sequence(
+            vendor_plan,
+            SLEEVE_PLAIN,
+            replace(KIT_VENDOR, available_drill_lengths_mm=seq_lens),
+            vendor_seq.catalog_review,
+        )
+        with pytest.raises(WorkflowGateError):
+            real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=seq_try)
+        assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
+
+    # 3g. AUDIT-V241R2 Biên B: duplicate sleeve ref with conflicting heights ([4,3] and [3,4]) & duplicate drill_kit MUST fail closed
+    for order_tag, heights in (("4_3", (4.0, 3.0)), ("3_4", (3.0, 4.0))):
+        dup_slv_cat = copy.deepcopy(base_cat_data)
+        base_slv = dup_slv_cat["components"][0]
+        dup_slv_cat["components"] = [
+            {**base_slv, "height_mm": heights[0]},
+            {**base_slv, "height_mm": heights[1]},
+        ]
+        p_dup = tmp_path / f"dup_sleeve_{order_tag}.json"
+        p_dup.write_text(json.dumps(dup_slv_cat, ensure_ascii=False), encoding="utf-8")
+        monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(p_dup))
+        for candidate_seq in (vendor_seq, short_slv_seq):
+            with pytest.raises(WorkflowGateError):
+                real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=candidate_seq)
+            assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
+
+    dup_kit_cat = copy.deepcopy(base_cat_data)
+    dup_kit_cat["drill_kits"].append(copy.deepcopy(dup_kit_cat["drill_kits"][0]))
+    p_dkit = tmp_path / "dup_kit.json"
+    p_dkit.write_text(json.dumps(dup_kit_cat, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(p_dkit))
+    with pytest.raises(WorkflowGateError):
+        real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
+    assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
+
+    # 3h. AUDIT-V241R2 Biên C: missing/null/empty/false catalog_version MUST NOT fall back to 'version'
+    for idx, mode in enumerate(("missing", None, "", False)):
+        no_cv_cat = copy.deepcopy(base_cat_data)
+        no_cv_cat["version"] = "vendor-2026.1"
+        if mode == "missing":
+            no_cv_cat.pop("catalog_version", None)
+        else:
+            no_cv_cat["catalog_version"] = mode
+        p_nocv = tmp_path / f"no_catalog_version_{idx}.json"
+        p_nocv.write_text(json.dumps(no_cv_cat, ensure_ascii=False), encoding="utf-8")
+        monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(p_nocv))
+        with pytest.raises(WorkflowGateError):
+            real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
+        assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
+
     # 4. Verified real catalog + non-simulated matching vendor_seq succeeds after gate
     monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(vendor_cat))
     out = real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
@@ -719,10 +785,71 @@ def test_p1_4_conflicting_implant_and_selected_option_rejected_fail_closed(tmp_p
     assert not (tmp_path / "conflict.pdf").exists()
     assert not (tmp_path / "conflict_inc.pdf").exists()
 
-    # 2. Tilted apex_lps when axis_lps is omitted from case["implant"]
+    # 2. Tilted axis/apex_lps (including 90° orthogonal axis & 10 mm platform shift) rejected WITH and WITHOUT drill protocol
+    case_ortho = _case_matching_plan()
+    case_ortho["implant"]["axis_lps"] = [1.0, 0.0, 0.0]
+    case_ortho["implant"]["apex_lps"] = [10.0, 0.0, -21.0]
+    validate_case(case_ortho)
+    with pytest.raises(GuideError, match="axis_lps"):
+        build_k14_sections(case_ortho)
+    with pytest.raises(ReportPDFError, match="axis_lps"):
+        generate_report_pdf(case_ortho, tmp_path / "conflict_ortho_default.pdf", require_approved=True)
+    with pytest.raises(ReportPDFError, match="axis_lps"):
+        generate_report_pdf(case_ortho, tmp_path / "conflict_ortho_seq.pdf", require_approved=True, drilling_sequence=seq)
+    assert not (tmp_path / "conflict_ortho_default.pdf").exists()
+    assert not (tmp_path / "conflict_ortho_seq.pdf").exists()
+
+    case_shift10 = _case_matching_plan()
+    case_shift10["implant"]["platform_lps"] = [10.0, 0.0, -21.0]
+    case_shift10["implant"]["apex_lps"] = [10.0, 0.0, -31.0]
+    validate_case(case_shift10)
+    with pytest.raises(GuideError, match="platform_lps"):
+        build_k14_sections(case_shift10)
+    with pytest.raises(ReportPDFError, match="platform_lps"):
+        generate_report_pdf(case_shift10, tmp_path / "conflict_shift10_default.pdf", require_approved=True)
+    with pytest.raises(ReportPDFError, match="platform_lps"):
+        generate_report_pdf(case_shift10, tmp_path / "conflict_shift10_seq.pdf", require_approved=True, drilling_sequence=seq)
+    assert not (tmp_path / "conflict_shift10_default.pdf").exists()
+    assert not (tmp_path / "conflict_shift10_seq.pdf").exists()
+
+    # Ungrounded 0.25 mm shift without EKB provenance is also rejected; grounded EKB 0.25 mm parallel edit
+    # passes without drill protocol while still failing closed if axis tilts or drill protocol is attached.
+    case_ungrounded = _case_matching_plan()
+    case_ungrounded["implant"]["platform_lps"] = [0.0, 0.25, -21.0]
+    case_ungrounded["implant"]["apex_lps"] = [0.0, 0.25, -31.0]
+    with pytest.raises(ReportPDFError, match="platform_lps"):
+        generate_report_pdf(case_ungrounded, tmp_path / "conflict_ungrounded_shift.pdf", require_approved=True)
+    assert not (tmp_path / "conflict_ungrounded_shift.pdf").exists()
+
+    case_ekb = copy.deepcopy(case_ungrounded)
+    case_ekb["artifacts"] = [
+        {"id": "approved_plan", "kind": "decision_approved", "version": 1, "state": "approved", "depends_on": []}
+    ]
+    case_ekb["notes"] = "EKB verified events=2, last_hash=" + ("a" * 64)
+    ekb_out = generate_report_pdf(case_ekb, tmp_path / "grounded_ekb_shift.pdf", require_approved=True)
+    assert ekb_out.is_file()
+    # Even with EKB provenance: drill protocol, >0.5 mm shift, or any axis tilt MUST fail closed
+    with pytest.raises(ReportPDFError, match="platform_lps"):
+        generate_report_pdf(case_ekb, tmp_path / "grounded_ekb_with_drill.pdf", require_approved=True, drilling_sequence=seq)
+    case_ekb_big = copy.deepcopy(case_ekb)
+    case_ekb_big["implant"]["platform_lps"] = [0.0, 0.6, -21.0]
+    case_ekb_big["implant"]["apex_lps"] = [0.0, 0.6, -31.0]
+    with pytest.raises(ReportPDFError, match="platform_lps"):
+        generate_report_pdf(case_ekb_big, tmp_path / "grounded_ekb_big.pdf", require_approved=True)
+    case_ekb_tilt = copy.deepcopy(case_ekb)
+    case_ekb_tilt["implant"]["axis_lps"] = [1.0, 0.0, 0.0]
+    case_ekb_tilt["implant"]["apex_lps"] = [10.0, 0.25, -21.0]
+    with pytest.raises(ReportPDFError, match="axis_lps"):
+        generate_report_pdf(case_ekb_tilt, tmp_path / "grounded_ekb_tilt.pdf", require_approved=True)
+    assert not (tmp_path / "grounded_ekb_with_drill.pdf").exists()
+    assert not (tmp_path / "grounded_ekb_big.pdf").exists()
+    assert not (tmp_path / "grounded_ekb_tilt.pdf").exists()
+
     case_apex = _case_matching_plan()
     case_apex["implant"].pop("axis_lps", None)
     case_apex["implant"]["apex_lps"] = [10.0, 0.0, -21.0]
+    with pytest.raises(GuideError, match="mâu thuẫn"):
+        build_k14_sections(case_apex)
     with pytest.raises(GuideError, match="mâu thuẫn"):
         build_k14_sections(case_apex, drilling_sequence=seq)
     with pytest.raises(ReportPDFError, match="mâu thuẫn"):
