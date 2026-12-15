@@ -155,3 +155,80 @@ def check_mesh(
         "bbox_mm": bbox_mm,
         "ok": ok,
     }
+
+
+def summarize_mesh_qc(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    area_tol_mm2: float = DEFAULT_AREA_TOL_MM2,
+    check_self_intersections: bool = True,
+    self_intersection_check_patch: bool = True,
+    self_intersection_backend: str = "auto",
+) -> dict:
+    """Tổng hợp đầy đủ QC lưới: ``check_mesh`` + topology (Euler, biên, thành phần, diện tích/thể tích) + tự giao.
+
+    Không tự sửa lưới, không đổi đơn vị và không nới lỏng ``ok``. Khi ``check_self_intersections=False``,
+    trường ``self_intersections`` trả ``None`` (không bao giờ trả 0 giả khi chưa kiểm tra).
+    """
+    from ivn.mesh_ops import mesh_topology_report
+
+    base = check_mesh(vertices, faces, area_tol_mm2=area_tol_mm2)
+    v = _validate_vertices(vertices, min_count=3)
+    f = _validate_faces(faces, len(v))
+    topo = mesh_topology_report(v, f, area_tol_mm2=area_tol_mm2)
+
+    si_count: int | None = None
+    if check_self_intersections:
+        from ivn.mesh_selfint import self_intersections as _self_intersections
+
+        hits, _coplanar = _self_intersections(
+            v,
+            f,
+            check_patch=self_intersection_check_patch,
+            backend=self_intersection_backend,
+        )
+        si_count = int(hits)
+
+    units_warning: str | None = None
+    try:
+        units_status = check_units(v)
+    except MeshError as exc:
+        units_status = "WARNING_OUT_OF_ARCH_RANGE"
+        units_warning = str(exc)
+
+    signed_volume = None if topo.signed_volume is None else float(topo.signed_volume)
+    strict_cad_ok = bool(
+        base["ok"]
+        and topo.is_closed_manifold
+        and (si_count == 0 if si_count is not None else False)
+    )
+    return {
+        "n_vertices": int(base["n_vertices"]),
+        "n_referenced_vertices": int(topo.n_referenced_vertices),
+        "n_unreferenced_vertices": int(topo.n_unreferenced_vertices),
+        "n_duplicate_vertices": int(topo.n_duplicate_vertices),
+        "n_faces": int(base["n_faces"]),
+        "n_edges": int(topo.n_edges),
+        "degenerate_faces": int(base["degenerate_faces"]),
+        "non_manifold_edges": int(base["non_manifold_edges"]),
+        "non_manifold_vertices": int(topo.n_nonmanifold_vertices),
+        "pinch_vertices": int(topo.n_pinch_vertices),
+        "inconsistent_edges": int(topo.n_inconsistent_edges),
+        "n_boundary_edges": int(topo.n_boundary_edges),
+        "n_boundary_loops": int(len(topo.boundary_loops)),
+        "n_components": int(topo.n_components),
+        "euler_characteristic": int(topo.euler_characteristic),
+        "genus": None if topo.genus is None else int(topo.genus),
+        "is_watertight": bool(topo.is_watertight),
+        "is_oriented": bool(topo.is_oriented),
+        "is_closed_manifold": bool(topo.is_closed_manifold),
+        "surface_area_mm2": float(topo.surface_area),
+        "signed_volume_mm3": signed_volume,
+        "self_intersections": si_count,
+        "bbox_mm": base["bbox_mm"],
+        "units_mm_status": units_status,
+        "units_warning": units_warning,
+        "ok": bool(base["ok"]),
+        "strict_cad_ok": strict_cad_ok,
+    }
