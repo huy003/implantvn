@@ -184,7 +184,7 @@ def load_approved_values(
         return out
     try:
         raw = target.read_bytes()
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8-sig"))
     except (OSError, ValueError) as exc:
         out.error = f"Không đọc được file giá trị đã duyệt: {type(exc).__name__}"
         return out
@@ -275,7 +275,7 @@ def price_list_status(today: Optional[str] = None, repo_root: Optional[Path] = N
     try:
         from ivn.cost import load_price_catalog
 
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         day = today or datetime.now().date().isoformat()
         return load_price_catalog(raw, day), ""
     except Exception as exc:  # noqa: BLE001

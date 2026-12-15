@@ -98,7 +98,7 @@ def _read_json(path: str | os.PathLike[str]) -> dict[str, Any]:
 
     catalog_path = Path(path)
     try:
-        with catalog_path.open("r", encoding="utf-8") as fh:
+        with catalog_path.open("r", encoding="utf-8-sig") as fh:
             raw = json.load(fh, parse_constant=_reject_non_finite_constant, object_pairs_hook=_unique_keys)
     except FileNotFoundError as exc:
         raise CatalogError(f"Không tìm thấy file catalog: {catalog_path}") from exc

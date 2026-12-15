@@ -137,7 +137,7 @@ def _load_reviewers(path: Path | str | None = None) -> frozenset[str]:
     else:
         raise DecisionError(f"đường dẫn danh sách người duyệt không hợp lệ: {path!r}")
     try:
-        raw_text = target.read_text(encoding="utf-8")
+        raw_text = target.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise DecisionError(f"không đọc được danh sách người duyệt {target.name}: {exc}") from exc
     try:

@@ -1186,7 +1186,10 @@ class ImplantVNShellView:
         if self._refresh_timer is not None:
             self._refresh_timer.stop()
         if self.chairside is not None:
-            self.chairside.cancel()
+            if hasattr(self.chairside, "dispose"):
+                self.chairside.dispose()
+            else:
+                self.chairside.cancel()
         for name in ("guide_export_panel", "prosthetic_panel", "sinus_panel", "reslice_measure_panel", "canal_panel",
                      "implant_edit_panel"):
             panel = getattr(self, name, None)

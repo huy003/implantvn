@@ -406,14 +406,26 @@ def test_cancellation_at_every_boundary_leaves_no_artifacts(tmp_path, synth_vol,
     assert not (tmp_path / "cache").exists()
 
     # 2. Cancel during subprocess execution even if subprocess exits 0 (e.g., BSR 100/100 progress)
+    import io
+
     cancelled = Event()
 
-    def fake_subproc_ok(cmd, **kwargs):
-        cancelled.set()
-        return subprocess.CompletedProcess(cmd, 0, stdout="100/100", stderr="")
+    class _FakeSubprocOk:
+        def __init__(self, cmd, **kwargs):
+            cancelled.set()
+            self.pid = 0
+            self.returncode = 0
+            self.stdout = io.BytesIO(b"100/100")
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
 
     with monkeypatch.context() as m:
-        m.setattr(subprocess, "run", fake_subproc_ok)
+        m.setattr(subprocess, "Popen", _FakeSubprocOk)
         with pytest.raises(seg.SegmentationCancelled):
             seg.run_segmentation(synth_vol, cfg, cancel_requested=cancelled.is_set)
     assert not list((tmp_path / "cache").glob("*.npz"))

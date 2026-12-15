@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from typing import Any
 
 from ..logic.chairside_flow import (
@@ -78,6 +78,16 @@ class ChairsidePanel:
         self._repair = None
         self._quick_box = None
         self._seg_job = None
+        self._seg_thread = None
+        self._quit_app = None
+        self._quit_cb = self._on_app_about_to_quit
+        app = qt.QCoreApplication.instance() if hasattr(qt, "QCoreApplication") else None
+        if app is not None and hasattr(app, "aboutToQuit"):
+            try:
+                app.aboutToQuit.connect(self._quit_cb)
+                self._quit_app = app
+            except Exception:
+                self._quit_app = None
         self._seg_timer = qt.QTimer(shell._advanced)
         self._seg_timer.setInterval(200)
         self._seg_timer.timeout.connect(self._finish_segmentation)
@@ -430,19 +440,30 @@ class ChairsidePanel:
                 or not s.is_real_case() or bundle.masks):
             return
         flag = Event()
-        worker = ThreadPoolExecutor(max_workers=1)
-        try:
-            home = Path(os.environ.get("IVN_SEG_HOME", Path.home() / "ImplantVN_seg"))
-            run, source = ((segment_clinic_case, bundle) if s.is_clinic_case()
-                           else (run_real_segmentation, bundle.case_key))
-            job = worker.submit(run, source, seg_home=home, cancel_requested=flag.is_set)
-            self._seg_job = (job, flag, bundle)
-            if s.is_clinic_case():
-                self.shell._set_status("Đang phân đoạn CBCT tại máy bằng DentalSegmentator…")
-            self._seg_timer.start()
-            self.refresh()
-        finally:
-            worker.shutdown(wait=False)
+        job: Future = Future()
+        home = Path(os.environ.get("IVN_SEG_HOME", Path.home() / "ImplantVN_seg"))
+        run, source = ((segment_clinic_case, bundle) if s.is_clinic_case()
+                       else (run_real_segmentation, bundle.case_key))
+
+        def _worker():
+            if not job.set_running_or_notify_cancel():
+                return
+            try:
+                result = run(source, seg_home=home, cancel_requested=flag.is_set)
+            except BaseException as exc:  # noqa: BLE001
+                job.set_exception(exc)
+            else:
+                job.set_result(result)
+
+        # Daemon thread avoids concurrent.futures atexit join hanging Slicer shutdown.
+        thread = Thread(target=_worker, name="ivn-seg-worker", daemon=True)
+        self._seg_job = (job, flag, bundle)
+        self._seg_thread = thread
+        thread.start()
+        if s.is_clinic_case():
+            self.shell._set_status("Đang phân đoạn CBCT tại máy bằng DentalSegmentator…")
+        self._seg_timer.start()
+        self.refresh()
 
     def _finish_segmentation(self):
         if not self._seg_job or not self._seg_job[0].done():
@@ -450,6 +471,7 @@ class ChairsidePanel:
         job, flag, bundle = self._seg_job
         self._seg_timer.stop()
         self._seg_job = None
+        self._seg_thread = None
         if flag.is_set() or self.session.demo_bundle is not bundle or self.session.layers.mode != "clinician":
             self.refresh()
             return
@@ -475,16 +497,37 @@ class ChairsidePanel:
                     detail = str(exc)
                 self.shell._set_status("Chưa có phân đoạn. " + detail)
             else:
-                self._block(f"Kiểm tra DentalSegmentator tại máy và thử lại. {exc}")
+                from ivn.seg_runner import sanitize_diagnostic_text
+
+                safe_detail = sanitize_diagnostic_text(str(exc))
+                self._block(f"Kiểm tra DentalSegmentator tại máy và thử lại. {safe_detail}")
         self.refresh()
 
-    def cancel(self):
+    def _on_app_about_to_quit(self):
+        self.cancel(wait_seconds=1.5)
+
+    def dispose(self):
+        self.cancel(wait_seconds=1.5)
+        app = getattr(self, "_quit_app", None)
+        cb = getattr(self, "_quit_cb", None)
+        self._quit_app = None
+        if app is not None and cb is not None and hasattr(app, "aboutToQuit"):
+            try:
+                app.aboutToQuit.disconnect(cb)
+            except Exception:
+                pass
+
+    def cancel(self, *, wait_seconds: float = 0.0):
+        thread = getattr(self, "_seg_thread", None)
+        self._seg_thread = None
         if self._seg_job:
             job, flag, _ = self._seg_job
             self._seg_job = None
             self._seg_timer.stop()
             flag.set()
             job.cancel()
+        if wait_seconds > 0 and thread is not None and thread.is_alive():
+            thread.join(timeout=wait_seconds)
         guide = self.shell.guide_export_panel
         guide.cancel_package()
         if guide._preview_future is not None:

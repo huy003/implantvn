@@ -5,8 +5,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(globals().get("__file__", sys.argv[0])).resolve().parents[1]
@@ -18,6 +20,10 @@ sys.path.pop(0)
 _MARKER = "IVN_PREFLIGHT "
 _BOOL_FIELDS = ("runtime_ok", "utf8_ok", "dental_segmentator", "local_predictor")
 _BUNDLE_STATES = ("missing", "invalid", "no_masks", "ready")
+_DEVICES = ("cpu", "cuda", "mps")
+_PROBE_STATUSES = ("ok", "timeout", "error", "not_found")
+SLICER_PROBE_TIMEOUT_SECONDS = 300
+_WIN_CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 
 
 def _bundle_state(folder):
@@ -48,17 +54,25 @@ def _runtime_probe():
     import slicer
     from ImplantVNLib.logic.env_check import run_env_check
     from ImplantVNLib.logic.real_segmentation import SEG_DATASET, SegmentationUnavailable, _segmentator_paths
+    from ivn.seg_runner import SegmentationError, get_configured_device, resolve_device
 
     check = run_env_check(ROOT)
     module = getattr(slicer.modules, "implantvn", None)
     right_build = (module is not None and Path(module.path).resolve().parent == EXTENSION
                    and Path(ivn.__file__).resolve().parents[1] == ROOT)
+    exe_path = None
     try:
         home = Path(os.environ.get("IVN_SEG_HOME") or Path.home() / "ImplantVN_seg")
-        model = _segmentator_paths(home)["results"] / SEG_DATASET
+        paths = _segmentator_paths(home)
+        exe_path = paths["exe"]
+        model = paths["results"] / SEG_DATASET
         predictor = any(model.rglob("checkpoint_final.pth"))
     except (SegmentationUnavailable, OSError):
         predictor = False
+    try:
+        seg_device = resolve_device(get_configured_device(), executable_path=exe_path)
+    except (SegmentationError, OSError):
+        seg_device = "unknown"
     folder = launcher.bundle_root(ROOT, os.environ)
     return {
         "runtime_ok": check.ok and check.slicer_present and right_build,
@@ -68,6 +82,7 @@ def _runtime_probe():
         "dental_segmentator": check.dental_segmentator_available,
         "local_predictor": predictor,
         "device": check.device,
+        "seg_device": seg_device,
         "bundles": {key: _bundle_state(folder / key) if folder else "missing" for key in launcher.CASES},
     }
 
@@ -77,7 +92,8 @@ def _safe_fields(data):
     version = str(data.get("slicer_version"))
     fields = {name: data.get(name) is True for name in _BOOL_FIELDS}
     fields["slicer_version"] = version if re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{1,3}", version) else None
-    fields["device"] = data.get("device") if data.get("device") in ("cpu", "cuda", "mps") else "unknown"
+    fields["device"] = data.get("device") if data.get("device") in _DEVICES else "unknown"
+    fields["seg_device"] = data.get("seg_device") if data.get("seg_device") in _DEVICES else "unknown"
     states = data.get("bundles")
     states = states if isinstance(states, dict) else {}
     fields["bundles"] = {key: states.get(key) if states.get(key) in _BUNDLE_STATES else "unknown"
@@ -85,12 +101,140 @@ def _safe_fields(data):
     return fields
 
 
-def _query_slicer(exe, env):
+def _drain_stream(stream, bucket, max_bytes=65536):
+    if stream is None:
+        return
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
+            if total < max_bytes:
+                keep = raw[: max_bytes - total]
+                bucket.append(keep)
+                total += len(keep)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _kill_process_tree(proc):
+    """Terminate Slicer launcher and any child SlicerApp-real process tree cleanly."""
+    pid = getattr(proc, "pid", None)
+    valid_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    if sys.platform == "win32":
+        if valid_pid:
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    env={**os.environ, "PYTHONUTF8": "1"},
+                    shell=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        pgid = None
+        if valid_pid:
+            try:
+                pgid = os.getpgid(pid)
+            except OSError:
+                pgid = None
+        own_pgrp = None
+        try:
+            own_pgrp = os.getpgrp()
+        except OSError:
+            own_pgrp = None
+        if pgid is not None and pgid > 0 and pgid != own_pgrp:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _query_slicer(exe, env, *, timeout=None):
+    limit = SLICER_PROBE_TIMEOUT_SECONDS if timeout is None else timeout
     command = [str(exe), "--no-splash", "--no-main-window", "--additional-module-paths", str(EXTENSION),
                "--python-script", str(ROOT / "scripts" / "clinic_preflight.py"), "--", "--probe"]
-    child = subprocess.run(command, env={**env, "PYTHONUTF8": "1"}, capture_output=True,
-                           text=True, encoding="utf-8", errors="replace", timeout=120, check=True)
-    for line in child.stdout.splitlines():
+    extra_popen = {}
+    if sys.platform == "win32":
+        extra_popen["creationflags"] = _WIN_CREATE_NEW_PROCESS_GROUP
+    else:
+        extra_popen["start_new_session"] = True
+    proc = subprocess.Popen(
+        command,
+        env={**env, "PYTHONUTF8": "1"},
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **extra_popen,
+    )
+    out_chunks = []
+    err_chunks = []
+    t_out = threading.Thread(target=_drain_stream, args=(getattr(proc, "stdout", None), out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_stream, args=(getattr(proc, "stderr", None), err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        raise
+    except BaseException:
+        if proc.poll() is None:
+            _kill_process_tree(proc)
+        raise
+    finally:
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, command)
+    stdout_text = b"".join(out_chunks).decode("utf-8", errors="replace")
+    for line in stdout_text.splitlines():
         if line.startswith(_MARKER):
             data = json.loads(line[len(_MARKER):])
             if isinstance(data, dict):
@@ -114,6 +258,7 @@ def _nvidia_visible():
 def preflight(bundle_dir=None):
     system = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, "Other")
     exe, folder, free, data = None, None, None, {}
+    probe_status = "not_found"
     try:
         exe = launcher.find_slicer()
         env = launcher.build_environment(ROOT, bundle_dir=bundle_dir)
@@ -121,16 +266,22 @@ def preflight(bundle_dir=None):
         free = round(shutil.disk_usage(folder or ROOT).free / 2**30, 1)
         if exe:
             data = _query_slicer(exe, env)
+            probe_status = "ok"
+    except subprocess.TimeoutExpired:
+        probe_status = "timeout"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        pass
+        probe_status = "error"
     report = _safe_fields(data)
     version = report["slicer_version"]
     supported = bool(version and tuple(map(int, version.split("."))) >= (5, 8))
     ok = supported and report["runtime_ok"] and report["utf8_ok"] and bool(free)
     if not folder:
         report["bundles"] = dict.fromkeys(launcher.CASES, "missing")
+    if probe_status not in _PROBE_STATUSES:
+        probe_status = "error"
     report.update(platform=system, slicer_found=bool(exe), disk_free_gib=free,
                   bundle_dir_found=bool(folder), ok=ok, nvidia_visible=_nvidia_visible(),
+                  probe_status=probe_status, slicer_timed_out=(probe_status == "timeout"),
                   offline_ready=ok and all(state == "ready" for state in report["bundles"].values()))
     return report
 
@@ -144,16 +295,20 @@ def main(argv=None):
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print("ImplantVN Chairside", report["platform"], "OK" if report["ok"] else "BLOCKED")
+        status_label = "OK" if report["ok"] else ("BLOCKED (timeout)" if report["slicer_timed_out"] else "BLOCKED")
+        print("ImplantVN Chairside", report["platform"], status_label)
         print("Slicer", report["slicer_version"] or "unavailable", "| UTF-8", report["utf8_ok"],
               "| Free GiB", report["disk_free_gib"])
         print("DentalSegmentator", report["dental_segmentator"], "| Local predictor", report["local_predictor"])
-        print("GPU/CPU (Slicer)", report["device"], "| NVIDIA driver sees GPU",
+        print("GPU/CPU (Slicer)", report["device"], "| Seg device", report["seg_device"],
+              "| NVIDIA driver sees GPU",
               report["nvidia_visible"] if report["nvidia_visible"] is not None else "unknown")
         print("Offline demos", "OK" if report["offline_ready"] else "INCOMPLETE")
         for key, state in report["bundles"].items():
             print(" ", key, state)
-        if not report["ok"]:
+        if report["slicer_timed_out"]:
+            print("Slicer probe timed out (cold start or antivirus scan). Retry clinic_preflight.py.")
+        elif not report["ok"]:
             print("Check IMPLANTVN_SLICER_EXE (Slicer 5.8+), UTF-8 and disk space.")
         if not report["offline_ready"]:
             print("Check IMPLANTVN_DEMO_BUNDLE_DIR and cached masks.")

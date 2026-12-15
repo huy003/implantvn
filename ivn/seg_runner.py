@@ -34,10 +34,13 @@ import math
 import os
 import re
 from pathlib import Path, PurePath, PureWindowsPath
+import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
@@ -45,6 +48,7 @@ import zipfile
 
 import numpy as np
 
+from .atomic_io import atomic_replace_with_retry
 from .frames import FrameError, lps_to_ras_points, ras_to_lps_points
 from .geom.dicom_io import Volume
 from .geom.grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
@@ -54,6 +58,7 @@ __all__ = [
     "CACHE_SCHEMA_VERSION",
     "DEFAULT_MODEL_VERSION",
     "DENTAL_SEGMENTATOR_LABELS",
+    "ENV_SEG_DEVICE",
     "ISLAND_FILTER_EXCLUDED_LABELS",
     "RESOLVED_DEVICES",
     "REVIEW_STATUS_DRAFT_AI",
@@ -72,8 +77,12 @@ __all__ = [
     "build_command",
     "build_subprocess_env",
     "compute_volume_hash",
+    "get_configured_device",
+    "probe_venv_cuda_available",
     "resolve_device",
     "run_segmentation",
+    "sanitize_diagnostic_text",
+    "terminate_process_tree",
     "validate_windows_batch_command",
 ]
 
@@ -130,11 +139,29 @@ DENTAL_SEGMENTATOR_LABELS: dict[int, str] = {
 }
 
 DEFAULT_MODEL_VERSION: str = "DentalSegmentator@90e1ecc"
+ENV_SEG_DEVICE: str = "IVN_SEG_DEVICE"
 VALID_DEVICES: frozenset[str] = frozenset({"auto", "cpu", "cuda", "mps"})
 RESOLVED_DEVICES: frozenset[str] = frozenset({"cpu", "cuda", "mps"})
 VALID_BACKENDS: frozenset[str] = frozenset({"nnunet_cli", "slicer_headless"})
 ISLAND_FILTER_EXCLUDED_LABELS: frozenset[int] = frozenset({5})
 HAZARD_LABEL_NAME_PARTS: tuple[str, ...] = ("canal", "nerve", "sinus")
+_ISOLATED_PYTHON_ENV_KEYS: frozenset[str] = frozenset(
+    {"PYTHONHOME", "PYTHONPATH", "PYTHONNOUSERSITE"}
+)
+_SUBPROCESS_POLL_INTERVAL_SECONDS: float = 0.1
+_CUDA_PROBE_TIMEOUT_SECONDS: float = 10.0
+_MAX_STREAM_CAPTURE_BYTES: int = 32768
+_WIN_CREATE_NEW_PROCESS_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+_QUOTED_ABS_PATH_RE = re.compile(
+    r"""(['"])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/)[^'"\r\n]+?\1"""
+)
+_UNQUOTED_MULTISEG_ABS_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF]))[^\r\n'"<>|]*?[\\/][^\s'"<>|,;:\)\]]+"""
+)
+_UNQUOTED_SINGLE_ABS_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF]))[^\s'"<>|,;:\)\]]+"""
+)
+_PYTHON_STEM_RE = re.compile(r"^python(?:3(?:\.\d+)?)?$")
 
 
 def _is_hazard_label_name(name: str) -> bool:
@@ -265,6 +292,48 @@ def _truncate_text(text: str | None, limit: int = 400) -> str:
     if len(stripped) <= limit:
         return stripped
     return stripped[:limit] + "... [truncated]"
+
+
+def sanitize_diagnostic_text(text: str | None, *, limit: int = 400) -> str:
+    """Redact absolute filesystem/temp paths (possible PHI) from subprocess stderr/stdout."""
+    if not text:
+        return ""
+    cleaned = _QUOTED_ABS_PATH_RE.sub("<redacted_path>", text)
+    cleaned = _UNQUOTED_MULTISEG_ABS_PATH_RE.sub("<redacted_path>", cleaned)
+    cleaned = _UNQUOTED_SINGLE_ABS_PATH_RE.sub("<redacted_path>", cleaned)
+    return _truncate_text(cleaned, limit=limit)
+
+
+def _strip_isolated_python_env(env: dict[str, str]) -> dict[str, str]:
+    """Remove Slicer/host Python env vars that corrupt external nnU-Net venvs."""
+    for key in list(env):
+        if key.upper() in _ISOLATED_PYTHON_ENV_KEYS:
+            env.pop(key, None)
+    return env
+
+
+def get_configured_device(
+    device: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Return explicit ``device`` or ``IVN_SEG_DEVICE`` env var, defaulting to ``'auto'``."""
+    if device is not None:
+        if not isinstance(device, str) or device not in VALID_DEVICES:
+            raise SegmentationError(
+                f"Unsupported device {device!r}; expected one of {sorted(VALID_DEVICES)}"
+            )
+        return device
+    env = os.environ if environ is None else environ
+    raw = env.get(ENV_SEG_DEVICE)
+    if raw is None or not raw.strip():
+        return "auto"
+    val = raw.strip().lower()
+    if val not in VALID_DEVICES:
+        raise SegmentationError(
+            f"Unsupported {ENV_SEG_DEVICE} value {raw!r}; expected one of {sorted(VALID_DEVICES)}"
+        )
+    return val
 
 
 @dataclass(frozen=True)
@@ -476,17 +545,287 @@ def _evaluate_availability(
     raise SegmentationError(f"{name} must be bool, callable, or None, got {type(override).__name__}")
 
 
+def _resolve_venv_python(
+    executable_path: os.PathLike[str] | str,
+    *,
+    platform_name: str | None = None,
+) -> Path | None:
+    """Locate the Python executable belonging to an external nnU-Net venv.
+
+    Does NOT call ``.resolve()`` on the located interpreter so POSIX venv
+    symlinks keep their ``pyvenv.cfg`` prefix intact.
+    """
+    raw = str(executable_path)
+    if not raw.strip() or "\x00" in raw:
+        return None
+    plat = sys.platform if platform_name is None else platform_name
+    is_windows = plat.startswith("win") or plat == "nt"
+    exe = executable_path if isinstance(executable_path, Path) else Path(raw)
+
+    def _usable_py(candidate: Path) -> bool:
+        try:
+            if "\x00" in str(candidate) or not candidate.is_file():
+                return False
+            if is_windows:
+                return candidate.suffix.lower() == ".exe"
+            return os.access(candidate, os.X_OK)
+        except OSError:
+            return False
+
+    if _PYTHON_STEM_RE.fullmatch(exe.stem.lower()) and _usable_py(exe):
+        return exe
+
+    parent = exe.parent
+    if is_windows:
+        candidates = (
+            parent / "python.exe",
+            parent.parent / "Scripts" / "python.exe",
+            parent.parent / "python.exe",
+        )
+    else:
+        candidates = (
+            parent / "python",
+            parent / "python3",
+        )
+    for cand in candidates:
+        if _usable_py(cand):
+            return cand
+    return None
+
+
+def _drain_stream(stream: Any, bucket: list[bytes], max_bytes: int = _MAX_STREAM_CAPTURE_BYTES) -> None:
+    """Read *stream* to EOF in a background thread while capping stored bytes."""
+    if stream is None:
+        return
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
+            if total < max_bytes:
+                keep = raw[: max_bytes - total]
+                bucket.append(keep)
+                total += len(keep)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float = 0.5) -> None:
+    """Terminate *proc* and every child/grandchild process cleanly without orphans."""
+    pid = getattr(proc, "pid", None)
+    valid_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    if sys.platform == "win32":
+        if valid_pid:
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    env={**os.environ, "PYTHONUTF8": "1"},
+                    shell=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        pgid: int | None = None
+        if valid_pid:
+            try:
+                pgid = os.getpgid(pid)
+            except OSError:
+                pgid = None
+        own_pgrp: int | None = None
+        try:
+            own_pgrp = os.getpgrp()
+        except OSError:
+            own_pgrp = None
+        if pgid is not None and pgid > 0 and pgid != own_pgrp:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=grace_seconds)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            # Always send SIGKILL to the process group so grandchildren that
+            # outlived the direct child cannot remain holding VRAM.
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        else:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=grace_seconds)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=5.0)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _run_managed_subprocess(
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    timeout_seconds: float,
+    exe_label: str,
+    cancel_requested: Callable[[], bool] | None = None,
+    poll_interval: float = _SUBPROCESS_POLL_INTERVAL_SECONDS,
+) -> tuple[int, str, str]:
+    """Run *cmd* via ``Popen`` with process-group isolation, cancellation, and tree-kill."""
+    check_cancelled(cancel_requested)
+    extra_kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        extra_kwargs["creationflags"] = _WIN_CREATE_NEW_PROCESS_GROUP
+    else:
+        extra_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(
+            list(cmd),
+            env={**env, "PYTHONUTF8": "1"},
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **extra_kwargs,
+        )
+    except OSError as exc:
+        raise SegmentationError(
+            f"Failed to launch segmentation executable '{exe_label}': {type(exc).__name__}"
+        ) from exc
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    out_thread = threading.Thread(
+        target=_drain_stream,
+        args=(getattr(proc, "stdout", None), stdout_chunks),
+        name="ivn-seg-stdout",
+        daemon=True,
+    )
+    err_thread = threading.Thread(
+        target=_drain_stream,
+        args=(getattr(proc, "stderr", None), stderr_chunks),
+        name="ivn-seg-stderr",
+        daemon=True,
+    )
+    out_thread.start()
+    err_thread.start()
+
+    deadline = time.monotonic() + float(timeout_seconds)
+    try:
+        while proc.poll() is None:
+            if cancel_requested is not None and cancel_requested():
+                terminate_process_tree(proc)
+                raise SegmentationCancelled("Segmentation cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                terminate_process_tree(proc)
+                raise SegmentationError(
+                    f"Segmentation subprocess ({exe_label}) timed out after "
+                    f"{timeout_seconds:.1f}s."
+                )
+            wait_slice = min(poll_interval, remaining)
+            try:
+                proc.wait(timeout=wait_slice)
+            except subprocess.TimeoutExpired:
+                continue
+        returncode = proc.returncode
+        if returncode is None:
+            returncode = proc.wait(timeout=1.0)
+    except BaseException:
+        if proc.poll() is None:
+            terminate_process_tree(proc)
+        raise
+    finally:
+        out_thread.join(timeout=1.0)
+        err_thread.join(timeout=1.0)
+        for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+    return int(returncode), stdout_text, stderr_text
+
+
+def probe_venv_cuda_available(
+    executable_path: os.PathLike[str] | str,
+    *,
+    timeout_seconds: float = _CUDA_PROBE_TIMEOUT_SECONDS,
+    base_env: Mapping[str, str] | None = None,
+) -> bool:
+    """Probe CUDA inside an external nnU-Net venv's Python with isolated env.
+
+    Fail-closed to ``False`` on missing venv Python, timeout, non-zero exit,
+    or unparseable output so Slicer's ``python-real`` is never used to detect
+    CUDA for an external nnU-Net venv.
+    """
+    venv_python = _resolve_venv_python(executable_path)
+    if venv_python is None:
+        return False
+    probe_env = _strip_isolated_python_env(dict(os.environ if base_env is None else base_env))
+    cmd = [
+        str(venv_python),
+        "-c",
+        "import torch; print(int(torch.cuda.is_available()))",
+    ]
+    try:
+        rc, stdout_text, _ = _run_managed_subprocess(
+            cmd,
+            probe_env,
+            timeout_seconds=timeout_seconds,
+            exe_label=_path_basename(str(venv_python)),
+        )
+    except (SegmentationError, OSError, subprocess.SubprocessError):
+        return False
+    if rc != 0:
+        return False
+    lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
+    return bool(lines and lines[-1] == "1")
+
+
 def resolve_device(
     requested: str,
     *,
     cuda_available: bool | Callable[[], bool] | None = None,
     mps_available: bool | Callable[[], bool] | None = None,
     allow_mps_auto: bool = False,
+    executable_path: os.PathLike[str] | str | None = None,
+    cuda_probe_timeout_seconds: float = _CUDA_PROBE_TIMEOUT_SECONDS,
 ) -> str:
     """Resolve requested compute device for Windows-primary + macOS-dev execution.
 
     Rules:
     - Valid inputs: ``"auto"``, ``"cpu"``, ``"cuda"``, ``"mps"``. Anything else fails closed.
+    - When ``executable_path`` is provided (external nnU-Net venv) and
+      ``cuda_available`` is None, CUDA availability is probed using that venv's
+      Python with an isolated environment rather than importing ``torch`` inside
+      Slicer's ``python-real``.
     - ``"auto"`` checks CUDA first (primary Windows clinic workstation target), then
       falls back to ``"cpu"``. MPS is only chosen in ``"auto"`` if ``allow_mps_auto=True``,
       never forcing Apple Silicon MPS automatically.
@@ -503,8 +842,16 @@ def resolve_device(
     if requested == "cpu":
         return "cpu"
 
+    def _cuda_detector() -> bool:
+        if executable_path is not None:
+            return probe_venv_cuda_available(
+                executable_path,
+                timeout_seconds=cuda_probe_timeout_seconds,
+            )
+        return _detect_cuda_available()
+
     if requested == "cuda":
-        has_cuda = _evaluate_availability(cuda_available, _detect_cuda_available, "cuda_available")
+        has_cuda = _evaluate_availability(cuda_available, _cuda_detector, "cuda_available")
         if not has_cuda:
             raise SegmentationError(
                 "Requested device 'cuda' is unavailable on this machine (fail closed)."
@@ -520,7 +867,7 @@ def resolve_device(
         return "mps"
 
     # requested == "auto"
-    has_cuda = _evaluate_availability(cuda_available, _detect_cuda_available, "cuda_available")
+    has_cuda = _evaluate_availability(cuda_available, _cuda_detector, "cuda_available")
     if has_cuda:
         return "cuda"
     if allow_mps_auto:
@@ -747,13 +1094,19 @@ def build_subprocess_env(
     *,
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build subprocess environment variables aligned with ``SlicerNNUnet``."""
+    """Build isolated subprocess environment variables aligned with ``SlicerNNUnet``.
+
+    Always strips ``PYTHONHOME``, ``PYTHONPATH``, and ``PYTHONNOUSERSITE`` so
+    3D Slicer's embedded Python configuration never crashes an external nnU-Net
+    virtual environment with ``No module named 'encodings'``.
+    """
     if not isinstance(config, SegRunnerConfig):
         raise SegmentationError(f"Expected SegRunnerConfig, got {type(config).__name__}")
     if resolved_device not in RESOLVED_DEVICES:
         raise SegmentationError(f"Invalid resolved_device: {resolved_device!r}")
 
-    env = dict(os.environ if base_env is None else base_env)
+    env = _strip_isolated_python_env(dict(os.environ if base_env is None else base_env))
+    env["PYTHONUTF8"] = "1"
     cpu_count = os.cpu_count() or 1
     env["nnUNet_n_proc_DA"] = str(min(12, cpu_count))
     env["nnUNet_def_n_proc"] = str(min(8, cpu_count))
@@ -1137,15 +1490,28 @@ def _locate_nifti_output(out_dir: Path) -> Path:
     )
 
 
+def _cleanup_temp_dir(tmp_root: Path) -> None:
+    """Remove temporary workspace cleanly across Python 3.9+ and Windows file locks."""
+    for attempt in range(4):
+        try:
+            if tmp_root.exists():
+                shutil.rmtree(tmp_root)
+            return
+        except OSError:
+            if attempt < 3:
+                time.sleep(0.1)
+    shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 def _run_subprocess_backend(
     vol: Volume,
     resolved_device: str,
     config: SegRunnerConfig,
     cancel_requested: Callable[[], bool] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
-    """Run ``nnunet_cli`` or ``slicer_headless`` via ``subprocess.run(..., shell=False)``."""
-    with tempfile.TemporaryDirectory(prefix="ivn_seg_") as tmp_root:
-        tmp_path = Path(tmp_root)
+    """Run ``nnunet_cli`` or ``slicer_headless`` via managed ``Popen(..., shell=False)``."""
+    tmp_path = Path(tempfile.mkdtemp(prefix="ivn_seg_"))
+    try:
         in_dir = tmp_path / "input"
         out_dir = tmp_path / "output"
         in_dir.mkdir(parents=True, exist_ok=True)
@@ -1175,35 +1541,21 @@ def _run_subprocess_backend(
         validate_windows_batch_command(cmd)
         sanitized_cmd = _sanitize_command_for_metadata(cmd)
 
-        try:
-            check_cancelled(cancel_requested)
-            proc = subprocess.run(
-                cmd,
-                env={**env, "PYTHONUTF8": "1"},
-                shell=False,
-                check=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=config.timeout_seconds,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise SegmentationError(
-                f"Segmentation subprocess ({sanitized_cmd[0]}) timed out after "
-                f"{config.timeout_seconds:.1f}s."
-            ) from exc
-        except OSError as exc:
-            raise SegmentationError(
-                f"Failed to launch segmentation executable '{sanitized_cmd[0]}': {exc}"
-            ) from exc
+        returncode, stdout_text, stderr_text = _run_managed_subprocess(
+            cmd,
+            env,
+            timeout_seconds=config.timeout_seconds,
+            exe_label=sanitized_cmd[0],
+            cancel_requested=cancel_requested,
+        )
 
         check_cancelled(cancel_requested)
-        if proc.returncode != 0:
-            detail = _truncate_text(proc.stderr or proc.stdout)
-            raise _failure_type(proc.stderr or proc.stdout or "")(
+        if returncode != 0:
+            raw_diag = stderr_text or stdout_text or ""
+            detail = sanitize_diagnostic_text(raw_diag)
+            raise _failure_type(raw_diag)(
                 f"Segmentation subprocess ({sanitized_cmd[0]}) failed with exit code "
-                f"{proc.returncode}: {detail}"
+                f"{returncode}: {detail}"
             )
 
         out_nifti = _locate_nifti_output(out_dir)
@@ -1223,6 +1575,8 @@ def _run_subprocess_backend(
             ) from exc
 
         return raw, sanitized_cmd
+    finally:
+        _cleanup_temp_dir(tmp_path)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -1406,10 +1760,12 @@ def _write_cache_atomic(
             fh.write(meta_json)
 
         check_cancelled(cancel_requested)
-        os.replace(tmp_npz, npz_path)
-        os.replace(tmp_meta, meta_path)
+        atomic_replace_with_retry(tmp_npz, npz_path)
+        atomic_replace_with_retry(tmp_meta, meta_path)
     except OSError as exc:
-        raise SegmentationError(f"Failed to write segmentation cache atomically: {exc}") from exc
+        raise SegmentationError(
+            f"Failed to write segmentation cache atomically: {type(exc).__name__}"
+        ) from exc
     finally:
         for leftover in (tmp_npz, tmp_meta):
             try:
@@ -1461,6 +1817,7 @@ def _run_segmentation_core(
         cuda_available=cuda_available,
         mps_available=mps_available,
         allow_mps_auto=config.allow_mps_in_auto,
+        executable_path=config.executable_path if config.backend == "nnunet_cli" else None,
     )
 
     # Semantic cache key excludes device/OS/hostname so CPU & CUDA caches are deterministic.
@@ -1478,40 +1835,57 @@ def _run_segmentation_core(
         check_session()
         return cached
 
-    check_cancelled(cancel_requested)
-    if runner_fn is not None:
-        if not callable(runner_fn):
-            raise SegmentationError(f"runner_fn must be callable, got {type(runner_fn).__name__}")
-        try:
-            runner_out = runner_fn(vol, resolved_device, config)
-            check_cancelled(cancel_requested)
-        except SegmentationError:
-            raise
-        except CancelledError as exc:
-            raise SegmentationCancelled("Segmentation cancelled") from exc
-        except Exception as exc:
-            check_cancelled(cancel_requested)
-            error = SegmentationOutOfMemory if isinstance(exc, MemoryError) else _failure_type(str(exc))
-            raise error(f"Injected segmentation runner failed: {exc}") from exc
-
-        if isinstance(runner_out, tuple) and len(runner_out) == 2:
-            raw_obj, out_affine = runner_out
+    def _run_once(target_device: str) -> tuple[Any, list[str]]:
+        check_cancelled(cancel_requested)
+        if runner_fn is not None:
+            if not callable(runner_fn):
+                raise SegmentationError(f"runner_fn must be callable, got {type(runner_fn).__name__}")
             try:
-                assert_affine_matches(out_affine, validated_affine, name="runner_output")
-            except GeometryError as exc:
-                raise SegmentationError(
-                    f"Runner output affine does not match input Volume: {exc}"
-                ) from exc
+                runner_out = runner_fn(vol, target_device, config)
+                check_cancelled(cancel_requested)
+            except SegmentationError:
+                raise
+            except CancelledError as exc:
+                raise SegmentationCancelled("Segmentation cancelled") from exc
+            except Exception as exc:
+                check_cancelled(cancel_requested)
+                error = SegmentationOutOfMemory if isinstance(exc, MemoryError) else _failure_type(str(exc))
+                raise error(f"Injected segmentation runner failed: {sanitize_diagnostic_text(str(exc))}") from exc
+
+            if isinstance(runner_out, tuple) and len(runner_out) == 2:
+                raw_inner, out_affine = runner_out
+                try:
+                    assert_affine_matches(out_affine, validated_affine, name="runner_output")
+                except GeometryError as exc:
+                    raise SegmentationError(
+                        f"Runner output affine does not match input Volume: {exc}"
+                    ) from exc
+            else:
+                raw_inner = runner_out
+            return raw_inner, ["<injected_runner_fn>"]
+        return _run_subprocess_backend(vol, target_device, config, cancel_requested)
+
+    device_used = resolved_device
+    cuda_oom_fallback = False
+    try:
+        raw_obj, sanitized_cmd = _run_once(device_used)
+    except SegmentationOutOfMemory:
+        if config.device == "auto" and device_used == "cuda":
+            check_cancelled(cancel_requested)
+            cuda_oom_fallback = True
+            device_used = "cpu"
+            raw_obj, sanitized_cmd = _run_once(device_used)
         else:
-            raw_obj = runner_out
-        sanitized_cmd: list[str] = ["<injected_runner_fn>"]
-    else:
-        raw_obj, sanitized_cmd = _run_subprocess_backend(vol, resolved_device, config, cancel_requested)
+            raise
 
     check_session()
 
     validated_raw, present_ids = _validate_raw_labels(raw_obj, vol)
     labels, label_ids = _build_label_maps(validated_raw, present_ids, vol)
+
+    warnings_list = [SINUS_NOT_SEGMENTED_WARNING]
+    if cuda_oom_fallback:
+        warnings_list.append("CUDA out of memory; automatically retried on CPU.")
 
     metadata: dict[str, Any] = {
         "schema_version": CACHE_SCHEMA_VERSION,
@@ -1519,7 +1893,8 @@ def _run_segmentation_core(
         "backend": config.backend,
         "model_version": config.model_version,
         "device_requested": config.device,
-        "device_used": resolved_device,
+        "device_used": device_used,
+        "cuda_oom_fallback": cuda_oom_fallback,
         "input_sha256": input_sha256,
         "series_sha256": series_hash,
         "shape_kji": [int(d) for d in vol.data.shape],
@@ -1531,7 +1906,7 @@ def _run_segmentation_core(
         ],
         "voxel_counts": {name: int(np.count_nonzero(lm.data)) for name, lm in labels.items()},
         "command": sanitized_cmd,
-        "warnings": [SINUS_NOT_SEGMENTED_WARNING],
+        "warnings": warnings_list,
         "sinus_segmented": False,
         "island_filtered_labels": [],
         "island_filter_excluded_labels": sorted(ISLAND_FILTER_EXCLUDED_LABELS),
@@ -1554,7 +1929,7 @@ def _run_segmentation_core(
         labels=labels,
         label_ids=label_ids,
         model_version=config.model_version,
-        device_used=resolved_device,
+        device_used=device_used,
         input_sha256=input_sha256,
         from_cache=False,
         runtime_seconds=elapsed,

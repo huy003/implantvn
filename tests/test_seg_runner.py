@@ -5,12 +5,14 @@ import ast
 from dataclasses import FrozenInstanceError
 import gzip
 import hashlib
+import io
 import json
 import math
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import struct
 import subprocess
-from typing import Any
+import time
+from typing import Any, Callable
 
 import numpy as np
 import pytest
@@ -768,8 +770,54 @@ def test_invalid_volume_inputs_fail_closed(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Subprocess backend tests (mocked subprocess.run, NIfTI-1 LPS<->RAS round-trip)
+# 7. Subprocess backend tests (mocked subprocess.Popen, NIfTI-1 LPS<->RAS round-trip)
 # ---------------------------------------------------------------------------
+class _FakePopen:
+    """Minimal Popen double compatible with _run_managed_subprocess."""
+
+    def __init__(
+        self,
+        returncode: int = 0,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        *,
+        on_poll: Callable[[], None] | None = None,
+        hang: bool = False,
+    ) -> None:
+        self.pid = 0
+        self.stdout = io.BytesIO(stdout)
+        self.stderr = io.BytesIO(stderr)
+        self._rc = returncode
+        self._on_poll = on_poll
+        self._hang = hang
+        self._killed = False
+        self.returncode: int | None = None if hang else returncode
+
+    def poll(self) -> int | None:
+        if self._on_poll is not None:
+            self._on_poll()
+        if self._hang and not self._killed:
+            return None
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self._hang and not self._killed:
+            if timeout is not None:
+                time.sleep(min(timeout, 0.05))
+                raise subprocess.TimeoutExpired(cmd=["fake"], timeout=timeout)
+            self._killed = True
+        self.returncode = -9 if self._killed else self._rc
+        return self.returncode
+
+    def terminate(self) -> None:
+        self._killed = True
+        self.returncode = -15
+
+    def kill(self) -> None:
+        self._killed = True
+        self.returncode = -9
+
+
 def test_subprocess_nnunet_success_with_rotated_affine(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -778,18 +826,19 @@ def test_subprocess_nnunet_success_with_rotated_affine(
     raw_expected = _make_five_label_array(vol.data.shape)
     seen: dict[str, Any] = {}
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    def fake_popen(cmd: list[str], **kwargs: Any) -> _FakePopen:
         seen["cmd"] = list(cmd)
         seen["shell"] = kwargs.get("shell")
-        seen["timeout"] = kwargs.get("timeout")
+        seen["env"] = dict(kwargs.get("env") or {})
+        seen["isolated_group"] = bool(kwargs.get("start_new_session") or kwargs.get("creationflags"))
         in_dir = Path(cmd[cmd.index("-i") + 1])
         out_dir = Path(cmd[cmd.index("-o") + 1])
         in_nifti = in_dir / "volume_0000.nii.gz"
         assert in_nifti.is_file()
         _write_label_nifti_gz(raw_expected, vol.affine, out_dir / "volume.nii.gz")
-        return subprocess.CompletedProcess(cmd, 0, stdout="done", stderr="")
+        return _FakePopen(0, stdout=b"done", stderr=b"")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     cfg = SegRunnerConfig(
         device="auto",
@@ -800,7 +849,8 @@ def test_subprocess_nnunet_success_with_rotated_affine(
     )
     res = run_segmentation(vol, cfg, cuda_available=False)
     assert seen["shell"] is False
-    assert seen["timeout"] == 120.0
+    assert seen["isolated_group"] is True
+    assert seen["env"]["PYTHONUTF8"] == "1"
     assert res.from_cache is False
     assert res.metadata["review_status"] == "draft_ai"
     assert res.metadata["command"][res.metadata["command"].index("-i") + 1] == "<input_path>"
@@ -817,7 +867,7 @@ def test_subprocess_slicer_headless_and_qform_only_nifti(
     vol = _make_synthetic_volume(rotated_deg=23.0)
     raw_expected = _make_five_label_array(vol.data.shape)
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    def fake_popen(cmd: list[str], **kwargs: Any) -> _FakePopen:
         assert kwargs.get("shell") is False
         assert "--no-splash" in cmd
         assert "--no-main-window" in cmd
@@ -830,9 +880,9 @@ def test_subprocess_slicer_headless_and_qform_only_nifti(
             out_dir / "volume.nii.gz",
             use_qform_only=True,
         )
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return _FakePopen(0, stdout=b"", stderr=b"")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     cfg = SegRunnerConfig(
         device="cpu",
@@ -858,23 +908,20 @@ def test_subprocess_failures_fail_closed(
         backend="nnunet_cli",
         cache_dir=tmp_path / "cache",
         model_version=DEFAULT_MODEL_VERSION,
-        timeout_seconds=10.0,
+        timeout_seconds=0.25,
     )
 
     # 1. Non-zero exit code
     monkeypatch.setattr(
         subprocess,
-        "run",
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 2, stdout="", stderr="nnUNet error"),
+        "Popen",
+        lambda cmd, **kw: _FakePopen(2, stdout=b"", stderr=b"nnUNet error"),
     )
     with pytest.raises(SegmentationError, match="exit code 2"):
         run_segmentation(vol, cfg)
 
     # 2. Timeout
-    def raise_timeout(cmd: list[str], **kw: Any) -> Any:
-        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10.0)
-
-    monkeypatch.setattr(subprocess, "run", raise_timeout)
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: _FakePopen(hang=True))
     with pytest.raises(SegmentationError, match="timed out"):
         run_segmentation(vol, cfg)
 
@@ -882,28 +929,28 @@ def test_subprocess_failures_fail_closed(
     def raise_not_found(cmd: list[str], **kw: Any) -> Any:
         raise FileNotFoundError("executable not found")
 
-    monkeypatch.setattr(subprocess, "run", raise_not_found)
+    monkeypatch.setattr(subprocess, "Popen", raise_not_found)
     with pytest.raises(SegmentationError, match="Failed to launch"):
         run_segmentation(vol, cfg)
 
     # 4. Zero exit but no output file produced
     monkeypatch.setattr(
         subprocess,
-        "run",
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        "Popen",
+        lambda cmd, **kw: _FakePopen(0, stdout=b"", stderr=b""),
     )
     with pytest.raises(SegmentationError, match="without producing"):
         run_segmentation(vol, cfg)
 
     # 5. Output NIfTI affine drifted by 0.5 mm -> fail closed
-    def write_drifted_nifti(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess:
+    def write_drifted_nifti(cmd: list[str], **kw: Any) -> _FakePopen:
         out_dir = Path(cmd[cmd.index("-o") + 1])
         drifted = vol.affine.copy()
         drifted[0, 3] += 0.5
         _write_label_nifti_gz(raw, drifted, out_dir / "volume.nii.gz")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return _FakePopen(0, stdout=b"", stderr=b"")
 
-    monkeypatch.setattr(subprocess, "run", write_drifted_nifti)
+    monkeypatch.setattr(subprocess, "Popen", write_drifted_nifti)
     with pytest.raises(SegmentationError, match="affine"):
         run_segmentation(vol, cfg)
 

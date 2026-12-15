@@ -26,6 +26,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Mapping
 
+from ivn.atomic_io import atomic_replace_with_retry
 from ivn.bone_quality import (
     FIXED_INDICATORS,
     BoneQualityError,
@@ -1642,15 +1643,30 @@ def _render_sections_pdf_pure_python(
     tmp_path = Path(tmp_name)
     try:
         tmp_path.write_bytes(bytes(buf))
-        os.replace(str(tmp_path), str(target))
+        atomic_replace_with_retry(tmp_path, target)
     except Exception as exc:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
-        raise ReportPDFError(f"Không thể ghi báo cáo PDF tới {target}: {exc}") from exc
+        raise ReportPDFError(_format_pdf_write_error(target, exc)) from exc
     return target
+
+
+def _format_pdf_write_error(target: Path, exc: BaseException) -> str:
+    """Format a PDF write error without leaking parent directory / patient folder paths."""
+    parts = [type(exc).__name__]
+    if isinstance(exc, OSError) and exc.errno is not None:
+        parts.append(f"errno={exc.errno}")
+    winerr = getattr(exc, "winerror", None)
+    if isinstance(winerr, int):
+        parts.append(f"winerror={winerr}")
+    detail = ", ".join(parts)
+    return (
+        f"Không thể ghi báo cáo PDF '{target.name}' ({detail}). "
+        "Kiểm tra tệp không đang mở bởi ứng dụng khác và quyền ghi thư mục."
+    )
 
 
 def _parse_pdf_objects(pdf_bytes: bytes) -> dict[int, bytes]:
@@ -1886,7 +1902,7 @@ def render_sections_pdf(
 
     target = Path(out_path)
     if target.exists() and target.is_dir():
-        raise ReportPDFError(f"Đường dẫn đích là thư mục, không phải file PDF: {target}")
+        raise ReportPDFError(f"Đường dẫn đích là thư mục, không phải file PDF: '{target.name}'")
 
     case_id = str(case_id)
     try:
@@ -1939,7 +1955,7 @@ def render_sections_pdf(
                 info["Title"] = f"Hồ sơ ca ImplantVN — {case_id}"
                 info["Creator"] = "ImplantVN (ivn.report_pdf)"
                 info["Subject"] = REPORT_DISCLAIMER
-        os.replace(str(tmp_path), str(target))
+        atomic_replace_with_retry(tmp_path, target)
     except Exception as exc:
         if tmp_path.exists():
             try:
@@ -1948,7 +1964,7 @@ def render_sections_pdf(
                 pass
         if isinstance(exc, ReportPDFError):
             raise
-        raise ReportPDFError(f"Không thể ghi báo cáo PDF tới {target}: {exc}") from exc
+        raise ReportPDFError(_format_pdf_write_error(target, exc)) from exc
     finally:
         for fig in builder.figures:
             fig.clear()

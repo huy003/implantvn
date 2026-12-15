@@ -60,7 +60,7 @@ def external_samples_dir() -> Optional[Path]:
     try:
         cfg = _find_repo_root() / "config" / LOCAL_CONFIG_NAME
         if cfg.is_file():
-            val = str(json.loads(cfg.read_text(encoding="utf-8")).get("dir", "")).strip()
+            val = str(json.loads(cfg.read_text(encoding="utf-8-sig")).get("dir", "")).strip()
             if val:
                 return Path(val).expanduser()
     except (OSError, ValueError, DemoCaseError):

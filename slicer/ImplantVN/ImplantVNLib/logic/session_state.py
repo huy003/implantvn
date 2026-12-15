@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Optional
 
+from ivn.atomic_io import atomic_replace_with_retry
 from ivn.frames import FrameError, assert_rigid
 from ivn.guide import GuideError
 from ivn.review import ALLOWED, ReviewError
@@ -435,7 +436,7 @@ def save_session(path: Path, state: SessionState) -> Path:
             tmp = Path(f.name)
             json.dump(payload, f, ensure_ascii=False, allow_nan=False, indent=2)
             f.write("\n")
-        os.replace(tmp, path)
+        atomic_replace_with_retry(tmp, path)
     except SessionStateError:
         raise
     except (OSError, *_INVALID_DATA) as exc:
@@ -455,7 +456,7 @@ def load_session(path: Path) -> SessionState:
     try:
         if not path.name.endswith(SESSION_SUFFIX):
             raise SessionStateError(f"Tệp phiên cần đuôi {SESSION_SUFFIX}.")
-        raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+        raw = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_keys)
         if not isinstance(raw, dict):
             raise SessionStateError("Metadata phiên phải là một đối tượng JSON.")
         digest = raw.pop("content_sha256", None)

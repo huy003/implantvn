@@ -163,14 +163,26 @@ def test_failure_types_do_not_use_other_runner_codes(tmp_path, volume, failure, 
     ("cancel during process", seg.SegmentationCancelled),
 ])
 def test_same_cli_exit_code_different_failures(monkeypatch, tmp_path, volume, detail, kind):
+    import io
+
     cancelled = Event()
 
-    def run(cmd, **kwargs):
-        if kind is seg.SegmentationCancelled:
-            cancelled.set()
-        return subprocess.CompletedProcess(cmd, 2, stdout="", stderr=detail)
+    class _Proc:
+        def __init__(self, cmd, **kwargs):
+            if kind is seg.SegmentationCancelled:
+                cancelled.set()
+            self.pid = 0
+            self.returncode = 2
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(detail.encode("utf-8"))
 
-    monkeypatch.setattr(subprocess, "run", run)
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, "Popen", _Proc)
     with pytest.raises(seg.SegmentationError) as err:
         seg.run_segmentation(volume, _config(tmp_path), cancel_requested=cancelled.is_set)
     assert type(err.value) is kind
