@@ -11,7 +11,7 @@ import numpy as np
 from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, map_coordinates
 from scipy.spatial.transform import Rotation
 
-from ivn import frames, reg, reg_auto, reg_crown, reg_init_triplet, reg_metrics, reg_p2v, reg_stability
+from ivn import bite, frames, reg, reg_auto, reg_crown, reg_init_triplet, reg_metrics, reg_p2v, reg_stability
 from ivn.geom.dicom_io import Volume
 from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
 
@@ -117,6 +117,43 @@ def fit_landmark_pairs(ios: Any, cbct: Any, config: reg.RegistrationConfig) -> M
     return source, target
 
 
+def heldout_pairs(
+    fit_ios: np.ndarray, fit_cbct: np.ndarray,
+    eval_ios: Optional[np.ndarray], eval_cbct: Optional[np.ndarray],
+) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    """Check both lists before extracting a surface or starting a refinement."""
+    if eval_ios is None and eval_cbct is None:
+        return None, None
+    source, target = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
+    for fit, held in ((fit_ios, source), (fit_cbct, target)):
+        if np.any((fit[:, None] == held).all(axis=2)):
+            raise reg.RegistrationError("Landmark kiểm định phải độc lập với landmark khớp")
+    return source, target
+
+
+def _unpicked(vertices: np.ndarray, held: np.ndarray) -> np.ndarray:
+    keep = np.ones(len(vertices), dtype=bool)
+    for point in held:
+        keep &= ~np.all(vertices == point, axis=1)
+    return keep
+
+
+def _exclude_vertices(mesh: Mesh, held: Optional[np.ndarray]) -> tuple[Mesh, Optional[np.ndarray]]:
+    """Omit picked mesh vertices and incident triangles, preserving the original row order."""
+    if held is None:
+        return mesh, None
+    vertices, faces = mesh
+    keep = _unpicked(vertices, held)
+    if keep.all():
+        return mesh, None
+    faces = faces[keep[faces].all(axis=1)]
+    if not len(faces):
+        raise reg.RegistrationError("Không đủ bề mặt sau khi tách mốc kiểm định")
+    used = np.zeros(len(vertices), dtype=bool)
+    used[faces] = True
+    return (vertices[used], (np.cumsum(used) - 1)[faces]), used
+
+
 def _checked_pose(pose: np.ndarray) -> np.ndarray:
     mat = np.asarray(pose, dtype=np.float64)
     if not np.all(np.isfinite(mat)):
@@ -127,6 +164,95 @@ def _checked_pose(pose: np.ndarray) -> np.ndarray:
     ):
         raise frames.FrameError("Tư thế đăng ký không cứng (scale/shear hoặc hàng cuối sai)")
     return mat
+
+
+@dataclass(frozen=True)
+class BiteScanQC:
+    """Read-only preview. No transform or review decision is published."""
+
+    reason: str = ""
+    upper_rms_mm: Optional[float] = None
+    lower_rms_mm: Optional[float] = None
+    scanbody_rms_mm: Optional[float] = None
+    requires_doctor_confirmation: bool = True
+
+    @property
+    def status(self) -> str:
+        measurements = ((self.scanbody_rms_mm,) if self.scanbody_rms_mm is not None
+                        else (self.upper_rms_mm, self.lower_rms_mm))
+        if self.reason or any(v is None or not np.isfinite(v) or v < 0 for v in measurements):
+            return "BLOCKED"
+        return reg_auto.STATUS_ESTIMATED
+
+
+def bite_scan_qc(bundle: Any, primary: int, reference: int, bite_index: int, *,
+                 scanbody: bool, pose: Optional[np.ndarray], preset: RegistrationPreset) -> BiteScanQC:
+    """Indices are zero-based. Only use evidence supplied with this bundle.
+
+    meta.bite_config contains explicit BiteConfig parameters. For a mandibular
+    case the opposing upper mesh also needs its own upper_to_cbct[name].
+    meta.scanbody binds the two original SHOT arrays to source/target mesh names.
+    """
+    indices = (primary, reference) if scanbody else (primary, reference, bite_index)
+    if len(set(indices)) != len(indices) or any(i < 0 or i >= len(bundle.meshes) for i in indices):
+        return BiteScanQC("thiếu bite/SHOT · chọn các lưới riêng biệt")
+    meshes = [bundle.meshes[i] for i in indices]
+    if len({m.name for m in meshes}) != len(indices):
+        return BiteScanQC("thiếu bite/SHOT · tên lưới trùng")
+    meta = getattr(bundle, "meta", None)
+    if not isinstance(meta, dict):
+        return BiteScanQC("thiếu bite/SHOT · cần dữ liệu đối chứng")
+    try:
+        if scanbody:
+            target, source = meshes
+            data = meta.get("scanbody")
+            if (not isinstance(data, dict) or data.get("source") != source.name
+                    or data.get("target") != target.name
+                    or not {"source_shot", "target_shot", "descriptor_radius"} <= data.keys()):
+                return BiteScanQC("thiếu bite/SHOT · cần SHOT đúng cặp scanbody và IOS")
+            if pose is None:
+                return BiteScanQC("thiếu tư thế IOS → CBCT")
+            vertices, faces = reg._validate_mesh(target.vertices_lps, target.faces, "scanbody_target")
+            features = reg_auto.ScanbodyFeatures(faces, np.asarray(data["source_shot"]),
+                                                 np.asarray(data["target_shot"]), data["descriptor_radius"])
+            points = frames.apply(_checked_pose(pose), vertices)
+            normals = reg._compute_vertex_normals(points, faces)
+            proposal = reg_auto.propose_ios_to_cbct(
+                source.vertices_lps, source.faces, points, normals, scanbody=features,
+                config=reg_auto.AutoRegConfig(**preset.auto["config"]),
+                gates=preset.registration, stability=preset.stability,
+            )
+            if proposal.status != reg_auto.STATUS_ESTIMATED or proposal.method != "scanbody":
+                return BiteScanQC(", ".join(proposal.reasons) or "không khớp được scanbody")
+            _checked_pose(proposal.transform_ios_to_cbct)
+            return BiteScanQC(scanbody_rms_mm=proposal.metrics.get("surface_rms_mm"))
+
+        if bundle.pathway == "maxilla":
+            upper, lower, scan = meshes
+            upper_pose = pose
+        elif bundle.pathway == "mandible":
+            lower, upper, scan = meshes
+            transforms = meta.get("upper_to_cbct")
+            upper_pose = transforms.get(upper.name) if isinstance(transforms, dict) else None
+        else:
+            return BiteScanQC("không xác định được hàm")
+        if upper_pose is None:
+            return BiteScanQC("thiếu tư thế hàm trên → CBCT")
+        if not isinstance(meta.get("bite_config"), dict):
+            return BiteScanQC("thiếu cấu hình QC khớp cắn")
+        result = bite.align_bite(
+            upper.vertices_lps, upper.faces, lower.vertices_lps, lower.faces,
+            scan.vertices_lps, scan.faces, T_upper_to_cbct=_checked_pose(upper_pose),
+            config=bite.BiteConfig(**meta["bite_config"]),
+        )
+        if not result.passed:
+            return BiteScanQC(", ".join(result.reasons) or "QC khớp cắn không đạt")
+        _checked_pose(result.T_lower_to_cbct)
+        _checked_pose(result.T_bite_to_cbct)
+        return BiteScanQC(upper_rms_mm=result.upper_residual_mm, lower_rms_mm=result.lower_residual_mm)
+    except (bite.BiteError, reg.RegistrationError, frames.FrameError, ValueError, TypeError,
+            KeyError, OverflowError, np.linalg.LinAlgError) as exc:
+        return BiteScanQC(f"Dữ liệu bite/SHOT không hợp lệ · {exc}")
 
 
 def manual_transform(
@@ -196,6 +322,15 @@ class RegistrationQC:
     estimated: bool = False
 
     @property
+    def heldout_tre_mm(self) -> Optional[float]:
+        return self.registration.heldout_tre_mm
+
+    @property
+    def rms_mm(self) -> Optional[float]:
+        """ivn.reg defines held-out TRE as RMS of 3-D target errors in mm."""
+        return self.heldout_tre_mm
+
+    @property
     def status(self) -> str:
         if self.estimated:
             return reg_auto.STATUS_ESTIMATED
@@ -262,18 +397,19 @@ def evaluate_registration(
             raise reg.RegistrationError("Xem trước tự động cần tư thế cố định và không có mốc khớp")
         return _auto_pose_qc(ios_mesh, cbct_mesh, fixed_pose, preset, eval_ios, eval_cbct, reference_tooth_count)
     fit_ios, fit_cbct = fit_landmark_pairs(fit_ios, fit_cbct, preset.registration)
-    if eval_ios is not None or eval_cbct is not None:
-        eval_ios, eval_cbct = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
-        if np.any((fit_ios[:, None] == eval_ios).all(axis=2)) or np.any((fit_cbct[:, None] == eval_cbct).all(axis=2)):
-            raise reg.RegistrationError("Landmark kiểm định phải độc lập với landmark khớp")
+    eval_ios, eval_cbct = heldout_pairs(fit_ios, fit_cbct, eval_ios, eval_cbct)
     if ios_mesh is None or cbct_mesh is None:
         raise reg.RegistrationError("Thiếu lưới IOS hoặc bề mặt CBCT")
-    ios = reg._validate_mesh(*ios_mesh, "ios")
+    ios, used = _exclude_vertices(reg._validate_mesh(*ios_mesh, "ios"), eval_ios)
+    if mode == "crown" and used is not None:
+        if np.shape(crown_vertex_mask) != used.shape:
+            raise reg.RegistrationError("Mặt nạ thân răng không khớp lưới IOS")
+        crown_vertex_mask = np.asarray(crown_vertex_mask)[used]
     if isinstance(cbct_mesh, RegistrationSurface):
         if landmark_volume is not None and landmark_volume is not cbct_mesh.volume:
             raise reg.RegistrationError("Volume không khớp bề mặt CBCT")
         landmark_volume = cbct_mesh.volume
-    target = reg._validate_mesh(*cbct_mesh, "cbct")
+    target, _ = _exclude_vertices(reg._validate_mesh(*cbct_mesh, "cbct"), eval_cbct)
     kwargs = dict(
         fit_landmarks_ios=fit_ios, fit_landmarks_cbct=fit_cbct,
         eval_landmarks_ios=eval_ios, eval_landmarks_cbct=eval_cbct,
@@ -498,6 +634,7 @@ def teeth_target_from_bundle(bundle: Any, preset: RegistrationPreset) -> tuple[n
 
 def propose_auto_registration(
     bundle: Any, mesh_index: int, preset: RegistrationPreset,
+    *, eval_ios: Optional[np.ndarray] = None, eval_cbct: Optional[np.ndarray] = None,
 ) -> reg_auto.AutoRegProposal:
     """Chạy đề xuất tự động cho lưới IOS ``bundle.meshes[mesh_index]``; trả ESTIMATED/draft_ai hoặc UNKNOWN."""
     import time
@@ -506,10 +643,16 @@ def propose_auto_registration(
     pts, nrm, info = teeth_target_from_bundle(bundle, preset)
     t_surface = time.perf_counter() - t0
     mesh = bundle.meshes[mesh_index]
+    ios = np.asarray(mesh.vertices_lps, dtype=np.float64), np.asarray(mesh.faces)
+    if eval_ios is not None or eval_cbct is not None:
+        source, target = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
+        ios, _ = _exclude_vertices(reg._validate_mesh(*ios, "ios"), source)
+        keep = _unpicked(pts, target)
+        pts, nrm = pts[keep], nrm[keep]
     cfg = reg_auto.AutoRegConfig(**preset.auto["config"])
     triplet = {**preset.triplet, **preset.auto["triplet_overrides"]}
     prop = reg_auto.propose_ios_to_cbct(
-        np.asarray(mesh.vertices_lps, dtype=np.float64), np.asarray(mesh.faces), pts, nrm,
+        *ios, pts, nrm,
         config=cfg, gates=preset.registration, stability=preset.stability, triplet_params=triplet,
     )
     prop.seconds["teeth_surface"] = t_surface

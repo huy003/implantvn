@@ -25,7 +25,51 @@ def _distance(value: Any) -> str:
     return "chưa đo được" if value is None else f"{value:.3f} mm"
 
 
+class _PoseTimer:
+    """One token per edit, including when Undo/Open stop us from session_adapter."""
+
+    def __init__(self, widget: Any) -> None:
+        self._widget = widget
+        self._callbacks = []
+        self._pending = None
+
+    @property
+    def timeout(self):
+        # Preserve timeout.connect for the session's CAD snapshot listener.
+        return self
+
+    def connect(self, callback: Callable[[], None]) -> None:
+        self._callbacks.append(callback)
+
+    def isActive(self) -> bool:
+        return self._pending is not None
+
+    def stop(self) -> None:
+        retired, self._pending = self._pending, None
+        if retired is not None:
+            retired.stop()
+            retired.deleteLater()
+
+    def start(self) -> None:
+        import qt
+
+        self.stop()
+        timer = self._pending = qt.QTimer(self._widget)
+        timer.setSingleShot(True)
+        timer.timeout.connect(partial(self._fire, timer))
+        timer.start(120)
+
+    def _fire(self, timer: Any) -> None:
+        if timer is None or timer is not self._pending:
+            return
+        self.stop()
+        for callback in self._callbacks:
+            callback()
+
+
 class RegistrationPanel:
+    _history_provider = None
+
     def __init__(self, session: Any, actor_id: Callable[[], str], shell_refresh: Callable[[], None]) -> None:
         import qt
 
@@ -67,17 +111,19 @@ class RegistrationPanel:
         layout.addLayout(form)
 
         grid = qt.QGridLayout()
+        self._place_buttons = []
         for index, label in enumerate(_LISTS):
             button = qt.QPushButton(f"Đặt mốc {label.lower()}")
             button.clicked.connect(partial(self._place, index))
+            self._place_buttons.append(button)
             grid.addWidget(button, index // 2, index % 2)
         for index, label in ((0, "Xóa cặp khớp cuối"), (2, "Xóa cặp kiểm định cuối")):
             button = qt.QPushButton(label)
             button.clicked.connect(partial(self._remove_pair, index))
             grid.addWidget(button, 2, index // 2)
         layout.addLayout(grid)
-        help_text = qt.QLabel("Đặt mốc theo cùng thứ tự ở hai bên. Kéo mốc để sửa. "
-                              "Đặt mốc kiểm định riêng để đo TRE.")
+        help_text = qt.QLabel("Đặt cùng thứ tự trên IOS và CBCT. Dùng mốc khớp (FIT) để đăng ký. "
+                              "Chọn mốc khác để kiểm định (HELD-OUT) và đo TRE.")
         help_text.setWordWrap(True)
         layout.addWidget(help_text)
         self._count = qt.QLabel("")
@@ -92,9 +138,9 @@ class RegistrationPanel:
         self._auto_pose = None
         self._auto_done_for = None
         self.last_proposal = None
-        run = qt.QPushButton("Chạy khớp IOS ↔ CBCT")
-        run.clicked.connect(self._run)
-        layout.addWidget(run)
+        self._run_btn = qt.QPushButton("Chạy khớp IOS ↔ CBCT")
+        self._run_btn.clicked.connect(self._run)
+        layout.addWidget(self._run_btn)
 
         self._manual = qt.QGroupBox("Tinh chỉnh theo trục LPS")
         manual_layout = qt.QGridLayout(self._manual)
@@ -128,9 +174,8 @@ class RegistrationPanel:
         self._status = qt.QLabel("Chọn lưới IOS để bắt đầu.")
         self._status.setWordWrap(True)
         layout.addWidget(self._status)
-        self._timer = qt.QTimer(self.widget)
-        self._timer.setSingleShot(True)
-        self._timer.setInterval(120)
+        self._build_bite(layout)
+        self._timer = _PoseTimer(self.widget)
         self._timer.timeout.connect(self._recheck_pose)
         try:
             self._preset = step.load_registration_preset()
@@ -139,6 +184,60 @@ class RegistrationPanel:
             self._preset = None
             self._show_error(exc)
         self.widget.destroyed.connect(self.clear_scene)
+
+    def _build_bite(self, layout: Any) -> None:
+        import ctk
+        import qt
+
+        self._bite_group = ctk.ctkCollapsibleButton()
+        self._bite_group.text = "Khớp cắn / Scanbody nháp · ESTIMATED"
+        self._bite_group.collapsed = True
+        layout.addWidget(self._bite_group)
+        form = qt.QFormLayout(self._bite_group)
+        form.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
+        self._bite_mode = qt.QComboBox()
+        self._bite_mode.addItems(["Khớp cắn (Bite)", "Scanbody (Dual-Scan)"])
+        self._reference_mesh = qt.QComboBox()
+        self._bite_mesh = qt.QComboBox()
+        form.addRow("Cách kiểm tra", self._bite_mode)
+        form.addRow("Hàm đối kháng / Scanbody", self._reference_mesh)
+        form.addRow("Lưới cắn", self._bite_mesh)
+        self._bite_btn = qt.QPushButton("Kiểm tra khớp cắn / Scanbody")
+        self._bite_btn.clicked.connect(self._check_bite)
+        form.addRow(self._bite_btn)
+        self._bite_status = qt.QLabel()
+        self._bite_status.setWordWrap(True)
+        form.addRow(self._bite_status)
+        self.last_bite_qc = None
+        for combo in (self._bite_mode, self._reference_mesh, self._bite_mesh):
+            combo.currentIndexChanged.connect(self._reset_bite_qc)
+
+    def _reset_bite_qc(self, *_args: Any) -> None:
+        self.last_bite_qc = None
+        self._bite_mesh.setEnabled(self._bite_mode.currentIndex == 0)
+        self._bite_status.setText("Chỉ kiểm tra nháp. Cần bác sĩ xác nhận.")
+
+    def _check_bite(self, *_args: Any) -> None:
+        self._reset_bite_qc()
+        try:
+            self._actor()
+            if self._bundle is not self.session.demo_bundle:
+                raise reg.RegistrationError("Ca đã thay đổi")
+            qc = step.bite_scan_qc(
+                self._bundle, self._mesh_index - 1, self._reference_mesh.currentIndex - 1,
+                self._bite_mesh.currentIndex - 1, scanbody=self._bite_mode.currentIndex == 1,
+                pose=self._preview_pose, preset=self._preset,
+            )
+        except _QC_ERRORS as exc:
+            qc = step.BiteScanQC(str(exc))
+        self.last_bite_qc = qc
+        if qc.status == "BLOCKED":
+            message = qc.reason or "thiếu số đo RMS"
+        elif qc.scanbody_rms_mm is not None:
+            message = f"RMS Scanbody {_distance(qc.scanbody_rms_mm)}"
+        else:
+            message = f"RMS hàm trên {_distance(qc.upper_rms_mm)} · hàm dưới {_distance(qc.lower_rms_mm)}"
+        self._bite_status.setText(f"{qc.status} · {message} · Cần bác sĩ xác nhận")
 
     def _enabled(self) -> bool:
         return (self.session.is_real_case() and self.session.current_step == 4
@@ -171,13 +270,16 @@ class RegistrationPanel:
                 except _QC_ERRORS as exc:
                     self._preset = None
                     self._show_error(exc)
-            self._mesh.blockSignals(True)
-            self._mesh.clear()
-            self._mesh.addItem("Chọn lưới IOS của hàm đang khớp")
-            if self.session.is_real_case():
-                for mesh in bundle.meshes:
-                    self._mesh.addItem(mesh.name)
-            self._mesh.blockSignals(False)
+            names = [mesh.name for mesh in bundle.meshes] if self.session.is_real_case() else []
+            for combo, prompt in ((self._mesh, "Chọn lưới IOS của hàm đang khớp"),
+                                  (self._reference_mesh, "Chọn lưới đối chứng"),
+                                  (self._bite_mesh, "Chọn lưới cắn")):
+                previous = combo.blockSignals(True)
+                combo.clear()
+                combo.addItems([prompt, *names])
+                combo.blockSignals(previous)
+            self._bite_group.collapsed = True
+            self._bite_mode.setCurrentIndex(0)
             self._tooth_count.blockSignals(True)
             self._tooth_count.setValue(0)
             self._tooth_count.blockSignals(False)
@@ -204,10 +306,13 @@ class RegistrationPanel:
             self._auto_done_for = bundle  # Chế độ Trải nghiệm: tự đề xuất một lần/ca để hiện IOS đã ghép trên CBCT
             self._auto_propose(from_demo=True)
         keep = enabled or approved or (self.session.demo_mode and self._auto_pose is not None)
-        self._display_pose(self._preview_pose if keep else None)
+        if not self._updating:
+            self._display_pose(self._preview_pose if keep else None)
 
     def clear_scene(self, *_args: Any) -> None:
         self._timer.stop()
+        self._reference_mesh.setCurrentIndex(0)
+        self._bite_mesh.setCurrentIndex(0)
         self._hide_dragger()
         self._display_pose(None)
         if self._scene_observer is not None:
@@ -228,6 +333,8 @@ class RegistrationPanel:
         self._count.setText("")
 
     def _drop_pose(self) -> None:
+        self._timer.stop()
+        self._reset_bite_qc()
         self._hide_dragger()
         self.last_p2v = None
         self._base_pose = self._preview_pose = self._target = self._crown_mask = None
@@ -237,6 +344,7 @@ class RegistrationPanel:
         self._manual.setEnabled(False)
 
     def _invalidate(self, actor: str, *, user_edit: bool) -> None:
+        self._reset_bite_qc()
         self.session.registration_qc = None
         gate = self.session.gate
         art = gate.graph.a["registration"]
@@ -359,7 +467,38 @@ class RegistrationPanel:
         if self._base_pose is not None:
             if fit:
                 self._need_surface = True
-            self._queue_recheck()
+            if self._queue_recheck() and not fit:
+                self._record_demo_preview()
+
+    def _record_demo_preview(self, *, dragging: bool = False) -> None:
+        """Keep automatic previews without FIT undoable without publishing a registration.
+
+        The shell's generic CAD listener versions any unrecorded input change.
+        HELD-OUT picks and adjustments to an automatic estimate are still QC
+        until the first FIT input. Never apply this to reviewed work or a clinic.
+        """
+        s = self.session
+        if (self._history_provider is None or self._auto_pose is None or self._preview_pose is None
+                or not s.demo_mode or s.is_clinic_case() or not self._enabled()
+                or self._bundle is not s.demo_bundle or s.gate.is_intake_blocked):
+            return
+        adapter = self._history_provider()
+        if (adapter is None or adapter.suppressed or adapter.panel._bound is None
+                or adapter.panel._bound.gate is not s.gate):
+            return
+        # Coalesce a drag until QC, except when a previous landmark event
+        # already queued a CAD snapshot that will read the new pose first.
+        if dragging and not adapter._sync_timer.isActive():
+            return
+        graph = s.gate.graph
+        if any(graph.a[key].state != "draft_ai" for key in {"registration", *graph.downstream("registration")}):
+            return
+        try:
+            values = adapter._registration()
+        except reg.RegistrationError:
+            return  # A Markups point is still being placed.
+        if not any(values["registration_landmarks_lps"][:2]):
+            adapter._live_edit("registration", values, automatic=True)
 
     def _pivot(self) -> np.ndarray:
         return step.rotation_center(step.volume_from_bundle(self._bundle), self._points(1))
@@ -426,8 +565,16 @@ class RegistrationPanel:
             self._sync_axes(pose)
             self._preview_pose = pose
             self.last_p2v = self.session.registration_qc = None
+            self._reset_bite_qc()
             self._status.setText("ESTIMATED · Đang kiểm tra lại tư thế đã kéo…")
             self._timer.start()
+            # Recording a snapshot refreshes the shell. Do not write back to
+            # the transform while its TransformModifiedEvent is being handled.
+            self._updating = True
+            try:
+                self._record_demo_preview(dragging=True)
+            finally:
+                self._updating = False
         except _QC_ERRORS as exc:
             self._timer.stop()
             self.last_p2v = self.session.registration_qc = None
@@ -482,8 +629,11 @@ class RegistrationPanel:
         fit_ios, fit_cbct = self._points(0), self._points(1)
         if self._auto_pose is None or len(fit_ios) or len(fit_cbct):
             fit_ios, fit_cbct = step.fit_landmark_pairs(fit_ios, fit_cbct, self._preset.registration)
-        eval_ios, eval_cbct = self._points(2), self._points(3)
-        return ios, fit_ios, fit_cbct, eval_ios if len(eval_ios) else None, eval_cbct if len(eval_cbct) else None
+        return ios, fit_ios, fit_cbct, *self._heldout(fit_ios, fit_cbct)
+
+    def _heldout(self, fit_ios: np.ndarray, fit_cbct: np.ndarray) -> tuple:
+        source, target = self._points(2), self._points(3)
+        return step.heldout_pairs(fit_ios, fit_cbct, source if len(source) else None, target if len(target) else None)
 
     def _evaluate(self, fixed_pose: Any = None) -> step.RegistrationQC:
         ios, fit_ios, fit_cbct, eval_ios, eval_cbct = self._inputs()
@@ -534,7 +684,7 @@ class RegistrationPanel:
         if qc.estimated:
             lines.append("ESTIMATED · CHƯA DUYỆT · Cần bác sĩ xác nhận")
         lines.append(state)
-        lines.append(f"TRE kiểm định {_distance(result.heldout_tre_mm)} · RMS mốc khớp {_distance(qc.fit_rms_mm)}")
+        lines.append(f"TRE kiểm định {_distance(qc.rms_mm)} (RMS HELD-OUT) · RMS mốc khớp {_distance(qc.fit_rms_mm)}")
         if self.last_p2v is not None:
             lines.append(f"RMS P2V {_distance(self.last_p2v.rms_mm)} · {self.last_p2v.inlier_fraction:.0%} điểm khớp")
         lines.append(f"RMS lân cận {_distance(qc.surface.rms_mm)} ({qc.surface.matched_fraction:.0%} điểm khớp)")
@@ -544,12 +694,14 @@ class RegistrationPanel:
                          f"độ lệch dịch lớn nhất {_distance(qc.stability.max_translation_dev_mm)}")
         lines.append(f"Chế độ thực tế {qc.mode} · Preset {qc.preset_source}")
         self._status.setText("\n".join(lines))
+        self._record_demo_preview()
         self._shell_refresh()
 
     def _refine_p2v(self, *_args: Any) -> None:
         try:
             self._require_draft()
             self._timer.stop()
+            self._reset_bite_qc()
             self.last_p2v = self.session.registration_qc = None
             ios, _, _, eval_ios, eval_cbct = self._inputs()
             result = step.refine_p2v(
@@ -607,6 +759,7 @@ class RegistrationPanel:
             self._timer.stop()
             self._invalidate(actor, user_edit=False)
             self._drop_pose()
+            self.last_proposal = None
             self._display_pose(None)
             self._status.setText("Đang ghép tự động… (khoảng 15–40 giây)")
             context = (self._bundle, self._model, self._mesh_index, self.session.workflow_mode)
@@ -615,7 +768,9 @@ class RegistrationPanel:
                     or context[2:] != (self._mesh_index, self.session.workflow_mode)
                     or self.session.layers.mode != "clinician"):
                 return
-            prop = step.propose_auto_registration(self._bundle, self._mesh_index - 1, self._preset)
+            eval_ios, eval_cbct = self._heldout(self._points(0), self._points(1))
+            prop = step.propose_auto_registration(self._bundle, self._mesh_index - 1, self._preset,
+                                                  eval_ios=eval_ios, eval_cbct=eval_cbct)
             self.last_proposal = prop
             m, secs = prop.metrics, prop.seconds
             lines = []
@@ -671,6 +826,7 @@ class RegistrationPanel:
                     self._axis_values[index] = self._axes[index].value
                     self._preview_pose = self._manual_pose(self._points(1))
                     self._display_pose(self._preview_pose)
+                    self._record_demo_preview()
                 except _QC_ERRORS as exc:
                     self._timer.stop()
                     self._show_error(exc)
@@ -700,6 +856,8 @@ class RegistrationPanel:
         self._manual_changed(0)
 
     def _recheck_pose(self) -> None:
+        if not self._enabled() or self._bundle is not self.session.demo_bundle:
+            return
         try:
             self._actor()
             if self._preview_pose is None:
@@ -714,6 +872,7 @@ def attach_reg_panel(shell: Any, layout: Any) -> RegistrationPanel:
     """Gắn trong nhánh Bước 4 của ImplantVNShellView._build_step_page."""
     step.register_reg_step(shell.session)
     panel = RegistrationPanel(shell.session, shell._actor_id, shell.refresh)
+    panel._history_provider = lambda: shell.session_adapter  # created after the step panels
     shell.session.registration_panel = panel
     layout.addWidget(panel.widget)
     return panel
