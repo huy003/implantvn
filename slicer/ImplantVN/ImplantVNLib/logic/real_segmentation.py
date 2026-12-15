@@ -9,6 +9,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -24,6 +27,8 @@ from .real_sample import RealSampleBundle, RealSampleError, _SUBDIR, _sha256, lo
 SEG_SOURCE_VI = "DentalSegmentator (AI, cần bác sĩ duyệt)"
 SEG_DATASET = "Dataset112_DentalSegmentator_v100"
 SEG_FILES = ("seg.npz", "seg_meta.json")
+_PREDICTOR = "nnUNetv2_predict"
+_WINDOWS_EXTENSIONS = (".exe", ".cmd", ".bat")
 # nhan DentalSegmentator -> khoa mask trong bundle (khop SEGMENT_SPECS cua demo_case)
 LABEL_TO_MASK_KEY: Dict[str, str] = {
     "maxilla_upper_skull": "maxilla_skull",
@@ -76,11 +81,55 @@ class SegmentationUnavailable(RealSampleError):
     """Thieu may phan doan / weights: Buoc 3 giu khoa (fail-closed)."""
 
 
-def _segmentator_paths(seg_home: Path) -> Dict[str, Path]:
-    exe = Path(seg_home) / "venv" / "bin" / "nnUNetv2_predict"
+def _usable_predictor(path: Path, *, windows: bool) -> bool:
+    # Check the directory entry itself before following any link with is_file().
+    try:
+        if "\x00" in str(path) or path.is_symlink() or not path.is_file():
+            return False
+        if windows:
+            return path.stem.lower() == _PREDICTOR.lower() and path.suffix.lower() in _WINDOWS_EXTENSIONS
+        return path.name == _PREDICTOR and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_nnunet_predict(venv: Path, *, platform: Optional[str] = None) -> Path:
+    """Use an explicit absolute IVN_NNUNET_PREDICT, then the local venv, then PATH."""
+    windows = (sys.platform if platform is None else platform) in ("win32", "nt")
+    override = os.environ.get("IVN_NNUNET_PREDICT")
+    if override is not None:
+        exe = Path(override)
+        if exe.is_absolute() and _usable_predictor(exe, windows=windows):
+            return exe
+        raise SegmentationUnavailable(
+            "IVN_NNUNET_PREDICT không hợp lệ. Cần đường dẫn tuyệt đối tới tệp thực thi "
+            "nnUNetv2_predict, không dùng liên kết tượng trưng.")
+
+    if windows:
+        candidates = [venv / "Scripts" / (_PREDICTOR + ext) for ext in _WINDOWS_EXTENSIONS]
+        candidates.append(venv / "bin" / (_PREDICTOR + ".exe"))
+    else:
+        candidates = [venv / "bin" / _PREDICTOR]
+    for exe in candidates:
+        if _usable_predictor(exe, windows=windows):
+            return exe
+
+    found = shutil.which(_PREDICTOR)
+    if found:
+        exe = Path(found)
+        if exe.is_absolute() and _usable_predictor(exe, windows=windows):
+            return exe
+    expected = "venv\\Scripts\\nnUNetv2_predict.exe trên Windows" if windows else "venv/bin/nnUNetv2_predict"
+    raise SegmentationUnavailable(
+        f"Chưa cài nnU-Net hoặc tệp không chạy được. Kiểm tra {expected} và PATH "
+        "(xem docs/RUNBOOK_SLICER.md, mục DentalSegmentator).")
+
+
+def _segmentator_paths(seg_home: Path, *, platform: Optional[str] = None) -> Dict[str, Path]:
+    if "\x00" in str(seg_home):
+        raise SegmentationUnavailable("Đường dẫn thư mục DentalSegmentator không hợp lệ.")
+    exe = _resolve_nnunet_predict(Path(seg_home) / "venv", platform=platform)
     results = Path(seg_home) / "nnUNet_results"
-    if not exe.is_file():
-        raise SegmentationUnavailable(f"Chưa cài nnU-Net: thiếu {exe} (xem docs/RUNBOOK_SLICER.md, mục DentalSegmentator).")
     if not (results / SEG_DATASET).is_dir():
         raise SegmentationUnavailable(f"Chưa có weights {SEG_DATASET} trong {results} (Zenodo 10829675, CC BY 4.0).")
     return {"exe": exe, "results": results}
@@ -192,7 +241,7 @@ def save_segmentation(
 def _model_version(meta: Any) -> str:
     """Fail closed on metadata without a usable model identifier (never KeyError, never trust the cache)."""
     value = meta.get("model_version") if isinstance(meta, dict) else None
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
         raise RealSampleError(
             "Siêu dữ liệu phân đoạn thiếu hoặc sai model_version: coi cache là không hợp lệ, "
             "cần chạy lại phân đoạn.")
@@ -236,9 +285,9 @@ def load_segmentation(
         if man["sha256"].get(name) != hashlib.sha256(data).hexdigest():
             raise RealSampleError(f"Phân đoạn ca thật {d}: sai sha256 ở {name}")
     meta = json.loads(payload["seg_meta.json"])
+    _model_version(meta)
     if meta.get("review_status") != "draft_ai":
         raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")
-    _model_version(meta)
     source_fields = set(identity) | {"mask_sha256", "input_sha256"}
     cached = None
     if "seg_input_sha256" not in man and source_fields.isdisjoint(meta):

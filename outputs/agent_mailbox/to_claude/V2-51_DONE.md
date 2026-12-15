@@ -1,0 +1,13 @@
+# V2-51 · P1-4 Windows và AUDIT-V245 P2-2 · team/V2-51 trên 74129d4
+`_segmentator_paths` dùng chung cho preflight, nhập ca và runner. Windows tìm trong `venv/Scripts` theo thứ tự .exe, .cmd, .bat rồi `venv/bin/nnUNetv2_predict.exe`. POSIX tìm trong `venv/bin` và kiểm X_OK. Sau cùng cả hai dùng `shutil.which("nnUNetv2_predict")`.
+`IVN_NNUNET_PREDICT` tùy chọn trỏ tuyệt đối tới tệp nnUNetv2_predict đúng tên và đuôi theo hệ. Từ chối cấu hình sai, symlink và NUL. Vẫn kiểm weights trong `IVN_SEG_HOME/nnUNet_results`.
+`_model_version` chặn NUL trên cache mới và cũ. JSON gốc sai kiểu trả RealSampleError. Giữ hash, draft_ai, G1–G3. Không đổi cách xử lý hủy tiến trình.
+BSR_READ: /Users/dinhphuhuy/Desktop/blue/x/kb/K8_segmentation_dossier.md, x/tech/functions.sqlite BlueSkyPlan.exe!0x140835920, 0x1410f0ce0, 0x1410eb130, x/tools/output/inventory/all_files.csv, x/tools/output/BlueSkyPlan_Anatomy/snippets/texts/BlueSkyPlan4_CNNRuntime_models_models.xml và 01_Original_Archive-004.7z!BlueSkyPlan/BlueSkyPlan4/CNNRuntime/models/models.xml.
+OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/SlicerDentalSegmentator/DentalSegmentator/DentalSegmentatorLib/SegmentationWidget.py:255–308, SlicerAutomatedDentalTools/AREG/AREG_Method/Method.py:31–73, ALI_IOS/ALI_IOS_utils/segmentation.py:58–69 và AMASSS_CLI/AMASSS_CLI.py:51–79 trong cùng repo.
+BSR_VS_OSS: BSR nạp TorchScript nội bộ. Giữ CLI nnU-Net của ImplantVN và kiểm phụ thuộc như DentalSegmentator. Dùng thứ tự cục bộ rồi PATH như AREG để ưu tiên môi trường đã cài cho ca.
+GENERALIZATION: Win32/nt giả lập, Darwin/Linux, Unicode và khoảng trắng, PYTHONPATH dùng `;` và PYTHONUTF8=1 ở tiến trình con, ưu tiên launcher, quyền POSIX, đuôi tệp, thiếu weights, symlink, NUL, JSON sai kiểu và cache hợp lệ về SHA-256.
+IMPORT: .venv Python 3.14.6 và PythonSlicer 3.9.10 đều nạp /Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/V2-51/ivn/__init__.py.
+TEST: resource_guard, pytest -q -n 1 trên 4 tệp yêu cầu → 82 passed in 2.31s. test_seg_runner, V2-05, AUDIT-V205 và AUDIT-V215 → 135 passed in 3.68s.
+Toàn bộ pytest mặc định (`tests/`) qua resource_guard, `python -m pytest -q -n 1` → 6151 passed, 42 skipped, 2 xfailed, 50 warnings in 2817.52s (0:46:57).
+REAL_CASES: LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1 PythonSlicer 3.9.10 qua resource_guard PASS real_lower và real_upper. get_real_bundle → load_segmentation → cache cũ → ShellSession, mỗi ca 5 mask draft_ai đúng kích thước, mở bước 2–3, khóa báo cáo, manifest giữ nguyên. Tìm thấy venv và thư mục weights trên macOS.
+Kiểm tĩnh đạt 0 vi phạm portability, 0 phát hiện Windows trên 256 tệp. check_wp_gate.py --wp V2-51 --base main OK. Chờ kiểm chéo, chạy máy trạm Windows và xác nhận lâm sàng. Chưa chạy lại suy luận GPU.
