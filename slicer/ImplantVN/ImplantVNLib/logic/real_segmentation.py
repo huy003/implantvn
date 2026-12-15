@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -28,7 +29,20 @@ SEG_SOURCE_VI = "DentalSegmentator (AI, cần bác sĩ duyệt)"
 SEG_DATASET = "Dataset112_DentalSegmentator_v100"
 SEG_FILES = ("seg.npz", "seg_meta.json")
 _PREDICTOR = "nnUNetv2_predict"
+# Native PE .exe is preferred on Windows; .cmd/.bat are allowed only after
+# strict cmd.exe metacharacter rejection (CVE-2024-24576 / BatBadBut guard).
 _WINDOWS_EXTENSIONS = (".exe", ".cmd", ".bat")
+_WINDOWS_BATCH_EXTENSIONS = (".cmd", ".bat")
+_WINDOWS_CMD_METACHARS = frozenset('&|<>^%!"\r\n\x00')
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_LINK_REPARSE_TAGS = (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
+_IS_JUNCTION = getattr(os.path, "isjunction", None)
+_HOST_PLATFORM = sys.platform
+_ALLOWED_OS_ROOT_SYMLINKS: Dict[str, Dict[str, str]] = {
+    "darwin": {"/var": "private/var", "/tmp": "private/tmp", "/etc": "private/etc"},
+    "linux": {"/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib", "/lib64": "usr/lib64"},
+}
 # nhan DentalSegmentator -> khoa mask trong bundle (khop SEGMENT_SPECS cua demo_case)
 LABEL_TO_MASK_KEY: Dict[str, str] = {
     "maxilla_upper_skull": "maxilla_skull",
@@ -81,13 +95,60 @@ class SegmentationUnavailable(RealSampleError):
     """Thieu may phan doan / weights: Buoc 3 giu khoa (fail-closed)."""
 
 
-def _usable_predictor(path: Path, *, windows: bool) -> bool:
-    # Check the directory entry itself before following any link with is_file().
+def _is_allowed_os_root_symlink(path: Path) -> bool:
+    """Allow only verified canonical OS root aliases (e.g. macOS /var -> private/var)."""
+    allowed = _ALLOWED_OS_ROOT_SYMLINKS.get(_HOST_PLATFORM)
+    if not allowed:
+        return False
+    expected = allowed.get(path.as_posix())
+    if expected is None:
+        return False
     try:
-        if "\x00" in str(path) or path.is_symlink() or not path.is_file():
+        target = path.readlink()
+    except (OSError, AttributeError):
+        return False
+    return str(target).lstrip("/") == expected
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True for POSIX/Windows symlinks or Windows NTFS directory junctions."""
+    try:
+        if path.is_symlink():
+            return True
+        if callable(_IS_JUNCTION) and _IS_JUNCTION(path):
+            return True
+        st = path.lstat()
+    except (OSError, ValueError):
+        return True
+    return getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def _has_symlink_in_chain(path: Path) -> bool:
+    """Check the leaf and every ancestor directory up to root for symlinks/junctions (AUDIT-V251 P2-2)."""
+    cur = path
+    while True:
+        parent = cur.parent
+        if parent == cur:
+            break
+        if _is_symlink_or_junction(cur) and not _is_allowed_os_root_symlink(cur):
+            return True
+        cur = parent
+    return False
+
+
+def _usable_predictor(path: Path, *, windows: bool) -> bool:
+    # Check the leaf AND full parent directory chain before following any link with is_file().
+    try:
+        raw = str(path)
+        if "\x00" in raw or _has_symlink_in_chain(path) or not path.is_file():
             return False
         if windows:
-            return path.stem.lower() == _PREDICTOR.lower() and path.suffix.lower() in _WINDOWS_EXTENSIONS
+            suffix = path.suffix.lower()
+            if path.stem.lower() != _PREDICTOR.lower() or suffix not in _WINDOWS_EXTENSIONS:
+                return False
+            if suffix in _WINDOWS_BATCH_EXTENSIONS and any(ch in _WINDOWS_CMD_METACHARS for ch in raw):
+                return False
+            return True
         return path.name == _PREDICTOR and os.access(path, os.X_OK)
     except (OSError, ValueError):
         return False
@@ -284,7 +345,10 @@ def load_segmentation(
     for name, data in payload.items():
         if man["sha256"].get(name) != hashlib.sha256(data).hexdigest():
             raise RealSampleError(f"Phân đoạn ca thật {d}: sai sha256 ở {name}")
-    meta = json.loads(payload["seg_meta.json"])
+    try:
+        meta = json.loads(payload["seg_meta.json"])
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise RealSampleError(f"Phân đoạn ca thật {d}: seg_meta.json không hợp lệ") from exc
     _model_version(meta)
     if meta.get("review_status") != "draft_ai":
         raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")

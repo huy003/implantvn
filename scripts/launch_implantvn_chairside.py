@@ -1,29 +1,60 @@
-"""Slicer --no-main-window entry point for the four-page ImplantVN shell."""
+"""Slicer --no-main-window entry point for the DIBIX Studio Chairside shell."""
 from __future__ import annotations
 
 import os
 import sys
 from pathlib import Path
 
-TITLE = "ImplantVN Chairside"
+
+def _load_default_brand():
+    try:
+        from ImplantVNLib.branding import get_brand
+
+        return get_brand()
+    except ImportError:
+        ext = Path(globals().get("__file__", sys.argv[0])).resolve().parents[1] / "slicer" / "ImplantVN"
+        ext_str = str(ext)
+        sys.path.insert(0, ext_str)
+        try:
+            from ImplantVNLib.branding import get_brand
+
+            return get_brand()
+        finally:
+            if ext_str in sys.path:
+                sys.path.remove(ext_str)
+
+
+BRAND = _load_default_brand()
+TITLE = BRAND.window_title
 
 
 class ChairsideWindow:
     """Keep the module's existing session, MRML observers and panel lifetime together."""
 
     def __init__(self, slicer, qt, smoke):
+        from ImplantVNLib.branding import get_brand
         from ImplantVNLib.ui.main_shell import panel_width_for
+        from ImplantVNLib.ui.studio_chrome import StudioChrome
 
         self.slicer = slicer
+        self.brand = get_brand()
         self.window = qt.QWidget()
-        self.window.setWindowTitle(TITLE)
+        self.window.setObjectName("DibixStudioWindow")
+        self.window.setWindowTitle(self.brand.window_title)
         if smoke:
             self.window.setAttribute(qt.Qt.WA_DontShowOnScreen)
-        layout = qt.QHBoxLayout(self.window)
-        layout.setContentsMargins(0, 0, 0, 0)
+        outer = qt.QVBoxLayout(self.window)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
         split = qt.QSplitter(qt.Qt.Horizontal)
         split.setChildrenCollapsible(False)
-        layout.addWidget(split)
+
+        right_pane = qt.QWidget()
+        right_layout = qt.QVBoxLayout(right_pane)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+
         viewport = qt.QWidget()
         self.manager = slicer.qSlicerLayoutManager(viewport)
         self.manager.setMRMLScene(slicer.mrmlScene)
@@ -36,17 +67,37 @@ class ChairsideWindow:
         self.shell = self.widget.shell_view
         panel = self.shell.root_widget
         panel.setMinimumWidth(280)
+
+        self.chrome = StudioChrome(
+            self.window,
+            self.shell,
+            self.manager,
+            slicer,
+            brand=self.brand,
+            qt_module=qt,
+        )
+        outer.addWidget(self.chrome.topbar.widget)
+        outer.addWidget(split, 1)
+        outer.addWidget(self.chrome.footer.widget)
+
+        right_layout.addWidget(self.chrome.welcome.widget)
+        right_layout.addWidget(viewport, 1)
+
         split.addWidget(panel)
-        split.addWidget(viewport)
+        split.addWidget(right_pane)
         split.setStretchFactor(1, 1)
         self.window.resize(1280, 800)
         left = panel_width_for(1280)
         split.setSizes([left, 1280 - left])
+        self.chrome.sync()
 
     def start(self, args):
         shell = self.shell
+        chrome = getattr(self, "chrome", None)
         shell.chairside.advanced.setChecked(False)
         shell.set_workflow_mode(args.mode)
+        if chrome is not None:
+            chrome.sync()
         if args.headless_smoke:
             self.window.show()
         else:
@@ -60,6 +111,8 @@ class ChairsideWindow:
                     or session.demo_scene is None or not session.demo_scene.mesh_nodes
                     or session.demo_scene.volume_node.GetImageData() is None):
                 raise RuntimeError("Demo load failed")
+        if chrome is not None:
+            chrome.sync()
         if (shell.session.workflow_mode != args.mode or shell.chairside.advanced.checked
                 or len(shell.chairside.pages) != 4 or not shell.root_widget.visible
                 or self.manager.threeDWidget(0) is None
@@ -68,6 +121,9 @@ class ChairsideWindow:
 
     def shutdown(self, status=0):
         try:
+            chrome = getattr(self, "chrome", None)
+            if chrome is not None:
+                chrome.dispose()
             self.slicer.mrmlScene.Clear(0)
             self.slicer.app.processEvents()
             if self.shell.session.demo_bundle is not None or self.shell.session.demo_scene is not None:

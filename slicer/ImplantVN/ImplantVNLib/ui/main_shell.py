@@ -160,10 +160,20 @@ class ImplantVNShellView:
         self.pdf_output_dir = Path.home() / "ImplantVN_demo_reports"
         self.reslice_measure_panel: Any = None  # A10-02
         self.ios_close_panel: Optional[IOSClosePanel] = None
+        self._refresh_listeners: List[Callable[[], None]] = []
 
         if _HAS_QT:
             self._build_ui()
             self.refresh()
+
+    def add_refresh_listener(self, callback: Callable[[], None]) -> None:
+        """Register an external UI chrome callback invoked after ``refresh()``."""
+        if callback not in self._refresh_listeners:
+            self._refresh_listeners.append(callback)
+
+    def remove_refresh_listener(self, callback: Callable[[], None]) -> None:
+        """Unregister an external UI chrome callback."""
+        self._refresh_listeners = [cb for cb in self._refresh_listeners if cb is not callback]
 
     def _build_ui(self) -> None:
         root = qt.QWidget(self.parent)
@@ -1298,3 +1308,8 @@ class ImplantVNShellView:
         self._refresh_audit_text()
         if self.chairside is not None:
             self.chairside.refresh()
+        for listener in list(self._refresh_listeners):
+            try:
+                listener()
+            except Exception:  # noqa: BLE001 - outer chrome must never break core shell refresh
+                pass

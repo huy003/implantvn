@@ -73,6 +73,7 @@ __all__ = [
     "compute_volume_hash",
     "resolve_device",
     "run_segmentation",
+    "validate_windows_batch_command",
 ]
 
 
@@ -166,6 +167,51 @@ _PATH_FLAG_REDACTIONS: dict[str, str] = {
     "--python-script": "<script_path>",
     "--model-dir": "<model_dir>",
 }
+
+_WINDOWS_BATCH_EXTENSIONS: tuple[str, ...] = (".bat", ".cmd")
+# CVE-2024-24576 (BatBadBut): cmd.exe metacharacters, quote breakouts, and control chars.
+_WINDOWS_CMD_METACHARS: frozenset[str] = frozenset('&|<>^%!"\r\n\x00')
+
+
+def _is_windows_batch_executable(executable: str, *, platform_name: str | None = None) -> bool:
+    plat = sys.platform if platform_name is None else platform_name
+    if not isinstance(plat, str) or not (plat.startswith("win") or plat == "nt"):
+        return False
+    # Windows strips trailing spaces and dots when resolving file extensions.
+    cleaned = executable.rstrip(" .").lower()
+    return cleaned.endswith(_WINDOWS_BATCH_EXTENSIONS)
+
+
+def validate_windows_batch_command(
+    cmd: Sequence[str],
+    *,
+    platform_name: str | None = None,
+) -> None:
+    """Fail closed against CVE-2024-24576 (BatBadBut) when running ``.cmd``/``.bat`` on Windows.
+
+    On Windows, ``CreateProcessW`` implicitly routes ``.cmd``/``.bat`` files through
+    ``cmd.exe /c`` even with ``subprocess.run(..., shell=False)``. Reject the
+    executable or any argument containing ``cmd.exe`` shell control characters
+    (``&``, ``|``, ``<``, ``>``, ``^``, ``%``, ``!``, ``"``, ``\\r``, ``\\n``, ``\\x00``).
+    Never echo raw paths or arguments in the error message.
+    """
+    if not cmd:
+        raise SegmentationError("Empty command for segmentation subprocess.")
+    if not _is_windows_batch_executable(str(cmd[0]), platform_name=platform_name):
+        return
+    for idx, arg in enumerate(cmd):
+        if not isinstance(arg, str):
+            raise SegmentationError(
+                f"Segmentation batch command argument [{idx}] must be str, got {type(arg).__name__}"
+            )
+        bad = [ch for ch in arg if ch in _WINDOWS_CMD_METACHARS]
+        if bad:
+            codes = ", ".join(sorted({f"U+{ord(ch):04X}" for ch in bad}))
+            raise SegmentationError(
+                f"Rejected unsafe cmd.exe shell control character ({codes}) in Windows .cmd/.bat "
+                f"argument [{idx}] (CVE-2024-24576 / BatBadBut fail-closed guard). "
+                "Prefer a native .exe executable or remove shell metacharacters."
+            )
 
 
 def _is_real_number(value: object) -> bool:
@@ -604,7 +650,7 @@ def build_command(
 
     in_path = _normalize_path(input_path, "input_path", allow_pure=True)
     out_path = _normalize_path(output_dir, "output_dir", allow_pure=True)
-    is_windows = plat.startswith("win")
+    is_windows = plat.startswith("win") or plat == "nt"
     is_darwin = plat == "darwin"
 
     if config.backend == "nnunet_cli":
@@ -645,6 +691,7 @@ def build_command(
             cmd.append("--disable_tta")
         if config.extra_args:
             cmd.extend(config.extra_args)
+        validate_windows_batch_command(cmd, platform_name=plat)
         return cmd
 
     if config.backend == "slicer_headless":
@@ -678,6 +725,7 @@ def build_command(
             cmd.extend(["--model-dir", str(config.model_dir)])
         if config.extra_args:
             cmd.extend(config.extra_args)
+        validate_windows_batch_command(cmd, platform_name=plat)
         return cmd
 
     raise SegmentationError(f"Unsupported backend: {config.backend!r}")
@@ -1114,6 +1162,7 @@ def _run_subprocess_backend(
             cmd = build_command(config, in_dir, out_dir, resolved_device)
 
         env = build_subprocess_env(config, resolved_device)
+        validate_windows_batch_command(cmd)
         sanitized_cmd = _sanitize_command_for_metadata(cmd)
 
         try:
