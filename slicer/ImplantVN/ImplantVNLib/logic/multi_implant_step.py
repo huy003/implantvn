@@ -3,23 +3,26 @@ from __future__ import annotations
 
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+import math
 from threading import Event
-from typing import Sequence
+from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ivn import frames, planner, real_setup
+from ivn import frames, planner, real_setup, safety_link
 from ivn.bridge import BridgeCollisionSettings, BridgeDesign, BridgeSupport
+from ivn.canal import CanalPath
 from ivn.catalog import HandpiecePreset, review_catalog
 from ivn.crown import CollisionSettings, VirtualCrownSpec, generate_virtual_crown
 from ivn.crown_eval import CrownEvalConfig
 from ivn.crown_tibase import load_crown_tibase_params
+from ivn.decision.model import DecisionError
 from ivn.fdi_assign import _ARCH_FDI
-from ivn.geom.grid import LabelMap
+from ivn.geom.grid import GeometryError, LabelMap
 from ivn.guide import DrillKitSpec, LipSpec, SleeveSpec
 from ivn.multi_implant import EXACT, ImplantSite, check_common_insertion_path
 
-from .implant_edit import EditPose, _unit
+from .implant_edit import CLINICIAN_CANAL_INPUT, EditPose, _unit, clinician_canal_for
 
 
 def arch(pathway):
@@ -52,8 +55,131 @@ def insertion_frame(points):
     return pose
 
 
+def resolve_clinician_canal(
+    pathway: str,
+    *,
+    session: Any = None,
+    ctx: Any = None,
+) -> Tuple[Any, Optional[str]]:
+    """V2-54: resolve live Step-3 clinician canal via V2-50's shared ``clinician_canal_for``.
+
+    Runs on the UI/caller thread (before submitting work to the background thread) so MRML
+    reads never cross thread boundaries. Returns ``(CanalPath, None)`` when valid,
+    ``(None, reason)`` when invalid/unreadable (fail-closed), or ``(None, None)`` when no
+    clinician canal was traced (or for maxilla cases).
+    """
+    if pathway != "mandible":
+        return None, None
+    if session is not None:
+        inputs = getattr(session, "real_inputs", None)
+        if isinstance(inputs, dict) and CLINICIAN_CANAL_INPUT in inputs:
+            return clinician_canal_for(session)
+    if ctx is not None:
+        path = getattr(ctx, "clinician_canal", None)
+        error = getattr(ctx, "clinician_canal_error", None)
+        if path is not None or error is not None:
+            return path, (None if error is None else str(error))
+    return None, None
+
+
+def _merge_violations(
+    existing: Tuple[str, ...],
+    *,
+    drop: Tuple[str, ...] = (),
+    add: Tuple[str, ...] = (),
+) -> Tuple[str, ...]:
+    out = [v for v in existing if v not in drop]
+    for v in add:
+        if v not in out:
+            out.append(v)
+    return tuple(out)
+
+
+def _apply_clinician_canal_clearances(
+    sites: Sequence[ImplantSite],
+    review: Any,
+    clearances: Tuple[planner.SiteClearances, ...],
+    limits: planner.MultiImplantLimits,
+    *,
+    ai_canal_supplied: bool,
+    clinician_canal: Any,
+    clinician_canal_error: Optional[str],
+) -> Tuple[planner.SiteClearances, ...]:
+    """V2-54: merge Step-3 clinician canal clearance with AI mask using V2-50 conservative rules.
+
+    - Invalid/unreadable clinician canal -> fail closed (``canal_mm=None``, ``canal_unknown``);
+      never silently fall back to an optimistic AI mask PASS.
+    - Valid clinician canal + valid AI mask -> conservative ``min(clin_eff, ai_eff)`` + OR violations.
+    - Valid clinician canal without AI mask -> clinician canal supplies ``canal_mm`` and clearance gate.
+    """
+    updated = []
+    for site, current in zip(sites, clearances):
+        if "outside_fov" in current.violations:
+            updated.append(current)
+            continue
+        if clinician_canal_error is not None or not isinstance(clinician_canal, CanalPath):
+            violations = _merge_violations(
+                current.violations, drop=("canal_clearance",), add=("canal_unknown",)
+            )
+            updated.append(replace(current, canal_mm=None, violations=violations))
+            continue
+        try:
+            cfg = safety_link.SafetyLinkConfig(
+                canal=safety_link.CanalSafetyConfig(clinician_canal),
+                catalog_review=review,
+            )
+            measured = safety_link.measure_safety(
+                site.plan, cfg, error_budget_mm=limits.error_budget_mm
+            )
+            eff = measured.metrics.get("clearance_canal_path_effective_mm")
+            collides = measured.metrics.get("collision_canal_path")
+        except (safety_link.SafetyLinkError, GeometryError, DecisionError, ValueError):
+            eff, collides = None, None
+        if eff is None or collides is None or not math.isfinite(float(eff)):
+            violations = _merge_violations(
+                current.violations, drop=("canal_clearance",), add=("canal_unknown",)
+            )
+            updated.append(replace(current, canal_mm=None, violations=violations))
+            continue
+        eff_val = float(eff)
+        collides_flag = bool(collides)
+        clin_violates = collides_flag or eff_val <= 0.0 or eff_val - 0.0005 < limits.min_canal_mm
+        if ai_canal_supplied:
+            if current.canal_mm is None:
+                add_v = ("canal_unknown", "canal_clearance") if clin_violates else ("canal_unknown",)
+                violations = _merge_violations(current.violations, add=add_v)
+                updated.append(replace(current, canal_mm=None, violations=violations))
+            else:
+                merged_eff = min(eff_val, float(current.canal_mm))
+                violates = (
+                    clin_violates
+                    or "canal_clearance" in current.violations
+                    or merged_eff <= 0.0
+                    or merged_eff - 0.0005 < limits.min_canal_mm
+                )
+                violations = _merge_violations(
+                    current.violations,
+                    drop=("canal_unknown", "canal_clearance"),
+                    add=("canal_clearance",) if violates else (),
+                )
+                updated.append(replace(current, canal_mm=merged_eff, violations=violations))
+        else:
+            violations = _merge_violations(
+                current.violations,
+                drop=("canal_unknown", "canal_clearance"),
+                add=("canal_clearance",) if clin_violates else (),
+            )
+            updated.append(replace(current, canal_mm=eff_val, violations=violations))
+    return tuple(updated)
+
+
 def anatomy(bundle, ctx):
-    """A demo editor intentionally has no masks. Use only the loaded, named segmentations."""
+    """A demo editor intentionally has no masks. Use only the loaded, named segmentations.
+
+    Note (V2-54): live Step-3 clinician-traced ``CanalPath`` is resolved via
+    ``resolve_clinician_canal(pathway, session=..., ctx=...)`` and passed into
+    ``AssessmentRequest`` so multi-implant clearance never silently ignores clinician edits.
+    """
     if bundle.pathway != ctx.pathway:
         raise ValueError("Sai hàm của bộ ảnh")
     lower = bundle.pathway == "mandible"
@@ -182,13 +308,35 @@ class _Cancellable(Sequence):
 @dataclass(frozen=True)
 class AssessmentRequest:
     pathway: str
-    rows: tuple[Draft, ...]
+    rows: Tuple[Draft, ...]
     catalog: dict
     frame: np.ndarray
     volume: planner.Volume
     masks: planner.AnatomyMasks
     values: dict
-    wax_up: WaxUp | None = None
+    wax_up: Optional[WaxUp] = None
+    clinician_canal: Any = None
+    clinician_canal_error: Optional[str] = None
+
+    @classmethod
+    def for_session(
+        cls,
+        session: Any,
+        bundle: Any,
+        ctx: Any,
+        rows: Tuple[Draft, ...],
+        catalog: dict,
+        frame: np.ndarray,
+        values: dict,
+        wax_up: Optional[WaxUp] = None,
+    ) -> "AssessmentRequest":
+        """Build a worker-safe request binding live Step-3 clinician canal from *session*/*ctx*."""
+        masks = anatomy(bundle, ctx)
+        canal_path, canal_error = resolve_clinician_canal(bundle.pathway, session=session, ctx=ctx)
+        return cls(
+            bundle.pathway, rows, catalog, frame, ctx.volume, masks, values, wax_up,
+            clinician_canal=canal_path, clinician_canal_error=canal_error,
+        )
 
     def evaluate(self, cancel):
         if cancel.is_set():
@@ -220,6 +368,16 @@ class AssessmentRequest:
             result = planner.evaluate_multi_implant_plan(
                 sites, **args, volume=self.volume, masks=self.masks, limits=limits,
                 bridge_design=design, collision_settings=settings)
+        if cancel.is_set():
+            raise CancelledError()
+        if self.pathway == "mandible" and (self.clinician_canal is not None or self.clinician_canal_error is not None):
+            clearances = _apply_clinician_canal_clearances(
+                sites, review, result.clearances, limits,
+                ai_canal_supplied=self.masks.mandibular_canal is not None,
+                clinician_canal=self.clinician_canal,
+                clinician_canal_error=self.clinician_canal_error,
+            )
+            result = replace(result, clearances=clearances)
         if cancel.is_set():
             raise CancelledError()
         return result

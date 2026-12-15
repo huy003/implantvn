@@ -232,8 +232,10 @@ class CanalPanel:
                 self._startup_error = str(exc)
                 self._end_placement()
                 self._update_status()
+                self._sync_step7()
                 return
             self._startup_error = ""
+            self._sync_step7()
         self._scene.set_visible(True, editable=True)
         self._place.setCurrentNode(self._scene.markups)
         self._place.setPlaceModePersistency(True)
@@ -425,8 +427,12 @@ class CanalPanel:
             self._update_draft()
 
     def clinician_canal(self) -> Any:
-        """Canal for Step 7: CanalPath, an error string for invalid manual points, or None."""
-        if self._scene is None or self._bundle is not self.session.demo_bundle or not self._eligible():
+        """Canal for Step 7: CanalPath, an error string for invalid/faulted manual canal, or None."""
+        if self._bundle is not self.session.demo_bundle or not self._eligible():
+            return None
+        if self._startup_error:
+            return f"không khởi tạo được trình vẽ ống thần kinh: {self._startup_error}"
+        if self._scene is None:
             return None
         self.flush_pending()
         if self._sync_error is not None:
@@ -493,6 +499,7 @@ class CanalPanel:
         if self.widget is not None:
             self._timer.stop()
         self._sync_error = None
+        self._startup_error = ""
         self.clearance_mm = None
         self._measurement_error = None
         if self._scene is not None:

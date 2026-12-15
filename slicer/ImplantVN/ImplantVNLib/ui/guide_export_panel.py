@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 from uuid import uuid4
 
 import numpy as np
@@ -37,7 +37,7 @@ from ..logic.guide_export_step import (
     run_pose_with_options,
     simulated_drill_inputs,
 )
-from ..logic.chairside_export import Package, require_export
+from ..logic.chairside_export import Package, is_clinic_case, require_export, require_plan_matches_approved
 from ..logic.real_sample import REAL_DATA_KIND, is_real_key
 from ..logic.workflow_gate import WorkflowGateError
 from .drill_protocol_panel import DrillProtocolPanel
@@ -66,8 +66,15 @@ class GuideExportPanel:
     _insertion_job = None
     _insertion_error = None
     drill_panel = None
+    actor_provider: Any = None
 
-    def __init__(self, session: Any, ios_provider: Any = None, pose_provider: Any = None) -> None:
+    def __init__(
+        self,
+        session: Any,
+        ios_provider: Any = None,
+        pose_provider: Any = None,
+        actor_provider: Any = None,
+    ) -> None:
         import ctk
         import qt
         import slicer
@@ -75,6 +82,7 @@ class GuideExportPanel:
         self.session = session
         self.ios_provider = ios_provider          # A11-20: () -> model IOS đã ghép (reg_panel._model)
         self.pose_provider = pose_provider        # A11-20: () -> EditPose hiện tại của editor Bước 7 (kể cả bản xem thử ESTIMATED)
+        self.actor_provider = actor_provider      # CS-2: () -> mã bác sĩ hiện hành để kiểm cổng trước khi xuất STL
         self.output_dir_provider = None           # A11-20: () -> thư mục (probe/test không mở hộp thoại)
         self._context = None
         self._preview_dir: Any = None
@@ -747,10 +755,17 @@ class GuideExportPanel:
             return export_guide_preview(output_dir, result, label=PREVIEW_LABEL,
                                         offset_source=preset["values"]["guide.offset_mm"]["source"], started=started)
 
-    def _export_from_pose(self, bundle: Any) -> None:
+    def _export_actor(self) -> str:
+        provider = getattr(self, "actor_provider", None)
+        return str(provider()) if callable(provider) else ""
+
+    def _export_from_pose(self, bundle: Any, *, actor: Optional[str] = None) -> None:
         """Máng từ pose implant bác sĩ kéo + ghép IOS-CBCT tự động (A11-20, K28)."""
         import qt
 
+        export_actor = self._export_actor() if actor is None else actor
+        require_export(self.session, export_actor)
+        require_plan_matches_approved(self.session, self._implant_plan())
         inputs = (self._revision, self._export_key())
         if self.output_dir_provider is not None:
             folder = self.output_dir_provider()
@@ -758,9 +773,11 @@ class GuideExportPanel:
             folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
         if not folder or inputs != (self._revision, self._export_key()):
             return
+        require_export(self.session, export_actor)
         output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
         self.status.setText("Đang dựng máng từ vị trí implant (ESTIMATED)…")
         plan, mesh = self._implant_plan(), self._registered_mesh()
+        require_plan_matches_approved(self.session, plan)
         result = self._run_from_pose(bundle, plan, mesh, output_dir, self._opt("undercut", 0.5),
                                      self._opt("eps", 0.05), self._opt("spacing", 0.23), publish=True,
                                      options=self._options())
@@ -862,9 +879,16 @@ class GuideExportPanel:
                 tuple((k, _Identity(v)) for k, v in getattr(bundle, "masks", {}).items()),
                 self._processing_flags(), self._site_fdi(), self._landmark_key(), suggested, self._direction_key())
 
+    def _clinic_preview_approved(self) -> bool:
+        if not is_clinic_case(self.session):
+            return True
+        gate = getattr(self.session, "gate", None)
+        can_export = getattr(gate, "can_export_report", None)
+        return bool(can_export()) if callable(can_export) else False
+
     def _preview_key(self) -> Any:
         if (self._insertion_error or not self.session.demo_mode or not self.session.is_real_case()
-                or not self._clinician_allowed()):
+                or not self._clinician_allowed() or not self._clinic_preview_approved()):
             return None
         key = self._export_key()
         return key if key[2] is not None and key[3] is not None and not key[5] else None
@@ -873,7 +897,7 @@ class GuideExportPanel:
         if self._disposed:
             return
         allowed = self._clinician_allowed()
-        demo = allowed and self.session.demo_mode and self.session.is_real_case()
+        demo = allowed and self.session.demo_mode and self.session.is_real_case() and self._clinic_preview_approved()
         if hasattr(self, "gingival_marks"):
             if not hasattr(self, "_option_bundle"):
                 self._option_bundle = self.session.demo_bundle
@@ -973,10 +997,14 @@ class GuideExportPanel:
         if hasattr(self, "_place"):
             self._place.setPlaceModeEnabled(False)
         try:
+            if is_clinic_case(self.session):
+                require_export(self.session, self._export_actor())
             key = self._preview_key()
             if key is None:
                 raise GuidePipelineError("Ghép IOS–CBCT ở Bước 4 và đặt implant ở Bước 7 trước khi xem máng")
             plan, mesh = self.session.current_real_pose().to_plan(), self._registered_mesh()
+            if is_clinic_case(self.session):
+                require_plan_matches_approved(self.session, plan)
             # Tách mảng khỏi vòng đời model MRML trước khi đưa vào worker.
             mesh = tuple(a.copy() for a in mesh)
             self._clear_preview()
@@ -989,6 +1017,10 @@ class GuideExportPanel:
             self.status.setText(f"{PREVIEW_LABEL}\nĐang dựng máng…")
             self._preview_timer.start()
             self.refresh()
+        except WorkflowGateError as exc:
+            self._clear_preview()
+            self.status.setText(f"BLOCKED — {exc}")
+            raise
         except (DecisionError, GuideError, ValueError, OSError, RuntimeError) as exc:
             self._clear_preview()
             self.status.setText(f"{PREVIEW_LABEL}\nKhông dựng được máng: {exc}")
@@ -1005,6 +1037,13 @@ class GuideExportPanel:
                 self._clear_preview()
                 self.status.setText("")
                 return
+            if is_clinic_case(self.session):
+                try:
+                    require_export(self.session, self._export_actor())
+                except WorkflowGateError:
+                    self._clear_preview()
+                    self.status.setText("")
+                    return
             result = future.result()
             # A geometry-only preview can omit the optional processing summary.
             # Publishing always rebuilds the guide and validates its own metadata.
@@ -1063,6 +1102,7 @@ class GuideExportPanel:
         if key != (self._revision, self._export_key()):
             raise GuidePipelineError("Đầu vào đã đổi khi chọn thư mục. Hãy kiểm tra lại.")
         plan = self._implant_plan()
+        require_plan_matches_approved(self.session, plan)
         mesh = tuple(a.copy() for a in self._registered_mesh())
         snapshot = self._snapshot()
         package = Package(Path(folder), self._opt("spacing", 0.23), options=snapshot.guide_options)
@@ -1075,6 +1115,7 @@ class GuideExportPanel:
             raise
         self.step.reset()
         self._package_job = (future, package, key, actor)
+        self._package_plan = plan
         self.status.setText("Đang dựng lại STL và kiểm tra gói…")
         self._package_timer.start()
         self.refresh()
@@ -1084,15 +1125,23 @@ class GuideExportPanel:
         if job is None or not job[0].done():
             return
         future, package, key, actor = job
+        submitted_plan = getattr(self, "_package_plan", None)
         self._package_timer.stop()
 
         def check() -> None:
             require_export(self.session, actor)
+            if submitted_plan is not None:
+                require_plan_matches_approved(self.session, submitted_plan)
             if self._package_job is not job or key != (self._revision, self._export_key()):
                 raise GuidePipelineError("Dữ liệu hoặc quyền đã đổi. Không công bố gói.")
 
         def render(folder: Path) -> Path:
-            if self.session.demo_mode:
+            is_clinic = (
+                bool(self.session.is_clinic_case())
+                if callable(getattr(self.session, "is_clinic_case", None))
+                else False
+            )
+            if self.session.demo_mode and not is_clinic:
                 return self.session.export_draft_report(folder)
             return self.session.export_demo_report(folder, actor)
 
@@ -1124,8 +1173,10 @@ class GuideExportPanel:
             bundle = self.session.demo_bundle
             if bundle is None:
                 raise GuidePipelineError("Cần nạp ca để xác định hàm trên hay hàm dưới")
+            actor = self._export_actor()
+            require_export(self.session, actor)
             if self._auto_mode():
-                self._export_from_pose(bundle)
+                self._export_from_pose(bundle, actor=actor)
                 return
             if self._using_suggestion():
                 raise GuidePipelineError("Đường nướu gắn với IOS đã ghép và vị trí trụ hiện tại. "
@@ -1134,6 +1185,7 @@ class GuideExportPanel:
             if opening is None:
                 raise GuidePipelineError("Cần chọn phía mở hốc sleeve")
             plan = self._implant_plan()
+            require_plan_matches_approved(self.session, plan)
             channel = self._value("channel")
             sleeve = SleeveSpec(channel, self._value("outer"), self._value("height"), self._value("offset"))
             seat = SleeveSeatSpec(self._value("seat"), channel, opening, self._value("shoulder"))
@@ -1152,9 +1204,15 @@ class GuideExportPanel:
             vertices, faces = mesh_from_model_node(self.ios.currentNode())
             rim = points_from_markups_node(self.rim.currentNode())
             inputs = (self._revision, self._export_key())
-            folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
+            if getattr(self, "output_dir_provider", None) is not None:
+                folder = self.output_dir_provider()
+            else:
+                folder = qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu bản xuất")
             if not folder or inputs != (self._revision, self._export_key()):
                 return
+            require_export(self.session, actor)
+            require_plan_matches_approved(self.session, plan)
+            require_plan_matches_approved(self.session, self._implant_plan())
             output_dir = Path(folder) / f"guide-research-{uuid4().hex[:12]}"
             result = self.step.export(
                 vertices, faces, footprint_points_lps=rim, sleeves=(SleeveInput(plan, sleeve, seat),),
@@ -1170,14 +1228,23 @@ class GuideExportPanel:
                 lines.append(provenance_text(crop))      # A11-13: nguồn gốc crop IOS (ESTIMATED, cần bác sĩ xác nhận)
             lines.append(str(result.stl_path))
             self.status.setText("\n".join(lines))
+        except WorkflowGateError as exc:
+            self.status.setText(f"BLOCKED — {exc}")
+            raise
         except (DecisionError, GuideError, MeshError, ValueError, OSError) as exc:
             self.status.setText(f"Xuất STL thất bại — {exc}")
         finally:
             self.refresh()
 
 
-def attach_guide_export_panel(layout: Any, session: Any, ios_provider: Any = None, pose_provider: Any = None) -> GuideExportPanel:
+def attach_guide_export_panel(
+    layout: Any,
+    session: Any,
+    ios_provider: Any = None,
+    pose_provider: Any = None,
+    actor_provider: Any = None,
+) -> GuideExportPanel:
     """Attach at Step 7 using `attach_guide_export_panel(layout, session)`."""
-    panel = GuideExportPanel(session, ios_provider, pose_provider)
+    panel = GuideExportPanel(session, ios_provider, pose_provider, actor_provider=actor_provider)
     layout.addWidget(panel.widget)
     return panel

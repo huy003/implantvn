@@ -410,7 +410,8 @@ class ImplantVNShellView:
             from .guide_export_panel import attach_guide_export_panel  # A10-06: luồng máng đầu-cuối -> STL (nháp)
 
             self.guide_export_panel = attach_guide_export_panel(
-                layout, self.session, ios_provider=self._registered_ios_model, pose_provider=self.session.current_real_pose)
+                layout, self.session, ios_provider=self._registered_ios_model,
+                pose_provider=self.session.current_real_pose, actor_provider=self._actor_id)
         if step.index == 3:  # A10-03: sửa ống thần kinh hàm dưới (panel riêng ở ui/canal_panel.py)
             from .canal_panel import attach_canal_panel
 
@@ -969,7 +970,7 @@ class ImplantVNShellView:
         if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
             return
         try:
-            if self.session.demo_mode and self.session.is_real_case():
+            if self.session.demo_mode and self.session.is_real_case() and not self.session.is_clinic_case():
                 out = self.session.export_draft_report(self.pdf_output_dir)
                 self._set_status(f"Đã xuất PDF Nháp (Trải nghiệm): {out}")
             else:

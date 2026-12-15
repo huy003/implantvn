@@ -17,14 +17,60 @@ from .guide_export_step import GuideOptions
 from .workflow_gate import WorkflowGateError
 
 
-def require_export(session: Any, actor: str) -> None:
+def is_clinic_case(session: Any) -> bool:
+    """True if *session* holds a local clinic patient case (``LOCAL_CLINIC_CBCT``)."""
+    from .real_sample import CLINIC_DATA_KIND
+
+    return (
+        bool(session.is_clinic_case())
+        if callable(getattr(session, "is_clinic_case", None))
+        else getattr(getattr(session, "demo_bundle", None), "data_kind", None) == CLINIC_DATA_KIND
+    )
+
+
+def approval_required(session: Any) -> bool:
+    """True whenever full clinical approval (Steps 1..9 + Step 8 pose + canal PASS) is mandatory."""
+    return (not bool(getattr(session, "demo_mode", False))) or is_clinic_case(session)
+
+
+def require_plan_matches_approved(session: Any, plan: Any) -> None:
+    """P1-A: require the exact CAD plan to match ``session.real_decision_pose`` when approval is required."""
+    if not approval_required(session):
+        return
+    from .implant_edit import EditPose, PlacementEditError
+
+    decided = getattr(session, "real_decision_pose", None)
+    current = session.current_real_pose() if callable(getattr(session, "current_real_pose", None)) else None
+    if decided is None or current is None or plan is None:
+        raise WorkflowGateError(
+            "Kế hoạch đưa vào CAD chưa khớp vị trí implant đã chốt ở Bước 8: "
+            "cần đo lại an toàn và duyệt lại Bước 8/9 trước khi xuất STL."
+        )
+    try:
+        decided_pose = EditPose.from_pose(decided)
+        current_pose = EditPose.from_pose(current)
+        plan_pose = EditPose.from_pose(plan)
+    except (AttributeError, TypeError, ValueError, PlacementEditError) as exc:
+        raise WorkflowGateError(
+            "Kế hoạch đưa vào CAD không hợp lệ so với vị trí implant đã chốt ở Bước 8."
+        ) from exc
+    if not decided_pose.same_as(current_pose) or not decided_pose.same_as(plan_pose):
+        raise WorkflowGateError(
+            "Trục, vị trí hoặc kích thước implant đưa vào CAD khác phương án đã chốt ở Bước 8: "
+            "cần đo lại an toàn và duyệt lại Bước 8/9 trước khi xuất STL."
+        )
+
+
+def require_export(session: Any, actor: str, *, plan: Any = None) -> None:
     if (session.layers.mode != "clinician" or not session.is_real_case()
             or session.gate.is_intake_blocked or session.current_real_pose() is None):
         raise WorkflowGateError("Cần ca mẫu, vị trí implant hiện hành và chế độ bác sĩ.")
-    if not session.demo_mode:
+    if approval_required(session):
         from .real_plan import _require_export
 
         _require_export(session, actor, "gói nghiên cứu")
+        if plan is not None:
+            require_plan_matches_approved(session, plan)
 
 
 def _validate_postprocessing(md: dict, options: GuideOptions | None) -> None:

@@ -353,8 +353,9 @@ class MultiImplantPanel:
                               tuple(self._mesh(k) for k in ("left", "right") if self.nodes[k].currentNode()),
                               bool(self.confirm.checked))
         ctx = self.editor.ctx
-        request = multi.AssessmentRequest(self.bundle.pathway, rows, self.catalog, frame, ctx.volume,
-                                          multi.anatomy(self.bundle, ctx), values, wax)
+        request = multi.AssessmentRequest.for_session(
+            self.session, self.bundle, ctx, rows, self.catalog, frame, values, wax)
+        self._submitted_canal = (request.clinician_canal, request.clinician_canal_error)
         self.step.start(request)
         self.status.setText("Đang đánh giá · An toàn UNKNOWN")
         self.timer.start()
@@ -364,6 +365,16 @@ class MultiImplantPanel:
         if not self.active() or self.primary_pose != self.editor.current_pose:
             self.invalidate()
             return
+        submitted = getattr(self, "_submitted_canal", None)
+        if submitted is not None:
+            live_path, live_error = multi.resolve_clinician_canal(
+                getattr(self.bundle, "pathway", ""),
+                session=self.session,
+                ctx=getattr(self.editor, "ctx", None),
+            )
+            if live_path is not submitted[0] or live_error != submitted[1]:
+                self.invalidate()
+                return
         self._guard(self._publish)
 
     def _publish(self):
