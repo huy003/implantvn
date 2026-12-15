@@ -115,15 +115,19 @@ def test_g1_curved_anterior_segment_and_single_tooth_height_dominant(jaw):
     est_arc = gp.occlusal_axis(pts_arc, jaw)
     assert math.degrees(math.acos(np.clip(float(est_arc @ up_arc), -1.0, 1.0))) < 5.0
 
-    # Single narrow incisor where SI height (22 mm) is the LARGEST PCA variance (eig[2]).
+    # Single narrow incisor where SI height (22 mm) is the LARGEST PCA variance (eig[2]):
+    # without independent reference_up_lps it is geometrically indistinguishable from a rolled 3-tooth bar -> fail closed;
+    # with explicit reference_up_lps it recovers the exact occlusal axis.
     rng = np.random.default_rng(9)
     single = np.column_stack([
         rng.uniform(-4.0, 4.0, 1500),
         rng.uniform(-3.0, 3.0, 1500),
         rng.uniform(-11.0, 11.0, 1500),
     ])
-    est_single = gp.occlusal_axis(single, jaw)
     expect = np.array([0.0, 0.0, -1.0 if jaw == "upper" else 1.0])
+    with pytest.raises(gp.GuidePipelineError):
+        gp.occlusal_axis(single, jaw)
+    est_single = gp.occlusal_axis(single, jaw, reference_up_lps=expect)
     assert float(est_single @ expect) > math.cos(math.radians(3.0))
 
 
@@ -785,3 +789,164 @@ def test_g6b_pose_diameter_and_length_reject_invalid_and_bool_with_guide_pipelin
             diameter_mm=True, length_mm=10.0, teeth_points_lps=v_plane,
             jaw="lower", output_dir=tmp_path / "bool_saved_dim", saved_input=saved,
         )
+
+
+# --------------------------------------------------------------------------- AUDIT-V258R2 regressions
+
+
+def _rot_x(deg: float) -> np.ndarray:
+    t = math.radians(deg)
+    return np.array([[1.0, 0.0, 0.0], [0.0, math.cos(t), -math.sin(t)], [0.0, math.sin(t), math.cos(t)]], dtype=np.float64)
+
+
+def _rot_y(deg: float) -> np.ndarray:
+    t = math.radians(deg)
+    return np.array([[math.cos(t), 0.0, math.sin(t)], [0.0, 1.0, 0.0], [-math.sin(t), 0.0, math.cos(t)]], dtype=np.float64)
+
+
+def test_g1_r2_p0_curved_gap_closed_6teeth_crown_bar3_coronal_u_fail_closed_and_block_stl(guide_inputs):  # noqa: F811
+    """AUDIT-V258R2 P0: all 4 curved/short/bar/coronal-U 60-75 deg counterexamples fail closed with 0 guide.stl."""
+    bad = np.array([0.0, -math.sqrt(1.0 - 0.15**2), 0.15], dtype=np.float64)
+    bad_roll = np.array([-math.sqrt(1.0 - 0.15**2), 0.0, 0.15], dtype=np.float64)
+    vertices, faces, _, base_params = guide_inputs
+    orig_sleeve = base_params["sleeves"][0]
+
+    def assert_blocks_stl(sub_name: str, teeth_pts, axis_vec, teeth_f=None):
+        p = dict(base_params)
+        p["output_dir"] = base_params["output_dir"].parent / f"r2_{sub_name}"
+        p["sleeves"] = (replace(orig_sleeve, plan=replace(orig_sleeve.plan, axis_lps=tuple(float(c) for c in axis_vec))),)
+        p["catalog_review"] = None
+        with pytest.raises(gp.GuidePipelineError, match="UNKNOWN"):
+            gp.run_guide_pipeline(
+                vertices, faces, teeth_points_lps=teeth_pts, teeth_faces=teeth_f, prepare_only=False, **p,
+            )
+        assert not (p["output_dir"] / "guide.stl").exists()
+
+    # 1. Curved partial arch cloud around anterior gap (R=22, phi in +- [12, 82] deg, BL=7, H=17) across 45..75 deg.
+    for deg in (45.0, 48.0, 60.0, 75.0):
+        rx = _rot_x(-deg)
+        up_true = rx @ np.array([0.0, 0.0, -1.0])
+        for seed in range(25):
+            rng = np.random.default_rng(seed)
+            side = rng.choice([-1.0, 1.0], 2000)
+            th = np.radians(side * rng.uniform(12.0, 82.0, 2000))
+            rr = 22.0 + rng.uniform(-3.5, 3.5, 2000)
+            pts = np.column_stack([rr * np.sin(th), -rr * np.cos(th), rng.uniform(-8.5, 8.5, 2000)]) @ rx.T
+            chk = gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts, strict_per_implant=True)
+            assert chk.status == "UNKNOWN", (deg, seed, chk)
+        assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts, reference_up_lps=up_true).status == "WARNING"
+        assert gp.check_jaw_orientation("upper", [-up_true], teeth_points_lps=pts, reference_up_lps=up_true).status == "CONSISTENT"
+        if deg == 60.0:
+            assert_blocks_stl("curved_gap60", pts, bad)
+
+    # 2. Watertight closed 6-tooth curved mesh (7x7x17 mm, R=22) at 60/75 deg.
+    for deg in (60.0, 75.0):
+        rx = _rot_x(-deg)
+        up_true = rx @ np.array([0.0, 0.0, -1.0])
+        vs, fs = [], []
+        for idx, d in enumerate((-70.0, -48.0, -26.0, 26.0, 48.0, 70.0)):
+            td = math.radians(d)
+            bv, bf = _make_box(-3.5, 3.5, -3.5, 3.5, -8.5, 8.5)
+            rz = np.array([[math.cos(td), -math.sin(td), 0.0], [math.sin(td), math.cos(td), 0.0], [0.0, 0.0, 1.0]])
+            cen = np.array([22.0 * math.sin(td), -22.0 * math.cos(td), 0.0])
+            vs.append((bv @ rz.T + cen) @ rx.T)
+            fs.append(bf + 8 * idx)
+        v6, f6 = np.vstack(vs), np.vstack(fs)
+        validate_closed_mesh(v6[:8], f6[:12])
+        assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=v6, teeth_faces=f6, strict_per_implant=True).status == "UNKNOWN"
+        assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=v6, teeth_faces=f6, reference_up_lps=up_true).status == "WARNING"
+        assert gp.check_jaw_orientation("upper", [-up_true], teeth_points_lps=v6, teeth_faces=f6, reference_up_lps=up_true).status == "CONSISTENT"
+        if deg == 60.0:
+            assert_blocks_stl("closed_6teeth60", v6, bad, teeth_f=f6)
+
+    # 3. Short crown segment (30x11.5x7.5 & 30x15x7.5) and 3-tooth bars (25x8x10 & square 25x8x8) at 60/75 deg.
+    for deg in (60.0, 75.0):
+        rx, ry = _rot_x(-deg), _rot_y(deg)
+        cases = (
+            ("crown_11p5", (15.0, 5.75, 3.75), rx, bad),
+            ("crown_15", (15.0, 7.5, 3.75), rx, bad),
+            ("bar3_10", (12.5, 4.0, 5.0), ry, bad_roll),
+            ("bar3_sq8", (12.5, 4.0, 4.0), ry, bad_roll),
+        )
+        for cname, dims, rot_m, b_ax in cases:
+            for seed in range(20):
+                rng = np.random.default_rng(seed)
+                pts = np.column_stack([
+                    rng.uniform(-dims[0], dims[0], 2000),
+                    rng.uniform(-dims[1], dims[1], 2000),
+                    rng.uniform(-dims[2], dims[2], 2000),
+                ]) @ rot_m.T
+                assert gp.check_jaw_orientation("upper", [b_ax], teeth_points_lps=pts, strict_per_implant=True).status == "UNKNOWN"
+            if deg == 60.0:
+                assert_blocks_stl(f"{cname}_60", pts, b_ax)
+
+    # 4. Coronal U-shape with apical bone bridge (r in [16, 21], phi in [-0.78pi, 0.78pi], BL=7) at 60/75 deg.
+    for deg in (60.0, 75.0):
+        rx = _rot_x(-deg)
+        up_true = rx @ np.array([0.0, 0.0, -1.0])
+        for seed in range(25):
+            rng = np.random.default_rng(seed)
+            th = rng.uniform(-0.78 * math.pi, 0.78 * math.pi, 2500)
+            rr = rng.uniform(16.0, 21.0, 2500)
+            pts_u = np.column_stack([rr * np.sin(th), rng.uniform(-3.5, 3.5, 2500), -rr * np.cos(th)]) @ rx.T
+            assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts_u, strict_per_implant=True).status == "UNKNOWN"
+        assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts_u, reference_up_lps=up_true).status == "WARNING"
+        assert gp.check_jaw_orientation("upper", [-up_true], teeth_points_lps=pts_u, reference_up_lps=up_true).status == "CONSISTENT"
+        if deg == 60.0:
+            assert_blocks_stl("coronal_u60", pts_u, bad)
+
+
+def test_g1_r2_p1_upright_0deg_ap_gt_lr_kennedy_ii_and_front_half_consistent():
+    """AUDIT-V258R2 P1: upright 0 deg AP>LR arch, Kennedy II arch, and front-half arch stay CONSISTENT."""
+    rng = np.random.default_rng(2027)
+
+    # 1. Narrow AP > LR horseshoe (44 x 54 x 14 mm) and deep (40 x 58 x 14 mm).
+    n1, n2 = 1500, 1500
+    th1 = rng.uniform(-0.5 * math.pi, 0.5 * math.pi, n1)
+    s2 = rng.choice([-1.0, 1.0], n2)
+    ap_lr = np.vstack([
+        np.column_stack([rng.uniform(19.0, 22.0, n1) * np.sin(th1), -rng.uniform(19.0, 22.0, n1) * np.cos(th1) - 5.0, rng.uniform(-7.0, 7.0, n1)]),
+        np.column_stack([s2 * rng.uniform(19.0, 22.0, n2), rng.uniform(-5.0, 27.0, n2), rng.uniform(-7.0, 7.0, n2)]),
+    ])
+    ap_deep = np.vstack([
+        np.column_stack([rng.uniform(17.0, 20.0, n1) * np.sin(th1), -rng.uniform(17.0, 20.0, n1) * np.cos(th1) - 9.0, rng.uniform(-7.0, 7.0, n1)]),
+        np.column_stack([s2 * rng.uniform(17.0, 20.0, n2), rng.uniform(-9.0, 29.0, n2), rng.uniform(-7.0, 7.0, n2)]),
+    ])
+
+    # 2. Kennedy Class II unilateral arch (phi in [-0.30*pi, +0.82*pi]).
+    th_k2 = rng.uniform(-0.30 * math.pi, 0.82 * math.pi, 3000)
+    r_k2 = 24.0 + rng.uniform(-3.0, 3.0, 3000)
+    k2 = np.column_stack([r_k2 * np.sin(th_k2), -r_k2 * np.cos(th_k2), rng.uniform(-8.0, 8.0, 3000)])
+
+    # 3. Front-half arch y <= P50(y) (bilateral posterior edentulous / moderate FOV).
+    th_f = np.radians(rng.uniform(-120.0, 120.0, 4000))
+    r_f = 25.0 + rng.uniform(-3.0, 3.0, 4000)
+    full_arch = np.column_stack([r_f * np.sin(th_f), -r_f * np.cos(th_f), rng.uniform(-8.0, 8.0, 4000)])
+    front50 = full_arch[full_arch[:, 1] <= np.percentile(full_arch[:, 1], 50.0)]
+
+    for pts in (ap_lr, ap_deep, k2, front50):
+        for jaw, good_ax, rev_ax, expect_up in (
+            ("lower", (0.0, 0.0, -1.0), (0.0, 0.0, 1.0), np.array([0.0, 0.0, 1.0])),
+            ("upper", (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), np.array([0.0, 0.0, -1.0])),
+        ):
+            chk_ok = gp.check_jaw_orientation(jaw, [good_ax], teeth_points_lps=pts)
+            chk_bad = gp.check_jaw_orientation(jaw, [rev_ax], teeth_points_lps=pts)
+            assert chk_ok.status == "CONSISTENT" and not chk_ok.warning
+            assert chk_bad.status == "WARNING" and chk_bad.warning
+            assert float(np.asarray(chk_ok.occlusal_up_lps) @ expect_up) > math.cos(math.radians(3.0))
+
+    # SE(3) invariance (||t|| = 1000 mm) on Kennedy II curved arch with reference_up_lps.
+    rot = Rotation.from_euler("xyz", [55.0, -40.0, 110.0], degrees=True).as_matrix()
+    t1000 = np.array([600.0, -700.0, 387.2983346207417])
+    up0 = gp.occlusal_axis(k2, "lower")
+    up_se3 = gp.occlusal_axis(k2 @ rot.T + t1000, "lower", reference_up_lps=rot @ up0)
+    np.testing.assert_allclose(up_se3, rot @ up0, atol=1e-11)
+
+
+def test_g1_r2_defense_in_depth_run_guide_pipeline_blocks_flipped_open_ios(guide_inputs):  # noqa: F811
+    """run_guide_pipeline cross-checks open IOS Stokes normal & outward winding before exporting guide.stl."""
+    vertices, faces, cap, params = guide_inputs
+    open_flipped = faces[~cap][:, ::-1]
+    with pytest.raises(gp.GuidePipelineError):
+        gp.run_guide_pipeline(vertices, open_flipped, prepare_only=False, **params)
+    assert not (params["output_dir"] / "guide.stl").exists()
