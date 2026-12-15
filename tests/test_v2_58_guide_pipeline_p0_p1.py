@@ -18,6 +18,7 @@ Covers all 7 findings (2 P0 + 3 P1 + 2 P2) from the Round 2 Deep Geometric Audit
 """
 from __future__ import annotations
 
+import itertools
 import math
 import warnings
 from dataclasses import replace
@@ -30,6 +31,7 @@ from ivn import guide_pipeline as gp, guide_window as gw, ios_close
 from ivn.decision.model import ImplantPlan
 from ivn.guide import SleeveSpec
 from ivn.guide_body import _validate_polygon
+from ivn.mesh_offset import validate_closed_mesh
 from tests.test_guide_pipeline import guide_inputs  # noqa: F401 - pytest fixture
 
 
@@ -187,6 +189,102 @@ def test_g1_strict_per_implant_catches_minority_reversed_implant():
     assert chk_ok.status == "CONSISTENT" and not chk_ok.warning
 
 
+def _four_tooth_blocks(tilt_deg: float, *, open_apical: bool):
+    """4 separate 7 x 7.5 x 22 mm maxillary tooth blocks inclined by tilt_deg."""
+    t = math.radians(tilt_deg)
+    up = np.array([0.0, -math.sin(t), -math.cos(t)], dtype=np.float64)
+    bl = np.array([0.0, math.cos(t), -math.sin(t)], dtype=np.float64)
+    md = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    rot = np.column_stack([md, bl, up])
+    if np.linalg.det(rot) < 0.0:
+        bl = -bl
+        rot = np.column_stack([md, bl, up])
+    bv = np.array([
+        [-3.5, -3.75, -11.0], [3.5, -3.75, -11.0], [3.5, 3.75, -11.0], [-3.5, 3.75, -11.0],
+        [-3.5, -3.75, 11.0], [3.5, -3.75, 11.0], [3.5, 3.75, 11.0], [-3.5, 3.75, 11.0],
+    ], dtype=np.float64)
+    bf = np.array([
+        [0, 2, 1], [0, 3, 2],  # -z apical cap
+        [4, 5, 6], [4, 6, 7],  # +z occlusal cap
+        [0, 1, 5], [0, 5, 4],
+        [2, 3, 7], [2, 7, 6],
+        [0, 4, 7], [0, 7, 3],
+        [1, 2, 6], [1, 6, 5],
+    ], dtype=np.int64)
+    if open_apical:
+        bf = bf[2:]
+    vs, fs = [], []
+    for idx, cx in enumerate((-11.25, -3.75, 3.75, 11.25)):
+        vs.append(bv @ rot.T + cx * md)
+        fs.append(bf + 8 * idx)
+    return np.vstack(vs), np.vstack(fs), up
+
+
+@pytest.mark.parametrize("tilt_deg,expect_no_ref", [
+    (32.0, "WARNING"),
+    (45.0, "UNKNOWN"),
+    (48.0, "UNKNOWN"),
+    (60.0, "UNKNOWN"),
+])
+def test_g1_steep_tilts_32_45_48_60_fail_closed_without_ref_and_recover_with_ref(
+    tilt_deg, expect_no_ref, tmp_path
+):
+    bad = np.array([0.0, -math.sqrt(1.0 - 0.15**2), 0.15])
+    for seed in range(25):
+        pts, up_true = _proclined_anterior_segment(tilt_deg=tilt_deg, jaw="upper", seed=seed)
+        chk = gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts, strict_per_implant=True)
+        assert chk.status == expect_no_ref, (tilt_deg, seed, chk)
+        assert chk.status != "CONSISTENT"
+        # With explicit independent reference_up_lps=up_true, every angle recovers up_true and flags bad.
+        if seed in (0, 7, 24):
+            chk_bad_ref = gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts, reference_up_lps=up_true)
+            chk_ok_ref = gp.check_jaw_orientation("upper", [-up_true], teeth_points_lps=pts, reference_up_lps=up_true)
+            assert chk_bad_ref.status == "WARNING"
+            assert chk_ok_ref.status == "CONSISTENT"
+    if tilt_deg == 60.0:
+        pts60, up60 = _proclined_anterior_segment(tilt_deg=60.0, jaw="upper", seed=42)
+        with pytest.raises(gp.GuidePipelineError, match="UNKNOWN"):
+            gp.run_guide_from_pose(
+                [], [], platform_lps=(0.0, -10.0, 0.0), axis_lps=bad,
+                diameter_mm=4.0, length_mm=10.0, teeth_points_lps=pts60,
+                jaw="upper", output_dir=tmp_path / "no_ref_60",
+            )
+        with pytest.raises(gp.GuidePipelineError, match="xác nhận"):
+            gp.run_guide_from_pose(
+                [], [], platform_lps=(0.0, -10.0, 0.0), axis_lps=bad,
+                diameter_mm=4.0, length_mm=10.0, teeth_points_lps=pts60,
+                jaw="upper", output_dir=tmp_path / "with_ref_60", reference_up_lps=up60,
+            )
+
+
+def test_g1_four_tooth_blocks_open_closed_and_flipped_winding():
+    bad = np.array([0.0, -math.sqrt(1.0 - 0.15**2), 0.15])
+    for deg in (32.0, 45.0, 60.0):
+        v_o, f_o, up_o = _four_tooth_blocks(deg, open_apical=True)
+        n_o = gp.occlusal_axis(v_o, "upper", faces=f_o)
+        assert float(np.linalg.norm(n_o - up_o)) < 1e-12
+        # Inverted winding F[:, ::-1] MUST fail closed -> UNKNOWN (both with and without reference_up_lps).
+        with pytest.raises(gp.GuidePipelineError):
+            gp.occlusal_axis(v_o, "upper", faces=f_o[:, ::-1])
+        chk_flip = gp.check_jaw_orientation("upper", [bad], teeth_points_lps=v_o, teeth_faces=f_o[:, ::-1])
+        chk_flip_ref = gp.check_jaw_orientation(
+            "upper", [bad], teeth_points_lps=v_o, teeth_faces=f_o[:, ::-1], reference_up_lps=up_o,
+        )
+        assert chk_flip.status == "UNKNOWN" and chk_flip_ref.status == "UNKNOWN"
+
+    # Closed 4-tooth mesh at 60 deg: fail closed (UNKNOWN) without ref, recovers & flags bad with ref.
+    v_c, f_c, up_c = _four_tooth_blocks(60.0, open_apical=False)
+    chk_closed = gp.check_jaw_orientation("upper", [bad], teeth_points_lps=v_c, teeth_faces=f_c)
+    assert chk_closed.status == "UNKNOWN"
+    chk_closed_bad = gp.check_jaw_orientation(
+        "upper", [bad], teeth_points_lps=v_c, teeth_faces=f_c, reference_up_lps=up_c,
+    )
+    chk_closed_ok = gp.check_jaw_orientation(
+        "upper", [-up_c], teeth_points_lps=v_c, teeth_faces=f_c, reference_up_lps=up_c,
+    )
+    assert chk_closed_bad.status == "WARNING" and chk_closed_ok.status == "CONSISTENT"
+
+
 # --------------------------------------------------------------------------- G-2 (P0)
 
 
@@ -310,6 +408,61 @@ def test_g3_g6_basis_singularity_free_right_handed_and_crop_cap_height_se3():
     assert cap_y == pytest.approx(cap_rot, abs=1e-12)
 
 
+def test_g3_cap_height_and_footprint_levels_boundary_invariant_over_24_signed_rotations():
+    signed_rots = []
+    for perm in itertools.permutations(range(3)):
+        for signs in itertools.product((-1.0, 1.0), repeat=3):
+            mat = np.zeros((3, 3), dtype=np.float64)
+            for row, col in enumerate(perm):
+                mat[row, col] = signs[row]
+            if round(float(np.linalg.det(mat))) == 1:
+                signed_rots.append(mat)
+    assert len(signed_rots) == 24
+
+    ang = math.radians(20.0)
+    n_plane = np.array([0.0, -math.cos(ang), math.sin(ang)], dtype=np.float64)
+    u_y = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    poly = np.array([[-5.0, 0.0, -5.0], [5.0, 0.0, -5.0], [5.0, 0.0, 5.0], [-5.0, 0.0, 5.0]], dtype=np.float64)
+    expect_h = 4.0 * math.tan(ang)
+    rng = np.random.default_rng(258)
+    rand_se3 = [
+        (Rotation.random(random_state=rng).as_matrix(), rng.normal(size=3))
+        for _ in range(16)
+    ]
+    rand_se3 = [(r, t / np.linalg.norm(t) * 1000.0) for r, t in rand_se3]
+
+    for x_val, exp in ((4.99999999, expect_h), (5.0, expect_h), (5.00000001, 0.0)):
+        vt = np.array([
+            [-2.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [x_val, -4.0 * math.tan(ang), -4.0],
+            2.0 * n_plane,
+        ], dtype=np.float64)
+        ft = np.array([[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]], dtype=np.int64)
+        vol = float(np.einsum("ij,ij->", vt[ft[:, 0]], np.cross(vt[ft[:, 1]], vt[ft[:, 2]])).sum() / 6.0)
+        if vol < 0.0:
+            ft = ft[:, ::-1].copy()
+        validate_closed_mesh(vt, ft)
+        for rot in signed_rots:
+            site_r = gp.ArchSite(np.zeros(3), rot @ u_y, 0.0, 15.0, 5.0, poly @ rot.T)
+            roi_r = ios_close.CropROI(up_lps=tuple(rot @ n_plane), depth_mm=2.0)
+            got = gp.crop_cap_height(site_r, roi_r, vt @ rot.T, ft, closed_vertices_lps=vt @ rot.T)
+            assert got == pytest.approx(exp, abs=1e-12), (x_val, got, exp)
+        for rot, shift in rand_se3:
+            site_s = gp.ArchSite(shift, rot @ u_y, 0.0, 15.0, 5.0, poly @ rot.T + shift)
+            roi_s = ios_close.CropROI(up_lps=tuple(rot @ n_plane), depth_mm=2.0)
+            got_s = gp.crop_cap_height(site_s, roi_s, vt @ rot.T + shift, ft, closed_vertices_lps=vt @ rot.T + shift)
+            assert got_s == pytest.approx(exp, abs=1e-11), (x_val, got_s, exp)
+
+    # Same closed-boundary convention in footprint_with_levels at x = 5.0 across all 24 signed rotations.
+    prm = gp.default_arch_site_params()
+    v_edge = np.array([[0.0, 0.0, 0.0], [5.0, -3.5, 0.0]], dtype=np.float64)  # height along u_y=[0,-1,0] is +3.5 mm
+    for rot in signed_rots:
+        site_r = gp.ArchSite(np.zeros(3), rot @ u_y, 0.0, 15.0, 5.0, poly @ rot.T)
+        _, _, lv = gp.footprint_with_levels(site_r, v_edge @ rot.T, 3.2, prm)
+        assert lv["occlusal_extreme_h"] == pytest.approx(3.5, abs=1e-12)
+
+
 # --------------------------------------------------------------------------- G-4 (P1), G-6 (P2), G-7 (P2)
 
 
@@ -355,8 +508,18 @@ def test_g4_g6_g7_site_from_pose_and_find_arch_site_simple_ccw_and_fail_closed()
     ):
         with pytest.raises(gp.GuidePipelineError):
             gp.site_from_pose(teeth, replace(prm, **bad_kw), [0.0, 0.0, 1.0], plat_ok)
-    with pytest.raises(gp.GuidePipelineError):
-        gp.find_arch_site(teeth_gap, replace(prm, band_half_width_mm=-4.0), [0.0, 0.0, 1.0])
+    for bad_find_kw in (
+        {"band_half_width_mm": -4.0},
+        {"implant_diameter_mm": -1.0},
+        {"implant_diameter_mm": 0.0},
+        {"implant_diameter_mm": float("nan")},
+    ):
+        with pytest.raises(gp.GuidePipelineError):
+            gp.find_arch_site(teeth_gap, replace(prm, **bad_find_kw), [0.0, 0.0, 1.0])
+    # research_sleeve_input also raises GuidePipelineError (never raw DecisionError) on bad diameter/length.
+    for bad_sl_kw in ({"implant_diameter_mm": -1.0}, {"implant_diameter_mm": 0.0}, {"implant_length_mm": 0.0}):
+        with pytest.raises(gp.GuidePipelineError):
+            gp.research_sleeve_input(site_gap, 1.0, 5.0, replace(prm, **bad_sl_kw))
 
     # G-7: NaN / Inf platform_lps raises GuidePipelineError (never raw ValueError).
     for bad_plat in ([float("nan"), 0.0, 0.0], [0.0, float("inf"), 0.0]):
