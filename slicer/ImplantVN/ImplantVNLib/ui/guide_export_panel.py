@@ -344,13 +344,19 @@ class GuideExportPanel:
     def _reset_insertion(self):
         self._cancel_insertion()
         try:
+            # The fitted occlusal normal is available in prepare_pose only.
+            # Do not rebuild the teeth surface on each spin-box change.
             self._direction_override()
-        except (DecisionError, GuideError, frames.FrameError, ValueError, RuntimeError) as exc:
-            self._insertion_error = str(exc)
+        except (DecisionError, GuideError, frames.FrameError, ValueError, RuntimeError, TypeError) as exc:
+            self._insertion_error = str(exc) or "Hướng lắp không hợp lệ."
         if hasattr(self, "insertion_status"):
+            source = {0: "Hướng tự động theo mặt nhai quanh trục implant.",
+                      1: "Hướng theo đường tham chiếu.",
+                      2: "Hướng theo vector LPS đã nhập."}
+            mode = getattr(getattr(self, "insertion_mode", None), "currentIndex", 0)
             self.insertion_status.setText(
                 f"BLOCKED · {self._insertion_error}" if self._insertion_error else
-                "Chưa đo vùng lẹm trên IOS đã ghép. Hướng tự động theo mặt nhai quanh trục implant.")
+                f"Chưa đo vùng lẹm trên IOS đã ghép. {source.get(mode, '')}")
 
     @staticmethod
     def _measure_insertion(bundle, plan, mesh, max_fraction, eps):
@@ -866,7 +872,8 @@ class GuideExportPanel:
     def refresh(self) -> None:
         if self._disposed:
             return
-        demo = self.session.demo_mode and self.session.is_real_case() and self.session.layers.mode == "clinician"
+        allowed = self._clinician_allowed()
+        demo = allowed and self.session.demo_mode and self.session.is_real_case()
         if hasattr(self, "gingival_marks"):
             if not hasattr(self, "_option_bundle"):
                 self._option_bundle = self.session.demo_bundle
@@ -896,7 +903,6 @@ class GuideExportPanel:
         self.preview_button.setVisible(demo)
         idle = (self._preview_future is None and not getattr(self, "_package_job", None)
                 and not getattr(self, "_suggestion_job", None) and self._insertion_job is None)
-        allowed = self._clinician_allowed()
         ready = allowed and idle and not self._insertion_error
         self.preview_button.setEnabled(demo and ready)
         if hasattr(self, "export_button"):
@@ -906,7 +912,9 @@ class GuideExportPanel:
             self.direction.setEnabled(self.insertion_mode.currentIndex == 1)
             for spin in self.direction_spins:
                 spin.setEnabled(self.insertion_mode.currentIndex == 2)
-            self.insertion_button.setEnabled(idle)
+            # Only the automatic pose path can measure undercuts. A manual
+            # direction is compatible, manual mesh/rim/axis/window inputs aren't.
+            self.insertion_button.setEnabled(ready and context[2] is not None and not context[5])
             can_simulate = self._drill_available()
             self.drill_box.setEnabled(can_simulate)
             if not can_simulate or self.session.current_step != 7:

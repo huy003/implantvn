@@ -16,6 +16,40 @@ def page_for_step(step: int) -> int:
     return next(i for i, steps in enumerate(PAGE_STEPS, 1) if step in steps)
 
 
+def next_action_vi(session: Any, page: int, *, preview_ready: bool = False, busy: bool = False) -> str:
+    """One short cue for the compact view. Never infer approval from a preview."""
+    if not 1 <= page <= len(TITLES):
+        raise ValueError("Trang không hợp lệ")
+    if session.layers.mode != "clinician":
+        return "Chỉ xem trong chế độ tư vấn."
+    if session.gate.is_intake_blocked is not False:
+        return "Kiểm tra lại dữ liệu đầu vào."
+    if session.demo_bundle is None:
+        return "Chọn và mở ca."
+    if busy:
+        return "Chờ xử lý hoặc hủy tác vụ."
+    if session.needs_clinic_segmentation():
+        return "Kiểm tra phân đoạn CBCT."
+    if not session.demo_mode:
+        if page == 3:
+            return "Kiểm tra quyền xuất máng."
+        if session.gate.step_status(session.current_step).state != "approved":
+            return f"Rà soát mục {session.current_step} trước khi tiếp tục."
+    if page == 1:
+        return "Kiểm tra khớp IOS–CBCT." if session.is_real_case() else "Kiểm tra dữ liệu ca phantom."
+    if page == 2:
+        return "Chỉnh trụ và xem cảnh báo an toàn."
+    if not session.is_real_case():
+        return "Kiểm tra quyền xuất PDF."
+    if session.current_real_pose() is None:
+        return "Đặt trụ trước khi tạo máng."
+    if not session.demo_mode:
+        return "Kiểm tra gói xuất nghiên cứu."
+    if not preview_ready:
+        return "Xem trước máng nháp."
+    return "Kiểm tra máng trước khi xuất." if page == 3 else "Xuất gói nháp STL và PDF."
+
+
 @dataclass(frozen=True)
 class PageState:
     page: int
