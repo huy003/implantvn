@@ -12,10 +12,12 @@ from typing import Any, Dict, List
 
 from .implant_edit import (
     EditPose,
+    clinician_canal_for,
     edit_context_for_session,
     evaluate_pose,
     safety_report_blocker,
     sync_clinician_canal,
+    sync_clinician_canal_checked,
 )
 from .real_unlock import PROVENANCE_LABEL_VI, constraints_from_approved
 from .workflow_gate import WorkflowGateError, is_ai_actor
@@ -75,11 +77,15 @@ def build_real_decision_context(session: Any, actor: str) -> Any:
     tol = PlanTolerance(position_mm=approved.get("plan_tolerance.position_mm"), angle_deg=approved.get("plan_tolerance.angle_deg"),
                         diameter_mm=0.0, length_mm=0.0, approved_by=approved.provenance["plan_tolerance.position_mm"]["approved_by"])
     session.real_decision_pose = pose
+    before_approve = None
+    guard_factory = getattr(session, "_decision_approval_guard", None)
+    if callable(guard_factory) and hasattr(session, "decision_inputs"):
+        before_approve = guard_factory(session.decision_inputs(), clinician_canal_for(session))
     return DecisionSlotContext(
         case_id=bundle.case_id, site_fdi=session.site_fdi, clinician_id=actor, decision_result_dict=result.to_dict(),
         candidates=[cand], decision_config=config, plan_tolerance=tol, knowledge_base=kb, proposal_record_id=rid,
         reviewers_config_path=_find_repo_root() / "config" / "reviewers.json", upstream_approved=True,
-        review_graph=session.gate.graph,
+        review_graph=session.gate.graph, before_approve=before_approve,
     )
 
 
@@ -87,7 +93,9 @@ def _require_export(session: Any, actor: str, what: str):
     """(pose, ctx, report) khi được xuất; FAIL / va chạm / thiếu số đo ống bắt buộc -> khóa xuất (P1-1b)."""
     if is_ai_actor(actor):
         raise WorkflowGateError(f"Cần mã bác sĩ để xuất {what}")
-    sync_clinician_canal(session)
+    _updated, fault = sync_clinician_canal_checked(session)
+    if fault:
+        raise WorkflowGateError(f"Không xuất {what}: {fault}")
     miss = session.real_missing(9)
     if miss:
         raise WorkflowGateError(f"Ca mẫu thật chưa xuất được {what}: " + "; ".join(miss))

@@ -314,6 +314,7 @@ class DecisionSlotContext:
     baseline_minutes: Optional[float] = None
     catalog_items: Optional[Sequence[Any]] = None
     review_graph: Optional[Any] = None
+    before_approve: Optional[Callable[[], Optional[str]]] = None
 
 
 @dataclass(frozen=True)
@@ -1446,6 +1447,13 @@ class DecisionPanelPresenter:
     ) -> Dict[str, Any]:
         """Validate reviewer, reasons, and timer, then record review to KnowledgeBase."""
         self._assert_interactive()
+        if self.context.before_approve is not None:
+            try:
+                block_reason = self.context.before_approve()
+            except Exception as exc:  # noqa: BLE001 - fail closed before KB/graph write
+                block_reason = str(exc) or type(exc).__name__
+            if block_reason:
+                raise DecisionPanelError(str(block_reason))
         actor = self._validate_reviewer_for_commit(reviewer)
 
         if self.base_candidate_id is None or self.base_plan is None or self.edited_plan is None:

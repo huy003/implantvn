@@ -714,37 +714,58 @@ def _apply_clinician_canal(
         reasons.pop(key, None)
 
 
-def clinician_canal_for(session: Any) -> Tuple[Any, Optional[str]]:
-    """(CanalPath, None) | (None, lý do ống tay chưa hợp lệ) | (None, None) khi chưa vẽ tay.
+def _read_clinician_canal(session: Any) -> Tuple[Any, Optional[str], bool]:
+    """(CanalPath|None, error_str|None, is_fault).
 
-    Panel Bước 3 đăng ký ``session.real_inputs[CLINICIAN_CANAL_INPUT]``; đọc lỗi -> fail closed (UNKNOWN).
+    ``is_fault=True`` chỉ khi đọc/đồng bộ nguồn ống ném ngoại lệ hoặc panel giữ lỗi đồng bộ chưa
+    khắc phục (khác với lỗi hình học đã đọc được như < 2 điểm / ngoài FOV).
     """
     from ivn.canal import CanalPath
 
     inputs = getattr(session, "real_inputs", None)
     provider = inputs.get(CLINICIAN_CANAL_INPUT) if isinstance(inputs, dict) else None
     if provider is None:
-        return None, None
+        return None, None, False
     try:
         value = provider()
     except Exception as exc:  # noqa: BLE001 - panel lỗi = không biết ống, không dùng mask AI để PASS
-        return None, "không đọc được ống bác sĩ vẽ (%s)" % type(exc).__name__
+        return None, "không đọc được ống bác sĩ vẽ (%s)" % type(exc).__name__, True
+    owner = getattr(provider, "__self__", None)
+    sync_err = getattr(owner, "_sync_error", None) if owner is not None else None
+    if sync_err:
+        return None, str(sync_err), True
     if value is None:
-        return None, None
+        return None, None, False
     if isinstance(value, CanalPath):
-        return value, None
-    return None, str(value) or "ống bác sĩ vẽ chưa hợp lệ"
+        return value, None, False
+    return None, str(value) or "ống bác sĩ vẽ chưa hợp lệ", False
+
+
+def clinician_canal_for(session: Any) -> Tuple[Any, Optional[str]]:
+    """(CanalPath, None) | (None, lý do ống tay chưa hợp lệ) | (None, None) khi chưa vẽ tay.
+
+    Panel Bước 3 đăng ký ``session.real_inputs[CLINICIAN_CANAL_INPUT]``; đọc lỗi -> fail closed (UNKNOWN).
+    """
+    path, error, _fault = _read_clinician_canal(session)
+    return path, error
+
+
+def sync_clinician_canal_checked(session: Any) -> Tuple[bool, Optional[str]]:
+    """Đồng bộ ống Bước 3 vào editor Bước 7; trả ``(updated, fault_error)`` (fail-closed khi đọc lỗi)."""
+    editor = getattr(session, "plan_edit", None)
+    before = getattr(editor, "canal_version", None) if editor is not None else None
+    path, error, is_fault = _read_clinician_canal(session)
+    if editor is None or getattr(editor, "preview_only", True) or not hasattr(editor, "set_clinician_canal"):
+        return False, (error if is_fault else None)
+    updated = editor.set_clinician_canal(path, error)
+    changed = bool(updated or (before is not None and getattr(editor, "canal_version", None) != before))
+    return changed, (error if is_fault else None)
 
 
 def sync_clinician_canal(session: Any) -> bool:
     """Đồng bộ ống Bước 3 vào editor Bước 7 đang mở; True nếu đã đo lại."""
-    editor = getattr(session, "plan_edit", None)
-    before = getattr(editor, "canal_version", None) if editor is not None else None
-    path, error = clinician_canal_for(session)
-    if editor is None or getattr(editor, "preview_only", True) or not hasattr(editor, "set_clinician_canal"):
-        return False
-    updated = editor.set_clinician_canal(path, error)
-    return bool(updated or (before is not None and getattr(editor, "canal_version", None) != before))
+    updated, _fault = sync_clinician_canal_checked(session)
+    return updated
 
 
 def edit_context_for_session(session: Any, *, preview_only: Optional[bool] = None) -> EditContext:
@@ -1603,6 +1624,7 @@ __all__ = [
     "edit_context_for_session",
     "safety_report_blocker",
     "sync_clinician_canal",
+    "sync_clinician_canal_checked",
     "autoplan_preview_key",
     "prepare_autoplan",
     "preview_autoplan",

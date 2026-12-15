@@ -200,7 +200,19 @@ class ShellSession:
     def decision_inputs(self) -> tuple:
         graph = self.gate.graph
         upstream = graph.upstream("approved_plan")
-        return (id(graph), self.site_fdi, self.current_real_pose(), self.workflow_mode,
+        if self.is_real_case():
+            pose = self.current_real_pose()
+        elif self.plan_edit is not None:
+            pose = self.plan_edit.current_pose
+        else:
+            raw = getattr(self.demo_bundle, "selected_implant", None)
+            if raw is not None:
+                from .implant_edit import EditPose
+
+                pose = EditPose.from_pose(raw)
+            else:
+                pose = None
+        return (id(graph), self.site_fdi, pose, self.workflow_mode,
                 tuple((k, a.version, a.state) for k, a in graph.a.items() if k in upstream))
 
     def close_case(self) -> None:
@@ -223,9 +235,11 @@ class ShellSession:
     def approval_blocker(self, step_idx: int) -> Optional[str]:
         """Lý do chặn duyệt khi QC chưa hoàn tất hoặc phát hiện lỗi."""
         if step_idx >= 3 and self.demo_bundle is not None:
-            from .implant_edit import sync_clinician_canal
+            from .implant_edit import sync_clinician_canal_checked
 
-            sync_clinician_canal(self)
+            _updated, fault = sync_clinician_canal_checked(self)
+            if fault:
+                return "Không đồng bộ được ống thần kinh (%s): không duyệt" % fault
         if step_idx == 4 and self.registration_enabled and self.is_real_case():
             if self.registration_qc is None or self.registration_qc.failed_checks:
                 return "Bước 4: cần kết quả đăng ký với QC TRE, RMS và độ ổn định đạt yêu cầu."
@@ -351,10 +365,19 @@ class ShellSession:
             except Exception:  # noqa: BLE001 - panel chưa sẵn sàng = chưa đặt
                 return 0
 
+        # P2 (AUDIT-V250R2): đọc các đầu vào có thể flush panel TRƯỚC khi đọc approved_steps
+        # để canal_points và approved_steps luôn thuộc cùng một lát thời gian nhất quán.
+        if "canal_points" not in self.real_inputs and self.demo_bundle is not None:
+            from .implant_edit import sync_clinician_canal
+
+            sync_clinician_canal(self)
+        canal_points = num("canal_points")
+        sinus_seed = bool(num("sinus_seed"))
+        crest_point = bool(num("crest_point"))
         done = frozenset(i for i in range(1, 10) if self.gate.step_status(i).state == "approved")
         return RealFacts(
-            pathway=str(self.demo_bundle.pathway), approved_steps=done, canal_points=num("canal_points"),
-            sinus_seed=bool(num("sinus_seed")), crest_point=bool(num("crest_point")), implant_seed=self.real_seed is not None,
+            pathway=str(self.demo_bundle.pathway), approved_steps=done, canal_points=canal_points,
+            sinus_seed=sinus_seed, crest_point=crest_point, implant_seed=self.real_seed is not None,
             catalog_missing=real_catalog_status()[1], price_missing=price_list_status()[1],
         )
 
@@ -499,21 +522,59 @@ class ShellSession:
             return f"Các bước còn lại đang khóa vì thiếu dữ liệu (bắt đầu từ Bước {first})." if first else "Đã duyệt xong."
         return "Đã duyệt xong cả 9 bước."
 
+    def _decision_approval_guard(self, bound_inputs: tuple, bound_canal: tuple) -> Callable[[], Optional[str]]:
+        """P1-A (AUDIT-V250R2): đồng bộ ống & kiểm lại đầu vào/phụ thuộc/an toàn trước khi ghi KB/graph."""
+        bound_path, bound_error = bound_canal
+
+        def check() -> Optional[str]:
+            if self.demo_bundle is None:
+                return "Chưa nạp ca: không thể phê duyệt phương án."
+            from .implant_edit import clinician_canal_for, sync_clinician_canal_checked
+
+            _updated, fault = sync_clinician_canal_checked(self)
+            if fault:
+                return f"Không đồng bộ được ống thần kinh ({fault}): cần kiểm tra lại và nạp lại phương án Bước 8."
+            live_path, live_error = clinician_canal_for(self)
+            if live_path is not bound_path or live_error != bound_error:
+                return "Đầu vào ống thần kinh đã thay đổi: cần kiểm tra lại an toàn và nạp lại phương án Bước 8."
+            if self.decision_inputs() != bound_inputs:
+                return "Đầu vào Bước 8 đã thay đổi: cần rà soát lại các bước trước và nạp lại phương án."
+            if not self.step_available_strict(8):
+                return "Bước 8 đang khóa (chưa duyệt đủ các bước trước): cần rà soát lại và nạp lại phương án."
+            blocked = self.approval_blocker(8)
+            if blocked:
+                return f"Không thể phê duyệt Bước 8: {blocked}"
+            return None
+
+        return check
+
     def bind_demo_decision_panel(self, panel: Any, actor: str) -> bool:
         """Nối Bước 8 với ca demo khi Bước 8 đã mở khóa; trả True nếu vừa nối mới."""
         if self.demo_bundle is None or is_ai_actor(actor):
             return False
+        from dataclasses import replace as _dc_replace
+        from .implant_edit import clinician_canal_for, sync_clinician_canal_checked
+
+        _updated, fault = sync_clinician_canal_checked(self)
+        if fault:
+            return False
+        inputs = self.decision_inputs()
+        bound_canal = clinician_canal_for(self)
         if self.is_real_case():
-            inputs = self.decision_inputs()
             if not self.step_available_strict(8) or (self._demo_panel_actor == actor and self._decision_inputs == inputs):
                 return False
             from .real_plan import build_real_decision_context
 
-            panel.bind_context(build_real_decision_context(self, actor))
+            ctx = build_real_decision_context(self, actor)
+            if ctx.before_approve is None:
+                ctx = _dc_replace(ctx, before_approve=self._decision_approval_guard(inputs, bound_canal))
+            panel.bind_context(ctx)
             self._demo_panel_actor = actor
             self._decision_inputs = inputs
             return True
-        if not (self.demo_mode or self.gate.can_open_step(8)) or self._demo_panel_actor == actor:
+        if not (self.demo_mode or self.gate.can_open_step(8)) or (
+            self._demo_panel_actor == actor and self._decision_inputs == inputs
+        ):
             return False
         from .demo_case import build_decision_slot_context
 
@@ -523,8 +584,10 @@ class ShellSession:
             review_graph=self.gate.graph,
             upstream_approved=True,
         )
+        ctx = _dc_replace(ctx, before_approve=self._decision_approval_guard(inputs, bound_canal))
         panel.bind_context(ctx)
         self._demo_panel_actor = actor
+        self._decision_inputs = inputs
         return True
 
     def demo_step_lines(self, step_idx: int) -> List[str]:
@@ -570,9 +633,11 @@ class ShellSession:
             raise WorkflowGateError(
                 "Vị trí implant đã được bác sĩ chỉnh tay: PDF dựng sẵn là của đề xuất AI gốc, không xuất"
             )
-        from .implant_edit import sync_clinician_canal
+        from .implant_edit import sync_clinician_canal_checked
 
-        sync_clinician_canal(self)
+        _updated, fault = sync_clinician_canal_checked(self)
+        if fault:
+            raise WorkflowGateError("Không xuất PDF: " + fault)
         if not self.gate.can_export_report():
             raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất PDF")
         blocked = self.plan_safety_blocker()
@@ -635,9 +700,11 @@ class ShellSession:
             raise WorkflowGateError("Cần mã bác sĩ để xuất XNav nghiên cứu")
         if self.plan_is_hand_edited():
             raise WorkflowGateError("Vị trí implant đã được bác sĩ chỉnh tay: gói XNav dựng từ đề xuất AI gốc, không xuất")
-        from .implant_edit import sync_clinician_canal
+        from .implant_edit import sync_clinician_canal_checked
 
-        sync_clinician_canal(self)
+        _updated, fault = sync_clinician_canal_checked(self)
+        if fault:
+            raise WorkflowGateError("Không xuất XNav nghiên cứu: " + fault)
         if not self.gate.can_export_report():
             raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất XNav nghiên cứu")
         blocked = self.plan_safety_blocker()
@@ -665,9 +732,12 @@ class ShellSession:
 
     def switch_mode(self, mode: str) -> Dict[str, LayerState]:
         if mode == "patient_consultation" and self.demo_bundle is not None:
-            from .implant_edit import sync_clinician_canal
+            from .implant_edit import sync_clinician_canal_checked
+            from .layers import LayerError
 
-            sync_clinician_canal(self)
+            _updated, fault = sync_clinician_canal_checked(self)
+            if fault:
+                raise LayerError("Không thể chuyển sang chế độ Tư vấn Bệnh nhân: " + fault)
         self.layers.set_mode(mode, gate=self.gate)
         return self.layers.get_effective_layers(self.gate)
 
@@ -715,9 +785,11 @@ class ShellSession:
     ) -> List[Dict[str, Any]]:
         """Delegate approved-option cost presentation strictly to ``ivn.cost``."""
         if self.demo_bundle is not None:
-            from .implant_edit import sync_clinician_canal
+            from .implant_edit import sync_clinician_canal_checked
 
-            sync_clinician_canal(self)
+            _updated, fault = sync_clinician_canal_checked(self)
+            if fault:
+                raise CostError("Không thể trình bày chi phí cho bệnh nhân: " + fault)
         if not self.gate.can_enter_patient_mode():
             raise CostError("Chưa duyệt toàn chuỗi điều trị — không thể trình bày chi phí cho bệnh nhân")
         if catalog_raw is not None and today is not None:

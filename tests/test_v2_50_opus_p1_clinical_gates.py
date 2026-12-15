@@ -1047,3 +1047,282 @@ def test_p2_7_real_names_that_merely_contain_a_model_name_are_accepted(by):
     g.transition("a", "approved", by=by)
     assert g.a["a"].state == "approved" and not is_ai_actor(by)
     assert not gate_is_ai_actor(by)
+
+
+# =========================================================== AUDIT-V250R2 fixes (P1-A, P1-B, P2)
+def _attach_decision_bundle_fields(bundle, out_dir):
+    from ivn.decision.model import Candidate
+
+    bundle.out_dir = out_dir
+    bundle.case_id = "IVN-SYN-CANAL"
+    bundle.case_key = "syn_canal"
+    bundle.reviewer_id = DOCTOR
+    bundle.decision_candidates = [
+        Candidate(
+            id=bundle.selected_option_id,
+            plan=POSE.to_plan("standard"),
+            metrics={"clearance_canal_effective_mm": 2.0, "collision_canal": False, "estimated_cost_vnd": 10_000_000},
+        )
+    ]
+    return bundle
+
+
+@pytest.mark.parametrize("gap_x,expect_gap,expect_col", [(2.7, -0.3, True), (3.8, 0.8, False)])
+@pytest.mark.parametrize("with_editor", [True, False])
+def test_r2_p1a_decision_panel_approve_and_first_bind_block_while_canal_pending(
+    monkeypatch, tmp_path, gap_x, expect_gap, expect_col, with_editor
+):
+    """AUDIT-V250R2 P1-A: direct DecisionPanelPresenter.approve() & first bind sync canal before KB/graph."""
+    sys.path.insert(0, str(EXT))
+    from ImplantVNLib.decision_panel import DecisionPanelError, DecisionPanelPlaceholder
+    sys.path.pop(0)
+
+    # Case 1: Panel bound before canal edit, then canal moves while pending=True -> approve() MUST fail closed.
+    h = _shell_case(monkeypatch)
+    s = h.session
+    _attach_decision_bundle_fields(s.demo_bundle, tmp_path / "case1")
+    (tmp_path / "case1").mkdir()
+    assert h.draw(9.0) is None
+    for step in range(1, 7):
+        h.approve(step)
+    editor = None
+    if with_editor:
+        editor = s.plan_edit = build_editor_for_session(s, actor_provider=lambda: DOCTOR)
+    h.approve(7)
+    dp = DecisionPanelPlaceholder()
+    assert s.bind_demo_decision_panel(dp, DOCTOR) is True
+    presenter = dp.presenter
+    assert presenter is not None
+    presenter.select_base_candidate(s.demo_bundle.selected_option_id)
+    kb = presenter.context.knowledge_base
+    rid = presenter.context.proposal_record_id
+    assert kb._records()[rid].get("review") is None
+    log_before_move = len(s.gate.graph.log)
+
+    h.points[:] = _ras_line(gap_x)
+    h.panel._queue_update()
+    assert h.panel._timer.pending
+    with pytest.raises(DecisionPanelError):
+        presenter.approve()
+    assert not h.panel._timer.pending
+    assert kb._records()[rid].get("review") is None  # 0 review written to KB
+    assert s.gate.graph.a["approved_plan"].state != "approved"
+    assert all(
+        not (ev.get("artifact") == "approved_plan" and ev.get("to") == "approved")
+        for ev in s.gate.graph.log[log_before_move:]
+    )
+    if editor is not None:
+        assert editor.last_report.metrics["clearance_canal_mm"] == pytest.approx(expect_gap, abs=1e-9)
+        assert editor.last_report.metrics["collision_canal"] is expect_col
+        assert editor.last_report.verdict == FAIL
+
+    # Case 2: first_bind AFTER canal moved while pending=True -> bind_demo_decision_panel flushes and refuses.
+    h2 = _shell_case(monkeypatch)
+    s2 = h2.session
+    _attach_decision_bundle_fields(s2.demo_bundle, tmp_path / "case2")
+    (tmp_path / "case2").mkdir()
+    assert h2.draw(9.0) is None
+    for step in range(1, 7):
+        h2.approve(step)
+    if with_editor:
+        s2.plan_edit = build_editor_for_session(s2, actor_provider=lambda: DOCTOR)
+    h2.approve(7)
+    h2.points[:] = _ras_line(gap_x)
+    h2.panel._queue_update()
+    assert h2.panel._timer.pending
+    dp2 = DecisionPanelPlaceholder()
+    assert s2.bind_demo_decision_panel(dp2, DOCTOR) is False
+    assert not h2.panel._timer.pending and dp2.presenter is None
+    assert s2.gate.graph.a["approved_plan"].state != "approved"
+
+
+def test_r2_p1a_decision_panel_approve_succeeds_when_same_coordinates_returned(monkeypatch, tmp_path):
+    """Control: returning to identical coordinates keeps approval path working with dv=0."""
+    sys.path.insert(0, str(EXT))
+    from ImplantVNLib.decision_panel import DecisionPanelPlaceholder
+    sys.path.pop(0)
+
+    h = _shell_case(monkeypatch)
+    s = h.session
+    _attach_decision_bundle_fields(s.demo_bundle, tmp_path)
+    assert h.draw(9.0) is None
+    for step in range(1, 8):
+        h.approve(step)
+    dp = DecisionPanelPlaceholder()
+    assert s.bind_demo_decision_panel(dp, DOCTOR) is True
+    dp.presenter.select_base_candidate(s.demo_bundle.selected_option_id)
+    v0 = s.gate.graph.a["anatomy_canal"].version
+    h.panel._queue_update()  # same coordinates pending
+    out = dp.presenter.approve()
+    assert out["verdict"] == "accepted"
+    assert s.gate.graph.a["anatomy_canal"].version == v0
+    assert s.gate.graph.a["approved_plan"].state == "approved"
+
+
+@pytest.mark.parametrize("command", ["require", "pdf", "xnav", "cost", "switch", "approve_step8", "presenter_approve"])
+@pytest.mark.parametrize("with_editor", [True, False])
+def test_r2_p1b_transient_mrml_read_fault_fails_closed_and_preserves_pending(
+    monkeypatch, tmp_path, command, with_editor
+):
+    """AUDIT-V250R2 P1-B: one transient RuntimeError in read_points_ras() must fail closed & keep pending=True."""
+    import shutil
+    import ivn.xnav_case_export as xnav_mod
+    from ivn.cost import CostError
+
+    sys.path.insert(0, str(EXT))
+    from ImplantVNLib.decision_panel import DecisionPanelError, DecisionPanelPlaceholder
+    from ImplantVNLib.logic.layers import LayerError
+    sys.path.pop(0)
+
+    h = _shell_case(monkeypatch)
+    s = h.session
+    _attach_decision_bundle_fields(s.demo_bundle, tmp_path)
+    assert h.draw(9.0) is None
+    for step in range(1, 7):
+        h.approve(step)
+    editor = None
+    if with_editor:
+        editor = s.plan_edit = build_editor_for_session(s, actor_provider=lambda: DOCTOR)
+        s.real_decision_pose = editor.current_pose
+    else:
+        s.real_seed = s.demo_bundle.selected_implant
+        s.real_decision_pose = EditPose.from_pose(s.real_seed)
+
+    presenter = None
+    if command in ("approve_step8", "presenter_approve"):
+        h.approve(7)
+        if command == "presenter_approve":
+            dp = DecisionPanelPlaceholder()
+            assert s.bind_demo_decision_panel(dp, DOCTOR) is True
+            presenter = dp.presenter
+            presenter.select_base_candidate(s.demo_bundle.selected_option_id)
+    else:
+        for step in (7, 8, 9):
+            h.approve(step)
+        assert s.gate.can_export_report()
+
+    copied, xnav_written = [], []
+    monkeypatch.setattr(shutil, "copy2", lambda src, dst: copied.append((src, dst)))
+    monkeypatch.setattr(xnav_mod, "export_xnav_research", lambda *a, **kw: xnav_written.append(1) or {})
+
+    # Move points to -0.3 mm and inject a 1-shot RuntimeError on the next read_points_ras().
+    h.queued.clear()
+    h.points[:] = _ras_line(2.7)
+    h.panel._queue_update()
+    assert h.panel._timer.pending and len(h.queued) == 1
+
+    orig_read = h.panel._scene.read_points_ras
+    reads = {"n": 0}
+
+    def flaky_read():
+        reads["n"] += 1
+        if reads["n"] == 1:
+            raise RuntimeError("transient MRML read fault")
+        return orig_read()
+
+    monkeypatch.setattr(h.panel._scene, "read_points_ras", flaky_read)
+
+    if command == "require":
+        with pytest.raises(WorkflowGateError):
+            real_plan._require_export(s, DOCTOR, "PDF")
+    elif command == "pdf":
+        with pytest.raises(WorkflowGateError):
+            s.export_demo_report(tmp_path, DOCTOR)
+    elif command == "xnav":
+        with pytest.raises(WorkflowGateError):
+            s.export_xnav_research(tmp_path, DOCTOR)
+    elif command == "cost":
+        with pytest.raises(CostError):
+            s.prepare_patient_cost_options([{"id": "opt", "approved": True, "total_vnd": 10_000_000}], 20_000_000)
+    elif command == "switch":
+        with pytest.raises(LayerError):
+            s.switch_mode("patient_consultation")
+        assert s.layers.mode == "clinician"
+    elif command == "approve_step8":
+        blocker = s.approval_blocker(8)
+        assert blocker is not None and "ống thần kinh" in blocker
+    elif command == "presenter_approve":
+        with pytest.raises(DecisionPanelError):
+            presenter.approve()
+        assert presenter.context.knowledge_base._records()[presenter.context.proposal_record_id].get("review") is None
+        assert s.gate.graph.a["approved_plan"].state != "approved"
+
+    assert reads["n"] == 1
+    assert h.panel._timer.pending is True and h.panel._sync_error is not None and h.panel.draft is None
+    assert copied == [] and xnav_written == []
+    if editor is not None:
+        assert editor.last_report.verdict == UNKNOWN
+
+    # Delivering the queued 0 ms callback retries read #2, resolves -0.3 mm FAIL, and closes export.
+    h.queued.pop()()
+    assert reads["n"] == 2
+    assert h.panel._timer.pending is False and h.panel._sync_error is None
+    assert s.gate.can_export_report() is False
+    if editor is not None:
+        assert editor.last_report.metrics["clearance_canal_mm"] == pytest.approx(-0.3, abs=1e-9)
+        assert editor.last_report.metrics["collision_canal"] is True and editor.last_report.verdict == FAIL
+
+
+def test_r2_p1b_transient_fault_recovers_cleanly_on_same_coordinates(monkeypatch):
+    """AUDIT-V250R2 P1-B recovery: 1-shot fault on unchanged points blocks, then recovers with dv=0."""
+    h = _shell_case(monkeypatch)
+    s = h.session
+    assert h.draw(9.0) is None
+    for step in range(1, 7):
+        h.approve(step)
+    editor = s.plan_edit = build_editor_for_session(s, actor_provider=lambda: DOCTOR)
+    s.real_decision_pose = editor.current_pose
+    for step in (7, 8, 9):
+        h.approve(step)
+    v0 = s.gate.graph.a["anatomy_canal"].version
+
+    h.queued.clear()
+    h.panel._queue_update()  # same coordinates
+    orig_read = h.panel._scene.read_points_ras
+    reads = {"n": 0}
+
+    def flaky_read():
+        reads["n"] += 1
+        if reads["n"] == 1:
+            raise RuntimeError("transient MRML read fault")
+        return orig_read()
+
+    monkeypatch.setattr(h.panel._scene, "read_points_ras", flaky_read)
+    with pytest.raises(WorkflowGateError):
+        real_plan._require_export(s, DOCTOR, "PDF")
+    assert reads["n"] == 1 and h.panel._timer.pending is True and editor.last_report.verdict == UNKNOWN
+
+    # Delayed callback arrives with same coordinates -> recovers cleanly without bumping version.
+    h.queued.pop()()
+    assert reads["n"] == 2 and h.panel._timer.pending is False and h.panel._sync_error is None
+    assert s.gate.graph.a["anatomy_canal"].version == v0 and s.gate.can_export_report() is True
+    assert editor.last_report.verdict == PASS
+    _p, _c, rep = real_plan._require_export(s, DOCTOR, "PDF")
+    assert rep.verdict == PASS
+
+
+def test_r2_p2_real_facts_flushes_canal_before_reading_approved_steps(monkeypatch):
+    """AUDIT-V250R2 P2: real_facts() reads flushing inputs before approved_steps so both match live graph."""
+    h = _shell_case(monkeypatch)
+    s = h.session
+
+    def canal_points():
+        h.panel.flush_pending()
+        d = h.panel.draft
+        return 0 if d is None else len(d.path.points)
+
+    s.real_inputs["canal_points"] = canal_points
+    assert h.draw(9.0) is None
+    for step in range(1, 10):
+        h.approve(step)
+    assert s.gate.can_export_report()
+
+    h.points[:] = _ras_line(2.7)
+    h.panel._queue_update()
+    assert h.panel._timer.pending
+    facts = s.real_facts()
+    live_approved = frozenset(i for i in range(1, 10) if s.gate.step_status(i).state == "approved")
+    assert not h.panel._timer.pending
+    assert facts.canal_points == 3
+    assert facts.approved_steps == live_approved
+    assert 7 not in facts.approved_steps and 8 not in facts.approved_steps and 9 not in facts.approved_steps
