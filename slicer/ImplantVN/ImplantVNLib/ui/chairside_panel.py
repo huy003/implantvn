@@ -7,7 +7,9 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-from ..logic.chairside_flow import PAGE_STEPS, TITLES, case_line, page_for_step, page_state, safety_feedback
+from ..logic.chairside_flow import (
+    PAGE_STEPS, TITLES, case_line, next_action_vi, page_for_step, page_state, safety_feedback,
+)
 from ..logic.workflow_gate import STEPS
 from .guide_export_panel import PREVIEW_LABEL
 
@@ -74,6 +76,7 @@ class ChairsidePanel:
         self.tool = None
         self._context = None
         self._repair = None
+        self._quick_box = None
         self._seg_job = None
         self._seg_timer = qt.QTimer(shell._advanced)
         self._seg_timer.setInterval(200)
@@ -82,8 +85,13 @@ class ChairsidePanel:
         self.case = _label(layout, "CaseSummary")
         bar = _row(layout)
         self.back = _button(bar, "Back", "Lùi", self._back)
-        self.undo = _button(bar, "Undo", "Hoàn tác", self._undo)
+        self.undo = _button(bar, "Undo", "Hoàn tác", lambda: self._session_action("undo"))
+        self.redo = _button(bar, "Redo", "Làm lại", lambda: self._session_action("redo"))
+        self.save = _button(bar, "Save", "Lưu phiên", lambda: self._session_action("save"))
         self.change = _button(bar, "ChangeCase", "Đổi ca", self._change_case)
+        for button, weight in ((self.back, 3), (self.undo, 6), (self.redo, 5), (self.save, 7), (self.change, 5)):
+            bar.setStretchFactor(button, weight)
+            button.setStyleSheet("font-size: 11px; padding: 2px 1px;")
         self.advanced = _button(layout, "Advanced", "Nâng cao / Kiểm định")
         self.advanced.setCheckable(True)
         self.advanced.toggled.connect(self._toggle)
@@ -99,6 +107,8 @@ class ChairsidePanel:
             self.pages[i] = b
         self.title = _label(nav_layout, "ChairsideTitle")
         self.title.setStyleSheet("font-size: 15px; font-weight: bold;")
+        self.next_action = _label(nav_layout, "NextAction")
+        self.next_action.setWordWrap(False)
         self.scroll = qt.QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(qt.QFrame.NoFrame)
@@ -147,6 +157,19 @@ class ChairsidePanel:
         self.primary.setStyleSheet("QPushButton:enabled {background:#155e75; color:white; font-weight:bold;"
                                    " padding:7px; border-radius:4px;} QPushButton:focus {border:2px solid #38bdf8;}")
         self.cancel_btn = _button(body, "Cancel", "Hủy tác vụ", self._cancel_clicked)
+        self.quick_toggle = _button(body, "QuickTools", "Công cụ nhanh")
+        self.quick_toggle.setCheckable(True)
+        self.quick_tools, quick = _section(body)
+        self.quick_tools.hide()
+        self.quick_toggle.toggled.connect(self.quick_tools.setVisible)
+        self.quick_drill = _button(quick, "QuickDrill", "Trình tự mũi khoan",
+                                   lambda: self._open_quick(7, shell.guide_export_panel.drill_kit,
+                                                            shell.guide_export_panel.drill_box))
+        self.quick_window = _button(quick, "QuickWindow", "Cửa sổ kiểm tra",
+                                    lambda: self._open_quick(7, shell.guide_window_panel.implant_combo))
+        self.quick_print = _button(quick, "QuickPrint", "Mẫu in 3D",
+                                   lambda: self._open_quick(6, shell.prosthetic_panel.wall_spin,
+                                                            shell.prosthetic_panel.draft_box))
         self.inline, self.inline_layout = _section(inner)
         self.close_tool = _button(self.inline_layout, "CloseTool", "Trở về", self._back)
         self.inline_status = _label(self.inline_layout, "ToolMessage")
@@ -156,6 +179,7 @@ class ChairsidePanel:
         self.repair.hide()
 
     def _toggle(self, checked):
+        self._close_quick()
         self.tool = None
         self.refresh()
         self.scroll.verticalScrollBar().setValue(0)
@@ -169,6 +193,7 @@ class ChairsidePanel:
             self.refresh()
 
     def technical_step(self, step):
+        self._close_quick()
         self.tool = None
         self.page = page_for_step(step)
         self.show_message("")
@@ -215,9 +240,59 @@ class ChairsidePanel:
             return edit.undo_btn
         return self.shell.session_panel._buttons["undo"]
 
-    def _undo(self):
-        if self.session.layers.mode == "clinician":
-            self._undo_target().click()
+    def _session_target(self, action):
+        s, shell = self.session, self.shell
+        if (shell._loading or shell._closing or s.demo_bundle is None or s.layers.mode != "clinician"
+                or s.gate.is_intake_blocked is not False):
+            return None
+        panel = shell.session_panel
+        if action == "undo":
+            target = self._undo_target()
+        elif action == "save" and s.is_clinic_case():
+            # The local-reference action is separate from portable bundle export.
+            target = panel._clinic_save
+            if target is None or target.isHidden():
+                return None
+        else:
+            target = panel._buttons[action]
+        return target if target.enabled else None
+
+    def _session_action(self, action):
+        target = self._session_target(action)
+        if target is not None:
+            target.click()
+
+    def _close_quick(self):
+        self.quick_toggle.setChecked(False)
+        if self._quick_box is not None:
+            self._quick_box.collapsed = True
+            self._quick_box = None
+
+    def _open_quick(self, step, focus, box=None):
+        """Use the existing guarded inline step, returning to the originating page."""
+        import qt
+
+        origin = self.page
+        if (origin not in (3, 4) or self.tool is not None or self.advanced.checked
+                or not self.quick_toggle.checked or not self.quick_toggle.enabled
+                or self.session.gate.is_intake_blocked is not False):
+            return
+        self.open_tool(step)
+        if self.tool != step or self.session.current_step != step:
+            return
+        self.page = origin
+        self._quick_box = box
+        if box is not None:
+            box.collapsed = False
+        self.refresh()
+        focus.setFocus()
+
+        def reveal():
+            if self.tool == step and self.page == origin and not self.shell._closing:
+                self.scroll.ensureWidgetVisible(focus)
+
+        # Wait for the stacked widget and the expanded CTK section to be laid out.
+        qt.QTimer.singleShot(0, reveal)
 
     def _use_pose(self):
         s = self.session
@@ -253,6 +328,7 @@ class ChairsidePanel:
             edit = shell.implant_edit_panel.editor
             if edit is not None and edit.pending:
                 edit.flush()
+            self._close_quick()
             self.show_message("")
             if state.step != s.current_step or state.step == 8:
                 shell._on_select_step(state.step, chairside=True)
@@ -422,6 +498,8 @@ class ChairsidePanel:
 
     def before_load(self):
         self.cancel()
+        if hasattr(self, "quick_toggle"):
+            self._close_quick()
         self.shell.implant_edit_panel._clear_autoplan()
         self.show_message("Đang kiểm tra dữ liệu và chuẩn bị ảnh chồng IOS…")
         self.body.setEnabled(False)
@@ -485,6 +563,9 @@ class ChairsidePanel:
             self._context = context
         if step not in PAGE_STEPS[self.page - 1] and step != self.tool:
             self.technical_step(step)
+        if self.tool is not None and self.page in (3, 4) and (
+                s.gate.is_intake_blocked is not False or not s.step_available(self.tool)):
+            self.technical_step(step)
         expanded = self.advanced.checked
         inline = self.tool is not None and not expanded
         compact = not inline and not expanded
@@ -496,7 +577,9 @@ class ChairsidePanel:
         shell._advanced.setVisible(expanded)
         self.change.setEnabled(not readonly and not shell._loading)
         self.back.setEnabled(expanded or inline or self.page > 1)
-        self.undo.setEnabled(not readonly and self._undo_target().enabled)
+        for action, button in (("undo", self.undo), ("redo", self.redo), ("save", self.save)):
+            button.setEnabled(self._session_target(action) is not None)
+        self.next_action.setVisible(compact and not readonly)
         if readonly:
             self.show_message("")
         for i, button in self.pages.items():
@@ -542,6 +625,17 @@ class ChairsidePanel:
             self.approve.setEnabled(s.step_available_strict(step))
         guide = shell.guide_export_panel
         busy = bool(self._seg_job or guide._preview_future or guide._package_job)
+        preview_ready = self.page >= 3 and s.demo_mode and self._preview_ready()
+        self.next_action.setText(next_action_vi(s, self.page, preview_ready=preview_ready, busy=busy))
+        show_quick = loaded and self.page in (3, 4)
+        self.quick_toggle.setVisible(show_quick)
+        can_open = show_quick and not busy and s.gate.is_intake_blocked is False
+        self.quick_toggle.setEnabled(can_open)
+        if not can_open:
+            self.quick_toggle.setChecked(False)
+        self.quick_drill.setEnabled(can_open and guide._drill_available() and s.step_available(7))
+        self.quick_window.setEnabled(can_open and s.step_available(7))
+        self.quick_print.setEnabled(can_open and s.is_real_case() and s.step_available(6))
         self.cancel_btn.setVisible(busy)
         self.primary.setEnabled(not busy and not s.gate.is_intake_blocked and not s.needs_clinic_segmentation())
         self.primary.setVisible(loaded)
@@ -555,11 +649,11 @@ class ChairsidePanel:
             elif self.page == 4:
                 title = "Xuất gói nghiên cứu" if s.is_real_case() else "Xuất báo cáo PDF"
         elif self.page == 3:
-            title = "Kiểm tra gói xuất" if self._preview_ready() else "Tạo máng xem trước"
+            title = "Kiểm tra gói xuất" if preview_ready else "Tạo máng xem trước"
         elif self.page == 4:
             if not s.is_real_case():
                 title = "Kiểm tra quyền xuất PDF"
-            elif not self._preview_ready():
+            elif not preview_ready:
                 title = "Xem lại máng trước khi xuất"
         self.primary.setText(title)
         self.primary.setAccessibleName(title)
