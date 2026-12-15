@@ -179,6 +179,19 @@ def test_t2_anisotropic_thin_root_preserves_exact_apex_tip_and_so3(width, spacin
     np.testing.assert_allclose(moved.vertices_lps, frames.apply(pose, ref.vertices_lps), atol=1e-10)
 
 
+@pytest.mark.parametrize("ratio", (1.0 + 2e-6, 1.008))
+def test_t2_near_isotropic_jitter_keeps_1x_grid_without_face_explosion(ratio: float):
+    m = np.zeros((17, 13, 13), dtype=np.uint8)
+    m[3:14, 4:9, 4:9] = 4
+    seed_ijk = (6.0, 6.0, 8.0)
+    aff_iso = np.diag([0.2, 0.2, 0.2, 1.0])
+    aff_jit = np.diag([0.2, 0.2, 0.2 * ratio, 1.0])
+    iso = isolate_tooth(m, aff_iso, frames.apply(aff_iso, seed_ijk), 46, jaw="lower")
+    jit = isolate_tooth(m, aff_jit, frames.apply(aff_jit, seed_ijk), 46, jaw="lower")
+    assert len(jit.faces) == len(iso.faces)
+    np.testing.assert_array_equal(jit.faces, iso.faces)
+
+
 # ---------------------------------------------------------------------------
 # P-1: min_wall_mm excludes cylindrical drain bore wall from outside triangles
 # ---------------------------------------------------------------------------
@@ -317,3 +330,107 @@ def test_p3_near_tied_radii_zero_x_axis_flips_under_so3(delta: float):
         pose = _rigid(seed + 600, (100.0, -200.0, 300.0))
         fr_mov = _frame(frames.apply(pose, vt), ft, None)
         np.testing.assert_allclose(pose[:3, :3].T @ fr_mov[:3, :3], fr_ref[:3, :3], atol=1e-11)
+
+
+def _angle_deg(a: np.ndarray, b: np.ndarray) -> float:
+    na = a / np.linalg.norm(a)
+    nb = b / np.linalg.norm(b)
+    return float(np.degrees(np.arccos(np.clip(float(na @ nb), -1.0, 1.0))))
+
+
+def _surface_hausdorff_mm(v_a: np.ndarray, f_a: np.ndarray, v_b: np.ndarray, f_b: np.ndarray) -> float:
+    return max(
+        float(mesh_offset.unsigned_distance_to_mesh(v_a, f_a, v_b).max()),
+        float(mesh_offset.unsigned_distance_to_mesh(v_b, f_b, v_a).max()),
+    )
+
+
+def _asymmetric_mesa_15x19():
+    def mesa_z(xx, yy):
+        r = np.hypot(xx - 7.0, yy - 7.0)
+        return np.where(r >= 4.5, 0.0, 6.0 * np.cos(0.5 * np.pi * r / 4.5) ** 2)
+
+    return _make_grid_surface(15, 19, 14.0, 18.0, mesa_z)
+
+
+def test_p3r_vertex_and_face_permutation_invariance():
+    vm, fm = _asymmetric_mesa_15x19()
+    fr_ref = _frame(vm, fm, None)
+    m_ref = hollow_print_model(vm, fm, wall_mm=1.5, base_offset_mm=4.0)
+
+    for seed in (11, 29, 73):
+        rng = np.random.default_rng(seed)
+        perm_v = rng.permutation(len(vm))
+        inv_v = np.empty_like(perm_v)
+        inv_v[perm_v] = np.arange(len(vm))
+        perm_f = rng.permutation(len(fm))
+        v_p = vm[perm_v]
+        f_p = inv_v[fm[perm_f]]
+        shifts = rng.integers(0, 3, size=len(f_p))
+        for k in (1, 2):
+            sel = shifts == k
+            f_p[sel] = np.roll(f_p[sel], k, axis=1)
+
+        fr_p = _frame(v_p, f_p, None)
+        assert _angle_deg(fr_ref[:3, 2], fr_p[:3, 2]) == pytest.approx(0.0, abs=1e-11)
+        assert _angle_deg(fr_ref[:3, 0], fr_p[:3, 0]) == pytest.approx(0.0, abs=1e-11)
+        np.testing.assert_allclose(fr_p, fr_ref, atol=1e-12)
+
+        m_p = hollow_print_model(v_p, f_p, wall_mm=1.5, base_offset_mm=4.0)
+        assert _surface_hausdorff_mm(m_ref.vertices_lps, m_ref.faces, m_p.vertices_lps, m_p.faces) == pytest.approx(
+            0.0, abs=1e-11
+        )
+        assert m_p.min_wall_mm == pytest.approx(m_ref.min_wall_mm, abs=1e-12)
+
+
+def test_p3r_prepare_open_ios_duplicate_vertices_se3_1000mm():
+    vm, fm = _asymmetric_mesa_15x19()
+    # Inject duplicate vertices so ios_close._weld_exact runs np.unique(v, axis=0)
+    # and sorts vertices lexicographically by rotated+translated LPS coordinates.
+    dup_ids = np.array([0, 17, 64, 142, 284], dtype=np.int64)
+    v_dup = np.vstack([vm, vm[dup_ids]])
+    f_dup = fm.copy()
+    for new_idx, old_idx in enumerate(dup_ids, start=len(vm)):
+        hits = np.argwhere(f_dup == old_idx)
+        if len(hits):
+            r0, c0 = hits[0]
+            f_dup[r0, c0] = new_idx
+
+    from ivn import ios_close
+
+    v_welded_ref, f_welded_ref, _ = ios_close._weld_exact(v_dup, f_dup)
+    fr_ref = _frame(v_welded_ref, f_welded_ref, None)
+    m_ref = hollow_print_model(
+        v_dup,
+        f_dup,
+        wall_mm=1.5,
+        base_offset_mm=4.0,
+        smooth_iterations=1,
+        decimate_fraction=0.05,
+        prepare_open_ios=True,
+    )
+    assert m_ref.self_intersections == 0
+
+    for seed in (263, 301, 419, 577, 811):
+        pose = _rigid(seed, (1000.0, -1000.0, 1000.0))
+        v_pose = frames.apply(pose, v_dup)
+        v_welded_mov, f_welded_mov, _ = ios_close._weld_exact(v_pose, f_dup)
+        fr_mov = _frame(v_welded_mov, f_welded_mov, None)
+        x_mov_back = pose[:3, :3].T @ fr_mov[:3, 0]
+        z_mov_back = pose[:3, :3].T @ fr_mov[:3, 2]
+        assert _angle_deg(fr_ref[:3, 2], z_mov_back) < 1e-4
+        assert _angle_deg(fr_ref[:3, 0], x_mov_back) < 1e-4
+
+        m_mov = hollow_print_model(
+            v_pose,
+            f_dup,
+            wall_mm=1.5,
+            base_offset_mm=4.0,
+            smooth_iterations=1,
+            decimate_fraction=0.05,
+            prepare_open_ios=True,
+        )
+        assert m_mov.self_intersections == 0
+        ref_in_pose = frames.apply(pose, m_ref.vertices_lps)
+        surf_hd = _surface_hausdorff_mm(ref_in_pose, m_ref.faces, m_mov.vertices_lps, m_mov.faces)
+        assert surf_hd <= 0.1

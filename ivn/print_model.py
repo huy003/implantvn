@@ -168,31 +168,149 @@ def clean_print_mesh(vertices_lps, faces, *, min_component_faces=1, max_boundary
     return _finish(patch.vertices, patch.faces, smooth_iterations, decimate_fraction, error)
 
 
-def _dct_direction(vectors, scale):
-    """Continuous SO(3)-equivariant linear combination in mesh index order."""
-    n = len(vectors)
-    idx = np.arange(n, dtype=float) + 0.5
-    best_vec, best_norm = None, -1.
-    for k in range(1, n):
-        cand = np.cos((np.pi * k / n) * idx) @ vectors
-        norm = float(np.linalg.norm(cand))
-        if norm > 1e-4 * scale:
-            return cand
-        if norm > best_norm:
-            best_vec, best_norm = cand, norm
-    return best_vec if best_vec is not None else vectors[0]
+def _skewness_3rd(u, alpha, f):
+    """Exact area-weighted degree-3 surface moment E[u^3] over triangles."""
+    u0, u1, u2 = u[f[:, 0]], u[f[:, 1]], u[f[:, 2]]
+    tri_m3 = ((u0 + u1 + u2) * (u0 * u0 + u1 * u1 + u2 * u2) + u0 * u1 * u2) * 0.1
+    return float(alpha @ tri_m3)
+
+
+def _inplane_x_axis(v, f, z, c_area, alpha, loops):
+    """Permutation-invariant, SO(3)-equivariant X-axis in the plane perp to z."""
+    rel = v - c_area
+    h = rel @ z
+    p = rel - np.outer(h, z)
+    radii = np.linalg.norm(p, axis=1)
+    r_max = float(radii.max())
+    if r_max == 0. or not np.isfinite(r_max):
+        raise MeshError("Thiếu bề mặt IOS")
+    p_n = p / r_max
+    h_n = h / r_max
+    r_n = radii / r_max
+    proj = np.eye(3) - np.outer(z, z)
+
+    pa, pb, pc = p_n[f[:, 0]], p_n[f[:, 1]], p_n[f[:, 2]]
+    st = pa + pb + pc
+    c2 = (
+        (alpha[:, None] * st).T @ st
+        + (alpha[:, None] * pa).T @ pa
+        + (alpha[:, None] * pb).T @ pb
+        + (alpha[:, None] * pc).T @ pc
+    ) / 12.0
+    c2 = proj @ c2 @ proj
+    c2 = 0.5 * (c2 + c2.T)
+
+    # Exact degree-3 simplex quadrature for E[||p_n||^2 p_n] and degree-2 E[h_n p_n].
+    pm = st / 3.0
+    q0 = 0.2 * (st + 2.0 * pa)
+    q1 = 0.2 * (st + 2.0 * pb)
+    q2 = 0.2 * (st + 2.0 * pc)
+    tri_q3 = (-9.0 / 16.0) * (np.sum(pm * pm, axis=1, keepdims=True) * pm) + (25.0 / 48.0) * (
+        np.sum(q0 * q0, axis=1, keepdims=True) * q0
+        + np.sum(q1 * q1, axis=1, keepdims=True) * q1
+        + np.sum(q2 * q2, axis=1, keepdims=True) * q2
+    )
+    q3 = proj @ (alpha @ tri_q3)
+
+    ha, hb, hc = h_n[f[:, 0]], h_n[f[:, 1]], h_n[f[:, 2]]
+    sh = ha + hb + hc
+    qz = proj @ (
+        alpha @ (sh[:, None] * st + ha[:, None] * pa + hb[:, None] * pb + hc[:, None] * pc)
+    ) / 12.0
+
+    q_rim = np.zeros(3)
+    if loops:
+        rim_num = np.zeros(3)
+        rim_len = 0.0
+        for loop in loops:
+            pts = p_n[np.asarray(loop, dtype=np.int64)]
+            nxt = np.roll(pts, -1, axis=0)
+            elen = np.linalg.norm(nxt - pts, axis=1)
+            rim_num += (elen[:, None] * 0.5 * (pts + nxt)).sum(axis=0)
+            rim_len += float(elen.sum())
+        if rim_len > 0.:
+            q_rim = proj @ (rim_num / rim_len)
+
+    vw = np.bincount(f.ravel(), weights=np.repeat(alpha / 3.0, 3), minlength=len(v))
+    far = r_n >= 1.0 - 1e-4
+    far_w = float(vw[far].sum())
+    q_far = proj @ ((vw[far, None] * p_n[far]).sum(axis=0) / far_w) if far_w > 0. else np.zeros(3)
+
+    vals, vecs = np.linalg.eigh(c2)
+    z_idx = int(np.argmax(np.abs(vecs.T @ z)))
+    plane_idx = [idx for idx in range(3) if idx != z_idx]
+    if vals[plane_idx[0]] >= vals[plane_idx[1]]:
+        i1, i2 = plane_idx[0], plane_idx[1]
+    else:
+        i1, i2 = plane_idx[1], plane_idx[0]
+    lam1, lam2 = float(max(vals[i1], 0.0)), float(max(vals[i2], 0.0))
+
+    e1 = None
+    if lam1 - lam2 > 1e-5 * max(lam1 + lam2, 1e-12):
+        e1 = proj @ vecs[:, i1]
+    else:
+        for odd_vec in (q3, qz, q_rim, q_far):
+            norm_v = float(np.linalg.norm(odd_vec))
+            if norm_v > 1e-5:
+                return odd_vec / norm_v
+        ah = alpha * (sh / 3.0)
+        c2z = (
+            (ah[:, None] * st).T @ st
+            + (ah[:, None] * pa).T @ pa
+            + (ah[:, None] * pb).T @ pb
+            + (ah[:, None] * pc).T @ pc
+        ) / 12.0
+        c2z = proj @ c2z @ proj
+        c2z = 0.5 * (c2z + c2z.T)
+        vals_z, vecs_z = np.linalg.eigh(c2z)
+        zz_idx = int(np.argmax(np.abs(vecs_z.T @ z)))
+        pz_idx = [idx for idx in range(3) if idx != zz_idx]
+        if vals_z[pz_idx[0]] >= vals_z[pz_idx[1]]:
+            j1, j2 = pz_idx[0], pz_idx[1]
+        else:
+            j1, j2 = pz_idx[1], pz_idx[0]
+        if float(vals_z[j1] - vals_z[j2]) > 1e-5:
+            e1 = proj @ vecs_z[:, j1]
+        else:
+            cand = proj @ p_n[int(np.flatnonzero(r_n >= 1.0 - 1e-5)[0])]
+            return cand / np.linalg.norm(cand)
+
+    e1 = e1 / np.linalg.norm(e1)
+    e2 = np.cross(z, e1)
+    e2 = e2 / np.linalg.norm(e2)
+    for moment in (
+        _skewness_3rd(p_n @ e1, alpha, f),
+        _skewness_3rd(p_n @ e2, alpha, f),
+        float(q3 @ e1),
+        float(q3 @ e2),
+        float(qz @ e1),
+        float(qz @ e2),
+        float(q_rim @ e1),
+        float(q_rim @ e2),
+        float(q_far @ e1),
+        float(q_far @ e2),
+    ):
+        if abs(moment) > 1e-5:
+            return e1 if moment > 0. else -e1
+
+    u = p_n @ e1
+    u_abs = np.abs(u)
+    idx = int(np.flatnonzero(u_abs >= float(u_abs.max()) * (1.0 - 1e-5))[0])
+    return e1 if u[idx] >= 0. else -e1
 
 
 def _frame(v, f, up):
     """Use the open surface normal or a supporting face, equivariantly under SO(3)."""
-    center = v.mean(axis=0)
+    face_normals = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    areas2 = np.linalg.norm(face_normals, axis=1)
+    total_area2 = float(areas2.sum())
+    if total_area2 <= 0. or not np.isfinite(total_area2):
+        raise MeshError("Hướng nhai không hợp lệ")
+    alpha = areas2 / total_area2
+    center = (alpha[:, None] * v[f].mean(axis=1)).sum(axis=0)
+    loops = ios_close.boundary_loops(f, len(v))
     if up is None:
-        face_normals = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
-        areas2 = np.linalg.norm(face_normals, axis=1)
-        total_area2 = float(areas2.sum())
-        if total_area2 <= 0. or not np.isfinite(total_area2):
-            raise MeshError("Hướng nhai không hợp lệ")
-        if ios_close.boundary_loops(f, len(v)):
+        if loops:
             mean_normal = face_normals.sum(axis=0)
             if np.linalg.norm(mean_normal) > 1e-6 * total_area2:
                 up = mean_normal
@@ -200,18 +318,12 @@ def _frame(v, f, up):
             top = areas2 >= areas2.max() * (1. - 1e-7)
             support = -face_normals[top]
             net = support.sum(axis=0)
-            up = (net if np.linalg.norm(net) > 1e-6 * float(areas2[top].sum())
-                  else _dct_direction(support, float(areas2[top].max())))
+            up = net if np.linalg.norm(net) > 1e-6 * float(areas2[top].sum()) else support[0]
     z = np.asarray(up, dtype=float)
     if z.shape != (3,) or not np.isfinite(z).all() or np.linalg.norm(z) == 0:
         raise MeshError("Hướng nhai không hợp lệ")
     z = z / np.linalg.norm(z)
-    projected = v - center - np.outer((v - center) @ z, z)
-    radii = np.linalg.norm(projected, axis=1)
-    r_max = float(radii.max())
-    if r_max == 0:
-        raise MeshError("Thiếu bề mặt IOS")
-    x = _dct_direction(projected, r_max)
+    x = _inplane_x_axis(v, f, z, center, alpha, loops)
     x = x - (x @ z) * z
     if np.linalg.norm(x) == 0:
         raise MeshError("Thiếu bề mặt IOS")
