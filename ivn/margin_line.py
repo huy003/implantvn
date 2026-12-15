@@ -1456,6 +1456,15 @@ def waxup_opposites(points: Any, *, axis: Any) -> Tuple[np.ndarray, int]:
     As in CAD 1800caf10 the phase is the sample parameter. Odd counts need
     interpolation between two samples, including across the seam. Dotting with
     the directed local axis avoids an undefined rotation axis at antiparallel.
+
+    Heights are evaluated after centering at the loop centroid with tie band
+    ``tol = 4096 * 2**-53 * max|p - centroid|`` (CAD 1800cab60 first-minimum tie
+    rule). Verified SE(3) invariance domain in ``CBCT_LPS``: loop radius
+    ``R >= 1.0 mm`` (covering K21 ``min_perimeter_mm >= 6.0 mm``), translations
+    ``||t|| <= 1000 mm`` and ``SO(3)`` rotation roundtrips preserve exact ties
+    while separating non-ties ``>= 1e-10 mm`` (``>= 1e-11 mm`` at ``R >= 3 mm``);
+    inputs inside ``~tol`` or with extreme ``||t|| / R >> 1e3`` are bounded by
+    IEEE-754 float64 coordinate precision.
     """
     p = np.asarray(points, dtype=float)
     if p.ndim != 2 or p.shape[1] != 3 or len(p) < 3 or not np.isfinite(p).all():
@@ -1470,10 +1479,10 @@ def _opposite_pairs(p: np.ndarray, axis: np.ndarray) -> Tuple[np.ndarray, int]:
     opposite = np.roll(p, -half, axis=0)
     if len(p) % 2:
         opposite = 0.5 * opposite + 0.5 * np.roll(opposite, -1, axis=0)
-    # Center at the intrinsic loop centroid and scale the tie bound solely by
-    # the intrinsic radius max |p - centroid| so SE(3) translations (0..1000 mm)
-    # and rigid rotation roundtrips preserve exact height ties (CAD 1800cab60)
-    # while keeping genuine non-ties (e.g. 1e-9 mm) strictly separated.
+    # Center at the loop centroid and scale the tie band by max |p - centroid|
+    # (4096 * u * r, ~4.55e-13 * r) so SE(3) poses in CBCT_LPS (||t|| <= 1000 mm
+    # on K21 radii) preserve exact height ties (CAD 1800cab60) without widening
+    # the tie band to >= 1e-11 mm perturbations at R = 3 mm.
     centroid = p.mean(axis=0)
     rel = p - centroid
     opp_rel = np.roll(rel, -half, axis=0)
@@ -1483,7 +1492,7 @@ def _opposite_pairs(p: np.ndarray, axis: np.ndarray) -> Tuple[np.ndarray, int]:
     low = int(np.argmin(heights))
     u = np.finfo(float).eps / 2.0
     radius = float(np.linalg.norm(rel, axis=1).max())
-    tol = (16384.0 * u) * radius
+    tol = (4096.0 * u) * radius
     low = int(np.flatnonzero(heights <= heights[low] + tol)[0])
     return opposite, low
 

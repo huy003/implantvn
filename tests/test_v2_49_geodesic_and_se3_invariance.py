@@ -1,8 +1,9 @@
 """V2-49 differential-geometry & SE(3)-invariance verification in CBCT_LPS (mm).
 
 Covers AUDIT-V207R P2 (R-12-02, folded isometric geodesic accuracy & intrinsic
-edge monotonicity) and P3 (R-17-07, absolute SE(3) translation/rotation
-invariance of waxup_opposites / _opposite_pairs). RESEARCH ONLY.
+edge monotonicity), P3 (R-17-07, centroid-normalized SE(3) translation/rotation
+invariance of waxup_opposites / _opposite_pairs over ||t|| <= 1000 mm on K21
+radii), and AUDIT-V249 P1 / P2-1 / P2-2 regressions. RESEARCH ONLY.
 """
 from __future__ import annotations
 
@@ -339,3 +340,167 @@ def test_waxup_se3_roundtrip_zero_tie_loss_and_1e9_separation(translation_mm: fl
     assert oneway_failures == 0
     assert tie_failures == 0
     assert pert_failures == 0
+
+
+# --------------------------------------------------------------------------------------------------
+# 4. AUDIT-V249 Regressions: P1 (duplicated faces & non-manifold budget), P2-1 (thin cylinder), P2-2
+# --------------------------------------------------------------------------------------------------
+def _audit_v249_strip(n: int, h_mm: float) -> tuple[np.ndarray, np.ndarray]:
+    verts = np.array([(i * h_mm, j * h_mm, 0.0) for j in range(2) for i in range(n)], dtype=np.float64)
+    f1 = [(i, i + 1, i + n + 1) for i in range(n - 1)]
+    f2 = [(i, i + n + 1, i + n) for i in range(n - 1)]
+    return verts, np.asarray(f1 + f2, dtype=np.int64)
+
+
+def test_audit_v249_p1_duplicated_faces_8_and_60_bounded_windows(monkeypatch):
+    """Exact 8-face and 60-face duplicated strips from AUDIT_V249 finish in O(1) windows with base answers."""
+    peak_rows = 0
+    orig_expand = cb._expand_he_transitions
+
+    def tracked_expand(mesh, exit_he):
+        nonlocal peak_rows
+        out = orig_expand(mesh, exit_he)
+        peak_rows = max(peak_rows, int(len(out[0])))
+        return out
+
+    monkeypatch.setattr(cb, "_expand_he_transitions", tracked_expand)
+
+    v8, f4 = _audit_v249_strip(3, 0.1)
+    f8 = np.repeat(f4, 2, axis=0)
+    f8_flip = np.vstack((f4, f4[:, ::-1]))
+    peak_rows = 0
+    w8 = cb.geodesic_from_margin(v8, f8, [0, 1, 4], cutoff_mm=1.5, method="dijkstra_ks")
+    assert float(np.max(w8)) == pytest.approx(0.1, abs=1e-15)
+    assert peak_rows <= 5
+
+    w8_flip = cb.geodesic_from_margin(v8, f8_flip, [0, 1, 4], cutoff_mm=1.5, method="dijkstra_ks")
+    assert float(np.max(w8_flip)) == pytest.approx(0.1, abs=1e-15)
+
+    w8_single = cb.geodesic_from_margin(v8, f8, [0], cutoff_mm=1.5, method="dijkstra_ks")
+    assert float(w8_single[5]) == pytest.approx(float(np.hypot(0.2, 0.1)), abs=1e-15)
+
+    v60, f30 = _audit_v249_strip(16, 0.0625)
+    peak_rows = 0
+    w30 = cb.geodesic_from_margin(v60, f30, [0, 16], cutoff_mm=1.5, method="dijkstra_ks")
+    peak_rows_30 = peak_rows
+    f60 = np.repeat(f30, 2, axis=0)
+    peak_rows = 0
+    w60 = cb.geodesic_from_margin(v60, f60, [0, 16], cutoff_mm=1.5, method="dijkstra_ks")
+    assert float(np.max(w60)) == pytest.approx(0.9375, abs=1e-15)
+    np.testing.assert_array_equal(w60, w30)
+    assert peak_rows == peak_rows_30 <= 2
+
+
+def test_audit_v249_p1_nonmanifold_edge_and_window_budget_fail_closed(monkeypatch):
+    """True >2-face non-manifold edges and active-window budget overflows fail closed with CrownBottomError."""
+    v_nm = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.0], [0.5, -1.0, 0.0], [0.5, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    f_nm = np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4]], dtype=np.int64)
+    with pytest.raises(cb.CrownBottomError, match="không đa tạp"):
+        cb.geodesic_from_margin(v_nm, f_nm, [0], cutoff_mm=2.0, method="dijkstra_ks")
+
+    _, v3d, faces = _make_folded_isometric_grid(9, 9, 1.0, 4, 90.0)
+    monkeypatch.setattr(cb, "_MAX_ACTIVE_WINDOWS", 3)
+    with pytest.raises(cb.CrownBottomError, match="ngân sách"):
+        cb.geodesic_from_margin(v3d, faces, [10, 11, 12, 21, 30, 29, 28, 19], cutoff_mm=10.0, method="dijkstra_ks")
+
+
+def test_audit_v249_p2_1_thin_manifold_cylinder_converges_across_all_cutoffs():
+    """256-vertex thin cylinder (open 512 faces & closed 1024 faces) converges for cutoff 0.25..5.0 mm."""
+    n = 256
+    radius = 0.05
+    z_top = 0.499
+    th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+    v_bot = np.column_stack((radius * np.cos(th), radius * np.sin(th), np.zeros(n)))
+    v_top = np.column_stack((radius * np.cos(th), radius * np.sin(th), np.full(n, z_top)))
+    v_open = np.vstack((v_bot, v_top))
+    f_open_list = []
+    for i in range(n):
+        j = (i + 1) % n
+        f_open_list.extend(((i, j, j + n), (i, j + n, i + n)))
+    f_open = np.asarray(f_open_list, dtype=np.int64)
+
+    v_closed = np.vstack((v_open, [[0.0, 0.0, 0.0], [0.0, 0.0, z_top]]))
+    caps = []
+    for i in range(n):
+        j = (i + 1) % n
+        caps.extend(((2 * n, j, i), (2 * n + 1, i + n, j + n)))
+    f_closed = np.vstack((f_open, np.asarray(caps, dtype=np.int64)))
+    cb.validate_closed_mesh(v_closed, f_closed)
+
+    loop = np.asarray([0, 1, 2, 3, 259, 258, 257, 256], dtype=np.int64)
+    analytic_open_max = 126.0 * 2.0 * radius * float(np.sin(np.pi / n))
+    analytic_closed_max = 2.0 * radius * float(np.cos(np.pi / (n // 2)))
+
+    w_open_ref = None
+    w_closed_ref = None
+    for cutoff in (0.25, 0.8, 1.4, 1.5, 5.0):
+        wo = cb.geodesic_from_margin(v_open, f_open, loop, cutoff_mm=cutoff, method="dijkstra_ks")
+        wc = cb.geodesic_from_margin(v_closed, f_closed, loop, cutoff_mm=cutoff, method="dijkstra_ks")
+        assert np.isfinite(wo).all()
+        assert np.isfinite(wc).all()
+        assert float(np.max(wo)) == pytest.approx(analytic_open_max, abs=1e-13)
+        assert float(np.max(wc)) == pytest.approx(analytic_closed_max, abs=1e-13)
+        _assert_edge_monotone(v_open, f_open, wo)
+        _assert_edge_monotone(v_closed, f_closed, wc)
+        if w_open_ref is None:
+            w_open_ref = wo
+            w_closed_ref = wc
+        else:
+            np.testing.assert_allclose(wo, w_open_ref, rtol=0.0, atol=1e-15)
+            np.testing.assert_allclose(wc, w_closed_ref, rtol=0.0, atol=1e-15)
+
+
+def test_audit_v249_saddle_fan_slivers_and_partial_face_flip():
+    """Hyperbolic saddle fan (>2*pi), 1e-6 mm^2 sliver triangles, and partially flipped face orientations."""
+    # 1. Saddle fan with 12 rays and alternating +-1.0 mm z heights (cone angle > 2*pi at apex 0)
+    n_rays = 12
+    th = np.linspace(0.0, 2.0 * np.pi, n_rays, endpoint=False)
+    z_alt = np.where(np.arange(n_rays) % 2 == 0, 1.0, -1.0)
+    v_sad = np.vstack(([[0.0, 0.0, 0.0]], np.column_stack((np.cos(th), np.sin(th), z_alt))))
+    f_sad = np.asarray([(0, 1 + i, 1 + (i + 1) % n_rays) for i in range(n_rays)], dtype=np.int64)
+    r_ray = float(np.linalg.norm(v_sad[1] - v_sad[0]))
+    e_chord = float(np.linalg.norm(v_sad[2] - v_sad[1]))
+    sector_ang = float(np.arccos(np.clip((2.0 * r_ray * r_ray - e_chord * e_chord) / (2.0 * r_ray * r_ray), -1.0, 1.0)))
+    w_sad = cb.geodesic_from_margin(v_sad, f_sad, [1], cutoff_mm=10.0, method="dijkstra_ks")
+    for k in range(n_rays):
+        steps = min(k, n_rays - k)
+        eff_ang = min(steps * sector_ang, np.pi)
+        exact_k = float(np.sqrt(max(0.0, 2.0 * r_ray * r_ray * (1.0 - np.cos(eff_ang)))))
+        assert float(w_sad[1 + k]) == pytest.approx(exact_k, abs=1e-12)
+
+    # 2. Sliver triangles with minimum area ~ 1e-6 mm^2
+    v_sliv = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1e-6, 0.0], [1.0, 0.5, 0.0]], dtype=np.float64)
+    f_sliv = np.array([[0, 1, 2], [0, 2, 3], [2, 1, 3]], dtype=np.int64)
+    w_sliv = cb.geodesic_from_margin(v_sliv, f_sliv, [0, 1], cutoff_mm=2.0, method="dijkstra_ks")
+    assert float(w_sliv[2]) == pytest.approx(1e-6, abs=1e-13)
+    assert float(w_sliv[3]) == pytest.approx(0.5, abs=1e-13)
+
+    # 3. Folded isometric grid with half of its triangles orientation-flipped
+    v2d, v3d, faces = _make_folded_isometric_grid(9, 9, 1.0, 4, 150.0, jitter_seed=3)
+    faces_mixed = faces.copy()
+    faces_mixed[::2] = faces_mixed[::2, ::-1]
+    loop = np.asarray([10, 11, 12, 13, 22, 31, 40, 49, 48, 47, 46, 37, 28, 19], dtype=np.int64)
+    exact = _exact_planar_loop_distance(v2d, loop)
+    w_mixed = cb.geodesic_from_margin(v3d, faces_mixed, loop, cutoff_mm=20.0, method="dijkstra_ks")
+    np.testing.assert_allclose(w_mixed, exact, rtol=0.0, atol=1e-12)
+
+
+def test_audit_v249_p2_2_se3_domain_and_1e11_perturbation_separation():
+    """Tightened 4096*u*r tie bound keeps 0 tie loss up to 1000 mm and separates 1e-11 mm at R=3 mm."""
+    rng = np.random.default_rng(249)
+    z_ax = np.array([0.0, 0.0, 1.0])
+    for t_mm in (0.0, 60.0, 150.0, 500.0, 1000.0):
+        for n in (3, 4, 5, 7, 8, 11, 32):
+            th = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+            p_tie = np.column_stack((3.0 * np.cos(th), 3.0 * np.sin(th), np.zeros(n)))
+            p_e11 = p_tie.copy()
+            p_e11[1, 2] = -1e-11
+            for _ in range(15):
+                mat, inv = _rigid_se3(rng, t_mm)
+                _, low_tie = ml.waxup_opposites(apply(inv, apply(mat, p_tie)), axis=z_ax)
+                _, low_e11 = ml.waxup_opposites(apply(inv, apply(mat, p_e11)), axis=z_ax)
+                assert low_tie == 0
+                assert low_e11 == 1

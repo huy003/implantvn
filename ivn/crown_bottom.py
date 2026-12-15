@@ -18,10 +18,12 @@ chỉ dùng mục XÁC NHẬN; không chép mã BSR):
   tổng ``gap + a (1 - S(1 - w/T))`` (tổng offset từ mặt chuẩn bị, KHÁC BSR là offset-của-offset; hai cách chỉ
   khác nhau ở vùng lõm/độ cong lớn, bậc hai theo gap * a * độ cong).
 
-Khoảng cách trắc địa: Dijkstra trên cạnh (cận trên, sai lệch tới ~vài % trên lưới đều, có thể lớn hơn trên lưới
-dị hướng) rồi tùy chọn tinh chỉnh bằng cập nhật tam giác kiểu Kimmel-Sethian (nội suy tuyến tính khoảng cách dọc
-cạnh đối) lặp tới hội tụ. Cả hai KHÔNG phải trắc địa chính xác (Mitchell-Mount-Papadimitriou); sai số đo trên
-cầu/nón/trụ ở ``tests/test_crown_bottom.py`` và ``docs/knowledge/K23.md``.
+Khoảng cách trắc địa: ``dijkstra`` chạy theo đồ thị cạnh (cận trên của trắc địa đa diện); ``dijkstra_ks`` khởi tạo
+bằng Dijkstra rồi tinh chỉnh bằng trải phẳng nội tại 2D qua cạnh chung (dải pháp tuyến từ cạnh nguồn 0 + nón điểm
+nguồn từ hạt biên và đỉnh yên ngựa có lọc Chen-Han, Bellman và khử lặp cửa sổ bị lấn át trên cùng nửa cạnh có hướng,
+kèm giãn cạnh đơn điệu ``w(v) <= w(u) + |v - u|``). Từ chối fail-closed lưới có cạnh không đa tạp (> 2 mặt phân biệt)
+và giới hạn trần số cửa sổ sống (``_MAX_ACTIVE_WINDOWS``); sai số đo ở ``tests/test_crown_bottom.py``,
+``tests/test_v2_49_geodesic_and_se3_invariance.py`` và ``docs/knowledge/K23.md``.
 
 Mọi hằng (A, g, L, a, T, c, spacing, cận) là THAM SỐ BẮT BUỘC; không có giá trị mặc định lâm sàng. Fail closed:
 mesh hở/không đa tạp, margin không nằm trên mesh, NaN, khe âm, cận lưới >= tỉ lệ của khe nhỏ nhất khác 0, mesh
@@ -79,6 +81,7 @@ _DIJKSTRA_CUT_FACTOR = 1.5  # Dijkstra là cận trên: lấy cắt rộng hơn 
 _MAX_EDGE_RATIO_CAP = 1.0  # cạnh <= min(L, g): tối thiểu 1 cạnh/đoạn chuyển; lớn hơn thì khe đo sai (probe coarse dz 0.5-1.0)
 _KS_MAX_ITERS = 2000
 _KS_TOL = 1e-12
+_MAX_ACTIVE_WINDOWS = 250000
 
 
 class CrownBottomError(MeshError):
@@ -320,9 +323,27 @@ def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarra
     return out
 
 
+def _check_window_budget(n_windows: int) -> None:
+    if n_windows > _MAX_ACTIVE_WINDOWS:
+        raise CrownBottomError(
+            f"số cửa sổ trắc địa ({n_windows}) vượt ngân sách an toàn ({_MAX_ACTIVE_WINDOWS})"
+        )
+
+
 def _build_intrinsic_mesh(v: np.ndarray, f: np.ndarray) -> Dict[str, Any]:
     """Dựng hệ tọa độ phẳng nội tại 2D cho từng tam giác và ánh xạ trải phẳng qua cạnh chung.
+    Khử mặt trùng đúng bộ ba chỉ số đỉnh (không gộp đỉnh gần nhau) và từ chối fail-closed cạnh > 2 mặt kề.
     Chỉ phụ thuộc độ dài cạnh / tích có hướng nội tại, bất biến dưới mọi phép gấp đẳng cự 3D."""
+    fs = np.sort(f, axis=1)
+    ord_f = np.lexsort((fs[:, 2], fs[:, 1], fs[:, 0]))
+    sfs = fs[ord_f]
+    if len(sfs) > 1:
+        grp_start = np.r_[True, np.any(sfs[1:] != sfs[:-1], axis=1)]
+        if not np.all(grp_start):
+            bounds = np.r_[np.flatnonzero(grp_start), len(ord_f)]
+            first_idx = np.minimum.reduceat(ord_f, bounds[:-1])
+            f = f[np.sort(first_idx)]
+
     m = len(f)
     n_verts = len(v)
     v0, v1, v2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
@@ -354,35 +375,22 @@ def _build_intrinsic_mesh(v: np.ndarray, f: np.ndarray) -> Dict[str, Any]:
     gw = f[he_t, he_b]
     lo = np.minimum(gu, gw)
     hi = np.maximum(gu, gw)
-    keys = lo * np.int64(n_verts) + hi
-    order = np.argsort(keys, kind="stable")
-    sk = keys[order]
-    starts = np.flatnonzero(np.r_[True, sk[1:] != sk[:-1], True])
+    order = np.lexsort((hi, lo))
+    slo, shi = lo[order], hi[order]
+    diff_e = (slo[1:] != slo[:-1]) | (shi[1:] != shi[:-1]) if len(order) > 1 else np.empty(0, dtype=bool)
+    starts = np.flatnonzero(np.r_[True, diff_e, True])
     counts = np.diff(starts)
+    if np.any(counts > 2):
+        raise CrownBottomError("lưới trắc địa không đa tạp: cạnh có > 2 mặt phân biệt cùng kề")
 
-    src_list, dst_list, same_dir_list = [], [], []
     g2 = starts[:-1][counts == 2]
     if len(g2):
         h1 = order[g2]
         h2 = order[g2 + 1]
         sd = gu[h1] == gu[h2]
-        src_list.append(np.r_[h1, h2])
-        dst_list.append(np.r_[h2, h1])
-        same_dir_list.append(np.r_[sd, sd])
-    g_many = np.flatnonzero(counts > 2)
-    for gi in g_many:
-        grp = order[starts[gi]:starts[gi + 1]]
-        for i in range(len(grp)):
-            for j in range(len(grp)):
-                if i != j:
-                    src_list.append(np.array([grp[i]], dtype=np.int64))
-                    dst_list.append(np.array([grp[j]], dtype=np.int64))
-                    same_dir_list.append(np.array([gu[grp[i]] == gu[grp[j]]], dtype=bool))
-
-    if src_list:
-        tr_src = np.concatenate(src_list)
-        tr_dst = np.concatenate(dst_list)
-        tr_same = np.concatenate(same_dir_list)
+        tr_src = np.r_[h1, h2]
+        tr_dst = np.r_[h2, h1]
+        tr_same = np.r_[sd, sd]
     else:
         tr_src = np.empty(0, dtype=np.int64)
         tr_dst = np.empty(0, dtype=np.int64)
@@ -407,15 +415,10 @@ def _build_intrinsic_mesh(v: np.ndarray, f: np.ndarray) -> Dict[str, Any]:
     if len(g1):
         is_bnd[gu[g1]] = True
         is_bnd[gw[g1]] = True
-    is_nonman = np.zeros(n_verts, dtype=bool)
-    if len(g_many):
-        for gi in g_many:
-            grp = order[starts[gi]:starts[gi + 1]]
-            is_nonman[gu[grp]] = True
-            is_nonman[gw[grp]] = True
-    is_saddle = is_nonman | ((~is_bnd) & (v_ang > 2.0 * math.pi + 1e-12)) | (is_bnd & (v_ang > math.pi + 1e-12))
+    is_saddle = ((~is_bnd) & (v_ang > 2.0 * math.pi + 1e-12)) | (is_bnd & (v_ang > math.pi + 1e-12))
 
     return {
+        "f": f,
         "P": P, "Pa": Pa, "Pb": Pb, "Pc": Pc,
         "he_t": he_t, "he_c": he_c, "he_u": gu, "he_w": gw,
         "he_len": he_len, "he_e": he_e, "he_mout": he_mout, "he_min": he_min,
@@ -453,11 +456,14 @@ def _expand_he_transitions(mesh: Dict[str, Any], exit_he: np.ndarray):
     k_idx = np.flatnonzero(keep)
     c_keep = cnt[k_idx]
     if np.all(c_keep == 1):
+        _check_window_budget(int(len(k_idx)))
         tr_idx = ptr[exit_he[k_idx]]
         return k_idx, exit_he[k_idx], mesh["tr_dst"][tr_idx], mesh["tr_same"][tr_idx]
+    total_out = int(c_keep.sum())
+    _check_window_budget(total_out)
     row_idx = np.repeat(k_idx, c_keep)
     starts = ptr[exit_he[k_idx]]
-    offsets = np.arange(int(c_keep.sum()), dtype=np.int64) - np.repeat(np.cumsum(c_keep) - c_keep, c_keep)
+    offsets = np.arange(total_out, dtype=np.int64) - np.repeat(np.cumsum(c_keep) - c_keep, c_keep)
     tr_idx = np.repeat(starts, c_keep) + offsets
     return row_idx, exit_he[row_idx], mesh["tr_dst"][tr_idx], mesh["tr_same"][tr_idx]
 
@@ -468,6 +474,7 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
     init_he = np.flatnonzero(seed_he_mask)
     if len(init_he) == 0:
         return
+    _check_window_budget(int(len(init_he)))
     cur_he = init_he
     U = mesh["Pa"][cur_he].copy()
     t_vec = mesh["he_e"][cur_he].copy()
@@ -475,6 +482,17 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
     tau0 = np.zeros(len(cur_he), dtype=np.float64)
     tau1 = mesh["he_len"][cur_he].copy()
     eps = _KS_TOL
+
+    n_he = len(mesh["he_len"])
+    he_beam_w0 = np.full(n_he, np.inf, dtype=np.float64)
+    he_beam_w1 = np.full(n_he, -np.inf, dtype=np.float64)
+    he_beam_sA = np.full(n_he, np.inf, dtype=np.float64)
+    he_beam_slope = np.zeros(n_he, dtype=np.float64)
+    he_beam_dir = np.zeros((n_he, 2), dtype=np.float64)
+    he_beam_w0[cur_he] = 0.0
+    he_beam_w1[cur_he] = tau1
+    he_beam_sA[cur_he] = 0.0
+    he_beam_dir[cur_he] = n_vec
 
     for _ in range(max_hops):
         if len(cur_he) == 0:
@@ -507,12 +525,14 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
             bd = corner_best_dir[cur_he[straddle]]
             nv = n_vec[straddle]
             cross_bn = bd[:, 0] * nv[:, 1] - bd[:, 1] * nv[:, 0]
+            Pa_s = mesh["Pa"][cur_he[straddle]]
             Pb_s = mesh["Pb"][cur_he[straddle]]
+            tau_a = np.einsum("ij,ij->i", Pa_s - U[straddle], t_vec[straddle])
             tau_b = np.einsum("ij,ij->i", Pb_s - U[straddle], t_vec[straddle])
             tc_s = tau_c[straddle]
             t0_s = tau0[straddle].copy()
             t1_s = tau1[straddle].copy()
-            pb_hi = tau_b >= tc_s
+            pb_hi = tau_b > tau_a
             keep_pb = cross_bn > 1e-14
             keep_pa = cross_bn < -1e-14
             t0_s = np.where(keep_pb & pb_hi, np.maximum(t0_s, tc_s), t0_s)
@@ -547,8 +567,28 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
             safe_dt = np.where(np.abs(dt_v) > 1e-15, dt_v, 1.0)
             lam0 = np.clip((lt_v - ta_v) / safe_dt, 0.0, 1.0)
             lam1 = np.clip((ht_v - ta_v) / safe_dt, 0.0, 1.0)
-            s_min = np.minimum(sa_v + lam0 * ds_v, sa_v + lam1 * ds_v)
-            keep_s = s_min <= cutoff_mm + eps
+            l_lo = np.minimum(lam0, lam1)
+            l_hi = np.maximum(lam0, lam1)
+            s_l0 = sa_v + l_lo * ds_v
+            s_l1 = sa_v + l_hi * ds_v
+            s_min = np.minimum(s_l0, s_l1)
+
+            ex_v = ex_he[idx_v]
+            du_e = d[mesh["he_u"][ex_v]]
+            dw_e = d[mesh["he_w"][ex_v]]
+            le_v = mesh["he_len"][ex_v]
+            both_e = np.isfinite(du_e) & np.isfinite(dw_e)
+            du_safe = np.where(both_e, du_e, 0.0)
+            dw_safe = np.where(both_e, dw_e, 0.0)
+            lm = np.clip(0.5 * (dw_safe - du_safe + le_v) / le_v, l_lo, l_hi)
+            s_lm = sa_v + lm * ds_v
+            b_lm = np.minimum(du_e + lm * le_v, dw_e + (1.0 - lm) * le_v)
+            dom_edge = (
+                (both_e & (s_lm > b_lm + 1e-11))
+                | (np.isfinite(du_e) & (s_l1 > du_e + l_hi * le_v + 1e-11))
+                | (np.isfinite(dw_e) & (s_l0 > dw_e + (1.0 - l_lo) * le_v + 1e-11))
+            )
+            keep_s = (s_min <= cutoff_mm + eps) & (~dom_edge)
             if not np.any(keep_s):
                 continue
             idx_v = idx_v[keep_s]
@@ -558,14 +598,67 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
             sel = idx_v[row_i]
             U2, tv2 = _unfold_2d(mesh, src_h, dst_h, same_d, U[sel], t_vec[sel])
             _, nv2 = _unfold_2d(mesh, src_h, dst_h, same_d, U[sel], n_vec[sel])
+            lt_s = lo_t[sel]
+            ht_s = hi_t[sel]
+
+            Pa_d = mesh["Pa"][dst_h]
+            e_d = mesh["he_e"][dst_h]
+            L_d = mesh["he_len"][dst_h]
+            rel_d = Pa_d - U2
+            tau_pa = np.einsum("ij,ij->i", rel_d, tv2)
+            dt_dw = np.einsum("ij,ij->i", e_d, tv2)
+            safe_dw = np.where(np.abs(dt_dw) > 1e-15, dt_dw, 1.0)
+            u0_d = (lt_s - tau_pa) / safe_dw
+            u1_d = (ht_s - tau_pa) / safe_dw
+            nw0 = np.clip(np.minimum(u0_d, u1_d), 0.0, L_d)
+            nw1 = np.clip(np.maximum(u0_d, u1_d), 0.0, L_d)
+            sA_d = np.einsum("ij,ij->i", rel_d, nv2)
+            sl_d = np.einsum("ij,ij->i", e_d, nv2)
+
+            has_prev = np.isfinite(he_beam_sA[dst_h])
+            same_nv = np.einsum("ij,ij->i", nv2, he_beam_dir[dst_h]) >= 1.0 - 1e-12
+            sub_iv = (nw0 >= he_beam_w0[dst_h] - 1e-11) & (nw1 <= he_beam_w1[dst_h] + 1e-11)
+            s_prev0 = he_beam_sA[dst_h] + nw0 * he_beam_slope[dst_h]
+            s_prev1 = he_beam_sA[dst_h] + nw1 * he_beam_slope[dst_h]
+            worse_s = (sA_d + nw0 * sl_d >= s_prev0 + 1e-11) & (sA_d + nw1 * sl_d >= s_prev1 + 1e-11)
+            keep_rev = ~(has_prev & same_nv & sub_iv & worse_s)
+            if not np.any(keep_rev):
+                continue
+            dst_h, U2, tv2, nv2 = dst_h[keep_rev], U2[keep_rev], tv2[keep_rev], nv2[keep_rev]
+            lt_s, ht_s = lt_s[keep_rev], ht_s[keep_rev]
+            nw0, nw1, sA_d, sl_d = nw0[keep_rev], nw1[keep_rev], sA_d[keep_rev], sl_d[keep_rev]
+
+            w_mid = 0.5 * (nw0 + nw1)
+            s_mid = sA_d + w_mid * sl_d
+            ord_b = np.argsort(-s_mid)
+            dh_s = dst_h[ord_b]
+            _, u_asc = np.unique(dh_s[::-1], return_index=True)
+            b_pos = ord_b[len(dh_s) - 1 - u_asc]
+            bh = dst_h[b_pos]
+            old_mid = he_beam_sA[bh] + w_mid[b_pos] * he_beam_slope[bh]
+            upd_b = (~np.isfinite(he_beam_sA[bh])) | (
+                (nw0[b_pos] <= he_beam_w0[bh] + 1e-11)
+                & (nw1[b_pos] >= he_beam_w1[bh] - 1e-11)
+                & (s_mid[b_pos] < old_mid - 1e-11)
+            )
+            if np.any(upd_b):
+                ub = b_pos[upd_b]
+                uh = dst_h[ub]
+                he_beam_w0[uh] = nw0[ub]
+                he_beam_w1[uh] = nw1[ub]
+                he_beam_sA[uh] = sA_d[ub]
+                he_beam_slope[uh] = sl_d[ub]
+                he_beam_dir[uh] = nv2[ub]
+
             next_hes.append(dst_h)
             next_U.append(U2)
             next_t.append(tv2)
             next_n.append(nv2)
-            next_t0.append(lo_t[sel])
-            next_t1.append(hi_t[sel])
+            next_t0.append(lt_s)
+            next_t1.append(ht_s)
         if not next_hes:
             return
+        _check_window_budget(sum(int(len(x)) for x in next_hes))
         cur_he = np.concatenate(next_hes)
         U = np.concatenate(next_U)
         t_vec = np.concatenate(next_t)
@@ -594,6 +687,7 @@ def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray
         return
     S0 = mesh["P"][t_idx, r_idx]
     ex_he0 = 3 * t_idx + (r_idx + 1) % 3
+    _check_window_budget(int(len(ex_he0)))
     w0_init = np.zeros(len(ex_he0), dtype=np.float64)
     w1_init = mesh["he_len"][ex_he0].copy()
 
@@ -655,8 +749,18 @@ def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray
         W1_chk = Pa + w1[:, None] * he_e
         dW0 = delta + np.linalg.norm(W0_chk - S, axis=1)
         dW1 = delta + np.linalg.norm(W1_chk - S, axis=1)
-        dead_ab = ((np.isfinite(da_c) & (dW1 > da_c + w1 + 1e-11))
-                   | (np.isfinite(db_c) & (dW0 > db_c + (he_len_c - w0) + 1e-11)))
+        both_ab = np.isfinite(da_c) & np.isfinite(db_c)
+        da_safe = np.where(both_ab, da_c, 0.0)
+        db_safe = np.where(both_ab, db_c, 0.0)
+        wm = np.clip(0.5 * (db_safe - da_safe + he_len_c), w0, w1)
+        Wm_chk = Pa + wm[:, None] * he_e
+        dWm = delta + np.linalg.norm(Wm_chk - S, axis=1)
+        bm = np.minimum(da_c + wm, db_c + (he_len_c - wm))
+        dead_ab = (
+            (both_ab & (dWm > bm + 1e-11))
+            | (np.isfinite(da_c) & (dW1 > da_c + w1 + 1e-11))
+            | (np.isfinite(db_c) & (dW0 > db_c + (he_len_c - w0) + 1e-11))
+        )
         w1 = np.where(dead_ab, w0 - 1.0, w1)
 
         s_proj = np.clip(s0_proj, w0, w1)
@@ -798,6 +902,7 @@ def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray
 
         if not next_hes:
             return
+        _check_window_budget(sum(int(len(x)) for x in next_hes))
         cur_he = np.concatenate(next_hes)
         S = np.concatenate(next_S)
         delta = np.concatenate(next_d)
@@ -814,6 +919,7 @@ def _intrinsic_unfolded_geodesic(v: np.ndarray, f: np.ndarray, edges: np.ndarray
     không dựa dây cung Euclid 3D xuyên nếp gấp và không nội suy tuyến tính cắt ngang trục trung gian."""
     n = len(v)
     mesh = _build_intrinsic_mesh(v, f)
+    f = mesh["f"]
     n_he = 3 * len(f)
     corner_best_d = np.full(n_he, np.inf, dtype=np.float64)
     corner_best_dir = np.zeros((n_he, 2), dtype=np.float64)
@@ -891,8 +997,10 @@ def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any = None, *, cutoff_
     Với ID tạo vòng cạnh kín theo thứ tự truyền, chỉ nội suy hai nguồn
     dọc cạnh của vòng, kể cả cạnh nối cuối với đầu. Tập scalar không có thứ tự.
     ``dijkstra``: đường đi theo cạnh (cận trên của trắc địa thật).
-    ``dijkstra_ks``: khởi tạo bằng Dijkstra rồi lặp cập nhật tam giác Kimmel-Sethian (chỉ giảm giá trị) tới
-    hội tụ (``_KS_TOL``) hoặc ``_KS_MAX_ITERS`` (không hội tụ -> raise). Không phải trắc địa chính xác.
+    ``dijkstra_ks``: khởi tạo bằng Dijkstra rồi tinh chỉnh bằng trải phẳng nội tại 2D (dải pháp tuyến cạnh nguồn +
+    nón đỉnh nguồn/yên ngựa có lọc Chen-Han, Bellman và khử lặp cửa sổ bị lấn át trên cùng nửa cạnh có hướng, kèm
+    giãn cạnh đơn điệu ``w(v) <= w(u) + |v - u|``). Khử mặt lặp đúng bộ ba chỉ số đỉnh (không gộp đỉnh), từ chối
+    cạnh không đa tạp (> 2 mặt phân biệt) và ném ``CrownBottomError`` nếu không hội tụ hoặc vượt ``_MAX_ACTIVE_WINDOWS``.
     """
     v, f = _distance_mesh(V, F)
     if (seed_vertex_ids is None) == (selection_scalars is None):
