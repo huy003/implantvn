@@ -377,12 +377,15 @@ class MeshIOPanel:
         if self.export_path_edit is not None:
             self.export_path_edit.clear()
 
-    def _clear_stale_qc_on_error(self) -> None:
+    def _clear_stale_qc_on_error(self, *, clear_export_path: bool = False) -> None:
         """Xóa QC/CAD cũ khi backend kiểm tra hoặc xuất thất bại (không giữ kết luận ĐẠT cũ)."""
         self.last_qc = None
         self.last_export = None
         self.step.last_export = None
+        self.step.last_qc = None
         self._populate_qc_table([])
+        if clear_export_path and self.export_path_edit is not None:
+            self.export_path_edit.clear()
 
     def reset_for_case_change(self) -> None:
         """Xóa toàn bộ lựa chọn, cache, bảng QC, đường dẫn và node nhập tạm khi đóng/đổi ca."""
@@ -661,7 +664,7 @@ class MeshIOPanel:
                 check_self_intersections=self.check_self_intersections,
             )
         except Exception as exc:
-            self._clear_stale_qc_on_error()
+            self._clear_stale_qc_on_error(clear_export_path=True)
             self._set_status(f"CHẶN XUẤT (FAIL-CLOSED): {exc}", is_error=True)
             self._sync_controls()
             return None

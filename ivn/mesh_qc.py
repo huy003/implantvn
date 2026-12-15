@@ -162,58 +162,91 @@ def _component_closed_orientation(
     f: np.ndarray,
     topo: object,
 ) -> tuple[str, bool | None, list[float] | None, int]:
-    """Kiểm tra hướng từng thành phần vỏ kín độc lập (tránh tổng thể tích dương che vỏ đảo hướng).
+    """Kiểm tra hướng từng thành phần vỏ kín độc lập (kể cả khi lưới có kèm thành phần hở).
 
     Trả ``(orientation_status, positive_signed_volume, component_signed_volumes, n_inverted_components)``.
-    Khi có >= 2 vỏ kín có hộp bao chồng lấn (có thể lồng nhau / rỗng ruột chưa phân giải), trả
-    ``NESTED_OR_UNDETERMINED`` và ``positive_signed_volume=False`` (không tự gắn ``POSITIVE_OUTWARD``).
+    Luôn duyệt mọi thành phần liên thông kín (mọi cạnh có đúng 2 mặt hướng nhất quán) để phát hiện
+    vỏ kín có thể tích âm ngay cả khi lưới tổng có thành phần hở (không bị ẩn sau ``OPEN_UNVERIFIED``).
     """
-    if not topo.is_oriented:  # type: ignore[attr-defined]
-        return "INCONSISTENT", None, None, 0
-    if topo.signed_volume is None:  # type: ignore[attr-defined]
-        return "OPEN_UNVERIFIED", None, None, 0
-
-    ncomp = int(topo.n_components)  # type: ignore[attr-defined]
-    total_vol = float(topo.signed_volume)  # type: ignore[attr-defined]
-    if ncomp <= 1:
-        if total_vol > 0.0:
-            return "POSITIVE_OUTWARD", True, [total_vol], 0
-        return "INVERTED_NEGATIVE_VOLUME", False, [total_vol], 1
-
     from ivn.mesh_ops import _build_edge_table, _face_labels, _signed_volume
 
     distinct = (f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])
     fv = f[distinct]
+    if len(fv) == 0:
+        return "OPEN_UNVERIFIED", None, None, 0
+
+    ncomp = int(topo.n_components)  # type: ignore[attr-defined]
+    if ncomp <= 1:
+        if not topo.is_oriented:  # type: ignore[attr-defined]
+            return "INCONSISTENT", None, None, 0
+        if topo.signed_volume is None:  # type: ignore[attr-defined]
+            return "OPEN_UNVERIFIED", None, None, 0
+        total_vol = float(topo.signed_volume)  # type: ignore[attr-defined]
+        if total_vol > 0.0:
+            return "POSITIVE_OUTWARD", True, [total_vol], 0
+        return "INVERTED_NEGATIVE_VOLUME", False, [total_vol], 1
+
     et = _build_edge_table(fv, len(v))
-    _, lab = _face_labels(et)
+    ncomp_actual, lab = _face_labels(et)
+    edge_first_half = et.order[et.group_start]
+    edge_comp = lab[edge_first_half // 3]
+    is_two = et.group_count == 2
+    bad_edge = et.group_count != 2
+    if np.any(is_two):
+        two_starts = et.group_start[is_two]
+        h0 = et.order[two_starts]
+        h1 = et.order[two_starts + 1]
+        incons_two = et.a[h0] == et.a[h1]
+        if np.any(incons_two):
+            two_indices = np.flatnonzero(is_two)
+            bad_edge[two_indices[incons_two]] = True
+
+    comp_has_bad_edge = np.zeros(ncomp_actual, dtype=bool)
+    if np.any(bad_edge):
+        comp_has_bad_edge[edge_comp[bad_edge]] = True
 
     comp_vols: list[float] = []
     comp_mins: list[np.ndarray] = []
     comp_maxs: list[np.ndarray] = []
-    for cid in range(ncomp):
+    for cid in range(ncomp_actual):
+        if comp_has_bad_edge[cid]:
+            continue
         fc = fv[lab == cid]
+        if len(fc) == 0:
+            continue
         comp_vols.append(float(_signed_volume(v, fc)))
         pts_c = v[np.unique(fc)]
         comp_mins.append(pts_c.min(axis=0))
         comp_maxs.append(pts_c.max(axis=0))
 
+    n_closed = len(comp_vols)
+    n_neg = sum(1 for vol in comp_vols if vol <= 0.0)
+
+    if not topo.is_oriented:  # type: ignore[attr-defined]
+        return "INCONSISTENT", None, comp_vols or None, n_neg
+    if topo.signed_volume is None:  # type: ignore[attr-defined]
+        if n_neg > 0:
+            return "OPEN_WITH_INVERTED_CLOSED_COMPONENT", False, comp_vols, n_neg
+        return "OPEN_UNVERIFIED", None, comp_vols or None, 0
+
     def _bbox_contains(o_min: np.ndarray, o_max: np.ndarray, i_min: np.ndarray, i_max: np.ndarray) -> bool:
         return bool(np.all(o_min <= i_min) and np.all(o_max >= i_max))
 
-    n_neg = sum(1 for vol in comp_vols if vol <= 0.0)
-    if n_neg == ncomp:
+    if n_closed == 0:
+        return "OPEN_UNVERIFIED", None, None, 0
+    if n_neg == n_closed:
         return "INVERTED_NEGATIVE_VOLUME", False, comp_vols, n_neg
 
     n_exterior_inverted = 0
     has_nested_candidate = False
-    for i in range(ncomp):
+    for i in range(n_closed):
         vi = comp_vols[i]
         if vi <= 0.0:
             inside_larger_pos = any(
                 j != i
                 and comp_vols[j] > abs(vi)
                 and _bbox_contains(comp_mins[j], comp_maxs[j], comp_mins[i], comp_maxs[i])
-                for j in range(ncomp)
+                for j in range(n_closed)
             )
             if inside_larger_pos:
                 has_nested_candidate = True
@@ -224,7 +257,7 @@ def _component_closed_orientation(
                 j != i
                 and comp_vols[j] > vi
                 and _bbox_contains(comp_mins[j], comp_maxs[j], comp_mins[i], comp_maxs[i])
-                for j in range(ncomp)
+                for j in range(n_closed)
             )
             if inside_larger_pos:
                 has_nested_candidate = True
@@ -275,21 +308,56 @@ def summarize_mesh_qc(
         except Exception as exc:
             raise MeshError(f"Lỗi backend kiểm tra tự giao: {exc}") from exc
 
-        if not isinstance(res, tuple) or len(res) < 3 or res[2] is None:
-            raise MeshError("Backend kiểm tra tự giao phải trả đủ (count, coplanar, pairs)")
-        hits_raw = res[0]
-        if isinstance(hits_raw, bool) or not isinstance(hits_raw, (int, np.integer)):
-            raise MeshError(f"Số cặp tự giao không hợp lệ từ backend: {hits_raw!r}")
-        si_count = int(hits_raw)
-        if si_count < 0:
-            raise MeshError(f"Số cặp tự giao âm không hợp lệ từ backend: {si_count}")
+        if not isinstance(res, tuple) or len(res) != 3 or res[2] is None:
+            raise MeshError("Backend kiểm tra tự giao phải trả đúng bộ 3 (count, coplanar, pairs)")
 
-        try:
-            raw_pairs = np.asarray(res[2])
-        except Exception as exc:
-            raise MeshError(f"Mảng chỉ số cặp tự giao không hợp lệ: {exc}") from exc
+        def _strict_nonneg_int(val: object, label: str) -> int:
+            if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+                raise MeshError(f"{label} không hợp lệ từ backend tự giao: {val!r}")
+            ival = int(val)
+            if ival < 0:
+                raise MeshError(f"{label} âm không hợp lệ từ backend tự giao: {ival}")
+            return ival
 
         n_faces_total = int(len(f))
+        max_face_pairs = n_faces_total * (n_faces_total - 1) // 2
+        si_count = _strict_nonneg_int(res[0], "Số cặp tự giao")
+        coplanar_count = _strict_nonneg_int(res[1], "Số cặp ứng viên đồng phẳng")
+        if si_count > max_face_pairs:
+            raise MeshError(
+                f"Số cặp tự giao vượt giới hạn tối đa C({n_faces_total}, 2)={max_face_pairs}: {si_count}"
+            )
+        if coplanar_count > max_face_pairs:
+            raise MeshError(
+                f"Số cặp đồng phẳng vượt giới hạn tối đa C({n_faces_total}, 2)={max_face_pairs}: {coplanar_count}"
+            )
+
+        pairs_raw = res[2]
+        if isinstance(pairs_raw, np.ndarray):
+            if pairs_raw.dtype == bool or pairs_raw.dtype.kind == "b":
+                raise MeshError(f"Mảng chỉ số cặp tự giao không được chứa bool (dtype={pairs_raw.dtype})")
+            if pairs_raw.dtype == object:
+                for elem in pairs_raw.flat:
+                    if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, np.integer)):
+                        raise MeshError(f"Phần tử chỉ số cặp tự giao không hợp lệ: {elem!r}")
+            raw_pairs = pairs_raw
+        elif isinstance(pairs_raw, (list, tuple)):
+            checked_rows: list[tuple[int, int]] = []
+            for row in pairs_raw:
+                if isinstance(row, np.ndarray):
+                    if row.ndim != 1 or len(row) != 2 or row.dtype == bool or row.dtype.kind not in "iu":
+                        raise MeshError("Mỗi phần tử cặp tự giao phải gồm đúng 2 số nguyên (không phải bool)")
+                    r0, r1 = int(row[0]), int(row[1])
+                elif isinstance(row, (list, tuple)) and len(row) == 2:
+                    r0 = _strict_nonneg_int(row[0], "Chỉ số mặt đầu trong cặp tự giao")
+                    r1 = _strict_nonneg_int(row[1], "Chỉ số mặt thứ hai trong cặp tự giao")
+                else:
+                    raise MeshError("Mỗi phần tử cặp tự giao phải gồm đúng 2 chỉ số mặt")
+                checked_rows.append((r0, r1))
+            raw_pairs = np.asarray(checked_rows, dtype=np.int64).reshape(len(checked_rows), 2)
+        else:
+            raise MeshError(f"Mảng chỉ số cặp tự giao không đúng kiểu: {type(pairs_raw).__name__}")
+
         if raw_pairs.size == 0:
             if raw_pairs.ndim not in (1, 2) or (raw_pairs.ndim == 2 and raw_pairs.shape[1] != 2):
                 raise MeshError(f"Mảng cặp tự giao rỗng sai shape: {raw_pairs.shape}")
@@ -352,6 +420,10 @@ def summarize_mesh_qc(
     elif orientation_status == "MIXED_COMPONENT_ORIENTATION":
         cad_blockers.append(
             f"có {n_inverted_components}/{topo.n_components} vỏ kín bị đảo hướng (thể tích thành phần âm)"
+        )
+    elif orientation_status == "OPEN_WITH_INVERTED_CLOSED_COMPONENT":
+        cad_blockers.append(
+            f"lưới có kèm {n_inverted_components} vỏ kín bị đảo hướng (thể tích thành phần âm)"
         )
     elif orientation_status == "NESTED_OR_UNDETERMINED":
         cad_blockers.append("nhiều vỏ kín có hộp bao chồng lấn — chưa phân giải quan hệ chứa nhau (UNDETERMINED)")

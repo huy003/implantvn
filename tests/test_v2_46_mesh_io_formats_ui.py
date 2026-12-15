@@ -1311,3 +1311,183 @@ def test_r246r2_p2_3_pure_posix_path_backslashes_rejected(tmp_path: Path, monkey
         with pytest.raises(MeshIOStepError):
             step.export_mesh(bv, bf, bad_pp)
     assert list(cwd_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 7. AUDIT-V246R3 Regression Tests (P1-5a, P1-5b, P1-2, P2-2)
+# ---------------------------------------------------------------------------
+def test_r246r3_p1_5a_inverted_closed_shell_plus_open_triangle_blocked_strict(tmp_path: Path) -> None:
+    """AUDIT-V246R3 P1-5a: open triangle MUST NOT hide inverted closed shell(s) in strict mode."""
+    tri_v = np.array([[50.0, 0.0, 0.0], [55.0, 0.0, 0.0], [50.0, 5.0, 0.0]], dtype=np.float64)
+    tri_f = np.array([[0, 1, 2]], dtype=np.int64)
+
+    # Case 1: rotated 20mm outward cube (+8000) + inverted 10mm cube (-1000, nested AABB) + detached open triangle
+    v_big, f_big = _analytic_box(20.0, 20.0, 20.0, origin=(-10.0, -10.0, -10.0))
+    rot = (2.0 / 3.0) * np.ones((3, 3), dtype=np.float64) - np.eye(3, dtype=np.float64)
+    v_big_rot = (rot @ v_big.T).T
+    v_small, f_small = _analytic_box(10.0, 10.0, 10.0, origin=(-16.5, 6.5, 6.5))
+    v_mix_open = np.vstack([v_big_rot, v_small, tri_v])
+    f_mix_open = np.vstack([f_big, f_small[:, ::-1] + len(v_big_rot), tri_f + len(v_big_rot) + len(v_small)])
+
+    # Case 2: single inverted 20mm cube (-8000) + detached open triangle
+    v_inv, f_inv = _analytic_box(20.0, 20.0, 20.0, origin=(0.0, 0.0, 0.0))
+    v_inv_open = np.vstack([v_inv, tri_v])
+    f_inv_open = np.vstack([f_inv[:, ::-1], tri_f + len(v_inv)])
+
+    panel = MeshIOPanel()
+    step = MeshIOStep()
+    for tag, (mv, mf) in (("two_plus_tri", (v_mix_open, f_mix_open)), ("inv_plus_tri", (v_inv_open, f_inv_open))):
+        qc = summarize_mesh_qc(mv, mf, check_self_intersections=True)
+        assert qc["orientation_status"] == "OPEN_WITH_INVERTED_CLOSED_COMPONENT"
+        assert qc["n_inverted_components"] == 1
+        assert qc["strict_cad_ok"] is False
+        for ext in SUPPORTED_FORMATS:
+            out = tmp_path / f"{tag}{ext}"
+            out.write_bytes(b"KEEP_EXISTING")
+            assert panel.on_export_clicked(out, vertices_lps=mv, faces=mf) is None
+            assert out.read_bytes() == b"KEEP_EXISTING"
+            with pytest.raises(MeshIOStepError):
+                step.export_mesh(mv, mf, out, strict=True)
+            assert out.read_bytes() == b"KEEP_EXISTING"
+        # Raw archival (strict=False) still succeeds with cad=False and warning
+        raw_res = step.export_mesh(mv, mf, tmp_path / f"{tag}_raw.ply", strict=False)
+        assert raw_res.reloaded.qc["strict_cad_ok"] is False
+        assert raw_res.reloaded.qc["n_inverted_components"] == 1
+
+    # Positive control: outward 20mm cube (+8000) + detached open triangle has 0 inverted closed shells -> allowed
+    v_pos_open = np.vstack([v_inv, tri_v])
+    f_pos_open = np.vstack([f_inv, tri_f + len(v_inv)])
+    qc_pos = summarize_mesh_qc(v_pos_open, f_pos_open, check_self_intersections=True)
+    assert qc_pos["orientation_status"] == "OPEN_UNVERIFIED"
+    assert qc_pos["n_inverted_components"] == 0
+    ok_res = step.export_mesh(v_pos_open, f_pos_open, tmp_path / "pos_open.ply", strict=True)
+    assert ok_res.reloaded.qc["n_inverted_components"] == 0
+
+
+def test_r246r3_p1_5b_selfint_tuple_length_coplanar_and_bool_pairs_strictly_validated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V246R3 P1-5b: enforce exact 3-tuple, non-neg int coplanar <= C(F,2), and no bool in pairs."""
+    import ivn.mesh_selfint as mesh_selfint
+
+    bv, bf = _analytic_box(20.0, 20.0, 20.0, origin=(0.0, 0.0, 0.0))
+    empty_pairs = np.empty((0, 2), dtype=np.int64)
+
+    # All 6 malformed return values from AUDIT-V246R3 (12 faces -> C(12,2)=66, so 67 exceeds max)
+    bad_returns = [
+        (0, -1, empty_pairs),
+        (0, None, empty_pairs),
+        (0, False, empty_pairs),
+        (0, 1.5, empty_pairs),
+        (0, 67, empty_pairs),
+        (0, 0, empty_pairs, False),
+        (False, 0, empty_pairs),
+        (1, 0, [[False, 1]]),
+        (1, 0, [[True, 2]]),
+        (1, 0, np.array([[False, 1]], dtype=object)),
+    ]
+    for ret in bad_returns:
+        monkeypatch.setattr(mesh_selfint, "self_intersections", lambda *_a, _r=ret, **_k: _r)
+        with pytest.raises(MeshError):
+            summarize_mesh_qc(bv, bf, check_self_intersections=True)
+
+    # Valid coplanar candidate count (0, 6, E) on 12-face cube MUST still pass!
+    monkeypatch.setattr(mesh_selfint, "self_intersections", lambda *_a, **_k: (0, 6, empty_pairs))
+    qc_ok = summarize_mesh_qc(bv, bf, check_self_intersections=True)
+    assert qc_ok["self_intersections"] == 0 and qc_ok["strict_cad_ok"] is True
+
+    # Reload-only fault (0, -1, E) on grazing cubes MUST block STL overwrite & clear stale QC
+    v1, f1 = _analytic_box(20.0, 20.0, 20.0, origin=(50.0, 0.0, 0.0))
+    v2, f2 = _analytic_box(20.0, 20.0, 20.0, origin=(70.000002, 3.0, 4.0))
+    vg = np.vstack([v1, v2])
+    fg = np.vstack([f1, f2 + len(v1)])
+    call_iter = iter([(0, 0, empty_pairs), (0, -1, empty_pairs)])
+    monkeypatch.setattr(mesh_selfint, "self_intersections", lambda *_a, **_k: next(call_iter))
+    panel = MeshIOPanel()
+    stl_target = tmp_path / "grazing_reload_fault.stl"
+    stl_target.write_bytes(b"PRIOR_STL")
+    assert panel.on_export_clicked(stl_target, vertices_lps=vg, faces=fg) is None
+    assert stl_target.read_bytes() == b"PRIOR_STL"
+    assert panel.last_error is not None and panel.last_qc is None and panel.qc_rows() == []
+
+    # Bool inside list [[False, 1]] at source on coplanar pair MUST NOT coerce to [[0, 1]]!
+    v_cop = np.array(
+        [
+            [0.0, 0.0, 100.0], [20.0, 0.0, 100.0], [0.0, 20.0, 100.0],
+            [4.0, 3.0, 100.000001], [10.0, 3.0, 100.000001], [4.0, 8.0, 100.000001],
+        ],
+        dtype=np.float64,
+    )
+    f_cop = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    monkeypatch.setattr(mesh_selfint, "self_intersections", lambda *_a, **_k: (1, 0, [[False, 1]]))
+    cop_target = tmp_path / "bool_pair.stl"
+    assert panel.on_export_clicked(cop_target, vertices_lps=v_cop, faces=f_cop) is None
+    assert not cop_target.exists()
+
+
+def test_r246r3_p1_2_direct_step_import_clears_all_and_panel_export_error_clears_export_path(tmp_path: Path) -> None:
+    """AUDIT-V246R3 P1-2: direct step.import_mesh clears last_export/last_qc; panel export error clears export_path_edit."""
+    bv, bf = _analytic_box(20.0, 20.0, 20.0, origin=(0.0, 0.0, 0.0))
+    a_obj = tmp_path / "A.obj"
+    b_ply = tmp_path / "B.ply"
+    write_mesh(a_obj, bv, bf)
+
+    step = MeshIOStep()
+    assert step.import_mesh(a_obj) is not None
+    old_exp = step.export_mesh(bv, bf, b_ply)
+    assert step.last_export is old_exp and step.last_qc is not None
+
+    # Failed direct import (Errno 63 long path) MUST clear last_import, last_export AND last_qc!
+    with pytest.raises(MeshIOStepError):
+        step.import_mesh(tmp_path / ("a" * 256 + ".obj"))
+    assert step.last_import is None
+    assert step.last_export is None
+    assert step.last_qc is None
+
+    # Panel export failure (overlong export path) MUST clear export_path_edit, last_export, last_qc & qc_rows!
+    class _FakeLineEdit:
+        def __init__(self, text: str = "") -> None:
+            self.text = text
+
+        def setText(self, val: str) -> None:
+            self.text = str(val)
+
+        def clear(self) -> None:
+            self.text = ""
+
+    panel = MeshIOPanel()
+    panel.export_path_edit = _FakeLineEdit(str(tmp_path / ("b" * 256 + ".stl")))
+    assert panel.on_import_clicked(a_obj) is not None and len(panel.qc_rows()) > 0
+    assert panel.on_export_clicked() is None
+    assert panel.last_error is not None
+    assert panel.last_export is None
+    assert panel.last_qc is None
+    assert panel.qc_rows() == []
+    assert panel.export_path_edit.text == ""
+
+
+def test_r246r3_p2_2_spoofed_zero_unicode_and_unissued_source_names_blocked(tmp_path: Path) -> None:
+    """AUDIT-V246R3 P2-2: reject 000, fullwidth Unicode digits, and unissued dynamic labels."""
+    bv, bf = _analytic_box(25.0, 20.0, 15.0)
+    step = MeshIOStep()
+
+    for spoof in (
+        "ImplantVN_ImportedMesh_PLY_000_ESTIMATED",
+        "ImportedMesh_STL_１２３",
+        "ImportedMesh_STL_000",
+        "ImportedMesh_STL_001",  # never issued by this step instance!
+    ):
+        res = step.inspect_mesh(bv, bf, source_name=spoof)
+        assert res.source_name == "Mesh_Internal"
+        assert spoof not in str(res.summary_dict())
+        assert spoof not in str(res.qc_table_rows())
+
+    # Real import issues ASCII label >= 001 that IS trusted by the same step instance.
+    a_obj = tmp_path / "real_import.obj"
+    write_mesh(a_obj, bv, bf)
+    imp = step.import_mesh(a_obj)
+    assert imp.source_name == "ImportedMesh_OBJ_001"
+    exp = step.export_mesh(bv, bf, tmp_path / "reexport.ply", source_name=imp.source_name)
+    assert exp.source.source_name == "ImportedMesh_OBJ_001"
+    assert exp.reloaded.source_name == "ImportedMesh_OBJ_001_PLY"

@@ -44,10 +44,18 @@ LABEL_VI: str = (
 )
 
 _LOSSLESS_FORMATS = frozenset({".ply", ".obj"})
+_STATIC_INTERNAL_LABELS = frozenset(
+    {
+        "Mesh_Internal",
+        "MRML_Model",
+        "Bundle_Mesh",
+        *(f"{base}_{tag}" for base in ("Mesh_Internal", "MRML_Model", "Bundle_Mesh") for tag in ("STL", "PLY", "OBJ")),
+    }
+)
 _INTERNAL_LABEL_RE = re.compile(
-    r"^(?:ImportedMesh_(?:STL|PLY|OBJ)_\d{3}(?:_(?:STL|PLY|OBJ))?|"
-    r"(?:Mesh_Internal|MRML_Model|Bundle_Mesh)(?:_(?:STL|PLY|OBJ))?|"
-    r"ImplantVN_ImportedMesh_(?:STL|PLY|OBJ)_\d{3}_ESTIMATED)$"
+    r"^(?:ImportedMesh_(?:STL|PLY|OBJ)_(?:0*[1-9][0-9]*)(?:_(?:STL|PLY|OBJ))?|"
+    r"ImplantVN_ImportedMesh_(?:STL|PLY|OBJ)_(?:0*[1-9][0-9]*)_ESTIMATED)$",
+    re.ASCII,
 )
 _QUOTED_PATH_RE = re.compile(
     r"['\"][^'\"]*?(?:[/\\]|\.(?:stl|ply|obj|vtk|off|txt))[^'\"]*['\"]",
@@ -106,9 +114,20 @@ def sanitize_error_text(text: str) -> str:
     return cleaned or "Lỗi không xác định khi xử lý lưới."
 
 
-def _safe_source_label(label: Any, fallback: str = "Mesh_Internal") -> str:
-    """Chỉ giữ nhãn mã nội bộ cố định; ẩn mọi tên tệp tùy ý hay tên node có thể chứa định danh."""
+def _safe_source_label(
+    label: Any,
+    fallback: str = "Mesh_Internal",
+    *,
+    issued_labels: Optional[set[str]] = None,
+) -> str:
+    """Chỉ giữ nhãn nội bộ tĩnh hoặc nhãn động đã được chính ``MeshIOStep`` phát hành (ASCII, >= 1)."""
     raw = str(label or "").strip()
+    if raw in _STATIC_INTERNAL_LABELS:
+        return raw
+    if issued_labels is not None:
+        if raw in issued_labels and _INTERNAL_LABEL_RE.fullmatch(raw):
+            return raw[:64]
+        return fallback
     if _INTERNAL_LABEL_RE.fullmatch(raw):
         return raw[:64]
     return fallback
@@ -769,6 +788,11 @@ def _build_qc_warnings(qc: Dict[str, Any], extra_warnings: Sequence[str] = ()) -
             f"Cảnh báo hướng mặt: có {qc.get('n_inverted_components', 1)}/{qc['n_components']} "
             "vỏ kín bị đảo hướng (thể tích thành phần âm)."
         )
+    elif orient == "OPEN_WITH_INVERTED_CLOSED_COMPONENT":
+        notes.append(
+            f"Cảnh báo hướng mặt: lưới có kèm {qc.get('n_inverted_components', 1)} "
+            "vỏ kín bị đảo hướng (thể tích thành phần âm)."
+        )
     elif orient == "NESTED_OR_UNDETERMINED":
         notes.append("Cảnh báo hướng mặt: nhiều vỏ kín chồng hộp bao, chưa phân giải quan hệ chứa nhau.")
     if qc["units_warning"]:
@@ -816,17 +840,29 @@ class MeshIOStep:
     def __init__(self) -> None:
         self.last_import: Optional[MeshQCResult] = None
         self.last_export: Optional[MeshExportResult] = None
+        self.last_qc: Optional[MeshQCResult] = None
         self._import_seq: int = 0
+        self._issued_labels: set[str] = set()
 
     def clear(self) -> None:
-        """Xóa sạch kết quả nhập/xuất tạm khi đổi ca, đóng ca hoặc khi thao tác mới thất bại."""
+        """Xóa sạch kết quả nhập/xuất/QC tạm khi đổi ca, đóng ca hoặc khi thao tác mới thất bại."""
         self.last_import = None
         self.last_export = None
+        self.last_qc = None
+        self._issued_labels.clear()
 
     def _next_internal_import_name(self, ext: str) -> str:
         self._import_seq += 1
         tag = ext.lstrip(".").upper()
-        return f"ImportedMesh_{tag}_{self._import_seq:03d}"
+        name = f"ImportedMesh_{tag}_{self._import_seq:03d}"
+        self._issued_labels.add(name)
+        for out_tag in ("STL", "PLY", "OBJ"):
+            self._issued_labels.add(f"{name}_{out_tag}")
+        self._issued_labels.add(f"ImplantVN_{name}_ESTIMATED")
+        return name
+
+    def _resolve_source_label(self, label: Any, fallback: str = "Mesh_Internal") -> str:
+        return _safe_source_label(label, fallback=fallback, issued_labels=self._issued_labels)
 
     def inspect_mesh(
         self,
@@ -846,6 +882,7 @@ class MeshIOStep:
         _precomputed_si_pairs: Optional[List[List[int]]] = None,
     ) -> MeshQCResult:
         """Chạy ``check_mesh`` + ``summarize_mesh_qc`` và chặn fail-closed nếu không đạt."""
+        self.last_qc = None
         try:
             raw_v = np.asarray(vertices_lps)
             if raw_v.dtype == bool or raw_v.dtype.kind not in "fiu":
@@ -903,10 +940,11 @@ class MeshIOStep:
                 f"Từ chối fail-closed: phát hiện {qc['inconsistent_edges']} cạnh có hướng mặt mâu thuẫn."
             )
         if strict and (
-            qc.get("orientation_status") in ("MIXED_COMPONENT_ORIENTATION", "INVERTED_NEGATIVE_VOLUME")
-            or (
-                qc.get("orientation_status") == "NESTED_OR_UNDETERMINED"
-                and int(qc.get("n_inverted_components") or 0) > 0
+            int(qc.get("n_inverted_components") or 0) > 0
+            or qc.get("orientation_status") in (
+                "MIXED_COMPONENT_ORIENTATION",
+                "INVERTED_NEGATIVE_VOLUME",
+                "OPEN_WITH_INVERTED_CLOSED_COMPONENT",
             )
         ):
             raise MeshIOStepError(
@@ -915,8 +953,8 @@ class MeshIOStep:
             )
 
         notes = _build_qc_warnings(qc, extra_warnings)
-        return MeshQCResult(
-            source_name=_safe_source_label(source_name),
+        qc_res = MeshQCResult(
+            source_name=self._resolve_source_label(source_name),
             file_path=file_path,
             format_ext=format_ext,
             vertices_lps=v,
@@ -925,6 +963,8 @@ class MeshIOStep:
             strict=bool(strict),
             warnings=notes,
         )
+        self.last_qc = qc_res
+        return qc_res
 
     def import_mesh(
         self,
@@ -937,7 +977,7 @@ class MeshIOStep:
         self_intersection_backend: str = "auto",
     ) -> MeshQCResult:
         """Nạp lưới từ ``.stl``, ``.ply`` hoặc ``.obj`` và kiểm QC fail-closed (ẩn đường dẫn cục bộ)."""
-        self.last_import = None
+        self.clear()
         ext = validate_mesh_extension(path)
         caught: List[str] = []
         try:
@@ -987,6 +1027,7 @@ class MeshIOStep:
         tệp tạm bị xóa và tệp đích cũ (nếu có) được bảo toàn nguyên vẹn.
         """
         self.last_export = None
+        self.last_qc = None
         ext = validate_mesh_extension(output_path)
         if ext == ".stl" and strict:
             if not check_self_intersections:
@@ -1006,7 +1047,7 @@ class MeshIOStep:
         except (MeshIOError, OSError) as exc:
             raise MeshIOStepError(f"Đường dẫn xuất không hợp lệ ({ext}): {sanitize_error_text(str(exc))}") from exc
 
-        safe_src = _safe_source_label(source_name)
+        safe_src = self._resolve_source_label(source_name)
         source = self.inspect_mesh(
             vertices_lps,
             faces,
@@ -1138,7 +1179,7 @@ class MeshIOStep:
             self_intersection_backend=self_intersection_backend,
         )
         title = (
-            _safe_source_label(node_name, fallback=f"ImplantVN_{qc_res.source_name}_ESTIMATED")
+            self._resolve_source_label(node_name, fallback=f"ImplantVN_{qc_res.source_name}_ESTIMATED")
             if node_name
             else f"ImplantVN_{qc_res.source_name}_ESTIMATED"
         )
