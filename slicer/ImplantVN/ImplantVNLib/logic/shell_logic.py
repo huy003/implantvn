@@ -837,8 +837,10 @@ class ShellSession:
         drill_protocol_inputs: Optional[Sequence[Any]] = None,
     ) -> Path:
         """PDF nháp ca thật, dùng pose hiện tại và không ghi trạng thái duyệt."""
-        if not self.demo_mode or not self.is_real_case():
-            raise WorkflowGateError("PDF nháp chỉ dành cho ca mẫu thật ở chế độ Trải nghiệm")
+        if not self.demo_mode or not self.is_real_case() or self.is_clinic_case():
+            raise WorkflowGateError(
+                "PDF nháp chỉ dành cho ca mẫu thật ở chế độ Trải nghiệm (không dùng cho ca phòng khám)"
+            )
         pose = self.current_real_pose()
         if pose is None:
             raise WorkflowGateError("Mở Bước 7 để đặt vị trí implant trước khi xuất PDF nháp")

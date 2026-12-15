@@ -26,51 +26,65 @@ class ReviewError(Exception):
     pass
 
 
-# Danh tính máy/AI không bao giờ được duyệt (P2-7, AUDIT-V215 P2-3, AUDIT-V250). Siết hơn hoặc
-# bằng ``workflow_gate.is_ai_actor``: rỗng, system, ai, tên model/hãng, agent* và hậu tố phiên bản
-# model có chủ đích (``codex7``, ``gpt4o``, ``agent1``). So TỪ NGUYÊN VẸN sau khi tách theo mọi dấu
-# phân cách Unicode, không so tiền tố tự do, để tên người như ``dr.claudette`` không bị chặn nhầm.
+# Danh tính máy/AI không bao giờ được duyệt/rá soát/từ chối/chỉnh sửa (P2-7, AUDIT-V215 P2-3,
+# AUDIT-V250, CS-1, CS-3). Đồng bộ chuẩn hóa NFKC + bỏ ký tự ẩn Unicode (Cf) + gập chữ I có chấm
+# + tách camelCase và mọi dấu phân cách Unicode; không chặn nhầm tên bác sĩ như ``dr.claudette``.
 _AI_ACTOR_TOKENS = frozenset({
-    "ai", "system", "claude", "gemini", "codex", "openai", "gpt", "chatgpt", "bot", "chatbot",
-    "assistant", "llm", "anthropic", "copilot", "antigravity", "agent", "subagent", "auto",
-    "automated", "none", "null",
+    "ai", "llm", "bot", "chatbot", "gpt", "chatgpt", "openai", "anthropic",
+    "claude", "gemini", "copilot", "codex", "agent", "subagent", "system",
+    "auto", "autogen", "autogpt", "assistant", "neon", "carbon", "hydrogen",
+    "antigravity", "deepseek", "llama", "mistral", "sonnet", "opus", "haiku",
+    "none", "null", "nan", "automated",
 })
-_AI_MODEL_NAMES = (
-    "agent", "subagent", "claude", "gemini", "codex", "openai", "gpt", "chatgpt", "anthropic",
-    "llm", "antigravity", "assistant", "copilot", "bot", "chatbot",
+# Tên model/tác nhân + hậu tố phiên bản bắt đầu bằng chữ số: codex7, gpt4o, claude3, agent01.
+_AI_MODEL_VERSIONED = re.compile(
+    r"(?:%s)\d\w*" % "|".join(sorted(_AI_ACTOR_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
 )
-# Tên model + hậu tố phiên bản bắt đầu bằng chữ số: codex7, gpt4o, claude3, agent01.
-_AI_MODEL_VERSIONED = re.compile(r"(?:%s)\d[0-9a-z]*" % "|".join(_AI_MODEL_NAMES))
-# Mọi ký tự không phải chữ/số Unicode (khoảng trắng, dấu câu, +, —, –, _, -, ., /, @ ...) đều tách từ.
-_ACTOR_SPLIT = re.compile(r"[\W_]+", re.UNICODE)
-# Ranh giới camelCase (ClaudeOpus, AIReviewer) trước khi hạ chữ thường.
-_CAMEL_SPLIT = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_TRAILING_DIGITS_RE = re.compile(r"\d+$")
+_HUMAN_ONLY_TRANSITIONS = frozenset({"approved", "under_review", "rejected", "edited_by_clinician"})
+_NEW_VERSION_STATES = frozenset({"edited_by_clinician", "draft_ai"})
+
+
+def _iter_actor_tokens(text: str):
+    for word in _WORD_RE.findall(text):
+        yield word
+        start = 0
+        for i in range(1, len(word)):
+            if word[i].isupper() and (
+                word[i - 1].islower() or word[i - 1].isdigit()
+                or (word[i - 1].isupper() and word[i + 1:i + 2].islower())
+            ):
+                yield word[start:i]
+                start = i
+        if start:
+            yield word[start:]
 
 
 def actor_tokens(by: str) -> list[str]:
-    """Các từ của mã người duyệt sau chuẩn hóa NFKC, tách camelCase và mọi dấu phân cách Unicode."""
-    text = unicodedata.normalize("NFKC", by).strip()
-    text = _CAMEL_SPLIT.sub(" ", text).lower()
-    return [t for t in _ACTOR_SPLIT.split(text) if t]
+    """Các từ của mã người duyệt sau chuẩn hóa NFKC, bỏ ký tự định dạng ẩn và tách camelCase."""
+    cleaned = "".join(ch for ch in unicodedata.normalize("NFKC", by) if unicodedata.category(ch) != "Cf")
+    return [tok.casefold().replace("i\u0307", "i") for tok in _iter_actor_tokens(cleaned)]
 
 
 def _is_ai_token(token: str) -> bool:
-    return token in _AI_ACTOR_TOKENS or _AI_MODEL_VERSIONED.fullmatch(token) is not None
+    stem = _TRAILING_DIGITS_RE.sub("", token)
+    return (
+        token in _AI_ACTOR_TOKENS
+        or (bool(stem) and stem in _AI_ACTOR_TOKENS)
+        or _AI_MODEL_VERSIONED.fullmatch(token) is not None
+        or token.startswith(("agent", "subagent"))
+    )
 
 
 def is_ai_actor(by: object) -> bool:
     """True nếu ``by`` rỗng/không phải chuỗi, ``system`` hoặc danh tính AI/agent (fail closed)."""
     if not isinstance(by, str):
         return True
-    cleaned = unicodedata.normalize("NFKC", by).strip().lower()
-    if not cleaned:
-        return True
-    if cleaned.startswith("agent"):  # đúng quy tắc của workflow_gate.is_ai_actor (không lỏng hơn)
-        return True
     tokens = actor_tokens(by)
     if not tokens:
-        return True  # chỉ có dấu câu: không phải mã bác sĩ
-    return _is_ai_token(cleaned) or any(_is_ai_token(t) for t in tokens)
+        return True  # rỗng hoặc chỉ có dấu câu/ký tự ẩn: không phải mã bác sĩ
+    return any(_is_ai_token(t) for t in tokens)
 
 
 @dataclass
@@ -103,13 +117,24 @@ class ReviewGraph:
             bad = [d for d in self.upstream(aid) if self.a[d].state != "approved"]
             if bad:
                 raise ReviewError(f"{aid}: upstream chưa duyệt {bad}")
-            if is_ai_actor(by):
-                raise ReviewError("AI/agent không được duyệt")
+        if new in _HUMAN_ONLY_TRANSITIONS and is_ai_actor(by):
+            raise ReviewError(
+                "AI/agent không được duyệt" if new == "approved"
+                else f"AI/agent không được chuyển sang trạng thái {new!r}"
+            )
         self._log(aid, art.state, new, note, by)
         art.state = new
 
     def new_version(self, aid: str, *, by: str, state: str = "edited_by_clinician") -> list[str]:
         """Artifact đổi nội dung -> version+1, mọi downstream thành superseded. Trả danh sách bị ảnh hưởng."""
+        if state not in _NEW_VERSION_STATES:
+            raise ReviewError(
+                f"{aid}: new_version chỉ chấp nhận trạng thái {sorted(_NEW_VERSION_STATES)}, nhận {state!r}"
+            )
+        if state == "edited_by_clinician" and is_ai_actor(by):
+            raise ReviewError("AI/agent không được tạo phiên bản edited_by_clinician")
+        if state == "draft_ai" and (not isinstance(by, str) or not by.strip()):
+            raise ReviewError(f"{aid}: thiếu mã tác nhân cho phiên bản {state!r}")
         art = self.a[aid]
         art.version += 1
         self._log(aid, art.state, state, f"new version {art.version}", by)

@@ -669,6 +669,27 @@ def test_p1_1_simulated_kit_blocked_uniformly_outside_real_demo_bundles(data_kin
         sq = _sequence(vendor_plan, SLEEVE_PLAIN, k)
         unlinked_kits.append((tag, vendor_plan, k, rev, sq))
 
+    if data_kind == CLINIC_DATA_KIND:
+        # CS-2 (V2-60): clinic patient cases NEVER emit draft PDFs without full approval,
+        # and the underlying draft drill resolver remains defense-in-depth BLOCKED/MISSING_KIT.
+        with pytest.raises(shell_logic.WorkflowGateError):
+            session.export_draft_report(tmp_path / "auto")
+        sec_auto = shell_logic._draft_drill_protocol_section(session, pose)
+        assert sec_auto["status"] == DRILL_STATUS_BLOCKED and sec_auto["status_code"] == DRILL_CODE_MISSING_KIT
+        assert sec_auto["tables"] == []
+        for tag, pln, kt, rev, sq in unlinked_kits:
+            for mode, kwargs in (
+                ("seq", {"drilling_sequence": sq}),
+                ("inputs", {"drill_protocol_inputs": (pln, SLEEVE_PLAIN, kt, rev)}),
+            ):
+                with pytest.raises(shell_logic.WorkflowGateError):
+                    session.export_draft_report(tmp_path / f"{tag}_{mode}", **kwargs)
+                sec = shell_logic._draft_drill_protocol_section(session, pose, **kwargs)
+                assert sec["status"] == DRILL_STATUS_BLOCKED and sec["status_code"] == DRILL_CODE_MISSING_KIT
+                assert sec["tables"] == []
+        assert _graph_snap(session) == before
+        return
+
     # 1. Auto-lookup always blocked outside real_lower/real_upper
     pdf_auto = session.export_draft_report(tmp_path / "auto")
     txt_auto = _flat_pdf_text(pdf_auto.read_bytes())

@@ -379,9 +379,21 @@ class WorkflowGate:
         if artifact_id not in self.graph.a:
             raise WorkflowGateError(f"Không tìm thấy artifact: {artifact_id!r}")
         art = self.graph.a[artifact_id]
-        if art.state in ("draft_ai", "edited_by_clinician"):
-            self.graph.transition(artifact_id, "under_review", by=clinician, note=note)
-        self.graph.transition(artifact_id, "approved", by=clinician, note=note)
+        if art.state not in ("draft_ai", "edited_by_clinician", "under_review"):
+            raise WorkflowGateError(f"{artifact_id}: {art.state} -> approved không hợp lệ")
+        bad = sorted(d for d in self.graph.upstream(artifact_id) if self.graph.a[d].state != "approved")
+        if bad:
+            raise WorkflowGateError(f"{artifact_id}: upstream chưa duyệt {bad}")
+        saved_state = art.state
+        saved_log_len = len(self.graph.log)
+        try:
+            if art.state in ("draft_ai", "edited_by_clinician"):
+                self.graph.transition(artifact_id, "under_review", by=clinician, note=note)
+            self.graph.transition(artifact_id, "approved", by=clinician, note=note)
+        except Exception:
+            art.state = saved_state
+            del self.graph.log[saved_log_len:]
+            raise
 
     def approve_step(
         self,
@@ -389,21 +401,43 @@ class WorkflowGate:
         actor: str,
         note: str = "",
     ) -> None:
-        """Approve a single artifact ID or all artifacts in step *step_idx*.
+        """Approve a single artifact ID or all artifacts in step *step_idx* atomically.
 
         Strictly rejects AI/agent actors and unapproved upstream dependencies.
+        For a step index, pre-validates EVERY artifact in the step before mutating
+        any artifact state or audit log entry (CS-6).
         """
         clinician = assert_human_clinician(actor, action="duyệt bước")
         if self.is_intake_blocked:
             raise WorkflowGateError("Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED)")
 
-        if isinstance(artifact_or_step, int):
+        if isinstance(artifact_or_step, int) and not isinstance(artifact_or_step, bool):
             if not self.can_open_step(artifact_or_step):
                 reasons = "; ".join(self._blocked_reasons_for_step(artifact_or_step))
                 raise WorkflowGateError(f"Bước {artifact_or_step} đang bị khóa: {reasons}")
-            for aid in self.step_artifacts(artifact_or_step):
-                if self.graph.a[aid].state != "approved":
-                    self._approve_single(aid, clinician, note=note)
+            aids = self.step_artifacts(artifact_or_step)
+            will_be_approved = {aid for aid, art in self.graph.a.items() if art.state == "approved"}
+            for aid in aids:
+                art = self.graph.a[aid]
+                if art.state == "approved":
+                    continue
+                if art.state not in ("draft_ai", "edited_by_clinician", "under_review"):
+                    raise WorkflowGateError(f"{aid}: {art.state} -> approved không hợp lệ")
+                bad = sorted(d for d in self.graph.upstream(aid) if d not in will_be_approved)
+                if bad:
+                    raise WorkflowGateError(f"{aid}: upstream chưa duyệt {bad}")
+                will_be_approved.add(aid)
+            saved_states = {aid: self.graph.a[aid].state for aid in aids}
+            saved_log_len = len(self.graph.log)
+            try:
+                for aid in aids:
+                    if self.graph.a[aid].state != "approved":
+                        self._approve_single(aid, clinician, note=note)
+            except Exception:
+                for aid, st in saved_states.items():
+                    self.graph.a[aid].state = st
+                del self.graph.log[saved_log_len:]
+                raise
             return
 
         self._approve_single(artifact_or_step, clinician, note=note)

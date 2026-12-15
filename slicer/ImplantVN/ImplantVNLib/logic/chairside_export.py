@@ -21,7 +21,14 @@ def require_export(session: Any, actor: str) -> None:
     if (session.layers.mode != "clinician" or not session.is_real_case()
             or session.gate.is_intake_blocked or session.current_real_pose() is None):
         raise WorkflowGateError("Cần ca mẫu, vị trí implant hiện hành và chế độ bác sĩ.")
-    if not session.demo_mode:
+    from .real_sample import CLINIC_DATA_KIND
+
+    is_clinic = (
+        bool(session.is_clinic_case())
+        if callable(getattr(session, "is_clinic_case", None))
+        else getattr(getattr(session, "demo_bundle", None), "data_kind", None) == CLINIC_DATA_KIND
+    )
+    if not session.demo_mode or is_clinic:
         from .real_plan import _require_export
 
         _require_export(session, actor, "gói nghiên cứu")
