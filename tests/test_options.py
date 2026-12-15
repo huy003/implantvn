@@ -299,12 +299,21 @@ def test_patient_mode_blocks_ai_approval_attempts() -> None:
     with pytest.raises(OptionsError):
         build_option_presentation(res, cands, g, artifact_id="implant_candidates", mode="patient")
 
-    # Phòng thủ chiều sâu: ngay cả nếu danh tính LLM khác lọt qua ivn.review, ivn.options vẫn chặn
+    # Phòng thủ chiều sâu: ngay cả nếu danh tính LLM khác lọt qua ivn.review, ivn.options vẫn chặn.
+    # ReviewGraph (V2-50 P2-7) đã chặn "claude" ngay tại transition -> giữ nguyên lớp chặn đó:
     g_sneak = _review_chain()
-    g_sneak.transition("anatomy_canal", "under_review", by="claude")
-    g_sneak.transition("anatomy_canal", "approved", by="claude")
-    g_sneak.transition("implant_candidates", "under_review", by="claude")
-    g_sneak.transition("implant_candidates", "approved", by="claude")
+    g_sneak.transition("anatomy_canal", "under_review", by=REVIEWER)
+    with pytest.raises(ReviewError):
+        g_sneak.transition("anatomy_canal", "approved", by="claude")
+    assert g_sneak.a["anatomy_canal"].state == "under_review"
+    # ... rồi mô phỏng DỮ LIỆU CŨ (nhật ký ghi trước khi ReviewGraph siết bộ lọc): chuỗi duyệt hợp lệ
+    # nhưng sự kiện 'approved' trong nhật ký mang danh tính LLM. Lớp ivn.options phải tự chặn.
+    g_sneak.transition("anatomy_canal", "approved", by=REVIEWER)
+    _approve(g_sneak, "implant_candidates")
+    for ev in g_sneak.log:
+        if ev.get("to") in ("under_review", "approved") and ev.get("from") is not None:
+            ev["by"] = "claude"
+    assert all(g_sneak.a[aid].state == "approved" for aid in ("anatomy_canal", "implant_candidates"))
     with pytest.raises(OptionsError, match="không phải bác sĩ duyệt"):
         build_option_presentation(res, cands, g_sneak, artifact_id="implant_candidates", mode="patient")
 

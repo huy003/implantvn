@@ -7,6 +7,8 @@ Report chỉ render khi toàn bộ chuỗi upstream là approved.
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -22,6 +24,53 @@ ALLOWED = {
 
 class ReviewError(Exception):
     pass
+
+
+# Danh tính máy/AI không bao giờ được duyệt (P2-7, AUDIT-V215 P2-3, AUDIT-V250). Siết hơn hoặc
+# bằng ``workflow_gate.is_ai_actor``: rỗng, system, ai, tên model/hãng, agent* và hậu tố phiên bản
+# model có chủ đích (``codex7``, ``gpt4o``, ``agent1``). So TỪ NGUYÊN VẸN sau khi tách theo mọi dấu
+# phân cách Unicode, không so tiền tố tự do, để tên người như ``dr.claudette`` không bị chặn nhầm.
+_AI_ACTOR_TOKENS = frozenset({
+    "ai", "system", "claude", "gemini", "codex", "openai", "gpt", "chatgpt", "bot", "chatbot",
+    "assistant", "llm", "anthropic", "copilot", "antigravity", "agent", "subagent", "auto",
+    "automated", "none", "null",
+})
+_AI_MODEL_NAMES = (
+    "agent", "subagent", "claude", "gemini", "codex", "openai", "gpt", "chatgpt", "anthropic",
+    "llm", "antigravity", "assistant", "copilot", "bot", "chatbot",
+)
+# Tên model + hậu tố phiên bản bắt đầu bằng chữ số: codex7, gpt4o, claude3, agent01.
+_AI_MODEL_VERSIONED = re.compile(r"(?:%s)\d[0-9a-z]*" % "|".join(_AI_MODEL_NAMES))
+# Mọi ký tự không phải chữ/số Unicode (khoảng trắng, dấu câu, +, —, –, _, -, ., /, @ ...) đều tách từ.
+_ACTOR_SPLIT = re.compile(r"[\W_]+", re.UNICODE)
+# Ranh giới camelCase (ClaudeOpus, AIReviewer) trước khi hạ chữ thường.
+_CAMEL_SPLIT = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def actor_tokens(by: str) -> list[str]:
+    """Các từ của mã người duyệt sau chuẩn hóa NFKC, tách camelCase và mọi dấu phân cách Unicode."""
+    text = unicodedata.normalize("NFKC", by).strip()
+    text = _CAMEL_SPLIT.sub(" ", text).lower()
+    return [t for t in _ACTOR_SPLIT.split(text) if t]
+
+
+def _is_ai_token(token: str) -> bool:
+    return token in _AI_ACTOR_TOKENS or _AI_MODEL_VERSIONED.fullmatch(token) is not None
+
+
+def is_ai_actor(by: object) -> bool:
+    """True nếu ``by`` rỗng/không phải chuỗi, ``system`` hoặc danh tính AI/agent (fail closed)."""
+    if not isinstance(by, str):
+        return True
+    cleaned = unicodedata.normalize("NFKC", by).strip().lower()
+    if not cleaned:
+        return True
+    if cleaned.startswith("agent"):  # đúng quy tắc của workflow_gate.is_ai_actor (không lỏng hơn)
+        return True
+    tokens = actor_tokens(by)
+    if not tokens:
+        return True  # chỉ có dấu câu: không phải mã bác sĩ
+    return _is_ai_token(cleaned) or any(_is_ai_token(t) for t in tokens)
 
 
 @dataclass
@@ -54,7 +103,7 @@ class ReviewGraph:
             bad = [d for d in self.upstream(aid) if self.a[d].state != "approved"]
             if bad:
                 raise ReviewError(f"{aid}: upstream chưa duyệt {bad}")
-            if by == "ai" or by.startswith("agent"):
+            if is_ai_actor(by):
                 raise ReviewError("AI/agent không được duyệt")
         self._log(aid, art.state, new, note, by)
         art.state = new

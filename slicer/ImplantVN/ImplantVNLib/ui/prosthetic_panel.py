@@ -7,6 +7,7 @@ Khe xi măng và đường kính kênh vít bắt buộc nhập (không có mặ
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
 try:
@@ -37,6 +38,18 @@ _OK_STYLE = "background-color: #1e3a8a; color: #ffffff; padding: 4px;"
 _COLOR_MARGIN = (1.0, 0.2, 0.2)
 _COLOR_BOTTOM = (0.2, 0.7, 1.0)
 _COLOR_CROWN = (0.95, 0.9, 0.4)
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class _Identity:
+    """Hold the bundle for the key's lifetime: ``id()`` may be reused after GC (V2-25, P2-6)."""
+
+    value: Any
+
+    def __eq__(self, other):
+        return isinstance(other, _Identity) and self.value is other.value
+
+    __hash__ = None  # type: ignore[assignment]
 
 
 class ProstheticPanel:
@@ -421,7 +434,7 @@ class ProstheticPanel:
 
     def _input_key(self) -> tuple:
         # Các bản nháp mới phụ thuộc IOS cả trong chế độ kiểm định.
-        key = (id(self.session.demo_bundle), self.session.demo_mode)
+        key = (_Identity(self.session.demo_bundle), self.session.demo_mode)
         model = self._ios_provider() if self._ios_provider else None
         return key + (self.session.current_real_pose(), self.session.real_fdi_confirmed, registered_ios_key(model))
 

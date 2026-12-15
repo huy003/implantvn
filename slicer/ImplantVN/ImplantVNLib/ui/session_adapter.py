@@ -154,8 +154,10 @@ class ShellSessionAdapter:
             actor_provider=actor_provider,
             status=status,
             before_action=self._flush_editor,
+            has_pending=self.has_pending_edits,
             refresh=refresh,
             can_edit=self.can_edit,
+            live_gate=lambda: self.session.gate,
         )
         if self._reg is not None and self._canal is not None:
             self._connect_inputs()
@@ -270,6 +272,32 @@ class ShellSessionAdapter:
     def can_edit(self) -> bool:
         s = self.session
         return s.demo_bundle is not None and getattr(s.layers, "mode", "clinician") == "clinician"
+
+    def has_pending_edits(self) -> bool:
+        """True when an editor or panel has a queued/unflushed CAD edit not yet in the stack."""
+        editor = getattr(self.session, "plan_edit", None)
+        if editor is not None and getattr(editor, "pending", False):
+            return True
+        if self._shell is not None:
+            panel_editor = getattr(getattr(self._shell, "implant_edit_panel", None), "editor", None)
+            if panel_editor is not None and getattr(panel_editor, "pending", False):
+                return True
+        if self._sync_timer is not None and self._sync_timer.isActive():
+            return True
+        if self._canal is not None and getattr(getattr(self._canal, "_timer", None), "pending", False):
+            return True
+        reg = self._reg
+        if reg is not None:
+            reg_timer = getattr(reg, "_timer", None)
+            if reg_timer is not None and (getattr(reg_timer, "pending", False) or (
+                hasattr(reg_timer, "isActive") and reg_timer.isActive()
+            )):
+                return True
+        s = self.session
+        if (s.is_real_case() and s.real_seed is not None and self.panel._stack is not None
+                and s.current_real_pose() != self.panel.current_cad.implant_pose):
+            return True
+        return False
 
     def _flush_editor(self) -> None:
         editor = self._editor()
@@ -429,6 +457,12 @@ class ShellSessionAdapter:
         if editor is not None and pose is not None and (editor.pending or editor.current_pose != pose):
             editor.restore_pose(pose)
 
+    def _sync_step7_canal(self) -> None:
+        """P1-1: Step 7 safety re-reads the clinician canal restored from the snapshot."""
+        from ..logic.implant_edit import sync_clinician_canal
+
+        sync_clinician_canal(self.session)
+
     def apply_cad(self, cad: CADState) -> None:
         """Áp snapshot lên cảnh/editor với observer bị chặn: không tạo chỉnh sửa hay duyệt."""
         if self._recording_inputs:
@@ -437,6 +471,7 @@ class ShellSessionAdapter:
         try:
             self._restore_registration(cad)
             self._restore_canal(cad)
+            self._sync_step7_canal()
             self._restore_pose(cad.implant_pose)
             self._set_windows(cad.guide_windows)
             self._remember_versions()
@@ -454,6 +489,8 @@ class ShellSessionAdapter:
             panel.record_edit(replace(panel.current_cad, **changes), applied="guide_windows" not in changes)
         except Exception as exc:  # noqa: BLE001 — từ chối (thiếu mã bác sĩ, chế độ chỉ đọc): trả cảnh về snapshot đang ghi
             self._status(f"BLOCKED: {exc}")
+            if not panel.is_bound_to_live():
+                return  # P1-3: never paint another case's snapshot onto this scene
             try:
                 self.apply_cad(panel.current_cad)
             except SessionStateError:

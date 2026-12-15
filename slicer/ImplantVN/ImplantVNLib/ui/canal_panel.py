@@ -26,6 +26,7 @@ class _CanalTimer:
         self._callbacks: list = []
         self.generation = 0
         self.pending = False
+        self._firing = False
 
     @property
     def timeout(self) -> "_CanalTimer":
@@ -49,13 +50,22 @@ class _CanalTimer:
         self._fire(self.generation)
 
     def _fire(self, generation: int) -> None:
-        if not self.pending or generation != self.generation:
+        if not self.pending or self._firing or generation != self.generation:
             return
-        self.pending = False
-        for callback in self._callbacks:
-            if generation != self.generation:
-                break
-            callback()
+        self._firing = True
+        failed = False
+        try:
+            for callback in self._callbacks:
+                if generation != self.generation or not self.pending:
+                    break
+                callback()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._firing = False
+            if not failed and generation == self.generation:
+                self.pending = False
 
 
 class CanalPanel:
@@ -69,9 +79,16 @@ class CanalPanel:
         self._volume: Any = None
         self._scene: Optional[SlicerCanalScene] = None
         self._startup_error = ""
+        self._sync_error: Optional[str] = None
         self._measurement_error: Optional[str] = None
         self.clearance_mm: Optional[float] = None
         self.widget: Any = None
+        # P1-1: Step 7 reads the clinician canal through the session's input registry.
+        inputs = getattr(session, "real_inputs", None)
+        if isinstance(inputs, dict):
+            from ..logic.implant_edit import CLINICIAN_CANAL_INPUT
+
+            inputs[CLINICIAN_CANAL_INPUT] = self.clinician_canal
         try:
             import qt  # type: ignore
             import slicer  # type: ignore
@@ -85,6 +102,8 @@ class CanalPanel:
 
     @property
     def draft(self) -> Optional[CanalDraft]:
+        if self._sync_error is not None:
+            return None
         return self._scene.draft if self._scene is not None else None
 
     def _build(self, qt: Any, slicer: Any) -> None:
@@ -306,32 +325,56 @@ class CanalPanel:
         if target != current:
             adapter.panel.record_edit(target, applied=True)
 
+    def _invalidate_step7_on_fault(self, error: str) -> None:
+        editor = getattr(self.session, "plan_edit", None)
+        if editor is not None and not getattr(editor, "preview_only", True) and hasattr(editor, "set_clinician_canal"):
+            editor.set_clinician_canal(None, error)
+
     def _update_draft(self) -> None:
         if self._scene is None:
             return
-        if self._timer.pending:
-            self._timer.stop()  # synchronous flush before Save / Undo / Redo
+        timer = getattr(self, "_timer", None)
         if (self._bundle is not self.session.demo_bundle or not self._eligible()
                 or self._volume != getattr(self.session.demo_scene, "volume_node", None)):
+            if timer is not None and timer.pending and not getattr(timer, "_firing", False):
+                timer.stop()
+            self._sync_error = None
             self.refresh()
             return
-        changed = self._scene.update(self._radius.value)
-        # Even the initial empty scene can contribute a radius to a session snapshot.
-        if self._scene.draft is None:
-            self._record_partial_history()
+        had_fault = self._sync_error is not None
+        prev_inputs = getattr(self._scene, "_inputs", None)
+        try:
+            changed = self._scene.update(self._radius.value)
+            # Even the initial empty scene can contribute a radius to a session snapshot.
+            if self._scene.draft is None:
+                if changed:
+                    self._version_invalid_change()
+                self._record_partial_history()
+            elif changed:
+                gate = self.session.gate
+                actor = self._actor_provider()
+                if is_ai_actor(actor):
+                    gate.mark_ai_regenerated(ARTIFACT_ID)
+                else:
+                    gate.record_placement_edit(ARTIFACT_ID, actor, note="Chỉnh bản nháp ống thần kinh.")
+        except Exception as exc:  # noqa: BLE001 - keep pending/fault so transient MRML errors fail closed
+            self._scene._inputs = prev_inputs
+            self._sync_error = f"không đồng bộ được ống thần kinh ({type(exc).__name__}: {exc})"
+            self._invalidate_step7_on_fault(self._sync_error)
+            raise
+        self._sync_error = None
+        if timer is not None and timer.pending and not getattr(timer, "_firing", False):
+            timer.stop()  # synchronous flush before Save / Undo / Redo after successful update
         if not changed:
+            if had_fault:
+                self._sync_step7()
+                self.refresh()
             if self._scene.error:
                 self._sync_selection()
             return
 
         # update() also reports rejected edits. Keep the editor in sync for correction.
-        if self._scene.draft is not None:
-            gate = self.session.gate
-            actor = self._actor_provider()
-            if is_ai_actor(actor):
-                gate.mark_ai_regenerated(ARTIFACT_ID)
-            else:
-                gate.record_placement_edit(ARTIFACT_ID, actor, note="Chỉnh bản nháp ống thần kinh.")
+        self._sync_step7()
 
         current_row = self._points.currentRow
         self._points.blockSignals(True)
@@ -345,10 +388,66 @@ class CanalPanel:
         if self._on_change is not None:
             self._on_change()
 
+    def _canal_was_approved(self) -> bool:
+        """True once anatomy_canal left the never-approved draft states (ReviewGraph state + log)."""
+        graph = self.session.gate.graph
+        art = graph.a.get(ARTIFACT_ID)
+        if art is None:
+            return False
+        if art.state not in ("draft_ai", "edited_by_clinician"):
+            return True  # approved / under_review / rejected / superseded
+        return any(event.get("artifact") == ARTIFACT_ID and event.get("to") == "approved"
+                   for event in graph.log)
+
+    def _version_invalid_change(self) -> None:
+        """P1-2: an invalid edit of a once-approved canal is still a content change.
+
+        V2-39 keeps never-approved 0/1-point drafts unversioned. After approval every
+        geometry change versions anatomy_canal and supersedes all downstream review,
+        including approved_plan, so export closes until the chain is reviewed again.
+        """
+        if not self._canal_was_approved():
+            return
+        gate = self.session.gate
+        actor = self._actor_provider()
+        if is_ai_actor(actor):
+            gate.mark_ai_regenerated(ARTIFACT_ID)
+        else:
+            # Directly on ReviewGraph: invalidation must not be blocked by the intake lock.
+            gate.graph.new_version(ARTIFACT_ID, by=str(actor).strip(), state="edited_by_clinician")
+
+    def flush_pending(self) -> None:
+        """Flush a queued 0 ms canal edit (or retry after a prior sync fault) synchronously."""
+        timer = getattr(self, "_timer", None)
+        if timer is not None and timer.pending:
+            timer.flush()
+        elif self._sync_error is not None and self._scene is not None:
+            self._update_draft()
+
+    def clinician_canal(self) -> Any:
+        """Canal for Step 7: CanalPath, an error string for invalid manual points, or None."""
+        if self._scene is None or self._bundle is not self.session.demo_bundle or not self._eligible():
+            return None
+        self.flush_pending()
+        if self._sync_error is not None:
+            return self._sync_error
+        if self._scene is None or self._bundle is not self.session.demo_bundle or not self._eligible():
+            return None
+        if self._scene.draft is not None:
+            return self._scene.draft.path
+        if not len(self._scene.point_indices()):
+            return None  # nothing drawn: Step 7 keeps the AI mask
+        return self._scene.error or "Cần ít nhất hai điểm điều khiển theo thứ tự dọc ống."
+
+    def _sync_step7(self) -> None:
+        from ..logic.implant_edit import sync_clinician_canal
+
+        sync_clinician_canal(self.session)
+
     def _update_status(self) -> None:
         self.clearance_mm = None
         self._measurement_error = None
-        error = self._startup_error or (self._scene.error if self._scene is not None else None)
+        error = self._startup_error or self._sync_error or (self._scene.error if self._scene is not None else None)
         if error:
             self._status.setText(f"Chưa đo được · {error}")
         elif self.draft is None:
@@ -377,10 +476,15 @@ class CanalPanel:
         """Reason to block Step 3 approval when a manual draft has invalid geometry."""
         self.refresh()
         if self._scene is not None:
-            if self._timer.pending:
-                self._timer.flush()
-            else:
-                self._update_draft()
+            try:
+                if self._timer.pending:
+                    self._timer.flush()
+                else:
+                    self._update_draft()
+            except Exception as exc:  # noqa: BLE001 - fail closed on MRML read fault
+                return self._sync_error or f"Không đọc được ống thần kinh ({type(exc).__name__}): không duyệt"
+            if self._sync_error is not None:
+                return self._sync_error
             if self._scene is not None and self.draft is None:
                 return self._scene.error or "Cần ít nhất hai điểm điều khiển theo thứ tự dọc ống."
         return self._startup_error or self._measurement_error
@@ -388,6 +492,7 @@ class CanalPanel:
     def dispose(self, *_args: Any) -> None:
         if self.widget is not None:
             self._timer.stop()
+        self._sync_error = None
         self.clearance_mm = None
         self._measurement_error = None
         if self._scene is not None:

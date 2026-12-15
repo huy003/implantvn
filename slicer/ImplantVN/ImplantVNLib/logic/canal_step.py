@@ -252,6 +252,16 @@ class SlicerCanalScene:
             _check_fov(frames.ras_to_lps_points(ras), self.affine_lps, self.volume_node.GetImageData().GetExtent())
         return ras
 
+    def _raw_points_key(self) -> tuple:
+        """Exact coordinates of every editable point; ``None`` for a point with no valid position."""
+        key = []
+        for index in self.point_indices():
+            try:
+                key.append(tuple(float(v) for v in self._point_ras(index)))
+            except GEOMETRY_ERRORS:
+                key.append(None)
+        return tuple(key)
+
     def update(self, radius_mm: float) -> bool:
         """Read the latest edit and replace the draft and tube together."""
         try:
@@ -262,7 +272,9 @@ class SlicerCanalScene:
             points = None
             error = str(exc)
             # Deletion still changes the editable list if another point stays outside the FOV.
-            inputs = (error, radius_mm, len(self.point_indices()))
+            # P2 (AUDIT-V250): include raw coordinates too, so dragging an out-of-FOV point from
+            # 20.000001 to 21 mm is a change, while re-reading the same coordinates is not.
+            inputs = (error, radius_mm, self._raw_points_key())
         if inputs == self._inputs:
             return False
 

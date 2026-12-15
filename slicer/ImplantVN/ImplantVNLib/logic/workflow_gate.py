@@ -15,8 +15,13 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from ivn.decision.model import _is_ai
+from ivn.decision.model import _AI_EXACT_TOKENS
 from ivn.review import Artifact, ReviewError, ReviewGraph
+
+_AI_GATE_TOKENS = _AI_EXACT_TOKENS | {"automated"}
+_AI_GATE_VERSIONED = re.compile(
+    r"(?:%s)\d\w*" % "|".join(sorted(_AI_GATE_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
+)
 
 CLINICAL_DISCLAIMER_VI = "NGHIÊN CỨU NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT"
 
@@ -55,12 +60,13 @@ def is_ai_actor(actor: Optional[str]) -> bool:
         identified = True
         # Dotted capital I folds to two code points. Keep Vietnamese accents.
         folded = token.casefold().replace("i\u0307", "i")
-        # The shared classifier treats every "claude" prefix as an agent.
-        # Exempt only the given name, never other tokens of the same actor.
-        if folded == "claudette":
-            continue
         stem = re.sub(r"\d+$", "", folded)
-        if _is_ai(folded) or (stem and stem != folded and _is_ai(stem)):
+        if (
+            folded in _AI_GATE_TOKENS
+            or (stem and stem in _AI_GATE_TOKENS)
+            or _AI_GATE_VERSIONED.fullmatch(folded) is not None
+            or folded.startswith(("agent", "subagent"))
+        ):
             return True
     return not identified
 

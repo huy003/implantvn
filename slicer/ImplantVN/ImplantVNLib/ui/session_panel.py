@@ -82,8 +82,10 @@ class SessionPanel:
         actor_provider: Callable[[], str],
         status: Callable[[str], None],
         before_action: Optional[Callable[[], None]] = None,
+        has_pending: Optional[Callable[[], bool]] = None,
         refresh: Optional[Callable[[], None]] = None,
         can_edit: Optional[Callable[[], bool]] = None,
+        live_gate: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._capture = capture
         self._install = install
@@ -91,8 +93,11 @@ class SessionPanel:
         self._actor = actor_provider
         self._status = status
         self._before_action = before_action
+        self._has_pending = has_pending
         self._refresh_shell = refresh
         self._can_edit = can_edit
+        # Returns the gate of the case currently shown. Commands may only touch the bound case.
+        self._live_gate = live_gate
         self._stack: Optional[CADCommandStack] = None
         self._bound: Optional[SessionState] = None
         self.widget: Any = None
@@ -119,6 +124,18 @@ class SessionPanel:
         if self._can_edit is not None and not self._can_edit():
             raise SessionStateError("Phiên CAD đang ở chế độ chỉ đọc.")
 
+    def is_bound_to_live(self) -> bool:
+        """True only while the command history belongs to the gate of the case on screen."""
+        if self._stack is None or self._bound is None:
+            return False
+        return self._live_gate is None or self._bound.gate is self._live_gate()
+
+    def _assert_bound(self) -> None:
+        # P1-3: never replay case A's history on case B (failed open, swapped gate).
+        self._active()
+        if not self.is_bound_to_live():
+            raise SessionStateError("Ca đang mở đã thay đổi. Cần gắn lại bộ điều khiển phiên.")
+
     @property
     def current_cad(self) -> CADState:
         """Return a detached baseline for the next editor command."""
@@ -129,13 +146,16 @@ class SessionPanel:
 
         ``applied=True`` when the editor has already versioned the gate and shown the change."""
         self._assert_editable()
+        self._assert_bound()
         result = self._active().record(target, actor=self._actor(), applied=applied)
         self._notify_shell()
         return result
 
     def save(self, path: Path) -> Path:
+        self._assert_bound()
         if self._before_action is not None:
             self._before_action()
+        self._assert_bound()
         state = self._capture(path, self._active().current)
         bound = self._bound
         if bound is None or (state.case_id, state.data_kind, state.gate) != (
@@ -150,23 +170,45 @@ class SessionPanel:
         state = load_session(path)
         bundle = load_session_bundle(path, state)
         stack = CADCommandStack(state.cad, state.gate, self._apply_cad)
-        self._install(state, bundle)
+        try:
+            self._install(state, bundle)
+        except BaseException:
+            # P1-3: install may already have swapped the live bundle/gate. The old
+            # history must not stay bound to the new scene.
+            self._stack = self._bound = None
+            try:
+                self._notify_shell()
+            except Exception:  # noqa: BLE001 - keep the original install error
+                pass
+            raise
         self._stack, self._bound = stack, state
         self._notify_shell()
         return state
 
     def undo(self) -> Optional[CADState]:
         self._assert_editable()
+        # P2 (AUDIT-V250R): no stack / unbound / empty with no pending edit -> skip before_action.
+        self._assert_bound()
+        pending = self._has_pending is not None and bool(self._has_pending())
+        if not self._active().can_undo and not pending:
+            return None
         if self._before_action is not None:
             self._before_action()
+        self._assert_bound()
+        if not self._active().can_undo:
+            return None
         result = self._active().undo(actor=self._actor())
         self._notify_shell()
         return result
 
     def redo(self) -> Optional[CADState]:
         self._assert_editable()
+        self._assert_bound()
+        if not self._active().can_redo:
+            return None  # a flush could only clear the redo list: nothing to redo, no side effect
         if self._before_action is not None:
             self._before_action()
+        self._assert_bound()
         result = self._active().redo(actor=self._actor())
         self._notify_shell()
         return result
@@ -174,7 +216,7 @@ class SessionPanel:
     def refresh(self) -> None:
         if self.widget is not None:
             stack = self._stack
-            editable = self._can_edit is None or self._can_edit()
+            editable = (self._can_edit is None or self._can_edit()) and self.is_bound_to_live()
             self._buttons["save"].setEnabled(stack is not None)
             self._buttons["undo"].setEnabled(editable and stack is not None and stack.can_undo)
             self._buttons["redo"].setEnabled(editable and stack is not None and stack.can_redo)
