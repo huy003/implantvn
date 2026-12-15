@@ -26,17 +26,25 @@ from ivn.mesh_qc import MeshError
 from ..logic.guide_export_step import (
     STATUS_TEXT,
     GuideOptions,
+    checked_direction,
     gingival_suggestion,
+    measure_pose_insertion,
     mesh_from_model_node,
     points_from_markups_node,
     prepare_pose,
     registered_ios_key,
     register_guide_export_step,
     run_pose_with_options,
+    simulated_drill_inputs,
 )
 from ..logic.chairside_export import Package, require_export
+from ..logic.real_sample import REAL_DATA_KIND, is_real_key
+from .drill_protocol_panel import DrillProtocolPanel
 
 EXPORT_BUTTON_TEXT = "Xuất máng (RESEARCH ONLY)"
+# Qt 5 clamps NaN and infinities to a spin box endpoint. Reserve both
+# endpoints as invalid. LPS directions can be rescaled without changing tilt.
+_COMPONENT_BOUND = 1000.
 PREVIEW_LABEL = f"XEM TRƯỚC NHÁP ({PREVIEW_SPACING_MM:g}mm) — KHÔNG DÙNG IN STL"
 AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác sĩ đặt/kéo ở Bước 7 (ESTIMATED) + ghép IOS-CBCT tự động; "
              "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
@@ -53,6 +61,11 @@ class _Identity:
 
 
 class GuideExportPanel:
+    _disposed = False
+    _insertion_job = None
+    _insertion_error = None
+    drill_panel = None
+
     def __init__(self, session: Any, ios_provider: Any = None, pose_provider: Any = None) -> None:
         import ctk
         import qt
@@ -77,6 +90,7 @@ class GuideExportPanel:
         self._suggested_rim = None
         self._suggestion = None
         self._suggestion_job = None
+        self.last_insertion = None
         self.step = register_guide_export_step(session)
         self.widget = qt.QGroupBox("Máng hướng dẫn")
         layout = qt.QVBoxLayout(self.widget)
@@ -113,7 +127,6 @@ class GuideExportPanel:
         draw.clicked.connect(self._draw_rim)
         form.addRow("", draw)
         self.implant_axis = picker("Trục implant thủ công (platform đến chóp)", "vtkMRMLMarkupsLineNode")
-        self.direction = picker("Hướng lắp (đường từ miệng vào mô, tùy chọn)", "vtkMRMLMarkupsLineNode")
         self.window = picker("Cửa sổ (đường qua tâm, kích thước preset BSR)", "vtkMRMLMarkupsLineNode")
 
         self.fields = {}
@@ -137,6 +150,54 @@ class GuideExportPanel:
         self.opening_side = qt.QComboBox()
         self.opening_side.addItems(["Chọn phía mở hốc", "Về phía miệng (coronal)", "Về phía chóp (apical)"])
         form.addRow("Phía mở hốc", self.opening_side)
+
+        self.insertion_box = ctk.ctkCollapsibleButton()
+        self.insertion_box.text = "Hướng lắp máng & vùng lẹm (Undercut · NHÁP)"
+        layout.addWidget(self.insertion_box)
+        directions = qt.QFormLayout(self.insertion_box)
+        directions.setRowWrapPolicy(qt.QFormLayout.WrapAllRows)
+        self.insertion_mode = qt.QComboBox()
+        self.insertion_mode.addItems(["Tự động theo trục implant", "Theo đường tham chiếu", "Tùy chỉnh vector LPS"])
+        directions.addRow("Hướng từ miệng vào mô", self.insertion_mode)
+        self.direction = picker("Đường tham chiếu", "vtkMRMLMarkupsLineNode", directions)
+        self.direction_spins = (qt.QDoubleSpinBox(), qt.QDoubleSpinBox(), qt.QDoubleSpinBox())
+        components = qt.QHBoxLayout()
+        for name, spin in zip(("dx", "dy", "dz"), self.direction_spins):
+            spin.setPrefix(name + " ")
+            spin.setDecimals(6)
+            spin.setRange(-_COMPONENT_BOUND, _COMPONENT_BOUND)
+            spin.setToolTip("Nhập thành phần từ −1000 đến 1000, không gồm hai đầu. Có thể thu nhỏ cả vector.")
+            spin.setSingleStep(.01)
+            spin.connect("valueChanged(double)", self._input_changed)
+            components.addWidget(spin)
+        directions.addRow(components)
+        self.insertion_button = qt.QPushButton("Kiểm hướng lắp & vùng lẹm")
+        self.insertion_button.clicked.connect(self._check_insertion)
+        directions.addRow(self.insertion_button)
+        self.insertion_status = qt.QLabel()
+        self.insertion_status.setTextFormat(qt.Qt.PlainText)
+        self.insertion_status.setWordWrap(True)
+        directions.addRow(self.insertion_status)
+        self._insertion_timer = qt.QTimer(self.widget)
+        self._insertion_timer.setInterval(100)
+        self._insertion_timer.timeout.connect(self._finish_insertion)
+        self.insertion_mode.connect("currentIndexChanged(int)", self._input_changed)
+
+        self.drill_box = ctk.ctkCollapsibleButton()
+        self.drill_box.text = "Trình tự mũi khoan & Cữ 3D · NHÁP"
+        self.drill_box.collapsed = True
+        layout.addWidget(self.drill_box)
+        drill_layout = qt.QVBoxLayout(self.drill_box)
+        warning = qt.QLabel("ESTIMATED · Bộ mô phỏng V2-03 cho trụ Ø4 × 10 mm. "
+                            "Ống mẫu độc lập với ống trên máng. Cần bác sĩ xác nhận.")
+        warning.setWordWrap(True)
+        drill_layout.addWidget(warning)
+        self.drill_kit = qt.QComboBox()
+        self.drill_kit.addItems(["Mô phỏng V2-03 (sim-K)", "Chưa chọn kit"])
+        drill_layout.addWidget(self.drill_kit)
+        self.drill_kit.connect("currentIndexChanged(int)", self._refresh_drill)
+        self.drill_box.toggled.connect(self._refresh_drill)
+        self.widget.connect("destroyed(QObject*)", self._dispose_drill)
 
         self.advanced = ctk.ctkCollapsibleButton()
         self.advanced.text = "Nâng cao · Đường nướu và bề mặt"
@@ -198,9 +259,149 @@ class GuideExportPanel:
         self.refresh()
 
     def _input_changed(self, *_args: Any) -> None:
+        if self._disposed:
+            return
         self.refresh()
         if getattr(self, "on_change", None):
             self.on_change()
+
+    def _dispose_drill(self, *_args):
+        panel, self.drill_panel = self.drill_panel, None
+        if panel is not None:
+            panel.dispose()
+
+    def _drill_available(self):
+        s = self.session
+        return (s.demo_mode and s.is_real_case() and s.layers.mode == "clinician"
+                and not s.gate.is_intake_blocked and is_real_key(getattr(s.demo_bundle, "case_key", None))
+                and getattr(s.demo_bundle, "data_kind", None) == REAL_DATA_KIND)
+
+    def _refresh_drill(self, *_args):
+        if self._disposed or self.drill_box.collapsed or self.session.current_step != 7:
+            self._dispose_drill()
+            return
+        if self.drill_panel is None:
+            self.drill_panel = DrillProtocolPanel(self.drill_box)
+            self.drill_box.layout().addWidget(self.drill_panel.widget)
+        panel = self.drill_panel
+        panel.clear()
+        try:
+            s = self.session
+            if not self._drill_available() or self.drill_kit.currentIndex != 0:
+                raise GuidePipelineError("Cần ca mẫu và kit mô phỏng V2-03.")
+            pose = s.current_real_pose()
+            if pose is None or self.implant_axis.currentNode() is not None:
+                raise GuidePipelineError("Cần vị trí implant ở Bước 7.")
+            plan = pose.to_plan()
+            teeth, jaw = self._teeth_and_jaw(s.demo_bundle, plan)
+            demo, sleeve, kit, review, opening = simulated_drill_inputs(plan, teeth, jaw)
+            panel.refresh(demo, sleeve, kit, review, opening_direction_lps=opening)
+        except Exception as exc:  # No partial table or collar on missing catalog/preset data.
+            panel.clear(str(exc))
+
+    def _direction_key(self):
+        if not hasattr(self, "insertion_mode"):
+            return (0, None)
+        mode = self.insertion_mode.currentIndex
+        if mode == 1:
+            line = self.direction.currentNode()
+            return mode, line.GetMTime() if line is not None else None, self._node_key(line)
+        return mode, tuple(spin.value for spin in self.direction_spins) if mode == 2 else None
+
+    def _direction_override(self):
+        if not hasattr(self, "insertion_mode") or self.insertion_mode.currentIndex == 0:
+            return None
+        if self.insertion_mode.currentIndex == 1:
+            node = self.direction.currentNode()
+            if node is None or node.GetNumberOfControlPoints() != 2:
+                raise GuidePipelineError("Chọn đường tham chiếu có hai điểm.")
+            a, b = points_from_markups_node(node, minimum=2)
+            vector = b - a
+        elif self.insertion_mode.currentIndex == 2:
+            vector = tuple(spin.value for spin in self.direction_spins)
+            if not all(-_COMPONENT_BOUND < c < _COMPONENT_BOUND for c in vector):
+                raise GuidePipelineError("Thành phần vector không hữu hạn hoặc chạm giới hạn ô nhập.")
+        else:
+            raise GuidePipelineError("Chọn chế độ hướng lắp.")
+        bundle = self.session.demo_bundle
+        if bundle is None:
+            raise GuidePipelineError("Cần nạp ca để kiểm tra hướng lắp.")
+        return checked_direction(vector, bundle.pathway, self._implant_plan().axis_lps)
+
+    def _cancel_insertion(self):
+        if self._insertion_job is not None:
+            self._insertion_timer.stop()
+            self._insertion_job[0].cancel()
+            self._insertion_job = None
+        self.last_insertion = self._insertion_error = None
+
+    def _reset_insertion(self):
+        self._cancel_insertion()
+        try:
+            self._direction_override()
+        except (DecisionError, GuideError, frames.FrameError, ValueError, RuntimeError) as exc:
+            self._insertion_error = str(exc)
+        if hasattr(self, "insertion_status"):
+            self.insertion_status.setText(
+                f"BLOCKED · {self._insertion_error}" if self._insertion_error else
+                "Chưa đo vùng lẹm trên IOS đã ghép. Hướng tự động theo mặt nhai quanh trục implant.")
+
+    @staticmethod
+    def _measure_insertion(bundle, plan, mesh, max_fraction, eps):
+        teeth, jaw = GuideExportPanel._teeth_and_jaw(bundle, plan)
+        return measure_pose_insertion(mesh, plan, teeth, jaw, bundle.guide_options, max_fraction, eps)
+
+    def _check_insertion(self):
+        if (self._disposed or self._insertion_job or self._preview_future or self._package_job
+                or self._suggestion_job or self.session.layers.mode != "clinician"
+                or self.session.gate.is_intake_blocked):
+            return
+        self._place.setPlaceModeEnabled(False)
+        self.refresh()
+        self._reset_insertion()
+        try:
+            if self._insertion_error:
+                raise GuidePipelineError(self._insertion_error)
+            if not self._auto_mode() or self.session.current_real_pose() is None:
+                raise GuidePipelineError("Cần pose Bước 7 và IOS ghép tự động, bỏ chọn dữ liệu thủ công.")
+            mesh = tuple(a.copy() for a in self._registered_mesh())
+            future = self._executor.submit(self._measure_insertion, self._snapshot(), self._implant_plan(), mesh,
+                                           self._opt("undercut", .5), self._opt("eps", .05))
+            self._insertion_job = future, self._revision, self._export_key()
+            self.insertion_status.setText("Đang đo vùng lẹm trên vùng phủ máng nháp…")
+            self._insertion_timer.start()
+        except Exception as exc:
+            self._block_insertion(str(exc))
+        self._input_changed()
+
+    def _block_insertion(self, reason):
+        self._insertion_error = reason
+        self._reset()
+        self.insertion_status.setText(f"BLOCKED · {reason}")
+
+    def _finish_insertion(self):
+        job = self._insertion_job
+        if job is None or not job[0].done():
+            return
+        self._insertion_job = None
+        self._insertion_timer.stop()
+        try:
+            if job[1:] != (self._revision, self._export_key()):
+                return
+            estimate = self.last_insertion = job[0].result()
+            check = estimate.check
+            vector = ", ".join(f"{c:.5f}" for c in check.direction)
+            message = (f"ESTIMATED · Vùng lẹm cần block-out {check.fraction:.3%} "
+                       f"({check.undercut_area_mm2:.2f}/{check.region_area_mm2:.2f} mm²), "
+                       f"giới hạn {check.max_fraction:.3%}.\nLPS ({vector}) · Cần bác sĩ xác nhận.")
+            if not check.passed:
+                self._block_insertion(message)
+            else:
+                self.insertion_status.setText(message)
+        except Exception as exc:
+            self._block_insertion(str(exc))
+        finally:
+            self._input_changed()
 
     def _watch(self, nodes: tuple) -> None:
         if nodes == self._watched:
@@ -222,6 +423,13 @@ class GuideExportPanel:
         # Set before changing controls, whose signals can re-enter refresh().
         self._option_bundle = self.session.demo_bundle
         self._cancel_suggestion()
+        if hasattr(self, "insertion_mode"):
+            self.drill_box.collapsed = True
+            self.drill_kit.setCurrentIndex(0)
+            self.insertion_mode.setCurrentIndex(0)
+            self.direction.setCurrentNode(None)
+            for spin in self.direction_spins:
+                spin.setValue(0.)
         draft = self._suggested_rim
         if draft is not None and draft.GetScene() is not None:
             if self._using_suggestion():
@@ -397,7 +605,7 @@ class GuideExportPanel:
                 if len(edited) != self._suggested_rim.GetNumberOfControlPoints():
                     raise GuidePipelineError("Đường viền đang sửa có điểm chưa đặt.")
                 edited.setflags(write=False)
-        return GuideOptions(*self._processing_flags(), curve, edited)
+        return GuideOptions(*self._processing_flags(), curve, edited, self._direction_override())
 
     def _value(self, key: str) -> float:
         field, label = self.fields[key]
@@ -429,7 +637,7 @@ class GuideExportPanel:
     def _auto_mode(self) -> bool:
         """Không chọn model/đường viền/trục thủ công và phiên có pose implant bác sĩ (editor Bước 7 hoặc mốc L8) -> đường tự động (A11-20)."""
         if any(picker.currentNode() is not None for picker in
-               (self.ios, None if self._using_suggestion() else self.rim, self.implant_axis, getattr(self, "direction", None),
+               (self.ios, None if self._using_suggestion() else self.rim, self.implant_axis,
                 getattr(self, "window", None)) if picker is not None):
             return False
         if not self.session.is_real_case():
@@ -613,7 +821,7 @@ class GuideExportPanel:
     def _export_key(self) -> tuple:
         model = self.ios_provider() if self.ios_provider is not None else None
         manual, suggested = [], None
-        for name in ("ios", "rim", "implant_axis", "direction", "window"):
+        for name in ("ios", "rim", "implant_axis", "window"):
             picker = getattr(self, name, None)
             node = picker.currentNode() if picker is not None else None
             if node is not None:
@@ -641,16 +849,18 @@ class GuideExportPanel:
                 _Identity(getattr(bundle, "volume_data", None)), seg.get("volume_sha256"), seg.get("mask_sha256"),
                 seg.get("input_sha256"),
                 tuple((k, _Identity(v)) for k, v in getattr(bundle, "masks", {}).items()),
-                self._processing_flags(), self._site_fdi(), self._landmark_key(), suggested)
+                self._processing_flags(), self._site_fdi(), self._landmark_key(), suggested, self._direction_key())
 
     def _preview_key(self) -> Any:
-        if (not self.session.demo_mode or not self.session.is_real_case()
+        if (self._insertion_error or not self.session.demo_mode or not self.session.is_real_case()
                 or self.session.gate.is_intake_blocked or self.session.layers.mode != "clinician"):
             return None
         key = self._export_key()
         return key if key[2] is not None and key[3] is not None and not key[5] else None
 
     def refresh(self) -> None:
+        if self._disposed:
+            return
         demo = self.session.demo_mode and self.session.is_real_case() and self.session.layers.mode == "clinician"
         if hasattr(self, "gingival_marks"):
             if not hasattr(self, "_option_bundle"):
@@ -669,6 +879,10 @@ class GuideExportPanel:
             self._cancel_suggestion()
             self.cancel_package()
             self._context = context
+            self._reset_insertion()
+            if self.drill_panel is not None:
+                self.drill_panel.clear("Đầu vào đã đổi. Mở lại để xem trình tự mới.")
+                self.drill_box.collapsed = True
             self.step.reset()
             self.status.setText("")
         if self._preview_inputs is not None and (not demo or self._preview_inputs != context):
@@ -676,19 +890,39 @@ class GuideExportPanel:
             self.status.setText("")
         self.preview_button.setVisible(demo)
         idle = (self._preview_future is None and not getattr(self, "_package_job", None)
-                and not getattr(self, "_suggestion_job", None))
-        self.preview_button.setEnabled(demo and idle)
+                and not getattr(self, "_suggestion_job", None) and self._insertion_job is None)
+        ready = idle and not self._insertion_error and not self.session.gate.is_intake_blocked
+        self.preview_button.setEnabled(demo and ready)
         if hasattr(self, "export_button"):
-            self.export_button.setEnabled(self.session.layers.mode == "clinician" and idle)
+            self.export_button.setEnabled(self.session.layers.mode == "clinician" and ready)
+        if hasattr(self, "insertion_mode"):
+            allowed = self.session.layers.mode == "clinician" and not self.session.gate.is_intake_blocked
+            self.insertion_box.setEnabled(allowed)
+            self.direction.setEnabled(self.insertion_mode.currentIndex == 1)
+            for spin in self.direction_spins:
+                spin.setEnabled(self.insertion_mode.currentIndex == 2)
+            self.insertion_button.setEnabled(idle)
+            can_simulate = self._drill_available()
+            self.drill_box.setEnabled(can_simulate)
+            if not can_simulate or self.session.current_step != 7:
+                self.drill_box.collapsed = True
+                self._dispose_drill()
         if hasattr(self, "advanced"):
             self.gingival_button.setEnabled(idle)
             self.advanced.setEnabled(self.session.layers.mode == "clinician" and not self.session.gate.is_intake_blocked)
 
     def dispose(self) -> None:
+        if self._disposed:
+            return
+        self._disposed = True
         self.clear_scene()
         self._executor.shutdown(wait=False)
 
     def clear_scene(self) -> None:
+        self._cancel_insertion()
+        self._dispose_drill()
+        self.drill_box.collapsed = True
+        self._context = None
         self._place.setPlaceModeEnabled(False)
         self._watch(())
         self._cancel_suggestion()
@@ -719,7 +953,8 @@ class GuideExportPanel:
         self.preview_node = self.last_preview = None
 
     def _on_preview(self) -> None:
-        if (self.session.layers.mode != "clinician" or self._preview_future is not None
+        if (self._disposed or self._insertion_job or self._insertion_error
+                or self.session.layers.mode != "clinician" or self._preview_future is not None
                 or getattr(self, "_package_job", None) or getattr(self, "_suggestion_job", None)):
             return
         if hasattr(self, "_place"):
@@ -792,11 +1027,14 @@ class GuideExportPanel:
     def start_package(self, actor: str) -> None:
         import qt
 
-        if self._package_job or self._preview_future or getattr(self, "_suggestion_job", None):
+        if (self._disposed or self._insertion_job or self._package_job
+                or self._preview_future or getattr(self, "_suggestion_job", None)):
             return
         self._place.setPlaceModeEnabled(False)
         self.refresh()
         require_export(self.session, actor)
+        if self._insertion_error:
+            raise GuidePipelineError(f"BLOCKED · {self._insertion_error}")
         key = (self._revision, self._export_key())
         if not self._auto_mode() or key[1][5]:
             raise GuidePipelineError("Đường viền thủ công cần xuất riêng trong Nâng cao.")
@@ -859,7 +1097,8 @@ class GuideExportPanel:
     def _on_export(self) -> None:
         import qt
 
-        if (self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked
+        if (self._disposed or self._insertion_job or self._insertion_error
+                or self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked
                 or getattr(self, "_package_job", None) or getattr(self, "_suggestion_job", None)):
             return
         self._place.setPlaceModeEnabled(False)
@@ -875,7 +1114,7 @@ class GuideExportPanel:
                 return
             if self._using_suggestion():
                 raise GuidePipelineError("Đường nướu gắn với IOS đã ghép và vị trí trụ hiện tại. "
-                                         "Bỏ chọn model, trục, hướng lắp và cửa sổ thủ công.")
+                                         "Bỏ chọn model, trục và cửa sổ thủ công.")
             opening = {1: "coronal", 2: "apical"}.get(self.opening_side.currentIndex)
             if opening is None:
                 raise GuidePipelineError("Cần chọn phía mở hốc sleeve")
@@ -889,10 +1128,7 @@ class GuideExportPanel:
                 insertion_eps_mm=self._value("eps"), spacing_mm=self._value("spacing"),
                 axis_unit_tol=1e-6, max_grid_bound_fraction=1.0,
             )
-            direction = plan.axis_lps
-            if self.direction.currentNode() is not None:
-                a, b = points_from_markups_node(self.direction.currentNode(), minimum=2)
-                direction = b - a
+            direction = self._direction_override() or plan.axis_lps
             windows = ()
             if self.window.currentNode() is not None:
                 a, b = points_from_markups_node(self.window.currentNode(), minimum=2)
@@ -908,7 +1144,7 @@ class GuideExportPanel:
             result = self.step.export(
                 vertices, faces, footprint_points_lps=rim, sleeves=(SleeveInput(plan, sleeve, seat),),
                 settings=settings, insertion_direction=direction, windows=windows, output_dir=output_dir,
-                **self._options().postprocess(settings.spacing_mm, load_guide_preset()),
+                **self._options().postprocess(settings.spacing_mm, load_guide_preset(), direction_applied=True),
             )
             seconds = result.metadata["timings_s"]["total"]
             lines = [STATUS_TEXT, f"Đã xuất trong {seconds:.2f} giây"]
@@ -922,7 +1158,7 @@ class GuideExportPanel:
         except (DecisionError, GuideError, MeshError, ValueError, OSError) as exc:
             self.status.setText(f"Xuất STL thất bại — {exc}")
         finally:
-            self.export_button.setEnabled(True)
+            self.refresh()
 
 
 def attach_guide_export_panel(layout: Any, session: Any, ios_provider: Any = None, pose_provider: Any = None) -> GuideExportPanel:

@@ -7,7 +7,10 @@ from typing import Any, Optional
 
 import numpy as np
 
-from ivn import frames, guide_pipeline as gp, ios_close
+from ivn import frames, guide_pipeline as gp, insertion, ios_close, ios_crop
+from ivn.catalog import HandpiecePreset, review_catalog
+from ivn.drill_protocol import DrillSpec, DrillStopSpec, ProtocolKitSpec
+from ivn.guide import SleeveSpec
 from ivn.guide_body import DecimateSpec
 from ivn.guide_hug import Hugger, bsr_observed_hug_params
 from ivn.guide_pipeline import GuidePipelineError, GuidePipelineResult, run_guide_pipeline
@@ -29,12 +32,18 @@ class GuideOptions:
     hugging: bool = False
     gingival_curve: Optional[GingivalCurve] = None
     edited_rim: Optional[np.ndarray] = None
+    insertion_direction: Optional[tuple[float, float, float]] = None
 
     @property
     def active(self) -> bool:
-        return self.decimate or self.hugging or self.gingival_curve is not None or self.edited_rim is not None
+        return (self.decimate or self.hugging or self.gingival_curve is not None
+                or self.edited_rim is not None or self.insertion_direction is not None)
 
-    def postprocess(self, spacing: float, preset: Any) -> dict:
+    def postprocess(self, spacing: float, preset: Any, *, direction_applied=False) -> dict:
+        # The separate inspection-window builder still uses its own automatic
+        # crop. Do not silently replace a selected axis in that workflow.
+        if self.insertion_direction is not None and not direction_applied:
+            raise GuidePipelineError("Chọn hướng lắp tự động trước khi dựng máng có cửa sổ kiểm tra.")
         # V2-08 real-scan probes, not clinical limits. The builder checks
         # actual deviation plus grid error against the current gap again.
         inputs, metadata = {}, {}
@@ -55,20 +64,60 @@ class GuideOptions:
         return inputs
 
 
-def prepare_pose(mesh, plan, teeth, jaw, preset):
+def prepare_pose(mesh, plan, teeth, jaw, preset, *, preview=False, direction=None):
     """Use the same jaw, axis and strict ROI checks as run_guide_from_pose."""
     if plan.catalog_ref is not None:
         raise GuidePipelineError("Cần đối chiếu catalog, sleeve và kit đã lưu.")
     check = gp.check_jaw_orientation(jaw, [plan.axis_lps], teeth_points_lps=teeth)
     if check.status != "CONSISTENT" or check.occlusal_up_lps is None:
         raise GuidePipelineError(check.warning or "UNKNOWN — Thiếu hướng hàm")
+    up = check.occlusal_up_lps
+    if direction is not None:
+        direction = checked_direction(direction, jaw, plan.axis_lps)
+        if not np.dot(direction, up) < 0:
+            raise GuidePipelineError("Hướng lắp phải đi từ mặt nhai vào mô.")
+        up = -np.asarray(direction)
     vertices, faces = ios_close._check_input(*mesh)
     prm = gp.default_arch_site_params()
     surface = gp.axis_point_at_surface(plan.platform_lps, plan.axis_lps, vertices, prm)
-    shell = preset.value("guide.thickness_mm") + preset.value("guide.offset_mm")
+    # The draft uses a one-voxel gap, including when measuring its footprint.
+    offset = gp.PREVIEW_SPACING_MM if preview else preset.value("guide.offset_mm")
+    shell = preset.value("guide.thickness_mm") + offset
+    if direction is not None:
+        site = gp.site_from_pose(teeth, prm, up, surface)
+        return _close_fixed_direction(vertices, faces, site, shell, prm)
     return gp.close_research_scan(
-        lambda up: gp.site_from_pose(teeth, prm, up, surface), check.occlusal_up_lps,
-        vertices, faces, shell, prm)
+        lambda normal: gp.site_from_pose(teeth, prm, normal, surface), up, vertices, faces, shell, prm)
+
+
+def _close_fixed_direction(vertices, faces, site, shell, prm):
+    """Same strict cut as close_research_scan, sweeping depth only.
+
+    Supplying the mesh to crop_candidates would allow a second, unrelated
+    rim normal. The cap must stay perpendicular to the selected direction.
+    """
+    preset = ios_crop.load_crop_preset()
+    params = ios_close.load_preset(ios_close.default_preset_path())
+    points = np.vstack((site.footprint_points_lps, site.center_lps))
+    candidates = ios_crop.crop_candidates(site.up_lps, points, preset)
+    near = vertices[site.radial_of(vertices) <= prm.occlusal_radius_mm]
+
+    def close(roi):
+        normal, level = ios_close._roi_cut_level(vertices, faces, roi)
+        clearance = float((near @ normal).max()) - level if len(near) else None
+        if clearance is None or not np.isfinite(clearance) or clearance < prm.apical_margin_mm:
+            raise ios_close.IOSCloseError("Mặt cắt quá sát vùng đặt implant.")
+        return gp._close_scan(vertices, faces, params, roi, strict_cut=True)
+
+    try:
+        v, f, report, roi, attempts = ios_crop.close_with_crop_search(candidates, close)
+    except ios_close.IOSCloseError as exc:
+        raise GuidePipelineError(f"Không đóng được IOS theo hướng đã chọn. {exc}") from exc
+    cap = gp.crop_cap_height(site, roi, vertices, faces, v)
+    rim, extent, levels = gp.footprint_with_levels(site, vertices, shell, prm, crop_cap_h=cap)
+    crop = dict(ios_crop.crop_provenance(roi, preset, "research_site_crop"), attempts=attempts,
+                cap_h_mm=cap, plane_normal_source="selected_direction")
+    return gp.ResearchClosure(v, f, dict(report, crop=crop), roi, site, cap, rim, extent, levels, attempts)
 
 
 def _require_intact_roi(report):
@@ -76,6 +125,82 @@ def _require_intact_roi(report):
     # hole in the remaining IOS cannot serve as evidence for a gingival rim.
     if report.get("n_boundary_loops") != 0 or not report.get("is_closed"):
         raise GuidePipelineError("IOS có lỗ trong vùng dựng máng. Kiểm tra lại bản quét.")
+
+
+def checked_direction(vector, jaw, implant_axis):
+    """CBCT_LPS, mouth to tissue. Never flip or substitute an invalid input."""
+    sign = insertion.insertion_direction_sign_check(vector, jaw)
+    if sign.status != "PASS":
+        raise GuidePipelineError(sign.reason)
+    direction = insertion._unit(vector, "Hướng lắp")
+    if not direction @ np.asarray(implant_axis) > 0:
+        raise GuidePipelineError("Hướng lắp ngược hoặc vuông góc với trục implant.")
+    return tuple(float(c) for c in direction)
+
+
+def _pose_footprint(closed, options):
+    if options.gingival_curve is not None:
+        _require_intact_roi(closed.report)
+    rim = options.edited_rim
+    if rim is None and options.gingival_curve is None:
+        rim = closed.footprint_points_lps
+    return -closed.site.up_lps, rim
+
+
+@dataclass(frozen=True)
+class InsertionEstimate:
+    check: insertion.InsertionCheck
+    requires_doctor_confirmation: bool = True
+
+    @property
+    def status(self):
+        return "ESTIMATED" if self.check.passed else "BLOCKED"
+
+
+def measure_pose_insertion(mesh, plan, teeth, jaw, options, max_fraction, eps):
+    """Measure only the registered draft footprint. CAD recomputes its own check."""
+    closed = prepare_pose(mesh, plan, teeth, jaw, load_guide_preset(), preview=True,
+                          direction=options.insertion_direction)
+    direction, rim = _pose_footprint(closed, options)
+    if rim is None:
+        rim, _ = suggest_guide_curve(options.gingival_curve, insertion_direction=direction)
+    footprint = gp._footprint(gp._footprint_points(rim), direction, closed.extension_mm)
+    check = insertion.insertion_direction_check(
+        (closed.vertices, closed.faces), footprint.insertion_axis_lps, jaw=jaw, footprint=footprint,
+        max_undercut_fraction=max_fraction, eps=eps, backend="auto")
+    return InsertionEstimate(check)
+
+
+def simulated_drill_inputs(plan, teeth, jaw):
+    """V2-03 fixture used in bench_v2_29_drill_protocol. Never change the guide's plan or sleeve."""
+    if plan.catalog_ref is not None or (plan.diameter_mm, plan.length_mm) != (4., 10.):
+        raise GuidePipelineError("Kit mô phỏng chỉ dành cho trụ ngoài catalog Ø4 × 10 mm.")
+    orientation = gp.check_jaw_orientation(jaw, [plan.axis_lps], teeth_points_lps=teeth)
+    if orientation.status != "CONSISTENT" or orientation.occlusal_up_lps is None:
+        raise GuidePipelineError(orientation.warning or "Thiếu hướng hàm")
+    opening = np.subtract(plan.platform_lps, np.mean(teeth, axis=0))
+    demo = replace(plan, catalog_ref="sim-I")
+    sleeve = SleeveSpec(4.95, 6.95, 4, 3)
+    hp = HandpiecePreset("sim-H", "sim-K", 19, 31, "V2-03 synthetic")
+    implant = dict(component="implant", catalog_ref=demo.catalog_ref, diameter_mm=4,
+                   length_mm=10, apex_diameter_mm=3)
+    tube = dict(component="sleeve", catalog_ref="sim-S", **asdict(sleeve))
+    saved = dict(schema_version=11, units="mm", catalog_version="simulation", components=[implant, tube],
+                 kit_ref=hp.kit_ref, handpiece=asdict(hp))
+    catalog = dict(units="mm", catalog_version="simulation", items=[dict(implant, ref="sim-I")],
+                   components=[dict(tube, ref="sim-S")])
+    defaults = load_guide_preset().value("drill.defaults")
+    wall = defaults["drill_stop_min_thickness_mm"]
+    bore = sleeve.inner_diameter_mm
+    stop = DrillStopSpec(bore, max(sleeve.outer_diameter_mm, bore + 2 * wall), wall,
+                         defaults["drill_stop_opening_angle_deg"])
+    kit = ProtocolKitSpec(
+        .5, (18, 26), hp.kit_ref, (demo.catalog_ref,), hp,
+        implant_ref=demo.catalog_ref, sleeve_ref="sim-S", catalog_version="simulation",
+        source="Mô phỏng V2-03 · Ø mẫu Blue Sky Bio · cữ bsr_observed",
+        drills=(DrillSpec("sim-P", "pilot", 2, 18), DrillSpec("sim-T", "twist", 2.5, 26),
+                DrillSpec("sim-F", "final", 3, 26)), drill_stop=stop)
+    return demo, sleeve, kit, review_catalog(saved, catalog), opening
 
 
 def gingival_suggestion(mesh, closed, points, fdi, jaw, margins):
@@ -108,27 +233,23 @@ def run_pose_with_options(mesh, plan, teeth, settings, output_dir, preset_path, 
     prm = gp.default_arch_site_params()
     sleeve = gp.sleeve_input_for_pose(plan.platform_lps, plan.axis_lps, plan.diameter_mm,
                                       plan.length_mm, mesh[0], prm, preset_path)
-    closed = prepare_pose(mesh, plan, teeth, settings.jaw, preset)
-    if options.gingival_curve is not None:
-        _require_intact_roi(closed.report)
+    closed = prepare_pose(mesh, plan, teeth, settings.jaw, preset, direction=options.insertion_direction)
+    direction, rim = _pose_footprint(closed, options)
     site = closed.site
-    inputs = options.postprocess(settings.spacing_mm, preset)
+    inputs = options.postprocess(settings.spacing_mm, preset, direction_applied=True)
     metadata = inputs.setdefault("extra_metadata", {})
     metadata.update(
         label_pose=gp.POSE_LABEL, pose_source="doctor_placed_or_dragged", pose_status="ESTIMATED",
         arch_site=dict(theta_deg=site.theta_deg, radius_mm=site.radius_mm, up_lps=site.up_lps.tolist(),
                        label=site.label, levels=closed.levels, cap_h_mm=closed.cap_h),
         crop_attempts=closed.attempts, site_params=asdict(prm))
-    rim = options.edited_rim
     if options.gingival_curve is not None:
         metadata["gingival_input"] = dict(source="registered_ios_markups", status="ESTIMATED",
                                            site_fdi=options.gingival_curve.site_fdi, edited=rim is not None)
-    if rim is None and options.gingival_curve is None:
-        rim = closed.footprint_points_lps
     return run_guide_pipeline(
         *mesh, footprint_points_lps=rim, gingival_curve=options.gingival_curve,
         sleeves=(sleeve,), settings=settings, output_dir=output_dir,
-        insertion_direction=-site.up_lps, footprint_extension_mm=closed.extension_mm,
+        insertion_direction=direction, footprint_extension_mm=closed.extension_mm,
         prepared_scan=(closed.vertices, closed.faces, closed.report), teeth_points_lps=teeth,
         extra_timings_s={"research_prepare": perf_counter() - start},
         guide_preset_path=preset_path, prepare_only=not publish, **inputs)
