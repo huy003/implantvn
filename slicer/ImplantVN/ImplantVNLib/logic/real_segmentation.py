@@ -20,12 +20,14 @@ from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 
+from ivn.atomic_io import atomic_replace_with_retry
 from ivn.seg_runner import (
     SegRunnerConfig,
     SegmentationError,
     WINDOWS_CMD_METACHARS,
     check_cancelled,
     compute_volume_hash,
+    get_configured_device,
     run_segmentation,
 )
 from .real_sample import RealSampleBundle, RealSampleError, _SUBDIR, _sha256, load_real_bundle, real_bundle_dir
@@ -199,7 +201,9 @@ def _segmentator_paths(seg_home: Path, *, platform: Optional[str] = None) -> Dic
     exe = _resolve_nnunet_predict(Path(seg_home) / "venv", platform=platform)
     results = Path(seg_home) / "nnUNet_results"
     if not (results / SEG_DATASET).is_dir():
-        raise SegmentationUnavailable(f"Chưa có weights {SEG_DATASET} trong {results} (Zenodo 10829675, CC BY 4.0).")
+        raise SegmentationUnavailable(
+            f"Chưa có weights {SEG_DATASET} trong IVN_SEG_HOME/nnUNet_results (Zenodo 10829675, CC BY 4.0)."
+        )
     return {"exe": exe, "results": results}
 
 
@@ -231,10 +235,11 @@ def _identity(d: Path, man: Dict[str, Any]) -> Dict[str, str]:
 
 
 def run_real_segmentation(
-    case_key: str, *, seg_home: Path, device: str = "cpu", runner_fn: Any = None,
+    case_key: str, *, seg_home: Path, device: Optional[str] = None, runner_fn: Any = None,
     cancel_requested: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     check_cancelled(cancel_requested)
+    requested_device = get_configured_device(device)
     bdir = real_bundle_dir(case_key)
     man = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
     identity = _identity(bdir, man)
@@ -246,13 +251,16 @@ def run_real_segmentation(
     if runner_fn is None:
         paths = _segmentator_paths(Path(seg_home))
         cfg = SegRunnerConfig(
-            device=device, backend="nnunet_cli", cache_dir=cache,
+            device=requested_device, backend="nnunet_cli", cache_dir=cache,
             model_version="DentalSegmentator@Zenodo10829675-v100",
             executable_path=paths["exe"], model_dir=paths["results"], dataset_name=SEG_DATASET,
             timeout_seconds=6 * 3600.0,
         )
     else:  # test: runner giả
-        cfg = SegRunnerConfig(device="cpu", backend="nnunet_cli", cache_dir=cache, model_version="fake", dataset_name=SEG_DATASET)
+        cfg = SegRunnerConfig(
+            device=requested_device, backend="nnunet_cli", cache_dir=cache,
+            model_version="fake", dataset_name=SEG_DATASET,
+        )
     run_vol, shape_orig = _input_volume(bundle)
     check_cancelled(cancel_requested)
     res = run_segmentation(run_vol, cfg, runner_fn=runner_fn, cancel_requested=cancel_requested)
@@ -273,7 +281,9 @@ def run_real_segmentation(
     meta = {
         **identity, "input_sha256": res.input_sha256,
         "source": SEG_SOURCE_VI, "review_status": "draft_ai", "model_version": res.model_version,
-        "device_used": res.device_used, "runtime_seconds": res.runtime_seconds,
+        "device_used": res.device_used,
+        "cuda_oom_fallback": bool(res.metadata.get("cuda_oom_fallback", False)),
+        "runtime_seconds": res.runtime_seconds,
         "voxels": {k: int(v.sum()) for k, v in masks.items()},
         "input_resampled_mm": RESAMPLE_SPACING_MM if shape_orig is not None else None,
         "sinus": "KHÔNG có (DentalSegmentator không phân đoạn xoang) — RBH chứng nhận = UNKNOWN",
@@ -285,7 +295,7 @@ def save_segmentation(
     bundle_dir: Path, masks: Dict[str, np.ndarray], meta: Dict[str, Any], *,
     cancel_requested: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Stage both files, then check the source and cancellation before publishing manifest last."""
+    """Stage files, snapshot .bak copies, and publish transactionally with rollback on error."""
     d = Path(bundle_dir)
     check_cancelled(cancel_requested)
     with tempfile.TemporaryDirectory(dir=d) as tmp:
@@ -301,8 +311,31 @@ def save_segmentation(
             man["sha256"][name] = _sha256(stage / name)
         (stage / "manifest.json").write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
         check_cancelled(cancel_requested)
-        for name in (*SEG_FILES, "manifest.json"):
-            (stage / name).replace(d / name)
+        publish_order = (*SEG_FILES, "manifest.json")
+        backups: Dict[str, Path] = {}
+        for name in publish_order:
+            existing = d / name
+            if existing.is_file():
+                bak = stage / f"{name}.bak"
+                shutil.copy2(existing, bak)
+                backups[name] = bak
+        replaced = []
+        try:
+            for name in publish_order:
+                atomic_replace_with_retry(stage / name, d / name)
+                replaced.append(name)
+        except BaseException:
+            for name in reversed(replaced):
+                target = d / name
+                bak = backups.get(name)
+                try:
+                    if bak is not None and bak.is_file():
+                        atomic_replace_with_retry(bak, target)
+                    else:
+                        target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
     return bound
 
 
@@ -351,7 +384,7 @@ def load_segmentation(
     payload = {name: (d / name).read_bytes() for name in SEG_FILES}
     for name, data in payload.items():
         if man["sha256"].get(name) != hashlib.sha256(data).hexdigest():
-            raise RealSampleError(f"Phân đoạn ca thật {d}: sai sha256 ở {name}")
+            raise RealSampleError(f"Phân đoạn ca thật: sai sha256 ở {name}")
     try:
         meta = json.loads(payload["seg_meta.json"])
     except (ValueError, UnicodeDecodeError) as exc:

@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .atomic_io import atomic_replace_with_retry
 from .catalog import (
     REQUIRED_ITEM_FIELDS, CatalogError, CatalogItem, HandpiecePreset, review_catalog,
 )
@@ -58,7 +59,7 @@ def _finite_float(token: str) -> float:
 
 def read_json(path: Path) -> dict:
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique,
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=_unique,
                           parse_constant=_finite_float, parse_float=_finite_float)
     except (ValueError, RecursionError) as exc:
         raise SetupError(f"JSON UTF-8 không hợp lệ ({exc})") from exc
@@ -287,7 +288,7 @@ def _restore_backup(backup: Path, path: Path) -> None:
     original_mode = _make_writable(backup)
     published_mode = _make_writable(path)
     try:
-        os.replace(backup, path)
+        atomic_replace_with_retry(backup, path)
     except BaseException:
         # Keep the backup for recovery and preserve the rollback exception.
         for file, mode in ((backup, original_mode), (path, published_mode)):
@@ -318,7 +319,7 @@ def _write_files(pending: list[tuple[Path, dict]]) -> list[Path]:
                     backups[path] = _stage(path, path.read_bytes(), ".bak")
                     shutil.copystat(path, backups[path])
         for path, tmp in staged.items():
-            os.replace(tmp, path)
+            atomic_replace_with_retry(tmp, path)
             replaced.append(path)
         return replaced
     except BaseException:

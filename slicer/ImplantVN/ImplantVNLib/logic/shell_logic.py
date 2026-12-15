@@ -272,22 +272,40 @@ def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path
                     f"<tr{bg}>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in row) + "</tr>"
                 )
             markup.append("</tbody></table>")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".implantvn-draft-", dir=target.parent) as work:
-        staged = Path(work) / target.name
-        printer = qt.QPrinter()
-        printer.setPageSize(qt.QPrinter.A4)
-        printer.setOutputFormat(qt.QPrinter.PdfFormat)
-        printer.setOutputFileName(str(staged))
-        printer.setDocName(f"{DRAFT_REPORT_STAMP_VI} — {case_id}")
-        doc = qt.QTextDocument()
-        doc.setDefaultFont(qt.QFont("Arial", 10))
-        doc.setHtml("".join(markup))
-        doc.print_(printer)
-        with staged.open("rb") as stream:
-            if stream.read(5) != b"%PDF-":
-                raise WorkflowGateError("Qt không ghi được báo cáo PDF")
-        staged.replace(target)
+    from ivn.atomic_io import atomic_replace_with_retry
+
+    if target.exists() and target.is_dir():
+        raise WorkflowGateError("Đường dẫn đích là thư mục, không phải tệp PDF.")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".implantvn-draft-", dir=target.parent) as work:
+            staged = Path(work) / "draft.pdf"
+            printer = qt.QPrinter()
+            printer.setPageSize(qt.QPrinter.A4)
+            printer.setOutputFormat(qt.QPrinter.PdfFormat)
+            printer.setOutputFileName(str(staged))
+            printer.setDocName(f"{DRAFT_REPORT_STAMP_VI} — {case_id}")
+            doc = qt.QTextDocument()
+            doc.setDefaultFont(qt.QFont("Arial", 10))
+            doc.setHtml("".join(markup))
+            doc.print_(printer)
+            with staged.open("rb") as stream:
+                if stream.read(5) != b"%PDF-":
+                    raise WorkflowGateError("Qt không ghi được báo cáo PDF")
+            atomic_replace_with_retry(staged, target)
+    except WorkflowGateError:
+        raise
+    except OSError as exc:
+        parts = [type(exc).__name__]
+        if exc.errno is not None:
+            parts.append(f"errno={exc.errno}")
+        winerr = getattr(exc, "winerror", None)
+        if isinstance(winerr, int):
+            parts.append(f"winerror={winerr}")
+        raise WorkflowGateError(
+            f"Không thể ghi báo cáo PDF nháp ({', '.join(parts)}). "
+            "Kiểm tra tệp không đang mở bởi ứng dụng khác và quyền ghi thư mục."
+        ) from exc
     return target
 
 

@@ -143,16 +143,40 @@ def test_preflight_filters_all_output(monkeypatch, tmp_path, capsys):
 
 
 def test_failed_probe_does_not_echo_process_output(monkeypatch, capsys):
-    def fail(*args, **kwargs):
-        assert kwargs["env"]["PYTHONUTF8"] == "1" and kwargs["capture_output"]
-        raise subprocess.TimeoutExpired(["PRIVATE_PATH"], 1, stderr="PRIVATE_PATH")
+    import io
+
+    class _TimeoutProc:
+        def __init__(self, cmd, **kwargs):
+            assert kwargs["env"]["PYTHONUTF8"] == "1"
+            assert kwargs["stdout"] == subprocess.PIPE and kwargs["stderr"] == subprocess.PIPE
+            self.pid = 0
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"PRIVATE_PATH")
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired(["PRIVATE_PATH"], 1, stderr="PRIVATE_PATH")
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
 
     monkeypatch.setattr(launcher, "find_slicer", lambda: Path("PRIVATE_PATH"))
     monkeypatch.setattr(clinic, "_nvidia_visible", lambda: None)
-    monkeypatch.setattr(subprocess, "run", fail)
+    monkeypatch.setattr(subprocess, "Popen", _TimeoutProc)
     assert clinic.main(["--json"]) == 1
     output = capsys.readouterr()
-    assert not json.loads(output.out)["offline_ready"]
+    parsed = json.loads(output.out)
+    assert not parsed["offline_ready"]
+    assert parsed["slicer_timed_out"] is True
+    assert parsed["probe_status"] == "timeout"
     assert "PRIVATE_PATH" not in output.out + output.err
 
 

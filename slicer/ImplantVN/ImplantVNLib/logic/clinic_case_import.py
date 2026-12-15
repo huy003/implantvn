@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -178,7 +179,7 @@ def _segmentator_diagnostic(stream: Optional[BinaryIO]) -> str:
 
 
 def _run_segmentator(key, seg_home, cancel_requested):
-    from ivn.seg_runner import check_cancelled
+    from ivn.seg_runner import check_cancelled, terminate_process_tree
     from .real_segmentation import _segmentator_paths, run_real_segmentation
 
     home = os.environ.get("SLICER_HOME")
@@ -194,25 +195,51 @@ def _run_segmentator(key, seg_home, cancel_requested):
     root = _find_repo_root()
     paths = [str(root), str(root / "slicer" / "ImplantVN")]
     paths.extend(p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)
+    extra_popen = {}
+    if sys.platform == "win32" or os.name == "nt":
+        extra_popen["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        extra_popen["start_new_session"] = True
     with TemporaryDirectory() as tmp:
         stop = Path(tmp) / "cancel"
         cmd = [str(python), "-m", __name__, key, str(seg_home), str(stop)]
         try:
-            env = {**os.environ, "PYTHONPATH": os.pathsep.join(paths), "PYTHONUTF8": "1"}
-            child = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            child = subprocess.Popen(
+                cmd,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": os.pathsep.join(paths),
+                    "IVN_IN_ISOLATED_PGROUP": "1",
+                    "PYTHONUTF8": "1",
+                },
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                **extra_popen,
+            )
         except OSError:
             raise ClinicImportError("Không khởi chạy được DentalSegmentator. Kiểm tra Python của Slicer.") from None
         with child as proc, ThreadPoolExecutor(max_workers=1) as reader:
             # Drain concurrently so a full pipe cannot block cancellation or child exit.
             diagnostic = reader.submit(_segmentator_diagnostic, getattr(proc, "stderr", None))
-            while proc.poll() is None:
-                if cancel_requested and cancel_requested() and not stop.exists():
-                    # Let the runner clean up temporary volumes and refuse publication.
-                    stop.touch()
-                try:
-                    proc.wait(timeout=0.25)
-                except subprocess.TimeoutExpired:
-                    continue
+            cancel_started = None
+            try:
+                while proc.poll() is None:
+                    if cancel_requested and cancel_requested():
+                        if not stop.exists():
+                            # Let the runner clean up temporary volumes and refuse publication.
+                            stop.touch()
+                            cancel_started = time.monotonic()
+                        elif cancel_started is not None and (time.monotonic() - cancel_started) >= 0.8:
+                            terminate_process_tree(proc)
+                            break
+                    try:
+                        proc.wait(timeout=0.1)
+                    except subprocess.TimeoutExpired:
+                        continue
+            except BaseException:
+                if proc.poll() is None:
+                    terminate_process_tree(proc)
+                raise
         check_cancelled(cancel_requested)
         if proc.returncode:
             raise ClinicImportError(f"DentalSegmentator dừng với mã thoát {proc.returncode}. {diagnostic.result()}")
@@ -237,7 +264,7 @@ if __name__ == "__main__":
     # the interpreter and libraries supplied by the model environment.
     from .real_segmentation import run_real_segmentation
 
-    for variable in ("PYTHONHOME", "PYTHONPATH"):
+    for variable in ("PYTHONHOME", "PYTHONPATH", "PYTHONNOUSERSITE"):
         os.environ.pop(variable, None)
     case_key, model_home, stop_file = sys.argv[1:]
     run_real_segmentation(case_key, seg_home=Path(model_home), cancel_requested=Path(stop_file).exists)

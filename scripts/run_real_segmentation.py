@@ -25,7 +25,7 @@ DATASET = "Dataset112_DentalSegmentator_v100"
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--case", required=True)
-    ap.add_argument("--device", default="cpu", choices=["cpu", "mps", "cuda", "auto"])
+    ap.add_argument("--device", default=None, choices=["cpu", "mps", "cuda", "auto"])
     ap.add_argument("--seg-home", type=Path, default=Path(os.environ.get("IVN_SEG_HOME", Path.home() / "ImplantVN_seg")))
     args = ap.parse_args(list(argv) if argv is not None else None)
 
