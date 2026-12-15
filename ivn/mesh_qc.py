@@ -198,11 +198,44 @@ def summarize_mesh_qc(
         units_warning = str(exc)
 
     signed_volume = None if topo.signed_volume is None else float(topo.signed_volume)
-    strict_cad_ok = bool(
+    positive_signed_volume = None if signed_volume is None else bool(signed_volume > 0.0)
+    if not topo.is_oriented:
+        orientation_status = "INCONSISTENT"
+    elif signed_volume is None:
+        orientation_status = "OPEN_UNVERIFIED"
+    elif signed_volume > 0.0:
+        orientation_status = "POSITIVE_OUTWARD"
+    else:
+        orientation_status = "INVERTED_NEGATIVE_VOLUME"
+
+    units_verified_mm = bool(units_status == "mm")
+    geometry_manifold_ok = bool(
         base["ok"]
         and topo.is_closed_manifold
+        and bool(positive_signed_volume)
         and (si_count == 0 if si_count is not None else False)
     )
+    cad_blockers: list[str] = []
+    if base["degenerate_faces"] > 0:
+        cad_blockers.append(f"{base['degenerate_faces']} mặt suy biến")
+    if base["non_manifold_edges"] > 0:
+        cad_blockers.append(f"{base['non_manifold_edges']} cạnh non-manifold")
+    if topo.n_nonmanifold_vertices > 0:
+        cad_blockers.append(f"{topo.n_nonmanifold_vertices} đỉnh non-manifold (đỉnh thắt: {topo.n_pinch_vertices})")
+    if not topo.is_watertight:
+        cad_blockers.append(f"lưới hở ({topo.n_boundary_edges} cạnh biên)")
+    if not topo.is_oriented:
+        cad_blockers.append(f"hướng mặt mâu thuẫn ({topo.n_inconsistent_edges} cạnh)")
+    elif signed_volume is not None and signed_volume <= 0.0:
+        cad_blockers.append("thể tích có dấu âm (đảo hướng mặt)")
+    if si_count is None:
+        cad_blockers.append("chưa kiểm tra tự giao (si=None)")
+    elif si_count > 0:
+        cad_blockers.append(f"{si_count} cặp mặt tự giao")
+    if not units_verified_mm:
+        cad_blockers.append("đơn vị chưa xác nhận trong miền cung răng (15–200 mm)")
+
+    strict_cad_ok = bool(geometry_manifold_ok and units_verified_mm)
     return {
         "n_vertices": int(base["n_vertices"]),
         "n_referenced_vertices": int(topo.n_referenced_vertices),
@@ -223,12 +256,17 @@ def summarize_mesh_qc(
         "is_watertight": bool(topo.is_watertight),
         "is_oriented": bool(topo.is_oriented),
         "is_closed_manifold": bool(topo.is_closed_manifold),
+        "positive_signed_volume": positive_signed_volume,
+        "orientation_status": orientation_status,
         "surface_area_mm2": float(topo.surface_area),
         "signed_volume_mm3": signed_volume,
         "self_intersections": si_count,
         "bbox_mm": base["bbox_mm"],
         "units_mm_status": units_status,
+        "units_verified_mm": units_verified_mm,
         "units_warning": units_warning,
         "ok": bool(base["ok"]),
+        "geometry_manifold_ok": geometry_manifold_ok,
         "strict_cad_ok": strict_cad_ok,
+        "cad_blockers": cad_blockers,
     }

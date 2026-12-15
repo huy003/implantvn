@@ -1,15 +1,18 @@
 """V2-46 (BSP-M8-01): Panel Qt nhập/xuất & bảng QC lưới đa định dạng STL / PLY / OBJ.
 
-Hoạt động độc lập hoặc gắn gọn trong 3D Slicer 5.8+:
+Hoạt động gắn gọn trong ngăn tùy chọn gập sẵn của shell 3D Slicer 5.8+ hoặc độc lập:
 - Chọn tệp nhập/xuất ``.stl`` / ``.ply`` / ``.obj``.
-- Hiển thị bảng QC đầy đủ (Euler, boundary edges, components, self-intersection, area, volume,
-  mặt suy biến, cạnh non-manifold).
-- Chặn fail-closed với lưới suy biến, tọa độ không hữu hạn, định dạng lạ hoặc đường dẫn sai.
+- Hiển thị bảng QC đầy đủ (Euler, boundary edges, components, non-manifold edges & vertices/pinch,
+  orientation, units, self-intersection, area, volume, kết luận CAD tách biệt).
+- Chặn fail-closed với lưới suy biến, non-manifold, tự giao mới ở STL, tọa độ không hữu hạn,
+  định dạng lạ, symlink hoặc đường dẫn sai.
+- Gắn chặt nguồn với ca hiện tại: đổi/đóng ca hoặc nhập lỗi sẽ xóa sạch cache/bảng/lựa chọn/đường dẫn
+  và khóa xuất để chống rò dữ liệu giữa các ca.
+- Dùng tên sinh nội bộ, ẩn đường dẫn cục bộ khỏi thông báo sao chép được.
 - Giữ nhãn ``ESTIMATED / RESEARCH ONLY`` và KHÔNG thay đổi ``ReviewGraph``.
 """
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
 try:
@@ -35,7 +38,8 @@ def _qt_available() -> bool:
 def _slicer_scene_available() -> bool:
     return slicer is not None and getattr(slicer, "mrmlScene", None) is not None
 
-from ..logic.mesh_io_step import (
+
+from ..logic.mesh_io_step import (  # noqa: E402
     LABEL_VI,
     RESEARCH_LABEL,
     SUPPORTED_FORMATS,
@@ -45,6 +49,7 @@ from ..logic.mesh_io_step import (
     MeshQCResult,
     mesh_from_mrml_model_node,
     mesh_to_mrml_model_node,
+    sanitize_error_text,
 )
 
 IMPORT_FILTER = "Mesh Files (*.stl *.ply *.obj);;STL (*.stl);;PLY (*.ply);;OBJ (*.obj)"
@@ -54,8 +59,35 @@ _ERROR_STYLE = "background-color: #fee2e2; color: #991b1b; font-weight: bold; pa
 _OK_STYLE = "background-color: #dcfce7; color: #166534; padding: 4px;"
 
 
+def _session_case_token(session: Any) -> Optional[Tuple[Any, ...]]:
+    """Định danh duy nhất của phiên ca hiện tại (đổi ngay khi đóng ca hoặc mở ca mới)."""
+    if session is None:
+        return None
+    gate = getattr(session, "gate", None)
+    bundle = getattr(session, "demo_bundle", None)
+    return (
+        id(gate),
+        id(bundle) if bundle is not None else None,
+        getattr(bundle, "case_key", None) if bundle is not None else None,
+        getattr(bundle, "case_id", None) if bundle is not None else getattr(session, "case_id", ""),
+    )
+
+
 class MeshIOPanel:
     """Panel Qt gọn cho nhập/xuất & kiểm chứng QC lưới STL / PLY / OBJ."""
+
+    @staticmethod
+    def available(session: Any) -> bool:
+        """Chỉ mở trong shell khi có ca đang mở ở chế độ bác sĩ và hồ sơ không bị khóa."""
+        if session is None:
+            return False
+        layers = getattr(session, "layers", None)
+        gate = getattr(session, "gate", None)
+        return (
+            getattr(session, "demo_bundle", None) is not None
+            and getattr(layers, "mode", "clinician") == "clinician"
+            and not bool(getattr(gate, "is_intake_blocked", False))
+        )
 
     def __init__(
         self,
@@ -69,6 +101,10 @@ class MeshIOPanel:
         self.step = MeshIOStep()
         self.import_path_provider: Optional[Callable[[], Optional[str]]] = None
         self.export_path_provider: Optional[Callable[[], Optional[str]]] = None
+
+        self._bound_case: Optional[Tuple[Any, ...]] = _session_case_token(session)
+        self._source_case_token: Optional[Tuple[Any, ...]] = None
+        self._disposed: bool = False
 
         self.last_import: Optional[MeshQCResult] = None
         self.last_export: Optional[MeshExportResult] = None
@@ -99,6 +135,14 @@ class MeshIOPanel:
         if _qt_available():
             self._build()
             self.refresh()
+
+    def active(self) -> bool:
+        """True nếu panel vẫn gắn đúng với ca ban đầu và chưa bị đóng/hủy."""
+        if self._disposed:
+            return False
+        if self.session is None:
+            return True
+        return self.available(self.session) and _session_case_token(self.session) == self._bound_case
 
     def _build(self) -> None:
         box = qt.QGroupBox("Nhập / Xuất & QC lưới đa định dạng (STL / PLY / OBJ)", self._parent)
@@ -142,10 +186,12 @@ class MeshIOPanel:
             combo.addEnabled = False
             combo.removeEnabled = False
             combo.setMRMLScene(slicer.mrmlScene)
+            combo.connect("currentNodeChanged(vtkMRMLNode*)", lambda _n=None: self._sync_controls())
             self.model_selector = combo
             form.addRow("Node MRML cần xuất/QC", combo)
 
         self.bundle_mesh_combo = qt.QComboBox()
+        self.bundle_mesh_combo.currentIndexChanged.connect(lambda _i=0: self._sync_controls())
         form.addRow("Hoặc lưới ca hiện tại", self.bundle_mesh_combo)
 
         self.format_combo = qt.QComboBox()
@@ -213,9 +259,10 @@ class MeshIOPanel:
         return list(self._qc_rows)
 
     def _set_status(self, message: str, *, is_error: bool = False) -> None:
-        self.last_error = message if is_error else None
+        safe = sanitize_error_text(message) if is_error else str(message)
+        self.last_error = safe if is_error else None
         if self.status_label is not None:
-            self.status_label.setText(message)
+            self.status_label.setText(safe)
             self.status_label.setStyleSheet(_ERROR_STYLE if is_error else _OK_STYLE)
 
     def _populate_qc_table(self, rows: List[Tuple[str, str]]) -> None:
@@ -226,6 +273,73 @@ class MeshIOPanel:
         for row_idx, (key, val) in enumerate(rows):
             self.qc_table.setItem(row_idx, 0, qt.QTableWidgetItem(str(key)))
             self.qc_table.setItem(row_idx, 1, qt.QTableWidgetItem(str(val)))
+
+    def _clear_active_import_state(self) -> None:
+        """Xóa nguồn nhập & bảng QC cũ khi nhập thất bại để tránh rò dữ liệu cũ."""
+        self.last_import = None
+        self.last_qc = None
+        self._source_case_token = None
+        self.step.clear()
+        self._populate_qc_table([])
+        if self.model_selector is not None:
+            cur = self.model_selector.currentNode()
+            if cur is not None and cur in self._imported_nodes:
+                self.model_selector.setCurrentNode(None)
+
+    def reset_for_case_change(self) -> None:
+        """Xóa toàn bộ lựa chọn, cache, bảng QC, đường dẫn và node nhập tạm khi đóng/đổi ca."""
+        self.clear_imported_nodes()
+        self.last_import = None
+        self.last_export = None
+        self.last_qc = None
+        self.last_error = None
+        self._source_case_token = None
+        self.step.clear()
+        self._populate_qc_table([])
+        if self.model_selector is not None and hasattr(self.model_selector, "setCurrentNode"):
+            self.model_selector.setCurrentNode(None)
+        if self.bundle_mesh_combo is not None:
+            self.bundle_mesh_combo.clear()
+        if self.import_path_edit is not None:
+            self.import_path_edit.clear()
+        if self.export_path_edit is not None:
+            self.export_path_edit.clear()
+        if self.status_label is not None:
+            self.status_label.setText(f"Đã đặt lại theo ca hiện tại · {RESEARCH_LABEL}")
+            self.status_label.setStyleSheet("")
+        self._sync_controls()
+
+    def _sync_case_binding(self) -> bool:
+        """Đồng bộ với ca hiện tại; trả False nếu phiên đã đóng (không có ca đang mở)."""
+        if self.session is None:
+            return True
+        current_token = _session_case_token(self.session)
+        has_case = getattr(self.session, "demo_bundle", None) is not None
+        if current_token != self._bound_case or not has_case:
+            self._bound_case = current_token
+            self.reset_for_case_change()
+            return has_case
+        return True
+
+    def _has_valid_source(self) -> bool:
+        if self.session is not None and getattr(self.session, "demo_bundle", None) is None:
+            return False
+        if self.model_selector is not None and self.model_selector.currentNode() is not None:
+            return True
+        if self._selected_bundle_mesh() is not None:
+            return True
+        if self.last_import is not None and (
+            self.session is None or self._source_case_token == _session_case_token(self.session)
+        ):
+            return True
+        return False
+
+    def _sync_controls(self) -> None:
+        has_src = self._has_valid_source()
+        if self.export_button is not None:
+            self.export_button.setEnabled(has_src)
+        if self.inspect_button is not None:
+            self.inspect_button.setEnabled(has_src)
 
     def _selected_bundle_mesh(self) -> Optional[Any]:
         bundle = getattr(self.session, "demo_bundle", None) if self.session is not None else None
@@ -239,7 +353,9 @@ class MeshIOPanel:
         return meshes[0]
 
     def _resolve_active_source(self) -> Tuple[Any, Any, str]:
-        """Trả ``(vertices_lps, faces, source_name)`` từ MRML node, lưới ca hoặc lần nhập gần nhất."""
+        """Trả ``(vertices_lps, faces, source_name)`` gắn đúng ca hiện tại; fail-closed nếu ca đóng/đổi."""
+        if not self._sync_case_binding():
+            raise MeshIOStepError("Ca đã đóng hoặc chưa nạp ca — nguồn lưới trước đó đã bị xóa.")
         if self.model_selector is not None:
             node = self.model_selector.currentNode()
             if node is not None:
@@ -250,15 +366,9 @@ class MeshIOPanel:
         if bundle_mesh is not None:
             return bundle_mesh.vertices_lps, bundle_mesh.faces, str(bundle_mesh.name)
         if self.last_import is not None:
-            return self.last_import.vertices_lps, self.last_import.faces, self.last_import.source_name
-        raise MeshIOStepError("Chưa chọn node MRML hoặc lưới hợp lệ để kiểm tra/xuất.")
-
-    def _selected_format(self) -> str:
-        if self.format_combo is not None:
-            data = self.format_combo.currentData
-            if isinstance(data, str) and data.lower() in SUPPORTED_FORMATS:
-                return data.lower()
-        return ".stl"
+            if self.session is None or self._source_case_token == _session_case_token(self.session):
+                return self.last_import.vertices_lps, self.last_import.faces, self.last_import.source_name
+        raise MeshIOStepError("Chưa chọn node MRML hoặc lưới hợp lệ của ca hiện tại để kiểm tra/xuất.")
 
     # ------------------------------------------------------------------ slots
     def on_browse_import(self) -> Optional[str]:
@@ -283,6 +393,7 @@ class MeshIOPanel:
 
     def on_import_clicked(self, path: Optional[Any] = None) -> Optional[MeshQCResult]:
         """Nhập tệp STL/PLY/OBJ + QC fail-closed + nạp MRML float64 (không chạm ReviewGraph)."""
+        self._sync_case_binding()
         raw_path = path
         if raw_path is None and self.import_path_edit is not None:
             raw_path = self.import_path_edit.text
@@ -292,9 +403,8 @@ class MeshIOPanel:
                 strict=self.strict_mode,
                 check_self_intersections=self.check_self_intersections,
             )
-            node = None
             if _slicer_scene_available():
-                node_title = f"{Path(result.source_name).stem}_IO_ESTIMATED"
+                node_title = f"ImplantVN_{result.source_name}_ESTIMATED"
                 node = mesh_to_mrml_model_node(
                     result.vertices_lps,
                     result.faces,
@@ -305,11 +415,14 @@ class MeshIOPanel:
                 if self.model_selector is not None:
                     self.model_selector.setCurrentNode(node)
         except MeshIOStepError as exc:
+            self._clear_active_import_state()
             self._set_status(f"CHẶN NHẬP (FAIL-CLOSED): {exc}", is_error=True)
+            self._sync_controls()
             return None
 
         self.last_import = result
         self.last_qc = result
+        self._source_case_token = _session_case_token(self.session)
         rows = result.qc_table_rows()
         if result.warnings:
             rows.append(("Cảnh báo", " | ".join(result.warnings)))
@@ -318,10 +431,12 @@ class MeshIOPanel:
         self._set_status(
             f"Đã nhập {result.source_name} ({(result.format_ext or '').upper()}) · "
             f"V={q['n_vertices']}, F={q['n_faces']}, Euler={q['euler_characteristic']}, "
-            f"bnd={q['n_boundary_edges']}, comp={q['n_components']}, "
-            f"area={q['surface_area_mm2']:.2f} mm² · {RESEARCH_LABEL}",
+            f"bnd={q['n_boundary_edges']}, comp={q['n_components']}, nmV={q['non_manifold_vertices']}, "
+            f"area={q['surface_area_mm2']:.2f} mm² · CAD={'ĐẠT' if q['strict_cad_ok'] else 'CHƯA ĐẠT'} · "
+            f"{RESEARCH_LABEL}",
             is_error=False,
         )
+        self._sync_controls()
         if self._shell_refresh is not None:
             self._shell_refresh()
         return result
@@ -338,7 +453,10 @@ class MeshIOPanel:
                 check_self_intersections=self.check_self_intersections,
             )
         except MeshIOStepError as exc:
+            self._populate_qc_table([])
+            self.last_qc = None
             self._set_status(f"CHẶN QC (FAIL-CLOSED): {exc}", is_error=True)
+            self._sync_controls()
             return None
 
         self.last_qc = result
@@ -350,9 +468,11 @@ class MeshIOPanel:
         self._set_status(
             f"QC {result.source_name}: V={q['n_vertices']}, F={q['n_faces']}, "
             f"Euler={q['euler_characteristic']}, deg={q['degenerate_faces']}, "
-            f"si={q['self_intersections']} · {RESEARCH_LABEL}",
+            f"nmV={q['non_manifold_vertices']}, si={q['self_intersections']} · "
+            f"CAD={'ĐẠT' if q['strict_cad_ok'] else 'CHƯA ĐẠT'} · {RESEARCH_LABEL}",
             is_error=False,
         )
+        self._sync_controls()
         return result
 
     def on_export_clicked(
@@ -363,14 +483,16 @@ class MeshIOPanel:
         faces: Any = None,
         source_name: Optional[str] = None,
     ) -> Optional[MeshExportResult]:
-        """Xuất node MRML/lưới hiện tại ra STL/PLY/OBJ + đọc lại xác nhận tương đương."""
+        """Xuất nguyên tử node MRML/lưới ca hiện tại ra STL/PLY/OBJ + đọc lại xác nhận tương đương."""
         raw_out = output_path
         if raw_out is None and self.export_path_edit is not None:
             raw_out = self.export_path_edit.text
 
         try:
             if vertices_lps is not None and faces is not None:
-                v_src, f_src, src_name = vertices_lps, faces, source_name or "mesh"
+                if self.session is not None and not self._sync_case_binding():
+                    raise MeshIOStepError("Ca đã đóng hoặc chưa nạp ca — không thể xuất lưới.")
+                v_src, f_src, src_name = vertices_lps, faces, source_name or "Mesh_Internal"
             else:
                 v_src, f_src, src_name = self._resolve_active_source()
             export_res = self.step.export_mesh(
@@ -384,6 +506,7 @@ class MeshIOPanel:
             )
         except MeshIOStepError as exc:
             self._set_status(f"CHẶN XUẤT (FAIL-CLOSED): {exc}", is_error=True)
+            self._sync_controls()
             return None
 
         self.last_export = export_res
@@ -392,30 +515,45 @@ class MeshIOPanel:
         rows = export_res.reloaded.qc_table_rows()
         rows.append(
             (
-                "Roundtrip xác minh",
-                f"ĐẠT ({export_res.format_ext.upper()}) · max_diff={eq.max_vertex_diff_mm:.2e} mm · "
-                f"Δarea={eq.area_abs_diff_mm2:.2e} mm²",
+                "Bảo toàn mã hóa",
+                f"{'ĐẠT' if eq.encoding_preserved else 'KHÔNG ĐẠT'} ({export_res.format_ext.upper()}) · "
+                f"encoding_diff={eq.encoding_diff_mm:.2e} mm · quant_diff={eq.max_vertex_diff_mm:.2e} mm",
             )
         )
-        if export_res.reloaded.warnings:
-            rows.append(("Cảnh báo", " | ".join(export_res.reloaded.warnings)))
+        rows.append(
+            (
+                "Roundtrip QC hình học",
+                f"{'ĐẠT' if eq.geometry_qc_preserved else 'KHÔNG ĐẠT'} · "
+                f"Δarea={eq.area_abs_diff_mm2:.2e} mm² · Δsi={eq.self_intersections_delta}",
+            )
+        )
+        all_warnings = list(export_res.reloaded.warnings) + list(eq.notes)
+        if all_warnings:
+            rows.append(("Cảnh báo", " | ".join(all_warnings)))
         self._populate_qc_table(rows)
         q = export_res.reloaded.qc
         self._set_status(
-            f"Đã xuất & xác minh {export_res.output_path.name} ({export_res.format_ext.upper()}) · "
+            f"Đã xuất & xác minh {export_res.reloaded.source_name} ({export_res.format_ext.upper()}) · "
             f"V={q['n_vertices']}, F={q['n_faces']}, Euler={q['euler_characteristic']}, "
-            f"area={q['surface_area_mm2']:.2f} mm² · {RESEARCH_LABEL}",
+            f"area={q['surface_area_mm2']:.2f} mm² · CAD={'ĐẠT' if q['strict_cad_ok'] else 'CHƯA ĐẠT'} · "
+            f"{RESEARCH_LABEL}",
             is_error=False,
         )
+        self._sync_controls()
         if self._shell_refresh is not None:
             self._shell_refresh()
         return export_res
 
     def refresh(self) -> None:
-        """Đồng bộ danh sách lưới từ ca hiện tại (chỉ đọc, không chạm ReviewGraph)."""
+        """Đồng bộ danh sách lưới từ ca hiện tại; tự xóa sạch nguồn cũ khi đóng hoặc đổi ca."""
+        has_case = self._sync_case_binding()
+        if not has_case:
+            return
         if self.bundle_mesh_combo is None:
+            self._sync_controls()
             return
         prev_text = self.bundle_mesh_combo.currentText if self.bundle_mesh_combo.count else ""
+        self.bundle_mesh_combo.blockSignals(True)
         self.bundle_mesh_combo.clear()
         bundle = getattr(self.session, "demo_bundle", None) if self.session is not None else None
         meshes = getattr(bundle, "meshes", None) or []
@@ -425,6 +563,8 @@ class MeshIOPanel:
             idx = self.bundle_mesh_combo.findText(prev_text)
             if idx >= 0:
                 self.bundle_mesh_combo.setCurrentIndex(idx)
+        self.bundle_mesh_combo.blockSignals(False)
+        self._sync_controls()
 
     def clear_imported_nodes(self) -> None:
         """Chỉ gỡ các node MRML tạm do chính panel này tạo."""
@@ -435,7 +575,8 @@ class MeshIOPanel:
         self._imported_nodes.clear()
 
     def dispose(self) -> None:
-        self.clear_imported_nodes()
+        self._disposed = True
+        self.reset_for_case_change()
         if self.model_selector is not None:
             if hasattr(self.model_selector, "setCurrentNode"):
                 self.model_selector.setCurrentNode(None)

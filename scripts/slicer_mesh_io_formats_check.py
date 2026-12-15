@@ -194,7 +194,6 @@ def _slicer_case(shell, key: str, folder: Path, _manager) -> None:
     )
     from ImplantVNLib.logic.mrml_bridge import _parent_world_matrix_ras, set_linear_transform_from_lps
     from ImplantVNLib.logic.reg_step import auto_mesh_index
-    from ImplantVNLib.ui.mesh_io_panel import MeshIOPanel
     from ivn import frames
     from ivn.mesh_qc import check_mesh
 
@@ -225,9 +224,18 @@ def _slicer_case(shell, key: str, folder: Path, _manager) -> None:
         np.testing.assert_allclose(v_mrml, expected_lps, atol=1e-11, rtol=0.0)
     raw_base = check_mesh(v_mrml, f_mrml)
 
-    panel = MeshIOPanel(session=session, parent=shell.root_widget)
-    assert panel.widget is not None and panel.qc_table is not None and panel.model_selector is not None
+    # P1-1: Open MeshIOPanel directly via ImplantVNShellView Step 4 optional collapsed drawer!
+    shell.chairside.advanced.setChecked(True)
+    shell._step_buttons[4].click()
     slicer.app.processEvents()
+    assert session.current_step == 4
+    box = shell.mesh_io_box
+    assert box is not None and box.enabled and box.collapsed and shell.mesh_io_panel is None
+    box.collapsed = False
+    slicer.app.processEvents()
+    panel = shell.mesh_io_panel
+    assert panel is not None and panel.active()
+    assert panel.widget is not None and panel.qc_table is not None and panel.model_selector is not None
     panel.model_selector.setCurrentNode(model_node)
     assert panel.strict_mode is True
 
@@ -327,16 +335,18 @@ def _slicer_case(shell, key: str, folder: Path, _manager) -> None:
     closed_node.SetAndObserveTransformNodeID(None)
     slicer.mrmlScene.RemoveNode(bad_tf)
 
-    # Clean up temporary nodes & detach MRML observers cleanly before exit
-    panel.dispose()
+    # Clean up temporary probe nodes; test shell lifecycle on case switch (real_lower) & scene Clear(0) (real_upper)!
     slicer.mrmlScene.RemoveNode(closed_node)
     slicer.mrmlScene.RemoveNode(tf_node)
-    slicer.app.processEvents()
-    assert not panel._imported_nodes
     assert session.gate.graph is graph and vars(graph) == before_graph
-    if key == "real_upper":
+    if key == "real_lower":
+        # Keep panel open while leaving to real_upper so _before_case_change drops it cleanly (P1-1 & P1-2)!
+        assert shell.mesh_io_panel is panel and not shell.mesh_io_box.collapsed
+    else:
         slicer.mrmlScene.Clear(0)
         slicer.app.processEvents()
+        assert shell.mesh_io_panel is None and shell.mesh_io_box.collapsed
+        assert not panel._imported_nodes and panel.last_import is None
         assert session.demo_bundle is None and vars(graph) == before_graph
 
     q_stl = per_fmt[".stl"][0].reloaded.qc

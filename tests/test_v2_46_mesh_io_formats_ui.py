@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import copy
 import math
+import os
+import struct
 import sys
 from pathlib import Path, PureWindowsPath
 
@@ -218,6 +220,9 @@ def test_three_format_roundtrip_multi_pose_and_cross_format_equivalence(
     assert STL_RESEARCH_LABEL.encode("ascii") in ply_bytes[:300]
     obj_text = (tmp_path / f"pose_{seed}.obj").read_text(encoding="utf-8")
     assert STL_RESEARCH_LABEL in obj_text.splitlines()[0]
+    # Verify exact float32 encoding check on STL
+    assert cmp_res.results_by_format[".stl"].equivalence.encoding_preserved is True
+    assert cmp_res.results_by_format[".stl"].equivalence.encoding_diff_mm == 0.0
 
 
 def test_two_component_and_open_mesh_roundtrip_all_formats(tmp_path: Path) -> None:
@@ -475,3 +480,330 @@ def test_mesh_io_panel_headless_roundtrip_fail_closed_and_review_graph_immutable
     assert vars(graph) == before_graph
     assert len(refresh_calls) == 6
     panel.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 4. AUDIT-V246 Regression Tests (6 P1 + 3 P2)
+# ---------------------------------------------------------------------------
+def _tetrahedron(origin: tuple[float, float, float], scale: float = 20.0) -> tuple[np.ndarray, np.ndarray]:
+    ox, oy, oz = origin
+    v = np.array(
+        [
+            [ox, oy, oz],
+            [ox + scale, oy, oz],
+            [ox, oy + scale, oz],
+            [ox, oy, oz + scale],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]], dtype=np.int64)
+    return v, f
+
+
+def test_p1_1_mesh_io_panel_available_and_shell_lifecycle_hooks() -> None:
+    session = ShellSession(case_id="CASE-A", site_fdi=46, pathway="mandible", workflow_mode="audit")
+    assert MeshIOPanel.available(session) is False  # no bundle yet
+    bv, bf = _analytic_box(30.0, 25.0, 20.0)
+    session.demo_bundle = type("B", (), {"case_key": "k1", "case_id": "CASE-A", "meshes": [MeshData("m1", bv, bf)]})()
+    assert MeshIOPanel.available(session) is True
+
+    # Read-only patient consultation mode must disable MeshIOPanel
+    session.layers.set_mode("patient_consultation")
+    assert MeshIOPanel.available(session) is False
+    session.layers.set_mode("clinician")
+    assert MeshIOPanel.available(session) is True
+
+    # Intake-blocked case must disable MeshIOPanel
+    session.gate.set_intake_blocked(["bad intake"])
+    assert MeshIOPanel.available(session) is False
+
+    # Verify main_shell.py wires mesh_io_box + _drop_mesh_io into all lifecycle hooks
+    shell_src = (REPO_ROOT / "slicer" / "ImplantVN" / "ImplantVNLib" / "ui" / "main_shell.py").read_text(encoding="utf-8")
+    for hook in ("self.mesh_io_box", "def _drop_mesh_io", "def _refresh_mesh_io"):
+        assert hook in shell_src
+    assert shell_src.count("self._drop_mesh_io()") >= 4
+
+
+def test_p1_2_no_cross_case_leak_after_failed_import_close_or_switch(tmp_path: Path) -> None:
+    """AUDIT-V246 P1-2: A.obj -> B.obj corrupt -> close_case() -> refresh() -> export MUST fail closed."""
+    bv, bf = _analytic_box(30.0, 25.0, 20.0)
+    a_path = tmp_path / "A.obj"
+    b_path = tmp_path / "B.obj"
+    out_path = tmp_path / "leaked.ply"
+    write_mesh(a_path, bv, bf)
+    b_path.write_text("v 0 0 0\nf 1 999 3\n", encoding="utf-8")
+
+    session = ShellSession(case_id="CASE-A", site_fdi=46, pathway="mandible", workflow_mode="audit")
+    session.demo_bundle = type("B", (), {"case_key": "case_a", "case_id": "CASE-A", "meshes": []})()
+    panel = MeshIOPanel(session=session)
+
+    assert panel.on_import_clicked(a_path) is not None
+    assert panel.last_import is not None
+    assert panel.on_import_clicked(b_path) is None
+    assert panel.last_import is None and panel.last_qc is None and panel.qc_rows() == []
+
+    # Even if A.obj was still imported before closing case, close_case() + refresh() MUST purge it
+    assert panel.on_import_clicked(a_path) is not None
+    session.close_case()
+    panel.refresh()
+    assert panel.last_import is None and panel.last_qc is None and panel.qc_rows() == []
+    assert panel.on_export_clicked(out_path) is None
+    assert not out_path.exists()
+
+    # Switching from case A to case B without calling refresh() first MUST also block stale A.obj
+    session.demo_bundle = type("B", (), {"case_key": "case_a", "case_id": "CASE-A", "meshes": []})()
+    panel.refresh()
+    assert panel.on_import_clicked(a_path) is not None
+    session.demo_bundle = type("B", (), {"case_key": "case_b", "case_id": "CASE-B", "meshes": []})()
+    assert panel.on_export_clicked(out_path) is None
+    assert not out_path.exists()
+    assert panel.last_import is None
+
+
+def test_p1_3_stl_new_self_intersections_and_1_over_1024_shift_blocked(tmp_path: Path) -> None:
+    """AUDIT-V246 P1-3: block STL float32 rounding that creates new self-intersections or 1/1024 mm shift."""
+    v1, f1 = _analytic_box(20.0, 20.0, 20.0, origin=(50.0, 0.0, 0.0))
+    v2, f2 = _analytic_box(20.0, 20.0, 20.0, origin=(70.000002, 3.0, 4.0))
+    v = np.vstack([v1, v2])
+    f = np.vstack([f1, f2 + len(v1)])
+    step = MeshIOStep()
+
+    src = step.inspect_mesh(v, f, source_name="two_cubes")
+    assert src.qc["self_intersections"] == 0 and src.qc["strict_cad_ok"] is True
+
+    stl_target = tmp_path / "grazing.stl"
+    with pytest.raises(MeshIOStepError, match="tự giao|roundtrip|CAD"):
+        step.export_mesh(v, f, stl_target, strict=True, verify_roundtrip=True)
+    # Atomic publish must NOT leave the rejected STL at target!
+    assert not stl_target.exists()
+
+    # Direct compare_roundtrip check on the 1/1024 mm fake shift at x=100
+    cv, cf = _analytic_box(20.0, 20.0, 20.0, origin=(100.0, 0.0, 0.0))
+    src_c = step.inspect_mesh(cv, cf, source_name="orig")
+    shifted = cv.copy()
+    shifted[:, 0] += 1.0 / 1024.0
+    rel_c = step.inspect_mesh(shifted, cf, source_name="shifted")
+    eq = compare_roundtrip(src_c, rel_c, ".stl")
+    assert eq.encoding_preserved is False
+    assert eq.passed is False
+    assert eq.encoding_diff_mm == pytest.approx(1.0 / 1024.0, abs=1e-12)
+
+
+def test_p1_4_atomic_export_preserves_existing_file_rejects_symlink_and_bad_stem(tmp_path: Path) -> None:
+    """AUDIT-V246 P1-4: failed export keeps prior file intact; symlink target & ../outside stem rejected."""
+    v1, f1 = _analytic_box(20.0, 20.0, 20.0, origin=(50.0, 0.0, 0.0))
+    v2, f2 = _analytic_box(20.0, 20.0, 20.0, origin=(70.000002, 0.0, 0.0))
+    v_touch = np.vstack([v1, v2])
+    f_touch = np.vstack([f1, f2 + len(v1)])
+
+    existing = tmp_path / "existing.stl"
+    existing.write_bytes(b"previous")
+    step = MeshIOStep()
+    with pytest.raises(MeshIOStepError):
+        step.export_mesh(v_touch, f_touch, existing, strict=True)
+    assert existing.read_bytes() == b"previous"
+
+    # Symlink destination MUST be rejected and sentinel target MUST stay untouched
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("DO_NOT_MODIFY", encoding="utf-8")
+    alias = tmp_path / "alias.obj"
+    alias.symlink_to(sentinel)
+    bv, bf = _analytic_box(20.0, 20.0, 20.0)
+    with pytest.raises(MeshIOError, match="symbolic link"):
+        write_mesh(alias, bv, bf)
+    with pytest.raises(MeshIOStepError, match="symbolic link|không hợp lệ"):
+        step.export_mesh(bv, bf, alias)
+    assert sentinel.read_text(encoding="utf-8") == "DO_NOT_MODIFY"
+
+    # Symlink parent directory MUST be rejected
+    real_sub = tmp_path / "real_sub"
+    real_sub.mkdir()
+    link_sub = tmp_path / "link_sub"
+    link_sub.symlink_to(real_sub)
+    with pytest.raises(MeshIOError, match="symbolic link"):
+        write_mesh(link_sub / "out.ply", bv, bf)
+    assert not (real_sub / "out.ply").exists()
+
+    # Path-escaping stem in compare_formats MUST be rejected
+    out_dir = tmp_path / "exports"
+    out_dir.mkdir()
+    for bad_stem in ("../outside", "sub/name", r"sub\name", "..", ".", "CON", "a:b"):
+        with pytest.raises(MeshIOStepError):
+            step.compare_formats(bv, bf, out_dir, stem=bad_stem)
+    assert not (tmp_path / "outside.stl").exists()
+    assert not (tmp_path / "outside.ply").exists()
+    assert not (tmp_path / "outside.obj").exists()
+
+
+def test_p1_5_pinch_vertex_strict_blocked_and_selfint_warnings_preserved(tmp_path: Path) -> None:
+    """AUDIT-V246 P1-5: pinch vertex (nmV=1) blocked in strict mode; self-int warning preserved on PLY/OBJ."""
+    # Two tetrahedra sharing ONLY vertex 0 -> nmV=1, pinch=1, nmE=0
+    t1_v, t1_f = _tetrahedron((0.0, 0.0, 0.0), scale=20.0)
+    t2_v = np.array([[-20.0, 0.0, 0.0], [0.0, -20.0, 0.0], [0.0, 0.0, -20.0]], dtype=np.float64)
+    pinch_v = np.vstack([t1_v, t2_v])
+    pinch_f = np.vstack([t1_f, [[0, 4, 5], [0, 6, 4], [4, 6, 5], [0, 5, 6]]])
+    step = MeshIOStep()
+
+    with pytest.raises(MeshIOStepError, match="đỉnh non-manifold"):
+        step.inspect_mesh(pinch_v, pinch_f, strict=True)
+
+    raw_pinch = step.inspect_mesh(pinch_v, pinch_f, strict=False)
+    assert raw_pinch.qc["non_manifold_vertices"] == 1
+    assert raw_pinch.qc["pinch_vertices"] == 1
+    assert raw_pinch.qc["strict_cad_ok"] is False
+    rows = dict(raw_pinch.qc_table_rows())
+    assert "1 (đỉnh thắt: 1)" == rows["Đỉnh non-manifold / đỉnh thắt (nmV)"]
+    assert "CHƯA ĐẠT" in rows["Kết luận CAD (strict_cad_ok)"]
+
+    # Crossing tetrahedra: self-intersection warning MUST survive lossless PLY/OBJ reload
+    c1_v, c1_f = _tetrahedron((0.0, 0.0, 0.0), scale=20.0)
+    c2_v, c2_f = _tetrahedron((4.0, 4.0, 4.0), scale=20.0)
+    cross_v = np.vstack([c1_v, c2_v])
+    cross_f = np.vstack([c1_f, c2_f + len(c1_v)])
+    for ext in (".ply", ".obj"):
+        exp = step.export_mesh(cross_v, cross_f, tmp_path / f"cross{ext}", strict=True)
+        assert exp.source.qc["self_intersections"] > 0
+        assert exp.reloaded.qc["self_intersections"] == exp.source.qc["self_intersections"]
+        assert any("tự giao" in w for w in exp.source.warnings)
+        assert any("tự giao" in w for w in exp.reloaded.warnings)
+        assert exp.reloaded.qc["strict_cad_ok"] is False
+
+    # Unchecked self-intersections MUST display CHƯA KIỂM (si=None) and strict_cad_ok=False
+    bv, bf = _analytic_box(30.0, 25.0, 20.0)
+    no_si = step.inspect_mesh(bv, bf, check_self_intersections=False)
+    no_si_rows = dict(no_si.qc_table_rows())
+    assert "si=None" in no_si_rows["Tự giao (self-intersections)"]
+    assert no_si.qc["strict_cad_ok"] is False
+
+
+def test_p1_6_concave_u_polygon_obj_and_ply_exact_area_and_zero_selfint(tmp_path: Path) -> None:
+    """AUDIT-V246 P1-6: concave U-shape polygon yields exact area=1000.0 mm^2 and si=0 in OBJ and PLY."""
+    u_pts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [40.0, 40.0, 0.0],
+            [30.0, 40.0, 0.0],
+            [30.0, 10.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [10.0, 40.0, 0.0],
+            [0.0, 40.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    rot_pts = _rigid_transform_mesh(u_pts, seed=246, translation=(15.0, -25.0, 10.0))
+
+    for tag, pts in (("flat", u_pts), ("rotated3d", rot_pts)):
+        # OBJ concave 8-gon
+        obj_p = tmp_path / f"u_{tag}.obj"
+        obj_lines = [f"v {x:.17g} {y:.17g} {z:.17g}" for x, y, z in pts]
+        obj_lines.append("f 1 2 3 4 5 6 7 8")
+        obj_p.write_text("\n".join(obj_lines) + "\n", encoding="utf-8")
+
+        # PLY ASCII concave 8-gon
+        ply_a = tmp_path / f"u_{tag}_ascii.ply"
+        ply_hdr = [
+            "ply", "format ascii 1.0", f"element vertex {len(pts)}",
+            "property double x", "property double y", "property double z",
+            "element face 1", "property list uchar int vertex_indices", "end_header",
+        ]
+        ply_body = [f"{x:.17g} {y:.17g} {z:.17g}" for x, y, z in pts] + ["8 0 1 2 3 4 5 6 7"]
+        ply_a.write_text("\n".join(ply_hdr + ply_body) + "\n", encoding="utf-8")
+
+        # PLY binary LE concave 8-gon
+        ply_b = tmp_path / f"u_{tag}_bin.ply"
+        bhdr = (
+            f"ply\nformat binary_little_endian 1.0\nelement vertex {len(pts)}\n"
+            "property double x\nproperty double y\nproperty double z\n"
+            "element face 1\nproperty list uchar int vertex_indices\nend_header\n"
+        ).encode("ascii")
+        bverts = b"".join(struct.pack("<3d", *p) for p in pts)
+        bface = struct.pack("<B8i", 8, 0, 1, 2, 3, 4, 5, 6, 7)
+        ply_b.write_bytes(bhdr + bverts + bface)
+
+        for path in (obj_p, ply_a, ply_b):
+            lv, lf = load_mesh(path, strict=True)
+            qc = summarize_mesh_qc(lv, lf, check_self_intersections=True)
+            assert qc["n_faces"] == 6
+            assert qc["surface_area_mm2"] == pytest.approx(1000.0, abs=1e-9)
+            assert qc["self_intersections"] == 0
+            assert qc["euler_characteristic"] == 1
+            assert qc["n_boundary_edges"] == 8
+            assert qc["ok"] is True
+
+    # Self-intersecting bowtie quad MUST fail closed
+    bowtie = tmp_path / "bowtie.obj"
+    bowtie.write_text("v 0 0 0\nv 10 10 0\nv 10 0 0\nv 0 10 0\nf 1 2 3 4\n", encoding="utf-8")
+    with pytest.raises(MeshIOError, match="Self-intersecting|Degenerate"):
+        load_mesh(bowtie)
+
+
+def test_p2_1_units_orientation_and_cad_verdict_distinguished() -> None:
+    """AUDIT-V246 P2-1: separate unverified units and inverted orientation from strict_cad_ok."""
+    bv, bf = _analytic_box(20.0, 20.0, 20.0, origin=(0.0, 0.0, 0.0))
+    for scale in (0.001, 1000.0):
+        qc_u = summarize_mesh_qc(bv * scale, bf)
+        assert qc_u["units_mm_status"] == "WARNING_OUT_OF_ARCH_RANGE"
+        assert qc_u["units_verified_mm"] is False
+        assert qc_u["geometry_manifold_ok"] is True
+        assert qc_u["strict_cad_ok"] is False
+        assert any("đơn vị" in b for b in qc_u["cad_blockers"])
+
+    # Inverted face orientation (signed volume = -8000 mm^3)
+    qc_inv = summarize_mesh_qc(bv, bf[:, ::-1])
+    assert qc_inv["signed_volume_mm3"] == pytest.approx(-8000.0, abs=1e-9)
+    assert qc_inv["positive_signed_volume"] is False
+    assert qc_inv["orientation_status"] == "INVERTED_NEGATIVE_VOLUME"
+    assert qc_inv["geometry_manifold_ok"] is False
+    assert qc_inv["strict_cad_ok"] is False
+
+
+def test_p2_2_internal_names_and_no_path_or_marker_echo(tmp_path: Path) -> None:
+    """AUDIT-V246 P2-2: synthetic filename marker never leaks into summary_dict, export, or copyable errors."""
+    marker = "SYNTH_MARKER_XYZ_777"
+    bv, bf = _analytic_box(30.0, 25.0, 20.0)
+    src_obj = tmp_path / f"{marker}.obj"
+    write_mesh(src_obj, bv, bf)
+
+    panel = MeshIOPanel()
+    imp = panel.on_import_clicked(src_obj)
+    assert imp is not None
+    assert marker not in str(imp.summary_dict())
+    assert marker not in str(panel.qc_rows())
+
+    out_ply = tmp_path / "exported_out.ply"
+    exp = panel.on_export_clicked(out_ply)
+    assert exp is not None
+    assert marker.encode("ascii") not in out_ply.read_bytes()
+
+    # Missing file with marker MUST NOT echo path/marker in last_error and MUST clear prior QC rows
+    missing = tmp_path / f"MISSING_{marker}.obj"
+    assert panel.on_import_clicked(missing) is None
+    assert panel.last_error is not None
+    assert marker not in panel.last_error
+    assert str(tmp_path) not in panel.last_error
+    assert panel.qc_rows() == []
+
+
+def test_p2_3_obj_geometry_only_and_posix_backslash_write_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AUDIT-V246 P2-3: OBJ vt/vn tokens ignored (geometry-only); raw backslash output path rejected on POSIX."""
+    obj = tmp_path / "geom_only.obj"
+    obj.write_text(
+        "v 0 0 0\nv 20 0 0\nv 20 20 0\nv 0 20 0\n"
+        "f 1/999/99 2/0/0 3/42/34 4/-99/0\n",
+        encoding="utf-8",
+    )
+    v, f = load_mesh(obj, strict=True)
+    assert f.shape == (2, 3)
+    assert summarize_mesh_qc(v, f)["surface_area_mm2"] == pytest.approx(400.0, abs=1e-9)
+
+    if os.name != "nt":
+        cwd_dir = tmp_path / "cwd_sandbox"
+        cwd_dir.mkdir()
+        monkeypatch.chdir(cwd_dir)
+        bv, bf = _analytic_box(20.0, 20.0, 20.0)
+        for ext in SUPPORTED_FORMATS:
+            win_str = str(PureWindowsPath(tmp_path / f"target{ext}"))
+            with pytest.raises(MeshIOError, match="backslashes"):
+                write_mesh(win_str, bv, bf)
+        assert list(cwd_dir.iterdir()) == []
