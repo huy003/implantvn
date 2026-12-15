@@ -135,19 +135,43 @@ def _validate_sequence_for_pose(
     return None
 
 
+def _finite_float_equal(a: Any, b: Any, tol: float = 1e-9) -> bool:
+    import math
+
+    if isinstance(a, bool) or isinstance(b, bool):
+        return False
+    if not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+        return False
+    fa, fb = float(a), float(b)
+    return math.isfinite(fa) and math.isfinite(fb) and abs(fa - fb) <= tol
+
+
 def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
-    """Verify *pose* and *sequence* against the clinic's non-simulated real implant catalog."""
-    from ivn.report_data import is_simulated_kit
+    """Bind *pose* and *sequence* completely to the clinic's verified real catalog JSON on disk.
+
+    Fail closed unless the real catalog file explicitly verifies:
+    - implant ref / diameter / length (and apex diameter if declared),
+    - non-empty ``catalog_version`` matching both ``kit`` and ``catalog_review``,
+    - sleeve component ref and full sleeve geometry (inner/outer/height/offset/lip),
+    - drill kit entry matching ``kit_ref``, ``implant_ref``, ``sleeve_ref``, trusted ``source``,
+      ``drill_tip_length_mm``, ``available_drill_lengths_mm``, ``handpiece``, ``drill_stop``,
+      and the complete ``drills`` list (ref, role, diameter_mm, working_length_mm).
+    """
+    from ivn.report_data import is_simulated_kit, is_untrusted_kit_source
 
     from .real_unlock import DEFAULT_CATALOG_NAME, ENV_CATALOG_FILE, real_catalog_status, resolve_side_file
 
     kit = getattr(sequence, "kit", None)
-    if kit is None or is_simulated_kit(kit):
-        return "Bộ khoan mô phỏng / synthetic bị cấm trong báo cáo chính thức"
-    for field_name in ("source", "catalog_version", "sleeve_ref"):
+    sleeve = getattr(sequence, "sleeve", None)
+    review = getattr(sequence, "catalog_review", None)
+    if kit is None or sleeve is None or review is None or is_simulated_kit(kit):
+        return "Bộ khoan mô phỏng, chưa xác thực hoặc thiếu dữ liệu bị cấm trong báo cáo chính thức"
+    for field_name in ("kit_ref", "implant_ref", "sleeve_ref", "catalog_version", "source"):
         val = getattr(kit, field_name, None)
-        if not isinstance(val, str) or not val.strip() or val.strip().lower() in ("unknown", "none", "n/a"):
+        if not isinstance(val, str) or not val.strip():
             return f"Bộ khoan thiếu thông tin nguồn gốc xác thực ({field_name})"
+    if is_untrusted_kit_source(kit.source):
+        return "Nguồn bộ khoan không được xác thực (simulated/unverified/unknown/off-catalog)"
     if not isinstance(pose.catalog_ref, str) or not pose.catalog_ref.strip():
         return "Vị trí implant thiếu mã catalog_ref thuộc catalog thật"
     cat_items, cat_err = real_catalog_status()
@@ -158,35 +182,170 @@ def _verify_real_catalog_match(pose: EditPose, sequence: Any) -> Optional[str]:
             item
             for item in cat_items
             if str(getattr(item, "ref", "")) == pose.catalog_ref
-            and abs(float(item.diameter_mm) - float(pose.diameter_mm)) <= 1e-9
-            and abs(float(item.length_mm) - float(pose.length_mm)) <= 1e-9
+            and _finite_float_equal(item.diameter_mm, pose.diameter_mm)
+            and _finite_float_equal(item.length_mm, pose.length_mm)
         ),
         None,
     )
     if matched is None:
         return "Mã và kích thước implant không khớp mục nào trong catalog thật của ca"
-    if sequence.kit.implant_ref != pose.catalog_ref or sequence.plan.catalog_ref != pose.catalog_ref:
+    if kit.implant_ref != pose.catalog_ref or sequence.plan.catalog_ref != pose.catalog_ref:
         return "Trình tự khoan không khớp mã implant trong catalog thật"
-    cat_path = resolve_side_file(ENV_CATALOG_FILE, DEFAULT_CATALOG_NAME, "catalogs")
-    if cat_path.is_file():
-        try:
-            from ivn.catalog import load_catalog_metadata
+    if getattr(matched, "apex_diameter_mm", None) is not None:
+        rev_imp = next((imp for imp in getattr(review, "implants", ()) if imp.ref == pose.catalog_ref), None)
+        if rev_imp is None or not _finite_float_equal(rev_imp.apex_diameter_mm, matched.apex_diameter_mm):
+            return "Đường kính chóp implant trong bản đối chiếu không khớp catalog thật"
 
-            meta = load_catalog_metadata(cat_path)
-        except Exception:  # noqa: BLE001
-            return "Không đọc được metadata catalog implant thật của ca"
-        meta_ver = meta.get("catalog_version") or meta.get("version")
-        if isinstance(meta_ver, str) and meta_ver.strip() and kit.catalog_version != meta_ver.strip():
-            return "Phiên bản bộ khoan không khớp catalog_version của catalog thật"
-        meta_comps = meta.get("components")
-        if isinstance(meta_comps, list) and meta_comps:
-            sleeve_refs = {
-                str(c.get("ref") or c.get("catalog_ref") or "").strip()
-                for c in meta_comps
-                if isinstance(c, dict) and c.get("component") == "sleeve"
-            }
-            if sleeve_refs and kit.sleeve_ref not in sleeve_refs:
-                return "Mã sleeve bộ khoan không khớp catalog thật của ca"
+    cat_path = resolve_side_file(ENV_CATALOG_FILE, DEFAULT_CATALOG_NAME, "catalogs")
+    if not cat_path.is_file():
+        return "Thiếu tệp catalog thật gắn với ca để đối chiếu bộ khoan"
+    try:
+        from ivn.catalog import load_catalog_metadata
+
+        meta = load_catalog_metadata(cat_path)
+    except Exception:  # noqa: BLE001
+        return "Không đọc được metadata catalog implant thật của ca"
+
+    meta_ver = meta.get("catalog_version") or meta.get("version")
+    if not isinstance(meta_ver, str) or not meta_ver.strip():
+        return "Catalog thật của ca thiếu trường catalog_version để đối chiếu bộ khoan"
+    meta_ver = meta_ver.strip()
+    if kit.catalog_version != meta_ver or getattr(review, "catalog_version", None) != meta_ver:
+        return "Phiên bản bộ khoan không khớp catalog_version của catalog thật"
+
+    meta_comps = meta.get("components")
+    if not isinstance(meta_comps, list) or not meta_comps:
+        return "Catalog thật của ca thiếu khai báo ống dẫn (components) để đối chiếu hình học"
+    matched_sleeve = next(
+        (
+            c
+            for c in meta_comps
+            if isinstance(c, dict)
+            and c.get("component") == "sleeve"
+            and str(c.get("ref") or c.get("catalog_ref") or "").strip() == kit.sleeve_ref
+        ),
+        None,
+    )
+    if matched_sleeve is None:
+        return "Mã sleeve bộ khoan không khớp catalog thật của ca"
+    for geom_key in ("inner_diameter_mm", "outer_diameter_mm", "height_mm", "offset_mm"):
+        if not _finite_float_equal(matched_sleeve.get(geom_key), getattr(sleeve, geom_key, None)):
+            return f"Hình học ống dẫn không khớp catalog thật ({geom_key})"
+    cat_lip = matched_sleeve.get("lip")
+    seq_lip = getattr(sleeve, "lip", None)
+    if cat_lip is None:
+        if seq_lip is not None:
+            return "Ống dẫn trong trình tự có gờ (lip) nhưng catalog thật không khai báo lip"
+    else:
+        if (
+            not isinstance(cat_lip, dict)
+            or seq_lip is None
+            or not _finite_float_equal(cat_lip.get("diameter_mm"), getattr(seq_lip, "diameter_mm", None))
+            or not _finite_float_equal(cat_lip.get("height_mm"), getattr(seq_lip, "height_mm", None))
+        ):
+            return "Thông số gờ (lip) của ống dẫn không khớp catalog thật"
+
+    meta_kits = meta.get("drill_kits")
+    if not isinstance(meta_kits, list) or not meta_kits:
+        return "Catalog thật của ca thiếu danh mục bộ khoan xác thực (drill_kits)"
+    matched_kit = next(
+        (
+            k
+            for k in meta_kits
+            if isinstance(k, dict)
+            and str(k.get("kit_ref", "")).strip() == kit.kit_ref
+            and str(k.get("implant_ref", "")).strip() == kit.implant_ref
+            and str(k.get("sleeve_ref", "")).strip() == kit.sleeve_ref
+        ),
+        None,
+    )
+    if matched_kit is None:
+        return "Không tìm thấy bộ khoan khớp (kit_ref, implant_ref, sleeve_ref) trong catalog thật của ca"
+    cat_source = matched_kit.get("source")
+    if is_untrusted_kit_source(cat_source) or kit.source != str(cat_source).strip():
+        return "Nguồn bộ khoan không khớp nguồn xác thực trong catalog thật của ca"
+    kit_ver = matched_kit.get("catalog_version")
+    if kit_ver is not None and (not isinstance(kit_ver, str) or kit_ver.strip() != meta_ver):
+        return "Phiên bản trong drill_kits không khớp catalog_version của catalog thật"
+    if not _finite_float_equal(matched_kit.get("drill_tip_length_mm"), kit.drill_tip_length_mm):
+        return "Chiều dài đầu mũi (drill_tip_length_mm) không khớp catalog thật"
+
+    cat_lengths = matched_kit.get("available_drill_lengths_mm")
+    seq_lengths = getattr(kit, "available_drill_lengths_mm", None)
+    if (
+        not isinstance(cat_lengths, list)
+        or not cat_lengths
+        or not seq_lengths
+        or len(cat_lengths) != len(seq_lengths)
+        or not all(
+            _finite_float_equal(a, b)
+            for a, b in zip(
+                sorted(float(x) for x in cat_lengths if isinstance(x, (int, float)) and not isinstance(x, bool)),
+                sorted(float(x) for x in seq_lengths),
+            )
+        )
+    ):
+        return "Danh sách chiều dài mũi khả dụng không khớp catalog thật"
+
+    cat_hp = matched_kit.get("handpiece")
+    seq_hp = getattr(kit, "handpiece", None)
+    if not isinstance(cat_hp, dict) or seq_hp is None:
+        return "Thiếu đối chiếu tay khoan (handpiece) trong catalog thật"
+    if (
+        str(cat_hp.get("ref", "")).strip() != getattr(seq_hp, "ref", None)
+        or str(cat_hp.get("kit_ref", "")).strip() != getattr(seq_hp, "kit_ref", None)
+        or is_untrusted_kit_source(cat_hp.get("source"))
+        or str(cat_hp.get("source", "")).strip() != getattr(seq_hp, "source", None)
+        or not _finite_float_equal(cat_hp.get("short_mm"), getattr(seq_hp, "short_mm", None))
+        or not _finite_float_equal(cat_hp.get("long_mm"), getattr(seq_hp, "long_mm", None))
+    ):
+        return "Thông số tay khoan (handpiece) không khớp catalog thật"
+
+    cat_stop = matched_kit.get("drill_stop")
+    seq_stop = getattr(kit, "drill_stop", None)
+    if not isinstance(cat_stop, dict) or seq_stop is None:
+        return "Thiếu đối chiếu cữ khoan (drill_stop) trong catalog thật"
+    for skey in ("inner_diameter_mm", "outer_diameter_mm", "min_wall_mm", "opening_angle_deg"):
+        if not _finite_float_equal(cat_stop.get(skey), getattr(seq_stop, skey, None)):
+            return f"Thông số cữ khoan không khớp catalog thật ({skey})"
+
+    cat_drills = matched_kit.get("drills")
+    if not isinstance(cat_drills, list) or len(cat_drills) != len(kit.drills) or not cat_drills:
+        return "Danh sách mũi khoan trong trình tự không khớp catalog thật"
+    try:
+        cat_rows = sorted(
+            (
+                str(d["ref"]).strip(),
+                str(d["role"]).strip(),
+                float(d["diameter_mm"]),
+                float(d["working_length_mm"]),
+            )
+            for d in cat_drills
+            if isinstance(d, dict)
+            and isinstance(d.get("ref"), str)
+            and isinstance(d.get("role"), str)
+            and not isinstance(d.get("diameter_mm"), bool)
+            and not isinstance(d.get("working_length_mm"), bool)
+        )
+    except (KeyError, TypeError, ValueError):
+        return "Khai báo danh sách mũi khoan trong catalog thật không hợp lệ"
+    if len(cat_rows) != len(kit.drills):
+        return "Khai báo danh sách mũi khoan trong catalog thật không đầy đủ"
+    seq_rows = sorted(
+        (d.ref, d.role, float(d.diameter_mm), float(d.working_length_mm)) for d in kit.drills
+    )
+    for (cr, crole, cd, cl), (sr, srole, sd, sl) in zip(cat_rows, seq_rows):
+        if cr != sr or crole != srole or not _finite_float_equal(cd, sd) or not _finite_float_equal(cl, sl):
+            return "Mũi khoan (mã, vai trò, đường kính hoặc chiều dài) không khớp catalog thật của ca"
+    step_rows = sorted(
+        (s.drill_ref, s.role, float(s.drill_diameter_mm), float(s.working_length_mm))
+        for s in getattr(sequence, "steps", ())
+    )
+    if len(step_rows) != len(cat_rows):
+        return "Số bước khoan không khớp danh sách mũi trong catalog thật"
+    for (cr, crole, cd, cl), (sr, srole, sd, sl) in zip(cat_rows, step_rows):
+        if cr != sr or crole != srole or not _finite_float_equal(cd, sd) or not _finite_float_equal(cl, sl):
+            return "Bước khoan trong trình tự không khớp catalog thật của ca"
     return None
 
 

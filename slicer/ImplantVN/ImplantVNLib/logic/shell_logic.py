@@ -101,8 +101,9 @@ def _draft_drill_protocol_section(
         resolve_drill_protocol_section,
     )
 
-    from .real_plan import _plan_matches_pose, _validate_sequence_for_pose
+    from .real_plan import _plan_matches_pose, _validate_sequence_for_pose, _verify_real_catalog_match
     from .real_sample import REAL_DATA_KIND, is_real_key
+    from .real_unlock import real_catalog_status
 
     fdi = session.real_fdi_confirmed
     b = session.demo_bundle
@@ -141,6 +142,12 @@ def _draft_drill_protocol_section(
                 else DRILL_CODE_INVALID_KIT
             )
             return build_drill_protocol_section(None, status_code=code, site_fdi=fdi)
+        if not (sim and sim_allowed):
+            cat_err = _verify_real_catalog_match(pose, drilling_sequence)
+            if cat_err is not None:
+                cat_items, status_err = real_catalog_status()
+                code = DRILL_CODE_MISSING_KIT if (status_err or not cat_items or "Thiếu" in cat_err) else DRILL_CODE_INVALID_KIT
+                return build_drill_protocol_section(None, status_code=code, site_fdi=fdi)
         return build_drill_protocol_section(drilling_sequence, site_fdi=fdi)
 
     if drill_protocol_inputs is not None:
@@ -171,6 +178,23 @@ def _draft_drill_protocol_section(
                 status_code=DRILL_CODE_INVALID_KIT,
                 site_fdi=fdi,
             )
+        if not (sim and sim_allowed):
+            from ivn.drill_protocol import build_drilling_sequence
+
+            try:
+                built_seq = build_drilling_sequence(plan, sleeve, kit, review)
+            except (GuideError, CatalogError, TypeError, ValueError):
+                return build_drill_protocol_section(
+                    None,
+                    status_code=DRILL_CODE_INVALID_KIT,
+                    site_fdi=fdi,
+                )
+            cat_err = _verify_real_catalog_match(pose, built_seq)
+            if cat_err is not None:
+                cat_items, status_err = real_catalog_status()
+                code = DRILL_CODE_MISSING_KIT if (status_err or not cat_items or "Thiếu" in cat_err) else DRILL_CODE_INVALID_KIT
+                return build_drill_protocol_section(None, status_code=code, site_fdi=fdi)
+            return build_drill_protocol_section(built_seq, site_fdi=fdi)
         sec = resolve_drill_protocol_section(plan, sleeve, kit, review, site_fdi=fdi)
         if not sec.get("blocked") and sec.get("status_code") == "SIMULATED_KIT" and not sim_allowed:
             return build_drill_protocol_section(
@@ -237,16 +261,17 @@ def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path
             )
             if headers:
                 markup.append(
-                    '<tr style="background-color:#cbd5e1">'
+                    '<thead><tr style="background-color:#cbd5e1">'
                     + "".join(f'<th align="left">{escape(str(h))}</th>' for h in headers)
-                    + "</tr>"
+                    + "</tr></thead>"
                 )
+            markup.append("<tbody>")
             for idx, row in enumerate(rows):
                 bg = ' style="background-color:#f8fafc"' if idx % 2 == 1 else ""
                 markup.append(
                     f"<tr{bg}>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in row) + "</tr>"
                 )
-            markup.append("</table>")
+            markup.append("</tbody></table>")
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".implantvn-draft-", dir=target.parent) as work:
         staged = Path(work) / target.name

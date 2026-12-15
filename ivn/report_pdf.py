@@ -174,10 +174,15 @@ def _build_header_section(case_data: dict[str, Any]) -> dict[str, Any]:
             "value": format_value(qc.get("risk_structures_reviewed")),
         },
     ]
+    notes = [REPORT_DISCLAIMER]
+    if case_data.get("review_status") != "approved":
+        notes.append(
+            "BẢN NHÁP — CHƯA DUYỆT LÂM SÀNG (chỉ phục vụ nghiên cứu, cần bác sĩ xác nhận trước khi sử dụng)."
+        )
     return {
         "id": "header",
         "title": "1. Hồ sơ ca & Cảnh báo sử dụng",
-        "notes": [REPORT_DISCLAIMER],
+        "notes": notes,
         "items": items,
         "tables": [],
     }
@@ -515,7 +520,7 @@ def _build_decision_cost_section(case_data: dict[str, Any]) -> dict[str, Any]:
 
 
 _PREFIXED_NUM_RE = re.compile(
-    r"(?<![0-9.,])(?:Ø|ø|\u2300|Φ|φ|[A-Za-zÀ-ỹ]+)(\d{1,3}(?:[.\s]\d{3})+|\d+(?:[.,]\d+)?)(?:mm³|mm3|mm|cm³|cm3|%|đ)?(?![0-9.,])"
+    r"(?:Ø|ø|\u2300|Φ|φ|[A-Za-zÀ-ỹ]+)(\d{1,3}(?:[.\s]\d{3})+|\d+(?:[.,]\d+)?)(?:mm³|mm3|mm|cm³|cm3|%|đ)?(?![0-9])"
 )
 _UNIT_EXPONENT_TOKENS = frozenset({"mm2", "mm3", "cm2", "cm3"})
 
@@ -525,7 +530,7 @@ def _allowed_case_strings(case_data: dict[str, Any]) -> list[str]:
 
     def _walk(obj: Any) -> None:
         if isinstance(obj, str):
-            tok = obj.strip()
+            tok = unicodedata.normalize("NFC", obj).strip()
             if tok and any(ch.isdigit() for ch in tok):
                 found.add(tok)
         elif isinstance(obj, dict):
@@ -540,8 +545,8 @@ def _allowed_case_strings(case_data: dict[str, Any]) -> list[str]:
 
 
 def _check_prefixed_numbers(text: str, case_data: dict[str, Any]) -> list[str]:
-    """Catch fabricated clinical numbers glued after prefixes like ``Ø987.65``, ``Ø987.65mm``, ``R99``, ``T99``."""
-    cleaned = text
+    """Catch fabricated clinical numbers glued after prefixes like ``Ø987.65.``, ``Ø987.65mm``, ``R99,``, ``FDI99.``."""
+    cleaned = unicodedata.normalize("NFC", text)
     for known in _allowed_case_strings(case_data):
         if known in cleaned:
             cleaned = cleaned.replace(known, " ")
@@ -614,9 +619,9 @@ def build_report_sections(
         or drill_protocol_status_code is not None
         or include_drill_protocol
     )
-    if want_drill:
-        from ivn.guide import GuideError
+    from ivn.guide import GuideError
 
+    if want_drill:
         try:
             k14_sections = build_k14_sections(
                 case_data,
@@ -628,7 +633,10 @@ def build_report_sections(
         except GuideError as exc:
             raise ReportPDFError(f"Bảng trình tự khoan không hợp lệ: {exc}") from exc
     else:
-        k14_sections = build_k14_sections(case_data)
+        try:
+            k14_sections = build_k14_sections(case_data)
+        except GuideError as exc:
+            raise ReportPDFError(f"Hồ sơ báo cáo không nhất quán: {exc}") from exc
 
     sections: list[dict[str, Any]] = [
         _build_header_section(case_data),
@@ -680,8 +688,147 @@ def _wrap_with_hard_limit(text: str, width: int, hard_max: int) -> list[str]:
     return out
 
 
+def _char_em_width(ch: str) -> float:
+    """Conservative DejaVu Sans em-width estimate per glyph to prevent inter-column bleed."""
+    if ch == "W":
+        return 1.02
+    if ch == "m":
+        return 1.00
+    if ch in "M@%":
+        return 0.92
+    if ch in "wØø":
+        return 0.85
+    if ch in "iIl|.,:;!'` ":
+        return 0.36
+    if ch in "_-/":
+        return 0.52
+    if ch.isupper():
+        return 0.76
+    return 0.64
+
+
 def _approx_em_width(line: str) -> float:
-    return sum(1.02 if ch in "MW@" else (0.74 if ch.isupper() else 0.58) for ch in line)
+    return sum(_char_em_width(ch) for ch in line)
+
+
+_ATOMIC_SEGMENT_RE = re.compile(
+    r"\d{1,3}(?:\.\d{3})+|\d+(?:[.,]\d+)?|__|[/_:-]|[^\d/_:-]+"
+)
+
+
+def _split_token_by_em(token: str, max_em: float) -> list[str]:
+    """Split an overlong unbroken token to fit *max_em* without ever splitting inside numeric literals."""
+    cap = max(1.05, max_em)
+    if _approx_em_width(token) <= cap:
+        return [token]
+    raw_atoms = _ATOMIC_SEGMENT_RE.findall(token) or [token]
+    atoms: list[str] = []
+    for atom in raw_atoms:
+        if any(ch.isdigit() for ch in atom) or _approx_em_width(atom) <= cap:
+            atoms.append(atom)
+        else:
+            # Break long non-numeric runs (e.g. 'W'*180) character-by-character within cap.
+            cur_chars: list[str] = []
+            cur_w = 0.0
+            for ch in atom:
+                cw = _char_em_width(ch)
+                if cur_chars and cur_w + cw > cap:
+                    atoms.append("".join(cur_chars))
+                    cur_chars = [ch]
+                    cur_w = cw
+                else:
+                    cur_chars.append(ch)
+                    cur_w += cw
+            if cur_chars:
+                atoms.append("".join(cur_chars))
+
+    parts: list[str] = []
+    cur: list[str] = []
+    cur_em = 0.0
+    for atom in atoms:
+        w = _approx_em_width(atom)
+        if cur and cur_em + w > cap:
+            parts.append("".join(cur))
+            cur = [atom]
+            cur_em = w
+        else:
+            cur.append(atom)
+            cur_em += w
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
+def _wrap_to_em_budget(text: str, target_em: float, max_em: float) -> list[str]:
+    """Wrap at whitespace up to *target_em*, splitting unbroken tokens only when exceeding *max_em*."""
+    norm = unicodedata.normalize("NFC", text).strip()
+    if not norm:
+        return []
+    soft_cap = max(1.05, min(target_em, max_em))
+    hard_cap = max(1.05, max_em)
+    out: list[str] = []
+    space_em = _char_em_width(" ")
+    for paragraph in norm.splitlines() or [norm]:
+        words = paragraph.split()
+        if not words:
+            continue
+        cur_words: list[str] = []
+        cur_em = 0.0
+        for word in words:
+            pieces = _split_token_by_em(word, hard_cap)
+            for piece in pieces:
+                pem = _approx_em_width(piece)
+                if not cur_words:
+                    cur_words = [piece]
+                    cur_em = pem
+                elif cur_em + space_em + pem <= soft_cap:
+                    cur_words.append(piece)
+                    cur_em += space_em + pem
+                else:
+                    out.append(" ".join(cur_words))
+                    cur_words = [piece]
+                    cur_em = pem
+        if cur_words:
+            out.append(" ".join(cur_words))
+    return out
+
+
+def _rebalance_col_widths(col_widths: list[float], rows: list[list[str]]) -> list[float]:
+    """Borrow width from a wide prose column (>= 0.45) when a narrow column holds long structured IDs."""
+    widths = [float(w) for w in col_widths]
+    if not widths or not rows:
+        return widths
+    wide_idx = max(range(len(widths)), key=lambda i: widths[i])
+    if widths[wide_idx] < 0.45:
+        return widths
+    page_content_pt = _CONTENT_WIDTH * _PAGE_WIDTH_IN * 72.0
+    for col_idx in range(len(widths)):
+        if col_idx == wide_idx or widths[col_idx] >= 0.24:
+            continue
+        need_em = 0.0
+        for row in rows:
+            if col_idx >= len(row):
+                continue
+            for tok in str(row[col_idx]).split():
+                if len(tok) <= 48 and any(c.isalpha() for c in tok) and any(c.isdigit() for c in tok):
+                    need_em = max(need_em, _approx_em_width(tok))
+        if need_em <= 0.0:
+            continue
+        cur_cap_em = max(
+            1.0,
+            ((widths[col_idx] * _CONTENT_WIDTH - 0.010) * _PAGE_WIDTH_IN * 72.0 * 0.94) / 4.5,
+        )
+        if need_em <= cur_cap_em:
+            continue
+        needed_pt = (need_em * 4.5) / 0.94 + 0.010 * _PAGE_WIDTH_IN * 72.0
+        target_frac = min(0.26, needed_pt / page_content_pt + 0.01)
+        delta = max(0.0, target_frac - widths[col_idx])
+        spare = max(0.0, widths[wide_idx] - 0.36)
+        shift = min(delta, spare)
+        if shift > 0.0:
+            widths[col_idx] += shift
+            widths[wide_idx] -= shift
+    return widths
 
 
 def _fit_line_fontsize(
@@ -811,7 +958,8 @@ class _PDFPageBuilder:
         self.y -= 0.032
 
     def draw_note_box(self, text: str) -> None:
-        wrapped = _wrap_with_hard_limit(text, width=92, hard_max=96) or [""]
+        avail_pt = (_CONTENT_WIDTH - 0.020) * _PAGE_WIDTH_IN * 72.0
+        wrapped = _wrap_to_em_budget(text, target_em=avail_pt / 8.0, max_em=(avail_pt * 0.94) / 5.0) or [""]
         line_h = 0.0155
         box_h = len(wrapped) * line_h + 0.010
         self._ensure_space(box_h + 0.006)
@@ -840,7 +988,8 @@ class _PDFPageBuilder:
         self.y -= box_h + 0.008
 
     def draw_kv_item(self, label: str, value: str) -> None:
-        wrapped = _wrap_with_hard_limit(value, width=62, hard_max=64) or [UNMEASURED_TEXT]
+        avail_pt = (_CONTENT_WIDTH - 0.315) * _PAGE_WIDTH_IN * 72.0
+        wrapped = _wrap_to_em_budget(value, target_em=avail_pt / 8.0, max_em=(avail_pt * 0.94) / 5.0) or [UNMEASURED_TEXT]
         line_h = 0.015
         needed = len(wrapped) * line_h + 0.003
         self._ensure_space(needed)
@@ -871,8 +1020,8 @@ class _PDFPageBuilder:
     def draw_table(self, table: dict[str, Any]) -> None:
         title = str(table["title"])
         headers: list[str] = table["headers"]
-        col_widths: list[float] = table["col_widths"]
         rows: list[list[str]] = table["rows"]
+        col_widths: list[float] = _rebalance_col_widths(table["col_widths"], rows)
 
         title_lines = _wrap_with_hard_limit(title, width=90, hard_max=110) or [""]
         title_line_h = 0.015
@@ -916,20 +1065,16 @@ class _PDFPageBuilder:
     ) -> None:
         wrapped_cells: list[list[str]] = []
         max_lines = 1
-        x_cursor = _MARGIN_LEFT
+        safety = 0.88 if is_header else 0.94
         for cell_text, frac in zip(cells, col_widths):
-            max_chars = max(8, int(frac * 95))
             w = _CONTENT_WIDTH * frac
             avail_pt = max(12.0, (w - 0.010) * _PAGE_WIDTH_IN * 72.0)
-            right_pt = max(12.0, (_MARGIN_RIGHT - x_cursor - 0.005) * _PAGE_WIDTH_IN * 72.0)
-            col_cap = int(avail_pt / (1.02 * 4.5))
-            right_cap = int(right_pt / (1.02 * 4.5))
-            hard_max = max(8, min(right_cap, max(48, col_cap)))
-            lines = _wrap_with_hard_limit(str(cell_text), width=max_chars, hard_max=hard_max) or [""]
+            target_em = (avail_pt * safety) / 7.3
+            max_em = (avail_pt * safety) / 4.5
+            lines = _wrap_to_em_budget(str(cell_text), target_em=target_em, max_em=max_em) or [""]
             wrapped_cells.append(lines)
             if len(lines) > max_lines:
                 max_lines = len(lines)
-            x_cursor += w
 
         line_h = 0.0135
         row_h = max_lines * line_h + 0.008
@@ -1075,9 +1220,9 @@ def _vietnamese_overlay_spec(ch: str) -> tuple[str, tuple[str, ...], bool] | Non
 
 
 def _normalize_fallback_text(text: str) -> str:
-    """Keep all WinAnsi/Symbol/Vietnamese chars intact; replace unsupported codepoints with explicit ASCII."""
+    """Normalize to NFC, keep all WinAnsi/Symbol/Vietnamese chars intact, and escape unsupported codepoints."""
     out: list[str] = []
-    for ch in text:
+    for ch in unicodedata.normalize("NFC", text):
         if ch in ("\t", "\r", "\n"):
             out.append(" ")
         elif _winansi_byte(ch) is not None or ch in _SYMBOL_FONT_CODES or _vietnamese_overlay_spec(ch) is not None:
@@ -1344,7 +1489,7 @@ def _render_sections_pdf_pure_python(
 
     catalog_id = _add_obj(b"")  # 1
     pages_id = _add_obj(b"")  # 2
-    title_hex = f"Hồ sơ ca ImplantVN — {case_id}".encode("utf-16-be").hex().upper()
+    title_hex = unicodedata.normalize("NFC", f"Hồ sơ ca ImplantVN — {case_id}").encode("utf-16-be").hex().upper()
     subject_hex = REPORT_DISCLAIMER.encode("utf-16-be").hex().upper()
     info_id = _add_obj(
         (

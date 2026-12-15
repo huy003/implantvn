@@ -9,6 +9,7 @@ import copy
 import json
 import re
 import sys
+import unicodedata
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -219,10 +220,14 @@ def _synthetic_bundle(
     )
 
 
-def _write_vendor_catalog(path: Path) -> Path:
+def _write_vendor_catalog(
+    path: Path,
+    *,
+    sleeve_height_mm: float = 4.0,
+    include_kit_metadata: bool = True,
+) -> Path:
     cat = json.loads((_REPO_ROOT / "config" / "catalogs" / "SYNTHETIC.json").read_text(encoding="utf-8"))
     cat["catalog_kind"] = "VENDOR_FIXTURE_TEST_ONLY"
-    cat["catalog_version"] = "vendor-2026.1"
     cat.pop("not_real_clinical_products", None)
     cat["items"] = [
         {
@@ -235,16 +240,33 @@ def _write_vendor_catalog(path: Path) -> Path:
             "platform": "internal_hex",
         }
     ]
-    cat["components"] = [
-        {
-            "component": "sleeve",
-            "ref": "VEND-SLV-1",
-            "inner_diameter_mm": 4.95,
-            "outer_diameter_mm": 6.95,
-            "height_mm": 4.0,
-            "offset_mm": 3.0,
-        }
-    ]
+    if include_kit_metadata:
+        cat["catalog_version"] = "vendor-2026.1"
+        cat["components"] = [
+            {
+                "component": "sleeve",
+                "ref": "VEND-SLV-1",
+                "inner_diameter_mm": 4.95,
+                "outer_diameter_mm": 6.95,
+                "height_mm": float(sleeve_height_mm),
+                "offset_mm": 3.0,
+                "lip": None,
+            }
+        ]
+        cat["drill_kits"] = [
+            {
+                "kit_ref": KIT_VENDOR.kit_ref,
+                "implant_ref": KIT_VENDOR.implant_ref,
+                "sleeve_ref": KIT_VENDOR.sleeve_ref,
+                "catalog_version": KIT_VENDOR.catalog_version,
+                "source": KIT_VENDOR.source,
+                "drill_tip_length_mm": KIT_VENDOR.drill_tip_length_mm,
+                "available_drill_lengths_mm": list(KIT_VENDOR.available_drill_lengths_mm),
+                "handpiece": asdict(KIT_VENDOR.handpiece),
+                "drill_stop": asdict(KIT_VENDOR.drill_stop),
+                "drills": [asdict(d) for d in KIT_VENDOR.drills],
+            }
+        ]
     path.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
     return path
 
@@ -434,26 +456,70 @@ def test_p0_1_export_real_report_refuses_post_gate_bad_kit_without_writing_or_ov
         assert list(empty_dir.iterdir()) == []
         assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
 
-    # 3. Missing real catalog, wrong catalog_version, or wrong sleeve_ref refuses even non-simulated vendor_seq
+    # 3. Missing real catalog, stripped metadata, sleeve height mismatch (4 vs 5 or 3 mm),
+    #    untrusted source ('simulated'/'unverified'/'unknown'/'OFF-CATALOG'), or unlisted/altered drill
+    #    MUST all fail closed before rendering (0 files created, sentinel untouched).
     monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(tmp_path / "missing_catalog.json"))
     with pytest.raises(WorkflowGateError):
         real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
-    assert list(empty_dir.iterdir()) == []
+    with pytest.raises(WorkflowGateError):
+        real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
+    assert list(empty_dir.iterdir()) == [] and sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
 
+    # 3a. Catalog stripped to only units/items/catalog_kind (missing catalog_version/components/drill_kits)
+    stripped_cat = _write_vendor_catalog(tmp_path / "stripped_catalog.json", include_kit_metadata=False)
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(stripped_cat))
+    with pytest.raises(WorkflowGateError):
+        real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
+    assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
+
+    # 3b. Catalog sleeve height changed 4 -> 5 mm while sequence retains 4 mm
+    tall_slv_cat = _write_vendor_catalog(tmp_path / "tall_sleeve_catalog.json", sleeve_height_mm=5.0)
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(tall_slv_cat))
+    with pytest.raises(WorkflowGateError):
+        real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
+    assert sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
+
+    # 3c. Catalog keeps 4 mm, sequence built from private review with 3 mm sleeve (would shift depth 17->16 mm)
     monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(vendor_cat))
+    short_sleeve = replace(SLEEVE_PLAIN, height_mm=3.0)
+    short_slv_seq = _sequence(vendor_plan, short_sleeve, KIT_VENDOR)
     wrong_ver_seq = _sequence(vendor_plan, SLEEVE_PLAIN, replace(KIT_VENDOR, catalog_version="other-2025.0"))
     wrong_slv_seq = _sequence(vendor_plan, SLEEVE_PLAIN, replace(KIT_VENDOR, sleeve_ref="OTHER-SLV"))
-    for bad_meta_seq in (wrong_ver_seq, wrong_slv_seq):
+    # 3d. Reusing ok.catalog_review with mutated source ('simulated', 'unverified', 'unknown', 'OFF-CATALOG')
+    bad_source_seqs = [
+        build_drilling_sequence(
+            vendor_plan, SLEEVE_PLAIN, replace(KIT_VENDOR, source=bad_src), vendor_seq.catalog_review
+        )
+        for bad_src in ("simulated", "unverified", "unknown", "OFF-CATALOG")
+    ]
+    # 3e. Unlisted drill ('UNLISTED-P', working_length 26 instead of 18 mm) with matching review
+    unlisted_kit = replace(
+        KIT_VENDOR,
+        source="OFF-CATALOG",
+        drills=(DrillSpec("UNLISTED-P", "pilot", 2.0, 26.0), *KIT_VENDOR.drills[1:]),
+    )
+    unlisted_same_src_kit = replace(
+        KIT_VENDOR,
+        drills=(DrillSpec("UNLISTED-P", "pilot", 2.0, 26.0), *KIT_VENDOR.drills[1:]),
+    )
+    unlisted_seqs = [
+        build_drilling_sequence(vendor_plan, SLEEVE_PLAIN, k, vendor_seq.catalog_review)
+        for k in (unlisted_kit, unlisted_same_src_kit)
+    ]
+    for bad_meta_seq in (short_slv_seq, wrong_ver_seq, wrong_slv_seq, *bad_source_seqs, *unlisted_seqs):
         with pytest.raises(WorkflowGateError):
             real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=bad_meta_seq)
-        assert list(empty_dir.iterdir()) == []
+        with pytest.raises(WorkflowGateError):
+            real_plan.export_real_report(session, sentinel_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=bad_meta_seq)
+        assert list(empty_dir.iterdir()) == [] and sentinel.read_bytes() == b"PREEXISTING-SENTINEL"
 
     # 4. Verified real catalog + non-simulated matching vendor_seq succeeds after gate
     monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(vendor_cat))
     out = real_plan.export_real_report(session, empty_dir, "SYNTHETIC-REVIEWER-1", drilling_sequence=vendor_seq)
     assert out.is_file()
     txt = _flat_pdf_text(out.read_bytes())
-    for marker in ("VEND-4010", "VEND-P20", "VEND-T25", "VEND-F30", "17.0 mm / 17.5 mm", "ESTIMATED", "RESEARCH ONLY"):
+    for marker in ("VEND-4010", "VEND-P20", "VEND-T25", "VEND-F30", "17.0 mm / 17.5 mm", "26 mm", "ESTIMATED", "RESEARCH ONLY"):
         assert marker in txt
     assert _graph_snap(session) == graph_before
 
@@ -467,11 +533,12 @@ def test_p0_1_export_real_report_refuses_post_gate_bad_kit_without_writing_or_ov
     ],
 )
 def test_p1_1_simulated_kit_blocked_uniformly_outside_real_demo_bundles(data_kind, case_key, tmp_path: Path, monkeypatch):
-    """AUDIT-V241 P1-1: simulated V2-03 kit must be BLOCKED/MISSING_KIT across ALL 3 draft input paths."""
+    """AUDIT-V241/R P1-1: simulated, unverified, unknown, and unlinked kits are BLOCKED across ALL 3 draft paths."""
     monkeypatch.setenv(real_unlock.ENV_PRICE_FILE, str(tmp_path / "missing_price.json"))
+    monkeypatch.setenv(real_unlock.ENV_CATALOG_FILE, str(tmp_path / "missing_catalog.json"))
     session = shell_logic.ShellSession(workflow_mode="demo")
     session.demo_bundle = _synthetic_bundle("lower", data_kind=data_kind, case_key=case_key)
-    pose = EditPose((16.0, 16.0, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0)
+    pose = EditPose((16.0, 16.0, 16.0), (0.0, 0.0, -1.0), 4.0, 10.0, catalog_ref="VEND-4010")
     session.draft_implant_pose = pose
     before = _graph_snap(session)
 
@@ -479,16 +546,37 @@ def test_p1_1_simulated_kit_blocked_uniformly_outside_real_demo_bundles(data_kin
     sim_review = _review(sim_plan, SLEEVE_PLAIN, KIT_SIM)
     sim_seq = _sequence(sim_plan, SLEEVE_PLAIN, KIT_SIM)
 
-    for label, kwargs in (
-        ("auto", {}),
-        ("explicit_seq", {"drilling_sequence": sim_seq}),
-        ("explicit_inputs", {"drill_protocol_inputs": (sim_plan, SLEEVE_PLAIN, KIT_SIM, sim_review)}),
+    vendor_plan = ImplantPlan("standard", 4.0, 10.0, pose.platform_lps, pose.axis_lps, "none", catalog_ref="VEND-4010")
+    unlinked_kits = [
+        ("v203", sim_plan, KIT_SIM, sim_review, sim_seq),
+    ]
+    for tag, bad_src in (
+        ("simulated", "simulated"),
+        ("unknown", "unknown"),
+        ("unverified", "unverified"),
+        ("unlinked_vendor", KIT_VENDOR.source),
     ):
-        pdf = session.export_draft_report(tmp_path / label, **kwargs)
-        txt = _flat_pdf_text(pdf.read_bytes())
-        assert "BLOCKED" in txt and "MISSING_KIT" in txt, f"{data_kind}/{label} must be BLOCKED/MISSING_KIT"
-        for tok in ("sim-P", "sim-T", "sim-F", "17.0 mm / 17.5 mm"):
-            assert tok not in txt, f"{data_kind}/{label} leaked simulated token {tok!r}"
+        k = replace(KIT_VENDOR, source=bad_src)
+        rev = _review(vendor_plan, SLEEVE_PLAIN, k)
+        sq = _sequence(vendor_plan, SLEEVE_PLAIN, k)
+        unlinked_kits.append((tag, vendor_plan, k, rev, sq))
+
+    # 1. Auto-lookup always blocked outside real_lower/real_upper
+    pdf_auto = session.export_draft_report(tmp_path / "auto")
+    txt_auto = _flat_pdf_text(pdf_auto.read_bytes())
+    assert "BLOCKED" in txt_auto and "MISSING_KIT" in txt_auto
+
+    # 2. Both explicit_seq and explicit_inputs blocked for V2-03, simulated/unknown/unverified, and unlinked vendor
+    for tag, pln, kt, rev, sq in unlinked_kits:
+        for mode, kwargs in (
+            ("seq", {"drilling_sequence": sq}),
+            ("inputs", {"drill_protocol_inputs": (pln, SLEEVE_PLAIN, kt, rev)}),
+        ):
+            pdf = session.export_draft_report(tmp_path / f"{tag}_{mode}", **kwargs)
+            txt = _flat_pdf_text(pdf.read_bytes())
+            assert "BLOCKED" in txt and "MISSING_KIT" in txt, f"{data_kind}/{tag}/{mode} must be BLOCKED/MISSING_KIT"
+            for tok in ("sim-P", "sim-T", "sim-F", "VEND-P20", "VEND-T25", "VEND-F30", "17.0 mm / 17.5 mm"):
+                assert tok not in txt, f"{data_kind}/{tag}/{mode} leaked drill token {tok!r}"
     assert _graph_snap(session) == before
 
 
@@ -522,6 +610,19 @@ def test_p1_2_pure_python_fallback_preserves_operators_and_diacritics(tmp_path: 
     assert b"D8" in page_stream
     assert b" m " in page_stream and b" l S" in page_stream
 
+    # 4. AUDIT-V241R P1-2: NFD input normalizes to NFC -> byte-identical PDF, 0 [U+03xx] escapes
+    nfd_sample = unicodedata.normalize("NFD", sample)
+    assert nfd_sample != sample
+    pdf_nfd = _render_sections_pdf_pure_python(
+        [{"id": "s1", "title": "T1", "notes": [nfd_sample, exotic], "items": [], "tables": []}],
+        unicodedata.normalize("NFD", "CASE-P12"),
+        tmp_path / "p12_nfd.pdf",
+    )
+    raw_nfd = pdf_nfd.read_bytes()
+    assert raw_nfd == raw, "NFD input must produce byte-identical PDF to NFC (0 pixel diff)"
+    flat_nfd = re.sub(r"\s+", " ", " ".join(extract_pdf_text_lines(raw_nfd)))
+    assert "[U+03" not in flat_nfd and sample in flat_nfd
+
 
 def test_p1_3_blocked_code_allowlist_controlled_templates_and_prefixed_guard(tmp_path: Path):
     """AUDIT-V241 P1-3: arbitrary blocked codes rejected, blocked text uses templates only, prefixed numbers guarded."""
@@ -553,16 +654,21 @@ def test_p1_3_blocked_code_allowlist_controlled_templates_and_prefixed_guard(tmp
     assert DRILL_BLOCKED_TEMPLATES[DRILL_CODE_MISSING_KIT] in txt
     assert "987.65" not in txt
 
-    # 3. Hardened narrative guard catches prefixed fabricated numbers (including glued units and arbitrary prefixes)
+    # 3. Hardened narrative guard catches prefixed fabricated numbers including trailing punctuation (. , ;)
     for bad_narr in (
         "Mũi khoan Ø987.65 mm",
         "Mũi khoan Ø987.65mm",
         "Mũi khoan Ø987,65 mm",
+        "Đường kính Ø987.65.",
         "Vị trí R99 cần ghép xương",
+        "Vị trí R99.",
+        "Vị trí R99, cần xem lại.",
+        "Vị trí R99, cần xem lại. Đường kính Ø987.65.",
         "Vị trí T99 cần kiểm tra",
         "Cữ B99 mm",
         "Trụ D9.5 x L18.5 mm",
         "Răng FDI99 an toàn",
+        "Vị trí FDI99.",
         "Mật độ 850 HU",
     ):
         for extra in ({}, {"drilling_sequence": seq}):
@@ -571,6 +677,18 @@ def test_p1_3_blocked_code_allowlist_controlled_templates_and_prefixed_guard(tmp
             assert narr["fallback_used"] is True, f"Expected fallback for {bad_narr!r}"
             assert narr["notes"] == [SAFE_NARRATIVE_FALLBACK]
 
+    # End-to-end PDF check with AUDIT-V241R sentence punctuation counterexample (both with & without drill sequence)
+    for idx, extra in enumerate(({}, {"drilling_sequence": seq})):
+        out_p = generate_report_pdf(
+            case,
+            tmp_path / f"punct_guard_{idx}.pdf",
+            require_approved=True,
+            narrative_text="Vị trí R99, cần xem lại. Đường kính Ø987.65. Vị trí FDI99.",
+            **extra,
+        )
+        txt_p = _flat_pdf_text(out_p.read_bytes())
+        assert "R99" not in txt_p and "987.65" not in txt_p and "FDI99" not in txt_p
+
     # Valid prefixed numbers that exist in case (46, 4.0, 10) still pass
     ok_secs = build_report_sections(case, narrative_text="Vị trí R46, trụ Ø4.0 mm, dài L10 mm.")
     ok_narr = [s for s in ok_secs if s["id"] == "narrative"][0]
@@ -578,25 +696,30 @@ def test_p1_3_blocked_code_allowlist_controlled_templates_and_prefixed_guard(tmp
 
 
 def test_p1_4_conflicting_implant_and_selected_option_rejected_fail_closed(tmp_path: Path):
-    """AUDIT-V241 P1-4: single-site case with conflicting implant vs selected option fails closed (0 files)."""
+    """AUDIT-V241/R P1-4: conflicting implant OR site_fdi fails closed WITH and WITHOUT drill protocol (0 files)."""
     case = _case_matching_plan()
     seq = _sequence()
-    # Mutate case["implant"] to a different implant (SYNTH-12, L=12 mm) while keeping selected option at 10 mm.
+    # 1. Mutate case["implant"] to a different implant (SYNTH-12, L=12 mm) while keeping selected option at 10 mm.
     case["implant"]["catalog_ref"] = "SYNTH-12"
     case["implant"]["length_mm"] = 12.0
     case["implant"]["apex_lps"] = [0.0, 0.0, -33.0]
     validate_case(case)
 
     with pytest.raises(GuideError, match="mâu thuẫn"):
+        build_k14_sections(case)
+    with pytest.raises(GuideError, match="mâu thuẫn"):
         build_k14_sections(case, drilling_sequence=seq)
+    with pytest.raises(ReportPDFError, match="mâu thuẫn"):
+        generate_report_pdf(case, tmp_path / "conflict_default.pdf", require_approved=True)
     with pytest.raises(ReportPDFError, match="mâu thuẫn"):
         generate_report_pdf(case, tmp_path / "conflict.pdf", require_approved=True, drilling_sequence=seq)
     with pytest.raises(ReportPDFError, match="mâu thuẫn"):
         generate_report_pdf(case, tmp_path / "conflict_inc.pdf", include_drill_protocol=True)
+    assert not (tmp_path / "conflict_default.pdf").exists()
     assert not (tmp_path / "conflict.pdf").exists()
     assert not (tmp_path / "conflict_inc.pdf").exists()
 
-    # Also catch tilted apex_lps when axis_lps is omitted from case["implant"]
+    # 2. Tilted apex_lps when axis_lps is omitted from case["implant"]
     case_apex = _case_matching_plan()
     case_apex["implant"].pop("axis_lps", None)
     case_apex["implant"]["apex_lps"] = [10.0, 0.0, -21.0]
@@ -605,6 +728,36 @@ def test_p1_4_conflicting_implant_and_selected_option_rejected_fail_closed(tmp_p
     with pytest.raises(ReportPDFError, match="mâu thuẫn"):
         generate_report_pdf(case_apex, tmp_path / "conflict_apex.pdf", drilling_sequence=seq)
     assert not (tmp_path / "conflict_apex.pdf").exists()
+
+    # 3. AUDIT-V241R P1-4: site_fdi=46 vs single implant_sites[0].fdi=16 fails closed WITH and WITHOUT drill protocol
+    case_fdi = _case_matching_plan()
+    case_fdi["implant_sites"] = [
+        {
+            "fdi": 16,
+            "option_id": case_fdi["decision"]["selected_option_id"],
+            "plan": copy.deepcopy(case_fdi["options"][0]["plan"]),
+            "metrics": {},
+        }
+    ]
+    validate_case(case_fdi)
+    with pytest.raises(GuideError, match="FDI"):
+        build_k14_sections(case_fdi)
+    with pytest.raises(ReportPDFError, match="FDI"):
+        generate_report_pdf(case_fdi, tmp_path / "conflict_fdi_default.pdf", require_approved=True)
+    with pytest.raises(ReportPDFError, match="FDI"):
+        generate_report_pdf(case_fdi, tmp_path / "conflict_fdi_seq.pdf", require_approved=True, drilling_sequence=seq)
+    assert not (tmp_path / "conflict_fdi_default.pdf").exists()
+    assert not (tmp_path / "conflict_fdi_seq.pdf").exists()
+
+    # 4. Generic draft PDF (require_approved=False) carries Vietnamese BẢN NHÁP / CHƯA DUYỆT banner
+    draft_case = _case_matching_plan()
+    draft_case["review_status"] = "draft_ai"
+    draft_case["clinician_approval"]["status"] = "pending"
+    draft_case["clinician_approval"]["approved_by"] = None
+    draft_case["clinician_approval"]["approved_at"] = None
+    draft_out = generate_report_pdf(draft_case, tmp_path / "generic_draft.pdf", require_approved=False, drilling_sequence=seq)
+    draft_txt = _flat_pdf_text(draft_out.read_bytes())
+    assert "BẢN NHÁP" in draft_txt and "CHƯA DUYỆT" in draft_txt
 
 
 def test_p2_1_blocked_title_and_tiny_positive_collar_formatting():
@@ -679,6 +832,32 @@ def test_p2_2_long_table_repeats_headers_and_wraps_unbroken_cells(tmp_path: Path
     hdr_mpl = sum(1 for ln in lines_mpl if ln.strip() == "COL_IDX")
     assert n_pages_mpl >= 2 and hdr_mpl == n_pages_mpl
 
+    # 3. AUDIT-V241R P2-2: narrow 8-col drill ref cell wraps 24 W and 180 W inside its own cell (no overlap onto pilot)
+    drill_headers = [
+        "Bước", "Mã mũi", "Loại", "Ø (mm)", "Dài làm việc (mm)",
+        "Sâu danh định (mm)", "Sâu tới chóp mũi (mm)", "Cao cữ (mm)",
+    ]
+    drill_cw = [0.07, 0.15, 0.12, 0.09, 0.14, 0.16, 0.16, 0.11]
+    for n_w in (24, 180):
+        dsecs = [{
+            "id": "d",
+            "title": "Drill Narrow Cell",
+            "notes": [],
+            "items": [],
+            "tables": [{
+                "title": "T",
+                "headers": drill_headers,
+                "col_widths": drill_cw,
+                "rows": [["1", "W" * n_w, "pilot", "2", "18", "17", "17.5", "0.5"]],
+            }],
+        }]
+        out_w = render_sections_pdf(dsecs, "CASE-W", tmp_path / f"drill_w_{n_w}.pdf")
+        lines_w = extract_pdf_text_lines(out_w.read_bytes())
+        w_lines = [ln.strip() for ln in lines_w if ln.strip() and set(ln.strip()) == {"W"}]
+        assert sum(len(ln) for ln in w_lines) == n_w
+        # Each wrapped W chunk in col 1 (0.15 width -> 72.6 pt) must stay <= 15 W chars (< 67 pt at 4.5 pt)
+        assert all(len(ln) <= 15 for ln in w_lines), w_lines
+
 
 def test_p2_3_pose_tolerance_matches_editpose_same_as():
     """AUDIT-V241 P2-3: diagonal 0.8e-6 mm shift (norm 1.13e-6 > 1e-6) must disagree in BOTH EditPose and sequence check."""
@@ -750,7 +929,7 @@ def test_draft_report_wiring_real_demo_qt_html_and_pure_python_fallback(tmp_path
         drill_protocol_inputs=(sim_plan, SLEEVE_PLAIN, KIT_SIM, sim_review),
     )
     rendered_html = doc.setHtml.call_args.args[0]
-    for marker in ("<table", "<th", "<td", "sim-P", "sim-T", "sim-F", "17.0 mm / 17.5 mm", "ESTIMATED", "RESEARCH ONLY"):
+    for marker in ("<table", "<thead>", "</thead>", "<tbody>", "</tbody>", "<th", "<td", "sim-P", "sim-T", "sim-F", "17.0 mm / 17.5 mm", "ESTIMATED", "RESEARCH ONLY"):
         assert marker in rendered_html
 
     # C. PythonSlicer simulation: stub qt + missing matplotlib -> pure-Python PDF 1.4 fallback

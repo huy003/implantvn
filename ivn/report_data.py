@@ -416,11 +416,36 @@ def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
     }
 
 
-_SIM_MARKERS = ("simulation", "synthetic", "mô phỏng", "mo phong", "v2-03", "bsr_observed")
+_SIM_MARKERS = (
+    "simulat",
+    "synthetic",
+    "mô phỏng",
+    "mo phong",
+    "v2-03",
+    "bsr_observed",
+    "unverified",
+    "chưa xác thực",
+    "chua xac minh",
+    "off-catalog",
+    "placeholder",
+    "mock",
+    "demo",
+    "unknown",
+)
+
+
+def is_untrusted_kit_source(value: Any) -> bool:
+    """Return True if *value* is missing or carries simulated/unverified/placeholder provenance."""
+    if not isinstance(value, str) or not value.strip():
+        return True
+    low = value.strip().lower()
+    if low in ("none", "n/a", "na", "tbd", "-"):
+        return True
+    return low.startswith("sim-") or any(tok in low for tok in _SIM_MARKERS)
 
 
 def is_simulated_kit(kit: Any) -> bool:
-    """Return True if *kit* carries any simulation/synthetic provenance or fixture identifier."""
+    """Return True if *kit* carries any simulation/synthetic/unverified provenance or fixture identifier."""
     if kit is None:
         return False
     fields = [
@@ -528,6 +553,7 @@ def build_drill_protocol_section(
                 ),
             },
             {"label": "Offset cữ khoan (chiều cao cữ)", "value": collar_summary},
+            {"label": "Chiều dài mũi dài nhất trong bộ kit", "value": _plain(max(kit.available_drill_lengths_mm), "mm")},
             {"label": "Số bước mũi khoan", "value": f"{len(sequence.steps)} bước"},
         ]
         return {
@@ -650,7 +676,12 @@ def _effective_apex(plan: Dict[str, Any]) -> Optional[Tuple[float, float, float]
     return None
 
 
-def _plans_disagree_key(plan_a: Dict[str, Any], plan_b: Dict[str, Any]) -> Optional[str]:
+def _plans_disagree_key(
+    plan_a: Dict[str, Any],
+    plan_b: Dict[str, Any],
+    *,
+    check_pose: bool = True,
+) -> Optional[str]:
     for str_key in ("catalog_ref", "implant_kind"):
         va_s, vb_s = plan_a.get(str_key), plan_b.get(str_key)
         if isinstance(va_s, str) and va_s.strip() and isinstance(vb_s, str) and vb_s.strip():
@@ -660,6 +691,8 @@ def _plans_disagree_key(plan_a: Dict[str, Any], plan_b: Dict[str, Any]) -> Optio
         va, vb = _finite_number(plan_a.get(key)), _finite_number(plan_b.get(key))
         if va is not None and vb is not None and abs(va - vb) > 1e-9:
             return key
+    if not check_pose:
+        return None
     pa, pb = _vec3_finite(plan_a.get("platform_lps")), _vec3_finite(plan_b.get("platform_lps"))
     if pa is not None and pb is not None:
         dist = math.sqrt(sum((x - y) ** 2 for x, y in zip(pa, pb)))
@@ -678,8 +711,21 @@ def _plans_disagree_key(plan_a: Dict[str, Any], plan_b: Dict[str, Any]) -> Optio
     return None
 
 
-def _assert_single_site_plan_consistency(case: Dict[str, Any], sites: List[Dict[str, Any]]) -> None:
-    """Reject conflicting implant definitions across ``implant``, selected option, and single ``implant_sites``."""
+def _assert_single_site_plan_consistency(
+    case: Dict[str, Any],
+    sites: List[Dict[str, Any]],
+    *,
+    strict_pose: bool = True,
+) -> None:
+    """Reject conflicting FDI or implant definitions across ``site_fdi``, ``implant``, selected option, and single ``implant_sites``.
+
+    When *strict_pose* is ``True`` (drill-protocol / surgical-guide exports or explicit
+    single-entry ``implant_sites``), platform/axis/apex coordinates must also match within
+    Euclidean tolerances. On general K14 reports without drill protocol, clinician EKB edits
+    may translate ``case['implant']`` within plan tolerance relative to the decision-engine
+    selected option, while implant identity (``catalog_ref``, ``implant_kind``, ``diameter_mm``,
+    ``length_mm``) and ``site_fdi`` must always remain consistent.
+    """
     from ivn.guide import GuideError
 
     raw_sites = case.get("implant_sites")
@@ -687,6 +733,15 @@ def _assert_single_site_plan_consistency(case: Dict[str, Any], sites: List[Dict[
         return
     if len(sites) != 1:
         return
+    root_fdi = case.get("site_fdi")
+    site_fdi = sites[0].get("fdi")
+    if root_fdi is not None and site_fdi is not None:
+        if str(root_fdi).strip() != str(site_fdi).strip():
+            raise GuideError(
+                f"Hồ sơ một vị trí có mã răng FDI mâu thuẫn (site_fdi={root_fdi!r} != implant_sites[0].fdi={site_fdi!r})"
+            )
+    has_explicit_site = isinstance(raw_sites, list) and len(raw_sites) == 1
+    check_pose = strict_pose or has_explicit_site
     plans: List[Dict[str, Any]] = [sites[0]["plan"]]
     imp = case.get("implant")
     if isinstance(imp, dict) and any(
@@ -704,7 +759,7 @@ def _assert_single_site_plan_consistency(case: Dict[str, Any], sites: List[Dict[
                 break
     for i in range(len(plans)):
         for j in range(i + 1, len(plans)):
-            bad = _plans_disagree_key(plans[i], plans[j])
+            bad = _plans_disagree_key(plans[i], plans[j], check_pose=check_pose)
             if bad is not None:
                 raise GuideError(f"Hồ sơ một vị trí có kế hoạch implant mâu thuẫn ({bad})")
 
@@ -1006,8 +1061,7 @@ def build_k14_sections(
     tables_sites = [t for t in (build_implant_table(sites), build_drilling_table(sites), build_distance_table(sites, constraints),
                                 build_pair_table(sites, constraints), build_constraint_table(constraints)) if t]
     drill_section: Optional[Dict[str, Any]] = None
-    if drilling_sequence is not None or want_drill_section:
-        _assert_single_site_plan_consistency(case, sites)
+    _assert_single_site_plan_consistency(case, sites, strict_pose=(drilling_sequence is not None or want_drill_section))
     if drilling_sequence is not None:
         if drill_protocol_blocked_reason is not None or drill_protocol_status_code is not None:
             from ivn.guide import GuideError
