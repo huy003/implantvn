@@ -24,12 +24,13 @@ from ivn.review import ALLOWED, ReviewError
 
 from .guide_window_step import WindowDraft
 from .implant_edit import EditPose
-from .workflow_gate import STEPS, WorkflowGate, assert_human_clinician
+from .real_sample import CLINIC_DATA_KIND, _CLINIC_KEY, real_bundle_dir
+from .workflow_gate import STEPS, WorkflowGate, assert_human_clinician, is_ai_actor
 
 SESSION_FORMAT = "implantvn-session"
 SESSION_VERSION = 1
 SESSION_SUFFIX = ".ivnsess.json"
-DATA_KINDS = ("SYNTHETIC_PHANTOM", "REAL_ANONYMIZED_CBCT")
+DATA_KINDS = ("SYNTHETIC_PHANTOM", "REAL_ANONYMIZED_CBCT", CLINIC_DATA_KIND)
 _FIELDS_TO_ARTIFACTS = {
     "implant_pose": "implant_candidates",
     "canal_points_lps": "anatomy_canal",
@@ -144,12 +145,17 @@ def _pose(raw: Any) -> Optional[EditPose]:
     axis = _vector(p["axis_lps"])
     if not math.isclose(math.hypot(*axis), 1.0, rel_tol=1e-7):
         raise SessionStateError("Trục implant phải là vector đơn vị.")
-    return EditPose(
+    pose = EditPose(
         _vector(p["platform_lps"]), axis,
         _number(p["diameter_mm"], positive=True), _number(p["length_mm"], positive=True),
         _identifier(p["catalog_ref"]) if p["catalog_ref"] is not None else None,
         _identifier(p["graft_type"]),
     )
+    # EditPose normalizes on construction. A second normalization of an already
+    # unit vector can change its last bit and move the apex on every round trip.
+    if math.isclose(math.hypot(*axis), 1.0, rel_tol=2 * math.ulp(1.0)):
+        object.__setattr__(pose, "axis_lps", axis)
+    return pose
 
 
 def _window(raw: Any) -> WindowDraft:
@@ -177,7 +183,7 @@ def _decode_cad(raw: Any) -> CADState:
     mesh = c["registration_mesh_index"]
     if mesh is not None:
         _integer(mesh, 0)
-    if any(landmarks) and mesh is None:
+    if (any(landmarks) or matrix is not None) and mesh is None:
         raise SessionStateError("Mốc đăng ký cần tham chiếu lưới IOS.")
     windows = tuple(_window(w) for w in _sequence(c["guide_windows"]))
     if len({w.window_id for w in windows}) != len(windows):
@@ -224,6 +230,56 @@ def bundle_reference(path: Path, bundle_dir: Path) -> str:
 
 def _manifest_sha256(bundle_dir: Path) -> str:
     return hashlib.sha256((bundle_dir / "manifest.json").read_bytes()).hexdigest()
+
+
+def _bundle_root(kind: str, ref: str, case_id: str, pathway: str, path: Path) -> Path:
+    if kind != CLINIC_DATA_KIND:
+        return _bundle_path(ref, path)
+    # A clinic reference is an opaque import key. Never resolve it relative
+    # to the session or fall back to a sample when the workstation changes.
+    match = _CLINIC_KEY.fullmatch(ref) if isinstance(ref, str) and _ID.fullmatch(ref) else None
+    if (not match or case_id != "IVN-" + ref[-32:].upper()
+            or pathway != {"lower": "mandible", "upper": "maxilla"}[match[1]]):
+        raise SessionStateError("Mã ca không khớp loại dữ liệu phòng khám.")
+    root = real_bundle_dir(ref)
+    if root.resolve() != root or any((root / name).is_symlink() for name in (
+        "manifest.json", "arrays.npz", "meta.json", "seg.npz", "seg_meta.json",
+    )):
+        raise SessionStateError("Tham chiếu ca phòng khám không hợp lệ.")
+    return root
+
+
+def _clinic_actor(actor: str) -> str:
+    _identifier(actor)
+    if actor in ("system", "ai", "BAC-SI-TAI-MAY") or re.fullmatch(r"reviewer-[a-f0-9]{64}", actor):
+        return actor
+    if is_ai_actor(actor):
+        return "ai"
+    return "reviewer-" + hashlib.sha256(actor.encode("utf-8")).hexdigest()
+
+
+def _clinic_metadata(payload: dict) -> None:
+    """Keep only machine-generated strings required to replay the review graph."""
+    gate = payload["gate"]
+    for event in gate["log"]:
+        event["by"] = _clinic_actor(event["by"])
+        note = event["note"]
+        upstream = re.fullmatch(r"upstream ([a-z_]+) v[0-9]+", note)
+        if not (note == "create" or re.fullmatch(r"new version [0-9]+", note)
+                or (upstream and upstream[1] in gate["artifacts"])):
+            event["note"] = ""
+    gate["intake_block_reasons"] = ["Hồ sơ đang khóa QC tại máy."] * len(gate["intake_block_reasons"])
+    if payload["real_fdi_confirmed_by"] is not None:
+        payload["real_fdi_confirmed_by"] = _clinic_actor(payload["real_fdi_confirmed_by"])
+    pose = payload["cad"]["implant_pose"]
+    if pose:
+        if pose["graft_type"] not in ("none", "gbr", "sinus_lift_crestal", "sinus_lift_lateral"):
+            raise SessionStateError("Loại ghép không hợp lệ.")
+        if pose["catalog_ref"] is not None:
+            from .real_unlock import real_catalog_status
+
+            if pose["catalog_ref"] not in {item.ref for item in real_catalog_status()[0]}:
+                raise SessionStateError("Mã implant không thuộc catalog tại máy.")
 
 
 def _encode_gate(gate: WorkflowGate) -> dict:
@@ -309,11 +365,16 @@ def _decode(raw: Any, path: Path) -> SessionState:
         raise SessionStateError("Định dạng hoặc phiên bản phiên ca không được hỗ trợ.")
     if s["frame"] != "CBCT_LPS" or s["data_kind"] not in DATA_KINDS:
         raise SessionStateError("Hệ tọa độ hoặc loại dữ liệu không hợp lệ.")
-    _bundle_path(s["bundle_ref"], path)
     digest = s["bundle_manifest_sha256"]
     if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
         raise SessionStateError("Thiếu SHA-256 manifest của bundle.")
     gate, cad = _decode_gate(s["gate"]), _decode_cad(s["cad"])
+    _bundle_root(s["data_kind"], s["bundle_ref"], s["case_id"], gate.pathway, path)
+    if s["data_kind"] == CLINIC_DATA_KIND:
+        clean = deepcopy(s)
+        _clinic_metadata(clean)
+        if clean != s:
+            raise SessionStateError("Metadata ca phòng khám không hợp lệ.")
     if "anatomy_canal" not in gate.graph.a and (cad.canal_points_lps or cad.canal_radius_mm is not None):
         raise SessionStateError("Phiên ca này không có bước chỉnh ống thần kinh.")
     site = _fdi(s["site_fdi"])
@@ -321,7 +382,7 @@ def _decode(raw: Any, path: Path) -> SessionState:
     if actor is not None:
         _identifier(actor)
         assert_human_clinician(actor)
-        if site is None or s["data_kind"] != "REAL_ANONYMIZED_CBCT":
+        if site is None or s["data_kind"] not in ("REAL_ANONYMIZED_CBCT", CLINIC_DATA_KIND):
             raise SessionStateError("Xác nhận FDI không khớp hồ sơ.")
     return SessionState(
         _identifier(s["case_id"]), s["data_kind"], s["bundle_ref"], gate, cad,
@@ -353,16 +414,21 @@ def _content_sha256(payload: dict) -> str:
 
 
 def save_session(path: Path, state: SessionState) -> Path:
-    """Validate and atomically replace a metadata file next to its bundle."""
+    """Atomically write metadata referencing a portable bundle or a local clinic key."""
     path = Path(path)
     tmp = None
     try:
         if not path.name.endswith(SESSION_SUFFIX):
             raise SessionStateError(f"Tệp phiên cần đuôi {SESSION_SUFFIX}.")
-        digest = _manifest_sha256(_bundle_path(state.bundle_ref, path))
+        root = _bundle_root(state.data_kind, state.bundle_ref, state.case_id, state.gate.pathway, path)
+        if state.data_kind == CLINIC_DATA_KIND and path.parent.resolve().is_relative_to(root):
+            raise SessionStateError("Với loại dữ liệu phòng khám, hãy lưu phiên ngoài thư mục chứa CBCT và IOS.")
+        digest = _manifest_sha256(root)
         if state.bundle_manifest_sha256 is not None and digest != state.bundle_manifest_sha256:
             raise SessionStateError("Bundle đã thay đổi từ lần mở phiên.")
         payload = _encode(replace(state, bundle_manifest_sha256=digest))
+        if state.data_kind == CLINIC_DATA_KIND:
+            _clinic_metadata(payload)
         _decode(payload, path)
         payload["content_sha256"] = _content_sha256(payload)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
@@ -405,7 +471,7 @@ def load_session(path: Path) -> SessionState:
 def load_session_bundle(path: Path, state: SessionState) -> Any:
     """Load and verify the referenced bundle before changing the live Slicer session."""
     try:
-        root = _bundle_path(state.bundle_ref, Path(path))
+        root = _bundle_root(state.data_kind, state.bundle_ref, state.case_id, state.gate.pathway, Path(path))
         manifest_bytes = (root / "manifest.json").read_bytes()
         if hashlib.sha256(manifest_bytes).hexdigest() != state.bundle_manifest_sha256:
             raise SessionStateError("Manifest bundle đã thay đổi hoặc không khớp phiên.")
@@ -413,7 +479,7 @@ def load_session_bundle(path: Path, state: SessionState) -> Any:
             from .demo_bundle_io import load_bundle
 
             bundle = load_bundle(root)
-        elif state.data_kind == "REAL_ANONYMIZED_CBCT":
+        elif state.data_kind in ("REAL_ANONYMIZED_CBCT", CLINIC_DATA_KIND):
             from .real_sample import attach_segmentation, load_real_bundle
             from .real_segmentation import SEG_FILES, load_segmentation
 
@@ -423,6 +489,12 @@ def load_session_bundle(path: Path, state: SessionState) -> Any:
                 if not all((root / name).is_file() for name in SEG_FILES):
                     raise SessionStateError("Bundle thiếu tệp phân đoạn.")
                 bundle = attach_segmentation(bundle, load_segmentation(root))
+            if state.data_kind == CLINIC_DATA_KIND:
+                from .clinic_case_import import validate_clinic_identity
+
+                validate_clinic_identity(bundle)
+                if bundle.case_key != state.bundle_ref or _manifest_sha256(root) != state.bundle_manifest_sha256:
+                    raise SessionStateError("Ca phòng khám đã thay đổi trong khi mở phiên.")
         else:
             raise SessionStateError("Loại bundle không hợp lệ.")
         if (bundle.case_id, bundle.data_kind, bundle.pathway) != (
@@ -430,7 +502,7 @@ def load_session_bundle(path: Path, state: SessionState) -> Any:
         ):
             raise SessionStateError("Bundle không khớp mã ca, loại dữ liệu hoặc workflow.")
         mesh_index = state.cad.registration_mesh_index
-        mesh_count = len(bundle.meshes) if state.data_kind == "REAL_ANONYMIZED_CBCT" else 1
+        mesh_count = 1 if state.data_kind == "SYNTHETIC_PHANTOM" else len(bundle.meshes)
         if mesh_index is not None and mesh_index >= mesh_count:
             raise SessionStateError("Mốc đăng ký tham chiếu lưới IOS không tồn tại trong bundle.")
         return bundle
@@ -516,8 +588,11 @@ class CADCommandStack:
             return self.current
         target = replace(target, user_edited=True, requires_doctor_confirmation=True)
         if applied:
-            if self._applying:
+            if self._applying or self._gate.is_intake_blocked:
                 raise SessionStateError("Không thể thay đổi CAD trong lúc phiên đang khóa.")
+            if any(aid not in self._gate.graph.a and getattr(target, field) != getattr(old, field)
+                   for field, aid in _FIELDS_TO_ARTIFACTS.items()):
+                raise SessionStateError("Thao tác CAD không thuộc workflow của ca.")
             assert_human_clinician(actor, action="chỉnh sửa CAD")
             self._current = target
         else:
