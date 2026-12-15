@@ -189,10 +189,21 @@ def save_segmentation(
     return bound
 
 
+def _model_version(meta: Any) -> str:
+    """Fail closed on metadata without a usable model identifier (never KeyError, never trust the cache)."""
+    value = meta.get("model_version") if isinstance(meta, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise RealSampleError(
+            "Siêu dữ liệu phân đoạn thiếu hoặc sai model_version: coi cache là không hợp lệ, "
+            "cần chạy lại phân đoạn.")
+    return value
+
+
 def _legacy_cache(d: Path, meta: Dict[str, Any]):
     """Old exports lack source fields. Validate the case and recompute the cache key first."""
     from ivn.seg_runner import _load_from_cache
 
+    model_version = _model_version(meta)
     bundle = load_real_bundle(d)
     source = bundle.meta.get("dcm_sha256_16")
     if (not source or bundle.case_key != d.name or bundle.case_key not in _SUBDIR or
@@ -200,7 +211,7 @@ def _legacy_cache(d: Path, meta: Dict[str, Any]):
         raise RealSampleError("Không xác thực được ID volume cũ")
     vol, shape = _input_volume(bundle)
     cfg = SegRunnerConfig(device="cpu", backend="nnunet_cli", cache_dir=d / "seg_cache",
-                          model_version=meta["model_version"], dataset_name=SEG_DATASET)
+                          model_version=model_version, dataset_name=SEG_DATASET)
     digest = compute_volume_hash(vol, model_version=cfg.model_version)
     try:
         cached = _load_from_cache(vol, cfg, digest, "cpu", time.perf_counter(), legacy=True)
@@ -227,6 +238,7 @@ def load_segmentation(
     meta = json.loads(payload["seg_meta.json"])
     if meta.get("review_status") != "draft_ai":
         raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")
+    _model_version(meta)
     source_fields = set(identity) | {"mask_sha256", "input_sha256"}
     cached = None
     if "seg_input_sha256" not in man and source_fields.isdisjoint(meta):

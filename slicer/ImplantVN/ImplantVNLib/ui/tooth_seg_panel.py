@@ -131,6 +131,8 @@ class ToothSegPanel:
 
     def _sync(self):
         node = self.seeds.currentNode()
+        if node is not None and node.GetScene() is None:
+            node = None  # node left the scene: never touch its control points
         count = node.GetNumberOfDefinedControlPoints() if node is not None else 0
         editable = node is None or node is self._owned_seeds
         info = f"1 mốc đích · {count - 1} mốc răng kề" if count else "Chưa có mốc đích"

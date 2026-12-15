@@ -81,6 +81,7 @@ class SinusPanel:
             import ctk
         except ImportError:  # standalone Qt
             self._draft = qt.QGroupBox(title)
+            self._set_draft_collapsed(True)
         else:
             self._draft = ctk.ctkCollapsibleButton()
             self._draft.text = title
@@ -164,9 +165,19 @@ class SinusPanel:
         self._invalidate()
         direction = self._points.get("direction")
         if direction is not None and direction.GetScene() is not None:
-            direction.SetDisplayVisibility(not self._draft.collapsed)
-            if self._draft.collapsed:
+            direction.SetDisplayVisibility(not self._draft_collapsed())
+            if self._draft_collapsed():
                 self._stop_placement(direction)
+
+    def _draft_collapsed(self) -> bool:
+        # Standalone QGroupBox has no `collapsed`: treat it as collapsed (drafts hidden).
+        return bool(getattr(self._draft, "collapsed", True))
+
+    def _set_draft_collapsed(self, value: bool) -> None:
+        try:
+            self._draft.collapsed = value
+        except AttributeError:
+            pass
 
     @staticmethod
     def _stop_placement(node: Any) -> None:
@@ -202,7 +213,7 @@ class SinusPanel:
             self._observers.append((node, node.AddObserver(event, self._invalidate)))
 
     def _reset_fields(self) -> None:
-        self._draft.collapsed = True
+        self._set_draft_collapsed(True)
         for field in self._case_fields:
             field.clear()
         self._approach.setCurrentIndex(0)
@@ -261,7 +272,7 @@ class SinusPanel:
             for kind, node in self._points.items():
                 if node.GetScene() is not None:
                     self._watch_point(node)
-                    node.SetDisplayVisibility(kind != "direction" or not self._draft.collapsed)
+                    node.SetDisplayVisibility(kind != "direction" or not self._draft_collapsed())
             self._active = True
         if volume_changed or implant_key != self._implant_key:
             self._coronal_offset.clear()
@@ -416,11 +427,13 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
 
     def get_bone() -> LabelMap | None:
         bundle = session.demo_bundle
+        if bundle is None:
+            return None
         if session.is_real_case():
             key = "mandible" if bundle.pathway == "mandible" else "maxilla_skull"
             data = (bundle.masks or {}).get(key)
             return None if data is None else LabelMap(data, bundle.volume_affine_lps)
-        mask = bundle.masks.get("bone")
+        mask = (getattr(bundle, "masks", None) or {}).get("bone")
         return None if mask is None else LabelMap(mask.data, mask.affine_ijk_to_lps)
 
     return attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
