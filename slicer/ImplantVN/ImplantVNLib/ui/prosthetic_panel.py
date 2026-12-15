@@ -6,6 +6,7 @@ Khe xi măng và đường kính kênh vít bắt buộc nhập (không có mặ
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, List, Optional
 
 try:
@@ -23,6 +24,8 @@ from ..logic.prosthetic_step import (
     ProstheticStepPresenter,
     axis_from_points,
     draft_tibase_inputs,
+    draft_print_model,
+    solve_draft_crown,
     extract_mesh_from_model_node,
     extract_points_from_markups,
     publish_mesh,
@@ -48,6 +51,11 @@ class ProstheticPanel:
         self._inputs = self._input_key()
         self._ios_observers: list = []
         self._tibase_node: Any = None
+        self._draft_nodes = {}
+        self._print_future = None
+        self._print_timer = None
+        self._worker = None
+        self.last_print = self.last_collision = None
         self.presenter = ProstheticStepPresenter()
         self.widget: Any = None
         self.combos: dict = {}
@@ -151,8 +159,175 @@ class ProstheticPanel:
         self.report_text.setReadOnly(True)
         self.report_text.setMinimumHeight(140)
         lay.addWidget(self.report_text)
+        self._build_drafts(lay)
         self.widget = box
         self.refresh()
+
+    def _build_drafts(self, layout):
+        import ctk
+        from ..logic.demo_case import DEMO_CROWN_BUCCOLINGUAL_MM, DEMO_CROWN_MESIODISTAL_MM
+
+        self.draft_box = ctk.ctkCollapsibleButton()
+        self.draft_box.text = "Hình thái mão, giải va chạm & Mẫu in 3D · NHÁP"
+        self.draft_box.collapsed = True
+        layout.addWidget(self.draft_box)
+        form = qt.QFormLayout(self.draft_box)
+        note = qt.QLabel("ESTIMATED · Mão, hai răng bên và đối khớp đều là mẫu minh họa. "
+                         "Khe âm mô phỏng xuyên lấn. Cần bác sĩ xác nhận.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        self.shape_combo = qt.QComboBox()
+        for label, key in (("Hình vuông", "square"), ("Hình bầu dục", "oval"), ("Tam giác", "triangle")):
+            self.shape_combo.addItem(label, key)
+        form.addRow("Hình thái minh họa", self.shape_combo)
+        self.md_spin = self._spin(1, 20, 0.1, DEMO_CROWN_MESIODISTAL_MM)
+        self.bl_spin = self._spin(2.7, 25, 0.1, DEMO_CROWN_BUCCOLINGUAL_MM)
+        self.height_spin = self._spin(3, 25, 0.1, 8)
+        self.proximal_spin = self._spin(-1, 5, 0.005, 0.25)
+        self.gap_spin = self._spin(-1, 5, 0.005, -0.02)
+        form.addRow("Gần – xa (M-D)", self.md_spin)
+        form.addRow("Ngoài – trong (B-L)", self.bl_spin)
+        form.addRow("Chiều cao", self.height_spin)
+        form.addRow("Khe hai bên minh họa", self.proximal_spin)
+        form.addRow("Khe đối khớp minh họa", self.gap_spin)
+        self.collision_btn = qt.QPushButton("Kiểm & giải va chạm mão đơn")
+        self.collision_btn.clicked.connect(lambda _c=False: self._run(self._on_collision))
+        form.addRow(self.collision_btn)
+        self.collision_label = qt.QLabel("")
+        self.collision_label.setWordWrap(True)
+        form.addRow(self.collision_label)
+        self.shape_combo.connect("currentIndexChanged(int)", self._drop_crown)
+        for spin in (self.md_spin, self.bl_spin, self.height_spin, self.gap_spin, self.proximal_spin, self.min_thk_spin):
+            spin.connect("valueChanged(double)", self._drop_crown)
+        self.wall_spin = self._spin(0., 10., 0.1, 0.)
+        self.wall_spin.connect("valueChanged(double)", self._drop_print)
+        form.addRow("Thành mẫu in (bắt buộc)", self.wall_spin)
+        self.print_btn = qt.QPushButton("Làm rỗng mẫu in & QC")
+        self.print_btn.clicked.connect(lambda _c=False: self._run(self._on_print))
+        form.addRow(self.print_btn)
+        self.print_label = qt.QLabel("")
+        self.print_label.setWordWrap(True)
+        form.addRow(self.print_label)
+        self._print_timer = qt.QTimer(self.draft_box)
+        self._print_timer.setInterval(150)
+        self._print_timer.timeout.connect(self._finish_print)
+
+    def _registered_mesh(self):
+        from ..logic.guide_export_step import mesh_from_model_node
+
+        self.refresh()
+        model = self._ios_provider() if self._ios_provider else None
+        if self.session.current_step != 6 or registered_ios_key(model) is None or model.GetScene() is None:
+            raise ProstheticStepError("Cần ghép IOS–CBCT ở Bước 4 trước khi tạo nháp")
+        self._watch_ios()
+        return mesh_from_model_node(model)
+
+    def _publish_draft(self, key, v, f, color):
+        from ivn.frames import lps_to_ras_points
+        from vtkmodules.util.numpy_support import numpy_to_vtk
+
+        # Keep the exact double-precision coordinates that passed QC.
+        points = numpy_to_vtk(lps_to_ras_points(v), deep=True)
+        node = publish_mesh(v, f, name=f"ImplantVN_{key}_DRAFT", color_rgb=color)
+        self._draft_nodes[key] = node
+        try:
+            node.SetSaveWithScene(False)
+            node.GetPolyData().GetPoints().SetData(points)
+            node.GetPolyData().Modified()
+            node.SetAttribute("ImplantVN.Provenance", "ESTIMATED · NHÁP · cần bác sĩ xác nhận")
+            display = node.GetDisplayNode()
+            if display is not None:
+                display.SetSaveWithScene(False)
+        except Exception:
+            self._remove_draft(key)
+            raise
+
+    def _on_collision(self):
+        self._drop_crown()
+        v, _ = self._registered_mesh()
+        pose = self.session.current_real_pose()
+        if pose is None:
+            raise ProstheticStepError("Đặt vị trí implant ở Bước 7 trước khi tạo mão")
+        site = self.session.real_fdi_confirmed or (46 if self.session.demo_bundle.pathway == "mandible" else 16)
+        result = solve_draft_crown(
+            pose, v, site_fdi=site, shape=self.shape_combo.currentData,
+            md_mm=self.md_spin.value, bl_mm=self.bl_spin.value, height_mm=self.height_spin.value,
+            opposing_gap_mm=self.gap_spin.value, proximal_gap_mm=self.proximal_spin.value,
+            min_wall_mm=self.min_thk_spin.value)
+        self._publish_draft("CrownContact", result.crown_vertices, result.crown_faces, _COLOR_CROWN)
+        self.last_collision = result
+        qc = result.qc_reports["collision"]
+        self.collision_label.setText(
+            f"ESTIMATED · {self.shape_combo.currentText} · {len(qc['modes'])} bước · "
+            f"dịch {qc['translation_mm']:.3f} mm · co M-D {100 * qc['shrink_fraction']:.2f}%. "
+            "Khe minh họa gần / xa / đối khớp "
+            f"{result.mesial_contact.min_signed_distance_mm:.3f} / "
+            f"{result.distal_contact.min_signed_distance_mm:.3f} / "
+            f"{result.occlusal_contact.min_signed_distance_mm:.3f} mm.")
+        self._show("Mão minh họa · ESTIMATED · không đánh giá khớp cắn thật.", _WARN_STYLE)
+
+    def _on_print(self):
+        self._drop_print()
+        if self.wall_spin.value <= 0:
+            raise ProstheticStepError("Nhập bề dày thành mẫu in lớn hơn 0")
+        v, f = self._registered_mesh()
+        if self._worker is None:
+            self._worker = ThreadPoolExecutor(max_workers=1)
+        # Worker receives independent NumPy arrays only. Publication is on Qt.
+        self._print_future = self._worker.submit(draft_print_model, v.copy(), f.copy(), self.wall_spin.value)
+        self.print_btn.enabled = False
+        self.print_label.setText("Đang làm rỗng IOS và kiểm toàn bộ lưới…")
+        self._print_timer.start()
+
+    def _finish_print(self):
+        future = self._print_future
+        if future is None or not future.done():
+            return
+        self._drop_print()
+        if self.session.current_step != 6 or self._input_key() != self._inputs:
+            return
+        try:
+            model = future.result()
+            self._publish_draft("PrintModel", model.vertices_lps, model.faces, (0.35, 0.76, 0.94))
+        except Exception as exc:
+            self._drop_print()
+            self._show(f"Từ chối mẫu in · {exc}", _ERR_STYLE)
+            return
+        self.last_print = model
+        t = model.topology
+        self.print_label.setText(
+            f"ESTIMATED · Euler {t.euler_characteristic} · {t.n_components} mảnh · "
+            f"{model.self_intersections} tự giao · {t.surface_area:.1f} mm² · {t.signed_volume:.1f} mm³. "
+            f"Thành yêu cầu {model.wall_mm:.2f} mm, nhỏ nhất lấy mẫu {model.min_wall_mm:.3f} mm. "
+            f"Lỗ thoát Ø{2*model.drain_radius_mm:.2f} mm. Đã bỏ {model.removed_scan_faces} mặt IOS, "
+            "chiếu mặt nhai và lấp vùng lẹm. Chỉ xem nháp.")
+        warning = "Thành lấy mẫu mỏng hơn yêu cầu. " if model.min_wall_mm < model.wall_mm else ""
+        self._show(warning + "Mẫu in · ESTIMATED · cần bác sĩ xác nhận.", _WARN_STYLE)
+
+    def _remove_draft(self, key):
+        node = self._draft_nodes.pop(key, None)
+        if node is not None and node.GetScene() is not None:
+            scene, display = node.GetScene(), node.GetDisplayNode()
+            scene.RemoveNode(node)
+            if display is not None and display.GetScene() is not None:
+                scene.RemoveNode(display)
+
+    def _drop_crown(self, *_args):
+        self._remove_draft("CrownContact")
+        self.last_collision = None
+        if self._print_timer is not None:
+            self.collision_label.clear()
+
+    def _drop_print(self, *_args):
+        if self._print_timer is not None:
+            self._print_timer.stop()
+            self.print_btn.enabled = True
+            self.print_label.clear()
+        if self._print_future is not None:
+            self._print_future.cancel()
+            self._print_future = None
+        self._remove_draft("PrintModel")
+        self.last_print = None
 
     # --- hành động ---
     def _selected(self, label: str) -> Any:
@@ -244,11 +419,8 @@ class ProstheticPanel:
         self.report_text.setPlainText("\n".join(self.presenter.status_lines_vi()))
 
     def _input_key(self) -> tuple:
-        # Trong kiểm định, cả margin, đáy mão và Ti-base đều dùng model và
-        # markups chọn tay. Chỉ nháp demo phụ thuộc pose, FDI và IOS tự ghép.
+        # Các bản nháp mới phụ thuộc IOS cả trong chế độ kiểm định.
         key = (id(self.session.demo_bundle), self.session.demo_mode)
-        if not self.session.demo_mode:
-            return key
         model = self._ios_provider() if self._ios_provider else None
         return key + (self.session.current_real_pose(), self.session.real_fdi_confirmed, registered_ios_key(model))
 
@@ -269,6 +441,11 @@ class ProstheticPanel:
         self._ios_observers.clear()
 
     def dispose(self) -> None:
+        self._drop_crown()
+        self._drop_print()
+        if self._worker is not None:
+            self._worker.shutdown(wait=False, cancel_futures=True)
+            self._worker = None
         self._unwatch_ios()
         for node in self._nodes + [self._tibase_node]:
             if node is not None and node.GetScene() is not None:
@@ -284,6 +461,11 @@ class ProstheticPanel:
         if self._inputs != inputs:
             self._inputs = inputs
             self.dispose()
+        if self.session.current_step != 6 and (self._draft_nodes or self._print_future is not None):
+            self._drop_crown()
+            self._drop_print()
+            if self._tibase_node is None:
+                self._unwatch_ios()
         if self.widget is not None:
             self._auto_note.setVisible(self.session.demo_mode and self.session.is_real_case())
         if self.report_text is not None:
