@@ -181,44 +181,53 @@ class ImplantEditPanel:
         if self._has_slicer():
             import ctk
 
-            self.multi_box = ctk.ctkCollapsibleButton()
-            self.multi_box.text = "Đa-Implant & Cầu"
-            self.multi_box.collapsed = True
-            self.multi_layout = qt.QVBoxLayout(self.multi_box)
-            self.multi_box.toggled.connect(self._refresh_multi)
-            lay.addWidget(self.multi_box)
+            multi_box = self.multi_box = ctk.ctkCollapsibleButton()
+            multi_box.text = "Đa-Implant & Cầu"
+            multi_box.collapsed = True
+            self.multi_layout = qt.QVBoxLayout(multi_box)
+            multi_box.toggled.connect(self._refresh_multi)
+            lay.addWidget(multi_box)
         self.widget = box
 
-    def _close_multi(self):
-        panel, self.multi_panel = self.multi_panel, None
-        if self.multi_box is not None:
-            self.multi_box.collapsed = True
+    def _drop_multi(self):
+        panel = getattr(self, "multi_panel", None)
+        box = getattr(self, "multi_box", None)
+        # Collapsing the drawer can synchronously trigger _refresh_multi.
+        self.multi_panel = None
+        if box is not None:
+            box.collapsed = True
         if panel is not None:
-            self.multi_layout.removeWidget(panel.widget)
+            layout = getattr(self, "multi_layout", None)
+            if layout is not None:
+                layout.removeWidget(panel.widget)
             panel.dispose()
 
+    _close_multi = _drop_multi
+
     def _refresh_multi(self, *_):
-        if self.multi_box is None:
+        box = getattr(self, "multi_box", None)
+        if box is None:
             return
         allowed = (self.editor is not None and self.session.current_step == 7
                    and self._handles_allowed(self.editor) and not self.session.gate.is_intake_blocked)
-        self.multi_box.setEnabled(allowed)
-        if not allowed or (self.multi_panel is not None and not self.multi_panel.same_context()):
+        box.setEnabled(allowed)
+        panel = getattr(self, "multi_panel", None)
+        if not allowed or (panel is not None and not panel.same_context()):
             self._close_multi()
             return
-        if self.multi_box.collapsed:
-            if self.multi_panel is not None:
-                self.multi_panel.show_drafts(False)
+        if box.collapsed:
+            if panel is not None:
+                panel.show_drafts(False)
             return
-        if self.multi_panel is None:
+        if panel is None:
             from .multi_implant_panel import MultiImplantPanel
 
-            self.multi_panel = MultiImplantPanel(self)
-            self.multi_layout.addWidget(self.multi_panel.widget)
-        elif self.multi_panel.primary_pose != self.editor.current_pose:
-            self.multi_panel.primary_pose = self.editor.current_pose
-            self.multi_panel.invalidate()
-        self.multi_panel.show_drafts(True)
+            panel = self.multi_panel = MultiImplantPanel(self)
+            self.multi_layout.addWidget(panel.widget)
+        elif panel.primary_pose != self.editor.current_pose:
+            panel.primary_pose = self.editor.current_pose
+            panel.invalidate()
+        panel.show_drafts(True)
 
     # --- editor ---------------------------------------------------------
     def _ensure_editor(self) -> Optional[PlacementEditor]:
@@ -335,12 +344,16 @@ class ImplantEditPanel:
     def _clear_autoplan(self) -> None:
         # Chairside calls this hook before loading another case, while the old
         # editor and bundle can still be current during a nested event loop.
-        if self.multi_panel is not None:
-            self.multi_panel.invalidate()
-        self._autoplan_cancel.set()
+        panel = getattr(self, "multi_panel", None)
+        if panel is not None:
+            panel.invalidate()
+        cancel = getattr(self, "_autoplan_cancel", None)
+        if cancel is not None:
+            cancel.set()
         self._autoplan_key = None
-        if self.autoplan_label is not None:
-            self.autoplan_label.setText("")
+        label = getattr(self, "autoplan_label", None)
+        if label is not None:
+            label.setText("")
 
     def dispose(self) -> None:
         self._drop_editor()
@@ -390,13 +403,16 @@ class ImplantEditPanel:
         self.autoplan_label.setText("VNS · ESTIMATED · An toàn UNKNOWN\n" + text)
 
     def _on_handles_toggled(self, checked: bool) -> None:
-        if self.multi_panel is not None and self.multi_panel.active():
-            self.multi_panel._handles(self.multi_panel.listing.currentRow)
-        elif self.editor is not None and self.editor.scene is not None:
-            self.editor.scene.set_handles_visible(bool(checked) and self._handles_allowed(self.editor))
+        panel = getattr(self, "multi_panel", None)
+        if panel is not None and getattr(self, "multi_box", None) is not None and panel.active():
+            panel._handles(panel.listing.currentRow)
+            return
+        editor = getattr(self, "editor", None)
+        if editor is not None and editor.scene is not None:
+            editor.scene.set_handles_visible(bool(checked) and self._handles_allowed(editor))
 
     def _on_editor_change(self) -> None:
-        editor = self.editor
+        editor = getattr(self, "editor", None)
         if editor is None or self._bundle_ref is not self.session.demo_bundle:
             return
         if editor.preview_only:
@@ -404,8 +420,8 @@ class ImplantEditPanel:
             if not self.session.demo_mode or self.session.real_seed is not None:
                 return
             self.session.draft_implant_pose = editor.current_pose
-        elif self.multi_panel is not None:
-            self.multi_panel.invalidate()
+        elif (panel := getattr(self, "multi_panel", None)) is not None:
+            panel.invalidate()
         self._shell_refresh()
         self.refresh()
 
@@ -419,7 +435,7 @@ class ImplantEditPanel:
 
     # --- đồng bộ UI -----------------------------------------------------
     def refresh(self) -> None:
-        if not _HAS_QT or self.widget is None:
+        if not _HAS_QT or getattr(self, "widget", None) is None:
             return
         editor = self._ensure_editor()
         self._refresh_multi()
