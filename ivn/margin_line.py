@@ -1470,17 +1470,21 @@ def _opposite_pairs(p: np.ndarray, axis: np.ndarray) -> Tuple[np.ndarray, int]:
     opposite = np.roll(p, -half, axis=0)
     if len(p) % 2:
         opposite = 0.5 * opposite + 0.5 * np.roll(opposite, -1, axis=0)
-    heights = ((p - p[0]) + (opposite - p[0])) @ axis
-    # CAD 1800cab60 retains the first equal minimum. A common rigid rotation
-    # can mix roundoff from all three coordinates, even after rotating
-    # back to a coordinate axis. Bound the projection error by the input
-    # norms, without a geometric tolerance in mm.
+    # Center at the intrinsic loop centroid and scale the tie bound solely by
+    # the intrinsic radius max |p - centroid| so SE(3) translations (0..1000 mm)
+    # and rigid rotation roundtrips preserve exact height ties (CAD 1800cab60)
+    # while keeping genuine non-ties (e.g. 1e-9 mm) strictly separated.
+    centroid = p.mean(axis=0)
+    rel = p - centroid
+    opp_rel = np.roll(rel, -half, axis=0)
+    if len(p) % 2:
+        opp_rel = 0.5 * (opp_rel + np.roll(opp_rel, -1, axis=0))
+    heights = (rel + opp_rel) @ axis
     low = int(np.argmin(heights))
-    u = np.finfo(float).eps / 2
-    gamma = (7 * u) / (1 - 7 * u)
-    norms = np.linalg.norm(p, axis=1)
-    error = gamma * (norms + np.linalg.norm(opposite, axis=1) + 2 * norms[0])
-    low = int(np.flatnonzero(heights - error <= heights[low] + error[low])[0])
+    u = np.finfo(float).eps / 2.0
+    radius = float(np.linalg.norm(rel, axis=1).max())
+    tol = (16384.0 * u) * radius
+    low = int(np.flatnonzero(heights <= heights[low] + tol)[0])
     return opposite, low
 
 

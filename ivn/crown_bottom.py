@@ -320,6 +320,556 @@ def _ks_updates(V: np.ndarray, F: np.ndarray, d: np.ndarray, tri_mask: np.ndarra
     return out
 
 
+def _build_intrinsic_mesh(v: np.ndarray, f: np.ndarray) -> Dict[str, Any]:
+    """Dựng hệ tọa độ phẳng nội tại 2D cho từng tam giác và ánh xạ trải phẳng qua cạnh chung.
+    Chỉ phụ thuộc độ dài cạnh / tích có hướng nội tại, bất biến dưới mọi phép gấp đẳng cự 3D."""
+    m = len(f)
+    n_verts = len(v)
+    v0, v1, v2 = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+    e01 = v1 - v0
+    l01 = np.linalg.norm(e01, axis=1)
+    e02 = v2 - v0
+    x2 = np.einsum("ij,ij->i", e02, e01) / l01
+    y2 = np.linalg.norm(np.cross(e02, e01), axis=1) / l01
+    P = np.zeros((m, 3, 2), dtype=np.float64)
+    P[:, 1, 0] = l01
+    P[:, 2, 0] = x2
+    P[:, 2, 1] = y2
+
+    he_a = np.tile(np.array([0, 1, 2], dtype=np.int64), m)
+    he_b = np.tile(np.array([1, 2, 0], dtype=np.int64), m)
+    he_c = np.tile(np.array([2, 0, 1], dtype=np.int64), m)
+    he_t = np.repeat(np.arange(m, dtype=np.int64), 3)
+
+    Pa = P[he_t, he_a]
+    Pb = P[he_t, he_b]
+    Pc = P[he_t, he_c]
+    dP = Pb - Pa
+    he_len = np.linalg.norm(dP, axis=1)
+    he_e = dP / he_len[:, None]
+    he_mout = np.column_stack((he_e[:, 1], -he_e[:, 0]))
+    he_min = -he_mout
+
+    gu = f[he_t, he_a]
+    gw = f[he_t, he_b]
+    lo = np.minimum(gu, gw)
+    hi = np.maximum(gu, gw)
+    keys = lo * np.int64(n_verts) + hi
+    order = np.argsort(keys, kind="stable")
+    sk = keys[order]
+    starts = np.flatnonzero(np.r_[True, sk[1:] != sk[:-1], True])
+    counts = np.diff(starts)
+
+    src_list, dst_list, same_dir_list = [], [], []
+    g2 = starts[:-1][counts == 2]
+    if len(g2):
+        h1 = order[g2]
+        h2 = order[g2 + 1]
+        sd = gu[h1] == gu[h2]
+        src_list.append(np.r_[h1, h2])
+        dst_list.append(np.r_[h2, h1])
+        same_dir_list.append(np.r_[sd, sd])
+    g_many = np.flatnonzero(counts > 2)
+    for gi in g_many:
+        grp = order[starts[gi]:starts[gi + 1]]
+        for i in range(len(grp)):
+            for j in range(len(grp)):
+                if i != j:
+                    src_list.append(np.array([grp[i]], dtype=np.int64))
+                    dst_list.append(np.array([grp[j]], dtype=np.int64))
+                    same_dir_list.append(np.array([gu[grp[i]] == gu[grp[j]]], dtype=bool))
+
+    if src_list:
+        tr_src = np.concatenate(src_list)
+        tr_dst = np.concatenate(dst_list)
+        tr_same = np.concatenate(same_dir_list)
+    else:
+        tr_src = np.empty(0, dtype=np.int64)
+        tr_dst = np.empty(0, dtype=np.int64)
+        tr_same = np.empty(0, dtype=bool)
+
+    t_ord = np.argsort(tr_src, kind="stable")
+    tr_src = tr_src[t_ord]
+    tr_dst = tr_dst[t_ord]
+    tr_same = tr_same[t_ord]
+    tr_ptr = np.r_[0, np.cumsum(np.bincount(tr_src, minlength=3 * m))]
+
+    v_ang = np.zeros(n_verts, dtype=np.float64)
+    for r in range(3):
+        a2 = P[:, r]
+        b2 = P[:, (r + 1) % 3] - a2
+        c2 = P[:, (r + 2) % 3] - a2
+        cr = b2[:, 0] * c2[:, 1] - b2[:, 1] * c2[:, 0]
+        dt = b2[:, 0] * c2[:, 0] + b2[:, 1] * c2[:, 1]
+        v_ang += np.bincount(f[:, r], weights=np.arctan2(cr, dt), minlength=n_verts)
+    is_bnd = np.zeros(n_verts, dtype=bool)
+    g1 = order[starts[:-1][counts == 1]]
+    if len(g1):
+        is_bnd[gu[g1]] = True
+        is_bnd[gw[g1]] = True
+    is_nonman = np.zeros(n_verts, dtype=bool)
+    if len(g_many):
+        for gi in g_many:
+            grp = order[starts[gi]:starts[gi + 1]]
+            is_nonman[gu[grp]] = True
+            is_nonman[gw[grp]] = True
+    is_saddle = is_nonman | ((~is_bnd) & (v_ang > 2.0 * math.pi + 1e-12)) | (is_bnd & (v_ang > math.pi + 1e-12))
+
+    return {
+        "P": P, "Pa": Pa, "Pb": Pb, "Pc": Pc,
+        "he_t": he_t, "he_c": he_c, "he_u": gu, "he_w": gw,
+        "he_len": he_len, "he_e": he_e, "he_mout": he_mout, "he_min": he_min,
+        "tr_dst": tr_dst, "tr_same": tr_same, "tr_ptr": tr_ptr,
+        "is_saddle": is_saddle,
+    }
+
+
+def _unfold_2d(mesh: Dict[str, Any], src_he: np.ndarray, dst_he: np.ndarray,
+               same_dir: np.ndarray, pts: np.ndarray, vecs: Optional[np.ndarray] = None):
+    U1 = mesh["Pa"][src_he]
+    e1 = mesh["he_e"][src_he]
+    m1 = mesh["he_mout"][src_he]
+    U2 = np.where(same_dir[:, None], mesh["Pa"][dst_he], mesh["Pb"][dst_he])
+    e2 = np.where(same_dir[:, None], mesh["he_e"][dst_he], -mesh["he_e"][dst_he])
+    m2 = mesh["he_min"][dst_he]
+    rel = pts - U1
+    alpha = np.einsum("ij,ij->i", rel, e1)
+    beta = np.einsum("ij,ij->i", rel, m1)
+    pts2 = U2 + alpha[:, None] * e2 + beta[:, None] * m2
+    if vecs is None:
+        return pts2
+    va = np.einsum("ij,ij->i", vecs, e1)
+    vb = np.einsum("ij,ij->i", vecs, m1)
+    return pts2, va[:, None] * e2 + vb[:, None] * m2
+
+
+def _expand_he_transitions(mesh: Dict[str, Any], exit_he: np.ndarray):
+    ptr = mesh["tr_ptr"]
+    cnt = ptr[exit_he + 1] - ptr[exit_he]
+    keep = cnt > 0
+    if not np.any(keep):
+        return (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64), np.empty(0, dtype=bool))
+    k_idx = np.flatnonzero(keep)
+    c_keep = cnt[k_idx]
+    if np.all(c_keep == 1):
+        tr_idx = ptr[exit_he[k_idx]]
+        return k_idx, exit_he[k_idx], mesh["tr_dst"][tr_idx], mesh["tr_same"][tr_idx]
+    row_idx = np.repeat(k_idx, c_keep)
+    starts = ptr[exit_he[k_idx]]
+    offsets = np.arange(int(c_keep.sum()), dtype=np.int64) - np.repeat(np.cumsum(c_keep) - c_keep, c_keep)
+    tr_idx = np.repeat(starts, c_keep) + offsets
+    return row_idx, exit_he[row_idx], mesh["tr_dst"][tr_idx], mesh["tr_same"][tr_idx]
+
+
+def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarray,
+                               corner_best_d: np.ndarray, corner_best_dir: np.ndarray,
+                               seed_he_mask: np.ndarray, cutoff_mm: float, max_hops: int) -> None:
+    init_he = np.flatnonzero(seed_he_mask)
+    if len(init_he) == 0:
+        return
+    cur_he = init_he
+    U = mesh["Pa"][cur_he].copy()
+    t_vec = mesh["he_e"][cur_he].copy()
+    n_vec = mesh["he_min"][cur_he].copy()
+    tau0 = np.zeros(len(cur_he), dtype=np.float64)
+    tau1 = mesh["he_len"][cur_he].copy()
+    eps = _KS_TOL
+
+    for _ in range(max_hops):
+        if len(cur_he) == 0:
+            return
+        Pc = mesh["Pc"][cur_he]
+        vc = mesh["he_c"][cur_he]
+        tc = mesh["he_t"][cur_he]
+        gid_c = f[tc, vc]
+        rel_c = Pc - U
+        tau_c = np.einsum("ij,ij->i", rel_c, t_vec)
+        s_c = np.einsum("ij,ij->i", rel_c, n_vec)
+        in_beam = (s_c >= -eps) & (tau_c >= tau0 - eps) & (tau_c <= tau1 + eps)
+        hit = in_beam & (s_c <= cutoff_mm + eps)
+        if np.any(hit):
+            cand_c = np.maximum(s_c[hit], 0.0)
+            np.minimum.at(d, gid_c[hit], cand_c)
+            h_idx = cur_he[hit]
+            ord_h = np.argsort(-cand_c)
+            hi_s, cc_s, nv_s = h_idx[ord_h], cand_c[ord_h], n_vec[hit][ord_h]
+            _, uniq_asc = np.unique(hi_s[::-1], return_index=True)
+            win_pos = len(hi_s) - 1 - uniq_asc
+            hi_u, cc_u, nv_u = hi_s[win_pos], cc_s[win_pos], nv_s[win_pos]
+            imp = cc_u < corner_best_d[hi_u] - 1e-13
+            if np.any(imp):
+                corner_best_d[hi_u[imp]] = cc_u[imp]
+                corner_best_dir[hi_u[imp]] = nv_u[imp]
+
+        straddle = (tau0 < tau_c - 1e-13) & (tau1 > tau_c + 1e-13) & (s_c > corner_best_d[cur_he] + eps)
+        if np.any(straddle):
+            bd = corner_best_dir[cur_he[straddle]]
+            nv = n_vec[straddle]
+            cross_bn = bd[:, 0] * nv[:, 1] - bd[:, 1] * nv[:, 0]
+            Pb_s = mesh["Pb"][cur_he[straddle]]
+            tau_b = np.einsum("ij,ij->i", Pb_s - U[straddle], t_vec[straddle])
+            tc_s = tau_c[straddle]
+            t0_s = tau0[straddle].copy()
+            t1_s = tau1[straddle].copy()
+            pb_hi = tau_b >= tc_s
+            keep_pb = cross_bn > 1e-14
+            keep_pa = cross_bn < -1e-14
+            t0_s = np.where(keep_pb & pb_hi, np.maximum(t0_s, tc_s), t0_s)
+            t1_s = np.where(keep_pb & (~pb_hi), np.minimum(t1_s, tc_s), t1_s)
+            t0_s = np.where(keep_pa & (~pb_hi), np.maximum(t0_s, tc_s), t0_s)
+            t1_s = np.where(keep_pa & pb_hi, np.minimum(t1_s, tc_s), t1_s)
+            t1_s = np.where(~(keep_pb | keep_pa), t0_s - 1.0, t1_s)
+            tau0[straddle] = t0_s
+            tau1[straddle] = t1_s
+
+        r = cur_he - 3 * tc
+        next_hes, next_U, next_t, next_n, next_t0, next_t1 = [], [], [], [], [], []
+        for dr in (1, 2):
+            ex_he = 3 * tc + (r + dr) % 3
+            Ea = mesh["Pa"][ex_he]
+            Eb = mesh["Pb"][ex_he]
+            going_out = np.einsum("ij,ij->i", n_vec, mesh["he_mout"][ex_he]) > 1e-13
+            if not np.any(going_out):
+                continue
+            ta = np.einsum("ij,ij->i", Ea - U, t_vec)
+            tb = np.einsum("ij,ij->i", Eb - U, t_vec)
+            sa = np.einsum("ij,ij->i", Ea - U, n_vec)
+            sb = np.einsum("ij,ij->i", Eb - U, n_vec)
+            lo_t = np.maximum(tau0, np.minimum(ta, tb))
+            hi_t = np.minimum(tau1, np.maximum(ta, tb))
+            valid = going_out & (hi_t >= lo_t + 1e-13) & (np.minimum(sa, sb) <= cutoff_mm)
+            if not np.any(valid):
+                continue
+            idx_v = np.flatnonzero(valid)
+            ta_v, dt_v, sa_v, ds_v = ta[idx_v], (tb - ta)[idx_v], sa[idx_v], (sb - sa)[idx_v]
+            lt_v, ht_v = lo_t[idx_v], hi_t[idx_v]
+            safe_dt = np.where(np.abs(dt_v) > 1e-15, dt_v, 1.0)
+            lam0 = np.clip((lt_v - ta_v) / safe_dt, 0.0, 1.0)
+            lam1 = np.clip((ht_v - ta_v) / safe_dt, 0.0, 1.0)
+            s_min = np.minimum(sa_v + lam0 * ds_v, sa_v + lam1 * ds_v)
+            keep_s = s_min <= cutoff_mm + eps
+            if not np.any(keep_s):
+                continue
+            idx_v = idx_v[keep_s]
+            row_i, src_h, dst_h, same_d = _expand_he_transitions(mesh, ex_he[idx_v])
+            if len(row_i) == 0:
+                continue
+            sel = idx_v[row_i]
+            U2, tv2 = _unfold_2d(mesh, src_h, dst_h, same_d, U[sel], t_vec[sel])
+            _, nv2 = _unfold_2d(mesh, src_h, dst_h, same_d, U[sel], n_vec[sel])
+            next_hes.append(dst_h)
+            next_U.append(U2)
+            next_t.append(tv2)
+            next_n.append(nv2)
+            next_t0.append(lo_t[sel])
+            next_t1.append(hi_t[sel])
+        if not next_hes:
+            return
+        cur_he = np.concatenate(next_hes)
+        U = np.concatenate(next_U)
+        t_vec = np.concatenate(next_t)
+        n_vec = np.concatenate(next_n)
+        tau0 = np.concatenate(next_t0)
+        tau1 = np.concatenate(next_t1)
+    raise CrownBottomError(f"trải phẳng dải trắc địa không hội tụ sau {max_hops} bước")
+
+
+def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray, d: np.ndarray,
+                               corner_best_d: np.ndarray, corner_best_dir: np.ndarray,
+                               source_verts: np.ndarray, cutoff_mm: float, max_hops: int,
+                               seed_he_mask: Optional[np.ndarray] = None) -> None:
+    if len(source_verts) == 0:
+        return
+    src_mask = np.zeros(v_count, dtype=bool)
+    src_mask[source_verts] = True
+    t_idx, r_idx = np.nonzero(src_mask[f])
+    if len(t_idx) == 0:
+        return
+    u_gid = f[t_idx, r_idx]
+    delta0 = d[u_gid]
+    ok0 = delta0 <= cutoff_mm
+    t_idx, r_idx, delta0 = t_idx[ok0], r_idx[ok0], delta0[ok0]
+    if len(t_idx) == 0:
+        return
+    S0 = mesh["P"][t_idx, r_idx]
+    ex_he0 = 3 * t_idx + (r_idx + 1) % 3
+    w0_init = np.zeros(len(ex_he0), dtype=np.float64)
+    w1_init = mesh["he_len"][ex_he0].copy()
+
+    if seed_he_mask is not None:
+        is_zero = delta0 == 0.0
+        he_ua = 3 * t_idx + r_idx
+        he_bu = 3 * t_idx + (r_idx + 2) % 3
+        Pa_ex = mesh["Pa"][ex_he0]
+        Pb_ex = mesh["Pb"][ex_he0]
+        ee_ex = mesh["he_e"][ex_he0]
+        has_ua = is_zero & seed_he_mask[he_ua]
+        if np.any(has_ua):
+            ua = Pa_ex - S0
+            ua2 = np.einsum("ij,ij->i", ua, ua)
+            den = np.einsum("ij,ij->i", ee_ex, ua)
+            s_cut_a = np.where(den < -1e-15, -ua2 / np.where(den < -1e-15, den, -1.0), w1_init + 1.0)
+            w0_init = np.where(has_ua, np.maximum(w0_init, s_cut_a - _KS_TOL), w0_init)
+        has_ub = is_zero & seed_he_mask[he_bu]
+        if np.any(has_ub):
+            ub = Pb_ex - S0
+            ub_a = np.einsum("ij,ij->i", Pa_ex - S0, ub)
+            den = np.einsum("ij,ij->i", ee_ex, ub)
+            s_cut_b = np.where((ub_a <= _KS_TOL) & (den > 1e-15), -ub_a / np.where(den > 1e-15, den, 1.0), -1.0)
+            w1_init = np.where(has_ub, np.minimum(w1_init, np.maximum(0.0, s_cut_b) + _KS_TOL), w1_init)
+            w1_init = np.where(has_ub & (ub_a > _KS_TOL), -1.0, w1_init)
+        keep_init = w1_init >= w0_init + 1e-13
+        if not np.any(keep_init):
+            return
+        S0 = S0[keep_init]
+        ex_he0 = ex_he0[keep_init]
+        delta0 = delta0[keep_init]
+        w0_init = w0_init[keep_init]
+        w1_init = w1_init[keep_init]
+
+    row_i, src_h, dst_h, same_d = _expand_he_transitions(mesh, ex_he0)
+    if len(row_i) == 0:
+        return
+    cur_he = dst_h
+    S = _unfold_2d(mesh, src_h, dst_h, same_d, S0[row_i])
+    delta = delta0[row_i]
+    El0 = mesh["he_len"][src_h]
+    w0_r, w1_r = w0_init[row_i], w1_init[row_i]
+    w0 = np.where(same_d, w0_r, np.maximum(0.0, El0 - w1_r))
+    w1 = np.where(same_d, w1_r, np.minimum(El0, El0 - w0_r))
+    eps = _KS_TOL
+
+    for _ in range(max_hops):
+        if len(cur_he) == 0:
+            return
+        Pa = mesh["Pa"][cur_he]
+        he_e = mesh["he_e"][cur_he]
+        he_len_c = mesh["he_len"][cur_he]
+        he_min = mesh["he_min"][cur_he]
+        rel_s = S - Pa
+        s0_proj = np.einsum("ij,ij->i", rel_s, he_e)
+        da_c = d[mesh["he_u"][cur_he]]
+        db_c = d[mesh["he_w"][cur_he]]
+        W0_chk = Pa + w0[:, None] * he_e
+        W1_chk = Pa + w1[:, None] * he_e
+        dW0 = delta + np.linalg.norm(W0_chk - S, axis=1)
+        dW1 = delta + np.linalg.norm(W1_chk - S, axis=1)
+        dead_ab = ((np.isfinite(da_c) & (dW1 > da_c + w1 + 1e-11))
+                   | (np.isfinite(db_c) & (dW0 > db_c + (he_len_c - w0) + 1e-11)))
+        w1 = np.where(dead_ab, w0 - 1.0, w1)
+
+        s_proj = np.clip(s0_proj, w0, w1)
+        Q_min = Pa + s_proj[:, None] * he_e
+        d_win_min = delta + np.linalg.norm(Q_min - S, axis=1)
+        on_outside = np.einsum("ij,ij->i", rel_s, he_min) < -1e-13
+        keep = on_outside & (d_win_min <= cutoff_mm + eps) & (w1 >= w0 + 1e-13)
+        if not np.any(keep):
+            return
+        cur_he, S, delta, w0, w1 = cur_he[keep], S[keep], delta[keep], w0[keep], w1[keep]
+
+        Pa = mesh["Pa"][cur_he]
+        he_e = mesh["he_e"][cur_he]
+        Pc = mesh["Pc"][cur_he]
+        tc = mesh["he_t"][cur_he]
+        vc = mesh["he_c"][cur_he]
+        gid_c = f[tc, vc]
+
+        W0 = Pa + w0[:, None] * he_e
+        W1 = Pa + w1[:, None] * he_e
+        dR = W1 - S
+        dL = W0 - S
+        vC = Pc - S
+        det_RC = dR[:, 0] * vC[:, 1] - dR[:, 1] * vC[:, 0]
+        det_CL = vC[:, 0] * dL[:, 1] - vC[:, 1] * dL[:, 0]
+        dist_C = np.linalg.norm(vC, axis=1)
+        tol_det = eps * np.maximum(1.0, dist_C)
+        in_wedge = (det_RC >= -tol_det) & (det_CL >= -tol_det)
+        cand_C = delta + dist_C
+        hit = in_wedge & (cand_C <= cutoff_mm + eps)
+        if np.any(hit):
+            np.minimum.at(d, gid_c[hit], cand_C[hit])
+
+        if np.any(in_wedge):
+            h_idx = cur_he[in_wedge]
+            cc_w = cand_C[in_wedge]
+            dir_w = vC[in_wedge] / np.maximum(dist_C[in_wedge], 1e-30)[:, None]
+            ord_h = np.argsort(-cc_w)
+            hi_s, cc_s, dr_s = h_idx[ord_h], cc_w[ord_h], dir_w[ord_h]
+            _, uniq_asc = np.unique(hi_s[::-1], return_index=True)
+            win_pos = len(hi_s) - 1 - uniq_asc
+            hi_u, cc_u, dr_u = hi_s[win_pos], cc_s[win_pos], dr_s[win_pos]
+            imp = cc_u < corner_best_d[hi_u] - 1e-13
+            if np.any(imp):
+                corner_best_d[hi_u[imp]] = cc_u[imp]
+                corner_best_dir[hi_u[imp]] = dr_u[imp]
+
+        strict_in = (det_RC > tol_det) & (det_CL > tol_det) & (cand_C > corner_best_d[cur_he] + eps)
+        if np.any(strict_in):
+            si = np.flatnonzero(strict_in)
+            rel_si = S[si] - Pa[si]
+            vc_si = vC[si]
+            ee_si = he_e[si]
+            den_c = ee_si[:, 0] * vc_si[:, 1] - ee_si[:, 1] * vc_si[:, 0]
+            num_c = rel_si[:, 0] * vc_si[:, 1] - rel_si[:, 1] * vc_si[:, 0]
+            s_c = np.clip(num_c / np.where(np.abs(den_c) > 1e-30, den_c, 1.0), w0[si], w1[si])
+
+            bd = corner_best_dir[cur_he[si]]
+            dir_c = vc_si / np.maximum(dist_C[si], 1e-30)[:, None]
+            cross_bn = bd[:, 0] * dir_c[:, 1] - bd[:, 1] * dir_c[:, 0]
+            keep_right = cross_bn > 1e-14
+            keep_left = cross_bn < -1e-14
+            nw0_si = np.where(keep_right, s_c, w0[si])
+            nw1_si = np.where(keep_left, s_c, w1[si])
+            nw1_si = np.where(~(keep_right | keep_left), nw0_si - 1.0, nw1_si)
+            w0[si] = nw0_si
+            w1[si] = nw1_si
+            alive = w1 >= w0 + 1e-13
+            if not np.any(alive):
+                return
+            if not np.all(alive):
+                cur_he, S, delta, w0, w1 = cur_he[alive], S[alive], delta[alive], w0[alive], w1[alive]
+                Pa, he_e, Pc = Pa[alive], he_e[alive], Pc[alive]
+                tc, vc, gid_c = tc[alive], vc[alive], gid_c[alive]
+            W0 = Pa + w0[:, None] * he_e
+            W1 = Pa + w1[:, None] * he_e
+            dR = W1 - S
+            dL = W0 - S
+
+        r = cur_he - 3 * tc
+        next_hes, next_S, next_d, next_w0, next_w1 = [], [], [], [], []
+        for dr in (1, 2):
+            ex_he = 3 * tc + (r + dr) % 3
+            Ea = mesh["Pa"][ex_he]
+            Eb = mesh["Pb"][ex_he]
+            Ee = mesh["he_e"][ex_he]
+            Elen = mesh["he_len"][ex_he]
+            vEa = Ea - S
+            vEb = Eb - S
+            going_out = (vEa[:, 0] * vEb[:, 1] - vEa[:, 1] * vEb[:, 0]) > 1e-14
+            if not np.any(going_out):
+                continue
+            idx_g = np.flatnonzero(going_out)
+            Sg, dRg, dLg = S[idx_g], dR[idx_g], dL[idx_g]
+            Eeg, Elg = Ee[idx_g], Elen[idx_g]
+            vEag, vEbg = vEa[idx_g], vEb[idx_g]
+
+            ov = ((dRg[:, 0] * vEbg[:, 1] - dRg[:, 1] * vEbg[:, 0]) > 1e-14) & (
+                (vEag[:, 0] * dLg[:, 1] - vEag[:, 1] * dLg[:, 0]) > 1e-14
+            )
+            if not np.any(ov):
+                continue
+            idx_g = idx_g[ov]
+            Sg, dRg, dLg = Sg[ov], dRg[ov], dLg[ov]
+            Eeg, Elg = Eeg[ov], Elg[ov]
+            vEag, vEbg = vEag[ov], vEbg[ov]
+
+            use_a = (dRg[:, 0] * vEag[:, 1] - dRg[:, 1] * vEag[:, 0]) >= 0.0
+            den_R = Eeg[:, 0] * dRg[:, 1] - Eeg[:, 1] * dRg[:, 0]
+            num_R = (-vEag[:, 0]) * dRg[:, 1] - (-vEag[:, 1]) * dRg[:, 0]
+            s0_ex = np.where(use_a, 0.0, num_R / np.where(np.abs(den_R) > 1e-30, den_R, 1.0))
+
+            use_b = (vEbg[:, 0] * dLg[:, 1] - vEbg[:, 1] * dLg[:, 0]) >= 0.0
+            den_L = Eeg[:, 0] * dLg[:, 1] - Eeg[:, 1] * dLg[:, 0]
+            num_L = (-vEag[:, 0]) * dLg[:, 1] - (-vEag[:, 1]) * dLg[:, 0]
+            s1_ex = np.where(use_b, Elg, num_L / np.where(np.abs(den_L) > 1e-30, den_L, 1.0))
+
+            s0_ex = np.clip(s0_ex, 0.0, Elg)
+            s1_ex = np.clip(s1_ex, 0.0, Elg)
+            valid_w = s1_ex >= s0_ex + 1e-13
+            if not np.any(valid_w):
+                continue
+            idx_g = idx_g[valid_w]
+            s0_ex, s1_ex, Elg = s0_ex[valid_w], s1_ex[valid_w], Elg[valid_w]
+
+            row_i, src_h, dst_h, same_d = _expand_he_transitions(mesh, ex_he[idx_g])
+            if len(row_i) == 0:
+                continue
+            sel = idx_g[row_i]
+            S2 = _unfold_2d(mesh, src_h, dst_h, same_d, S[sel])
+            s0_r, s1_r, El_r = s0_ex[row_i], s1_ex[row_i], Elg[row_i]
+            nw0 = np.where(same_d, s0_r, np.maximum(0.0, El_r - s1_r))
+            nw1 = np.where(same_d, s1_r, np.minimum(El_r, El_r - s0_r))
+            next_hes.append(dst_h)
+            next_S.append(S2)
+            next_d.append(delta[sel])
+            next_w0.append(nw0)
+            next_w1.append(nw1)
+
+        if not next_hes:
+            return
+        cur_he = np.concatenate(next_hes)
+        S = np.concatenate(next_S)
+        delta = np.concatenate(next_d)
+        w0 = np.concatenate(next_w0)
+        w1 = np.concatenate(next_w1)
+    raise CrownBottomError(f"trải phẳng nón trắc địa không hội tụ sau {max_hops} bước")
+
+
+def _intrinsic_unfolded_geodesic(v: np.ndarray, f: np.ndarray, edges: np.ndarray,
+                                 d: np.ndarray, seeds: np.ndarray, cutoff_mm: float,
+                                 margin_next: Optional[np.ndarray]) -> np.ndarray:
+    """Trắc địa trải phẳng nội tại 2D (dải pháp tuyến cạnh nguồn + nón đỉnh nguồn/yên ngựa có lọc Chen-Han
+    và Bellman, kèm giãn cạnh đơn điệu ``w(v) <= w(u) + |v - u|``). Chỉ dùng metric nội tại của tam giác,
+    không dựa dây cung Euclid 3D xuyên nếp gấp và không nội suy tuyến tính cắt ngang trục trung gian."""
+    n = len(v)
+    mesh = _build_intrinsic_mesh(v, f)
+    n_he = 3 * len(f)
+    corner_best_d = np.full(n_he, np.inf, dtype=np.float64)
+    corner_best_dir = np.zeros((n_he, 2), dtype=np.float64)
+    max_hops = max(_KS_MAX_ITERS, 2 * len(f))
+
+    seed_mask = np.zeros(n, dtype=bool)
+    seed_mask[seeds] = True
+    gu, gw = mesh["he_u"], mesh["he_w"]
+    if margin_next is not None:
+        seed_he_mask = (margin_next[gu] == gw) | (margin_next[gw] == gu)
+    else:
+        seed_he_mask = seed_mask[gu] & seed_mask[gw]
+
+    _propagate_intrinsic_beams(mesh, f, d, corner_best_d, corner_best_dir, seed_he_mask, cutoff_mm, max_hops)
+
+    has_nonseed = (~seed_mask[f]).any(axis=1)
+    bnd_seeds = np.intersect1d(seeds, np.unique(f[has_nonseed]))
+    _propagate_intrinsic_cones(mesh, n, f, d, corner_best_d, corner_best_dir,
+                               bnd_seeds, cutoff_mm, max_hops, seed_he_mask)
+
+    ew = np.linalg.norm(v[edges[:, 0]] - v[edges[:, 1]], axis=1)
+    lim = cutoff_mm * _DIJKSTRA_CUT_FACTOR
+    saddle_mask = mesh["is_saddle"] & (~seed_mask)
+    prev_d = np.full(n, np.inf, dtype=np.float64)
+
+    for _ in range(_KS_MAX_ITERS):
+        for _ in range(max_hops):
+            du = d[edges[:, 0]]
+            dv = d[edges[:, 1]]
+            c_v = du + ew
+            c_u = dv + ew
+            upd_v = (c_v <= lim) & (c_v < dv - _KS_TOL)
+            upd_u = (c_u <= lim) & (c_u < du - _KS_TOL)
+            if not (np.any(upd_v) or np.any(upd_u)):
+                break
+            if np.any(upd_v):
+                np.minimum.at(d, edges[upd_v, 1], c_v[upd_v])
+            if np.any(upd_u):
+                np.minimum.at(d, edges[upd_u, 0], c_u[upd_u])
+            d[seeds] = 0.0
+        else:
+            raise CrownBottomError(f"giãn cạnh trắc địa không hội tụ sau {max_hops} vòng")
+
+        changed_saddles = np.flatnonzero(saddle_mask & (d < prev_d - _KS_TOL) & (d < cutoff_mm))
+        if len(changed_saddles) == 0:
+            break
+        prev_d[changed_saddles] = d[changed_saddles]
+        _propagate_intrinsic_cones(mesh, n, f, d, corner_best_d, corner_best_dir,
+                                   changed_saddles, cutoff_mm, max_hops)
+    else:
+        raise CrownBottomError(f"cập nhật tam giác không hội tụ sau {_KS_MAX_ITERS} vòng")
+
+    d[seeds] = 0.0
+    return d
+
+
 def _distance_mesh(V: Any, F: Any) -> Tuple[np.ndarray, np.ndarray]:
     try:
         v, f = _check_mesh(V, F)
@@ -377,7 +927,7 @@ def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any = None, *, cutoff_
     if seeds.size == 0 or int(seeds.min()) < 0 or int(seeds.max()) >= v.shape[0]:
         raise CrownBottomError("đỉnh nguồn rỗng hoặc ngoài phạm vi")
     seeds = seeds.astype(np.int64, copy=False)
-    graph, _ = _edge_graph(v, f)
+    graph, edges = _edge_graph(v, f)
     if np.any(np.diff(graph.indptr)[seeds] == 0):
         raise CrownBottomError("isolated geodesic seed")
     if not np.isfinite(graph.data).all() or np.any(graph.data <= 0):
@@ -387,25 +937,10 @@ def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any = None, *, cutoff_
     d = np.asarray(d, dtype=np.float64)
     if method == "dijkstra_ks":
         margin_next = None
-        distance_floor = None
         if ordered is not None and len(ordered) >= 3 and np.all(graph[ordered, np.roll(ordered, -1)] > 0):
             margin_next = np.full(len(v), -1, dtype=np.int64)
             margin_next[ordered] = np.roll(ordered, -1)
-            # The nearest vertex need not touch the nearest segment. Use
-            # the whole loop, retaining the Dijkstra buffer beyond cutoff.
-            distance_floor = np.minimum(_euclid_to_margin(v, v[ordered], cutoff_mm), cutoff_mm)
-        changed = np.isfinite(d)
-        for it in range(_KS_MAX_ITERS):
-            tri_mask = changed[f].any(axis=1)
-            cand = _ks_updates(v, f, d, tri_mask, margin_next, distance_floor)
-            better = cand < d - _KS_TOL
-            better[seeds] = False
-            if not np.any(better):
-                break
-            d = np.where(better, cand, d)
-            changed = better
-        else:
-            raise CrownBottomError(f"cập nhật tam giác không hội tụ sau {_KS_MAX_ITERS} vòng")
+        d = _intrinsic_unfolded_geodesic(v, f, edges, d, seeds, float(cutoff_mm), margin_next)
     d = np.where(d > cutoff_mm, np.inf, d)
     return d
 
