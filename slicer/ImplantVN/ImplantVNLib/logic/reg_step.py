@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 import numpy as np
-from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, map_coordinates
 from scipy.spatial.transform import Rotation
 
-from ivn import frames, reg, reg_auto, reg_crown, reg_init_triplet, reg_metrics, reg_stability
+from ivn import frames, reg, reg_auto, reg_crown, reg_init_triplet, reg_metrics, reg_p2v, reg_stability
 from ivn.geom.dicom_io import Volume
-from ivn.geom.grid import LabelMap
+from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
 
 from .demo_case import _find_repo_root
 
@@ -32,6 +33,7 @@ class RegistrationSurface:
 
     mesh: Mesh
     volume: Volume
+    iso_value: Optional[float] = None
 
     def __iter__(self):
         return iter(self.mesh)
@@ -120,6 +122,10 @@ def _checked_pose(pose: np.ndarray) -> np.ndarray:
     if not np.all(np.isfinite(mat)):
         raise frames.FrameError("Tư thế đăng ký chứa NaN hoặc Inf")
     frames.assert_rigid(mat, tol=1e-9, name="transform_ios_to_cbct")
+    if not np.array_equal(mat[3], [0, 0, 0, 1]) or not np.allclose(
+        mat[:3, :3].T @ mat[:3, :3], np.eye(3), atol=1e-9, rtol=0
+    ):
+        raise frames.FrameError("Tư thế đăng ký không cứng (scale/shear hoặc hàng cuối sai)")
     return mat
 
 
@@ -143,6 +149,27 @@ def manual_transform(
     return _checked_pose(delta @ base)
 
 
+def manual_parameters(base_pose: np.ndarray, pose: np.ndarray, pivot_lps: Sequence[float]) -> np.ndarray:
+    """Invert manual_transform in fixed LPS axes. Translation is the pivot displacement."""
+    pivot = np.asarray(pivot_lps, dtype=float)
+    if pivot.shape != (3,) or not np.isfinite(pivot).all():
+        raise reg.RegistrationError("Tâm xoay CBCT không hợp lệ")
+    base, current = _checked_pose(base_pose), _checked_pose(pose)
+    delta = _checked_pose(current @ frames.inverse_rigid(base))
+    with warnings.catch_warnings():
+        # At pitch ±90° SciPy returns the equivalent XYZ representation with Z=0.
+        warnings.filterwarnings("ignore", message="Gimbal lock detected", category=UserWarning)
+        angles = Rotation.from_matrix(delta[:3, :3]).as_euler("xyz", degrees=True)
+    return np.r_[frames.apply(delta, pivot)[0] - pivot, angles]
+
+
+def rotation_center(volume: Volume, fit_cbct: np.ndarray) -> np.ndarray:
+    """Use the CBCT landmark centroid, falling back to the physical volume centre."""
+    if len(fit_cbct):
+        return reg._validate_points(fit_cbct, "Tâm mốc CBCT", min_count=1).mean(axis=0)
+    return volume.index_to_lps((np.array(volume.data.shape[::-1]) - 1) / 2)[0]
+
+
 def _triplet_seed(ios: Mesh, target: Mesh, preset: RegistrationPreset) -> np.ndarray:
     points = []
     for vertices, faces in (ios, target):
@@ -158,23 +185,61 @@ def _triplet_seed(ios: Mesh, target: Mesh, preset: RegistrationPreset) -> np.nda
 @dataclass(frozen=True)
 class RegistrationQC:
     registration: reg.RegistrationResult
-    fit_rms_mm: float
+    fit_rms_mm: Optional[float]
     surface: reg_metrics.SurfaceDistanceStats
-    stability: reg_stability.StabilityReport
+    stability: Optional[reg_stability.StabilityReport]
     failed_checks: tuple[str, ...]
     mode: str
     user_edited: bool
     preset_source: str
     requires_doctor_confirmation: bool = True
+    estimated: bool = False
 
     @property
     def status(self) -> str:
+        if self.estimated:
+            return reg_auto.STATUS_ESTIMATED
         return "QC_FAILED" if self.failed_checks else "AWAITING_DOCTOR_CONFIRMATION"
+
+
+@dataclass(frozen=True)
+class AutoSurface:
+    """Segmented target points for a preview without fitting landmarks."""
+
+    points: np.ndarray
+
+
+def _auto_pose_qc(
+    ios_mesh: Mesh, target: AutoSurface, pose: np.ndarray, preset: RegistrationPreset,
+    eval_ios: Optional[np.ndarray], eval_cbct: Optional[np.ndarray], tooth_count: Optional[int],
+) -> RegistrationQC:
+    pose = _checked_pose(pose)
+    vertices, _ = reg._validate_mesh(*ios_mesh, "ios")
+    surface = reg_metrics.surface_distance_stats(vertices, pose, target.points,
+                                                 match_radius_mm=preset.surface_match_radius_mm)
+    tre = None
+    if eval_ios is not None or eval_cbct is not None:
+        source, dest = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
+        tre = reg._rms_distance(frames.apply(pose, source), dest)
+    det = float(np.linalg.det(pose[:3, :3]))
+    # No scale, fit landmarks or ICP stability can be inferred from the preview.
+    gate = reg.evaluate_registration_gates(
+        config=preset.registration, det_rotation=det, estimated_scale=None, landmark_pairs=0,
+        landmark_spread_ratio=None, icp_fitness=None, surface_rms_mm=surface.rms_mm,
+        landmark_drift_mm=None, heldout_tre_mm=tre, require_heldout_tre=True,
+        reference_tooth_count=tooth_count,
+    )
+    result = reg.RegistrationResult(
+        transform_ios_to_cbct=pose, heldout_tre_mm=tre, surface_rms_mm=surface.rms_mm,
+        icp_fitness=None, landmark_drift_mm=None, estimated_scale=None, det_rotation=det, gate=gate,
+    )
+    return RegistrationQC(result, None, surface, None, gate.failed_gates, "auto", True,
+                          preset.preset_source, estimated=True)
 
 
 def evaluate_registration(
     ios_mesh: Mesh,
-    cbct_mesh: Mesh | RegistrationSurface,
+    cbct_mesh: Mesh | RegistrationSurface | AutoSurface,
     fit_ios: np.ndarray,
     fit_cbct: np.ndarray,
     *,
@@ -192,6 +257,10 @@ def evaluate_registration(
     mode = preset.default_mode if mode is None else mode
     if mode not in MODES:
         raise reg.RegistrationError(f"Chế độ đăng ký không hợp lệ: {mode}")
+    if isinstance(cbct_mesh, AutoSurface):
+        if fixed_pose is None or len(fit_ios) or len(fit_cbct):
+            raise reg.RegistrationError("Xem trước tự động cần tư thế cố định và không có mốc khớp")
+        return _auto_pose_qc(ios_mesh, cbct_mesh, fixed_pose, preset, eval_ios, eval_cbct, reference_tooth_count)
     fit_ios, fit_cbct = fit_landmark_pairs(fit_ios, fit_cbct, preset.registration)
     if eval_ios is not None or eval_cbct is not None:
         eval_ios, eval_cbct = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
@@ -321,15 +390,13 @@ def cbct_surface_from_volume(
     faces = faces[usable[faces].all(axis=1)]
     used, indices = np.unique(faces, return_inverse=True)
     points = ijk[used] @ roi_affine[:3, :3].T + roi_affine[:3, 3]
-    return RegistrationSurface(reg._validate_mesh(points, indices.reshape(-1, 3), "cbct"), volume)
+    return RegistrationSurface(reg._validate_mesh(points, indices.reshape(-1, 3), "cbct"), volume, iso)
 
 
 def crown_mask_from_cbct(
     tooth_mask: np.ndarray, volume: Volume, ios_vertices: np.ndarray, seed_pose: np.ndarray, radius_mm: float,
 ) -> np.ndarray:
     """Chiếu nhãn răng CBCT lên đỉnh IOS ở tư thế khởi tạo để chọn thân răng."""
-    from scipy.ndimage import binary_dilation
-
     mask = np.asarray(tooth_mask)
     if mask.dtype != bool or mask.shape != volume.data.shape:
         raise reg.RegistrationError("Mặt nạ răng phải là mảng bool chung lưới với CBCT")
@@ -346,6 +413,67 @@ def crown_mask_from_cbct(
     expanded = binary_dilation(roi, structure=halo)
     ijk = volume.lps_to_index(posed) - offset
     return map_coordinates(expanded, ijk.T[::-1], order=0, mode="constant", cval=0)
+
+
+def _tooth_iso(volume: RegistrationVolume) -> float:
+    """V2-23 half contrast between the target jaw and its two-voxel shell."""
+    teeth = volume.target_teeth
+    if teeth is None or teeth.data.shape != volume.data.shape:
+        raise reg.RegistrationError("Cần mặt nạ răng cùng lưới CBCT")
+    try:
+        assert_affine_matches(teeth.affine, volume.affine, "teeth")
+    except GeometryError as exc:
+        raise reg.RegistrationError(str(exc)) from exc
+    box = find_objects(teeth.data, max_label=1)[0]
+    if box is None:
+        raise reg.RegistrationError("Mặt nạ răng rỗng")
+    roi = tuple(slice(max(0, s.start - 2), s.stop + 2) for s in box)
+    mask = teeth.data[roi]
+    shell = binary_dilation(mask, iterations=2) & ~mask
+    if not shell.any():
+        raise reg.RegistrationError("Thiếu vùng nền quanh răng")
+    low = float(np.median(volume.data[roi][shell]))
+    high = float(np.median(volume.data[roi][mask]))
+    if not high > low or not np.isfinite([low, high]).all():
+        raise reg.RegistrationError("Không đủ tương phản răng trên CBCT")
+    return (high + low) / 2
+
+
+def refine_p2v(
+    vertices: np.ndarray, volume: RegistrationVolume, seed: np.ndarray, base_pose: np.ndarray,
+    preset: RegistrationPreset, *, landmark_iso: Optional[float] = None,
+    eval_ios: Optional[np.ndarray] = None, eval_cbct: Optional[np.ndarray] = None,
+) -> reg_p2v.PointToVolumeResult:
+    """Select crowns at the original pose and solve from the current, unrounded preview."""
+    seed, base_pose = _checked_pose(seed), _checked_pose(base_pose)
+    if volume.target_teeth is not None:
+        iso = _tooth_iso(volume)
+        crown = crown_mask_from_cbct(volume.target_teeth.data, volume, vertices, base_pose,
+                                     preset.crown_mask_match_radius_mm)
+        vertices = vertices[crown]
+    elif landmark_iso is not None:
+        iso = landmark_iso  # Same enamel estimate as the landmark surface, even without segmentation.
+    else:
+        raise reg.RegistrationError("Cần mặt nạ răng hoặc bề mặt men từ mốc khớp để chạy P2V")
+    if eval_ios is not None or eval_cbct is not None:
+        eval_ios, eval_cbct = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
+        # A manually picked validation vertex must never also drive the solver.
+        points, first = np.unique(np.vstack((eval_ios, vertices)), axis=0, return_index=True)
+        points = points[first >= len(eval_ios)]
+    else:
+        points = np.unique(vertices, axis=0)
+    if len(points) < 6:
+        raise reg.RegistrationError("Không đủ điểm IOS để tinh chỉnh 6 bậc tự do")
+    config = reg_auto.AutoRegConfig(**preset.auto["config"])
+    reg_auto._validate_cfg(config)
+    rng = np.random.default_rng(config.seed)
+    sample = points[rng.permutation(len(points))[:config.final_ios_points]]
+    return reg_p2v.register_points_to_volume(
+        sample, volume.data, volume.affine, seed, iso_value=iso,
+        heldout_ios_mm=eval_ios, heldout_lps_mm=eval_cbct,
+        min_spread_ratio=preset.registration.min_landmark_spread_ratio,
+        min_inlier_fraction=preset.registration.min_icp_fitness,
+    )
 
 
 def register_reg_step(session: Any) -> None:

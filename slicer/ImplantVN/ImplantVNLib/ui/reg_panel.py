@@ -1,12 +1,14 @@
 """Bước 4 trong Slicer: đặt cặp mốc, xem tư thế IOS và kiểm tra QC."""
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from typing import Any, Callable
 
 import numpy as np
 
 from ivn import frames, reg, reg_auto, reg_init_triplet, reg_metrics
+from ivn.geom.grid import GeometryError
 from ivn.review import ReviewError
 from ..logic import mrml_bridge as mrml
 from ..logic import reg_step as step
@@ -16,7 +18,7 @@ _MODES = ("Bộ ba BSR + ICP", "Landmark + ICP", "Thân răng + ICP")
 _LISTS = ("Khớp trên IOS", "Khớp trên CBCT", "Kiểm định trên IOS", "Kiểm định trên CBCT")
 _QC_ERRORS = (ValueError, RuntimeError, OSError, TypeError, KeyError, reg.RegistrationError,
               frames.FrameError, reg_init_triplet.TripletInitError, reg_metrics.SurfaceMetricsError,
-              np.linalg.LinAlgError, ReviewError)
+              np.linalg.LinAlgError, ReviewError, GeometryError)
 
 
 def _distance(value: Any) -> str:
@@ -33,6 +35,8 @@ class RegistrationPanel:
         self._bundle = None
         self._markup_nodes = []
         self._transform_node = None
+        self._transform_observer = None
+        self.last_p2v = None
         self._model = None
         self._model_name = None
         self._mesh_index = 0
@@ -92,8 +96,9 @@ class RegistrationPanel:
         run.clicked.connect(self._run)
         layout.addWidget(run)
 
-        self._manual = qt.QGroupBox("Tinh chỉnh tay theo trục LPS, xoay quanh tâm mốc CBCT")
+        self._manual = qt.QGroupBox("Tinh chỉnh theo trục LPS")
         manual_layout = qt.QGridLayout(self._manual)
+        self._axis_values = np.zeros(6)
         self._axes = []
         for i, label in enumerate(("dx (mm)", "dy (mm)", "dz (mm)", "rx (°)", "ry (°)", "rz (°)")):
             field = qt.QDoubleSpinBox()
@@ -102,14 +107,23 @@ class RegistrationPanel:
             bounds = 1000.0 if i < 3 else 180.0
             field.setRange(-bounds, bounds)
             field.setKeyboardTracking(False)
-            field.valueChanged.connect(self._manual_changed)
+            field.valueChanged.connect(partial(self._manual_changed, i))
             self._axes.append(field)
             manual_layout.addWidget(qt.QLabel(label), 2 * (i // 3), i % 3)
             manual_layout.addWidget(field, 2 * (i // 3) + 1, i % 3)
         reset = qt.QPushButton("Đặt lại tinh chỉnh")
         reset.clicked.connect(self._reset_manual)
         manual_layout.addWidget(reset, 4, 0, 1, 3)
+        self._dragger = qt.QCheckBox("Hiện tay kéo 3D/2D đăng ký")
+        self._dragger.setToolTip("Xoay quanh tâm mốc CBCT. Khi chưa có mốc, dùng tâm thể tích CBCT.")
+        self._dragger.toggled.connect(self._toggle_dragger)
+        manual_layout.addWidget(self._dragger, 5, 0, 1, 3)
+        self._p2v_btn = qt.QPushButton("Tinh chỉnh 6-DOF điểm-thể-tích (P2V)")
+        self._p2v_btn.setToolTip("Tinh chỉnh tư thế đang xem bằng cường độ CBCT. Bác sĩ cần kiểm tra lại kết quả.")
+        self._p2v_btn.clicked.connect(self._refine_p2v)
+        manual_layout.addWidget(self._p2v_btn, 6, 0, 1, 3)
         layout.addWidget(self._manual)
+        self._manual.setEnabled(False)
 
         self._status = qt.QLabel("Chọn lưới IOS để bắt đầu.")
         self._status.setWordWrap(True)
@@ -135,11 +149,21 @@ class RegistrationPanel:
             raise reg.RegistrationError("Cần mở Bước 4 trong chế độ Bác sĩ")
         return assert_human_clinician(self._actor_id(), action="đăng ký IOS")
 
+    def _can_refine(self) -> bool:
+        return (self._enabled() and self._base_pose is not None and self._preview_pose is not None
+                and self._transform_node is not None and self._bundle is self.session.demo_bundle
+                and self.session.gate.graph.a["registration"].state in ("draft_ai", "edited_by_clinician"))
+
+    def _require_draft(self) -> None:
+        self._actor()
+        if not self._can_refine():
+            raise reg.RegistrationError("Cần tư thế đăng ký nháp ở Bước 4")
+
     def refresh(self) -> None:
         bundle = self.session.demo_bundle
         if bundle is not self._bundle:
             self.clear_scene()
-            self.last_proposal = None
+            self._auto_done_for = None
             self._bundle = bundle
             if self.session.is_real_case():  # A11-14: ngưỡng đã duyệt ghi đè preset
                 try:
@@ -163,6 +187,13 @@ class RegistrationPanel:
         self.widget.setVisible(self.session.is_real_case())
         self.widget.setEnabled(enabled and self._preset is not None)
         self._manual.setEnabled(self._base_pose is not None)
+        can_refine = self._can_refine()
+        self._p2v_btn.setEnabled(can_refine)
+        self._dragger.setEnabled(can_refine)
+        if not can_refine:
+            self._hide_dragger()
+        if not enabled:
+            self._timer.stop()
         approved = self.session.gate.graph.a["registration"].state == "approved"
         for node in self._markup_nodes:
             node.SetLocked(not enabled)
@@ -177,22 +208,28 @@ class RegistrationPanel:
 
     def clear_scene(self, *_args: Any) -> None:
         self._timer.stop()
+        self._hide_dragger()
         self._display_pose(None)
         if self._scene_observer is not None:
             import slicer
 
             slicer.mrmlScene.RemoveObserver(self._scene_observer)
             self._scene_observer = None
-        for node in [*self._markup_nodes, self._transform_node]:
+        display = self._transform_node.GetDisplayNode() if self._transform_node is not None else None
+        for node in [*self._markup_nodes, self._transform_node, display]:
             if node is not None and node.GetScene() is not None:
                 node.GetScene().RemoveNode(node)
         self._markup_nodes = []
         self._transform_node = self._model = self._model_name = None
         self._mesh_index = 0
+        self.session.registration_qc = None
+        self.last_proposal = None
         self._drop_pose()
         self._count.setText("")
 
     def _drop_pose(self) -> None:
+        self._hide_dragger()
+        self.last_p2v = None
         self._base_pose = self._preview_pose = self._target = self._crown_mask = None
         self._auto_pose = None
         self._need_surface = True
@@ -254,12 +291,7 @@ class RegistrationPanel:
             self._mesh.blockSignals(False)
 
     def _scene_closing(self, *_args: Any) -> None:
-        self._timer.stop()
-        self._invalidate("", user_edit=False)
-        self._markup_nodes = []
-        self._model = self._transform_node = None
-        self._mesh_index = 0
-        self._drop_pose()
+        self.clear_scene()
         self._mesh.blockSignals(True)
         self._mesh.setCurrentIndex(0)
         self._mesh.blockSignals(False)
@@ -329,6 +361,79 @@ class RegistrationPanel:
                 self._need_surface = True
             self._queue_recheck()
 
+    def _pivot(self) -> np.ndarray:
+        return step.rotation_center(step.volume_from_bundle(self._bundle), self._points(1))
+
+    def _hide_dragger(self) -> None:
+        node = self._transform_node
+        if node is not None:
+            if self._transform_observer is not None:
+                node.RemoveObserver(self._transform_observer)
+                self._transform_observer = None
+            display = node.GetDisplayNode()
+            if display is not None:
+                display.SetEditorVisibility(False)
+                display.SetEditorVisibility3D(False)
+                display.SetEditorSliceIntersectionVisibility(False)
+        previous = self._dragger.blockSignals(True)
+        self._dragger.setChecked(False)
+        self._dragger.blockSignals(previous)
+
+    def _toggle_dragger(self, checked: bool) -> None:
+        if not checked:
+            self._hide_dragger()
+            return
+        try:
+            self._require_draft()
+            node = self._transform_node
+            node.CreateDefaultDisplayNodes()
+            display = node.GetDisplayNode()
+            if display is None or not display.IsA("vtkMRMLTransformDisplayNode"):
+                raise reg.RegistrationError("Không tạo được tay kéo đăng ký")
+            # Slicer stores the rotation centre in the transform's local (IOS) frame.
+            center = frames.apply(frames.inverse_rigid(self._preview_pose), self._pivot())
+            node.SetCenterOfTransformation(*mrml.points_lps_to_ras(center)[0])
+            display.SetEditorScalingEnabled(False)
+            display.SetEditorScalingSliceEnabled(False)
+            display.SetEditorTranslationEnabled(True)
+            display.SetEditorTranslationSliceEnabled(True)
+            display.SetEditorRotationEnabled(True)
+            display.SetEditorRotationSliceEnabled(True)
+            display.SetEditorVisibility3D(True)
+            display.SetEditorSliceIntersectionVisibility(True)
+            display.SetEditorVisibility(True)
+            if self._transform_observer is None:
+                self._transform_observer = node.AddObserver(node.TransformModifiedEvent, self._transform_changed)
+        except _QC_ERRORS as exc:
+            self._hide_dragger()
+            self._show_error(exc)
+
+    def _transform_changed(self, node: Any, _event: Any) -> None:
+        if self._updating or node is not self._transform_node or self._transform_observer is None:
+            return
+        import slicer
+        import vtk
+
+        try:
+            self._require_draft()
+            matrix = vtk.vtkMatrix4x4()
+            if node.GetParentTransformNode() is not None or not node.GetMatrixTransformToParent(matrix):
+                raise reg.RegistrationError("Cần transform tuyến tính trực tiếp trong hệ CBCT")
+            pose = mrml.transform_ras_to_lps(slicer.util.arrayFromVTKMatrix(matrix))
+            self._sync_axes(pose)
+            self._preview_pose = pose
+            self.last_p2v = self.session.registration_qc = None
+            self._status.setText("ESTIMATED · Đang kiểm tra lại tư thế đã kéo…")
+            self._timer.start()
+        except _QC_ERRORS as exc:
+            self._timer.stop()
+            self.last_p2v = self.session.registration_qc = None
+            if node.GetParentTransformNode() is not None:
+                self._hide_dragger()
+                node.SetAndObserveTransformNodeID(None)
+            self._display_pose(self._preview_pose)
+            self._show_error(exc)
+
     def _display_pose(self, pose: Any) -> None:
         if self._model is None or self._model.GetScene() is None:
             return
@@ -353,17 +458,23 @@ class RegistrationPanel:
             raise reg.RegistrationError("Chọn lưới IOS trước")
         mesh = self._bundle.meshes[self._mesh_index - 1]
         ios = (mesh.vertices_lps, mesh.faces)
-        fit_ios, fit_cbct = step.fit_landmark_pairs(self._points(0), self._points(1), self._preset.registration)
+        fit_ios, fit_cbct = self._points(0), self._points(1)
+        if self._auto_pose is None or len(fit_ios) or len(fit_cbct):
+            fit_ios, fit_cbct = step.fit_landmark_pairs(fit_ios, fit_cbct, self._preset.registration)
         eval_ios, eval_cbct = self._points(2), self._points(3)
         return ios, fit_ios, fit_cbct, eval_ios if len(eval_ios) else None, eval_cbct if len(eval_cbct) else None
 
-    def _evaluate(self, fixed: bool) -> step.RegistrationQC:
+    def _evaluate(self, fixed_pose: Any = None) -> step.RegistrationQC:
         ios, fit_ios, fit_cbct, eval_ios, eval_cbct = self._inputs()
         volume = step.volume_from_bundle(self._bundle)
         mode = step.MODES[self._mode.currentIndex]
         if self._need_surface:
-            self._target = step.cbct_surface_from_volume(volume, ios, fit_ios, fit_cbct)
-            if mode == "crown":
+            if len(fit_cbct):
+                self._target = step.cbct_surface_from_volume(volume, ios, fit_ios, fit_cbct)
+            else:
+                points, _, _ = step.teeth_target_from_bundle(self._bundle, self._preset)
+                self._target = step.AutoSurface(points)
+            if mode == "crown" and len(fit_cbct):
                 jaw = "lower" if self._bundle.pathway == "mandible" else "upper"
                 mask = self._bundle.masks.get(f"{jaw}_teeth")
                 if mask is None:
@@ -376,35 +487,61 @@ class RegistrationPanel:
                     mask, volume, ios[0], init, self._preset.crown_mask_match_radius_mm,
                 )
             self._need_surface = False
-        pose = self._manual_pose(fit_cbct) if fixed else None
-        return step.evaluate_registration(
+        qc = step.evaluate_registration(
             ios, self._target, fit_ios, fit_cbct, preset=self._preset, mode=mode,
             eval_ios=eval_ios, eval_cbct=eval_cbct, crown_vertex_mask=self._crown_mask,
-            reference_tooth_count=int(self._tooth_count.value) or None, fixed_pose=pose, user_edited=True,
+            reference_tooth_count=int(self._tooth_count.value) or None, fixed_pose=fixed_pose, user_edited=True,
         )
+        return replace(qc, estimated=True) if fixed_pose is not None else qc
 
     def _show_error(self, exc: Exception) -> None:
         self._status.setText(f"CHƯA ĐẠT · {exc}")
 
     def _show_result(self, qc: step.RegistrationQC) -> None:
-        self.session.registration_qc = qc
         result = qc.registration
+        self._sync_axes(result.transform_ios_to_cbct)
+        self.session.registration_qc = qc
         self._preview_pose = result.transform_ios_to_cbct
         self._display_pose(self._preview_pose)
-        if qc.failed_checks:
+        if qc.stability is None:
+            state = "Thiếu mốc khớp để kiểm định đầy đủ"
+        elif qc.failed_checks:
             state = "CHƯA ĐẠT · " + ", ".join(qc.failed_checks)
         else:
             state = "Chờ bác sĩ xác nhận và duyệt bước"
-        self._status.setText(
-            f"{state}\n"
-            f"TRE kiểm định {_distance(result.heldout_tre_mm)} · RMS mốc khớp {_distance(qc.fit_rms_mm)}\n"
-            f"RMS khớp bề mặt {_distance(result.surface_rms_mm)} · RMS lân cận {_distance(qc.surface.rms_mm)} "
-            f"({qc.surface.matched_fraction:.0%} điểm khớp)\n"
-            f"Khởi động lại ICP hội tụ {qc.stability.n_converged}/{qc.stability.n_starts} · "
-            f"độ lệch dịch lớn nhất {_distance(qc.stability.max_translation_dev_mm)}\n"
-            f"Chế độ thực tế {qc.mode} · Preset {qc.preset_source} · Bác sĩ đã đặt/sửa mốc"
-        )
+        lines = []
+        if qc.estimated:
+            lines.append("ESTIMATED · CHƯA DUYỆT · Cần bác sĩ xác nhận")
+        lines.append(state)
+        lines.append(f"TRE kiểm định {_distance(result.heldout_tre_mm)} · RMS mốc khớp {_distance(qc.fit_rms_mm)}")
+        if self.last_p2v is not None:
+            lines.append(f"RMS P2V {_distance(self.last_p2v.rms_mm)} · {self.last_p2v.inlier_fraction:.0%} điểm khớp")
+        lines.append(f"RMS lân cận {_distance(qc.surface.rms_mm)} ({qc.surface.matched_fraction:.0%} điểm khớp)")
+        if qc.stability is not None:
+            lines.append(f"RMS khớp bề mặt {_distance(result.surface_rms_mm)} · "
+                         f"Khởi động lại ICP hội tụ {qc.stability.n_converged}/{qc.stability.n_starts} · "
+                         f"độ lệch dịch lớn nhất {_distance(qc.stability.max_translation_dev_mm)}")
+        lines.append(f"Chế độ thực tế {qc.mode} · Preset {qc.preset_source}")
+        self._status.setText("\n".join(lines))
         self._shell_refresh()
+
+    def _refine_p2v(self, *_args: Any) -> None:
+        try:
+            self._require_draft()
+            self._timer.stop()
+            self.last_p2v = self.session.registration_qc = None
+            ios, _, _, eval_ios, eval_cbct = self._inputs()
+            result = step.refine_p2v(
+                ios[0], step.volume_from_bundle(self._bundle), self._preview_pose, self._base_pose,
+                self._preset, landmark_iso=None if self._need_surface else getattr(self._target, "iso_value", None),
+                eval_ios=eval_ios, eval_cbct=eval_cbct,
+            )
+            qc = self._evaluate(fixed_pose=result.transform_ios_to_cbct)
+            self.last_p2v = result
+            self._show_result(qc)
+        except _QC_ERRORS as exc:
+            self.last_p2v = None
+            self._show_error(reg.RegistrationError(f"P2V · Giữ tư thế trước đó. {exc}"))
 
     def _run(self, *_args: Any) -> None:
         try:
@@ -413,7 +550,7 @@ class RegistrationPanel:
             self._invalidate(actor, user_edit=False)
             self._drop_pose()
             self._display_pose(None)
-            qc = self._evaluate(fixed=False)
+            qc = self._evaluate()
             self._base_pose = qc.registration.transform_ios_to_cbct
             self.session.gate.mark_clinician_edited("registration", actor, note="Đặt mốc đăng ký IOS")
             self._show_result(qc)
@@ -495,6 +632,7 @@ class RegistrationPanel:
     def _queue_recheck(self) -> bool:
         try:
             self._invalidate(self._actor(), user_edit=True)
+            self.last_p2v = None
             self._status.setText("Đang kiểm tra lại tư thế đã chỉnh…")
             self._timer.start()
             return True
@@ -505,40 +643,49 @@ class RegistrationPanel:
             self._show_error(exc)
             return False
 
-    def _manual_changed(self, *_args: Any) -> None:
+    def _manual_changed(self, index: int, *_args: Any) -> None:
         if not self._updating and self._base_pose is not None:
             if self._queue_recheck():
                 try:
+                    self._axis_values[index] = self._axes[index].value
                     self._preview_pose = self._manual_pose(self._points(1))
                     self._display_pose(self._preview_pose)
                 except _QC_ERRORS as exc:
+                    self._timer.stop()
                     self._show_error(exc)
 
     def _manual_pose(self, fit_cbct: np.ndarray) -> np.ndarray:
-        values = [axis.value for axis in self._axes]
-        return step.manual_transform(self._base_pose, values[:3], values[3:], fit_cbct.mean(axis=0))
+        pivot = step.rotation_center(step.volume_from_bundle(self._bundle), fit_cbct)
+        return step.manual_transform(self._base_pose, self._axis_values[:3], self._axis_values[3:], pivot)
+
+    def _sync_axes(self, pose: np.ndarray) -> None:
+        self._set_axes(step.manual_parameters(self._base_pose, pose, self._pivot()))
+
+    def _set_axes(self, values: np.ndarray) -> None:
+        # Keep exact values for QC and subsequent single-axis edits, despite spinbox rounding.
+        if any(not axis.minimum <= value <= axis.maximum for axis, value in zip(self._axes, values)):
+            raise reg.RegistrationError("Tư thế vượt phạm vi tinh chỉnh")
+        self._axis_values = values
+        for axis, value in zip(self._axes, values):
+            previous = axis.blockSignals(True)
+            axis.setValue(float(value))
+            axis.blockSignals(previous)
 
     def _zero_axes(self) -> None:
-        for axis in self._axes:
-            axis.blockSignals(True)
-            axis.setValue(0.0)
-            axis.blockSignals(False)
+        self._set_axes(np.zeros(6))
 
     def _reset_manual(self, *_args: Any) -> None:
         self._zero_axes()
-        self._manual_changed()
+        self._manual_changed(0)
 
     def _recheck_pose(self) -> None:
         try:
             self._actor()
-            self._show_result(self._evaluate(fixed=True))
+            if self._preview_pose is None:
+                raise reg.RegistrationError("Chưa có tư thế đăng ký")
+            self._show_result(self._evaluate(fixed_pose=self._preview_pose))
         except _QC_ERRORS as exc:
-            if self._auto_pose is not None and self._base_pose is self._auto_pose:  # chưa chỉnh tay: giữ đề xuất AI
-                self._preview_pose = self._auto_pose
-                self._display_pose(self._auto_pose)
-            else:
-                self._preview_pose = None
-                self._display_pose(None)
+            self.session.registration_qc = None
             self._show_error(exc)
 
 
