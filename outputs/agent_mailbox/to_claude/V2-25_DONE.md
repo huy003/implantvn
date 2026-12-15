@@ -20,3 +20,5 @@ Lỗi nền tests/test_audit_v2ux.py::test_vns_autoplan_cancelled_on_step_change
 Slicer 5.8.1 test_v2_14_guide_ui_options.py PASS real_lower / real_upper. 41.176 / 54.256 mặt, 1 mảnh, 0 tự giao, RMS khớp V2-14, giữ đường viền sửa tay.
 check_portability.py mặc định và quét riêng 3 tệp Python → OK, 0 vi phạm. check_windows_readiness.py 227 tệp, 1 cảnh báo SUBPROCESS_UTF8 có sẵn ở check_wp_gate.py:92. check_wp_gate.py --wp V2-25 --base main → OK.
 Kết quả kỹ thuật ESTIMATED, không thay nhãn duyệt. Chưa thử Windows, suy luận nnU-Net mới trên hai ca, hiệu chuẩn hoặc nghiệm thu lâm sàng.
+Hồi quy pytest -q -n 1 tests slicer/ImplantVN/tests → 1 failed, 6198 passed, 46 skipped, 3 xfailed, 53 warnings in 3483.65s (0:58:03). Chỉ lỗi nền multi_panel nêu trên, Lead giao V2-28.
+Lượt toàn bộ thu thập trước khi thêm test V2-25. Tệp mới trên bản cuối → 17 passed in 7.85s. Lặp slicer_l5_widgets_check.py trên bản cuối → real_lower và real_upper PASS, exit 0.
