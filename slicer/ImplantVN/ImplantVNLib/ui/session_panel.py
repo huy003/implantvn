@@ -82,6 +82,7 @@ class SessionPanel:
         actor_provider: Callable[[], str],
         status: Callable[[str], None],
         before_action: Optional[Callable[[], None]] = None,
+        has_pending: Optional[Callable[[], bool]] = None,
         refresh: Optional[Callable[[], None]] = None,
         can_edit: Optional[Callable[[], bool]] = None,
         live_gate: Optional[Callable[[], Any]] = None,
@@ -92,6 +93,7 @@ class SessionPanel:
         self._actor = actor_provider
         self._status = status
         self._before_action = before_action
+        self._has_pending = has_pending
         self._refresh_shell = refresh
         self._can_edit = can_edit
         # Returns the gate of the case currently shown. Commands may only touch the bound case.
@@ -150,8 +152,10 @@ class SessionPanel:
         return result
 
     def save(self, path: Path) -> Path:
+        self._assert_bound()
         if self._before_action is not None:
             self._before_action()
+        self._assert_bound()
         state = self._capture(path, self._active().current)
         bound = self._bound
         if bound is None or (state.case_id, state.data_kind, state.gate) != (
@@ -183,12 +187,16 @@ class SessionPanel:
 
     def undo(self) -> Optional[CADState]:
         self._assert_editable()
-        # P2 (AUDIT-V250): no stack / unbound -> refuse BEFORE flushing editors into the session.
-        # An empty undo list still flushes: a pending editor change becomes the command to undo.
+        # P2 (AUDIT-V250R): no stack / unbound / empty with no pending edit -> skip before_action.
         self._assert_bound()
+        pending = self._has_pending is not None and bool(self._has_pending())
+        if not self._active().can_undo and not pending:
+            return None
         if self._before_action is not None:
             self._before_action()
         self._assert_bound()
+        if not self._active().can_undo:
+            return None
         result = self._active().undo(actor=self._actor())
         self._notify_shell()
         return result

@@ -642,6 +642,8 @@ class ImplantVNShellView:
     def _register_real_inputs(self) -> None:
         """A11-14: cho ShellSession biết mốc Bước 3 đã đặt (ống thần kinh, hạt giống xoang, mào xương) để tính khóa."""
         def canal() -> int:
+            if self.canal_panel is not None:
+                self.canal_panel.flush_pending()
             d = self.canal_panel.draft if self.canal_panel is not None else None
             return 0 if d is None else len(d.path.points)
 
@@ -1023,7 +1025,15 @@ class ImplantVNShellView:
         if not self._review_allowed():
             return
         actor = self._require_actor()
-        if actor is None or not self._step_open_or_explain(step_idx, strict=True):
+        if actor is None:
+            return
+        if self.canal_panel is not None and step_idx >= 3:
+            try:
+                self.canal_panel.flush_pending()
+            except Exception as exc:  # noqa: BLE001
+                self._set_status(f"BLOCKED: {exc}")
+                return
+        if not self._step_open_or_explain(step_idx, strict=True):
             return
         blocked = self.session.approval_blocker(step_idx)
         if not blocked and step_idx == 3 and self.canal_panel is not None:

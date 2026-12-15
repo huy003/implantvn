@@ -739,10 +739,12 @@ def clinician_canal_for(session: Any) -> Tuple[Any, Optional[str]]:
 def sync_clinician_canal(session: Any) -> bool:
     """Đồng bộ ống Bước 3 vào editor Bước 7 đang mở; True nếu đã đo lại."""
     editor = getattr(session, "plan_edit", None)
+    before = getattr(editor, "canal_version", None) if editor is not None else None
+    path, error = clinician_canal_for(session)
     if editor is None or getattr(editor, "preview_only", True) or not hasattr(editor, "set_clinician_canal"):
         return False
-    path, error = clinician_canal_for(session)
-    return editor.set_clinician_canal(path, error)
+    updated = editor.set_clinician_canal(path, error)
+    return bool(updated or (before is not None and getattr(editor, "canal_version", None) != before))
 
 
 def edit_context_for_session(session: Any, *, preview_only: Optional[bool] = None) -> EditContext:

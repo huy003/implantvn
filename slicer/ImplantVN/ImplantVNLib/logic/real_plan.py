@@ -87,6 +87,7 @@ def _require_export(session: Any, actor: str, what: str):
     """(pose, ctx, report) khi được xuất; FAIL / va chạm / thiếu số đo ống bắt buộc -> khóa xuất (P1-1b)."""
     if is_ai_actor(actor):
         raise WorkflowGateError(f"Cần mã bác sĩ để xuất {what}")
+    sync_clinician_canal(session)
     miss = session.real_missing(9)
     if miss:
         raise WorkflowGateError(f"Ca mẫu thật chưa xuất được {what}: " + "; ".join(miss))

@@ -382,8 +382,17 @@ class CanalPanel:
             # Directly on ReviewGraph: invalidation must not be blocked by the intake lock.
             gate.graph.new_version(ARTIFACT_ID, by=str(actor).strip(), state="edited_by_clinician")
 
+    def flush_pending(self) -> None:
+        """Flush a queued 0 ms canal edit synchronously before reading canal state."""
+        timer = getattr(self, "_timer", None)
+        if timer is not None and timer.pending:
+            timer.flush()
+
     def clinician_canal(self) -> Any:
         """Canal for Step 7: CanalPath, an error string for invalid manual points, or None."""
+        if self._scene is None or self._bundle is not self.session.demo_bundle or not self._eligible():
+            return None
+        self.flush_pending()
         if self._scene is None or self._bundle is not self.session.demo_bundle or not self._eligible():
             return None
         if self._scene.draft is not None:

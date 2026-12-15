@@ -222,6 +222,10 @@ class ShellSession:
 
     def approval_blocker(self, step_idx: int) -> Optional[str]:
         """Lý do chặn duyệt khi QC chưa hoàn tất hoặc phát hiện lỗi."""
+        if step_idx >= 3 and self.demo_bundle is not None:
+            from .implant_edit import sync_clinician_canal
+
+            sync_clinician_canal(self)
         if step_idx == 4 and self.registration_enabled and self.is_real_case():
             if self.registration_qc is None or self.registration_qc.failed_checks:
                 return "Bước 4: cần kết quả đăng ký với QC TRE, RMS và độ ổn định đạt yêu cầu."
@@ -566,6 +570,9 @@ class ShellSession:
             raise WorkflowGateError(
                 "Vị trí implant đã được bác sĩ chỉnh tay: PDF dựng sẵn là của đề xuất AI gốc, không xuất"
             )
+        from .implant_edit import sync_clinician_canal
+
+        sync_clinician_canal(self)
         if not self.gate.can_export_report():
             raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất PDF")
         blocked = self.plan_safety_blocker()
@@ -628,6 +635,9 @@ class ShellSession:
             raise WorkflowGateError("Cần mã bác sĩ để xuất XNav nghiên cứu")
         if self.plan_is_hand_edited():
             raise WorkflowGateError("Vị trí implant đã được bác sĩ chỉnh tay: gói XNav dựng từ đề xuất AI gốc, không xuất")
+        from .implant_edit import sync_clinician_canal
+
+        sync_clinician_canal(self)
         if not self.gate.can_export_report():
             raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất XNav nghiên cứu")
         blocked = self.plan_safety_blocker()
@@ -654,6 +664,10 @@ class ShellSession:
         return self.gate.step_status(step_idx)
 
     def switch_mode(self, mode: str) -> Dict[str, LayerState]:
+        if mode == "patient_consultation" and self.demo_bundle is not None:
+            from .implant_edit import sync_clinician_canal
+
+            sync_clinician_canal(self)
         self.layers.set_mode(mode, gate=self.gate)
         return self.layers.get_effective_layers(self.gate)
 
@@ -700,6 +714,10 @@ class ShellSession:
         today: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Delegate approved-option cost presentation strictly to ``ivn.cost``."""
+        if self.demo_bundle is not None:
+            from .implant_edit import sync_clinician_canal
+
+            sync_clinician_canal(self)
         if not self.gate.can_enter_patient_mode():
             raise CostError("Chưa duyệt toàn chuỗi điều trị — không thể trình bày chi phí cho bệnh nhân")
         if catalog_raw is not None and today is not None:

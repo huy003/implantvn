@@ -585,7 +585,8 @@ def _shell_case(monkeypatch):
     panel._status = Mock()
     panel._sync_selection = Mock()
     panel.refresh = panel._update_status
-    panel._timer = _CanalTimer(Mock())
+    queued = []
+    panel._timer = _CanalTimer(lambda _delay, cb: queued.append(cb))
     panel._timer.timeout.connect(panel._update_draft)
 
     def draw(c):
@@ -598,7 +599,8 @@ def _shell_case(monkeypatch):
         view._on_approve_step(step)
         return statuses[-1] if statuses else ""
 
-    return SimpleNamespace(session=session, view=view, panel=panel, draw=draw, approve=approve, statuses=statuses)
+    return SimpleNamespace(session=session, view=view, panel=panel, points=points, queued=queued,
+                           draw=draw, approve=approve, statuses=statuses)
 
 
 def _step_approved(gate, step):
@@ -863,15 +865,116 @@ def test_p2_out_of_fov_drag_from_20_000001_to_21_versions_through_the_panel(monk
     assert not h.session.gate.can_export_report()
 
 
-def test_p2_undo_redo_refuse_before_flush_without_a_bound_stack():
+def test_p1_1b_pre_flush_require_export_and_demo_export_block_immediately(monkeypatch, tmp_path):
+    """AUDIT-V250R P1-1b: moving canal points before the 0 ms timer fires must block export/approval at once."""
+    import shutil
+
+    def _approved_case(*, with_editor=True):
+        h = _shell_case(monkeypatch)
+        s = h.session
+        assert h.draw(9.0) is None
+        for step in range(1, 7):
+            h.approve(step)
+            assert _step_approved(s.gate, step)
+        editor = None
+        if with_editor:
+            editor = s.plan_edit = build_editor_for_session(s, actor_provider=lambda: DOCTOR)
+            s.real_decision_pose = editor.current_pose
+        else:
+            s.real_seed = s.demo_bundle.selected_implant
+            s.real_decision_pose = EditPose.from_pose(s.real_seed)
+        for step in (7, 8, 9):
+            h.approve(step)
+            assert _step_approved(s.gate, step)
+        assert not h.panel._timer.pending and s.gate.can_export_report()
+        return h, editor
+
+    # 1. Pre-flush _require_export after moving canal into collision (-0.3 mm).
+    h, editor = _approved_case(with_editor=True)
+    s = h.session
+    _p, _c, rep0 = real_plan._require_export(s, DOCTOR, "PDF")
+    assert rep0.verdict == PASS
+    h.queued.clear()
+    h.points[:] = _ras_line(2.7)  # analytic gap -0.3 mm
+    h.panel._queue_update()
+    assert h.panel._timer.pending and len(h.queued) == 1
+    with pytest.raises(WorkflowGateError, match="Chưa duyệt toàn chuỗi"):
+        real_plan._require_export(s, DOCTOR, "PDF")
+    assert not h.panel._timer.pending and not s.gate.can_export_report()
+    assert editor.last_report.metrics["clearance_canal_mm"] == pytest.approx(-0.3, abs=1e-9)
+    assert editor.last_report.metrics["collision_canal"] is True and editor.last_report.verdict == FAIL
+    version_after_flush = s.gate.graph.a["anatomy_canal"].version
+    h.queued.pop()()  # stale 0 ms Qt timeout arriving later must be a no-op
+    assert s.gate.graph.a["anatomy_canal"].version == version_after_flush
+
+    # 2. Pre-flush export_demo_report must block before shutil.copy2 (copy_called=False).
+    copied = []
+    monkeypatch.setattr(shutil, "copy2", lambda src, dst: copied.append((src, dst)))
+    h2, editor2 = _approved_case(with_editor=True)
+    h2.session.export_demo_report(tmp_path, DOCTOR)
+    assert len(copied) == 1
+    copied.clear()
+    h2.points[:] = _ras_line(2.7)
+    h2.panel._queue_update()
+    assert h2.panel._timer.pending
+    with pytest.raises(WorkflowGateError, match="Chưa duyệt toàn chuỗi"):
+        h2.session.export_demo_report(tmp_path, DOCTOR)
+    assert copied == [] and not h2.panel._timer.pending and not h2.session.gate.can_export_report()
+    assert editor2.last_report.verdict == FAIL and editor2.last_report.metrics["collision_canal"] is True
+
+    # 3. Pre-flush move to another PASS position (x=8.0) still supersedes approval & blocks export.
+    h3, _ = _approved_case(with_editor=False)  # also proves flush works without Step 7 editor
+    h3.points[:] = _ras_line(8.0)
+    h3.panel._queue_update()
+    assert h3.panel._timer.pending
+    with pytest.raises(WorkflowGateError, match="Chưa duyệt toàn chuỗi"):
+        h3.session.export_demo_report(tmp_path, DOCTOR)
+    assert copied == [] and not h3.panel._timer.pending and not h3.session.gate.can_export_report()
+
+    # 4. Re-reading identical coordinates while pending creates NO new version and keeps approval.
+    h4, _ = _approved_case(with_editor=True)
+    v4 = h4.session.gate.graph.a["anatomy_canal"].version
+    h4.panel._queue_update()
+    assert h4.panel._timer.pending
+    _p, _c, rep4 = real_plan._require_export(h4.session, DOCTOR, "PDF")
+    assert rep4.verdict == PASS and not h4.panel._timer.pending
+    assert h4.session.gate.graph.a["anatomy_canal"].version == v4 and h4.session.gate.can_export_report()
+
+    # 5. Pre-flush _on_approve_step blocks downstream approval when Step 3 points just changed.
+    h5 = _shell_case(monkeypatch)
+    assert h5.draw(9.0) is None
+    for step in range(1, 7):
+        h5.approve(step)
+    h5.points[:] = _ras_line(2.7)
+    h5.panel._queue_update()
+    assert h5.panel._timer.pending
+    h5.approve(7)
+    assert not h5.panel._timer.pending and not _step_approved(h5.session.gate, 7)
+    assert h5.session.gate.graph.a["anatomy_canal"].state == "edited_by_clinician"
+
+
+def test_p2_undo_redo_refuse_before_flush_without_a_bound_stack(tmp_path):
     flushed = []
     panel = SessionPanel(capture=Mock(), install=Mock(), apply_cad=Mock(), actor_provider=lambda: DOCTOR,
                          status=Mock(), before_action=lambda: flushed.append(1), live_gate=lambda: None)
-    for action in (panel.undo, panel.redo):
+    for action in (panel.undo, panel.redo, lambda: panel.save(tmp_path / "u.ivnsess.json")):
         with pytest.raises(SessionStateError, match="Chưa nạp ca"):
             action()
     assert flushed == []
 
+    # Standalone bound SessionPanel without has_pending: empty undo/redo skip before_action (== 0).
+    live = SimpleNamespace(gate=WorkflowGate())
+    plain = SessionPanel(capture=Mock(), install=Mock(), apply_cad=Mock(), actor_provider=lambda: DOCTOR,
+                         status=Mock(), before_action=lambda: flushed.append(1), live_gate=lambda: live.gate)
+    plain.bind_case(SessionState("A", "SYNTHETIC_PHANTOM", "bundle", live.gate, CADState()))
+    assert plain.undo() is None and plain.redo() is None and flushed == []
+    # Swapped live gate refuses save() before before_action.
+    live.gate = WorkflowGate()
+    with pytest.raises(SessionStateError, match="Ca đang mở đã thay đổi"):
+        plain.save(tmp_path / "swapped.ivnsess.json")
+    assert flushed == []
+
+    # Bound SessionPanel with has_pending: empty + no pending skips flush; pending edit flushes then undoes.
     live = SimpleNamespace(gate=WorkflowGate())
     pending = []
 
@@ -881,15 +984,45 @@ def test_p2_undo_redo_refuse_before_flush_without_a_bound_stack():
             panel.record_edit(pending.pop())
 
     panel = SessionPanel(capture=Mock(), install=Mock(), apply_cad=Mock(), actor_provider=lambda: DOCTOR,
-                         status=Mock(), before_action=flush, live_gate=lambda: live.gate)
+                         status=Mock(), before_action=flush, has_pending=lambda: bool(pending),
+                         live_gate=lambda: live.gate)
     panel.bind_case(SessionState("A", "SYNTHETIC_PHANTOM", "bundle", live.gate, CADState()))
     flushed.clear()
-    assert panel.redo() is None and flushed == []  # empty redo list: no flush, no side effect
+    assert panel.undo() is None and panel.redo() is None and flushed == []
     pending.append(_cad(1.0))  # an editor change still waiting for its debounce
     assert panel.undo() is not None and flushed == [1]  # flushed into history, then undone
     assert panel.current_cad == CADState() and panel._stack.can_redo
     assert panel.redo() is not None and flushed == [1, 1]
     assert panel.current_cad.canal_radius_mm == 1.0
+
+
+@pytest.mark.parametrize("fail_at", ["on_installed", "apply_cad"])
+def test_p2_failed_open_save_and_empty_adapter_undo_skip_before_action(monkeypatch, tmp_path, fail_at):
+    """AUDIT-V250R P2: after failed open save() raises with before_action==0; empty bound undo skips flush."""
+    session = _FakeShellSession()
+    flushes = []
+    adapter = ShellSessionAdapter(session, editor_provider=lambda: None, window_step_provider=lambda: None,
+                                  actor_provider=lambda: DOCTOR, status=lambda _: None, refresh=lambda: None)
+    orig_flush = adapter._flush_editor
+    adapter.panel._before_action = lambda: (flushes.append(1), orig_flush())
+    adapter.bind_case()
+    assert adapter.panel.undo() is None and adapter.panel.redo() is None and flushes == []
+
+    state_b = SessionState("B", "SYNTHETIC_PHANTOM", "bundle", WorkflowGate(), _cad(2.0))
+    bundle_b = SimpleNamespace(data_kind="SYNTHETIC_PHANTOM", case_key="b", pathway="mandible")
+    monkeypatch.setattr(session_panel, "load_session", lambda path: state_b)
+    monkeypatch.setattr(session_panel, "load_session_bundle", lambda path, state: bundle_b)
+    if fail_at == "on_installed":
+        adapter._on_installed = lambda: (_ for _ in ()).throw(RuntimeError("install boom"))
+    else:
+        monkeypatch.setattr(adapter, "apply_cad", lambda _cad: (_ for _ in ()).throw(RuntimeError("apply boom")))
+    with pytest.raises(RuntimeError):
+        adapter.panel.open(tmp_path / "b.ivnsess.json")
+    assert adapter.panel._stack is None and adapter.panel._bound is None
+    out = tmp_path / "should_not_exist.ivnsess.json"
+    with pytest.raises(SessionStateError):
+        adapter.panel.save(out)
+    assert flushes == [] and not out.exists()
 
 
 AUDIT_AI = ["AI+Reviewer", "AI—Reviewer", "AI–Reviewer", "codex7", "gpt-5", "claude-3", "agent_1", "Agent1",

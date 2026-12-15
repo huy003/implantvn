@@ -154,6 +154,7 @@ class ShellSessionAdapter:
             actor_provider=actor_provider,
             status=status,
             before_action=self._flush_editor,
+            has_pending=self.has_pending_edits,
             refresh=refresh,
             can_edit=self.can_edit,
             live_gate=lambda: self.session.gate,
@@ -271,6 +272,32 @@ class ShellSessionAdapter:
     def can_edit(self) -> bool:
         s = self.session
         return s.demo_bundle is not None and getattr(s.layers, "mode", "clinician") == "clinician"
+
+    def has_pending_edits(self) -> bool:
+        """True when an editor or panel has a queued/unflushed CAD edit not yet in the stack."""
+        editor = getattr(self.session, "plan_edit", None)
+        if editor is not None and getattr(editor, "pending", False):
+            return True
+        if self._shell is not None:
+            panel_editor = getattr(getattr(self._shell, "implant_edit_panel", None), "editor", None)
+            if panel_editor is not None and getattr(panel_editor, "pending", False):
+                return True
+        if self._sync_timer is not None and self._sync_timer.isActive():
+            return True
+        if self._canal is not None and getattr(getattr(self._canal, "_timer", None), "pending", False):
+            return True
+        reg = self._reg
+        if reg is not None:
+            reg_timer = getattr(reg, "_timer", None)
+            if reg_timer is not None and (getattr(reg_timer, "pending", False) or (
+                hasattr(reg_timer, "isActive") and reg_timer.isActive()
+            )):
+                return True
+        s = self.session
+        if (s.is_real_case() and s.real_seed is not None and self.panel._stack is not None
+                and s.current_real_pose() != self.panel.current_cad.implant_pose):
+            return True
+        return False
 
     def _flush_editor(self) -> None:
         editor = self._editor()
