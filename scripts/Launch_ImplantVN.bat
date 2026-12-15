@@ -7,6 +7,8 @@ set "VIRTUAL_ENV="
 set "IMPLANTVN_NO_AUTOLOAD=1"
 for %%D in ("%~dp0..") do set "IMPLANTVN_ROOT=%%~fD"
 set "EXE="
+if defined IMPLANTVN_SLICER_EXE set "IMPLANTVN_SLICER_EXE=%IMPLANTVN_SLICER_EXE:"=%"
+if defined SLICER_EXE set "SLICER_EXE=%SLICER_EXE:"=%"
 if defined IMPLANTVN_SLICER_EXE if exist "%IMPLANTVN_SLICER_EXE%" set "EXE=%IMPLANTVN_SLICER_EXE%"
 if not defined EXE if defined SLICER_EXE if exist "%SLICER_EXE%" set "EXE=%SLICER_EXE%"
 if defined EXE goto launch

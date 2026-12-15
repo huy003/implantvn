@@ -45,6 +45,11 @@ class _SessionDebounce:
         self._callback = previous._callback
 
     @property
+    def _timer(self) -> Any:
+        """Expose the current timer to callers inspecting the original Debouncer."""
+        return self.active._timer
+
+    @property
     def pending(self) -> bool:
         return self.active.pending
 
@@ -122,6 +127,9 @@ class ShellSessionAdapter:
         on_installed: Optional[Callable[[], None]] = None,
     ) -> None:
         self.session = session
+        # Step 7 may attach after bind_case and be edited before any widget signal.
+        session.on_plan_edit_attached = _guard_timer
+        _guard_timer(session.plan_edit)
         self._editor = editor_provider
         self._windows = window_step_provider
         self._status = status
@@ -168,8 +176,7 @@ class ShellSessionAdapter:
         for button in reg.widget.findChildren(qt.QPushButton):
             button.clicked.connect(self._queue_sync)
         self._shell.real_seed_panel.button.clicked.connect(self._queue_sync)
-        # A lazy editor can receive its first local Undo before its first
-        # commit, including in the preview-only mode which has no plan_edit.
+        # Preview-only editors never attach to session.plan_edit.
         panel = self._shell.implant_edit_panel
         for field in panel._edit_widgets:
             signal = field.currentIndexChanged if field is panel.catalog_combo else field.valueChanged

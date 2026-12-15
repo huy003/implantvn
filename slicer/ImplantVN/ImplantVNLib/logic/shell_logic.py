@@ -149,7 +149,8 @@ class ShellSession:
         self._decision_inputs = None
         self.real_fdi_confirmed: Optional[int] = None
         self.real_fdi_confirmed_by: Optional[str] = None
-        self.plan_edit: Any = None  # A10-01: ``logic.implant_edit.PlacementEditor`` (tạo lười ở UI Bước 7)
+        self._plan_edit: Any = None
+        self.on_plan_edit_attached: Optional[Callable[[Any], None]] = None
         self.registration_enabled = False
         self.registration_panel: Any = None
         self.registration_qc: Any = None
@@ -176,6 +177,17 @@ class ShellSession:
             self.draft_implant_pose = None
         if mode == "audit" and not self.step_available_strict(self.current_step):
             self.current_step = 1  # chế độ chặt: về bước đang mở hợp lệ
+
+    @property
+    def plan_edit(self) -> Any:
+        """Editor tạo lười ở Bước 7."""
+        return self._plan_edit
+
+    @plan_edit.setter
+    def plan_edit(self, editor: Any) -> None:
+        if editor is not None and self.on_plan_edit_attached is not None:
+            self.on_plan_edit_attached(editor)
+        self._plan_edit = editor
 
     def drop_plan_edit(self) -> None:
         editor, self.plan_edit = self.plan_edit, None
