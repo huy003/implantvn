@@ -23,6 +23,47 @@ def _read_pose(node):
     return transform_ras_to_lps(slicer.util.arrayFromVTKMatrix(matrix))
 
 
+def _check_dragger_center(panel):
+    from ivn import frames
+
+    node = panel._transform_node
+    assert panel._dragger.checked and panel._transform_observer is not None
+    local = frames.ras_to_lps_points(node.GetCenterOfTransformation())
+    world = frames.apply(_read_pose(node), local)[0]
+    np.testing.assert_allclose(world, panel._pivot(), atol=1e-9, rtol=0)
+
+
+def _check_parent_rollback(panel):
+    import slicer
+    from ImplantVNLib.logic.mrml_bridge import set_linear_transform_from_lps
+    from slicer_e2e_real_chain import _wait_until
+
+    node = panel._transform_node
+    display = node.GetDisplayNode()
+    assert display.GetEditorVisibility() and panel._transform_observer is not None
+    pose = panel._preview_pose.copy()
+    axes = panel._axis_values.copy()
+    parent = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+    try:
+        shift = np.eye(4)
+        shift[:3, 3] = [4., -3., 2.]
+        set_linear_transform_from_lps(parent, shift)
+        # Detaching inside this setter's TransformModifiedEvent crashed Slicer 5.8.1.
+        node.SetAndObserveTransformNodeID(parent.GetID())
+        assert node.GetParentTransformNode() is parent
+        assert not panel._dragger.checked and not display.GetEditorVisibility()
+        assert panel._transform_observer is None and not panel._timer.isActive()
+        _wait_until(lambda: node.GetParentTransformNode() is None, "detach parent", timeout=5)
+        assert panel._model.GetParentTransformNode() is node
+        assert panel.session.registration_qc is None and panel.last_p2v is None
+        assert "CHƯA ĐẠT" in panel._status.text
+        np.testing.assert_array_equal(panel._preview_pose, pose)
+        np.testing.assert_array_equal(panel._axis_values, axes)
+        np.testing.assert_allclose(_read_pose(node), pose, atol=1e-10, rtol=0)
+    finally:
+        slicer.mrmlScene.RemoveNode(parent)
+
+
 def _check_qc(panel, pose, source, dest):
     from ivn import frames
     from ImplantVNLib.logic import reg_step
@@ -88,6 +129,7 @@ def _run_case(shell, key, previous):
     moved = reg_step.manual_transform(base, delta[:3], delta[3:], pivot)
     set_linear_transform_from_lps(node, moved)
     panel._axes[0].setValue(.8)
+    _check_dragger_center(panel)
     expected = reg_step.manual_transform(base, [.8, *delta[1:3]], delta[3:], pivot)
     _wait_until(lambda: not panel._timer.isActive(), "auto QC", timeout=60)
     np.testing.assert_allclose(_read_pose(node), expected, rtol=0, atol=1e-10)
@@ -125,10 +167,18 @@ def _run_case(shell, key, previous):
     assert f"RMS P2V {result.rms_mm:.3f} mm" in panel._status.text
     refined = _check_qc(panel, result.transform_ios_to_cbct, source, dest)
     assert refined < tre and abs(refined - result.heldout_tre_mm) < 1e-9
+    _check_dragger_center(panel)
+    _check_parent_rollback(panel)
+    assert graph is shell.session.gate.graph and vars(graph) == snapshot
+    _click(panel._dragger)
+    panel._reset_manual()
+    _check_dragger_center(panel)
+    np.testing.assert_allclose(_read_pose(node), base, atol=1e-10, rtol=0)
+    _wait_until(lambda: not panel._timer.isActive(), "reset QC", timeout=60)
     np.testing.assert_array_equal(panel._base_pose, base)
     assert graph is shell.session.gate.graph and vars(graph) == snapshot
     assert display.GetEditorVisibility()
-    print(f"[V2-27] {key} PASS drag, rollback, P2V, graph unchanged. "
+    print(f"[V2-27] {key} PASS drag, rollback, deferred parent detach, pivot, P2V, graph unchanged. "
           f"Relative TRE {tre:.6f} -> {refined:.6f} mm, P2V RMS {result.rms_mm:.6f} mm", flush=True)
     return node, display, graph, snapshot
 

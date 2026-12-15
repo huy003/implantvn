@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import sys
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -16,6 +18,7 @@ from ImplantVNLib.ui.reg_panel import RegistrationPanel
 from ivn import frames, reg
 from ivn.geom.grid import LabelMap
 from ivn.geom.phantom_ios import make_ios_cbct_phantom
+from ivn.review import Artifact, ReviewGraph
 
 
 @pytest.fixture(scope="module")
@@ -63,6 +66,89 @@ def test_auto_pivot_oblique_even_volume_or_landmark_center():
     vol = step.RegistrationVolume(np.zeros((6, 8, 10)), affine, (.3, .5, .7), "")
     np.testing.assert_allclose(step.rotation_center(vol, []), [8.25, -1.65, 6.75])
     np.testing.assert_allclose(step.rotation_center(vol, [[1, 2, 3], [5, 6, 7]]), [3, 4, 5])
+
+
+@pytest.fixture
+def drag_panel(monkeypatch):
+    graph = ReviewGraph()
+    graph.add(Artifact("registration", "registration"))
+    panel = RegistrationPanel.__new__(RegistrationPanel)
+    panel.session = SimpleNamespace(gate=SimpleNamespace(graph=graph), registration_qc=object())
+    panel._require_draft = lambda: None
+    panel._pivot = lambda: np.array([15., 7., 39.])
+    panel._preview_pose = np.array([[0., -1, 0, 11], [1., 0, 0, -4], [0., 0, 1, 7], [0., 0, 0, 1]])
+    panel._auto_pose = None
+    panel._updating = False
+    panel._model = Mock()
+    panel._transform_node = Mock()
+    panel._model.GetParentTransformNode.return_value = panel._transform_node
+    panel._transform_observer = None
+    panel._dragger = Mock(checked=True)
+    panel._timer = Mock()
+    panel._status = Mock()
+    monkeypatch.setattr(mrml_bridge, "set_linear_transform_from_lps", Mock())
+    panel._toggle_dragger(True)
+    return panel
+
+
+@pytest.mark.parametrize("state", ["active", "closing", "removed", "replaced"])
+def test_parent_detach_waits_for_event_return_and_checks_scene(drag_panel, monkeypatch, state):
+    panel = drag_panel
+    node = panel._transform_node
+    graph = panel.session.gate.graph
+    snapshot = deepcopy(vars(graph))
+    pose = panel._preview_pose.copy()
+    scene = Mock()
+    scene.IsClosing.return_value = False
+    scene.IsNodePresent.return_value = True
+    timer = Mock()
+    monkeypatch.setitem(sys.modules, "slicer", SimpleNamespace(mrmlScene=scene))
+    monkeypatch.setitem(sys.modules, "qt", SimpleNamespace(QTimer=timer))
+    monkeypatch.setitem(sys.modules, "vtk", SimpleNamespace(vtkMatrix4x4=Mock))
+    parent = scene.AddNewNodeByClass("vtkMRMLLinearTransformNode")
+    observer = node.AddObserver.call_args.args[1]
+
+    def set_parent(parent_id):
+        node.GetParentTransformNode.return_value = parent if parent_id else None
+        if panel._transform_observer is not None:
+            observer(node, node.TransformModifiedEvent)
+
+    node.SetAndObserveTransformNodeID.side_effect = set_parent
+    node.SetAndObserveTransformNodeID(parent.GetID())
+    node.SetAndObserveTransformNodeID.assert_called_once_with(parent.GetID())
+    panel._dragger.setChecked.assert_called_once_with(False)
+    assert panel._transform_observer is None and panel.session.registration_qc is None
+    mrml_bridge.set_linear_transform_from_lps.assert_not_called()
+    timer.singleShot.assert_called_once()
+    delay, callback = timer.singleShot.call_args.args
+    assert delay == 0
+    scene.IsClosing.return_value = state == "closing"
+    scene.IsNodePresent.return_value = state != "removed"
+    if state == "replaced":
+        panel._transform_node = Mock()
+    callback()
+    if state == "active":
+        assert node.GetParentTransformNode() is None
+        mrml_bridge.set_linear_transform_from_lps.assert_called_once_with(node, panel._preview_pose)
+    else:
+        assert node.GetParentTransformNode() is parent
+        mrml_bridge.set_linear_transform_from_lps.assert_not_called()
+    np.testing.assert_array_equal(panel._preview_pose, pose)
+    assert panel.session.gate.graph is graph and vars(graph) == snapshot
+
+
+def test_display_pose_recomputes_local_ras_center_only_with_dragger_enabled(drag_panel):
+    panel = drag_panel
+    set_center = panel._transform_node.SetCenterOfTransformation
+    pose = panel._preview_pose.copy()
+    pose[:3, 3] += [2., -3., 1.]
+    panel._display_pose(pose)
+    assert set_center.call_count == 2
+    local = frames.ras_to_lps_points(set_center.call_args.args)
+    np.testing.assert_allclose(frames.apply(pose, local)[0], panel._pivot(), atol=1e-12, rtol=0)
+    panel._dragger.checked = False
+    panel._display_pose(panel._preview_pose)
+    assert set_center.call_count == 2
 
 
 @pytest.mark.parametrize("with_holdout", [False, True])

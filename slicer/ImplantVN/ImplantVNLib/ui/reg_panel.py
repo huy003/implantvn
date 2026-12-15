@@ -379,6 +379,11 @@ class RegistrationPanel:
         self._dragger.setChecked(False)
         self._dragger.blockSignals(previous)
 
+    def _set_dragger_center(self, pose: np.ndarray) -> None:
+        # The CBCT pivot is fixed in world space. Slicer stores it in local IOS RAS.
+        center = frames.apply(frames.inverse_rigid(pose), self._pivot())
+        self._transform_node.SetCenterOfTransformation(*mrml.points_lps_to_ras(center)[0])
+
     def _toggle_dragger(self, checked: bool) -> None:
         if not checked:
             self._hide_dragger()
@@ -390,9 +395,7 @@ class RegistrationPanel:
             display = node.GetDisplayNode()
             if display is None or not display.IsA("vtkMRMLTransformDisplayNode"):
                 raise reg.RegistrationError("Không tạo được tay kéo đăng ký")
-            # Slicer stores the rotation centre in the transform's local (IOS) frame.
-            center = frames.apply(frames.inverse_rigid(self._preview_pose), self._pivot())
-            node.SetCenterOfTransformation(*mrml.points_lps_to_ras(center)[0])
+            self._set_dragger_center(self._preview_pose)
             display.SetEditorScalingEnabled(False)
             display.SetEditorScalingSliceEnabled(False)
             display.SetEditorTranslationEnabled(True)
@@ -429,10 +432,26 @@ class RegistrationPanel:
             self._timer.stop()
             self.last_p2v = self.session.registration_qc = None
             if node.GetParentTransformNode() is not None:
+                import qt
+
                 self._hide_dragger()
-                node.SetAndObserveTransformNodeID(None)
-            self._display_pose(self._preview_pose)
+                # Slicer 5.8 is still updating the C++ reference list in this event.
+                # Re-entering SetAndObserveTransformNodeID here crashes the process.
+                qt.QTimer.singleShot(0, partial(self._detach_parent, node))
+            else:
+                self._display_pose(self._preview_pose)
             self._show_error(exc)
+
+    def _detach_parent(self, node: Any) -> None:
+        import slicer
+
+        scene = slicer.mrmlScene
+        if (node is not self._transform_node or scene is None or scene.IsClosing()
+                or not scene.IsNodePresent(node) or node.GetParentTransformNode() is None):
+            return
+        node.SetAndObserveTransformNodeID(None)
+        if self._model is not None and self._model.GetParentTransformNode() is node:
+            self._display_pose(self._preview_pose)
 
     def _display_pose(self, pose: Any) -> None:
         if self._model is None or self._model.GetScene() is None:
@@ -445,6 +464,8 @@ class RegistrationPanel:
                 mrml.set_linear_transform_from_lps(self._transform_node, np.eye(4))
             else:
                 mrml.set_linear_transform_from_lps(self._transform_node, pose)
+                if self._dragger.checked:
+                    self._set_dragger_center(pose)
                 self._model.SetAndObserveTransformNodeID(self._transform_node.GetID())
                 approved = self.session.gate.graph.a["registration"].state == "approved"
                 auto = self._auto_pose is not None and pose is self._auto_pose
