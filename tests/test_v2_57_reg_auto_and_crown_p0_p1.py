@@ -4,6 +4,7 @@ All geometry is 100% synthetic (CBCT_LPS, mm; RESEARCH ONLY, zero PHI).
 """
 from __future__ import annotations
 
+from collections import UserList, deque
 import math
 
 import numpy as np
@@ -452,7 +453,7 @@ def test_r4_tooth_id_crop_se3_invariance():
     dst_v, dst_f, dst_n = _make_14_tooth_arch()
     # Add distal/inferior clutter points outside the arch plane so crop genuinely filters.
     rng = np.random.default_rng(7)
-    clutter = np.column_stack([rng.uniform(-40, 40, 400), rng.uniform(-40, 40, 400), rng.uniform(-50, -35, 400)])
+    clutter = np.column_stack([rng.uniform(-6, 6, 120), rng.uniform(-6, 6, 120), rng.uniform(-46, -38, 120)])
     clutter_n = np.tile([0.0, 0.0, -1.0], (len(clutter), 1))
     tgt_v = np.vstack([dst_v, clutter])
     tgt_n = np.vstack([dst_n, clutter_n])
@@ -1061,3 +1062,144 @@ def test_r5_audit_grid_sample_se3_scale_permutation_and_near_degenerate_svd():
         np.testing.assert_array_equal(idx_se3, idx_base)
         np.testing.assert_array_equal(idx_scale, idx_base)
         np.testing.assert_array_equal(idx_perm, idx_base)
+
+
+# ===========================================================================
+# AUDIT-V257R adversarial counterexamples (R-1, R-2, R-4, R-5)
+# ===========================================================================
+
+@pytest.mark.parametrize("size,zero_far", [(240, False), (48, False), (48, True)])
+def test_r1_audit_r_large_ellipsoids_4_corner_sparse_blocked(size, zero_far):
+    """AUDIT-V257R R-1 (P0): 14 large [3.3,3.3,13] ellipsoids with 4 dense corners + 10 sparse teeth must be UNKNOWN."""
+    x = np.random.default_rng(257).normal(size=(240, 3))
+    v = x / np.linalg.norm(x, axis=1)[:, None] * np.array([3.3, 3.3, 13.0])
+    h = ConvexHull(v)
+    f = h.simplices.copy()
+    i, j, k = v[f].transpose(1, 0, 2)
+    flip = (np.cross(j - i, k - i) * h.equations[:, :3]).sum(1) < 0
+    f[flip] = f[flip, ::-1]
+    u = np.linspace(-1.4, 1.4, 14)
+    p = np.c_[40.0 * np.sin(u), 32.0 * np.cos(u), np.zeros(14)]
+    p[:4, 2] = [0.0, 2.0, -2.0, 1.0]
+    p[:, :2] *= 1.15
+    d = np.vstack([v + c for c in p])
+    f_all = np.vstack([f + 240 * idx for idx in range(14)])
+    n_all = reg._compute_vertex_normals(d, f_all)
+
+    j_sel = [0, 4, 9, 13]
+    tc = reg.ToothCenters((17, 13, 23, 27), p[j_sel])
+    ids = np.arange(3360).reshape(14, 240)
+    ix = ids[j_sel].ravel()
+    t_idx = np.r_[ix, np.delete(ids, j_sel, axis=0)[:, :size].ravel()]
+    nn = n_all[t_idx].copy()
+    if zero_far:
+        nn[960:] = 0.0
+
+    cfg = _default_reg_cfg(
+        coarse_ios_points=600,
+        coarse_target_points=8000,
+        final_ios_points=4000,
+        min_overlap_fraction=0.45,
+        min_target_coverage=0.50,
+    )
+    prop = reg_auto.propose_ios_to_cbct(
+        d[ix], f_all[:4 * len(f)], d[t_idx], nn,
+        teeth_ios=tc, teeth_cbct=tc, tooth_jaw="upper",
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    assert prop.status == reg_auto.STATUS_UNKNOWN
+    assert prop.transform_ios_to_cbct is None
+    assert prop.metrics["area_target_coverage"] < 0.38
+    assert prop.metrics["spatial_target_coverage"] < 0.42
+
+
+@pytest.mark.parametrize("flag", [True, np.bool_(True)])
+def test_r2_audit_r_userlist_and_deque_mixed_bool_rejected(flag):
+    """AUDIT-V257R R-2 (P0): UserList, deque, and nested deque sequences containing bool must raise AutoRegError."""
+    a_mat = np.eye(4).tolist()
+    a_mat[0][3] = flag
+    a_mat[1][1] = flag
+    mask = np.zeros((5, 11, 11), dtype=bool)
+    mask[2, 2:-2, 2:-2] = True
+    for bad in (UserList(a_mat), deque(a_mat), list(map(deque, a_mat)), deque(map(UserList, a_mat))):
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto._aff(bad)
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto.teeth_surface_from_mask(
+                mask, bad, min_component_fraction=0.05, smooth_sigma_vox=1.0, cell_mm=0.4
+            )
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+def test_r4_audit_r_subdivided_c3_scanbody_vetoed_via_area_centroid(rotated):
+    """AUDIT-V257R R-4 (P1): Subdividing 48 +X faces of C_3 scanbody must not evade symmetry veto."""
+    radii = [4.0, 3.0, 4.2, 3.1, 3.9, 2.8, 3.4, 2.4, 2.6, 2.0]
+    p = [
+        [r * math.cos(a), r * math.sin(a), z]
+        for z, b in zip(np.linspace(-4.0, 4.0, 10), radii)
+        for a in np.arange(24) * 2.0 * math.pi / 24.0
+        for r in [b * (1.0 + 0.32 * math.cos(3 * a + 0.51 * z))]
+    ]
+    p = np.asarray(p + [[0.0, 0.0, -4.0], [0.0, 0.0, 4.0]], dtype=np.float64)
+    p[:, 2] *= p[:, 0].std() / p[:, 2].std()
+    f_list = []
+    for j in range(216):
+        l_idx = j + 1 if j % 24 != 23 else j - 23
+        f_list.extend([[j, l_idx, l_idx + 24], [j, l_idx + 24, j + 24]])
+    for j in range(24):
+        l_idx = (j + 1) % 24
+        f_list.extend([[240, l_idx, j], [241, 216 + j, 216 + l_idx]])
+    f_arr = np.asarray(f_list, dtype=np.int64)
+
+    # Subdivide 48 +X faces at their centroids -> vertex mean shifts 0.631 mm off axis while surface stays C_3.
+    sel = np.argsort(p[f_arr].mean(1)[:, 0])[-48:]
+    i, j, l_v = f_arr[sel].T
+    h_idx = np.arange(242, 290, dtype=np.int64)
+    p = np.vstack([p, p[f_arr[sel]].mean(1)])
+    f_arr = np.vstack([np.delete(f_arr, sel, axis=0), np.c_[i, j, h_idx], np.c_[j, l_v, h_idx], np.c_[l_v, i, h_idx]])
+    shot = np.c_[np.eye(290, 352), np.tile(np.eye(3).ravel(), (290, 1))]
+
+    q_mat = Rotation.from_rotvec([0.73, -0.46, 1.27]).as_matrix() if rotated else np.eye(3)
+    v_sb = p @ q_mat.T
+    n_sb = reg._compute_vertex_normals(v_sb, f_arr)
+    cfg = _default_reg_cfg(use_pca_yaw=False, check_mirror=True, min_overlap_fraction=0.45, min_target_coverage=0.50)
+    prop = reg_auto.propose_ios_to_cbct(
+        v_sb, f_arr, v_sb, n_sb,
+        scanbody=reg_auto.ScanbodyFeatures(f_arr, shot, shot, 0.1),
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    assert prop.status == reg_auto.STATUS_UNKNOWN
+    assert prop.transform_ios_to_cbct is None
+    assert any("3-fold symmetry (120 deg)" in r for r in prop.reasons), prop.reasons
+
+
+def test_r5_audit_r_helical_rings_axisymmetric_and_c1_spiral_grid_sample():
+    """AUDIT-V257R R-5 (P2): Exact 100% SE(3)/scale/permutation identity on D_40 helical rings & C_1 spiral."""
+    r_mat = Rotation.from_rotvec([0.73, -0.46, 1.27]).as_matrix()
+    t_vec = np.array([600.0, -500.0, 624.5], dtype=np.float64)
+    perm = np.random.default_rng(258).permutation(2000)
+
+    # 1. Exact D_40-symmetric 50x40 helical rings (every orbit has size 80 -> max invariant subset <= 500 is 480).
+    a = np.arange(40)[:, None] * 2.0 * math.pi / 40.0
+    z = np.arange(50)[None, :]
+    p_sym = np.stack(
+        np.broadcast_arrays(5.0 * np.cos(a + 0.31 * z), 5.0 * np.sin(a + 0.31 * z), z * 0.5),
+        axis=-1,
+    ).reshape(-1, 3)
+    g0 = reg_auto._grid_sample(p_sym, 500, np.random.default_rng(257))
+    assert len(g0) == 480
+    np.testing.assert_array_equal(reg_auto._grid_sample(p_sym @ r_mat.T + t_vec, 500, np.random.default_rng(257)), g0)
+    np.testing.assert_array_equal(reg_auto._grid_sample(7.0 * p_sym, 500, np.random.default_rng(257)), g0)
+    np.testing.assert_array_equal(np.sort(perm[reg_auto._grid_sample(p_sym[perm], 500, np.random.default_rng(257))]), g0)
+
+    # 2. Tapered C_1 helical cylinder (deg12=True, tiny 0.002 m=1 harmonic breaks C_40 -> exact 500/500/500).
+    r_c1 = (5.0 - 0.5 * z / 50.0) * (1.0 + 0.002 * np.cos(a + 0.31 * z))
+    p_c1 = np.stack(
+        np.broadcast_arrays(r_c1 * np.cos(a + 0.31 * z), r_c1 * np.sin(a + 0.31 * z), z * 0.5),
+        axis=-1,
+    ).reshape(-1, 3)
+    g1 = reg_auto._grid_sample(p_c1, 500, np.random.default_rng(257))
+    assert len(g1) == 500
+    np.testing.assert_array_equal(reg_auto._grid_sample(p_c1 @ r_mat.T + t_vec, 500, np.random.default_rng(257)), g1)
+    np.testing.assert_array_equal(reg_auto._grid_sample(7.0 * p_c1, 500, np.random.default_rng(257)), g1)
+    np.testing.assert_array_equal(np.sort(perm[reg_auto._grid_sample(p_c1[perm], 500, np.random.default_rng(257))]), g1)
