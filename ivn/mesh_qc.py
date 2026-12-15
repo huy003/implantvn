@@ -157,6 +157,85 @@ def check_mesh(
     }
 
 
+def _component_closed_orientation(
+    v: np.ndarray,
+    f: np.ndarray,
+    topo: object,
+) -> tuple[str, bool | None, list[float] | None, int]:
+    """Kiểm tra hướng từng thành phần vỏ kín độc lập (tránh tổng thể tích dương che vỏ đảo hướng).
+
+    Trả ``(orientation_status, positive_signed_volume, component_signed_volumes, n_inverted_components)``.
+    Khi có >= 2 vỏ kín có hộp bao chồng lấn (có thể lồng nhau / rỗng ruột chưa phân giải), trả
+    ``NESTED_OR_UNDETERMINED`` và ``positive_signed_volume=False`` (không tự gắn ``POSITIVE_OUTWARD``).
+    """
+    if not topo.is_oriented:  # type: ignore[attr-defined]
+        return "INCONSISTENT", None, None, 0
+    if topo.signed_volume is None:  # type: ignore[attr-defined]
+        return "OPEN_UNVERIFIED", None, None, 0
+
+    ncomp = int(topo.n_components)  # type: ignore[attr-defined]
+    total_vol = float(topo.signed_volume)  # type: ignore[attr-defined]
+    if ncomp <= 1:
+        if total_vol > 0.0:
+            return "POSITIVE_OUTWARD", True, [total_vol], 0
+        return "INVERTED_NEGATIVE_VOLUME", False, [total_vol], 1
+
+    from ivn.mesh_ops import _build_edge_table, _face_labels, _signed_volume
+
+    distinct = (f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])
+    fv = f[distinct]
+    et = _build_edge_table(fv, len(v))
+    _, lab = _face_labels(et)
+
+    comp_vols: list[float] = []
+    comp_mins: list[np.ndarray] = []
+    comp_maxs: list[np.ndarray] = []
+    for cid in range(ncomp):
+        fc = fv[lab == cid]
+        comp_vols.append(float(_signed_volume(v, fc)))
+        pts_c = v[np.unique(fc)]
+        comp_mins.append(pts_c.min(axis=0))
+        comp_maxs.append(pts_c.max(axis=0))
+
+    def _bbox_contains(o_min: np.ndarray, o_max: np.ndarray, i_min: np.ndarray, i_max: np.ndarray) -> bool:
+        return bool(np.all(o_min <= i_min) and np.all(o_max >= i_max))
+
+    n_neg = sum(1 for vol in comp_vols if vol <= 0.0)
+    if n_neg == ncomp:
+        return "INVERTED_NEGATIVE_VOLUME", False, comp_vols, n_neg
+
+    n_exterior_inverted = 0
+    has_nested_candidate = False
+    for i in range(ncomp):
+        vi = comp_vols[i]
+        if vi <= 0.0:
+            inside_larger_pos = any(
+                j != i
+                and comp_vols[j] > abs(vi)
+                and _bbox_contains(comp_mins[j], comp_maxs[j], comp_mins[i], comp_maxs[i])
+                for j in range(ncomp)
+            )
+            if inside_larger_pos:
+                has_nested_candidate = True
+            else:
+                n_exterior_inverted += 1
+        else:
+            inside_larger_pos = any(
+                j != i
+                and comp_vols[j] > vi
+                and _bbox_contains(comp_mins[j], comp_maxs[j], comp_mins[i], comp_maxs[i])
+                for j in range(ncomp)
+            )
+            if inside_larger_pos:
+                has_nested_candidate = True
+
+    if n_exterior_inverted > 0:
+        return "MIXED_COMPONENT_ORIENTATION", False, comp_vols, n_neg
+    if has_nested_candidate:
+        return "NESTED_OR_UNDETERMINED", False, comp_vols, n_neg
+    return "POSITIVE_OUTWARD", True, comp_vols, 0
+
+
 def summarize_mesh_qc(
     vertices: np.ndarray,
     faces: np.ndarray,
@@ -169,7 +248,7 @@ def summarize_mesh_qc(
     """Tổng hợp đầy đủ QC lưới: ``check_mesh`` + topology (Euler, biên, thành phần, diện tích/thể tích) + tự giao.
 
     Không tự sửa lưới, không đổi đơn vị và không nới lỏng ``ok``. Khi ``check_self_intersections=False``,
-    trường ``self_intersections`` trả ``None`` (không bao giờ trả 0 giả khi chưa kiểm tra).
+    trường ``self_intersections`` và ``self_intersection_pairs`` trả ``None`` (không bao giờ trả 0 giả).
     """
     from ivn.mesh_ops import mesh_topology_report
 
@@ -179,16 +258,45 @@ def summarize_mesh_qc(
     topo = mesh_topology_report(v, f, area_tol_mm2=area_tol_mm2)
 
     si_count: int | None = None
+    si_pairs: list[list[int]] | None = None
     if check_self_intersections:
         from ivn.mesh_selfint import self_intersections as _self_intersections
 
-        hits, _coplanar = _self_intersections(
-            v,
-            f,
-            check_patch=self_intersection_check_patch,
-            backend=self_intersection_backend,
-        )
-        si_count = int(hits)
+        try:
+            res = _self_intersections(
+                v,
+                f,
+                check_patch=self_intersection_check_patch,
+                backend=self_intersection_backend,
+                return_pairs=True,
+            )
+        except (ValueError, TypeError, RuntimeError) as exc:
+            raise MeshError(f"Lỗi backend kiểm tra tự giao: {exc}") from exc
+
+        if not isinstance(res, tuple) or len(res) < 2:
+            raise MeshError("Backend kiểm tra tự giao trả dữ liệu không hợp lệ")
+        hits_raw = res[0]
+        if isinstance(hits_raw, bool) or not isinstance(hits_raw, (int, np.integer)):
+            raise MeshError(f"Số cặp tự giao không hợp lệ từ backend: {hits_raw!r}")
+        si_count = int(hits_raw)
+        if si_count < 0:
+            raise MeshError(f"Số cặp tự giao âm không hợp lệ từ backend: {si_count}")
+        if len(res) >= 3 and res[2] is not None:
+            try:
+                pairs_arr = np.asarray(res[2], dtype=np.int64)
+            except (ValueError, TypeError) as exc:
+                raise MeshError(f"Mảng chỉ số cặp tự giao không hợp lệ: {exc}") from exc
+            if pairs_arr.size == 0:
+                si_pairs = []
+            elif pairs_arr.ndim == 2 and pairs_arr.shape[1] == 2:
+                si_pairs = [
+                    [a, b]
+                    for a, b in sorted({(min(int(p[0]), int(p[1])), max(int(p[0]), int(p[1]))) for p in pairs_arr})
+                ]
+            else:
+                raise MeshError(f"Mảng cặp tự giao phải có shape (K, 2), nhận {pairs_arr.shape}")
+        else:
+            si_pairs = [] if si_count == 0 else None
 
     units_warning: str | None = None
     try:
@@ -198,20 +306,15 @@ def summarize_mesh_qc(
         units_warning = str(exc)
 
     signed_volume = None if topo.signed_volume is None else float(topo.signed_volume)
-    positive_signed_volume = None if signed_volume is None else bool(signed_volume > 0.0)
-    if not topo.is_oriented:
-        orientation_status = "INCONSISTENT"
-    elif signed_volume is None:
-        orientation_status = "OPEN_UNVERIFIED"
-    elif signed_volume > 0.0:
-        orientation_status = "POSITIVE_OUTWARD"
-    else:
-        orientation_status = "INVERTED_NEGATIVE_VOLUME"
+    orientation_status, positive_signed_volume, component_signed_volumes, n_inverted_components = (
+        _component_closed_orientation(v, f, topo)
+    )
 
     units_verified_mm = bool(units_status == "mm")
     geometry_manifold_ok = bool(
         base["ok"]
         and topo.is_closed_manifold
+        and (orientation_status == "POSITIVE_OUTWARD")
         and bool(positive_signed_volume)
         and (si_count == 0 if si_count is not None else False)
     )
@@ -224,16 +327,22 @@ def summarize_mesh_qc(
         cad_blockers.append(f"{topo.n_nonmanifold_vertices} đỉnh non-manifold (đỉnh thắt: {topo.n_pinch_vertices})")
     if not topo.is_watertight:
         cad_blockers.append(f"lưới hở ({topo.n_boundary_edges} cạnh biên)")
-    if not topo.is_oriented:
+    if orientation_status == "INCONSISTENT":
         cad_blockers.append(f"hướng mặt mâu thuẫn ({topo.n_inconsistent_edges} cạnh)")
-    elif signed_volume is not None and signed_volume <= 0.0:
+    elif orientation_status == "INVERTED_NEGATIVE_VOLUME":
         cad_blockers.append("thể tích có dấu âm (đảo hướng mặt)")
+    elif orientation_status == "MIXED_COMPONENT_ORIENTATION":
+        cad_blockers.append(
+            f"có {n_inverted_components}/{topo.n_components} vỏ kín bị đảo hướng (thể tích thành phần âm)"
+        )
+    elif orientation_status == "NESTED_OR_UNDETERMINED":
+        cad_blockers.append("nhiều vỏ kín có hộp bao chồng lấn — chưa phân giải quan hệ chứa nhau (UNDETERMINED)")
     if si_count is None:
         cad_blockers.append("chưa kiểm tra tự giao (si=None)")
     elif si_count > 0:
         cad_blockers.append(f"{si_count} cặp mặt tự giao")
     if not units_verified_mm:
-        cad_blockers.append("đơn vị chưa xác nhận trong miền cung răng (15–200 mm)")
+        cad_blockers.append("cảnh báo đơn vị / kích thước AABB ngoài miền cung răng (15–200 mm)")
 
     strict_cad_ok = bool(geometry_manifold_ok and units_verified_mm)
     return {
@@ -258,9 +367,12 @@ def summarize_mesh_qc(
         "is_closed_manifold": bool(topo.is_closed_manifold),
         "positive_signed_volume": positive_signed_volume,
         "orientation_status": orientation_status,
+        "component_signed_volumes_mm3": component_signed_volumes,
+        "n_inverted_components": int(n_inverted_components),
         "surface_area_mm2": float(topo.surface_area),
         "signed_volume_mm3": signed_volume,
         "self_intersections": si_count,
+        "self_intersection_pairs": si_pairs,
         "bbox_mm": base["bbox_mm"],
         "units_mm_status": units_status,
         "units_verified_mm": units_verified_mm,

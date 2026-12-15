@@ -4,11 +4,12 @@ Hoạt động gắn gọn trong ngăn tùy chọn gập sẵn của shell 3D Sl
 - Chọn tệp nhập/xuất ``.stl`` / ``.ply`` / ``.obj``.
 - Hiển thị bảng QC đầy đủ (Euler, boundary edges, components, non-manifold edges & vertices/pinch,
   orientation, units, self-intersection, area, volume, kết luận CAD tách biệt).
-- Chặn fail-closed với lưới suy biến, non-manifold, tự giao mới ở STL, tọa độ không hữu hạn,
-  định dạng lạ, symlink hoặc đường dẫn sai.
-- Gắn chặt nguồn với ca hiện tại: đổi/đóng ca hoặc nhập lỗi sẽ xóa sạch cache/bảng/lựa chọn/đường dẫn
-  và khóa xuất để chống rò dữ liệu giữa các ca.
-- Dùng tên sinh nội bộ, ẩn đường dẫn cục bộ khỏi thông báo sao chép được.
+- Chặn fail-closed với lưới suy biến, non-manifold, vỏ kín đảo hướng, cặp tự giao mới ở STL,
+  STL chặt khi tắt SI, tọa độ không hữu hạn, định dạng lạ, symlink hoặc đường dẫn sai.
+- Gắn chặt nguồn với ca hiện tại: nhập lỗi, đóng ca, đổi ca chưa refresh hoặc panel đã dispose
+  đều xóa sạch trạng thái/bảng/node tạm/đường dẫn xuất và khóa nút xuất, KHÔNG tự rơi sang
+  lưới khác trong bundle.
+- Dùng tên sinh nội bộ, ẩn đường dẫn và tên tệp tùy ý khỏi thông báo sao chép được.
 - Giữ nhãn ``ESTIMATED / RESEARCH ONLY`` và KHÔNG thay đổi ``ReviewGraph``.
 """
 from __future__ import annotations
@@ -104,6 +105,8 @@ class MeshIOPanel:
 
         self._bound_case: Optional[Tuple[Any, ...]] = _session_case_token(session)
         self._source_case_token: Optional[Tuple[Any, ...]] = None
+        self._source_invalidated: bool = False
+        self._prefer_last_import: bool = False
         self._disposed: bool = False
 
         self.last_import: Optional[MeshQCResult] = None
@@ -163,7 +166,6 @@ class MeshIOPanel:
         opts.addWidget(self.selfint_checkbox)
         lay.addLayout(opts)
 
-        # Nhập tệp lưới
         imp_row = qt.QHBoxLayout()
         self.import_path_edit = qt.QLineEdit()
         self.import_path_edit.setPlaceholderText("Đường dẫn tệp nhập (.stl / .ply / .obj)")
@@ -176,7 +178,6 @@ class MeshIOPanel:
         imp_row.addWidget(self.import_button)
         lay.addLayout(imp_row)
 
-        # Chọn nguồn xuất (MRML node hoặc lưới bundle hiện tại)
         form = qt.QFormLayout()
         if _slicer_scene_available() and hasattr(slicer, "qMRMLNodeComboBox"):
             combo = slicer.qMRMLNodeComboBox()
@@ -186,12 +187,12 @@ class MeshIOPanel:
             combo.addEnabled = False
             combo.removeEnabled = False
             combo.setMRMLScene(slicer.mrmlScene)
-            combo.connect("currentNodeChanged(vtkMRMLNode*)", lambda _n=None: self._sync_controls())
+            combo.connect("currentNodeChanged(vtkMRMLNode*)", self._on_mrml_selection_changed)
             self.model_selector = combo
             form.addRow("Node MRML cần xuất/QC", combo)
 
         self.bundle_mesh_combo = qt.QComboBox()
-        self.bundle_mesh_combo.currentIndexChanged.connect(lambda _i=0: self._sync_controls())
+        self.bundle_mesh_combo.currentIndexChanged.connect(self._on_bundle_selection_changed)
         form.addRow("Hoặc lưới ca hiện tại", self.bundle_mesh_combo)
 
         self.format_combo = qt.QComboBox()
@@ -258,6 +259,35 @@ class MeshIOPanel:
     def qc_rows(self) -> List[Tuple[str, str]]:
         return list(self._qc_rows)
 
+    def _on_mrml_selection_changed(self, node: Any = None) -> None:
+        if self._disposed:
+            return
+        if node is not None:
+            self._source_invalidated = False
+            self._prefer_last_import = False
+        self._sync_controls()
+
+    def _on_bundle_selection_changed(self, index: int = -1) -> None:
+        if self._disposed:
+            return
+        if index >= 0:
+            self._source_invalidated = False
+            self._prefer_last_import = False
+        self._sync_controls()
+
+    def select_bundle_mesh(self, index: int) -> None:
+        """Chọn tường minh lưới bundle của ca hiện tại và khôi phục quyền xuất/QC."""
+        if self._disposed:
+            return
+        if self.bundle_mesh_combo is not None:
+            if hasattr(self.bundle_mesh_combo, "setCurrentIndex"):
+                self.bundle_mesh_combo.setCurrentIndex(int(index))
+            elif hasattr(self.bundle_mesh_combo, "currentIndex"):
+                self.bundle_mesh_combo.currentIndex = int(index)
+        self._source_invalidated = False
+        self._prefer_last_import = False
+        self._sync_controls()
+
     def _set_status(self, message: str, *, is_error: bool = False) -> None:
         safe = sanitize_error_text(message) if is_error else str(message)
         self.last_error = safe if is_error else None
@@ -274,17 +304,42 @@ class MeshIOPanel:
             self.qc_table.setItem(row_idx, 0, qt.QTableWidgetItem(str(key)))
             self.qc_table.setItem(row_idx, 1, qt.QTableWidgetItem(str(val)))
 
-    def _clear_active_import_state(self) -> None:
-        """Xóa nguồn nhập & bảng QC cũ khi nhập thất bại để tránh rò dữ liệu cũ."""
+    def _clear_after_failed_import(self) -> None:
+        """Cô lập hoàn toàn nguồn sau lần nhập lỗi: xóa cache/node tạm/đường dẫn xuất & khóa xuất."""
+        self.clear_imported_nodes()
         self.last_import = None
+        self.last_export = None
         self.last_qc = None
         self._source_case_token = None
+        self._source_invalidated = True
+        self._prefer_last_import = False
         self.step.clear()
         self._populate_qc_table([])
-        if self.model_selector is not None:
-            cur = self.model_selector.currentNode()
-            if cur is not None and cur in self._imported_nodes:
-                self.model_selector.setCurrentNode(None)
+        if self.model_selector is not None and hasattr(self.model_selector, "setCurrentNode"):
+            self.model_selector.blockSignals(True)
+            self.model_selector.setCurrentNode(None)
+            self.model_selector.blockSignals(False)
+        if self.bundle_mesh_combo is not None:
+            if hasattr(self.bundle_mesh_combo, "blockSignals"):
+                self.bundle_mesh_combo.blockSignals(True)
+            if hasattr(self.bundle_mesh_combo, "setCurrentIndex"):
+                self.bundle_mesh_combo.setCurrentIndex(-1)
+            elif hasattr(self.bundle_mesh_combo, "currentIndex"):
+                try:
+                    self.bundle_mesh_combo.currentIndex = -1
+                except AttributeError:
+                    pass
+            if hasattr(self.bundle_mesh_combo, "blockSignals"):
+                self.bundle_mesh_combo.blockSignals(False)
+        if self.export_path_edit is not None:
+            self.export_path_edit.clear()
+
+    def _clear_stale_qc_on_error(self) -> None:
+        """Xóa QC/CAD cũ khi backend kiểm tra hoặc xuất thất bại (không giữ kết luận ĐẠT cũ)."""
+        self.last_qc = None
+        self.last_export = None
+        self.step.last_export = None
+        self._populate_qc_table([])
 
     def reset_for_case_change(self) -> None:
         """Xóa toàn bộ lựa chọn, cache, bảng QC, đường dẫn và node nhập tạm khi đóng/đổi ca."""
@@ -294,12 +349,18 @@ class MeshIOPanel:
         self.last_qc = None
         self.last_error = None
         self._source_case_token = None
+        self._source_invalidated = False
+        self._prefer_last_import = False
         self.step.clear()
         self._populate_qc_table([])
         if self.model_selector is not None and hasattr(self.model_selector, "setCurrentNode"):
+            self.model_selector.blockSignals(True)
             self.model_selector.setCurrentNode(None)
+            self.model_selector.blockSignals(False)
         if self.bundle_mesh_combo is not None:
+            self.bundle_mesh_combo.blockSignals(True)
             self.bundle_mesh_combo.clear()
+            self.bundle_mesh_combo.blockSignals(False)
         if self.import_path_edit is not None:
             self.import_path_edit.clear()
         if self.export_path_edit is not None:
@@ -309,19 +370,34 @@ class MeshIOPanel:
             self.status_label.setStyleSheet("")
         self._sync_controls()
 
-    def _sync_case_binding(self) -> bool:
-        """Đồng bộ với ca hiện tại; trả False nếu phiên đã đóng (không có ca đang mở)."""
+    def _sync_case_binding(self, *, allow_rebind: bool = False) -> bool:
+        """Kiểm tra gắn kết phiên ca. Trả False nếu ca đã đóng hoặc đổi ca mà chưa refresh."""
         if self.session is None:
             return True
         current_token = _session_case_token(self.session)
         has_case = getattr(self.session, "demo_bundle", None) is not None
-        if current_token != self._bound_case or not has_case:
-            self._bound_case = current_token
+        if not has_case:
+            if current_token != self._bound_case or self.last_import is not None or self.last_qc is not None or self._qc_rows:
+                if allow_rebind:
+                    self._bound_case = current_token
+                self.reset_for_case_change()
+            self._source_invalidated = True
+            self._sync_controls()
+            return False
+        if current_token != self._bound_case:
             self.reset_for_case_change()
-            return has_case
+            if not allow_rebind:
+                # Đổi bundle trực tiếp trước khi refresh: KHÔNG tự gắn lại sang ca mới!
+                self._source_invalidated = True
+                self._sync_controls()
+                return False
+            self._bound_case = current_token
+            return True
         return True
 
     def _has_valid_source(self) -> bool:
+        if self._disposed or self._source_invalidated:
+            return False
         if self.session is not None and getattr(self.session, "demo_bundle", None) is None:
             return False
         if self.model_selector is not None and self.model_selector.currentNode() is not None:
@@ -340,6 +416,11 @@ class MeshIOPanel:
             self.export_button.setEnabled(has_src)
         if self.inspect_button is not None:
             self.inspect_button.setEnabled(has_src)
+        if self.import_button is not None:
+            can_import = (not self._disposed) and (
+                self.session is None or getattr(self.session, "demo_bundle", None) is not None
+            )
+            self.import_button.setEnabled(can_import)
 
     def _selected_bundle_mesh(self) -> Optional[Any]:
         bundle = getattr(self.session, "demo_bundle", None) if self.session is not None else None
@@ -350,21 +431,28 @@ class MeshIOPanel:
             idx = int(self.bundle_mesh_combo.currentIndex)
             if 0 <= idx < len(meshes):
                 return meshes[idx]
+            return None
         return meshes[0]
 
     def _resolve_active_source(self) -> Tuple[Any, Any, str]:
-        """Trả ``(vertices_lps, faces, source_name)`` gắn đúng ca hiện tại; fail-closed nếu ca đóng/đổi."""
-        if not self._sync_case_binding():
-            raise MeshIOStepError("Ca đã đóng hoặc chưa nạp ca — nguồn lưới trước đó đã bị xóa.")
+        """Trả ``(vertices_lps, faces, internal_source_name)`` gắn đúng ca hiện tại; fail-closed nếu vô hiệu."""
+        if self._disposed:
+            raise MeshIOStepError("Panel đã bị hủy (disposed) — từ chối thao tác.")
+        if not self._sync_case_binding(allow_rebind=False):
+            raise MeshIOStepError("Ca đã đóng hoặc đổi ca chưa làm mới — nguồn lưới trước đó đã bị xóa.")
+        if self._source_invalidated:
+            raise MeshIOStepError("Nguồn lưới đã bị vô hiệu sau lần nhập lỗi — cần chọn lại nguồn trước khi xuất.")
         if self.model_selector is not None:
             node = self.model_selector.currentNode()
             if node is not None:
                 verts, faces = mesh_from_mrml_model_node(node)
-                name = node.GetName() if hasattr(node, "GetName") and node.GetName() else "MRML_Model"
-                return verts, faces, str(name)
+                return verts, faces, "MRML_Model"
+        elif self._prefer_last_import and self.last_import is not None:
+            if self.session is None or self._source_case_token == _session_case_token(self.session):
+                return self.last_import.vertices_lps, self.last_import.faces, self.last_import.source_name
         bundle_mesh = self._selected_bundle_mesh()
         if bundle_mesh is not None:
-            return bundle_mesh.vertices_lps, bundle_mesh.faces, str(bundle_mesh.name)
+            return bundle_mesh.vertices_lps, bundle_mesh.faces, "Bundle_Mesh"
         if self.last_import is not None:
             if self.session is None or self._source_case_token == _session_case_token(self.session):
                 return self.last_import.vertices_lps, self.last_import.faces, self.last_import.source_name
@@ -372,6 +460,8 @@ class MeshIOPanel:
 
     # ------------------------------------------------------------------ slots
     def on_browse_import(self) -> Optional[str]:
+        if self._disposed:
+            return None
         chosen: Optional[str] = None
         if self.import_path_provider is not None:
             chosen = self.import_path_provider()
@@ -382,6 +472,8 @@ class MeshIOPanel:
         return chosen
 
     def on_browse_export(self) -> Optional[str]:
+        if self._disposed:
+            return None
         chosen: Optional[str] = None
         if self.export_path_provider is not None:
             chosen = self.export_path_provider()
@@ -393,7 +485,15 @@ class MeshIOPanel:
 
     def on_import_clicked(self, path: Optional[Any] = None) -> Optional[MeshQCResult]:
         """Nhập tệp STL/PLY/OBJ + QC fail-closed + nạp MRML float64 (không chạm ReviewGraph)."""
-        self._sync_case_binding()
+        if self._disposed:
+            self._set_status("CHẶN NHẬP (FAIL-CLOSED): Panel đã bị hủy (disposed).", is_error=True)
+            return None
+        if not self._sync_case_binding(allow_rebind=False):
+            self._clear_after_failed_import()
+            self._set_status("CHẶN NHẬP (FAIL-CLOSED): Ca đã đóng hoặc đổi ca chưa làm mới.", is_error=True)
+            self._sync_controls()
+            return None
+
         raw_path = path
         if raw_path is None and self.import_path_edit is not None:
             raw_path = self.import_path_edit.text
@@ -413,9 +513,11 @@ class MeshIOPanel:
                 )
                 self._imported_nodes.append(node)
                 if self.model_selector is not None:
+                    self.model_selector.blockSignals(True)
                     self.model_selector.setCurrentNode(node)
-        except MeshIOStepError as exc:
-            self._clear_active_import_state()
+                    self.model_selector.blockSignals(False)
+        except (MeshIOStepError, ValueError, TypeError, RuntimeError) as exc:
+            self._clear_after_failed_import()
             self._set_status(f"CHẶN NHẬP (FAIL-CLOSED): {exc}", is_error=True)
             self._sync_controls()
             return None
@@ -423,6 +525,8 @@ class MeshIOPanel:
         self.last_import = result
         self.last_qc = result
         self._source_case_token = _session_case_token(self.session)
+        self._source_invalidated = False
+        self._prefer_last_import = self.model_selector is None
         rows = result.qc_table_rows()
         if result.warnings:
             rows.append(("Cảnh báo", " | ".join(result.warnings)))
@@ -443,6 +547,9 @@ class MeshIOPanel:
 
     def on_inspect_clicked(self) -> Optional[MeshQCResult]:
         """Chạy bảng QC trên node MRML hoặc lưới bước hiện tại."""
+        if self._disposed:
+            self._set_status("CHẶN QC (FAIL-CLOSED): Panel đã bị hủy (disposed).", is_error=True)
+            return None
         try:
             verts, faces, name = self._resolve_active_source()
             result = self.step.inspect_mesh(
@@ -452,9 +559,8 @@ class MeshIOPanel:
                 strict=self.strict_mode,
                 check_self_intersections=self.check_self_intersections,
             )
-        except MeshIOStepError as exc:
-            self._populate_qc_table([])
-            self.last_qc = None
+        except (MeshIOStepError, ValueError, TypeError, RuntimeError) as exc:
+            self._clear_stale_qc_on_error()
             self._set_status(f"CHẶN QC (FAIL-CLOSED): {exc}", is_error=True)
             self._sync_controls()
             return None
@@ -484,14 +590,18 @@ class MeshIOPanel:
         source_name: Optional[str] = None,
     ) -> Optional[MeshExportResult]:
         """Xuất nguyên tử node MRML/lưới ca hiện tại ra STL/PLY/OBJ + đọc lại xác nhận tương đương."""
+        if self._disposed:
+            self._set_status("CHẶN XUẤT (FAIL-CLOSED): Panel đã bị hủy (disposed).", is_error=True)
+            return None
+
         raw_out = output_path
         if raw_out is None and self.export_path_edit is not None:
             raw_out = self.export_path_edit.text
 
         try:
             if vertices_lps is not None and faces is not None:
-                if self.session is not None and not self._sync_case_binding():
-                    raise MeshIOStepError("Ca đã đóng hoặc chưa nạp ca — không thể xuất lưới.")
+                if self.session is not None and not self._sync_case_binding(allow_rebind=False):
+                    raise MeshIOStepError("Ca đã đóng hoặc đổi ca chưa làm mới — không thể xuất lưới.")
                 v_src, f_src, src_name = vertices_lps, faces, source_name or "Mesh_Internal"
             else:
                 v_src, f_src, src_name = self._resolve_active_source()
@@ -504,7 +614,8 @@ class MeshIOPanel:
                 verify_roundtrip=True,
                 check_self_intersections=self.check_self_intersections,
             )
-        except MeshIOStepError as exc:
+        except (MeshIOStepError, ValueError, TypeError, RuntimeError) as exc:
+            self._clear_stale_qc_on_error()
             self._set_status(f"CHẶN XUẤT (FAIL-CLOSED): {exc}", is_error=True)
             self._sync_controls()
             return None
@@ -520,13 +631,18 @@ class MeshIOPanel:
                 f"encoding_diff={eq.encoding_diff_mm:.2e} mm · quant_diff={eq.max_vertex_diff_mm:.2e} mm",
             )
         )
-        rows.append(
-            (
-                "Roundtrip QC hình học",
-                f"{'ĐẠT' if eq.geometry_qc_preserved else 'KHÔNG ĐẠT'} · "
-                f"Δarea={eq.area_abs_diff_mm2:.2e} mm² · Δsi={eq.self_intersections_delta}",
+        if not eq.self_intersections_checked:
+            rt_geom_text = (
+                f"CHƯA KIỂM TỰ GIAO (si=None) · Δarea={eq.area_abs_diff_mm2:.2e} mm²"
             )
-        )
+        else:
+            n_gained = len(eq.self_intersections_gained or ())
+            n_lost = len(eq.self_intersections_lost or ())
+            rt_geom_text = (
+                f"{'ĐẠT' if eq.geometry_qc_preserved else 'KHÔNG ĐẠT'} · "
+                f"Δarea={eq.area_abs_diff_mm2:.2e} mm² · gained={n_gained} · lost={n_lost}"
+            )
+        rows.append(("Roundtrip QC hình học", rt_geom_text))
         all_warnings = list(export_res.reloaded.warnings) + list(eq.notes)
         if all_warnings:
             rows.append(("Cảnh báo", " | ".join(all_warnings)))
@@ -546,7 +662,9 @@ class MeshIOPanel:
 
     def refresh(self) -> None:
         """Đồng bộ danh sách lưới từ ca hiện tại; tự xóa sạch nguồn cũ khi đóng hoặc đổi ca."""
-        has_case = self._sync_case_binding()
+        if self._disposed:
+            return
+        has_case = self._sync_case_binding(allow_rebind=True)
         if not has_case:
             return
         if self.bundle_mesh_combo is None:
@@ -575,8 +693,12 @@ class MeshIOPanel:
         self._imported_nodes.clear()
 
     def dispose(self) -> None:
+        if self._disposed:
+            return
         self._disposed = True
         self.reset_for_case_change()
+        self._source_invalidated = True
+        self._sync_controls()
         if self.model_selector is not None:
             if hasattr(self.model_selector, "setCurrentNode"):
                 self.model_selector.setCurrentNode(None)
@@ -587,7 +709,8 @@ class MeshIOPanel:
                 self.widget.hide()
             if hasattr(self.widget, "close"):
                 self.widget.close()
-            if hasattr(self.widget, "deleteLater"):
+            # Chỉ gọi deleteLater() khi widget thuộc quyền sở hữu của widget cha (tránh double-free PythonQt).
+            if hasattr(self.widget, "parent") and self.widget.parent() is not None and hasattr(self.widget, "deleteLater"):
                 self.widget.deleteLater()
 
 

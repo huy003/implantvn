@@ -806,4 +806,303 @@ def test_p2_3_obj_geometry_only_and_posix_backslash_write_rejected(tmp_path: Pat
             win_str = str(PureWindowsPath(tmp_path / f"target{ext}"))
             with pytest.raises(MeshIOError, match="backslashes"):
                 write_mesh(win_str, bv, bf)
+            with pytest.raises(MeshIOError, match="backslashes"):
+                write_mesh(Path(win_str), bv, bf)
         assert list(cwd_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 5. AUDIT-V246R Regression Tests (4 P1 + 2 P2)
+# ---------------------------------------------------------------------------
+def _si_swap_four_triangles() -> tuple[np.ndarray, np.ndarray]:
+    """AUDIT-V246R P1-3 counterexample: source SI=[(0,1)], STL float32 SI=[(2,3)] (delta=0, gained=(2,3))."""
+    u = 1e-6
+    a = np.array([[0.0, 0.0, 100.0], [20.0, 0.0, 120.0], [0.0, 20.0, 100.0]], dtype=np.float64)
+    b = np.array(
+        [
+            [4.0 + 6.0 * u, 3.0, 104.0 + 4.2 * u],
+            [10.0 + 6.0 * u, 3.0, 110.0 + 10.0 * u],
+            [4.0 + 6.0 * u, 8.0, 104.0 + 10.0 * u],
+        ],
+        dtype=np.float64,
+    )
+    a2 = a + np.array([0.0, 30.0, 0.0], dtype=np.float64)
+    b2 = np.array(
+        [
+            [4.0 + 1.5 * u, 33.0, 104.0 + 2.8 * u],
+            [10.0 + 1.5 * u, 33.0, 110.0 + 9.0 * u],
+            [4.0 + 1.5 * u, 38.0, 104.0 + 9.0 * u],
+        ],
+        dtype=np.float64,
+    )
+    v = np.vstack([a, b, a2, b2])
+    f = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]], dtype=np.int64)
+    return v, f
+
+
+def test_r246_p1_3_stl_si_pair_swap_and_no_si_strict_blocked(tmp_path: Path) -> None:
+    """AUDIT-V246R P1-3: block SI pair swap (0,1)->(2,3) even with delta=0, and require SI for strict STL."""
+    v, f = _si_swap_four_triangles()
+    step = MeshIOStep()
+    src = step.inspect_mesh(v, f, strict=True, check_self_intersections=True)
+    assert src.qc["self_intersections"] == 1
+    assert src.qc["self_intersection_pairs"] == [[0, 1]]
+
+    # Strict STL export MUST fail closed and preserve any existing destination file.
+    swap_stl = tmp_path / "swap.stl"
+    swap_stl.write_bytes(b"KEEP_PREV")
+    with pytest.raises(MeshIOStepError, match="tự giao|roundtrip"):
+        step.export_mesh(v, f, swap_stl, strict=True, check_self_intersections=True)
+    assert swap_stl.read_bytes() == b"KEEP_PREV"
+
+    # Direct compare_roundtrip proves delta==0, gained==((2,3),), lost==((0,1),), passed==False.
+    raw_stl = tmp_path / "raw_swap.stl"
+    write_mesh(raw_stl, v, f, strict=True)
+    rv, rf = load_mesh(raw_stl, strict=True)
+    rel = step.inspect_mesh(rv, rf, strict=True, check_self_intersections=True)
+    assert rel.qc["self_intersection_pairs"] == [[2, 3]]
+    eq = compare_roundtrip(src, rel, ".stl")
+    assert eq.self_intersections_checked is True
+    assert eq.self_intersections_delta == 0
+    assert eq.self_intersections_gained == ((2, 3),)
+    assert eq.self_intersections_lost == ((0, 1),)
+    assert eq.self_intersections_preserved is False
+    assert eq.passed is False
+
+    # UI / Panel: strict STL with SI unchecked MUST be blocked (never report ĐẠT · Δsi=None for 11 new pairs).
+    v1, f1 = _analytic_box(20.0, 20.0, 20.0, origin=(50.0, 0.0, 0.0))
+    v2, f2 = _analytic_box(20.0, 20.0, 20.0, origin=(70.000002, 3.0, 4.0))
+    vg = np.vstack([v1, v2])
+    fg = np.vstack([f1, f2 + len(v1)])
+    panel = MeshIOPanel()
+    panel.strict_mode = True
+    panel.check_self_intersections = False
+    strict_no_si = tmp_path / "strict_no_si.stl"
+    assert panel.on_export_clicked(strict_no_si, vertices_lps=vg, faces=fg) is None
+    assert not strict_no_si.exists()
+    assert panel.last_error is not None and "tự giao" in panel.last_error
+
+    # Raw archival STL with SI unchecked MUST NOT report ĐẠT in roundtrip QC row.
+    panel.strict_mode = False
+    panel.check_self_intersections = False
+    raw_no_si = tmp_path / "raw_no_si.stl"
+    exp_raw = panel.on_export_clicked(raw_no_si, vertices_lps=vg, faces=fg)
+    assert exp_raw is not None
+    assert exp_raw.equivalence.self_intersections_checked is False
+    assert exp_raw.equivalence.geometry_qc_preserved is False
+    rows = dict(panel.qc_rows())
+    assert "CHƯA KIỂM TỰ GIAO (si=None)" in rows["Roundtrip QC hình học"]
+    assert not rows["Roundtrip QC hình học"].startswith("ĐẠT")
+
+
+def test_r246_p1_2_failed_import_isolates_source_and_blocks_disposed_closed_switch(tmp_path: Path) -> None:
+    """AUDIT-V246R P1-2: failed import cannot fall back to bundle; disposed/closed/unrefreshed switch blocked."""
+    bv_a, bf_a = _analytic_box(20.0, 20.0, 20.0, origin=(0.0, 0.0, 0.0))
+    bv_m1, bf_m1 = _analytic_box(30.0, 25.0, 20.0, origin=(0.0, 0.0, 0.0))
+    bv_m2, bf_m2 = _analytic_box(40.0, 35.0, 25.0, origin=(10.0, 0.0, 0.0))
+    # Two-component mesh for MeshA so its face count (24) differs clearly from A.obj (12).
+    bv_m1b, bf_m1b = _analytic_box(15.0, 15.0, 15.0, origin=(50.0, 0.0, 0.0))
+    mesh_a = MeshData(name="MeshA", vertices_lps=np.vstack([bv_m1, bv_m1b]), faces=np.vstack([bf_m1, bf_m1b + len(bv_m1)]))
+    mesh_b = MeshData(name="MeshB", vertices_lps=bv_m2, faces=bf_m2)
+
+    a_obj = tmp_path / "A.obj"
+    a_ply = tmp_path / "A.ply"
+    write_mesh(a_obj, bv_a, bf_a)
+
+    session = ShellSession(case_id="CASE-A", site_fdi=46, pathway="mandible", workflow_mode="audit")
+    session.demo_bundle = type("B", (), {"case_key": "case_a", "case_id": "CASE-A", "meshes": [mesh_a, mesh_b]})()
+    panel = MeshIOPanel(session=session)
+
+    # Import A.obj -> export A.ply (must export A.obj's 12 faces, not MeshA's 24 faces).
+    assert panel.on_import_clicked(a_obj) is not None
+    exp_a = panel.on_export_clicked(a_ply)
+    assert exp_a is not None and exp_a.triangles_written == 12
+    a_ply_bytes = a_ply.read_bytes()
+
+    # Failed import MUST purge last_import, last_export, qc_rows, and block Export without falling back to bundle!
+    assert panel.on_import_clicked(tmp_path / "B_missing.obj") is None
+    assert panel.last_import is None
+    assert panel.last_export is None
+    assert panel.last_qc is None
+    assert panel.step.last_import is None
+    assert panel.step.last_export is None
+    assert panel.qc_rows() == []
+    assert panel._source_invalidated is True
+    assert panel._has_valid_source() is False
+    assert panel.on_export_clicked(a_ply) is None
+    assert a_ply.read_bytes() == a_ply_bytes
+
+    # Explicit user re-selection of bundle mesh restores inspect/export.
+    panel.select_bundle_mesh(1)
+    assert panel._has_valid_source() is True
+    assert panel.on_inspect_clicked() is not None
+
+    # Switching demo_bundle from Case A -> Case B without refresh() MUST block BOTH export AND import.
+    session.demo_bundle = type("B", (), {"case_key": "case_b", "case_id": "CASE-B", "meshes": [mesh_b]})()
+    out_b = tmp_path / "unrefreshed.ply"
+    assert panel.on_export_clicked(out_b) is None and not out_b.exists()
+    assert panel.on_import_clicked(a_obj) is None and panel.qc_rows() == []
+
+    # After refresh() then close_case(), BOTH export AND import MUST be blocked.
+    panel.refresh()
+    assert panel.on_import_clicked(a_obj) is not None
+    session.close_case()
+    assert panel.on_export_clicked(tmp_path / "closed.ply") is None
+    assert panel.on_import_clicked(a_obj) is None
+    assert panel.qc_rows() == []
+
+    # After dispose(), ALL callbacks MUST be blocked even if a bundle is attached again.
+    session.demo_bundle = type("B", (), {"case_key": "case_c", "case_id": "CASE-C", "meshes": [mesh_b]})()
+    panel.dispose()
+    assert panel.active() is False
+    assert panel.on_import_clicked(a_obj) is None
+    assert panel.on_export_clicked(tmp_path / "disposed.ply") is None
+    assert panel.on_inspect_clicked() is None
+
+    # Direct MeshIOStep clears last_import / last_export on failed calls.
+    step = MeshIOStep()
+    assert step.import_mesh(a_obj) is not None
+    assert step.export_mesh(bv_a, bf_a, tmp_path / "direct_ok.ply") is not None
+    with pytest.raises(MeshIOStepError):
+        step.import_mesh(tmp_path / "missing_direct.obj")
+    assert step.last_import is None
+    with pytest.raises(MeshIOStepError):
+        step.export_mesh(bv_a, bf_a, tmp_path / "bad_direct.vtk")
+    assert step.last_export is None
+
+
+def test_r246_p1_4_relative_parent_symlink_and_compare_formats_precheck(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V246R P1-4: block relative parent symlinks in write_mesh & MeshIOStep; precheck compare_formats."""
+    bv, bf = _analytic_box(20.0, 20.0, 20.0)
+    real_dir = tmp_path / "real_target_dir"
+    real_dir.mkdir()
+    rel_link = tmp_path / "rel_link"
+    rel_link.symlink_to(real_dir)
+    monkeypatch.chdir(tmp_path)
+
+    step = MeshIOStep()
+    for ext in SUPPORTED_FORMATS:
+        with pytest.raises(MeshIOError, match="symbolic link"):
+            write_mesh(f"rel_link/direct{ext}", bv, bf)
+        with pytest.raises(MeshIOError, match="symbolic link"):
+            write_mesh(Path("rel_link") / f"direct_p{ext}", bv, bf)
+        with pytest.raises(MeshIOStepError, match="symbolic link"):
+            step.export_mesh(bv, bf, f"rel_link/step{ext}")
+    assert list(real_dir.iterdir()) == []
+
+    # compare_formats pre-validates all 3 destinations before writing STL.
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_text("SENTINEL_UNTOUCHED", encoding="utf-8")
+    out_dir = tmp_path / "cmp_out"
+    out_dir.mkdir()
+    old_stl = out_dir / "t.stl"
+    old_stl.write_bytes(b"KEEP_OLD_STL")
+    (out_dir / "t.ply").symlink_to(sentinel)
+    with pytest.raises(MeshIOStepError, match="symbolic link"):
+        step.compare_formats(bv, bf, out_dir, stem="t")
+    assert old_stl.read_bytes() == b"KEEP_OLD_STL"
+    assert not (out_dir / "t.obj").exists()
+    assert sentinel.read_text(encoding="utf-8") == "SENTINEL_UNTOUCHED"
+
+    # When no prior STL exists and PLY is a symlink, zero files are created.
+    out_dir2 = tmp_path / "cmp_out2"
+    out_dir2.mkdir()
+    (out_dir2 / "fresh.ply").symlink_to(sentinel)
+    with pytest.raises(MeshIOStepError, match="symbolic link"):
+        step.compare_formats(bv, bf, out_dir2, stem="fresh")
+    assert not (out_dir2 / "fresh.stl").exists()
+    assert not (out_dir2 / "fresh.obj").exists()
+    assert sentinel.read_text(encoding="utf-8") == "SENTINEL_UNTOUCHED"
+
+
+def test_r246_p1_5_si_backend_failure_purges_stale_qc_and_multi_shell_orientation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V246R P1-5: SI ValueError/TypeError clears stale QC; inverted sub-shell detected despite +total vol."""
+    import ivn.mesh_selfint as mesh_selfint
+
+    bv, bf = _analytic_box(30.0, 25.0, 20.0)
+    session = ShellSession(case_id="CASE-SI", site_fdi=46, pathway="mandible", workflow_mode="audit")
+    session.demo_bundle = type("B", (), {"case_key": "k_si", "case_id": "CASE-SI", "meshes": [MeshData("Box", bv, bf)]})()
+    panel = MeshIOPanel(session=session)
+
+    # First establish a passing QC & existing file.
+    out_ply = tmp_path / "existing.ply"
+    ok_exp = panel.on_export_clicked(out_ply)
+    assert ok_exp is not None and ok_exp.reloaded.qc["strict_cad_ok"] is True
+    assert len(panel.qc_rows()) > 0
+    old_bytes = out_ply.read_bytes()
+
+    # Inject ValueError and malformed (None, 0) into SI backend -> stale QC/table MUST be purged!
+    def _raise_val(*_a, **_k):
+        raise ValueError("synthetic SI backend error")
+
+    def _bad_ret(*_a, **_k):
+        return (None, 0)
+
+    for bad_fn in (_raise_val, _bad_ret):
+        monkeypatch.setattr(mesh_selfint, "self_intersections", bad_fn)
+        assert panel.on_export_clicked(out_ply) is None
+        assert out_ply.read_bytes() == old_bytes
+        assert panel.last_error is not None
+        assert panel.last_qc is None
+        assert panel.qc_rows() == []
+        assert panel.on_inspect_clicked() is None
+        assert panel.last_error is not None
+        assert panel.last_qc is None
+        assert panel.qc_rows() == []
+
+    monkeypatch.undo()
+
+    # Two disjoint closed shells: +8000 mm^3 outward at origin, -1000 mm^3 INVERTED at (30, 0, 0) -> total +7000!
+    v_big, f_big = _analytic_box(20.0, 20.0, 20.0, origin=(0.0, 0.0, 0.0))
+    v_small, f_small = _analytic_box(10.0, 10.0, 10.0, origin=(30.0, 0.0, 0.0))
+    mix_v = np.vstack([v_big, v_small])
+    mix_f = np.vstack([f_big, f_small[:, ::-1] + len(v_big)])
+    qc_mix = summarize_mesh_qc(mix_v, mix_f, check_self_intersections=True)
+    assert qc_mix["signed_volume_mm3"] == pytest.approx(7000.0, abs=1e-9)
+    assert qc_mix["orientation_status"] == "MIXED_COMPONENT_ORIENTATION"
+    assert qc_mix["n_inverted_components"] == 1
+    assert qc_mix["positive_signed_volume"] is False
+    assert qc_mix["geometry_manifold_ok"] is False
+    assert qc_mix["strict_cad_ok"] is False
+
+    step = MeshIOStep()
+    with pytest.raises(MeshIOStepError, match="MIXED_COMPONENT_ORIENTATION|đảo"):
+        step.inspect_mesh(mix_v, mix_f, strict=True)
+    with pytest.raises(MeshIOStepError, match="MIXED_COMPONENT_ORIENTATION|đảo"):
+        step.export_mesh(mix_v, mix_f, tmp_path / "mix.ply", strict=True)
+    assert not (tmp_path / "mix.ply").exists()
+
+    # Nested shells (40 mm outer +64000, 20 mm inner -8000): orientation MUST be NESTED_OR_UNDETERMINED & cad=False.
+    v_out, f_out = _analytic_box(40.0, 40.0, 40.0, origin=(0.0, 0.0, 0.0))
+    v_in, f_in = _analytic_box(20.0, 20.0, 20.0, origin=(10.0, 10.0, 10.0))
+    nest_v = np.vstack([v_out, v_in])
+    nest_f = np.vstack([f_out, f_in[:, ::-1] + len(v_out)])
+    qc_nest = summarize_mesh_qc(nest_v, nest_f, check_self_intersections=True)
+    assert qc_nest["orientation_status"] == "NESTED_OR_UNDETERMINED"
+    assert qc_nest["positive_signed_volume"] is False
+    assert qc_nest["strict_cad_ok"] is False
+
+
+def test_r246_p2_2_spaces_and_source_name_sanitized(tmp_path: Path) -> None:
+    """AUDIT-V246R P2-2: filenames with spaces and arbitrary source_name never leak markers."""
+    marker = "SYNTH_MARK_246"
+    bv, bf = _analytic_box(25.0, 20.0, 15.0)
+    panel = MeshIOPanel()
+
+    missing_spaces = tmp_path / f"file {marker} missing.obj"
+    assert panel.on_import_clicked(missing_spaces) is None
+    assert panel.last_error is not None
+    assert marker not in panel.last_error
+    assert str(tmp_path) not in panel.last_error
+
+    step = MeshIOStep()
+    res = step.inspect_mesh(bv, bf, source_name=f"{marker}.obj")
+    assert marker not in str(res.summary_dict())
+    assert marker not in str(res.qc_table_rows())
+    assert res.source_name == "Mesh_Internal"

@@ -4,9 +4,10 @@ Thuần Python ở mức module (không ``import slicer``/``vtk``/``qt`` ở top
 độc lập ngoài Slicer. Mọi chuyển đổi hệ tọa độ RAS <-> CBCT_LPS đi duy nhất qua ``ivn.frames``.
 Mọi kiểm tra hình học/tô-pô giữ nguyên cổng QC của ``ivn.mesh_qc`` / ``ivn.mesh_ops`` /
 ``ivn.mesh_selfint``, fail-closed với tệp hỏng/rỗng/mặt suy biến/non-manifold (kể cả đỉnh thắt)/
-hướng mặt mâu thuẫn/NaN/Inf/định dạng lạ/symlink, xuất nguyên tử qua thư mục tạm trước khi
-công bố bằng ``os.replace``, đối chiếu chính xác ảnh float32 cho STL và chặn khi phát sinh
-tự giao mới hoặc suy giảm QC, giữ nhãn ``ESTIMATED / RESEARCH ONLY`` và KHÔNG chạm ``ReviewGraph``.
+hướng mặt đảo hoặc mâu thuẫn/NaN/Inf/định dạng lạ/symlink, xuất nguyên tử qua thư mục tạm trước
+khi công bố bằng ``os.replace``, đối chiếu chính xác ảnh float32 cho STL + hiệu tập cặp tự giao
+``pairs_after - pairs_before`` (chặn mọi cặp tự giao mới kể cả khi tổng không đổi), yêu cầu đo
+tự giao cho STL chặt, giữ nhãn ``ESTIMATED / RESEARCH ONLY`` và KHÔNG chạm ``ReviewGraph``.
 """
 from __future__ import annotations
 
@@ -43,6 +44,14 @@ LABEL_VI: str = (
 )
 
 _LOSSLESS_FORMATS = frozenset({".ply", ".obj"})
+_INTERNAL_LABEL_RE = re.compile(
+    r"^(?:ImportedMesh_[A-Z0-9_]+|Mesh_Internal(?:_[A-Z0-9_]+)?|MRML_Model(?:_[A-Z0-9_]+)?|"
+    r"Bundle_Mesh(?:_[A-Z0-9_]+)?|ImplantVN_[A-Z0-9_]+)$"
+)
+_QUOTED_PATH_RE = re.compile(
+    r"['\"][^'\"]*?(?:[/\\]|\.(?:stl|ply|obj|vtk|off|txt))[^'\"]*['\"]",
+    re.IGNORECASE,
+)
 _PATH_TOKEN_RE = re.compile(
     r"(?:[A-Za-z]:[/\\]|~[/\\]|[/\\])[^\s'\",;:()\[\]{}]+|[^\s'\",;:()\[\]{}]+\.(?:stl|ply|obj|vtk|off|txt)",
     re.IGNORECASE,
@@ -57,18 +66,49 @@ class MeshIOStepError(RuntimeError):
 
 
 def sanitize_error_text(text: str) -> str:
-    """Ẩn đường dẫn cục bộ và tên tệp có thể chứa định danh khỏi thông báo lỗi sao chép được."""
-    cleaned = _PATH_TOKEN_RE.sub("<tệp đã chọn>", str(text))
-    cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()
+    """Ẩn hoàn toàn đường dẫn cục bộ và tên tệp (kể cả chứa khoảng trắng) khỏi thông báo lỗi."""
+    raw = str(text).replace("\r", " ").replace("\n", " ").strip()
+    low = raw.lower()
+    if "mesh file not found" in low:
+        return "Không tìm thấy tệp lưới đã chọn."
+    if "not a regular file" in low:
+        return "Đường dẫn đã chọn không phải tệp thường."
+    if "symbolic link" in low:
+        return "Từ chối đường dẫn hoặc thư mục cha là symbolic link."
+    if "parent directory does not exist" in low:
+        return "Thư mục đích không tồn tại."
+    if "backslashes on posix" in low:
+        return "Đường dẫn xuất chứa dấu gạch chéo ngược không hợp lệ trên hệ POSIX."
+    if "empty stl file" in low or "empty ply file" in low or "empty obj file" in low or "empty ascii stl" in low:
+        return "Tệp lưới rỗng."
+    if "invalid utf-8" in low or "non-utf-8" in low:
+        return "Tệp lưới sai mã hóa UTF-8."
+    if "unsupported mesh extension" in low:
+        return "Đuôi tệp lưới không được hỗ trợ (chỉ nhận .stl, .ply, .obj)."
+    if "contains 0 vertices" in low or "contains 0 faces" in low or "contains 0 triangles" in low:
+        return "Tệp lưới không có đỉnh hoặc mặt tam giác hợp lệ."
+    if "truncated" in low or "corrupt" in low or "payload differs" in low:
+        return "Tệp lưới bị cắt cụt hoặc hỏng cấu trúc."
+    if "out of bounds" in low:
+        return "Chỉ số đỉnh trong mặt tam giác nằm ngoài phạm vi."
+    if "nan or infinite" in low or "non-finite" in low:
+        return "Lưới chứa tọa độ NaN hoặc vô cực."
+    if "degenerate" in low:
+        return "Lưới chứa mặt tam giác suy biến."
+    if "self-intersecting polygon" in low or "triangulat" in low or "polygon face" in low:
+        return "Đa giác không hợp lệ hoặc tự cắt, không thể tam giác hóa."
+
+    cleaned = _QUOTED_PATH_RE.sub("<tệp đã chọn>", raw)
+    cleaned = _PATH_TOKEN_RE.sub("<tệp đã chọn>", cleaned)
     return cleaned or "Lỗi không xác định khi xử lý lưới."
 
 
 def _safe_source_label(label: Any, fallback: str = "Mesh_Internal") -> str:
-    """Chuẩn hóa nhãn nguồn nội bộ không chứa đường dẫn hệ thống."""
+    """Chỉ giữ nhãn mã nội bộ cố định; ẩn mọi tên tệp tùy ý hay tên node có thể chứa định danh."""
     raw = str(label or "").strip()
-    if not raw or "/" in raw or "\\" in raw or ":" in raw or "~" in raw or "\x00" in raw:
-        return fallback
-    return raw[:64]
+    if _INTERNAL_LABEL_RE.fullmatch(raw):
+        return raw[:64]
+    return fallback
 
 
 def validate_single_segment_stem(stem: Any) -> str:
@@ -115,8 +155,7 @@ def validate_mesh_extension(path: str | os.PathLike[str] | PurePath) -> str:
         raise MeshIOStepError("Đường dẫn tệp lưới không được để trống.")
     if suffix not in SUPPORTED_EXTENSIONS:
         raise MeshIOStepError(
-            f"Định dạng lưới không được hỗ trợ ({suffix or 'không có đuôi'}); "
-            f"chỉ hỗ trợ {', '.join(SUPPORTED_FORMATS)}."
+            f"Định dạng lưới không được hỗ trợ; chỉ hỗ trợ {', '.join(SUPPORTED_FORMATS)}."
         )
     return suffix
 
@@ -133,12 +172,6 @@ def _expected_stl_triangles(vertices: np.ndarray, faces: np.ndarray) -> np.ndarr
     tri = vertices[faces].astype(np.float32).astype(np.float64)
     tri[tri == 0.0] = 0.0
     return tri
-
-
-def _expected_stl_vertex_count(vertices: np.ndarray, faces: np.ndarray) -> int:
-    """Số đỉnh duy nhất sau chuẩn hóa float32 và gộp đỉnh trùng khi ghi/đọc STL."""
-    tri = _expected_stl_triangles(vertices, faces).reshape(-1, 3)
-    return int(len(np.unique(tri, axis=0)))
 
 
 def _triangles_surface_area(tri: np.ndarray) -> float:
@@ -183,19 +216,23 @@ class MeshQCResult:
             else f"KHÔNG ĐẠT ({q['degenerate_faces']} suy biến, {q['non_manifold_edges']} cạnh non-manifold)"
         )
         orient_map = {
-            "POSITIVE_OUTWARD": "Nhất quán, thể tích dương (hướng ngoài)",
+            "POSITIVE_OUTWARD": "Nhất quán, mọi vỏ kín hướng ngoài (thể tích dương)",
             "INVERTED_NEGATIVE_VOLUME": "CẢNH BÁO: đảo hướng mặt (thể tích âm)",
+            "MIXED_COMPONENT_ORIENTATION": (
+                f"LỖI: có {q.get('n_inverted_components', 1)}/{q['n_components']} vỏ kín bị đảo hướng"
+            ),
+            "NESTED_OR_UNDETERMINED": "CHƯA XÁC ĐỊNH: nhiều vỏ kín chồng hộp bao (chưa phân giải chứa nhau)",
             "INCONSISTENT": f"LỖI: {q['inconsistent_edges']} cạnh ngược hướng",
             "OPEN_UNVERIFIED": "Lưới hở (chưa xác định thể tích/hướng kín)",
         }
         orient_text = orient_map.get(str(q.get("orientation_status")), str(q.get("orientation_status", "UNKNOWN")))
         units_text = (
-            "mm (trong miền cung răng 15–200 mm)"
+            "mm (AABB trong miền gợi ý cung răng 15–200 mm)"
             if q.get("units_verified_mm")
-            else "CHƯA XÁC NHẬN (ngoài miền cung răng 15–200 mm; không tự nhân hệ số)"
+            else "CẢNH BÁO: AABB ngoài miền cung răng 15–200 mm (không tự nhân hệ số)"
         )
         geom_text = (
-            "ĐẠT (kín, manifold, hướng dương, 0 tự giao)"
+            "ĐẠT (kín, manifold, mọi vỏ hướng dương, 0 tự giao)"
             if q.get("geometry_manifold_ok")
             else "CHƯA ĐẠT"
         )
@@ -222,7 +259,7 @@ class MeshQCResult:
             ("Diện tích bề mặt", area_text),
             ("Thể tích có dấu", vol_text),
             ("Kích thước bao (mm)", f"{bbox[0]:.2f} × {bbox[1]:.2f} × {bbox[2]:.2f}"),
-            ("Đơn vị đo", units_text),
+            ("Đơn vị / kích thước", units_text),
             ("Kiểm tra QC cơ bản", basic_verdict),
             ("Hình học manifold kín", geom_text),
             ("Kết luận CAD (strict_cad_ok)", cad_text),
@@ -258,6 +295,7 @@ class FormatEquivalenceReport:
     degenerate_preserved: bool
     non_manifold_preserved: bool
     non_manifold_vertices_preserved: bool
+    self_intersections_checked: bool
     self_intersections_preserved: bool
     cad_quality_preserved: bool
     area_abs_diff_mm2: float
@@ -271,6 +309,8 @@ class FormatEquivalenceReport:
     expected_vertices: int
     actual_vertices: int
     self_intersections_delta: Optional[int]
+    self_intersections_gained: Optional[Tuple[Tuple[int, int], ...]]
+    self_intersections_lost: Optional[Tuple[Tuple[int, int], ...]]
     passed: bool
     reasons: Tuple[str, ...]
     notes: Tuple[str, ...] = ()
@@ -288,6 +328,7 @@ class FormatEquivalenceReport:
             "degenerate_preserved": self.degenerate_preserved,
             "non_manifold_preserved": self.non_manifold_preserved,
             "non_manifold_vertices_preserved": self.non_manifold_vertices_preserved,
+            "self_intersections_checked": self.self_intersections_checked,
             "self_intersections_preserved": self.self_intersections_preserved,
             "cad_quality_preserved": self.cad_quality_preserved,
             "area_abs_diff_mm2": self.area_abs_diff_mm2,
@@ -301,6 +342,12 @@ class FormatEquivalenceReport:
             "expected_vertices": self.expected_vertices,
             "actual_vertices": self.actual_vertices,
             "self_intersections_delta": self.self_intersections_delta,
+            "self_intersections_gained": (
+                None if self.self_intersections_gained is None else [list(p) for p in self.self_intersections_gained]
+            ),
+            "self_intersections_lost": (
+                None if self.self_intersections_lost is None else [list(p) for p in self.self_intersections_lost]
+            ),
             "passed": self.passed,
             "reasons": list(self.reasons),
             "notes": list(self.notes),
@@ -335,13 +382,26 @@ class CrossFormatComparisonResult:
     requires_doctor_confirmation: bool = True
 
 
+def _pair_set(raw_pairs: Any) -> Optional[set[Tuple[int, int]]]:
+    if raw_pairs is None:
+        return None
+    out: set[Tuple[int, int]] = set()
+    for p in raw_pairs:
+        a, b = int(p[0]), int(p[1])
+        out.add((a, b) if a <= b else (b, a))
+    return out
+
+
 def compare_roundtrip(
     source: MeshQCResult,
     reloaded: MeshQCResult,
     format_ext: str,
 ) -> FormatEquivalenceReport:
-    """So sánh độc lập bảo toàn mã hóa (float64 cho PLY/OBJ, ảnh float32 chính xác cho STL)
-    và bảo toàn QC hình học (Euler, biên, thành phần, đỉnh non-manifold, tự giao, CAD).
+    """So sánh bảo toàn mã hóa (float64 cho PLY/OBJ, ảnh float32 chính xác cho STL) và QC hình học.
+
+    Đối chiếu hiệu tập chỉ số cặp tự giao ``pairs_after - pairs_before`` để chặn mọi cặp tự giao
+    mới phát sinh (kể cả khi một cặp cũ biến mất làm tổng không đổi). Với STL chặt (``strict=True``),
+    bắt buộc phải có phép đo tự giao ở cả nguồn lẫn đích.
     """
     ext = format_ext.lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -412,7 +472,6 @@ def compare_roundtrip(
         expected_vol_ref = sq["signed_volume_mm3"]
         metric_rel_tol = 1e-9
     else:
-        # STL là triangle-soup float32: so trực tiếp góc tam giác đọc lại với ảnh float32 của nguồn!
         expected_tri = _expected_stl_triangles(source.vertices_lps, source.faces)
         expected_v = int(len(np.unique(expected_tri.reshape(-1, 3), axis=0)))
         actual_v = int(rq["n_vertices"])
@@ -445,7 +504,6 @@ def compare_roundtrip(
 
     encoding_preserved = bool(verts_ok and faces_ok)
 
-    # Diện tích so với tham chiếu mã hóa chính xác (1e-9) và lưu sai khác so với nguồn float64.
     src_area = float(sq["surface_area_mm2"])
     rel_area = float(rq["surface_area_mm2"])
     area_abs = abs(rel_area - src_area)
@@ -478,46 +536,76 @@ def compare_roundtrip(
         if not vol_ok:
             reasons.append(f"Thể tích lệch: nguồn={src_vol:.6f}, đọc lại={rel_vol:.6f} (rel={vol_rel:.3e})")
 
-    # 2. Đối chiếu chất lượng QC hình học (chặn khi phát sinh tự giao mới hoặc hạ cấp strict_cad_ok).
+    # 2. Đối chiếu tập cặp tự giao (pairs_after - pairs_before) và yêu cầu SI cho STL chặt.
     src_si = sq.get("self_intersections")
     rel_si = rq.get("self_intersections")
-    if src_si is not None and rel_si is not None:
-        si_delta: Optional[int] = int(rel_si) - int(src_si)
+    src_pairs = _pair_set(sq.get("self_intersection_pairs"))
+    rel_pairs = _pair_set(rq.get("self_intersection_pairs"))
+    si_checked = (src_si is not None) and (rel_si is not None) and (src_pairs is not None) and (rel_pairs is not None)
+
+    gained: Optional[Tuple[Tuple[int, int], ...]] = None
+    lost: Optional[Tuple[Tuple[int, int], ...]] = None
+    si_delta: Optional[int] = (int(rel_si) - int(src_si)) if (src_si is not None and rel_si is not None) else None
+
+    if si_checked:
+        assert src_pairs is not None and rel_pairs is not None
+        gained = tuple(sorted(rel_pairs - src_pairs))
+        lost = tuple(sorted(src_pairs - rel_pairs))
+        if gained:
+            si_ok = False
+            reasons.append(
+                f"Định dạng {ext.upper()} phát sinh {len(gained)} cặp tự giao mới "
+                f"(gained={list(gained[:5])}, lost={len(lost)}, tổng {src_si}->{rel_si})"
+            )
+        else:
+            si_ok = True
+            if lost:
+                notes.append(
+                    f"Lưu trữ {ext.upper()} làm giảm {len(lost)} cặp tự giao do gộp đỉnh trùng "
+                    f"(gained=0, {src_si} -> {rel_si})."
+                )
     else:
-        si_delta = None
+        if src_si is not None and rel_si is None:
+            si_ok = False
+            reasons.append("Mất kết quả kiểm tra tự giao khi đọc lại.")
+        elif ext == ".stl" and source.strict:
+            si_ok = False
+            reasons.append("Xuất STL ở chế độ chặt (strict=True) bắt buộc kiểm tra tự giao (không được tắt SI).")
+        elif ext == ".stl":
+            si_ok = False
+            notes.append("Lưu thô STL khi tắt kiểm tra tự giao (si=None): chưa xác nhận tự giao.")
+        else:
+            # PLY/OBJ lossless bit-exact: không đổi tọa độ/mặt, nhưng vẫn ghi rõ chưa chạy đo SI.
+            si_ok = bool(encoding_preserved)
+            notes.append(f"Chưa kiểm tra tự giao khi đối chiếu {ext.upper()} (si=None).")
 
-    si_ok = True
-    if src_si is not None and rel_si is None:
-        si_ok = False
-        reasons.append("Mất kết quả kiểm tra tự giao khi đọc lại.")
-    elif si_delta is not None and si_delta > 0:
-        si_ok = False
-        reasons.append(
-            f"Định dạng {ext.upper()} phát sinh tự giao mới sau ghi/đọc: {src_si} -> {rel_si} (+{si_delta})"
-        )
-    elif si_delta is not None and si_delta < 0:
-        notes.append(
-            f"Lưu trữ {ext.upper()} trên IOS thô làm thay đổi số cặp tự giao do gộp đỉnh trùng: {src_si} -> {rel_si}."
-        )
-
+    orient_degraded = (
+        sq.get("orientation_status") == "POSITIVE_OUTWARD"
+        and rq.get("orientation_status") != "POSITIVE_OUTWARD"
+    )
     cad_degraded = (
         (bool(sq.get("strict_cad_ok")) and not bool(rq.get("strict_cad_ok")))
         or (bool(sq.get("geometry_manifold_ok")) and not bool(rq.get("geometry_manifold_ok")))
         or (bool(sq.get("is_closed_manifold")) and not bool(rq.get("is_closed_manifold")))
         or (bool(sq.get("is_oriented")) and not bool(rq.get("is_oriented")))
+        or orient_degraded
     )
     cad_ok = not cad_degraded
     if cad_degraded:
         reasons.append(
             f"Chất lượng CAD suy giảm sau xuất {ext.upper()} "
             f"(strict_cad_ok: {sq.get('strict_cad_ok')} -> {rq.get('strict_cad_ok')}, "
-            f"geometry_manifold_ok: {sq.get('geometry_manifold_ok')} -> {rq.get('geometry_manifold_ok')})"
+            f"orientation: {sq.get('orientation_status')} -> {rq.get('orientation_status')})"
         )
 
-    geometry_qc_preserved = bool(
-        euler_ok and bnd_ok and comp_ok and deg_ok and nm_ok and nmv_ok and area_ok and vol_ok and si_ok and cad_ok
-    )
-    passed = bool(encoding_preserved and geometry_qc_preserved)
+    base_topo_ok = bool(euler_ok and bnd_ok and comp_ok and deg_ok and nm_ok and nmv_ok and area_ok and vol_ok and cad_ok)
+    if ext == ".stl" and not source.strict and not si_checked:
+        # Lưu thô STL không bật SI: cho phép lưu nếu mã hóa & tô-pô khớp, NHƯNG geometry_qc_preserved=False!
+        geometry_qc_preserved = False
+        passed = bool(encoding_preserved and base_topo_ok)
+    else:
+        geometry_qc_preserved = bool(base_topo_ok and si_ok and (si_checked if ext == ".stl" else True))
+        passed = bool(encoding_preserved and base_topo_ok and si_ok)
 
     return FormatEquivalenceReport(
         format_ext=ext,
@@ -531,6 +619,7 @@ def compare_roundtrip(
         degenerate_preserved=deg_ok,
         non_manifold_preserved=nm_ok,
         non_manifold_vertices_preserved=nmv_ok,
+        self_intersections_checked=si_checked,
         self_intersections_preserved=si_ok,
         cad_quality_preserved=cad_ok,
         area_abs_diff_mm2=area_abs,
@@ -544,6 +633,8 @@ def compare_roundtrip(
         expected_vertices=expected_v,
         actual_vertices=actual_v,
         self_intersections_delta=si_delta,
+        self_intersections_gained=gained,
+        self_intersections_lost=lost,
         passed=passed,
         reasons=tuple(reasons),
         notes=tuple(notes),
@@ -622,7 +713,6 @@ def mesh_to_mrml_model_node(
     if tris.ndim != 2 or tris.shape[1] != 3 or len(tris) == 0 or int(tris.min()) < 0 or int(tris.max()) >= len(verts):
         raise MeshIOStepError(f"{safe_name}: mặt tam giác không hợp lệ.")
 
-    # Giữ float64 (bài học V2-30/V2-37): vtkPoints mặc định làm tròn float32 có thể tạo tự giao giả.
     ras = np.ascontiguousarray(frames.lps_to_ras_points(verts), dtype=np.float64)
     points = vtk.vtkPoints()
     points.SetDataTypeToDouble()
@@ -668,10 +758,18 @@ def _build_qc_warnings(qc: Dict[str, Any], extra_warnings: Sequence[str] = ()) -
         )
     if qc["inconsistent_edges"] > 0:
         notes.append(f"Phát hiện {qc['inconsistent_edges']} cạnh có hướng mặt mâu thuẫn.")
-    if qc.get("orientation_status") == "INVERTED_NEGATIVE_VOLUME":
-        notes.append("Cảnh báo hướng mặt: thể tích có dấu âm (có thể đảo pháp tuyến toàn lưới).")
+    orient = qc.get("orientation_status")
+    if orient == "INVERTED_NEGATIVE_VOLUME":
+        notes.append("Cảnh báo hướng mặt: thể tích có dấu âm (đảo pháp tuyến toàn lưới).")
+    elif orient == "MIXED_COMPONENT_ORIENTATION":
+        notes.append(
+            f"Cảnh báo hướng mặt: có {qc.get('n_inverted_components', 1)}/{qc['n_components']} "
+            "vỏ kín bị đảo hướng (thể tích thành phần âm)."
+        )
+    elif orient == "NESTED_OR_UNDETERMINED":
+        notes.append("Cảnh báo hướng mặt: nhiều vỏ kín chồng hộp bao, chưa phân giải quan hệ chứa nhau.")
     if qc["units_warning"]:
-        notes.append(f"Cảnh báo đơn vị: {qc['units_warning']}")
+        notes.append(f"Cảnh báo kích thước AABB: {qc['units_warning']}")
     if qc["self_intersections"] is None:
         notes.append("Chưa kiểm tra tự giao (self_intersections=None).")
     elif qc["self_intersections"] > 0:
@@ -679,13 +777,19 @@ def _build_qc_warnings(qc: Dict[str, Any], extra_warnings: Sequence[str] = ()) -
     return tuple(notes)
 
 
-def _apply_precomputed_si(qc: Dict[str, Any], precomputed_si: Optional[int]) -> Dict[str, Any]:
-    """Gắn lại kết quả tự giao đã tính cho lưới khớp từng bit và cập nhật nhất quán CAD blockers."""
+def _apply_precomputed_si(
+    qc: Dict[str, Any],
+    precomputed_si: Optional[int],
+    precomputed_pairs: Optional[List[List[int]]],
+) -> Dict[str, Any]:
+    """Gắn lại kết quả tự giao (cả số cặp và tập chỉ số) cho lưới khớp từng bit."""
     updated = dict(qc)
     updated["self_intersections"] = None if precomputed_si is None else int(precomputed_si)
+    updated["self_intersection_pairs"] = None if precomputed_pairs is None else [list(p) for p in precomputed_pairs]
     geom_ok = bool(
         updated["ok"]
         and updated["is_closed_manifold"]
+        and (updated.get("orientation_status") == "POSITIVE_OUTWARD")
         and bool(updated["positive_signed_volume"])
         and (updated["self_intersections"] == 0 if updated["self_intersections"] is not None else False)
     )
@@ -736,6 +840,7 @@ class MeshIOStep:
         self_intersection_backend: str = "auto",
         extra_warnings: Sequence[str] = (),
         _precomputed_si: Optional[int] = None,
+        _precomputed_si_pairs: Optional[List[List[int]]] = None,
     ) -> MeshQCResult:
         """Chạy ``check_mesh`` + ``summarize_mesh_qc`` và chặn fail-closed nếu không đạt."""
         try:
@@ -748,8 +853,8 @@ class MeshIOStep:
             v = np.ascontiguousarray(raw_v, dtype=np.float64)
             f = np.ascontiguousarray(raw_f, dtype=np.int64)
             base_qc = check_mesh(v, f, area_tol_mm2=area_tol_mm2)
-        except MeshError as exc:
-            raise MeshIOStepError(f"Lưới không hợp lệ: {exc}") from exc
+        except (MeshError, ValueError, TypeError, RuntimeError) as exc:
+            raise MeshIOStepError(f"Lưới không hợp lệ: {sanitize_error_text(str(exc))}") from exc
 
         if base_qc["degenerate_faces"] >= base_qc["n_faces"]:
             raise MeshIOStepError(
@@ -775,11 +880,11 @@ class MeshIOStep:
                 self_intersection_check_patch=self_intersection_check_patch,
                 self_intersection_backend=self_intersection_backend,
             )
-        except MeshError as exc:
-            raise MeshIOStepError(f"Không tính được QC lưới: {exc}") from exc
+        except (MeshError, ValueError, TypeError, RuntimeError) as exc:
+            raise MeshIOStepError(f"Không tính được QC lưới: {sanitize_error_text(str(exc))}") from exc
 
         if _precomputed_si is not None and check_self_intersections:
-            qc = _apply_precomputed_si(qc, _precomputed_si)
+            qc = _apply_precomputed_si(qc, _precomputed_si, _precomputed_si_pairs)
 
         if strict and qc["non_manifold_vertices"] > 0:
             raise MeshIOStepError(
@@ -789,6 +894,11 @@ class MeshIOStep:
         if strict and qc["inconsistent_edges"] > 0:
             raise MeshIOStepError(
                 f"Từ chối fail-closed: phát hiện {qc['inconsistent_edges']} cạnh có hướng mặt mâu thuẫn."
+            )
+        if strict and qc.get("orientation_status") in ("MIXED_COMPONENT_ORIENTATION", "INVERTED_NEGATIVE_VOLUME"):
+            raise MeshIOStepError(
+                f"Từ chối fail-closed: hướng mặt vỏ kín không hợp lệ ({qc.get('orientation_status')}; "
+                f"số vỏ bị đảo: {qc.get('n_inverted_components')})."
             )
 
         notes = _build_qc_warnings(qc, extra_warnings)
@@ -814,6 +924,7 @@ class MeshIOStep:
         self_intersection_backend: str = "auto",
     ) -> MeshQCResult:
         """Nạp lưới từ ``.stl``, ``.ply`` hoặc ``.obj`` và kiểm QC fail-closed (ẩn đường dẫn cục bộ)."""
+        self.last_import = None
         ext = validate_mesh_extension(path)
         caught: List[str] = []
         try:
@@ -858,10 +969,16 @@ class MeshIOStep:
     ) -> MeshExportResult:
         """Xuất nguyên tử lưới ``CBCT_LPS`` qua thư mục tạm -> đọc lại kiểm QC -> mới ``os.replace`` công bố.
 
-        Nếu kiểm tra trước ghi hoặc sau ghi thất bại, tệp tạm bị xóa và tệp đích cũ (nếu có)
-        được bảo toàn nguyên vẹn. Từ chối symlink ở đích và thư mục cha.
+        Xuất STL chặt (``strict=True``) bắt buộc kiểm tra tự giao (``check_self_intersections=True``)
+        và đối chiếu hiệu tập cặp tự giao ``pairs_after - pairs_before``. Nếu thất bại ở bất kỳ bước nào,
+        tệp tạm bị xóa và tệp đích cũ (nếu có) được bảo toàn nguyên vẹn.
         """
+        self.last_export = None
         ext = validate_mesh_extension(output_path)
+        if ext == ".stl" and strict and not check_self_intersections:
+            raise MeshIOStepError(
+                "Xuất STL ở chế độ QC chặt (strict=True) bắt buộc bật kiểm tra tự giao (check_self_intersections=True)."
+            )
         try:
             dest = _normalize_output_path(output_path, require_supported_ext=True)
         except MeshIOError as exc:
@@ -880,7 +997,6 @@ class MeshIOStep:
             self_intersection_backend=self_intersection_backend,
         )
 
-        # Ghi và kiểm chứng hoàn chỉnh trong vùng tạm cùng thư mục đích trước khi công bố.
         try:
             with TemporaryDirectory(prefix=".ivn-export-", dir=dest.parent) as tmp_dir:
                 staged = Path(tmp_dir) / f"staged{ext}"
@@ -922,6 +1038,7 @@ class MeshIOStep:
                     self_intersection_backend=self_intersection_backend,
                     extra_warnings=caught_reload,
                     _precomputed_si=source.qc["self_intersections"] if bit_exact_lossless else None,
+                    _precomputed_si_pairs=source.qc["self_intersection_pairs"] if bit_exact_lossless else None,
                 )
 
                 equivalence = compare_roundtrip(source, reloaded, ext)
@@ -963,12 +1080,11 @@ class MeshIOStep:
     ) -> MeshExportResult:
         """Trích xuất lưới từ MRML (RAS -> CBCT_LPS), xuất tệp nguyên tử và kiểm chứng đọc lại."""
         vertices_lps, faces = mesh_from_mrml_model_node(node)
-        node_name = node.GetName() if hasattr(node, "GetName") and node.GetName() else "MRML_Model"
         return self.export_mesh(
             vertices_lps,
             faces,
             output_path,
-            source_name=_safe_source_label(node_name, fallback="MRML_Model"),
+            source_name="MRML_Model",
             strict=strict,
             verify_roundtrip=verify_roundtrip,
             area_tol_mm2=area_tol_mm2,
@@ -999,7 +1115,11 @@ class MeshIOStep:
             self_intersection_check_patch=self_intersection_check_patch,
             self_intersection_backend=self_intersection_backend,
         )
-        title = _safe_source_label(node_name, fallback=f"ImplantVN_{qc_res.source_name}_ESTIMATED") if node_name else f"ImplantVN_{qc_res.source_name}_ESTIMATED"
+        title = (
+            _safe_source_label(node_name, fallback=f"ImplantVN_{qc_res.source_name}_ESTIMATED")
+            if node_name
+            else f"ImplantVN_{qc_res.source_name}_ESTIMATED"
+        )
         node = mesh_to_mrml_model_node(
             qc_res.vertices_lps,
             qc_res.faces,
@@ -1021,22 +1141,37 @@ class MeshIOStep:
         self_intersection_check_patch: bool = True,
         self_intersection_backend: str = "auto",
     ) -> CrossFormatComparisonResult:
-        """Xuất và đối chiếu đồng thời 3 định dạng ``.stl``, ``.ply``, ``.obj`` trong ``output_dir``."""
+        """Xuất và đối chiếu đồng thời 3 định dạng ``.stl``, ``.ply``, ``.obj`` trong ``output_dir``.
+
+        Tiền kiểm hợp lệ (stem, symlink, đường dẫn đích) cho cả 3 tệp trước khi ghi tệp đầu tiên
+        để không tạo tệp nửa chừng khi một đích không hợp lệ. Mỗi tệp được công bố nguyên tử bằng ``os.replace``.
+        """
         out_dir = Path(output_dir)
         if out_dir.is_symlink() or not out_dir.is_dir():
             raise MeshIOStepError("Thư mục đầu ra không tồn tại hoặc là symbolic link.")
         clean_stem = validate_single_segment_stem(stem)
         resolved_dir = out_dir.resolve()
 
+        # Tiền kiểm cả 3 đường dẫn đích trước khi chạm đĩa.
+        targets: Dict[str, Path] = {}
+        for ext in SUPPORTED_FORMATS:
+            candidate = out_dir / f"{clean_stem}{ext}"
+            try:
+                norm_target = _normalize_output_path(candidate, require_supported_ext=True)
+            except MeshIOError as exc:
+                raise MeshIOStepError(
+                    f"Tiền kiểm đường dẫn đích ({ext}) thất bại: {sanitize_error_text(str(exc))}"
+                ) from exc
+            if norm_target.parent.resolve() != resolved_dir:
+                raise MeshIOStepError("Đường dẫn đích thoát khỏi thư mục đầu ra.")
+            targets[ext] = norm_target
+
         results: Dict[str, MeshExportResult] = {}
         for ext in SUPPORTED_FORMATS:
-            target = out_dir / f"{clean_stem}{ext}"
-            if target.parent.resolve() != resolved_dir:
-                raise MeshIOStepError("Đường dẫn đích thoát khỏi thư mục đầu ra.")
             results[ext] = self.export_mesh(
                 vertices_lps,
                 faces,
-                target,
+                targets[ext],
                 source_name=source_name,
                 strict=strict,
                 verify_roundtrip=True,

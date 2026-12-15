@@ -180,6 +180,63 @@ def _run_pythonslicer_backend() -> None:
                 flush=True,
             )
 
+        # AUDIT-V246R PythonSlicer 3.9 regression probes: relative parent symlink + SI pair swap (0,1)->(2,3).
+        from ImplantVNLib.logic.mesh_io_step import MeshIOStep, MeshIOStepError
+        from ivn.mesh_io import MeshIOError, write_mesh
+
+        step_probe = MeshIOStep()
+        real_dir = work / "rel_target"
+        real_dir.mkdir()
+        rel_link = work / "rel_link"
+        rel_link.symlink_to(real_dir)
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(work)
+            wv0, wf0 = _watertight_probe_mesh(np.zeros(3, dtype=np.float64))
+            for ext in SUPPORTED_FORMATS:
+                try:
+                    write_mesh(f"rel_link/w{ext}", wv0, wf0)
+                    raise AssertionError(f"relative parent symlink allowed in write_mesh for {ext}")
+                except MeshIOError:
+                    pass
+                try:
+                    step_probe.export_mesh(wv0, wf0, f"rel_link/s{ext}")
+                    raise AssertionError(f"relative parent symlink allowed in MeshIOStep for {ext}")
+                except MeshIOStepError:
+                    pass
+            assert list(real_dir.iterdir()) == []
+        finally:
+            os.chdir(prev_cwd)
+
+        u = 1e-6
+        a = np.array([[0.0, 0.0, 100.0], [20.0, 0.0, 120.0], [0.0, 20.0, 100.0]], dtype=np.float64)
+        b = np.array(
+            [
+                [4.0 + 6.0 * u, 3.0, 104.0 + 4.2 * u],
+                [10.0 + 6.0 * u, 3.0, 110.0 + 10.0 * u],
+                [4.0 + 6.0 * u, 8.0, 104.0 + 10.0 * u],
+            ],
+            dtype=np.float64,
+        )
+        a2 = a + np.array([0.0, 30.0, 0.0], dtype=np.float64)
+        b2 = np.array(
+            [
+                [4.0 + 1.5 * u, 33.0, 104.0 + 2.8 * u],
+                [10.0 + 1.5 * u, 33.0, 110.0 + 9.0 * u],
+                [4.0 + 1.5 * u, 38.0, 104.0 + 9.0 * u],
+            ],
+            dtype=np.float64,
+        )
+        swap_v = np.vstack([a, b, a2, b2])
+        swap_f = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]], dtype=np.int64)
+        swap_out = work / "swap_py39.stl"
+        try:
+            step_probe.export_mesh(swap_v, swap_f, swap_out, strict=True, check_self_intersections=True)
+            raise AssertionError("SI pair swap (0,1)->(2,3) was NOT blocked in PythonSlicer!")
+        except MeshIOStepError:
+            assert not swap_out.exists()
+        print("[V2-46] PythonSlicer AUDIT-V246R probes PASS | rel_parent_symlink=BLOCKED si_pair_swap=BLOCKED", flush=True)
+
 
 def _slicer_case(shell, key: str, folder: Path, _manager) -> None:
     import slicer
@@ -317,6 +374,28 @@ def _slicer_case(shell, key: str, folder: Path, _manager) -> None:
             np.testing.assert_allclose(wexp.reloaded.vertices_lps, expected_world_v, atol=1e-11, rtol=0.0)
 
     _check_fail_closed_panel(panel, folder, wv, wf)
+
+    # AUDIT-V246R P1-2 Qt regression: failed import MUST clear export path, disable export, and never fall back to bundle!
+    if key == "real_upper":
+        from ivn.mesh_io import write_mesh as _write_mesh
+
+        ref_obj = folder / "ref_a.obj"
+        ref_ply = folder / "ref_a.ply"
+        _write_mesh(ref_obj, wv, wf)
+        panel.bundle_mesh_combo.setCurrentIndex(idx)
+        panel.import_path_edit.setText(str(ref_obj))
+        assert panel.on_import_clicked() is not None
+        panel.export_path_edit.setText(str(ref_ply))
+        exp_ref = panel.on_export_clicked()
+        assert exp_ref is not None and exp_ref.triangles_written == 12
+        ref_ply_bytes = ref_ply.read_bytes()
+        panel.import_path_edit.setText(str(folder / "missing_b.obj"))
+        assert panel.on_import_clicked() is None
+        assert panel.last_import is None and panel.last_export is None
+        assert panel.export_path_edit.text == ""
+        assert not panel.export_button.enabled
+        assert panel.on_export_clicked(ref_ply) is None
+        assert ref_ply.read_bytes() == ref_ply_bytes
 
     # Non-rigid (reflection det=-1) parent MRML transform MUST fail closed via ivn.frames.assert_rigid
     bad_tf = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLinearTransformNode", f"{key}_ReflectTF")
