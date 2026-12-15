@@ -281,10 +281,10 @@ def _surface(padded, spacing, pose, cancel_requested):
     # grids at 1x resolution.
     check_cancelled(cancel_requested)
     s_min = float(spacing.min())
-    if float(spacing.max()) <= s_min * 1.01:
+    if float(spacing.max()) <= s_min * (1.01 + 1e-12):
         sub = np.ones(3, dtype=np.int64)
     else:
-        sub = np.maximum(2, np.ceil(2.0 * spacing / s_min - 1e-9).astype(np.int64))
+        sub = np.maximum(2, np.ceil(2.0 * spacing / s_min - 1e-12).astype(np.int64))
         total = float(np.prod(np.asarray(padded.shape, dtype=np.float64) * sub))
         if total > _MAX_SURFACE_SUBVOXELS:
             h_cap = 0.5 * s_min * (total / _MAX_SURFACE_SUBVOXELS) ** (1.0 / 3.0)

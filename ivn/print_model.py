@@ -168,11 +168,75 @@ def clean_print_mesh(vertices_lps, faces, *, min_component_faces=1, max_boundary
     return _finish(patch.vertices, patch.faces, smooth_iterations, decimate_fraction, error)
 
 
+_MOMENT_TOL = 1e-9
+_CANONICAL_LPS_BASIS = np.array([
+    [0.3819660112501051, 1.0, 0.6180339887498949],
+    [1.0, -0.6180339887498949, 0.3819660112501051],
+    [0.7639320225002102, 0.4721359549995794, -1.2360679774997898],
+])
+
+
+def _pick_canonical_direction(cands):
+    """Select a deterministic direction from a geometric candidate set without array-index bias."""
+    cands = np.asarray(cands, dtype=float)
+    cands = cands / np.linalg.norm(cands, axis=1, keepdims=True)
+    for ref in _CANONICAL_LPS_BASIS:
+        scores = cands @ ref
+        s_max = float(scores.max())
+        top = cands[scores >= s_max - 1e-12]
+        if len(top) == 1:
+            return top[0]
+        cands = top
+    mean = cands.mean(axis=0)
+    return mean / np.linalg.norm(mean)
+
+
 def _skewness_3rd(u, alpha, f):
     """Exact area-weighted degree-3 surface moment E[u^3] over triangles."""
     u0, u1, u2 = u[f[:, 0]], u[f[:, 1]], u[f[:, 2]]
     tri_m3 = ((u0 + u1 + u2) * (u0 * u0 + u1 * u1 + u2 * u2) + u0 * u1 * u2) * 0.1
     return float(alpha @ tri_m3)
+
+
+def _inplane_basis(z):
+    k = int(np.argmin(np.abs(z)))
+    ek = np.zeros(3)
+    ek[k] = 1.0
+    u1 = ek - (ek @ z) * z
+    u1 = u1 / np.linalg.norm(u1)
+    u2 = np.cross(z, u1)
+    return u1, u2 / np.linalg.norm(u2)
+
+
+def _harmonic_axes(pa, pb, pc, sh, alpha, z):
+    """Extract Cn (n=3, 4) in-plane symmetry axes from exact area-weighted simplex harmonics."""
+    u1, u2 = _inplane_basis(z)
+    za = (pa @ u1) + 1j * (pa @ u2)
+    zb = (pb @ u1) + 1j * (pb @ u2)
+    zc = (pc @ u1) + 1j * (pc @ u2)
+    za2, zb2, zc2 = za * za, zb * zb, zc * zc
+    p1 = za + zb + zc
+    p2 = za2 + zb2 + zc2
+    p3 = za2 * za + zb2 * zb + zc2 * zc
+    p4 = za2 * za2 + zb2 * zb2 + zc2 * zc2
+    h1 = p1
+    h2 = 0.5 * (h1 * p1 + p2)
+    h3 = (h2 * p1 + h1 * p2 + p3) / 3.0
+    h4 = 0.25 * (h3 * p1 + h2 * p2 + h1 * p3 + p4)
+    hbar = sh / 3.0
+    for m, tri_hm in (
+        (3, h3 * 0.1),
+        (3, hbar * h3 * 0.1),
+        (4, h4 / 15.0),
+        (4, hbar * h4 / 15.0),
+    ):
+        hm = complex(alpha @ tri_hm)
+        if abs(hm) > _MOMENT_TOL:
+            ang0 = float(np.angle(hm)) / m
+            angles = ang0 + (2.0 * np.pi / m) * np.arange(m, dtype=float)
+            cands = np.cos(angles)[:, None] * u1[None, :] + np.sin(angles)[:, None] * u2[None, :]
+            return _pick_canonical_direction(cands)
+    return None
 
 
 def _inplane_x_axis(v, f, z, c_area, alpha, loops):
@@ -232,7 +296,7 @@ def _inplane_x_axis(v, f, z, c_area, alpha, loops):
             q_rim = proj @ (rim_num / rim_len)
 
     vw = np.bincount(f.ravel(), weights=np.repeat(alpha / 3.0, 3), minlength=len(v))
-    far = r_n >= 1.0 - 1e-4
+    far = r_n >= 1.0 - 1e-7
     far_w = float(vw[far].sum())
     q_far = proj @ ((vw[far, None] * p_n[far]).sum(axis=0) / far_w) if far_w > 0. else np.zeros(3)
 
@@ -246,12 +310,12 @@ def _inplane_x_axis(v, f, z, c_area, alpha, loops):
     lam1, lam2 = float(max(vals[i1], 0.0)), float(max(vals[i2], 0.0))
 
     e1 = None
-    if lam1 - lam2 > 1e-5 * max(lam1 + lam2, 1e-12):
+    if lam1 - lam2 > _MOMENT_TOL * max(lam1 + lam2, 1e-12):
         e1 = proj @ vecs[:, i1]
     else:
         for odd_vec in (q3, qz, q_rim, q_far):
             norm_v = float(np.linalg.norm(odd_vec))
-            if norm_v > 1e-5:
+            if norm_v > _MOMENT_TOL:
                 return odd_vec / norm_v
         ah = alpha * (sh / 3.0)
         c2z = (
@@ -269,34 +333,56 @@ def _inplane_x_axis(v, f, z, c_area, alpha, loops):
             j1, j2 = pz_idx[0], pz_idx[1]
         else:
             j1, j2 = pz_idx[1], pz_idx[0]
-        if float(vals_z[j1] - vals_z[j2]) > 1e-5:
+        if float(vals_z[j1] - vals_z[j2]) > _MOMENT_TOL:
             e1 = proj @ vecs_z[:, j1]
         else:
-            cand = proj @ p_n[int(np.flatnonzero(r_n >= 1.0 - 1e-5)[0])]
-            return cand / np.linalg.norm(cand)
+            harm = _harmonic_axes(pa, pb, pc, sh, alpha, z)
+            if harm is not None:
+                return harm
+            far_pts = p_n[r_n >= 1.0 - 1e-6] @ proj.T
+            return _pick_canonical_direction(far_pts)
 
     e1 = e1 / np.linalg.norm(e1)
     e2 = np.cross(z, e1)
     e2 = e2 / np.linalg.norm(e2)
-    for moment in (
-        _skewness_3rd(p_n @ e1, alpha, f),
-        _skewness_3rd(p_n @ e2, alpha, f),
-        float(q3 @ e1),
-        float(q3 @ e2),
-        float(qz @ e1),
-        float(qz @ e2),
-        float(q_rim @ e1),
-        float(q_rim @ e2),
-        float(q_far @ e1),
-        float(q_far @ e2),
+    for m1, m2 in (
+        (_skewness_3rd(p_n @ e1, alpha, f), _skewness_3rd(p_n @ e2, alpha, f)),
+        (float(q3 @ e1), float(q3 @ e2)),
+        (float(qz @ e1), float(qz @ e2)),
+        (float(q_rim @ e1), float(q_rim @ e2)),
+        (float(q_far @ e1), float(q_far @ e2)),
     ):
-        if abs(moment) > 1e-5:
-            return e1 if moment > 0. else -e1
+        if abs(m1) >= abs(m2) * (1.0 - 1e-6):
+            if abs(m1) > _MOMENT_TOL:
+                return e1 if m1 > 0. else -e1
+        elif abs(m2) > _MOMENT_TOL:
+            return e1 if m2 > 0. else -e1
 
-    u = p_n @ e1
-    u_abs = np.abs(u)
-    idx = int(np.flatnonzero(u_abs >= float(u_abs.max()) * (1.0 - 1e-5))[0])
-    return e1 if u[idx] >= 0. else -e1
+    return _pick_canonical_direction(np.vstack([e1, -e1]))
+
+
+def _zero_stokes_up(v, f, center, alpha, support, top_areas2):
+    """Permutation-invariant normal fallback when net Stokes normal vanishes."""
+    n_sup = support / top_areas2[:, None]
+    w_sup = top_areas2 / float(top_areas2.sum())
+    n2 = (w_sup[:, None] * n_sup).T @ n_sup
+    n2 = 0.5 * (n2 + n2.T)
+    vals, vecs = np.linalg.eigh(n2)
+    axis = None
+    if float(vals[2] - vals[1]) > 1e-6:
+        axis = vecs[:, 2]
+    elif float(vals[1] - vals[0]) > 1e-6:
+        axis = vecs[:, 0]
+    if axis is not None:
+        axis = axis / np.linalg.norm(axis)
+        rel = v - center
+        scale = float(np.linalg.norm(rel, axis=1).max())
+        if scale > 0.:
+            m3 = _skewness_3rd((rel / scale) @ axis, alpha, f)
+            if abs(m3) > _MOMENT_TOL:
+                return axis if m3 > 0. else -axis
+        return _pick_canonical_direction(np.vstack([axis, -axis]))
+    return _pick_canonical_direction(n_sup)
 
 
 def _frame(v, f, up):
@@ -317,8 +403,10 @@ def _frame(v, f, up):
         if up is None:
             top = areas2 >= areas2.max() * (1. - 1e-7)
             support = -face_normals[top]
+            top_areas2 = areas2[top]
             net = support.sum(axis=0)
-            up = net if np.linalg.norm(net) > 1e-6 * float(areas2[top].sum()) else support[0]
+            up = (net if np.linalg.norm(net) > 1e-6 * float(top_areas2.sum())
+                  else _zero_stokes_up(v, f, center, alpha, support, top_areas2))
     z = np.asarray(up, dtype=float)
     if z.shape != (3,) or not np.isfinite(z).all() or np.linalg.norm(z) == 0:
         raise MeshError("Hướng nhai không hợp lệ")
@@ -357,19 +445,23 @@ def _roof(v, f, shape):
         with np.errstate(divide="ignore", invalid="ignore"):
             p = (dx * w[1] - dy * w[0]) / det
             q = (u[0] * dy - u[1] * dx) / det
-            valid = (p >= 0) & (q >= 0) & (p + q <= 1)
+            valid = (p >= -1e-9) & (q >= -1e-9) & (p + q <= 1. + 1e-9)
             height = a[2] + u[2] * p + w[2] * q
         np.maximum.at(top, (i[valid], j[valid]), height[valid])
     return top
 
 
 def _envelope(v, f, base, s):
+    high = v.max(axis=0)
     low = v.min(axis=0) - [0., 0., base]
-    span = (v.max(axis=0) - low) / s
-    if not np.isfinite(span).all() or np.prod(span + 8) > mesh_offset.MAX_VOXELS_DEFAULT:
+    span = (high - low) / s
+    if not np.isfinite(span).all() or np.prod(span + 9) > mesh_offset.MAX_VOXELS_DEFAULT:
         raise MeshError("Lưới mẫu in vượt giới hạn bộ nhớ")
-    shape = tuple(np.ceil(span).astype(int) + 8)
+    raw_shape = np.ceil(np.maximum(span - 1e-9, 0.)).astype(int) + 8
+    raw_shape[:2] += 1 - (raw_shape[:2] % 2)
+    shape = tuple(int(n) for n in raw_shape)
     origin = low - 3.5 * s
+    origin[:2] = 0.5 * (low[:2] + high[:2]) - 0.5 * (np.asarray(shape[:2], dtype=float) - 1.) * s
     # Round only dimensionless grid coordinates to remove rotation roundoff
     # on integer scan lines. Never merge vertices or relax intersection QC.
     top = _roof(np.round((v - origin) / s, 10), f, shape[:2])
@@ -408,12 +500,31 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed):
     if level >= shape[2] or not np.any(inner[:, :, level] < 0):
         raise MeshError("Thành quá dày hoặc đế không đủ sâu để thoát nhựa")
     clearance = ndi.distance_transform_edt(inner[:, :, level] < 0)
-    i, j = np.unravel_index(clearance.argmax(), clearance.shape)
-    radius = min(wall, (clearance[i, j] - 1) * s / 2.)
+    c_max = float(clearance.max())
+    pts = np.argwhere(clearance >= c_max - 1e-6)
+    ic, jc = pts.mean(axis=0)
+    c_center = float(ndi.map_coordinates(clearance, [[ic], [jc]], order=1)[0])
+    if (c_center >= c_max - 0.5
+            and float(ndi.map_coordinates(inner[:, :, level], [[ic], [jc]], order=1)[0]) < 0.):
+        c_eff = min(c_max, c_center)
+    else:
+        d2 = (pts[:, 0] - ic) ** 2 + (pts[:, 1] - jc) ** 2
+        near = pts[d2 <= float(d2.min()) + 1e-6]
+        if len(near) == 1:
+            ic, jc = float(near[0, 0]), float(near[0, 1])
+        else:
+            near_local = origin + np.column_stack([near, np.full(len(near), level, dtype=float)]) * s
+            near_rel = frames.apply(frame, near_local) - frame[:3, 3]
+            picked = _pick_canonical_direction(near_rel)
+            norms = np.linalg.norm(near_rel, axis=1, keepdims=True)
+            best = int(np.argmax((near_rel / np.maximum(norms, 1e-12)) @ picked))
+            ic, jc = float(near[best, 0]), float(near[best, 1])
+        c_eff = c_max
+    radius = min(wall, (c_eff - 1) * s / 2.)
     if radius < 1.5 * s:
         raise MeshError("Khoang quá nhỏ cho lỗ thoát nhựa")
     x, y = np.ogrid[:shape[0], :shape[1]]
-    drill = np.maximum((np.hypot(x-i, y-j) * s - radius)[..., None],
+    drill = np.maximum((np.hypot(x - ic, y - jc) * s - radius)[..., None],
                        (np.arange(shape[2]) - level) * s)
     shell_phi = _clean_iso_field(np.maximum(phi_outer, -np.minimum(inner, drill)) / s) * s
     shell = mesh_offset.iso_surface(shell_phi, s, np.zeros(3))
