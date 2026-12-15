@@ -19,10 +19,13 @@ from __future__ import annotations
 import math
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ivn.decision.constraints import check as _check_constraint
 from ivn.decision.model import Constraint, DecisionError
+
+if TYPE_CHECKING:
+    from ivn.drill_protocol import DrillingSequence
 
 UNMEASURED_TEXT = "không đo được"
 
@@ -333,6 +336,52 @@ def build_drilling_table(sites: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     }
 
 
+def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
+    """Read-only draft snapshot shared with Qt. Never take rows from untrusted case JSON."""
+    from dataclasses import asdict
+    from ivn.drill_protocol import DrillingSequence
+    from ivn.guide import GuideError
+
+    if not isinstance(sequence, DrillingSequence):
+        raise GuideError("Cần trình tự khoan có đối chiếu catalog")
+    sequence.validate()
+    kit = sequence.kit
+    return {
+        "title": (f"ESTIMATED · Kit {kit.kit_ref} · Implant {kit.implant_ref} · Ống {kit.sleeve_ref}"
+                  " · Cần bác sĩ xác nhận · Chỉ dùng nghiên cứu"),
+        "status": sequence.status,
+        "requires_doctor_confirmation": sequence.requires_doctor_confirmation,
+        "source": kit.source,
+        "catalog_version": kit.catalog_version,
+        "drilling_sequence": [asdict(step) for step in sequence.steps],
+        "headers": ["Bước", "Mã mũi", "Loại", "Ø (mm)", "Dài làm việc (mm)",
+                    "Sâu danh định (mm)", "Sâu tới chóp mũi (mm)", "Cao cữ (mm)"],
+        "col_widths": [0.07, 0.15, 0.12, 0.09, 0.14, 0.16, 0.16, 0.11],
+        "rows": [[str(s.step_index), s.drill_ref, s.role, _plain(s.drill_diameter_mm),
+                  _plain(s.working_length_mm), _plain(s.drill_stop_depth_mm),
+                  _plain(s.tip_depth_mm), _plain(s.collar_height_mm)] for s in sequence.steps],
+    }
+
+
+def _site_protocol_table(sites: List[Dict[str, Any]], sequence: DrillingSequence) -> Dict[str, Any]:
+    from ivn.guide import GuideError
+
+    table = build_drill_protocol_table(sequence)
+    if len(sites) != 1:
+        raise GuideError("Trình tự khoan cần đúng một vị trí implant")
+    plan = sites[0]["plan"]
+    expected = sequence.plan.to_dict()
+    for key in ("catalog_ref", "diameter_mm", "length_mm", "platform_lps", "axis_lps"):
+        if plan.get(key) != expected[key]:
+            raise GuideError(f"Trình tự khoan không khớp kế hoạch ({key})")
+    optional = dict(sleeve_ref=sequence.kit.sleeve_ref, drill_depth_mm=sequence.steps[0].tip_depth_mm,
+                    longest_drill_length_mm=max(sequence.kit.available_drill_lengths_mm))
+    for key, value in optional.items():
+        if plan.get(key) is not None and plan[key] != value:
+            raise GuideError(f"Trình tự khoan không khớp kế hoạch ({key})")
+    return table
+
+
 def _distance_cell(metrics: Dict[str, Any], metric: str, constraints: List[Constraint]) -> str:
     if metric not in metrics:
         return UNMEASURED_TEXT
@@ -591,13 +640,20 @@ def verification_lines(case: Dict[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------------
 # Dựng mục báo cáo (cùng cấu trúc dict với report_pdf)
 # ---------------------------------------------------------------------------
-def build_k14_sections(case: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Ba mục K14 cho báo cáo. ``case`` phải đã validate (người gọi ``report_pdf`` đảm bảo)."""
+def build_k14_sections(case: Dict[str, Any], *,
+                       drilling_sequence: Optional[DrillingSequence] = None) -> List[Dict[str, Any]]:
+    """Ba mục K14 từ case đã validate. Bảng khoan nháp tùy chọn không ghi vào hồ sơ."""
     sites = collect_sites(case)
     constraints, _bad = collect_constraints(case)
 
     tables_sites = [t for t in (build_implant_table(sites), build_drilling_table(sites), build_distance_table(sites, constraints),
                                 build_pair_table(sites, constraints), build_constraint_table(constraints)) if t]
+    if drilling_sequence is not None:
+        if case.get("coordinate_frame") != "CBCT_LPS":
+            from ivn.guide import GuideError
+
+            raise GuideError("Bảng khoan cần hồ sơ CBCT_LPS")
+        tables_sites.append(_site_protocol_table(sites, drilling_sequence))
     items_sites: List[Dict[str, str]] = []
     if not sites:
         items_sites.append({"label": "Vị trí implant", "value": UNMEASURED_TEXT})
@@ -627,5 +683,6 @@ def build_k14_sections(case: Dict[str, Any]) -> List[Dict[str, Any]]:
 __all__ = [
     "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE", "LEVEL_VIOLATION",
     "LEVEL_WARNING", "UNMEASURED_TEXT", "applicable_limitations", "axis_tilt_deg", "build_k14_sections",
-    "build_warnings", "ceil_str", "collect_constraints", "collect_sites", "floor_str", "verification_lines",
+    "build_drill_protocol_table", "build_warnings", "ceil_str", "collect_constraints", "collect_sites",
+    "floor_str", "verification_lines",
 ]
