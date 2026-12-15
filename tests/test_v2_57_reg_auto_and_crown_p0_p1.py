@@ -8,10 +8,11 @@ import math
 
 import numpy as np
 import pytest
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, cKDTree
 from scipy.spatial.transform import Rotation
 
 from ivn import crown, crown_eval, mesh_ops, mesh_selfint, reg, reg_auto
+from ivn.frames import assert_rigid
 from ivn.reg_stability import StabilityConfig
 
 
@@ -807,3 +808,256 @@ def test_c6_shallow_angle_crossing_and_multipoint_concave_boundary_contact():
     res = crown.signed_distance_mesh_to_mesh(va_m, fa_m, vb_m, fb_m, contact_tolerance_mm=0.0)
     assert res.penetrating is True
     assert res.max_penetration_mm == pytest.approx(0.05, abs=1e-4)
+
+
+# ===========================================================================
+# AUDIT-V257 adversarial counterexamples (R-1, R-2, R-4, R-5)
+# ===========================================================================
+
+def _make_audit_ellipsoid(n_pts: int = 240, seed: int = 257):
+    x = np.random.default_rng(seed).normal(size=(n_pts, 3))
+    v = x / np.linalg.norm(x, axis=1)[:, None] * np.array([2.4, 1.8, 2.0])
+    h = ConvexHull(v)
+    f = h.simplices.copy()
+    i, j, k = v[f].transpose(1, 0, 2)
+    flip = (np.cross(j - i, k - i) * h.equations[:, :3]).sum(1) < 0
+    f[flip] = f[flip, ::-1]
+    return v, np.asarray(f, dtype=np.int64)
+
+
+def _make_audit_14_arch(n_near: int = 240, n_far: int = 240, near_indices=(0, 1, 2, 3)):
+    v_dense, f_dense = _make_audit_ellipsoid(n_near, seed=257)
+    v_sparse, f_sparse = _make_audit_ellipsoid(n_far, seed=258) if n_far != n_near else (v_dense, f_dense)
+    u = np.linspace(-1.4, 1.4, 14)
+    centers = np.c_[40.0 * np.sin(u), 32.0 * np.cos(u), np.zeros(14)]
+    centers[:4, 2] = [0.0, 2.0, -2.0, 1.0]
+    near_set = set(near_indices)
+    verts_list, faces_list = [], []
+    ios_v_list, ios_f_list = [], []
+    off_all = 0
+    off_ios = 0
+    for idx in range(14):
+        vc, fc = (v_dense, f_dense) if idx in near_set else (v_sparse, f_sparse)
+        shifted = vc + centers[idx]
+        verts_list.append(shifted)
+        faces_list.append(fc + off_all)
+        off_all += len(shifted)
+        if idx in near_set:
+            ios_v_list.append(shifted)
+            ios_f_list.append(fc + off_ios)
+            off_ios += len(shifted)
+    dst_v = np.vstack(verts_list)
+    dst_f = np.vstack(faces_list)
+    dst_n = reg._compute_vertex_normals(dst_v, dst_f)
+    ios_v = np.vstack(ios_v_list)
+    ios_f = np.vstack(ios_f_list)
+    return ios_v, ios_f, dst_v, dst_n, centers
+
+
+def test_r1_audit_zero_normal_far_teeth_never_shrink_denominator():
+    """AUDIT-V257 R-1 (P0): Zeroing normals on 10 far teeth must keep target_points=3360 and reject as UNKNOWN."""
+    ios_v, ios_f, dst_v, dst_n, centers = _make_audit_14_arch(240, 240, near_indices=(0, 1, 2, 3))
+    n_zero_far = dst_n.copy()
+    n_zero_far[960:] = 0.0
+    tc = reg.ToothCenters((17, 16, 15, 14), centers[:4])
+    cfg = _default_reg_cfg(
+        coarse_ios_points=600,
+        coarse_target_points=8000,
+        final_ios_points=4000,
+        min_overlap_fraction=0.45,
+        min_target_coverage=0.50,
+    )
+
+    # 1. With tooth_id initialization
+    prop_tid = reg_auto.propose_ios_to_cbct(
+        ios_v, ios_f, dst_v, n_zero_far,
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+        teeth_ios=tc, teeth_cbct=tc, tooth_jaw="upper",
+    )
+    assert prop_tid.status == reg_auto.STATUS_UNKNOWN
+    assert prop_tid.transform_ios_to_cbct is None
+    assert prop_tid.metrics["target_points"] == 3360
+    assert prop_tid.metrics["target_coverage"] == pytest.approx(960.0 / 3360.0, abs=1e-4)
+
+    # 2. Without tooth_id initialization (pure pca_yaw)
+    prop_pca = reg_auto.propose_ios_to_cbct(
+        ios_v, ios_f, dst_v, n_zero_far,
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    assert prop_pca.status == reg_auto.STATUS_UNKNOWN
+    assert prop_pca.transform_ios_to_cbct is None
+    assert prop_pca.metrics["target_points"] == 3360
+    assert prop_pca.metrics["target_coverage"] <= 960.0 / 3360.0 + 1e-4
+
+
+@pytest.mark.parametrize("near_indices", [(0, 1, 2, 3), (0, 4, 9, 13)])
+def test_r1_audit_sparse_far_teeth_blocked_by_density_and_spatial_coverage(near_indices):
+    """AUDIT-V257 R-1 (P0): Oversampling 4 covered teeth (240 vs 48 pts/tooth) must NOT bypass coverage gate."""
+    ios_v, ios_f, dst_v, dst_n, centers = _make_audit_14_arch(240, 48, near_indices=near_indices)
+    fdi_map = (17, 16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26, 27)
+    tc = reg.ToothCenters(tuple(fdi_map[i] for i in near_indices), centers[list(near_indices)])
+    cfg = _default_reg_cfg(
+        coarse_ios_points=600,
+        coarse_target_points=8000,
+        final_ios_points=4000,
+        min_overlap_fraction=0.45,
+        min_target_coverage=0.50,
+    )
+    prop = reg_auto.propose_ios_to_cbct(
+        ios_v, ios_f, dst_v, dst_n,
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+        teeth_ios=tc, teeth_cbct=tc, tooth_jaw="upper",
+    )
+    assert prop.metrics["target_coverage"] == pytest.approx(960.0 / 1440.0, abs=1e-4)
+    assert prop.metrics["spatial_target_coverage"] < 0.45
+    assert prop.status == reg_auto.STATUS_UNKNOWN
+    assert prop.transform_ios_to_cbct is None
+
+
+def test_r2_audit_mixed_bool_python_list_and_object_array_rejected():
+    """AUDIT-V257 R-2 (P0): Mixed Python list/tuple/object arrays containing bool must fail-closed."""
+    a_list = np.eye(4).tolist()
+    a_list[0][3] = True
+    a_list2 = np.eye(4).tolist()
+    a_list2[0][3] = True
+    a_list2[1][1] = True
+    a_tuple = tuple(tuple(row) for row in a_list)
+    a_obj = np.eye(4, dtype=object)
+    a_obj[0, 3] = np.bool_(False)
+
+    mask = np.zeros((5, 11, 11), dtype=bool)
+    mask[2, 2:-2, 2:-2] = True
+    for bad in (a_list, a_list2, a_tuple, a_obj):
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto._aff(bad)
+        with pytest.raises(reg_auto.AutoRegError):
+            reg_auto.teeth_surface_from_mask(
+                mask, bad, min_component_fraction=0.05, smooth_sigma_vox=1.0, cell_mm=0.4
+            )
+
+
+@pytest.mark.parametrize("order_k", [3, 4, 6])
+@pytest.mark.parametrize("rotated", [False, True])
+def test_r4_audit_isotropic_covariance_ck_scanbodies_vetoed(order_k, rotated):
+    """AUDIT-V257 R-4 (P1): Twisted C_3/C_4/C_6 scanbodies with sigma_z == sigma_x must be vetoed at Q=I & Q=R."""
+    radii = [4.0, 3.0, 4.2, 3.1, 3.9, 2.8, 3.4, 2.4, 2.6, 2.0]
+    p = [
+        [r * math.cos(a), r * math.sin(a), z]
+        for z, b in zip(np.linspace(-4.0, 4.0, 10), radii)
+        for a in np.arange(24) * 2.0 * math.pi / 24.0
+        for r in [b * (1.0 + 0.32 * math.cos(order_k * a + 0.51 * z))]
+    ]
+    p = np.asarray(p + [[0.0, 0.0, -4.0], [0.0, 0.0, 4.0]], dtype=np.float64)
+    p[:, 2] *= p[:, 0].std() / p[:, 2].std()
+    f_list = []
+    for j in range(216):
+        l_idx = j + 1 if j % 24 != 23 else j - 23
+        f_list.extend([[j, l_idx, l_idx + 24], [j, l_idx + 24, j + 24]])
+    for j in range(24):
+        l_idx = (j + 1) % 24
+        f_list.extend([[240, l_idx, j], [241, 216 + j, 216 + l_idx]])
+    f_arr = np.asarray(f_list, dtype=np.int64)
+    shot = np.c_[np.eye(242, 352), np.tile(np.eye(3).ravel(), (242, 1))]
+
+    q_mat = Rotation.from_rotvec([0.73, -0.46, 1.27]).as_matrix() if rotated else np.eye(3)
+    v_sb = p @ q_mat.T
+    n_sb = reg._compute_vertex_normals(v_sb, f_arr)
+    alt = np.eye(4)
+    alt[:3, :3] = q_mat @ Rotation.from_rotvec([0.0, 0.0, 2.0 * math.pi / order_k]).as_matrix() @ q_mat.T
+    assert_rigid(alt)
+    cfg = _default_reg_cfg(use_pca_yaw=False, check_mirror=True, min_overlap_fraction=0.45, min_target_coverage=0.50)
+    m_alt = reg_auto._measure(alt, v_sb, n_sb, cKDTree(v_sb), v_sb, n_sb, 1.0, cfg, {})
+    assert m_alt["target_coverage"] == 1.0 and m_alt["overlap_fraction"] == 1.0
+
+    prop = reg_auto.propose_ios_to_cbct(
+        v_sb, f_arr, v_sb, n_sb,
+        scanbody=reg_auto.ScanbodyFeatures(f_arr, shot, shot, 0.1),
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    assert prop.status == reg_auto.STATUS_UNKNOWN
+    assert prop.transform_ios_to_cbct is None
+    assert any(r.startswith("mo_ho: scanbody") for r in prop.reasons), prop.reasons
+
+
+def test_r4_audit_unilateral_crop_box_so3_invariant_under_rx_pi():
+    """AUDIT-V257 R-4 (P1): Unilateral FDI 14-17 crop_points must stay 480->480 under Rx(pi) (no world-Z fallback)."""
+    v, f = _make_audit_ellipsoid(240, seed=257)
+    n_v = reg._compute_vertex_normals(v, f)
+    z12 = np.array([0.0, 0.0, 12.0])
+    dst_v = np.vstack([v, v + z12, v[:120] - z12])
+    dst_n = np.vstack([n_v, n_v, n_v[:120]])
+    c_pts = np.array([[-8.0, 1.0, 0.0], [-3.0, -2.0, 0.0], [3.0, -1.0, 0.0], [7.0, 2.0, 0.0]], dtype=np.float64)
+    tc = reg.ToothCenters((14, 15, 16, 17), c_pts)
+    cfg = _default_reg_cfg(use_pca_yaw=False, min_overlap_fraction=0.45, min_target_coverage=0.50)
+
+    prop0 = reg_auto.propose_ios_to_cbct(
+        v, f, dst_v, dst_n,
+        teeth_ios=tc, teeth_cbct=tc, tooth_jaw="upper",
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    rx_pi = Rotation.from_euler("x", 180.0, degrees=True).as_matrix()
+    tc_rot = reg.ToothCenters((14, 15, 16, 17), c_pts @ rx_pi.T)
+    prop1 = reg_auto.propose_ios_to_cbct(
+        v @ rx_pi.T, f, dst_v @ rx_pi.T, dst_n @ rx_pi.T,
+        teeth_ios=tc_rot, teeth_cbct=tc_rot, tooth_jaw="upper",
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    assert prop0.metrics["branches"]["tooth_id"]["crop_points"] == 480
+    assert prop1.metrics["branches"]["tooth_id"]["crop_points"] == 480
+    assert prop0.metrics["target_points"] == 600 and prop1.metrics["target_points"] == 600
+    assert prop0.status == reg_auto.STATUS_UNKNOWN and prop1.status == reg_auto.STATUS_UNKNOWN
+
+    # Equal-count copies (slightly asymmetric z-skew from random v -> m3_z branch) stay strictly Rx(pi)-invariant.
+    dst_eq_v = np.vstack([v, v + z12, v - z12])
+    dst_eq_n = np.vstack([n_v, n_v, n_v])
+    p_eq0 = reg_auto.propose_ios_to_cbct(
+        v, f, dst_eq_v, dst_eq_n,
+        teeth_ios=tc, teeth_cbct=tc, tooth_jaw="upper",
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    p_eq1 = reg_auto.propose_ios_to_cbct(
+        v @ rx_pi.T, f, dst_eq_v @ rx_pi.T, dst_eq_n @ rx_pi.T,
+        teeth_ios=tc_rot, teeth_cbct=tc_rot, tooth_jaw="upper",
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    assert p_eq0.metrics["branches"]["tooth_id"]["crop_points"] == p_eq1.metrics["branches"]["tooth_id"]["crop_points"]
+
+    # Exact z <-> -z mirror-balanced target (mean_z == 0, m3_z == 0, pos_ext == neg_ext) uses symmetric crop (960->960).
+    v_mir = v * np.array([1.0, 1.0, -1.0])
+    n_mir = n_v * np.array([1.0, 1.0, -1.0])
+    dst_sym_v = np.vstack([v, v_mir, v + z12, v_mir - z12])
+    dst_sym_n = np.vstack([n_v, n_mir, n_v, n_mir])
+    p_sym0 = reg_auto.propose_ios_to_cbct(
+        v, f, dst_sym_v, dst_sym_n,
+        teeth_ios=tc, teeth_cbct=tc, tooth_jaw="upper",
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    p_sym1 = reg_auto.propose_ios_to_cbct(
+        v @ rx_pi.T, f, dst_sym_v @ rx_pi.T, dst_sym_n @ rx_pi.T,
+        teeth_ios=tc_rot, teeth_cbct=tc_rot, tooth_jaw="upper",
+        config=cfg, gates=_default_gates(), stability=_default_stability(),
+    )
+    assert p_sym0.metrics["branches"]["tooth_id"]["crop_points"] == 960
+    assert p_sym1.metrics["branches"]["tooth_id"]["crop_points"] == 960
+
+
+def test_r5_audit_grid_sample_se3_scale_permutation_and_near_degenerate_svd():
+    """AUDIT-V257 R-5 (P2): _grid_sample must agree 500/500 under SE(3), scaling, permutation, & near-degenerate SVD."""
+    x_raw = np.random.default_rng(257).normal(size=(2000, 3)) * np.array([4.0, 2.0, 1.0])
+    u_svd = np.linalg.svd(x_raw - x_raw.mean(axis=0), full_matrices=False)[0]
+    y_deg = u_svd * np.array([10.0, 10.0 + 1e-13, 3.0])
+
+    r_mat = Rotation.from_rotvec([0.73, -0.46, 1.27]).as_matrix()
+    t_vec = np.array([600.0, -500.0, 624.5], dtype=np.float64)
+    perm = np.random.default_rng(258).permutation(len(x_raw))
+
+    for pts in (x_raw, y_deg):
+        idx_base = reg_auto._grid_sample(pts, 500, np.random.default_rng(257))
+        idx_se3 = reg_auto._grid_sample(pts @ r_mat.T + t_vec, 500, np.random.default_rng(257))
+        idx_scale = reg_auto._grid_sample(7.0 * pts, 500, np.random.default_rng(257))
+        idx_perm = np.sort(perm[reg_auto._grid_sample(pts[perm], 500, np.random.default_rng(257))])
+
+        assert len(idx_base) == 500
+        np.testing.assert_array_equal(idx_se3, idx_base)
+        np.testing.assert_array_equal(idx_scale, idx_base)
+        np.testing.assert_array_equal(idx_perm, idx_base)

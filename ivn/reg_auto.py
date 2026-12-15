@@ -99,7 +99,24 @@ class AutoRegProposal:
 # Bề mặt răng từ nhãn phân đoạn (thuần NumPy/SciPy; ở Slicer dùng flying edges nếu cần lưới)
 # ---------------------------------------------------------------------------
 
+def _contains_bool(obj: Any) -> bool:
+    """Đệ quy phát hiện phần tử kiểu bool (kể cả trong list/tuple/object array hỗn hợp) trước khi ép float."""
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == bool:
+            return True
+        if obj.dtype == object:
+            return any(_contains_bool(x) for x in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_bool(x) for x in obj)
+    return False
+
+
 def _aff(affine_lps: Any) -> np.ndarray:
+    if _contains_bool(affine_lps):
+        raise AutoRegError("affine IJK->LPS không được chứa phần tử kiểu bool")
     raw = np.asarray(affine_lps)
     if raw.dtype == bool or raw.dtype.kind not in "iuf":
         raise AutoRegError("affine IJK->LPS phải là ma trận số thực 4x4")
@@ -294,7 +311,14 @@ def _validate_cfg(cfg: AutoRegConfig, *, supplied_features: bool = False) -> Non
         raise AutoRegError("Cần bật ít nhất một nhánh khởi tạo")
 
 
-def _pts_nrm(pts: Any, nrm: Any, name: str) -> Tuple[np.ndarray, np.ndarray]:
+def _pts_nrm(pts: Any, nrm: Any, name: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Xác thực (pts, nrm); giữ NGUYÊN toàn bộ điểm đích và trả thêm mặt nạ pháp tuyến hợp lệ.
+
+    Các điểm thiếu hướng (||n|| <= 1e-9) được đặt pháp tuyến [0, 0, 0] và KHÔNG bị xóa khỏi mẫu số QC
+    để tránh phóng đại độ phủ ``target_coverage``.
+    """
+    if _contains_bool(pts) or _contains_bool(nrm):
+        raise AutoRegError(f"{name}: không được chứa phần tử kiểu bool")
     p = np.asarray(pts, dtype=np.float64)
     n = np.asarray(nrm, dtype=np.float64)
     if p.ndim != 2 or p.shape[1] != 3 or n.shape != p.shape or len(p) < 100:
@@ -303,39 +327,151 @@ def _pts_nrm(pts: Any, nrm: Any, name: str) -> Tuple[np.ndarray, np.ndarray]:
         raise AutoRegError(f"{name}: chứa NaN/Inf")
     ln = np.linalg.norm(n, axis=1)
     ok = ln > 1e-9
-    if ok.sum() < 100 or not np.isfinite(ln).all():
+    if int(ok.sum()) < 100 or not np.isfinite(ln).all():
         raise AutoRegError(f"{name}: insufficient valid normals")
-    return p[ok], n[ok] / ln[ok, None]
+    n_unit = np.zeros_like(n, dtype=np.float64)
+    n_unit[ok] = n[ok] / ln[ok, None]
+    return p, n_unit, ok
+
+
+def _orient_axis_invariant(q: np.ndarray, axis: np.ndarray, r2: np.ndarray) -> np.ndarray:
+    """Khử dấu một trục đơn vị theo tiêu chí bất biến SE(3), tỉ lệ và hoán vị thứ tự điểm."""
+    ax = np.asarray(axis, dtype=np.float64)
+    an = float(np.linalg.norm(ax))
+    if an > 0.0:
+        ax = ax / an
+    proj = q @ ax
+    abs_cube = float(np.sum(np.abs(proj) ** 3))
+    m3 = float(np.sum(proj ** 3))
+    if abs_cube > 0.0 and abs(m3) > 1e-10 * abs_cube:
+        return -ax if m3 < 0.0 else ax
+    r2_abs = float(np.sum(r2 * np.abs(proj)))
+    r2_proj = float(np.sum(r2 * proj))
+    if r2_abs > 0.0 and abs(r2_proj) > 1e-10 * r2_abs:
+        return -ax if r2_proj < 0.0 else ax
+    if len(proj):
+        p_max = float(np.max(proj))
+        p_min = float(np.min(proj))
+        p_scale = max(abs(p_max), abs(p_min))
+        if p_scale > 0.0 and abs(p_max + p_min) > 1e-10 * p_scale:
+            return -ax if (p_max + p_min) < 0.0 else ax
+    abs5 = float(np.sum(np.abs(proj) ** 5))
+    m5 = float(np.sum(proj ** 5))
+    if abs5 > 0.0 and abs(m5) > 1e-10 * abs5:
+        return -ax if m5 < 0.0 else ax
+    return ax
+
+
+def _resolve_2d_subspace_axis(q: np.ndarray, basis_2: np.ndarray, r2: np.ndarray) -> np.ndarray:
+    """Chọn trục đơn vị bất biến SE(3)/tỉ lệ/hoán vị trong không gian riêng suy biến 2D ``basis_2 (2, 3)``."""
+    q2 = q @ basis_2.T
+    # 1) Lưỡng cực bán kính bậc 3 chiếu lên mặt phẳng riêng 2D: sum ||q||^2 * q2
+    dip = (r2[:, None] * q2).sum(axis=0)
+    scale_dip = float(np.sum(r2 * np.linalg.norm(q2, axis=1)))
+    dip_norm = float(np.linalg.norm(dip))
+    if scale_dip > 0.0 and dip_norm > 1e-7 * scale_dip:
+        u2 = dip / dip_norm
+        return u2[0] * basis_2[0] + u2[1] * basis_2[1]
+    # 2) Tensor bậc 4 trên mặt phẳng riêng 2D: sum ||q||^2 * q2 q2^T
+    m4_2 = (q2 * r2[:, None]).T @ q2
+    w4, v4 = np.linalg.eigh(0.5 * (m4_2 + m4_2.T))
+    if w4[1] > 0.0 and (w4[1] - w4[0]) > 1e-6 * w4[1]:
+        u2 = v4[:, 1]
+        ax = u2[0] * basis_2[0] + u2[1] * basis_2[1]
+        return _orient_axis_invariant(q, ax, r2)
+    # 3) Lưỡng cực bán kính bậc 5: sum ||q||^4 * q2
+    r4 = r2 * r2
+    dip4 = (r4[:, None] * q2).sum(axis=0)
+    scale_dip4 = float(np.sum(r4 * np.linalg.norm(q2, axis=1)))
+    dip4_norm = float(np.linalg.norm(dip4))
+    if scale_dip4 > 0.0 and dip4_norm > 1e-7 * scale_dip4:
+        u2 = dip4 / dip4_norm
+        return u2[0] * basis_2[0] + u2[1] * basis_2[1]
+    # 4) Điểm xa tâm nhất trong mặt phẳng riêng 2D
+    n2 = np.sum(q2 * q2, axis=1)
+    if len(n2):
+        k_far = int(np.argmax(n2))
+        if n2[k_far] > 0.0:
+            u2 = q2[k_far] / math.sqrt(float(n2[k_far]))
+            return u2[0] * basis_2[0] + u2[1] * basis_2[1]
+    return basis_2[0].copy()
+
+
+def _frame_from_tensor(q: np.ndarray, r2: np.ndarray, tensor: np.ndarray) -> Tuple[np.ndarray, bool]:
+    """Dựng khung trực chuẩn thuận tay phải bất biến SE(3)/tỉ lệ/hoán vị từ tensor đối xứng 3x3."""
+    w, vecs = np.linalg.eigh(0.5 * (tensor + tensor.T))
+    eig = w[::-1]
+    vt = vecs[:, ::-1].T.copy()
+    scale = max(float(eig[0]), 1e-30)
+    rel_tol = 1e-4
+    deg01 = (float(eig[0]) - float(eig[1])) <= rel_tol * scale
+    deg12 = (float(eig[1]) - float(eig[2])) <= rel_tol * scale
+    if not deg01 and not deg12:
+        e0 = _orient_axis_invariant(q, vt[0], r2)
+        e1 = _orient_axis_invariant(q, vt[1], r2)
+        e2 = np.cross(e0, e1)
+        n2 = float(np.linalg.norm(e2))
+        if n2 > 0.0:
+            e2 /= n2
+        return np.stack((e0, e1, e2)), True
+    if deg01 and not deg12:
+        e2 = _orient_axis_invariant(q, vt[2], r2)
+        e0 = _resolve_2d_subspace_axis(q, vt[:2], r2)
+        e0 = e0 - float(np.dot(e0, e2)) * e2
+        e0 /= max(float(np.linalg.norm(e0)), 1e-30)
+        e1 = np.cross(e2, e0)
+        e1 /= max(float(np.linalg.norm(e1)), 1e-30)
+        return np.stack((e0, e1, e2)), True
+    if deg12 and not deg01:
+        e0 = _orient_axis_invariant(q, vt[0], r2)
+        e1 = _resolve_2d_subspace_axis(q, vt[1:], r2)
+        e1 = e1 - float(np.dot(e1, e0)) * e0
+        e1 /= max(float(np.linalg.norm(e1)), 1e-30)
+        e2 = np.cross(e0, e1)
+        e2 /= max(float(np.linalg.norm(e2)), 1e-30)
+        return np.stack((e0, e1, e2)), True
+    return vt, False
 
 
 def _canonical_pca_frame(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Khung PCA thuận tay phải với khử dấu tất định theo mô-men bậc 3 (bất biến SE(3))."""
+    """Khung chính thuận tay phải ổn định cả khi trị riêng gần suy biến (bất biến SE(3), tỉ lệ, hoán vị)."""
     c = p.mean(axis=0)
     q = p - c
-    _, _, vt = np.linalg.svd(q, full_matrices=False)
-    vt = vt.copy()
-    for a in range(2):
-        proj = q @ vt[a]
-        abs_cube = float(np.sum(np.abs(proj) ** 3))
-        m3 = float(np.sum(proj ** 3))
-        if abs_cube > 0.0 and abs(m3) > 1e-10 * abs_cube:
-            if m3 < 0.0:
-                vt[a] *= -1.0
-        else:
-            max_abs = float(np.max(np.abs(proj))) if len(proj) else 0.0
-            if max_abs > 0.0:
-                nz = np.flatnonzero(np.abs(proj) > 1e-9 * max_abs)
-                if len(nz) and proj[int(nz[0])] < 0.0:
-                    vt[a] *= -1.0
-    vt[2] = np.cross(vt[0], vt[1])
-    n2 = float(np.linalg.norm(vt[2]))
-    if n2 > 0.0:
-        vt[2] /= n2
-    return c, vt
+    n = max(len(q), 1)
+    r2 = np.sum(q * q, axis=1)
+    cov = (q.T @ q) / float(n)
+    frame, resolved = _frame_from_tensor(q, r2, cov)
+    if resolved:
+        return c, frame
+    # Toàn bộ 3 trị riêng gần bằng nhau: tách bằng tensor bậc 4 sum ||q||^2 q q^T
+    m4 = ((q * r2[:, None]).T @ q) / float(n)
+    frame4, resolved4 = _frame_from_tensor(q, r2, m4)
+    if resolved4:
+        return c, frame4
+    # Dự phòng toàn cục: lưỡng cực bán kính 3D -> mặt phẳng trực giao -> 2D stabilizer
+    dip = (r2[:, None] * q).sum(axis=0)
+    dn = float(np.linalg.norm(dip))
+    if dn > 1e-12 * max(float(np.sum(r2 * np.sqrt(np.maximum(r2, 0.0)))), 1e-30):
+        e0 = dip / dn
+    elif len(r2) and float(np.max(r2)) > 0.0:
+        kf = int(np.argmax(r2))
+        e0 = q[kf] / math.sqrt(float(r2[kf]))
+    else:
+        e0 = frame[0]
+    ref = np.eye(3, dtype=np.float64)[int(np.argmin(np.abs(e0)))]
+    b1 = np.cross(e0, ref)
+    b1 /= max(float(np.linalg.norm(b1)), 1e-30)
+    b2 = np.cross(e0, b1)
+    e1 = _resolve_2d_subspace_axis(q, np.stack((b1, b2)), r2)
+    e1 = e1 - float(np.dot(e1, e0)) * e0
+    e1 /= max(float(np.linalg.norm(e1)), 1e-30)
+    e2 = np.cross(e0, e1)
+    e2 /= max(float(np.linalg.norm(e2)), 1e-30)
+    return c, np.stack((e0, e1, e2))
 
 
 def _grid_sample(pts: np.ndarray, n_target: int, rng: np.random.Generator) -> np.ndarray:
-    """Chỉ số lấy mẫu gần đều theo ô lưới (số điểm ~ n_target), bất biến SE(3) và đúng thứ nguyên mm."""
+    """Chỉ số lấy mẫu gần đều theo ô lưới (số điểm ~ n_target), bất biến SE(3), tỉ lệ và hoán vị thứ tự điểm."""
     if len(pts) <= n_target:
         return np.arange(len(pts))
     c, vt = _canonical_pca_frame(pts)
@@ -347,17 +483,39 @@ def _grid_sample(pts: np.ndarray, n_target: int, rng: np.random.Generator) -> np
     cell = float(math.sqrt(area_mm2 / max(n_target, 1)))
     if not math.isfinite(cell) or cell <= 0.0:
         cell = 1e-6
-    first = np.arange(len(pts))
+    rep = np.arange(len(pts))
     for _ in range(12):
         key = np.floor((q_local - lo) / cell + 0.137921).astype(np.int64)
-        _, first = np.unique(key, axis=0, return_index=True)
-        if len(first) >= n_target:
-            break
+        uniq_keys, inv = np.unique(key, axis=0, return_inverse=True)
+        if len(uniq_keys) >= n_target or cell <= 1e-9:
+            cell_center = lo + (key.astype(np.float64) + 0.5 - 0.137921) * cell
+            d2 = np.sum((q_local - cell_center) ** 2, axis=1)
+            # Chọn đại diện hình học gần tâm ô nhất (hòa phá bằng tọa độ nội tại), KHÔNG phụ thuộc thứ tự mảng.
+            order = np.lexsort((q_local[:, 2], q_local[:, 1], q_local[:, 0], d2, inv))
+            inv_s = inv[order]
+            first_mask = np.empty(len(inv_s), dtype=bool)
+            first_mask[0] = True
+            first_mask[1:] = inv_s[1:] != inv_s[:-1]
+            rep = order[first_mask]
+            if len(rep) >= n_target:
+                break
         cell *= 0.7
-    first = np.sort(first)
-    if len(first) > n_target:
-        first = np.sort(rng.choice(first, size=n_target, replace=False))
-    return first
+    else:
+        key = np.floor((q_local - lo) / cell + 0.137921).astype(np.int64)
+        _, inv = np.unique(key, axis=0, return_inverse=True)
+        cell_center = lo + (key.astype(np.float64) + 0.5 - 0.137921) * cell
+        d2 = np.sum((q_local - cell_center) ** 2, axis=1)
+        order = np.lexsort((q_local[:, 2], q_local[:, 1], q_local[:, 0], d2, inv))
+        inv_s = inv[order]
+        first_mask = np.empty(len(inv_s), dtype=bool)
+        first_mask[0] = True
+        first_mask[1:] = inv_s[1:] != inv_s[:-1]
+        rep = order[first_mask]
+    # Giữ thứ tự ô hình học chính tắc (kx, ky, kz) trước khi rút mẫu ngẫu nhiên -> bất biến hoàn toàn dưới hoán vị.
+    if len(rep) > n_target:
+        pick = rng.choice(len(rep), size=n_target, replace=False)
+        rep = rep[pick]
+    return np.sort(rep)
 
 
 def _apply(t: np.ndarray, p: np.ndarray) -> np.ndarray:
@@ -652,9 +810,23 @@ def _scanbody_seed(v, f, dst, features, cfg, gates):
 # Số đo
 # ---------------------------------------------------------------------------
 
+def _spatial_cell_coverage(dst_p: np.ndarray, dst_inl: np.ndarray) -> float:
+    """Độ phủ không gian bất biến mật độ mẫu (và bất biến SE(3)) bằng trọng số nghịch đảo mật độ ô 2R."""
+    if len(dst_p) == 0:
+        return 0.0
+    c_d, vt_d = _canonical_pca_frame(dst_p)
+    q_d = (dst_p - c_d) @ vt_d.T
+    cell_mm = 2.0 * reg._ICP_FINAL_MAX_DIST_MM
+    key = np.floor((q_d - q_d.min(axis=0)) / cell_mm + 0.137921).astype(np.int64)
+    _, inv_c, counts_c = np.unique(key, axis=0, return_inverse=True, return_counts=True)
+    cell_inl = np.bincount(inv_c, weights=dst_inl.astype(np.float64), minlength=len(counts_c)) / counts_c
+    return float(cell_inl.mean())
+
+
 def _measure(
     t: np.ndarray, ios_p: np.ndarray, ios_n: np.ndarray, tree: cKDTree, dst_p: np.ndarray, dst_n: np.ndarray,
     sign: float, cfg: AutoRegConfig, ios_tree_cache: Dict[str, Any],
+    *, full_dst_p: Optional[np.ndarray] = None, full_dst_n: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     p = _apply(t, ios_p)
     n = ios_n @ t[:3, :3].T
@@ -667,18 +839,21 @@ def _measure(
     roi_overlap = float(inl.sum()) / max(int(roi.sum()), 1)
     # Mẫu số toàn bộ IOS cho overlap_fraction để mảnh treo ngoài không khí không bị thổi phồng.
     overlap = float((inl & roi).sum()) / max(len(p), 1)
-    # Độ phủ mặt răng CBCT: bắt buộc dùng mẫu số TOÀN BỘ cung hàm mục tiêu len(dst_p),
-    # không dùng mẫu số ROI cục bộ roi_margin_mm.
+    # Độ phủ mặt răng CBCT: bắt buộc dùng mẫu số TOÀN BỘ cung hàm mục tiêu gốc len(cov_p)
+    # (kể cả điểm đích có pháp tuyến 0), không dùng mẫu số ROI cục bộ roi_margin_mm.
+    cov_p = dst_p if full_dst_p is None else full_dst_p
+    cov_n = dst_n if full_dst_n is None else full_dst_n
     ios_tree = cKDTree(p)
-    dd, d_idx = ios_tree.query(dst_p, k=1)
-    d_cos = np.einsum("ij,ij->i", n[d_idx], sign * dst_n)
+    dd, d_idx = ios_tree.query(cov_p, k=1)
+    d_cos = np.einsum("ij,ij->i", n[d_idx], sign * cov_n)
     dst_inl = (dd < reg._ICP_FINAL_MAX_DIST_MM) & (d_cos >= reg._MIN_NORMAL_AGREEMENT)
-    coverage = float(dst_inl.mean()) if len(dst_p) else 0.0
+    coverage = float(dst_inl.mean()) if len(cov_p) else 0.0
+    spatial_coverage = _spatial_cell_coverage(cov_p, dst_inl)
     near = dd <= cfg.roi_margin_mm
     local_coverage = float(dst_inl[near].mean()) if near.any() else 0.0
-    r_all = reg._rms_radius(dst_p)
+    r_all = reg._rms_radius(cov_p)
     if int(dst_inl.sum()) >= 3 and r_all > 1e-9:
-        extent_ratio = float(min(1.0, max(0.0, reg._rms_radius(dst_p[dst_inl]) / r_all)))
+        extent_ratio = float(min(1.0, max(0.0, reg._rms_radius(cov_p[dst_inl]) / r_all)))
     else:
         extent_ratio = 0.0
     effective_coverage = float(coverage * extent_ratio)
@@ -687,7 +862,8 @@ def _measure(
         "fitness": float(fitness), "surface_rms_mm": None if rms is None else float(rms),
         "n_inliers": int(n_in), "roi_fraction": roi_frac, "overlap_fraction": overlap,
         "roi_overlap_fraction": roi_overlap,
-        "target_coverage": coverage, "target_local_coverage": local_coverage,
+        "target_coverage": coverage, "spatial_target_coverage": spatial_coverage,
+        "target_local_coverage": local_coverage,
         "target_extent_ratio": extent_ratio, "effective_target_coverage": effective_coverage,
         "crown_rms_mm": crown_rms,
         "median_roi_dist_mm": float(np.median(d[roi])) if roi.any() else None,
@@ -734,6 +910,64 @@ def _stability(
 # Hàm chính
 # ---------------------------------------------------------------------------
 
+def _scanbody_symmetry_axes(v: np.ndarray, f: np.ndarray, pts: np.ndarray, nrm: np.ndarray) -> Tuple[np.ndarray, List[np.ndarray]]:
+    """Tập trục đối xứng ứng viên bất biến SO(3) (kể cả khi Cov(pts) = lambda * I_3 suy biến)."""
+    center = pts.mean(axis=0)
+    q = pts - center
+    r2 = np.sum(q * q, axis=1)
+    raw_axes: List[np.ndarray] = []
+
+    # 1) Trục riêng của Cov(pts), Cov(nrm), và tensor bậc 4 sum ||q||^2 q q^T
+    for mat in (
+        q.T @ q,
+        nrm.T @ nrm,
+        (q * r2[:, None]).T @ q,
+    ):
+        _, vecs = np.linalg.eigh(0.5 * (mat + mat.T))
+        for col in range(3):
+            raw_axes.append(vecs[:, col])
+
+    # 2) Các vector đồng biến SO(3) (mọi trục đối xứng C_k đều cố định các vector lưỡng cực này)
+    raw_axes.append((r2[:, None] * q).sum(axis=0))
+    raw_axes.append(((r2 * r2)[:, None] * q).sum(axis=0))
+    raw_axes.append((np.einsum("ij,ij->i", q, nrm)[:, None] * q).sum(axis=0))
+
+    # 3) Khối lượng & tensor diện tích mặt tam giác
+    if len(f) > 0:
+        tri = v[f]
+        a_vec = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        areas = 0.5 * np.linalg.norm(a_vec, axis=1)
+        tot_a = float(areas.sum())
+        if tot_a > 1e-12:
+            fc = tri.mean(axis=1)
+            c_area = (areas[:, None] * fc).sum(axis=0) / tot_a
+            raw_axes.append(c_area - center)
+            qf = fc - c_area
+            r2f = np.sum(qf * qf, axis=1)
+            raw_axes.append(((areas * r2f)[:, None] * qf).sum(axis=0))
+            mat_a = (qf * areas[:, None]).T @ qf
+            _, va = np.linalg.eigh(0.5 * (mat_a + mat_a.T))
+            for col in range(3):
+                raw_axes.append(va[:, col])
+            fn = a_vec / np.where(areas > 1e-12, 2.0 * areas, 1.0)[:, None]
+            mat_fn = (fn * areas[:, None]).T @ fn
+            _, vfn = np.linalg.eigh(0.5 * (mat_fn + mat_fn.T))
+            for col in range(3):
+                raw_axes.append(vfn[:, col])
+
+    # Loại trùng lặp trục (đến dấu ±) trong ngưỡng 0.5 độ
+    cos_dup = math.cos(math.radians(0.5))
+    axes: List[np.ndarray] = []
+    for vec in raw_axes:
+        norm = float(np.linalg.norm(vec))
+        if not math.isfinite(norm) or norm <= 1e-9:
+            continue
+        u = vec / norm
+        if all(abs(float(np.dot(u, ex))) < cos_dup for ex in axes):
+            axes.append(u)
+    return center, axes
+
+
 def propose_ios_to_cbct(
     ios_vertices: np.ndarray,
     ios_faces: np.ndarray,
@@ -754,13 +988,15 @@ def propose_ios_to_cbct(
     reg._validate_config(gates)
     _validate_stability_config(stability, has_poi=False)
     v, f = reg._validate_mesh(ios_vertices, ios_faces, "ios")
-    dst_p, dst_n = _pts_nrm(target_points, target_normals, "target")
+    dst_p_all, dst_n_all, dst_valid = _pts_nrm(target_points, target_normals, "target")
+    dst_p = dst_p_all[dst_valid]
+    dst_n = dst_n_all[dst_valid]
     tooth_seed = None
     scan_seed = None
     if scanbody is not None:
         if any(x is not None for x in (teeth_ios, teeth_cbct, tooth_jaw)):
             raise AutoRegError("Conflicting initialization modes")
-        if len(dst_p) != len(target_points):
+        if not dst_valid.all():
             raise AutoRegError("Scanbody target normals lost vertex correspondence")
         try:
             scan_seed, scan_info = _scanbody_seed(v, f, dst_p, scanbody, config, gates)
@@ -778,7 +1014,7 @@ def propose_ios_to_cbct(
             return AutoRegProposal(STATUS_UNKNOWN, REVIEW_STATUS, None, None, (str(exc),), {}, {}, "tooth_id")
         except RegistrationError as exc:
             raise AutoRegError(str(exc)) from exc
-        # BSR 140b6f660: cắt hộp khởi tạo trong hệ trục cục bộ của mặt phẳng tâm răng (bất biến SO(3)).
+        # BSR 140b6f660: cắt hộp khởi tạo trong hệ trục cục bộ của mặt phẳng tâm răng (bất biến tuyệt đối SO(3)).
         # Crop only for initialization. Coverage and QC retain the whole target.
         below, above = (7.5, 30.0) if tooth_jaw == "upper" else (30.0, 7.5)
         c_tc, vt_tc = _canonical_pca_frame(target_centers)
@@ -805,22 +1041,36 @@ def propose_ios_to_cbct(
                     e_sup = -e_sup
                 oriented = True
         if not oriented:
-            # Nhánh cung một bên: căn theo phía chân răng mở rộng hơn quanh target_centers (bất biến SO(3)).
+            # Nhánh cung một bên: căn theo bất đối xứng biên / khối tâm / mô-men bậc 3 quanh target_centers (SO(3)).
             lat_tc = (target_centers - c_tc) @ vt_tc[:2].T
-            lat_dst = (dst_p - c_tc) @ vt_tc[:2].T
+            lat_dst = (dst_p_all - c_tc) @ vt_tc[:2].T
             near_lat = ((lat_dst >= lat_tc.min(0) - 25.0) & (lat_dst <= lat_tc.max(0) + 25.0)).all(axis=1)
             if near_lat.any():
-                z_rel = (dst_p[near_lat] - c_tc) @ e_sup
+                z_rel = (dst_p_all[near_lat] - c_tc) @ e_sup
+                want_pos = tooth_jaw == "upper"
                 pos_ext = float(np.percentile(z_rel, 98.0))
                 neg_ext = float(-np.percentile(z_rel, 2.0))
                 if abs(pos_ext - neg_ext) > 1.0:
-                    # Hàm trên: chân răng mở rộng về +e_sup; hàm dưới: chân răng mở rộng về -e_sup.
-                    want_pos = tooth_jaw == "upper"
                     if (pos_ext < neg_ext) == want_pos:
                         e_sup = -e_sup
                     oriented = True
-        if not oriented and e_sup[2] < 0.0:
-            e_sup = -e_sup
+                else:
+                    mean_z = float(np.mean(z_rel))
+                    if abs(mean_z) > 0.25:
+                        if (mean_z < 0.0) == want_pos:
+                            e_sup = -e_sup
+                        oriented = True
+                    else:
+                        abs_m3 = float(np.mean(np.abs(z_rel) ** 3))
+                        m3_z = float(np.mean(z_rel ** 3))
+                        if abs_m3 > 1e-6 and abs(m3_z) > 1e-3 * abs_m3:
+                            if (m3_z < 0.0) == want_pos:
+                                e_sup = -e_sup
+                            oriented = True
+        if not oriented:
+            # Hai phía hoàn toàn đối xứng theo e_sup -> cắt đối xứng để giữ bất biến SO(3) tuyệt đối (không dùng Z thế giới).
+            sym_pad = max(below, above)
+            below, above = sym_pad, sym_pad
         e_u = vt_tc[0]
         e_v = np.cross(e_sup, e_u)
         e_v /= np.linalg.norm(e_v)
@@ -920,7 +1170,10 @@ def propose_ios_to_cbct(
         n0 = ios_f_n @ t_init[:3, :3].T
         t_icp, conv, fit, rms, n_in = reg._icp_single_sign(p0, n0, dst_p, dst_n, tree, sign)
         t_end = _compose_delta(t_icp, t_init)
-        m = _measure(t_end, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign, config, {})
+        m = _measure(
+            t_end, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign, config, {},
+            full_dst_p=dst_p_all, full_dst_n=dst_n_all,
+        )
         m["converged"] = bool(conv)
         m["rotation_weight_3deg"] = reg.rotation_penalty(t_init, t_end, threshold_deg=3)
         m["rotation_weight_15deg"] = reg.rotation_penalty(t_init, t_end, threshold_deg=15)
@@ -941,10 +1194,11 @@ def propose_ios_to_cbct(
         if max(drift.max(), residual.max()) > gates.max_landmark_drift_mm:
             reasons.append("tooth_landmark_drift")
     if scan_seed is not None:
-        # Even apparently unique descriptors can belong to a symmetric body.
-        # Probe cyclic rotational symmetries C_k (k=2 half-turn first, then k in 3, 4, 6)
-        # about all principal axes. These may veto, never replace, the SAC pose.
-        center, axes = _pca_frame(ios_p_all)
+        # Even apparently unique descriptors can belong to a symmetric body, including
+        # isotropic-covariance shapes (sigma_z == sigma_x) where PCA axes do not align with
+        # the symmetry axis. Probe C_k (k=2..6) across SO(3)-equivariant moment/normal/area axes
+        # plus an ICP-snapped hemispherical fallback. May veto, never replace, the SAC pose.
+        center, axes = _scanbody_symmetry_axes(v, f, ios_p_all, ios_n_all)
         sym_veto = None
         for order_k in (2, 3, 4, 5, 6):
             angle_rad = 2.0 * math.pi / float(order_k)
@@ -953,7 +1207,10 @@ def propose_ios_to_cbct(
                 turn[:3, :3] = Rotation.from_rotvec(angle_rad * axis).as_matrix()
                 turn[:3, 3] = center - turn[:3, :3] @ center
                 alt = _compose_delta(t_best, turn)
-                other = _measure(alt, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign_best, config, {})
+                other = _measure(
+                    alt, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign_best, config, {},
+                    full_dst_p=dst_p_all, full_dst_n=dst_n_all,
+                )
                 if _energy(other) >= config.ambiguity_score_ratio * best_energy:
                     if order_k == 2:
                         sym_veto = "mo_ho: scanbody half-turn"
@@ -963,6 +1220,52 @@ def propose_ios_to_cbct(
             if sym_veto is not None:
                 reasons.append(sym_veto)
                 break
+        if sym_veto is None:
+            # Lớp dự phòng toàn cầu cho đa diện đều / hình có mọi mô-men bậc thấp đẳng hướng:
+            # quét hướng bán cầu chuẩn trong khung cục bộ + tinh chỉnh ICP ngắn kiểm tư thế cạnh tranh.
+            _, base_fr = _canonical_pca_frame(ios_p_all)
+            golden = (1.0 + math.sqrt(5.0)) * 0.5
+            hemi_dirs = []
+            n_hemi = 20
+            for idx_h in range(n_hemi):
+                z_h = (idx_h + 0.5) / float(n_hemi)
+                r_h = math.sqrt(max(0.0, 1.0 - z_h * z_h))
+                phi_h = 2.0 * math.pi * idx_h / golden
+                u_loc = np.array([r_h * math.cos(phi_h), r_h * math.sin(phi_h), z_h], dtype=np.float64)
+                hemi_dirs.append(base_fr.T @ u_loc)
+            coarse_sym: List[Tuple[float, int, np.ndarray]] = []
+            for order_k in (2, 3, 4, 5, 6):
+                angle_rad = 2.0 * math.pi / float(order_k)
+                for axis in hemi_dirs:
+                    turn = np.eye(4)
+                    turn[:3, :3] = Rotation.from_rotvec(angle_rad * axis).as_matrix()
+                    turn[:3, 3] = center - turn[:3, :3] @ center
+                    alt = _compose_delta(t_best, turn)
+                    sc = _trimmed_score(
+                        _apply(alt, ios_c), ios_cn @ alt[:3, :3].T, tree_c, dst_cn,
+                        config.coarse_trim_fraction, sign_best,
+                    )
+                    coarse_sym.append((sc, order_k, alt))
+            coarse_sym.sort(key=lambda item: item[0])
+            probe_sb = ios_f_p[:: max(len(ios_f_p) // 300, 1)]
+            for _sc, order_k, alt0 in coarse_sym[:3]:
+                p0 = _apply(alt0, ios_f_p)
+                n0 = ios_f_n @ alt0[:3, :3].T
+                t_icp_s, _cv_s, _f_s, _r_s, _n_s = reg._icp_single_sign(p0, n0, dst_p, dst_n, tree, sign_best)
+                alt_ref = _compose_delta(t_icp_s, alt0)
+                ang_s, shift_s = _pose_separation(alt_ref, t_best, probe_sb)
+                if ang_s < config.distinct_angle_deg and shift_s < config.distinct_shift_mm:
+                    continue
+                other = _measure(
+                    alt_ref, ios_f_p, ios_f_n, tree, dst_p, dst_n, sign_best, config, {},
+                    full_dst_p=dst_p_all, full_dst_n=dst_n_all,
+                )
+                if _energy(other) >= config.ambiguity_score_ratio * best_energy:
+                    if order_k == 2:
+                        reasons.append("mo_ho: scanbody half-turn")
+                    else:
+                        reasons.append("mo_ho: scanbody %d-fold symmetry (%d deg)" % (order_k, 360 // order_k))
+                    break
     # mơ hồ: ứng viên khác xa có điểm gần ngang
     probe = ios_f_p[:: max(len(ios_f_p) // 400, 1)]
     second = None
@@ -1018,6 +1321,16 @@ def propose_ios_to_cbct(
         reasons.append("overlap %.3f < %.3f" % (m_best["overlap_fraction"], config.min_overlap_fraction))
     if m_best["target_coverage"] < config.min_target_coverage:
         reasons.append("target_coverage %.3f < %.3f" % (m_best["target_coverage"], config.min_target_coverage))
+    if m_best["spatial_target_coverage"] < config.min_target_coverage:
+        reasons.append(
+            "spatial_target_coverage %.3f < %.3f"
+            % (m_best["spatial_target_coverage"], config.min_target_coverage)
+        )
+    if m_best["effective_target_coverage"] < config.min_target_coverage:
+        reasons.append(
+            "effective_target_coverage %.3f < %.3f"
+            % (m_best["effective_target_coverage"], config.min_target_coverage)
+        )
     if m_best["fitness"] < gates.min_icp_fitness:
         reasons.append("fitness %.3f < min_icp_fitness %.3f" % (m_best["fitness"], gates.min_icp_fitness))
     if not m_best.get("converged", False):
@@ -1041,7 +1354,8 @@ def propose_ios_to_cbct(
         "second_separation_deg": None if second is None else second[2],
         "second_separation_mm": None if second is None else second[3],
         "mirror_ratio": mirror_ratio, "n_pool": len(pool), "stability": stab, "branches": branch_info,
-        "ios_points_final": int(len(ios_f_p)), "target_points": int(len(dst_p)),
+        "ios_points_final": int(len(ios_f_p)), "target_points": int(len(dst_p_all)),
+        "target_valid_normal_points": int(len(dst_p)),
         "ios_extent_mm": (v.max(axis=0) - v.min(axis=0)).tolist(),
     })
     status = STATUS_UNKNOWN if reasons else STATUS_ESTIMATED
