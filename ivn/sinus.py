@@ -29,7 +29,9 @@ Core geometric and clinical-safety invariants:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
+import hashlib
 import math
 from typing import Any
 
@@ -63,8 +65,15 @@ _ROI_LPS_EPS = 1e-9
 _AXIS_UNIT_TOL = 1e-3
 _PROTRUSION_AXIS_ALIGN_MIN_DOT = 0.999
 _PROTRUSION_MAX_LATERAL_OFFSET_MM = 1e-3
+_CELL_TOUCH_EPS_MM = 1e-9
+_VOLUME_ROUND_EPS = 1e-9
 _MIN_NOISE_FILTER_VOXELS = 8
 _MIN_NOISE_FILTER_VOLUME_MM3 = 0.25
+_SEG_AIR_META_CACHE_MAX = 32
+_SEG_AIR_META_CACHE: OrderedDict[
+    tuple[Any, ...],
+    tuple[float, tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None],
+] = OrderedDict()
 
 
 RBH_STATUS_CERTIFIED = "CERTIFIED"
@@ -104,6 +113,11 @@ class SinusSegmentationResult:
     air_threshold: float
     method: str
     provenance: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        raw_b = self.provenance.get("roi_voxel_bounds_kji") if isinstance(self.provenance, dict) else None
+        bounds_b = raw_b if (isinstance(raw_b, tuple) and len(raw_b) == 3) else None
+        _register_seg_air_meta(self.air_mask, self.affine, self.air_threshold, bounds_b)
 
 
 @dataclass(frozen=True)
@@ -238,7 +252,63 @@ def _min_noise_voxels_for_affine(aff: np.ndarray) -> int:
     vox_vol_mm3 = abs(float(np.linalg.det(aff[:3, :3])))
     if not math.isfinite(vox_vol_mm3) or vox_vol_mm3 <= 0.0:
         return _MIN_NOISE_FILTER_VOXELS
-    return max(2, int(math.ceil(_MIN_NOISE_FILTER_VOLUME_MM3 / vox_vol_mm3)))
+    return max(2, int(math.ceil((_MIN_NOISE_FILTER_VOLUME_MM3 / vox_vol_mm3) - _VOLUME_ROUND_EPS)))
+
+
+def _air_mask_meta_key(
+    air_mask: np.ndarray,
+    aff: np.ndarray,
+) -> tuple[Any, ...] | None:
+    """Build lightweight array-free fingerprint for ``LabelMap(seg.air_mask, seg.affine)`` provenance."""
+    if not isinstance(air_mask, np.ndarray) or air_mask.ndim != 3 or air_mask.dtype != bool:
+        return None
+    if not isinstance(aff, np.ndarray) or aff.shape != (4, 4):
+        return None
+    tb = _tight_mask_bounds_kji(air_mask)
+    if tb is None:
+        return None
+    crop = (slice(tb[0][0], tb[0][1]), slice(tb[1][0], tb[1][1]), slice(tb[2][0], tb[2][1]))
+    sub = np.ascontiguousarray(air_mask[crop])
+    cnt = int(np.count_nonzero(sub))
+    if cnt <= 0:
+        return None
+    digest = hashlib.blake2b(sub.view(np.uint8), digest_size=16).digest()
+    aff_key = tuple(float(v) for v in np.round(np.asarray(aff, dtype=np.float64).ravel(), 6))
+    return (tuple(int(d) for d in air_mask.shape), tb, cnt, digest, aff_key)
+
+
+def _register_seg_air_meta(
+    air_mask: np.ndarray,
+    aff: np.ndarray,
+    air_threshold: float,
+    roi_bounds_kji: tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None,
+) -> None:
+    try:
+        thr_val = float(air_threshold)
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(thr_val):
+        return
+    key = _air_mask_meta_key(air_mask, aff)
+    if key is None:
+        return
+    _SEG_AIR_META_CACHE[key] = (thr_val, roi_bounds_kji)
+    _SEG_AIR_META_CACHE.move_to_end(key)
+    while len(_SEG_AIR_META_CACHE) > _SEG_AIR_META_CACHE_MAX:
+        _SEG_AIR_META_CACHE.popitem(last=False)
+
+
+def _lookup_seg_air_meta(
+    air_mask: np.ndarray,
+    aff: np.ndarray,
+) -> tuple[float, tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None] | None:
+    key = _air_mask_meta_key(air_mask, aff)
+    if key is None:
+        return None
+    val = _SEG_AIR_META_CACHE.get(key)
+    if val is not None:
+        _SEG_AIR_META_CACHE.move_to_end(key)
+    return val
 
 
 def _tight_mask_bounds_kji(
@@ -312,7 +382,13 @@ def _audit_connected_air_fov(
         bone_lo = float(bone_vals.min())
         if not (air_hi < bone_lo):
             return base_fov
-        thr = air_hi
+        # When passed as a raw LabelMap without explicit air_threshold metadata,
+        # avoid clamping strictly to max(ROI air) (e.g. -950) when adjacent sinus air
+        # outside the ROI sits at -700 (still <= -500 air vs >= 0 soft tissue / >= 200 bone).
+        if air_hi < -500.0 and bone_lo > 200.0:
+            thr = max(air_hi, -500.0)
+        else:
+            thr = air_hi
     else:
         thr = float(air_threshold)
 
@@ -533,7 +609,7 @@ def _select_sinus_air_component(
 
         cand_set = set(cand_labels)
         face_counts: dict[int, int] = {lbl: 0 for lbl in cand_labels}
-        z_coord: np.ndarray | None = None
+        coords_lps: list[np.ndarray] = []
         for axis_idx, (lo_val, hi_val) in enumerate(((x0, x1), (y0, y1), (z0, z1))):
             pad = min(1.5 * max_sp, 0.25 * (hi_val - lo_val))
             coord = (
@@ -550,33 +626,35 @@ def _select_sinus_air_component(
                 lbl = int(lbl_val)
                 if lbl in cand_set:
                     face_counts[lbl] += 1
-            if axis_idx == 2:
-                z_coord = coord
-            else:
-                del coord
+            coords_lps.append(coord)
 
+        x_coord, y_coord, z_coord = coords_lps
         non_wrap = [lbl for lbl in cand_labels if face_counts[lbl] < 6]
         pool = non_wrap if non_wrap else cand_labels
 
-        # Anatomical orientation filter in CBCT_LPS (+Z = Superior):
-        # Maxillary sinus lumen sits superior (+Z) to the subantral alveolar bone plate,
-        # whereas oral cavity air lies inferior (-Z) beneath the alveolar crest.
-        if len(pool) > 1 and bool(bone_sub.any()) and z_coord is not None:
-            col_norms = np.linalg.norm(aff[:3, :3], axis=0)
-            z_cos = np.abs(aff[2, :3]) / np.maximum(col_norms, 1e-12)
-            ijk_sup = int(np.argmax(z_cos))  # 0->i(arr axis 2), 1->j(arr axis 1), 2->k(arr axis 0)
-            arr_sup = 2 - ijk_sup
-            sup_inc = float(aff[2, ijk_sup]) >= 0.0
+        # Anatomical orientation filter in physical CBCT_LPS (+Z = Superior):
+        # 1. Maxillary sinus lumen sits superior (+Z) to subantral bone in physical (X, Y) columns
+        #    (100% SO(3)-invariant across arbitrary grid rotations).
+        # 2. When TWO bone plates exist (e.g. lower jaw bone below oral cavity air AND maxillary
+        #    alveolar bone below the maxillary sinus floor), reject oral cavity air trapped
+        #    beneath the superior sub-air bone plate (`top_floor_z`).
+        if len(pool) > 1 and bool(bone_sub.any()):
+            min_sp = max(float(min(spacing)), 1e-3)
+            z_eps = 0.25 * min_sp
+            ix_c = np.floor((x_coord - float(x_coord.min())) / min_sp + 1e-9).astype(np.int64)
+            iy_c = np.floor((y_coord - float(y_coord.min())) / min_sp + 1e-9).astype(np.int64)
+            nx_c = int(ix_c.max()) + 1
+            ny_c = int(iy_c.max()) + 1
+            col_id = ix_c * ny_c + iy_c
+            n_cols_xy = nx_c * ny_c
 
-            bone_moved = np.moveaxis(bone_sub, arr_sup, 0)
-            has_inf_moved = np.zeros_like(bone_moved, dtype=bool)
-            if bone_moved.shape[0] > 1:
-                if sup_inc:
-                    has_inf_moved[1:] = np.maximum.accumulate(bone_moved, axis=0)[:-1]
-                else:
-                    rev_acc = np.maximum.accumulate(bone_moved[::-1], axis=0)[:-1]
-                    has_inf_moved[:-1] = rev_acc[::-1]
-            has_inferior_bone = np.moveaxis(has_inf_moved, 0, arr_sup)
+            min_bone_z = np.full(n_cols_xy, np.inf, dtype=np.float64)
+            np.minimum.at(min_bone_z, col_id[bone_sub], z_coord[bone_sub])
+            min_bone_z_dil = ndimage.minimum_filter(
+                min_bone_z.reshape(nx_c, ny_c), size=3, mode="nearest"
+            ).ravel()
+
+            has_inferior_bone = z_coord > (min_bone_z_dil[col_id] + z_eps)
             sup_labeled = np.where(has_inferior_bone, labeled, 0)
             sup_counts = np.bincount(sup_labeled.ravel(), minlength=n_comp + 1)
 
@@ -587,6 +665,33 @@ def _select_sinus_air_component(
                 and int(sup_counts[lbl]) >= 0.05 * int(counts[lbl - 1])
             ]
             if sup_pool:
+                if len(sup_pool) > 1:
+                    in_sup = np.isin(labeled, sup_pool)
+                    max_air_z = np.full(n_cols_xy, -np.inf, dtype=np.float64)
+                    np.maximum.at(max_air_z, col_id[in_sup], z_coord[in_sup])
+                    max_air_z_dil = ndimage.maximum_filter(
+                        max_air_z.reshape(nx_c, ny_c), size=3, mode="nearest"
+                    ).ravel()
+                    bone_below_air = bone_sub & (z_coord < (max_air_z_dil[col_id] - z_eps))
+                    if bool(bone_below_air.any()):
+                        top_floor_z = np.full(n_cols_xy, -np.inf, dtype=np.float64)
+                        np.maximum.at(top_floor_z, col_id[bone_below_air], z_coord[bone_below_air])
+                        top_floor_z_dil = ndimage.maximum_filter(
+                            top_floor_z.reshape(nx_c, ny_c), size=3, mode="nearest"
+                        ).ravel()
+                        above_top_floor = (top_floor_z_dil[col_id] > -np.inf) & (
+                            z_coord > (top_floor_z_dil[col_id] + z_eps)
+                        )
+                        top_labeled = np.where(above_top_floor, labeled, 0)
+                        top_counts = np.bincount(top_labeled.ravel(), minlength=n_comp + 1)
+                        top_pool = [
+                            lbl
+                            for lbl in sup_pool
+                            if int(top_counts[lbl]) > 0
+                            and int(top_counts[lbl]) >= 0.05 * int(counts[lbl - 1])
+                        ]
+                        if top_pool:
+                            sup_pool = top_pool
                 pool = sup_pool
             else:
                 bone_mean_z = float(z_coord[bone_sub].mean())
@@ -595,7 +700,7 @@ def _select_sinus_air_component(
                 ]
                 if z_sup_pool:
                     pool = z_sup_pool
-        del z_coord
+        del coords_lps, x_coord, y_coord, z_coord
 
         chosen_label = max(
             pool,
@@ -1175,6 +1280,12 @@ def residual_bone_height(
         explicit_affine=sinus_affine,
         affine_name="sinus_affine",
     )
+    if seg_air_thr is None:
+        cached_meta = _lookup_seg_air_meta(sinus_arr, aff)
+        if cached_meta is not None:
+            seg_air_thr, cached_bounds = cached_meta
+            if seg_bounds_kji is None:
+                seg_bounds_kji = cached_bounds
 
     sinus_fov = _audit_connected_air_fov(
         vol_data,
@@ -1263,6 +1374,7 @@ def residual_bone_height(
             "lower_bound_model": "union of voxel cells with all 8 corner centres in bone_mask",
         }
 
+    disc_mm = float(min(float(trace.discretization_mm), float(rho_dir)))
     return ResidualBoneHeightResult(
         rbh_lower_bound_mm=lb_mm,
         rbh_lower_bound_after_budget_mm=lb_after,
@@ -1270,7 +1382,7 @@ def residual_bone_height(
         rbh_mm=trace.height_mm,
         rbh_after_budget_mm=trace.height_after_budget_mm - inward,
         error_budget_mm=trace.error_budget_mm,
-        discretization_mm=trace.discretization_mm,
+        discretization_mm=disc_mm,
         crest_point_lps=trace.crest_point_lps,
         sinus_floor_point_lps=trace.end_point_lps,
         site_lps=site_tuple,
@@ -1280,6 +1392,8 @@ def residual_bone_height(
             "units": "mm",
             "step_mm": step,
             "directional_discretization_mm": rho_dir,
+            "isotropic_max_half_voxel_mm": float(trace.discretization_mm),
+            "discretization_model": "min(0.5*max_axis_spacing, 0.5*||A^T u||_1) 1D ray bound; K11 8-corner cell certification remains strict",
             "t_crest_mm": trace.t_crest_mm,
             "t_sinus_floor_mm": trace.t_end_mm,
             "sinus_contact_t_mm": trace.struct_contact_t_mm,
@@ -1383,7 +1497,7 @@ def implant_sinus_protrusion_mm(
     platform_vec = np.array(platform_tuple, dtype=np.float64)
     site_vec = np.array(site_tuple, dtype=np.float64)
     d_site = platform_vec - site_vec
-    d_perp = float(np.linalg.norm(d_site - float(np.dot(d_site, axis_unit)) * axis_unit))
+    d_perp = float(np.linalg.norm(d_site - float(np.dot(d_site, rbh_axis_unit)) * rbh_axis_unit))
     if not math.isfinite(d_perp) or d_perp > _PROTRUSION_MAX_LATERAL_OFFSET_MM:
         raise SinusError(
             f"platform_lps is laterally offset by {d_perp:.4f} mm "
@@ -1392,6 +1506,18 @@ def implant_sinus_protrusion_mm(
             "pass bone_mask, vol, and radius_mm or call "
             "implant_sinus_first_floor_protrusion_upper_bound_mm"
         )
+
+    # S-1 (AUDIT-V256): Even when platform == site and dot(axis, rbh_axis) >= 0.999
+    # (e.g. 2.5 deg tilt), the apex at `platform + length * axis` diverges laterally
+    # by `length * sin(alpha)` (0.51 mm at 2.5 deg, L=11.7 mm!) from the measured 1D RBH ray.
+    # Never report a false-safe 0.0 mm or uncertified 1D projection when the apex leaves the ray.
+    apex_vec = platform_vec + length * axis_unit
+    d_apex = apex_vec - site_vec
+    d_apex_perp = float(
+        np.linalg.norm(d_apex - float(np.dot(d_apex, rbh_axis_unit)) * rbh_axis_unit)
+    )
+    if not math.isfinite(d_apex_perp) or d_apex_perp > _PROTRUSION_MAX_LATERAL_OFFSET_MM:
+        return None
 
     floor_vec = np.array(floor_tuple, dtype=np.float64)
     t_floor = float(np.dot(floor_vec - platform_vec, axis_unit))
@@ -1411,7 +1537,7 @@ def implant_sinus_protrusion_mm(
             _validate_vec3(cert_floor_raw, "ray_certified_floor_point_lps"), dtype=np.float64
         )
         t_floor_cert = float(np.dot(cert_floor_vec - platform_vec, axis_unit))
-        if length <= t_floor and length > t_floor_cert - 1e-9:
+        if length <= t_floor and length > (t_floor_cert - d_apex_perp - 1e-9):
             return None
 
     protrusion = float(max(0.0, length - t_floor))
@@ -1485,7 +1611,13 @@ def _cylinder_certified_runs(
     d = (aff[:3, :3] @ (c_ijk - c0_ijk[None, :]).T).T
     w = d @ ax
     rd = np.linalg.norm(d - w[:, None] * ax[None, :], axis=1)
-    rel = (rd <= radius + rho) & (w + rho > 0.0) & (w - rho < length)
+    # S-3 (AUDIT-V256): Conservative one-sided inclusion margin `_CELL_TOUCH_EPS_MM` prevents
+    # 1-ULP boundary flips at grazing contact `rd == radius + rho` under SE(3) rigid transforms.
+    rel = (
+        (rd <= radius + rho + _CELL_TOUCH_EPS_MM)
+        & (w + rho + _CELL_TOUCH_EPS_MM > 0.0)
+        & (w - rho - _CELL_TOUCH_EPS_MM < length)
+    )
     ivl_lo = np.maximum(0.0, w[rel] - rho)
     ivl_hi = np.minimum(length, w[rel] + rho)
     order = np.argsort(ivl_lo)
@@ -1606,7 +1738,11 @@ def _first_floor_alternation(
     v = np.cross(ax, u)
     lat = np.stack([d @ u, d @ v], axis=1)
     rd = np.linalg.norm(lat, axis=1)
-    sel = (rd <= pad) & (w >= w_lo) & (w <= w_hi)
+    sel = (
+        (rd <= pad + _CELL_TOUCH_EPS_MM)
+        & (w >= w_lo - _CELL_TOUCH_EPS_MM)
+        & (w <= w_hi + _CELL_TOUCH_EPS_MM)
+    )
     if not bool(sel.any()):
         return False
     b = bone_arr[kk[sel], jj[sel], ii[sel]]
@@ -1684,7 +1820,11 @@ def _mixed_cell_chain(
     u /= np.linalg.norm(u)
     v = np.cross(ax, u)
     lat = np.stack([d @ u, d @ v], axis=1)
-    sel = (np.linalg.norm(lat, axis=1) <= radius + 2.0 * rho + 1e-9) & (w >= w_lo) & (w <= w_hi)
+    sel = (
+        (np.linalg.norm(lat, axis=1) <= radius + 2.0 * rho + _CELL_TOUCH_EPS_MM)
+        & (w >= w_lo - _CELL_TOUCH_EPS_MM)
+        & (w <= w_hi + _CELL_TOUCH_EPS_MM)
+    )
     return bool(sel.any())
 
 

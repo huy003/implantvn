@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from ivn import pano, sinus
+from ivn import frames, pano, sinus
 from ivn.bone_audit import audit_sinus_fov
 from ivn.geom.dicom_io import Volume
 from ivn.geom.grid import LabelMap
@@ -590,3 +590,301 @@ def test_pn5_pn6_pn7_coronal_so3_compare_liang_barsky_int32_and_ulp_column_quant
         assert res_u.image.shape[1] == 101
         diffs = np.diff(res_u.s_mm_coords)
         assert float(diffs.min()) >= 0.5 - 1e-5
+
+
+# ===========================================================================
+# AUDIT-V256 REGRESSION SUITE: ALL 4 P0 + 5 P1 + 2 P2 COUNTEREXAMPLES
+# ===========================================================================
+
+
+def _audit_vol(d: np.ndarray, aff: np.ndarray) -> Volume:
+    return Volume(
+        data=d,
+        affine=aff,
+        spacing=tuple(float(v) for v in np.linalg.norm(aff[:3, :3], axis=0)),
+        series_uid="audit_v256",
+    )
+
+
+def test_audit_v256_p0_s1_s2_tilted_2p5deg_unknown_rbh_and_labelmap_fov_two_bone_plates() -> None:
+    """AUDIT-V256 P0 S-1 & S-2: 2.5-deg tilted apex never returns false-safe 0.0; LabelMap preserves truncated_sinus across 6 SO(3) poses + 2 bone plates."""
+    # 1. Exact AUDIT-V256 S-1 counterexample: sloping floor x + z = 24, RBH along +Z (UNKNOWN),
+    # implant tilted 2.5 deg (dot = 0.999048 >= 0.999) perforates floor by 0.191059 mm -> MUST return None (never 0.0!)
+    z_ax = (0.0, 0.0, 1.0)
+    aff_s1 = np.diag([0.25, 0.25, 0.25, 1.0])
+    k, j, i = np.ogrid[:100, :92, :100]
+    inside = (i >= 8) & (i <= 80) & (j >= 8) & (j <= 80)
+    bone = inside & (k >= 16) & (k + i <= 96)
+    air = inside & (k + i > 96) & (k < 94)
+    v_s1 = _audit_vol(np.where(bone, 900, np.where(air, -900, 0)).astype(np.int16), aff_s1)
+    site, alpha = (8.0, 11.0, 4.0), math.radians(2.5)
+    u_tilt = (math.sin(alpha), 0.0, math.cos(alpha))
+    r_s1 = sinus.residual_bone_height(
+        LabelMap(bone, aff_s1), LabelMap(air, aff_s1), v_s1, site_lps=site, axis_lps=z_ax, error_budget_mm=0.5
+    )
+    assert r_s1.provenance["rbh_status"] == "UNKNOWN"
+    true_perf_mm = 11.7 - 12.0 / sum(u_tilt)
+    assert true_perf_mm == pytest.approx(0.191059, abs=1e-5)
+    assert sinus.implant_sinus_protrusion_mm(r_s1, site, u_tilt, 11.7) is None
+
+    # Direct measurement along u_tilt finds floor at t_sinus_floor_mm ~11.632363 mm < 11.7 mm:
+    r_direct = sinus.residual_bone_height(
+        LabelMap(bone, aff_s1), LabelMap(air, aff_s1), v_s1, site_lps=site, axis_lps=u_tilt, error_budget_mm=0.5
+    )
+    assert float(r_direct.provenance["t_sinus_floor_mm"]) == pytest.approx(11.632363, abs=1e-4)
+    assert float(r_direct.provenance["t_sinus_floor_mm"]) < 11.7
+    prot_direct = sinus.implant_sinus_protrusion_mm(r_direct, site, u_tilt, 11.7)
+    assert prot_direct is not None and prot_direct > 0.05
+
+    # 2. Exact AUDIT-V256 S-2 counterexample A: -950 ROI air connected via -700 air (< -500) to scan top,
+    # passed both as SinusSegmentationResult AND via LabelMap(g.air_mask, A) (as in sinus_step.py:297,311)
+    aff_s2 = np.diag([0.5, 0.5, 0.5, 1.0])
+    d_s2 = np.full((48, 48, 48), 100, np.int16)
+    d_s2[:16, 6:42, 6:42], d_s2[16:25, 6:42, 6:42] = -900, 850
+    d_s2[25:33, 6:42, 6:42], d_s2[33:, 6:42, 6:42] = -950, -700
+    v_s2 = _audit_vol(d_s2, aff_s2)
+    g_s2 = sinus.segment_sinus_roi(
+        v_s2, ((4.0, 4.0, 1.0), (19.0, 19.0, 16.0)), bone_threshold=500.0, air_threshold=-500.0
+    )
+    for mask_arg in (g_s2, LabelMap(g_s2.air_mask, aff_s2)):
+        r_s2 = sinus.residual_bone_height(
+            LabelMap(g_s2.bone_mask, aff_s2), mask_arg, v_s2, site_lps=(12.0, 12.0, 7.0), axis_lps=z_ax, error_budget_mm=0.5
+        )
+        assert r_s2.provenance["truncated_sinus"] is True
+        assert sinus.implant_sinus_protrusion_mm(r_s2, (12.0, 12.0, 8.0), z_ax, 3.0) is None
+
+    # 3. AUDIT-V256 S-2 counterexample B: 6 SO(3) grid orientations on 65^3 volume with -950/-700 air
+    for ang in [(0, 0, 0), (14, 8, 12), (31, -11, 42), (0, 90, 0), (0, -90, 0), (90, 0, 0)]:
+        rot6 = Rotation.from_euler("xyz", ang, degrees=True).as_matrix()
+        aff6 = np.eye(4, dtype=np.float64)
+        aff6[:3, :3] = rot6 * 0.5
+        aff6[:3, 3] = -rot6 @ np.array([16.0, 16.0, 16.0], dtype=np.float64)
+        kk, jj, ii = np.meshgrid(np.arange(65), np.arange(65), np.arange(65), indexing="ij")
+        xyz = (aff6[:3, :3] @ np.vstack([ii.ravel(), jj.ravel(), kk.ravel()])) + aff6[:3, 3:4]
+        xw, yw, zw = xyz[0].reshape(65, 65, 65), xyz[1].reshape(65, 65, 65), xyz[2].reshape(65, 65, 65)
+        in_xy = (np.abs(xw) <= 5.0) & (np.abs(yw) <= 5.0)
+        d6 = np.full((65, 65, 65), 100, np.int16)
+        d6[in_xy & (zw < -2.01)] = -900
+        d6[in_xy & (zw >= -2.01) & (zw <= 2.01)] = 850
+        d6[in_xy & (zw > 2.01) & (zw <= 6.01)] = -950
+        d6[in_xy & (zw > 6.01)] = -700
+        v6 = _audit_vol(d6, aff6)
+        g6 = sinus.segment_sinus_roi(
+            v6, ((-6.0, -6.0, -9.0), (6.0, 6.0, 6.0)), bone_threshold=500.0, air_threshold=-500.0
+        )
+        for mask6 in (g6, LabelMap(g6.air_mask, aff6)):
+            r6 = sinus.residual_bone_height(
+                LabelMap(g6.bone_mask, aff6), mask6, v6, site_lps=(0.0, 0.0, -3.0), axis_lps=z_ax, error_budget_mm=0.5
+            )
+            assert r6.provenance["truncated_sinus"] is True
+
+    # 4. AUDIT-V256 S-2 counterexample C: Two bone plates (d[2:5]=850 below oral cavity + d[16:25]=850 maxillary floor)
+    d_two = d_s2.copy()
+    d_two[33:, 6:42, 6:42] = -950
+    d_two[2:5, 6:42, 6:42] = 850
+    v_two = _audit_vol(d_two, aff_s2)
+    g_two = sinus.segment_sinus_roi(
+        v_two, ((4.0, 4.0, 1.0), (19.0, 19.0, 16.0)), bone_threshold=500.0, air_threshold=-500.0
+    )
+    mean_z_selected = float((np.nonzero(g_two.air_mask)[0] * 0.5).mean())
+    assert mean_z_selected == pytest.approx(14.25, abs=0.5)
+    r_two = sinus.residual_bone_height(
+        LabelMap(g_two.bone_mask, aff_s2), LabelMap(g_two.air_mask, aff_s2), v_two,
+        site_lps=(12.0, 12.0, 7.0), axis_lps=z_ax, error_budget_mm=0.5,
+    )
+    assert r_two.provenance["truncated_sinus"] is True
+
+
+def test_audit_v256_p0_pn1_pn2_continuous_pchip_jacobian_single_band_and_full_3d_so3_fdi() -> None:
+    """AUDIT-V256 P0 PN-1 & PN-2: Continuous PCHIP Jacobian J>=0.5, <=1 band for sphere at (0,-16,0) and all Y, plus full 3D Euler (17,35,45) & +-90 yaw FDI."""
+    # 1. Exact AUDIT-V256 PN-1 sphere test at (0, -16, 0), (0, -17.2, 0), (0, -11.5, 0) + sweep across Y
+    cfg_pn1 = pano.PanoConfig(3, 200, 0.5, 0.5, 16.0, 0.5, -1.0, 1.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+    v_ctrl = np.array([[-22, 15], [-12, -4], [-4, -16], [0, -18.5], [4, -16], [12, -4], [22, 15]], dtype=float)
+    arc = pano.fit_arch_curve(np.c_[v_ctrl, np.zeros(7)], config=cfg_pn1)
+    aff_p = np.diag([0.5, 0.5, 0.5, 1.0])
+    aff_p[:3, 3] = [-34.0, -34.0, -2.0]
+    k, j, i = np.ogrid[:9, :137, :137]
+    xw, yw, zw = 0.5 * i - 34.0, 0.5 * j - 34.0, 0.5 * k - 2.0
+
+    for yc, exact_bands in ((-17.2, 1), (-11.5, 0)):
+        dp = np.where((xw ** 2 + (yw - yc) ** 2 + zw ** 2) <= 0.8 ** 2, 2000, 0).astype(np.int16)
+        im = pano.render_panoramic(_audit_vol(dp, aff_p), arc, config=cfg_pn1)
+        assert im.provenance["caustic_clamped"] is True
+        cols = np.flatnonzero(im.image[2] > 500)
+        n_bands = 0 if len(cols) == 0 else int(1 + np.count_nonzero(np.diff(cols) > 2))
+        assert n_bands == exact_bands
+
+    for yc in (-16.0, -18.0, -17.6, -16.8, -16.4, -15.6, -14.5, -13.0):
+        dp = np.where((xw ** 2 + (yw - yc) ** 2 + zw ** 2) <= 0.8 ** 2, 2000, 0).astype(np.int16)
+        im = pano.render_panoramic(_audit_vol(dp, aff_p), arc, config=cfg_pn1)
+        assert im.provenance["caustic_clamped"] is True
+        cols = np.flatnonzero(im.image[2] > 500)
+        n_bands = 0 if len(cols) == 0 else int(1 + np.count_nonzero(np.diff(cols) > 2))
+        assert n_bands <= 1, f"Sphere at yc={yc} split into {n_bands} ghost bands (cols={cols.tolist()})"
+
+    # Continuous Jacobian check on GV = y field (ds = 1, 201 samples): col 41 never samples folded d = -2 (J < 0.05)
+    cfg_y = pano.PanoConfig(3, 201, 1.0, 0.5, 16.0, 0.5, -1.0, 1.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+    arc_y = pano.fit_arch_curve(np.c_[v_ctrl, np.zeros(7)], config=cfg_y)
+    dy_field = np.broadcast_to((0.5 * j - 34.0).astype(np.float32), (9, 137, 137)).copy()
+    im_y = pano.render_panoramic(_audit_vol(dy_field, aff_p), arc_y, config=cfg_y)
+    # At s=41 (y_arch ~ -18.49), folded d=-2 gave -16.497 (J = -0.0217 < 0.05); clamped d stays <= ~-17.5 (J >= 0.50)
+    assert float(im_y.image[2, 41]) < -17.0
+
+    # 2. Exact AUDIT-V256 PN-2 3D SO(3)/SE(3) counterexample: Euler (17, 35, 45) + (600, 0, 800) AND +-90 deg yaw
+    cfg_pn2 = pano.PanoConfig(3, 201, 0.5, 0.5, 10.0, 0.5, -10.0, 20.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+    aff_0 = np.diag([0.5, 0.5, 0.5, 1.0])
+    aff_0[:3, 3] = [-32.0, -32.0, -12.0]
+    q = np.linspace(-2.0, 2.0, 11)
+    cp = np.c_[22.0 * np.sin(q), -22.0 * np.cos(q), 0.0 * q]
+    mask_teeth = np.zeros((70, 129, 129), dtype=bool)
+    for a_rad in 0.15 * np.arange(-11, 12, 2):
+        ii_t, jj_t = np.rint(2.0 * (22.0 * np.array([np.sin(a_rad), -np.cos(a_rad)]) + 32.0)).astype(int)
+        mask_teeth[38:43, jj_t - 2 : jj_t + 3, ii_t - 2 : ii_t + 3] = True
+
+    expected_fdi = [16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26]
+    ref_mid = None
+    for ang, t_vec in (
+        ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        ((17.0, 35.0, 45.0), (600.0, 0.0, 800.0)),
+        ((0.0, 0.0, 90.0), (300.0, -400.0, 500.0)),
+        ((0.0, 0.0, -90.0), (-250.0, 350.0, -450.0)),
+    ):
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = Rotation.from_euler("xyz", ang, degrees=True).as_matrix()
+        mat[:3, 3] = t_vec
+        frames.assert_rigid(mat)
+        v_pose = _audit_vol(np.zeros(mask_teeth.shape, np.int16), mat @ aff_0)
+        a_pose = pano.fit_arch_curve(
+            cp @ mat[:3, :3].T + np.asarray(t_vec), config=cfg_pn2, arch_jaw="upper", volume=v_pose
+        )
+        if ref_mid is None:
+            ref_mid = a_pose.midline_s_mm
+        else:
+            assert a_pose.midline_s_mm == pytest.approx(ref_mid, abs=1e-5)
+        f_pose = pano.assign_fdi_numbers(LabelMap(mask_teeth, mat @ aff_0), v_pose, a_pose, config=cfg_pn2)
+        assert f_pose.status == "ok"
+        assert [det.fdi for det in f_pose.detections] == expected_fdi
+
+
+def test_audit_v256_p1_p2_s3_s4_s5_and_pn3_pn4_pn5_pn6() -> None:
+    """AUDIT-V256 P1 & P2: Grazing rd==R+rho SE(3), RBH discretization_mm, 0.25mm^3 island SO(3), exact CPR step, +1000Z z=5 invariance, 38-deg oblique compare, oblique int32 scanline."""
+    # 1. S-3 (P1): Exact grazing boundary rd == R + rho invariance under Euler (35, 45, 25) + (360, -480, 800)
+    aff_s3 = np.eye(4, dtype=np.float64)
+    b_s3 = np.zeros((27, 15, 15), dtype=bool)
+    b_s3[4:13, 1:14, 1:14] = True
+    b_s3[8, 8, 11] = False
+    plat_s3 = np.array([9.0 - math.sqrt(3.0) / 2.0, 7.5, 5.0], dtype=np.float64)
+    ax_s3 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    v_s3 = _audit_vol(np.zeros((27, 15, 15), np.int16), aff_s3)
+    ub0 = sinus.implant_sinus_protrusion_upper_bound_mm(
+        LabelMap(b_s3, aff_s3), v_s3, platform_lps=plat_s3, axis_lps=ax_s3, length_mm=10.0, radius_mm=1.5
+    )
+    ff0 = sinus.implant_sinus_first_floor_protrusion_upper_bound_mm(
+        LabelMap(b_s3, aff_s3), v_s3, platform_lps=plat_s3, axis_lps=ax_s3, length_mm=10.0, radius_mm=1.5
+    )
+    mat_s3 = np.eye(4, dtype=np.float64)
+    mat_s3[:3, :3] = Rotation.from_euler("xyz", (35.0, 45.0, 25.0), degrees=True).as_matrix()
+    mat_s3[:3, 3] = [360.0, -480.0, 800.0]
+    frames.assert_rigid(mat_s3)
+    v_s3_r = _audit_vol(v_s3.data, mat_s3 @ aff_s3)
+    ub1 = sinus.implant_sinus_protrusion_upper_bound_mm(
+        LabelMap(b_s3, mat_s3 @ aff_s3), v_s3_r,
+        platform_lps=mat_s3[:3, :3] @ plat_s3 + mat_s3[:3, 3],
+        axis_lps=mat_s3[:3, :3] @ ax_s3, length_mm=10.0, radius_mm=1.5,
+    )
+    ff1 = sinus.implant_sinus_first_floor_protrusion_upper_bound_mm(
+        LabelMap(b_s3, mat_s3 @ aff_s3), v_s3_r,
+        platform_lps=mat_s3[:3, :3] @ plat_s3 + mat_s3[:3, 3],
+        axis_lps=mat_s3[:3, :3] @ ax_s3, length_mm=10.0, radius_mm=1.5,
+    )
+    assert ub1 == pytest.approx(ub0, abs=1e-10)
+    assert ff1 == pytest.approx(ff0, abs=1e-10)
+
+    # 2. S-4 (P1): ResidualBoneHeightResult.discretization_mm reflects directional 0.10 mm along +X on (0.2, 0.2, 2.0) while keeping K11 UNKNOWN
+    aff_s4 = np.diag([0.2, 0.2, 2.0, 1.0])
+    d_s4 = np.zeros((15, 50, 80), dtype=np.int16)
+    d_s4[2:-2, 6:-6, 10:55] = 900
+    d_s4[2:-2, 6:-6, 55:70] = -950
+    v_s4 = _audit_vol(d_s4, aff_s4)
+    r_s4 = sinus.residual_bone_height(
+        LabelMap(d_s4 > 500, aff_s4), LabelMap(d_s4 < -500, aff_s4), v_s4,
+        site_lps=(1.0, 6.0, 10.0), axis_lps=(1.0, 0.0, 0.0), error_budget_mm=0.5,
+    )
+    assert r_s4.discretization_mm == pytest.approx(0.10, abs=1e-12)
+    assert r_s4.provenance["rbh_status"] == "UNKNOWN"
+
+    # 3. S-5 (P2): 2-voxel (0.25 mm^3) bone island on 0.5 mm grid is NOT deleted when det drifts to 0.12499999999999992 under SO(3)
+    aff_s5 = np.diag([0.5, 0.5, 0.5, 1.0])
+    aff_s5[:3, 3] = [-12.0, -12.0, -12.0]
+    d_s5 = np.zeros((49, 49, 49), dtype=np.int16)
+    d_s5[22:25, 20:29, 20:29] = 900
+    d_s5[18, 24, 24:26] = 900  # exact 2-voxel = 0.25 mm^3 island
+    d_s5[26:29, 20:29, 20:29] = -900
+    rot_s5 = Rotation.from_euler("xyz", (35.0, 45.0, 25.0), degrees=True).as_matrix()
+    aff_s5_r = np.eye(4, dtype=np.float64)
+    aff_s5_r[:3, :3] = rot_s5 @ aff_s5[:3, :3]
+    aff_s5_r[:3, 3] = rot_s5 @ aff_s5[:3, 3]
+    assert sinus._min_noise_voxels_for_affine(aff_s5) == 2
+    assert sinus._min_noise_voxels_for_affine(aff_s5_r) == 2
+    seg_s5 = sinus.segment_sinus_roi(
+        _audit_vol(d_s5, aff_s5), ((-6.0, -6.0, -6.0), (6.0, 6.0, 6.0)),
+        bone_threshold=500.0, air_threshold=-500.0,
+    )
+    assert bool(seg_s5.bone_mask[18, 24, 24:26].all()) is True
+
+    # 4. PN-3 (P1): extract_cross_sections non-divisible width=10.2, height=16.3, step=0.5 has exact 0.5 mm coordinate steps
+    cfg_c = pano.PanoConfig(3, 201, 0.5, 0.5, 10.0, 0.5, -10.0, 20.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+    q = np.linspace(-2.0, 2.0, 11)
+    cp3 = np.c_[22.0 * np.sin(q), -22.0 * np.cos(q), 3.0 * np.sin(2.0 * q) + 4.0 * np.cos(q)]
+    aff_cs = np.diag([0.5, 0.5, 0.5, 1.0])
+    aff_cs[:3, 3] = [-35.0, -35.0, -20.0]
+    v_cs = _audit_vol(np.zeros((81, 141, 141), np.float32), aff_cs)
+    arc_cs = pano.fit_arch_curve(cp3, config=cfg_c)
+    cs_res = pano.extract_cross_sections(
+        v_cs, arc_cs, [10.0, 45.0], width_mm=10.2, height_mm=16.3, pixel_spacing_mm=0.5
+    )
+    assert np.allclose(np.diff(cs_res.u_mm_coords), 0.5, atol=1e-12)
+    assert np.allclose(np.diff(cs_res.v_mm_coords), -0.5, atol=1e-12)
+
+    # 5. PN-4 (P1): Arch at z = 5 with window [-10, 20] translated +1000 Z gives exact 0.0 GV image difference
+    aff_p4 = np.diag([0.5, 0.5, 0.5, 1.0])
+    aff_p4[:3, 3] = [-32.0, -32.0, -15.0]
+    z_grid = (-15.0 + 0.5 * np.arange(91, dtype=np.float32))[:, None, None]
+    d_p4 = np.broadcast_to(z_grid, (91, 129, 129)).copy()
+    cp4 = np.c_[22.0 * np.sin(q), -22.0 * np.cos(q), np.full_like(q, 5.0)]
+    v_p4_0 = _audit_vol(d_p4, aff_p4)
+    a_p4_0 = pano.fit_arch_curve(cp4, config=cfg_c, volume=v_p4_0)
+    im_p4_0 = pano.render_panoramic(v_p4_0, a_p4_0, config=cfg_c)
+
+    aff_p4_t = aff_p4.copy()
+    aff_p4_t[2, 3] += 1000.0
+    v_p4_t = _audit_vol(d_p4, aff_p4_t)
+    a_p4_t = pano.fit_arch_curve(cp4 + np.array([0.0, 0.0, 1000.0]), config=cfg_c, volume=v_p4_t)
+    im_p4_t = pano.render_panoramic(v_p4_t, a_p4_t, config=cfg_c)
+    assert float(np.max(np.abs(im_p4_0.image - im_p4_t.image))) == 0.0
+
+    # 6. PN-5 (P1): Oblique 38-deg X-rotated 129^3 grid in compare_arch_control & _mask_seed_lps
+    rot38 = Rotation.from_euler("x", 38.0, degrees=True).as_matrix()
+    aff_p5 = np.eye(4, dtype=np.float64)
+    aff_p5[:3, :3] = rot38 * 0.5
+    aff_p5[:3, 3] = -rot38 @ np.array([32.0, 32.0, 32.0], dtype=np.float64)
+    kk5, jj5, ii5 = np.meshgrid(np.arange(129), np.arange(129), np.arange(129), indexing="ij")
+    xyz5 = (aff_p5[:3, :3] @ np.vstack([ii5.ravel(), jj5.ravel(), kk5.ravel()])) + aff_p5[:3, 3:4]
+    x5 = xyz5[0].reshape(129, 129, 129)
+    y5 = xyz5[1].reshape(129, 129, 129)
+    z5 = xyz5[2].reshape(129, 129, 129)
+    blk5 = (np.abs(x5) <= 6.01) & (np.abs(y5 + 12.0) <= 2.01) & (np.abs(z5) <= 1.01)
+    d_p5 = np.where(blk5, 800, 0).astype(np.int16)
+    rep5 = pano.compare_arch_control(_audit_vol(d_p5, aff_p5), [(-15.0, 0.0, 0.0), (0.0, -20.0, 0.0), (15.0, 0.0, 0.0)])
+    assert rep5["mip_lps"] is not None
+    assert float(np.linalg.norm(np.asarray(rep5["mip_lps"]) - np.array([0.0, -12.0, 0.0]))) < 0.25
+    seed5 = pano._mask_seed_lps(blk5, aff_p5)
+    assert seed5 is not None and abs(seed5[2]) < 1.0
+
+    # 7. PN-6 (P2): Oblique ray y = 20 + x // 5 near (0, 20) vs far (-2_000_000_000, -399_999_980) agree identically
+    img6 = np.zeros((120, 120), dtype=np.int16)
+    for xv in range(10, 100):
+        if (xv < 30 and xv % 5 < 2) or (xv >= 80 and xv % 5 >= 3):
+            img6[20 + xv // 5, xv] = 600 + 600 * ((xv // 5) % 2)
+    assert pano.scan_arch_median(img6, (105, 41), (0, 20)) == (57.0, 31.0)
+    assert pano.scan_arch_median(img6, (105, 41), (-2_000_000_000, -399_999_980)) == (57.0, 31.0)
