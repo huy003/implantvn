@@ -504,10 +504,10 @@ class ChairsidePanel:
         self.refresh()
 
     def _on_app_about_to_quit(self):
-        self.cancel(wait_seconds=1.5)
+        self.cancel(wait_seconds=2.5)
 
     def dispose(self):
-        self.cancel(wait_seconds=1.5)
+        self.cancel(wait_seconds=2.5)
         app = getattr(self, "_quit_app", None)
         cb = getattr(self, "_quit_cb", None)
         self._quit_app = None

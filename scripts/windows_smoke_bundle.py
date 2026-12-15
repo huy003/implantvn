@@ -81,8 +81,10 @@ _PREFLIGHT_BOOL_KEYS: tuple[str, ...] = (
 )
 _BUNDLE_STATES = frozenset({"missing", "invalid", "no_masks", "ready", "unknown"})
 _DEVICES = frozenset({"cpu", "cuda", "mps", "unknown"})
+_PROBE_STATUSES = frozenset({"ok", "timeout", "error", "not_found", "unknown"})
 _PLATFORMS = frozenset({"Windows", "macOS", "Other"})
 _SAFE_SLICER_NAMES = frozenset({"Slicer.exe", "Slicer"})
+PREFLIGHT_SUBPROCESS_TIMEOUT_SECONDS = 330
 
 
 def _platform_label(plat: Optional[str] = None) -> str:
@@ -141,6 +143,11 @@ def _sanitize_preflight_payload(raw: Any) -> Dict[str, Any]:
     out["slicer_version"] = version if re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{1,3}", version) else None
     device = data.get("device")
     out["device"] = device if device in _DEVICES else "unknown"
+    seg_device = data.get("seg_device")
+    out["seg_device"] = seg_device if seg_device in _DEVICES else "unknown"
+    probe_status = data.get("probe_status")
+    out["probe_status"] = probe_status if probe_status in _PROBE_STATUSES else "unknown"
+    out["slicer_timed_out"] = data.get("slicer_timed_out") is True
     nv = data.get("nvidia_visible")
     out["nvidia_visible"] = nv if isinstance(nv, bool) else None
     plat = data.get("platform")
@@ -176,7 +183,7 @@ def check_clinic_preflight(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=150,
+            timeout=PREFLIGHT_SUBPROCESS_TIMEOUT_SECONDS,
             check=False,
         )
         parsed = json.loads(proc.stdout) if proc.stdout.strip() else {}

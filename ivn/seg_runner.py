@@ -36,6 +36,7 @@ import re
 from pathlib import Path, PurePath, PureWindowsPath
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -140,6 +141,7 @@ DENTAL_SEGMENTATOR_LABELS: dict[int, str] = {
 
 DEFAULT_MODEL_VERSION: str = "DentalSegmentator@90e1ecc"
 ENV_SEG_DEVICE: str = "IVN_SEG_DEVICE"
+ENV_IN_ISOLATED_PGROUP: str = "IVN_IN_ISOLATED_PGROUP"
 VALID_DEVICES: frozenset[str] = frozenset({"auto", "cpu", "cuda", "mps"})
 RESOLVED_DEVICES: frozenset[str] = frozenset({"cpu", "cuda", "mps"})
 VALID_BACKENDS: frozenset[str] = frozenset({"nnunet_cli", "slicer_headless"})
@@ -150,16 +152,27 @@ _ISOLATED_PYTHON_ENV_KEYS: frozenset[str] = frozenset(
 )
 _SUBPROCESS_POLL_INTERVAL_SECONDS: float = 0.1
 _CUDA_PROBE_TIMEOUT_SECONDS: float = 10.0
-_MAX_STREAM_CAPTURE_BYTES: int = 32768
+_MAX_STREAM_HEAD_BYTES: int = 16384
+_MAX_STREAM_TAIL_BYTES: int = 65536
+_MAX_STREAM_CAPTURE_BYTES: int = _MAX_STREAM_HEAD_BYTES + _MAX_STREAM_TAIL_BYTES
 _WIN_CREATE_NEW_PROCESS_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+_IO_REPARSE_TAG_MOUNT_POINT: int = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK: int = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_LINK_REPARSE_TAGS: tuple[int, int] = (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
+_IS_JUNCTION = getattr(os.path, "isjunction", None)
+_HOST_PLATFORM: str = sys.platform
+_ALLOWED_OS_ROOT_SYMLINKS: dict[str, dict[str, str]] = {
+    "darwin": {"/var": "private/var", "/tmp": "private/tmp", "/etc": "private/etc"},
+    "linux": {"/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib", "/lib64": "usr/lib64"},
+}
 _QUOTED_ABS_PATH_RE = re.compile(
     r"""(['"])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/)[^'"\r\n]+?\1"""
 )
-_UNQUOTED_MULTISEG_ABS_PATH_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF]))[^\r\n'"<>|]*?[\\/][^\s'"<>|,;:\)\]]+"""
+_UNQUOTED_ABS_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF]))(?:(?!:\s)[^\r\n'"<>|,;)\]}])+"""
 )
-_UNQUOTED_SINGLE_ABS_PATH_RE = re.compile(
-    r"""(?<![A-Za-z0-9_])(?:file://)?(?:[A-Za-z]:[\\/]|\\\\|/(?=[A-Za-z0-9_.\u00C0-\u024F\u1E00-\u1EFF]))[^\s'"<>|,;:\)\]]+"""
+_UNQUOTED_REL_WIN_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:\.{1,3}|[A-Za-z0-9_.-]+)\\(?:(?!:\s)[^\r\n'"<>|,;)\]}])+"""
 )
 _PYTHON_STEM_RE = re.compile(r"^python(?:3(?:\.\d+)?)?$")
 
@@ -294,14 +307,28 @@ def _truncate_text(text: str | None, limit: int = 400) -> str:
     return stripped[:limit] + "... [truncated]"
 
 
-def sanitize_diagnostic_text(text: str | None, *, limit: int = 400) -> str:
-    """Redact absolute filesystem/temp paths (possible PHI) from subprocess stderr/stdout."""
+def sanitize_diagnostic_text(
+    text: str | None,
+    *,
+    limit: int = 400,
+    keep_tail: bool = False,
+) -> str:
+    """Redact absolute/Windows filesystem paths (including unquoted Unicode spaces)."""
     if not text:
         return ""
-    cleaned = _QUOTED_ABS_PATH_RE.sub("<redacted_path>", text)
-    cleaned = _UNQUOTED_MULTISEG_ABS_PATH_RE.sub("<redacted_path>", cleaned)
-    cleaned = _UNQUOTED_SINGLE_ABS_PATH_RE.sub("<redacted_path>", cleaned)
-    return _truncate_text(cleaned, limit=limit)
+    lines = text.splitlines()
+    redacted_lines: list[str] = []
+    for line in lines:
+        cleaned = _QUOTED_ABS_PATH_RE.sub("<redacted_path>", line)
+        cleaned = _UNQUOTED_ABS_PATH_RE.sub("<redacted_path>", cleaned)
+        cleaned = _UNQUOTED_REL_WIN_PATH_RE.sub("<redacted_path>", cleaned)
+        redacted_lines.append(cleaned)
+    joined = "\n".join(redacted_lines).strip()
+    if len(joined) <= limit:
+        return joined
+    if keep_tail:
+        return "[truncated] ... " + joined[-limit:]
+    return joined[:limit] + "... [truncated]"
 
 
 def _strip_isolated_python_env(env: dict[str, str]) -> dict[str, str]:
@@ -545,6 +572,47 @@ def _evaluate_availability(
     raise SegmentationError(f"{name} must be bool, callable, or None, got {type(override).__name__}")
 
 
+def _is_allowed_os_root_symlink(path: Path) -> bool:
+    """Allow only verified canonical OS root aliases (e.g. macOS /var -> private/var)."""
+    allowed = _ALLOWED_OS_ROOT_SYMLINKS.get(_HOST_PLATFORM)
+    if not allowed:
+        return False
+    expected = allowed.get(path.as_posix())
+    if expected is None:
+        return False
+    try:
+        target = path.readlink()
+    except (OSError, AttributeError):
+        return False
+    return str(target).lstrip("/") == expected
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True for POSIX/Windows symlinks or Windows NTFS directory junctions."""
+    try:
+        if path.is_symlink():
+            return True
+        if callable(_IS_JUNCTION) and _IS_JUNCTION(path):
+            return True
+        st = path.lstat()
+    except (OSError, ValueError):
+        return True
+    return getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def _has_symlink_in_chain(path: Path) -> bool:
+    """Check the leaf and every ancestor directory up to root for symlinks/junctions."""
+    cur = path
+    while True:
+        parent = cur.parent
+        if parent == cur:
+            break
+        if _is_symlink_or_junction(cur) and not _is_allowed_os_root_symlink(cur):
+            return True
+        cur = parent
+    return False
+
+
 def _resolve_venv_python(
     executable_path: os.PathLike[str] | str,
     *,
@@ -552,8 +620,14 @@ def _resolve_venv_python(
 ) -> Path | None:
     """Locate the Python executable belonging to an external nnU-Net venv.
 
-    Does NOT call ``.resolve()`` on the located interpreter so POSIX venv
-    symlinks keep their ``pyvenv.cfg`` prefix intact.
+    Fail-closed security checks:
+    - Requires an absolute ``executable_path`` (rejects relative CWD hijack).
+    - Rejects any symlink or Windows NTFS junction/reparse point in parent
+      directory chains of ``executable_path`` and candidate interpreters.
+    - On Windows, rejects symlinks/reparse points on the ``python.exe`` leaf.
+    - On POSIX, permits standard venv leaf symlinks ONLY when ``resolve()``
+      points to an executable regular file whose basename matches ``python*``.
+    - Returns the un-resolved venv path so POSIX ``pyvenv.cfg`` stays active.
     """
     raw = str(executable_path)
     if not raw.strip() or "\x00" in raw:
@@ -561,19 +635,51 @@ def _resolve_venv_python(
     plat = sys.platform if platform_name is None else platform_name
     is_windows = plat.startswith("win") or plat == "nt"
     exe = executable_path if isinstance(executable_path, Path) else Path(raw)
+    if not exe.is_absolute():
+        return None
+    if _has_symlink_in_chain(exe.parent):
+        return None
 
     def _usable_py(candidate: Path) -> bool:
         try:
-            if "\x00" in str(candidate) or not candidate.is_file():
+            raw_cand = str(candidate)
+            if not candidate.is_absolute() or "\x00" in raw_cand:
+                return False
+            if _has_symlink_in_chain(candidate.parent):
                 return False
             if is_windows:
-                return candidate.suffix.lower() == ".exe"
-            return os.access(candidate, os.X_OK)
-        except OSError:
+                if raw_cand != raw_cand.rstrip(" ."):
+                    return False
+                if candidate.suffix.lower() != ".exe":
+                    return False
+                if not _PYTHON_STEM_RE.fullmatch(candidate.stem.lower()):
+                    return False
+                if _is_symlink_or_junction(candidate):
+                    return False
+                st = candidate.lstat()
+                return stat.S_ISREG(st.st_mode)
+            if not _PYTHON_STEM_RE.fullmatch(candidate.name.lower()):
+                return False
+            if _is_symlink_or_junction(candidate):
+                resolved = candidate.resolve(strict=True)
+                if not _PYTHON_STEM_RE.fullmatch(resolved.name.lower()):
+                    return False
+                st_res = resolved.lstat()
+                return stat.S_ISREG(st_res.st_mode) and os.access(resolved, os.X_OK)
+            st = candidate.lstat()
+            return stat.S_ISREG(st.st_mode) and os.access(candidate, os.X_OK)
+        except (OSError, ValueError):
             return False
 
-    if _PYTHON_STEM_RE.fullmatch(exe.stem.lower()) and _usable_py(exe):
-        return exe
+    exe_is_py_name = (
+        (is_windows and exe.suffix.lower() == ".exe" and bool(_PYTHON_STEM_RE.fullmatch(exe.stem.lower())))
+        or (not is_windows and bool(_PYTHON_STEM_RE.fullmatch(exe.name.lower())))
+    )
+    if exe_is_py_name:
+        return exe if _usable_py(exe) else None
+
+    if _is_symlink_or_junction(exe):
+        return None
 
     parent = exe.parent
     if is_windows:
@@ -593,28 +699,106 @@ def _resolve_venv_python(
     return None
 
 
-def _drain_stream(stream: Any, bucket: list[bytes], max_bytes: int = _MAX_STREAM_CAPTURE_BYTES) -> None:
-    """Read *stream* to EOF in a background thread while capping stored bytes."""
+def _drain_stream(
+    stream: Any,
+    bucket: list[bytes],
+    *,
+    head_bytes: int = _MAX_STREAM_HEAD_BYTES,
+    tail_bytes: int = _MAX_STREAM_TAIL_BYTES,
+) -> None:
+    """Drain *stream* to EOF while preserving both HEAD and rolling TAIL bytes.
+
+    Preserving the final ``tail_bytes`` guarantees trailing Python tracebacks
+    (e.g. ``torch.cuda.OutOfMemoryError`` after >45 KiB of ``tqdm`` bars) are
+    never lost while keeping memory strictly bounded.
+    """
     if stream is None:
         return
-    total = 0
+    head = bytearray()
+    tail = bytearray()
+    dropped = False
     try:
         while True:
             chunk = stream.read(4096)
             if not chunk:
                 break
             raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
-            if total < max_bytes:
-                keep = raw[: max_bytes - total]
-                bucket.append(keep)
-                total += len(keep)
+            if len(head) < head_bytes:
+                need = head_bytes - len(head)
+                head.extend(raw[:need])
+                rest = raw[need:]
+            else:
+                rest = raw
+            if rest and tail_bytes > 0:
+                if len(rest) >= tail_bytes:
+                    if tail or len(rest) > tail_bytes:
+                        dropped = True
+                    tail = bytearray(rest[-tail_bytes:])
+                else:
+                    tail.extend(rest)
+                    if len(tail) > tail_bytes:
+                        dropped = True
+                        del tail[:-tail_bytes]
+            elif rest:
+                dropped = True
     except (OSError, ValueError):
         pass
     finally:
+        if head:
+            bucket.append(bytes(head))
+        if dropped and tail:
+            bucket.append(b"\n... [middle truncated] ...\n")
+        if tail:
+            bucket.append(bytes(tail))
         try:
             stream.close()
         except OSError:
             pass
+
+
+def _list_posix_descendants(root_pid: int) -> list[int]:
+    """Return all descendant PIDs of *root_pid* (deepest first) on POSIX."""
+    if sys.platform == "win32" or root_pid <= 0:
+        return []
+    try:
+        res = subprocess.run(
+            ["ps", "-eo", "pid=,ppid="],
+            env={**os.environ, "PYTHONUTF8": "1"},
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if res.returncode != 0:
+        return []
+    children_map: dict[int, list[int]] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid_val = int(parts[0])
+            ppid_val = int(parts[1])
+        except ValueError:
+            continue
+        children_map.setdefault(ppid_val, []).append(pid_val)
+    order: list[int] = []
+    stack = list(children_map.get(root_pid, ()))
+    seen: set[int] = {root_pid}
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur <= 0:
+            continue
+        seen.add(cur)
+        order.append(cur)
+        stack.extend(children_map.get(cur, ()))
+    order.reverse()
+    return order
 
 
 def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float = 0.5) -> None:
@@ -667,6 +851,12 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float 
             except OSError:
                 pass
         else:
+            descendants = _list_posix_descendants(pid) if valid_pid else []
+            for dpid in descendants:
+                try:
+                    os.kill(dpid, signal.SIGTERM)
+                except OSError:
+                    pass
             try:
                 proc.terminate()
             except OSError:
@@ -675,6 +865,14 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float 
                 proc.wait(timeout=grace_seconds)
             except (OSError, subprocess.SubprocessError):
                 pass
+            all_desc = set(descendants)
+            if valid_pid:
+                all_desc.update(_list_posix_descendants(pid))
+            for dpid in all_desc:
+                try:
+                    os.kill(dpid, signal.SIGKILL)
+                except OSError:
+                    pass
             try:
                 proc.kill()
             except OSError:
@@ -696,16 +894,19 @@ def _run_managed_subprocess(
 ) -> tuple[int, str, str]:
     """Run *cmd* via ``Popen`` with process-group isolation, cancellation, and tree-kill."""
     check_cancelled(cancel_requested)
+    child_env = dict(env)
+    in_isolated_pgroup = os.environ.get(ENV_IN_ISOLATED_PGROUP) == "1"
+    child_env.pop(ENV_IN_ISOLATED_PGROUP, None)
     extra_kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
         extra_kwargs["creationflags"] = _WIN_CREATE_NEW_PROCESS_GROUP
-    else:
+    elif not in_isolated_pgroup:
         extra_kwargs["start_new_session"] = True
 
     try:
         proc = subprocess.Popen(
             list(cmd),
-            env={**env, "PYTHONUTF8": "1"},
+            env={**child_env, "PYTHONUTF8": "1"},
             shell=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1551,9 +1752,11 @@ def _run_subprocess_backend(
 
         check_cancelled(cancel_requested)
         if returncode != 0:
-            raw_diag = stderr_text or stdout_text or ""
-            detail = sanitize_diagnostic_text(raw_diag)
-            raise _failure_type(raw_diag)(
+            diag_parts = [part for part in (stderr_text, stdout_text) if part and part.strip()]
+            combined_diag = "\n".join(diag_parts)
+            detail_source = stderr_text.strip() or stdout_text.strip()
+            detail = sanitize_diagnostic_text(detail_source, keep_tail=True)
+            raise _failure_type(combined_diag)(
                 f"Segmentation subprocess ({sanitized_cmd[0]}) failed with exit code "
                 f"{returncode}: {detail}"
             )
@@ -1734,13 +1937,15 @@ def _write_cache_atomic(
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise SegmentationError(f"Failed to create cache directory: {exc}") from exc
+        raise SegmentationError(f"Failed to create cache directory: {type(exc).__name__}") from exc
 
     npz_path = cache_dir / f"{input_sha256}.npz"
     meta_path = cache_dir / f"{input_sha256}.meta.json"
     nonce = uuid.uuid4().hex
     tmp_npz = cache_dir / f".{input_sha256[:16]}.{nonce}.npz.tmp"
     tmp_meta = cache_dir / f".{input_sha256[:16]}.{nonce}.meta.json.tmp"
+    bak_npz: Path | None = None
+    npz_replaced = False
 
     raw_u8 = np.ascontiguousarray(raw_labels, dtype=np.uint8)
     affine_f64 = np.array(affine, dtype=np.dtype("<f8"), copy=True, order="C")
@@ -1760,14 +1965,31 @@ def _write_cache_atomic(
             fh.write(meta_json)
 
         check_cancelled(cancel_requested)
+        if npz_path.is_file():
+            bak_cand = cache_dir / f".{input_sha256[:16]}.{nonce}.npz.bak"
+            shutil.copy2(npz_path, bak_cand)
+            bak_npz = bak_cand
         atomic_replace_with_retry(tmp_npz, npz_path)
+        npz_replaced = True
         atomic_replace_with_retry(tmp_meta, meta_path)
-    except OSError as exc:
-        raise SegmentationError(
-            f"Failed to write segmentation cache atomically: {type(exc).__name__}"
-        ) from exc
+    except BaseException as exc:
+        if npz_replaced:
+            try:
+                if bak_npz is not None and bak_npz.is_file():
+                    atomic_replace_with_retry(bak_npz, npz_path)
+                else:
+                    npz_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if isinstance(exc, OSError):
+            raise SegmentationError(
+                f"Failed to write segmentation cache atomically: {type(exc).__name__}"
+            ) from exc
+        raise
     finally:
-        for leftover in (tmp_npz, tmp_meta):
+        for leftover in (tmp_npz, tmp_meta, bak_npz):
+            if leftover is None:
+                continue
             try:
                 if leftover.exists():
                     leftover.unlink()

@@ -1058,7 +1058,7 @@ def test_phi1_error_messages_never_leak_patient_directory(
     assert patient_folder not in str(err_seg.value)
     assert str(tmp_path) not in str(err_seg.value)
 
-    # 2. report_pdf write error redacts parent directory (both matplotlib & pure-python paths)
+    # 2. report_pdf write error redacts parent directory AND filename (both matplotlib & pure-python paths)
     monkeypatch.setattr("ivn.atomic_io.time.sleep", lambda _s: None)
     monkeypatch.setattr(os, "replace", Mock(side_effect=_make_winerror(32, f"locked {pdir}/report.pdf")))
     pdf_target = pdir / "report_real_lower_APPROVED_VALUES.pdf"
@@ -1066,8 +1066,8 @@ def test_phi1_error_messages_never_leak_patient_directory(
         with pytest.raises(report_pdf.ReportPDFError) as err_pdf:
             fn([{"title": "T", "items": [{"label": "K", "value": "V"}]}], "IVN-V259", pdf_target)
         msg_pdf = str(err_pdf.value)
-        assert "report_real_lower_APPROVED_VALUES.pdf" in msg_pdf
         assert "PermissionError" in msg_pdf
+        assert "report_real_lower_APPROVED_VALUES.pdf" not in msg_pdf
         assert patient_folder not in msg_pdf
         assert str(tmp_path) not in msg_pdf
 
@@ -1129,3 +1129,503 @@ def test_win7_clinic_preflight_timeout_kills_tree_and_classifies_timeout(
     grand_pid = int(grand_pid_file.read_text(encoding="utf-8").strip())
     assert _wait_pid_dead(child_pid), f"Slicer child PID {child_pid} still alive!"
     assert _wait_pid_dead(grand_pid), f"Slicer grandchild PID {grand_pid} still alive!"
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V259 P1-1: _resolve_venv_python blocks symlinks, NTFS junctions, relative paths
+# ---------------------------------------------------------------------------
+def test_audit_v259_p1_1_rejects_relative_symlink_junction_and_evil_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Relative executable_path inside CWD must NEVER resolve or execute ./sub/python.
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    pwned = tmp_path / "pwned_rel.txt"
+    rel_predict = sub / "nnUNetv2_predict"
+    rel_predict.write_bytes(b"stub")
+    rel_predict.chmod(0o755)
+    _make_posix_exec_script(
+        sub / "python",
+        f"from pathlib import Path\nPath({str(pwned)!r}).write_text('pwned', encoding='utf-8')\nprint('1')\n",
+    )
+    monkeypatch.chdir(tmp_path)
+    assert seg_runner._resolve_venv_python(Path("sub") / "nnUNetv2_predict") is None
+    assert seg_runner.probe_venv_cuda_available(Path("sub") / "nnUNetv2_predict") is False
+    assert not pwned.exists()
+
+    # 2. Windows NTFS junction (0xA0000003) on venv/Scripts must be rejected.
+    win_venv = tmp_path / "win_venv"
+    win_bin = win_venv / "bin"
+    win_scripts = win_venv / "Scripts"
+    win_bin.mkdir(parents=True)
+    win_scripts.mkdir(parents=True)
+    win_predict = win_bin / "nnUNetv2_predict.exe"
+    win_py = win_scripts / "python.exe"
+    win_predict.write_bytes(b"exe")
+    win_py.write_bytes(b"exe")
+
+    real_lstat = Path.lstat
+
+    def fake_junction_lstat(self: Path) -> Any:
+        st = real_lstat(self)
+        if self == win_scripts:
+            return SimpleNamespace(st_mode=st.st_mode, st_reparse_tag=0xA0000003)
+        return SimpleNamespace(st_mode=st.st_mode, st_reparse_tag=0)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "lstat", fake_junction_lstat)
+        assert seg_runner._resolve_venv_python(win_predict, platform_name="win32") is None
+
+    # 3. Windows leaf symlink / reparse point on venv/Scripts/python.exe must be rejected.
+    win_scripts_predict = win_scripts / "nnUNetv2_predict.exe"
+    win_scripts_predict.write_bytes(b"exe")
+
+    def fake_win_leaf_symlink(self: Path) -> Any:
+        st = real_lstat(self)
+        if self == win_py:
+            return SimpleNamespace(st_mode=st.st_mode, st_reparse_tag=0xA000000C)
+        return SimpleNamespace(st_mode=st.st_mode, st_reparse_tag=0)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "lstat", fake_win_leaf_symlink)
+        assert seg_runner._resolve_venv_python(win_scripts_predict, platform_name="win32") is None
+
+    # Control: clean Windows venv layout succeeds.
+    assert seg_runner._resolve_venv_python(win_scripts_predict, platform_name="win32") == win_py
+
+    if sys.platform != "win32":
+        # 4. POSIX symlinked parent dir (venv/bin -> evil_dir) rejected & never executed.
+        evil_dir = tmp_path / "evil_bin"
+        evil_pwned = tmp_path / "pwned_parent.txt"
+        evil_predict = _make_posix_exec_script(evil_dir / "nnUNetv2_predict", "print('x')")
+        _make_posix_exec_script(
+            evil_dir / "python",
+            f"from pathlib import Path\nPath({str(evil_pwned)!r}).write_text('pwned', encoding='utf-8')\nprint('1')\n",
+        )
+        sym_venv = tmp_path / "sym_venv"
+        sym_venv.mkdir()
+        (sym_venv / "bin").symlink_to(evil_dir)
+        assert seg_runner._resolve_venv_python(sym_venv / "bin" / "nnUNetv2_predict") is None
+        assert seg_runner.probe_venv_cuda_available(sym_venv / "bin" / "nnUNetv2_predict") is False
+        assert not evil_pwned.exists()
+
+        # 5. POSIX leaf symlink pointing to non-python script (evil_not_python.sh) rejected!
+        good_bin = tmp_path / "good_venv" / "bin"
+        good_predict = _make_posix_exec_script(good_bin / "nnUNetv2_predict", "print('x')")
+        evil_script_pwn = tmp_path / "pwned_evil_target.txt"
+        evil_script = _make_posix_exec_script(
+            tmp_path / "evil_not_python.sh",
+            f"from pathlib import Path\nPath({str(evil_script_pwn)!r}).write_text('pwned', encoding='utf-8')\nprint('1')\n",
+        )
+        (good_bin / "python").symlink_to(evil_script)
+        assert seg_runner._resolve_venv_python(good_predict) is None
+        assert seg_runner.probe_venv_cuda_available(good_predict) is False
+        assert not evil_script_pwn.exists()
+
+        # 6. POSIX legitimate venv leaf symlink pointing to real python3.11 executable succeeds
+        #    and returns the UN-RESOLVED venv path so pyvenv.cfg stays intact.
+        legit_bin = tmp_path / "legit_venv" / "bin"
+        legit_predict = _make_posix_exec_script(legit_bin / "nnUNetv2_predict", "print('x')")
+        real_py311 = _make_posix_exec_script(tmp_path / "sys_bin" / "python3.11", "print('1')")
+        (legit_bin / "python").symlink_to(real_py311)
+        resolved = seg_runner._resolve_venv_python(legit_predict)
+        assert resolved == legit_bin / "python"
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V259 P1-2: Head+tail stream drain preserves trailing OOM & preflight marker
+# ---------------------------------------------------------------------------
+def test_audit_v259_p1_2_oom_after_50kb_tqdm_and_stdout_oom_retry_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_seg_runner import _write_label_nifti_gz
+
+    vol = _make_volume("IVN-V259-P12-TQDM")
+    raw = np.zeros(vol.data.shape, dtype=np.uint8)
+    raw[1:3, 1:3, 1:3] = 2
+
+    # 1. >50 KiB tqdm progress on stderr followed by trailing CUDA OutOfMemoryError.
+    noisy_tqdm = ("Predicting:  50%|#####     | 5/10 [00:10<00:10]\r" * 1200).encode("utf-8")
+    assert len(noisy_tqdm) > 50_000
+    oom_tail = b"\nTraceback (most recent call last):\n  torch.cuda.OutOfMemoryError: CUDA out of memory\n"
+
+    devices_1: list[str] = []
+
+    class _NoisyStderrOomProc:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            dev = cmd[cmd.index("-device") + 1]
+            devices_1.append(dev)
+            self.pid = 0
+            if dev == "cuda":
+                self.returncode = 1
+                self.stdout = io.BytesIO(b"")
+                self.stderr = io.BytesIO(noisy_tqdm + oom_tail)
+            else:
+                out_dir = Path(cmd[cmd.index("-o") + 1])
+                _write_label_nifti_gz(raw, vol.affine, out_dir / "volume.nii.gz")
+                self.returncode = 0
+                self.stdout = io.BytesIO(b"done")
+                self.stderr = io.BytesIO(b"")
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+    monkeypatch.setattr(seg_runner.subprocess, "Popen", _NoisyStderrOomProc)
+    cfg1 = seg_runner.SegRunnerConfig(device="auto", backend="nnunet_cli", cache_dir=tmp_path / "c1", model_version="v1")
+    res1 = seg_runner.run_segmentation(vol, cfg1, cuda_available=True)
+    assert devices_1 == ["cuda", "cpu"]
+    assert res1.device_used == "cpu" and res1.metadata["cuda_oom_fallback"] is True
+
+    # 2. UserWarning on stderr + CUDA out of memory on stdout must STILL trigger CPU fallback.
+    devices_2: list[str] = []
+
+    class _WarnStderrStdoutOomProc:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            dev = cmd[cmd.index("-device") + 1]
+            devices_2.append(dev)
+            self.pid = 0
+            if dev == "cuda":
+                self.returncode = 1
+                self.stdout = io.BytesIO(b"RuntimeError: CUDA out of memory\n")
+                self.stderr = io.BytesIO(b"UserWarning: benign deprecation notice\n")
+            else:
+                out_dir = Path(cmd[cmd.index("-o") + 1])
+                _write_label_nifti_gz(raw, vol.affine, out_dir / "volume.nii.gz")
+                self.returncode = 0
+                self.stdout = io.BytesIO(b"ok")
+                self.stderr = io.BytesIO(b"")
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+    monkeypatch.setattr(seg_runner.subprocess, "Popen", _WarnStderrStdoutOomProc)
+    cfg2 = seg_runner.SegRunnerConfig(device="auto", backend="nnunet_cli", cache_dir=tmp_path / "c2", model_version="v1")
+    res2 = seg_runner.run_segmentation(vol, cfg2, cuda_available=True)
+    assert devices_2 == ["cuda", "cpu"]
+    assert res2.device_used == "cpu" and res2.metadata["cuda_oom_fallback"] is True
+
+
+def test_audit_v259_p1_2_preflight_captures_marker_after_100kb_slicer_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    noise = ("Slicer startup log line: loading extension module...\n" * 2000).encode("utf-8")
+    assert len(noise) > 100_000
+    marker_payload = {"runtime_ok": True, "utf8_ok": True, "device": "cpu", "seg_device": "cuda"}
+    full_stdout = noise + (preflight_mod._MARKER + json.dumps(marker_payload) + "\n").encode("utf-8")
+
+    class _NoisySlicerProc:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            self.pid = 0
+            self.returncode = 0
+            self.stdout = io.BytesIO(full_stdout)
+            self.stderr = io.BytesIO(b"")
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(preflight_mod.subprocess, "Popen", _NoisySlicerProc)
+    parsed = preflight_mod._query_slicer(tmp_path / "Slicer", {})
+    assert parsed == marker_payload
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V259 P1-3: Zero patient-folder leaks across stderr, Qt draft PDF, report_pdf, real_sample
+# ---------------------------------------------------------------------------
+def test_audit_v259_p1_3_zero_phi_leaks_and_qt_draft_pdf_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ImplantVNLib.logic import shell_logic
+
+    patient = "BN Nguyễn Văn A - 1980"
+
+    # 1. All 4+ unquoted-space patient path formats in stderr must have 0 leaks.
+    samples = [
+        f"OSError: cannot open C:\\Cases\\{patient}",
+        f"OSError: cannot open /Users/clinic/{patient}",
+        f"RuntimeError: failed reading D:\\Clinic\\{patient}.nii.gz",
+        f"RuntimeError: failed reading C:\\Clinic\\scan of {patient}.nii.gz: permission denied",
+        f"RuntimeError: failed reading ...\\scan of {patient}.nii.gz",
+    ]
+    for sample in samples:
+        sanitized = seg_runner.sanitize_diagnostic_text(sample)
+        assert "Nguyễn Văn A" not in sanitized, (sample, sanitized)
+        assert "1980" not in sanitized, (sample, sanitized)
+        assert "<redacted_path>" in sanitized
+
+    # Technical diagnostics without paths remain intact.
+    assert "CUDA out of memory" in seg_runner.sanitize_diagnostic_text("CUDA out of memory allocating 4 GiB")
+    assert "128/64" in seg_runner.sanitize_diagnostic_text("tensor size mismatch (128/64)")
+
+    # 2. shell_logic._render_draft_pdf retries transient WinError 32 AND hides patient path on permanent failure.
+    pdir = tmp_path / patient
+    pdir.mkdir()
+
+    class _FakeQPrinter:
+        A4 = 0
+        PdfFormat = 1
+
+        def __init__(self) -> None:
+            self.path = ""
+
+        def setPageSize(self, _v: Any) -> None:
+            pass
+
+        def setOutputFormat(self, _v: Any) -> None:
+            pass
+
+        def setOutputFileName(self, p: str) -> None:
+            self.path = p
+
+        def setDocName(self, _v: str) -> None:
+            pass
+
+    class _FakeQTextDocument:
+        def setDefaultFont(self, _f: Any) -> None:
+            pass
+
+        def setHtml(self, _h: str) -> None:
+            pass
+
+        def print_(self, printer: _FakeQPrinter) -> None:
+            Path(printer.path).write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    fake_qt = SimpleNamespace(
+        QPrinter=_FakeQPrinter,
+        QTextDocument=_FakeQTextDocument,
+        QFont=lambda *_a: None,
+    )
+    monkeypatch.setitem(sys.modules, "qt", fake_qt)
+    monkeypatch.setattr("ivn.atomic_io.time.sleep", lambda _s: None)
+
+    real_replace = os.replace
+    draft_attempts = 0
+
+    def flaky_draft(src: Any, dst: Any) -> None:
+        nonlocal draft_attempts
+        draft_attempts += 1
+        if draft_attempts < 3:
+            raise _make_winerror(32, f"locked {dst}")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_draft)
+    draft_out = pdir / "report_real_lower_DRAFT.pdf"
+    shell_logic._render_draft_pdf([{"title": "T", "items": [{"label": "K", "value": "V"}]}], "IVN-1", draft_out)
+    assert draft_attempts == 3 and draft_out.read_bytes().startswith(b"%PDF-")
+
+    # Permanent WinError 32 in _render_draft_pdf must NOT leak patient folder!
+    monkeypatch.setattr(os, "replace", Mock(side_effect=_make_winerror(32, f"locked {draft_out}")))
+    with pytest.raises(wg.WorkflowGateError) as err_draft:
+        shell_logic._render_draft_pdf([{"title": "T", "items": []}], "IVN-1", draft_out)
+    assert "Nguyễn Văn A" not in str(err_draft.value)
+    assert "1980" not in str(err_draft.value)
+    assert str(tmp_path) not in str(err_draft.value)
+
+    # 3. report_pdf: is_dir() on patient folder & mkstemp PermissionError must NOT leak patient name!
+    with pytest.raises(report_pdf.ReportPDFError) as err_isdir:
+        report_pdf.render_sections_pdf([{"title": "T", "items": []}], "IVN-1", pdir)
+    assert "Nguyễn Văn A" not in str(err_isdir.value)
+    assert "1980" not in str(err_isdir.value)
+
+    monkeypatch.setattr(
+        report_pdf.tempfile,
+        "mkstemp",
+        Mock(side_effect=PermissionError(errno.EACCES, f"denied {pdir}/.tmp.pdf")),
+    )
+    for fn in (report_pdf.render_sections_pdf, report_pdf._render_sections_pdf_pure_python):
+        with pytest.raises(report_pdf.ReportPDFError) as err_mkstemp:
+            fn([{"title": "T", "items": []}], "IVN-1", pdir / "out.pdf")
+        assert "Nguyễn Văn A" not in str(err_mkstemp.value)
+        assert "1980" not in str(err_mkstemp.value)
+        assert str(tmp_path) not in str(err_mkstemp.value)
+
+    # 4. real_sample.load_real_bundle hash/manifest errors must NOT leak patient folder!
+    bdir = pdir / "case_bundle"
+    _make_bundle(bdir, _make_volume())
+    (bdir / "arrays.npz").write_bytes(b"tampered")
+    with pytest.raises(rs.RealSampleError, match="sha256") as err_bundle:
+        rs.load_real_bundle(bdir)
+    assert "Nguyễn Văn A" not in str(err_bundle.value)
+    assert "1980" not in str(err_bundle.value)
+    assert str(tmp_path) not in str(err_bundle.value)
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V259 P2-1: Shared POSIX pgroup kills nnUNetv2_predict even when python-real hangs
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX multi-level process-group test")
+def test_audit_v259_p2_1_stuck_python_real_kills_nnunet_descendant_via_shared_pgroup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slicer_home = tmp_path / "slicer"
+    bin_dir = slicer_home / "bin"
+    bin_dir.mkdir(parents=True)
+    pyreal_pid_file = tmp_path / "pyreal.pid"
+    nnunet_pid_file = tmp_path / "nnunet.pid"
+    worker_pid_file = tmp_path / "worker.pid"
+
+    # Fake nnUNetv2_predict spawns a SIGTERM-ignoring worker grandchild and sleeps.
+    fake_nnunet = _make_posix_exec_script(tmp_path / "fake_nnunet", _SPAWN_GRANDCHILD_SCRIPT)
+
+    # Fake python-real runs seg_runner._run_managed_subprocess (which honors IVN_IN_ISOLATED_PGROUP=1)
+    # and intentionally NEVER reads stop_file (simulating hung python-real!).
+    hung_pyreal_body = f"""
+import os, sys
+from pathlib import Path
+sys.path.insert(0, {str(_REPO_ROOT)!r})
+from ivn import seg_runner
+Path({str(pyreal_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+seg_runner._run_managed_subprocess(
+    [{str(fake_nnunet)!r}],
+    dict(os.environ),
+    timeout_seconds=60.0,
+    exe_label="fake_nnunet",
+    cancel_requested=None,
+)
+"""
+    _make_posix_exec_script(bin_dir / "python-real", hung_pyreal_body)
+
+    monkeypatch.setenv("SLICER_HOME", str(slicer_home))
+    monkeypatch.setenv("IVN_TEST_CHILD_PID", str(nnunet_pid_file))
+    monkeypatch.setenv("IVN_TEST_GRAND_PID", str(worker_pid_file))
+    monkeypatch.setenv("IVN_TEST_IGNORE_TERM", "1")
+    monkeypatch.setattr(rseg, "_segmentator_paths", lambda _h: {"exe": fake_nnunet, "results": tmp_path / "r"})
+
+    cancel_flag = Event()
+
+    def _cancel_after_3_levels_alive() -> bool:
+        if worker_pid_file.is_file() and worker_pid_file.read_text(encoding="utf-8").strip():
+            cancel_flag.set()
+        return cancel_flag.is_set()
+
+    t0 = time.monotonic()
+    with pytest.raises(seg_runner.SegmentationCancelled):
+        clinic_mod._run_segmentator("clinic_lower_" + "b" * 32, tmp_path, _cancel_after_3_levels_alive)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 3.0, f"Stuck python-real tree kill took {elapsed:.2f}s"
+
+    for label, pfile in (("pyreal", pyreal_pid_file), ("nnunet", nnunet_pid_file), ("worker", worker_pid_file)):
+        pid = int(pfile.read_text(encoding="utf-8").strip())
+        assert _wait_pid_dead(pid), f"{label} PID {pid} survived!"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descendant kill test inside shared pgroup")
+def test_audit_v259_p2_1_normal_cancel_in_isolated_pgroup_kills_descendants_not_self(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child_pid_file = tmp_path / "iso_child.pid"
+    grand_pid_file = tmp_path / "iso_grand.pid"
+    wrapper = _make_posix_exec_script(tmp_path / "fake_nnunet_iso", _SPAWN_GRANDCHILD_SCRIPT)
+    monkeypatch.setenv("IVN_IN_ISOLATED_PGROUP", "1")
+    monkeypatch.setenv("IVN_TEST_CHILD_PID", str(child_pid_file))
+    monkeypatch.setenv("IVN_TEST_GRAND_PID", str(grand_pid_file))
+    monkeypatch.setenv("IVN_TEST_IGNORE_TERM", "1")
+
+    cancel_flag = Event()
+
+    def _trip() -> bool:
+        if grand_pid_file.is_file() and grand_pid_file.read_text(encoding="utf-8").strip():
+            cancel_flag.set()
+        return cancel_flag.is_set()
+
+    with pytest.raises(seg_runner.SegmentationCancelled):
+        seg_runner._run_managed_subprocess(
+            [str(wrapper)],
+            dict(os.environ),
+            timeout_seconds=30.0,
+            exe_label="fake_nnunet_iso",
+            cancel_requested=_trip,
+        )
+    # Current test process survived, and BOTH child & SIGTERM-ignoring grandchild are dead!
+    assert _wait_pid_dead(int(child_pid_file.read_text(encoding="utf-8").strip()))
+    assert _wait_pid_dead(int(grand_pid_file.read_text(encoding="utf-8").strip()))
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V259 P2-2: _write_cache_atomic rolls back npz_path when meta_path replace fails
+# ---------------------------------------------------------------------------
+def test_audit_v259_p2_2_cache_write_rolls_back_npz_when_meta_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vol = _make_volume("IVN-V259-CACHE-ROLLBACK")
+    raw = np.zeros(vol.data.shape, dtype=np.uint8)
+    raw[1:3, 1:3, 1:3] = 2
+    cache_dir = tmp_path / "seg_cache"
+    cfg = seg_runner.SegRunnerConfig(device="cpu", backend="nnunet_cli", cache_dir=cache_dir, model_version="v1")
+
+    real_replace = os.replace
+    monkeypatch.setattr("ivn.atomic_io.time.sleep", lambda _s: None)
+
+    def fail_meta_only(src: Any, dst: Any) -> None:
+        if str(dst).endswith(".meta.json"):
+            raise _make_winerror(32, "meta locked")
+        real_replace(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", fail_meta_only)
+        with pytest.raises(seg_runner.SegmentationError, match="atomically"):
+            seg_runner.run_segmentation(vol, cfg, runner_fn=lambda v, d, c: raw.copy())
+
+    # No orphan .npz or .tmp/.bak files left behind -> next run succeeds cleanly!
+    assert list(cache_dir.glob("*.npz")) == []
+    assert list(cache_dir.glob("*.meta.json")) == []
+    assert list(cache_dir.glob("*.tmp")) == []
+    assert list(cache_dir.glob("*.bak")) == []
+
+    res_next = seg_runner.run_segmentation(vol, cfg, runner_fn=lambda v, d, c: raw.copy())
+    assert res_next.from_cache is False
+    res_hit = seg_runner.run_segmentation(vol, cfg, runner_fn=lambda v, d, c: (_ for _ in ()).throw(AssertionError()))
+    assert res_hit.from_cache is True
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V259 P2-3: windows_smoke_bundle & launcher sync
+# ---------------------------------------------------------------------------
+def test_audit_v259_p2_3_smoke_bundle_and_launcher_env_sync(tmp_path: Path) -> None:
+    from scripts import windows_smoke_bundle as smoke_bundle
+    from ImplantVNLib.logic import launcher as launcher_mod
+
+    assert smoke_bundle.PREFLIGHT_SUBPROCESS_TIMEOUT_SECONDS >= 330
+    assert smoke_bundle.PREFLIGHT_SUBPROCESS_TIMEOUT_SECONDS > preflight_mod.SLICER_PROBE_TIMEOUT_SECONDS
+
+    safe = smoke_bundle._sanitize_preflight_payload({
+        "ok": True,
+        "device": "cpu",
+        "seg_device": "cuda",
+        "probe_status": "timeout",
+        "slicer_timed_out": True,
+    })
+    assert safe["seg_device"] == "cuda"
+    assert safe["probe_status"] == "timeout"
+    assert safe["slicer_timed_out"] is True
+
+    bad = smoke_bundle._sanitize_preflight_payload({
+        "seg_device": "BN Nguyễn Văn A",
+        "probe_status": "/Users/patient/secret",
+    })
+    assert bad["seg_device"] == "unknown"
+    assert bad["probe_status"] == "unknown"
+
+    env_out = launcher_mod.build_environment(
+        tmp_path,
+        {
+            "PATH": "x",
+            "pythonhome": "/bad/lower",
+            "PythonPath": "/bad/mixed",
+            "PYTHONNOUSERSITE": "1",
+            "pythonnousersite": "1",
+            "KEEP": "ok",
+        },
+        platform="win32",
+    )
+    for k in ("PYTHONHOME", "pythonhome", "PYTHONPATH", "PythonPath", "PYTHONNOUSERSITE", "pythonnousersite"):
+        assert k not in env_out
+    assert env_out["KEEP"] == "ok" and env_out["PYTHONUTF8"] == "1"

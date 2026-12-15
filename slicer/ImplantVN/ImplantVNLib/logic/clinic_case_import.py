@@ -206,7 +206,12 @@ def _run_segmentator(key, seg_home, cancel_requested):
         try:
             child = subprocess.Popen(
                 cmd,
-                env={**os.environ, "PYTHONPATH": os.pathsep.join(paths), "PYTHONUTF8": "1"},
+                env={
+                    **os.environ,
+                    "PYTHONPATH": os.pathsep.join(paths),
+                    "IVN_IN_ISOLATED_PGROUP": "1",
+                    "PYTHONUTF8": "1",
+                },
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 **extra_popen,
@@ -224,7 +229,7 @@ def _run_segmentator(key, seg_home, cancel_requested):
                             # Let the runner clean up temporary volumes and refuse publication.
                             stop.touch()
                             cancel_started = time.monotonic()
-                        elif cancel_started is not None and (time.monotonic() - cancel_started) >= 1.5:
+                        elif cancel_started is not None and (time.monotonic() - cancel_started) >= 0.8:
                             terminate_process_tree(proc)
                             break
                     try:

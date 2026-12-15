@@ -311,17 +311,17 @@ def load_real_bundle(bundle_dir: Path) -> RealSampleBundle:
         man = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
         hashes = man["sha256"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise RealSampleError(f"Bundle ca thật {root}: thiếu/hỏng manifest.json ({exc})") from exc
+        raise RealSampleError(f"Bundle ca thật: thiếu/hỏng manifest.json ({type(exc).__name__})") from exc
     if man.get("format") != BUNDLE_FORMAT:
-        raise RealSampleError(f"Bundle ca thật {root}: định dạng không hỗ trợ {man.get('format')!r}")
+        raise RealSampleError(f"Bundle ca thật: định dạng không hỗ trợ {man.get('format')!r}")
     for n in _FILES:
         f = root / n
         if n not in hashes or not f.is_file() or _sha256(f) != hashes[n]:
-            raise RealSampleError(f"Bundle ca thật {root}: thiếu hoặc sai sha256 ở {n}")
+            raise RealSampleError(f"Bundle ca thật: thiếu hoặc sai sha256 ở {n}")
     meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
     clinic = meta.get("data_kind") == CLINIC_DATA_KIND
     if not clinic and meta.get("data_kind") != REAL_DATA_KIND:
-        raise RealSampleError(f"Bundle ca thật {root}: data_kind không phải {REAL_DATA_KIND}")
+        raise RealSampleError(f"Bundle ca thật: data_kind không phải {REAL_DATA_KIND}")
     if clinic != bool(_CLINIC_KEY.fullmatch(meta["case_key"])):
         raise RealSampleError("Mã ca không khớp loại dữ liệu.")
     with np.load(root / "arrays.npz", allow_pickle=False) as npz:

@@ -101,23 +101,65 @@ def _safe_fields(data):
     return fields
 
 
-def _drain_stream(stream, bucket, max_bytes=65536):
+def _drain_stream(stream, bucket, *, head_bytes=16384, tail_bytes=65536, marker_lines=None):
+    """Drain *stream* to EOF keeping head+tail bytes and capturing _MARKER lines live."""
     if stream is None:
         return
-    total = 0
+    head = bytearray()
+    tail = bytearray()
+    dropped = False
+    marker_bytes = _MARKER.encode("utf-8") if marker_lines is not None else None
+    pending = b""
     try:
         while True:
             chunk = stream.read(4096)
             if not chunk:
                 break
             raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else bytes(chunk)
-            if total < max_bytes:
-                keep = raw[: max_bytes - total]
-                bucket.append(keep)
-                total += len(keep)
+            if marker_bytes is not None:
+                data = pending + raw
+                lines = data.splitlines(keepends=True)
+                if lines and not lines[-1].endswith((b"\n", b"\r")):
+                    pending = lines.pop()
+                    if len(pending) > 65536:
+                        pending = pending[-65536:]
+                else:
+                    pending = b""
+                for raw_line in lines:
+                    stripped = raw_line.rstrip(b"\r\n")
+                    if stripped.startswith(marker_bytes):
+                        marker_lines.append(stripped.decode("utf-8", errors="replace"))
+            if len(head) < head_bytes:
+                need = head_bytes - len(head)
+                head.extend(raw[:need])
+                rest = raw[need:]
+            else:
+                rest = raw
+            if rest and tail_bytes > 0:
+                if len(rest) >= tail_bytes:
+                    if tail or len(rest) > tail_bytes:
+                        dropped = True
+                    tail = bytearray(rest[-tail_bytes:])
+                else:
+                    tail.extend(rest)
+                    if len(tail) > tail_bytes:
+                        dropped = True
+                        del tail[:-tail_bytes]
+            elif rest:
+                dropped = True
+        if marker_bytes is not None and pending:
+            stripped = pending.rstrip(b"\r\n")
+            if stripped.startswith(marker_bytes):
+                marker_lines.append(stripped.decode("utf-8", errors="replace"))
     except (OSError, ValueError):
         pass
     finally:
+        if head:
+            bucket.append(bytes(head))
+        if dropped and tail:
+            bucket.append(b"\n")
+        if tail:
+            bucket.append(bytes(tail))
         try:
             stream.close()
         except OSError:
@@ -209,7 +251,13 @@ def _query_slicer(exe, env, *, timeout=None):
     )
     out_chunks = []
     err_chunks = []
-    t_out = threading.Thread(target=_drain_stream, args=(getattr(proc, "stdout", None), out_chunks), daemon=True)
+    marker_lines = []
+    t_out = threading.Thread(
+        target=_drain_stream,
+        args=(getattr(proc, "stdout", None), out_chunks),
+        kwargs={"marker_lines": marker_lines},
+        daemon=True,
+    )
     t_err = threading.Thread(target=_drain_stream, args=(getattr(proc, "stderr", None), err_chunks), daemon=True)
     t_out.start()
     t_err.start()
@@ -233,6 +281,10 @@ def _query_slicer(exe, env, *, timeout=None):
                     pass
     if rc != 0:
         raise subprocess.CalledProcessError(rc, command)
+    for line in marker_lines:
+        data = json.loads(line[len(_MARKER):])
+        if isinstance(data, dict):
+            return data
     stdout_text = b"".join(out_chunks).decode("utf-8", errors="replace")
     for line in stdout_text.splitlines():
         if line.startswith(_MARKER):
