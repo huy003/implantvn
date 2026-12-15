@@ -1,0 +1,444 @@
+"""Wave 7 — V2-58: Adversarial geometric regression tests for ivn/guide_pipeline.py (G-1..G-7).
+
+Covers all 7 findings (2 P0 + 3 P1 + 2 P2) from the Round 2 Deep Geometric Audit:
+- G-1 (P0): occlusal_axis anterior/proclined segment PCA axis swap (no 90 deg flip to labio-palatal),
+  area-weighted Stokes normal integral (SO(3)-covariant), SE(3) invariance (||t|| = 1000 mm),
+  and strict per-implant orientation checking.
+- G-2 (P0): bone_crest_height fail-closed on zero/singular/reflected/non-homogeneous affines,
+  exact voxel-cylinder intersection on anisotropic XY grids, and SE(3) invariance.
+- G-3 (P1): _basis(up) singularity-free across all of S^2 (including up=[0,+-1,0]) and exact
+  SE(3) equivalence of crop_cap_height (no 1.456 mm silent drop).
+- G-4 (P1): site_from_pose and find_arch_site prevent >360 deg wrap and always emit simple polygons.
+- G-5 (P1): AutoWindows supports BSR implant_fdi + ToothLandmarks.frame_lps without DeprecationWarning
+  and passes +up = -check.direction (not inverted -up) into auto_window_specs.
+- G-6 (P2): _basis(up) is strictly right-handed (det=+1) and band_half_width_mm <= 0 / negative
+  arch_margin_mm / non-positive implant_diameter_mm fail closed with GuidePipelineError.
+- G-7 (P2): NaN/Inf platform_lps raises GuidePipelineError (never raw ValueError) and
+  run_guide_from_pose rejects saved_input with catalog_review=None explicitly.
+"""
+from __future__ import annotations
+
+import math
+import warnings
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation
+
+from ivn import guide_pipeline as gp, guide_window as gw, ios_close
+from ivn.decision.model import ImplantPlan
+from ivn.guide import SleeveSpec
+from ivn.guide_body import _validate_polygon
+from tests.test_guide_pipeline import guide_inputs  # noqa: F401 - pytest fixture
+
+
+def _make_box(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float):
+    v = np.array([
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ], dtype=np.float64)
+    f = np.array([
+        [0, 2, 1], [0, 3, 2],  # -z
+        [4, 5, 6], [4, 6, 7],  # +z
+        [0, 1, 5], [0, 5, 4],  # -y
+        [2, 3, 7], [2, 7, 6],  # +y
+        [0, 4, 7], [0, 7, 3],  # -x
+        [1, 2, 6], [1, 6, 5],  # +x
+    ], dtype=np.int64)
+    return v, f
+
+
+def _proclined_anterior_segment(tilt_deg: float = 32.0, jaw: str = "upper", seed: int = 42):
+    """4 anterior teeth slab: MD=30mm, SI height=22mm, BL thickness=7.5mm (smallest PCA axis!)."""
+    rng = np.random.default_rng(seed)
+    th = math.radians(tilt_deg)
+    if jaw == "upper":
+        up_true = np.array([0.0, -math.sin(th), -math.cos(th)], dtype=np.float64)
+        bl_axis = np.array([0.0, math.cos(th), -math.sin(th)], dtype=np.float64)
+    else:
+        up_true = np.array([0.0, -math.sin(th), math.cos(th)], dtype=np.float64)
+        bl_axis = np.array([0.0, math.cos(th), math.sin(th)], dtype=np.float64)
+    md_axis = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    u = rng.uniform(-15.0, 15.0, 2000)
+    v = rng.uniform(-3.75, 3.75, 2000)
+    w = rng.uniform(-11.0, 11.0, 2000)
+    pts = u[:, None] * md_axis + v[:, None] * bl_axis + w[:, None] * up_true
+    return pts, up_true
+
+
+def _curved_anterior_arch(tilt_deg: float = 20.0, jaw: str = "upper", seed: int = 17):
+    """Curved anterior 6-tooth arc (radius 24 mm, +-38 deg, height 20 mm, BL 7 mm)."""
+    rng = np.random.default_rng(seed)
+    th = np.radians(rng.uniform(-38.0, 38.0, 2400))
+    rr = 24.0 + rng.uniform(-3.5, 3.5, len(th))
+    z = rng.uniform(-10.0, 10.0, len(th))
+    pts = np.column_stack([rr * np.sin(th), -rr * np.cos(th), z])
+    sign = -1.0 if jaw == "upper" else 1.0
+    ang = math.radians(tilt_deg) if jaw == "lower" else -math.radians(tilt_deg)
+    rx = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, math.cos(ang), -math.sin(ang)],
+        [0.0, math.sin(ang), math.cos(ang)],
+    ], dtype=np.float64)
+    return pts @ rx.T, rx @ np.array([0.0, 0.0, sign], dtype=np.float64)
+
+
+# --------------------------------------------------------------------------- G-1 (P0)
+
+
+@pytest.mark.parametrize("jaw,tilt_deg", [("upper", 32.0), ("upper", 22.0), ("lower", 25.0), ("lower", 34.0)])
+def test_g1_anterior_proclined_segment_does_not_swap_pca_axis(jaw, tilt_deg):
+    pts, up_true = _proclined_anterior_segment(tilt_deg=tilt_deg, jaw=jaw)
+    up_est = gp.occlusal_axis(pts, jaw)
+    ang_err = math.degrees(math.acos(np.clip(float(up_est @ up_true), -1.0, 1.0)))
+    assert ang_err < 5.0, f"expected true occlusal axis, got angular error {ang_err:.2f} deg"
+
+    # Exact Round-2 GP-1 counterexample check for maxillary anterior segment.
+    if jaw == "upper" and tilt_deg == 32.0:
+        tilt_pal = math.radians(38.0)
+        imp_valid = np.array([0.0, math.sin(tilt_pal), math.cos(tilt_pal)])
+        imp_inverted = np.array([0.0, -math.sqrt(1.0 - 0.15**2), 0.15])
+        assert float(imp_valid @ up_true) < -0.95
+        assert float(imp_inverted @ up_true) > 0.35
+        chk_valid = gp.check_jaw_orientation("upper", [imp_valid], teeth_points_lps=pts)
+        chk_inv = gp.check_jaw_orientation("upper", [imp_inverted], teeth_points_lps=pts)
+        assert chk_valid.status == "CONSISTENT" and not chk_valid.warning
+        assert chk_inv.status == "WARNING" and chk_inv.warning
+
+
+@pytest.mark.parametrize("jaw", ["upper", "lower"])
+def test_g1_curved_anterior_segment_and_single_tooth_height_dominant(jaw):
+    pts_arc, up_arc = _curved_anterior_arch(tilt_deg=20.0, jaw=jaw)
+    est_arc = gp.occlusal_axis(pts_arc, jaw)
+    assert math.degrees(math.acos(np.clip(float(est_arc @ up_arc), -1.0, 1.0))) < 5.0
+
+    # Single narrow incisor where SI height (22 mm) is the LARGEST PCA variance (eig[2]).
+    rng = np.random.default_rng(9)
+    single = np.column_stack([
+        rng.uniform(-4.0, 4.0, 1500),
+        rng.uniform(-3.0, 3.0, 1500),
+        rng.uniform(-11.0, 11.0, 1500),
+    ])
+    est_single = gp.occlusal_axis(single, jaw)
+    expect = np.array([0.0, 0.0, -1.0 if jaw == "upper" else 1.0])
+    assert float(est_single @ expect) > math.cos(math.radians(3.0))
+
+
+def test_g1_open_mesh_stokes_area_normal_and_se3_invariance_1000mm():
+    # Open lower-jaw-like box (missing -z bottom face -> outward area integral points strictly +Z).
+    v, f = _make_box(-15.0, 15.0, -4.0, 4.0, -10.0, 10.0)
+    f_open = f[2:]  # remove -z bottom cap; top +z cap (30*8=240 mm^2) gives exact Stokes normal +Z
+    n0 = gp.occlusal_axis(v, "lower", faces=f_open)
+    np.testing.assert_allclose(n0, [0.0, 0.0, 1.0], atol=1e-12)
+
+    rng = np.random.default_rng(2026)
+    for _ in range(8):
+        rot = Rotation.random(random_state=rng).as_matrix()
+        t = rng.normal(size=3)
+        t = t / np.linalg.norm(t) * 1000.0
+        v_se3 = v @ rot.T + t
+        n_se3 = gp.occlusal_axis(v_se3, "lower", faces=f_open)
+        np.testing.assert_allclose(n_se3, rot @ n0, atol=1e-12)
+
+    # Point-cloud SE(3) invariance (||t|| = 1000 mm + arbitrary SO(3) rotation with reference_up_lps).
+    pts, _ = _proclined_anterior_segment(tilt_deg=32.0, jaw="upper")
+    base = gp.occlusal_axis(pts, "upper")
+    rot = Rotation.from_euler("xyz", [47.0, -63.0, 128.0], degrees=True).as_matrix()
+    t1000 = np.array([600.0, -500.0, 624.49979984])
+    assert np.linalg.norm(t1000) == pytest.approx(1000.0, rel=1e-6)
+    shifted_only = gp.occlusal_axis(pts + t1000, "upper")
+    np.testing.assert_allclose(shifted_only, base, atol=1e-11)
+    rotated = gp.occlusal_axis(pts @ rot.T + t1000, "upper", reference_up_lps=rot @ np.array([0.0, 0.0, -1.0]))
+    np.testing.assert_allclose(rotated, rot @ base, atol=1e-11)
+
+
+def test_g1_ambiguous_45deg_and_degenerate_clouds_fail_closed():
+    # 45 deg tilted 3D slab: labio-palatal and occlusal axes tie at cos(45)=sin(45) -> fail closed.
+    pts_45, _ = _proclined_anterior_segment(tilt_deg=45.0, jaw="upper")
+    with pytest.raises(gp.GuidePipelineError):
+        gp.occlusal_axis(pts_45, "upper")
+
+    # Exact symmetric cube grid (all 3 eigenvalues identical) -> fail closed.
+    g = np.linspace(-5.0, 5.0, 11)
+    X, Y, Z = np.meshgrid(g, g, g, indexing="ij")
+    cube = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
+    with pytest.raises(gp.GuidePipelineError):
+        gp.occlusal_axis(cube, "lower")
+
+
+def test_g1_strict_per_implant_catches_minority_reversed_implant():
+    v_box, f_box = _make_box(-20.0, 20.0, -20.0, 20.0, -10.0, 0.0)
+    f_open = f_box[2:]
+    chk3 = gp.check_jaw_orientation(
+        "lower", [[0, 0, -1], [0, 0, -1], [0, 0, 1]],
+        model_vertices_lps=v_box, model_faces=f_open, strict_per_implant=True,
+    )
+    chk4 = gp.check_jaw_orientation(
+        "lower", [[0, 0, -1], [0, 0, -1], [0, 0, -1], [0, 0, 1]],
+        strict_per_implant=True,
+    )
+    assert chk3.status == "WARNING" and chk3.warning
+    assert chk4.status == "WARNING" and chk4.warning
+    # All-valid lower implants pass strict_per_implant=True.
+    chk_ok = gp.check_jaw_orientation(
+        "lower", [[0, 0, -1], [0, 0, -1], [0, 0, -1]], strict_per_implant=True,
+    )
+    assert chk_ok.status == "CONSISTENT" and not chk_ok.warning
+
+
+# --------------------------------------------------------------------------- G-2 (P0)
+
+
+@pytest.mark.parametrize("bad_affine", [
+    np.zeros((4, 4)),
+    np.diag([0.0, 0.0, 0.0, 1.0]),
+    np.diag([1.0, 1.0, 0.0, 1.0]),
+    np.diag([-1.0, 1.0, 1.0, 1.0]),
+    np.diag([-0.2, 0.2, 0.2, 1.0]),
+    np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [9.0, 8.0, 7.0, 1.0]]),
+    np.array([[np.nan, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+])
+def test_g2_bone_crest_height_rejects_degenerate_and_mirrored_affines(bad_affine):
+    mask = np.zeros((10, 10, 10), dtype=bool)
+    mask[4, 5, 5] = True
+    poly = np.array([[-5.0, -5.0, 0.0], [5.0, -5.0, 0.0], [5.0, 5.0, 0.0], [-5.0, 5.0, 0.0]])
+    site = gp.ArchSite(np.zeros(3), np.array([0.0, 0.0, 1.0]), 0.0, 20.0, 5.0, poly)
+    with pytest.raises(gp.GuidePipelineError):
+        gp.bone_crest_height(mask, bad_affine, site, window_mm=2.0)
+
+
+def test_g2_bone_crest_height_anisotropic_solid_bone_and_se3_invariance():
+    # Exact Round-2 GP-5 anisotropic counterexample: 2.0x2.0x0.2 mm solid bone, site at (1, 1, 0), window=1.3 mm.
+    mask_dense = np.ones((10, 4, 4), dtype=bool)
+    aff = np.array([
+        [2.0, 0.0, 0.0, -2.0],
+        [0.0, 2.0, 0.0, -2.0],
+        [0.0, 0.0, 0.2, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    poly = np.array([[-5.0, -5.0, 0.0], [5.0, -5.0, 0.0], [5.0, 5.0, 0.0], [-5.0, 5.0, 0.0]])
+    site = gp.ArchSite(np.array([1.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]), 0.0, 20.0, 5.0, poly)
+    h_center = gp.bone_crest_height(mask_dense, aff, site, window_mm=1.3)
+    assert h_center == pytest.approx(1.8, abs=1e-12)
+    h_upper = gp.bone_crest_height(mask_dense, aff, site, window_mm=1.3, include_voxel_half_extent=True)
+    assert h_upper == pytest.approx(1.9, abs=1e-12)
+
+    # Thick-slice Z=2.0 mm half-extent test: center vs conservative surface crest.
+    aff_thick_z = np.array([
+        [0.2, 0.0, 0.0, 0.0],
+        [0.0, 0.2, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    site_z = gp.ArchSite(np.array([0.4, 0.4, 0.0]), np.array([0.0, 0.0, 1.0]), 0.0, 20.0, 5.0, poly)
+    assert gp.bone_crest_height(mask_dense, aff_thick_z, site_z, window_mm=1.0) == pytest.approx(18.0, abs=1e-12)
+    assert gp.bone_crest_height(mask_dense, aff_thick_z, site_z, window_mm=1.0, include_voxel_half_extent=True) == pytest.approx(19.0, abs=1e-12)
+
+    # SE(3) invariance (arbitrary SO(3) rotation + ||t|| = 1000 mm) on anisotropic bone.
+    rot = Rotation.from_euler("xyz", [37.0, -52.0, 114.0], degrees=True).as_matrix()
+    t1000 = np.array([-500.0, 700.0, -509.90195136])
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = rot, t1000
+    aff_se3 = T @ aff
+    site_se3 = gp.ArchSite(
+        center_lps=rot @ site.center_lps + t1000,
+        up_lps=rot @ site.up_lps,
+        theta_deg=0.0, radius_mm=20.0, gap_width_mm=5.0,
+        footprint_points_lps=poly @ rot.T + t1000,
+    )
+    h_se3 = gp.bone_crest_height(mask_dense, aff_se3, site_se3, window_mm=1.3)
+    assert h_se3 == pytest.approx(h_center, abs=1e-11)
+    h_se3_upper = gp.bone_crest_height(mask_dense, aff_se3, site_se3, window_mm=1.3, include_voxel_half_extent=True)
+    assert h_se3_upper == pytest.approx(h_upper, abs=1e-11)
+
+    for bad_w in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(gp.GuidePipelineError):
+            gp.bone_crest_height(mask_dense, aff, site, window_mm=bad_w)
+
+
+# --------------------------------------------------------------------------- G-3 (P1) & G-6 (P2)
+
+
+def test_g3_g6_basis_singularity_free_right_handed_and_crop_cap_height_se3():
+    cardinals = [
+        [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0], [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+        [0.0, -math.cos(1e-8), math.sin(1e-8)],
+    ]
+    rng = np.random.default_rng(58)
+    random_dirs = rng.normal(size=(32, 3))
+    random_dirs /= np.linalg.norm(random_dirs, axis=1, keepdims=True)
+    for vec in [*cardinals, *random_dirs]:
+        u = np.asarray(vec, dtype=np.float64)
+        u /= np.linalg.norm(u)
+        e1, e2 = gp._basis(u)
+        assert np.all(np.isfinite(e1)) and np.all(np.isfinite(e2))
+        assert np.linalg.norm(e1) == pytest.approx(1.0, abs=1e-12)
+        assert np.linalg.norm(e2) == pytest.approx(1.0, abs=1e-12)
+        assert abs(float(e1 @ u)) < 1e-12 and abs(float(e2 @ u)) < 1e-12 and abs(float(e1 @ e2)) < 1e-12
+        det = float(np.linalg.det(np.column_stack([e1, e2, u])))
+        assert det == pytest.approx(1.0, abs=1e-12)
+
+    # Exact Round-2 GP-3 counterexample: crop_cap_height at up=[0,-1,0] vs rotated up=[0,0,1] + SE(3) ||t||=1000.
+    u_y = np.array([0.0, -1.0, 0.0])
+    poly = np.array([[-5.0, 0.0, -5.0], [5.0, 0.0, -5.0], [5.0, 0.0, 5.0], [-5.0, 0.0, 5.0]])
+    site = gp.ArchSite(np.zeros(3), u_y, 0.0, 15.0, 5.0, poly)
+    ang = math.radians(20.0)
+    n_plane = np.array([0.0, -math.cos(ang), math.sin(ang)])
+    v_dummy = np.array([
+        [-4.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        [0.0, -2.0 * math.cos(ang), 2.0 * math.sin(ang)],
+        [0.0, 2.0 * math.cos(ang), -2.0 * math.sin(ang)],
+    ], dtype=np.float64)
+    f_dummy = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]], dtype=np.int64)
+    roi = ios_close.CropROI(up_lps=tuple(n_plane), depth_mm=2.0)
+    closed_v = np.vstack([v_dummy, [[0.0, -4.0 * math.tan(ang), -4.0]]])
+
+    cap_y = gp.crop_cap_height(site, roi, v_dummy, f_dummy, closed_vertices_lps=closed_v)
+    expect = 4.0 * math.tan(ang)
+    assert cap_y == pytest.approx(expect, abs=1e-12)
+
+    r90 = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+    t1000 = np.array([600.0, -800.0, 0.0])
+    site_rot = gp.ArchSite(t1000, r90 @ u_y, 0.0, 15.0, 5.0, poly @ r90.T + t1000)
+    roi_rot = ios_close.CropROI(up_lps=tuple(r90 @ n_plane), depth_mm=2.0)
+    cap_rot = gp.crop_cap_height(site_rot, roi_rot, v_dummy @ r90.T + t1000, f_dummy,
+                                 closed_vertices_lps=closed_v @ r90.T + t1000)
+    assert cap_y == pytest.approx(cap_rot, abs=1e-12)
+
+
+# --------------------------------------------------------------------------- G-4 (P1), G-6 (P2), G-7 (P2)
+
+
+def test_g4_g6_g7_site_from_pose_and_find_arch_site_simple_ccw_and_fail_closed():
+    rng = np.random.default_rng(7)
+    ang = rng.uniform(-2.2, 2.2, 2000)
+    rad = rng.uniform(18.0, 22.0, 2000)
+    teeth = np.column_stack([rad * np.sin(ang), -rad * np.cos(ang), rng.uniform(-3.0, 3.0, 2000)])
+    prm = gp.default_arch_site_params()
+
+    # G-4: r_g=5.5 mm, implant_diameter=5.0, arch_margin=16.0 -> would sweep 385 deg without clamp.
+    prm_wide = replace(prm, implant_diameter_mm=5.0, arch_margin_mm=16.0)
+    plat_near = teeth.mean(axis=0) + np.array([0.0, -5.5, 0.0])
+    site = gp.site_from_pose(teeth, prm_wide, [0.0, 0.0, 1.0], plat_near)
+    e1, e2 = gp._basis(site.up_lps)
+    uv = np.column_stack([(site.footprint_points_lps - site.center_lps) @ e1,
+                          (site.footprint_points_lps - site.center_lps) @ e2])
+    _validate_polygon(uv)
+    signed_area = 0.5 * float(np.sum(uv[:, 0] * np.roll(uv[:, 1], -1) - np.roll(uv[:, 0], -1) * uv[:, 1]))
+    assert signed_area > 0.0
+
+    # G-4 on find_arch_site with huge arch_margin_mm (would also wrap >360 deg).
+    keep = ~((np.degrees(ang) > 40.0) & (np.degrees(ang) < 55.0))
+    teeth_gap = teeth[keep]
+    prm_huge_margin = replace(prm, arch_margin_mm=120.0)
+    site_gap = gp.find_arch_site(teeth_gap, prm_huge_margin, [0.0, 0.0, 1.0])
+    uv_gap = np.column_stack([(site_gap.footprint_points_lps - site_gap.center_lps) @ e1,
+                              (site_gap.footprint_points_lps - site_gap.center_lps) @ e2])
+    _validate_polygon(uv_gap)
+    area_gap = 0.5 * float(np.sum(uv_gap[:, 0] * np.roll(uv_gap[:, 1], -1) - np.roll(uv_gap[:, 0], -1) * uv_gap[:, 1]))
+    assert area_gap > 0.0
+
+    # G-6: negative / zero / NaN band_half_width_mm, arch_margin_mm, implant_diameter_mm fail closed.
+    plat_ok = teeth.mean(axis=0) + np.array([0.0, -18.0, 0.0])
+    for bad_kw in (
+        {"band_half_width_mm": -4.0},
+        {"band_half_width_mm": 0.0},
+        {"band_half_width_mm": float("nan")},
+        {"arch_margin_mm": -1.0},
+        {"implant_diameter_mm": 0.0},
+        {"implant_diameter_mm": -3.0},
+        {"arc_step_deg": 0.0},
+    ):
+        with pytest.raises(gp.GuidePipelineError):
+            gp.site_from_pose(teeth, replace(prm, **bad_kw), [0.0, 0.0, 1.0], plat_ok)
+    with pytest.raises(gp.GuidePipelineError):
+        gp.find_arch_site(teeth_gap, replace(prm, band_half_width_mm=-4.0), [0.0, 0.0, 1.0])
+
+    # G-7: NaN / Inf platform_lps raises GuidePipelineError (never raw ValueError).
+    for bad_plat in ([float("nan"), 0.0, 0.0], [0.0, float("inf"), 0.0]):
+        with pytest.raises(gp.GuidePipelineError):
+            gp.site_from_pose(teeth, prm, [0.0, 0.0, 1.0], bad_plat)
+
+
+def test_g7_run_guide_from_pose_rejects_saved_input_without_catalog_review(tmp_path):
+    plan = ImplantPlan("standard", 4.0, 10.0, (0.0, -18.0, 0.0), (0.0, 0.0, -1.0), "none")
+    sleeve = gp.SleeveInput(plan, SleeveSpec(3.0, 8.0, 5.0, 2.0))
+    with pytest.raises(gp.GuidePipelineError, match="catalog_review"):
+        gp.run_guide_from_pose(
+            [], [],
+            platform_lps=plan.platform_lps, axis_lps=plan.axis_lps,
+            diameter_mm=4.0, length_mm=10.0,
+            teeth_points_lps=None, jaw="lower",
+            output_dir=tmp_path / "out",
+            saved_input=sleeve, catalog_review=None, kit=None,
+        )
+    assert not (tmp_path / "out").exists()
+
+
+# --------------------------------------------------------------------------- G-5 (P1)
+
+
+def test_g5_auto_windows_bsr_implant_fdi_frame_lps_and_positive_up_axis(guide_inputs):  # noqa: F811
+    vertices, faces, _, params = guide_inputs
+    params.pop("windows")
+
+    # 1. Non-framed tooth: check that AutoWindows passes up_axis_lps = +up = -check.direction
+    #    (upper jaw insertion = (0,0,+1) => occlusal +up = (0,0,-1), NOT inverted (0,0,+1)!),
+    #    and uses BSR implant_fdi with ZERO DeprecationWarning.
+    teeth_no_frame = (
+        gw.ToothLandmarks(16, (-1.1, 0.0, -1.1), (1.1, 0.0, -1.1)),
+        gw.ToothLandmarks(15, (1.5, 0.0, -1.1), (3.5, 0.0, -1.1)),
+        gw.ToothLandmarks(14, (4.0, 0.0, -1.1), (6.0, 0.0, -1.1)),
+        gw.ToothLandmarks(13, (6.5, 0.0, -1.1), (8.5, 0.0, -1.1)),
+    )
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        prepared = gp.run_guide_pipeline(
+            vertices, faces,
+            auto_windows=gp.AutoWindows(teeth_no_frame, implant_fdi=(13,)),
+            prepare_only=True,
+            **params,
+        )
+    dep_warnings = [w for w in rec if issubclass(w.category, DeprecationWarning)]
+    assert len(dep_warnings) == 0, f"unexpected DeprecationWarning: {dep_warnings}"
+    assert prepared.metadata["auto_windows"]["implant_fdi"] == (13,)
+    assert prepared.metadata["auto_windows"]["start_index"] is None
+    assert prepared.metadata["auto_windows"]["selected_fdi"] == (16,)
+    # Window matrix Y column must point along occlusal +up = -insertion = (0, 0, -1).
+    win_m = prepared.guide.windows[0].matrix_lps
+    np.testing.assert_allclose(win_m[:3, 0], [1.0, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(win_m[:3, 1], [0.0, 0.0, -1.0], atol=1e-12)
+    np.testing.assert_allclose(win_m[:3, 2], [0.0, 1.0, 0.0], atol=1e-12)
+
+    # 2. Framed tooth: BSR ToothLandmarks.frame_lps (BSP!0x140b53a30) is active via AutoWindows!
+    #    For tooth 16 (ordinal=2, not in group {3,4,11,12}), delta=1.5, c=1.0, size=(1.98, 7.25, 4.5):
+    #    local offset = (0, 1.5 - 3.625, 2.25 - 1.0) = (0, -2.125, +1.25).
+    #    Orient frame with local X=[1,0,0], Y=[0,0,-1] (+up), Z=[0,1,0] (det=+1) so window Y spans lid Z
+    #    and frame[:3,3] + frame[:3,:3] @ (0, -2.125, 1.25) lands at (0.0, 0.0, -1.1)!
+    frame = np.array([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, -1.25],
+        [0.0, -1.0, 0.0, -3.225],
+        [0.0, 0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    teeth_framed = (
+        gw.ToothLandmarks(16, (-1.1, 0.0, -1.1), (1.1, 0.0, -1.1), frame_lps=frame),
+        gw.ToothLandmarks(15, (1.5, 0.0, -1.1), (3.5, 0.0, -1.1)),
+        gw.ToothLandmarks(14, (4.0, 0.0, -1.1), (6.0, 0.0, -1.1)),
+        gw.ToothLandmarks(13, (6.5, 0.0, -1.1), (8.5, 0.0, -1.1)),
+    )
+    with warnings.catch_warnings(record=True) as rec2:
+        warnings.simplefilter("always")
+        prep_framed = gp.run_guide_pipeline(
+            vertices, faces,
+            auto_windows=gp.AutoWindows(teeth_framed, implant_fdi=(13,)),
+            prepare_only=True,
+            **params,
+        )
+    assert not [w for w in rec2 if issubclass(w.category, DeprecationWarning)]
+    assert prep_framed.metadata["auto_windows"]["bsr_placed_fdi"] == (16,)
+    np.testing.assert_allclose(prep_framed.guide.windows[0].matrix_lps[:3, 3], [0.0, 0.0, -1.1], atol=1e-12)

@@ -19,8 +19,8 @@ from ivn.guide import (
     DrillKitSpec, GuideError, LipHeight, SleevePlacement, SleeveSpec, check_catalog_guide, place_sleeve, resolve_sleeve,
 )
 from ivn.guide_body import (
-    DecimateSpec, FootprintSpec, HuggingContext, SleeveSeatSpec, WindowSpec, _winding_numbers, clear_sdf_cache,
-    default_opening_radius, min_rho_clipped, seat_spec_bsr,
+    DecimateSpec, FootprintSpec, GuideBodyError, HuggingContext, SleeveSeatSpec, WindowSpec, _validate_polygon,
+    _winding_numbers, clear_sdf_cache, default_opening_radius, min_rho_clipped, seat_spec_bsr,
 )
 from ivn.guide_window import (
     REVIEW_STATUS_DRAFT,
@@ -83,8 +83,16 @@ class InsertionSearch:
 
 @dataclass(frozen=True)
 class AutoWindows:
+    """Cấu hình tự sinh cửa sổ kiểm tra trong ``run_guide_pipeline``.
+
+    Đường chuẩn BSR (``BSP!0x140b532d0`` + ``0x140b51fb0`` + ``0x140b53a30``): truyền ``implant_fdi`` (kích hoạt
+    đặt hộp theo ``ToothLandmarks.frame_lps``, không phát ``DeprecationWarning``). ``start_index`` chỉ giữ cho
+    caller cũ chưa nối FDI implant.
+    """
+
     teeth: Sequence[ToothLandmarks]
-    start_index: int
+    start_index: Optional[int] = None
+    implant_fdi: Optional[Sequence[int]] = None
 
 
 @dataclass(frozen=True)
@@ -145,12 +153,18 @@ def _jaw_model_fraction(vertices: Any, faces: Any) -> float:
 
 def check_jaw_orientation(jaw: Optional[str], implant_axes_lps: Any, *,
                           teeth_points_lps: Any = None, model_jaw: Optional[str] = None,
-                          model_vertices_lps: Any = None, model_faces: Any = None) -> JawOrientationCheck:
-    """Compare the declared arch, PCA and platform-to-apex axes (or rigid local +Z poses).
+                          model_vertices_lps: Any = None, model_faces: Any = None,
+                          teeth_faces: Any = None,
+                          reference_up_lps: Optional[Sequence[float]] = None,
+                          strict_per_implant: bool = False) -> JawOrientationCheck:
+    """Compare the declared arch, occlusal axis and platform-to-apex axes (or rigid local +Z poses).
 
     EXE 140275540/140269860: strict z > 0.1, and the model breaks ties on
     the *closed* [0.3, 0.7] interval. These are observed orientation heuristics,
     never clinical limits or permission to reverse the declared jaw.
+    With ``strict_per_implant=True``, every implant axis must individually agree
+    with the declared jaw apical direction (``z > 0.1`` upper / ``z < -0.1`` lower,
+    or projected along ``-reference_up_lps`` when supplied).
     """
     try:
         label = insertion._norm_jaw(jaw)
@@ -186,8 +200,21 @@ def check_jaw_orientation(jaw: Optional[str], implant_axes_lps: Any, *,
         up = None
         conflict = ((label == "upper" and score < 0.3) or (label == "lower" and score > 0.7)
                     or (model_label is not None and model_label != label))
+        if strict_per_implant and len(axes):
+            if reference_up_lps is not None:
+                ref_u = _unit_vec3(reference_up_lps, "reference_up_lps")
+                if not np.all(axes @ (-ref_u) > 0.1):
+                    conflict = True
+            elif label == "upper":
+                if not np.all(axes[:, 2] > 0.1):
+                    conflict = True
+            else:
+                if not np.all(axes[:, 2] < -0.1):
+                    conflict = True
         if teeth_points_lps is not None:
-            normal = occlusal_axis(teeth_points_lps, label)
+            normal = occlusal_axis(
+                teeth_points_lps, label, faces=teeth_faces, reference_up_lps=reference_up_lps,
+            )
             up = tuple(float(x) for x in normal)
             # Occlusal up points away from every apex. A majority vote cannot
             # clear a single reversed or perpendicular implant.
@@ -637,11 +664,20 @@ def run_guide_pipeline(
         stage = "Dựng thân máng, cửa sổ và sleeve"
         generated = None
         if auto_windows is not None:
+            if not isinstance(auto_windows, AutoWindows):
+                raise GuidePipelineError("auto_windows phải là AutoWindows")
+            aw_implant_fdi = auto_windows.implant_fdi
+            aw_start_index = auto_windows.start_index
+            if aw_implant_fdi is None and aw_start_index is None and gingival_curve is not None:
+                aw_implant_fdi = (int(gingival_curve.site_fdi),)
+            # check.direction là hướng lắp (miệng -> mô = -up); trục hướng nhai là +up = -check.direction.
+            up_axis_lps = tuple(float(c) for c in -np.asarray(check.direction, dtype=np.float64))
             generated = auto_window_specs(
                 auto_windows.teeth, guide_thickness_mm=thickness_mm,
                 endo_thickness_mm=preset.value("guide.endo_thickness_mm"),
                 every_x_tooth=preset.value("guide.window.auto_every_x_tooth"),
-                start_index=auto_windows.start_index, up_axis_lps=check.direction,
+                implant_fdi=aw_implant_fdi, start_index=aw_start_index,
+                up_axis_lps=up_axis_lps, preset=preset,
             )
             windows = generated.windows
         def build(final_opening: bool):
@@ -771,32 +807,209 @@ def default_arch_site_params() -> ArchSiteParams:
     )
 
 
-def occlusal_axis(teeth_points_lps: Any, jaw: str) -> np.ndarray:
-    """Hướng nhai ``up`` (đơn vị, từ chân răng tới mặt nhai) = pháp tuyến mặt phẳng cung hàm (trục PCA nhỏ nhất của bề mặt răng
-    CBCT). Hàm dưới: ``up_z > 0``; hàm trên: ``up_z < 0`` (mặt nhai hướng xuống). Hướng lắp máng d = -up. ESTIMATED."""
-    P = np.asarray(teeth_points_lps, dtype=np.float64)
-    if P.ndim != 2 or P.shape[1] != 3 or len(P) < 1000 or not np.all(np.isfinite(P)):
-        raise GuidePipelineError("Điểm răng cần (N>=1000, 3) hữu hạn")
+def _unit_vec3(vec: Any, name: str) -> np.ndarray:
+    try:
+        arr = np.asarray(vec)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError(f"{name} phải là vector 3 số hữu hạn") from exc
+    if arr.dtype.kind not in "fiu":
+        raise GuidePipelineError(f"{name} phải là vector 3 số hữu hạn")
+    v = arr.astype(np.float64, copy=False).reshape(-1)
+    if v.shape != (3,) or not np.all(np.isfinite(v)):
+        raise GuidePipelineError(f"{name} phải là vector 3 số hữu hạn")
+    norm = float(np.linalg.norm(v))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise GuidePipelineError(f"{name} không được là vector 0")
+    return v / norm
+
+
+def _finite_scalar(value: Any, name: str, *, allow_zero: bool = False) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise GuidePipelineError(f"{name} phải là số hữu hạn")
+    v = float(value)
+    if not math.isfinite(v) or (v < 0.0 if allow_zero else v <= 0.0):
+        op = ">= 0" if allow_zero else "> 0"
+        raise GuidePipelineError(f"{name} phải hữu hạn và {op}")
+    return v
+
+
+def _validate_arch_site_geom(params: ArchSiteParams, *, need_implant_diameter: bool = False) -> Tuple[float, float, float]:
+    if not isinstance(params, ArchSiteParams):
+        raise GuidePipelineError("params phải là ArchSiteParams")
+    band_hw = _finite_scalar(params.band_half_width_mm, "band_half_width_mm", allow_zero=False)
+    margin = _finite_scalar(params.arch_margin_mm, "arch_margin_mm", allow_zero=True)
+    step = _finite_scalar(params.arc_step_deg, "arc_step_deg", allow_zero=False)
+    if step >= 180.0:
+        raise GuidePipelineError("arc_step_deg phải nhỏ hơn 180 độ")
+    if need_implant_diameter:
+        _finite_scalar(params.implant_diameter_mm, "implant_diameter_mm", allow_zero=False)
+    return band_hw, margin, step
+
+
+def _build_annulus_footprint(
+    cen3: np.ndarray,
+    e1: np.ndarray,
+    e2: np.ndarray,
+    r_g: float,
+    th_g: float,
+    half_deg: float,
+    band_hw: float,
+    arc_step_deg: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Dựng đa giác vành khăn đơn (CCW trong khung thuận tay phải ``(e1, e2)``, không tự cắt, không quấn > 360°)."""
+    ro = r_g + band_hw
+    ri = max(r_g - band_hw, 1.0)
+    if not (math.isfinite(ro) and math.isfinite(ri) and ro > ri + 1e-6):
+        raise GuidePipelineError("Bán kính footprint không hợp lệ (r_outer <= r_inner)")
+    # Chặn góc nửa quét < pi - 0.05 rad để hai đầu dải luôn tách rõ, không tự chồng đè > 360°.
+    max_half_deg = math.degrees(math.pi - 0.05)
+    half = min(float(half_deg), max_half_deg)
+    if not math.isfinite(half) or half <= 1e-6:
+        raise GuidePipelineError("Footprint quá ngắn")
+    # Đảm bảo dây cung vòng ngoài không cắt vào vòng trong (ro * cos(dtheta / 2) > ri).
+    ratio = min(ri / ro, 1.0 - 1e-12)
+    safe_chord_deg = max(0.05, math.degrees(2.0 * math.acos(ratio)) * 0.5)
+    eff_step = min(arc_step_deg, safe_chord_deg, 30.0)
+    n_pts = max(3, int(math.ceil(2.0 * half / eff_step)) + 1)
+    ths = np.linspace(th_g - half, th_g + half, n_pts, dtype=np.float64)
+    ang = np.radians(ths)
+
+    def ring(r: float, angs: np.ndarray) -> np.ndarray:
+        return cen3 + r * (np.cos(angs)[:, None] * e1 + np.sin(angs)[:, None] * e2)
+
+    poly = np.vstack([ring(ro, ang), ring(ri, ang[::-1])])
+    center = cen3 + r_g * (math.cos(math.radians(th_g)) * e1 + math.sin(math.radians(th_g)) * e2)
+    rel = poly - center
+    uv = np.column_stack([rel @ e1, rel @ e2])
+    try:
+        _validate_polygon(uv)
+    except GuideBodyError as exc:
+        raise GuidePipelineError(f"Footprint không tạo thành đa giác đơn: {exc}") from exc
+    return center, poly
+
+
+def occlusal_axis(
+    teeth_points_lps: Any,
+    jaw: str,
+    *,
+    faces: Any = None,
+    reference_up_lps: Optional[Sequence[float]] = None,
+) -> np.ndarray:
+    """Hướng nhai ``up`` (đơn vị, từ chân răng tới mặt nhai). ESTIMATED.
+
+    - Nếu truyền lưới hở ``faces`` có tổng vector pháp tuyến diện tích khác 0 (tích phân Stokes trên vành hở):
+      trả pháp tuyến diện tích bất biến ``SE(3)`` (đồng biến ``SO(3)``).
+    - Trên đám mây điểm / lưới kín: dùng hiệp phương sai hai lượt (bất biến tịnh tiến ``SE(3)``). Với mặt phẳng
+      mỏng (``w_0 <= 1e-3 * w_1``) chọn pháp tuyến mặt phẳng ``v[:, 0]``; với đám mây răng 3D (kể cả đoạn răng
+      cửa / góc tư hàm nơi bề dày ngoài–trong nhỏ hơn chiều cao thân–chân răng) chọn trục chính PCA bám sát nhất
+      trục tham chiếu giải phẫu (``reference_up_lps`` đồng biến ``SO(3)`` hoặc ``±Z`` CBCT_LPS theo ``jaw``),
+      tránh tráo trục ``~90°`` sang trục ngoài–trong và fail-closed khi góc mơ hồ ``~45°`` hoặc trị riêng suy biến.
+    """
     if jaw not in ("upper", "lower"):
         raise GuidePipelineError("jaw phải là upper|lower")
-    w, v = np.linalg.eigh(np.cov((P - P.mean(axis=0)).T))
-    if not np.isfinite(w).all() or w[1] - w[0] <= np.finfo(float).eps * w[2] * 3:
+    try:
+        arr = np.asarray(teeth_points_lps)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError("Điểm răng cần (N>=1000, 3) hữu hạn") from exc
+    if arr.dtype.kind not in "fiu":
+        raise GuidePipelineError("Điểm răng cần (N>=1000, 3) hữu hạn")
+    P = arr.astype(np.float64, copy=False)
+    min_pts = 4 if faces is not None else 1000
+    if P.ndim != 2 or P.shape[1] != 3 or len(P) < min_pts or not np.all(np.isfinite(P)):
+        raise GuidePipelineError("Điểm răng cần (N>=1000, 3) hữu hạn")
+    ref = (
+        _unit_vec3(reference_up_lps, "reference_up_lps")
+        if reference_up_lps is not None
+        else np.array([0.0, 0.0, 1.0 if jaw == "lower" else -1.0], dtype=np.float64)
+    )
+
+    cov: Optional[np.ndarray] = None
+    if faces is not None:
+        F = np.asarray(faces)
+        if F.ndim != 2 or F.shape[1] != 3 or F.dtype.kind not in "iu" or len(F) == 0:
+            raise GuidePipelineError("faces phải là mảng nguyên (M>=1, 3)")
+        if int(F.min()) < 0 or int(F.max()) >= len(P):
+            raise GuidePipelineError("Chỉ số mặt vượt phạm vi đỉnh")
+        a, b, c = P[F[:, 0]], P[F[:, 1]], P[F[:, 2]]
+        cr = np.cross(b - a, c - a)
+        area2 = np.linalg.norm(cr, axis=1)
+        total_area2 = float(area2.sum())
+        if not math.isfinite(total_area2) or total_area2 <= 0.0:
+            raise GuidePipelineError("Lưới răng thiếu diện tích")
+        net = cr.sum(axis=0)
+        net_norm = float(np.linalg.norm(net))
+        if net_norm > 1e-3 * total_area2:
+            n = net / net_norm
+            if reference_up_lps is not None:
+                if abs(float(n @ ref)) < 0.5:
+                    raise GuidePipelineError("Pháp tuyến diện tích lệch quá xa trục tham chiếu")
+                if float(n @ ref) < 0.0:
+                    n = -n
+            return n
+        # Lưới kín (tích phân pháp tuyến triệt tiêu): dùng hiệp phương sai trọng số diện tích.
+        centroids = (a + b + c) / 3.0
+        wts = area2 / total_area2
+        mean_c = wts @ centroids
+        Q = centroids - mean_c
+        Q = Q - (wts @ Q)
+        cov = (Q * wts[:, None]).T @ Q
+
+    if cov is None:
+        # Khử trung bình 2 lượt để bảo toàn bất biến tịnh tiến SE(3) ở ||t|| >= 1000 mm.
+        Q = P - P.mean(axis=0)
+        Q = Q - Q.mean(axis=0)
+        cov = (Q.T @ Q) / float(len(Q) - 1)
+
+    w, v = np.linalg.eigh(cov)
+    if not np.isfinite(w).all() or w[2] <= 0.0:
         raise GuidePipelineError("Không xác định được pháp tuyến PCA duy nhất")
-    n = v[:, 0]
-    if abs(n[2]) < 0.5:
-        raise GuidePipelineError("Pháp tuyến cung hàm lệch quá xa trục z (PCA không tin cậy)")
-    want_pos = jaw == "lower"
-    if (n[2] > 0) != want_pos:
+
+    eps_sep = max(1e-6, np.finfo(float).eps * 3.0) * float(w[2])
+    if w[0] <= 1e-3 * w[1]:
+        # Mặt phẳng / vỏ mỏng: trục riêng nhỏ nhất v[:, 0] là pháp tuyến hình học duy nhất.
+        k_star = 0
+        if float(w[1] - w[0]) <= eps_sep:
+            raise GuidePipelineError("Không xác định được pháp tuyến PCA duy nhất")
+        n = v[:, 0]
+        if abs(float(n @ ref)) < 0.5:
+            raise GuidePipelineError("Pháp tuyến cung hàm lệch quá xa trục z (PCA không tin cậy)")
+    else:
+        # Đám mây 3D: phân biệt trục nhai vs trục ngoài-trong (cả cung đầy đủ lẫn đoạn răng cửa/góc tư).
+        dots = np.abs(v.T @ ref)
+        order = np.argsort(dots)
+        k_star = int(order[2])
+        k_second = int(order[1])
+        if float(dots[k_star]) <= math.sqrt(0.5) + 1e-6 or float(dots[k_star] - dots[k_second]) < 0.05:
+            raise GuidePipelineError("Pháp tuyến cung hàm mơ hồ so với trục tham chiếu (PCA không tin cậy)")
+        sep = min(abs(float(w[k_star] - w[j])) for j in range(3) if j != k_star)
+        if sep <= eps_sep:
+            raise GuidePipelineError("Không xác định được pháp tuyến PCA duy nhất")
+        n = v[:, k_star]
+
+    if float(n @ ref) < 0.0:
         n = -n
-    return n / np.linalg.norm(n)
+    return n / float(np.linalg.norm(n))
 
 
 def _basis(up: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """(e1, e2) vuông góc ``up``: e2 = hướng trước (-y của LPS chiếu lên mặt phẳng), e1 = up x e2 (hàm dưới up=+z: e1=+x)."""
-    front = np.array([0.0, -1.0, 0.0])
-    e2 = front - (front @ up) * up
-    e2 /= np.linalg.norm(e2)
-    return np.cross(up, e2), e2
+    """Khung trực chuẩn thuận tay phải ``(e1, e2)`` vuông góc ``up`` (``det([e1, e2, up]) = +1``).
+
+    Ưu tiên ``e1`` theo hướng trước (``-Y`` của LPS chiếu lên mặt phẳng vuông góc ``up``), ``e2 = up x e1``
+    (hàm dưới ``up=+z``: ``e1=-y``, ``e2=+x``). Khi ``up`` gần song song ``±Y`` (kỳ dị ``SO(3)``), chuyển sang
+    trục trực giao nhỏ nhất của ``|up|`` để không bao giờ chia 0 → ``NaN``.
+    """
+    u = _unit_vec3(up, "up")
+    front = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    e1 = front - float(front @ u) * u
+    n1 = float(np.linalg.norm(e1))
+    if n1 < 1e-6:
+        ref = np.eye(3, dtype=np.float64)[int(np.argmin(np.abs(u)))]
+        e1 = np.cross(u, ref)
+        n1 = float(np.linalg.norm(e1))
+    e1 = e1 / n1
+    e2 = np.cross(u, e1)
+    e2 = e2 / float(np.linalg.norm(e2))
+    return e1, e2
 
 
 @dataclass(frozen=True)
@@ -829,24 +1042,33 @@ def find_arch_site(teeth_points_lps: Any, params: ArchSiteParams, up: Any) -> Ar
     P = np.asarray(teeth_points_lps, dtype=np.float64)
     if P.ndim != 2 or P.shape[1] != 3 or len(P) < 1000 or not np.all(np.isfinite(P)):
         raise GuidePipelineError("Điểm răng cần (N>=1000, 3) hữu hạn")
-    up = np.asarray(up, dtype=np.float64)
-    up = up / np.linalg.norm(up)
+    band_hw, margin, step_deg = _validate_arch_site_geom(params)
+    bin_deg = _finite_scalar(params.bin_deg, "bin_deg", allow_zero=False)
+    arc_limit_deg = _finite_scalar(params.arc_limit_deg, "arc_limit_deg", allow_zero=False)
+    if arc_limit_deg > 180.0:
+        raise GuidePipelineError("arc_limit_deg phải <= 180 độ")
+    gap_fraction = _finite_scalar(params.gap_fraction, "gap_fraction", allow_zero=True)
+    up = _unit_vec3(up, "up")
     e1, e2 = _basis(up)
     cen3 = P.mean(axis=0)
     d = P - cen3
     a, b, h = d @ e1, d @ e2, d @ up
-    th = np.degrees(np.arctan2(a, b))
+    th = np.degrees(np.arctan2(b, a))
     rad = np.hypot(a, b)
-    sel = np.abs(th) < params.arc_limit_deg
+    sel = np.abs(th) < arc_limit_deg
     th, rad = th[sel], rad[sel]
-    nb = int(round(2 * params.arc_limit_deg / params.bin_deg))
-    ib = np.clip(((th + params.arc_limit_deg) / params.bin_deg).astype(int), 0, nb - 1)
+    nb = int(round(2 * arc_limit_deg / bin_deg))
+    if nb < 3:
+        raise GuidePipelineError("Cung hàm suy biến: quá ít bin góc")
+    ib = np.clip(((th + arc_limit_deg) / bin_deg).astype(int), 0, nb - 1)
     cnt = np.bincount(ib, minlength=nb).astype(float)
     nz = cnt[cnt > 0]
     if len(nz) < 10:
         raise GuidePipelineError("Cung hàm suy biến: không tìm được khe")
-    thresh = params.gap_fraction * float(np.median(nz))
+    thresh = gap_fraction * float(np.median(nz))
     occupied = np.flatnonzero(cnt >= thresh)
+    if occupied.size == 0:
+        raise GuidePipelineError("Cung hàm suy biến: không tìm được khe")
     first, last = int(occupied.min()), int(occupied.max())
     low = np.flatnonzero(cnt[first:last + 1] < thresh) + first
     if low.size == 0:
@@ -854,26 +1076,18 @@ def find_arch_site(teeth_points_lps: Any, params: ArchSiteParams, up: Any) -> Ar
     runs = np.split(low, np.flatnonzero(np.diff(low) > 1) + 1)
     run = max(runs, key=len)                       # khe lớn nhất
     a0, a1 = int(run[0]), int(run[-1])
-    th_lo = -params.arc_limit_deg + a0 * params.bin_deg
-    th_hi = -params.arc_limit_deg + (a1 + 1) * params.bin_deg
+    th_lo = -arc_limit_deg + a0 * bin_deg
+    th_hi = -arc_limit_deg + (a1 + 1) * bin_deg
     th_g = 0.5 * (th_lo + th_hi)
     flank = (ib == a0 - 1) | (ib == a1 + 1)
     if int(flank.sum()) < 10:
         raise GuidePipelineError("Răng kề khe quá ít điểm")
     r_g = float(np.median(rad[flank]))
+    if not math.isfinite(r_g) or r_g <= 1.0:
+        raise GuidePipelineError("Bán kính cung quanh khe quá nhỏ")
     gap_w = float(np.radians(th_hi - th_lo) * r_g)
-    half = 0.5 * (th_hi - th_lo) + np.degrees(params.arch_margin_mm / r_g)
-    ths = np.arange(th_g - half, th_g + half + 1e-9, params.arc_step_deg)
-    if len(ths) < 3:
-        raise GuidePipelineError("Footprint quá ngắn")
-    ang = np.radians(ths)
-    ro, ri = r_g + params.band_half_width_mm, max(r_g - params.band_half_width_mm, 1.0)
-
-    def ring(r, angs):
-        return cen3 + r * (np.sin(angs)[:, None] * e1 + np.cos(angs)[:, None] * e2)
-
-    poly = np.vstack([ring(ro, ang), ring(ri, ang[::-1])])
-    center = cen3 + r_g * (np.sin(np.radians(th_g)) * e1 + np.cos(np.radians(th_g)) * e2)
+    half = 0.5 * (th_hi - th_lo) + math.degrees(margin / r_g)
+    center, poly = _build_annulus_footprint(cen3, e1, e2, r_g, th_g, half, band_hw, step_deg)
     return ArchSite(center, up, float(th_g), r_g, gap_w, poly)
 
 
@@ -1025,30 +1239,28 @@ def site_from_pose(teeth_points_lps: Any, params: ArchSiteParams, up: Any, platf
     P = np.asarray(teeth_points_lps, dtype=np.float64)
     if P.ndim != 2 or P.shape[1] != 3 or len(P) < 1000 or not np.all(np.isfinite(P)):
         raise GuidePipelineError("Điểm răng cần (N>=1000, 3) hữu hạn")
-    up = np.asarray(up, dtype=np.float64)
-    up = up / np.linalg.norm(up)
-    plat = np.asarray(platform_lps, dtype=np.float64).reshape(3)
+    band_hw, margin, step_deg = _validate_arch_site_geom(params, need_implant_diameter=True)
+    up = _unit_vec3(up, "up")
+    try:
+        plat_arr = np.asarray(platform_lps)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError("platform_lps phải là 3 số hữu hạn") from exc
+    if plat_arr.dtype.kind not in "fiu":
+        raise GuidePipelineError("platform_lps phải là 3 số hữu hạn")
+    plat = plat_arr.astype(np.float64, copy=False).reshape(-1)
+    if plat.shape != (3,) or not np.all(np.isfinite(plat)):
+        raise GuidePipelineError("platform_lps phải là 3 số hữu hạn")
     e1, e2 = _basis(up)
     cen3 = P.mean(axis=0)
     d = plat - cen3
     a, b = float(d @ e1), float(d @ e2)
     r_g = math.hypot(a, b)
-    if r_g < 5.0:
+    if not math.isfinite(r_g) or r_g < 5.0:
         raise GuidePipelineError("Vị trí implant quá gần tâm cung hàm: không dựng được footprint theo cung")
-    th_g = math.degrees(math.atan2(a, b))
+    th_g = math.degrees(math.atan2(b, a))
     gap_w = float(params.implant_diameter_mm)
-    half = 0.5 * math.degrees(gap_w / r_g) + math.degrees(params.arch_margin_mm / r_g)
-    ths = np.arange(th_g - half, th_g + half + 1e-9, params.arc_step_deg)
-    if len(ths) < 3:
-        raise GuidePipelineError("Footprint quá ngắn")
-    ang = np.radians(ths)
-    ro, ri = r_g + params.band_half_width_mm, max(r_g - params.band_half_width_mm, 1.0)
-
-    def ring(r, angs):
-        return cen3 + r * (np.sin(angs)[:, None] * e1 + np.cos(angs)[:, None] * e2)
-
-    poly = np.vstack([ring(ro, ang), ring(ri, ang[::-1])])
-    center = cen3 + r_g * (math.sin(math.radians(th_g)) * e1 + math.cos(math.radians(th_g)) * e2)
+    half = 0.5 * math.degrees(gap_w / r_g) + math.degrees(margin / r_g)
+    center, poly = _build_annulus_footprint(cen3, e1, e2, r_g, th_g, half, band_hw, step_deg)
     return ArchSite(center, up, float(th_g), float(r_g), gap_w, poly,
                     label="ESTIMATED / RESEARCH ONLY: footprint quanh vị trí implant do bác sĩ đặt/kéo, cần bác sĩ xác nhận")
 
@@ -1056,13 +1268,19 @@ def site_from_pose(teeth_points_lps: Any, params: ArchSiteParams, up: Any, platf
 def _pose_tissue_along(pose_platform_lps: Any, pose_axis_lps: Any, ios_vertices_lps: Any, params: ArchSiteParams):
     """``(platform, axis_đơn_vị, tissue)``: ``tissue`` = độ dài dọc trục (về phía miệng) từ platform tới điểm IOS cao nhất trong ống bán kính
     ``occlusal_radius_mm`` quanh trục implant (mô/răng che trục)."""
-    axis = np.asarray(pose_axis_lps, dtype=np.float64).reshape(3)
-    n = float(np.linalg.norm(axis))
-    if not math.isfinite(n) or n <= 0.0:
-        raise GuidePipelineError("Trục implant cần vector khác 0")
-    axis = axis / n
-    plat = np.asarray(pose_platform_lps, dtype=np.float64).reshape(3)
+    axis = _unit_vec3(pose_axis_lps, "pose_axis_lps")
+    try:
+        plat_arr = np.asarray(pose_platform_lps)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError("pose_platform_lps phải là 3 số hữu hạn") from exc
+    if plat_arr.dtype.kind not in "fiu":
+        raise GuidePipelineError("pose_platform_lps phải là 3 số hữu hạn")
+    plat = plat_arr.astype(np.float64, copy=False).reshape(-1)
+    if plat.shape != (3,) or not np.all(np.isfinite(plat)):
+        raise GuidePipelineError("pose_platform_lps phải là 3 số hữu hạn")
     V = np.asarray(ios_vertices_lps, dtype=np.float64)
+    if V.ndim != 2 or V.shape[1] != 3 or len(V) == 0 or not np.all(np.isfinite(V)):
+        raise GuidePipelineError("Đỉnh IOS phải là (N>=1, 3) hữu hạn")
     rel = V - plat
     along = rel @ (-axis)                                   # dọc trục về phía miệng
     rad = np.linalg.norm(rel - (rel @ axis)[:, None] * axis, axis=1)
@@ -1099,19 +1317,183 @@ def sleeve_input_for_pose(pose_platform_lps: Any, pose_axis_lps: Any, diameter_m
     return SleeveInput(plan, sleeve, seat, source="research_stepped_seat")
 
 
-def bone_crest_height(mask: Any, affine_lps: Any, site: ArchSite, window_mm: float) -> float:
-    """Độ cao (dọc ``up``, gốc = ``site.center_lps``) của điểm xương hàm gần mặt nhai nhất trong ống bán kính ``window_mm``
-    quanh đường dọc tâm khe. Rỗng -> ``GuidePipelineError`` (không trả 0)."""
+def _convex_hull_2d(pts: np.ndarray) -> np.ndarray:
+    """Andrew's monotone chain convex hull (CCW) cho tập điểm 2D hữu hạn nhỏ (<= 8 đỉnh)."""
+    uniq = np.unique(np.round(pts, 12), axis=0)
+    if len(uniq) <= 2:
+        return uniq
+    order = np.lexsort((uniq[:, 1], uniq[:, 0]))
+    p = uniq[order]
+
+    def cross(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+        return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
+
+    lower: List[np.ndarray] = []
+    for pt in p:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], pt) <= 1e-12:
+            lower.pop()
+        lower.append(pt)
+    upper: List[np.ndarray] = []
+    for pt in p[::-1]:
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], pt) <= 1e-12:
+            upper.pop()
+        upper.append(pt)
+    hull = lower[:-1] + upper[:-1]
+    return np.asarray(hull, dtype=np.float64) if hull else p[:1]
+
+
+def _dist_points_to_convex_poly_2d(q: np.ndarray, hull: np.ndarray) -> np.ndarray:
+    """Khoảng cách Euclid chính xác từ từng điểm 2D ``q`` tới đa giác lồi CCW ``hull`` (0 nếu bên trong)."""
+    n_q = len(q)
+    k = len(hull)
+    if k == 0 or n_q == 0:
+        return np.full(n_q, np.inf, dtype=np.float64)
+    if k == 1:
+        return np.linalg.norm(q - hull[0], axis=1)
+    if k == 2:
+        a, b = hull[0], hull[1]
+        ab = b - a
+        l2 = float(ab @ ab)
+        if l2 <= 1e-24:
+            return np.linalg.norm(q - a, axis=1)
+        t = np.clip(((q - a) @ ab) / l2, 0.0, 1.0)
+        return np.linalg.norm(q - (a + t[:, None] * ab), axis=1)
+    inside = np.ones(n_q, dtype=bool)
+    min_d2 = np.full(n_q, np.inf, dtype=np.float64)
+    for i in range(k):
+        a = hull[i]
+        b = hull[(i + 1) % k]
+        ab = b - a
+        rel = q - a
+        inside &= (ab[0] * rel[:, 1] - ab[1] * rel[:, 0]) >= -1e-12
+        l2 = float(ab @ ab)
+        if l2 <= 1e-24:
+            d2 = np.einsum("ij,ij->i", rel, rel)
+        else:
+            t = np.clip((rel @ ab) / l2, 0.0, 1.0)
+            diff = rel - t[:, None] * ab
+            d2 = np.einsum("ij,ij->i", diff, diff)
+        np.minimum(min_d2, d2, out=min_d2)
+    return np.where(inside, 0.0, np.sqrt(np.maximum(min_d2, 0.0)))
+
+
+def bone_crest_height(
+    mask: Any,
+    affine_lps: Any,
+    site: ArchSite,
+    window_mm: float,
+    *,
+    include_voxel_half_extent: bool = False,
+) -> float:
+    """Độ cao (dọc ``up``, gốc = ``site.center_lps``) của xương hàm gần mặt nhai nhất giao với ống trụ bán kính
+    ``window_mm`` quanh đường dọc tâm khe.
+
+    Fail closed (``GuidePipelineError``) khi ``affine_lps`` suy biến/phản chiếu gương (``det <= 0``)/không hữu hạn/
+    sai hàng đồng nhất ``[0,0,0,1]``, ``window_mm <= 0`` hoặc không có ô voxel xương nào giao với ống trụ.
+    Kiểm giao chính xác ô voxel 3D–hình trụ (bất biến ``SE(3)``) nên không bỏ sót xương đặc trên lưới dị hướng XY.
+    """
     m = np.asarray(mask)
-    aff = np.asarray(affine_lps, dtype=np.float64)
-    if m.ndim != 3 or m.dtype != bool or aff.shape != (4, 4):
+    if m.ndim != 3 or m.dtype != bool or any(dim <= 0 for dim in m.shape):
         raise GuidePipelineError("mask bool 3D [k,j,i] và affine 4x4")
-    kji = np.argwhere(m)
-    pts = kji[:, ::-1].astype(np.float64) @ aff[:3, :3].T + aff[:3, 3]
-    near = site.radial_of(pts) <= window_mm
+    try:
+        aff = np.asarray(affine_lps, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError("mask bool 3D [k,j,i] và affine 4x4") from exc
+    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+        raise GuidePipelineError("affine 4x4 phải hữu hạn")
+    if not np.allclose(aff[3], (0.0, 0.0, 0.0, 1.0), atol=1e-9, rtol=0.0):
+        raise GuidePipelineError("affine 4x4 phải có hàng đồng nhất [0, 0, 0, 1]")
+    lin = aff[:3, :3]
+    det = float(np.linalg.det(lin))
+    if not math.isfinite(det) or det <= 1e-12:
+        raise GuidePipelineError("affine 4x4 suy biến hoặc phản chiếu gương (det <= 0)")
+    sv = np.linalg.svd(lin, compute_uv=False)
+    if not np.all(np.isfinite(sv)) or float(sv[-1]) <= 1e-9:
+        raise GuidePipelineError("affine 4x4 suy biến (giá trị kỳ dị gần 0)")
+    win = _finite_scalar(window_mm, "window_mm", allow_zero=False)
+    if not isinstance(site, ArchSite):
+        raise GuidePipelineError("site phải là ArchSite")
+    cen = np.asarray(site.center_lps, dtype=np.float64).reshape(-1)
+    if cen.shape != (3,) or not np.all(np.isfinite(cen)):
+        raise GuidePipelineError("site.center_lps phải là 3 số hữu hạn")
+    u = _unit_vec3(site.up_lps, "site.up_lps")
+
+    e1, e2 = _basis(u)
+    h_vecs = 0.5 * np.column_stack([lin.T @ e1, lin.T @ e2])  # (3, 2)
+    signs = np.array(
+        [[sx, sy, sz] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)],
+        dtype=np.float64,
+    )
+    corners_2d = signs @ h_vecs
+    hull = _convex_hull_2d(corners_2d)
+    rho_perp = float(np.linalg.norm(corners_2d, axis=1).max())
+
+    # Cắt hộp bao IJK theo hình trụ (bất biến SE(3), tránh cấp phát toàn bộ np.argwhere(m)).
+    try:
+        inv_lin = np.linalg.inv(lin)
+    except np.linalg.LinAlgError as exc:
+        raise GuidePipelineError("affine 4x4 không khả nghịch") from exc
+    q0 = inv_lin @ (cen - aff[:3, 3])
+    d_ijk = inv_lin @ u
+    d_norm = float(np.linalg.norm(d_ijk))
+    if not math.isfinite(d_norm) or d_norm <= 1e-12:
+        raise GuidePipelineError("affine 4x4 suy biến theo hướng nhai")
+    n_ijk = (m.shape[2], m.shape[1], m.shape[0])  # (ni, nj, nk)
+    r_eff = win + rho_perp
+    pads = np.empty(3, dtype=np.float64)
+    t_lo, t_hi = -math.inf, math.inf
+    for ax in range(3):
+        row_perp = inv_lin[ax] - float(inv_lin[ax] @ u) * u
+        pad_ax = r_eff * float(np.linalg.norm(row_perp)) + 1e-6
+        pads[ax] = pad_ax
+        lo_b = -pad_ax
+        hi_b = float(n_ijk[ax] - 1) + pad_ax
+        da = float(d_ijk[ax])
+        if abs(da) <= 1e-15 * d_norm:
+            if q0[ax] < lo_b or q0[ax] > hi_b:
+                raise GuidePipelineError("Không có xương dưới vị trí khe (mask rỗng quanh cột)")
+        else:
+            t1 = (lo_b - q0[ax]) / da
+            t2 = (hi_b - q0[ax]) / da
+            t_lo = max(t_lo, min(t1, t2))
+            t_hi = min(t_hi, max(t1, t2))
+    if not (math.isfinite(t_lo) and math.isfinite(t_hi)) or t_lo > t_hi:
+        raise GuidePipelineError("Không có xương dưới vị trí khe (mask rỗng quanh cột)")
+
+    lo_idx = [0, 0, 0]
+    hi_idx = [0, 0, 0]
+    for ax in range(3):
+        v1 = float(q0[ax] + t_lo * d_ijk[ax])
+        v2 = float(q0[ax] + t_hi * d_ijk[ax])
+        lo_idx[ax] = max(0, int(math.floor(min(v1, v2) - pads[ax])))
+        hi_idx[ax] = min(n_ijk[ax] - 1, int(math.ceil(max(v1, v2) + pads[ax])))
+        if lo_idx[ax] > hi_idx[ax]:
+            raise GuidePipelineError("Không có xương dưới vị trí khe (mask rỗng quanh cột)")
+
+    sub = m[lo_idx[2]:hi_idx[2] + 1, lo_idx[1]:hi_idx[1] + 1, lo_idx[0]:hi_idx[0] + 1]
+    kji_local = np.argwhere(sub)
+    if len(kji_local) == 0:
+        raise GuidePipelineError("Không có xương dưới vị trí khe (mask rỗng quanh cột)")
+    ijk = np.column_stack([
+        kji_local[:, 2] + lo_idx[0],
+        kji_local[:, 1] + lo_idx[1],
+        kji_local[:, 0] + lo_idx[2],
+    ]).astype(np.float64)
+    pts = ijk @ lin.T + aff[:3, 3]
+    rel = pts - cen
+    q2 = np.column_stack([rel @ e1, rel @ e2])
+    r_center = np.hypot(q2[:, 0], q2[:, 1])
+    near = r_center <= win + 1e-12
+    maybe = (~near) & (r_center <= win + rho_perp + 1e-12)
+    if maybe.any():
+        d_vox = _dist_points_to_convex_poly_2d(-q2[maybe], hull)
+        near[maybe] = d_vox <= win + 1e-12
     if not near.any():
         raise GuidePipelineError("Không có xương dưới vị trí khe (mask rỗng quanh cột)")
-    return float(site.height_of(pts[near]).max())
+    crest = float((rel[near] @ u).max())
+    if include_voxel_half_extent:
+        crest += 0.5 * float(np.sum(np.abs(lin.T @ u)))
+    return crest
 
 
 def occlusal_level_h(ios_vertices_lps: Any, site: ArchSite, params: ArchSiteParams) -> float:
@@ -1177,6 +1559,8 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
         if saved_input is not None or catalog_review is not None or kit is not None:
             if not isinstance(saved_input, SleeveInput) or not isinstance(saved_input.plan, ImplantPlan):
                 raise GuidePipelineError("Thiếu pose và sleeve đã lưu")
+            if catalog_review is None:
+                raise GuidePipelineError("Thiếu đối chiếu catalog (catalog_review) khi dùng saved_input")
             sleeve = saved_input
             check_catalog_guide(catalog_review, (sleeve.plan,), (sleeve.sleeve,), kit)
             # Saved poses are already normalized. A changed pose requires
