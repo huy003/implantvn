@@ -681,19 +681,27 @@ def _effective_apex(plan: Dict[str, Any]) -> Optional[Tuple[float, float, float]
 _EKB_LAST_HASH_RE = re.compile(r"(?<![A-Za-z0-9_])last_hash=([0-9a-f]{64})(?![A-Za-z0-9_])")
 
 
-def _verify_ekb_edited_plan(
+def _case_references_ekb(case: Dict[str, Any]) -> bool:
+    notes = case.get("notes")
+    return isinstance(notes, str) and ("last_hash=" in notes or "EKB" in notes)
+
+
+def _verify_ekb_plan_record(
     case: Dict[str, Any],
     selected_option_id: str,
     selected_plan: Dict[str, Any],
     implant_plan: Dict[str, Any],
     knowledge_base_path: Optional[Union[str, Path]],
+    *,
+    allowed_verdicts: Tuple[str, ...] = ("accepted", "edited"),
 ) -> bool:
-    """Verify cryptographically via ``KnowledgeBase.verify()`` that *implant_plan* is the exact
-    edited pose recorded in the linked EKB event for this case, option, reviewer, and hash chain.
+    """Verify cryptographically via ``KnowledgeBase.verify()`` that *selected_plan* and
+    *implant_plan* match the exact proposal candidate and approved_plan recorded in the linked
+    EKB event for this case, option, reviewer, verdict, and verified hash chain.
 
-    Never relaxes pose tolerance by a blanket distance threshold; if no verified EKB file or
-    matching ``verdict == "edited"`` record matches the exact ``platform_lps``/``axis_lps``/``apex_lps``,
-    returns ``False`` so strict ``<= 1e-6 mm`` checks apply.
+    Applies to both ``accepted`` (e.g. unmodified pose) and ``edited`` verdicts whenever EKB
+    provenance is linked or referenced; returns ``False`` on any tampered byte, mismatched hash,
+    foreign KB, reverted edit, or mutated coordinates.
     """
     if knowledge_base_path is None:
         return False
@@ -774,7 +782,7 @@ def _verify_ekb_edited_plan(
         prop_fdi = prop.get("site_fdi")
         if isinstance(prop_fdi, bool) or prop_fdi != site_fdi:
             continue
-        if rev.get("verdict") != "edited":
+        if rev.get("verdict") not in allowed_verdicts:
             continue
         if rev.get("base_candidate_id") != selected_option_id:
             continue
@@ -897,6 +905,10 @@ def _assert_single_site_plan_consistency(
                 selected_plan = opt["plan"]
                 break
 
+    ekb_required = (knowledge_base_path is not None) or (
+        case.get("review_status") == "approved" and _case_references_ekb(case)
+    )
+
     if (
         not strict_pose
         and not has_explicit_site
@@ -906,9 +918,23 @@ def _assert_single_site_plan_consistency(
     ):
         bad = _plans_disagree_key(imp_plan, selected_plan)
         if bad is None:
+            if ekb_required and not _verify_ekb_plan_record(
+                case,
+                sel,
+                selected_plan,
+                imp_plan,
+                knowledge_base_path,
+                allowed_verdicts=("accepted", "edited"),
+            ):
+                raise GuideError("Chứng cứ EKB không hợp lệ hoặc không khớp kế hoạch implant đã ghi nhận")
             return
-        if bad in ("platform_lps", "apex_lps") and _verify_ekb_edited_plan(
-            case, sel, selected_plan, imp_plan, knowledge_base_path
+        if bad in ("platform_lps", "apex_lps") and _verify_ekb_plan_record(
+            case,
+            sel,
+            selected_plan,
+            imp_plan,
+            knowledge_base_path,
+            allowed_verdicts=("edited",),
         ):
             return
         raise GuideError(f"Hồ sơ một vị trí có kế hoạch implant mâu thuẫn ({bad})")
@@ -923,6 +949,21 @@ def _assert_single_site_plan_consistency(
             bad = _plans_disagree_key(plans[i], plans[j])
             if bad is not None:
                 raise GuideError(f"Hồ sơ một vị trí có kế hoạch implant mâu thuẫn ({bad})")
+    if ekb_required:
+        if (
+            imp_plan is None
+            or selected_plan is None
+            or not isinstance(sel, str)
+            or not _verify_ekb_plan_record(
+                case,
+                sel,
+                selected_plan,
+                imp_plan,
+                knowledge_base_path,
+                allowed_verdicts=("accepted", "edited"),
+            )
+        ):
+            raise GuideError("Chứng cứ EKB không hợp lệ hoặc không khớp kế hoạch implant đã ghi nhận")
 
 
 def _site_protocol_table(sites: List[Dict[str, Any]], sequence: DrillingSequence) -> Dict[str, Any]:

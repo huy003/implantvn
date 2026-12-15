@@ -1957,7 +1957,7 @@ def render_sections_pdf(
 
 
 def _discover_case_kb_path(case_json_path: str | Path, case_data: dict[str, Any]) -> Path | None:
-    """Locate ``<case_dir>/plan/knowledge_base.jsonl`` strictly inside the matching ``IVN-...`` case directory."""
+    """Locate ``<case_dir>/plan/ekb.jsonl`` strictly inside the matching ``IVN-...`` case directory."""
     case_id = case_data.get("case_id")
     if not isinstance(case_id, str) or not case_id.strip():
         return None

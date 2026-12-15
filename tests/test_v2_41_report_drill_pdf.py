@@ -64,6 +64,7 @@ from ivn.report_pdf import (  # noqa: E402
     build_report_sections,
     extract_pdf_text_lines,
     generate_report_pdf,
+    generate_report_pdf_from_file,
     render_sections_pdf,
 )
 from ivn.schema_validate import validate_case  # noqa: E402
@@ -971,6 +972,98 @@ def test_p1_4_conflicting_implant_and_selected_option_rejected_fail_closed(tmp_p
         )
     assert not (tmp_path / "grounded_ekb_with_drill.pdf").exists()
     assert not (tmp_path / "grounded_ekb_tilt.pdf").exists()
+
+    # 2f. AUDIT-V241R4 P1-4: equal-pose cases with EKB link/reference MUST STILL verify EKB chain & poses!
+    #   (i) R16-like edited case reverted Y 0.25 -> 0 (implant == selected_plan, disagrees with EKB approved_plan)
+    case_ekb_reverted = copy.deepcopy(case_ekb)
+    case_ekb_reverted["implant"]["platform_lps"] = list(base_plan_obj.platform_lps)
+    case_ekb_reverted["implant"]["apex_lps"] = list(base_plan_obj.apex_lps)
+    with pytest.raises(ReportPDFError, match="EKB"):
+        generate_report_pdf(
+            case_ekb_reverted, tmp_path / "ekb_reverted.pdf", require_approved=True, knowledge_base_path=kb.path
+        )
+    assert not (tmp_path / "ekb_reverted.pdf").exists()
+
+    #   (ii) Both implant AND selected option mutated simultaneously to X +0.25 (disagrees with EKB proposal & review)
+    case_ekb_both_x = copy.deepcopy(case_ekb)
+    case_ekb_both_x["implant"]["platform_lps"] = [0.25, 0.0, -21.0]
+    case_ekb_both_x["implant"]["apex_lps"] = [0.25, 0.0, -31.0]
+    case_ekb_both_x["options"][0]["plan"]["platform_lps"] = [0.25, 0.0, -21.0]
+    with pytest.raises(ReportPDFError, match="EKB"):
+        generate_report_pdf(
+            case_ekb_both_x, tmp_path / "ekb_both_x.pdf", require_approved=True, knowledge_base_path=kb.path
+        )
+    assert not (tmp_path / "ekb_both_x.pdf").exists()
+
+    #   (iii) R46-like accepted case (implant == selected_plan): valid exports cleanly, while 1-byte tamper,
+    #         fake KB, wrong hash (from edited case), or simultaneous X+0.25 mutation MUST all fail closed
+    #         across auto (<case_id>/plan/ekb.jsonl), explicit, and api paths.
+    acc_dir = tmp_path / "IVN-SYNTH-ACC-046"
+    (acc_dir / "plan").mkdir(parents=True)
+    (acc_dir / "exports").mkdir(parents=True)
+    kb_acc = KnowledgeBase.for_case(acc_dir)
+    assert kb_acc.path.name == "ekb.jsonl"
+    rid_a = kb_acc.record_proposal(case_ref="IVN-SYNTH-ACC-046", site_fdi=46, candidates=[cand], result=dres, config=dcfg)
+    kb_acc.record_review(
+        rid_a, reviewer=reviewer, verdict="accepted", base_candidate_id=cand.id, approved_plan=base_plan_obj, reasons={}
+    )
+    _, acc_hash = kb_acc.verify()
+
+    case_acc = _case_matching_plan()
+    case_acc["case_id"] = "IVN-SYNTH-ACC-046"
+    case_acc["clinician_approval"]["approved_by"] = reviewer
+    case_acc["artifacts"] = [
+        {"id": "approved_plan", "kind": "decision_approved", "version": 1, "state": "approved", "depends_on": []}
+    ]
+    case_acc["notes"] = f"EKB verified events=2, last_hash={acc_hash}"
+    acc_json = acc_dir / "exports" / "case_acc.json"
+    acc_json.write_text(json.dumps(case_acc, ensure_ascii=False), encoding="utf-8")
+
+    # Control: valid accepted case exports via auto discovery (<case_dir>/plan/ekb.jsonl)
+    acc_ok = generate_report_pdf_from_file(acc_json, acc_dir / "exports" / "acc_ok.pdf", require_approved=True)
+    assert acc_ok.is_file()
+
+    # Simultaneous X+0.25 shift on accepted case -> blocked
+    case_acc_both_x = copy.deepcopy(case_acc)
+    case_acc_both_x["implant"]["platform_lps"] = [0.25, 0.0, -21.0]
+    case_acc_both_x["implant"]["apex_lps"] = [0.25, 0.0, -31.0]
+    case_acc_both_x["options"][0]["plan"]["platform_lps"] = [0.25, 0.0, -21.0]
+    with pytest.raises(ReportPDFError, match="EKB"):
+        generate_report_pdf(
+            case_acc_both_x, tmp_path / "acc_both_x.pdf", require_approved=True, knowledge_base_path=kb_acc.path
+        )
+    assert not (tmp_path / "acc_both_x.pdf").exists()
+
+    # Wrong hash (from edited case) on accepted case -> blocked
+    case_acc_wrong_hash = copy.deepcopy(case_acc)
+    case_acc_wrong_hash["notes"] = f"EKB verified events=2, last_hash={real_hash}"
+    wrong_h_json = acc_dir / "exports" / "case_acc_wrong_hash.json"
+    wrong_h_json.write_text(json.dumps(case_acc_wrong_hash, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ReportPDFError, match="EKB"):
+        generate_report_pdf_from_file(wrong_h_json, acc_dir / "exports" / "acc_wh.pdf", require_approved=True)
+    assert not (acc_dir / "exports" / "acc_wh.pdf").exists()
+
+    # Fake KB containing only {"hash": acc_hash} -> blocked
+    fake_kb = tmp_path / "fake_ekb.jsonl"
+    fake_kb.write_text(json.dumps({"hash": acc_hash}) + "\n", encoding="utf-8")
+    with pytest.raises(ReportPDFError, match="EKB"):
+        generate_report_pdf(case_acc, tmp_path / "acc_fake.pdf", require_approved=True, knowledge_base_path=fake_kb)
+    assert not (tmp_path / "acc_fake.pdf").exists()
+
+    # 1-byte tamper in ekb.jsonl (review line reviewer char flipped to 'Z') -> blocked across auto, explicit, api
+    raw_lines = kb_acc.path.read_text(encoding="utf-8").splitlines()
+    assert len(raw_lines) == 2 and reviewer in raw_lines[1]
+    tampered_line = raw_lines[1].replace("SYNTHETIC-REVIEWER-1", "ZYNTHETIC-REVIEWER-1", 1)
+    kb_acc.path.write_text(raw_lines[0] + "\n" + tampered_line + "\n", encoding="utf-8")
+    for tag, call in (
+        ("auto", lambda out: generate_report_pdf_from_file(acc_json, out, require_approved=True)),
+        ("explicit", lambda out: generate_report_pdf_from_file(acc_json, out, require_approved=True, knowledge_base_path=kb_acc.path)),
+        ("api", lambda out: generate_report_pdf(case_acc, out, require_approved=True, knowledge_base_path=kb_acc.path)),
+    ):
+        out_t = tmp_path / f"acc_tamper_{tag}.pdf"
+        with pytest.raises(ReportPDFError, match="EKB"):
+            call(out_t)
+        assert not out_t.exists()
 
     case_apex = _case_matching_plan()
     case_apex["implant"].pop("axis_lps", None)
