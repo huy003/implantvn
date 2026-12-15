@@ -73,7 +73,7 @@ _ZERO_DIST_EPS = 1e-12
 _CONTACT_AREA_EPS = 1e-12
 _PARALLEL_EDGE_EPS = 1e-12
 _BNB_TOL_MM = 5e-5
-_BNB_MAX_DEPTH = 18
+_BNB_MAX_DEPTH = 22
 _BNB_BATCH_TRIS = 512
 _BNB_MAX_ITERS = 64
 _CONTACT_SUBDIV_MAX_DEPTH = 12
@@ -370,7 +370,19 @@ def _validate_closed_outward_mesh(
     if len(d_uniq) != 3 * n_faces:
         raise CrownError(f"{role} mesh has inconsistent face winding (duplicate directed half-edges)")
 
-    # Verify every face-connected shell has strictly positive enclosed volume (outward normals).
+    from .mesh_ops import MeshOpsError, mesh_topology_report
+    try:
+        topo = mesh_topology_report(v, f)
+    except (MeshOpsError, TypeError, ValueError) as exc:
+        raise CrownError(f"{role} mesh failed topology validation: {exc}") from exc
+    if topo.n_nonmanifold_vertices > 0:
+        raise CrownError(
+            f"{role} mesh has {topo.n_nonmanifold_vertices} non-manifold/pinched vertex(es); "
+            "surface must be a closed 2-manifold"
+        )
+
+    # Verify every face-connected shell has strictly positive enclosed volume (outward normals)
+    # and genus-0 sphere topology (Euler characteristic == 2).
     face_ids = np.tile(np.arange(n_faces, dtype=np.int64), 3)
     if n_verts < (1 << 32):
         order = np.argsort(u_keys, kind="mergesort")
@@ -386,6 +398,15 @@ def _validate_closed_outward_mesh(
     n_comp, comp_labels = connected_components(adj, directed=False)
     for comp_idx in range(n_comp):
         comp_faces = f[comp_labels == comp_idx]
+        n_v_comp = int(len(np.unique(comp_faces)))
+        n_f_comp = int(len(comp_faces))
+        n_e_comp = (3 * n_f_comp) // 2
+        chi_comp = n_v_comp - n_e_comp + n_f_comp
+        if chi_comp != 2:
+            raise CrownError(
+                f"{role} mesh component {comp_idx} has Euler characteristic {chi_comp} != 2 "
+                "(non-zero genus is not supported as a closed solid crown shell)"
+            )
         vol = _signed_volume_faces(v, comp_faces)
         if not np.isfinite(vol) or vol <= _MIN_COMPONENT_VOLUME:
             raise CrownError(
@@ -742,7 +763,7 @@ class _MeshQueryAccel:
             return dist, closest, inside, tri_ids
 
         in_box = np.all((points > self.bbox_min) & (points < self.bbox_max), axis=1)
-        check_mask = in_box & (dist > _SURFACE_EPS)
+        check_mask = in_box & (dist > _ZERO_DIST_EPS)
         if np.any(check_mask):
             wn = self.winding_numbers(points[check_mask])
             inside[check_mask] = wn > 0.5
@@ -756,20 +777,15 @@ class _MeshQueryAccel:
         return sd, closest, inside
 
 
-def _convex_triangle_dist_upper_bound(
+def _triangle_vertex_dists_to_dst_tri(
     src_tris: np.ndarray,
     dst: _MeshQueryAccel,
     dst_tri_ids: np.ndarray,
 ) -> np.ndarray:
-    """Exact upper bound ``max_{x in T} d(x, S_dst) <= max_{i=0..2} d(v_i, T_dst)``.
-
-    Because every single triangle ``T_dst`` of ``dst`` is a convex subset of ``S_dst``,
-    ``x -> d(x, T_dst)`` is convex on R^3 and attains its maximum over ``T`` at a vertex
-    of ``T``. Holds for arbitrary convex or non-convex meshes and is strictly SE(3)-invariant.
-    """
+    """Return exact vertex-to-triangle distances ``(N, 3)`` from each vertex of ``src_tris`` to ``dst_tri_ids``."""
     n = len(src_tris)
     if n == 0:
-        return np.empty((0,), dtype=np.float64)
+        return np.empty((0, 3), dtype=np.float64)
 
     pts = src_tris.reshape(3 * n, 3)
     rep_ids = np.repeat(dst_tri_ids, 3)
@@ -781,7 +797,44 @@ def _convex_triangle_dist_upper_bound(
     )
     diff = pts - proj
     d2 = np.einsum("ij,ij->i", diff, diff).reshape(n, 3)
-    return np.sqrt(np.maximum(d2.max(axis=1), 0.0))
+    return np.sqrt(np.maximum(d2, 0.0))
+
+
+def _convex_triangle_dist_upper_bound(
+    src_tris: np.ndarray,
+    dst: _MeshQueryAccel,
+    dst_tri_ids: np.ndarray,
+) -> np.ndarray:
+    """Exact upper bound ``max_{x in T} d(x, S_dst) <= max_{i=0..2} d(v_i, T_dst)``.
+
+    Because every single triangle ``T_dst`` of ``dst`` is a convex subset of ``S_dst``,
+    ``x -> d(x, T_dst)`` is convex on R^3 and attains its maximum over ``T`` at a vertex
+    of ``T``. Holds for arbitrary convex or non-convex meshes and is strictly SE(3)-invariant.
+    """
+    if len(src_tris) == 0:
+        return np.empty((0,), dtype=np.float64)
+    return _triangle_vertex_dists_to_dst_tri(src_tris, dst, dst_tri_ids).max(axis=1)
+
+
+def _dual_convex_upper_bound(d_a: np.ndarray, d_b: np.ndarray) -> np.ndarray:
+    """Exact minimax dual bound ``min_{a in [0,1]} max_{i=0..2} ((1-a) d_a[i] + a d_b[i])``.
+
+    For any two triangles ``F_a, F_b subset S_dst``, ``(1-a) d(x, F_a) + a d(x, F_b)`` is
+    convex on ``T`` and everywhere ``>= d(x, S_dst)``. Tightly collapses 1D/2D medial ridges.
+    """
+    best = np.minimum(d_a.max(axis=1), d_b.max(axis=1))
+    diff = d_b - d_a
+    alphas = [np.full(len(d_a), 0.5, dtype=np.float64)]
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        denom = diff[:, i] - diff[:, j]
+        nz = np.abs(denom) > 1e-15
+        safe_d = np.where(nz, denom, 1.0)
+        raw = np.where(nz, (d_a[:, j] - d_a[:, i]) / safe_d, 0.5)
+        alphas.append(np.clip(raw, 0.0, 1.0))
+    for alpha in alphas:
+        val = np.max((1.0 - alpha)[:, None] * d_a + alpha[:, None] * d_b, axis=1)
+        best = np.minimum(best, val * (1.0 + 1e-14))
+    return best
 
 
 def _subdivide_triangles_1to4(tris: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1034,6 +1087,26 @@ def _max_penetration_bnb(
     best_src_pt: np.ndarray | None = None
     best_dst_pt: np.ndarray | None = None
 
+    # Exact SE(3)-invariant supporting-slab bounds from dst PCA frame + world AABB:
+    # every interior point p in int(Omega_dst) has d(p, S_dst) <= distance to every supporting slab.
+    dst_center = dst.used_vertices.mean(axis=0)
+    _, _, dst_pca = np.linalg.svd(dst.used_vertices - dst_center, full_matrices=False)
+    dst_proj = dst.used_vertices @ dst_pca.T
+    dst_pca_min = dst_proj.min(axis=0)
+    dst_pca_max = dst_proj.max(axis=0)
+
+    def _slab_upper_bound(tris: np.ndarray) -> np.ndarray:
+        ub_aabb = np.minimum(
+            tris.max(axis=1) - dst.bbox_min[None, :],
+            dst.bbox_max[None, :] - tris.min(axis=1),
+        ).min(axis=1)
+        p_pca = tris @ dst_pca.T
+        ub_obb = np.minimum(
+            p_pca.max(axis=1) - dst_pca_min[None, :],
+            dst_pca_max[None, :] - p_pca.min(axis=1),
+        ).min(axis=1)
+        return np.minimum(ub_aabb, ub_obb)
+
     def _update_from_points(pts: np.ndarray) -> None:
         nonlocal best_depth, best_src_pt, best_dst_pt
         if len(pts) == 0:
@@ -1054,7 +1127,7 @@ def _max_penetration_bnb(
                 best_dst_pt = cl[in_idx[k]].copy()
 
     def _prune_thresh() -> float:
-        return (best_depth + _BNB_TOL_MM) if best_depth > _SURFACE_EPS else _SURFACE_EPS
+        return (best_depth + _BNB_TOL_MM) if best_depth > _ZERO_DIST_EPS else _ZERO_DIST_EPS
 
     def _eval_batch_with_depths(
         tris: np.ndarray,
@@ -1087,8 +1160,8 @@ def _max_penetration_bnb(
                 best_src_pt = centroids[in_idx[k]].copy()
                 best_dst_pt = closest_c[in_idx[k]].copy()
 
-        # Bound 1: global 1-Lipschitz bound R_T - s(c, dst).
-        ub_lip = radii - sd_c
+        # Bound 1: global 1-Lipschitz bound R_T - s(c, dst) & exact supporting-slab bound.
+        ub_lip = np.minimum(radii - sd_c, _slab_upper_bound(tris))
         thresh = _prune_thresh()
         keep1 = ub_lip > thresh
         if not np.any(keep1):
@@ -1105,7 +1178,8 @@ def _max_penetration_bnb(
         surv_dep = depths[keep1]
 
         # Bound 2: exact convex-triangle bound max_{i=0..2} d(v_i, T_dst(c)) eliminates flat plateaus.
-        ub_conv = _convex_triangle_dist_upper_bound(surv_tris, dst, surv_tri_ids)
+        d1_mat = _triangle_vertex_dists_to_dst_tri(surv_tris, dst, surv_tri_ids)
+        ub_conv = d1_mat.max(axis=1)
         ub = np.minimum(surv_lip, ub_conv)
 
         keep2 = ub > thresh
@@ -1118,8 +1192,42 @@ def _max_penetration_bnb(
 
         surv_tris = surv_tris[keep2]
         ub = ub[keep2]
+        surv_tri_ids = surv_tri_ids[keep2]
+        d1_mat = d1_mat[keep2]
         surv_in = surv_in[keep2]
         surv_dep = surv_dep[keep2]
+
+        # Bound 2b: exact dual two-face convex bound using closest face to the farthest vertex
+        # collapses 1D/2D medial ridges (e.g. L-prism inradius plateaus) in O(1) iterations.
+        far_vi = np.argmax(d1_mat, axis=1)
+        far_pts = surv_tris[np.arange(len(surv_tris)), far_vi]
+        sd_f, cl_f, in_f, tri_f = dst.signed_distances_with_tri(far_pts)
+        if np.any(in_f):
+            f_idx = np.nonzero(in_f)[0]
+            depths_f = -sd_f[f_idx]
+            kf = int(np.argmax(depths_f))
+            d_val_f = float(depths_f[kf])
+            if d_val_f > best_depth:
+                best_depth = d_val_f
+                best_src_pt = far_pts[f_idx[kf]].copy()
+                best_dst_pt = cl_f[f_idx[kf]].copy()
+                thresh = _prune_thresh()
+        diff_tri = tri_f != surv_tri_ids
+        if np.any(diff_tri):
+            d2_mat = _triangle_vertex_dists_to_dst_tri(surv_tris[diff_tri], dst, tri_f[diff_tri])
+            ub_dual = _dual_convex_upper_bound(d1_mat[diff_tri], d2_mat)
+            ub[diff_tri] = np.minimum(ub[diff_tri], ub_dual)
+        keep2b = ub > thresh
+        if not np.any(keep2b):
+            return (
+                np.empty((0, 3, 3), dtype=np.float64),
+                np.empty((0,), dtype=np.float64),
+                np.empty((0,), dtype=np.int32),
+            )
+        surv_tris = surv_tris[keep2b]
+        ub = ub[keep2b]
+        surv_in = surv_in[keep2b]
+        surv_dep = surv_dep[keep2b]
 
         # Exact connectedness pruning: exterior triangle (centroid outside dst) that does not
         # intersect any triangle of S_dst cannot contain any point inside int(Omega_dst).
@@ -1154,6 +1262,15 @@ def _max_penetration_bnb(
     if best_depth > 0 and (stop_on_contact or best_depth + _ZERO_DIST_EPS >= box_bound):
         return best_depth, best_src_pt, best_dst_pt
 
+    # Fast exact separation certificate: if both closed solids are proven non-overlapping
+    # (including rotated flush-touching faces), interior depth is identically 0.0 without BnB.
+    if best_depth <= _ZERO_DIST_EPS:
+        try:
+            if not _overlaps(src, dst, ()):
+                return 0.0, None, None
+        except CrownError:
+            pass
+
     # Conservative exact filter: triangles whose AABB cannot touch dst AABB have zero interior points.
     t_ov = np.all((src.tri_min <= dst.bbox_max) & (src.tri_max >= dst.bbox_min), axis=1)
     if not np.any(t_ov):
@@ -1164,13 +1281,17 @@ def _max_penetration_bnb(
         init_tris, np.zeros(len(init_tris), dtype=np.int32)
     )
 
+    exhausted_depth_ub = 0.0
     for _ in range(_BNB_MAX_ITERS):
         if len(pool_tris) == 0 or (stop_on_contact and best_depth > 0):
             break
 
         thresh = _prune_thresh()
-        if stop_on_contact and np.any((pool_ubs > thresh) & (pool_depths >= _BNB_MAX_DEPTH)):
-            raise CrownError("Could not exclude collision at subdivision limit")
+        too_deep = (pool_ubs > thresh) & (pool_depths >= _BNB_MAX_DEPTH)
+        if np.any(too_deep):
+            if stop_on_contact:
+                raise CrownError("Could not exclude collision at subdivision limit")
+            exhausted_depth_ub = max(exhausted_depth_ub, float(pool_ubs[too_deep].max()))
         alive = (pool_ubs > thresh) & (pool_depths < _BNB_MAX_DEPTH)
         if not np.any(alive):
             break
@@ -1215,8 +1336,15 @@ def _max_penetration_bnb(
                 pool_ubs = np.concatenate((pool_ubs, new_ubs), axis=0)
                 pool_depths = np.concatenate((pool_depths, new_deps), axis=0)
 
-    if stop_on_contact and best_depth == 0 and np.any(pool_ubs > _prune_thresh()):
-        raise CrownError("Could not exclude collision at iteration limit")
+    rem_thresh = _prune_thresh()
+    rem_ub = float(pool_ubs.max()) if len(pool_ubs) > 0 else 0.0
+    worst_uncertified = max(rem_ub, exhausted_depth_ub)
+    if not (stop_on_contact and best_depth > 0.0):
+        if worst_uncertified > rem_thresh:
+            raise CrownError(
+                f"Exhausted penetration branch-and-bound budget before certifying depth "
+                f"(lower_bound={best_depth:.6g} mm, upper_bound={worst_uncertified:.6g} mm)"
+            )
     return best_depth, best_src_pt, best_dst_pt
 
 
@@ -1448,21 +1576,53 @@ def _compute_contact_validated(
     pen_other_pt: np.ndarray | None = None
 
     if aabbs_overlap:
-        # Side 1: crown surface points strictly inside other solid.
-        depth_a, src_a, dst_b = _max_penetration_bnb(accel_a, accel_b, initial_depth=0.0)
-        if depth_a > max_pen and src_a is not None and dst_b is not None:
-            max_pen = depth_a
-            pen_crown_pt = src_a
-            pen_other_pt = dst_b
+        confirmed_overlap: bool | None = None
+        try:
+            confirmed_overlap = _overlaps(accel_a, accel_b, ())
+        except CrownError:
+            confirmed_overlap = None
 
-        # Side 2: other surface points strictly inside crown solid (pruned against Side 1 best).
-        depth_b, src_b, dst_a = _max_penetration_bnb(accel_b, accel_a, initial_depth=max_pen)
-        if depth_b > max_pen and src_b is not None and dst_a is not None:
-            max_pen = depth_b
-            pen_crown_pt = dst_a
-            pen_other_pt = src_b
+        if confirmed_overlap is not False:
+            # Symmetric two-sided vertex+centroid seed before BnB so coplanar faces on one
+            # side immediately benefit from deep interior witnesses on the opposite side.
+            for src_s, dst_s, swap_out in ((accel_a, accel_b, False), (accel_b, accel_a, True)):
+                seed_pts = np.vstack((src_s.used_vertices, src_s.centroids))
+                in_b = np.all((seed_pts > dst_s.bbox_min) & (seed_pts < dst_s.bbox_max), axis=1)
+                if np.any(in_b):
+                    cand_s = seed_pts[in_b]
+                    sd_s, cl_s, inside_s, _ = dst_s.signed_distances_with_tri(cand_s)
+                    if np.any(inside_s):
+                        in_idx = np.nonzero(inside_s)[0]
+                        depths_s = -sd_s[in_idx]
+                        ks = int(np.argmax(depths_s))
+                        d_s = float(depths_s[ks])
+                        if d_s > max_pen:
+                            max_pen = d_s
+                            if swap_out:
+                                pen_crown_pt = cl_s[in_idx[ks]].copy()
+                                pen_other_pt = cand_s[in_idx[ks]].copy()
+                            else:
+                                pen_crown_pt = cand_s[in_idx[ks]].copy()
+                                pen_other_pt = cl_s[in_idx[ks]].copy()
 
-    if max_pen > _SURFACE_EPS and pen_crown_pt is not None and pen_other_pt is not None:
+            # Side 1: crown surface points strictly inside other solid.
+            depth_a, src_a, dst_b = _max_penetration_bnb(accel_a, accel_b, initial_depth=max_pen)
+            if depth_a > max_pen and src_a is not None and dst_b is not None:
+                max_pen = depth_a
+                pen_crown_pt = src_a
+                pen_other_pt = dst_b
+
+            # Side 2: other surface points strictly inside crown solid (pruned against Side 1 best).
+            depth_b, src_b, dst_a = _max_penetration_bnb(accel_b, accel_a, initial_depth=max_pen)
+            if depth_b > max_pen and src_b is not None and dst_a is not None:
+                max_pen = depth_b
+                pen_crown_pt = dst_a
+                pen_other_pt = src_b
+
+            if confirmed_overlap is True and max_pen <= _ZERO_DIST_EPS:
+                raise CrownError("Interpenetrating meshes with indeterminate penetration depth")
+
+    if max_pen > _ZERO_DIST_EPS and pen_crown_pt is not None and pen_other_pt is not None:
         penetrating = True
         min_signed = -max_pen
         max_penetration = max_pen
@@ -1738,7 +1898,7 @@ class CollisionSettings:
     inner_wall_lps: Any
     config: CrownEvalConfig
     profile: ThicknessProfile | None = None
-    mesiodistal_lps: Any = (1., 0., 0.)
+    mesiodistal_lps: Any = None
     max_iterations: int = 1000
     max_move_mm: float = 1.0
     max_shrink_fraction: float = 0.1
@@ -1888,7 +2048,7 @@ def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indice
                         boundary.patch_axis = na[opposed[0]].copy()
         if not possible.any():
             continue
-        cut = possible & (norm > (eps if include_touch else _SURFACE_EPS))
+        cut = possible & (norm > eps)
         if cut.any():
             line = direction[cut] / norm[cut, None]
             a0, a1 = _plane_cut_interval(*ta[cut].transpose(1, 0, 2), *da[cut].T, line, eps)
@@ -1979,11 +2139,64 @@ def _boundary_overlap(a, b, boundary):
             if min(pa.max() - pb.min(), pb.max() - pa.min()) <= _ZERO_DIST_EPS:
                 return False
 
-    # Seek a positive witness on the boundary triangle nearest the opposite
-    # centre. Bound exact winding work independently of the number of pairs.
+    # Seek a local separating plane on the AABB-overlapping sub-surfaces (handles
+    # non-convex tangent contacts such as a deformed crown with frozen cervical collar).
+    # Theorem: if S_A cap BBox(B) <= c <= S_B cap BBox(A), any open overlap U must
+    # contain at least one vertex/centroid of B_near on the '+' side inside A, or of
+    # A_near on the '-' side inside B.
+    a_ov = np.all((a.tri_min <= b.bbox_max + _ZERO_DIST_EPS) & (a.tri_max >= b.bbox_min - _ZERO_DIST_EPS), axis=1)
+    b_ov = np.all((b.tri_min <= a.bbox_max + _ZERO_DIST_EPS) & (b.tri_max >= a.bbox_min - _ZERO_DIST_EPS), axis=1)
+    if a_ov.any() and b_ov.any():
+        va_near = a.vertices[np.unique(a.faces[a_ov])]
+        vb_near = b.vertices[np.unique(b.faces[b_ov])]
+        ca_near = a.centroids[a_ov]
+        cb_near = b.centroids[b_ov]
+        for direction in chain(axes, na, -nb, _boundary_edge_axes(a, b, boundary.pairs)):
+            if direction is None:
+                continue
+            norm = np.linalg.norm(direction)
+            if norm <= _ZERO_DIST_EPS:
+                continue
+            axis = direction / norm
+            pa_n = va_near @ axis
+            pb_n = vb_near @ axis
+            sep_ab = pa_n.max() - pb_n.min()
+            sep_ba = pb_n.max() - pa_n.min()
+            if min(sep_ab, sep_ba) <= _ZERO_DIST_EPS:
+                if sep_ba < sep_ab:
+                    axis = -axis
+                    pa_n = -pa_n
+                    pb_n = -pb_n
+                c_plane = 0.5 * (float(pa_n.max()) + float(pb_n.min()))
+                pts_b = np.vstack((vb_near, cb_near))
+                b_pos = (pts_b @ axis) > (c_plane + _ZERO_DIST_EPS)
+                if np.any(b_pos) and np.any(a.winding_numbers(pts_b[b_pos]) > 0.5):
+                    return True
+                pts_a = np.vstack((va_near, ca_near))
+                a_neg = (pts_a @ axis) < (c_plane - _ZERO_DIST_EPS)
+                if np.any(a_neg) and np.any(b.winding_numbers(pts_a[a_neg]) > 0.5):
+                    return True
+                return False
+
+    # Seek a positive witness across all BVH boundary candidate faces (prioritized
+    # by proximity to the opposite surface, not just one triangle near the global
+    # centroid, so concave multi-point occlusal contacts are never missed).
+    max_faces = max(_BOUNDARY_PAIR_LIMIT * 4, 128)
     for src, dst, ids in ((a, b, ia), (b, a, ib)):
-        tri = ids[np.argmin(np.linalg.norm(src.centroids[ids] - dst.used_vertices.mean(axis=0), axis=1))]
-        points = np.vstack((src.vertices[src.faces[tri]], src.centroids[tri]))
+        if not len(ids):
+            continue
+        sub_ids = ids
+        if len(sub_ids) > max_faces:
+            surf_d = dst._ub_tree.query(src.centroids[sub_ids], k=1)[0]
+            order = np.argsort(surf_d)
+            sub_ids = sub_ids[order[:max_faces]]
+        tri_v = src.vertices[src.faces[sub_ids]]
+        mids = 0.5 * (tri_v + np.roll(tri_v, -1, axis=1))
+        points = np.vstack((
+            src.vertices[np.unique(src.faces[sub_ids])],
+            src.centroids[sub_ids],
+            mids.reshape(-1, 3),
+        ))
         if dst.signed_distances(points)[2].any():
             return True
     raise CrownError("Indeterminate boundary contact between crown surfaces")
@@ -2056,6 +2269,51 @@ def _cervical_weights(mesh, axis, settings):
     return smoothstep_s(np.clip(height / ramp, 0, 1))[:, None], collar
 
 
+def _resolve_mesiodistal_axis(
+    axis: np.ndarray,
+    mesiodistal_lps: Any,
+    original: _MeshQueryAccel,
+    neighbours: list[_MeshQueryAccel],
+) -> np.ndarray:
+    """Return an SO(3)-equivariant unit mesiodistal axis strictly orthogonal to ``axis``."""
+    if mesiodistal_lps is not None:
+        md_raw = _unit_direction(mesiodistal_lps, "mesiodistal_lps")
+        md_perp = md_raw - float(np.dot(md_raw, axis)) * axis
+        perp_norm = float(np.linalg.norm(md_perp))
+        if not np.isfinite(perp_norm) or perp_norm <= 1e-3:
+            raise CrownError("mesiodistal_lps must not be parallel to direction_lps")
+        return md_perp / perp_norm
+
+    center = original.used_vertices.mean(axis=0)
+    if len(neighbours) == 2:
+        diff = neighbours[1].used_vertices.mean(axis=0) - neighbours[0].used_vertices.mean(axis=0)
+        diff_perp = diff - float(np.dot(diff, axis)) * axis
+        norm = float(np.linalg.norm(diff_perp))
+        if np.isfinite(norm) and norm > _MIN_VECTOR_NORM:
+            return diff_perp / norm
+    if len(neighbours) >= 1:
+        for nb in neighbours:
+            diff = nb.used_vertices.mean(axis=0) - center
+            diff_perp = diff - float(np.dot(diff, axis)) * axis
+            norm = float(np.linalg.norm(diff_perp))
+            if np.isfinite(norm) and norm > _MIN_VECTOR_NORM:
+                return diff_perp / norm
+
+    # Opposing-only or axially stacked fallback: intrinsic transverse principal axis of crown,
+    # falling back to singularity-free minimum-component orthogonal basis on S^2.
+    rel = original.used_vertices - center
+    proj = rel - np.outer(rel @ axis, axis)
+    _, sv, vt = np.linalg.svd(proj, full_matrices=False)
+    if len(sv) >= 2 and sv[0] > _MIN_VECTOR_NORM and sv[0] > 1.001 * sv[1]:
+        cand = vt[0] - float(np.dot(vt[0], axis)) * axis
+        cn = float(np.linalg.norm(cand))
+        if cn > _MIN_VECTOR_NORM:
+            return cand / cn
+    ref = np.eye(3, dtype=np.float64)[int(np.argmin(np.abs(axis)))]
+    ortho = np.cross(axis, ref)
+    return ortho / float(np.linalg.norm(ortho))
+
+
 def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                            settings: CollisionSettings) -> CollisionResult:
     """R-08 CAD 0x180106b10 on a closed outer envelope, without mutating inputs.
@@ -2066,6 +2324,7 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
     """
     from .crown_eval import _mesh_query, audit_wall_thickness, margin_seal_gap_mm, audit_cervical_join
     from .crown_bottom import stitch_cervical_band
+    from .mesh_selfint import self_intersections
 
     if not isinstance(settings, CollisionSettings):
         raise CrownError("CollisionSettings required")
@@ -2079,14 +2338,22 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
     if max_shrink >= 1:
         raise CrownError("max_shrink_fraction must be less than one")
     axis = _unit_direction(settings.direction_lps, "direction_lps")
-    x = _unit_direction(settings.mesiodistal_lps, "mesiodistal_lps")
     original = _mesh_query(crown_mesh, "crown")
+    comp_labels = _vertex_components(original.faces, len(original.vertices))
+    if len(np.unique(comp_labels[original.faces[:, 0]])) != 1:
+        raise CrownError("Crown envelope must be a single connected closed shell")
     neighbours = [_mesh_query(mesh, "adjacent") for mesh in adjacent_meshes]
     opposing = _mesh_query(opposing_mesh, "opposing") if opposing_mesh is not None else None
     if len(neighbours) > 2 or (not neighbours and opposing is None):
         raise CrownError("Expected one or two neighbours and/or an opposing mesh")
+    x = _resolve_mesiodistal_axis(axis, settings.mesiodistal_lps, original, neighbours)
     center = original.used_vertices.mean(axis=0)
-    directions = [other.used_vertices.mean(axis=0) - center for other in neighbours]
+    # Mode 1 push direction is strictly projected orthogonal to occlusal ``axis`` so
+    # adjacent teeth with deep roots never push the crown axially into the antagonist.
+    directions = []
+    for other in neighbours:
+        raw_dir = other.used_vertices.mean(axis=0) - center
+        directions.append(raw_dir - float(np.dot(raw_dir, axis)) * axis)
     faces = original.faces
     vertices = original.vertices.copy()
     pose = np.eye(4)
@@ -2118,6 +2385,11 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                 if seal.exceeds_max_gap:
                     raise CrownError("The thickness profile margin exceeds the configured seal gap")
         if mode is None:
+            n_self_int = int(self_intersections(vertices, faces, check_patch=True)[0])
+            if n_self_int > 0:
+                raise CrownError(f"Collision correction induced {n_self_int} self-intersecting triangle pair(s)")
+            if _signed_volume_faces(vertices, faces) <= _MIN_COMPONENT_VOLUME:
+                raise CrownError("Collision correction collapsed crown enclosed volume")
             local = (vertices - original.vertices) - pose[:3, 3]
             reference = (np.array(settings.profile.margin_lps, float, copy=True)
                          if settings.profile is not None else None)
@@ -2129,6 +2401,9 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                         vertices, faces, settings.cervical_join, settings.profile.occlusal_direction_lps)
                 except MeshError as exc:
                     raise CrownError(f"Cervical join: {exc}") from exc
+                n_join_si = int(self_intersections(vertices, faces, check_patch=True)[0])
+                if n_join_si > 0:
+                    raise CrownError(f"Cervical join induced {n_join_si} self-intersecting triangle pair(s)")
                 contexts = neighbours + ([] if opposing is None else [opposing])
                 audit = audit_cervical_join((vertices, faces), vertices[rim], count, contexts, settings)
                 minimum = audit.min_sampled_wall_mm
