@@ -7,6 +7,7 @@ Report chỉ render khi toàn bộ chuỗi upstream là approved.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -22,6 +23,33 @@ ALLOWED = {
 
 class ReviewError(Exception):
     pass
+
+
+# Danh tính máy/AI không bao giờ được duyệt (P2-7, AUDIT-V215 P2-3). Siết hơn hoặc bằng
+# ``workflow_gate.is_ai_actor``: rỗng, system, ai, tên model/hãng và mọi tiền tố agent*.
+_AI_ACTOR_TOKENS = frozenset({
+    "ai", "system", "claude", "gemini", "codex", "openai", "gpt", "chatgpt", "bot", "chatbot",
+    "assistant", "llm", "anthropic", "copilot", "antigravity", "agent", "subagent", "auto",
+    "automated", "none", "null",
+})
+_AI_ACTOR_PREFIXES = (
+    "agent", "subagent", "claude", "gemini", "codex", "openai", "gpt", "chatgpt", "anthropic",
+    "llm", "antigravity", "assistant",
+)
+_ACTOR_SPLIT = re.compile(r"[\s_\-./:@,;()\[\]{}]+")
+
+
+def is_ai_actor(by: object) -> bool:
+    """True nếu ``by`` rỗng/không phải chuỗi, ``system`` hoặc danh tính AI/agent (fail closed)."""
+    if not isinstance(by, str):
+        return True
+    cleaned = by.strip().lower()
+    if not cleaned:
+        return True
+    for token in [cleaned] + [t for t in _ACTOR_SPLIT.split(cleaned) if t]:
+        if token in _AI_ACTOR_TOKENS or token.startswith(_AI_ACTOR_PREFIXES):
+            return True
+    return False
 
 
 @dataclass
@@ -54,7 +82,7 @@ class ReviewGraph:
             bad = [d for d in self.upstream(aid) if self.a[d].state != "approved"]
             if bad:
                 raise ReviewError(f"{aid}: upstream chưa duyệt {bad}")
-            if by == "ai" or by.startswith("agent"):
+            if is_ai_actor(by):
                 raise ReviewError("AI/agent không được duyệt")
         self._log(aid, art.state, new, note, by)
         art.state = new

@@ -1,0 +1,524 @@
+"""V2-50: Opus 5.5 recheck P1-1/P1-2/P1-3 clinical gates + P2-5/P2-6/P2-7.
+
+Synthetic phantoms with analytic answers. Test thresholds are TEST values, not clinical ones.
+"""
+from __future__ import annotations
+
+import gc
+import sys
+import weakref
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+EXT = Path(__file__).resolve().parents[1] / "slicer" / "ImplantVN"
+sys.path.insert(0, str(EXT))
+from ImplantVNLib.logic import canal_step, launcher  # noqa: E402
+from ImplantVNLib.logic.canal_step import build_canal_draft  # noqa: E402
+from ImplantVNLib.logic.implant_edit import (  # noqa: E402
+    CLINICIAN_CANAL_INPUT,
+    FAIL,
+    PASS,
+    UNKNOWN,
+    EditContext,
+    EditPose,
+    build_editor_for_session,
+    evaluate_pose,
+    sync_clinician_canal,
+)
+from ImplantVNLib.logic.session_state import CADState, SessionState, SessionStateError  # noqa: E402
+from ImplantVNLib.logic.workflow_gate import WorkflowGate  # noqa: E402
+from ImplantVNLib.logic.workflow_gate import is_ai_actor as gate_is_ai_actor  # noqa: E402
+from ImplantVNLib.ui import prosthetic_panel, session_panel  # noqa: E402
+from ImplantVNLib.ui.canal_panel import CanalPanel, _CanalTimer  # noqa: E402
+from ImplantVNLib.ui.session_adapter import ShellSessionAdapter  # noqa: E402
+from ImplantVNLib.ui.session_panel import SessionPanel  # noqa: E402
+sys.path.pop(0)
+
+from ivn.decision.model import Constraint, DecisionConfig, Objective  # noqa: E402
+from ivn.review import Artifact, ReviewError, ReviewGraph, is_ai_actor  # noqa: E402
+
+DOCTOR = "SYNTHETIC-REVIEWER-1"
+
+
+# ----------------------------------------------------------------- P1-2 harness
+def _canal_harness(monkeypatch, actor):
+    """Real CanalPanel/_update_draft/ShellSessionAdapter/ReviewGraph without Qt or VTK (as V2-39)."""
+    who = {"actor": actor}
+    points = []
+    scene = canal_step.SlicerCanalScene.__new__(canal_step.SlicerCanalScene)
+    scene.model, scene.markups, scene.volume_node = Mock(), Mock(), Mock()
+    scene.affine_lps = np.eye(4)
+    scene.volume_node.GetImageData.return_value.GetExtent.return_value = (0, 10, 0, 10, 0, 10)
+    scene._check_nodes = Mock()
+    scene.point_indices = lambda: range(len(points))
+    scene._point_ras = points.__getitem__
+    scene.draft = scene.error = None
+    scene._inputs = ((), 1.)
+    monkeypatch.setattr(canal_step, "tube_polydata_ras", lambda draft: object())
+
+    bundle = SimpleNamespace(pathway="mandible")
+    editor = SimpleNamespace(preview_only=False, current_pose=None, set_clinician_canal=Mock(return_value=True))
+    session = SimpleNamespace(
+        gate=WorkflowGate(), demo_bundle=bundle, plan_edit=editor, layers=SimpleNamespace(mode="clinician"),
+        demo_scene=SimpleNamespace(volume_node=scene.volume_node), is_real_case=lambda: False, real_inputs={},
+    )
+
+    class Shell:
+        def refresh(self):
+            pass
+
+        def request_refresh(self):
+            pass
+
+    shell = Shell()
+    panel = shell.canal_panel = CanalPanel(session, lambda: who["actor"], shell.request_refresh)
+    panel._bundle, panel._scene, panel._volume = bundle, scene, scene.volume_node
+    panel._points = Mock(currentRow=0, count=1)
+    panel._radius = SimpleNamespace(value=1.)
+    panel._status = Mock()
+    panel._sync_selection = Mock()
+    panel.refresh = panel._update_status
+    panel._timer = _CanalTimer(Mock())
+    panel._timer.timeout.connect(panel._update_draft)
+    adapter = shell.session_adapter = ShellSessionAdapter(
+        session, editor_provider=lambda: None, window_step_provider=lambda: None,
+        actor_provider=lambda: who["actor"], status=pytest.fail, refresh=shell.refresh,
+    )
+    adapter.panel.bind_case(SessionState("synthetic", "SYNTHETIC_PHANTOM", "bundle", session.gate, CADState()))
+    adapter._remember_versions()
+    return SimpleNamespace(points=points, scene=scene, session=session, panel=panel, adapter=adapter,
+                           graph=session.gate.graph, editor=editor, who=who)
+
+
+def _edit(h):
+    h.panel._queue_update()
+    return h.panel.approval_blocker()
+
+
+def _approve_all(gate):
+    for step in range(1, 10):
+        gate.approve_step(step, DOCTOR)
+    assert gate.can_export_report()
+
+
+def _assert_invalidated(h, version, state):
+    canal = h.graph.a["anatomy_canal"]
+    assert canal.version == version + 1 and canal.state == state
+    for aid in ("bone_measurements", "implant_candidates", "approved_plan", "report_bundle"):
+        assert h.graph.a[aid].state == "superseded", aid
+    assert not h.session.gate.can_export_report()
+
+
+@pytest.mark.parametrize("actor,state", [("doctor", "edited_by_clinician"), ("ai", "draft_ai")])
+def test_p1_2_delete_approved_canal_to_one_and_zero_points_supersedes_plan(monkeypatch, actor, state):
+    h = _canal_harness(monkeypatch, "doctor")
+    h.points.extend([[0., 0., 0.], [0., 0., 2.]])
+    assert _edit(h) is None
+    _approve_all(h.session.gate)
+    h.who["actor"] = actor  # an AI-attributed change after approval must invalidate too
+    plan_version = h.graph.a["approved_plan"].version
+
+    version = h.graph.a["anatomy_canal"].version
+    h.points.pop()  # 1 point
+    assert _edit(h)
+    assert h.panel.draft is None
+    _assert_invalidated(h, version, state)
+    if actor == "doctor":
+        snapshot = deepcopy((h.graph.a, h.graph.log))
+        h.adapter._sync_inputs()  # the adapter must not version the same change twice
+        assert (h.graph.a, h.graph.log) == snapshot
+        assert len(h.adapter.panel.current_cad.canal_points_lps) == 1 and h.adapter.panel._stack.can_undo
+    assert h.panel.approval_blocker() and h.graph.a["anatomy_canal"].version == version + 1  # no-op re-check
+
+    version += 1
+    h.points.pop()  # 0 points
+    assert _edit(h)
+    _assert_invalidated(h, version, state)
+    assert h.graph.a["approved_plan"].version == plan_version  # superseded, not silently re-drafted
+
+
+@pytest.mark.parametrize("breakage", ["radius_zero", "radius_negative", "out_of_fov"])
+def test_p1_2_invalid_input_on_approved_canal_supersedes_plan(monkeypatch, breakage):
+    h = _canal_harness(monkeypatch, "doctor")
+    h.points.extend([[0., 0., 0.], [0., 0., 2.]])
+    assert _edit(h) is None
+    _approve_all(h.session.gate)
+    version = h.graph.a["anatomy_canal"].version
+    if breakage == "radius_zero":
+        h.panel._radius.value = 0.
+    elif breakage == "radius_negative":
+        h.panel._radius.value = -1.
+    else:
+        h.points[1][2] = 10.000001
+    assert _edit(h)
+    _assert_invalidated(h, version, "edited_by_clinician")
+
+
+def test_p1_2_never_approved_draft_keeps_v2_39_no_version_path(monkeypatch):
+    h = _canal_harness(monkeypatch, "doctor")
+    h.points.append([0., 0., 0.])
+    snapshot = deepcopy((h.graph.a, h.graph.log))
+    assert _edit(h)  # first point of a fresh draft
+    assert (h.graph.a, h.graph.log) == snapshot
+    h.points.append([0., 0., 2.])
+    assert _edit(h) is None
+    version = h.graph.a["anatomy_canal"].version
+    h.points.pop()  # edited_by_clinician, never approved -> still no version
+    assert _edit(h)
+    assert h.graph.a["anatomy_canal"].version == version
+    assert all(e["to"] != "approved" for e in h.graph.log if e["artifact"] == "anatomy_canal")
+
+
+def test_p1_2_states_other_than_draft_count_as_locked(monkeypatch):
+    h = _canal_harness(monkeypatch, "doctor")
+    h.points.extend([[0., 0., 0.], [0., 0., 2.]])
+    assert _edit(h) is None
+    h.session.gate.begin_review("anatomy_canal", DOCTOR)  # under_review, never approved
+    version = h.graph.a["anatomy_canal"].version
+    h.points.pop()
+    assert _edit(h)
+    assert h.graph.a["anatomy_canal"].version == version + 1
+
+
+def test_p1_1_canal_panel_pushes_clinician_canal_into_step7(monkeypatch):
+    h = _canal_harness(monkeypatch, "doctor")
+    assert h.session.real_inputs[CLINICIAN_CANAL_INPUT]() is None  # nothing drawn: AI mask fallback
+    h.points.extend([[0., 0., 0.], [0., 0., 2.]])
+    assert _edit(h) is None
+    path, error = h.editor.set_clinician_canal.call_args.args
+    assert path is h.panel.draft.path and error is None
+    h.points.pop()
+    assert _edit(h)
+    path, error = h.editor.set_clinician_canal.call_args.args
+    assert path is None and "hai điểm" in error
+
+
+# ----------------------------------------------------------------- P1-1 phantom
+def _canal_bundle(*, ai_mask=True):
+    """1 mm grid, LPS = index - 20. Implant D4 L10 at (0,0,4) along -S: axis segment z in [-6, 4]."""
+    n = 40
+    affine = np.eye(4)
+    affine[:3, 3] = (-20.0, -20.0, -20.0)
+    z = np.arange(n)[:, None, None] - 20.0
+    y = np.arange(n)[None, :, None] - 20.0
+    x = np.arange(n)[None, None, :] - 20.0
+    masks = {"bone": (np.abs(x) <= 10) & (np.abs(y) <= 10) & (z <= 5) & (z >= -20)}
+    if ai_mask:
+        # AI canal 2 mm too far laterally (voxels from x = 6): K7 mask clearance 2.197 mm, PASS on its own.
+        masks["mandibular_canal"] = (x >= 6) & (x <= 8) & (np.abs(z + 1) <= 1) & (np.abs(y) <= 10)
+    cons = (Constraint("C-CANAL", "clearance_canal_effective_mm", ">=", 1.5, source="test"),
+            Constraint("C-COL", "collision_canal", "==", False, source="test"))
+    return SimpleNamespace(
+        is_real=False, data_kind="SYNTHETIC_PHANTOM", pathway="mandible",
+        volume_data=np.zeros((n, n, n), dtype=np.float32), volume_affine_lps=affine,
+        masks={k: SimpleNamespace(data=v, affine_ijk_to_lps=affine) for k, v in masks.items()},
+        decision_config=DecisionConfig("T", DOCTOR, cons, (Objective("estimated_cost_vnd", "min"),)),
+        measurement_params={"error_budget_mm": 0.2, "min_wall_mm": 1.0, "bl_dir_lps": [1.0, 0.0, 0.0]},
+        selected_implant=SimpleNamespace(diameter_mm=4.0, length_mm=10.0, platform_lps=(0.0, 0.0, 4.0),
+                                         axis_lps=(0.0, 0.0, -1.0), catalog_ref=None, graft_type="none"),
+        selected_option_id="opt",
+    )
+
+
+POSE = EditPose((0.0, 0.0, 4.0), (0.0, 0.0, -1.0), 4.0, 10.0)
+# Straight canal along P at x = 3.4, z = -1, radius 1: analytic gap 3.4 - 2 - 1 = 0.4 mm.
+CLINICIAN = build_canal_draft([(3.4, -8.0, -1.0), (3.4, 0.0, -1.0), (3.4, 8.0, -1.0)], 1.0, input_frame="CBCT_LPS")
+
+
+def test_p1_1_ai_mask_alone_reports_the_optimistic_pass():
+    report = evaluate_pose(EditContext.from_bundle(_canal_bundle()), POSE)
+    assert report.metrics["clearance_canal_mm"] > 2.0
+    assert report.row("clearance_canal_effective_mm").status == PASS and report.verdict == PASS
+
+
+def test_p1_1_clinician_canal_closer_than_ai_mask_wins():
+    ctx = EditContext.from_bundle(_canal_bundle())
+    ctx.clinician_canal = CLINICIAN.path
+    report = evaluate_pose(ctx, POSE)
+    step3_gap = CLINICIAN.implant_gap_mm(POSE)
+    print("V2-50 P1-1 analytic=0.400 step3=%.6f step7=%.6f eff=%.6f verdict=%s" % (
+        step3_gap, report.metrics["clearance_canal_mm"], report.metrics["clearance_canal_effective_mm"], report.verdict))
+    assert step3_gap == pytest.approx(0.4, abs=1e-9)
+    assert report.metrics["clearance_canal_mm"] == step3_gap <= 0.4 + 1e-9
+    assert report.metrics["clearance_canal_effective_mm"] == pytest.approx(0.4 - 0.2, abs=1e-9)
+    assert report.metrics["collision_canal"] is False
+    assert report.row("clearance_canal_effective_mm").status == FAIL and report.verdict == FAIL
+
+
+def test_p1_1_min_rule_keeps_ai_mask_when_it_is_closer():
+    far = build_canal_draft([(9.0, -8.0, -1.0), (9.0, 8.0, -1.0)], 1.0, input_frame="CBCT_LPS")
+    ai_only = evaluate_pose(EditContext.from_bundle(_canal_bundle()), POSE).metrics
+    ctx = EditContext.from_bundle(_canal_bundle())
+    ctx.clinician_canal = far.path
+    merged = evaluate_pose(ctx, POSE).metrics
+    assert far.implant_gap_mm(POSE) == pytest.approx(6.0, abs=1e-9)
+    assert merged["clearance_canal_mm"] == ai_only["clearance_canal_mm"]
+    assert merged["clearance_canal_effective_mm"] == ai_only["clearance_canal_effective_mm"]
+
+
+def test_p1_1_collision_with_clinician_canal_is_reported():
+    hit = build_canal_draft([(2.5, -8.0, -1.0), (2.5, 8.0, -1.0)], 1.0, input_frame="CBCT_LPS")
+    ctx = EditContext.from_bundle(_canal_bundle())
+    ctx.clinician_canal = hit.path
+    report = evaluate_pose(ctx, POSE)
+    assert report.metrics["collision_canal"] is True and report.verdict == FAIL
+
+
+def test_p1_1_clinician_canal_without_ai_mask_and_invalid_manual_canal_fail_closed():
+    ctx = EditContext.from_bundle(_canal_bundle(ai_mask=False))
+    assert "clearance_canal_mm" not in evaluate_pose(ctx, POSE).metrics  # unchanged fallback
+    ctx.clinician_canal = CLINICIAN.path
+    assert evaluate_pose(ctx, POSE).metrics["clearance_canal_mm"] == pytest.approx(0.4, abs=1e-9)
+
+    bad = EditContext.from_bundle(_canal_bundle())
+    bad.clinician_canal_error = "Cần ít nhất hai điểm điều khiển theo thứ tự dọc ống."
+    report = evaluate_pose(bad, POSE)
+    assert report.metrics["clearance_canal_effective_mm"] is None
+    assert report.row("clearance_canal_effective_mm").status == UNKNOWN and report.verdict != PASS
+    assert "Bước 3" in report.reasons["clearance_canal_effective_mm"]
+
+
+def test_p1_1_no_manual_canal_is_byte_identical_to_previous_behaviour():
+    base = evaluate_pose(EditContext.from_bundle(_canal_bundle()), POSE)
+    session = SimpleNamespace(real_inputs={CLINICIAN_CANAL_INPUT: lambda: None})
+    ctx = EditContext.from_bundle(_canal_bundle())
+    from ImplantVNLib.logic.implant_edit import clinician_canal_for
+
+    ctx.clinician_canal, ctx.clinician_canal_error = clinician_canal_for(session)
+    again = evaluate_pose(ctx, POSE)
+    assert again.metrics == base.metrics and again.verdict == base.verdict
+    assert clinician_canal_for(SimpleNamespace()) == (None, None)
+
+    def broken():
+        raise RuntimeError("panel gone")
+
+    path, error = clinician_canal_for(SimpleNamespace(real_inputs={CLINICIAN_CANAL_INPUT: broken}))
+    assert path is None and "RuntimeError" in error
+
+
+def _editor_session(provider):
+    bundle = _canal_bundle()
+    gate = WorkflowGate()
+    for step in range(1, 7):
+        gate.approve_step(step, DOCTOR)
+    return SimpleNamespace(
+        demo_bundle=bundle, real_seed=None, demo_mode=False, demo_scene=None, gate=gate,
+        layers=SimpleNamespace(mode="clinician"), step_available=lambda idx: True,
+        approved_values=lambda: None, real_inputs={CLINICIAN_CANAL_INPUT: provider}, plan_edit=None,
+    )
+
+
+def test_p1_1_step7_editor_reads_and_resyncs_the_clinician_canal():
+    state = {"canal": None}
+    session = _editor_session(lambda: state["canal"])
+    editor = session.plan_edit = build_editor_for_session(session, actor_provider=lambda: DOCTOR)
+    assert editor.last_report.metrics["clearance_canal_mm"] > 2.0 and editor.last_report.verdict == PASS
+
+    state["canal"] = CLINICIAN.path  # clinician corrects the canal at Step 3
+    assert sync_clinician_canal(session) is True
+    assert editor.report_is_current
+    assert editor.last_report.metrics["clearance_canal_mm"] <= 0.4 + 1e-9
+    assert editor.last_report.verdict == FAIL
+    assert sync_clinician_canal(session) is False  # unchanged canal: no re-measure
+
+    state["canal"] = "Điểm thứ 2 nằm ngoài FOV CBCT."
+    assert sync_clinician_canal(session) is True
+    assert editor.last_report.metrics["clearance_canal_mm"] is None and editor.last_report.verdict != PASS
+
+    fresh = build_editor_for_session(_editor_session(lambda: CLINICIAN.path), actor_provider=lambda: DOCTOR)
+    assert fresh.last_report.metrics["clearance_canal_mm"] <= 0.4 + 1e-9
+
+
+# ----------------------------------------------------------------- P1-3
+def _cad(radius):
+    return CADState(canal_points_lps=((0.0, 0.0, 0.0), (0.0, 0.0, 2.0)), canal_radius_mm=radius)
+
+
+def test_p1_3_failed_open_unbinds_and_blocks_undo_redo_record(monkeypatch, tmp_path):
+    live = SimpleNamespace(gate=WorkflowGate())
+    gate_a, gate_b = live.gate, WorkflowGate()
+    applied = []
+
+    def install(state, bundle):
+        live.gate = state.gate  # the live session is already case B ...
+        raise RuntimeError("apply_cad failed")  # ... when the scene restore fails
+
+    panel = SessionPanel(capture=Mock(), install=install, apply_cad=applied.append, actor_provider=lambda: DOCTOR,
+                         status=Mock(), live_gate=lambda: live.gate)
+    panel.bind_case(SessionState("A", "SYNTHETIC_PHANTOM", "bundle", gate_a, CADState()))
+    panel.record_edit(_cad(1.0))
+    panel.record_edit(_cad(1.5))
+    panel.undo()
+    assert panel._stack.can_undo and panel._stack.can_redo
+
+    state_b = SessionState("B", "SYNTHETIC_PHANTOM", "bundle", gate_b, CADState())
+    monkeypatch.setattr(session_panel, "load_session", lambda path: state_b)
+    monkeypatch.setattr(session_panel, "load_session_bundle", lambda path, state: object())
+    with pytest.raises(RuntimeError, match="apply_cad failed"):
+        panel.open(tmp_path / "b.ivnsession")
+    assert panel._stack is None and panel._bound is None and live.gate is gate_b
+
+    applied.clear()
+    snapshot = deepcopy((gate_a.graph.a, gate_a.graph.log, gate_b.graph.a, gate_b.graph.log))
+    for action in (panel.undo, panel.redo, lambda: panel.record_edit(_cad(2.0))):
+        with pytest.raises(SessionStateError):
+            action()
+    assert applied == []
+    assert (gate_a.graph.a, gate_a.graph.log, gate_b.graph.a, gate_b.graph.log) == snapshot
+
+
+def test_p1_3_swapped_live_gate_blocks_every_command_before_flush():
+    live = SimpleNamespace(gate=WorkflowGate())
+    flushed, applied = [], []
+    panel = SessionPanel(capture=Mock(), install=Mock(), apply_cad=applied.append, actor_provider=lambda: DOCTOR,
+                         status=Mock(), before_action=lambda: flushed.append(1), live_gate=lambda: live.gate)
+    panel.bind_case(SessionState("A", "SYNTHETIC_PHANTOM", "bundle", live.gate, CADState()))
+    panel.record_edit(_cad(1.0))
+    panel.undo()
+    flushed.clear()
+    applied.clear()
+    live.gate = WorkflowGate()  # another case is on screen without bind_case
+    assert not panel.is_bound_to_live()
+    for action in (panel.undo, panel.redo, lambda: panel.record_edit(_cad(3.0))):
+        with pytest.raises(SessionStateError, match="Ca đang mở đã thay đổi"):
+            action()
+    assert flushed == [] and applied == []
+
+
+class _FakeShellSession:
+    def __init__(self):
+        self.gate = WorkflowGate()
+        self.demo_bundle = SimpleNamespace(data_kind="SYNTHETIC_PHANTOM", case_key="a", pathway="mandible")
+        self.layers = SimpleNamespace(mode="clinician")
+        self.plan_edit = None
+        self.case_id, self.current_step, self.site_fdi = "A", 3, 46
+        self.real_fdi_confirmed_by = self.real_seed = self.demo_scene = None
+
+    def switch_mode(self, mode):
+        self.layers.mode = mode
+
+    def load_demo_bundle(self, bundle, scene=None):
+        self.demo_bundle, self.gate = bundle, WorkflowGate()
+
+    def step_available(self, _idx):
+        return True
+
+    def select_step(self, idx):
+        self.current_step = idx
+
+    def is_real_case(self):
+        return False
+
+    def is_clinic_case(self):
+        return False
+
+
+def test_p1_3_shell_adapter_failed_install_cannot_write_case_a_onto_case_b(monkeypatch, tmp_path):
+    session = _FakeShellSession()
+    statuses = []
+    adapter = ShellSessionAdapter(session, editor_provider=lambda: None, window_step_provider=lambda: None,
+                                  actor_provider=lambda: DOCTOR, status=statuses.append, refresh=lambda: None)
+    adapter.bind_case()
+    gate_a = session.gate
+    assert adapter.panel._live_gate() is gate_a
+    adapter.panel.record_edit(_cad(1.0))
+    assert adapter.panel._stack.can_undo
+
+    gate_b = WorkflowGate()
+    state_b = SessionState("B", "SYNTHETIC_PHANTOM", "bundle", gate_b, _cad(2.0))
+    bundle_b = SimpleNamespace(data_kind="SYNTHETIC_PHANTOM", case_key="b", pathway="mandible")
+    monkeypatch.setattr(session_panel, "load_session", lambda path: state_b)
+    monkeypatch.setattr(session_panel, "load_session_bundle", lambda path, state: bundle_b)
+    calls = []
+
+    def failing_apply(cad):
+        calls.append(cad)
+        raise SessionStateError("Không thể khôi phục lưới IOS của phiên.")
+
+    monkeypatch.setattr(adapter, "apply_cad", failing_apply)
+    with pytest.raises(SessionStateError):
+        adapter.panel.open(tmp_path / "b.ivnsession")
+    assert session.gate is gate_b and session.demo_bundle is bundle_b
+    assert adapter.panel._stack is None and adapter.panel._bound is None
+
+    calls.clear()
+    snapshot = deepcopy((gate_a.graph.a, gate_a.graph.log, gate_b.graph.a, gate_b.graph.log))
+    for action in (adapter.panel.undo, adapter.panel.redo,
+                   lambda: adapter.panel.record_edit(_cad(4.0))):
+        with pytest.raises(SessionStateError):
+            action()
+    adapter._record(canal_radius_mm=5.0)  # editor commit path: BLOCKED, no snapshot painted
+    assert calls == [] and statuses and statuses[-1].startswith("BLOCKED")
+    assert (gate_a.graph.a, gate_a.graph.log, gate_b.graph.a, gate_b.graph.log) == snapshot
+
+
+# ----------------------------------------------------------------- P2-7 / P2-5 / P2-6
+AI_IDS = ["", "  ", "ai", "AI", "system", "System ", "claude", "Claude-Opus-5.5", "gemini", "gemini-3-pro", "codex",
+          "codex2", "openai", "gpt", "gpt-4o", "chatgpt", "bot", "assistant", "llm", "agent", "agent-neon",
+          "Agent_Carbon", "subagent", "anthropic", "copilot", "antigravity", "dr.claude", "review@bot", None, 7]
+HUMAN_IDS = [DOCTOR, "BAC-SI-TAI-MAY", "dr_a", "dr_minh", "doctor", "BS-Hai", "reviewer"]
+
+
+def _chain():
+    g = ReviewGraph()
+    g.add(Artifact("a", "seg"))
+    g.transition("a", "under_review", by=DOCTOR)
+    return g
+
+
+@pytest.mark.parametrize("by", AI_IDS)
+def test_p2_7_review_graph_rejects_every_ai_identity(by):
+    g = _chain()
+    with pytest.raises(ReviewError):
+        g.transition("a", "approved", by=by)
+    assert g.a["a"].state == "under_review"
+    assert is_ai_actor(by)
+
+
+@pytest.mark.parametrize("by", HUMAN_IDS)
+def test_p2_7_review_graph_accepts_identified_humans(by):
+    g = _chain()
+    g.transition("a", "approved", by=by)
+    assert g.a["a"].state == "approved" and not is_ai_actor(by)
+
+
+def test_p2_7_review_check_is_at_least_as_strict_as_workflow_gate():
+    for by in AI_IDS + HUMAN_IDS:
+        if isinstance(by, str) and gate_is_ai_actor(by):
+            assert is_ai_actor(by), by
+
+
+def test_p2_5_launcher_strips_optimize_and_startup():
+    env = {"PYTHONOPTIMIZE": "2", "PYTHONSTARTUP": "/tmp/evil.py", "PYTHONPATH": "x", "PATH": "p"}
+    child = launcher.build_environment(root=Path.cwd(), env=env, platform="win32")
+    assert "PYTHONOPTIMIZE" not in child and "PYTHONSTARTUP" not in child and "PYTHONPATH" not in child
+    assert child["PATH"] == "p" and child["PYTHONUTF8"] == "1"
+
+
+def test_p2_6_prosthetic_input_key_holds_the_bundle_not_its_address():
+    class Bundle:
+        pass
+
+    def key_for(bundle):
+        fake = SimpleNamespace(
+            session=SimpleNamespace(demo_bundle=bundle, demo_mode=False, real_fdi_confirmed=46,
+                                    current_real_pose=lambda: None),
+            _ios_provider=None,
+        )
+        return prosthetic_panel.ProstheticPanel._input_key(fake)
+
+    bundle = Bundle()
+    ref = weakref.ref(bundle)
+    key = key_for(bundle)
+    assert not isinstance(key[0], int)
+    assert key == key_for(bundle) and key[:2] == key_for(bundle)[:2]
+    assert key != key_for(Bundle())
+    del bundle
+    gc.collect()
+    assert ref() is not None  # the key keeps the bundle alive, so its id cannot be reused

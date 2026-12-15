@@ -64,7 +64,8 @@ def bundle_root(root, env, bundle_dir=None):
 
 def build_environment(root=ROOT, env=None, *, bundle_dir=None, platform=None):
     child = dict(os.environ if env is None else env)
-    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+    # PYTHONOPTIMIZE strips asserts; PYTHONSTARTUP runs arbitrary code (same as run_release_gate.py).
+    for name in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "PYTHONOPTIMIZE", "PYTHONSTARTUP"):
         child.pop(name, None)
     child.update(PYTHONUTF8="1", IMPLANTVN_ROOT=str(Path(root).resolve()), IMPLANTVN_NO_AUTOLOAD="1")
     if (platform or sys.platform) != "win32":

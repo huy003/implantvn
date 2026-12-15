@@ -72,6 +72,12 @@ class CanalPanel:
         self._measurement_error: Optional[str] = None
         self.clearance_mm: Optional[float] = None
         self.widget: Any = None
+        # P1-1: Step 7 reads the clinician canal through the session's input registry.
+        inputs = getattr(session, "real_inputs", None)
+        if isinstance(inputs, dict):
+            from ..logic.implant_edit import CLINICIAN_CANAL_INPUT
+
+            inputs[CLINICIAN_CANAL_INPUT] = self.clinician_canal
         try:
             import qt  # type: ignore
             import slicer  # type: ignore
@@ -318,6 +324,8 @@ class CanalPanel:
         changed = self._scene.update(self._radius.value)
         # Even the initial empty scene can contribute a radius to a session snapshot.
         if self._scene.draft is None:
+            if changed:
+                self._version_invalid_change()
             self._record_partial_history()
         if not changed:
             if self._scene.error:
@@ -332,6 +340,7 @@ class CanalPanel:
                 gate.mark_ai_regenerated(ARTIFACT_ID)
             else:
                 gate.record_placement_edit(ARTIFACT_ID, actor, note="Chỉnh bản nháp ống thần kinh.")
+        self._sync_step7()
 
         current_row = self._points.currentRow
         self._points.blockSignals(True)
@@ -344,6 +353,49 @@ class CanalPanel:
         self.refresh()
         if self._on_change is not None:
             self._on_change()
+
+    def _canal_was_approved(self) -> bool:
+        """True once anatomy_canal left the never-approved draft states (ReviewGraph state + log)."""
+        graph = self.session.gate.graph
+        art = graph.a.get(ARTIFACT_ID)
+        if art is None:
+            return False
+        if art.state not in ("draft_ai", "edited_by_clinician"):
+            return True  # approved / under_review / rejected / superseded
+        return any(event.get("artifact") == ARTIFACT_ID and event.get("to") == "approved"
+                   for event in graph.log)
+
+    def _version_invalid_change(self) -> None:
+        """P1-2: an invalid edit of a once-approved canal is still a content change.
+
+        V2-39 keeps never-approved 0/1-point drafts unversioned. After approval every
+        geometry change versions anatomy_canal and supersedes all downstream review,
+        including approved_plan, so export closes until the chain is reviewed again.
+        """
+        if not self._canal_was_approved():
+            return
+        gate = self.session.gate
+        actor = self._actor_provider()
+        if is_ai_actor(actor):
+            gate.mark_ai_regenerated(ARTIFACT_ID)
+        else:
+            # Directly on ReviewGraph: invalidation must not be blocked by the intake lock.
+            gate.graph.new_version(ARTIFACT_ID, by=str(actor).strip(), state="edited_by_clinician")
+
+    def clinician_canal(self) -> Any:
+        """Canal for Step 7: CanalPath, an error string for invalid manual points, or None."""
+        if self._scene is None or self._bundle is not self.session.demo_bundle or not self._eligible():
+            return None
+        if self._scene.draft is not None:
+            return self._scene.draft.path
+        if not len(self._scene.point_indices()):
+            return None  # nothing drawn: Step 7 keeps the AI mask
+        return self._scene.error or "Cần ít nhất hai điểm điều khiển theo thứ tự dọc ống."
+
+    def _sync_step7(self) -> None:
+        from ..logic.implant_edit import sync_clinician_canal
+
+        sync_clinician_canal(self.session)
 
     def _update_status(self) -> None:
         self.clearance_mm = None

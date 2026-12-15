@@ -84,6 +84,7 @@ class SessionPanel:
         before_action: Optional[Callable[[], None]] = None,
         refresh: Optional[Callable[[], None]] = None,
         can_edit: Optional[Callable[[], bool]] = None,
+        live_gate: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._capture = capture
         self._install = install
@@ -93,6 +94,8 @@ class SessionPanel:
         self._before_action = before_action
         self._refresh_shell = refresh
         self._can_edit = can_edit
+        # Returns the gate of the case currently shown. Commands may only touch the bound case.
+        self._live_gate = live_gate
         self._stack: Optional[CADCommandStack] = None
         self._bound: Optional[SessionState] = None
         self.widget: Any = None
@@ -119,6 +122,20 @@ class SessionPanel:
         if self._can_edit is not None and not self._can_edit():
             raise SessionStateError("Phiên CAD đang ở chế độ chỉ đọc.")
 
+    def is_bound_to_live(self) -> bool:
+        """True only while the command history belongs to the gate of the case on screen."""
+        if self._stack is None or self._bound is None:
+            return False
+        return self._live_gate is None or self._bound.gate is self._live_gate()
+
+    def _assert_bound(self, *, require_stack: bool = True) -> None:
+        # P1-3: never replay case A's history on case B (failed open, swapped gate).
+        if self._stack is None and not require_stack:
+            return
+        self._active()
+        if not self.is_bound_to_live():
+            raise SessionStateError("Ca đang mở đã thay đổi. Cần gắn lại bộ điều khiển phiên.")
+
     @property
     def current_cad(self) -> CADState:
         """Return a detached baseline for the next editor command."""
@@ -129,6 +146,7 @@ class SessionPanel:
 
         ``applied=True`` when the editor has already versioned the gate and shown the change."""
         self._assert_editable()
+        self._assert_bound()
         result = self._active().record(target, actor=self._actor(), applied=applied)
         self._notify_shell()
         return result
@@ -150,23 +168,37 @@ class SessionPanel:
         state = load_session(path)
         bundle = load_session_bundle(path, state)
         stack = CADCommandStack(state.cad, state.gate, self._apply_cad)
-        self._install(state, bundle)
+        try:
+            self._install(state, bundle)
+        except BaseException:
+            # P1-3: install may already have swapped the live bundle/gate. The old
+            # history must not stay bound to the new scene.
+            self._stack = self._bound = None
+            try:
+                self._notify_shell()
+            except Exception:  # noqa: BLE001 - keep the original install error
+                pass
+            raise
         self._stack, self._bound = stack, state
         self._notify_shell()
         return state
 
     def undo(self) -> Optional[CADState]:
         self._assert_editable()
+        self._assert_bound(require_stack=False)
         if self._before_action is not None:
             self._before_action()
+        self._assert_bound()
         result = self._active().undo(actor=self._actor())
         self._notify_shell()
         return result
 
     def redo(self) -> Optional[CADState]:
         self._assert_editable()
+        self._assert_bound(require_stack=False)
         if self._before_action is not None:
             self._before_action()
+        self._assert_bound()
         result = self._active().redo(actor=self._actor())
         self._notify_shell()
         return result
@@ -174,7 +206,7 @@ class SessionPanel:
     def refresh(self) -> None:
         if self.widget is not None:
             stack = self._stack
-            editable = self._can_edit is None or self._can_edit()
+            editable = (self._can_edit is None or self._can_edit()) and self.is_bound_to_live()
             self._buttons["save"].setEnabled(stack is not None)
             self._buttons["undo"].setEnabled(editable and stack is not None and stack.can_undo)
             self._buttons["redo"].setEnabled(editable and stack is not None and stack.can_redo)

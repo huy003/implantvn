@@ -56,6 +56,8 @@ LABEL_SEED_RESTORE_VI = "khôi phục vị trí ban đầu (L8)"
 ESTIMATED_POSE_VI = "ESTIMATED / CHƯA DUYỆT"
 RBH_MANUAL_VI = "bác sĩ đo tay xác nhận"
 DEFAULT_DEBOUNCE_MS = 350
+# Khóa ``ShellSession.real_inputs`` mà panel Bước 3 đăng ký để Bước 7 đọc ống bác sĩ vẽ (P1-1).
+CLINICIAN_CANAL_INPUT = "clinician_canal"
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 _STATUS_VI = {PASS: "PASS (ĐẠT)", FAIL: "FAIL (KHÔNG ĐẠT)", UNKNOWN: "UNKNOWN (CHƯA XÁC ĐỊNH)"}
@@ -428,6 +430,10 @@ class EditContext:
     bl_dir_lps: Optional[Tuple[float, float, float]]
     catalog: Tuple[Any, ...] = ()
     notes: List[str] = field(default_factory=list)
+    # P1-1: ống thần kinh bác sĩ vẽ/sửa ở Bước 3 (``ivn.canal.CanalPath``, CBCT_LPS mm). ``None`` = chưa vẽ tay
+    # (dùng mask AI như cũ). ``clinician_canal_error``: có điểm nhưng ống chưa hợp lệ -> số đo ống UNKNOWN.
+    clinician_canal: Any = None
+    clinician_canal_error: Optional[str] = None
 
     @classmethod
     def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None,
@@ -606,8 +612,10 @@ def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict
     plan = pose.to_plan(ctx.kind_for(pose.catalog_ref))
 
     names: List[str] = ["in_catalog"]
-    if "mandibular_canal" in ctx.masks:
-        names += ["clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal"]
+    ai_canal = "mandibular_canal" in ctx.masks
+    clinician_canal = ctx.clinician_canal is not None or ctx.clinician_canal_error is not None
+    if ai_canal or clinician_canal:
+        names += list(_CANAL_KEYS)
     if "adjacent_roots" in ctx.masks:
         names += ["clearance_root_mm", "clearance_root_effective_mm", "collision_root"]
     if ctx.pathway == "maxilla" or "maxillary_sinus" in ctx.masks:
@@ -634,7 +642,7 @@ def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict
                 plan,
                 ctx.volume,
                 dict(ctx.masks),
-                metric_names=tuple(names),
+                metric_names=tuple(n for n in names if ai_canal or n not in _CANAL_KEYS),
                 config=acfg,
                 site_fdi=None,
             )
@@ -648,8 +656,93 @@ def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict
                 if metrics[n] is None:
                     reasons[n] = "lỗi đo: %s" % exc
 
+    if clinician_canal:
+        _apply_clinician_canal(ctx, plan, metrics, reasons, ai_canal=ai_canal)
     _walls_and_containment(ctx, pose, metrics, reasons)
     return metrics, reasons
+
+
+_CANAL_KEYS = ("clearance_canal_mm", "clearance_canal_effective_mm", "collision_canal")
+
+
+def _apply_clinician_canal(
+    ctx: EditContext, plan: ImplantPlan, metrics: Dict[str, Any], reasons: Dict[str, str], *, ai_canal: bool
+) -> None:
+    """P1-1: đưa ống bác sĩ vẽ vào số đo an toàn Bước 7, bảo thủ theo ``safety_link`` (K10).
+
+    Cùng hàm đo với nhãn Bước 3 (``CanalDraft.implant_gap_mm``): cận dưới thân implant ↔ ống. Có cả mask AI
+    và ống bác sĩ -> lấy ``min`` (va chạm = OR); nguồn đã cấp mà không đo được -> ``None`` (UNKNOWN),
+    không bao giờ lấy số của nguồn còn lại để báo PASS.
+    """
+
+    def unknown(why: str) -> None:
+        for key in _CANAL_KEYS:
+            metrics[key] = None
+            reasons[key] = why
+
+    if ctx.clinician_canal is None or ctx.clinician_canal_error is not None:
+        unknown("ống thần kinh bác sĩ vẽ ở Bước 3 chưa hợp lệ: %s"
+                % (ctx.clinician_canal_error or "thiếu đường ống"))
+        return
+    if ctx.error_budget_mm is None or ctx.min_wall_mm is None:
+        unknown("thiếu error_budget_mm/min_wall_mm trong config của ca")
+        return
+    from ivn import safety_link
+
+    try:
+        config = safety_link.SafetyLinkConfig(canal=safety_link.CanalSafetyConfig(ctx.clinician_canal))
+        result = safety_link.measure_safety(plan, config, error_budget_mm=ctx.error_budget_mm)
+    except (safety_link.SafetyLinkError, GeometryError, DecisionError, ValueError) as exc:
+        unknown("không đo được khoảng cách tới ống bác sĩ vẽ: %s" % exc)
+        return
+    gap = result.metrics.get("clearance_canal_path_mm")
+    eff = result.metrics.get("clearance_canal_path_effective_mm")
+    collides = result.metrics.get("collision_canal_path")
+    if gap is None or eff is None or collides is None or not (math.isfinite(gap) and math.isfinite(eff)):
+        unknown("không đo được khoảng cách tới ống bác sĩ vẽ: %s"
+                % result.reasons.get("clearance_canal_path_mm", "thiếu số đo"))
+        return
+    gap, eff, collides = float(gap), float(eff), bool(collides)
+    if ai_canal:
+        ai = [metrics.get(key) for key in _CANAL_KEYS]
+        if any(value is None for value in ai):
+            return  # mask AI đã cấp nhưng không đo được: giữ UNKNOWN + lý do của mask
+        gap, eff = min(gap, float(ai[0])), min(eff, float(ai[1]))
+        collides = collides or bool(ai[2])
+    metrics.update(clearance_canal_mm=gap, clearance_canal_effective_mm=eff, collision_canal=collides)
+    for key in _CANAL_KEYS:
+        reasons.pop(key, None)
+
+
+def clinician_canal_for(session: Any) -> Tuple[Any, Optional[str]]:
+    """(CanalPath, None) | (None, lý do ống tay chưa hợp lệ) | (None, None) khi chưa vẽ tay.
+
+    Panel Bước 3 đăng ký ``session.real_inputs[CLINICIAN_CANAL_INPUT]``; đọc lỗi -> fail closed (UNKNOWN).
+    """
+    from ivn.canal import CanalPath
+
+    inputs = getattr(session, "real_inputs", None)
+    provider = inputs.get(CLINICIAN_CANAL_INPUT) if isinstance(inputs, dict) else None
+    if provider is None:
+        return None, None
+    try:
+        value = provider()
+    except Exception as exc:  # noqa: BLE001 - panel lỗi = không biết ống, không dùng mask AI để PASS
+        return None, "không đọc được ống bác sĩ vẽ (%s)" % type(exc).__name__
+    if value is None:
+        return None, None
+    if isinstance(value, CanalPath):
+        return value, None
+    return None, str(value) or "ống bác sĩ vẽ chưa hợp lệ"
+
+
+def sync_clinician_canal(session: Any) -> bool:
+    """Đồng bộ ống Bước 3 vào editor Bước 7 đang mở; True nếu đã đo lại."""
+    editor = getattr(session, "plan_edit", None)
+    if editor is None or getattr(editor, "preview_only", True) or not hasattr(editor, "set_clinician_canal"):
+        return False
+    path, error = clinician_canal_for(session)
+    return editor.set_clinician_canal(path, error)
 
 
 def _threshold_text(cons: Any) -> str:
@@ -846,6 +939,18 @@ class PlacementEditor:
         if self.preview_only:
             return SafetyReport((), UNKNOWN, {}, {})
         return evaluate_pose(self.ctx, pose)
+
+    def set_clinician_canal(self, path: Any, error: Optional[str] = None) -> bool:
+        """P1-1: ống Bước 3 đổi -> đo lại ngay tư thế hiện tại (không ghi version, không duyệt)."""
+        ctx = self.ctx
+        if self.preview_only or not isinstance(ctx, EditContext) or (
+                path is ctx.clinician_canal and error == ctx.clinician_canal_error):
+            return False
+        ctx.clinician_canal, ctx.clinician_canal_error = path, error
+        if not self.pending:  # debounce đang chờ sẽ đo với ctx mới
+            self.last_report = self._evaluate(self.current_pose)
+            self.report_pose = self.current_pose
+        return True
 
     # --- trạng thái ---------------------------------------------------
     @property
@@ -1397,6 +1502,8 @@ def build_editor_for_session(
         session.approved_values() if real and not preview else None,
         preview_only=preview,
     )
+    if not preview:
+        ctx.clinician_canal, ctx.clinician_canal_error = clinician_canal_for(session)
     scene = None
     refs = session.demo_scene
     if scene_factory is not None and refs is not None:
@@ -1445,6 +1552,8 @@ __all__ = [
     "apply_transform",
     "axis_tilt_deg",
     "build_editor_for_session",
+    "clinician_canal_for",
+    "sync_clinician_canal",
     "autoplan_preview_key",
     "prepare_autoplan",
     "preview_autoplan",

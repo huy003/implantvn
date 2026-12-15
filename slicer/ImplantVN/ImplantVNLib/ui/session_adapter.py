@@ -156,6 +156,7 @@ class ShellSessionAdapter:
             before_action=self._flush_editor,
             refresh=refresh,
             can_edit=self.can_edit,
+            live_gate=lambda: self.session.gate,
         )
         if self._reg is not None and self._canal is not None:
             self._connect_inputs()
@@ -429,6 +430,12 @@ class ShellSessionAdapter:
         if editor is not None and pose is not None and (editor.pending or editor.current_pose != pose):
             editor.restore_pose(pose)
 
+    def _sync_step7_canal(self) -> None:
+        """P1-1: Step 7 safety re-reads the clinician canal restored from the snapshot."""
+        from ..logic.implant_edit import sync_clinician_canal
+
+        sync_clinician_canal(self.session)
+
     def apply_cad(self, cad: CADState) -> None:
         """Áp snapshot lên cảnh/editor với observer bị chặn: không tạo chỉnh sửa hay duyệt."""
         if self._recording_inputs:
@@ -437,6 +444,7 @@ class ShellSessionAdapter:
         try:
             self._restore_registration(cad)
             self._restore_canal(cad)
+            self._sync_step7_canal()
             self._restore_pose(cad.implant_pose)
             self._set_windows(cad.guide_windows)
             self._remember_versions()
@@ -454,6 +462,8 @@ class ShellSessionAdapter:
             panel.record_edit(replace(panel.current_cad, **changes), applied="guide_windows" not in changes)
         except Exception as exc:  # noqa: BLE001 — từ chối (thiếu mã bác sĩ, chế độ chỉ đọc): trả cảnh về snapshot đang ghi
             self._status(f"BLOCKED: {exc}")
+            if not panel.is_bound_to_live():
+                return  # P1-3: never paint another case's snapshot onto this scene
             try:
                 self.apply_cad(panel.current_cad)
             except SessionStateError:
