@@ -18,10 +18,40 @@ from typing import Any, Dict, List, Optional, Sequence
 ROOT = Path(globals().get("__file__", sys.argv[0])).resolve().parents[1]
 EXTENSION = ROOT / "slicer" / "ImplantVN"
 
-if str(EXTENSION) not in sys.path:
-    sys.path.insert(0, str(EXTENSION))
-from ImplantVNLib.branding import get_brand  # noqa: E402
-from ImplantVNLib.logic import launcher  # noqa: E402
+
+def _load_stdlib_module(module_name: str, file_path: Path) -> Any:
+    """Load a pure-stdlib helper directly by file path without importing ``ImplantVNLib.logic``."""
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    if not file_path.is_file():
+        raise ImportError(f"Missing stdlib helper {module_name}")
+    spec = importlib.util.spec_from_file_location(module_name, str(file_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot create module spec for {module_name}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return mod
+
+
+try:
+    _branding = _load_stdlib_module(
+        "_ivn_smoke_branding", EXTENSION / "ImplantVNLib" / "branding.py"
+    )
+    launcher = _load_stdlib_module(
+        "_ivn_smoke_launcher", EXTENSION / "ImplantVNLib" / "logic" / "launcher.py"
+    )
+    get_brand = _branding.get_brand
+except Exception:
+    if __name__ == "__main__":
+        print("Smoke bundle startup failed. Run from the repository scripts folder.", file=sys.stderr)
+        raise SystemExit(1)
+    raise
 
 SMOKE_PYTEST_FILES: tuple[str, ...] = (
     "tests/test_v2_26_launcher.py",
@@ -454,4 +484,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        print("Smoke bundle execution failed. Check environment and clinic_preflight.py.", file=sys.stderr)
+        raise SystemExit(1)

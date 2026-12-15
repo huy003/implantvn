@@ -660,14 +660,19 @@ class StudioChrome:
         )
         self.footer = StudioFooter(brand=brand, qt_module=qt_module)
 
+        self._sync_cb: Callable[[], Any] = self.sync
+        self._advanced_toggled_cb: Callable[[bool], None] = self._on_shell_advanced_toggled
+        self._advanced_btn_connected: Any = None
+
         add_listener = getattr(self.shell, "add_refresh_listener", None)
         if callable(add_listener):
-            add_listener(self.sync)
+            add_listener(self._sync_cb)
         chairside = getattr(self.shell, "chairside", None)
         advanced_btn = getattr(chairside, "advanced", None)
         if advanced_btn is not None and hasattr(advanced_btn, "toggled"):
             try:
-                advanced_btn.toggled.connect(self._on_shell_advanced_toggled)
+                advanced_btn.toggled.connect(self._advanced_toggled_cb)
+                self._advanced_btn_connected = advanced_btn
             except Exception:  # noqa: BLE001 - mock objects without full Qt signal API
                 pass
 
@@ -744,7 +749,16 @@ class StudioChrome:
         self._disposed = True
         remove_listener = getattr(self.shell, "remove_refresh_listener", None)
         if callable(remove_listener):
-            remove_listener(self.sync)
+            remove_listener(self._sync_cb)
+        btn = self._advanced_btn_connected
+        self._advanced_btn_connected = None
+        if btn is not None and hasattr(btn, "toggled"):
+            disconnect = getattr(btn.toggled, "disconnect", None)
+            if callable(disconnect):
+                try:
+                    disconnect(self._advanced_toggled_cb)
+                except Exception:  # noqa: BLE001 - guard against disposed Qt widget/signal
+                    pass
 
 
 __all__ = [

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+import gc
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
+import weakref
 
 import numpy as np
 import pytest
@@ -19,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "slicer" / "Implant
 from ImplantVNLib.branding import BrandConfig, DEFAULT_BRAND, get_brand  # noqa: E402
 from ImplantVNLib.logic import real_segmentation as seg  # noqa: E402
 from ImplantVNLib.logic.real_sample import RealSampleError, _sha256  # noqa: E402
+from ImplantVNLib.ui import main_shell  # noqa: E402
 from ImplantVNLib.ui import studio_chrome as chrome  # noqa: E402
 from ivn.geom.dicom_io import Volume  # noqa: E402
 from ivn import seg_runner  # noqa: E402
@@ -35,6 +38,9 @@ class _FakeSignal:
 
     def connect(self, fn) -> None:
         self._callbacks.append(fn)
+
+    def disconnect(self, fn) -> None:
+        self._callbacks = [cb for cb in self._callbacks if cb is not fn and cb != fn]
 
     def emit(self, *args) -> None:
         for fn in list(self._callbacks):
@@ -348,9 +354,45 @@ def test_studio_chrome_wires_topbar_welcome_layout_mode_and_auto_hides_welcome()
     assert "SECRET_PHI" not in win._window_title
     assert ctrl.welcome.widget.visible is False
 
-    # Dispose unregisters refresh listener cleanly
+    # Dispose unregisters refresh listener and toggled signal cleanly
     ctrl.dispose()
-    assert ctrl.sync not in listeners
+    assert ctrl._sync_cb not in listeners
+    assert len(advanced_btn.toggled._callbacks) == 0
+
+
+def test_studio_chrome_dispose_releases_real_main_shell_listeners_and_gc() -> None:
+    """AUDIT-V255 P2-1: real ImplantVNShellView listener registry must not retain disposed StudioChrome."""
+    fake_qt = _fake_qt()
+    fake_slicer = _fake_slicer()
+
+    view = object.__new__(main_shell.ImplantVNShellView)
+    view._refresh_listeners = []
+    view.session = SimpleNamespace(demo_bundle=None, is_clinic_case=lambda: False)
+    advanced_btn = _FakeWidget("Nâng cao")
+    advanced_btn.setCheckable(True)
+    view.chairside = SimpleNamespace(advanced=advanced_btn, _change_case=lambda: None)
+    view._demo_case_combo = SimpleNamespace(findData=lambda _k: 0)
+
+    refs = []
+    for _ in range(3):
+        win = _FakeWidget()
+        manager = SimpleNamespace(setLayout=lambda _lid: None)
+        ctrl = chrome.StudioChrome(win, view, manager, fake_slicer, brand=DEFAULT_BRAND, qt_module=fake_qt)
+        refs.append(weakref.ref(ctrl))
+        assert len(view._refresh_listeners) == 1
+        assert len(advanced_btn.toggled._callbacks) == 1
+        ctrl.sync()
+        ctrl.dispose()
+        # Idempotent second dispose
+        ctrl.dispose()
+        assert len(view._refresh_listeners) == 0
+        assert len(advanced_btn.toggled._callbacks) == 0
+        del ctrl, win, manager
+
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+    assert view._refresh_listeners == []
+    assert advanced_btn.toggled._callbacks == []
 
 
 # ---------------------------------------------------------------------------
@@ -434,9 +476,18 @@ def test_windows_ntfs_junction_reparse_tag_is_rejected_fail_closed(
     orig_lstat = Path.lstat
 
     def fake_lstat(self: Path):
+        real_st = orig_lstat(self)
         if self == venv_dir:
-            return SimpleNamespace(st_reparse_tag=seg._IO_REPARSE_TAG_MOUNT_POINT)
-        return orig_lstat(self)
+            return SimpleNamespace(
+                st_mode=real_st.st_mode,
+                st_ino=real_st.st_ino,
+                st_dev=real_st.st_dev,
+                st_nlink=real_st.st_nlink,
+                st_size=real_st.st_size,
+                st_file_attributes=0x410,
+                st_reparse_tag=seg._IO_REPARSE_TAG_MOUNT_POINT,
+            )
+        return real_st
 
     monkeypatch.setattr(Path, "lstat", fake_lstat)
     assert seg._has_symlink_in_chain(exe) is True
@@ -444,17 +495,18 @@ def test_windows_ntfs_junction_reparse_tag_is_rejected_fail_closed(
         seg._segmentator_paths(seg_home, platform="win32")
 
 
-@pytest.mark.parametrize("bad_char", ["&", "|", "<", ">", "^", "%", "!"])
+@pytest.mark.parametrize("bad_token", ["&", "^", "%", "!", "(", ")", "'", "(())"])
 @pytest.mark.parametrize("ext", [".cmd", ".bat"])
-def test_real_segmentation_rejects_cmd_bat_launcher_with_shell_metachars(
+def test_real_segmentation_rejects_cmd_bat_launcher_with_win32_legal_metachars(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    bad_char: str,
+    bad_token: str,
     ext: str,
 ) -> None:
+    """Only creates Win32-legal folder names on disk (AUDIT-V255 P1-1 & P1-3)."""
     monkeypatch.delenv("IVN_NNUNET_PREDICT", raising=False)
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    home = tmp_path / f"Clinic{bad_char}Lab"
+    home = tmp_path / f"Clinic{bad_token}Lab"
     (home / "nnUNet_results" / seg.SEG_DATASET).mkdir(parents=True)
     bad_batch = _make_launcher(home / "venv" / "Scripts", ext)
     assert seg._usable_predictor(bad_batch, windows=True) is False
@@ -466,24 +518,63 @@ def test_real_segmentation_rejects_cmd_bat_launcher_with_shell_metachars(
     assert seg._segmentator_paths(home, platform="win32")["exe"] == good_exe
 
 
-def test_corrupt_seg_meta_json_raises_real_sample_error(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_char", ["|", "<", ">", '"', "\r", "\n", "\x00"])
+@pytest.mark.parametrize("ext", [".cmd", ".bat"])
+def test_real_segmentation_rejects_win32_reserved_metachars_without_ntfs_mkdir(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_char: str,
+    ext: str,
+) -> None:
+    """Test characters illegal in Win32 NTFS filenames via pure path stubs (no illegal mkdir)."""
+    monkeypatch.setattr(seg, "_has_symlink_in_chain", lambda _p: False)
+    fake_path = SimpleNamespace(
+        stem="nnUNetv2_predict",
+        suffix=ext,
+        name="nnUNetv2_predict" + ext,
+        is_file=lambda: True,
+        __str__=lambda self=None: f"C:\\Clinic{bad_char}Lab\\venv\\Scripts\\nnUNetv2_predict{ext}",
+    )
+    assert seg._usable_predictor(fake_path, windows=True) is False  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("weird_ext", [".cMd.", ".bat ", ".Bat. ", ".exe ", ".exe."])
+def test_real_segmentation_rejects_trailing_dot_or_space_extensions(
+    monkeypatch: pytest.MonkeyPatch,
+    weird_ext: str,
+) -> None:
+    monkeypatch.setattr(seg, "_has_symlink_in_chain", lambda _p: False)
+    fake_path = SimpleNamespace(
+        stem="nnUNetv2_predict",
+        suffix=weird_ext,
+        name="nnUNetv2_predict" + weird_ext,
+        is_file=lambda: True,
+        __str__=lambda self=None: f"C:\\Clinic\\venv\\Scripts\\nnUNetv2_predict{weird_ext}",
+    )
+    assert seg._usable_predictor(fake_path, windows=True) is False  # type: ignore[arg-type]
+
+
+def test_corrupt_seg_meta_json_raises_real_sample_error_without_path_leak(tmp_path: Path) -> None:
+    secret_dir = tmp_path / "SECRET_CLINIC_DIR_991"
+    secret_dir.mkdir()
     meta = {"case_id": "synthetic", "case_key": "real_lower", "info": {"dims_kji": [1, 1, 1]}}
-    (tmp_path / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    (tmp_path / "arrays.npz").write_bytes(b"synthetic")
-    np.savez(tmp_path / "seg.npz", mask__mandible=np.ones((1, 1, 1), dtype=bool))
+    (secret_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (secret_dir / "arrays.npz").write_bytes(b"synthetic")
+    np.savez(secret_dir / "seg.npz", mask__mandible=np.ones((1, 1, 1), dtype=bool))
     for bad_bytes in (b"{corrupt json", b"", b"\xff\xfe\x00"):
-        (tmp_path / "seg_meta.json").write_bytes(bad_bytes)
-        hashes = {n: _sha256(tmp_path / n) for n in ("meta.json", "arrays.npz", "seg.npz", "seg_meta.json")}
-        (tmp_path / "manifest.json").write_text(json.dumps({"sha256": hashes}), encoding="utf-8")
-        with pytest.raises(RealSampleError, match="seg_meta.json"):
-            seg.load_segmentation(tmp_path)
+        (secret_dir / "seg_meta.json").write_bytes(bad_bytes)
+        hashes = {n: _sha256(secret_dir / n) for n in ("meta.json", "arrays.npz", "seg.npz", "seg_meta.json")}
+        (secret_dir / "manifest.json").write_text(json.dumps({"sha256": hashes}), encoding="utf-8")
+        with pytest.raises(RealSampleError, match="seg_meta.json") as exc_info:
+            seg.load_segmentation(secret_dir)
+        assert str(secret_dir) not in str(exc_info.value)
+        assert "SECRET_CLINIC_DIR_991" not in str(exc_info.value)
 
 
 # ---------------------------------------------------------------------------
-# 3B. AUDIT-V251 P2-1: CVE-2024-24576 (BatBadBut) in ivn/seg_runner.py
+# 3B. AUDIT-V251 P2-1 + AUDIT-V255 P1-1: CVE-2024-24576 (BatBadBut) in ivn/seg_runner.py
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("char", ["&", "|", "<", ">", "^", "%", "!", '"', "\r", "\n", "\x00"])
-@pytest.mark.parametrize("ext", [".cmd", ".bat", ".CMD", ".Bat", ".cmd."])
+@pytest.mark.parametrize("char", ["&", "|", "<", ">", "^", "%", "!", "(", ")", '"', "'", "\r", "\n", "\x00"])
+@pytest.mark.parametrize("ext", [".cmd", ".bat", ".CMD", ".Bat"])
 def test_validate_windows_batch_command_blocks_all_batbadbut_metachars(char: str, ext: str) -> None:
     safe_exe = f"C:\\Clinic\\venv\\Scripts\\nnUNetv2_predict{ext}"
     cmd = [safe_exe, "-i", f"C:\\Temp\\PATIENT_SECRET{char}calc", "-o", "C:\\Temp\\out"]
@@ -497,11 +588,44 @@ def test_validate_windows_batch_command_blocks_all_batbadbut_metachars(char: str
         seg_runner.validate_windows_batch_command(bad_exe_cmd, platform_name="nt")
 
 
-@pytest.mark.parametrize("char", ["&", "|", "<", ">", "^", "%", "!", '"', "\r", "\n"])
+@pytest.mark.parametrize("weird_ext", [".cMd.", ".bat ", ".Bat. ", ".CMD.."])
+@pytest.mark.parametrize("platform_name", ["win32", "nt"])
+def test_abnormal_trailing_batch_extensions_rejected_even_with_clean_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    weird_ext: str,
+    platform_name: str,
+) -> None:
+    """AUDIT-V255 P1-1: trailing dot/space batch extensions fail closed in build_command and runner."""
+    cfg = seg_runner.SegRunnerConfig(
+        device="cpu",
+        backend="nnunet_cli",
+        cache_dir=tmp_path / "cache",
+        model_version="v1",
+        executable_path=PureWindowsPath(f"C:\\Clinic\\venv\\Scripts\\nnUNetv2_predict{weird_ext}"),
+    )
+    with pytest.raises(seg_runner.SegmentationError, match="trailing dots or spaces"):
+        seg_runner.build_command(
+            cfg,
+            PureWindowsPath(r"C:\Clinic\in"),
+            PureWindowsPath(r"C:\Clinic\out"),
+            "cpu",
+            platform_name=platform_name,
+        )
+
+    spy_run = Mock(side_effect=AssertionError("subprocess.run must never be called on abnormal batch ext"))
+    monkeypatch.setattr(seg_runner.subprocess, "run", spy_run)
+    monkeypatch.setattr(seg_runner.sys, "platform", platform_name)
+    with pytest.raises(seg_runner.SegmentationError, match="trailing dots or spaces"):
+        seg_runner._run_subprocess_backend(_make_volume(), "cpu", cfg)
+    spy_run.assert_not_called()
+
+
+@pytest.mark.parametrize("token", ["&", "|", "<", ">", "^", "%", "!", "(", ")", "(())", '"', "'", "\r", "\n"])
 def test_build_command_and_subprocess_runner_block_batbadbut_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    char: str,
+    token: str,
 ) -> None:
     cfg = seg_runner.SegRunnerConfig(
         device="cpu",
@@ -509,7 +633,7 @@ def test_build_command_and_subprocess_runner_block_batbadbut_fail_closed(
         cache_dir=tmp_path / "cache",
         model_version="v1",
         executable_path=PureWindowsPath(r"C:\Clinic Tools\venv\Scripts\nnUNetv2_predict.cmd"),
-        extra_args=(f"--tag=ok{char}evil",),
+        extra_args=(f"--tag=ok{token}evil",),
     )
     with pytest.raises(seg_runner.SegmentationError, match="CVE-2024-24576"):
         seg_runner.build_command(
@@ -548,13 +672,13 @@ def test_clean_windows_batch_and_native_exe_and_posix_remain_allowed(tmp_path: P
     )
     assert built[0].endswith(".cmd")
 
-    # Native .exe is unaffected even with '&' in a path (CreateProcessW does not spawn cmd.exe)
+    # Native .exe is unaffected even with '&' or '(x86)' in a path (CreateProcessW does not spawn cmd.exe)
     cfg_exe = seg_runner.SegRunnerConfig(
         device="cpu",
         backend="nnunet_cli",
         cache_dir=tmp_path / "cache",
         model_version="v1",
-        executable_path=PureWindowsPath(r"C:\Clinic&Lab\venv\Scripts\nnUNetv2_predict.exe"),
+        executable_path=PureWindowsPath(r"C:\Program Files (x86)\Clinic&Lab\venv\Scripts\nnUNetv2_predict.exe"),
     )
     built_exe = seg_runner.build_command(
         cfg_exe,
@@ -566,7 +690,7 @@ def test_clean_windows_batch_and_native_exe_and_posix_remain_allowed(tmp_path: P
     assert built_exe[0].endswith(".exe")
 
     # POSIX does not treat .cmd as cmd.exe batch
-    seg_runner.validate_windows_batch_command(["/opt/tool.cmd", "a&b"], platform_name="darwin")
+    seg_runner.validate_windows_batch_command(["/opt/tool.cmd", "a&b(c)"], platform_name="darwin")
 
 
 # ---------------------------------------------------------------------------
@@ -681,3 +805,67 @@ def test_windows_smoke_bundle_handles_missing_pytest_and_failures(
     assert report["checks"]["static_gates"]["status"] == "FAIL"
     assert report["checks"]["windows_pytest_smoke"]["status"] == "SKIP"
     assert report["checks"]["windows_pytest_smoke"]["pytest_available"] is False
+
+
+def test_windows_smoke_bundle_standalone_without_pythonpath_or_site(tmp_path: Path) -> None:
+    """AUDIT-V255 P1-2: must run purely on stdlib without PYTHONPATH/numpy and never leak paths."""
+    repo_root = Path(__file__).resolve().parents[1]
+    script = repo_root / "scripts" / "windows_smoke_bundle.py"
+    clean_env = {
+        k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR")
+    }
+    clean_env["PYTHONUTF8"] = "1"
+
+    # 1. python -S --help (no site, no numpy, no PYTHONPATH)
+    help_proc = subprocess.run(
+        [sys.executable, "-S", str(script), "--help"],
+        cwd=str(repo_root),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    assert str(repo_root) not in help_proc.stderr
+    assert "windows_smoke_bundle.py" in help_proc.stdout
+
+    # 2. Clean env JSON run (no PYTHONPATH, -S disables site/venv packages)
+    json_proc = subprocess.run(
+        [sys.executable, "-S", str(script), "--json", "--skip-pytest", "--skip-preflight"],
+        cwd=str(repo_root),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
+    assert json_proc.stderr == ""
+    assert str(repo_root) not in json_proc.stdout + json_proc.stderr
+    payload = json.loads(json_proc.stdout)
+    assert payload["brand"] == "DIBIX Studio"
+    assert payload["checks"]["static_gates"]["status"] == "PASS"
+    assert payload["checks"]["static_gates"]["portability_violations"] == 0
+    assert payload["checks"]["static_gates"]["windows_readiness_findings"] == 0
+
+    # 3. Orphaned copy outside repo fails with fixed stderr and ZERO path/traceback leakage
+    orphan_dir = tmp_path / "SECRET_ORPHAN_PATH_882"
+    orphan_dir.mkdir()
+    orphan_script = orphan_dir / "windows_smoke_bundle.py"
+    orphan_script.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+    bad_proc = subprocess.run(
+        [sys.executable, "-S", str(orphan_script), "--help"],
+        cwd=str(orphan_dir),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert bad_proc.returncode == 1
+    assert "SECRET_ORPHAN_PATH_882" not in bad_proc.stdout + bad_proc.stderr
+    assert "Traceback" not in bad_proc.stderr
+    assert "Smoke bundle startup failed" in bad_proc.stderr

@@ -21,7 +21,12 @@ from typing import Any, Callable, Dict, Optional
 import numpy as np
 
 from ivn.seg_runner import (
-    SegRunnerConfig, SegmentationError, check_cancelled, compute_volume_hash, run_segmentation,
+    SegRunnerConfig,
+    SegmentationError,
+    WINDOWS_CMD_METACHARS,
+    check_cancelled,
+    compute_volume_hash,
+    run_segmentation,
 )
 from .real_sample import RealSampleBundle, RealSampleError, _SUBDIR, _sha256, load_real_bundle, real_bundle_dir
 
@@ -30,10 +35,10 @@ SEG_DATASET = "Dataset112_DentalSegmentator_v100"
 SEG_FILES = ("seg.npz", "seg_meta.json")
 _PREDICTOR = "nnUNetv2_predict"
 # Native PE .exe is preferred on Windows; .cmd/.bat are allowed only after
-# strict cmd.exe metacharacter rejection (CVE-2024-24576 / BatBadBut guard).
+# strict cmd.exe metacharacter rejection (shared with ivn.seg_runner).
 _WINDOWS_EXTENSIONS = (".exe", ".cmd", ".bat")
 _WINDOWS_BATCH_EXTENSIONS = (".cmd", ".bat")
-_WINDOWS_CMD_METACHARS = frozenset('&|<>^%!"\r\n\x00')
+_WINDOWS_CMD_METACHARS = WINDOWS_CMD_METACHARS
 _IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
 _IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
 _LINK_REPARSE_TAGS = (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
@@ -143,10 +148,12 @@ def _usable_predictor(path: Path, *, windows: bool) -> bool:
         if "\x00" in raw or _has_symlink_in_chain(path) or not path.is_file():
             return False
         if windows:
+            if raw != raw.rstrip(" ."):
+                return False
             suffix = path.suffix.lower()
             if path.stem.lower() != _PREDICTOR.lower() or suffix not in _WINDOWS_EXTENSIONS:
                 return False
-            if suffix in _WINDOWS_BATCH_EXTENSIONS and any(ch in _WINDOWS_CMD_METACHARS for ch in raw):
+            if suffix in _WINDOWS_BATCH_EXTENSIONS and any(ch in WINDOWS_CMD_METACHARS for ch in raw):
                 return False
             return True
         return path.name == _PREDICTOR and os.access(path, os.X_OK)
@@ -348,7 +355,7 @@ def load_segmentation(
     try:
         meta = json.loads(payload["seg_meta.json"])
     except (ValueError, UnicodeDecodeError) as exc:
-        raise RealSampleError(f"Phân đoạn ca thật {d}: seg_meta.json không hợp lệ") from exc
+        raise RealSampleError("Siêu dữ liệu phân đoạn (seg_meta.json) không hợp lệ.") from exc
     _model_version(meta)
     if meta.get("review_status") != "draft_ai":
         raise RealSampleError("Phân đoạn phải ở trạng thái draft_ai")

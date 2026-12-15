@@ -60,6 +60,7 @@ __all__ = [
     "SINUS_NOT_SEGMENTED_WARNING",
     "VALID_BACKENDS",
     "VALID_DEVICES",
+    "WINDOWS_CMD_METACHARS",
     "SegRunnerConfig",
     "SegmentationError",
     "SegmentationCancelled",
@@ -169,8 +170,10 @@ _PATH_FLAG_REDACTIONS: dict[str, str] = {
 }
 
 _WINDOWS_BATCH_EXTENSIONS: tuple[str, ...] = (".bat", ".cmd")
-# CVE-2024-24576 (BatBadBut): cmd.exe metacharacters, quote breakouts, and control chars.
-_WINDOWS_CMD_METACHARS: frozenset[str] = frozenset('&|<>^%!"\r\n\x00')
+# CVE-2024-24576 (BatBadBut): cmd.exe metacharacters, parentheses grouping,
+# quote breakouts (double/single), and control chars. Shared with real_segmentation.
+WINDOWS_CMD_METACHARS: frozenset[str] = frozenset("&|<>^%!()\"'\r\n\x00")
+_WINDOWS_CMD_METACHARS: frozenset[str] = WINDOWS_CMD_METACHARS
 
 
 def _is_windows_batch_executable(executable: str, *, platform_name: str | None = None) -> bool:
@@ -190,21 +193,28 @@ def validate_windows_batch_command(
     """Fail closed against CVE-2024-24576 (BatBadBut) when running ``.cmd``/``.bat`` on Windows.
 
     On Windows, ``CreateProcessW`` implicitly routes ``.cmd``/``.bat`` files through
-    ``cmd.exe /c`` even with ``subprocess.run(..., shell=False)``. Reject the
-    executable or any argument containing ``cmd.exe`` shell control characters
-    (``&``, ``|``, ``<``, ``>``, ``^``, ``%``, ``!``, ``"``, ``\\r``, ``\\n``, ``\\x00``).
-    Never echo raw paths or arguments in the error message.
+    ``cmd.exe /c`` even with ``subprocess.run(..., shell=False)``. Reject any
+    abnormal trailing dot/space batch extension (e.g. ``.cMd.``, ``.bat ``) as well
+    as any executable or argument containing ``cmd.exe`` shell control characters
+    (``&``, ``|``, ``<``, ``>``, ``^``, ``%``, ``!``, ``(``, ``)``, ``"``, ``'``,
+    ``\\r``, ``\\n``, ``\\x00``). Never echo raw paths or arguments in errors.
     """
     if not cmd:
         raise SegmentationError("Empty command for segmentation subprocess.")
-    if not _is_windows_batch_executable(str(cmd[0]), platform_name=platform_name):
+    exe_str = str(cmd[0])
+    if not _is_windows_batch_executable(exe_str, platform_name=platform_name):
         return
+    if exe_str != exe_str.rstrip(" ."):
+        raise SegmentationError(
+            "Rejected abnormal Windows .cmd/.bat executable name with trailing dots or spaces "
+            "(CVE-2024-24576 / BatBadBut fail-closed guard). Prefer a canonical .exe executable."
+        )
     for idx, arg in enumerate(cmd):
         if not isinstance(arg, str):
             raise SegmentationError(
                 f"Segmentation batch command argument [{idx}] must be str, got {type(arg).__name__}"
             )
-        bad = [ch for ch in arg if ch in _WINDOWS_CMD_METACHARS]
+        bad = [ch for ch in arg if ch in WINDOWS_CMD_METACHARS]
         if bad:
             codes = ", ".join(sorted({f"U+{ord(ch):04X}" for ch in bad}))
             raise SegmentationError(

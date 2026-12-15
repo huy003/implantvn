@@ -168,12 +168,14 @@ class ImplantVNShellView:
 
     def add_refresh_listener(self, callback: Callable[[], None]) -> None:
         """Register an external UI chrome callback invoked after ``refresh()``."""
-        if callback not in self._refresh_listeners:
+        if not any(cb is callback or cb == callback for cb in self._refresh_listeners):
             self._refresh_listeners.append(callback)
 
     def remove_refresh_listener(self, callback: Callable[[], None]) -> None:
         """Unregister an external UI chrome callback."""
-        self._refresh_listeners = [cb for cb in self._refresh_listeners if cb is not callback]
+        self._refresh_listeners = [
+            cb for cb in self._refresh_listeners if cb is not callback and cb != callback
+        ]
 
     def _build_ui(self) -> None:
         root = qt.QWidget(self.parent)
