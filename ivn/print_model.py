@@ -68,41 +68,87 @@ def _audit(v, f, hits):
     return CleanMesh(v, f, report, hits)
 
 
+def _clean_iso_field(phi):
+    """Quantize dimensionless SDF above tri-tri coplanar roundoff and weld tolerance."""
+    clean = np.round(np.asarray(phi, dtype=float), 4)
+    near = np.abs(clean) < 5e-4
+    if np.any(near):
+        clean[near] = np.where(clean[near] < 0., -5e-4, 5e-4)
+    return clean
+
+
 def _finish(v, f, iterations, fraction, error, *, fixed=None, frame=None):
     before = mesh_topology_report(v, f)
     if not before.is_closed_manifold:
         raise MeshError("Cần lưới kín đa tạp sau khi vá lỗ")
+    lps_checked = None
     if fraction:
-        reduced = decimate_quadric(v, f, keep_fraction=1. - fraction, max_error_mm=error,
-                                   protected_vertices=fixed, preserve_stl=True, pre_boolean_min_cosine=0.2)
-        v, f = reduced.vertices, reduced.faces
+        from scipy.spatial import cKDTree
+
+        v0, f0 = v, f
+        prot = np.zeros(len(v0), dtype=bool)
         if fixed is not None:
-            fixed = np.flatnonzero(v[:, 2] == v[:, 2].min())
-    # Audit the actual output coordinates. Near-coplanar triangle pairs
-    # must pass check_patch in CBCT_LPS, including after a rigid rotation.
-    if frame is not None:
-        v = frames.apply(frame, v)
+            prot[fixed] = True
+        tree0 = None
+        for _ in range(4):
+            reduced = decimate_quadric(v0, f0, keep_fraction=1. - fraction, max_error_mm=error,
+                                       protected_vertices=np.flatnonzero(prot), preserve_stl=True,
+                                       pre_boolean_min_cosine=0.2)
+            vc = frames.apply(frame, reduced.vertices) if frame is not None else reduced.vertices
+            hits_c, _, pairs_c = self_intersections(vc, reduced.faces, check_patch=True, return_pairs=True)
+            if not hits_c:
+                v, f = reduced.vertices, reduced.faces
+                lps_checked = vc
+                break
+            if tree0 is None:
+                tree0 = cKDTree(v0)
+            bad_pts = reduced.vertices[np.unique(reduced.faces[pairs_c])]
+            _, nearest = tree0.query(bad_pts, k=min(8, len(v0)))
+            nearest = np.unique(np.asarray(nearest).ravel())
+            add = np.unique(f0[np.isin(f0, nearest).any(axis=1)])
+            if prot[add].all():
+                break
+            prot[add] = True
+        if fixed is not None:
+            fixed = np.flatnonzero(v[:, 2] <= v[:, 2].min() + 1e-6)
+    # Run Taubin smoothing in canonical local coordinates for SO(3)/SE(3)
+    # equivariance, then audit and guard check_patch in final CBCT_LPS.
+    source_local = v
     if iterations:
         from .guide_body import bsr_observed_taubin
 
         schedule = bsr_observed_taubin(2.)
-        source = v
         v = taubin_smooth(v, f, iterations=iterations, lam=schedule.lam,
                           mu=schedule.mu, fixed_vertices=fixed).vertices
-        # Nonuniform triangles near grid corners can fold. Roll back
-        # affected vertices, checking the whole surface after every edit.
         for _ in range(4):
             hits, _, pairs = self_intersections(v, f, check_patch=True, return_pairs=True)
             if not hits:
                 break
             ids = np.unique(f[pairs])
-            if np.array_equal(v[ids], source[ids]):
+            if np.array_equal(v[ids], source_local[ids]):
                 break
-            v[ids] = source[ids]
+            v[ids] = source_local[ids]
+        lps_checked = None
+    if lps_checked is not None:
+        v = lps_checked
+        hits = 0
+    else:
+        source_lps = frames.apply(frame, source_local) if frame is not None else source_local
+        if frame is not None:
+            v = frames.apply(frame, v)
+        if iterations:
+            for _ in range(4):
+                hits, _, pairs = self_intersections(v, f, check_patch=True, return_pairs=True)
+                if not hits:
+                    break
+                ids = np.unique(f[pairs])
+                if np.array_equal(v[ids], source_lps[ids]):
+                    break
+                v[ids] = source_lps[ids]
+            else:
+                hits = self_intersections(v, f, check_patch=True)[0]
         else:
             hits = self_intersections(v, f, check_patch=True)[0]
-    else:
-        hits = self_intersections(v, f, check_patch=True)[0]
     mesh = _audit(v, f, hits)
     after = mesh.topology
     if (before.n_components, before.euler_characteristic) != (after.n_components, after.euler_characteristic):
@@ -122,33 +168,56 @@ def clean_print_mesh(vertices_lps, faces, *, min_component_faces=1, max_boundary
     return _finish(patch.vertices, patch.faces, smooth_iterations, decimate_fraction, error)
 
 
+def _dct_direction(vectors, scale):
+    """Continuous SO(3)-equivariant linear combination in mesh index order."""
+    n = len(vectors)
+    idx = np.arange(n, dtype=float) + 0.5
+    best_vec, best_norm = None, -1.
+    for k in range(1, n):
+        cand = np.cos((np.pi * k / n) * idx) @ vectors
+        norm = float(np.linalg.norm(cand))
+        if norm > 1e-4 * scale:
+            return cand
+        if norm > best_norm:
+            best_vec, best_norm = cand, norm
+    return best_vec if best_vec is not None else vectors[0]
+
+
 def _frame(v, f, up):
-    """Use the open rim or a supporting face. Resolve axis ties in mesh order."""
+    """Use the open surface normal or a supporting face, equivariantly under SO(3)."""
     center = v.mean(axis=0)
     if up is None:
-        loops = ios_close.boundary_loops(f, len(v))
-        if loops:
-            rim = v[max(loops, key=len)]
-            rim = rim - rim.mean(axis=0)
-            # Boundary loop winding is the cap's, pointing away from the teeth.
-            direction = np.cross(np.roll(rim, -1, axis=0), rim).sum(axis=0)
-            up = np.linalg.svd(rim, full_matrices=False)[2][-1]
-            if up @ direction < 0:
-                up = -up
-        else:
-            normals = np.cross(v[f[:, 2]] - v[f[:, 0]], v[f[:, 1]] - v[f[:, 0]])
-            area = np.linalg.norm(normals, axis=1)
-            up = normals[np.flatnonzero(area >= area.max() * (1 - 1e-12))[0]]
+        face_normals = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+        areas2 = np.linalg.norm(face_normals, axis=1)
+        total_area2 = float(areas2.sum())
+        if total_area2 <= 0. or not np.isfinite(total_area2):
+            raise MeshError("Hướng nhai không hợp lệ")
+        if ios_close.boundary_loops(f, len(v)):
+            mean_normal = face_normals.sum(axis=0)
+            if np.linalg.norm(mean_normal) > 1e-6 * total_area2:
+                up = mean_normal
+        if up is None:
+            top = areas2 >= areas2.max() * (1. - 1e-7)
+            support = -face_normals[top]
+            net = support.sum(axis=0)
+            up = (net if np.linalg.norm(net) > 1e-6 * float(areas2[top].sum())
+                  else _dct_direction(support, float(areas2[top].max())))
     z = np.asarray(up, dtype=float)
     if z.shape != (3,) or not np.isfinite(z).all() or np.linalg.norm(z) == 0:
         raise MeshError("Hướng nhai không hợp lệ")
     z = z / np.linalg.norm(z)
     projected = v - center - np.outer((v - center) @ z, z)
     radii = np.linalg.norm(projected, axis=1)
-    if radii.max() == 0:
+    r_max = float(radii.max())
+    if r_max == 0:
         raise MeshError("Thiếu bề mặt IOS")
-    x = projected[np.flatnonzero(radii >= radii.max() * (1 - 1e-12))[0]]
-    y = np.cross(z, x / np.linalg.norm(x))
+    x = _dct_direction(projected, r_max)
+    x = x - (x @ z) * z
+    if np.linalg.norm(x) == 0:
+        raise MeshError("Thiếu bề mặt IOS")
+    x = x / np.linalg.norm(x)
+    y = np.cross(z, x)
+    y = y / np.linalg.norm(y)
     frame = np.eye(4)
     frame[:3, :3] = np.column_stack((np.cross(y, z), y, z))
     frame[:3, 3] = center
@@ -202,8 +271,8 @@ def _envelope(v, f, base, s):
     idx = ndi.distance_transform_edt(~seen, return_distances=False, return_indices=True)
     top = ndi.gaussian_filter(top[tuple(idx)], 0.6)
     z = np.arange(shape[2])
-    phi = np.maximum(np.maximum(z - top[..., None], 3.5 - z), 2 * side[..., None])
-    outer = mesh_offset.iso_surface(phi * s, s, origin)
+    phi = _clean_iso_field(np.maximum(np.maximum(z - top[..., None], 3.5 - z), 2 * side[..., None]))
+    outer = mesh_offset.iso_surface(phi * s, s, np.zeros(3))
     if outer.euler != 2:
         raise MeshError("Hình chiếu IOS không tạo thành một đế đơn")
     return outer, origin, shape
@@ -212,14 +281,15 @@ def _envelope(v, f, base, s):
 def _hollow(v, f, wall, base, iterations, fraction, up, removed):
     frame = _frame(v, f, up)
     local = frames.apply(frames.inverse_rigid(frame), v)
-    s = min(wall / 3., 0.5)
+    s = min(wall / 3., max(base, wall / 6.), 0.5)
     extents = np.ptp(local, axis=0) + [0., 0., base]
     if min(extents) <= 2 * wall:
         raise MeshError("Không đủ chỗ cho hai thành và khoang rỗng")
     outer, origin, shape = _envelope(local, f, base, s)
     grid = mesh_offset.signed_distance_grid(
-        outer.vertices, outer.faces, origin=origin, shape=shape, spacing_mm=s, band_mm=wall + 2*s)
-    inner = grid.phi + wall
+        outer.vertices, outer.faces, origin=np.zeros(3), shape=shape, spacing_mm=s, band_mm=wall + 2*s)
+    phi_outer = grid.phi.astype(float)
+    inner = phi_outer + wall
     # Open the widest part of the cavity floor. End the drill *inside*
     # the cavity, so it cannot perforate the occlusal surface.
     level = int(np.ceil(3.5 + wall/s)) + 1
@@ -233,20 +303,24 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed):
     x, y = np.ogrid[:shape[0], :shape[1]]
     drill = np.maximum((np.hypot(x-i, y-j) * s - radius)[..., None],
                        (np.arange(shape[2]) - level) * s)
-    shell = mesh_offset.iso_surface(np.maximum(grid.phi, -np.minimum(inner, drill)), s, origin)
+    shell_phi = _clean_iso_field(np.maximum(phi_outer, -np.minimum(inner, drill)) / s) * s
+    shell = mesh_offset.iso_surface(shell_phi, s, np.zeros(3))
     if shell.euler != 2:
         raise MeshError("Khoang rỗng không thông duy nhất với đế")
-    fixed = np.flatnonzero(shell.vertices[:, 2] == shell.vertices[:, 2].min())
-    mesh = _finish(shell.vertices, shell.faces, iterations, fraction, s/4, fixed=fixed, frame=frame)
+    fixed = np.flatnonzero(shell.vertices[:, 2] <= shell.vertices[:, 2].min() + 1e-6 * s)
+    local_to_lps = frame.copy()
+    local_to_lps[:3, 3] = frames.apply(frame, origin)[0]
+    frames.assert_rigid(local_to_lps)
+    mesh = _finish(shell.vertices, shell.faces, iterations, fraction, s/4, fixed=fixed, frame=local_to_lps)
     if mesh.topology.n_components != 1:
         raise MeshError("Mẫu in còn mảnh rời")
     # Sample FINAL inner vertices against FINAL exterior triangles, excluding
-    # the drain transition. No use of the nominal wall as a measurement.
-    coords = ((frames.apply(frames.inverse_rigid(frame), mesh.vertices_lps) - origin) / s).T
-    depth = -ndi.map_coordinates(grid.phi, coords, order=1)
+    # the drain transition and drain bore wall on both sheets.
+    coords = (frames.apply(frames.inverse_rigid(local_to_lps), mesh.vertices_lps) / s).T
+    depth = -ndi.map_coordinates(phi_outer, coords, order=1)
     bore = ndi.map_coordinates(drill, coords, order=1)
     inside = (depth > wall - s) & (bore > s)
-    outside = mesh.faces[(depth[mesh.faces] < s).all(axis=1)]
+    outside = mesh.faces[((depth[mesh.faces] < s) & (bore[mesh.faces] > s)).all(axis=1)]
     if not inside.any() or not len(outside):
         raise MeshError("Thiếu mẫu đo bề dày")
     minimum = mesh_offset.min_unsigned_distance_to_mesh(mesh.vertices_lps, outside, mesh.vertices_lps[inside])

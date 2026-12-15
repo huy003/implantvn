@@ -1,0 +1,319 @@
+"""Wave 6 V2-53 regression & mathematical counterexample suite for P1 findings:
+- T-1, T-2 in ivn/tooth_isolate.py
+- P-1, P-2, P-3 in ivn/print_model.py
+Includes SO(3)/SE(3) equivariance and dual-backend (marching_tets / flying_edges) checks.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+from scipy import ndimage as ndi
+from scipy.spatial.transform import Rotation
+
+from ivn import frames, mesh_offset
+from ivn.mesh_ops import mesh_topology_report
+from ivn.mesh_selfint import self_intersections
+from ivn.print_model import _frame, hollow_print_model
+from ivn.tooth_isolate import ToothIsolationError, isolate_tooth
+
+
+def _rigid(seed: int, translation=(70.0, -110.0, 95.0)) -> np.ndarray:
+    t = np.eye(4)
+    t[:3, :3] = Rotation.random(random_state=seed).as_matrix()
+    t[:3, 3] = translation
+    frames.assert_rigid(t)
+    return t
+
+
+def _make_grid_surface(nx: int, ny: int, lx: float, ly: float, z_fn=None):
+    xs = np.linspace(0.0, lx, nx)
+    ys = np.linspace(0.0, ly, ny)
+    xx, yy = np.meshgrid(xs, ys, indexing="ij")
+    zz = np.zeros_like(xx) if z_fn is None else z_fn(xx, yy)
+    v = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+    faces = []
+    for i in range(nx - 1):
+        for j in range(ny - 1):
+            a, b, c, d = i * ny + j, (i + 1) * ny + j, (i + 1) * ny + j + 1, i * ny + j + 1
+            faces.extend([[a, b, c], [a, c, d]])
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+# ---------------------------------------------------------------------------
+# T-1: 6/26 background-connectivity & surface-extractor parity
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("dk", (-1, 1))
+@pytest.mark.parametrize("dj", (-1, 1))
+@pytest.mark.parametrize("di", (-1, 1))
+def test_t1_all_8_corner_diagonal_26_only_cavities(dk: int, dj: int, di: int):
+    m = np.zeros((21, 13, 13), dtype=np.uint8)
+    m[2:19, 3:10, 3:10] = 4  # 17x7x7 solid tooth block
+    k_wall = 2 if dk == -1 else 18
+    j_wall = 3 if dj == -1 else 9
+    i_wall = 3 if di == -1 else 9
+    ck, cj, ci = k_wall - dk, j_wall - dj, i_wall - di
+    m[ck, cj, ci] = 0
+    m[k_wall, j_wall, i_wall] = 0
+
+    ref = isolate_tooth(m, np.eye(4), [6.0, 6.0, 10.0], 46, jaw="lower")
+    assert ref.n_components == 1
+    assert ref.euler_characteristic == 2
+    assert ref.self_intersections == 0
+    assert ref.enclosed_void_mm3 == pytest.approx(1.0)
+    assert ref.volume_mm3 == pytest.approx(17 * 49 - 2)
+    assert not ref.mask.data[ck, cj, ci]
+
+    pose = _rigid(100 + (dk + 1) * 4 + (dj + 1) * 2 + (di + 1), (35.0, -45.0, 60.0))
+    moved = isolate_tooth(
+        m,
+        pose,
+        frames.apply(pose, (6.0, 6.0, 10.0)),
+        46,
+        jaw="lower",
+        occlusal_direction_lps=pose[:3, 2],
+    )
+    np.testing.assert_array_equal(moved.faces, ref.faces)
+    np.testing.assert_allclose(moved.vertices_lps, frames.apply(pose, ref.vertices_lps), atol=1e-10)
+
+
+@pytest.mark.parametrize("axis_fixed", (0, 1, 2))
+@pytest.mark.parametrize("s1", (-1, 1))
+@pytest.mark.parametrize("s2", (-1, 1))
+def test_t1_all_12_edge_diagonal_18_only_cavities(axis_fixed: int, s1: int, s2: int):
+    m = np.zeros((21, 13, 13), dtype=np.uint8)
+    m[2:19, 3:10, 3:10] = 4
+    lo_b = [2, 3, 3]
+    hi_b = [18, 9, 9]
+    wall = [10, 6, 6]
+    cav = [10, 6, 6]
+    axes = [a for a in (0, 1, 2) if a != axis_fixed]
+    for ax, s in zip(axes, (s1, s2)):
+        wall[ax] = lo_b[ax] if s == -1 else hi_b[ax]
+        cav[ax] = wall[ax] - s
+    m[tuple(cav)] = 0
+    m[tuple(wall)] = 0
+
+    res = isolate_tooth(m, np.eye(4), [6.0, 6.0, 10.0], 46, jaw="lower")
+    assert res.n_components == 1
+    assert res.euler_characteristic == 2
+    assert res.self_intersections == 0
+    assert res.enclosed_void_mm3 == pytest.approx(1.0)
+    assert not res.mask.data[tuple(cav)]
+
+
+@pytest.mark.parametrize("sj,si", [(1, 1), (1, -1), (-1, 1), (-1, -1)])
+def test_t1_diagonal_1voxel_tunnels_consistent_across_octants_and_backends(sj: int, si: int):
+    m = np.zeros((15, 11, 11), dtype=np.uint8)
+    m[2:13, 3:8, 3:8] = 4  # 11x5x5 tooth block
+    j0 = 3 if sj == 1 else 7
+    i0 = 3 if si == 1 else 7
+    for step in range(5):
+        m[2 + step, j0 + sj * step, i0 + si * step] = 0
+
+    res = isolate_tooth(m, np.eye(4), [5.0, 5.0, 10.0], 46, jaw="lower")
+    assert res.n_components == 1
+    assert res.euler_characteristic == 2
+    assert res.self_intersections == 0
+    assert res.enclosed_void_mm3 == pytest.approx(3.0)
+
+    if mesh_offset.vtk_available():
+        box = ndi.find_objects(res.mask.data, max_label=1)[0]
+        ext = ndi.binary_fill_holes(res.mask.data[box], structure=ndi.generate_binary_structure(3, 1))
+        padded = np.pad(ext.T, 1)
+        phi = ndi.distance_transform_edt(~padded) - ndi.distance_transform_edt(padded)
+        for backend in ("marching_tets", "flying_edges"):
+            iso = mesh_offset.iso_surface(phi.copy(), 1.0, np.full(3, -1.0), method=backend)
+            qc = mesh_topology_report(iso.vertices, iso.faces)
+            assert qc.is_closed_manifold and qc.n_components == 1 and qc.euler_characteristic == 2
+            assert self_intersections(iso.vertices, iso.faces, check_patch=True)[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# T-2: Physical anisotropic EDT without axial shrinkage or apex landmark bias
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "width,spacing,min_vol_ratio",
+    [
+        (3, (0.2, 0.2, 1.0), 0.98),
+        (3, (0.2, 0.2, 2.0), 0.98),
+        (2, (0.2, 0.2, 1.0), 0.97),
+        (2, (0.2, 0.2, 2.0), 0.97),
+        (1, (0.2, 0.2, 2.0), 0.90),  # 1-voxel tapered apical root tip on 3x3 crown
+        (2, (0.2, 0.31, 1.7), 0.97),
+    ],
+)
+def test_t2_anisotropic_thin_root_preserves_exact_apex_tip_and_so3(width, spacing, min_vol_ratio):
+    m = np.zeros((21, 11, 11), dtype=np.uint8)
+    if width == 1:
+        m[5:19, 4:7, 4:7] = 4
+        m[2:5, 5:6, 5:6] = 4  # 1x1x3 sharp apical tip
+        seed_ijk = (5.0, 5.0, 10.0)
+    else:
+        m[2:19, 4 : 4 + width, 4 : 4 + width] = 4
+        seed_ijk = (4.0, 4.0, 10.0)
+
+    aff = np.diag([*spacing, 1.0])
+    ref = isolate_tooth(m, aff, frames.apply(aff, seed_ijk), 46, jaw="lower")
+    true_apex_z = 1.5 * spacing[2]
+    true_tip_z = 18.5 * spacing[2]
+    assert ref.apex_lps[2] == pytest.approx(true_apex_z, abs=1e-11)
+    assert ref.crown_tip_lps[2] == pytest.approx(true_tip_z, abs=1e-11)
+    assert np.linalg.norm(ref.crown_tip_lps - ref.apex_lps) == pytest.approx(17.0 * spacing[2], abs=1e-11)
+    assert ref.mesh_volume_mm3 / ref.volume_mm3 >= min_vol_ratio
+
+    pose = _rigid(253, (120.0, -210.0, 85.0))
+    grid = pose @ aff
+    moved = isolate_tooth(
+        m,
+        grid,
+        frames.apply(grid, seed_ijk),
+        46,
+        jaw="lower",
+        occlusal_direction_lps=pose[:3, 2],
+    )
+    np.testing.assert_array_equal(moved.faces, ref.faces)
+    np.testing.assert_allclose(moved.apex_lps, frames.apply(pose, ref.apex_lps)[0], atol=1e-10)
+    np.testing.assert_allclose(moved.crown_tip_lps, frames.apply(pose, ref.crown_tip_lps)[0], atol=1e-10)
+    np.testing.assert_allclose(moved.vertices_lps, frames.apply(pose, ref.vertices_lps), atol=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# P-1: min_wall_mm excludes cylindrical drain bore wall from outside triangles
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "wall_mm,base_mm",
+    [
+        (0.9, 4.0),
+        (1.5, 5.0),
+        (2.5, 8.0),
+    ],
+)
+def test_p1_min_wall_excludes_drain_bore_shortcut_and_is_so3_invariant(wall_mm: float, base_mm: float):
+    v0 = np.array([[0.0, 0.0, 0.0], [9.0, 0.0, 0.0], [9.0, 9.0, 0.0], [0.0, 9.0, 0.0]])
+    f0 = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    ref = hollow_print_model(v0, f0, wall_mm=wall_mm, base_offset_mm=base_mm)
+    # Old drain-wall diagonal shortcut was hypot(s, wall - s) (~0.76 * wall).
+    shortcut = math.hypot(ref.spacing_mm, wall_mm - ref.spacing_mm)
+    assert ref.min_wall_mm > shortcut + 0.1 * wall_mm
+    assert ref.min_wall_mm == pytest.approx(wall_mm, abs=0.05)
+
+    pose = _rigid(51 + int(wall_mm * 10), (40.0, -65.0, 30.0))
+    moved = hollow_print_model(frames.apply(pose, v0), f0, wall_mm=wall_mm, base_offset_mm=base_mm)
+    assert moved.min_wall_mm == pytest.approx(ref.min_wall_mm, abs=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# P-2: decimate_quadric SO(3)+SE(3) stability & smooth C^1 mesa iso_surface
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "smooth_iterations,seed",
+    [(0, s) for s in (1, 7, 13, 21, 37, 42, 55, 88)] + [(2, s) for s in (1, 7, 37, 88)],
+)
+def test_p2_decimate_so3_se3_zero_self_intersections_and_equivariance(smooth_iterations: int, seed: int):
+    v0 = np.array([[0.0, 0.0, 0.0], [9.0, 0.0, 0.0], [9.0, 9.0, 0.0], [0.0, 9.0, 0.0]])
+    f0 = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    ref = hollow_print_model(
+        v0,
+        f0,
+        wall_mm=1.5,
+        base_offset_mm=5.0,
+        smooth_iterations=smooth_iterations,
+        decimate_fraction=0.3,
+    )
+    assert ref.self_intersections == 0
+    assert self_intersections(ref.vertices_lps, ref.faces, check_patch=True)[0] == 0
+
+    pose = _rigid(seed, (70.0, -110.0, 95.0))
+    moved = hollow_print_model(
+        frames.apply(pose, v0),
+        f0,
+        wall_mm=1.5,
+        base_offset_mm=5.0,
+        smooth_iterations=smooth_iterations,
+        decimate_fraction=0.3,
+    )
+    assert moved.self_intersections == 0
+    assert moved.topology.euler_characteristic == 2 and moved.topology.n_components == 1
+    assert self_intersections(moved.vertices_lps, moved.faces, check_patch=True)[0] == 0
+    np.testing.assert_array_equal(moved.faces, ref.faces)
+    ref_in_pose = frames.apply(pose, ref.vertices_lps)
+    if smooth_iterations == 0:
+        np.testing.assert_allclose(moved.vertices_lps, ref_in_pose, atol=1e-6)
+    else:
+        surf_hd = max(
+            float(mesh_offset.unsigned_distance_to_mesh(ref_in_pose, ref.faces, moved.vertices_lps).max()),
+            float(mesh_offset.unsigned_distance_to_mesh(moved.vertices_lps, moved.faces, ref_in_pose).max()),
+        )
+        assert surf_hd < 0.02
+        assert moved.min_wall_mm == pytest.approx(ref.min_wall_mm, abs=1e-2)
+
+
+@pytest.mark.parametrize("base_offset_mm", (4.0, 0.20))
+def test_p2_smooth_c1_mesa_iso_surface_zero_self_intersections(base_offset_mm: float):
+    def mesa_z(xx, yy):
+        r = np.hypot(xx - 7.0, yy - 7.0)
+        return np.where(r >= 4.5, 0.0, 6.0 * np.cos(0.5 * np.pi * r / 4.5) ** 2)
+
+    vm, fm = _make_grid_surface(15, 15, 14.0, 14.0, mesa_z)
+    ref = hollow_print_model(vm, fm, wall_mm=1.2, base_offset_mm=base_offset_mm)
+    assert ref.self_intersections == 0
+    assert ref.topology.is_closed_manifold
+    assert ref.topology.euler_characteristic == 2
+    assert ref.topology.n_components == 1
+    assert self_intersections(ref.vertices_lps, ref.faces, check_patch=True)[0] == 0
+    # Flat skirt must not be amputated even at shallow base_offset_mm = 0.20 mm.
+    np.testing.assert_allclose(np.ptp(ref.vertices_lps[:, :2], axis=0), [14.0, 14.0], atol=ref.spacing_mm)
+
+    if base_offset_mm == 4.0:
+        pose = _rigid(77, (55.0, -85.0, 42.0))
+        moved = hollow_print_model(frames.apply(pose, vm), fm, wall_mm=1.2, base_offset_mm=base_offset_mm)
+        assert moved.self_intersections == 0
+        assert self_intersections(moved.vertices_lps, moved.faces, check_patch=True)[0] == 0
+        np.testing.assert_array_equal(moved.faces, ref.faces)
+        np.testing.assert_allclose(moved.vertices_lps, frames.apply(pose, ref.vertices_lps), atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# P-3: _frame SO(3) orientation invariance on curved saddle rims & tied radii
+# ---------------------------------------------------------------------------
+def test_p3_deep_and_gentle_saddle_rims_so3_equivariant():
+    v8, f8 = _make_grid_surface(9, 9, 8.0, 8.0, lambda x, y: 0.45 * ((x - 4.0) ** 2 - (y - 4.0) ** 2))
+    fr_ref = _frame(v8, f8, None)
+    assert np.linalg.det(fr_ref[:3, :3]) == pytest.approx(1.0, abs=1e-12)
+    np.testing.assert_allclose(fr_ref[:3, 2], [0.0, 0.0, 1.0], atol=1e-12)
+    for seed in range(20):
+        pose = _rigid(seed + 450, (10.0, -20.0, 30.0))
+        fr_mov = _frame(frames.apply(pose, v8), f8, None)
+        assert np.linalg.det(fr_mov[:3, :3]) == pytest.approx(1.0, abs=1e-12)
+        np.testing.assert_allclose(pose[:3, :3].T @ fr_mov[:3, :3], fr_ref[:3, :3], atol=1e-11)
+
+    v12, f12 = _make_grid_surface(11, 11, 12.0, 12.0, lambda x, y: 0.20 * ((x - 6.0) ** 2 - (y - 6.0) ** 2))
+    t0 = _rigid(450, (10.0, -20.0, 30.0))
+    t4 = _rigid(454, (10.0, -20.0, 30.0))
+    m0 = hollow_print_model(frames.apply(t0, v12), f12, wall_mm=1.2, base_offset_mm=6.0)
+    m4 = hollow_print_model(frames.apply(t4, v12), f12, wall_mm=1.2, base_offset_mm=6.0)
+    assert m0.self_intersections == m4.self_intersections == 0
+    np.testing.assert_array_equal(m0.faces, m4.faces)
+    v0_back = frames.apply(frames.inverse_rigid(t0), m0.vertices_lps)
+    v4_back = frames.apply(frames.inverse_rigid(t4), m4.vertices_lps)
+    np.testing.assert_allclose(v0_back, v4_back, atol=1e-6)
+
+
+@pytest.mark.parametrize("delta", (1e-12, 1e-15, 0.0))
+def test_p3_near_tied_radii_zero_x_axis_flips_under_so3(delta: float):
+    th = np.array([0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi])
+    r_arr = np.array([7.0 * (1.0 - delta), 7.0, 7.0 * 0.99, 7.0 * 0.99])
+    vt = np.column_stack([r_arr * np.cos(th), r_arr * np.sin(th), np.zeros(4)])
+    for _ in range(10):
+        c = vt.mean(axis=0)
+        r0, r1 = np.linalg.norm(vt[0] - c), np.linalg.norm(vt[1] - c)
+        vt[0] = c + (vt[0] - c) * (r1 * (1.0 - delta) / r0)
+    ft = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+
+    fr_ref = _frame(vt, ft, None)
+    for seed in range(50):
+        pose = _rigid(seed + 600, (100.0, -200.0, 300.0))
+        fr_mov = _frame(frames.apply(pose, vt), ft, None)
+        np.testing.assert_allclose(pose[:3, :3].T @ fr_mov[:3, :3], fr_ref[:3, :3], atol=1e-11)
