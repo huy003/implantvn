@@ -39,6 +39,8 @@ from ivn.pano import (
     PanoConfig,
     PanoError,
     PanoramicResult,
+    _check_points_in_volume_fov,
+    _trilinear_sample,
     assign_fdi_numbers,
     compare_arch_control,
     fit_arch_curve,
@@ -292,6 +294,47 @@ def extract_markups_control_points_lps(markups_node: Any) -> np.ndarray:
     return convert_control_points_to_lps(pts_ras, input_frame="SLICER_RAS")
 
 
+def _preview_config(volume: Volume, points: np.ndarray, slab_mm: float) -> PanoConfig:
+    """Display sampling only. Centre the 48 mm preview at the manual arch."""
+    # Bound world Z by the voxel centres, including oblique / reversed stacks.
+    extent = volume.affine[2, :3] * (np.array(volume.data.shape[::-1]) - 1)
+    origin = volume.affine[2, 3]
+    z = float(np.median(points[:, 2]))
+    # Display pitch and unused, mandatory FDI fields follow scripts/slicer_smoke.py.
+    # No tooth mask enters the preview, so none of the FDI thresholds are applied.
+    return PanoConfig(
+        min_control_points=3, curve_samples=256,
+        pixel_spacing_s_mm=0.4, pixel_spacing_z_mm=0.4,
+        slab_thickness_mm=slab_mm, slab_step_mm=0.5,
+        z_min_mm=max(z - 24, origin + np.minimum(extent, 0).sum()),
+        z_max_mm=min(z + 24, origin + np.maximum(extent, 0).sum()),
+        projection_mode="mip", min_tooth_voxels=25, min_confidence_threshold=0.60,
+        missing_gap_ratio_threshold=1.55, midline_tolerance_mm=2.0, max_arch_offset_mm=8.0,
+    )
+
+
+def cpr_section(volume: Volume, pano: PanoramicResult, index: int) -> np.ndarray:
+    """Vertical section at a uniform arc sample. Left to right is lingual to buccal."""
+    arch = pano.arch
+    if isinstance(index, bool) or not isinstance(index, (int, np.integer)) or not 0 <= index < len(arch.sample_s_mm):
+        raise PanoStepError("Vị trí lát cắt nằm ngoài cung.")
+    # Use the exact fitted normal and row coordinates. Do not extrapolate outside
+    # the FOV (the shared trilinear sampler clips at the voxel boundary).
+    half = int(np.floor(0.5 * pano.slab_thickness_mm / pano.pixel_spacing_s_mm))
+    offsets = np.arange(-half, half + 1) * pano.pixel_spacing_s_mm
+    plane = (arch.sample_points_lps[index] +
+             offsets[:, None] * arch.sample_buccal_normals_lps[index])
+    grid = np.broadcast_to(plane, (len(pano.z_mm_coords), len(plane), 3)).copy()
+    grid[:, :, 2] = pano.z_mm_coords[:, None]
+    corners = grid[[0, 0, -1, -1], [0, -1, 0, -1]]
+    _check_points_in_volume_fov(corners, np.linalg.inv(volume.affine), volume.data.shape, label="CPR")
+    i, j, k = volume.lps_to_index(grid.reshape(-1, 3)).T
+    image = _trilinear_sample(volume.data, k, j, i).reshape(grid.shape[:2])
+    if not np.isfinite(image).all():
+        raise PanoStepError("Giá trị CBCT không hợp lệ trên lát cắt.")
+    return image.astype(np.float32)
+
+
 def _validate_reviewer_id(
     reviewer: Any,
     reviewers_path: Optional[Union[Path, str]] = None,
@@ -524,6 +567,18 @@ class PanoStepPresenter:
         self._state = _empty_state()
         return self._state
 
+    def preview_from_markups(self, node: Any, volume: Volume, slab_mm: float) -> PanoStepState:
+        """Rebuild a display-only draft without any tooth selection or review action."""
+        self.reset()
+        if node.GetNumberOfDefinedControlPoints() != node.GetNumberOfControlPoints():
+            raise PanoStepError("Cần đặt xong các điểm trên cung.")
+        points = extract_markups_control_points_lps(node)
+        state = self.run(points, volume, None, config=_preview_config(volume, points, slab_mm))
+        self._state = replace(state, pano_metadata=dict(
+            state.pano_metadata, label="ESTIMATED", requires_doctor_confirmation=True,
+        ))
+        return self._state
+
     def run(
         self,
         control_points: Any,
@@ -705,12 +760,14 @@ class PanoStepWidget:
         reviewer_provider: Optional[Callable[[], str]] = None,
         reviewers_path: Optional[Union[Path, str]] = None,
         display_node: Any = None,
+        preview_only: bool = False,
     ) -> None:
         self.presenter = presenter
         self.parent = parent
         self._reviewer_provider = reviewer_provider
         self._reviewers_path = reviewers_path
         self._display_node = display_node
+        self._preview_only = preview_only
         self._pending_error_text: str = ""
         self.widget: Any = None
         self._width_warning_label: Any = None
@@ -729,6 +786,8 @@ class PanoStepWidget:
     def _build_ui(self) -> None:
         root = qt.QWidget(self.parent)
         layout = qt.QVBoxLayout(root)
+        if self._preview_only:
+            layout.setContentsMargins(0, 0, 0, 0)
 
         self._width_warning_label = qt.QLabel(PANO_WIDTH_WARNING_VI)
         self._width_warning_label.setWordWrap(True)
@@ -736,6 +795,29 @@ class PanoStepWidget:
             "background-color: #78350f; color: #ffffff; padding: 4px; font-weight: bold;"
         )
         layout.addWidget(self._width_warning_label)
+
+        if self._display_node is not None:
+            # The caller owns the binding. Never pick an arbitrary scene volume.
+            row = qt.QHBoxLayout()
+            self._level = qt.QSpinBox()
+            self._level.setRange(*DISPLAY_RANGE)
+            self._level.setValue(round(self._display_node.GetLevel()))
+            self._window = qt.QSpinBox()
+            self._window.setRange(0, DISPLAY_RANGE[1] - DISPLAY_RANGE[0])
+            self._window.setValue(round(self._display_node.GetWindow()))
+            self._window_button = qt.QPushButton("Áp dụng cửa sổ CBCT")
+            self._window_button.clicked.connect(self._apply_window)
+            for item in (qt.QLabel("Tâm"), self._level, qt.QLabel("Độ rộng"), self._window):
+                row.addWidget(item)
+            layout.addLayout(row)
+            layout.addWidget(self._window_button)
+
+        if self._preview_only:
+            self._status_label = qt.QLabel("")
+            self._status_label.setWordWrap(True)
+            layout.addWidget(self._status_label)
+            self.widget = root
+            return
 
         self._domain_warning_label = qt.QLabel("")
         self._domain_warning_label.setWordWrap(True)
@@ -750,21 +832,6 @@ class PanoStepWidget:
         self._summary_label = qt.QLabel("")
         self._summary_label.setWordWrap(True)
         layout.addWidget(self._summary_label)
-
-        if self._display_node is not None:
-            # The caller owns the binding. Never pick an arbitrary scene volume.
-            row = qt.QHBoxLayout()
-            self._level = qt.QSpinBox()
-            self._level.setRange(*DISPLAY_RANGE)
-            self._level.setValue(round(self._display_node.GetLevel()))
-            self._window = qt.QSpinBox()
-            self._window.setRange(0, DISPLAY_RANGE[1] - DISPLAY_RANGE[0])
-            self._window.setValue(round(self._display_node.GetWindow()))
-            self._window_button = qt.QPushButton("Áp dụng cửa sổ CBCT")
-            self._window_button.clicked.connect(self._apply_window)
-            for item in (qt.QLabel("Tâm"), self._level, qt.QLabel("Độ rộng"), self._window, self._window_button):
-                row.addWidget(item)
-            layout.addLayout(row)
 
         self._fdi_table = qt.QTableWidget()
         self._fdi_table.setColumnCount(6)
@@ -797,7 +864,8 @@ class PanoStepWidget:
         """Disconnect PythonQt callbacks before the owning scene is released."""
         if self.widget is None:
             return
-        self._confirm_btn.clicked.disconnect(self._on_confirm_clicked)
+        if self._confirm_btn is not None:
+            self._confirm_btn.clicked.disconnect(self._on_confirm_clicked)
         if self._display_node is not None:
             self._window_button.clicked.disconnect(self._apply_window)
             self._display_node = None

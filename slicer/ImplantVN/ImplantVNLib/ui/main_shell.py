@@ -151,6 +151,7 @@ class ImplantVNShellView:
         self.canal_panel: Any = None  # A10-03
         self.reg_panel: Any = None  # A10-05
         self.sinus_panel: Any = None  # A10-08
+        self.pano_box = self.pano_panel = None
         self.tooth_seg_box = self.tooth_seg_panel = None
         self.xnav_export_button: Any = None  # A11-12
         self.guide_export_panel: Any = None  # A10-06
@@ -325,6 +326,7 @@ class ImplantVNShellView:
         from .chairside_panel import ChairsidePanel
 
         self.chairside = ChairsidePanel(self, main_layout)
+        self.chairside.advanced.toggled.connect(self._refresh_pano)
         self.chairside.advanced.toggled.connect(self._drop_tooth_seg)
         self.guide_export_panel.on_change = self.chairside.refresh
 
@@ -370,6 +372,9 @@ class ImplantVNShellView:
             layout.addWidget(box)
             self._demo_texts[step.index] = text
         if step.index == 2:
+            self.pano_box = self._collapsible("Cung hàm & Pano / CPR · NHÁP", collapsed=True)
+            self.pano_box.toggled.connect(self._refresh_pano)
+            layout.addWidget(self.pano_box)
             self._build_real_fdi_box(layout)
         if step.index == 9:
             export_btn = qt.QPushButton("Xuất báo cáo PDF (qua cổng duyệt)")
@@ -454,6 +459,36 @@ class ImplantVNShellView:
         layout.addStretch(1)
         return page
 
+    def _drop_pano(self) -> None:
+        panel, self.pano_panel = getattr(self, "pano_panel", None), None
+        if panel is not None:
+            self.pano_box.layout().removeWidget(panel.widget)
+            panel.dispose()
+        box = getattr(self, "pano_box", None)
+        if box is not None and not box.collapsed:
+            box.collapsed = True
+
+    def _refresh_pano(self, *_args: Any) -> None:
+        box = getattr(self, "pano_box", None)
+        if box is None:
+            return
+        if (self._closing or self._loading or self.session.current_step != 2
+                or not self.chairside.advanced.checked):
+            self._drop_pano()
+            return
+        from .pano_panel import PanoPanel
+
+        allowed = PanoPanel.available(self.session)
+        box.setEnabled(allowed)
+        box.setToolTip("" if allowed else "Cần CBCT của ca đang mở và chế độ bác sĩ.")
+        if box.collapsed or not allowed or (self.pano_panel is not None and not self.pano_panel.active()):
+            self._drop_pano()
+            return
+        if self.pano_panel is None:
+            self.pano_panel = PanoPanel(self.session)
+            box.layout().addWidget(self.pano_panel.widget)
+        self.pano_panel.refresh()
+
     def _drop_tooth_seg(self, *_args: Any) -> None:
         panel, self.tooth_seg_panel = getattr(self, "tooth_seg_panel", None), None
         if panel is not None:
@@ -508,6 +543,7 @@ class ImplantVNShellView:
             self.session_adapter.bind_case()
 
     def _before_case_change(self, *, opening_clinic: bool = False) -> None:
+        self._drop_pano()
         self._drop_tooth_seg()
         if self.chairside is not None:
             self.chairside.before_load()
@@ -557,6 +593,7 @@ class ImplantVNShellView:
             self.implant_edit_panel.refresh()
 
     def _after_session_install(self) -> None:
+        self._drop_pano()
         self._drop_tooth_seg()
         self.decision_panel.clear()  # ca mở lại: bỏ bảng quyết định cũ
         if self.chairside is not None:
@@ -1060,6 +1097,7 @@ class ImplantVNShellView:
 
     def scene_closing(self) -> None:
         self._closing = True
+        self._drop_pano()
         self._drop_tooth_seg()
         self._refresh_timer.stop()
         self.chairside.cancel()
@@ -1081,6 +1119,7 @@ class ImplantVNShellView:
     def dispose_panels(self) -> None:
         """Gỡ node MRML/observer của các panel bước (gọi từ cleanup của module)."""
         self._closing = True
+        self._drop_pano()
         self._drop_tooth_seg()
         if self._refresh_timer is not None:
             self._refresh_timer.stop()
@@ -1228,6 +1267,7 @@ class ImplantVNShellView:
             self.canal_panel.refresh()
         if self.sinus_panel is not None:
             self.sinus_panel.refresh()
+        self._refresh_pano()
         self._refresh_tooth_seg()
         if self.reslice_measure_panel is not None:  # sau panel sửa implant (theo A10-02)
             self.reslice_measure_panel.refresh()
