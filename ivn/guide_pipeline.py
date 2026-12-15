@@ -189,9 +189,9 @@ def check_jaw_orientation(jaw: Optional[str], implant_axes_lps: Any, *,
         if teeth_points_lps is not None:
             normal = occlusal_axis(teeth_points_lps, label)
             up = tuple(float(x) for x in normal)
-            # Occlusal up points *away* from the apex. A sign chosen from the
-            # declaration alone cannot validate a reversed or oblique implant.
-            if len(axes) and not np.any(axes @ normal < 0.):
+            # Occlusal up points away from every apex. A majority vote cannot
+            # clear a single reversed or perpendicular implant.
+            if not np.all(axes @ normal < 0.):
                 conflict = True
         warning = ""
         if conflict:
@@ -584,6 +584,13 @@ def run_guide_pipeline(
                 model_jaw=model_jaw, model_vertices_lps=vertices, model_faces=faces,
             )
             _require_orientation(orientation)
+            # The aggregate R31 score can follow the model even for a split
+            # vote. Check each actual sleeve, including manual plans without PCA.
+            for index, placement in enumerate(placements):
+                sign = insertion.insertion_direction_sign_check(placement.axis_lps, orientation.jaw)
+                if sign.status != "PASS":
+                    raise GuidePipelineError(
+                        f"Sleeve[{index}] — {sign.reason}. Bác sĩ cần xác nhận lại hướng trục implant.")
             original = None if v is vertices and f is faces else (vertices, faces)
             checks = [check_sleeve_model(p, v, f, original_scan=original) for p in placements]
             for index, result in enumerate(checks):
@@ -610,6 +617,12 @@ def run_guide_pipeline(
             direction = search.direction
             points, curve_info = resolve_curve(direction)
             footprint = _footprint(points, direction, extension_mm)
+        # Use the selected insertion direction, which can differ from the cone
+        # centre. As in check_common_insertion_path, zero is not apical.
+        for index, placement in enumerate(placements):
+            if not np.dot(placement.axis_lps, footprint.insertion_axis_lps) > 0.:
+                raise GuidePipelineError(
+                    f"Sleeve[{index}] — Trục implant không cùng hướng lắp. Bác sĩ cần xác nhận lại.")
         check = insertion.insertion_direction_check(
             (v, f), direction, eps=settings.insertion_eps_mm, max_undercut_fraction=settings.max_undercut_fraction,
             jaw=settings.jaw, footprint=footprint, backend=settings.insertion_backend,

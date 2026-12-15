@@ -177,7 +177,6 @@ def test_unusable_jaw_label_is_unknown_and_never_defaults_to_upper(label, monkey
     assert bundle.pathway == label
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-V204 P2-1: PCA check uses any() so one valid axis hides a reversed one")
 def test_one_reversed_implant_among_several_is_flagged():
     teeth = np.array([(x, y, 0.) for x in range(40) for y in range(30)])
     check = gp.check_jaw_orientation("upper", [[0., 0., 1.]] * 3 + [[0., 0., -1.]], teeth_points_lps=teeth)
