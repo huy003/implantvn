@@ -9,8 +9,9 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from ivn import canal, frames
+from ivn import canal, frames, safety_link
 from ivn.canal import CanalClearance, CanalPath, implant_canal_clearance_mm
+from ivn.decision.model import DecisionError, ImplantPlan
 from ivn.geom.grid import GeometryError, assert_affine_matches
 
 from .mrml_bridge import _parent_world_matrix_ras, ijk_ras_to_ijk_lps
@@ -25,6 +26,16 @@ class CanalStepError(ValueError):
 
 
 GEOMETRY_ERRORS = (CanalStepError, frames.FrameError, GeometryError)
+
+
+def _check_fov(points_lps: np.ndarray, affine_lps: np.ndarray, extent: Any) -> None:
+    """Check continuous IJK against the actual inclusive VTK extent, without rounding."""
+    ijk = np.linalg.solve(affine_lps[:3, :3], (points_lps - affine_lps[:3, 3]).T).T
+    bounds = np.asarray(extent).reshape(3, 2)
+    inside = np.isfinite(ijk) & (ijk >= bounds[:, 0]) & (ijk <= bounds[:, 1])
+    outside = np.flatnonzero(~inside.all(axis=1))
+    if outside.size:
+        raise CanalStepError(f"Điểm thứ {outside[0] + 1} nằm ngoài FOV CBCT.")
 
 
 def load_canal_radius_mm(preset_path: Optional[Path] = None) -> float:
@@ -46,6 +57,28 @@ class CanalDraft:
     centerline_lps: np.ndarray
     user_edited: bool = True
     requires_doctor_confirmation: bool = True
+    status: str = "ESTIMATED"
+
+    def implant_gap_mm(self, implant: Any) -> Optional[float]:
+        """K10 geometric lower bound only. No case error budget or decision is inferred."""
+        if implant is None:
+            return None
+        try:
+            plan = ImplantPlan(
+                implant_kind="custom", diameter_mm=implant.diameter_mm, length_mm=implant.length_mm,
+                platform_lps=implant.platform_lps, axis_lps=implant.axis_lps,
+                graft_type=getattr(implant, "graft_type", "none"), catalog_ref=getattr(implant, "catalog_ref", None),
+            )
+            config = safety_link.SafetyLinkConfig(canal=safety_link.CanalSafetyConfig(self.path))
+            # Only the unadjusted metric is requested for the draft overlay.
+            result = safety_link.measure_safety(plan, config, error_budget_mm=0.0)
+        except (DecisionError, safety_link.SafetyLinkError) as exc:
+            raise CanalStepError(str(exc)) from exc
+        key = "clearance_canal_path_mm"
+        gap = result.metrics.get(key)
+        if gap is None or not math.isfinite(gap):
+            raise CanalStepError(result.reasons.get(key, "Thiếu khoảng cách implant – ống thần kinh."))
+        return gap
 
     def clearance_for_implant(self, implant: Any) -> Optional[CanalClearance]:
         """Measure a CBCT_LPS implant pose in the same case as the draft."""
@@ -70,7 +103,8 @@ def build_canal_draft(points: Any, radius_mm: float, *, input_frame: str) -> Can
     if not np.isscalar(radius_mm):
         raise CanalStepError("Cần một bán kính chung cho ống thần kinh.")
     # Let CanalPath validate the original numeric inputs before any conversion.
-    provenance = {"frame": "CBCT_LPS", "user_edited": True, "requires_doctor_confirmation": True}
+    provenance = {"frame": "CBCT_LPS", "user_edited": True, "requires_doctor_confirmation": True,
+                  "status": "ESTIMATED"}
     path = CanalPath(points, radius_mm, source="manual", provenance=provenance)
     if len(np.unique(path.points, axis=0)) != path.n_points:
         raise CanalStepError("Chuỗi ống thần kinh có điểm điều khiển trùng nhau.")
@@ -172,25 +206,51 @@ class SlicerCanalScene:
         lps = ijk_ras_to_ijk_lps(ras)
         assert_affine_matches(lps, self.affine_lps, "Hệ tọa độ MRML của CBCT")
 
-    def read_points_ras(self) -> np.ndarray:
+    def _check_nodes(self) -> None:
         self._check_reference()
         if self.markups.GetScene() != self.scene or self.model.GetScene() != self.scene:
             raise CanalStepError("Thiếu node ống thần kinh trong scene.")
         _parent_world_matrix_ras(self.markups)
-        points = []
-        for index in range(self.markups.GetNumberOfControlPoints()):
-            status = self.markups.GetNthControlPointPositionStatus(index)
-            if status == self.markups.PositionPreview:
-                continue
-            point = [math.nan, math.nan, math.nan]
-            if (
-                status != self.markups.PositionDefined
-                or not self.markups.GetNthControlPointPositionWorld(index, point)
-                or not np.isfinite(point).all()
-            ):
-                raise CanalStepError(f"Điểm thứ {index + 1} chưa có tọa độ RAS hợp lệ.")
-            points.append(point)
-        return np.asarray(points, dtype=float).reshape((-1, 3))
+
+    def _point_ras(self, index: int) -> np.ndarray:
+        point = [math.nan, math.nan, math.nan]
+        if (
+            not 0 <= index < self.markups.GetNumberOfControlPoints()
+            or self.markups.GetNthControlPointPositionStatus(index) != self.markups.PositionDefined
+            or not self.markups.GetNthControlPointPositionWorld(index, point)
+            or not np.isfinite(point).all()
+        ):
+            raise CanalStepError(f"Điểm thứ {index + 1} chưa có tọa độ RAS hợp lệ.")
+        return np.asarray(point)
+
+    def point_lps(self, index: int) -> np.ndarray:
+        self._check_nodes()
+        return frames.ras_to_lps_points(self._point_ras(index))[0]
+
+    def edit_coordinate(self, index: int, axis: int, value: float) -> None:
+        # Read the other axes at full precision, never from rounded spin boxes.
+        point = self.point_lps(index)
+        point[axis] = value
+        self.markups.SetNthControlPointPositionWorld(index, *frames.lps_to_ras_points(point)[0])
+
+    def insert_midpoint(self, index: int) -> None:
+        self._check_nodes()
+        midpoint = (self._point_ras(index) + self._point_ras(index + 1)) / 2
+        if not self.markups.InsertControlPointWorld(index + 1, midpoint.tolist(), f"IAN {index + 2}"):
+            raise CanalStepError("Không chèn được điểm điều khiển.")
+
+    def point_indices(self) -> list:
+        """Rows of the editor exclude a transient place-mode cursor."""
+        return [i for i in range(self.markups.GetNumberOfControlPoints())
+                if self.markups.GetNthControlPointPositionStatus(i) != self.markups.PositionPreview]
+
+    def read_points_ras(self) -> np.ndarray:
+        self._check_nodes()
+        points = [self._point_ras(i) for i in self.point_indices()]
+        ras = np.asarray(points, dtype=float).reshape((-1, 3))
+        if len(ras):
+            _check_fov(frames.ras_to_lps_points(ras), self.affine_lps, self.volume_node.GetImageData().GetExtent())
+        return ras
 
     def update(self, radius_mm: float) -> bool:
         """Read the latest edit and replace the draft and tube together."""
@@ -201,7 +261,8 @@ class SlicerCanalScene:
         except GEOMETRY_ERRORS as exc:
             points = None
             error = str(exc)
-            inputs = (error, radius_mm)
+            # Deletion still changes the editable list if another point stays outside the FOV.
+            inputs = (error, radius_mm, len(self.point_indices()))
         if inputs == self._inputs:
             return False
 
@@ -215,6 +276,7 @@ class SlicerCanalScene:
         for node in (self.markups, self.model):
             node.SetAttribute("ImplantVN.user_edited", "true")
             node.SetAttribute("ImplantVN.requires_doctor_confirmation", "true")
+            node.SetAttribute("ImplantVN.status", "ESTIMATED")
 
         self.error = error
         if points is not None:

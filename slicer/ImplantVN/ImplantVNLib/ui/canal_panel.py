@@ -1,6 +1,7 @@
 """Slicer Step 3 controls for drawing and editing a mandibular canal."""
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, MutableMapping, Optional
 
 from ..logic.canal_step import (
@@ -16,6 +17,46 @@ from ..logic.workflow_gate import is_ai_actor
 _DRAFT_LABEL = "Ước lượng (ESTIMATED) · Cần bác sĩ xác nhận trước khi duyệt."
 
 
+class _CanalTimer:
+    """A queued timeout belongs to just one edit, including session history listeners."""
+
+    def __init__(self, single_shot: Callable[..., None]) -> None:
+        self._single_shot = single_shot
+        self._callbacks: list = []
+        self.generation = 0
+        self.pending = False
+
+    @property
+    def timeout(self) -> "_CanalTimer":
+        # ShellSessionAdapter connects once and calls stop() during snapshot playback.
+        return self
+
+    def connect(self, callback: Callable[[], None]) -> None:
+        self._callbacks.append(callback)
+
+    def start(self, delay: int) -> None:
+        self.generation += 1
+        generation = self.generation
+        self.pending = True
+        self._single_shot(delay, lambda: self._fire(generation))
+
+    def stop(self) -> None:
+        self.generation += 1
+        self.pending = False
+
+    def flush(self) -> None:
+        self._fire(self.generation)
+
+    def _fire(self, generation: int) -> None:
+        if not self.pending or generation != self.generation:
+            return
+        self.pending = False
+        for callback in self._callbacks:
+            if generation != self.generation:
+                break
+            callback()
+
+
 class CanalPanel:
     def __init__(
         self, session: Any, actor_provider: Callable[[], str], on_change: Optional[Callable[[], None]] = None,
@@ -27,6 +68,8 @@ class CanalPanel:
         self._volume: Any = None
         self._scene: Optional[SlicerCanalScene] = None
         self._startup_error = ""
+        self._measurement_error: Optional[str] = None
+        self.clearance_mm: Optional[float] = None
         self.widget: Any = None
         try:
             import qt  # type: ignore
@@ -63,34 +106,53 @@ class CanalPanel:
         layout.addWidget(self._draw)
         self._points = qt.QListWidget()
         self._points.setMaximumHeight(120)
-        self._points.currentRowChanged.connect(self._update_delete_button)
+        self._points.currentRowChanged.connect(self._sync_selection)
         layout.addWidget(self._points)
+        self._insert = qt.QPushButton("Chèn giữa điểm chọn và điểm sau")
+        self._insert.clicked.connect(self._insert_point)
+        layout.addWidget(self._insert)
         self._delete = qt.QPushButton("Xóa điểm đã chọn")
         self._delete.clicked.connect(self._delete_point)
         layout.addWidget(self._delete)
 
         form = qt.QFormLayout()
+        self._coordinates = []
+        for axis, label in enumerate(("L", "P", "S")):
+            spin = qt.QDoubleSpinBox()
+            spin.setDecimals(4)
+            spin.setRange(-1e6, 1e6)
+            spin.setSingleStep(0.1)
+            spin.setKeyboardTracking(False)
+            spin.valueChanged.connect(lambda value, i=axis: self._edit_coordinate(i, value))
+            form.addRow(f"{label} (mm)", spin)
+            self._coordinates.append(spin)
         self._radius = qt.QDoubleSpinBox()
         self._radius.setDecimals(3)
-        self._radius.setRange(0, 1000)  # Widget input range in mm.
+        # Reserve one display unit above the old 1000 mm widget limit. Qt
+        # clamps +Inf (and on some builds NaN) to maximum before valueChanged.
+        self._radius.setRange(0, 1000.001)
         self._radius.setSuffix(" mm")
         self._radius.setSingleStep(0.1)
         self._radius.setKeyboardTracking(False)
         self._radius.setValue(self._default_radius_mm)
-        self._radius.valueChanged.connect(self._queue_update)
+        self._radius.valueChanged.connect(self._radius_changed)
         form.addRow("Bán kính ống", self._radius)
         layout.addLayout(form)
 
-        self._timer = qt.QTimer(self.widget)
-        self._timer.setSingleShot(True)
+        self._timer = _CanalTimer(qt.QTimer.singleShot)
         self._timer.timeout.connect(self._update_draft)
         self.widget.destroyed.connect(self.dispose)
 
+    def _eligible(self) -> bool:
+        return (getattr(self.session.demo_bundle, "pathway", None) in ("mandible", "both")
+                and ARTIFACT_ID in self.session.gate.graph.a)
+
     def _editor_available(self) -> bool:
         return (
-            self._volume is not None and self._volume.GetScene() is not None
+            self._eligible() and self._bundle is self.session.demo_bundle
+            and self._volume is not None and self._volume.GetScene() is not None
             and self.session.current_step == STEP_INDEX and self.session.step_available(STEP_INDEX)
-            and self.session.layers.mode != "patient_consultation"
+            and self.session.layers.mode == "clinician" and not self.session.gate.is_intake_blocked
         )
 
     def _can_edit(self) -> bool:
@@ -101,10 +163,9 @@ class CanalPanel:
         if self.widget is None:
             return
         bundle = self.session.demo_bundle
-        eligible = getattr(bundle, "pathway", None) in ("mandible", "both")
+        eligible = self._eligible()
         volume = getattr(self.session.demo_scene, "volume_node", None) if eligible else None
         if bundle is not self._bundle or volume != self._volume:
-            self._timer.stop()
             self._end_placement()
             self.dispose()
             self._bundle, self._volume = bundle, volume
@@ -117,9 +178,9 @@ class CanalPanel:
         editable = self._can_edit()
         if not editable:
             self._end_placement()
-        self._draw.setEnabled(self._editor_available())
+        self._draw.setEnabled(editable)
         self._radius.setEnabled(editable and self._scene is not None)
-        self._update_delete_button()
+        self._sync_selection()
         if self._scene is not None:
             visible = self.session.layers.mode != "patient_consultation" and self.session.step_available(STEP_INDEX)
             self._scene.set_visible(visible, editable=editable)
@@ -159,46 +220,104 @@ class CanalPanel:
         self._place.setPlaceModeEnabled(True)
         self.refresh()
 
-    def _update_delete_button(self, *_args: Any) -> None:
-        self._delete.setEnabled(self._can_edit() and self._points.currentRow >= 0)
+    def _selected_index(self) -> Optional[int]:
+        if self._scene is None or not self._can_edit():
+            return None
+        row = self._points.currentRow
+        indices = self._scene.point_indices()
+        return indices[row] if 0 <= row < len(indices) else None
+
+    def _sync_selection(self, *_args: Any) -> None:
+        index = self._selected_index()
+        selected = index is not None
+        self._delete.setEnabled(selected)
+        self._insert.setEnabled(selected and self._points.currentRow + 1 < self._points.count)
+        point = None
+        if selected:
+            try:
+                point = self._scene.point_lps(index)
+            except GEOMETRY_ERRORS:
+                # An undefined point may still be deleted.
+                self._insert.setEnabled(False)
+        for axis, spin in enumerate(self._coordinates):
+            spin.setEnabled(point is not None)
+            spin.blockSignals(True)
+            spin.setValue(float(point[axis]) if point is not None else 0.0)
+            spin.blockSignals(False)
+
+    def _edit_coordinate(self, axis: int, value: float) -> None:
+        index = self._selected_index()
+        if index is not None:
+            try:
+                self._scene.edit_coordinate(index, axis, value)
+            except GEOMETRY_ERRORS as exc:
+                self._status.setText(str(exc))
+
+    def _insert_point(self, *_args: Any) -> None:
+        self._end_placement()
+        index = self._selected_index()
+        if index is not None and self._points.currentRow + 1 < self._points.count:
+            try:
+                self._scene.insert_midpoint(index)
+                self._points.setCurrentRow(self._points.currentRow + 1)
+            except GEOMETRY_ERRORS as exc:
+                self._status.setText(str(exc))
 
     def _delete_point(self, *_args: Any) -> None:
-        index = self._points.currentRow
-        if self._scene is not None and self._can_edit() and index >= 0:
+        self._end_placement()
+        index = self._selected_index()
+        if index is not None:
+            self._timer.stop()
             self._scene.markups.RemoveNthControlPoint(index)
 
+    def _radius_changed(self, value: float) -> None:
+        if not math.isfinite(value) or value == self._radius.maximum:
+            # The zero position is an invalid input and blocks both draft and approval.
+            self._radius.blockSignals(True)
+            self._radius.setValue(0.0)
+            self._radius.blockSignals(False)
+        self._queue_update()
+
     def _queue_update(self, *_args: Any) -> None:
-        self._timer.start(0)
+        if self._scene is not None and self._bundle is self.session.demo_bundle and self._eligible():
+            self._timer.start(0)
 
     def _update_draft(self) -> None:
         if self._scene is None:
             return
-        self._timer.stop()
-        if self._bundle is not self.session.demo_bundle:
+        if self._timer.pending:
+            self._timer.stop()  # synchronous flush before Save / Undo / Redo
+        if (self._bundle is not self.session.demo_bundle or not self._eligible()
+                or self._volume != getattr(self.session.demo_scene, "volume_node", None)):
             self.refresh()
             return
         if not self._scene.update(self._radius.value):
+            if self._scene.error:
+                self._sync_selection()
             return
 
         gate = self.session.gate
-        if gate.graph.a[ARTIFACT_ID].state != "edited_by_clinician":
-            actor = self._actor_provider()
-            if is_ai_actor(actor):
-                gate.mark_ai_regenerated(ARTIFACT_ID)
-            else:
-                gate.record_placement_edit(ARTIFACT_ID, actor, note="Chỉnh bản nháp ống thần kinh.")
+        actor = self._actor_provider()
+        if is_ai_actor(actor):
+            gate.mark_ai_regenerated(ARTIFACT_ID)
+        else:
+            gate.record_placement_edit(ARTIFACT_ID, actor, note="Chỉnh bản nháp ống thần kinh.")
 
         current_row = self._points.currentRow
+        self._points.blockSignals(True)
         self._points.clear()
         markups = self._scene.markups
-        for index in range(markups.GetNumberOfControlPoints()):
-            self._points.addItem(markups.GetNthControlPointLabel(index))
-        self._points.setCurrentRow(min(current_row, self._points.count - 1))
+        for number, index in enumerate(self._scene.point_indices(), 1):
+            self._points.addItem(f"{number} · {markups.GetNthControlPointLabel(index)}")
+        self._points.setCurrentRow(min(max(0, current_row), self._points.count - 1))
+        self._points.blockSignals(False)
         self.refresh()
         if self._on_change is not None:
             self._on_change()
 
     def _update_status(self) -> None:
+        self.clearance_mm = None
+        self._measurement_error = None
         error = self._startup_error or (self._scene.error if self._scene is not None else None)
         if error:
             self._status.setText(f"Chưa đo được · {error}")
@@ -209,24 +328,38 @@ class CanalPanel:
             self._status.setText(text)
         else:
             editor = self.session.plan_edit
-            implant = editor.current_pose if editor is not None else getattr(self._bundle, "selected_implant", None)
+            if self.session.is_real_case():
+                implant = self.session.current_real_pose()
+            else:
+                implant = editor.current_pose if editor is not None else getattr(self._bundle, "selected_implant", None)
             try:
-                result = self.draft.clearance_for_implant(implant)
+                self.clearance_mm = self.draft.implant_gap_mm(implant)
                 gap = "Chưa có implant để đo khoảng cách."
-                if result is not None:
-                    gap = f"Cận dưới khoảng cách đến implant {result.clearance_mm:.3f} mm."
+                if self.clearance_mm is not None:
+                    gap = (f"Cận dưới khoảng cách đến implant {self.clearance_mm:.3f} mm "
+                           "(chưa trừ sai số của ca).")
             except GEOMETRY_ERRORS as exc:
                 gap = f"Chưa đo được khoảng cách đến implant · {exc}"
+                self._measurement_error = gap
             self._status.setText(f"{_DRAFT_LABEL}\n{gap}")
 
     def approval_blocker(self) -> Optional[str]:
         """Reason to block Step 3 approval when a manual draft has invalid geometry."""
         self.refresh()
         if self._scene is not None:
-            self._update_draft()
-        return self._startup_error or (self._scene.error if self._scene is not None else None)
+            if self._timer.pending:
+                self._timer.flush()
+            else:
+                self._update_draft()
+            if self._scene is not None and self.draft is None:
+                return self._scene.error or "Cần ít nhất hai điểm điều khiển theo thứ tự dọc ống."
+        return self._startup_error or self._measurement_error
 
     def dispose(self, *_args: Any) -> None:
+        if self.widget is not None:
+            self._timer.stop()
+        self.clearance_mm = None
+        self._measurement_error = None
         if self._scene is not None:
             self._scene.dispose()
             self._scene = None
