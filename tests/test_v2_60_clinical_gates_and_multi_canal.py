@@ -651,3 +651,304 @@ def test_v254_bridge_waxup_and_panel_invalidation_when_canal_moves():
     panel._submitted_canal = (c2, None)
     panel._finish()
     assert events == ["publish"]
+
+
+# =============================================================================
+# AUDIT-V260 Regressions: P1-A, P1-B, P1-C, and Bonus P2 (review + gate)
+# =============================================================================
+
+
+@pytest.mark.parametrize("case_kind,mode", [(CLINIC_DATA_KIND, "demo"), (REAL_DATA_KIND, "audit")])
+@pytest.mark.parametrize("tamper", ["shifted_axis", "diameter", "length"])
+def test_audit_p1a_manual_axis_mismatch_with_approved_pose_blocked(
+    case_kind, mode, tamper, tmp_path, monkeypatch
+):
+    from unittest.mock import patch
+    from scripts.slicer_v250_canal_consistency_check import _approved
+    from ImplantVNLib.logic import real_plan, real_unlock
+    from ImplantVNLib.logic.implant_edit import evaluate_pose
+    from ImplantVNLib.ui import guide_export_panel as ui
+    from tests.test_mesh_offset import box as mesh_box
+
+    monkeypatch.setitem(sys.modules, "qt", NS())
+    monkeypatch.setitem(sys.modules, "vtk", NS(vtkMatrix4x4=lambda: NS(GetElement=lambda i, j: float(i == j))))
+
+    s = ShellSession(pathway="mandible", workflow_mode=mode)
+    s.load_real_bundle(_synthetic_real_bundle("lower", data_kind=case_kind))
+    s._approved = _approved()
+    s.set_real_implant_seed((15.0, 24.0, 30.0), (0.0, 0.0, -1.0), 4.0, 10.0, DOCTOR)
+    s.real_decision_pose = s.current_real_pose()
+    canal_path = build_canal_draft(
+        [(24.0, y, 25.0) for y in (12.0, 24.0, 36.0)], 1.0, input_frame="CBCT_LPS"
+    ).path
+    s.real_inputs.update({CLINICIAN_CANAL_INPUT: lambda: canal_path, "canal_points": lambda: 3})
+    for step_idx in range(1, 10):
+        s.gate.approve_step(step_idx, DOCTOR)
+
+    if tamper == "shifted_axis":
+        manual_axis = np.array([[24.0, 24.0, 30.0], [24.0, 24.0, 20.0]])  # 9 mm shifted -> collides with canal!
+        manual_diam = 4.0
+    elif tamper == "diameter":
+        manual_axis = np.array([[15.0, 24.0, 30.0], [15.0, 24.0, 20.0]])
+        manual_diam = 5.0
+    else:
+        manual_axis = np.array([[15.0, 24.0, 30.0], [15.0, 24.0, 18.0]])  # length 12 != 10
+        manual_diam = 4.0
+
+    rim = np.array([[16.0, 16.0, 32.0], [32.0, 16.0, 32.0], [32.0, 32.0, 32.0], [16.0, 32.0, 32.0]])
+    v, f = mesh_box((11.0, 11.0, 4.0))
+    v = v + np.array([24.0, 24.0, 28.0])
+    params = dict(
+        implant_diameter=manual_diam, channel=2.0, outer=11.0, height=7.0, offset=2.4,
+        seat=3.6, shoulder=4.0, undercut=0.5, eps=0.05, spacing=0.23,
+    )
+
+    with patch.object(real_unlock, "price_list_status", return_value=(None, "")):
+        panel = _guide_panel_for(s, tmp_path, manual=True)
+        panel.fields = {k: (NS(text=str(val)), k) for k, val in params.items()}
+        points_fn = lambda _node, minimum=3: manual_axis if minimum == 2 else rim
+        with patch.object(ui, "points_from_markups_node", points_fn), patch.object(
+            ui, "mesh_from_model_node", return_value=(v, f)
+        ):
+            ctx, pose_a, rep_a = real_plan.evaluate_current(s)
+            plan_b = panel._implant_plan()
+            pose_b = EditPose.from_pose(plan_b)
+            assert not pose_a.same_as(pose_b) and rep_a.verdict == "PASS"
+            if tamper == "shifted_axis":
+                rep_b = evaluate_pose(ctx, pose_b)
+                assert rep_b.verdict == "FAIL" and rep_b.metrics["collision_canal"] is True
+
+            # Direct require_export(plan=...) rejects mismatched CAD plan
+            with pytest.raises(WorkflowGateError):
+                require_export(s, DOCTOR, plan=plan_b)
+            # Approved plan A passes
+            require_export(s, DOCTOR, plan=pose_a.to_plan())
+
+            # _on_export MUST refuse mismatched manual plan B before calling step.export or writing STL
+            with pytest.raises(WorkflowGateError):
+                panel._on_export()
+            panel.step.export.assert_not_called()
+            assert "BLOCKED" in panel.status.setText.call_args.args[0]
+            assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("jaw", ["lower", "upper"])
+def test_audit_p1b_clinic_unapproved_preview_never_writes_stl_or_metadata(jaw, tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from ImplantVNLib.logic import prosthetic_step
+
+    monkeypatch.setitem(sys.modules, "qt", NS())
+    monkeypatch.setitem(sys.modules, "vtk", NS(vtkMatrix4x4=lambda: NS(GetElement=lambda i, j: float(i == j))))
+
+    # 1. Clinic case in demo_mode=True with 0 approvals -> preview MUST fail closed, 0 disk writes
+    s_clinic = ShellSession(workflow_mode="demo")
+    s_clinic.load_real_bundle(_synthetic_real_bundle(jaw, data_kind=CLINIC_DATA_KIND))
+    pose = EditPose((24.0, 24.0, 24.0), (0.0, 0.0, -1.0 if jaw == "lower" else 1.0), 4.0, 10.0)
+    s_clinic.draft_implant_pose = pose
+    s_clinic.set_real_implant_seed(pose.platform_lps, pose.axis_lps, pose.diameter_mm, pose.length_mm, DOCTOR)
+
+    panel = _guide_panel_for(s_clinic, tmp_path, manual=False)
+    panel._executor = Mock()
+    panel._run_preview = Mock()
+    panel._registered_mesh = lambda: (np.zeros((3, 3)), np.zeros((1, 3), dtype=int))
+    panel.refresh()
+
+    assert panel._preview_key() is None
+    panel.preview_button.setVisible.assert_called_with(False)
+    panel.preview_button.setEnabled.assert_called_with(False)
+
+    with pytest.raises(WorkflowGateError):
+        panel._on_preview()
+    assert panel._preview_future is None
+    assert getattr(panel, "_preview_dir", None) is None
+    panel._executor.submit.assert_not_called()
+    panel._run_preview.assert_not_called()
+    assert "BLOCKED" in panel.status.setText.call_args.args[0]
+
+    # Even if a stale preview future completes on an unapproved clinic case, _finish_preview discards it
+    pub = Mock()
+    monkeypatch.setattr(prosthetic_step, "publish_mesh", pub)
+    panel._preview_inputs = panel._export_key()
+    panel._preview_future = Future()
+    panel._preview_future.set_result(NS(guide=NS(body=NS(vertices=[], faces=[]))))
+    panel._finish_preview()
+    pub.assert_not_called()
+    assert panel.preview_node is None and panel.last_preview is None
+
+    # 2. Control: REAL_ANONYMIZED_CBCT demo sample STILL allows 1-click preview in demo_mode=True
+    s_demo = ShellSession(workflow_mode="demo")
+    s_demo.load_real_bundle(_synthetic_real_bundle(jaw, data_kind=REAL_DATA_KIND))
+    s_demo.draft_implant_pose = pose
+    demo_panel = _guide_panel_for(s_demo, tmp_path, manual=False)
+    demo_panel._executor = Mock()
+    demo_panel._executor.submit.return_value = Future()
+    demo_panel._registered_mesh = lambda: (np.zeros((3, 3)), np.zeros((1, 3), dtype=int))
+    demo_panel.refresh()
+
+    assert demo_panel._preview_key() is not None
+    demo_panel.preview_button.setVisible.assert_called_with(True)
+    demo_panel.preview_button.setEnabled.assert_called_with(True)
+    demo_panel._on_preview()
+    demo_panel._executor.submit.assert_called_once()
+    demo_panel._clear_preview()
+
+
+def test_audit_p1c_canal_panel_startup_error_fails_closed_in_single_and_multi_implant(monkeypatch):
+    from ImplantVNLib.logic.canal_step import CanalStepError
+    from ImplantVNLib.logic.implant_edit import (
+        clinician_canal_for,
+        edit_context_for_session,
+        evaluate_pose,
+        sync_clinician_canal_checked,
+    )
+    from ImplantVNLib.ui import canal_panel as cp
+
+    bundle, ctx, rows, values = _multi_implant_fixture(ai_canal=True, upper=False, step_mm=14.0)
+    a, b = rows
+    rows_span = (a, replace(b, fdi=43))
+    centers = np.array([[-7.0, 0.0, 0.0], [0.0, 0.0, 0.0], [7.0, 0.0, 0.0]])
+    wax = multi.WaxUp(
+        centers,
+        centers[::2],
+        box((-12, -5, 4), (12, 5, 5)),
+        box((-12, -5, -5), (12, 5, -4)),
+        (),
+        True,
+    )
+
+    session = ShellSession(pathway="mandible", workflow_mode="demo")
+    session.demo_bundle = bundle
+    session.current_step = 3
+    vol_node = NS(GetScene=lambda: object())
+
+    # Construct a minimal CanalPanel instance without Qt runtime and bind its real clinician_canal method
+    panel = object.__new__(cp.CanalPanel)
+    panel.session = session
+    panel._actor_provider = lambda: DOCTOR
+    panel._on_change = None
+    panel.widget = None
+    panel._bundle = bundle
+    panel._volume = vol_node
+    panel._scene = None
+    panel._startup_error = ""
+    panel._sync_error = None
+    panel._measurement_error = None
+    panel.clearance_mm = None
+    panel._radius = NS(value=1.5)
+    panel._place = NS(
+        currentNodeActive=False,
+        setCurrentNodeActive=Mock(),
+        setCurrentNode=Mock(),
+        setPlaceModePersistency=Mock(),
+        setPlaceModeEnabled=Mock(),
+    )
+    panel._draw = NS(blockSignals=Mock(), setChecked=Mock(), setText=Mock())
+    panel._status = NS(setText=Mock())
+    panel._timer = NS(pending=False, stop=Mock(), flush=Mock())
+    panel.refresh = Mock()
+    session.real_inputs[CLINICIAN_CANAL_INPUT] = panel.clinician_canal
+
+    # 1. Trigger SlicerCanalScene failure inside _toggle_placement(True)
+    def _fail_scene(*_args, **_kwargs):
+        raise CanalStepError("MRML failed")
+
+    monkeypatch.setattr(cp, "SlicerCanalScene", _fail_scene)
+    panel._toggle_placement(True)
+
+    assert panel._scene is None
+    assert panel._startup_error == "MRML failed"
+    raw_val = panel.clinician_canal()
+    assert isinstance(raw_val, str) and "MRML failed" in raw_val
+
+    # Shared V2-50 resolver + checked sync report fault=True (fail-closed)
+    path, err = clinician_canal_for(session)
+    assert path is None and err is not None and "MRML failed" in err
+    _upd, fault = sync_clinician_canal_checked(session)
+    assert fault is not None and "MRML failed" in fault
+
+    # V2-54 resolve_clinician_canal + multi-implant implants-only AND bridge WaxUp MUST fail closed!
+    m_path, m_err = multi.resolve_clinician_canal("mandible", session=session, ctx=ctx)
+    assert m_path is None and m_err is not None and "MRML failed" in m_err
+
+    res_only = multi.AssessmentRequest.for_session(
+        session, bundle, ctx, rows_span, multi.simulation_catalog(), np.eye(4), values
+    ).evaluate(Event())
+    assert res_only.blocked is True
+    assert all(c.canal_mm is None and "canal_unknown" in c.violations for c in res_only.clearances)
+
+    res_bridge = multi.AssessmentRequest.for_session(
+        session, bundle, ctx, rows_span, multi.simulation_catalog(), np.eye(4), dict(values, height=5.0), wax
+    ).evaluate(Event())
+    assert res_bridge.bridge is not None and res_bridge.path.compatible is True
+    assert res_bridge.blocked is True
+    assert all(c.canal_mm is None and "canal_unknown" in c.violations for c in res_bridge.clearances)
+
+    # 2. Recovery when subsequent scene initialization succeeds
+    fake_scene = NS(
+        draft=None,
+        error=None,
+        markups=object(),
+        point_indices=lambda: (),
+        set_visible=Mock(),
+        dispose=Mock(),
+    )
+    monkeypatch.setattr(cp, "SlicerCanalScene", lambda *_a, **_kw: fake_scene)
+    panel._toggle_placement(True)
+    assert panel._startup_error == ""
+    assert panel.clinician_canal() is None
+    assert multi.resolve_clinician_canal("mandible", session=session, ctx=ctx) == (None, None)
+
+    # 3. dispose() clears _startup_error so it cannot leak to another case
+    panel._scene = None
+    panel._startup_error = "stale startup fault"
+    panel.dispose()
+    assert panel._startup_error == ""
+    assert panel.clinician_canal() is None
+
+
+@pytest.mark.parametrize("invisible", ["\u200d", "\u200b", "\ufeff", "\u2060", " \u200d \u200b ", "\u00ad"])
+def test_audit_p2_review_draft_ai_rejects_invisible_unicode_actors(invisible):
+    g = ReviewGraph()
+    g.add(Artifact("canal", "mask"))
+    log_before = list(g.log)
+    with pytest.raises(ReviewError):
+        g.new_version("canal", by=invisible, state="draft_ai")
+    assert g.a["canal"].version == 1
+    assert g.log == log_before
+
+
+def test_audit_p2_workflow_gate_missing_required_artifacts_fail_closed_without_keyerror():
+    # Case 1: missing upstream artifact (fdi_site deleted) -> never KeyError, fail closed
+    gate = WorkflowGate("mandible")
+    gate.approve_step(1, DOCTOR)
+    gate.approve_step(2, DOCTOR)
+    del gate.graph.a["fdi_site"]
+    log_before = list(gate.graph.log)
+
+    assert gate.can_open_step(3) is False
+    assert gate.can_open_step(4) is False
+    assert gate.step_status(4).state == "blocked"
+    assert gate.can_export_report() is False
+    with pytest.raises(WorkflowGateError):
+        gate.approve_step(3, DOCTOR)
+    with pytest.raises(WorkflowGateError):
+        gate.approve_step(4, DOCTOR)
+    with pytest.raises(WorkflowGateError):
+        gate.approve_step("anatomy_bone", DOCTOR)
+    assert gate.graph.log == log_before
+
+    # Case 2: missing step artifact (anatomy_canal deleted on mandible) -> Step 3 cannot silently pass
+    gate2 = WorkflowGate("mandible")
+    gate2.approve_step(1, DOCTOR)
+    gate2.approve_step(2, DOCTOR)
+    del gate2.graph.a["anatomy_canal"]
+    log2_before = list(gate2.graph.log)
+
+    assert gate2.can_open_step(3) is False
+    assert gate2.step_status(3).state == "blocked"
+    with pytest.raises(WorkflowGateError):
+        gate2.approve_step(3, DOCTOR)
+    assert gate2.graph.a["anatomy_bone"].state == "draft_ai"
+    assert gate2.graph.a["anatomy_teeth"].state == "draft_ai"
+    assert gate2.graph.log == log2_before
+

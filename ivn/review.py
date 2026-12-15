@@ -61,9 +61,13 @@ def _iter_actor_tokens(text: str):
             yield word[start:]
 
 
+def _strip_invisible(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
+
+
 def actor_tokens(by: str) -> list[str]:
     """Các từ của mã người duyệt sau chuẩn hóa NFKC, bỏ ký tự định dạng ẩn và tách camelCase."""
-    cleaned = "".join(ch for ch in unicodedata.normalize("NFKC", by) if unicodedata.category(ch) != "Cf")
+    cleaned = _strip_invisible(by)
     return [tok.casefold().replace("i\u0307", "i") for tok in _iter_actor_tokens(cleaned)]
 
 
@@ -133,8 +137,10 @@ class ReviewGraph:
             )
         if state == "edited_by_clinician" and is_ai_actor(by):
             raise ReviewError("AI/agent không được tạo phiên bản edited_by_clinician")
-        if state == "draft_ai" and (not isinstance(by, str) or not by.strip()):
+        if state == "draft_ai" and (not isinstance(by, str) or not _strip_invisible(by).strip()):
             raise ReviewError(f"{aid}: thiếu mã tác nhân cho phiên bản {state!r}")
+        if aid not in self.a:
+            raise ReviewError(f"Không tìm thấy artifact: {aid!r}")
         art = self.a[aid]
         art.version += 1
         self._log(aid, art.state, state, f"new version {art.version}", by)
@@ -167,7 +173,13 @@ class ReviewGraph:
         return out
 
     def can_render(self, aid: str) -> bool:
-        return all(self.a[d].state == "approved" for d in self.upstream(aid) | {aid})
+        if aid not in self.a:
+            return False
+        try:
+            deps = self.upstream(aid)
+        except (ReviewError, KeyError):
+            return False
+        return all(d in self.a and self.a[d].state == "approved" for d in deps | {aid})
 
     def _log(self, aid, old, new, note, by):
         self.log.append({"t": datetime.now(timezone.utc).isoformat(), "artifact": aid,

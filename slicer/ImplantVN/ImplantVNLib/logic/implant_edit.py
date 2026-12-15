@@ -731,9 +731,18 @@ def _read_clinician_canal(session: Any) -> Tuple[Any, Optional[str], bool]:
     except Exception as exc:  # noqa: BLE001 - panel lỗi = không biết ống, không dùng mask AI để PASS
         return None, "không đọc được ống bác sĩ vẽ (%s)" % type(exc).__name__, True
     owner = getattr(provider, "__self__", None)
-    sync_err = getattr(owner, "_sync_error", None) if owner is not None else None
-    if sync_err:
-        return None, str(sync_err), True
+    if owner is not None:
+        sync_err = getattr(owner, "_sync_error", None)
+        if sync_err:
+            return None, str(sync_err), True
+        startup_err = getattr(owner, "_startup_error", None)
+        if startup_err:
+            same_bundle = (not hasattr(owner, "_bundle")) or (
+                getattr(owner, "_bundle", None) is getattr(session, "demo_bundle", None)
+            )
+            eligible = (not callable(getattr(owner, "_eligible", None))) or bool(owner._eligible())
+            if same_bundle and eligible:
+                return None, "không khởi tạo được trình vẽ ống thần kinh: %s" % startup_err, True
     if value is None:
         return None, None, False
     if isinstance(value, CanalPath):
