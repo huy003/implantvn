@@ -23,7 +23,8 @@ except ImportError:
     qt = None  # type: ignore
     _HAS_QT = False
 
-from ..logic.guide_window_step import GuideBuildContext, GuideWindowStep, GuideWindowStepError, synthetic_demo_context
+from ..logic.guide_window_step import (GuideBuildContext, GuideWindowStep, GuideWindowStepError,
+                                       simulated_window_stop, synthetic_demo_context)
 
 _LABEL_STYLE = "background-color: #92400e; color: #ffffff; font-weight: bold; padding: 4px;"
 
@@ -40,6 +41,9 @@ class GuideWindowPanel:
         # The existing shell constructs this panel before its guide panel and
         # supplies only its bound CAD change callback. Resolve the peer lazily.
         host = getattr(on_change, "__self__", None)
+        self._host = host
+        self._signals, self._observers = [], []
+        self.drill_stop_check = self.stop_kit = None
         self.guide_provider = guide_provider or (lambda: getattr(host, "guide_export_panel", None))
         self.output_dir_provider = None
         self._draft = self._preview_key = self._job = None
@@ -118,6 +122,14 @@ class GuideWindowPanel:
         form.addRow("Vùng đỡ mỗi bên", self.arch_margin_spin)
         form.addRow("Cách mép sleeve ≥", self.clearance_spin)
         form.addRow("Thành tối thiểu", self.wall_spin)
+        self.drill_stop_check = qt.QCheckBox("Tạo hốc cữ khoan trên ống liền")
+        self.stop_kit = qt.QComboBox()
+        self.stop_kit.addItems(["Chưa chọn kit", "Mô phỏng V2-42 · Ø4 × 10 mm · 3 mũi dài 30 mm"])
+        self.stop_kit.setToolTip("Chỉ dành cho ca mẫu. Ống liền có offset theo IOS. Cữ tháo rời, STL chỉ chứa hốc.")
+        form.addRow(self.drill_stop_check)
+        form.addRow("Kit cữ cửa sổ", self.stop_kit)
+        self.drill_stop_check.connect("toggled(bool)", self._preview_input_changed)
+        self.stop_kit.connect("currentIndexChanged(int)", self._preview_input_changed)
         self.wall_spin.setToolTip("Giá trị thử theo thành ống BSR. Luôn kiểm thêm cận độ dày thân máng.")
         self.window_combo = qt.QComboBox()
         self.window_combo.currentIndexChanged.connect(lambda _i: self._on_select())
@@ -134,8 +146,10 @@ class GuideWindowPanel:
         self._timer = qt.QTimer(box)
         self._timer.setInterval(200)
         self._timer.timeout.connect(self._poll)
-        for spin in (self.clearance_spin, self.wall_spin, self.arch_margin_spin):
+        for spin in (self.clearance_spin, self.wall_spin, self.arch_margin_spin, *self.size_spins):
             spin.connect("valueChanged(double)", self._preview_input_changed)
+        self.tooth_combo.connect("currentIndexChanged(int)", self._preview_input_changed)
+        self.every_spin.connect("valueChanged(int)", self._preview_input_changed)
         self.implant_combo.connect("currentIndexChanged(int)", self._preview_input_changed)
         self.reference_line.connect("currentNodeChanged(vtkMRMLNode*)", self._preview_input_changed)
         self.add_btn.clicked.connect(lambda _c=False: self.on_add())
@@ -152,6 +166,7 @@ class GuideWindowPanel:
         self.info_text.setMinimumHeight(110)
         lay.addWidget(self.info_text)
         self.widget = box
+        box.connect("destroyed(QObject*)", self._unwatch)
         self.refresh()
 
     # --- hành động (gọi được cả khi không có Qt: trả thông điệp) ---------
@@ -280,21 +295,32 @@ class GuideWindowPanel:
                 if not st.windows:
                     raise GuideWindowStepError("Cần ít nhất một cửa sổ")
                 if not guide._auto_mode() or guide._using_suggestion():
-                    raise GuideWindowStepError("Cần dùng IOS và viền tự động theo pose, bỏ các lựa chọn thủ công")
+                    raise GuideWindowStepError("Cần IOS đã ghép và viền tự động theo pose ở Bước 7")
+                if guide._insertion_error:
+                    raise GuideWindowStepError(guide._insertion_error)
                 plan = guide.session.current_real_pose().to_plan()
                 teeth, jaw = guide._teeth_and_jaw(guide.session.demo_bundle, plan)
                 settings = GuidePipelineSettings(jaw, guide._opt("undercut", 0.5), guide._opt("eps", 0.05),
                                                  guide._opt("spacing", 0.23), 1e-6, 1., thin_opening=True)
-                self._preview_key = self._key(guide)
                 mesh = tuple(a.copy() for a in guide._registered_mesh())
+                stop = None
+                if self.drill_stop_check is not None and self.drill_stop_check.checked:
+                    if self.stop_kit is None or self.stop_kit.currentIndex != 1 or not guide._drill_available():
+                        raise GuideWindowStepError("Cần chọn kit cữ hợp lệ cho ca mẫu")
+                    stop = simulated_window_stop(plan, mesh[0], teeth, settings.spacing_mm)
+                self._preview_key = self._key(guide)
+                self._watch_inputs(guide)
                 self._job = guide._executor.submit(st.prepare_inspection, mesh, plan, teeth, settings, guide._options(),
                                                    deepcopy(st.windows), self._implant(guide),
                                                    float(self.clearance_spin.value), float(self.wall_spin.value),
-                                                   float(self.arch_margin_spin.value))
+                                                   float(self.arch_margin_spin.value), stop)
                 self._timer.start()
                 self.build_btn.setEnabled(False)
                 return self._report("Đang dựng máng có cửa sổ…")
-            res = st.build(self.context_provider(), minimum_clearance_mm=float(self.clearance_spin.value)
+            context = self.context_provider()
+            if self.drill_stop_check is not None and self.drill_stop_check.checked and context.drill_stop is None:
+                raise GuideWindowStepError("Thiếu kit cữ trong dữ liệu dựng máng")
+            res = st.build(context, minimum_clearance_mm=float(self.clearance_spin.value)
                            if self.widget else 0.)
             st.show_in_scene(res)
         except Exception as exc:
@@ -303,16 +329,84 @@ class GuideWindowPanel:
 
     def _key(self, guide):
         return (guide._export_key(), self.step.revision, self._implant(guide),
-                float(self.clearance_spin.value), float(self.wall_spin.value), float(self.arch_margin_spin.value))
+                float(self.clearance_spin.value), float(self.wall_spin.value), float(self.arch_margin_spin.value),
+                self.drill_stop_check.checked if self.drill_stop_check is not None else False,
+                self.stop_kit.currentIndex if self.stop_kit is not None else None)
+
+    def _watch_inputs(self, guide):
+        """Watch only while a draft or job exists. The editor can drag and undo
+        within one event loop turn, so a timer alone cannot catch both events.
+        """
+        self._unwatch()
+
+        def connect(widget, signature):
+            widget.connect(signature, self._preview_input_changed)
+            self._signals.append((widget, signature))
+
+        for field, _ in guide.fields.values():
+            connect(field, "textChanged(QString)")
+        for spin in (*guide.direction_spins, *guide.margins):
+            connect(spin, "valueChanged(double)")
+        for combo in (guide.insertion_mode, guide.opening_side,
+                      getattr(self._host, "_mode_combo", None), getattr(self._host, "_workflow_combo", None)):
+            if combo is not None:
+                connect(combo, "currentIndexChanged(int)")
+        for toggle in (guide.decimate_check, guide.hugging_check):
+            connect(toggle, "toggled(bool)")
+        for picker in (guide.direction, guide.ios, guide.rim, guide.implant_axis, guide.window, guide.gingival_marks):
+            connect(picker, "currentNodeChanged(vtkMRMLNode*)")
+
+        def observe(node, event, callback):
+            if node is not None and hasattr(node, event):
+                self._observers.append((node, node.AddObserver(getattr(node, event), callback)))
+
+        editor = getattr(getattr(self._host, "implant_edit_panel", None), "editor", None)
+        scene = getattr(editor, "scene", None)
+        observe(getattr(scene, "transform_node", None), "TransformModifiedEvent", self._preview_input_changed)
+        observe(getattr(scene, "model_node", None), "MeshModifiedEvent", self._check_preview)
+        for node in (self.reference_line.currentNode(), guide.direction.currentNode(), guide.gingival_marks.currentNode()):
+            for event in ("PointModifiedEvent", "PointAddedEvent", "PointRemovedEvent", "PointPositionUndefinedEvent",
+                          "PointPositionDefinedEvent", "TransformModifiedEvent"):
+                observe(node, event, self._preview_input_changed)
+        model = guide.ios_provider() if guide.ios_provider else None
+        for event in ("MeshModifiedEvent", "TransformModifiedEvent"):
+            observe(model, event, self._check_preview)
+
+    def _unwatch(self, *_args):
+        for node, tag in self._observers:
+            try:
+                node.RemoveObserver(tag)
+            except (RuntimeError, ValueError, TypeError):
+                pass
+        self._observers.clear()
+        for widget, signature in self._signals:
+            try:
+                widget.disconnect(signature, self._preview_input_changed)
+            except (RuntimeError, ValueError, TypeError):
+                pass
+        self._signals.clear()
+
+    def _check_preview(self, *_args):
+        if self._preview_key is None:
+            return
+        try:
+            guide = self._live()
+            if guide is not None and self._preview_key == self._key(guide):
+                return
+        except (GuideError, RuntimeError, ValueError, TypeError):
+            pass
+        self._preview_input_changed()
 
     def _preview_input_changed(self, *_args: Any) -> None:
-        if self._preview_key is not None or self._draft is not None or self.step.preview_node is not None:
+        if (self._preview_key is not None or self._draft is not None
+                or (self.step is not None and self.step.preview_node is not None)):
             self._clear()
             # Do not rebuild the window selector or overwrite pending size edits.
             self._show_summary("Thông số đã đổi. Cần xem trước lại.")
 
     def _discard_preview(self):
         self._draft = self._preview_key = self.last_directory = None
+        self._unwatch()
         if self.widget is not None:
             self.export_btn.setEnabled(False)
             if self._job is None:
@@ -395,6 +489,7 @@ class GuideWindowPanel:
                     sp.blockSignals(False)
 
     def refresh(self, extra: str = "") -> None:
+        self._check_preview()
         if self.widget is None:
             return
         st = self._ensure_step()

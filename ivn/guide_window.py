@@ -6,7 +6,7 @@ module này KHÔNG có đường nào đánh dấu approved (cổng duyệt ``Re
 Thành phần (sát BSR, ``docs/research/R-02_R-03_bsr_dossier.md``):
 - :func:`build_guide_with_windows` — gọi ``guide_body.build_guide_body`` với ``windows``/``seats`` (cửa sổ = hộp có hướng
   trừ ở mức trường, ``guide::CBoxGenerator``; hốc = trụ trừ cứng ``+0x4e8``), backend iso FlyingEdges VTK khi có.
-  Drill-stop (``BSP!0x140b595d0``) chưa đủ dữ liệu (f₄₀₀ [CXM], H_ds/D_ds [S]) -> truyền ``drill_stop`` = FAIL CLOSED.
+  Hốc cữ chỉ dùng kích thước từ trình tự khoan đã đối chiếu, không suy diễn trường +400h của BSP!0x140b595d0.
 - :func:`bsr_window_auto_size` — kích thước cửa sổ tự sinh ``BSP!0x140b540e0`` [L3]: X = 0.9·w_t, Y = 1.5·T + 5.0,
   Z = max(2.0, 3.0·T), T = max(endo, guide thickness) (``BSP!0x140279680``).
 - :func:`select_window_teeth` — quy tắc chọn răng "mỗi X răng" của BSR (``BSP!0x140b532d0`` + ``0x140b51fb0``, đối chiếu
@@ -23,13 +23,16 @@ from __future__ import annotations
 import json
 import math
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ivn.catalog import CatalogError
+from ivn.drill_protocol import DrillingSequence, build_drill_stop_mesh
 from ivn.frames import FrameError, assert_rigid
+from ivn.guide import GuideError, check_catalog_guide, place_sleeve
 from ivn.guide_body import (GuideBodyError, GuideBodyResult, SleeveSeatSpec, WindowSpec, build_guide_body,
                             min_rho_clipped, min_wall_thickness, seat_spec_bsr)
 from ivn.mesh_io import MeshIOError, load_mesh
@@ -37,7 +40,7 @@ from ivn.mesh_ops import _brush_intersection_count, mesh_topology_report
 
 __all__ = [
     "GingivalCurve", "suggest_guide_curve",
-    "check_window_clearance", "measure_window_stl",
+    "check_window_clearance", "measure_window_stl", "WindowDrillStop", "drill_stop_pocket", "check_drill_stop",
     "GuideWindowError", "GuidePreset", "ToothLandmarks", "AutoWindowResult", "GuideWindowResult",
     "PRESET_PATH", "REVIEW_STATUS_DRAFT", "STATUS_LABELS", "load_guide_preset", "bsr_window_auto_size",
     "window_matrix", "auto_window_specs", "select_window_teeth", "arch_ordinal", "bsr_window_local_offset", "build_guide_with_windows", "seat_spec_bsr",
@@ -438,6 +441,30 @@ def check_window_clearance(window: WindowSpec, sleeves: Sequence[Any], minimum_m
     return float(min(gaps))
 
 
+def _clip_aperture_z(tri, depth):
+    """Clip straddlers before projection. A Z-range prefilter alone leaves
+    the far end of an oblique triangle in both the SAT and the sections.
+    """
+    z = tri[:, :, 2]
+    inside = (abs(z) <= depth).all(axis=1)
+    crossing = ~inside & (z.min(axis=1) <= depth) & (z.max(axis=1) >= -depth)
+    pieces = []
+    for polygon in tri[crossing]:
+        for sign in (-1, 1):
+            clipped = []
+            for i, end in enumerate(polygon):
+                start = polygon[i - 1]
+                a, b = sign * start[2] - depth, sign * end[2] - depth
+                if (a > 0) != (b > 0):
+                    clipped.append(start + (a / (a - b)) * (end - start))
+                if b <= 0:
+                    clipped.append(end)
+            polygon = clipped
+        for i in range(2, len(polygon)):
+            pieces.append((polygon[0], polygon[i - 1], polygon[i]))
+    return np.concatenate((tri[inside], np.asarray(pieces).reshape(-1, 3, 3)))
+
+
 def _opening_profile(vertices, faces, window, tolerance):
     """Measure the unobstructed aperture projected along local Z, in mm.
 
@@ -453,7 +480,7 @@ def _opening_profile(vertices, faces, window, tolerance):
     tri = q[faces]
     near = (tri[:, :, :2].min(axis=1) <= half[:2] + tolerance).all(axis=1)
     near &= (tri[:, :, :2].max(axis=1) >= -half[:2] - tolerance).all(axis=1)
-    tri = tri[near]
+    tri = _clip_aperture_z(tri[near], half[2])
     xy = tri[:, :, :2]
     overlap = (xy.min(axis=1) < inner).all(axis=1) & (xy.max(axis=1) > -inner).all(axis=1)
     for i in range(3):
@@ -497,7 +524,7 @@ def _opening_profile(vertices, faces, window, tolerance):
     corners = []
     for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
         distance = np.max(abs(q[:, :2] - half[:2] * [sx, sy]), axis=1)
-        distance[abs(q[:, 2]) > half[2] + tolerance] = np.inf
+        distance[abs(q[:, 2]) > half[2]] = np.inf
         k = int(np.argmin(distance))
         if distance[k] > tolerance:
             raise GuideWindowError("Không xác định được bốn góc cửa sổ trên STL")
@@ -510,8 +537,104 @@ def _opening_profile(vertices, faces, window, tolerance):
                 source="STL", through=True)
 
 
+@dataclass(frozen=True)
+class WindowDrillStop:
+    """One explicitly selected removable collar on the integral guide tube."""
+
+    sequence: DrillingSequence
+    step_index: int
+    opening_direction_lps: Tuple[float, float, float]
+    radial_relief_mm: float = 0.
+
+
+def drill_stop_pocket(request: WindowDrillStop, gap_mm: float, spacing_mm: float):
+    """Extend the tube coronally, keeping the kit shoulder at its original LPS plane.
+
+    The guide gets a circular counterbore. The removable C-shaped collar is
+    validated independently and is never fused into the guide STL.
+    """
+    if not isinstance(request, WindowDrillStop) or not isinstance(request.sequence, DrillingSequence):
+        raise GuideWindowError("drill-stop cần kit, sleeve và trình tự khoan đã đối chiếu")
+    seq = request.sequence
+    try:
+        collar = build_drill_stop_mesh(seq, step_index=request.step_index,
+                                       opening_direction_lps=request.opening_direction_lps)
+        check_catalog_guide(seq.catalog_review, (seq.plan,), (seq.sleeve,), seq.kit)
+    except (CatalogError, GuideError, ValueError, TypeError, ArithmeticError) as exc:
+        raise GuideWindowError(f"drill-stop không hợp lệ: {exc}") from exc
+    gap = _pos(gap_mm, "Khe đường kính cữ")
+    step = seq.steps[request.step_index - 1]
+    stop, base = seq.kit.drill_stop, seq.sleeve
+    if base.lip is not None:
+        raise GuideWindowError("drill-stop cần ống liền không vành, không được xóa vành sleeve")
+    if step.collar_height_mm < 2 * _pos(spacing_mm, "spacing_mm"):
+        raise GuideWindowError("Lưới quá thô để phân giải chiều cao hốc drill-stop")
+    relief = request.radial_relief_mm
+    if (isinstance(relief, (bool, np.bool_)) or not isinstance(relief, (float, int, np.floating, np.integer))
+            or not math.isfinite(relief) or relief < 0):
+        raise GuideWindowError("drill-stop cần khoảng bù bán kính hữu hạn không âm")
+    # Match guide_body._condition_iso_nodes. A sample very close to zero
+    # can move the interpolated floor towards the collar by this amount.
+    # Keep the kit reference plane unchanged for the actual collision test.
+    axial = float(spacing_mm * np.finfo(np.float32).eps ** .25)
+    if base.height_mm <= axial:
+        raise GuideWindowError("Chiều cao ống quá nhỏ cho vai hốc drill-stop")
+    seat = SleeveSeatSpec(stop.outer_diameter_mm + gap + 2 * relief, base.inner_diameter_mm + gap,
+                          "coronal", base.height_mm - axial)
+    if stop.outer_diameter_mm <= seat.channel_diameter_mm:
+        raise GuideWindowError("Cữ drill-stop không tựa được trên vai hốc")
+    wall = (base.outer_diameter_mm - seat.seat_diameter_mm) / 2
+    if wall < stop.min_wall_mm:
+        raise GuideWindowError("Thành quanh hốc drill-stop quá mỏng theo kit")
+    housing = replace(base, height_mm=base.height_mm + step.collar_height_mm)
+    info = dict(kit_ref=seq.kit.kit_ref, sleeve_ref=seq.kit.sleeve_ref, implant_ref=seq.kit.implant_ref,
+                source=seq.kit.source, catalog_version=seq.kit.catalog_version, step=asdict(step),
+                stop=asdict(stop), sleeve=asdict(base), opening_direction_lps=list(request.opening_direction_lps),
+                collar_euler=collar.euler_characteristic, collar_self_intersections=collar.self_intersections,
+                pocket=asdict(seat), radial_relief_mm=relief, axial_relief_mm=axial,
+                nominal_wall_mm=wall, status="ESTIMATED",
+                requires_doctor_confirmation=True)
+    return place_sleeve(seq.plan, housing), seat, info
+
+
+def check_drill_stop(request, body, sleeves, vertices, faces):
+    """Recheck the kit and the entire radial envelope on the preview or rounded STL."""
+    tube, seat, info = drill_stop_pocket(request, body.params["bore_gap_mm"], body.params["spacing_mm"])
+    if tuple(sleeves) != (tube,) or body.params["seats"] != [asdict(seat)]:
+        raise GuideWindowError("Hốc drill-stop không khớp sleeve hoặc pose")
+    expected = body.params["n_windows"] + 1
+    if body.checks["genus"] != expected:
+        raise GuideWindowError(f"Máng có cữ cần {expected} lỗ xuyên, đo được {body.checks['genus']}")
+    axis, origin = -np.asarray(tube.axis_lps), np.asarray(tube.bottom_center_lps)
+    shoulder = request.sequence.sleeve.height_mm
+    top = tube.sleeve.height_mm
+    # Exact triangle minimum over the collar span, including the shoulder.
+    rho = min_rho_clipped(vertices, faces, origin, axis, shoulder, top)
+    gap = rho - request.sequence.kit.drill_stop.outer_diameter_mm / 2
+    if not math.isfinite(gap) or gap <= 0 or rho > seat.seat_diameter_mm / 2 + body.checks["tolerance_mm"]:
+        raise GuideWindowError(f"Cữ chạm thành hoặc không đo được hốc drill-stop (khe {gap:.6g} mm)")
+    tolerance = body.checks["tolerance_mm"]
+    channel = min_rho_clipped(vertices, faces, origin, axis, 0., shoulder)
+    if not math.isfinite(channel) or channel <= max(s.drill_diameter_mm for s in request.sequence.steps) / 2:
+        raise GuideWindowError("Kênh drill-stop bị hẹp hoặc chạm mũi")
+    # Verify that the seat has a bearing surface at the requested height.
+    local = vertices - origin
+    h = local @ axis
+    r = np.linalg.norm(local - h[:, None] * axis, axis=1)
+    bearing = ((r > max(seat.channel_diameter_mm, request.sequence.kit.drill_stop.inner_diameter_mm) / 2 + tolerance)
+               & (r < request.sequence.kit.drill_stop.outer_diameter_mm / 2 - tolerance)
+               & (abs(h - shoulder) <= tolerance))
+    if not np.any(bearing):
+        raise GuideWindowError("Không đo được vai tựa drill-stop đúng chiều cao")
+    thickness = _pos(body.checks["min_thickness_mm"], "Thành đo được")
+    if thickness < request.sequence.kit.drill_stop.min_wall_mm:
+        raise GuideWindowError("Thành máng có cữ mỏng hơn ngưỡng kit")
+    return dict(info, radial_clearance_mm=gap, shoulder_measured_mm=float(h[bearing].max()))
+
+
 def measure_window_stl(path: Path, body: GuideBodyResult, windows: Sequence[WindowSpec],
-                       sleeves: Sequence[Any], *, minimum_clearance_mm: float, minimum_wall_mm: float) -> dict:
+                       sleeves: Sequence[Any], *, minimum_clearance_mm: float, minimum_wall_mm: float,
+                       drill_stop: Optional[WindowDrillStop] = None) -> dict:
     """Reopen the binary draft. Any missing evidence blocks publication."""
     try:
         v, f = load_mesh(path, strict=True)
@@ -537,6 +660,10 @@ def measure_window_stl(path: Path, body: GuideBodyResult, windows: Sequence[Wind
     thickness = _pos(params["thickness_mm"], "thickness_mm")
     spacing = _pos(params["spacing_mm"], "spacing_mm")
     minimum = max(_pos(minimum_wall_mm, "Thành tối thiểu"), thickness - checks["thickness_tolerance_mm"])
+    extra = {}
+    if drill_stop is not None:
+        extra["drill_stop"] = check_drill_stop(drill_stop, body, sleeves, v, f)
+        minimum = max(minimum, drill_stop.sequence.kit.drill_stop.min_wall_mm)
     stats = {}
     measured, _ = min_wall_thickness(v, f, cap_mm=thickness, spacing_mm=spacing, sample_spacing_mm=spacing,
                                      fail_below_mm=minimum, stats=stats, fail_fast=True)
@@ -545,7 +672,7 @@ def measure_window_stl(path: Path, body: GuideBodyResult, windows: Sequence[Wind
     return dict(n_windows=len(windows), window_measurements=measurements, min_wall_stl_mm=float(measured),
                 required_wall_mm=minimum, required_clearance_mm=minimum_clearance_mm,
                 closed_manifold=True, n_components=topology.n_components, n_boundary_edges=topology.n_boundary_edges,
-                euler_characteristic=topology.euler_characteristic, self_intersections=0)
+                euler_characteristic=topology.euler_characteristic, self_intersections=0, **extra)
 
 
 # ---------------------------------------------------------------------------- điều phối
@@ -567,15 +694,18 @@ def build_guide_with_windows(vertices: Any, faces: Any, *, footprint: Any, sleev
                              seats: Optional[Sequence[Optional[SleeveSeatSpec]]], windows: Sequence[WindowSpec],
                              thickness_mm: float, offset_mm: float, spacing_mm: float, bore_gap_mm: float,
                              undercut: str, axis_unit_tol: float, max_grid_bound_fraction: float,
-                             drill_stop: Any = None, iso_method: Optional[str] = None,
+                             drill_stop: Optional[WindowDrillStop] = None, iso_method: Optional[str] = None,
                              **post: Any) -> GuideWindowResult:
     """Đường dựng máng mặc định khi có sleeve/cửa sổ. Mọi tham số hình học bắt buộc (``seats``/``windows`` phải được
     truyền tường minh: None/[] nghĩa là "không có", không có giá trị ngầm). ``post``: smooth/decimate/hugging/max_voxels/
     max_pair_evals chuyển thẳng cho ``build_guide_body``. Kết quả là NHÁP cần bác sĩ duyệt.
     """
     if drill_stop is not None:
-        raise GuideWindowError("drill-stop (BSP!0x140b595d0) chưa hỗ trợ: đường kính hốc 2·f₄₀₀ + d₁ có f₄₀₀ chưa tìm nơi ghi "
-                               "[CXM], H_ds/D_ds mới [S] — fail closed, không tự chế")
+        tube, seat, _ = drill_stop_pocket(drill_stop, bore_gap_mm, spacing_mm)
+        seq = drill_stop.sequence
+        if tuple(sleeves) != (place_sleeve(seq.plan, seq.sleeve),) or (seats is not None and tuple(seats) != (None,)):
+            raise GuideWindowError("drill-stop không khớp pose/sleeve hoặc đã có hốc khác")
+        sleeves, seats = (tube,), (seat,)
     if windows is None or isinstance(windows, (str, bytes)):
         raise GuideWindowError("windows: bắt buộc (dùng [] khi không có cửa sổ)")
     wins = tuple(windows)
@@ -589,9 +719,15 @@ def build_guide_with_windows(vertices: Any, faces: Any, *, footprint: Any, sleev
                             offset_mm=offset_mm, spacing_mm=spacing_mm, bore_gap_mm=bore_gap_mm, undercut=undercut,
                             axis_unit_tol=axis_unit_tol, max_grid_bound_fraction=max_grid_bound_fraction,
                             windows=list(wins), seats=seats, iso_method=iso_method, **post)
+    # If the final morphological opening broke a window rim, let the
+    # pipeline try its shell-only opening before accepting the preview.
+    if wins and post.get("opening_radius_mm") is not None and body.checks["genus"] != len(wins) + len(sleeves):
+        raise GuideWindowError(f"Sai số lỗ xuyên sau khi mở hình thái (genus={body.checks['genus']})")
     seat_t = tuple(seats) if seats is not None else tuple(None for _ in sleeves)
     prov = {"window_csg": "trừ ở mức trường trước iso (guide::CBoxGenerator, BSP!0x140b14680 slot 17; BSP!0x140df77c0 bước 2)",
             "seat_csg": "trụ trừ cứng +0x4e8 (BSP!0x140df77c0 bước 1; BSP!0x140b13140)",
             "iso_method": body.checks.get("iso_method"), "sdf_backend": body.checks.get("sdf_backend"), "preset_source": "bsr_observed",
             "verification": "ESTIMATED — hình học nháp, cần bác sĩ kiểm tra"}
+    if drill_stop is not None:
+        prov["drill_stop"] = check_drill_stop(drill_stop, body, sleeves, body.vertices, body.faces)
     return GuideWindowResult(body, wins, seat_t, prov, timings_s=dict(body.timings_s))

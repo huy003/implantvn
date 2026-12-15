@@ -1,0 +1,19 @@
+# V2-42 · BSP-M6-01, BSP-M6-05, AUDIT-V220 P2-2, AUDIT-V225 P2-1 · team/V2-42 (base 112f7aa)
+Hướng lắp thủ công nhánh cửa sổ: GuideWindowStep/GuideWindowPanel kiểm checked_direction + vùng lẹm, chặn fail-closed 0/NaN/reverse/vuông góc và cắt nắp strict_cut theo hướng chọn (plane_normal_source=selected_direction).
+Hốc cữ drill_stop (WindowDrillStop, drill_stop_pocket, check_drill_stop): dùng tham số ivn/drill_protocol.py trên ống liền, xác minh STL kín (boundary=0, self=0, Euler=-2), khe cữ/kênh/vai tựa/thành mỏng và va chạm cửa sổ; thiếu kit hoặc sai tham số -> fail-closed.
+AUDIT-V220 P2-2: _clip_aperture_z cắt tam giác theo lát |q[:,2]|<=half[2] trước SAT & tiết diện trong _opening_profile, tránh va chạm giả với thành đối diện toàn hàm nhưng vẫn bắt 100% cầu chéo/vật cản thật.
+AUDIT-V225 P2-1: GuideWindowPanel._watch_inputs quan sát trực tiếp transform_node/model_node pose, đường/vector hướng lắp, trường GuideExportPanel, mode/workflow và tự gỡ preview_node + tắt export_btn tức thì (không đợi bấm xuất/_poll).
+BSR_READ: docs/research/R-02_R-03_bsr_dossier.md (BSP!0x140b595d0, 0x140b540e0, 0x140b14680, 0x140df77c0, 0x1406fbc80); /Users/dinhphuhuy/Desktop/blue/x/kb/findings/R_H_insertion_nav_L3.md (SP!14034d6f0, 14087d400, 14105bfd0).
+OSS_READ: /Users/dinhphuhuy/Desktop/implant/opensource/DentCraft/crates/dentcraft-design/src/axis.rs, Dental-CBCT-Viewer/src/core/guideValidate.ts, Slicer-FSP/Modules/SurgicalGuide/SurgicalGuide.py.
+BSR_VS_OSS: Giữ kiểm dấu hướng lắp BSR + block-out exact ivn.guide_body, kích thước drill_stop đối chiếu ivn.drill_protocol (không suy diễn +400h BSR hay ngưỡng cố định OSS), và dọn observer/node theo vòng đời Slicer-FSP.
+GENERALIZATION: tests/test_v2_42_window_insertion_drillstop.py (31 test) kiểm xoay SO(3) (0/38/-75 deg, +-Z) thành đối diện 40 mm & cầu chéo, biên undercut, vector 0/NaN/reverse/vuông góc, thiếu/sai kit, lip/thành mỏng/va chạm cửa sổ, ngắt observer đồng bộ.
+ivn.__file__: /Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/V2-42/ivn/__init__.py (.venv, PythonSlicer 3.9.10, Slicer 5.8.1); AST Python 3.9 đạt 5/5 tệp.
+pytest (-q -n 1, 6 tệp chỉ định): 111 passed, 4 warnings in 458.05s (0:07:38) (4 DeprecationWarning start_index cũ).
+REAL_CASES: LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 PYTHONUTF8=1 IMPLANTVN_DEMO_BUNDLE_DIR · Slicer 5.8.1 + PythonSlicer 3.9.10 PASS cả real_lower và real_upper.
+scripts/slicer_window_drillstop_check.py real_lower: missing kit/0/reverse/NaN BLOCKED; tilt=5.00002 undercut=1.643375% wall=2.604255 required=2.601168 clearance=3.698925 pocket_depth=6.628719 radial_gap=0.292000 triangles=68120 Euler=-2 components=1 boundary=0 self=0 collar_Euler=2; immediate pose clear, ReviewGraph unchanged PASS.
+scripts/slicer_window_drillstop_check.py real_upper: missing kit/0/reverse/NaN BLOCKED; tilt=5.00000 undercut=0.368925% wall=2.610715 required=2.601168 clearance=3.531001 pocket_depth=4.320075 radial_gap=0.371918 triangles=85232 Euler=-2 components=1 boundary=0 self=0 collar_Euler=2; immediate pose clear, ReviewGraph unchanged PASS.
+PythonSlicer --read-back khớp verbatim cả real_lower và real_upper.
+scripts/slicer_window_check.py (hồi quy V2-20, Slicer 5.8.1 + PythonSlicer --read-back): real_lower VTK PASS 2.010636 x 2.042426 mm azimuth=164.50487 deg wall=2.604453 clearance>=4.740080 triangles=47876 Euler=-2 boundary=0 self=0; real_upper VTK PASS 1.500458 x 1.526196 mm azimuth=-6.64341 deg wall=2.602917 clearance>=1.443040 triangles=62012 Euler=-2 boundary=0 self=0.
+check_portability.py -> OK: 0 portability violations found. check_windows_readiness.py ivn slicer scripts -> Windows readiness: 256 files, 0 findings (advisory).
+check_wp_gate.py --repo "$PWD" --wp V2-42 --base main -> OK: WP V2-42 passed anti-shortcut & anti-overfit gate.
+Mọi kết quả ESTIMATED, review_status=draft, requires_doctor_confirmation=True; chưa kiểm trên Windows thật hay nghiệm thu lâm sàng.
