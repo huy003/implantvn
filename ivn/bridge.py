@@ -285,6 +285,26 @@ def _gap(bridge, mesh, label, minimum):
     return float(gap)
 
 
+def _check_relieved_profile(bridge, settings, params) -> None:
+    """Re-verify per-sample ThicknessProfile targets after subtracting cement relief."""
+    profile = settings.profile
+    if profile is None:
+        return
+    points = _points(settings.inner_wall_lps, "Ti-base samples")
+    axis = _unit_direction(profile.occlusal_direction_lps, "occlusal direction")
+    priority = bridge.unit_normals @ axis
+    if _number(profile.wall_mm, "wall_mm") > _number(profile.occlusal_mm, "occlusal_mm"):
+        priority = -priority
+    signed, _, _, triangles = bridge.signed_distances_with_tri(points, tie_priority=priority)
+    if not np.all(np.isfinite(signed)) or np.any(signed > 0):
+        raise BridgeError("Inner wall samples leave the bridge envelope")
+    relieved = (-signed) - params.gap_mm
+    targets = profile.targets(points, bridge.unit_normals[triangles])
+    required = np.maximum(max(settings.config.min_wall_mm, params.min_thickness_mm), targets)
+    if not np.all(np.isfinite(relieved)) or not np.all(np.isfinite(required)) or np.any(relieved < required):
+        raise BridgeError("Insufficient wall after cement relief")
+
+
 def build_bridge(design: BridgeDesign, *, insertion_pose_lps: np.ndarray,
                  collision_settings: BridgeCollisionSettings) -> BridgeResult:
     """Build and audit the final envelope, leaving all input meshes and plans unchanged."""
@@ -330,6 +350,7 @@ def build_bridge(design: BridgeDesign, *, insertion_pose_lps: np.ndarray,
     wall = result.min_sampled_wall_mm - params.gap_mm
     if not np.isfinite(wall) or wall < max(cfg.min_wall_mm, params.min_thickness_mm):
         raise BridgeError("Insufficient wall after cement relief")
+    _check_relieved_profile(bridge, settings, params)
     rim = np.vstack([u.margin_lps for u in units if isinstance(u, BridgeSupport)])
     seal = margin_seal_gap_mm(rim, (v, f), config=cfg)
     if seal.exceeds_max_gap:
