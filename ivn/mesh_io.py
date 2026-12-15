@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import os
 import struct
+import sys
 import warnings
 from pathlib import Path, PurePath, PureWindowsPath
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -117,22 +119,122 @@ def _normalize_path(path: str | os.PathLike[str] | PurePath) -> Path:
         if not path.strip():
             raise MeshIOError("Mesh file path must not be empty")
         resolved = Path(path)
-        if os.name != "nt" and "\\" in path and not resolved.exists():
+        try:
+            exists_now = resolved.exists()
+        except OSError as exc:
+            raise MeshIOError(f"Invalid or inaccessible mesh path: {exc}") from exc
+        if os.name != "nt" and "\\" in path and not exists_now:
             resolved = Path(PureWindowsPath(path).as_posix())
     else:
         raise MeshIOError(f"Unsupported path type: {type(path).__name__}")
 
-    if not resolved.exists():
-        raise MeshIOError(f"Mesh file not found: {resolved}")
-    if not resolved.is_file():
-        raise MeshIOError(f"Mesh path is not a regular file: {resolved}")
+    try:
+        if not resolved.exists():
+            raise MeshIOError(f"Mesh file not found: {resolved}")
+        if not resolved.is_file():
+            raise MeshIOError(f"Mesh path is not a regular file: {resolved}")
+    except MeshIOError:
+        raise
+    except OSError as exc:
+        raise MeshIOError(f"Invalid or inaccessible mesh path: {exc}") from exc
+    return resolved
+
+
+def _is_macos_root_alias(parent: Path) -> bool:
+    """Only macOS system root symlinks (/var, /tmp, /etc -> /private/*) may be traversed."""
+    return sys.platform == "darwin" and parent.is_absolute() and str(parent) in ("/var", "/tmp", "/etc")
+
+
+def _assert_safe_output_target(resolved: Path) -> None:
+    """Fail closed if the destination path or any user parent (relative or absolute) is a symlink."""
+    try:
+        if resolved.is_symlink():
+            raise MeshIOError("Mesh output path must not be a symbolic link")
+        for parent in resolved.parents:
+            if parent == Path(".") or parent == Path(".."):
+                continue
+            if not _is_macos_root_alias(parent) and parent.is_symlink():
+                raise MeshIOError("Mesh output parent directory must not be a symbolic link")
+        if not resolved.is_absolute():
+            anchored = Path.cwd() / resolved
+            if anchored.is_symlink():
+                raise MeshIOError("Mesh output path must not be a symbolic link")
+            for parent in anchored.parents:
+                if not _is_macos_root_alias(parent) and parent.is_symlink():
+                    raise MeshIOError("Mesh output parent directory must not be a symbolic link")
+        if resolved.exists() and not resolved.is_file():
+            raise MeshIOError("Mesh output path is not a regular file")
+        if not resolved.parent.exists() or not resolved.parent.is_dir():
+            raise MeshIOError("Mesh output parent directory does not exist")
+    except MeshIOError:
+        raise
+    except OSError as exc:
+        raise MeshIOError(f"Invalid or inaccessible output mesh path: {exc}") from exc
+
+
+def _reject_posix_backslashes(raw: str) -> None:
+    if os.name != "nt" and "\\" in raw:
+        raise MeshIOError("Mesh output path must not contain backslashes on POSIX; use forward slashes")
+
+
+def _normalize_output_path(
+    path: str | os.PathLike[str] | PurePath,
+    *,
+    require_supported_ext: bool = True,
+) -> Path:
+    """Normalize and validate an output mesh path before writing.
+
+    Rejects empty strings, raw Windows-backslash strings (including wrapped in ``Path(...)``
+    or ``PurePosixPath(...)``) on POSIX, symlinks on target or any relative/absolute user
+    parent directory, directories, missing parent directories, and unsupported extensions.
+    """
+    if isinstance(path, Path):
+        raw_p = str(path)
+        if not raw_p.strip():
+            raise MeshIOError("Mesh output path must not be empty")
+        _reject_posix_backslashes(raw_p)
+        resolved = path
+    elif isinstance(path, PurePath):
+        raw_pure = str(path)
+        if not raw_pure.strip():
+            raise MeshIOError("Mesh output path must not be empty")
+        resolved = Path(raw_pure) if os.name == "nt" else Path(path.as_posix())
+    elif isinstance(path, os.PathLike):
+        raw_os = os.fspath(path)
+        if not isinstance(raw_os, str) or not raw_os.strip():
+            raise MeshIOError("Mesh output path must not be empty")
+        _reject_posix_backslashes(raw_os)
+        resolved = Path(raw_os)
+    elif isinstance(path, str):
+        if not path.strip():
+            raise MeshIOError("Mesh output path must not be empty")
+        _reject_posix_backslashes(path)
+        resolved = Path(path)
+    else:
+        raise MeshIOError(f"Unsupported output path type: {type(path).__name__}")
+
+    _reject_posix_backslashes(str(resolved))
+
+    if require_supported_ext:
+        ext = resolved.suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS:
+            raise MeshIOError(
+                f"Unsupported mesh extension {resolved.suffix!r}; expected one of {sorted(SUPPORTED_EXTENSIONS)}"
+            )
+    _assert_safe_output_target(resolved)
     return resolved
 
 
 def _finalize_mesh(vertices: np.ndarray, faces: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Validate and standardize returned arrays to (float64[N,3], int64[M,3])."""
-    v = np.ascontiguousarray(vertices, dtype=np.float64)
-    f = np.ascontiguousarray(faces, dtype=np.int64)
+    raw_v = np.asarray(vertices)
+    if raw_v.dtype == bool or raw_v.dtype.kind not in "fiu":
+        raise MeshIOError(f"Mesh vertices must be numeric (non-bool), got dtype={raw_v.dtype}")
+    raw_f = np.asarray(faces)
+    if raw_f.dtype == bool or raw_f.dtype.kind not in "iu":
+        raise MeshIOError(f"Mesh faces must be integer (non-bool), got dtype={raw_f.dtype}")
+    v = np.ascontiguousarray(raw_v, dtype=np.float64)
+    f = np.ascontiguousarray(raw_f, dtype=np.int64)
     if v.ndim != 2 or v.shape[1] != 3 or len(v) == 0:
         raise MeshIOError(f"Mesh must have at least 1 vertex with shape (N, 3), got {v.shape}")
     if f.ndim != 2 or f.shape[1] != 3 or len(f) == 0:
@@ -157,8 +259,136 @@ def _parse_finite_float(token: str, context: str) -> float:
     return val
 
 
+def _segments_intersect_2d(
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+    d: np.ndarray,
+    tol: float,
+) -> bool:
+    """Return True if 2D closed segments AB and CD intersect or overlap."""
+    def _orient(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> float:
+        return float((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]))
+
+    def _on_seg(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> bool:
+        return (
+            min(p[0], r[0]) - tol <= q[0] <= max(p[0], r[0]) + tol
+            and min(p[1], r[1]) - tol <= q[1] <= max(p[1], r[1]) + tol
+        )
+
+    o1 = _orient(a, b, c)
+    o2 = _orient(a, b, d)
+    o3 = _orient(c, d, a)
+    o4 = _orient(c, d, b)
+    if ((o1 > tol and o2 < -tol) or (o1 < -tol and o2 > tol)) and (
+        (o3 > tol and o4 < -tol) or (o3 < -tol and o4 > tol)
+    ):
+        return True
+    if abs(o1) <= tol and _on_seg(a, c, b):
+        return True
+    if abs(o2) <= tol and _on_seg(a, d, b):
+        return True
+    if abs(o3) <= tol and _on_seg(c, a, d):
+        return True
+    if abs(o4) <= tol and _on_seg(c, b, d):
+        return True
+    return False
+
+
+def _triangulate_polygon(indices: list[int], coords: Any) -> list[tuple[int, int, int]]:
+    """Triangulate a simple 3D polygon (convex or concave) via Newell-plane 2D ear-clipping.
+
+    Fails closed with :class:`MeshIOError` on polygons with fewer than 3 vertices, repeated
+    vertex indices, out-of-bounds indices, zero signed area, self-intersecting boundaries,
+    or non-simple contours that cannot be clipped without overlap.
+    """
+    k = len(indices)
+    if k < 3:
+        raise MeshIOError(f"Face must have at least 3 vertices, got {k}")
+    if k == 3:
+        return [(indices[0], indices[1], indices[2])]
+    if len(set(indices)) != k:
+        raise MeshIOError("Polygon face repeats a vertex index and cannot be triangulated safely")
+    n_verts = len(coords)
+    for idx in indices:
+        if idx < 0 or idx >= n_verts:
+            raise MeshIOError(f"Polygon vertex index {idx} out of bounds [0, {n_verts - 1}]")
+
+    pts = np.asarray([coords[idx] for idx in indices], dtype=np.float64)
+    if not np.all(np.isfinite(pts)):
+        raise MeshIOError("Polygon face contains NaN or infinite coordinates")
+
+    q = pts - pts.mean(axis=0)
+    normal = np.cross(q, np.roll(q, -1, axis=0)).sum(axis=0)
+    scale2 = float(np.sum(q * q))
+    norm = float(np.linalg.norm(normal))
+    eps_area = 1e-12 * max(scale2, 1.0)
+    if not np.isfinite(norm) or norm <= eps_area:
+        raise MeshIOError("Degenerate or zero-area polygon face cannot be triangulated")
+
+    n_hat = normal / norm
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(n_hat[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    u = np.cross(n_hat, ref)
+    u /= float(np.linalg.norm(u))
+    v = np.cross(n_hat, u)
+    xy = np.column_stack((q @ u, q @ v))
+
+    # Reject self-intersecting / touching non-adjacent polygon boundary edges in the projection plane.
+    for i in range(k):
+        a = xy[i]
+        b = xy[(i + 1) % k]
+        for j in range(i + 2, k):
+            if i == 0 and j == k - 1:
+                continue
+            c = xy[j]
+            d = xy[(j + 1) % k]
+            if _segments_intersect_2d(a, b, c, d, eps_area):
+                raise MeshIOError("Self-intersecting polygon face cannot be triangulated")
+
+    rem = list(range(k))
+    triangles: list[tuple[int, int, int]] = []
+    while len(rem) > 3:
+        m = len(rem)
+        clipped = False
+        # Start at local offset 1 so convex quads [0, 1, 2, 3] emit [(0, 1, 2), (0, 2, 3)].
+        for step in range(m):
+            pos = (1 + step) % m
+            i_prev = rem[(pos - 1) % m]
+            i_curr = rem[pos]
+            i_next = rem[(pos + 1) % m]
+            a, b, c = xy[i_prev], xy[i_curr], xy[i_next]
+            area2 = float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            if area2 <= eps_area:
+                continue
+            blocked = False
+            for j in rem:
+                if j == i_prev or j == i_curr or j == i_next:
+                    continue
+                p = xy[j]
+                c1 = float((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]))
+                c2 = float((c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]))
+                c3 = float((a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]))
+                if c1 >= -eps_area and c2 >= -eps_area and c3 >= -eps_area:
+                    blocked = True
+                    break
+            if not blocked:
+                triangles.append((indices[i_prev], indices[i_curr], indices[i_next]))
+                rem.pop(pos)
+                clipped = True
+                break
+        if not clipped:
+            raise MeshIOError("Unable to triangulate non-simple or degenerate polygon face")
+
+    a, b, c = xy[rem[0]], xy[rem[1]], xy[rem[2]]
+    final_area2 = float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+    if final_area2 <= eps_area:
+        raise MeshIOError("Degenerate final ear during polygon triangulation")
+    triangles.append((indices[rem[0]], indices[rem[1]], indices[rem[2]]))
+    return triangles
+
+
 def _fan_triangulate(indices: list[int]) -> list[tuple[int, int, int]]:
-    """Triangulate a polygon vertex list via fan from its first vertex."""
+    """Triangulate a convex polygon vertex list via fan from its first vertex."""
     if len(indices) < 3:
         raise MeshIOError(f"Face must have at least 3 vertices, got {len(indices)}")
     v0 = indices[0]
@@ -421,6 +651,7 @@ def _parse_ply_ascii(
 
     vertices_out: np.ndarray | None = None
     faces_out: list[tuple[int, int, int]] = []
+    pending_polygons: list[list[int]] = []
 
     for elem in elements:
         name = elem["name"]
@@ -468,7 +699,14 @@ def _parse_ply_ascii(
                             face_indices = [int(t) for t in raw_items]
                         except ValueError as exc:
                             raise MeshIOError(f"Invalid face index in PLY: {raw_items!r}") from exc
-                        faces_out.extend(_fan_triangulate(face_indices))
+                        if len(face_indices) < 3:
+                            raise MeshIOError(f"Face must have at least 3 vertices, got {len(face_indices)}")
+                        if len(face_indices) == 3:
+                            faces_out.append((face_indices[0], face_indices[1], face_indices[2]))
+                        elif vertices_out is not None:
+                            faces_out.extend(_triangulate_polygon(face_indices, vertices_out))
+                        else:
+                            pending_polygons.append(face_indices)
                     elif prop["item_is_int"]:
                         try:
                             for t in raw_items:
@@ -486,6 +724,8 @@ def _parse_ply_ascii(
     if line_idx != n_lines:
         raise MeshIOError("Unexpected extra data lines after declared ASCII PLY elements")
     assert vertices_out is not None
+    for poly in pending_polygons:
+        faces_out.extend(_triangulate_polygon(poly, vertices_out))
     return _finalize_mesh(vertices_out, np.asarray(faces_out, dtype=np.int64))
 
 
@@ -498,6 +738,8 @@ def _parse_ply_binary(
 ) -> tuple[np.ndarray, np.ndarray]:
     vertices_out: np.ndarray | None = None
     faces_out: list[tuple[int, int, int]] = []
+    pending_polygons: list[list[int]] = []
+    faces_array: np.ndarray | None = None
 
     for elem in elements:
         name = elem["name"]
@@ -522,6 +764,27 @@ def _parse_ply_binary(
                 )
             offset += needed
             continue
+
+        if (
+            name == "face"
+            and len(props) == 1
+            and props[0]["kind"] == "list"
+            and props[0]["name"] == face_prop_name
+        ):
+            tri_dtype = np.dtype(
+                [
+                    ("count", f"{endian}{props[0]['count_code']}"),
+                    ("indices", f"{endian}{props[0]['item_code']}", (3,)),
+                ],
+                align=False,
+            )
+            needed = count * tri_dtype.itemsize
+            if offset + needed <= len(data):
+                tri_arr = np.frombuffer(data, dtype=tri_dtype, offset=offset, count=count)
+                if bool(np.all(tri_arr["count"] == 3)):
+                    faces_array = np.ascontiguousarray(tri_arr["indices"], dtype=np.int64)
+                    offset += needed
+                    continue
 
         compiled = []
         for prop in props:
@@ -552,14 +815,24 @@ def _parse_ply_binary(
                         raise MeshIOError(f"Truncated binary PLY list items in {name!r}")
                     if name == "face" and pname == face_prop_name:
                         items = list(struct.unpack_from(f"{endian}{n_items}{i_code}", data, offset))
-                        faces_out.extend(_fan_triangulate(items))
+                        if len(items) < 3:
+                            raise MeshIOError(f"Face must have at least 3 vertices, got {len(items)}")
+                        if len(items) == 3:
+                            faces_out.append((items[0], items[1], items[2]))
+                        elif vertices_out is not None:
+                            faces_out.extend(_triangulate_polygon(items, vertices_out))
+                        else:
+                            pending_polygons.append(items)
                     offset += n_items * i_size
 
     # Consume exactly the declared fields before accepting one line ending.
     # Stripping first could remove a legitimate final byte of a binary index.
     if vertices_out is None or data[offset:] not in (b"", b"\n", b"\r\n"):
         raise MeshIOError("Binary PLY payload differs from header")
-    return _finalize_mesh(vertices_out, np.asarray(faces_out, dtype=np.int64))
+    for poly in pending_polygons:
+        faces_out.extend(_triangulate_polygon(poly, vertices_out))
+    final_faces = faces_array if faces_array is not None else np.asarray(faces_out, dtype=np.int64)
+    return _finalize_mesh(vertices_out, final_faces)
 
 
 def _load_ply(path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -605,6 +878,12 @@ def _parse_obj_face_vertex(token: str, n_vertices: int) -> int:
 
 
 def _load_obj(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Geometry-only Wavefront OBJ loader (``v`` positions and ``f`` vertex position indices).
+
+    Texture (``vt``) and normal (``vn``) index tokens in ``f v/vt/vn`` are validated
+    syntactically as integers and ignored; only vertex position geometry is loaded.
+    Polygons (``>= 4`` vertices) are triangulated via Newell-plane 2D ear-clipping.
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
@@ -614,44 +893,73 @@ def _load_obj(path: Path) -> tuple[np.ndarray, np.ndarray]:
         raise MeshIOError(f"Empty OBJ file: {path}")
 
     raw_lines = text.splitlines()
-    logical_lines: list[str] = []
-    buffer = ""
-    for line in raw_lines:
-        stripped = line.rstrip()
-        if stripped.endswith("\\"):
-            buffer += stripped[:-1] + " "
-        else:
-            logical_lines.append(buffer + line)
-            buffer = ""
-    if buffer:
-        logical_lines.append(buffer)
+    if "\\" in text:
+        logical_lines: list[str] = []
+        buffer = ""
+        for line in raw_lines:
+            stripped = line.rstrip()
+            if stripped.endswith("\\"):
+                buffer += stripped[:-1] + " "
+            else:
+                logical_lines.append(buffer + line)
+                buffer = ""
+        if buffer:
+            logical_lines.append(buffer)
+    else:
+        logical_lines = raw_lines
 
-    vertices: list[list[float]] = []
+    vertices: list[tuple[float, float, float]] = []
     faces: list[tuple[int, int, int]] = []
+    v_append = vertices.append
+    f_append = faces.append
 
     for line in logical_lines:
-        content = line.split("#", 1)[0].strip()
+        content = line.split("#", 1)[0].strip() if "#" in line else line.strip()
         if not content:
             continue
         parts = content.split()
         kw = parts[0]
         if kw == "v":
-            if len(parts) not in (4, 5):
-                raise MeshIOError(f"Malformed OBJ vertex line: {content!r}")
-            xyz = [_parse_finite_float(c, "OBJ vertex") for c in parts[1:4]]
-            if len(parts) == 5:
+            n_parts = len(parts)
+            if n_parts == 4:
+                try:
+                    v_append((float(parts[1]), float(parts[2]), float(parts[3])))
+                except ValueError as exc:
+                    raise MeshIOError(f"Invalid float in OBJ vertex: {content!r}") from exc
+            elif n_parts == 5:
+                xyz = [_parse_finite_float(c, "OBJ vertex") for c in parts[1:4]]
                 w = _parse_finite_float(parts[4], "OBJ vertex weight")
                 if w == 0.0:
                     raise MeshIOError("OBJ homogeneous vertex weight w must not be 0")
                 if w != 1.0:
                     xyz = [c / w for c in xyz]
-            vertices.append(xyz)
+                v_append((xyz[0], xyz[1], xyz[2]))
+            else:
+                raise MeshIOError(f"Malformed OBJ vertex line: {content!r}")
         elif kw == "f":
-            if len(parts) < 4:
+            n_parts = len(parts)
+            if n_parts < 4:
                 raise MeshIOError(f"OBJ face must have at least 3 vertices: {content!r}")
             n_verts = len(vertices)
-            face_indices = [_parse_obj_face_vertex(tok, n_verts) for tok in parts[1:]]
-            faces.extend(_fan_triangulate(face_indices))
+            if n_parts == 4 and "/" not in content:
+                try:
+                    i0 = int(parts[1])
+                    i1 = int(parts[2])
+                    i2 = int(parts[3])
+                except ValueError as exc:
+                    raise MeshIOError(f"Invalid OBJ vertex index in {content!r}") from exc
+                if i0 > 0 and i1 > 0 and i2 > 0:
+                    if i0 > n_verts or i1 > n_verts or i2 > n_verts:
+                        raise MeshIOError(
+                            f"OBJ face vertex index out of bounds for {n_verts} defined vertices"
+                        )
+                    f_append((i0 - 1, i1 - 1, i2 - 1))
+                else:
+                    face_indices = [_parse_obj_face_vertex(tok, n_verts) for tok in parts[1:]]
+                    faces.extend(_triangulate_polygon(face_indices, vertices))
+            else:
+                face_indices = [_parse_obj_face_vertex(tok, n_verts) for tok in parts[1:]]
+                faces.extend(_triangulate_polygon(face_indices, vertices))
         elif kw in _OBJ_IGNORED_KEYWORDS:
             continue
         else:
@@ -680,37 +988,80 @@ def _check_indexed_faces(v, f, strict):
         warnings.warn(message + " retained for mesh QC", RuntimeWarning, stacklevel=3)
 
 
-def write_mesh(path, vertices, faces, *, strict=True) -> int:
-    """Lossless indexed PLY/OBJ in input units. Set strict=False for raw IOS archival."""
-    dest = Path(path)
+def write_mesh(
+    path: str | os.PathLike[str] | PurePath,
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    *,
+    strict: bool = True,
+    note: str = "",
+) -> int:
+    """Write STL (binary float32), PLY (binary float64), or OBJ (text float64) in input units.
+
+    PLY and OBJ preserve exact float64 indexed geometry; STL writes binary little-endian
+    float32 triangle soup with :data:`STL_RESEARCH_LABEL` in the 80-byte header.
+    Set ``strict=False`` only for raw IOS archival (still rejects all-degenerate meshes).
+    """
+    dest = _normalize_output_path(path, require_supported_ext=True)
     ext = dest.suffix.lower()
-    if ext not in (".obj", ".ply"):
-        raise MeshIOError("Expected .obj or .ply")
+    if not isinstance(note, str):
+        raise MeshIOError("note must be a string")
+    if "\n" in note or "\r" in note:
+        raise MeshIOError("note must be single-line ASCII")
     try:
-        if np.asarray(faces).dtype.kind not in "iu":
-            raise MeshIOError("Expected integer face indices")
+        note.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise MeshIOError("note must be ASCII") from exc
+    label_line = STL_RESEARCH_LABEL + (" | " + note if note else "")
+
+    try:
         v, f = _finalize_mesh(vertices, faces)
         _check_indexed_faces(v, f, strict)
+        if ext == ".stl":
+            if float(np.abs(v).max()) > 3.0e38:
+                raise MeshIOError("coordinates exceed float32 range")
+            v32 = v.astype(np.float32).astype(np.float64)
+            if strict:
+                _check_indexed_faces(v32, f, True)
+            else:
+                with np.errstate(over="ignore", invalid="ignore"):
+                    a32, b32, c32 = v32[f].transpose(1, 0, 2)
+                    cross32 = np.cross(b32 - a32, c32 - a32)
+                if not np.isfinite(cross32).all():
+                    raise MeshIOError("Non-finite triangle area after float32 conversion")
+                if int(np.count_nonzero(~cross32.any(axis=1))) == len(f):
+                    raise MeshIOError(f"{len(f)} degenerate faces among {len(f)} triangles after float32 conversion")
+            return write_stl_binary(dest, v, f, note=note)
         if ext == ".obj":
-            with dest.open("w", encoding="utf-8") as out:
-                out.write(f"# {STL_RESEARCH_LABEL}\n")
-                np.savetxt(out, v, fmt="v %.17g %.17g %.17g")
-                np.savetxt(out, f + 1, fmt="f %d %d %d")
+            with TemporaryDirectory(prefix=".ivn-mesh-", dir=dest.parent) as tmp_dir:
+                staged = Path(tmp_dir) / f"staged{ext}"
+                with staged.open("w", encoding="utf-8", newline="\n") as out:
+                    out.write(f"# {label_line}\n")
+                    np.savetxt(out, v, fmt="v %.17g %.17g %.17g")
+                    np.savetxt(out, f + 1, fmt="f %d %d %d")
+                _assert_safe_output_target(dest)
+                os.replace(staged, dest)
         else:
             if f.max() > np.iinfo(np.int32).max:
                 raise MeshIOError("PLY vertex index exceeds int32")
             records = np.empty(len(f), dtype=[("count", "u1"), ("indices", "<i4", (3,))])
             records["count"] = 3
             records["indices"] = f
-            with dest.open("wb") as out:
-                out.write((f"ply\nformat binary_little_endian 1.0\ncomment {STL_RESEARCH_LABEL}\n"
-                           f"element vertex {len(v)}\nproperty double x\nproperty double y\nproperty double z\n"
-                           f"element face {len(f)}\nproperty list uchar int vertex_indices\nend_header\n").encode("ascii"))
-                v.astype("<f8", copy=False).tofile(out)
-                records.tofile(out)
+            with TemporaryDirectory(prefix=".ivn-mesh-", dir=dest.parent) as tmp_dir:
+                staged = Path(tmp_dir) / f"staged{ext}"
+                with staged.open("wb") as out:
+                    out.write((f"ply\nformat binary_little_endian 1.0\ncomment {label_line}\n"
+                               f"element vertex {len(v)}\nproperty double x\nproperty double y\nproperty double z\n"
+                               f"element face {len(f)}\nproperty list uchar int vertex_indices\nend_header\n").encode("ascii"))
+                    v.astype("<f8", copy=False).tofile(out)
+                    records.tofile(out)
+                _assert_safe_output_target(dest)
+                os.replace(staged, dest)
+    except MeshIOError:
+        raise
     except (OSError, ValueError, TypeError, OverflowError) as exc:
         raise MeshIOError(f"Invalid mesh or output path: {exc}") from exc
-    return len(f)
+    return int(len(f))
 
 
 def load_mesh(path: str | os.PathLike[str] | PurePath, *, strict=False) -> tuple[np.ndarray, np.ndarray]:
@@ -722,10 +1073,11 @@ def load_mesh(path: str | os.PathLike[str] | PurePath, *, strict=False) -> tuple
       Exact duplicate coordinates in STL triangle soup are deterministically
       deduplicated so shared edges remain connected for :mod:`ivn.mesh_qc`.
     - PLY: ``ascii``, ``binary_little_endian``, and ``binary_big_endian`` with
-      polygon fan triangulation.
-    - OBJ: ``v`` vertices (including optional ``w``), ``f`` faces with
-      ``v/vt/vn`` or ``v//vn`` syntax, negative 1-based indices, and polygon fan
-      triangulation.
+      Newell-plane 2D ear-clipping triangulation for convex and concave simple polygons.
+    - OBJ: geometry-only (``v`` vertices including optional ``w``, ``f`` vertex position
+      indices with ``v/vt/vn`` or ``v//vn`` syntax where ``vt``/``vn`` are syntactically
+      checked and ignored, negative 1-based indices, and Newell-plane 2D ear-clipping
+      triangulation for convex and concave simple polygons).
 
     Mixed zero-area faces in raw STL/PLY/OBJ are retained with a warning for QC.
     Set strict=True to reject any degenerate face. All-degenerate scans always fail.
@@ -750,10 +1102,12 @@ def load_mesh(path: str | os.PathLike[str] | PurePath, *, strict=False) -> tuple
 
 def load_and_qc_mesh(
     path: str | os.PathLike[str] | PurePath,
+    *,
+    strict: bool = False,
     **qc_kwargs: Any,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Load a mesh with :func:`load_mesh` and validate it via :func:`ivn.mesh_qc.check_mesh`."""
-    vertices, faces = load_mesh(path)
+    vertices, faces = load_mesh(path, strict=strict)
     qc = check_mesh(vertices, faces, **qc_kwargs)
     return vertices, faces, qc
 
@@ -778,13 +1132,16 @@ def write_stl_binary(
     on bad shapes, non-finite values, out-of-range indices, float32 overflow, or an
     existing non-file path. Returns the number of triangles written.
     """
-    v = np.asarray(vertices, dtype=np.float64)
+    raw_v = np.asarray(vertices)
+    if raw_v.dtype == bool or raw_v.dtype.kind not in "fiu":
+        raise MeshIOError(f"vertices must be numeric (non-bool), got dtype={raw_v.dtype}")
+    v = np.asarray(raw_v, dtype=np.float64)
     f = np.asarray(faces)
     if v.ndim != 2 or v.shape[1] != 3 or len(v) == 0:
         raise MeshIOError(f"vertices must have shape (N, 3) with N >= 1, got {v.shape}")
     if f.ndim != 2 or f.shape[1] != 3 or len(f) == 0:
         raise MeshIOError(f"faces must have shape (M, 3) with M >= 1, got {f.shape}")
-    if not np.issubdtype(f.dtype, np.integer):
+    if f.dtype == bool or not np.issubdtype(f.dtype, np.integer):
         raise MeshIOError("faces must be an integer array")
     if not np.all(np.isfinite(v)):
         raise MeshIOError("vertices contain NaN or infinite coordinates")
@@ -800,6 +1157,7 @@ def write_stl_binary(
         raise MeshIOError("note must be ASCII") from exc
     header = header[:80].ljust(80, b" ")
 
+    target = _normalize_output_path(path, require_supported_ext=False)
     tri = v[f.astype(np.int64)]  # (M, 3, 3)
     nrm = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     ln = np.linalg.norm(nrm, axis=1)
@@ -809,11 +1167,17 @@ def write_stl_binary(
     rec = np.zeros(len(f), dtype=_STL_BINARY_DTYPE)
     rec["normal"] = nrm.astype("<f4")
     rec["vertices"] = tri.astype("<f4")
-    target = Path(path)
-    if target.exists() and not target.is_file():
-        raise MeshIOError(f"STL output path is not a regular file: {target}")
-    with open(target, "wb") as fh:
-        fh.write(header)
-        fh.write(struct.pack("<I", len(f)))
-        fh.write(rec.tobytes())
+    try:
+        with TemporaryDirectory(prefix=".ivn-stl-", dir=target.parent) as tmp_dir:
+            staged = Path(tmp_dir) / "staged.stl"
+            with staged.open("wb") as fh:
+                fh.write(header)
+                fh.write(struct.pack("<I", len(f)))
+                fh.write(rec.tobytes())
+            _assert_safe_output_target(target)
+            os.replace(staged, target)
+    except MeshIOError:
+        raise
+    except OSError as exc:
+        raise MeshIOError(f"Unable to write STL file: {exc}") from exc
     return int(len(f))

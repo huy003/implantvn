@@ -153,6 +153,7 @@ class ImplantVNShellView:
         self.sinus_panel: Any = None  # A10-08
         self.pano_box = self.pano_panel = None
         self.tooth_seg_box = self.tooth_seg_panel = None
+        self.mesh_io_box = self.mesh_io_panel = None
         self.xnav_export_button: Any = None  # A11-12
         self.guide_export_panel: Any = None  # A10-06
         self.prosthetic_panel: Any = None
@@ -422,9 +423,12 @@ class ImplantVNShellView:
             from .reg_panel import attach_reg_panel
 
             self.reg_panel = attach_reg_panel(self, layout)
-        if step.index == 4:  # A11-07: đóng lưới IOS hở (ESTIMATED)
+        if step.index == 4:  # A11-07: đóng lưới IOS hở (ESTIMATED) + V2-46: nhập/xuất & QC lưới tùy chọn
             self.ios_close_panel = IOSClosePanel(self.session, self.request_refresh)
             layout.addWidget(self.ios_close_panel.widget)
+            self.mesh_io_box = self._collapsible("Nhập / Xuất & QC lưới (STL / PLY / OBJ · NHÁP)", collapsed=True)
+            self.mesh_io_box.toggled.connect(self._refresh_mesh_io)
+            layout.addWidget(self.mesh_io_box)
         if step.index == 8 and self.decision_panel.widget is not None:
             layout.addWidget(self.decision_panel.widget)
 
@@ -517,6 +521,38 @@ class ImplantVNShellView:
             self.tooth_seg_panel = ToothSegPanel(self.session)
             box.layout().addWidget(self.tooth_seg_panel.widget)
 
+    def _drop_mesh_io(self, *_args: Any) -> None:
+        panel, self.mesh_io_panel = getattr(self, "mesh_io_panel", None), None
+        if panel is not None:
+            if getattr(self, "mesh_io_box", None) is not None and panel.widget is not None:
+                self.mesh_io_box.layout().removeWidget(panel.widget)
+            panel.dispose()
+        box = getattr(self, "mesh_io_box", None)
+        if box is not None and not box.collapsed:
+            box.collapsed = True
+
+    def _refresh_mesh_io(self, *_args: Any) -> None:
+        box = getattr(self, "mesh_io_box", None)
+        if box is None:
+            return
+        if self._closing or self._loading or self.session.current_step != 4:
+            if self.mesh_io_panel is not None:
+                self._drop_mesh_io()
+            return
+        from .mesh_io_panel import MeshIOPanel
+
+        allowed = MeshIOPanel.available(self.session)
+        box.setEnabled(allowed)
+        box.setToolTip("" if allowed else "Cần ca đang mở ở chế độ bác sĩ (không chỉ đọc) tại Bước 4.")
+        panel = self.mesh_io_panel
+        if panel is not None and (box.collapsed or not allowed or not panel.active()):
+            self._drop_mesh_io()
+        elif panel is None and allowed and not box.collapsed:
+            self.mesh_io_panel = MeshIOPanel(self.session, self.request_refresh, parent=box)
+            box.layout().addWidget(self.mesh_io_panel.widget)
+        elif panel is not None:
+            panel.refresh()
+
     # --- A11-09: phiên ca + Hoàn tác/Làm lại (logic ở ui/session_adapter.py) ---------
     def _build_session_panel(self, layout: Any) -> None:
         from .session_adapter import ShellSessionAdapter, default_bundle_dir
@@ -545,6 +581,7 @@ class ImplantVNShellView:
     def _before_case_change(self, *, opening_clinic: bool = False) -> None:
         self._drop_pano()
         self._drop_tooth_seg()
+        self._drop_mesh_io()
         if self.chairside is not None:
             self.chairside.before_load()
         if not (opening_clinic or self.session.is_clinic_case()):
@@ -595,6 +632,7 @@ class ImplantVNShellView:
     def _after_session_install(self) -> None:
         self._drop_pano()
         self._drop_tooth_seg()
+        self._drop_mesh_io()
         self.decision_panel.clear()  # ca mở lại: bỏ bảng quyết định cũ
         if self.chairside is not None:
             self.chairside.technical_step(self.session.current_step)
@@ -1109,6 +1147,7 @@ class ImplantVNShellView:
         self._closing = True
         self._drop_pano()
         self._drop_tooth_seg()
+        self._drop_mesh_io()
         self._refresh_timer.stop()
         self.chairside.cancel()
         self.guide_export_panel.clear_scene()
@@ -1131,6 +1170,7 @@ class ImplantVNShellView:
         self._closing = True
         self._drop_pano()
         self._drop_tooth_seg()
+        self._drop_mesh_io()
         if self._refresh_timer is not None:
             self._refresh_timer.stop()
         if self.chairside is not None:
@@ -1279,6 +1319,7 @@ class ImplantVNShellView:
             self.sinus_panel.refresh()
         self._refresh_pano()
         self._refresh_tooth_seg()
+        self._refresh_mesh_io()
         if self.reslice_measure_panel is not None:  # sau panel sửa implant (theo A10-02)
             self.reslice_measure_panel.refresh()
 
