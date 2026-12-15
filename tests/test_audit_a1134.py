@@ -64,10 +64,14 @@ def test_vertex_joined_shells_keep_hidden_overlap():
     first, f = box((-3, -3, -3), (-2, -2, -2))
     second, _ = box((-2, -2, -2), (-1, -1, -1))
     faces = np.vstack([f, f + 8])
-    faces[faces == 8] = 6  # chung đúng một đỉnh
-    joined = _query(np.vstack([first, second]), faces)
+    faces[faces == 8] = 6  # chung đúng một đỉnh phi đa tạp (C-5 từ chối fail-closed)
+    with pytest.raises(CrownError):
+        _query(np.vstack([first, second]), faces)
+    # Hai vỏ kín đa tạp tách rời hợp lệ vẫn phải phát hiện chồng ẩn cả hai chiều.
+    second_sep, _ = box((-1.99, -1.99, -1.99), (-0.99, -0.99, -0.99))
+    disjoint = _query(np.vstack([first, second_sep]), np.vstack([f, f + 8]))
     other = _query(*box((-1.9, -1.9, -1.9), (1, 1, 1)))
-    assert _overlaps(joined, other, np.eye(3)) and _overlaps(other, joined, np.eye(3))
+    assert _overlaps(disjoint, other, np.eye(3)) and _overlaps(other, disjoint, np.eye(3))
 
 
 @pytest.mark.parametrize("shift,expected", [(9.99, True), (9.9999999, True), (10.0001, False), (10.01, False)])
