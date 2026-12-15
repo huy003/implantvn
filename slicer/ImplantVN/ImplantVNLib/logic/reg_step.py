@@ -9,6 +9,7 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 from scipy.ndimage import binary_dilation, find_objects, gaussian_filter, map_coordinates
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from ivn import bite, frames, reg, reg_auto, reg_crown, reg_init_triplet, reg_metrics, reg_p2v, reg_stability
@@ -105,7 +106,7 @@ def _pairs(ios: Any, cbct: Any, *, minimum: int, name: str) -> Mesh:
     if source.shape != target.shape:
         raise reg.RegistrationError(f"{name}: số điểm IOS và CBCT phải bằng nhau")
     for points in (source, target):
-        if len(np.unique(points, axis=0)) != len(points):
+        if not reg_p2v.distinct_point_mask(points).all():
             raise reg.RegistrationError(f"{name}: có điểm trùng")
     return source, target
 
@@ -126,16 +127,14 @@ def heldout_pairs(
         return None, None
     source, target = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
     for fit, held in ((fit_ios, source), (fit_cbct, target)):
-        if np.any((fit[:, None] == held).all(axis=2)):
+        if not _unpicked(fit, held).all():
             raise reg.RegistrationError("Landmark kiểm định phải độc lập với landmark khớp")
     return source, target
 
 
 def _unpicked(vertices: np.ndarray, held: np.ndarray) -> np.ndarray:
-    keep = np.ones(len(vertices), dtype=bool)
-    for point in held:
-        keep &= ~np.all(vertices == point, axis=1)
-    return keep
+    """Exclude every vertex within the inclusive Euclidean pick tolerance in mm."""
+    return cKDTree(held).query(vertices)[0] > reg_p2v.COINCIDENT_MM
 
 
 def _exclude_vertices(mesh: Mesh, held: Optional[np.ndarray]) -> tuple[Mesh, Optional[np.ndarray]]:
@@ -594,11 +593,11 @@ def refine_p2v(
     if eval_ios is not None or eval_cbct is not None:
         eval_ios, eval_cbct = _pairs(eval_ios, eval_cbct, minimum=1, name="Landmark kiểm định")
         # A manually picked validation vertex must never also drive the solver.
-        points, first = np.unique(np.vstack((eval_ios, vertices)), axis=0, return_index=True)
-        points = points[first >= len(eval_ios)]
-    else:
-        points = np.unique(vertices, axis=0)
-    if len(points) < 6:
+        vertices = vertices[_unpicked(vertices, eval_ios)]
+    # Preserve the previous xyz ordering before seeded sampling.
+    points = vertices[np.lexsort(vertices.T[::-1])]
+    points = points[reg_p2v.distinct_point_mask(points)]
+    if len(points) < reg_p2v.MIN_IOS_POINTS:
         raise reg.RegistrationError("Không đủ điểm IOS để tinh chỉnh 6 bậc tự do")
     config = reg_auto.AutoRegConfig(**preset.auto["config"])
     reg_auto._validate_cfg(config)

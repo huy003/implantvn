@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shutil
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -252,25 +253,64 @@ def check_pair(catalog: dict, unlock: dict) -> None:
         raise SetupError("T24 safety.drill_tip_length_mm không khớp drill_kit của hãng")
 
 
-def _write(path: Path, data: dict) -> Path:
-    payload = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+def _stage(path: Path, payload: bytes, suffix: str = ".tmp") -> Path:
+    """Close the synced sibling before replacing a destination on Windows."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                     prefix=".ivn-", suffix=".tmp", delete=False)
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".ivn-", suffix=suffix, delete=False)
     try:
         with tmp:
             tmp.write(payload)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.replace(tmp.name, path)
-    finally:
+        return Path(tmp.name)
+    except BaseException:
         Path(tmp.name).unlink(missing_ok=True)
-    return path
+        raise
+
+
+def _write_files(pending: list[tuple[Path, dict]]) -> list[Path]:
+    staged = {}
+    backups = {}
+    replaced = []
+    try:
+        for path, data in pending:
+            payload = json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+            staged[path] = _stage(path, payload.encode("utf-8"))
+        if len(pending) > 1:
+            for path, tmp in staged.items():
+                if path.is_symlink():
+                    # replace() replaces the link itself, including a dangling link.
+                    link = tmp.with_suffix(".bak")
+                    link.symlink_to(os.readlink(path))
+                    backups[path] = link
+                elif path.exists():
+                    backups[path] = _stage(path, path.read_bytes(), ".bak")
+                    shutil.copystat(path, backups[path])
+        for path, tmp in staged.items():
+            os.replace(tmp, path)
+            replaced.append(path)
+        return replaced
+    except BaseException:
+        for path in reversed(replaced):
+            # If restoration itself fails, retain the last good copy for recovery.
+            backup = backups.pop(path, None)
+            if backup is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(backup, path)
+        raise
+    finally:
+        for tmp in (*staged.values(), *backups.values()):
+            tmp.unlink(missing_ok=True)
 
 
 def install(*, catalog: dict | None = None, unlock: dict | None = None,
             catalog_file: Path | None = None, unlock_file: Path | None = None) -> list[Path]:
-    """Check the final pair before replacing any file. Replacement is atomic per file."""
+    """Validate and stage both files, rolling back earlier replacements on errors.
+
+    Each rename is atomic. Concurrent readers and power loss between renames
+    would require a shared transaction mechanism with the loaders.
+    """
     if catalog is None and unlock is None:
         raise SetupError("Chưa chọn cấu hình cần lưu")
     cat = Path(catalog_file) if catalog_file is not None else catalog_path()
@@ -299,7 +339,7 @@ def install(*, catalog: dict | None = None, unlock: dict | None = None,
         unlock = validate_unlock(read_json(thresholds))
     if catalog is not None and unlock is not None:
         check_pair(catalog, unlock)
-    return [_write(target, data) for target, data in pending]
+    return _write_files(pending)
 
 
 def save_catalog(data: dict, path: Path | None = None) -> Path:
@@ -334,4 +374,5 @@ def write_templates(directory: Path) -> tuple[Path, Path]:
     )
     for row in worksheet["thresholds"]:
         row.update(approved_value=None, approved_at=None, approved_by=None)
-    return _write(catalog, blank), _write(unlock, worksheet)
+    _write_files([(catalog, blank), (unlock, worksheet)])
+    return catalog, unlock

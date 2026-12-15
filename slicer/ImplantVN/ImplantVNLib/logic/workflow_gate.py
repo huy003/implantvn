@@ -13,13 +13,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from ivn.decision.model import _is_ai
 from ivn.review import Artifact, ReviewError, ReviewGraph
 
 CLINICAL_DISCLAIMER_VI = "NGHIÊN CỨU NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT"
 
 PATHWAYS = ("mandible", "maxilla", "both")
-
-_AI_IDENTITIES = frozenset({"", "ai", "system", "claude", "gemini"})
 
 
 class WorkflowGateError(ReviewError):
@@ -28,8 +27,11 @@ class WorkflowGateError(ReviewError):
 
 def is_ai_actor(actor: Optional[str]) -> bool:
     """Return True if *actor* is empty, system, or an AI/agent identity."""
-    cleaned = (actor or "").strip().lower()
-    return not cleaned or cleaned in _AI_IDENTITIES or cleaned.startswith("agent")
+    if _is_ai(actor):
+        return True
+    # Keep the original CamelCase check, then catch mixed case and numbered agents.
+    name = actor.strip().casefold().rstrip("0123456789")
+    return bool(name) and _is_ai(name)
 
 
 def assert_human_clinician(actor: Optional[str], action: str = "duyệt") -> str:

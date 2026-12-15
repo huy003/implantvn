@@ -19,6 +19,12 @@ from ivn import frames, reg
 from ivn.geom.grid import GeometryError, validate_voxel_affine
 from ivn.reg import RegistrationError
 
+# Numerical tolerances in IOS space and on the dimensionless rotation block.
+COINCIDENT_MM = 1e-6
+_SE3_TOL = 1e-9
+# A square six-equation fit can interpolate every sample even at a wrong pose.
+MIN_IOS_POINTS = 7
+
 
 @dataclass(frozen=True)
 class PointToVolumeResult:
@@ -65,6 +71,19 @@ def _points(value, name, minimum):
     return p
 
 
+def distinct_point_mask(points: np.ndarray) -> np.ndarray:
+    """Keep the first of coincident samples in a deterministically ordered cloud."""
+    tree = cKDTree(points)
+    keep = np.ones(len(points), dtype=bool)
+    # Only visit non-isolated samples. Avoid materializing all pairs of duplicates.
+    counts = tree.query_ball_point(points, COINCIDENT_MM, return_length=True)
+    for i in np.flatnonzero(counts > 1):
+        if keep[i]:
+            keep[tree.query_ball_point(points[i], COINCIDENT_MM)] = False
+            keep[i] = True
+    return keep
+
+
 def _pairs(ios, lps, name, minimum):
     src = _points(ios, f"{name}_ios_mm", minimum)
     dst = _points(lps, f"{name}_lps_mm", minimum)
@@ -75,11 +94,13 @@ def _pairs(ios, lps, name, minimum):
 
 
 def _rigid(t):
-    frames.assert_rigid(t)
-    if not np.array_equal(t[3], [0, 0, 0, 1]) or not np.allclose(
-        t[:3, :3].T @ t[:3, :3], np.eye(3), atol=1e-9, rtol=0
-    ):
+    if t.shape != (4, 4) or not np.isfinite(t).all() or not np.array_equal(t[3], [0, 0, 0, 1]):
         raise RegistrationError("Expected a rigid SE(3) pose")
+    rotation = t[:3, :3]
+    if (np.linalg.norm(rotation.T @ rotation - np.eye(3), ord="fro") > _SE3_TOL
+            or np.linalg.det(rotation) <= 0):
+        raise RegistrationError("SE(3) pose has scale, shear or reflection")
+    frames.assert_rigid(t)
     return t
 
 
@@ -90,9 +111,10 @@ def _initial(pose, ios, lps, min_spread):
         return _rigid(_array(pose, "init_T_lps_from_ios"))
     src, dst = _pairs(ios, lps, "init", 3)
     det, scale, spread = reg._analyze_landmarks(src, dst)
-    if (det <= 0 or scale is None or spread < min_spread
+    if (not np.isfinite(det) or det <= 0 or scale is None or abs(scale - 1.) > _SE3_TOL
+            or spread < min_spread
             or np.linalg.matrix_rank((src - src.mean(0)).T @ (dst - dst.mean(0))) < 2):
-        raise RegistrationError("Degenerate or reflected landmark seed")
+        raise RegistrationError("Degenerate, scaled or reflected landmark seed")
     return _rigid(reg._kabsch_se3(src, dst))
 
 
@@ -114,7 +136,7 @@ def _roi(volume, affine, positioned, min_spread):
     shape = np.array(volume.shape[::-1])
     valid = ((ijk >= 0) & (ijk <= shape - 1)).all(axis=1)
     inside = ijk[valid]
-    if len(inside) < 6:
+    if len(inside) < MIN_IOS_POINTS:
         raise RegistrationError("Insufficient IOS in CBCT field of view")
     _spread(positioned[valid], min_spread)
     margin = reg._VOLUME_ROI_MARGIN_MM / spacing
@@ -203,7 +225,7 @@ class _DistanceField:
         grad = indices @ self.inverse
         length = np.linalg.norm(grad, axis=1)
         keep = length > 0
-        if keep.sum() < 6:
+        if keep.sum() < MIN_IOS_POINTS:
             raise RegistrationError("Insufficient CBCT gradients")
         g = grad[keep] / length[keep, None]
         p = points[valid][keep]
@@ -226,7 +248,7 @@ def _loss(residual, cutoff, delta):
 
 def _system(points, residual, grad, cutoff, delta, min_fraction, min_spread):
     active = (np.abs(residual) < cutoff) & (np.linalg.norm(grad, axis=1) > 1e-8)
-    if active.sum() < 6 or active.mean() < min_fraction:
+    if active.sum() < MIN_IOS_POINTS or active.mean() < min_fraction:
         raise RegistrationError("Insufficient point-to-volume overlap")
     p, r, g = points[active], residual[active], grad[active]
     spread = _spread(p, min_spread)
@@ -301,10 +323,10 @@ def register_points_to_volume(
     """Fit an IOS surface to a CBCT iso level from a pose or paired coarse landmarks.
 
     Supply a scalar ndarray [k,j,i] and an IJK→LPS affine in mm. The final
-    inlier RMS uses the 1 mm registration band. Fraction counts every input
+    inlier RMS uses the 1 mm registration band. Fraction counts every distinct
     point including out-of-FOV points. Spread and support defaults follow
     registration_bsr_observed.json. They do not authorize clinical use.
-    At least six points are needed for six independent scalar constraints.
+    At least seven distinct samples are needed for an overdetermined 6-DOF fit.
     max_iterations applies per level. Optional IOS normals and held-out
     pairs only contribute to post-fit QC. Normal agreement is evaluated on
     inliers with measurable CBCT gradients, allowing either global winding.
@@ -317,16 +339,22 @@ def register_points_to_volume(
             limit = reg._require_strict_int(max_iterations, "max_iterations")
             if not (0 < spread <= 1 and 0 < fraction <= 1 and limit > 0):
                 raise RegistrationError("Invalid support or iteration limits")
-            points = _points(points_ios_mm, "points_ios_mm", 6)
-            order = np.lexsort(points.T)
-            points = points[order]
+            points = _points(points_ios_mm, "points_ios_mm", 1)
             normals = None
             if normals_ios is not None:
-                normals = _points(normals_ios, "normals_ios", 6)
+                normals = _points(normals_ios, "normals_ios", 1)
                 lengths = np.linalg.norm(normals, axis=1)
                 if normals.shape != points.shape or np.any(lengths == 0):
                     raise RegistrationError("Expected one nonzero normal per IOS point")
-                normals = (normals / lengths[:, None])[order]
+                normals = normals / lengths[:, None]
+            # Normals only break ties at exactly equal coordinates.
+            order = np.lexsort(points.T if normals is None else (*normals.T, *points.T))
+            order = order[distinct_point_mask(points[order])]
+            if len(order) < MIN_IOS_POINTS:
+                raise RegistrationError(f"Need at least {MIN_IOS_POINTS} distinct IOS points")
+            points = points[order]
+            if normals is not None:
+                normals = normals[order]
             heldout = None
             if heldout_ios_mm is not None or heldout_lps_mm is not None:
                 heldout = _pairs(heldout_ios_mm, heldout_lps_mm, "heldout", 1)
