@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import tempfile
 import textwrap
+import unicodedata
+import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from ivn.bone_quality import (
     FIXED_INDICATORS,
@@ -527,6 +530,10 @@ def build_report_sections(
     *,
     require_approved: bool = False,
     narrative_text: str | None = None,
+    drilling_sequence: Any = None,
+    drill_protocol_blocked_reason: str | None = None,
+    drill_protocol_status_code: str | None = None,
+    include_drill_protocol: bool = False,
 ) -> list[dict[str, Any]]:
     """Xác thực ``case_data`` và dựng các mục báo cáo tiếng Việt chuẩn hóa.
 
@@ -547,13 +554,35 @@ def build_report_sections(
     if narrative_text is not None and not isinstance(narrative_text, str):
         raise ReportPDFError("narrative_text phải là chuỗi hoặc None")
 
+    want_drill = (
+        drilling_sequence is not None
+        or drill_protocol_blocked_reason is not None
+        or drill_protocol_status_code is not None
+        or include_drill_protocol
+    )
+    if want_drill:
+        from ivn.guide import GuideError
+
+        try:
+            k14_sections = build_k14_sections(
+                case_data,
+                drilling_sequence=drilling_sequence,
+                drill_protocol_blocked_reason=drill_protocol_blocked_reason,
+                drill_protocol_status_code=drill_protocol_status_code,
+                include_drill_protocol_section=True,
+            )
+        except GuideError as exc:
+            raise ReportPDFError(f"Bảng trình tự khoan không hợp lệ: {exc}") from exc
+    else:
+        k14_sections = build_k14_sections(case_data)
+
     sections: list[dict[str, Any]] = [
         _build_header_section(case_data),
         _build_measurements_section(case_data),
         _build_bone_quality_section(case_data),
         _build_implant_augmentation_section(case_data),
         _build_decision_cost_section(case_data),
-        *build_k14_sections(case_data),
+        *k14_sections,
     ]
 
     if narrative_text is not None and narrative_text.strip():
@@ -766,22 +795,29 @@ class _PDFPageBuilder:
         self.y -= needed
 
     def draw_table(self, table: dict[str, Any]) -> None:
-        title = table["title"]
+        title = str(table["title"])
         headers: list[str] = table["headers"]
         col_widths: list[float] = table["col_widths"]
         rows: list[list[str]] = table["rows"]
 
-        self._ensure_space(0.055)
-        self.ax.text(
-            _MARGIN_LEFT + 0.005,
-            self.y - 0.008,
-            title,
-            fontproperties=self.font_bold,
-            fontsize=8.3,
-            color="#334155",
-            va="center",
-        )
-        self.y -= 0.018
+        title_lines = _wrap_preserving_tokens(title, width=90) or [""]
+        title_line_h = 0.015
+        title_h = len(title_lines) * title_line_h + 0.004
+        self._ensure_space(title_h + 0.042)
+        title_fontsize = _fit_line_fontsize(title_lines, _CONTENT_WIDTH - 0.010, 8.3, min_fontsize=5.5)
+        cur_y = self.y - 0.008
+        for line in title_lines:
+            self.ax.text(
+                _MARGIN_LEFT + 0.005,
+                cur_y,
+                line,
+                fontproperties=self.font_bold,
+                fontsize=title_fontsize,
+                color="#334155",
+                va="center",
+            )
+            cur_y -= title_line_h
+        self.y -= title_h
 
         self._draw_table_row(headers, col_widths, is_header=True)
         for idx, row in enumerate(rows):
@@ -871,12 +907,495 @@ class _PDFPageBuilder:
             )
 
 
+_FALLBACK_GLYPH_MAP: dict[str, str] = {
+    "\u0110": "D",
+    "\u0111": "d",
+    "\u00d8": "O",
+    "\u00f8": "o",
+    "\u2013": "hyphen",
+    "\u2014": "hyphen",
+    "\u00b7": "periodcentered",
+    "\u00d7": "x",
+    "\u2264": "less",
+    "\u2265": "greater",
+    "\u2260": "equal",
+    "\u00b0": "degree",
+    "\u2026": "period",
+}
+
+
+def _fallback_ps_glyph_name(ch: str) -> str:
+    if ch in _FALLBACK_GLYPH_MAP:
+        return _FALLBACK_GLYPH_MAP[ch]
+    decomposed = unicodedata.normalize("NFKD", ch)
+    base = "".join(c for c in decomposed if ord(c) < 128 and c.isalnum())
+    if base:
+        return base[0]
+    return "question"
+
+
+def _utf16be_hex(ch: str) -> str:
+    return ch.encode("utf-16-be").hex().upper()
+
+
+def _build_tounicode_cmap_1byte(code_to_char: dict[int, str]) -> bytes:
+    entries = sorted(code_to_char.items())
+    parts = [
+        "/CIDInit /ProcSet findresource begin\n"
+        "12 dict begin\n"
+        "begincmap\n"
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /IVN-Fallback-UCS def\n"
+        "/CMapType 2 def\n"
+        "1 begincodespacerange\n"
+        "<00> <FF>\n"
+        "endcodespacerange\n"
+    ]
+    for start in range(0, len(entries), 100):
+        chunk = entries[start : start + 100]
+        parts.append(f"{len(chunk)} beginbfchar\n")
+        for code, ch in chunk:
+            parts.append(f"<{code:02X}> <{_utf16be_hex(ch)}>\n")
+        parts.append("endbfchar\n")
+    parts.append(
+        "endcmap\n"
+        "CMapName currentdict /CMap defineresource pop\n"
+        "end\n"
+        "end\n"
+    )
+    return "".join(parts).encode("ascii")
+
+
+def _render_sections_pdf_pure_python(
+    sections: list[dict[str, Any]],
+    case_id: str,
+    target: Path,
+) -> Path:
+    """Pure-Python PDF 1.4 fallback for draft reports when matplotlib & Qt are unavailable.
+
+    Uses standard Type 1 Courier font banks with WinAnsi base encoding, ASCII-folded
+    display glyphs, and lossless 1-byte ``/ToUnicode`` CMaps so Vietnamese UTF-8 text
+    and drill protocol tables round-trip deterministically on Python 3.9+ / PythonSlicer.
+    """
+    page_w = 595.28
+    page_h = 841.89
+    margin_x = 34.0
+    top_y = page_h - 42.0
+    bottom_y = 46.0
+
+    # Collect structured lines: (text, is_bold, font_size)
+    doc_lines: list[tuple[str, bool, float]] = [
+        ("HỒ SƠ CA IMPLANTVN — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH", True, 10.5),
+        (REPORT_DISCLAIMER, False, 8.0),
+        (f"Mã hồ sơ: {case_id}", True, 8.5),
+        ("", False, 6.0),
+    ]
+    for section in sections:
+        doc_lines.append((str(section["title"]), True, 9.5))
+        for note in section.get("notes", ()):
+            for ln in _wrap_preserving_tokens(str(note), width=96) or [""]:
+                doc_lines.append((f"[!] {ln}", False, 8.0))
+        for item in section.get("items", ()):
+            kv_text = f"{item['label']}: {item['value']}"
+            for ln in _wrap_preserving_tokens(kv_text, width=96) or [""]:
+                doc_lines.append((ln, False, 8.0))
+        for table in section.get("tables", ()):
+            t_title = str(table.get("title") or "")
+            if t_title:
+                for ln in _wrap_preserving_tokens(t_title, width=96) or [""]:
+                    doc_lines.append((ln, True, 8.0))
+            headers = [str(h) for h in table.get("headers", ())]
+            if headers:
+                hdr_line = " | ".join(headers)
+                for ln in _wrap_preserving_tokens(hdr_line, width=104) or [""]:
+                    doc_lines.append((ln, True, 7.2))
+            for row in table.get("rows", ()):
+                row_line = " | ".join(str(c) for c in row)
+                for ln in _wrap_preserving_tokens(row_line, width=104) or [""]:
+                    doc_lines.append((ln, False, 7.2))
+        doc_lines.append(("", False, 5.0))
+
+    # Paginate into A4 pages.
+    pages: list[list[tuple[str, bool, float, float]]] = []
+    cur_page: list[tuple[str, bool, float, float]] = []
+    y = top_y
+    for text, is_bold, size in doc_lines:
+        step = size + 3.6 if text else size
+        if y - step < bottom_y and cur_page:
+            pages.append(cur_page)
+            cur_page = []
+            y = top_y
+        if text:
+            cur_page.append((text, is_bold, size, y))
+        y -= step
+    if cur_page or not pages:
+        pages.append(cur_page)
+
+    total_pages = len(pages)
+    for idx, page in enumerate(pages, start=1):
+        footer = f"ImplantVN | {case_id} | Không dùng điều trị thật | Trang {idx}/{total_pages}"
+        page.append((footer, False, 7.5, 24.0))
+
+    # Build character -> (bank_idx, byte_code) mapping.
+    # Bank 0 holds printable ASCII 0x20..0x7E plus first 126 non-ASCII chars (0x80..0xFD).
+    # Additional banks handle >126 distinct non-ASCII chars if ever needed.
+    banks: list[dict[int, str]] = [{c: chr(c) for c in range(0x20, 0x7F)}]
+    char_map: dict[str, tuple[int, int]] = {chr(c): (0, c) for c in range(0x20, 0x7F)}
+    next_slot = 0x80
+
+    def _code_for(ch: str) -> tuple[int, int]:
+        nonlocal next_slot
+        if ch in ("\t", "\r", "\n"):
+            ch = " "
+        hit = char_map.get(ch)
+        if hit is not None:
+            return hit
+        if next_slot > 0xFD:
+            banks.append({c: chr(c) for c in range(0x20, 0x7F)})
+            next_slot = 0x80
+        bank_idx = len(banks) - 1
+        code = next_slot
+        next_slot += 1
+        banks[bank_idx][code] = ch
+        char_map[ch] = (bank_idx, code)
+        return bank_idx, code
+
+    for page in pages:
+        for text, _bold, _size, _y in page:
+            for ch in text:
+                _code_for(ch)
+
+    # Assemble PDF objects.
+    objects: list[bytes] = []
+
+    def _add_obj(payload: bytes) -> int:
+        objects.append(payload)
+        return len(objects)
+
+    catalog_id = _add_obj(b"")  # placeholder 1
+    pages_id = _add_obj(b"")  # placeholder 2
+    title_hex = f"Hồ sơ ca ImplantVN — {case_id}".encode("utf-16-be").hex().upper()
+    subject_hex = REPORT_DISCLAIMER.encode("utf-16-be").hex().upper()
+    info_id = _add_obj(
+        (
+            f"<< /Title <FEFF{title_hex}> "
+            f"/Creator (ImplantVN ivn.report_pdf pure-python) "
+            f"/Subject <FEFF{subject_hex}> >>"
+        ).encode("ascii")
+    )
+
+    font_resources: dict[str, int] = {}
+    font_key_map: dict[tuple[int, bool], str] = {}
+    font_counter = 0
+    for bank_idx, code_to_char in enumerate(banks):
+        cmap_bytes = _build_tounicode_cmap_1byte(code_to_char)
+        cmap_compressed = zlib.compress(cmap_bytes)
+        tounicode_id = _add_obj(
+            f"<< /Filter /FlateDecode /Length {len(cmap_compressed)} >>\nstream\n".encode("ascii")
+            + cmap_compressed
+            + b"\nendstream"
+        )
+        diffs = " ".join(
+            f"/{_fallback_ps_glyph_name(code_to_char[code])}"
+            for code in sorted(code_to_char)
+            if code >= 0x80
+        )
+        enc_dict = (
+            f"<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [128 {diffs}] >>"
+            if diffs
+            else "<< /Type /Encoding /BaseEncoding /WinAnsiEncoding >>"
+        )
+        enc_id = _add_obj(enc_dict.encode("ascii"))
+        for is_bold, base_font in ((False, "Courier"), (True, "Courier-Bold")):
+            font_counter += 1
+            fname = f"F{font_counter}"
+            fid = _add_obj(
+                (
+                    f"<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} "
+                    f"/Encoding {enc_id} 0 R /ToUnicode {tounicode_id} 0 R >>"
+                ).encode("ascii")
+            )
+            font_resources[fname] = fid
+            font_key_map[(bank_idx, is_bold)] = fname
+
+    font_dict_str = " ".join(f"/{fn} {oid} 0 R" for fn, oid in font_resources.items())
+    page_ids: list[int] = []
+    for page in pages:
+        ops: list[str] = []
+        for text, is_bold, size, pos_y in page:
+            runs: list[tuple[str, list[int]]] = []
+            for ch in text:
+                bidx, code = _code_for(ch)
+                fn = font_key_map[(bidx, is_bold)]
+                if runs and runs[-1][0] == fn:
+                    runs[-1][1].append(code)
+                else:
+                    runs.append((fn, [code]))
+            ops.append(f"BT 1 0 0 1 {margin_x:.2f} {pos_y:.2f} Tm")
+            for fn, codes in runs:
+                hex_str = "".join(f"{c:02X}" for c in codes)
+                ops.append(f"/{fn} {size:.2f} Tf <{hex_str}> Tj")
+            ops.append("ET")
+        stream_raw = ("\n".join(ops) + "\n").encode("ascii")
+        stream_comp = zlib.compress(stream_raw)
+        content_id = _add_obj(
+            f"<< /Filter /FlateDecode /Length {len(stream_comp)} >>\nstream\n".encode("ascii")
+            + stream_comp
+            + b"\nendstream"
+        )
+        page_id = _add_obj(
+            (
+                f"<< /Type /Page /Parent {pages_id} 0 R "
+                f"/MediaBox [0 0 {page_w:.2f} {page_h:.2f}] "
+                f"/Resources << /Font << {font_dict_str} >> >> "
+                f"/Contents {content_id} 0 R >>"
+            ).encode("ascii")
+        )
+        page_ids.append(page_id)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode("ascii")
+    objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for oid, payload in enumerate(objects, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{oid} 0 obj\n".encode("ascii"))
+        buf.extend(payload)
+        buf.extend(b"\nendobj\n")
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R /Info {info_id} 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+    )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.stem}_",
+        suffix=".tmp.pdf",
+        dir=str(target.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_bytes(bytes(buf))
+        os.replace(str(tmp_path), str(target))
+    except Exception as exc:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise ReportPDFError(f"Không thể ghi báo cáo PDF tới {target}: {exc}") from exc
+    return target
+
+
+def _parse_pdf_objects(pdf_bytes: bytes) -> dict[int, bytes]:
+    return {
+        int(m.group(1)): m.group(2)
+        for m in re.finditer(rb"(\d+)\s+\d+\s+obj\b(.*?)\bendobj\b", pdf_bytes, re.S)
+    }
+
+
+def _extract_pdf_stream(objs: Mapping[int, bytes], oid: int) -> bytes:
+    body = objs[oid]
+    sm = re.search(rb"\bstream(?:\r\n|\n)", body)
+    if not sm:
+        return b""
+    header = body[: sm.start()]
+    start = sm.end()
+    len_m = re.search(rb"/Length\s+(\d+)(?:\s+(\d+)\s+R)?\b", header)
+    stream_len: int | None = None
+    if len_m:
+        if len_m.group(2) is not None:
+            ref_oid = int(len_m.group(1))
+            if ref_oid in objs:
+                stream_len = int(objs[ref_oid].strip())
+        else:
+            stream_len = int(len_m.group(1))
+    if stream_len is not None:
+        data = body[start : start + stream_len]
+    else:
+        em = re.search(rb"\r?\nendstream", body[start:])
+        data = body[start : start + em.start()] if em else body[start:]
+    return zlib.decompress(data) if b"/FlateDecode" in header else data
+
+
+def _parse_tounicode_cmap(cmap_bytes: bytes) -> tuple[int, dict[int, str]]:
+    text = cmap_bytes.decode("latin1")
+    code_bytes = 2
+    cs_m = re.search(
+        r"begincodespacerange\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*endcodespacerange",
+        text,
+        re.S,
+    )
+    if cs_m:
+        code_bytes = max(1, len(cs_m.group(1)) // 2)
+    mapping: dict[int, str] = {}
+
+    def _decode_utf16_hex(hv: str) -> str:
+        if len(hv) % 2 == 1:
+            hv = "0" + hv
+        raw = bytes.fromhex(hv)
+        if len(raw) >= 2 and len(raw) % 2 == 0:
+            return raw.decode("utf-16-be")
+        return chr(int(hv, 16))
+
+    for bm in re.finditer(r"beginbfrange\s*(.*?)\s*endbfrange", text, re.S):
+        for line in bm.group(1).splitlines():
+            m_arr = re.match(r"\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*\[(.*)\]\s*$", line)
+            if m_arr:
+                start = int(m_arr.group(1), 16)
+                for off, hv in enumerate(re.findall(r"<([0-9a-fA-F]+)>", m_arr.group(3))):
+                    mapping[start + off] = _decode_utf16_hex(hv)
+                continue
+            m_rng = re.match(r"\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*$", line)
+            if m_rng:
+                start = int(m_rng.group(1), 16)
+                end = int(m_rng.group(2), 16)
+                dst = int(m_rng.group(3), 16)
+                for off in range(end - start + 1):
+                    mapping[start + off] = chr(dst + off)
+    for bm in re.finditer(r"beginbfchar\s*(.*?)\s*endbfchar", text, re.S):
+        for m_ch in re.finditer(r"<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>", bm.group(1)):
+            mapping[int(m_ch.group(1), 16)] = _decode_utf16_hex(m_ch.group(2))
+    return code_bytes, mapping
+
+
+def _read_pdf_literal(stream_bytes: bytes, start_idx: int) -> tuple[bytes, int]:
+    out = bytearray()
+    depth = 1
+    i = start_idx + 1
+    n = len(stream_bytes)
+    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12, 40: 40, 41: 41, 92: 92}
+    while i < n and depth > 0:
+        b = stream_bytes[i]
+        if b == 92 and i + 1 < n:
+            nxt = stream_bytes[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif 48 <= nxt <= 55:
+                j = i + 1
+                digits = []
+                while j < n and len(digits) < 3 and 48 <= stream_bytes[j] <= 55:
+                    digits.append(chr(stream_bytes[j]))
+                    j += 1
+                out.append(int("".join(digits), 8))
+                i = j
+            else:
+                out.append(nxt)
+                i += 2
+        elif b == 40:
+            depth += 1
+            out.append(b)
+            i += 1
+        elif b == 41:
+            depth -= 1
+            if depth > 0:
+                out.append(b)
+            i += 1
+        else:
+            out.append(b)
+            i += 1
+    return bytes(out), i
+
+
+def _decode_pdf_bytes(raw_bs: bytes, code_bytes: int, cmap: Mapping[int, str]) -> str:
+    out: list[str] = []
+    if code_bytes == 2 and len(raw_bs) % 2 == 0:
+        for j in range(0, len(raw_bs), 2):
+            out.append(cmap.get((raw_bs[j] << 8) | raw_bs[j + 1], "?"))
+    else:
+        for bv in raw_bs:
+            out.append(cmap.get(bv, chr(bv)))
+    return "".join(out)
+
+
+def extract_pdf_text_lines(pdf_bytes: bytes) -> list[str]:
+    """Deterministically extract UTF-8 text lines from matplotlib, Qt, or fallback PDFs."""
+    objs = _parse_pdf_objects(pdf_bytes)
+    lines: list[str] = []
+    tf_re = re.compile(rb"\s*/(F\d+)\s+[\d.]+\s+Tf\b")
+    for _, body in sorted(
+        (oid, b) for oid, b in objs.items() if b"/Type /Page" in b and b"/Type /Pages" not in b and b"/Contents" in b
+    ):
+        res_m = re.search(rb"/Resources\s+(\d+)\s+0\s+R", body)
+        res_body = objs[int(res_m.group(1))] if res_m else body
+        font_m = re.search(rb"/Font\s+(\d+)\s+0\s+R", res_body)
+        font_body = objs[int(font_m.group(1))] if font_m else res_body
+        cmaps: dict[str, tuple[int, dict[int, str]]] = {}
+        for fm_m in re.finditer(rb"/(F\d+)\s+(\d+)\s+0\s+R", font_body):
+            font_obj = objs.get(int(fm_m.group(2)), b"")
+            tu_m = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", font_obj)
+            if tu_m and int(tu_m.group(1)) in objs:
+                cmaps[fm_m.group(1).decode("ascii")] = _parse_tounicode_cmap(
+                    _extract_pdf_stream(objs, int(tu_m.group(1)))
+                )
+        content_ids: list[int] = []
+        cont_arr = re.search(rb"/Contents\s*\[([^\]]+)\]", body)
+        if cont_arr:
+            content_ids = [int(m.group(1)) for m in re.finditer(rb"(\d+)\s+0\s+R", cont_arr.group(1))]
+        else:
+            cont_m = re.search(rb"/Contents\s+(\d+)\s+0\s+R", body)
+            if cont_m:
+                content_ids = [int(cont_m.group(1))]
+        stream_bytes = b"\n".join(_extract_pdf_stream(objs, cid) for cid in content_ids if cid in objs)
+        for bt in re.finditer(rb"\bBT\b(.*?)\bET\b", stream_bytes, re.S):
+            block = bt.group(1)
+            cur_font: str | None = None
+            buf: list[str] = []
+            pos = 0
+            n = len(block)
+            while pos < n:
+                m_tf = tf_re.match(block, pos)
+                if m_tf:
+                    cur_font = m_tf.group(1).decode("ascii")
+                    pos = m_tf.end()
+                    continue
+                if block[pos] == 40 and cur_font in cmaps:
+                    raw_bs, pos = _read_pdf_literal(block, pos)
+                    code_bytes, cmap = cmaps[cur_font]
+                    buf.append(_decode_pdf_bytes(raw_bs, code_bytes, cmap))
+                    continue
+                if block[pos] == 60 and pos + 1 < n and block[pos + 1] != 60 and cur_font in cmaps:
+                    end = block.find(b">", pos + 1)
+                    if end != -1:
+                        hex_str = re.sub(rb"\s+", b"", block[pos + 1 : end]).decode("ascii", errors="ignore")
+                        if len(hex_str) % 2 == 1:
+                            hex_str += "0"
+                        try:
+                            raw_bs = bytes.fromhex(hex_str)
+                        except ValueError:
+                            raw_bs = b""
+                        code_bytes, cmap = cmaps[cur_font]
+                        buf.append(_decode_pdf_bytes(raw_bs, code_bytes, cmap))
+                        pos = end + 1
+                        continue
+                pos += 1
+            if buf:
+                # Qt 5.15 macOS CoreText subsets can map space glyph to U+0009 in ToUnicode.
+                decoded = "".join(buf).replace("\t", " ")
+                lines.append(decoded)
+    return lines
+
+
 def generate_report_pdf(
     case_data: dict[str, Any],
     out_path: str | Path,
     *,
     require_approved: bool = False,
     narrative_text: str | None = None,
+    drilling_sequence: Any = None,
+    drill_protocol_blocked_reason: str | None = None,
+    drill_protocol_status_code: str | None = None,
+    include_drill_protocol: bool = False,
 ) -> Path:
     """Sinh file báo cáo PDF tiếng Việt từ ``case_data`` đã validate.
 
@@ -887,11 +1406,21 @@ def generate_report_pdf(
         case_data,
         require_approved=require_approved,
         narrative_text=narrative_text,
+        drilling_sequence=drilling_sequence,
+        drill_protocol_blocked_reason=drill_protocol_blocked_reason,
+        drill_protocol_status_code=drill_protocol_status_code,
+        include_drill_protocol=include_drill_protocol,
     )
     return render_sections_pdf(sections, str(case_data["case_id"]), out_path)
 
 
-def render_sections_pdf(sections: list[dict[str, Any]], case_id: str, out_path: str | Path) -> Path:
+def render_sections_pdf(
+    sections: list[dict[str, Any]],
+    case_id: str,
+    out_path: str | Path,
+    *,
+    allow_fallback: bool = False,
+) -> Path:
     """Vẽ các mục đã dựng (id/title/notes/items/tables) ra PDF; dùng chung với báo cáo ca thật (A11-14)."""
     if not isinstance(out_path, (str, Path)) or not str(out_path).strip():
         raise ReportPDFError("Đường dẫn xuất PDF (out_path) không được rỗng")
@@ -900,9 +1429,15 @@ def render_sections_pdf(sections: list[dict[str, Any]], case_id: str, out_path: 
     if target.exists() and target.is_dir():
         raise ReportPDFError(f"Đường dẫn đích là thư mục, không phải file PDF: {target}")
 
-    matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
-    font_regular, font_bold = _resolve_bundled_dejavu_fonts()
     case_id = str(case_id)
+    try:
+        matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
+    except ReportPDFError:
+        if allow_fallback:
+            return _render_sections_pdf_pure_python(sections, case_id, target)
+        raise
+
+    font_regular, font_bold = _resolve_bundled_dejavu_fonts()
     builder = _PDFPageBuilder(
         case_id=case_id,
         font_regular=font_regular,
@@ -968,6 +1503,10 @@ def generate_report_pdf_from_file(
     *,
     require_approved: bool = False,
     narrative_text: str | None = None,
+    drilling_sequence: Any = None,
+    drill_protocol_blocked_reason: str | None = None,
+    drill_protocol_status_code: str | None = None,
+    include_drill_protocol: bool = False,
 ) -> Path:
     """Đọc ``case.json`` UTF-8 qua ``validate_case_file`` và xuất báo cáo PDF."""
     try:
@@ -979,6 +1518,10 @@ def generate_report_pdf_from_file(
         out_path,
         require_approved=require_approved,
         narrative_text=narrative_text,
+        drilling_sequence=drilling_sequence,
+        drill_protocol_blocked_reason=drill_protocol_blocked_reason,
+        drill_protocol_status_code=drill_protocol_status_code,
+        include_drill_protocol=include_drill_protocol,
     )
 
 
@@ -989,7 +1532,9 @@ __all__ = [
     "UNMEASURED_TEXT",
     "ReportPDFError",
     "build_report_sections",
+    "extract_pdf_text_lines",
     "format_value",
     "generate_report_pdf",
     "generate_report_pdf_from_file",
+    "render_sections_pdf",
 ]

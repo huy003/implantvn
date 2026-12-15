@@ -8,7 +8,7 @@ from __future__ import annotations
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .implant_edit import EditContext, EditPose, evaluate_pose, load_catalog_for_bundle
 from .real_unlock import PROVENANCE_LABEL_VI, constraints_from_approved
@@ -86,13 +86,90 @@ def _require_export(session: Any, actor: str, what: str) -> EditPose:
     return pose
 
 
-def build_real_report_sections(session: Any, pose: EditPose, report: Any, approved: Any) -> List[Dict[str, Any]]:
+def _validate_sequence_for_pose(pose: EditPose, sequence: Any) -> Optional[str]:
+    """Check detached ``DrillingSequence`` against *pose* (CBCT_LPS, mm). Return error or None."""
+    import numpy as np
+
+    from ivn.guide import GuideError
+    from ivn.report_data import build_drill_protocol_table
+
+    try:
+        build_drill_protocol_table(sequence)
+    except (GuideError, TypeError, ValueError) as exc:
+        return str(exc)
+    plan = sequence.plan
+    if (
+        abs(float(plan.diameter_mm) - float(pose.diameter_mm)) > 1e-9
+        or abs(float(plan.length_mm) - float(pose.length_mm)) > 1e-9
+    ):
+        return "Trình tự khoan không khớp kích thước implant (Ø/L)"
+    if not np.allclose(plan.platform_lps, pose.platform_lps, atol=1e-6, rtol=0.0):
+        return "Trình tự khoan không khớp tọa độ platform_lps"
+    if not np.allclose(plan.axis_lps, pose.axis_lps, atol=1e-7, rtol=0.0):
+        return "Trình tự khoan không khớp trục axis_lps"
+    if pose.catalog_ref is not None and plan.catalog_ref != pose.catalog_ref:
+        return "Trình tự khoan không khớp mã catalog_ref"
+    return None
+
+
+def build_real_report_sections(
+    session: Any,
+    pose: EditPose,
+    report: Any,
+    approved: Any,
+    *,
+    drilling_sequence: Any = None,
+    drill_protocol_blocked_reason: Optional[str] = None,
+    drill_protocol_status_code: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    from ivn.report_data import (
+        DRILL_CODE_INVALID_KIT,
+        DRILL_CODE_MISSING_KIT,
+        build_drill_protocol_section,
+    )
+
     from .real_unlock import price_list_status, real_catalog_status
 
     b = session.demo_bundle
     price, _ = price_list_status()
     cat_items, _ = real_catalog_status()
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if drilling_sequence is not None:
+        if drill_protocol_blocked_reason is not None or drill_protocol_status_code is not None:
+            drill_section = build_drill_protocol_section(
+                None,
+                blocked_reason=drill_protocol_blocked_reason or "Trạng thái bộ khoan mâu thuẫn.",
+                status_code=drill_protocol_status_code or DRILL_CODE_INVALID_KIT,
+                title="6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED)",
+                site_fdi=session.real_fdi_confirmed,
+            )
+        else:
+            err = _validate_sequence_for_pose(pose, drilling_sequence)
+            if err is not None:
+                drill_section = build_drill_protocol_section(
+                    None,
+                    blocked_reason=err,
+                    status_code=DRILL_CODE_INVALID_KIT,
+                    title="6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED)",
+                    site_fdi=session.real_fdi_confirmed,
+                )
+            else:
+                drill_section = build_drill_protocol_section(
+                    drilling_sequence,
+                    title="6. Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)",
+                    site_fdi=session.real_fdi_confirmed,
+                )
+    else:
+        drill_section = build_drill_protocol_section(
+            None,
+            blocked_reason=(
+                drill_protocol_blocked_reason
+                or "Chưa có bộ khoan (kit/catalog) hãng xác thực cho ca thật; không sinh bước khoan."
+            ),
+            status_code=drill_protocol_status_code or DRILL_CODE_MISSING_KIT,
+            title="6. Bảng trình tự mũi khoan phẫu thuật (BLOCKED)",
+            site_fdi=session.real_fdi_confirmed,
+        )
     sections: List[Dict[str, Any]] = [
         {"id": "header", "title": "1. Hồ sơ ca THẬT & nhãn sử dụng", "notes": [b.disclaimer_vi, RESEARCH_VI, PROVENANCE_LABEL_VI],
          "items": [{"label": "Mã hồ sơ", "value": b.case_id}, {"label": "Đường hàm", "value": b.pathway},
@@ -114,16 +191,29 @@ def build_real_report_sections(session: Any, pose: EditPose, report: Any, approv
         {"id": "cost", "title": "5. Chi phí", "notes": ["Không có bảng hạng mục cho ca thật: tổng chi phí = UNKNOWN."],
          "items": [{"label": "Bảng giá", "value": f"{price['version']} (hiệu lực {price['valid_from']}..{price['valid_to']})" if price else "UNKNOWN"}],
          "tables": []},
+        drill_section,
     ]
     return sections
 
 
-def export_real_report(session: Any, dest_dir: Path, actor: str) -> Path:
+def export_real_report(
+    session: Any,
+    dest_dir: Path,
+    actor: str,
+    *,
+    drilling_sequence: Any = None,
+) -> Path:
     pose = _require_export(session, actor, "báo cáo PDF")
     from ivn.report_pdf import render_sections_pdf
 
     ctx, _p, report = evaluate_current(session)
-    sections = build_real_report_sections(session, pose, report, session.approved_values())
+    sections = build_real_report_sections(
+        session,
+        pose,
+        report,
+        session.approved_values(),
+        drilling_sequence=drilling_sequence,
+    )
     return render_sections_pdf(sections, session.demo_bundle.case_id, Path(dest_dir) / f"report_{session.demo_bundle.case_key}_APPROVED_VALUES.pdf")
 
 

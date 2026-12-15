@@ -28,6 +28,12 @@ if TYPE_CHECKING:
     from ivn.drill_protocol import DrillingSequence
 
 UNMEASURED_TEXT = "không đo được"
+DRILL_STATUS_BLOCKED = "BLOCKED"
+DRILL_CODE_MISSING_KIT = "MISSING_KIT"
+DRILL_CODE_INVALID_KIT = "INVALID_KIT"
+DRILL_PROTOCOL_RESEARCH_LABEL = (
+    "ESTIMATED · RESEARCH ONLY · NGHIÊN CỨU – KHÔNG DÙNG LÂM SÀNG · Cần bác sĩ xác nhận"
+)
 
 #: Số chữ số thập phân hiển thị của khoảng cách (mm) và góc (độ); dữ liệu gốc không bị làm tròn.
 DISPLAY_DIGITS = 2
@@ -363,6 +369,179 @@ def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
     }
 
 
+def _is_simulated_kit(kit: Any) -> bool:
+    ver = str(getattr(kit, "catalog_version", "") or "").lower()
+    src = str(getattr(kit, "source", "") or "").lower()
+    return ver in ("simulation", "synthetic") or "mô phỏng" in src or "synthetic" in src
+
+
+def build_drill_protocol_section(
+    sequence: Optional[DrillingSequence] = None,
+    *,
+    blocked_reason: Optional[str] = None,
+    status_code: Optional[str] = None,
+    title: str = "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)",
+    section_id: str = "drill_protocol",
+    site_fdi: Any = None,
+) -> Dict[str, Any]:
+    """Build a read-only drill protocol section for K14/PDF reports.
+
+    Fail closed: when ``sequence`` is ``None``, emits a ``BLOCKED`` / ``MISSING_KIT``
+    section with zero drill rows and never fabricates steps or lengths.
+    """
+    from ivn.guide import GuideError
+
+    if sequence is not None:
+        if blocked_reason is not None or status_code is not None:
+            raise GuideError("Không thể đồng thời truyền trình tự khoan hợp lệ và trạng thái BLOCKED")
+        table = build_drill_protocol_table(sequence)
+        kit = sequence.kit
+        sleeve = sequence.sleeve
+        first = sequence.steps[0]
+        simulated = _is_simulated_kit(kit)
+        code = "SIMULATED_KIT" if simulated else sequence.status
+        state_text = (
+            f"{sequence.status} · Kit mô phỏng · RESEARCH ONLY · Cần bác sĩ xác nhận"
+            if simulated
+            else f"{sequence.status} · RESEARCH ONLY · Cần bác sĩ xác nhận"
+        )
+        notes = [DRILL_PROTOCOL_RESEARCH_LABEL]
+        if simulated:
+            notes.append(
+                f"Kit mô phỏng ({kit.source}) — KHÔNG phải trình tự hãng lâm sàng đã xác thực."
+            )
+        collar_summary = ", ".join(
+            f"B{s.step_index}: {s.collar_height_mm:.1f} mm" for s in sequence.steps
+        )
+        items = [
+            {"label": "Trạng thái bảng khoan", "value": state_text},
+            {"label": "Vị trí răng (FDI)", "value": _plain(site_fdi)},
+            {
+                "label": "Bộ khoan / nguồn",
+                "value": f"Kit {kit.kit_ref} · Phiên bản {kit.catalog_version} · Nguồn: {kit.source}",
+            },
+            {
+                "label": "Implant / Ống dẫn",
+                "value": (
+                    f"{kit.implant_ref} (Ø{_plain(sequence.plan.diameter_mm)} x "
+                    f"L{_plain(sequence.plan.length_mm)} mm) / Ống {kit.sleeve_ref}"
+                ),
+            },
+            {
+                "label": "Offset ống / Cao ống / Cao lip",
+                "value": (
+                    f"offset {sleeve.offset_mm:.2f} mm; cao ống {sleeve.height_mm:.2f} mm; "
+                    f"lip {sleeve.lip_height_mm:.2f} mm"
+                ),
+            },
+            {
+                "label": "Độ sâu danh định / tới chóp mũi",
+                "value": (
+                    f"{first.drill_stop_depth_mm:.1f} mm / {first.tip_depth_mm:.1f} mm "
+                    f"(đầu mũi {kit.drill_tip_length_mm:.2f} mm)"
+                ),
+            },
+            {"label": "Offset cữ khoan (chiều cao cữ)", "value": collar_summary},
+            {"label": "Số bước mũi khoan", "value": f"{len(sequence.steps)} bước"},
+        ]
+        return {
+            "id": section_id,
+            "title": title,
+            "status": sequence.status,
+            "status_code": code,
+            "blocked": False,
+            "blocked_reason": None,
+            "requires_doctor_confirmation": True,
+            "notes": notes,
+            "items": items,
+            "tables": [table],
+        }
+
+    code = (status_code or DRILL_CODE_MISSING_KIT).strip() or DRILL_CODE_MISSING_KIT
+    reason = (
+        blocked_reason.strip()
+        if isinstance(blocked_reason, str) and blocked_reason.strip()
+        else "Thiếu bộ khoan (kit/catalog) hợp lệ; không sinh bước khoan hoặc chiều dài mũi khoan."
+    )
+    return {
+        "id": section_id,
+        "title": title,
+        "status": DRILL_STATUS_BLOCKED,
+        "status_code": code,
+        "blocked": True,
+        "blocked_reason": reason,
+        "requires_doctor_confirmation": True,
+        "notes": [f"{DRILL_STATUS_BLOCKED} ({code}) — {reason}", DRILL_PROTOCOL_RESEARCH_LABEL],
+        "items": [
+            {"label": "Trạng thái bảng khoan", "value": f"{DRILL_STATUS_BLOCKED} ({code})"},
+            {"label": "Vị trí răng (FDI)", "value": _plain(site_fdi)},
+            {"label": "Lý do chặn", "value": reason},
+            {"label": "Số bước mũi khoan", "value": f"{DRILL_STATUS_BLOCKED} ({UNMEASURED_TEXT})"},
+        ],
+        "tables": [],
+    }
+
+
+def resolve_drill_protocol_section(
+    plan: Any = None,
+    sleeve: Any = None,
+    kit: Any = None,
+    catalog_review: Any = None,
+    *,
+    site_fdi: Any = None,
+    title: str = "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)",
+    section_id: str = "drill_protocol",
+) -> Dict[str, Any]:
+    """Resolve raw protocol inputs into a validated section or fail-closed ``BLOCKED`` section."""
+    from ivn.catalog import CatalogError
+    from ivn.drill_protocol import ProtocolKitSpec, build_drilling_sequence
+    from ivn.guide import GuideError
+
+    if kit is None:
+        return build_drill_protocol_section(
+            None,
+            blocked_reason="Thiếu dữ liệu bộ khoan (kit); không sinh bước khoan hoặc chiều dài mũi khoan.",
+            status_code=DRILL_CODE_MISSING_KIT,
+            title=title,
+            section_id=section_id,
+            site_fdi=site_fdi,
+        )
+    if plan is None or sleeve is None or catalog_review is None:
+        return build_drill_protocol_section(
+            None,
+            blocked_reason="Thiếu dữ liệu kế hoạch implant, ống dẫn hoặc đối chiếu catalog.",
+            status_code=DRILL_CODE_MISSING_KIT,
+            title=title,
+            section_id=section_id,
+            site_fdi=site_fdi,
+        )
+    try:
+        sequence = build_drilling_sequence(plan, sleeve, kit, catalog_review)
+    except (GuideError, CatalogError, TypeError, ValueError) as exc:
+        missing_parts = (
+            not isinstance(kit, ProtocolKitSpec)
+            or not getattr(kit, "drills", ())
+            or getattr(kit, "available_drill_lengths_mm", None) is None
+            or getattr(kit, "drill_stop", None) is None
+            or getattr(kit, "source", None) is None
+        )
+        code = DRILL_CODE_MISSING_KIT if missing_parts else DRILL_CODE_INVALID_KIT
+        return build_drill_protocol_section(
+            None,
+            blocked_reason=str(exc),
+            status_code=code,
+            title=title,
+            section_id=section_id,
+            site_fdi=site_fdi,
+        )
+    return build_drill_protocol_section(
+        sequence,
+        title=title,
+        section_id=section_id,
+        site_fdi=site_fdi,
+    )
+
+
 def _site_protocol_table(sites: List[Dict[str, Any]], sequence: DrillingSequence) -> Dict[str, Any]:
     from ivn.guide import GuideError
 
@@ -640,20 +819,49 @@ def verification_lines(case: Dict[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------------
 # Dựng mục báo cáo (cùng cấu trúc dict với report_pdf)
 # ---------------------------------------------------------------------------
-def build_k14_sections(case: Dict[str, Any], *,
-                       drilling_sequence: Optional[DrillingSequence] = None) -> List[Dict[str, Any]]:
-    """Ba mục K14 từ case đã validate. Bảng khoan nháp tùy chọn không ghi vào hồ sơ."""
+def build_k14_sections(
+    case: Dict[str, Any],
+    *,
+    drilling_sequence: Optional[DrillingSequence] = None,
+    drill_protocol_blocked_reason: Optional[str] = None,
+    drill_protocol_status_code: Optional[str] = None,
+    include_drill_protocol_section: bool = False,
+) -> List[Dict[str, Any]]:
+    """Ba mục K14 từ case đã validate, kèm mục/bảng trình tự khoan nháp tùy chọn (chỉ đọc)."""
     sites = collect_sites(case)
     constraints, _bad = collect_constraints(case)
+    want_drill_section = (
+        include_drill_protocol_section
+        or drill_protocol_blocked_reason is not None
+        or drill_protocol_status_code is not None
+    )
 
     tables_sites = [t for t in (build_implant_table(sites), build_drilling_table(sites), build_distance_table(sites, constraints),
                                 build_pair_table(sites, constraints), build_constraint_table(constraints)) if t]
+    drill_section: Optional[Dict[str, Any]] = None
     if drilling_sequence is not None:
+        if drill_protocol_blocked_reason is not None or drill_protocol_status_code is not None:
+            from ivn.guide import GuideError
+
+            raise GuideError("Không thể đồng thời truyền trình tự khoan hợp lệ và trạng thái BLOCKED")
         if case.get("coordinate_frame") != "CBCT_LPS":
             from ivn.guide import GuideError
 
             raise GuideError("Bảng khoan cần hồ sơ CBCT_LPS")
-        tables_sites.append(_site_protocol_table(sites, drilling_sequence))
+        table = _site_protocol_table(sites, drilling_sequence)
+        if want_drill_section:
+            site_fdi = sites[0].get("fdi") if len(sites) == 1 else case.get("site_fdi")
+            drill_section = build_drill_protocol_section(drilling_sequence, site_fdi=site_fdi)
+        else:
+            tables_sites.append(table)
+    elif want_drill_section:
+        site_fdi = sites[0].get("fdi") if len(sites) == 1 else case.get("site_fdi")
+        drill_section = build_drill_protocol_section(
+            None,
+            blocked_reason=drill_protocol_blocked_reason,
+            status_code=drill_protocol_status_code,
+            site_fdi=site_fdi,
+        )
     items_sites: List[Dict[str, str]] = []
     if not sites:
         items_sites.append({"label": "Vị trí implant", "value": UNMEASURED_TEXT})
@@ -670,7 +878,7 @@ def build_k14_sections(case: Dict[str, Any], *,
     limit_notes = ["Mức kiểm chứng: " + " ".join(verification_lines(case))]
     limit_notes += ["[%s | %s] %s" % (lim["id"], lim["ref"], lim["text"]) for lim in limits]
 
-    return [
+    sections: List[Dict[str, Any]] = [
         {"id": "implant_sites", "title": "Bảng implant theo vị trí & khoảng cách an toàn",
          "notes": [], "items": items_sites, "tables": tables_sites},
         {"id": "safety_warnings", "title": "Cảnh báo an toàn", "notes": warn_notes,
@@ -678,11 +886,16 @@ def build_k14_sections(case: Dict[str, Any], *,
         {"id": "limitations", "title": "Giới hạn & mức kiểm chứng", "notes": limit_notes,
          "items": [], "tables": []},
     ]
+    if drill_section is not None:
+        sections.insert(1, drill_section)
+    return sections
 
 
 __all__ = [
-    "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE", "LEVEL_VIOLATION",
-    "LEVEL_WARNING", "UNMEASURED_TEXT", "applicable_limitations", "axis_tilt_deg", "build_k14_sections",
-    "build_drill_protocol_table", "build_warnings", "ceil_str", "collect_constraints", "collect_sites",
-    "floor_str", "verification_lines",
+    "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "DRILL_CODE_INVALID_KIT", "DRILL_CODE_MISSING_KIT",
+    "DRILL_PROTOCOL_RESEARCH_LABEL", "DRILL_STATUS_BLOCKED", "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE",
+    "LEVEL_VIOLATION", "LEVEL_WARNING", "UNMEASURED_TEXT", "applicable_limitations", "axis_tilt_deg",
+    "build_drill_protocol_section", "build_drill_protocol_table", "build_k14_sections", "build_warnings",
+    "ceil_str", "collect_constraints", "collect_sites", "floor_str", "resolve_drill_protocol_section",
+    "verification_lines",
 ]
