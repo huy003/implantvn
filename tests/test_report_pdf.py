@@ -799,6 +799,10 @@ def test_long_option_codes_and_numbers_never_split_in_pdf(tmp_path: Path):
     case["decision"]["presented"] = list(option_codes)
     case["decision"]["selected_option_id"] = option_codes[0]
     case["cost"]["option_id"] = option_codes[0]
+    case["implant"]["catalog_ref"] = "SYNTH-4.0x3.5"
+    case["implant"]["diameter_mm"] = 4.0
+    case["implant"]["length_mm"] = 3.5
+    case["implant"]["apex_lps"] = [0.0, 0.0, -24.5]
 
     pdf_path = generate_report_pdf(
         case,

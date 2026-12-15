@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import tempfile
 import textwrap
+import unicodedata
+import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from ivn.bone_quality import (
     FIXED_INDICATORS,
@@ -29,7 +32,7 @@ from ivn.bone_quality import (
     reject_quantitative_density,
 )
 from ivn.report_data import UNMEASURED_TEXT as _UNMEASURED, build_k14_sections
-from ivn.report_guard import guard as report_guard
+from ivn.report_guard import allowed_values as _allowed_case_values, guard as report_guard
 from ivn.schema_validate import (
     SchemaValidationError,
     validate_case,
@@ -171,10 +174,15 @@ def _build_header_section(case_data: dict[str, Any]) -> dict[str, Any]:
             "value": format_value(qc.get("risk_structures_reviewed")),
         },
     ]
+    notes = [REPORT_DISCLAIMER]
+    if case_data.get("review_status") != "approved":
+        notes.append(
+            "BẢN NHÁP — CHƯA DUYỆT LÂM SÀNG (chỉ phục vụ nghiên cứu, cần bác sĩ xác nhận trước khi sử dụng)."
+        )
     return {
         "id": "header",
         "title": "1. Hồ sơ ca & Cảnh báo sử dụng",
-        "notes": [REPORT_DISCLAIMER],
+        "notes": notes,
         "items": items,
         "tables": [],
     }
@@ -511,10 +519,64 @@ def _build_decision_cost_section(case_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_PREFIXED_NUM_RE = re.compile(
+    r"(?:Ø|ø|\u2300|Φ|φ|[A-Za-zÀ-ỹ]+)(\d{1,3}(?:[.\s]\d{3})+|\d+(?:[.,]\d+)?)(?:mm³|mm3|mm|cm³|cm3|%|đ)?(?![0-9])"
+)
+_UNIT_EXPONENT_TOKENS = frozenset({"mm2", "mm3", "cm2", "cm3"})
+
+
+def _allowed_case_strings(case_data: dict[str, Any]) -> list[str]:
+    found: set[str] = set()
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, str):
+            tok = unicodedata.normalize("NFC", obj).strip()
+            if tok and any(ch.isdigit() for ch in tok):
+                found.add(tok)
+        elif isinstance(obj, dict):
+            for val in obj.values():
+                _walk(val)
+        elif isinstance(obj, (list, tuple)):
+            for val in obj:
+                _walk(val)
+
+    _walk(case_data)
+    return sorted(found, key=len, reverse=True)
+
+
+def _check_prefixed_numbers(text: str, case_data: dict[str, Any]) -> list[str]:
+    """Catch fabricated clinical numbers glued after prefixes like ``Ø987.65.``, ``Ø987.65mm``, ``R99,``, ``FDI99.``."""
+    cleaned = unicodedata.normalize("NFC", text)
+    for known in _allowed_case_strings(case_data):
+        if known in cleaned:
+            cleaned = cleaned.replace(known, " ")
+    allowed = _allowed_case_values(case_data)
+    bad: list[str] = []
+    for match in _PREFIXED_NUM_RE.finditer(cleaned):
+        full = match.group(0)
+        if full.lower() in _UNIT_EXPONENT_TOKENS:
+            continue
+        tok = match.group(1)
+        try:
+            if re.fullmatch(r"\d{1,3}(?:[.\s]\d{3})+", tok):
+                val = float(re.sub(r"[.\s]", "", tok))
+            else:
+                val = float(tok.replace(",", "."))
+        except ValueError:
+            bad.append(full)
+            continue
+        if round(val, 2) not in allowed:
+            bad.append(full)
+    return bad
+
+
 def _guard_narrative(narrative_text: str, case_data: dict[str, Any]) -> tuple[str, bool, list[str]]:
     safe_text, flagged = report_guard(narrative_text, case_data, fallback=SAFE_NARRATIVE_FALLBACK)
     if flagged:
         return safe_text, True, flagged
+    prefixed_bad = _check_prefixed_numbers(safe_text, case_data)
+    if prefixed_bad:
+        return SAFE_NARRATIVE_FALLBACK, True, prefixed_bad
     try:
         reject_quantitative_density(safe_text)
     except BoneQualityError as exc:
@@ -527,6 +589,11 @@ def build_report_sections(
     *,
     require_approved: bool = False,
     narrative_text: str | None = None,
+    drilling_sequence: Any = None,
+    drill_protocol_blocked_reason: str | None = None,
+    drill_protocol_status_code: str | None = None,
+    include_drill_protocol: bool = False,
+    knowledge_base_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Xác thực ``case_data`` và dựng các mục báo cáo tiếng Việt chuẩn hóa.
 
@@ -547,13 +614,39 @@ def build_report_sections(
     if narrative_text is not None and not isinstance(narrative_text, str):
         raise ReportPDFError("narrative_text phải là chuỗi hoặc None")
 
+    want_drill = (
+        drilling_sequence is not None
+        or drill_protocol_blocked_reason is not None
+        or drill_protocol_status_code is not None
+        or include_drill_protocol
+    )
+    from ivn.guide import GuideError
+
+    if want_drill:
+        try:
+            k14_sections = build_k14_sections(
+                case_data,
+                drilling_sequence=drilling_sequence,
+                drill_protocol_blocked_reason=drill_protocol_blocked_reason,
+                drill_protocol_status_code=drill_protocol_status_code,
+                include_drill_protocol_section=True,
+                knowledge_base_path=knowledge_base_path,
+            )
+        except GuideError as exc:
+            raise ReportPDFError(f"Bảng trình tự khoan không hợp lệ: {exc}") from exc
+    else:
+        try:
+            k14_sections = build_k14_sections(case_data, knowledge_base_path=knowledge_base_path)
+        except GuideError as exc:
+            raise ReportPDFError(f"Hồ sơ báo cáo không nhất quán: {exc}") from exc
+
     sections: list[dict[str, Any]] = [
         _build_header_section(case_data),
         _build_measurements_section(case_data),
         _build_bone_quality_section(case_data),
         _build_implant_augmentation_section(case_data),
         _build_decision_cost_section(case_data),
-        *build_k14_sections(case_data),
+        *k14_sections,
     ]
 
     if narrative_text is not None and narrative_text.strip():
@@ -581,6 +674,165 @@ def _wrap_preserving_tokens(text: str, width: int) -> list[str]:
     )
 
 
+def _wrap_with_hard_limit(text: str, width: int, hard_max: int) -> list[str]:
+    """Preserve normal tokens up to *hard_max*, splitting only unbroken runs that would overflow."""
+    cap = max(1, hard_max)
+    raw_lines = _wrap_preserving_tokens(text, width=min(max(1, width), cap))
+    if not raw_lines:
+        return []
+    out: list[str] = []
+    for line in raw_lines:
+        if len(line) <= cap:
+            out.append(line)
+        else:
+            for start in range(0, len(line), cap):
+                out.append(line[start : start + cap])
+    return out
+
+
+def _char_em_width(ch: str) -> float:
+    """Conservative DejaVu Sans em-width estimate per glyph to prevent inter-column bleed."""
+    if ch == "W":
+        return 1.02
+    if ch == "m":
+        return 1.00
+    if ch in "M@%":
+        return 0.92
+    if ch in "wØø":
+        return 0.85
+    if ch in "iIl|.,:;!'` ":
+        return 0.36
+    if ch in "_-/":
+        return 0.52
+    if ch.isupper():
+        return 0.76
+    return 0.64
+
+
+def _approx_em_width(line: str) -> float:
+    return sum(_char_em_width(ch) for ch in line)
+
+
+_ATOMIC_SEGMENT_RE = re.compile(
+    r"\d{1,3}(?:\.\d{3})+|\d+(?:[.,]\d+)?|__|[/_:-]|[^\d/_:-]+"
+)
+
+
+def _split_token_by_em(token: str, max_em: float) -> list[str]:
+    """Split an overlong unbroken token to fit *max_em* without ever splitting inside numeric literals."""
+    cap = max(1.05, max_em)
+    if _approx_em_width(token) <= cap:
+        return [token]
+    raw_atoms = _ATOMIC_SEGMENT_RE.findall(token) or [token]
+    atoms: list[str] = []
+    for atom in raw_atoms:
+        if any(ch.isdigit() for ch in atom) or _approx_em_width(atom) <= cap:
+            atoms.append(atom)
+        else:
+            # Break long non-numeric runs (e.g. 'W'*180) character-by-character within cap.
+            cur_chars: list[str] = []
+            cur_w = 0.0
+            for ch in atom:
+                cw = _char_em_width(ch)
+                if cur_chars and cur_w + cw > cap:
+                    atoms.append("".join(cur_chars))
+                    cur_chars = [ch]
+                    cur_w = cw
+                else:
+                    cur_chars.append(ch)
+                    cur_w += cw
+            if cur_chars:
+                atoms.append("".join(cur_chars))
+
+    parts: list[str] = []
+    cur: list[str] = []
+    cur_em = 0.0
+    for atom in atoms:
+        w = _approx_em_width(atom)
+        if cur and cur_em + w > cap:
+            parts.append("".join(cur))
+            cur = [atom]
+            cur_em = w
+        else:
+            cur.append(atom)
+            cur_em += w
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
+def _wrap_to_em_budget(text: str, target_em: float, max_em: float) -> list[str]:
+    """Wrap at whitespace up to *target_em*, splitting unbroken tokens only when exceeding *max_em*."""
+    norm = unicodedata.normalize("NFC", text).strip()
+    if not norm:
+        return []
+    soft_cap = max(1.05, min(target_em, max_em))
+    hard_cap = max(1.05, max_em)
+    out: list[str] = []
+    space_em = _char_em_width(" ")
+    for paragraph in norm.splitlines() or [norm]:
+        words = paragraph.split()
+        if not words:
+            continue
+        cur_words: list[str] = []
+        cur_em = 0.0
+        for word in words:
+            pieces = _split_token_by_em(word, hard_cap)
+            for piece in pieces:
+                pem = _approx_em_width(piece)
+                if not cur_words:
+                    cur_words = [piece]
+                    cur_em = pem
+                elif cur_em + space_em + pem <= soft_cap:
+                    cur_words.append(piece)
+                    cur_em += space_em + pem
+                else:
+                    out.append(" ".join(cur_words))
+                    cur_words = [piece]
+                    cur_em = pem
+        if cur_words:
+            out.append(" ".join(cur_words))
+    return out
+
+
+def _rebalance_col_widths(col_widths: list[float], rows: list[list[str]]) -> list[float]:
+    """Borrow width from a wide prose column (>= 0.45) when a narrow column holds long structured IDs."""
+    widths = [float(w) for w in col_widths]
+    if not widths or not rows:
+        return widths
+    wide_idx = max(range(len(widths)), key=lambda i: widths[i])
+    if widths[wide_idx] < 0.45:
+        return widths
+    page_content_pt = _CONTENT_WIDTH * _PAGE_WIDTH_IN * 72.0
+    for col_idx in range(len(widths)):
+        if col_idx == wide_idx or widths[col_idx] >= 0.24:
+            continue
+        need_em = 0.0
+        for row in rows:
+            if col_idx >= len(row):
+                continue
+            for tok in str(row[col_idx]).split():
+                if len(tok) <= 48 and any(c.isalpha() for c in tok) and any(c.isdigit() for c in tok):
+                    need_em = max(need_em, _approx_em_width(tok))
+        if need_em <= 0.0:
+            continue
+        cur_cap_em = max(
+            1.0,
+            ((widths[col_idx] * _CONTENT_WIDTH - 0.010) * _PAGE_WIDTH_IN * 72.0 * 0.94) / 4.5,
+        )
+        if need_em <= cur_cap_em:
+            continue
+        needed_pt = (need_em * 4.5) / 0.94 + 0.010 * _PAGE_WIDTH_IN * 72.0
+        target_frac = min(0.26, needed_pt / page_content_pt + 0.01)
+        delta = max(0.0, target_frac - widths[col_idx])
+        spare = max(0.0, widths[wide_idx] - 0.36)
+        shift = min(delta, spare)
+        if shift > 0.0:
+            widths[col_idx] += shift
+            widths[wide_idx] -= shift
+    return widths
+
+
 def _fit_line_fontsize(
     lines: list[str],
     avail_axes_width: float,
@@ -588,11 +840,11 @@ def _fit_line_fontsize(
     min_fontsize: float = 4.5,
 ) -> float:
     """Co nhẹ cỡ chữ khi một mã dài nguyên vẹn vượt quá bề rộng ô."""
-    max_len = max((len(line) for line in lines), default=0)
-    if max_len <= 0:
+    max_em = max((_approx_em_width(line) for line in lines), default=0.0)
+    if max_em <= 0.0:
         return base_fontsize
     avail_pt = max(12.0, avail_axes_width * _PAGE_WIDTH_IN * 72.0)
-    needed_pt = max_len * 0.63 * base_fontsize
+    needed_pt = max_em * base_fontsize
     if needed_pt <= avail_pt:
         return base_fontsize
     return max(min_fontsize, round(base_fontsize * (avail_pt / needed_pt), 2))
@@ -708,7 +960,8 @@ class _PDFPageBuilder:
         self.y -= 0.032
 
     def draw_note_box(self, text: str) -> None:
-        wrapped = _wrap_preserving_tokens(text, width=92) or [""]
+        avail_pt = (_CONTENT_WIDTH - 0.020) * _PAGE_WIDTH_IN * 72.0
+        wrapped = _wrap_to_em_budget(text, target_em=avail_pt / 8.0, max_em=(avail_pt * 0.94) / 5.0) or [""]
         line_h = 0.0155
         box_h = len(wrapped) * line_h + 0.010
         self._ensure_space(box_h + 0.006)
@@ -737,7 +990,8 @@ class _PDFPageBuilder:
         self.y -= box_h + 0.008
 
     def draw_kv_item(self, label: str, value: str) -> None:
-        wrapped = _wrap_preserving_tokens(value, width=62) or [UNMEASURED_TEXT]
+        avail_pt = (_CONTENT_WIDTH - 0.315) * _PAGE_WIDTH_IN * 72.0
+        wrapped = _wrap_to_em_budget(value, target_em=avail_pt / 8.0, max_em=(avail_pt * 0.94) / 5.0) or [UNMEASURED_TEXT]
         line_h = 0.015
         needed = len(wrapped) * line_h + 0.003
         self._ensure_space(needed)
@@ -766,26 +1020,40 @@ class _PDFPageBuilder:
         self.y -= needed
 
     def draw_table(self, table: dict[str, Any]) -> None:
-        title = table["title"]
+        title = str(table["title"])
         headers: list[str] = table["headers"]
-        col_widths: list[float] = table["col_widths"]
         rows: list[list[str]] = table["rows"]
+        col_widths: list[float] = _rebalance_col_widths(table["col_widths"], rows)
 
-        self._ensure_space(0.055)
-        self.ax.text(
-            _MARGIN_LEFT + 0.005,
-            self.y - 0.008,
-            title,
-            fontproperties=self.font_bold,
-            fontsize=8.3,
-            color="#334155",
-            va="center",
-        )
-        self.y -= 0.018
+        title_lines = _wrap_with_hard_limit(title, width=90, hard_max=110) or [""]
+        title_line_h = 0.015
+        title_h = len(title_lines) * title_line_h + 0.004
+        self._ensure_space(title_h + 0.042)
+        title_fontsize = _fit_line_fontsize(title_lines, _CONTENT_WIDTH - 0.010, 8.3, min_fontsize=5.5)
+        cur_y = self.y - 0.008
+        for line in title_lines:
+            self.ax.text(
+                _MARGIN_LEFT + 0.005,
+                cur_y,
+                line,
+                fontproperties=self.font_bold,
+                fontsize=title_fontsize,
+                color="#334155",
+                va="center",
+            )
+            cur_y -= title_line_h
+        self.y -= title_h
 
         self._draw_table_row(headers, col_widths, is_header=True)
+        repeat_header = (headers, col_widths) if headers else None
         for idx, row in enumerate(rows):
-            self._draw_table_row(row, col_widths, is_header=False, shaded=(idx % 2 == 1))
+            self._draw_table_row(
+                row,
+                col_widths,
+                is_header=False,
+                shaded=(idx % 2 == 1),
+                repeat_header=repeat_header,
+            )
         self.y -= 0.008
 
     def _draw_table_row(
@@ -795,19 +1063,27 @@ class _PDFPageBuilder:
         *,
         is_header: bool,
         shaded: bool = False,
+        repeat_header: tuple[list[str], list[float]] | None = None,
     ) -> None:
         wrapped_cells: list[list[str]] = []
         max_lines = 1
+        safety = 0.88 if is_header else 0.94
         for cell_text, frac in zip(cells, col_widths):
-            max_chars = max(8, int(frac * 95))
-            lines = _wrap_preserving_tokens(str(cell_text), width=max_chars) or [""]
+            w = _CONTENT_WIDTH * frac
+            avail_pt = max(12.0, (w - 0.010) * _PAGE_WIDTH_IN * 72.0)
+            target_em = (avail_pt * safety) / 7.3
+            max_em = (avail_pt * safety) / 4.5
+            lines = _wrap_to_em_budget(str(cell_text), target_em=target_em, max_em=max_em) or [""]
             wrapped_cells.append(lines)
             if len(lines) > max_lines:
                 max_lines = len(lines)
 
         line_h = 0.0135
         row_h = max_lines * line_h + 0.008
-        self._ensure_space(row_h + 0.002)
+        if self.y - (row_h + 0.002) < _BOTTOM_LIMIT_Y:
+            self._new_page(is_first=False)
+            if not is_header and repeat_header is not None:
+                self._draw_table_row(repeat_header[0], repeat_header[1], is_header=True)
 
         bg_color = "#CBD5E1" if is_header else ("#F8FAFC" if shaded else "#FFFFFF")
         font_prop = self.font_bold if is_header else self.font_regular
@@ -871,12 +1147,713 @@ class _PDFPageBuilder:
             )
 
 
+# Standard 14 Symbol font code points for mathematical/clinical operators (visual + ToUnicode exact).
+_SYMBOL_FONT_CODES: dict[str, int] = {
+    "\u2264": 0xA3,  # ≤ lessequal
+    "\u2265": 0xB3,  # ≥ greaterequal
+    "\u2260": 0xB9,  # ≠ notequal
+    "\u2248": 0xBB,  # ≈ approxequal
+    "\u221e": 0xA5,  # ∞ infinity
+    "\u2192": 0xAE,  # → arrowright
+    "\u2190": 0xAC,  # ← arrowleft
+    "\u00b5": 0x6D,  # µ mu
+}
+
+_WINANSI_CIRCUMFLEX_GLYPH: dict[str, str] = {
+    "A": "Acircumflex",
+    "E": "Ecircumflex",
+    "O": "Ocircumflex",
+    "a": "acircumflex",
+    "e": "ecircumflex",
+    "o": "ocircumflex",
+}
+
+_VIET_COMBINING_NAMES: dict[int, str] = {
+    0x0300: "grave",
+    0x0301: "acute",
+    0x0302: "circumflex",
+    0x0303: "tilde",
+    0x0306: "breve",
+    0x0309: "hook",
+    0x031B: "horn",
+    0x0323: "dot_below",
+}
+
+
+def _winansi_byte(ch: str) -> int | None:
+    if len(ch) != 1:
+        return None
+    cp = ord(ch)
+    if 0x20 <= cp <= 0x7E:
+        return cp
+    try:
+        raw = ch.encode("cp1252")
+    except UnicodeEncodeError:
+        return None
+    if len(raw) == 1 and raw[0] >= 0x80 and raw[0] not in (0x81, 0x8D, 0x8F, 0x90, 0x9D):
+        return raw[0]
+    return None
+
+
+def _vietnamese_overlay_spec(ch: str) -> tuple[str, tuple[str, ...], bool] | None:
+    """Return ``(ps_base_glyph_name, vector_marks, is_upper)`` for non-WinAnsi Vietnamese chars."""
+    if ch == "\u0110":
+        return ("D", ("bar",), True)
+    if ch == "\u0111":
+        return ("d", ("bar",), False)
+    nfd = unicodedata.normalize("NFD", ch)
+    if len(nfd) < 2:
+        return None
+    base = nfd[0]
+    if base not in "AEIOUYaeiouy":
+        return None
+    marks: list[str] = []
+    for comb in nfd[1:]:
+        name = _VIET_COMBINING_NAMES.get(ord(comb))
+        if name is None:
+            return None
+        marks.append(name)
+    is_upper = base.isupper()
+    if "circumflex" in marks and base in _WINANSI_CIRCUMFLEX_GLYPH:
+        glyph = _WINANSI_CIRCUMFLEX_GLYPH[base]
+        rem = tuple(m for m in marks if m != "circumflex")
+        return (glyph, rem, is_upper)
+    return (base, tuple(marks), is_upper)
+
+
+def _normalize_fallback_text(text: str) -> str:
+    """Normalize to NFC, keep all WinAnsi/Symbol/Vietnamese chars intact, and escape unsupported codepoints."""
+    out: list[str] = []
+    for ch in unicodedata.normalize("NFC", text):
+        if ch in ("\t", "\r", "\n"):
+            out.append(" ")
+        elif _winansi_byte(ch) is not None or ch in _SYMBOL_FONT_CODES or _vietnamese_overlay_spec(ch) is not None:
+            out.append(ch)
+        else:
+            out.append(f"[U+{ord(ch):04X}]")
+    return "".join(out)
+
+
+def _vector_diacritic_ops(
+    cx: float,
+    by: float,
+    size: float,
+    marks: tuple[str, ...],
+    *,
+    is_upper: bool,
+    has_circumflex: bool,
+) -> list[str]:
+    """Emit crisp PDF vector strokes for Vietnamese diacritics on a 0.6*size Courier cell."""
+    if not marks:
+        return []
+    lw = max(0.45, size * 0.075)
+    top = by + (0.62 * size if is_upper else 0.48 * size)
+    mid_x = cx + 0.30 * size
+    stacked = has_circumflex or ("breve" in marks)
+    ops: list[str] = [f"q {lw:.2f} w 1 J 1 j 0 0 0 RG 0 0 0 rg"]
+    for mark in marks:
+        if mark == "bar":
+            if is_upper:
+                ops.append(f"{cx + 0.04 * size:.2f} {by + 0.31 * size:.2f} m {cx + 0.34 * size:.2f} {by + 0.31 * size:.2f} l S")
+            else:
+                ops.append(f"{cx + 0.24 * size:.2f} {by + 0.50 * size:.2f} m {cx + 0.54 * size:.2f} {by + 0.50 * size:.2f} l S")
+        elif mark == "horn":
+            ops.append(
+                f"{cx + 0.44 * size:.2f} {top - 0.06 * size:.2f} m "
+                f"{cx + 0.56 * size:.2f} {top + 0.03 * size:.2f} l "
+                f"{cx + 0.53 * size:.2f} {top + 0.12 * size:.2f} l "
+                f"{cx + 0.47 * size:.2f} {top + 0.09 * size:.2f} l S"
+            )
+        elif mark == "breve":
+            ops.append(
+                f"{mid_x - 0.12 * size:.2f} {top + 0.14 * size:.2f} m "
+                f"{mid_x:.2f} {top + 0.05 * size:.2f} l "
+                f"{mid_x + 0.12 * size:.2f} {top + 0.14 * size:.2f} l S"
+            )
+        elif mark == "acute":
+            y0 = top + (0.16 if stacked else 0.05) * size
+            x0 = mid_x + (0.05 if stacked else -0.02) * size
+            ops.append(f"{x0:.2f} {y0:.2f} m {x0 + 0.13 * size:.2f} {y0 + 0.13 * size:.2f} l S")
+        elif mark == "grave":
+            y0 = top + (0.16 if stacked else 0.05) * size
+            x0 = mid_x - (0.05 if stacked else -0.02) * size
+            ops.append(f"{x0 - 0.13 * size:.2f} {y0 + 0.13 * size:.2f} m {x0:.2f} {y0:.2f} l S")
+        elif mark == "hook":
+            dy = 0.12 * size if stacked else 0.0
+            ops.append(
+                f"{mid_x - 0.06 * size:.2f} {top + 0.21 * size + dy:.2f} m "
+                f"{mid_x + 0.06 * size:.2f} {top + 0.23 * size + dy:.2f} l "
+                f"{mid_x + 0.06 * size:.2f} {top + 0.14 * size + dy:.2f} l "
+                f"{mid_x:.2f} {top + 0.09 * size + dy:.2f} l S"
+            )
+        elif mark == "tilde":
+            dy = 0.11 * size if stacked else 0.0
+            ops.append(
+                f"{mid_x - 0.13 * size:.2f} {top + 0.11 * size + dy:.2f} m "
+                f"{mid_x - 0.04 * size:.2f} {top + 0.18 * size + dy:.2f} l "
+                f"{mid_x + 0.04 * size:.2f} {top + 0.10 * size + dy:.2f} l "
+                f"{mid_x + 0.13 * size:.2f} {top + 0.17 * size + dy:.2f} l S"
+            )
+        elif mark == "dot_below":
+            d = max(0.85, 0.10 * size)
+            ops.append(f"{mid_x - 0.5 * d:.2f} {by - 0.17 * size:.2f} {d:.2f} {d:.2f} re f")
+    ops.append("Q")
+    return ops
+
+
+def _utf16be_hex(ch: str) -> str:
+    return ch.encode("utf-16-be").hex().upper()
+
+
+def _build_tounicode_cmap_1byte(code_to_char: dict[int, str]) -> bytes:
+    entries = sorted(code_to_char.items())
+    parts = [
+        "/CIDInit /ProcSet findresource begin\n"
+        "12 dict begin\n"
+        "begincmap\n"
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /IVN-Fallback-UCS def\n"
+        "/CMapType 2 def\n"
+        "1 begincodespacerange\n"
+        "<00> <FF>\n"
+        "endcodespacerange\n"
+    ]
+    for start in range(0, len(entries), 100):
+        chunk = entries[start : start + 100]
+        parts.append(f"{len(chunk)} beginbfchar\n")
+        for code, ch in chunk:
+            parts.append(f"<{code:02X}> <{_utf16be_hex(ch)}>\n")
+        parts.append("endbfchar\n")
+    parts.append(
+        "endcmap\n"
+        "CMapName currentdict /CMap defineresource pop\n"
+        "end\n"
+        "end\n"
+    )
+    return "".join(parts).encode("ascii")
+
+
+def _render_sections_pdf_pure_python(
+    sections: list[dict[str, Any]],
+    case_id: str,
+    target: Path,
+) -> Path:
+    """Pure-Python PDF 1.4 fallback for draft reports when matplotlib & Qt are unavailable.
+
+    Uses Standard-14 Courier (native WinAnsiEncoding for ASCII, ``Ø``, ``–``, ``×``, ``·``,
+    and Latin-1 accents), Standard-14 Symbol (true ``≤``, ``≥``, ``≠`` glyphs), and crisp
+    vector diacritic overlays for non-WinAnsi Vietnamese characters so visual rendering and
+    ``/ToUnicode`` text extraction match strictly within A4 page bounds.
+    """
+    page_w = 595.28
+    page_h = 841.89
+    margin_x = 34.0
+    usable_w = page_w - 2.0 * margin_x
+    top_y = page_h - 42.0
+    bottom_y = 46.0
+
+    def _max_chars_for(size: float) -> int:
+        return max(20, int(usable_w // (0.60 * size)) - 2)
+
+    def _fit_lines(raw_text: str, size: float) -> list[str]:
+        norm = _normalize_fallback_text(raw_text)
+        cap = _max_chars_for(size)
+        return _wrap_with_hard_limit(norm, width=cap, hard_max=cap) or [""]
+
+    # Build paginated items; tables carry repeating header_lines across page breaks.
+    pages: list[list[tuple[str, bool, float, float]]] = []
+    cur_page: list[tuple[str, bool, float, float]] = []
+    y = top_y
+
+    def _emit_line(text: str, is_bold: bool, size: float) -> None:
+        nonlocal cur_page, y
+        step = size + 3.6 if text else size
+        if y - step < bottom_y and cur_page:
+            pages.append(cur_page)
+            cur_page = []
+            y = top_y
+        if text:
+            cur_page.append((text, is_bold, size, y))
+        y -= step
+
+    def _emit_table_row(row_lines: list[tuple[str, bool, float]], header_lines: list[tuple[str, bool, float]]) -> None:
+        nonlocal cur_page, y
+        needed = sum(s + 3.6 for _t, _b, s in row_lines)
+        if y - needed < bottom_y and cur_page:
+            pages.append(cur_page)
+            cur_page = []
+            y = top_y
+            for h_text, h_bold, h_size in header_lines:
+                _emit_line(h_text, h_bold, h_size)
+        for r_text, r_bold, r_size in row_lines:
+            _emit_line(r_text, r_bold, r_size)
+
+    for text, is_bold, size in (
+        ("HỒ SƠ CA IMPLANTVN — BÁO CÁO HỖ TRỢ QUYẾT ĐỊNH", True, 10.5),
+        (REPORT_DISCLAIMER, False, 8.0),
+        (f"Mã hồ sơ: {case_id}", True, 8.5),
+    ):
+        for ln in _fit_lines(text, size):
+            _emit_line(ln, is_bold, size)
+    _emit_line("", False, 6.0)
+
+    for section in sections:
+        for ln in _fit_lines(str(section["title"]), 9.5):
+            _emit_line(ln, True, 9.5)
+        for note in section.get("notes", ()):
+            for ln in _fit_lines(f"[!] {note}", 8.0):
+                _emit_line(ln, False, 8.0)
+        for item in section.get("items", ()):
+            for ln in _fit_lines(f"{item['label']}: {item['value']}", 8.0):
+                _emit_line(ln, False, 8.0)
+        for table in section.get("tables", ()):
+            t_title = str(table.get("title") or "")
+            if t_title:
+                for ln in _fit_lines(t_title, 8.0):
+                    _emit_line(ln, True, 8.0)
+            headers = [str(h) for h in table.get("headers", ())]
+            header_lines: list[tuple[str, bool, float]] = []
+            if headers:
+                for ln in _fit_lines(" | ".join(headers), 7.2):
+                    header_lines.append((ln, True, 7.2))
+                # Keep at least header + 1st row together if possible.
+                hdr_h = sum(s + 3.6 for _t, _b, s in header_lines) + (7.2 + 3.6)
+                if y - hdr_h < bottom_y and cur_page:
+                    pages.append(cur_page)
+                    cur_page = []
+                    y = top_y
+                for h_text, h_bold, h_size in header_lines:
+                    _emit_line(h_text, h_bold, h_size)
+            for row in table.get("rows", ()):
+                row_lines = [(ln, False, 7.2) for ln in _fit_lines(" | ".join(str(c) for c in row), 7.2)]
+                _emit_table_row(row_lines, header_lines)
+        _emit_line("", False, 5.0)
+
+    if cur_page or not pages:
+        pages.append(cur_page)
+
+    total_pages = len(pages)
+    for idx, page in enumerate(pages, start=1):
+        footer = _fit_lines(
+            f"ImplantVN | {case_id} | Không dùng điều trị thật | Trang {idx}/{total_pages}",
+            7.5,
+        )[0]
+        page.append((footer, False, 7.5, 24.0))
+
+    # Font bank 0 = native WinAnsiEncoding Courier (ASCII + Ø, –, ×, ·, À, Ô, ...).
+    # Font banks >= 1 = Courier with /Differences for non-WinAnsi Vietnamese base glyphs + vector marks.
+    # Symbol font ("SYM") = Standard-14 Symbol for ≤, ≥, ≠, ≈, ∞, →, ←, µ.
+    winansi_cmap: dict[int, str] = {c: chr(c) for c in range(0x20, 0x7F)}
+    symbol_cmap: dict[int, str] = {}
+    viet_banks: list[dict[int, tuple[str, str]]] = []  # code -> (original_ch, ps_glyph_name)
+    viet_map: dict[str, tuple[int, int, tuple[str, ...], bool, bool]] = {}  # ch -> (bank_idx, code, marks, upper, has_circ)
+    next_viet_slot = 0x80
+
+    def _register_char(ch: str) -> tuple[str, int, tuple[str, ...], bool, bool]:
+        nonlocal next_viet_slot
+        wb = _winansi_byte(ch)
+        if wb is not None:
+            winansi_cmap[wb] = ch
+            return ("WIN", wb, (), False, False)
+        sym = _SYMBOL_FONT_CODES.get(ch)
+        if sym is not None:
+            symbol_cmap[sym] = ch
+            return ("SYM", sym, (), False, False)
+        hit = viet_map.get(ch)
+        if hit is not None:
+            bidx, code, marks, is_upper, has_circ = hit
+            return (f"V{bidx}", code, marks, is_upper, has_circ)
+        spec = _vietnamese_overlay_spec(ch)
+        assert spec is not None, f"Unexpected unnormalized fallback char: {ch!r}"
+        ps_glyph, marks, is_upper = spec
+        has_circ = ps_glyph.endswith("circumflex")
+        if not viet_banks or next_viet_slot > 0xFD:
+            viet_banks.append({})
+            next_viet_slot = 0x80
+        bidx = len(viet_banks) - 1
+        code = next_viet_slot
+        next_viet_slot += 1
+        viet_banks[bidx][code] = (ch, ps_glyph)
+        viet_map[ch] = (bidx, code, marks, is_upper, has_circ)
+        return (f"V{bidx}", code, marks, is_upper, has_circ)
+
+    for page in pages:
+        for text, _bold, _size, _y in page:
+            for ch in text:
+                _register_char(ch)
+
+    # Assemble PDF objects.
+    objects: list[bytes] = []
+
+    def _add_obj(payload: bytes) -> int:
+        objects.append(payload)
+        return len(objects)
+
+    catalog_id = _add_obj(b"")  # 1
+    pages_id = _add_obj(b"")  # 2
+    title_hex = unicodedata.normalize("NFC", f"Hồ sơ ca ImplantVN — {case_id}").encode("utf-16-be").hex().upper()
+    subject_hex = REPORT_DISCLAIMER.encode("utf-16-be").hex().upper()
+    info_id = _add_obj(
+        (
+            f"<< /Title <FEFF{title_hex}> "
+            f"/Creator (ImplantVN ivn.report_pdf pure-python) "
+            f"/Subject <FEFF{subject_hex}> >>"
+        ).encode("ascii")
+    )
+
+    font_resources: dict[str, int] = {}
+    font_key_map: dict[tuple[str, bool], str] = {}
+    font_counter = 0
+
+    def _add_tounicode(mapping: dict[int, str]) -> int:
+        cmap_comp = zlib.compress(_build_tounicode_cmap_1byte(mapping))
+        return _add_obj(
+            f"<< /Filter /FlateDecode /Length {len(cmap_comp)} >>\nstream\n".encode("ascii")
+            + cmap_comp
+            + b"\nendstream"
+        )
+
+    # Bank 0: pure WinAnsi Courier regular & bold.
+    win_tu_id = _add_tounicode(winansi_cmap)
+    for is_bold, base_font in ((False, "Courier"), (True, "Courier-Bold")):
+        font_counter += 1
+        fn = f"F{font_counter}"
+        fid = _add_obj(
+            (
+                f"<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} "
+                f"/Encoding /WinAnsiEncoding /ToUnicode {win_tu_id} 0 R >>"
+            ).encode("ascii")
+        )
+        font_resources[fn] = fid
+        font_key_map[("WIN", is_bold)] = fn
+
+    # Standard-14 Symbol font (only if used).
+    if symbol_cmap:
+        sym_tu_id = _add_tounicode(symbol_cmap)
+        font_counter += 1
+        fn = f"F{font_counter}"
+        fid = _add_obj(
+            f"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /ToUnicode {sym_tu_id} 0 R >>".encode("ascii")
+        )
+        font_resources[fn] = fid
+        font_key_map[("SYM", False)] = fn
+        font_key_map[("SYM", True)] = fn
+
+    # Vietnamese overlay banks (Courier + WinAnsi base + /Differences for base glyph names).
+    for bidx, entries in enumerate(viet_banks):
+        tu_map = {code: orig_ch for code, (orig_ch, _glyph) in entries.items()}
+        tu_id = _add_tounicode(tu_map)
+        diffs = " ".join(f"/{entries[code][1]}" for code in sorted(entries))
+        enc_id = _add_obj(
+            f"<< /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [128 {diffs}] >>".encode("ascii")
+        )
+        for is_bold, base_font in ((False, "Courier"), (True, "Courier-Bold")):
+            font_counter += 1
+            fn = f"F{font_counter}"
+            fid = _add_obj(
+                (
+                    f"<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} "
+                    f"/Encoding {enc_id} 0 R /ToUnicode {tu_id} 0 R >>"
+                ).encode("ascii")
+            )
+            font_resources[fn] = fid
+            font_key_map[(f"V{bidx}", is_bold)] = fn
+
+    font_dict_str = " ".join(f"/{fn} {oid} 0 R" for fn, oid in font_resources.items())
+    page_ids: list[int] = []
+    for page in pages:
+        ops: list[str] = []
+        for text, is_bold, size, pos_y in page:
+            cell_w = 0.60 * size
+            runs: list[tuple[str, float, list[int]]] = []
+            diacritic_ops: list[str] = []
+            cursor_x = margin_x
+            for ch in text:
+                kind, code, marks, is_upper, has_circ = _register_char(ch)
+                fn = font_key_map[(kind, is_bold)]
+                if kind == "SYM":
+                    # Position Symbol glyph explicitly on the 0.60*size grid.
+                    runs.append((fn, cursor_x, [code]))
+                elif runs and runs[-1][0] == fn and kind != "SYM" and (
+                    runs[-1][1] + len(runs[-1][2]) * cell_w - cursor_x
+                ) ** 2 < 1e-6:
+                    runs[-1][2].append(code)
+                else:
+                    runs.append((fn, cursor_x, [code]))
+                if marks:
+                    diacritic_ops.extend(
+                        _vector_diacritic_ops(
+                            cursor_x, pos_y, size, marks, is_upper=is_upper, has_circumflex=has_circ
+                        )
+                    )
+                cursor_x += cell_w
+            ops.append("BT")
+            for fn, run_x, codes in runs:
+                hex_str = "".join(f"{c:02X}" for c in codes)
+                ops.append(f"1 0 0 1 {run_x:.2f} {pos_y:.2f} Tm /{fn} {size:.2f} Tf <{hex_str}> Tj")
+            ops.append("ET")
+            ops.extend(diacritic_ops)
+        stream_raw = ("\n".join(ops) + "\n").encode("ascii")
+        stream_comp = zlib.compress(stream_raw)
+        content_id = _add_obj(
+            f"<< /Filter /FlateDecode /Length {len(stream_comp)} >>\nstream\n".encode("ascii")
+            + stream_comp
+            + b"\nendstream"
+        )
+        page_id = _add_obj(
+            (
+                f"<< /Type /Page /Parent {pages_id} 0 R "
+                f"/MediaBox [0 0 {page_w:.2f} {page_h:.2f}] "
+                f"/Resources << /Font << {font_dict_str} >> >> "
+                f"/Contents {content_id} 0 R >>"
+            ).encode("ascii")
+        )
+        page_ids.append(page_id)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode("ascii")
+    objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for oid, payload in enumerate(objects, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{oid} 0 obj\n".encode("ascii"))
+        buf.extend(payload)
+        buf.extend(b"\nendobj\n")
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R /Info {info_id} 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+    )
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.stem}_",
+        suffix=".tmp.pdf",
+        dir=str(target.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_bytes(bytes(buf))
+        os.replace(str(tmp_path), str(target))
+    except Exception as exc:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise ReportPDFError(f"Không thể ghi báo cáo PDF tới {target}: {exc}") from exc
+    return target
+
+
+def _parse_pdf_objects(pdf_bytes: bytes) -> dict[int, bytes]:
+    return {
+        int(m.group(1)): m.group(2)
+        for m in re.finditer(rb"(\d+)\s+\d+\s+obj\b(.*?)\bendobj\b", pdf_bytes, re.S)
+    }
+
+
+def _extract_pdf_stream(objs: Mapping[int, bytes], oid: int) -> bytes:
+    body = objs[oid]
+    sm = re.search(rb"\bstream(?:\r\n|\n)", body)
+    if not sm:
+        return b""
+    header = body[: sm.start()]
+    start = sm.end()
+    len_m = re.search(rb"/Length\s+(\d+)(?:\s+(\d+)\s+R)?\b", header)
+    stream_len: int | None = None
+    if len_m:
+        if len_m.group(2) is not None:
+            ref_oid = int(len_m.group(1))
+            if ref_oid in objs:
+                stream_len = int(objs[ref_oid].strip())
+        else:
+            stream_len = int(len_m.group(1))
+    if stream_len is not None:
+        data = body[start : start + stream_len]
+    else:
+        em = re.search(rb"\r?\nendstream", body[start:])
+        data = body[start : start + em.start()] if em else body[start:]
+    return zlib.decompress(data) if b"/FlateDecode" in header else data
+
+
+def _parse_tounicode_cmap(cmap_bytes: bytes) -> tuple[int, dict[int, str]]:
+    text = cmap_bytes.decode("latin1")
+    code_bytes = 2
+    cs_m = re.search(
+        r"begincodespacerange\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*endcodespacerange",
+        text,
+        re.S,
+    )
+    if cs_m:
+        code_bytes = max(1, len(cs_m.group(1)) // 2)
+    mapping: dict[int, str] = {}
+
+    def _decode_utf16_hex(hv: str) -> str:
+        if len(hv) % 2 == 1:
+            hv = "0" + hv
+        raw = bytes.fromhex(hv)
+        if len(raw) >= 2 and len(raw) % 2 == 0:
+            return raw.decode("utf-16-be")
+        return chr(int(hv, 16))
+
+    for bm in re.finditer(r"beginbfrange\s*(.*?)\s*endbfrange", text, re.S):
+        for line in bm.group(1).splitlines():
+            m_arr = re.match(r"\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*\[(.*)\]\s*$", line)
+            if m_arr:
+                start = int(m_arr.group(1), 16)
+                for off, hv in enumerate(re.findall(r"<([0-9a-fA-F]+)>", m_arr.group(3))):
+                    mapping[start + off] = _decode_utf16_hex(hv)
+                continue
+            m_rng = re.match(r"\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*$", line)
+            if m_rng:
+                start = int(m_rng.group(1), 16)
+                end = int(m_rng.group(2), 16)
+                dst = int(m_rng.group(3), 16)
+                for off in range(end - start + 1):
+                    mapping[start + off] = chr(dst + off)
+    for bm in re.finditer(r"beginbfchar\s*(.*?)\s*endbfchar", text, re.S):
+        for m_ch in re.finditer(r"<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>", bm.group(1)):
+            mapping[int(m_ch.group(1), 16)] = _decode_utf16_hex(m_ch.group(2))
+    return code_bytes, mapping
+
+
+def _read_pdf_literal(stream_bytes: bytes, start_idx: int) -> tuple[bytes, int]:
+    out = bytearray()
+    depth = 1
+    i = start_idx + 1
+    n = len(stream_bytes)
+    escapes = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12, 40: 40, 41: 41, 92: 92}
+    while i < n and depth > 0:
+        b = stream_bytes[i]
+        if b == 92 and i + 1 < n:
+            nxt = stream_bytes[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif 48 <= nxt <= 55:
+                j = i + 1
+                digits = []
+                while j < n and len(digits) < 3 and 48 <= stream_bytes[j] <= 55:
+                    digits.append(chr(stream_bytes[j]))
+                    j += 1
+                out.append(int("".join(digits), 8))
+                i = j
+            else:
+                out.append(nxt)
+                i += 2
+        elif b == 40:
+            depth += 1
+            out.append(b)
+            i += 1
+        elif b == 41:
+            depth -= 1
+            if depth > 0:
+                out.append(b)
+            i += 1
+        else:
+            out.append(b)
+            i += 1
+    return bytes(out), i
+
+
+def _decode_pdf_bytes(raw_bs: bytes, code_bytes: int, cmap: Mapping[int, str]) -> str:
+    out: list[str] = []
+    if code_bytes == 2 and len(raw_bs) % 2 == 0:
+        for j in range(0, len(raw_bs), 2):
+            out.append(cmap.get((raw_bs[j] << 8) | raw_bs[j + 1], "?"))
+    else:
+        for bv in raw_bs:
+            out.append(cmap.get(bv, chr(bv)))
+    return "".join(out)
+
+
+def extract_pdf_text_lines(pdf_bytes: bytes) -> list[str]:
+    """Deterministically extract UTF-8 text lines from matplotlib, Qt, or fallback PDFs."""
+    objs = _parse_pdf_objects(pdf_bytes)
+    lines: list[str] = []
+    tf_re = re.compile(rb"\s*/(F\d+)\s+[\d.]+\s+Tf\b")
+    for _, body in sorted(
+        (oid, b) for oid, b in objs.items() if b"/Type /Page" in b and b"/Type /Pages" not in b and b"/Contents" in b
+    ):
+        res_m = re.search(rb"/Resources\s+(\d+)\s+0\s+R", body)
+        res_body = objs[int(res_m.group(1))] if res_m else body
+        font_m = re.search(rb"/Font\s+(\d+)\s+0\s+R", res_body)
+        font_body = objs[int(font_m.group(1))] if font_m else res_body
+        cmaps: dict[str, tuple[int, dict[int, str]]] = {}
+        for fm_m in re.finditer(rb"/(F\d+)\s+(\d+)\s+0\s+R", font_body):
+            font_obj = objs.get(int(fm_m.group(2)), b"")
+            tu_m = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", font_obj)
+            if tu_m and int(tu_m.group(1)) in objs:
+                cmaps[fm_m.group(1).decode("ascii")] = _parse_tounicode_cmap(
+                    _extract_pdf_stream(objs, int(tu_m.group(1)))
+                )
+        content_ids: list[int] = []
+        cont_arr = re.search(rb"/Contents\s*\[([^\]]+)\]", body)
+        if cont_arr:
+            content_ids = [int(m.group(1)) for m in re.finditer(rb"(\d+)\s+0\s+R", cont_arr.group(1))]
+        else:
+            cont_m = re.search(rb"/Contents\s+(\d+)\s+0\s+R", body)
+            if cont_m:
+                content_ids = [int(cont_m.group(1))]
+        stream_bytes = b"\n".join(_extract_pdf_stream(objs, cid) for cid in content_ids if cid in objs)
+        for bt in re.finditer(rb"\bBT\b(.*?)\bET\b", stream_bytes, re.S):
+            block = bt.group(1)
+            cur_font: str | None = None
+            buf: list[str] = []
+            pos = 0
+            n = len(block)
+            while pos < n:
+                m_tf = tf_re.match(block, pos)
+                if m_tf:
+                    cur_font = m_tf.group(1).decode("ascii")
+                    pos = m_tf.end()
+                    continue
+                if block[pos] == 40 and cur_font in cmaps:
+                    raw_bs, pos = _read_pdf_literal(block, pos)
+                    code_bytes, cmap = cmaps[cur_font]
+                    buf.append(_decode_pdf_bytes(raw_bs, code_bytes, cmap))
+                    continue
+                if block[pos] == 60 and pos + 1 < n and block[pos + 1] != 60 and cur_font in cmaps:
+                    end = block.find(b">", pos + 1)
+                    if end != -1:
+                        hex_str = re.sub(rb"\s+", b"", block[pos + 1 : end]).decode("ascii", errors="ignore")
+                        if len(hex_str) % 2 == 1:
+                            hex_str += "0"
+                        try:
+                            raw_bs = bytes.fromhex(hex_str)
+                        except ValueError:
+                            raw_bs = b""
+                        code_bytes, cmap = cmaps[cur_font]
+                        buf.append(_decode_pdf_bytes(raw_bs, code_bytes, cmap))
+                        pos = end + 1
+                        continue
+                pos += 1
+            if buf:
+                # Qt 5.15 macOS CoreText subsets can map space glyph to U+0009 in ToUnicode.
+                decoded = "".join(buf).replace("\t", " ")
+                lines.append(decoded)
+    return lines
+
+
 def generate_report_pdf(
     case_data: dict[str, Any],
     out_path: str | Path,
     *,
     require_approved: bool = False,
     narrative_text: str | None = None,
+    drilling_sequence: Any = None,
+    drill_protocol_blocked_reason: str | None = None,
+    drill_protocol_status_code: str | None = None,
+    include_drill_protocol: bool = False,
+    knowledge_base_path: str | Path | None = None,
 ) -> Path:
     """Sinh file báo cáo PDF tiếng Việt từ ``case_data`` đã validate.
 
@@ -887,11 +1864,22 @@ def generate_report_pdf(
         case_data,
         require_approved=require_approved,
         narrative_text=narrative_text,
+        drilling_sequence=drilling_sequence,
+        drill_protocol_blocked_reason=drill_protocol_blocked_reason,
+        drill_protocol_status_code=drill_protocol_status_code,
+        include_drill_protocol=include_drill_protocol,
+        knowledge_base_path=knowledge_base_path,
     )
     return render_sections_pdf(sections, str(case_data["case_id"]), out_path)
 
 
-def render_sections_pdf(sections: list[dict[str, Any]], case_id: str, out_path: str | Path) -> Path:
+def render_sections_pdf(
+    sections: list[dict[str, Any]],
+    case_id: str,
+    out_path: str | Path,
+    *,
+    allow_fallback: bool = False,
+) -> Path:
     """Vẽ các mục đã dựng (id/title/notes/items/tables) ra PDF; dùng chung với báo cáo ca thật (A11-14)."""
     if not isinstance(out_path, (str, Path)) or not str(out_path).strip():
         raise ReportPDFError("Đường dẫn xuất PDF (out_path) không được rỗng")
@@ -900,9 +1888,15 @@ def render_sections_pdf(sections: list[dict[str, Any]], case_id: str, out_path: 
     if target.exists() and target.is_dir():
         raise ReportPDFError(f"Đường dẫn đích là thư mục, không phải file PDF: {target}")
 
-    matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
-    font_regular, font_bold = _resolve_bundled_dejavu_fonts()
     case_id = str(case_id)
+    try:
+        matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
+    except ReportPDFError:
+        if allow_fallback:
+            return _render_sections_pdf_pure_python(sections, case_id, target)
+        raise
+
+    font_regular, font_bold = _resolve_bundled_dejavu_fonts()
     builder = _PDFPageBuilder(
         case_id=case_id,
         font_regular=font_regular,
@@ -962,23 +1956,61 @@ def render_sections_pdf(sections: list[dict[str, Any]], case_id: str, out_path: 
     return target
 
 
+def _discover_case_kb_path(case_json_path: str | Path, case_data: dict[str, Any]) -> Path | None:
+    """Locate ``<case_dir>/plan/ekb.jsonl`` strictly inside the matching ``IVN-...`` case directory."""
+    case_id = case_data.get("case_id")
+    if not isinstance(case_id, str) or not case_id.strip():
+        return None
+    try:
+        resolved = Path(case_json_path).resolve()
+    except OSError:
+        return None
+    from ivn.knowledge.store import KnowledgeBase, KnowledgeError
+
+    for cand_dir in (resolved.parent, resolved.parent.parent):
+        if cand_dir.name != case_id:
+            continue
+        try:
+            kb = KnowledgeBase.for_case(cand_dir)
+        except KnowledgeError:
+            continue
+        if kb.path.is_file() and not kb.path.is_symlink():
+            return kb.path
+    return None
+
+
 def generate_report_pdf_from_file(
     case_json_path: str | Path,
     out_path: str | Path,
     *,
     require_approved: bool = False,
     narrative_text: str | None = None,
+    drilling_sequence: Any = None,
+    drill_protocol_blocked_reason: str | None = None,
+    drill_protocol_status_code: str | None = None,
+    include_drill_protocol: bool = False,
+    knowledge_base_path: str | Path | None = None,
 ) -> Path:
     """Đọc ``case.json`` UTF-8 qua ``validate_case_file`` và xuất báo cáo PDF."""
     try:
         case_data = validate_case_file(case_json_path)
     except SchemaValidationError as exc:
         raise ReportPDFError(f"Không đọc/xác thực được file case JSON: {exc}") from exc
+    resolved_kb = (
+        knowledge_base_path
+        if knowledge_base_path is not None
+        else _discover_case_kb_path(case_json_path, case_data)
+    )
     return generate_report_pdf(
         case_data,
         out_path,
         require_approved=require_approved,
         narrative_text=narrative_text,
+        drilling_sequence=drilling_sequence,
+        drill_protocol_blocked_reason=drill_protocol_blocked_reason,
+        drill_protocol_status_code=drill_protocol_status_code,
+        include_drill_protocol=include_drill_protocol,
+        knowledge_base_path=resolved_kb,
     )
 
 
@@ -989,7 +2021,9 @@ __all__ = [
     "UNMEASURED_TEXT",
     "ReportPDFError",
     "build_report_sections",
+    "extract_pdf_text_lines",
     "format_value",
     "generate_report_pdf",
     "generate_report_pdf_from_file",
+    "render_sections_pdf",
 ]

@@ -17,9 +17,11 @@ Quy tắc (fail closed, khớp ``report_pdf``):
 from __future__ import annotations
 
 import math
+import re
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from ivn.decision.constraints import check as _check_constraint
 from ivn.decision.model import Constraint, DecisionError
@@ -28,6 +30,39 @@ if TYPE_CHECKING:
     from ivn.drill_protocol import DrillingSequence
 
 UNMEASURED_TEXT = "không đo được"
+DRILL_STATUS_BLOCKED = "BLOCKED"
+DRILL_CODE_MISSING_KIT = "MISSING_KIT"
+DRILL_CODE_INVALID_KIT = "INVALID_KIT"
+DRILL_CODE_POSE_MISMATCH = "POSE_MISMATCH"
+DRILL_CODE_SIMULATED_FORBIDDEN = "SIMULATED_KIT_FORBIDDEN"
+DRILL_CODE_CONFLICT = "CONFLICTING_INPUTS"
+ALLOWED_DRILL_BLOCKED_CODES = frozenset({
+    DRILL_CODE_MISSING_KIT,
+    DRILL_CODE_INVALID_KIT,
+    DRILL_CODE_POSE_MISMATCH,
+    DRILL_CODE_SIMULATED_FORBIDDEN,
+    DRILL_CODE_CONFLICT,
+})
+DRILL_BLOCKED_TEMPLATES: Dict[str, str] = {
+    DRILL_CODE_MISSING_KIT: (
+        "Thiếu bộ khoan (kit/catalog) hợp lệ; không sinh bước khoan hoặc chiều dài mũi khoan."
+    ),
+    DRILL_CODE_INVALID_KIT: (
+        "Thông số bộ khoan (kit/ống dẫn/cữ khoan) không hợp lệ hoặc vượt biên kiểm định; không sinh bước khoan."
+    ),
+    DRILL_CODE_POSE_MISMATCH: (
+        "Trình tự khoan không khớp vị trí, trục hoặc kích thước implant hiện tại; không sinh bước khoan."
+    ),
+    DRILL_CODE_SIMULATED_FORBIDDEN: (
+        "Bộ khoan mô phỏng chỉ được phép dùng ở bản nháp ca mẫu trải nghiệm; cần bộ khoan hãng đã đối chiếu."
+    ),
+    DRILL_CODE_CONFLICT: (
+        "Đầu vào bảng khoan mâu thuẫn; không sinh bước khoan."
+    ),
+}
+DRILL_PROTOCOL_RESEARCH_LABEL = (
+    "ESTIMATED · RESEARCH ONLY · NGHIÊN CỨU – KHÔNG DÙNG LÂM SÀNG · Cần bác sĩ xác nhận"
+)
 
 #: Số chữ số thập phân hiển thị của khoảng cách (mm) và góc (độ); dữ liệu gốc không bị làm tròn.
 DISPLAY_DIGITS = 2
@@ -336,6 +371,25 @@ def build_drilling_table(sites: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     }
 
 
+def _fmt_positive_mm(value: Any, *, summary: bool = False) -> str:
+    """Format positive drill/collar mm without collapsing tiny positive values (< 0.05) to 0."""
+    v = _finite_number(value)
+    if v is None:
+        return UNMEASURED_TEXT
+    if v == 0.0:
+        return "0.0" if summary else "0"
+    if abs(v) < 1e-6:
+        return "%.2e" % v
+    if summary:
+        if abs(v) < 0.05:
+            return ("%.6f" % v).rstrip("0").rstrip(".")
+        if abs(v - round(v, 1)) <= 1e-9:
+            return "%.1f" % v
+        return ("%.6f" % v).rstrip("0").rstrip(".")
+    txt = ("%.6f" % v).rstrip("0").rstrip(".")
+    return "0" if txt in ("", "-0") else txt
+
+
 def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
     """Read-only draft snapshot shared with Qt. Never take rows from untrusted case JSON."""
     from dataclasses import asdict
@@ -359,8 +413,557 @@ def build_drill_protocol_table(sequence: DrillingSequence) -> Dict[str, Any]:
         "col_widths": [0.07, 0.15, 0.12, 0.09, 0.14, 0.16, 0.16, 0.11],
         "rows": [[str(s.step_index), s.drill_ref, s.role, _plain(s.drill_diameter_mm),
                   _plain(s.working_length_mm), _plain(s.drill_stop_depth_mm),
-                  _plain(s.tip_depth_mm), _plain(s.collar_height_mm)] for s in sequence.steps],
+                  _plain(s.tip_depth_mm), _fmt_positive_mm(s.collar_height_mm, summary=False)]
+                 for s in sequence.steps],
     }
+
+
+_SIM_MARKERS = (
+    "simulat",
+    "synthetic",
+    "mô phỏng",
+    "mo phong",
+    "v2-03",
+    "bsr_observed",
+    "unverified",
+    "chưa xác thực",
+    "chua xac minh",
+    "off-catalog",
+    "placeholder",
+    "mock",
+    "demo",
+    "unknown",
+)
+
+
+def is_untrusted_kit_source(value: Any) -> bool:
+    """Return True if *value* is missing or carries simulated/unverified/placeholder provenance."""
+    if not isinstance(value, str) or not value.strip():
+        return True
+    low = value.strip().lower()
+    if low in ("none", "n/a", "na", "tbd", "-"):
+        return True
+    return low.startswith("sim-") or any(tok in low for tok in _SIM_MARKERS)
+
+
+def is_simulated_kit(kit: Any) -> bool:
+    """Return True if *kit* carries any simulation/synthetic/unverified provenance or fixture identifier."""
+    if kit is None:
+        return False
+    fields = [
+        getattr(kit, "catalog_version", None),
+        getattr(kit, "source", None),
+        getattr(kit, "kit_ref", None),
+        getattr(kit, "implant_ref", None),
+        getattr(kit, "sleeve_ref", None),
+    ]
+    hp = getattr(kit, "handpiece", None)
+    if hp is not None:
+        fields.extend([getattr(hp, "ref", None), getattr(hp, "source", None), getattr(hp, "kit_ref", None)])
+    for drill in getattr(kit, "drills", ()) or ():
+        fields.append(getattr(drill, "ref", None))
+    for val in fields:
+        if not isinstance(val, str):
+            continue
+        low = val.strip().lower()
+        if low.startswith("sim-") or any(tok in low for tok in _SIM_MARKERS):
+            return True
+    return False
+
+
+def _validate_blocked_code(status_code: Optional[str]) -> str:
+    from ivn.guide import GuideError
+
+    if status_code is None:
+        return DRILL_CODE_MISSING_KIT
+    if not isinstance(status_code, str) or status_code.strip() not in ALLOWED_DRILL_BLOCKED_CODES:
+        raise GuideError(f"Mã chặn bảng khoan không nằm trong danh sách cho phép: {status_code!r}")
+    return status_code.strip()
+
+
+def build_drill_protocol_section(
+    sequence: Optional[DrillingSequence] = None,
+    *,
+    blocked_reason: Optional[str] = None,
+    status_code: Optional[str] = None,
+    title: Optional[str] = None,
+    section_id: str = "drill_protocol",
+    site_fdi: Any = None,
+) -> Dict[str, Any]:
+    """Build a read-only drill protocol section for K14/PDF reports.
+
+    Fail closed: when ``sequence`` is ``None``, emits a ``BLOCKED`` section using
+    only allowlisted ``status_code`` values and controlled reason templates (never
+    injecting arbitrary unguarded numbers or fabricating drill steps/lengths).
+    """
+    from ivn.guide import GuideError
+
+    if blocked_reason is not None and not isinstance(blocked_reason, str):
+        raise GuideError("blocked_reason phải là chuỗi hoặc None")
+
+    if sequence is not None:
+        if blocked_reason is not None or status_code is not None:
+            raise GuideError("Không thể đồng thời truyền trình tự khoan hợp lệ và trạng thái BLOCKED")
+        table = build_drill_protocol_table(sequence)
+        kit = sequence.kit
+        sleeve = sequence.sleeve
+        first = sequence.steps[0]
+        simulated = is_simulated_kit(kit)
+        code = "SIMULATED_KIT" if simulated else sequence.status
+        sec_title = title or "Bảng trình tự mũi khoan phẫu thuật (ESTIMATED · RESEARCH ONLY)"
+        state_text = (
+            f"{sequence.status} · Kit mô phỏng · RESEARCH ONLY · Cần bác sĩ xác nhận"
+            if simulated
+            else f"{sequence.status} · RESEARCH ONLY · Cần bác sĩ xác nhận"
+        )
+        notes = [DRILL_PROTOCOL_RESEARCH_LABEL]
+        if simulated:
+            notes.append(
+                f"Kit mô phỏng ({kit.source}) — KHÔNG phải trình tự hãng lâm sàng đã xác thực."
+            )
+        collar_summary = ", ".join(
+            f"B{s.step_index}: {_fmt_positive_mm(s.collar_height_mm, summary=True)} mm"
+            for s in sequence.steps
+        )
+        items = [
+            {"label": "Trạng thái bảng khoan", "value": state_text},
+            {"label": "Vị trí răng (FDI)", "value": _plain(site_fdi)},
+            {
+                "label": "Bộ khoan / nguồn",
+                "value": f"Kit {kit.kit_ref} · Phiên bản {kit.catalog_version} · Nguồn: {kit.source}",
+            },
+            {
+                "label": "Implant / Ống dẫn",
+                "value": (
+                    f"{kit.implant_ref} (Ø{_plain(sequence.plan.diameter_mm)} x "
+                    f"L{_plain(sequence.plan.length_mm)} mm) / Ống {kit.sleeve_ref}"
+                ),
+            },
+            {
+                "label": "Offset ống / Cao ống / Cao lip",
+                "value": (
+                    f"offset {sleeve.offset_mm:.2f} mm; cao ống {sleeve.height_mm:.2f} mm; "
+                    f"lip {sleeve.lip_height_mm:.2f} mm"
+                ),
+            },
+            {
+                "label": "Độ sâu danh định / tới chóp mũi",
+                "value": (
+                    f"{_fmt_positive_mm(first.drill_stop_depth_mm, summary=True)} mm / "
+                    f"{_fmt_positive_mm(first.tip_depth_mm, summary=True)} mm "
+                    f"(đầu mũi {kit.drill_tip_length_mm:.2f} mm)"
+                ),
+            },
+            {"label": "Offset cữ khoan (chiều cao cữ)", "value": collar_summary},
+            {"label": "Chiều dài mũi dài nhất trong bộ kit", "value": _plain(max(kit.available_drill_lengths_mm), "mm")},
+            {"label": "Số bước mũi khoan", "value": f"{len(sequence.steps)} bước"},
+        ]
+        return {
+            "id": section_id,
+            "title": sec_title,
+            "status": sequence.status,
+            "status_code": code,
+            "blocked": False,
+            "blocked_reason": None,
+            "requires_doctor_confirmation": True,
+            "notes": notes,
+            "items": items,
+            "tables": [table],
+        }
+
+    code = _validate_blocked_code(status_code)
+    reason = DRILL_BLOCKED_TEMPLATES[code]
+    sec_title = title or f"Bảng trình tự mũi khoan phẫu thuật ({DRILL_STATUS_BLOCKED} · {code})"
+    return {
+        "id": section_id,
+        "title": sec_title,
+        "status": DRILL_STATUS_BLOCKED,
+        "status_code": code,
+        "blocked": True,
+        "blocked_reason": reason,
+        "requires_doctor_confirmation": True,
+        "notes": [f"{DRILL_STATUS_BLOCKED} ({code}) — {reason}", DRILL_PROTOCOL_RESEARCH_LABEL],
+        "items": [
+            {"label": "Trạng thái bảng khoan", "value": f"{DRILL_STATUS_BLOCKED} ({code})"},
+            {"label": "Vị trí răng (FDI)", "value": _plain(site_fdi)},
+            {"label": "Lý do chặn", "value": reason},
+            {"label": "Số bước mũi khoan", "value": f"{DRILL_STATUS_BLOCKED} ({UNMEASURED_TEXT})"},
+        ],
+        "tables": [],
+    }
+
+
+def resolve_drill_protocol_section(
+    plan: Any = None,
+    sleeve: Any = None,
+    kit: Any = None,
+    catalog_review: Any = None,
+    *,
+    site_fdi: Any = None,
+    title: Optional[str] = None,
+    section_id: str = "drill_protocol",
+) -> Dict[str, Any]:
+    """Resolve raw protocol inputs into a validated section or fail-closed ``BLOCKED`` section."""
+    from ivn.catalog import CatalogError
+    from ivn.drill_protocol import ProtocolKitSpec, build_drilling_sequence
+    from ivn.guide import GuideError
+
+    if kit is None or plan is None or sleeve is None or catalog_review is None:
+        return build_drill_protocol_section(
+            None,
+            status_code=DRILL_CODE_MISSING_KIT,
+            title=title,
+            section_id=section_id,
+            site_fdi=site_fdi,
+        )
+    try:
+        sequence = build_drilling_sequence(plan, sleeve, kit, catalog_review)
+    except (GuideError, CatalogError, TypeError, ValueError):
+        missing_parts = (
+            not isinstance(kit, ProtocolKitSpec)
+            or not getattr(kit, "drills", ())
+            or getattr(kit, "available_drill_lengths_mm", None) is None
+            or getattr(kit, "drill_stop", None) is None
+            or getattr(kit, "source", None) is None
+        )
+        code = DRILL_CODE_MISSING_KIT if missing_parts else DRILL_CODE_INVALID_KIT
+        return build_drill_protocol_section(
+            None,
+            status_code=code,
+            title=title,
+            section_id=section_id,
+            site_fdi=site_fdi,
+        )
+    return build_drill_protocol_section(
+        sequence,
+        title=title,
+        section_id=section_id,
+        site_fdi=site_fdi,
+    )
+
+
+def _vec3_finite(val: Any) -> Optional[Tuple[float, float, float]]:
+    if not isinstance(val, (list, tuple)) or len(val) != 3:
+        return None
+    nums = [_finite_number(x) for x in val]
+    if any(x is None for x in nums):
+        return None
+    return (float(nums[0]), float(nums[1]), float(nums[2]))  # type: ignore[arg-type]
+
+
+def _effective_axis(plan: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+    axis = _vec3_finite(plan.get("axis_lps"))
+    if axis is None:
+        plat = _vec3_finite(plan.get("platform_lps"))
+        apex = _vec3_finite(plan.get("apex_lps"))
+        if plat is not None and apex is not None:
+            axis = tuple(a - p for a, p in zip(apex, plat))  # type: ignore[assignment]
+    if axis is None:
+        return None
+    norm = math.sqrt(sum(x * x for x in axis))
+    if norm <= 1e-12:
+        return None
+    return tuple(x / norm for x in axis)  # type: ignore[return-value]
+
+
+def _effective_apex(plan: Dict[str, Any]) -> Optional[Tuple[float, float, float]]:
+    apex = _vec3_finite(plan.get("apex_lps"))
+    if apex is not None:
+        return apex
+    plat = _vec3_finite(plan.get("platform_lps"))
+    axis = _effective_axis(plan)
+    length = _finite_number(plan.get("length_mm"))
+    if plat is not None and axis is not None and length is not None and length > 0:
+        return tuple(p + length * a for p, a in zip(plat, axis))  # type: ignore[return-value]
+    return None
+
+
+_EKB_LAST_HASH_RE = re.compile(r"(?<![A-Za-z0-9_])last_hash=([0-9a-f]{64})(?![A-Za-z0-9_])")
+
+
+def _case_references_ekb(case: Dict[str, Any]) -> bool:
+    notes = case.get("notes")
+    return isinstance(notes, str) and ("last_hash=" in notes or "EKB" in notes)
+
+
+def _verify_ekb_plan_record(
+    case: Dict[str, Any],
+    selected_option_id: str,
+    selected_plan: Dict[str, Any],
+    implant_plan: Dict[str, Any],
+    knowledge_base_path: Optional[Union[str, Path]],
+    *,
+    allowed_verdicts: Tuple[str, ...] = ("accepted", "edited"),
+) -> bool:
+    """Verify cryptographically via ``KnowledgeBase.verify()`` that *selected_plan* and
+    *implant_plan* match the exact proposal candidate and approved_plan recorded in the linked
+    EKB event for this case, option, reviewer, verdict, and verified hash chain.
+
+    Applies to both ``accepted`` (e.g. unmodified pose) and ``edited`` verdicts whenever EKB
+    provenance is linked or referenced; returns ``False`` on any tampered byte, mismatched hash,
+    foreign KB, reverted edit, or mutated coordinates.
+    """
+    if knowledge_base_path is None:
+        return False
+    if case.get("review_status") != "approved":
+        return False
+    approval = case.get("clinician_approval")
+    if not isinstance(approval, dict) or approval.get("status") != "approved":
+        return False
+    approved_by = approval.get("approved_by")
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        return False
+    approved_by = approved_by.strip()
+    if implant_plan.get("review_status") != "approved":
+        return False
+    artifacts = case.get("artifacts")
+    if not isinstance(artifacts, list) or not any(
+        isinstance(a, dict) and a.get("id") == "approved_plan" and a.get("state") == "approved"
+        for a in artifacts
+    ):
+        return False
+    notes = case.get("notes")
+    if not isinstance(notes, str):
+        return False
+    hash_matches = _EKB_LAST_HASH_RE.findall(notes)
+    if len(hash_matches) != 1:
+        return False
+    claimed_hash = hash_matches[0]
+
+    try:
+        kb_p = Path(knowledge_base_path)
+    except TypeError:
+        return False
+    if kb_p.is_symlink() or not kb_p.is_file():
+        return False
+
+    from ivn.knowledge.store import KnowledgeBase, KnowledgeError
+
+    try:
+        kb = KnowledgeBase(kb_p)
+        n_events, verified_hash = kb.verify()
+        records = kb.records()
+    except (KnowledgeError, OSError, ValueError, TypeError):
+        return False
+    if n_events <= 0 or verified_hash != claimed_hash:
+        return False
+
+    case_id = case.get("case_id")
+    site_fdi = case.get("site_fdi")
+    if not isinstance(case_id, str) or not case_id.strip():
+        return False
+    if isinstance(site_fdi, bool) or not isinstance(site_fdi, int):
+        return False
+
+    # Require identical implant identity & axis between case['implant'] and selected_option['plan']
+    # so Section 4 and K14 can never display conflicting implants or axes.
+    for str_key in ("catalog_ref", "implant_kind"):
+        va_s, vb_s = implant_plan.get(str_key), selected_plan.get(str_key)
+        if isinstance(va_s, str) and va_s.strip() and isinstance(vb_s, str) and vb_s.strip():
+            if va_s.strip() != vb_s.strip():
+                return False
+    for num_key in ("diameter_mm", "length_mm"):
+        va, vb = _finite_number(implant_plan.get(num_key)), _finite_number(selected_plan.get(num_key))
+        if va is not None and vb is not None and abs(va - vb) > 1e-9:
+            return False
+    if _plan_internal_apex_mismatch(implant_plan) or _plan_internal_apex_mismatch(selected_plan):
+        return False
+    ua, ub = _effective_axis(implant_plan), _effective_axis(selected_plan)
+    if ua is None or ub is None or math.sqrt(sum((x - y) ** 2 for x, y in zip(ua, ub))) > 1e-7:
+        return False
+
+    for rec in records:
+        prop = rec.get("proposal")
+        rev = rec.get("review")
+        if not isinstance(prop, dict) or not isinstance(rev, dict):
+            continue
+        if prop.get("case_ref") != case_id:
+            continue
+        prop_fdi = prop.get("site_fdi")
+        if isinstance(prop_fdi, bool) or prop_fdi != site_fdi:
+            continue
+        if rev.get("verdict") not in allowed_verdicts:
+            continue
+        if rev.get("base_candidate_id") != selected_option_id:
+            continue
+        if rev.get("reviewer") != approved_by:
+            continue
+        ekb_plan = rev.get("approved_plan")
+        if not isinstance(ekb_plan, dict):
+            continue
+        # Must match the exact EKB-recorded approved_plan (platform_lps, axis_lps, apex_lps, Ø, L, catalog_ref)
+        if (
+            _vec3_finite(ekb_plan.get("platform_lps")) is None
+            or _effective_axis(ekb_plan) is None
+            or _plans_disagree_key(ekb_plan, implant_plan) is not None
+        ):
+            continue
+        # Also verify the base candidate recorded in the proposal matches case's selected_plan
+        cands = prop.get("candidates")
+        if not isinstance(cands, list):
+            continue
+        base_cand = next(
+            (c for c in cands if isinstance(c, dict) and c.get("id") == selected_option_id and isinstance(c.get("plan"), dict)),
+            None,
+        )
+        if base_cand is None or _plans_disagree_key(base_cand["plan"], selected_plan) is not None:
+            continue
+        return True
+    return False
+
+
+def _plan_internal_apex_mismatch(plan: Dict[str, Any]) -> bool:
+    plat = _vec3_finite(plan.get("platform_lps"))
+    apex = _vec3_finite(plan.get("apex_lps"))
+    axis = _vec3_finite(plan.get("axis_lps"))
+    length = _finite_number(plan.get("length_mm"))
+    if plat is None or apex is None or axis is None or length is None or length <= 0:
+        return False
+    norm = math.sqrt(sum(x * x for x in axis))
+    if norm <= 1e-12:
+        return True
+    expected = tuple(p + length * (a / norm) for p, a in zip(plat, axis))
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(apex, expected))) > 1e-5
+
+
+def _plans_disagree_key(plan_a: Dict[str, Any], plan_b: Dict[str, Any]) -> Optional[str]:
+    for str_key in ("catalog_ref", "implant_kind"):
+        va_s, vb_s = plan_a.get(str_key), plan_b.get(str_key)
+        if isinstance(va_s, str) and va_s.strip() and isinstance(vb_s, str) and vb_s.strip():
+            if va_s.strip() != vb_s.strip():
+                return str_key
+    for key in ("diameter_mm", "length_mm"):
+        va, vb = _finite_number(plan_a.get(key)), _finite_number(plan_b.get(key))
+        if va is not None and vb is not None and abs(va - vb) > 1e-9:
+            return key
+    if _plan_internal_apex_mismatch(plan_a) or _plan_internal_apex_mismatch(plan_b):
+        return "apex_lps"
+    ua, ub = _effective_axis(plan_a), _effective_axis(plan_b)
+    if ua is not None and ub is not None:
+        adist = math.sqrt(sum((x - y) ** 2 for x, y in zip(ua, ub)))
+        if adist > 1e-7:
+            return "axis_lps"
+    pa, pb = _vec3_finite(plan_a.get("platform_lps")), _vec3_finite(plan_b.get("platform_lps"))
+    if pa is not None and pb is not None:
+        dist = math.sqrt(sum((x - y) ** 2 for x, y in zip(pa, pb)))
+        if dist > 1e-6:
+            return "platform_lps"
+    xa, xb = _effective_apex(plan_a), _effective_apex(plan_b)
+    if xa is not None and xb is not None:
+        xdist = math.sqrt(sum((x - y) ** 2 for x, y in zip(xa, xb)))
+        if xdist > 1e-6:
+            return "apex_lps"
+    return None
+
+
+def _assert_single_site_plan_consistency(
+    case: Dict[str, Any],
+    sites: List[Dict[str, Any]],
+    *,
+    strict_pose: bool = True,
+    knowledge_base_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Reject conflicting FDI or implant definitions across ``site_fdi``, ``implant``, selected option, and single ``implant_sites``.
+
+    Strict ``<= 1e-6 mm`` / ``<= 1e-7`` pose consistency is enforced everywhere unless a non-drill
+    single-site report carries a cryptographically verified EKB ``verdict == "edited"`` record
+    (via ``KnowledgeBase.verify()``) matching the exact ``case_id``, ``site_fdi``, ``selected_option_id``,
+    ``last_hash``, and exact ``approved_plan`` coordinates.
+    """
+    from ivn.guide import GuideError
+
+    raw_sites = case.get("implant_sites")
+    if isinstance(raw_sites, list) and len(raw_sites) > 1:
+        return
+    if len(sites) != 1:
+        return
+    root_fdi = case.get("site_fdi")
+    site_fdi = sites[0].get("fdi")
+    if root_fdi is not None and site_fdi is not None:
+        if str(root_fdi).strip() != str(site_fdi).strip():
+            raise GuideError(
+                f"Hồ sơ một vị trí có mã răng FDI mâu thuẫn (site_fdi={root_fdi!r} != implant_sites[0].fdi={site_fdi!r})"
+            )
+    has_explicit_site = isinstance(raw_sites, list) and len(raw_sites) == 1
+    imp = case.get("implant")
+    imp_plan = (
+        imp
+        if isinstance(imp, dict)
+        and any(
+            imp.get(k) is not None
+            for k in ("catalog_ref", "implant_kind", "diameter_mm", "length_mm", "platform_lps", "apex_lps", "axis_lps")
+        )
+        else None
+    )
+    decision = case.get("decision")
+    sel = decision.get("selected_option_id") if isinstance(decision, dict) else None
+    options = case.get("options")
+    selected_plan: Optional[Dict[str, Any]] = None
+    if sel is not None and isinstance(options, list):
+        for opt in options:
+            if isinstance(opt, dict) and opt.get("id") == sel and isinstance(opt.get("plan"), dict):
+                selected_plan = opt["plan"]
+                break
+
+    ekb_required = (knowledge_base_path is not None) or (
+        case.get("review_status") == "approved" and _case_references_ekb(case)
+    )
+
+    if (
+        not strict_pose
+        and not has_explicit_site
+        and imp_plan is not None
+        and selected_plan is not None
+        and isinstance(sel, str)
+    ):
+        bad = _plans_disagree_key(imp_plan, selected_plan)
+        if bad is None:
+            if ekb_required and not _verify_ekb_plan_record(
+                case,
+                sel,
+                selected_plan,
+                imp_plan,
+                knowledge_base_path,
+                allowed_verdicts=("accepted", "edited"),
+            ):
+                raise GuideError("Chứng cứ EKB không hợp lệ hoặc không khớp kế hoạch implant đã ghi nhận")
+            return
+        if bad in ("platform_lps", "apex_lps") and _verify_ekb_plan_record(
+            case,
+            sel,
+            selected_plan,
+            imp_plan,
+            knowledge_base_path,
+            allowed_verdicts=("edited",),
+        ):
+            return
+        raise GuideError(f"Hồ sơ một vị trí có kế hoạch implant mâu thuẫn ({bad})")
+
+    plans: List[Dict[str, Any]] = [sites[0]["plan"]]
+    if imp_plan is not None:
+        plans.append(imp_plan)
+    if selected_plan is not None:
+        plans.append(selected_plan)
+    for i in range(len(plans)):
+        for j in range(i + 1, len(plans)):
+            bad = _plans_disagree_key(plans[i], plans[j])
+            if bad is not None:
+                raise GuideError(f"Hồ sơ một vị trí có kế hoạch implant mâu thuẫn ({bad})")
+    if ekb_required:
+        if (
+            imp_plan is None
+            or selected_plan is None
+            or not isinstance(sel, str)
+            or not _verify_ekb_plan_record(
+                case,
+                sel,
+                selected_plan,
+                imp_plan,
+                knowledge_base_path,
+                allowed_verdicts=("accepted", "edited"),
+            )
+        ):
+            raise GuideError("Chứng cứ EKB không hợp lệ hoặc không khớp kế hoạch implant đã ghi nhận")
 
 
 def _site_protocol_table(sites: List[Dict[str, Any]], sequence: DrillingSequence) -> Dict[str, Any]:
@@ -640,20 +1243,56 @@ def verification_lines(case: Dict[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------------
 # Dựng mục báo cáo (cùng cấu trúc dict với report_pdf)
 # ---------------------------------------------------------------------------
-def build_k14_sections(case: Dict[str, Any], *,
-                       drilling_sequence: Optional[DrillingSequence] = None) -> List[Dict[str, Any]]:
-    """Ba mục K14 từ case đã validate. Bảng khoan nháp tùy chọn không ghi vào hồ sơ."""
+def build_k14_sections(
+    case: Dict[str, Any],
+    *,
+    drilling_sequence: Optional[DrillingSequence] = None,
+    drill_protocol_blocked_reason: Optional[str] = None,
+    drill_protocol_status_code: Optional[str] = None,
+    include_drill_protocol_section: bool = False,
+    knowledge_base_path: Optional[Union[str, Path]] = None,
+) -> List[Dict[str, Any]]:
+    """Ba mục K14 từ case đã validate, kèm mục/bảng trình tự khoan nháp tùy chọn (chỉ đọc)."""
     sites = collect_sites(case)
     constraints, _bad = collect_constraints(case)
+    want_drill_section = (
+        include_drill_protocol_section
+        or drill_protocol_blocked_reason is not None
+        or drill_protocol_status_code is not None
+    )
 
     tables_sites = [t for t in (build_implant_table(sites), build_drilling_table(sites), build_distance_table(sites, constraints),
                                 build_pair_table(sites, constraints), build_constraint_table(constraints)) if t]
+    drill_section: Optional[Dict[str, Any]] = None
+    _assert_single_site_plan_consistency(
+        case,
+        sites,
+        strict_pose=(drilling_sequence is not None or want_drill_section),
+        knowledge_base_path=knowledge_base_path,
+    )
     if drilling_sequence is not None:
+        if drill_protocol_blocked_reason is not None or drill_protocol_status_code is not None:
+            from ivn.guide import GuideError
+
+            raise GuideError("Không thể đồng thời truyền trình tự khoan hợp lệ và trạng thái BLOCKED")
         if case.get("coordinate_frame") != "CBCT_LPS":
             from ivn.guide import GuideError
 
             raise GuideError("Bảng khoan cần hồ sơ CBCT_LPS")
-        tables_sites.append(_site_protocol_table(sites, drilling_sequence))
+        table = _site_protocol_table(sites, drilling_sequence)
+        if want_drill_section:
+            site_fdi = sites[0].get("fdi") if len(sites) == 1 else case.get("site_fdi")
+            drill_section = build_drill_protocol_section(drilling_sequence, site_fdi=site_fdi)
+        else:
+            tables_sites.append(table)
+    elif want_drill_section:
+        site_fdi = sites[0].get("fdi") if len(sites) == 1 else case.get("site_fdi")
+        drill_section = build_drill_protocol_section(
+            None,
+            blocked_reason=drill_protocol_blocked_reason,
+            status_code=drill_protocol_status_code,
+            site_fdi=site_fdi,
+        )
     items_sites: List[Dict[str, str]] = []
     if not sites:
         items_sites.append({"label": "Vị trí implant", "value": UNMEASURED_TEXT})
@@ -670,7 +1309,7 @@ def build_k14_sections(case: Dict[str, Any], *,
     limit_notes = ["Mức kiểm chứng: " + " ".join(verification_lines(case))]
     limit_notes += ["[%s | %s] %s" % (lim["id"], lim["ref"], lim["text"]) for lim in limits]
 
-    return [
+    sections: List[Dict[str, Any]] = [
         {"id": "implant_sites", "title": "Bảng implant theo vị trí & khoảng cách an toàn",
          "notes": [], "items": items_sites, "tables": tables_sites},
         {"id": "safety_warnings", "title": "Cảnh báo an toàn", "notes": warn_notes,
@@ -678,11 +1317,17 @@ def build_k14_sections(case: Dict[str, Any], *,
         {"id": "limitations", "title": "Giới hạn & mức kiểm chứng", "notes": limit_notes,
          "items": [], "tables": []},
     ]
+    if drill_section is not None:
+        sections.insert(1, drill_section)
+    return sections
 
 
 __all__ = [
-    "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE", "LEVEL_VIOLATION",
-    "LEVEL_WARNING", "UNMEASURED_TEXT", "applicable_limitations", "axis_tilt_deg", "build_k14_sections",
-    "build_drill_protocol_table", "build_warnings", "ceil_str", "collect_constraints", "collect_sites",
-    "floor_str", "verification_lines",
+    "ALLOWED_DRILL_BLOCKED_CODES", "DATA_KIND_VERIFICATION", "DISPLAY_DIGITS", "DRILL_BLOCKED_TEMPLATES",
+    "DRILL_CODE_CONFLICT", "DRILL_CODE_INVALID_KIT", "DRILL_CODE_MISSING_KIT", "DRILL_CODE_POSE_MISMATCH",
+    "DRILL_CODE_SIMULATED_FORBIDDEN", "DRILL_PROTOCOL_RESEARCH_LABEL", "DRILL_STATUS_BLOCKED",
+    "KNOWN_LIMITATIONS", "LEVEL_NOT_COMPUTABLE", "LEVEL_VIOLATION", "LEVEL_WARNING", "UNMEASURED_TEXT",
+    "applicable_limitations", "axis_tilt_deg", "build_drill_protocol_section", "build_drill_protocol_table",
+    "build_k14_sections", "build_warnings", "ceil_str", "collect_constraints", "collect_sites", "floor_str",
+    "is_simulated_kit", "resolve_drill_protocol_section", "verification_lines",
 ]

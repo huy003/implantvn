@@ -75,23 +75,203 @@ def _draft_measurement_items(bundle: Any, pose: Any) -> List[Dict[str, str]]:
     return items
 
 
+def _draft_drill_protocol_section(
+    session: Any,
+    pose: Any,
+    *,
+    drilling_sequence: Any = None,
+    drill_protocol_inputs: Optional[Sequence[Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve draft drill protocol table for ``export_draft_report``.
+
+    Enforces one uniform gate across all three sources (auto-lookup, explicit
+    ``drilling_sequence``, explicit ``drill_protocol_inputs``): simulated kits are
+    allowed ONLY when ``demo_mode=True``, ``data_kind == REAL_ANONYMIZED_CBCT``,
+    and ``case_key in ("real_lower", "real_upper")``.
+    """
+    from ivn.catalog import CatalogError
+    from ivn.guide import GuideError
+    from ivn.report_data import (
+        DRILL_CODE_CONFLICT,
+        DRILL_CODE_INVALID_KIT,
+        DRILL_CODE_MISSING_KIT,
+        DRILL_CODE_POSE_MISMATCH,
+        build_drill_protocol_section,
+        is_simulated_kit,
+        resolve_drill_protocol_section,
+    )
+
+    from .real_plan import _plan_matches_pose, _validate_sequence_for_pose, _verify_real_catalog_match
+    from .real_sample import REAL_DATA_KIND, is_real_key
+    from .real_unlock import real_catalog_status
+
+    fdi = session.real_fdi_confirmed
+    b = session.demo_bundle
+    sim_allowed = (
+        bool(session.demo_mode)
+        and bool(session.is_real_case())
+        and not bool(session.is_clinic_case())
+        and is_real_key(getattr(b, "case_key", None))
+        and getattr(b, "data_kind", None) == REAL_DATA_KIND
+    )
+
+    if drilling_sequence is not None and drill_protocol_inputs is not None:
+        return build_drill_protocol_section(
+            None,
+            status_code=DRILL_CODE_CONFLICT,
+            site_fdi=fdi,
+        )
+
+    if drilling_sequence is not None:
+        sim = is_simulated_kit(getattr(drilling_sequence, "kit", None))
+        if sim and not sim_allowed:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_MISSING_KIT,
+                site_fdi=fdi,
+            )
+        err = _validate_sequence_for_pose(
+            pose,
+            drilling_sequence,
+            allow_uncataloged_pose=(sim and sim_allowed),
+        )
+        if err is not None:
+            code = (
+                DRILL_CODE_POSE_MISMATCH
+                if ("vị trí" in err or "catalog_ref" in err)
+                else DRILL_CODE_INVALID_KIT
+            )
+            return build_drill_protocol_section(None, status_code=code, site_fdi=fdi)
+        if not (sim and sim_allowed):
+            cat_err = _verify_real_catalog_match(pose, drilling_sequence)
+            if cat_err is not None:
+                cat_items, status_err = real_catalog_status()
+                code = DRILL_CODE_MISSING_KIT if (status_err or not cat_items or "Thiếu" in cat_err) else DRILL_CODE_INVALID_KIT
+                return build_drill_protocol_section(None, status_code=code, site_fdi=fdi)
+        return build_drill_protocol_section(drilling_sequence, site_fdi=fdi)
+
+    if drill_protocol_inputs is not None:
+        if not isinstance(drill_protocol_inputs, (tuple, list)) or len(drill_protocol_inputs) != 4:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_MISSING_KIT,
+                site_fdi=fdi,
+            )
+        plan, sleeve, kit, review = drill_protocol_inputs
+        if kit is None or plan is None or sleeve is None or review is None:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_MISSING_KIT,
+                site_fdi=fdi,
+            )
+        sim = is_simulated_kit(kit)
+        if sim and not sim_allowed:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_MISSING_KIT,
+                site_fdi=fdi,
+            )
+        err = _plan_matches_pose(pose, plan, allow_uncataloged_pose=(sim and sim_allowed))
+        if err is not None:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_INVALID_KIT,
+                site_fdi=fdi,
+            )
+        if not (sim and sim_allowed):
+            from ivn.drill_protocol import build_drilling_sequence
+
+            try:
+                built_seq = build_drilling_sequence(plan, sleeve, kit, review)
+            except (GuideError, CatalogError, TypeError, ValueError):
+                return build_drill_protocol_section(
+                    None,
+                    status_code=DRILL_CODE_INVALID_KIT,
+                    site_fdi=fdi,
+                )
+            cat_err = _verify_real_catalog_match(pose, built_seq)
+            if cat_err is not None:
+                cat_items, status_err = real_catalog_status()
+                code = DRILL_CODE_MISSING_KIT if (status_err or not cat_items or "Thiếu" in cat_err) else DRILL_CODE_INVALID_KIT
+                return build_drill_protocol_section(None, status_code=code, site_fdi=fdi)
+            return build_drill_protocol_section(built_seq, site_fdi=fdi)
+        sec = resolve_drill_protocol_section(plan, sleeve, kit, review, site_fdi=fdi)
+        if not sec.get("blocked") and sec.get("status_code") == "SIMULATED_KIT" and not sim_allowed:
+            return build_drill_protocol_section(
+                None,
+                status_code=DRILL_CODE_MISSING_KIT,
+                site_fdi=fdi,
+            )
+        return sec
+
+    if not sim_allowed:
+        return build_drill_protocol_section(
+            None,
+            status_code=DRILL_CODE_MISSING_KIT,
+            site_fdi=fdi,
+        )
+
+    try:
+        from . import guide_export_step, reg_step
+
+        jaw = {"mandible": "lower", "maxilla": "upper"}.get(getattr(b, "pathway", None))
+        if jaw is None:
+            raise GuideError("Chưa xác định hàm trên hay hàm dưới.")
+        teeth, _normals, _info = reg_step.teeth_target_from_bundle(b, reg_step.load_registration_preset())
+        demo_plan, sleeve, kit, review, _opening = guide_export_step.simulated_drill_inputs(
+            pose.to_plan(), teeth, jaw
+        )
+    except (GuideError, CatalogError, ValueError, KeyError, RuntimeError, TypeError):
+        return build_drill_protocol_section(
+            None,
+            status_code=DRILL_CODE_MISSING_KIT,
+            site_fdi=fdi,
+        )
+    return resolve_drill_protocol_section(demo_plan, sleeve, kit, review, site_fdi=fdi)
+
+
 def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path) -> Path:
     try:
         import qt
     except ImportError:
+        qt = None
+    if qt is None or not (hasattr(qt, "QPrinter") and hasattr(qt, "QTextDocument") and hasattr(qt, "QFont")):
         from ivn.report_pdf import render_sections_pdf
 
-        return render_sections_pdf(sections, case_id, target)
+        return render_sections_pdf(sections, case_id, target, allow_fallback=True)
 
     # QPrinter có sẵn trong Slicer 5.8.1, kể cả khi chưa cài matplotlib.
     escape = html.escape
     markup = ['<meta charset="utf-8"><h1 style="margin:0">ImplantVN · Báo cáo ca mẫu</h1>']
     for section in sections:
-        markup.append(f'<h2 style="margin:10px 0 4px">{escape(section["title"])}</h2>')
-        for note in section["notes"]:
-            markup.append(f'<p style="margin:3px 0; color:#8a3000; background-color:#fff0ce"><b>{escape(note)}</b></p>')
-        for item in section["items"]:
-            markup.append(f'<p style="margin:2px 0"><b>{escape(item["label"])}</b> · {escape(str(item["value"]))}</p>')
+        markup.append(f'<h2 style="margin:10px 0 4px">{escape(str(section["title"]))}</h2>')
+        for note in section.get("notes", ()):
+            markup.append(f'<p style="margin:3px 0; color:#8a3000; background-color:#fff0ce"><b>{escape(str(note))}</b></p>')
+        for item in section.get("items", ()):
+            markup.append(f'<p style="margin:2px 0"><b>{escape(str(item["label"]))}</b> · {escape(str(item["value"]))}</p>')
+        for table in section.get("tables", ()):
+            t_title = table.get("title")
+            if t_title:
+                markup.append(f'<p style="margin:6px 0 2px"><b>{escape(str(t_title))}</b></p>')
+            headers = table.get("headers", ())
+            rows = table.get("rows", ())
+            markup.append(
+                '<table border="1" cellspacing="0" cellpadding="3" width="100%" '
+                'style="border-collapse:collapse; font-size:8pt;">'
+            )
+            if headers:
+                markup.append(
+                    '<thead><tr style="background-color:#cbd5e1">'
+                    + "".join(f'<th align="left">{escape(str(h))}</th>' for h in headers)
+                    + "</tr></thead>"
+                )
+            markup.append("<tbody>")
+            for idx, row in enumerate(rows):
+                bg = ' style="background-color:#f8fafc"' if idx % 2 == 1 else ""
+                markup.append(
+                    f"<tr{bg}>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in row) + "</tr>"
+                )
+            markup.append("</tbody></table>")
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".implantvn-draft-", dir=target.parent) as work:
         staged = Path(work) / target.name
@@ -538,7 +718,13 @@ class ShellSession:
         shutil.copy2(self.demo_bundle.pdf_path, out)
         return out
 
-    def export_draft_report(self, dest_dir: Path) -> Path:
+    def export_draft_report(
+        self,
+        dest_dir: Path,
+        *,
+        drilling_sequence: Any = None,
+        drill_protocol_inputs: Optional[Sequence[Any]] = None,
+    ) -> Path:
         """PDF nháp ca thật, dùng pose hiện tại và không ghi trạng thái duyệt."""
         if not self.demo_mode or not self.is_real_case():
             raise WorkflowGateError("PDF nháp chỉ dành cho ca mẫu thật ở chế độ Trải nghiệm")
@@ -550,6 +736,12 @@ class ShellSession:
         meta = b.meta
         fdi = self.real_fdi_confirmed
         source = "Vị trí xem thử ở Bước 7" if self.plan_edit is None and self.real_seed is None else "Mốc L8 / chỉnh sửa Bước 7"
+        drill_section = _draft_drill_protocol_section(
+            self,
+            pose,
+            drilling_sequence=drilling_sequence,
+            drill_protocol_inputs=drill_protocol_inputs,
+        )
         sections = [
             {"title": "Hồ sơ ca mẫu và trạng thái duyệt",
              "notes": [DRAFT_REPORT_STAMP_VI, b.disclaimer_vi],
@@ -574,6 +766,7 @@ class ShellSession:
             {"title": "Số đo tham khảo từ phân đoạn",
              "notes": ["ESTIMATED — Số đo từ mask nháp. Kết luận an toàn: UNKNOWN."],
              "items": _draft_measurement_items(b, pose)},
+            drill_section,
         ]
         return _render_draft_pdf(sections, b.case_id, Path(dest_dir) / f"report_{b.case_key}_DRAFT.pdf")
 
