@@ -1458,13 +1458,17 @@ def waxup_opposites(points: Any, *, axis: Any) -> Tuple[np.ndarray, int]:
     the directed local axis avoids an undefined rotation axis at antiparallel.
 
     Heights are evaluated after centering at the loop centroid with tie band
-    ``tol = 4096 * 2**-53 * max|p - centroid|`` (CAD 1800cab60 first-minimum tie
-    rule). Verified SE(3) invariance domain in ``CBCT_LPS``: loop radius
-    ``R >= 1.0 mm`` (covering K21 ``min_perimeter_mm >= 6.0 mm``), translations
-    ``||t|| <= 1000 mm`` and ``SO(3)`` rotation roundtrips preserve exact ties
-    while separating non-ties ``>= 1e-10 mm`` (``>= 1e-11 mm`` at ``R >= 3 mm``);
-    inputs inside ``~tol`` or with extreme ``||t|| / R >> 1e3`` are bounded by
-    IEEE-754 float64 coordinate precision.
+    ``tol = 2**-53 * (16384 + 64 * max|p - centroid| + 16 * |centroid|)`` in
+    ``CBCT_LPS`` mm; pair height sums ``H_i`` within ``min(H) + tol`` tie-break
+    to the smallest index ``i`` (CAD 1800cab60 first-minimum rule). Verified
+    SE(3) invariance domain matching ``prosthetic_bsr_observed.json``
+    (``min_perimeter_mm = 1.0`` to ``max_perimeter_mm = 45.0``, loop radii
+    ``R = 0.16..7.2 mm``, loop centers ``|centroid| <= 300 mm``, rigid
+    translations ``||t|| <= 1000 mm`` including axis-parallel translations, and
+    ``SO(3)`` rotation roundtrips): preserves exact height ties while separating
+    height-sum differences ``> tol`` (including ``z[1] = -1e-11 mm`` across
+    ``n >= 3`` at ``R = 3 mm``); height-sum differences inside ``[0, tol]`` are
+    treated as ties, and ``||t|| >> 1e3 mm`` is bounded by IEEE-754 float64.
     """
     p = np.asarray(points, dtype=float)
     if p.ndim != 2 or p.shape[1] != 3 or len(p) < 3 or not np.isfinite(p).all():
@@ -1479,10 +1483,11 @@ def _opposite_pairs(p: np.ndarray, axis: np.ndarray) -> Tuple[np.ndarray, int]:
     opposite = np.roll(p, -half, axis=0)
     if len(p) % 2:
         opposite = 0.5 * opposite + 0.5 * np.roll(opposite, -1, axis=0)
-    # Center at the loop centroid and scale the tie band by max |p - centroid|
-    # (4096 * u * r, ~4.55e-13 * r) so SE(3) poses in CBCT_LPS (||t|| <= 1000 mm
-    # on K21 radii) preserve exact height ties (CAD 1800cab60) without widening
-    # the tie band to >= 1e-11 mm perturbations at R = 3 mm.
+    # Decompose the IEEE-754 float64 tie band in CBCT_LPS (mm) into the
+    # ||t|| <= 1000 mm roundtrip floor (16384 * u ~ 1.82e-12 mm), intrinsic
+    # loop radius rounding (64 * u * r), and current world-offset rounding
+    # (16 * u * |centroid|), preserving exact ties across off-origin loops and
+    # small K21 perimeters (>= 1.0 mm) while separating 1e-11 mm non-ties.
     centroid = p.mean(axis=0)
     rel = p - centroid
     opp_rel = np.roll(rel, -half, axis=0)
@@ -1492,7 +1497,8 @@ def _opposite_pairs(p: np.ndarray, axis: np.ndarray) -> Tuple[np.ndarray, int]:
     low = int(np.argmin(heights))
     u = np.finfo(float).eps / 2.0
     radius = float(np.linalg.norm(rel, axis=1).max())
-    tol = (4096.0 * u) * radius
+    centroid_norm = float(np.linalg.norm(centroid))
+    tol = u * (16384.0 + 64.0 * radius + 16.0 * centroid_norm)
     low = int(np.flatnonzero(heights <= heights[low] + tol)[0])
     return opposite, low
 

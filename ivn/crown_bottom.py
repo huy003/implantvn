@@ -22,7 +22,7 @@ Khoảng cách trắc địa: ``dijkstra`` chạy theo đồ thị cạnh (cận
 bằng Dijkstra rồi tinh chỉnh bằng trải phẳng nội tại 2D qua cạnh chung (dải pháp tuyến từ cạnh nguồn 0 + nón điểm
 nguồn từ hạt biên và đỉnh yên ngựa có lọc Chen-Han, Bellman và khử lặp cửa sổ bị lấn át trên cùng nửa cạnh có hướng,
 kèm giãn cạnh đơn điệu ``w(v) <= w(u) + |v - u|``). Từ chối fail-closed lưới có cạnh không đa tạp (> 2 mặt phân biệt)
-và giới hạn trần số cửa sổ sống (``_MAX_ACTIVE_WINDOWS``); sai số đo ở ``tests/test_crown_bottom.py``,
+và giới hạn trần tổng số cửa sổ dự kiến trước cấp phát (``_MAX_ACTIVE_WINDOWS``); sai số đo ở ``tests/test_crown_bottom.py``,
 ``tests/test_v2_49_geodesic_and_se3_invariance.py`` và ``docs/knowledge/K23.md``.
 
 Mọi hằng (A, g, L, a, T, c, spacing, cận) là THAM SỐ BẮT BUỘC; không có giá trị mặc định lâm sàng. Fail closed:
@@ -446,7 +446,7 @@ def _unfold_2d(mesh: Dict[str, Any], src_he: np.ndarray, dst_he: np.ndarray,
     return pts2, va[:, None] * e2 + vb[:, None] * m2
 
 
-def _expand_he_transitions(mesh: Dict[str, Any], exit_he: np.ndarray):
+def _expand_he_transitions(mesh: Dict[str, Any], exit_he: np.ndarray, already_queued: int = 0):
     ptr = mesh["tr_ptr"]
     cnt = ptr[exit_he + 1] - ptr[exit_he]
     keep = cnt > 0
@@ -456,11 +456,11 @@ def _expand_he_transitions(mesh: Dict[str, Any], exit_he: np.ndarray):
     k_idx = np.flatnonzero(keep)
     c_keep = cnt[k_idx]
     if np.all(c_keep == 1):
-        _check_window_budget(int(len(k_idx)))
+        _check_window_budget(int(already_queued) + int(len(k_idx)))
         tr_idx = ptr[exit_he[k_idx]]
         return k_idx, exit_he[k_idx], mesh["tr_dst"][tr_idx], mesh["tr_same"][tr_idx]
     total_out = int(c_keep.sum())
-    _check_window_budget(total_out)
+    _check_window_budget(int(already_queued) + total_out)
     row_idx = np.repeat(k_idx, c_keep)
     starts = ptr[exit_he[k_idx]]
     offsets = np.arange(total_out, dtype=np.int64) - np.repeat(np.cumsum(c_keep) - c_keep, c_keep)
@@ -545,6 +545,7 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
 
         r = cur_he - 3 * tc
         next_hes, next_U, next_t, next_n, next_t0, next_t1 = [], [], [], [], [], []
+        queued_next = 0
         for dr in (1, 2):
             ex_he = 3 * tc + (r + dr) % 3
             Ea = mesh["Pa"][ex_he]
@@ -592,7 +593,7 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
             if not np.any(keep_s):
                 continue
             idx_v = idx_v[keep_s]
-            row_i, src_h, dst_h, same_d = _expand_he_transitions(mesh, ex_he[idx_v])
+            row_i, src_h, dst_h, same_d = _expand_he_transitions(mesh, ex_he[idx_v], queued_next)
             if len(row_i) == 0:
                 continue
             sel = idx_v[row_i]
@@ -656,9 +657,10 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
             next_n.append(nv2)
             next_t0.append(lt_s)
             next_t1.append(ht_s)
+            queued_next += int(len(dst_h))
         if not next_hes:
             return
-        _check_window_budget(sum(int(len(x)) for x in next_hes))
+        _check_window_budget(queued_next)
         cur_he = np.concatenate(next_hes)
         U = np.concatenate(next_U)
         t_vec = np.concatenate(next_t)
@@ -671,7 +673,8 @@ def _propagate_intrinsic_beams(mesh: Dict[str, Any], f: np.ndarray, d: np.ndarra
 def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray, d: np.ndarray,
                                corner_best_d: np.ndarray, corner_best_dir: np.ndarray,
                                source_verts: np.ndarray, cutoff_mm: float, max_hops: int,
-                               seed_he_mask: Optional[np.ndarray] = None) -> None:
+                               seed_he_mask: Optional[np.ndarray] = None,
+                               tri_all_seed_edges: Optional[np.ndarray] = None) -> None:
     if len(source_verts) == 0:
         return
     src_mask = np.zeros(v_count, dtype=bool)
@@ -682,12 +685,14 @@ def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray
     u_gid = f[t_idx, r_idx]
     delta0 = d[u_gid]
     ok0 = delta0 <= cutoff_mm
+    if tri_all_seed_edges is not None:
+        ok0 = ok0 & (~tri_all_seed_edges[t_idx])
     t_idx, r_idx, delta0 = t_idx[ok0], r_idx[ok0], delta0[ok0]
     if len(t_idx) == 0:
         return
+    _check_window_budget(int(len(t_idx)))
     S0 = mesh["P"][t_idx, r_idx]
     ex_he0 = 3 * t_idx + (r_idx + 1) % 3
-    _check_window_budget(int(len(ex_he0)))
     w0_init = np.zeros(len(ex_he0), dtype=np.float64)
     w1_init = mesh["he_len"][ex_he0].copy()
 
@@ -842,6 +847,7 @@ def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray
 
         r = cur_he - 3 * tc
         next_hes, next_S, next_d, next_w0, next_w1 = [], [], [], [], []
+        queued_next = 0
         for dr in (1, 2):
             ex_he = 3 * tc + (r + dr) % 3
             Ea = mesh["Pa"][ex_he]
@@ -886,7 +892,7 @@ def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray
             idx_g = idx_g[valid_w]
             s0_ex, s1_ex, Elg = s0_ex[valid_w], s1_ex[valid_w], Elg[valid_w]
 
-            row_i, src_h, dst_h, same_d = _expand_he_transitions(mesh, ex_he[idx_g])
+            row_i, src_h, dst_h, same_d = _expand_he_transitions(mesh, ex_he[idx_g], queued_next)
             if len(row_i) == 0:
                 continue
             sel = idx_g[row_i]
@@ -899,10 +905,11 @@ def _propagate_intrinsic_cones(mesh: Dict[str, Any], v_count: int, f: np.ndarray
             next_d.append(delta[sel])
             next_w0.append(nw0)
             next_w1.append(nw1)
+            queued_next += int(len(dst_h))
 
         if not next_hes:
             return
-        _check_window_budget(sum(int(len(x)) for x in next_hes))
+        _check_window_budget(queued_next)
         cur_he = np.concatenate(next_hes)
         S = np.concatenate(next_S)
         delta = np.concatenate(next_d)
@@ -932,13 +939,15 @@ def _intrinsic_unfolded_geodesic(v: np.ndarray, f: np.ndarray, edges: np.ndarray
         seed_he_mask = (margin_next[gu] == gw) | (margin_next[gw] == gu)
     else:
         seed_he_mask = seed_mask[gu] & seed_mask[gw]
+    tri_all_seed_edges = seed_he_mask.reshape(-1, 3).all(axis=1)
+    beam_seed_he_mask = seed_he_mask & (~tri_all_seed_edges[mesh["he_t"]])
 
-    _propagate_intrinsic_beams(mesh, f, d, corner_best_d, corner_best_dir, seed_he_mask, cutoff_mm, max_hops)
+    _propagate_intrinsic_beams(mesh, f, d, corner_best_d, corner_best_dir, beam_seed_he_mask, cutoff_mm, max_hops)
 
     has_nonseed = (~seed_mask[f]).any(axis=1)
     bnd_seeds = np.intersect1d(seeds, np.unique(f[has_nonseed]))
     _propagate_intrinsic_cones(mesh, n, f, d, corner_best_d, corner_best_dir,
-                               bnd_seeds, cutoff_mm, max_hops, seed_he_mask)
+                               bnd_seeds, cutoff_mm, max_hops, seed_he_mask, tri_all_seed_edges)
 
     ew = np.linalg.norm(v[edges[:, 0]] - v[edges[:, 1]], axis=1)
     lim = cutoff_mm * _DIJKSTRA_CUT_FACTOR
@@ -997,10 +1006,11 @@ def geodesic_from_margin(V: Any, F: Any, seed_vertex_ids: Any = None, *, cutoff_
     Với ID tạo vòng cạnh kín theo thứ tự truyền, chỉ nội suy hai nguồn
     dọc cạnh của vòng, kể cả cạnh nối cuối với đầu. Tập scalar không có thứ tự.
     ``dijkstra``: đường đi theo cạnh (cận trên của trắc địa thật).
-    ``dijkstra_ks``: khởi tạo bằng Dijkstra rồi tinh chỉnh bằng trải phẳng nội tại 2D (dải pháp tuyến cạnh nguồn +
+    ``dijkstra_ks``: khởi tạo bằng Dijkstra rồi tinh chỉnh bằng trải phẳng nội tại 2D (dải pháp tuyến cạnh nguồn biên +
     nón đỉnh nguồn/yên ngựa có lọc Chen-Han, Bellman và khử lặp cửa sổ bị lấn át trên cùng nửa cạnh có hướng, kèm
-    giãn cạnh đơn điệu ``w(v) <= w(u) + |v - u|``). Khử mặt lặp đúng bộ ba chỉ số đỉnh (không gộp đỉnh), từ chối
-    cạnh không đa tạp (> 2 mặt phân biệt) và ném ``CrownBottomError`` nếu không hội tụ hoặc vượt ``_MAX_ACTIVE_WINDOWS``.
+    giãn cạnh đơn điệu ``w(v) <= w(u) + |v - u|``). Khử mặt lặp đúng bộ ba chỉ số đỉnh (không gộp đỉnh), bỏ qua tam
+    giác nằm trọn trong miền nguồn 0, từ chối cạnh không đa tạp (> 2 mặt phân biệt) và ném ``CrownBottomError`` trước
+    khi cấp phát nếu tổng cửa sổ dự kiến vượt ``_MAX_ACTIVE_WINDOWS`` hoặc không hội tụ.
     """
     v, f = _distance_mesh(V, F)
     if (seed_vertex_ids is None) == (selection_scalars is None):

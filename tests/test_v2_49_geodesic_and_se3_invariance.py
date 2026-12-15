@@ -7,6 +7,8 @@ radii), and AUDIT-V249 P1 / P2-1 / P2-2 regressions. RESEARCH ONLY.
 """
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 import pytest
 from scipy.sparse.csgraph import dijkstra
@@ -14,7 +16,7 @@ from scipy.spatial.transform import Rotation
 
 from ivn import crown_bottom as cb
 from ivn import margin_line as ml
-from ivn.frames import apply, assert_rigid
+from ivn.frames import apply, assert_rigid, inverse_rigid
 from tests.crown_bottom_meshes import stagger_cyl
 
 AXES_6 = (
@@ -357,9 +359,9 @@ def test_audit_v249_p1_duplicated_faces_8_and_60_bounded_windows(monkeypatch):
     peak_rows = 0
     orig_expand = cb._expand_he_transitions
 
-    def tracked_expand(mesh, exit_he):
+    def tracked_expand(*args, **kwargs):
         nonlocal peak_rows
-        out = orig_expand(mesh, exit_he)
+        out = orig_expand(*args, **kwargs)
         peak_rows = max(peak_rows, int(len(out[0])))
         return out
 
@@ -489,7 +491,7 @@ def test_audit_v249_saddle_fan_slivers_and_partial_face_flip():
 
 
 def test_audit_v249_p2_2_se3_domain_and_1e11_perturbation_separation():
-    """Tightened 4096*u*r tie bound keeps 0 tie loss up to 1000 mm and separates 1e-11 mm at R=3 mm."""
+    """Decomposed tie bound keeps 0 tie loss up to 1000 mm and separates 1e-11 mm at R=3 mm."""
     rng = np.random.default_rng(249)
     z_ax = np.array([0.0, 0.0, 1.0])
     for t_mm in (0.0, 60.0, 150.0, 500.0, 1000.0):
@@ -504,3 +506,92 @@ def test_audit_v249_p2_2_se3_domain_and_1e11_perturbation_separation():
                 _, low_e11 = ml.waxup_opposites(apply(inv, apply(mat, p_e11)), axis=z_ax)
                 assert low_tie == 0
                 assert low_e11 == 1
+
+
+def test_audit_v249r_p2_a_off_origin_loops_small_perimeters_and_1e11_separation():
+    """AUDIT_V249R P2-A: 3000 axis-parallel t=999 roundtrips on off-origin R=1.01/0.25 ties and R=3 1e-11."""
+    axis = np.array([0.0, 0.0, 1.0])
+    a32 = np.arange(32) * 2.0 * np.pi / 32.0
+    for radius, z_center in ((1.01, 250.0), (1.01, 100.0), (0.25, 0.0), (0.25, 250.0)):
+        rng = np.random.default_rng(249)
+        pts = np.c_[radius * np.cos(a32), radius * np.sin(a32), np.full(32, z_center)]
+        for _ in range(3000):
+            mat = np.eye(4, dtype=np.float64)
+            rot = Rotation.random(random_state=rng).as_matrix()
+            mat[:3, :3] = rot
+            mat[:3, 3] = 999.0 * rot[:, 2]
+            assert_rigid(mat)
+            posed = apply(mat, pts)
+            back = apply(inverse_rigid(mat), posed)
+            assert ml.waxup_opposites(posed, axis=rot[:, 2])[1] == 0
+            assert ml.waxup_opposites(back, axis=axis)[1] == 0
+
+    for n in (3, 32):
+        rng = np.random.default_rng(249)
+        an = np.arange(n) * 2.0 * np.pi / n
+        pts_e11 = np.c_[3.0 * np.cos(an), 3.0 * np.sin(an), np.full(n, 250.0)]
+        pts_e11[1, 2] -= 1e-11
+        for _ in range(3000):
+            mat = np.eye(4, dtype=np.float64)
+            rot = Rotation.random(random_state=rng).as_matrix()
+            mat[:3, :3] = rot
+            mat[:3, 3] = 999.0 * rot[:, 2]
+            posed = apply(mat, pts_e11)
+            back = apply(inverse_rigid(mat), posed)
+            assert ml.waxup_opposites(posed, axis=rot[:, 2])[1] == 1
+            assert ml.waxup_opposites(back, axis=axis)[1] == 1
+
+    a8 = np.arange(8) * 2.0 * np.pi / 8.0
+    p22 = np.c_[22.0 * np.cos(a8), 22.0 * np.sin(a8), np.zeros(8)]
+    p22[1, 2] = -1e-11
+    assert ml.waxup_opposites(p22, axis=axis)[1] == 1
+
+
+def test_audit_v249r_p2_b_pre_allocation_budget_and_dense_scalar_boundary_only(monkeypatch):
+    """AUDIT_V249R P2-B: 301x301 grid queues only 300 boundary beams on i-150 and never allocates >250000."""
+    n = 301
+    h_mm = 0.03125
+    jj, ii = np.mgrid[:n, :n]
+    verts = np.column_stack((ii.ravel() * h_mm, jj.ravel() * h_mm, np.zeros(n * n, dtype=np.float64)))
+    a_idx = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)[None, :]).ravel()
+    faces = np.vstack(
+        (
+            np.column_stack((a_idx, a_idx + 1, a_idx + n + 1)),
+            np.column_stack((a_idx, a_idx + n + 1, a_idx + n)),
+        )
+    ).astype(np.int64)
+
+    orig_check = cb._check_window_budget
+    max_queued_in_lists = 0
+    init_beam_count = 0
+
+    def spy_budget(n_win: int) -> None:
+        nonlocal max_queued_in_lists, init_beam_count
+        frame = inspect.currentframe()
+        if frame is not None:
+            frame = frame.f_back
+        while frame is not None:
+            loc = frame.f_locals
+            if "next_hes" in loc:
+                max_queued_in_lists = max(max_queued_in_lists, sum(int(len(x)) for x in loc["next_hes"]))
+            if frame.f_code.co_name == "_propagate_intrinsic_beams" and "init_he" in loc and "cur_he" not in loc:
+                init_beam_count = int(len(loc["init_he"]))
+            frame = frame.f_back
+        orig_check(n_win)
+
+    monkeypatch.setattr(cb, "_check_window_budget", spy_budget)
+
+    scalars = (ii.ravel() - 150).astype(np.float64)
+    w_patch = cb.geodesic_from_margin(verts, faces, selection_scalars=scalars, cutoff_mm=1.5, method="dijkstra_ks")
+    exact = np.maximum(0.0, (ii.ravel() - 150) * h_mm)
+    exact = np.where(exact > 1.5, np.inf, exact)
+    fin = np.isfinite(exact)
+    assert init_beam_count == 300
+    assert np.array_equal(np.isfinite(w_patch), fin)
+    np.testing.assert_allclose(w_patch[fin], exact[fin], rtol=0.0, atol=1e-13)
+
+    max_queued_in_lists = 0
+    seeds_22k = np.arange(n * n, dtype=np.int64).reshape(n, n)[1::2, 1::2].ravel()
+    with pytest.raises(cb.CrownBottomError, match="ngân sách"):
+        cb.geodesic_from_margin(verts, faces, seeds_22k, cutoff_mm=1.5, method="dijkstra_ks")
+    assert max_queued_in_lists <= cb._MAX_ACTIVE_WINDOWS
