@@ -891,6 +891,10 @@ def _build_annulus_footprint(
     return center, poly
 
 
+_OCCLUSAL_MAX_TILT_COS = math.cos(math.radians(35.0))
+_PLANAR_MAX_TILT_COS = math.cos(math.radians(40.0))  # Vỏ/mặt phẳng mỏng w0 <= 1e-3*w1 (không mơ hồ tráo trục 3D; giữ tương thích mặt nghiêng 3-4-5 = 36.87°)
+
+
 def _open_mesh_outward_check(
     P: np.ndarray,
     F: np.ndarray,
@@ -900,9 +904,11 @@ def _open_mesh_outward_check(
     total_area2: float,
     n: np.ndarray,
 ) -> None:
-    """Xác minh lưới hở có chiều quấn hướng ra ngoài (từ vành hở về phía mặt nhai), bất biến SE(3).
+    """Xác minh lưới hở có chiều quấn hướng ra ngoài theo từng vòng biên (bất biến SE(3)).
 
-    Lưới đảo winding ``F[:, ::-1]`` cho thể tích nón đóng âm và dịch chuyển tâm bề mặt ngược chiều ``n`` -> fail closed.
+    Đóng từng vòng biên riêng biệt bằng quạt từ tâm vòng ``c_L`` và tính thể tích có dấu tổng
+    ``6*V = sum((a - o)·cr) - sum_L((c_L - o)·A_L)``. Lưới đảo chiều quấn (kể cả cắt hở mặt nhai + đảo
+    ``F[:, ::-1]``) hoặc mặt phẳng suy biến đều cho ``v_closed6 <= 0`` -> fail closed.
     """
     edges = np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
     undir = np.sort(edges, axis=1)
@@ -910,29 +916,71 @@ def _open_mesh_outward_check(
     b_edges = edges[idx[counts == 1]]
     if len(b_edges) == 0:
         raise GuidePipelineError("Lưới hở thiếu cạnh biên hợp lệ để xác minh chiều quấn")
-    p0 = P[b_edges[:, 0]]
-    p1 = P[b_edges[:, 1]]
-    elens = np.linalg.norm(p1 - p0, axis=1)
-    tot_len = float(elens.sum())
-    if not math.isfinite(tot_len) or tot_len <= 0.0:
-        raise GuidePipelineError("Vành biên lưới hở suy biến")
-    c_rim = (elens[:, None] * (0.5 * (p0 + p1))).sum(axis=0) / tot_len
-    centroids = (a + P[F[:, 1]] + P[F[:, 2]]) / 3.0
-    c_surf = ((area2 / total_area2)[:, None] * centroids).sum(axis=0)
-    v_cap6 = float(np.einsum("ij,ij->", a - c_rim, cr))
-    h_offset = float((c_surf - c_rim) @ n)
+
+    out_map: Dict[int, List[int]] = {}
+    in_deg: Dict[int, int] = {}
+    out_deg: Dict[int, int] = {}
+    for row in b_edges:
+        u_i, v_i = int(row[0]), int(row[1])
+        out_map.setdefault(u_i, []).append(v_i)
+        out_deg[u_i] = out_deg.get(u_i, 0) + 1
+        in_deg[v_i] = in_deg.get(v_i, 0) + 1
+    for v_id in set(in_deg) | set(out_deg):
+        if in_deg.get(v_id, 0) != out_deg.get(v_id, 0):
+            raise GuidePipelineError("Biên lưới hở không khép kín thành vòng (không xác minh được chiều quấn)")
+    for nbrs in out_map.values():
+        nbrs.sort()
+
+    o = P.mean(axis=0)
+    surf_term = float(np.einsum("ij,ij->", a - o, cr))
+    cap_term = 0.0
+    n_closed_loops = 0
+    for start in sorted(out_map.keys()):
+        while out_map[start]:
+            cur = start
+            loop_u: List[int] = []
+            loop_v: List[int] = []
+            while out_map.get(cur):
+                nxt = out_map[cur].pop()
+                loop_u.append(cur)
+                loop_v.append(nxt)
+                cur = nxt
+                if cur == start:
+                    break
+            if cur != start or len(loop_u) < 3:
+                raise GuidePipelineError("Vành biên lưới hở không tạo thành vòng đóng hợp lệ")
+            p0 = P[np.asarray(loop_u, dtype=np.int64)] - o
+            p1 = P[np.asarray(loop_v, dtype=np.int64)] - o
+            elens = np.linalg.norm(p1 - p0, axis=1)
+            tot_len = float(elens.sum())
+            if not math.isfinite(tot_len) or tot_len <= 0.0:
+                raise GuidePipelineError("Vành biên lưới hở suy biến")
+            c_l = (elens[:, None] * (0.5 * (p0 + p1))).sum(axis=0) / tot_len
+            a_l = np.cross(p0 - c_l, p1 - c_l).sum(axis=0)
+            cap_term += float(c_l @ a_l)
+            n_closed_loops += 1
+
+    if n_closed_loops == 0:
+        raise GuidePipelineError("Lưới hở thiếu vòng biên đóng hợp lệ để xác minh chiều quấn")
+    v_closed6 = surf_term - cap_term
     scale = max(1e-6, math.sqrt(total_area2))
-    if not (math.isfinite(v_cap6) and math.isfinite(h_offset)):
-        raise GuidePipelineError("Không xác minh được chiều quấn lưới răng hở")
-    if v_cap6 <= 1e-9 * (scale ** 3) or h_offset <= 1e-6 * scale:
+    if not math.isfinite(v_closed6) or v_closed6 <= 1e-9 * (scale ** 3):
         raise GuidePipelineError("Lưới răng hở có chiều quấn đảo vào trong hoặc phẳng mơ hồ — không xác định được hướng nhai")
 
 
 def _is_hollow_dental_arch(pts_centered: np.ndarray, v1: np.ndarray, v2: np.ndarray) -> bool:
-    """Kiểm tra bất biến SE(3): đám mây trong mặt phẳng ``(v1, v2)`` có phải hình móng ngựa rỗng tâm (toàn cung) không."""
-    a2 = pts_centered @ v1
-    b2 = pts_centered @ v2
-    r2 = np.hypot(a2, b2)
+    """Kiểm tra bất biến SE(3): đám mây trong mặt phẳng ``(v1, v2)`` có phải toàn cung răng hình móng ngựa thật không.
+
+    Phân biệt chặt toàn cung răng (hai chiều mặt phẳng cung >= 35 mm, rỗng tâm, mở 1 phía về sau dạng chữ U) với
+    ROI khe mất răng trong mặt phẳng vành (kích thước nhỏ hoặc hai cột răng đối xứng hai bên khe hở dọc).
+    """
+    a1 = pts_centered @ v1
+    a2 = pts_centered @ v2
+    span1 = float(np.ptp(a1))
+    span2 = float(np.ptp(a2))
+    if not (math.isfinite(span1) and math.isfinite(span2)) or span1 < 35.0 or span2 < 35.0:
+        return False
+    r2 = np.hypot(a1, a2)
     rmed = float(np.median(r2))
     if not math.isfinite(rmed) or rmed <= 1e-6:
         return False
@@ -940,9 +988,33 @@ def _is_hollow_dental_arch(pts_centered: np.ndarray, v1: np.ndarray, v2: np.ndar
     in45 = float(np.mean(r2 < 0.45 * rmed))
     if p05_ratio < 0.45 or in45 > 0.02:
         return False
-    angles = np.arctan2(b2, a2)
-    bins = np.floor((angles + math.pi) / (2.0 * math.pi) * 24.0).astype(np.int64) % 24
-    return int(len(np.unique(bins))) >= 10
+    # Hình móng ngựa (chữ U): dải đường giữa |a2| <= 0.30*(span2/2) có răng tập trung ở đúng 1 phía của v1 (phía trước)
+    # và trống ở phía đối diện (phía sau họng). Khe mất răng vành hoặc khung kín 4 cạnh bị loại hoàn toàn.
+    mid = np.abs(a2) <= 0.30 * (0.5 * span2)
+    n_pos = int(np.sum(mid & (a1 > 0.0)))
+    n_neg = int(np.sum(mid & (a1 < 0.0)))
+    n_max = max(n_pos, n_neg)
+    n_min = min(n_pos, n_neg)
+    if n_max < max(20, int(0.03 * len(a1))) or n_min > 0.05 * n_max:
+        return False
+    angles = np.arctan2(a2, a1)
+    occ = np.zeros(24, dtype=bool)
+    occ[np.floor((angles + math.pi) / (2.0 * math.pi) * 24.0).astype(np.int64) % 24] = True
+    if int(occ.sum()) < 10 or bool(occ.all()):
+        return False
+    start = int(np.argmax(occ))
+    empty_runs: List[int] = []
+    run = 0
+    for i in range(24):
+        if not occ[(start + i) % 24]:
+            run += 1
+        elif run:
+            empty_runs.append(run)
+            run = 0
+    if run:
+        empty_runs.append(run)
+    # Phải có ít nhất 1 khoảng mở sau (>= 30°) và không có >= 2 khe rộng đối diện (>= 45° mỗi khe).
+    return max(empty_runs, default=0) >= 2 and sum(1 for r in empty_runs if r >= 3) <= 1
 
 
 def occlusal_axis(
@@ -954,14 +1026,17 @@ def occlusal_axis(
 ) -> np.ndarray:
     """Hướng nhai ``up`` (đơn vị, từ chân răng tới mặt nhai). ESTIMATED.
 
+    - Mọi nhánh đều kiểm định góc lệch so với tham chiếu hiệu dụng ``ref`` (``reference_up_lps`` nếu được truyền,
+      hoặc cực giải phẫu chuẩn ``CBCT_LPS`` ``+Z`` hàm dưới / ``-Z`` hàm trên): bắt buộc ``n · ref >= cos(35°)``
+      (fail closed ``GuidePipelineError`` nếu nghiêng quá lớn hoặc ngược cực).
     - Nếu truyền lưới hở ``faces`` có tổng vector pháp tuyến diện tích khác 0 (tích phân Stokes trên vành hở):
-      bắt buộc xác minh chiều quấn hướng ra ngoài (thể tích nón đóng từ vành biên dương + tâm bề mặt nằm về phía ``+n``),
-      từ chối lưới đảo winding ``F[:, ::-1]`` (fail closed) và không tự đảo dấu khi lệch ``reference_up_lps``.
+      luôn kiểm cực ``n · ref >= cos(35°)`` (không bao giờ tự đảo dấu) VÀ kiểm thể tích đóng theo từng vòng biên
+      dương (chặn lưới đảo winding ``F[:, ::-1]``, lưới cắt hở mặt nhai ``open_occlusal`` và lưới phẳng mơ hồ).
     - Trên đám mây điểm / lưới kín: dùng hiệp phương sai hai lượt (bất biến tịnh tiến ``SE(3)`` ở ``||t||=1000 mm``).
-      Với mặt phẳng mỏng (``w_0 <= 1e-3 * w_1``) hoặc toàn cung móng ngựa rỗng tâm (bất biến ``SE(3)``), trục riêng
-      nhỏ nhất ``v[:, 0]`` là pháp tuyến mặt nhai. Với đoạn răng 3D bán phần không có ``reference_up_lps``, từ chối
-      fail-closed nếu trục mỏng nhất ``v[:, 0]`` (nguy cơ trục ngoài–trong ở góc nghiêng >= 48°) hoặc trục dài ``v[:, 2]``
-      của đoạn nhiều răng nghiêng ngang thắng gần ``±Z``; khi truyền ``reference_up_lps`` độc lập thì bám theo tham chiếu.
+      Với mặt phẳng mỏng (``w_0 <= 1e-3 * w_1``) hoặc toàn cung móng ngựa thật (``>= 35 mm``, mở 1 phía về sau),
+      chọn ``v[:, 0]`` khi ``|n · ref| >= cos(35°)``. Với đoạn răng 3D bán phần không có ``reference_up_lps``, chặn
+      fail-closed trục ngoài–trong ``v[:, 0]`` và trục gần–xa ``v[:, 2]``; khi truyền ``reference_up_lps`` độc lập
+      thì bám theo tham chiếu (bảo toàn bất biến ``SE(3)``).
     """
     if jaw not in ("upper", "lower"):
         raise GuidePipelineError("jaw phải là upper|lower")
@@ -999,9 +1074,11 @@ def occlusal_axis(
         net_norm = float(np.linalg.norm(net))
         if net_norm > 1e-3 * total_area2:
             n = net / net_norm
+            if float(n @ ref) < _OCCLUSAL_MAX_TILT_COS:
+                raise GuidePipelineError(
+                    "Pháp tuyến lưới răng hở lệch quá 35° hoặc ngược chiều trục tham chiếu (kiểm chiều quấn/vùng cắt hoặc truyền reference_up_lps)"
+                )
             _open_mesh_outward_check(P, F, a, cr, area2, total_area2, n)
-            if reference_up_lps is not None and float(n @ ref) < 0.5:
-                raise GuidePipelineError("Pháp tuyến diện tích lệch hoặc ngược chiều trục tham chiếu")
             return n
         # Lưới kín (tích phân pháp tuyến triệt tiêu): dùng hiệp phương sai trọng số diện tích.
         centroids = (a + b + c) / 3.0
@@ -1030,29 +1107,29 @@ def occlusal_axis(
         if float(w[1] - w[0]) <= eps_sep:
             raise GuidePipelineError("Không xác định được pháp tuyến PCA duy nhất")
         n = v[:, 0]
-        if abs(float(n @ ref)) < 0.5:
-            raise GuidePipelineError("Pháp tuyến cung hàm lệch quá xa trục z (PCA không tin cậy)")
+        if abs(float(n @ ref)) < _PLANAR_MAX_TILT_COS:
+            raise GuidePipelineError("Pháp tuyến mặt phẳng cung hàm lệch quá 40° so với trục tham chiếu (PCA không tin cậy)")
     elif reference_up_lps is None and _is_hollow_dental_arch(pts_eval, v[:, 1], v[:, 2]):
-        # Toàn cung răng 3D hình móng ngựa rỗng tâm: v[:, 0] là pháp tuyến mặt phẳng cung (bất biến SE(3)).
+        # Toàn cung răng 3D hình móng ngựa thật: v[:, 0] là pháp tuyến mặt phẳng cung.
         if float(w[1] - w[0]) <= eps_sep:
             raise GuidePipelineError("Không xác định được pháp tuyến PCA duy nhất")
         n = v[:, 0]
-        if abs(float(n @ ref)) < 0.5:
-            raise GuidePipelineError("Pháp tuyến cung hàm lệch quá xa trục z (PCA không tin cậy)")
+        if abs(float(n @ ref)) < _OCCLUSAL_MAX_TILT_COS:
+            raise GuidePipelineError("Pháp tuyến cung hàm lệch quá 35° so với trục tham chiếu (PCA không tin cậy)")
     else:
         # Đám mây / lưới kín bán phần hoặc có tham chiếu giải phẫu độc lập reference_up_lps.
         dots = np.abs(v.T @ ref)
         order = np.argsort(dots)
         k_star = int(order[2])
         k_second = int(order[1])
-        if float(dots[k_star]) <= math.sqrt(0.5) + 1e-6 or float(dots[k_star] - dots[k_second]) < 0.05:
-            raise GuidePipelineError("Pháp tuyến cung hàm mơ hồ so với trục tham chiếu (PCA không tin cậy)")
+        if float(dots[k_star]) < _OCCLUSAL_MAX_TILT_COS or float(dots[k_star] - dots[k_second]) < 0.05:
+            raise GuidePipelineError("Pháp tuyến cung hàm mơ hồ hoặc lệch quá 35° so với trục tham chiếu (PCA không tin cậy)")
         sep = min(abs(float(w[k_star] - w[j])) for j in range(3) if j != k_star)
         if sep <= eps_sep:
             raise GuidePipelineError("Không xác định được pháp tuyến PCA duy nhất")
         if reference_up_lps is None:
             # Không có tham chiếu độc lập và không phải toàn cung móng ngựa:
-            # - Trục mỏng nhất v[:, 0] là ứng viên ngoài–trong ở đoạn nghiêng >= 48° -> fail closed.
+            # - Trục mỏng nhất v[:, 0] là ứng viên ngoài–trong ở đoạn nghiêng lớn -> fail closed.
             # - Trục dài nhất v[:, 2] chỉ chấp nhận cho 1 răng trụ cao (tiết diện gần tròn), chặn đoạn nhiều răng nghiêng ngang.
             if k_star == 0:
                 raise GuidePipelineError(
@@ -1409,8 +1486,10 @@ def sleeve_input_for_pose(pose_platform_lps: Any, pose_axis_lps: Any, diameter_m
                           ios_vertices_lps: Any, params: ArchSiteParams, guide_preset_path: Optional[Path] = None) -> "SleeveInput":
     """Sleeve cho pose implant TÙY Ý của bác sĩ (``axis`` = platform -> chóp): đáy ống ngay phía miệng đường bao IOS cao nhất (dọc trục
     implant) trong ống bán kính ``occlusal_radius_mm`` quanh trục; kích thước ống/hốc theo BSR như :func:`research_sleeve_input`."""
+    implant_d = _finite_scalar(diameter_mm, "diameter_mm", allow_zero=False)
+    implant_l = _finite_scalar(length_mm, "length_mm", allow_zero=False)
     plat, axis, tissue = _pose_tissue_along(pose_platform_lps, pose_axis_lps, ios_vertices_lps, params)
-    plan = ImplantPlan("standard", float(diameter_mm), float(length_mm), tuple(float(x) for x in plat),
+    plan = ImplantPlan("standard", implant_d, implant_l, tuple(float(x) for x in plat),
                        tuple(float(x) for x in axis), "none")
     preset = load_guide_preset(guide_preset_path)
     g, lip, wall = (preset.value("guide.tube_gap_g_mm"), preset.value("guide.lip_width_mm"),
@@ -1664,6 +1743,8 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
     preset = load_guide_preset(guide_preset_path)
     shell_mm = float(preset.value("guide.thickness_mm")) + float(preset.value("guide.offset_mm"))
     try:
+        implant_d = _finite_scalar(diameter_mm, "diameter_mm", allow_zero=False)
+        implant_l = _finite_scalar(length_mm, "length_mm", allow_zero=False)
         if saved_input is not None or catalog_review is not None or kit is not None:
             if not isinstance(saved_input, SleeveInput) or not isinstance(saved_input.plan, ImplantPlan):
                 raise GuidePipelineError("Thiếu pose và sleeve đã lưu")
@@ -1675,7 +1756,7 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
             # an explicit new selection before any IOS or CAD work.
             if (not np.array_equal(sleeve.plan.platform_lps, platform_lps) or
                     not np.array_equal(sleeve.plan.axis_lps, axis_lps) or
-                    (diameter_mm, length_mm) != (sleeve.plan.diameter_mm, sleeve.plan.length_mm)):
+                    (implant_d, implant_l) != (sleeve.plan.diameter_mm, sleeve.plan.length_mm)):
                 raise GuidePipelineError("Pose hoặc kích thước implant lệch plan đã lưu")
         orientation = check_jaw_orientation(
             jaw, [axis_lps], teeth_points_lps=teeth_points_lps,
@@ -1687,7 +1768,7 @@ def run_guide_from_pose(vertices_lps: Any, faces: Any, *, platform_lps: Any, axi
         up = np.asarray(orientation.occlusal_up_lps)
         V, F = ios_close._check_input(vertices_lps, faces)
         if saved_input is None:
-            sleeve = sleeve_input_for_pose(platform_lps, axis_lps, diameter_mm, length_mm, V, prm, guide_preset_path)
+            sleeve = sleeve_input_for_pose(platform_lps, axis_lps, implant_d, implant_l, V, prm, guide_preset_path)
         q_surface = axis_point_at_surface(platform_lps, axis_lps, V, prm)
         closure = close_research_scan(lambda u: site_from_pose(teeth_points_lps, prm, u, q_surface), up, V, F, shell_mm, prm,
                                       crop_preset_path=crop_preset_path)

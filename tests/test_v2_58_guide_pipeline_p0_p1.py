@@ -140,8 +140,12 @@ def test_g1_open_mesh_stokes_area_normal_and_se3_invariance_1000mm():
         t = rng.normal(size=3)
         t = t / np.linalg.norm(t) * 1000.0
         v_se3 = v @ rot.T + t
-        n_se3 = gp.occlusal_axis(v_se3, "lower", faces=f_open)
+        n_se3 = gp.occlusal_axis(v_se3, "lower", faces=f_open, reference_up_lps=rot @ n0)
         np.testing.assert_allclose(n_se3, rot @ n0, atol=1e-12)
+    # Without reference_up_lps, rotating open mesh >35 deg (e.g. 180 deg) from jaw_z MUST fail closed.
+    rx180 = Rotation.from_euler("x", 180.0, degrees=True).as_matrix()
+    with pytest.raises(gp.GuidePipelineError):
+        gp.occlusal_axis(v @ rx180.T, "lower", faces=f_open)
 
     # Point-cloud SE(3) invariance (||t|| = 1000 mm + arbitrary SO(3) rotation with reference_up_lps).
     pts, _ = _proclined_anterior_segment(tilt_deg=32.0, jaw="upper")
@@ -259,9 +263,17 @@ def test_g1_steep_tilts_32_45_48_60_fail_closed_without_ref_and_recover_with_ref
 
 def test_g1_four_tooth_blocks_open_closed_and_flipped_winding():
     bad = np.array([0.0, -math.sqrt(1.0 - 0.15**2), 0.15])
-    for deg in (32.0, 45.0, 60.0):
+    for deg in (32.0, 45.0, 60.0, 75.0):
         v_o, f_o, up_o = _four_tooth_blocks(deg, open_apical=True)
-        n_o = gp.occlusal_axis(v_o, "upper", faces=f_o)
+        if deg <= 35.0:
+            n_no_ref = gp.occlusal_axis(v_o, "upper", faces=f_o)
+            assert float(np.linalg.norm(n_no_ref - up_o)) < 1e-12
+        else:
+            # Steep open mesh > 35 deg without independent reference_up_lps MUST fail closed.
+            with pytest.raises(gp.GuidePipelineError):
+                gp.occlusal_axis(v_o, "upper", faces=f_o)
+        # With explicit independent reference_up_lps=up_o, recovers exact Stokes normal at every angle.
+        n_o = gp.occlusal_axis(v_o, "upper", faces=f_o, reference_up_lps=up_o)
         assert float(np.linalg.norm(n_o - up_o)) < 1e-12
         # Inverted winding F[:, ::-1] MUST fail closed -> UNKNOWN (both with and without reference_up_lps).
         with pytest.raises(gp.GuidePipelineError):
@@ -605,3 +617,171 @@ def test_g5_auto_windows_bsr_implant_fdi_frame_lps_and_positive_up_axis(guide_in
     assert not [w for w in rec2 if issubclass(w.category, DeprecationWarning)]
     assert prep_framed.metadata["auto_windows"]["bsr_placed_fdi"] == (16,)
     np.testing.assert_allclose(prep_framed.guide.windows[0].matrix_lps[:3, 3], [0.0, 0.0, -1.1], atol=1e-12)
+
+
+# --------------------------------------------------------------------------- AUDIT-V258R regressions
+
+
+def _anterior_gap_cloud(
+    tilt_deg: float, *, seed: int = 42, gap_lo: float = 4.2, gap_hi: float = 12.0, bl: float = 7.0, h: float = 17.0,
+):
+    rng = np.random.default_rng(seed)
+    th = math.radians(tilt_deg)
+    up = np.array([0.0, -math.sin(th), -math.cos(th)], dtype=np.float64)
+    bl_v = np.array([0.0, math.cos(th), -math.sin(th)], dtype=np.float64)
+    md = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    side = rng.choice([-1.0, 1.0], 2000)
+    u = side * rng.uniform(gap_lo, gap_hi, 2000)
+    v = rng.uniform(-0.5 * bl, 0.5 * bl, 2000)
+    w = rng.uniform(-0.5 * h, 0.5 * h, 2000)
+    return u[:, None] * md + v[:, None] * bl_v + w[:, None] * up, up
+
+
+def _anterior_gap_closed_mesh(
+    tilt_deg: float, *, gap_lo: float = 5.5, gap_hi: float = 13.5, bl: float = 7.5, h: float = 22.0,
+):
+    th = math.radians(tilt_deg)
+    up = np.array([0.0, -math.sin(th), -math.cos(th)], dtype=np.float64)
+    bl_v = np.array([0.0, math.cos(th), -math.sin(th)], dtype=np.float64)
+    md = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    rot = np.column_stack([md, bl_v, up])
+    if np.linalg.det(rot) < 0.0:
+        bl_v = -bl_v
+        rot = np.column_stack([md, bl_v, up])
+    v1, f1 = _make_box(-gap_hi, -gap_lo, -0.5 * bl, 0.5 * bl, -0.5 * h, 0.5 * h)
+    v2, f2 = _make_box(gap_lo, gap_hi, -0.5 * bl, 0.5 * bl, -0.5 * h, 0.5 * h)
+    verts = np.vstack([v1, v2]) @ rot.T
+    faces = np.vstack([f1, f2 + len(v1)])
+    validate_closed_mesh(verts[:8], f1)
+    validate_closed_mesh(verts[8:], f1)
+    return verts, faces, up
+
+
+def test_g1_anterior_gap_roi_32_to_75_cloud_and_closed_mesh_never_false_consistent(guide_inputs):  # noqa: F811
+    """AUDIT-V258R P0-1a: single-tooth edentulous gap ROI must never spoof _is_hollow_dental_arch."""
+    bad = np.array([0.0, -math.sqrt(1.0 - 0.15**2), 0.15], dtype=np.float64)
+    for deg in (32.0, 45.0, 48.0, 60.0, 75.0):
+        # 1. Point cloud gap 8.4 mm (|x| in [4.2, 12], BL=7, H=17) across 25 seeds.
+        for seed in range(25):
+            pts, up = _anterior_gap_cloud(deg, seed=seed)
+            chk = gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts, strict_per_implant=True)
+            assert chk.status == ("WARNING" if deg == 32.0 else "UNKNOWN"), (deg, seed, chk)
+            assert chk.status != "CONSISTENT"
+        chk_ref_bad = gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts, reference_up_lps=up)
+        chk_ref_ok = gp.check_jaw_orientation("upper", [-up], teeth_points_lps=pts, reference_up_lps=up)
+        assert chk_ref_bad.status == "WARNING" and chk_ref_ok.status == "CONSISTENT"
+
+        # 2. Watertight closed mesh gap 11 mm (|x| in [5.5, 13.5], BL=7.5, H=22).
+        v_g, f_g, up_g = _anterior_gap_closed_mesh(deg)
+        chk_m = gp.check_jaw_orientation(
+            "upper", [bad], teeth_points_lps=v_g, teeth_faces=f_g, strict_per_implant=True,
+        )
+        assert chk_m.status == ("WARNING" if deg == 32.0 else "UNKNOWN"), (deg, chk_m)
+        chk_m_ref_bad = gp.check_jaw_orientation(
+            "upper", [bad], teeth_points_lps=v_g, teeth_faces=f_g, reference_up_lps=up_g,
+        )
+        chk_m_ref_ok = gp.check_jaw_orientation(
+            "upper", [-up_g], teeth_points_lps=v_g, teeth_faces=f_g, reference_up_lps=up_g,
+        )
+        assert chk_m_ref_bad.status == "WARNING" and chk_m_ref_ok.status == "CONSISTENT"
+
+    # 3. Oversized coronal gap ROI (38 x 50 mm, > 35 mm span) at 60 deg still fails closed (not a U-arch).
+    pts_big, _ = _anterior_gap_cloud(60.0, seed=7, gap_lo=10.0, gap_hi=25.0, bl=7.0, h=38.0)
+    assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=pts_big, strict_per_implant=True).status == "UNKNOWN"
+
+    # 4. End-to-end run_guide_pipeline blocks reversed implant on 60 deg gap ROI and exports NO guide.stl.
+    vertices, faces, _, params = guide_inputs
+    pts_gap60, _ = _anterior_gap_cloud(60.0, seed=42)
+    orig_sleeve = params["sleeves"][0]
+    bad_plan = replace(orig_sleeve.plan, axis_lps=tuple(float(c) for c in bad))
+    params["sleeves"] = (replace(orig_sleeve, plan=bad_plan),)
+    params["catalog_review"] = None
+    with pytest.raises(gp.GuidePipelineError, match="UNKNOWN"):
+        gp.run_guide_pipeline(
+            vertices, faces, teeth_points_lps=pts_gap60, prepare_only=False, **params,
+        )
+    assert not (params["output_dir"] / "guide.stl").exists()
+
+
+def test_g1_stepped_disk_flipped_and_open_occlusal_fail_closed():
+    """AUDIT-V258R P0-1b: flipped stepped single-patch open disk and open_occlusal=True fail closed -> UNKNOWN."""
+    bad = np.array([0.0, -math.sqrt(1.0 - 0.15**2), 0.15], dtype=np.float64)
+
+    # 1. Single-patch connected manifold disk (chi=1) with low posterior table + 5 raised anterior strips.
+    nx, ny = 29, 25
+    xs = np.linspace(-10.0, 10.0, nx)
+    ys = np.linspace(-10.0, 10.0, ny)
+    X, Y = np.meshgrid(xs, ys, indexing="ij")
+    Z = 1.8 * np.exp(-((X / 12.0) ** 2 + (Y / 12.0) ** 2))
+    for cx in (-8.0, -4.0, 0.0, 4.0, 8.0):
+        Z[(Y < -4.0) & (np.abs(X - cx) < 0.9)] = 20.0
+    v_loc = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
+    f_list = []
+    for i in range(nx - 1):
+        for j in range(ny - 1):
+            v00, v10, v11, v01 = i * ny + j, (i + 1) * ny + j, (i + 1) * ny + j + 1, i * ny + j + 1
+            f_list.append([v00, v10, v11])
+            f_list.append([v00, v11, v01])
+    f_sd = np.asarray(f_list, dtype=np.int64)
+    th = math.radians(32.0)
+    up_sd = np.array([0.0, -math.sin(th), -math.cos(th)], dtype=np.float64)
+    bl_sd = np.array([0.0, math.cos(th), -math.sin(th)], dtype=np.float64)
+    md_sd = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    rot_sd = np.column_stack([md_sd, bl_sd, up_sd])
+    if np.linalg.det(rot_sd) < 0.0:
+        bl_sd = -bl_sd
+        rot_sd = np.column_stack([md_sd, bl_sd, up_sd])
+    v_sd = v_loc @ rot_sd.T
+    assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=v_sd, teeth_faces=f_sd[:, ::-1]).status == "UNKNOWN"
+    assert gp.check_jaw_orientation(
+        "upper", [bad], teeth_points_lps=v_sd, teeth_faces=f_sd[:, ::-1], reference_up_lps=up_sd,
+    ).status == "UNKNOWN"
+
+    # 2. Four tooth blocks open at occlusal face (FOV truncation): BOTH normal and double-inverted flip fail closed!
+    for deg in (32.0, 45.0, 60.0, 75.0):
+        v_c, f_c, up_o = _four_tooth_blocks(deg, open_apical=False)
+        keep = np.ones(len(f_c), dtype=bool)
+        for k in range(4):
+            keep[12 * k + 2] = False
+            keep[12 * k + 3] = False
+        f_oo = f_c[keep]
+        for f_test in (f_oo, f_oo[:, ::-1]):
+            with pytest.raises(gp.GuidePipelineError):
+                gp.occlusal_axis(v_c, "upper", faces=f_test)
+            with pytest.raises(gp.GuidePipelineError):
+                gp.occlusal_axis(v_c, "upper", faces=f_test, reference_up_lps=up_o)
+            assert gp.check_jaw_orientation("upper", [bad], teeth_points_lps=v_c, teeth_faces=f_test).status == "UNKNOWN"
+            assert gp.check_jaw_orientation(
+                "upper", [bad], teeth_points_lps=v_c, teeth_faces=f_test, reference_up_lps=up_o,
+            ).status == "UNKNOWN"
+
+
+def test_g6b_pose_diameter_and_length_reject_invalid_and_bool_with_guide_pipeline_error(tmp_path):
+    """AUDIT-V258R P2 G-6b: sleeve_input_for_pose & run_guide_from_pose fail closed with GuidePipelineError."""
+    prm = gp.default_arch_site_params()
+    g = np.linspace(-10.0, 10.0, 21)
+    X, Y = np.meshgrid(g, g)
+    v_plane = np.column_stack([X.ravel(), Y.ravel(), np.full(X.size, 6.0)])
+    f_dummy = np.array([[0, 1, 2]], dtype=np.int64)
+    invalid_vals = (-1.0, 0.0, float("nan"), float("inf"), float("-inf"), True, False)
+    for val in invalid_vals:
+        for d_mm, l_mm in ((val, 10.0), (4.0, val)):
+            with pytest.raises(gp.GuidePipelineError):
+                gp.sleeve_input_for_pose((0.0, 0.0, 0.0), (0.0, 0.0, -1.0), d_mm, l_mm, v_plane, prm)
+            with pytest.raises(gp.GuidePipelineError):
+                gp.run_guide_from_pose(
+                    v_plane, f_dummy, platform_lps=(0.0, 0.0, 0.0), axis_lps=(0.0, 0.0, -1.0),
+                    diameter_mm=d_mm, length_mm=l_mm, teeth_points_lps=v_plane,
+                    jaw="lower", output_dir=tmp_path / "invalid_pose_dim",
+                )
+    # Also ensure bool diameter_mm=True cannot match saved_input.plan.diameter_mm == 1.0.
+    saved = gp.SleeveInput(
+        ImplantPlan("standard", 1.0, 10.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), "none"),
+        SleeveSpec(3.0, 5.0, 8.0, 4.0),
+    )
+    with pytest.raises(gp.GuidePipelineError):
+        gp.run_guide_from_pose(
+            v_plane, f_dummy, platform_lps=(0.0, 0.0, 0.0), axis_lps=(0.0, 0.0, -1.0),
+            diameter_mm=True, length_mm=10.0, teeth_points_lps=v_plane,
+            jaw="lower", output_dir=tmp_path / "bool_saved_dim", saved_input=saved,
+        )
