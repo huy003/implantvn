@@ -217,7 +217,8 @@ class ProstheticPanel:
 
         self.refresh()
         model = self._ios_provider() if self._ios_provider else None
-        if self.session.current_step != 6 or registered_ios_key(model) is None or model.GetScene() is None:
+        if (getattr(self.session, "current_step", None) != 6
+                or registered_ios_key(model) is None or model.GetScene() is None):
             raise ProstheticStepError("Cần ghép IOS–CBCT ở Bước 4 trước khi tạo nháp")
         self._watch_ios()
         return mesh_from_model_node(model)
@@ -284,7 +285,7 @@ class ProstheticPanel:
         if future is None or not future.done():
             return
         self._drop_print()
-        if self.session.current_step != 6 or self._input_key() != self._inputs:
+        if getattr(self.session, "current_step", None) != 6 or self._input_key() != self._inputs:
             return
         try:
             model = future.result()
@@ -457,11 +458,13 @@ class ProstheticPanel:
             self.status_label.setText("")
 
     def refresh(self) -> None:
-        inputs = self._input_key()
-        if self._inputs != inputs:
-            self._inputs = inputs
+        previous, self._inputs = self._inputs, self._input_key()
+        changed = previous != self._inputs
+        # Trong kiểm định, dữ liệu chọn tay chỉ gắn với ca và chế độ.
+        if changed and (self.session.demo_mode or previous[:2] != self._inputs[:2]):
             self.dispose()
-        if self.session.current_step != 6 and (self._draft_nodes or self._print_future is not None):
+        elif changed or (getattr(self.session, "current_step", 6) != 6
+                         and (self._draft_nodes or self._print_future is not None)):
             self._drop_crown()
             self._drop_print()
             if self._tibase_node is None:
