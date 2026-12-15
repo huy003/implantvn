@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import Any, Callable, MutableMapping, Optional
 
 from ..logic.canal_step import (
@@ -282,6 +283,29 @@ class CanalPanel:
         if self._scene is not None and self._bundle is self.session.demo_bundle and self._eligible():
             self._timer.start(0)
 
+    def _record_partial_history(self) -> None:
+        """Keep incomplete points undoable without versioning an anatomy artifact."""
+        # The shell binds its refresh callback before constructing the session adapter.
+        shell = getattr(self._on_change, "__self__", None)
+        adapter = getattr(shell, "session_adapter", None)
+        if (adapter is None or adapter._canal is not self or adapter.suppressed
+                or getattr(adapter.panel._bound, "gate", None) is not self.session.gate
+                or not adapter.can_edit() or self.session.gate.is_intake_blocked
+                or is_ai_actor(self._actor_provider())):
+            return
+        if not math.isfinite(self._radius.value) or self._radius.value <= 0:
+            return
+        try:
+            inputs = adapter._canal_inputs()
+        except GEOMETRY_ERRORS:
+            return  # Out-of-FOV or undefined points cannot enter CAD history.
+        # Otherwise the adapter's next sync would treat the already displayed
+        # points as a new command and invalidate downstream review via the stack.
+        current = adapter.panel.current_cad
+        target = replace(current, **inputs)
+        if target != current:
+            adapter.panel.record_edit(target, applied=True)
+
     def _update_draft(self) -> None:
         if self._scene is None:
             return
@@ -291,17 +315,23 @@ class CanalPanel:
                 or self._volume != getattr(self.session.demo_scene, "volume_node", None)):
             self.refresh()
             return
-        if not self._scene.update(self._radius.value):
+        changed = self._scene.update(self._radius.value)
+        # Even the initial empty scene can contribute a radius to a session snapshot.
+        if self._scene.draft is None:
+            self._record_partial_history()
+        if not changed:
             if self._scene.error:
                 self._sync_selection()
             return
 
-        gate = self.session.gate
-        actor = self._actor_provider()
-        if is_ai_actor(actor):
-            gate.mark_ai_regenerated(ARTIFACT_ID)
-        else:
-            gate.record_placement_edit(ARTIFACT_ID, actor, note="Chỉnh bản nháp ống thần kinh.")
+        # update() also reports rejected edits. Keep the editor in sync for correction.
+        if self._scene.draft is not None:
+            gate = self.session.gate
+            actor = self._actor_provider()
+            if is_ai_actor(actor):
+                gate.mark_ai_regenerated(ARTIFACT_ID)
+            else:
+                gate.record_placement_edit(ARTIFACT_ID, actor, note="Chỉnh bản nháp ống thần kinh.")
 
         current_row = self._points.currentRow
         self._points.blockSignals(True)
