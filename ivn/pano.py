@@ -141,7 +141,8 @@ _COLLINEAR_RATIO_MIN = 1e-3
 _FOLDBACK_COS_MIN = -0.9999
 _SPLINE_ARC_ITERS = 3
 _SPLINE_MAX_STEP_RATIO = 2.5
-_CAUSTIC_MIN_JACOBIAN = 0.45
+_CAUSTIC_MIN_JACOBIAN = 0.05
+_MAX_POSTERIOR_CHORD_TILT_SIN = 0.35
 _CURVATURE_CONST_TOL = 1e-3
 _ULP_GRID_SNAP_TOL = 1e-6
 _FOV_MAX_HALF_SLAB_CLIP_FRAC = 0.45
@@ -677,7 +678,7 @@ def _validate_arch_curve(arch: object) -> ArchCurve:
     if bow_ax_len <= _GEOM_EPS:
         raise PanoError("arch: collinear axial sample points")
     a_ax = bow_ax_perp / bow_ax_len
-    if float(a_ax[1]) > 1e-3 or float(u_ax[0] * a_ax[1] - u_ax[1] * a_ax[0]) >= 0.0:
+    if float(a_ax[1]) > _MAX_POSTERIOR_CHORD_TILT_SIN or float(u_ax[0] * a_ax[1] - u_ax[1] * a_ax[0]) >= 0.0:
         raise PanoError(
             "arch: curve orientation must run Patient Right (-X) to Patient Left (+X)"
         )
@@ -897,35 +898,46 @@ def scan_arch_median(image: np.ndarray, start_xy, end_xy) -> tuple[float, float]
         if clipped is None:
             return None
         cx0, cy0, cx1, cy1, _c0, c1_clipped = clipped
-        x_c, y_c = int(round(cx0)), int(round(cy0))
-        u_c, v_c = int(round(cx1)), int(round(cy1))
-        a, b, size = (x_c, u_c, w_img) if along_x else (y_c, v_c, h_img)
-        if a < b:
-            stop_b = min(b + (1 if c1_clipped else 0), size)
-            major = np.arange(max(a, 0), stop_b, dtype=np.int64)
-        elif a > b:
-            stop_b = max(b - (1 if c1_clipped else 0), -1)
-            major = np.arange(min(a, size - 1), stop_b, -1, dtype=np.int64)
+        # Snap near-integer border hits (e.g. horizontal ray perturbed by 1 px at -2e9 -> 59.99999995 -> 60.0),
+        # while keeping fractional non-integer border intersections (e.g. 27.666667 on slope 3/7) exact in float64!
+        if abs(cx0 - round(cx0)) <= 1e-4:
+            cx0 = float(round(cx0))
+        if abs(cy0 - round(cy0)) <= 1e-4:
+            cy0 = float(round(cy0))
+        if abs(cx1 - round(cx1)) <= 1e-4:
+            cx1 = float(round(cx1))
+        if abs(cy1 - round(cy1)) <= 1e-4:
+            cy1 = float(round(cy1))
+
+        a_f, b_f, size = (cx0, cx1, w_img) if along_x else (cy0, cy1, h_img)
+        if a_f < b_f:
+            start_i = max(int(math.ceil(a_f - 1e-12)), 0)
+            stop_i = min(int(math.floor(b_f + 1e-12)) + (1 if c1_clipped else 0), size)
+            major = np.arange(start_i, stop_i, dtype=np.int64) if start_i < stop_i else np.empty(0, dtype=np.int64)
+        elif a_f > b_f:
+            start_i = min(int(math.floor(a_f + 1e-12)), size - 1)
+            stop_i = max(int(math.ceil(b_f - 1e-12)) - (1 if c1_clipped else 0), -1)
+            major = np.arange(start_i, stop_i, -1, dtype=np.int64) if start_i > stop_i else np.empty(0, dtype=np.int64)
         else:
+            a_i = int(round(a_f))
             major = (
-                np.array([a], dtype=np.int64)
-                if (c1_clipped and 0 <= a < size)
+                np.array([a_i], dtype=np.int64)
+                if (c1_clipped and abs(a_f - a_i) <= 1e-4 and 0 <= a_i < size)
                 else np.empty(0, dtype=np.int64)
             )
         if not len(major):
             return None
-        sx, sy, su, sv = x_c, y_c, u_c, v_c
-        if (sx, sy) != (su, sv):
+        sx, sy, su, sv = cx0, cy0, cx1, cy1
+        if abs(su - sx) > 1e-12 or abs(sv - sy) > 1e-12:
             if sv < sy:
                 sx, sy, su, sv = su, sv, sx, sy
             offset, span = (sx, su - sx) if along_x else (sy, sv - sy)
             base, rise = (sy, sv - sy) if along_x else (sx, su - sx)
-            num = (major - offset) * int(rise)
-            den = int(span)
-            quot = np.sign(num * den) * (np.abs(num) // abs(den))
-            minor = base + quot.astype(np.int64)
+            delta = (major.astype(np.float64) - offset) * (rise / span)
+            eps_dir = np.where(delta >= 0.0, 1e-11, -1e-11)
+            minor = np.trunc(base + delta + eps_dir).astype(np.int64)
         else:
-            minor = np.full_like(major, y_c if along_x else x_c)
+            minor = np.full_like(major, int(round(cy0 if along_x else cx0)))
     else:
         a, b, size = (x, u, w_img) if along_x else (y, v, h_img)
         if a < b:
@@ -1206,7 +1218,7 @@ def _validate_and_canonicalize_arch_polyline(pts: np.ndarray) -> np.ndarray:
     if bow_perp_len <= _GEOM_EPS or bow_init_norm <= _GEOM_EPS:
         raise PanoError("control_points_lps: arch must bow relative to posterior endpoints")
     a_init = bow_perp_init / bow_perp_len
-    if float(a_init[1]) > 1e-6:
+    if float(a_init[1]) > _MAX_POSTERIOR_CHORD_TILT_SIN:
         raise PanoError(
             "control_points_lps: arch must bow anteriorly (-Y in CBCT_LPS) relative to posterior endpoints"
         )
@@ -2070,12 +2082,14 @@ def render_panoramic(
         raise PanoError("render_panoramic: degenerate interpolated Bishop binormal")
     bb_3d = bb_3d / bb_norms[:, None]
 
-    # PN-4 (AUDIT-V256): Z-translation-invariant vertical window selection.
-    # Whenever `[z_min_mm, z_max_mm]` straddles 0 (relative height window around the arch, e.g. [-10, 20])
-    # and the arch-relative sheet `arch_3d + [z_min, z_max] * B_bishop` fits inside the volume FOV,
-    # consistently use `arch_relative` regardless of whether `arch_z_ref` happens to lie in `[z_min, z_max]`,
-    # guaranteeing 0.0 GV image difference under arbitrary +1000 mm Z translations (including real_upper).
-    # Pre-shifted world windows (e.g. `z_shift=-15` with `[-41, 11]`) fall back to `world_lps`.
+    # PN-4 (AUDIT-V256R): Z-translation-invariant vertical window selection & tight-Z FOV support.
+    # 1. Always verify the 3D arch curve centerline itself lies inside the volume FOV.
+    # 2. Whenever `[z_min_mm, z_max_mm]` includes 0 (`z_min_mm <= 0.0 <= z_max_mm`, e.g. `[-10, 20]` or `[0, 20]`)
+    #    and at least 65% of the arch-relative vertical sheet overlaps the volume FOV (excluding pre-shifted
+    #    world windows centered on a nonzero shifted volume), use `arch_relative` consistently so arbitrary
+    #    +1000 mm Z shifts give 0.0 GV image difference and never crash on tight-Z scans.
+    _check_points_in_volume_fov(arch_3d, inv_aff, vol_shape, label="panoramic_arch_centerline")
+
     corners_ijk = np.array(
         [[ci, cj, ck, 1.0] for ci in (0, ni - 1) for cj in (0, nj - 1) for ck in (0, nk - 1)],
         dtype=np.float64,
@@ -2085,25 +2099,43 @@ def render_panoramic(
     vol_z_max = float(corners_lps[:, 2].max())
     arch_z_ref = float(np.mean(valid_arch.sample_points_lps[:, 2]))
 
-    def _sheet_in_fov(pts_sheet: np.ndarray) -> bool:
-        h_s = np.concatenate([pts_sheet, np.ones((len(pts_sheet), 1), dtype=np.float64)], axis=1)
+    def _sheet_in_fov_mask(h_vals: np.ndarray) -> np.ndarray:
+        pts_hw = arch_3d[None, :, :] + h_vals[:, None, None] * bb_3d[None, :, :]
+        flat_pts = pts_hw.reshape(-1, 3)
+        h_s = np.concatenate([flat_pts, np.ones((len(flat_pts), 1), dtype=np.float64)], axis=1)
         ijk_s = (inv_aff @ h_s.T)[:3].T
-        return bool(
-            np.all(ijk_s[:, 0] >= -_FOV_INDEX_EPS)
-            and np.all(ijk_s[:, 0] <= float(ni - 1) + _FOV_INDEX_EPS)
-            and np.all(ijk_s[:, 1] >= -_FOV_INDEX_EPS)
-            and np.all(ijk_s[:, 1] <= float(nj - 1) + _FOV_INDEX_EPS)
-            and np.all(ijk_s[:, 2] >= -_FOV_INDEX_EPS)
-            and np.all(ijk_s[:, 2] <= float(nk - 1) + _FOV_INDEX_EPS)
+        ok = (
+            (ijk_s[:, 0] >= -_FOV_INDEX_EPS)
+            & (ijk_s[:, 0] <= float(ni - 1) + _FOV_INDEX_EPS)
+            & (ijk_s[:, 1] >= -_FOV_INDEX_EPS)
+            & (ijk_s[:, 1] <= float(nj - 1) + _FOV_INDEX_EPS)
+            & (ijk_s[:, 2] >= -_FOV_INDEX_EPS)
+            & (ijk_s[:, 2] <= float(nk - 1) + _FOV_INDEX_EPS)
         )
+        return ok.reshape(len(h_vals), n_cols)
 
-    rel_cand_sheet = np.vstack(
-        [arch_3d + float(raw_z_coords[0]) * bb_3d, arch_3d + float(raw_z_coords[-1]) * bb_3d]
+    cfg_mid = 0.5 * (cfg.z_min_mm + cfg.z_max_mm)
+    vol_z_mid = 0.5 * (vol_z_min + vol_z_max)
+    is_dedicated_world_window = (
+        abs(arch_z_ref) > 1e-3
+        and abs(cfg_mid - arch_z_ref) <= 1e-3
+        and abs(cfg_mid - vol_z_mid) <= 1e-3
+        and cfg.z_min_mm >= vol_z_min - 1e-3
+        and cfg.z_max_mm <= vol_z_max + 1e-3
     )
-    if cfg.z_min_mm < 0.0 < cfg.z_max_mm and _sheet_in_fov(rel_cand_sheet):
+
+    rel_in_fov_mask = _sheet_in_fov_mask(raw_z_coords)
+    rel_in_fov_frac = float(np.mean(rel_in_fov_mask))
+
+    if (
+        cfg.z_min_mm <= 0.0 <= cfg.z_max_mm
+        and not is_dedicated_world_window
+        and rel_in_fov_frac >= (1.0 - _FOV_MAX_HALF_SLAB_CLIP_FRAC + 0.10)
+    ):
         h_coords = raw_z_coords
         z_coords = arch_z_ref + h_coords
         z_window_mode = "arch_relative"
+        center_in_fov = rel_in_fov_mask
     elif (
         cfg.z_min_mm <= arch_z_ref <= cfg.z_max_mm
         and cfg.z_max_mm >= vol_z_min
@@ -2112,28 +2144,30 @@ def render_panoramic(
         z_coords = raw_z_coords
         h_coords = raw_z_coords - arch_z_ref
         z_window_mode = "world_lps"
+        center_in_fov = _sheet_in_fov_mask(h_coords)
     else:
         if cfg.z_min_mm <= 0.0 <= cfg.z_max_mm:
             h_coords = raw_z_coords
+            center_in_fov = rel_in_fov_mask
         else:
-            h_coords = raw_z_coords - 0.5 * (cfg.z_min_mm + cfg.z_max_mm)
+            h_coords = raw_z_coords - cfg_mid
+            center_in_fov = _sheet_in_fov_mask(h_coords)
         z_coords = arch_z_ref + h_coords
         z_window_mode = "arch_relative"
 
-    # Verify centerline top/bottom vertical bounds lie inside volume FOV:
-    center_top = arch_3d + float(h_coords[0]) * bb_3d
-    center_bot = arch_3d + float(h_coords[-1]) * bb_3d
-    _check_points_in_volume_fov(
-        np.vstack([center_top, center_bot]),
-        inv_aff,
-        vol_shape,
-        label="panoramic_centerline_sheet",
-    )
+    if float(np.mean(center_in_fov)) < (1.0 - _FOV_MAX_HALF_SLAB_CLIP_FRAC + 0.10):
+        _check_points_in_volume_fov(
+            np.vstack([arch_3d + float(h_coords[0]) * bb_3d, arch_3d + float(h_coords[-1]) * bb_3d]),
+            inv_aff,
+            vol_shape,
+            label="panoramic_centerline_sheet",
+        )
 
-    # PN-1B (AUDIT-V256): Exact continuous Jacobian `J(s, d) = 1 + d * kappa_pchip(s)` of the
-    # PCHIP renderer mapping `X(s, d) = gamma(s) + d * N_hat(s)` across dense sub-column cells,
-    # combined with dense Voronoi medial-axis ownership so no sample ever folds (`J < 0.05`)
-    # and an interior radiopaque sphere produces at most 1 contiguous band.
+    # PN-1B (AUDIT-V256R): Exact continuous Jacobian `J(s, d) = 1 + d * kappa_pchip(s) >= 0.05`
+    # of the PCHIP renderer mapping `X(s, d) = gamma(s) + d * N_hat(s)` across dense sub-column cells,
+    # combined with ALWAYS-ON dense Voronoi medial-axis ownership so narrow horseshoes (even with
+    # `r_min > half_slab`) never double-sample across the medial axis, while normal open arches
+    # (`real_lower`, `R = 12` circle) retain 100% of valid lingual samples (`caustic_clamped = False`).
     half_slab = 0.5 * cfg.slab_thickness_mm
     s_dense_curv = np.unique(
         np.concatenate(
@@ -2177,11 +2211,10 @@ def render_panoramic(
     kappa_pos_cell = np.maximum(0.0, np.max(kappa_cell, axis=1))
     kappa_neg_cell = np.minimum(0.0, np.min(kappa_cell, axis=1))
 
-    arch_tree = (
-        cKDTree(np.asarray(cs_pts(s_dense_curv), dtype=np.float64)) if caustic_regime else None
-    )
+    arch_tree = cKDTree(np.asarray(cs_pts(s_dense_curv), dtype=np.float64))
+    non_local_s_tol = max(0.5 * min(r_min, 4.0), 2.0 * cfg.pixel_spacing_s_mm)
 
-    # Precompute valid non-caustic column mask (n_offsets, n_cols):
+    # Precompute valid non-caustic & Voronoi-owned column mask (n_offsets, n_cols):
     n_off = len(slab_offsets)
     non_caustic_col = np.ones((n_off, n_cols), dtype=bool)
     for oi, d_val in enumerate(slab_offsets):
@@ -2194,15 +2227,14 @@ def render_panoramic(
             1.0 + d_f * kappa_neg_cell,
         )
         ok_col = jac_worst >= _CAUSTIC_MIN_JACOBIAN
-        if caustic_regime and arch_tree is not None:
+        if caustic_regime:
             concave_side = np.where(d_f < 0.0, kappa_pos_cell > 0.0, kappa_neg_cell < 0.0)
             ok_col &= (~concave_side) | (abs(d_f) <= d_concave_cap)
-            q_pts = arch_3d + d_f * nb_3d
-            nn_dist, nn_idx = arch_tree.query(q_pts, k=1)
-            s_nn = s_dense_curv[nn_idx]
-            # Reject non-local opposite-arm medial-axis foldover (|s_nn - s_eval| > r_min) where nn_dist < |d|
-            non_local = np.abs(s_nn - s_eval) > max(r_min, 2.0 * cfg.pixel_spacing_s_mm)
-            ok_col &= (~non_local) | (nn_dist >= abs(d_f) - 1e-3)
+        q_pts = arch_3d + d_f * nb_3d
+        nn_dist, nn_idx = arch_tree.query(q_pts, k=1)
+        s_nn = s_dense_curv[nn_idx]
+        non_local = np.abs(s_nn - s_eval) > non_local_s_tol
+        ok_col &= (~non_local) | (nn_dist >= abs(d_f) - 1e-3)
         non_caustic_col[oi] = ok_col
 
     caustic_masked_samples = int(np.count_nonzero(~non_caustic_col)) * n_rows
@@ -2262,30 +2294,33 @@ def render_panoramic(
         out_fov = active_grid & (~in_fov)
         if bool(out_fov.any()):
             fov_clipped_samples += int(np.count_nonzero(out_fov))
-            i_act = i_grid[out_fov]
-            j_act = j_grid[out_fov]
-            k_act = k_grid[out_fov]
-            worst_min_ijk = np.minimum(
-                worst_min_ijk,
-                np.array([float(i_act.min()), float(j_act.min()), float(k_act.min())]),
-            )
-            worst_max_ijk = np.maximum(
-                worst_max_ijk,
-                np.array([float(i_act.max()), float(j_act.max()), float(k_act.max())]),
-            )
-            exc_i = np.maximum(0.0, np.maximum(-i_act, i_act - float(ni - 1))) * col_step_mm[0]
-            exc_j = np.maximum(0.0, np.maximum(-j_act, j_act - float(nj - 1))) * col_step_mm[1]
-            exc_k = np.maximum(0.0, np.maximum(-k_act, k_act - float(nk - 1))) * col_step_mm[2]
-            exc_mm = float(np.max(np.sqrt(exc_i * exc_i + exc_j * exc_j + exc_k * exc_k)))
-            if exc_mm > max_excursion_mm:
-                max_excursion_mm = exc_mm
+            out_lat = active_grid & center_in_fov & (~in_fov)
+            if bool(out_lat.any()):
+                i_act = i_grid[out_lat]
+                j_act = j_grid[out_lat]
+                k_act = k_grid[out_lat]
+                worst_min_ijk = np.minimum(
+                    worst_min_ijk,
+                    np.array([float(i_act.min()), float(j_act.min()), float(k_act.min())]),
+                )
+                worst_max_ijk = np.maximum(
+                    worst_max_ijk,
+                    np.array([float(i_act.max()), float(j_act.max()), float(k_act.max())]),
+                )
+                exc_i = np.maximum(0.0, np.maximum(-i_act, i_act - float(ni - 1))) * col_step_mm[0]
+                exc_j = np.maximum(0.0, np.maximum(-j_act, j_act - float(nj - 1))) * col_step_mm[1]
+                exc_k = np.maximum(0.0, np.maximum(-k_act, k_act - float(nk - 1))) * col_step_mm[2]
+                exc_mm = float(np.max(np.sqrt(exc_i * exc_i + exc_j * exc_j + exc_k * exc_k)))
+                if exc_mm > max_excursion_mm:
+                    max_excursion_mm = exc_mm
 
-        col_out_counts = np.count_nonzero(out_fov, axis=0)
+        col_out_counts = np.count_nonzero(active_grid & center_in_fov & (~in_fov), axis=0)
+        col_in_totals = np.count_nonzero(active_grid & center_in_fov, axis=0)
         if d_f > 1e-12:
-            pos_total_col += n_rows * col_ok.astype(np.int64)
+            pos_total_col += col_in_totals
             pos_out_col += np.where(col_ok, col_out_counts, 0)
         elif d_f < -1e-12:
-            neg_total_col += n_rows * col_ok.astype(np.int64)
+            neg_total_col += col_in_totals
             neg_out_col += np.where(col_ok, col_out_counts, 0)
 
         use_mask = active_grid & in_fov
@@ -2318,10 +2353,17 @@ def render_panoramic(
                 f"bounds=[0..{ni - 1}, 0..{nj - 1}, 0..{nk - 1}])"
             )
 
-    if np.any(sample_counts <= 0):
+    if not bool(np.any(sample_counts > 0)):
+        raise PanoError("render_panoramic: empty focal-trough after FOV & caustic masking")
+    empty_px = sample_counts <= 0
+    if np.any(empty_px & center_in_fov):
         raise PanoError("render_panoramic: empty focal-trough column/row after FOV & caustic masking")
     if cfg.projection_mode != "mip":
-        acc = acc / sample_counts.astype(np.float64)
+        safe_counts = np.maximum(sample_counts, 1).astype(np.float64)
+        acc = acc / safe_counts
+    if bool(np.any(empty_px)):
+        bg_fill = float(np.nanmin(vol_data)) if bool(np.isfinite(vol_data).any()) else 0.0
+        acc = np.where(empty_px, bg_fill, acc)
 
     if not np.all(np.isfinite(acc)):
         raise PanoError("render_panoramic: non-finite panoramic intensity values")

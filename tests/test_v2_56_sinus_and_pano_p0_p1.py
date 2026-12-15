@@ -727,8 +727,8 @@ def test_audit_v256_p0_pn1_pn2_continuous_pchip_jacobian_single_band_and_full_3d
     arc_y = pano.fit_arch_curve(np.c_[v_ctrl, np.zeros(7)], config=cfg_y)
     dy_field = np.broadcast_to((0.5 * j - 34.0).astype(np.float32), (9, 137, 137)).copy()
     im_y = pano.render_panoramic(_audit_vol(dy_field, aff_p), arc_y, config=cfg_y)
-    # At s=41 (y_arch ~ -18.49), folded d=-2 gave -16.497 (J = -0.0217 < 0.05); clamped d stays <= ~-17.5 (J >= 0.50)
-    assert float(im_y.image[2, 41]) < -17.0
+    # At s=41 (y_arch ~ -18.49), folded d=-2 gave -16.497 (J = -0.0217 < 0.05); clamped d stays <= -16.65 (J >= 0.05)
+    assert float(im_y.image[2, 41]) < -16.60
 
     # 2. Exact AUDIT-V256 PN-2 3D SO(3)/SE(3) counterexample: Euler (17, 35, 45) + (600, 0, 800) AND +-90 deg yaw
     cfg_pn2 = pano.PanoConfig(3, 201, 0.5, 0.5, 10.0, 0.5, -10.0, 20.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
@@ -888,3 +888,143 @@ def test_audit_v256_p1_p2_s3_s4_s5_and_pn3_pn4_pn5_pn6() -> None:
             img6[20 + xv // 5, xv] = 600 + 600 * ((xv // 5) % 2)
     assert pano.scan_arch_median(img6, (105, 41), (0, 20)) == (57.0, 31.0)
     assert pano.scan_arch_median(img6, (105, 41), (-2_000_000_000, -399_999_980)) == (57.0, 31.0)
+
+
+def test_audit_v256r_p0_s2a_stateless_labelmap_and_s2b_maxillary_roof_ethmoid() -> None:
+    """AUDIT-V256R P0 S-2a & S-2b: Stateless LabelMap FOV truncation (SE(3) +100Z, 1-vox edit, 35 calls, partial-volume -998 bone, bone=180) and maxillary sinus beneath bony roof + ethmoid air."""
+    assert not hasattr(sinus, "_SEG_AIR_META_CACHE")
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+    z_ax = (0.0, 0.0, 1.0)
+
+    # 1. S-2a: -950 ROI air + -450 outside air (air_threshold=-400, bone=350) under SE(3) +100Z, 1-vox edit,
+    # partial-volume -998 HU voxel inside bone_mask, and 35 consecutive calls:
+    d = np.full((48, 48, 48), 100, np.int16)
+    d[:16, 6:42, 6:42], d[16:25, 6:42, 6:42], d[25:33, 6:42, 6:42], d[33:, 6:42, 6:42] = -900, 350, -950, -450
+    g = sinus.segment_sinus_roi(_audit_vol(d, aff), ((4.0, 4.0, 1.0), (19.0, 19.0, 16.0)), bone_threshold=300.0, air_threshold=-400.0)
+    assert g.provenance["truncated_sinus"] is True
+
+    aff_z = aff.copy()
+    aff_z[2, 3] += 100.0
+    r_se3 = sinus.residual_bone_height(
+        LabelMap(g.bone_mask, aff_z), LabelMap(g.air_mask, aff_z), _audit_vol(d, aff_z),
+        site_lps=(12.0, 12.0, 107.0), axis_lps=z_ax, error_budget_mm=0.5,
+    )
+    assert r_se3.provenance["truncated_sinus"] is True
+    assert sinus.implant_sinus_protrusion_mm(r_se3, (12.0, 12.0, 108.0), z_ax, 3.0) is None
+
+    air_edited = g.air_mask.copy()
+    air_edited[28, 20, 20] = False
+    d_pv = d.copy()
+    d_pv[20, 20, 20] = -998  # partial-volume air voxel inside bone_mask (reproducing real_upper maxilla_skull)
+    for _ in range(35):
+        _ = sinus.segment_sinus_roi(_audit_vol(d, aff), ((4.0, 4.0, 1.0), (19.0, 19.0, 16.0)), bone_threshold=300.0, air_threshold=-400.0)
+    r_edit = sinus.residual_bone_height(
+        LabelMap(g.bone_mask, aff), LabelMap(air_edited, aff), _audit_vol(d_pv, aff),
+        site_lps=(12.0, 12.0, 7.0), axis_lps=z_ax, error_budget_mm=0.5,
+    )
+    assert r_edit.provenance["truncated_sinus"] is True
+    assert sinus.implant_sinus_protrusion_mm(r_edit, (12.0, 12.0, 8.0), z_ax, 3.0) is None
+
+    # Low-bone (bone=180, -950/-700):
+    d_lowb = np.full((48, 48, 48), 100, np.int16)
+    d_lowb[:16, 6:42, 6:42], d_lowb[16:25, 6:42, 6:42], d_lowb[25:33, 6:42, 6:42], d_lowb[33:, 6:42, 6:42] = -900, 180, -950, -700
+    g_lowb = sinus.segment_sinus_roi(_audit_vol(d_lowb, aff), ((4.0, 4.0, 1.0), (19.0, 19.0, 16.0)), bone_threshold=150.0, air_threshold=-500.0)
+    r_lowb = sinus.residual_bone_height(
+        LabelMap(g_lowb.bone_mask, aff), LabelMap(g_lowb.air_mask, aff), _audit_vol(d_lowb, aff),
+        site_lps=(12.0, 12.0, 7.0), axis_lps=z_ax, error_budget_mm=0.5,
+    )
+    assert r_lowb.provenance["truncated_sinus"] is True
+    assert sinus.implant_sinus_protrusion_mm(r_lowb, (12.0, 12.0, 8.0), z_ax, 3.0) is None
+
+    # 2. S-2b: Oral (0..7.5) + alveolar floor (8..12) + maxillary sinus (12.5..20.0, i_max truncated) +
+    # bony roof (20.5..21.5) + ethmoid air (22..24.5), both without and with bottom mandible cap (1..2):
+    d2 = np.full((52, 48, 48), 100, np.int16)
+    d2[:16, 6:42, 6:42], d2[16:25, 6:42, 6:42], d2[25:41, 6:42, 6:48] = -900, 850, -950
+    d2[41:44, 6:42, 6:42], d2[44:50, 6:42, 6:42] = 850, -900
+    for with_mandible, bridge_mandible in ((False, False), (True, False), (True, True)):
+        d_work = d2.copy()
+        if with_mandible:
+            d_work[2:5, 6:42, 6:42] = 850
+        if bridge_mandible:
+            d_work[5:16, 6:9, 6:9] = 850  # 3D occlusal bridge connecting mandible & maxilla (n_b_comp == 1)
+        g2 = sinus.segment_sinus_roi(_audit_vol(d_work, aff), ((4.0, 4.0, 1.0), (19.0, 19.0, 25.0)), bone_threshold=500.0, air_threshold=-500.0)
+        mean_z = float(np.nonzero(g2.air_mask)[0].mean() * 0.5)
+        assert mean_z == pytest.approx(16.25, abs=0.5)
+        assert g2.provenance["truncated_sinus"] is True
+        r2 = sinus.residual_bone_height(
+            LabelMap(g2.bone_mask, aff), LabelMap(g2.air_mask, aff), _audit_vol(d_work, aff),
+            site_lps=(12.0, 12.0, 7.0), axis_lps=z_ax, error_budget_mm=0.5,
+        )
+        assert r2.provenance["truncated_sinus"] is True
+        assert r2.rbh_mm == pytest.approx(4.5, abs=0.3)
+
+
+def test_audit_v256r_p1_p2_pn1_pn2_pn4_pn6() -> None:
+    """AUDIT-V256R P1 & P2: Asymmetric +-90/-85 yaw, narrow horseshoe Voronoi & R=12 0-clamp, [0,20] & tight-Z +1000Z invariance, slope 3/7 int32 clip."""
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+    cfg = pano.PanoConfig(3, 200, 0.5, 0.5, 16.0, 0.5, -1.0, 1.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+
+    # 1. PN-2 (P1): Asymmetric arch q in [-1.8, 2.0] passes at +-90 and +-85 deg yaw with invariant midline
+    qa = np.linspace(-1.8, 2.0, 11)
+    cpa = np.c_[22.0 * np.sin(qa), -22.0 * np.cos(qa), 0.0 * qa]
+    arc_ref = pano.fit_arch_curve(cpa, config=cfg)
+    for yaw_deg in (-90.0, -85.0, 85.0, 90.0):
+        rot_y = Rotation.from_euler("z", yaw_deg, degrees=True).as_matrix()
+        arc_y = pano.fit_arch_curve(cpa @ rot_y.T, config=cfg)
+        assert arc_y.midline_s_mm == pytest.approx(arc_ref.midline_s_mm, abs=1e-6)
+
+    # 2. PN-1 (P1): (a) Narrow horseshoe (r_min=9.247 > 8.0) off-center sphere (1, 20, 0) produces 1 single band;
+    # (b) Non-caustic R=12 circle has caustic_clamped=False and 0 masked samples.
+    tt = np.linspace(-math.pi, 0.0, 7)
+    h_ctrl = np.vstack(
+        [[[-5.5, 22.0, 0.0], [-8.5, 11.0, 0.0]], np.c_[10.5 * np.cos(tt), 10.5 * np.sin(tt), 0.0 * tt], [[8.5, 11.0, 0.0], [5.5, 22.0, 0.0]]]
+    )
+    ah = pano.fit_arch_curve(h_ctrl, config=cfg)
+    assert ah.min_curvature_radius_mm > 8.0
+    aff_p = aff.copy()
+    aff_p[:3, 3] = [-34.0, -34.0, -2.0]
+    k, j, i = np.ogrid[:9, :137, :137]
+    d_hs = np.where((0.5 * i - 35.0) ** 2 + (0.5 * j - 54.0) ** 2 + (0.5 * k - 2.0) ** 2 <= 0.8 ** 2, 2000, 0).astype(np.int16)
+    im_hs = pano.render_panoramic(_audit_vol(d_hs, aff_p), ah, config=cfg)
+    cols_hs = np.flatnonzero(im_hs.image[2] > 500)
+    n_bands_hs = 0 if len(cols_hs) == 0 else int(1 + np.count_nonzero(np.diff(cols_hs) > 2))
+    assert n_bands_hs == 1
+
+    qc = np.linspace(-1.6, 1.6, 13)
+    ar12 = pano.fit_arch_curve(np.c_[12.0 * np.sin(qc), -12.0 * np.cos(qc), np.zeros_like(qc)], config=cfg)
+    im_r12 = pano.render_panoramic(_audit_vol(np.zeros((9, 137, 137), np.int16), aff_p), ar12, config=cfg)
+    assert im_r12.provenance["caustic_clamped"] is False
+    assert im_r12.provenance["caustic_masked_samples"] == 0
+
+    # 3. PN-4 (P1): Window [0, 20] at z=5 (+1000 Z -> 0.0 GV diff) AND tight-Z arch_z=10, vol Z in [-15, 25], cfg=[-10, 20] (+1000 Z -> 0.0 GV diff)
+    q = np.linspace(-2.0, 2.0, 11)
+    aff4 = aff.copy()
+    aff4[:3, 3] = [-32.0, -32.0, -15.0]
+    aff4_s = aff4.copy()
+    aff4_s[2, 3] += 1000.0
+
+    cfg4a = pano.PanoConfig(3, 201, 0.5, 0.5, 10.0, 0.5, 0.0, 20.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+    d4a = np.broadcast_to((0.5 * np.arange(91, dtype=np.float32) - 15.0)[:, None, None], (91, 129, 129)).copy()
+    c4a = np.c_[22.0 * np.sin(q), -22.0 * np.cos(q), np.full_like(q, 5.0)]
+    im0a = pano.render_panoramic(_audit_vol(d4a, aff4), pano.fit_arch_curve(c4a, config=cfg4a, volume=_audit_vol(d4a, aff4)), config=cfg4a)
+    im1a = pano.render_panoramic(_audit_vol(d4a, aff4_s), pano.fit_arch_curve(c4a + [0.0, 0.0, 1000.0], config=cfg4a, volume=_audit_vol(d4a, aff4_s)), config=cfg4a)
+    assert im0a.provenance["z_window_mode"] == im1a.provenance["z_window_mode"] == "arch_relative"
+    assert float(np.max(np.abs(im0a.image - im1a.image))) == 0.0
+
+    cfg4b = pano.PanoConfig(3, 201, 0.5, 0.5, 10.0, 0.5, -10.0, 20.0, "mip", 5, 0.6, 1.6, 1.5, 10.0)
+    d4b = np.broadcast_to((0.5 * np.arange(81, dtype=np.float32) - 15.0)[:, None, None], (81, 129, 129)).copy()
+    c4b = np.c_[22.0 * np.sin(q), -22.0 * np.cos(q), np.full_like(q, 10.0)]
+    im0b = pano.render_panoramic(_audit_vol(d4b, aff4), pano.fit_arch_curve(c4b, config=cfg4b, volume=_audit_vol(d4b, aff4)), config=cfg4b)
+    im1b = pano.render_panoramic(_audit_vol(d4b, aff4_s), pano.fit_arch_curve(c4b + [0.0, 0.0, 1000.0], config=cfg4b, volume=_audit_vol(d4b, aff4_s)), config=cfg4b)
+    assert im0b.provenance["z_window_mode"] == im1b.provenance["z_window_mode"] == "arch_relative"
+    assert float(np.max(np.abs(im0b.image - im1b.image))) == 0.0
+
+    # 4. PN-6 (P2): Fractional border hit on slope 3/7 from (100, 31) to (-40, -29) vs (-1399999900, -599999969)
+    img6 = np.zeros((120, 120), dtype=np.int16)
+    for xv in range(28, 100):
+        yv = -29 + ((xv + 40) * 3) // 7
+        if 0 <= yv < 120:
+            img6[yv, xv] = 600 + 400 * (xv % 3)
+    assert pano.scan_arch_median(img6, (100, 31), (-40, -29)) == pano.scan_arch_median(
+        img6, (100, 31), (-1_399_999_900, -599_999_969)
+    )

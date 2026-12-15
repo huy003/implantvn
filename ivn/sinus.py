@@ -29,9 +29,7 @@ Core geometric and clinical-safety invariants:
 """
 from __future__ import annotations
 
-from collections import OrderedDict
 from dataclasses import dataclass, field
-import hashlib
 import math
 from typing import Any
 
@@ -69,11 +67,8 @@ _CELL_TOUCH_EPS_MM = 1e-9
 _VOLUME_ROUND_EPS = 1e-9
 _MIN_NOISE_FILTER_VOXELS = 8
 _MIN_NOISE_FILTER_VOLUME_MM3 = 0.25
-_SEG_AIR_META_CACHE_MAX = 32
-_SEG_AIR_META_CACHE: OrderedDict[
-    tuple[Any, ...],
-    tuple[float, tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None],
-] = OrderedDict()
+_DEFAULT_CBCT_AIR_UPPER_HU = -400.0
+_MIN_CBCT_BONE_MEDIAN_HU = 50.0
 
 
 RBH_STATUS_CERTIFIED = "CERTIFIED"
@@ -113,11 +108,6 @@ class SinusSegmentationResult:
     air_threshold: float
     method: str
     provenance: dict[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        raw_b = self.provenance.get("roi_voxel_bounds_kji") if isinstance(self.provenance, dict) else None
-        bounds_b = raw_b if (isinstance(raw_b, tuple) and len(raw_b) == 3) else None
-        _register_seg_air_meta(self.air_mask, self.affine, self.air_threshold, bounds_b)
 
 
 @dataclass(frozen=True)
@@ -255,62 +245,6 @@ def _min_noise_voxels_for_affine(aff: np.ndarray) -> int:
     return max(2, int(math.ceil((_MIN_NOISE_FILTER_VOLUME_MM3 / vox_vol_mm3) - _VOLUME_ROUND_EPS)))
 
 
-def _air_mask_meta_key(
-    air_mask: np.ndarray,
-    aff: np.ndarray,
-) -> tuple[Any, ...] | None:
-    """Build lightweight array-free fingerprint for ``LabelMap(seg.air_mask, seg.affine)`` provenance."""
-    if not isinstance(air_mask, np.ndarray) or air_mask.ndim != 3 or air_mask.dtype != bool:
-        return None
-    if not isinstance(aff, np.ndarray) or aff.shape != (4, 4):
-        return None
-    tb = _tight_mask_bounds_kji(air_mask)
-    if tb is None:
-        return None
-    crop = (slice(tb[0][0], tb[0][1]), slice(tb[1][0], tb[1][1]), slice(tb[2][0], tb[2][1]))
-    sub = np.ascontiguousarray(air_mask[crop])
-    cnt = int(np.count_nonzero(sub))
-    if cnt <= 0:
-        return None
-    digest = hashlib.blake2b(sub.view(np.uint8), digest_size=16).digest()
-    aff_key = tuple(float(v) for v in np.round(np.asarray(aff, dtype=np.float64).ravel(), 6))
-    return (tuple(int(d) for d in air_mask.shape), tb, cnt, digest, aff_key)
-
-
-def _register_seg_air_meta(
-    air_mask: np.ndarray,
-    aff: np.ndarray,
-    air_threshold: float,
-    roi_bounds_kji: tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None,
-) -> None:
-    try:
-        thr_val = float(air_threshold)
-    except (TypeError, ValueError):
-        return
-    if not math.isfinite(thr_val):
-        return
-    key = _air_mask_meta_key(air_mask, aff)
-    if key is None:
-        return
-    _SEG_AIR_META_CACHE[key] = (thr_val, roi_bounds_kji)
-    _SEG_AIR_META_CACHE.move_to_end(key)
-    while len(_SEG_AIR_META_CACHE) > _SEG_AIR_META_CACHE_MAX:
-        _SEG_AIR_META_CACHE.popitem(last=False)
-
-
-def _lookup_seg_air_meta(
-    air_mask: np.ndarray,
-    aff: np.ndarray,
-) -> tuple[float, tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None] | None:
-    key = _air_mask_meta_key(air_mask, aff)
-    if key is None:
-        return None
-    val = _SEG_AIR_META_CACHE.get(key)
-    if val is not None:
-        _SEG_AIR_META_CACHE.move_to_end(key)
-    return val
-
-
 def _tight_mask_bounds_kji(
     mask: np.ndarray,
 ) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None:
@@ -379,14 +313,16 @@ def _audit_connected_air_fov(
         bone_vals = vol_data[b_crop][bone_mask[b_crop]]
         if not bool(np.all(np.isfinite(bone_vals))):
             return base_fov
-        bone_lo = float(bone_vals.min())
-        if not (air_hi < bone_lo):
+        # S-2a (AUDIT-V256R): Stateless, partial-volume-robust air/bone separation.
+        # Anatomical bone segmentations (e.g. real_upper maxilla_skull) can include isolated
+        # partial-volume air border voxels (-998 HU); use robust median bone intensity rather
+        # than min(), and lift ROI-clamped air maxima (e.g. -950) up to standard CBCT air ceiling
+        # (-400 HU, strictly below >= 0 soft tissue / mucosa) whenever bone median > 50 HU.
+        bone_med = float(np.median(bone_vals))
+        if not (air_hi < bone_med):
             return base_fov
-        # When passed as a raw LabelMap without explicit air_threshold metadata,
-        # avoid clamping strictly to max(ROI air) (e.g. -950) when adjacent sinus air
-        # outside the ROI sits at -700 (still <= -500 air vs >= 0 soft tissue / >= 200 bone).
-        if air_hi < -500.0 and bone_lo > 200.0:
-            thr = max(air_hi, -500.0)
+        if air_hi < _DEFAULT_CBCT_AIR_UPPER_HU and bone_med > _MIN_CBCT_BONE_MEDIAN_HU:
+            thr = _DEFAULT_CBCT_AIR_UPPER_HU
         else:
             thr = air_hi
     else:
@@ -633,14 +569,18 @@ def _select_sinus_air_component(
         pool = non_wrap if non_wrap else cand_labels
 
         # Anatomical orientation filter in physical CBCT_LPS (+Z = Superior):
-        # 1. Maxillary sinus lumen sits superior (+Z) to subantral bone in physical (X, Y) columns
-        #    (100% SO(3)-invariant across arbitrary grid rotations).
-        # 2. When TWO bone plates exist (e.g. lower jaw bone below oral cavity air AND maxillary
-        #    alveolar bone below the maxillary sinus floor), reject oral cavity air trapped
-        #    beneath the superior sub-air bone plate (`top_floor_z`).
+        # 1. Exclude any inferior ROI-floor mandibular/crown remnant `B_low` (touching z0 and
+        #    confined to the lower third of the ROI when a thicker interior maxillary alveolar
+        #    plate `B_alv` sits above it with air superior to `B_alv`).
+        # 2. Keep air candidates `sup_pool` sitting superior (+Z) to the FIRST alveolar bone
+        #    surface `min_alv_bone_z` in physical (X, Y) columns (100% SO(3)-invariant).
+        # 3. S-2b (AUDIT-V256R): When a bony sinus roof + supra-roof/ethmoid air cell ALSO exist
+        #    above the maxillary sinus, prefer the first-tier antral cavity directly above the
+        #    alveolar sinus floor rather than jumping over the sinus roof into ethmoid air.
         if len(pool) > 1 and bool(bone_sub.any()):
             min_sp = max(float(min(spacing)), 1e-3)
             z_eps = 0.25 * min_sp
+            roi_z_span = max(float(z1 - z0), min_sp)
             ix_c = np.floor((x_coord - float(x_coord.min())) / min_sp + 1e-9).astype(np.int64)
             iy_c = np.floor((y_coord - float(y_coord.min())) / min_sp + 1e-9).astype(np.int64)
             nx_c = int(ix_c.max()) + 1
@@ -648,8 +588,98 @@ def _select_sinus_air_component(
             col_id = ix_c * ny_c + iy_c
             n_cols_xy = nx_c * ny_c
 
+            alveolar_bone = bone_sub
+            b_labeled, n_b_comp = ndimage.label(
+                bone_sub, structure=ndimage.generate_binary_structure(3, 1)
+            )
+            if n_b_comp > 1:
+                in_pool_air = np.isin(labeled, pool)
+                max_all_air_z = float(z_coord[in_pool_air].max()) if bool(in_pool_air.any()) else -np.inf
+                b_stats: list[tuple[int, int, float, float]] = []
+                for b_id in range(1, int(n_b_comp) + 1):
+                    b_m = b_labeled == b_id
+                    b_cnt = int(np.count_nonzero(b_m))
+                    if b_cnt < min_noise_voxels:
+                        continue
+                    bz = z_coord[b_m]
+                    b_stats.append((b_id, b_cnt, float(bz.min()), float(bz.max())))
+                drop_b_ids: list[int] = []
+                for b_id, b_cnt, bz_min, bz_max in b_stats:
+                    is_bottom_cap = (bz_min <= float(z0) + 2.5 * max_sp) and (
+                        bz_max <= float(z0) + 0.35 * roi_z_span
+                    )
+                    if not is_bottom_cap:
+                        continue
+                    has_alv_above = any(
+                        (oid != b_id)
+                        and (ocnt >= b_cnt)
+                        and (oz_min > bz_max + max_sp)
+                        and (oz_min <= float(z0) + 0.65 * roi_z_span)
+                        and (max_all_air_z > oz_max + z_eps)
+                        for oid, ocnt, oz_min, oz_max in b_stats
+                    )
+                    if has_alv_above:
+                        drop_b_ids.append(b_id)
+                if drop_b_ids:
+                    alveolar_bone = bone_sub & (~np.isin(b_labeled, drop_b_ids))
+                    if not bool(alveolar_bone.any()):
+                        alveolar_bone = bone_sub
+            del b_labeled
+
+            # Columnar inferior-cap stripping in physical (X, Y, Z) so lower-jaw / occlusal
+            # bone touching z0 is excluded even when bridged in 3D (n_b_comp == 1) to maxilla.
+            nz_c = max(4, int(math.floor(roi_z_span / min_sp)) + 2)
+            iz_c = np.clip(
+                np.floor((z_coord - float(z0)) / min_sp + 1e-9).astype(np.int64),
+                0,
+                nz_c - 1,
+            )
+            b_grid = np.zeros((n_cols_xy, nz_c), dtype=bool)
+            b_grid[col_id[alveolar_bone], iz_c[alveolar_bone]] = True
+            b_grid = ndimage.binary_closing(b_grid, structure=np.ones((1, 3), dtype=bool))
+            in_pool_air_c = np.isin(labeled, pool)
+            a_grid = np.zeros((n_cols_xy, nz_c), dtype=bool)
+            a_grid[col_id[in_pool_air_c], iz_c[in_pool_air_c]] = True
+
+            k_start_lim = min(nz_c, max(2, int(math.ceil(2.5 * max_sp / min_sp)) + 1))
+            k_cap_lim = min(nz_c, max(k_start_lim + 1, int(math.floor(0.35 * nz_c))))
+            k_alv_lim = min(nz_c, max(k_cap_lim + 1, int(math.floor(0.65 * nz_c))))
+            k_mid_lim = min(nz_c, max(k_alv_lim, int(math.floor(0.75 * nz_c))))
+
+            seen_bone = np.maximum.accumulate(b_grid, axis=1)
+            after_b1_gap = seen_bone & (~b_grid)
+            has_low_gap = b_grid[:, :k_start_lim].any(axis=1) & after_b1_gap[:, :k_cap_lim].any(axis=1)
+            k_gap1 = np.argmax(after_b1_gap, axis=1)
+
+            iz_idx = np.arange(nz_c, dtype=np.int64)[None, :]
+            t_cap = np.sum(b_grid & (iz_idx < k_gap1[:, None]), axis=1)
+            b_above_gap = b_grid & (iz_idx > k_gap1[:, None])
+            has_alv_start = b_above_gap[:, :k_alv_lim].any(axis=1)
+            b2_mid = b_above_gap & (iz_idx < k_mid_lim)
+            t_alv = np.sum(b2_mid, axis=1)
+            k_alv_first = np.where(b_above_gap.any(axis=1), np.argmax(b_above_gap, axis=1), nz_c)
+            k_alv_top = np.where(
+                b2_mid.any(axis=1),
+                (nz_c - 1) - np.argmax(b2_mid[:, ::-1], axis=1),
+                nz_c,
+            )
+            has_sup_air_col = (a_grid & (iz_idx > k_alv_top[:, None])).any(axis=1)
+            col_has_cap = (
+                has_low_gap
+                & has_alv_start
+                & (t_alv >= t_cap)
+                & (k_alv_first > k_gap1)
+                & has_sup_air_col
+            )
+            if bool(col_has_cap.any()):
+                cap_vox = alveolar_bone & col_has_cap[col_id] & (iz_c < k_gap1[col_id])
+                if bool(cap_vox.any()):
+                    cand_alv = alveolar_bone & (~cap_vox)
+                    if bool(cand_alv.any()):
+                        alveolar_bone = cand_alv
+
             min_bone_z = np.full(n_cols_xy, np.inf, dtype=np.float64)
-            np.minimum.at(min_bone_z, col_id[bone_sub], z_coord[bone_sub])
+            np.minimum.at(min_bone_z, col_id[alveolar_bone], z_coord[alveolar_bone])
             min_bone_z_dil = ndimage.minimum_filter(
                 min_bone_z.reshape(nx_c, ny_c), size=3, mode="nearest"
             ).ravel()
@@ -665,36 +695,57 @@ def _select_sinus_air_component(
                 and int(sup_counts[lbl]) >= 0.05 * int(counts[lbl - 1])
             ]
             if sup_pool:
+                z0_pad = min(1.5 * max_sp, 0.25 * roi_z_span)
+                z0_touch_set = {
+                    int(lbl_val)
+                    for lbl_val in np.unique(labeled[z_coord <= (float(z0) + z0_pad)])
+                    if int(lbl_val) in cand_set
+                }
+                floored_pool = [
+                    lbl
+                    for lbl in sup_pool
+                    if (lbl not in z0_touch_set)
+                    and int(sup_counts[lbl]) >= 0.75 * int(counts[lbl - 1])
+                ]
+                if floored_pool:
+                    sup_pool = floored_pool
                 if len(sup_pool) > 1:
-                    in_sup = np.isin(labeled, sup_pool)
-                    max_air_z = np.full(n_cols_xy, -np.inf, dtype=np.float64)
-                    np.maximum.at(max_air_z, col_id[in_sup], z_coord[in_sup])
-                    max_air_z_dil = ndimage.maximum_filter(
-                        max_air_z.reshape(nx_c, ny_c), size=3, mode="nearest"
-                    ).ravel()
-                    bone_below_air = bone_sub & (z_coord < (max_air_z_dil[col_id] - z_eps))
-                    if bool(bone_below_air.any()):
-                        top_floor_z = np.full(n_cols_xy, -np.inf, dtype=np.float64)
-                        np.maximum.at(top_floor_z, col_id[bone_below_air], z_coord[bone_below_air])
-                        top_floor_z_dil = ndimage.maximum_filter(
-                            top_floor_z.reshape(nx_c, ny_c), size=3, mode="nearest"
+                    # Exclude supra-roof/ethmoid air cells sitting above a second bone roof
+                    # that itself lies above a non-z0-leaking bone-supported antral cavity floor.
+                    max_sup_cnt = max(int(counts[lbl - 1]) for lbl in sup_pool)
+                    anchor_pool = [
+                        lbl
+                        for lbl in sup_pool
+                        if (lbl not in z0_touch_set)
+                        and int(counts[lbl - 1]) >= 0.10 * max_sup_cnt
+                    ]
+                    if len(anchor_pool) > 1:
+                        in_sup = np.isin(labeled, anchor_pool)
+                        min_sup_air_z = np.full(n_cols_xy, np.inf, dtype=np.float64)
+                        np.minimum.at(min_sup_air_z, col_id[in_sup], z_coord[in_sup])
+                        min_sup_air_dil = ndimage.minimum_filter(
+                            min_sup_air_z.reshape(nx_c, ny_c), size=3, mode="nearest"
                         ).ravel()
-                        above_top_floor = (top_floor_z_dil[col_id] > -np.inf) & (
-                            z_coord > (top_floor_z_dil[col_id] + z_eps)
-                        )
-                        top_labeled = np.where(above_top_floor, labeled, 0)
-                        top_counts = np.bincount(top_labeled.ravel(), minlength=n_comp + 1)
-                        top_pool = [
-                            lbl
-                            for lbl in sup_pool
-                            if int(top_counts[lbl]) > 0
-                            and int(top_counts[lbl]) >= 0.05 * int(counts[lbl - 1])
-                        ]
-                        if top_pool:
-                            sup_pool = top_pool
+                        roof_bone = alveolar_bone & (z_coord > (min_sup_air_dil[col_id] + z_eps))
+                        if bool(roof_bone.any()):
+                            min_roof_z = np.full(n_cols_xy, np.inf, dtype=np.float64)
+                            np.minimum.at(min_roof_z, col_id[roof_bone], z_coord[roof_bone])
+                            min_roof_dil = ndimage.minimum_filter(
+                                min_roof_z.reshape(nx_c, ny_c), size=3, mode="nearest"
+                            ).ravel()
+                            above_roof = z_coord > (min_roof_dil[col_id] + z_eps)
+                            roof_labeled = np.where(above_roof, labeled, 0)
+                            roof_counts = np.bincount(roof_labeled.ravel(), minlength=n_comp + 1)
+                            first_tier_pool = [
+                                lbl
+                                for lbl in sup_pool
+                                if int(roof_counts[lbl]) < 0.50 * int(counts[lbl - 1])
+                            ]
+                            if first_tier_pool:
+                                sup_pool = first_tier_pool
                 pool = sup_pool
             else:
-                bone_mean_z = float(z_coord[bone_sub].mean())
+                bone_mean_z = float(z_coord[alveolar_bone].mean())
                 z_sup_pool = [
                     lbl for lbl in pool if float(z_coord[labeled == lbl].mean()) > bone_mean_z
                 ]
@@ -1280,12 +1331,6 @@ def residual_bone_height(
         explicit_affine=sinus_affine,
         affine_name="sinus_affine",
     )
-    if seg_air_thr is None:
-        cached_meta = _lookup_seg_air_meta(sinus_arr, aff)
-        if cached_meta is not None:
-            seg_air_thr, cached_bounds = cached_meta
-            if seg_bounds_kji is None:
-                seg_bounds_kji = cached_bounds
 
     sinus_fov = _audit_connected_air_fov(
         vol_data,
