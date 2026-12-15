@@ -27,9 +27,14 @@ def require_export(session: Any, actor: str) -> None:
         _require_export(session, actor, "gói nghiên cứu")
 
 
-def _validate_postprocessing(md: dict, options: GuideOptions) -> None:
+def _validate_postprocessing(md: dict, options: GuideOptions | None) -> None:
     """Verify the V2-08 settings emitted by GuideOptions.postprocess before publication."""
     decimation, hugging = md.get("decimation"), md.get("hugging")
+    params = md.get("hugging_parameters")
+    if not isinstance(hugging, dict) and params not in (None, {}):
+        raise ValueError("Có thông số làm khít nhưng thiếu kết quả làm khít.")
+    if options is None:
+        return
     if options.decimate:
         if not isinstance(decimation, dict) or decimation.get("requested_fraction") != 0.975:
             raise ValueError("Tỷ lệ giảm mặt không khớp tùy chọn đã chọn.")
@@ -40,7 +45,6 @@ def _validate_postprocessing(md: dict, options: GuideOptions) -> None:
         if hugging is not None and hugging is not False:
             raise ValueError("Dữ liệu làm khít không khớp tùy chọn đã chọn.")
         return
-    params = md.get("hugging_parameters")
     if not isinstance(hugging, dict) or not isinstance(params, dict):
         raise ValueError("Thiếu thông số làm khít hoặc RMS.")
     offset = md["guide_parameters"].get("offset_mm")
@@ -70,11 +74,11 @@ def validate_package(folder: Path, pdf: Path, spacing: float, *, options: GuideO
             and md["guide_parameters"]["spacing_mm"] == spacing
             and count > 0 and count == md["triangles_written"] and stl.stat().st_size == 84 + 50 * count):
         raise ValueError("STL hoặc thông tin xác nhận bản nháp không hợp lệ.")
+    _validate_postprocessing(md, options)
     if options is not None:
         expected = "gingival" if options.gingival_curve is not None and options.edited_rim is None else "explicit"
         if md["guide_curve"]["source"] != expected:
             raise ValueError("Dữ liệu máng không khớp tùy chọn đã chọn.")
-        _validate_postprocessing(md, options)
         if options.edited_rim is not None:
             points = options.edited_rim.tolist()
             if points and points[0] == points[-1]:
