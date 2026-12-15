@@ -134,6 +134,10 @@ class GuideWindowPanel:
         self._timer = qt.QTimer(box)
         self._timer.setInterval(200)
         self._timer.timeout.connect(self._poll)
+        for spin in (self.clearance_spin, self.wall_spin, self.arch_margin_spin):
+            spin.connect("valueChanged(double)", self._preview_input_changed)
+        self.implant_combo.connect("currentIndexChanged(int)", self._preview_input_changed)
+        self.reference_line.connect("currentNodeChanged(vtkMRMLNode*)", self._preview_input_changed)
         self.add_btn.clicked.connect(lambda _c=False: self.on_add())
         self.apply_btn.clicked.connect(lambda _c=False: self.on_apply_size())
         self.remove_btn.clicked.connect(lambda _c=False: self.on_remove())
@@ -159,6 +163,8 @@ class GuideWindowPanel:
         return st.windows[idx].window_id if 0 <= idx < len(st.windows) else None
 
     def _changed(self) -> None:
+        # Successful window edits already invalidate the step and remove its node.
+        self._discard_preview()
         if self.on_change is not None:
             self.on_change()
 
@@ -299,13 +305,22 @@ class GuideWindowPanel:
         return (guide._export_key(), self.step.revision, self._implant(guide),
                 float(self.clearance_spin.value), float(self.wall_spin.value), float(self.arch_margin_spin.value))
 
-    def _clear(self):
+    def _preview_input_changed(self, *_args: Any) -> None:
+        if self._preview_key is not None or self._draft is not None or self.step.preview_node is not None:
+            self._clear()
+            # Do not rebuild the window selector or overwrite pending size edits.
+            self._show_summary("Thông số đã đổi. Cần xem trước lại.")
+
+    def _discard_preview(self):
         self._draft = self._preview_key = self.last_directory = None
-        self._ensure_step().invalidate()
         if self.widget is not None:
             self.export_btn.setEnabled(False)
             if self._job is None:
                 self._timer.stop()
+
+    def _clear(self):
+        self._discard_preview()
+        self._ensure_step().invalidate()
 
     def _fail(self, exc):
         self._clear()
@@ -394,7 +409,12 @@ class GuideWindowPanel:
             for sp, v in zip(self.size_spins, st.default_size()):
                 sp.setValue(v)
         self._on_select()
-        lines = st.summary_lines()
+        self._show_summary(extra)
+
+    def _show_summary(self, extra: str) -> None:
+        if self.info_text is None:
+            return
+        lines = self.step.summary_lines()
         if extra:
             lines.append(extra)
         self.info_text.setPlainText("\n".join(lines))
