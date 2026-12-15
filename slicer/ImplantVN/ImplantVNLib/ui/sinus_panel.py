@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ivn.frames import FrameError
-from ivn.geom.grid import GeometryError
+from ivn.geom.grid import GeometryError, LabelMap
+from ivn.graft_region import GraftRegionError
 from ivn.sinus import SinusError
 from ivn.sinus_lift import SinusLiftPlanSpec
 
@@ -20,17 +21,27 @@ class SinusPanel:
         get_implant: Callable[[], Any] | None = None,
         *,
         preset_path: Path = sinus_step.DEFAULT_PRESET,
+        get_bone: Callable[[], LabelMap | None] | None = None,
+        is_active: Callable[[], bool] | None = None,
     ) -> None:
         import qt
         import slicer
 
         self._get_volume = get_volume_node
         self._get_implant = get_implant
+        self._get_bone = get_bone
+        self._is_active = is_active or (lambda: True)
+        self._active = False
+        self._disposed = False
         self._preset = sinus_step.load_sinus_preset(preset_path)
         self._volume = None
         self._implant_key = None
         self._points = {}
+        self._observers = []
+        self._close_observer = None
         self._preview = None
+        self._lift_preview = self._graft_preview = None
+        self.graft_result: sinus_step.RidgeGraft | None = None
         self._scene = slicer.mrmlScene
         self.result: sinus_step.SinusStepResult | None = None
 
@@ -62,16 +73,37 @@ class SinusPanel:
         form.addRow("Ngưỡng xương (giá trị xám ≥)", self._bone)
         form.addRow("Sai số RBH (mm)", self._budget)
 
-        self._lift = qt.QGroupBox("Mô phỏng nâng xoang với implant (ESTIMATED)")
-        self._lift.setCheckable(True)
-        self._lift.setChecked(False)
+        self._run = qt.QPushButton("Phân đoạn xoang và đo RBH")
+        self._run.clicked.connect(lambda _checked=False: self.run())
+        form.addRow(self._run)
+        title = "Mô phỏng nâng màng xoang & vùng ghép xương · NHÁP"
+        try:
+            import ctk
+        except ImportError:  # standalone Qt
+            self._draft = qt.QGroupBox(title)
+        else:
+            self._draft = ctk.ctkCollapsibleButton()
+            self._draft.text = title
+            self._draft.collapsed = True
+            self._draft.toggled.connect(self._toggle_draft)
+        form.addRow(self._draft)
+        draft_form = qt.QFormLayout(self._draft)
+        hint = qt.QLabel("Cần vị trí implant. Chỉ ước lượng hình học, cần bác sĩ xác nhận.")
+        hint.setWordWrap(True)
+        draft_form.addRow(hint)
+        self._lift = qt.QGroupBox("Nâng xoang theo trục implant")
         lift_form = qt.QFormLayout(self._lift)
         self._lift_height = qt.QLineEdit()
         self._lift_radius = qt.QLineEdit()
+        self._membrane = qt.QLineEdit()
         self._approach = qt.QComboBox()
         self._approach.addItems(["Chọn đường tiếp cận", "Qua mào xương", "Cửa sổ bên"])
-        lift_form.addRow("Chiều cao mô phỏng (mm)", self._lift_height)
-        lift_form.addRow("Bán kính mô phỏng (mm)", self._lift_radius)
+        lift_form.addRow("Chiều cao nâng (mm)", self._lift_height)
+        lift_form.addRow("Bán kính vòm (mm)", self._lift_radius)
+        lift_form.addRow("Dày màng tại đỉnh (mm)", self._membrane)
+        membrane_note = qt.QLabel("Hai vòm cùng đáy. Phần dành cho màng giảm dần từ đỉnh về 0 ở mép.")
+        membrane_note.setWordWrap(True)
+        lift_form.addRow(membrane_note)
         lift_form.addRow("Đường tiếp cận", self._approach)
         ridge_note = qt.QLabel(
             "Khảo sát vỏ mào và ổ nhổ răng (nghiên cứu). Nhập hai mốc GV từ cùng ảnh CBCT "
@@ -85,51 +117,121 @@ class SinusPanel:
         lift_form.addRow("Lùi về phía thân răng (mm)", self._coronal_offset)
         lift_form.addRow("GV khí", self._air_gv)
         lift_form.addRow("GV xương xốp", self._cancellous_gv)
-        form.addRow(self._lift)
+        self._simulate = qt.QPushButton("Đo lại RBH và xem vòm nâng")
+        self._simulate.clicked.connect(lambda _checked=False: self.run(simulate=True))
+        lift_form.addRow(self._simulate)
+        draft_form.addRow(self._lift)
 
-        self._run = qt.QPushButton("Phân đoạn xoang và đo RBH")
-        self._run.clicked.connect(lambda _checked=False: self.run())
-        form.addRow(self._run)
+        self._graft = qt.QGroupBox("Ghép sống hàm quanh trụ")
+        graft_form = qt.QFormLayout(self._graft)
+        note = qt.QLabel("Chấm bên cần ghép để chọn hướng giữa cung. Vùng ghép từ platform về phía "
+                         "chóp, ngoài thân trụ và trừ xương hiện có. Kéo mốc rồi xem lại để đổi hướng.")
+        note.setWordWrap(True)
+        graft_form.addRow(note)
+        self._direction_button = qt.QPushButton("Đặt mốc hướng ghép")
+        self._direction_button.clicked.connect(lambda _checked=False: self._place_point("direction"))
+        graft_form.addRow(self._direction_button)
+        self._graft_height = qt.QLineEdit()
+        self._graft_thickness = qt.QLineEdit()
+        self._graft_angle = qt.QLineEdit()
+        graft_form.addRow("Chiều cao (mm)", self._graft_height)
+        graft_form.addRow("Dày ngoài trụ (mm)", self._graft_thickness)
+        graft_form.addRow("Góc mở (°)", self._graft_angle)
+        self._graft_button = qt.QPushButton("Xem vùng ghép sống hàm")
+        self._graft_button.clicked.connect(lambda _checked=False: self.run_graft())
+        graft_form.addRow(self._graft_button)
+        draft_form.addRow(self._graft)
+        self._clear_button = qt.QPushButton("Xóa xem trước")
+        self._clear_button.clicked.connect(self._invalidate)
+        draft_form.addRow(self._clear_button)
+
         self._status = qt.QLabel()
         self._status.setTextFormat(qt.Qt.PlainText)
         self._status.setWordWrap(True)
         form.addRow(self._status)
-        for field in (*self._roi, self._air, self._bone, self._budget, self._lift_height, self._lift_radius,
-                      self._coronal_offset, self._air_gv, self._cancellous_gv):
+        self._case_fields = (self._lift_height, self._lift_radius, self._membrane, self._coronal_offset,
+                             self._air_gv, self._cancellous_gv, self._graft_height, self._graft_thickness,
+                             self._graft_angle)
+        for field in (*self._roi, self._air, self._bone, self._budget, *self._case_fields):
             field.textChanged.connect(self._invalidate)
-        self._lift.toggled.connect(self._invalidate)
         self._approach.currentIndexChanged.connect(self._invalidate)
-        self._close_observer = self._scene.AddObserver(self._scene.StartCloseEvent, self._on_scene_close)
         self.refresh()
 
     def _implant(self) -> Any:
         return self._get_implant() if self._get_implant is not None else None
 
+    def _toggle_draft(self, *_args: Any) -> None:
+        self._invalidate()
+        direction = self._points.get("direction")
+        if direction is not None and direction.GetScene() is not None:
+            direction.SetDisplayVisibility(not self._draft.collapsed)
+            if self._draft.collapsed:
+                self._stop_placement(direction)
+
+    @staticmethod
+    def _stop_placement(node: Any) -> None:
+        import slicer
+
+        logic = slicer.app.applicationLogic()
+        if logic.GetSelectionNode().GetActivePlaceNodeID() == node.GetID():
+            logic.GetInteractionNode().SwitchToViewTransformMode()
+
     def _invalidate(self, *_args: Any) -> None:
-        if self._preview is not None and self._preview.GetScene() is not None:
-            self._scene.RemoveNode(self._preview)
-        self._preview = None
-        self.result = None
+        nodes = self._preview, self._lift_preview, self._graft_preview
+        self._preview = self._lift_preview = self._graft_preview = None
+        self.result = self.graft_result = None
+        for node in nodes:
+            sinus_step.remove_draft_node(node)
         self._status.setText(sinus_step.UNKNOWN_RBH)
 
+    def _detach(self) -> None:
+        if self._close_observer is not None:
+            self._scene.RemoveObserver(self._close_observer)
+            self._close_observer = None
+        for obj, tag in self._observers:
+            obj.RemoveObserver(tag)
+        self._observers.clear()
+        for node in self._points.values():
+            if node.GetScene() is not None:
+                self._stop_placement(node)
+        self._active = False
+
+    def _watch_point(self, node: Any) -> None:
+        for event in (node.PointAddedEvent, node.PointModifiedEvent, node.PointRemovedEvent,
+                      node.TransformModifiedEvent):
+            self._observers.append((node, node.AddObserver(event, self._invalidate)))
+
+    def _reset_fields(self) -> None:
+        self._draft.collapsed = True
+        for field in self._case_fields:
+            field.clear()
+        self._approach.setCurrentIndex(0)
+        preset = self._preset
+        defaults = (*preset.roi_size_mm, preset.air_threshold, preset.bone_threshold, preset.error_budget_mm)
+        for field, value in zip((*self._roi, self._air, self._bone, self._budget), defaults):
+            field.setText(f"{value:g}")
+
     def _on_scene_close(self, *_args: Any) -> None:
+        self._detach()
         self._points.clear()
-        self._preview = None
         self._volume = self._implant_key = None
         self._invalidate()
+        self._reset_fields()
         self._run.setEnabled(False)
         self._seed_button.setEnabled(False)
         self._site_button.setEnabled(False)
         self._lift.setEnabled(False)
+        self._graft.setEnabled(False)
 
     def _clear_points(self) -> None:
         for node in self._points.values():
-            if node.GetScene() is not None:
-                self._scene.RemoveNode(node)
+            sinus_step.remove_draft_node(node)
         self._points.clear()
 
     def refresh(self) -> None:
         """Call on shell case/pose changes to remove previews derived from stale inputs."""
+        if self._disposed:
+            return
         volume = self._get_volume()
         if volume is not None and volume.GetScene() is None:
             volume = None
@@ -138,24 +240,45 @@ class SinusPanel:
             tuple(implant.platform_lps), tuple(implant.axis_lps), implant.diameter_mm, implant.length_mm,
         )
         volume_changed = volume != self._volume
+        active = volume is not None and self._is_active()
+        if volume_changed or (self._active and not active):
+            self._detach()
+            self._invalidate()
         if volume_changed:
             self._clear_points()
-            self._air_gv.clear()
-            self._cancellous_gv.clear()
+            self._reset_fields()
+        elif not active:
+            # Keep the seed and crest for workflow gates in subsequent steps.
+            for node in self._points.values():
+                if node.GetScene() is not None:
+                    node.SetDisplayVisibility(False)
+        if active and not self._active:
+            self._close_observer = self._scene.AddObserver(self._scene.StartCloseEvent, self._on_scene_close)
+            for name in ("ImageDataModifiedEvent", "TransformModifiedEvent"):
+                event = getattr(volume, name, None)
+                if event is not None:
+                    self._observers.append((volume, volume.AddObserver(event, self._invalidate)))
+            for kind, node in self._points.items():
+                if node.GetScene() is not None:
+                    self._watch_point(node)
+                    node.SetDisplayVisibility(kind != "direction" or not self._draft.collapsed)
+            self._active = True
         if volume_changed or implant_key != self._implant_key:
             self._coronal_offset.clear()
             self._invalidate()
         self._volume, self._implant_key = volume, implant_key
-        self._seed_button.setEnabled(volume is not None)
-        self._run.setEnabled(volume is not None)
-        self._site_button.setEnabled(volume is not None and implant is None)
-        self._lift.setEnabled(volume is not None and implant is not None)
+        self._seed_button.setEnabled(active)
+        self._run.setEnabled(active)
+        self._site_button.setEnabled(active)
+        self._lift.setEnabled(active and implant is not None)
+        self._graft.setEnabled(active and implant is not None)
         if volume is None:
             self._status.setText("Nạp ảnh CBCT để chọn vùng xoang.")
 
     def dispose(self) -> None:
         """Detach scene observers and remove the panel’s own MRML nodes."""
-        self._scene.RemoveObserver(self._close_observer)
+        self._disposed = True
+        self._detach()
         self._clear_points()
         self._invalidate()
 
@@ -163,15 +286,14 @@ class SinusPanel:
         import slicer
 
         self.refresh()
-        if self._volume is None:
+        if not self._active:
             return
         node = self._points.get(kind)
         if node is None or node.GetScene() is None:
-            names = {"seed": "ImplantVN • Hạt giống xoang", "site": "ImplantVN • Điểm mào xương"}
+            names = {"seed": "ImplantVN • Hạt giống xoang", "site": "ImplantVN • Điểm mào xương",
+                     "direction": "ImplantVN • Hướng ghép sống hàm"}
             node = sinus_step.create_point_node(names[kind])
-            for event in (node.PointAddedEvent, node.PointModifiedEvent, node.PointRemovedEvent,
-                          node.TransformModifiedEvent):
-                node.AddObserver(event, self._invalidate)
+            self._watch_point(node)
             self._points[kind] = node
         node.RemoveAllControlPoints()
         self._invalidate()
@@ -187,10 +309,10 @@ class SinusPanel:
         except ValueError as exc:
             raise ValueError("Điền giá trị số cho các trường đang dùng.") from exc
 
-    def _draft_lift(self, implant: Any) -> SinusLiftPlanSpec | None:
-        if implant is None or not self._lift.checked:
-            return None
-        if self._approach.currentIndex == 0:
+    def _draft_lift(self, implant: Any) -> sinus_step.LiftDraft:
+        if implant is None:
+            raise ValueError("Cần vị trí implant.")
+        if self._approach.currentIndex not in (1, 2):
             raise ValueError("Chọn đường tiếp cận để mô phỏng nâng xoang.")
         spec = SinusLiftPlanSpec(
             site_lps=implant.platform_lps,
@@ -201,18 +323,20 @@ class SinusPanel:
         )
         fields = (self._coronal_offset, self._air_gv, self._cancellous_gv)
         present = [bool(field.text.strip()) for field in fields]
-        if not any(present):
-            return spec
-        if not all(present):
-            raise ValueError("Cần đủ khoảng lùi, GV khí và GV xương xốp để khảo sát mào xương.")
-        return sinus_step.with_ridge_probe(
-            spec, self._preset.ridge_config, coronal_offset_mm=self._number(self._coronal_offset),
-            air_gv=self._number(self._air_gv), cancellous_gv=self._number(self._cancellous_gv),
-        )
+        if any(present):
+            if not all(present):
+                raise ValueError("Cần đủ khoảng lùi, GV khí và GV xương xốp để khảo sát mào xương.")
+            spec = sinus_step.with_ridge_probe(
+                spec, self._preset.ridge_config, coronal_offset_mm=self._number(self._coronal_offset),
+                air_gv=self._number(self._air_gv), cancellous_gv=self._number(self._cancellous_gv),
+            )
+        return sinus_step.LiftDraft(spec, self._number(self._membrane))
 
-    def run(self) -> None:
+    def run(self, *, simulate: bool = False) -> None:
         self.refresh()
         self._invalidate()
+        if not self._active:
+            return
         try:
             preset = replace(
                 self._preset,
@@ -223,26 +347,43 @@ class SinusPanel:
             seed = sinus_step.point_node_to_lps(self._points.get("seed"))
             if seed is None:
                 raise SinusError("Đặt một hạt giống trong khoang khí xoang.")
-            implant = self._implant()
-            site = sinus_step.point_node_to_lps(self._points.get("site")) if implant is None else None
-            lift_error = None
-            try:
-                lift_spec = self._draft_lift(implant)
-            except ValueError as exc:
-                lift_spec = None
-                lift_error = str(exc)
+            site = None if simulate else sinus_step.point_node_to_lps(self._points.get("site"))
+            implant = self._implant() if site is None else None
+            lift_spec = self._draft_lift(implant) if simulate else None
             volume = sinus_step.volume_from_mrml(self._volume)
             result = sinus_step.run_sinus_step(
                 volume, seed_lps=seed, preset=preset, site_lps=site, implant=implant, lift_spec=lift_spec,
             )
-            if lift_error:
-                result = replace(result, lift_error=lift_error, rbh_lower_bound_mm=None,
-                                 rbh_lower_bound_after_budget_mm=None)
             self._preview = sinus_step.create_sinus_preview(result)
+            if simulate and result.lift is not None and result.lift_graft is not None:
+                self._lift_preview = sinus_step.create_graft_preview(result.lift.graft_mask, membrane=True)
+                self._graft_preview = sinus_step.create_graft_preview(result.lift_graft.graft_mask)
             self.result = result
+            axis = "Đo từ mào xương tới hạt giống" if site is not None else "Đo theo trục implant"
+            self._status.setText("\n".join(([axis] if site or implant else []) + result.display_lines()))
+        except (SinusError, FrameError, GeometryError, RuntimeError, ValueError, ArithmeticError) as exc:
+            self._invalidate()
+            self._status.setText(f"{sinus_step.UNKNOWN_RBH}\nBLOCKED • {exc}")
+
+    def run_graft(self) -> None:
+        self.refresh()
+        self._invalidate()
+        if not self._active:
+            return
+        try:
+            direction = sinus_step.point_node_to_lps(self._points.get("direction"))
+            bone = self._get_bone() if self._get_bone else None
+            result = sinus_step.plan_ridge_graft(
+                sinus_step.volume_from_mrml(self._volume), bone, self._implant(), direction,
+                height_mm=self._number(self._graft_height), thickness_mm=self._number(self._graft_thickness),
+                angle_deg=self._number(self._graft_angle),
+            )
+            self._graft_preview = sinus_step.create_graft_preview(result.graft_mask)
+            self.graft_result = result
             self._status.setText("\n".join(result.display_lines()))
-        except (SinusError, FrameError, GeometryError, RuntimeError, ValueError) as exc:
-            self._status.setText(f"{sinus_step.UNKNOWN_RBH}\n{exc}")
+        except (SinusError, FrameError, GeometryError, GraftRegionError, RuntimeError, ValueError, ArithmeticError) as exc:
+            self._invalidate()
+            self._status.setText(f"Ghép sống hàm BLOCKED • {exc}")
 
 
 def attach_sinus_panel(
@@ -251,9 +392,12 @@ def attach_sinus_panel(
     get_implant: Callable[[], Any] | None = None,
     *,
     preset_path: Path = sinus_step.DEFAULT_PRESET,
+    get_bone: Callable[[], LabelMap | None] | None = None,
+    is_active: Callable[[], bool] | None = None,
 ) -> SinusPanel:
     """Attach a panel to a Qt layout; keep the instance for refresh and disposal."""
-    panel = SinusPanel(get_volume_node, get_implant, preset_path=preset_path)
+    panel = SinusPanel(get_volume_node, get_implant, preset_path=preset_path,
+                       get_bone=get_bone, is_active=is_active)
     layout.addWidget(panel.widget)
     return panel
 
@@ -270,4 +414,14 @@ def register_sinus_step(session: Any, layout: Any) -> SinusPanel:
             return session.plan_edit.current_pose
         return getattr(session.demo_bundle, "selected_implant", None)
 
-    return attach_sinus_panel(layout, get_volume_node, get_implant)
+    def get_bone() -> LabelMap | None:
+        bundle = session.demo_bundle
+        if session.is_real_case():
+            key = "mandible" if bundle.pathway == "mandible" else "maxilla_skull"
+            data = (bundle.masks or {}).get(key)
+            return None if data is None else LabelMap(data, bundle.volume_affine_lps)
+        mask = bundle.masks.get("bone")
+        return None if mask is None else LabelMap(mask.data, mask.affine_ijk_to_lps)
+
+    return attach_sinus_panel(layout, get_volume_node, get_implant, get_bone=get_bone,
+                              is_active=lambda: session.current_step == 3)

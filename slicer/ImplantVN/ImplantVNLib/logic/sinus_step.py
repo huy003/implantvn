@@ -13,14 +13,15 @@ from scipy import ndimage
 from ivn import sinus, sinus_lift
 from ivn.bone_audit import SocketAuditConfig
 from ivn.geom.dicom_io import Volume
-from ivn.geom.grid import GeometryError, LabelMap
+from ivn.geom.geometry import CroppedMask, planned_augmentation, rasterize_occupancy
+from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
 from ivn.graft_region import (
     GraftRegionError, PlatformSupport, RidgeProbe, platform_support, ridge_review_note,
 )
 
 from . import mrml_bridge
 
-UNKNOWN_RBH = "UNKNOWN (không đủ dữ liệu xác nhận RBH)"
+UNKNOWN_RBH = "RBH = UNKNOWN (không đủ dữ liệu xác nhận RBH)"
 DRAFT_LABEL = "draft_ai / ESTIMATED"
 DEFAULT_PRESET = Path(sinus.__file__).resolve().parents[1] / "config" / "presets" / "sinus_bsr_observed.json"
 
@@ -81,6 +82,40 @@ def _vec3(values: Any, label: str) -> tuple[float, float, float]:
     return tuple(map(float, vector))
 
 
+def _positive(value: Any) -> bool:
+    return (isinstance(value, (int, float, np.floating)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0)
+
+
+@dataclass(frozen=True)
+class LiftDraft:
+    """Interactive envelope and axial allowance at its centre, both in mm."""
+    spec: sinus_lift.SinusLiftPlanSpec
+    membrane_mm: float
+
+    def __post_init__(self) -> None:
+        height = self.spec.elevation_height_mm
+        if not all(_positive(v) for v in (height, self.spec.lift_radius_mm, self.membrane_mm)):
+            raise ValueError("Chiều cao, bán kính và độ dày màng phải hữu hạn và lớn hơn 0 mm.")
+        if self.membrane_mm >= height:
+            raise ValueError("Độ dày màng tại đỉnh phải nhỏ hơn chiều cao nâng.")
+
+
+def _has_bound(measurement: sinus.ResidualBoneHeightResult | sinus_lift.SinusLiftResult) -> bool:
+    if isinstance(measurement, sinus_lift.SinusLiftResult):
+        if (measurement.rbh_status != "CERTIFIED" or not _positive(measurement.residual_bone_height_mm)
+                or not _positive(measurement.rbh_after_budget_mm)):
+            return False
+    elif measurement.provenance.get("rbh_status") != "CERTIFIED" or not _positive(measurement.rbh_mm):
+        return False
+    floor = measurement.sinus_floor_lower_bound_point_lps
+    return (
+        _positive(measurement.rbh_lower_bound_mm)
+        and _positive(measurement.rbh_lower_bound_after_budget_mm)
+        and floor is not None and np.shape(floor) == (3,) and np.isfinite(floor).all()
+    )
+
+
 @dataclass(frozen=True)
 class SinusStepResult:
     segmentation: sinus.SinusSegmentationResult
@@ -93,6 +128,7 @@ class SinusStepResult:
     lift: sinus_lift.SinusLiftResult | None = None
     lift_error: str | None = None
     ridge_note: str | None = None
+    lift_graft: sinus_lift.SinusLiftResult | None = None
 
     @property
     def rbh_status(self) -> str:
@@ -113,12 +149,14 @@ class SinusStepResult:
         if self.protrusion_error:
             lines.append(f"Độ nhô implant UNKNOWN • {self.protrusion_error}")
         if self.lift is not None:
-            lines.append(f"Thể tích mô phỏng nâng xoang (ESTIMATED) {self.lift.planned_volume_mm3:.1f} mm³")
+            lines.append(f"Thể tích mô phỏng nâng xoang (ESTIMATED) {self.lift.planned_volume_mm3:.3g} mm³")
+            if self.lift_graft is not None:
+                lines.append(f"Vùng ghép dưới màng (ESTIMATED) {self.lift_graft.planned_volume_mm3:.3g} mm³")
             lines.append(self.lift.note)
         else:
             lines.append(self.ridge_note or ridge_review_note(None))
         if self.lift_error:
-            lines.append(f"Mô phỏng nâng xoang UNKNOWN • {self.lift_error}")
+            lines.append(f"Nâng xoang BLOCKED • {self.lift_error}")
         return lines
 
 
@@ -228,16 +266,19 @@ def run_sinus_step(
     preset: SinusPreset,
     site_lps: Any = None,
     implant: Any = None,
-    lift_spec: sinus_lift.SinusLiftPlanSpec | None = None,
+    lift_spec: sinus_lift.SinusLiftPlanSpec | LiftDraft | None = None,
 ) -> SinusStepResult:
     """Build a draft from a clinician seed. An implant pose takes precedence over a crest point.
 
     The optional standalone ray points from the crest markup to the seed. A lift
     simulation requires an implant and explicit clinician dimensions and approach.
-    Unavailable measurements retain None and leave the segmentation available.
+    The panel always passes LiftDraft, which requires K11 bounds before and
+    after simulation. Bare specs retain the offline geometry API for audits.
     """
     seg = _seeded_segmentation(vol, seed_lps, preset)
     result = SinusStepResult(seg)
+    if implant is None and lift_spec is not None:
+        return replace(result, lift_error="Cần vị trí implant để mô phỏng nâng xoang.")
     if implant is None and site_lps is None:
         return replace(result, rbh_reason="Đặt điểm tại mào xương hoặc chọn implant để đo RBH.")
 
@@ -318,11 +359,32 @@ def run_sinus_step(
 
     if lift_spec is None:
         return result
+    draft = lift_spec if isinstance(lift_spec, LiftDraft) else None
+    if draft is not None:
+        if outside_mask or not _has_bound(rbh):
+            return replace(result, lift_error="Thiếu cận đáy xoang hoặc cận RBH dương sau sai số.",
+                           rbh_display_uncertified_mm=None, rbh_lower_bound_mm=None,
+                           rbh_lower_bound_after_budget_mm=None)
+        lift_spec = draft.spec
+        if max(lift_spec.lift_radius_mm, lift_spec.elevation_height_mm) > np.linalg.norm(preset.roi_size_mm):
+            return replace(result, lift_error="Kích thước mô phỏng vượt hộp ROI.")
+    graft = None
     try:
+        aligned = _align_lift(lift_spec, site, rbh.axis_lps, seg)
         lift = sinus_lift.simulate_sinus_lift(
-            bone, seg, vol, _align_lift(lift_spec, site, rbh.axis_lps, seg),
-            error_budget_mm=preset.error_budget_mm,
+            bone, seg, vol, aligned, error_budget_mm=preset.error_budget_mm,
         )
+        if draft is not None:
+            # Validate the entire elevation first. Both domes follow the same
+            # bony floor. The axial allowance tapers to zero at the rim.
+            if not _has_bound(lift):
+                return _blocked_lift(result, lift)
+            inner = replace(aligned, elevation_height_mm=aligned.elevation_height_mm - draft.membrane_mm)
+            graft = sinus_lift.simulate_sinus_lift(
+                bone, seg, vol, inner, error_budget_mm=preset.error_budget_mm,
+            )
+            if not _has_bound(graft):
+                return _blocked_lift(result, graft)
     except (sinus_lift.SinusLiftError, sinus.SinusError, GeometryError) as exc:
         error = str(exc)
         ridge_note = getattr(exc, "ridge_note", None)
@@ -335,20 +397,106 @@ def run_sinus_step(
         return replace(result, lift_error=error)
     if lift.rbh_status == "UNKNOWN":
         result = replace(result, rbh_lower_bound_mm=None, rbh_lower_bound_after_budget_mm=None)
-    return replace(result, lift=lift)
+    return replace(result, lift=lift, lift_graft=graft)
+
+
+def _blocked_lift(result: SinusStepResult, lift: sinus_lift.SinusLiftResult) -> SinusStepResult:
+    return replace(result, lift_error=lift.rbh_unknown_reason or UNKNOWN_RBH, ridge_note=lift.note,
+                   rbh_display_uncertified_mm=None, rbh_lower_bound_mm=None,
+                   rbh_lower_bound_after_budget_mm=None)
+
+
+@dataclass(frozen=True)
+class RidgeGraft:
+    graft_mask: CroppedMask
+    planned_volume_mm3: float
+    support: PlatformSupport
+    note: str
+    frame: str = "CBCT_LPS"
+    status: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def display_lines(self) -> list[str]:
+        support = ("Platform trong mặt nạ xương nháp." if self.support is PlatformSupport.BONE
+                   else ridge_review_note(None, support=self.support))
+        return [DRAFT_LABEL + " • Cần bác sĩ xác nhận.", support,
+                f"Vùng ghép sống hàm {self.planned_volume_mm3:.3g} mm³", self.note,
+                "RBH không được đo trong chế độ ghép sống hàm."]
+
+
+def plan_ridge_graft(vol: Volume, bone: LabelMap, implant: Any, direction_lps: Any, *,
+                     height_mm: float, thickness_mm: float, angle_deg: float) -> RidgeGraft:
+    """Sector outside the fixture from platform towards apex, minus existing bone.
+
+    The projected markup bisects the sector. No sinus measurement is inferred
+    from the platform voxel or from the volume of this independent region.
+    """
+    if implant is None or direction_lps is None:
+        raise ValueError("Cần implant và một mốc hướng ghép bên cạnh trụ.")
+    if not all(_positive(v) for v in (height_mm, thickness_mm, angle_deg,
+                                      implant.diameter_mm, implant.length_mm)):
+        raise ValueError("Kích thước và góc phải hữu hạn và lớn hơn 0.")
+    if height_mm > implant.length_mm or angle_deg >= 360:
+        raise ValueError("Chiều cao không được vượt chiều dài trụ. Góc mở phải nhỏ hơn 360°.")
+    if bone is None or bone.shape != vol.data.shape or not bone.data.any():
+        raise ValueError("Thiếu mặt nạ xương trên cùng lưới CBCT.")
+    assert_affine_matches(bone.affine, vol.affine, "Xương")
+    site = np.array(_vec3(implant.platform_lps, "Platform"))
+    axis = np.array(_vec3(implant.axis_lps, "Trục implant"))
+    if not math.isclose(np.linalg.norm(axis), 1.0):
+        raise ValueError("Cần trục implant đơn vị.")
+    axis /= np.linalg.norm(axis)
+    mark = np.array(_vec3(direction_lps, "Mốc hướng ghép"))
+    direction = mark - site
+    direction -= np.dot(direction, axis) * axis
+    norm = np.linalg.norm(direction)
+    if not math.isfinite(norm) or norm <= np.finfo(float).eps * max(1.0, np.linalg.norm(mark - site)):
+        raise ValueError("Mốc hướng ghép nằm trên trục implant.")
+    direction /= norm
+    support = platform_support(bone, vol, site)
+    inner = implant.diameter_mm / 2
+    outer = inner + thickness_mm
+    end = site + height_mm * axis
+    # Bound the entire cylinder before rasterization, which otherwise clips
+    # to the FOV. The conservative box also covers oblique implant poses.
+    extent = outer * np.sqrt(np.maximum(0.0, 1.0 - axis ** 2))
+    lo, hi = np.minimum(site, end) - extent, np.maximum(site, end) + extent
+    corners = np.array(np.meshgrid(*zip(lo, hi))).reshape(3, -1).T
+    ijk = vol.lps_to_index(np.vstack((corners, mark)))
+    if not np.all((ijk >= 0) & (ijk <= np.array(vol.data.shape[::-1]) - 1)):
+        raise ValueError("Mốc hoặc vùng ghép vượt biên ảnh CBCT.")
+    cos_half = math.cos(math.radians(angle_deg / 2))
+
+    def sector(x, y, z):
+        dx, dy, dz = x - site[0], y - site[1], z - site[2]
+        depth = dx * axis[0] + dy * axis[1] + dz * axis[2]
+        r2 = dx * dx + dy * dy + dz * dz - depth * depth
+        lateral = dx * direction[0] + dy * direction[1] + dz * direction[2]
+        return ((depth >= 0) & (depth <= height_mm) & (r2 >= inner ** 2) & (r2 <= outer ** 2)
+                & (lateral >= cos_half * np.sqrt(np.maximum(r2, 0))))
+
+    occ = rasterize_occupancy(sector, vol, (lo, hi))
+    mask, info = planned_augmentation(occ.union_with(bone), bone, vol)
+    if not mask.any() or not _positive(info["planned_volume_mm3"]):
+        raise ValueError("Vùng ghép rỗng sau khi trừ xương hoặc quá nhỏ trên lưới CBCT.")
+    return RidgeGraft(mask, info["planned_volume_mm3"], support, info["note"])
 
 
 def create_point_node(name: str) -> Any:
     import slicer
 
     node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", name)
+    node.SetSaveWithScene(False)
+    node.CreateDefaultDisplayNodes()
+    node.GetDisplayNode().SetSaveWithScene(False)
     node.SetMaximumNumberOfControlPoints(1)
     node.SetRequiredNumberOfControlPoints(1)
     return node
 
 
 def point_node_to_lps(node: Any) -> tuple[float, float, float] | None:
-    if node is None or node.GetNumberOfDefinedControlPoints() == 0:
+    if node is None or node.GetScene() is None or node.GetNumberOfDefinedControlPoints() == 0:
         return None
     if node.GetNumberOfDefinedControlPoints() != 1 or node.GetParentTransformNode() is not None:
         raise sinus.SinusError("Cần đúng một điểm đánh dấu trực tiếp trong hệ tọa độ CBCT.")
@@ -367,41 +515,71 @@ def volume_from_mrml(node: Any) -> Volume:
 
 
 def create_sinus_preview(result: SinusStepResult) -> Any:
-    """Publish a compact binary labelmap and a VTK closed surface in world RAS."""
-    import slicer
-
     seg = result.segmentation
     crop = _roi_slices(seg)
-    origin_ijk = [sl.start for sl in reversed(crop)]
-    affine = seg.affine.copy()
-    affine[:3, 3] += affine[:3, :3] @ origin_ijk
+    return _preview_mask(seg.air_mask[crop], seg.affine, tuple(sl.start for sl in crop),
+                         "ivn_maxillary_sinus", "Khoang khí xoang", (0.26, 0.72, 0.91),
+                         seg.provenance["preset_source"])
+
+
+def create_graft_preview(mask: CroppedMask, *, membrane: bool = False) -> Any:
+    return _preview_mask(mask.data, mask.affine, mask.offset_kji,
+                         "ivn_lift" if membrane else "ivn_graft",
+                         "Vòm nâng màng xoang" if membrane else "Vùng ghép xương",
+                         (1.0, 0.65, 0.25) if membrane else (0.35, 0.82, 0.45))
+
+
+def remove_draft_node(node: Any) -> None:
+    """A display created for a transient markup/segmentation can outlive its owner."""
+    if node is None or node.GetScene() is None:
+        return
+    scene, display = node.GetScene(), node.GetDisplayNode()
+    scene.RemoveNode(node)
+    if display is not None and scene.IsNodePresent(display):
+        scene.RemoveNode(display)
+
+
+def _preview_mask(data_kji, voxel_affine, offset_kji, key, title, color, preset_source=None):
+    """Publish a transient cropped segmentation and a VTK surface in world RAS."""
+    import slicer
+
+    affine = voxel_affine.copy()
+    affine[:3, 3] += affine[:3, :3] @ offset_kji[::-1]
     ijk_to_ras = mrml_bridge.ijk_lps_to_ijk_ras(affine)
     labelmap = slicer.vtkMRMLLabelMapVolumeNode()
-    slicer.util.updateVolumeFromArray(labelmap, seg.air_mask[crop].astype(np.uint8))
+    slicer.util.updateVolumeFromArray(labelmap, data_kji.astype(np.uint8))
     oriented = slicer.vtkOrientedImageData()
     oriented.ShallowCopy(labelmap.GetImageData())
     oriented.SetGeometryFromImageToWorldMatrix(slicer.util.vtkMatrixFromArray(ijk_to_ras))
 
     node = slicer.mrmlScene.AddNewNodeByClass(
-        "vtkMRMLSegmentationNode", "ImplantVN • Xoang hàm (draft_ai / ESTIMATED)",
+        "vtkMRMLSegmentationNode", f"ImplantVN • {title} ({DRAFT_LABEL})",
     )
     try:
+        node.SetSaveWithScene(False)
         data = node.GetSegmentation()
         binary_labelmap = slicer.vtkSegmentationConverter.GetSegmentationBinaryLabelmapRepresentationName()
         data.SetSourceRepresentationName(binary_labelmap)
-        segment_id = data.AddEmptySegment("ivn_maxillary_sinus", "Khoang khí xoang (ESTIMATED)")
+        segment_id = data.AddEmptySegment(key, f"{title} (ESTIMATED)")
         segment = data.GetSegment(segment_id)
-        segment.SetColor(0.26, 0.72, 0.91)
+        segment.SetColor(*color)
         segment.AddRepresentation(binary_labelmap, oriented)
+        if key != "ivn_maxillary_sinus":
+            data.SetConversionParameter("Smoothing factor", "0")
         if not node.CreateClosedSurfaceRepresentation():
-            raise RuntimeError("Không dựng được bề mặt xem trước của xoang.")
+            raise RuntimeError("Không dựng được bề mặt xem trước.")
         node.CreateDefaultDisplayNodes()
-        node.GetDisplayNode().SetOpacity3D(0.45)
-        for key in ("review_status", "status", "preset_source"):
-            node.SetAttribute(key, seg.provenance[key])
+        node.GetDisplayNode().SetSaveWithScene(False)
+        opacity = {"ivn_lift": 0.25, "ivn_graft": 0.55, "ivn_maxillary_sinus": 0.45}
+        node.GetDisplayNode().SetOpacity3D(opacity[key])
+        node.SetAttribute("frame", "CBCT_LPS")
+        node.SetAttribute("review_status", "draft_ai")
+        node.SetAttribute("status", "ESTIMATED")
+        if preset_source:
+            node.SetAttribute("preset_source", preset_source)
         node.SetAttribute("user_edited", "true")
         node.SetAttribute("requires_doctor_confirmation", "true")
     except Exception:
-        slicer.mrmlScene.RemoveNode(node)
+        remove_draft_node(node)
         raise
     return node
