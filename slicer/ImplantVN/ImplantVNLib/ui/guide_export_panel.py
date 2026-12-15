@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -39,6 +40,16 @@ EXPORT_BUTTON_TEXT = "Xuất máng (RESEARCH ONLY)"
 PREVIEW_LABEL = f"XEM TRƯỚC NHÁP ({PREVIEW_SPACING_MM:g}mm) — KHÔNG DÙNG IN STL"
 AUTO_NOTE = ("Không chọn đường viền/model: dùng vị trí implant bác sĩ đặt/kéo ở Bước 7 (ESTIMATED) + ghép IOS-CBCT tự động; "
              "footprint, sleeve, crop IOS lấy từ preset ivn_default (ESTIMATED, cần bác sĩ xác nhận). Không ngụ ý duyệt.")
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class _Identity:
+    """Keep the input alive for the key's lifetime without comparing NumPy arrays."""
+
+    value: Any
+
+    def __eq__(self, other):
+        return isinstance(other, _Identity) and self.value is other.value
 
 
 class GuideExportPanel:
@@ -279,8 +290,13 @@ class GuideExportPanel:
         return (bool(self.decimate_check.checked) if hasattr(self, "decimate_check") else False,
                 bool(self.hugging_check.checked) if hasattr(self, "hugging_check") else False)
 
+    def _bundle_key(self):
+        bundle = self.session.demo_bundle
+        return (_Identity(bundle), getattr(bundle, "case_id", None), getattr(bundle, "case_key", None),
+                getattr(bundle, "bundle_id", None))
+
     def _suggestion_key(self):
-        source = (id(self.session.demo_bundle), self.session.current_real_pose(),
+        source = (self._bundle_key(), self.session.current_real_pose(),
                   registered_ios_key(self.ios_provider() if self.ios_provider else None),
                   self._site_fdi(), self.session.demo_mode, self.session.demo_bundle.pathway)
         return source, self._landmark_key()
@@ -559,8 +575,18 @@ class GuideExportPanel:
                          f"(giữ {dec['achieved_fraction']:.2%}, đích {dec['requested_fraction']:.2%}, "
                          f"{dec['stopped_by']})")
         hug = metadata.get("hugging")
-        if hug:
-            params = metadata["hugging_parameters"]
+        if hug is not None and hug is not False:
+            params = metadata.get("hugging_parameters")
+            if not isinstance(params, dict) or any(
+                type(params.get(key)) not in (int, float) for key in ("target_gap_mm", "reach_mm")
+            ):
+                lines.append("Làm khít · Thiếu thông số khe đích hoặc tầm kéo. Cần kiểm tra lại.")
+                return lines
+            # A backend without per-iteration metrics can report just True.
+            metrics = ("converged", "initial_rms_gap_mm", "rms_gap_mm", "iterations", "exit_reason")
+            if not isinstance(hug, dict) or any(hug.get(key) is None for key in metrics):
+                lines.append("Làm khít · Thiếu kết quả đo. Cần kiểm tra lại.")
+                return lines
             state = "hội tụ" if hug["converged"] else "chưa hội tụ"
             lines.append(f"Làm khít · khe đích {params['target_gap_mm']:g} mm, tầm {params['reach_mm']:g} mm. "
                          f"RMS {hug['initial_rms_gap_mm']:.6f} → {hug['rms_gap_mm']:.6f} mm "
@@ -603,18 +629,18 @@ class GuideExportPanel:
         gate = getattr(self.session, "gate", None)
         graph = getattr(gate, "graph", None)
         seg = getattr(bundle, "seg_meta", {})
-        return (id(self.session.demo_bundle), self.session.demo_mode, self.session.current_real_pose(),
+        return (self._bundle_key(), self.session.demo_mode, self.session.current_real_pose(),
                 registered_ios_key(model), getattr(self.session.demo_bundle, "pathway", None),
                 tuple(manual), tuple(field.text for field, _ in getattr(self, "fields", {}).values()),
                 getattr(getattr(self, "opening_side", None), "currentIndex", None),
                 getattr(getattr(self.session, "layers", None), "mode", None),
-                getattr(self.session, "real_fdi_confirmed", None), id(graph),
+                getattr(self.session, "real_fdi_confirmed", None), _Identity(graph),
                 tuple((a.version, a.state) for a in graph.a.values()) if graph else None,
                 getattr(gate, "is_intake_blocked", None),
                 getattr(getattr(self.session, "_approved", None), "source_sha256_16", None),
-                id(getattr(bundle, "volume_data", None)), seg.get("volume_sha256"), seg.get("mask_sha256"),
+                _Identity(getattr(bundle, "volume_data", None)), seg.get("volume_sha256"), seg.get("mask_sha256"),
                 seg.get("input_sha256"),
-                tuple((k, id(v)) for k, v in getattr(bundle, "masks", {}).items()),
+                tuple((k, _Identity(v)) for k, v in getattr(bundle, "masks", {}).items()),
                 self._processing_flags(), self._site_fdi(), self._landmark_key(), suggested)
 
     def _preview_key(self) -> Any:
