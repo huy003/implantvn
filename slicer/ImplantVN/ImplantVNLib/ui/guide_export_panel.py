@@ -39,6 +39,7 @@ from ..logic.guide_export_step import (
 )
 from ..logic.chairside_export import Package, require_export
 from ..logic.real_sample import REAL_DATA_KIND, is_real_key
+from ..logic.workflow_gate import WorkflowGateError
 from .drill_protocol_panel import DrillProtocolPanel
 
 EXPORT_BUTTON_TEXT = "Xuất máng (RESEARCH ONLY)"
@@ -270,10 +271,15 @@ class GuideExportPanel:
         if panel is not None:
             panel.dispose()
 
+    def _clinician_allowed(self) -> bool:
+        gate = getattr(self.session, "gate", None)
+        layers = getattr(self.session, "layers", None)
+        return getattr(gate, "is_intake_blocked", None) is False and getattr(layers, "mode", None) == "clinician"
+
     def _drill_available(self):
         s = self.session
-        return (s.demo_mode and s.is_real_case() and s.layers.mode == "clinician"
-                and not s.gate.is_intake_blocked and is_real_key(getattr(s.demo_bundle, "case_key", None))
+        return (s.demo_mode and s.is_real_case() and self._clinician_allowed()
+                and is_real_key(getattr(s.demo_bundle, "case_key", None))
                 and getattr(s.demo_bundle, "data_kind", None) == REAL_DATA_KIND)
 
     def _refresh_drill(self, *_args):
@@ -353,8 +359,7 @@ class GuideExportPanel:
 
     def _check_insertion(self):
         if (self._disposed or self._insertion_job or self._preview_future or self._package_job
-                or self._suggestion_job or self.session.layers.mode != "clinician"
-                or self.session.gate.is_intake_blocked):
+                or self._suggestion_job or not self._clinician_allowed()):
             return
         self._place.setPlaceModeEnabled(False)
         self.refresh()
@@ -474,7 +479,7 @@ class GuideExportPanel:
     def _draw_marks(self) -> None:
         import slicer
 
-        if self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked:
+        if not self._clinician_allowed():
             return
         node = self.gingival_marks.currentNode()
         if node is None:
@@ -520,7 +525,7 @@ class GuideExportPanel:
         return gingival_suggestion(mesh, closed, points, fdi, jaw, margins)
 
     def _suggest_gingival(self) -> None:
-        if (self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked
+        if (not self._clinician_allowed()
                 or self._suggestion_job is not None or self._preview_future or self._package_job):
             return
         self._place.setPlaceModeEnabled(False)
@@ -853,7 +858,7 @@ class GuideExportPanel:
 
     def _preview_key(self) -> Any:
         if (self._insertion_error or not self.session.demo_mode or not self.session.is_real_case()
-                or self.session.gate.is_intake_blocked or self.session.layers.mode != "clinician"):
+                or not self._clinician_allowed()):
             return None
         key = self._export_key()
         return key if key[2] is not None and key[3] is not None and not key[5] else None
@@ -891,12 +896,12 @@ class GuideExportPanel:
         self.preview_button.setVisible(demo)
         idle = (self._preview_future is None and not getattr(self, "_package_job", None)
                 and not getattr(self, "_suggestion_job", None) and self._insertion_job is None)
-        ready = idle and not self._insertion_error and not self.session.gate.is_intake_blocked
+        allowed = self._clinician_allowed()
+        ready = allowed and idle and not self._insertion_error
         self.preview_button.setEnabled(demo and ready)
         if hasattr(self, "export_button"):
-            self.export_button.setEnabled(self.session.layers.mode == "clinician" and ready)
+            self.export_button.setEnabled(ready)
         if hasattr(self, "insertion_mode"):
-            allowed = self.session.layers.mode == "clinician" and not self.session.gate.is_intake_blocked
             self.insertion_box.setEnabled(allowed)
             self.direction.setEnabled(self.insertion_mode.currentIndex == 1)
             for spin in self.direction_spins:
@@ -909,7 +914,7 @@ class GuideExportPanel:
                 self._dispose_drill()
         if hasattr(self, "advanced"):
             self.gingival_button.setEnabled(idle)
-            self.advanced.setEnabled(self.session.layers.mode == "clinician" and not self.session.gate.is_intake_blocked)
+            self.advanced.setEnabled(allowed)
 
     def dispose(self) -> None:
         if self._disposed:
@@ -954,7 +959,7 @@ class GuideExportPanel:
 
     def _on_preview(self) -> None:
         if (self._disposed or self._insertion_job or self._insertion_error
-                or self.session.layers.mode != "clinician" or self._preview_future is not None
+                or not self._clinician_allowed() or self._preview_future is not None
                 or getattr(self, "_package_job", None) or getattr(self, "_suggestion_job", None)):
             return
         if hasattr(self, "_place"):
@@ -1032,6 +1037,8 @@ class GuideExportPanel:
             return
         self._place.setPlaceModeEnabled(False)
         self.refresh()
+        if not self._clinician_allowed():
+            raise WorkflowGateError("Cần chế độ bác sĩ và đầu vào hợp lệ để xuất gói.")
         require_export(self.session, actor)
         if self._insertion_error:
             raise GuidePipelineError(f"BLOCKED · {self._insertion_error}")
@@ -1098,7 +1105,7 @@ class GuideExportPanel:
         import qt
 
         if (self._disposed or self._insertion_job or self._insertion_error
-                or self.session.layers.mode != "clinician" or self.session.gate.is_intake_blocked
+                or not self._clinician_allowed()
                 or getattr(self, "_package_job", None) or getattr(self, "_suggestion_job", None)):
             return
         self._place.setPlaceModeEnabled(False)
