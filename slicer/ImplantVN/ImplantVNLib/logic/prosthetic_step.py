@@ -47,6 +47,9 @@ __all__ = [
     "extract_points_from_markups",
     "mesh_arrays_to_lps",
     "publish_mesh",
+    "morphology_mesh",
+    "solve_draft_crown",
+    "draft_print_model",
 ]
 
 PROSTHETIC_LABELS_VI = (
@@ -319,3 +322,112 @@ def publish_mesh(vertices_lps: Any, faces: Any, *, name: str, color_rgb: Sequenc
     from .mrml_bridge import model_node_from_mesh_lps
 
     return model_node_from_mesh_lps(vertices_lps, faces, name=name, color_rgb=color_rgb, opacity=opacity)
+
+
+def morphology_mesh(spec, shape: str):
+    """Illustrative outlines in the same BL/MD/apical frame as VirtualCrownSpec."""
+    from ivn.crown import _validate_spec, generate_virtual_crown
+    from ivn.frames import assert_rigid
+    from ivn.mesh_selfint import self_intersections
+
+    if shape not in ("square", "oval", "triangle"):
+        raise ProstheticStepError("Hình thái mão không hợp lệ")
+    center, bl, md, axis, width, length, _ = _validate_spec(spec)
+    frame = np.eye(4)
+    frame[:3, :3] = np.column_stack((bl, md, axis))
+    frame[:3, 3] = center
+    assert_rigid(frame)
+    v, f = generate_virtual_crown(spec)
+    local = (v - center) @ frame[:3, :3]
+    x, y = local[:, 0] / (width / 2), local[:, 1] / (length / 2)
+    if shape == "oval":
+        # Elliptical grid mapping preserves the straight cervical plane.
+        local[:, 0] *= np.sqrt(1 - y*y/2)
+        local[:, 1] *= np.sqrt(1 - x*x/2)
+    elif shape == "triangle":
+        # Lingual taper. Retain the full specified MD span on the facial side.
+        local[:, 1] *= (2 + x) / 3
+    v = local @ frame[:3, :3].T + center
+    if self_intersections(v, f, check_patch=True)[0]:
+        raise ProstheticStepError("Mão tự giao")
+    return v, f
+
+
+def solve_draft_crown(pose, ios_vertices_lps, *, site_fdi, shape, md_mm, bl_mm, height_mm,
+                      min_wall_mm, opposing_gap_mm, proximal_gap_mm=0.25):
+    """Solve against two illustrative neighbours and an opposing template.
+
+    The registered arch supplies the radial BL reference. The three proxies
+    are illustrations, never evidence of actual bite or proximal clearance.
+    """
+    from tempfile import TemporaryDirectory
+
+    from ivn.crown import (CollisionSettings, VirtualCrownSpec, analyze_crown_contacts,
+                           generate_virtual_crown, _validate_spec)
+    from ivn.crown_eval import CrownEvalConfig, ThicknessProfile
+    from ivn.ios_close import boundary_loops
+    from ivn.mesh_io import write_mesh
+    from ivn.mesh_selfint import self_intersections
+
+    origin = np.asarray(pose.platform_lps, dtype=float)
+    axis = np.asarray(pose.axis_lps, dtype=float)
+    ios = np.asarray(ios_vertices_lps, dtype=float)
+    if ios.ndim != 2 or ios.shape[1] != 3 or len(ios) < 3 or not np.isfinite(ios).all():
+        raise ProstheticStepError("Cần IOS đã ghép để xác định hướng B-L")
+    height = _positive("Chiều cao mão", height_mm)
+    wall = _positive("Bề dày tối thiểu", min_wall_mm)
+    center = origin - axis * height / 2
+    spec = VirtualCrownSpec(site_fdi, tuple(center), tuple(axis), bl_mm, md_mm, height,
+                            buccolingual_dir_lps=tuple(origin - ios.mean(axis=0)))
+    crown = morphology_mesh(spec, shape)
+    _, bl, md, axis, width, length, _ = _validate_spec(spec)
+    for gap, span in ((opposing_gap_mm, height), (proximal_gap_mm, length)):
+        if isinstance(gap, (bool, np.bool_)) or not math.isfinite(gap) or gap <= -span:
+            raise ProstheticStepError("Khe minh họa không hợp lệ")
+
+    def proxy(position, direction):
+        return generate_virtual_crown(VirtualCrownSpec(
+            site_fdi, tuple(position), tuple(direction), width, length, height, tuple(bl)))
+
+    # Negative gaps deliberately exercise the corresponding collision mode.
+    offset = md * (length + proximal_gap_mm)
+    meshes = dict(crown=crown, mesial=proxy(center + offset, axis), distal=proxy(center - offset, axis),
+                  opposing=proxy(center - (height + opposing_gap_mm) * axis, -axis))
+    # Only min_wall and zero cervical movement enter this solve. Other
+    # required config fields describe exact touch and no allowed penetration.
+    config = CrownEvalConfig(occlusal_band_mm=(0., 0.), proximal_band_mm=(0., 0.),
+                             occlusal_region_max_gap_mm=0., cluster_radius_mm=wall,
+                             cluster_min_samples=1, max_penetration_mm=0., max_margin_gap_mm=0.,
+                             min_wall_mm=wall, surface_sample_count=len(crown[0]))
+    # Extract the ordered perimeter of the cervical plane, which is
+    # known exactly for these parametric templates.
+    basal = np.isclose((crown[0] - origin) @ axis, 0., atol=1e-10)
+    cap = crown[1][basal[crown[1]].all(axis=1)]
+    ring, = boundary_loops(cap, len(crown[0]))
+    profile = ThicknessProfile(crown[0][ring], -axis, wall, wall, wall, wall)
+    settings = CollisionSettings(direction_lps=-axis, mesiodistal_lps=md, config=config, profile=profile,
+                                 inner_wall_lps=center + (crown[0] - center) / 2)
+    # The public analysis API validates indexed files and invokes
+    # resolve_collisions_bsr before measuring all three resulting contacts.
+    with TemporaryDirectory(prefix="ivn-crown-") as folder:
+        paths = {role: Path(folder) / (role + ".ply") for role in meshes}
+        for role, mesh in meshes.items():
+            write_mesh(paths[role], *mesh)
+        result = analyze_crown_contacts(
+            paths["crown"], paths["opposing"], mesial_mesh_path=paths["mesial"],
+            distal_mesh_path=paths["distal"], spec=spec, contact_tolerance_mm=0.,
+            min_size_mm=min(width, length, height) / 2, max_size_mm=2 * (width + length + height),
+            collision_settings=settings)
+    contacts = (result.mesial_contact, result.distal_contact, result.occlusal_contact)
+    if any(c is None or c.penetrating or not np.isfinite(c.min_signed_distance_mm) for c in contacts):
+        raise ProstheticStepError("Còn va chạm hoặc thiếu số đo sau hiệu chỉnh")
+    if self_intersections(result.crown_vertices, result.crown_faces, check_patch=True)[0]:
+        raise ProstheticStepError("Mão tự giao sau hiệu chỉnh")
+    return result
+
+
+def draft_print_model(vertices_lps, faces, wall_mm, *, smooth_iterations=1, decimate_fraction=0.05):
+    from ivn.print_model import hollow_print_model
+
+    return hollow_print_model(vertices_lps, faces, wall_mm=wall_mm, prepare_open_ios=True,
+                              smooth_iterations=smooth_iterations, decimate_fraction=decimate_fraction)
