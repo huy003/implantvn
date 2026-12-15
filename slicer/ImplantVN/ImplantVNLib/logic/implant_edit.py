@@ -745,6 +745,50 @@ def sync_clinician_canal(session: Any) -> bool:
     return editor.set_clinician_canal(path, error)
 
 
+def edit_context_for_session(session: Any, *, preview_only: Optional[bool] = None) -> EditContext:
+    """P1-1a: MỘT hàm dựng ``EditContext`` theo session cho Bước 7, Bước 8 và báo cáo PDF.
+
+    Cùng volume/mask/catalog/giá trị đã duyệt và LUÔN gắn ``clinician_canal`` +
+    ``clinician_canal_error`` đọc trực tiếp từ panel Bước 3 (kể cả khi editor Bước 7 chưa được tạo,
+    hoặc ống tay đang lỗi -> UNKNOWN). ``preview_only=None``: theo quy tắc của editor (ca thật chưa có L8).
+    """
+    bundle = getattr(session, "demo_bundle", None)
+    if bundle is None:
+        raise PlacementEditError("Chưa nạp ca")
+    real = bool(getattr(bundle, "is_real", False))
+    preview = (real and getattr(session, "real_seed", None) is None) if preview_only is None else bool(preview_only)
+    ctx = EditContext.from_bundle(
+        bundle,
+        () if preview else load_catalog_for_bundle(bundle),
+        session.approved_values() if real and not preview else None,
+        preview_only=preview,
+    )
+    if not preview:
+        ctx.clinician_canal, ctx.clinician_canal_error = clinician_canal_for(session)
+    return ctx
+
+
+def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> Optional[str]:
+    """P1-1b: lý do KHÔNG được duyệt Bước 7/8/9 hay xuất báo cáo theo kết quả an toàn HIỆN TẠI.
+
+    Không phụ thuộc pose có được chỉnh tay hay không: FAIL, va chạm ống, hoặc số đo ống bắt buộc
+    (ràng buộc có trong config) không đo được -> chặn. None = không chặn.
+    """
+    if report is None:
+        return "Chưa có kết quả kiểm tra an toàn cho vị trí implant hiện tại: không duyệt"
+    if report.verdict == FAIL:
+        failed = ", ".join(r.label_vi for r in report.rows if r.gating and r.status == FAIL)
+        return ("Vị trí implant hiện tại KHÔNG ĐẠT kiểm tra an toàn (FAIL%s): không duyệt, không xuất báo cáo; "
+                "chỉnh lại implant ở Bước 7 hoặc ống thần kinh ở Bước 3" % (": " + failed if failed else ""))
+    if report.metrics.get("collision_canal") is True:
+        return "Implant giao với ống thần kinh (va chạm): không duyệt, không xuất báo cáo"
+    missing = [r for r in report.rows if r.gating and r.key in _CANAL_KEYS and r.status == UNKNOWN]
+    if missing:
+        why = getattr(ctx, "clinician_canal_error", None) or missing[0].reason_vi or "không tính được"
+        return ("Thiếu số đo ống thần kinh bắt buộc (%s): không duyệt, không xuất báo cáo" % why)
+    return None
+
+
 def _threshold_text(cons: Any) -> str:
     return f"{cons.op} {cons.value}"
 
@@ -923,10 +967,12 @@ class PlacementEditor:
         self.last_report: Optional[SafetyReport] = None
         self.report_pose: Optional[EditPose] = None
         self.last_error: str = ""
+        # P1-1c: phiên bản nguồn ống tay; báo cáo chỉ "hiện hành" khi đo với đúng phiên bản này.
+        self.canal_version = 0
+        self._report_canal_version = -1
         self._debounce = Debouncer(self._settle, delay_ms, timer_factory)
         self._dragging = False
-        self.last_report = self._evaluate(ai_pose)
-        self.report_pose = ai_pose
+        self._refresh_report(ai_pose)
         if scene is not None:
             try:
                 scene.attach(self)
@@ -940,16 +986,27 @@ class PlacementEditor:
             return SafetyReport((), UNKNOWN, {}, {})
         return evaluate_pose(self.ctx, pose)
 
+    def _refresh_report(self, pose: EditPose) -> SafetyReport:
+        """Đo lại ``pose`` với ctx hiện tại; ghi kèm pose + phiên bản ống đã dùng để đo."""
+        self.last_report = self._evaluate(pose)
+        self.report_pose = pose
+        self._report_canal_version = self.canal_version
+        return self.last_report
+
     def set_clinician_canal(self, path: Any, error: Optional[str] = None) -> bool:
-        """P1-1: ống Bước 3 đổi -> đo lại ngay tư thế hiện tại (không ghi version, không duyệt)."""
+        """P1-1: ống Bước 3 đổi -> báo cáo cũ hết hiệu lực NGAY; đo lại khi không kéo/chờ debounce.
+
+        Không ghi version, không duyệt. Đang kéo/chờ: ``report_is_current`` = False tới khi đo lại
+        (cả nhánh chấp nhận lẫn từ chối kéo đều đo lại với phiên bản ống mới).
+        """
         ctx = self.ctx
         if self.preview_only or not isinstance(ctx, EditContext) or (
                 path is ctx.clinician_canal and error == ctx.clinician_canal_error):
             return False
         ctx.clinician_canal, ctx.clinician_canal_error = path, error
-        if not self.pending:  # debounce đang chờ sẽ đo với ctx mới
-            self.last_report = self._evaluate(self.current_pose)
-            self.report_pose = self.current_pose
+        self.canal_version += 1  # vô hiệu hóa báo cáo đệm (đo với nguồn ống cũ)
+        if not self.pending:
+            self._refresh_report(self.current_pose)
         return True
 
     # --- trạng thái ---------------------------------------------------
@@ -968,6 +1025,7 @@ class PlacementEditor:
             and self.last_report is not None
             and self.report_pose is not None
             and self.report_pose == self.current_pose == self._committed
+            and self._report_canal_version == self.canal_version
         )
 
     def can_undo(self) -> bool:
@@ -988,14 +1046,13 @@ class PlacementEditor:
         return None
 
     def approval_blocker(self) -> Optional[str]:
-        """Lý do chặn nút 'Duyệt' Bước 7 (None = không chặn). FAIL hoặc chưa kiểm xong -> chặn."""
+        """Lý do chặn duyệt Bước 7/8/9 (None = không chặn). Chưa kiểm xong, FAIL, va chạm hoặc thiếu số đo
+        ống bắt buộc -> chặn, KỂ CẢ khi pose là pose gốc / vừa khôi phục (P1-1b: lỗi do sửa ống Bước 3)."""
         if self.preview_only:
             return "Cần bác sĩ xác nhận mốc L8 ở Bước 5."
         if self.pending or not self.report_is_current:
             return "Kiểm tra an toàn sau chỉnh tay chưa chạy xong: chờ kết quả rồi mới duyệt"
-        if self.last_report is not None and self.last_report.verdict == FAIL and self.is_edited:
-            return "Vị trí chỉnh tay đang KHÔNG ĐẠT kiểm tra an toàn (FAIL): không duyệt; chỉnh lại hoặc khôi phục đề xuất AI"
-        return None
+        return safety_report_blocker(self.last_report, self.ctx)
 
     # --- thao tác chỉnh ----------------------------------------------
     def _require_allowed(self) -> str:
@@ -1074,9 +1131,8 @@ class PlacementEditor:
         self.current_pose = self._committed
         self.last_error = str(error)
         self.scene.show_pose(self.current_pose, rebuild=False)
-        if self.report_pose != self.current_pose:
-            self.last_report = self._evaluate(self.current_pose)
-            self.report_pose = self.current_pose
+        # P1-1c: luôn đo lại. Ống Bước 3 có thể đã đổi trong lúc kéo dù pose khôi phục trùng pose cũ.
+        self._refresh_report(self.current_pose)
         if self._on_change is not None:
             self._on_change()
 
@@ -1097,8 +1153,7 @@ class PlacementEditor:
         pose = self.current_pose
         if self.scene is not None and sync_scene:
             self.scene.show_pose(pose, rebuild=False)
-        self.last_report = self._evaluate(pose)
-        self.report_pose = pose
+        self._refresh_report(pose)
         if not pose.same_as(self._committed):
             self._commit(pose, self.last_report)
         if self._on_change is not None:
@@ -1146,8 +1201,7 @@ class PlacementEditor:
         self._history = [self.ai_pose] if pose.same_as(self.ai_pose) else [self.ai_pose, pose]
         if self.scene is not None:
             self.scene.show_pose(pose, rebuild=True)
-        self.last_report = self._evaluate(pose)
-        self.report_pose = pose
+        self._refresh_report(pose)
         self.last_error = ""
 
     def undo(self) -> bool:
@@ -1165,8 +1219,7 @@ class PlacementEditor:
         self.current_pose = target
         if self.scene is not None:
             self.scene.show_pose(target, rebuild=True)
-        self.last_report = self._evaluate(target)
-        self.report_pose = target
+        self._refresh_report(target)
         if not discard_preview:
             self._commit_after_undo(target)
         if self._on_change is not None:
@@ -1187,8 +1240,7 @@ class PlacementEditor:
         self.current_pose = self.ai_pose
         if self.scene is not None:
             self.scene.show_pose(self.ai_pose, rebuild=True)
-        self.last_report = self._evaluate(self.ai_pose)
-        self.report_pose = self.ai_pose
+        self._refresh_report(self.ai_pose)
         self._history.append(self.ai_pose)
         self._commit(self.ai_pose, self.last_report)
         if self._on_change is not None:
@@ -1496,14 +1548,7 @@ def build_editor_for_session(
         initial_pose = estimated_view_pose(bundle) if preview else EditPose.from_pose(session.real_seed)
     else:
         initial_pose = EditPose.from_pose(bundle.selected_implant)
-    ctx = EditContext.from_bundle(
-        bundle,
-        () if preview else load_catalog_for_bundle(bundle),
-        session.approved_values() if real and not preview else None,
-        preview_only=preview,
-    )
-    if not preview:
-        ctx.clinician_canal, ctx.clinician_canal_error = clinician_canal_for(session)
+    ctx = edit_context_for_session(session, preview_only=preview)
     scene = None
     refs = session.demo_scene
     if scene_factory is not None and refs is not None:
@@ -1553,6 +1598,8 @@ __all__ = [
     "axis_tilt_deg",
     "build_editor_for_session",
     "clinician_canal_for",
+    "edit_context_for_session",
+    "safety_report_blocker",
     "sync_clinician_canal",
     "autoplan_preview_key",
     "prepare_autoplan",

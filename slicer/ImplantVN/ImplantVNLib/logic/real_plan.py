@@ -10,7 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
-from .implant_edit import EditContext, EditPose, evaluate_pose, load_catalog_for_bundle
+from .implant_edit import (
+    EditPose,
+    edit_context_for_session,
+    evaluate_pose,
+    safety_report_blocker,
+    sync_clinician_canal,
+)
 from .real_unlock import PROVENANCE_LABEL_VI, constraints_from_approved
 from .workflow_gate import WorkflowGateError, is_ai_actor
 
@@ -28,8 +34,14 @@ def current_pose(session: Any) -> EditPose:
 
 
 def evaluate_current(session: Any):
-    ctx = EditContext.from_bundle(session.demo_bundle, load_catalog_for_bundle(session.demo_bundle), session.approved_values())
+    """(ctx, pose, SafetyReport) của vị trí implant hiện tại — nguồn số DUY NHẤT cho Bước 8 và PDF.
+
+    P1-1a: ctx dựng bằng ``edit_context_for_session`` (cùng hàm với editor Bước 7), luôn gắn ống tay Bước 3
+    và lỗi ống (UNKNOWN), kể cả khi editor chưa được tạo. Editor đang mở được đồng bộ cùng nguồn ống trước.
+    """
     pose = current_pose(session)
+    sync_clinician_canal(session)
+    ctx = edit_context_for_session(session, preview_only=False)
     return ctx, pose, evaluate_pose(ctx, pose)
 
 
@@ -71,7 +83,8 @@ def build_real_decision_context(session: Any, actor: str) -> Any:
     )
 
 
-def _require_export(session: Any, actor: str, what: str) -> EditPose:
+def _require_export(session: Any, actor: str, what: str):
+    """(pose, ctx, report) khi được xuất; FAIL / va chạm / thiếu số đo ống bắt buộc -> khóa xuất (P1-1b)."""
     if is_ai_actor(actor):
         raise WorkflowGateError(f"Cần mã bác sĩ để xuất {what}")
     miss = session.real_missing(9)
@@ -83,7 +96,11 @@ def _require_export(session: Any, actor: str, what: str) -> EditPose:
     decided = getattr(session, "real_decision_pose", None)
     if decided is None or not decided.same_as(pose):
         raise WorkflowGateError("Vị trí implant khác với phương án đã chốt ở Bước 8: mở lại Bước 8 trước khi xuất")
-    return pose
+    ctx, _pose, report = evaluate_current(session)
+    blocked = safety_report_blocker(report, ctx)
+    if blocked:
+        raise WorkflowGateError(f"Không xuất {what}: {blocked}")
+    return pose, ctx, report
 
 
 def build_real_report_sections(session: Any, pose: EditPose, report: Any, approved: Any) -> List[Dict[str, Any]]:
@@ -119,16 +136,15 @@ def build_real_report_sections(session: Any, pose: EditPose, report: Any, approv
 
 
 def export_real_report(session: Any, dest_dir: Path, actor: str) -> Path:
-    pose = _require_export(session, actor, "báo cáo PDF")
+    pose, _ctx, report = _require_export(session, actor, "báo cáo PDF")
     from ivn.report_pdf import render_sections_pdf
 
-    ctx, _p, report = evaluate_current(session)
     sections = build_real_report_sections(session, pose, report, session.approved_values())
     return render_sections_pdf(sections, session.demo_bundle.case_id, Path(dest_dir) / f"report_{session.demo_bundle.case_key}_APPROVED_VALUES.pdf")
 
 
 def export_real_xnav(session: Any, dest_dir: Path, actor: str) -> Dict[str, Path]:
-    pose = _require_export(session, actor, "XNav nghiên cứu")
+    pose, _ctx, _report = _require_export(session, actor, "XNav nghiên cứu")
     from ivn.xnav_case_export import export_xnav_research
 
     b = session.demo_bundle

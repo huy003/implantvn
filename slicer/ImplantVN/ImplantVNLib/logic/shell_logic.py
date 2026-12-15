@@ -225,9 +225,45 @@ class ShellSession:
         if step_idx == 4 and self.registration_enabled and self.is_real_case():
             if self.registration_qc is None or self.registration_qc.failed_checks:
                 return "Bước 4: cần kết quả đăng ký với QC TRE, RMS và độ ổn định đạt yêu cầu."
-        if step_idx == 7 and self.plan_edit is not None:
-            return self.plan_edit.approval_blocker()
+        if step_idx in (7, 8, 9):
+            return self.plan_safety_blocker()
         return None
+
+    def plan_safety_blocker(self) -> Optional[str]:
+        """P1-1b: kết quả an toàn HIỆN TẠI của vị trí implant chặn duyệt Bước 7/8/9 và xuất báo cáo.
+
+        Không phụ thuộc pose có chỉnh tay hay không (lỗi có thể phát sinh chỉ vì sửa ống ở Bước 3). Editor
+        Bước 7 đang mở: đồng bộ ống rồi dùng báo cáo của nó (phải hiện hành). Chưa có editor: đo lại bằng
+        cùng hàm dựng ngữ cảnh. Không đo được -> chặn (fail closed).
+        """
+        from .implant_edit import (
+            EditPose,
+            PlacementEditError,
+            edit_context_for_session,
+            evaluate_pose,
+            safety_report_blocker,
+            sync_clinician_canal,
+        )
+
+        if self.demo_bundle is None:
+            return None
+        editor = self.plan_edit
+        if editor is not None:
+            sync_clinician_canal(self)
+            return editor.approval_blocker()
+        try:
+            if self.is_real_case():
+                from .real_plan import evaluate_current
+
+                ctx, _pose, report = evaluate_current(self)
+            else:
+                ctx = edit_context_for_session(self, preview_only=False)
+                report = evaluate_pose(ctx, EditPose.from_pose(self.demo_bundle.selected_implant))
+        except WorkflowGateError as exc:
+            return str(exc)
+        except (PlacementEditError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            return "Không kiểm tra được an toàn vị trí implant hiện tại (%s): không duyệt" % exc
+        return safety_report_blocker(report, ctx)
 
     def check_environment(self, *, check_slicer: bool = False) -> EnvCheckResult:
         self.env_status = run_env_check(check_slicer=check_slicer)
@@ -532,6 +568,9 @@ class ShellSession:
             )
         if not self.gate.can_export_report():
             raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất PDF")
+        blocked = self.plan_safety_blocker()
+        if blocked:
+            raise WorkflowGateError("Không xuất PDF: " + blocked)
         dest = Path(dest_dir)
         dest.mkdir(parents=True, exist_ok=True)
         out = dest / self.demo_bundle.pdf_path.name
@@ -591,6 +630,9 @@ class ShellSession:
             raise WorkflowGateError("Vị trí implant đã được bác sĩ chỉnh tay: gói XNav dựng từ đề xuất AI gốc, không xuất")
         if not self.gate.can_export_report():
             raise WorkflowGateError("Chưa duyệt toàn chuỗi (Bước 9): không xuất XNav nghiên cứu")
+        blocked = self.plan_safety_blocker()
+        if blocked:
+            raise WorkflowGateError("Không xuất XNav nghiên cứu: " + blocked)
         from ivn.xnav_case_export import export_xnav_research
 
         b = self.demo_bundle

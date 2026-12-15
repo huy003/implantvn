@@ -128,10 +128,8 @@ class SessionPanel:
             return False
         return self._live_gate is None or self._bound.gate is self._live_gate()
 
-    def _assert_bound(self, *, require_stack: bool = True) -> None:
+    def _assert_bound(self) -> None:
         # P1-3: never replay case A's history on case B (failed open, swapped gate).
-        if self._stack is None and not require_stack:
-            return
         self._active()
         if not self.is_bound_to_live():
             raise SessionStateError("Ca đang mở đã thay đổi. Cần gắn lại bộ điều khiển phiên.")
@@ -185,7 +183,9 @@ class SessionPanel:
 
     def undo(self) -> Optional[CADState]:
         self._assert_editable()
-        self._assert_bound(require_stack=False)
+        # P2 (AUDIT-V250): no stack / unbound -> refuse BEFORE flushing editors into the session.
+        # An empty undo list still flushes: a pending editor change becomes the command to undo.
+        self._assert_bound()
         if self._before_action is not None:
             self._before_action()
         self._assert_bound()
@@ -195,7 +195,9 @@ class SessionPanel:
 
     def redo(self) -> Optional[CADState]:
         self._assert_editable()
-        self._assert_bound(require_stack=False)
+        self._assert_bound()
+        if not self._active().can_redo:
+            return None  # a flush could only clear the redo list: nothing to redo, no side effect
         if self._before_action is not None:
             self._before_action()
         self._assert_bound()
