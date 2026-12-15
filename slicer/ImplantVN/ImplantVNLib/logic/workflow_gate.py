@@ -10,26 +10,59 @@ Enforces WP03_slicer_shell_SPEC.md sections 3.2 - 3.4:
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from ivn.decision.model import _is_ai
 from ivn.review import Artifact, ReviewError, ReviewGraph
 
 CLINICAL_DISCLAIMER_VI = "NGHIÊN CỨU NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT"
 
 PATHWAYS = ("mandible", "maxilla", "both")
 
-_AI_IDENTITIES = frozenset({"", "ai", "system", "claude", "gemini"})
-
 
 class WorkflowGateError(ReviewError):
     """Raised when a workflow gate invariant or actor check fails."""
 
 
+def _actor_tokens(name: str) -> Iterable[str]:
+    for word in re.findall(r"[^\W_]+", name):  # Unicode alphanumerics only
+        # Retain the whole word for mixed case (CoDeX), and split both
+        # deskCodex6 and BSAssistant12 while the case boundaries still exist.
+        yield word
+        start = 0
+        for i in range(1, len(word)):
+            if word[i].isupper() and (
+                word[i - 1].islower() or word[i - 1].isdigit()
+                or (word[i - 1].isupper() and word[i + 1:i + 2].islower())
+            ):
+                yield word[start:i]
+                start = i
+        if start:
+            yield word[start:]
+
+
 def is_ai_actor(actor: Optional[str]) -> bool:
     """Return True if *actor* is empty, system, or an AI/agent identity."""
-    cleaned = (actor or "").strip().lower()
-    return not cleaned or cleaned in _AI_IDENTITIES or cleaned.startswith("agent")
+    if not isinstance(actor, str):
+        return True
+    name = "".join(ch for ch in unicodedata.normalize("NFKC", actor)
+                   if unicodedata.category(ch) != "Cf")
+    identified = False
+    for token in _actor_tokens(name):
+        identified = True
+        # Dotted capital I folds to two code points. Keep Vietnamese accents.
+        folded = token.casefold().replace("i\u0307", "i")
+        # The shared classifier treats every "claude" prefix as an agent.
+        # Exempt only the given name, never other tokens of the same actor.
+        if folded == "claudette":
+            continue
+        stem = re.sub(r"\d+$", "", folded)
+        if _is_ai(folded) or (stem and stem != folded and _is_ai(stem)):
+            return True
+    return not identified
 
 
 def assert_human_clinician(actor: Optional[str], action: str = "duyệt") -> str:
