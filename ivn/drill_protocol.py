@@ -7,6 +7,7 @@ No guide recess, clinical clearance or approval is inferred here.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 from typing import Optional, Tuple
 
@@ -100,6 +101,15 @@ class DrillingSequence:
                 _num(getattr(step, field), field)  # bool compares equal to 1.0 in Python
 
 
+_CHORD_WALL_REL_TOL = 0.005
+_CHORD_WALL_ABS_TOL_MM = 0.01
+
+
+def _dec_frac(value: float) -> Fraction:
+    """Chuyển số thực hữu hạn sang phân số thập phân chính xác (tránh lệch IEEE 754 ở biên)."""
+    return Fraction(str(float(value)))
+
+
 def _identifier(value: object) -> bool:
     return isinstance(value, str) and bool(value) and value.strip() == value
 
@@ -113,8 +123,10 @@ def _check_stop(stop: DrillStopSpec, sleeve: SleeveSpec) -> None:
     angle = _num(stop.opening_angle_deg, "drill_stop.opening_angle_deg")
     contact = sleeve.lip.diameter_mm if sleeve.lip else sleeve.outer_diameter_mm
     # BP 140970a70 sets D = max(B, A + 2m). Reject an undersized supplied
-    # part instead of changing its catalog dimensions.
-    if (angle >= 360 or outer <= bore or outer < bore + 2 * wall
+    # part instead of changing its catalog dimensions. Compare in exact decimal
+    # rationals so IEEE 754 rounding neither rejects exact D == A + 2m nor
+    # accepts a -1 ULP deficit.
+    if (angle >= 360 or outer <= bore or _dec_frac(outer) < _dec_frac(bore) + 2 * _dec_frac(wall)
             or bore >= contact or outer <= sleeve.inner_diameter_mm):
         raise GuideError("drill_stop không đủ thành, sai góc mở hoặc không tựa trên ống")
 
@@ -141,7 +153,17 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
     depth = drill_depth_mm(plan, sleeve, kit)
     if depth.status != "selected":
         raise GuideError(depth.reason or "Thiếu chiều dài làm việc")
-    nominal = plan.length_mm + sleeve.offset_mm + sleeve.height_mm + sleeve.lip_height_mm
+    exact_nominal = (
+        _dec_frac(plan.length_mm)
+        + _dec_frac(sleeve.offset_mm)
+        + _dec_frac(sleeve.height_mm)
+        + _dec_frac(sleeve.lip_height_mm)
+    )
+    exact_total = exact_nominal + _dec_frac(kit.drill_tip_length_mm)
+    nominal = float(exact_nominal)
+    total = float(exact_total)
+    if not (math.isfinite(nominal) and math.isfinite(total)):
+        raise GuideError("Độ sâu khoan không hữu hạn")
     if not isinstance(kit.drills, tuple) or len(kit.drills) < 3:
         raise GuideError("Thiếu trình tự pilot, twist và shaping/final")
     refs = set()
@@ -155,7 +177,9 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
         if diameter > plan.diameter_mm or diameter >= min(sleeve.inner_diameter_mm, kit.drill_stop.inner_diameter_mm):
             raise GuideError("Mũi quá cỡ implant hoặc chạm thành ống/cữ")
         # No tolerance on reach. A flush shoulder leaves no space for a collar.
-        if length not in kit.available_drill_lengths_mm or length <= depth.total_mm:
+        # Compare in exact decimal rationals to eliminate spurious ~1e-15 mm collars
+        # from IEEE 754 round-down on exact flush shoulders.
+        if length not in kit.available_drill_lengths_mm or _dec_frac(length) <= exact_total:
             raise GuideError("Chiều dài mũi ngoài kit hoặc không đủ cho chóp và cữ")
 
     ordered = sorted(kit.drills, key=lambda d: float(d.diameter_mm))
@@ -167,8 +191,16 @@ def build_drilling_sequence(plan: ImplantPlan, sleeve: SleeveSpec, kit: Protocol
             or any(float(a.diameter_mm) >= float(b.diameter_mm) for a, b in zip(ordered, ordered[1:]))):
         raise GuideError("Sai thứ tự hoặc đường kính mũi không tăng nghiêm ngặt")
     steps = tuple(
-        DrillingStep(index, drill.ref, drill.role, float(drill.diameter_mm), float(drill.working_length_mm),
-                     nominal, depth.total_mm, float(drill.working_length_mm) - depth.total_mm)
+        DrillingStep(
+            index,
+            drill.ref,
+            drill.role,
+            float(drill.diameter_mm),
+            float(drill.working_length_mm),
+            nominal,
+            total,
+            float(_dec_frac(drill.working_length_mm) - exact_total),
+        )
         for index, drill in enumerate(ordered, start=1)
     )
     return DrillingSequence(plan, sleeve, kit, catalog_review, steps)
@@ -183,6 +215,7 @@ class DrillStopMesh:
     self_intersections: int
     status: str = "ESTIMATED"
     requires_doctor_confirmation: bool = True
+    chord_wall_mm: Optional[float] = None
 
 
 def _collar_frame(sequence: DrillingSequence, opening_direction_lps) -> np.ndarray:
@@ -221,10 +254,18 @@ def build_drill_stop_mesh(sequence: DrillingSequence, *, step_index: int,
     stop = sequence.kit.drill_stop
     half_gap = math.radians(stop.opening_angle_deg) / 2
     angles = np.linspace(half_gap, math.tau - half_gap, segments + 1)
-    chord = math.cos((angles[1] - angles[0]) / 2)
+    dtheta = float(np.max(np.diff(angles)))
+    chord = math.cos(dtheta / 2)
+    chord_wall_mm = ((stop.outer_diameter_mm - stop.inner_diameter_mm) / 2.0) * chord
     if (stop.inner_diameter_mm * chord <= step.drill_diameter_mm
-            or stop.outer_diameter_mm * chord <= sequence.sleeve.inner_diameter_mm):
-        raise GuideError("Đa giác cữ chạm mũi hoặc không tựa trên ống, cần tăng segments")
+            or stop.outer_diameter_mm * chord <= sequence.sleeve.inner_diameter_mm
+            or (stop.outer_diameter_mm / 2.0) * chord <= (stop.inner_diameter_mm / 2.0)
+            or not math.isfinite(chord_wall_mm)
+            or chord_wall_mm < stop.min_wall_mm * (1.0 - _CHORD_WALL_REL_TOL)
+            or (stop.min_wall_mm - chord_wall_mm) > _CHORD_WALL_ABS_TOL_MM):
+        raise GuideError(
+            "Đa giác cữ chạm mũi, không tựa trên ống hoặc thành đa giác mỏng dưới ngưỡng, cần tăng segments"
+        )
     # Each cross section is ordered inner base, outer base, outer top, inner top.
     radii = np.array([stop.inner_diameter_mm, stop.outer_diameter_mm,
                       stop.outer_diameter_mm, stop.inner_diameter_mm], dtype=float) / 2
@@ -255,4 +296,7 @@ def build_drill_stop_mesh(sequence: DrillingSequence, *, step_index: int,
         raise GuideError("Cữ khoan tự giao")
     vertices.setflags(write=False)
     triangles.setflags(write=False)
-    return DrillStopMesh(vertices, triangles, qc.n_components, qc.euler_characteristic, hits)
+    return DrillStopMesh(
+        vertices, triangles, qc.n_components, qc.euler_characteristic, hits,
+        chord_wall_mm=float(chord_wall_mm),
+    )

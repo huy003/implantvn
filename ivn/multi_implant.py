@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from itertools import combinations, product
 from typing import Any, List, Optional, Sequence, Tuple
 
@@ -302,19 +303,53 @@ def _cp_tetra(pts: List[np.ndarray]) -> Tuple[Optional[np.ndarray], List[int]]:
     return best[1], best[2]
 
 
+def _pt_seg_dist(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """Khoảng cách Euclid từ điểm p tới đoạn [a, b], tránh mất chính xác ở tọa độ lớn."""
+    ab = b - a
+    den = float(ab @ ab)
+    pa = p - a
+    if den <= 0.0:
+        return float(np.linalg.norm(pa))
+    t = float(pa @ ab) / den
+    if t <= 0.0:
+        return float(np.linalg.norm(pa))
+    if t >= 1.0:
+        return float(np.linalg.norm(p - b))
+    return float(np.linalg.norm(pa - t * ab))
+
+
 def _seg_seg_dist(p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndarray) -> float:
-    """Khoảng cách giữa hai đoạn thẳng (Ericson §5.1.9)."""
-    d1, d2, r = q1 - p1, q2 - p2, p1 - p2
-    a, e, f = float(d1 @ d1), float(d2 @ d2), float(d2 @ r)
-    c, b = float(d1 @ r), float(d1 @ d2)
-    den = a * e - b * b
-    s_ = min(max((b * f - c * e) / den, 0.0), 1.0) if den > 1e-14 * a * e else 0.0
-    t = (b * s_ + f) / e
-    if t < 0.0:
-        t, s_ = 0.0, min(max(-c / a, 0.0), 1.0)
-    elif t > 1.0:
-        t, s_ = 1.0, min(max((b - c) / a, 0.0), 1.0)
-    return float(np.linalg.norm((p1 + d1 * s_) - (p2 + d2 * t)))
+    """Khoảng cách giữa hai đoạn thẳng [p1, q1] và [p2, q2] trong R^3 (ổn định khi gần song song)."""
+    best = min(
+        _pt_seg_dist(p1, p2, q2),
+        _pt_seg_dist(q1, p2, q2),
+        _pt_seg_dist(p2, p1, q1),
+        _pt_seg_dist(q2, p1, q1),
+    )
+    d1, d2 = q1 - p1, q2 - p2
+    l1, l2 = float(np.linalg.norm(d1)), float(np.linalg.norm(d2))
+    if l1 > 0.0 and l2 > 0.0:
+        u1, u2 = d1 / l1, d2 / l2
+        diff = u2 - u1 if float(u1 @ u2) >= 0.0 else u2 + u1
+        n = np.cross(u1, diff)
+        den = float(n @ n)
+        if den > 0.0:
+            r = p1 - p2
+            den_l1 = den * l1
+            if den_l1 > 0.0:
+                s = float(np.cross(n, u2) @ r) / den_l1
+                if math.isfinite(s) and 0.0 < s < 1.0:
+                    p_s = r + s * d1
+                    t = min(max(float(p_s @ u2) / l2, 0.0), 1.0)
+                    best = min(best, float(np.linalg.norm(p_s - t * d2)))
+            den_l2 = den * l2
+            if den_l2 > 0.0:
+                t_raw = float(np.cross(n, u1) @ r) / den_l2
+                if math.isfinite(t_raw) and 0.0 < t_raw < 1.0:
+                    q_t = r - t_raw * d2
+                    s_opt = min(max(-float(q_t @ u1) / l1, 0.0), 1.0)
+                    best = min(best, float(np.linalg.norm(q_t + s_opt * d1)))
+    return best
 
 
 def _capsule_lower_bound(a: ImplantSolid, b: ImplantSolid) -> float:
@@ -322,7 +357,9 @@ def _capsule_lower_bound(a: ImplantSolid, b: ImplantSolid) -> float:
     thật >= khoảng cách đoạn-trục trừ hai bán kính lớn nhất (có thể âm)."""
     ca0, ua, ra0, ra1 = a._arrays()
     cb0, ub, rb0, rb1 = b._arrays()
-    return _seg_seg_dist(ca0, ca0 + ua * a.length_mm, cb0, cb0 + ub * b.length_mm) - max(ra0, ra1) - max(rb0, rb1)
+    zero = np.zeros(3, dtype=np.float64)
+    rel = cb0 - ca0
+    return _seg_seg_dist(zero, ua * a.length_mm, rel, rel + ub * b.length_mm) - max(ra0, ra1) - max(rb0, rb1)
 
 
 def _gjk(a: ImplantSolid, b: ImplantSolid) -> Tuple[float, bool, str, str]:
@@ -640,6 +677,77 @@ class CommonPathCheck:
         return min(p.implant.surface_distance_mm for p in self.pairs)
 
 
+def _dec_frac(value: float) -> Fraction:
+    """Chuyển số thực hữu hạn sang phân số thập phân chính xác để tránh làm tròn IEEE 754 ở biên."""
+    return Fraction(str(float(value)))
+
+
+def _exact_drill_depth(plan: ImplantPlan, sleeve: SleeveSpec, kit: DrillKitSpec) -> DrillDepth:
+    """Chọn mũi khoan theo tổng thập phân chính xác, không từ chối nhầm do lệch 1 ULP IEEE 754."""
+    depth = drill_depth_mm(plan, sleeve, kit)
+    lengths = kit.available_drill_lengths_mm
+    if lengths is None:
+        return depth
+    exact_total = (
+        _dec_frac(plan.length_mm)
+        + _dec_frac(sleeve.offset_mm)
+        + _dec_frac(sleeve.height_mm)
+        + _dec_frac(sleeve.lip_height_mm)
+        + _dec_frac(kit.drill_tip_length_mm)
+    )
+    total_f = float(exact_total)
+    if not math.isfinite(total_f):
+        raise MultiImplantError("Độ sâu khoan không hữu hạn")
+    for cand in lengths:
+        exact_cand = _dec_frac(cand)
+        if exact_cand >= exact_total:
+            return replace(
+                depth,
+                total_mm=total_f,
+                status="selected",
+                selected_drill_length_mm=cand,
+                spare_mm=float(exact_cand - exact_total),
+                reason=None,
+            )
+    return replace(
+        depth,
+        total_mm=total_f,
+        status="no_fit",
+        selected_drill_length_mm=None,
+        spare_mm=None,
+        reason=(f"không có mũi khoan nào >= độ sâu cần {total_f:.3f} mm "
+                f"(dài nhất {lengths[-1]:.3f} mm)"),
+    )
+
+
+def _worst_sleeve_contact(results: Sequence[SurfaceDistanceResult]) -> SurfaceDistanceResult:
+    """Chọn tiếp xúc nghiêm trọng nhất giữa các khối thành phần (thân/lip) của hai sleeve.
+
+    Khi có chồng lấn, chọn độ xuyên sâu nhất thay vì min(distance_mm) vốn giữ phần tử đầu.
+    Nếu còn phần tử chồng lấn khác có độ xuyên None (EPA không hội tụ): giữ độ xuyên dương
+    đã biết kèm nhãn cận dưới, hoặc trả None nếu chỉ có tiếp xúc 0 mm (không biến None thành 0).
+    """
+    overlaps = [r for r in results if r.overlap]
+    if not overlaps:
+        return min(results, key=lambda r: (r.distance_mm, 0 if r.exactness != EXACT else 1))
+    known = [r for r in overlaps if r.penetration_depth_mm is not None]
+    unknown = [r for r in overlaps if r.penetration_depth_mm is None]
+    if not known:
+        return unknown[0]
+    deepest = max(known, key=lambda r: (r.penetration_depth_mm, 1 if r.exactness == EXACT else 0))
+    if unknown:
+        if deepest.penetration_depth_mm <= 0.0:
+            return unknown[0]
+        note = "; ".join(n for n in (deepest.penetration_note, unknown[0].penetration_note) if n)
+        return replace(
+            deepest,
+            penetration_note=note,
+            exactness=LOWER_BOUND,
+            exactness_note="cặp phần tử sleeve khác chồng lấn nhưng không tính được độ xuyên; giá trị là cận dưới",
+        )
+    return deepest
+
+
 def _sleeve_solids(site: ImplantSite) -> List[ImplantSolid]:
     """Conservative outer envelopes. The bore is reserved for the tool, including at the lip."""
     p = place_sleeve(site.plan, site.sleeve)
@@ -680,8 +788,8 @@ def check_common_insertion_path(
     check_catalog_guide(catalog_review, [s.plan for s in sites], [s.sleeve for s in sites], kit)
     solids, sleeves, depths, deviations, violations = [], [], [], [], []
     for site, item in zip(sites, catalog_review.implants):
-        depth = drill_depth_mm(site.plan, site.sleeve, kit)
-        if depth.selected_drill_length_mm is None or depth.selected_drill_length_mm < depth.total_mm:
+        depth = _exact_drill_depth(site.plan, site.sleeve, kit)
+        if depth.selected_drill_length_mm is None:
             raise MultiImplantError(f"R{site.site_fdi}: no suitable drill length")
         depths.append(depth)
         _size(item.apex_diameter_mm, "apex_diameter_mm")
@@ -703,8 +811,9 @@ def check_common_insertion_path(
         a, b = sites[i].plan, sites[j].plan
         pa, pb = np.asarray(a.platform_lps), np.asarray(b.platform_lps)
         center = _seg_seg_dist(pa, np.asarray(a.apex_lps), pb, np.asarray(b.apex_lps))
-        sleeve = min((implant_surface_distance_mm(x, y) for x, y in product(sleeves[i], sleeves[j])),
-                     key=lambda d: d.distance_mm)
+        sleeve = _worst_sleeve_contact(
+            [implant_surface_distance_mm(x, y) for x, y in product(sleeves[i], sleeves[j])]
+        )
         reasons = list(pair.violations)
         if sleeve.overlap:
             reasons.append("sleeve_collision")
