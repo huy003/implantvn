@@ -45,8 +45,9 @@ LABEL_VI: str = (
 
 _LOSSLESS_FORMATS = frozenset({".ply", ".obj"})
 _INTERNAL_LABEL_RE = re.compile(
-    r"^(?:ImportedMesh_[A-Z0-9_]+|Mesh_Internal(?:_[A-Z0-9_]+)?|MRML_Model(?:_[A-Z0-9_]+)?|"
-    r"Bundle_Mesh(?:_[A-Z0-9_]+)?|ImplantVN_[A-Z0-9_]+)$"
+    r"^(?:ImportedMesh_(?:STL|PLY|OBJ)_\d{3}(?:_(?:STL|PLY|OBJ))?|"
+    r"(?:Mesh_Internal|MRML_Model|Bundle_Mesh)(?:_(?:STL|PLY|OBJ))?|"
+    r"ImplantVN_ImportedMesh_(?:STL|PLY|OBJ)_\d{3}_ESTIMATED)$"
 )
 _QUOTED_PATH_RE = re.compile(
     r"['\"][^'\"]*?(?:[/\\]|\.(?:stl|ply|obj|vtk|off|txt))[^'\"]*['\"]",
@@ -71,6 +72,8 @@ def sanitize_error_text(text: str) -> str:
     low = raw.lower()
     if "mesh file not found" in low:
         return "Không tìm thấy tệp lưới đã chọn."
+    if "file name too long" in low or "errno 63" in low or "enametoolong" in low or "invalid or inaccessible" in low:
+        return "Đường dẫn hoặc tên tệp lưới không hợp lệ hoặc quá dài."
     if "not a regular file" in low:
         return "Đường dẫn đã chọn không phải tệp thường."
     if "symbolic link" in low:
@@ -853,7 +856,9 @@ class MeshIOStep:
             v = np.ascontiguousarray(raw_v, dtype=np.float64)
             f = np.ascontiguousarray(raw_f, dtype=np.int64)
             base_qc = check_mesh(v, f, area_tol_mm2=area_tol_mm2)
-        except (MeshError, ValueError, TypeError, RuntimeError) as exc:
+        except MeshIOStepError:
+            raise
+        except Exception as exc:
             raise MeshIOStepError(f"Lưới không hợp lệ: {sanitize_error_text(str(exc))}") from exc
 
         if base_qc["degenerate_faces"] >= base_qc["n_faces"]:
@@ -880,7 +885,9 @@ class MeshIOStep:
                 self_intersection_check_patch=self_intersection_check_patch,
                 self_intersection_backend=self_intersection_backend,
             )
-        except (MeshError, ValueError, TypeError, RuntimeError) as exc:
+        except MeshIOStepError:
+            raise
+        except Exception as exc:
             raise MeshIOStepError(f"Không tính được QC lưới: {sanitize_error_text(str(exc))}") from exc
 
         if _precomputed_si is not None and check_self_intersections:
@@ -895,10 +902,16 @@ class MeshIOStep:
             raise MeshIOStepError(
                 f"Từ chối fail-closed: phát hiện {qc['inconsistent_edges']} cạnh có hướng mặt mâu thuẫn."
             )
-        if strict and qc.get("orientation_status") in ("MIXED_COMPONENT_ORIENTATION", "INVERTED_NEGATIVE_VOLUME"):
+        if strict and (
+            qc.get("orientation_status") in ("MIXED_COMPONENT_ORIENTATION", "INVERTED_NEGATIVE_VOLUME")
+            or (
+                qc.get("orientation_status") == "NESTED_OR_UNDETERMINED"
+                and int(qc.get("n_inverted_components") or 0) > 0
+            )
+        ):
             raise MeshIOStepError(
-                f"Từ chối fail-closed: hướng mặt vỏ kín không hợp lệ ({qc.get('orientation_status')}; "
-                f"số vỏ bị đảo: {qc.get('n_inverted_components')})."
+                f"Từ chối fail-closed: hướng mặt vỏ kín không hợp lệ hoặc có vỏ thể tích âm chưa phân giải "
+                f"({qc.get('orientation_status')}; số vỏ bị đảo: {qc.get('n_inverted_components')})."
             )
 
         notes = _build_qc_warnings(qc, extra_warnings)
@@ -932,7 +945,7 @@ class MeshIOStep:
                 warnings.simplefilter("always", RuntimeWarning)
                 vertices, faces = load_mesh(path, strict=strict)
                 caught = [sanitize_error_text(str(w.message)) for w in wlog]
-        except MeshIOError as exc:
+        except (MeshIOError, OSError) as exc:
             raise MeshIOStepError(f"Không nạp được tệp lưới ({ext}): {sanitize_error_text(str(exc))}") from exc
 
         internal_name = self._next_internal_import_name(ext)
@@ -975,13 +988,22 @@ class MeshIOStep:
         """
         self.last_export = None
         ext = validate_mesh_extension(output_path)
-        if ext == ".stl" and strict and not check_self_intersections:
-            raise MeshIOStepError(
-                "Xuất STL ở chế độ QC chặt (strict=True) bắt buộc bật kiểm tra tự giao (check_self_intersections=True)."
-            )
+        if ext == ".stl" and strict:
+            if not check_self_intersections:
+                raise MeshIOStepError(
+                    "Xuất STL ở chế độ QC chặt (strict=True) bắt buộc bật kiểm tra tự giao (check_self_intersections=True)."
+                )
+            if not verify_roundtrip:
+                raise MeshIOStepError(
+                    "Xuất STL ở chế độ QC chặt (strict=True) bắt buộc bật kiểm chứng roundtrip (verify_roundtrip=True)."
+                )
+            if not self_intersection_check_patch:
+                raise MeshIOStepError(
+                    "Xuất STL ở chế độ QC chặt (strict=True) bắt buộc bật kiểm tra chồng mặt đồng phẳng (self_intersection_check_patch=True)."
+                )
         try:
             dest = _normalize_output_path(output_path, require_supported_ext=True)
-        except MeshIOError as exc:
+        except (MeshIOError, OSError) as exc:
             raise MeshIOStepError(f"Đường dẫn xuất không hợp lệ ({ext}): {sanitize_error_text(str(exc))}") from exc
 
         safe_src = _safe_source_label(source_name)

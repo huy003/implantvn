@@ -9,7 +9,7 @@ import math
 import os
 import struct
 import sys
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 import pytest
@@ -1106,3 +1106,208 @@ def test_r246_p2_2_spaces_and_source_name_sanitized(tmp_path: Path) -> None:
     assert marker not in str(res.summary_dict())
     assert marker not in str(res.qc_table_rows())
     assert res.source_name == "Mesh_Internal"
+
+    # Prefixed spoofing labels MUST also be sanitized back to Mesh_Internal
+    for spoof in (f"ImplantVN_{marker}", f"ImportedMesh_{marker}"):
+        r2 = step.inspect_mesh(bv, bf, source_name=spoof)
+        assert marker not in str(r2.summary_dict())
+        assert marker not in str(r2.qc_table_rows())
+        assert r2.source_name == "Mesh_Internal"
+
+
+# ---------------------------------------------------------------------------
+# 6. AUDIT-V246R2 Regression Tests (3 P1 + 1 P2)
+# ---------------------------------------------------------------------------
+def test_r246r2_p1_2_oserror_long_filename_and_headless_bundle_selection(tmp_path: Path) -> None:
+    """AUDIT-V246R2 P1-2: Errno 63 long path cleans state/blocks export; no-Qt select_bundle_mesh validates index."""
+    bv_a, bf_a = _analytic_box(20.0, 20.0, 20.0, origin=(0.0, 0.0, 0.0))
+    bv_0, bf_0 = _analytic_box(30.0, 30.0, 30.0, origin=(0.0, 0.0, 0.0))
+    bv_1, bf_1 = _analytic_box(40.0, 40.0, 40.0, origin=(50.0, 0.0, 0.0))
+
+    a_obj = tmp_path / "A.obj"
+    a_ply = tmp_path / "A.ply"
+    write_mesh(a_obj, bv_a, bf_a)
+
+    session = ShellSession(case_id="CASE-R2", site_fdi=46, pathway="mandible", workflow_mode="audit")
+    session.demo_bundle = type(
+        "B",
+        (),
+        {
+            "case_key": "case_r2",
+            "case_id": "CASE-R2",
+            "meshes": [
+                MeshData(name="Mesh0", vertices_lps=bv_0, faces=bf_0),
+                MeshData(name="Mesh1", vertices_lps=bv_1, faces=bf_1),
+            ],
+        },
+    )()
+    panel = MeshIOPanel(session=session)
+
+    # Establish valid export from A.obj
+    assert panel.on_import_clicked(a_obj) is not None
+    assert panel.on_export_clicked(a_ply) is not None
+    a_ply_bytes = a_ply.read_bytes()
+
+    # Overlong filename (256 * 'a' + '.obj') triggers OSError Errno 63 -> MUST convert to MeshIOError & purge state!
+    long_import = tmp_path / ("a" * 256 + ".obj")
+    assert panel.on_import_clicked(long_import) is None
+    assert panel.last_error is not None
+    assert panel.last_import is None and panel.last_export is None and panel.last_qc is None
+    assert panel.step.last_import is None and panel.step.last_export is None
+    assert panel.qc_rows() == []
+    assert panel._source_invalidated is True
+    assert panel._has_valid_source() is False
+    assert panel.on_export_clicked(a_ply) is None
+    assert a_ply.read_bytes() == a_ply_bytes
+
+    # Overlong output filename on export MUST also fail closed & clear stale QC!
+    assert panel.select_bundle_mesh(1) is True
+    assert panel.on_inspect_clicked() is not None and len(panel.qc_rows()) > 0
+    long_export = tmp_path / ("b" * 256 + ".stl")
+    assert panel.on_export_clicked(long_export) is None
+    assert panel.last_error is not None and panel.last_qc is None and panel.qc_rows() == []
+
+    # Out-of-range headless select_bundle_mesh(-1 / 2) MUST fail closed & NOT fall back to index 0!
+    assert panel.on_import_clicked(tmp_path / "missing.obj") is None
+    for bad_idx in (-1, 2, 99, True):
+        assert panel.select_bundle_mesh(bad_idx) is False  # type: ignore[arg-type]
+        assert panel._source_invalidated is True
+        assert panel._has_valid_source() is False
+        assert panel.on_export_clicked(a_ply) is None
+        assert a_ply.read_bytes() == a_ply_bytes
+
+    # Valid headless select_bundle_mesh(1) MUST export Mesh1 (40x40x40), NOT Mesh0 (30x30x30)!
+    assert panel.select_bundle_mesh(1) is True
+    out_m1 = tmp_path / "mesh1.ply"
+    exp_m1 = panel.on_export_clicked(out_m1)
+    assert exp_m1 is not None
+    assert exp_m1.reloaded.qc["signed_volume_mm3"] == pytest.approx(64000.0, abs=1e-6)
+    np.testing.assert_array_equal(exp_m1.reloaded.vertices_lps, bv_1)
+
+
+def test_r246r2_p1_3_strict_stl_requires_verify_roundtrip_and_check_patch(tmp_path: Path) -> None:
+    """AUDIT-V246R2 P1-3: strict=True STL rejects verify_roundtrip=False and self_intersection_check_patch=False."""
+    step = MeshIOStep()
+    v_swap, f_swap = _si_swap_four_triangles()
+    stl_noverify = tmp_path / "strict_no_verify.stl"
+    stl_noverify.write_bytes(b"KEEP_ORIG")
+    with pytest.raises(MeshIOStepError, match="verify_roundtrip"):
+        step.export_mesh(
+            v_swap,
+            f_swap,
+            stl_noverify,
+            strict=True,
+            verify_roundtrip=False,
+            check_self_intersections=True,
+        )
+    assert stl_noverify.read_bytes() == b"KEEP_ORIG"
+
+    # Coplanar overlap after float32 rounding (outer z=100, inner z=100.000001 -> 15 mm^2 overlap in float32).
+    v_cop = np.array(
+        [
+            [0.0, 0.0, 100.0],
+            [20.0, 0.0, 100.0],
+            [0.0, 20.0, 100.0],
+            [4.0, 3.0, 100.000001],
+            [10.0, 3.0, 100.000001],
+            [4.0, 8.0, 100.000001],
+        ],
+        dtype=np.float64,
+    )
+    f_cop = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    stl_nopatch = tmp_path / "strict_no_patch.stl"
+    with pytest.raises(MeshIOStepError, match="self_intersection_check_patch"):
+        step.export_mesh(
+            v_cop,
+            f_cop,
+            stl_nopatch,
+            strict=True,
+            verify_roundtrip=True,
+            check_self_intersections=True,
+            self_intersection_check_patch=False,
+        )
+    assert not stl_nopatch.exists()
+
+    # With strict=True defaults (check_patch=True), coplanar float32 overlap is detected and blocked!
+    stl_patch = tmp_path / "strict_patch.stl"
+    with pytest.raises(MeshIOStepError, match="tự giao|roundtrip"):
+        step.export_mesh(v_cop, f_cop, stl_patch, strict=True)
+    assert not stl_patch.exists()
+
+
+def test_r246r2_p1_5_nested_bbox_inverted_shell_strict_blocked_and_si_consistency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V246R2 P1-5: strict=True blocks unresolved negative shell in all 3 formats; reject inconsistent SI."""
+    import ivn.mesh_selfint as mesh_selfint
+
+    # Exact AUDIT-V246R2 counterexample: rotated 20mm cube (R = 2/3 J - I) + disjoint inverted 10mm cube inside its AABB!
+    v_big, f_big = _analytic_box(20.0, 20.0, 20.0, origin=(-10.0, -10.0, -10.0))
+    rot = (2.0 / 3.0) * np.ones((3, 3), dtype=np.float64) - np.eye(3, dtype=np.float64)
+    v_big_rot = (rot @ v_big.T).T
+    v_small, f_small = _analytic_box(10.0, 10.0, 10.0, origin=(-16.5, 6.5, 6.5))
+    v_two = np.vstack([v_big_rot, v_small])
+    f_two = np.vstack([f_big, f_small[:, ::-1] + len(v_big_rot)])
+
+    qc = summarize_mesh_qc(v_two, f_two, check_self_intersections=True)
+    assert qc["orientation_status"] == "NESTED_OR_UNDETERMINED"
+    assert qc["n_inverted_components"] == 1
+    assert qc["strict_cad_ok"] is False
+
+    step = MeshIOStep()
+    for ext in SUPPORTED_FORMATS:
+        out = tmp_path / f"nested_inv{ext}"
+        out.write_bytes(b"KEEP_PRIOR")
+        with pytest.raises(MeshIOStepError, match="vỏ thể tích âm|NESTED_OR_UNDETERMINED"):
+            step.export_mesh(v_two, f_two, out, strict=True)
+        assert out.read_bytes() == b"KEEP_PRIOR"
+        # Raw archival (strict=False) still succeeds with warning and cad=False
+        raw_out = tmp_path / f"nested_inv_raw{ext}"
+        raw_res = step.export_mesh(v_two, f_two, raw_out, strict=False)
+        assert raw_res.reloaded.qc["strict_cad_ok"] is False
+
+    # Strict validation of SI backend tuple consistency + catching OSError/OverflowError in panel
+    bv, bf = _analytic_box(25.0, 20.0, 15.0)
+    session = ShellSession(case_id="CASE-SI2", site_fdi=46, pathway="mandible", workflow_mode="audit")
+    session.demo_bundle = type("B", (), {"case_key": "k_si2", "case_id": "CASE-SI2", "meshes": [MeshData("Box", bv, bf)]})()
+    panel = MeshIOPanel(session=session)
+    out_ok = tmp_path / "ok.ply"
+    assert panel.on_export_clicked(out_ok) is not None and len(panel.qc_rows()) > 0
+    ok_bytes = out_ok.read_bytes()
+
+    inconsistent_probes = [
+        lambda *_a, **_k: (0, 0, np.array([[0, 1]], dtype=np.int64)),
+        lambda *_a, **_k: (1, 0, np.empty((0, 2), dtype=np.int64)),
+        lambda *_a, **_k: (1, 0, np.array([[0, 0]], dtype=np.int64)),
+        lambda *_a, **_k: (1, 0, np.array([[0, 999]], dtype=np.int64)),
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("synthetic OS error")),
+        lambda *_a, **_k: (_ for _ in ()).throw(OverflowError("synthetic overflow")),
+    ]
+    for bad_fn in inconsistent_probes:
+        monkeypatch.setattr(mesh_selfint, "self_intersections", bad_fn)
+        with pytest.raises(MeshError):
+            summarize_mesh_qc(bv, bf, check_self_intersections=True)
+        assert panel.on_export_clicked(out_ok) is None
+        assert out_ok.read_bytes() == ok_bytes
+        assert panel.last_error is not None and panel.last_qc is None and panel.qc_rows() == []
+        assert panel.on_inspect_clicked() is None
+        assert panel.last_error is not None and panel.last_qc is None and panel.qc_rows() == []
+
+
+def test_r246r2_p2_3_pure_posix_path_backslashes_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AUDIT-V246R2 P2-3: PurePosixPath containing Windows backslashes MUST fail closed on POSIX."""
+    if os.name == "nt":
+        pytest.skip("POSIX-only backslash rejection check")
+    cwd_dir = tmp_path / "pure_posix_cwd"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    bv, bf = _analytic_box(20.0, 20.0, 20.0)
+    step = MeshIOStep()
+    for ext in SUPPORTED_FORMATS:
+        bad_pp = PurePosixPath(rf"C:\Windows\out_pure{ext}")
+        with pytest.raises(MeshIOError, match="backslashes"):
+            write_mesh(bad_pp, bv, bf)
+        with pytest.raises(MeshIOStepError):
+            step.export_mesh(bv, bf, bad_pp)
+    assert list(cwd_dir.iterdir()) == []

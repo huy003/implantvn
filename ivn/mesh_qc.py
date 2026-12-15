@@ -270,33 +270,51 @@ def summarize_mesh_qc(
                 backend=self_intersection_backend,
                 return_pairs=True,
             )
-        except (ValueError, TypeError, RuntimeError) as exc:
+        except MeshError:
+            raise
+        except Exception as exc:
             raise MeshError(f"Lỗi backend kiểm tra tự giao: {exc}") from exc
 
-        if not isinstance(res, tuple) or len(res) < 2:
-            raise MeshError("Backend kiểm tra tự giao trả dữ liệu không hợp lệ")
+        if not isinstance(res, tuple) or len(res) < 3 or res[2] is None:
+            raise MeshError("Backend kiểm tra tự giao phải trả đủ (count, coplanar, pairs)")
         hits_raw = res[0]
         if isinstance(hits_raw, bool) or not isinstance(hits_raw, (int, np.integer)):
             raise MeshError(f"Số cặp tự giao không hợp lệ từ backend: {hits_raw!r}")
         si_count = int(hits_raw)
         if si_count < 0:
             raise MeshError(f"Số cặp tự giao âm không hợp lệ từ backend: {si_count}")
-        if len(res) >= 3 and res[2] is not None:
-            try:
-                pairs_arr = np.asarray(res[2], dtype=np.int64)
-            except (ValueError, TypeError) as exc:
-                raise MeshError(f"Mảng chỉ số cặp tự giao không hợp lệ: {exc}") from exc
-            if pairs_arr.size == 0:
-                si_pairs = []
-            elif pairs_arr.ndim == 2 and pairs_arr.shape[1] == 2:
-                si_pairs = [
-                    [a, b]
-                    for a, b in sorted({(min(int(p[0]), int(p[1])), max(int(p[0]), int(p[1]))) for p in pairs_arr})
-                ]
-            else:
-                raise MeshError(f"Mảng cặp tự giao phải có shape (K, 2), nhận {pairs_arr.shape}")
+
+        try:
+            raw_pairs = np.asarray(res[2])
+        except Exception as exc:
+            raise MeshError(f"Mảng chỉ số cặp tự giao không hợp lệ: {exc}") from exc
+
+        n_faces_total = int(len(f))
+        if raw_pairs.size == 0:
+            if raw_pairs.ndim not in (1, 2) or (raw_pairs.ndim == 2 and raw_pairs.shape[1] != 2):
+                raise MeshError(f"Mảng cặp tự giao rỗng sai shape: {raw_pairs.shape}")
+            si_pairs = []
         else:
-            si_pairs = [] if si_count == 0 else None
+            if raw_pairs.ndim != 2 or raw_pairs.shape[1] != 2:
+                raise MeshError(f"Mảng cặp tự giao phải có shape (K, 2), nhận {raw_pairs.shape}")
+            if raw_pairs.dtype == bool or raw_pairs.dtype.kind not in "iu":
+                raise MeshError(f"Mảng chỉ số cặp tự giao phải là số nguyên, nhận dtype={raw_pairs.dtype}")
+            pairs_i64 = np.asarray(raw_pairs, dtype=np.int64)
+            if int(pairs_i64.min()) < 0 or int(pairs_i64.max()) >= n_faces_total:
+                raise MeshError("Chỉ số mặt trong cặp tự giao nằm ngoài phạm vi số mặt")
+            if bool(np.any(pairs_i64[:, 0] == pairs_i64[:, 1])):
+                raise MeshError("Cặp tự giao không hợp lệ (hai chỉ số mặt trùng nhau)")
+            canonical_set = {
+                (min(int(p[0]), int(p[1])), max(int(p[0]), int(p[1]))) for p in pairs_i64
+            }
+            if len(canonical_set) != len(pairs_i64):
+                raise MeshError("Mảng cặp tự giao chứa phần tử trùng lặp")
+            si_pairs = [[a, b] for a, b in sorted(canonical_set)]
+
+        if len(si_pairs) != si_count:
+            raise MeshError(
+                f"Dữ liệu tự giao mâu thuẫn từ backend: count={si_count} nhưng len(pairs)={len(si_pairs)}"
+            )
 
     units_warning: str | None = None
     try:

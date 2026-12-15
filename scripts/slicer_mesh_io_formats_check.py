@@ -235,7 +235,27 @@ def _run_pythonslicer_backend() -> None:
             raise AssertionError("SI pair swap (0,1)->(2,3) was NOT blocked in PythonSlicer!")
         except MeshIOStepError:
             assert not swap_out.exists()
-        print("[V2-46] PythonSlicer AUDIT-V246R probes PASS | rel_parent_symlink=BLOCKED si_pair_swap=BLOCKED", flush=True)
+
+        # AUDIT-V246R2 PythonSlicer 3.9 probes: Errno 63 long filename, headless select_bundle_mesh, PurePosixPath backslash.
+        from pathlib import PurePosixPath, PureWindowsPath
+
+        long_in = work / ("a" * 256 + ".obj")
+        long_out = work / ("b" * 256 + ".stl")
+        p39 = MeshIOPanel()
+        assert p39.on_import_clicked(long_in) is None and p39.last_error is not None and p39.qc_rows() == []
+        assert p39.on_export_clicked(long_out, vertices_lps=wv0, faces=wf0) is None and p39.last_error is not None
+        if os.name != "nt":
+            for ext in SUPPORTED_FORMATS:
+                try:
+                    write_mesh(PurePosixPath(str(PureWindowsPath(work / f"py39{ext}"))), wv0, wf0)
+                    raise AssertionError(f"PurePosixPath backslash allowed for {ext}")
+                except MeshIOError:
+                    pass
+        print(
+            "[V2-46] PythonSlicer AUDIT-V246R/R2 probes PASS | "
+            "rel_parent_symlink=BLOCKED si_pair_swap=BLOCKED long_errno63=BLOCKED pure_posix_bs=BLOCKED",
+            flush=True,
+        )
 
 
 def _slicer_case(shell, key: str, folder: Path, _manager) -> None:

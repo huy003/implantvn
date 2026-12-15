@@ -108,6 +108,8 @@ class MeshIOPanel:
         self._source_invalidated: bool = False
         self._prefer_last_import: bool = False
         self._disposed: bool = False
+        init_meshes = getattr(getattr(session, "demo_bundle", None), "meshes", None) or []
+        self._selected_bundle_index: Optional[int] = 0 if init_meshes else None
 
         self.last_import: Optional[MeshQCResult] = None
         self.last_export: Optional[MeshExportResult] = None
@@ -270,23 +272,61 @@ class MeshIOPanel:
     def _on_bundle_selection_changed(self, index: int = -1) -> None:
         if self._disposed:
             return
-        if index >= 0:
+        meshes = self._bundle_meshes()
+        if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(meshes):
+            self._selected_bundle_index = int(index)
             self._source_invalidated = False
             self._prefer_last_import = False
+        else:
+            self._selected_bundle_index = None
         self._sync_controls()
 
-    def select_bundle_mesh(self, index: int) -> None:
-        """Chọn tường minh lưới bundle của ca hiện tại và khôi phục quyền xuất/QC."""
+    def _bundle_meshes(self) -> List[Any]:
+        bundle = getattr(self.session, "demo_bundle", None) if self.session is not None else None
+        return list(getattr(bundle, "meshes", None) or [])
+
+    def select_bundle_mesh(self, index: int) -> bool:
+        """Chọn tường minh lưới bundle của ca hiện tại; từ chối chỉ số ngoài biên (không rơi về 0)."""
         if self._disposed:
-            return
+            return False
+        if not self._sync_case_binding(allow_rebind=False):
+            return False
+        meshes = self._bundle_meshes()
+        valid = isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(meshes)
+        if not valid:
+            self._selected_bundle_index = None
+            self._source_invalidated = True
+            self._prefer_last_import = False
+            if self.bundle_mesh_combo is not None:
+                if hasattr(self.bundle_mesh_combo, "blockSignals"):
+                    self.bundle_mesh_combo.blockSignals(True)
+                if hasattr(self.bundle_mesh_combo, "setCurrentIndex"):
+                    self.bundle_mesh_combo.setCurrentIndex(-1)
+                elif hasattr(self.bundle_mesh_combo, "currentIndex"):
+                    try:
+                        self.bundle_mesh_combo.currentIndex = -1
+                    except AttributeError:
+                        pass
+                if hasattr(self.bundle_mesh_combo, "blockSignals"):
+                    self.bundle_mesh_combo.blockSignals(False)
+            self._set_status("CHẶN CHỌN NGUỒN (FAIL-CLOSED): Chỉ số lưới bundle không hợp lệ.", is_error=True)
+            self._sync_controls()
+            return False
+
+        self._selected_bundle_index = int(index)
         if self.bundle_mesh_combo is not None:
+            if hasattr(self.bundle_mesh_combo, "blockSignals"):
+                self.bundle_mesh_combo.blockSignals(True)
             if hasattr(self.bundle_mesh_combo, "setCurrentIndex"):
                 self.bundle_mesh_combo.setCurrentIndex(int(index))
             elif hasattr(self.bundle_mesh_combo, "currentIndex"):
                 self.bundle_mesh_combo.currentIndex = int(index)
+            if hasattr(self.bundle_mesh_combo, "blockSignals"):
+                self.bundle_mesh_combo.blockSignals(False)
         self._source_invalidated = False
         self._prefer_last_import = False
         self._sync_controls()
+        return True
 
     def _set_status(self, message: str, *, is_error: bool = False) -> None:
         safe = sanitize_error_text(message) if is_error else str(message)
@@ -313,6 +353,7 @@ class MeshIOPanel:
         self._source_case_token = None
         self._source_invalidated = True
         self._prefer_last_import = False
+        self._selected_bundle_index = None
         self.step.clear()
         self._populate_qc_table([])
         if self.model_selector is not None and hasattr(self.model_selector, "setCurrentNode"):
@@ -331,6 +372,8 @@ class MeshIOPanel:
                     pass
             if hasattr(self.bundle_mesh_combo, "blockSignals"):
                 self.bundle_mesh_combo.blockSignals(False)
+        if self.import_path_edit is not None:
+            self.import_path_edit.clear()
         if self.export_path_edit is not None:
             self.export_path_edit.clear()
 
@@ -351,6 +394,7 @@ class MeshIOPanel:
         self._source_case_token = None
         self._source_invalidated = False
         self._prefer_last_import = False
+        self._selected_bundle_index = None
         self.step.clear()
         self._populate_qc_table([])
         if self.model_selector is not None and hasattr(self.model_selector, "setCurrentNode"):
@@ -423,8 +467,7 @@ class MeshIOPanel:
             self.import_button.setEnabled(can_import)
 
     def _selected_bundle_mesh(self) -> Optional[Any]:
-        bundle = getattr(self.session, "demo_bundle", None) if self.session is not None else None
-        meshes = getattr(bundle, "meshes", None) or []
+        meshes = self._bundle_meshes()
         if not meshes:
             return None
         if self.bundle_mesh_combo is not None:
@@ -432,7 +475,10 @@ class MeshIOPanel:
             if 0 <= idx < len(meshes):
                 return meshes[idx]
             return None
-        return meshes[0]
+        idx_opt = self._selected_bundle_index
+        if idx_opt is not None and 0 <= idx_opt < len(meshes):
+            return meshes[idx_opt]
+        return None
 
     def _resolve_active_source(self) -> Tuple[Any, Any, str]:
         """Trả ``(vertices_lps, faces, internal_source_name)`` gắn đúng ca hiện tại; fail-closed nếu vô hiệu."""
@@ -516,7 +562,7 @@ class MeshIOPanel:
                     self.model_selector.blockSignals(True)
                     self.model_selector.setCurrentNode(node)
                     self.model_selector.blockSignals(False)
-        except (MeshIOStepError, ValueError, TypeError, RuntimeError) as exc:
+        except Exception as exc:
             self._clear_after_failed_import()
             self._set_status(f"CHẶN NHẬP (FAIL-CLOSED): {exc}", is_error=True)
             self._sync_controls()
@@ -559,7 +605,7 @@ class MeshIOPanel:
                 strict=self.strict_mode,
                 check_self_intersections=self.check_self_intersections,
             )
-        except (MeshIOStepError, ValueError, TypeError, RuntimeError) as exc:
+        except Exception as exc:
             self._clear_stale_qc_on_error()
             self._set_status(f"CHẶN QC (FAIL-CLOSED): {exc}", is_error=True)
             self._sync_controls()
@@ -614,7 +660,7 @@ class MeshIOPanel:
                 verify_roundtrip=True,
                 check_self_intersections=self.check_self_intersections,
             )
-        except (MeshIOStepError, ValueError, TypeError, RuntimeError) as exc:
+        except Exception as exc:
             self._clear_stale_qc_on_error()
             self._set_status(f"CHẶN XUẤT (FAIL-CLOSED): {exc}", is_error=True)
             self._sync_controls()
@@ -667,20 +713,25 @@ class MeshIOPanel:
         has_case = self._sync_case_binding(allow_rebind=True)
         if not has_case:
             return
+        meshes = self._bundle_meshes()
         if self.bundle_mesh_combo is None:
+            if not meshes:
+                self._selected_bundle_index = None
+            elif self._selected_bundle_index is None or not (0 <= self._selected_bundle_index < len(meshes)):
+                self._selected_bundle_index = 0
             self._sync_controls()
             return
         prev_text = self.bundle_mesh_combo.currentText if self.bundle_mesh_combo.count else ""
         self.bundle_mesh_combo.blockSignals(True)
         self.bundle_mesh_combo.clear()
-        bundle = getattr(self.session, "demo_bundle", None) if self.session is not None else None
-        meshes = getattr(bundle, "meshes", None) or []
         for mesh in meshes:
             self.bundle_mesh_combo.addItem(str(mesh.name))
         if prev_text:
             idx = self.bundle_mesh_combo.findText(prev_text)
             if idx >= 0:
                 self.bundle_mesh_combo.setCurrentIndex(idx)
+        cur_idx = int(self.bundle_mesh_combo.currentIndex)
+        self._selected_bundle_index = cur_idx if 0 <= cur_idx < len(meshes) else None
         self.bundle_mesh_combo.blockSignals(False)
         self._sync_controls()
 

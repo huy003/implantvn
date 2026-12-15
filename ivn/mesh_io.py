@@ -119,15 +119,24 @@ def _normalize_path(path: str | os.PathLike[str] | PurePath) -> Path:
         if not path.strip():
             raise MeshIOError("Mesh file path must not be empty")
         resolved = Path(path)
-        if os.name != "nt" and "\\" in path and not resolved.exists():
+        try:
+            exists_now = resolved.exists()
+        except OSError as exc:
+            raise MeshIOError(f"Invalid or inaccessible mesh path: {exc}") from exc
+        if os.name != "nt" and "\\" in path and not exists_now:
             resolved = Path(PureWindowsPath(path).as_posix())
     else:
         raise MeshIOError(f"Unsupported path type: {type(path).__name__}")
 
-    if not resolved.exists():
-        raise MeshIOError(f"Mesh file not found: {resolved}")
-    if not resolved.is_file():
-        raise MeshIOError(f"Mesh path is not a regular file: {resolved}")
+    try:
+        if not resolved.exists():
+            raise MeshIOError(f"Mesh file not found: {resolved}")
+        if not resolved.is_file():
+            raise MeshIOError(f"Mesh path is not a regular file: {resolved}")
+    except MeshIOError:
+        raise
+    except OSError as exc:
+        raise MeshIOError(f"Invalid or inaccessible mesh path: {exc}") from exc
     return resolved
 
 
@@ -138,24 +147,29 @@ def _is_macos_root_alias(parent: Path) -> bool:
 
 def _assert_safe_output_target(resolved: Path) -> None:
     """Fail closed if the destination path or any user parent (relative or absolute) is a symlink."""
-    if resolved.is_symlink():
-        raise MeshIOError("Mesh output path must not be a symbolic link")
-    for parent in resolved.parents:
-        if parent == Path(".") or parent == Path(".."):
-            continue
-        if not _is_macos_root_alias(parent) and parent.is_symlink():
-            raise MeshIOError("Mesh output parent directory must not be a symbolic link")
-    if not resolved.is_absolute():
-        anchored = Path.cwd() / resolved
-        if anchored.is_symlink():
+    try:
+        if resolved.is_symlink():
             raise MeshIOError("Mesh output path must not be a symbolic link")
-        for parent in anchored.parents:
+        for parent in resolved.parents:
+            if parent == Path(".") or parent == Path(".."):
+                continue
             if not _is_macos_root_alias(parent) and parent.is_symlink():
                 raise MeshIOError("Mesh output parent directory must not be a symbolic link")
-    if resolved.exists() and not resolved.is_file():
-        raise MeshIOError("Mesh output path is not a regular file")
-    if not resolved.parent.exists() or not resolved.parent.is_dir():
-        raise MeshIOError("Mesh output parent directory does not exist")
+        if not resolved.is_absolute():
+            anchored = Path.cwd() / resolved
+            if anchored.is_symlink():
+                raise MeshIOError("Mesh output path must not be a symbolic link")
+            for parent in anchored.parents:
+                if not _is_macos_root_alias(parent) and parent.is_symlink():
+                    raise MeshIOError("Mesh output parent directory must not be a symbolic link")
+        if resolved.exists() and not resolved.is_file():
+            raise MeshIOError("Mesh output path is not a regular file")
+        if not resolved.parent.exists() or not resolved.parent.is_dir():
+            raise MeshIOError("Mesh output parent directory does not exist")
+    except MeshIOError:
+        raise
+    except OSError as exc:
+        raise MeshIOError(f"Invalid or inaccessible output mesh path: {exc}") from exc
 
 
 def _reject_posix_backslashes(raw: str) -> None:
@@ -170,9 +184,9 @@ def _normalize_output_path(
 ) -> Path:
     """Normalize and validate an output mesh path before writing.
 
-    Rejects empty strings, raw Windows-backslash strings (including wrapped in ``Path(...)``)
-    on POSIX, symlinks on target or any relative/absolute user parent directory, directories,
-    missing parent directories, and unsupported extensions.
+    Rejects empty strings, raw Windows-backslash strings (including wrapped in ``Path(...)``
+    or ``PurePosixPath(...)``) on POSIX, symlinks on target or any relative/absolute user
+    parent directory, directories, missing parent directories, and unsupported extensions.
     """
     if isinstance(path, Path):
         raw_p = str(path)
@@ -181,7 +195,10 @@ def _normalize_output_path(
         _reject_posix_backslashes(raw_p)
         resolved = path
     elif isinstance(path, PurePath):
-        resolved = Path(str(path)) if os.name == "nt" else Path(path.as_posix())
+        raw_pure = str(path)
+        if not raw_pure.strip():
+            raise MeshIOError("Mesh output path must not be empty")
+        resolved = Path(raw_pure) if os.name == "nt" else Path(path.as_posix())
     elif isinstance(path, os.PathLike):
         raw_os = os.fspath(path)
         if not isinstance(raw_os, str) or not raw_os.strip():
@@ -195,6 +212,8 @@ def _normalize_output_path(
         resolved = Path(path)
     else:
         raise MeshIOError(f"Unsupported output path type: {type(path).__name__}")
+
+    _reject_posix_backslashes(str(resolved))
 
     if require_supported_ext:
         ext = resolved.suffix.lower()
