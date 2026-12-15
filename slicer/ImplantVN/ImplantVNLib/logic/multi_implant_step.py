@@ -209,6 +209,8 @@ class AssessmentRequest:
             path = check_common_insertion_path(sites, **args, min_surface_distance_mm=limits.min_surface_distance_mm,
                                                max_axis_angle_deg=limits.max_axis_angle_deg,
                                                min_sleeve_gap_mm=limits.min_sleeve_gap_mm)
+            if cancel.is_set():
+                raise CancelledError()
             distances = planner._site_clearances(sites, path.jaw, review, self.volume, self.masks, limits)
             result = planner.MultiImplantAssessment(path, tuple(distances), None)
         else:
@@ -223,11 +225,16 @@ class AssessmentRequest:
         return result
 
 
+# An EDT already in native code can outlive its panel. Keep the single worker
+# across panel lifetimes so reopening never overlaps it or waits on the Qt thread.
+_ASSESSMENTS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="multi-implant")
+
+
 class MultiImplantStep:
-    """Only the owner thread may take a result. Never queue two simultaneous volume EDTs."""
+    """Owner-thread state. Each submission has its own cancellation event."""
 
     def __init__(self):
-        self._pool = ThreadPoolExecutor(max_workers=1)
+        self._disposed = False
         self._cancel = Event()
         self.future = None
         self.result = None
@@ -239,9 +246,11 @@ class MultiImplantStep:
         self.future = self.result = None
 
     def start(self, request):
+        if self._disposed:
+            raise RuntimeError("Ngăn đa trụ đã đóng")
         self.invalidate()
         self._cancel = Event()
-        self.future = self._pool.submit(request.evaluate, self._cancel)
+        self.future = _ASSESSMENTS.submit(request.evaluate, self._cancel)
 
     def collect(self):
         job = self.future
@@ -253,8 +262,8 @@ class MultiImplantStep:
         return self.result
 
     def dispose(self):
+        self._disposed = True
         self.invalidate()
-        self._pool.shutdown(wait=False)
 
 
 def describe(result):
