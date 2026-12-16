@@ -313,6 +313,17 @@ _BASE_DICOM_FORBIDDEN_TAGS: FrozenSet[str] = frozenset(
         "StudyInstanceUID",
         "SeriesInstanceUID",
         "SOPInstanceUID",
+        "FrameOfReferenceUID",
+        "RequestedProcedureID",
+        "RequestedProcedureDescription",
+        "RequestedProcedureComments",
+        "AdmissionID",
+        "IssuerOfAdmissionID",
+        "AttendingPhysicianName",
+        "PersonName",
+        "MedicalRecordNumber",
+        "ScheduledProcedureStepID",
+        "PerformedProcedureStepID",
     }
 )
 
@@ -356,6 +367,9 @@ def _compile_dicom_tag_patterns(tags: Iterable[str]) -> Tuple[Tuple[re.Pattern[s
 
 
 _DICOM_TAG_SEP_RES, _DICOM_TAG_CAMEL_RES = _compile_dicom_tag_patterns(DICOM_PS315_FORBIDDEN_TAGS)
+_DICOM_TAG_COMPACT_LOW: Tuple[str, ...] = tuple(
+    sorted({t.lower() for t in DICOM_PS315_FORBIDDEN_TAGS if len(t) >= 7})
+)
 _DICOM_RAW_GROUP_TAG_RE = re.compile(r"\(\s*00(?:08|10)\s*,\s*[0-9a-fA-F]{4}\s*\)")
 
 _CONFUSABLE_MAP = str.maketrans(
@@ -424,15 +438,25 @@ _DASH_MAP = {
 }
 
 _FORBIDDEN_CHAR_CATEGORIES: FrozenSet[str] = frozenset(
-    {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"}
+    {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Me", "Mc"}
 )
+_STRIP_MARK_CATEGORIES: FrozenSet[str] = frozenset({"Mn", "Me", "Mc", "Cf"})
 
 _PHI_ACRONYM_LOW_RE = re.compile(
-    r"(?<![a-z])(?:patients?|mrn|dob|ssn|cccd|cmnd|sdt|bn)(?![a-z])",
+    r"(?<![a-z])(?:"
+    r"patients?|mrn|dob|ssn|cccd|cmnd|sdt|bn"
+    r"|d[\s_.,:;|/-]*o[\s_.,:;|/-]*b"
+    r"|m[\s_.,:;|/-]*r[\s_.,:;|/-]*n"
+    r"|s[\s_.,:;|/-]*s[\s_.,:;|/-]*n"
+    r"|s[\s_.,:;|/-]*d[\s_.,:;|/-]*t"
+    r")(?![a-z])",
     re.IGNORECASE,
 )
 _PHI_ACRONYM_CAMEL_RE = re.compile(
     r"(?<=[a-z0-9])(?:Patients?|MRN|Mrn|DOB|Dob|SSN|Ssn|CCCD|Cccd|CMND|Cmnd|SDT|Sdt)(?![a-z])"
+)
+_PHI_UPPER_EMBEDDED_RE = re.compile(
+    r"(?:MRN|DOB|SSN|CCCD|CMND|SDT)(?=[0-9_.,:;|/-]|$)"
 )
 _PHI_VI_PHRASE_LOW_RE = re.compile(
     r"(?<![a-z])(?:"
@@ -478,7 +502,8 @@ _PHI_DATE_RES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])[-._/](?:0?[1-9]|1[0-2])[-._/](?:19|20)\d{2}(?!\d)"),
     re.compile(r"(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)"),
 )
-_PHI_STRIP_DIGIT_SEPS_RE = re.compile(r"[\s_.:;|()-]+")
+_PHI_STRIP_DIGIT_SEPS_RE = re.compile(r"[\s_,.:;|()-]+")
+_PHI_COMPACT_SEP_RE = re.compile(r"[\s_,.:;|/-]+")
 _PHI_NINE_PLUS_DIGITS_RE = re.compile(r"\d{9,}")
 _PHI_INTL_PHONE_RE = re.compile(r"\+\d{8,15}")
 
@@ -486,7 +511,17 @@ _PHI_INTL_PHONE_RE = re.compile(r"\+\d{8,15}")
 _F06_LOW_RES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![a-z])h[\s_.:;|/-]*u(?![a-z])", re.IGNORECASE),
     re.compile(r"(?<![a-z])g[\s_.:;|/-]*v(?![a-z])", re.IGNORECASE),
-    re.compile(r"(?<![a-z0-9])d[\s_.:;|/-]?[1-5](?![a-z0-9])", re.IGNORECASE),
+    re.compile(r"h[\s_.:;|/-]*u[\s_.:;|/-]*\d+|\d+[\s_.:;|/-]*h[\s_.:;|/-]*u(?![a-z])", re.IGNORECASE),
+    re.compile(r"g[\s_.:;|/-]*v[\s_.:;|/-]*\d+|\d+[\s_.:;|/-]*g[\s_.:;|/-]*v(?![a-z])", re.IGNORECASE),
+    re.compile(
+        r"(?:hu|gv)[\s_.:-]+(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z])(?:hu|gv)[\s_.:-]*(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?<![a-z0-9])d[\s_,.:;|/-]*[1-5](?![a-z0-9])", re.IGNORECASE),
     re.compile(r"hounsfield", re.IGNORECASE),
     re.compile(r"density", re.IGNORECASE),
     re.compile(r"(?<![a-z])(?:misch|lekholm|zarb)(?![a-z])", re.IGNORECASE),
@@ -505,9 +540,47 @@ _F06_CAMEL_RES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z])hu(?=[A-Z0-9])"),
     re.compile(r"(?<=[a-z0-9])G[\s_.:;|/-]*[Vv](?![a-z])"),
     re.compile(r"(?<![A-Za-z])gv(?=[A-Z0-9])"),
-    re.compile(r"(?<=[a-z])D[\s_.:;|/-]?[1-5](?![A-Za-z0-9])"),
+    re.compile(
+        r"(?:HU|GV)(?:(?=[_.,:;|/=-]|$|\d)|(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score))"
+    ),
+    re.compile(r"(?<=[a-z])D[\s_.:;|/-]*[1-5](?![A-Za-z0-9])"),
+    re.compile(r"(?<=[A-Z])d[\s_.:;|/-]*[1-5](?![A-Za-z0-9])"),
     re.compile(r"(?<=[a-z0-9])(?:Misch|Lekholm|Zarb)(?![a-z])"),
 )
+_F06_COMPACT_RE = re.compile(
+    r"(?:hounsfield|density|matdoxuong|gr[ae]yval|hu\d+|\d+hu(?![a-z])|gv\d+|\d+gv(?![a-z]))",
+    re.IGNORECASE,
+)
+_F06_D_ATTACHED_RE = re.compile(r"([A-Za-z]+)([Dd][1-5])(?=$|[\W_])")
+_QC_CLEAN_D_WORDS: FrozenSet[str] = frozenset(
+    {
+        "id", "uid", "fid", "cid", "mid", "pid", "rid", "sid", "tid", "bid", "oid", "vid", "wid",
+        "cad", "quad", "mand", "grid", "mod", "std", "med", "rad", "end", "bed", "rod", "pod",
+        "pad", "lid", "head", "band", "hand", "land", "load", "lead", "read", "seed", "feed",
+        "guided", "drilled", "planned", "verified", "aligned", "merged", "closed", "fixed",
+        "fitted", "loaded", "saved", "milled", "printed", "seated", "placed", "scanned",
+        "trimmed", "cropped", "clipped", "rotated", "shifted", "scaled", "indexed", "ordered",
+        "sorted", "paired", "linked", "mapped", "locked", "signed", "staged", "tested",
+        "checked", "audited", "blocked", "passed", "failed", "nested", "marked",
+    }
+)
+
+
+def _has_embedded_d_class(text: str) -> bool:
+    for m in _F06_D_ATTACHED_RE.finditer(text):
+        word_with_d = (m.group(1) + "d").lower()
+        if word_with_d in _QC_CLEAN_D_WORDS or any(
+            word_with_d.endswith(sfx)
+            for sfx in (
+                "guided", "drilled", "planned", "verified", "aligned", "merged",
+                "closed", "fixed", "fitted", "loaded", "milled", "printed", "seated",
+                "placed", "scanned", "indexed", "checked", "audited",
+                "_id", "quad", "mand", "grid", "cad",
+            )
+        ):
+            continue
+        return True
+    return False
 
 _FORBIDDEN_SPECIAL_TOKEN_RE = re.compile(
     r"(?<![a-z0-9])(?:nan|inf|infinity|l7)(?![a-z0-9])",
@@ -520,10 +593,12 @@ def _detect_phi_or_f06_violation(text: str, *, allow_prose_slash: bool = False) 
     mapped = text.translate(_CONFUSABLE_MAP).translate(_DASH_MAP)
     nfkc = unicodedata.normalize("NFKC", mapped).translate(_DASH_MAP)
     nfd = unicodedata.normalize("NFD", nfkc).replace("đ", "d").replace("Đ", "D")
-    ascii_folded = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    ascii_folded = "".join(ch for ch in nfd if unicodedata.category(ch) not in _STRIP_MARK_CATEGORIES)
     ascii_low = ascii_folded.lower()
+    compact_folded = _PHI_COMPACT_SEP_RE.sub("", ascii_folded)
+    compact_low = compact_folded.lower()
 
-    # 1. DICOM PS3.15 forbidden identifier tags
+    # 1. DICOM PS3.15 forbidden identifier tags (direct, separated, and separator-stripped compact)
     if _DICOM_RAW_GROUP_TAG_RE.search(ascii_folded):
         return "dicom_ps315_tag"
     for rx in _DICOM_TAG_SEP_RES:
@@ -532,11 +607,15 @@ def _detect_phi_or_f06_violation(text: str, *, allow_prose_slash: bool = False) 
     for rx in _DICOM_TAG_CAMEL_RES:
         if rx.search(ascii_folded):
             return "dicom_ps315_tag"
+    if any(tok in compact_low for tok in _DICOM_TAG_COMPACT_LOW):
+        return "dicom_ps315_tag"
 
     # 2. PHI acronyms, Vietnamese NFD/NFC patient markers, paths, emails, dates, >=9 digits
     if (
         _PHI_ACRONYM_LOW_RE.search(ascii_low)
         or _PHI_ACRONYM_CAMEL_RE.search(ascii_folded)
+        or _PHI_UPPER_EMBEDDED_RE.search(ascii_folded)
+        or _PHI_UPPER_EMBEDDED_RE.search(compact_folded)
         or _PHI_VI_PHRASE_LOW_RE.search(ascii_low)
         or _PHI_VI_CAMEL_RE.search(ascii_folded)
     ):
@@ -549,7 +628,7 @@ def _detect_phi_or_f06_violation(text: str, *, allow_prose_slash: bool = False) 
     for rx in _PHI_DATE_RES:
         if rx.search(nfkc):
             return "date_phi"
-    stripped_digits = _PHI_STRIP_DIGIT_SEPS_RE.sub("", nfkc)
+    stripped_digits = _PHI_STRIP_DIGIT_SEPS_RE.sub("", ascii_folded)
     if _PHI_NINE_PLUS_DIGITS_RE.search(stripped_digits) or _PHI_INTL_PHONE_RE.search(stripped_digits):
         return "digit_identifier"
 
@@ -560,6 +639,8 @@ def _detect_phi_or_f06_violation(text: str, *, allow_prose_slash: bool = False) 
     for rx in _F06_CAMEL_RES:
         if rx.search(ascii_folded):
             return "f06_quantitative_density"
+    if _F06_COMPACT_RE.search(compact_low) or _has_embedded_d_class(ascii_folded):
+        return "f06_quantitative_density"
     try:
         from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 
@@ -1519,6 +1600,8 @@ def build_case_qc_dashboard_state(
     drilling_sequence_provider: Any = _UNSET,
 ) -> CaseQcDashboardState:
     """Build a verified, PHI-free 7-domain ``CaseQcDashboardState`` without mutating ``ReviewGraph``."""
+    if actor is not None:
+        actor = validate_qc_label(actor, field_name="actor", max_len=128)
     if domain_cards is not None:
         if type(domain_cards) is not dict and type(domain_cards) is not MappingProxyType:
             raise CaseQcDashboardError("domain_cards phải là dict thuần.")

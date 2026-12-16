@@ -976,9 +976,10 @@ def test_15_py39_ast_and_subprocess_cli_and_real_bundles_when_available() -> Non
                 continue
             bundle = load_real_bundle(cdir)
             sess = ShellSession(pathway=bundle.pathway)
-            sess.attach_demo_bundle(bundle)
+            sess.load_demo_bundle(bundle)
             st = qcd.build_case_qc_dashboard_state(sess, actor="BAC-SI-TAI-MAY")
             st.validate()
+            assert st.overall_status == "BLOCKED"
             assert st.case_label == expected_label
             assert st.pathway_label_vi == expected_jaw
             assert st.intensity_mode == "GV_UNCALIBRATED"
@@ -1064,3 +1065,144 @@ def test_16_real_backend_diagnostic_summaries_integrate_and_block_nested_phi() -
         assert "secret_doc" not in str(exc_p.value)
         assert "LE VAN C" not in str(exc_p.value)
         assert "850 HU" not in str(exc_p.value)
+
+
+# =============================================================================
+# 17. V2-106 R2 · AUDIT-V2106 Closure Tests (P1-1, P1-2, P1-3, P2-1)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("bad_label", "secret_tokens"),
+    [
+        ("RequestedProcedureID-Q7", ("RequestedProcedureID", "Q7")),
+        ("AdmissionID-Q7", ("AdmissionID", "Q7")),
+        ("D.O.B", ("D.O.B",)),
+        ("SITEMRN88991", ("SITEMRN88991", "88991")),
+        ("1,2,3,4,5,6,7,8,9", ("1,2,3,4,5,6,7,8,9",)),
+        ("P\u20ddatientName", ("atientName",)),
+        ("H\u20ddU_850", ("850",)),
+        ("D\u20dd2", ("D\u20dd2",)),
+        ("12345\u20dd6789", ("12345", "6789")),
+        ("P\u0903atientBirthDate", ("atientBirthDate",)),
+        ("HUvalue850", ("HUvalue850", "850")),
+        ("SITEhu_850", ("SITEhu_850", "850")),
+        ("D__2", ("D__2",)),
+        ("d.e.n.s.i.t.y", ("d.e.n.s.i.t.y",)),
+        ("SITEd2", ("SITEd2",)),
+        ("SITED2", ("SITED2",)),
+        ("GVvalue850", ("GVvalue850", "850")),
+        ("HUmean", ("HUmean",)),
+        ("GVraw", ("GVraw",)),
+        ("SITEHU_CAL", ("SITEHU_CAL",)),
+        ("mật độ xương", ("xương",)),
+        ("mat_do_xuong", ("mat_do_xuong",)),
+    ],
+)
+def test_17_r2_p1_1_all_15_phi_dicom_f06_bypasses_blocked_zero_echo(
+    bad_label: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    with pytest.raises(qcd.CaseQcDashboardError) as exc:
+        qcd.validate_qc_label(bad_label, field_name="case_label")
+    msg = str(exc.value)
+    for tok in secret_tokens:
+        assert tok not in msg
+
+
+def test_18_r2_p1_1_clean_dental_and_vietnamese_labels_preserved() -> None:
+    for clean in (
+        "QUAD_1",
+        "Hàm dưới",
+        "Hàm trên",
+        "IMP-46",
+        "huấn_luyện_mô_hình",
+        "thu_nghiem_1",
+        "mand_1",
+        "GUIDED2",
+        "ID_1",
+        "CAD_2",
+        "SITE_ID_4",
+        "BAC-SI-TAI-MAY",
+    ):
+        assert qcd.validate_qc_label(clean, field_name="case_label") == clean
+
+
+def test_19_r2_p1_2_actor_validated_unconditionally_even_with_override() -> None:
+    for bad_actor, secret in (
+        ("PatientName=NguyenVanA", "NguyenVanA"),
+        ("SITEhu_850", "850"),
+        ("actor\u202eSECRET", "SECRET"),
+        ("RequestedProcedureID-Q7", "RequestedProcedureID"),
+    ):
+        with pytest.raises(qcd.CaseQcDashboardError) as exc_plain:
+            qcd.build_case_qc_dashboard_state(None, actor=bad_actor)
+        assert secret not in str(exc_plain.value)
+
+        override_card = qcd._make_card(
+            "export_governance",
+            status="PASS",
+            reason_codes=("READY_VERIFIED",),
+            checked_count=1,
+            passed_count=1,
+        )
+        with pytest.raises(qcd.CaseQcDashboardError) as exc_ov:
+            qcd.build_case_qc_dashboard_state(
+                None,
+                domain_cards={"export_governance": override_card},
+                actor=bad_actor,
+            )
+        assert secret not in str(exc_ov.value)
+
+
+def test_20_r2_p2_1_hardware_unrounded_thresholds_evil_float_and_tier_reason_codes() -> None:
+    # Unrounded raw float comparisons: sub-spec values MUST NOT round up to passing tiers!
+    r_ram = win_pkg.classify_hardware_tier(ram_gb=14.996, vram_gb=8.0, has_cuda=True, free_disk_gb=100.0)
+    assert r_ram.tier == "UNDER_SPEC"
+    assert r_ram.meets_minimum_spec is False
+    assert r_ram.ram_gb == pytest.approx(14.996, abs=1e-12)
+    assert r_ram.reason_codes == ("INSUFFICIENT_RAM",)
+
+    r_vram = win_pkg.classify_hardware_tier(ram_gb=32.0, vram_gb=5.996, has_cuda=True, free_disk_gb=100.0)
+    assert r_vram.tier == "CPU_CHAIRSIDE"
+    assert r_vram.gpu_accelerated is False
+    assert r_vram.vram_gb == pytest.approx(5.996, abs=1e-12)
+    assert r_vram.reason_codes == ("VRAM_BELOW_GPU_TIER_CPU_FALLBACK",)
+
+    r_disk = win_pkg.classify_hardware_tier(ram_gb=32.0, vram_gb=8.0, has_cuda=True, free_disk_gb=9.996)
+    assert r_disk.tier == "UNDER_SPEC"
+    assert r_disk.meets_minimum_spec is False
+    assert r_disk.free_disk_gb == pytest.approx(9.996, abs=1e-12)
+    assert r_disk.reason_codes == ("INSUFFICIENT_FREE_DISK",)
+
+    # EvilFloat / EvilInt subclasses MUST fail closed!
+    class _EvilFloat(float):
+        pass
+
+    class _EvilInt(int):
+        pass
+
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.classify_hardware_tier(ram_gb=_EvilFloat(32.0), vram_gb=8.0, has_cuda=True, free_disk_gb=100.0)
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.classify_hardware_tier(ram_gb=32.0, vram_gb=_EvilFloat(8.0), has_cuda=True, free_disk_gb=100.0)
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.classify_hardware_tier(ram_gb=32.0, vram_gb=8.0, has_cuda=True, free_disk_gb=_EvilInt(100))
+
+    # Tier-specific reason-code subset enforcement in HardwareTierResult.validate()
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "UNDER_SPEC", 32.0, 8.0, True, 100.0, False, False, ("GPU_CUDA_READY",)
+        )
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "UNDER_SPEC", 32.0, 8.0, True, 100.0, False, False, ("INSUFFICIENT_RAM",)
+        )
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "GPU_ACCELERATED", 32.0, 8.0, True, 100.0, True, True, ("CPU_CHAIRSIDE_READY",)
+        )
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "CPU_CHAIRSIDE", 32.0, 0.0, False, 100.0, True, False, ("GPU_CUDA_READY",)
+        )

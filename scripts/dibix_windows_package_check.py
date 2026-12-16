@@ -49,6 +49,22 @@ ALLOWED_HARDWARE_REASON_CODES: FrozenSet[str] = frozenset(
         "DISK_UNAVAILABLE",
     }
 )
+_GPU_REASON_CODES: FrozenSet[str] = frozenset({"GPU_CUDA_READY"})
+_CPU_REASON_CODES: FrozenSet[str] = frozenset(
+    {
+        "CPU_CHAIRSIDE_READY",
+        "CUDA_UNAVAILABLE_CPU_FALLBACK",
+        "VRAM_BELOW_GPU_TIER_CPU_FALLBACK",
+    }
+)
+_UNDER_SPEC_REASON_CODES: FrozenSet[str] = frozenset(
+    {
+        "INSUFFICIENT_RAM",
+        "INSUFFICIENT_FREE_DISK",
+        "RAM_UNAVAILABLE",
+        "DISK_UNAVAILABLE",
+    }
+)
 
 REQUIRED_LAUNCHER_FILES: Tuple[str, ...] = (
     "scripts/Launch_DIBIX_Studio.bat",
@@ -127,21 +143,23 @@ def _strict_nonneg_float(value: Any, *, field_name: str, allow_none: bool = Fals
         raise PackageCheckError(f"Thiếu thông số phần cứng bắt buộc: {field_name}")
     if isinstance(value, bool) or type(value).__name__ == "bool_":
         raise PackageCheckError(f"Thông số '{field_name}' không chấp nhận kiểu bool.")
-    if not isinstance(value, (int, float)):
+    if type(value) in (int, float):
+        raw_num: Any = value
+    else:
         cls_mod = getattr(type(value), "__module__", "")
         if cls_mod.startswith("numpy") and hasattr(value, "item"):
-            value = value.item()
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise PackageCheckError(f"Thông số '{field_name}' phải là số thực hữu hạn.")
+            raw_num = value.item()
+            if type(raw_num) not in (int, float):
+                raise PackageCheckError(f"Thông số '{field_name}' phải là số thực thuần hữu hạn.")
         else:
-            raise PackageCheckError(f"Thông số '{field_name}' phải là số thực hữu hạn.")
+            raise PackageCheckError(f"Thông số '{field_name}' phải là số thực thuần hữu hạn (từ chối lớp con).")
     try:
-        num = float(value)
+        num = float(raw_num)
     except (TypeError, ValueError, OverflowError) as exc:
         raise PackageCheckError(f"Thông số '{field_name}' vượt phạm vi số thực hữu hạn.") from exc
     if not math.isfinite(num) or num < 0.0:
         raise PackageCheckError(f"Thông số '{field_name}' phải hữu hạn và >= 0.")
-    return round(num, 2)
+    return num
 
 
 @dataclass(frozen=True)
@@ -190,6 +208,9 @@ class HardwareTierResult:
             if type(rc) is not str or rc not in ALLOWED_HARDWARE_REASON_CODES:
                 raise PackageCheckError("reason_codes chứa mã ngoài danh mục phần cứng đóng.")
 
+        rc_set = set(self.reason_codes)
+        if len(rc_set) != len(self.reason_codes):
+            raise PackageCheckError("reason_codes không được chứa mã trùng lặp.")
         if self.tier == "GPU_ACCELERATED":
             if (
                 not self.has_cuda
@@ -200,8 +221,9 @@ class HardwareTierResult:
                 or self.free_disk_gb < MIN_CHAIRSIDE_FREE_DISK_GB
                 or not self.meets_minimum_spec
                 or not self.gpu_accelerated
+                or rc_set != _GPU_REASON_CODES
             ):
-                raise PackageCheckError("Không được gán GPU_ACCELERATED khi thiếu CUDA/VRAM/RAM/Disk đạt chuẩn.")
+                raise PackageCheckError("Không được gán GPU_ACCELERATED khi thiếu CUDA/VRAM/RAM/Disk hoặc mã lý do sai.")
         elif self.tier == "CPU_CHAIRSIDE":
             if (
                 self.ram_gb is None
@@ -210,11 +232,28 @@ class HardwareTierResult:
                 or self.free_disk_gb < MIN_CHAIRSIDE_FREE_DISK_GB
                 or not self.meets_minimum_spec
                 or self.gpu_accelerated
+                or not rc_set.issubset(_CPU_REASON_CODES)
+                or (self.has_cuda and self.vram_gb >= MIN_GPU_VRAM_GB)
+                or (self.has_cuda and "CUDA_UNAVAILABLE_CPU_FALLBACK" in rc_set)
+                or (not self.has_cuda and "VRAM_BELOW_GPU_TIER_CPU_FALLBACK" in rc_set)
             ):
-                raise PackageCheckError("Cờ CPU_CHAIRSIDE mâu thuẫn với thông số RAM/Disk/GPU.")
+                raise PackageCheckError("Cờ CPU_CHAIRSIDE mâu thuẫn với thông số RAM/Disk/GPU hoặc mã lý do.")
         else:
-            if self.meets_minimum_spec or self.gpu_accelerated:
-                raise PackageCheckError("UNDER_SPEC không được gắn cờ đạt cấu hình tối thiểu hoặc GPU.")
+            ram_missing = self.ram_gb is None
+            ram_low = self.ram_gb is not None and self.ram_gb < MIN_CHAIRSIDE_RAM_GB
+            disk_missing = self.free_disk_gb is None
+            disk_low = self.free_disk_gb is not None and self.free_disk_gb < MIN_CHAIRSIDE_FREE_DISK_GB
+            if (
+                self.meets_minimum_spec
+                or self.gpu_accelerated
+                or not rc_set.issubset(_UNDER_SPEC_REASON_CODES)
+                or not (ram_missing or ram_low or disk_missing or disk_low)
+                or ("RAM_UNAVAILABLE" in rc_set and not ram_missing)
+                or ("INSUFFICIENT_RAM" in rc_set and not ram_low)
+                or ("DISK_UNAVAILABLE" in rc_set and not disk_missing)
+                or ("INSUFFICIENT_FREE_DISK" in rc_set and not disk_low)
+            ):
+                raise PackageCheckError("UNDER_SPEC mâu thuẫn với thông số phần cứng hoặc mã lý do.")
 
 
 _HARDWARE_TIER_FIELDS: FrozenSet[str] = frozenset(f.name for f in dc_fields(HardwareTierResult))
@@ -294,7 +333,7 @@ def _detect_ram_gb() -> Optional[float]:
         import psutil  # type: ignore
 
         total = float(psutil.virtual_memory().total) / float(1024**3)
-        return round(total, 2) if math.isfinite(total) and total > 0.0 else None
+        return total if math.isfinite(total) and total > 0.0 else None
     except Exception:  # noqa: BLE001
         pass
 
@@ -319,7 +358,7 @@ def _detect_ram_gb() -> Optional[float]:
             ms.dwLength = ctypes.sizeof(_MemStatusEx)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):  # type: ignore[attr-defined]
                 total = float(ms.ullTotalPhys) / float(1024**3)
-                return round(total, 2) if math.isfinite(total) and total > 0.0 else None
+                return total if math.isfinite(total) and total > 0.0 else None
         except Exception:  # noqa: BLE001
             return None
 
@@ -327,7 +366,7 @@ def _detect_ram_gb() -> Optional[float]:
         page_size = int(os.sysconf("SC_PAGE_SIZE"))
         phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
         if page_size > 0 and phys_pages > 0:
-            return round((page_size * phys_pages) / float(1024**3), 2)
+            return float(page_size * phys_pages) / float(1024**3)
     except (AttributeError, OSError, ValueError):
         pass
     return None
@@ -337,7 +376,7 @@ def _detect_free_disk_gb(target_dir: Path) -> Optional[float]:
     try:
         free_bytes = shutil.disk_usage(str(target_dir)).free
         val = float(free_bytes) / float(1024**3)
-        return round(val, 2) if math.isfinite(val) and val >= 0.0 else None
+        return val if math.isfinite(val) and val >= 0.0 else None
     except OSError:
         return None
 
@@ -350,7 +389,7 @@ def _detect_cuda_and_vram_gb() -> Tuple[bool, float]:
 
         if bool(torch.cuda.is_available()) and int(torch.cuda.device_count()) > 0:
             props = torch.cuda.get_device_properties(0)
-            vram = round(float(getattr(props, "total_memory", 0)) / float(1024**3), 2)
+            vram = float(getattr(props, "total_memory", 0)) / float(1024**3)
             return True, max(0.0, vram)
     except Exception:  # noqa: BLE001
         pass
@@ -378,7 +417,7 @@ def _detect_cuda_and_vram_gb() -> Tuple[bool, float]:
                         best_mib = max(best_mib, float(tok))
                         found = True
                 if found and best_mib > 0.0:
-                    return True, round(best_mib / 1024.0, 2)
+                    return True, best_mib / 1024.0
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
 
