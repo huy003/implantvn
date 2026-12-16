@@ -300,8 +300,11 @@ class MeshContact:
 def _penetration_mm(crown, other):
     depth = 0.0
     if np.all(np.maximum(crown.bbox_min, other.bbox_min) < np.minimum(crown.bbox_max, other.bbox_max)):
-        depth, _, _ = _max_penetration_bnb(crown, other)
-        depth, _, _ = _max_penetration_bnb(other, crown, initial_depth=depth)
+        try:
+            depth, _, _ = _max_penetration_bnb(crown, other)
+            depth, _, _ = _max_penetration_bnb(other, crown, initial_depth=depth)
+        except CrownError as exc:
+            raise CrownEvalError(str(exc)) from exc
     if not np.isfinite(depth):
         raise CrownEvalError("mesh penetration is unavailable")
     return depth

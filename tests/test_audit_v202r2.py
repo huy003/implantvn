@@ -81,7 +81,5 @@ def test_box_above_groove_floor_measures_gap():
     assert measured.signed_clearance_mm == pytest.approx(0.1, abs=1e-9)
 
 
-@pytest.mark.xfail(strict=True, raises=CrownEvalError,
-                   reason="P2: tiếp xúc đúng 0 mm trong chỗ lõm bị từ chối (01db266 trả depth 0)")
 def test_box_resting_on_groove_floor_measures_zero():
     assert _measure(_grooved_block(), box((-.5, -.5, 1), (.5, .5, 2))).max_penetration_mm == 0
