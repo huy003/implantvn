@@ -566,6 +566,7 @@ class EditContext:
     # (dùng mask AI như cũ). ``clinician_canal_error``: có điểm nhưng ống chưa hợp lệ -> số đo ống UNKNOWN.
     clinician_canal: Any = None
     clinician_canal_error: Optional[str] = None
+    bl_dir_error: Optional[str] = None
 
     @classmethod
     def from_bundle(cls, bundle: Any, catalog: Sequence[Any] = (), approved: Any = None,
@@ -586,6 +587,8 @@ class EditContext:
             graft_bone = LabelMap(masks["bone"].data | graft.data, masks["bone"].affine)
         params = dict(getattr(bundle, "measurement_params", {}) or {})
         bl = params.get("bl_dir_lps")
+        bl_parsed = _parse_valid_bl_dir_lps(bl)
+        bl_err = "hướng má-lưỡi (bl_dir_lps) không hợp lệ hoặc suy biến" if (bl is not None and bl_parsed is None) else None
         ctx = cls(
             volume=vol,
             masks=masks,
@@ -594,8 +597,9 @@ class EditContext:
             pathway=str(bundle.pathway),
             error_budget_mm=_opt_float(params.get("error_budget_mm")),
             min_wall_mm=_opt_float(params.get("min_wall_mm")),
-            bl_dir_lps=None if bl is None else (float(bl[0]), float(bl[1]), float(bl[2])),
+            bl_dir_lps=bl_parsed,
             catalog=tuple(catalog),
+            bl_dir_error=bl_err,
         )
         for name, val in (("error_budget_mm", ctx.error_budget_mm), ("min_wall_mm", ctx.min_wall_mm), ("bl_dir_lps", ctx.bl_dir_lps)):
             if val is None:
@@ -634,16 +638,12 @@ class EditContext:
         bl_raw = (getattr(bundle, "measurement_params", None) or {}).get("bl_dir_lps")
         if bl_raw is None:
             bl_raw = (getattr(bundle, "meta", None) or {}).get("bl_dir_lps")
-        bl_dir: Optional[Vec3] = None
-        if bl_raw is not None:
-            try:
-                raw_bl_arr = np.asarray(bl_raw)
-                if raw_bl_arr.shape == (3,) and raw_bl_arr.dtype != np.dtype(bool):
-                    vec_bl = np.asarray(raw_bl_arr, dtype=float)
-                    if np.all(np.isfinite(vec_bl)) and float(np.linalg.norm(vec_bl)) > 1e-9:
-                        bl_dir = (float(vec_bl[0]), float(vec_bl[1]), float(vec_bl[2]))
-            except (TypeError, ValueError):
-                bl_dir = None
+        bl_dir: Optional[Tuple[float, float, float]] = _parse_valid_bl_dir_lps(bl_raw)
+        bl_err: Optional[str] = (
+            "hướng má-lưỡi (bl_dir_lps) không hợp lệ hoặc suy biến"
+            if (bl_raw is not None and bl_dir is None)
+            else None
+        )
         budget = wall = None
         constraints: Tuple[Any, ...] = ()
         if approved is not None:
@@ -653,7 +653,10 @@ class EditContext:
             wall = approved.get("measurement.min_wall_mm")
             constraints = constraints_from_approved(approved, str(bundle.pathway))
         ctx = cls(volume=vol, masks=masks, graft_bone=None, constraints=constraints, pathway=str(bundle.pathway),
-                  error_budget_mm=budget, min_wall_mm=wall, bl_dir_lps=bl_dir, catalog=tuple(catalog))
+                  error_budget_mm=budget, min_wall_mm=wall, bl_dir_lps=bl_dir, catalog=tuple(catalog),
+                  bl_dir_error=bl_err)
+        if bl_err is not None:
+            ctx.notes.append(f"ca thật: {bl_err} -> số đo thành xương/sống hàm UNKNOWN")
         if budget is None or wall is None:
             ctx.notes.append("ca thật: error_budget_mm/min_wall_mm chưa được bác sĩ duyệt -> số an toàn UNKNOWN")
         if not constraints:
@@ -673,12 +676,99 @@ class EditContext:
         return default
 
 
+def _contains_bool_like(value: Any, _depth: int = 0) -> bool:
+    if _depth > 8:
+        return True
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, memoryview):
+        if value.format == "?":
+            return True
+        try:
+            arr_mv = np.asarray(value)
+        except Exception:  # noqa: BLE001
+            return True
+        return bool(arr_mv.dtype == np.dtype(bool) or (
+            arr_mv.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in arr_mv.flat)
+        ))
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.dtype(bool):
+            return True
+        if value.dtype == np.dtype(object):
+            return any(isinstance(x, (bool, np.bool_)) for x in value.flat)
+        return False
+    if hasattr(value, "__array__") or hasattr(value, "__array_interface__"):
+        try:
+            arr_custom = np.asarray(value)
+        except Exception:  # noqa: BLE001
+            return True
+        if arr_custom.dtype == np.dtype(bool):
+            return True
+        if arr_custom.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in arr_custom.flat):
+            return True
+    if isinstance(value, (str, bytes, bytearray)):
+        return False
+    if isinstance(value, Sequence):
+        return any(_contains_bool_like(item, _depth + 1) for item in value)
+    return False
+
+
+def _parse_valid_bl_dir_lps(bl_raw: Any) -> Optional[Tuple[float, float, float]]:
+    """Validate and unit-normalize ``bl_dir_lps``; reject bools, overflows, NaN/Inf, zero, and 1e200 norms."""
+    if bl_raw is None or isinstance(bl_raw, (str, bytes, bytearray)) or np.ma.isMaskedArray(bl_raw):
+        return None
+    try:
+        if _contains_bool_like(bl_raw):
+            return None
+        if not isinstance(bl_raw, np.ndarray):
+            obj_arr = np.asarray(bl_raw, dtype=object)
+            if obj_arr.shape != (3,) or any(
+                isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, float, np.integer, np.floating))
+                for x in obj_arr.flat
+            ):
+                return None
+        raw_arr = np.asarray(bl_raw)
+        if raw_arr.shape != (3,) or raw_arr.dtype == np.dtype(bool) or raw_arr.dtype.kind not in "iuf":
+            return None
+        vec = np.asarray(raw_arr, dtype=np.float64)
+        if vec.shape != (3,) or not np.all(np.isfinite(vec)):
+            return None
+        norm = float(np.linalg.norm(vec))
+        if not math.isfinite(norm) or norm <= 1e-9:
+            return None
+        unit_bl = vec / norm
+        if not np.all(np.isfinite(unit_bl)):
+            return None
+        return (float(unit_bl[0]), float(unit_bl[1]), float(unit_bl[2]))
+    except (TypeError, ValueError, OverflowError, NotImplementedError):
+        return None
+
+
+def _usable_bl_dir_for_axis(
+    bl_dir_lps: Any,
+    axis_lps: Sequence[float],
+) -> Tuple[Optional[Tuple[float, float, float]], Optional[str]]:
+    """Return ``(unit_bl_dir, None)`` if valid and non-parallel to ``axis_lps``, else ``(None, reason_vi)``."""
+    if bl_dir_lps is None:
+        return None, None
+    bl_vec = _parse_valid_bl_dir_lps(bl_dir_lps)
+    if bl_vec is None:
+        return None, "hướng má-lưỡi (bl_dir_lps) không hợp lệ hoặc suy biến"
+    axis_arr = _unit(axis_lps)
+    bl_arr = np.asarray(bl_vec, dtype=np.float64)
+    bl_perp = bl_arr - float(np.dot(bl_arr, axis_arr)) * axis_arr
+    bl_perp_norm = float(np.linalg.norm(bl_perp))
+    if not math.isfinite(bl_perp_norm) or bl_perp_norm <= 1e-9:
+        return None, "hướng má-lưỡi (bl_dir_lps) song song với trục implant"
+    return bl_vec, None
+
+
 def _opt_float(value: Any) -> Optional[float]:
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, np.bool_)):
         return None
     try:
         f = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
@@ -736,16 +826,16 @@ def _walls_and_containment(
     keys = ("buccal_wall_mm", "lingual_wall_mm", "min_bone_wall_mm", "min_bone_wall_effective_mm", "bone_containment_ratio")
     for k in keys:
         metrics[k] = None
-    bone = ctx.graft_bone if (pose.graft_type != "none" and ctx.graft_bone is not None) else ctx.masks.get("bone")
-    if bone is None or not bool(bone.data.any()):
-        for k in keys:
-            reasons[k] = "thiếu mask xương"
-        return
     imp = Implant(entry_lps=pose.platform_lps, apex_lps=pose.apex_lps, diameter_mm=pose.diameter_mm, catalog_ref=pose.catalog_ref)
     vol = ctx.volume
     if not _implant_inside_volume_fov(vol, imp):
         for k in keys:
             reasons[k] = "implant nằm (một phần) ngoài phạm vi ảnh CBCT"
+        return
+    bone = ctx.graft_bone if (pose.graft_type != "none" and ctx.graft_bone is not None) else ctx.masks.get("bone")
+    if bone is None or not bool(bone.data.any()):
+        for k in keys:
+            reasons[k] = "thiếu mask xương"
         return
     try:
         surf = implant_surface_points(imp, step_mm=_SURFACE_STEP_MM)
@@ -765,13 +855,16 @@ def _walls_and_containment(
         metrics["bone_containment_ratio"] = float(surface_containment_ratio(bone, vol, imp, ijk_pts=ijk))
     except GeometryError as exc:
         reasons["bone_containment_ratio"] = str(exc)
-    if ctx.bl_dir_lps is None or ctx.error_budget_mm is None:
+    usable_bl, bl_err = _usable_bl_dir_for_axis(ctx.bl_dir_lps, pose.axis_lps)
+    eff_bl_err = getattr(ctx, "bl_dir_error", None) or bl_err
+    if eff_bl_err is not None or usable_bl is None or ctx.error_budget_mm is None:
+        why_wall = eff_bl_err or "thiếu hướng má-lưỡi hoặc sai số đo trong config của ca"
         for k in keys[:4]:
-            reasons[k] = "thiếu hướng má-lưỡi hoặc sai số đo trong config của ca"
+            reasons[k] = why_wall
         return
     depths = _sampling_depths(imp.length_mm, _DEPTH_STEP_MM)
     try:
-        rows = bone_wall_profile(bone, vol, imp, ctx.bl_dir_lps, depths, step_mm=_WIDTH_STEP_MM, max_half_mm=_WIDTH_MAX_HALF_MM)
+        rows = bone_wall_profile(bone, vol, imp, usable_bl, depths, step_mm=_WIDTH_STEP_MM, max_half_mm=_WIDTH_MAX_HALF_MM)
         if not rows or any(
             r.get("axis_in_bone") is False
             or r["buccal_bone_mm"] is None
@@ -782,7 +875,7 @@ def _walls_and_containment(
             for r in rows
         ):
             raise GeometryError("trục implant ra ngoài xương hoặc thiếu thành xương ở một độ sâu")
-        prof = width_profile(bone, vol, imp, ctx.bl_dir_lps, depths, step_mm=_WIDTH_STEP_MM, max_half_mm=_WIDTH_MAX_HALF_MM)
+        prof = width_profile(bone, vol, imp, usable_bl, depths, step_mm=_WIDTH_STEP_MM, max_half_mm=_WIDTH_MAX_HALF_MM)
         if any(r["width_mm"] is None or r.get("axis_in_bone") is False for r in prof):
             raise GeometryError("không đo được bề rộng xương ở một độ sâu")
     except GeometryError as exc:
@@ -799,11 +892,17 @@ def _walls_and_containment(
     metrics["min_bone_wall_effective_mm"] = float(wall - ctx.error_budget_mm)
 
 
+_RIDGE_BL_KEYS = ("min_ridge_width_mm", "max_width_deficit_mm")
+_SINUS_LIFT_GRAFT_TYPES = ("sinus_lift_crestal", "sinus_lift_lateral")
+
+
 def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """Đo mọi metric an toàn cho ``pose``. Giá trị ``None`` = không tính được (lý do ở dict thứ hai)."""
     metrics: Dict[str, Any] = {}
     reasons: Dict[str, str] = {}
     plan = pose.to_plan(ctx.kind_for(pose.catalog_ref, default=pose.implant_kind))
+    usable_bl, bl_err = _usable_bl_dir_for_axis(ctx.bl_dir_lps, pose.axis_lps)
+    eff_bl_err = getattr(ctx, "bl_dir_error", None) or bl_err
 
     names: List[str] = ["in_catalog"]
     ai_canal = "mandibular_canal" in ctx.masks
@@ -814,8 +913,8 @@ def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict
         names += ["clearance_root_mm", "clearance_root_effective_mm", "collision_root"]
     if ctx.pathway == "maxilla" or "maxillary_sinus" in ctx.masks:
         names += ["clearance_sinus_mm", "clearance_sinus_effective_mm", "collision_sinus", "residual_bone_height_mm", "sinus_lift_mm"]
-    if ctx.bl_dir_lps is not None and ctx.min_wall_mm is not None:
-        names += ["min_ridge_width_mm", "max_width_deficit_mm"]
+    if (ctx.bl_dir_lps is not None or eff_bl_err is not None) and ctx.min_wall_mm is not None:
+        names += list(_RIDGE_BL_KEYS)
 
     if ctx.error_budget_mm is None or ctx.min_wall_mm is None:
         for n in names:
@@ -823,7 +922,22 @@ def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict
             if metrics[n] is None:
                 reasons[n] = "thiếu error_budget_mm/min_wall_mm trong config của ca"
     else:
-        bl = ctx.bl_dir_lps if ctx.bl_dir_lps is not None else _perp_dummy(pose.axis_lps)
+        use_ridge_bl = usable_bl is not None and eff_bl_err is None
+        bl = usable_bl if use_ridge_bl else _perp_dummy(pose.axis_lps)
+        cand_masks = dict(ctx.masks)
+        if (
+            pose.graft_type in _SINUS_LIFT_GRAFT_TYPES
+            and ctx.graft_bone is not None
+            and "maxillary_sinus" in cand_masks
+        ):
+            sinus_lm = cand_masks["maxillary_sinus"]
+            if sinus_lm.data.shape == ctx.graft_bone.data.shape and np.allclose(
+                sinus_lm.affine, ctx.graft_bone.affine, atol=1e-4, rtol=0.0
+            ):
+                cand_masks["maxillary_sinus"] = LabelMap(
+                    sinus_lm.data & ~ctx.graft_bone.data,
+                    sinus_lm.affine,
+                )
         try:
             acfg = AdapterMeasurementConfig(
                 error_budget_mm=ctx.error_budget_mm,
@@ -831,18 +945,27 @@ def measure_pose(ctx: EditContext, pose: EditPose) -> Tuple[Dict[str, Any], Dict
                 bl_dir_lps=bl,
                 depths_mm=tuple(_sampling_depths(pose.length_mm, _DEPTH_STEP_MM)),
             )
+            cand_metric_names = tuple(
+                n for n in names
+                if (ai_canal or n not in _CANAL_KEYS) and (use_ridge_bl or n not in _RIDGE_BL_KEYS)
+            )
             cand = build_candidate(
                 "ivn-edit",
                 plan,
                 ctx.volume,
-                dict(ctx.masks),
-                metric_names=tuple(n for n in names if ai_canal or n not in _CANAL_KEYS),
+                cand_masks,
+                metric_names=cand_metric_names,
                 config=acfg,
                 site_fdi=None,
             )
             metrics.update(cand.metrics)
+            if not use_ridge_bl:
+                for rk in _RIDGE_BL_KEYS:
+                    if rk in names:
+                        metrics[rk] = None
+                        reasons[rk] = eff_bl_err or "thiếu hướng má-lưỡi trong config của ca"
             for n in names:
-                if metrics.get(n) is None:
+                if metrics.get(n) is None and n not in reasons:
                     reasons[n] = "không đo được (implant ngoài ảnh, mask thiếu/rỗng hoặc không chứng nhận được)"
         except (AdapterError, GeometryError, DecisionError, ValueError) as exc:
             for n in names:
@@ -994,24 +1117,68 @@ def edit_context_for_session(session: Any, *, preview_only: Optional[bool] = Non
     return ctx
 
 
+def _is_true_collision(val: Any) -> bool:
+    return isinstance(val, (bool, np.bool_)) and bool(val)
+
+
+def _has_nonfinite_number(val: Any) -> bool:
+    if val is None or isinstance(val, (bool, np.bool_)):
+        return False
+    if isinstance(val, (int, float, np.integer, np.floating)):
+        try:
+            fv = float(val)
+        except OverflowError:
+            return True
+        return not math.isfinite(fv)
+    return False
+
+
+def _is_bone_wall_failure_reason(msg: Any) -> bool:
+    return isinstance(msg, str) and (
+        "không đo được thành xương" in msg
+        or "thiếu mask xương" in msg
+        or "không dựng được bề mặt implant" in msg
+        or "hướng má-lưỡi (bl_dir_lps)" in msg
+    )
+
+
 def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> Optional[str]:
     """P1-1b: lý do KHÔNG được duyệt Bước 7/8/9 hay xuất báo cáo theo kết quả an toàn HIỆN TẠI.
 
-    Không phụ thuộc pose có được chỉnh tay hay không: FAIL, va chạm ống, hoặc số đo ống bắt buộc
-    (ràng buộc có trong config) không đo được -> chặn. None = không chặn.
+    Không phụ thuộc pose có được chỉnh tay hay không: FAIL, va chạm ống/chân răng/xoang, ngoài FOV,
+    nằm ngoài xương, hoặc số đo bắt buộc không đo được -> chặn. None = không chặn.
     """
-    if report is None:
+    if report is None or not isinstance(report, SafetyReport):
         return "Chưa có kết quả kiểm tra an toàn cho vị trí implant hiện tại: không duyệt"
-    if report.verdict == FAIL:
-        failed = ", ".join(r.label_vi for r in report.rows if r.gating and r.status == FAIL)
+    if type(report.verdict) is not str or report.verdict not in {PASS, FAIL, UNKNOWN}:
+        return "Kết quả kiểm tra an toàn có trạng thái kết luận không hợp lệ: không duyệt, không xuất báo cáo"
+    if not isinstance(report.metrics, dict) or not isinstance(report.reasons, dict) or not isinstance(report.rows, tuple):
+        return "Kết quả kiểm tra an toàn không đúng cấu trúc: không duyệt, không xuất báo cáo"
+    for r in report.rows:
+        if not isinstance(r, CheckRow) or type(r.status) is not str or r.status not in {PASS, FAIL, UNKNOWN}:
+            return "Kết quả kiểm tra an toàn chứa dòng trạng thái không hợp lệ: không duyệt, không xuất báo cáo"
+        if _has_nonfinite_number(r.value):
+            return "Kết quả kiểm tra an toàn chứa chỉ số không hữu hạn (NaN/Inf): không duyệt, không xuất báo cáo"
+    for mval in report.metrics.values():
+        if _has_nonfinite_number(mval):
+            return "Kết quả kiểm tra an toàn chứa chỉ số không hữu hạn (NaN/Inf): không duyệt, không xuất báo cáo"
+
+    gating_rows = [r for r in report.rows if bool(r.gating)]
+    failed_gating = [r for r in gating_rows if r.status == FAIL]
+    if report.verdict == FAIL or failed_gating:
+        failed = ", ".join(r.label_vi for r in failed_gating)
         return ("Vị trí implant hiện tại KHÔNG ĐẠT kiểm tra an toàn (FAIL%s): không duyệt, không xuất báo cáo; "
                 "chỉnh lại implant ở Bước 7 hoặc ống thần kinh ở Bước 3" % (": " + failed if failed else ""))
-    if report.metrics.get("collision_canal") is True:
+    if report.verdict == PASS and (not gating_rows or any(r.status != PASS for r in gating_rows)):
+        return "Kết luận PASS không khớp với các dòng ràng buộc kiểm tra an toàn: không duyệt, không xuất báo cáo"
+
+    if _is_true_collision(report.metrics.get("collision_canal")):
         return "Implant giao với ống thần kinh (va chạm): không duyệt, không xuất báo cáo"
-    if report.metrics.get("collision_root") is True:
+    if _is_true_collision(report.metrics.get("collision_root")):
         return "Implant giao với chân răng kề (va chạm): không duyệt, không xuất báo cáo"
-    if report.metrics.get("collision_sinus") is True:
+    if _is_true_collision(report.metrics.get("collision_sinus")):
         return "Implant giao với xoang hàm trên (va chạm): không duyệt, không xuất báo cáo"
+
     missing = [r for r in report.rows if r.gating and r.key in _CANAL_KEYS and r.status == UNKNOWN]
     if missing:
         why = getattr(ctx, "clinician_canal_error", None) or missing[0].reason_vi or "không tính được"
@@ -1028,26 +1195,85 @@ def safety_report_blocker(report: Optional["SafetyReport"], ctx: Any = None) -> 
         _is_fov_reason(r.reason_vi) for r in report.rows if r.status == UNKNOWN
     ):
         return "Implant nằm (một phần) ngoài phạm vi ảnh CBCT (out-of-FOV): không duyệt, không xuất báo cáo"
+
+    ctx_masks = getattr(ctx, "masks", None) or {}
+    containment_val = report.metrics.get("bone_containment_ratio")
+    if isinstance(containment_val, (int, float, np.integer, np.floating)) and not isinstance(containment_val, (bool, np.bool_)):
+        if float(containment_val) <= 0.0:
+            return "Implant nằm hoàn toàn ngoài xương (tỷ lệ chứa trong xương = 0): không duyệt, không xuất báo cáo"
+
     missing_containment = [
         r for r in report.rows if r.gating and r.key == "bone_containment_ratio" and r.status == UNKNOWN
     ]
     if missing_containment:
         why = missing_containment[0].reason_vi or "không tính được"
         return "Thiếu số đo tỷ lệ chứa trong xương bắt buộc (%s): không duyệt, không xuất báo cáo" % why
-    ctx_masks = getattr(ctx, "masks", None) or {}
+    if containment_val is None and (
+        "bone" in ctx_masks
+        or "bone_containment_ratio" in report.metrics
+        or any(isinstance(v, str) and "thiếu mask xương" in v for v in report.reasons.values())
+    ):
+        why = report.reasons.get("bone_containment_ratio") or "thiếu mask xương hoặc không đo được"
+        return "Thiếu số đo tỷ lệ chứa trong xương bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+
+    wall_reason = report.reasons.get("min_bone_wall_effective_mm") or report.reasons.get("min_bone_wall_mm")
+    ctx_bl_err = getattr(ctx, "bl_dir_error", None)
+    if ctx_bl_err or _is_bone_wall_failure_reason(wall_reason):
+        why = ctx_bl_err or wall_reason or "không đo được thành xương"
+        return "Không đo được thành xương bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+    missing_wall_rows = [
+        r for r in report.rows
+        if r.gating and r.key in ("min_bone_wall_effective_mm", "min_bone_wall_mm")
+        and r.status == UNKNOWN and _is_bone_wall_failure_reason(r.reason_vi)
+    ]
+    if missing_wall_rows:
+        why = missing_wall_rows[0].reason_vi or "không đo được thành xương"
+        return "Không đo được thành xương bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+
+    if "mandibular_canal" in ctx_masks:
+        if (
+            not isinstance(report.metrics.get("collision_canal"), (bool, np.bool_))
+            or report.metrics.get("clearance_canal_effective_mm") is None
+        ):
+            why = (
+                getattr(ctx, "clinician_canal_error", None)
+                or report.reasons.get("clearance_canal_effective_mm")
+                or "không tính được"
+            )
+            return "Thiếu số đo ống thần kinh bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+
     if "adjacent_roots" in ctx_masks:
-        missing_root = [
-            r for r in report.rows if r.gating and r.key == "clearance_root_effective_mm" and r.status == UNKNOWN
-        ]
-        if missing_root:
-            why = missing_root[0].reason_vi or "không tính được"
+        missing_root_row = next(
+            (r for r in report.rows if r.key == "clearance_root_effective_mm" and (r.value is None or (r.gating and r.status == UNKNOWN))),
+            None,
+        )
+        if (
+            missing_root_row is not None
+            or not isinstance(report.metrics.get("collision_root"), (bool, np.bool_))
+            or report.metrics.get("clearance_root_effective_mm") is None
+        ):
+            why = (
+                report.reasons.get("clearance_root_effective_mm")
+                or (missing_root_row.reason_vi if missing_root_row is not None else "")
+                or "không tính được"
+            )
             return "Thiếu số đo chân răng kề bắt buộc (%s): không duyệt, không xuất báo cáo" % why
+
     if "maxillary_sinus" in ctx_masks:
-        missing_sinus = [
-            r for r in report.rows if r.gating and r.key == "clearance_sinus_effective_mm" and r.status == UNKNOWN
-        ]
-        if missing_sinus:
-            why = missing_sinus[0].reason_vi or "không tính được"
+        missing_sinus_row = next(
+            (r for r in report.rows if r.key == "clearance_sinus_effective_mm" and (r.value is None or (r.gating and r.status == UNKNOWN))),
+            None,
+        )
+        if (
+            missing_sinus_row is not None
+            or not isinstance(report.metrics.get("collision_sinus"), (bool, np.bool_))
+            or report.metrics.get("clearance_sinus_effective_mm") is None
+        ):
+            why = (
+                report.reasons.get("clearance_sinus_effective_mm")
+                or (missing_sinus_row.reason_vi if missing_sinus_row is not None else "")
+                or "không tính được"
+            )
             return "Thiếu số đo xoang hàm trên bắt buộc (%s): không duyệt, không xuất báo cáo" % why
     return None
 
@@ -1300,6 +1526,8 @@ class PlacementEditor:
             return "Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED): không được chỉnh implant"
         if getattr(self.gate, "is_read_only", False) is True:
             return "Chế độ tư vấn bệnh nhân chỉ cho phép xem: không được chỉnh implant"
+        if not self.preview_only and getattr(self.gate, "is_preview_mode", False) is True:
+            return "Chế độ Trải nghiệm (demo) không được thay đổi ReviewGraph khi chỉnh implant"
         if not self._step_available(STEP_INDEX):
             return "Bước 7 đang khóa: duyệt các bước trước (1-6) rồi mới chỉnh implant"
         if self.preview_only:

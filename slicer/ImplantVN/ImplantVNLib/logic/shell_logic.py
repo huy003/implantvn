@@ -6,6 +6,7 @@ Zero geometry, decision, or cost calculations are implemented here.
 from __future__ import annotations
 
 import html
+import math
 import re
 import shutil
 from datetime import datetime, timezone
@@ -235,29 +236,50 @@ def _draft_drill_protocol_section(
 _IMPLANT_DIM_RE = re.compile(r"\bD\d+(?:\.\d+)?\s*[×x]\s*L\d+(?:\.\d+)?\s*mm\b")
 
 
-def _strip_implant_dims(obj: Any) -> Any:
-    if isinstance(obj, str):
+def _strip_implant_dims(obj: Any, *, _depth: int = 0) -> Any:
+    if _depth > 40:
+        raise WorkflowGateError("Nội dung PDF nháp lồng nhau quá sâu")
+    if type(obj) is str:
         return _IMPLANT_DIM_RE.sub("", obj)
-    if isinstance(obj, dict):
-        return {k: _strip_implant_dims(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_strip_implant_dims(v) for v in obj]
-    if isinstance(obj, tuple):
-        return tuple(_strip_implant_dims(v) for v in obj)
-    return obj
+    if type(obj) is dict:
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if type(k) is not str:
+                raise WorkflowGateError("Vi phạm F06 / kiểu dữ liệu trong nội dung PDF nháp: khóa phải là str thuần")
+            out[k] = _strip_implant_dims(v, _depth=_depth + 1)
+        return out
+    if type(obj) is list:
+        return [_strip_implant_dims(v, _depth=_depth + 1) for v in obj]
+    if type(obj) is tuple:
+        return tuple(_strip_implant_dims(v, _depth=_depth + 1) for v in obj)
+    if obj is None or type(obj) in (bool, int):
+        return obj
+    if type(obj) is float:
+        if not math.isfinite(obj):
+            raise WorkflowGateError("Nội dung PDF nháp chứa giá trị số thực không hữu hạn")
+        return obj
+    raise WorkflowGateError(
+        "Vi phạm F06 / kiểu dữ liệu trong nội dung PDF nháp: chỉ chấp nhận str/số thuần (từ chối lớp con str hoặc đối tượng lạ)"
+    )
 
 
 def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path) -> Path:
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
     from ivn.report_pdf import _coerce_pdf_text, _reject_phi_in_sections, render_sections_pdf
 
+    _reject_phi_in_sections(sections, case_id)
+    if type(case_id) is not str:
+        raise WorkflowGateError("Vi phạm F06 / kiểu dữ liệu trong nội dung PDF nháp: case_id phải là str thuần")
+    stripped_payload = _strip_implant_dims({"case_id": case_id, "sections": sections})
     try:
         reject_quantitative_density(
-            _strip_implant_dims({"case_id": case_id, "sections": sections}),
+            stripped_payload,
             _path="draft_pdf",
         )
-    except BoneQualityError as exc:
-        raise WorkflowGateError(f"Vi phạm F06 trong nội dung PDF nháp: {exc}") from None
+    except BoneQualityError:
+        raise WorkflowGateError(
+            "Vi phạm F06 trong nội dung PDF nháp: phát hiện thuật ngữ mật độ xương định lượng (HU/Misch D1–D4) bị cấm"
+        ) from None
 
     try:
         import qt
@@ -266,7 +288,6 @@ def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path
     if qt is None or not (hasattr(qt, "QPrinter") and hasattr(qt, "QTextDocument") and hasattr(qt, "QFont")):
         return render_sections_pdf(sections, case_id, target, allow_fallback=True)
 
-    _reject_phi_in_sections(sections, case_id)
     case_id_text = _coerce_pdf_text(case_id, path="case_id")
 
     # QPrinter có sẵn trong Slicer 5.8.1, kể cả khi chưa cài matplotlib.
@@ -395,6 +416,10 @@ class ShellSession:
     def demo_mode(self) -> bool:
         return self.workflow_mode == "demo"
 
+    def _sync_gate_preview_mode(self, bundle: Any = None) -> None:
+        active_bundle = self.demo_bundle if bundle is None else bundle
+        self.gate.set_preview_mode(self.demo_mode and not self.is_clinic_case(active_bundle))
+
     def set_workflow_mode(self, mode: str) -> None:
         """Đổi chế độ quy trình. Không chạm vào ReviewGraph/cổng duyệt (không duyệt, không hủy duyệt)."""
         if mode not in WORKFLOW_MODES:
@@ -402,7 +427,7 @@ class ShellSession:
         if self.workflow_mode != mode and self.guide_export_step is not None:
             self.guide_export_step.reset()
         self.workflow_mode = mode
-        self.gate.set_preview_mode(self.demo_mode)
+        self._sync_gate_preview_mode()
         if not self.demo_mode:
             self.draft_implant_pose = None
         if mode == "audit" and not self.step_available_strict(self.current_step):
@@ -538,12 +563,12 @@ class ShellSession:
         self.case_dir = self.last_reslice = None
         self.case_id = bundle.case_id
         self.site_fdi = bundle.site_fdi
-        self.gate = WorkflowGate(pathway=bundle.pathway)
-        self.gate.set_preview_mode(self.demo_mode)
-        self.gate.set_read_only_mode(self.layers.mode != "clinician")
-        self.current_step = 1
         self.demo_bundle = bundle
         self.demo_scene = scene
+        self.gate = WorkflowGate(pathway=bundle.pathway)
+        self._sync_gate_preview_mode(bundle)
+        self.gate.set_read_only_mode(self.layers.mode != "clinician")
+        self.current_step = 1
         self.clear_decision()
         self.real_fdi_confirmed = None
         self.real_fdi_confirmed_by = None
@@ -713,12 +738,13 @@ class ShellSession:
 
     def step_available(self, step_idx: int) -> bool:
         """Chế độ Trải nghiệm: mở xem mọi bước 1–9 (không duyệt). Chế độ kiểm định: như ``step_available_strict``."""
+        self.gate.step_spec(step_idx)
         if self.gate.is_intake_blocked:
             return False
         if step_idx > 1 and self.needs_clinic_segmentation():
             return False
         if self.demo_mode:
-            return 1 <= step_idx <= len(STEPS)
+            return True
         return self.step_available_strict(step_idx)
 
     def missing_note(self, step_idx: int) -> Optional[str]:
@@ -771,6 +797,12 @@ class ShellSession:
         def check() -> Optional[str]:
             if self.demo_bundle is None:
                 return "Chưa nạp ca: không thể phê duyệt phương án."
+            if self.layers.mode != "clinician" or self.gate.is_read_only:
+                return "Chế độ tư vấn bệnh nhân chỉ cho phép xem: không thể phê duyệt phương án."
+            if self.gate.is_intake_blocked:
+                return "Hồ sơ ca đang bị khóa QC đầu vào (BLOCKED): không thể phê duyệt phương án."
+            if self.gate.is_preview_mode:
+                return "Chế độ Trải nghiệm (demo) không cho phép phê duyệt phương án vào ReviewGraph."
             from .implant_edit import clinician_canal_for, sync_clinician_canal_checked
 
             _updated, fault = sync_clinician_canal_checked(self)
@@ -792,7 +824,14 @@ class ShellSession:
 
     def bind_demo_decision_panel(self, panel: Any, actor: str) -> bool:
         """Nối Bước 8 với ca demo khi Bước 8 đã mở khóa; trả True nếu vừa nối mới."""
-        if self.demo_bundle is None or is_ai_actor(actor):
+        if (
+            self.demo_bundle is None
+            or type(actor) is not str
+            or is_ai_actor(actor)
+            or self.layers.mode != "clinician"
+            or self.gate.is_read_only
+            or self.gate.is_intake_blocked
+        ):
             return False
         from dataclasses import replace as _dc_replace
         from .implant_edit import clinician_canal_for, sync_clinician_canal_checked
@@ -803,7 +842,11 @@ class ShellSession:
         inputs = self.decision_inputs()
         bound_canal = clinician_canal_for(self)
         if self.is_real_case():
-            if not self.step_available_strict(8) or (self._demo_panel_actor == actor and self._decision_inputs == inputs):
+            if (
+                self.gate.is_preview_mode
+                or not self.step_available_strict(8)
+                or (self._demo_panel_actor == actor and self._decision_inputs == inputs)
+            ):
                 return False
             from .real_plan import build_real_decision_context
 
@@ -915,6 +958,10 @@ class ShellSession:
         if pose is None:
             raise WorkflowGateError("Mở Bước 7 để đặt vị trí implant trước khi xuất PDF nháp")
 
+        if pose.catalog_ref is not None and type(pose.catalog_ref) is not str:
+            raise WorkflowGateError(
+                "Vi phạm F06 / kiểu dữ liệu trong nội dung PDF nháp: catalog_ref phải là str thuần hoặc None"
+            )
         b = self.demo_bundle
         meta = b.meta
         fdi = self.real_fdi_confirmed
@@ -981,6 +1028,10 @@ class ShellSession:
             raise WorkflowGateError("Không xuất XNav nghiên cứu: " + blocked)
         from ivn.xnav_case_export import export_xnav_research
 
+        if pose.catalog_ref is not None and type(pose.catalog_ref) is not str:
+            raise WorkflowGateError(
+                "Vi phạm F06 / kiểu dữ liệu trong nội dung PDF nháp: catalog_ref phải là str thuần hoặc None"
+            )
         b = self.demo_bundle
         imp = b.selected_implant
         return export_xnav_research(

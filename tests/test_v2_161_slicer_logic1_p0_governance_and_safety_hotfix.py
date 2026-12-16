@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import unicodedata
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,9 +41,13 @@ from ImplantVNLib.logic.demo_case import ImplantPose, MaskLayer, MeshData  # noq
 from ImplantVNLib.logic.implant_edit import (  # noqa: E402
     FAIL,
     PASS,
+    UNKNOWN,
+    CheckRow,
     EditContext,
     EditPose,
     PlacementEditError,
+    PlacementEditor,
+    SafetyReport,
     build_editor_for_session,
     evaluate_pose,
     safety_report_blocker,
@@ -54,13 +59,15 @@ from ImplantVNLib.logic.workflow_gate import (  # noqa: E402
     STEPS,
     WorkflowGate,
     WorkflowGateError,
+    assert_human_clinician,
     is_ai_actor,
 )
-from ivn import reg, reg_auto, reg_p2v  # noqa: E402
+from ivn import frames, reg, reg_auto, reg_p2v  # noqa: E402
 from ivn.bone_quality import CORTICAL_OPTIONS, DEFECT_OPTIONS, TRABECULAR_OPTIONS  # noqa: E402
 from ivn.cost import CostError  # noqa: E402
 from ivn.decision.model import Constraint  # noqa: E402
 from ivn.geom.geometry import LabelMap, Volume  # noqa: E402
+from ivn.report_pdf import ReportPDFError  # noqa: E402
 
 
 DOCTOR = "BAC-SI-TAI-MAY"
@@ -743,6 +750,426 @@ def test_p2_2_blank_intake_block_reasons_rejected_and_ai_actors_expanded():
         "SYNTHETIC-REVIEWER-1",
     ):
         assert is_ai_actor(human_name) is False, human_name
+
+
+# ---------------------------------------------------------------------------
+# AUDIT_V2161.md Mandatory Regression Closures (2 P0 · 3 P1 · 3 P2 · 1 P3)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_v2161_p0_1_maxilla_sinus_unknown_parallel_huge_bl_mandible_air_forged_and_np_bool(tmp_path: Path):
+    approved = _approved_values()
+    pose = EditPose((12.0, 12.0, 4.0), (0.0, 0.0, 1.0), 4.0, 8.0)
+
+    # 1. Real maxilla unmeasurable maxillary_sinus (shape mismatch OR shifted affine) MUST block even with gating=False
+    b_shape = _synth_real_bundle(
+        tmp_path / "max_shape", pathway="maxilla", with_roots=False, with_sinus=False, bl_dir_lps=(1.0, 0.0, 0.0)
+    )
+    b_shape.masks["maxillary_sinus"] = np.ones((10, 10, 10), dtype=bool)
+    ctx_shape = EditContext.from_bundle(b_shape, (), approved, preview_only=False)
+    assert "maxillary_sinus" in ctx_shape.masks
+    rep_shape = evaluate_pose(ctx_shape, pose)
+    assert rep_shape.metrics["collision_sinus"] is None
+    assert rep_shape.metrics["clearance_sinus_effective_mm"] is None
+    assert rep_shape.row("clearance_sinus_effective_mm").gating is False
+    assert safety_report_blocker(rep_shape, ctx_shape) is not None
+
+    sess_max = ShellSession(pathway="maxilla", workflow_mode="audit")
+    sess_max.demo_bundle = b_shape
+    sess_max.approved_values = lambda: approved
+    sess_max.real_fdi_confirmed = sess_max.site_fdi = 16
+    sess_max.real_seed = pose.to_plan()
+    sess_max.real_decision_pose = pose
+    sess_max.real_missing = lambda _s: []
+    _approve_all_steps(sess_max)
+    with pytest.raises(WorkflowGateError):
+        real_plan._require_export(sess_max, DOCTOR, "XNav")
+
+    b_shift = _synth_real_bundle(
+        tmp_path / "max_shift", pathway="maxilla", with_roots=False, with_sinus=False, bl_dir_lps=(1.0, 0.0, 0.0)
+    )
+    shifted_aff = np.eye(4, dtype=float)
+    shifted_aff[0, 3] = 5.0
+    sinus_arr = np.zeros((24, 24, 24), dtype=bool)
+    sinus_arr[20:23, 10:15, 10:15] = True
+    b_shift.masks["maxillary_sinus"] = MaskLayer("maxillary_sinus", sinus_arr, shifted_aff)  # type: ignore[assignment]
+    ctx_shift = EditContext.from_bundle(b_shift, (), approved, preview_only=False)
+    rep_shift = evaluate_pose(ctx_shift, pose)
+    assert rep_shift.metrics["collision_sinus"] is None
+    assert safety_report_blocker(rep_shift, ctx_shift) is not None
+    sess_max.demo_bundle = b_shift
+    with pytest.raises(WorkflowGateError):
+        real_plan._require_export(sess_max, DOCTOR, "XNav")
+
+    # Unconstrained unmeasurable adjacent_roots (gating=False) MUST also block
+    b_bad_root = _synth_real_bundle(tmp_path / "bad_root", pathway="maxilla", with_roots=False, with_sinus=False)
+    b_bad_root.masks["adjacent_roots"] = np.ones((8, 8, 8), dtype=bool)
+    ctx_bad_root = EditContext.from_bundle(b_bad_root, (), None, preview_only=False)
+    ctx_bad_root.error_budget_mm = 0.5
+    ctx_bad_root.min_wall_mm = 1.0
+    rep_bad_root = evaluate_pose(ctx_bad_root, pose)
+    assert rep_bad_root.row("clearance_root_effective_mm").gating is False
+    assert safety_report_blocker(rep_bad_root, ctx_bad_root) is not None
+
+    # 2. Directly COLLIDING maxillary_sinus MUST NOT be wiped out by parallel/1e200/bool/10**400 bl_dir_lps (P0-1, P2-1)
+    for bad_bl in ((0.0, 0.0, 1.0), (1e200, 0.0, 0.0), (True, 0.0, 0.0), (10**400, 0, 0), (0.0, 0.0, 0.0)):
+        b_col = _synth_real_bundle(
+            tmp_path / "max_col", pathway="maxilla", with_roots=False, with_sinus=True, sinus_collides=True
+        )
+        b_col.meta["bl_dir_lps"] = list(bad_bl)
+        ctx_col = EditContext.from_bundle(b_col, (), approved, preview_only=False)
+        if bad_bl != (0.0, 0.0, 1.0):
+            assert ctx_col.bl_dir_lps is None
+        rep_col = evaluate_pose(ctx_col, pose)
+        assert rep_col.metrics["collision_sinus"] is True
+        blk_col = safety_report_blocker(rep_col, ctx_col)
+        assert blk_col is not None and "xoang" in blk_col
+        sess_max.demo_bundle = b_col
+        with pytest.raises(WorkflowGateError):
+            real_plan._require_export(sess_max, DOCTOR, "XNav")
+
+    # Non-unit finite bl_dir_lps is unit-normalized (P2-1), and measurable safe maxillary_sinus clears blocker
+    b_max_ok = _synth_real_bundle(
+        tmp_path / "max_ok", pathway="maxilla", with_roots=True, with_sinus=True,
+        root_collides=False, sinus_collides=False, bl_dir_lps=(2.0, 0.0, 0.0),
+    )
+    ctx_max_ok = EditContext.from_bundle(b_max_ok, (), approved, preview_only=False)
+    assert ctx_max_ok.bl_dir_lps == (1.0, 0.0, 0.0)
+    rep_max_ok = evaluate_pose(ctx_max_ok, pose)
+    assert rep_max_ok.metrics["collision_sinus"] is False
+    assert rep_max_ok.metrics["clearance_sinus_effective_mm"] is not None
+    assert safety_report_blocker(rep_max_ok, ctx_max_ok) is None
+
+    # 3. Mandible implant floating in air outside bone MUST block export
+    b_air = _synth_real_bundle(
+        tmp_path / "mand_air", pathway="mandible", with_roots=True, root_collides=False, bl_dir_lps=(1.0, 0.0, 0.0)
+    )
+    pose_air = EditPose((2.5, 2.5, 4.0), (0.0, 0.0, 1.0), 2.0, 8.0)
+    ctx_air = EditContext.from_bundle(b_air, (), approved, preview_only=False)
+    rep_air = evaluate_pose(ctx_air, pose_air)
+    assert rep_air.metrics["bone_containment_ratio"] == 0.0
+    assert rep_air.row("min_bone_wall_effective_mm").status == UNKNOWN
+    assert safety_report_blocker(rep_air, ctx_air) is not None
+
+    sess_air = ShellSession(pathway="mandible", workflow_mode="audit")
+    sess_air.demo_bundle = b_air
+    sess_air.approved_values = lambda: approved
+    sess_air.real_fdi_confirmed = sess_air.site_fdi = 36
+    sess_air.real_seed = pose_air.to_plan()
+    sess_air.real_decision_pose = pose_air
+    sess_air.real_missing = lambda _s: []
+    sess_air.real_inputs["canal_points"] = lambda: np.array([[10.0, 12.0, 21.0], [14.0, 12.0, 21.0]])
+    _approve_all_steps(sess_air)
+    with pytest.raises(WorkflowGateError):
+        real_plan._require_export(sess_air, DOCTOR, "XNav")
+
+    # 4. Additional fail-open bypass closures: forged PASS, np.bool_(True), NaN/Inf, empty-bone out-of-FOV
+    forged_fail_row = SafetyReport(
+        rows=(CheckRow("min_bone_wall_effective_mm", "Thành xương", 0.2, FAIL, ">= 1.0", "fail", True),),
+        verdict=PASS,
+        metrics={"min_bone_wall_effective_mm": 0.2},
+        reasons={},
+    )
+    assert safety_report_blocker(forged_fail_row) is not None
+
+    forged_empty_pass = SafetyReport(rows=(), verdict=PASS, metrics={}, reasons={})
+    assert safety_report_blocker(forged_empty_pass) is not None
+
+    ok_row = (CheckRow("min_bone_wall_effective_mm", "Thành xương", 2.0, PASS, ">= 1.0", "", True),)
+    for col_key in ("collision_canal", "collision_root", "collision_sinus"):
+        rep_np_bool = SafetyReport(
+            rows=ok_row,
+            verdict=PASS,
+            metrics={"min_bone_wall_effective_mm": 2.0, col_key: np.bool_(True)},
+            reasons={},
+        )
+        assert safety_report_blocker(rep_np_bool) is not None
+
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        rep_nan = SafetyReport(
+            rows=ok_row,
+            verdict=PASS,
+            metrics={"min_bone_wall_effective_mm": 2.0, "clearance_sinus_mm": bad_num},
+            reasons={},
+        )
+        assert safety_report_blocker(rep_nan) is not None
+
+    vol_empty = Volume(
+        data=np.zeros((24, 24, 24), dtype=np.float32), affine=np.eye(4), spacing=(1.0, 1.0, 1.0), series_uid="e"
+    )
+    ctx_empty = EditContext(
+        volume=vol_empty,
+        masks={"bone": LabelMap(np.zeros((24, 24, 24), dtype=bool), np.eye(4))},
+        graft_bone=None,
+        constraints=(),
+        pathway="maxilla",
+        error_budget_mm=0.5,
+        min_wall_mm=1.0,
+        bl_dir_lps=(1.0, 0.0, 0.0),
+    )
+    rep_empty_oof = evaluate_pose(ctx_empty, EditPose((500.0, 500.0, 500.0), (0.0, 0.0, 1.0), 4.0, 8.0))
+    blk_empty_oof = safety_report_blocker(rep_empty_oof, ctx_empty)
+    assert blk_empty_oof is not None and "FOV" in blk_empty_oof
+
+    # P3-1: no undefined Vec3 annotation in implant_edit.py
+    src_ie = (SLICER_ROOT / "ImplantVNLib" / "logic" / "implant_edit.py").read_text(encoding="utf-8")
+    assert "Vec3" not in src_ie
+
+
+def test_audit_v2161_p0_2_and_p2_2_reg_step_zero_echo_bool_overflow_and_non_emitted_fields():
+    class _FakeBoolArr:
+        def __array__(self, dtype=None):
+            arr = np.eye(4, dtype=bool)
+            return arr if dtype is None else arr.astype(dtype)
+
+    phi_secret = "PatientName=Nguyen_Van_A_0912-345-678_850HU"
+    phi_mat = [[1, 0, 0, phi_secret], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    overflow_mat = [[1, 0, 0, 10**400], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    huge_trans_mat = np.eye(4, dtype=np.float64)
+    huge_trans_mat[0, 3] = 1e200
+    bool_nested = [[i == j for j in range(4)] for i in range(4)]
+    bool_mv = memoryview(np.eye(4, dtype=bool))
+
+    dent = np.array([
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [5.0, 18.0, 0.0],
+        [12.0, 7.0, 11.0],
+        [25.0, 14.0, 4.0],
+    ], dtype=np.float64)
+    good_prop = reg_auto.register_dual_scan_markers(dent, dent)
+
+    def _make_p2v(**overrides: object) -> reg_p2v.PointToVolumeResult:
+        obj = reg_p2v.PointToVolumeResult(
+            np.eye(4), 0.15, 0.92, 0.3, np.eye(6), np.zeros(3), 0.5, 5, 0.85,
+            observability_ratio=0.5, metal_artifact_fraction=0.1, robust_weight_mode="huber",
+        )
+        for k, v in overrides.items():
+            object.__setattr__(obj, k, v)
+        return obj
+
+    for bad_pose in (phi_mat, overflow_mat, huge_trans_mat, np.eye(4, dtype=bool), bool_nested, _FakeBoolArr(), bool_mv):
+        with pytest.raises(reg.RegistrationError) as exc_p2v:
+            reg_step.p2v_diagnostics(_make_p2v(T_lps_from_ios=bad_pose))
+        for leak in ("PatientName", "Nguyen_Van_A", "0912-345-678", "850HU"):
+            assert leak not in str(exc_p2v.value)
+
+        with pytest.raises(reg.RegistrationError) as exc_ds:
+            reg_step.dual_scan_diagnostics(replace(good_prop, transform_denture_to_cbct=bad_pose))  # type: ignore[arg-type]
+        for leak in ("PatientName", "Nguyen_Van_A", "0912-345-678", "850HU"):
+            assert leak not in str(exc_ds.value)
+
+        with pytest.raises(reg.RegistrationError) as exc_bc:
+            reg_step.dual_scan_diagnostics(
+                replace(good_prop, status=reg_auto.STATUS_UNKNOWN, transform_denture_to_cbct=None, best_candidate=bad_pose)  # type: ignore[arg-type]
+            )
+        for leak in ("PatientName", "Nguyen_Van_A", "0912-345-678", "850HU"):
+            assert leak not in str(exc_bc.value)
+
+    for bad_base in (np.eye(4, dtype=bool), bool_nested, _FakeBoolArr(), bool_mv, overflow_mat):
+        with pytest.raises((reg.RegistrationError, frames.FrameError)):
+            reg_step.manual_transform(bad_base, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])  # type: ignore[arg-type]
+
+    # P2-2: p2v_diagnostics observability_ratio <= 1.0, information_matrix, and center_lps_mm
+    for bad_p2v in (
+        _make_p2v(observability_ratio=1e200),
+        _make_p2v(observability_ratio=1.05),
+        _make_p2v(information_matrix=np.eye(6, dtype=bool)),
+        _make_p2v(information_matrix=-np.eye(6)),
+        _make_p2v(information_matrix=np.ones((4, 4))),
+        _make_p2v(information_matrix=[[phi_secret] * 6] * 6),
+        _make_p2v(center_lps_mm=np.array([True, False, False])),
+        _make_p2v(center_lps_mm=np.array([1e200, 0.0, 0.0])),
+        _make_p2v(center_lps_mm=[phi_secret, 0.0, 0.0]),
+    ):
+        with pytest.raises(reg.RegistrationError) as exc_nf:
+            reg_step.p2v_diagnostics(bad_p2v)
+        assert "Nguyen_Van_A" not in str(exc_nf.value)
+
+    # P2-2: dual_scan_diagnostics non-emitted seconds field
+    for bad_sec in (
+        "not_a_dict",
+        {phi_secret: 0.1},
+        {"total": True},
+        {"total": -0.1},
+        {"total": float("nan")},
+        {"total": 10**400},
+    ):
+        with pytest.raises(reg.RegistrationError) as exc_sec:
+            reg_step.dual_scan_diagnostics(replace(good_prop, seconds=bad_sec))  # type: ignore[arg-type]
+        assert "Nguyen_Van_A" not in str(exc_sec.value)
+
+
+def test_audit_v2161_p1_1_draft_pdf_str_subclass_non_str_and_phi_key_zero_echo(tmp_path: Path):
+    class _LyingF06Str(str):
+        def __str__(self) -> str:
+            return "850 HU Misch D2"
+
+    class _SneakyF06Obj:
+        def __str__(self) -> str:
+            return "850 HU Misch D2"
+
+    b_real = _synth_real_bundle(tmp_path / "real", pathway="mandible")
+    for bad_ref in (_LyingF06Str("CAT-SAFE"), _LyingF06Str("")):
+        sess = ShellSession(pathway="mandible", workflow_mode="demo")
+        sess.load_real_bundle(b_real)
+        sess.draft_implant_pose = EditPose((12.0, 12.0, 4.0), (0.0, 0.0, 1.0), 4.0, 8.0, catalog_ref=bad_ref)
+        out_dir = tmp_path / f"out_{len(bad_ref)}"
+        out_dir.mkdir()
+        with pytest.raises(WorkflowGateError):
+            sess.export_draft_report(out_dir)
+        assert list(out_dir.iterdir()) == []
+
+    sneaky_pdf = tmp_path / "sneaky.pdf"
+    with pytest.raises(WorkflowGateError):
+        shell_logic._render_draft_pdf(
+            [{"title": "T", "notes": [], "items": [{"label": "L", "value": _SneakyF06Obj()}]}],
+            "SYNTH-1",
+            sneaky_pdf,
+        )
+    assert not sneaky_pdf.exists()
+
+    # PHI dict key containing F06 suffix MUST NOT echo raw PHI key in WorkflowGateError
+    phi_key_pdf = tmp_path / "phi_key.pdf"
+    with pytest.raises(WorkflowGateError) as exc_key:
+        shell_logic._render_draft_pdf(
+            [{"title": "T", "notes": [], "items": [], "PatientName_Nguyen_Van_A_density": 1}],
+            "SYNTH-1",
+            phi_key_pdf,
+        )
+    assert "PatientName" not in str(exc_key.value)
+    assert "Nguyen_Van_A" not in str(exc_key.value)
+    assert not phi_key_pdf.exists()
+
+    # _reject_phi_in_sections executes BEFORE reject_quantitative_density
+    phi_first_pdf = tmp_path / "phi_first.pdf"
+    with pytest.raises(ReportPDFError) as exc_phi:
+        shell_logic._render_draft_pdf(
+            [{"title": "T", "notes": ["0912-345-678"], "items": [], "Misch_D2_density": 1}],
+            "SYNTH-1",
+            phi_first_pdf,
+        )
+    assert "0912" not in str(exc_phi.value)
+    assert not phi_first_pdf.exists()
+
+
+def test_audit_v2161_p1_2_combining_diacritic_ai_spoofs_and_lying_str_blocked(tmp_path: Path):
+    class _LyingStr(str):
+        def __str__(self) -> str:
+            return "claude"
+
+    b_mand = _synth_real_bundle(tmp_path / "mand", pathway="mandible")
+    pose_std = EditPose((12.0, 12.0, 4.0), (0.0, 0.0, 1.0), 4.0, 8.0, implant_kind="standard")
+    sess_demo = ShellSession(pathway="mandible", workflow_mode="demo")
+    sess_demo.demo_bundle = b_mand
+    sess_demo.real_seed = pose_std.to_plan("standard")
+
+    ai_spoofs = (
+        "c\u0308laude",
+        "ch\u0301atgpt",
+        "g\u0301pt",
+        "l\u0301lm",
+        "b\u0301ot",
+        "a\u0308i",
+        "a\u0301.i\u0308.",
+        "o\u03081-preview",
+        "deskC\u0308odex6",
+        _LyingStr("BAC-SI-TAI-MAY"),
+    )
+    for spoof in ai_spoofs:
+        assert is_ai_actor(spoof) is True, repr(spoof)
+        with pytest.raises(WorkflowGateError):
+            assert_human_clinician(spoof)
+        g = WorkflowGate()
+        with pytest.raises(WorkflowGateError):
+            g.approve_step(1, spoof)
+        assert g.graph.a["case_intake"].state == "draft_ai"
+        with pytest.raises(WorkflowGateError):
+            chairside_export.require_export(sess_demo, spoof)
+
+    for human_name in (
+        "BS. Nguyễn Văn Ái",
+        unicodedata.normalize("NFD", "BS. Nguyễn Văn Ái"),
+        "BS Nguyễn Thị Ái",
+        "BS. Lê Hoàng Hải",
+        "Bác sĩ Trần Đại",
+        "Dr. Claudette",
+        "Dr. A1",
+        DOCTOR,
+    ):
+        assert is_ai_actor(human_name) is False, repr(human_name)
+        cleaned = assert_human_clinician(human_name)
+        assert type(cleaned) is str and len(cleaned) > 0
+
+
+def test_audit_v2161_p1_3_and_p2_3_decision_panel_locks_preview_editor_and_bool_steps(tmp_path: Path):
+    approved = _approved_values()
+    b_real = _synth_real_bundle(
+        tmp_path / "real_ro", pathway="mandible", with_roots=True, root_collides=False, bl_dir_lps=(1.0, 0.0, 0.0)
+    )
+    pose = EditPose((12.0, 12.0, 4.0), (0.0, 0.0, 1.0), 4.0, 8.0)
+    sess = ShellSession(pathway="mandible", workflow_mode="audit")
+    sess.load_real_bundle(b_real)
+    sess.approved_values = lambda: approved
+    sess.real_fdi_confirmed = sess.site_fdi = 36
+    sess.real_seed = pose.to_plan()
+    sess.real_missing = lambda _s: []
+    sess.real_inputs["canal_points"] = lambda: 3
+    _approve_all_steps(sess)
+
+    guard_fn = sess._decision_approval_guard(sess.decision_inputs(), (None, None))
+    assert guard_fn() is None
+
+    # 1. Read-only patient_consultation MUST refuse bind_demo_decision_panel (no pose mutation, no EKB file)
+    sess.switch_mode("patient_consultation")
+    assert guard_fn() is not None
+    bound_contexts: list[object] = []
+    fake_panel = SimpleNamespace(bind_context=bound_contexts.append)
+    kb_path = b_real.out_dir / "ekb_real_panel.jsonl"
+    assert not kb_path.exists()
+    assert sess.real_decision_pose is None
+    assert sess.bind_demo_decision_panel(fake_panel, DOCTOR) is False
+    assert bound_contexts == []
+    assert sess.real_decision_pose is None
+    assert not kb_path.exists()
+
+    # 2. demo_mode + intake_blocked on phantom bundle MUST refuse bind_demo_decision_panel
+    b_ph = _synth_phantom_bundle(tmp_path / "ph_blk")
+    sess_ph_demo = ShellSession(pathway="mandible", workflow_mode="demo")
+    sess_ph_demo.load_demo_bundle(b_ph)
+    sess_ph_demo.gate.set_intake_blocked(["DICOM PHI violation"])
+    assert sess_ph_demo.bind_demo_decision_panel(fake_panel, DOCTOR) is False
+    assert bound_contexts == []
+
+    # 3. Direct PlacementEditor(preview_only=False) MUST check gate.is_preview_mode in edit_blocker()
+    ctx_ph = EditContext.from_bundle(b_ph)
+    gate_prev = WorkflowGate("mandible")
+    for idx in range(1, 7):
+        gate_prev.approve_step(idx, DOCTOR)
+    gate_prev.set_preview_mode(True)
+    ed_direct = PlacementEditor(
+        ctx_ph,
+        gate_prev,
+        EditPose.from_pose(b_ph.selected_implant),
+        actor_provider=lambda: DOCTOR,
+        step_available=lambda _: True,
+        delay_ms=0,
+        preview_only=False,
+    )
+    assert ed_direct.edit_blocker() is not None
+    with pytest.raises(PlacementEditError):
+        ed_direct.set_platform((13.0, 12.0, 4.0))
+    assert gate_prev.graph.a["implant_candidates"].version == 1
+    assert gate_prev.graph.a["implant_candidates"].state == "draft_ai"
+
+    # 4. P2-3: bool step indices rejected in ShellSession.step_available & WorkflowGate.step_spec
+    for mode in ("audit", "demo"):
+        s_bool = ShellSession(workflow_mode=mode)
+        for bad_step in (True, False):
+            with pytest.raises(WorkflowGateError):
+                s_bool.step_available(bad_step)  # type: ignore[arg-type]
+            with pytest.raises(WorkflowGateError):
+                s_bool.gate.step_spec(bad_step)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

@@ -18,9 +18,15 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from ivn.decision.model import _AI_EXACT_TOKENS
 from ivn.review import Artifact, ReviewError, ReviewGraph
 
+_COMBINING_OR_FORMAT_CATS = frozenset({"Cf", "Mn", "Mc", "Me"})
+_VIETNAMESE_AI_SYLLABLES = frozenset({"ái", "ài", "ải", "ãi", "ại"})
 _AI_GATE_TOKENS = _AI_EXACT_TOKENS | {"automated"}
+_AI_STRIPPED_TOKENS = frozenset(_AI_GATE_TOKENS - {"ai"})
 _AI_GATE_VERSIONED = re.compile(
     r"(?:%s)\d\w*" % "|".join(sorted(_AI_GATE_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
+)
+_AI_STRIPPED_VERSIONED = re.compile(
+    r"(?:%s)\d\w*" % "|".join(sorted(_AI_STRIPPED_TOKENS - {"none", "null", "nan"}, key=len, reverse=True))
 )
 _AI_DOTTED_RE = re.compile(
     r"(?<![^\W_])(?:a\s*\.\s*i|l\s*\.\s*l\s*\.\s*m)\.?(?![^\W_])",
@@ -30,7 +36,6 @@ _AI_REASONING_RE = re.compile(
     r"(?<![^\W_])o[134](?:[-_.]?(?:preview|mini|pro))(?![^\W_])",
     re.IGNORECASE,
 )
-_AI_MULTI_CHAR_TOKENS = frozenset(t for t in _AI_GATE_TOKENS if len(t) >= 4)
 
 CLINICAL_DISCLAIMER_VI = "NGHIÊN CỨU NỘI BỘ — KHÔNG DÙNG ĐIỀU TRỊ THẬT"
 
@@ -41,8 +46,17 @@ class WorkflowGateError(ReviewError):
     """Raised when a workflow gate invariant or actor check fails."""
 
 
+def _clean_actor_text(text: str) -> str:
+    """Normalize NFKC (preserving precomposed Vietnamese Lu/Ll letters) and strip Cf/Mn/Mc/Me marks."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKC", text)
+        if unicodedata.category(ch) not in _COMBINING_OR_FORMAT_CATS
+    )
+
+
 def _actor_tokens(name: str) -> Iterable[str]:
-    for word in re.findall(r"[^\W_]+", name):  # Unicode alphanumerics only
+    cleaned = _clean_actor_text(name)
+    for word in re.findall(r"[^\W_]+", cleaned):  # Unicode alphanumerics after uncomposed mark strip
         # Retain the whole word for mixed case (CoDeX), and split both
         # deskCodex6 and BSAssistant12 while the case boundaries still exist.
         yield word
@@ -59,24 +73,32 @@ def _actor_tokens(name: str) -> Iterable[str]:
 
 
 def is_ai_actor(actor: Optional[str]) -> bool:
-    """Return True if *actor* is empty, system, or an AI/agent identity."""
-    if not isinstance(actor, str):
+    """Return True if *actor* is empty, non-plain-str, system, or an AI/agent identity."""
+    if type(actor) is not str:
         return True
-    name = "".join(ch for ch in unicodedata.normalize("NFKC", actor)
-                   if unicodedata.category(ch) != "Cf")
-    if _AI_DOTTED_RE.search(name) is not None or _AI_REASONING_RE.search(name) is not None:
+    name = _clean_actor_text(actor)
+    name_ascii = "".join(
+        ch for ch in unicodedata.normalize("NFD", name)
+        if unicodedata.category(ch) not in _COMBINING_OR_FORMAT_CATS
+    )
+    if (
+        _AI_DOTTED_RE.search(name) is not None
+        or _AI_DOTTED_RE.search(name_ascii) is not None
+        or _AI_REASONING_RE.search(name) is not None
+        or _AI_REASONING_RE.search(name_ascii) is not None
+    ):
         return True
     identified = False
     for token in _actor_tokens(name):
         identified = True
-        # Dotted capital I folds to two code points. Keep Vietnamese accents on short tokens ("Ái").
+        # Dotted capital I folds to two code points. Keep Vietnamese accents on "Ái" -> "ái".
         folded = token.casefold().replace("i\u0307", "i")
         stem = re.sub(r"\d+$", "", folded)
-        # Strip combining diacritics only on longer (>=4-char) multi-letter tokens so spoofs like
-        # "c\u0301laude" are caught without colliding with Vietnamese names like "Ái" / "Hải".
+        # Strip NFD combining marks against all non-"ai" AI tokens (including 3-char gpt/llm/bot)
+        # so precomposed Latin-Extended spoofs ("ǵpt", "ĺlm", "ćlaude") are blocked while "Ái" stays human.
         stripped = "".join(
             ch for ch in unicodedata.normalize("NFD", folded)
-            if unicodedata.category(ch) != "Mn"
+            if unicodedata.category(ch) not in _COMBINING_OR_FORMAT_CATS
         )
         stripped_stem = re.sub(r"\d+$", "", stripped)
         if (
@@ -84,22 +106,22 @@ def is_ai_actor(actor: Optional[str]) -> bool:
             or (stem and stem in _AI_GATE_TOKENS)
             or _AI_GATE_VERSIONED.fullmatch(folded) is not None
             or folded.startswith(("agent", "subagent"))
-            or (len(stripped) >= 4 and (
-                stripped in _AI_MULTI_CHAR_TOKENS
-                or (len(stripped_stem) >= 4 and stripped_stem in _AI_MULTI_CHAR_TOKENS)
-                or _AI_GATE_VERSIONED.fullmatch(stripped) is not None
-                or stripped.startswith(("agent", "subagent"))
-            ))
+            or stripped in _AI_STRIPPED_TOKENS
+            or (stripped == "ai" and folded not in _VIETNAMESE_AI_SYLLABLES)
+            or (stripped_stem and stripped_stem in _AI_STRIPPED_TOKENS)
+            or _AI_STRIPPED_VERSIONED.fullmatch(stripped) is not None
+            or stripped.startswith(("agent", "subagent"))
         ):
             return True
     return not identified
 
 
 def assert_human_clinician(actor: Optional[str], action: str = "duyệt") -> str:
-    """Fail closed if *actor* is not an identified human clinician."""
-    if is_ai_actor(actor):
-        raise WorkflowGateError(f"AI/agent không được phép {action}: actor={actor!r}")
-    return str(actor).strip()
+    """Fail closed if *actor* is not an exact plain-``str`` identified human clinician."""
+    if type(actor) is not str or is_ai_actor(actor):
+        shown = actor if type(actor) is str else f"<{type(actor).__name__}>"
+        raise WorkflowGateError(f"AI/agent không được phép {action}: actor={shown!r}")
+    return str.__str__(actor).strip()
 
 
 @dataclass(frozen=True)
@@ -310,8 +332,8 @@ class WorkflowGate:
             raise WorkflowGateError(f"Chế độ Trải nghiệm (demo) không được thay đổi ReviewGraph ({action})")
 
     def step_spec(self, step_idx: int) -> StepSpec:
-        if not 1 <= step_idx <= len(STEPS):
-            raise WorkflowGateError(f"Bước không hợp lệ: {step_idx} (chỉ có 1..{len(STEPS)})")
+        if isinstance(step_idx, bool) or not isinstance(step_idx, int) or not 1 <= step_idx <= len(STEPS):
+            raise WorkflowGateError(f"Bước không hợp lệ: {step_idx!r} (chỉ có 1..{len(STEPS)})")
         return STEPS[step_idx - 1]
 
     def _expected_step_artifacts(self, step_idx: int) -> Tuple[str, ...]:

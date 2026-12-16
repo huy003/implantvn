@@ -315,9 +315,28 @@ def _exclude_vertices(mesh: Mesh, held: Optional[np.ndarray]) -> tuple[Mesh, Opt
 
 
 def _checked_pose(pose: np.ndarray) -> np.ndarray:
-    mat = np.asarray(pose, dtype=np.float64)
-    if not np.all(np.isfinite(mat)):
-        raise frames.FrameError("Tư thế đăng ký chứa NaN hoặc Inf")
+    _reject_bool_input(pose, "pose")
+    if isinstance(pose, (str, bytes, bytearray)) or np.ma.isMaskedArray(pose):
+        raise frames.FrameError("Tư thế đăng ký không phải ma trận số thực 4x4 hữu hạn")
+    try:
+        raw = np.asarray(pose)
+        if raw.dtype == np.dtype(bool):
+            raise reg.RegistrationError("pose: không chấp nhận mảng bool")
+        if raw.dtype == np.dtype(object):
+            for elem in raw.flat:
+                if isinstance(elem, (bool, np.bool_)):
+                    raise reg.RegistrationError("pose: không chấp nhận giá trị bool")
+                if not isinstance(elem, (int, float, np.integer, np.floating)):
+                    raise frames.FrameError("Tư thế đăng ký không phải ma trận số thực 4x4 hữu hạn")
+        elif raw.dtype.kind not in "iuf":
+            raise frames.FrameError("Tư thế đăng ký không phải ma trận số thực 4x4 hữu hạn")
+        mat = np.asarray(raw, dtype=np.float64)
+    except (reg.RegistrationError, frames.FrameError):
+        raise
+    except (TypeError, ValueError, OverflowError, NotImplementedError):
+        raise frames.FrameError("Tư thế đăng ký không phải ma trận số thực 4x4 hữu hạn") from None
+    if mat.shape != (4, 4) or not np.all(np.isfinite(mat)):
+        raise frames.FrameError("Tư thế đăng ký chứa NaN/Inf hoặc sai kích thước 4x4")
     frames.assert_rigid(mat, tol=1e-9, name="transform_ios_to_cbct")
     if not np.array_equal(mat[3], [0, 0, 0, 1]) or not np.allclose(
         mat[:3, :3].T @ mat[:3, :3], np.eye(3), atol=1e-9, rtol=0
@@ -607,18 +626,41 @@ def bite_scan_qc(bundle: Any, primary: int, reference: int, bite_index: int, *,
         return BiteScanQC(f"Dữ liệu bite/SHOT không hợp lệ · {exc}")
 
 
-def _reject_bool_input(value: Any, label: str) -> None:
+def _reject_bool_input(value: Any, label: str, *, _depth: int = 0) -> None:
+    if _depth > 8:
+        raise reg.RegistrationError(f"{label}: cấu trúc đầu vào lồng nhau quá sâu")
     if isinstance(value, (bool, np.bool_)):
         raise reg.RegistrationError(f"{label}: không chấp nhận kiểu bool")
+    if isinstance(value, memoryview):
+        if value.format == "?":
+            raise reg.RegistrationError(f"{label}: không chấp nhận memoryview kiểu bool")
+        try:
+            arr_mv = np.asarray(value)
+        except Exception:  # noqa: BLE001
+            raise reg.RegistrationError(f"{label}: memoryview đầu vào không hợp lệ") from None
+        if arr_mv.dtype == np.dtype(bool) or (
+            arr_mv.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in arr_mv.flat)
+        ):
+            raise reg.RegistrationError(f"{label}: không chấp nhận mảng bool")
+        return
     if isinstance(value, np.ndarray):
         if value.dtype == np.dtype(bool):
             raise reg.RegistrationError(f"{label}: không chấp nhận mảng bool")
         if value.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in value.flat):
             raise reg.RegistrationError(f"{label}: không chấp nhận giá trị bool")
         return
+    if hasattr(value, "__array__") or hasattr(value, "__array_interface__"):
+        try:
+            arr_custom = np.asarray(value)
+        except Exception:  # noqa: BLE001
+            raise reg.RegistrationError(f"{label}: đối tượng mảng đầu vào không hợp lệ") from None
+        if arr_custom.dtype == np.dtype(bool) or (
+            arr_custom.dtype == np.dtype(object) and any(isinstance(x, (bool, np.bool_)) for x in arr_custom.flat)
+        ):
+            raise reg.RegistrationError(f"{label}: không chấp nhận mảng bool")
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         for item in value:
-            _reject_bool_input(item, label)
+            _reject_bool_input(item, label, _depth=_depth + 1)
 
 
 def manual_transform(
@@ -681,18 +723,79 @@ def _triplet_seed(ios: Mesh, target: Mesh, preset: RegistrationPreset) -> np.nda
     return _checked_pose(result.transform)
 
 
+_MAX_DIAG_COORD_MM = 1e100
+_MAX_DIAG_INFO_ENTRY = 1e200
+
+
 def _checked_observability_ratio(value: Optional[float]) -> Optional[float]:
     if value is None:
         return None
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
-        raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn >= 0")
+        raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn trong [0, 1]")
     try:
         out = float(value)
     except OverflowError:
         raise reg.RegistrationError("observability_ratio: vượt phạm vi float64") from None
-    if not math.isfinite(out) or out < 0.0:
-        raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn >= 0")
-    return out
+    if not math.isfinite(out) or out < 0.0 or out > 1.0 + 1e-12:
+        raise reg.RegistrationError("observability_ratio: cần số thực hữu hạn trong [0, 1]")
+    return min(out, 1.0)
+
+
+def _checked_diag_pose(pose: Any, field_name: str) -> np.ndarray:
+    try:
+        mat = _checked_pose(pose)
+    except (reg.RegistrationError, frames.FrameError, TypeError, ValueError, OverflowError, NotImplementedError):
+        raise reg.RegistrationError(f"{field_name} không phải biến đổi cứng SE(3) hợp lệ") from None
+    if float(np.max(np.abs(mat[:3, 3]))) > _MAX_DIAG_COORD_MM:
+        raise reg.RegistrationError(f"{field_name} có thành phần tịnh tiến vượt giới hạn an toàn")
+    return mat
+
+
+def _checked_numeric_ndarray(raw_val: Any, field_name: str, expected_shape: tuple[int, ...]) -> np.ndarray:
+    _reject_bool_input(raw_val, field_name)
+    if isinstance(raw_val, (str, bytes, bytearray)) or np.ma.isMaskedArray(raw_val):
+        raise reg.RegistrationError(f"{field_name}: cần mảng số thực hữu hạn kích thước {expected_shape}")
+    try:
+        arr0 = np.asarray(raw_val)
+        if arr0.dtype == np.dtype(bool):
+            raise reg.RegistrationError(f"{field_name}: không chấp nhận mảng bool")
+        if arr0.dtype == np.dtype(object):
+            for elem in arr0.flat:
+                if isinstance(elem, (bool, np.bool_)) or not isinstance(elem, (int, float, np.integer, np.floating)):
+                    raise reg.RegistrationError(f"{field_name}: cần mảng số thực hữu hạn kích thước {expected_shape}")
+        elif arr0.dtype.kind not in "iuf":
+            raise reg.RegistrationError(f"{field_name}: cần mảng số thực hữu hạn kích thước {expected_shape}")
+        arr = np.asarray(arr0, dtype=np.float64)
+    except reg.RegistrationError:
+        raise
+    except (TypeError, ValueError, OverflowError, NotImplementedError):
+        raise reg.RegistrationError(f"{field_name}: cần mảng số thực hữu hạn kích thước {expected_shape}") from None
+    if arr.shape != expected_shape or not np.all(np.isfinite(arr)):
+        raise reg.RegistrationError(f"{field_name}: cần mảng số thực hữu hạn kích thước {expected_shape}")
+    return arr
+
+
+def _checked_p2v_info_matrix(raw_info: Any) -> np.ndarray:
+    info = _checked_numeric_ndarray(raw_info, "information_matrix", (6, 6))
+    max_abs = float(np.max(np.abs(info)))
+    if max_abs > _MAX_DIAG_INFO_ENTRY:
+        raise reg.RegistrationError("information_matrix vượt giới hạn số học an toàn")
+    if not np.allclose(info, info.T, atol=1e-6, rtol=1e-6):
+        raise reg.RegistrationError("information_matrix phải đối xứng 6x6")
+    try:
+        eigs = np.linalg.eigvalsh(0.5 * (info + info.T))
+    except np.linalg.LinAlgError:
+        raise reg.RegistrationError("information_matrix không phân rã trị riêng được") from None
+    if not np.all(np.isfinite(eigs)) or float(eigs[0]) < -1e-6 * max(1.0, max_abs):
+        raise reg.RegistrationError("information_matrix phải xác định không âm (PSD)")
+    return info
+
+
+def _checked_p2v_center(raw_center: Any) -> np.ndarray:
+    center = _checked_numeric_ndarray(raw_center, "center_lps_mm", (3,))
+    if float(np.max(np.abs(center))) > _MAX_DIAG_COORD_MM:
+        raise reg.RegistrationError("center_lps_mm vượt giới hạn tọa độ an toàn")
+    return center
 
 
 def _checked_diag_real(
@@ -753,10 +856,9 @@ def p2v_diagnostics(result: reg_p2v.PointToVolumeResult) -> dict[str, Any]:
         raise reg.RegistrationError("Hệ tọa độ P2V bắt buộc là 'CBCT_LPS'")
     if result.requires_doctor_confirmation is not True:
         raise reg.RegistrationError("P2V bắt buộc giữ requires_doctor_confirmation=True")
-    try:
-        _checked_pose(result.T_lps_from_ios)
-    except (frames.FrameError, TypeError, ValueError) as exc:
-        raise reg.RegistrationError(f"T_lps_from_ios không phải biến đổi cứng SE(3): {exc}") from None
+    _checked_diag_pose(result.T_lps_from_ios, "T_lps_from_ios")
+    _checked_p2v_info_matrix(result.information_matrix)
+    _checked_p2v_center(result.center_lps_mm)
 
     obs_ratio = _checked_observability_ratio(result.observability_ratio)
     threshold = float(reg_p2v._OBS_MIN_SV_RATIO)
@@ -799,8 +901,8 @@ def p2v_diagnostics(result: reg_p2v.PointToVolumeResult) -> dict[str, Any]:
     try:
         validate_clean_nested_payload(payload)
         json.dumps(payload, allow_nan=False)
-    except (PhiF06GuardError, TypeError, ValueError) as exc:
-        raise reg.RegistrationError(f"Chẩn đoán P2V vi phạm an toàn PHI/F06/JSON: {exc}") from None
+    except (PhiF06GuardError, TypeError, ValueError):
+        raise reg.RegistrationError("Chẩn đoán P2V vi phạm an toàn PHI/F06/JSON") from None
     return payload
 
 
@@ -1317,14 +1419,23 @@ def dual_scan_diagnostics(proposal: reg_auto.DualScanMarkerProposal) -> dict[str
     if proposal.status == reg_auto.STATUS_ESTIMATED:
         if proposal.transform_denture_to_cbct is None:
             raise reg.RegistrationError("ESTIMATED bắt buộc có transform_denture_to_cbct hợp lệ")
-        try:
-            _checked_pose(proposal.transform_denture_to_cbct)
-        except (frames.FrameError, TypeError, ValueError) as exc:
-            raise reg.RegistrationError(f"transform_denture_to_cbct không phải biến đổi cứng SE(3): {exc}") from None
+        _checked_diag_pose(proposal.transform_denture_to_cbct, "transform_denture_to_cbct")
         if len(cbct_idx) < 3 or rms_val is None or max_val is None:
             raise reg.RegistrationError("ESTIMATED bắt buộc có >= 3 cặp hạt và rms_mm/max_error_mm hữu hạn")
     elif proposal.transform_denture_to_cbct is not None:
         raise reg.RegistrationError("UNKNOWN không được mang transform_denture_to_cbct hoạt động")
+
+    if proposal.best_candidate is not None:
+        _checked_diag_pose(proposal.best_candidate, "best_candidate")
+
+    if type(proposal.seconds) is not dict:
+        raise reg.RegistrationError("seconds phải là dict thuần")
+    for sec_key, sec_val in proposal.seconds.items():
+        try:
+            clean_sec_key = validate_clean_identifier(sec_key, field_name="seconds_key", ascii_only=True)
+        except PhiF06GuardError as exc:
+            raise reg.RegistrationError(f"Khóa thời gian Dual-Scan không hợp lệ: {exc}") from None
+        _checked_diag_real(sec_val, f"seconds[{clean_sec_key}]", lo=0.0)
 
     if type(proposal.metrics) is not dict:
         raise reg.RegistrationError("metrics phải là dict thuần")
@@ -1368,8 +1479,8 @@ def dual_scan_diagnostics(proposal: reg_auto.DualScanMarkerProposal) -> dict[str
     try:
         validate_clean_nested_payload(payload)
         json.dumps(payload, allow_nan=False)
-    except (PhiF06GuardError, TypeError, ValueError) as exc:
-        raise reg.RegistrationError(f"Chẩn đoán Dual-Scan vi phạm an toàn PHI/F06/JSON: {exc}") from None
+    except (PhiF06GuardError, TypeError, ValueError):
+        raise reg.RegistrationError("Chẩn đoán Dual-Scan vi phạm an toàn PHI/F06/JSON") from None
     return payload
 
 
