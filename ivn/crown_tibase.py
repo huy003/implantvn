@@ -176,31 +176,16 @@ class EmergenceProfileSpec:
     sides: int = BSR_EMERGENCE_SIDES
 
     def validate(self) -> None:
-        def num(name: str, v: Any) -> float:
-            if isinstance(v, (bool, np.bool_, str, bytes)) or not isinstance(v, (int, float, np.integer, np.floating)):
-                raise CrownTiBaseError(f"emergence_profile.{name}: cần số thực, nhận {v!r}")
-            x = float(v)
-            if not math.isfinite(x):
-                raise CrownTiBaseError(f"emergence_profile.{name}: phải hữu hạn, nhận {v!r}")
-            return x
-
-        d = num("tibase_diameter_mm", self.tibase_diameter_mm)
-        if d <= 0.0:
-            raise CrownTiBaseError(f"emergence_profile.tibase_diameter_mm phải > 0, nhận {d}")
-        h = num("bevel_height_h_mm", self.bevel_height_h_mm)
-        if h <= 0.0:
-            raise CrownTiBaseError(f"emergence_profile.bevel_height_h_mm phải > 0, nhận {h}")
-        z0 = num("margin_z_offset_mm", self.margin_z_offset_mm)
-        if z0 < 0.0:
-            raise CrownTiBaseError(f"emergence_profile.margin_z_offset_mm phải >= 0, nhận {z0}")
-        bf = num("bevel_factor", self.bevel_factor)
-        if bf <= 0.0:
-            raise CrownTiBaseError(f"emergence_profile.bevel_factor phải > 0, nhận {bf}")
-        os_ = num("outer_scale", self.outer_scale)
+        d = _strict_real_tb(self.tibase_diameter_mm, "emergence_profile.tibase_diameter_mm", positive=True, max_abs=1e6)
+        h = _strict_real_tb(self.bevel_height_h_mm, "emergence_profile.bevel_height_h_mm", positive=True, max_abs=1e6)
+        z0 = _strict_real_tb(
+            self.margin_z_offset_mm, "emergence_profile.margin_z_offset_mm", non_negative=True, max_abs=1e6
+        )
+        bf = _strict_real_tb(self.bevel_factor, "emergence_profile.bevel_factor", positive=True, max_abs=1e6)
+        os_ = _strict_real_tb(self.outer_scale, "emergence_profile.outer_scale", max_abs=1e6)
         if os_ <= 1.0:
             raise CrownTiBaseError(f"emergence_profile.outer_scale phải > 1, nhận {os_}")
-        if isinstance(self.sides, (bool, np.bool_)) or not isinstance(self.sides, (int, np.integer)) or int(self.sides) < 3:
-            raise CrownTiBaseError(f"emergence_profile.sides phải là số nguyên >= 3, nhận {self.sides!r}")
+        _strict_int_tb(self.sides, "emergence_profile.sides", min_val=3, max_val=100000)
         r0 = 0.5 * d
         bevel = bf * h
         r_bev = r0 + bevel
@@ -258,42 +243,37 @@ class CrownTiBaseParams:
     emergence_profile: Optional[EmergenceProfileSpec] = None  # V2-72 opt-in: dụng cụ cắt vát 45° BSR CAD!0x1802582e0
 
     def validate(self) -> None:
-        def num(name: str, v: Any) -> float:
-            if isinstance(v, (bool, np.bool_, str, bytes)) or not isinstance(v, (int, float, np.integer, np.floating)):
-                raise CrownTiBaseError(f"{name}: cần số thực, nhận {v!r}")
-            x = float(v)
-            if not math.isfinite(x):
-                raise CrownTiBaseError(f"{name}: phải hữu hạn, nhận {v!r}")
-            return x
-
-        if num("gap_mm", self.gap_mm) <= 0.0:
-            raise CrownTiBaseError("gap_mm phải > 0 (khe xi măng bắt buộc, không mặc định)")
-        t = num("min_thickness_mm", self.min_thickness_mm)
+        _strict_int_tb(self.max_voxels, "max_voxels", min_val=1, max_val=1 << 62)
+        _strict_int_tb(self.max_pair_evals, "max_pair_evals", min_val=1, max_val=1 << 62)
+        _strict_real_tb(self.gap_mm, "gap_mm", positive=True, max_abs=1e6)
+        t = _strict_real_tb(self.min_thickness_mm, "min_thickness_mm", max_abs=1e6)
         if not 0.05 <= t <= 2.5:
             raise CrownTiBaseError(f"min_thickness_mm phải trong [0.05, 2.5] (miền BSR), nhận {t}")
-        if not -3.0 <= num("tibase_margin_mm", self.tibase_margin_mm) <= 3.0:
+        tm = _strict_real_tb(self.tibase_margin_mm, "tibase_margin_mm", max_abs=1e6)
+        if not -3.0 <= tm <= 3.0:
             raise CrownTiBaseError("tibase_margin_mm phải trong [-3, 3] (miền BSR)")
-        if num("chimney_cut_below_top_mm", self.chimney_cut_below_top_mm) <= 0.0:
-            raise CrownTiBaseError("chimney_cut_below_top_mm phải > 0")
-        if num("chimney_extension_mm", self.chimney_extension_mm) <= 0.0:
-            raise CrownTiBaseError("chimney_extension_mm phải > 0")
-        if self.chimney_reach not in CHIMNEY_REACHES:
-            raise CrownTiBaseError(f"chimney_reach phải thuộc {CHIMNEY_REACHES}, nhận {self.chimney_reach!r}")
-        if num("local_tolerance_mm", self.local_tolerance_mm) <= 0.0:
-            raise CrownTiBaseError("local_tolerance_mm phải > 0")
+        _strict_real_tb(self.chimney_cut_below_top_mm, "chimney_cut_below_top_mm", positive=True, max_abs=1e6)
+        _strict_real_tb(self.chimney_extension_mm, "chimney_extension_mm", positive=True, max_abs=1e6)
+        if type(self.chimney_reach) is not str or self.chimney_reach not in CHIMNEY_REACHES:
+            raise CrownTiBaseError(
+                f"chimney_reach phải thuộc {CHIMNEY_REACHES}, nhận {_safe_repr_tb(self.chimney_reach)}"
+            )
+        _strict_real_tb(self.local_tolerance_mm, "local_tolerance_mm", positive=True, max_abs=1e6)
         if not isinstance(self.screw_channel_enabled, (bool, np.bool_)):
             raise CrownTiBaseError("screw_channel_enabled phải là bool")
         if not isinstance(self.min_thickness_shell_clip, (bool, np.bool_)):
             raise CrownTiBaseError("min_thickness_shell_clip phải là bool")
-        s = num("spacing_mm", self.spacing_mm)
-        if s <= 0.0:
-            raise CrownTiBaseError("spacing_mm phải > 0")
+        s = _strict_real_tb(self.spacing_mm, "spacing_mm", positive=True, max_abs=1e6)
         if s > t / 3.0 + 1e-12:
             raise CrownTiBaseError(
                 f"spacing_mm={s} quá thô so với min_thickness_mm={t}: cần spacing <= t/3 để kiểm được độ dày còn lại (fail closed)"
             )
-        if self.backend not in BACKENDS:
-            raise CrownTiBaseError(f"backend phải thuộc {BACKENDS}, nhận {self.backend!r}")
+        if type(self.backend) is not str or self.backend not in BACKENDS:
+            raise CrownTiBaseError(f"backend phải thuộc {BACKENDS}, nhận {_safe_repr_tb(self.backend)}")
+        if self.iso_method is not None and type(self.iso_method) is not str:
+            raise CrownTiBaseError("iso_method phải là str hoặc None")
+        if self.sdf_backend is not None and type(self.sdf_backend) is not str:
+            raise CrownTiBaseError("sdf_backend phải là str hoặc None")
         if self.emergence_profile is not None:
             if not isinstance(self.emergence_profile, EmergenceProfileSpec):
                 raise CrownTiBaseError("emergence_profile phải là EmergenceProfileSpec hoặc None")
@@ -385,7 +365,7 @@ def load_crown_tibase_params(preset_path: Path = DEFAULT_TIBASE_PRESET, *, gap_m
             emergence_profile=ep_spec,
         )
         params.validate()
-    except (OSError, KeyError, TypeError, ValueError, MeshError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, MeshError) as exc:
         raise CrownTiBaseError(f"Tham số mão-Ti-base không nạp được từ {preset_path}: {exc}") from exc
     return params
 
@@ -470,23 +450,52 @@ def _strict_vec3_tb(a: Any, name: str, *, max_abs: Optional[float] = 1e100) -> n
             raise CrownTiBaseError(f"{name}: cần mảng số thực")
         return np.array(vals, dtype=np.float64)
     if type(a) not in (tuple, list):
-        if isinstance(a, _AbcIterable):
-            for idx, item in enumerate(a):
-                if idx >= 3:
-                    break
-                if isinstance(item, (bool, np.bool_)):
-                    raise CrownTiBaseError(f"{name}: phần tử bool bị cấm")
-        raise CrownTiBaseError(f"{name}: cần tuple/list/ndarray 1D độ dài 3")
+        # V2-130 P3-2: kiểm kiểu container TRƯỚC, không bao giờ duyệt iterable lạ (``__iter__`` hỏng không rò lỗi thô).
+        raise CrownTiBaseError(f"{name}: cần tuple/list/ndarray 1D độ dài 3 (nhận {type(a).__name__})")
     if len(a) != 3:
         raise CrownTiBaseError(f"{name}: cần đúng 3 thành phần số thực")
     vals = [_strict_real_tb(a[i], f"{name}[{i}]", max_abs=max_abs) for i in range(3)]
     return np.array(vals, dtype=np.float64)
 
 
+def _safe_repr_tb(v: Any) -> str:
+    if isinstance(v, int) and not isinstance(v, bool) and abs(v) > 10**100:
+        return f"<{type(v).__name__}:overflow>"
+    try:
+        s = repr(v)
+    except Exception:  # noqa: BLE001
+        return f"<{type(v).__name__}>"
+    return s if len(s) <= 256 else s[:253] + "..."
+
+
+def _reject_nested_bool_tb(raw: Any, name: str) -> None:
+    """Từ chối bool/np.bool_ trước khi np.asarray ép kiểu ngầm (kể cả list lồng nhau trộn số và bool)."""
+    if isinstance(raw, (bool, np.bool_)):
+        raise CrownTiBaseError(f"{name}: không nhận giá trị bool")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise CrownTiBaseError(f"{name}: không nhận mảng bool")
+        if raw.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in raw.ravel().tolist()):
+            raise CrownTiBaseError(f"{name}: không nhận phần tử bool")
+        return
+    if isinstance(raw, (list, tuple)):
+        for row in raw:
+            if isinstance(row, (bool, np.bool_)):
+                raise CrownTiBaseError(f"{name}: không nhận phần tử bool")
+            if isinstance(row, np.ndarray):
+                _reject_nested_bool_tb(row, name)
+            elif isinstance(row, (list, tuple)):
+                for elem in row:
+                    if isinstance(elem, (bool, np.bool_)):
+                        raise CrownTiBaseError(f"{name}: không nhận phần tử bool")
+
+
 def _closed(v: Any, f: Any, name: str) -> Tuple[np.ndarray, np.ndarray, float]:
+    _reject_nested_bool_tb(v, f"{name}.vertices")
+    _reject_nested_bool_tb(f, f"{name}.faces")
     try:
         return validate_closed_mesh(v, f)
-    except MeshError as exc:
+    except (MeshError, TypeError, ValueError, OverflowError) as exc:
         raise CrownTiBaseError(f"{name}: mesh phải kín, đa tạp, hướng ngoài: {exc}") from exc
 
 
@@ -526,11 +535,29 @@ def count_components(faces: np.ndarray, n_vertices: int) -> int:
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
 
-    f = np.asarray(faces, dtype=np.int64)
+    n_v = _strict_int_tb(n_vertices, "n_vertices", min_val=0, max_val=1 << 62)
+    _reject_nested_bool_tb(faces, "faces")
+    try:
+        raw_f = np.asarray(faces)
+        if raw_f.size > 0 and raw_f.dtype.kind not in "iu":
+            if raw_f.dtype == object:
+                for x in raw_f.ravel().tolist():
+                    _strict_int_tb(x, "faces", min_val=0)
+            else:
+                raise CrownTiBaseError("faces: cần mảng số nguyên")
+        f = np.asarray(faces, dtype=np.int64)
+    except CrownTiBaseError:
+        raise
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownTiBaseError(f"faces không hợp lệ: {exc}") from exc
+    if f.ndim != 2 or (f.shape[0] > 0 and f.shape[1] != 3):
+        raise CrownTiBaseError("faces: cần mảng 2D hình dạng (M, 3)")
     if f.shape[0] == 0:
         return 0
+    if int(f.min()) < 0 or int(f.max()) >= n_v:
+        raise CrownTiBaseError("faces: chỉ số đỉnh ngoài phạm vi [0, n_vertices)")
     e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]]])
-    g = coo_matrix((np.ones(e.shape[0], dtype=np.int8), (e[:, 0], e[:, 1])), shape=(n_vertices, n_vertices))
+    g = coo_matrix((np.ones(e.shape[0], dtype=np.int8), (e[:, 0], e[:, 1])), shape=(n_v, n_v))
     _, lab = connected_components(g, directed=False)
     return int(np.unique(lab[np.unique(f)]).shape[0])
 
@@ -606,16 +633,22 @@ def emergence_profile_cutter_mesh(
     sides = int(spec.sides)
     if transform_lps is not None:
         try:
+            _reject_nested_bool_tb(transform_lps, "transform_lps")
+            raw = np.asarray(transform_lps)
+            if raw.dtype.kind == "b" or (
+                raw.dtype == object and any(isinstance(x, (bool, np.bool_)) for x in raw.ravel().tolist())
+            ):
+                raise TypeError("không nhận phần tử bool")
             mat = np.asarray(transform_lps, dtype=np.float64)
             assert_rigid(mat, name="transform_lps")
-        except (FrameError, TypeError, ValueError) as exc:
+        except CrownTiBaseError:
+            raise
+        except (FrameError, TypeError, ValueError, OverflowError) as exc:
             raise CrownTiBaseError(f"transform_lps không phải ma trận cứng SE(3): {exc}") from exc
         rot = mat[:3, :3]
         origin = mat[:3, 3]
     else:
-        origin = np.asarray(origin_lps, dtype=np.float64).reshape(-1)
-        if origin.shape != (3,) or not np.all(np.isfinite(origin)):
-            raise CrownTiBaseError("origin_lps: cần 3 số hữu hạn")
+        origin = _strict_vec3_tb(origin_lps, "origin_lps", max_abs=1e100)  # V2-130 P2-1: cấm bool/10**400
         ax = _unit(axis_lps, "axis_lps")
         rot = np.eye(3, dtype=np.float64) if float(ax[2]) >= 1.0 - 1e-12 else _rotation(ax)
 
@@ -968,14 +1001,18 @@ def carve_meshes(a_vertices: Any, a_faces: Any, b_vertices: Any, b_faces: Any, *
     A, B rời nhau (khoảng cách > ``tolerance_mm``): op 0 -> ghép hai thành phần (``disjoint=True``); op 2 -> trả NGUYÊN A.
     """
     t0 = time.perf_counter()
-    if backend not in BACKENDS:
+    if not isinstance(backend, str) or backend not in BACKENDS:
         raise CrownTiBaseError(f"backend phải thuộc {BACKENDS}")
-    if op not in (0, 1, 2, 3):
-        raise CrownTiBaseError(f"op {op}: chưa hỗ trợ (chỉ 0 Union, 1 Intersection, 2 A-B, 3 B-A)")
-    if not (isinstance(tolerance_mm, (int, float)) and math.isfinite(tolerance_mm) and tolerance_mm > 0):
-        raise CrownTiBaseError("tolerance_mm phải > 0")
-    if not (isinstance(spacing_mm, (int, float)) and math.isfinite(spacing_mm) and spacing_mm > 0):
-        raise CrownTiBaseError("spacing_mm phải > 0")
+    # V2-130 P2-1: cấm bool (op=True từng chạy ngầm Intersection) và 10**400 (OverflowError thô).
+    try:
+        op = _strict_int_tb(op, "op", min_val=0, max_val=3)
+    except CrownTiBaseError as exc:
+        raise CrownTiBaseError(
+            f"op {_safe_repr_tb(op)}: chưa hỗ trợ (chỉ 0 Union, 1 Intersection, 2 A-B, 3 B-A): {exc}"
+        ) from None
+    tolerance_mm = _strict_real_tb(tolerance_mm, "tolerance_mm", positive=True, max_abs=1e6)
+    spacing_mm = _strict_real_tb(spacing_mm, "spacing_mm", positive=True, max_abs=1e6)
+    max_voxels = _strict_int_tb(max_voxels, "max_voxels", min_val=1, max_val=1 << 62)
     av, af, _ = _closed(a_vertices, a_faces, "A")
     bv, bf, _ = _closed(b_vertices, b_faces, "B")
     if op in (CARVE_UNION, CARVE_INTERSECTION) and (av.tobytes(), af.tobytes()) > (bv.tobytes(), bf.tobytes()):
@@ -1311,7 +1348,9 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
             ch_length=ch_spec[1],
             ch_center_local=ch_spec[2],
             ch_dir_local=ch_spec[3],
-            socket_phi_gap=phi_gap if params.backend == "sdf" else None,
+            # V2-130 P1-1: the REAL socket cavity field (phi_gap is computed for every backend; M_gap on vtk_* is its
+            # iso-surface), never a bounding-radius cylinder; exact Ti-base mesh kept as secondary evidence.
+            socket_phi_gap=phi_gap,
             socket_origin=origin,
             socket_spacing=s,
             tibase_verts_local=tv_l,
@@ -1320,14 +1359,22 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
             chimney_top_z=ztop,
             channel_disjoint=not near_ch,
             euler=euler,
+            tibase_faces_local=tf,
+            n_components=ncomp,
+            ch_sides=None if params.backend == "sdf" else int(ch_spec[4]),
         )
         verification.update(ch_qc)
         if not ch_qc["screw_channel_through"]:
             blk = float(ch_qc["screw_channel_blocking_thickness_mm"])
+            mcr = ch_qc["screw_channel_min_clearance_radius_mm"]
+            mcr_txt = "n/a" if mcr is None else f"{float(mcr):.3f}"
             warnings.append(
                 f"screw_channel_blind_or_incomplete: kênh vít bị bịt/không thông từ lòng Ti-base ra mặt ngoài "
                 f"(vật liệu chặn {blk:.3f} mm, tia bị chặn {ch_qc['screw_channel_disk_rays_blocked']}/"
-                f"{ch_qc['screw_channel_disk_rays_total']}, euler={euler}); cần bác sĩ duyệt"
+                f"{ch_qc['screw_channel_disk_rays_total']}, bán kính thông tối thiểu {mcr_txt} mm / yêu cầu "
+                f"{ch_qc['screw_channel_disk_radius_checked_mm']:.3f} mm, nối lòng Ti-base="
+                f"{ch_qc['screw_channel_socket_connected']}, euler={euler}, lý do="
+                f"{','.join(ch_qc['screw_channel_block_reasons'])}); cần bác sĩ duyệt"
             )
         timings["screw_channel_check"] = time.perf_counter() - t_ch_chk
 
@@ -1335,8 +1382,12 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
     if params.backend == "sdf":
         verification["sdf_backend"] = ",".join(sorted(set(sdf_used)))  # provenance (A11-08)
     timings["total"] = time.perf_counter() - t_all
+    out_v = np.array(wld(verts_l), dtype=np.float64, copy=True)
+    out_f = np.array(faces, dtype=np.int64, copy=True)
+    out_v.setflags(write=False)
+    out_f.setflags(write=False)
     return CrownTiBaseResult(
-        vertices_lps=wld(verts_l), faces=np.asarray(faces, dtype=np.int64), backend=params.backend, iso_method=iso_name,
+        vertices_lps=out_v, faces=out_f, backend=params.backend, iso_method=iso_name,
         spacing_mm=s, n_components=ncomp, closed=closed, euler=euler, volume_mm3=vol, crown_volume_mm3=crown_vol_out,
         removed_by_channel_mm3=removed_channel, chimney=chimney_info, ops=tuple(ops), verification=verification,
         warnings=tuple(warnings), timings_s=timings,
@@ -1388,15 +1439,20 @@ def _ray_solid_intervals_in_frame(
     ru: float,
     rv: float,
     jitter_scale: float,
-) -> List[Tuple[float, float]]:
-    """Exact solid intervals ``[(t_enter, t_exit), ...]`` along ray ``(ru, rv, t)`` through closed outward mesh."""
+) -> Optional[List[Tuple[float, float]]]:
+    """Exact solid intervals ``[(t_enter, t_exit), ...]`` along ray ``(ru, rv, t)`` through closed outward mesh.
+
+    Returns ``None`` (fail closed, never an empty "clear" list) when every deterministic micro-jitter still yields an
+    unbalanced / negative-depth crossing parity, so callers can never silently drop an unclosed solid interval.
+    """
     offsets = (
         (0.0, 0.0),
         (1.13e-6 * jitter_scale, 1.71e-6 * jitter_scale),
         (-1.97e-6 * jitter_scale, 1.31e-6 * jitter_scale),
         (2.41e-6 * jitter_scale, -1.63e-6 * jitter_scale),
     )
-    for du_j, dv_j in offsets:
+    for k_off, (du_j, dv_j) in enumerate(offsets):
+        last = k_off == len(offsets) - 1
         qu = ru + du_j
         qv = rv + dv_j
         cand = np.flatnonzero((umin <= qu) & (umax >= qu) & (vmin <= qv) & (vmax >= qv))
@@ -1423,7 +1479,7 @@ def _ray_solid_intervals_in_frame(
             return []
         he0, he1, he2, ha2 = e0[any_hit], e1[any_hit], e2[any_hit], area2[any_hit]
         min_edge = np.minimum(np.minimum(np.abs(he0), np.abs(he1)), np.abs(he2))
-        if np.any(min_edge <= 1e-11 * np.abs(ha2)) and (du_j, dv_j) != offsets[-1]:
+        if np.any(min_edge <= 1e-11 * np.abs(ha2)) and not last:
             continue
         ht0, ht1, ht2 = ct0[any_hit], ct1[any_hit], ct2[any_hit]
         t_hits = (he1 * ht0 + he2 * ht1 + he0 * ht2) / ha2
@@ -1432,7 +1488,10 @@ def _ray_solid_intervals_in_frame(
         order = np.argsort(t_hits, kind="mergesort")
         t_sorted = t_hits[order]
         d_sorted = deltas[order]
-        if int(np.sum(d_sorted)) != 0 and (du_j, dv_j) != offsets[-1]:
+        depth_path = np.cumsum(d_sorted)
+        if int(np.sum(d_sorted)) != 0 or (depth_path.size and int(depth_path.min()) < 0):
+            if last:
+                return None  # V2-130 P1-2: unresolved parity -> fail closed (never drop an unclosed solid interval)
             continue
         intervals: List[Tuple[float, float]] = []
         depth = 0
@@ -1446,7 +1505,131 @@ def _ray_solid_intervals_in_frame(
                 if tk > t_start:
                     intervals.append((t_start, tk))
         return intervals
-    return []
+    return None
+
+
+def _seg_origin_dist_2d(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Exact Euclidean distance from the 2D origin to segments ``[a_i, b_i]`` (``(n, 2)`` arrays)."""
+    d = b - a
+    dd = d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1]
+    num = -(a[:, 0] * d[:, 0] + a[:, 1] * d[:, 1])
+    safe = dd > 0.0
+    tau = np.zeros_like(dd)
+    tau[safe] = np.clip(num[safe] / dd[safe], 0.0, 1.0)
+    qx = a[:, 0] + tau * d[:, 0]
+    qy = a[:, 1] + tau * d[:, 1]
+    return np.hypot(qx, qy)
+
+
+def _tri_slab_min_axis_distance(p0: np.ndarray, p1: np.ndarray, p2: np.ndarray, t_lo: float, t_hi: float) -> np.ndarray:
+    """Exact minimum distance from the ``t`` axis (``u = v = 0``) to ``triangle ∩ {t_lo <= t <= t_hi}``.
+
+    ``p0, p1, p2`` are ``(n, 3)`` vertex arrays in an orthonormal channel frame ``(u, v, t)``. The clipped triangle is a
+    convex polygon whose boundary consists of the slab-clipped triangle edges plus the triangle's cross-sections on the
+    planes ``t = t_lo`` / ``t = t_hi``; its projection contains the origin iff the axis line hits the triangle inside the
+    slab. Basis-free (SO(3)-invariant about the axis): no sampling, no ray stencil. Returns ``+inf`` where empty.
+    """
+    n = int(p0.shape[0])
+    best = np.full(n, np.inf, dtype=np.float64)
+    if n == 0:
+        return best
+    verts = (p0, p1, p2)
+    edges = ((0, 1), (1, 2), (2, 0))
+    scale = max(1.0, abs(float(t_lo)), abs(float(t_hi)))
+    flat_tol = 1e-15 * scale
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        # (1) slab-clipped triangle edges
+        for i, j in edges:
+            a, b = verts[i], verts[j]
+            ta, tb = a[:, 2], b[:, 2]
+            dt = tb - ta
+            flat = np.abs(dt) <= flat_tol
+            dts = np.where(flat, 1.0, dt)
+            s1 = (t_lo - ta) / dts
+            s2 = (t_hi - ta) / dts
+            lo = np.where(flat, 0.0, np.maximum(0.0, np.minimum(s1, s2)))
+            hi = np.where(flat, 1.0, np.minimum(1.0, np.maximum(s1, s2)))
+            valid = np.where(flat, (ta >= t_lo) & (ta <= t_hi), lo <= hi)
+            if not np.any(valid):
+                continue
+            ab = b[:, :2] - a[:, :2]
+            q0 = a[:, :2] + lo[:, None] * ab
+            q1 = a[:, :2] + hi[:, None] * ab
+            dist = _seg_origin_dist_2d(q0, q1)
+            best = np.where(valid, np.minimum(best, dist), best)
+        # (2) triangle cross-sections on the slab planes
+        for c in (float(t_lo), float(t_hi)):
+            pts: List[np.ndarray] = []
+            oks: List[np.ndarray] = []
+            for i, j in edges:
+                a, b = verts[i], verts[j]
+                ta, tb = a[:, 2], b[:, 2]
+                dt = tb - ta
+                nonflat = np.abs(dt) > flat_tol
+                s = np.where(nonflat, (c - ta) / np.where(nonflat, dt, 1.0), -1.0)
+                ok = nonflat & (s >= 0.0) & (s <= 1.0)
+                s = np.where(ok, s, 0.0)
+                pts.append(a[:, :2] + s[:, None] * (b[:, :2] - a[:, :2]))
+                oks.append(ok)
+            for ia, ib in edges:
+                ok = oks[ia] & oks[ib]
+                if np.any(ok):
+                    dist = _seg_origin_dist_2d(pts[ia], pts[ib])
+                    best = np.where(ok, np.minimum(best, dist), best)
+            for ia in range(3):
+                ok = oks[ia]
+                if np.any(ok):
+                    dist = np.hypot(pts[ia][:, 0], pts[ia][:, 1])
+                    best = np.where(ok, np.minimum(best, dist), best)
+        # (3) axis line piercing the triangle inside the slab (origin inside projected polygon)
+        e1 = p1[:, :2] - p0[:, :2]
+        e2 = p2[:, :2] - p0[:, :2]
+        area = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+        nrm2 = (e1 * e1).sum(axis=1) + (e2 * e2).sum(axis=1)
+        nondeg = np.abs(area) > 1e-14 * np.maximum(nrm2, 1e-300)
+        area_s = np.where(nondeg, area, 1.0)
+        wx = -p0[:, 0]
+        wy = -p0[:, 1]
+        l1 = (wx * e2[:, 1] - wy * e2[:, 0]) / area_s
+        l2 = (e1[:, 0] * wy - e1[:, 1] * wx) / area_s
+        l0 = 1.0 - l1 - l2
+        btol = 1e-12
+        inside = nondeg & (l0 >= -btol) & (l1 >= -btol) & (l2 >= -btol)
+        th = l0 * p0[:, 2] + l1 * p1[:, 2] + l2 * p2[:, 2]
+        hit = inside & (th >= t_lo) & (th <= t_hi)
+        best = np.where(hit, 0.0, best)
+    return best
+
+
+_CH_RAY_RINGS = ((0.25, 8), (0.5, 16), (0.75, 24), (1.0, 32))  # báo cáo độ dày chặn (không dùng để quyết định)
+_CH_LANDING_RINGS = ((1.0 / 3.0, 16), (2.0 / 3.0, 32), (1.0, 72))
+_CH_MAX_T_SAMPLES = 4097
+
+
+def _pts_in_chimney_lumen_2d(xy_pts: np.ndarray, segs: np.ndarray, margin_r: float) -> np.ndarray:
+    """Exact 2D chimney-lumen membership (inside polygon OR within ``margin_r`` of boundary) for ``(M, 2)`` points."""
+    a, b = segs[:, 0, :], segs[:, 1, :]
+    ab = b - a
+    ab2 = np.einsum("ij,ij->i", ab, ab)
+    inv_ab2 = np.where(ab2 > 0.0, 1.0 / np.where(ab2 > 0.0, ab2, 1.0), 0.0)
+    dy = b[:, 1] - a[:, 1]
+    safe_dy = np.where(dy != 0.0, dy, 1.0)
+    m_pts = int(xy_pts.shape[0])
+    out = np.empty(m_pts, dtype=bool)
+    r2_lim = max(float(margin_r), 0.0) ** 2
+    chunk = max(1, 500_000 // max(1, int(segs.shape[0])))
+    for s0 in range(0, m_pts, chunk):
+        p = xy_pts[s0:s0 + chunk]
+        pa = p[:, None, :] - a[None, :, :]
+        t = np.clip(np.einsum("ijk,jk->ij", pa, ab) * inv_ab2[None, :], 0.0, 1.0)
+        diff = pa - t[:, :, None] * ab[None, :, :]
+        d2 = np.min(np.einsum("ijk,ijk->ij", diff, diff), axis=1)
+        py = p[:, 1][:, None]
+        cond = (a[None, :, 1] > py) != (b[None, :, 1] > py)
+        xint = a[None, :, 0] + (py - a[None, :, 1]) * ab[None, :, 0] / safe_dy[None, :]
+        inside = (np.sum(cond & (p[:, 0][:, None] < xint), axis=1) % 2) == 1
+        out[s0:s0 + chunk] = inside | (d2 <= r2_lim)
+    return out
 
 
 def _verify_screw_channel_through_passage(
@@ -1466,101 +1649,234 @@ def _verify_screw_channel_through_passage(
     chimney_top_z: float,
     channel_disjoint: bool,
     euler: int,
+    tibase_faces_local: Optional[np.ndarray] = None,
+    n_components: Optional[int] = None,
+    ch_sides: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Validate unobstructed socket-to-exterior screw-channel clearance over the required passage disk."""
+    """Certify an unobstructed straight screwdriver passage from the Ti-base socket cavity to the coronal exterior.
+
+    V2-130 (AUDIT_V2130 P1-1/P1-2). ``screw_channel_through=True`` only when ALL hold (fail closed otherwise):
+
+    1. the channel is not disjoint from the crown;
+    2. the full required clearance disk (radius ``r_clear``) lies inside the REAL Ti-base socket cavity at some level
+       ``t_start`` along the channel axis (``phi_gap < 0`` on the SDF grid, or exact Ti-base mesh ray intervals; never a
+       bounding-radius cylinder): unseated / half-offset / fringe-grazing / off-socket channels fail;
+    3. EXACT triangle-cylinder test: no final-crown triangle meets the cylinder ``{u^2 + v^2 < r_clear^2,
+       t_start <= t <= t_top}`` with ``t_top`` above the whole mesh (SO(3)-invariant about the axis; no ray stencil, no
+       thickness tolerance): membranes of any thickness, sloped-cusp overhangs and inter-ring blocks fail;
+    4. every reporting ray has a resolved crossing parity;
+    5. topological genus >= 1 (``euler <= 2 * n_components - 2``): a sealed genus-0 crown cannot have a through hole.
+    """
+    reasons: List[str] = []
+    s = float(socket_spacing)
+    if not (math.isfinite(s) and s > 0.0):
+        raise CrownTiBaseError("screw-channel QC: socket_spacing phải > 0")
+    v_loc = np.asarray(verts_local, dtype=np.float64)
+    f_loc = np.asarray(faces, dtype=np.int64)
     d_ch = np.asarray(ch_dir_local, dtype=np.float64)
     if float(d_ch[2]) < 0.0:
         d_ch = -d_ch
     R_ch = _rotation(d_ch)
     u_ch = R_ch[:, 0]
     v_ch = R_ch[:, 1]
+    c_ch = np.asarray(ch_center_local, dtype=np.float64)
 
-    rel = verts_local - ch_center_local[None, :]
+    rel = v_loc - c_ch[None, :]
     pu = rel @ u_ch
     pv = rel @ v_ch
     pt = rel @ d_ch
-
-    u0, u1, u2 = pu[faces[:, 0]], pu[faces[:, 1]], pu[faces[:, 2]]
-    v0, v1, v2 = pv[faces[:, 0]], pv[faces[:, 1]], pv[faces[:, 2]]
-    t0, t1, t2 = pt[faces[:, 0]], pt[faces[:, 1]], pt[faces[:, 2]]
+    u0, u1, u2 = pu[f_loc[:, 0]], pu[f_loc[:, 1]], pu[f_loc[:, 2]]
+    v0, v1, v2 = pv[f_loc[:, 0]], pv[f_loc[:, 1]], pv[f_loc[:, 2]]
+    t0, t1, t2 = pt[f_loc[:, 0]], pt[f_loc[:, 1]], pt[f_loc[:, 2]]
     umin = np.minimum(np.minimum(u0, u1), u2)
     umax = np.maximum(np.maximum(u0, u1), u2)
     vmin = np.minimum(np.minimum(v0, v1), v2)
     vmax = np.maximum(np.maximum(v0, v1), v2)
-
-    # Required clearance disk shrunk by iso-surface quantization margin (1.5 * spacing) so valid
-    # carved cylinders never false-trigger on SDF staircase facets.
-    r_eff = max(0.0, ch_radius - max(1.5 * socket_spacing, 0.05 * ch_radius))
-    jitter_scale = max(r_eff, 0.01)
-
-    ray_uv: List[Tuple[float, float]] = [(0.0, 0.0)]
-    if r_eff > 1e-6:
-        base_ang = 0.3719
-        for ring_frac, n_ang in ((0.45, 6), (0.85, 12)):
-            rr = ring_frac * r_eff
-            for k in range(n_ang):
-                ang = base_ang + (2.0 * math.pi * k) / float(n_ang)
-                ray_uv.append((rr * math.cos(ang), rr * math.sin(ang)))
-
-    half_l = 0.5 * ch_length
-    tb_r_max = float(np.max(np.hypot(tibase_verts_local[:, 0], tibase_verts_local[:, 1]))) + tibase_gap_mm
-    tb_z_min = float(np.min(tibase_verts_local[:, 2])) - tibase_gap_mm
+    tmin_f = np.minimum(np.minimum(t0, t1), t2)
+    tmax_f = np.maximum(np.maximum(t0, t1), t2)
     t_mesh_min = float(np.min(pt))
     t_mesh_max = float(np.max(pt))
-    block_tol = max(0.5 * socket_spacing, 1e-3)
 
+    # Required clearance radius: inscribed radius of the cut (polygonal on vtk_*), minus the iso-surface chord-sag
+    # budget of the SDF grid. Quantization margin only (<< 1.5 s used before); never a blocking-thickness tolerance.
+    r_nom = float(ch_radius) * (math.cos(math.pi / float(ch_sides)) if ch_sides else 1.0)
+    tol_r = max(0.25 * s, 0.02 * r_nom, 1e-4)
+    r_clear = r_nom - tol_r
+    if not (r_clear > 0.0):
+        reasons.append("clearance_radius_nonpositive")
+        r_clear = max(r_nom * 0.5, 1e-6)
+
+    # Topology (P1-2): a through hole needs genus >= 1.
+    n_comp = int(n_components) if n_components is not None else int(count_components(f_loc, v_loc.shape[0]))
+    genus_total = (2 * n_comp - int(euler)) // 2
+    if int(euler) > 2 * n_comp - 2:
+        reasons.append("genus_zero_no_through_hole")
+    if channel_disjoint:
+        reasons.append("channel_disjoint")
+
+    # ---- (2) landing: full clearance disk inside the real Ti-base socket cavity -----------------------------------
+    land_uv: List[Tuple[float, float]] = [(0.0, 0.0)]
+    for frac, n_ang in _CH_LANDING_RINGS:
+        rr = frac * r_clear
+        for k in range(n_ang):
+            ang = (2.0 * math.pi * k) / float(n_ang)
+            land_uv.append((rr * math.cos(ang), rr * math.sin(ang)))
+    land_uv_a = np.asarray(land_uv, dtype=np.float64)
+    t_lo_s = t_mesh_min - s
+    t_hi_s = t_mesh_max + s
+    step = 0.25 * s
+    n_t = int(math.ceil((t_hi_s - t_lo_s) / step)) + 1
+    n_t = max(16, min(_CH_MAX_T_SAMPLES, n_t))
+    ts = np.linspace(t_lo_s, t_hi_s, n_t)
+    tb_v_a = np.asarray(tibase_verts_local, dtype=np.float64)
+    tb_z_min = float(np.min(tb_v_a[:, 2])) - float(tibase_gap_mm)
+    chimney_segs: Optional[np.ndarray] = None
+    z_cut_ch = float(tibase_top_z) - 0.05
+    if tibase_faces_local is not None:
+        tf_l = np.asarray(tibase_faces_local, dtype=np.int64)
+        if float(np.min(np.abs(tb_v_a[:, 2] - z_cut_ch))) < 1e-9:
+            z_cut_ch += _Z_NUDGE
+        if z_cut_ch > float(np.min(tb_v_a[:, 2])):
+            _, segs_cand = _clip_below(tb_v_a[tf_l], z_cut_ch)
+            if segs_cand.shape[0] > 0:
+                chimney_segs = segs_cand
+
+    base = c_ch[None, :] + land_uv_a[:, 0:1] * u_ch[None, :] + land_uv_a[:, 1:2] * v_ch[None, :]
+    pts = base[None, :, :] + ts[:, None, None] * d_ch[None, None, :]
+    flat_pts = pts.reshape(-1, 3)
+    gap_eff = max(0.0, float(tibase_gap_mm) - 0.25 * s)
+    z_sock_hi = float(chimney_top_z) + gap_eff
+
+    in_sock: Optional[np.ndarray] = None
+    method = "none"
+    if socket_phi_gap is not None:
+        method = "phi_gap"
+        org = np.asarray(socket_origin, dtype=np.float64)
+        shp = np.asarray(socket_phi_gap.shape, dtype=np.float64)
+        idx = (flat_pts - org[None, :]) / s
+        in_grid = np.all((idx >= 0.0) & (idx <= (shp - 1.0)[None, :]), axis=1)
+        g_vals = _interp(socket_phi_gap, flat_pts, org, s)
+        ok = in_grid & (g_vals < -0.25 * s) & (flat_pts[:, 2] >= tb_z_min) & (flat_pts[:, 2] <= z_sock_hi)
+        if chimney_segs is not None:
+            # Exclude wide basal emergence flanges outside the Ti-base chimney bore cross-section.
+            ok = ok & _pts_in_chimney_lumen_2d(flat_pts[:, :2], chimney_segs, gap_eff)
+        in_sock = ok.reshape(n_t, land_uv_a.shape[0])
+    elif tibase_faces_local is not None:
+        method = "tibase_mesh_intervals"
+        tf_l = np.asarray(tibase_faces_local, dtype=np.int64)
+        trel = tb_v_a - c_ch[None, :]
+        qu, qv, qt = trel @ u_ch, trel @ v_ch, trel @ d_ch
+        a0, a1, a2 = qu[tf_l[:, 0]], qu[tf_l[:, 1]], qu[tf_l[:, 2]]
+        b0, b1, b2 = qv[tf_l[:, 0]], qv[tf_l[:, 1]], qv[tf_l[:, 2]]
+        c0, c1, c2 = qt[tf_l[:, 0]], qt[tf_l[:, 1]], qt[tf_l[:, 2]]
+        aumin, aumax = np.minimum(np.minimum(a0, a1), a2), np.maximum(np.maximum(a0, a1), a2)
+        avmin, avmax = np.minimum(np.minimum(b0, b1), b2), np.maximum(np.maximum(b0, b1), b2)
+        in_sock = np.zeros((n_t, land_uv_a.shape[0]), dtype=bool)
+        for k_r, (ru, rv) in enumerate(land_uv):
+            ivs_tb = _ray_solid_intervals_in_frame(a0, b0, c0, a1, b1, c1, a2, b2, c2, aumin, aumax, avmin, avmax,
+                                                   ru, rv, max(r_clear, 0.01))
+            if not ivs_tb:
+                continue
+            col = np.zeros(n_t, dtype=bool)
+            for t_en, t_ex in ivs_tb:
+                col |= (ts >= t_en) & (ts <= t_ex)
+            in_sock[:, k_r] = col
+        if chimney_segs is not None:
+            in_lumen = _pts_in_chimney_lumen_2d(flat_pts[:, :2], chimney_segs, gap_eff).reshape(
+                n_t, land_uv_a.shape[0]
+            )
+            pts_z = pts[:, :, 2]
+            in_extruded = in_lumen & (pts_z >= z_cut_ch) & (pts_z <= z_sock_hi)
+            in_sock = (in_sock & in_lumen) | in_extruded
+    else:
+        reasons.append("socket_unverifiable")
+
+    half_l = 0.5 * float(ch_length)
+    t_start: Optional[float] = None
+    t_sock_any: Optional[float] = None
+    if in_sock is not None:
+        all_in = np.all(in_sock, axis=1)
+        if np.any(all_in):
+            t_sock_any = float(ts[int(np.flatnonzero(all_in)[-1])])
+        in_reach = all_in & (ts >= -half_l - 1.5 * s) & (ts <= half_l + 1.5 * s)
+        if np.any(in_reach):
+            t_start = float(ts[int(np.flatnonzero(in_reach)[-1])])
+        else:
+            reasons.append("socket_not_reached")
+    socket_connected = t_start is not None
+
+    # ---- (3) exact triangle / clearance-cylinder intersection ---------------------------------------------------
+    t_top = t_mesh_max + max(1.0, 10.0 * s)
+    t_pass_lo = t_start if t_start is not None else (t_sock_any if t_sock_any is not None else t_mesh_min - s)
+    r_report = r_nom + max(s, 0.25 * r_nom)
+    dxb = np.maximum(np.maximum(umin, -umax), 0.0)
+    dyb = np.maximum(np.maximum(vmin, -vmax), 0.0)
+    cand = np.flatnonzero((tmax_f >= t_pass_lo) & (tmin_f <= t_top) & (np.hypot(dxb, dyb) < r_report))
+    min_clear: Optional[float] = None
+    n_intruding = 0
+    if cand.size:
+        P0 = np.stack([u0[cand], v0[cand], t0[cand]], axis=1)
+        P1 = np.stack([u1[cand], v1[cand], t1[cand]], axis=1)
+        P2 = np.stack([u2[cand], v2[cand], t2[cand]], axis=1)
+        dist = _tri_slab_min_axis_distance(P0, P1, P2, t_pass_lo, t_top)
+        finite = np.isfinite(dist)
+        if np.any(finite):
+            min_clear = float(np.min(dist[finite]))
+            n_intruding = int(np.count_nonzero(dist < r_clear))
+    obstructed = n_intruding > 0
+    if obstructed:
+        reasons.append("clearance_cylinder_obstructed")
+
+    # ---- (4) dense reporting rays (blocking thickness) + parity fail-closed -------------------------------------
+    ray_uv: List[Tuple[float, float]] = [(0.0, 0.0)]
+    for frac, n_ang in _CH_RAY_RINGS:
+        rr = frac * r_clear
+        for k in range(n_ang):
+            ang = (2.0 * math.pi * k) / float(n_ang)
+            ray_uv.append((rr * math.cos(ang), rr * math.sin(ang)))
+    jitter_scale = max(r_clear, 0.01)
     rays_blocked = 0
     max_blocking_mm = 0.0
-    any_socket_overlap = False
-
+    parity_unresolved = 0
     for ru, rv in ray_uv:
-        p_origin = ch_center_local + ru * u_ch + rv * v_ch
-        t_pass_start = -half_l
-
-        # Determine whether this passage ray intersects the Ti-base socket cavity (M_gap) and, if so,
-        # start clearance tracing from the coronal socket cavity roof so any solid bridge between
-        # the Ti-base socket and an occlusal blind pocket is ALWAYS caught!
-        t_lo_scan = min(-half_l, t_mesh_min - socket_spacing)
-        t_hi_scan = max(half_l, t_mesh_max + socket_spacing)
-        n_samp = max(16, min(256, int(math.ceil((t_hi_scan - t_lo_scan) / max(0.5 * socket_spacing, 0.05))) + 1))
-        ts_scan = np.linspace(t_lo_scan, t_hi_scan, n_samp)
-        pts_scan = p_origin[None, :] + ts_scan[:, None] * d_ch[None, :]
-        if socket_phi_gap is not None:
-            g_vals = _interp(socket_phi_gap, pts_scan, socket_origin, socket_spacing)
-            in_sock = (g_vals < -0.25 * socket_spacing) & (pts_scan[:, 2] >= tb_z_min) & (pts_scan[:, 2] <= chimney_top_z + tibase_gap_mm)
-        else:
-            r_xy = np.hypot(pts_scan[:, 0], pts_scan[:, 1])
-            in_sock = (r_xy <= tb_r_max - 0.5 * socket_spacing) & (pts_scan[:, 2] >= tb_z_min) & (pts_scan[:, 2] <= max(tibase_top_z, chimney_top_z) + tibase_gap_mm)
-        if np.any(in_sock):
-            any_socket_overlap = True
-            t_sock_top = float(ts_scan[np.flatnonzero(in_sock)[-1]])
-            if t_sock_top < t_pass_start:
-                t_pass_start = t_sock_top
-
-        ivs = _ray_solid_intervals_in_frame(
-            u0, v0, t0, u1, v1, t1, u2, v2, t2, umin, umax, vmin, vmax, ru, rv, jitter_scale
-        )
+        ivs = _ray_solid_intervals_in_frame(u0, v0, t0, u1, v1, t1, u2, v2, t2, umin, umax, vmin, vmax, ru, rv,
+                                            jitter_scale)
+        if ivs is None:
+            parity_unresolved += 1
+            rays_blocked += 1
+            continue
         blocked_len = 0.0
         for t_en, t_ex in ivs:
-            if t_ex <= t_pass_start + 1e-4:
-                continue
-            seg_lo = max(t_en, t_pass_start)
+            seg_lo = max(t_en, t_pass_lo)
             if t_ex > seg_lo:
                 blocked_len += t_ex - seg_lo
-        if blocked_len > block_tol:
+        if blocked_len > 1e-6:
             rays_blocked += 1
-            if blocked_len > max_blocking_mm:
-                max_blocking_mm = blocked_len
+            max_blocking_mm = max(max_blocking_mm, blocked_len)
+    if parity_unresolved:
+        reasons.append("ray_parity_unresolved")
+    if rays_blocked and not obstructed and socket_connected and not parity_unresolved:
+        reasons.append("clearance_ray_obstructed")
 
-    through_ok = (not channel_disjoint) and (rays_blocked == 0) and (any_socket_overlap or euler <= 0)
+    through_ok = not reasons
+    intrusion = 0.0 if (min_clear is None or not obstructed) else max(0.0, r_nom - float(min_clear))
     return {
         "screw_channel_through": bool(through_ok),
         "screw_channel_blind": bool(not through_ok),
-        "screw_channel_blocking_thickness_mm": float(0.0 if max_blocking_mm <= block_tol else max_blocking_mm),
-        "screw_channel_disk_radius_checked_mm": float(r_eff),
+        "screw_channel_blocking_thickness_mm": float(max_blocking_mm),
+        "screw_channel_disk_radius_checked_mm": float(r_clear),
         "screw_channel_disk_rays_blocked": int(rays_blocked),
         "screw_channel_disk_rays_total": int(len(ray_uv)),
-        "screw_channel_socket_connected": bool(any_socket_overlap),
+        "screw_channel_socket_connected": bool(socket_connected),
+        "screw_channel_clearance_radius_nominal_mm": float(r_nom),
+        "screw_channel_min_clearance_radius_mm": min_clear,
+        "screw_channel_intrusion_depth_mm": float(intrusion),
+        "screw_channel_intruding_faces": int(n_intruding),
+        "screw_channel_passage_t_start_mm": t_start,
+        "screw_channel_genus": int(genus_total),
+        "screw_channel_socket_method": method,
+        "screw_channel_block_reasons": tuple(reasons),
+        "screw_channel_method": "exact_triangle_cylinder_intersection(SO3-invariant)+socket_landing+genus>=1",
     }
 
 
