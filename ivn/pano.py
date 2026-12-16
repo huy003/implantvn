@@ -4493,7 +4493,7 @@ class RidgeDepthWidthMeasurement:
             raise PanoError("has_bone must be bool")
         if self.meets_min_width is not None and type(self.meets_min_width) is not bool:
             raise PanoError("meets_min_width must be bool or None")
-        if not math.isclose(width, buc + ling, rel_tol=1e-9, abs_tol=1e-9):
+        if not math.isclose(width, buc + ling, rel_tol=1e-12, abs_tol=1e-12):
             raise PanoError("width_mm must equal buccal_extent_mm + lingual_extent_mm")
         if not self.has_bone and (width != 0.0 or buc != 0.0 or ling != 0.0):
             raise PanoError("width/extents must be 0.0 when has_bone is False")
@@ -4680,7 +4680,7 @@ class RidgeCrossSectionProfile:
                 )
 
         expected_min_w = min(item.width_mm for item in self.depth_widths)
-        if not math.isclose(min_w, expected_min_w, rel_tol=1e-9, abs_tol=1e-9):
+        if min_w != expected_min_w:
             raise PanoError("min_width_mm does not match minimum of depth_widths")
 
         if uncertain:
@@ -4699,7 +4699,8 @@ class RidgeCrossSectionProfile:
         else:
             all_widths_ok = True
             for idx, item in enumerate(self.depth_widths):
-                exp_meets = bool(item.width_mm >= req_w)
+                eff_w = min(float(item.width_mm), float(item.buccal_extent_mm) + float(item.lingual_extent_mm))
+                exp_meets = bool(eff_w >= req_w)
                 if item.meets_min_width is not exp_meets:
                     raise PanoError(f"depth_widths[{idx}].meets_min_width disagrees with width_mm vs min_required_width_mm")
                 if not exp_meets:

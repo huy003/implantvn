@@ -426,13 +426,33 @@ _DIAG_PHI_PHONE_GROUPED_RES = (
     ),
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _DIAG_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
-_DIAG_PHI_ID_GROUPED_RE = re.compile(
-    r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)"
+_DIAG_PHI_UNAMBIGUOUS_SUBSTR_RE = re.compile(
+    r"(?:patient[\s_.-]*(?:name|names|id|birth[\s_.-]*date|dob|sex|age|phone|address|mrn|ssn|comment)"
+    r"|other[\s_.-]*patient[\s_.-]*names?|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth"
+    r"|benh[\s_.-]*nhan|ngay[\s_.-]*sinh|ho[\s_.-]*(?:va[\s_.-]*)?ten)",
+    re.IGNORECASE,
 )
-_DIAG_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_DIAG_PHI_ID_SEP_STRIP_RE = re.compile(r"[\s._:|;-]+")
+_DIAG_PHI_ID_GROUPED_RE = re.compile(
+    r"(?<![\d.])\d{3}[\s_.-]\d{3}[\s_.-]\d{3}(?:[\s_.-]\d{3})*(?!\d)(?!\.\d)"
+)
+_DIAG_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\.\d)")
 _DIAG_FORBIDDEN_LITERAL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:nan|inf|infinity)(?![A-Za-z0-9])"
 )
+_DIAG_F06_DENSITY_RE = re.compile(
+    r"(?:hounsfield|misch|lekholm|zarb"
+    r"|(?<![A-Za-z])h[\s_.-]*u(?![A-Za-z])"
+    r"|(?:\d[\d.,]*\s*|(?<![A-Za-z]))gv(?![A-Za-z])"
+    r"|(?<![A-Za-z0-9])d[\s_.-]*[1-5](?![A-Za-z0-9]))",
+    re.IGNORECASE,
+)
+_DIAG_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+
+
+def _diag_split_camel(text: str) -> str:
+    split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", split)
 
 
 def _diag_phi_kind(text: str) -> str | None:
@@ -447,8 +467,10 @@ def _diag_phi_kind(text: str) -> str | None:
         for ch in nfd
         if unicodedata.category(ch) != "Mn"
     )
-    if _DIAG_PHI_PATIENT_MARKER_RE.search(ascii_folded):
-        return "patient_marker"
+    camel_folded = _diag_split_camel(ascii_folded)
+    for cand in (ascii_folded, camel_folded):
+        if _DIAG_PHI_PATIENT_MARKER_RE.search(cand) or _DIAG_PHI_UNAMBIGUOUS_SUBSTR_RE.search(cand):
+            return "patient_marker"
     if _DIAG_PHI_PATH_RE.search(cleaned):
         return "path_or_uri"
     for match in _DIAG_PHI_EMAIL_RE.finditer(cleaned):
@@ -462,7 +484,12 @@ def _diag_phi_kind(text: str) -> str | None:
             digits = sum(ch.isdigit() for ch in match.group(0))
             if 8 <= digits <= 15:
                 return "phone"
-    if _DIAG_PHI_ID_GROUPED_RE.search(cleaned) or _DIAG_PHI_ID_RUN_RE.search(cleaned):
+    stripped_id = _DIAG_PHI_ID_SEP_STRIP_RE.sub("", cleaned)
+    if (
+        _DIAG_PHI_ID_GROUPED_RE.search(cleaned)
+        or _DIAG_PHI_ID_RUN_RE.search(cleaned)
+        or re.search(r"\d{9,}", stripped_id)
+    ):
         return "national_id"
     return None
 
@@ -471,8 +498,13 @@ def _validate_diag_plain_str(value: object, *, field_name: str, allow_empty: boo
     """Enforce exact plain ``str`` (reject ``EvilStr``), PHI/path free, F06 free, 0 PHI echo."""
     if type(value) is not str:
         raise ResliceMeasureError(f"Trường '{field_name}' bắt buộc là chuỗi str thuần")
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-        raise ResliceMeasureError(f"Trường '{field_name}' chứa ký tự điều khiển không hợp lệ")
+    if any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _DIAG_FORBIDDEN_UNICODE_CATS
+        for ch in value
+    ):
+        raise ResliceMeasureError(
+            f"Từ chối trường '{field_name}': chứa ký tự điều khiển/ẩn/bidi không hợp lệ (không lặp lại giá trị)"
+        )
     if not allow_empty and not value.strip():
         raise ResliceMeasureError(f"Trường '{field_name}' không được để trống")
     phi_kind = _diag_phi_kind(value)
@@ -480,14 +512,19 @@ def _validate_diag_plain_str(value: object, *, field_name: str, allow_empty: boo
         raise ResliceMeasureError(
             f"Từ chối trường '{field_name}': phát hiện dấu hiệu PHI/đường dẫn ({phi_kind}); không lặp lại giá trị"
         )
+    norm = unicodedata.normalize("NFKC", value)
+    norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
+    norm_camel = _diag_split_camel(norm)
+    if _DIAG_F06_DENSITY_RE.search(norm) or _DIAG_F06_DENSITY_RE.search(norm_camel):
+        raise ResliceMeasureError(
+            f"Từ chối trường '{field_name}': chứa thuật ngữ mật độ định lượng bị cấm (F06)"
+        )
     try:
         reject_quantitative_density(value, _path=field_name)
     except BoneQualityError:
         raise ResliceMeasureError(
             f"Từ chối trường '{field_name}': chứa thuật ngữ mật độ định lượng bị cấm (F06)"
         ) from None
-    norm = unicodedata.normalize("NFKC", value)
-    norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
     if _DIAG_FORBIDDEN_LITERAL_RE.search(norm):
         raise ResliceMeasureError(f"Từ chối trường '{field_name}': chứa literal không hợp lệ")
     return value
@@ -623,20 +660,21 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
             raise ResliceMeasureError(
                 f"ridge_profile.depth_widths[{idx}] chạm biên cửa sổ ngang nhưng fov_truncated=False"
             )
-        if not math.isclose(w_val, b_ext + l_ext, rel_tol=1e-9, abs_tol=1e-9):
+        if not math.isclose(w_val, b_ext + l_ext, rel_tol=1e-12, abs_tol=1e-12):
             raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] không khớp tổng bề rộng")
         if type(child.has_bone) is not bool:
             raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}].has_bone phải là bool")
         if not child.has_bone and (w_val != 0.0 or b_ext != 0.0 or l_ext != 0.0):
             raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] có bề rộng khác 0 khi không có xương")
 
+        eff_w_val = min(w_val, b_ext + l_ext)
         if uncertain:
             if child.meets_min_width is not None:
                 raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}].meets_min_width phải là None khi UNKNOWN")
             if profile.bone_empty_at_station and (child.has_bone or w_val != 0.0):
                 raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] mâu thuẫn với trạng thái trống xương")
         else:
-            exp_meets = bool(w_val >= req_w)
+            exp_meets = bool(eff_w_val >= req_w)
             if child.meets_min_width is not exp_meets:
                 raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}].meets_min_width không khớp ngưỡng")
             if not exp_meets:
@@ -718,7 +756,7 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
         ):
             raise ResliceMeasureError("ridge_profile chạm biên cửa sổ đứng nhưng fov_truncated=False")
         exp_min_w = min(recomputed_widths)
-        if not math.isclose(min_w_val, exp_min_w, rel_tol=1e-9, abs_tol=1e-9):
+        if min_w_val != exp_min_w:
             raise ResliceMeasureError("ridge_profile.min_width_mm không khớp giá trị nhỏ nhất của depth_widths")
         if uncertain:
             exp_status = "UNKNOWN"

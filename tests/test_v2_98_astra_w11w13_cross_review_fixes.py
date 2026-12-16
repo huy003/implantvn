@@ -637,6 +637,225 @@ def test_l_m_guide_window_degenerate_triangles_and_se3_zero_tol_rim() -> None:
         )
 
 
+# ===========================================================================
+# AUDIT-V298 R2 Regression Tests (P1-1, P1-2, P2-1, P2-2)
+# ===========================================================================
+
+
+def test_r2_p1_1_large_kink_v_bevels_never_split_and_zero_se3_normal_flips() -> None:
+    """R2 P1-1: Concave/convex V-bevels (55/60/70/90 deg) MUST FAIL identically across SE(3) 1000 mm."""
+    for kink_deg in (55.0, 60.0, 70.0, 90.0):
+        for concave in (True, False):
+            v_kink, f_kink = s95._make_kinked_v_bevel_mesh(
+                2.1, 9.0, 1.65, kink_deg=kink_deg, concave=concave, closed=True
+            )
+            for min_area in (5.0, 8.0):
+                base = bite.evaluate_scanbody_mesh_geometry_qc(
+                    v_kink,
+                    f_kink,
+                    expected_post_radius_mm=2.1,
+                    radius_tol_mm=0.05,
+                    min_post_height_mm=7.5,
+                    min_flat_facet_area_mm2=min_area,
+                    flat_planarity_tol_mm=0.02,
+                )
+                assert base.status == "FAIL", f"V-bevel kink={kink_deg} concave={concave} falsely passed"
+                assert base.passed is False
+                assert base.flat_facet_normal_lps is None
+
+                # Verify 0 branch flips across 6 random SE(3) 1000 mm transforms
+                for seed in range(6):
+                    pose = w80._rigid_1000mm(10 + seed)
+                    cur = bite.evaluate_scanbody_mesh_geometry_qc(
+                        frames.apply(pose, v_kink),
+                        f_kink,
+                        expected_post_radius_mm=2.1,
+                        radius_tol_mm=0.05,
+                        min_post_height_mm=7.5,
+                        min_flat_facet_area_mm2=min_area,
+                        flat_planarity_tol_mm=0.02,
+                    )
+                    assert cur.status == "FAIL"
+                    assert cur.passed is False
+                    assert cur.flat_facet_normal_lps is None
+                    assert cur.reasons == base.reasons
+
+
+def test_r2_p1_2_camelcase_phi_long_digit_underscore_ids_and_bidi_zwsp_zero_echo() -> None:
+    """R2 P1-2: Reject CamelCase PHI, >=13-digit / underscore IDs, and Unicode Cf bidi/ZWSP with 0 echo."""
+    fid = np.eye(3, dtype=np.float64) * 10.0
+    plat = [0.0, 0.0, 0.0]
+    apex = [0.0, 0.0, 9.0]
+    ridge_pass, loop_pass = r94._sample_pass_ridge_and_loop()
+
+    blocked_cases = [
+        ("myPatientBirthDate=20000101", "20000101"),
+        ("xnavPatientName=NguyenVanA", "NguyenVanA"),
+        ("caseDOB=20000101", "20000101"),
+        ("caseMRN=8899", "8899"),
+        ("casePatientID=PT123", "PT123"),
+        ("OtherPatientNames", "OtherPatientNames"),
+        ("1234567890123", "1234567890123"),
+        ("123_456_789_012", "123_456_789_012"),
+        ("IMP-123:456:789", "123:456:789"),
+        ("SITE\u202e46", "\u202e"),
+        ("SITE\u200b46", "\u200b"),
+        ("SITE\ufeff46", "\ufeff"),
+        ("SITE\u202846", "\u2028"),
+    ]
+    for payload, secret in blocked_cases:
+        with pytest.raises(nav_export.NavExportError) as nav_exc:
+            nav_export.verify_nav_fiducial_lever_arm_tre(
+                fid,
+                plat,
+                apex,
+                fle_rms_mm=0.2,
+                max_allowed_apex_tre_mm=1.0,
+                min_principal_radius_mm=1.0,
+                implant_id=payload,
+            )
+        assert payload not in str(nav_exc.value)
+        assert secret not in str(nav_exc.value)
+
+        with pytest.raises(rm.ResliceMeasureError) as rm_exc:
+            rm.ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id=payload)
+        assert payload not in str(rm_exc.value)
+        assert secret not in str(rm_exc.value)
+
+    # Legitimate technical IDs remain clean
+    for ok_id in ("IMP-46", "site_16", "XNav_F1", "SITE_INFO_46", "BLT_4.1x10"):
+        nav_ok = nav_export.verify_nav_fiducial_lever_arm_tre(
+            fid,
+            plat,
+            apex,
+            fle_rms_mm=0.2,
+            max_allowed_apex_tre_mm=1.0,
+            min_principal_radius_mm=1.0,
+            implant_id=ok_id,
+        )
+        assert nav_ok["implant_id"] == ok_id and nav_ok["phi_free"] is True
+        diag_ok = rm.ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id=ok_id)
+        assert diag_ok["site_id"] == ok_id and diag_ok["phi_free"] is True
+
+
+def test_r2_p2_1_reject_sub_eps_forged_ridge_width_and_min_width() -> None:
+    """R2 P2-1: Reject forged (width=6.0, buccal=3.0, lingual=3.0-5e-10/5e-13) and min_width_mm=6.0 vs 6.0-5e-10."""
+    ridge_pass, _ = r94._sample_pass_ridge_and_loop()
+
+    # 1. Forged width_mm=6.0 vs buccal=3.0 + lingual=3.0-5e-10 (exceeds 1e-12 tol)
+    with pytest.raises(pano.PanoError):
+        pano.RidgeDepthWidthMeasurement(
+            depth_below_crest_mm=1.0,
+            width_mm=6.0,
+            buccal_extent_mm=3.0,
+            lingual_extent_mm=3.0 - 5e-10,
+            has_bone=True,
+            meets_min_width=True,
+        )
+
+    # 2. Sub-1e-12 forged buccal+lingual=6.0-5e-13 < req_w=6.0 claiming meets_min_width=True / PASS
+    sub_child = pano.RidgeDepthWidthMeasurement(
+        depth_below_crest_mm=1.0,
+        width_mm=6.0,
+        buccal_extent_mm=3.0,
+        lingual_extent_mm=3.0 - 5e-13,
+        has_bone=True,
+        meets_min_width=True,
+    )
+    with pytest.raises(pano.PanoError):
+        dataclasses.replace(
+            ridge_pass,
+            depth_widths=(sub_child,),
+            min_width_mm=6.0,
+            min_required_width_mm=6.0,
+            status="PASS",
+            reason=None,
+        )
+    # Bypass __post_init__ into diagnostics verifier
+    forged_sub = dataclasses.replace(ridge_pass)
+    object.__setattr__(forged_sub, "depth_widths", (sub_child,))
+    object.__setattr__(forged_sub, "min_width_mm", 6.0)
+    object.__setattr__(forged_sub, "min_required_width_mm", 6.0)
+    with pytest.raises(rm.ResliceMeasureError):
+        rm.ridge_and_anterior_loop_diagnostics(forged_sub)
+
+    # 3. Forged min_width_mm=6.0 when depth_widths[0].width_mm = 6.0 - 5e-10
+    short_child = pano.RidgeDepthWidthMeasurement(
+        depth_below_crest_mm=1.0,
+        width_mm=6.0 - 5e-10,
+        buccal_extent_mm=3.0,
+        lingual_extent_mm=3.0 - 5e-10,
+        has_bone=True,
+        meets_min_width=False,
+    )
+    with pytest.raises(pano.PanoError):
+        dataclasses.replace(
+            ridge_pass,
+            depth_widths=(short_child,),
+            min_width_mm=6.0,
+            min_required_width_mm=6.0,
+            status="INSUFFICIENT_BONE",
+            reason="insufficient_width",
+        )
+    forged_min = dataclasses.replace(ridge_pass)
+    object.__setattr__(forged_min, "depth_widths", (short_child,))
+    object.__setattr__(forged_min, "min_width_mm", 6.0)
+    object.__setattr__(forged_min, "min_required_width_mm", 6.0)
+    object.__setattr__(forged_min, "status", "INSUFFICIENT_BONE")
+    object.__setattr__(forged_min, "reason", "insufficient_width")
+    with pytest.raises(rm.ResliceMeasureError):
+        rm.ridge_and_anterior_loop_diagnostics(forged_min)
+
+
+def test_r2_p2_2_f06_gv_variants_and_sinus_lb_exceeding_display() -> None:
+    """R2 P2-2: Block 850GV/GV_850/H_U/D.2/D__2 F06 variants (0 echo) & sinus rbh_lower_bound_mm > rbh_display_mm."""
+    fid = np.eye(3, dtype=np.float64) * 10.0
+    plat = [0.0, 0.0, 0.0]
+    apex = [0.0, 0.0, 9.0]
+    ridge_pass, loop_pass = r94._sample_pass_ridge_and_loop()
+
+    for bad_f06 in ("850GV", "GV_850", "850.5 GV", "H_U", "H.U", "D.2", "D__2", "IMP-D.3", "case850GV"):
+        with pytest.raises(nav_export.NavExportError) as nav_exc:
+            nav_export.verify_nav_fiducial_lever_arm_tre(
+                fid,
+                plat,
+                apex,
+                fle_rms_mm=0.2,
+                max_allowed_apex_tre_mm=1.0,
+                min_principal_radius_mm=1.0,
+                implant_id=bad_f06,
+            )
+        assert bad_f06 not in str(nav_exc.value)
+
+        with pytest.raises(rm.ResliceMeasureError) as rm_exc:
+            rm.ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id=bad_f06)
+        assert bad_f06 not in str(rm_exc.value)
+
+    # Sinus: rbh_lower_bound_mm > rbh_display_mm MUST fail closed (SinusError)
+    vol, roi = w80._make_synthetic_sinus_case()
+    seg = sinus.segment_sinus_roi(vol, roi, bone_threshold=500.0, air_threshold=-500.0)
+    with pytest.raises(sinus.SinusError):
+        sinus._compose_readiness_metrics(
+            vol.affine,
+            bone_voxel_count=100,
+            sinus_voxel_count=100,
+            truncated_sinus=False,
+            truncated_bone=False,
+            fov_truncated_face_count=0,
+            rbh_status="CERTIFIED",
+            rbh_lower_bound_mm=9.0,
+            rbh_display_mm=2.0,
+        )
+    origin = (0.0, 0.0, 0.0)
+    axis_z = (0.0, 0.0, 1.0)
+    bad_rbh = sinus.ResidualBoneHeightResult(
+        2.0, 1.5, 0.5, 0.2, origin, (0.0, 0.0, 2.0), origin, axis_z,
+        provenance={"rbh_status": "CERTIFIED"}, rbh_lower_bound_mm=9.0,
+    )
+    with pytest.raises(sinus.SinusError):
+        sinus.sinus_readiness_metrics(vol, segmentation=seg, rbh_result=bad_rbh)
+
+
 def test_python_39_ast_compatibility_for_all_v2_98_files() -> None:
     """All V2-98 modified production & test files parse cleanly under Python 3.9 AST."""
     root = Path(__file__).resolve().parents[1]

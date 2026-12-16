@@ -4199,20 +4199,29 @@ def evaluate_scanbody_mesh_geometry_qc(
             if cand_res is not None:
                 bevel_candidates.append(cand_res)
         elif len(fa) > 0:
-            # Multi-directional recessed region (e.g., flat bevel filleted into a 360-deg lower collar):
-            # isolate strictly coplanar lateral/oblique sub-facets at <= 2 deg dihedral.
-            comp_mask = np.zeros(len(f), dtype=bool)
-            comp_mask[comp] = True
-            for sub_mask in (comp_mask & is_recessed_lat_face, comp_mask & is_oblique_face):
-                if not bool(np.any(sub_mask)):
-                    continue
-                sub_comps = _scanbody_connected_components(
-                    len(f), sub_mask, fa, fb, edge_dot >= _SCANBODY_FLAT_EDGE_COS
-                )
-                for sub_comp in sub_comps:
-                    cand_res = _eval_bevel_comp(sub_comp)
-                    if cand_res is not None:
-                        bevel_candidates.append(cand_res)
+            # Restrict <=2 deg sub-facet splitting strictly to coaxial wrap-around collar regions
+            # (azimuthal span > 180 deg around post axis, e.g. commercial filleted scanbodies);
+            # never split localized kinked V-bevel / wedge recesses (span <= 180 deg).
+            comp_r_ok = r_all[comp] > 1e-9
+            if int(np.sum(comp_r_ok)) >= 3:
+                comp_rel = rel_all[comp][comp_r_ok]
+                comp_angles = np.arctan2(comp_rel[:, 1], comp_rel[:, 0])
+                comp_az_span_deg = 360.0 - _scanbody_max_azimuth_gap_deg(comp_angles)
+            else:
+                comp_az_span_deg = 0.0
+            if comp_az_span_deg > 180.0:
+                comp_mask = np.zeros(len(f), dtype=bool)
+                comp_mask[comp] = True
+                for sub_mask in (comp_mask & is_recessed_lat_face, comp_mask & is_oblique_face):
+                    if not bool(np.any(sub_mask)):
+                        continue
+                    sub_comps = _scanbody_connected_components(
+                        len(f), sub_mask, fa, fb, edge_dot >= _SCANBODY_FLAT_EDGE_COS
+                    )
+                    for sub_comp in sub_comps:
+                        cand_res = _eval_bevel_comp(sub_comp)
+                        if cand_res is not None:
+                            bevel_candidates.append(cand_res)
 
     # Select winning bevel candidate deterministically (prefer largest passing; else largest overall).
     passing_bevels = [

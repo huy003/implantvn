@@ -400,6 +400,14 @@ def _compose_readiness_metrics(
             raise SinusError("rbh_lower_bound_mm must be >= 0 — fail closed")
     if rbh_display_mm is not None:
         rbh_display_mm = _validate_finite_float(rbh_display_mm, "rbh_display_mm")
+        if rbh_display_mm < 0.0:
+            raise SinusError("rbh_display_mm must be >= 0 — fail closed")
+    if (
+        rbh_lower_bound_mm is not None
+        and rbh_display_mm is not None
+        and rbh_lower_bound_mm > rbh_display_mm + 1e-9
+    ):
+        raise SinusError("rbh_lower_bound_mm cannot exceed rbh_display_mm — fail closed")
     if rbh_discretization_mm is not None:
         rbh_discretization_mm = _validate_finite_float(
             rbh_discretization_mm, "rbh_discretization_mm"
