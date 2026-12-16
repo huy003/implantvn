@@ -100,7 +100,7 @@ def test_edits_and_undo_supersede_approved_downstream_work() -> None:
                ("augmentation_plan", "approved_plan", "report_bundle"))
     assert not gate.can_enter_patient_mode()
     assert not gate.can_export_report()
-    assert stack.undo(actor=ACTOR) == base
+    assert stack.undo(actor=ACTOR) == replace(base, user_edited=True, requires_doctor_confirmation=True)
     assert gate.graph.a["implant_candidates"].version == 3
     assert gate.graph.a["report_bundle"].state == "superseded"
 
@@ -128,14 +128,15 @@ def test_undo_redo_multi_step_analytic_millimetres_and_snapshot_isolation() -> N
     assert stack.undo(actor=ACTOR) == second
     assert stack.undo(actor=ACTOR) == first
     assert first.implant_pose.apex_lps == (11.5, -23.75, 42.625)
-    assert stack.undo(actor=ACTOR) == base
+    restored_base = replace(base, user_edited=True, requires_doctor_confirmation=True)
+    assert stack.undo(actor=ACTOR) == restored_base
     assert base.implant_pose.apex_lps == (10.25, -20.5, 42.125)
     assert stack.undo(actor=ACTOR) is None
     assert stack.redo(actor=ACTOR) == first
     assert stack.redo(actor=ACTOR) == second
     assert stack.redo(actor=ACTOR) == third
     assert stack.redo(actor=ACTOR) is None
-    assert seen == [first, second, third, second, first, base, first, second, third]
+    assert seen == [first, second, third, second, first, restored_base, first, second, third]
     stack.undo(actor=ACTOR)
     stack.record(replace(second, guide_windows=(WINDOW,)), actor=ACTOR)
     assert not stack.can_redo
@@ -240,7 +241,7 @@ def test_panel_reopens_relocated_case_and_checks_bundle_before_install(
     target = replace(base.cad, implant_pose=POSE.replaced(platform_lps=(9.25, -20.5, 32.125)))
     edited = panel.record_edit(target)
     assert scene[-1] == edited
-    assert panel.undo() == base.cad
+    assert panel.undo() == replace(base.cad, user_edited=True, requires_doctor_confirmation=True)
     assert panel.redo() == edited
     panel.save(session_path)
     relocated = tmp_path / "relocated"

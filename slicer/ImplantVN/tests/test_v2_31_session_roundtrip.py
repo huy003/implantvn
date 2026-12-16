@@ -112,7 +112,8 @@ def test_exact_history_and_graph_after_repeated_saves(tmp_path, axis):
         dict(registration_matrix_lps=MATRIX), dict(guide_windows=tuple(step.windows)),
     ):
         snapshots.append(stack.record(replace(stack.current, **change), actor=ACTOR))
-    assert [stack.undo(actor=ACTOR) for _ in range(5)] == snapshots[-2::-1]
+    expected_undo = snapshots[-2:0:-1] + [replace(snapshots[0], user_edited=True, requires_doctor_confirmation=True)]
+    assert [stack.undo(actor=ACTOR) for _ in range(5)] == expected_undo
     assert [stack.redo(actor=ACTOR) for _ in range(5)] == snapshots[1:]
     state = SessionState("synthetic", "SYNTHETIC_PHANTOM", ".", gate, stack.current)
     for _ in range(4):

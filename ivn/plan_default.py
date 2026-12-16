@@ -35,6 +35,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import numbers
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,7 +57,7 @@ from .plan_refine import (
     refine_candidates,
     select_seed_candidates,
 )
-from .planner import PlannerInput, plan_with_diagnostics
+from .planner import PlannerError, PlannerInput, _extract_catalog_items, plan_with_diagnostics
 from .vns_refine import METHOD_BSR as REFINE_METHOD_BSR
 from .vns_refine import METHOD_IVN as REFINE_METHOD_IVN
 from .vns_refine import BsrVnsConfig, VnsConfig, refine_candidates_vns
@@ -185,7 +186,9 @@ def planned_size_for_fdi(presets: PlanningPresets, fdi: int) -> Optional[Tuple[f
     rec = presets.demo.get(f"planned_size.fdi{int(fdi)}")
     if not isinstance(rec, dict):
         return None
-    return float(rec["diameter_mm"]), float(rec["length_mm"])
+    if "diameter_mm" not in rec or "length_mm" not in rec:
+        raise PlanningPresetError(f"preset planned_size.fdi{int(fdi)} thiếu diameter_mm/length_mm")
+    return _validate_planned_size_pair((rec["diameter_mm"], rec["length_mm"]))
 
 
 def pathway_for_fdi(fdi: int) -> str:
@@ -222,20 +225,71 @@ def _base_provenance(presets: Optional[PlanningPresets]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------- A12
 
 
+def _eligible_catalog_by_ref(
+    planner_input: PlannerInput,
+    *,
+    apply_subset: bool = True,
+) -> Dict[str, Any]:
+    """Single source of truth for eligible catalog items via planner's kind & subset filters (P1-08)."""
+    grid = planner_input.config.search_grid
+    if not apply_subset and grid.catalog_subset_refs is not None:
+        grid = dataclasses.replace(grid, catalog_subset_refs=None)
+    return {
+        it.ref: it
+        for it in _extract_catalog_items(planner_input.catalog, grid)
+    }
+
+
+def _validate_planned_size_pair(planned_size: Any) -> Tuple[float, float]:
+    """Validate explicit ``planned_size = (D*, L*)`` strictly; reject bool/str/NaN/Inf/<=0 (P2-18)."""
+    if (
+        isinstance(planned_size, (str, bytes, bytearray))
+        or not isinstance(planned_size, (tuple, list))
+        or len(planned_size) != 2
+    ):
+        raise PlanningPresetError(
+            f"planned_size phải là cặp (diameter_mm, length_mm) gồm 2 số thực hữu hạn > 0, nhận {planned_size!r}"
+        )
+    vals: List[float] = []
+    for label, raw in (("diameter_mm", planned_size[0]), ("length_mm", planned_size[1])):
+        if isinstance(raw, bool) or type(raw).__name__ == "bool_" or not isinstance(raw, numbers.Real):
+            raise PlanningPresetError(
+                f"planned_size.{label} phải là số thực hữu hạn > 0 (không nhận bool/chuỗi), nhận {raw!r}"
+            )
+        try:
+            fval = float(raw)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise PlanningPresetError(
+                f"planned_size.{label} vượt phạm vi số thực hữu hạn, nhận {raw!r}"
+            ) from exc
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise PlanningPresetError(
+                f"planned_size.{label} phải là số thực hữu hạn > 0, nhận {raw!r}"
+            )
+        vals.append(fval)
+    return vals[0], vals[1]
+
+
 def _catalog_items(planner_input: PlannerInput) -> List[Any]:
-    sub = planner_input.config.search_grid.catalog_subset_refs
-    items = []
-    for it in planner_input.catalog:
-        ref = getattr(it, "ref", None)
-        if ref is None:
-            ref = getattr(it, "catalog_ref", None)
-        if sub is not None and ref not in sub:
-            continue
-        kind = getattr(it, "kind", None) or getattr(it, "implant_kind", None)
-        items.append(SimpleNamespace(ref=ref, diameter_mm=it.diameter_mm, length_mm=it.length_mm,
-                                     manufacturer=getattr(it, "manufacturer", None), model=getattr(it, "model", None),
-                                     kind=kind))
-    return items
+    try:
+        eligible = _extract_catalog_items(planner_input.catalog, planner_input.config.search_grid)
+    except PlannerError as exc:
+        raise CatalogSelectError(str(exc)) from exc
+    return [
+        SimpleNamespace(
+            ref=it.ref,
+            diameter_mm=it.diameter_mm,
+            length_mm=it.length_mm,
+            manufacturer=it.manufacturer,
+            model=it.model,
+            kind=it.implant_kind,
+            component=it.component,
+            apex_diameter_mm=it.apex_diameter_mm,
+            platform_diameter_mm=it.platform_diameter_mm,
+            collar_height_mm=it.collar_height_mm,
+        )
+        for it in eligible
+    ]
 
 
 def _select_catalog(planner_input: PlannerInput, planned_size: Optional[Tuple[float, float]],
@@ -243,14 +297,17 @@ def _select_catalog(planner_input: PlannerInput, planned_size: Optional[Tuple[fl
                     catalog_kwargs: Optional[Dict[str, Any]]) -> Tuple[PlannerInput, Dict[str, Any]]:
     info: Dict[str, Any] = {"method": method, "status": STATUS_OK, "planned_size_mm": None, "selected_ref": None,
                             "ranked": [], "subset_top_n": None, "subset_applied": False}
+    validated_size: Optional[Tuple[float, float]] = None
+    if planned_size is not None:
+        validated_size = _validate_planned_size_pair(planned_size)
     if presets is None:
         info["status"] = STATUS_UNKNOWN_CONFIG
         return planner_input, info
-    if planned_size is None:
+    if validated_size is None:
         info["status"] = STATUS_UNKNOWN_SIZE
         info["reason"] = "không có kích thước kế hoạch (D*, L*): không chọn catalog, lưới planner giữ nguyên"
         return planner_input, info
-    d_star, l_star = float(planned_size[0]), float(planned_size[1])
+    d_star, l_star = validated_size
     info["planned_size_mm"] = {"diameter_mm": d_star, "length_mm": l_star}
     try:
         ranked = select_catalog_refs(_catalog_items(planner_input), d_star, l_star, method=method,
@@ -331,15 +388,32 @@ def _refine(planner_input: PlannerInput, grid: Sequence[Candidate], presets: Opt
         info["seconds"] = round(time.perf_counter() - t0, 3)
         return [], info
 
+    eligible_by_ref = _eligible_catalog_by_ref(planner_input, apply_subset=True)
+    kind_eligible_by_ref = _eligible_catalog_by_ref(planner_input, apply_subset=False)
+    explicit_radius_refs = (
+        frozenset(vns.radius_candidate_refs)
+        if isinstance(vns, BsrVnsConfig) and vns.radius_candidate_refs is not None
+        else None
+    )
     by_seed = {s.id: s for s in seeds}
     kept: List[Candidate] = []
     id_to_seed = {r.refined_id: r.seed_id for r in res.reports if r.refined_id and r.status == "improved"}
     pose_changes = {}
     for cand in res.refined:
         seed = by_seed.get(id_to_seed.get(cand.id, ""))
-        # Recompute geometric improvement and safety even if the optimizer
-        # reports success. A voxel score cannot break a tie or replace a metric.
-        if seed is None or not improves_seed(cand.metrics, seed.metrics, cfg):
+        # Recompute geometric improvement, safety, and catalog eligibility (P1-08) even if the
+        # optimizer reports success. A voxel score cannot break a tie or replace a metric.
+        cand_ref = cand.plan.catalog_ref
+        if explicit_radius_refs is not None and cand_ref in explicit_radius_refs:
+            eligible_item = kind_eligible_by_ref.get(cand_ref)
+        else:
+            eligible_item = eligible_by_ref.get(cand_ref) if cand_ref is not None else None
+        if (
+            seed is None
+            or eligible_item is None
+            or cand.plan.implant_kind != eligible_item.implant_kind
+            or not improves_seed(cand.metrics, seed.metrics, cfg)
+        ):
             info["guard_rejected"] += 1
             continue
         kept.append(cand)
