@@ -78,7 +78,8 @@ Core geometric, anatomical-chirality, and clinical-safety invariants (aligned wi
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, fields as dc_fields, replace
 from fractions import Fraction
 import math
 from typing import Any, Sequence
@@ -111,10 +112,13 @@ __all__ = [
     "PanoConfig",
     "PanoError",
     "PanoramicResult",
+    "RidgeCrossSectionProfile",
+    "RidgeDepthWidthMeasurement",
     "assign_fdi_numbers",
     "compare_arch_control",
     "extract_cross_sections",
     "fit_arch_curve",
+    "measure_arch_cross_section_ridge_profile",
     "render_panoramic",
     "scan_arch_median",
     "validate_pano_fdi_detections",
@@ -4160,3 +4164,905 @@ def assign_fdi_numbers(
         }
     )
     return replace(res, provenance=merged_prov)
+
+
+# ---------------------------------------------------------------------------
+# Public API 6: Arch cross-section ridge width/height bone-plate profiler (V2-94)
+# ---------------------------------------------------------------------------
+
+_RIDGE_MAX_GRID_SAMPLES = 4_000_000
+_RIDGE_MAX_DEPTH_QUERIES = 1024
+_RIDGE_ISO_LEVEL = 0.5
+_RIDGE_ISO_EPS = 1e-9
+_RIDGE_FOV_FACE_MARGIN = 0.5 - 1e-6
+_RIDGE_ALLOWED_STATUSES = frozenset({"PASS", "INSUFFICIENT_BONE", "UNKNOWN"})
+_RIDGE_VEC_TOL = 1e-6
+
+
+def _strict_ridge_float(value: object, name: str) -> float:
+    """Validate a finite, non-boolean real scalar, catching overflow (e.g. ``10**400``)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise PanoError(f"{name}: boolean value is not allowed")
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise PanoError(f"{name}: expected finite real number, got {type(value).__name__}")
+    try:
+        out = float(value)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise PanoError(f"{name}: numeric value cannot be converted to finite float") from exc
+    if not math.isfinite(out):
+        raise PanoError(f"{name}: value must be finite")
+    return out
+
+
+def _strict_ridge_positive_float(value: object, name: str) -> float:
+    out = _strict_ridge_float(value, name)
+    if out <= 0.0:
+        raise PanoError(f"{name}: expected strictly > 0, got {out}")
+    return out
+
+
+def _strict_ridge_non_negative_float(value: object, name: str) -> float:
+    out = _strict_ridge_float(value, name)
+    if out < 0.0:
+        raise PanoError(f"{name}: expected >= 0, got {out}")
+    return out
+
+
+def _strict_ridge_sequence(
+    value: object,
+    name: str,
+    *,
+    max_len: int,
+) -> list[object]:
+    """Extract a bounded 1D sequence BEFORE ``np.asarray`` so nested bools cannot hide."""
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise PanoError(f"{name}: expected numeric sequence, got {type(value).__name__}")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 1:
+            raise PanoError(f"{name}: expected 1D array, got shape {value.shape}")
+        if value.dtype == np.dtype(bool) or np.iscomplexobj(value):
+            raise PanoError(f"{name}: boolean or complex array is not allowed")
+        if value.size > max_len:
+            raise PanoError(f"{name}: length {value.size} exceeds limit {max_len}")
+        return [value[idx] for idx in range(value.size)]
+    if not isinstance(value, Iterable):
+        raise PanoError(f"{name}: expected numeric sequence, got {type(value).__name__}")
+    items: list[object] = []
+    for item in value:
+        if len(items) >= max_len:
+            raise PanoError(f"{name}: sequence length exceeds limit {max_len}")
+        items.append(item)
+    return items
+
+
+def _strict_ridge_vec3(value: object, name: str) -> np.ndarray:
+    """Validate a finite non-boolean 3-vector recursively BEFORE ``np.asarray``."""
+    items = _strict_ridge_sequence(value, name, max_len=3)
+    if len(items) != 3:
+        raise PanoError(f"{name}: expected 3 elements, got {len(items)}")
+    return np.array(
+        [
+            _strict_ridge_float(items[0], f"{name}[0]"),
+            _strict_ridge_float(items[1], f"{name}[1]"),
+            _strict_ridge_float(items[2], f"{name}[2]"),
+        ],
+        dtype=np.float64,
+    )
+
+
+def _strict_ridge_tuple3(value: object, name: str) -> tuple[float, float, float]:
+    if type(value) is not tuple or len(value) != 3:
+        raise PanoError(f"{name}: expected 3-tuple of finite floats")
+    return (
+        _strict_ridge_float(value[0], f"{name}[0]"),
+        _strict_ridge_float(value[1], f"{name}[1]"),
+        _strict_ridge_float(value[2], f"{name}[2]"),
+    )
+
+
+def _strict_ridge_affine(affine: object, name: str) -> np.ndarray:
+    """Validate a right-handed 4x4 voxel-to-LPS affine recursively BEFORE ``np.asarray``."""
+    if affine is None or isinstance(affine, (str, bytes, bytearray, Mapping)):
+        raise PanoError(f"{name}: expected 4x4 affine matrix, got {type(affine).__name__}")
+    if isinstance(affine, np.ndarray):
+        if affine.dtype == np.dtype(bool) or np.iscomplexobj(affine):
+            raise PanoError(f"{name}: boolean or complex affine array is not allowed")
+        if affine.shape != (4, 4):
+            raise PanoError(f"{name}: expected shape (4, 4), got {affine.shape}")
+        if affine.dtype == np.dtype(object):
+            rows_checked = [
+                [_strict_ridge_float(affine[r, c], f"{name}[{r},{c}]") for c in range(4)]
+                for r in range(4)
+            ]
+            arr = np.array(rows_checked, dtype=np.float64)
+        elif np.issubdtype(affine.dtype, np.floating) or np.issubdtype(affine.dtype, np.integer):
+            arr = np.array(affine, dtype=np.float64, copy=True)
+        else:
+            raise PanoError(f"{name}: unsupported affine dtype {affine.dtype}")
+    elif isinstance(affine, Iterable):
+        rows_raw: list[object] = []
+        for row in affine:
+            if len(rows_raw) >= 4:
+                raise PanoError(f"{name}: expected 4 rows")
+            rows_raw.append(row)
+        if len(rows_raw) != 4:
+            raise PanoError(f"{name}: expected 4 rows, got {len(rows_raw)}")
+        rows_checked = []
+        for r, row in enumerate(rows_raw):
+            cols = _strict_ridge_sequence(row, f"{name}[{r}]", max_len=4)
+            if len(cols) != 4:
+                raise PanoError(f"{name}[{r}]: expected 4 columns, got {len(cols)}")
+            rows_checked.append([_strict_ridge_float(cols[c], f"{name}[{r},{c}]") for c in range(4)])
+        arr = np.array(rows_checked, dtype=np.float64)
+    else:
+        raise PanoError(f"{name}: expected 4x4 affine matrix, got {type(affine).__name__}")
+
+    if not np.all(np.isfinite(arr)):
+        raise PanoError(f"{name}: affine contains non-finite values")
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        col_norms = np.linalg.norm(arr[:3, :3], axis=0)
+        if not np.all(np.isfinite(col_norms)) or np.any(col_norms <= _GEOM_EPS):
+            raise PanoError(f"{name}: affine column spacing must be finite and > 0")
+    try:
+        aff = validate_voxel_affine(arr, name=name)
+    except GeometryError as exc:
+        raise PanoError(str(exc)) from exc
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        try:
+            inv_aff = np.linalg.inv(aff)
+        except np.linalg.LinAlgError as exc:
+            raise PanoError(f"{name}: singular affine matrix") from exc
+    if not np.all(np.isfinite(inv_aff)):
+        raise PanoError(f"{name}: affine inverse is non-finite")
+    return aff
+
+
+def _unpack_ridge_bone_mask(
+    bone_mask: object,
+    bone_affine: object,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Validate 3D binary ``bone_mask`` and explicit right-handed ``bone_affine``."""
+    if isinstance(bone_mask, LabelMap):
+        if type(bone_mask) is not LabelMap:
+            raise PanoError("bone_mask: LabelMap subclass is not allowed")
+        if set(object.__getattribute__(bone_mask, "__dict__").keys()) != {f.name for f in dc_fields(LabelMap)}:
+            raise PanoError("bone_mask: unexpected or shadowed attributes on LabelMap")
+        arr = bone_mask.data
+        aff = _strict_ridge_affine(bone_mask.affine, "bone_mask.affine")
+        if bone_affine is not None:
+            exp_aff = _strict_ridge_affine(bone_affine, "bone_affine")
+            try:
+                assert_affine_matches(exp_aff, aff, "bone_mask")
+            except GeometryError as exc:
+                raise PanoError(str(exc)) from exc
+    elif isinstance(bone_mask, np.ndarray):
+        if bone_affine is None:
+            raise PanoError("bone_mask: bare np.ndarray requires an explicit bone_affine")
+        if bone_mask.ndim != 3:
+            raise PanoError(f"bone_mask: expected 3D [k, j, i], got ndim={bone_mask.ndim}")
+        if bone_mask.dtype != np.dtype(bool):
+            raise PanoError(f"bone_mask: expected bool dtype, got {bone_mask.dtype}")
+        if any(dim <= 0 for dim in bone_mask.shape):
+            raise PanoError(f"bone_mask: all dimensions must be > 0, got {bone_mask.shape}")
+        aff = _strict_ridge_affine(bone_affine, "bone_affine")
+        arr = bone_mask
+    else:
+        raise PanoError(
+            f"bone_mask: expected LabelMap or 3D bool np.ndarray, got {type(bone_mask).__name__}"
+        )
+
+    if not isinstance(arr, np.ndarray) or arr.ndim != 3 or arr.dtype != np.dtype(bool):
+        raise PanoError("bone_mask: internal array must be a 3D bool ndarray")
+    if any(dim <= 0 for dim in arr.shape):
+        raise PanoError(f"bone_mask: all dimensions must be > 0, got {arr.shape}")
+    return arr, aff
+
+
+def _validate_arch_for_ridge_profile(arch: object) -> ArchCurve:
+    """SE(3)-invariant validation of an exact :class:`ArchCurve` for 3D cross-section profiling."""
+    if type(arch) is not ArchCurve:
+        raise PanoError(f"arch: expected exact ArchCurve, got {type(arch).__name__}")
+    expected_keys = {f.name for f in dc_fields(ArchCurve)}
+    if set(object.__getattribute__(arch, "__dict__").keys()) != expected_keys:
+        raise PanoError("arch: unexpected or shadowed attributes on ArchCurve")
+    if type(arch.frame) is not str or arch.frame != "CBCT_LPS":
+        raise PanoError("arch.frame: expected 'CBCT_LPS'")
+    if type(arch.review_status) is not str or arch.review_status == "approved":
+        raise PanoError("arch.review_status: invalid governance status")
+    if type(arch.arch_jaw) is not str or arch.arch_jaw not in _VALID_ARCH_JAWS:
+        raise PanoError("arch.arch_jaw: invalid jaw value")
+
+    arc_len = _strict_ridge_positive_float(arch.arc_length_mm, "arch.arc_length_mm")
+    mid_s = _strict_ridge_float(arch.midline_s_mm, "arch.midline_s_mm")
+    if not (0.0 < mid_s < arc_len):
+        raise PanoError("arch.midline_s_mm must lie strictly inside (0, arc_length_mm)")
+
+    for arr_name in ("sample_s_mm", "sample_points_lps", "sample_tangents_lps", "sample_buccal_normals_lps"):
+        arr = getattr(arch, arr_name, None)
+        if (
+            not isinstance(arr, np.ndarray)
+            or arr.dtype == np.dtype(bool)
+            or np.iscomplexobj(arr)
+            or not (np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer))
+        ):
+            raise PanoError(f"arch.{arr_name}: must be a real numeric ndarray")
+        if not np.all(np.isfinite(arr)):
+            raise PanoError(f"arch.{arr_name}: contains non-finite values")
+
+    s_arr = np.asarray(arch.sample_s_mm, dtype=np.float64)
+    pts = np.asarray(arch.sample_points_lps, dtype=np.float64)
+    tans = np.asarray(arch.sample_tangents_lps, dtype=np.float64)
+    bucs = np.asarray(arch.sample_buccal_normals_lps, dtype=np.float64)
+
+    if s_arr.ndim != 1 or len(s_arr) < 2:
+        raise PanoError("arch.sample_s_mm: expected 1D array of length >= 2")
+    k = len(s_arr)
+    if pts.shape != (k, 3) or tans.shape != (k, 3) or bucs.shape != (k, 3):
+        raise PanoError("arch: sample_points_lps / tangents / buccal_normals shape mismatch")
+    if abs(float(s_arr[0])) > 1e-6 or abs(float(s_arr[-1]) - arc_len) > 1e-4:
+        raise PanoError("arch.sample_s_mm bounds inconsistent with arc_length_mm")
+    if not np.all(np.diff(s_arr) > 0.0):
+        raise PanoError("arch.sample_s_mm must be strictly increasing")
+    with np.errstate(over="ignore", invalid="ignore"):
+        tan_norms = np.linalg.norm(tans, axis=1)
+        buc_norms = np.linalg.norm(bucs, axis=1)
+    if not (np.all(np.isfinite(tan_norms)) and np.allclose(tan_norms, 1.0, atol=1e-2)):
+        raise PanoError("arch.sample_tangents_lps must be unit vectors")
+    if not (np.all(np.isfinite(buc_norms)) and np.allclose(buc_norms, 1.0, atol=1e-2)):
+        raise PanoError("arch.sample_buccal_normals_lps must be unit vectors")
+
+    _validate_arch_arc_length_consistency(s_arr, pts, tans, arc_len)
+    if k >= 3:
+        seg_3d = np.diff(pts, axis=0)
+        seg_3d_norms = np.linalg.norm(seg_3d, axis=1)
+        seg_3d_dirs = seg_3d / seg_3d_norms[:, None]
+        dtheta_3d = np.arccos(
+            np.clip(np.sum(seg_3d_dirs[:-1] * seg_3d_dirs[1:], axis=1), -1.0, 1.0)
+        )
+        if float(np.max(dtheta_3d)) > _MAX_CURVED_STEP_TURN_RAD:
+            raise PanoError("arch: excessive per-step 3D turn angle")
+        if float(np.sum(dtheta_3d)) > _MAX_CURVED_TOTAL_TURN_RAD:
+            raise PanoError("arch: excessive total 3D turning variation")
+    return arch
+
+
+@dataclass(frozen=True)
+class RidgeDepthWidthMeasurement:
+    """Bucco-lingual bone width measured at a specified depth below the alveolar crest."""
+
+    depth_below_crest_mm: float
+    width_mm: float
+    buccal_extent_mm: float
+    lingual_extent_mm: float
+    has_bone: bool
+    meets_min_width: bool | None
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Strictly verify runtime types, finiteness, and buccal/lingual width consistency."""
+        if type(self) is not RidgeDepthWidthMeasurement:
+            raise PanoError("RidgeDepthWidthMeasurement subclass is not allowed")
+        expected_keys = {f.name for f in dc_fields(RidgeDepthWidthMeasurement)}
+        if set(object.__getattribute__(self, "__dict__").keys()) != expected_keys:
+            raise PanoError("RidgeDepthWidthMeasurement contains unexpected or shadowed attributes")
+        depth = _strict_ridge_non_negative_float(self.depth_below_crest_mm, "depth_below_crest_mm")
+        width = _strict_ridge_non_negative_float(self.width_mm, "width_mm")
+        buc = _strict_ridge_non_negative_float(self.buccal_extent_mm, "buccal_extent_mm")
+        ling = _strict_ridge_non_negative_float(self.lingual_extent_mm, "lingual_extent_mm")
+        if type(self.has_bone) is not bool:
+            raise PanoError("has_bone must be bool")
+        if self.meets_min_width is not None and type(self.meets_min_width) is not bool:
+            raise PanoError("meets_min_width must be bool or None")
+        if not math.isclose(width, buc + ling, rel_tol=1e-9, abs_tol=1e-9):
+            raise PanoError("width_mm must equal buccal_extent_mm + lingual_extent_mm")
+        if not self.has_bone and (width != 0.0 or buc != 0.0 or ling != 0.0):
+            raise PanoError("width/extents must be 0.0 when has_bone is False")
+        if not math.isfinite(depth):
+            raise PanoError("depth_below_crest_mm must be finite")
+
+
+@dataclass(frozen=True)
+class RidgeCrossSectionProfile:
+    """Arch cross-sectional alveolar ridge height & multi-depth width profile in ``CBCT_LPS`` (mm)."""
+
+    s_mm: float
+    center_lps: tuple[float, float, float]
+    tangent_lps: tuple[float, float, float]
+    e_buccal_lps: tuple[float, float, float]
+    e_occlusal_lps: tuple[float, float, float]
+    crest_lps: tuple[float, float, float] | None
+    apical_lps: tuple[float, float, float] | None
+    ridge_height_mm: float | None
+    depth_widths: tuple[RidgeDepthWidthMeasurement, ...]
+    min_width_mm: float | None
+    min_required_width_mm: float
+    min_required_height_mm: float
+    half_width_mm: float
+    half_height_mm: float
+    step_mm: float
+    mask_certified: bool
+    fov_truncated: bool
+    bone_empty_at_station: bool
+    status: str
+    reason: str | None
+    frame: str = "CBCT_LPS"
+    measurement_grade: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Strictly verify all invariants, child width rows, frame orthonormality, and status."""
+        if type(self) is not RidgeCrossSectionProfile:
+            raise PanoError("RidgeCrossSectionProfile subclass is not allowed")
+        expected_keys = {f.name for f in dc_fields(RidgeCrossSectionProfile)}
+        if set(object.__getattribute__(self, "__dict__").keys()) != expected_keys:
+            raise PanoError("RidgeCrossSectionProfile contains unexpected or shadowed attributes")
+
+        _strict_ridge_non_negative_float(self.s_mm, "s_mm")
+        _strict_ridge_tuple3(self.center_lps, "center_lps")
+        t_vec = np.array(_strict_ridge_tuple3(self.tangent_lps, "tangent_lps"), dtype=np.float64)
+        b_vec = np.array(_strict_ridge_tuple3(self.e_buccal_lps, "e_buccal_lps"), dtype=np.float64)
+        o_vec = np.array(_strict_ridge_tuple3(self.e_occlusal_lps, "e_occlusal_lps"), dtype=np.float64)
+
+        for name, vec in (("tangent_lps", t_vec), ("e_buccal_lps", b_vec), ("e_occlusal_lps", o_vec)):
+            vn = float(np.linalg.norm(vec))
+            if not math.isfinite(vn) or abs(vn - 1.0) > _RIDGE_VEC_TOL:
+                raise PanoError(f"{name}: expected unit vector")
+        if (
+            abs(float(np.dot(t_vec, b_vec))) > _RIDGE_VEC_TOL
+            or abs(float(np.dot(t_vec, o_vec))) > _RIDGE_VEC_TOL
+            or abs(float(np.dot(b_vec, o_vec))) > _RIDGE_VEC_TOL
+        ):
+            raise PanoError("cross-section frame (tangent, e_buccal, e_occlusal) must be orthonormal")
+
+        req_w = _strict_ridge_positive_float(self.min_required_width_mm, "min_required_width_mm")
+        req_h = _strict_ridge_positive_float(self.min_required_height_mm, "min_required_height_mm")
+        hw = _strict_ridge_positive_float(self.half_width_mm, "half_width_mm")
+        hh = _strict_ridge_positive_float(self.half_height_mm, "half_height_mm")
+        _strict_ridge_positive_float(self.step_mm, "step_mm")
+
+        if type(self.mask_certified) is not bool:
+            raise PanoError("mask_certified must be bool")
+        if type(self.fov_truncated) is not bool:
+            raise PanoError("fov_truncated must be bool")
+        if type(self.bone_empty_at_station) is not bool:
+            raise PanoError("bone_empty_at_station must be bool")
+        if type(self.status) is not str or self.status not in _RIDGE_ALLOWED_STATUSES:
+            raise PanoError("status: invalid ridge profile status")
+        if self.reason is not None and type(self.reason) is not str:
+            raise PanoError("reason must be plain str or None")
+        if type(self.frame) is not str or self.frame != "CBCT_LPS":
+            raise PanoError("frame must be 'CBCT_LPS'")
+        if type(self.measurement_grade) is not str or self.measurement_grade != "ESTIMATED":
+            raise PanoError("measurement_grade must be 'ESTIMATED'")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise PanoError("review_status must be 'draft_ai'")
+        if self.requires_doctor_confirmation is not True:
+            raise PanoError("requires_doctor_confirmation must be True")
+
+        if type(self.depth_widths) is not tuple or len(self.depth_widths) == 0:
+            raise PanoError("depth_widths must be a non-empty tuple of RidgeDepthWidthMeasurement")
+        if len(self.depth_widths) > _RIDGE_MAX_DEPTH_QUERIES:
+            raise PanoError("depth_widths exceeds maximum query bound")
+        for idx, item in enumerate(self.depth_widths):
+            if type(item) is not RidgeDepthWidthMeasurement:
+                raise PanoError(f"depth_widths[{idx}]: expected exact RidgeDepthWidthMeasurement")
+            RidgeDepthWidthMeasurement.validate(item)
+            if item.buccal_extent_mm > hw + _RIDGE_VEC_TOL or item.lingual_extent_mm > hw + _RIDGE_VEC_TOL:
+                raise PanoError(f"depth_widths[{idx}]: buccal/lingual extent exceeds half_width_mm")
+
+        uncertain = (not self.mask_certified) or self.fov_truncated or self.bone_empty_at_station
+        if self.bone_empty_at_station:
+            if self.crest_lps is not None or self.apical_lps is not None:
+                raise PanoError("crest_lps/apical_lps must be None when bone_empty_at_station is True")
+            if self.ridge_height_mm is not None or self.min_width_mm is not None:
+                raise PanoError("ridge_height_mm/min_width_mm must be None when bone_empty_at_station is True")
+            for idx, item in enumerate(self.depth_widths):
+                if item.has_bone or item.width_mm != 0.0 or item.meets_min_width is not None:
+                    raise PanoError(f"depth_widths[{idx}]: inconsistent with empty bone station")
+            if self.status != "UNKNOWN":
+                raise PanoError("status must be 'UNKNOWN' when bone_empty_at_station is True")
+            if self.reason is None or not self.reason.strip():
+                raise PanoError("reason must be non-empty when status is UNKNOWN")
+            return
+
+        if self.crest_lps is None or self.apical_lps is None:
+            raise PanoError("crest_lps and apical_lps are required when bone is present")
+        center = np.array(self.center_lps, dtype=np.float64)
+        crest = np.array(_strict_ridge_tuple3(self.crest_lps, "crest_lps"), dtype=np.float64)
+        apical = np.array(_strict_ridge_tuple3(self.apical_lps, "apical_lps"), dtype=np.float64)
+        height = _strict_ridge_non_negative_float(self.ridge_height_mm, "ridge_height_mm")
+        min_w = _strict_ridge_non_negative_float(self.min_width_mm, "min_width_mm")
+        with np.errstate(over="ignore", invalid="ignore"):
+            delta = crest - apical
+            err_norm = float(np.linalg.norm(delta - height * o_vec))
+            v_crest = float(np.dot(crest - center, o_vec))
+            v_apical = float(np.dot(apical - center, o_vec))
+            crest_off = float(np.linalg.norm((crest - center) - v_crest * o_vec))
+            apical_off = float(np.linalg.norm((apical - center) - v_apical * o_vec))
+        if (
+            not (
+                math.isfinite(err_norm)
+                and math.isfinite(v_crest)
+                and math.isfinite(v_apical)
+                and math.isfinite(crest_off)
+                and math.isfinite(apical_off)
+            )
+            or err_norm > _RIDGE_VEC_TOL * max(1.0, height)
+            or crest_off > _RIDGE_VEC_TOL * max(1.0, abs(v_crest))
+            or apical_off > _RIDGE_VEC_TOL * max(1.0, abs(v_apical))
+            or abs(v_crest) > hh + _RIDGE_VEC_TOL
+            or abs(v_apical) > hh + _RIDGE_VEC_TOL
+        ):
+            raise PanoError("crest_lps/apical_lps inconsistent with cross-section centerline or height")
+
+        expected_min_w = min(item.width_mm for item in self.depth_widths)
+        if not math.isclose(min_w, expected_min_w, rel_tol=1e-9, abs_tol=1e-9):
+            raise PanoError("min_width_mm does not match minimum of depth_widths")
+
+        if uncertain:
+            if self.status != "UNKNOWN":
+                raise PanoError("status must be 'UNKNOWN' when uncertified or FOV-truncated")
+            if self.reason is None or not self.reason.strip():
+                raise PanoError("reason must be non-empty when status is UNKNOWN")
+            for idx, item in enumerate(self.depth_widths):
+                if item.meets_min_width is not None:
+                    raise PanoError(f"depth_widths[{idx}].meets_min_width must be None when status is UNKNOWN")
+        else:
+            all_widths_ok = True
+            for idx, item in enumerate(self.depth_widths):
+                exp_meets = bool(item.width_mm >= req_w)
+                if item.meets_min_width is not exp_meets:
+                    raise PanoError(f"depth_widths[{idx}].meets_min_width disagrees with width_mm vs min_required_width_mm")
+                if not exp_meets:
+                    all_widths_ok = False
+            expected_status = "PASS" if (height >= req_h and all_widths_ok) else "INSUFFICIENT_BONE"
+            if self.status != expected_status:
+                raise PanoError(f"status {self.status!r} disagrees with expected {expected_status!r}")
+            if expected_status == "PASS" and self.reason is not None:
+                raise PanoError("reason must be None when status is PASS")
+            if expected_status == "INSUFFICIENT_BONE" and (self.reason is None or not self.reason.strip()):
+                raise PanoError("reason must be non-empty when status is INSUFFICIENT_BONE")
+
+
+def _bone_samples_touch_fov(
+    is_bone: np.ndarray,
+    in_fov: np.ndarray,
+    i_g: np.ndarray,
+    j_g: np.ndarray,
+    k_g: np.ndarray,
+    shape_kji: tuple[int, int, int],
+) -> bool:
+    """True iff any in-bone sample touches a CBCT FOV face or neighbors an out-of-FOV sample."""
+    if not bool(np.any(is_bone)):
+        return False
+    nk, nj, ni = shape_kji
+    on_face = np.zeros(is_bone.shape, dtype=bool)
+    if ni <= 1:
+        on_face |= True
+    else:
+        on_face |= (i_g < _RIDGE_FOV_FACE_MARGIN) | (i_g > float(ni - 1) - _RIDGE_FOV_FACE_MARGIN)
+    if nj <= 1:
+        on_face |= True
+    else:
+        on_face |= (j_g < _RIDGE_FOV_FACE_MARGIN) | (j_g > float(nj - 1) - _RIDGE_FOV_FACE_MARGIN)
+    if nk <= 1:
+        on_face |= True
+    else:
+        on_face |= (k_g < _RIDGE_FOV_FACE_MARGIN) | (k_g > float(nk - 1) - _RIDGE_FOV_FACE_MARGIN)
+    if bool(np.any(is_bone & on_face)):
+        return True
+
+    out_fov = ~in_fov
+    if not bool(np.any(out_fov)):
+        return False
+    if is_bone.ndim == 2:
+        if is_bone.shape[0] > 1:
+            if bool(np.any(is_bone[:-1, :] & out_fov[1:, :])) or bool(np.any(is_bone[1:, :] & out_fov[:-1, :])):
+                return True
+        if is_bone.shape[1] > 1:
+            if bool(np.any(is_bone[:, :-1] & out_fov[:, 1:])) or bool(np.any(is_bone[:, 1:] & out_fov[:, :-1])):
+                return True
+    elif is_bone.ndim == 1 and is_bone.shape[0] > 1:
+        if bool(np.any(is_bone[:-1] & out_fov[1:])) or bool(np.any(is_bone[1:] & out_fov[:-1])):
+            return True
+    return False
+
+
+def _eval_arch_station_se3(
+    arch: ArchCurve,
+    s_mm: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate ``SE(3)``-equivariant ``(center_lps, unit_tangent, buccal_ref)`` at station ``s_mm``."""
+    s_arr = np.asarray(arch.sample_s_mm, dtype=np.float64)
+    pts = np.asarray(arch.sample_points_lps, dtype=np.float64)
+    bucs = np.asarray(arch.sample_buccal_normals_lps, dtype=np.float64)
+    s_eval = min(max(float(s_mm), float(s_arr[0])), float(s_arr[-1]))
+    p0 = pts[0]
+    k = len(s_arr)
+    if k == 2:
+        span = float(s_arr[-1] - s_arr[0])
+        frac = (s_eval - float(s_arr[0])) / span
+        delta = pts[1] - pts[0]
+        center = p0 + frac * delta
+        tan_raw = delta
+        buc_raw = (1.0 - frac) * bucs[0] + frac * bucs[1]
+    else:
+        cs_pts = CubicSpline(s_arr, pts - p0[None, :], axis=0, bc_type="not-a-knot")
+        cs_buc = CubicSpline(s_arr, bucs, axis=0, bc_type="not-a-knot")
+        center = p0 + np.asarray(cs_pts(s_eval), dtype=np.float64)
+        tan_raw = np.asarray(cs_pts(s_eval, 1), dtype=np.float64)
+        buc_raw = np.asarray(cs_buc(s_eval), dtype=np.float64)
+
+    tan_norm = float(np.linalg.norm(tan_raw))
+    if not math.isfinite(tan_norm) or tan_norm <= _GEOM_EPS:
+        raise PanoError("measure_arch_cross_section_ridge_profile: degenerate arch tangent at s_mm")
+    t_hat = tan_raw / tan_norm
+
+    buc_norm = float(np.linalg.norm(buc_raw))
+    if not math.isfinite(buc_norm) or buc_norm <= _GEOM_EPS:
+        raise PanoError("measure_arch_cross_section_ridge_profile: degenerate buccal reference at s_mm")
+    n_buc_ref = buc_raw / buc_norm
+    return center, t_hat, n_buc_ref
+
+
+def measure_arch_cross_section_ridge_profile(
+    arch: ArchCurve,
+    s_mm: float,
+    *,
+    bone_mask: np.ndarray | LabelMap,
+    bone_affine: Any,
+    occlusal_axis_lps: Sequence[float] | np.ndarray,
+    depths_below_crest_mm: Sequence[float],
+    min_required_width_mm: float,
+    min_required_height_mm: float,
+    half_width_mm: float,
+    half_height_mm: float,
+    step_mm: float = 0.25,
+    mask_certified: bool = True,
+) -> RidgeCrossSectionProfile:
+    """Profile alveolar ridge height and multi-depth bucco-lingual widths on an arch cross-section.
+
+    Builds a deterministic, ``SE(3)``-1000mm-invariant orthonormal cross-section frame
+    ``(e_buccal, e_occlusal)`` orthogonal to ``arch`` at station ``s_mm``, samples ``bone_mask``
+    via continuous trilinear iso-0.5 interpolation, locates the alveolar crest along the vertical
+    arch centerline (from ``+e_occlusal`` toward ``-e_occlusal``), measures crest-to-apical bone
+    height and contiguous bucco-lingual widths at each requested ``depth_below_crest_mm``, and
+    fails closed to ``status="UNKNOWN"`` when ``mask_certified=False``, bone is empty at the
+    station, or the slice touches the CBCT FOV boundary while still inside bone.
+    """
+    valid_arch = _validate_arch_for_ridge_profile(arch)
+    s_val = _strict_ridge_float(s_mm, "s_mm")
+    if s_val < 0.0 or s_val > float(valid_arch.arc_length_mm):
+        raise PanoError(
+            f"s_mm: must lie within [0.0, {valid_arch.arc_length_mm}], got {s_val}"
+        )
+
+    mask_arr, mask_aff = _unpack_ridge_bone_mask(bone_mask, bone_affine)
+    occ_raw = _strict_ridge_vec3(occlusal_axis_lps, "occlusal_axis_lps")
+    with np.errstate(over="ignore", invalid="ignore"):
+        occ_norm = float(math.hypot(float(occ_raw[0]), float(occ_raw[1]), float(occ_raw[2])))
+    if not math.isfinite(occ_norm) or occ_norm <= _GEOM_EPS:
+        raise PanoError("occlusal_axis_lps: expected non-zero finite vector")
+    u_occ = occ_raw / occ_norm
+
+    depth_items = _strict_ridge_sequence(
+        depths_below_crest_mm,
+        "depths_below_crest_mm",
+        max_len=_RIDGE_MAX_DEPTH_QUERIES,
+    )
+    if len(depth_items) == 0:
+        raise PanoError("depths_below_crest_mm: must contain at least one depth")
+    depths = tuple(
+        _strict_ridge_non_negative_float(d, f"depths_below_crest_mm[{idx}]")
+        for idx, d in enumerate(depth_items)
+    )
+
+    req_w = _strict_ridge_positive_float(min_required_width_mm, "min_required_width_mm")
+    req_h = _strict_ridge_positive_float(min_required_height_mm, "min_required_height_mm")
+    hw_mm = _strict_ridge_positive_float(half_width_mm, "half_width_mm")
+    hh_mm = _strict_ridge_positive_float(half_height_mm, "half_height_mm")
+    sp_mm = _strict_ridge_positive_float(step_mm, "step_mm")
+    if type(mask_certified) is not bool:
+        raise PanoError(f"mask_certified: expected bool, got {type(mask_certified).__name__}")
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        n_half_u_f = math.ceil(hw_mm / sp_mm - 1e-9)
+        n_half_v_f = math.ceil(hh_mm / sp_mm - 1e-9)
+    if not (math.isfinite(n_half_u_f) and math.isfinite(n_half_v_f)):
+        raise PanoError("half_width_mm / half_height_mm / step_mm overflow grid dimensions")
+    n_half_u = max(1, int(n_half_u_f))
+    n_half_v = max(1, int(n_half_v_f))
+    n_u = 2 * n_half_u + 1
+    n_v = 2 * n_half_v + 1
+    if n_u * n_v > _RIDGE_MAX_GRID_SAMPLES:
+        raise PanoError(
+            f"cross-section grid ({n_v}x{n_u}={n_u * n_v}) exceeds {_RIDGE_MAX_GRID_SAMPLES} samples"
+        )
+
+    center_lps, t_hat, n_buc_ref = _eval_arch_station_se3(valid_arch, s_val)
+    v_occ = u_occ - float(np.dot(u_occ, t_hat)) * t_hat
+    v_occ_norm = float(np.linalg.norm(v_occ))
+    if not math.isfinite(v_occ_norm) or v_occ_norm <= _GEOM_EPS:
+        raise PanoError("occlusal_axis_lps: collinear with arch tangent at station s_mm")
+    e_occlusal = v_occ / v_occ_norm
+
+    e_buccal = np.cross(t_hat, e_occlusal)
+    e_buc_norm = float(np.linalg.norm(e_buccal))
+    if not math.isfinite(e_buc_norm) or e_buc_norm <= _GEOM_EPS:
+        raise PanoError("measure_arch_cross_section_ridge_profile: degenerate buccal basis vector")
+    e_buccal = e_buccal / e_buc_norm
+    if float(np.dot(e_buccal, n_buc_ref)) < -1e-9:
+        e_buccal = -e_buccal
+
+    u_coords = np.linspace(-hw_mm, hw_mm, n_u, dtype=np.float64)
+    u_coords[n_half_u] = 0.0
+    v_coords = np.linspace(hh_mm, -hh_mm, n_v, dtype=np.float64)
+    v_coords[n_half_v] = 0.0
+
+    lin = mask_aff[:3, :3]
+    origin = mask_aff[:3, 3]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        c_ijk = np.linalg.solve(lin, center_lps - origin)
+        du_ijk = np.linalg.solve(lin, e_buccal)
+        dv_ijk = np.linalg.solve(lin, e_occlusal)
+    if not (np.all(np.isfinite(c_ijk)) and np.all(np.isfinite(du_ijk)) and np.all(np.isfinite(dv_ijk))):
+        raise PanoError("measure_arch_cross_section_ridge_profile: non-finite voxel mapping")
+
+    nk, nj, ni = int(mask_arr.shape[0]), int(mask_arr.shape[1]), int(mask_arr.shape[2])
+    shape_kji = (nk, nj, ni)
+    with np.errstate(over="ignore", invalid="ignore"):
+        pts_ijk = (
+            c_ijk[None, None, :]
+            + u_coords[None, :, None] * du_ijk[None, None, :]
+            + v_coords[:, None, None] * dv_ijk[None, None, :]
+        )
+    if not np.all(np.isfinite(pts_ijk)):
+        raise PanoError("measure_arch_cross_section_ridge_profile: non-finite slice coordinates")
+
+    i_g = pts_ijk[:, :, 0]
+    j_g = pts_ijk[:, :, 1]
+    k_g = pts_ijk[:, :, 2]
+    in_fov = (
+        (i_g >= -_FOV_INDEX_EPS)
+        & (i_g <= float(ni - 1) + _FOV_INDEX_EPS)
+        & (j_g >= -_FOV_INDEX_EPS)
+        & (j_g <= float(nj - 1) + _FOV_INDEX_EPS)
+        & (k_g >= -_FOV_INDEX_EPS)
+        & (k_g <= float(nk - 1) + _FOV_INDEX_EPS)
+    )
+    raw_vals = _trilinear_sample(mask_arr, k_g, j_g, i_g)
+    vals = np.where(in_fov, raw_vals, 0.0)
+    is_bone = in_fov & (vals >= _RIDGE_ISO_LEVEL - _RIDGE_ISO_EPS)
+
+    fov_truncated = _bone_samples_touch_fov(is_bone, in_fov, i_g, j_g, k_g, shape_kji)
+
+    c0 = n_half_u
+    center_vals = vals[:, c0]
+    center_in_fov = in_fov[:, c0]
+    center_bone = is_bone[:, c0]
+    bone_rows = np.flatnonzero(center_bone)
+
+    center_tuple = (float(center_lps[0]), float(center_lps[1]), float(center_lps[2]))
+    tan_tuple = (float(t_hat[0]), float(t_hat[1]), float(t_hat[2]))
+    buc_tuple = (float(e_buccal[0]), float(e_buccal[1]), float(e_buccal[2]))
+    occ_tuple = (float(e_occlusal[0]), float(e_occlusal[1]), float(e_occlusal[2]))
+
+    if bone_rows.size == 0:
+        empty_reasons: list[str] = []
+        if not mask_certified:
+            empty_reasons.append("mask_not_certified")
+        if fov_truncated:
+            empty_reasons.append("fov_truncated")
+        empty_reasons.append("bone_empty_at_station")
+        empty_measurements = tuple(
+            RidgeDepthWidthMeasurement(
+                depth_below_crest_mm=d,
+                width_mm=0.0,
+                buccal_extent_mm=0.0,
+                lingual_extent_mm=0.0,
+                has_bone=False,
+                meets_min_width=None,
+            )
+            for d in depths
+        )
+        return RidgeCrossSectionProfile(
+            s_mm=s_val,
+            center_lps=center_tuple,
+            tangent_lps=tan_tuple,
+            e_buccal_lps=buc_tuple,
+            e_occlusal_lps=occ_tuple,
+            crest_lps=None,
+            apical_lps=None,
+            ridge_height_mm=None,
+            depth_widths=empty_measurements,
+            min_width_mm=None,
+            min_required_width_mm=req_w,
+            min_required_height_mm=req_h,
+            half_width_mm=hw_mm,
+            half_height_mm=hh_mm,
+            step_mm=sp_mm,
+            mask_certified=mask_certified,
+            fov_truncated=fov_truncated,
+            bone_empty_at_station=True,
+            status="UNKNOWN",
+            reason=";".join(empty_reasons),
+        )
+
+    r0 = int(bone_rows[0])
+    if r0 > 0 and bool(center_in_fov[r0 - 1]) and float(center_vals[r0 - 1]) < _RIDGE_ISO_LEVEL:
+        v_hi = float(center_vals[r0])
+        v_lo = float(center_vals[r0 - 1])
+        denom = v_hi - v_lo
+        frac = (_RIDGE_ISO_LEVEL - v_lo) / denom if denom > 1e-12 else 1.0
+        frac = min(max(frac, 0.0), 1.0)
+        v_crest = float(v_coords[r0 - 1] + frac * (v_coords[r0] - v_coords[r0 - 1]))
+    else:
+        v_crest = float(v_coords[r0])
+
+    r1 = r0
+    while r1 + 1 < n_v and bool(center_bone[r1 + 1]):
+        r1 += 1
+    if r1 + 1 < n_v and bool(center_in_fov[r1 + 1]) and float(center_vals[r1 + 1]) < _RIDGE_ISO_LEVEL:
+        v_hi = float(center_vals[r1])
+        v_lo = float(center_vals[r1 + 1])
+        denom = v_hi - v_lo
+        frac = (v_hi - _RIDGE_ISO_LEVEL) / denom if denom > 1e-12 else 0.0
+        frac = min(max(frac, 0.0), 1.0)
+        v_apical = float(v_coords[r1] + frac * (v_coords[r1 + 1] - v_coords[r1]))
+    else:
+        v_apical = float(v_coords[r1])
+
+    ridge_height_mm = max(0.0, float(v_crest - v_apical))
+    if not (math.isfinite(v_crest) and math.isfinite(v_apical) and math.isfinite(ridge_height_mm)):
+        raise PanoError("measure_arch_cross_section_ridge_profile: non-finite ridge height")
+
+    crest_pt = center_lps + v_crest * e_occlusal
+    apical_pt = center_lps + v_apical * e_occlusal
+    if not (np.all(np.isfinite(crest_pt)) and np.all(np.isfinite(apical_pt))):
+        raise PanoError("measure_arch_cross_section_ridge_profile: non-finite crest/apical points")
+
+    raw_depth_rows: list[tuple[float, float, float, float, bool]] = []
+    for d in depths:
+        v_d = v_crest - d
+        if not math.isfinite(v_d):
+            raise PanoError("measure_arch_cross_section_ridge_profile: non-finite depth level")
+        with np.errstate(over="ignore", invalid="ignore"):
+            line_ijk = c_ijk[None, :] + u_coords[:, None] * du_ijk[None, :] + v_d * dv_ijk[None, :]
+        if not np.all(np.isfinite(line_ijk)):
+            raise PanoError("measure_arch_cross_section_ridge_profile: non-finite depth-line coordinates")
+        li = line_ijk[:, 0]
+        lj = line_ijk[:, 1]
+        lk = line_ijk[:, 2]
+        line_in_fov = (
+            (li >= -_FOV_INDEX_EPS)
+            & (li <= float(ni - 1) + _FOV_INDEX_EPS)
+            & (lj >= -_FOV_INDEX_EPS)
+            & (lj <= float(nj - 1) + _FOV_INDEX_EPS)
+            & (lk >= -_FOV_INDEX_EPS)
+            & (lk <= float(nk - 1) + _FOV_INDEX_EPS)
+        )
+        line_raw = _trilinear_sample(mask_arr, lk, lj, li)
+        line_vals = np.where(line_in_fov, line_raw, 0.0)
+        line_bone = line_in_fov & (line_vals >= _RIDGE_ISO_LEVEL - _RIDGE_ISO_EPS)
+
+        if v_d >= v_apical - 1e-6 and _bone_samples_touch_fov(
+            line_bone, line_in_fov, li, lj, lk, shape_kji
+        ):
+            fov_truncated = True
+
+        if v_d < v_apical - 1e-6 or not bool(line_bone[c0]):
+            raw_depth_rows.append((d, 0.0, 0.0, 0.0, False))
+            continue
+
+        c_b = c0
+        while c_b + 1 < n_u and bool(line_bone[c_b + 1]):
+            c_b += 1
+        if c_b + 1 < n_u and bool(line_in_fov[c_b + 1]) and float(line_vals[c_b + 1]) < _RIDGE_ISO_LEVEL:
+            v_hi = float(line_vals[c_b])
+            v_lo = float(line_vals[c_b + 1])
+            denom = v_hi - v_lo
+            frac = (v_hi - _RIDGE_ISO_LEVEL) / denom if denom > 1e-12 else 0.0
+            frac = min(max(frac, 0.0), 1.0)
+            u_b = float(u_coords[c_b] + frac * (u_coords[c_b + 1] - u_coords[c_b]))
+        else:
+            u_b = float(u_coords[c_b])
+
+        c_l = c0
+        while c_l - 1 >= 0 and bool(line_bone[c_l - 1]):
+            c_l -= 1
+        if c_l - 1 >= 0 and bool(line_in_fov[c_l - 1]) and float(line_vals[c_l - 1]) < _RIDGE_ISO_LEVEL:
+            v_hi = float(line_vals[c_l])
+            v_lo = float(line_vals[c_l - 1])
+            denom = v_hi - v_lo
+            frac = (v_hi - _RIDGE_ISO_LEVEL) / denom if denom > 1e-12 else 0.0
+            frac = min(max(frac, 0.0), 1.0)
+            u_l = float(u_coords[c_l] + frac * (u_coords[c_l - 1] - u_coords[c_l]))
+        else:
+            u_l = float(u_coords[c_l])
+
+        buc_ext = max(0.0, u_b)
+        ling_ext = max(0.0, -u_l)
+        width_val = buc_ext + ling_ext
+        if not (math.isfinite(buc_ext) and math.isfinite(ling_ext) and math.isfinite(width_val)):
+            raise PanoError("measure_arch_cross_section_ridge_profile: non-finite width measurement")
+        raw_depth_rows.append((d, width_val, buc_ext, ling_ext, True))
+
+    min_width_mm = min(row[1] for row in raw_depth_rows)
+    if not math.isfinite(min_width_mm):
+        raise PanoError("measure_arch_cross_section_ridge_profile: non-finite min_width_mm")
+
+    uncertain = (not mask_certified) or fov_truncated
+    if uncertain:
+        unknown_reasons: list[str] = []
+        if not mask_certified:
+            unknown_reasons.append("mask_not_certified")
+        if fov_truncated:
+            unknown_reasons.append("fov_truncated")
+        status = "UNKNOWN"
+        reason: str | None = ";".join(unknown_reasons)
+        measurements = tuple(
+            RidgeDepthWidthMeasurement(
+                depth_below_crest_mm=d,
+                width_mm=w,
+                buccal_extent_mm=b_ext,
+                lingual_extent_mm=l_ext,
+                has_bone=has_b,
+                meets_min_width=None,
+            )
+            for (d, w, b_ext, l_ext, has_b) in raw_depth_rows
+        )
+    else:
+        measurements = tuple(
+            RidgeDepthWidthMeasurement(
+                depth_below_crest_mm=d,
+                width_mm=w,
+                buccal_extent_mm=b_ext,
+                lingual_extent_mm=l_ext,
+                has_bone=has_b,
+                meets_min_width=bool(w >= req_w),
+            )
+            for (d, w, b_ext, l_ext, has_b) in raw_depth_rows
+        )
+        height_ok = bool(ridge_height_mm >= req_h)
+        widths_ok = all(bool(m.meets_min_width) for m in measurements)
+        if height_ok and widths_ok:
+            status = "PASS"
+            reason = None
+        elif (not height_ok) and (not widths_ok):
+            status = "INSUFFICIENT_BONE"
+            reason = "insufficient_height_and_width"
+        elif not height_ok:
+            status = "INSUFFICIENT_BONE"
+            reason = "insufficient_height"
+        else:
+            status = "INSUFFICIENT_BONE"
+            reason = "insufficient_width"
+
+    return RidgeCrossSectionProfile(
+        s_mm=s_val,
+        center_lps=center_tuple,
+        tangent_lps=tan_tuple,
+        e_buccal_lps=buc_tuple,
+        e_occlusal_lps=occ_tuple,
+        crest_lps=(float(crest_pt[0]), float(crest_pt[1]), float(crest_pt[2])),
+        apical_lps=(float(apical_pt[0]), float(apical_pt[1]), float(apical_pt[2])),
+        ridge_height_mm=ridge_height_mm,
+        depth_widths=measurements,
+        min_width_mm=min_width_mm,
+        min_required_width_mm=req_w,
+        min_required_height_mm=req_h,
+        half_width_mm=hw_mm,
+        half_height_mm=hh_mm,
+        step_mm=sp_mm,
+        mask_certified=mask_certified,
+        fov_truncated=fov_truncated,
+        bone_empty_at_station=False,
+        status=status,
+        reason=reason,
+    )

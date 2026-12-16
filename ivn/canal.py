@@ -27,7 +27,8 @@ Chỉ dùng numpy + scipy, tương thích Python 3.9 / numpy 1.26.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, fields as dc_fields
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
@@ -47,6 +48,10 @@ _DEFAULT_RESOLUTION_MM = 0.05
 # Dung sai lệch giữa spline và polyline dùng cho đo khoảng cách / rasterize (mm). Đây là tham số
 # thuật toán (độ mịn), KHÔNG phải ngưỡng lâm sàng; cận sai số được trừ vào kết quả.
 POLYLINE_TOL_MM = 0.01
+
+
+class CanalError(GeometryError, ValueError):
+    """Fail-closed error for mandibular canal and mental-foramen anterior-loop safety QC."""
 
 
 # ---------------------------------------------------------------------------
@@ -989,4 +994,469 @@ def centerline_from_mask(
             "axis_error_mm": axis_err,
             "radius_estimate_note": "radii_mm thấp hơn thật tới ~1 voxel; dùng conservative_radii_mm",
         },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Mental-foramen anterior-loop safety zone QC (V2-94)
+# ---------------------------------------------------------------------------
+
+_ANTERIOR_LOOP_ALLOWED_ENDS = frozenset({"start", "end"})
+_ANTERIOR_LOOP_ALLOWED_STATUSES = frozenset({"PASS", "BELOW_MARGIN", "COLLISION"})
+_ANTERIOR_LOOP_VEC_TOL = 1e-6
+
+
+def _strict_canal_float(value: object, name: str) -> float:
+    """Validate a finite non-boolean real scalar, catching overflow (e.g. ``10**400``)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise CanalError(f"{name}: boolean value is not allowed")
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise CanalError(f"{name}: expected finite real number, got {type(value).__name__}")
+    try:
+        out = float(value)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise CanalError(f"{name}: numeric value cannot be converted to finite float") from exc
+    if not math.isfinite(out):
+        raise CanalError(f"{name}: value must be finite")
+    return out
+
+
+def _strict_canal_positive_float(value: object, name: str) -> float:
+    out = _strict_canal_float(value, name)
+    if out <= 0.0:
+        raise CanalError(f"{name}: expected strictly > 0, got {out}")
+    return out
+
+
+def _strict_canal_non_negative_float(value: object, name: str) -> float:
+    out = _strict_canal_float(value, name)
+    if out < 0.0:
+        raise CanalError(f"{name}: expected >= 0, got {out}")
+    return out
+
+
+def _strict_canal_vec3(value: object, name: str) -> np.ndarray:
+    """Recursively validate a finite non-boolean 3-vector BEFORE ``np.asarray``."""
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise CanalError(f"{name}: expected 3-element numeric vector, got {type(value).__name__}")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 1 or value.shape != (3,):
+            raise CanalError(f"{name}: expected shape (3,), got {value.shape}")
+        if value.dtype == np.dtype(bool) or np.iscomplexobj(value):
+            raise CanalError(f"{name}: boolean or complex array is not allowed")
+        items = [value[0], value[1], value[2]]
+    elif isinstance(value, Iterable):
+        items = []
+        for elem in value:
+            if len(items) >= 3:
+                raise CanalError(f"{name}: expected exactly 3 elements")
+            items.append(elem)
+        if len(items) != 3:
+            raise CanalError(f"{name}: expected 3 elements, got {len(items)}")
+    else:
+        raise CanalError(f"{name}: expected 3-element numeric vector, got {type(value).__name__}")
+
+    return np.array(
+        [
+            _strict_canal_float(items[0], f"{name}[0]"),
+            _strict_canal_float(items[1], f"{name}[1]"),
+            _strict_canal_float(items[2], f"{name}[2]"),
+        ],
+        dtype=np.float64,
+    )
+
+
+def _strict_canal_tuple3(value: object, name: str) -> Tuple[float, float, float]:
+    if type(value) is not tuple or len(value) != 3:
+        raise CanalError(f"{name}: expected 3-tuple of finite floats")
+    return (
+        _strict_canal_float(value[0], f"{name}[0]"),
+        _strict_canal_float(value[1], f"{name}[1]"),
+        _strict_canal_float(value[2], f"{name}[2]"),
+    )
+
+
+def _validate_exact_canal_path(canal_path: object) -> CanalPath:
+    """Verify exact runtime ``CanalPath`` type, attributes, and internal array integrity."""
+    if type(canal_path) is not CanalPath:
+        raise CanalError(f"canal_path: expected exact CanalPath, got {type(canal_path).__name__}")
+    expected_keys = {f.name for f in dc_fields(CanalPath)}
+    if set(object.__getattribute__(canal_path, "__dict__").keys()) != expected_keys:
+        raise CanalError("canal_path: unexpected or shadowed attributes on CanalPath")
+    pts = canal_path.points
+    rad = canal_path.radii_mm
+    if (
+        not isinstance(pts, np.ndarray)
+        or pts.ndim != 2
+        or pts.shape[1] != 3
+        or pts.shape[0] < 2
+        or pts.dtype == np.dtype(bool)
+        or np.iscomplexobj(pts)
+        or not (np.issubdtype(pts.dtype, np.floating) or np.issubdtype(pts.dtype, np.integer))
+        or not np.all(np.isfinite(pts))
+    ):
+        raise CanalError("canal_path.points: invalid or non-finite control points")
+    with np.errstate(over="ignore", invalid="ignore"):
+        seg = np.linalg.norm(np.diff(pts.astype(np.float64, copy=False), axis=0), axis=1)
+    if not np.all(np.isfinite(seg)) or np.any(seg <= _MIN_SEGMENT_MM):
+        raise CanalError("canal_path.points: degenerate or overflow segment")
+    if (
+        not isinstance(rad, np.ndarray)
+        or rad.shape != (pts.shape[0],)
+        or rad.dtype == np.dtype(bool)
+        or np.iscomplexobj(rad)
+        or not (np.issubdtype(rad.dtype, np.floating) or np.issubdtype(rad.dtype, np.integer))
+        or not np.all(np.isfinite(rad))
+        or np.any(rad <= 0.0)
+    ):
+        raise CanalError("canal_path.radii_mm: invalid or non-positive radii")
+    if canal_path.radii_upper_mm is not None:
+        up = canal_path.radii_upper_mm
+        if (
+            not isinstance(up, np.ndarray)
+            or up.shape != rad.shape
+            or up.dtype == np.dtype(bool)
+            or np.iscomplexobj(up)
+            or not (np.issubdtype(up.dtype, np.floating) or np.issubdtype(up.dtype, np.integer))
+            or not np.all(np.isfinite(up))
+            or np.any(up < rad - 1e-12)
+        ):
+            raise CanalError("canal_path.radii_upper_mm: invalid upper radius bound")
+    _strict_canal_non_negative_float(canal_path.axis_error_mm, "canal_path.axis_error_mm")
+    alpha = _strict_canal_float(canal_path.alpha, "canal_path.alpha")
+    if not (0.0 <= alpha <= 1.0):
+        raise CanalError("canal_path.alpha must lie in [0, 1]")
+    if type(canal_path.source) is not str or canal_path.source not in VALID_SOURCES:
+        raise CanalError("canal_path.source: invalid source")
+    if type(canal_path.end_ghost) is not str or canal_path.end_ghost not in VALID_END_GHOSTS:
+        raise CanalError("canal_path.end_ghost: invalid end_ghost")
+    return canal_path
+
+
+def _segment_to_segments_distance_mm(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    qa: np.ndarray,
+    qb: np.ndarray,
+) -> np.ndarray:
+    """Exact closed-form 3D distance from segment ``[p0, p1]`` to each ``[qa[j], qb[j]]``.
+
+    Uses translation-canceling relative vectors ``r = p0 - qa``, ``d1 = p1 - p0``,
+    ``d2 = qb - qa`` for ``SE(3)``-1000mm invariance and fails closed on overflow.
+    """
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        d1 = p1 - p0
+        d2 = qb - qa
+        r = p0[None, :] - qa
+        if not (np.all(np.isfinite(d1)) and np.all(np.isfinite(d2)) and np.all(np.isfinite(r))):
+            raise CanalError("segment vectors contain non-finite values")
+        a = float(np.dot(d1, d1))
+        e = np.sum(d2 * d2, axis=1)
+        b = d2 @ d1
+        c = r @ d1
+        f = np.sum(d2 * r, axis=1)
+        if not (
+            math.isfinite(a)
+            and a > 0.0
+            and np.all(np.isfinite(e))
+            and np.all(np.isfinite(b))
+            and np.all(np.isfinite(c))
+            and np.all(np.isfinite(f))
+        ):
+            raise CanalError("segment-to-segment distance computation overflowed or is non-finite")
+
+        eps = 1e-18
+        cross = np.cross(d1[None, :], d2)
+        denom = np.sum(cross * cross, axis=1)
+        s_num = np.sum(np.cross(cross, d2) * r, axis=1)
+        if not (np.all(np.isfinite(denom)) and np.all(np.isfinite(s_num))):
+            raise CanalError("segment-to-segment discriminant overflowed")
+
+        non_deg = e > eps
+        non_par = non_deg & (denom > 1e-24 * a * np.maximum(e, 1.0))
+
+        s = np.zeros_like(e)
+        t = np.zeros_like(e)
+
+        s_deg = np.clip(-c / a, 0.0, 1.0)
+        safe_denom = np.where(non_par, denom, 1.0)
+        s_init = np.where(non_par, np.clip(s_num / safe_denom, 0.0, 1.0), 0.0)
+        t_nom = b * s_init + f
+
+        t_lt_0 = non_deg & (t_nom < 0.0)
+        t_gt_e = non_deg & (t_nom > e)
+        t_in = non_deg & (~t_lt_0) & (~t_gt_e)
+
+        safe_e = np.where(non_deg, e, 1.0)
+        s = np.where(~non_deg, s_deg, s_init)
+        s = np.where(t_lt_0, np.clip(-c / a, 0.0, 1.0), s)
+        s = np.where(t_gt_e, np.clip((b - c) / a, 0.0, 1.0), s)
+
+        t = np.where(t_gt_e, 1.0, t)
+        t = np.where(t_in, t_nom / safe_e, t)
+
+        diff = r + s[:, None] * d1[None, :] - t[:, None] * d2
+        dist2 = np.sum(diff * diff, axis=1)
+        if not np.all(np.isfinite(dist2)):
+            raise CanalError("segment-to-segment squared distance overflowed")
+        dists = np.sqrt(np.maximum(dist2, 0.0))
+        if not np.all(np.isfinite(dists)):
+            raise CanalError("segment-to-segment distance is non-finite")
+        return dists
+
+
+def _canal_outward_exit_tangent(
+    canal_path: CanalPath,
+    foramen_end: str,
+    poly: np.ndarray,
+) -> np.ndarray:
+    """Compute ``SE(3)``-equivariant unit outward exit tangent past ``foramen_end``."""
+    pts = np.asarray(canal_path.points, dtype=np.float64)
+    # Subtract anchor control point before spline evaluation to eliminate 1000mm shift loss:
+    pts_rel = pts - pts[0][None, :]
+    padded_rel = _padded_control_points(pts_rel, canal_path.end_ghost)
+    seg_idx = 0 if foramen_end == "start" else (canal_path.n_points - 2)
+    h = 1.0 / 3.0
+    seg_arr = np.array([seg_idx], dtype=np.int64)
+    f0 = _catmull_rom_segments(padded_rel, canal_path.alpha, seg_arr, np.array([0.0]))[0]
+    f1 = _catmull_rom_segments(padded_rel, canal_path.alpha, seg_arr, np.array([h]))[0]
+    f2 = _catmull_rom_segments(padded_rel, canal_path.alpha, seg_arr, np.array([2.0 * h]))[0]
+    f3 = _catmull_rom_segments(padded_rel, canal_path.alpha, seg_arr, np.array([1.0]))[0]
+
+    if foramen_end == "start":
+        d_inward = 0.5 * (18.0 * (f1 - f0) - 9.0 * (f2 - f0) + 2.0 * (f3 - f0))
+        d_out = -d_inward
+    else:
+        d_out = 0.5 * (-2.0 * (f0 - f3) + 9.0 * (f1 - f3) - 18.0 * (f2 - f3))
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        dn = float(math.hypot(float(d_out[0]), float(d_out[1]), float(d_out[2])))
+    if not math.isfinite(dn) or dn <= 1e-9:
+        chord = (poly[0] - poly[1]) if foramen_end == "start" else (poly[-1] - poly[-2])
+        with np.errstate(over="ignore", invalid="ignore"):
+            cn = float(math.hypot(float(chord[0]), float(chord[1]), float(chord[2])))
+        if not math.isfinite(cn) or cn <= 1e-12:
+            raise CanalError("canal_path: degenerate exit tangent at foramen_end")
+        return chord / cn
+    return d_out / dn
+
+
+@dataclass(frozen=True)
+class AnteriorLoopSafetyQC:
+    """Conservative 3D IAN canal + mental-foramen anterior-loop safety clearance QC in ``CBCT_LPS``."""
+
+    foramen_end: str
+    foramen_point_lps: Tuple[float, float, float]
+    exit_tangent_lps: Tuple[float, float, float]
+    anterior_loop_end_lps: Tuple[float, float, float]
+    anterior_loop_extension_mm: float
+    end_conservative_radius_mm: float
+    foramen_radius_mm: float
+    loop_capsule_radius_mm: float
+    implant_radius_mm: float
+    min_safety_margin_mm: float
+    canal_clearance_mm: float
+    anterior_loop_clearance_mm: float
+    min_combined_clearance_mm: float
+    polyline_error_bound_mm: float
+    collides: bool
+    status: str
+    frame: str = "CBCT_LPS"
+    measurement_grade: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Strictly verify runtime types, geometry consistency, clearances, and status."""
+        if type(self) is not AnteriorLoopSafetyQC:
+            raise CanalError("AnteriorLoopSafetyQC subclass is not allowed")
+        expected_keys = {f.name for f in dc_fields(AnteriorLoopSafetyQC)}
+        if set(object.__getattribute__(self, "__dict__").keys()) != expected_keys:
+            raise CanalError("AnteriorLoopSafetyQC contains unexpected or shadowed attributes")
+
+        if type(self.foramen_end) is not str or self.foramen_end not in _ANTERIOR_LOOP_ALLOWED_ENDS:
+            raise CanalError("foramen_end must be plain str 'start' or 'end'")
+        if type(self.status) is not str or self.status not in _ANTERIOR_LOOP_ALLOWED_STATUSES:
+            raise CanalError("status must be one of 'PASS', 'BELOW_MARGIN', 'COLLISION'")
+        if type(self.collides) is not bool:
+            raise CanalError("collides must be bool")
+        if type(self.frame) is not str or self.frame != "CBCT_LPS":
+            raise CanalError("frame must be 'CBCT_LPS'")
+        if type(self.measurement_grade) is not str or self.measurement_grade != "ESTIMATED":
+            raise CanalError("measurement_grade must be 'ESTIMATED'")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise CanalError("review_status must be 'draft_ai'")
+        if self.requires_doctor_confirmation is not True:
+            raise CanalError("requires_doctor_confirmation must be True")
+
+        f_pt = np.array(_strict_canal_tuple3(self.foramen_point_lps, "foramen_point_lps"), dtype=np.float64)
+        e_tan = np.array(_strict_canal_tuple3(self.exit_tangent_lps, "exit_tangent_lps"), dtype=np.float64)
+        l_end = np.array(_strict_canal_tuple3(self.anterior_loop_end_lps, "anterior_loop_end_lps"), dtype=np.float64)
+
+        ext = _strict_canal_non_negative_float(self.anterior_loop_extension_mm, "anterior_loop_extension_mm")
+        end_r = _strict_canal_positive_float(self.end_conservative_radius_mm, "end_conservative_radius_mm")
+        for_r = _strict_canal_non_negative_float(self.foramen_radius_mm, "foramen_radius_mm")
+        cap_r = _strict_canal_positive_float(self.loop_capsule_radius_mm, "loop_capsule_radius_mm")
+        _strict_canal_positive_float(self.implant_radius_mm, "implant_radius_mm")
+        margin = _strict_canal_non_negative_float(self.min_safety_margin_mm, "min_safety_margin_mm")
+        canal_c = _strict_canal_float(self.canal_clearance_mm, "canal_clearance_mm")
+        loop_c = _strict_canal_float(self.anterior_loop_clearance_mm, "anterior_loop_clearance_mm")
+        comb_c = _strict_canal_float(self.min_combined_clearance_mm, "min_combined_clearance_mm")
+        _strict_canal_non_negative_float(self.polyline_error_bound_mm, "polyline_error_bound_mm")
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            tan_norm = float(np.linalg.norm(e_tan))
+            expected_end = f_pt + ext * e_tan
+            end_err = float(np.linalg.norm(l_end - expected_end)) if np.all(np.isfinite(expected_end)) else float("inf")
+        if not math.isfinite(tan_norm) or abs(tan_norm - 1.0) > _ANTERIOR_LOOP_VEC_TOL:
+            raise CanalError("exit_tangent_lps must be a unit vector")
+        if not math.isfinite(end_err) or end_err > _ANTERIOR_LOOP_VEC_TOL * max(1.0, ext):
+            raise CanalError("anterior_loop_end_lps inconsistent with foramen_point_lps + extension * exit_tangent_lps")
+
+        expected_cap_r = max(end_r, for_r)
+        if not math.isclose(cap_r, expected_cap_r, rel_tol=1e-12, abs_tol=1e-12):
+            raise CanalError("loop_capsule_radius_mm must equal max(end_conservative_radius_mm, foramen_radius_mm)")
+
+        expected_comb = min(canal_c, loop_c)
+        if not math.isclose(comb_c, expected_comb, rel_tol=1e-12, abs_tol=1e-12):
+            raise CanalError("min_combined_clearance_mm must equal min(canal_clearance_mm, anterior_loop_clearance_mm)")
+
+        expected_collides = bool(comb_c < 0.0)
+        if self.collides is not expected_collides:
+            raise CanalError("collides flag disagrees with min_combined_clearance_mm")
+
+        if comb_c < 0.0:
+            expected_status = "COLLISION"
+        elif comb_c < margin:
+            expected_status = "BELOW_MARGIN"
+        else:
+            expected_status = "PASS"
+        if self.status != expected_status:
+            raise CanalError(f"status {self.status!r} disagrees with expected {expected_status!r}")
+
+
+def evaluate_anterior_loop_safety_zone(
+    implant_platform_lps: Sequence[float] | np.ndarray,
+    implant_apex_lps: Sequence[float] | np.ndarray,
+    implant_radius_mm: float,
+    canal_path: CanalPath,
+    *,
+    foramen_end: str,
+    anterior_loop_extension_mm: float,
+    foramen_radius_mm: float,
+    min_safety_margin_mm: float,
+) -> AnteriorLoopSafetyQC:
+    """Evaluate conservative 3D clearance to both curved IAN canal and mesial anterior-loop zone.
+
+    Measures exact 3D surface clearance from the implant swept-sphere cylinder
+    ``[implant_platform_lps, implant_apex_lps]`` (radius ``implant_radius_mm``) to BOTH:
+    1. ``canal_path.bounded_polyline(conservative=True)`` (full curved Catmull-Rom spline with
+       provable polyline error bound ``bound`` + ``conservative_radii_mm``), and
+    2. The conservative mesial anterior-loop safety capsule extending
+       ``anterior_loop_extension_mm`` past the mental-foramen endpoint (``"start"`` or ``"end"``)
+       along the canal's outward exit tangent with radius
+       ``max(end_conservative_radius, foramen_radius_mm)``.
+
+    All clinical parameters are mandatory (zero hardcoded clinical defaults). Fails closed with
+    :class:`CanalError` on invalid types, booleans, ``NaN``/``Inf``, numeric overflow, or
+    degenerate geometry.
+    """
+    p0 = _strict_canal_vec3(implant_platform_lps, "implant_platform_lps")
+    p1 = _strict_canal_vec3(implant_apex_lps, "implant_apex_lps")
+    with np.errstate(over="ignore", invalid="ignore"):
+        delta_imp = p1 - p0
+        if not np.all(np.isfinite(delta_imp)):
+            raise CanalError("implant axis vector overflowed / non-finite")
+        imp_len = float(
+            math.hypot(float(delta_imp[0]), float(delta_imp[1]), float(delta_imp[2]))
+        )
+    if not math.isfinite(imp_len) or imp_len <= _MIN_SEGMENT_MM:
+        raise CanalError("implant_platform_lps and implant_apex_lps must define length > 1e-6 mm")
+
+    r_imp = _strict_canal_positive_float(implant_radius_mm, "implant_radius_mm")
+    valid_path = _validate_exact_canal_path(canal_path)
+
+    if type(foramen_end) is not str or foramen_end not in _ANTERIOR_LOOP_ALLOWED_ENDS:
+        raise CanalError("foramen_end: must be plain str 'start' or 'end'")
+    ext_mm = _strict_canal_non_negative_float(
+        anterior_loop_extension_mm, "anterior_loop_extension_mm"
+    )
+    for_r = _strict_canal_non_negative_float(foramen_radius_mm, "foramen_radius_mm")
+    margin_mm = _strict_canal_non_negative_float(min_safety_margin_mm, "min_safety_margin_mm")
+
+    try:
+        poly, piece_r, bound, _ = valid_path.bounded_polyline(POLYLINE_TOL_MM, conservative=True)
+    except GeometryError as exc:
+        raise CanalError(str(exc)) from exc
+
+    if not (np.all(np.isfinite(poly)) and np.all(np.isfinite(piece_r)) and math.isfinite(bound)):
+        raise CanalError("canal_path.bounded_polyline returned non-finite values")
+
+    qa = poly[:-1]
+    qb = poly[1:]
+    canal_dists = _segment_to_segments_distance_mm(p0, p1, qa, qb)
+    with np.errstate(over="ignore", invalid="ignore"):
+        canal_gaps = canal_dists - r_imp - (piece_r + bound)
+    if not np.all(np.isfinite(canal_gaps)):
+        raise CanalError("canal clearance computation produced non-finite values")
+    canal_clearance_mm = float(np.min(canal_gaps))
+
+    cons_radii = np.asarray(valid_path.conservative_radii_mm, dtype=np.float64)
+    end_idx = 0 if foramen_end == "start" else -1
+    end_cons_r = _strict_canal_positive_float(float(cons_radii[end_idx]), "end_conservative_radius_mm")
+    loop_cap_r = max(end_cons_r, for_r)
+
+    foramen_pt = np.asarray(poly[end_idx], dtype=np.float64)
+    exit_tan = _canal_outward_exit_tangent(valid_path, foramen_end, poly)
+    with np.errstate(over="ignore", invalid="ignore"):
+        loop_end_pt = foramen_pt + ext_mm * exit_tan
+    if not np.all(np.isfinite(loop_end_pt)):
+        raise CanalError("anterior-loop endpoint overflowed / non-finite")
+
+    loop_dist = float(
+        _segment_to_segments_distance_mm(
+            p0,
+            p1,
+            foramen_pt[None, :],
+            loop_end_pt[None, :],
+        )[0]
+    )
+    with np.errstate(over="ignore", invalid="ignore"):
+        anterior_loop_clearance_mm = float(loop_dist - r_imp - loop_cap_r)
+
+    if not (math.isfinite(canal_clearance_mm) and math.isfinite(anterior_loop_clearance_mm)):
+        raise CanalError("computed canal or anterior-loop clearance is non-finite")
+
+    min_combined = min(canal_clearance_mm, anterior_loop_clearance_mm)
+    if not math.isfinite(min_combined):
+        raise CanalError("min_combined_clearance_mm is non-finite")
+
+    collides = bool(min_combined < 0.0)
+    if min_combined < 0.0:
+        status = "COLLISION"
+    elif min_combined < margin_mm:
+        status = "BELOW_MARGIN"
+    else:
+        status = "PASS"
+
+    return AnteriorLoopSafetyQC(
+        foramen_end=foramen_end,
+        foramen_point_lps=(float(foramen_pt[0]), float(foramen_pt[1]), float(foramen_pt[2])),
+        exit_tangent_lps=(float(exit_tan[0]), float(exit_tan[1]), float(exit_tan[2])),
+        anterior_loop_end_lps=(float(loop_end_pt[0]), float(loop_end_pt[1]), float(loop_end_pt[2])),
+        anterior_loop_extension_mm=ext_mm,
+        end_conservative_radius_mm=end_cons_r,
+        foramen_radius_mm=for_r,
+        loop_capsule_radius_mm=loop_cap_r,
+        implant_radius_mm=r_imp,
+        min_safety_margin_mm=margin_mm,
+        canal_clearance_mm=canal_clearance_mm,
+        anterior_loop_clearance_mm=anterior_loop_clearance_mm,
+        min_combined_clearance_mm=min_combined,
+        polyline_error_bound_mm=float(bound),
+        collides=collides,
+        status=status,
     )
