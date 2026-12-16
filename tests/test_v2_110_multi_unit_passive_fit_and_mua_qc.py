@@ -1627,3 +1627,146 @@ def test_25_r2_p2_2_forged_corrected_axes_azimuth_and_clustered_89_9995_cap() ->
     )
     # Rotating a 0.001 deg-wide clustered triplet in float64 has condition number ~1/1.7e-5 (~1e-10 deg).
     assert qc_cl_se3.max_draw_path_deviation_deg == pytest.approx(89.9995, abs=1e-9)
+
+
+# =============================================================================
+# 9. AUDIT-V2110R R3 regression proofs (P1-1R & P1-2R)
+# =============================================================================
+
+
+def test_26_r3_p1_1r_dicom_hex_tags_and_unseparated_f06_raw_bone_blocked_zero_echo() -> None:
+    """AUDIT-V2110R P1-1R: 8-hex/colon DICOM PS3.15 tags & unseparated F06 raw/bone tokens rejected with 0 echo."""
+    thr = _default_test_thresholds()
+    base_sites = [
+        MultiUnitSiteSpec("IMP-45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        MultiUnitSiteSpec("IMP-47", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+    ]
+    clean_qc = evaluate_multi_unit_passive_fit_qc(base_sites, thresholds=thr, case_tag="clean_r3")
+
+    blocked_payloads = (
+        ("00100010", ("00100010",)),
+        ("00100020", ("00100020",)),
+        ("00080050", ("00080050",)),
+        ("0020000D", ("0020000D",)),
+        ("00401001", ("00401001",)),
+        ("00380010", ("00380010",)),
+        ("0010:0010", ("0010:0010", "0010")),
+        ("SITE00100010", ("00100010",)),
+        ("HUraw", ("HUraw",)),
+        ("GVraw", ("GVraw",)),
+        ("SITEHUraw", ("SITEHUraw", "HUraw")),
+        ("SITEGVraw", ("SITEGVraw", "GVraw")),
+        ("cortical_1", ("cortical_1", "cortical")),
+        ("trabecular_1", ("trabecular_1", "trabecular")),
+        ("cort_1", ("cort_1",)),
+        ("trabec_1", ("trabec_1",)),
+        ("mineral_1", ("mineral_1",)),
+        ("HUvalues850", ("HUvalues850", "850")),
+        ("HUavg500", ("HUavg500", "500")),
+        ("HUunits850", ("HUunits850", "850")),
+        ("GVavg500", ("GVavg500", "500")),
+    )
+    for payload, secrets in blocked_payloads:
+        # 1) MultiUnitSiteSpec.site_id
+        with pytest.raises(PassiveFitQCError) as e_site:
+            MultiUnitSiteSpec(payload, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        for tok in secrets:
+            assert tok not in str(e_site.value)
+        # 2) evaluate_multi_unit_passive_fit_qc(..., case_tag=...)
+        with pytest.raises(PassiveFitQCError) as e_eval:
+            evaluate_multi_unit_passive_fit_qc(base_sites, thresholds=thr, case_tag=payload)
+        for tok in secrets:
+            assert tok not in str(e_eval.value)
+        # 3) multi_unit_passive_fit_diagnostics(..., case_tag=...)
+        with pytest.raises(PassiveFitStepError) as e_diag:
+            multi_unit_passive_fit_diagnostics(clean_qc, case_tag=payload)
+        for tok in secrets:
+            assert tok not in str(e_diag.value)
+
+    # All clean dental / Vietnamese IDs (including colon-containing label) continue to PASS.
+    for clean_id in (
+        "Hàm dưới: răng 46",
+        "QUAD_1",
+        "IMP-46",
+        "ID_1",
+        "huấn_luyện_mô_hình",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "vùng bên:1",
+        "Site-11.A",
+    ):
+        s_ok = [
+            MultiUnitSiteSpec(clean_id, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+            MultiUnitSiteSpec("IMP-47", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        ]
+        q_ok = evaluate_multi_unit_passive_fit_qc(s_ok, thresholds=thr, case_tag=clean_id)
+        d_ok = multi_unit_passive_fit_diagnostics(q_ok, case_tag=clean_id)
+        assert d_ok["status"] == "PASS" and d_ok["phi_free"] is True and d_ok["case_tag"] == clean_id
+
+
+def test_27_r3_p1_2r_all_seven_internal_helpers_pinned_and_monkeypatch_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT-V2110R P1-2R: patching any of the 7 internal helpers cannot bypass PHI/solver or diagnostics."""
+    thr = _default_test_thresholds()
+    s_solvable = [
+        MultiUnitSiteSpec(
+            "SOLV-1",
+            (-12.0, 0.0, 0.0),
+            _cone_axis_deg((0.0, 0.0, 1.0), 40.0, 180.0),
+            allowed_mua_angles_deg=(0.0, 30.0),
+        ),
+        MultiUnitSiteSpec(
+            "SOLV-2",
+            (12.0, 0.0, 0.0),
+            _cone_axis_deg((0.0, 0.0, 1.0), 40.0, 0.0),
+            allowed_mua_angles_deg=(0.0, 30.0),
+        ),
+    ]
+    qc_pass = evaluate_multi_unit_passive_fit_qc(s_solvable, thresholds=thr, optimize_mua_angles=True)
+    assert qc_pass.status == PASSIVE_FIT_STATUS_PASS
+    assert qc_pass.selected_mua_angles_deg == (30.0, 30.0)
+
+    # 1) Patching _detect_phi_or_f06 cannot leak PatientName:Alice AND fails diagnostics closed!
+    with monkeypatch.context() as mp:
+        mp.setattr(pqc_mod, "_detect_phi_or_f06", lambda t: None)
+        with pytest.raises(PassiveFitQCError) as e_phi:
+            evaluate_multi_unit_passive_fit_qc(s_solvable, thresholds=thr, case_tag="PatientName:Alice")
+        assert "Alice" not in str(e_phi.value)
+        with pytest.raises(PassiveFitStepError):
+            multi_unit_passive_fit_diagnostics(qc_pass)
+
+    # 2) Patching _is_allowed_id_char cannot allow disallowed chars AND fails diagnostics closed!
+    with monkeypatch.context() as mp:
+        mp.setattr(pqc_mod, "_is_allowed_id_char", lambda ch: True)
+        with pytest.raises(PassiveFitQCError):
+            MultiUnitSiteSpec("BAD$TAG!", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
+        with pytest.raises(PassiveFitStepError):
+            multi_unit_passive_fit_diagnostics(qc_pass)
+
+    # 3) Patching _evaluate_draw_candidate cannot turn solvable 40/(0,30) PASS into forged FAIL!
+    with monkeypatch.context() as mp:
+        mp.setattr(pqc_mod, "_evaluate_draw_candidate", lambda *a, **kw: None)
+        qc_still_pass = evaluate_multi_unit_passive_fit_qc(s_solvable, thresholds=thr, optimize_mua_angles=True)
+        assert qc_still_pass.status == PASSIVE_FIT_STATUS_PASS
+        assert qc_still_pass.selected_mua_angles_deg == (30.0, 30.0)
+        with pytest.raises(PassiveFitStepError):
+            multi_unit_passive_fit_diagnostics(qc_pass)
+
+    # 4..7) Patching _solve_spherical_minimax_cone_exact, _tilt_axis_toward_target,
+    # _tilt_axis_along_dir, or _verify_exact_inst_dict ALL fail diagnostics closed and leave core intact!
+    for helper_name in (
+        "_solve_spherical_minimax_cone_exact",
+        "_tilt_axis_toward_target",
+        "_tilt_axis_along_dir",
+        "_verify_exact_inst_dict",
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(pqc_mod, helper_name, lambda *a, **kw: None)
+            qc_intact = evaluate_multi_unit_passive_fit_qc(s_solvable, thresholds=thr, optimize_mua_angles=True)
+            assert qc_intact.status == PASSIVE_FIT_STATUS_PASS
+            with pytest.raises(PassiveFitStepError):
+                multi_unit_passive_fit_diagnostics(qc_pass)
+
+    # After monkeypatch exit, diagnostics passes cleanly again.
+    assert multi_unit_passive_fit_diagnostics(qc_pass)["status"] == "PASS"

@@ -237,6 +237,9 @@ _PHI_PHONE_RE = re.compile(
 
 _PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
 _PHI_UID_RE = re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)")
+_DICOM_HEX_TAG_RE = re.compile(
+    r"(?<!\d)(?:0008|0010|0012|0018|0020|0032|0038|0040)[\s:,._/-]{0,3}[0-9A-Fa-f]{4}(?![0-9A-Fa-f])"
+)
 
 _F06_MAIN_RE = re.compile(
     r"(?:"
@@ -245,7 +248,10 @@ _F06_MAIN_RE = re.compile(
     r"|mat[\s_./-]*do[\s_./-]*xuong"
     r"|do[\s_./-]*xam"
     r"|(?<![^\W\d_])xam[\s_./:-]*\d"
-    r"|bone[\s_./-]*mineral[\s_./-]*density"
+    r"|bone[\s_./-]*mineral(?:[\s_./-]*density)?"
+    r"|(?<![^\W\d_])mineral(?![^\W\d_])"
+    r"|cortical|trabecular|cancellous"
+    r"|(?<![^\W\d_])(?:cort|trabec)(?:[\s_./:-]*\d|(?![^\W\d_]))"
     r"|(?<![^\W\d_])b[\s_./-]*m[\s_./-]*d(?![^\W\d_])"
     r"|(?<![^\W\d_])b[\s_./-]*m[\s_./-]*d[\s_./:-]*\d"
     r"|misch"
@@ -254,10 +260,10 @@ _F06_MAIN_RE = re.compile(
     r"|gr[ae]y[\s_./-]*values?"
     r"|(?<![^\W\d_])h[\s_./-]*u\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./-]*h[\s_./-]*u\.?(?![^\W\d_])"
-    r"|hu[\s_./-]*(?:\d+|calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)(?=\d|(?![^\W_]))"
+    r"|h[\s_./-]*u[\s_./-]*(?:\d+|calibrated|cal|raw|avg|average|val(?:ues?)?|units?|mean|min|max|std|median|density|bone|mineral|cort(?:ical)?|trabec(?:ular)?|scale|map|score)(?=\d|(?![^\W_]))"
     r"|(?<![^\W\d_])g[\s_./-]*v\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./-]*g[\s_./-]*v\.?(?![^\W\d_])"
-    r"|g[\s_./-]*v[\s_./-]*(?:\d+|calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|bone|scale|map|score)(?=\d|(?![^\W_]))"
+    r"|g[\s_./-]*v[\s_./-]*(?:\d+|calibrated|cal|raw|avg|average|val(?:ues?)?|units?|mean|min|max|std|median|density|bone|mineral|cort(?:ical)?|trabec(?:ular)?|scale|map|score)(?=\d|(?![^\W_]))"
     r"|(?<![^\W_])d[\s_./-]*[1-5](?![^\W_])"
     r")",
     re.IGNORECASE,
@@ -331,7 +337,7 @@ def _detect_phi_or_f06(text: str) -> Optional[str]:
     split_folded = _camel_split(folded)
     alnum_folded = re.sub(r"[\s_.:;/|-]+", "", folded).lower()
 
-    if any(tok in alnum_folded for tok in _DICOM_PS315_TOKENS):
+    if any(tok in alnum_folded for tok in _DICOM_PS315_TOKENS) or _DICOM_HEX_TAG_RE.search(norm) or _DICOM_HEX_TAG_RE.search(folded):
         return "dicom_ps315_identifier"
 
     if _PHI_UPPER_GLUED_RE.search(folded) or _F06_MIXED_CASE_D_RE.search(folded):
@@ -369,8 +375,8 @@ def _detect_phi_or_f06(text: str) -> Optional[str]:
             return "long_digit_identifier"
 
     try:
-        reject_quantitative_density({text: ""}, _path="field")
-        reject_quantitative_density(text, _path="field")
+        _ORIG_REJECT_QUANT_DENSITY({text: ""}, _path="field")
+        _ORIG_REJECT_QUANT_DENSITY(text, _path="field")
     except BoneQualityError:
         return "f06_quantitative_density"
 
@@ -389,12 +395,12 @@ def _strict_clean_label(value: Any, name: str, *, max_len: int = _MAX_ID_LEN) ->
         raise PassiveFitQCError(
             f"{name}: phải là mã kỹ thuật không rỗng, không khoảng trắng đầu/cuối và <= {max_len} ký tự"
         )
-    violation = _detect_phi_or_f06(value)
+    violation = _ORIG_DETECT_PHI_OR_F06(value)
     if violation is not None:
         raise PassiveFitQCError(
             f"{name}: từ chối dữ liệu vi phạm cổng an toàn PHI/DICOM/F06 ({violation}); không lặp lại giá trị"
         )
-    if not all(_is_allowed_id_char(ch) for ch in value):
+    if not all(_ORIG_IS_ALLOWED_ID_CHAR(ch) for ch in value):
         raise PassiveFitQCError(
             f"{name}: chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị"
         )
@@ -724,7 +730,7 @@ def _solve_spherical_minimax_cone(
                 break
             seen_sets.add(key_act)
             try:
-                sub_ax, sub_alpha, sub_sup = _solve_spherical_minimax_cone_exact(units[list(key_act)])
+                sub_ax, sub_alpha, sub_sup = _ORIG_SOLVE_MINIMAX_EXACT(units[list(key_act)])
             except PassiveFitQCError:
                 raise
             minus_n = np.linalg.norm(units - sub_ax[None, :], axis=1)
@@ -735,7 +741,7 @@ def _solve_spherical_minimax_cone(
             if math.isfinite(max_ang) and max_ang < 0.5 * math.pi and max_ang <= sub_alpha + 1e-13:
                 glob_sup = tuple(sorted(key_act[s_i] for s_i in sub_sup))
                 try:
-                    _verify_minimax_cone_kkt(units, sub_ax, max_ang, glob_sup)
+                    _ORIG_VERIFY_KKT(units, sub_ax, max_ang, glob_sup)
                     return sub_ax, max_ang, glob_sup
                 except PassiveFitQCError:
                     break
@@ -749,7 +755,7 @@ def _solve_spherical_minimax_cone(
             else:
                 active = sorted(set(key_act) | {k_far})
 
-    return _solve_spherical_minimax_cone_exact(units)
+    return _ORIG_SOLVE_MINIMAX_EXACT(units)
 
 
 def _solve_spherical_minimax_cone_exact(
@@ -1076,7 +1082,7 @@ def _solve_spherical_minimax_cone_exact(
     if not (math.isfinite(best_alpha_rad) and 0.0 <= best_alpha_rad < 0.5 * math.pi):
         raise PassiveFitQCError("Nửa góc nón minimax >= 90 độ hoặc không hữu hạn")
 
-    _verify_minimax_cone_kkt(units, best_axis, best_alpha_rad, best_support)
+    _ORIG_VERIFY_KKT(units, best_axis, best_alpha_rad, best_support)
     return best_axis, best_alpha_rad, best_support
 
 
@@ -1176,17 +1182,17 @@ def _evaluate_draw_candidate(
                     best_res = res
             chosen_deg.append(best_th)
             corr_list.append(
-                _tilt_axis_toward_target(raw_units[i], cur_draw, math.radians(best_th), context_units=raw_units)
+                _ORIG_TILT_AXIS_TOWARD_TARGET(raw_units[i], cur_draw, math.radians(best_th), context_units=raw_units)
             )
 
         chosen_tup = tuple(chosen_deg)
         corr_units = np.asarray(corr_list, dtype=np.float64)
         try:
-            cap_axis, cap_half_rad, cap_sup = _solve_spherical_minimax_cone(corr_units)
+            cap_axis, cap_half_rad, cap_sup = _ORIG_SOLVE_MINIMAX(corr_units)
         except PassiveFitQCError:
             return best
 
-        pair_deg = _max_pairwise_deg(corr_units)
+        pair_deg = _ORIG_MAX_PAIRWISE_DEG(corr_units)
         sum_mua = math.fsum(chosen_tup)
         cand_tuple = (cap_half_rad, math.radians(pair_deg), sum_mua, cap_axis, chosen_tup, corr_units, cap_sup)
         if best is None or (
@@ -1312,7 +1318,7 @@ def _optimize_mua_and_draw_path(
     if uncorr_half_rad < 1e-6 and all(
         any(abs(a) <= 1e-12 for a in choices) for choices in angle_choices_deg
     ):
-        cap_ax, cap_half, cap_sup = _solve_spherical_minimax_cone(raw_units)
+        cap_ax, cap_half, cap_sup = _ORIG_SOLVE_MINIMAX(raw_units)
         return cap_ax, cap_half, tuple(0.0 for _ in range(n)), raw_units.copy(), cap_sup
 
     angle_arrays_deg = [np.asarray(ch, dtype=np.float64) for ch in angle_choices_deg]
@@ -1434,7 +1440,7 @@ def _optimize_mua_and_draw_path(
 
     all_sols: List[Tuple[float, float, float, float, Tuple[float, ...], Tuple[float, float], np.ndarray, np.ndarray, Tuple[int, ...]]] = []
     for sd in eval_seeds:
-        sol = _evaluate_draw_candidate(raw_units, angle_choices_deg, sd)
+        sol = _ORIG_EVALUATE_DRAW_CANDIDATE(raw_units, angle_choices_deg, sd)
         if sol is None:
             continue
         cap_half, pair_rad, sum_mua, cap_axis, chosen_tup, corr_units, cap_sup = sol
@@ -1493,7 +1499,7 @@ class MultiUnitSiteSpec:
         if type(self) is not MultiUnitSiteSpec:
             raise PassiveFitQCError("MultiUnitSiteSpec: không chấp nhận lớp con")
         _assert_no_class_descriptors(MultiUnitSiteSpec, _SITE_SPEC_FIELDS)
-        clean_id = _strict_clean_label(self.site_id, "site_id")
+        clean_id = _ORIG_STRICT_CLEAN_LABEL(self.site_id, "site_id")
         plat = _point3_tuple(self.platform_lps, "platform_lps")
         axis = _unit3_tuple(self.implant_axis_lps, "implant_axis_lps")
         ang = _strict_real(self.abutment_angle_deg, "abutment_angle_deg")
@@ -1542,8 +1548,8 @@ class MultiUnitSiteSpec:
         MultiUnitSiteSpec.validate(self)
 
     def validate(self) -> None:
-        _verify_exact_inst_dict(self, MultiUnitSiteSpec, _SITE_SPEC_FIELDS)
-        _strict_clean_label(self.site_id, "site_id")
+        _ORIG_VERIFY_EXACT_INST_DICT(self, MultiUnitSiteSpec, _SITE_SPEC_FIELDS)
+        _ORIG_STRICT_CLEAN_LABEL(self.site_id, "site_id")
         _point3_tuple(self.platform_lps, "platform_lps", exact_tuple_float=True)
         axis = _unit3_tuple(self.implant_axis_lps, "implant_axis_lps", exact_tuple_float=True)
         ang = _strict_real(self.abutment_angle_deg, "abutment_angle_deg", exact_float=True)
@@ -1607,7 +1613,7 @@ class PassiveFitThresholds:
         PassiveFitThresholds.validate(self)
 
     def validate(self) -> None:
-        _verify_exact_inst_dict(self, PassiveFitThresholds, _THRESHOLDS_FIELDS)
+        _ORIG_VERIFY_EXACT_INST_DICT(self, PassiveFitThresholds, _THRESHOLDS_FIELDS)
         max_pair = _strict_real(self.max_pairwise_divergence_deg, "max_pairwise_divergence_deg", exact_float=True)
         max_draw = _strict_real(self.max_draw_path_deviation_deg, "max_draw_path_deviation_deg", exact_float=True)
         min_margin = _strict_real(self.min_passive_fit_margin_deg, "min_passive_fit_margin_deg", exact_float=True)
@@ -1664,9 +1670,9 @@ class MultiUnitPassiveFitQC:
 
     def validate(self) -> None:
         """Fail-closed non-polymorphic structural, PHI/F06, and exact algebraic self-verification."""
-        _verify_exact_inst_dict(self, MultiUnitPassiveFitQC, _PASSIVE_FIT_QC_FIELDS)
+        _ORIG_VERIFY_EXACT_INST_DICT(self, MultiUnitPassiveFitQC, _PASSIVE_FIT_QC_FIELDS)
 
-        _strict_clean_label(self.case_tag, "case_tag")
+        _ORIG_STRICT_CLEAN_LABEL(self.case_tag, "case_tag")
         if type(self.frame) is not str or self.frame != "CBCT_LPS":
             raise PassiveFitQCError("frame bắt buộc là 'CBCT_LPS'")
         if type(self.evidence_tier) is not str or self.evidence_tier != "ESTIMATED":
@@ -1707,7 +1713,7 @@ class MultiUnitPassiveFitQC:
         for r_idx, reason in enumerate(self.failure_reasons):
             if type(reason) is not str:
                 raise PassiveFitQCError(f"failure_reasons[{r_idx}] phải là str thuần")
-            _strict_clean_label(reason, f"failure_reasons[{r_idx}]")
+            _ORIG_STRICT_CLEAN_LABEL(reason, f"failure_reasons[{r_idx}]")
             if reason not in _PASSIVE_FIT_FAILURE_REASON_SET:
                 raise PassiveFitQCError(
                     f"failure_reasons[{r_idx}] không thuộc enum lý do kỹ thuật đóng; không lặp lại giá trị"
@@ -1901,8 +1907,8 @@ def _compute_passive_fit_core(
     canon_sites = tuple(clean_sites[i] for i in canon_order)
     canon_raw_units = np.asarray([s.implant_axis_lps for s in canon_sites], dtype=np.float64)
 
-    max_uncorr_deg = _max_pairwise_deg(canon_raw_units)
-    uncorr_draw_arr, _, _ = _solve_spherical_minimax_cone(canon_raw_units)
+    max_uncorr_deg = _ORIG_MAX_PAIRWISE_DEG(canon_raw_units)
+    uncorr_draw_arr, _, _ = _ORIG_SOLVE_MINIMAX(canon_raw_units)
 
     max_mua_thr = thresholds.max_abutment_correction_deg
     if optimize_mua_angles:
@@ -1915,7 +1921,7 @@ def _compute_passive_fit_core(
                 perm_choices.append((site.allowed_mua_angles_deg[0],))
             else:
                 perm_choices.append(valid_angles)
-        opt_draw_arr, _, canon_sel_angles, canon_corr_units, canon_sup = _optimize_mua_and_draw_path(
+        opt_draw_arr, _, canon_sel_angles, canon_corr_units, canon_sup = _ORIG_OPTIMIZE_MUA(
             canon_raw_units, perm_choices, uncorr_draw_arr
         )
     else:
@@ -1929,14 +1935,14 @@ def _compute_passive_fit_core(
                 else:
                     assert site.abutment_rotation_dir_lps is not None
                     corr_list.append(
-                        _tilt_axis_along_dir(
+                        _ORIG_TILT_AXIS_ALONG_DIR(
                             canon_raw_units[i],
                             np.asarray(site.abutment_rotation_dir_lps, dtype=np.float64),
                             math.radians(site.abutment_angle_deg),
                         )
                     )
             canon_corr_units = np.asarray(corr_list, dtype=np.float64)
-            opt_draw_arr, _, canon_sup = _solve_spherical_minimax_cone(canon_corr_units)
+            opt_draw_arr, _, canon_sup = _ORIG_SOLVE_MINIMAX(canon_corr_units)
         else:
             # Mix of fixed 3D rotated sites and free-azimuth fixed-angle MUAs (SO(3)-covariant fallback).
             cur_draw = uncorr_draw_arr.copy()
@@ -1949,7 +1955,7 @@ def _compute_passive_fit_core(
                         c_list.append(canon_raw_units[i].copy())
                     elif site.abutment_rotation_dir_lps is not None:
                         c_list.append(
-                            _tilt_axis_along_dir(
+                            _ORIG_TILT_AXIS_ALONG_DIR(
                                 canon_raw_units[i],
                                 np.asarray(site.abutment_rotation_dir_lps, dtype=np.float64),
                                 math.radians(site.abutment_angle_deg),
@@ -1957,7 +1963,7 @@ def _compute_passive_fit_core(
                         )
                     else:
                         c_list.append(
-                            _tilt_axis_toward_target(
+                            _ORIG_TILT_AXIS_TOWARD_TARGET(
                                 canon_raw_units[i],
                                 cur_draw,
                                 math.radians(site.abutment_angle_deg),
@@ -1965,7 +1971,7 @@ def _compute_passive_fit_core(
                             )
                         )
                 canon_corr_units = np.asarray(c_list, dtype=np.float64)
-                next_draw, _, canon_sup = _solve_spherical_minimax_cone(canon_corr_units)
+                next_draw, _, canon_sup = _ORIG_SOLVE_MINIMAX(canon_corr_units)
                 if _angle_rad(next_draw, cur_draw) <= 1e-13:
                     cur_draw = next_draw
                     break
@@ -1982,7 +1988,7 @@ def _compute_passive_fit_core(
 
     per_devs = tuple(math.degrees(_angle_rad(corr_units[i], opt_draw_arr)) for i in range(n))
     max_draw_dev_deg = max(per_devs)
-    max_corr_deg = _max_pairwise_deg(corr_units)
+    max_corr_deg = _ORIG_MAX_PAIRWISE_DEG(corr_units)
     margin_deg = thresholds.max_draw_path_deviation_deg - max_draw_dev_deg
 
     # P2-1: Scale-aware machine-ULP boundary guard (keeps exact boundaries SE(3) 1000mm-invariant
@@ -2136,9 +2142,17 @@ _ORIG_VALIDATE_QC = MultiUnitPassiveFitQC.validate
 _ORIG_EVALUATE_QC = evaluate_multi_unit_passive_fit_qc
 _ORIG_COMPUTE_CORE = _compute_passive_fit_core
 _ORIG_SOLVE_MINIMAX = _solve_spherical_minimax_cone
+_ORIG_SOLVE_MINIMAX_EXACT = _solve_spherical_minimax_cone_exact
 _ORIG_VERIFY_KKT = _verify_minimax_cone_kkt
 _ORIG_OPTIMIZE_MUA = _optimize_mua_and_draw_path
+_ORIG_EVALUATE_DRAW_CANDIDATE = _evaluate_draw_candidate
+_ORIG_TILT_AXIS_TOWARD_TARGET = _tilt_axis_toward_target
+_ORIG_TILT_AXIS_ALONG_DIR = _tilt_axis_along_dir
+_ORIG_VERIFY_EXACT_INST_DICT = _verify_exact_inst_dict
 _ORIG_STRICT_CLEAN_LABEL = _strict_clean_label
+_ORIG_DETECT_PHI_OR_F06 = _detect_phi_or_f06
+_ORIG_IS_ALLOWED_ID_CHAR = _is_allowed_id_char
+_ORIG_REJECT_QUANT_DENSITY = reject_quantitative_density
 _ORIG_MAX_PAIRWISE_DEG = _max_pairwise_deg
 _ORIG_ANGLE_RAD_FN = _angle_rad
 

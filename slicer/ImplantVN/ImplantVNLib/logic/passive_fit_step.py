@@ -25,9 +25,17 @@ _ORIG_VALIDATE_THR = _pqc._ORIG_VALIDATE_THR
 _ORIG_EVALUATE_QC = _pqc._ORIG_EVALUATE_QC
 _ORIG_COMPUTE_CORE = _pqc._ORIG_COMPUTE_CORE
 _ORIG_SOLVE_MINIMAX = _pqc._ORIG_SOLVE_MINIMAX
+_ORIG_SOLVE_MINIMAX_EXACT = _pqc._ORIG_SOLVE_MINIMAX_EXACT
 _ORIG_VERIFY_KKT = _pqc._ORIG_VERIFY_KKT
 _ORIG_OPTIMIZE_MUA = _pqc._ORIG_OPTIMIZE_MUA
+_ORIG_EVALUATE_DRAW_CANDIDATE = _pqc._ORIG_EVALUATE_DRAW_CANDIDATE
+_ORIG_TILT_AXIS_TOWARD_TARGET = _pqc._ORIG_TILT_AXIS_TOWARD_TARGET
+_ORIG_TILT_AXIS_ALONG_DIR = _pqc._ORIG_TILT_AXIS_ALONG_DIR
+_ORIG_VERIFY_EXACT_INST_DICT = _pqc._ORIG_VERIFY_EXACT_INST_DICT
 _ORIG_CLEAN_LABEL = _pqc._ORIG_STRICT_CLEAN_LABEL
+_ORIG_DETECT_PHI_OR_F06 = _pqc._ORIG_DETECT_PHI_OR_F06
+_ORIG_IS_ALLOWED_ID_CHAR = _pqc._ORIG_IS_ALLOWED_ID_CHAR
+_ORIG_PQC_REJECT_DENSITY = _pqc._ORIG_REJECT_QUANT_DENSITY
 _ORIG_MAX_PAIRWISE_DEG = _pqc._ORIG_MAX_PAIRWISE_DEG
 _ORIG_ANGLE_RAD = _pqc._ORIG_ANGLE_RAD_FN
 _ORIG_QC_FIELDS = _pqc._PASSIVE_FIT_QC_FIELDS
@@ -72,12 +80,32 @@ def _assert_not_monkeypatched() -> None:
         or getattr(_pqc, "evaluate_multi_unit_passive_fit_qc", None) is not _ORIG_EVALUATE_QC
         or getattr(_pqc, "_compute_passive_fit_core", None) is not _ORIG_COMPUTE_CORE
         or getattr(_pqc, "_solve_spherical_minimax_cone", None) is not _ORIG_SOLVE_MINIMAX
+        or getattr(_pqc, "_solve_spherical_minimax_cone_exact", None) is not _ORIG_SOLVE_MINIMAX_EXACT
         or getattr(_pqc, "_verify_minimax_cone_kkt", None) is not _ORIG_VERIFY_KKT
         or getattr(_pqc, "_optimize_mua_and_draw_path", None) is not _ORIG_OPTIMIZE_MUA
+        or getattr(_pqc, "_evaluate_draw_candidate", None) is not _ORIG_EVALUATE_DRAW_CANDIDATE
+        or getattr(_pqc, "_tilt_axis_toward_target", None) is not _ORIG_TILT_AXIS_TOWARD_TARGET
+        or getattr(_pqc, "_tilt_axis_along_dir", None) is not _ORIG_TILT_AXIS_ALONG_DIR
+        or getattr(_pqc, "_verify_exact_inst_dict", None) is not _ORIG_VERIFY_EXACT_INST_DICT
         or getattr(_pqc, "_strict_clean_label", None) is not _ORIG_CLEAN_LABEL
+        or getattr(_pqc, "_detect_phi_or_f06", None) is not _ORIG_DETECT_PHI_OR_F06
+        or getattr(_pqc, "_is_allowed_id_char", None) is not _ORIG_IS_ALLOWED_ID_CHAR
+        or getattr(_pqc, "reject_quantitative_density", None) is not _ORIG_PQC_REJECT_DENSITY
         or getattr(_pqc, "_max_pairwise_deg", None) is not _ORIG_MAX_PAIRWISE_DEG
         or getattr(_pqc, "_angle_rad", None) is not _ORIG_ANGLE_RAD
         or getattr(_pqc, "_ORIG_COMPUTE_CORE", None) is not _ORIG_COMPUTE_CORE
+        or getattr(_pqc, "_ORIG_SOLVE_MINIMAX", None) is not _ORIG_SOLVE_MINIMAX
+        or getattr(_pqc, "_ORIG_SOLVE_MINIMAX_EXACT", None) is not _ORIG_SOLVE_MINIMAX_EXACT
+        or getattr(_pqc, "_ORIG_VERIFY_KKT", None) is not _ORIG_VERIFY_KKT
+        or getattr(_pqc, "_ORIG_OPTIMIZE_MUA", None) is not _ORIG_OPTIMIZE_MUA
+        or getattr(_pqc, "_ORIG_EVALUATE_DRAW_CANDIDATE", None) is not _ORIG_EVALUATE_DRAW_CANDIDATE
+        or getattr(_pqc, "_ORIG_TILT_AXIS_TOWARD_TARGET", None) is not _ORIG_TILT_AXIS_TOWARD_TARGET
+        or getattr(_pqc, "_ORIG_TILT_AXIS_ALONG_DIR", None) is not _ORIG_TILT_AXIS_ALONG_DIR
+        or getattr(_pqc, "_ORIG_VERIFY_EXACT_INST_DICT", None) is not _ORIG_VERIFY_EXACT_INST_DICT
+        or getattr(_pqc, "_ORIG_STRICT_CLEAN_LABEL", None) is not _ORIG_CLEAN_LABEL
+        or getattr(_pqc, "_ORIG_DETECT_PHI_OR_F06", None) is not _ORIG_DETECT_PHI_OR_F06
+        or getattr(_pqc, "_ORIG_IS_ALLOWED_ID_CHAR", None) is not _ORIG_IS_ALLOWED_ID_CHAR
+        or getattr(_pqc, "_ORIG_REJECT_QUANT_DENSITY", None) is not _ORIG_PQC_REJECT_DENSITY
         or getattr(_pqc, "_ORIG_VALIDATE_QC", None) is not _ORIG_VALIDATE_QC
         or getattr(_pqc, "_ORIG_VALIDATE_SITE", None) is not _ORIG_VALIDATE_SITE
         or getattr(_pqc, "_ORIG_VALIDATE_THR", None) is not _ORIG_VALIDATE_THR
