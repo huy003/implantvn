@@ -1580,6 +1580,10 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     all_housings_mask = np.zeros(shape, dtype=bool)
     for sl, ft, _ in tubes:
         all_housings_mask[sl] |= ft < 0
+    any_window_hits_housing = any(
+        bool(np.any(all_housings_mask[sl_w] & (cut_w > 0)))
+        for sl_w, cut_w in window_cuts
+    )
     surviving_shell = final_solid_mask & shell_support_mask
     surviving_shell_non_housing = surviving_shell & ~all_housings_mask
     shell_support_voxels = int(np.count_nonzero(surviving_shell_non_housing))
@@ -1781,6 +1785,34 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         win_checks[k]["min_signed_distance_mm"] = sdv
         if sdv < -tol:
             raise GuideBodyError(f"cửa sổ {k}: còn mặt máng sâu {-sdv:.4f} mm trong hộp (> cận {tol:.4f})")
+    # P2-2: direct build_guide_body(..., windows=[...]) must also reject exterior rim notches
+    # that fail to form closed through-holes (genus < len(sleeves) + len(windows)).
+    if win_list:
+        expected_genus = len(sleeves) + len(win_list)
+        if any_window_hits_housing:
+            if rep.genus < expected_genus:
+                raise GuideBodyError(
+                    f"cửa sổ không tạo đủ lỗ xuyên kín (genus={rep.genus}, tối thiểu {expected_genus})"
+                )
+        else:
+            if rep.genus != expected_genus:
+                raise GuideBodyError(
+                    f"cửa sổ không tạo đủ lỗ xuyên kín hoặc cắt khuyết mép ngoài "
+                    f"(genus={rep.genus}, kỳ vọng {expected_genus})"
+                )
+            topo_f32 = mesh_topology_report(vw.astype(np.float32).astype(np.float64), fi)
+            if (
+                not topo_f32.is_closed_manifold
+                or topo_f32.n_components != 1
+                or topo_f32.n_zero_area_faces
+                or topo_f32.signed_volume is None
+                or topo_f32.signed_volume <= 0.0
+                or topo_f32.genus != expected_genus
+            ):
+                raise GuideBodyError(
+                    f"lưới STL làm tròn mất lỗ xuyên cửa sổ hoặc hỏng đa tạp "
+                    f"(genus={topo_f32.genus}, kỳ vọng {expected_genus})"
+                )
     # hốc seat: đo LIÊN TỤC trên tam giác trong khoảng sâu đã xác minh (không chấp nhận +inf/NaN,
     # bắt buộc có thành ngồi bao quanh trục và vai bậc thang đo được — Finding #6).
     seat_checks: List[Optional[Dict[str, Any]]] = []

@@ -775,14 +775,15 @@ def check_drill_stop(request, body, sleeves, vertices, faces):
         cand_mask = (
             (tri_h.min(axis=1) <= shoulder + tol_z)
             & (tri_h.max(axis=1) >= shoulder - tol_z)
-            & (tri_nz > 0.5)
+            & (tri_nz >= 0.707)
             & (tri_area2 > 1e-18)
         )
         if not np.any(cand_mask):
             raise GuideWindowError("Không đo được mặt vai tựa drill-stop hướng về phía miệng đúng chiều cao")
 
         cand_tri = tri_c[cand_mask]
-        cand_area = 0.5 * tri_area2[cand_mask]
+        # P1-2: integrate projected horizontal XY bearing area (0.5 * cross_z), NOT unprojected 3D slanted area.
+        cand_xy_area = 0.5 * tri_cross[cand_mask, 2]
         edge_max = float(
             max(
                 np.linalg.norm(cand_tri[:, 1] - cand_tri[:, 0], axis=1).max(),
@@ -790,7 +791,7 @@ def check_drill_stop(request, body, sleeves, vertices, faces):
                 np.linalg.norm(cand_tri[:, 0] - cand_tri[:, 2], axis=1).max(),
             )
         )
-        n_sub = max(2, min(16, int(math.ceil(edge_max / max(0.05, 0.25 * spacing)))))
+        n_sub = max(3, min(16, int(math.ceil(edge_max / max(0.05, 0.20 * spacing)))))
         # Uniform barycentric quadrature over n_sub^2 congruent sub-triangles per face
         bary_u: List[float] = []
         bary_v: List[float] = []
@@ -810,7 +811,7 @@ def check_drill_stop(request, body, sleeves, vertices, faces):
             + bu * cand_tri[:, 1:2, :]
             + bv * cand_tri[:, 2:3, :]
         ).reshape(-1, 3)
-        sub_areas = np.repeat(cand_area / float(len(bary_u)), len(bary_u))
+        sub_xy_areas = np.repeat(cand_xy_area / float(len(bary_u)), len(bary_u))
 
         q_r = np.hypot(pts_q[:, 0], pts_q[:, 1])
         q_h = pts_q[:, 2]
@@ -826,7 +827,20 @@ def check_drill_stop(request, body, sleeves, vertices, faces):
                 "Không đo được vai tựa drill-stop trên vùng vành cữ đặc (loại trừ góc mở cữ)"
             )
 
-        bearing_area = float(sub_areas[in_solid].sum())
+        # P1-2: prevent multi-layer / overhanging (r, theta) stacking from double-counting XY bearing area.
+        n_r = max(12, min(32, int(math.ceil((r_out - r_in) / max(0.15, 0.5 * spacing)))))
+        n_th = max(48, min(96, int(math.ceil((r_out * solid_span) / max(0.15, 0.5 * spacing)))))
+        r_edges = np.linspace(r_in, r_out, n_r + 1)
+        cell_cap_per_r = 0.5 * (r_edges[1:] ** 2 - r_edges[:-1] ** 2) * (solid_span / float(n_th))
+        cell_caps = np.repeat(cell_cap_per_r, n_th)
+
+        solid_r = q_r[in_solid]
+        solid_theta = np.mod(q_ang[in_solid], math.tau) - half_gap
+        ir = np.clip(np.floor(((solid_r - r_in) / (r_out - r_in)) * n_r).astype(np.int64), 0, n_r - 1)
+        it = np.clip(np.floor((solid_theta / solid_span) * n_th).astype(np.int64), 0, n_th - 1)
+        flat_cell = ir * n_th + it
+        cell_accum = np.bincount(flat_cell, weights=sub_xy_areas[in_solid], minlength=n_r * n_th)
+        bearing_area = float(np.minimum(cell_accum, cell_caps).sum())
         r_margin = min(tolerance, 0.25 * (r_out - r_in))
         r_lo_req = r_in + r_margin
         r_hi_req = r_out - r_margin
@@ -950,20 +964,43 @@ def _verify_window_opening(
         return _opening_profile(vertices, faces, alt_window, tol)
 
 
+def _obb_sat_separated(wi: WindowSpec, wj: WindowSpec, tol: float) -> bool:
+    """Exact 15-axis 3D Separating Axis Theorem (SAT) OBB-OBB separation test (P2-1)."""
+    mi = wi.matrix_lps
+    mj = wj.matrix_lps
+    ui = mi[:3, :3]
+    uj = mj[:3, :3]
+    ei = 0.5 * np.asarray(wi.size_mm, dtype=np.float64)
+    ej = 0.5 * np.asarray(wj.size_mm, dtype=np.float64)
+    d = mj[:3, 3] - mi[:3, 3]
+    req = max(0.0, float(tol))
+
+    axes: List[np.ndarray] = [
+        ui[:, 0], ui[:, 1], ui[:, 2],
+        uj[:, 0], uj[:, 1], uj[:, 2],
+    ]
+    for a in range(3):
+        ua = ui[:, a]
+        for b in range(3):
+            c = np.cross(ua, uj[:, b])
+            cn = float(np.linalg.norm(c))
+            if cn > 1e-9:
+                axes.append(c / cn)
+
+    for axis in axes:
+        ra = float(np.sum(ei * np.abs(ui.T @ axis)))
+        rb = float(np.sum(ej * np.abs(uj.T @ axis)))
+        gap = abs(float(np.dot(d, axis))) - (ra + rb)
+        if gap > req:
+            return True
+    return False
+
+
 def _check_window_pair_separation(windows: Sequence[WindowSpec], tol: float) -> None:
-    """Ensure distinct windows do not overlap or collapse the bridge between cuts."""
+    """Ensure distinct windows do not overlap or collapse the bridge between cuts (15-axis 3D SAT)."""
     for i in range(len(windows)):
-        wi = windows[i]
-        ci = wi.corners_lps()
         for j in range(i + 1, len(windows)):
-            wj = windows[j]
-            cj = wj.corners_lps()
-            if (
-                float(wj.signed_distance(ci).min()) <= tol
-                or float(wi.signed_distance(cj).min()) <= tol
-                or float(wj.signed_distance(wi.matrix_lps[:3, 3]).min()) <= tol
-                or float(wi.signed_distance(wj.matrix_lps[:3, 3]).min()) <= tol
-            ):
+            if not _obb_sat_separated(windows[i], windows[j], tol):
                 raise GuideWindowError(f"Cửa sổ {i} và {j} chồng lấn hoặc không còn cầu vật liệu ngăn cách")
 
 

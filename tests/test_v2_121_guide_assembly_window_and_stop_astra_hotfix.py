@@ -10,12 +10,14 @@ Reproduces every exact counterexample from XA_CORE_GEO1_ASTRA.md (lines 44–109
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, replace
+import json
 import math
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pytest
@@ -40,17 +42,21 @@ from ivn.guide_body import (
 from ivn.guide_pipeline import (
     GuidePipelineError,
     GuidePipelineSettings,
+    PreparedGuide,
     SleeveInput,
+    _export,
     _footprint,
     export_guide_preview,
     run_guide_pipeline,
 )
 from ivn.guide_window import (
     GuideWindowError,
+    _check_window_pair_separation,
     build_guide_with_windows,
     check_drill_stop,
     drill_stop_pocket,
 )
+from ivn.mesh_io import STL_RESEARCH_LABEL
 from ivn.mesh_ops import mesh_topology_report
 from ivn.mesh_selfint import self_intersections
 from ImplantVNLib.logic.guide_window_step import simulated_window_stop
@@ -589,3 +595,349 @@ def test_p1_09_mutated_or_shifted_prepared_guide_blocked_before_export(
 
     # Restore _export cleanly
     monkeypatch.setattr(gp, "_export", real_export)
+
+
+# =============================================================================
+# V2-121 R2 Regression Suite (AUDIT_V2121.md: P1-1, P1-2, P2-1, P2-2)
+# =============================================================================
+
+
+def test_r2_p1_1_export_guide_preview_governance_forgery_mutable_checks_and_duck_type_blocked(
+    tmp_path: Path,
+) -> None:
+    """AUDIT-V2121 P1-1:
+    (a) Popping/forging governance keys, approval claims, prepared_digest, or sleeves metadata
+        MUST fail closed with 0 files written.
+    (b) Mutating body.checks['mesh_sha256']=None or body.checks['min_thickness_mm']=999.0
+        MUST fail closed in BOTH export_guide_preview and direct _export.
+    (c) Duck-typed SimpleNamespace PreparedGuide with shifted STL + forged approval metadata
+        MUST fail closed with 0 files written.
+    """
+    v, f = _outward_box(height_mm=6.0)
+    rim = _rect_rim(8.0, 5.0, 0.0)
+    plan = ImplantPlan("standard", 4.0, 10.0, (3.0, 0.0, 1.0), (0.0, 0.0, 1.0), "none")
+    sleeve_spec = SleeveSpec(3.0, 12.0, 7.0, 1.3)
+    good_seat = SleeveSeatSpec(5.0, 3.2, "coronal", 3.5)
+
+    prepared = run_guide_pipeline(
+        v,
+        f,
+        footprint_points_lps=rim,
+        sleeves=(SleeveInput(plan, sleeve_spec, good_seat),),
+        settings=_astra_settings(spacing_mm=0.23),
+        insertion_direction=(0.0, 0.0, 1.0),
+        output_dir=tmp_path / "r2_prep",
+        prepare_only=True,
+    )
+
+    # Control: clean real disk export succeeds with intact draft/research governance.
+    ok_dir = tmp_path / "r2_ok_preview"
+    ok_res = export_guide_preview(ok_dir, prepared, label="draft", offset_source="test", started=0.0)
+    assert ok_res.stl_path.is_file() and ok_res.metadata_path.is_file()
+    written_meta = json.loads(ok_res.metadata_path.read_text(encoding="utf-8"))
+    assert written_meta["label"] == STL_RESEARCH_LABEL
+    assert written_meta["approval_implied"] is False
+    assert written_meta["review_status"] == "draft"
+    assert written_meta["requires_doctor_confirmation"] is True
+
+    # (a1) Combined exact AUDIT_V2121 repro: pop 5 governance keys + forge approval + sleeves + digest
+    forged_all = copy.deepcopy(prepared.metadata)
+    for k in ("approval_implied", "requires_doctor_confirmation", "review_status", "status", "mesh_sha256"):
+        forged_all.pop(k, None)
+    forged_all["label"] = "APPROVED FOR CLINICAL SURGERY"
+    forged_all["approved"] = True
+    forged_all["prepared_digest"] = "00000000deadbeef"
+    forged_all["sleeves"][0]["platform_lps"] = [999.0, 999.0, 999.0]
+    bad_a1 = tmp_path / "bad_a1"
+    with pytest.raises(GuidePipelineError):
+        export_guide_preview(bad_a1, replace(prepared, metadata=forged_all), label="draft", offset_source="test", started=0.0)
+    assert not bad_a1.exists()
+
+    # (a2) Popping ANY single mandatory governance key MUST fail closed
+    for key in ("label", "approval_implied", "requires_doctor_confirmation", "review_status", "status", "mesh_sha256", "prepared_digest"):
+        m_pop = copy.deepcopy(prepared.metadata)
+        m_pop.pop(key)
+        bad_pop = tmp_path / f"bad_pop_{key}"
+        with pytest.raises(GuidePipelineError):
+            export_guide_preview(bad_pop, replace(prepared, metadata=m_pop), label="draft", offset_source="test", started=0.0)
+        assert not bad_pop.exists()
+
+    # (a3) Adding truthy approval key OR mutating ONLY sleeves/prepared_digest MUST fail closed
+    m_appr = copy.deepcopy(prepared.metadata)
+    m_appr["approved"] = True
+    bad_appr = tmp_path / "bad_appr"
+    with pytest.raises(GuidePipelineError, match="phê duyệt|thay đổi"):
+        export_guide_preview(bad_appr, replace(prepared, metadata=m_appr), label="draft", offset_source="test", started=0.0)
+    assert not bad_appr.exists()
+
+    m_slv = copy.deepcopy(prepared.metadata)
+    m_slv["sleeves"][0]["platform_lps"] = [999.0, 999.0, 999.0]
+    bad_slv = tmp_path / "bad_slv"
+    with pytest.raises(GuidePipelineError, match="thay đổi"):
+        export_guide_preview(bad_slv, replace(prepared, metadata=m_slv), label="draft", offset_source="test", started=0.0)
+    assert not bad_slv.exists()
+
+    m_dig = copy.deepcopy(prepared.metadata)
+    m_dig["prepared_digest"] = "0" * 64
+    bad_dig = tmp_path / "bad_dig"
+    with pytest.raises(GuidePipelineError, match="prepared_digest|thay đổi"):
+        export_guide_preview(bad_dig, replace(prepared, metadata=m_dig), label="draft", offset_source="test", started=0.0)
+    assert not bad_dig.exists()
+
+    # (b1) Mutating body.checks["min_thickness_mm"] = 999.0 -> blocked by bound_checks_sha!
+    orig_checks = copy.deepcopy(prepared.guide.body.checks)
+    try:
+        prepared.guide.body.checks["min_thickness_mm"] = 999.0
+        bad_b1 = tmp_path / "bad_b1"
+        with pytest.raises(GuidePipelineError, match="body.checks|thay đổi"):
+            export_guide_preview(bad_b1, prepared, label="draft", offset_source="test", started=0.0)
+        assert not bad_b1.exists()
+
+        # (b2) Mutating body.checks["mesh_sha256"] = None -> blocked in BOTH preview AND direct _export!
+        prepared.guide.body.checks["mesh_sha256"] = None
+        bad_b2 = tmp_path / "bad_b2"
+        with pytest.raises(GuidePipelineError, match="mesh_sha256"):
+            export_guide_preview(bad_b2, prepared, label="draft", offset_source="test", started=0.0)
+        assert not bad_b2.exists()
+
+        bad_b3 = tmp_path / "bad_b3"
+        with pytest.raises(GuidePipelineError, match="mesh_sha256"):
+            _export(bad_b3, prepared.guide, copy.deepcopy(prepared.metadata), 0.0)
+        assert not bad_b3.exists()
+    finally:
+        prepared.guide.body.checks.clear()
+        prepared.guide.body.checks.update(orig_checks)
+
+    # (c) Duck-typed SimpleNamespace PreparedGuide with shifted STL + forged approval -> blocked!
+    shifted_v = prepared.guide.body.vertices + np.array([3.0, 0.0, 0.0])
+    duck = PreparedGuide(
+        SimpleNamespace(body=SimpleNamespace(vertices=shifted_v, faces=prepared.guide.body.faces)),  # type: ignore[arg-type]
+        {"label": "APPROVED FOR CLINICAL SURGERY", "timings_s": {}},
+        None,
+        None,
+    )
+    bad_c1 = tmp_path / "bad_c1"
+    with pytest.raises(GuidePipelineError, match="GuideWindowResult|GuideBodyResult"):
+        export_guide_preview(bad_c1, duck, label="draft", offset_source="test", started=0.0)
+    assert not bad_c1.exists()
+
+    bad_c2 = tmp_path / "bad_c2"
+    with pytest.raises(GuidePipelineError, match="GuideWindowResult|GuideBodyResult"):
+        _export(bad_c2, duck.guide, dict(duck.metadata), 0.0)
+    assert not bad_c2.exists()
+
+
+def _build_revolved_profile_tube(
+    profile_rz: Sequence[Tuple[float, float]],
+    *,
+    n_sectors: int = 64,
+    origin: Tuple[float, float, float] = (4.0, 0.0, -0.5),
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed genus-1 revolved tube in basis (+X, -Y, -Z) from an arbitrary simple closed (r, z) polygon."""
+    ex = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    ey = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    ez = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    org = np.asarray(origin, dtype=np.float64)
+
+    n_rings = len(profile_rz)
+    verts = np.zeros((n_sectors, n_rings, 3), dtype=np.float64)
+    for s in range(n_sectors):
+        theta = (math.tau * s) / float(n_sectors)
+        radial = math.cos(theta) * ex + math.sin(theta) * ey
+        for r_idx, (rad, z_loc) in enumerate(profile_rz):
+            verts[s, r_idx] = org + rad * radial + z_loc * ez
+
+    v_flat = verts.reshape(-1, 3)
+    faces_list: List[Tuple[int, int, int]] = []
+    for s in range(n_sectors):
+        s_next = (s + 1) % n_sectors
+        for j in range(n_rings):
+            j_next = (j + 1) % n_rings
+            a = s * n_rings + j
+            b = s_next * n_rings + j
+            c = s_next * n_rings + j_next
+            d = s * n_rings + j_next
+            faces_list.append((a, b, c))
+            faces_list.append((a, c, d))
+    f_arr = np.asarray(faces_list, dtype=np.int64)
+    topo = mesh_topology_report(v_flat, f_arr)
+    if topo.signed_volume is not None and topo.signed_volume < 0.0:
+        f_arr = f_arr[:, [0, 2, 1]]
+        topo = mesh_topology_report(v_flat, f_arr)
+    assert topo.is_closed_manifold and topo.n_components == 1 and topo.genus == 1
+    assert topo.signed_volume is not None and topo.signed_volume > 0.0
+    assert self_intersections(v_flat, f_arr)[0] == 0
+    return v_flat, f_arr
+
+
+def test_r2_p1_2_check_drill_stop_rejects_slanted_sawtooth_corrugated_and_stacked_layers() -> None:
+    """AUDIT-V2121 P1-2:
+    1. 4 concentric 59°-sloped sawtooth knife-edge ridges (38.5% XY footprint, nz=0.52, 0 flat bearing) -> REJECTED.
+    2. 42°-sloped corrugated ring (nz=0.74 >= 0.707, 42.8% XY footprint < 50%, 3D area 57.6% > 50%) -> REJECTED.
+    3. 3-layer stacked flat horizontal overhang (nz=1.0, 34.2% XY footprint, 3x naive sum = 102.7%) -> REJECTED.
+    4. Control flat horizontal shoulder across full solid C-collar -> PASSES.
+    """
+    plan = ImplantPlan("standard", 4.0, 10.0, (4.0, 0.0, 10.0), (0.0, 0.0, 1.0), "none")
+    request = simulated_window_stop(
+        plan,
+        np.array([[4.0, 0.0, 0.0]]),
+        np.array([[0.0, 0.0, 0.0]]),
+        0.3,
+    )
+    tube, seat, _ = drill_stop_pocket(request, 0.2, 0.3)
+
+    def _fake_body(v_arr: np.ndarray, f_arr: np.ndarray) -> SimpleNamespace:
+        return SimpleNamespace(
+            vertices=v_arr,
+            faces=f_arr,
+            params={
+                "bore_gap_mm": 0.2,
+                "spacing_mm": 0.3,
+                "n_windows": 0,
+                "seats": [asdict(seat)],
+            },
+            checks={
+                "genus": 1,
+                "tolerance_mm": 0.2602,
+                "min_thickness_mm": 2.5,
+            },
+        )
+
+    # 1. Exact AUDIT-V2121 59°-sloped sawtooth knife-edge ridges across r in [2.50, 3.10] (38.5% XY, nz≈0.517),
+    #    strictly <= 2.995 < shoulder=3.000 so min_rho_clipped over [3.0, 8.8] clears collar walls cleanly.
+    saw_prof: List[Tuple[float, float]] = [
+        (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8), (4.58, 2.50), (3.10, 2.50),
+    ]
+    r_cur = 3.10
+    for _ in range(4):
+        saw_prof.append((r_cur, 2.755))
+        saw_prof.append((r_cur - 0.145, 2.995))  # 59° upward slope: dz=0.240, dr=0.145 -> nz=0.517
+        r_cur -= 0.150
+    saw_prof.extend([(2.50, 2.50), (1.60, 2.50)])
+    v_saw, f_saw = _build_revolved_profile_tube(saw_prof, origin=tube.bottom_center_lps)
+    with pytest.raises(GuideWindowError, match="(?i)vai tựa|diện tích"):
+        check_drill_stop(request, _fake_body(v_saw, f_saw), (tube,), v_saw, f_saw)
+
+    # 2. 42°-sloped corrugated ring (nz=0.743 >= 0.707!) across r in [2.45, 3.12] (42.8% XY < 50%, 3D area 57.6%)
+    corr_prof: List[Tuple[float, float]] = [
+        (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8), (4.58, 2.50), (3.12, 2.50),
+    ]
+    r_cur = 3.12
+    for _ in range(4):
+        corr_prof.append((r_cur, 2.851))
+        corr_prof.append((r_cur - 0.160, 2.995))  # 42° upward slope: dz=0.144, dr=0.160 -> nz=0.743 >= 0.707
+        r_cur -= 0.1675
+    corr_prof.extend([(2.45, 2.50), (1.60, 2.50)])
+    v_corr, f_corr = _build_revolved_profile_tube(corr_prof, origin=tube.bottom_center_lps)
+    with pytest.raises(GuideWindowError, match="(?i)diện tích"):
+        check_drill_stop(request, _fake_body(v_corr, f_corr), (tube,), v_corr, f_corr)
+
+    # 3. 3-layer stacked flat horizontal overhang (nz=1.0, each shelf 34.2% XY -> naive 102.7% > 50%, capped 34.2% < 50%)
+    stack_prof: List[Tuple[float, float]] = [
+        (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8), (4.58, 2.50),
+        (3.12, 2.50), (3.12, 2.995),
+        (2.55, 2.995), (2.55, 2.965), (3.08, 2.965), (3.08, 2.895),
+        (2.55, 2.895), (2.55, 2.865), (3.08, 2.865), (3.08, 2.795),
+        (2.55, 2.795), (2.55, 2.50), (1.60, 2.50),
+    ]
+    v_stack, f_stack = _build_revolved_profile_tube(stack_prof, origin=tube.bottom_center_lps)
+    with pytest.raises(GuideWindowError, match="(?i)diện tích"):
+        check_drill_stop(request, _fake_body(v_stack, f_stack), (tube,), v_stack, f_stack)
+
+    # 4. Control: full flat horizontal bearing at h=2.995 PASSES with projected XY area > 50%
+    flat_prof = [
+        (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8), (4.58, 2.995), (2.60, 2.995), (1.60, 2.995),
+    ]
+    v_flat, f_flat = _build_revolved_profile_tube(flat_prof, origin=tube.bottom_center_lps)
+    res_flat = check_drill_stop(request, _fake_body(v_flat, f_flat), (tube,), v_flat, f_flat)
+    assert res_flat["solid_bearing_area_mm2"] > 15.0
+    assert res_flat["solid_angular_coverage"] >= 0.95
+
+
+def test_r2_p2_1_window_pair_separation_3d_sat_rejects_crossed_plus_and_skew_obbs() -> None:
+    """AUDIT-V2121 P2-1: Exact 15-axis 3D SAT catches crossed '+'-shaped and 3D skew intersecting OBBs."""
+    # Exact AUDIT-V2121 crossed '+' pair (neither box contains any corner or center of the other!)
+    m_a = np.eye(4, dtype=np.float64)
+    m_a[:3, 3] = (-3.5, 0.0, -1.7)
+    w_a = WindowSpec(m_a, (5.0, 1.0, 8.0))
+
+    m_b = np.eye(4, dtype=np.float64)
+    m_b[:3, 3] = (-5.0, 1.5, -1.7)
+    w_b = WindowSpec(m_b, (1.0, 5.0, 8.0))
+
+    with pytest.raises(GuideWindowError, match="chồng lấn|ngăn cách"):
+        _check_window_pair_separation((w_a, w_b), 0.0)
+
+    # 3D rotated skew crossed pair (rotated 45° around Z and 35° around X)
+    c45 = math.cos(math.radians(45.0))
+    s45 = math.sin(math.radians(45.0))
+    c35 = math.cos(math.radians(35.0))
+    s35 = math.sin(math.radians(35.0))
+    rz = np.array([[c45, -s45, 0.0], [s45, c45, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, c35, -s35], [0.0, s35, c35]], dtype=np.float64)
+    m_s1 = np.eye(4, dtype=np.float64)
+    m_s1[:3, :3] = rz
+    m_s2 = np.eye(4, dtype=np.float64)
+    m_s2[:3, :3] = rx @ rz.T
+    w_s1 = WindowSpec(m_s1, (6.0, 0.8, 0.8))
+    w_s2 = WindowSpec(m_s2, (0.8, 6.0, 0.8))
+    with pytest.raises(GuideWindowError, match="chồng lấn|ngăn cách"):
+        _check_window_pair_separation((w_s1, w_s2), 0.0)
+
+    # Separated pair: gap=1.0 mm passes at tol=0.25, fails at tol=1.0
+    m_sep = np.eye(4, dtype=np.float64)
+    m_sep[:3, 3] = (2.5, 0.0, -1.7)
+    w_sep = WindowSpec(m_sep, (5.0, 1.0, 8.0))  # gap along X = (2.5 - (-3.5)) - (2.5 + 2.5) = 1.0 mm
+    _check_window_pair_separation((w_a, w_sep), 0.25)
+    with pytest.raises(GuideWindowError, match="chồng lấn|ngăn cách"):
+        _check_window_pair_separation((w_a, w_sep), 1.0)
+
+
+def test_r2_p2_2_direct_build_guide_body_rejects_exterior_rim_notch() -> None:
+    """AUDIT-V2121 P2-2: Lower-level build_guide_body(..., windows=[notch_win]) rejects exterior rim notches directly."""
+    v, f = _outward_box(height_mm=10.0)
+    rim = _rect_rim(9.0, 5.0, 0.0)
+    fp = _footprint(rim, (0.0, 0.0, 1.0), 3.2)
+    plan = ImplantPlan("standard", 4.0, 10.0, (4.0, 0.0, 1.0), (0.0, 0.0, 1.0), "none")
+    sp = place_sleeve(plan, SleeveSpec(3.0, 10.0, 2.9, 1.3))
+
+    # Exterior rim notch (genus=1 != 1+1=2) -> rejected directly by build_guide_body!
+    w_mat = np.eye(4, dtype=np.float64)
+    w_mat[:3, 3] = (-4.0, -4.0, -1.7)
+    notch_win = WindowSpec(w_mat, (3.0, 4.0, 8.0))
+    with pytest.raises(GuideBodyError, match="lỗ xuyên|mép ngoài"):
+        build_guide_body(
+            v,
+            f,
+            footprint=fp,
+            sleeves=[sp],
+            thickness_mm=3.0,
+            offset_mm=0.2,
+            spacing_mm=0.23,
+            bore_gap_mm=0.2,
+            undercut="none",
+            axis_unit_tol=1e-6,
+            max_grid_bound_fraction=1.0,
+            windows=[notch_win],
+        )
+
+    # Control: closed interior window (-4, 0, -1.7) -> genus=2 PASSES directly in build_guide_body!
+    w_ok_mat = np.eye(4, dtype=np.float64)
+    w_ok_mat[:3, 3] = (-4.0, 0.0, -1.7)
+    ok_win = WindowSpec(w_ok_mat, (3.0, 4.0, 8.0))
+    body_ok = build_guide_body(
+        v,
+        f,
+        footprint=fp,
+        sleeves=[sp],
+        thickness_mm=3.0,
+        offset_mm=0.2,
+        spacing_mm=0.23,
+        bore_gap_mm=0.2,
+        undercut="none",
+        axis_unit_tol=1e-6,
+        max_grid_bound_fraction=1.0,
+        windows=[ok_win],
+    )
+    assert body_ok.checks["genus"] == 2
+
