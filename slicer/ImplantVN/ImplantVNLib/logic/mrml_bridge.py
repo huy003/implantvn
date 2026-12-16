@@ -22,6 +22,11 @@ from ivn.frames import (
     ras_to_lps_matrix,
     ras_to_lps_points,
 )
+from ivn.geom.grid import GeometryError, validate_voxel_affine
+
+
+class MRMLBridgeError(FrameError, GeometryError):
+    """Fail-closed MRML coordinate / voxel-affine bridge validation error."""
 
 
 def _has_bool_elements(obj: Any) -> bool:
@@ -39,29 +44,25 @@ def _has_bool_elements(obj: Any) -> bool:
 
 
 def _validate_homogeneous_4x4(mat: np.ndarray, name: str) -> np.ndarray:
-    if _has_bool_elements(mat) or np.iscomplexobj(mat):
-        raise FrameError(f"{name}: không chấp nhận ma trận boolean hoặc số phức")
+    if mat is None or isinstance(mat, (str, bytes, bytearray)) or _has_bool_elements(mat) or np.iscomplexobj(mat):
+        raise MRMLBridgeError(f"{name}: không chấp nhận ma trận boolean, chuỗi hoặc số phức")
     try:
         arr = np.array(mat, dtype=float, copy=True)
     except (TypeError, ValueError) as exc:
-        raise FrameError(f"{name}: phải là ma trận 4x4 hữu hạn") from exc
+        raise MRMLBridgeError(f"{name}: phải là ma trận 4x4 hữu hạn") from exc
     if arr.shape != (4, 4) or not np.all(np.isfinite(arr)):
-        raise FrameError(f"{name}: phải là ma trận 4x4 hữu hạn")
+        raise MRMLBridgeError(f"{name}: phải là ma trận 4x4 hữu hạn")
     if not np.allclose(arr[3], [0.0, 0.0, 0.0, 1.0], atol=1e-6):
-        raise FrameError(f"{name}: hàng cuối phải là [0, 0, 0, 1]")
+        raise MRMLBridgeError(f"{name}: hàng cuối phải là [0, 0, 0, 1]")
     return arr
 
 
 def _validate_voxel_affine_4x4(mat: np.ndarray, name: str) -> np.ndarray:
     arr = _validate_homogeneous_4x4(mat, name)
-    a3 = arr[:3, :3]
-    norms = np.linalg.norm(a3, axis=0)
-    if np.any(~np.isfinite(norms)) or np.any(norms <= 1e-9):
-        raise FrameError(f"{name}: ma trận affine suy biến (cột trục bằng 0)")
-    det_unit = float(np.linalg.det(a3 / norms))
-    if not math.isfinite(det_unit) or det_unit <= 1e-6:
-        raise FrameError(f"{name}: ma trận affine suy biến hoặc phản xạ (det={det_unit:.6g} <= 0)")
-    return arr
+    try:
+        return validate_voxel_affine(arr, name=name)
+    except GeometryError as exc:
+        raise MRMLBridgeError(str(exc)) from exc
 
 
 def ijk_ras_to_ijk_lps(m_ijk_to_ras: np.ndarray) -> np.ndarray:
@@ -75,7 +76,7 @@ def ijk_ras_to_ijk_lps(m_ijk_to_ras: np.ndarray) -> np.ndarray:
     m_lps = np.eye(4, dtype=float)
     m_lps[:3, :3] = ras_to_lps_points(m_ras[:3, :3].T).T
     m_lps[:3, 3] = ras_to_lps_points(m_ras[:3, 3])[0]
-    return m_lps
+    return _validate_voxel_affine_4x4(m_lps, "ijk_to_lps")
 
 
 def ijk_lps_to_ijk_ras(m_ijk_to_lps: np.ndarray) -> np.ndarray:
@@ -84,7 +85,7 @@ def ijk_lps_to_ijk_ras(m_ijk_to_lps: np.ndarray) -> np.ndarray:
     m_ras = np.eye(4, dtype=float)
     m_ras[:3, :3] = lps_to_ras_points(m_lps[:3, :3].T).T
     m_ras[:3, 3] = lps_to_ras_points(m_lps[:3, 3])[0]
-    return m_ras
+    return _validate_voxel_affine_4x4(m_ras, "ijk_to_ras")
 
 
 def _validate_points_array(pts: Any, name: str) -> np.ndarray:
