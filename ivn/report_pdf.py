@@ -75,6 +75,8 @@ from ivn.phi_f06_guard import (
     _fold_diacritics_ascii as _canonical_fold_diacritics_ascii,
 )
 from ivn.report_guard import (
+    _DICOM_TAG_HEX_RE as _CANONICAL_DICOM_TAG_HEX_RE,
+    _NARRATIVE_PATH_RE as _CANONICAL_NARRATIVE_PATH_RE,
     _NARRATIVE_PHI_RAW_RE as _CANONICAL_NARRATIVE_PHI_RAW_RE,
     _NARRATIVE_PHI_STRIPPED_RE as _CANONICAL_NARRATIVE_PHI_STRIPPED_RE,
     allowed_values as _allowed_case_values,
@@ -770,6 +772,7 @@ def _looks_like_compact_timestamp(run: str) -> bool:
 
 
 def _has_dicom_identifier_tag(text: str) -> bool:
+    cleaned = _normalize_for_phi(text)
     folded = _canonical_fold_diacritics_ascii(text)
     camel_split = _CANONICAL_CAMEL_SPLIT_RE.sub(" ", folded)
     stripped = _CANONICAL_SEP_STRIP_RE.sub("", folded.lower())
@@ -777,6 +780,8 @@ def _has_dicom_identifier_tag(text: str) -> bool:
         _CANONICAL_DICOM_TAG_RAW_RE.search(folded)
         or _CANONICAL_DICOM_TAG_RAW_RE.search(camel_split)
         or _CANONICAL_DICOM_TAG_STRIPPED_RE.search(stripped)
+        or _CANONICAL_DICOM_TAG_HEX_RE.search(cleaned)
+        or _CANONICAL_DICOM_TAG_HEX_RE.search(folded)
         or _CANONICAL_NARRATIVE_PHI_RAW_RE.search(folded)
         or _CANONICAL_NARRATIVE_PHI_RAW_RE.search(camel_split)
         or _CANONICAL_NARRATIVE_PHI_STRIPPED_RE.search(stripped)
@@ -785,9 +790,14 @@ def _has_dicom_identifier_tag(text: str) -> bool:
 
 def _phi_value_kind(text: str, *, check_dicom_tags: bool = False) -> str | None:
     """Trả nhãn loại PHI (không bao giờ trả lại chính giá trị) hoặc ``None``."""
-    if check_dicom_tags and _has_dicom_identifier_tag(text):
-        return "thẻ định danh DICOM (PHI)"
     cleaned = _normalize_for_phi(text)
+    if check_dicom_tags:
+        if _has_dicom_identifier_tag(text):
+            return "thẻ định danh DICOM (PHI)"
+        if _CANONICAL_NARRATIVE_PATH_RE.search(cleaned) or _CANONICAL_NARRATIVE_PATH_RE.search(
+            _canonical_fold_diacritics_ascii(text)
+        ):
+            return "đường dẫn tệp hệ thống (PHI)"
     # Email trước khi mask (local-part có thể là chuỗi hex).
     for m in _PHI_EMAIL_RE.finditer(cleaned):
         dom = m.group("dom")
@@ -840,7 +850,7 @@ def _is_bool_like(value: Any) -> bool:
     return False
 
 
-def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
+def _non_str_section_leaf_phi_kind(obj: Any, path: str, *, check_dicom_tags: bool = False) -> str | None:
     """Quét PHI trên lá phi-``str`` tại cổng ``sections`` trực tiếp (AUDIT-V264R P2-2).
 
     Miễn trừ ``None``, ``bool`` và ``float`` số đo bình thường; kiểm số nguyên ``>= 9`` chữ số
@@ -853,7 +863,9 @@ def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
         digits = str(abs(ival))
         if len(digits) < 9 or _looks_like_compact_timestamp(digits):
             return None
-        kind = _phi_value_kind(str(ival)) or _phi_value_kind(digits)
+        kind = _phi_value_kind(str(ival), check_dicom_tags=check_dicom_tags) or _phi_value_kind(
+            digits, check_dicom_tags=check_dicom_tags
+        )
         if kind is not None:
             return kind
         if len(digits) <= 15:
@@ -863,9 +875,9 @@ def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
         return None
     if isinstance(obj, (bytes, bytearray, memoryview)):
         decoded = bytes(obj).decode("utf-8", errors="replace")
-        kind = _phi_value_kind(decoded)
+        kind = _phi_value_kind(decoded, check_dicom_tags=check_dicom_tags)
         if kind is None and "\x00" in decoded:
-            kind = _phi_value_kind(decoded.replace("\x00", ""))
+            kind = _phi_value_kind(decoded.replace("\x00", ""), check_dicom_tags=check_dicom_tags)
         return kind
     try:
         rendered_obj = str(obj)
@@ -875,7 +887,7 @@ def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
         ) from None
     _plain, variants = _extract_str_variants(rendered_obj, path=path)
     for candidate in variants:
-        kind = _phi_value_kind(candidate)
+        kind = _phi_value_kind(candidate, check_dicom_tags=check_dicom_tags)
         if kind is not None:
             return kind
     return None
@@ -1021,7 +1033,7 @@ def _scan_phi_obj(
                     if key_kind is not None:
                         break
             elif scan_non_str_leaves:
-                key_kind = _non_str_section_leaf_phi_kind(key, f"{path}.?")
+                key_kind = _non_str_section_leaf_phi_kind(key, f"{path}.?", check_dicom_tags=check_dicom_tags)
             if key_kind is not None:
                 raise ReportPDFError(
                     f"Từ chối xuất báo cáo: khóa dưới {path} chứa dữ liệu nghi là PHI; "
@@ -1050,7 +1062,7 @@ def _scan_phi_obj(
             f"Từ chối xuất báo cáo: {path} chứa iterable phi-Sequence không thể quét PHI an toàn."
         )
     elif scan_non_str_leaves:
-        kind = _non_str_section_leaf_phi_kind(obj, path)
+        kind = _non_str_section_leaf_phi_kind(obj, path, check_dicom_tags=check_dicom_tags)
         if kind is not None:
             raise ReportPDFError(
                 f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "

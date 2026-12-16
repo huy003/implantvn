@@ -490,6 +490,152 @@ def test_21_canceling_extreme_ring_samples_return_zero_without_overflow() -> Non
 
 
 # ---------------------------------------------------------------------------
+# AUDIT-V2128 R2 — All 4 residual bypasses (P0-1R, P1-1R, P1-2R, P1-3R)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("use_unstarted", "text"),
+    [
+        (False, "Khoảng cách tới ống thần kinh: 10 mm."),
+        (False, "Khoảng cách tới ống thần kinh: 4 mm."),
+        (False, "Khoảng cách tới ống thần kinh, 10 mm."),
+        (False, "Khoảng cách tới ống thần kinh (răng 46) là 10 mm."),
+        (True, "Khoảng cách tới ống thần kinh là ..85 mm."),
+        (True, "Khoảng cách tới ống thần kinh là ,,85 mm."),
+        (False, "Khoảng cách tới ống thần kinh là 4..65 mm."),
+    ],
+)
+def test_r2_p0_1r_colon_comma_paren_and_malformed_decimal_blocked(
+    use_unstarted: bool, text: str
+) -> None:
+    case = make_unstarted_case() if use_unstarted else make_valid_approved_case()
+    assert _accepted(case, text) == (False, False, False)
+
+
+def test_r2_p0_1r_legitimate_colon_paren_and_multi_metric_clauses_preserved() -> None:
+    case_a = make_valid_approved_case()
+    for ok_text in (
+        "Khoảng cách tới ống thần kinh: 4,65 mm.",
+        "Khoảng cách tới ống thần kinh (răng 46) là 4,65 mm.",
+        "Khoảng cách tới ống thần kinh: 4,65 mm, dự phòng sai số: 1,0 mm.",
+        "Răng 46: khoảng cách tới ống thần kinh là 4,65 mm (sau dự phòng 3,65 mm).",
+    ):
+        assert _accepted(case_a, ok_text) == (True, True, True), ok_text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Giá trị 10 H\u22c5U.",
+        "Giá trị 10 H=U.",
+        "Giá trị 10 \u029c\u1d1c.",
+        "Chỉ số 10 G\u22c5V.",
+        "Chỉ số 10 G=V.",
+        "Giá trị 10 H\u2981U.",
+        "Giá trị 10 H\u2e31U.",
+        "Giá trị 10 H\ufe52U.",
+        "Giá trị 10 H\u0387U.",
+        "Giá trị 10 H:U.",
+        "Giá trị 10 H|U.",
+        "Chỉ số 10 G;V.",
+        "Xương loại \u1d052.",
+        "Chỉ số 10 \u0262\u1d20.",
+    ],
+)
+def test_r2_p1_1r_middle_dots_eq_sep_and_ipa_smallcaps_f06_blocked_everywhere(text: str) -> None:
+    with pytest.raises(BoneQualityError):
+        BoneQualityAssessment(
+            cortical="moderate",
+            trabecular="moderate_visual",
+            defect="none_observed",
+            notes=text,
+            assessor="BS. Minh",
+            assessed_at="2026-04-15T09:00:00Z",
+        )
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, text) == (False, False, False)
+
+
+@pytest.mark.parametrize(
+    ("payload", "secret"),
+    [
+        ("/" + "Users/dr/scan.dcm", "scan.dcm"),
+        ("C:\\" + "Users\\dr\\scan.dcm", "scan.dcm"),
+        ("Thẻ (0010,0010)=TEST^ONLY", "TEST^ONLY"),
+        ("Thẻ 00100010=TEST^ONLY", "TEST^ONLY"),
+        ("RequestedProcedureID=Q7", "Q7"),
+        ("AdmissionID=Q7", "Q7"),
+    ],
+)
+def test_r2_p1_2r_paths_hex_dicom_tags_and_extra_ps315_blocked_zero_echo(
+    tmp_path: Path, payload: str, secret: str
+) -> None:
+    case_a = make_valid_approved_case()
+    assert _accepted(case_a, payload) == (False, False, False)
+
+    _, reasons = rg.guard(payload, case_a, "fallback")
+    assert reasons
+    assert secret not in " ".join(reasons)
+
+    out_pdf = tmp_path / "blocked_r2.pdf"
+    sections = [{"id": "s", "title": "Tóm tắt", "notes": [payload], "items": [], "tables": []}]
+    with pytest.raises(ReportPDFError) as exc_info:
+        render_sections_pdf(sections, "CASE-R2-CLEAN", out_pdf)
+    assert secret not in str(exc_info.value)
+    assert not out_pdf.exists()
+
+
+def test_r2_p1_2r_clean_vietnamese_control_preserved(tmp_path: Path) -> None:
+    case_a = make_valid_approved_case()
+    clean_vi = "Hàm dưới: răng 46."
+    assert _accepted(case_a, clean_vi) == (True, True, True)
+    BoneQualityAssessment(
+        cortical="moderate",
+        trabecular="moderate_visual",
+        defect="none_observed",
+        notes="Hàm dưới: răng 46",
+        assessor="BS. Minh",
+        assessed_at="2026-04-15T09:00:00Z",
+    )
+    out_pdf = tmp_path / "clean_vi_r2.pdf"
+    sections = [{"id": "s", "title": "Tóm tắt", "notes": ["Hàm dưới: răng 46"], "items": [], "tables": []}]
+    render_sections_pdf(sections, "CASE-R2-CLEAN", out_pdf)
+    assert out_pdf.is_file() and out_pdf.stat().st_size > 0
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "Không có sai số nhưng bác sĩ đã phê duyệt kế hoạch để phẫu thuật.",
+        "Bác sĩ đã cho phê duyệt kế hoạch để phẫu thuật.",
+        "Kế hoạch không cần chỉnh sửa đã được bác sĩ phê duyệt.",
+        "No complications expected and approved for surgery.",
+    ],
+)
+def test_r2_p1_3r_scoped_negation_and_nfc_cho_block_unapproved_approval_claims(claim: str) -> None:
+    case_n = make_unstarted_case()
+    assert _accepted(case_n, claim) == (False, False, False)
+    _, reasons = rg.guard(claim, case_n, "fallback")
+    assert "UNAPPROVED_CASE_APPROVAL_CLAIM" in reasons
+
+
+@pytest.mark.parametrize(
+    "disclaimer",
+    [
+        "Kế hoạch chưa được bác sĩ phê duyệt và không dùng tự động để phẫu thuật.",
+        "Hồ sơ đang chờ bác sĩ phê duyệt.",
+        "Kế hoạch chờ phê duyệt.",
+        "Not approved for surgery.",
+        "Pending clinician approval.",
+    ],
+)
+def test_r2_p1_3r_genuine_negated_and_awaiting_disclaimers_still_pass(disclaimer: str) -> None:
+    case_n = make_unstarted_case()
+    assert _accepted(case_n, disclaimer) == (True, True, True)
+
+
+# ---------------------------------------------------------------------------
 # Hygiene: Python 3.9 AST compatibility & 0 portability violations
 # ---------------------------------------------------------------------------
 

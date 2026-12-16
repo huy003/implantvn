@@ -412,32 +412,44 @@ _CONFUSABLE_MAP = str.maketrans({
     "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
     "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
     "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-    # IPA / Latin-extended lookalikes
+    # IPA / Latin-extended & phonetic small-caps lookalikes (never touches standard Latin / Vietnamese)
     "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
     "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
     "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+    "\u0262": "G", "\u0274": "N", "\u029f": "L",
+    "\u1d00": "A", "\u1d04": "C", "\u1d05": "D", "\u1d07": "E",
+    "\u1d0b": "K", "\u1d0d": "M", "\u1d0f": "O", "\u1d18": "P",
+    "\u1d1b": "T", "\u1d1c": "U", "\u1d20": "V", "\u1d22": "Z",
+    "\ua731": "S",
 })
 
 # Chuẩn hóa mọi biến thể gạch ngang Unicode (U+2010..U+2015, U+2212, v.v.) và dấu chấm giữa về ASCII
 _DASH_AND_SEP_MAP = str.maketrans({
     **{chr(cp): "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)},
     "\u00b7": ".",
-    "\u2027": ".",
-    "\u2219": ".",
-    "\u30fb": ".",
+    "\u0387": ".",
     "\u2022": ".",
+    "\u2024": ".",
+    "\u2027": ".",
+    "\u2218": ".",
+    "\u2219": ".",
+    "\u22c5": ".",
+    "\u2981": ".",
+    "\u2e31": ".",
+    "\u30fb": ".",
+    "\ufe52": ".",
 })
 
 _F06_STRIP_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _F06_STRIPPED_UNAMBIGUOUS_RE = re.compile(r"(?:hounsfield|misch|lekholm|zarb)")
 
 _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("HU", re.compile(rf"{_NOT_LETTER_BEFORE}h[\s_./-]{{0,3}}u\.?{_NOT_LETTER_AFTER}", re.IGNORECASE)),
+    ("HU", re.compile(rf"{_NOT_LETTER_BEFORE}h[\s_./=:|;-]{{0,3}}u\.?{_NOT_LETTER_AFTER}", re.IGNORECASE)),
     ("HU (camelCase)", re.compile(r"(?<=[a-z])HU")),
     ("Hu (camelCase)", re.compile(rf"(?<=[a-z])Hu{_NOT_LETTER_AFTER}(?![a-z])")),
     ("hu (camelCase)", re.compile(rf"{_NOT_LETTER_BEFORE}hu(?=[A-Z0-9])")),
     ("Hounsfield", re.compile(r"hounsfield", re.IGNORECASE)),
-    ("D1-D5", re.compile(rf"{_NOT_ALNUM_BEFORE}d[\s_./-]{{0,4}}[1-5]{_NOT_ALNUM_AFTER}", re.IGNORECASE)),
+    ("D1-D5", re.compile(rf"{_NOT_ALNUM_BEFORE}d[\s_./=:|;-]{{0,4}}[1-5]{_NOT_ALNUM_AFTER}", re.IGNORECASE)),
     ("D1-D5 (camelCase)", re.compile(rf"(?<=[a-z])D[\s_./-]{{0,4}}[1-5]{_NOT_ALNUM_AFTER}")),
     ("Misch", re.compile(rf"{_NOT_LETTER_BEFORE}misch{_NOT_LETTER_AFTER}", re.IGNORECASE)),
     ("Lekholm-Zarb", re.compile(rf"{_NOT_LETTER_BEFORE}(?:lekholm|zarb){_NOT_LETTER_AFTER}", re.IGNORECASE)),
@@ -463,9 +475,9 @@ _QUANTITATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             rf"{_NOT_LETTER_BEFORE}(?:"
             r"gr[ae]y[_\s-]+values?"
             r"|(?:mean[_\s-]+)?gr[ae]y\s*[:=~]\s*[-+]?\d"
-            r"|\d+(?:[.,]\d+)?[\s_-]*g[\s_./-]{0,3}v"
-            r"|g[\s_./-]{0,3}v[\s_-]*(?:[:=~]\s*)?[-+]?\d+"
-            r"|g[\s_./-]+v"
+            r"|\d+(?:[.,]\d+)?[\s_-]*g[\s_./=:|;-]{0,3}v"
+            r"|g[\s_./=:|;-]{0,3}v[\s_-]*(?:[:=~]\s*)?[-+]?\d+"
+            r"|g[\s_./=:|;-]+v"
             rf"){_NOT_LETTER_AFTER}",
             re.IGNORECASE,
         ),
