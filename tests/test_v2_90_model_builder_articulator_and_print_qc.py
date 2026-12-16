@@ -1,0 +1,1551 @@
+"""V2-90 (BSP-M8 Model Builder Pro) unit, adversarial, SE(3)-1000mm & real-case tests.
+
+Covers:
+1. ivn.print_model: ArticulatorMountSpec, DrainHoleSpec, HollowPrintReadinessQC,
+   evaluate_hollow_print_readiness (flat base planarity & contact area, opposing-wall
+   hollow shell thickness, suction-cup drain vent connectivity & mount non-overlap,
+   articulator mount pairwise non-overlap & base-footprint edge margin).
+2. ivn.tooth_isolate: IsolatedDieInsertionQC, evaluate_isolated_die_insertion_qc
+   (supra-margin axial undercut area fraction excluding flat apical base, closed
+   margin-loop smoothness & self-intersection / zero-edge rejection).
+3. ImplantVNLib.logic.mesh_io_step: tamper-proof, PHI-free print_model_and_die_qc_summary
+   (strict lab_code ^[A-Z0-9_-]{1,16}$, zero PHI echo, forged dataclass & setattr rejection,
+   ESTIMATED / draft_ai / requires_doctor_confirmation=True, allow_nan=False, ReviewGraph immutable).
+4. SE(3) 1000 mm invariance, UserList/deque bool & 10**400/1e200 defenses, and real_lower/real_upper smoke.
+"""
+from __future__ import annotations
+
+from collections import UserList, deque
+from copy import deepcopy
+from dataclasses import replace
+import inspect
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pytest
+from scipy import ndimage as ndi
+from scipy.spatial.transform import Rotation
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_EXT_DIR = _REPO_ROOT / "slicer" / "ImplantVN"
+for _p in (str(_REPO_ROOT), str(_EXT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from ImplantVNLib.logic.mesh_io_step import (  # noqa: E402
+    MeshIOStepError,
+    ModelBuilderQCError,
+    RESEARCH_LABEL,
+    STATUS_ESTIMATED,
+    print_model_and_die_qc_summary,
+)
+from ImplantVNLib.logic.real_sample import load_real_bundle  # noqa: E402
+from ImplantVNLib.logic.workflow_gate import WorkflowGate  # noqa: E402
+from ivn import frames, print_model as pm, tooth_isolate as ti  # noqa: E402
+from ivn.print_model import (  # noqa: E402
+    ArticulatorMountSpec,
+    DrainHoleSpec,
+    HollowPrintReadinessQC,
+    PrintModelError,
+    evaluate_hollow_print_readiness,
+)
+from ivn.tooth_isolate import (  # noqa: E402
+    IsolatedDieInsertionQC,
+    ToothIsolationError,
+    evaluate_isolated_die_insertion_qc,
+)
+
+
+# ---------------------------------------------------------------------------
+# Analytic phantom & helper builders
+# ---------------------------------------------------------------------------
+
+
+def _box_mesh(
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    z0: float,
+    z1: float,
+    *,
+    invert: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    v = np.array(
+        [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 3, 2], [0, 2, 1],  # -z bottom
+            [4, 5, 6], [4, 6, 7],  # +z top
+            [0, 1, 5], [0, 5, 4],  # -y front
+            [2, 3, 7], [2, 7, 6],  # +y back
+            [0, 4, 7], [0, 7, 3],  # -x left
+            [1, 2, 6], [1, 6, 5],  # +x right
+        ],
+        dtype=np.int64,
+    )
+    if invert:
+        f = f[:, [0, 2, 1]].copy()
+    return v, f
+
+
+def _hollow_box_mesh(
+    lx: float = 40.0,
+    ly: float = 30.0,
+    lz: float = 20.0,
+    wall_x0: float = 2.0,
+    wall_x1: float = 2.0,
+    wall_y0: float = 2.0,
+    wall_y1: float = 2.0,
+    wall_z0: float = 2.0,
+    wall_z1: float = 2.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed 2-shell hollow box (outward outer box + inward cavity box)."""
+    vo, fo = _box_mesh(0.0, lx, 0.0, ly, 0.0, lz, invert=False)
+    vi, fi = _box_mesh(wall_x0, lx - wall_x1, wall_y0, ly - wall_y1, wall_z0, lz - wall_z1, invert=True)
+    v = np.vstack([vo, vi])
+    f = np.vstack([fo, fi + len(vo)])
+    return v, f
+
+
+def _frustum_die_mesh(
+    r_base: float,
+    r_top: float,
+    z_base: float = 0.0,
+    z_top: float = 8.0,
+    n_seg: int = 36,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward-oriented conical/cylindrical/flared frustum die with flat apical base."""
+    angles = np.linspace(0.0, 2.0 * np.pi, n_seg, endpoint=False)
+    bot_ring = np.column_stack([r_base * np.cos(angles), r_base * np.sin(angles), np.full(n_seg, z_base)])
+    top_ring = np.column_stack([r_top * np.cos(angles), r_top * np.sin(angles), np.full(n_seg, z_top)])
+    c_bot = np.array([[0.0, 0.0, z_base]], dtype=np.float64)
+    c_top = np.array([[0.0, 0.0, z_top]], dtype=np.float64)
+    v = np.vstack([bot_ring, top_ring, c_bot, c_top])
+    idx_c_bot = 2 * n_seg
+    idx_c_top = 2 * n_seg + 1
+    faces: List[Tuple[int, int, int]] = []
+    for i in range(n_seg):
+        ni = (i + 1) % n_seg
+        b0, b1 = i, ni
+        t0, t1 = n_seg + i, n_seg + ni
+        # Side quad (outward)
+        faces.append((b0, b1, t1))
+        faces.append((b0, t1, t0))
+        # Top cap (+z outward)
+        faces.append((idx_c_top, t0, t1))
+        # Bottom flat apical base (-z outward)
+        faces.append((idx_c_bot, b1, b0))
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+def _circle_loop(radius: float, z: float = 0.0, n_pts: int = 36) -> np.ndarray:
+    angles = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False)
+    return np.column_stack([radius * np.cos(angles), radius * np.sin(angles), np.full(n_pts, z)])
+
+
+def _rigid_1000mm(seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    rot = Rotation.random(random_state=seed).as_matrix()
+    t = rng.normal(size=3)
+    t = t / np.linalg.norm(t) * 1000.0
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rot
+    mat[:3, 3] = t
+    frames.assert_rigid(mat)
+    return mat
+
+
+def _apply_se3_pt(mat: np.ndarray, pt: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    out = frames.apply(mat, np.asarray(pt, dtype=np.float64).reshape(1, 3))[0]
+    return (float(out[0]), float(out[1]), float(out[2]))
+
+
+class _BenignSubStr(str):
+    pass
+
+
+class _EvilStr(str):
+    def __new__(cls, base: str, rendered: str) -> "_EvilStr":
+        obj = super().__new__(cls, base)
+        obj._rendered = rendered
+        return obj
+
+    def __str__(self) -> str:
+        return self._rendered
+
+
+def _assert_all_plain_strings(obj: Any) -> None:
+    if isinstance(obj, str):
+        assert type(obj) is str
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            assert type(k) is str
+            _assert_all_plain_strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _assert_all_plain_strings(item)
+
+
+def _find_demo_bundles_dir() -> Optional[Path]:
+    env_dir = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR", "").strip()
+    candidates = []
+    if env_dir:
+        candidates.append(Path(env_dir).expanduser())
+    candidates.append(_REPO_ROOT / "outputs" / "demo_bundles")
+    candidates.append(_REPO_ROOT.parent.parent / "implantvn" / "outputs" / "demo_bundles")
+    for cand in candidates:
+        if (cand / "real_lower" / "manifest.json").is_file() and (cand / "real_upper" / "manifest.json").is_file():
+            return cand
+    return None
+
+
+def _graph_snapshot(gate: WorkflowGate) -> Any:
+    return (
+        {k: (v.state, v.version) for k, v in gate.graph.a.items()},
+        deepcopy(gate.graph.log),
+    )
+
+
+def _default_pass_print_qc() -> HollowPrintReadinessQC:
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0)
+    return evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (20.0, 15.0, 0.0), 2.0),),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(
+            ArticulatorMountSpec("M1", (8.0, 15.0, 0.0), 3.0),
+            ArticulatorMountSpec("M2", (32.0, 15.0, 0.0), 3.0),
+        ),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+
+
+def _default_pass_die_qc() -> IsolatedDieInsertionQC:
+    v, f = _frustum_die_mesh(r_base=5.0, r_top=3.5, z_base=0.0, z_top=8.0, n_seg=36)
+    loop = _circle_loop(5.0, z=0.0, n_pts=36)
+    return evaluate_isolated_die_insertion_qc(
+        v,
+        f,
+        draw_axis_lps=(0.0, 0.0, 1.0),
+        margin_loop_lps=loop,
+        max_undercut_area_fraction=0.02,
+        max_margin_turn_deg=25.0,
+    )
+
+
+# ===========================================================================
+# 1. ivn/print_model.py — Hollow Print Readiness, Drain Vents & Mounts
+# ===========================================================================
+
+
+def test_01_hollow_box_with_valid_drain_and_mounts_pass() -> None:
+    qc = _default_pass_print_qc()
+    assert type(qc) is HollowPrintReadinessQC
+    assert qc.overall_status == "PASS"
+    assert qc.failed_checks == ()
+    assert qc.base_face_count == 2
+    assert qc.base_contact_area_mm2 == pytest.approx(1200.0, abs=1e-9)
+    assert qc.base_planarity_error_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc.measured_min_wall_thickness_mm == pytest.approx(2.0, abs=1e-9)
+    assert qc.valid_drain_hole_count == 1
+    assert qc.drain_mount_overlap_count == 0
+    assert qc.mount_overlap_pair_count == 0
+    assert qc.min_mount_pair_clearance_mm == pytest.approx(18.0, abs=1e-9)
+    assert qc.min_mount_edge_margin_measured_mm == pytest.approx(5.0, abs=1e-9)
+    assert qc.status == "ESTIMATED"
+    assert qc.review_status == "draft_ai"
+    assert qc.requires_doctor_confirmation is True
+
+
+def test_02_hollow_box_without_drain_vent_fails_suction_cup() -> None:
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0)
+    qc = evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert qc.overall_status == "FAIL"
+    assert qc.suction_cup_relief_ok is False
+    assert qc.valid_drain_hole_count == 0
+    assert qc.failed_checks == ("suction_cup_relief",)
+
+
+def test_03_solid_model_without_drain_vent_passes_when_is_hollow_false() -> None:
+    v, f = _box_mesh(0.0, 40.0, 0.0, 30.0, 0.0, 20.0)
+    qc = evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=2.0,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=False,
+    )
+    assert qc.overall_status == "PASS"
+    assert qc.measured_min_wall_thickness_mm == pytest.approx(20.0, abs=1e-9)
+    assert qc.suction_cup_relief_ok is True
+
+
+def test_04_hollow_box_thin_wall_fails() -> None:
+    # Make one wall (x0) thin at 0.8 mm while others remain 2.5 mm
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0, wall_x0=0.8, wall_x1=2.5, wall_y0=2.5, wall_y1=2.5, wall_z0=2.5, wall_z1=2.5)
+    qc = evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=({"hole_id": "D1", "center_lps": (20.0, 15.0, 0.0), "radius_mm": 2.0},),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert qc.measured_min_wall_thickness_mm == pytest.approx(0.8, abs=1e-9)
+    assert qc.wall_thickness_ok is False
+    assert qc.overall_status == "FAIL"
+    assert qc.failed_checks == ("wall_thickness",)
+
+
+@pytest.mark.parametrize(
+    "bad_drain",
+    [
+        DrainHoleSpec("D_SMALL", (20.0, 15.0, 0.0), 0.8),
+        DrainHoleSpec("D_OUT", (120.0, 15.0, 0.0), 2.5),
+        DrainHoleSpec("D_HIGH", (20.0, 15.0, 19.5), 2.5),
+        DrainHoleSpec("D_BELOW", (20.0, 15.0, -3.0), 2.5),
+    ],
+)
+def test_05_undersized_and_floating_drain_holes_fail_suction_cup(bad_drain: DrainHoleSpec) -> None:
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0)
+    qc = evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(bad_drain,),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert qc.valid_drain_hole_count == 0
+    assert qc.suction_cup_relief_ok is False
+    assert qc.overall_status == "FAIL"
+
+
+def test_06_drain_hole_intersecting_articulator_mount_fails() -> None:
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0)
+    # D1 intersects M1; even with a second valid drain D2, mount intersection still fails suction_cup_relief
+    qc = evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(
+            DrainHoleSpec("D1", (10.0, 15.0, 0.0), 2.0),
+            DrainHoleSpec("D2", (20.0, 15.0, 0.0), 2.0),
+        ),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(ArticulatorMountSpec("M1", (8.0, 15.0, 0.0), 3.0),),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert qc.drain_mount_overlap_count == 1
+    assert qc.valid_drain_hole_count == 1
+    assert qc.suction_cup_relief_ok is False
+    assert qc.overall_status == "FAIL"
+    assert "suction_cup_relief" in qc.failed_checks
+
+
+def test_07_warped_base_planarity_fail_and_small_base_contact_area_fail() -> None:
+    # (a) Warped base: lift one bottom vertex by 0.5 mm (> tol 0.1 mm)
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0)
+    v_warp = v.copy()
+    v_warp[0, 2] = 0.5
+    qc_warp = evaluate_hollow_print_readiness(
+        v_warp,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.0,
+        min_base_contact_area_mm2=200.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (20.0, 15.0, 0.0), 2.0),),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert qc_warp.base_planarity_error_mm == pytest.approx(0.5, abs=1e-9)
+    assert qc_warp.base_planarity_ok is False
+    assert qc_warp.overall_status == "FAIL"
+    assert "base_planarity" in qc_warp.failed_checks
+
+    # (b) Small base area: 12 x 10 = 120 mm^2 < min 250 mm^2
+    v_sm, f_sm = _hollow_box_mesh(12.0, 10.0, 10.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0)
+    qc_sm = evaluate_hollow_print_readiness(
+        v_sm,
+        f_sm,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=250.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (6.0, 5.0, 0.0), 1.5),),
+        min_drain_radius_mm=1.0,
+        articulator_mounts=(),
+        min_mount_edge_margin_mm=1.0,
+        is_hollow=True,
+    )
+    assert qc_sm.base_contact_area_mm2 == pytest.approx(120.0, abs=1e-9)
+    assert qc_sm.base_contact_area_ok is False
+    assert qc_sm.overall_status == "FAIL"
+    assert qc_sm.failed_checks == ("base_contact_area",)
+
+
+def test_08_articulator_mount_pairwise_overlap_edge_margin_and_off_base_fail() -> None:
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0)
+    # (a) Overlapping mount pair (dist 5.0 <= 3.0 + 3.0)
+    qc_ov = evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (30.0, 15.0, 0.0), 2.0),),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(
+            ArticulatorMountSpec("M1", (10.0, 15.0, 0.0), 3.0),
+            ArticulatorMountSpec("M2", (15.0, 15.0, 0.0), 3.0),
+        ),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert qc_ov.mount_overlap_pair_count == 1
+    assert qc_ov.min_mount_pair_clearance_mm == pytest.approx(-1.0, abs=1e-9)
+    assert qc_ov.mount_pairwise_non_overlap_ok is False
+    assert qc_ov.overall_status == "FAIL"
+    assert "mount_pairwise_non_overlap" in qc_ov.failed_checks
+
+    # (b) Mount too close to edge (center x=4.0, r=3.0 => edge margin 1.0 < 2.0)
+    qc_edge = evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (20.0, 15.0, 0.0), 2.0),),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(ArticulatorMountSpec("M1", (4.0, 15.0, 0.0), 3.0),),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert qc_edge.min_mount_edge_margin_measured_mm == pytest.approx(1.0, abs=1e-9)
+    assert qc_edge.mount_edge_margin_ok is False
+    assert "mount_edge_margin" in qc_edge.failed_checks
+
+    # (c) Mount floating vertically off base (z=5.0 > tol=0.1)
+    qc_z = evaluate_hollow_print_readiness(
+        v,
+        f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (20.0, 15.0, 0.0), 2.0),),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(ArticulatorMountSpec("M1", (10.0, 15.0, 5.0), 3.0),),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert qc_z.mount_all_on_base is False
+    assert qc_z.mount_edge_margin_ok is False
+
+
+def test_09_hollow_print_model_integration_with_physical_drain_cutout() -> None:
+    xs = np.linspace(-8.0, 8.0, 9)
+    ys = np.linspace(-6.0, 6.0, 7)
+    xx, yy = np.meshgrid(xs, ys, indexing="ij")
+    zz = np.full_like(xx, 4.0)
+    v = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+    nx, ny = len(xs), len(ys)
+    tris = []
+    for i in range(nx - 1):
+        for j in range(ny - 1):
+            a = i * ny + j
+            b = (i + 1) * ny + j
+            c = (i + 1) * ny + j + 1
+            d = i * ny + j + 1
+            tris.append((a, b, c))
+            tris.append((a, c, d))
+    f = np.asarray(tris, dtype=np.int64)
+    hm = pm.hollow_print_model(v, f, wall_mm=2.0, base_offset_mm=6.5, up_lps=[0.0, 0.0, 1.0])
+    zmin = float(hm.vertices_lps[:, 2].min())
+    cx, cy = float(hm.vertices_lps[:, 0].mean()), float(hm.vertices_lps[:, 1].mean())
+    qc = evaluate_hollow_print_readiness(
+        hm.vertices_lps,
+        hm.faces,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(cx, cy, zmin),
+        min_wall_thickness_mm=1.0,
+        min_base_contact_area_mm2=80.0,
+        max_base_planarity_tol_mm=0.30,
+        drain_holes=(DrainHoleSpec("D1", (cx, cy, zmin), hm.drain_radius_mm),),
+        min_drain_radius_mm=0.5,
+        articulator_mounts=(
+            ArticulatorMountSpec("M1", (cx - 5.5, cy, zmin), 1.0),
+            ArticulatorMountSpec("M2", (cx + 5.5, cy, zmin), 1.0),
+        ),
+        min_mount_edge_margin_mm=0.5,
+        is_hollow=True,
+    )
+    assert qc.overall_status == "PASS"
+    assert qc.base_planarity_error_mm <= 0.30
+    assert qc.valid_drain_hole_count == 1
+    assert qc.measured_min_wall_thickness_mm >= 1.0
+
+
+def test_10_print_readiness_se3_1000mm_invariance() -> None:
+    v0, f0 = _hollow_box_mesh(40.0, 30.0, 20.0, 2.0, 2.5, 2.5, 2.5, 2.0, 2.5)
+    base_pt0 = (0.0, 0.0, 0.0)
+    normal0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    d0 = DrainHoleSpec("D1", (20.0, 15.0, 0.0), 2.0)
+    m1_0 = ArticulatorMountSpec("M1", (8.0, 15.0, 0.0), 3.0)
+    m2_0 = ArticulatorMountSpec("M2", (32.0, 15.0, 0.0), 3.0)
+
+    ref = evaluate_hollow_print_readiness(
+        v0,
+        f0,
+        build_plate_normal_lps=normal0,
+        base_plane_point_lps=base_pt0,
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(d0,),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(m1_0, m2_0),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert ref.overall_status == "PASS"
+
+    for seed in (901, 902, 903, 904, 905, 906):
+        mat = _rigid_1000mm(seed)
+        v_t = frames.apply(mat, v0)
+        n_t = mat[:3, :3] @ normal0
+        bp_t = _apply_se3_pt(mat, base_pt0)
+        d_t = DrainHoleSpec("D1", _apply_se3_pt(mat, d0.center_lps), d0.radius_mm)
+        m1_t = ArticulatorMountSpec("M1", _apply_se3_pt(mat, m1_0.center_lps), m1_0.radius_mm)
+        m2_t = ArticulatorMountSpec("M2", _apply_se3_pt(mat, m2_0.center_lps), m2_0.radius_mm)
+        got = evaluate_hollow_print_readiness(
+            v_t,
+            f0,
+            build_plate_normal_lps=n_t,
+            base_plane_point_lps=bp_t,
+            min_wall_thickness_mm=1.5,
+            min_base_contact_area_mm2=800.0,
+            max_base_planarity_tol_mm=0.1,
+            drain_holes=(d_t,),
+            min_drain_radius_mm=1.5,
+            articulator_mounts=(m1_t, m2_t),
+            min_mount_edge_margin_mm=2.0,
+            is_hollow=True,
+        )
+        assert got.overall_status == ref.overall_status
+        assert got.base_face_count == ref.base_face_count
+        assert got.base_contact_area_mm2 == pytest.approx(ref.base_contact_area_mm2, abs=1e-10)
+        assert got.base_planarity_error_mm == pytest.approx(ref.base_planarity_error_mm, abs=1e-11)
+        assert got.measured_min_wall_thickness_mm == pytest.approx(ref.measured_min_wall_thickness_mm, abs=1e-11)
+        assert got.min_mount_pair_clearance_mm == pytest.approx(ref.min_mount_pair_clearance_mm, abs=1e-11)
+        assert got.min_mount_edge_margin_measured_mm == pytest.approx(ref.min_mount_edge_margin_measured_mm, abs=1e-11)
+
+
+@pytest.mark.parametrize(
+    "bad_scalar",
+    [True, False, np.bool_(True), np.bool_(False), float("nan"), float("inf"), float("-inf"), 10**400, 1e200, -1.0, "2.0", None],
+)
+def test_11_print_readiness_rejects_bad_scalars_and_userlist_deque_bools(bad_scalar: Any) -> None:
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0)
+    kwargs: Dict[str, Any] = {
+        "build_plate_normal_lps": (0.0, 0.0, 1.0),
+        "base_plane_point_lps": (0.0, 0.0, 0.0),
+        "min_wall_thickness_mm": 1.5,
+        "min_base_contact_area_mm2": 800.0,
+        "max_base_planarity_tol_mm": 0.1,
+        "drain_holes": (DrainHoleSpec("D1", (20.0, 15.0, 0.0), 2.0),),
+        "min_drain_radius_mm": 1.5,
+        "articulator_mounts": (),
+        "min_mount_edge_margin_mm": 2.0,
+        "is_hollow": True,
+    }
+    for key in (
+        "min_wall_thickness_mm",
+        "min_base_contact_area_mm2",
+        "max_base_planarity_tol_mm",
+        "min_drain_radius_mm",
+        "min_mount_edge_margin_mm",
+    ):
+        bad_kw = dict(kwargs, **{key: bad_scalar})
+        with pytest.raises(PrintModelError):
+            evaluate_hollow_print_readiness(v, f, **bad_kw)
+
+    # UserList / deque bools & 10**400 in vectors, vertices, faces, specs
+    v_bool_nested = UserList([deque([True, 0.0, 0.0]) if i == 0 else deque(row.tolist()) for i, row in enumerate(v)])
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v_bool_nested, f, **kwargs)
+
+    f_bool_nested = UserList([deque([0, 1, np.bool_(True)]) if i == 0 else deque(row.tolist()) for i, row in enumerate(f)])
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f_bool_nested, **kwargs)
+
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f, **dict(kwargs, build_plate_normal_lps=UserList([0.0, 0.0, True])))
+
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f, **dict(kwargs, base_plane_point_lps=deque([10**400, 0.0, 0.0])))
+
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f, **dict(kwargs, is_hollow=1))  # type: ignore[arg-type]
+
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v.astype(str), f, **kwargs)
+
+
+def test_12_print_readiness_rejects_degenerate_open_inverted_duplicate_ids_and_over_cap() -> None:
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0)
+    base_kw: Dict[str, Any] = {
+        "build_plate_normal_lps": (0.0, 0.0, 1.0),
+        "base_plane_point_lps": (0.0, 0.0, 0.0),
+        "min_wall_thickness_mm": 1.5,
+        "min_base_contact_area_mm2": 800.0,
+        "max_base_planarity_tol_mm": 0.1,
+        "drain_holes": (DrainHoleSpec("D1", (20.0, 15.0, 0.0), 2.0),),
+        "min_drain_radius_mm": 1.5,
+        "articulator_mounts": (),
+        "min_mount_edge_margin_mm": 2.0,
+        "is_hollow": True,
+    }
+    # Empty mesh
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(np.empty((0, 3)), np.empty((0, 3), dtype=np.int64), **base_kw)
+    # Open mesh (drop one face)
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f[1:], **base_kw)
+    # Inverted mesh (negative signed volume)
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f[:, [0, 2, 1]], **base_kw)
+    # Duplicate mount IDs
+    m_dup = (
+        ArticulatorMountSpec("M1", (8.0, 15.0, 0.0), 2.0),
+        ArticulatorMountSpec("M1", (32.0, 15.0, 0.0), 2.0),
+    )
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f, **dict(base_kw, articulator_mounts=m_dup))
+    # Duplicate drain IDs
+    d_dup = (
+        DrainHoleSpec("D1", (15.0, 15.0, 0.0), 2.0),
+        DrainHoleSpec("D1", (25.0, 15.0, 0.0), 2.0),
+    )
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f, **dict(base_kw, drain_holes=d_dup))
+    # Over-cap (> 1024) and infinite generator capped safely
+    inf_mounts = (ArticulatorMountSpec(f"M{i}", (10.0, 15.0, 0.0), 1.0) for i in itertools.count())
+    with pytest.raises(PrintModelError):
+        evaluate_hollow_print_readiness(v, f, **dict(base_kw, articulator_mounts=inf_mounts))
+
+
+def test_13_print_readiness_mandatory_thresholds_zero_hardcoded_defaults() -> None:
+    sig = inspect.signature(evaluate_hollow_print_readiness)
+    for param_name in (
+        "build_plate_normal_lps",
+        "base_plane_point_lps",
+        "min_wall_thickness_mm",
+        "min_base_contact_area_mm2",
+        "max_base_planarity_tol_mm",
+        "min_drain_radius_mm",
+        "min_mount_edge_margin_mm",
+    ):
+        assert sig.parameters[param_name].default is inspect.Parameter.empty
+
+
+@pytest.mark.parametrize(
+    ("bad_id", "secret"),
+    [
+        ("PatientName: Alice", "Alice"),
+        ("Bệnh nhân: Trần Văn B", "Trần"),
+        ("MRN: 88991", "88991"),
+        ("PATIENT_01", "PATIENT_01"),
+        ("0912345678", "0912345678"),
+        ("/" + "Users/alice/m.stl", "alice"),
+        ("C:" + "\\Patients\\Alice\\m.stl", "Alice"),
+        ("~" + "/Desktop/m.stl", "Desktop"),
+        ("file:" + "///tmp/secret.stl", "secret"),
+        ("\\\\nas\\share\\secret.stl", "secret"),
+        ("lower_id", "lower_id"),
+        ("A" * 17, "A" * 17),
+        ("M1\n", ""),
+        ("NAN", ""),
+        ("HOUNSFIELD", "HOUNSFIELD"),
+        (_EvilStr("M1", "PatientName: Alice"), "Alice"),
+        (_BenignSubStr("M1"), ""),
+    ],
+)
+def test_14_mount_and_drain_ids_strict_regex_phi_and_evil_str_zero_echo(bad_id: Any, secret: str) -> None:
+    with pytest.raises(PrintModelError) as exc_m:
+        ArticulatorMountSpec(bad_id, (10.0, 10.0, 0.0), 2.0)
+    if secret:
+        assert secret not in str(exc_m.value)
+
+    with pytest.raises(PrintModelError) as exc_d:
+        DrainHoleSpec(bad_id, (10.0, 10.0, 0.0), 2.0)
+    if secret:
+        assert secret not in str(exc_d.value)
+
+
+def test_15_hollow_print_qc_forged_subclass_and_setattr_tampering_rejected() -> None:
+    qc = _default_pass_print_qc()
+
+    # Subclass rejected
+    class _ForgedQC(HollowPrintReadinessQC):
+        def __post_init__(self) -> None:
+            pass
+
+        def validate(self) -> None:
+            pass
+
+    forged = _ForgedQC(**qc.__dict__)
+    with pytest.raises(PrintModelError):
+        HollowPrintReadinessQC.validate(forged)
+
+    # Extra attribute / shadowed validate rejected
+    qc_extra = _default_pass_print_qc()
+    object.__setattr__(qc_extra, "validate", lambda: None)
+    with pytest.raises(PrintModelError):
+        HollowPrintReadinessQC.validate(qc_extra)
+
+    # Flipping governance or wall check rejected
+    qc_tamper = _default_pass_print_qc()
+    object.__setattr__(qc_tamper, "review_status", "approved")
+    with pytest.raises(PrintModelError):
+        HollowPrintReadinessQC.validate(qc_tamper)
+
+    qc_wall = _default_pass_print_qc()
+    object.__setattr__(qc_wall, "measured_min_wall_thickness_mm", 0.5)
+    with pytest.raises(PrintModelError):
+        HollowPrintReadinessQC.validate(qc_wall)
+
+
+# ===========================================================================
+# 2. ivn/tooth_isolate.py — Isolated Die Insertion & Margin Smoothness QC
+# ===========================================================================
+
+
+def test_16_conical_undercut_free_die_passes() -> None:
+    qc = _default_pass_die_qc()
+    assert type(qc) is IsolatedDieInsertionQC
+    assert qc.overall_status == "PASS"
+    assert qc.failed_checks == ()
+    assert qc.undercut_face_count == 0
+    assert qc.undercut_area_mm2 == 0.0
+    assert qc.undercut_area_fraction == 0.0
+    assert qc.undercut_ok is True
+    assert qc.margin_smoothness_ok is True
+    assert qc.max_margin_turn_deg_measured == pytest.approx(10.0, abs=1e-9)
+    assert qc.mean_margin_turn_deg_measured == pytest.approx(10.0, abs=1e-9)
+    assert qc.status == "ESTIMATED"
+    assert qc.review_status == "draft_ai"
+    assert qc.requires_doctor_confirmation is True
+
+
+def test_17_vertical_cylinder_die_passes_zero_undercut() -> None:
+    v, f = _frustum_die_mesh(r_base=5.0, r_top=5.0, z_base=0.0, z_top=8.0, n_seg=36)
+    loop = _circle_loop(5.0, z=0.0, n_pts=36)
+    qc = evaluate_isolated_die_insertion_qc(
+        v,
+        f,
+        draw_axis_lps=(0.0, 0.0, 1.0),
+        margin_loop_lps=loop,
+        max_undercut_area_fraction=0.0,
+        max_margin_turn_deg=15.0,
+    )
+    assert qc.undercut_face_count == 0
+    assert qc.undercut_area_fraction == 0.0
+    assert qc.overall_status == "PASS"
+
+
+def test_18_flared_undercut_die_fails_with_exact_analytic_fraction() -> None:
+    r_base, r_top, h, n_seg = 4.0, 6.0, 8.0, 48
+    v, f = _frustum_die_mesh(r_base=r_base, r_top=r_top, z_base=0.0, z_top=h, n_seg=n_seg)
+    loop = _circle_loop(r_base, z=0.0, n_pts=48)
+    qc = evaluate_isolated_die_insertion_qc(
+        v,
+        f,
+        draw_axis_lps=(0.0, 0.0, 1.0),
+        margin_loop_lps=loop,
+        max_undercut_area_fraction=0.05,
+        max_margin_turn_deg=20.0,
+    )
+    # Exact polygonal frustum side area vs top cap area
+    dtheta = 2.0 * math.pi / n_seg
+    # Each side trapezoid has parallel chord bases 2*r*sin(dtheta/2) and slant height sqrt((dr*cos(dtheta/2))^2 + h^2)
+    b_bot = 2.0 * r_base * math.sin(dtheta / 2.0)
+    b_top = 2.0 * r_top * math.sin(dtheta / 2.0)
+    dr_ap = (r_top - r_base) * math.cos(dtheta / 2.0)
+    slant = math.hypot(dr_ap, h)
+    expected_side = n_seg * 0.5 * (b_bot + b_top) * slant
+    expected_top = n_seg * 0.5 * r_top * r_top * math.sin(dtheta)
+    expected_frac = expected_side / (expected_side + expected_top)
+
+    assert qc.undercut_area_fraction == pytest.approx(expected_frac, abs=1e-10)
+    assert qc.undercut_ok is False
+    assert qc.margin_smoothness_ok is True
+    assert qc.overall_status == "FAIL"
+    assert qc.failed_checks == ("undercut",)
+
+
+def test_19_mushroom_overhang_above_margin_caught_while_apical_base_excluded() -> None:
+    # Build a 2-tier mushroom: narrow stem [z=-3..4, r=3] + wider cap [z=4..8, r=5]
+    # Flat apical base at z=-3 is EXCLUDED; undercut underside of cap at z=4 is CAUGHT!
+    n_seg = 24
+    ang = np.linspace(0.0, 2.0 * np.pi, n_seg, endpoint=False)
+    ca, sa = np.cos(ang), np.sin(ang)
+    r0 = np.column_stack([3.0 * ca, 3.0 * sa, np.full(n_seg, -3.0)])  # apical base
+    r1 = np.column_stack([3.0 * ca, 3.0 * sa, np.full(n_seg, 4.0)])   # neck top
+    r2 = np.column_stack([5.0 * ca, 5.0 * sa, np.full(n_seg, 4.0)])   # overhang rim
+    r3 = np.column_stack([4.5 * ca, 4.5 * sa, np.full(n_seg, 8.0)])   # occlusal rim
+    c_bot = np.array([[0.0, 0.0, -3.0]])
+    c_top = np.array([[0.0, 0.0, 8.0]])
+    v = np.vstack([r0, r1, r2, r3, c_bot, c_top])
+    ib, it = 4 * n_seg, 4 * n_seg + 1
+    faces = []
+    for i in range(n_seg):
+        ni = (i + 1) % n_seg
+        # Apical base (-z)
+        faces.append((ib, ni, i))
+        # Stem side
+        faces.append((i, ni, n_seg + ni))
+        faces.append((i, n_seg + ni, n_seg + i))
+        # Flat undercut shelf at z=4 (-z outward!)
+        faces.append((n_seg + i, n_seg + ni, 2 * n_seg + ni))
+        faces.append((n_seg + i, 2 * n_seg + ni, 2 * n_seg + i))
+        # Cap tapered side
+        faces.append((2 * n_seg + i, 2 * n_seg + ni, 3 * n_seg + ni))
+        faces.append((2 * n_seg + i, 3 * n_seg + ni, 3 * n_seg + i))
+        # Top occlusal cap (+z)
+        faces.append((it, 3 * n_seg + i, 3 * n_seg + ni))
+    f = np.asarray(faces, dtype=np.int64)
+    loop = _circle_loop(3.0, z=0.0, n_pts=24)
+
+    qc = evaluate_isolated_die_insertion_qc(
+        v,
+        f,
+        draw_axis_lps=(0.0, 0.0, 1.0),
+        margin_loop_lps=loop,
+        max_undercut_area_fraction=0.02,
+        max_margin_turn_deg=30.0,
+    )
+    assert qc.undercut_face_count == 2 * n_seg  # exact underside overhang shelf
+    assert qc.undercut_ok is False
+    assert qc.overall_status == "FAIL"
+
+
+def test_20_spiky_margin_loop_fails_smoothness() -> None:
+    v, f = _frustum_die_mesh(r_base=5.0, r_top=3.5, z_base=0.0, z_top=8.0, n_seg=36)
+    loop = _circle_loop(5.0, z=0.0, n_pts=36)
+    # Pull vertex 0 radially outward into a sharp non-self-intersecting spike
+    loop[0, 0] = 9.0
+    qc = evaluate_isolated_die_insertion_qc(
+        v,
+        f,
+        draw_axis_lps=(0.0, 0.0, 1.0),
+        margin_loop_lps=loop,
+        max_undercut_area_fraction=0.05,
+        max_margin_turn_deg=35.0,
+    )
+    assert qc.undercut_ok is True
+    assert qc.max_margin_turn_deg_measured > 90.0
+    assert qc.margin_smoothness_ok is False
+    assert qc.overall_status == "FAIL"
+    assert qc.failed_checks == ("margin_smoothness",)
+
+
+def test_21_self_intersecting_zero_edge_foldback_and_collinear_margin_loops_rejected() -> None:
+    v, f = _frustum_die_mesh(r_base=5.0, r_top=3.5, z_base=0.0, z_top=8.0, n_seg=24)
+    # Figure-8 self-intersecting loop
+    fig8 = np.array([[0.0, 0.0, 0.0], [5.0, 5.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0]])
+    # Zero-edge (duplicate consecutive vertex)
+    zero_edge = np.array([[5.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [-5.0, 0.0, 0.0]])
+    # Repeated closing point
+    dup_close = np.vstack([_circle_loop(5.0, z=0.0, n_pts=12), _circle_loop(5.0, z=0.0, n_pts=12)[:1]])
+    # Collinear zero-area loop
+    collinear = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0], [6.0, 0.0, 0.0]])
+    # Too few vertices
+    too_few = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+    # Over cap (> 1024 vertices)
+    over_cap = _circle_loop(5.0, z=0.0, n_pts=1025)
+    # 180-deg foldback spike along the same ray
+    foldback = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 5.0, 0.0]])
+
+    for bad_loop in (fig8, zero_edge, dup_close, collinear, too_few, over_cap, foldback):
+        with pytest.raises(ToothIsolationError):
+            evaluate_isolated_die_insertion_qc(
+                v,
+                f,
+                draw_axis_lps=(0.0, 0.0, 1.0),
+                margin_loop_lps=bad_loop,
+                max_undercut_area_fraction=0.05,
+                max_margin_turn_deg=35.0,
+            )
+
+
+def test_22_die_qc_se3_1000mm_invariance() -> None:
+    for r_base, r_top, exp_status in ((5.0, 3.5, "PASS"), (4.0, 6.0, "FAIL")):
+        v0, f0 = _frustum_die_mesh(r_base=r_base, r_top=r_top, z_base=0.0, z_top=8.0, n_seg=36)
+        loop0 = _circle_loop(r_base, z=0.0, n_pts=36)
+        axis0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        ref = evaluate_isolated_die_insertion_qc(
+            v0,
+            f0,
+            draw_axis_lps=axis0,
+            margin_loop_lps=loop0,
+            max_undercut_area_fraction=0.05,
+            max_margin_turn_deg=25.0,
+        )
+        assert ref.overall_status == exp_status
+        for seed in (911, 912, 913, 914, 915, 916):
+            mat = _rigid_1000mm(seed)
+            got = evaluate_isolated_die_insertion_qc(
+                frames.apply(mat, v0),
+                f0,
+                draw_axis_lps=mat[:3, :3] @ axis0,
+                margin_loop_lps=frames.apply(mat, loop0),
+                max_undercut_area_fraction=0.05,
+                max_margin_turn_deg=25.0,
+            )
+            assert got.overall_status == ref.overall_status
+            assert got.undercut_face_count == ref.undercut_face_count
+            assert got.undercut_area_fraction == pytest.approx(ref.undercut_area_fraction, abs=1e-11)
+            assert got.evaluated_surface_area_mm2 == pytest.approx(ref.evaluated_surface_area_mm2, abs=1e-10)
+            assert got.margin_length_mm == pytest.approx(ref.margin_length_mm, abs=1e-10)
+            assert got.max_margin_turn_deg_measured == pytest.approx(ref.max_margin_turn_deg_measured, abs=1e-10)
+            assert got.mean_margin_turn_deg_measured == pytest.approx(ref.mean_margin_turn_deg_measured, abs=1e-10)
+
+
+def test_23_die_qc_rejects_bool_userlist_deque_nan_inf_10_400_1e200() -> None:
+    v, f = _frustum_die_mesh(r_base=5.0, r_top=3.5, z_base=0.0, z_top=8.0, n_seg=16)
+    loop = _circle_loop(5.0, z=0.0, n_pts=16)
+
+    for bad_frac in (True, False, np.bool_(False), float("nan"), float("inf"), -0.01, 1.01, 10**400, 1e200):
+        with pytest.raises(ToothIsolationError):
+            evaluate_isolated_die_insertion_qc(
+                v, f, draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=loop,
+                max_undercut_area_fraction=bad_frac, max_margin_turn_deg=35.0,
+            )
+
+    for bad_turn in (True, False, np.bool_(True), float("nan"), float("inf"), 0.0, -5.0, 180.1, 10**400, 1e200):
+        with pytest.raises(ToothIsolationError):
+            evaluate_isolated_die_insertion_qc(
+                v, f, draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=loop,
+                max_undercut_area_fraction=0.05, max_margin_turn_deg=bad_turn,
+            )
+
+    # UserList/deque bool in loop, vertices, faces, draw_axis
+    loop_bool = UserList([deque([True, 0.0, 0.0]) if i == 0 else deque(row.tolist()) for i, row in enumerate(loop)])
+    with pytest.raises(ToothIsolationError):
+        evaluate_isolated_die_insertion_qc(
+            v, f, draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=loop_bool,
+            max_undercut_area_fraction=0.05, max_margin_turn_deg=35.0,
+        )
+    with pytest.raises(ToothIsolationError):
+        evaluate_isolated_die_insertion_qc(
+            v, f, draw_axis_lps=UserList([0.0, 0.0, np.bool_(True)]), margin_loop_lps=loop,
+            max_undercut_area_fraction=0.05, max_margin_turn_deg=35.0,
+        )
+    with pytest.raises(ToothIsolationError):
+        evaluate_isolated_die_insertion_qc(
+            v, f, draw_axis_lps=(0.0, 0.0, 0.0), margin_loop_lps=loop,
+            max_undercut_area_fraction=0.05, max_margin_turn_deg=35.0,
+        )
+    # Margin above entire die -> no faces above margin plane
+    with pytest.raises(ToothIsolationError):
+        evaluate_isolated_die_insertion_qc(
+            v, f, draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=_circle_loop(5.0, z=20.0, n_pts=16),
+            max_undercut_area_fraction=0.05, max_margin_turn_deg=35.0,
+        )
+    # Inverted mesh -> fail closed
+    with pytest.raises(ToothIsolationError):
+        evaluate_isolated_die_insertion_qc(
+            v, f[:, [0, 2, 1]], draw_axis_lps=(0.0, 0.0, 1.0), margin_loop_lps=loop,
+            max_undercut_area_fraction=0.05, max_margin_turn_deg=35.0,
+        )
+
+
+def test_24_die_qc_mandatory_thresholds_zero_hardcoded_defaults() -> None:
+    sig = inspect.signature(evaluate_isolated_die_insertion_qc)
+    for param_name in ("draw_axis_lps", "margin_loop_lps", "max_undercut_area_fraction", "max_margin_turn_deg"):
+        assert sig.parameters[param_name].default is inspect.Parameter.empty
+
+
+def test_25_isolated_die_qc_forged_subclass_and_setattr_tampering_rejected() -> None:
+    qc = _default_pass_die_qc()
+
+    class _ForgedDie(IsolatedDieInsertionQC):
+        def __post_init__(self) -> None:
+            pass
+
+        def validate(self) -> None:
+            pass
+
+    forged = _ForgedDie(**qc.__dict__)
+    with pytest.raises(ToothIsolationError):
+        IsolatedDieInsertionQC.validate(forged)
+
+    qc_shadow = _default_pass_die_qc()
+    object.__setattr__(qc_shadow, "validate", lambda: None)
+    with pytest.raises(ToothIsolationError):
+        IsolatedDieInsertionQC.validate(qc_shadow)
+
+    # Fenchel closed-curve lower bound catches forged 0.0 turn angle
+    qc_zero_turn = _default_pass_die_qc()
+    object.__setattr__(qc_zero_turn, "mean_margin_turn_deg_measured", 0.0)
+    object.__setattr__(qc_zero_turn, "max_margin_turn_deg_measured", 0.0)
+    with pytest.raises(ToothIsolationError):
+        IsolatedDieInsertionQC.validate(qc_zero_turn)
+
+    qc_gov = _default_pass_die_qc()
+    object.__setattr__(qc_gov, "requires_doctor_confirmation", False)
+    with pytest.raises(ToothIsolationError):
+        IsolatedDieInsertionQC.validate(qc_gov)
+
+
+# ===========================================================================
+# 3. mesh_io_step.py — print_model_and_die_qc_summary & Governance
+# ===========================================================================
+
+
+def test_26_summary_combined_pass_fail_single_and_empty_unknown() -> None:
+    p_pass = _default_pass_print_qc()
+    d_pass = _default_pass_die_qc()
+
+    v_box, f_box = _hollow_box_mesh(40.0, 30.0, 20.0)
+    p_fail = evaluate_hollow_print_readiness(
+        v_box, f_box,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    v_fl, f_fl = _frustum_die_mesh(r_base=4.0, r_top=6.0, z_base=0.0, z_top=8.0, n_seg=24)
+    d_fail = evaluate_isolated_die_insertion_qc(
+        v_fl, f_fl,
+        draw_axis_lps=(0.0, 0.0, 1.0),
+        margin_loop_lps=_circle_loop(4.0, z=0.0, n_pts=24),
+        max_undercut_area_fraction=0.05,
+        max_margin_turn_deg=25.0,
+    )
+
+    s_both = print_model_and_die_qc_summary(p_pass, d_pass, lab_code="LAB_VN-01")
+    assert s_both["overall_status"] == "PASS"
+    assert s_both["lab_code"] == "LAB_VN-01"
+    assert s_both["failed_checks"] == []
+    assert s_both["status"] == STATUS_ESTIMATED
+    assert s_both["review_status"] == "draft_ai"
+    assert s_both["requires_doctor_confirmation"] is True
+    assert s_both["phi_free"] is True
+    assert s_both["disclaimer"] == RESEARCH_LABEL
+    _assert_all_plain_strings(s_both)
+    assert json.loads(json.dumps(s_both, allow_nan=False, ensure_ascii=False)) == s_both
+
+    s_pf = print_model_and_die_qc_summary(p_fail, d_pass, lab_code="LAB-02")
+    assert s_pf["overall_status"] == "FAIL"
+    assert s_pf["failed_checks"] == ["print:suction_cup_relief"]
+
+    s_df = print_model_and_die_qc_summary(p_pass, d_fail)
+    assert s_df["overall_status"] == "FAIL"
+    assert s_df["lab_code"] is None
+    assert s_df["failed_checks"] == ["die:undercut"]
+
+    s_empty = print_model_and_die_qc_summary()
+    assert s_empty["overall_status"] == "UNKNOWN"
+    assert s_empty["print_readiness"] is None
+    assert s_empty["die_insertion"] is None
+    assert s_empty["review_status"] == "draft_ai"
+    assert s_empty["requires_doctor_confirmation"] is True
+    json.dumps(s_empty, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("bad_lab_code", "secret_tokens"),
+    [
+        ("PatientName: Nguyen Van A", ("Nguyen", "Van A")),
+        ("PatientID: PT-12345", ("PT-12345",)),
+        ("Bệnh nhân: Trần Văn B", ("Trần", "Văn B")),
+        ("Họ tên: Lê Thị C", ("Lê", "Thị C")),
+        ("MRN: 88991", ("88991",)),
+        ("PATIENT_01", ("PATIENT_01",)),
+        ("MRN_12345", ("MRN_12345",)),
+        ("0912345678", ("0912345678",)),
+        ("079091001234", ("079091001234",)),
+        ("/" + "Users/alice/patient.stl", ("alice", "patient")),
+        ("C:" + "\\Patients\\NguyenVanA\\model.stl", ("NguyenVanA", "Patients")),
+        ("~" + "/Desktop/NguyenVanA/model.stl", ("NguyenVanA", "Desktop")),
+        ("file:" + "///tmp/NguyenVanA/model.stl", ("NguyenVanA",)),
+        ("\\\\clinic-nas\\patients\\NguyenVanA\\m.stl", ("clinic-nas", "NguyenVanA")),
+        ("LAB/01-SECRET", ("01-SECRET",)),
+        ("LAB\\01-SECRET", ("01-SECRET",)),
+        ("lab_lowercase", ("lab_lowercase",)),
+        ("A" * 17, ("A" * 17,)),
+        ("", ()),
+        ("LAB01\n", ()),
+        ("850HU", ("850HU",)),
+        ("HOUNSFIELD", ("HOUNSFIELD",)),
+        ("NAN", ()),
+        ("TRUE", ()),
+        (_EvilStr("LAB01", "PatientName: Nguyen Van A"), ("Nguyen",)),
+        (_BenignSubStr("LAB01"), ()),
+        (12345, ("12345",)),
+    ],
+)
+def test_27_summary_lab_code_rejects_phi_paths_evil_str_with_zero_echo(
+    bad_lab_code: Any,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    p_pass = _default_pass_print_qc()
+    with pytest.raises((ModelBuilderQCError, MeshIOStepError, ValueError)) as exc_info:
+        print_model_and_die_qc_summary(p_pass, lab_code=bad_lab_code)
+    assert isinstance(exc_info.value, ModelBuilderQCError)
+    assert isinstance(exc_info.value, MeshIOStepError)
+    assert isinstance(exc_info.value, ValueError)
+    msg = str(exc_info.value)
+    for tok in secret_tokens:
+        assert tok not in msg
+
+
+def test_28_summary_rejects_forged_subclasses_and_non_dataclasses() -> None:
+    p_pass = _default_pass_print_qc()
+    d_pass = _default_pass_die_qc()
+
+    class _SubPrint(HollowPrintReadinessQC):
+        def __post_init__(self) -> None:
+            pass
+
+        def validate(self) -> None:
+            pass
+
+    class _SubDie(IsolatedDieInsertionQC):
+        def __post_init__(self) -> None:
+            pass
+
+        def validate(self) -> None:
+            pass
+
+    for bad_p in (_SubPrint(**p_pass.__dict__), dict(p_pass.__dict__), SimpleNamespace(**p_pass.__dict__), "PASS", 1):
+        with pytest.raises(ModelBuilderQCError):
+            print_model_and_die_qc_summary(print_qc=bad_p)
+
+    for bad_d in (_SubDie(**d_pass.__dict__), dict(d_pass.__dict__), SimpleNamespace(**d_pass.__dict__), "PASS", 1):
+        with pytest.raises(ModelBuilderQCError):
+            print_model_and_die_qc_summary(die_qc=bad_d)
+
+
+def test_29_summary_rejects_object_setattr_tampered_print_qc() -> None:
+    v, f = _hollow_box_mesh(40.0, 30.0, 20.0)
+    p_fail = evaluate_hollow_print_readiness(
+        v, f,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(
+            ArticulatorMountSpec("M1", (10.0, 15.0, 0.0), 3.0),
+            ArticulatorMountSpec("M2", (14.0, 15.0, 0.0), 3.0),
+        ),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert p_fail.overall_status == "FAIL"
+
+    # Attack 1: shadow validate & flip FAIL -> PASS
+    object.__setattr__(p_fail, "overall_status", "PASS")
+    object.__setattr__(p_fail, "failed_checks", ())
+    object.__setattr__(p_fail, "suction_cup_relief_ok", True)
+    object.__setattr__(p_fail, "mount_pairwise_non_overlap_ok", True)
+    object.__setattr__(p_fail, "validate", lambda: None)
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(print_qc=p_fail)
+
+    # Attack 2: tamper child mount radius inside valid print_qc so mounts now overlap
+    p_child = _default_pass_print_qc()
+    object.__setattr__(p_child.articulator_mounts[0], "radius_mm", 20.0)
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(print_qc=p_child)
+
+    # Attack 3: tamper child drain radius below min_drain_radius_mm
+    p_drain = _default_pass_print_qc()
+    object.__setattr__(p_drain.drain_holes[0], "radius_mm", 0.1)
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(print_qc=p_drain)
+
+    # Attack 4: inject extra attribute or NaN
+    p_extra = _default_pass_print_qc()
+    object.__setattr__(p_extra, "injected_flag", True)
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(print_qc=p_extra)
+
+    p_nan = _default_pass_print_qc()
+    object.__setattr__(p_nan, "measured_min_wall_thickness_mm", float("nan"))
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(print_qc=p_nan)
+
+
+def test_30_summary_rejects_object_setattr_tampered_die_qc() -> None:
+    v_fl, f_fl = _frustum_die_mesh(r_base=4.0, r_top=6.0, z_base=0.0, z_top=8.0, n_seg=24)
+    d_fail = evaluate_isolated_die_insertion_qc(
+        v_fl, f_fl,
+        draw_axis_lps=(0.0, 0.0, 1.0),
+        margin_loop_lps=_circle_loop(4.0, z=0.0, n_pts=24),
+        max_undercut_area_fraction=0.05,
+        max_margin_turn_deg=25.0,
+    )
+    assert d_fail.overall_status == "FAIL"
+
+    object.__setattr__(d_fail, "overall_status", "PASS")
+    object.__setattr__(d_fail, "failed_checks", ())
+    object.__setattr__(d_fail, "undercut_ok", True)
+    object.__setattr__(d_fail, "validate", lambda: None)
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(die_qc=d_fail)
+
+    d_frac = _default_pass_die_qc()
+    object.__setattr__(d_frac, "undercut_area_fraction", 0.5)
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(die_qc=d_frac)
+
+    d_extra = _default_pass_die_qc()
+    object.__setattr__(d_extra, "extra_attr", "bypass")
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(die_qc=d_extra)
+
+
+def test_31_review_graph_100_percent_immutable_across_all_summary_calls() -> None:
+    gate = WorkflowGate()
+    before = _graph_snapshot(gate)
+
+    p_pass = _default_pass_print_qc()
+    d_pass = _default_pass_die_qc()
+    out = print_model_and_die_qc_summary(p_pass, d_pass, lab_code="LAB-90")
+    assert out["overall_status"] == "PASS"
+    assert _graph_snapshot(gate) == before
+
+    # Failing and error paths must also leave ReviewGraph untouched
+    with pytest.raises(ModelBuilderQCError):
+        print_model_and_die_qc_summary(p_pass, d_pass, lab_code="PatientName: Alice")
+    assert _graph_snapshot(gate) == before
+    assert gate.can_export_report() is False
+
+
+def test_33_concave_u_arch_base_rejects_tongue_cutout_mount_and_accepts_arch_mounts() -> None:
+    # Build a closed L/U-shaped concave horseshoe prism via a clean 2D grid of solid cells in XY extruded to [0, 12]
+    # Grid cells (x in 0..4, y in 0..3) each 10x10 mm: U-shape occupies x=0 (left arm), x=4 (right arm), y=0 (anterior)
+    # Concave tongue void sits at x in [10, 40], y in [10, 40]!
+    solid_cells = set()
+    for ix in range(5):
+        solid_cells.add((ix, 0))  # anterior bridge y in [0, 10]
+    for iy in range(1, 4):
+        solid_cells.add((0, iy))  # left arm x in [0, 10]
+        solid_cells.add((4, iy))  # right arm x in [40, 50]
+
+    cell = 10.0
+    z0, z1 = 0.0, 12.0
+    vert_map: Dict[Tuple[int, int, int], int] = {}
+    verts: List[Tuple[float, float, float]] = []
+
+    def vid(ix: int, iy: int, iz: int) -> int:
+        key = (ix, iy, iz)
+        if key not in vert_map:
+            vert_map[key] = len(verts)
+            verts.append((ix * cell, iy * cell, z0 if iz == 0 else z1))
+        return vert_map[key]
+
+    faces: List[Tuple[int, int, int]] = []
+    for (ix, iy) in sorted(solid_cells):
+        # Bottom (-z)
+        b00, b10, b11, b01 = vid(ix, iy, 0), vid(ix + 1, iy, 0), vid(ix + 1, iy + 1, 0), vid(ix, iy + 1, 0)
+        t00, t10, t11, t01 = vid(ix, iy, 1), vid(ix + 1, iy, 1), vid(ix + 1, iy + 1, 1), vid(ix, iy + 1, 1)
+        faces.append((b00, b01, b11))
+        faces.append((b00, b11, b10))
+        # Top (+z)
+        faces.append((t00, t10, t11))
+        faces.append((t00, t11, t01))
+        # Side faces only where neighbor is empty
+        if (ix - 1, iy) not in solid_cells:
+            faces.append((b00, t00, t01))
+            faces.append((b00, t01, b01))
+        if (ix + 1, iy) not in solid_cells:
+            faces.append((b10, b11, t11))
+            faces.append((b10, t11, t10))
+        if (ix, iy - 1) not in solid_cells:
+            faces.append((b00, b10, t10))
+            faces.append((b00, t10, t00))
+        if (ix, iy + 1) not in solid_cells:
+            faces.append((b01, t01, t11))
+            faces.append((b01, t11, b11))
+
+    v_u = np.asarray(verts, dtype=np.float64)
+    f_u = np.asarray(faces, dtype=np.int64)
+
+    # Mounts cleanly inside left/right posterior heels -> PASS (base area = 11 cells * 100 = 1100 mm^2)
+    qc_ok = evaluate_hollow_print_readiness(
+        v_u,
+        f_u,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=2.0,
+        min_base_contact_area_mm2=1000.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (25.0, 5.0, 0.0), 2.0),),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(
+            ArticulatorMountSpec("M_L", (5.0, 25.0, 0.0), 2.0),
+            ArticulatorMountSpec("M_R", (45.0, 25.0, 0.0), 2.0),
+        ),
+        min_mount_edge_margin_mm=2.5,
+        is_hollow=True,
+    )
+    assert qc_ok.overall_status == "PASS"
+    assert qc_ok.base_contact_area_mm2 == pytest.approx(1100.0, abs=1e-9)
+    assert qc_ok.min_mount_edge_margin_measured_mm == pytest.approx(3.0, abs=1e-9)
+
+    # Mount placed inside concave tongue cutout (25, 25, 0) — inside convex hull, OUTSIDE actual horseshoe base -> FAIL!
+    qc_void = evaluate_hollow_print_readiness(
+        v_u,
+        f_u,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=(0.0, 0.0, 0.0),
+        min_wall_thickness_mm=2.0,
+        min_base_contact_area_mm2=1000.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (25.0, 5.0, 0.0), 2.0),),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(ArticulatorMountSpec("M_VOID", (25.0, 25.0, 0.0), 2.0),),
+        min_mount_edge_margin_mm=1.0,
+        is_hollow=True,
+    )
+    assert qc_void.mount_edge_margin_ok is False
+    assert qc_void.min_mount_edge_margin_measured_mm is not None
+    assert qc_void.min_mount_edge_margin_measured_mm < 0.0
+    assert qc_void.overall_status == "FAIL"
+
+
+# ===========================================================================
+# 4. Real Cases (real_lower & real_upper) Integration & SE(3) 1000 mm Smoke
+# ===========================================================================
+
+
+def _extract_real_tooth_seed_and_mask(bundle_dir: Path, jaw: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    bundle = load_real_bundle(bundle_dir)
+    seg = np.load(bundle_dir / "seg.npz")
+    key = "mask__lower_teeth" if jaw == "lower" else "mask__upper_teeth"
+    mask = np.asarray(seg[key], dtype=bool)
+    affine = np.asarray(bundle.volume_affine_lps, dtype=np.float64)
+    labeled, _ = ndi.label(mask)
+    slices = ndi.find_objects(labeled)
+    best_single = None
+    best_single_sz = 0
+    best_fused = None
+    best_fused_sz = 0
+    for cid, sl in enumerate(slices, start=1):
+        if sl is None:
+            continue
+        if any(s.start == 0 or s.stop == n for s, n in zip(sl, mask.shape)):
+            continue
+        sz = int(np.count_nonzero(labeled[sl] == cid))
+        if 200 <= sz <= 25000 and sz > best_single_sz:
+            best_single_sz = sz
+            best_single = (labeled == cid)
+        elif sz > 25000 and (best_fused is None or sz < best_fused_sz):
+            best_fused_sz = sz
+            best_fused = (labeled == cid)
+
+    if best_single is not None:
+        coords = np.argwhere(best_single)
+        kji = coords[len(coords) // 2]
+        seed_lps = frames.apply(affine, np.array([[float(kji[2]), float(kji[1]), float(kji[0])]]))[0]
+        return best_single, affine, seed_lps
+
+    assert best_fused is not None
+    coords = np.argwhere(best_fused)
+    pts_lps = frames.apply(affine, coords[:, ::-1].astype(np.float64))
+    center = pts_lps.mean(axis=0)
+    _, _, vh = np.linalg.svd(pts_lps - center, full_matrices=False)
+    order = np.argsort((pts_lps - center) @ vh[0])
+    i0 = order[int(0.10 * len(order))]
+    i1 = order[int(0.35 * len(order))]
+    seeds = np.vstack([pts_lps[i0], pts_lps[i1]])
+    return best_fused, affine, seeds
+
+
+@pytest.mark.parametrize(
+    ("case_key", "jaw", "fdi", "lab_code"),
+    [
+        ("real_lower", "lower", 46, "LAB-LOW90"),
+        ("real_upper", "upper", 16, "LAB-UPP90"),
+    ],
+)
+def test_32_real_lower_and_real_upper_die_and_print_qc_se3_smoke(
+    case_key: str,
+    jaw: str,
+    fdi: int,
+    lab_code: str,
+) -> None:
+    bundle_root = _find_demo_bundles_dir()
+    if bundle_root is None:
+        pytest.skip("real_lower/real_upper demo bundles not available")
+
+    case_dir = bundle_root / case_key
+    tooth_mask, affine, seed_lps = _extract_real_tooth_seed_and_mask(case_dir, jaw)
+    iso = ti.isolate_tooth(
+        labels=tooth_mask,
+        affine_lps_mm=affine,
+        seed_lps=seed_lps,
+        target_fdi=fdi,
+        jaw=jaw,
+    )
+    assert iso.n_components == 1
+    assert iso.euler_characteristic == 2
+
+    # Build a smooth closed cervical margin loop around the isolated tooth's neck/mid-axis in CBCT_LPS
+    axis = np.asarray(iso.axis_lps, dtype=np.float64)
+    axis = axis / np.linalg.norm(axis)
+    origin = np.asarray(iso.neck_lps if iso.neck_lps is not None else 0.5 * (iso.apex_lps + iso.crown_tip_lps), dtype=np.float64)
+    u_ax, v_ax = ti._plane_basis(axis)
+    rel = iso.vertices_lps - origin[None, :]
+    rad = float(np.percentile(np.hypot(rel @ u_ax, rel @ v_ax), 75.0))
+    angles = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False)
+    margin_loop = origin[None, :] + rad * (np.cos(angles)[:, None] * u_ax[None, :] + np.sin(angles)[:, None] * v_ax[None, :])
+
+    die_qc = evaluate_isolated_die_insertion_qc(
+        iso.vertices_lps,
+        iso.faces,
+        draw_axis_lps=axis,
+        margin_loop_lps=margin_loop,
+        max_undercut_area_fraction=0.60,
+        max_margin_turn_deg=25.0,
+    )
+    assert math.isfinite(die_qc.undercut_area_fraction)
+    assert 0.0 <= die_qc.undercut_area_fraction <= 1.0
+    assert die_qc.margin_smoothness_ok is True
+
+    # Verify SE(3) 1000 mm invariance on the real isolated tooth die
+    mat = _rigid_1000mm(932 if jaw == "lower" else 933)
+    die_qc_se3 = evaluate_isolated_die_insertion_qc(
+        frames.apply(mat, iso.vertices_lps),
+        iso.faces,
+        draw_axis_lps=mat[:3, :3] @ axis,
+        margin_loop_lps=frames.apply(mat, margin_loop),
+        max_undercut_area_fraction=0.60,
+        max_margin_turn_deg=25.0,
+    )
+    assert die_qc_se3.overall_status == die_qc.overall_status
+    assert die_qc_se3.undercut_area_fraction == pytest.approx(die_qc.undercut_area_fraction, abs=1e-10)
+    assert die_qc_se3.max_margin_turn_deg_measured == pytest.approx(die_qc.max_margin_turn_deg_measured, abs=1e-10)
+
+    # Also build a print-base box anchored in this real case's CBCT_LPS frame & verify combined summary
+    bundle = load_real_bundle(case_dir)
+    scan_mesh = bundle.meshes[0]
+    scan_center = np.median(scan_mesh.vertices_lps, axis=0)
+    v_box, f_box = _hollow_box_mesh(40.0, 30.0, 20.0)
+    v_box_lps = v_box + scan_center[None, :]
+    bp = (float(scan_center[0]), float(scan_center[1]), float(scan_center[2]))
+    print_qc = evaluate_hollow_print_readiness(
+        v_box_lps,
+        f_box,
+        build_plate_normal_lps=(0.0, 0.0, 1.0),
+        base_plane_point_lps=bp,
+        min_wall_thickness_mm=1.5,
+        min_base_contact_area_mm2=800.0,
+        max_base_planarity_tol_mm=0.1,
+        drain_holes=(DrainHoleSpec("D1", (bp[0] + 20.0, bp[1] + 15.0, bp[2]), 2.0),),
+        min_drain_radius_mm=1.5,
+        articulator_mounts=(
+            ArticulatorMountSpec("M1", (bp[0] + 8.0, bp[1] + 15.0, bp[2]), 3.0),
+            ArticulatorMountSpec("M2", (bp[0] + 32.0, bp[1] + 15.0, bp[2]), 3.0),
+        ),
+        min_mount_edge_margin_mm=2.0,
+        is_hollow=True,
+    )
+    assert print_qc.overall_status == "PASS"
+
+    gate = WorkflowGate()
+    before = _graph_snapshot(gate)
+    summary = print_model_and_die_qc_summary(print_qc, die_qc, lab_code=lab_code)
+    assert summary["lab_code"] == lab_code
+    assert summary["status"] == STATUS_ESTIMATED
+    assert summary["review_status"] == "draft_ai"
+    assert summary["requires_doctor_confirmation"] is True
+    assert summary["phi_free"] is True
+    assert _graph_snapshot(gate) == before
+    json.dumps(summary, allow_nan=False, ensure_ascii=False)

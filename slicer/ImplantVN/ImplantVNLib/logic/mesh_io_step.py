@@ -11,6 +11,8 @@ tự giao cho STL chặt, giữ nhãn ``ESTIMATED / RESEARCH ONLY`` và KHÔNG c
 """
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import warnings
@@ -72,6 +74,43 @@ _WINDOWS_RESERVED_STEMS = frozenset(
 
 class MeshIOStepError(RuntimeError):
     """Lỗi fail-closed khi nhập, xuất, kiểm QC hoặc đối chiếu roundtrip lưới."""
+
+
+class ModelBuilderQCError(MeshIOStepError, ValueError):
+    """Lỗi fail-closed cho báo cáo tổng hợp QC mẫu in rỗng & cùi rời (V2-90)."""
+
+
+_STRICT_LAB_CODE_RE = re.compile(r"\A[A-Z0-9_-]{1,16}\Z", re.ASCII)
+_LAB_CODE_PHI_DIGITS_RE = re.compile(r"\d{9,}", re.ASCII)
+_LAB_CODE_PHI_TOKEN_RE = re.compile(
+    r"(?:^|[_-])(?:PATIENT|BENH[_-]?NHAN|HO[_-]?TEN|MRN|CCCD|CMND|SDT|PHONE|EMAIL|SSN|DOB)(?:$|[_-]|[0-9])",
+    re.ASCII,
+)
+_LAB_CODE_FORBIDDEN_LITERALS = frozenset({"NAN", "INF", "INFINITY", "TRUE", "FALSE", "NONE", "NULL"})
+_LAB_CODE_F06_TOKEN_RE = re.compile(
+    r"(?:^|[_-])(?:HOUNSFIELD|MISCH|GRAY[_-]?VAL|GRAYVALUE|LEKHOLM|ZARB)(?:$|[_-]|[0-9])|\d+HU(?:$|[_-])",
+    re.ASCII,
+)
+
+
+def _validate_lab_code(lab_code: Optional[Any]) -> Optional[str]:
+    """Xác thực mã lab chặt chẽ ^[A-Z0-9_-]{1,16}$ (từ chối EvilStr/PHI/đường dẫn, 0 echo)."""
+    if lab_code is None:
+        return None
+    if type(lab_code) is not str:
+        raise ModelBuilderQCError("Mã lab (lab_code) phải là chuỗi str thuần hợp lệ.")
+    if _STRICT_LAB_CODE_RE.fullmatch(lab_code) is None:
+        raise ModelBuilderQCError(
+            "Mã lab (lab_code) không hợp lệ; chỉ chấp nhận ^[A-Z0-9_-]{1,16}$ và không chứa PHI hoặc đường dẫn."
+        )
+    if (
+        lab_code in _LAB_CODE_FORBIDDEN_LITERALS
+        or _LAB_CODE_PHI_DIGITS_RE.search(lab_code) is not None
+        or _LAB_CODE_PHI_TOKEN_RE.search(lab_code) is not None
+        or _LAB_CODE_F06_TOKEN_RE.search(lab_code) is not None
+    ):
+        raise ModelBuilderQCError("Mã lab (lab_code) bị từ chối bởi chính sách chống PHI/F06.")
+    return lab_code
 
 
 def sanitize_error_text(text: str) -> str:
@@ -1265,6 +1304,275 @@ class MeshIOStep:
         )
 
 
+def _verify_and_serialize_print_qc(print_qc: Any) -> Dict[str, Any]:
+    from ivn.print_model import (
+        ArticulatorMountSpec,
+        DrainHoleSpec,
+        HollowPrintReadinessQC,
+        PrintModelError,
+        _HOLLOW_PRINT_QC_FIELDS,
+        _base_planar_dist_3d,
+    )
+
+    if type(print_qc) is not HollowPrintReadinessQC:
+        raise ModelBuilderQCError("print_qc phải là thực thể chính xác HollowPrintReadinessQC (cấm lớp con/giả mạo).")
+    if set(print_qc.__dict__.keys()) != _HOLLOW_PRINT_QC_FIELDS:
+        raise ModelBuilderQCError("print_qc chứa thuộc tính lạ hoặc thiếu trường bắt buộc.")
+    try:
+        HollowPrintReadinessQC.validate(print_qc)
+    except PrintModelError as exc:
+        raise ModelBuilderQCError("print_qc không đạt kiểm tra tính toàn vẹn nội tại.") from exc
+
+    # Độc lập đối chiếu lại mọi mục con, khoảng cách hình học và trạng thái tổng hợp
+    n_hat = np.asarray(print_qc.build_plate_normal_lps, dtype=np.float64)
+    n_norm = float(np.linalg.norm(n_hat))
+    if not math.isfinite(n_norm) or abs(n_norm - 1.0) > 1e-6:
+        raise ModelBuilderQCError("Vector pháp tuyến bàn in trong print_qc không hợp lệ.")
+
+    mount_items: List[Dict[str, Any]] = []
+    seen_mids = set()
+    for ms in print_qc.articulator_mounts:
+        if type(ms) is not ArticulatorMountSpec:
+            raise ModelBuilderQCError("Phần tử articulator_mounts không đúng kiểu ArticulatorMountSpec.")
+        try:
+            ArticulatorMountSpec.validate(ms)
+        except PrintModelError as exc:
+            raise ModelBuilderQCError("Thông số khớp cắn articulator không hợp lệ.") from exc
+        mid = _validate_lab_code(ms.mount_id)
+        if mid is None or mid in seen_mids:
+            raise ModelBuilderQCError("Mã articulator_mount bị trùng hoặc không hợp lệ.")
+        seen_mids.add(mid)
+        mount_items.append(
+            {
+                "mount_id": mid,
+                "center_lps": [float(c) for c in ms.center_lps],
+                "radius_mm": float(ms.radius_mm),
+            }
+        )
+
+    drain_items: List[Dict[str, Any]] = []
+    seen_dids = set()
+    for dh in print_qc.drain_holes:
+        if type(dh) is not DrainHoleSpec:
+            raise ModelBuilderQCError("Phần tử drain_holes không đúng kiểu DrainHoleSpec.")
+        try:
+            DrainHoleSpec.validate(dh)
+        except PrintModelError as exc:
+            raise ModelBuilderQCError("Thông số lỗ thoát nhựa không hợp lệ.") from exc
+        did = _validate_lab_code(dh.hole_id)
+        if did is None or did in seen_dids:
+            raise ModelBuilderQCError("Mã lỗ thoát nhựa bị trùng hoặc không hợp lệ.")
+        seen_dids.add(did)
+        drain_items.append(
+            {
+                "hole_id": did,
+                "center_lps": [float(c) for c in dh.center_lps],
+                "radius_mm": float(dh.radius_mm),
+            }
+        )
+
+    # Đối chiếu chéo số cặp trùng khớp cắn & lỗ thoát chạm khớp cắn
+    re_mount_overlaps = 0
+    for i in range(len(print_qc.articulator_mounts)):
+        ma = print_qc.articulator_mounts[i]
+        for j in range(i + 1, len(print_qc.articulator_mounts)):
+            mb = print_qc.articulator_mounts[j]
+            if _base_planar_dist_3d(ma.center_lps, mb.center_lps, n_hat) <= (ma.radius_mm + mb.radius_mm):
+                re_mount_overlaps += 1
+    if re_mount_overlaps != print_qc.mount_overlap_pair_count:
+        raise ModelBuilderQCError("Số cặp khớp cắn trùng nhau không khớp dữ liệu con.")
+
+    re_dm_overlaps = 0
+    re_eligible_drains = 0
+    for dh in print_qc.drain_holes:
+        has_conflict = False
+        for ms in print_qc.articulator_mounts:
+            if _base_planar_dist_3d(dh.center_lps, ms.center_lps, n_hat) <= (dh.radius_mm + ms.radius_mm):
+                re_dm_overlaps += 1
+                has_conflict = True
+        if (not has_conflict) and (dh.radius_mm >= print_qc.min_drain_radius_mm):
+            re_eligible_drains += 1
+    if re_dm_overlaps != print_qc.drain_mount_overlap_count:
+        raise ModelBuilderQCError("Số lỗ thoát chạm khớp cắn không khớp dữ liệu con.")
+    if print_qc.valid_drain_hole_count > re_eligible_drains:
+        raise ModelBuilderQCError("Số lỗ thoát hợp lệ vượt quá số lỗ thoát đạt bán kính và không va chạm.")
+
+    # Đối chiếu chéo 6 cờ con và trạng thái tổng
+    checks = {
+        "base_planarity": (print_qc.base_face_count > 0)
+        and (print_qc.base_planarity_error_mm <= print_qc.max_base_planarity_tol_mm),
+        "base_contact_area": (print_qc.base_face_count > 0)
+        and (print_qc.base_contact_area_mm2 >= print_qc.min_base_contact_area_mm2),
+        "wall_thickness": print_qc.measured_min_wall_thickness_mm >= print_qc.min_wall_thickness_mm,
+        "suction_cup_relief": (
+            (print_qc.valid_drain_hole_count >= 1 and re_dm_overlaps == 0)
+            if print_qc.is_hollow
+            else (re_dm_overlaps == 0)
+        ),
+        "mount_pairwise_non_overlap": re_mount_overlaps == 0,
+        "mount_edge_margin": (
+            True
+            if len(mount_items) == 0
+            else (
+                print_qc.mount_all_on_base
+                and print_qc.min_mount_edge_margin_measured_mm is not None
+                and print_qc.min_mount_edge_margin_measured_mm >= print_qc.min_mount_edge_margin_mm
+            )
+        ),
+    }
+    expected_failed = [name for name, ok in checks.items() if not ok]
+    expected_overall = "PASS" if not expected_failed else "FAIL"
+    if list(print_qc.failed_checks) != expected_failed or print_qc.overall_status != expected_overall:
+        raise ModelBuilderQCError("Trạng thái tổng hợp của print_qc mâu thuẫn với các kiểm tra con.")
+    if (
+        print_qc.status != STATUS_ESTIMATED
+        or print_qc.review_status != "draft_ai"
+        or print_qc.requires_doctor_confirmation is not True
+    ):
+        raise ModelBuilderQCError("Cờ quản trị ESTIMATED/draft_ai của print_qc bị thay đổi trái phép.")
+
+    return {
+        "overall_status": expected_overall,
+        "failed_checks": expected_failed,
+        "is_hollow": bool(print_qc.is_hollow),
+        "base_face_count": int(print_qc.base_face_count),
+        "base_contact_area_mm2": float(print_qc.base_contact_area_mm2),
+        "min_base_contact_area_mm2": float(print_qc.min_base_contact_area_mm2),
+        "base_planarity_error_mm": float(print_qc.base_planarity_error_mm),
+        "max_base_planarity_tol_mm": float(print_qc.max_base_planarity_tol_mm),
+        "measured_min_wall_thickness_mm": float(print_qc.measured_min_wall_thickness_mm),
+        "min_wall_thickness_mm": float(print_qc.min_wall_thickness_mm),
+        "drain_hole_count": len(drain_items),
+        "valid_drain_hole_count": int(print_qc.valid_drain_hole_count),
+        "min_drain_radius_mm": float(print_qc.min_drain_radius_mm),
+        "drain_mount_overlap_count": int(re_dm_overlaps),
+        "articulator_mount_count": len(mount_items),
+        "mount_overlap_pair_count": int(re_mount_overlaps),
+        "min_mount_pair_clearance_mm": (
+            None if print_qc.min_mount_pair_clearance_mm is None else float(print_qc.min_mount_pair_clearance_mm)
+        ),
+        "min_mount_edge_margin_measured_mm": (
+            None
+            if print_qc.min_mount_edge_margin_measured_mm is None
+            else float(print_qc.min_mount_edge_margin_measured_mm)
+        ),
+        "min_mount_edge_margin_mm": float(print_qc.min_mount_edge_margin_mm),
+        "mount_all_on_base": bool(print_qc.mount_all_on_base),
+        "drain_holes": drain_items,
+        "articulator_mounts": mount_items,
+        "checks": checks,
+        "status": STATUS_ESTIMATED,
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+    }
+
+
+def _verify_and_serialize_die_qc(die_qc: Any) -> Dict[str, Any]:
+    from ivn.tooth_isolate import (
+        IsolatedDieInsertionQC,
+        ToothIsolationError,
+        _ISOLATED_DIE_QC_FIELDS,
+    )
+
+    if type(die_qc) is not IsolatedDieInsertionQC:
+        raise ModelBuilderQCError("die_qc phải là thực thể chính xác IsolatedDieInsertionQC (cấm lớp con/giả mạo).")
+    if set(die_qc.__dict__.keys()) != _ISOLATED_DIE_QC_FIELDS:
+        raise ModelBuilderQCError("die_qc chứa thuộc tính lạ hoặc thiếu trường bắt buộc.")
+    try:
+        IsolatedDieInsertionQC.validate(die_qc)
+    except ToothIsolationError as exc:
+        raise ModelBuilderQCError("die_qc không đạt kiểm tra tính toàn vẹn nội tại.") from exc
+
+    re_frac = die_qc.undercut_area_mm2 / die_qc.evaluated_surface_area_mm2
+    if not math.isfinite(re_frac) or abs(die_qc.undercut_area_fraction - re_frac) > 1e-12:
+        raise ModelBuilderQCError("Tỉ lệ diện tích undercut trong die_qc mâu thuẫn với diện tích đo được.")
+
+    checks = {
+        "undercut": re_frac <= die_qc.max_undercut_area_fraction,
+        "margin_smoothness": die_qc.max_margin_turn_deg_measured <= die_qc.max_margin_turn_deg,
+    }
+    expected_failed = [name for name, ok in checks.items() if not ok]
+    expected_overall = "PASS" if not expected_failed else "FAIL"
+    if list(die_qc.failed_checks) != expected_failed or die_qc.overall_status != expected_overall:
+        raise ModelBuilderQCError("Trạng thái tổng hợp của die_qc mâu thuẫn với các kiểm tra con.")
+    if (
+        die_qc.status != STATUS_ESTIMATED
+        or die_qc.review_status != "draft_ai"
+        or die_qc.requires_doctor_confirmation is not True
+    ):
+        raise ModelBuilderQCError("Cờ quản trị ESTIMATED/draft_ai của die_qc bị thay đổi trái phép.")
+
+    return {
+        "overall_status": expected_overall,
+        "failed_checks": expected_failed,
+        "evaluated_face_count": int(die_qc.evaluated_face_count),
+        "undercut_face_count": int(die_qc.undercut_face_count),
+        "evaluated_surface_area_mm2": float(die_qc.evaluated_surface_area_mm2),
+        "undercut_area_mm2": float(die_qc.undercut_area_mm2),
+        "undercut_area_fraction": float(die_qc.undercut_area_fraction),
+        "max_undercut_area_fraction": float(die_qc.max_undercut_area_fraction),
+        "margin_vertex_count": int(die_qc.margin_vertex_count),
+        "margin_length_mm": float(die_qc.margin_length_mm),
+        "max_margin_turn_deg_measured": float(die_qc.max_margin_turn_deg_measured),
+        "mean_margin_turn_deg_measured": float(die_qc.mean_margin_turn_deg_measured),
+        "max_margin_turn_deg": float(die_qc.max_margin_turn_deg),
+        "checks": checks,
+        "status": STATUS_ESTIMATED,
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+    }
+
+
+def print_model_and_die_qc_summary(
+    print_qc: Optional[Any] = None,
+    die_qc: Optional[Any] = None,
+    *,
+    lab_code: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Tạo bản tóm tắt QC mẫu in rỗng & cùi rời chống giả mạo, không chứa PHI và ``allow_nan=False``.
+
+    Chỉ đọc thuần túy (KHÔNG chạm ``ReviewGraph``), yêu cầu đúng kiểu runtime gốc của
+    ``HollowPrintReadinessQC`` / ``IsolatedDieInsertionQC``, đối chiếu độc lập toàn bộ mục con,
+    kiểm ``lab_code`` chặt theo ``^[A-Z0-9_-]{1,16}$`` (0 phản hồi PHI) và luôn gắn nhãn
+    ``ESTIMATED`` / ``draft_ai`` / ``requires_doctor_confirmation=True``.
+    """
+    clean_lab_code = _validate_lab_code(lab_code)
+    print_section = None if print_qc is None else _verify_and_serialize_print_qc(print_qc)
+    die_section = None if die_qc is None else _verify_and_serialize_die_qc(die_qc)
+
+    combined_failed: List[str] = []
+    if print_section is not None:
+        combined_failed.extend(f"print:{name}" for name in print_section["failed_checks"])
+    if die_section is not None:
+        combined_failed.extend(f"die:{name}" for name in die_section["failed_checks"])
+
+    if print_section is None and die_section is None:
+        overall_status = "UNKNOWN"
+    elif combined_failed:
+        overall_status = "FAIL"
+    else:
+        overall_status = "PASS"
+
+    payload: Dict[str, Any] = {
+        "summary_kind": "model_builder_print_and_die_qc",
+        "lab_code": clean_lab_code,
+        "overall_status": overall_status,
+        "failed_checks": combined_failed,
+        "print_readiness": print_section,
+        "die_insertion": die_section,
+        "status": STATUS_ESTIMATED,
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "phi_free": True,
+        "disclaimer": RESEARCH_LABEL,
+    }
+    try:
+        json.dumps(payload, allow_nan=False, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise ModelBuilderQCError("Bản tóm tắt QC chứa giá trị không thể tuần tự hóa JSON hữu hạn.") from exc
+    return payload
+
+
 __all__ = [
     "CrossFormatComparisonResult",
     "FormatEquivalenceReport",
@@ -1273,6 +1581,7 @@ __all__ = [
     "MeshIOStep",
     "MeshIOStepError",
     "MeshQCResult",
+    "ModelBuilderQCError",
     "RESEARCH_LABEL",
     "STATUS_ESTIMATED",
     "STL_RESEARCH_LABEL",
@@ -1280,6 +1589,7 @@ __all__ = [
     "compare_roundtrip",
     "mesh_from_mrml_model_node",
     "mesh_to_mrml_model_node",
+    "print_model_and_die_qc_summary",
     "sanitize_error_text",
     "validate_mesh_extension",
     "validate_single_segment_stem",

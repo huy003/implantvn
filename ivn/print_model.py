@@ -7,8 +7,12 @@ is an estimate of the visible occlusal surface, unsuitable for fitting.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+import math
 from numbers import Real
+import re
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 from scipy import ndimage as ndi
@@ -21,6 +25,10 @@ from .mesh_ops import (
 )
 from .mesh_qc import MeshError
 from .mesh_selfint import self_intersections
+
+
+class PrintModelError(MeshError, ValueError):
+    """Fail-closed validation or geometric error for print-model readiness QC."""
 
 
 @dataclass(frozen=True)
@@ -678,10 +686,1318 @@ def hollow_print_model(vertices_lps, faces, *, wall_mm=None, base_offset_mm=4., 
 
 build_hollow_model = hollow_print_model
 
+
+# =============================================================================
+# V2-90 (BSP-M8): Hollow Print Readiness, Drain-Vent Connectivity & Articulator Mounts
+# =============================================================================
+
+_MAX_PRINT_QC_ITEMS: int = 1024
+_MAX_MESH_LIST_ROWS: int = 500_000
+_MAX_FINITE_MAGNITUDE: float = 1e50
+_STRICT_ID_RE = re.compile(r"\A[A-Z0-9_-]{1,16}\Z", re.ASCII)
+_PHI_ID_DIGIT_RUN_RE = re.compile(r"\d{9,}", re.ASCII)
+_PHI_ID_TOKEN_RE = re.compile(
+    r"(?:^|[_-])(?:PATIENT|BENH[_-]?NHAN|HO[_-]?TEN|MRN|CCCD|CMND|SDT|PHONE|EMAIL|SSN|DOB)(?:$|[_-]|[0-9])",
+    re.ASCII,
+)
+_FORBIDDEN_ID_LITERALS = frozenset({"NAN", "INF", "INFINITY", "TRUE", "FALSE", "NONE", "NULL"})
+_F06_ID_TOKEN_RE = re.compile(
+    r"(?:^|[_-])(?:HOUNSFIELD|MISCH|GRAY[_-]?VAL|GRAYVALUE|LEKHOLM|ZARB)(?:$|[_-]|[0-9])|\d+HU(?:$|[_-])",
+    re.ASCII,
+)
+
+_BASE_CONTACT_COS_MIN: float = 0.995
+_BASE_PATCH_COS_MIN: float = 0.95
+_OPPOSING_WALL_DOT_MAX: float = -0.5
+_RAY_HIT_EPS_MM: float = 1e-6
+_AREA_EPS_MM2: float = 1e-12
+_BARY_EPS: float = 1e-9
+
+_ARTICULATOR_MOUNT_FIELDS = frozenset({"mount_id", "center_lps", "radius_mm"})
+_DRAIN_HOLE_FIELDS = frozenset({"hole_id", "center_lps", "radius_mm"})
+_HOLLOW_PRINT_QC_FIELDS = frozenset(
+    {
+        "is_hollow",
+        "min_wall_thickness_mm",
+        "min_base_contact_area_mm2",
+        "max_base_planarity_tol_mm",
+        "min_drain_radius_mm",
+        "min_mount_edge_margin_mm",
+        "build_plate_normal_lps",
+        "base_face_count",
+        "base_contact_area_mm2",
+        "base_planarity_error_mm",
+        "measured_min_wall_thickness_mm",
+        "drain_hole_count",
+        "valid_drain_hole_count",
+        "drain_mount_overlap_count",
+        "articulator_mount_count",
+        "mount_overlap_pair_count",
+        "min_mount_pair_clearance_mm",
+        "min_mount_edge_margin_measured_mm",
+        "mount_all_on_base",
+        "drain_hole_ids",
+        "drain_holes",
+        "articulator_mount_ids",
+        "articulator_mounts",
+        "base_planarity_ok",
+        "base_contact_area_ok",
+        "wall_thickness_ok",
+        "suction_cup_relief_ok",
+        "mount_pairwise_non_overlap_ok",
+        "mount_edge_margin_ok",
+        "overall_status",
+        "failed_checks",
+        "status",
+        "review_status",
+        "requires_doctor_confirmation",
+    }
+)
+
+
+def _is_bool_scalar(value: Any) -> bool:
+    return isinstance(value, (bool, np.bool_))
+
+
+def _validate_strict_ascii_id(value: Any, label: str) -> str:
+    """Validate plain str IDs strictly against ^[A-Z0-9_-]{1,16}$ with 0 PHI echo."""
+    if type(value) is not str:
+        raise PrintModelError(f"{label} must be a plain str")
+    if _STRICT_ID_RE.fullmatch(value) is None:
+        raise PrintModelError(f"{label} must strictly match ^[A-Z0-9_-]{{1,16}}$ without PHI or paths")
+    if (
+        value in _FORBIDDEN_ID_LITERALS
+        or _PHI_ID_DIGIT_RUN_RE.search(value) is not None
+        or _PHI_ID_TOKEN_RE.search(value) is not None
+        or _F06_ID_TOKEN_RE.search(value) is not None
+    ):
+        raise PrintModelError(f"{label} rejected by PHI/literal safety policy")
+    return value
+
+
+def _strict_real(
+    value: Any,
+    label: str,
+    *,
+    allow_zero: bool = False,
+    allow_negative: bool = False,
+) -> float:
+    if _is_bool_scalar(value) or not isinstance(value, Real):
+        raise PrintModelError(f"{label} must be a finite real number")
+    try:
+        out = float(value)
+    except (OverflowError, ValueError, TypeError) as exc:
+        raise PrintModelError(f"{label} cannot be converted to finite float") from exc
+    if not math.isfinite(out) or abs(out) > _MAX_FINITE_MAGNITUDE:
+        raise PrintModelError(f"{label} must be finite and within safe numeric bounds")
+    if not allow_negative and out < 0.0:
+        raise PrintModelError(f"{label} must be non-negative")
+    if not allow_zero and not allow_negative and out == 0.0:
+        raise PrintModelError(f"{label} must be strictly positive")
+    return 0.0 if out == 0.0 else out
+
+
+def _reject_nested_bools(obj: Any, label: str, *, depth: int = 0, max_depth: int = 8) -> None:
+    if depth > max_depth:
+        raise PrintModelError(f"{label} nested too deeply")
+    if _is_bool_scalar(obj):
+        raise PrintModelError(f"{label} must not contain bool values")
+    if isinstance(obj, np.ndarray):
+        if obj.dtype.kind == "b":
+            raise PrintModelError(f"{label} must not have bool dtype")
+        if obj.dtype == object:
+            if obj.size > _MAX_MESH_LIST_ROWS * 3:
+                raise PrintModelError(f"{label} exceeds safe element bound")
+            for item in obj.flat:
+                _reject_nested_bools(item, label, depth=depth + 1, max_depth=max_depth)
+        return
+    if isinstance(obj, (str, bytes, bytearray, Mapping)):
+        raise PrintModelError(f"{label} must be a numeric sequence")
+    if isinstance(obj, Iterable):
+        count = 0
+        for item in obj:
+            count += 1
+            if count > _MAX_MESH_LIST_ROWS:
+                raise PrintModelError(f"{label} exceeds safe iteration bound")
+            _reject_nested_bools(item, label, depth=depth + 1, max_depth=max_depth)
+
+
+def _strict_vec3_tuple(value: Any, label: str) -> Tuple[float, float, float]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
+        raise PrintModelError(f"{label} must be a 3-element numeric vector")
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "b":
+            raise PrintModelError(f"{label} must not contain bool values")
+        if value.ndim != 1 or value.shape[0] != 3:
+            raise PrintModelError(f"{label} must have shape (3,)")
+        items = list(value)
+    else:
+        items = []
+        for idx, item in enumerate(value):
+            if idx >= 3:
+                raise PrintModelError(f"{label} must have exactly 3 elements")
+            items.append(item)
+        if len(items) != 3:
+            raise PrintModelError(f"{label} must have exactly 3 elements")
+    coords: List[float] = []
+    for item in items:
+        if isinstance(item, (Iterable, np.ndarray)) and not isinstance(item, (str, bytes, bytearray)):
+            raise PrintModelError(f"{label} must be a flat 3-element vector")
+        coords.append(_strict_real(item, label, allow_zero=True, allow_negative=True))
+    return (coords[0], coords[1], coords[2])
+
+
+def _strict_unit_vec3(value: Any, label: str) -> np.ndarray:
+    vec = np.asarray(_strict_vec3_tuple(value, label), dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        norm = float(np.linalg.norm(vec))
+        if not math.isfinite(norm) or norm <= 0.0:
+            raise PrintModelError(f"{label} must be a non-zero finite vector")
+        unit = vec / norm
+    if not np.all(np.isfinite(unit)):
+        raise PrintModelError(f"{label} normalization produced non-finite values")
+    return unit
+
+
+def _validate_qc_mesh(vertices_lps: Any, faces: Any) -> Tuple[np.ndarray, np.ndarray]:
+    if isinstance(vertices_lps, (str, bytes, bytearray, Mapping)) or not isinstance(vertices_lps, Iterable):
+        raise PrintModelError("mesh_vertices_lps must be a (N, 3) numeric array")
+    if isinstance(faces, (str, bytes, bytearray, Mapping)) or not isinstance(faces, Iterable):
+        raise PrintModelError("mesh_faces must be a (M, 3) integer array")
+
+    if isinstance(vertices_lps, np.ndarray):
+        if vertices_lps.dtype.kind == "b":
+            raise PrintModelError("mesh_vertices_lps must not have bool dtype")
+        if vertices_lps.dtype == object:
+            _reject_nested_bools(vertices_lps, "mesh_vertices_lps")
+        elif vertices_lps.dtype.kind not in ("i", "u", "f"):
+            raise PrintModelError("mesh_vertices_lps must have real numeric dtype")
+        if vertices_lps.ndim != 2 or vertices_lps.shape[1] != 3:
+            raise PrintModelError("mesh_vertices_lps must have shape (N, 3)")
+        try:
+            v = np.asarray(vertices_lps, dtype=np.float64)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise PrintModelError("mesh_vertices_lps cannot be converted to float64") from exc
+    else:
+        rows_v: List[Tuple[float, float, float]] = []
+        for idx, row in enumerate(vertices_lps):
+            if idx >= _MAX_MESH_LIST_ROWS:
+                raise PrintModelError("mesh_vertices_lps exceeds safe row bound")
+            rows_v.append(_strict_vec3_tuple(row, "mesh_vertices_lps"))
+        v = np.asarray(rows_v, dtype=np.float64).reshape(-1, 3)
+
+    if v.ndim != 2 or v.shape[1] != 3 or len(v) < 4:
+        raise PrintModelError("mesh_vertices_lps must contain at least 4 vertices of shape (N, 3)")
+    if not np.all(np.isfinite(v)) or float(np.max(np.abs(v))) > _MAX_FINITE_MAGNITUDE:
+        raise PrintModelError("mesh_vertices_lps contains non-finite or out-of-range coordinates")
+
+    nv = len(v)
+    if isinstance(faces, np.ndarray):
+        if faces.dtype.kind == "b":
+            raise PrintModelError("mesh_faces must not have bool dtype")
+        if faces.dtype == object:
+            _reject_nested_bools(faces, "mesh_faces")
+            if faces.ndim != 2 or faces.shape[1] != 3:
+                raise PrintModelError("mesh_faces must have shape (M, 3)")
+            rows_f: List[Tuple[int, int, int]] = []
+            for row in faces:
+                tri: List[int] = []
+                for elem in row:
+                    if _is_bool_scalar(elem) or not isinstance(elem, (int, np.integer)):
+                        raise PrintModelError("mesh_faces indices must be strict integers")
+                    ival = int(elem)
+                    if ival < 0 or ival >= nv:
+                        raise PrintModelError("mesh_faces index out of range")
+                    tri.append(ival)
+                rows_f.append((tri[0], tri[1], tri[2]))
+            f = np.asarray(rows_f, dtype=np.int64).reshape(-1, 3)
+        else:
+            if not np.issubdtype(faces.dtype, np.integer):
+                raise PrintModelError("mesh_faces must have integer dtype")
+            if faces.ndim != 2 or faces.shape[1] != 3:
+                raise PrintModelError("mesh_faces must have shape (M, 3)")
+            try:
+                f = np.asarray(faces, dtype=np.int64)
+            except (OverflowError, ValueError, TypeError) as exc:
+                raise PrintModelError("mesh_faces cannot be converted to int64") from exc
+    else:
+        rows_f = []
+        for idx, row in enumerate(faces):
+            if idx >= _MAX_MESH_LIST_ROWS:
+                raise PrintModelError("mesh_faces exceeds safe row bound")
+            if isinstance(row, (str, bytes, bytearray, Mapping)) or not isinstance(row, Iterable):
+                raise PrintModelError("mesh_faces rows must be 3-element integer sequences")
+            tri = []
+            for j, elem in enumerate(row):
+                if j >= 3:
+                    raise PrintModelError("mesh_faces rows must have exactly 3 indices")
+                if _is_bool_scalar(elem) or not isinstance(elem, (int, np.integer)):
+                    raise PrintModelError("mesh_faces indices must be strict integers")
+                try:
+                    ival = int(elem)
+                except (OverflowError, ValueError, TypeError) as exc:
+                    raise PrintModelError("mesh_faces index overflow") from exc
+                if ival < 0 or ival >= nv:
+                    raise PrintModelError("mesh_faces index out of range")
+                tri.append(ival)
+            if len(tri) != 3:
+                raise PrintModelError("mesh_faces rows must have exactly 3 indices")
+            rows_f.append((tri[0], tri[1], tri[2]))
+        f = np.asarray(rows_f, dtype=np.int64).reshape(-1, 3)
+
+    if f.ndim != 2 or f.shape[1] != 3 or len(f) < 4:
+        raise PrintModelError("mesh_faces must contain at least 4 triangles of shape (M, 3)")
+    if int(f.min()) < 0 or int(f.max()) >= nv:
+        raise PrintModelError("mesh_faces contains out-of-bounds vertex indices")
+    return v, f
+
+
+@dataclass(frozen=True)
+class ArticulatorMountSpec:
+    """Articulator mount socket footprint on the model base in CBCT_LPS (mm)."""
+
+    mount_id: str
+    center_lps: Tuple[float, float, float]
+    radius_mm: float
+
+    def __post_init__(self) -> None:
+        if type(self) is not ArticulatorMountSpec:
+            raise PrintModelError("ArticulatorMountSpec subclasses are forbidden")
+        clean_id = _validate_strict_ascii_id(self.mount_id, "mount_id")
+        clean_center = _strict_vec3_tuple(self.center_lps, "center_lps")
+        clean_radius = _strict_real(self.radius_mm, "radius_mm", allow_zero=False)
+        object.__setattr__(self, "mount_id", clean_id)
+        object.__setattr__(self, "center_lps", clean_center)
+        object.__setattr__(self, "radius_mm", clean_radius)
+        ArticulatorMountSpec.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not ArticulatorMountSpec:
+            raise PrintModelError("ArticulatorMountSpec subclasses are forbidden")
+        if set(self.__dict__.keys()) != _ARTICULATOR_MOUNT_FIELDS:
+            raise PrintModelError("ArticulatorMountSpec contains unexpected or missing attributes")
+        _validate_strict_ascii_id(self.mount_id, "mount_id")
+        if (
+            type(self.center_lps) is not tuple
+            or len(self.center_lps) != 3
+            or any(type(c) is not float or not math.isfinite(c) or abs(c) > _MAX_FINITE_MAGNITUDE for c in self.center_lps)
+        ):
+            raise PrintModelError("ArticulatorMountSpec.center_lps must be a 3-tuple of finite floats")
+        if (
+            type(self.radius_mm) is not float
+            or not math.isfinite(self.radius_mm)
+            or self.radius_mm <= 0.0
+            or abs(self.radius_mm) > _MAX_FINITE_MAGNITUDE
+        ):
+            raise PrintModelError("ArticulatorMountSpec.radius_mm must be a positive finite float")
+
+
+@dataclass(frozen=True)
+class DrainHoleSpec:
+    """Resin drain / suction-cup relief vent specification in CBCT_LPS (mm)."""
+
+    hole_id: str
+    center_lps: Tuple[float, float, float]
+    radius_mm: float
+
+    def __post_init__(self) -> None:
+        if type(self) is not DrainHoleSpec:
+            raise PrintModelError("DrainHoleSpec subclasses are forbidden")
+        clean_id = _validate_strict_ascii_id(self.hole_id, "hole_id")
+        clean_center = _strict_vec3_tuple(self.center_lps, "center_lps")
+        clean_radius = _strict_real(self.radius_mm, "radius_mm", allow_zero=False)
+        object.__setattr__(self, "hole_id", clean_id)
+        object.__setattr__(self, "center_lps", clean_center)
+        object.__setattr__(self, "radius_mm", clean_radius)
+        DrainHoleSpec.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not DrainHoleSpec:
+            raise PrintModelError("DrainHoleSpec subclasses are forbidden")
+        if set(self.__dict__.keys()) != _DRAIN_HOLE_FIELDS:
+            raise PrintModelError("DrainHoleSpec contains unexpected or missing attributes")
+        _validate_strict_ascii_id(self.hole_id, "hole_id")
+        if (
+            type(self.center_lps) is not tuple
+            or len(self.center_lps) != 3
+            or any(type(c) is not float or not math.isfinite(c) or abs(c) > _MAX_FINITE_MAGNITUDE for c in self.center_lps)
+        ):
+            raise PrintModelError("DrainHoleSpec.center_lps must be a 3-tuple of finite floats")
+        if (
+            type(self.radius_mm) is not float
+            or not math.isfinite(self.radius_mm)
+            or self.radius_mm <= 0.0
+            or abs(self.radius_mm) > _MAX_FINITE_MAGNITUDE
+        ):
+            raise PrintModelError("DrainHoleSpec.radius_mm must be a positive finite float")
+
+
+def _base_planar_dist_3d(a_lps: Tuple[float, float, float], b_lps: Tuple[float, float, float], n_hat: np.ndarray) -> float:
+    diff = np.asarray(a_lps, dtype=np.float64) - np.asarray(b_lps, dtype=np.float64)
+    proj = diff - float(diff @ n_hat) * n_hat
+    d = float(np.linalg.norm(proj))
+    if not math.isfinite(d):
+        raise PrintModelError("Non-finite planar distance")
+    return d
+
+
+@dataclass(frozen=True)
+class HollowPrintReadinessQC:
+    """Tamper-proof SE(3)-invariant QC report for hollow print models and articulator mounts."""
+
+    is_hollow: bool
+    min_wall_thickness_mm: float
+    min_base_contact_area_mm2: float
+    max_base_planarity_tol_mm: float
+    min_drain_radius_mm: float
+    min_mount_edge_margin_mm: float
+    build_plate_normal_lps: Tuple[float, float, float]
+    base_face_count: int
+    base_contact_area_mm2: float
+    base_planarity_error_mm: float
+    measured_min_wall_thickness_mm: float
+    drain_hole_count: int
+    valid_drain_hole_count: int
+    drain_mount_overlap_count: int
+    articulator_mount_count: int
+    mount_overlap_pair_count: int
+    min_mount_pair_clearance_mm: Optional[float]
+    min_mount_edge_margin_measured_mm: Optional[float]
+    mount_all_on_base: bool
+    drain_hole_ids: Tuple[str, ...]
+    drain_holes: Tuple[DrainHoleSpec, ...]
+    articulator_mount_ids: Tuple[str, ...]
+    articulator_mounts: Tuple[ArticulatorMountSpec, ...]
+    base_planarity_ok: bool
+    base_contact_area_ok: bool
+    wall_thickness_ok: bool
+    suction_cup_relief_ok: bool
+    mount_pairwise_non_overlap_ok: bool
+    mount_edge_margin_ok: bool
+    overall_status: str
+    failed_checks: Tuple[str, ...]
+    status: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        HollowPrintReadinessQC.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not HollowPrintReadinessQC:
+            raise PrintModelError("HollowPrintReadinessQC subclasses are forbidden")
+        if set(self.__dict__.keys()) != _HOLLOW_PRINT_QC_FIELDS:
+            raise PrintModelError("HollowPrintReadinessQC contains unexpected or missing attributes")
+
+        if type(self.status) is not str or self.status != "ESTIMATED":
+            raise PrintModelError("HollowPrintReadinessQC.status must be 'ESTIMATED'")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise PrintModelError("HollowPrintReadinessQC.review_status must be 'draft_ai'")
+        if self.requires_doctor_confirmation is not True:
+            raise PrintModelError("HollowPrintReadinessQC.requires_doctor_confirmation must be True")
+
+        for bfield in (
+            "is_hollow",
+            "mount_all_on_base",
+            "base_planarity_ok",
+            "base_contact_area_ok",
+            "wall_thickness_ok",
+            "suction_cup_relief_ok",
+            "mount_pairwise_non_overlap_ok",
+            "mount_edge_margin_ok",
+        ):
+            if type(getattr(self, bfield)) is not bool:
+                raise PrintModelError(f"HollowPrintReadinessQC.{bfield} must be a strict bool")
+
+        for ifield in (
+            "base_face_count",
+            "drain_hole_count",
+            "valid_drain_hole_count",
+            "drain_mount_overlap_count",
+            "articulator_mount_count",
+            "mount_overlap_pair_count",
+        ):
+            val = getattr(self, ifield)
+            if type(val) is not int or val < 0:
+                raise PrintModelError(f"HollowPrintReadinessQC.{ifield} must be a non-negative int")
+
+        for ffield, strict_pos in (
+            ("min_wall_thickness_mm", True),
+            ("min_base_contact_area_mm2", True),
+            ("max_base_planarity_tol_mm", False),
+            ("min_drain_radius_mm", True),
+            ("min_mount_edge_margin_mm", False),
+            ("base_contact_area_mm2", False),
+            ("base_planarity_error_mm", False),
+            ("measured_min_wall_thickness_mm", True),
+        ):
+            val = getattr(self, ffield)
+            if type(val) is not float or not math.isfinite(val) or abs(val) > _MAX_FINITE_MAGNITUDE:
+                raise PrintModelError(f"HollowPrintReadinessQC.{ffield} must be a finite float")
+            if val < 0.0 or (strict_pos and val <= 0.0):
+                raise PrintModelError(f"HollowPrintReadinessQC.{ffield} out of domain")
+
+        if (
+            type(self.build_plate_normal_lps) is not tuple
+            or len(self.build_plate_normal_lps) != 3
+            or any(type(c) is not float or not math.isfinite(c) for c in self.build_plate_normal_lps)
+        ):
+            raise PrintModelError("HollowPrintReadinessQC.build_plate_normal_lps must be a finite unit 3-tuple")
+        n_hat = np.asarray(self.build_plate_normal_lps, dtype=np.float64)
+        n_norm = float(np.linalg.norm(n_hat))
+        if not math.isfinite(n_norm) or abs(n_norm - 1.0) > 1e-6:
+            raise PrintModelError("HollowPrintReadinessQC.build_plate_normal_lps must have unit norm")
+
+        if type(self.drain_holes) is not tuple or len(self.drain_holes) != self.drain_hole_count:
+            raise PrintModelError("HollowPrintReadinessQC.drain_holes length mismatch")
+        if len(self.drain_holes) > _MAX_PRINT_QC_ITEMS:
+            raise PrintModelError("HollowPrintReadinessQC.drain_holes exceeds cap")
+        if type(self.drain_hole_ids) is not tuple or len(self.drain_hole_ids) != self.drain_hole_count:
+            raise PrintModelError("HollowPrintReadinessQC.drain_hole_ids length mismatch")
+        seen_dids = set()
+        for dh, did in zip(self.drain_holes, self.drain_hole_ids):
+            if type(dh) is not DrainHoleSpec:
+                raise PrintModelError("HollowPrintReadinessQC.drain_holes element must be exact DrainHoleSpec")
+            DrainHoleSpec.validate(dh)
+            _validate_strict_ascii_id(did, "drain_hole_id")
+            if dh.hole_id != did or did in seen_dids:
+                raise PrintModelError("HollowPrintReadinessQC.drain_hole_ids inconsistent or duplicate")
+            seen_dids.add(did)
+
+        if type(self.articulator_mounts) is not tuple or len(self.articulator_mounts) != self.articulator_mount_count:
+            raise PrintModelError("HollowPrintReadinessQC.articulator_mounts length mismatch")
+        if len(self.articulator_mounts) > _MAX_PRINT_QC_ITEMS:
+            raise PrintModelError("HollowPrintReadinessQC.articulator_mounts exceeds cap")
+        if type(self.articulator_mount_ids) is not tuple or len(self.articulator_mount_ids) != self.articulator_mount_count:
+            raise PrintModelError("HollowPrintReadinessQC.articulator_mount_ids length mismatch")
+        seen_mids = set()
+        for ms, mid in zip(self.articulator_mounts, self.articulator_mount_ids):
+            if type(ms) is not ArticulatorMountSpec:
+                raise PrintModelError("HollowPrintReadinessQC.articulator_mounts element must be exact ArticulatorMountSpec")
+            ArticulatorMountSpec.validate(ms)
+            _validate_strict_ascii_id(mid, "articulator_mount_id")
+            if ms.mount_id != mid or mid in seen_mids:
+                raise PrintModelError("HollowPrintReadinessQC.articulator_mount_ids inconsistent or duplicate")
+            seen_mids.add(mid)
+
+        # Independently cross-verify pairwise mount clearances & drain-mount overlaps
+        exp_mount_overlaps = 0
+        exp_min_pair_clear: Optional[float] = None
+        for i in range(len(self.articulator_mounts)):
+            ma = self.articulator_mounts[i]
+            for j in range(i + 1, len(self.articulator_mounts)):
+                mb = self.articulator_mounts[j]
+                clear = _base_planar_dist_3d(ma.center_lps, mb.center_lps, n_hat) - (ma.radius_mm + mb.radius_mm)
+                if clear <= 0.0:
+                    exp_mount_overlaps += 1
+                if exp_min_pair_clear is None or clear < exp_min_pair_clear:
+                    exp_min_pair_clear = clear
+        if self.mount_overlap_pair_count != exp_mount_overlaps:
+            raise PrintModelError("HollowPrintReadinessQC.mount_overlap_pair_count disagrees with articulator_mounts")
+        if exp_min_pair_clear is None:
+            if self.min_mount_pair_clearance_mm is not None:
+                raise PrintModelError("min_mount_pair_clearance_mm must be None when < 2 mounts")
+        else:
+            if (
+                type(self.min_mount_pair_clearance_mm) is not float
+                or not math.isfinite(self.min_mount_pair_clearance_mm)
+                or abs(self.min_mount_pair_clearance_mm - exp_min_pair_clear) > 1e-9 * max(1.0, abs(exp_min_pair_clear))
+            ):
+                raise PrintModelError("min_mount_pair_clearance_mm disagrees with articulator_mounts")
+
+        exp_dm_overlaps = 0
+        eligible_drains = 0
+        for dh in self.drain_holes:
+            has_conflict = False
+            for ms in self.articulator_mounts:
+                if _base_planar_dist_3d(dh.center_lps, ms.center_lps, n_hat) <= (dh.radius_mm + ms.radius_mm):
+                    exp_dm_overlaps += 1
+                    has_conflict = True
+            if (not has_conflict) and (dh.radius_mm >= self.min_drain_radius_mm):
+                eligible_drains += 1
+        if self.drain_mount_overlap_count != exp_dm_overlaps:
+            raise PrintModelError("drain_mount_overlap_count disagrees with drain_holes/articulator_mounts")
+        if self.valid_drain_hole_count > eligible_drains:
+            raise PrintModelError("valid_drain_hole_count exceeds geometrically eligible drains")
+
+        if self.articulator_mount_count == 0:
+            if self.min_mount_edge_margin_measured_mm is not None or self.mount_all_on_base is not True:
+                raise PrintModelError("Empty articulator_mounts must have None edge margin and mount_all_on_base=True")
+        else:
+            if (
+                type(self.min_mount_edge_margin_measured_mm) is not float
+                or not math.isfinite(self.min_mount_edge_margin_measured_mm)
+                or abs(self.min_mount_edge_margin_measured_mm) > _MAX_FINITE_MAGNITUDE
+            ):
+                raise PrintModelError("min_mount_edge_margin_measured_mm must be a finite float when mounts exist")
+
+        if (self.base_face_count == 0) != (self.base_contact_area_mm2 == 0.0):
+            raise PrintModelError("base_face_count and base_contact_area_mm2 zero-consistency mismatch")
+        if self.base_face_count == 0 and self.base_planarity_error_mm == 0.0:
+            raise PrintModelError("base_planarity_error_mm cannot be 0 when base_face_count is 0")
+
+        # Independently cross-verify all 6 sub-check booleans and top-level status
+        exp_base_planarity_ok = (self.base_face_count > 0) and (
+            self.base_planarity_error_mm <= self.max_base_planarity_tol_mm
+        )
+        exp_base_contact_ok = (self.base_face_count > 0) and (
+            self.base_contact_area_mm2 >= self.min_base_contact_area_mm2
+        )
+        exp_wall_ok = self.measured_min_wall_thickness_mm >= self.min_wall_thickness_mm
+        exp_suction_ok = (
+            (self.valid_drain_hole_count >= 1 and self.drain_mount_overlap_count == 0)
+            if self.is_hollow
+            else (self.drain_mount_overlap_count == 0)
+        )
+        exp_pair_ok = self.mount_overlap_pair_count == 0
+        exp_margin_ok = (
+            True
+            if self.articulator_mount_count == 0
+            else (
+                self.mount_all_on_base
+                and self.min_mount_edge_margin_measured_mm is not None
+                and self.min_mount_edge_margin_measured_mm >= self.min_mount_edge_margin_mm
+            )
+        )
+
+        if self.base_planarity_ok != exp_base_planarity_ok:
+            raise PrintModelError("base_planarity_ok disagrees with measured planarity metrics")
+        if self.base_contact_area_ok != exp_base_contact_ok:
+            raise PrintModelError("base_contact_area_ok disagrees with measured contact area")
+        if self.wall_thickness_ok != exp_wall_ok:
+            raise PrintModelError("wall_thickness_ok disagrees with measured wall thickness")
+        if self.suction_cup_relief_ok != exp_suction_ok:
+            raise PrintModelError("suction_cup_relief_ok disagrees with drain/mount metrics")
+        if self.mount_pairwise_non_overlap_ok != exp_pair_ok:
+            raise PrintModelError("mount_pairwise_non_overlap_ok disagrees with mount overlaps")
+        if self.mount_edge_margin_ok != exp_margin_ok:
+            raise PrintModelError("mount_edge_margin_ok disagrees with mount edge margin")
+
+        expected_failed: List[str] = []
+        if not exp_base_planarity_ok:
+            expected_failed.append("base_planarity")
+        if not exp_base_contact_ok:
+            expected_failed.append("base_contact_area")
+        if not exp_wall_ok:
+            expected_failed.append("wall_thickness")
+        if not exp_suction_ok:
+            expected_failed.append("suction_cup_relief")
+        if not exp_pair_ok:
+            expected_failed.append("mount_pairwise_non_overlap")
+        if not exp_margin_ok:
+            expected_failed.append("mount_edge_margin")
+
+        if type(self.failed_checks) is not tuple or self.failed_checks != tuple(expected_failed):
+            raise PrintModelError("failed_checks disagrees with sub-check verdicts")
+        exp_overall = "PASS" if not expected_failed else "FAIL"
+        if type(self.overall_status) is not str or self.overall_status != exp_overall:
+            raise PrintModelError("overall_status disagrees with failed_checks")
+
+
+def _coerce_drain_holes(drain_holes: Any) -> Tuple[DrainHoleSpec, ...]:
+    if isinstance(drain_holes, (str, bytes, bytearray, Mapping)) or not isinstance(drain_holes, Iterable):
+        raise PrintModelError("drain_holes must be an iterable of DrainHoleSpec or strict dicts")
+    out: List[DrainHoleSpec] = []
+    seen_ids = set()
+    for idx, item in enumerate(drain_holes):
+        if idx >= _MAX_PRINT_QC_ITEMS:
+            raise PrintModelError(f"drain_holes exceeds maximum cap ({_MAX_PRINT_QC_ITEMS})")
+        if type(item) is DrainHoleSpec:
+            DrainHoleSpec.validate(item)
+            spec = item
+        elif isinstance(item, DrainHoleSpec):
+            raise PrintModelError("DrainHoleSpec subclasses are forbidden")
+        elif type(item) is dict:
+            for k in item.keys():
+                if type(k) is not str:
+                    raise PrintModelError("drain_hole dict keys must be plain str")
+            keys = set(item.keys())
+            if not keys.issubset(_DRAIN_HOLE_FIELDS) or not {"center_lps", "radius_mm"}.issubset(keys):
+                raise PrintModelError("drain_hole dict must contain center_lps and radius_mm (and optional hole_id)")
+            hid = item["hole_id"] if "hole_id" in item else f"DRAIN_{idx + 1}"
+            spec = DrainHoleSpec(hole_id=hid, center_lps=item["center_lps"], radius_mm=item["radius_mm"])
+        else:
+            raise PrintModelError("Each drain_hole must be a DrainHoleSpec or plain dict")
+        if spec.hole_id in seen_ids:
+            raise PrintModelError("Duplicate drain hole ID detected")
+        seen_ids.add(spec.hole_id)
+        out.append(spec)
+    return tuple(out)
+
+
+def _coerce_articulator_mounts(articulator_mounts: Any) -> Tuple[ArticulatorMountSpec, ...]:
+    if isinstance(articulator_mounts, (str, bytes, bytearray, Mapping)) or not isinstance(articulator_mounts, Iterable):
+        raise PrintModelError("articulator_mounts must be an iterable of ArticulatorMountSpec")
+    out: List[ArticulatorMountSpec] = []
+    seen_ids = set()
+    for idx, item in enumerate(articulator_mounts):
+        if idx >= _MAX_PRINT_QC_ITEMS:
+            raise PrintModelError(f"articulator_mounts exceeds maximum cap ({_MAX_PRINT_QC_ITEMS})")
+        if type(item) is not ArticulatorMountSpec:
+            raise PrintModelError("Each articulator mount must be an exact ArticulatorMountSpec")
+        ArticulatorMountSpec.validate(item)
+        if item.mount_id in seen_ids:
+            raise PrintModelError("Duplicate articulator mount ID detected")
+        seen_ids.add(item.mount_id)
+        out.append(item)
+    return tuple(out)
+
+
+def _face_components_for_subset(sub_faces: np.ndarray) -> List[np.ndarray]:
+    """Connected components (sharing vertices) of a subset of faces."""
+    n_sub = len(sub_faces)
+    if n_sub == 0:
+        return []
+    vert_to_faces: dict[int, List[int]] = {}
+    for fi in range(n_sub):
+        for vi in (int(sub_faces[fi, 0]), int(sub_faces[fi, 1]), int(sub_faces[fi, 2])):
+            vert_to_faces.setdefault(vi, []).append(fi)
+    visited = np.zeros(n_sub, dtype=bool)
+    comps: List[np.ndarray] = []
+    for start in range(n_sub):
+        if visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        comp: List[int] = []
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for vi in (int(sub_faces[cur, 0]), int(sub_faces[cur, 1]), int(sub_faces[cur, 2])):
+                for nb in vert_to_faces[vi]:
+                    if not visited[nb]:
+                        visited[nb] = True
+                        stack.append(nb)
+        comps.append(np.asarray(comp, dtype=np.int64))
+    return comps
+
+
+def _subset_boundary_half_edges(sub_faces: np.ndarray, nv: int) -> np.ndarray:
+    """Directed boundary half-edges (u, w) of a face subset whose reverse is absent."""
+    if len(sub_faces) == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    nv64 = np.int64(nv)
+    u = np.concatenate((sub_faces[:, 0], sub_faces[:, 1], sub_faces[:, 2])).astype(np.int64, copy=False)
+    w = np.concatenate((sub_faces[:, 1], sub_faces[:, 2], sub_faces[:, 0])).astype(np.int64, copy=False)
+    k = u * nv64 + w
+    rk_sorted = np.sort(w * nv64 + u)
+    idx = np.searchsorted(rk_sorted, k)
+    bmask = (idx == len(rk_sorted)) | (rk_sorted[np.minimum(idx, len(rk_sorted) - 1)] != k)
+    if not np.any(bmask):
+        return np.empty((0, 2), dtype=np.int64)
+    return np.column_stack((u[bmask], w[bmask]))
+
+
+def _trace_2d_boundary_loops(bedges: np.ndarray, pts_2d: np.ndarray) -> List[np.ndarray]:
+    """Trace directed 2D boundary half-edges into closed vertex-index loops."""
+    n_edges = len(bedges)
+    if n_edges == 0:
+        return []
+    out_map: dict[int, List[int]] = {}
+    for ei in range(n_edges):
+        out_map.setdefault(int(bedges[ei, 0]), []).append(ei)
+    used = np.zeros(n_edges, dtype=bool)
+    loops: List[np.ndarray] = []
+    for start_ei in range(n_edges):
+        if used[start_ei]:
+            continue
+        loop_verts: List[int] = []
+        cur_ei = start_ei
+        prev_dir: Optional[np.ndarray] = None
+        for _ in range(n_edges + 1):
+            if used[cur_ei]:
+                break
+            used[cur_ei] = True
+            u = int(bedges[cur_ei, 0])
+            w = int(bedges[cur_ei, 1])
+            loop_verts.append(u)
+            edge_vec = pts_2d[w] - pts_2d[u]
+            elen = float(np.hypot(edge_vec[0], edge_vec[1]))
+            prev_dir = edge_vec / elen if elen > 0.0 else None
+            cands = [cand for cand in out_map.get(w, ()) if not used[cand]]
+            if not cands:
+                break
+            if len(cands) == 1 or prev_dir is None:
+                cur_ei = cands[0]
+            else:
+                # Choose sharpest right turn deterministically in 2D (rotation-invariant)
+                best_ei = cands[0]
+                best_ang = -math.inf
+                for cand in cands:
+                    nw = int(bedges[cand, 1])
+                    dvec = pts_2d[nw] - pts_2d[w]
+                    dlen = float(np.hypot(dvec[0], dvec[1]))
+                    if dlen <= 0.0:
+                        continue
+                    dunit = dvec / dlen
+                    ang = math.atan2(
+                        float(prev_dir[0] * dunit[1] - prev_dir[1] * dunit[0]),
+                        float(prev_dir[0] * dunit[0] + prev_dir[1] * dunit[1]),
+                    )
+                    if ang > best_ang:
+                        best_ang = ang
+                        best_ei = cand
+                cur_ei = best_ei
+        if len(loop_verts) >= 3:
+            loops.append(np.asarray(loop_verts, dtype=np.int64))
+    return loops
+
+
+def _signed_area_2d(poly_2d: np.ndarray) -> float:
+    if len(poly_2d) < 3:
+        return 0.0
+    c = poly_2d.mean(axis=0)
+    p = poly_2d - c
+    nxt = np.roll(p, -1, axis=0)
+    return float(0.5 * np.sum(p[:, 0] * nxt[:, 1] - p[:, 1] * nxt[:, 0]))
+
+
+def _point_to_segments_2d(q: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) == 0:
+        return math.inf
+    ab = b - a
+    ab2 = np.sum(ab * ab, axis=1)
+    aq = q[None, :] - a
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        t = np.where(ab2 > 0.0, np.sum(aq * ab, axis=1) / np.where(ab2 > 0.0, ab2, 1.0), 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    closest = a + t[:, None] * ab
+    d = np.linalg.norm(q[None, :] - closest, axis=1)
+    return float(d.min())
+
+
+def _point_in_triangles_2d(q: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray) -> bool:
+    if len(a) == 0:
+        return False
+    v0 = c - a
+    v1 = b - a
+    v2 = q[None, :] - a
+    dot00 = np.sum(v0 * v0, axis=1)
+    dot01 = np.sum(v0 * v1, axis=1)
+    dot02 = np.sum(v0 * v2, axis=1)
+    dot11 = np.sum(v1 * v1, axis=1)
+    dot12 = np.sum(v1 * v2, axis=1)
+    denom = dot00 * dot11 - dot01 * dot01
+    valid = np.abs(denom) > 1e-18
+    if not np.any(valid):
+        return False
+    inv = np.where(valid, 1.0 / np.where(valid, denom, 1.0), 0.0)
+    u = (dot11 * dot02 - dot01 * dot12) * inv
+    v = (dot00 * dot12 - dot01 * dot02) * inv
+    inside = valid & (u >= -_BARY_EPS) & (v >= -_BARY_EPS) & (u + v <= 1.0 + _BARY_EPS)
+    return bool(np.any(inside))
+
+
+def _point_in_loop_winding_2d(q: np.ndarray, poly_2d: np.ndarray) -> bool:
+    """Rotationally invariant 2D point-in-polygon via exact signed winding angle."""
+    if len(poly_2d) < 3:
+        return False
+    a = poly_2d - q[None, :]
+    b = np.roll(a, -1, axis=0)
+    # Point directly on a vertex or edge counts as inside
+    ab = b - a
+    ab2 = np.sum(ab * ab, axis=1)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        t = np.where(ab2 > 0.0, np.sum(-a * ab, axis=1) / np.where(ab2 > 0.0, ab2, 1.0), 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    closest = a + t[:, None] * ab
+    if float(np.linalg.norm(closest, axis=1).min()) <= 1e-9:
+        return True
+    cross = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
+    dot = a[:, 0] * b[:, 0] + a[:, 1] * b[:, 1]
+    winding = float(np.sum(np.arctan2(cross, dot)))
+    return abs(winding) > math.pi
+
+
+def _build_leaf_clusters(
+    tri_min: np.ndarray,
+    tri_max: np.ndarray,
+    centroids: np.ndarray,
+    leaf_size: int = 32,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Partition triangles into spatially coherent AABB leaf clusters via median split."""
+    m = len(centroids)
+    order = np.arange(m, dtype=np.int64)
+    ranges: List[Tuple[int, int]] = []
+    stack: List[Tuple[int, int]] = [(0, m)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= leaf_size:
+            ranges.append((lo, hi))
+            continue
+        sub_idx = order[lo:hi]
+        sub_c = centroids[sub_idx]
+        spans = sub_c.max(axis=0) - sub_c.min(axis=0)
+        axis = int(np.argmax(spans))
+        mid = (lo + hi) // 2
+        part = np.argpartition(sub_c[:, axis], mid - lo)
+        order[lo:hi] = sub_idx[part]
+        stack.append((lo, mid))
+        stack.append((mid, hi))
+    k = len(ranges)
+    leaf_starts = np.empty(k, dtype=np.int64)
+    leaf_ends = np.empty(k, dtype=np.int64)
+    leaf_min = np.empty((k, 3), dtype=np.float64)
+    leaf_max = np.empty((k, 3), dtype=np.float64)
+    pad = 1e-9
+    for li, (lo, hi) in enumerate(ranges):
+        leaf_starts[li] = lo
+        leaf_ends[li] = hi
+        idx = order[lo:hi]
+        leaf_min[li] = tri_min[idx].min(axis=0) - pad
+        leaf_max[li] = tri_max[idx].max(axis=0) + pad
+    return order, np.column_stack((leaf_starts, leaf_ends)), leaf_min, leaf_max
+
+
+def _opposing_wall_min_thickness(
+    v_rel: np.ndarray,
+    faces: np.ndarray,
+    face_normals: np.ndarray,
+) -> float:
+    """Exact SE(3)-invariant inward ray-casting opposing-wall minimum thickness."""
+    v0 = v_rel[faces[:, 0]]
+    v1 = v_rel[faces[:, 1]]
+    v2 = v_rel[faces[:, 2]]
+    centroids = (v0 + v1 + v2) * (1.0 / 3.0)
+    m = len(faces)
+    tri_min = np.minimum(np.minimum(v0, v1), v2)
+    tri_max = np.maximum(np.maximum(v0, v1), v2)
+    e1 = v1 - v0
+    e2 = v2 - v0
+
+    use_bvh = m > 128
+    if use_bvh:
+        order, leaf_bounds, leaf_min, leaf_max = _build_leaf_clusters(tri_min, tri_max, centroids, leaf_size=32)
+        v0_o = v0[order]
+        e1_o = e1[order]
+        e2_o = e2[order]
+        n_o = face_normals[order]
+        orig_id_o = order
+        leaf_sizes = leaf_bounds[:, 1] - leaf_bounds[:, 0]
+    else:
+        order = np.arange(m, dtype=np.int64)
+        leaf_bounds = np.empty((0, 2), dtype=np.int64)
+        leaf_min = np.empty((0, 3), dtype=np.float64)
+        leaf_max = np.empty((0, 3), dtype=np.float64)
+        v0_o = v0
+        e1_o = e1
+        e2_o = e2
+        n_o = face_normals
+        orig_id_o = order
+        leaf_sizes = np.empty(0, dtype=np.int64)
+
+    global_min_t = math.inf
+    batch_size = 256 if use_bvh else m
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for r_start in range(0, m, batch_size):
+            r_end = min(r_start + batch_size, m)
+            n_rays = r_end - r_start
+            ro = centroids[r_start:r_end]  # (B, 3)
+            rn = face_normals[r_start:r_end]  # (B, 3)
+            rd = -rn  # inward into solid material
+
+            if use_bvh:
+                inv_d = np.where(np.abs(rd) > 1e-15, 1.0 / np.where(np.abs(rd) > 1e-15, rd, 1.0), np.inf)
+                # (B, K, 3) slab test
+                t1 = (leaf_min[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                t2 = (leaf_max[None, :, :] - ro[:, None, :]) * inv_d[:, None, :]
+                # Handle axis-parallel rays explicitly
+                parallel = np.abs(rd)[:, None, :] <= 1e-15
+                inside_par = (ro[:, None, :] >= leaf_min[None, :, :]) & (ro[:, None, :] <= leaf_max[None, :, :])
+                tmin_c = np.where(parallel, np.where(inside_par, -np.inf, np.inf), np.minimum(t1, t2))
+                tmax_c = np.where(parallel, np.where(inside_par, np.inf, -np.inf), np.maximum(t1, t2))
+                t_enter = np.max(tmin_c, axis=2)
+                t_exit = np.min(tmax_c, axis=2)
+                hit_leaf = (t_exit >= np.maximum(t_enter, _RAY_HIT_EPS_MM)) & (t_enter < global_min_t + 1e-6)
+                hit_r, hit_l = np.nonzero(hit_leaf)
+                if len(hit_r) == 0:
+                    continue
+                counts = leaf_sizes[hit_l]
+                total_pairs = int(counts.sum())
+                if total_pairs == 0:
+                    continue
+                ray_local = np.repeat(hit_r, counts)
+                starts_rep = np.repeat(leaf_bounds[hit_l, 0], counts)
+                offsets = np.arange(total_pairs, dtype=np.int64) - np.repeat(np.cumsum(counts) - counts, counts)
+                tri_ord = starts_rep + offsets
+            else:
+                ray_local = np.repeat(np.arange(n_rays, dtype=np.int64), m)
+                tri_ord = np.tile(np.arange(m, dtype=np.int64), n_rays)
+
+            ray_global = r_start + ray_local
+            not_self = orig_id_o[tri_ord] != ray_global
+            if not np.any(not_self):
+                continue
+            ray_local = ray_local[not_self]
+            tri_ord = tri_ord[not_self]
+
+            # Exact Moller-Trumbore ray-triangle intersection (vectorized)
+            d_p = rd[ray_local]
+            o_p = ro[ray_local]
+            v0_p = v0_o[tri_ord]
+            e1_p = e1_o[tri_ord]
+            e2_p = e2_o[tri_ord]
+
+            pvec = np.cross(d_p, e2_p)
+            det = np.einsum("ij,ij->i", e1_p, pvec)
+            non_par = np.abs(det) > 1e-15
+            if not np.any(non_par):
+                continue
+            ray_local = ray_local[non_par]
+            tri_ord = tri_ord[non_par]
+            d_p = d_p[non_par]
+            o_p = o_p[non_par]
+            v0_p = v0_p[non_par]
+            e1_p = e1_p[non_par]
+            e2_p = e2_p[non_par]
+            pvec = pvec[non_par]
+            inv_det = 1.0 / det[non_par]
+
+            tvec = o_p - v0_p
+            u = np.einsum("ij,ij->i", tvec, pvec) * inv_det
+            in_u = (u >= -_BARY_EPS) & (u <= 1.0 + _BARY_EPS)
+            if not np.any(in_u):
+                continue
+            ray_local = ray_local[in_u]
+            tri_ord = tri_ord[in_u]
+            d_p = d_p[in_u]
+            e1_p = e1_p[in_u]
+            e2_p = e2_p[in_u]
+            tvec = tvec[in_u]
+            inv_det = inv_det[in_u]
+            u = u[in_u]
+
+            qvec = np.cross(tvec, e1_p)
+            v_bary = np.einsum("ij,ij->i", d_p, qvec) * inv_det
+            in_v = (v_bary >= -_BARY_EPS) & (u + v_bary <= 1.0 + _BARY_EPS)
+            if not np.any(in_v):
+                continue
+            ray_local = ray_local[in_v]
+            tri_ord = tri_ord[in_v]
+            e2_p = e2_p[in_v]
+            qvec = qvec[in_v]
+            inv_det = inv_det[in_v]
+
+            t_hit = np.einsum("ij,ij->i", e2_p, qvec) * inv_det
+            valid_t = np.isfinite(t_hit) & (t_hit > _RAY_HIT_EPS_MM)
+            if not np.any(valid_t):
+                continue
+            ray_local = ray_local[valid_t]
+            tri_ord = tri_ord[valid_t]
+            t_hit = t_hit[valid_t]
+
+            # Find nearest hit per ray in batch, then verify nearest hit is an opposing wall
+            best_t = np.full(n_rays, np.inf, dtype=np.float64)
+            np.minimum.at(best_t, ray_local, t_hit)
+            is_first = t_hit <= best_t[ray_local] * (1.0 + 1e-12) + 1e-12
+            if not np.any(is_first):
+                continue
+            first_rl = ray_local[is_first]
+            first_tri = tri_ord[is_first]
+            first_t = t_hit[is_first]
+            ndot = np.einsum("ij,ij->i", rn[first_rl], n_o[first_tri])
+            opp = ndot <= _OPPOSING_WALL_DOT_MAX
+            if np.any(opp):
+                cand_min = float(first_t[opp].min())
+                if cand_min < global_min_t:
+                    global_min_t = cand_min
+
+    if not math.isfinite(global_min_t) or global_min_t <= 0.0:
+        raise PrintModelError("Unable to measure valid opposing-wall thickness on mesh")
+    return global_min_t
+
+
+def evaluate_hollow_print_readiness(
+    mesh_vertices_lps: Any,
+    mesh_faces: Any,
+    *,
+    build_plate_normal_lps: Any,
+    base_plane_point_lps: Any,
+    min_wall_thickness_mm: float,
+    min_base_contact_area_mm2: float,
+    max_base_planarity_tol_mm: float,
+    drain_holes: Any = (),
+    min_drain_radius_mm: float,
+    articulator_mounts: Any = (),
+    min_mount_edge_margin_mm: float,
+    is_hollow: bool = True,
+) -> HollowPrintReadinessQC:
+    """Evaluate SE(3)-1000mm invariant hollow print readiness, suction-cup relief & articulator mounts.
+
+    All clinical/manufacturing thresholds are mandatory caller-supplied parameters (zero hardcoded defaults).
+    Fails closed with ``PrintModelError`` on malformed, degenerate, non-manifold, bool, NaN/Inf, or
+    duplicate-ID inputs.
+    """
+    if type(is_hollow) is not bool:
+        raise PrintModelError("is_hollow must be a strict bool")
+
+    min_wall = _strict_real(min_wall_thickness_mm, "min_wall_thickness_mm", allow_zero=False)
+    min_area = _strict_real(min_base_contact_area_mm2, "min_base_contact_area_mm2", allow_zero=False)
+    planarity_tol = _strict_real(max_base_planarity_tol_mm, "max_base_planarity_tol_mm", allow_zero=True)
+    min_drain_r = _strict_real(min_drain_radius_mm, "min_drain_radius_mm", allow_zero=False)
+    min_edge_margin = _strict_real(min_mount_edge_margin_mm, "min_mount_edge_margin_mm", allow_zero=True)
+
+    n_hat = _strict_unit_vec3(build_plate_normal_lps, "build_plate_normal_lps")
+    p0 = np.asarray(_strict_vec3_tuple(base_plane_point_lps, "base_plane_point_lps"), dtype=np.float64)
+
+    v_lps, f = _validate_qc_mesh(mesh_vertices_lps, mesh_faces)
+    drains = _coerce_drain_holes(drain_holes)
+    mounts = _coerce_articulator_mounts(articulator_mounts)
+
+    # Shift all mesh coordinates relative to base_plane_point_lps immediately to cancel SE(3) 1000 mm drift.
+    v_rel = v_lps - p0[None, :]
+    if not np.all(np.isfinite(v_rel)) or float(np.max(np.abs(v_rel))) > _MAX_FINITE_MAGNITUDE:
+        raise PrintModelError("Shifted mesh coordinates overflowed safe bounds")
+
+    try:
+        topo = mesh_topology_report(v_rel, f)
+    except Exception as exc:
+        raise PrintModelError("Mesh topology check failed") from exc
+    if (
+        not topo.is_closed_manifold
+        or topo.n_zero_area_faces > 0
+        or topo.n_index_degenerate_faces > 0
+        or topo.n_nonmanifold_edges > 0
+        or not math.isfinite(float(topo.signed_volume))
+        or float(topo.signed_volume) <= 0.0
+    ):
+        raise PrintModelError("Print readiness QC requires a closed outward-oriented manifold mesh without degenerate faces")
+
+    # Face geometry in shifted coordinates
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        v0 = v_rel[f[:, 0]]
+        v1 = v_rel[f[:, 1]]
+        v2 = v_rel[f[:, 2]]
+        cross = np.cross(v1 - v0, v2 - v0)
+        area2 = np.linalg.norm(cross, axis=1)
+        if not np.all(np.isfinite(area2)) or float(area2.min()) <= 2.0 * _AREA_EPS_MM2:
+            raise PrintModelError("Mesh contains zero-area or non-finite faces")
+        areas = 0.5 * area2
+        face_normals = cross / area2[:, None]
+        if not np.all(np.isfinite(face_normals)):
+            raise PrintModelError("Face normal computation produced non-finite values")
+
+    # 1. Flat base planarity & build-plate contact area (mm^2)
+    h_vert = v_rel @ n_hat
+    if not np.all(np.isfinite(h_vert)):
+        raise PrintModelError("Vertex height projection produced non-finite values")
+    h_min_model = float(h_vert.min())
+    h_max_model = float(h_vert.max())
+    model_height = h_max_model - h_min_model
+    if not math.isfinite(model_height) or model_height <= 0.0:
+        raise PrintModelError("Degenerate zero-height model along build_plate_normal_lps")
+
+    face_h = h_vert[f]  # (M, 3)
+    down_align = -(face_normals @ n_hat)
+
+    # Identify exterior base patch: connected components of downward-facing faces
+    # touching the base band or containing the lowest downward-facing vertex.
+    down_idx = np.flatnonzero(down_align >= _BASE_PATCH_COS_MIN)
+    if len(down_idx) > 0:
+        down_faces = f[down_idx]
+        comps = _face_components_for_subset(down_faces)
+        global_min_down_h = float(face_h[down_idx].min())
+        base_patch_list: List[np.ndarray] = []
+        for comp in comps:
+            c_idx = down_idx[comp]
+            c_h = face_h[c_idx]
+            if float(np.abs(c_h).min()) <= planarity_tol + 1e-9 or float(c_h.min()) <= global_min_down_h + 1e-9:
+                base_patch_list.append(c_idx)
+        base_patch_idx = np.concatenate(base_patch_list) if base_patch_list else np.empty(0, dtype=np.int64)
+    else:
+        base_patch_idx = np.empty(0, dtype=np.int64)
+
+    # Contact faces strictly aligned with -build_plate_normal within max_base_planarity_tol_mm
+    contact_mask = (down_align >= _BASE_CONTACT_COS_MIN) & (np.max(np.abs(face_h), axis=1) <= planarity_tol + 1e-12)
+    base_face_count = int(np.count_nonzero(contact_mask))
+    base_contact_area_mm2 = float(areas[contact_mask].sum()) if base_face_count > 0 else 0.0
+
+    if len(base_patch_idx) > 0:
+        patch_dev = float(np.max(np.abs(face_h[base_patch_idx])))
+        below_dev = max(0.0, -h_min_model)
+        base_planarity_error_mm = max(patch_dev, below_dev)
+    else:
+        base_planarity_error_mm = float(np.max(np.abs(h_vert)))
+
+    if not (math.isfinite(base_contact_area_mm2) and math.isfinite(base_planarity_error_mm)):
+        raise PrintModelError("Base planarity/contact measurement produced non-finite values")
+
+    base_planarity_ok = (base_face_count > 0) and (base_planarity_error_mm <= planarity_tol)
+    base_contact_area_ok = (base_face_count > 0) and (base_contact_area_mm2 >= min_area)
+
+    # 2. Hollow shell minimum opposing-wall thickness estimate (mm)
+    measured_min_wall_mm = _opposing_wall_min_thickness(v_rel, f, face_normals)
+    if not math.isfinite(measured_min_wall_mm):
+        raise PrintModelError("Measured wall thickness is non-finite")
+    wall_thickness_ok = measured_min_wall_mm >= min_wall
+
+    # Build 2D base footprint representation (SO(2) rotationally invariant in plane perp to n_hat)
+    u_base, v_base = _inplane_basis(n_hat)
+    pts_2d = np.column_stack((v_rel @ u_base, v_rel @ v_base))
+    base_faces_arr = f[base_patch_idx] if len(base_patch_idx) > 0 else np.empty((0, 3), dtype=np.int64)
+    bedges = _subset_boundary_half_edges(base_faces_arr, len(v_rel))
+    bedge_a = pts_2d[bedges[:, 0]] if len(bedges) > 0 else np.empty((0, 2), dtype=np.float64)
+    bedge_b = pts_2d[bedges[:, 1]] if len(bedges) > 0 else np.empty((0, 2), dtype=np.float64)
+    tri_a = pts_2d[base_faces_arr[:, 0]] if len(base_faces_arr) > 0 else np.empty((0, 2), dtype=np.float64)
+    tri_b = pts_2d[base_faces_arr[:, 1]] if len(base_faces_arr) > 0 else np.empty((0, 2), dtype=np.float64)
+    tri_c = pts_2d[base_faces_arr[:, 2]] if len(base_faces_arr) > 0 else np.empty((0, 2), dtype=np.float64)
+
+    loops = _trace_2d_boundary_loops(bedges, pts_2d)
+    outer_polys = [pts_2d[lp] for lp in loops if _signed_area_2d(pts_2d[lp]) < -_AREA_EPS_MM2]
+    if not outer_polys and loops:
+        # Fallback if all loops have non-negative area (should not occur for valid -n_hat patch)
+        outer_polys = [pts_2d[lp] for lp in loops]
+
+    def _signed_dist_outer(q_2d: np.ndarray) -> float:
+        if not outer_polys:
+            return -math.inf
+        inside = any(_point_in_loop_winding_2d(q_2d, poly) for poly in outer_polys)
+        min_d = math.inf
+        for poly in outer_polys:
+            d_loop = _point_to_segments_2d(q_2d, poly, np.roll(poly, -1, axis=0))
+            if d_loop < min_d:
+                min_d = d_loop
+        return min_d if inside else -min_d
+
+    # 3. Articulator mount socket pairwise non-overlap & base-footprint edge margin check
+    mount_overlap_pairs = 0
+    min_mount_pair_clearance: Optional[float] = None
+    for i in range(len(mounts)):
+        ma = mounts[i]
+        for j in range(i + 1, len(mounts)):
+            mb = mounts[j]
+            clear = _base_planar_dist_3d(ma.center_lps, mb.center_lps, n_hat) - (ma.radius_mm + mb.radius_mm)
+            if not math.isfinite(clear):
+                raise PrintModelError("Non-finite articulator mount pair clearance")
+            if clear <= 0.0:
+                mount_overlap_pairs += 1
+            if min_mount_pair_clearance is None or clear < min_mount_pair_clearance:
+                min_mount_pair_clearance = clear
+
+    mount_all_on_base = True
+    min_mount_edge_margin_meas: Optional[float] = None
+    for ms in mounts:
+        m_rel = np.asarray(ms.center_lps, dtype=np.float64) - p0
+        h_m = float(m_rel @ n_hat)
+        q_m = np.array([float(m_rel @ u_base), float(m_rel @ v_base)], dtype=np.float64)
+        if not (math.isfinite(h_m) and np.all(np.isfinite(q_m))):
+            raise PrintModelError("Non-finite articulator mount projection")
+        if abs(h_m) > planarity_tol + 1e-9 or len(base_faces_arr) == 0:
+            mount_all_on_base = False
+        if len(base_faces_arr) > 0 and len(bedges) > 0:
+            in_base = _point_in_triangles_2d(q_m, tri_a, tri_b, tri_c)
+            d_edge = _point_to_segments_2d(q_m, bedge_a, bedge_b)
+            signed_d = d_edge if in_base else -d_edge
+            edge_margin = signed_d - ms.radius_mm
+        else:
+            edge_margin = -ms.radius_mm
+        if not math.isfinite(edge_margin):
+            raise PrintModelError("Non-finite articulator mount edge margin")
+        if min_mount_edge_margin_meas is None or edge_margin < min_mount_edge_margin_meas:
+            min_mount_edge_margin_meas = edge_margin
+
+    mount_pairwise_non_overlap_ok = mount_overlap_pairs == 0
+    mount_edge_margin_ok = (
+        True
+        if len(mounts) == 0
+        else (
+            mount_all_on_base
+            and min_mount_edge_margin_meas is not None
+            and min_mount_edge_margin_meas >= min_edge_margin
+        )
+    )
+
+    # 4. Suction-cup relief / drain-vent connectivity check
+    valid_drains = 0
+    drain_mount_overlaps = 0
+    for dh in drains:
+        d_rel = np.asarray(dh.center_lps, dtype=np.float64) - p0
+        h_d = float(d_rel @ n_hat)
+        q_d = np.array([float(d_rel @ u_base), float(d_rel @ v_base)], dtype=np.float64)
+        if not (math.isfinite(h_d) and np.all(np.isfinite(q_d))):
+            raise PrintModelError("Non-finite drain hole projection")
+        intersects_mount = False
+        for ms in mounts:
+            if _base_planar_dist_3d(dh.center_lps, ms.center_lps, n_hat) <= (dh.radius_mm + ms.radius_mm):
+                drain_mount_overlaps += 1
+                intersects_mount = True
+        max_vent_h = min(h_max_model + 1e-9, max(min_wall + 2.0 * dh.radius_mm, 0.5 * model_height))
+        near_base_height = (h_d >= -planarity_tol - 1e-9) and (h_d <= max_vent_h)
+        near_base_footprint = len(outer_polys) > 0 and (_signed_dist_outer(q_d) >= -planarity_tol - 1e-9)
+        if (
+            (not intersects_mount)
+            and (dh.radius_mm >= min_drain_r)
+            and near_base_height
+            and near_base_footprint
+        ):
+            valid_drains += 1
+
+    suction_cup_relief_ok = (
+        (valid_drains >= 1 and drain_mount_overlaps == 0)
+        if is_hollow
+        else (drain_mount_overlaps == 0)
+    )
+
+    failed_checks: List[str] = []
+    if not base_planarity_ok:
+        failed_checks.append("base_planarity")
+    if not base_contact_area_ok:
+        failed_checks.append("base_contact_area")
+    if not wall_thickness_ok:
+        failed_checks.append("wall_thickness")
+    if not suction_cup_relief_ok:
+        failed_checks.append("suction_cup_relief")
+    if not mount_pairwise_non_overlap_ok:
+        failed_checks.append("mount_pairwise_non_overlap")
+    if not mount_edge_margin_ok:
+        failed_checks.append("mount_edge_margin")
+
+    overall_status = "PASS" if not failed_checks else "FAIL"
+    return HollowPrintReadinessQC(
+        is_hollow=is_hollow,
+        min_wall_thickness_mm=min_wall,
+        min_base_contact_area_mm2=min_area,
+        max_base_planarity_tol_mm=planarity_tol,
+        min_drain_radius_mm=min_drain_r,
+        min_mount_edge_margin_mm=min_edge_margin,
+        build_plate_normal_lps=(float(n_hat[0]), float(n_hat[1]), float(n_hat[2])),
+        base_face_count=base_face_count,
+        base_contact_area_mm2=base_contact_area_mm2,
+        base_planarity_error_mm=base_planarity_error_mm,
+        measured_min_wall_thickness_mm=measured_min_wall_mm,
+        drain_hole_count=len(drains),
+        valid_drain_hole_count=valid_drains,
+        drain_mount_overlap_count=drain_mount_overlaps,
+        articulator_mount_count=len(mounts),
+        mount_overlap_pair_count=mount_overlap_pairs,
+        min_mount_pair_clearance_mm=min_mount_pair_clearance,
+        min_mount_edge_margin_measured_mm=min_mount_edge_margin_meas,
+        mount_all_on_base=mount_all_on_base,
+        drain_hole_ids=tuple(d.hole_id for d in drains),
+        drain_holes=drains,
+        articulator_mount_ids=tuple(m.mount_id for m in mounts),
+        articulator_mounts=mounts,
+        base_planarity_ok=base_planarity_ok,
+        base_contact_area_ok=base_contact_area_ok,
+        wall_thickness_ok=wall_thickness_ok,
+        suction_cup_relief_ok=suction_cup_relief_ok,
+        mount_pairwise_non_overlap_ok=mount_pairwise_non_overlap_ok,
+        mount_edge_margin_ok=mount_edge_margin_ok,
+        overall_status=overall_status,
+        failed_checks=tuple(failed_checks),
+    )
+
+
 __all__ = [
+    "ArticulatorMountSpec",
     "CleanMesh",
+    "DrainHoleSpec",
+    "HollowPrintReadinessQC",
     "PrintModel",
+    "PrintModelError",
     "build_hollow_model",
     "clean_print_mesh",
+    "evaluate_hollow_print_readiness",
     "hollow_print_model",
 ]
