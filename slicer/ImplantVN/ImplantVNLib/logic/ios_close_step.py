@@ -89,3 +89,554 @@ def report_lines(info: Dict[str, Dict[str, Any]]) -> List[str]:
         else:
             lines.append(f"{name}: KHÔNG ĐÓNG ĐƯỢC (UNKNOWN) — {r.get('error')}")
     return lines
+
+
+# =============================================================================
+# V2-99 (BSP-M6/M8): Tamper-proof, PHI-free SLA Printability & Decimation QC
+# =============================================================================
+
+import json as _json
+import math as _math
+import re as _re
+from dataclasses import fields as _dc_fields
+
+from ivn.mesh_decimate import (
+    DECIMATION_QC_FAILURE_REASONS,
+    DecimationDeviationQC,
+)
+from ivn.mesh_qc import (
+    PRINTABILITY_FAILURE_REASONS,
+    GuidePrintabilityMeshQC,
+)
+
+_QC_MAX_ABS_VAL: float = 1e100
+_QC_MAX_PART_ID_LEN: int = 128
+_QC_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+_QC_PRINT_FIELDS = frozenset(f.name for f in _dc_fields(GuidePrintabilityMeshQC))
+_QC_DEC_FIELDS = frozenset(f.name for f in _dc_fields(DecimationDeviationQC))
+
+_QC_PHI_PATH_RE = _re.compile(r"(?:[/\\]|(?<!\w)[A-Za-z]:|[~])", _re.IGNORECASE)
+_QC_PHI_EMAIL_RE = _re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
+)
+_QC_PHI_SUBSTR_RE = _re.compile(
+    r"(?:patientname|patientbirthdate|patientid|birthdate|benhnhan|ngaysinh|hovaten"
+    r"|hounsfield|misch|lekholm|zarb)",
+    _re.IGNORECASE,
+)
+_QC_PHI_SEP_UNIT_RE = _re.compile(
+    r"(?:^|[\W_])(?:h[._\-\s]+u|g[._\-\s]+v|gr[ae]y[\s_.\-]*values?)(?:$|[\W_])",
+    _re.IGNORECASE,
+)
+_QC_F06_D_GRADE_RE = _re.compile(r"(?:^|[\W_])d[\s_.\-]?[1-4](?:$|[\W_])", _re.IGNORECASE)
+_QC_FORBIDDEN_TOKENS = frozenset(
+    {
+        "patient",
+        "mrn",
+        "dob",
+        "cccd",
+        "cmnd",
+        "ssn",
+        "bn",
+        "sdt",
+        "hu",
+        "gv",
+        "misch",
+        "lekholm",
+        "zarb",
+        "hounsfield",
+        "nan",
+        "inf",
+        "infinity",
+        "true",
+        "false",
+    }
+)
+
+
+class MeshPrintQCError(Exception):
+    """Fail-closed validation error for SLA printability & decimation fidelity QC summaries."""
+
+
+def _qc_validate_part_id(value: Any, name: str = "part_id") -> Optional[str]:
+    """Independent zero-echo strict ASCII PHI/F06/PII guard on part_id."""
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise MeshPrintQCError(f"{name}: chỉ chấp nhận chuỗi ASCII str thuần hoặc None")
+    if not value or not value.strip() or len(value) > _QC_MAX_PART_ID_LEN:
+        raise MeshPrintQCError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+    if any(ord(ch) < 32 or ord(ch) > 126 for ch in value):
+        raise MeshPrintQCError(f"{name}: chỉ chấp nhận ký tự ASCII in được; không lặp lại giá trị")
+    if _QC_PHI_PATH_RE.search(value):
+        raise MeshPrintQCError(f"{name}: từ chối dữ liệu nghi là đường dẫn tệp (PHI); không lặp lại giá trị")
+    for m in _QC_PHI_EMAIL_RE.finditer(value):
+        dom = m.group("dom")
+        if _re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            raise MeshPrintQCError(f"{name}: từ chối dữ liệu nghi là email (PHI); không lặp lại giá trị")
+    compact_digits = _re.sub(r"[\s_.\-()/+,:'\";]+", "", value)
+    if _re.search(r"\d{9,}", compact_digits):
+        raise MeshPrintQCError(f"{name}: từ chối chuỗi chứa >= 9 chữ số (nghi PHI/PII); không lặp lại giá trị")
+    camel = _re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    camel = _re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", camel)
+    alnum = _re.sub(r"([A-Za-z])(\d)", r"\1 \2", camel)
+    alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
+    if (
+        _QC_PHI_SUBSTR_RE.search(value)
+        or _QC_PHI_SEP_UNIT_RE.search(value)
+        or _QC_PHI_SEP_UNIT_RE.search(camel)
+        or _QC_PHI_SEP_UNIT_RE.search(alnum)
+        or _QC_F06_D_GRADE_RE.search(camel)
+    ):
+        raise MeshPrintQCError(f"{name}: từ chối nhãn nghi là PHI hoặc mật độ xương F06; không lặp lại giá trị")
+    tokens = {tok for tok in _re.split(r"[^A-Za-z0-9]+", alnum.lower()) if tok}
+    if tokens & _QC_FORBIDDEN_TOKENS:
+        raise MeshPrintQCError(f"{name}: từ chối mã nghi là PHI/F06 hoặc literal bị cấm; không lặp lại giá trị")
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+
+    try:
+        reject_quantitative_density(value, _path=name)
+    except BoneQualityError:
+        raise MeshPrintQCError(f"{name}: từ chối chỉ số mật độ xương bị cấm (F06); không lặp lại giá trị") from None
+    return value
+
+
+def _qc_exact_float(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    allow_negative: bool = False,
+    min_value: Optional[float] = None,
+) -> float:
+    if type(value) is not float:
+        raise MeshPrintQCError(f"{name}: yêu cầu float thuần (từ chối bool/lớp con)")
+    if not _math.isfinite(value) or abs(value) > _QC_MAX_ABS_VAL:
+        raise MeshPrintQCError(f"{name}: giá trị không hữu hạn hoặc vượt giới hạn số học")
+    if not allow_negative and (value < 0.0 or (value == 0.0 and not allow_zero)):
+        raise MeshPrintQCError(f"{name}: giá trị ngoài miền dương hợp lệ")
+    if min_value is not None and value < min_value:
+        raise MeshPrintQCError(f"{name}: giá trị < {min_value}")
+    return 0.0 if value == 0.0 else value
+
+
+def _qc_exact_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int = 0,
+    max_value: int = (1 << 62),
+) -> int:
+    if type(value) is not int:
+        raise MeshPrintQCError(f"{name}: yêu cầu int thuần (từ chối bool/lớp con)")
+    if value < min_value or value > max_value:
+        raise MeshPrintQCError(f"{name}: giá trị nguyên nằm ngoài phạm vi hợp lệ")
+    return value
+
+
+def _qc_exact_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        raise MeshPrintQCError(f"{name}: yêu cầu bool thuần")
+    return value
+
+
+def _verify_and_serialize_printability(qc: Any) -> Dict[str, Any]:
+    if type(qc) is not GuidePrintabilityMeshQC:
+        raise MeshPrintQCError("printability_qc phải là đúng kiểu GuidePrintabilityMeshQC (từ chối lớp con)")
+    inst_dict = object.__getattribute__(qc, "__dict__")
+    if "validate" in inst_dict or set(inst_dict.keys()) != _QC_PRINT_FIELDS:
+        raise MeshPrintQCError("printability_qc: __dict__ không khớp định nghĩa hoặc có thuộc tính giả mạo")
+    try:
+        GuidePrintabilityMeshQC.validate(qc)
+    except Exception:
+        raise MeshPrintQCError("printability_qc không vượt qua kiểm định nội tại; không lặp lại giá trị") from None
+
+    # Independent algebraic re-verification
+    part_id = _qc_validate_part_id(inst_dict["part_id"], "printability_qc.part_id")
+    n_v = _qc_exact_int(inst_dict["n_vertices"], "printability_qc.n_vertices", min_value=3)
+    n_ref = _qc_exact_int(inst_dict["n_referenced_vertices"], "printability_qc.n_referenced_vertices", min_value=3, max_value=n_v)
+    n_f = _qc_exact_int(inst_dict["n_faces"], "printability_qc.n_faces", min_value=1)
+    n_e = _qc_exact_int(inst_dict["n_edges"], "printability_qc.n_edges", min_value=3)
+    n_bnd = _qc_exact_int(inst_dict["n_boundary_edges"], "printability_qc.n_boundary_edges", min_value=0, max_value=n_e)
+    n_nme = _qc_exact_int(inst_dict["n_non_manifold_edges"], "printability_qc.n_non_manifold_edges", min_value=0, max_value=n_e)
+    n_nmv = _qc_exact_int(inst_dict["n_non_manifold_vertices"], "printability_qc.n_non_manifold_vertices", min_value=0, max_value=n_ref)
+    n_inc = _qc_exact_int(inst_dict["n_inconsistent_edges"], "printability_qc.n_inconsistent_edges", min_value=0, max_value=n_e)
+    n_comp = _qc_exact_int(inst_dict["n_components"], "printability_qc.n_components", min_value=1, max_value=n_f)
+    euler = _qc_exact_int(inst_dict["euler_characteristic"], "printability_qc.euler_characteristic", min_value=-(1 << 60), max_value=(1 << 60))
+    if euler != n_ref - n_e + n_f:
+        raise MeshPrintQCError("printability_qc: đặc trưng Euler không khớp V_ref - E + F")
+
+    wt = _qc_exact_bool(inst_dict["is_watertight"], "printability_qc.is_watertight")
+    cm = _qc_exact_bool(inst_dict["is_closed_manifold"], "printability_qc.is_closed_manifold")
+    if wt is not ((n_bnd == 0) and (n_nme == 0)):
+        raise MeshPrintQCError("printability_qc: is_watertight không nhất quán")
+    if cm is not (wt and (n_inc == 0) and (n_nmv == 0)):
+        raise MeshPrintQCError("printability_qc: is_closed_manifold không nhất quán")
+
+    chk_si = _qc_exact_bool(inst_dict["check_self_intersections"], "printability_qc.check_self_intersections")
+    max_pairs = n_f * (n_f - 1) // 2
+    if chk_si:
+        n_si: Optional[int] = _qc_exact_int(inst_dict["n_self_intersections"], "printability_qc.n_self_intersections", min_value=0, max_value=max_pairs)
+    else:
+        if inst_dict["n_self_intersections"] is not None:
+            raise MeshPrintQCError("printability_qc: n_self_intersections phải là None khi check_self_intersections=False")
+        n_si = None
+
+    min_edge_m = _qc_exact_float(inst_dict["min_edge_length_mm_measured"], "printability_qc.min_edge_length_mm_measured")
+    max_ar_m = _qc_exact_float(inst_dict["max_aspect_ratio_measured"], "printability_qc.max_aspect_ratio_measured", min_value=1.0)
+    area = _qc_exact_float(inst_dict["surface_area_mm2"], "printability_qc.surface_area_mm2")
+
+    raw_cvols = inst_dict["component_signed_volumes_mm3"]
+    if type(raw_cvols) is not tuple or len(raw_cvols) > n_comp:
+        raise MeshPrintQCError("printability_qc: component_signed_volumes_mm3 phải là tuple có độ dài <= n_components")
+    cvols = [
+        _qc_exact_float(vc, f"printability_qc.component_signed_volumes_mm3[{i}]", allow_zero=True, allow_negative=True)
+        for i, vc in enumerate(raw_cvols)
+    ]
+    n_inv = _qc_exact_int(inst_dict["n_inverted_components"], "printability_qc.n_inverted_components", min_value=0, max_value=len(cvols))
+    if n_inv != sum(1 for vc in cvols if vc <= 0.0):
+        raise MeshPrintQCError("printability_qc: n_inverted_components không khớp component_signed_volumes_mm3")
+    n_nest = _qc_exact_int(
+        inst_dict["n_nested_shell_pairs"],
+        "printability_qc.n_nested_shell_pairs",
+        min_value=0,
+        max_value=len(cvols) * (len(cvols) - 1) // 2,
+    )
+
+    if cm:
+        if len(cvols) != n_comp:
+            raise MeshPrintQCError("printability_qc: lưới kín đa tạp phải có đủ thể tích thành phần")
+        vol: Optional[float] = _qc_exact_float(inst_dict["volume_mm3"], "printability_qc.volume_mm3", allow_zero=True, allow_negative=True)
+        if not _math.isclose(vol, _math.fsum(cvols), rel_tol=1e-9, abs_tol=1e-9):
+            raise MeshPrintQCError("printability_qc: volume_mm3 không khớp tổng thể tích thành phần")
+        if n_inv == 0 and vol <= 0.0:
+            raise MeshPrintQCError("printability_qc: n_inverted_components=0 nhưng volume_mm3 <= 0")
+        if vol != 0.0 and (n_si is None or n_si == 0):
+            lhs = _math.log(36.0 * _math.pi) + 2.0 * _math.log(abs(vol))
+            rhs = 3.0 * _math.log(area) + _math.log(1.0 + 1e-6)
+            if lhs > rhs:
+                raise MeshPrintQCError("printability_qc: vi phạm bất đẳng thức đẳng chu 36*pi*V^2 <= A^3*(1+1e-6)")
+    else:
+        if inst_dict["volume_mm3"] is not None:
+            raise MeshPrintQCError("printability_qc: lưới hở/non-manifold phải có volume_mm3=None")
+        vol = None
+
+    min_edge_t = _qc_exact_float(inst_dict["min_edge_length_mm"], "printability_qc.min_edge_length_mm")
+    max_ar_t = _qc_exact_float(inst_dict["max_aspect_ratio"], "printability_qc.max_aspect_ratio", min_value=1.0)
+    min_vol_t = _qc_exact_float(inst_dict["min_wall_volume_mm3"], "printability_qc.min_wall_volume_mm3")
+    max_si_t = _qc_exact_int(inst_dict["max_self_intersections"], "printability_qc.max_self_intersections", min_value=0)
+    max_nm_t = _qc_exact_int(inst_dict["max_non_manifold_edges"], "printability_qc.max_non_manifold_edges", min_value=0)
+    max_bnd_t = _qc_exact_int(inst_dict["max_boundary_edges"], "printability_qc.max_boundary_edges", min_value=0)
+
+    exp_reasons: List[str] = []
+    if n_bnd > max_bnd_t:
+        exp_reasons.append("BOUNDARY_EDGES_EXCEEDED")
+    if n_nme > max_nm_t:
+        exp_reasons.append("NON_MANIFOLD_EDGES_EXCEEDED")
+    if n_nmv > 0:
+        exp_reasons.append("NON_MANIFOLD_VERTICES_DETECTED")
+    if n_inc > 0:
+        exp_reasons.append("INCONSISTENT_WINDING")
+    if chk_si and n_si is not None and n_si > max_si_t:
+        exp_reasons.append("SELF_INTERSECTIONS_EXCEEDED")
+    if min_edge_m < min_edge_t:
+        exp_reasons.append("MIN_EDGE_LENGTH_BELOW_THRESHOLD")
+    if max_ar_m > max_ar_t:
+        exp_reasons.append("MAX_ASPECT_RATIO_EXCEEDED")
+    if n_inv > 0:
+        exp_reasons.append("INVERTED_COMPONENT_VOLUME")
+    if n_nest > 0:
+        exp_reasons.append("NESTED_CLOSED_SHELLS")
+    if vol is None:
+        exp_reasons.append("VOLUME_UNVERIFIABLE_OPEN_OR_NONMANIFOLD")
+    elif vol < min_vol_t:
+        exp_reasons.append("MIN_WALL_VOLUME_BELOW_THRESHOLD")
+
+    raw_reasons = inst_dict["failure_reasons"]
+    if type(raw_reasons) is not tuple or any(type(r) is not str or r not in PRINTABILITY_FAILURE_REASONS for r in raw_reasons):
+        raise MeshPrintQCError("printability_qc: failure_reasons không hợp lệ")
+    if list(raw_reasons) != exp_reasons:
+        raise MeshPrintQCError("printability_qc: failure_reasons mâu thuẫn với các chỉ số đo")
+    exp_passed = len(exp_reasons) == 0
+    exp_status = "PASS" if exp_passed else "FAIL"
+    status = inst_dict["status"]
+    passed = _qc_exact_bool(inst_dict["passed"], "printability_qc.passed")
+    if type(status) is not str or status not in _QC_ALLOWED_STATUSES or status != exp_status or passed is not exp_passed:
+        raise MeshPrintQCError("printability_qc: status/passed mâu thuẫn với failure_reasons")
+
+    return {
+        "part_id": part_id,
+        "status": exp_status,
+        "passed": exp_passed,
+        "n_vertices": n_v,
+        "n_referenced_vertices": n_ref,
+        "n_faces": n_f,
+        "n_edges": n_e,
+        "n_boundary_edges": n_bnd,
+        "n_non_manifold_edges": n_nme,
+        "n_non_manifold_vertices": n_nmv,
+        "n_inconsistent_edges": n_inc,
+        "n_components": n_comp,
+        "euler_characteristic": euler,
+        "is_watertight": wt,
+        "is_closed_manifold": cm,
+        "check_self_intersections": chk_si,
+        "n_self_intersections": n_si,
+        "min_edge_length_mm_measured": min_edge_m,
+        "max_aspect_ratio_measured": max_ar_m,
+        "surface_area_mm2": area,
+        "volume_mm3": vol,
+        "component_signed_volumes_mm3": cvols,
+        "n_inverted_components": n_inv,
+        "n_nested_shell_pairs": n_nest,
+        "thresholds": {
+            "min_edge_length_mm": min_edge_t,
+            "max_aspect_ratio": max_ar_t,
+            "min_wall_volume_mm3": min_vol_t,
+            "max_self_intersections": max_si_t,
+            "max_non_manifold_edges": max_nm_t,
+            "max_boundary_edges": max_bnd_t,
+        },
+        "failure_reasons": exp_reasons,
+    }
+
+
+def _verify_and_serialize_decimation(qc: Any) -> Dict[str, Any]:
+    if type(qc) is not DecimationDeviationQC:
+        raise MeshPrintQCError("decimation_qc phải là đúng kiểu DecimationDeviationQC (từ chối lớp con)")
+    inst_dict = object.__getattribute__(qc, "__dict__")
+    if "validate" in inst_dict or set(inst_dict.keys()) != _QC_DEC_FIELDS:
+        raise MeshPrintQCError("decimation_qc: __dict__ không khớp định nghĩa hoặc có thuộc tính giả mạo")
+    try:
+        DecimationDeviationQC.validate(qc)
+    except Exception:
+        raise MeshPrintQCError("decimation_qc không vượt qua kiểm định nội tại; không lặp lại giá trị") from None
+
+    # Independent algebraic re-verification
+    o_nf = _qc_exact_int(inst_dict["orig_n_faces"], "decimation_qc.orig_n_faces", min_value=1)
+    d_nf = _qc_exact_int(inst_dict["dec_n_faces"], "decimation_qc.dec_n_faces", min_value=1)
+    red_ratio = _qc_exact_float(inst_dict["face_reduction_ratio"], "decimation_qc.face_reduction_ratio", allow_zero=True, allow_negative=True)
+    if not _math.isclose(red_ratio, 1.0 - (d_nf / o_nf), rel_tol=1e-12, abs_tol=1e-12):
+        raise MeshPrintQCError("decimation_qc: face_reduction_ratio không khớp")
+
+    n_os = _qc_exact_int(inst_dict["n_orig_samples"], "decimation_qc.n_orig_samples", min_value=o_nf + 6)
+    n_ds = _qc_exact_int(inst_dict["n_dec_samples"], "decimation_qc.n_dec_samples", min_value=d_nf + 6)
+
+    fwd_h = _qc_exact_float(inst_dict["forward_hausdorff_mm"], "decimation_qc.forward_hausdorff_mm", allow_zero=True)
+    bwd_h = _qc_exact_float(inst_dict["backward_hausdorff_mm"], "decimation_qc.backward_hausdorff_mm", allow_zero=True)
+    haus = _qc_exact_float(inst_dict["hausdorff_mm"], "decimation_qc.hausdorff_mm", allow_zero=True)
+    if not _math.isclose(haus, max(fwd_h, bwd_h), rel_tol=1e-12, abs_tol=1e-12):
+        raise MeshPrintQCError("decimation_qc: hausdorff_mm không khớp max(forward, backward)")
+
+    fwd_r = _qc_exact_float(inst_dict["forward_rms_mm"], "decimation_qc.forward_rms_mm", allow_zero=True)
+    bwd_r = _qc_exact_float(inst_dict["backward_rms_mm"], "decimation_qc.backward_rms_mm", allow_zero=True)
+    rms = _qc_exact_float(inst_dict["rms_mm"], "decimation_qc.rms_mm", allow_zero=True)
+    if fwd_r > fwd_h + 1e-9 or bwd_r > bwd_h + 1e-9 or rms > haus + 1e-9:
+        raise MeshPrintQCError("decimation_qc: vi phạm bất đẳng thức rms <= hausdorff + 1e-9")
+    if not _math.isclose(rms, _math.hypot(fwd_r, bwd_r) / _math.sqrt(2.0), rel_tol=1e-9, abs_tol=1e-12):
+        raise MeshPrintQCError("decimation_qc: rms_mm không khớp công thức kết hợp hai chiều")
+
+    o_euler = _qc_exact_int(inst_dict["orig_euler"], "decimation_qc.orig_euler", min_value=-(1 << 60), max_value=(1 << 60))
+    d_euler = _qc_exact_int(inst_dict["dec_euler"], "decimation_qc.dec_euler", min_value=-(1 << 60), max_value=(1 << 60))
+    o_comp = _qc_exact_int(inst_dict["orig_n_components"], "decimation_qc.orig_n_components", min_value=1, max_value=o_nf)
+    d_comp = _qc_exact_int(inst_dict["dec_n_components"], "decimation_qc.dec_n_components", min_value=1, max_value=d_nf)
+    o_bnd = _qc_exact_int(inst_dict["orig_n_boundary_edges"], "decimation_qc.orig_n_boundary_edges", min_value=0)
+    d_bnd = _qc_exact_int(inst_dict["dec_n_boundary_edges"], "decimation_qc.dec_n_boundary_edges", min_value=0)
+    o_nme = _qc_exact_int(inst_dict["orig_n_non_manifold_edges"], "decimation_qc.orig_n_non_manifold_edges", min_value=0)
+    d_nme = _qc_exact_int(inst_dict["dec_n_non_manifold_edges"], "decimation_qc.dec_n_non_manifold_edges", min_value=0)
+    o_nmv = _qc_exact_int(inst_dict["orig_n_non_manifold_vertices"], "decimation_qc.orig_n_non_manifold_vertices", min_value=0)
+    d_nmv = _qc_exact_int(inst_dict["dec_n_non_manifold_vertices"], "decimation_qc.dec_n_non_manifold_vertices", min_value=0)
+    o_inc = _qc_exact_int(inst_dict["orig_n_inconsistent_edges"], "decimation_qc.orig_n_inconsistent_edges", min_value=0)
+    d_inc = _qc_exact_int(inst_dict["dec_n_inconsistent_edges"], "decimation_qc.dec_n_inconsistent_edges", min_value=0)
+
+    o_closed = _qc_exact_bool(inst_dict["orig_is_closed_manifold"], "decimation_qc.orig_is_closed_manifold")
+    d_closed = _qc_exact_bool(inst_dict["dec_is_closed_manifold"], "decimation_qc.dec_is_closed_manifold")
+    if o_closed is not ((o_bnd == 0) and (o_nme == 0) and (o_nmv == 0) and (o_inc == 0)):
+        raise MeshPrintQCError("decimation_qc: orig_is_closed_manifold không nhất quán")
+    if d_closed is not ((d_bnd == 0) and (d_nme == 0) and (d_nmv == 0) and (d_inc == 0)):
+        raise MeshPrintQCError("decimation_qc: dec_is_closed_manifold không nhất quán")
+
+    o_inv = _qc_exact_int(inst_dict["orig_n_inverted_components"], "decimation_qc.orig_n_inverted_components", min_value=0, max_value=o_comp)
+    d_inv = _qc_exact_int(inst_dict["dec_n_inverted_components"], "decimation_qc.dec_n_inverted_components", min_value=0, max_value=d_comp)
+    if (not o_closed and o_inv != 0) or (not d_closed and d_inv != 0):
+        raise MeshPrintQCError("decimation_qc: lưới hở không được có n_inverted_components != 0")
+
+    if o_closed:
+        o_vol: Optional[float] = _qc_exact_float(inst_dict["orig_volume_mm3"], "decimation_qc.orig_volume_mm3", allow_zero=True, allow_negative=True)
+        if o_vol <= 0.0 and o_inv == 0:
+            raise MeshPrintQCError("decimation_qc: orig_volume_mm3 <= 0 nhưng orig_n_inverted_components == 0")
+    else:
+        if inst_dict["orig_volume_mm3"] is not None:
+            raise MeshPrintQCError("decimation_qc: orig_volume_mm3 phải là None")
+        o_vol = None
+
+    if d_closed:
+        d_vol: Optional[float] = _qc_exact_float(inst_dict["dec_volume_mm3"], "decimation_qc.dec_volume_mm3", allow_zero=True, allow_negative=True)
+        if d_vol <= 0.0 and d_inv == 0:
+            raise MeshPrintQCError("decimation_qc: dec_volume_mm3 <= 0 nhưng dec_n_inverted_components == 0")
+    else:
+        if inst_dict["dec_volume_mm3"] is not None:
+            raise MeshPrintQCError("decimation_qc: dec_volume_mm3 phải là None")
+        d_vol = None
+
+    if o_vol is not None and d_vol is not None and o_vol != 0.0:
+        v_drift: Optional[float] = _qc_exact_float(inst_dict["volume_drift_pct"], "decimation_qc.volume_drift_pct", allow_zero=True)
+        exp_drift = 100.0 * abs(d_vol - o_vol) / abs(o_vol)
+        if not _math.isfinite(exp_drift) or not _math.isclose(v_drift, exp_drift, rel_tol=1e-9, abs_tol=1e-9):
+            raise MeshPrintQCError("decimation_qc: volume_drift_pct không khớp")
+    else:
+        if inst_dict["volume_drift_pct"] is not None:
+            raise MeshPrintQCError("decimation_qc: volume_drift_pct phải là None")
+        v_drift = None
+
+    topo_pres = _qc_exact_bool(inst_dict["topology_preserved"], "decimation_qc.topology_preserved")
+    req_topo = _qc_exact_bool(inst_dict["require_topology_preservation"], "decimation_qc.require_topology_preservation")
+    exp_topo = (
+        o_euler == d_euler
+        and o_comp == d_comp
+        and o_bnd == d_bnd
+        and o_nme == d_nme
+        and o_nmv == d_nmv
+        and o_inc == d_inc
+    )
+    if topo_pres is not exp_topo:
+        raise MeshPrintQCError("decimation_qc: topology_preserved không nhất quán")
+
+    max_h_t = _qc_exact_float(inst_dict["max_hausdorff_mm"], "decimation_qc.max_hausdorff_mm")
+    max_r_t = _qc_exact_float(inst_dict["max_rms_mm"], "decimation_qc.max_rms_mm")
+    max_v_t = _qc_exact_float(inst_dict["max_volume_drift_pct"], "decimation_qc.max_volume_drift_pct")
+
+    exp_reasons: List[str] = []
+    if haus > max_h_t:
+        exp_reasons.append("HAUSDORFF_EXCEEDED")
+    if rms > max_r_t:
+        exp_reasons.append("RMS_EXCEEDED")
+    if v_drift is None or o_vol is None or d_vol is None:
+        exp_reasons.append("VOLUME_DRIFT_UNVERIFIABLE")
+    else:
+        if o_vol <= 0.0 or d_vol <= 0.0 or o_inv > 0 or d_inv > 0:
+            exp_reasons.append("ORIENTATION_OR_VOLUME_SIGN_INVALID")
+        if v_drift > max_v_t:
+            exp_reasons.append("VOLUME_DRIFT_EXCEEDED")
+    if req_topo and not topo_pres:
+        exp_reasons.append("TOPOLOGY_NOT_PRESERVED")
+
+    raw_reasons = inst_dict["failure_reasons"]
+    if type(raw_reasons) is not tuple or any(type(r) is not str or r not in DECIMATION_QC_FAILURE_REASONS for r in raw_reasons):
+        raise MeshPrintQCError("decimation_qc: failure_reasons không hợp lệ")
+    if list(raw_reasons) != exp_reasons:
+        raise MeshPrintQCError("decimation_qc: failure_reasons mâu thuẫn với các chỉ số đo")
+    exp_passed = len(exp_reasons) == 0
+    exp_status = "PASS" if exp_passed else "FAIL"
+    status = inst_dict["status"]
+    passed = _qc_exact_bool(inst_dict["passed"], "decimation_qc.passed")
+    if type(status) is not str or status not in _QC_ALLOWED_STATUSES or status != exp_status or passed is not exp_passed:
+        raise MeshPrintQCError("decimation_qc: status/passed mâu thuẫn với failure_reasons")
+
+    return {
+        "status": exp_status,
+        "passed": exp_passed,
+        "orig_n_faces": o_nf,
+        "dec_n_faces": d_nf,
+        "face_reduction_ratio": red_ratio,
+        "n_orig_samples": n_os,
+        "n_dec_samples": n_ds,
+        "forward_hausdorff_mm": fwd_h,
+        "backward_hausdorff_mm": bwd_h,
+        "hausdorff_mm": haus,
+        "forward_rms_mm": fwd_r,
+        "backward_rms_mm": bwd_r,
+        "rms_mm": rms,
+        "orig_volume_mm3": o_vol,
+        "dec_volume_mm3": d_vol,
+        "orig_n_inverted_components": o_inv,
+        "dec_n_inverted_components": d_inv,
+        "volume_drift_pct": v_drift,
+        "orig_euler": o_euler,
+        "dec_euler": d_euler,
+        "orig_n_components": o_comp,
+        "dec_n_components": d_comp,
+        "orig_n_boundary_edges": o_bnd,
+        "dec_n_boundary_edges": d_bnd,
+        "orig_n_non_manifold_edges": o_nme,
+        "dec_n_non_manifold_edges": d_nme,
+        "orig_n_non_manifold_vertices": o_nmv,
+        "dec_n_non_manifold_vertices": d_nmv,
+        "orig_n_inconsistent_edges": o_inc,
+        "dec_n_inconsistent_edges": d_inc,
+        "orig_is_closed_manifold": o_closed,
+        "dec_is_closed_manifold": d_closed,
+        "topology_preserved": topo_pres,
+        "require_topology_preservation": req_topo,
+        "thresholds": {
+            "max_hausdorff_mm": max_h_t,
+            "max_rms_mm": max_r_t,
+            "max_volume_drift_pct": max_v_t,
+        },
+        "failure_reasons": exp_reasons,
+    }
+
+
+def print_and_decimation_qc_summary(
+    printability_qc: Optional[GuidePrintabilityMeshQC] = None,
+    decimation_qc: Optional[DecimationDeviationQC] = None,
+    *,
+    part_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read-only, tamper-proof, PHI-free, ``allow_nan=False`` SLA printability & decimation QC summary.
+
+    Enforces exact dataclass types, exact ``__dict__`` keys, absence of shadowed ``validate``,
+    class-level ``validate`` plus independent algebraic re-verification, zero-echo ASCII PHI/F06/PII
+    guard on ``part_id``, ``ESTIMATED`` / ``draft_ai`` / ``requires_doctor_confirmation=True`` labels,
+    and never mutates ``ReviewGraph``.
+    """
+    clean_part_id = _qc_validate_part_id(part_id, "part_id")
+    evaluated_checks: List[str] = []
+    blocking_reasons: List[str] = []
+
+    print_payload: Dict[str, Any]
+    if printability_qc is None:
+        print_payload = {"status": "NOT_EVALUATED", "passed": False}
+    else:
+        print_payload = _verify_and_serialize_printability(printability_qc)
+        evaluated_checks.append("guide_printability_mesh_qc")
+        blocking_reasons.extend(print_payload["failure_reasons"])
+        if clean_part_id is not None and print_payload["part_id"] is not None and clean_part_id != print_payload["part_id"]:
+            raise MeshPrintQCError("part_id không khớp với printability_qc.part_id")
+
+    dec_payload: Dict[str, Any]
+    if decimation_qc is None:
+        dec_payload = {"status": "NOT_EVALUATED", "passed": False}
+    else:
+        dec_payload = _verify_and_serialize_decimation(decimation_qc)
+        evaluated_checks.append("decimation_geometric_fidelity")
+        blocking_reasons.extend(dec_payload["failure_reasons"])
+
+    effective_part_id = clean_part_id if clean_part_id is not None else print_payload.get("part_id")
+
+    if not evaluated_checks:
+        overall_status = "UNKNOWN"
+        blocking_reasons.append("NO_QC_INPUTS_PROVIDED")
+    elif print_payload["status"] == "FAIL" or dec_payload["status"] == "FAIL":
+        overall_status = "FAIL"
+    else:
+        overall_status = "PASS"
+
+    payload: Dict[str, Any] = {
+        "summary_kind": "sla_guide_printability_and_decimation_fidelity_qc",
+        "part_id": effective_part_id,
+        "overall_status": overall_status,
+        "status": overall_status,
+        "passed": overall_status == "PASS",
+        "label": "ESTIMATED",
+        "measurement_label": "ESTIMATED",
+        "review_status": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "phi_free": True,
+        "evaluated_checks": evaluated_checks,
+        "blocking_reasons": blocking_reasons,
+        "printability_qc": print_payload,
+        "decimation_qc": dec_payload,
+    }
+    _json.dumps(payload, allow_nan=False, ensure_ascii=False)
+    return payload
