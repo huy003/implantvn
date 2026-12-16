@@ -608,7 +608,7 @@ def _validate_volume(volume: object) -> tuple[np.ndarray, np.ndarray, tuple[floa
     return volume.data, aff, spacing
 
 
-def _validate_arch_curve(arch: object) -> ArchCurve:
+def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> ArchCurve:
     """Strictly validate an :class:`ArchCurve` instance before sampling or projection."""
     if not isinstance(arch, ArchCurve):
         raise PanoError(f"arch: expected ArchCurve, got {type(arch).__name__}")
@@ -676,7 +676,16 @@ def _validate_arch_curve(arch: object) -> ArchCurve:
     bow_ax_perp = bow_ax - float(np.dot(bow_ax, u_ax)) * u_ax
     bow_ax_len = float(np.linalg.norm(bow_ax_perp))
     if bow_ax_len <= _GEOM_EPS:
-        raise PanoError("arch: collinear axial sample points")
+        if not allow_collinear:
+            raise PanoError("arch: collinear axial sample points")
+        seg_xy = np.diff(pts[:, :2], axis=0)
+        if not np.all(np.sum(seg_xy * tans[:-1, :2], axis=1) > 0.0):
+            raise PanoError("arch: sample_tangents_lps must progress forward along sample_points_lps")
+        if float(u_ax[0]) <= 0.0:
+            raise PanoError(
+                "arch: curve orientation must run Patient Right (-X) to Patient Left (+X)"
+            )
+        return arch
     a_ax = bow_ax_perp / bow_ax_len
     if float(a_ax[1]) > _MAX_POSTERIOR_CHORD_TILT_SIN or float(u_ax[0] * a_ax[1] - u_ax[1] * a_ax[0]) >= 0.0:
         raise PanoError(

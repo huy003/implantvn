@@ -1998,6 +1998,7 @@ class _BoundaryFaces:
     second: np.ndarray
     patch_axis: np.ndarray | None = None
     pairs: list[tuple[int, int]] = field(default_factory=list)
+    all_pairs: list[tuple[int, int]] = field(default_factory=list)
 
 
 def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indices=False):
@@ -2034,18 +2035,22 @@ def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indice
                 if len(unrelated) and _coplanar_overlap(
                         ta[unrelated], tb[unrelated], na[unrelated], nb[unrelated], include_touch=True).any():
                     return True
-            patch = flat[_coplanar_overlap(ta[flat], tb[flat], na[flat], nb[flat])]
-            if len(patch) and (include_touch or np.any(np.einsum("ij,ij->i", na[patch], nb[patch]) > 0)):
-                return True
-            if boundary is not None:
-                # An opposing plane can support edge contacts too. Prefer a
-                # positive-area patch when one is available.
-                if len(patch):
-                    boundary.patch_axis = na[patch[0]].copy()
-                elif boundary.patch_axis is None:
-                    opposed = flat[np.einsum("ij,ij->i", na[flat], nb[flat]) < 0]
-                    if len(opposed):
-                        boundary.patch_axis = na[opposed[0]].copy()
+            touch_flat = _coplanar_overlap(ta[flat], tb[flat], na[flat], nb[flat], include_touch=True)
+            possible[flat[~touch_flat]] = False
+            flat_touch = flat[touch_flat]
+            if len(flat_touch):
+                patch = flat_touch[_coplanar_overlap(ta[flat_touch], tb[flat_touch], na[flat_touch], nb[flat_touch])]
+                if len(patch) and (include_touch or np.any(np.einsum("ij,ij->i", na[patch], nb[patch]) > 0)):
+                    return True
+                if boundary is not None:
+                    # An opposing plane can support edge contacts too. Prefer a
+                    # positive-area patch when one is available.
+                    if len(patch):
+                        boundary.patch_axis = na[patch[0]].copy()
+                    elif boundary.patch_axis is None:
+                        opposed = flat_touch[np.einsum("ij,ij->i", na[flat_touch], nb[flat_touch]) < 0]
+                        if len(opposed):
+                            boundary.patch_axis = na[opposed[0]].copy()
         if not possible.any():
             continue
         cut = possible & (norm > eps)
@@ -2074,7 +2079,11 @@ def _surface_crossing(a, b, boundary=None, *, include_touch=False, shared_indice
                 boundary.first[ia] = True
                 boundary.second[ib] = True
                 remaining = _BOUNDARY_PAIR_LIMIT - len(boundary.pairs)
-                boundary.pairs.extend(zip(ia[:remaining], ib[:remaining]))
+                if remaining > 0:
+                    boundary.pairs.extend(zip(ia[:remaining], ib[:remaining]))
+                rem_all = 4096 - len(boundary.all_pairs)
+                if rem_all > 0:
+                    boundary.all_pairs.extend(zip(ia[:rem_all], ib[:rem_all]))
     return None if ambiguous else False
 
 
@@ -2116,6 +2125,327 @@ def _boundary_edge_axes(a, b, pairs):
         yield from np.cross(ea[:, None, :], eb[None, :, :]).reshape(-1, 3)
 
 
+def _same_mesh_cone_axes(mesh, face_ids):
+    """Convex-hull cone normals from pairs of edges in a small boundary vertex star."""
+    if len(face_ids) < 2 or len(face_ids) > 16:
+        return
+    tris = mesh.vertices[mesh.faces[face_ids]]
+    edges = (np.roll(tris, -1, axis=1) - tris).reshape(-1, 3)
+    lengths = np.linalg.norm(edges, axis=1)
+    edges = edges[lengths > _ZERO_DIST_EPS] / lengths[lengths > _ZERO_DIST_EPS, None]
+    if len(edges) >= 2:
+        yield from np.cross(edges[:, None, :], edges[None, :, :]).reshape(-1, 3)
+
+
+def _non_boundary_shell_inside(src, dst, boundary_mask) -> bool:
+    """Check whether any connected shell of ``src`` devoid of boundary contacts lies inside ``dst``."""
+    labels = _vertex_components(src.faces, len(src.vertices))
+    face_comp = labels[src.faces[:, 0]]
+    all_comps, first_idx = np.unique(face_comp, return_index=True)
+    touched = np.unique(face_comp[boundary_mask]) if np.any(boundary_mask) else np.empty(0, dtype=face_comp.dtype)
+    untouched = ~np.isin(all_comps, touched)
+    if not np.any(untouched):
+        return False
+    pts = src.vertices[src.faces[first_idx[untouched], 0]]
+    winding = dst.winding_numbers(pts)
+    if not np.isfinite(winding).all():
+        raise CrownError("Indeterminate shell containment")
+    return bool(np.any(winding > 0.5))
+
+
+def _cluster_obb_frame(pts_cluster: np.ndarray, normal_hint: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return an SO(3)-equivariant local frame ``(p0, R)`` (rows of ``R`` are orthonormal axes)."""
+    p0 = pts_cluster.mean(axis=0)
+    rel = pts_cluster - p0
+    nh_norm = float(np.linalg.norm(normal_hint))
+    if np.isfinite(nh_norm) and nh_norm > _MIN_VECTOR_NORM:
+        e3 = normal_hint / nh_norm
+        proj = rel - np.outer(rel @ e3, e3)
+        _, sv, vt = np.linalg.svd(proj, full_matrices=False)
+        e1 = None
+        if len(sv) >= 2 and sv[0] > _MIN_VECTOR_NORM and sv[0] > 1.001 * sv[1]:
+            cand = vt[0] - float(np.dot(vt[0], e3)) * e3
+            cn = float(np.linalg.norm(cand))
+            if cn > _MIN_VECTOR_NORM:
+                e1 = cand / cn
+        if e1 is None:
+            p_norms = np.linalg.norm(proj, axis=1)
+            nz = np.flatnonzero(p_norms > _MIN_VECTOR_NORM)
+            if len(nz):
+                e1 = proj[nz[0]] / float(p_norms[nz[0]])
+            else:
+                ref = np.eye(3, dtype=np.float64)[int(np.argmin(np.abs(e3)))]
+                cand = np.cross(e3, ref)
+                e1 = cand / float(np.linalg.norm(cand))
+        e2 = np.cross(e3, e1)
+        e2 /= float(np.linalg.norm(e2))
+        return p0, np.vstack((e1, e2, e3))
+
+    _, sv, vt = np.linalg.svd(rel, full_matrices=False)
+    e1 = vt[0] / float(np.linalg.norm(vt[0]))
+    e2 = vt[1] - float(np.dot(vt[1], e1)) * e1
+    e2 /= float(np.linalg.norm(e2))
+    e3 = np.cross(e1, e2)
+    return p0, np.vstack((e1, e2, e3))
+
+
+_OCT_PRISM_NORMALS = np.array(
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [np.sqrt(0.5), np.sqrt(0.5), 0.0],
+        [np.sqrt(0.5), -np.sqrt(0.5), 0.0],
+    ],
+    dtype=np.float64,
+)
+
+
+def _clip_triangles_to_prism_local(
+    tris_local: np.ndarray,
+    b_lo: np.ndarray,
+    b_hi: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact Sutherland-Hodgman clip of 3D triangles ``(M, 3, 3)`` against 10-plane octagonal prism."""
+    verts_out: list[np.ndarray] = []
+    cents_out: list[np.ndarray] = []
+    planes: list[tuple[np.ndarray, float]] = []
+    for k in range(len(_OCT_PRISM_NORMALS)):
+        n_vec = _OCT_PRISM_NORMALS[k]
+        planes.append((n_vec, float(b_lo[k])))
+        planes.append((-n_vec, -float(b_hi[k])))
+
+    for tri in tris_local:
+        poly = [tri[0].copy(), tri[1].copy(), tri[2].copy()]
+        for n_vec, bnd in planes:
+            if not poly:
+                break
+            nxt: list[np.ndarray] = []
+            prev = poly[-1]
+            d_prev = float(np.dot(prev, n_vec)) - bnd
+            in_prev = d_prev >= -_ZERO_DIST_EPS
+            for curr in poly:
+                d_curr = float(np.dot(curr, n_vec)) - bnd
+                in_curr = d_curr >= -_ZERO_DIST_EPS
+                if in_curr != in_prev:
+                    denom = d_prev - d_curr
+                    t = 0.5 if abs(denom) <= 0.0 else max(0.0, min(1.0, d_prev / denom))
+                    pt = prev + t * (curr - prev)
+                    # Project onto exact clipping hyperplane so slack is free of drift.
+                    pt = pt - (float(np.dot(pt, n_vec)) - bnd) * n_vec
+                    nxt.append(pt)
+                if in_curr:
+                    nxt.append(curr)
+                prev, d_prev, in_prev = curr, d_curr, in_curr
+            poly = nxt
+        if poly:
+            arr = np.asarray(poly, dtype=np.float64)
+            verts_out.append(arr)
+            cents_out.append(arr.mean(axis=0))
+    if not verts_out:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    return np.vstack(verts_out), np.asarray(cents_out, dtype=np.float64)
+
+
+def _certify_clusters_separated(a, b, boundary, ia: np.ndarray, ib: np.ndarray) -> bool | None:
+    """Per-cluster intrinsic octagonal-prism separating-plane certificate on BVH boundary contacts.
+
+    Returns ``True`` if a positive interior overlap witness is found, ``False`` if every
+    contact cluster is certified disjoint by an exact local separating plane and half-prism
+    generalized winding check, or ``None`` if any cluster remains indeterminate.
+    """
+    n_a, n_b = len(ia), len(ib)
+    if n_a == 0 or n_b == 0 or (n_a + n_b) > 512 or len(boundary.all_pairs) >= 4096:
+        return None
+
+    # Build connected contact clusters from vertex adjacency on each mesh + cross-mesh contact pairs.
+    rows: list[int] = []
+    cols: list[int] = []
+    for mesh_faces, ids, offset in ((a.faces, ia, 0), (b.faces, ib, n_a)):
+        v_map: dict[int, int] = {}
+        for loc_idx, fid in enumerate(ids.tolist()):
+            node = offset + loc_idx
+            for vid in mesh_faces[fid].tolist():
+                prev_node = v_map.get(vid)
+                if prev_node is not None and prev_node != node:
+                    rows.extend((prev_node, node))
+                    cols.extend((node, prev_node))
+                else:
+                    v_map[vid] = node
+
+    map_a = {int(fid): idx for idx, fid in enumerate(ia.tolist())}
+    map_b = {int(fid): n_a + idx for idx, fid in enumerate(ib.tolist())}
+    for fa_id, fb_id in boundary.all_pairs:
+        ua = map_a.get(int(fa_id))
+        vb = map_b.get(int(fb_id))
+        if ua is not None and vb is not None:
+            rows.extend((ua, vb))
+            cols.extend((vb, ua))
+
+    n_tot = n_a + n_b
+    graph = csr_matrix(
+        (np.ones(len(rows), dtype=np.uint8), (rows, cols)),
+        shape=(n_tot, n_tot),
+    )
+    n_clusters, comp = connected_components(graph, directed=False)
+
+    pad_mm = 1e-3
+    for cid in range(n_clusters):
+        ia_k = ia[comp[:n_a] == cid]
+        ib_k = ib[comp[n_a:] == cid]
+        if len(ia_k) == 0 or len(ib_k) == 0:
+            continue
+
+        na_k = a.unit_normals[ia_k]
+        nb_k = b.unit_normals[ib_k]
+        va_bnd = a.vertices[np.unique(a.faces[ia_k])]
+        vb_bnd = b.vertices[np.unique(b.faces[ib_k])]
+        p0, r_mat = _cluster_obb_frame(np.vstack((va_bnd, vb_bnd)), na_k.mean(axis=0) - nb_k.mean(axis=0))
+
+        ya_bnd = (va_bnd - p0) @ r_mat.T
+        yb_bnd = (vb_bnd - p0) @ r_mat.T
+        pa_proj = ya_bnd @ _OCT_PRISM_NORMALS.T
+        pb_proj = yb_bnd @ _OCT_PRISM_NORMALS.T
+        raw_lo = np.maximum(pa_proj.min(axis=0), pb_proj.min(axis=0))
+        raw_hi = np.minimum(pa_proj.max(axis=0), pb_proj.max(axis=0))
+        if np.any(raw_lo > raw_hi + _ZERO_DIST_EPS):
+            # Disjoint boundary sub-cluster along a prism slab normal.
+            continue
+        b_lo = raw_lo - pad_mm
+        b_hi = raw_hi + pad_mm
+        lo = b_lo[:3]
+        hi = b_hi[:3]
+
+        # SO(3)-exact bounding sphere prefilter enclosing the local OBB [lo, hi].
+        box_mid_world = p0 + 0.5 * (lo + hi) @ r_mat
+        box_rad = 0.5 * float(np.linalg.norm(hi - lo)) + _ZERO_DIST_EPS
+        fa_cand = np.flatnonzero(
+            np.all((a.tri_min <= box_mid_world + box_rad) & (a.tri_max >= box_mid_world - box_rad), axis=1)
+        )
+        fb_cand = np.flatnonzero(
+            np.all((b.tri_min <= box_mid_world + box_rad) & (b.tri_max >= box_mid_world - box_rad), axis=1)
+        )
+        if len(fa_cand) == 0 or len(fb_cand) == 0:
+            return None
+
+        ta_loc = (a.vertices[a.faces[fa_cand]] - p0) @ r_mat.T
+        tb_loc = (b.vertices[b.faces[fb_cand]] - p0) @ r_mat.T
+        ta_keep = np.all((ta_loc.min(axis=1) <= hi + _ZERO_DIST_EPS) & (ta_loc.max(axis=1) >= lo - _ZERO_DIST_EPS), axis=1)
+        tb_keep = np.all((tb_loc.min(axis=1) <= hi + _ZERO_DIST_EPS) & (tb_loc.max(axis=1) >= lo - _ZERO_DIST_EPS), axis=1)
+        ta_loc = ta_loc[ta_keep]
+        tb_loc = tb_loc[tb_keep]
+        if len(ta_loc) == 0 or len(tb_loc) == 0 or len(ta_loc) > 256 or len(tb_loc) > 256:
+            return None
+
+        va_clip_loc, ca_clip_loc = _clip_triangles_to_prism_local(ta_loc, b_lo, b_hi)
+        vb_clip_loc, cb_clip_loc = _clip_triangles_to_prism_local(tb_loc, b_lo, b_hi)
+        if len(va_clip_loc) == 0 or len(vb_clip_loc) == 0:
+            return None
+
+        pts_a_loc = np.vstack((va_clip_loc, ca_clip_loc))
+        pts_b_loc = np.vstack((vb_clip_loc, cb_clip_loc))
+        all_clip_loc = np.vstack((pts_a_loc, pts_b_loc, 0.5 * (pts_a_loc.mean(axis=0) + pts_b_loc.mean(axis=0))))
+        proj_all = all_clip_loc @ _OCT_PRISM_NORMALS.T
+        slacks = np.minimum(proj_all - b_lo[None, :], b_hi[None, :] - proj_all).min(axis=1)
+        best_interior_idx = int(np.argmax(slacks))
+        if float(slacks[best_interior_idx]) <= 1e-7:
+            return None
+        y_star = all_clip_loc[best_interior_idx]
+        v_star_proj = y_star @ _OCT_PRISM_NORMALS.T
+
+        ia_set = set(ia_k.tolist())
+        ib_set = set(ib_k.tolist())
+        cluster_pairs = [(i, j) for i, j in boundary.all_pairs if i in ia_set and j in ib_set][:64]
+        cand_axes = (
+            boundary.patch_axis,
+            na_k.mean(axis=0) - nb_k.mean(axis=0),
+            b.centroids[ib_k].mean(axis=0) - a.centroids[ia_k].mean(axis=0),
+        )
+
+        cluster_certified = False
+        for direction in chain(
+            cand_axes,
+            na_k,
+            -nb_k,
+            _boundary_edge_axes(a, b, cluster_pairs),
+            _same_mesh_cone_axes(a, ia_k),
+            _same_mesh_cone_axes(b, ib_k),
+        ):
+            if direction is None:
+                continue
+            norm = float(np.linalg.norm(direction))
+            if not np.isfinite(norm) or norm <= _ZERO_DIST_EPS:
+                continue
+            axis = direction / norm
+            u_loc = r_mat @ axis
+            u_loc_norm = float(np.linalg.norm(u_loc))
+            if u_loc_norm <= _ZERO_DIST_EPS:
+                continue
+            u_loc = u_loc / u_loc_norm
+
+            # Evaluate separation in p0-centered local coordinates to avoid float64 drift at ||p0|| >> 1 mm.
+            pa_n = va_clip_loc @ u_loc
+            pb_n = vb_clip_loc @ u_loc
+            sep_ab = float(pa_n.max() - pb_n.min())
+            sep_ba = float(pb_n.max() - pa_n.min())
+            if min(sep_ab, sep_ba) > _ZERO_DIST_EPS:
+                continue
+            if sep_ba < sep_ab:
+                u_loc = -u_loc
+                pa_n = -pa_n
+                pb_n = -pb_n
+
+            c_rel = 0.5 * (float(pa_n.max()) + float(pb_n.min()))
+            b_pos = (pts_b_loc @ u_loc) > (c_rel + _ZERO_DIST_EPS)
+            if np.any(b_pos) and np.any(a.winding_numbers(p0 + pts_b_loc[b_pos] @ r_mat) > 0.5):
+                return True
+            a_neg = (pts_a_loc @ u_loc) < (c_rel - _ZERO_DIST_EPS)
+            if np.any(a_neg) and np.any(b.winding_numbers(p0 + pts_a_loc[a_neg] @ r_mat) > 0.5):
+                return True
+
+            # Exact ray interval [t_min, t_max] of y(t) = y_star + t * u_loc inside open octagonal prism.
+            alphas = _OCT_PRISM_NORMALS @ u_loc
+            t_min = -np.inf
+            t_max = np.inf
+            margin_p = 1e-7
+            for r_idx in range(len(_OCT_PRISM_NORMALS)):
+                al = float(alphas[r_idx])
+                if al > 1e-15:
+                    t_min = max(t_min, (float(b_lo[r_idx]) + margin_p - float(v_star_proj[r_idx])) / al)
+                    t_max = min(t_max, (float(b_hi[r_idx]) - margin_p - float(v_star_proj[r_idx])) / al)
+                elif al < -1e-15:
+                    t_min = max(t_min, (float(b_hi[r_idx]) - margin_p - float(v_star_proj[r_idx])) / al)
+                    t_max = min(t_max, (float(b_lo[r_idx]) + margin_p - float(v_star_proj[r_idx])) / al)
+            if not (t_min < t_max):
+                continue
+
+            t_cut = c_rel - float(np.dot(y_star, u_loc))
+            if t_max <= t_cut + 2.0 * _ZERO_DIST_EPS or t_min >= t_cut - 2.0 * _ZERO_DIST_EPS:
+                continue
+
+            t_plus = 0.5 * (max(t_min, t_cut + _ZERO_DIST_EPS) + t_max)
+            t_minus = 0.5 * (t_min + min(t_max, t_cut - _ZERO_DIST_EPS))
+            p_plus = p0 + (y_star + t_plus * u_loc) @ r_mat
+            p_minus = p0 + (y_star + t_minus * u_loc) @ r_mat
+
+            wa = float(a.winding_numbers(p_plus[None, :])[0])
+            wb = float(b.winding_numbers(p_minus[None, :])[0])
+            if not (np.isfinite(wa) and np.isfinite(wb)):
+                continue
+            if wa > 0.5 and float(b.winding_numbers(p_plus[None, :])[0]) > 0.5:
+                return True
+            if wb > 0.5 and float(a.winding_numbers(p_minus[None, :])[0]) > 0.5:
+                return True
+            if wa <= 0.5 and wb <= 0.5:
+                cluster_certified = True
+                break
+
+        if not cluster_certified:
+            return None
+
+    return False
+
+
 def _boundary_overlap(a, b, boundary):
     """Certify a separating plane or find an interior witness at BVH boundary faces.
 
@@ -2138,6 +2468,11 @@ def _boundary_overlap(a, b, boundary):
             pa, pb = a.used_vertices @ axis, b.used_vertices @ axis
             if min(pa.max() - pb.min(), pb.max() - pa.min()) <= _ZERO_DIST_EPS:
                 return False
+
+    # Before any local separating-plane certificate, rule out completely nested shells
+    # that have zero boundary contact faces.
+    if _non_boundary_shell_inside(a, b, boundary.first) or _non_boundary_shell_inside(b, a, boundary.second):
+        return True
 
     # Seek a local separating plane on the AABB-overlapping sub-surfaces (handles
     # non-convex tangent contacts such as a deformed crown with frozen cervical collar).
@@ -2177,6 +2512,12 @@ def _boundary_overlap(a, b, boundary):
                 if np.any(a_neg) and np.any(b.winding_numbers(pts_a[a_neg]) > 0.5):
                     return True
                 return False
+
+    # Multi-tooth arch / rotated concave contact fallback: certify each connected contact
+    # cluster inside its own intrinsic SO(3)-equivariant clipped OBB via half-box winding.
+    cluster_cert = _certify_clusters_separated(a, b, boundary, ia, ib)
+    if cluster_cert is not None:
+        return cluster_cert
 
     # Seek a positive witness across all BVH boundary candidate faces (prioritized
     # by proximity to the opposite surface, not just one triangle near the global
@@ -2324,7 +2665,7 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
     """
     from .crown_eval import _mesh_query, audit_wall_thickness, margin_seal_gap_mm, audit_cervical_join
     from .crown_bottom import stitch_cervical_band
-    from .mesh_selfint import self_intersections
+    from .mesh_ops import _brush_intersection_count
 
     if not isinstance(settings, CollisionSettings):
         raise CrownError("CollisionSettings required")
@@ -2385,7 +2726,7 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                 if seal.exceeds_max_gap:
                     raise CrownError("The thickness profile margin exceeds the configured seal gap")
         if mode is None:
-            n_self_int = int(self_intersections(vertices, faces, check_patch=True)[0])
+            n_self_int = int(_brush_intersection_count(vertices, faces))
             if n_self_int > 0:
                 raise CrownError(f"Collision correction induced {n_self_int} self-intersecting triangle pair(s)")
             if _signed_volume_faces(vertices, faces) <= _MIN_COMPONENT_VOLUME:
@@ -2401,7 +2742,7 @@ def resolve_collisions_bsr(crown_mesh, adjacent_meshes, *, opposing_mesh=None,
                         vertices, faces, settings.cervical_join, settings.profile.occlusal_direction_lps)
                 except MeshError as exc:
                     raise CrownError(f"Cervical join: {exc}") from exc
-                n_join_si = int(self_intersections(vertices, faces, check_patch=True)[0])
+                n_join_si = int(_brush_intersection_count(vertices, faces))
                 if n_join_si > 0:
                     raise CrownError(f"Cervical join induced {n_join_si} self-intersecting triangle pair(s)")
                 contexts = neighbours + ([] if opposing is None else [opposing])

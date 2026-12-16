@@ -752,7 +752,7 @@ def canal_continuity_from_mask(
     if not isinstance(mask, LabelMap):
         raise GeometryError("mask: cần LabelMap")
     try:
-        _validate_arch_curve(arch)
+        _validate_arch_curve(arch, allow_collinear=True)
     except PanoError as exc:
         raise GeometryError(str(exc)) from exc
     if arch.arch_jaw == "upper":
