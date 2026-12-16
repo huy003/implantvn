@@ -269,12 +269,18 @@ def guided_kinematics_preop_checklist(
         DRILL_PROTOCOL_RESEARCH_LABEL,
         TILT_DIGITS,
         UNMEASURED_TEXT,
+        _extract_plain_str_strict,
+        _reject_f06_deep,
         build_guided_kinematics_report_block,
         ceil_str,
         floor_str,
     )
 
     block = build_guided_kinematics_report_block(kinematics_list)
+    for idx, item in enumerate(block["items"]):
+        item["implant_id"] = _extract_plain_str_strict(
+            item["implant_id"], field=f"items[{idx}].implant_id"
+        )
     blocking_reasons: List[str] = []
     checklist_items: List[Dict[str, Any]] = []
 
@@ -493,5 +499,6 @@ def guided_kinematics_preop_checklist(
         "phi_free": True,
         "disclaimer": DRILL_PROTOCOL_RESEARCH_LABEL,
     }
+    _reject_f06_deep(payload, "guided_kinematics_preop_checklist")
     json.dumps(payload, allow_nan=False, ensure_ascii=False)
     return payload

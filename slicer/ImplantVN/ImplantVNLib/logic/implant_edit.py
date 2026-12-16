@@ -40,8 +40,10 @@ from ivn.bone_audit import (
     MIN_ENVELOPE_ANGLES,
     MIN_ENVELOPE_DEPTHS,
     SECTOR_NAMES,
+    BoneAuditError,
     PeriImplantBoneEnvelope,
     PeriImplantSectorAudit,
+    validate_envelope_sample_budget,
 )
 from ivn.decision.adapter import AdapterError, AdapterMeasurementConfig, build_candidate
 from ivn.decision.constraints import check as check_constraint
@@ -1879,6 +1881,15 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
     total_rays = _strict_exact_int(envelope.total_rays, "total_rays", minimum=1)
     if total_rays != n_angles * n_depths:
         raise PlacementEditError("total_rays phải bằng n_angles * n_depths")
+    try:
+        validate_envelope_sample_budget(
+            max_probe_mm=max_probe,
+            step_mm=step_mm,
+            n_angles=n_angles,
+            n_depths=n_depths,
+        )
+    except BoneAuditError as exc:
+        raise PlacementEditError(f"Ngân sách mẫu tia vượt trần cho phép: {exc}") from exc
     fov_truncated_rays = _strict_exact_int(envelope.fov_truncated_rays, "fov_truncated_rays", minimum=0)
     probe_saturated_rays = _strict_exact_int(envelope.probe_saturated_rays, "probe_saturated_rays", minimum=0)
     if fov_truncated_rays + probe_saturated_rays > total_rays:
@@ -1924,6 +1935,7 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
     ray_sum = 0
     trunc_sum = 0
     valid_sum = 0
+    sector_sat_sum = 0
     any_sector_truncated_or_empty = False
 
     for idx, sec in enumerate(envelope.sectors):
@@ -1940,6 +1952,16 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
                 raise PlacementEditError(f"{sec_name}: mask rỗng phải có valid_ray_count=0 và fov_truncated_rays=0")
         elif vc + tc != rc:
             raise PlacementEditError(f"{sec_name}: valid_ray_count + fov_truncated_rays phải bằng ray_count")
+
+        s_sat_raw = getattr(sec, "probe_saturated_rays", None)
+        if s_sat_raw is None:
+            raise PlacementEditError(f"{sec_name}: thiếu probe_saturated_rays theo vùng (không cho phép None)")
+        s_sat = _strict_exact_int(s_sat_raw, f"{sec_name}.probe_saturated_rays", minimum=0)
+        if bone_mask_empty and s_sat != 0:
+            raise PlacementEditError(f"{sec_name}: mask rỗng phải có probe_saturated_rays=0")
+        if s_sat > vc:
+            raise PlacementEditError(f"{sec_name}: probe_saturated_rays vượt quá valid_ray_count")
+        sector_sat_sum += s_sat
 
         s_min = _strict_opt_finite_float(
             sec.min_wall_mm, f"{sec_name}.min_wall_mm", allow_none=True, min_value=0.0, max_value=max_probe + 1e-9
@@ -1997,6 +2019,21 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
                 raise PlacementEditError(f"{sec_name}: mọi tia đạt ngưỡng nhưng below_min_wall_fraction > 0")
             if s_min == 0.0 and s_df <= 0.0:
                 raise PlacementEditError(f"{sec_name}: min_wall_mm == 0 nhưng dehiscence_fenestration_fraction == 0")
+            if s_sat is not None:
+                if s_sat == rc and (s_min < max_probe - 1e-9 or s_mean < max_probe - 1e-9):
+                    raise PlacementEditError(
+                        f"{sec_name}: probe_saturated_rays == ray_count mâu thuẫn với min/mean < max_probe_mm"
+                    )
+                if (s_min >= max_probe - 1e-9 or s_mean >= max_probe - 1e-9) and s_sat != rc:
+                    raise PlacementEditError(
+                        f"{sec_name}: min/mean đạt max_probe_mm nhưng probe_saturated_rays != ray_count"
+                    )
+                if s_sat > 0:
+                    s_min_mean = (s_sat * max_probe + (rc - s_sat) * s_min) / float(rc)
+                    if s_mean < s_min_mean - 1e-6:
+                        raise PlacementEditError(
+                            f"{sec_name}: probe_saturated_rays mâu thuẫn với mean_wall_mm và min_wall_mm"
+                        )
 
         ray_sum += rc
         trunc_sum += tc
@@ -2017,6 +2054,8 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
         raise PlacementEditError("sectors không khớp 4 vùng chuẩn hoặc tổng số tia")
     if trunc_sum != fov_truncated_rays:
         raise PlacementEditError("Tổng fov_truncated_rays theo vùng không khớp tổng thể")
+    if sector_sat_sum != probe_saturated_rays:
+        raise PlacementEditError("Tổng probe_saturated_rays theo vùng không khớp tổng thể")
     if bone_mask_empty:
         if valid_sum != 0:
             raise PlacementEditError("Mask rỗng phải có tổng valid_ray_count == 0")
@@ -2049,6 +2088,24 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
         ):
             raise PlacementEditError(
                 "probe_saturated_rays == total_rays mâu thuẫn với min_wall_mm/mean_wall_mm < max_probe_mm"
+            )
+        # Reverse saturation implication: min_wall_mm == max_probe or mean_wall_mm == max_probe
+        # implies ALL rays saturated (cannot erase saturation count to 0/N or < N).
+        if (min_wall_mm >= max_probe - 1e-9 or mean_wall_mm >= max_probe - 1e-9) and (
+            probe_saturated_rays != total_rays
+        ):
+            raise PlacementEditError(
+                "min_wall_mm/mean_wall_mm đạt max_probe_mm nhưng probe_saturated_rays != total_rays"
+            )
+        min_sat_from_sectors = sum(
+            int(sectors_out[n]["ray_count"])
+            for n in SECTOR_NAMES
+            if float(sectors_out[n]["min_wall_mm"]) >= max_probe - 1e-9
+            or float(sectors_out[n]["mean_wall_mm"]) >= max_probe - 1e-9
+        )
+        if probe_saturated_rays < min_sat_from_sectors:
+            raise PlacementEditError(
+                "probe_saturated_rays nhỏ hơn số tia bão hòa tối thiểu suy ra từ các vùng"
             )
         if probe_saturated_rays > 0:
             min_possible_mean = (
