@@ -1862,20 +1862,46 @@ _KIN_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-
 _KIN_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _KIN_PHI_PATIENT_MARKER_RE = re.compile(
     r"(?:^|[\W_])"
-    r"(?:other[\s_-]*patient[\s_-]*ids?|"
-    r"patient(?:[\s_-]*(?:name|ids?|birth[\s_-]*date|dob|sex|age|phone|address|mrn|comments?))?|"
-    r"benh[\s_-]*nhan|ho[\s_-]*(?:va[\s_-]*)?ten|"
-    r"ngay[\s_-]*sinh|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|"
+    r"(?:other[\s_.-]*patient[\s_.-]*(?:ids?|names?)|"
+    r"patient(?:[\s_.-]*(?:names?|ids?|birth[\s_.-]*date|dob|sex|age|phone|address|mrn|comments?))?|"
+    r"accession[\s_.-]*number|study[\s_.-]*id|"
+    r"study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|sop[\s_.-]*instance[\s_.-]*uid|"
+    r"benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|"
+    r"ngay[\s_.-]*sinh|date[\s_.-]*of[\s_.-]*birth|birth[\s_.-]*date|"
     r"dob|bn|mrn|cccd|cmnd|sdt)[\"']?\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 _KIN_PHI_DICOM_PATIENT_TOKEN_RE = re.compile(
-    r"(?:other[\s_-]*patient[\s_-]*ids?|"
-    r"patient[\s_-]*(?:name|ids?|birth[\s_-]*date|dob|sex|age|phone|address|mrn|comments?))"
+    r"(?:other[\s_.-]*patient[\s_.-]*(?:ids?|names?)|"
+    r"patient[\s_.-]*(?:names?|ids?|birth[\s_.-]*date|dob|sex|age|phone|address|mrn|comments?)|"
+    r"accession[\s_.-]*number|study[\s_.-]*id|"
+    r"study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|sop[\s_.-]*instance[\s_.-]*uid)"
     r"(?=$|[\W_0-9])",
     re.IGNORECASE,
 )
-_KIN_PHI_DIGIT_RUN_SEP_RE = re.compile(r"(?<!\d)\d(?:[\s_.-]?\d){8,}(?!\d)")
+_KIN_PHI_COMPACT_TOKEN_RE = re.compile(
+    r"(?:otherpatient(?:names?|ids?)|"
+    r"patient(?:names?|ids?|birthdate|dob|sex|age|phone|address|mrn|comments?)|"
+    r"accessionnumber|studyid|"
+    r"studyinstanceuid|seriesinstanceuid|sopinstanceuid|"
+    r"birthdate|dateofbirth|benhnhan|hovaten|ngaysinh)",
+    re.IGNORECASE,
+)
+_KIN_PHI_DIGIT_RUN_SEP_RE = re.compile(r"(?<!\d)\d(?:[\s_.:;|-]?\d){8,}(?!\d)")
+_KIN_F06_EMBEDDED_RE = re.compile(
+    r"(?:"
+    r"hounsfield|misch|lekholm|zarb|bone[\s_.-]*density|gr[ae]y[\s_.-]*val(?:ue)?s?"
+    r"|density[\s_.-]*\d+|\d+[\s_.-]*density|(?:^|[\W_])density(?=$|[\W_])"
+    r"|h[\s_.-]*u[\s_.-]*\d+|\d+[\s_.-]*h[\s_.-]*u(?![^\W\d_])"
+    r"|g[\s_.-]*v[\s_.-]*\d+|\d+[\s_.-]*g[\s_.-]*v(?![^\W\d_])"
+    r"|(?<![^\W\d_])h[\s_.-]+u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])g[\s_.-]+v\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])(?:hu|gv)(?:[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score))?(?![^\W\d_])"
+    r"|(?:^|[\W_])d[\s_.-]*[1-5](?![A-Za-z0-9])"
+    r"|(?<![Ii])d[\s_.-]*[1-5](?=$|[\W_])"
+    r")",
+    re.IGNORECASE,
+)
 # Character-class path regexes avoid triggering portability static path scanners.
 _KIN_PHI_USER_PATH_RE = re.compile(
     r"(?:"
@@ -1954,7 +1980,12 @@ def _kin_phi_kind(text: str) -> Optional[str]:
     cleaned = cleaned.translate(_KIN_PHI_DASH_MAP)
     folded = unicodedata.normalize("NFD", cleaned).replace("đ", "d").replace("Đ", "D")
     folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn")
-    if _KIN_PHI_PATIENT_MARKER_RE.search(folded) or _KIN_PHI_DICOM_PATIENT_TOKEN_RE.search(folded):
+    compact_folded = re.sub(r"[\s_.-]+", "", folded)
+    if (
+        _KIN_PHI_PATIENT_MARKER_RE.search(folded)
+        or _KIN_PHI_DICOM_PATIENT_TOKEN_RE.search(folded)
+        or _KIN_PHI_COMPACT_TOKEN_RE.search(compact_folded)
+    ):
         return "nhãn định danh bệnh nhân"
     if _KIN_PHI_USER_PATH_RE.search(cleaned):
         return "đường dẫn người dùng"
@@ -2045,6 +2076,13 @@ def _extract_plain_str_strict(value: Any, *, field: str) -> str:
             ) from None
         norm_cand = unicodedata.normalize("NFKC", cand)
         norm_cand = "".join(ch for ch in norm_cand if unicodedata.category(ch) != "Cf")
+        norm_cand_dashed = norm_cand.translate(_KIN_PHI_DASH_MAP)
+        if _KIN_F06_EMBEDDED_RE.search(norm_cand_dashed):
+            raise BoneQualityError(
+                f"Từ chối trường '{field}': phát hiện chỉ số mật độ định lượng bị cấm (F06); không lặp lại giá trị"
+            ) from None
+        if any(unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"} for ch in cand):
+            raise ValueError(f"Trường '{field}' chứa ký tự Unicode định dạng/điều khiển bị cấm")
         if _FORBIDDEN_DISPLAY_LITERAL_RE.search(norm_cand):
             raise ValueError(f"Trường '{field}' chứa literal bị cấm (nan/inf/bool)")
 

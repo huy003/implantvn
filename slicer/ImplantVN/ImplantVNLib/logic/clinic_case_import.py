@@ -441,27 +441,68 @@ def dicom_geometry_qc_summary(
                     "Vi phạm F06: calibration không có hiệu chuẩn phantom mâu thuẫn với phân loại F06 của DicomGeometryQC."
                 )
 
-        # Cross-verify rescale slope/intercept consistency when non-default or non-phantom HU claim
+        # Cross-verify joint per-frame (RescaleSlope, RescaleIntercept) provenance against calibration.
+        # A single calibration pair cannot cover multiple distinct per-slice transforms or nonexistent Cartesian pairs.
         cal_has_explicit_rescale = (
             not math.isclose(cal_slope, 1.0, rel_tol=0.0, abs_tol=1e-9)
             or not math.isclose(cal_icpt, 0.0, rel_tol=0.0, abs_tol=1e-9)
         )
         slope_tol = 1e-6 * max(1.0, abs(slope_min), abs(slope_max))
         icpt_tol = 1e-6 * max(1.0, abs(icpt_min), abs(icpt_max))
-        if cal_has_explicit_rescale or (cal_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT and not cal_phantom):
-            if not (slope_min - slope_tol <= cal_slope <= slope_max + slope_tol):
+        raw_qc_pairs = getattr(qc, "rescale_pairs", ())
+        if raw_qc_pairs:
+            qc_pairs = tuple((float(p[0]), float(p[1])) for p in raw_qc_pairs)
+        elif math.isclose(slope_min, slope_max, rel_tol=0.0, abs_tol=slope_tol) and math.isclose(
+            icpt_min, icpt_max, rel_tol=0.0, abs_tol=icpt_tol
+        ):
+            qc_pairs = ((slope_min, icpt_min),)
+        else:
+            qc_pairs = ()
+        rescale_varies = (
+            len(qc_pairs) != 1
+            or not math.isclose(slope_min, slope_max, rel_tol=0.0, abs_tol=slope_tol)
+            or not math.isclose(icpt_min, icpt_max, rel_tol=0.0, abs_tol=icpt_tol)
+        )
+
+        if cal_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT:
+            if rescale_varies:
                 raise ClinicImportError(
-                    "Vi phạm F06: rescale_slope của calibration xung đột với DicomGeometryQC."
+                    "Vi phạm F06: không thể chứng nhận HU_calibrated_CT bằng một cặp hiệu chuẩn đơn lẻ "
+                    "khi series có nhiều cặp (RescaleSlope, RescaleIntercept) khác nhau giữa các lát."
                 )
-            if not (icpt_min - icpt_tol <= cal_icpt <= icpt_max + icpt_tol):
-                raise ClinicImportError(
-                    "Vi phạm F06: rescale_intercept của calibration xung đột với DicomGeometryQC."
-                )
-        elif cal_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT:
-            if not (slope_min - slope_tol <= cal_slope <= slope_max + slope_tol):
-                raise ClinicImportError(
-                    "Vi phạm F06: rescale_slope của calibration xung đột với DicomGeometryQC."
-                )
+            s0, i0 = qc_pairs[0]
+            if cal_has_explicit_rescale or not cal_phantom:
+                if abs(cal_slope - s0) > slope_tol:
+                    raise ClinicImportError(
+                        "Vi phạm F06: rescale_slope của calibration xung đột với DicomGeometryQC."
+                    )
+                if abs(cal_icpt - i0) > icpt_tol:
+                    raise ClinicImportError(
+                        "Vi phạm F06: rescale_intercept của calibration xung đột với DicomGeometryQC."
+                    )
+            else:
+                if abs(cal_slope - s0) > slope_tol:
+                    raise ClinicImportError(
+                        "Vi phạm F06: rescale_slope của calibration xung đột với DicomGeometryQC."
+                    )
+        elif cal_has_explicit_rescale:
+            if qc_pairs:
+                if not any(
+                    abs(cal_slope - ps_v) <= slope_tol and abs(cal_icpt - pi_v) <= icpt_tol
+                    for ps_v, pi_v in qc_pairs
+                ):
+                    raise ClinicImportError(
+                        "Vi phạm F06: cặp (rescale_slope, rescale_intercept) của calibration không tồn tại trên lát cắt nào."
+                    )
+            else:
+                if not (slope_min - slope_tol <= cal_slope <= slope_max + slope_tol):
+                    raise ClinicImportError(
+                        "Vi phạm F06: rescale_slope của calibration xung đột với DicomGeometryQC."
+                    )
+                if not (icpt_min - icpt_tol <= cal_icpt <= icpt_max + icpt_tol):
+                    raise ClinicImportError(
+                        "Vi phạm F06: rescale_intercept của calibration xung đột với DicomGeometryQC."
+                    )
 
         if cal_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT:
             if (

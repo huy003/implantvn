@@ -769,11 +769,12 @@ def _pt_seg_dist_rel(p_rel: np.ndarray, d: np.ndarray) -> float:
     return float(dist)
 
 
-def _seg_seg_dist_rel_exact(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
-    """Exact rational segment-to-segment distance in R^3 for huge scales (eliminates ULP blowup at 1e200)."""
-    rf = (Fraction(float(r[0])), Fraction(float(r[1])), Fraction(float(r[2])))
-    d1f = (Fraction(float(d1[0])), Fraction(float(d1[1])), Fraction(float(d1[2])))
-    d2f = (Fraction(float(d2[0])), Fraction(float(d2[1])), Fraction(float(d2[2])))
+def _seg_seg_dist_frac_exact(
+    rf: Tuple[Fraction, Fraction, Fraction],
+    d1f: Tuple[Fraction, Fraction, Fraction],
+    d2f: Tuple[Fraction, Fraction, Fraction],
+) -> float:
+    """Exact rational segment-to-segment distance in R^3 from pre-formed Fraction vectors."""
 
     def _dot(u: Tuple[Fraction, Fraction, Fraction], v: Tuple[Fraction, Fraction, Fraction]) -> Fraction:
         return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
@@ -845,6 +846,87 @@ def _seg_seg_dist_rel_exact(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> fl
     if not math.isfinite(dist) or dist < 0.0:
         raise GuideError("Khoảng cách đoạn-đoạn không hữu hạn (fail closed)")
     return float(dist)
+
+
+def _seg_seg_dist_rel_exact(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
+    """Exact rational segment-to-segment distance in R^3 for huge scales (eliminates ULP blowup at 1e200)."""
+    rf = (Fraction(float(r[0])), Fraction(float(r[1])), Fraction(float(r[2])))
+    d1f = (Fraction(float(d1[0])), Fraction(float(d1[1])), Fraction(float(d1[2])))
+    d2f = (Fraction(float(d2[0])), Fraction(float(d2[1])), Fraction(float(d2[2])))
+    return _seg_seg_dist_frac_exact(rf, d1f, d2f)
+
+
+def _seg_seg_dist_endpoints(
+    a0: np.ndarray,
+    a_axis: np.ndarray,
+    a_len: float,
+    b0: np.ndarray,
+    b_axis: np.ndarray,
+    b_len: float,
+) -> float:
+    """Exact-dispatch segment-to-segment distance forming differences in Fraction before float64 loss."""
+    if not (
+        np.all(np.isfinite(a0)) and np.all(np.isfinite(a_axis)) and math.isfinite(a_len)
+        and np.all(np.isfinite(b0)) and np.all(np.isfinite(b_axis)) and math.isfinite(b_len)
+    ):
+        raise GuideError("Tọa độ hoặc chiều dài đoạn thẳng không hữu hạn")
+    with np.errstate(over="ignore", invalid="ignore"):
+        max_coord = max(
+            float(np.max(np.abs(a0))),
+            float(np.max(np.abs(b0))),
+            abs(float(a_len)) * float(np.max(np.abs(a_axis))),
+            abs(float(b_len)) * float(np.max(np.abs(b_axis))),
+        )
+    if not math.isfinite(max_coord) or max_coord > 1e6:
+        a0_f = (Fraction(float(a0[0])), Fraction(float(a0[1])), Fraction(float(a0[2])))
+        b0_f = (Fraction(float(b0[0])), Fraction(float(b0[1])), Fraction(float(b0[2])))
+        rf = (a0_f[0] - b0_f[0], a0_f[1] - b0_f[1], a0_f[2] - b0_f[2])
+        al_f = Fraction(float(a_len))
+        bl_f = Fraction(float(b_len))
+        d1f = (al_f * Fraction(float(a_axis[0])), al_f * Fraction(float(a_axis[1])), al_f * Fraction(float(a_axis[2])))
+        d2f = (bl_f * Fraction(float(b_axis[0])), bl_f * Fraction(float(b_axis[1])), bl_f * Fraction(float(b_axis[2])))
+        return _seg_seg_dist_frac_exact(rf, d1f, d2f)
+    with np.errstate(over="ignore", invalid="ignore"):
+        r_vec = a0 - b0
+        d1_vec = float(a_len) * a_axis
+        d2_vec = float(b_len) * b_axis
+    return _seg_seg_dist_rel(r_vec, d1_vec, d2_vec)
+
+
+def _seg_seg_dist_polyseg(
+    a0: np.ndarray,
+    a_axis: np.ndarray,
+    a_len: float,
+    b0: np.ndarray,
+    b1: np.ndarray,
+) -> float:
+    """Exact-dispatch distance between segment ``[a0, a0 + a_len*a_axis]`` and polyline segment ``[b0, b1]``."""
+    if not (
+        np.all(np.isfinite(a0)) and np.all(np.isfinite(a_axis)) and math.isfinite(a_len)
+        and np.all(np.isfinite(b0)) and np.all(np.isfinite(b1))
+    ):
+        raise GuideError("Tọa độ đoạn thẳng không hữu hạn")
+    with np.errstate(over="ignore", invalid="ignore"):
+        max_coord = max(
+            float(np.max(np.abs(a0))),
+            float(np.max(np.abs(b0))),
+            float(np.max(np.abs(b1))),
+            abs(float(a_len)) * float(np.max(np.abs(a_axis))),
+        )
+    if not math.isfinite(max_coord) or max_coord > 1e6:
+        a0_f = (Fraction(float(a0[0])), Fraction(float(a0[1])), Fraction(float(a0[2])))
+        b0_f = (Fraction(float(b0[0])), Fraction(float(b0[1])), Fraction(float(b0[2])))
+        b1_f = (Fraction(float(b1[0])), Fraction(float(b1[1])), Fraction(float(b1[2])))
+        rf = (a0_f[0] - b0_f[0], a0_f[1] - b0_f[1], a0_f[2] - b0_f[2])
+        al_f = Fraction(float(a_len))
+        d1f = (al_f * Fraction(float(a_axis[0])), al_f * Fraction(float(a_axis[1])), al_f * Fraction(float(a_axis[2])))
+        d2f = (b1_f[0] - b0_f[0], b1_f[1] - b0_f[1], b1_f[2] - b0_f[2])
+        return _seg_seg_dist_frac_exact(rf, d1f, d2f)
+    with np.errstate(over="ignore", invalid="ignore"):
+        r_vec = a0 - b0
+        d1_vec = float(a_len) * a_axis
+        d2_vec = b1 - b0
+    return _seg_seg_dist_rel(r_vec, d1_vec, d2_vec)
 
 
 def _seg_seg_dist_rel(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
@@ -1133,6 +1215,7 @@ class FixationPinClearanceReport:
     violations: Tuple[str, ...] = ()
     min_pin_to_root_clearance_mm: Optional[float] = None
     min_root_clearance_mm: Optional[float] = None
+    root_target_manifest: Tuple[Tuple[str, Tuple[Vec3, ...], Tuple[float, ...]], ...] = ()
     frame: str = field(default="CBCT_LPS", init=False)
     provenance_status: str = field(default="ESTIMATED", init=False)
     review_status: str = field(default="draft_ai", init=False)
@@ -1400,12 +1483,35 @@ def _classify_clearance(
 
 
 def _validate_root_runtime(item: object, idx: int) -> Tuple[str, np.ndarray, np.ndarray]:
-    """Trích ``(root_id, points[N>=2, 3], seg_radii[N-1])`` fail-closed cho mỗi chân răng đích."""
+    """Trích ``(root_id, points[N>=2, 3], seg_radii[N-1])`` fail-closed cho mỗi chân răng đích.
+
+    Enforces strictly exclusive coordinate representation (polyline vs endpoints, no dual aliases)
+    and strictly exclusive size representation (``radius_mm`` XOR ``diameter_mm``) for BOTH
+    mappings and attribute objects BEFORE extracting any values.
+    """
     rid = f"root_{idx}"
+    _poly_keys = ("points", "points_lps", "centerline_lps", "polyline_lps")
+    _end_keys = ("crown_lps", "coronal_lps", "apex_lps")
+
     if isinstance(item, Mapping):
-        if "crown_lps" in item or "coronal_lps" in item or "apex_lps" in item:
-            if "points" in item or "points_lps" in item:
-                raise GuideError(f"root_targets[{idx}]: không trộn lẫn endpoints và points")
+        present_poly = [k for k in _poly_keys if k in item]
+        present_end = [k for k in _end_keys if k in item]
+        if present_poly and present_end:
+            raise GuideError(f"root_targets[{idx}]: không trộn lẫn biểu diễn endpoints và polyline")
+        if len(present_poly) > 1:
+            raise GuideError(
+                f"root_targets[{idx}]: xung đột nhiều khóa tọa độ polyline ({', '.join(present_poly)})"
+            )
+        has_r = "radius_mm" in item
+        has_d = "diameter_mm" in item
+        if has_r and has_d:
+            raise GuideError(f"root_targets[{idx}]: chỉ cung cấp đúng một khóa 'radius_mm' hoặc 'diameter_mm'")
+        if not has_r and not has_d:
+            raise GuideError(f"root_targets[{idx}]: thiếu 'radius_mm' hoặc 'diameter_mm'")
+        if "root_id" in item and "id" in item and item["root_id"] != item["id"]:
+            raise GuideError(f"root_targets[{idx}]: xung đột khóa 'root_id' và 'id'")
+
+        if present_end:
             if "crown_lps" in item and "coronal_lps" in item:
                 raise GuideError(f"root_targets[{idx}]: không cung cấp đồng thời cả crown_lps và coronal_lps")
             p_top_key = "crown_lps" if "crown_lps" in item else "coronal_lps"
@@ -1414,46 +1520,75 @@ def _validate_root_runtime(item: object, idx: int) -> Tuple[str, np.ndarray, np.
             p_top = _vec3_finite(item[p_top_key], f"root_targets[{idx}].{p_top_key}")
             p_apex = _vec3_finite(item["apex_lps"], f"root_targets[{idx}].apex_lps")
             pts = np.asarray([p_top, p_apex], dtype=np.float64)
-            if "radius_mm" in item and "diameter_mm" in item:
-                raise GuideError(f"root_targets[{idx}]: chỉ cung cấp radius_mm hoặc diameter_mm")
-            if "radius_mm" in item:
-                rad = _num(item["radius_mm"], f"root_targets[{idx}].radius_mm", positive=True)
-            elif "diameter_mm" in item:
-                rad = _num(item["diameter_mm"], f"root_targets[{idx}].diameter_mm", positive=True) / 2.0
-            else:
-                raise GuideError(f"root_targets[{idx}]: thiếu radius_mm hoặc diameter_mm")
-            seg_radii = np.full(1, rad, dtype=np.float64)
-            raw_id = item.get("root_id", item.get("id"))
-            if raw_id is not None:
-                rid = _strict_str(raw_id, f"root_targets[{idx}].id")
+        elif len(present_poly) == 1:
+            poly_key = present_poly[0]
+            if poly_key not in ("points", "points_lps"):
+                raise GuideError(f"root_targets[{idx}]: khóa polyline không hỗ trợ ({poly_key!r}); dùng 'points' hoặc 'points_lps'")
+            pts = _strict_points_array(item[poly_key], f"root_targets[{idx}].{poly_key}", min_points=2)
         else:
-            has_pts = "points" in item
-            has_pts_lps = "points_lps" in item
-            if has_pts == has_pts_lps:
-                raise GuideError(f"root_targets[{idx}]: cần đúng một khóa 'points' hoặc 'points_lps'")
-            raw_pts = item["points"] if has_pts else item["points_lps"]
-            if "radius_mm" not in item:
-                raise GuideError(f"root_targets[{idx}]: thiếu 'radius_mm'")
-            pts = _strict_points_array(raw_pts, f"root_targets[{idx}].points", min_points=2)
+            raise GuideError(f"root_targets[{idx}]: cần đúng một khóa 'points'/'points_lps' hoặc cặp endpoints")
+
+        if has_r:
             rad = _num(item["radius_mm"], f"root_targets[{idx}].radius_mm", positive=True)
-            seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
-            raw_id = item.get("root_id", item.get("id"))
-            if raw_id is not None:
-                rid = _strict_str(raw_id, f"root_targets[{idx}].id")
+        else:
+            rad = _num(item["diameter_mm"], f"root_targets[{idx}].diameter_mm", positive=True) / 2.0
+        seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
+        raw_id = item.get("root_id", item.get("id"))
+        if raw_id is not None:
+            rid = _strict_str(raw_id, f"root_targets[{idx}].id")
     elif isinstance(item, tuple) and len(item) == 2:
         pts = _strict_points_array(item[0], f"root_targets[{idx}][0]", min_points=2)
         rad = _num(item[1], f"root_targets[{idx}][1]", positive=True)
         seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
-    elif (
-        not isinstance(item, (str, bytes, list, np.ndarray, bool, np.bool_, int, float))
-        and hasattr(item, "radius_mm")
-        and (hasattr(item, "points") or hasattr(item, "points_lps"))
-    ):
-        raw_pts = getattr(item, "points") if hasattr(item, "points") else getattr(item, "points_lps")
-        pts = _strict_points_array(raw_pts, f"root_targets[{idx}].points", min_points=2)
-        rad = _num(getattr(item, "radius_mm"), f"root_targets[{idx}].radius_mm", positive=True)
+    elif not isinstance(item, (str, bytes, list, np.ndarray, bool, np.bool_, int, float)):
+        present_poly = [k for k in _poly_keys if hasattr(item, k) and getattr(item, k) is not None]
+        present_end = [k for k in _end_keys if hasattr(item, k) and getattr(item, k) is not None]
+        has_r = hasattr(item, "radius_mm") and getattr(item, "radius_mm") is not None
+        has_d = hasattr(item, "diameter_mm") and getattr(item, "diameter_mm") is not None
+        if not present_poly and not present_end:
+            raise GuideError(f"root_targets[{idx}]: định dạng chân răng đích không hợp lệ")
+        if present_poly and present_end:
+            raise GuideError(f"root_targets[{idx}]: không trộn lẫn thuộc tính endpoints và polyline")
+        if len(present_poly) > 1:
+            raise GuideError(
+                f"root_targets[{idx}]: xung đột nhiều thuộc tính tọa độ polyline ({', '.join(present_poly)})"
+            )
+        if has_r and has_d:
+            raise GuideError(f"root_targets[{idx}]: chỉ cung cấp đúng một thuộc tính 'radius_mm' hoặc 'diameter_mm'")
+        if not has_r and not has_d:
+            raise GuideError(f"root_targets[{idx}]: thiếu thuộc tính 'radius_mm' hoặc 'diameter_mm'")
+        if (
+            hasattr(item, "root_id")
+            and hasattr(item, "id")
+            and getattr(item, "root_id") is not None
+            and getattr(item, "id") is not None
+            and getattr(item, "root_id") != getattr(item, "id")
+        ):
+            raise GuideError(f"root_targets[{idx}]: xung đột thuộc tính 'root_id' và 'id'")
+
+        if present_end:
+            if "crown_lps" in present_end and "coronal_lps" in present_end:
+                raise GuideError(f"root_targets[{idx}]: không cung cấp đồng thời cả crown_lps và coronal_lps")
+            p_top_key = "crown_lps" if "crown_lps" in present_end else "coronal_lps"
+            if p_top_key not in present_end or "apex_lps" not in present_end:
+                raise GuideError(f"root_targets[{idx}]: thiếu {p_top_key} hoặc apex_lps")
+            p_top = _vec3_finite(getattr(item, p_top_key), f"root_targets[{idx}].{p_top_key}")
+            p_apex = _vec3_finite(getattr(item, "apex_lps"), f"root_targets[{idx}].apex_lps")
+            pts = np.asarray([p_top, p_apex], dtype=np.float64)
+        else:
+            poly_key = present_poly[0]
+            if poly_key not in ("points", "points_lps"):
+                raise GuideError(f"root_targets[{idx}]: thuộc tính polyline không hỗ trợ ({poly_key!r})")
+            pts = _strict_points_array(getattr(item, poly_key), f"root_targets[{idx}].{poly_key}", min_points=2)
+
+        if has_r:
+            rad = _num(getattr(item, "radius_mm"), f"root_targets[{idx}].radius_mm", positive=True)
+        else:
+            rad = _num(getattr(item, "diameter_mm"), f"root_targets[{idx}].diameter_mm", positive=True) / 2.0
         seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
-        raw_id = getattr(item, "root_id", getattr(item, "id", None))
+        raw_id = getattr(item, "root_id", None)
+        if raw_id is None:
+            raw_id = getattr(item, "id", None)
         if raw_id is not None:
             rid = _strict_str(raw_id, f"root_targets[{idx}].id")
     else:
@@ -1540,42 +1675,37 @@ def evaluate_fixation_pin_clearances(
     if raw_roots and thr_root is None:
         raise GuideError("Phải truyền tường minh min_pin_to_root_clearance_mm khi cung cấp root_targets")
     parsed_roots = [_validate_root_runtime(rt, idx) for idx, rt in enumerate(raw_roots)]
+    seen_root_ids: set = set()
+    for rid, _, _ in parsed_roots:
+        if rid in seen_root_ids:
+            raise GuideError(f"Trùng mã chân răng đích root_id={rid!r}")
+        seen_root_ids.add(rid)
 
     items: List[FixationPinClearanceItem] = []
 
     # 1. Pin ↔ Implant
     for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
-        p_vec = p_len * p_axis
         for imp_id, imp_plat, imp_vec, imp_rad in parsed_implants:
-            with np.errstate(over="ignore", invalid="ignore"):
-                r_vec = p_entry - imp_plat
-            center_d = _seg_seg_dist_rel(r_vec, p_vec, imp_vec)
+            center_d = _seg_seg_dist_polyseg(p_entry, p_axis, p_len, imp_plat, imp_plat + imp_vec)
             clr = center_d - p_rad - imp_rad
             items.append(_classify_clearance(pid, "implant", imp_id, center_d, clr, thr_imp))
 
     # 2. Pin ↔ Pin (mỗi cặp vô hướng i < j đúng một lần)
     for i in range(len(parsed_pins)):
         pid_a, a_entry, a_axis, a_rad, a_len = parsed_pins[i]
-        a_vec = a_len * a_axis
         for j in range(i + 1, len(parsed_pins)):
             pid_b, b_entry, b_axis, b_rad, b_len = parsed_pins[j]
-            b_vec = b_len * b_axis
-            with np.errstate(over="ignore", invalid="ignore"):
-                r_vec = a_entry - b_entry
-            center_d = _seg_seg_dist_rel(r_vec, a_vec, b_vec)
+            center_d = _seg_seg_dist_endpoints(a_entry, a_axis, a_len, b_entry, b_axis, b_len)
             clr = center_d - a_rad - b_rad
             items.append(_classify_clearance(pid_a, "pin", pid_b, center_d, clr, thr_pin))
 
     # 3. Pin ↔ Guide Sleeve (thân ống + vành lip nếu có)
     for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
-        p_vec = p_len * p_axis
         for sl_id, pieces in parsed_sleeves:
             best_clr = math.inf
             best_center = math.inf
             for origin, seg_vec, seg_rad in pieces:
-                with np.errstate(over="ignore", invalid="ignore"):
-                    r_vec = p_entry - origin
-                c_dist = _seg_seg_dist_rel(r_vec, p_vec, seg_vec)
+                c_dist = _seg_seg_dist_polyseg(p_entry, p_axis, p_len, origin, origin + seg_vec)
                 clr = c_dist - p_rad - seg_rad
                 if clr < best_clr:
                     best_clr = clr
@@ -1584,16 +1714,11 @@ def evaluate_fixation_pin_clearances(
 
     # 4. Pin ↔ IAN Canal Polyline Tube
     for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
-        p_vec = p_len * p_axis
         for cid, pts, seg_radii in parsed_canals:
             best_clr = math.inf
             best_center = math.inf
             for k in range(len(seg_radii)):
-                seg_origin = pts[k]
-                with np.errstate(over="ignore", invalid="ignore"):
-                    seg_vec = pts[k + 1] - seg_origin
-                    r_vec = p_entry - seg_origin
-                c_dist = _seg_seg_dist_rel(r_vec, p_vec, seg_vec)
+                c_dist = _seg_seg_dist_polyseg(p_entry, p_axis, p_len, pts[k], pts[k + 1])
                 clr = c_dist - p_rad - float(seg_radii[k])
                 if clr < best_clr:
                     best_clr = clr
@@ -1604,16 +1729,11 @@ def evaluate_fixation_pin_clearances(
     if parsed_roots:
         assert thr_root is not None
         for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
-            p_vec = p_len * p_axis
             for rid, pts, seg_radii in parsed_roots:
                 best_clr = math.inf
                 best_center = math.inf
                 for k in range(len(seg_radii)):
-                    seg_origin = pts[k]
-                    with np.errstate(over="ignore", invalid="ignore"):
-                        seg_vec = pts[k + 1] - seg_origin
-                        r_vec = p_entry - seg_origin
-                    c_dist = _seg_seg_dist_rel(r_vec, p_vec, seg_vec)
+                    c_dist = _seg_seg_dist_polyseg(p_entry, p_axis, p_len, pts[k], pts[k + 1])
                     clr = c_dist - p_rad - float(seg_radii[k])
                     if clr < best_clr:
                         best_clr = clr
@@ -1697,6 +1817,14 @@ def evaluate_fixation_pin_clearances(
             "[UNKNOWN] no_targets: Chưa có mục tiêu kiểm tra khoảng cách hoặc độ neo xương nào được đánh giá"
         )
     violations = tuple(violations_list)
+    root_manifest = tuple(
+        (
+            rid,
+            tuple((float(pt[0]), float(pt[1]), float(pt[2])) for pt in pts),
+            tuple(float(r) for r in seg_radii),
+        )
+        for rid, pts, seg_radii in parsed_roots
+    )
     return FixationPinClearanceReport(
         pins=tuple(raw_pins),
         items=tuple(items),
@@ -1717,4 +1845,5 @@ def evaluate_fixation_pin_clearances(
         violations=violations,
         min_pin_to_root_clearance_mm=None if thr_root is None else float(thr_root),
         min_root_clearance_mm=_min_kind("root"),
+        root_target_manifest=root_manifest,
     )

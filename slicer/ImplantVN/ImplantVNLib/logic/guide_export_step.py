@@ -21,6 +21,8 @@ from ivn.guide import (
     SleevePlacement,
     SleeveSpec,
     _CLEARANCE_TOL_MM,
+    _seg_seg_dist_endpoints,
+    _seg_seg_dist_polyseg,
     _seg_seg_dist_rel,
     _validate_pin_runtime,
     evaluate_fixation_pin_clearances,
@@ -1033,20 +1035,65 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
     expected_pin_pairs: dict[frozenset[str], tuple[float, float]] = {}
     for i in range(len(parsed_pins_diag)):
         pid_a, a_entry, a_axis, a_rad, a_len = parsed_pins_diag[i]
-        a_vec = a_len * a_axis
         for j in range(i + 1, len(parsed_pins_diag)):
             pid_b, b_entry, b_axis, b_rad, b_len = parsed_pins_diag[j]
-            b_vec = b_len * b_axis
             try:
-                with np.errstate(over="ignore", invalid="ignore"):
-                    r_vec = a_entry - b_entry
-                c_dist = _seg_seg_dist_rel(r_vec, a_vec, b_vec)
+                c_dist = _seg_seg_dist_endpoints(a_entry, a_axis, a_len, b_entry, b_axis, b_len)
             except GuideError as exc:
                 raise GuidePipelineError(f"Không tính lại được khoảng cách cặp chốt: {exc}") from exc
             clr_val = c_dist - a_rad - b_rad
             if -_CLEARANCE_TOL_MM <= clr_val < 0.0:
                 clr_val = 0.0
             expected_pin_pairs[frozenset((pid_a, pid_b))] = (float(c_dist), float(clr_val))
+
+    if type(report.root_target_manifest) is not tuple:
+        raise GuidePipelineError("report.root_target_manifest phải là tuple thuần")
+    parsed_roots_diag: list[tuple[str, np.ndarray, tuple[float, ...]]] = []
+    manifest_root_ids: set[str] = set()
+    for r_idx, raw_r in enumerate(report.root_target_manifest):
+        if type(raw_r) is not tuple or len(raw_r) != 3:
+            raise GuidePipelineError(f"report.root_target_manifest[{r_idx}] phải là tuple 3 phần tử")
+        r_id = _strict_diag_id(raw_r[0], f"report.root_target_manifest[{r_idx}].root_id")
+        if r_id in manifest_root_ids:
+            raise GuidePipelineError("report.root_target_manifest chứa root_id trùng lặp")
+        manifest_root_ids.add(r_id)
+        raw_pts, raw_rads = raw_r[1], raw_r[2]
+        if type(raw_pts) is not tuple or len(raw_pts) < 2 or type(raw_rads) is not tuple or len(raw_rads) != len(raw_pts) - 1:
+            raise GuidePipelineError(f"report.root_target_manifest[{r_idx}] hình học không hợp lệ")
+        pts_list: list[tuple[float, float, float]] = []
+        for p_idx, pt in enumerate(raw_pts):
+            if type(pt) is not tuple or len(pt) != 3:
+                raise GuidePipelineError(f"report.root_target_manifest[{r_idx}].pts[{p_idx}] phải là tuple 3 số")
+            pts_list.append((
+                _strict_diag_float(pt[0], f"root_manifest[{r_idx}].pts[{p_idx}][0]"),
+                _strict_diag_float(pt[1], f"root_manifest[{r_idx}].pts[{p_idx}][1]"),
+                _strict_diag_float(pt[2], f"root_manifest[{r_idx}].pts[{p_idx}][2]"),
+            ))
+        rads_list = tuple(
+            _strict_diag_float(rv, f"root_manifest[{r_idx}].radii[{k_idx}]", non_negative=True)
+            for k_idx, rv in enumerate(raw_rads)
+        )
+        if any(rv <= 0.0 for rv in rads_list):
+            raise GuidePipelineError(f"report.root_target_manifest[{r_idx}].radii phải dương")
+        parsed_roots_diag.append((r_id, np.asarray(pts_list, dtype=np.float64), rads_list))
+
+    expected_root_pairs: dict[tuple[str, str], tuple[float, float]] = {}
+    for pid_p, p_entry, p_axis, p_rad, p_len in parsed_pins_diag:
+        for r_id, r_pts, r_rads in parsed_roots_diag:
+            best_clr = math.inf
+            best_center = math.inf
+            for k_idx, seg_rad in enumerate(r_rads):
+                try:
+                    c_dist = _seg_seg_dist_polyseg(p_entry, p_axis, p_len, r_pts[k_idx], r_pts[k_idx + 1])
+                except GuideError as exc:
+                    raise GuidePipelineError(f"Không tính lại được khoảng cách chốt-chân răng: {exc}") from exc
+                clr_val = c_dist - p_rad - seg_rad
+                if clr_val < best_clr:
+                    best_clr = clr_val
+                    best_center = c_dist
+            if -_CLEARANCE_TOL_MM <= best_clr < 0.0:
+                best_clr = 0.0
+            expected_root_pairs[(pid_p, r_id)] = (float(best_center), float(best_clr))
 
     if type(report.items) is not tuple:
         raise GuidePipelineError("report.items phải là đúng kiểu tuple")
@@ -1078,10 +1125,14 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
 
     expected_item_keys = {f.name for f in dc_fields(FixationPinClearanceItem)}
     seen_pin_pairs: set[frozenset[str]] = set()
+    seen_root_pairs: set[tuple[str, str]] = set()
+    seen_target_coverage: dict[tuple[str, str], set[str]] = {}
     counts_by_kind = {k: 0 for k in _PIN_TARGET_KINDS}
     counts_by_status = {s: 0 for s in _PIN_ITEM_STATUSES}
     clearances_by_kind: dict[str, list[Optional[float]]] = {k: [] for k in _PIN_TARGET_KINDS}
     diag_items = []
+    if parsed_roots_diag and thresholds_mm["min_pin_to_root_clearance_mm"] is None:
+        raise GuidePipelineError("report có root_target_manifest nhưng thiếu min_pin_to_root_clearance_mm")
     for idx, it in enumerate(report.items):
         if type(it) is not FixationPinClearanceItem:
             raise GuidePipelineError(f"report.items[{idx}] phải là đúng kiểu FixationPinClearanceItem")
@@ -1121,15 +1172,63 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
                 raise GuidePipelineError(f"report.items[{idx}]: cặp chốt trùng lặp hoặc không hợp lệ")
             seen_pin_pairs.add(pair_key)
             exp_cdist, exp_clr = expected_pin_pairs[pair_key]
+            # Classify exact recomputed distance BEFORE tolerance comparison (prevents threshold-crossing forgery).
+            exp_clr_norm = 0.0 if -_DIAG_CLEARANCE_TOL_MM <= exp_clr < 0.0 else exp_clr
+            if exp_clr_norm < 0.0:
+                recomp_status, recomp_passed = "COLLISION", False
+            elif exp_clr_norm < thr - _DIAG_CLEARANCE_TOL_MM:
+                recomp_status, recomp_passed = "BELOW_THRESHOLD", False
+            else:
+                recomp_status, recomp_passed = "PASS", True
+            if item_status != recomp_status or item_passed != recomp_passed:
+                raise GuidePipelineError(
+                    f"report.items[{idx}]: phân loại cặp chốt mâu thuẫn với hình học thực tế của report.pins"
+                )
             if (
                 clr is None
                 or cdist is None
-                or abs(cdist - exp_cdist) > 1e-6 * max(1.0, abs(exp_cdist))
-                or abs(clr - exp_clr) > 1e-6 * max(1.0, abs(exp_clr))
+                or abs(cdist - exp_cdist) > 1e-9 * max(1.0, abs(exp_cdist))
+                or abs(clr - exp_clr) > 1e-9 * max(1.0, abs(exp_clr))
             ):
                 raise GuidePipelineError(
                     f"report.items[{idx}]: khoảng cách cặp chốt không khớp hình học thực của report.pins"
                 )
+        else:
+            cov_key = (kind, tid)
+            cov_set = seen_target_coverage.setdefault(cov_key, set())
+            if pid in cov_set:
+                raise GuidePipelineError(f"report.items[{idx}]: trùng lặp cặp ({pid}, {kind}, {tid})")
+            cov_set.add(pid)
+            if kind == "root":
+                rpair_key = (pid, tid)
+                if not expected_root_pairs:
+                    raise GuidePipelineError(
+                        f"report.items[{idx}]: có hạng mục root nhưng thiếu root_target_manifest để đối chiếu"
+                    )
+                if rpair_key in seen_root_pairs or rpair_key not in expected_root_pairs:
+                    raise GuidePipelineError(f"report.items[{idx}]: cặp chốt-chân răng trùng lặp hoặc ngoài manifest")
+                seen_root_pairs.add(rpair_key)
+                exp_cdist, exp_clr = expected_root_pairs[rpair_key]
+                exp_clr_norm = 0.0 if -_DIAG_CLEARANCE_TOL_MM <= exp_clr < 0.0 else exp_clr
+                if exp_clr_norm < 0.0:
+                    recomp_status, recomp_passed = "COLLISION", False
+                elif exp_clr_norm < thr - _DIAG_CLEARANCE_TOL_MM:
+                    recomp_status, recomp_passed = "BELOW_THRESHOLD", False
+                else:
+                    recomp_status, recomp_passed = "PASS", True
+                if item_status != recomp_status or item_passed != recomp_passed:
+                    raise GuidePipelineError(
+                        f"report.items[{idx}]: phân loại chốt-chân răng mâu thuẫn với hình học thực tế trong manifest"
+                    )
+                if (
+                    clr is None
+                    or cdist is None
+                    or abs(cdist - exp_cdist) > 1e-9 * max(1.0, abs(exp_cdist))
+                    or abs(clr - exp_clr) > 1e-9 * max(1.0, abs(exp_clr))
+                ):
+                    raise GuidePipelineError(
+                        f"report.items[{idx}]: khoảng cách chốt-chân răng không khớp hình học thực trong manifest"
+                    )
 
         # Kiểm chéo nghiêm ngặt status, passed và margin_mm theo (target_kind, clearance_mm, threshold_mm).
         if clr is None:
@@ -1184,6 +1283,14 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
 
     if seen_pin_pairs != set(expected_pin_pairs.keys()):
         raise GuidePipelineError("report.items thiếu kiểm tra khoảng cách cặp chốt so với report.pins")
+    if seen_root_pairs != set(expected_root_pairs.keys()):
+        raise GuidePipelineError("report.items thiếu kiểm tra khoảng cách chốt-chân răng so với root_target_manifest")
+    all_pin_ids = set(pin_index_map.keys())
+    for (cov_kind, cov_tid), cov_pins in seen_target_coverage.items():
+        if cov_pins != all_pin_ids:
+            raise GuidePipelineError(
+                f"report.items thiếu phủ đủ mọi chốt cho mục tiêu {cov_kind} (phát hiện bỏ sót hàng)"
+            )
 
     min_clearances_mm = {
         "implant": _strict_diag_float(report.min_implant_clearance_mm, "min_implant_clearance_mm", allow_none=True),
