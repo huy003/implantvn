@@ -192,13 +192,18 @@ class GingivalCurve:
     smoothing: float = 0.0
 
 
+_MAX_CURVE_COORD_MM = 1e150  # AUDIT-V266 P2-3: guard squared norms/polygon cross-products against float64 overflow
+
+
 def suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Draft LPS rim. Extend only as far as the supplied arch, never wrap around.
 
-    V2-66 (Sonnet P2-12): malformed numeric input is a ``GuideWindowError``, never a raw ValueError/TypeError/OverflowError.
+    V2-66 (Sonnet P2-12) & V2-69 (AUDIT-V266 P2-3): malformed or overflowing numeric input
+    raises ``GuideWindowError`` with zero ``RuntimeWarning``.
     """
     try:
-        return _suggest_guide_curve(curve, insertion_direction=insertion_direction)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            return _suggest_guide_curve(curve, insertion_direction=insertion_direction)
     except GuideWindowError:
         raise
     except (ValueError, TypeError, OverflowError, FloatingPointError, FrameError, np.linalg.LinAlgError) as exc:
@@ -224,7 +229,7 @@ def _suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> T
             raise GuideWindowError("Số răng mở rộng phải là số nguyên không âm")
     for value in (curve.buccal_margin_mm, curve.lingual_margin_mm, curve.smoothing):
         if (isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating))
-                or not math.isfinite(value) or value < 0):
+                or not math.isfinite(value) or value < 0 or value > _MAX_CURVE_COORD_MM):
             raise GuideWindowError("Biên nướu và hệ số làm trơn phải hữu hạn, không âm")
     if curve.smoothing > 1:
         raise GuideWindowError("Hệ số làm trơn phải nằm trong [0,1]")
@@ -233,53 +238,62 @@ def _suggest_guide_curve(curve: GingivalCurve, *, insertion_direction: Any) -> T
             or any(a.dtype.kind not in "fiu" or not np.isfinite(a).all() for a in (b, l, w))):
         raise GuideWindowError("Cần từng cặp mốc nướu LPS và hướng lắp hữu hạn")
     b, l, w = b.astype(float), l.astype(float), w.astype(float)
-    norm = np.linalg.norm(w)
-    if not np.isfinite(norm) or norm == 0:
-        raise GuideWindowError("Hướng lắp không hợp lệ")
-    w /= norm
-    across = b - l
-    across -= np.outer(across @ w, w)
-    widths = np.linalg.norm(across, axis=1)
-    if not np.all(np.isfinite(widths)) or np.any(widths <= 1e-12):
-        raise GuideWindowError("Cặp mốc nướu trùng khi chiếu dọc trục lắp")
-    directions = across / widths[:, None]
-    basis = np.column_stack((directions[0], np.cross(w, directions[0]), w))
-    transform = np.eye(4)
-    transform[:3, :3] = basis
-    assert_rigid(transform, name="gingival_curve_lps")
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        if np.max(np.abs(b)) > _MAX_CURVE_COORD_MM or np.max(np.abs(l)) > _MAX_CURVE_COORD_MM:
+            raise GuideWindowError("Tọa độ mốc nướu vượt ngưỡng an toàn số học")
+        norm = np.linalg.norm(w)
+        if not np.isfinite(norm) or norm == 0:
+            raise GuideWindowError("Hướng lắp không hợp lệ")
+        w /= norm
+        across = b - l
+        if not np.all(np.isfinite(across)):
+            raise GuideWindowError("Tọa độ mốc nướu tràn số khi tính bề rộng cung")
+        across -= np.outer(across @ w, w)
+        widths = np.linalg.norm(across, axis=1)
+        if not np.all(np.isfinite(widths)) or np.any(widths <= 1e-12):
+            raise GuideWindowError("Cặp mốc nướu trùng khi chiếu dọc trục lắp")
+        directions = across / widths[:, None]
+        basis = np.column_stack((directions[0], np.cross(w, directions[0]), w))
+        transform = np.eye(4)
+        transform[:3, :3] = basis
+        assert_rigid(transform, name="gingival_curve_lps")
 
-    def checked(outer, inner):
-        ring = np.vstack((outer, inner[::-1]))
-        uv = (ring - ring[0]) @ basis[:, :2]
-        _validate_polygon(uv)
-        return ring
+        def checked(outer, inner):
+            ring = np.vstack((outer, inner[::-1]))
+            if not np.all(np.isfinite(ring)):
+                raise GuideWindowError("Đường viền nướu sinh tọa độ không hữu hạn")
+            uv = (ring - ring[0]) @ basis[:, :2]
+            if not np.all(np.isfinite(uv)):
+                raise GuideWindowError("Hình chiếu đường viền nướu không hữu hạn")
+            _validate_polygon(uv)
+            return ring
 
-    checked(b, l)  # a crop or a short edge filter must not hide a crossing
-    arch = sorted(set(ranks))
-    center = arch.index(site)
-    # Moving toward the midline increases rank on quadrants 1 and 4 only.
-    left, right = int(curve.distal_teeth), int(curve.mesial_teeth)
-    if site >= 8:
-        left, right = right, left
-    selected = np.isin(ranks, arch[max(0, center - left):center + right + 1])
-    b, l, directions = b[selected], l[selected], directions[selected]
-    checked(b, l)
-    checked(b + curve.buccal_margin_mm * directions, l - curve.lingual_margin_mm * directions)
+        checked(b, l)  # a crop or a short edge filter must not hide a crossing
+        arch = sorted(set(ranks))
+        center = arch.index(site)
+        # Moving toward the midline increases rank on quadrants 1 and 4 only.
+        left, right = int(curve.distal_teeth), int(curve.mesial_teeth)
+        if site >= 8:
+            left, right = right, left
+        selected = np.isin(ranks, arch[max(0, center - left):center + right + 1])
+        b, l, directions = b[selected], l[selected], directions[selected]
+        checked(b, l)
+        checked(b + curve.buccal_margin_mm * directions, l - curve.lingual_margin_mm * directions)
 
-    def side(points, margin):
-        pairs = filter_margin_pairs(points, directions, preserve_endpoints=True)
-        if len(pairs.points) < 2:
-            raise GuideWindowError("Không đủ mốc để giữ hai đầu đường viền nướu")
-        return pairs.points + margin * pairs.vectors, np.flatnonzero(selected)[pairs.point_ids].tolist()
+        def side(points, margin):
+            pairs = filter_margin_pairs(points, directions, preserve_endpoints=True)
+            if len(pairs.points) < 2:
+                raise GuideWindowError("Không đủ mốc để giữ hai đầu đường viền nướu")
+            return pairs.points + margin * pairs.vectors, np.flatnonzero(selected)[pairs.point_ids].tolist()
 
-    outer, outer_ids = side(b, curve.buccal_margin_mm)
-    inner, inner_ids = side(l, -float(curve.lingual_margin_mm))
-    ring = checked(outer, inner)
-    if curve.smoothing:
-        # One Jacobi pass per flank. Preserve terminal landmarks and end caps.
-        for flank in (outer, inner):
-            flank[1:-1] += curve.smoothing * ((flank[:-2] + flank[2:]) * 0.5 - flank[1:-1])
+        outer, outer_ids = side(b, curve.buccal_margin_mm)
+        inner, inner_ids = side(l, -float(curve.lingual_margin_mm))
         ring = checked(outer, inner)
+        if curve.smoothing:
+            # One Jacobi pass per flank. Preserve terminal landmarks and end caps.
+            for flank in (outer, inner):
+                flank[1:-1] += curve.smoothing * ((flank[:-2] + flank[2:]) * 0.5 - flank[1:-1])
+            ring = checked(outer, inner)
     return ring, dict(source="gingival", status="ESTIMATED", site_fdi=int(curve.site_fdi),
                       selected_fdi=list(dict.fromkeys(int(i) for i in np.asarray(curve.fdi)[selected])),
                       buccal_ids=outer_ids, lingual_ids=inner_ids, smoothing=float(curve.smoothing),
@@ -463,26 +477,27 @@ def _clip_aperture_z(tri, depth):
     """Clip straddlers before projection. A Z-range prefilter alone leaves
     the far end of an oblique triangle in both the SAT and the sections.
     """
-    z = tri[:, :, 2]
-    # AUDIT-V242 P2-1: a vertex 1 ulp past the aperture is on it, not outside it.
-    slack = depth + _APERTURE_Z_EPS_MM
-    inside = (abs(z) <= slack).all(axis=1)
-    crossing = ~inside & (z.min(axis=1) <= slack) & (z.max(axis=1) >= -slack)
-    pieces = []
-    for polygon in tri[crossing]:
-        for sign in (-1, 1):
-            clipped = []
-            for i, end in enumerate(polygon):
-                start = polygon[i - 1]
-                a, b = sign * start[2] - depth, sign * end[2] - depth
-                if (a > 0) != (b > 0):
-                    clipped.append(start + (a / (a - b)) * (end - start))
-                if b <= 0:
-                    clipped.append(end)
-            polygon = clipped
-        for i in range(2, len(polygon)):
-            pieces.append((polygon[0], polygon[i - 1], polygon[i]))
-    return np.concatenate((tri[inside], np.asarray(pieces).reshape(-1, 3, 3)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        z = tri[:, :, 2]
+        # AUDIT-V242 P2-1: a vertex 1 ulp past the aperture is on it, not outside it.
+        slack = depth + _APERTURE_Z_EPS_MM
+        inside = (abs(z) <= slack).all(axis=1)
+        crossing = ~inside & (z.min(axis=1) <= slack) & (z.max(axis=1) >= -slack)
+        pieces = []
+        for polygon in tri[crossing]:
+            for sign in (-1, 1):
+                clipped = []
+                for i, end in enumerate(polygon):
+                    start = polygon[i - 1]
+                    a, b = sign * start[2] - depth, sign * end[2] - depth
+                    if (a > 0) != (b > 0):
+                        clipped.append(start + (a / (a - b)) * (end - start))
+                    if b <= 0:
+                        clipped.append(end)
+                polygon = clipped
+            for i in range(2, len(polygon)):
+                pieces.append((polygon[0], polygon[i - 1], polygon[i]))
+        return np.concatenate((tri[inside], np.asarray(pieces).reshape(-1, 3, 3)))
 
 
 def _opening_profile(vertices, faces, window, tolerance):

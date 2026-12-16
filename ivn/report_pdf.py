@@ -38,12 +38,14 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import os
 import re
 import tempfile
 import textwrap
 import unicodedata
 import zlib
+from collections.abc import Sequence as _AbcSequence
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -634,31 +636,45 @@ _PHI_MASK_RES = (
         r"(?!\d{9,12}[Cc]{3}[Dd](?![0-9a-zA-Z]))"
         r"(?=[0-9a-fA-F]{16,31}(?![0-9a-zA-Z]))[0-9a-fA-F]*[a-fA-F][0-9a-fA-F]*"
     ),
-    # OID/DICOM UID dạng 1.2.826.0.1.3680043...
+    # OID/DICOM UID dạng 1.2.826.0.1.3680043... hoặc nhánh UUID 2.25.<int>
     re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
-    # Ngày ISO yyyy-mm-dd và dd-mm-yyyy / dd.mm.yyyy
+    re.compile(r"(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d)"),
+    # Ngày ISO yyyy-mm-dd / yyyy/mm/dd và dd-mm-yyyy / dd.mm.yyyy / dd/mm/yyyy
     re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
+    re.compile(r"(?<!\d)(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])(?!\d)"),
     re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
 )
 _PHI_SEP_SPACE_DASH = r"(?:\s*-\s*|\s+)"
+_PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
+_PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
 # SĐT liền khối: E.164 quốc tế (+CC..., 8..15 chữ số) hoặc VN (0xxxxxxxxx / 84xxxxxxxxx).
 _PHI_PHONE_CONTIGUOUS_RES = (
     re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
     re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
 )
-# SĐT quốc tế có tách nhóm/ngoặc (+84 912 345 678, +84 912 345678, +1 (415) 555-2671, +84.912.345.678...);
-# tách nhánh chấm thuần với nhánh khoảng trắng/gạch để không chặn nhầm số thực có dấu (+12.345 67.890).
+# SĐT quốc tế có tách nhóm/ngoặc (+84 912 345 678, (+84)912 345678, (+1)415-555-2671,
+# +84 912.345.678, +84/912/345/678, +1 (415) 555-2671, +84.912.345.678...);
+# không cho dấu chấm ngay sau +CC ở nhánh có khoảng trắng để không chặn nhầm (+12.345 67.890).
 _PHI_PHONE_INTL_RES = (
     re.compile(r"(?<![\d.])\+\d{1,3}(?:\.\d{2,9}){2,4}(?!\d)(?!\.\d)"),
     re.compile(
-        r"(?<![\d.])(?:\(\+\d{1,3}\)|\+\d{1,3})(?:[\s-]+|(?=\())(?:\(0\)\s*)?"
-        r"(?:\(\d{1,5}\)|\d{1,12})(?:" + _PHI_SEP_SPACE_DASH + r"\d{2,9}){0,4}(?!\d)(?!\.\d)"
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
     ),
 )
-# SĐT nội địa có tách nhóm: 0912 345 678, 0912.345.678, 090 1234 567, (028) 3822-1234, 0912-345678...
+# SĐT nội địa có tách nhóm/ngoặc dính/dấu gạch chéo: 0912 345 678, 0912.345.678, 0912 345.678,
+# 0912/345/678, (028) 3822-1234, (028)3822-1234, (091)234-5678, 0912-345678...
 _PHI_PHONE_DOMESTIC_RES = (
-    re.compile(r"(?<![\d.])\(?0\d{1,3}\)?(?:\s*\.\s*\d{2,8}){2,4}(?!\d)(?!\.\d)"),
-    re.compile(r"(?<![\d.])\(?0\d{1,3}\)?(?:" + _PHI_SEP_SPACE_DASH + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
 # CMND 9 / CCCD 12 chữ số viết tách nhóm 3-3-3(-3).
 _PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
@@ -678,13 +694,17 @@ def _normalize_for_phi(text: str) -> str:
 
 
 def _looks_like_compact_timestamp(run: str) -> bool:
-    """yyyymmddHH (10) hoặc yyyymmddHHMM (12) hợp lệ; CCCD bắt đầu bằng mã tỉnh 0xx nên không trùng."""
-    if len(run) not in (10, 12) or run[:2] not in ("19", "20"):
+    """yyyymmddHH (10), yyyymmddHHMM (12) hoặc yyyymmddHHMMSS (14) hợp lệ; CCCD bắt đầu 0xx không trùng."""
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
         return False
     month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
     if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
         return False
-    return len(run) == 10 or int(run[10:12]) <= 59
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
 
 
 def _phi_value_kind(text: str) -> str | None:
@@ -701,8 +721,10 @@ def _phi_value_kind(text: str) -> str | None:
         return "số điện thoại"
     for rx in _PHI_PHONE_INTL_RES:
         for m in rx.finditer(cleaned):
-            digits = sum(ch.isdigit() for ch in m.group(0))
-            if 8 <= digits <= 15:
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
                 return "số điện thoại"
     for rx in _PHI_PHONE_DOMESTIC_RES:
         for m in rx.finditer(cleaned):
@@ -724,7 +746,72 @@ def _safe_phi_path_key(key: Any) -> str:
     return "?"
 
 
-def _scan_phi_obj(obj: Any, path: str, depth: int = 0) -> None:
+def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
+    """Quét PHI trên lá phi-``str`` tại cổng ``sections`` trực tiếp (AUDIT-V264R P2-2).
+
+    Miễn trừ ``None``, ``bool`` và ``float`` số đo bình thường; kiểm số nguyên ``>= 9`` chữ số
+    trông giống SĐT/CCCD, ``bytes``/``bytearray``/``memoryview`` (UTF-8) và object custom ``__str__``.
+    """
+    if obj is None or isinstance(obj, bool) or type(obj).__name__ == "bool_":
+        return None
+    if isinstance(obj, numbers.Integral):
+        ival = int(obj)
+        digits = str(abs(ival))
+        if len(digits) < 9 or _looks_like_compact_timestamp(digits):
+            return None
+        kind = _phi_value_kind(str(ival)) or _phi_value_kind(digits)
+        if kind is not None:
+            return kind
+        if len(digits) <= 15:
+            return "số điện thoại"
+        return "số định danh 9–12 chữ số (CCCD/CMND)"
+    if isinstance(obj, numbers.Real):
+        return None
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        decoded = bytes(obj).decode("utf-8", errors="replace")
+        kind = _phi_value_kind(decoded)
+        if kind is None and "\x00" in decoded:
+            kind = _phi_value_kind(decoded.replace("\x00", ""))
+        return kind
+    try:
+        rendered = str(obj)
+    except Exception:
+        raise ReportPDFError(
+            f"Từ chối xuất báo cáo: {path} chứa đối tượng không thể chuỗi hóa an toàn để quét PHI."
+        ) from None
+    return _phi_value_kind(rendered)
+
+
+def _coerce_pdf_text(value: Any, *, path: str = "sections") -> str:
+    """Chuẩn hóa lá bất kỳ của ``sections``/``case_id`` sang ``str`` an toàn trước khi vẽ PDF."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if value is None or isinstance(value, (bool, int, float, numbers.Number)):
+        return str(value)
+    try:
+        rendered = str(value)
+    except Exception:
+        raise ReportPDFError(
+            f"Từ chối xuất báo cáo: {path} chứa đối tượng không thể chuỗi hóa an toàn để vẽ PDF."
+        ) from None
+    kind = _phi_value_kind(rendered)
+    if kind is not None:
+        raise ReportPDFError(
+            f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+            "giá trị đã bị chặn và không được in ra PDF."
+        )
+    return rendered
+
+
+def _scan_phi_obj(
+    obj: Any,
+    path: str,
+    depth: int = 0,
+    *,
+    scan_non_str_leaves: bool = False,
+) -> None:
     """Quét đệ quy mọi chuỗi (giá trị và khóa) trong dict/list/tuple; raise ``ReportPDFError`` không echo."""
     if depth > _PHI_MAX_DEPTH:
         raise ReportPDFError(f"Từ chối xuất báo cáo: {path} lồng quá sâu để quét PHI an toàn.")
@@ -737,15 +824,41 @@ def _scan_phi_obj(obj: Any, path: str, depth: int = 0) -> None:
             )
     elif isinstance(obj, Mapping):
         for key, val in obj.items():
-            if isinstance(key, str) and _phi_value_kind(key) is not None:
+            key_kind: str | None = None
+            if isinstance(key, str):
+                key_kind = _phi_value_kind(key)
+            elif scan_non_str_leaves:
+                key_kind = _non_str_section_leaf_phi_kind(key, f"{path}.?")
+            if key_kind is not None:
                 raise ReportPDFError(
                     f"Từ chối xuất báo cáo: khóa dưới {path} chứa dữ liệu nghi là PHI; "
                     "giá trị đã bị chặn và không được in ra PDF."
                 )
-            _scan_phi_obj(val, f"{path}.{_safe_phi_path_key(key)}", depth + 1)
-    elif isinstance(obj, (list, tuple, set, frozenset)):
+            _scan_phi_obj(
+                val,
+                f"{path}.{_safe_phi_path_key(key)}",
+                depth + 1,
+                scan_non_str_leaves=scan_non_str_leaves,
+            )
+    elif isinstance(obj, (list, tuple, set, frozenset)) or (
+        scan_non_str_leaves
+        and isinstance(obj, _AbcSequence)
+        and not isinstance(obj, (str, bytes, bytearray, memoryview))
+    ):
         for idx, val in enumerate(obj):
-            _scan_phi_obj(val, f"{path}[{idx}]", depth + 1)
+            _scan_phi_obj(
+                val,
+                f"{path}[{idx}]",
+                depth + 1,
+                scan_non_str_leaves=scan_non_str_leaves,
+            )
+    elif scan_non_str_leaves:
+        kind = _non_str_section_leaf_phi_kind(obj, path)
+        if kind is not None:
+            raise ReportPDFError(
+                f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                "giá trị đã bị chặn và không được in ra PDF."
+            )
 
 
 def _reject_phi_values(case_data: Any) -> None:
@@ -760,8 +873,8 @@ def _reject_phi_values(case_data: Any) -> None:
 
 def _reject_phi_in_sections(sections: Any, case_id: Any) -> None:
     """Cổng xuất PDF (kể cả Slicer ``render_sections_pdf``): quét ``sections`` + ``case_id``."""
-    _scan_phi_obj(str(case_id), "case_id")
-    _scan_phi_obj(sections, "sections")
+    _scan_phi_obj(case_id, "case_id", scan_non_str_leaves=True)
+    _scan_phi_obj(sections, "sections", scan_non_str_leaves=True)
 
 
 def build_report_sections(
@@ -951,9 +1064,9 @@ def _split_token_by_em(token: str, max_em: float) -> list[str]:
     return parts
 
 
-def _wrap_to_em_budget(text: str, target_em: float, max_em: float) -> list[str]:
+def _wrap_to_em_budget(text: Any, target_em: float, max_em: float) -> list[str]:
     """Wrap at whitespace up to *target_em*, splitting unbroken tokens only when exceeding *max_em*."""
-    norm = unicodedata.normalize("NFC", text).strip()
+    norm = unicodedata.normalize("NFC", _coerce_pdf_text(text)).strip()
     if not norm:
         return []
     soft_cap = max(1.05, min(target_em, max_em))
@@ -1126,7 +1239,8 @@ class _PDFPageBuilder:
         if self.y - height < _BOTTOM_LIMIT_Y:
             self._new_page(is_first=False)
 
-    def draw_section_header(self, title: str) -> None:
+    def draw_section_header(self, title: Any) -> None:
+        title_str = unicodedata.normalize("NFC", _coerce_pdf_text(title))
         self._ensure_space(0.042)
         self.y -= 0.008
         box = self._rectangle_cls(
@@ -1141,7 +1255,7 @@ class _PDFPageBuilder:
         self.ax.text(
             _MARGIN_LEFT + 0.01,
             self.y - 0.012,
-            title,
+            title_str,
             fontproperties=self.font_bold,
             fontsize=9.2,
             color="#0F172A",
@@ -1149,9 +1263,9 @@ class _PDFPageBuilder:
         )
         self.y -= 0.032
 
-    def draw_note_box(self, text: str) -> None:
+    def draw_note_box(self, text: Any) -> None:
         avail_pt = (_CONTENT_WIDTH - 0.020) * _PAGE_WIDTH_IN * 72.0
-        wrapped = _wrap_to_em_budget(text, target_em=avail_pt / 8.0, max_em=(avail_pt * 0.94) / 5.0) or [""]
+        wrapped = _wrap_to_em_budget(_coerce_pdf_text(text), target_em=avail_pt / 8.0, max_em=(avail_pt * 0.94) / 5.0) or [""]
         line_h = 0.0155
         box_h = len(wrapped) * line_h + 0.010
         self._ensure_space(box_h + 0.006)
@@ -1179,16 +1293,18 @@ class _PDFPageBuilder:
             cur_y -= line_h
         self.y -= box_h + 0.008
 
-    def draw_kv_item(self, label: str, value: str) -> None:
+    def draw_kv_item(self, label: Any, value: Any) -> None:
+        label_str = unicodedata.normalize("NFC", _coerce_pdf_text(label))
+        value_str = _coerce_pdf_text(value)
         avail_pt = (_CONTENT_WIDTH - 0.315) * _PAGE_WIDTH_IN * 72.0
-        wrapped = _wrap_to_em_budget(value, target_em=avail_pt / 8.0, max_em=(avail_pt * 0.94) / 5.0) or [UNMEASURED_TEXT]
+        wrapped = _wrap_to_em_budget(value_str, target_em=avail_pt / 8.0, max_em=(avail_pt * 0.94) / 5.0) or [UNMEASURED_TEXT]
         line_h = 0.015
         needed = len(wrapped) * line_h + 0.003
         self._ensure_space(needed)
         self.ax.text(
             _MARGIN_LEFT + 0.008,
             self.y - 0.007,
-            f"{label}:",
+            f"{label_str}:",
             fontproperties=self.font_bold,
             fontsize=8.0,
             color="#1E293B",
@@ -1210,9 +1326,9 @@ class _PDFPageBuilder:
         self.y -= needed
 
     def draw_table(self, table: dict[str, Any]) -> None:
-        title = str(table["title"])
-        headers: list[str] = table["headers"]
-        rows: list[list[str]] = table["rows"]
+        title = _coerce_pdf_text(table.get("title") or "")
+        headers: list[str] = [_coerce_pdf_text(h) for h in table.get("headers", ())]
+        rows: list[list[str]] = [[_coerce_pdf_text(c) for c in row] for row in table.get("rows", ())]
         col_widths: list[float] = _rebalance_col_widths(table["col_widths"], rows)
 
         title_lines = _wrap_with_hard_limit(title, width=90, hard_max=110) or [""]
@@ -1411,10 +1527,10 @@ def _vietnamese_overlay_spec(ch: str) -> tuple[str, tuple[str, ...], bool] | Non
     return (base, tuple(marks), is_upper)
 
 
-def _normalize_fallback_text(text: str) -> str:
+def _normalize_fallback_text(text: Any) -> str:
     """Normalize to NFC, keep all WinAnsi/Symbol/Vietnamese chars intact, and escape unsupported codepoints."""
     out: list[str] = []
-    for ch in unicodedata.normalize("NFC", text):
+    for ch in unicodedata.normalize("NFC", _coerce_pdf_text(text)):
         if ch in ("\t", "\r", "\n"):
             out.append(" ")
         elif _winansi_byte(ch) is not None or ch in _SYMBOL_FONT_CODES or _vietnamese_overlay_spec(ch) is not None:
@@ -1538,6 +1654,7 @@ def _render_sections_pdf_pure_python(
     ``/ToUnicode`` text extraction match strictly within A4 page bounds.
     """
     _reject_phi_in_sections(sections, case_id)
+    case_id = _coerce_pdf_text(case_id, path="case_id")
     page_w = 595.28
     page_h = 841.89
     margin_x = 34.0
@@ -1591,20 +1708,23 @@ def _render_sections_pdf_pure_python(
     _emit_line("", False, 6.0)
 
     for section in sections:
-        for ln in _fit_lines(str(section["title"]), 9.5):
+        for ln in _fit_lines(_coerce_pdf_text(section["title"]), 9.5):
             _emit_line(ln, True, 9.5)
         for note in section.get("notes", ()):
-            for ln in _fit_lines(f"[!] {note}", 8.0):
+            for ln in _fit_lines(f"[!] {_coerce_pdf_text(note)}", 8.0):
                 _emit_line(ln, False, 8.0)
         for item in section.get("items", ()):
-            for ln in _fit_lines(f"{item['label']}: {item['value']}", 8.0):
+            for ln in _fit_lines(
+                f"{_coerce_pdf_text(item['label'])}: {_coerce_pdf_text(item['value'])}",
+                8.0,
+            ):
                 _emit_line(ln, False, 8.0)
         for table in section.get("tables", ()):
-            t_title = str(table.get("title") or "")
+            t_title = _coerce_pdf_text(table.get("title") or "")
             if t_title:
                 for ln in _fit_lines(t_title, 8.0):
                     _emit_line(ln, True, 8.0)
-            headers = [str(h) for h in table.get("headers", ())]
+            headers = [_coerce_pdf_text(h) for h in table.get("headers", ())]
             header_lines: list[tuple[str, bool, float]] = []
             if headers:
                 for ln in _fit_lines(" | ".join(headers), 7.2):
@@ -1618,7 +1738,7 @@ def _render_sections_pdf_pure_python(
                 for h_text, h_bold, h_size in header_lines:
                     _emit_line(h_text, h_bold, h_size)
             for row in table.get("rows", ()):
-                row_lines = [(ln, False, 7.2) for ln in _fit_lines(" | ".join(str(c) for c in row), 7.2)]
+                row_lines = [(ln, False, 7.2) for ln in _fit_lines(" | ".join(_coerce_pdf_text(c) for c in row), 7.2)]
                 _emit_table_row(row_lines, header_lines)
         _emit_line("", False, 5.0)
 
@@ -2101,9 +2221,9 @@ def render_sections_pdf(
     if target.exists() and target.is_dir():
         raise ReportPDFError("Đường dẫn đích là thư mục, không phải tệp PDF.")
 
-    case_id = str(case_id)
-    # Cổng xuất sản xuất của Slicer: quét PHI trên sections + case_id trước khi tạo tệp tạm.
+    # Cổng xuất sản xuất của Slicer: quét PHI trên sections + case_id (kể cả lá phi-str) trước khi tạo tệp tạm.
     _reject_phi_in_sections(sections, case_id)
+    case_id = _coerce_pdf_text(case_id, path="case_id")
     try:
         matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
     except ReportPDFError:
@@ -2121,11 +2241,11 @@ def render_sections_pdf(
     )
 
     for section in sections:
-        builder.draw_section_header(section["title"])
+        builder.draw_section_header(_coerce_pdf_text(section["title"]))
         for note in section.get("notes", ()):
-            builder.draw_note_box(str(note))
+            builder.draw_note_box(_coerce_pdf_text(note))
         for item in section.get("items", ()):
-            builder.draw_kv_item(item["label"], item["value"])
+            builder.draw_kv_item(_coerce_pdf_text(item["label"]), _coerce_pdf_text(item["value"]))
         for table in section.get("tables", ()):
             builder.draw_table(table)
 

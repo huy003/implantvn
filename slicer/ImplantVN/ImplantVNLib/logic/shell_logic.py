@@ -91,6 +91,7 @@ def _draft_drill_protocol_section(
     """
     from ivn.catalog import CatalogError
     from ivn.guide import GuideError
+    from ivn.reg import RegistrationError
     from ivn.report_data import (
         DRILL_CODE_CONFLICT,
         DRILL_CODE_INVALID_KIT,
@@ -221,7 +222,7 @@ def _draft_drill_protocol_section(
         demo_plan, sleeve, kit, review, _opening = guide_export_step.simulated_drill_inputs(
             pose.to_plan(), teeth, jaw
         )
-    except (GuideError, CatalogError, ValueError, KeyError, RuntimeError, TypeError):
+    except (GuideError, CatalogError, RegistrationError, ValueError, KeyError, RuntimeError, TypeError):
         return build_drill_protocol_section(
             None,
             status_code=DRILL_CODE_MISSING_KIT,
@@ -231,28 +232,32 @@ def _draft_drill_protocol_section(
 
 
 def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path) -> Path:
+    from ivn.report_pdf import _coerce_pdf_text, _reject_phi_in_sections, render_sections_pdf
+
     try:
         import qt
     except ImportError:
         qt = None
     if qt is None or not (hasattr(qt, "QPrinter") and hasattr(qt, "QTextDocument") and hasattr(qt, "QFont")):
-        from ivn.report_pdf import render_sections_pdf
-
         return render_sections_pdf(sections, case_id, target, allow_fallback=True)
+
+    _reject_phi_in_sections(sections, case_id)
+    case_id_text = _coerce_pdf_text(case_id, path="case_id")
 
     # QPrinter có sẵn trong Slicer 5.8.1, kể cả khi chưa cài matplotlib.
     escape = html.escape
+    txt = _coerce_pdf_text
     markup = ['<meta charset="utf-8"><h1 style="margin:0">DIBIX Studio · Báo cáo ca mẫu</h1>']
     for section in sections:
-        markup.append(f'<h2 style="margin:10px 0 4px">{escape(str(section["title"]))}</h2>')
+        markup.append(f'<h2 style="margin:10px 0 4px">{escape(txt(section["title"]))}</h2>')
         for note in section.get("notes", ()):
-            markup.append(f'<p style="margin:3px 0; color:#8a3000; background-color:#fff0ce"><b>{escape(str(note))}</b></p>')
+            markup.append(f'<p style="margin:3px 0; color:#8a3000; background-color:#fff0ce"><b>{escape(txt(note))}</b></p>')
         for item in section.get("items", ()):
-            markup.append(f'<p style="margin:2px 0"><b>{escape(str(item["label"]))}</b> · {escape(str(item["value"]))}</p>')
+            markup.append(f'<p style="margin:2px 0"><b>{escape(txt(item["label"]))}</b> · {escape(txt(item["value"]))}</p>')
         for table in section.get("tables", ()):
             t_title = table.get("title")
             if t_title:
-                markup.append(f'<p style="margin:6px 0 2px"><b>{escape(str(t_title))}</b></p>')
+                markup.append(f'<p style="margin:6px 0 2px"><b>{escape(txt(t_title))}</b></p>')
             headers = table.get("headers", ())
             rows = table.get("rows", ())
             markup.append(
@@ -262,14 +267,14 @@ def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path
             if headers:
                 markup.append(
                     '<thead><tr style="background-color:#cbd5e1">'
-                    + "".join(f'<th align="left">{escape(str(h))}</th>' for h in headers)
+                    + "".join(f'<th align="left">{escape(txt(h))}</th>' for h in headers)
                     + "</tr></thead>"
                 )
             markup.append("<tbody>")
             for idx, row in enumerate(rows):
                 bg = ' style="background-color:#f8fafc"' if idx % 2 == 1 else ""
                 markup.append(
-                    f"<tr{bg}>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in row) + "</tr>"
+                    f"<tr{bg}>" + "".join(f"<td>{escape(txt(cell))}</td>" for cell in row) + "</tr>"
                 )
             markup.append("</tbody></table>")
     from ivn.atomic_io import atomic_replace_with_retry
@@ -284,7 +289,7 @@ def _render_draft_pdf(sections: List[Dict[str, Any]], case_id: str, target: Path
             printer.setPageSize(qt.QPrinter.A4)
             printer.setOutputFormat(qt.QPrinter.PdfFormat)
             printer.setOutputFileName(str(staged))
-            printer.setDocName(f"{DRAFT_REPORT_STAMP_VI} — {case_id}")
+            printer.setDocName(f"{DRAFT_REPORT_STAMP_VI} — {case_id_text}")
             doc = qt.QTextDocument()
             doc.setDefaultFont(qt.QFont("Arial", 10))
             doc.setHtml("".join(markup))
@@ -880,7 +885,7 @@ class ShellSession:
                  {"label": "Mã hồ sơ", "value": b.case_id},
                  {"label": "Hàm", "value": "Hàm dưới" if b.pathway == "mandible" else "Hàm trên"},
                  {"label": "Loại dữ liệu", "value": b.data_kind},
-                 {"label": "FDI đã xác nhận", "value": fdi if fdi is not None else "UNKNOWN"},
+                 {"label": "FDI đã xác nhận", "value": str(fdi) if fdi is not None else "UNKNOWN"},
                  {"label": "CBCT (I × J × K)", "value": " × ".join(map(str, b.volume_data.shape[::-1])) + " voxel"},
                  {"label": "Bước voxel", "value": " × ".join(f"{v:.3f}" for v in meta["spacing_mm"]) + " mm"
                   if meta.get("spacing_mm") else "UNKNOWN"},
