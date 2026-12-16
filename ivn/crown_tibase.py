@@ -35,15 +35,19 @@ Chỉ dùng numpy + scipy (+ VTK tùy chọn cho backend vtk_*); tương thích 
 """
 from __future__ import annotations
 
+from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+import unicodedata
 
 import numpy as np
 
+from ivn.bone_quality import reject_quantitative_density
 from ivn.frames import FrameError, assert_rigid
 from ivn.mesh_offset import (
     MAX_PAIR_EVALS_DEFAULT,
@@ -88,6 +92,8 @@ __all__ = [
     "build_crown_on_tibase",
     "cylinder_mesh",
     "count_components",
+    "TiBaseSeatingQC",
+    "verify_tibase_axial_seating_and_chimney_clearance",
 ]
 
 DEFAULT_TIBASE_PRESET = Path(__file__).resolve().parents[1] / "config" / "presets" / "crown_tibase_bsr_observed.json"
@@ -1214,3 +1220,996 @@ def _ray_wall(outer: np.ndarray, void: np.ndarray, pts: np.ndarray, origin: np.n
 def _bbox_far(av: np.ndarray, bv: np.ndarray, tol: float) -> bool:
     gap = np.maximum(bv.min(0) - av.max(0), av.min(0) - bv.max(0))
     return bool(np.max(gap) > tol)
+
+
+# --------------------------------------------------------------------------------------------------
+# V2-91 (BSP-M7-04/05): Ti-Base Axial Seating & Chimney Wall / Occlusal Cap Clearance QC
+# --------------------------------------------------------------------------------------------------
+
+_TB_V291_MAX_ITER_ROWS = 500_000
+_TB_V291_N_SLICES = 21
+_TB_V291_SEATING_TOL_MM = 1e-6
+
+_TB_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
+_TB_PHI_MASK_RES = (
+    re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"),
+    re.compile(r"(?<![0-9a-zA-Z])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9a-zA-Z])"),
+    re.compile(
+        r"(?<![0-9a-zA-Z])"
+        r"(?!cccd\d{9,12})"
+        r"(?!\d{9,12}cccd(?![0-9a-zA-Z]))"
+        r"(?=[0-9]{0,15}[a-f])[0-9a-f]{16}(?![0-9a-zA-Z])"
+    ),
+    re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
+    re.compile(r"(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d)"),
+    re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
+    re.compile(r"(?<!\d)(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])(?!\d)"),
+    re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
+)
+_TB_PHI_SEP_NON_DOT = r"(?:\s*[-/]\s*|\s+)"
+_TB_PHI_SEP_GROUP = r"(?:\s*[-./]\s*|\s+)"
+_TB_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
+)
+_TB_PHI_PHONE_INTL_RES = (
+    re.compile(r"(?<![\d.])\+\d{1,3}(?:\.\d{2,9}){2,4}(?!\d)(?!\.\d)"),
+    re.compile(
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _TB_PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
+    ),
+)
+_TB_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _TB_PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _TB_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+_TB_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_TB_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_TB_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    re.IGNORECASE,
+)
+# Character classes prevent false positives in static portability path scanners.
+_TB_PHI_USER_PATH_RE = re.compile(
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
+    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
+    r"|file:[/]{2,}[^\s\"']*"
+    r")",
+    re.IGNORECASE,
+)
+_TB_PHI_PATH_TOKEN_RE = re.compile(
+    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
+    re.IGNORECASE,
+)
+_TB_FORBIDDEN_LITERAL_RE = re.compile(
+    r"\b(?:nan|inf|infinity|true|false|none|null)\b",
+    re.IGNORECASE,
+)
+_TB_PHI_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+
+def _tb_looks_like_compact_ts(run: str) -> bool:
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
+
+
+def _tb_phi_kind(text: str) -> Optional[str]:
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = cleaned.translate(_TB_PHI_DASH_MAP)
+    if _TB_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "patient_marker"
+    if _TB_PHI_USER_PATH_RE.search(cleaned):
+        return "user_path"
+    if _TB_PHI_PATH_TOKEN_RE.search(cleaned):
+        return "path_token"
+    for m in _TB_PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "email"
+    for rx in _TB_PHI_MASK_RES:
+        cleaned = rx.sub(" ", cleaned)
+    if any(rx.search(cleaned) for rx in _TB_PHI_PHONE_CONTIGUOUS_RES):
+        return "phone"
+    for rx in _TB_PHI_PHONE_INTL_RES:
+        for m in rx.finditer(cleaned):
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
+                return "phone"
+    for rx in _TB_PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "phone"
+    if _TB_PHI_ID_GROUPED_RE.search(cleaned):
+        return "national_id"
+    for m in _TB_PHI_ID_RUN_RE.finditer(cleaned):
+        if not _tb_looks_like_compact_ts(m.group(0)):
+            return "national_id"
+    return None
+
+
+def _tb_validate_clean_id(value: Any, field_name: str) -> str:
+    if type(value) is not str:
+        raise CrownTiBaseError(f"{field_name} must be an exact plain str")
+    if not value.strip() or len(value) > 128:
+        raise CrownTiBaseError(f"{field_name} must be a non-empty identifier (<= 128 chars)")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise CrownTiBaseError(f"{field_name} contains disallowed control characters")
+    phi_kind = _tb_phi_kind(value)
+    if phi_kind is not None:
+        raise CrownTiBaseError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
+    norm = unicodedata.normalize("NFKC", value)
+    if _TB_FORBIDDEN_LITERAL_RE.search(norm):
+        raise CrownTiBaseError(f"{field_name} contains forbidden literal token")
+    try:
+        reject_quantitative_density(value, _path=field_name)
+    except Exception as exc:
+        raise CrownTiBaseError(f"{field_name} rejected: disallowed quantitative bone density label") from exc
+    return value
+
+
+def _tb_strict_real(
+    value: Any,
+    label: str,
+    *,
+    allow_zero: bool = False,
+    allow_negative: bool = False,
+) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise CrownTiBaseError(f"{label} must be a finite real number, not bool")
+    if isinstance(value, (complex, np.complexfloating, str, bytes, bytearray)):
+        raise CrownTiBaseError(f"{label} must be a finite real number")
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise CrownTiBaseError(f"{label} must be a finite real number")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CrownTiBaseError(f"{label} is out of finite float range") from exc
+    if not math.isfinite(out):
+        raise CrownTiBaseError(f"{label} must be finite")
+    if not allow_negative and out < 0.0:
+        raise CrownTiBaseError(f"{label} must be non-negative")
+    if not allow_zero and out == 0.0:
+        raise CrownTiBaseError(f"{label} must be strictly positive")
+    return out
+
+
+def _tb_validate_vec3(raw: Any, label: str) -> np.ndarray:
+    if raw is None or isinstance(raw, (bool, np.bool_, str, bytes, bytearray, _AbcMapping, set, frozenset)):
+        raise CrownTiBaseError(f"{label} must be a 3-element finite real vector")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype.kind == "b" or np.iscomplexobj(raw):
+            raise CrownTiBaseError(f"{label} must not contain bool or complex values")
+        if raw.ndim != 1 or raw.shape != (3,):
+            raise CrownTiBaseError(f"{label} must have shape (3,)")
+        if raw.dtype.kind == "O":
+            vals = [_tb_strict_real(raw[i], f"{label}[{i}]", allow_zero=True, allow_negative=True) for i in range(3)]
+            return np.array(vals, dtype=np.float64)
+        if raw.dtype.kind not in ("f", "i", "u"):
+            raise CrownTiBaseError(f"{label} must have real numeric dtype")
+        arr = np.asarray(raw, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise CrownTiBaseError(f"{label} must contain finite numbers")
+        return arr.copy()
+    if not isinstance(raw, _AbcIterable):
+        raise CrownTiBaseError(f"{label} must be a 3-element iterable")
+    vals: List[float] = []
+    for item in raw:
+        if len(vals) >= 3:
+            raise CrownTiBaseError(f"{label} must have exactly 3 elements")
+        vals.append(_tb_strict_real(item, f"{label}[{len(vals)}]", allow_zero=True, allow_negative=True))
+    if len(vals) != 3:
+        raise CrownTiBaseError(f"{label} must have exactly 3 elements")
+    return np.array(vals, dtype=np.float64)
+
+
+def _tb_validate_closed_crown_mesh(raw_v: Any, raw_f: Any) -> Tuple[np.ndarray, np.ndarray]:
+    for arr_raw, sub in ((raw_v, "vertices"), (raw_f, "faces")):
+        if arr_raw is None or isinstance(
+            arr_raw, (bool, np.bool_, str, bytes, bytearray, _AbcMapping, set, frozenset)
+        ):
+            raise CrownTiBaseError(f"crown {sub} must be a 2D numeric array or sequence of triples")
+
+    if isinstance(raw_v, np.ndarray):
+        if raw_v.dtype.kind == "b" or np.iscomplexobj(raw_v):
+            raise CrownTiBaseError("crown vertices must not contain bool or complex values")
+        if raw_v.ndim != 2 or raw_v.shape[1] != 3 or raw_v.shape[0] < 4:
+            raise CrownTiBaseError("crown vertices must have shape (N >= 4, 3)")
+        if raw_v.dtype.kind == "O":
+            if raw_v.shape[0] > _TB_V291_MAX_ITER_ROWS:
+                raise CrownTiBaseError("crown object vertex array exceeds bound")
+            rows_v = [
+                [
+                    _tb_strict_real(raw_v[i, j], f"crown.vertices[{i},{j}]", allow_zero=True, allow_negative=True)
+                    for j in range(3)
+                ]
+                for i in range(raw_v.shape[0])
+            ]
+            verts = np.asarray(rows_v, dtype=np.float64)
+        elif raw_v.dtype.kind in ("f", "i", "u"):
+            verts = np.asarray(raw_v, dtype=np.float64)
+            if not np.all(np.isfinite(verts)):
+                raise CrownTiBaseError("crown vertices must be finite")
+            verts = verts.copy()
+        else:
+            raise CrownTiBaseError("crown vertices have unsupported dtype")
+    else:
+        if not isinstance(raw_v, _AbcIterable):
+            raise CrownTiBaseError("crown vertices must be iterable")
+        rows_v_list: List[np.ndarray] = []
+        for idx, row in enumerate(raw_v):
+            if idx >= _TB_V291_MAX_ITER_ROWS:
+                raise CrownTiBaseError("crown vertices iterable exceeds safety bound")
+            rows_v_list.append(_tb_validate_vec3(row, f"crown.vertices[{idx}]"))
+        if len(rows_v_list) < 4:
+            raise CrownTiBaseError("crown requires at least 4 vertices")
+        verts = np.vstack(rows_v_list).astype(np.float64, copy=False)
+
+    n_verts = int(verts.shape[0])
+
+    def _strict_idx(x: Any, where: str) -> int:
+        if isinstance(x, (bool, np.bool_)):
+            raise CrownTiBaseError(f"{where} must be an integer index, not bool")
+        if not isinstance(x, (int, np.integer)):
+            raise CrownTiBaseError(f"{where} must be an integer vertex index")
+        try:
+            iv = int(x)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CrownTiBaseError(f"{where} invalid integer index") from exc
+        if iv < 0 or iv >= n_verts:
+            raise CrownTiBaseError(f"{where} vertex index out of range")
+        return iv
+
+    if isinstance(raw_f, np.ndarray):
+        if raw_f.dtype.kind == "b" or np.iscomplexobj(raw_f):
+            raise CrownTiBaseError("crown faces must not contain bool or complex values")
+        if raw_f.ndim != 2 or raw_f.shape[1] != 3 or raw_f.shape[0] < 4:
+            raise CrownTiBaseError("crown faces must have shape (M >= 4, 3)")
+        if raw_f.dtype.kind == "O":
+            if raw_f.shape[0] > _TB_V291_MAX_ITER_ROWS * 2:
+                raise CrownTiBaseError("crown object face array exceeds bound")
+            rows_f = [
+                [_strict_idx(raw_f[i, j], f"crown.faces[{i},{j}]") for j in range(3)]
+                for i in range(raw_f.shape[0])
+            ]
+            faces = np.asarray(rows_f, dtype=np.int64)
+        elif raw_f.dtype.kind in ("i", "u"):
+            if int(raw_f.min()) < 0 or int(raw_f.max()) >= n_verts:
+                raise CrownTiBaseError("crown face indices out of range")
+            faces = np.asarray(raw_f, dtype=np.int64).copy()
+        else:
+            raise CrownTiBaseError("crown faces must have integer dtype")
+    else:
+        if not isinstance(raw_f, _AbcIterable):
+            raise CrownTiBaseError("crown faces must be iterable")
+        rows_f_list: List[Tuple[int, int, int]] = []
+        for idx, row in enumerate(raw_f):
+            if idx >= _TB_V291_MAX_ITER_ROWS * 2:
+                raise CrownTiBaseError("crown faces iterable exceeds safety bound")
+            if row is None or isinstance(
+                row, (bool, np.bool_, str, bytes, bytearray, _AbcMapping, set, frozenset)
+            ):
+                raise CrownTiBaseError(f"crown.faces[{idx}] must be a 3-index triple")
+            if isinstance(row, np.ndarray):
+                if row.dtype.kind == "b" or np.iscomplexobj(row) or row.ndim != 1 or row.shape != (3,):
+                    raise CrownTiBaseError(f"crown.faces[{idx}] must have 3 integer indices")
+                triple = tuple(_strict_idx(row[j], f"crown.faces[{idx},{j}]") for j in range(3))
+            elif isinstance(row, _AbcIterable):
+                items_f: List[int] = []
+                for elem in row:
+                    if len(items_f) >= 3:
+                        raise CrownTiBaseError(f"crown.faces[{idx}] must have exactly 3 indices")
+                    items_f.append(_strict_idx(elem, f"crown.faces[{idx},{len(items_f)}]"))
+                if len(items_f) != 3:
+                    raise CrownTiBaseError(f"crown.faces[{idx}] must have exactly 3 indices")
+                triple = (items_f[0], items_f[1], items_f[2])
+            else:
+                raise CrownTiBaseError(f"crown.faces[{idx}] must be iterable")
+            rows_f_list.append(triple)
+        if len(rows_f_list) < 4:
+            raise CrownTiBaseError("crown requires at least 4 faces")
+        faces = np.asarray(rows_f_list, dtype=np.int64)
+
+    if np.any((faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 0] == faces[:, 2])):
+        raise CrownTiBaseError("crown contains index-degenerate triangles")
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        e1 = verts[faces[:, 1]] - verts[faces[:, 0]]
+        e2 = verts[faces[:, 2]] - verts[faces[:, 0]]
+        cross = np.cross(e1, e2)
+        if not (np.all(np.isfinite(e1)) and np.all(np.isfinite(e2)) and np.all(np.isfinite(cross))):
+            raise CrownTiBaseError("crown triangle geometry overflows finite float64 range")
+        area2 = np.linalg.norm(cross, axis=1)
+        if not np.all(np.isfinite(area2)) or float(np.max(area2)) <= 1e-18:
+            raise CrownTiBaseError("crown has degenerate zero-area geometry")
+
+    try:
+        v_centered = verts - np.mean(verts, axis=0, keepdims=True)
+        if not np.all(np.isfinite(v_centered)):
+            raise CrownTiBaseError("crown centered coordinates overflow")
+        report = mesh_topology_report(v_centered, faces)
+    except CrownTiBaseError:
+        raise
+    except Exception as exc:
+        raise CrownTiBaseError("crown failed topology validation") from exc
+    if (
+        not report.is_closed_manifold
+        or report.n_index_degenerate_faces != 0
+        or report.signed_volume is None
+        or not math.isfinite(report.signed_volume)
+        or report.signed_volume <= 0.0
+    ):
+        raise CrownTiBaseError("crown must be a closed outward-oriented manifold mesh with positive volume")
+    return verts, faces
+
+
+def _tb_point_in_loop_2d(p_xy: np.ndarray, q_xy: np.ndarray, px: float, py: float) -> bool:
+    ax = p_xy[:, 0] - px
+    ay = p_xy[:, 1] - py
+    bx = q_xy[:, 0] - px
+    by = q_xy[:, 1] - py
+    crosses = (ay > 0.0) != (by > 0.0)
+    det = ax * by - bx * ay
+    return bool(np.count_nonzero(crosses & (det * (by - ay) > 0.0)) % 2 == 1)
+
+
+def _tb_min_dist_origin_segments_2d(p_xy: np.ndarray, q_xy: np.ndarray) -> float:
+    d = q_xy - p_xy
+    dd = np.sum(d * d, axis=1)
+    safe = dd > 1e-24
+    t = np.where(safe, np.clip(-np.sum(p_xy * d, axis=1) / np.where(safe, dd, 1.0), 0.0, 1.0), 0.0)
+    proj = p_xy + t[:, None] * d
+    dists = np.linalg.norm(proj, axis=1)
+    return float(np.min(dists))
+
+
+def _tb_slice_horizontal_loops(
+    s_verts: np.ndarray,
+    r_xy_verts: np.ndarray,
+    faces: np.ndarray,
+    s_level: float,
+) -> Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
+    """Exact half-open slice of closed crown mesh at axial height s = s_level.
+
+    Returns (outer_loops, hole_loops) or None if the plane misses the mesh completely.
+    Raises CrownTiBaseError if the slice is open or non-manifold.
+    """
+    s_tri = s_verts[faces]
+    lo = s_tri.min(axis=1)
+    hi = s_tri.max(axis=1)
+    active = faces[(lo < s_level) & (hi >= s_level)]
+    if active.shape[0] == 0:
+        return None
+    if active.shape[0] < 3:
+        raise CrownTiBaseError("Degenerate horizontal crown slice around Ti-base chimney")
+
+    before = s_verts[active] < s_level
+    after = np.roll(before, -1, axis=1)
+    n_verts = int(s_verts.shape[0])
+
+    def _cross(mask: np.ndarray, reverse: bool) -> Tuple[np.ndarray, np.ndarray]:
+        i, j = np.nonzero(mask)
+        low, high = active[i, j], active[i, (j + 1) % 3]
+        if reverse:
+            low, high = high, low
+        s_a, s_b = s_verts[low], s_verts[high]
+        denom = s_b - s_a
+        if np.any(denom <= 0.0) or not np.all(np.isfinite(denom)):
+            raise CrownTiBaseError("Degenerate horizontal crown slice crossing")
+        t = (s_level - s_a) / denom
+        pts = r_xy_verts[low] + t[:, None] * (r_xy_verts[high] - r_xy_verts[low])
+        if not np.all(np.isfinite(pts)):
+            raise CrownTiBaseError("Non-finite horizontal crown slice point")
+        keys = low.astype(np.int64) * n_verts + high.astype(np.int64)
+        return pts, keys
+
+    p_xy, start_keys = _cross(before & ~after, False)
+    q_xy, end_keys = _cross(~before & after, True)
+    if len(p_xy) < 3 or len(p_xy) != len(q_xy):
+        raise CrownTiBaseError("Open horizontal crown slice around Ti-base chimney")
+
+    edges: Dict[int, int] = {}
+    for idx_e, k in enumerate(start_keys.tolist()):
+        if k in edges:
+            raise CrownTiBaseError("Branched non-manifold horizontal crown slice")
+        edges[k] = idx_e
+    if set(edges.keys()) != set(end_keys.tolist()):
+        raise CrownTiBaseError("Unclosed horizontal crown slice")
+
+    loops: List[List[int]] = []
+    max_steps = len(edges) + 1
+    steps = 0
+    while edges:
+        steps += 1
+        if steps > max_steps:
+            raise CrownTiBaseError("Horizontal crown slice loop bound exceeded")
+        key = next(iter(edges))
+        start_key = key
+        loop: List[int] = []
+        while key in edges:
+            e_idx = edges.pop(key)
+            loop.append(e_idx)
+            key = int(end_keys[e_idx])
+        if key != start_key or len(loop) < 3:
+            raise CrownTiBaseError("Open or degenerate horizontal crown loop")
+        loops.append(loop)
+
+    outer_loops: List[Dict[str, Any]] = []
+    hole_loops: List[Dict[str, Any]] = []
+    for ids in loops:
+        idx_arr = np.asarray(ids, dtype=np.int64)
+        lp = p_xy[idx_arr]
+        lq = q_xy[idx_arr]
+        c0 = np.mean(lp, axis=0)
+        ap = lp - c0[None, :]
+        aq = lq - c0[None, :]
+        # For outward-oriented closed manifold sliced by z < s_level, outer boundary has
+        # area_out = 0.5 * sum(aq_x * ap_y - ap_x * aq_y) > 0; inner cavity hole has < 0.
+        cross = aq[:, 0] * ap[:, 1] - ap[:, 0] * aq[:, 1]
+        area_out = 0.5 * float(np.sum(cross))
+        if not math.isfinite(area_out) or abs(area_out) <= 1e-12:
+            continue
+        mu = float(np.sum((ap[:, 0] + aq[:, 0]) * cross)) / (6.0 * area_out)
+        mv = float(np.sum((ap[:, 1] + aq[:, 1]) * cross)) / (6.0 * area_out)
+        rec = {
+            "p": lp,
+            "q": lq,
+            "area_out": area_out,
+            "centroid_xy": (float(c0[0] + mu), float(c0[1] + mv)),
+        }
+        if area_out > 0.0:
+            outer_loops.append(rec)
+        else:
+            hole_loops.append(rec)
+    return outer_loops, hole_loops
+
+
+def _tb_clip_polygon_scalar_slab(
+    pts_s: List[Tuple[np.ndarray, float]],
+    s_lo: float,
+    s_hi: float,
+) -> List[Tuple[np.ndarray, float]]:
+    """Exact Sutherland-Hodgman clip of 3D polygon vertices (r_vec, s) to s in [s_lo, s_hi]."""
+    def _clip_half(
+        poly: List[Tuple[np.ndarray, float]],
+        bound: float,
+        keep_ge: bool,
+    ) -> List[Tuple[np.ndarray, float]]:
+        if not poly:
+            return []
+        out: List[Tuple[np.ndarray, float]] = []
+        n = len(poly)
+        for i in range(n):
+            r_a, s_a = poly[i]
+            r_b, s_b = poly[(i + 1) % n]
+            in_a = (s_a >= bound) if keep_ge else (s_a <= bound)
+            in_b = (s_b >= bound) if keep_ge else (s_b <= bound)
+            if in_a and in_b:
+                out.append((r_b, s_b))
+            elif in_a and not in_b:
+                t = (bound - s_a) / (s_b - s_a)
+                out.append((r_a + t * (r_b - r_a), bound))
+            elif not in_a and in_b:
+                t = (bound - s_a) / (s_b - s_a)
+                out.append((r_a + t * (r_b - r_a), bound))
+                out.append((r_b, s_b))
+        return out
+
+    clipped = _clip_half(pts_s, s_lo, True)
+    clipped = _clip_half(clipped, s_hi, False)
+    return clipped
+
+
+def _tb_min_dist_origin_convex_poly_3d(poly_r: List[np.ndarray], axis: np.ndarray) -> float:
+    """Exact minimum Euclidean distance from 0 to a convex polygon in the plane orthogonal to axis."""
+    m = len(poly_r)
+    if m == 0:
+        return math.inf
+    # Check if origin lies inside the convex polygon via consistent cross-product signs along axis.
+    pos = False
+    neg = False
+    min_d = math.inf
+    for i in range(m):
+        qa = poly_r[i]
+        qb = poly_r[(i + 1) % m]
+        cz = float(np.dot(np.cross(qa, qb), axis))
+        if cz > 1e-12:
+            pos = True
+        elif cz < -1e-12:
+            neg = True
+        d = qb - qa
+        dd = float(np.dot(d, d))
+        if dd <= 1e-24:
+            dist = float(np.linalg.norm(qa))
+        else:
+            t = max(0.0, min(1.0, -float(np.dot(qa, d)) / dd))
+            dist = float(np.linalg.norm(qa + t * d))
+        if dist < min_d:
+            min_d = dist
+    if m >= 3 and not (pos and neg) and (pos or neg):
+        return 0.0
+    return min_d
+
+
+def _tb_point_in_projected_tri_s(
+    r_cand: np.ndarray,
+    q0: np.ndarray,
+    q1: np.ndarray,
+    q2: np.ndarray,
+    s0: float,
+    s1: float,
+    s2: float,
+    axis: np.ndarray,
+    area2: float,
+) -> Optional[float]:
+    w0 = float(np.dot(np.cross(q1 - r_cand, q2 - r_cand), axis)) / area2
+    w1 = float(np.dot(np.cross(q2 - r_cand, q0 - r_cand), axis)) / area2
+    w2 = 1.0 - w0 - w1
+    if w0 >= -1e-10 and w1 >= -1e-10 and w2 >= -1e-10:
+        return float(w0 * s0 + w1 * s1 + w2 * s2)
+    return None
+
+
+def _tb_outer_occlusal_s_at_point(
+    r_cand: np.ndarray,
+    up_r0: np.ndarray,
+    up_r1: np.ndarray,
+    up_r2: np.ndarray,
+    up_s0: np.ndarray,
+    up_s1: np.ndarray,
+    up_s2: np.ndarray,
+    up_area2: np.ndarray,
+    axis: np.ndarray,
+) -> Optional[float]:
+    """Highest axial s among all upward-facing (n . axis > 0) triangles covering r_cand."""
+    if up_r0.shape[0] == 0:
+        return None
+    w0 = np.einsum("ij,j->i", np.cross(up_r1 - r_cand[None, :], up_r2 - r_cand[None, :]), axis) / up_area2
+    w1 = np.einsum("ij,j->i", np.cross(up_r2 - r_cand[None, :], up_r0 - r_cand[None, :]), axis) / up_area2
+    w2 = 1.0 - w0 - w1
+    hit = (w0 >= -1e-9) & (w1 >= -1e-9) & (w2 >= -1e-9)
+    if not np.any(hit):
+        return None
+    s_vals = w0[hit] * up_s0[hit] + w1[hit] * up_s1[hit] + w2[hit] * up_s2[hit]
+    if not np.all(np.isfinite(s_vals)):
+        raise CrownTiBaseError("Non-finite occlusal height intersection")
+    return float(np.max(s_vals))
+
+
+@dataclass(frozen=True)
+class TiBaseSeatingQC:
+    """SE(3)-invariant Ti-base axial seating & chimney wall/occlusal clearance QC (ESTIMATED)."""
+
+    chimney_radius_mm: float
+    chimney_height_mm: float
+    min_radial_distance_mm: float
+    min_radial_wall_mm_measured: float
+    min_occlusal_cap_mm_measured: float
+    axial_seating_gap_mm: float
+    required_radial_wall_mm: float
+    required_occlusal_cap_mm: float
+    axial_seated: bool
+    occlusal_disk_covered: bool
+    chimney_perforated: bool
+    radial_wall_ok: bool
+    occlusal_cap_ok: bool
+    overall_status: str
+    violations: Tuple[str, ...]
+    crown_id: Optional[str] = None
+    frame: str = "CBCT_LPS"
+    status: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        TiBaseSeatingQC.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not TiBaseSeatingQC:
+            raise CrownTiBaseError("Subclasses of TiBaseSeatingQC are not allowed")
+        for fname in ("chimney_radius_mm", "chimney_height_mm"):
+            val = object.__getattribute__(self, fname)
+            if type(val) is not float or not math.isfinite(val) or val <= 0.0:
+                raise CrownTiBaseError(f"{fname} must be a positive finite float")
+        for fname in ("required_radial_wall_mm", "required_occlusal_cap_mm", "axial_seating_gap_mm"):
+            val = object.__getattribute__(self, fname)
+            if type(val) is not float or not math.isfinite(val) or val < 0.0:
+                raise CrownTiBaseError(f"{fname} must be a non-negative finite float")
+        for fname in ("min_radial_distance_mm", "min_radial_wall_mm_measured", "min_occlusal_cap_mm_measured"):
+            val = object.__getattribute__(self, fname)
+            if type(val) is not float or not math.isfinite(val):
+                raise CrownTiBaseError(f"{fname} must be a finite float")
+
+        ch_rad = object.__getattribute__(self, "chimney_radius_mm")
+        min_r = object.__getattribute__(self, "min_radial_distance_mm")
+        min_rad_wall = object.__getattribute__(self, "min_radial_wall_mm_measured")
+        min_occ_cap = object.__getattribute__(self, "min_occlusal_cap_mm_measured")
+        seat_gap = object.__getattribute__(self, "axial_seating_gap_mm")
+        req_rad = object.__getattribute__(self, "required_radial_wall_mm")
+        req_occ = object.__getattribute__(self, "required_occlusal_cap_mm")
+
+        if not math.isclose(min_rad_wall, min_r - ch_rad, rel_tol=1e-12, abs_tol=1e-12):
+            raise CrownTiBaseError("min_radial_wall_mm_measured inconsistent with min_radial_distance_mm - chimney_radius_mm")
+
+        for bname in (
+            "axial_seated",
+            "occlusal_disk_covered",
+            "chimney_perforated",
+            "radial_wall_ok",
+            "occlusal_cap_ok",
+            "requires_doctor_confirmation",
+        ):
+            if type(object.__getattribute__(self, bname)) is not bool:
+                raise CrownTiBaseError(f"{bname} must be an exact bool")
+
+        exp_seated = seat_gap <= _TB_V291_SEATING_TOL_MM
+        occ_cov = object.__getattribute__(self, "occlusal_disk_covered")
+        exp_rad_perf = min_rad_wall < 0.0
+        exp_occ_perf = (min_occ_cap < 0.0) or (not occ_cov)
+        exp_perf = exp_rad_perf or exp_occ_perf
+        exp_rad_ok = (not exp_rad_perf) and (min_rad_wall >= req_rad)
+        exp_occ_ok = (not exp_occ_perf) and (min_occ_cap >= req_occ)
+
+        if object.__getattribute__(self, "axial_seated") is not exp_seated:
+            raise CrownTiBaseError("axial_seated inconsistent with axial_seating_gap_mm")
+        if object.__getattribute__(self, "chimney_perforated") is not exp_perf:
+            raise CrownTiBaseError("chimney_perforated inconsistent with wall/occlusal measurements")
+        if object.__getattribute__(self, "radial_wall_ok") is not exp_rad_ok:
+            raise CrownTiBaseError("radial_wall_ok inconsistent with radial wall and threshold")
+        if object.__getattribute__(self, "occlusal_cap_ok") is not exp_occ_ok:
+            raise CrownTiBaseError("occlusal_cap_ok inconsistent with occlusal cap and threshold")
+
+        exp_violations: List[str] = []
+        if not exp_seated:
+            exp_violations.append("axial_seating_gap")
+        if exp_rad_perf:
+            exp_violations.append("chimney_radial_perforation")
+        elif not exp_rad_ok:
+            exp_violations.append("radial_wall_below_min")
+        if exp_occ_perf:
+            exp_violations.append("chimney_occlusal_perforation")
+        elif not exp_occ_ok:
+            exp_violations.append("occlusal_cap_below_min")
+
+        exp_overall = "PASS" if (exp_seated and not exp_perf and exp_rad_ok and exp_occ_ok) else "FAIL"
+        overall = object.__getattribute__(self, "overall_status")
+        if type(overall) is not str or overall != exp_overall:
+            raise CrownTiBaseError("overall_status inconsistent with seating & chimney checks")
+
+        violations = object.__getattribute__(self, "violations")
+        if type(violations) is not tuple or any(type(v) is not str for v in violations):
+            raise CrownTiBaseError("violations must be a tuple of plain str")
+        if violations != tuple(exp_violations):
+            raise CrownTiBaseError("violations tuple inconsistent with failed checks")
+
+        cid = object.__getattribute__(self, "crown_id")
+        if cid is not None:
+            _tb_validate_clean_id(cid, "crown_id")
+
+        if (
+            type(object.__getattribute__(self, "frame")) is not str
+            or object.__getattribute__(self, "frame") != "CBCT_LPS"
+            or type(object.__getattribute__(self, "status")) is not str
+            or object.__getattribute__(self, "status") != "ESTIMATED"
+            or type(object.__getattribute__(self, "review_status")) is not str
+            or object.__getattribute__(self, "review_status") != "draft_ai"
+            or object.__getattribute__(self, "requires_doctor_confirmation") is not True
+        ):
+            raise CrownTiBaseError("Invalid clinical metadata on TiBaseSeatingQC")
+
+
+def verify_tibase_axial_seating_and_chimney_clearance(
+    crown_vertices_lps: Any,
+    crown_faces: Any,
+    *,
+    tibase_platform_lps: Any,
+    tibase_axis_lps: Any,
+    chimney_radius_mm: float,
+    chimney_height_mm: float,
+    min_radial_wall_mm: float,
+    min_occlusal_cap_mm: float,
+    crown_id: Optional[str] = None,
+) -> TiBaseSeatingQC:
+    """Deterministic SE(3)-1000mm invariant Ti-base axial seating & chimney wall/occlusal QC.
+
+    Verifies that the outer crown surface surrounding the Ti-base chimney
+    (``0 <= s <= chimney_height_mm``) maintains ``radial_distance - chimney_radius_mm >= min_radial_wall_mm``
+    (flagging chimney perforation ``< 0``) and occlusal thickness above the chimney top disk
+    (``r <= chimney_radius_mm``, ``s = chimney_height_mm``) maintains ``>= min_occlusal_cap_mm``.
+    All clinical limits must be provided explicitly by the caller (zero hardcoded thresholds).
+    """
+    ch_rad = _tb_strict_real(chimney_radius_mm, "chimney_radius_mm", allow_zero=False, allow_negative=False)
+    ch_h = _tb_strict_real(chimney_height_mm, "chimney_height_mm", allow_zero=False, allow_negative=False)
+    req_rad_wall = _tb_strict_real(min_radial_wall_mm, "min_radial_wall_mm", allow_zero=True, allow_negative=False)
+    req_occ_cap = _tb_strict_real(min_occlusal_cap_mm, "min_occlusal_cap_mm", allow_zero=True, allow_negative=False)
+    clean_cid = _tb_validate_clean_id(crown_id, "crown_id") if crown_id is not None else None
+
+    platform = _tb_validate_vec3(tibase_platform_lps, "tibase_platform_lps")
+    axis_raw = _tb_validate_vec3(tibase_axis_lps, "tibase_axis_lps")
+    with np.errstate(over="ignore", invalid="ignore"):
+        axis_norm = float(np.linalg.norm(axis_raw))
+    if not math.isfinite(axis_norm) or axis_norm <= 1e-9:
+        raise CrownTiBaseError("tibase_axis_lps must be a non-zero finite vector")
+    axis = axis_raw / axis_norm
+
+    cv, cf = _tb_validate_closed_crown_mesh(crown_vertices_lps, crown_faces)
+
+    # Subtract platform origin BEFORE dot/projection for exact SE(3)-1000mm invariance.
+    with np.errstate(over="ignore", invalid="ignore"):
+        rel = cv - platform[None, :]
+        s_verts = rel @ axis
+        r_vecs = rel - s_verts[:, None] * axis[None, :]
+    if not (np.all(np.isfinite(rel)) and np.all(np.isfinite(s_verts)) and np.all(np.isfinite(r_vecs))):
+        raise CrownTiBaseError("Crown coordinates overflow local Ti-base cylindrical frame")
+
+    s_crown_min = float(np.min(s_verts))
+    s_crown_max = float(np.max(s_verts))
+    seating_gap = max(0.0, s_crown_min)
+    axial_seated = bool(seating_gap <= _TB_V291_SEATING_TOL_MM)
+
+    # Temporary orthonormal basis (e1, e2) with e1 x e2 = +axis solely for 2D slice loop area & point-in-loop.
+    # Signed area and origin-to-segment distances are strictly invariant under arbitrary SO(2) spin of (e1, e2).
+    rot_m = _rotation(axis)
+    e1 = rot_m[:, 0]
+    e2 = rot_m[:, 1]
+    r_xy_verts = np.column_stack((r_vecs @ e1, r_vecs @ e2))
+
+    # Step A: Exact horizontal slices along the chimney span (s_lo, chimney_height_mm - s_lo).
+    s_lo = 1e-6 * ch_h
+    s_hi = ch_h - s_lo
+    slice_levels = np.linspace(s_lo, s_hi, _TB_V291_N_SLICES, dtype=np.float64)
+
+    min_radial_dist = math.inf
+    axis_enclosed_all = True
+    top_slice_encloses_disk = True
+
+    for idx_sl, s_lv in enumerate(slice_levels):
+        sliced = _tb_slice_horizontal_loops(s_verts, r_xy_verts, cf, float(s_lv))
+        if sliced is None:
+            axis_enclosed_all = False
+            min_radial_dist = min(min_radial_dist, 0.0)
+            if idx_sl == _TB_V291_N_SLICES - 1:
+                top_slice_encloses_disk = False
+            continue
+        outer_loops, _ = sliced
+        enclosing = [lp for lp in outer_loops if _tb_point_in_loop_2d(lp["p"], lp["q"], 0.0, 0.0)]
+        if not enclosing:
+            axis_enclosed_all = False
+            if idx_sl == _TB_V291_N_SLICES - 1:
+                top_slice_encloses_disk = False
+            if outer_loops:
+                d_out = min(_tb_min_dist_origin_segments_2d(lp["p"], lp["q"]) for lp in outer_loops)
+                min_radial_dist = min(min_radial_dist, -d_out)
+            else:
+                min_radial_dist = min(min_radial_dist, 0.0)
+        else:
+            # Outermost outer loop enclosing the Ti-base axis gives the outer crown wall boundary.
+            outer_ring = max(enclosing, key=lambda rec: rec["area_out"])
+            d_ring = _tb_min_dist_origin_segments_2d(outer_ring["p"], outer_ring["q"])
+            min_radial_dist = min(min_radial_dist, d_ring)
+            if idx_sl == _TB_V291_N_SLICES - 1 and d_ring < ch_rad - 1e-9:
+                top_slice_encloses_disk = False
+
+    # Compute face outward normals and slab intersections.
+    v0 = cv[cf[:, 0]]
+    v1 = cv[cf[:, 1]]
+    v2 = cv[cf[:, 2]]
+    cross_f = np.cross(v1 - v0, v2 - v0)
+    fn_norm = np.linalg.norm(cross_f, axis=1)
+    valid_f = fn_norm > 1e-18
+    if not np.any(valid_f):
+        raise CrownTiBaseError("Crown mesh has no non-degenerate faces")
+    unit_n = np.zeros_like(cross_f)
+    unit_n[valid_f] = cross_f[valid_f] / fn_norm[valid_f, None]
+
+    # Step B: Exact 3D triangle-to-axis distance over ALL outer-facing triangles intersecting [s_lo, ch_h].
+    # Catches localized dents/thin spots anywhere between horizontal slice stations without azimuthal bias.
+    if axis_enclosed_all:
+        s_tri = s_verts[cf]
+        in_slab = valid_f & (s_tri.max(axis=1) > s_lo) & (s_tri.min(axis=1) < ch_h)
+        for f_idx in np.flatnonzero(in_slab):
+            i0, i1, i2 = int(cf[f_idx, 0]), int(cf[f_idx, 1]), int(cf[f_idx, 2])
+            poly_in = [
+                (r_vecs[i0], float(s_verts[i0])),
+                (r_vecs[i1], float(s_verts[i1])),
+                (r_vecs[i2], float(s_verts[i2])),
+            ]
+            clipped = _tb_clip_polygon_scalar_slab(poly_in, s_lo, ch_h)
+            if len(clipped) < 3:
+                continue
+            r_poly = [item[0] for item in clipped]
+            r_mid = sum(r_poly) / float(len(r_poly))
+            r_mid_norm = float(np.linalg.norm(r_mid))
+            n_f = unit_n[f_idx]
+            # Exclude inner carved cavity walls (n . r_mid < 0) and strictly horizontal caps (n . r_mid == 0).
+            if r_mid_norm > 1e-12 and float(np.dot(n_f, r_mid)) <= 1e-12 * r_mid_norm:
+                continue
+            d_tri = _tb_min_dist_origin_convex_poly_3d(r_poly, axis)
+            if math.isfinite(d_tri) and d_tri < min_radial_dist:
+                min_radial_dist = d_tri
+
+    if not math.isfinite(min_radial_dist):
+        min_radial_dist = 0.0
+
+    # Step C: Exact basis-free occlusal cap thickness above the chimney top disk D = {r <= ch_rad}.
+    n_dot_a = unit_n @ axis
+    up_mask = valid_f & (n_dot_a > 1e-9)
+    up_idx = np.flatnonzero(up_mask)
+
+    up_r0 = r_vecs[cf[up_idx, 0]]
+    up_r1 = r_vecs[cf[up_idx, 1]]
+    up_r2 = r_vecs[cf[up_idx, 2]]
+    up_s0 = s_verts[cf[up_idx, 0]]
+    up_s1 = s_verts[cf[up_idx, 1]]
+    up_s2 = s_verts[cf[up_idx, 2]]
+    up_area2 = np.einsum("ij,j->i", np.cross(up_r1 - up_r0, up_r2 - up_r0), axis)
+    good_up = up_area2 > 1e-14
+    up_idx = up_idx[good_up]
+    up_r0, up_r1, up_r2 = up_r0[good_up], up_r1[good_up], up_r2[good_up]
+    up_s0, up_s1, up_s2 = up_s0[good_up], up_s1[good_up], up_s2[good_up]
+    up_area2 = up_area2[good_up]
+
+    # Axis ray (r = 0) must hit an upward-facing outer occlusal surface.
+    origin_zero = np.zeros(3, dtype=np.float64)
+    axis_occ_s = _tb_outer_occlusal_s_at_point(
+        origin_zero, up_r0, up_r1, up_r2, up_s0, up_s1, up_s2, up_area2, axis
+    )
+    occlusal_disk_covered = bool((axis_occ_s is not None) and top_slice_encloses_disk)
+
+    # Also check for any CW hole loop (e.g. off-center through-hole / screw channel) piercing above chimney top.
+    if occlusal_disk_covered and s_crown_max > ch_h + 1e-5:
+        s_probe = min(s_crown_max - 1e-6 * max(1.0, s_crown_max - ch_h), ch_h + 1e-4 * ch_h)
+        probe_sliced = _tb_slice_horizontal_loops(s_verts, r_xy_verts, cf, float(s_probe))
+        if probe_sliced is None:
+            occlusal_disk_covered = False
+        else:
+            _, probe_holes = probe_sliced
+            for hole in probe_holes:
+                hx, hy = hole["centroid_xy"]
+                if math.hypot(hx, hy) <= ch_rad + 1e-9:
+                    r_hole = hx * e1 + hy * e2
+                    if _tb_outer_occlusal_s_at_point(
+                        r_hole, up_r0, up_r1, up_r2, up_s0, up_s1, up_s2, up_area2, axis
+                    ) is None:
+                        occlusal_disk_covered = False
+                        break
+
+    # Exact minimum of linear height s(r_vec) over (T_2D intersect D) for every upward-facing triangle.
+    min_occlusal_s = math.inf
+    if axis_occ_s is not None:
+        min_occlusal_s = min(min_occlusal_s, axis_occ_s)
+
+    ch_rad_sq = ch_rad * ch_rad
+    rad_tol_sq = (ch_rad + 1e-9) ** 2
+    for k_u in range(len(up_idx)):
+        q0, q1, q2 = up_r0[k_u], up_r1[k_u], up_r2[k_u]
+        s0_u, s1_u, s2_u = float(up_s0[k_u]), float(up_s1[k_u]), float(up_s2[k_u])
+        # Quick radial reject if all 3 vertices and whole triangle are outside D.
+        if (
+            min(float(np.dot(q0, q0)), float(np.dot(q1, q1)), float(np.dot(q2, q2))) > rad_tol_sq
+            and _tb_min_dist_origin_convex_poly_3d([q0, q1, q2], axis) > ch_rad + 1e-9
+        ):
+            continue
+
+        cand_pts: List[Tuple[np.ndarray, float]] = []
+        # 1. Vertices inside D
+        for q_v, s_v in ((q0, s0_u), (q1, s1_u), (q2, s2_u)):
+            if float(np.dot(q_v, q_v)) <= rad_tol_sq:
+                cand_pts.append((q_v, s_v))
+        # 2. Edge intersections with circle ||r|| = ch_rad
+        for (qa, sa), (qb, sb) in (((q0, s0_u), (q1, s1_u)), ((q1, s1_u), (q2, s2_u)), ((q2, s2_u), (q0, s0_u))):
+            d = qb - qa
+            a_coef = float(np.dot(d, d))
+            if a_coef <= 1e-24:
+                continue
+            b_coef = 2.0 * float(np.dot(qa, d))
+            c_coef = float(np.dot(qa, qa)) - ch_rad_sq
+            disc = b_coef * b_coef - 4.0 * a_coef * c_coef
+            if disc >= 0.0:
+                sq = math.sqrt(disc)
+                for root in ((-b_coef - sq) / (2.0 * a_coef), (-b_coef + sq) / (2.0 * a_coef)):
+                    if -1e-10 <= root <= 1.0 + 1e-10:
+                        t_c = max(0.0, min(1.0, root))
+                        cand_pts.append((qa + t_c * d, sa + t_c * (sb - sa)))
+        # 3. Exact gradient minimizer on circle boundary r* = +ch_rad * n_perp / ||n_perp||
+        f_orig = int(up_idx[k_u])
+        n_f = unit_n[f_orig]
+        n_perp = n_f - float(np.dot(n_f, axis)) * axis
+        np_norm = float(np.linalg.norm(n_perp))
+        if np_norm > 1e-12:
+            r_star = (ch_rad / np_norm) * n_perp
+            s_star = _tb_point_in_projected_tri_s(
+                r_star, q0, q1, q2, s0_u, s1_u, s2_u, axis, float(up_area2[k_u])
+            )
+            if s_star is not None:
+                cand_pts.append((r_star, s_star))
+
+        if not cand_pts:
+            continue
+        best_r, best_s = min(cand_pts, key=lambda item: item[1])
+        if best_s < min_occlusal_s:
+            # Verify against outermost occlusal roof (handles internal voids beneath an intact occlusal roof).
+            outer_s = _tb_outer_occlusal_s_at_point(
+                best_r, up_r0, up_r1, up_r2, up_s0, up_s1, up_s2, up_area2, axis
+            )
+            eff_s = best_s if outer_s is None else outer_s
+            if eff_s < min_occlusal_s:
+                min_occlusal_s = eff_s
+
+    if not math.isfinite(min_occlusal_s):
+        occlusal_disk_covered = False
+        min_occlusal_cap = -ch_h
+    else:
+        min_occlusal_cap = float(min_occlusal_s - ch_h)
+
+    min_radial_wall = float(min_radial_dist - ch_rad)
+
+    # Guard finiteness BEFORE every classification so NaN/Inf can never enter PASS.
+    for val in (min_radial_dist, min_radial_wall, min_occlusal_cap, seating_gap):
+        if not math.isfinite(val):
+            raise CrownTiBaseError("Non-finite Ti-base seating QC metric")
+
+    rad_perf = bool(min_radial_wall < 0.0)
+    occ_perf = bool((min_occlusal_cap < 0.0) or (not occlusal_disk_covered))
+    chimney_perforated = bool(rad_perf or occ_perf)
+    radial_wall_ok = bool((not rad_perf) and (min_radial_wall >= req_rad_wall))
+    occlusal_cap_ok = bool((not occ_perf) and (min_occlusal_cap >= req_occ_cap))
+
+    violations: List[str] = []
+    if not axial_seated:
+        violations.append("axial_seating_gap")
+    if rad_perf:
+        violations.append("chimney_radial_perforation")
+    elif not radial_wall_ok:
+        violations.append("radial_wall_below_min")
+    if occ_perf:
+        violations.append("chimney_occlusal_perforation")
+    elif not occlusal_cap_ok:
+        violations.append("occlusal_cap_below_min")
+
+    overall_status = "PASS" if (axial_seated and not chimney_perforated and radial_wall_ok and occlusal_cap_ok) else "FAIL"
+
+    return TiBaseSeatingQC(
+        chimney_radius_mm=float(ch_rad),
+        chimney_height_mm=float(ch_h),
+        min_radial_distance_mm=float(min_radial_dist),
+        min_radial_wall_mm_measured=float(min_radial_wall),
+        min_occlusal_cap_mm_measured=float(min_occlusal_cap),
+        axial_seating_gap_mm=float(seating_gap),
+        required_radial_wall_mm=float(req_rad_wall),
+        required_occlusal_cap_mm=float(req_occ_cap),
+        axial_seated=axial_seated,
+        occlusal_disk_covered=occlusal_disk_covered,
+        chimney_perforated=chimney_perforated,
+        radial_wall_ok=radial_wall_ok,
+        occlusal_cap_ok=occlusal_cap_ok,
+        overall_status=overall_status,
+        violations=tuple(violations),
+        crown_id=clean_cid,
+    )
