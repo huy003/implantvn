@@ -65,6 +65,9 @@ class CatalogItem:
     kind: str
     platform: str
     apex_diameter_mm: float | None = None
+    platform_diameter_mm: float | None = None
+    collar_height_mm: float | None = None
+    apical_dome_height_mm: float | None = None
 
     def __post_init__(self) -> None:
         for field_name in ("manufacturer", "model", "ref", "kind", "platform"):
@@ -92,6 +95,33 @@ class CatalogItem:
                     "Trường 'apex_diameter_mm' không được lớn hơn 'diameter_mm'"
                 )
             object.__setattr__(self, "apex_diameter_mm", apex_val)
+        if self.platform_diameter_mm is not None:
+            _dimension(self.platform_diameter_mm, "platform_diameter_mm")
+            object.__setattr__(self, "platform_diameter_mm", float(self.platform_diameter_mm))
+        if self.collar_height_mm is not None:
+            if isinstance(self.collar_height_mm, bool) or not isinstance(self.collar_height_mm, (int, float)):
+                raise CatalogError("Trường 'collar_height_mm' phải là số thực hữu hạn >= 0 (mm)")
+            collar_val = float(self.collar_height_mm)
+            if not math.isfinite(collar_val) or collar_val < 0.0 or collar_val >= self.length_mm:
+                raise CatalogError("Trường 'collar_height_mm' phải nằm trong [0, length_mm)")
+            object.__setattr__(self, "collar_height_mm", collar_val)
+        if self.apical_dome_height_mm is not None:
+            if isinstance(self.apical_dome_height_mm, bool) or not isinstance(self.apical_dome_height_mm, (int, float)):
+                raise CatalogError("Trường 'apical_dome_height_mm' phải là số thực hữu hạn >= 0 (mm)")
+            dome_val = float(self.apical_dome_height_mm)
+            if not math.isfinite(dome_val) or dome_val < 0.0 or dome_val >= self.length_mm:
+                raise CatalogError("Trường 'apical_dome_height_mm' phải nằm trong [0, length_mm)")
+            object.__setattr__(self, "apical_dome_height_mm", dome_val)
+        eff_collar = 0.0 if self.collar_height_mm is None else self.collar_height_mm
+        eff_dome = 0.0 if self.apical_dome_height_mm is None else self.apical_dome_height_mm
+        if eff_collar + eff_dome >= self.length_mm or not (self.length_mm - eff_dome - eff_collar > 0.0):
+            raise CatalogError("Tổng 'collar_height_mm' và 'apical_dome_height_mm' phải nhỏ hơn 'length_mm'")
+        if (
+            self.platform_diameter_mm is not None
+            and eff_collar == 0.0
+            and not math.isclose(self.platform_diameter_mm, self.diameter_mm, rel_tol=1e-9, abs_tol=1e-9)
+        ):
+            raise CatalogError("Trường 'collar_height_mm' phải > 0 khi 'platform_diameter_mm' khác 'diameter_mm'")
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -253,10 +283,25 @@ def _read_and_validate_raw_catalog(path: str | os.PathLike[str]) -> tuple[dict[s
             raise CatalogError(f"Item #{idx} trong catalog phải là JSON object")
         if "component" in entry and (type(entry["component"]) is not str or entry["component"] != "implant"):
             raise CatalogError(f"Item #{idx} trong catalog.items chỉ được chứa component='implant'")
+        if "units" in entry and entry["units"] != REQUIRED_UNIT:
+            raise CatalogError(
+                f"Item #{idx} trong catalog.items có đơn vị không khớp '{REQUIRED_UNIT}': {entry['units']!r}"
+            )
 
         missing = [field for field in REQUIRED_ITEM_FIELDS if field not in entry]
         if missing:
             raise CatalogError(f"Item #{idx} thiếu trường bắt buộc: {', '.join(missing)}")
+
+        raw_apex = entry.get("apex_diameter_mm")
+        raw_apical = entry.get("apical_diameter_mm")
+        if raw_apex is not None and raw_apical is not None:
+            _dimension(raw_apex, "apex_diameter_mm")
+            _dimension(raw_apical, "apical_diameter_mm")
+            if _dec(float(raw_apex)) != _dec(float(raw_apical)):
+                raise CatalogError(
+                    f"Item #{idx} có xung đột giữa apex_diameter_mm và apical_diameter_mm"
+                )
+        resolved_apex = raw_apex if raw_apex is not None else raw_apical
 
         try:
             item = CatalogItem(
@@ -267,7 +312,10 @@ def _read_and_validate_raw_catalog(path: str | os.PathLike[str]) -> tuple[dict[s
                 length_mm=entry["length_mm"],
                 kind=entry["kind"],
                 platform=entry["platform"],
-                apex_diameter_mm=entry.get("apex_diameter_mm"),
+                apex_diameter_mm=resolved_apex,
+                platform_diameter_mm=entry.get("platform_diameter_mm"),
+                collar_height_mm=entry.get("collar_height_mm"),
+                apical_dome_height_mm=entry.get("apical_dome_height_mm"),
             )
         except CatalogError as exc:
             raise CatalogError(f"Item #{idx} không hợp lệ: {exc}") from exc
@@ -665,9 +713,19 @@ _PHI_PATIENT_MARKER_RE = re.compile(
     r"|benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
     r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
     r"|birth[\s_.-]*date|date[\s_.-]*of[\s_.-]*birth|full[\s_.-]*name|medical[\s_.-]*record|national[\s_.-]*id"
-    r"|bn|mrn|dob|cccd|cmnd|sdt|ssn"
+    r"|b[._-]?n|m[._-]?r[._-]?n|d[._-]?o[._-]?b|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?d[._-]?t|s[._-]?s[._-]?n"
     r"|" + "|".join(_PHI_DICOM_MARKER_ALTS) +
     r")[\"']?\s*[:=]\s*\S",
+    re.IGNORECASE,
+)
+_PHI_DICOM_PS315_GROUPS = r"(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)"
+_PHI_DICOM_HEX_TAG_RE = re.compile(
+    r"(?:"
+    r"\(\s*" + _PHI_DICOM_PS315_GROUPS + r"\s*[,:]\s*[0-9a-fA-F]{4}\s*\)"
+    r"|(?<![0-9a-fA-F])" + _PHI_DICOM_PS315_GROUPS + r"\s*:\s*[0-9a-fA-F]{4}(?![0-9a-fA-F])"
+    r"|(?<![0-9a-fA-F])" + _PHI_DICOM_PS315_GROUPS + r"[0-9a-fA-F]{4}"
+    r"(?![0-9a-fA-F]|-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r")",
     re.IGNORECASE,
 )
 _PHI_COMPACT_VI_TOKENS: tuple[str, ...] = (
@@ -729,12 +787,12 @@ def _normalize_phi_text(text: str) -> str:
 
 
 def _fold_phi_text(text: str) -> str:
-    """NFKC + strip Cf + map dashes + map đ/Đ + map confusables + strip NFD combining marks."""
+    """NFKC + strip Cf + map dashes + map đ/Đ + map confusables + strip NFD combining marks (Mn/Mc/Me)."""
     cleaned = _normalize_phi_text(text)
     cleaned = cleaned.replace("\u0111", "d").replace("\u0110", "D")
     cleaned = cleaned.translate(_PHI_CONFUSABLE_MAP)
     decomposed = unicodedata.normalize("NFD", cleaned)
-    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
 
 
 def _looks_like_compact_timestamp(run: str) -> bool:
@@ -782,8 +840,11 @@ def _phi_code_for_text(text: str) -> str | None:
         dom = m.group("dom")
         if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
             return "PHI_EMAIL"
-    if _PHI_PATIENT_MARKER_RE.search(_fold_phi_text(text)):
+    folded = _fold_phi_text(text)
+    if _PHI_PATIENT_MARKER_RE.search(folded):
         return "PHI_PATIENT_NAME"
+    if _PHI_DICOM_HEX_TAG_RE.search(cleaned) or _PHI_DICOM_HEX_TAG_RE.search(folded):
+        return "PHI_DICOM_TAG"
     masked = cleaned
     for rx in _PHI_MASK_RES:
         masked = rx.sub(" ", masked)
@@ -1627,6 +1688,13 @@ def _validate_commercial_dicts(
                         f"{p}.component",
                         "Catalog items entries must declare component='implant' or omit component.",
                     )
+            if "units" in entry and entry["units"] != REQUIRED_UNIT:
+                add_err(
+                    "INVALID_UNITS",
+                    "catalog",
+                    f"{p}.units",
+                    "Implant item units must be exact string 'mm' when specified.",
+                )
             if "catalog_ref" in entry and entry["catalog_ref"] is not None:
                 c_ref = entry["catalog_ref"]
                 if not _identifier(c_ref) or (_identifier(entry.get("ref")) and c_ref != entry["ref"]):
@@ -1850,6 +1918,13 @@ def _validate_commercial_dicts(
             if not isinstance(row, dict):
                 add_err("INVALID_COMPONENT", "catalog", p, "Each component entry must be a JSON object.")
                 continue
+            if "units" in row and row["units"] != REQUIRED_UNIT:
+                add_err(
+                    "INVALID_UNITS",
+                    "catalog",
+                    f"{p}.units",
+                    "Component units must be exact string 'mm' when specified.",
+                )
             raw_kind = row.get("component")
             if isinstance(raw_kind, bool) or not _identifier(raw_kind):
                 add_err("INVALID_COMPONENT_TYPE", "catalog", f"{p}.component", "Component type must be a non-empty trimmed string.")
@@ -2130,6 +2205,8 @@ def _validate_commercial_dicts(
     if not isinstance(hp_raw, dict):
         add_err("INVALID_HANDPIECE", kit_target, f"{kit_prefix}.handpiece", "Drill kit must include a valid handpiece object.")
     else:
+        if "units" in hp_raw and hp_raw["units"] != REQUIRED_UNIT:
+            add_err("INVALID_UNITS", kit_target, f"{kit_prefix}.handpiece.units", "Handpiece units must be exact string 'mm' when specified.")
         for hkey in ("ref", "kit_ref", "source"):
             hv = hp_raw.get(hkey)
             if isinstance(hv, bool) or not _identifier(hv):
@@ -2148,6 +2225,8 @@ def _validate_commercial_dicts(
         if not isinstance(stop_raw, dict):
             add_err("INVALID_DRILL_STOP", kit_target, f"{kit_prefix}.drill_stop", "drill_stop must be a JSON object or null.")
         else:
+            if "units" in stop_raw and stop_raw["units"] != REQUIRED_UNIT:
+                add_err("INVALID_UNITS", kit_target, f"{kit_prefix}.drill_stop.units", "drill_stop units must be exact string 'mm' when specified.")
             s_in = _check_finite_number(stop_raw.get("inner_diameter_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.inner_diameter_mm", errors=errors, min_val=0.5, max_val=20.0, range_code="INVALID_DRILL_STOP")
             s_out = _check_finite_number(stop_raw.get("outer_diameter_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.outer_diameter_mm", errors=errors, min_val=0.9, max_val=30.0, range_code="INVALID_DRILL_STOP")
             s_wall = _check_finite_number(stop_raw.get("min_wall_mm"), target=kit_target, field_path=f"{kit_prefix}.drill_stop.min_wall_mm", errors=errors, min_val=0.1, max_val=10.0, range_code="INVALID_DRILL_STOP")
@@ -2198,6 +2277,13 @@ def _validate_commercial_dicts(
             if not isinstance(p_entry, dict):
                 add_err("INVALID_DRILL_PROTOCOL", kit_target, p_path, "Each drill_protocol entry must be a JSON object.")
                 continue
+            if "units" in p_entry and p_entry["units"] != REQUIRED_UNIT:
+                add_err(
+                    "INVALID_UNITS",
+                    kit_target,
+                    f"{p_path}.units",
+                    "Drill protocol units must be exact string 'mm' when specified.",
+                )
             protocol_count += 1
             if not flat_mode:
                 pid = p_entry.get("protocol_id")
@@ -2253,6 +2339,13 @@ def _validate_commercial_dicts(
                 if not isinstance(step, dict):
                     add_err("INVALID_DRILL_STEP", kit_target, sp, "Each drill step must be a JSON object.")
                     continue
+                if "units" in step and step["units"] != REQUIRED_UNIT:
+                    add_err(
+                        "INVALID_UNITS",
+                        kit_target,
+                        f"{sp}.units",
+                        "Drill step units must be exact string 'mm' when specified.",
+                    )
                 step_count += 1
                 if "step_index" in step:
                     s_num = step["step_index"]
