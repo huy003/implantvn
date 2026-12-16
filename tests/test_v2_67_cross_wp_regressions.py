@@ -347,3 +347,218 @@ def test_rc3_canal_allows_right_to_left_collinear_while_pano_pn2_and_reversed_fa
     arch_fold = replace(arch_0, sample_points_lps=pts_fold)
     with pytest.raises(GeometryError, match="progress forward"):
         canal_continuity_from_mask(mask_0, arch_fold, site_s_mm=2.5, window_mm=2.0, max_gap_mm=1.0)
+
+
+# ===========================================================================
+# AUDIT-V267 R2: Exact P0-1, P1-1, P1-2, and P2-1 Adversarial Regressions
+# ===========================================================================
+
+
+def _reentrant_l_block_and_embedded_tet(d_corner_axis: float = 9.0e-13) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact AUDIT-V267 P0-1 closed tetrahedron A embedded 5.8578 mm inside re-entrant L-block B."""
+    p = np.array([[-10, -10], [10, -10], [10, 0], [0, 0], [0, 10], [-10, 10]], dtype=np.float64)
+    cap = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]], dtype=np.int64)
+    n = len(p)
+    vb = np.vstack([np.c_[p[:, 0], np.full(n, y), p[:, 1]] for y in (-10.0, 10.0)])
+    sides = [t for i in range(n) for j in [(i + 1) % n] for t in ([i, i + n, j + n], [i, j + n, j])]
+    fb = np.vstack((cap, cap[:, ::-1] + n, np.asarray(sides, dtype=np.int64)))
+    if crown._signed_volume_faces(vb, fb) < 0:
+        fb = fb[:, ::-1]
+
+    # Apex at (-c, 0, -c) has distance d = sqrt(2) * c in [8e-13, 9.9e-13] mm from re-entrant edge (0, y, 0).
+    c = d_corner_axis / math.sqrt(2.0)
+    va = np.array([[-c, 0.0, -c], [-9.5, -9.0, -2.0], [-9.5, 9.0, -2.0], [-2.0, 0.0, -9.5]], dtype=np.float64)
+    fa = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]], dtype=np.int64)
+    if crown._signed_volume_faces(va, fa) < 0:
+        fa = fa[:, ::-1]
+    return va, fa, vb, fb
+
+
+def test_audit_v267_p0_1_embedded_tet_in_l_block_20_se3_poses_and_collision_not_noop() -> None:
+    """P0-1: Closed tet 100% inside re-entrant L-block (d in [8e-13, 9.9e-13] mm) reports ~5.8579 mm across 20 SE(3) poses."""
+    d_values = (8.0e-13, 9.0e-13, 9.9e-13, 9.0e-13 * math.sqrt(2.0))
+    va0, fa0, vb0, fb0 = _reentrant_l_block_and_embedded_tet(d_values[0])
+    ref = crown.signed_distance_mesh_to_mesh(va0, fa0, vb0, fb0, contact_tolerance_mm=0.0)
+    assert ref.penetrating is True
+    assert ref.max_penetration_mm == pytest.approx(5.857864, abs=1e-4)
+
+    poses: list[np.ndarray] = []
+    # Pose 0: exact AUDIT_V267.md seed=77 repro with ||t|| ~= 1000 mm.
+    m77 = np.eye(4, dtype=np.float64)
+    m77[:3, :3] = Rotation.random(random_state=np.random.default_rng(77)).as_matrix()
+    m77[:3, 3] = [600.0, -500.0, 624.5]
+    frames.assert_rigid(m77)
+    poses.append(m77)
+    for k in range(19):
+        poses.append(_se3(26700 + k, shift_scale=1000.0))
+
+    assert len(poses) == 20
+    inner_pts = np.array([[-5.0, -2.0, -2.5], [-5.0, 2.0, -2.5], [-3.0, 0.0, -4.5]], dtype=np.float64)
+    margin_pts = np.array([[-9.5, -9.0, -2.0], [-9.5, 9.0, -2.0], [-2.0, 0.0, -9.5]], dtype=np.float64)
+
+    for idx, pose in enumerate(poses):
+        d_corner = d_values[idx % len(d_values)]
+        va, fa, vb, fb = _reentrant_l_block_and_embedded_tet(d_corner)
+        va_m = frames.apply(pose, va)
+        vb_m = frames.apply(pose, vb)
+
+        res = crown.signed_distance_mesh_to_mesh(va_m, fa, vb_m, fb, contact_tolerance_mm=0.0)
+        assert res.penetrating is True, f"pose {idx} (d={d_corner}) falsely reported separated"
+        assert res.max_penetration_mm == pytest.approx(ref.max_penetration_mm, abs=1e-5)
+        assert res.min_signed_distance_mm == pytest.approx(-ref.max_penetration_mm, abs=1e-5)
+
+        # resolve_collisions_bsr MUST detect the embedded overlap (never return modes == ()).
+        occ_dir = pose[:3, 2]
+        md_dir = pose[:3, 0]
+        prof = crown_eval.ThicknessProfile(
+            margin_lps=frames.apply(pose, margin_pts),
+            occlusal_direction_lps=occ_dir,
+            margin_mm=0.1,
+            wall_mm=0.1,
+            occlusal_mm=0.1,
+            ramp_mm=0.5,
+        )
+        col_settings = crown.CollisionSettings(
+            direction_lps=occ_dir,
+            inner_wall_lps=frames.apply(pose, inner_pts),
+            config=_default_crown_cfg(),
+            profile=prof,
+            mesiodistal_lps=md_dir,
+            max_move_mm=1.0 if idx == 0 else 0.05,
+        )
+        with pytest.raises(crown.CrownError):
+            crown.resolve_collisions_bsr((va_m, fa), [], opposing_mesh=(vb_m, fb), settings=col_settings)
+
+
+def test_audit_v267_p1_1_zigzag_collinear_arch_4p2mm_gap_and_tangent_drift_blocked() -> None:
+    """P1-1: Backward-folded zig-zag collinear arch hiding 4.2 mm canal gap, flipped tans[-1], and 85-deg drift fail closed."""
+    aff = np.diag([0.2, 0.2, 0.2, 1.0]).astype(np.float64)
+    mask_arr = np.zeros((3, 3, 55), dtype=bool)
+    mask_arr[1, 1, 2:10] = True
+    mask_arr[1, 1, 30:48] = True  # 4.2 mm physical gap between x = 1.8 mm and x = 6.0 mm
+    lm = LabelMap(mask_arr, aff)
+
+    # Baseline sanity: a valid monotone R->L straight arch catches the 4.2 mm canal defect fail-closed.
+    s_valid = np.linspace(0.0, 10.0, 21, dtype=np.float64)
+    pts_valid = np.column_stack((s_valid, np.full(21, 0.2), np.full(21, 0.2)))
+    arch_valid = pano.ArchCurve(
+        control_points_lps=pts_valid,
+        sample_s_mm=s_valid,
+        sample_points_lps=pts_valid,
+        sample_tangents_lps=np.tile([1.0, 0.0, 0.0], (21, 1)),
+        sample_buccal_normals_lps=np.tile([0.0, -1.0, 0.0], (21, 1)),
+        arc_length_mm=10.0,
+        midline_s_mm=5.0,
+        arch_jaw="lower",
+    )
+    with pytest.raises(GeometryError, match="canal_"):
+        canal_continuity_from_mask(lm, arch_valid, site_s_mm=2.5, window_mm=1.0, max_gap_mm=1.0).require_continuous()
+
+    # (a) Exact AUDIT_V267.md backward-stepping zig-zag collinear arch MUST fail closed.
+    xs = np.array([0, 0.4, 0.8, 1.2, 1.6, 1.4, 1.0, 0.6, 1.8, 0.5, 1.5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10], dtype=np.float64)
+    dx = np.diff(xs)
+    dir_x = np.where(np.append(dx, dx[-1]) > 0.0, 1.0, -1.0)
+    pts_zig = np.column_stack((xs, np.full(21, 0.2), np.full(21, 0.2)))
+    tans_zig = np.column_stack((dir_x, np.zeros(21), np.zeros(21)))
+    bucs_zig = np.column_stack((np.zeros(21), -dir_x, np.zeros(21)))
+    arch_zig = replace(
+        arch_valid,
+        control_points_lps=pts_zig,
+        sample_points_lps=pts_zig,
+        sample_tangents_lps=tans_zig,
+        sample_buccal_normals_lps=bucs_zig,
+    )
+    with pytest.raises(pano.PanoError, match="progress forward"):
+        pano._validate_arch_curve(arch_zig, allow_collinear=True)
+    with pytest.raises(GeometryError, match="progress forward"):
+        canal_continuity_from_mask(lm, arch_zig, site_s_mm=2.5, window_mm=1.0, max_gap_mm=1.0)
+
+    # Slightly bowed perturbation on zig-zag (attempting to bypass bow_ax_len <= _GEOM_EPS) MUST also fail closed.
+    pts_zig_bow = pts_zig.copy()
+    pts_zig_bow[10, 1] -= 0.05
+    with pytest.raises(GeometryError, match="progress forward"):
+        canal_continuity_from_mask(
+            lm, replace(arch_zig, sample_points_lps=pts_zig_bow), site_s_mm=2.5, window_mm=1.0, max_gap_mm=1.0
+        )
+
+    # (b) Reversed final tangent tans[-1] / bucs[-1] MUST fail closed.
+    tans_end_flip = arch_valid.sample_tangents_lps.copy()
+    bucs_end_flip = arch_valid.sample_buccal_normals_lps.copy()
+    tans_end_flip[-1] = [-1.0, 0.0, 0.0]
+    bucs_end_flip[-1] = [0.0, 1.0, 0.0]
+    arch_end_flip = replace(arch_valid, sample_tangents_lps=tans_end_flip, sample_buccal_normals_lps=bucs_end_flip)
+    with pytest.raises(GeometryError, match="progress forward"):
+        canal_continuity_from_mask(lm, arch_end_flip, site_s_mm=2.5, window_mm=1.0, max_gap_mm=1.0)
+
+    # (c) 85-deg tangent drift (both uniform and on tans[-1] alone, plus 35-deg drift < cos^-1(0.9)) MUST fail closed.
+    for drift_deg, last_only in ((85.0, False), (85.0, True), (35.0, True)):
+        rad = math.radians(drift_deg)
+        c_d, s_d = math.cos(rad), math.sin(rad)
+        t_d = arch_valid.sample_tangents_lps.copy()
+        b_d = arch_valid.sample_buccal_normals_lps.copy()
+        if last_only:
+            t_d[-1] = [c_d, s_d, 0.0]
+            b_d[-1] = [s_d, -c_d, 0.0]
+        else:
+            t_d[:] = [c_d, s_d, 0.0]
+            b_d[:] = [s_d, -c_d, 0.0]
+        arch_drift = replace(arch_valid, sample_tangents_lps=t_d, sample_buccal_normals_lps=b_d)
+        with pytest.raises(pano.PanoError, match="progress forward"):
+            pano._validate_arch_curve(arch_drift, allow_collinear=True)
+        with pytest.raises(GeometryError, match="progress forward"):
+            canal_continuity_from_mask(lm, arch_drift, site_s_mm=2.5, window_mm=1.0, max_gap_mm=1.0)
+
+
+def test_audit_v267_p1_2_two_point_nan_bypass_blocked_in_pano_and_canal() -> None:
+    """P1-2: 2-point (k == 2) ArchCurve never produces NaN bypass of V2-56 PN-2 or R->L chirality."""
+    aff = np.diag([0.5, 0.5, 0.5, 1.0]).astype(np.float64)
+    mask = LabelMap(np.ones((4, 4, 21), dtype=bool), aff)
+    vol = Volume(np.zeros((4, 4, 21), dtype=np.float32), aff, (0.5, 0.5, 0.5), "v267-k2-synth")
+    cfg = pano.PanoConfig(3, 21, 0.5, 0.5, 6.0, 0.5, -5.0, 5.0, "mip", 3, 0.6, 1.6, 1.5, 6.0)
+
+    pts_lr = np.array([[10.0, 1.0, 1.0], [0.0, 1.0, 1.0]], dtype=np.float64)
+    arch_k2_lr = pano.ArchCurve(
+        control_points_lps=pts_lr,
+        sample_s_mm=np.array([0.0, 10.0], dtype=np.float64),
+        sample_points_lps=pts_lr,
+        sample_tangents_lps=np.array([[-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float64),
+        sample_buccal_normals_lps=np.array([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),
+        arc_length_mm=10.0,
+        midline_s_mm=5.0,
+        arch_jaw="lower",
+    )
+    with pytest.raises(pano.PanoError, match="collinear axial sample points"):
+        pano._validate_arch_curve(arch_k2_lr)
+    with pytest.raises(pano.PanoError, match="collinear axial sample points"):
+        pano.render_panoramic(vol, arch_k2_lr, config=cfg)
+    with pytest.raises(GeometryError, match="Patient Right"):
+        canal_continuity_from_mask(mask, arch_k2_lr, site_s_mm=2.5, window_mm=1.0, max_gap_mm=5.0)
+
+    # Even a forward R->L 2-point arch MUST remain blocked by V2-56 PN-2 in pano!
+    pts_rl = pts_lr[::-1].copy()
+    arch_k2_rl = replace(
+        arch_k2_lr,
+        control_points_lps=pts_rl,
+        sample_points_lps=pts_rl,
+        sample_tangents_lps=np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float64),
+        sample_buccal_normals_lps=np.array([[0.0, -1.0, 0.0], [0.0, -1.0, 0.0]], dtype=np.float64),
+    )
+    with pytest.raises(pano.PanoError, match="collinear axial sample points"):
+        pano._validate_arch_curve(arch_k2_rl)
+    with pytest.raises(pano.PanoError, match="collinear axial sample points"):
+        pano.render_panoramic(vol, arch_k2_rl, config=cfg)
+
+
+def test_audit_v267_p2_1_nearly_ap_straight_arch_blocked_while_valid_oblique_passes() -> None:
+    """P2-1: Steep AP-oriented straight arches (e.g. 89.9 deg, u_ax[0]=0.00175) fail closed; valid <=40.1 deg oblique passes."""
+    for steep_deg in (89.9, -89.9, 60.0, -50.0):
+        mask_s, arch_s = _straight_arch(math.radians(steep_deg))
+        with pytest.raises(pano.PanoError, match="Patient Right"):
+            pano._validate_arch_curve(arch_s, allow_collinear=True)
+        with pytest.raises(GeometryError, match="Patient Right"):
+            canal_continuity_from_mask(mask_s, arch_s, site_s_mm=2.5, window_mm=2.0, max_gap_mm=1.0)
+
+    for valid_rad in (0.0, 0.7, -0.4):
+        mask_v, arch_v = _straight_arch(valid_rad)
+        qc = canal_continuity_from_mask(mask_v, arch_v, site_s_mm=2.5, window_mm=2.0, max_gap_mm=1.0)
+        assert qc.require_continuous() == 0.0

@@ -2294,7 +2294,7 @@ def _certify_clusters_separated(a, b, boundary, ia: np.ndarray, ib: np.ndarray) 
         ia_k = ia[comp[:n_a] == cid]
         ib_k = ib[comp[n_a:] == cid]
         if len(ia_k) == 0 or len(ib_k) == 0:
-            continue
+            return None
 
         na_k = a.unit_normals[ia_k]
         nb_k = b.unit_normals[ib_k]
@@ -2309,8 +2309,8 @@ def _certify_clusters_separated(a, b, boundary, ia: np.ndarray, ib: np.ndarray) 
         raw_lo = np.maximum(pa_proj.min(axis=0), pb_proj.min(axis=0))
         raw_hi = np.minimum(pa_proj.max(axis=0), pb_proj.max(axis=0))
         if np.any(raw_lo > raw_hi + _ZERO_DIST_EPS):
-            # Disjoint boundary sub-cluster along a prism slab normal.
-            continue
+            # Indeterminate near-boundary sub-cluster: fall back to witness/containment check.
+            return None
         b_lo = raw_lo - pad_mm
         b_hi = raw_hi + pad_mm
         lo = b_lo[:3]

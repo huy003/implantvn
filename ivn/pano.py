@@ -143,6 +143,7 @@ _SPLINE_ARC_ITERS = 3
 _SPLINE_MAX_STEP_RATIO = 2.5
 _CAUSTIC_MIN_JACOBIAN = 0.05
 _MAX_POSTERIOR_CHORD_TILT_SIN = 0.35
+_MIN_COLLINEAR_RL_COS = math.sqrt(0.5)
 _CURVATURE_CONST_TOL = 1e-3
 _ULP_GRID_SNAP_TOL = 1e-6
 _FOV_MAX_HALF_SLAB_CLIP_FRAC = 0.45
@@ -661,27 +662,42 @@ def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> Arch
     txy_norms = np.hypot(tans[:, 0], tans[:, 1])
     if np.any(txy_norms <= _GEOM_EPS):
         raise PanoError("arch.sample_tangents_lps has degenerate vertical tangent")
-    exp_bucs_xy = np.column_stack([tans[:, 1] / txy_norms, -tans[:, 0] / txy_norms])
+    txy = tans[:, :2] / txy_norms[:, None]
+    exp_bucs_xy = np.column_stack([txy[:, 1], -txy[:, 0]])
     if np.any(np.sum(bucs[:, :2] * exp_bucs_xy, axis=1) < 0.9):
         raise PanoError(
             "arch.sample_buccal_normals_lps must align with outward axial normal t_xy x +Z"
         )
+    seg_xy = np.diff(pts[:, :2], axis=0)
+    seg_xy_norms = np.linalg.norm(seg_xy, axis=1)
+    if np.any(seg_xy_norms <= _GEOM_EPS):
+        raise PanoError("arch: sample_points_lps has zero-length axial segment")
+    seg_xy_dirs = seg_xy / seg_xy_norms[:, None]
+    if np.any(np.sum(seg_xy_dirs * txy[:-1], axis=1) <= 0.5) or np.any(
+        np.sum(seg_xy_dirs * txy[1:], axis=1) <= 0.5
+    ):
+        raise PanoError("arch: sample_tangents_lps must progress forward along sample_points_lps")
     chord_xy = pts[-1, :2] - pts[0, :2]
     chord_xy_len = float(np.linalg.norm(chord_xy))
     if chord_xy_len <= _GEOM_EPS:
         raise PanoError("arch: degenerate axial endpoint chord")
     u_ax = chord_xy / chord_xy_len
-    origin_ax = 0.5 * (pts[0, :2] + pts[-1, :2])
-    bow_ax = np.mean(pts[1:-1, :2] - origin_ax[None, :], axis=0)
-    bow_ax_perp = bow_ax - float(np.dot(bow_ax, u_ax)) * u_ax
-    bow_ax_len = float(np.linalg.norm(bow_ax_perp))
-    if bow_ax_len <= _GEOM_EPS:
+    if k >= 3:
+        origin_ax = 0.5 * (pts[0, :2] + pts[-1, :2])
+        bow_ax = np.mean(pts[1:-1, :2] - origin_ax[None, :], axis=0)
+        bow_ax_perp = bow_ax - float(np.dot(bow_ax, u_ax)) * u_ax
+        bow_ax_len = float(np.linalg.norm(bow_ax_perp))
+    else:
+        bow_ax_perp = np.zeros(2, dtype=np.float64)
+        bow_ax_len = 0.0
+    if k < 3 or not np.isfinite(bow_ax_len) or bow_ax_len <= _GEOM_EPS:
         if not allow_collinear:
             raise PanoError("arch: collinear axial sample points")
-        seg_xy = np.diff(pts[:, :2], axis=0)
-        if not np.all(np.sum(seg_xy * tans[:-1, :2], axis=1) > 0.0):
-            raise PanoError("arch: sample_tangents_lps must progress forward along sample_points_lps")
-        if float(u_ax[0]) <= 0.0:
+        if not np.all(seg_xy @ u_ax > _GEOM_EPS):
+            raise PanoError("arch: sample_points_lps must progress forward monotonically along chord")
+        if not np.all(txy @ u_ax >= 0.9):
+            raise PanoError("arch: sample_tangents_lps must progress forward along chord")
+        if float(u_ax[0]) < _MIN_COLLINEAR_RL_COS:
             raise PanoError(
                 "arch: curve orientation must run Patient Right (-X) to Patient Left (+X)"
             )
