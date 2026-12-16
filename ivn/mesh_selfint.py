@@ -37,6 +37,19 @@ def resolve_backend(backend: str = "auto") -> str:
     return "numpy"
 
 
+def _exact_nondegenerate(t) -> bool:
+    from fractions import Fraction
+
+    a, b, c = [[Fraction(float(x)) for x in row] for row in t]
+    e1 = [b[k] - a[k] for k in range(3)]
+    e2 = [c[k] - a[k] for k in range(3)]
+    return bool(
+        (e1[1] * e2[2] - e1[2] * e2[1])
+        or (e1[2] * e2[0] - e1[0] * e2[2])
+        or (e1[0] * e2[1] - e1[1] * e2[0])
+    )
+
+
 def _triangles(v, f, *, allow_degenerate=False):
     from ivn.mesh_ops import MeshOpsError, _check_mesh
     try:
@@ -44,10 +57,19 @@ def _triangles(v, f, *, allow_degenerate=False):
     except MeshOpsError as exc:
         raise ValueError(str(exc)) from exc
     tri = v[f]
-    with np.errstate(over="ignore", invalid="ignore"):
-        normals = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    if not np.isfinite(normals).all() or (not allow_degenerate and np.any((normals == 0).all(axis=1))):
-        raise ValueError("tam giác suy biến hoặc pháp tuyến không hữu hạn")
+    if not allow_degenerate and len(tri):
+        eps64 = float(np.finfo(np.float64).eps)
+        tiny64 = float(np.finfo(np.float64).tiny)
+        with np.errstate(over="ignore", invalid="ignore"):
+            e1 = tri[:, 1] - tri[:, 0]
+            e2 = tri[:, 2] - tri[:, 0]
+            normals = np.cross(e1, e2)
+            em = np.abs(e1).max(axis=1) * np.abs(e2).max(axis=1)
+            bnd = 16.0 * eps64 * em + 16.0 * tiny64
+            unc = ~np.isfinite(normals).all(axis=1) | ~np.isfinite(bnd) | (np.abs(normals).max(axis=1) <= bnd)
+        for idx in np.flatnonzero(unc).tolist():
+            if not _exact_nondegenerate(tri[idx]):
+                raise ValueError("tam giác suy biến hoặc pháp tuyến không hữu hạn")
     return v, f, tri
 
 
@@ -79,7 +101,10 @@ def _exact_hit(tri, origin, direction, tmin, tmax):
     u, v = det(h, g, d) / denom, det(e, h, d) / denom
     t = -det(e, g, h) / denom
     if u >= 0 and v >= 0 and u + v <= 1 and tmin <= t <= tmax:
-        return float(t)
+        try:
+            return float(t)
+        except OverflowError:
+            return float(np.inf if t > 0 else -np.inf)
     return None
 
 
@@ -89,13 +114,15 @@ class _BoundsTree:
     def __init__(self, tri):
         self._tri = tri
         lo, hi = self._tri.min(axis=1), self._tri.max(axis=1)
-        centres = (lo + hi) * 0.5
+        centres = 0.5 * lo + 0.5 * hi
 
         def build(ids):
             bounds = (lo[ids].min(axis=0), hi[ids].max(axis=0))
             if len(ids) <= 16:
                 return bounds, ids, ()
-            axis = np.ptp(centres[ids], axis=0).argmax()
+            c_sub = centres[ids]
+            span = 0.5 * c_sub.max(axis=0) - 0.5 * c_sub.min(axis=0)
+            axis = span.argmax()
             mid = len(ids) // 2
             ids = ids[np.argpartition(centres[ids, axis], mid)]
             return bounds, None, (build(ids[:mid]), build(ids[mid:]))
@@ -148,16 +175,28 @@ class TriangleBVH(_BoundsTree):
 
         def slab(lo, hi):
             near, far = tmin, tmax
-            for k in range(3):
-                if d[k] == 0:
-                    if not lo[k] <= o[k] <= hi[k]:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                for k in range(3):
+                    if d[k] == 0:
+                        if not lo[k] <= o[k] <= hi[k]:
+                            return False
+                        continue
+                    dl = lo[k] - o[k]
+                    dh = hi[k] - o[k]
+                    dk = d[k]
+                    if not (np.isfinite(dl) and np.isfinite(dh)):
+                        dl = 0.5 * lo[k] - 0.5 * o[k]
+                        dh = 0.5 * hi[k] - 0.5 * o[k]
+                        dk = 0.5 * dk
+                        if dk == 0.0:
+                            continue
+                    a, b = dl / dk, dh / dk
+                    if np.isnan(a) or np.isnan(b):
+                        continue
+                    near = max(near, np.nextafter(min(a, b), -np.inf))
+                    far = min(far, np.nextafter(max(a, b), np.inf))
+                    if near > far:
                         return False
-                    continue
-                a, b = (lo[k] - o[k]) / d[k], (hi[k] - o[k]) / d[k]
-                near = max(near, np.nextafter(min(a, b), -np.inf))
-                far = min(far, np.nextafter(max(a, b), np.inf))
-                if near > far:
-                    return False
             return True
 
         leaves = list(self._candidates(slab))
@@ -168,7 +207,10 @@ class TriangleBVH(_BoundsTree):
         # identically in the ray frame, even when an edge reverses winding.
         z = np.abs(d).argmax()
         x, y = (z + 1) % 3, (z + 2) % 3
-        with np.errstate(over="ignore", invalid="ignore"):
+        eps64 = float(np.finfo(np.float64).eps)
+        tiny64 = float(np.finfo(np.float64).tiny)
+        sub_floor = 16.0 * tiny64
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             p = self._tri[ids] - o
             # Keep the common d[z] factor to avoid rounding d[x]/d[z] on oblique rays.
             u = p[:, :, x] * d[z] - p[:, :, z] * d[x]
@@ -179,21 +221,27 @@ class TriangleBVH(_BoundsTree):
             denom = det * d[z]
             # Roundoff only selects a slower arithmetic path. It never admits a hit.
             extent = np.abs(p).max(axis=(1, 2))
-            bound = 64 * np.finfo(float).eps * (extent * d[z]) ** 2
+            bound = 64.0 * eps64 * (extent * d[z]) ** 2 + sub_floor
             uncertain = (
                 (np.abs(w).min(axis=1) <= bound)
                 | (np.abs(det) <= bound)
+                | (np.abs(denom) <= bound * abs(d[z]) + sub_floor)
                 | ~np.isfinite(w).all(axis=1)
                 | ~np.isfinite(det)
                 | ~np.isfinite(num)
                 | ~np.isfinite(denom)
                 | ~np.isfinite(bound)
             )
-            uncertain |= np.abs(num) <= bound * extent
+            uncertain |= np.abs(num) <= bound * extent + sub_floor
             if mode == "segment":
-                uncertain |= np.abs(num - denom) <= bound * (extent + abs(d[z]))
+                uncertain |= np.abs(num - denom) <= bound * (extent + abs(d[z])) + sub_floor
             keep = ~uncertain & ((w >= 0).all(axis=1) | (w <= 0).all(axis=1))
             t = np.divide(num, denom, out=np.zeros_like(num), where=keep)
+            bad_t = keep & ~np.isfinite(t)
+            if bad_t.any():
+                uncertain |= bad_t
+                keep[bad_t] = False
+                t[bad_t] = 0.0
             keep &= (t >= tmin) & (t <= tmax)
         for i in np.flatnonzero(uncertain):
             exact = _exact_hit(self._tri[ids[i]], o, d, tmin, tmax)

@@ -28,7 +28,7 @@ Quy ước bắt buộc (AGENTS.md, ENVIRONMENT.md & I008):
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
 
@@ -207,11 +207,16 @@ _SURFACE_SCALE_MAX_STEP = 0.25
 _SURFACE_SCALE_CONV_TOL = 1e-5
 _SURFACE_SCALE_LM_CONSISTENCY_DEV = 0.20
 _SURFACE_SCALE_TRUST_MAX_RMS_MM = 0.35
+_SURFACE_SCALE_MAX_TRUST_RMS_MM = 0.50
+_ANISO_TAN_LIMIT_MIN_MM = 0.45
+_VOLUME_CROWN_MIN_GRAD_FRAC = 0.45
+_VOLUME_CROWN_MIN_KEEP_FRAC = 0.40
 _ANISO_SCALE_ITERS = 6
 _ANISO_SCALE_MAX_COND = 80.0
-_ANISO_SCHUR_MAX_COND = 60.0
-_ANISO_SCHUR_S6_MIN_OBS = 0.025
+_ANISO_SCHUR_MAX_COND = 80.0
+_ANISO_SCHUR_S6_MIN_OBS = 0.012
 _ANISO_SCHUR_S3_MIN_OBS = 0.020
+_ANISO_RECIPROCAL_TIE_TOL = 1e-11
 _ANISO_MIN_OBSERVABLE_STD_MM = 0.15
 _ANISO_SCALE_MAX_STEP_NORM = 0.60
 _ANISO_SCALE_MIN_DET = 0.20
@@ -298,19 +303,42 @@ def _validate_config(config: RegistrationConfig) -> None:
         raise RegistrationError(f"config.min_reference_teeth phải >= 1, nhận {min_teeth}")
 
 
-def _validate_supplied_pose(value: object, name: str) -> np.ndarray:
-    """Validate an externally supplied 4x4 SE(3) pose fail-closed (consistent with reg_p2v._rigid)."""
+def _reject_bool_or_masked_pose_tree(value: object, name: str, _depth: int = 0) -> None:
+    """Recursively reject booleans and MaskedArrays (including nested rows/elements) in supplied poses."""
     if _is_bool(value) or np.ma.isMaskedArray(value):
         raise RegistrationError(f"{name} không được có kiểu bool hoặc masked")
+    if isinstance(value, np.ndarray):
+        if value.dtype == bool:
+            raise RegistrationError(f"{name} không được có kiểu bool hoặc masked")
+        if value.dtype == object:
+            if _depth > 3 or value.size > 16:
+                raise RegistrationError(f"{name} không phải ma trận 4x4 hợp lệ")
+            for item in value.flat:
+                _reject_bool_or_masked_pose_tree(item, name, _depth + 1)
+        return
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        if _depth >= 3 or len(value) > 16:
+            raise RegistrationError(f"{name} không phải ma trận 4x4 hợp lệ")
+        for item in value:
+            _reject_bool_or_masked_pose_tree(item, name, _depth + 1)
+
+
+def _validate_supplied_pose(value: object, name: str) -> np.ndarray:
+    """Validate an externally supplied 4x4 SE(3) pose fail-closed (consistent with reg_p2v._rigid)."""
+    _reject_bool_or_masked_pose_tree(value, name)
     if not isinstance(value, np.ndarray):
         try:
             raw_obj = np.asarray(value, dtype=object)
         except (TypeError, ValueError) as exc:
             raise RegistrationError(f"{name} không phải ma trận 4x4 hợp lệ: {exc}") from exc
-        if any(_is_bool(x) for x in raw_obj.flat):
-            raise RegistrationError(f"{name} không được chứa phần tử bool")
-    raw = np.asarray(value)
-    if raw.dtype == bool or raw.dtype.kind not in "iuf":
+        for item in raw_obj.flat:
+            if _is_bool(item) or np.ma.isMaskedArray(item):
+                raise RegistrationError(f"{name} không được chứa phần tử bool hoặc masked")
+    try:
+        raw = np.asarray(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RegistrationError(f"{name} không phải ma trận 4x4 hợp lệ: {exc}") from exc
+    if np.ma.isMaskedArray(raw) or raw.dtype == bool or raw.dtype.kind not in "iuf":
         raise RegistrationError(f"{name} phải là ma trận số thực 4x4, nhận dtype={raw.dtype}")
     try:
         mat = np.asarray(raw, dtype=np.float64)
@@ -1428,14 +1456,19 @@ def _extract_cbct_surface_and_arch_probe(
     grad_lps = grad_ijk @ inv_a
     grad_mag = np.linalg.norm(grad_lps, axis=1)
 
-    # Lọc bỏ các điểm cắt giả do nhiễu phẳng (gradient cực nhỏ so với phân vị trên của bề mặt)
+    # Lọc bỏ các điểm cắt giả do nhiễu phẳng và ranh giới men-xương ổ răng tương phản thấp
+    # (gradient yếu hơn nhiều so với ranh giới men-mô mềm/không khí và bị lệch đẳng trị ra ngoài).
     positive_mag = grad_mag[grad_mag > 1e-12]
     if positive_mag.size < 6:
         return empty, empty, empty, empty, _ICP_FINAL_MAX_DIST_MM
-    min_grad = 0.15 * float(np.percentile(positive_mag, 75))
-    keep = grad_mag >= max(min_grad, 1e-12)
-    if int(np.sum(keep)) < 6:
-        keep = grad_mag > 1e-12
+    p75_grad = float(np.percentile(positive_mag, 75))
+    crown_grad = _VOLUME_CROWN_MIN_GRAD_FRAC * p75_grad
+    keep = grad_mag >= max(crown_grad, 1e-12)
+    if int(np.sum(keep)) < max(6, int(_VOLUME_CROWN_MIN_KEEP_FRAC * positive_mag.size)):
+        min_grad = 0.15 * p75_grad
+        keep = grad_mag >= max(min_grad, 1e-12)
+        if int(np.sum(keep)) < 6:
+            keep = grad_mag > 1e-12
 
     pts_lps = pts_lps[keep]
     normals_lps = -grad_lps[keep] / grad_mag[keep, None]
@@ -1980,6 +2013,19 @@ def _target_median_nn_spacing(dst_pts: np.ndarray, tree: cKDTree) -> float:
     return h if (math.isfinite(h) and h > 0.0) else 0.5
 
 
+def _worst_anisotropic_scale(aniso_scales: tuple[float, ...]) -> tuple[float, float]:
+    """Return ``(worst_scale, max_deviation)`` with SE(3)-stable tie-breaking on reciprocal ``s`` vs ``1/s``."""
+    devs = [max(float(s), 1.0 / float(s)) - 1.0 for s in aniso_scales]
+    max_dev = max(devs)
+    tied = [
+        float(s)
+        for s, d in zip(aniso_scales, devs)
+        if d >= max_dev - _ANISO_RECIPROCAL_TIE_TOL
+    ]
+    worst_s = max(tied)
+    return worst_s, max(worst_s, 1.0 / worst_s) - 1.0
+
+
 def _solve_anisotropic_scales_core(
     p_init: np.ndarray,
     n_init: np.ndarray,
@@ -1991,12 +2037,14 @@ def _solve_anisotropic_scales_core(
     max_dist_mm: float,
     max_trust_rms_mm: float,
 ) -> tuple[float, ...] | None:
-    """Estimate all 3 principal stretch factors via Schur-projected 13-DoF -> 10-DoF -> 9-DoF cascade.
+    """Estimate all 3 principal stretch factors via full 6-DoF symmetric stretch+shear Schur solver.
 
-    - Never fabricates ``1.0`` for a thin axis: truly planar/collinear or sphere/cylinder clouds
-      whose 3-axis stretch is unobservable against rigid + constant normal-offset nuisance fail closed
-      by returning ``None``.
-    - Filters KKT open-boundary tangential rim snapping (``dtan <= max(1.10 * h_dst, 0.20)``) and
+    - Solves all 6 symmetric stretch/shear DoFs ``(s00, s11, s22, s01, s02, s12)`` projected
+      orthogonal to rigid + constant normal-offset nuisance; never drops out-of-plane ``(s02, s12)``
+      shear into a diagonal-only ``s3`` fallback and never fabricates ``1.0`` on thin axes.
+    - Truly planar/collinear, sphere/cylinder/cone, or ultra-thin clouds whose 6-DoF symmetric
+      stretch/shear is unobservable fail closed by returning ``None``.
+    - Filters KKT open-boundary tangential rim snapping (``dtan <= max(1.10 * h_dst, 0.45)``) and
       uses early Tukey biweight IRLS so cervical bone-margin steps cannot bias thin-axis Z scale.
     - Verifies both overall post-fit plane RMS and thin-axis occlusal/cusp normal residuals.
     """
@@ -2008,7 +2056,7 @@ def _solve_anisotropic_scales_core(
     _, v_basis = pca_out
 
     h_dst = _target_median_nn_spacing(dst_pts, tree)
-    tan_limit = max(1.10 * h_dst, 0.20)
+    tan_limit = max(1.10 * h_dst, _ANISO_TAN_LIMIT_MIN_MM)
 
     def _filtered_inliers(pw: np.ndarray, nw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
         raw_in = inlier_fn(pw, nw)
@@ -2034,18 +2082,28 @@ def _solve_anisotropic_scales_core(
     if _landmark_spread_ratio(p0 - c0[None, :]) < min_spread_ratio:
         return None
 
-    # Mandatory 3-axis scale observability check orthogonal to [rot_3, trans_3, normal_offset_1]
-    # so pure spheres, planes, and open cylinders fail closed (None) across all cascade stages.
+    # Mandatory full 6-DoF symmetric stretch+shear observability check orthogonal to
+    # [rot_3, trans_3, normal_offset_1] so pure spheres, planes, open cylinders, cones,
+    # and shear-unobservable thin sheets fail closed (None) across all stages.
     q0_rel = q0 - c0[None, :]
     dq0 = (q0_rel - np.mean(q0_rel, axis=0, keepdims=True)) @ v_basis
     nl0 = n0 @ v_basis
     rot0 = np.cross(dq0, nl0)
     an7_0 = np.column_stack((rot0, nl0, np.ones(len(p0), dtype=np.float64)))
-    as3_0 = np.column_stack((nl0[:, 0] * dq0[:, 0], nl0[:, 1] * dq0[:, 1], nl0[:, 2] * dq0[:, 2]))
-    cns0 = np.linalg.norm(as3_0, axis=0)
+    as6_0 = np.column_stack(
+        (
+            nl0[:, 0] * dq0[:, 0],
+            nl0[:, 1] * dq0[:, 1],
+            nl0[:, 2] * dq0[:, 2],
+            nl0[:, 0] * dq0[:, 1] + nl0[:, 1] * dq0[:, 0],
+            nl0[:, 0] * dq0[:, 2] + nl0[:, 2] * dq0[:, 0],
+            nl0[:, 1] * dq0[:, 2] + nl0[:, 2] * dq0[:, 1],
+        )
+    )
+    cns0 = np.linalg.norm(as6_0, axis=0)
     if np.any(cns0 <= 1e-12):
         return None
-    us3_0 = as3_0 / cns0[None, :]
+    us6_0 = as6_0 / cns0[None, :]
     cnn0 = np.linalg.norm(an7_0, axis=0)
     kn0 = cnn0 > 1e-12
     if not np.any(kn0):
@@ -2054,11 +2112,15 @@ def _solve_anisotropic_scales_core(
     if len(svn0) == 0 or svn0[0] <= 1e-12:
         return None
     qn7_0 = uq0[:, svn0 > 1e-3 * svn0[0]]
-    sv_obs3_7 = np.linalg.svd(us3_0 - qn7_0 @ (qn7_0.T @ us3_0), compute_uv=False)
-    if len(sv_obs3_7) < 3 or float(sv_obs3_7[-1]) < _ANISO_SCHUR_S3_MIN_OBS:
+    sv_obs6_7 = np.linalg.svd(us6_0 - qn7_0 @ (qn7_0.T @ us6_0), compute_uv=False)
+    if (
+        len(sv_obs6_7) < 6
+        or float(sv_obs6_7[-1]) < _ANISO_SCHUR_S6_MIN_OBS
+        or float(sv_obs6_7[0] / sv_obs6_7[-1]) > _ANISO_SCHUR_MAX_COND
+    ):
         return None
 
-    def _run_stage(mode: str, basis_mat: np.ndarray, use_offset_col: bool) -> tuple[float, ...] | None:
+    def _run_stage(basis_mat: np.ndarray, use_offset_col: bool) -> tuple[float, ...] | None:
         p_w = p_init.copy()
         n_w = n_init.copy()
         a_acc = np.eye(3, dtype=np.float64)
@@ -2100,27 +2162,16 @@ def _solve_anisotropic_scales_core(
                 a_n = np.column_stack((rot_c, n_loc))
                 rhs_fit = rhs_c
 
-            if mode == "s6":
-                a_s = np.column_stack(
-                    (
-                        n_loc[:, 0] * dq_loc[:, 0],
-                        n_loc[:, 1] * dq_loc[:, 1],
-                        n_loc[:, 2] * dq_loc[:, 2],
-                        n_loc[:, 0] * dq_loc[:, 1] + n_loc[:, 1] * dq_loc[:, 0],
-                        n_loc[:, 0] * dq_loc[:, 2] + n_loc[:, 2] * dq_loc[:, 0],
-                        n_loc[:, 1] * dq_loc[:, 2] + n_loc[:, 2] * dq_loc[:, 1],
-                    )
+            a_s = np.column_stack(
+                (
+                    n_loc[:, 0] * dq_loc[:, 0],
+                    n_loc[:, 1] * dq_loc[:, 1],
+                    n_loc[:, 2] * dq_loc[:, 2],
+                    n_loc[:, 0] * dq_loc[:, 1] + n_loc[:, 1] * dq_loc[:, 0],
+                    n_loc[:, 0] * dq_loc[:, 2] + n_loc[:, 2] * dq_loc[:, 0],
+                    n_loc[:, 1] * dq_loc[:, 2] + n_loc[:, 2] * dq_loc[:, 1],
                 )
-                min_obs = _ANISO_SCHUR_S6_MIN_OBS
-            else:
-                a_s = np.column_stack(
-                    (
-                        n_loc[:, 0] * dq_loc[:, 0],
-                        n_loc[:, 1] * dq_loc[:, 1],
-                        n_loc[:, 2] * dq_loc[:, 2],
-                    )
-                )
-                min_obs = _ANISO_SCHUR_S3_MIN_OBS
+            )
 
             aws = a_s * sqrt_w[:, None]
             awn = a_n * sqrt_w[:, None]
@@ -2145,15 +2196,15 @@ def _solve_anisotropic_scales_core(
             us_proj = us - q_n @ (q_n.T @ us)
             sv_s = np.linalg.svd(us_proj, compute_uv=False)
             if (
-                len(sv_s) < us.shape[1]
-                or sv_s[-1] < min_obs
+                len(sv_s) < 6
+                or sv_s[-1] < _ANISO_SCHUR_S6_MIN_OBS
                 or float(sv_s[0] / sv_s[-1]) > _ANISO_SCHUR_MAX_COND
             ):
                 return None
 
             b_proj = bw - q_n @ (q_n.T @ bw)
             sol_s_norm, _, rank_s, _ = np.linalg.lstsq(us_proj, b_proj, rcond=1e-6)
-            if rank_s < us.shape[1] or not np.all(np.isfinite(sol_s_norm)):
+            if rank_s < 6 or not np.all(np.isfinite(sol_s_norm)):
                 return None
             sol_s = sol_s_norm / cns
 
@@ -2167,12 +2218,8 @@ def _solve_anisotropic_scales_core(
             wx, wy, wz = float(sol_n[0]), float(sol_n[1]), float(sol_n[2])
             t_loc = sol_n[3:6]
             e_skew = np.array([[0.0, -wz, wy], [wz, 0.0, -wx], [-wy, wx, 0.0]], dtype=np.float64)
-            if mode == "s6":
-                s00, s11, s22, s01, s02, s12 = (float(x) for x in sol_s)
-                e_sym = np.array([[s00, s01, s02], [s01, s11, s12], [s02, s12, s22]], dtype=np.float64)
-            else:
-                s00, s11, s22 = (float(x) for x in sol_s)
-                e_sym = np.diag([s00, s11, s22])
+            s00, s11, s22, s01, s02, s12 = (float(x) for x in sol_s)
+            e_sym = np.array([[s00, s01, s02], [s01, s11, s12], [s02, s12, s22]], dtype=np.float64)
             e_loc = e_sym + e_skew
             e_norm = float(np.linalg.norm(e_loc))
             if e_norm > _ANISO_SCALE_MAX_STEP_NORM or float(np.linalg.norm(t_loc)) > 2.0 * max_dist_mm:
@@ -2227,28 +2274,14 @@ def _solve_anisotropic_scales_core(
             return None
         return tuple(sorted(float(v) for v in sv_a))
 
-    # Stage 1: 13-DoF Schur-projected full 6-DoF symmetric stretch + 7-DoF rigid/offset nuisance.
-    res_s6 = _run_stage("s6", v_basis, True)
+    # Stage 1: 13-DoF Schur-projected full 6-DoF symmetric stretch+shear + 7-DoF rigid/offset nuisance.
+    res_s6 = _run_stage(v_basis, True)
     if res_s6 is not None:
         return res_s6
 
-    # Stage 2: 10-DoF Schur-projected 3-axis stretch (checked in both canonical PCA and 45-deg rotated XY PCA).
-    cs45 = math.sqrt(0.5)
-    r45 = np.array([[cs45, -cs45, 0.0], [cs45, cs45, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    v_basis_45 = v_basis @ r45
-    cands_10 = [
-        r for r in (_run_stage("s3", v_basis, True), _run_stage("s3", v_basis_45, True)) if r is not None
-    ]
-    if cands_10:
-        return max(cands_10, key=lambda tup: max(max(s, 1.0 / s) - 1.0 for s in tup))
-
-    # Stage 3: 9-DoF rigid + 3-axis stretch (only reachable after passing sv_obs3_7 non-sphere check).
-    cands_9 = [
-        r for r in (_run_stage("s3", v_basis, False), _run_stage("s3", v_basis_45, False)) if r is not None
-    ]
-    if cands_9:
-        return max(cands_9, key=lambda tup: max(max(s, 1.0 / s) - 1.0 for s in tup))
-    return None
+    # Stage 2: 12-DoF full 6-DoF symmetric stretch+shear + 6-DoF rigid nuisance
+    # (only reachable after passing sv_obs6_7 7-DoF observability guard; never drops XZ/YZ shear).
+    return _run_stage(v_basis, False)
 
 
 def _estimate_surface_anisotropic_scales(
@@ -2260,6 +2293,7 @@ def _estimate_surface_anisotropic_scales(
     normal_sign: float,
     *,
     min_spread_ratio: float,
+    max_trust_rms_mm: float = _SURFACE_SCALE_TRUST_MAX_RMS_MM,
 ) -> tuple[float, ...] | None:
     """Ước lượng đủ 3 hệ số co giãn chính (``d_cbct / d_ios``) không bịa ``1.0`` cho trục mỏng."""
     if len(pts_final) < _SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < _SURFACE_SCALE_MIN_INLIERS:
@@ -2291,7 +2325,7 @@ def _estimate_surface_anisotropic_scales(
         _one_way_inliers,
         min_spread_ratio=min_spread_ratio,
         max_dist_mm=_SURFACE_SCALE_MAX_DIST_MM,
-        max_trust_rms_mm=_SURFACE_SCALE_TRUST_MAX_RMS_MM,
+        max_trust_rms_mm=max_trust_rms_mm,
     )
 
 
@@ -2992,6 +3026,10 @@ def register_ios_to_cbct(
         isotropic_scale = estimated_scale
 
     if icp_tree is not None:
+        aniso_max_trust_rms = max(
+            _SURFACE_SCALE_TRUST_MAX_RMS_MM,
+            min(float(config.max_surface_rms_mm), _SURFACE_SCALE_MAX_TRUST_RMS_MM),
+        )
         aniso_scales = _estimate_surface_anisotropic_scales(
             ios_pts_final,
             ios_normals_final,
@@ -3000,19 +3038,19 @@ def register_ios_to_cbct(
             icp_tree,
             normal_sign,
             min_spread_ratio=float(config.min_landmark_spread_ratio),
+            max_trust_rms_mm=aniso_max_trust_rms,
         )
         if aniso_scales is not None:
             aniso_scale_observable = True
             aniso_scale_min = float(min(aniso_scales))
             aniso_scale_max = float(max(aniso_scales))
-            worst_aniso = max(aniso_scales, key=lambda s: max(s, 1.0 / s) - 1.0)
-            aniso_scale_dev = max(worst_aniso, 1.0 / worst_aniso) - 1.0
+            worst_aniso, aniso_scale_dev = _worst_anisotropic_scale(aniso_scales)
             iso_dev = (
                 (max(estimated_scale, 1.0 / estimated_scale) - 1.0)
                 if (estimated_scale is not None and estimated_scale > 0.0)
                 else -1.0
             )
-            if aniso_scale_dev > iso_dev:
+            if aniso_scale_dev > iso_dev + _ANISO_RECIPROCAL_TIE_TOL:
                 estimated_scale = worst_aniso
 
     # Bước 5: Đo drift landmark và TRE trên eval_landmarks_* (chỉ sau khi T_total đã khóa cứng)

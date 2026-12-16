@@ -1946,7 +1946,7 @@ def _estimate_anisotropic_scales_mutual(
     max_dist_mm: float,
     max_trust_rms_mm: float,
 ) -> Optional[Tuple[float, ...]]:
-    """Estimate all 3 principal anisotropic stretch factors on mutually consistent inliers (no 1.0 fabrication)."""
+    """Estimate all 3 principal anisotropic stretch/shear factors on mutually consistent inliers (full 6-DoF Schur, no 1.0 fabrication)."""
     if len(pts_final) < reg._SURFACE_SCALE_MIN_INLIERS or len(dst_pts) < reg._SURFACE_SCALE_MIN_INLIERS:
         return None
 
@@ -2198,10 +2198,9 @@ def _estimate_auto_surface_scale(
     info["anisotropic_scale_max"] = float(max(aniso_scales))
 
     est_scale: Optional[float] = float(s_acc) if iso_ok else None
-    worst_aniso = max(aniso_scales, key=lambda s: max(s, 1.0 / s) - 1.0)
-    aniso_dev = max(worst_aniso, 1.0 / worst_aniso) - 1.0
+    worst_aniso, aniso_dev = reg._worst_anisotropic_scale(aniso_scales)
     iso_dev = (max(est_scale, 1.0 / est_scale) - 1.0) if est_scale is not None else -1.0
-    if aniso_dev > iso_dev:
+    if aniso_dev > iso_dev + reg._ANISO_RECIPROCAL_TIE_TOL:
         est_scale = float(worst_aniso)
 
     assert est_scale is not None and est_scale > 0.0

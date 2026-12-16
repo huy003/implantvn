@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import sys
 import warnings
+from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
@@ -31,13 +33,23 @@ import pytest
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
-from ivn import frames, mesh_selfint, reg, reg_auto
-from ivn.occlusal_clearance_qc import (
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SLICER_PKG_DIR = REPO_ROOT / "slicer" / "ImplantVN"
+if str(SLICER_PKG_DIR) not in sys.path:
+    sys.path.insert(0, str(SLICER_PKG_DIR))
+
+from ivn import frames, mesh_selfint, reg, reg_auto  # noqa: E402
+from ivn.occlusal_clearance_qc import (  # noqa: E402
+    InterArchRestorativeSpaceQC,
     RestorativeSpaceSiteSpec,
     evaluate_inter_arch_restorative_space_qc,
 )
-from ivn.reg_metrics import SurfaceMetricsError, surface_distance_stats
-from ivn.reg_stability import StabilityConfig
+from ivn.reg_metrics import SurfaceMetricsError, surface_distance_stats  # noqa: E402
+from ivn.reg_stability import StabilityConfig  # noqa: E402
+from ImplantVNLib.logic.occlusal_clearance_step import (  # noqa: E402
+    OcclusalClearanceStepError,
+    inter_arch_restorative_space_diagnostics,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -588,18 +600,22 @@ def test_p1_1_occlusal_clearance_se3_1000mm_zero_boundary_flips_and_1e6_fail_clo
         qc_h6 = evaluate_inter_arch_restorative_space_qc((rot @ v_h6.T).T + t_shift, f_h6, spec_t)
         if not qc_h6.passed or qc_h6.status != "PASS":
             flips_h6 += 1
+        assert inter_arch_restorative_space_diagnostics([qc_h6], case_tag="IMP-46")["overall_status"] == "PASS"
 
         qc_h15 = evaluate_inter_arch_restorative_space_qc((rot @ v_h15.T).T + t_shift, f_h15, spec_t)
         if not qc_h15.passed or qc_h15.status != "PASS":
             flips_h15 += 1
+        assert inter_arch_restorative_space_diagnostics([qc_h15], case_tag="IMP-46")["overall_status"] == "PASS"
 
         qc_t15 = evaluate_inter_arch_restorative_space_qc((rot @ v_t15.T).T + t_shift, f_t15, spec_t)
         if not qc_t15.passed or qc_t15.status != "PASS":
             flips_t15 += 1
+        assert inter_arch_restorative_space_diagnostics([qc_t15], case_tag="IMP-46")["overall_status"] == "PASS"
 
         qc_h0 = evaluate_inter_arch_restorative_space_qc((rot @ v_h0.T).T + t_shift, f_h0, spec_0_t)
         if not qc_h0.passed or "OPPOSING_CONTACT_INTERFERENCE" in qc_h0.failure_reasons:
             flips_h0 += 1
+        assert inter_arch_restorative_space_diagnostics([qc_h0], case_tag="IMP-46")["overall_status"] == "PASS"
 
     assert flips_h6 == 0
     assert flips_h15 == 0
@@ -698,3 +714,461 @@ def test_p3_1_mesh_selfint_1e155_zero_runtime_warnings_and_2000_exact_fraction_p
             cop_mismatches += 1
     assert cop_mismatches == 0
     assert len(cop_idx) >= 200
+
+
+# ===========================================================================
+# 6. AUDIT_V2172 P0-1: Thin chiral arches XZ/YZ out-of-plane shear & fail-closed
+# ===========================================================================
+
+def test_audit_v2172_p0_1_thin_chiral_arches_out_of_plane_xz_yz_shear_and_fail_closed() -> None:
+    """Close AUDIT_V2172 P0-1: 66.7x50x3.0, 50x35.4x2.2, 24.5x35.4x2.0, and 50x42x1.0 mm XZ/YZ shear."""
+    v_t, f_t, _ = _make_high_cond13_tubular_arch()
+    vt66 = v_t.copy()
+    vt66[:, 0] *= 65.0 / 50.0
+    vt66[:, 1] *= 50.0 / 35.4
+    vt66[:, 2] *= 3.0 / 4.8
+    vt66[:, 0] *= np.where(
+        (vt66[:, 0] > 10.0) & (vt66[:, 1] > 0.0),
+        1.0 + 0.06 * ((vt66[:, 0] - 10.0) / 25.0),
+        1.0,
+    )
+    nt66 = reg._compute_vertex_normals(vt66, f_t)
+    nt66 /= np.maximum(np.linalg.norm(nt66, axis=1, keepdims=True), 1e-12)
+
+    cfg, gates, stab = _auto_configs(max_scale_deviation=0.05)
+    lm_i = np.linspace(10, len(vt66) - 11, 6, dtype=int)
+    ev_i = np.linspace(55, len(vt66) - 56, 4, dtype=int)
+    cg66 = vt66.mean(axis=0)
+
+    # 1) Exact AUDIT_V2172 deterministic repro (20% XZ shear) + 15%/20% XZ & YZ shears on 66.7x50x3.0 mm arch:
+    for tag, m_mat, exp_dev in (
+        ("shear_xz_0.15", np.array([[1.0, 0.0, 0.15], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), 0.077809),
+        ("shear_xz_0.20", np.array([[1.0, 0.0, 0.20], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]), 0.104988),
+        ("shear_yz_0.15", np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.15], [0.0, 0.0, 1.0]]), 0.077809),
+        ("shear_yz_0.20", np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.20], [0.0, 0.0, 1.0]]), 0.104988),
+    ):
+        src = cg66 + (vt66 - cg66) @ m_mat.T
+        res = reg.register_ios_to_cbct(
+            src,
+            f_t,
+            (vt66, f_t),
+            fit_landmarks_ios=src[lm_i],
+            fit_landmarks_cbct=vt66[lm_i],
+            eval_landmarks_ios=src[ev_i],
+            eval_landmarks_cbct=vt66[ev_i],
+            reference_tooth_count=14,
+            config=gates,
+        )
+        assert res.gate.passed is False, f"{tag} bypassed register_ios_to_cbct!"
+        assert "scale_deviation" in res.gate.failed_gates
+        assert res.gate.metrics["anisotropic_scale_deviation"] == pytest.approx(exp_dev, abs=2e-3)
+        frames.assert_rigid(res.transform_ios_to_cbct, tol=1e-9)
+
+        prop = reg_auto.propose_ios_to_cbct(src, f_t, vt66, nt66, config=cfg, gates=gates, stability=stab)
+        assert prop.status == reg_auto.STATUS_UNKNOWN, f"{tag} bypassed propose_ios_to_cbct!"
+        assert prop.transform_ios_to_cbct is None
+        assert any("scale_deviation" in r for r in prop.reasons), prop.reasons
+        assert prop.metrics["scale_deviation"] == pytest.approx(exp_dev, abs=2e-3)
+
+    # Controls 1.00x and 1.002x on 66.7x50x3.0 mm arch MUST PASS register_ios_to_cbct & auto scale gate!
+    cfg_tight, gates_tight, stab_tight = _auto_configs(max_scale_deviation=0.005)
+    tree66 = cKDTree(vt66)
+    for sf in (1.0, 1.002):
+        src_ok = cg66 + (vt66 - cg66) * sf
+        res_ok = reg.register_ios_to_cbct(
+            src_ok,
+            f_t,
+            (vt66, f_t),
+            fit_landmarks_ios=src_ok[lm_i],
+            fit_landmarks_cbct=vt66[lm_i],
+            eval_landmarks_ios=src_ok[ev_i],
+            eval_landmarks_cbct=vt66[ev_i],
+            reference_tooth_count=14,
+            config=gates_tight,
+        )
+        assert res_ok.gate.passed is True, res_ok.gate.failed_gates
+        info_ok = reg_auto._estimate_auto_surface_scale(
+            src_ok, nt66, vt66, nt66, tree66, 1.0, gates=gates_tight
+        )
+        assert info_ok["scale_observable"] is True and info_ok["scale_deviation"] <= 0.005
+    prop_u66 = reg_auto.propose_ios_to_cbct(
+        vt66, f_t, vt66, nt66, config=cfg_tight, gates=gates_tight, stability=stab_tight
+    )
+    assert prop_u66.status == reg_auto.STATUS_ESTIMATED, prop_u66.reasons
+
+    # 2) 50.0x35.4x2.2 mm tubular arch, 24.5x35.4x2.0 mm single quadrant, and 50.0x42.0x1.0 mm crown arch:
+    vt22 = v_t * np.array([1.0, 1.0, 2.2 / 4.8], dtype=np.float64)
+    nt22 = reg._compute_vertex_normals(vt22, f_t)
+    nt22 /= np.maximum(np.linalg.norm(nt22, axis=1, keepdims=True), 1e-12)
+
+    qm = v_t[:, 0] > 0.0
+    remap = np.full(len(v_t), -1, dtype=np.int64)
+    qi = np.flatnonzero(qm)
+    remap[qi] = np.arange(len(qi), dtype=np.int64)
+    vq20 = v_t[qi] * np.array([1.0, 1.0, 2.0 / 4.8], dtype=np.float64)
+    fq20 = remap[f_t[qm[f_t].all(axis=1)]]
+    nq20 = reg._compute_vertex_normals(vq20, fq20)
+    nq20 /= np.maximum(np.linalg.norm(nq20, axis=1, keepdims=True), 1e-12)
+
+    v_c, f_c, _ = _make_chiral_50x42x48_crown_arch()
+    vc10 = v_c * np.array([1.0, 1.0, 1.0 / 4.8], dtype=np.float64)
+    nc10 = reg._compute_vertex_normals(vc10, f_c)
+    nc10 /= np.maximum(np.linalg.norm(nc10, axis=1, keepdims=True), 1e-12)
+
+    r_y45 = Rotation.from_euler("y", 45.0, degrees=True).as_matrix()
+    r_x45 = Rotation.from_euler("x", 45.0, degrees=True).as_matrix()
+
+    for aname, va, fa, na in (
+        ("torus_50x35.4x2.2", vt22, f_t, nt22),
+        ("tquad_24.5x35.4x2.0", vq20, fq20, nq20),
+        ("crown_50x42x1.0", vc10, f_c, nc10),
+    ):
+        cga = va.mean(axis=0)
+        lma = np.linspace(10, len(va) - 11, 6, dtype=int)
+        eva = np.linspace(min(40, len(va) // 5), len(va) - min(41, len(va) // 5), 4, dtype=int)
+        tree_a = cKDTree(va)
+        for sname, m_mat in (
+            ("shear_xz_0.12", np.array([[1.0, 0.0, 0.12], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])),
+            ("shear_xz_0.25", np.array([[1.0, 0.0, 0.25], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])),
+            ("shear_yz_0.15", np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.15], [0.0, 0.0, 1.0]])),
+            ("sym_xz45_1.10", r_y45 @ np.diag([1.10, 1.0, 1.0 / 1.10]) @ r_y45.T),
+            ("sym_xz45_1.15", r_y45 @ np.diag([1.15, 1.0, 1.0 / 1.15]) @ r_y45.T),
+            ("sym_yz45_1.12", r_x45 @ np.diag([1.0, 1.12, 1.0 / 1.12]) @ r_x45.T),
+        ):
+            src = cga + (va - cga) @ m_mat.T
+            res = reg.register_ios_to_cbct(
+                src,
+                fa,
+                (va, fa),
+                fit_landmarks_ios=src[lma],
+                fit_landmarks_cbct=va[lma],
+                eval_landmarks_ios=src[eva],
+                eval_landmarks_cbct=va[eva],
+                reference_tooth_count=14,
+                config=gates,
+            )
+            assert res.gate.passed is False, f"{aname}/{sname} falsely passed register_ios_to_cbct!"
+            assert "scale_deviation" in res.gate.failed_gates
+
+            sn = reg._compute_vertex_normals(src, fa)
+            sn /= np.maximum(np.linalg.norm(sn, axis=1, keepdims=True), 1e-12)
+            t_icp, *_ = reg._icp_single_sign(src, sn, va, na, tree_a, 1.0)
+            info = reg_auto._estimate_auto_surface_scale(
+                src @ t_icp[:3, :3].T + t_icp[:3, 3], sn @ t_icp[:3, :3].T, va, na, tree_a, 1.0, gates=gates
+            )
+            assert (not info["scale_observable"]) or (info["scale_deviation"] > 0.05), (aname, sname, info)
+
+    # Full propose_ios_to_cbct check on crown_50x42x1.0 for sym_xz45_1.15 (rejected) and 1.00x control (ESTIMATED):
+    cg10 = vc10.mean(axis=0)
+    src_sym15 = cg10 + (vc10 - cg10) @ (r_y45 @ np.diag([1.15, 1.0, 1.0 / 1.15]) @ r_y45.T).T
+    prop_sym15 = reg_auto.propose_ios_to_cbct(src_sym15, f_c, vc10, nc10, config=cfg, gates=gates, stability=stab)
+    assert prop_sym15.status == reg_auto.STATUS_UNKNOWN
+    assert any("scale_deviation" in r for r in prop_sym15.reasons), prop_sym15.reasons
+    prop_c10_ok = reg_auto.propose_ios_to_cbct(vc10, f_c, vc10, nc10, config=cfg, gates=gates, stability=stab)
+    assert prop_c10_ok.status == reg_auto.STATUS_ESTIMATED, prop_c10_ok.reasons
+
+    # 3) Ultra-thin 50x42x0.7 mm arch where out-of-plane shear is unobservable MUST fail closed (never s3 fallback)!
+    vc07 = v_c * np.array([1.0, 1.0, 0.7 / 4.8], dtype=np.float64)
+    nc07 = reg._compute_vertex_normals(vc07, f_c)
+    nc07 /= np.maximum(np.linalg.norm(nc07, axis=1, keepdims=True), 1e-12)
+    lm07 = np.linspace(10, len(vc07) - 11, 6, dtype=int)
+    res07 = reg.register_ios_to_cbct(
+        vc07,
+        f_c,
+        (vc07, f_c),
+        fit_landmarks_ios=vc07[lm07],
+        fit_landmarks_cbct=vc07[lm07],
+        reference_tooth_count=14,
+        config=gates,
+    )
+    assert res07.gate.passed is False and "scale_deviation" in res07.gate.failed_gates
+    assert res07.gate.metrics["anisotropic_scale_observable"] is False
+    info07 = reg_auto._estimate_auto_surface_scale(vc07, nc07, vc07, nc07, cKDTree(vc07), 1.0, gates=gates)
+    assert info07["scale_observable"] is False
+    assert info07["scale_reason"] == "anisotropic_scale_unobservable"
+
+
+# ===========================================================================
+# 7. AUDIT_V2172 P1-1 & P3-1: Slicer occlusal_clearance_step 50x SE(3) parity & broadphase probe_h
+# ===========================================================================
+
+def test_audit_v2172_p1_1_and_p3_1_slicer_step_50x_se3_parity_and_broadphase_probe_h(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close AUDIT_V2172 P1-1 & P3-1: 50/50 SE(3) 1000 mm & 1e5 mm PASS parity + 1e-6 / 5e5+1e-4 fail-closed."""
+    # 1) Exact AUDIT_V2172 deterministic repro:
+    rot0 = Rotation.from_euler("xyz", [23.0, -41.0, 79.0], degrees=True).as_matrix()
+    t_sh0 = np.array([600.0, -480.0, 640.0], dtype=np.float64)
+    v6, f6 = _make_flat_plane_mesh(6.0)
+    spec0 = RestorativeSpaceSiteSpec(
+        site_id="IMP-46",
+        platform_lps=tuple(float(x) for x in t_sh0),
+        occlusal_axis_lps=tuple(float(x) for x in (rot0 @ np.array([0.0, 0.0, 1.0]))),
+        prosthetic_cylinder_radius_mm=4.0,
+        min_restorative_space_mm=6.0,
+        max_restorative_space_mm=15.0,
+        max_opposing_plane_tilt_deg=15.0,
+        probe_max_height_mm=25.0,
+    )
+    qc0 = evaluate_inter_arch_restorative_space_qc((rot0 @ v6.T).T + t_sh0, f6, spec0)
+    assert qc0.status == "PASS" and qc0.passed is True
+    diag0 = inter_arch_restorative_space_diagnostics([qc0], case_tag="AUDIT")
+    assert diag0["overall_status"] == "PASS" and diag0["passed"] is True
+
+    # 2) 50/50 random SE(3) 1000 mm trials across ALL 5 exact boundaries + 50/50 SE(3) 1e5 mm at h == probe_h == 25.0:
+    base_spec = dataclasses.replace(spec0, platform_lps=(0.0, 0.0, 0.0), occlusal_axis_lps=(0.0, 0.0, 1.0))
+    zero_spec = dataclasses.replace(base_spec, min_restorative_space_mm=0.0)
+    probe25_spec = dataclasses.replace(base_spec, max_restorative_space_mm=25.0, probe_max_height_mm=25.0)
+    v_h15, f_h15 = _make_flat_plane_mesh(15.0)
+    v_t15, f_t15 = _make_flat_plane_mesh(10.0, tilt_deg=15.0)
+    v_h0, f_h0 = _make_flat_plane_mesh(0.0)
+    v_h25, f_h25 = _make_flat_plane_mesh(25.0)
+
+    rng = np.random.default_rng(20261217)
+    for trial in range(50):
+        rot = _random_so3(5000 + trial)
+        raw_dir = rng.uniform(-1.0, 1.0, size=3)
+        unit_dir = raw_dir / np.linalg.norm(raw_dir)
+
+        for shift_mm, only_probe25 in ((1000.0, False), (1.0e5, True)):
+            t_sh = unit_dir * shift_mm
+            plat_t = tuple(float(x) for x in t_sh)
+            occ_t = tuple(float(x) for x in (rot @ np.array([0.0, 0.0, 1.0])))
+
+            sp25 = dataclasses.replace(probe25_spec, platform_lps=plat_t, occlusal_axis_lps=occ_t)
+            qc25 = evaluate_inter_arch_restorative_space_qc((rot @ v_h25.T).T + t_sh, f_h25, sp25)
+            assert qc25.passed is True and qc25.status == "PASS" and qc25.n_opposing_triangles_in_cylinder == 2
+            d25 = inter_arch_restorative_space_diagnostics([qc25], case_tag="AUDIT")
+            assert d25["overall_status"] == "PASS" and d25["passed"] is True
+            if only_probe25:
+                continue
+
+            sp_t = dataclasses.replace(base_spec, platform_lps=plat_t, occlusal_axis_lps=occ_t)
+            sp_0 = dataclasses.replace(zero_spec, platform_lps=plat_t, occlusal_axis_lps=occ_t)
+            for vv, ff, sp in ((v6, f6, sp_t), (v_h15, f_h15, sp_t), (v_t15, f_t15, sp_t), (v_h0, f_h0, sp_0)):
+                qc = evaluate_inter_arch_restorative_space_qc((rot @ vv.T).T + t_sh, ff, sp)
+                assert qc.passed is True and qc.status == "PASS"
+                diag = inter_arch_restorative_space_diagnostics([qc], case_tag="AUDIT")
+                assert diag["overall_status"] == "PASS" and diag["passed"] is True
+
+    # 3) thr +- 1e-6 (and 5e5 + 1e-4 / 5e5 + 1e-6 near _MAX_RADIUS_MM) STILL FAIL CLOSED in BOTH modules!
+    huge_spec = dataclasses.replace(base_spec, max_restorative_space_mm=5.0e5, probe_max_height_mm=6.0e5)
+    for vv, ff, sp, exp_reason in (
+        (*_make_flat_plane_mesh(6.0 - 1e-6), base_spec, "RESTORATIVE_SPACE_INSUFFICIENT"),
+        (*_make_flat_plane_mesh(6.0 - 1e-8), base_spec, "RESTORATIVE_SPACE_INSUFFICIENT"),
+        (*_make_flat_plane_mesh(15.0 + 1e-6), base_spec, "RESTORATIVE_SPACE_EXCESSIVE"),
+        (*_make_flat_plane_mesh(10.0, tilt_deg=15.0 + 1e-6), base_spec, "OPPOSING_PLANE_TILT_EXCEEDED"),
+        (*_make_flat_plane_mesh(-1e-6), zero_spec, "OPPOSING_CONTACT_INTERFERENCE"),
+        (*_make_flat_plane_mesh(5.0e5 + 1e-6), huge_spec, "RESTORATIVE_SPACE_EXCESSIVE"),
+        (*_make_flat_plane_mesh(5.0e5 + 1e-4), huge_spec, "RESTORATIVE_SPACE_EXCESSIVE"),
+    ):
+        qc_bad = evaluate_inter_arch_restorative_space_qc(vv, ff, sp)
+        assert qc_bad.passed is False and qc_bad.status == "FAIL"
+        assert exp_reason in qc_bad.failure_reasons
+        diag_bad = inter_arch_restorative_space_diagnostics([qc_bad], case_tag="AUDIT")
+        assert diag_bad["overall_status"] == "FAIL" and exp_reason in diag_bad["blocking_reasons"]
+
+    # Forged PASS at 6.0 - 1e-6 is still blocked by Slicer step even when validate() is monkeypatched!
+    qc_low = evaluate_inter_arch_restorative_space_qc(*_make_flat_plane_mesh(6.0 - 1e-6), base_spec)
+    forged = object.__new__(InterArchRestorativeSpaceQC)
+    forged.__dict__.update(qc_low.__dict__)
+    forged.__dict__["status"] = "PASS"
+    forged.__dict__["passed"] = True
+    forged.__dict__["failure_reasons"] = ()
+    monkeypatch.setattr(InterArchRestorativeSpaceQC, "validate", lambda self: None)
+    with pytest.raises(OcclusalClearanceStepError):
+        inter_arch_restorative_space_diagnostics([forged], case_tag="AUDIT")
+
+
+# ===========================================================================
+# 8. AUDIT_V2172 P2-1: Ragged lists and nested MaskedArray rows in _validate_supplied_pose
+# ===========================================================================
+
+def test_audit_v2172_p2_1_ragged_lists_and_nested_masked_arrays_raise_registration_error() -> None:
+    """Close AUDIT_V2172 P2-1: ragged sequences, nested MaskedArray rows/scalars, and cyclic lists fail closed."""
+    verts, faces, _ = _make_chiral_50x42x48_crown_arch()
+    lms = verts[[15, 250, 550, 850, 1150, 1450]]
+    cfg = reg.RegistrationConfig(0.5, 0.5, 0.4, 2.5, 4, 0.1, 0.05, 4)
+
+    cyclic: List[object] = []
+    cyclic.append(cyclic)
+
+    obj_masked = np.empty((4, 4), dtype=object)
+    obj_masked[:] = np.eye(4, dtype=np.float64)
+    obj_masked[0, 3] = np.ma.array(0.0, mask=True)
+
+    bad_poses: List[object] = [
+        [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        [
+            np.ma.array([1.0, 0.0, 0.0, 0.0], mask=[False, False, False, True]),
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        [
+            np.ma.array([1.0, 0.0, 0.0, 0.0], mask=[False, False, False, False]),
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        [[1.0, 0.0, 0.0, np.ma.masked], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        obj_masked,
+        cyclic,
+    ]
+
+    for bad_p in bad_poses:
+        with pytest.raises(reg.RegistrationError):
+            reg._validate_supplied_pose(bad_p, "T")
+        with pytest.raises(reg.RegistrationError):
+            reg.register_ios_to_cbct(
+                verts,
+                faces,
+                (verts, faces),
+                fit_landmarks_ios=lms,
+                fit_landmarks_cbct=lms,
+                reference_tooth_count=14,
+                config=cfg,
+                fixed_transform_ios_to_cbct=bad_p,  # type: ignore[arg-type]
+            )
+        with pytest.raises(reg.RegistrationError):
+            reg.register_ios_to_cbct(
+                verts,
+                faces,
+                (verts, faces),
+                fit_landmarks_ios=lms,
+                fit_landmarks_cbct=lms,
+                reference_tooth_count=14,
+                config=cfg,
+                initial_transform_ios_to_cbct=bad_p,  # type: ignore[arg-type]
+            )
+
+
+# ===========================================================================
+# 9. AUDIT_V2172 P2-2: TriangleBVH.intersections 1e-320..1e308 zero warnings & 0/400 failures
+# ===========================================================================
+
+def test_audit_v2172_p2_2_triangle_bvh_intersections_sweep_1e_minus_320_to_1e308_zero_warnings() -> None:
+    """Close AUDIT_V2172 P2-2: slab overflow & subnormal denom across 1e-320..1e308 emit 0 warnings & 0 failures."""
+    v_u = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    f_u = np.array([[0, 1, 2]], dtype=np.int64)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        # 1) Exact AUDIT_V2172 repro 1: slab divide overflow on valid finite t = 1.0 hit
+        ids1, t1 = mesh_selfint.TriangleBVH(v_u * 1e100, f_u).intersections(
+            np.array([0.2e100, 0.2e100, -1.0e100]), np.array([1.0e-250, 0.0, 1.0e100]), mode="ray"
+        )
+        assert ids1.tolist() == [0] and t1[0] == pytest.approx(1.0, rel=1e-12)
+
+        # 2) Exact AUDIT_V2172 repro 2: denom underflow at d_z = 1e-154 on valid finite t = 1e154 hit
+        ids2, t2 = mesh_selfint.TriangleBVH(v_u, f_u).intersections(
+            np.array([0.2, 0.2, -1.0]), np.array([0.0, 0.0, 1.0e-154]), mode="ray"
+        )
+        assert ids2.tolist() == [0] and t2[0] == pytest.approx(1.0e154, rel=1e-12)
+
+        # 3) Extreme 1e308 slab difference overflow (0.9e308 - (-1e308)) on valid finite t = 1.9 hit
+        v_big = np.array(
+            [[0.9e308, 0.0, 0.9e308], [1.0e308, 0.0, 0.9e308], [0.9e308, 1.0e308, 0.9e308]],
+            dtype=np.float64,
+        )
+        ids3, t3 = mesh_selfint.TriangleBVH(v_big, f_u).intersections(
+            np.array([-1.0e308, 0.05e308, -1.0e308]), np.array([1.0e308, 0.0, 1.0e308]), mode="ray"
+        )
+        assert ids3.tolist() == [0] and t3[0] == pytest.approx(1.9, rel=1e-12)
+
+        # 4) 450+ sweep across 1e-320..1e308 covering 1e-154..1e-158, subnormal denom 1e-108,
+        # subnormal geometry 1e-320..1e-200, giant geometry 1e155..1e308, and ray/line/segment modes!
+        bvh_u = mesh_selfint.TriangleBVH(v_u, f_u)
+        n_trials = 0
+        failures = 0
+
+        # 4a) 220 direction-scale trials across 1e-305..1e305 (including dense cluster at 1e-158..1e-105)
+        dir_exps = np.concatenate([
+            np.linspace(-305.0, 305.0, 120),
+            np.linspace(-158.0, -153.0, 60),
+            np.linspace(-112.0, -104.0, 40),
+        ])
+        for exp in dir_exps:
+            dz = float(10.0 ** float(exp))
+            oz = -1.0 if exp >= -300.0 else -1.0e-100
+            exp_t = -oz / dz
+            if dz == 0.0 or not math.isfinite(dz) or not math.isfinite(exp_t):
+                continue
+            n_trials += 1
+            ids_s, t_s = bvh_u.intersections(np.array([0.2, 0.2, oz]), np.array([0.0, 0.0, dz]), mode="ray")
+            if ids_s.tolist() != [0] or not math.isclose(float(t_s[0]), exp_t, rel_tol=1e-12):
+                failures += 1
+
+        # 4b) 200 geometry+ray scale sweep across 1e-320..1e308 (both hits & misses across ray/line/segment)
+        geom_exps = np.linspace(-320.0, 307.5, 200)
+        for k, g_exp in enumerate(geom_exps):
+            sc = float(10.0 ** float(g_exp))
+            if sc == 0.0 or not math.isfinite(sc):
+                continue
+            v_sc = v_u * sc
+            bvh_s = mesh_selfint.TriangleBVH(v_sc, f_u)
+            mode = ("ray", "line", "segment")[k % 3]
+            tmin_m = -np.inf if mode == "line" else 0.0
+            tmax_m = 1.0 if mode == "segment" else np.inf
+            o_hit = np.array([0.25 * sc, 0.25 * sc, -0.5 * sc], dtype=np.float64)
+            d_hit = np.array([0.0, 0.0, 1.0 * sc], dtype=np.float64)
+            if d_hit[2] == 0.0:
+                continue
+            exp_hit = mesh_selfint._exact_hit(v_sc, o_hit, d_hit, tmin_m, tmax_m)
+            assert exp_hit is not None
+            n_trials += 1
+            ids_h, t_h = bvh_s.intersections(o_hit, d_hit, mode=mode)
+            if ids_h.tolist() != [0] or not math.isclose(float(t_h[0]), exp_hit, rel_tol=1e-12):
+                failures += 1
+            o_miss = np.array([0.8 * sc, 0.8 * sc, -0.5 * sc], dtype=np.float64)
+            n_trials += 1
+            ids_m, _ = bvh_s.intersections(o_miss, d_hit, mode=mode)
+            if ids_m.size != 0:
+                failures += 1
+
+    runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warns == [], [str(w.message) for w in runtime_warns]
+    assert n_trials >= 400
+    assert failures == 0
+
+
+# ===========================================================================
+# 10. AUDIT_V2172 P3-2: Deterministic reciprocal det(S)=1 tie-break under SE(3) 1000 mm
+# ===========================================================================
+
+def test_audit_v2172_p3_2_reciprocal_det1_tie_break_strict_se3_invariance() -> None:
+    """Close AUDIT_V2172 P3-2: equal reciprocal stretches (s vs 1/s) never flip estimated_scale under SE(3)."""
+    v_t, f_t, n_t = _make_high_cond13_tubular_arch()
+    cg = v_t.mean(axis=0)
+    src = cg + (v_t - cg) @ np.diag([1.08, 1.0 / 1.08, 1.0]).T
+    sn = reg._compute_vertex_normals(src, f_t)
+    sn /= np.maximum(np.linalg.norm(sn, axis=1, keepdims=True), 1e-12)
+    gates = reg.RegistrationConfig(0.5, 0.5, 0.4, 2.5, 4, 0.1, 0.05, 4)
+
+    ref_auto = reg_auto._estimate_auto_surface_scale(src, sn, v_t, n_t, cKDTree(v_t), 1.0, gates=gates)
+    assert ref_auto["estimated_scale"] == pytest.approx(1.08, abs=1e-9)
+
+    rng = np.random.default_rng(17299)
+    for trial in range(20):
+        rot = _random_so3(7000 + trial)
+        raw_d = rng.normal(size=3)
+        sh = (raw_d / np.linalg.norm(raw_d)) * 1000.0
+        vt_s = v_t @ rot.T + sh
+        nt_s = n_t @ rot.T
+        tree_s = cKDTree(vt_s)
+        src_s = src @ rot.T + sh
+        sn_s = sn @ rot.T
+
+        info_s = reg_auto._estimate_auto_surface_scale(src_s, sn_s, vt_s, nt_s, tree_s, 1.0, gates=gates)
+        assert info_s["scale_observable"] is True
+        assert info_s["estimated_scale"] == pytest.approx(1.08, abs=1e-9)
+        assert info_s["scale_deviation"] == pytest.approx(0.08, abs=1e-9)
+
+        aniso_s = reg._estimate_surface_anisotropic_scales(
+            src_s, sn_s, vt_s, nt_s, tree_s, 1.0, min_spread_ratio=0.1
+        )
+        assert aniso_s is not None
+        ws_s, dev_s = reg._worst_anisotropic_scale(aniso_s)
+        assert ws_s == pytest.approx(1.08, abs=1e-9)
+        assert dev_s == pytest.approx(0.08, abs=1e-9)
