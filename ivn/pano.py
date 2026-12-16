@@ -79,6 +79,7 @@ Core geometric, anatomical-chirality, and clinical-safety invariants (aligned wi
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 import math
 from typing import Any, Sequence
 
@@ -707,6 +708,8 @@ def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> Arch
         raise PanoError(
             "arch: curve orientation must run Patient Right (-X) to Patient Left (+X)"
         )
+    if _has_nonadjacent_2d_segment_intersection(pts[:, :2]):
+        raise PanoError("arch: self-intersecting axial sample polyline")
     return arch
 
 
@@ -1139,50 +1142,148 @@ def compare_arch_control(volume: Volume, control_points_lps) -> dict:
     return dict(report, median_lps=point.tolist(), median_to_manual_mm=math.dist(point, points[mid]))
 
 
-def _cross2d(a: np.ndarray, b: np.ndarray) -> float:
-    return float(a[0] * b[1] - a[1] * b[0])
+def _orient2d_sign(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> int:
+    """Exact sign (``-1``, ``0``, ``+1``) of 2D determinant ``(b - a) x (c - a)``."""
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    cx, cy = float(c[0]), float(c[1])
+    p_left = (bx - ax) * (cy - ay)
+    p_right = (by - ay) * (cx - ax)
+    det = p_left - p_right
+    err_bound = 1e-12 * (abs(p_left) + abs(p_right))
+    if det > err_bound:
+        return 1
+    if det < -err_bound:
+        return -1
+    fax, fay = Fraction(ax), Fraction(ay)
+    exact = (Fraction(bx) - fax) * (Fraction(cy) - fay) - (Fraction(by) - fay) * (Fraction(cx) - fax)
+    return 1 if exact > 0 else (-1 if exact < 0 else 0)
 
 
-def _on_segment_2d(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> bool:
+def _point_on_segment_exact_2d(p: np.ndarray, q: np.ndarray, r: np.ndarray) -> bool:
+    """Return ``True`` if collinear point ``q`` lies on closed segment ``[p, r]``."""
+    px, py = float(p[0]), float(p[1])
+    qx, qy = float(q[0]), float(q[1])
+    rx, ry = float(r[0]), float(r[1])
     return (
-        min(float(p[0]), float(r[0])) - _GEOM_EPS <= float(q[0]) <= max(float(p[0]), float(r[0])) + _GEOM_EPS
-        and min(float(p[1]), float(r[1])) - _GEOM_EPS <= float(q[1]) <= max(float(p[1]), float(r[1])) + _GEOM_EPS
+        min(px, rx) <= qx <= max(px, rx)
+        and min(py, ry) <= qy <= max(py, ry)
     )
+
+
+def _point_to_segment_dist2_2d(q: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """Return ``SO(2)``-invariant squared Euclidean distance from 2D point ``q`` to ``[a, b]``."""
+    abx = float(b[0]) - float(a[0])
+    aby = float(b[1]) - float(a[1])
+    ab2 = abx * abx + aby * aby
+    aqx = float(q[0]) - float(a[0])
+    aqy = float(q[1]) - float(a[1])
+    if ab2 <= 0.0:
+        return aqx * aqx + aqy * aqy
+    t = (aqx * abx + aqy * aby) / ab2
+    if t <= 0.0:
+        dx, dy = aqx, aqy
+    elif t >= 1.0:
+        dx = float(q[0]) - float(b[0])
+        dy = float(q[1]) - float(b[1])
+    else:
+        dx = aqx - t * abx
+        dy = aqy - t * aby
+    return dx * dx + dy * dy
+
+
+def _segment_touch_tol_2d(scale: float) -> float:
+    """Precision floor for ``SE(3)``-transformed touching/collinear segments (``<= 0.1 * _GEOM_EPS``)."""
+    return min(1e-11 * max(1.0, float(scale)), 0.1 * _GEOM_EPS)
 
 
 def _segments_intersect_2d(
     p1: np.ndarray, p2: np.ndarray, p3: np.ndarray, p4: np.ndarray
 ) -> bool:
-    """Return ``True`` if closed 2D line segments ``[p1, p2]`` and ``[p3, p4]`` intersect."""
-    # Fast AABB rejection
+    """Return ``True`` if closed 2D line segments ``[p1, p2]`` and ``[p3, p4]`` intersect.
+
+    Uses exact 2D orientation (fast float64 error-bounded determinant with exact
+    rational :class:`fractions.Fraction` fallback) plus an ``SO(2)``-invariant
+    endpoint-to-segment distance floor so proper crossings, T-junctions, and
+    collinear overlaps remain invariant under arbitrary ``SE(3)`` transforms.
+    """
+    local_scale = max(
+        1.0,
+        math.hypot(float(p1[0]), float(p1[1])),
+        math.hypot(float(p2[0]), float(p2[1])),
+        math.hypot(float(p3[0]), float(p3[1])),
+        math.hypot(float(p4[0]), float(p4[1])),
+    )
+    touch_tol = _segment_touch_tol_2d(local_scale)
+
+    # Conservative AABB rejection (sound for closed intersection and <= touch_tol contact)
     if (
-        max(float(p1[0]), float(p2[0])) < min(float(p3[0]), float(p4[0])) - _GEOM_EPS
-        or max(float(p3[0]), float(p4[0])) < min(float(p1[0]), float(p2[0])) - _GEOM_EPS
-        or max(float(p1[1]), float(p2[1])) < min(float(p3[1]), float(p4[1])) - _GEOM_EPS
-        or max(float(p3[1]), float(p4[1])) < min(float(p1[1]), float(p2[1])) - _GEOM_EPS
+        max(float(p1[0]), float(p2[0])) < min(float(p3[0]), float(p4[0])) - touch_tol
+        or max(float(p3[0]), float(p4[0])) < min(float(p1[0]), float(p2[0])) - touch_tol
+        or max(float(p1[1]), float(p2[1])) < min(float(p3[1]), float(p4[1])) - touch_tol
+        or max(float(p3[1]), float(p4[1])) < min(float(p1[1]), float(p2[1])) - touch_tol
     ):
         return False
 
-    d1 = p2 - p1
-    d2 = p4 - p3
-    o1 = _cross2d(d1, p3 - p1)
-    o2 = _cross2d(d1, p4 - p1)
-    o3 = _cross2d(d2, p1 - p3)
-    o4 = _cross2d(d2, p2 - p3)
+    s1 = _orient2d_sign(p1, p2, p3)
+    s2 = _orient2d_sign(p1, p2, p4)
+    s3 = _orient2d_sign(p3, p4, p1)
+    s4 = _orient2d_sign(p3, p4, p2)
 
-    if (o1 > _GEOM_EPS and o2 < -_GEOM_EPS or o1 < -_GEOM_EPS and o2 > _GEOM_EPS) and (
-        o3 > _GEOM_EPS and o4 < -_GEOM_EPS or o3 < -_GEOM_EPS and o4 > _GEOM_EPS
+    if (s1 * s2 < 0) and (s3 * s4 < 0):
+        return True
+
+    if s1 == 0 and _point_on_segment_exact_2d(p1, p3, p2):
+        return True
+    if s2 == 0 and _point_on_segment_exact_2d(p1, p4, p2):
+        return True
+    if s3 == 0 and _point_on_segment_exact_2d(p3, p1, p4):
+        return True
+    if s4 == 0 and _point_on_segment_exact_2d(p3, p2, p4):
+        return True
+
+    # SE(3) float64 rounding guard for collinear overlap or endpoint touching
+    tol2 = touch_tol * touch_tol
+    if (
+        _point_to_segment_dist2_2d(p3, p1, p2) <= tol2
+        or _point_to_segment_dist2_2d(p4, p1, p2) <= tol2
+        or _point_to_segment_dist2_2d(p1, p3, p4) <= tol2
+        or _point_to_segment_dist2_2d(p2, p3, p4) <= tol2
     ):
         return True
+    return False
 
-    if abs(o1) <= _GEOM_EPS and _on_segment_2d(p1, p3, p2):
-        return True
-    if abs(o2) <= _GEOM_EPS and _on_segment_2d(p1, p4, p2):
-        return True
-    if abs(o3) <= _GEOM_EPS and _on_segment_2d(p3, p1, p4):
-        return True
-    if abs(o4) <= _GEOM_EPS and _on_segment_2d(p3, p2, p4):
-        return True
+
+def _has_nonadjacent_2d_segment_intersection(xy: np.ndarray) -> bool:
+    """Return ``True`` if any non-adjacent 2D polyline segments ``(|i - j| >= 2)`` intersect."""
+    m = len(xy)
+    if m < 4:
+        return False
+    n_seg = m - 1
+    p1 = xy[:-1]
+    p2 = xy[1:]
+    min_x = np.minimum(p1[:, 0], p2[:, 0])
+    max_x = np.maximum(p1[:, 0], p2[:, 0])
+    min_y = np.minimum(p1[:, 1], p2[:, 1])
+    max_y = np.maximum(p1[:, 1], p2[:, 1])
+    coord_scale = max(1.0, float(np.max(np.hypot(xy[:, 0], xy[:, 1]))))
+    aabb_tol = _segment_touch_tol_2d(coord_scale)
+    order = np.argsort(min_x, kind="mergesort")
+    for pos_a in range(n_seg):
+        i = int(order[pos_a])
+        hi_x_i = float(max_x[i]) + aabb_tol
+        lo_y_i = float(min_y[i]) - aabb_tol
+        hi_y_i = float(max_y[i]) + aabb_tol
+        for pos_b in range(pos_a + 1, n_seg):
+            j = int(order[pos_b])
+            if float(min_x[j]) > hi_x_i:
+                break
+            if abs(i - j) < 2:
+                continue
+            if float(max_y[j]) < lo_y_i or float(min_y[j]) > hi_y_i:
+                continue
+            if _segments_intersect_2d(xy[i], xy[i + 1], xy[j], xy[j + 1]):
+                return True
     return False
 
 
@@ -1361,12 +1462,7 @@ def _polyline_has_2d_self_intersection_or_foldback(xy: np.ndarray) -> bool:
         adj_dots = np.sum(seg_dirs[:-1] * seg_dirs[1:], axis=1)
         if np.any(adj_dots <= _FOLDBACK_COS_MIN):
             return True
-    n_seg = m - 1
-    for i in range(n_seg):
-        for j in range(i + 2, n_seg):
-            if _segments_intersect_2d(xy[i], xy[i + 1], xy[j], xy[j + 1]):
-                return True
-    return False
+    return _has_nonadjacent_2d_segment_intersection(xy)
 
 
 def _intrinsic_arch_frame_3d(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

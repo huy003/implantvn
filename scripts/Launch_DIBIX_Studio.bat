@@ -1,4 +1,5 @@
 @echo off
+rem DIBIX Studio Chairside launcher: single-source delegation to Launch_ImplantVN.bat (launch_implantvn_chairside.py).
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 set "PYTHONUTF8=1"
@@ -9,46 +10,110 @@ set "VIRTUAL_ENV="
 set "PYTHONOPTIMIZE="
 set "PYTHONSTARTUP="
 set "IMPLANTVN_NO_AUTOLOAD=1"
-for %%D in ("%~dp0..") do set "IMPLANTVN_ROOT=%%~fD"
-set "EXE="
-if defined IMPLANTVN_SLICER_EXE set "IMPLANTVN_SLICER_EXE=%IMPLANTVN_SLICER_EXE:"=%"
-if defined SLICER_EXE set "SLICER_EXE=%SLICER_EXE:"=%"
-if defined IMPLANTVN_SLICER_EXE if exist "%IMPLANTVN_SLICER_EXE%" set "EXE=%IMPLANTVN_SLICER_EXE%"
-if not defined EXE if defined SLICER_EXE if exist "%SLICER_EXE%" set "EXE=%SLICER_EXE%"
-if defined EXE goto launch
-set "BEST_MINOR=-1"
-set "BEST_PATCH=-1"
-for /d %%D in ("%LOCALAPPDATA%\slicer.org\Slicer 5.*" "%ProgramFiles%\Slicer 5.*") do (
-    if exist "%%~fD\Slicer.exe" call :candidate "%%~fD"
-)
-if defined EXE goto launch
-echo [DIBIX Studio] Install 3D Slicer 5.8+ or set IMPLANTVN_SLICER_EXE to the full path of Slicer.exe.
-pause
-exit /b 1
+set "CANONICAL_BAT=%~dp0Launch_ImplantVN.bat"
+if not exist "%CANONICAL_BAT%" goto missing_canonical
 
-:candidate
-set "MINOR="
-set "PATCH=0"
-for /f "tokens=2,3 delims=." %%M in ("%~nx1") do (
-    set "MINOR=%%M"
-    if not "%%N"=="" set "PATCH=%%N"
-)
-if not defined MINOR exit /b
-for /f "delims=0123456789" %%I in ("%MINOR%%PATCH%") do exit /b
-if %MINOR% LSS %BEST_MINOR% exit /b
-if %MINOR% EQU %BEST_MINOR% if %PATCH% LEQ %BEST_PATCH% exit /b
-set "BEST_MINOR=%MINOR%"
-set "BEST_PATCH=%PATCH%"
-set "EXE=%~1\Slicer.exe"
-exit /b
+set "ARGC=0"
+set "A1="
+set "A2="
+set "A3="
+set "A4="
+set "A5="
+set "A6="
+set "A7="
+set "A8="
 
-:launch
-"%EXE%" --no-splash --no-main-window --additional-module-paths "%IMPLANTVN_ROOT%\slicer\ImplantVN" --python-script "%~dp0launch_implantvn_chairside.py" -- %* >nul 2>nul
+:collect_args
+if "%~1"=="" goto dispatch
+set "SAFE_CHECK=%~1"
+call :validate_safe_token
+if errorlevel 1 goto invalid_args
+set /a ARGC+=1
+if %ARGC% GTR 8 goto invalid_args
+set "A%ARGC%=%SAFE_CHECK%"
+shift
+goto collect_args
+
+:dispatch
+goto dispatch_%ARGC%
+
+:dispatch_0
+call "%CANONICAL_BAT%"
+goto done
+
+:dispatch_1
+call "%CANONICAL_BAT%" "%A1%"
+goto done
+
+:dispatch_2
+call "%CANONICAL_BAT%" "%A1%" "%A2%"
+goto done
+
+:dispatch_3
+call "%CANONICAL_BAT%" "%A1%" "%A2%" "%A3%"
+goto done
+
+:dispatch_4
+call "%CANONICAL_BAT%" "%A1%" "%A2%" "%A3%" "%A4%"
+goto done
+
+:dispatch_5
+call "%CANONICAL_BAT%" "%A1%" "%A2%" "%A3%" "%A4%" "%A5%"
+goto done
+
+:dispatch_6
+call "%CANONICAL_BAT%" "%A1%" "%A2%" "%A3%" "%A4%" "%A5%" "%A6%"
+goto done
+
+:dispatch_7
+call "%CANONICAL_BAT%" "%A1%" "%A2%" "%A3%" "%A4%" "%A5%" "%A6%" "%A7%"
+goto done
+
+:dispatch_8
+call "%CANONICAL_BAT%" "%A1%" "%A2%" "%A3%" "%A4%" "%A5%" "%A6%" "%A7%" "%A8%"
+goto done
+
+:done
 set "EXIT_CODE=%ERRORLEVEL%"
-if "%EXIT_CODE%"=="0" exit /b 0
-echo [DIBIX Studio] Chairside launch failed (exit code %EXIT_CODE%).
-if "%EXIT_CODE%"=="2" echo [DIBIX Studio] Invalid launcher options. Use --help to view supported arguments.
-echo [DIBIX Studio] Summary (PHI-safe, no local paths printed): UTF-8=1, Slicer=detected.
+exit /b %EXIT_CODE%
+
+:validate_safe_token
+if not defined SAFE_CHECK exit /b 1
+setlocal EnableDelayedExpansion
+set "CLEAN=!SAFE_CHECK!"
+set "CLEAN=!CLEAN:&=!"
+set "CLEAN=!CLEAN:|=!"
+set "CLEAN=!CLEAN:^=!"
+set "CLEAN=!CLEAN:<=!"
+set "CLEAN=!CLEAN:>=!"
+set "CLEAN=!CLEAN:%%=!"
+set "CLEAN=!CLEAN:(=!"
+set "CLEAN=!CLEAN:)=!"
+set "CLEAN=!CLEAN:;=!"
+set "CLEAN=!CLEAN:'=!"
+if not "!CLEAN!"=="!SAFE_CHECK!" (
+    endlocal
+    exit /b 1
+)
+set "Q_TEST=!SAFE_CHECK!"
+if defined Q_TEST set Q_TEST=!Q_TEST:"=!
+if not "!Q_TEST!"=="!SAFE_CHECK!" (
+    endlocal
+    exit /b 1
+)
+endlocal
+set "NO_BANG=%SAFE_CHECK:!=%"
+if not "%NO_BANG%"=="%SAFE_CHECK%" exit /b 1
+exit /b 0
+
+:invalid_args
+set "EXIT_CODE=2"
+echo [DIBIX Studio] Invalid launcher options (exit code %EXIT_CODE%). Use --help to view supported arguments.
 echo [DIBIX Studio] Run scripts\clinic_preflight.py or scripts\windows_smoke_bundle.py to diagnose workstation readiness.
-pause
+exit /b %EXIT_CODE%
+
+:missing_canonical
+set "EXIT_CODE=1"
+echo [DIBIX Studio] Missing canonical launcher Launch_ImplantVN.bat (exit code %EXIT_CODE%).
+echo [DIBIX Studio] Run scripts\clinic_preflight.py or scripts\windows_smoke_bundle.py to diagnose workstation readiness.
 exit /b %EXIT_CODE%
