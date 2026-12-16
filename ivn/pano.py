@@ -149,6 +149,12 @@ _CURVATURE_CONST_TOL = 1e-3
 _ULP_GRID_SNAP_TOL = 1e-6
 _FOV_MAX_HALF_SLAB_CLIP_FRAC = 0.45
 _FOV_MAX_SLAB_EXCURSION_MM = 3.5
+_MAX_ARC_STEP_3D_REL_TOL = 0.05
+_MAX_ARC_STEP_XY_REL_TOL = 0.15
+_MAX_ARC_TOTAL_XY_REL_TOL = 0.12
+_MAX_CURVED_STEP_TURN_RAD = math.radians(45.0)
+_MAX_CURVED_TOTAL_TURN_RAD = math.radians(260.0)
+_MAX_CURVED_TURN_REVERSAL_RAD = math.radians(35.0)
 _GL_NODES_16, _GL_WEIGHTS_16 = np.polynomial.legendre.leggauss(16)
 
 
@@ -610,6 +616,29 @@ def _validate_volume(volume: object) -> tuple[np.ndarray, np.ndarray, tuple[floa
     return volume.data, aff, spacing
 
 
+def _validate_arch_arc_length_consistency(
+    s_arr: np.ndarray,
+    pts: np.ndarray,
+    seg_xy_norms: np.ndarray,
+    arc_len: float,
+) -> None:
+    """Verify ``sample_s_mm`` steps match physical 3D & axial XY polyline segment lengths."""
+    ds = np.diff(s_arr)
+    seg_3d_norms = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    tol_3d = np.maximum(1e-4, _MAX_ARC_STEP_3D_REL_TOL * ds)
+    tol_xy = np.maximum(1e-4, _MAX_ARC_STEP_XY_REL_TOL * ds)
+    total_xy = float(np.sum(seg_xy_norms))
+    if (
+        np.any(np.abs(ds - seg_3d_norms) > tol_3d)
+        or np.any(np.abs(ds - seg_xy_norms) > tol_xy)
+        or abs(arc_len - total_xy) > max(1e-3, _MAX_ARC_TOTAL_XY_REL_TOL * arc_len)
+    ):
+        raise PanoError(
+            "arch.sample_s_mm inconsistent with axial polyline segment lengths "
+            "(trạm độ dài cung không khớp / không cách đều theo điểm mẫu)"
+        )
+
+
 def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> ArchCurve:
     """Strictly validate an :class:`ArchCurve` instance before sampling or projection."""
     if not isinstance(arch, ArchCurve):
@@ -702,6 +731,7 @@ def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> Arch
             raise PanoError(
                 "arch: curve orientation must run Patient Right (-X) to Patient Left (+X)"
             )
+        _validate_arch_arc_length_consistency(s_arr, pts, seg_xy_norms, arc_len)
         return arch
     a_ax = bow_ax_perp / bow_ax_len
     if float(a_ax[1]) > _MAX_POSTERIOR_CHORD_TILT_SIN or float(u_ax[0] * a_ax[1] - u_ax[1] * a_ax[0]) >= 0.0:
@@ -710,6 +740,22 @@ def _validate_arch_curve(arch: object, *, allow_collinear: bool = False) -> Arch
         )
     if _has_nonadjacent_2d_segment_intersection(pts[:, :2]):
         raise PanoError("arch: self-intersecting axial sample polyline")
+    adj_dots = np.clip(np.sum(seg_xy_dirs[:-1] * seg_xy_dirs[1:], axis=1), -1.0, 1.0)
+    adj_cross = (
+        seg_xy_dirs[:-1, 0] * seg_xy_dirs[1:, 1]
+        - seg_xy_dirs[:-1, 1] * seg_xy_dirs[1:, 0]
+    )
+    dtheta = np.arctan2(adj_cross, adj_dots)
+    abs_dtheta = np.abs(dtheta)
+    if float(np.max(abs_dtheta)) > _MAX_CURVED_STEP_TURN_RAD:
+        raise PanoError("arch: excessive per-step axial turn angle (zig-zag or kinked polyline)")
+    if float(np.sum(abs_dtheta)) > _MAX_CURVED_TOTAL_TURN_RAD:
+        raise PanoError("arch: excessive total axial turning variation (zig-zag or folded polyline)")
+    cum_theta = np.concatenate(([0.0], np.cumsum(dtheta)))
+    max_reversal_rad = float(np.max(np.maximum.accumulate(cum_theta) - cum_theta))
+    if max_reversal_rad > _MAX_CURVED_TURN_REVERSAL_RAD:
+        raise PanoError("arch: axial polyline folds backward (S-fold / hairpin inflection)")
+    _validate_arch_arc_length_consistency(s_arr, pts, seg_xy_norms, arc_len)
     return arch
 
 
