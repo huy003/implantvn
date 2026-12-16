@@ -32,6 +32,8 @@ from ivn.fdi_assign import _arch_index
 from ivn.guide import (
     DrillDepth, DrillKitSpec, SleeveSpec, check_catalog_guide, drill_depth_mm, place_sleeve,
 )
+from ivn.mesh_offset import closest_point_on_triangles
+from ivn.mesh_ops import _CROSS_ROUNDOFF
 
 __all__ = [
     "CONTACT_TOL_MM",
@@ -661,6 +663,8 @@ class CommonPathCheck:
     drill_depths: Tuple[DrillDepth, ...]
     pairs: Tuple[GuidePair, ...]
     violations: Tuple[str, ...]
+    adjacent_clearances_mm: Tuple[float, ...] = ()
+    site_adjacent_clearances_mm: Tuple[float, ...] = ()
     status: str = field(default="ESTIMATED", init=False)
     requires_doctor_confirmation: bool = field(default=True, init=False)
 
@@ -675,6 +679,17 @@ class CommonPathCheck:
     @property
     def min_surface_distance_mm(self) -> float:
         return min(p.implant.surface_distance_mm for p in self.pairs)
+
+    @property
+    def min_adjacent_clearance_mm(self) -> Optional[float]:
+        return min(self.adjacent_clearances_mm) if self.adjacent_clearances_mm else None
+
+    @property
+    def min_clearance_mm(self) -> float:
+        candidates = [p.implant.surface_distance_mm for p in self.pairs]
+        candidates.extend(p.sleeve.distance_mm for p in self.pairs)
+        candidates.extend(self.adjacent_clearances_mm)
+        return min(candidates)
 
 
 def _dec_frac(value: float) -> Fraction:
@@ -761,20 +776,333 @@ def _sleeve_solids(site: ImplantSite) -> List[ImplantSolid]:
     return solids
 
 
+def _validate_adjacent_meshes(
+    adjacent_meshes: Any,
+) -> List[Tuple[np.ndarray, np.ndarray, bool]]:
+    """Validate an arbitrary sequence (N >= 0) of adjacent tooth meshes fail-closed."""
+    if (
+        adjacent_meshes is None
+        or isinstance(adjacent_meshes, (bool, np.bool_, str, bytes, bytearray, dict))
+        or not hasattr(adjacent_meshes, "__len__")
+        or not hasattr(adjacent_meshes, "__getitem__")
+    ):
+        raise MultiImplantError("adjacent_meshes phải là dãy các lưới (vertices_lps, faces)")
+
+    validated: List[Tuple[np.ndarray, np.ndarray, bool]] = []
+    for idx in range(len(adjacent_meshes)):
+        mesh = adjacent_meshes[idx]
+        if (
+            mesh is None
+            or isinstance(mesh, (bool, np.bool_, str, bytes, bytearray, dict))
+            or not hasattr(mesh, "__len__")
+            or not hasattr(mesh, "__getitem__")
+            or len(mesh) != 2
+        ):
+            raise MultiImplantError(f"adjacent_meshes[{idx}] phải là cặp (vertices_lps, faces)")
+        raw_v, raw_f = mesh[0], mesh[1]
+        if raw_v is None or raw_f is None or isinstance(
+            raw_v, (bool, np.bool_, str, bytes, bytearray, dict)
+        ) or isinstance(raw_f, (bool, np.bool_, str, bytes, bytearray, dict)):
+            raise MultiImplantError(f"adjacent_meshes[{idx}] chứa mảng đỉnh/mặt không hợp lệ")
+        arr_v = np.asarray(raw_v)
+        arr_f = np.asarray(raw_f)
+        if (
+            arr_v.dtype == np.dtype(bool)
+            or np.iscomplexobj(arr_v)
+            or arr_v.dtype.kind not in "fiu"
+            or arr_v.ndim != 2
+            or arr_v.shape[1] != 3
+            or arr_v.shape[0] < 3
+        ):
+            raise MultiImplantError(f"adjacent_meshes[{idx}]: vertices phải có shape (N>=3, 3) số thực")
+        if (
+            arr_f.dtype == np.dtype(bool)
+            or np.iscomplexobj(arr_f)
+            or arr_f.dtype.kind not in "iu"
+            or arr_f.ndim != 2
+            or arr_f.shape[1] != 3
+            or arr_f.shape[0] < 1
+        ):
+            raise MultiImplantError(f"adjacent_meshes[{idx}]: faces phải có shape (M>=1, 3) số nguyên")
+        v = np.ascontiguousarray(arr_v, dtype=np.float64)
+        f = np.ascontiguousarray(arr_f, dtype=np.int64)
+        if not np.all(np.isfinite(v)):
+            raise MultiImplantError(f"adjacent_meshes[{idx}]: vertices chứa NaN/Inf")
+        if float(np.max(np.abs(v))) > COORD_MAX_MM:
+            raise MultiImplantError(
+                f"adjacent_meshes[{idx}]: |tọa độ| vượt miền số học {COORD_MAX_MM:g} mm"
+            )
+        if int(f.min()) < 0 or int(f.max()) >= v.shape[0]:
+            raise MultiImplantError(f"adjacent_meshes[{idx}]: chỉ số đỉnh ngoài phạm vi")
+        if bool(
+            np.any((f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2]))
+        ):
+            raise MultiImplantError(f"adjacent_meshes[{idx}]: mặt suy biến có đỉnh lặp")
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            e01 = v[f[:, 1]] - v[f[:, 0]]
+            e02 = v[f[:, 2]] - v[f[:, 0]]
+            e12 = v[f[:, 2]] - v[f[:, 1]]
+            cr = np.cross(e01, e02)
+            area2_sq = np.einsum("ij,ij->i", cr, cr)
+            max_e2 = np.maximum(
+                np.maximum(np.einsum("ij,ij->i", e01, e01), np.einsum("ij,ij->i", e02, e02)),
+                np.einsum("ij,ij->i", e12, e12),
+            )
+            if not np.all(np.isfinite(area2_sq)) or bool(
+                np.any(area2_sq <= (_CROSS_ROUNDOFF * max_e2) ** 2)
+            ):
+                raise MultiImplantError(f"adjacent_meshes[{idx}]: mặt tam giác suy biến diện tích 0")
+            nv = int(v.shape[0])
+            d_edges = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], axis=0)
+            dkey = d_edges[:, 0] * nv + d_edges[:, 1]
+            if np.unique(dkey).shape[0] != dkey.shape[0]:
+                raise MultiImplantError(
+                    f"adjacent_meshes[{idx}]: lưới không đa tạp hoặc định hướng cạnh không nhất quán"
+                )
+            ukey = np.minimum(d_edges[:, 0], d_edges[:, 1]) * nv + np.maximum(
+                d_edges[:, 0], d_edges[:, 1]
+            )
+            u_unique, u_counts = np.unique(ukey, return_counts=True)
+            if bool(np.any(u_counts > 2)):
+                raise MultiImplantError(f"adjacent_meshes[{idx}]: cạnh non-manifold (>2 mặt)")
+            is_closed = bool(u_unique.shape[0] * 2 == d_edges.shape[0])
+            if is_closed:
+                vc = v - v.mean(axis=0)
+                vol = float(
+                    np.einsum("ij,ij->", vc[f[:, 0]], np.cross(vc[f[:, 1]], vc[f[:, 2]])) / 6.0
+                )
+                if not math.isfinite(vol) or vol <= 0.0:
+                    raise MultiImplantError(
+                        f"adjacent_meshes[{idx}]: lưới kín có thể tích có dấu <= 0"
+                    )
+        validated.append((v, f, is_closed))
+    return validated
+
+
+def _frustum_sd_local(
+    pts: np.ndarray,
+    u: np.ndarray,
+    length_mm: float,
+    r0: float,
+    r1: float,
+) -> np.ndarray:
+    """Exact signed distance from centered 3D points ``pts`` to a local circular frustum."""
+    t = pts @ u
+    rho = np.linalg.norm(pts - t[:, None] * u, axis=1)
+    d0 = np.hypot(rho - np.clip(rho, 0.0, r0), t)
+    dr = r1 - r0
+    seg_l2 = dr * dr + length_mm * length_mm
+    s = np.clip(((rho - r0) * dr + t * length_mm) / seg_l2, 0.0, 1.0)
+    d1 = np.hypot(rho - (r0 + s * dr), t - s * length_mm)
+    d2 = np.hypot(rho - np.clip(rho, 0.0, r1), t - length_mm)
+    dist = np.minimum(np.minimum(d0, d1), d2)
+    r_at_t = r0 + dr * (t / length_mm)
+    inside = (t > 0.0) & (t < length_mm) & (rho < r_at_t)
+    return np.where(inside, -dist, dist)
+
+
+def _frustum_support_local(
+    d: np.ndarray,
+    u: np.ndarray,
+    length_mm: float,
+    r0: float,
+    r1: float,
+) -> np.ndarray:
+    """Analytic support point of a local frustum ``[0, length_mm * u]`` along ``d``."""
+    c1 = u * length_mm
+    dn = float(np.linalg.norm(d))
+    dp = d - float(np.dot(d, u)) * u
+    npp = float(np.linalg.norm(dp))
+    if dn == 0.0 or npp <= 1e-14 * dn:
+        return c1 if float(np.dot(d, u)) > 0.0 else np.zeros(3, dtype=np.float64)
+    q = dp / npp
+    p0 = r0 * q
+    p1 = c1 + r1 * q
+    return p0 if float(np.dot(p0, d)) >= float(np.dot(p1, d)) else p1
+
+
+def _gjk_local_frustum_triangle(
+    u: np.ndarray,
+    length_mm: float,
+    r0: float,
+    r1: float,
+    tri: np.ndarray,
+) -> Tuple[float, bool]:
+    """Exact 3D GJK distance between a centered circular frustum and triangle ``tri`` (3, 3)."""
+
+    def sup(d: np.ndarray) -> np.ndarray:
+        p_f = _frustum_support_local(d, u, length_mm, r0, r1)
+        p_t = tri[int(np.argmax(tri @ (-d)))]
+        return p_f - p_t
+
+    d0 = 0.5 * length_mm * u - tri.mean(axis=0)
+    if float(np.linalg.norm(d0)) < 1e-12:
+        d0 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    simplex: List[np.ndarray] = [sup(d0)]
+    v = simplex[0].copy()
+    prev_vv = float("inf")
+    for _ in range(_GJK_MAX_ITER):
+        vv = float(np.dot(v, v))
+        if vv <= 1e-24:
+            return 0.0, True
+        w = sup(-v)
+        gap = vv + float(np.dot(w, -v))
+        nv = math.sqrt(vv)
+        if gap / nv <= _GJK_EXACT_ERR_MM:
+            return nv, False
+        stalled = vv >= prev_vv * (1.0 - 1e-15) or any(
+            float(np.dot(w - s_, w - s_)) <= 1e-28 for s_ in simplex
+        )
+        if stalled:
+            if gap / nv <= _GJK_STALL_ERR_MM:
+                return nv, False
+            return max((vv - gap) / nv, 0.0), False
+        prev_vv = vv
+        simplex.append(w)
+        n = len(simplex)
+        if n == 2:
+            v, keep = _cp_segment(simplex[0], simplex[1])
+        elif n == 3:
+            v, keep = _cp_triangle(simplex[0], simplex[1], simplex[2])
+        else:
+            vq, keep = _cp_tetra(simplex)
+            if vq is None:
+                return 0.0, True
+            v = vq
+        simplex = [simplex[i] for i in keep]
+    vv = float(np.dot(v, v))
+    return (math.sqrt(vv) if vv > 0.0 else 0.0), False
+
+
+_BARY4 = np.array(
+    [(i / 4.0, j / 4.0, (4 - i - j) / 4.0) for i in range(5) for j in range(5 - i)],
+    dtype=np.float64,
+)
+
+
+def _solid_mesh_distance_mm(
+    solid: ImplantSolid,
+    v: np.ndarray,
+    f: np.ndarray,
+    is_closed: bool,
+) -> SurfaceDistanceResult:
+    """Exact SE(3)-invariant clearance between ``solid`` and an adjacent triangle mesh."""
+    c0, u, r0, r1 = solid._arrays()
+    L = solid.length_mm
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        # Center at c0 first so any SE(3) translation ||t|| = 1000 mm cancels immediately.
+        w = v - c0
+        used = np.unique(f)
+        sd_full = np.full(len(w), np.inf, dtype=np.float64)
+        sd_used = _frustum_sd_local(w[used], u, L, r0, r1)
+        sd_full[used] = sd_used
+        best = float(sd_used.min())
+        if best <= CONTACT_TOL_MM:
+            return SurfaceDistanceResult(0.0, True, None, "chạm/xuyên lưới răng lân cận")
+
+        tri = w[f]
+        e_max = np.maximum(
+            np.maximum(
+                np.linalg.norm(tri[:, 1] - tri[:, 0], axis=1),
+                np.linalg.norm(tri[:, 2] - tri[:, 1], axis=1),
+            ),
+            np.linalg.norm(tri[:, 0] - tri[:, 2], axis=1),
+        )
+        tri_min = sd_full[f].min(axis=1)
+        cand = np.flatnonzero(tri_min - e_max <= best + 1e-6)
+        if cand.size > 0:
+            sub_tri = tri[cand]
+            a_t, b_t, c_t = sub_tri[:, 0], sub_tri[:, 1], sub_tri[:, 2]
+            normals = np.cross(b_t - a_t, c_t - a_t)
+            radial = np.cross(u, np.cross(normals, u))
+            r_len = np.linalg.norm(radial, axis=1, keepdims=True)
+            radial = np.divide(radial, r_len, out=np.zeros_like(radial), where=r_len > 0.0)
+            mid_c = 0.5 * L * u
+            top_c = L * u
+            for probe in (
+                np.zeros_like(a_t),
+                np.broadcast_to(mid_c, a_t.shape),
+                np.broadcast_to(top_c, a_t.shape),
+                r0 * radial,
+                -r0 * radial,
+                top_c + r1 * radial,
+                top_c - r1 * radial,
+            ):
+                proj = closest_point_on_triangles(probe, a_t, b_t, c_t)
+                p_min = float(_frustum_sd_local(proj, u, L, r0, r1).min())
+                if p_min < best:
+                    best = p_min
+                    if best <= CONTACT_TOL_MM:
+                        return SurfaceDistanceResult(0.0, True, None, "chạm/xuyên lưới răng lân cận")
+
+            pts_bary = np.einsum("kb,mbc->mkc", _BARY4, sub_tri)
+            sd_bary = _frustum_sd_local(pts_bary.reshape(-1, 3), u, L, r0, r1).reshape(len(cand), -1)
+            bary_min = sd_bary.min(axis=1)
+            b_best = float(bary_min.min())
+            if b_best < best:
+                best = b_best
+                if best <= CONTACT_TOL_MM:
+                    return SurfaceDistanceResult(0.0, True, None, "chạm/xuyên lưới răng lân cận")
+
+            surv = cand[bary_min - (e_max[cand] * 0.25) <= best + 1e-6]
+            for f_idx in surv.tolist():
+                d_gjk, inside_gjk = _gjk_local_frustum_triangle(u, L, r0, r1, tri[f_idx])
+                if inside_gjk or d_gjk <= CONTACT_TOL_MM:
+                    return SurfaceDistanceResult(0.0, True, None, "chạm/xuyên lưới răng lân cận")
+                if d_gjk < best:
+                    best = d_gjk
+
+        if is_closed:
+            # Generalized 4*pi solid-angle winding test around centered platform 0:
+            a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+            na = np.linalg.norm(a, axis=1)
+            nb = np.linalg.norm(b, axis=1)
+            nc = np.linalg.norm(c, axis=1)
+            if bool(np.any((na <= CONTACT_TOL_MM) | (nb <= CONTACT_TOL_MM) | (nc <= CONTACT_TOL_MM))):
+                return SurfaceDistanceResult(0.0, True, None, "chạm đỉnh lưới răng lân cận")
+            num = np.einsum("ij,ij->i", a, np.cross(b, c))
+            den = (
+                na * nb * nc
+                + np.einsum("ij,ij->i", a, b) * nc
+                + np.einsum("ij,ij->i", b, c) * na
+                + np.einsum("ij,ij->i", c, a) * nb
+            )
+            omega = float(np.sum(2.0 * np.arctan2(num, den))) / (4.0 * math.pi)
+            if abs(omega) > 0.5:
+                return SurfaceDistanceResult(0.0, True, None, "nằm trong lưới răng lân cận kín")
+
+    if not math.isfinite(best):
+        raise MultiImplantError("khoảng cách tới lưới răng lân cận không hữu hạn")
+    return SurfaceDistanceResult(best, False, None, "không chồng lấn")
+
+
 def check_common_insertion_path(
     sites: Sequence[ImplantSite], *, insertion_pose_lps: np.ndarray,
     catalog_review: CatalogReview, kit: DrillKitSpec,
     min_surface_distance_mm: float, max_axis_angle_deg: float, min_sleeve_gap_mm: float,
+    adjacent_meshes: Sequence[Tuple[np.ndarray, np.ndarray]] = (),
+    min_adjacent_clearance_mm: Optional[float] = None,
 ) -> CommonPathCheck:
-    """Check every pair and every directed axis, including distant and reversed axes.
+    """Check every pair, directed axis, and optional N >= 0 adjacent tooth meshes.
 
     Column +Z of the supplied rigid frame is the proposed direction of insertion
     (platform to apex). It is independent of the implants, so even a whole group
     pointing the wrong way cannot pass by defining its own average as the path.
     The saved catalog order binds the sites, sleeves and drill lengths.
     """
-    if not 2 <= len(sites) <= 6 or not all(isinstance(s, ImplantSite) for s in sites):
+    if (
+        isinstance(sites, (str, bytes, dict))
+        or not hasattr(sites, "__len__")
+        or not 2 <= len(sites) <= 6
+        or not all(isinstance(s, ImplantSite) for s in sites)
+    ):
         raise MultiImplantError("Expected 2–6 implant sites")
+    adj_checked = _validate_adjacent_meshes(adjacent_meshes)
+    adj_limit = (
+        None
+        if min_adjacent_clearance_mm is None
+        else _threshold(min_adjacent_clearance_mm, "min_adjacent_clearance_mm")
+    )
     jaws = {_arch_index(s.site_fdi, "FDI") // 16 for s in sites}
     if len(jaws) != 1 or len({s.site_fdi for s in sites}) != len(sites):
         raise MultiImplantError("Expected distinct FDI sites on one arch")
@@ -821,5 +1149,47 @@ def check_common_insertion_path(
             reasons.append("sleeve_clearance")
         violations.extend(f"R{pair.id_a}/R{pair.id_b}:{reason}" for reason in reasons)
         pairs.append(GuidePair(pair, float(np.linalg.norm(pa - pb)), center, sleeve, tuple(reasons)))
-    return CommonPathCheck("upper" if jaws == {0} else "lower", tuple(axis), tuple(deviations),
-                           tuple(depths), tuple(pairs), tuple(violations))
+
+    adj_clearances: List[float] = []
+    site_adj_clearances: List[float] = []
+    if adj_checked:
+        mesh_mins = [float("inf")] * len(adj_checked)
+        for s_idx, site in enumerate(sites):
+            imp_overlap = False
+            imp_min = float("inf")
+            slv_overlap = False
+            slv_min = float("inf")
+            for m_idx, (v_m, f_m, closed_m) in enumerate(adj_checked):
+                r_imp = _solid_mesh_distance_mm(solids[s_idx], v_m, f_m, closed_m)
+                imp_overlap = imp_overlap or r_imp.overlap
+                imp_min = min(imp_min, r_imp.distance_mm)
+                r_slv = min(
+                    (_solid_mesh_distance_mm(sp, v_m, f_m, closed_m) for sp in sleeves[s_idx]),
+                    key=lambda r: (0 if r.overlap else 1, r.distance_mm),
+                )
+                slv_overlap = slv_overlap or r_slv.overlap
+                slv_min = min(slv_min, r_slv.distance_mm)
+                joint_d = min(r_imp.distance_mm, r_slv.distance_mm)
+                if joint_d < mesh_mins[m_idx]:
+                    mesh_mins[m_idx] = joint_d
+            site_adj_clearances.append(min(imp_min, slv_min))
+            if imp_overlap:
+                violations.append(f"R{site.site_fdi}:adjacent_collision")
+            elif adj_limit is not None and imp_min < adj_limit:
+                violations.append(f"R{site.site_fdi}:adjacent_clearance")
+            if slv_overlap:
+                violations.append(f"R{site.site_fdi}:adjacent_sleeve_collision")
+            elif slv_min < sleeve_gap:
+                violations.append(f"R{site.site_fdi}:adjacent_sleeve_clearance")
+        adj_clearances = mesh_mins
+
+    return CommonPathCheck(
+        "upper" if jaws == {0} else "lower",
+        tuple(axis),
+        tuple(deviations),
+        tuple(depths),
+        tuple(pairs),
+        tuple(violations),
+        tuple(adj_clearances),
+        tuple(site_adj_clearances),
+    )

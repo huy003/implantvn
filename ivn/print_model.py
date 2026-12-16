@@ -179,23 +179,45 @@ _CANONICAL_LPS_BASIS = np.array([
 def _pick_canonical_direction(cands):
     """Select a deterministic direction from a geometric candidate set without array-index bias."""
     cands = np.asarray(cands, dtype=float)
-    cands = cands / np.maximum(np.linalg.norm(cands, axis=1, keepdims=True), 1e-12)
-    for ref in _CANONICAL_LPS_BASIS:
-        scores = cands @ ref
-        s_max = float(scores.max())
-        top = cands[scores >= s_max - 1e-12]
-        if len(top) == 1:
-            return top[0]
-        cands = top
-    mean = cands.mean(axis=0)
-    return mean / np.linalg.norm(mean)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        cands = cands / np.maximum(np.linalg.norm(cands, axis=1, keepdims=True), 1e-12)
+        for ref in _CANONICAL_LPS_BASIS:
+            scores = cands @ ref
+            s_max = float(scores.max())
+            top = cands[scores >= s_max - 1e-12]
+            if len(top) == 1:
+                return top[0]
+            cands = top
+        mean = cands.mean(axis=0)
+        return mean / np.linalg.norm(mean)
+
+
+def _boundary_edges(f, nv):
+    """Directed boundary half-edges (u, w) whose reverse (w, u) is absent; fail closed on open dead-ends."""
+    if len(f) == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    nv64 = np.int64(nv)
+    u = np.concatenate((f[:, 0], f[:, 1], f[:, 2])).astype(np.int64, copy=False)
+    w = np.concatenate((f[:, 1], f[:, 2], f[:, 0])).astype(np.int64, copy=False)
+    k = u * nv64 + w
+    rk_sorted = np.sort(w * nv64 + u)
+    idx = np.searchsorted(rk_sorted, k)
+    bmask = (idx == len(rk_sorted)) | (rk_sorted[np.minimum(idx, len(rk_sorted) - 1)] != k)
+    if not np.any(bmask):
+        return np.empty((0, 2), dtype=np.int64)
+    bu = u[bmask]
+    bw = w[bmask]
+    if not np.array_equal(np.bincount(bu, minlength=nv), np.bincount(bw, minlength=nv)):
+        raise MeshError("Biên lưới không khép kín")
+    return np.column_stack((bu, bw))
 
 
 def _skewness_3rd(u, alpha, f):
     """Exact area-weighted degree-3 surface moment E[u^3] over triangles."""
     u0, u1, u2 = u[f[:, 0]], u[f[:, 1]], u[f[:, 2]]
-    tri_m3 = ((u0 + u1 + u2) * (u0 * u0 + u1 * u1 + u2 * u2) + u0 * u1 * u2) * 0.1
-    return float(alpha @ tri_m3)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        tri_m3 = ((u0 + u1 + u2) * (u0 * u0 + u1 * u1 + u2 * u2) + u0 * u1 * u2) * 0.1
+        return float(alpha @ tri_m3)
 
 
 def _inplane_basis(z):
@@ -239,66 +261,80 @@ def _harmonic_axes(pa, pb, pc, sh, alpha, z):
     return None
 
 
-def _inplane_x_axis(v, f, z, c_area, alpha, loops):
+def _inplane_x_axis(v, f, z, c_area, alpha, bedges):
     """Permutation-invariant, SO(3)-equivariant X-axis in the plane perp to z."""
-    rel = v - c_area
-    h = rel @ z
-    p = rel - np.outer(h, z)
-    radii = np.linalg.norm(p, axis=1)
-    r_max = float(radii.max())
-    if r_max == 0. or not np.isfinite(r_max):
-        raise MeshError("Thiếu bề mặt IOS")
-    p_n = p / r_max
-    h_n = h / r_max
-    r_n = radii / r_max
-    proj = np.eye(3) - np.outer(z, z)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        rel = v - c_area
+        h = rel @ z
+        p = rel - np.outer(h, z)
+        radii = np.linalg.norm(p, axis=1)
+        r_max = float(radii.max())
+        if r_max == 0. or not np.isfinite(r_max):
+            raise MeshError("Thiếu bề mặt IOS")
+        p_n = p / r_max
+        h_n = h / r_max
+        r_n = radii / r_max
+        proj = np.eye(3) - np.outer(z, z)
 
-    pa, pb, pc = p_n[f[:, 0]], p_n[f[:, 1]], p_n[f[:, 2]]
-    st = pa + pb + pc
-    c2 = (
-        (alpha[:, None] * st).T @ st
-        + (alpha[:, None] * pa).T @ pa
-        + (alpha[:, None] * pb).T @ pb
-        + (alpha[:, None] * pc).T @ pc
-    ) / 12.0
-    c2 = proj @ c2 @ proj
-    c2 = 0.5 * (c2 + c2.T)
+        pa, pb, pc = p_n[f[:, 0]], p_n[f[:, 1]], p_n[f[:, 2]]
+        st = pa + pb + pc
+        c2 = (
+            (alpha[:, None] * st).T @ st
+            + (alpha[:, None] * pa).T @ pa
+            + (alpha[:, None] * pb).T @ pb
+            + (alpha[:, None] * pc).T @ pc
+        ) / 12.0
+        c2 = proj @ c2 @ proj
+        c2 = 0.5 * (c2 + c2.T)
 
-    # Exact degree-3 simplex quadrature for E[||p_n||^2 p_n] and degree-2 E[h_n p_n].
-    pm = st / 3.0
-    q0 = 0.2 * (st + 2.0 * pa)
-    q1 = 0.2 * (st + 2.0 * pb)
-    q2 = 0.2 * (st + 2.0 * pc)
-    tri_q3 = (-9.0 / 16.0) * (np.sum(pm * pm, axis=1, keepdims=True) * pm) + (25.0 / 48.0) * (
-        np.sum(q0 * q0, axis=1, keepdims=True) * q0
-        + np.sum(q1 * q1, axis=1, keepdims=True) * q1
-        + np.sum(q2 * q2, axis=1, keepdims=True) * q2
-    )
-    q3 = proj @ (alpha @ tri_q3)
+        # Exact degree-3 simplex quadrature for E[||p_n||^2 p_n] and degree-2 E[h_n p_n].
+        pm = st / 3.0
+        q0 = 0.2 * (st + 2.0 * pa)
+        q1 = 0.2 * (st + 2.0 * pb)
+        q2 = 0.2 * (st + 2.0 * pc)
+        tri_q3 = (-9.0 / 16.0) * (np.sum(pm * pm, axis=1, keepdims=True) * pm) + (25.0 / 48.0) * (
+            np.sum(q0 * q0, axis=1, keepdims=True) * q0
+            + np.sum(q1 * q1, axis=1, keepdims=True) * q1
+            + np.sum(q2 * q2, axis=1, keepdims=True) * q2
+        )
+        q3 = proj @ (alpha @ tri_q3)
 
-    ha, hb, hc = h_n[f[:, 0]], h_n[f[:, 1]], h_n[f[:, 2]]
-    sh = ha + hb + hc
-    qz = proj @ (
-        alpha @ (sh[:, None] * st + ha[:, None] * pa + hb[:, None] * pb + hc[:, None] * pc)
-    ) / 12.0
+        ha, hb, hc = h_n[f[:, 0]], h_n[f[:, 1]], h_n[f[:, 2]]
+        sh = ha + hb + hc
+        qz = proj @ (
+            alpha @ (sh[:, None] * st + ha[:, None] * pa + hb[:, None] * pb + hc[:, None] * pc)
+        ) / 12.0
 
-    q_rim = np.zeros(3)
-    if loops:
-        rim_num = np.zeros(3)
-        rim_len = 0.0
-        for loop in loops:
-            pts = p_n[np.asarray(loop, dtype=np.int64)]
-            nxt = np.roll(pts, -1, axis=0)
-            elen = np.linalg.norm(nxt - pts, axis=1)
-            rim_num += (elen[:, None] * 0.5 * (pts + nxt)).sum(axis=0)
-            rim_len += float(elen.sum())
-        if rim_len > 0.:
-            q_rim = proj @ (rim_num / rim_len)
+        q_rim = np.zeros(3)
+        if isinstance(bedges, np.ndarray):
+            if len(bedges):
+                pa_b = p_n[bedges[:, 0]]
+                pb_b = p_n[bedges[:, 1]]
+                elen = np.linalg.norm(pa_b - pb_b, axis=1)
+                rim_len = float(elen.sum())
+                if rim_len > 0.:
+                    q_rim = proj @ ((elen @ (0.5 * (pa_b + pb_b))) / rim_len)
+        elif bedges:
+            rim_num = np.zeros(3)
+            rim_len = 0.0
+            for loop in bedges:
+                pts = p_n[np.asarray(loop, dtype=np.int64)]
+                nxt = np.roll(pts, -1, axis=0)
+                elen = np.linalg.norm(nxt - pts, axis=1)
+                rim_num += (elen[:, None] * 0.5 * (pts + nxt)).sum(axis=0)
+                rim_len += float(elen.sum())
+            if rim_len > 0.:
+                q_rim = proj @ (rim_num / rim_len)
 
-    vw = np.bincount(f.ravel(), weights=np.repeat(alpha / 3.0, 3), minlength=len(v))
-    far = r_n >= 1.0 - 1e-7
-    far_w = float(vw[far].sum())
-    q_far = proj @ ((vw[far, None] * p_n[far]).sum(axis=0) / far_w) if far_w > 0. else np.zeros(3)
+        a3 = alpha * (1.0 / 3.0)
+        vw = (
+            np.bincount(f[:, 0], weights=a3, minlength=len(v))
+            + np.bincount(f[:, 1], weights=a3, minlength=len(v))
+            + np.bincount(f[:, 2], weights=a3, minlength=len(v))
+        )
+        far = r_n >= 1.0 - 1e-7
+        far_w = float(vw[far].sum())
+        q_far = proj @ ((vw[far] @ p_n[far]) / far_w) if far_w > 0. else np.zeros(3)
 
     vals, vecs = np.linalg.eigh(c2)
     z_idx = int(np.argmax(np.abs(vecs.T @ z)))
@@ -385,42 +421,50 @@ def _zero_stokes_up(v, f, center, alpha, support, top_areas2):
     return _pick_canonical_direction(n_sup)
 
 
-def _frame(v, f, up):
-    """Use the open surface normal or a supporting face, equivariantly under SO(3)."""
-    face_normals = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
-    areas2 = np.linalg.norm(face_normals, axis=1)
-    total_area2 = float(areas2.sum())
-    if total_area2 <= 0. or not np.isfinite(total_area2):
-        raise MeshError("Hướng nhai không hợp lệ")
-    alpha = areas2 / total_area2
-    center = (alpha[:, None] * v[f].mean(axis=1)).sum(axis=0)
-    loops = ios_close.boundary_loops(f, len(v))
-    if up is None:
-        if loops:
-            mean_normal = face_normals.sum(axis=0)
-            if np.linalg.norm(mean_normal) > 1e-6 * total_area2:
-                up = mean_normal
+def _frame(v, f, up, *, _bedges=None):
+    """Use the open surface normal or a supporting face, equivariantly under SO(3)/SE(3)."""
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        v0 = v[f[:, 0]]
+        v1 = v[f[:, 1]]
+        v2 = v[f[:, 2]]
+        e1 = v1 - v0
+        e2 = v2 - v0
+        face_normals = np.cross(e1, e2)
+        areas2 = np.linalg.norm(face_normals, axis=1)
+        total_area2 = float(areas2.sum())
+        if total_area2 <= 0. or not np.isfinite(total_area2):
+            raise MeshError("Hướng nhai không hợp lệ")
+        alpha = areas2 / total_area2
+        # Two-stage centered centroid cancels ||t|| = 1000 mm translation drift.
+        c0 = alpha @ (v0 + (e1 + e2) * (1.0 / 3.0))
+        center = c0 + alpha @ (((v0 - c0) + (v1 - c0) + (v2 - c0)) * (1.0 / 3.0))
+        bedges = _boundary_edges(f, len(v)) if _bedges is None else _bedges
         if up is None:
-            top = areas2 >= areas2.max() * (1. - 1e-7)
-            support = -face_normals[top]
-            top_areas2 = areas2[top]
-            net = support.sum(axis=0)
-            up = (net if np.linalg.norm(net) > 1e-6 * float(top_areas2.sum())
-                  else _zero_stokes_up(v, f, center, alpha, support, top_areas2))
-    z = np.asarray(up, dtype=float)
-    if z.shape != (3,) or not np.isfinite(z).all() or np.linalg.norm(z) == 0:
-        raise MeshError("Hướng nhai không hợp lệ")
-    z = z / np.linalg.norm(z)
-    x = _inplane_x_axis(v, f, z, center, alpha, loops)
-    x = x - (x @ z) * z
-    if np.linalg.norm(x) == 0:
-        raise MeshError("Thiếu bề mặt IOS")
-    x = x / np.linalg.norm(x)
-    y = np.cross(z, x)
-    y = y / np.linalg.norm(y)
-    frame = np.eye(4)
-    frame[:3, :3] = np.column_stack((np.cross(y, z), y, z))
-    frame[:3, 3] = center
+            if len(bedges):
+                mean_normal = face_normals.sum(axis=0)
+                if np.linalg.norm(mean_normal) > 1e-6 * total_area2:
+                    up = mean_normal
+            if up is None:
+                top = areas2 >= areas2.max() * (1. - 1e-7)
+                support = -face_normals[top]
+                top_areas2 = areas2[top]
+                net = support.sum(axis=0)
+                up = (net if np.linalg.norm(net) > 1e-6 * float(top_areas2.sum())
+                      else _zero_stokes_up(v, f, center, alpha, support, top_areas2))
+        z = np.asarray(up, dtype=float)
+        if z.shape != (3,) or not np.isfinite(z).all() or np.linalg.norm(z) == 0:
+            raise MeshError("Hướng nhai không hợp lệ")
+        z = z / np.linalg.norm(z)
+        x = _inplane_x_axis(v, f, z, center, alpha, bedges)
+        x = x - (x @ z) * z
+        if np.linalg.norm(x) == 0:
+            raise MeshError("Thiếu bề mặt IOS")
+        x = x / np.linalg.norm(x)
+        y = np.cross(z, x)
+        y = y / np.linalg.norm(y)
+        frame = np.eye(4)
+        frame[:3, :3] = np.column_stack((np.cross(y, z), y, z))
+        frame[:3, 3] = center
     frames.assert_rigid(frame)
     return frame
 
@@ -428,26 +472,51 @@ def _frame(v, f, up):
 def _roof(v, f, shape):
     """Uppermost triangle intersection at each grid column, in grid units."""
     top = np.full(shape, -np.inf)
-    for start in range(0, len(f), 16384):
-        tri = v[f[start:start + 16384]]
-        lo = np.ceil(tri[:, :, :2].min(axis=1)).astype(int)
-        size = np.floor(tri[:, :, :2].max(axis=1)).astype(int) - lo + 1
-        count = size.prod(axis=1)
-        if count.sum() > mesh_offset.MAX_VOXELS_DEFAULT:
+    for start in range(0, len(f), 65536):
+        fc = f[start:start + 65536]
+        a = v[fc[:, 0]]
+        b = v[fc[:, 1]]
+        c = v[fc[:, 2]]
+        lo_x = np.ceil(np.minimum(np.minimum(a[:, 0], b[:, 0]), c[:, 0])).astype(np.int64)
+        lo_y = np.ceil(np.minimum(np.minimum(a[:, 1], b[:, 1]), c[:, 1])).astype(np.int64)
+        sx = np.floor(np.maximum(np.maximum(a[:, 0], b[:, 0]), c[:, 0])).astype(np.int64) - lo_x + 1
+        sy = np.floor(np.maximum(np.maximum(a[:, 1], b[:, 1]), c[:, 1])).astype(np.int64) - lo_y + 1
+        raw_count = sx * sy
+        if int(raw_count.sum()) > mesh_offset.MAX_VOXELS_DEFAULT:
             raise MeshError("Quá nhiều giao điểm chiếu IOS")
-        ids = np.repeat(np.arange(len(tri)), count)
-        offset = np.arange(len(ids)) - np.repeat(np.cumsum(count) - count, count)
-        i, j = (lo[ids] + np.column_stack(divmod(offset, size[ids, 1]))).T
-        a, b, c = tri[ids].transpose(1, 2, 0)
-        u, w = b - a, c - a
-        det = u[0] * w[1] - u[1] * w[0]
-        dx, dy = i - a[0], j - a[1]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            p = (dx * w[1] - dy * w[0]) / det
-            q = (u[0] * dy - u[1] * dx) / det
+        active = raw_count > 0
+        if not np.any(active):
+            continue
+        a, b, c = a[active], b[active], c[active]
+        lo_x, lo_y, sx, sy = lo_x[active], lo_y[active], sx[active], sy[active]
+        u = b - a
+        w = c - a
+        det = u[:, 0] * w[:, 1] - u[:, 1] * w[:, 0]
+        non_deg = np.abs(det) > 0.0
+        if not np.any(non_deg):
+            continue
+        a, u, w, det = a[non_deg], u[non_deg], w[non_deg], det[non_deg]
+        lo_x, lo_y, sx, sy = lo_x[non_deg], lo_y[non_deg], sx[non_deg], sy[non_deg]
+        count = sx * sy
+        total = int(count.sum())
+        ids = np.repeat(np.arange(len(count), dtype=np.int64), count)
+        offset = np.arange(total, dtype=np.int64) - np.repeat(np.cumsum(count) - count, count)
+        sy_ids = sy[ids]
+        di = offset // sy_ids
+        dj = offset - di * sy_ids
+        ii = lo_x[ids] + di
+        jj = lo_y[ids] + dj
+        dx = ii - a[ids, 0]
+        dy = jj - a[ids, 1]
+        det_ids = det[ids]
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            p = (dx * w[ids, 1] - dy * w[ids, 0]) / det_ids
+            q = (u[ids, 0] * dy - u[ids, 1] * dx) / det_ids
             valid = (p >= -1e-9) & (q >= -1e-9) & (p + q <= 1. + 1e-9)
-            height = a[2] + u[2] * p + w[2] * q
-        np.maximum.at(top, (i[valid], j[valid]), height[valid])
+        if np.any(valid):
+            iv = ids[valid]
+            height = a[iv, 2] + u[iv, 2] * p[valid] + w[iv, 2] * q[valid]
+            np.maximum.at(top, (ii[valid], jj[valid]), height)
     return top
 
 
@@ -482,9 +551,13 @@ def _envelope(v, f, base, s):
     return outer, origin, shape
 
 
-def _hollow(v, f, wall, base, iterations, fraction, up, removed):
-    frame = _frame(v, f, up)
-    local = frames.apply(frames.inverse_rigid(frame), v)
+def _hollow(v, f, wall, base, iterations, fraction, up, removed, *, _bedges=None):
+    frame = _frame(v, f, up, _bedges=_bedges)
+    rot_inv = np.eye(4)
+    rot_inv[:3, :3] = frame[:3, :3].T
+    frames.assert_rigid(rot_inv)
+    # Subtract frame origin before pure rotation to cancel ||t|| = 1000 mm drift.
+    local = frames.apply(rot_inv, v - frame[:3, 3])
     s = min(wall / 3., max(base, wall / 6.), 0.5)
     extents = np.ptp(local, axis=0) + [0., 0., base]
     if min(extents) <= 2 * wall:
@@ -517,7 +590,8 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed):
             near_rel = near_local - near_local.mean(axis=0)
             picked = _pick_canonical_direction(near_rel)
             norms = np.linalg.norm(near_rel, axis=1, keepdims=True)
-            best = int(np.argmax((near_rel / np.maximum(norms, 1e-12)) @ picked))
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                best = int(np.argmax((near_rel / np.maximum(norms, 1e-12)) @ picked))
             ic, jc = float(near[best, 0]), float(near[best, 1])
         c_eff = c_max
     radius = min(wall, (c_eff - 1) * s / 2.)
@@ -539,14 +613,16 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed):
         raise MeshError("Mẫu in còn mảnh rời")
     # Sample FINAL inner vertices against FINAL exterior triangles, excluding
     # the drain transition and drain bore wall on both sheets.
-    coords = (frames.apply(frames.inverse_rigid(local_to_lps), mesh.vertices_lps) / s).T
+    v_metric = mesh.vertices_lps - local_to_lps[:3, 3]
+    coords = (frames.apply(rot_inv, v_metric) / s).T
     depth = -ndi.map_coordinates(phi_outer, coords, order=1)
     bore = ndi.map_coordinates(drill, coords, order=1)
     inside = (depth > wall - s) & (bore > s)
-    outside = mesh.faces[((depth[mesh.faces] < s) & (bore[mesh.faces] > s)).all(axis=1)]
+    ext_vert = (depth < s) & (bore > s)
+    outside = mesh.faces[ext_vert[mesh.faces].all(axis=1)]
     if not inside.any() or not len(outside):
         raise MeshError("Thiếu mẫu đo bề dày")
-    minimum = mesh_offset.min_unsigned_distance_to_mesh(mesh.vertices_lps, outside, mesh.vertices_lps[inside])
+    minimum = mesh_offset.min_unsigned_distance_to_mesh(v_metric, outside, v_metric[inside])
     if not np.isfinite(minimum) or minimum <= 0:
         raise MeshError("Không đo được bề dày")
     return PrintModel(mesh.vertices_lps, mesh.faces, mesh.topology, mesh.self_intersections,
@@ -572,23 +648,40 @@ def hollow_print_model(vertices_lps, faces, *, wall_mm=None, base_offset_mm=4., 
         original = len(f)
         if prepare_open_ios:
             v, f, _ = ios_close._weld_exact(v, f)
-            if not ios_close.boundary_loops(f, len(v)):
+            if not len(_boundary_edges(f, len(v))):
                 raise MeshError("Chỉ chuẩn bị IOS hở")
             preset = ios_close.load_preset(ios_close.default_preset_path())
             parts = remove_small_components(v, f, min_faces=preset.min_component_faces)
             v, f = parts.vertices, parts.faces
-        count, _, pairs = self_intersections(v, f, check_patch=True, return_pairs=True)
-        if count:
-            if not prepare_open_ios:
+            v_si = v - np.median(v, axis=0)
+            count, _, pairs = self_intersections(v_si, f, check_patch=True, return_pairs=True)
+            if count:
+                parts = remove_small_components(v, np.delete(f, np.unique(pairs), axis=0),
+                                                min_faces=preset.min_component_faces)
+                v, f = parts.vertices, parts.faces
+        else:
+            v_si = v - np.median(v, axis=0)
+            if (self_intersections(v_si, f, check_patch=True)[0]
+                    or self_intersections(v, f, check_patch=True)[0]):
                 raise MeshError("Đầu vào tự giao")
-            parts = remove_small_components(v, np.delete(f, np.unique(pairs), axis=0),
-                                            min_faces=preset.min_component_faces)
-            v, f = parts.vertices, parts.faces
         report = mesh_topology_report(v, f)
         if (report.n_components != 1 or report.n_nonmanifold_edges or report.n_unreferenced_vertices
                 or not report.is_oriented
                 or report.n_zero_area_faces or report.n_index_degenerate_faces or len(f) < 2):
             raise MeshError("Thiếu hoặc sai dữ liệu IOS")
-        return _hollow(v, f, wall, base, smooth_iterations, decimate_fraction, up_lps, original - len(f))
+        bedges = _boundary_edges(f, len(v))
+        return _hollow(v, f, wall, base, smooth_iterations, decimate_fraction, up_lps,
+                       original - len(f), _bedges=bedges)
     except (frames.FrameError, ValueError, TypeError, OverflowError, np.linalg.LinAlgError) as exc:
         raise MeshError(f"Không dựng được mẫu in: {exc}") from exc
+
+
+build_hollow_model = hollow_print_model
+
+__all__ = [
+    "CleanMesh",
+    "PrintModel",
+    "build_hollow_model",
+    "clean_print_mesh",
+    "hollow_print_model",
+]

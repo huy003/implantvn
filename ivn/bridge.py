@@ -7,7 +7,7 @@ Union uses a single local grid as in crown_tibase, avoiding a remesh per join.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -116,6 +116,14 @@ class BridgeResult:
     frame: str = field(default="CBCT_LPS", init=False)
     status: str = field(default="ESTIMATED", init=False)
     requires_doctor_confirmation: bool = field(default=True, init=False)
+
+    @property
+    def min_proximal_gap_mm(self) -> Optional[float]:
+        return min(self.proximal_gaps_mm) if self.proximal_gaps_mm else None
+
+    @property
+    def min_clearance_mm(self) -> float:
+        return min((self.gingival_gap_mm, self.occlusal_gap_mm, *self.proximal_gaps_mm))
 
 
 def _unit_meshes(units, axis, settings):
@@ -305,6 +313,65 @@ def _check_relieved_profile(bridge, settings, params) -> None:
         raise BridgeError("Insufficient wall after cement relief")
 
 
+def _validate_bridge_adjacent_meshes(adjacent_meshes: Any) -> List[Mesh]:
+    """Validate an arbitrary sequence (N >= 0) of proximal context meshes fail-closed."""
+    if (
+        adjacent_meshes is None
+        or isinstance(adjacent_meshes, (bool, np.bool_, str, bytes, bytearray, dict))
+        or not hasattr(adjacent_meshes, "__len__")
+        or not hasattr(adjacent_meshes, "__getitem__")
+    ):
+        raise BridgeError("adjacent_meshes must be a sequence of (vertices, faces) meshes")
+    items: List[Mesh] = []
+    for idx in range(len(adjacent_meshes)):
+        mesh = adjacent_meshes[idx]
+        if (
+            mesh is None
+            or isinstance(mesh, (bool, np.bool_, str, bytes, bytearray, dict))
+            or not hasattr(mesh, "__len__")
+            or not hasattr(mesh, "__getitem__")
+            or len(mesh) != 2
+        ):
+            raise BridgeError(f"Invalid proximal mesh at index {idx}")
+        raw_v, raw_f = mesh[0], mesh[1]
+        if raw_v is None or raw_f is None or isinstance(
+            raw_v, (bool, np.bool_, str, bytes, bytearray, dict)
+        ) or isinstance(raw_f, (bool, np.bool_, str, bytes, bytearray, dict)):
+            raise BridgeError(f"Invalid proximal mesh arrays at index {idx}")
+        arr_v = np.asarray(raw_v)
+        arr_f = np.asarray(raw_f)
+        if (
+            arr_v.dtype == np.dtype(bool)
+            or np.iscomplexobj(arr_v)
+            or arr_v.dtype.kind not in "fiu"
+            or arr_v.ndim != 2
+            or arr_v.shape[1] != 3
+            or arr_v.shape[0] < 4
+            or not np.all(np.isfinite(arr_v))
+        ):
+            raise BridgeError(f"Invalid proximal vertices at index {idx}")
+        if (
+            arr_f.dtype == np.dtype(bool)
+            or np.iscomplexobj(arr_f)
+            or arr_f.dtype.kind not in "iu"
+            or arr_f.ndim != 2
+            or arr_f.shape[1] != 3
+            or arr_f.shape[0] < 4
+        ):
+            raise BridgeError(f"Invalid proximal faces at index {idx}")
+        other = _mesh_query((arr_v, arr_f), "proximal")
+        report = mesh_topology_report(other.vertices, other.faces)
+        if (
+            not report.is_closed_manifold
+            or report.n_duplicate_vertices
+            or report.n_unreferenced_vertices
+            or self_intersections(other.vertices, other.faces, check_patch=True)[0]
+        ):
+            raise BridgeError("Invalid proximal context")
+        items.append((other.vertices, other.faces))
+    return items
+
+
 def build_bridge(design: BridgeDesign, *, insertion_pose_lps: np.ndarray,
                  collision_settings: BridgeCollisionSettings) -> BridgeResult:
     """Build and audit the final envelope, leaving all input meshes and plans unchanged."""
@@ -318,8 +385,7 @@ def build_bridge(design: BridgeDesign, *, insertion_pose_lps: np.ndarray,
     settings, params = collision_settings.crown, collision_settings.tibase
     if axis @ _unit_direction(settings.direction_lps, "occlusal direction") >= 0:
         raise BridgeError("Occlusal direction must oppose insertion")
-    if len(design.adjacent_meshes) > 2:
-        raise BridgeError("Expected at most two proximal meshes")
+    adj_meshes = _validate_bridge_adjacent_meshes(design.adjacent_meshes)
     width = _number(design.connector_width_mm, "width")
     height = _number(design.connector_height_mm, "height")
     units = design.units
@@ -342,11 +408,24 @@ def build_bridge(design: BridgeDesign, *, insertion_pose_lps: np.ndarray,
                     max(collision_settings.min_occlusal_gap_mm, cfg.occlusal_band_mm[0]))
     proximal = tuple(_gap(bridge, mesh, "proximal",
                           max(collision_settings.min_proximal_gap_mm, cfg.proximal_band_mm[0]))
-                     for mesh in design.adjacent_meshes)
-    result = resolve_collisions_bsr((v, f), design.adjacent_meshes, opposing_mesh=design.opposing_mesh,
-                                    settings=settings)
-    if result.modes:
-        raise BridgeError("Bridge adjustment would alter confirmed supports")
+                     for mesh in adj_meshes)
+    if len(adj_meshes) <= 2:
+        result = resolve_collisions_bsr((v, f), adj_meshes, opposing_mesh=design.opposing_mesh,
+                                        settings=settings)
+        if result.modes:
+            raise BridgeError("Bridge adjustment would alter confirmed supports")
+    else:
+        result = resolve_collisions_bsr((v, f), adj_meshes[:2], opposing_mesh=design.opposing_mesh,
+                                        settings=settings)
+        if result.modes:
+            raise BridgeError("Bridge adjustment would alter confirmed supports")
+        for start_idx in range(2, len(adj_meshes), 2):
+            extra_res = resolve_collisions_bsr(
+                (v, f), adj_meshes[start_idx:start_idx + 2], opposing_mesh=design.opposing_mesh,
+                settings=settings,
+            )
+            if extra_res.modes:
+                raise BridgeError("Bridge adjustment would alter confirmed supports")
     wall = result.min_sampled_wall_mm - params.gap_mm
     if not np.isfinite(wall) or wall < max(cfg.min_wall_mm, params.min_thickness_mm):
         raise BridgeError("Insufficient wall after cement relief")

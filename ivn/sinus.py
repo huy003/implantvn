@@ -49,6 +49,8 @@ from ivn.geom.grid import (
 __all__ = [
     "ResidualBoneHeightResult",
     "SinusError",
+    "SinusLiftDomeResult",
+    "SinusReadinessMetrics",
     "SinusSegmentationResult",
     "directional_voxel_half_extent_mm",
     "implant_sinus_first_floor_protrusion_upper_bound_mm",
@@ -56,6 +58,8 @@ __all__ = [
     "implant_sinus_protrusion_upper_bound_mm",
     "residual_bone_height",
     "segment_sinus_roi",
+    "sinus_lift_dome",
+    "sinus_readiness_metrics",
 ]
 
 _FOV_INDEX_EPS = 1e-6
@@ -73,6 +77,13 @@ _MIN_CBCT_BONE_MEDIAN_HU = 50.0
 
 RBH_STATUS_CERTIFIED = "CERTIFIED"
 RBH_STATUS_UNKNOWN = "UNKNOWN"
+RBH_STATUS_UNMEASURED = "UNMEASURED"
+_ALLOWED_DOME_RBH_STATUSES = (RBH_STATUS_CERTIFIED, RBH_STATUS_UNKNOWN)
+_ALLOWED_READINESS_RBH_STATUSES = (
+    RBH_STATUS_CERTIFIED,
+    RBH_STATUS_UNKNOWN,
+    RBH_STATUS_UNMEASURED,
+)
 RBH_UNKNOWN_REASON = "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận"
 
 
@@ -162,6 +173,114 @@ class ResidualBoneHeightResult:
     sinus_floor_lower_bound_point_lps: tuple[float, float, float] | None = None
 
 
+@dataclass(frozen=True)
+class SinusReadinessMetrics:
+    """Pure-numeric + fixed-enum zero-PHI readiness diagnostics for L6 real-sinus evaluation."""
+
+    voxel_volume_mm3: float
+    voxel_spacing_mm: tuple[float, float, float]
+    anisotropy_ratio: float
+    bone_voxel_count: int
+    bone_volume_mm3: float
+    sinus_voxel_count: int
+    sinus_volume_mm3: float
+    truncated_sinus: bool
+    truncated_bone: bool
+    fov_truncated_face_count: int
+    rbh_status: str
+    rbh_lower_bound_mm: float | None = None
+    rbh_display_mm: float | None = None
+    rbh_discretization_mm: float | None = None
+    sinus_gap_mm: float | None = None
+    dome_analytic_volume_mm3: float | None = None
+    dome_planned_volume_mm3: float | None = None
+    dome_discretization_uncertainty_mm3: float | None = None
+    dome_volume_rel_diff: float | None = None
+    ridge_graft_volume_mm3: float | None = None
+    l6_quant_ready: bool = False
+    blocker_code: str = "SINUS_UNMEASURED"
+    schema_version: int = 1
+    frame: str = "CBCT_LPS"
+    status: str = "ESTIMATED"
+    requires_doctor_confirmation: bool = True
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": int(self.schema_version),
+            "frame": str(self.frame),
+            "status": str(self.status),
+            "requires_doctor_confirmation": bool(self.requires_doctor_confirmation),
+            "voxel_volume_mm3": float(self.voxel_volume_mm3),
+            "voxel_spacing_mm": tuple(float(v) for v in self.voxel_spacing_mm),
+            "anisotropy_ratio": float(self.anisotropy_ratio),
+            "bone_voxel_count": int(self.bone_voxel_count),
+            "bone_volume_mm3": float(self.bone_volume_mm3),
+            "sinus_voxel_count": int(self.sinus_voxel_count),
+            "sinus_volume_mm3": float(self.sinus_volume_mm3),
+            "truncated_sinus": bool(self.truncated_sinus),
+            "truncated_bone": bool(self.truncated_bone),
+            "fov_truncated_face_count": int(self.fov_truncated_face_count),
+            "rbh_status": str(self.rbh_status),
+            "rbh_lower_bound_mm": (
+                None if self.rbh_lower_bound_mm is None else float(self.rbh_lower_bound_mm)
+            ),
+            "rbh_display_mm": (
+                None if self.rbh_display_mm is None else float(self.rbh_display_mm)
+            ),
+            "rbh_discretization_mm": (
+                None if self.rbh_discretization_mm is None else float(self.rbh_discretization_mm)
+            ),
+            "sinus_gap_mm": None if self.sinus_gap_mm is None else float(self.sinus_gap_mm),
+            "dome_analytic_volume_mm3": (
+                None
+                if self.dome_analytic_volume_mm3 is None
+                else float(self.dome_analytic_volume_mm3)
+            ),
+            "dome_planned_volume_mm3": (
+                None
+                if self.dome_planned_volume_mm3 is None
+                else float(self.dome_planned_volume_mm3)
+            ),
+            "dome_discretization_uncertainty_mm3": (
+                None
+                if self.dome_discretization_uncertainty_mm3 is None
+                else float(self.dome_discretization_uncertainty_mm3)
+            ),
+            "dome_volume_rel_diff": (
+                None if self.dome_volume_rel_diff is None else float(self.dome_volume_rel_diff)
+            ),
+            "ridge_graft_volume_mm3": (
+                None if self.ridge_graft_volume_mm3 is None else float(self.ridge_graft_volume_mm3)
+            ),
+            "l6_quant_ready": bool(self.l6_quant_ready),
+            "blocker_code": str(self.blocker_code),
+        }
+
+
+@dataclass(frozen=True)
+class SinusLiftDomeResult:
+    """SE(3)-invariant paraboloid maxillary sinus floor elevation dome above certified bone."""
+
+    analytic_volume_mm3: float
+    planned_volume_mm3: float
+    planned_volume_cm3: float
+    discretization_uncertainty_mm3: float
+    elevation_height_mm: float
+    lift_radius_mm: float
+    error_budget_mm: float
+    approach: str
+    rbh_lower_bound_mm: float | None
+    rbh_after_budget_mm: float | None
+    rbh_display_mm: float
+    rbh_status: str
+    graft_mask: Any
+    not_a_biological_prediction: bool = True
+    status: str = "ESTIMATED"
+    requires_doctor_confirmation: bool = True
+    frame: str = "CBCT_LPS"
+    provenance: dict[str, Any] = field(default_factory=dict)
+
+
 # --- Internal validation & low-memory geometry helpers ---------------------
 
 
@@ -234,7 +353,127 @@ def directional_voxel_half_extent_mm(
     except GeometryError as exc:
         raise SinusError(str(exc)) from exc
     _, axis_unit = _validate_unit_vector(axis_lps, "axis_lps")
-    return float(0.5 * np.sum(np.abs(aff[:3, :3].T @ axis_unit)))
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        return float(0.5 * np.sum(np.abs(aff[:3, :3].T @ axis_unit)))
+
+
+def _check_finite_under_mask(vol_data: np.ndarray, mask: np.ndarray, name: str) -> None:
+    """Low-memory slice-by-slice check rejecting NaN/Inf intensities under ``mask``."""
+    if not np.issubdtype(vol_data.dtype, np.floating):
+        return
+    for k in range(vol_data.shape[0]):
+        mk = mask[k]
+        if bool(mk.any()):
+            if not bool(np.all(np.isfinite(vol_data[k][mk]))):
+                raise SinusError(
+                    f"vol.data contains non-finite (NaN/Inf) intensities inside {name} — fail closed"
+                )
+
+
+def _compose_readiness_metrics(
+    aff: np.ndarray,
+    *,
+    bone_voxel_count: int,
+    sinus_voxel_count: int,
+    truncated_sinus: bool,
+    truncated_bone: bool,
+    fov_truncated_face_count: int,
+    rbh_status: str = "UNMEASURED",
+    rbh_lower_bound_mm: float | None = None,
+    rbh_display_mm: float | None = None,
+    rbh_discretization_mm: float | None = None,
+    sinus_gap_mm: float | None = None,
+    dome_analytic_volume_mm3: float | None = None,
+    dome_planned_volume_mm3: float | None = None,
+    dome_discretization_uncertainty_mm3: float | None = None,
+    ridge_graft_volume_mm3: float | None = None,
+    sinus_absent: bool = False,
+) -> SinusReadinessMetrics:
+    if (
+        isinstance(rbh_status, bool)
+        or not isinstance(rbh_status, str)
+        or rbh_status not in _ALLOWED_READINESS_RBH_STATUSES
+    ):
+        raise SinusError("rbh_status: invalid readiness enum value — fail closed")
+    if rbh_lower_bound_mm is not None:
+        rbh_lower_bound_mm = _validate_finite_float(rbh_lower_bound_mm, "rbh_lower_bound_mm")
+    if rbh_display_mm is not None:
+        rbh_display_mm = _validate_finite_float(rbh_display_mm, "rbh_display_mm")
+    if rbh_discretization_mm is not None:
+        rbh_discretization_mm = _validate_finite_float(
+            rbh_discretization_mm, "rbh_discretization_mm"
+        )
+    if sinus_gap_mm is not None:
+        sinus_gap_mm = _validate_finite_float(sinus_gap_mm, "sinus_gap_mm")
+    if dome_analytic_volume_mm3 is not None:
+        dome_analytic_volume_mm3 = _validate_finite_float(
+            dome_analytic_volume_mm3, "dome_analytic_volume_mm3"
+        )
+    if dome_planned_volume_mm3 is not None:
+        dome_planned_volume_mm3 = _validate_finite_float(
+            dome_planned_volume_mm3, "dome_planned_volume_mm3"
+        )
+    if dome_discretization_uncertainty_mm3 is not None:
+        dome_discretization_uncertainty_mm3 = _validate_finite_float(
+            dome_discretization_uncertainty_mm3, "dome_discretization_uncertainty_mm3"
+        )
+    if ridge_graft_volume_mm3 is not None:
+        ridge_graft_volume_mm3 = _validate_finite_float(
+            ridge_graft_volume_mm3, "ridge_graft_volume_mm3"
+        )
+    col_norms = tuple(float(np.linalg.norm(aff[:3, k])) for k in range(3))
+    vox_vol = abs(float(np.linalg.det(aff[:3, :3])))
+    min_sp = min(col_norms)
+    max_sp = max(col_norms)
+    aniso = float(max_sp / min_sp) if min_sp > 0.0 else float("inf")
+    dome_rel: float | None = None
+    if (
+        dome_analytic_volume_mm3 is not None
+        and dome_planned_volume_mm3 is not None
+        and dome_analytic_volume_mm3 > 0.0
+    ):
+        dome_rel = float(
+            abs(dome_planned_volume_mm3 - dome_analytic_volume_mm3) / dome_analytic_volume_mm3
+        )
+    if sinus_absent or sinus_voxel_count <= 0:
+        ready = False
+        blocker = "SINUS_ABSENT"
+    elif truncated_sinus:
+        ready = False
+        blocker = "SINUS_FOV_TRUNCATED"
+    elif rbh_status == "UNMEASURED":
+        ready = False
+        blocker = "SINUS_UNMEASURED"
+    elif rbh_status != RBH_STATUS_CERTIFIED or rbh_lower_bound_mm is None:
+        ready = False
+        blocker = "RBH_UNCERTIFIED"
+    else:
+        ready = bone_voxel_count > 0 and sinus_voxel_count > 0
+        blocker = "NONE" if ready else "SINUS_ABSENT"
+    return SinusReadinessMetrics(
+        voxel_volume_mm3=vox_vol,
+        voxel_spacing_mm=col_norms,
+        anisotropy_ratio=aniso,
+        bone_voxel_count=int(bone_voxel_count),
+        bone_volume_mm3=float(bone_voxel_count) * vox_vol,
+        sinus_voxel_count=int(sinus_voxel_count),
+        sinus_volume_mm3=float(sinus_voxel_count) * vox_vol,
+        truncated_sinus=bool(truncated_sinus),
+        truncated_bone=bool(truncated_bone),
+        fov_truncated_face_count=int(fov_truncated_face_count),
+        rbh_status=str(rbh_status),
+        rbh_lower_bound_mm=rbh_lower_bound_mm,
+        rbh_display_mm=rbh_display_mm,
+        rbh_discretization_mm=rbh_discretization_mm,
+        sinus_gap_mm=sinus_gap_mm,
+        dome_analytic_volume_mm3=dome_analytic_volume_mm3,
+        dome_planned_volume_mm3=dome_planned_volume_mm3,
+        dome_discretization_uncertainty_mm3=dome_discretization_uncertainty_mm3,
+        dome_volume_rel_diff=dome_rel,
+        ridge_graft_volume_mm3=ridge_graft_volume_mm3,
+        l6_quant_ready=bool(ready),
+        blocker_code=blocker,
+    )
 
 
 def _min_noise_voxels_for_affine(aff: np.ndarray) -> int:
@@ -300,7 +539,9 @@ def _audit_connected_air_fov(
             return base_fov
         air_vals = vol_data[crop0][air_crop0]
         if not bool(np.all(np.isfinite(air_vals))):
-            return base_fov
+            raise SinusError(
+                "vol.data contains non-finite (NaN/Inf) intensities inside sinus mask — fail closed"
+            )
         air_hi = float(air_vals.max())
         bone_b = _tight_mask_bounds_kji(bone_mask)
         if bone_b is None:
@@ -312,7 +553,9 @@ def _audit_connected_air_fov(
         )
         bone_vals = vol_data[b_crop][bone_mask[b_crop]]
         if not bool(np.all(np.isfinite(bone_vals))):
-            return base_fov
+            raise SinusError(
+                "vol.data contains non-finite (NaN/Inf) intensities inside bone_mask — fail closed"
+            )
         # S-2a (AUDIT-V256R): Stateless, partial-volume-robust air/bone separation.
         # Anatomical bone segmentations (e.g. real_upper maxilla_skull) can include isolated
         # partial-volume air border voxels (-998 HU); use robust median bone intensity rather
@@ -328,17 +571,26 @@ def _audit_connected_air_fov(
     else:
         thr = float(air_threshold)
 
+    is_float_vol = np.issubdtype(vol_data.dtype, np.floating)
     struct6 = ndimage.generate_binary_structure(3, 1)
     shape = np.asarray(vol_data.shape, dtype=np.int64)
     face_names = ("k", "j", "i")
     step_pads = np.ones((3, 2), dtype=np.int64)
     while True:
-        crop = (
+        k_s, j_s, i_s = (
             slice(int(bounds[0, 0]), int(bounds[0, 1])),
             slice(int(bounds[1, 0]), int(bounds[1, 1])),
             slice(int(bounds[2, 0]), int(bounds[2, 1])),
         )
-        allowed = vol_data[crop] <= thr
+        crop = (k_s, j_s, i_s)
+        if is_float_vol:
+            for kk in range(int(bounds[0, 0]), int(bounds[0, 1])):
+                if not bool(np.all(np.isfinite(vol_data[kk, j_s, i_s]))):
+                    raise SinusError(
+                        "vol.data contains non-finite (NaN/Inf) intensities in connected sinus region — fail closed"
+                    )
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            allowed = vol_data[crop] <= thr
         if bone_mask is not None:
             allowed &= ~bone_mask[crop]
         connected = ndimage.binary_propagation(
@@ -377,6 +629,10 @@ def _validate_volume(vol: object) -> tuple[np.ndarray, np.ndarray, tuple[float, 
         raise SinusError(f"vol: expected Volume, got {type(vol).__name__}")
     if not isinstance(vol.data, np.ndarray) or vol.data.ndim != 3:
         raise SinusError("vol.data: must be a 3D numpy.ndarray [k, j, i]")
+    if vol.data.dtype == np.dtype(bool) or np.iscomplexobj(vol.data):
+        raise SinusError(
+            f"vol.data: boolean or complex dtype is not allowed, got {vol.data.dtype}"
+        )
     if not (
         np.issubdtype(vol.data.dtype, np.floating) or np.issubdtype(vol.data.dtype, np.integer)
     ):
@@ -407,8 +663,12 @@ def _validate_roi_lps(
     roi_lps: object,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """Validate ``roi_lps = ((xmin, ymin, zmin), (xmax, ymax, zmax))`` with ``min < max``."""
-    if roi_lps is None or isinstance(roi_lps, (str, bytes)):
+    if roi_lps is None or isinstance(roi_lps, (str, bytes, bool, np.bool_)):
         raise SinusError("roi_lps: expected ((xmin, ymin, zmin), (xmax, ymax, zmax))")
+    if isinstance(roi_lps, np.ndarray) and (
+        roi_lps.dtype == np.dtype(bool) or np.iscomplexobj(roi_lps) or roi_lps.shape != (2, 3)
+    ):
+        raise SinusError(f"roi_lps: invalid ndarray shape/dtype ({roi_lps.shape}, {roi_lps.dtype})")
     try:
         bounds = list(roi_lps)  # type: ignore[arg-type]
     except TypeError as exc:
@@ -543,6 +803,10 @@ def _select_sinus_air_component(
         jj = np.arange(j0, j0 + sub_nj, dtype=np.float64)[None, :, None]
         ii = np.arange(i0, i0 + sub_ni, dtype=np.float64)[None, None, :]
 
+        # Evaluate ROI coordinates relative to aff[:3, 3] so ||t|| = 1000 mm cancels exactly.
+        x0, x1 = float(x0) - float(aff[0, 3]), float(x1) - float(aff[0, 3])
+        y0, y1 = float(y0) - float(aff[1, 3]), float(y1) - float(aff[1, 3])
+        z0, z1 = float(z0) - float(aff[2, 3]), float(z1) - float(aff[2, 3])
         cand_set = set(cand_labels)
         face_counts: dict[int, int] = {lbl: 0 for lbl in cand_labels}
         coords_lps: list[np.ndarray] = []
@@ -552,7 +816,6 @@ def _select_sinus_air_component(
                 aff[axis_idx, 0] * ii
                 + aff[axis_idx, 1] * jj
                 + aff[axis_idx, 2] * kk
-                + aff[axis_idx, 3]
             )
             for lbl_val in np.unique(labeled[coord <= (lo_val + pad)]):
                 lbl = int(lbl_val)
@@ -833,11 +1096,12 @@ def _select_sinus_air_component(
     sz_mm, sy_mm, sx_mm = spacing[2], spacing[1], spacing[0]
     edt = ndimage.distance_transform_edt(air_sub, sampling=(sz_mm, sy_mm, sx_mm))
     seed_local = np.unravel_index(int(np.argmax(edt)), air_sub.shape)
-    seed_ijk = np.array(
-        [float(seed_local[2] + i0), float(seed_local[1] + j0), float(seed_local[0] + k0), 1.0],
+    seed_ijk3 = np.array(
+        [float(seed_local[2] + i0), float(seed_local[1] + j0), float(seed_local[0] + k0)],
         dtype=np.float64,
     )
-    seed_xyz = (aff @ seed_ijk)[:3]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        seed_xyz = (aff[:3, :3] @ seed_ijk3) + aff[:3, 3]
     seed_lps = (float(seed_xyz[0]), float(seed_xyz[1]), float(seed_xyz[2]))
     return air_sub, seed_lps
 
@@ -886,12 +1150,14 @@ def segment_sinus_roi(
     (x0, y0, z0), (x1, y1, z1) = roi_clean
 
     # Check all 8 LPS corners against volume FOV in continuous voxel index space.
+    # Subtract aff[:3, 3] before inv_aff[:3, :3] to cancel ||t|| = 1000 mm translation drift.
     corners_lps = np.array(
         [[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)],
         dtype=np.float64,
     )
     inv_aff = np.linalg.inv(aff)
-    corners_ijk = (inv_aff[:3, :3] @ corners_lps.T).T + inv_aff[:3, 3]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        corners_ijk = (inv_aff[:3, :3] @ (corners_lps - aff[:3, 3]).T).T
 
     nk, nj, ni = vol_data.shape
     max_idx = np.array([ni - 1, nj - 1, nk - 1], dtype=np.float64)
@@ -910,17 +1176,20 @@ def segment_sinus_roi(
         raise SinusError("roi_lps maps to an empty voxel region")
 
     # Determine exact voxel centers inside roi_lps using sequential per-axis evaluation
-    # to avoid allocating full-volume or redundant 3D coordinate float arrays.
+    # relative to aff[:3, 3] to eliminate ||t|| = 1000 mm cancellation error.
     kk = np.arange(k0, k1, dtype=np.float64)[:, None, None]
     jj = np.arange(j0, j1, dtype=np.float64)[None, :, None]
     ii = np.arange(i0, i1, dtype=np.float64)[None, None, :]
 
-    coord = aff[0, 0] * ii + aff[0, 1] * jj + aff[0, 2] * kk + aff[0, 3]
-    in_roi = (coord >= x0 - _ROI_LPS_EPS) & (coord <= x1 + _ROI_LPS_EPS)
-    coord = aff[1, 0] * ii + aff[1, 1] * jj + aff[1, 2] * kk + aff[1, 3]
-    in_roi &= (coord >= y0 - _ROI_LPS_EPS) & (coord <= y1 + _ROI_LPS_EPS)
-    coord = aff[2, 0] * ii + aff[2, 1] * jj + aff[2, 2] * kk + aff[2, 3]
-    in_roi &= (coord >= z0 - _ROI_LPS_EPS) & (coord <= z1 + _ROI_LPS_EPS)
+    x0_r, x1_r = x0 - float(aff[0, 3]), x1 - float(aff[0, 3])
+    y0_r, y1_r = y0 - float(aff[1, 3]), y1 - float(aff[1, 3])
+    z0_r, z1_r = z0 - float(aff[2, 3]), z1 - float(aff[2, 3])
+    coord = aff[0, 0] * ii + aff[0, 1] * jj + aff[0, 2] * kk
+    in_roi = (coord >= x0_r - _ROI_LPS_EPS) & (coord <= x1_r + _ROI_LPS_EPS)
+    coord = aff[1, 0] * ii + aff[1, 1] * jj + aff[1, 2] * kk
+    in_roi &= (coord >= y0_r - _ROI_LPS_EPS) & (coord <= y1_r + _ROI_LPS_EPS)
+    coord = aff[2, 0] * ii + aff[2, 1] * jj + aff[2, 2] * kk
+    in_roi &= (coord >= z0_r - _ROI_LPS_EPS) & (coord <= z1_r + _ROI_LPS_EPS)
     del coord
 
     if not in_roi.any():
@@ -985,6 +1254,18 @@ def segment_sinus_roi(
         initial_bounds_kji=((k0, k1), (j0, j1), (i0, i1)),
     )
 
+    bone_fov_seg = audit_sinus_fov(LabelMap(bone_mask, aff))
+    bone_vox_cnt = int(bone_sub.sum())
+    air_vox_cnt = int(air_sub.sum())
+    seg_readiness = _compose_readiness_metrics(
+        aff,
+        bone_voxel_count=bone_vox_cnt,
+        sinus_voxel_count=air_vox_cnt,
+        truncated_sinus=connected_fov.truncated,
+        truncated_bone=bone_fov_seg.truncated,
+        fov_truncated_face_count=len(connected_fov.touched_faces),
+    )
+
     return SinusSegmentationResult(
         bone_mask=bone_mask,
         air_mask=air_mask,
@@ -997,14 +1278,15 @@ def segment_sinus_roi(
             "frame": "CBCT_LPS",
             "units": "mm",
             "roi_voxel_bounds_kji": ((k0, k1), (j0, j1), (i0, i1)),
-            "bone_voxel_count": int(bone_sub.sum()),
-            "air_voxel_count": int(air_sub.sum()),
+            "bone_voxel_count": bone_vox_cnt,
+            "air_voxel_count": air_vox_cnt,
             "air_seed_lps": tuple(round(v, 4) for v in seed_lps),
             "truncated_sinus": connected_fov.truncated,
             "sinus_fov_faces": connected_fov.touched_faces,
             "min_noise_filter_volume_mm3": _MIN_NOISE_FILTER_VOLUME_MM3,
             "min_noise_filter_voxels": int(min_noise_vox),
             "review_status": "unreviewed",
+            "sinus_readiness_metrics": seg_readiness.as_dict(),
         },
     )
 
@@ -1029,8 +1311,10 @@ def _certified_bone_run(
     if ni < 2 or nj < 2 or nk < 2 or not (t_hi > t_lo):
         return None
     inv = np.linalg.inv(aff)
-    o_ijk = inv[:3, :3] @ origin + inv[:3, 3]
-    d_ijk = inv[:3, :3] @ axis
+    orig_rel = origin - aff[:3, 3]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        o_ijk = inv[:3, :3] @ orig_rel
+        d_ijk = inv[:3, :3] @ axis
     cuts = [float(t_lo), float(t_hi)]
     for dim in range(3):
         if abs(float(d_ijk[dim])) < 1e-12:
@@ -1104,8 +1388,9 @@ def _certified_bone_run(
                 cj = base[1] + ((off >> 1) & 1)
                 ck = base[2] + ((off >> 2) & 1)
                 val = bone_arr[ck, cj, ci]
-                pts = (aff[:3, :3] @ np.stack([ci, cj, ck], 0).astype(np.float64)).T + aff[:3, 3]
-                sc = (pts - origin[None, :]) @ axis
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    pts_rel = (aff[:3, :3] @ np.stack([ci, cj, ck], 0).astype(np.float64)).T
+                    sc = (pts_rel - orig_rel[None, :]) @ axis
                 if bool(val.any()):
                     ok_corner_b.append(float(sc[val].min()))
                 if bool((~val).any()):
@@ -1137,8 +1422,9 @@ def _ray_certified_interior_run(
     if ni < 2 or nj < 2 or nk < 2 or not (t_hi > t_lo):
         return None
     inv = np.linalg.inv(aff)
-    o_ijk = inv[:3, :3] @ origin + inv[:3, 3]
-    d_ijk = inv[:3, :3] @ axis
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        o_ijk = inv[:3, :3] @ (origin - aff[:3, 3])
+        d_ijk = inv[:3, :3] @ axis
     cuts = [float(t_lo), float(t_hi)]
     for dim in range(3):
         if abs(float(d_ijk[dim])) < 1e-12:
@@ -1203,8 +1489,9 @@ def _nearest_bone_window_start(
     if ni < 2 or nj < 2 or nk < 2:
         return float(t_crest)
     inv = np.linalg.inv(aff)
-    o_ijk = inv[:3, :3] @ origin + inv[:3, 3]
-    d_ijk = inv[:3, :3] @ axis
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        o_ijk = inv[:3, :3] @ (origin - aff[:3, 3])
+        d_ijk = inv[:3, :3] @ axis
     hi_idx = (ni - 1.0, nj - 1.0, nk - 1.0)
     t_a, t_b = -math.inf, math.inf
     for dim in range(3):
@@ -1400,6 +1687,8 @@ def residual_bone_height(
         explicit_affine=sinus_affine,
         affine_name="sinus_affine",
     )
+    _check_finite_under_mask(vol_data, bone_arr, "bone_mask")
+    _check_finite_under_mask(vol_data, sinus_arr, "sinus_floor_or_cavity_mask")
 
     sinus_fov = _audit_connected_air_fov(
         vol_data,
@@ -1428,21 +1717,42 @@ def residual_bone_height(
     site_vec = np.array(site_tuple, dtype=np.float64)
     rho_dir = directional_voxel_half_extent_mm(aff, axis_unit)
 
+    # Cancel ||t|| = 1000 mm translation before axial trace and restore LPS offsets after.
+    t_aff = aff[:3, 3].copy()
+    aff_zero = aff.copy()
+    aff_zero[:3, 3] = 0.0
+    vol_zero = Volume(
+        data=vol_data, affine=aff_zero, spacing=vol.spacing, series_uid=vol.series_uid
+    )
+    site_rel = site_vec - t_aff
+
     try:
-        trace = _trace_axial_bone_height(
-            bone_arr,
-            sinus_arr,
-            vol,
-            site_vec,
-            axis_unit,
-            error_budget_mm=budget,
-            structure_name="maxillary_sinus",
-            step_mm=step,
-            walk_back_to_crest=True,
-            stop_at_struct_entry=False,
-        )
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            trace = _trace_axial_bone_height(
+                bone_arr,
+                sinus_arr,
+                vol_zero,
+                site_rel,
+                axis_unit,
+                error_budget_mm=budget,
+                structure_name="maxillary_sinus",
+                step_mm=step,
+                walk_back_to_crest=True,
+                stop_at_struct_entry=False,
+            )
     except GeometryError as exc:
         raise SinusError(str(exc)) from exc
+
+    crest_pt_lps = (
+        float(trace.crest_point_lps[0] + t_aff[0]) + 0.0,
+        float(trace.crest_point_lps[1] + t_aff[1]) + 0.0,
+        float(trace.crest_point_lps[2] + t_aff[2]) + 0.0,
+    )
+    floor_pt_lps = (
+        float(trace.end_point_lps[0] + t_aff[0]) + 0.0,
+        float(trace.end_point_lps[1] + t_aff[1]) + 0.0,
+        float(trace.end_point_lps[2] + t_aff[2]) + 0.0,
+    )
 
     run = None
     interior_run = None
@@ -1464,6 +1774,7 @@ def residual_bone_height(
         lb_mm = None
         lb_after = None
         lb_pt = None
+        rbh_stat = RBH_STATUS_UNKNOWN
         lb_prov: dict[str, Any] = {
             "rbh_lower_bound_certified": False,
             # K11h (Owner A, 10/12): UNKNOWN is an explicit state, never 0 and never ``rbh_mm``.
@@ -1480,6 +1791,7 @@ def residual_bone_height(
         lb_pt = (float(end_lb[0]) + 0.0, float(end_lb[1]) + 0.0, float(end_lb[2]) + 0.0)
         cert_floor_pt = lb_pt
         cert_span_mm = lb_mm
+        rbh_stat = RBH_STATUS_CERTIFIED
         lb_prov = {
             "rbh_lower_bound_certified": True,
             "rbh_status": RBH_STATUS_CERTIFIED,
@@ -1489,6 +1801,20 @@ def residual_bone_height(
         }
 
     disc_mm = float(min(float(trace.discretization_mm), float(rho_dir)))
+    gap_mm = float(max(0.0, trace.struct_contact_t_mm - trace.t_end_mm))
+    rbh_readiness = _compose_readiness_metrics(
+        aff,
+        bone_voxel_count=int(np.count_nonzero(bone_arr)),
+        sinus_voxel_count=int(np.count_nonzero(sinus_arr)),
+        truncated_sinus=sinus_fov.truncated,
+        truncated_bone=bone_fov.truncated,
+        fov_truncated_face_count=len(sinus_fov.touched_faces),
+        rbh_status=rbh_stat,
+        rbh_lower_bound_mm=lb_mm,
+        rbh_display_mm=float(trace.height_mm),
+        rbh_discretization_mm=disc_mm,
+        sinus_gap_mm=gap_mm,
+    )
     return ResidualBoneHeightResult(
         rbh_lower_bound_mm=lb_mm,
         rbh_lower_bound_after_budget_mm=lb_after,
@@ -1497,8 +1823,8 @@ def residual_bone_height(
         rbh_after_budget_mm=trace.height_after_budget_mm - inward,
         error_budget_mm=trace.error_budget_mm,
         discretization_mm=disc_mm,
-        crest_point_lps=trace.crest_point_lps,
-        sinus_floor_point_lps=trace.end_point_lps,
+        crest_point_lps=crest_pt_lps,
+        sinus_floor_point_lps=floor_pt_lps,
         site_lps=site_tuple,
         axis_lps=(float(axis_unit[0]), float(axis_unit[1]), float(axis_unit[2])),
         provenance={
@@ -1511,7 +1837,7 @@ def residual_bone_height(
             "t_crest_mm": trace.t_crest_mm,
             "t_sinus_floor_mm": trace.t_end_mm,
             "sinus_contact_t_mm": trace.struct_contact_t_mm,
-            "sinus_gap_mm": float(max(0.0, trace.struct_contact_t_mm - trace.t_end_mm)),
+            "sinus_gap_mm": gap_mm,
             "bone_mask_source": bone_source,
             "sinus_mask_source": sinus_source,
             "truncated_sinus": sinus_fov.truncated,
@@ -1522,6 +1848,7 @@ def residual_bone_height(
             "ray_has_certified_bone_cell": cert_floor_pt is not None,
             "ray_certified_bone_span_mm": cert_span_mm,
             "ray_certified_floor_point_lps": cert_floor_pt,
+            "sinus_readiness_metrics": rbh_readiness.as_dict(),
             **lb_prov,
         },
     )
@@ -1681,6 +2008,7 @@ def _cylinder_certified_runs(
     bone_arr, _src = _unpack_and_validate_mask(
         bone_mask, shape, aff, "bone_mask", explicit_affine=bone_affine, affine_name="bone_affine"
     )
+    _check_finite_under_mask(vol_data, bone_arr, "bone_mask")
     p0 = np.array(_validate_vec3(platform_lps, "platform_lps"), dtype=np.float64)
     ax = np.array(_validate_vec3(axis_lps, "axis_lps"), dtype=np.float64)
     nrm = float(np.linalg.norm(ax))
@@ -1699,8 +2027,9 @@ def _cylinder_certified_runs(
     )
     pad = radius + 2.0 * rho  # K11g: window of _first_floor_alternation reaches cell CORNERS (2 rho)
     inv = np.linalg.inv(aff)
-    c0_ijk = inv[:3, :3] @ p0 + inv[:3, 3]
-    c1_ijk = inv[:3, :3] @ (p0 + length * ax) + inv[:3, 3]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        c0_ijk = inv[:3, :3] @ (p0 - aff[:3, 3])
+        c1_ijk = c0_ijk + length * (inv[:3, :3] @ ax)
     # Exact SO(3)/SE(3)-invariant index radius of an Euclidean ball of radius `pad`:
     delta_ijk = pad * np.linalg.norm(inv[:3, :3], axis=1)
     lo_f = np.minimum(c0_ijk, c1_ijk) - delta_ijk
@@ -1827,9 +2156,11 @@ def _first_floor_alternation(
     inv = np.linalg.inv(aff)
     pad = radius + 2.0 * rho
     w_lo, w_hi = -2.0 * rho, t_max + 2.0 * rho
-    p0_ijk = inv[:3, :3] @ p0 + inv[:3, 3]
-    e0_ijk = inv[:3, :3] @ (p0 + w_lo * ax) + inv[:3, 3]
-    e1_ijk = inv[:3, :3] @ (p0 + w_hi * ax) + inv[:3, 3]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        p0_ijk = inv[:3, :3] @ (p0 - aff[:3, 3])
+        d_ax_ijk = inv[:3, :3] @ ax
+        e0_ijk = p0_ijk + w_lo * d_ax_ijk
+        e1_ijk = p0_ijk + w_hi * d_ax_ijk
     delta_ijk = pad * np.linalg.norm(inv[:3, :3], axis=1)
     lo_f = np.minimum(e0_ijk, e1_ijk) - delta_ijk
     hi_f = np.maximum(e0_ijk, e1_ijk) + delta_ijk
@@ -1899,14 +2230,16 @@ def _mixed_cell_chain(
     centre ``w`` (strictly increasing, so side-by-side cells of one layer under an axis-aligned
     axis do not count). Cells outside the array cannot be assessed -> True.
     """
-    from scipy.spatial import cKDTree
+    from scipy.spatial import cKDTree  # noqa: F401
 
     inv = np.linalg.inv(aff)
     pad = radius + 2.0 * rho
     w_lo, w_hi = -2.0 * rho, t_max + 2.0 * rho
-    p0_ijk = inv[:3, :3] @ p0 + inv[:3, 3]
-    e0_ijk = inv[:3, :3] @ (p0 + w_lo * ax) + inv[:3, 3]
-    e1_ijk = inv[:3, :3] @ (p0 + w_hi * ax) + inv[:3, 3]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        p0_ijk = inv[:3, :3] @ (p0 - aff[:3, 3])
+        d_ax_ijk = inv[:3, :3] @ ax
+        e0_ijk = p0_ijk + w_lo * d_ax_ijk
+        e1_ijk = p0_ijk + w_hi * d_ax_ijk
     delta_ijk = pad * np.linalg.norm(inv[:3, :3], axis=1)
     lo_f = np.minimum(e0_ijk, e1_ijk) - delta_ijk
     hi_f = np.maximum(e0_ijk, e1_ijk) + delta_ijk
@@ -1999,3 +2332,509 @@ def implant_sinus_first_floor_protrusion_upper_bound_mm(
     if not math.isfinite(out):
         raise SinusError("Computed non-finite sinus protrusion bound — fail closed")
     return out + 0.0
+
+
+def sinus_lift_dome(
+    bone_mask: np.ndarray | Any,
+    sinus_floor_or_cavity_mask: np.ndarray | Any,
+    vol: Volume,
+    *,
+    site_lps: tuple[float, float, float] | np.ndarray,
+    axis_lps: tuple[float, float, float] | np.ndarray,
+    elevation_height_mm: float,
+    lift_radius_mm: float,
+    error_budget_mm: float,
+    approach: str = "lateral",
+    supersample: int = 5,
+    bone_affine: np.ndarray | None = None,
+    sinus_affine: np.ndarray | None = None,
+    require_certified_rbh: bool = True,
+) -> SinusLiftDomeResult:
+    """Simulate an SE(3)-invariant paraboloid sinus floor elevation dome above certified bone.
+
+    All clinical parameters (``elevation_height_mm``, ``lift_radius_mm``, ``error_budget_mm``)
+    are mandatory with zero hardcoded clinical thresholds. Fails closed with ``SinusError`` on
+    any malformed/NaN/Inf/bool input, mismatched affine, out-of-FOV dome, FOV-truncated sinus,
+    or uncertified ``RBH = UNKNOWN`` (K11h, ``require_certified_rbh=True`` by default).
+    """
+    from ivn.geom.geometry import CroppedMask
+    from ivn.sinus_lift import SinusLiftError, SinusLiftPlanSpec, simulate_sinus_lift
+
+    if not isinstance(require_certified_rbh, bool):
+        raise SinusError("require_certified_rbh: expected bool")
+    if isinstance(approach, bool) or not isinstance(approach, str) or approach not in (
+        "crestal",
+        "lateral",
+    ):
+        raise SinusError(f"approach: expected 'crestal' or 'lateral', got {approach!r}")
+    if isinstance(supersample, (bool, np.bool_)) or not isinstance(
+        supersample, (int, np.integer)
+    ) or int(supersample) < 1:
+        raise SinusError(f"supersample: expected positive integer, got {supersample!r}")
+    ss = int(supersample)
+
+    vol_data, aff, _sp = _validate_volume(vol)
+    vol_shape = (int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2]))
+    bone_arr, _bone_src = _unpack_and_validate_mask(
+        bone_mask,
+        vol_shape,
+        aff,
+        "bone_mask",
+        explicit_affine=bone_affine,
+        affine_name="bone_affine",
+    )
+    _check_finite_under_mask(vol_data, bone_arr, "bone_mask")
+
+    seg_in: SinusSegmentationResult | None = None
+    seg_air_thr: float | None = None
+    seg_bounds_kji: tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None = None
+    if isinstance(sinus_floor_or_cavity_mask, SinusSegmentationResult):
+        seg_in = sinus_floor_or_cavity_mask
+        seg_air_thr = float(seg_in.air_threshold)
+        raw_b = seg_in.provenance.get("roi_voxel_bounds_kji")
+        if isinstance(raw_b, tuple) and len(raw_b) == 3:
+            seg_bounds_kji = raw_b
+        sinus_mask_obj: object = LabelMap(seg_in.air_mask, seg_in.affine)
+    else:
+        sinus_mask_obj = sinus_floor_or_cavity_mask
+
+    sinus_arr, _sinus_src = _unpack_and_validate_mask(
+        sinus_mask_obj,
+        vol_shape,
+        aff,
+        "sinus_floor_or_cavity_mask",
+        explicit_affine=sinus_affine,
+        affine_name="sinus_affine",
+    )
+    _check_finite_under_mask(vol_data, sinus_arr, "sinus_floor_or_cavity_mask")
+
+    fov_audit = _audit_connected_air_fov(
+        vol_data,
+        aff,
+        sinus_arr,
+        air_threshold=seg_air_thr,
+        bone_mask=bone_arr,
+        initial_bounds_kji=seg_bounds_kji,
+    )
+    if fov_audit.truncated or (seg_in is not None and bool(seg_in.provenance.get("truncated_sinus"))):
+        raise SinusError(
+            "Maxillary sinus touches or connects to CBCT FOV boundary — cannot simulate sinus_lift_dome (fail closed)"
+        )
+
+    site_tuple = _validate_vec3(site_lps, "site_lps")
+    _, axis_unit = _validate_unit_vector(axis_lps, "axis_lps")
+    axis_unit_tuple = (float(axis_unit[0]), float(axis_unit[1]), float(axis_unit[2]))
+    elev_h = _validate_finite_float(elevation_height_mm, "elevation_height_mm")
+    if elev_h <= 0.0:
+        raise SinusError(f"elevation_height_mm must be > 0, got {elev_h}")
+    lift_r = _validate_finite_float(lift_radius_mm, "lift_radius_mm")
+    if lift_r <= 0.0:
+        raise SinusError(f"lift_radius_mm must be > 0, got {lift_r}")
+    budget = _validate_finite_float(error_budget_mm, "error_budget_mm")
+    if budget < 0.0:
+        raise SinusError(f"error_budget_mm must be >= 0, got {budget}")
+
+    # Cancel ||t|| = 1000 mm translation before delegating to simulate_sinus_lift.
+    t_aff = aff[:3, 3].copy()
+    aff_zero = aff.copy()
+    aff_zero[:3, 3] = 0.0
+    vol_zero = Volume(
+        data=vol_data, affine=aff_zero, spacing=vol.spacing, series_uid=vol.series_uid
+    )
+    bone_zero = LabelMap(bone_arr, aff_zero)
+    if seg_in is not None:
+        prov_zero = dict(seg_in.provenance)
+        raw_seed = prov_zero.get("air_seed_lps")
+        if isinstance(raw_seed, (tuple, list)) and len(raw_seed) == 3:
+            prov_zero["air_seed_lps"] = (
+                float(raw_seed[0]) - float(t_aff[0]),
+                float(raw_seed[1]) - float(t_aff[1]),
+                float(raw_seed[2]) - float(t_aff[2]),
+            )
+        roi_zero = (
+            (
+                float(seg_in.roi_lps[0][0]) - float(t_aff[0]),
+                float(seg_in.roi_lps[0][1]) - float(t_aff[1]),
+                float(seg_in.roi_lps[0][2]) - float(t_aff[2]),
+            ),
+            (
+                float(seg_in.roi_lps[1][0]) - float(t_aff[0]),
+                float(seg_in.roi_lps[1][1]) - float(t_aff[1]),
+                float(seg_in.roi_lps[1][2]) - float(t_aff[2]),
+            ),
+        )
+        sinus_zero: Any = SinusSegmentationResult(
+            bone_mask=seg_in.bone_mask,
+            air_mask=seg_in.air_mask,
+            affine=aff_zero.copy(),
+            roi_lps=roi_zero,
+            bone_threshold=seg_in.bone_threshold,
+            air_threshold=seg_in.air_threshold,
+            method=seg_in.method,
+            provenance=prov_zero,
+        )
+    else:
+        sinus_zero = LabelMap(sinus_arr, aff_zero)
+
+    site_rel = (
+        float(site_tuple[0] - t_aff[0]),
+        float(site_tuple[1] - t_aff[1]),
+        float(site_tuple[2] - t_aff[2]),
+    )
+    spec = SinusLiftPlanSpec(
+        site_lps=site_rel,
+        axis_lps=axis_unit_tuple,
+        elevation_height_mm=elev_h,
+        lift_radius_mm=lift_r,
+        approach=approach,
+        shape="dome",
+    )
+    try:
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            lift_res = simulate_sinus_lift(
+                bone_zero,
+                sinus_zero,
+                vol_zero,
+                spec,
+                error_budget_mm=budget,
+                supersample=ss,
+            )
+    except (SinusLiftError, GeometryError) as exc:
+        raise SinusError(str(exc)) from exc
+
+    if require_certified_rbh and (
+        lift_res.residual_bone_height_mm is None or lift_res.rbh_status != RBH_STATUS_CERTIFIED
+    ):
+        raise SinusError(
+            "sinus_lift_dome: RBH lower bound is uncertified (UNKNOWN) under require_certified_rbh=True — fail closed"
+        )
+
+    gm = lift_res.graft_mask
+    if isinstance(gm, CroppedMask):
+        graft_out: Any = CroppedMask(gm.data, gm.offset_kji, gm.full_shape, aff.copy())
+    else:
+        graft_out = LabelMap(np.asarray(gm.data, dtype=bool), aff.copy())
+
+    analytic_vol = float(0.5 * math.pi * (lift_r ** 2) * elev_h)
+    bone_fov = audit_sinus_fov(LabelMap(bone_arr, aff))
+    disp_rbh = (
+        float(lift_res.residual_bone_height_display_mm)
+        if lift_res.residual_bone_height_display_mm is not None
+        else 0.0
+    )
+    dome_readiness = _compose_readiness_metrics(
+        aff,
+        bone_voxel_count=int(np.count_nonzero(bone_arr)),
+        sinus_voxel_count=int(np.count_nonzero(sinus_arr)),
+        truncated_sinus=False,
+        truncated_bone=bone_fov.truncated,
+        fov_truncated_face_count=0,
+        rbh_status=str(lift_res.rbh_status),
+        rbh_lower_bound_mm=lift_res.residual_bone_height_mm,
+        rbh_display_mm=disp_rbh,
+        dome_analytic_volume_mm3=analytic_vol,
+        dome_planned_volume_mm3=float(lift_res.planned_volume_mm3),
+        dome_discretization_uncertainty_mm3=float(lift_res.discretization_uncertainty_mm3),
+    )
+    return SinusLiftDomeResult(
+        analytic_volume_mm3=analytic_vol,
+        planned_volume_mm3=float(lift_res.planned_volume_mm3),
+        planned_volume_cm3=float(lift_res.planned_volume_cm3),
+        discretization_uncertainty_mm3=float(lift_res.discretization_uncertainty_mm3),
+        elevation_height_mm=elev_h,
+        lift_radius_mm=lift_r,
+        error_budget_mm=budget,
+        approach=approach,
+        rbh_lower_bound_mm=lift_res.residual_bone_height_mm,
+        rbh_after_budget_mm=lift_res.rbh_after_budget_mm,
+        rbh_display_mm=disp_rbh,
+        rbh_status=str(lift_res.rbh_status),
+        graft_mask=graft_out,
+        provenance={
+            "frame": "CBCT_LPS",
+            "units": "mm",
+            "shape": "dome",
+            "supersample": ss,
+            "not_a_biological_prediction": True,
+            "sinus_readiness_metrics": dome_readiness.as_dict(),
+        },
+    )
+
+
+def sinus_readiness_metrics(
+    vol: Volume,
+    *,
+    segmentation: SinusSegmentationResult | None = None,
+    bone_mask: np.ndarray | Any | None = None,
+    sinus_floor_or_cavity_mask: np.ndarray | Any | None = None,
+    bone_affine: np.ndarray | None = None,
+    sinus_affine: np.ndarray | None = None,
+    rbh_result: ResidualBoneHeightResult | None = None,
+    dome_result: SinusLiftDomeResult | None = None,
+    ridge_graft_mesh_vf: tuple[np.ndarray, np.ndarray] | None = None,
+    min_graft_size_mm: float | None = None,
+    max_graft_size_mm: float | None = None,
+    graft_supersample: int = 5,
+    allow_missing_sinus: bool = False,
+) -> SinusReadinessMetrics:
+    """Compute pure-numeric + fixed-enum zero-PHI L6 readiness diagnostics (BSP-M3-05 / BSP-M5-05)."""
+    if not isinstance(allow_missing_sinus, bool):
+        raise SinusError("allow_missing_sinus: expected bool")
+    vol_data, aff, _sp = _validate_volume(vol)
+    vol_shape = (int(vol_data.shape[0]), int(vol_data.shape[1]), int(vol_data.shape[2]))
+
+    seg_air_thr: float | None = None
+    seg_bounds_kji: tuple[tuple[int, int], tuple[int, int], tuple[int, int]] | None = None
+    seg_pre_faces: tuple[str, ...] = ()
+
+    if segmentation is not None:
+        if not isinstance(segmentation, SinusSegmentationResult):
+            raise SinusError(
+                f"segmentation: expected SinusSegmentationResult, got {type(segmentation).__name__}"
+            )
+        bone_in: object = LabelMap(segmentation.bone_mask, segmentation.affine)
+        sinus_in: object | None = LabelMap(segmentation.air_mask, segmentation.affine)
+        seg_air_thr = float(segmentation.air_threshold)
+        raw_b = segmentation.provenance.get("roi_voxel_bounds_kji")
+        if isinstance(raw_b, tuple) and len(raw_b) == 3:
+            seg_bounds_kji = raw_b
+        raw_f = segmentation.provenance.get("sinus_fov_faces")
+        if isinstance(raw_f, (tuple, list)):
+            seg_pre_faces = tuple(str(f) for f in raw_f)
+    else:
+        if bone_mask is None:
+            raise SinusError("sinus_readiness_metrics requires segmentation or bone_mask — fail closed")
+        bone_in = bone_mask
+        sinus_in = sinus_floor_or_cavity_mask
+
+    bone_arr, _bsrc = _unpack_and_validate_mask(
+        bone_in,
+        vol_shape,
+        aff,
+        "bone_mask",
+        explicit_affine=bone_affine,
+        affine_name="bone_affine",
+    )
+    _check_finite_under_mask(vol_data, bone_arr, "bone_mask")
+    bone_fov = audit_sinus_fov(LabelMap(bone_arr, aff))
+
+    sinus_absent = False
+    if sinus_in is None:
+        if not allow_missing_sinus:
+            raise SinusError(
+                "sinus_floor_or_cavity_mask is required unless allow_missing_sinus=True — fail closed"
+            )
+        sinus_absent = True
+        sinus_vox = 0
+        trunc_sinus = False
+        trunc_face_cnt = 0
+    else:
+        if isinstance(sinus_in, SinusSegmentationResult):
+            seg_air_thr = float(sinus_in.air_threshold)
+            raw_b = sinus_in.provenance.get("roi_voxel_bounds_kji")
+            if isinstance(raw_b, tuple) and len(raw_b) == 3:
+                seg_bounds_kji = raw_b
+            raw_f = sinus_in.provenance.get("sinus_fov_faces")
+            if isinstance(raw_f, (tuple, list)):
+                seg_pre_faces = tuple(str(f) for f in raw_f)
+            sinus_in = LabelMap(sinus_in.air_mask, sinus_in.affine)
+        sinus_arr, _ssrc = _unpack_and_validate_mask(
+            sinus_in,
+            vol_shape,
+            aff,
+            "sinus_floor_or_cavity_mask",
+            explicit_affine=sinus_affine,
+            affine_name="sinus_affine",
+        )
+        _check_finite_under_mask(vol_data, sinus_arr, "sinus_floor_or_cavity_mask")
+        sinus_fov = _audit_connected_air_fov(
+            vol_data,
+            aff,
+            sinus_arr,
+            air_threshold=seg_air_thr,
+            bone_mask=bone_arr,
+            initial_bounds_kji=seg_bounds_kji,
+        )
+        if seg_pre_faces and not sinus_fov.truncated:
+            sinus_fov = SinusFovAudit(seg_pre_faces)
+        sinus_vox = int(np.count_nonzero(sinus_arr))
+        trunc_sinus = bool(sinus_fov.truncated)
+        trunc_face_cnt = len(sinus_fov.touched_faces)
+
+    rbh_stat = "UNMEASURED"
+    rbh_lb: float | None = None
+    rbh_disp: float | None = None
+    rbh_disc: float | None = None
+    s_gap: float | None = None
+    if rbh_result is not None:
+        if not isinstance(rbh_result, ResidualBoneHeightResult):
+            raise SinusError(
+                f"rbh_result: expected ResidualBoneHeightResult, got {type(rbh_result).__name__}"
+            )
+        rbh_disp = _validate_finite_float(rbh_result.rbh_mm, "rbh_result.rbh_mm")
+        if rbh_disp <= 0.0:
+            raise SinusError("rbh_result.rbh_mm must be > 0")
+        rbh_disc = _validate_finite_float(
+            rbh_result.discretization_mm, "rbh_result.discretization_mm"
+        )
+        if rbh_result.rbh_lower_bound_mm is not None:
+            rbh_lb = _validate_finite_float(
+                rbh_result.rbh_lower_bound_mm, "rbh_result.rbh_lower_bound_mm"
+            )
+        raw_stat = rbh_result.provenance.get("rbh_status")
+        if raw_stat is not None and (
+            isinstance(raw_stat, bool)
+            or not isinstance(raw_stat, str)
+            or raw_stat not in _ALLOWED_DOME_RBH_STATUSES
+        ):
+            raise SinusError(
+                "rbh_result.provenance['rbh_status']: invalid enum value — fail closed"
+            )
+        rbh_stat = (
+            raw_stat
+            if raw_stat in _ALLOWED_DOME_RBH_STATUSES
+            else (RBH_STATUS_CERTIFIED if rbh_lb is not None else RBH_STATUS_UNKNOWN)
+        )
+        if bool(rbh_result.provenance.get("truncated_sinus")):
+            trunc_sinus = True
+            rbh_stat = RBH_STATUS_UNKNOWN
+            rbh_lb = None
+        raw_gap = rbh_result.provenance.get("sinus_gap_mm")
+        if raw_gap is not None:
+            s_gap = _validate_finite_float(raw_gap, "sinus_gap_mm")
+
+    dome_ana: float | None = None
+    dome_plan: float | None = None
+    dome_unc: float | None = None
+    if dome_result is not None:
+        if not isinstance(dome_result, SinusLiftDomeResult):
+            raise SinusError(
+                f"dome_result: expected SinusLiftDomeResult, got {type(dome_result).__name__}"
+            )
+        dome_ana = _validate_finite_float(
+            dome_result.analytic_volume_mm3, "dome_result.analytic_volume_mm3"
+        )
+        if dome_ana <= 0.0:
+            raise SinusError("dome_result.analytic_volume_mm3 must be > 0")
+        dome_plan = _validate_finite_float(
+            dome_result.planned_volume_mm3, "dome_result.planned_volume_mm3"
+        )
+        if dome_plan < 0.0:
+            raise SinusError("dome_result.planned_volume_mm3 must be >= 0")
+        dome_unc = _validate_finite_float(
+            dome_result.discretization_uncertainty_mm3,
+            "dome_result.discretization_uncertainty_mm3",
+        )
+        if dome_unc < 0.0:
+            raise SinusError("dome_result.discretization_uncertainty_mm3 must be >= 0")
+        raw_dome_stat = dome_result.rbh_status
+        if (
+            isinstance(raw_dome_stat, bool)
+            or not isinstance(raw_dome_stat, str)
+            or raw_dome_stat not in _ALLOWED_DOME_RBH_STATUSES
+        ):
+            raise SinusError(
+                "dome_result.rbh_status: invalid enum value (expected 'CERTIFIED' or 'UNKNOWN') — fail closed"
+            )
+        dome_disp = _validate_finite_float(
+            dome_result.rbh_display_mm, "dome_result.rbh_display_mm"
+        )
+        if dome_disp < 0.0:
+            raise SinusError("dome_result.rbh_display_mm must be >= 0")
+        dome_lb: float | None = None
+        if dome_result.rbh_lower_bound_mm is not None:
+            dome_lb = _validate_finite_float(
+                dome_result.rbh_lower_bound_mm, "dome_result.rbh_lower_bound_mm"
+            )
+            if dome_lb < 0.0:
+                raise SinusError("dome_result.rbh_lower_bound_mm must be >= 0")
+        if raw_dome_stat == RBH_STATUS_CERTIFIED and dome_lb is None:
+            raise SinusError(
+                "dome_result: CERTIFIED rbh_status requires finite rbh_lower_bound_mm — fail closed"
+            )
+        if raw_dome_stat == RBH_STATUS_UNKNOWN and dome_lb is not None:
+            raise SinusError(
+                "dome_result: UNKNOWN rbh_status cannot carry a certified rbh_lower_bound_mm — fail closed"
+            )
+        if rbh_result is None:
+            if trunc_sinus:
+                rbh_stat = RBH_STATUS_UNKNOWN
+                rbh_lb = None
+            else:
+                rbh_stat = raw_dome_stat
+                rbh_lb = dome_lb
+            rbh_disp = dome_disp
+
+    ridge_vol: float | None = None
+    if ridge_graft_mesh_vf is not None:
+        from ivn.graft_region import GraftRegionError, plan_graft_from_mesh
+        from ivn.mesh_qc import MeshError
+
+        if min_graft_size_mm is None or max_graft_size_mm is None:
+            raise SinusError(
+                "min_graft_size_mm and max_graft_size_mm are mandatory when ridge_graft_mesh_vf is provided"
+            )
+        min_gs = _validate_finite_float(min_graft_size_mm, "min_graft_size_mm")
+        max_gs = _validate_finite_float(max_graft_size_mm, "max_graft_size_mm")
+        if isinstance(graft_supersample, (bool, np.bool_)) or not isinstance(
+            graft_supersample, (int, np.integer)
+        ) or int(graft_supersample) < 1:
+            raise SinusError("graft_supersample must be a positive integer")
+        if (
+            not isinstance(ridge_graft_mesh_vf, (tuple, list))
+            or len(ridge_graft_mesh_vf) != 2
+        ):
+            raise SinusError("ridge_graft_mesh_vf must be a (vertices_lps, faces) 2-tuple")
+        gv_raw, gf_raw = ridge_graft_mesh_vf[0], ridge_graft_mesh_vf[1]
+        gv = np.asarray(gv_raw)
+        gf = np.asarray(gf_raw)
+        if (
+            gv.dtype == np.dtype(bool)
+            or np.iscomplexobj(gv)
+            or gf.dtype == np.dtype(bool)
+            or np.iscomplexobj(gf)
+            or gv.ndim != 2
+            or gv.shape[1] != 3
+            or not np.all(np.isfinite(gv))
+        ):
+            raise SinusError("ridge_graft_mesh_vf contains invalid/NaN/Inf/bool vertices or faces")
+        t_aff = aff[:3, 3].copy()
+        aff_zero = aff.copy()
+        aff_zero[:3, 3] = 0.0
+        vol_zero = Volume(
+            data=vol_data, affine=aff_zero, spacing=vol.spacing, series_uid=vol.series_uid
+        )
+        bone_zero = LabelMap(bone_arr, aff_zero)
+        gv_rel = np.ascontiguousarray(gv.astype(np.float64) - t_aff[None, :])
+        try:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                _gmask, ginfo = plan_graft_from_mesh(
+                    (gv_rel, gf),
+                    bone_zero,
+                    vol_zero,
+                    supersample=int(graft_supersample),
+                    min_size_mm=min_gs,
+                    max_size_mm=max_gs,
+                )
+        except (GraftRegionError, MeshError, GeometryError, ValueError, TypeError) as exc:
+            raise SinusError(f"ridge_graft_mesh_vf validation failed: {exc}") from exc
+        ridge_vol = _validate_finite_float(ginfo["planned_volume_mm3"], "ridge_graft_volume_mm3")
+
+    return _compose_readiness_metrics(
+        aff,
+        bone_voxel_count=int(np.count_nonzero(bone_arr)),
+        sinus_voxel_count=sinus_vox,
+        truncated_sinus=trunc_sinus,
+        truncated_bone=bone_fov.truncated,
+        fov_truncated_face_count=trunc_face_cnt,
+        rbh_status=rbh_stat,
+        rbh_lower_bound_mm=rbh_lb,
+        rbh_display_mm=rbh_disp,
+        rbh_discretization_mm=rbh_disc,
+        sinus_gap_mm=s_gap,
+        dome_analytic_volume_mm3=dome_ana,
+        dome_planned_volume_mm3=dome_plan,
+        dome_discretization_uncertainty_mm3=dome_unc,
+        ridge_graft_volume_mm3=ridge_vol,
+        sinus_absent=sinus_absent,
+    )
