@@ -91,6 +91,13 @@ def _exact_int(value: Any, name: str, *, min_value: int = 0, max_value: int = _M
     return value
 
 
+_BOUNDARY_REL_TOL: float = 1e-9
+
+
+def _boundary_tol(thr: float) -> float:
+    return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
+
+
 def _recompute_expected(
     *,
     mesh_topology_valid: bool,
@@ -118,15 +125,15 @@ def _recompute_expected(
         and max_und is not None
     )
     reasons: List[str] = []
-    if max_comp > thr_max_comp:
+    if max_comp > thr_max_comp + _boundary_tol(thr_max_comp):
         reasons.append("MUCOSAL_COMPRESSION_EXCEEDED")
-    if max_rel > thr_max_rel:
+    if max_rel > thr_max_rel + _boundary_tol(thr_max_rel):
         reasons.append("RELIEF_GAP_EXCESSIVE")
-    if bear_area < thr_min_area:
+    if bear_area < thr_min_area - _boundary_tol(thr_min_area):
         reasons.append("BEARING_CONTACT_AREA_INSUFFICIENT")
-    if bear_span < thr_min_span:
+    if bear_span < thr_min_span - _boundary_tol(thr_min_span):
         reasons.append("BEARING_SPAN_INSUFFICIENT")
-    if max_und > thr_max_und:
+    if max_und > thr_max_und + _boundary_tol(thr_max_und):
         reasons.append("FLANGE_UNDERCUT_EXCEEDED")
     passed = len(reasons) == 0
     return tuple(reasons), ("PASS" if passed else "FAIL"), passed

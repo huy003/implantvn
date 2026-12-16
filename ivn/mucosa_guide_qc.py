@@ -69,6 +69,7 @@ _MAX_VERTICES: int = 2_000_000
 _MAX_FACES: int = 4_000_000
 _UNIT_AXIS_TOL: float = 1e-6
 _NORMAL_AXIS_EPS: float = 1e-6
+_BOUNDARY_REL_TOL: float = 1e-9
 _DEGEN_EDGE_SQ_TOL: float = 1e-24
 _DEGEN_SIN_TOL: float = 1e-12
 _GRID_MAX_RES: int = 96
@@ -420,6 +421,10 @@ class MucosaGuideSeatingThresholds:
 _THRESHOLDS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(MucosaGuideSeatingThresholds))
 
 
+def _boundary_tol(thr: float) -> float:
+    return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
+
+
 def _expected_failure_reasons_and_status(
     *,
     mesh_topology_valid: bool,
@@ -443,15 +448,25 @@ def _expected_failure_reasons_and_status(
         and max_flange_undercut_depth_mm is not None
     )
     reasons: List[str] = []
-    if max_mucosal_compression_mm > thresholds.max_mucosal_compression_mm:
+    if max_mucosal_compression_mm > thresholds.max_mucosal_compression_mm + _boundary_tol(
+        thresholds.max_mucosal_compression_mm
+    ):
         reasons.append("MUCOSAL_COMPRESSION_EXCEEDED")
-    if max_relief_clearance_mm > thresholds.max_relief_clearance_mm:
+    if max_relief_clearance_mm > thresholds.max_relief_clearance_mm + _boundary_tol(
+        thresholds.max_relief_clearance_mm
+    ):
         reasons.append("RELIEF_GAP_EXCESSIVE")
-    if bearing_contact_area_mm2 < thresholds.min_bearing_contact_area_mm2:
+    if bearing_contact_area_mm2 < thresholds.min_bearing_contact_area_mm2 - _boundary_tol(
+        thresholds.min_bearing_contact_area_mm2
+    ):
         reasons.append("BEARING_CONTACT_AREA_INSUFFICIENT")
-    if bearing_support_span_mm < thresholds.min_bearing_support_span_mm:
+    if bearing_support_span_mm < thresholds.min_bearing_support_span_mm - _boundary_tol(
+        thresholds.min_bearing_support_span_mm
+    ):
         reasons.append("BEARING_SPAN_INSUFFICIENT")
-    if max_flange_undercut_depth_mm > thresholds.max_flange_undercut_depth_mm:
+    if max_flange_undercut_depth_mm > thresholds.max_flange_undercut_depth_mm + _boundary_tol(
+        thresholds.max_flange_undercut_depth_mm
+    ):
         reasons.append("FLANGE_UNDERCUT_EXCEEDED")
     passed = len(reasons) == 0
     return tuple(reasons), ("PASS" if passed else "FAIL"), passed
@@ -799,7 +814,62 @@ def _check_mesh_topology_valid(v: np.ndarray, f: np.ndarray) -> bool:
     if bool(np.any(cross_sq <= (_DEGEN_SIN_TOL * max_edge_sq) ** 2)):
         return False
 
-    et = _build_edge_table(f_used, n_used)
+    # Weld coincident vertices (<= 1e-9 * scale, SO(3)-invariant via cKDTree) before
+    # edge-table, non-manifold/winding/pinch, and closed-component signed-volume checks so
+    # unwelded STL-soup inverted shells cannot bypass topology validation.
+    v_min = v_rel.min(axis=0)
+    v_max = v_rel.max(axis=0)
+    mesh_scale = max(1.0, float(np.linalg.norm(v_max - v_min)))
+    weld_tol = 1e-9 * mesh_scale
+    from scipy.spatial import cKDTree
+
+    pairs = cKDTree(v_rel).query_pairs(r=weld_tol, output_type="ndarray")
+    if len(pairs) > 0:
+        parent = list(range(n_used))
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for a_i, b_i in pairs.tolist():
+            ra = _find(a_i)
+            rb = _find(b_i)
+            if ra != rb:
+                if ra < rb:
+                    parent[rb] = ra
+                else:
+                    parent[ra] = rb
+
+        roots = [_find(i) for i in range(n_used)]
+        uniq_roots: Dict[int, int] = {}
+        weld_map = np.empty(n_used, dtype=np.int64)
+        rep_indices: List[int] = []
+        for idx_v, r_v in enumerate(roots):
+            nid = uniq_roots.get(r_v)
+            if nid is None:
+                nid = len(rep_indices)
+                uniq_roots[r_v] = nid
+                rep_indices.append(idx_v)
+            weld_map[idx_v] = nid
+        f_topo = weld_map[f_used]
+        if bool(
+            np.any(
+                (f_topo[:, 0] == f_topo[:, 1])
+                | (f_topo[:, 1] == f_topo[:, 2])
+                | (f_topo[:, 0] == f_topo[:, 2])
+            )
+        ):
+            return False
+        v_topo = v_rel[np.asarray(rep_indices, dtype=np.int64)]
+        n_topo = len(rep_indices)
+    else:
+        f_topo = f_used
+        v_topo = v_rel
+        n_topo = n_used
+
+    et = _build_edge_table(f_topo, n_topo)
     if bool(np.any(et.group_count > 2)):
         return False
 
@@ -812,7 +882,7 @@ def _check_mesh_topology_valid(v: np.ndarray, f: np.ndarray) -> bool:
         if bool(np.any(et.a[h0] == et.a[h1])):
             return False
 
-    if bool(_pinch_vertices(f_used, et, n_used).any()):
+    if bool(_pinch_vertices(f_topo, et, n_topo).any()):
         return False
 
     # Check every closed connected component independently for positive outward volume.
@@ -827,10 +897,10 @@ def _check_mesh_topology_valid(v: np.ndarray, f: np.ndarray) -> bool:
     for cid in range(n_comp):
         if comp_is_open[cid]:
             continue
-        fc = f_used[lab == cid]
+        fc = f_topo[lab == cid]
         if len(fc) == 0:
             continue
-        vol_c = _signed_volume_shifted(v_rel, fc)
+        vol_c = _signed_volume_shifted(v_topo, fc)
         if vol_c <= 0.0:
             return False
 
@@ -1637,10 +1707,15 @@ def _compute_max_flange_undercut_depth_mm(
         if _poly_area_2d(p2) > area_eps:
             guide_poly_2d[gi] = p2
 
-    # Candidate lateral support walls (nonzero horizontal normal -> excludes flat bottom closing caps).
+    # Candidate lateral undercut walls: strictly reentrant or vertical faces
+    # (ns_local[:, 2] <= _NORMAL_AXIS_EPS with nonzero horizontal normal).
+    # Excludes upward-facing positive-draft occlusal slopes (eliminating phantom undercuts on
+    # single-valued surfaces) AND excludes flat bottom closing caps (nh_horiz <= eps).
     nh_horiz = np.hypot(ns_local[active_sup_idx, 0], ns_local[active_sup_idx, 1])
     lat_local = np.flatnonzero(
-        (nh_horiz > _NORMAL_AXIS_EPS) & (s_hmin[active_sup_idx] < h_sup_max - eps_h)
+        (nh_horiz > _NORMAL_AXIS_EPS)
+        & (ns_local[active_sup_idx, 2] <= _NORMAL_AXIS_EPS)
+        & (s_hmin[active_sup_idx] < h_sup_max - eps_h)
     )
     if len(lat_local) == 0:
         return 0.0
@@ -1649,24 +1724,59 @@ def _compute_max_flange_undercut_depth_mm(
     # so we can clip coarse lateral support walls at exact flange bottom edges.
     flange_guide_idx = np.flatnonzero(g_hmin < h_sup_max - eps_h)
 
-    def _evaluate_undercut_at_point(q_p: _Pt2, h_p: float, u_out: _Pt2) -> float:
+    def _tri_plane_height_at_2d(
+        a: Tuple[float, float, float],
+        b: Tuple[float, float, float],
+        c: Tuple[float, float, float],
+        q: _Pt2,
+    ) -> Optional[float]:
+        du1 = b[0] - a[0]
+        dv1 = b[1] - a[1]
+        du2 = c[0] - a[0]
+        dv2 = c[1] - a[1]
+        det = du1 * dv2 - dv1 * du2
+        if abs(det) <= 1e-24:
+            return None
+        inv_d = 1.0 / det
+        qu = q[0] - a[0]
+        qv = q[1] - a[1]
+        w1 = (qu * dv2 - qv * du2) * inv_d
+        w2 = (du1 * qv - dv1 * qu) * inv_d
+        w0 = 1.0 - w1 - w2
+        return w0 * a[2] + w1 * b[2] + w2 * c[2]
+
+    def _evaluate_undercut_at_point(
+        q_p: _Pt2,
+        h_p: float,
+        u_out: _Pt2,
+        src_si: int,
+        src_is_reentrant: bool,
+    ) -> float:
         if h_p < h_guide_min - eps_h or h_p >= h_sup_max - eps_h:
             return 0.0
         h_above_cut = h_p + eps_h
 
-        # Fast O(1) cell-level occlusion rejection: is q_p covered from above by any support triangle?
+        # Fast O(1) cell-level occlusion verification:
+        # q_p must be strictly covered from above by an overhanging non-incident support face
+        # (h_sup(q_p) > h_p + eps_h) OR lie on a genuinely reentrant downward-facing face
+        # (n_z < -eps) whose own overhang extends strictly along +u_out above h_p.
         local_cands = sup_grid.query_point(q_p[0], q_p[1])
         has_local_cover = False
         for loc_i in local_cands:
             si = int(active_sup_idx[loc_i])
             if float(s_hmax[si]) <= h_above_cut:
                 continue
-            clipped = _clip_tri3_above_h(
-                (float(s_v0[si, 0]), float(s_v0[si, 1]), float(s_v0[si, 2])),
-                (float(s_v1[si, 0]), float(s_v1[si, 1]), float(s_v1[si, 2])),
-                (float(s_v2[si, 0]), float(s_v2[si, 1]), float(s_v2[si, 2])),
-                h_above_cut,
-            )
+            sv0 = (float(s_v0[si, 0]), float(s_v0[si, 1]), float(s_v0[si, 2]))
+            sv1 = (float(s_v1[si, 0]), float(s_v1[si, 1]), float(s_v1[si, 2]))
+            sv2 = (float(s_v2[si, 0]), float(s_v2[si, 1]), float(s_v2[si, 2]))
+            if si == src_si:
+                if not src_is_reentrant:
+                    continue
+            else:
+                h_over = _tri_plane_height_at_2d(sv0, sv1, sv2, q_p)
+                if h_over is None or h_over <= h_above_cut:
+                    continue
+            clipped = _clip_tri3_above_h(sv0, sv1, sv2, h_above_cut)
             if len(clipped) < 3:
                 continue
             p2 = _ensure_ccw_poly2([(c[0], c[1]) for c in clipped])
@@ -1760,12 +1870,13 @@ def _compute_max_flange_undercut_depth_mm(
     g_all_umax = float(g_umax.max())
     g_all_vmin = float(g_vmin.min())
     g_all_vmax = float(g_vmax.max())
-    dense_lateral_mesh = len(lat_local) > 256
 
     for loc_idx in lat_local:
         si = int(active_sup_idx[int(loc_idx)])
         nh_len = float(nh_horiz[int(loc_idx)])
         u_out = (float(ns_local[si, 0]) / nh_len, float(ns_local[si, 1]) / nh_len)
+        u_perp = (-u_out[1], u_out[0])
+        src_is_reentrant = float(ns_local[si, 2]) < -_NORMAL_AXIS_EPS
 
         v0 = (float(s_v0[si, 0]), float(s_v0[si, 1]), float(s_v0[si, 2]))
         v1 = (float(s_v1[si, 0]), float(s_v1[si, 1]), float(s_v1[si, 2]))
@@ -1776,41 +1887,70 @@ def _compute_max_flange_undercut_depth_mm(
         if len(clipped) < 3:
             continue
 
+        # Exact lossless SO(3)-covariant separating-axis cull against guide 2D AABB:
+        # skips distant skirts (e.g., disjoint 300-face meshes) in O(1) without ever disabling
+        # undercut height-clipping or overhanging-vertex back-projection.
+        g_proj_max = (g_all_umax if u_out[0] >= 0.0 else g_all_umin) * u_out[0] + (
+            g_all_vmax if u_out[1] >= 0.0 else g_all_vmin
+        ) * u_out[1]
+        c_proj_min = min(c[0] * u_out[0] + c[1] * u_out[1] for c in clipped)
+        if g_proj_max < c_proj_min - eps_t:
+            continue
+        g_perp_lo = (g_all_umin if u_perp[0] >= 0.0 else g_all_umax) * u_perp[0] + (
+            g_all_vmin if u_perp[1] >= 0.0 else g_all_vmax
+        ) * u_perp[1]
+        g_perp_hi = (g_all_umax if u_perp[0] >= 0.0 else g_all_umin) * u_perp[0] + (
+            g_all_vmax if u_perp[1] >= 0.0 else g_all_vmin
+        ) * u_perp[1]
+        c_perp_lo = min(c[0] * u_perp[0] + c[1] * u_perp[1] for c in clipped)
+        c_perp_hi = max(c[0] * u_perp[0] + c[1] * u_perp[1] for c in clipped)
+        if g_perp_hi < c_perp_lo - eps_t or g_perp_lo > c_perp_hi + eps_t:
+            continue
+
         cand_pts: List[Tuple[_Pt2, float]] = [((c[0], c[1]), c[2]) for c in clipped]
         tri_hmin = min(c[2] for c in clipped)
         tri_hmax = max(c[2] for c in clipped)
 
-        # Also clip lateral triangle at any local guide flange-bottom heights strictly inside (tri_hmin, tri_hmax).
-        if not dense_lateral_mesh and len(flange_guide_idx) > 0 and tri_hmax > tri_hmin + eps_h:
+        c_umin = min(c[0] for c in clipped)
+        c_umax = max(c[0] for c in clipped)
+        c_vmin = min(c[1] for c in clipped)
+        c_vmax = max(c[1] for c in clipped)
+        swath_umin = min(c_umin, g_all_umin) if u_out[0] < 0.0 else c_umin
+        swath_umax = max(c_umax, g_all_umax) if u_out[0] > 0.0 else c_umax
+        swath_vmin = min(c_vmin, g_all_vmin) if u_out[1] < 0.0 else c_vmin
+        swath_vmax = max(c_vmax, g_all_vmax) if u_out[1] > 0.0 else c_vmax
+
+        # Always clip lateral triangle at any local guide flange-bottom heights strictly inside (tri_hmin, tri_hmax)
+        # (never disabled on dense meshes).
+        if len(flange_guide_idx) > 0 and tri_hmax > tri_hmin + eps_h:
             near_g = guide_grid.query_ray(
                 (float(s_umin[si] + s_umax[si]) * 0.5, float(s_vmin[si] + s_vmax[si]) * 0.5),
                 u_out,
                 max_ray_t,
             )
+            if not near_g:
+                near_g = guide_grid.query_aabb(
+                    max(swath_umin, c_umin - max_ray_t),
+                    max(swath_vmin, c_vmin - max_ray_t),
+                    min(swath_umax, c_umax + max_ray_t),
+                    min(swath_vmax, c_vmax + max_ray_t),
+                )
             cut_heights: List[float] = []
             for gi in near_g:
                 hg = float(g_hmin[gi])
                 if tri_hmin + eps_h < hg < tri_hmax - eps_h:
                     if all(abs(hg - ch) > 1e-6 * scale for ch in cut_heights):
                         cut_heights.append(hg)
-                        if len(cut_heights) >= 8:
+                        if len(cut_heights) >= 16:
                             break
             for ch in cut_heights:
                 spts = _slice_tri_at_height(v0, v1, v2, ch, eps_h, dup_tol)
                 for sp in spts:
                     cand_pts.append((sp, ch))
 
-        # Project overhanging support vertices back along -u_out onto clipped triangle lower edges
-        # so sharp between-vertex overhanging cap corners are never missed on coarse meshes.
-        if not dense_lateral_mesh and len(clipped) >= 3:
-            c_umin = min(c[0] for c in clipped)
-            c_umax = max(c[0] for c in clipped)
-            c_vmin = min(c[1] for c in clipped)
-            c_vmax = max(c[1] for c in clipped)
-            swath_umin = min(c_umin, g_all_umin) if u_out[0] < 0.0 else c_umin
-            swath_umax = max(c_umax, g_all_umax) if u_out[0] > 0.0 else c_umax
-            swath_vmin = min(c_vmin, g_all_vmin) if u_out[1] < 0.0 else c_vmin
-            swath_vmax = max(c_vmax, g_all_vmax) if u_out[1] > 0.0 else c_vmax
+        # Always project overhanging support vertices back along -u_out onto clipped triangle edges
+        # so sharp between-vertex overhanging cap spikes are never missed (deduplicated & band-filtered).
+        if len(clipped) >= 3:
             ov_sup = sup_grid.query_aabb(
                 max(swath_umin, c_umin - max_ray_t),
                 max(swath_vmin, c_vmin - max_ray_t),
@@ -1820,38 +1960,55 @@ def _compute_max_flange_undercut_depth_mm(
             if ov_sup:
                 m_c = len(clipped)
                 neg_u = (-u_out[0], -u_out[1])
+                seen_vidx: set = set()
                 for loc_k in ov_sup:
                     sk = int(active_sup_idx[loc_k])
                     if sk == si or float(s_hmax[sk]) <= tri_hmin + eps_h:
                         continue
-                    for vk in (s_v0[sk], s_v1[sk], s_v2[sk]):
-                        if float(vk[2]) <= tri_hmin + eps_h:
+                    for vi_k in (int(f_sup[sk, 0]), int(f_sup[sk, 1]), int(f_sup[sk, 2])):
+                        if vi_k in seen_vidx:
                             continue
-                        qk = (float(vk[0]), float(vk[1]))
+                        seen_vidx.add(vi_k)
+                        vh = float(vs_uvh[vi_k, 2])
+                        if vh <= tri_hmin + eps_h:
+                            continue
+                        qkx = float(vs_uvh[vi_k, 0])
+                        qky = float(vs_uvh[vi_k, 1])
+                        if qkx * u_out[0] + qky * u_out[1] <= c_proj_min + eps_t:
+                            continue
+                        qk_perp = qkx * u_perp[0] + qky * u_perp[1]
+                        if qk_perp < c_perp_lo - eps_t or qk_perp > c_perp_hi + eps_t:
+                            continue
                         for ek in range(m_c):
                             ca = clipped[ek]
                             cb = clipped[(ek + 1) % m_c]
-                            a2 = (ca[0], ca[1])
-                            b2 = (cb[0], cb[1])
-                            sx = b2[0] - a2[0]
-                            sy = b2[1] - a2[1]
+                            sx = cb[0] - ca[0]
+                            sy = cb[1] - ca[1]
                             denom = neg_u[0] * sy - neg_u[1] * sx
                             slen = math.hypot(sx, sy)
                             if slen <= 1e-15 or abs(denom) <= 1e-14 * slen:
                                 continue
-                            rx = a2[0] - qk[0]
-                            ry = a2[1] - qk[1]
+                            rx = ca[0] - qkx
+                            ry = ca[1] - qky
                             s_ray = (rx * sy - ry * sx) / denom
                             u_seg = (rx * neg_u[1] - ry * neg_u[0]) / denom
                             if s_ray > eps_t and 0.0 <= u_seg <= 1.0:
                                 hx = ca[0] + u_seg * sx
                                 hy = ca[1] + u_seg * sy
                                 hh = ca[2] + u_seg * (cb[2] - ca[2])
-                                if hh < float(vk[2]) - eps_h:
+                                if hh < vh - eps_h:
                                     cand_pts.append(((hx, hy), hh))
 
+        dedup_cands: List[Tuple[_Pt2, float]] = []
         for q_p, h_p in cand_pts:
-            depth = _evaluate_undercut_at_point(q_p, h_p, u_out)
+            if all(
+                abs(q_p[0] - dq[0]) > dup_tol or abs(q_p[1] - dq[1]) > dup_tol or abs(h_p - dh) > eps_h
+                for dq, dh in dedup_cands
+            ):
+                dedup_cands.append((q_p, h_p))
+
+        for q_p, h_p in dedup_cands:
+            depth = _evaluate_undercut_at_point(q_p, h_p, u_out, si, src_is_reentrant)
             if depth > max_undercut:
                 max_undercut = depth
 
@@ -2049,7 +2206,7 @@ def evaluate_mucosa_guide_seating_qc(
     area_eps = 1e-12 * scale * scale
     poly_tol = 1e-11 * scale
     h_eps = 1e-9 * scale
-    clip_eps = 1e-12 * max(1.0, abs(thresholds.min_relief_clearance_mm), abs(thresholds.max_relief_clearance_mm))
+    clip_eps = 1e-10 * max(1.0, abs(thresholds.min_relief_clearance_mm), abs(thresholds.max_relief_clearance_mm))
     dup_tol = 1e-12 * scale
 
     # Build CCW 2D triangles + exact barycentric inv_det for guide intaglio (flip (0,2,1) -> CCW)

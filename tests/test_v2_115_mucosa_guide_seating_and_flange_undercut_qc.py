@@ -1275,7 +1275,7 @@ def _extract_clean_real_ios_roi(
     *,
     radius_mm: float = 12.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Extract a clean manifold upward-facing crest ROI patch from a real IOS scan."""
+    """Extract a clean single-valued manifold upward-facing crest ROI patch from a real IOS scan."""
     from ivn.mesh_ops import _build_edge_table, _face_labels, _pinch_vertices
 
     # Pick highest occlusal crest point along axis as ROI center.
@@ -1287,7 +1287,7 @@ def _extract_clean_real_ios_roi(
     f_mask = in_roi[faces[:, 0]] & in_roi[faces[:, 1]] & in_roi[faces[:, 2]]
     f_sub = faces[f_mask]
 
-    # Drop degenerate/duplicate-index triangles.
+    # Drop degenerate/duplicate-index triangles & keep strictly upward-facing triangles.
     distinct = (f_sub[:, 0] != f_sub[:, 1]) & (f_sub[:, 1] != f_sub[:, 2]) & (f_sub[:, 0] != f_sub[:, 2])
     f_sub = f_sub[distinct]
     p0, p1, p2 = verts[f_sub[:, 0]], verts[f_sub[:, 1]], verts[f_sub[:, 2]]
@@ -1296,48 +1296,107 @@ def _extract_clean_real_ios_roi(
     keep = (norms > 1e-8) & ((cross @ axis) > 0.25 * norms)
     f_sub = f_sub[keep]
 
-    # Compact vertices & keep largest clean manifold component.
     used = np.unique(f_sub)
     remap = np.full(len(verts), -1, dtype=np.int64)
     remap[used] = np.arange(len(used), dtype=np.int64)
     v_roi = np.ascontiguousarray(verts[used], dtype=np.float64)
     f_roi = np.ascontiguousarray(remap[f_sub], dtype=np.int64)
 
-    et = _build_edge_table(f_roi, len(v_roi))
-    bad_face = np.zeros(len(f_roi), dtype=bool)
-    nm_half = et.half_count > 2
-    if bool(np.any(nm_half)):
-        bad_face[np.flatnonzero(nm_half) // 3] = True
-    is_two = et.group_count == 2
-    if bool(np.any(is_two)):
-        starts = et.group_start[is_two]
-        h0 = et.order[starts]
-        h1 = et.order[starts + 1]
-        inc = et.a[h0] == et.a[h1]
-        if bool(np.any(inc)):
-            bad_face[h0[inc] // 3] = True
-            bad_face[h1[inc] // 3] = True
-    pinch = _pinch_vertices(f_roi, et, len(v_roi))
-    if bool(np.any(pinch)):
-        bad_face |= pinch[f_roi].any(axis=1)
-    f_roi = f_roi[~bad_face]
+    # Filter occluded lower-layer vertical self-overlap triangles so the upper-envelope ROI is
+    # genuinely single-valued along axis (no folded multi-layer overhang self-collisions).
+    e1, e2 = qc_mod._ortho_basis(axis)
+    basis = np.column_stack((e1, e2, axis))
+    uvh = (v_roi - v_roi.mean(axis=0)) @ basis
+    scale = max(1.0, float(np.linalg.norm(uvh.max(axis=0) - uvh.min(axis=0))))
+    area_eps = 1e-12 * scale * scale
+    poly_tol = 1e-11 * scale
+    tp0 = uvh[f_roi[:, 0]]
+    tp1 = uvh[f_roi[:, 1]]
+    tp2 = uvh[f_roi[:, 2]]
+    umin = np.minimum(np.minimum(tp0[:, 0], tp1[:, 0]), tp2[:, 0])
+    umax = np.maximum(np.maximum(tp0[:, 0], tp1[:, 0]), tp2[:, 0])
+    vmin = np.minimum(np.minimum(tp0[:, 1], tp1[:, 1]), tp2[:, 1])
+    vmax = np.maximum(np.maximum(tp0[:, 1], tp1[:, 1]), tp2[:, 1])
+    n_f = len(f_roi)
+    tris2: List[Optional[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]]] = [None] * n_f
+    heights: List[Tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * n_f
+    inv_det: List[float] = [0.0] * n_f
+    for i in range(n_f):
+        a = (float(tp0[i, 0]), float(tp0[i, 1]))
+        b = (float(tp1[i, 0]), float(tp1[i, 1]))
+        c = (float(tp2[i, 0]), float(tp2[i, 1]))
+        det = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if det <= 2.0 * area_eps:
+            continue
+        tris2[i] = (a, b, c)
+        heights[i] = (float(tp0[i, 2]), float(tp1[i, 2]), float(tp2[i, 2]))
+        inv_det[i] = 1.0 / det
 
-    used2 = np.unique(f_roi)
-    remap2 = np.full(len(v_roi), -1, dtype=np.int64)
-    remap2[used2] = np.arange(len(used2), dtype=np.int64)
-    v_roi = np.ascontiguousarray(v_roi[used2], dtype=np.float64)
-    f_roi = np.ascontiguousarray(remap2[f_roi], dtype=np.int64)
+    grid = qc_mod._Grid2D(umin, vmin, umax, vmax, scale)
+    occluded = np.zeros(n_f, dtype=bool)
+    for i in range(n_f):
+        ti = tris2[i]
+        if ti is None:
+            occluded[i] = True
+            continue
+        ti_list = [ti[0], ti[1], ti[2]]
+        cands = grid.query_aabb(float(umin[i]), float(vmin[i]), float(umax[i]), float(vmax[i]))
+        for j in cands:
+            if j <= i:
+                continue
+            tj = tris2[j]
+            if tj is None:
+                continue
+            inter = qc_mod._intersect_convex_with_ccw_poly(ti_list, [tj[0], tj[1], tj[2]], poly_tol)
+            if not inter or qc_mod._poly_area_2d(inter) <= area_eps:
+                continue
+            hi = sum(qc_mod._eval_tri_height_bary(q, ti, heights[i], inv_det[i]) for q in inter) / float(len(inter))
+            hj = sum(qc_mod._eval_tri_height_bary(q, tj, heights[j], inv_det[j]) for q in inter) / float(len(inter))
+            if hi < hj:
+                occluded[i] = True
+            else:
+                occluded[j] = True
+    f_roi = f_roi[~occluded]
 
-    et2 = _build_edge_table(f_roi, len(v_roi))
-    n_comp, lab = _face_labels(et2)
-    sizes = np.bincount(lab, minlength=n_comp)
-    best = int(np.argmax(sizes))
-    f_best = f_roi[lab == best]
+    # Iterate manifold, winding, pinch-vertex, and largest-component cleanup to fixpoint.
+    for _ in range(16):
+        used_c = np.unique(f_roi)
+        remap_c = np.full(len(v_roi), -1, dtype=np.int64)
+        remap_c[used_c] = np.arange(len(used_c), dtype=np.int64)
+        v_roi = np.ascontiguousarray(v_roi[used_c], dtype=np.float64)
+        f_roi = np.ascontiguousarray(remap_c[f_roi], dtype=np.int64)
 
-    used3 = np.unique(f_best)
-    remap3 = np.full(len(v_roi), -1, dtype=np.int64)
-    remap3[used3] = np.arange(len(used3), dtype=np.int64)
-    return np.ascontiguousarray(v_roi[used3], dtype=np.float64), np.ascontiguousarray(remap3[f_best], dtype=np.int64)
+        et = _build_edge_table(f_roi, len(v_roi))
+        bad_face = np.zeros(len(f_roi), dtype=bool)
+        nm_half = et.half_count > 2
+        if bool(np.any(nm_half)):
+            bad_face[np.flatnonzero(nm_half) // 3] = True
+        is_two = et.group_count == 2
+        if bool(np.any(is_two)):
+            starts = et.group_start[is_two]
+            h0 = et.order[starts]
+            h1 = et.order[starts + 1]
+            inc = et.a[h0] == et.a[h1]
+            if bool(np.any(inc)):
+                bad_face[h0[inc] // 3] = True
+                bad_face[h1[inc] // 3] = True
+        pinch = _pinch_vertices(f_roi, et, len(v_roi))
+        if bool(np.any(pinch)):
+            bad_face |= pinch[f_roi].any(axis=1)
+
+        if bool(np.any(bad_face)):
+            f_roi = f_roi[~bad_face]
+            continue
+
+        n_comp, lab = _face_labels(et)
+        if n_comp > 1:
+            sizes = np.bincount(lab, minlength=n_comp)
+            best = int(np.argmax(sizes))
+            f_roi = f_roi[lab == best]
+            continue
+        break
+
+    return v_roi, f_roi
 
 
 @pytest.mark.parametrize(
@@ -1377,6 +1436,7 @@ def test_25_real_lower_and_real_upper_smoke_se3_and_diagnostics(
     assert qc_ok.min_relief_clearance_mm == pytest.approx(0.20, abs=1e-10)
     assert qc_ok.max_relief_clearance_mm == pytest.approx(0.20, abs=1e-10)
     assert qc_ok.max_mucosal_compression_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc_ok.max_flange_undercut_depth_mm == pytest.approx(0.0, abs=1e-12)
 
     # Compression test: shift intaglio -0.35 mm into mucosa -> exact 0.35 mm compression FAIL.
     v_g_comp = v_sup - 0.35 * ax[None, :]
@@ -1399,7 +1459,10 @@ def test_25_real_lower_and_real_upper_smoke_se3_and_diagnostics(
         thresholds=thr,
         guide_id=f"GDE-{case_key}",
     )
-    assert abs(qc_se3.min_relief_clearance_mm - qc_ok.min_relief_clearance_mm) < 1e-10
+    assert qc_se3.status == "PASS"
+    assert abs(qc_se3.min_relief_clearance_mm - qc_ok.min_relief_clearance_mm) < 1e-9
+    assert abs(qc_se3.max_relief_clearance_mm - qc_ok.max_relief_clearance_mm) < 1e-9
+    assert qc_se3.max_flange_undercut_depth_mm == pytest.approx(0.0, abs=1e-11)
     assert abs(qc_se3.bearing_contact_area_mm2 - qc_ok.bearing_contact_area_mm2) < 1e-9
     assert abs(qc_se3.bearing_support_span_mm - qc_ok.bearing_support_span_mm) < 1e-9
 
@@ -1531,4 +1594,222 @@ def test_28_thresholds_property_subclass_forged_1e200_axis_and_uint64_face_overf
     for bad_f in (f_u64, f_flt):
         with pytest.raises(MucosaGuideQCError):
             evaluate_mucosa_guide_seating_qc(vg, bad_f, vs, fs, (0.0, 0.0, 1.0), thresholds=_default_thresholds())
+
+
+# =============================================================================
+# 14. AUDIT-V2115 R2 Closure Regression Tests (P1-1..P1-4, P2-1)
+# =============================================================================
+
+
+def _disjoint_vertical_skirt_300_faces() -> Tuple[np.ndarray, np.ndarray]:
+    """Disjoint 15x10 (300-face) vertical wall at x in [-60, -45] (> 256 lateral faces)."""
+    nx, nz = 15, 10
+    xs = np.linspace(-60.0, -45.0, nx + 1)
+    zs = np.linspace(-4.0, 0.0, nz + 1)
+    verts = []
+    for k in range(nz + 1):
+        for i in range(nx + 1):
+            verts.append([float(xs[i]), -10.0, float(zs[k])])
+    faces = []
+    stride = nx + 1
+    for k in range(nz):
+        for i in range(nx):
+            a = k * stride + i
+            b = a + 1
+            c = a + stride + 1
+            d = a + stride
+            faces.append([a, b, c])
+            faces.append([a, c, d])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_29_r2_p1_1_smooth_upward_fossa_zero_phantom_undercut_pass() -> None:
+    # Analytical strictly single-valued upward-facing fossa:
+    # z(x, y) = 2 * (1 - exp(-0.2 * (x^2 + y^2))) + 0.3 * sin(0.5*x) * cos(0.5*y), min(n·z) > 0.74!
+    n = 28
+    xs = np.linspace(-8.0, 8.0, n + 1)
+    ys = np.linspace(-8.0, 8.0, n + 1)
+    xx, yy = np.meshgrid(xs, ys, indexing="xy")
+    zz = 2.0 * (1.0 - np.exp(-0.2 * (xx * xx + yy * yy))) + 0.3 * np.sin(0.5 * xx) * np.cos(0.5 * yy)
+    vs = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+    faces = []
+    stride = n + 1
+    for j in range(n):
+        for i in range(n):
+            a = j * stride + i
+            b = a + 1
+            c = a + stride + 1
+            d = a + stride
+            faces.append([a, b, c])
+            faces.append([a, c, d])
+    fs = np.asarray(faces, dtype=np.int64)
+
+    # Confirm strictly upward-facing everywhere (min n·z > 0.70).
+    cross = np.cross(vs[fs[:, 1]] - vs[fs[:, 0]], vs[fs[:, 2]] - vs[fs[:, 0]])
+    nz = cross[:, 2] / np.linalg.norm(cross, axis=1)
+    assert float(nz.min()) > 0.70
+
+    vg = vs + np.array([[0.0, 0.0, 0.20]], dtype=np.float64)
+    fg = fs[:, [0, 2, 1]]
+    thr = _default_thresholds(max_flange_undercut_depth_mm=0.05)
+
+    qc = evaluate_mucosa_guide_seating_qc(vg, fg, vs, fs, (0.0, 0.0, 1.0), thresholds=thr, guide_id="GDE-FOSSA")
+    assert qc.status == "PASS" and qc.passed is True
+    assert qc.max_flange_undercut_depth_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc.min_relief_clearance_mm == pytest.approx(0.20, abs=1e-11)
+    assert qc.max_relief_clearance_mm == pytest.approx(0.20, abs=1e-11)
+    assert qc.max_mucosal_compression_mm == pytest.approx(0.0, abs=1e-12)
+
+    rot, t = _se3_transform(2901, t_norm=1000.0)
+    qc_se3 = evaluate_mucosa_guide_seating_qc(
+        vg @ rot.T + t, fg, vs @ rot.T + t, fs, rot @ np.array([0.0, 0.0, 1.0]), thresholds=thr, guide_id="GDE-FOSSA"
+    )
+    assert qc_se3.status == "PASS" and qc_se3.max_flange_undercut_depth_mm == pytest.approx(0.0, abs=1e-11)
+
+
+def test_30_r2_p1_2_dense_300_face_disjoint_skirt_preserves_spike_and_partial_flange_undercuts() -> None:
+    v_sk, f_sk = _disjoint_vertical_skirt_300_faces()
+    assert len(f_sk) == 300
+
+    # (a) Between-vertex 2.50 mm cap spike + 300-face disjoint skirt -> MUST remain 2.50 mm FAIL (never 0.0 PASS)!
+    vs_sp = np.array(
+        [
+            [-9.5, -15.0, 0.0], [9.5, -15.0, 0.0], [9.5, -2.0, 0.0], [12.0, 0.0, 0.0],
+            [9.5, 2.0, 0.0], [9.5, 15.0, 0.0], [-9.5, 15.0, 0.0],
+            [9.5, -15.0, -4.0], [9.5, 15.0, -4.0], [9.5, -15.0, -0.5], [9.5, 15.0, -0.5],
+        ],
+        dtype=np.float64,
+    )
+    fs_sp = np.array(
+        [[0, 1, 2], [0, 2, 4], [0, 4, 5], [0, 5, 6], [2, 3, 4], [7, 10, 9], [7, 8, 10]],
+        dtype=np.int64,
+    )
+    vs_a = np.vstack([vs_sp, v_sk])
+    fs_a = np.vstack([fs_sp, f_sk + len(vs_sp)])
+    vg_a, fg_a = _saddle_guide_mesh(
+        inner_half_x=12.2, outer_half_x=14.2, half_y=15.0, z_roof_in=0.20, z_roof_out=2.20, z_flange_left=-4.0, z_flange_right=-4.0
+    )
+    thr = _default_thresholds(max_flange_undercut_depth_mm=0.50)
+    qc_a = evaluate_mucosa_guide_seating_qc(vg_a, fg_a, vs_a, fs_a, (0.0, 0.0, 1.0), thresholds=thr)
+    assert qc_a.status == "FAIL"
+    assert qc_a.max_flange_undercut_depth_mm == pytest.approx(2.50, abs=1e-10)
+    assert "FLANGE_UNDERCUT_EXCEEDED" in qc_a.failure_reasons
+
+    # (b) Asymmetric partial-depth flange (left wall vertical non-undercut with z_L=-4.0, right wall 1.5 mm undercut
+    # with z_R=-2.0 -> true 0.75 mm > 0.50) + 300-face disjoint skirt -> MUST remain 0.75 mm FAIL!
+    vs_asym = np.array(
+        [
+            [-10.0, -15.0, -4.0], [8.5, -15.0, -4.0], [8.5, 15.0, -4.0], [-10.0, 15.0, -4.0],
+            [-10.0, -15.0, 0.0], [10.0, -15.0, 0.0], [10.0, 15.0, 0.0], [-10.0, 15.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    _, f_box = _closed_box_mesh(-10.0, 10.0, -15.0, 15.0, -4.0, 0.0)
+    vs_b = np.vstack([vs_asym, v_sk])
+    fs_b = np.vstack([f_box, f_sk + len(vs_asym)])
+    vg_b, fg_b = _saddle_guide_mesh(
+        inner_half_x=10.2, outer_half_x=12.2, half_y=15.0, z_roof_in=0.20, z_roof_out=2.50, z_flange_left=-4.0, z_flange_right=-2.0
+    )
+    qc_b = evaluate_mucosa_guide_seating_qc(vg_b, fg_b, vs_b, fs_b, (0.0, 0.0, 1.0), thresholds=thr)
+    assert qc_b.status == "FAIL"
+    assert qc_b.max_flange_undercut_depth_mm == pytest.approx(0.75, abs=1e-10)
+    assert "FLANGE_UNDERCUT_EXCEEDED" in qc_b.failure_reasons
+
+
+def test_31_r2_p1_3_se3_1000mm_exact_boundary_thresholds_20_of_20_pass_and_1e4_fail() -> None:
+    ax = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    # (a) Exact flat boundary: min=max=0.20, area=600, span=hypot(30, 20)
+    vg_f, fg_f = _closed_box_mesh(-15.0, 15.0, -10.0, 10.0, 0.20, 2.50)
+    vs_f, fs_f = _closed_box_mesh(-15.0, 15.0, -10.0, 10.0, -5.0, 0.0)
+    thr_f = MucosaGuideSeatingThresholds(
+        min_relief_clearance_mm=0.20,
+        max_relief_clearance_mm=0.20,
+        max_mucosal_compression_mm=0.0,
+        min_bearing_contact_area_mm2=600.0,
+        max_flange_undercut_depth_mm=0.0,
+        min_bearing_support_span_mm=math.hypot(30.0, 20.0),
+    )
+    qc_f0 = evaluate_mucosa_guide_seating_qc(vg_f, fg_f, vs_f, fs_f, ax, thresholds=thr_f)
+    assert qc_f0.status == "PASS" and mucosa_guide_seating_diagnostics(qc_f0)["status"] == "PASS"
+
+    # (b) Exact peak boundary: comp=0.10, max_rel=0.20
+    vs_p = np.array(
+        [[-15.0, -10.0, 0.0], [15.0, -10.0, 0.0], [15.0, 10.0, 0.0], [-15.0, 10.0, 0.0], [0.0, 0.0, 0.30]],
+        dtype=np.float64,
+    )
+    fs_p = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.int64)
+    vg_p, fg_p = _open_quad_mesh(-15.0, 15.0, -10.0, 10.0, 0.20, normal_up=False)
+    thr_p = MucosaGuideSeatingThresholds(
+        min_relief_clearance_mm=0.0,
+        max_relief_clearance_mm=0.20,
+        max_mucosal_compression_mm=0.10,
+        min_bearing_contact_area_mm2=100.0,
+        max_flange_undercut_depth_mm=0.0,
+        min_bearing_support_span_mm=10.0,
+    )
+    qc_p0 = evaluate_mucosa_guide_seating_qc(vg_p, fg_p, vs_p, fs_p, ax, thresholds=thr_p)
+    assert qc_p0.status == "PASS" and mucosa_guide_seating_diagnostics(qc_p0)["status"] == "PASS"
+
+    # (c) Exact undercut boundary: 1.50 mm
+    vs_u, fs_u = _trapezoid_ridge_mesh(top_half_x=10.0, bot_half_x=8.5, half_y=15.0, z_top=0.0, z_bot=-4.0)
+    vg_u, fg_u = _saddle_guide_mesh(
+        inner_half_x=10.2, outer_half_x=12.2, half_y=15.0, z_roof_in=0.20, z_roof_out=2.50, z_flange_left=-4.0, z_flange_right=-4.0
+    )
+    thr_u = _default_thresholds(max_flange_undercut_depth_mm=1.50)
+    qc_u0 = evaluate_mucosa_guide_seating_qc(vg_u, fg_u, vs_u, fs_u, ax, thresholds=thr_u)
+    assert qc_u0.status == "PASS" and mucosa_guide_seating_diagnostics(qc_u0)["status"] == "PASS"
+
+    # 20/20 SE(3) 1000 mm poses MUST stay PASS on all three exact-boundary fixtures!
+    for trial in range(20):
+        rot, t = _se3_transform(3100 + trial, t_norm=1000.0)
+        ax_t = rot @ ax
+        for (vg_i, fg_i, vs_i, fs_i, thr_i) in (
+            (vg_f, fg_f, vs_f, fs_f, thr_f),
+            (vg_p, fg_p, vs_p, fs_p, thr_p),
+            (vg_u, fg_u, vs_u, fs_u, thr_u),
+        ):
+            qc_t = evaluate_mucosa_guide_seating_qc(
+                vg_i @ rot.T + t, fg_i, vs_i @ rot.T + t, fs_i, ax_t, thresholds=thr_i
+            )
+            assert qc_t.status == "PASS" and qc_t.passed is True
+            assert mucosa_guide_seating_diagnostics(qc_t)["status"] == "PASS"
+
+    # (d) Genuine 1e-4 mm violations MUST still FAIL!
+    thr_fail_rel = MucosaGuideSeatingThresholds(0.0, 0.20 - 1e-4, 0.0, 600.0, 0.0, math.hypot(30.0, 20.0))
+    assert "RELIEF_GAP_EXCESSIVE" in evaluate_mucosa_guide_seating_qc(vg_f, fg_f, vs_f, fs_f, ax, thresholds=thr_fail_rel).failure_reasons
+    thr_fail_comp = MucosaGuideSeatingThresholds(0.0, 0.20, 0.10 - 1e-4, 100.0, 0.0, 10.0)
+    assert "MUCOSAL_COMPRESSION_EXCEEDED" in evaluate_mucosa_guide_seating_qc(vg_p, fg_p, vs_p, fs_p, ax, thresholds=thr_fail_comp).failure_reasons
+    thr_fail_und = _default_thresholds(max_flange_undercut_depth_mm=1.50 - 1e-4)
+    assert "FLANGE_UNDERCUT_EXCEEDED" in evaluate_mucosa_guide_seating_qc(vg_u, fg_u, vs_u, fs_u, ax, thresholds=thr_fail_und).failure_reasons
+
+
+def test_32_r2_p1_4_unwelded_36_vertex_stl_soup_inverted_buried_box_fails_topology() -> None:
+    vs, fs = _closed_box_mesh(-15.0, 15.0, -10.0, 10.0, -5.0, 0.0)
+    vg_box, fg_box = _closed_box_mesh(-15.0, 15.0, -10.0, 10.0, -4.80, 0.20)
+    # Invert winding AND unweld into a 36-vertex STL soup (each triangle has 3 unshared vertices)!
+    fg_inv = fg_box[:, [0, 2, 1]]
+    vg_soup_inv = vg_box[fg_inv.ravel()]
+    fg_soup = np.arange(len(vg_soup_inv), dtype=np.int64).reshape(-1, 3)
+    assert len(vg_soup_inv) == 36 and len(fg_soup) == 12
+
+    thr = _default_thresholds()
+    qc_inv = evaluate_mucosa_guide_seating_qc(vg_soup_inv, fg_soup, vs, fs, (0.0, 0.0, 1.0), thresholds=thr)
+    assert qc_inv.mesh_topology_valid is False
+    assert qc_inv.status == "FAIL" and qc_inv.passed is False
+    assert qc_inv.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # Also under SE(3) 1000 mm!
+    rot, t = _se3_transform(3201, t_norm=1000.0)
+    qc_inv_se3 = evaluate_mucosa_guide_seating_qc(
+        vg_soup_inv @ rot.T + t, fg_soup, vs @ rot.T + t, fs, rot @ np.array([0.0, 0.0, 1.0]), thresholds=thr
+    )
+    assert qc_inv_se3.mesh_topology_valid is False and qc_inv_se3.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # Positive control: valid outward-oriented unwelded 36-vertex STL soup at z in [0.20, 2.20] welds cleanly & PASSES!
+    vg_ok_box, fg_ok_box = _closed_box_mesh(-15.0, 15.0, -10.0, 10.0, 0.20, 2.20)
+    vg_soup_ok = vg_ok_box[fg_ok_box.ravel()]
+    qc_ok = evaluate_mucosa_guide_seating_qc(vg_soup_ok, fg_soup, vs, fs, (0.0, 0.0, 1.0), thresholds=thr)
+    assert qc_ok.mesh_topology_valid is True and qc_ok.status == "PASS"
+    assert qc_ok.min_relief_clearance_mm == pytest.approx(0.20, abs=1e-11)
 
