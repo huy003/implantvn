@@ -458,6 +458,29 @@ class TopologyReport:
         return d
 
 
+def _unit_face_normals(v: np.ndarray, f: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Scale-safe unit face normals and non-degenerate mask (immune to norm under/overflow)."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        e1 = v[f[:, 1]] - v[f[:, 0]]
+        e2 = v[f[:, 2]] - v[f[:, 0]]
+        if not (np.all(np.isfinite(e1)) and np.all(np.isfinite(e2))):
+            raise MeshOpsError("Cạnh tam giác tràn giới hạn float64 (không hữu hạn)")
+        s = np.maximum(np.abs(e1).max(axis=1), np.abs(e2).max(axis=1))
+        nz_s = s > 0.0
+        e1_s = np.zeros_like(e1)
+        e2_s = np.zeros_like(e2)
+        e1_s[nz_s] = e1[nz_s] / s[nz_s, None]
+        e2_s[nz_s] = e2[nz_s] / s[nz_s, None]
+        cross = np.cross(e1_s, e2_s)
+        ln = np.linalg.norm(cross, axis=1)
+    if not (np.all(np.isfinite(cross)) and np.all(np.isfinite(ln))):
+        raise MeshOpsError("Diện tích/pháp tuyến tràn giới hạn float64")
+    nondeg = ln > 0.0
+    nrm = np.zeros_like(cross)
+    nrm[nondeg] = cross[nondeg] / ln[nondeg, None]
+    return nrm, nondeg
+
+
 def _face_areas(V: np.ndarray, F: np.ndarray) -> np.ndarray:
     with np.errstate(over="ignore", invalid="ignore"):
         e1 = V[F[:, 1]] - V[F[:, 0]]
@@ -546,7 +569,13 @@ def mesh_topology_report(V: Any, F: Any, *, area_tol_mm2: float = 0.0) -> Topolo
     loại khỏi phân tích cạnh/thành phần/Euler.
     """
     v, f = _check_mesh(V, F)
-    if not np.isfinite(area_tol_mm2) or area_tol_mm2 < 0:
+    if (
+        isinstance(area_tol_mm2, (bool, np.bool_))
+        or not isinstance(area_tol_mm2, (int, float, np.integer, np.floating))
+    ):
+        raise MeshOpsError(f"area_tol_mm2 phải là số thực hữu hạn >= 0, nhận {area_tol_mm2!r}")
+    area_tol_f = float(area_tol_mm2)
+    if not np.isfinite(area_tol_f) or area_tol_f < 0.0:
         raise MeshOpsError("area_tol_mm2 phải hữu hạn và >= 0")
     nv = len(v)
     idx_deg = (f[:, 0] == f[:, 1]) | (f[:, 1] == f[:, 2]) | (f[:, 0] == f[:, 2])
@@ -558,7 +587,7 @@ def mesh_topology_report(V: Any, F: Any, *, area_tol_mm2: float = 0.0) -> Topolo
         raise MeshOpsError("Mọi mặt đều suy biến theo chỉ số; không có tam giác hợp lệ")
 
     areas = _face_areas(v, fv)
-    n_zero = int((areas <= area_tol_mm2).sum())
+    n_zero = int((areas <= area_tol_f).sum())
     et = _build_edge_table(fv, nv)
     gc = et.group_count
     n_boundary = int((gc == 1).sum())
@@ -868,12 +897,7 @@ def taubin_smooth(
 
     rep0 = _quick_volume_area(v, f)
     vb = rep0[0]
-    with np.errstate(over="ignore", invalid="ignore"):
-        cross0 = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
-        ln0 = np.linalg.norm(cross0, axis=1)
-    if not (np.all(np.isfinite(cross0)) and np.all(np.isfinite(ln0))):
-        raise MeshOpsError("Diện tích/pháp tuyến đầu vào tràn giới hạn float64")
-    nondeg0 = ln0 > 0.0
+    nrm0, nondeg0 = _unit_face_normals(v, f)
 
     x = v.copy()
 
@@ -886,18 +910,14 @@ def taubin_smooth(
             x[free] += step * d[free]
         if not np.all(np.isfinite(x)):
             raise MeshOpsError("Làm mịn cho kết quả không hữu hạn (toán tử mất ổn định)")
-        with np.errstate(over="ignore", invalid="ignore"):
-            cross_cur = np.cross(x[f[:, 1]] - x[f[:, 0]], x[f[:, 2]] - x[f[:, 0]])
-            ln_cur = np.linalg.norm(cross_cur, axis=1)
-        if not (np.all(np.isfinite(cross_cur)) and np.all(np.isfinite(ln_cur))):
-            raise MeshOpsError("Làm mịn làm tràn giới hạn diện tích/pháp tuyến")
-        if np.any(nondeg0 & (ln_cur <= 0.0)):
+        nrm_cur, nondeg_cur = _unit_face_normals(x, f)
+        if np.any(nondeg0 & (~nondeg_cur)):
             raise MeshOpsError("Làm mịn làm sập tam giác thành suy biến (diện tích = 0)")
-        if np.any(nondeg0 & (np.einsum("ij,ij->i", cross0, cross_cur) <= 0.0)):
+        if np.any(nondeg0 & (np.einsum("ij,ij->i", nrm0, nrm_cur) <= 0.0)):
             raise MeshOpsError("Làm mịn làm đảo chiều/gấp ngược tam giác (foldover)")
         if vb is not None and vb != 0.0:
             v_cur = _signed_volume(x, f)
-            if v_cur * vb <= 0.0:
+            if not math.isfinite(v_cur) or (vb > 0.0 and v_cur <= 0.0) or (vb < 0.0 and v_cur >= 0.0):
                 raise MeshOpsError("Làm mịn làm đảo chiều hoặc sập thể tích mesh kín")
 
     disp = np.linalg.norm(x - v, axis=1)
@@ -906,7 +926,12 @@ def taubin_smooth(
     va = rep1[0]
     if not (math.isfinite(rep0[1]) and math.isfinite(rep1[1])):
         raise MeshOpsError("Diện tích sau làm mịn không hữu hạn")
-    if vb is not None and (va is None or not math.isfinite(va) or (vb != 0.0 and vb * va <= 0.0)):
+    if vb is not None and (
+        va is None
+        or not math.isfinite(va)
+        or (vb > 0.0 and va <= 0.0)
+        or (vb < 0.0 and va >= 0.0)
+    ):
         raise MeshOpsError("Làm mịn làm đảo chiều hoặc sập thể tích mesh kín")
     rel_vol = (va - vb) / vb if (vb is not None and va is not None and vb != 0.0) else None
     rel_area = (rep1[1] - rep0[1]) / rep0[1] if rep0[1] > 0 else float("nan")

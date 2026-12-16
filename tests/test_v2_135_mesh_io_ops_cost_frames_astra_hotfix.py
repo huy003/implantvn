@@ -11,12 +11,14 @@ Covers:
 """
 from __future__ import annotations
 
+from collections import UserList, deque
 import decimal
 from decimal import Decimal
 from fractions import Fraction
 import math
 from pathlib import Path
 import struct
+import warnings
 
 import numpy as np
 import pytest
@@ -379,3 +381,131 @@ def test_p2_5_frames_points_reject_silent_broadcast_and_non_finite() -> None:
     assert p0.shape == (0, 3)
     a0 = apply(np.eye(4), np.empty((0, 3), dtype=np.float64))
     assert a0.shape == (0, 3)
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V2135 R2 Regressions: P1-1 (unwelded STL soup), P2-1 (frames), P2-2 (mesh_ops)
+# ---------------------------------------------------------------------------
+
+def test_r2_p1_1_unwelded_closed_stl_soup_signed_volume_inversion_rejected(tmp_path: Path) -> None:
+    """AUDIT-V2135 P1-1: unwelded closed STL soup must not bypass strict float32 signed-volume sign-flip check."""
+    q = 2.0 ** -14
+    v = np.array(
+        [
+            [0.0, 0.0, 1000.0],
+            [10.0, 0.0, 1000.0],
+            [5.0, 10.0, 1000.0 + q],
+            [5.0, 10.0 / 3.0, 1000.0 + 0.34 * q],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 2, 1],
+            [0, 1, 3],
+            [1, 2, 3],
+            [2, 0, 3],
+        ],
+        dtype=np.int64,
+    )
+    # Confirm counterexample invariants: all 4 face normals stay same-side, while closed signed volume flips sign!
+    v32 = v.astype(np.float32).astype(np.float64)
+    c64 = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    c32 = np.cross(v32[f[:, 1]] - v32[f[:, 0]], v32[f[:, 2]] - v32[f[:, 0]])
+    assert float(np.einsum("ij,ij->i", c64, c32).min()) > 0.0
+    assert mesh_topology_report(v, f).signed_volume > 0.0
+    assert mesh_topology_report(v32, f).signed_volume < 0.0
+
+    # Exact unwelded triangle soup (plus -0.0 duplicate vertex variant).
+    v_soup = v[f].reshape(-1, 3).copy()
+    v_soup[0, 0] = -0.0
+    f_soup = np.arange(12, dtype=np.int64).reshape(4, 3)
+
+    for label, verts, faces in (("indexed", v, f), ("unwelded_soup", v_soup, f_soup)):
+        out_wm = tmp_path / f"{label}_wm.stl"
+        with pytest.raises(MeshIOError):
+            write_mesh(out_wm, verts, faces, strict=True)
+        assert not out_wm.exists()
+
+        out_bin = tmp_path / f"{label}_bin.stl"
+        with pytest.raises(MeshIOError):
+            write_stl_binary(out_bin, verts, faces, strict=True)
+        assert not out_bin.exists()
+
+    # strict=False archival mode remains intact; float64 PLY/OBJ preserve positive signed volume.
+    out_arch = tmp_path / "soup_archival.stl"
+    assert write_mesh(out_arch, v_soup, f_soup, strict=False) == 4
+    out_ply = tmp_path / "soup_exact.ply"
+    assert write_mesh(out_ply, v_soup, f_soup, strict=True) == 4
+
+
+def test_r2_p2_1_frames_rejects_iterable_bools_and_apply_overflow() -> None:
+    """AUDIT-V2135 P2-1: deque/UserList bools & 1e308 apply overflow must raise FrameError cleanly."""
+    for bad_pts in (
+        deque([[True, 1.0, 2.0]]),
+        UserList([[True, 1.0, 2.0]]),
+        deque([np.bool_(True), 1.0, 2.0]),
+        UserList([1.0, np.bool_(False), 2.0]),
+    ):
+        with pytest.raises(FrameError):
+            lps_to_ras_points(bad_pts)
+        with pytest.raises(FrameError):
+            ras_to_lps_points(bad_pts)
+        with pytest.raises(FrameError):
+            apply(np.eye(4), bad_pts)
+
+    bad_mat_rows = [[True, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    for bad_mat in (deque(bad_mat_rows), UserList(bad_mat_rows)):
+        with pytest.raises(FrameError):
+            assert_rigid(bad_mat)  # type: ignore[arg-type]
+        with pytest.raises(FrameError):
+            frames.lps_to_ras_matrix(bad_mat)  # type: ignore[arg-type]
+        with pytest.raises(FrameError):
+            inverse_rigid(bad_mat)  # type: ignore[arg-type]
+        with pytest.raises(FrameError):
+            apply(bad_mat, [[1.0, 2.0, 3.0]])  # type: ignore[arg-type]
+
+    # apply overflow on finite 1e308 inputs must raise FrameError with zero RuntimeWarning.
+    m_huge = np.eye(4, dtype=np.float64)
+    m_huge[0, 0] = 1e308
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(FrameError):
+            apply(m_huge, [[1e308, 0.0, 0.0]])
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+
+    # assert_rigid must also fail closed when huge rotation entries produce NaN in R @ R.T or det(R).
+    m_nan_prod = np.eye(4, dtype=np.float64)
+    m_nan_prod[:2, :2] = [[1e200, 1e200], [1e200, 1e200]]
+    with warnings.catch_warnings(record=True) as caught_r:
+        warnings.simplefilter("always")
+        with pytest.raises(FrameError):
+            assert_rigid(m_nan_prod)
+    assert [w for w in caught_r if issubclass(w.category, RuntimeWarning)] == []
+
+
+def test_r2_p2_2_mesh_ops_rejects_bool_area_tol_and_handles_1e_70_taubin_smooth() -> None:
+    """AUDIT-V2135 P2-2: bool area_tol_mm2 rejected; 1e-70 closed tet does not spuriously fail in taubin_smooth."""
+    v_tet, f_tet = _unit_tet()
+    for bad_tol in (True, False, np.bool_(True), np.bool_(False), "0.0"):
+        with pytest.raises(MeshOpsError):
+            mesh_topology_report(v_tet, f_tet, area_tol_mm2=bad_tol)  # type: ignore[arg-type]
+
+    # Valid tiny 1e-70 closed tet: vb ~ 1.67e-211, vb * v_cur would underflow to 0.0, but sign comparison succeeds.
+    v_tiny = v_tet * 1e-70
+    res_pos = taubin_smooth(v_tiny, f_tet, iterations=2, lam=0.3, mu=-0.31)
+    assert res_pos.volume_before is not None and res_pos.volume_before > 0.0
+    assert res_pos.volume_after is not None and res_pos.volume_after > 0.0
+    assert res_pos.relative_volume_change is not None and math.isfinite(res_pos.relative_volume_change)
+
+    # Aggressive smoothing that genuinely inverts the 1e-70 closed tet must STILL raise MeshOpsError.
+    with pytest.raises(MeshOpsError):
+        taubin_smooth(v_tiny, f_tet, iterations=1, lam=0.8, mu=-0.85)
+
+    # Inward-oriented 1e-70 closed tet (vb < 0): valid smoothing preserves negative sign; inversion fails.
+    f_in = f_tet[:, [0, 2, 1]]
+    res_neg = taubin_smooth(v_tiny, f_in, iterations=2, lam=0.3, mu=-0.31)
+    assert res_neg.volume_before is not None and res_neg.volume_before < 0.0
+    assert res_neg.volume_after is not None and res_neg.volume_after < 0.0
+    with pytest.raises(MeshOpsError):
+        taubin_smooth(v_tiny, f_in, iterations=1, lam=0.8, mu=-0.85)

@@ -1097,12 +1097,23 @@ def _validate_and_quantize_stl_float32(
             raise MeshIOError(f"{n_deg64} degenerate faces among {len(f)} triangles")
         if n_deg32 > 0:
             raise MeshIOError(f"{n_deg32} degenerate faces among {len(f)} triangles after float32 conversion")
-        dots = np.einsum("ij,ij->i", cross64, cross32)
+        dots = np.einsum("ij,ij->i", cross64 / ln64[:, None], cross32 / ln32[:, None])
         if not np.all(np.isfinite(dots)) or np.any(dots <= 0.0):
             raise MeshIOError("STL float32 quantization inverted triangle orientation (use PLY/OBJ or recenter)")
         if _is_closed_oriented_indexed_mesh(f, len(v)):
-            vol64 = _recentered_signed_volume(v, f)
-            vol32 = _recentered_signed_volume(v32, f)
+            v_chk, f_chk, v32_chk = v, f, v32
+            is_closed = True
+        else:
+            v_norm = np.where(v == 0.0, 0.0, v)
+            v_u, inv = np.unique(v_norm, axis=0, return_inverse=True)
+            f_u = inv.ravel()[f]
+            is_closed = _is_closed_oriented_indexed_mesh(f_u, len(v_u))
+            v_chk = v_u
+            f_chk = f_u
+            v32_chk = v_u.astype(np.float32).astype(np.float64) if is_closed else v32
+        if is_closed:
+            vol64 = _recentered_signed_volume(v_chk, f_chk)
+            vol32 = _recentered_signed_volume(v32_chk, f_chk)
             if not (math.isfinite(vol64) and math.isfinite(vol32)):
                 raise MeshIOError("Non-finite closed-mesh signed volume during STL float32 export")
             if (vol64 > 0.0 and vol32 <= 0.0) or (vol64 < 0.0 and vol32 >= 0.0):

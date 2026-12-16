@@ -29,6 +29,9 @@ def _reject_bool_values(obj, name: str, *, _depth: int = 0) -> None:
     if isinstance(obj, (list, tuple)):
         for item in obj:
             _reject_bool_values(item, name, _depth=_depth + 1)
+    elif hasattr(obj, "__iter__") and not isinstance(obj, (str, bytes, bytearray)):
+        for item in obj:
+            _reject_bool_values(item, name, _depth=_depth + 1)
 
 
 def _as_points_nx3(p, name: str = "points") -> np.ndarray:
@@ -96,9 +99,13 @@ def assert_rigid(m: np.ndarray, *, tol: float = 1e-6, name: str = "transform") -
     if not np.array_equal(m[3], [0.0, 0.0, 0.0, 1.0]):
         raise FrameError(f"{name}: không phải ma trận đồng nhất 4x4 (hàng cuối phải là [0, 0, 0, 1])")
     R = m[:3, :3]
-    if float(np.max(np.abs(R @ R.T - np.eye(3)))) > tol_f:
+    with np.errstate(over="ignore", invalid="ignore"):
+        ortho_err = float(np.max(np.abs(R @ R.T - np.eye(3))))
+        d = float(np.linalg.det(R))
+    if not np.isfinite(ortho_err) or ortho_err > tol_f:
         raise FrameError(f"{name}: có scale/shear")
-    d = float(np.linalg.det(R))
+    if not np.isfinite(d):
+        raise FrameError(f"{name}: det không hữu hạn")
     if d < 0.0:
         raise FrameError(f"{name}: phản chiếu (det={d:.3f}) — nghi đảo trái/phải")
     if abs(d - 1.0) > tol_f:
@@ -126,4 +133,8 @@ def apply(m: np.ndarray, pts) -> np.ndarray:
     arr = _as_points_nx3(pts, "points")
     if len(arr) == 0:
         return np.empty((0, 3), dtype=np.float64)
-    return (np.c_[arr, np.ones(len(arr))] @ mat.T)[:, :3]
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = (np.c_[arr, np.ones(len(arr))] @ mat.T)[:, :3]
+    if not np.isfinite(out).all():
+        raise FrameError("apply: tọa độ sau biến đổi tràn giới hạn float64 (NaN/Inf)")
+    return out
