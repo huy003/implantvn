@@ -216,6 +216,39 @@ def _bisect(fn, lo: float, hi: float, g_lo: float) -> float:
     return 0.5 * (a + b)
 
 
+_GOLDEN_R = 0.5 * (math.sqrt(5.0) - 1.0)
+
+
+def _cpeak(fn, lo: float, hi: float, g_lo: float, g_hi: float, seeds: List[float]) -> Tuple[float, float]:
+    """Independent concave-peak finder (analytic seeds + best-tracked golden section)."""
+    best_s, best_g = (lo, g_lo) if g_lo >= g_hi else (hi, g_hi)
+    for sd in seeds:
+        if math.isfinite(sd) and lo < sd < hi:
+            gs = fn(sd)
+            if gs > best_g:
+                best_s, best_g = sd, gs
+    a, b = lo, hi
+    c = b - _GOLDEN_R * (b - a)
+    d = a + _GOLDEN_R * (b - a)
+    fc, fd = fn(c), fn(d)
+    for _ in range(90):
+        if fc > best_g:
+            best_s, best_g = c, fc
+        if fd > best_g:
+            best_s, best_g = d, fd
+        if b - a <= 1e-16:
+            break
+        if fc >= fd:
+            b, d, fd = d, c, fc
+            c = b - _GOLDEN_R * (b - a)
+            fc = fn(c)
+        else:
+            a, c, fc = c, d, fd
+            d = a + _GOLDEN_R * (b - a)
+            fd = fn(d)
+    return best_s, best_g
+
+
 def _slab_clearance_and_intervals(
     start: Tuple[float, float, float],
     end: Tuple[float, float, float],
@@ -314,13 +347,14 @@ def _slab_clearance_and_intervals(
         gv_z = gamma * vp[2] - alpha * p0[2]
         disc4 = k2 * (gv_x * gv_x + gv_y * gv_y + gv_z * gv_z - k2 * d_perp_sq)
         scale_q = max(abs(c2), abs(c1), abs(c0))
+        disc_tol = 1e-14 * max(scale_q * scale_q, k2 * (gv_x * gv_x + gv_y * gv_y + gv_z * gv_z), k2 * k2 * d_perp_sq)
 
         cand: List[float] = []
         if scale_q > 0.0:
             if abs(c2) <= 1e-13 * scale_q:
                 if abs(c1) > 0.0:
                     cand.append(-c0 / (2.0 * c1))
-            elif disc4 >= -1e-14 * (scale_q * scale_q):
+            elif disc4 >= -disc_tol:
                 sq = math.sqrt(max(0.0, disc4))
                 u_q = -(c1 + math.copysign(sq, c1))
                 if u_q != 0.0:
@@ -353,35 +387,34 @@ def _slab_clearance_and_intervals(
                     break
             vroots.append(rt)
 
-        if (g0 < 0.0 < g1 or g1 < 0.0 < g0) and len(vroots) != 1:
-            vroots = [_bisect(eval_g, t0, t1, g0)]
-        elif g0 <= 0.0 and g1 <= 0.0 and c2 < 0.0 and a_coef > 0.0:
-            s_max = (
-                -b_coef
-                + math.copysign(abs(alpha) * math.sqrt(max(0.0, d_perp_sq)) / math.sqrt(-c2), alpha)
-                if alpha != 0.0
-                else -b_coef
-            ) / a_coef
-            if t0 < s_max < t1:
-                g_max = eval_g(s_max)
-                if g_max > 0.0:
-                    if g0 < 0.0 and not any(t0 < r < s_max for r in vroots):
-                        vroots.append(_bisect(eval_g, t0, s_max, g0))
-                    if g1 < 0.0 and not any(s_max < r < t1 for r in vroots):
-                        vroots.append(_bisect(eval_g, s_max, t1, g_max))
-
-        pts = _dedup_sorted([t0] + vroots + [t1], tol=1e-14)
-        pts[0] = t0
-        pts[-1] = t1
-        for k_i in range(len(pts) - 1):
-            pa, pb = pts[k_i], pts[k_i + 1]
-            if pb - pa <= 1e-15:
-                continue
-            gm = eval_g(0.5 * (pa + pb))
-            if gm < -_OVERLAP_PENETRATION_EPS or (
-                gm <= 0.0 and min(eval_g(pa), eval_g(pb)) < -_OVERLAP_PENETRATION_EPS
-            ):
-                ivs.append((pa, pb))
+        seeds = [0.5 * (t0 + t1)]
+        if c2 < 0.0 and a_coef > 0.0:
+            seeds.append(
+                (
+                    -b_coef + math.copysign(abs(alpha) * math.sqrt(max(0.0, d_perp_sq)) / math.sqrt(-c2), alpha)
+                    if alpha != 0.0
+                    else -b_coef
+                )
+                / a_coef
+            )
+        s_pk, g_pk = _cpeak(eval_g, t0, t1, g0, g1, seeds)
+        rho_hi = max(src_r, math.sqrt(max(0.0, c_coef)), math.sqrt(max(0.0, c_coef + 2.0 * b_coef + a_coef)))
+        g_mag = max(abs(z0), abs(z0 + dz), h_tot, slope_k * rho_hi)
+        if g_pk <= 256.0 * 2.220446049250313e-16 * g_mag:
+            ivs.append((t0, t1))
+            continue
+        if g0 < -_OVERLAP_PENETRATION_EPS:
+            r_l = next((r for r in vroots if t0 < r < s_pk), None)
+            if r_l is None:
+                r_l = _bisect(eval_g, t0, s_pk, g0)
+            if r_l > t0:
+                ivs.append((t0, r_l))
+        if g1 < -_OVERLAP_PENETRATION_EPS:
+            r_r = next((r for r in vroots if s_pk < r < t1), None)
+            if r_r is None:
+                r_r = _bisect(eval_g, s_pk, t1, g_pk)
+            if t1 > r_r:
+                ivs.append((r_r, t1))
 
     return _clean_zero(min_c), ivs
 

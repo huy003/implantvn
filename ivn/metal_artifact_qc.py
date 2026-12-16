@@ -915,6 +915,46 @@ def _bisect_root(eval_fn, lo: float, hi: float, g_lo: float) -> float:
     return 0.5 * (a + b)
 
 
+_GOLDEN_R = 0.5 * (math.sqrt(5.0) - 1.0)
+
+
+def _concave_peak(eval_fn, lo: float, hi: float, g_lo: float, g_hi: float, seeds: List[float]) -> Tuple[float, float]:
+    """Exact maximum of a concave function on [lo, hi] (analytic seeds + golden section, best-tracked).
+
+    Golden-section search on a concave function converges to its unique maximiser without any
+    discriminant or single-point test; tracking the best evaluation keeps the result monotone even
+    on float64 noise plateaus near tangency, so the peak value is never under-estimated by more
+    than evaluation rounding.
+    """
+    best_s, best_g = (lo, g_lo) if g_lo >= g_hi else (hi, g_hi)
+    for sd in seeds:
+        if math.isfinite(sd) and lo < sd < hi:
+            gs = eval_fn(sd)
+            if gs > best_g:
+                best_s, best_g = sd, gs
+    a, b = lo, hi
+    c = b - _GOLDEN_R * (b - a)
+    d = a + _GOLDEN_R * (b - a)
+    fc = eval_fn(c)
+    fd = eval_fn(d)
+    for _ in range(90):
+        if fc > best_g:
+            best_s, best_g = c, fc
+        if fd > best_g:
+            best_s, best_g = d, fd
+        if b - a <= 1e-16:
+            break
+        if fc >= fd:
+            b, d, fd = d, c, fc
+            c = b - _GOLDEN_R * (b - a)
+            fc = eval_fn(c)
+        else:
+            a, c, fc = c, d, fd
+            d = a + _GOLDEN_R * (b - a)
+            fd = eval_fn(d)
+    return best_s, best_g
+
+
 def _target_scatter_slab_analysis(
     start: Tuple[float, float, float],
     end: Tuple[float, float, float],
@@ -1058,13 +1098,16 @@ def _target_scatter_slab_analysis(
         gv_sq = gv_x * gv_x + gv_y * gv_y + gv_z * gv_z
         disc4 = k2 * (gv_sq - k2 * d_perp_sq)
         scale_q = max(abs(c2), abs(c1), abs(c0))
+        # Tangency-aware tolerance: disc4 is a difference of k^2*gv_sq and k^4*d_perp_sq, so its
+        # rounding floor scales with those terms (not with scale_q^2) near cone-generatrix tangency.
+        disc_tol = 1e-14 * max(scale_q * scale_q, k2 * gv_sq, k2 * k2 * d_perp_sq)
 
         cand_roots: List[float] = []
         if scale_q > 0.0:
             if abs(c2) <= 1e-13 * scale_q:
                 if abs(c1) > 0.0:
                     cand_roots.append(-c0 / (2.0 * c1))
-            elif disc4 >= -1e-14 * (scale_q * scale_q):
+            elif disc4 >= -disc_tol:
                 sq = math.sqrt(max(0.0, disc4))
                 u_q = -(c1 + math.copysign(sq, c1))
                 if u_q != 0.0:
@@ -1102,46 +1145,44 @@ def _target_scatter_slab_analysis(
                     break
             valid_roots.append(rt)
 
-        # Safeguard verification using exact concavity structure on [t0, t1]:
-        # a concave function has either 1 root when endpoints have opposite signs, or at most
-        # 2 roots straddling its unique interior maximum s_max when both endpoints are <= 0.
-        if (g0 < 0.0 < g1 or g1 < 0.0 < g0) and len(valid_roots) != 1:
-            valid_roots = [_bisect_root(eval_g, t0, t1, g0)]
-        elif g0 <= 0.0 and g1 <= 0.0 and c2 < 0.0 and a_coef > 0.0:
-            s_max = (
-                -b_coef
-                + math.copysign(
-                    abs(alpha) * math.sqrt(max(0.0, d_perp_sq)) / math.sqrt(-c2),
-                    alpha,
+        # Exact concave structure on [t0, t1]: {g < 0} = [t0, r_l) U (r_r, t1] around the unique
+        # maximiser s_pk. The peak is located by _concave_peak (no discriminant gate, no single-point
+        # test), so near-tangent arches can never silently drop or keep the whole interval.
+        seeds = [0.5 * (t0 + t1)]
+        if c2 < 0.0 and a_coef > 0.0:
+            seeds.append(
+                (
+                    -b_coef
+                    + math.copysign(
+                        abs(alpha) * math.sqrt(max(0.0, d_perp_sq)) / math.sqrt(-c2),
+                        alpha,
+                    )
+                    if alpha != 0.0
+                    else -b_coef
                 )
-                if alpha != 0.0
-                else -b_coef
-            ) / a_coef
-            if t0 < s_max < t1:
-                g_max = eval_g(s_max)
-                if g_max > 0.0:
-                    need_left = g0 < 0.0
-                    need_right = g1 < 0.0
-                    has_left = any(t0 < r < s_max for r in valid_roots)
-                    has_right = any(s_max < r < t1 for r in valid_roots)
-                    if need_left and not has_left:
-                        valid_roots.append(_bisect_root(eval_g, t0, s_max, g0))
-                    if need_right and not has_right:
-                        valid_roots.append(_bisect_root(eval_g, s_max, t1, g_max))
-
-        split_pts = _dedup_sorted_floats([t0] + valid_roots + [t1], tol=1e-14)
-        split_pts[0] = t0
-        split_pts[-1] = t1
-        for k_idx in range(len(split_pts) - 1):
-            pa = split_pts[k_idx]
-            pb = split_pts[k_idx + 1]
-            if pb - pa <= 1e-15:
-                continue
-            gm = eval_g(0.5 * (pa + pb))
-            if gm < -_OVERLAP_PENETRATION_EPS or (
-                gm <= 0.0 and min(eval_g(pa), eval_g(pb)) < -_OVERLAP_PENETRATION_EPS
-            ):
-                intervals.append((pa, pb))
+                / a_coef
+            )
+        s_pk, g_pk = _concave_peak(eval_g, t0, t1, g0, g1, seeds)
+        # float64 evaluation floor of g on this piece (SE(3)-invariant local magnitudes only).
+        rho_hi = max(src_radius, math.sqrt(max(0.0, c_coef)), math.sqrt(max(0.0, c_coef + 2.0 * b_coef + a_coef)))
+        g_mag = max(abs(z0), abs(z0 + dz), h_tot, slope_k * rho_hi)
+        peak_tol = 256.0 * 2.220446049250313e-16 * g_mag
+        if g_pk <= peak_tol:
+            # Peak indistinguishable from tangency: g <= 0 on all of [t0, t1] (min endpoint < -eps).
+            intervals.append((t0, t1))
+            continue
+        if g0 < -_OVERLAP_PENETRATION_EPS:
+            r_l = next((r for r in valid_roots if t0 < r < s_pk), None)
+            if r_l is None:
+                r_l = _bisect_root(eval_g, t0, s_pk, g0)
+            if r_l > t0:
+                intervals.append((t0, r_l))
+        if g1 < -_OVERLAP_PENETRATION_EPS:
+            r_r = next((r for r in valid_roots if s_pk < r < t1), None)
+            if r_r is None:
+                r_r = _bisect_root(eval_g, s_pk, t1, g_pk)
+            if t1 > r_r:
+                intervals.append((r_r, t1))
 
     return _clean_zero(min_clearance), intervals
 
