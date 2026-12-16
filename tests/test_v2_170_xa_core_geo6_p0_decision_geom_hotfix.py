@@ -158,6 +158,7 @@ from ivn.decision import (
     decide,
 )
 from ivn.decision.constraints import check, filter_feasible, violations
+from ivn.decision.model import _is_uncertified_display_metric
 from ivn.decision.pareto import dominates, non_dominated_sort
 from ivn.geom.batch import BatchClearanceEvaluator, surface_containment_ratio
 from ivn.geom.dicom_io import Volume
@@ -1303,6 +1304,465 @@ def test_audit_v2170_p2_1_and_p2_2_huge_length_hint_wrappers_and_filter_feasible
     for bad_cands in ("", b"", {}, None, False, True, {"x": 1}, 123, ["not-a-candidate"]):
         with pytest.raises(DecisionError):
             filter_feasible(bad_cands, [cons])
+
+
+# ---------------------------------------------------------------------------
+# 8. AUDIT_V2170R (Round-2 re-audit): 5 P0 + 2 P1 + 6 P2 regression tests
+# ---------------------------------------------------------------------------
+
+
+def _fresh_r2_batch(mode: str = "pre") -> tuple[Volume, LabelMap, BatchClearanceEvaluator]:
+    vol = Volume(
+        np.zeros((32, 32, 32), dtype=np.float32),
+        np.diag([0.3, 0.3, 0.3, 1.0]),
+        (0.3, 0.3, 0.3),
+        "SYN",
+    )
+    arr = np.zeros((32, 32, 32), dtype=bool)
+    arr[20, 5:27, 5:27] = True
+    lm = LabelMap(arr, vol.affine)
+    roi = ((0, 0, 0), (1, 1, 1) if mode == "lazy" else (32, 32, 32))
+    ev = BatchClearanceEvaluator(
+        lm,
+        vol,
+        roi,
+        structure_name="canal",
+        max_edt_voxels=0 if mode == "fallback" else 2_000_000,
+    )
+    return vol, lm, ev
+
+
+def _pose_r2(z: float) -> Implant:
+    return Implant((4.8, 4.8, 1.8), (4.8, 4.8, z), 1.2)
+
+
+def test_audit_v2170r_p0_1_snapshot_never_invokes_custom_deepcopy_float_or_temporal_scalars() -> None:
+    plan = _make_plan()
+    cons = Constraint("C", "gap", ">=", 2, "synthetic")
+    obj = Objective("cost", "min")
+    cfg = DecisionConfig("v", REVIEWER, [cons], [obj])
+    k10_key = "clearance_drill_canal_effective_mm"
+    cons_k10 = Constraint("CK", k10_key, ">=", 2, "synthetic")
+    cfg_k10 = DecisionConfig("v", REVIEWER, [cons_k10], [obj])
+
+    hook_calls: list[str] = []
+
+    class _Nested(dict):
+        def __deepcopy__(self, memo: object) -> float:
+            hook_calls.append("Nested.__deepcopy__")
+            return 3.0
+
+    class _Reading(float):
+        def __float__(self) -> float:
+            hook_calls.append("Reading.__float__")
+            return 3.0
+
+    class _SubInt(int):
+        def __int__(self) -> int:
+            hook_calls.append("SubInt.__int__")
+            return 3
+
+        def __float__(self) -> float:
+            hook_calls.append("SubInt.__float__")
+            return 3.0
+
+    class _SubNpFloat64(np.float64):
+        def __float__(self) -> float:
+            hook_calls.append("SubNpFloat64.__float__")
+            return 3.0
+
+    class _SubNpInt64(np.int64):
+        def __int__(self) -> int:
+            hook_calls.append("SubNpInt64.__int__")
+            return 3
+
+        def __float__(self) -> float:
+            hook_calls.append("SubNpInt64.__float__")
+            return 3.0
+
+    bad_scalars = (
+        _Nested(measured=0.4),
+        _Reading(0.4),
+        _SubInt(0),
+        _SubNpFloat64(0.4),
+        _SubNpInt64(0),
+        np.timedelta64(3, "ns"),
+        np.timedelta64(3, "ms"),
+        np.datetime64("2026-01-01"),
+    )
+    for bad_val in bad_scalars:
+        u_gap = Candidate("U", plan, {"gap": bad_val, "cost": 1})
+        assert u_gap.metrics["gap"] != 3.0 and u_gap.metrics["gap"] != 3
+        assert decide([u_gap], cfg).presented == []
+        assert [c.id for c in filter_feasible([u_gap], [cons])[0]] == []
+
+        u_k10 = Candidate("U", plan, {k10_key: bad_val, "cost": 1})
+        assert decide([u_k10], cfg_k10).presented == []
+        assert [c.id for c in filter_feasible([u_k10], [cons_k10])[0]] == []
+
+        # Nested inside plain containers or injected post-construction must ALSO never invoke hooks.
+        u_nested = Candidate("S", plan, {"gap": 3.0, "cost": 1, "extra": [bad_val, {"inner": bad_val}]})
+        assert decide([u_nested], cfg).presented == ["S"]
+
+        u_inj = Candidate("U", plan, {"gap": 0.4, "cost": 1})
+        u_inj.metrics["gap"] = bad_val
+        assert decide([u_inj], cfg).presented == []
+        assert [c.id for c in filter_feasible([u_inj], [cons])[0]] == []
+
+        with pytest.raises(DecisionError):
+            Constraint("C-BAD", "gap", ">=", bad_val, "synthetic")
+        with pytest.raises(DecisionError):
+            Constraint("C-EQ-BAD", "gap", "==", bad_val, "synthetic")
+        with pytest.raises(DecisionError):
+            ImplantPlan("standard", bad_val, 10.0, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), "none")  # type: ignore[arg-type]
+
+    assert hook_calls == []
+
+
+def test_audit_v2170r_p0_2_in_place_mask_edits_invalidate_batch_caches_within_400_cubed_budget() -> None:
+    import gc
+    import tracemalloc
+
+    imp_base = _pose_r2(4.2)
+    imp_hit = _pose_r2(4.4)
+
+    # 1. Exact reproducer across precomputed, warm lazy, cold lazy, and fallback (LabelMap & raw ndarray).
+    for mode in ("pre", "lazy", "fallback"):
+        vol, lm, ev = _fresh_r2_batch(mode)
+        warm = ev.measure(imp_base, error_budget_mm=0.0)
+        assert (warm["collision"], warm["value_mm"]) == (False, 1.202)
+        lm.data[15, 16, 16] = True
+        got = ev.measure(imp_hit, error_budget_mm=0.0)
+        ref = clearance_to_structure(imp_hit, lm, vol, error_budget_mm=0.0, structure_name="canal")
+        assert (got["collision"], got["value_mm"]) == (True, 0.0)
+        assert got == ref
+
+        # Raw bool array + explicit mask_affine, plus non-contiguous strided view.
+        big = np.zeros((64, 64, 64), dtype=bool)
+        strided = big[::2, ::2, ::2]
+        strided[20, 5:27, 5:27] = True
+        assert not strided.flags.c_contiguous
+        raw_aff = vol.affine.copy()
+        ev_raw = BatchClearanceEvaluator(
+            strided,
+            vol,
+            ((0, 0, 0), (1, 1, 1) if mode == "lazy" else (32, 32, 32)),
+            structure_name="canal",
+            mask_affine=raw_aff,
+            max_edt_voxels=0 if mode == "fallback" else 2_000_000,
+        )
+        assert ev_raw.measure(imp_base, error_budget_mm=0.0)["value_mm"] == pytest.approx(1.202, abs=1e-9)
+        big[30, 32, 32] = True  # mutates strided[15, 16, 16] in-place through shared buffer
+        got_raw = ev_raw.measure(imp_hit, error_budget_mm=0.0)
+        ref_raw = clearance_to_structure(
+            imp_hit, strided, vol, error_budget_mm=0.0, structure_name="canal", mask_affine=raw_aff
+        )
+        assert (got_raw["collision"], got_raw["value_mm"]) == (True, 0.0)
+        assert got_raw == ref_raw
+
+        # In-place fill(False) invalidates caches and empty flag, raising GeometryError matching reference.
+        vol2, lm2, ev2 = _fresh_r2_batch(mode)
+        ev2.measure(imp_base, error_budget_mm=0.0)
+        lm2.data.fill(False)
+        assert ev2.is_empty is True
+        assert ev2.uses_batch_edt is False
+        with pytest.raises(GeometryError):
+            ev2.measure(imp_base, error_budget_mm=0.0)
+        with pytest.raises(GeometryError):
+            clearance_to_structure(imp_base, lm2, vol2, error_budget_mm=0.0, structure_name="canal")
+
+        # Initially empty mask populated in-place refreshes empty flag and matches reference.
+        lm2.data[20, 5:27, 5:27] = True
+        assert ev2.is_empty is False
+        refilled = ev2.measure(imp_base, error_budget_mm=0.0)
+        assert (refilled["collision"], refilled["value_mm"]) == (False, 1.202)
+
+    # 2. In-place edit on sinus mask touching FOV face upgrades to truncated sinus rejection.
+    v_sin = Volume(np.zeros((32, 32, 32), dtype=np.float32), np.diag([0.3, 0.3, 0.3, 1.0]), (0.3, 0.3, 0.3), "SYN")
+    sin_arr = np.zeros((32, 32, 32), dtype=bool)
+    sin_arr[20, 5:27, 5:27] = True
+    sin_lm = LabelMap(sin_arr, v_sin.affine)
+    ev_sin = BatchClearanceEvaluator(sin_lm, v_sin, ((0, 0, 0), (32, 32, 32)), structure_name="maxillary_sinus")
+    assert ev_sin.measure(imp_base, error_budget_mm=0.0)["value_mm"] == pytest.approx(1.202, abs=1e-9)
+    sin_lm.data[31, 10:20, 10:20] = True  # superior z_max acquisition face -> truncated sinus
+    with pytest.raises(GeometryError, match="truncated_sinus"):
+        ev_sin.measure(imp_base, error_budget_mm=0.0)
+
+    # 3. 400^3 CBCT memory budget (< 1/4 of 400^3 float32 = 64,000,000 B ~= 61.04 MiB) across in-place edit.
+    shape_400 = (400, 400, 400)
+    budget_400 = (400 * 400 * 400 * 4) // 4
+    aff_400 = np.eye(4, dtype=np.float64)
+    aff_400[0, 0] = aff_400[1, 1] = aff_400[2, 2] = 0.3
+    aff_400[:3, 3] = [-0.5 * 399 * 0.3] * 3
+    vol_400 = Volume(np.broadcast_to(np.float32(0.0), shape_400), aff_400, (0.3, 0.3, 0.3), "SYN-400")
+    mask_400 = np.zeros(shape_400, dtype=bool)
+    mask_400[140:150, 170:231, 195:206] = True
+    lm_400 = LabelMap(mask_400, aff_400)
+    imp_400 = Implant((0.0, 0.0, 0.0), (0.0, 0.0, -10.0), 4.0)
+    try:
+        gc.collect()
+        tracemalloc.start()
+        try:
+            ev_400 = BatchClearanceEvaluator(lm_400, vol_400, ((138, 138, 138), (263, 263, 263)), structure_name="canal")
+            r_before = ev_400.measure(imp_400, error_budget_mm=0.0)
+            assert r_before["collision"] is False and r_before["value_mm"] > 3.0
+            lm_400.data[166, 200, 200] = True  # inside apex at z=-10.0 -> k ~ 166.5
+            r_after = ev_400.measure(imp_400, error_budget_mm=0.0)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak_bytes < budget_400
+        assert r_after["collision"] is True and r_after["value_mm"] == 0.0
+    finally:
+        del lm_400, mask_400
+        gc.collect()
+
+
+def test_audit_v2170r_p0_3_rejects_mismatched_or_stale_pose_samples_and_indices() -> None:
+    imp_safe = _pose_r2(4.2)
+    imp_collide = _pose_r2(5.9)
+
+    for mode in ("pre", "lazy", "fallback"):
+        vol, lm, ev = _fresh_r2_batch(mode)
+        p_col = implant_surface_points(imp_collide)
+        q_col = vol.lps_to_index(p_col)
+        q_shifted = q_col.copy()
+        q_shifted[:, 2] -= 5.0
+
+        ref = clearance_to_structure(imp_collide, lm, vol, error_budget_mm=0.0, structure_name="canal")
+        assert (ref["collision"], ref["value_mm"]) == (True, 0.0)
+
+        with pytest.raises(GeometryError):
+            ev.measure(imp_collide, error_budget_mm=0.0, surface_pts=implant_surface_points(imp_safe))
+        with pytest.raises(GeometryError):
+            ev.measure(imp_collide, error_budget_mm=0.0, surface_pts=p_col, ijk_pts=q_shifted)
+        with pytest.raises(GeometryError):
+            ev.measure(imp_collide, error_budget_mm=0.0, ijk_pts=q_shifted)
+        with pytest.raises(GeometryError):
+            ev.measure(
+                imp_collide,
+                error_budget_mm=0.0,
+                surface_pts=implant_surface_points(imp_collide, step_mm=0.2),
+                surface_step_mm=0.1,
+            )
+
+        got_ok = ev.measure(imp_collide, error_budget_mm=0.0, surface_pts=p_col, ijk_pts=q_col)
+        assert (got_ok["collision"], got_ok["value_mm"]) == (True, 0.0)
+
+        with pytest.raises(GeometryError):
+            surface_containment_ratio(lm, vol, imp_collide, ijk_pts=q_shifted)
+        with pytest.raises(GeometryError):
+            surface_containment_ratio(lm, vol, imp_collide, ijk_pts=q_col[:10])
+        assert surface_containment_ratio(lm, vol, imp_collide, ijk_pts=q_col) == pytest.approx(
+            surface_containment_ratio(lm, vol, imp_collide), abs=1e-9
+        )
+
+
+@pytest.mark.parametrize(
+    "lookalike_display_key",
+    [
+        "residual_bone_height_display_uncertif1ed_mm",
+        "rbh_dispIay_mm",
+        "un\u02b0certified",
+        "residual_bone_height_disp1ay_mm",
+        "rbh_d1sp1ay_mm",
+        "unc3rt1f13d_mm",
+        "uncert\u0131f\u0131ed",
+        "uncert\u026afied",
+        "rbh_clisplay_mm",
+        "residual_bone_height_display_uncertfied_mm",
+    ],
+)
+def test_audit_v2170r_p0_4_ascii_lookalikes_of_reserved_display_metrics_blocked(
+    lookalike_display_key: str,
+) -> None:
+    assert _is_uncertified_display_metric(lookalike_display_key) is True
+    with pytest.raises(DecisionError):
+        Constraint("C", lookalike_display_key, ">=", 2, "synthetic")
+    with pytest.raises(DecisionError):
+        Objective(lookalike_display_key, "max")
+
+    # Certified canonical names including estimated_cost_vnd remain unblocked.
+    for valid_key in ("residual_bone_height_mm", "residual_bone_height_effective_mm", "estimated_cost_vnd"):
+        assert _is_uncertified_display_metric(valid_key) is False
+        assert Objective(valid_key, "min").metric == valid_key
+
+
+@pytest.mark.parametrize(
+    "spoof_safety_key",
+    [
+        "clearance_drill_canal_effective_mm\u200b",
+        "CLEARANCE_DRILL_CANAL_EFFECTIVE_MM",
+        "Clearance_Drill_Canal_Effective_mm",
+        "clearance_drill_\u0441anal_effective_mm",
+        "clearance_drill_canal_e\u0301ffective_mm",
+        "clearance_dr1ll_canal_effective_mm",
+        "clearance_drill_canaI_effective_mm",
+        "clearance_dril_canal_effective_mm",
+        "pair_vioIation_count",
+        "pair_v1olat1on_count",
+    ],
+)
+def test_audit_v2170r_p0_5_noncanonical_safety_key_lookalikes_rejected_on_ingestion(
+    spoof_safety_key: str,
+) -> None:
+    plan = _make_plan()
+    cons = Constraint("C", "gap", ">=", 2, "synthetic")
+    obj = Objective("cost", "min")
+    cfg = DecisionConfig("v", REVIEWER, [cons], [obj])
+
+    with pytest.raises(DecisionError):
+        Candidate("U", plan, {"gap": 3, "cost": 1, spoof_safety_key: 0.1})
+    with pytest.raises(DecisionError):
+        Constraint("C-K10", spoof_safety_key, ">=", 2, "synthetic")
+    with pytest.raises(DecisionError):
+        Objective(spoof_safety_key, "max")
+
+    # Post-construction injection into Candidate.metrics is ALSO caught at decide/filter_feasible/to_dict.
+    tampered = Candidate("U", plan, {"gap": 3, "cost": 1})
+    tampered.metrics[spoof_safety_key] = 0.1
+    with pytest.raises(DecisionError):
+        decide([tampered], cfg)
+    with pytest.raises(DecisionError):
+        filter_feasible([tampered], [cons])
+    with pytest.raises(DecisionError):
+        tampered.to_dict()
+
+    # Canonical K10 key still triggers mandatory Constraint check, while canonical display metadata can ride along.
+    with pytest.raises(DecisionError):
+        decide([Candidate("U", plan, {"gap": 3, "cost": 1, "clearance_drill_canal_effective_mm": 0.1})], cfg)
+    cand_with_display = Candidate(
+        "S",
+        plan,
+        {"gap": 3, "cost": 1, "residual_bone_height_display_uncertified_mm": 7.0},
+    )
+    assert decide([cand_with_display], cfg).presented == ["S"]
+
+
+def test_audit_v2170r_p1_1_width_deficit_snapshots_reused_generator_rows_and_rejects_dict_subclasses() -> None:
+    def _reused_rows():
+        row = dict(depth_mm=0, width_mm=1, axis_in_bone=True)
+        yield row
+        row.update(depth_mm=1, width_mm=8)
+        yield row
+
+    res = width_deficit(_reused_rows(), 4, 1)
+    assert [(r["depth_mm"], r["deficit_mm"]) for r in res] == [(0, 5), (1, 0)]
+
+    class _SpoofAxisDict(dict):
+        def get(self, k: object, default: object = None) -> object:
+            return True
+
+    with pytest.raises(GeometryError):
+        width_deficit([_SpoofAxisDict(depth_mm=0, width_mm=8, axis_in_bone=np.bool_(False))], 4, 1)
+
+
+def test_audit_v2170r_p1_2_fallback_and_cached_batch_share_exact_sampling_step() -> None:
+    imp = _pose_r2(4.2)
+    for step, expected_mm in ((0.5, 0.970), (0.05, 1.243)):
+        results = []
+        for mode in ("pre", "lazy", "fallback"):
+            vol, lm, ev = _fresh_r2_batch(mode)
+            pts = implant_surface_points(imp, step)
+            ijk = vol.lps_to_index(pts)
+            r_with = ev.measure(imp, error_budget_mm=0.0, surface_pts=pts, ijk_pts=ijk, surface_step_mm=step)
+            r_auto = ev.measure(imp, error_budget_mm=0.0, surface_step_mm=step)
+            r_ref = clearance_to_structure(
+                imp, lm, vol, error_budget_mm=0.0, structure_name="canal", surface_step_mm=step
+            )
+            assert (r_with["collision"], r_with["value_mm"]) == (False, expected_mm)
+            assert r_with == r_auto == r_ref
+            results.append(r_with)
+        assert results[0] == results[1] == results[2]
+
+
+def test_audit_v2170r_p2_1_through_p2_6_data_integrity_affines_dimensions_dtypes_and_big_endian_dicom(
+    tmp_path: Path,
+) -> None:
+    import json
+    import warnings
+
+    plan = _make_plan()
+    cons = Constraint("C", "gap", ">=", 2, "synthetic")
+    obj = Objective("cost", "min")
+    cfg = DecisionConfig("v", REVIEWER, [cons], [obj])
+    huge = 10**400
+
+    # P2-1: Object array shares zero nested mutable state after yielding; plain nested dict/list stays isolated.
+    obj_arr = np.empty((), dtype=object)
+    obj_arr[()] = {"v": [1]}
+    plain_nested = {"v": [1]}
+
+    def _gen_meta():
+        yield Candidate("S", plan, dict(gap=3, cost=9, extra_arr=obj_arr, extra_plain=plain_nested))
+        obj_arr.item()["v"][0] = 8
+        plain_nested["v"][0] = 8
+
+    ok, _ = filter_feasible(_gen_meta(), [cons])
+    assert [c.id for c in ok] == ["S"]
+    assert not isinstance(ok[0].metrics["extra_arr"], np.ndarray)
+    assert ok[0].metrics["extra_plain"] == {"v": [1]}
+    dumped_p2_1 = json.loads(json.dumps(ok[0].to_dict()))
+    assert dumped_p2_1["metrics"]["extra_arr"] is None
+    assert dumped_p2_1["metrics"]["extra_plain"] == {"v": [1]}
+
+    # P2-2: Rejected string subtypes, ndarrays, and cyclic containers export cleanly to JSON null.
+    cyc: list[object] = []
+    cyc.append(cyc)
+    for bad_extra in (np.str_("ok"), np.bytes_(b"ok"), np.array([1.0, 2.0]), cyc):
+        cand_s = Candidate("S", plan, dict(gap=3, cost=9, extra=bad_extra))
+        assert decide([cand_s], cfg).presented == ["S"]
+        for _ in range(2):
+            exported = json.loads(json.dumps(cand_s.to_dict()))
+            assert exported["metrics"]["extra"] is None
+
+    # P2-3: Ragged affine list raises GeometryError; object-dtype Volume.affine normalizes consistently.
+    ragged = np.eye(4).tolist()
+    ragged[3].pop()
+    with pytest.raises(GeometryError):
+        validate_voxel_affine(ragged)
+
+    imp = _pose_r2(4.2)
+    for mode in ("pre", "lazy", "fallback"):
+        vol, lm, ev = _fresh_r2_batch(mode)
+        if mode == "lazy":
+            ev.measure(imp, error_budget_mm=0.0)
+        vol.affine = vol.affine.astype(object)
+        got = ev.measure(imp, error_budget_mm=0.0)
+        ref = clearance_to_structure(imp, lm, vol, error_budget_mm=0.0, structure_name="canal")
+        assert (got["collision"], got["value_mm"]) == (False, 1.202)
+        assert got == ref
+
+    # P2-4: Unrepresentable actual CroppedMask / CroppedOccupancy dimensions rejected with GeometryError.
+    for bad_dim in (huge, 2**60, 70_000):
+        with pytest.raises(GeometryError):
+            CroppedMask(np.ones((1, 1, 1), dtype=bool), (0, 0, 0), (bad_dim, 3, 3), np.eye(4))
+        with pytest.raises(GeometryError):
+            CroppedOccupancy(np.ones((1, 1, 1), dtype=np.float32), (0, 0, 0), (bad_dim, 3, 3), np.eye(4))
+
+    # P2-5: Complex, object, and string sample/index arrays raise GeometryError with zero ComplexWarning.
+    vol_s, lm_s, ev_s = _fresh_r2_batch("pre")
+    pts_ok = implant_surface_points(imp)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for bad_pts in (pts_ok + 1j, pts_ok.astype(object), pts_ok.astype("U3"), pts_ok.astype("S3")):
+            with pytest.raises(GeometryError):
+                ev_s.measure(imp, error_budget_mm=0.0, surface_pts=bad_pts)
+            with pytest.raises(GeometryError):
+                ev_s.measure(imp, error_budget_mm=0.0, ijk_pts=bad_pts)
+            with pytest.raises(GeometryError):
+                surface_containment_ratio(lm_s, vol_s, imp, ijk_pts=bad_pts)
+    assert not [w for w in caught if "Complex" in w.category.__name__]
+
+    # P2-6: Big-endian >i2 and >u2 frames round-trip exact pixel values under ExplicitVRLittleEndian.
+    positions = [(0.0, 0.0, 0.4 * k) for k in range(3)]
+    for idx_dt, dt in enumerate((">i2", ">u2", "<i2", "<u2")):
+        frames_be = np.arange(24, dtype=dt).reshape(3, 2, 4)
+        dcm_out = tmp_path / f"endian_{idx_dt}.dcm"
+        write_multiframe_ct(dcm_out, frames_be, positions=positions)
+        ds_back = pydicom.dcmread(dcm_out)
+        assert ds_back.pixel_array.shape == (3, 2, 4)
+        assert ds_back.pixel_array.ravel().tolist() == list(range(24))
 
 
 def test_worktree_hygiene_ast_39_and_zero_legacy_branding() -> None:

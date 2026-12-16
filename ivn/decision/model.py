@@ -8,7 +8,6 @@ Nguyên tắc:
 """
 from __future__ import annotations
 
-import copy
 import json
 import math
 import re
@@ -24,10 +23,74 @@ from ivn.phi_f06_guard import _CONFUSABLE_MAP, _has_non_latin_script_letter
 SENSES = ("min", "max")
 OPS = ("<=", ">=", "<", ">", "==", "!=")
 
+_EXACT_BOOL_TYPES = frozenset({bool, np.bool_})
+_EXACT_NP_INT_TYPES = frozenset({
+    np.byte,
+    np.short,
+    np.intc,
+    np.int_,
+    np.longlong,
+    np.intp,
+    np.int8,
+    np.int16,
+    np.int32,
+    np.int64,
+    np.ubyte,
+    np.ushort,
+    np.uintc,
+    np.uint,
+    np.ulonglong,
+    np.uintp,
+    np.uint8,
+    np.uint16,
+    np.uint32,
+    np.uint64,
+    *(
+        cls
+        for cls in (*np.signedinteger.__subclasses__(), *np.unsignedinteger.__subclasses__())
+        if cls is not np.timedelta64 and cls.__module__ == "numpy"
+    ),
+})
+_EXACT_NP_FLOAT_TYPES = frozenset({
+    np.half,
+    np.single,
+    np.double,
+    np.longdouble,
+    np.float16,
+    np.float32,
+    np.float64,
+    *(
+        cls
+        for cls in np.floating.__subclasses__()
+        if cls.__module__ == "numpy"
+    ),
+})
+_EXACT_INT_TYPES = frozenset({int}) | _EXACT_NP_INT_TYPES
+_EXACT_FLOAT_TYPES = frozenset({float}) | _EXACT_NP_FLOAT_TYPES
+_EXACT_REAL_NUM_TYPES = _EXACT_INT_TYPES | _EXACT_FLOAT_TYPES
+
 _BOOL_TYPES = (bool, np.bool_)
-_REAL_NUM_TYPES = (int, float, np.integer, np.floating)
+_REAL_NUM_TYPES = tuple(_EXACT_REAL_NUM_TYPES)
 _MAX_DECISION_ITEMS = 1_000_000
-_UNCOPYABLE_METRIC_VALUE = object()
+_MAX_METRIC_NESTING_DEPTH = 32
+
+
+class _InvalidMetricSentinel:
+    """Singleton đánh dấu giá trị metric không hợp lệ (giữ nguyên định danh qua copy/deepcopy)."""
+
+    __slots__ = ()
+
+    def __copy__(self) -> "_InvalidMetricSentinel":
+        return self
+
+    def __deepcopy__(self, memo: object) -> "_InvalidMetricSentinel":
+        return self
+
+    def __repr__(self) -> str:
+        return "<INVALID_METRIC_VALUE>"
+
+
+_UNCOPYABLE_METRIC_VALUE = _InvalidMetricSentinel()
 
 _REVIEWERS_PATH = Path(__file__).resolve().parents[2] / "config" / "reviewers.json"
 
@@ -85,36 +148,169 @@ _FORBIDDEN_DISPLAY_METRICS_STRIPPED = frozenset({
     "rbhdisplaymm",
     "rbhdisplayuncertifiedmm",
 })
-_STRIP_METRIC_UNICODE_CATS = frozenset({"Mn", "Mc", "Me", "Cf", "Cc"})
+_RESERVED_OPTIONAL_SAFETY_METRICS = frozenset({
+    "clearance_canal_path_mm",
+    "clearance_canal_path_effective_mm",
+    "collision_canal_path",
+    "clearance_drill_canal_mm",
+    "clearance_drill_canal_effective_mm",
+    "collision_drill_canal",
+    "clearance_canal_min_effective_mm",
+    "pair_min_surface_distance_mm",
+    "pair_max_axis_angle_deg",
+    "pair_violation_count",
+    "pair_overlap",
+})
+_CANONICAL_ADAPTER_METRICS = frozenset({
+    "clearance_canal_mm",
+    "clearance_canal_effective_mm",
+    "collision_canal",
+    "clearance_sinus_mm",
+    "clearance_sinus_effective_mm",
+    "collision_sinus",
+    "clearance_root_mm",
+    "clearance_root_effective_mm",
+    "collision_root",
+    "residual_bone_height_mm",
+    "residual_bone_height_effective_mm",
+    "residual_bone_height_display_uncertified_mm",
+    "min_ridge_width_mm",
+    "max_width_deficit_mm",
+    "planned_graft_volume_mm3",
+    "sinus_lift_mm",
+    "prosthetic_angle_deg",
+    "platform_offset_mm",
+    "intervention_level",
+    "estimated_cost_vnd",
+    "cost_has_uncertain_components",
+    "in_catalog",
+    "discretization_uncertainty_mm",
+})
+_RESERVED_METRIC_NAMES = _RESERVED_OPTIONAL_SAFETY_METRICS | _CANONICAL_ADAPTER_METRICS
+
+_STRIP_METRIC_UNICODE_CATS = frozenset({"Mn", "Mc", "Me", "Cf", "Cc", "Zs", "Zl", "Zp"})
+_STRIP_MODIFIER_UNICODE_CATS = _STRIP_METRIC_UNICODE_CATS | frozenset({"Lm", "Sk"})
 _CANONICAL_METRIC_ID_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_]*\Z", re.ASCII)
 _NON_ALNUM_ASCII_RE = re.compile(r"[^a-z0-9]+")
 _METRIC_CONFUSABLE_MAP = {
     **_CONFUSABLE_MAP,
     **str.maketrans({
+        "\u0131": "i", "\u0142": "l", "\u0141": "L",
         "\u03bc": "u", "\u00b5": "u", "\u03c3": "c", "\u03c2": "c", "\u03b4": "d",
         "\u0433": "r", "\u043f": "n", "\u0438": "u", "\u0446": "u",
-        "\u1d04": "c", "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
-        "\u0274": "n", "\u1d1b": "t", "\u1d1c": "u",
+        "\u0299": "b", "\u1d04": "c", "\u1d05": "d", "\u1d07": "e", "\ua730": "f",
+        "\u0262": "g", "\u029c": "h", "\u026a": "i", "\u1d0a": "j", "\u1d0b": "k",
+        "\u029f": "l", "\u1d0d": "m", "\u0274": "n", "\u1d0f": "o", "\u1d18": "p",
+        "\u0280": "r", "\ua731": "s", "\u1d1b": "t", "\u1d1c": "u", "\u1d20": "v",
+        "\u1d21": "w", "\u028f": "y", "\u1d22": "z",
     }),
 }
+_ASCII_LOOKALIKE_MAP = str.maketrans({
+    "0": "o",
+    "1": "i",
+    "l": "i",
+    "3": "e",
+    "4": "a",
+    "5": "s",
+    "7": "t",
+    "8": "b",
+    "2": "z",
+})
 
 
-def _is_uncertified_display_metric(metric: str) -> bool:
-    """K11h: chặn mọi metric hiển thị / chưa chứng nhận (kể cả dấu tổ hợp, đồng hình, dấu tách)."""
-    pre = "".join(ch for ch in metric if unicodedata.category(ch) not in _STRIP_METRIC_UNICODE_CATS)
+def _bounded_edit_distance(a: str, b: str, max_dist: int) -> int:
+    if abs(len(a) - len(b)) > max_dist:
+        return max_dist + 1
+    dp = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        prev = dp[0]
+        dp[0] = i
+        row_min = dp[0]
+        for j, cb in enumerate(b, 1):
+            cur = dp[j]
+            cost = 0 if ca == cb else 1
+            val = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
+            dp[j] = val
+            if val < row_min:
+                row_min = val
+            prev = cur
+        if row_min > max_dist:
+            return max_dist + 1
+    return dp[-1]
+
+
+def _normalize_metric_branch(metric: str, strip_cats: frozenset[str]) -> tuple[str, str, str]:
+    pre = "".join(ch for ch in metric if unicodedata.category(ch) not in strip_cats)
     mapped = pre.translate(_METRIC_CONFUSABLE_MAP)
     nfkc = unicodedata.normalize("NFKC", mapped).translate(_METRIC_CONFUSABLE_MAP)
     nfd = unicodedata.normalize("NFD", nfkc)
-    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in _STRIP_METRIC_UNICODE_CATS)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in strip_cats)
     no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
     low = no_marks.strip().casefold()
     stripped = _NON_ALNUM_ASCII_RE.sub("", low)
-    return (
-        "uncertified" in low
-        or "uncertified" in stripped
-        or low in _FORBIDDEN_DISPLAY_METRICS
-        or stripped in _FORBIDDEN_DISPLAY_METRICS_STRIPPED
-    )
+    skeleton = stripped.translate(_ASCII_LOOKALIKE_MAP)
+    return low, stripped, skeleton
+
+
+def _metric_skeletons(metric: str) -> tuple[str, ...]:
+    _, _, sk_nfkc = _normalize_metric_branch(metric, _STRIP_METRIC_UNICODE_CATS)
+    _, _, sk_no_mod = _normalize_metric_branch(metric, _STRIP_MODIFIER_UNICODE_CATS)
+    return (sk_nfkc,) if sk_nfkc == sk_no_mod else (sk_nfkc, sk_no_mod)
+
+
+_UNCERTIFIED_SKELETON = "uncertified".translate(_ASCII_LOOKALIKE_MAP)
+_DISPLAY_SKELETON = "display".translate(_ASCII_LOOKALIKE_MAP)
+_FORBIDDEN_DISPLAY_SKELETONS = tuple(
+    s.translate(_ASCII_LOOKALIKE_MAP) for s in _FORBIDDEN_DISPLAY_METRICS_STRIPPED
+)
+_OPTIONAL_SAFETY_SKELETONS = tuple(
+    s.replace("_", "").lower().translate(_ASCII_LOOKALIKE_MAP)
+    for s in sorted(_RESERVED_OPTIONAL_SAFETY_METRICS)
+)
+_CANONICAL_ADAPTER_SKELETONS = frozenset(
+    s.replace("_", "").lower().translate(_ASCII_LOOKALIKE_MAP)
+    for s in _CANONICAL_ADAPTER_METRICS
+)
+
+
+def _is_uncertified_display_metric(metric: str) -> bool:
+    """K11h: chặn mọi metric hiển thị / chưa chứng nhận (kể cả dấu tổ hợp, đồng hình, chữ số giả dạng, dấu tách)."""
+    if not isinstance(metric, str):
+        return False
+    for strip_cats in (_STRIP_METRIC_UNICODE_CATS, _STRIP_MODIFIER_UNICODE_CATS):
+        low, stripped, skel = _normalize_metric_branch(metric, strip_cats)
+        if (
+            "uncertified" in low
+            or "uncertified" in stripped
+            or low in _FORBIDDEN_DISPLAY_METRICS
+            or stripped in _FORBIDDEN_DISPLAY_METRICS_STRIPPED
+            or _UNCERTIFIED_SKELETON in skel
+            or _DISPLAY_SKELETON in skel
+        ):
+            return True
+        for f_skel in _FORBIDDEN_DISPLAY_SKELETONS:
+            if _bounded_edit_distance(skel, f_skel, 2) <= 2:
+                return True
+        u_len = len(_UNCERTIFIED_SKELETON)
+        for win_len in (u_len - 1, u_len, u_len + 1):
+            if len(skel) >= win_len:
+                for idx in range(len(skel) - win_len + 1):
+                    if _bounded_edit_distance(skel[idx : idx + win_len], _UNCERTIFIED_SKELETON, 1) <= 1:
+                        return True
+    return False
+
+
+def _is_noncanonical_reserved_lookalike(metric: str) -> bool:
+    """Chặn mọi khóa viết lệch/đồng hình của metric an toàn K10 hoặc metric chuẩn của adapter."""
+    if metric in _RESERVED_METRIC_NAMES:
+        return False
+    for skel in _metric_skeletons(metric):
+        if skel in _CANONICAL_ADAPTER_SKELETONS:
+            return True
+        for safety_skel in _OPTIONAL_SAFETY_SKELETONS:
+            if _bounded_edit_distance(skel, safety_skel, 1) <= 1:
+                return True
+    return False
 
 
 class DecisionError(Exception):
@@ -122,11 +318,11 @@ class DecisionError(Exception):
 
 
 def _finite_number(x: object, label: str = "giá trị") -> float:
-    """Chuyển x sang Python float hữu hạn; từ chối bool, không phải số, tràn float, NaN và ±Inf."""
-    if isinstance(x, _BOOL_TYPES) or not isinstance(x, _REAL_NUM_TYPES):
-        raise DecisionError(f"{label}: {x!r} phải là số hữu hạn (không nhận bool/kiểu khác)")
+    """Chuyển x sang Python float hữu hạn; chỉ nhận kiểu số thực thuần chính xác (không bool/timedelta64/lớp con)."""
+    if type(x) not in _EXACT_REAL_NUM_TYPES:
+        raise DecisionError(f"{label}: {x!r} phải là số hữu hạn (không nhận bool/lớp con/kiểu khác)")
     try:
-        val = float(x)
+        val = float(x)  # type: ignore[arg-type]
     except (TypeError, ValueError, OverflowError) as exc:
         raise DecisionError(f"{label}: giá trị tràn miền float64 (OverflowError)") from exc
     if not math.isfinite(val):
@@ -135,10 +331,10 @@ def _finite_number(x: object, label: str = "giá trị") -> float:
 
 
 def _to_py_number(x: object, label: str = "giá trị") -> int | float:
-    """Kiểm tra số hữu hạn (không bool) và đưa về int/float thuần của Python."""
+    """Kiểm tra số hữu hạn chính xác (không bool/timedelta64/lớp con) và đưa về int/float thuần của Python."""
     val = _finite_number(x, label)
-    if isinstance(x, (int, np.integer)):
-        return int(x)
+    if type(x) in _EXACT_INT_TYPES:
+        return int(x)  # type: ignore[arg-type]
     return float(val)
 
 
@@ -182,46 +378,96 @@ def _validate_metric_identifier(
         metric != metric.strip()
         or _has_non_latin_script_letter(metric)
         or _CANONICAL_METRIC_ID_RE.fullmatch(metric) is None
+        or _is_noncanonical_reserved_lookalike(metric)
     ):
         raise DecisionError(noncanonical_msg)
     return metric
 
 
-def _snapshot_metric_value(v: object) -> object:
+def _validate_candidate_metric_key(key: object) -> str:
+    if type(key) is not str or not key.strip():
+        raise DecisionError("Khóa trong Candidate.metrics phải là str thuần không rỗng")
+    if (
+        key != key.strip()
+        or _has_non_latin_script_letter(key)
+        or _CANONICAL_METRIC_ID_RE.fullmatch(key) is None
+    ):
+        raise DecisionError(f"Khóa trong Candidate.metrics không chuẩn tắc: {key!r}")
+    if _is_noncanonical_reserved_lookalike(key):
+        raise DecisionError(
+            f"Khóa trong Candidate.metrics {key!r} giả dạng hoặc viết lệch tên metric an toàn/chuẩn đã đăng ký"
+        )
+    return key
+
+
+class _CyclicMetricError(Exception):
+    """Báo hiệu cấu trúc lồng tự quy chiếu trong Candidate.metrics."""
+
+
+def _snapshot_metric_value_inner(
+    v: object,
+    seen: set[int],
+    depth: int,
+) -> object:
+    if v is _UNCOPYABLE_METRIC_VALUE:
+        return _UNCOPYABLE_METRIC_VALUE
     t = type(v)
     if v is None or t is bool or t is int or t is float or t is str:
         return v
-    if isinstance(v, _BOOL_TYPES):
+    if t is np.bool_:
         return bool(v)
-    if isinstance(v, (int, np.integer)):
+    if t in _EXACT_NP_INT_TYPES:
+        return int(v)  # type: ignore[arg-type]
+    if t in _EXACT_NP_FLOAT_TYPES:
         try:
-            return int(v)
-        except Exception:
+            return float(v)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
             return _UNCOPYABLE_METRIC_VALUE
-    if isinstance(v, (float, np.floating)):
+    if depth >= _MAX_METRIC_NESTING_DEPTH:
+        raise _CyclicMetricError()
+    if t is list or t is tuple:
+        vid = id(v)
+        if vid in seen:
+            raise _CyclicMetricError()
+        seen.add(vid)
         try:
-            return float(v)
-        except Exception:
-            return _UNCOPYABLE_METRIC_VALUE
-    if isinstance(v, np.ndarray):
-        return v.copy()
-    if isinstance(v, str):
-        return _UNCOPYABLE_METRIC_VALUE
+            seq_it = list.__iter__(v) if t is list else tuple.__iter__(v)  # type: ignore[arg-type]
+            copied_items = [_snapshot_metric_value_inner(item, seen, depth + 1) for item in seq_it]
+        finally:
+            seen.discard(vid)
+        return copied_items if t is list else tuple(copied_items)
+    if t is dict:
+        vid = id(v)
+        if vid in seen:
+            raise _CyclicMetricError()
+        seen.add(vid)
+        try:
+            copied_dict: dict[str, object] = {}
+            for dk, dv in dict.items(v):  # type: ignore[arg-type]
+                if type(dk) is not str:
+                    return _UNCOPYABLE_METRIC_VALUE
+                copied_dict[dk] = _snapshot_metric_value_inner(dv, seen, depth + 1)
+        finally:
+            seen.discard(vid)
+        return copied_dict
+    return _UNCOPYABLE_METRIC_VALUE
+
+
+def _snapshot_metric_value(v: object) -> object:
     try:
-        return copy.deepcopy(v)
-    except Exception:
+        return _snapshot_metric_value_inner(v, set(), 0)
+    except _CyclicMetricError:
         return _UNCOPYABLE_METRIC_VALUE
 
 
 def _snapshot_metrics_dict(metrics: object) -> dict[str, object]:
-    """Chụp bản sao dict thuần cho Candidate.metrics (từ chối lớp con dict / khóa lớp con str)."""
+    """Chụp bản sao dict thuần cho Candidate.metrics (từ chối lớp con dict / khóa lệch chuẩn)."""
     if type(metrics) is not dict:
         raise DecisionError("Candidate.metrics phải là dict thuần (không nhận lớp con của dict)")
     out: dict[str, object] = {}
     for k, v in dict.items(metrics):
-        if type(k) is not str:
-            raise DecisionError("Khóa trong Candidate.metrics phải là str thuần")
-        out[k] = _snapshot_metric_value(v)
+        valid_k = _validate_candidate_metric_key(k)
+        out[valid_k] = _snapshot_metric_value(v)
     return out
 
 
@@ -321,28 +567,30 @@ def _validate_reviewer(
 
 
 def _json_safe_value(v: object) -> object:
-    """Chuẩn hóa metric về kiểu JSON hợp lệ; NaN/±Inf -> None (không tính được)."""
-    if v is _UNCOPYABLE_METRIC_VALUE:
+    """Chuẩn hóa metric về kiểu JSON hợp lệ; NaN/±Inf/kiểu không hỗ trợ -> None (không tính được)."""
+    if v is _UNCOPYABLE_METRIC_VALUE or v is None:
         return None
-    if isinstance(v, np.bool_):
-        return bool(v)
-    if type(v) is bool:
+    t = type(v)
+    if t is bool or t is int or t is str:
         return v
-    if isinstance(v, (int, np.integer)) and not isinstance(v, _BOOL_TYPES):
-        return int(v)
-    if isinstance(v, (float, np.floating)):
+    if t is np.bool_:
+        return bool(v)
+    if t in _EXACT_NP_INT_TYPES:
+        return int(v)  # type: ignore[arg-type]
+    if t is float or t in _EXACT_NP_FLOAT_TYPES:
         try:
-            fv = float(v)
-        except OverflowError:
+            fv = float(v)  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
             return None
         return None if not math.isfinite(fv) else fv
-    if type(v) is str or v is None:
-        return v
-    if isinstance(v, dict):
-        return {str(k): _json_safe_value(val) for k, val in dict.items(v)}
-    if isinstance(v, (list, tuple)):
-        return [_json_safe_value(val) for val in v]
-    return copy.deepcopy(v)
+    if t is dict:
+        if any(type(k) is not str for k in dict.keys(v)):  # type: ignore[arg-type]
+            return None
+        return {k: _json_safe_value(val) for k, val in dict.items(v)}  # type: ignore[arg-type]
+    if t is list or t is tuple:
+        seq_it = list.__iter__(v) if t is list else tuple.__iter__(v)  # type: ignore[arg-type]
+        return [_json_safe_value(val) for val in seq_it]
+    return None
 
 
 def _vec3_floats(v: object, name: str) -> tuple[float, float, float]:
@@ -430,22 +678,22 @@ class ImplantPlan:
 
     @classmethod
     def from_dict(cls, d: dict) -> "ImplantPlan":
-        if not isinstance(d, dict):
-            raise DecisionError("ImplantPlan phải là dict")
+        if type(d) is not dict:
+            raise DecisionError("ImplantPlan phải là dict thuần")
         try:
-            plat = d["platform_lps"]
-            ax = d["axis_lps"]
+            plat = dict.__getitem__(d, "platform_lps")
+            ax = dict.__getitem__(d, "axis_lps")
             if isinstance(plat, (str, bytes)) or isinstance(ax, (str, bytes)):
                 raise DecisionError("platform_lps và axis_lps phải là danh sách 3 số")
             return cls(
-                implant_kind=d["implant_kind"],
-                diameter_mm=d["diameter_mm"],
-                length_mm=d["length_mm"],
+                implant_kind=dict.__getitem__(d, "implant_kind"),
+                diameter_mm=dict.__getitem__(d, "diameter_mm"),
+                length_mm=dict.__getitem__(d, "length_mm"),
                 platform_lps=_vec3_floats(plat, "platform_lps"),
                 axis_lps=_vec3_floats(ax, "axis_lps"),
-                graft_type=d["graft_type"],
-                graft_volume_mm3=d.get("graft_volume_mm3"),
-                catalog_ref=d.get("catalog_ref"),
+                graft_type=dict.__getitem__(d, "graft_type"),
+                graft_volume_mm3=dict.get(d, "graft_volume_mm3"),
+                catalog_ref=dict.get(d, "catalog_ref"),
             )
         except DecisionError:
             raise
@@ -540,10 +788,10 @@ class Constraint:
                 raise DecisionError(f"ràng buộc {self.id}: {self.op} cần ngưỡng số hữu hạn") from exc
             object.__setattr__(self, "value", py_val)
         else:
-            # == / != : chấp nhận bool, số hữu hạn (không bool), hoặc str thuần
-            if isinstance(self.value, _BOOL_TYPES):
+            # == / != : chấp nhận bool thuần, số hữu hạn thuần (không bool/timedelta64/lớp con), hoặc str thuần
+            if type(self.value) in _EXACT_BOOL_TYPES:
                 object.__setattr__(self, "value", bool(self.value))
-            elif isinstance(self.value, _REAL_NUM_TYPES):
+            elif type(self.value) in _EXACT_REAL_NUM_TYPES:
                 py_val = _to_py_number(self.value, f"ràng buộc {self.id}")
                 object.__setattr__(self, "value", py_val)
             elif type(self.value) is str:
@@ -554,11 +802,22 @@ class Constraint:
                 )
 
     def to_dict(self) -> dict:
+        val = self.value
+        if type(val) in _EXACT_BOOL_TYPES:
+            out_val: object = bool(val)
+        elif type(val) in _EXACT_INT_TYPES:
+            out_val = int(val)  # type: ignore[arg-type]
+        elif type(val) in _EXACT_FLOAT_TYPES:
+            out_val = float(val)  # type: ignore[arg-type]
+        elif type(val) is str:
+            out_val = str(val)
+        else:
+            raise DecisionError(f"ràng buộc {self.id}: ngưỡng không hợp lệ {val!r}")
         return {
             "id": str(self.id),
             "metric": str(self.metric),
             "op": str(self.op),
-            "value": copy.deepcopy(self.value),
+            "value": out_val,
             "source": str(self.source),
         }
 
@@ -642,19 +901,19 @@ class DecisionConfig:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "DecisionConfig":
-        if not isinstance(raw, dict):
-            raise DecisionError("config phải là dict")
+        if type(raw) is not dict:
+            raise DecisionError("config phải là dict thuần")
         for k in ("version", "approved_by", "constraints", "objectives"):
-            if k not in raw:
+            if not dict.__contains__(raw, k):
                 raise DecisionError(f"config thiếu khóa {k!r}")
-        version = raw["version"]
+        version = dict.__getitem__(raw, "version")
         if type(version) is not str or not version.strip():
             raise DecisionError("config version phải là chuỗi không rỗng")
-        approved_by = raw["approved_by"]
+        approved_by = dict.__getitem__(raw, "approved_by")
         if type(approved_by) is not str:
             raise DecisionError("config approved_by phải là chuỗi tên người duyệt, không phải None/kiểu khác")
-        raw_constraints = raw["constraints"]
-        raw_objectives = raw["objectives"]
+        raw_constraints = dict.__getitem__(raw, "constraints")
+        raw_objectives = dict.__getitem__(raw, "objectives")
         if not isinstance(raw_constraints, (list, tuple)) or not isinstance(raw_objectives, (list, tuple)):
             raise DecisionError("config constraints và objectives phải là danh sách")
         cons_items = _materialize_iterable_tuple(raw_constraints, "config constraints")
@@ -662,14 +921,14 @@ class DecisionConfig:
         try:
             constraints_built: list[Constraint] = []
             for c in cons_items:
-                if not isinstance(c, dict):
-                    raise DecisionError("mỗi mục trong constraints phải là dict")
-                constraints_built.append(Constraint(**c))
+                if type(c) is not dict:
+                    raise DecisionError("mỗi mục trong constraints phải là dict thuần")
+                constraints_built.append(Constraint(**dict(dict.items(c))))
             objectives_built: list[Objective] = []
             for o in objs_items:
-                if not isinstance(o, dict):
-                    raise DecisionError("mỗi mục trong objectives phải là dict")
-                objectives_built.append(Objective(**o))
+                if type(o) is not dict:
+                    raise DecisionError("mỗi mục trong objectives phải là dict thuần")
+                objectives_built.append(Objective(**dict(dict.items(o))))
         except DecisionError:
             raise
         except (TypeError, ValueError) as exc:

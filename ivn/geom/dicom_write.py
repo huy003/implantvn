@@ -117,8 +117,13 @@ def write_multiframe_ct(
         raise ValueError("rescale_type phải là chuỗi không rỗng hoặc None")
 
     arr = np.asarray(frames)
-    if arr.ndim != 3 or arr.dtype.kind not in "iu" or arr.dtype.itemsize != 2:
-        raise ValueError("frames phải là mảng int16/uint16 [n, rows, cols]")
+    if (
+        arr.ndim != 3
+        or arr.dtype.kind not in "iu"
+        or arr.dtype.itemsize != 2
+        or any(d <= 0 for d in arr.shape)
+    ):
+        raise ValueError("frames phải là mảng int16/uint16 [n, rows, cols] không rỗng")
     n, rows, cols = arr.shape
     if positions is None or isinstance(positions, (str, bytes, bytearray)):
         raise ValueError("positions phải có n phần tử")
@@ -140,6 +145,8 @@ def write_multiframe_ct(
     meta.TransferSyntaxUID = ExplicitVRLittleEndian
     ds = Dataset()
     ds.file_meta = meta
+    if int(pydicom.__version__.split(".")[0]) < 3:
+        ds.is_little_endian, ds.is_implicit_VR = True, False
     ds.SOPClassUID, ds.SOPInstanceUID = sop_class, meta.MediaStorageSOPInstanceUID
     ds.Modality = "CT"
     ds.PatientName = "SYNTHETIC^PHANTOM" if synthetic else ""
@@ -185,6 +192,7 @@ def write_multiframe_ct(
             pf.PixelValueTransformationSequence = _pvt(rescale_slope[f], rescale_intercept[f])
         per.append(pf)
     ds.PerFrameFunctionalGroupsSequence = Sequence(per)
-    ds.PixelData = np.ascontiguousarray(arr).tobytes()
+    le_dtype = np.dtype("<i2") if signed else np.dtype("<u2")
+    ds.PixelData = np.ascontiguousarray(arr, dtype=le_dtype).tobytes()
     write_dicom(target, ds)
     return str(sid)

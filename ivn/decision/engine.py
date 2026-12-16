@@ -13,6 +13,7 @@ from .constraints import filter_feasible
 from .model import (
     _BOOL_TYPES,
     _MAX_DECISION_ITEMS,
+    _RESERVED_OPTIONAL_SAFETY_METRICS,
     Candidate,
     DecisionConfig,
     DecisionError,
@@ -84,6 +85,9 @@ def decide(cands: Iterable[Candidate], config: DecisionConfig) -> DecisionResult
     # K10: metric an toàn opt-in (ống/mũi khoan/cặp implant) đã có trong ứng viên thì BẮT BUỘC có
     # Constraint do người dùng cấp; nếu không, số đo chỉ để hiển thị và ứng viên vẫn "đạt" (fail-open).
     from ivn.safety_link import OPTIONAL_SAFETY_METRIC_NAMES, SafetyLinkError, require_constraints_for
+
+    if _RESERVED_OPTIONAL_SAFETY_METRICS != OPTIONAL_SAFETY_METRIC_NAMES:
+        raise DecisionError("Danh mục metric an toàn K10 không đồng bộ với ivn.safety_link")
 
     present = sorted(
         {

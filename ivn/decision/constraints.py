@@ -12,8 +12,9 @@ import operator
 
 from .model import (
     _BOOL_TYPES,
+    _EXACT_BOOL_TYPES,
+    _EXACT_REAL_NUM_TYPES,
     _MAX_DECISION_ITEMS,
-    _REAL_NUM_TYPES,
     Candidate,
     Constraint,
     DecisionError,
@@ -30,9 +31,9 @@ _CMP = {"<=": operator.le, ">=": operator.ge, "<": operator.lt, ">": operator.gt
 def _missing(v: object) -> bool:
     if v is None:
         return True
-    if not isinstance(v, _BOOL_TYPES) and isinstance(v, _REAL_NUM_TYPES):
+    if type(v) in _EXACT_REAL_NUM_TYPES:
         try:
-            return not math.isfinite(float(v))
+            return not math.isfinite(float(v))  # type: ignore[arg-type]
         except (TypeError, ValueError, OverflowError):
             return True
     return False
@@ -60,16 +61,16 @@ def _check_metrics(metrics: dict[str, object], cons: Constraint) -> str | None:
             return None
         return f"{cons.id}: {cons.metric}={num_v} vi phạm {cons.op} {cons.value}"
 
-    # == / != : ép kiểu nghiêm ngặt (bool chỉ so với bool, số chỉ so với số hữu hạn, str thuần với str thuần)
+    # == / != : ép kiểu nghiêm ngặt (bool thuần chỉ so với bool thuần, số thực thuần chỉ so với số hữu hạn, str thuần với str thuần)
     target = cons.value
-    if isinstance(target, _BOOL_TYPES):
-        if not isinstance(v, _BOOL_TYPES):
+    if type(target) in _EXACT_BOOL_TYPES:
+        if type(v) not in _EXACT_BOOL_TYPES:
             return f"{cons.id}: {cons.metric}={v!r} sai kiểu (cần bool cho {cons.op} {target})"
         if _CMP[cons.op](bool(v), bool(target)):
             return None
         return f"{cons.id}: {cons.metric}={bool(v)} vi phạm {cons.op} {bool(target)}"
 
-    if isinstance(target, _REAL_NUM_TYPES):
+    if type(target) in _EXACT_REAL_NUM_TYPES:
         try:
             num_v = _to_py_number(v, cons.metric)
             num_t = _to_py_number(target, cons.id)

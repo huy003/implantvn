@@ -20,7 +20,14 @@ import numpy as np
 from scipy import ndimage
 
 from .dicom_io import Volume
-from .grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
+from .grid import (
+    _EXACT_INT_TYPES,
+    _EXACT_REAL_NUM_TYPES,
+    GeometryError,
+    LabelMap,
+    assert_affine_matches,
+    validate_voxel_affine,
+)
 
 _EDT_INITIAL_MARGIN_MM = 6.0
 _MAX_EDT_VOXELS = 1_000_000    # ~20 MiB peak với _edt_3d_low_mem (~20 B/voxel)
@@ -29,7 +36,24 @@ _OCC_SLAB_VOXELS = 200_000     # ~14 MiB peak float64 tạm trong rasterize_occu
 _SLICE_EDT_VEC_MAX_VOXELS = 200_000
 _MAX_GEOM_SEQ_ITEMS = 2_000_000
 _MAX_SURFACE_SAMPLE_POINTS = 10_000_000
+_MAX_CROPPED_AXIS_DIM = 65_536
+_MAX_CROPPED_TOTAL_VOXELS = 1_000_000_000
 _FOV_INDEX_EPS = 1e-6
+
+
+def _lps_to_index_affine(aff: np.ndarray, xyz: object) -> np.ndarray:
+    """Chiếu tọa độ LPS mm sang chỉ số voxel [i, j, k] bằng ma trận affine float64 đã xác thực."""
+    pts = np.atleast_2d(np.asarray(xyz, dtype=np.float64))
+    inv_aff = np.linalg.inv(aff)
+    h = np.c_[pts, np.ones(len(pts), dtype=np.float64)]
+    return (inv_aff @ h.T).T[:, :3]
+
+
+def _index_to_lps_affine(aff: np.ndarray, ijk: object) -> np.ndarray:
+    """Chiếu chỉ số voxel [i, j, k] sang tọa độ LPS mm bằng ma trận affine float64 đã xác thực."""
+    idx = np.atleast_2d(np.asarray(ijk, dtype=np.float64))
+    h = np.c_[idx, np.ones(len(idx), dtype=np.float64)]
+    return (aff @ h.T).T[:, :3]
 
 
 def _take_exact_items(value: object, expected_len: int, name: str) -> list[object]:
@@ -120,11 +144,11 @@ def _validate_int_vec3(value: object, name: str) -> tuple[int, int, int]:
         seq = _take_exact_items(value, 3, name)
     out: list[int] = []
     for idx, item in enumerate(seq):
-        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+        if type(item) not in _EXACT_INT_TYPES:
             raise GeometryError(
-                f"{name}[{idx}]: phải là số nguyên (không nhận bool/float), nhận {item!r}"
+                f"{name}[{idx}]: phải là số nguyên thuần (không nhận bool/float/timedelta64/lớp con), nhận {item!r}"
             )
-        out.append(int(item))
+        out.append(int(item))  # type: ignore[arg-type]
     return (out[0], out[1], out[2])
 
 
@@ -138,8 +162,13 @@ def _validate_cropped_meta(
     if not isinstance(data, np.ndarray) or data.ndim != 3:
         raise GeometryError(f"{class_name}.data: phải là numpy.ndarray 3D [k, j, i]")
     shape_t = _validate_int_vec3(full_shape, f"{class_name}.full_shape")
-    if any(d <= 0 for d in shape_t):
-        raise GeometryError(f"{class_name}.full_shape: phải gồm 3 chiều > 0, nhận {shape_t}")
+    if (
+        any(d <= 0 or d > _MAX_CROPPED_AXIS_DIM for d in shape_t)
+        or (shape_t[0] * shape_t[1] * shape_t[2] > _MAX_CROPPED_TOTAL_VOXELS)
+    ):
+        raise GeometryError(
+            f"{class_name}.full_shape: kích thước lưới không hợp lệ hoặc vượt giới hạn biểu diễn, nhận {shape_t}"
+        )
     off_t = _validate_int_vec3(offset_kji, f"{class_name}.offset_kji")
     for ax in range(3):
         if off_t[ax] < 0 or off_t[ax] + int(data.shape[ax]) > shape_t[ax]:
@@ -163,7 +192,7 @@ def _slice_cropped_bool_3d(
     if len(keys) > 3:
         return None
     for k in keys:
-        if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer, slice)):
+        if type(k) not in _EXACT_INT_TYPES and not isinstance(k, slice):
             return None
 
     padded = keys + (slice(None),) * (3 - len(keys))
@@ -178,8 +207,8 @@ def _slice_cropped_bool_3d(
         dim = full_shape[ax]
         o = offset_kji[ax]
         n = data.shape[ax]
-        if isinstance(k, (int, np.integer)):
-            idx = int(k)
+        if type(k) in _EXACT_INT_TYPES:
+            idx = int(k)  # type: ignore[arg-type]
             if idx < 0:
                 idx += dim
             if idx < 0 or idx >= dim:
@@ -191,8 +220,11 @@ def _slice_cropped_bool_3d(
                 empty_hit = True
             dst_axes.append(None)
         else:
-            start, stop, step = k.indices(dim)
-            out_len = len(range(start, stop, step))
+            try:
+                start, stop, step = k.indices(dim)  # type: ignore[union-attr]
+                out_len = len(range(start, stop, step))
+            except (OverflowError, ValueError) as exc:
+                raise GeometryError("CroppedMask: chỉ số cắt lát tràn giới hạn biểu diễn") from exc
             out_shape.append(out_len)
             if n == 0 or out_len == 0:
                 empty_hit = True
@@ -225,7 +257,10 @@ def _slice_cropped_bool_3d(
             return np.bool_(False)
         return np.bool_(data[src_axes[0], src_axes[1], src_axes[2]])
 
-    out = np.zeros(tuple(out_shape), dtype=bool)
+    try:
+        out = np.zeros(tuple(out_shape), dtype=bool)
+    except (OverflowError, ValueError, MemoryError) as exc:
+        raise GeometryError("CroppedMask: lát cắt vượt giới hạn bộ nhớ biểu diễn") from exc
     if empty_hit:
         return out
 
@@ -308,7 +343,10 @@ class CroppedMask:
         return bool(self.data.any())
 
     def to_dense(self) -> np.ndarray:
-        out = np.zeros(self.full_shape, dtype=bool)
+        try:
+            out = np.zeros(self.full_shape, dtype=bool)
+        except (OverflowError, ValueError, MemoryError) as exc:
+            raise GeometryError("CroppedMask.to_dense: full_shape vượt giới hạn cấp phát") from exc
         if self.data.size > 0:
             out[self.bbox_slices] = self.data
         return out
@@ -437,7 +475,10 @@ class CroppedOccupancy:
 
     def to_dense(self) -> np.ndarray:
         if self.base_mask is None:
-            out = np.zeros(self.full_shape, dtype=np.float32)
+            try:
+                out = np.zeros(self.full_shape, dtype=np.float32)
+            except (OverflowError, ValueError, MemoryError) as exc:
+                raise GeometryError("CroppedOccupancy.to_dense: full_shape vượt giới hạn cấp phát") from exc
             if self.data.size > 0:
                 out[self.bbox_slices] = self.data
             return out
@@ -455,9 +496,9 @@ class CroppedOccupancy:
 
     @staticmethod
     def _coerce_cmp_scalar(other: object) -> float | None:
-        if not isinstance(other, (bool, np.bool_)) and isinstance(other, (int, float, np.number)):
+        if type(other) in _EXACT_REAL_NUM_TYPES:
             try:
-                return float(other)
+                return float(other)  # type: ignore[arg-type]
             except OverflowError:
                 return -math.inf if int(other) < 0 else math.inf  # type: ignore[arg-type]
         return None
@@ -718,12 +759,12 @@ def _dilated_overlap_count(
 
 
 def _validate_finite_float(value: object, name: str) -> float:
-    """Kiểm tra số thực hữu hạn, không phải bool, trả ``float``."""
+    """Kiểm tra số thực hữu hạn chính xác (không bool/timedelta64/lớp con), trả ``float``."""
     if isinstance(value, (bool, np.bool_)):
         raise GeometryError(f"{name}: không chấp nhận giá trị bool ({value!r})")
-    if isinstance(value, (int, float, np.integer, np.floating)):
+    if type(value) in _EXACT_REAL_NUM_TYPES:
         try:
-            out = float(value)
+            out = float(value)  # type: ignore[arg-type]
         except (TypeError, ValueError, OverflowError) as exc:
             raise GeometryError(f"{name}: giá trị tràn miền float64") from exc
     else:
@@ -1220,9 +1261,9 @@ class CanalContinuity:
         window = _validate_non_negative_float(self.window_mm, "window_mm")
         limit = _validate_non_negative_float(self.max_gap_mm, "max_gap_mm")
         if not isinstance(self.sides, tuple) or any(
-            isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or s not in (-1, 0, 1)
+            type(s) not in _EXACT_INT_TYPES or int(s) not in (-1, 0, 1)  # type: ignore[arg-type]
             for s in (self.site_side, *self.sides)
-        ) or self.site_side == 0:
+        ) or int(self.site_side) == 0:
             raise GeometryError("canal_side: expected -1 or +1, 0 only for absent samples")
         stations = np.flatnonzero(np.asarray(self.sides) == self.site_side)
         if len(stations) < 2 or not stations[0] <= site <= stations[-1]:
@@ -1259,6 +1300,7 @@ def clearance_to_structure(
     mask_affine: np.ndarray | None = None,
     inward_p95_mm: float = 0.0,
     canal_continuity: CanalContinuity | None = None,
+    surface_step_mm: float = _DEFAULT_SURFACE_STEP_MM,
 ) -> dict:
     """Khoảng cách nhỏ nhất từ bề mặt implant tới bề mặt cấu trúc (mm, ``CBCT_LPS``).
 
@@ -1293,10 +1335,11 @@ def clearance_to_structure(
       diện), Tầng 2 tính ``E_full(k,j,i)^2 = min_{k'} [((k-k')sz)^2 + EDT_2D(slice k')(j,i)^2]``
       chính xác trên ``Q`` với bộ đệm chỉ 2D (~4–6 MiB ngay cả trên CBCT 600³).
     """
-    _, sp = _validate_volume_grid(vol, "vol")
+    aff, sp = _validate_volume_grid(vol, "vol")
     _validate_implant(imp)
     budget = _validate_non_negative_float(error_budget_mm, "error_budget_mm")
     inward = _validate_non_negative_float(inward_p95_mm, "inward_p95_mm")
+    step = _validate_positive_float(surface_step_mm, "surface_step_mm")
     if not isinstance(structure_name, str) or not structure_name.strip():
         raise GeometryError("structure_name: phải là chuỗi không rỗng")
     struct_mask = _unpack_mask(
@@ -1306,8 +1349,8 @@ def clearance_to_structure(
         raise GeometryError(f"{structure_name}: mask rỗng — không thể đo, không được báo 'an toàn'")
 
     gap = _check_canal(canal_continuity)
-    pts = implant_surface_points(imp)
-    ijk = vol.lps_to_index(pts)
+    pts = implant_surface_points(imp, step_mm=step)
+    ijk = _lps_to_index_affine(aff, pts)
     nk, nj, ni = vol.data.shape
     shape = np.array([ni, nj, nk])
     if not np.all(np.isfinite(ijk)) or np.any(ijk < 0) or np.any(ijk > shape - 1):
@@ -1325,10 +1368,10 @@ def clearance_to_structure(
     )
 
     surface_hit = _sample_mask_order0_hit(struct_mask, ijk)
-    interior_hit = _structure_inside_implant(imp, struct_mask, vol)
+    interior_hit = _structure_inside_implant(imp, struct_mask, vol, aff=aff)
     collision = bool(surface_hit or interior_hit)
     half_voxel = 0.5 * max(sp)  # đại lượng báo cáo (không đổi); phần trừ thật là cận bảo thủ
-    bound = conservative_clearance_bound_mm(imp, sp, _DEFAULT_SURFACE_STEP_MM)
+    bound = conservative_clearance_bound_mm(imp, sp, step)
     measured = 0.0 if collision else max(0.0, float(d.min() - bound))
     k = int(np.argmin(d))
     return {
@@ -1379,28 +1422,41 @@ def clearance_to_adjacent_roots(
     )
 
 
-def _structure_inside_implant(imp: Implant, structure: np.ndarray, vol: Volume) -> bool:
+def _structure_inside_implant(
+    imp: Implant,
+    structure: np.ndarray,
+    vol: Volume,
+    *,
+    aff: np.ndarray | None = None,
+) -> bool:
     """Có voxel cấu trúc nào nằm TRONG khối trụ implant không (bắt ca cấu trúc nhỏ nằm gọn trong thân,
     mà lấy mẫu bề mặt bỏ sót)."""
-    hit = _contains_structure_voxel(imp, structure, vol)
+    hit = _contains_structure_voxel(imp, structure, vol, aff=aff)
     if not hit and isinstance(structure, _TruncatedSinusMask):
         raise GeometryError("truncated_sinus: không xác định khoảng hở khi mask chạm biên FOV")
     return hit
 
 
-def _contains_structure_voxel(imp: Implant, structure: np.ndarray, vol: Volume) -> bool:
+def _contains_structure_voxel(
+    imp: Implant,
+    structure: np.ndarray,
+    vol: Volume,
+    *,
+    aff: np.ndarray | None = None,
+) -> bool:
+    valid_aff = validate_voxel_affine(vol.affine, name="vol.affine") if aff is None else aff
     e, a, r = np.array(imp.entry_lps), np.array(imp.apex_lps), imp.diameter_mm / 2
     corners = np.array([[x, y, z] for x in (min(e[0], a[0]) - r, max(e[0], a[0]) + r)
                         for y in (min(e[1], a[1]) - r, max(e[1], a[1]) + r)
                         for z in (min(e[2], a[2]) - r, max(e[2], a[2]) + r)])
-    ijk = vol.lps_to_index(corners)
+    ijk = _lps_to_index_affine(valid_aff, corners)
     lo = np.clip(np.floor(ijk.min(0)).astype(int) - 1, 0, None)
     hi = np.minimum(np.ceil(ijk.max(0)).astype(int) + 2, np.array(structure.shape)[::-1])
     sub = structure[lo[2]:hi[2], lo[1]:hi[1], lo[0]:hi[0]]
     kk, jj, ii = np.nonzero(sub)
     if kk.size == 0:
         return False
-    pts = vol.index_to_lps(np.c_[ii + lo[0], jj + lo[1], kk + lo[2]])
+    pts = _index_to_lps_affine(valid_aff, np.c_[ii + lo[0], jj + lo[1], kk + lo[2]])
     ax = imp.axis
     t = (pts - e) @ ax
     radial = np.linalg.norm((pts - e) - np.outer(t, ax), axis=1)
@@ -1425,7 +1481,7 @@ def width_profile(
     ``axis_in_bone=False`` (không bao giờ trả 0.0); khi điểm trục nằm ngoài FOV hoặc đường đo
     trong xương chạm biên ``±max_half_mm`` hay biên FOV thì raise ``GeometryError``.
     """
-    _validate_volume_grid(vol, "vol")
+    aff, _ = _validate_volume_grid(vol, "vol")
     bone_mask = _unpack_mask(bone, vol, "bone", mask_affine=mask_affine, require_bool=True)
     entry, _apex, axis, _length, _diameter = _validate_implant(imp)
     step = _validate_positive_float(step_mm, "step_mm")
@@ -1461,7 +1517,7 @@ def width_profile(
     out: list[dict] = []
     for dep_f in dep_values:
         c = entry + dep_f * axis
-        c_ijk = vol.lps_to_index(c[None, :])[0]
+        c_ijk = _lps_to_index_affine(aff, c[None, :])[0]
         if (
             not np.all(np.isfinite(c_ijk))
             or np.any(c_ijk < -_FOV_INDEX_EPS)
@@ -1469,7 +1525,7 @@ def width_profile(
         ):
             raise GeometryError(f"Điểm trục tại độ sâu {dep_f} mm nằm ngoài FOV")
         pts = c + ts[:, None] * bl
-        ijk = vol.lps_to_index(pts)
+        ijk = _lps_to_index_affine(aff, pts)
         kc, jc, ic = ijk[:, 2], ijk[:, 1], ijk[:, 0]
         inb = (
             (kc >= -_FOV_INDEX_EPS)
@@ -1514,7 +1570,7 @@ def bone_wall_profile(
     cho toàn bộ trường số đo và ``protrusion``; điểm trục ngoài FOV, mask rỗng, tia chạm
     biên ``±max_half_mm`` hoặc biên FOV trong xương → ``GeometryError``.
     """
-    _validate_volume_grid(vol, "vol")
+    aff, _ = _validate_volume_grid(vol, "vol")
     bone_mask = _unpack_mask(bone, vol, "bone", require_bool=True)
     if not bool(bone_mask.any()):
         raise GeometryError("bone: mask rỗng — không thể đo thành xương")
@@ -1555,12 +1611,12 @@ def bone_wall_profile(
     out: list[dict] = []
     for dep_f in dep_values:
         c = entry + dep_f * axis
-        c_ijk = vol.lps_to_index(c[None, :])[0]
+        c_ijk = _lps_to_index_affine(aff, c[None, :])[0]
         if np.any(c_ijk < -_FOV_INDEX_EPS) or np.any(c_ijk > max_idx + _FOV_INDEX_EPS):
             raise GeometryError(f"Điểm trục tại độ sâu {dep_f} mm nằm ngoài FOV")
 
         pts = c + ts[:, None] * bl
-        ijk = vol.lps_to_index(pts)
+        ijk = _lps_to_index_affine(aff, pts)
         kc, jc, ic = ijk[:, 2], ijk[:, 1], ijk[:, 0]
         inb = (
             (kc >= -_FOV_INDEX_EPS)
@@ -2094,24 +2150,37 @@ def width_deficit(profile: list[dict], implant_diameter_mm: float, min_wall_mm: 
     req = diam + 2.0 * wall
     if not math.isfinite(req):
         raise GeometryError("required_mm vượt miền số thực hữu hạn")
-    rows = _materialize_geom_list(profile, "profile")
+    if profile is None or isinstance(profile, (str, bytes, bytearray, Mapping, bool, np.bool_)):
+        raise GeometryError(f"profile: cần dãy hợp lệ, nhận {type(profile).__name__}")
+    try:
+        it = iter(profile)
+    except TypeError as exc:
+        raise GeometryError(f"profile: cần iterable hợp lệ, nhận {type(profile).__name__}") from exc
 
     out = []
-    for idx, p in enumerate(rows):
-        if not isinstance(p, Mapping) or "width_mm" not in p:
-            raise GeometryError(f"profile[{idx}]: phải là dict chứa khóa 'width_mm'")
-        if "depth_mm" in p and p["depth_mm"] is not None:
-            _validate_finite_float(p["depth_mm"], f"profile[{idx}].depth_mm")
-        axis_in_bone = p.get("axis_in_bone")
-        if "axis_in_bone" in p and axis_in_bone is not None and not isinstance(axis_in_bone, (bool, np.bool_)):
+    for idx, p in enumerate(it):
+        if idx >= _MAX_GEOM_SEQ_ITEMS:
+            raise GeometryError(f"profile: số phần tử vượt giới hạn an toàn ({_MAX_GEOM_SEQ_ITEMS})")
+        if type(p) is not dict:
+            raise GeometryError(
+                f"profile[{idx}]: phải là dict thuần chứa khóa 'width_mm', nhận {type(p).__name__}"
+            )
+        row_snap = dict(dict.items(p))
+        if any(type(k) is not str for k in dict.keys(row_snap)) or "width_mm" not in row_snap:
+            raise GeometryError(f"profile[{idx}]: phải là dict thuần có khóa str chứa 'width_mm'")
+        if "depth_mm" in row_snap and row_snap["depth_mm"] is not None:
+            _validate_finite_float(row_snap["depth_mm"], f"profile[{idx}].depth_mm")
+        has_axis = "axis_in_bone" in row_snap
+        axis_in_bone = row_snap["axis_in_bone"] if has_axis else None
+        if has_axis and axis_in_bone is not None and type(axis_in_bone) not in (bool, np.bool_):
             raise GeometryError(f"profile[{idx}].axis_in_bone: phải là bool hoặc None")
-        w = p["width_mm"]
+        w = row_snap["width_mm"]
         w_val: float | None = None
         if w is not None:
             w_val = _validate_non_negative_float(w, f"profile[{idx}].width_mm")
         axis_outside_bone = axis_in_bone is not None and (bool(axis_in_bone) is False)
         deficit = None if (w_val is None or axis_outside_bone) else round(max(0.0, req - w_val), 3)
-        out.append({**p, "required_mm": req, "deficit_mm": deficit})
+        out.append({**row_snap, "required_mm": req, "deficit_mm": deficit})
     return out
 
 
@@ -2128,8 +2197,7 @@ def rasterize_occupancy(
     """
     A, _ = _validate_volume_grid(vol, "vol")
     if (
-        isinstance(supersample, (bool, np.bool_))
-        or not isinstance(supersample, (int, np.integer))
+        type(supersample) not in _EXACT_INT_TYPES
         or int(supersample) < 1
         or int(supersample) > 256
     ):
@@ -2151,7 +2219,7 @@ def rasterize_occupancy(
         [[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)],
         dtype=np.float64,
     )
-    ijk = vol.lps_to_index(corners)
+    ijk = _lps_to_index_affine(A, corners)
     if not np.all(np.isfinite(ijk)):
         raise GeometryError("bbox_lps chứa giá trị không hữu hạn (NaN/Inf)")
     lo = np.clip(np.floor(ijk.min(0)).astype(int) - 1, 0, None)

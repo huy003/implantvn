@@ -16,6 +16,50 @@ from .dicom_io import Volume
 
 
 _EYE3 = np.eye(3, dtype=np.float64)
+_EXACT_NP_INT_TYPES = frozenset({
+    np.byte,
+    np.short,
+    np.intc,
+    np.int_,
+    np.longlong,
+    np.intp,
+    np.int8,
+    np.int16,
+    np.int32,
+    np.int64,
+    np.ubyte,
+    np.ushort,
+    np.uintc,
+    np.uint,
+    np.ulonglong,
+    np.uintp,
+    np.uint8,
+    np.uint16,
+    np.uint32,
+    np.uint64,
+    *(
+        cls
+        for cls in (*np.signedinteger.__subclasses__(), *np.unsignedinteger.__subclasses__())
+        if cls is not np.timedelta64 and cls.__module__ == "numpy"
+    ),
+})
+_EXACT_NP_FLOAT_TYPES = frozenset({
+    np.half,
+    np.single,
+    np.double,
+    np.longdouble,
+    np.float16,
+    np.float32,
+    np.float64,
+    *(
+        cls
+        for cls in np.floating.__subclasses__()
+        if cls.__module__ == "numpy"
+    ),
+})
+_EXACT_INT_TYPES = frozenset({int}) | _EXACT_NP_INT_TYPES
+_EXACT_FLOAT_TYPES = frozenset({float}) | _EXACT_NP_FLOAT_TYPES
+_EXACT_REAL_NUM_TYPES = _EXACT_INT_TYPES | _EXACT_FLOAT_TYPES
 
 
 class GeometryError(Exception):
@@ -61,9 +105,9 @@ def _validate_affine_scalar(cell: object, name: str) -> float:
     else:
         raise GeometryError(f"{name}: phần tử affine lồng quá sâu")
 
-    if isinstance(cur, (bool, np.bool_)) or np.iscomplexobj(cur):
+    if isinstance(cur, (bool, np.bool_, complex, np.complexfloating)):
         raise GeometryError(f"{name}: affine không được chứa phần tử bool hoặc số phức")
-    if not isinstance(cur, (int, float, np.integer, np.floating)):
+    if type(cur) not in _EXACT_REAL_NUM_TYPES:
         raise GeometryError(
             f"{name}: phần tử affine phải là số thực hữu hạn, nhận {type(cur).__name__}"
         )
@@ -91,7 +135,7 @@ def validate_voxel_affine(affine: object, name: str = "affine") -> np.ndarray:
         affine, (bool, np.bool_, str, bytes, bytearray, Mapping)
     ):
         raise GeometryError(f"{name}: affine phải là ma trận số thực 4x4 (không nhận bool/chuỗi)")
-    if np.iscomplexobj(affine):
+    if isinstance(affine, (complex, np.complexfloating)):
         raise GeometryError(f"{name}: affine không được chứa số phức")
     if isinstance(affine, np.ndarray):
         if affine.dtype == np.dtype(bool) or affine.dtype.kind == "b":
@@ -174,10 +218,8 @@ def assert_affine_matches(
 
     Chặn mọi lệch lưới: tịnh tiến (kể cả 0.5 voxel), xoay, lật trục, hay đổi spacing.
     """
-    if isinstance(atol, (bool, np.bool_)) or not isinstance(
-        atol, (int, float, np.integer, np.floating)
-    ):
-        raise GeometryError(f"{name}: atol phải là số thực không âm (không nhận bool), nhận {atol!r}")
+    if type(atol) not in _EXACT_REAL_NUM_TYPES:
+        raise GeometryError(f"{name}: atol phải là số thực không âm (không nhận bool/kiểu khác), nhận {atol!r}")
     try:
         atol_f = float(atol)
     except (TypeError, ValueError, OverflowError) as exc:
