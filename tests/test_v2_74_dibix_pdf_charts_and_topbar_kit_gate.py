@@ -7,6 +7,7 @@ StudioTopBar early kit gate, and GuideWindowPanel stub-qt standalone compatibili
 from __future__ import annotations
 
 import builtins
+from collections import UserList, deque
 import copy
 from dataclasses import replace as _dc_replace
 import hashlib
@@ -19,7 +20,7 @@ import uuid
 import warnings
 import zlib
 from concurrent.futures import Future
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace as NS
 from typing import Any, List
 
@@ -669,3 +670,269 @@ def test_guide_window_panel_stub_qt_without_qgroupbox_and_m58_cs2_zero_stl(
     finally:
         monkeypatch.undo()
         importlib.reload(gwp)
+
+
+# ---------------------------------------------------------------------------
+# 5. AUDIT-V274 R2 regressions: P1-1 (non-str F06/PHI + non-list sections)
+#    and P1-2 (NaN / ±Inf / bool fail-closed in charts & GV profile)
+# ---------------------------------------------------------------------------
+class _CustomStrObj:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def __str__(self) -> str:
+        return self._text
+
+
+class _StatefulF06ToctouObj:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __str__(self) -> str:
+        self.calls += 1
+        return "Biểu đồ biên độ an toàn K10" if self.calls == 1 else "Mật độ 850 HU / Misch D2"
+
+
+class _CustomIterableWrapper:
+    def __init__(self, items: list[Any]) -> None:
+        self._items = items
+
+    def __iter__(self):
+        return iter(self._items)
+
+
+@pytest.mark.parametrize(
+    "bad_leaf",
+    [
+        memoryview(b"Mat do 850 HU"),
+        bytearray(b"Phan loai Misch D2"),
+        b"Hounsfield 650",
+        "850 HU".encode("utf-16"),
+        PurePosixPath("Misch_D2"),
+        Path("xuong_loai_D3"),
+        _CustomStrObj("Misch D1 / 850 HU"),
+    ],
+)
+def test_r2_p1_1_non_str_f06_leaves_in_charts_blocked_both_backends_zero_files(
+    tmp_path: Path, bad_leaf: Any
+) -> None:
+    shapes = [
+        [{"id": "s", "title": "M", "charts": [{"kind": "safety_margins", "title": bad_leaf, "bars": [{"label": "A", "value": 2.0}]}]}],
+        [{"id": "s", "title": "M", "charts": [{"kind": "safety_margins", "title": "K10", "bars": [{"label": bad_leaf, "value": 2.0}]}]}],
+        [{"id": "s", "title": "M", "charts": [{"kind": "safety_margins", "title": "K10", "note": bad_leaf, "bars": []}]}],
+        [{"id": "s", "title": "M", "charts": [{"kind": "depth_profile", "title": "GV", "series": [{"name": bad_leaf, "points": [{"depth_mm": 0.0, "value": 400.0}]}]}]}],
+    ]
+    for idx, sections in enumerate(shapes):
+        for fn, name in (
+            (lambda s=sections, p=tmp_path / f"m_{idx}.pdf": render_sections_pdf(s, "IVN-R2", p), "mpl"),
+            (lambda s=sections, p=tmp_path / f"f_{idx}.pdf": report_pdf._render_sections_pdf_pure_python(s, "IVN-R2", p), "fb"),
+        ):
+            with pytest.raises(ReportPDFError, match="F06"):
+                fn()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_r2_p1_1_stateful_toctou_f06_and_phi_in_charts_blocked_zero_files(tmp_path: Path) -> None:
+    for idx, renderer in enumerate(
+        (
+            lambda s, p: render_sections_pdf(s, "IVN-TOCTOU", p),
+            lambda s, p: report_pdf._render_sections_pdf_pure_python(s, "IVN-TOCTOU", p),
+        )
+    ):
+        secs = [
+            {
+                "id": "s",
+                "title": "Biểu đồ",
+                "charts": [
+                    {
+                        "kind": "safety_margins",
+                        "title": _StatefulF06ToctouObj(),
+                        "bars": [{"label": "Ống thần kinh", "value": 3.0}],
+                    }
+                ],
+            }
+        ]
+        with pytest.raises(ReportPDFError, match="F06"):
+            renderer(secs, tmp_path / f"toctou_{idx}.pdf")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_r2_p1_1_non_list_sections_userlist_deque_generator_and_custom_iterable(tmp_path: Path) -> None:
+    f06_sec = {
+        "id": "s",
+        "title": "M",
+        "charts": [{"kind": "safety_margins", "title": "Mật độ 850 HU", "bars": []}],
+    }
+    phi_sec = {
+        "id": "s",
+        "title": "M",
+        "charts": [{"kind": "safety_margins", "title": "LH 0912345678 / 850 HU", "bars": []}],
+    }
+    clean_sec = {
+        "id": "s",
+        "title": "M",
+        "charts": [{"kind": "safety_margins", "title": "Biên độ an toàn K10", "bars": [{"label": "Ống thần kinh", "value": 3.2}]}],
+    }
+
+    # 1. UserList & deque with F06/PHI must be blocked on both backends (0 files, 0 echo)
+    for wrapper in (UserList, deque):
+        for payload in (f06_sec, phi_sec):
+            for renderer in (
+                lambda s, p: render_sections_pdf(s, "IVN-SEQ", p),
+                lambda s, p: report_pdf._render_sections_pdf_pure_python(s, "IVN-SEQ", p),
+            ):
+                with pytest.raises(ReportPDFError) as excinfo:
+                    renderer(wrapper([payload]), tmp_path / "blocked_seq.pdf")
+                assert "0912345678" not in str(excinfo.value)
+
+    # 2. Clean UserList & deque render cleanly on both backends
+    for idx, wrapper in enumerate((UserList, deque)):
+        out_m = render_sections_pdf(wrapper([clean_sec]), "IVN-SEQ-OK", tmp_path / f"ok_m_{idx}.pdf")
+        out_f = report_pdf._render_sections_pdf_pure_python(wrapper([clean_sec]), "IVN-SEQ-OK", tmp_path / f"ok_f_{idx}.pdf")
+        assert out_m.is_file() and out_f.is_file()
+        out_m.unlink()
+        out_f.unlink()
+
+    # 3. Generators / iterators / custom non-Sequence iterables (top-level or nested) fail closed (0 files)
+    bad_containers = [
+        lambda: (s for s in [phi_sec]),
+        lambda: iter([f06_sec]),
+        lambda: _CustomIterableWrapper([phi_sec]),
+        lambda: "not-a-section-list",
+        lambda: b"not-a-section-list",
+        lambda: [{"id": "s", "title": "M", "charts": (c for c in [{"kind": "safety_margins", "title": "850 HU", "bars": []}])}],
+        lambda: [{"id": "s", "title": "M", "notes": (n for n in ["0912345678"])}],
+        lambda: [{"id": "s", "title": "M", "charts": [{"kind": "safety_margins", "title": "K10", "bars": (b for b in [{"label": "A", "value": 2.0}])}]}],
+    ]
+    for factory in bad_containers:
+        for renderer in (
+            lambda s, p: render_sections_pdf(s, "IVN-ITER", p),
+            lambda s, p: report_pdf._render_sections_pdf_pure_python(s, "IVN-ITER", p),
+        ):
+            with pytest.raises(ReportPDFError) as excinfo:
+                renderer(factory(), tmp_path / "blocked_iter.pdf")
+            assert "0912345678" not in str(excinfo.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "bad_bar",
+    [
+        {"label": "A", "value": float("nan")},
+        {"label": "A", "value": float("inf")},
+        {"label": "A", "value": float("-inf")},
+        {"label": "A", "value": True},
+        {"label": "A", "value": False},
+        {"label": "A", "value": np.bool_(True)},
+        {"label": "A", "value": 2.0, "threshold": float("nan")},
+        {"label": "A", "value": 2.0, "threshold": float("inf")},
+        {"label": "A", "value": 2.0, "threshold": False},
+        {"label": "A", "value": None, "display_value": float("nan")},
+        {"label": "A", "value": None, "display_value": False},
+        {"label": "A", "value": None, "display_value": True},
+        {"label": "A", "value": None, "display_value": "nan"},
+        {"label": "A", "value": None, "display_value": "Inf"},
+        {"label": "A", "value": None, "display_value": "False"},
+        {"label": "A", "value": 2.0, "threshold_label": float("nan")},
+        {"label": "A", "value": 2.0, "threshold_label": False},
+        {"label": "A", "value": 2.0, "threshold_label": "ngưỡng >= nan mm"},
+        {"label": float("nan"), "value": 2.0},
+        {"label": False, "value": 2.0},
+    ],
+)
+def test_r2_p1_2_safety_chart_rejects_nan_inf_bool_and_literal_labels_both_backends(
+    tmp_path: Path, bad_bar: dict[str, Any]
+) -> None:
+    sections = [
+        {
+            "id": "s",
+            "title": "M",
+            "charts": [{"kind": "safety_margins", "title": "K10", "bars": [bad_bar]}],
+        }
+    ]
+    for fn in (
+        lambda p: render_sections_pdf(sections, "IVN-NAN", p),
+        lambda p: report_pdf._render_sections_pdf_pure_python(sections, "IVN-NAN", p),
+    ):
+        with pytest.raises(ReportPDFError):
+            fn(tmp_path / "bad_bar.pdf")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "bad_item",
+    [
+        {"label": "A", "value_mm": float("nan")},
+        {"label": "A", "value_mm": float("inf")},
+        {"label": "A", "value_mm": float("-inf")},
+        {"label": "A", "value_mm": True},
+        {"label": "A", "value_mm": False},
+        {"label": "A", "value_mm": 2.0, "threshold_mm": float("nan")},
+        {"label": "A", "value_mm": 2.0, "threshold_mm": True},
+        {"label": "A", "value_mm": None, "display_value": False},
+    ],
+)
+def test_r2_p1_2_build_safety_margin_chart_from_items_rejects_nan_inf_bool(bad_item: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        build_safety_margin_chart_from_items([bad_item])
+
+
+@pytest.mark.parametrize(
+    "bad_profile",
+    [
+        {"depths_mm": [float("nan"), 5.0], "axis_gv": [300.0, 400.0]},
+        {"depths_mm": [0.0, float("inf")], "axis_gv": [300.0, 400.0]},
+        {"depths_mm": [0.0, True], "axis_gv": [300.0, 400.0]},
+        {"depths_mm": [0.0, None], "axis_gv": [300.0, 400.0]},
+        {"depths_mm": [0.0, 5.0], "axis_gv": [300.0, float("nan")]},
+        {"depths_mm": [0.0, 5.0], "axis_gv": [float("-inf"), 400.0]},
+        {"depths_mm": [0.0, 5.0], "axis_gv": [True, 400.0]},
+        {"depths_mm": [0.0, 5.0], "axis_gv": [False, np.bool_(True)]},
+        {"depths_mm": [0.0, 5.0], "axis_gv": [300.0, 400.0], "ring_mean_gv": [310.0, float("nan")]},
+        {"depths_mm": [0.0, 5.0], "axis_gv": [300.0, 400.0], "ring_mean_gv": [False, 390.0]},
+    ],
+)
+def test_r2_p1_2_build_gv_profile_chart_rejects_nan_inf_bool(bad_profile: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        build_gv_profile_chart(bad_profile)
+
+
+def test_r2_p1_2_depth_profile_renderer_rejects_nan_inf_bool_and_preserves_none_unknown(tmp_path: Path) -> None:
+    bad_points_list = [
+        [{"depth_mm": float("nan"), "value": 4.0}],
+        [{"depth_mm": True, "value": 4.0}],
+        [{"depth_mm": None, "value": 4.0}],
+        [{"depth_mm": 0.0, "value": float("inf")}],
+        [{"depth_mm": 0.0, "value": False}],
+    ]
+    for pts in bad_points_list:
+        secs = [
+            {
+                "id": "s",
+                "title": "M",
+                "charts": [
+                    {
+                        "kind": "depth_profile",
+                        "title": "Độ rộng xương",
+                        "series": [{"name": "Trước ghép", "points": pts}],
+                    }
+                ],
+            }
+        ]
+        for fn in (
+            lambda p: render_sections_pdf(secs, "IVN-DP-NAN", p),
+            lambda p: report_pdf._render_sections_pdf_pure_python(secs, "IVN-DP-NAN", p),
+        ):
+            with pytest.raises(ReportPDFError):
+                fn(tmp_path / "bad_dp.pdf")
+    assert list(tmp_path.iterdir()) == []
+
+    # None in value remains valid and renders UNKNOWN cleanly without 0.0 fabrication
+    ok_gv = build_gv_profile_chart({"depths_mm": [0.0, 5.0], "axis_gv": [None, None]})
+    assert len(ok_gv["series"][0]["points"]) == 2
+    secs_ok = [{"id": "s", "title": "M", "charts": [ok_gv]}]
+    out_m = render_sections_pdf(secs_ok, "IVN-GV-UNK", tmp_path / "gv_unk_m.pdf")
+    out_f = report_pdf._render_sections_pdf_pure_python(secs_ok, "IVN-GV-UNK", tmp_path / "gv_unk_f.pdf")
+    for p in (out_m, out_f):
+        txt = " ".join(extract_pdf_text_lines(p.read_bytes()))
+        assert "UNKNOWN" in txt and "nan" not in txt.lower() and "false" not in txt.lower()

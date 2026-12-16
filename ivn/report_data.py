@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 import numbers
 import re
+from collections.abc import Iterator as _AbcIterator, Sequence as _AbcSequence
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -1292,13 +1293,99 @@ def verification_lines(case: Dict[str, Any]) -> List[str]:
 # ---------------------------------------------------------------------------
 # Dữ liệu biểu đồ lâm sàng tiếng Việt (thuần Python, tuân thủ F06 & report_guard)
 # ---------------------------------------------------------------------------
+_FORBIDDEN_DISPLAY_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_bool_like(value: Any) -> bool:
+    return isinstance(value, bool) or type(value).__name__ == "bool_"
+
+
+def _is_concrete_sequence(value: Any) -> bool:
+    return isinstance(value, _AbcSequence) and not isinstance(value, (str, bytes, bytearray, memoryview))
+
+
 def _chart_finite_float(value: Any) -> Optional[float]:
-    if value is None or isinstance(value, bool) or type(value).__name__ == "bool_":
+    if value is None or _is_bool_like(value):
         return None
     if not isinstance(value, numbers.Real):
         return None
     v = float(value)
     return v if math.isfinite(v) else None
+
+
+def _strict_chart_float(value: Any, *, field: str, allow_none: bool) -> Optional[float]:
+    """Chấp nhận số thực hữu hạn (và ``None`` nếu ``allow_none=True``); từ chối ``bool``/``NaN``/``±Inf``."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("Trường biểu đồ '%s' không được là None" % field)
+    if _is_bool_like(value):
+        raise ValueError("Trường biểu đồ '%s' không chấp nhận giá trị bool (%r)" % (field, value))
+    if not isinstance(value, numbers.Real):
+        raise ValueError("Trường biểu đồ '%s' phải là số thực hữu hạn" % field)
+    v = float(value)
+    if not math.isfinite(v):
+        raise ValueError("Trường biểu đồ '%s' chứa giá trị không hữu hạn (NaN/Inf)" % field)
+    return v
+
+
+def _strict_chart_text(value: Any, *, field: str, allow_none: bool = False) -> Optional[str]:
+    """Chuẩn hóa nhãn/văn bản biểu đồ: từ chối ``bool``, ``NaN``/``Inf`` và literal 'nan'/'inf'/'true'/'false'."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("Trường văn bản biểu đồ '%s' không được là None" % field)
+    if _is_bool_like(value):
+        raise ValueError("Trường văn bản biểu đồ '%s' không chấp nhận giá trị bool" % field)
+    if isinstance(value, numbers.Real):
+        if not math.isfinite(float(value)):
+            raise ValueError("Trường văn bản biểu đồ '%s' chứa số không hữu hạn (NaN/Inf)" % field)
+        raise ValueError("Trường văn bản biểu đồ '%s' phải là chuỗi văn bản" % field)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        txt = bytes(value).decode("utf-8", errors="replace")
+        if "\x00" in txt:
+            reject_quantitative_density(txt.replace("\x00", ""), _path=field)
+    elif isinstance(value, str):
+        txt = value
+    else:
+        txt = str(value)
+    if _FORBIDDEN_DISPLAY_LITERAL_RE.search(txt):
+        raise ValueError("Trường văn bản biểu đồ '%s' chứa giá trị không hợp lệ (nan/inf/bool)" % field)
+    reject_quantitative_density(txt, _path=field)
+    return txt
+
+
+def _reject_f06_deep(obj: Any, path: str, depth: int = 0) -> None:
+    """Quét F06 đệ quy trên mọi kiểu dữ liệu biểu đồ (gồm ``memoryview``, ``Path``, custom ``__str__``)."""
+    if depth > 40:
+        raise ValueError("Dữ liệu biểu đồ tại %s lồng quá sâu" % path)
+    if isinstance(obj, _AbcIterator):
+        raise ValueError("Dữ liệu biểu đồ tại %s không chấp nhận iterator/generator" % path)
+    if obj is None or _is_bool_like(obj) or isinstance(obj, numbers.Real):
+        return
+    if isinstance(obj, str):
+        reject_quantitative_density(obj, _path=path)
+        return
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        decoded = bytes(obj).decode("utf-8", errors="replace")
+        reject_quantitative_density(decoded, _path=path)
+        if "\x00" in decoded:
+            reject_quantitative_density(decoded.replace("\x00", ""), _path=path)
+        return
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            k_str = bytes(k).decode("utf-8", errors="replace") if isinstance(k, (bytes, bytearray, memoryview)) else str(k)
+            reject_quantitative_density({k_str: ""}, _path=f"{path}.?")
+            _reject_f06_deep(v, f"{path}.{k_str}", depth + 1)
+        return
+    if _is_concrete_sequence(obj) or isinstance(obj, (set, frozenset)):
+        for idx, item in enumerate(obj):
+            _reject_f06_deep(item, f"{path}[{idx}]", depth + 1)
+        return
+    reject_quantitative_density(str(obj), _path=path)
 
 
 def _eval_threshold_status(
@@ -1338,10 +1425,10 @@ def _make_safety_bar(
     threshold_op: Optional[str] = None,
     threshold_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    val = _chart_finite_float(value)
+    val = _strict_chart_float(value, field=f"{metric}.value", allow_none=True)
     display_val = "UNKNOWN" if val is None else ("%s %s" % (floor_str(val), unit) if unit else floor_str(val))
 
-    thr_val = _chart_finite_float(threshold)
+    thr_val = _strict_chart_float(threshold, field=f"{metric}.threshold", allow_none=True)
     thr_op = str(threshold_op).strip() if threshold_op else (">=" if thr_val is not None else None)
     thr_label = "chưa có ngưỡng"
     status = _eval_threshold_status(val, thr_val, thr_op)
@@ -1390,19 +1477,40 @@ def build_safety_margin_chart_from_items(
 ) -> Dict[str, Any]:
     """Dựng dữ liệu biểu đồ thanh ngang biên độ an toàn K10 từ danh sách mục có cấu trúc.
 
-    Mọi giá trị ``None``/không hữu hạn luôn được biểu diễn là ``UNKNOWN`` (không thay bằng ``0``).
+    ``None`` được biểu diễn là ``UNKNOWN`` (không thay bằng ``0``); ``bool``/``NaN``/``±Inf`` bị từ chối fail-closed.
     """
+    if not _is_concrete_sequence(items):
+        raise ValueError("items của biểu đồ biên độ an toàn phải là danh sách/tuple hợp lệ")
+    title_str = _strict_chart_text(title, field="safety_margin_chart.title") or SAFETY_CHART_TITLE
+    note_str = _strict_chart_text(note, field="safety_margin_chart.note") or ""
+    unit_str = _strict_chart_text(unit, field="safety_margin_chart.unit") or "mm"
     bars: List[Dict[str, Any]] = []
     for idx, raw in enumerate(items):
         if not isinstance(raw, Mapping):
-            continue
-        label = str(raw.get("label") or ("Khoảng cách #%d" % (idx + 1))).strip()
-        metric = str(raw.get("metric") or label)
+            raise ValueError("Mục biểu đồ items[%d] phải là Mapping hợp lệ" % idx)
+        _reject_f06_deep(raw, f"safety_margin_chart.items[{idx}]")
+        raw_lbl = raw.get("label")
+        label = (
+            _strict_chart_text(raw_lbl, field=f"items[{idx}].label")
+            if raw_lbl is not None
+            else ("Khoảng cách #%d" % (idx + 1))
+        )
+        assert label is not None
+        label = label.strip() or ("Khoảng cách #%d" % (idx + 1))
+        raw_metric = raw.get("metric")
+        metric = _strict_chart_text(raw_metric, field=f"items[{idx}].metric") if raw_metric is not None else label
+        assert metric is not None
         raw_val = raw["value_mm"] if "value_mm" in raw else raw.get("value")
         raw_thr = raw["threshold_mm"] if "threshold_mm" in raw else raw.get("threshold")
         raw_op = raw.get("threshold_op") if "threshold_op" in raw else raw.get("op")
         raw_tid = raw.get("threshold_id")
-        item_unit = str(raw.get("unit") or unit)
+        raw_unit = raw.get("unit")
+        item_unit = _strict_chart_text(raw_unit, field=f"items[{idx}].unit") if raw_unit is not None else unit_str
+        assert item_unit is not None
+        if "display_value" in raw and raw["display_value"] is not None:
+            _strict_chart_text(raw["display_value"], field=f"items[{idx}].display_value")
+        if "threshold_label" in raw and raw["threshold_label"] is not None:
+            _strict_chart_text(raw["threshold_label"], field=f"items[{idx}].threshold_label")
         bars.append(
             _make_safety_bar(
                 label=label,
@@ -1410,18 +1518,18 @@ def build_safety_margin_chart_from_items(
                 value=raw_val,
                 unit=item_unit,
                 threshold=raw_thr,
-                threshold_op=str(raw_op) if raw_op is not None else None,
-                threshold_id=str(raw_tid) if raw_tid is not None else None,
+                threshold_op=_strict_chart_text(raw_op, field=f"items[{idx}].threshold_op") if raw_op is not None else None,
+                threshold_id=_strict_chart_text(raw_tid, field=f"items[{idx}].threshold_id") if raw_tid is not None else None,
             )
         )
     chart: Dict[str, Any] = {
         "kind": CHART_KIND_SAFETY_MARGINS,
-        "title": str(title),
-        "unit": str(unit),
-        "note": str(note),
+        "title": title_str,
+        "unit": unit_str,
+        "note": note_str,
         "bars": bars,
     }
-    reject_quantitative_density(chart, _path="safety_margin_chart")
+    _reject_f06_deep(chart, "safety_margin_chart")
     return chart
 
 
@@ -1516,9 +1624,9 @@ def build_safety_margin_chart(
             if family in seen_families:
                 continue
             seen_families.add(family)
-            val = _chart_finite_float(m.get("value_after_budget_mm"))
+            val = _strict_chart_float(m.get("value_after_budget_mm"), field=f"{mtype}.value_after_budget_mm", allow_none=True)
             if val is None:
-                val = _chart_finite_float(m.get("value_mm"))
+                val = _strict_chart_float(m.get("value_mm"), field=f"{mtype}.value_mm", allow_none=True)
             bars.append(
                 _make_safety_bar(
                     label=label_vi,
@@ -1555,13 +1663,13 @@ def build_width_profile_chart(case: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         pts: List[Dict[str, Optional[float]]] = []
         if not isinstance(rows, list):
             return pts
-        for r in rows:
+        for idx, r in enumerate(rows):
             if not isinstance(r, dict):
                 continue
-            d = _chart_finite_float(r.get("depth_mm"))
+            d = _strict_chart_float(r.get("depth_mm"), field=f"{field}[{idx}].depth_mm", allow_none=True)
             if d is None:
                 continue
-            pts.append({"depth_mm": d, "value": _chart_finite_float(r.get(field))})
+            pts.append({"depth_mm": d, "value": _strict_chart_float(r.get(field), field=f"{field}[{idx}].{field}", allow_none=True)})
         pts.sort(key=lambda p: p["depth_mm"] if p["depth_mm"] is not None else 0.0)
         return pts
 
@@ -1617,10 +1725,11 @@ def build_gv_profile_chart(
     """Dựng dữ liệu biểu đồ hồ sơ GV chưa hiệu chuẩn theo độ sâu (tuân thủ nghiêm F06).
 
     Chấp nhận ``ivn.bone_quality.GrayProfile`` hoặc ``Mapping`` có ``depths_mm`` và ``axis_gv``
-    (tùy chọn ``ring_mean_gv``). Mọi chuỗi chứa HU/Hounsfield/Misch/D1..D4 bị từ chối fail-closed.
+    (tùy chọn ``ring_mean_gv``). Từ chối fail-closed mọi ``NaN``/``±Inf``/``bool`` và mọi chuỗi
+    HU/Hounsfield/Misch/D1..D4 (kể cả ``memoryview``/``Path``/custom ``__str__``).
     """
     if isinstance(profile, Mapping):
-        reject_quantitative_density(profile, _path="gv_profile")
+        _reject_f06_deep(profile, "gv_profile")
         depths_raw = profile.get("depths_mm")
         axis_raw = profile.get("axis_gv") if "axis_gv" in profile else profile.get("values")
         ring_raw = profile.get("ring_mean_gv")
@@ -1629,19 +1738,18 @@ def build_gv_profile_chart(
         axis_raw = getattr(profile, "axis_gv", None)
         ring_raw = getattr(profile, "ring_mean_gv", None)
 
-    if not isinstance(depths_raw, Sequence) or isinstance(depths_raw, (str, bytes)):
+    if not _is_concrete_sequence(depths_raw):
         raise ValueError("Hồ sơ GV cần dãy depths_mm hợp lệ")
-    if not isinstance(axis_raw, Sequence) or isinstance(axis_raw, (str, bytes)):
+    if not _is_concrete_sequence(axis_raw):
         raise ValueError("Hồ sơ GV cần dãy axis_gv hợp lệ")
     if len(depths_raw) != len(axis_raw) or not depths_raw:
         raise ValueError("Độ dài depths_mm và axis_gv phải khớp nhau và khác rỗng")
 
     axis_pts: List[Dict[str, Optional[float]]] = []
-    for d_raw, v_raw in zip(depths_raw, axis_raw):
-        d = _chart_finite_float(d_raw)
-        if d is None:
-            continue
-        axis_pts.append({"depth_mm": d, "value": _chart_finite_float(v_raw)})
+    for idx, (d_raw, v_raw) in enumerate(zip(depths_raw, axis_raw)):
+        d = _strict_chart_float(d_raw, field=f"depths_mm[{idx}]", allow_none=False)
+        v = _strict_chart_float(v_raw, field=f"axis_gv[{idx}]", allow_none=True)
+        axis_pts.append({"depth_mm": d, "value": v})
     axis_pts.sort(key=lambda p: p["depth_mm"] if p["depth_mm"] is not None else 0.0)
 
     series: List[Dict[str, Any]] = [
@@ -1653,16 +1761,15 @@ def build_gv_profile_chart(
         }
     ]
     if ring_raw is not None:
-        if not isinstance(ring_raw, Sequence) or isinstance(ring_raw, (str, bytes)):
+        if not _is_concrete_sequence(ring_raw):
             raise ValueError("ring_mean_gv phải là dãy số hợp lệ hoặc None")
         if len(ring_raw) != len(depths_raw):
             raise ValueError("Độ dài ring_mean_gv phải khớp depths_mm")
         ring_pts: List[Dict[str, Optional[float]]] = []
-        for d_raw, v_raw in zip(depths_raw, ring_raw):
-            d = _chart_finite_float(d_raw)
-            if d is None:
-                continue
-            ring_pts.append({"depth_mm": d, "value": _chart_finite_float(v_raw)})
+        for idx, (d_raw, v_raw) in enumerate(zip(depths_raw, ring_raw)):
+            d = _strict_chart_float(d_raw, field=f"depths_mm[{idx}]", allow_none=False)
+            v = _strict_chart_float(v_raw, field=f"ring_mean_gv[{idx}]", allow_none=True)
+            ring_pts.append({"depth_mm": d, "value": v})
         ring_pts.sort(key=lambda p: p["depth_mm"] if p["depth_mm"] is not None else 0.0)
         if ring_pts:
             series.append({
@@ -1672,10 +1779,10 @@ def build_gv_profile_chart(
                 "points": ring_pts,
             })
 
-    final_title = str(title)
+    final_title = _strict_chart_text(title, field="gv_profile_chart.title") or GV_PROFILE_CHART_TITLE
     if "GV chưa hiệu chuẩn" not in final_title:
         final_title = f"{final_title} (GV chưa hiệu chuẩn)"
-    final_note = GV_PROFILE_CHART_NOTE if note is None else str(note)
+    final_note = GV_PROFILE_CHART_NOTE if note is None else (_strict_chart_text(note, field="gv_profile_chart.note") or "")
     if "GV chưa hiệu chuẩn" not in final_note:
         final_note = f"{GRAY_VALUE_LABEL} — {final_note}"
 
@@ -1690,7 +1797,7 @@ def build_gv_profile_chart(
         "note": final_note,
         "series": series,
     }
-    reject_quantitative_density(chart, _path="gv_profile_chart")
+    _reject_f06_deep(chart, "gv_profile_chart")
     return chart
 
 

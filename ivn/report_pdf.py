@@ -45,7 +45,7 @@ import tempfile
 import textwrap
 import unicodedata
 import zlib
-from collections.abc import Sequence as _AbcSequence
+from collections.abc import Iterable as _AbcIterable, Iterator as _AbcIterator, Sequence as _AbcSequence
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -375,11 +375,11 @@ def _build_bone_quality_section(
     if include_charts and gray_profile is not None:
         try:
             charts.append(build_gv_profile_chart(gray_profile))
-        except BoneQualityError as exc:
+        except BoneQualityError:
             raise ReportPDFError(
                 "Từ chối biểu đồ hồ sơ GV chưa hiệu chuẩn: vi phạm hợp đồng F06 "
                 "(cấm HU/Hounsfield/Misch/D1–D4)."
-            ) from exc
+            ) from None
         except (ValueError, TypeError) as exc:
             raise ReportPDFError(f"Hồ sơ GV chưa hiệu chuẩn không hợp lệ: {exc}") from exc
     return {
@@ -816,13 +816,52 @@ def _non_str_section_leaf_phi_kind(obj: Any, path: str) -> str | None:
     return _phi_value_kind(rendered)
 
 
-def _coerce_pdf_text(value: Any, *, path: str = "sections") -> str:
+_FORBIDDEN_DISPLAY_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_bool_like(value: Any) -> bool:
+    return isinstance(value, bool) or type(value).__name__ == "bool_"
+
+
+def _is_concrete_sequence(value: Any) -> bool:
+    return isinstance(value, _AbcSequence) and not isinstance(value, (str, bytes, bytearray, memoryview))
+
+
+def _assert_no_f06_text(text: str, *, path: str) -> None:
+    try:
+        reject_quantitative_density(text, _path=path)
+    except BoneQualityError:
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo: biểu đồ vi phạm hợp đồng F06 "
+            "(chứa thuật ngữ HU/Hounsfield/Misch/D1–D4 hoặc khóa mật độ định lượng bị cấm)."
+        ) from None
+
+
+def _coerce_pdf_text(value: Any, *, path: str = "sections", check_f06: bool = False) -> str:
     """Chuẩn hóa lá bất kỳ của ``sections``/``case_id`` sang ``str`` an toàn trước khi vẽ PDF."""
     if isinstance(value, str):
+        if check_f06:
+            _assert_no_f06_text(value, path=path)
         return value
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return bytes(value).decode("utf-8", errors="replace")
-    if value is None or isinstance(value, (bool, int, float, numbers.Number)):
+        rendered = bytes(value).decode("utf-8", errors="replace")
+        kind = _phi_value_kind(rendered)
+        if kind is None and "\x00" in rendered:
+            kind = _phi_value_kind(rendered.replace("\x00", ""))
+        if kind is not None:
+            raise ReportPDFError(
+                f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                "giá trị đã bị chặn và không được in ra PDF."
+            )
+        if check_f06:
+            _assert_no_f06_text(rendered, path=path)
+            if "\x00" in rendered:
+                _assert_no_f06_text(rendered.replace("\x00", ""), path=path)
+        return rendered
+    if value is None or _is_bool_like(value) or isinstance(value, (int, float, numbers.Number)):
         return str(value)
     try:
         rendered = str(value)
@@ -836,6 +875,8 @@ def _coerce_pdf_text(value: Any, *, path: str = "sections") -> str:
             f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
             "giá trị đã bị chặn và không được in ra PDF."
         )
+    if check_f06:
+        _assert_no_f06_text(rendered, path=path)
     return rendered
 
 
@@ -849,6 +890,10 @@ def _scan_phi_obj(
     """Quét đệ quy mọi chuỗi (giá trị và khóa) trong dict/list/tuple; raise ``ReportPDFError`` không echo."""
     if depth > _PHI_MAX_DEPTH:
         raise ReportPDFError(f"Từ chối xuất báo cáo: {path} lồng quá sâu để quét PHI an toàn.")
+    if scan_non_str_leaves and isinstance(obj, _AbcIterator):
+        raise ReportPDFError(
+            f"Từ chối xuất báo cáo: {path} chứa iterator/generator không thể quét PHI an toàn."
+        )
     if isinstance(obj, str):
         kind = _phi_value_kind(obj)
         if kind is not None:
@@ -875,9 +920,7 @@ def _scan_phi_obj(
                 scan_non_str_leaves=scan_non_str_leaves,
             )
     elif isinstance(obj, (list, tuple, set, frozenset)) or (
-        scan_non_str_leaves
-        and isinstance(obj, _AbcSequence)
-        and not isinstance(obj, (str, bytes, bytearray, memoryview))
+        scan_non_str_leaves and _is_concrete_sequence(obj)
     ):
         for idx, val in enumerate(obj):
             _scan_phi_obj(
@@ -886,6 +929,10 @@ def _scan_phi_obj(
                 depth + 1,
                 scan_non_str_leaves=scan_non_str_leaves,
             )
+    elif scan_non_str_leaves and isinstance(obj, _AbcIterable) and not isinstance(obj, (bytes, bytearray, memoryview)):
+        raise ReportPDFError(
+            f"Từ chối xuất báo cáo: {path} chứa iterable phi-Sequence không thể quét PHI an toàn."
+        )
     elif scan_non_str_leaves:
         kind = _non_str_section_leaf_phi_kind(obj, path)
         if kind is not None:
@@ -905,32 +952,133 @@ def _reject_phi_values(case_data: Any) -> None:
         _scan_phi_obj(case_data, "$")
 
 
+def _normalize_sections_input(sections: Any) -> tuple[Mapping[str, Any], ...]:
+    """Xác thực ``sections`` là ``Sequence`` hữu hình (loại chuỗi/bytes/iterator) và đóng băng thành ``tuple``."""
+    if not _is_concrete_sequence(sections):
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo: sections phải là danh sách/tuple mục hợp lệ "
+            "(không nhận chuỗi, bytes hoặc iterator/generator)."
+        )
+    frozen = tuple(sections)
+    for s_idx, sec in enumerate(frozen):
+        if not isinstance(sec, Mapping):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: sections[{s_idx}] phải là dict/Mapping hợp lệ.")
+        for list_key in ("notes", "items", "tables", "charts"):
+            sub = sec.get(list_key)
+            if sub is not None and not _is_concrete_sequence(sub):
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: sections[{s_idx}].{list_key} phải là danh sách/tuple hợp lệ."
+                )
+    return frozen
+
+
 def _reject_phi_in_sections(sections: Any, case_id: Any) -> None:
     """Cổng xuất PDF (kể cả Slicer ``render_sections_pdf``): quét ``sections`` + ``case_id``."""
+    if not _is_concrete_sequence(sections):
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo: sections phải là danh sách/tuple mục hợp lệ "
+            "(không nhận chuỗi, bytes hoặc iterator/generator)."
+        )
     _scan_phi_obj(case_id, "case_id", scan_non_str_leaves=True)
     _scan_phi_obj(sections, "sections", scan_non_str_leaves=True)
 
 
-def _reject_f06_in_charts(sections: Any) -> None:
-    """Fail closed nếu bất kỳ biểu đồ nào trong ``sections`` chứa thuật ngữ/khóa F06 bị cấm."""
-    if not isinstance(sections, (list, tuple)):
+def _scan_f06_chart_obj(obj: Any, path: str, depth: int = 0) -> None:
+    """Quét F06 đệ quy trên mọi kiểu lá biểu đồ (gồm ``memoryview``, ``Path``, custom ``__str__``)."""
+    if depth > _PHI_MAX_DEPTH:
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} lồng quá sâu để kiểm định F06 an toàn.")
+    if isinstance(obj, _AbcIterator):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa iterator/generator không hợp lệ.")
+    if obj is None or _is_bool_like(obj) or isinstance(obj, numbers.Real):
         return
-    for s_idx, section in enumerate(sections):
-        if not isinstance(section, Mapping):
-            continue
-        charts = section.get("charts")
-        if not charts:
-            continue
-        if not isinstance(charts, (list, tuple)):
-            raise ReportPDFError(f"sections[{s_idx}].charts phải là danh sách biểu đồ hợp lệ.")
-        for c_idx, chart in enumerate(charts):
+    if isinstance(obj, str):
+        _assert_no_f06_text(obj, path=path)
+        return
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        _coerce_pdf_text(obj, path=path, check_f06=True)
+        return
+    if isinstance(obj, Mapping):
+        for key, val in obj.items():
+            k_str = _coerce_pdf_text(key, path=f"{path}.?", check_f06=True)
             try:
-                reject_quantitative_density(chart, _path=f"sections[{s_idx}].charts[{c_idx}]")
-            except BoneQualityError as exc:
+                reject_quantitative_density({k_str: ""}, _path=f"{path}.?")
+            except BoneQualityError:
                 raise ReportPDFError(
                     "Từ chối xuất báo cáo: biểu đồ vi phạm hợp đồng F06 "
                     "(chứa thuật ngữ HU/Hounsfield/Misch/D1–D4 hoặc khóa mật độ định lượng bị cấm)."
-                ) from exc
+                ) from None
+            _scan_f06_chart_obj(val, f"{path}.{_safe_phi_path_key(key)}", depth + 1)
+        return
+    if isinstance(obj, (list, tuple, set, frozenset)) or _is_concrete_sequence(obj):
+        for idx, item in enumerate(obj):
+            _scan_f06_chart_obj(item, f"{path}[{idx}]", depth + 1)
+        return
+    if isinstance(obj, _AbcIterable):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa iterable phi-Sequence không hợp lệ.")
+    _coerce_pdf_text(obj, path=path, check_f06=True)
+
+
+def _validate_chart_text_field(
+    value: Any,
+    *,
+    path: str,
+    default: str = "",
+    strict_display: bool = False,
+) -> str:
+    """Xác thực trường văn bản biểu đồ: từ chối ``bool``/``NaN``/``±Inf`` và luôn kiểm PHI + F06."""
+    if value is None:
+        return default
+    if _is_bool_like(value):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} không chấp nhận giá trị bool.")
+    if isinstance(value, numbers.Real):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi văn bản hợp lệ (không nhận số/NaN/Inf).")
+    if strict_display and not isinstance(value, str):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} phải là chuỗi str hợp lệ.")
+    rendered = _coerce_pdf_text(value, path=path, check_f06=True)
+    if strict_display and _FORBIDDEN_DISPLAY_LITERAL_RE.search(rendered):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} chứa nhãn hiển thị không hợp lệ (nan/inf/bool).")
+    return unicodedata.normalize("NFC", rendered).strip()
+
+
+def _validate_chart_payload(chart: Mapping[str, Any], *, path: str) -> None:
+    """Kiểm định cấu trúc, kiểu số hữu hạn và trường hiển thị của biểu đồ trước khi vẽ."""
+    kind = _validate_chart_text_field(chart.get("kind"), path=f"{path}.kind").lower()
+    _validate_chart_text_field(chart.get("title"), path=f"{path}.title")
+    _validate_chart_text_field(chart.get("note"), path=f"{path}.note")
+    if "unit" in chart and chart["unit"] is not None:
+        _validate_chart_text_field(chart["unit"], path=f"{path}.unit")
+    if "x_label" in chart and chart["x_label"] is not None:
+        _validate_chart_text_field(chart["x_label"], path=f"{path}.x_label")
+    if "y_label" in chart and chart["y_label"] is not None:
+        _validate_chart_text_field(chart["y_label"], path=f"{path}.y_label")
+    if "profile_type" in chart and chart["profile_type"] is not None:
+        _validate_chart_text_field(chart["profile_type"], path=f"{path}.profile_type")
+    if kind == CHART_KIND_SAFETY_MARGINS:
+        _normalize_safety_bars(chart)
+    elif kind == CHART_KIND_DEPTH_PROFILE:
+        _normalize_depth_series(chart)
+
+
+def _reject_f06_in_charts(sections: Any) -> None:
+    """Fail closed nếu bất kỳ biểu đồ nào trong ``sections`` vi phạm F06 hoặc chứa NaN/Inf/bool."""
+    if not _is_concrete_sequence(sections):
+        raise ReportPDFError(
+            "Từ chối xuất báo cáo: sections phải là danh sách/tuple mục hợp lệ để kiểm định biểu đồ."
+        )
+    for s_idx, section in enumerate(sections):
+        if not isinstance(section, Mapping):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: sections[{s_idx}] phải là dict/Mapping hợp lệ.")
+        charts = section.get("charts")
+        if charts is None:
+            continue
+        if not _is_concrete_sequence(charts):
+            raise ReportPDFError(f"sections[{s_idx}].charts phải là danh sách biểu đồ hợp lệ.")
+        for c_idx, chart in enumerate(charts):
+            if not isinstance(chart, Mapping):
+                raise ReportPDFError(f"sections[{s_idx}].charts[{c_idx}] phải là dict/Mapping hợp lệ.")
+            cpath = f"sections[{s_idx}].charts[{c_idx}]"
+            _scan_f06_chart_obj(chart, cpath)
+            _validate_chart_payload(chart, path=cpath)
 
 
 def build_report_sections(
@@ -1225,13 +1373,19 @@ def _fit_line_fontsize(
     return max(min_fontsize, round(base_fontsize * (avail_pt / needed_pt), 2))
 
 
-def _chart_safe_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool) or type(value).__name__ == "bool_":
-        return None
+def _strict_pdf_chart_float(value: Any, *, path: str, allow_none: bool) -> float | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ReportPDFError(f"Từ chối xuất báo cáo: trường số biểu đồ {path} không được là None.")
+    if _is_bool_like(value):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: trường số biểu đồ {path} không chấp nhận giá trị bool.")
     if not isinstance(value, numbers.Real):
-        return None
+        raise ReportPDFError(f"Từ chối xuất báo cáo: trường số biểu đồ {path} phải là số thực hữu hạn.")
     val = float(value)
-    return val if math.isfinite(val) else None
+    if not math.isfinite(val):
+        raise ReportPDFError(f"Từ chối xuất báo cáo: trường số biểu đồ {path} chứa giá trị không hữu hạn (NaN/Inf).")
+    return val
 
 
 def _chart_num_text(val: float) -> str:
@@ -1287,35 +1441,51 @@ def _clip_single_line(text: str, max_chars: int) -> str:
 
 
 def _normalize_safety_bars(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
-    unit = _coerce_pdf_text(chart.get("unit") or "mm").strip()
+    unit = _validate_chart_text_field(chart.get("unit"), path="chart.unit", default="mm") or "mm"
     raw_bars = chart.get("bars")
-    if not isinstance(raw_bars, (list, tuple)):
+    if raw_bars is None:
         return []
+    if not _is_concrete_sequence(raw_bars):
+        raise ReportPDFError("Từ chối xuất báo cáo: chart.bars phải là danh sách/tuple hợp lệ.")
     out: list[dict[str, Any]] = []
     for idx, raw in enumerate(raw_bars):
         if not isinstance(raw, Mapping):
-            continue
-        label = unicodedata.normalize("NFC", _coerce_pdf_text(raw.get("label") or f"Mục #{idx + 1}")).strip()
+            raise ReportPDFError(f"Từ chối xuất báo cáo: chart.bars[{idx}] phải là dict/Mapping hợp lệ.")
+        label = _validate_chart_text_field(
+            raw.get("label"), path=f"chart.bars[{idx}].label", default=f"Mục #{idx + 1}"
+        ) or f"Mục #{idx + 1}"
         val_raw = raw["value"] if "value" in raw else raw.get("value_mm")
-        val = _chart_safe_float(val_raw)
+        val = _strict_pdf_chart_float(val_raw, path=f"chart.bars[{idx}].value", allow_none=True)
         thr_raw = raw["threshold"] if "threshold" in raw else raw.get("threshold_mm")
-        thr = _chart_safe_float(thr_raw)
-        thr_op = _coerce_pdf_text(raw.get("threshold_op") or (">=" if thr is not None else "")).strip()
-        if raw.get("display_value") is not None and str(raw.get("display_value")).strip():
-            disp = unicodedata.normalize("NFC", _coerce_pdf_text(raw["display_value"])).strip()
+        thr = _strict_pdf_chart_float(thr_raw, path=f"chart.bars[{idx}].threshold", allow_none=True)
+        thr_op = _validate_chart_text_field(
+            raw.get("threshold_op"),
+            path=f"chart.bars[{idx}].threshold_op",
+            default=(">=" if thr is not None else ""),
+        )
+        raw_disp = raw.get("display_value")
+        if raw_disp is not None:
+            disp_checked = _validate_chart_text_field(
+                raw_disp, path=f"chart.bars[{idx}].display_value", strict_display=True
+            )
+            disp = disp_checked or ("UNKNOWN" if val is None else (f"{_floor_str(val)} {unit}" if unit else _floor_str(val)))
         elif val is None:
             disp = "UNKNOWN"
         else:
             f_str = _floor_str(val)
             disp = f"{f_str} {unit}" if unit else f_str
-        if raw.get("threshold_label") is not None and str(raw.get("threshold_label")).strip():
-            thr_lbl = unicodedata.normalize("NFC", _coerce_pdf_text(raw["threshold_label"])).strip()
+        raw_thr_lbl = raw.get("threshold_label")
+        if raw_thr_lbl is not None:
+            thr_lbl_checked = _validate_chart_text_field(
+                raw_thr_lbl, path=f"chart.bars[{idx}].threshold_label", strict_display=True
+            )
+            thr_lbl = thr_lbl_checked or (f"ngưỡng {thr_op or '>='} {_chart_num_text(thr)} {unit}".strip() if thr is not None else "chưa có ngưỡng")
         elif thr is not None:
             thr_num = _chart_num_text(thr)
             thr_lbl = f"ngưỡng {thr_op or '>='} {thr_num} {unit}".strip()
         else:
             thr_lbl = "chưa có ngưỡng"
-        status = _coerce_pdf_text(raw.get("status") or "").strip().upper()
+        status = _validate_chart_text_field(raw.get("status"), path=f"chart.bars[{idx}].status").upper()
         if status not in ("WITHIN_THRESHOLD", "VIOLATION", "NO_THRESHOLD", "UNKNOWN"):
             if val is None:
                 status = "UNKNOWN"
@@ -1338,30 +1508,44 @@ def _normalize_safety_bars(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def _normalize_depth_series(chart: Mapping[str, Any]) -> list[dict[str, Any]]:
     raw_series = chart.get("series")
-    if not isinstance(raw_series, (list, tuple)):
+    if raw_series is None:
         return []
+    if not _is_concrete_sequence(raw_series):
+        raise ReportPDFError("Từ chối xuất báo cáo: chart.series phải là danh sách/tuple hợp lệ.")
     palette = ("#0284C7", "#0F766E", "#D97706", "#7C3AED")
     out: list[dict[str, Any]] = []
     for idx, raw in enumerate(raw_series):
         if not isinstance(raw, Mapping):
-            continue
-        name = unicodedata.normalize("NFC", _coerce_pdf_text(raw.get("name") or f"Chuỗi #{idx + 1}")).strip()
-        style = _coerce_pdf_text(raw.get("style") or "solid").strip().lower()
-        color = _coerce_pdf_text(raw.get("color") or palette[idx % len(palette)]).strip()
+            raise ReportPDFError(f"Từ chối xuất báo cáo: chart.series[{idx}] phải là dict/Mapping hợp lệ.")
+        name = _validate_chart_text_field(
+            raw.get("name"), path=f"chart.series[{idx}].name", default=f"Chuỗi #{idx + 1}"
+        ) or f"Chuỗi #{idx + 1}"
+        style = _validate_chart_text_field(
+            raw.get("style"), path=f"chart.series[{idx}].style", default="solid"
+        ).lower() or "solid"
+        color = _validate_chart_text_field(
+            raw.get("color"), path=f"chart.series[{idx}].color", default=palette[idx % len(palette)]
+        ) or palette[idx % len(palette)]
         pts_raw = raw.get("points")
+        if pts_raw is None:
+            pts_raw = ()
+        elif not _is_concrete_sequence(pts_raw):
+            raise ReportPDFError(f"Từ chối xuất báo cáo: chart.series[{idx}].points phải là danh sách/tuple hợp lệ.")
         pts: list[tuple[float, float | None]] = []
-        if isinstance(pts_raw, (list, tuple)):
-            for p in pts_raw:
-                if isinstance(p, Mapping):
-                    d = _chart_safe_float(p.get("depth_mm") if "depth_mm" in p else p.get("x"))
-                    v = _chart_safe_float(p.get("value") if "value" in p else p.get("y"))
-                elif isinstance(p, (list, tuple)) and len(p) >= 2:
-                    d = _chart_safe_float(p[0])
-                    v = _chart_safe_float(p[1])
-                else:
-                    continue
-                if d is not None:
-                    pts.append((d, v))
+        for p_idx, p in enumerate(pts_raw):
+            if isinstance(p, Mapping):
+                d_raw = p.get("depth_mm") if "depth_mm" in p else p.get("x")
+                v_raw = p.get("value") if "value" in p else p.get("y")
+            elif _is_concrete_sequence(p) and len(p) >= 2:
+                d_raw, v_raw = p[0], p[1]
+            else:
+                raise ReportPDFError(
+                    f"Từ chối xuất báo cáo: điểm chart.series[{idx}].points[{p_idx}] không hợp lệ."
+                )
+            d = _strict_pdf_chart_float(d_raw, path=f"chart.series[{idx}].points[{p_idx}].depth_mm", allow_none=False)
+            assert d is not None
+            v = _strict_pdf_chart_float(v_raw, path=f"chart.series[{idx}].points[{p_idx}].value", allow_none=True)
+            pts.append((d, v))
         pts.sort(key=lambda item: item[0])
         out.append({"name": name, "style": style, "color": color, "points": pts})
     return out
@@ -1654,20 +1838,20 @@ class _PDFPageBuilder:
     def draw_chart(self, chart: Mapping[str, Any]) -> None:
         if not isinstance(chart, Mapping):
             return
-        kind = _coerce_pdf_text(chart.get("kind") or "").strip().lower()
+        kind = _validate_chart_text_field(chart.get("kind"), path="chart.kind").lower()
         if kind == CHART_KIND_SAFETY_MARGINS:
             self._draw_safety_margins_chart(chart)
         elif kind == CHART_KIND_DEPTH_PROFILE:
             self._draw_depth_profile_chart(chart)
         else:
-            title = unicodedata.normalize("NFC", _coerce_pdf_text(chart.get("title") or ""))
-            note = unicodedata.normalize("NFC", _coerce_pdf_text(chart.get("note") or ""))
+            title = _validate_chart_text_field(chart.get("title"), path="chart.title")
+            note = _validate_chart_text_field(chart.get("note"), path="chart.note")
             if title:
                 self.draw_note_box(f"{title}: {note}" if note else title)
 
     def _draw_safety_margins_chart(self, chart: Mapping[str, Any]) -> None:
-        title = unicodedata.normalize("NFC", _coerce_pdf_text(chart.get("title") or "Biểu đồ biên độ an toàn K10"))
-        note = unicodedata.normalize("NFC", _coerce_pdf_text(chart.get("note") or ""))
+        title = _validate_chart_text_field(chart.get("title"), path="chart.title", default="Biểu đồ biên độ an toàn K10") or "Biểu đồ biên độ an toàn K10"
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
         all_bars = _normalize_safety_bars(chart)
         if not all_bars:
             box_h = 0.072
@@ -1857,11 +2041,11 @@ class _PDFPageBuilder:
             self.y = y_bot - 0.010
 
     def _draw_depth_profile_chart(self, chart: Mapping[str, Any]) -> None:
-        title = unicodedata.normalize("NFC", _coerce_pdf_text(chart.get("title") or "Biểu đồ theo độ sâu"))
-        note = unicodedata.normalize("NFC", _coerce_pdf_text(chart.get("note") or ""))
-        x_label = unicodedata.normalize("NFC", _coerce_pdf_text(chart.get("x_label") or "Độ sâu dọc trục (mm)"))
-        y_label = unicodedata.normalize("NFC", _coerce_pdf_text(chart.get("y_label") or "Giá trị"))
-        profile_type = _coerce_pdf_text(chart.get("profile_type") or "").strip().lower()
+        title = _validate_chart_text_field(chart.get("title"), path="chart.title", default="Biểu đồ theo độ sâu") or "Biểu đồ theo độ sâu"
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
+        x_label = _validate_chart_text_field(chart.get("x_label"), path="chart.x_label", default="Độ sâu dọc trục (mm)") or "Độ sâu dọc trục (mm)"
+        y_label = _validate_chart_text_field(chart.get("y_label"), path="chart.y_label", default="Giá trị") or "Giá trị"
+        profile_type = _validate_chart_text_field(chart.get("profile_type"), path="chart.profile_type").lower()
         series_list = _normalize_depth_series(chart)
 
         note_lines = _wrap_to_em_budget(note, target_em=102.0, max_em=115.0) if note else []
@@ -2271,8 +2455,9 @@ def _render_sections_pdf_pure_python(
     vector diacritic overlays for non-WinAnsi Vietnamese characters so visual rendering and
     ``/ToUnicode`` text extraction match strictly within A4 page bounds.
     """
-    _reject_phi_in_sections(sections, case_id)
-    _reject_f06_in_charts(sections)
+    sections_seq = _normalize_sections_input(sections)
+    _reject_phi_in_sections(sections_seq, case_id)
+    _reject_f06_in_charts(sections_seq)
     case_id = _coerce_pdf_text(case_id, path="case_id")
     page_w = 595.28
     page_h = 841.89
@@ -2339,9 +2524,9 @@ def _render_sections_pdf_pure_python(
         nonlocal y
         if not isinstance(chart, Mapping):
             return
-        kind = _coerce_pdf_text(chart.get("kind") or "").strip().lower()
-        title = _coerce_pdf_text(chart.get("title") or "")
-        note = _coerce_pdf_text(chart.get("note") or "")
+        kind = _validate_chart_text_field(chart.get("kind"), path="chart.kind").lower()
+        title = _validate_chart_text_field(chart.get("title"), path="chart.title")
+        note = _validate_chart_text_field(chart.get("note"), path="chart.note")
 
         if kind == CHART_KIND_SAFETY_MARGINS:
             all_bars = _normalize_safety_bars(chart)
@@ -2461,9 +2646,9 @@ def _render_sections_pdf_pure_python(
             return
 
         if kind == CHART_KIND_DEPTH_PROFILE:
-            x_label = _coerce_pdf_text(chart.get("x_label") or "Độ sâu dọc trục (mm)")
-            y_label = _coerce_pdf_text(chart.get("y_label") or "Giá trị")
-            profile_type = _coerce_pdf_text(chart.get("profile_type") or "").strip().lower()
+            x_label = _validate_chart_text_field(chart.get("x_label"), path="chart.x_label", default="Độ sâu dọc trục (mm)") or "Độ sâu dọc trục (mm)"
+            y_label = _validate_chart_text_field(chart.get("y_label"), path="chart.y_label", default="Giá trị") or "Giá trị"
+            profile_type = _validate_chart_text_field(chart.get("profile_type"), path="chart.profile_type").lower()
             series_list = _normalize_depth_series(chart)
             note_lines = _fit_lines(note, 6.8) if note else []
             header_h = 20.0 + len(note_lines) * 10.0 + 16.0
@@ -2611,7 +2796,7 @@ def _render_sections_pdf_pure_python(
             _emit_line(ln, is_bold, size)
     _emit_line("", False, 6.0)
 
-    for section in sections:
+    for section in sections_seq:
         for ln in _fit_lines(_coerce_pdf_text(section["title"]), 9.5):
             _emit_line(ln, True, 9.5)
         for note in section.get("notes", ()):
@@ -3129,15 +3314,16 @@ def render_sections_pdf(
     if target.exists() and target.is_dir():
         raise ReportPDFError("Đường dẫn đích là thư mục, không phải tệp PDF.")
 
-    # Cổng xuất sản xuất của Slicer: quét PHI + F06 trên sections + case_id (kể cả charts & lá phi-str) trước khi tạo tệp tạm.
-    _reject_phi_in_sections(sections, case_id)
-    _reject_f06_in_charts(sections)
+    # Cổng xuất sản xuất của Slicer: chuẩn hóa sections thành tuple cố định rồi quét PHI + F06 (kể cả charts & lá phi-str) trước khi tạo tệp tạm.
+    sections_seq = _normalize_sections_input(sections)
+    _reject_phi_in_sections(sections_seq, case_id)
+    _reject_f06_in_charts(sections_seq)
     case_id = _coerce_pdf_text(case_id, path="case_id")
     try:
         matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
     except ReportPDFError:
         if allow_fallback:
-            return _render_sections_pdf_pure_python(sections, case_id, target)
+            return _render_sections_pdf_pure_python(sections_seq, case_id, target)
         raise
 
     font_regular, font_bold = _resolve_bundled_dejavu_fonts()
@@ -3149,7 +3335,7 @@ def render_sections_pdf(
         rectangle_cls=Rectangle,
     )
 
-    for section in sections:
+    for section in sections_seq:
         builder.draw_section_header(_coerce_pdf_text(section["title"]))
         for note in section.get("notes", ()):
             builder.draw_note_box(_coerce_pdf_text(note))
