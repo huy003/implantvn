@@ -55,6 +55,7 @@ __all__ = [
     "DrillKeyQCError",
     "ALLOWED_FAILURE_REASONS",
     "FAILURE_REASON_ORDER",
+    "ALLOWED_ADJACENT_MESH_SCOPES",
     "GuidedHandpieceStackSpec",
     "MouthOpeningClearanceThresholds",
     "GuidedMouthOpeningAndKeyQC",
@@ -77,6 +78,16 @@ FAILURE_REASON_ORDER: Tuple[str, ...] = (
 )
 
 ALLOWED_FAILURE_REASONS: FrozenSet[str] = frozenset(FAILURE_REASON_ORDER)
+
+ALLOWED_ADJACENT_MESH_SCOPES: FrozenSet[str] = frozenset(
+    {
+        "not_evaluated",
+        "invalid_topology",
+        "closed_solid",
+        "open_surface_only",
+        "mixed_closed_and_open",
+    }
+)
 
 # Numerical / overflow safety bounds (NOT clinical thresholds).
 _MAX_GEOM_MAG_MM = 1_000_000.0
@@ -477,6 +488,9 @@ class GuidedMouthOpeningAndKeyQC:
     review_mode: str = "draft_ai"
     requires_doctor_confirmation: bool = True
     phi_free: bool = True
+    drill_key_solid_overlap: bool = False
+    handpiece_solid_overlap: bool = False
+    adjacent_mesh_scope: str = "not_evaluated"
 
     def __post_init__(self) -> None:
         _ORIG_VALIDATE_QC_FN(self)
@@ -498,6 +512,9 @@ class GuidedMouthOpeningAndKeyQC:
             "opening_margin_mm": raw["opening_margin_mm"],
             "drill_key_min_clearance_mm": raw["drill_key_min_clearance_mm"],
             "handpiece_min_clearance_mm": raw["handpiece_min_clearance_mm"],
+            "drill_key_solid_overlap": raw["drill_key_solid_overlap"],
+            "handpiece_solid_overlap": raw["handpiece_solid_overlap"],
+            "adjacent_mesh_scope": raw["adjacent_mesh_scope"],
             "key_insertion_tilt_deg": raw["key_insertion_tilt_deg"],
             "adjacent_mesh_evaluated": raw["adjacent_mesh_evaluated"],
             "mesh_topology_valid": raw["mesh_topology_valid"],
@@ -547,12 +564,18 @@ def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
     for bfield in (
         "adjacent_mesh_evaluated",
         "mesh_topology_valid",
+        "drill_key_solid_overlap",
+        "handpiece_solid_overlap",
         "passed",
         "requires_doctor_confirmation",
         "phi_free",
     ):
         if type(raw[bfield]) is not bool:
             raise DrillKeyQCError(f"{bfield}: INVALID_BOOL_TYPE")
+
+    mesh_scope = raw["adjacent_mesh_scope"]
+    if type(mesh_scope) is not str or mesh_scope not in ALLOWED_ADJACENT_MESH_SCOPES:
+        raise DrillKeyQCError("adjacent_mesh_scope: INVALID_MESH_SCOPE")
 
     if raw["requires_doctor_confirmation"] is not True:
         raise DrillKeyQCError("requires_doctor_confirmation: MUST_BE_TRUE")
@@ -604,18 +627,35 @@ def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
 
     adj_eval = bool(raw["adjacent_mesh_evaluated"])
     topo_ok = bool(raw["mesh_topology_valid"])
+    key_ov = bool(raw["drill_key_solid_overlap"])
+    hp_ov = bool(raw["handpiece_solid_overlap"])
     key_clr_raw = raw["drill_key_min_clearance_mm"]
     hp_clr_raw = raw["handpiece_min_clearance_mm"]
 
     key_clr: Optional[float] = None
     hp_clr: Optional[float] = None
     if not adj_eval:
-        if not topo_ok or key_clr_raw is not None or hp_clr_raw is not None:
+        if (
+            not topo_ok
+            or key_clr_raw is not None
+            or hp_clr_raw is not None
+            or key_ov
+            or hp_ov
+            or mesh_scope != "not_evaluated"
+        ):
             raise DrillKeyQCError("qc: UNEVALUATED_MESH_FIELDS_INCONSISTENT")
     elif not topo_ok:
-        if key_clr_raw is not None or hp_clr_raw is not None:
+        if (
+            key_clr_raw is not None
+            or hp_clr_raw is not None
+            or key_ov
+            or hp_ov
+            or mesh_scope != "invalid_topology"
+        ):
             raise DrillKeyQCError("qc: INVALID_TOPOLOGY_MUST_NOT_HAVE_CLEARANCES")
     else:
+        if mesh_scope not in ("closed_solid", "open_surface_only", "mixed_closed_and_open"):
+            raise DrillKeyQCError("qc: EVALUATED_MESH_SCOPE_INCONSISTENT")
         if key_clr_raw is None or hp_clr_raw is None:
             raise DrillKeyQCError("qc: MISSING_ADJACENT_CLEARANCES")
         key_clr = _strict_float(
@@ -645,6 +685,13 @@ def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
         hp_lb = -min(hp_r, 0.5 * hp_span) - 1e-9 if hp_span > 0.0 else -1e-9
         if key_clr < key_lb or hp_clr < hp_lb:
             raise DrillKeyQCError("qc: CLEARANCE_BELOW_PHYSICAL_CYLINDER_BOUND")
+        if (key_clr < -1e-9 and not key_ov) or (key_clr > 1e-9 and key_ov):
+            raise DrillKeyQCError("qc: DRILL_KEY_SOLID_OVERLAP_WITNESS_INCONSISTENT")
+        if (hp_clr < -1e-9 and not hp_ov) or (hp_clr > 1e-9 and hp_ov):
+            raise DrillKeyQCError("qc: HANDPIECE_SOLID_OVERLAP_WITNESS_INCONSISTENT")
+        if mesh_scope == "open_surface_only":
+            if (key_clr >= 0.0 and key_ov) or (hp_clr >= 0.0 and hp_ov):
+                raise DrillKeyQCError("qc: OPEN_SURFACE_CANNOT_CLAIM_ENCLOSED_SOLID_OVERLAP")
 
     tilt_raw = raw["key_insertion_tilt_deg"]
     tilt_deg: Optional[float] = None
@@ -670,9 +717,9 @@ def _validate_qc_instance(qc_obj: object) -> Dict[str, object]:
         exp_reasons.append("MOUTH_OPENING_INSUFFICIENT")
     if f_margin < f_min_margin:
         exp_reasons.append("OPENING_MARGIN_BELOW_MIN")
-    if adj_eval and topo_ok and key_clr is not None and key_clr < min_adj_mm - adj_tol:
+    if adj_eval and topo_ok and key_clr is not None and (key_ov or key_clr < min_adj_mm - adj_tol):
         exp_reasons.append("DRILL_KEY_ADJACENT_COLLISION")
-    if adj_eval and topo_ok and hp_clr is not None and hp_clr < min_adj_mm - adj_tol:
+    if adj_eval and topo_ok and hp_clr is not None and (hp_ov or hp_clr < min_adj_mm - adj_tol):
         exp_reasons.append("HANDPIECE_ADJACENT_COLLISION")
     if f_drill_len < f_stack_min:
         exp_reasons.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
@@ -764,24 +811,29 @@ def _coerce_strict_faces_2d(faces: object) -> np.ndarray:
     raise DrillKeyQCError("adjacent_teeth_faces: INVALID_FACE_CONTAINER")
 
 
-def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
-    """Verify open or closed 2-manifold surface topology + outward closed-component volumes (welding STL soups)."""
+def _analyze_adjacent_mesh_topology(
+    v: np.ndarray,
+    f: np.ndarray,
+) -> Tuple[bool, np.ndarray, np.ndarray, List[np.ndarray], bool]:
+    """Verify open/closed 2-manifold topology and extract welded outward closed components + open-surface flag."""
+    empty_v = np.empty((0, 3), dtype=np.float64)
+    zero3 = np.zeros(3, dtype=np.float64)
     n_v = int(len(v))
     n_f = int(len(f))
     if n_v < 3 or n_f < 1:
-        return False
+        return False, empty_v, zero3, [], False
     if int(f.min()) < 0 or int(f.max()) >= n_v:
-        return False
+        return False, empty_v, zero3, [], False
 
     # Recenter referenced vertices in float64 (SE(3) 1000 mm invariant) and weld coincident vertices
-    # (<= 1e-9 * max(1, scale)) so unwelded STL-soup inverted/duplicate meshes fail closed cleanly.
+    # (<= 1e-9 * max(1, scale)) so unwelded STL-soup inverted/duplicate/closed meshes are resolved cleanly.
     used_v, f_inv = np.unique(f, return_inverse=True)
     pts_used = v[used_v]
     origin = np.mean(pts_used, axis=0)
     origin = origin + np.mean(pts_used - origin, axis=0)
     v_w = np.ascontiguousarray(pts_used - origin[None, :], dtype=np.float64)
     if not np.all(np.isfinite(v_w)):
-        return False
+        return False, empty_v, zero3, [], False
     f_w = np.ascontiguousarray(f_inv.reshape(-1, 3), dtype=np.int64)
     n_u = int(len(v_w))
 
@@ -811,12 +863,12 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
 
     # Reject duplicate vertex-triple faces (catches unwelded duplicate faces & 2-face zero-volume pancakes).
     if len(np.unique(np.sort(f_w, axis=1), axis=0)) < n_f:
-        return False
+        return False, empty_v, zero3, [], False
 
     try:
         topo = mesh_topology_report(v_w, f_w, area_tol_mm2=_FACE_AREA_TOL_MM2)
     except MeshOpsError:
-        return False
+        return False, empty_v, zero3, [], False
 
     if (
         topo.n_index_degenerate_faces > 0
@@ -826,7 +878,7 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
         or topo.n_pinch_vertices > 0
         or topo.n_nonmanifold_vertices > 0
     ):
-        return False
+        return False, empty_v, zero3, [], False
 
     # Reject scale-relative collinear sliver triangles as well.
     p0, p1, p2 = v_w[f_w[:, 0]], v_w[f_w[:, 1]], v_w[f_w[:, 2]]
@@ -840,12 +892,14 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
             np.linalg.norm(bc, axis=1),
         )
     if not (np.all(np.isfinite(twice_area)) and np.all(np.isfinite(max_edge))):
-        return False
+        return False, empty_v, zero3, [], False
     if np.any(twice_area <= 1e-12 * max_edge * max_edge):
-        return False
+        return False, empty_v, zero3, [], False
 
-    # Check every closed 2-manifold edge-connected component has positive outward signed volume
+    # Extract every closed 2-manifold edge-connected component and verify positive outward signed volume
     # (so an inverted closed tooth shell cannot hide beside an open IOS surface patch).
+    closed_components: List[np.ndarray] = []
+    has_open_surfaces = n_f < 4
     if n_f >= 4:
         e01 = np.sort(f_w[:, [0, 1]], axis=1)
         e12 = np.sort(f_w[:, [1, 2]], axis=1)
@@ -866,6 +920,7 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
         open_face = np.zeros(n_f, dtype=bool)
         for st, cnt in zip(run_starts[run_counts != 2].tolist(), run_counts[run_counts != 2].tolist()):
             open_face[sorted_fids[st : st + cnt]] = True
+        has_open_surfaces = bool(np.any(open_face))
 
         cnt2_starts = run_starts[run_counts == 2]
         if len(cnt2_starts) > 0:
@@ -878,9 +933,11 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
             for cid in range(int(n_comp)):
                 c_mask = comp_labels == cid
                 if np.any(open_face[c_mask]):
+                    has_open_surfaces = True
                     continue
                 cf = f_w[c_mask]
                 if len(cf) < 4:
+                    has_open_surfaces = True
                     continue
                 c_vidx = np.unique(cf)
                 c_origin = np.mean(v_w[c_vidx], axis=0)
@@ -890,9 +947,17 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
                 c_c = v_w[cf[:, 2]] - c_origin
                 vol6 = math.fsum(np.einsum("ij,ij->i", a_c, np.cross(b_c, c_c)).tolist())
                 if not math.isfinite(vol6) or vol6 <= 0.0:
-                    return False
+                    return False, empty_v, zero3, [], False
+                closed_components.append(np.ascontiguousarray(cf, dtype=np.int64))
+        else:
+            has_open_surfaces = True
 
-    return True
+    return True, v_w, origin, closed_components, has_open_surfaces
+
+
+def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
+    """Verify open or closed 2-manifold surface topology + outward closed-component volumes (welding STL soups)."""
+    return _analyze_adjacent_mesh_topology(v, f)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1278,6 +1343,35 @@ def _exact_triangle_cylinder_signed_clearance(
     return best
 
 
+def _point_strictly_inside_closed_component_3d(
+    p_w: np.ndarray,
+    v_w: np.ndarray,
+    comp_faces: np.ndarray,
+) -> bool:
+    """Exact SO(3)-invariant Van Oosterom-Strackee solid-angle containment test for an outward closed component."""
+    ra = v_w[comp_faces[:, 0]] - p_w[None, :]
+    rb = v_w[comp_faces[:, 1]] - p_w[None, :]
+    rc = v_w[comp_faces[:, 2]] - p_w[None, :]
+    with np.errstate(over="ignore", invalid="ignore"):
+        la = np.linalg.norm(ra, axis=1)
+        lb = np.linalg.norm(rb, axis=1)
+        lc = np.linalg.norm(rc, axis=1)
+        if float(np.min(np.minimum(np.minimum(la, lb), lc))) <= 1e-12:
+            return False
+        det = np.einsum("ij,ij->i", ra, np.cross(rb, rc))
+        denom = (
+            la * lb * lc
+            + np.einsum("ij,ij->i", ra, rb) * lc
+            + np.einsum("ij,ij->i", rb, rc) * la
+            + np.einsum("ij,ij->i", rc, ra) * lb
+        )
+        omega = 2.0 * np.arctan2(det, denom)
+    if not np.all(np.isfinite(omega)):
+        return False
+    winding = math.fsum(omega.tolist()) / (4.0 * math.pi)
+    return math.isfinite(winding) and winding > 0.5
+
+
 def _min_mesh_cylinder_signed_clearance(
     rel_verts: np.ndarray,
     faces: np.ndarray,
@@ -1286,8 +1380,10 @@ def _min_mesh_cylinder_signed_clearance(
     s_lo: float,
     s_hi: float,
     radius: float,
-) -> float:
-    """Exact minimum signed clearance over all triangles using 1-Lipschitz SO(3)-invariant broad-phase pruning."""
+    welded_rel_verts: Optional[np.ndarray] = None,
+    closed_components: Optional[List[np.ndarray]] = None,
+) -> Tuple[float, bool]:
+    """Exact minimum signed clearance & solid-interior overlap witness (boundary + closed-component containment)."""
     used_v = np.unique(faces)
     sdf_v = _points_cylinder_sdf_batch(rel_verts[used_v], u_hat, s_lo, s_hi, radius)
     best = float(np.min(sdf_v))
@@ -1332,7 +1428,31 @@ def _min_mesh_cylinder_signed_clearance(
         if d_tri < best:
             best = d_tri
 
-    return _clean_3d_metric(best)
+    solid_overlap = best < -1e-12
+    # Test solid interior containment on every outward closed component whenever boundaries are disjoint
+    # (or whenever the cylinder center lies inside a closed tooth solid, yielding the exact solid minimum).
+    if welded_rel_verts is not None and closed_components:
+        cyl_half_h = max(0.0, 0.5 * (s_hi - s_lo))
+        deepest_inside = -min(radius, cyl_half_h) if s_hi > s_lo else 0.0
+        if best > deepest_inside + 1e-12:
+            p_center_rel = (0.5 * (s_lo + s_hi)) * u_hat
+            for cf in closed_components:
+                # Broad-phase AABB containment check in platform-relative coordinates before exact solid angle.
+                cv = welded_rel_verts[np.unique(cf)]
+                if np.any(p_center_rel < np.min(cv, axis=0) - 1e-9) or np.any(
+                    p_center_rel > np.max(cv, axis=0) + 1e-9
+                ):
+                    continue
+                if s_hi <= s_lo and abs(best) <= 1e-12:
+                    # Guard against evaluating solid angle directly on a coplanar boundary face for keyless disk.
+                    continue
+                if _point_strictly_inside_closed_component_3d(p_center_rel, welded_rel_verts, cf):
+                    solid_overlap = True
+                    if deepest_inside < best:
+                        best = deepest_inside
+                    break
+
+    return _clean_3d_metric(best), solid_overlap
 
 
 # ---------------------------------------------------------------------------
@@ -1382,12 +1502,26 @@ def evaluate_guided_mouth_opening_and_key_qc(
     topo_valid = True
     key_clr_mm: Optional[float] = None
     hp_clr_mm: Optional[float] = None
+    key_solid_overlap = False
+    hp_solid_overlap = False
+    mesh_scope = "not_evaluated"
 
     if adj_eval:
         v_arr = _coerce_strict_vertices_2d(adjacent_teeth_vertices_lps)
         f_arr = _coerce_strict_faces_2d(adjacent_teeth_faces)
-        topo_valid = _check_adjacent_mesh_topology(v_arr, f_arr)
-        if topo_valid:
+        topo_valid, v_w, weld_origin, closed_comps, has_open_surf = _analyze_adjacent_mesh_topology(
+            v_arr, f_arr
+        )
+        if not topo_valid:
+            mesh_scope = "invalid_topology"
+        else:
+            if closed_comps and has_open_surf:
+                mesh_scope = "mixed_closed_and_open"
+            elif closed_comps:
+                mesh_scope = "closed_solid"
+            else:
+                mesh_scope = "open_surface_only"
+
             platform = np.asarray(spec_dict["platform_lps"], dtype=np.float64)
             axis_apical = np.asarray(spec_dict["axis_lps"], dtype=np.float64)
             u_coronal = -axis_apical
@@ -1395,7 +1529,9 @@ def evaluate_guided_mouth_opening_and_key_qc(
             # Subtract platform BEFORE any inner product so ||t|| = 1000 mm cancels exactly.
             with np.errstate(over="ignore", invalid="ignore"):
                 rel_v = np.ascontiguousarray(v_arr - platform[None, :], dtype=np.float64)
-            if not np.all(np.isfinite(rel_v)):
+                origin_rel = weld_origin - platform
+                welded_rel_v = np.ascontiguousarray(v_w + origin_rel[None, :], dtype=np.float64)
+            if not (np.all(np.isfinite(rel_v)) and np.all(np.isfinite(welded_rel_v))):
                 raise DrillKeyQCError("adjacent_teeth_vertices_lps: RELATIVE_COORDINATE_OVERFLOW")
 
             s_off = float(spec_dict["sleeve_offset_mm"])  # type: ignore[arg-type]
@@ -1412,21 +1548,25 @@ def evaluate_guided_mouth_opening_and_key_qc(
             )
             hp_s_hi = req_mm
 
-            key_clr_mm = _min_mesh_cylinder_signed_clearance(
+            key_clr_mm, key_solid_overlap = _min_mesh_cylinder_signed_clearance(
                 rel_v,
                 f_arr,
                 u_coronal,
                 s_lo=key_s_lo,
                 s_hi=key_s_hi,
                 radius=k_r,
+                welded_rel_verts=welded_rel_v,
+                closed_components=closed_comps,
             )
-            hp_clr_mm = _min_mesh_cylinder_signed_clearance(
+            hp_clr_mm, hp_solid_overlap = _min_mesh_cylinder_signed_clearance(
                 rel_v,
                 f_arr,
                 u_coronal,
                 s_lo=hp_s_lo,
                 s_hi=hp_s_hi,
                 radius=hp_r,
+                welded_rel_verts=welded_rel_v,
+                closed_components=closed_comps,
             )
 
     f_min_margin = _dec_frac(thr_dict["min_opening_margin_mm"])  # type: ignore[arg-type]
@@ -1441,9 +1581,19 @@ def evaluate_guided_mouth_opening_and_key_qc(
         reasons_list.append("MOUTH_OPENING_INSUFFICIENT")
     if f_margin < f_min_margin:
         reasons_list.append("OPENING_MARGIN_BELOW_MIN")
-    if adj_eval and topo_valid and key_clr_mm is not None and key_clr_mm < min_adj_mm - adj_tol:
+    if (
+        adj_eval
+        and topo_valid
+        and key_clr_mm is not None
+        and (key_solid_overlap or key_clr_mm < min_adj_mm - adj_tol)
+    ):
         reasons_list.append("DRILL_KEY_ADJACENT_COLLISION")
-    if adj_eval and topo_valid and hp_clr_mm is not None and hp_clr_mm < min_adj_mm - adj_tol:
+    if (
+        adj_eval
+        and topo_valid
+        and hp_clr_mm is not None
+        and (hp_solid_overlap or hp_clr_mm < min_adj_mm - adj_tol)
+    ):
         reasons_list.append("HANDPIECE_ADJACENT_COLLISION")
     if f_drill_len < f_stack_min:
         reasons_list.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
@@ -1478,4 +1628,7 @@ def evaluate_guided_mouth_opening_and_key_qc(
         review_mode="draft_ai",
         requires_doctor_confirmation=True,
         phi_free=True,
+        drill_key_solid_overlap=key_solid_overlap,
+        handpiece_solid_overlap=hp_solid_overlap,
+        adjacent_mesh_scope=mesh_scope,
     )

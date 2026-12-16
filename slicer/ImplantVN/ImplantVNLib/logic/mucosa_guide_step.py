@@ -56,6 +56,8 @@ _VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
 
 _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_QC_CLS))
 _THR_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_THR_CLS))
+_QC_VALIDATE_ORIG = _QC_CLS.validate
+_THR_VALIDATE_ORIG = _THR_CLS.validate
 
 _MAX_ABS_METRIC: float = 1e9
 _UNIT_AXIS_TOL: float = 1e-6
@@ -194,6 +196,7 @@ def mucosa_guide_seating_diagnostics(
     # 2. Invoke class-level validate() (defense-in-depth), then independently re-verify EVERYTHING below
     # so monkeypatching MucosaGuideSeatingQC.validate / MucosaGuideSeatingThresholds.validate cannot bypass checks.
     try:
+        _QC_VALIDATE_ORIG(qc_result)
         _QC_CLS.validate(qc_result)
     except (_QC_ERROR_CLS, PhiF06GuardError, ValueError, TypeError, OverflowError):
         raise MucosaGuideStepError("qc_result: failed class-level validation") from None
@@ -222,6 +225,7 @@ def mucosa_guide_seating_diagnostics(
         raise MucosaGuideStepError(str(exc)) from None
 
     try:
+        _THR_VALIDATE_ORIG(thr_obj)
         _THR_CLS.validate(thr_obj)
     except (_QC_ERROR_CLS, PhiF06GuardError, ValueError, TypeError, OverflowError):
         raise MucosaGuideStepError("thresholds: failed class-level validation") from None

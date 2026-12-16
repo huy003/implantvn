@@ -213,7 +213,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         _QC_CLS.validate(qc)
     except PhiF06GuardError:
         raise
-    except (DrillSequenceQCError, ValueError, TypeError, OverflowError):
+    except (DrillSequenceQCError, ValueError, TypeError, OverflowError, KeyError):
         raise DrillSequenceQCStepError(f"{prefix}: failed class-level validation") from None
 
     # Governance metadata locks.
@@ -286,6 +286,9 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         f"{prefix}.max_apical_overdrill_allowance_mm",
         allow_zero=True,
     )
+    min_req_d = _step_exact_float(
+        raw["min_required_depth_mm"], f"{prefix}.min_required_depth_mm"
+    )
 
     min_allowed_final_f = _dec_frac(planned_d) - _dec_frac(t_underprep)
     if min_allowed_final_f <= 0:
@@ -294,8 +297,14 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         )
     max_allowed_final_f = _dec_frac(planned_d) + _dec_frac(t_overprep)
     max_allowed_depth_f = _dec_frac(planned_l) + _dec_frac(overdrill)
+    min_req_depth_f = _dec_frac(min_req_d)
+    if min_req_depth_f <= 0 or min_req_depth_f > max_allowed_depth_f:
+        raise DrillSequenceQCStepError(
+            f"{prefix}: min_required_depth_mm must be in (0, max_allowed_depth_mm]"
+        )
     exp_min_allowed_final = _canon_float(min_allowed_final_f, f"{prefix}.min_allowed_final_diameter_mm")
     exp_max_allowed_final = _canon_float(max_allowed_final_f, f"{prefix}.max_allowed_final_diameter_mm")
+    exp_min_req_depth = _canon_float(min_req_depth_f, f"{prefix}.min_required_depth_mm")
     exp_max_allowed_depth = _canon_float(max_allowed_depth_f, f"{prefix}.max_allowed_depth_mm")
 
     # Verify steps tuple & each step snapshot independently.
@@ -374,6 +383,8 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
             "monotonic_diameter_passed": False,
             "diameter_step_jump_passed": False,
             "final_diameter_passed": False,
+            "target_depth_ceiling_passed": False,
+            "target_depth_reach_passed": False,
             "target_depth_passed": False,
             "sleeve_interference_passed": False,
             "sleeve_play_passed": False,
@@ -402,9 +413,13 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         irr_fs = [_dec_frac(s["irrigation_clearance_radial_mm"]) for s in step_snaps]
 
         planned_l_f = _dec_frac(planned_l)
-        unique_z = sorted({Fraction(0), *dep_fs})
+        unique_z = sorted({Fraction(0), min_req_depth_f, *dep_fs})
         slab_d: List[Fraction] = [Fraction(0)] * (len(unique_z) - 1)
         slab_d2: List[Fraction] = [Fraction(0)] * (len(unique_z) - 1)
+        slab_non_cs_d: List[Fraction] = [Fraction(0)] * (len(unique_z) - 1)
+        req_slab_idx = next(
+            z_idx for z_idx in range(len(slab_d)) if unique_z[z_idx + 1] == min_req_depth_f
+        )
 
         non_cs_depths = [dep_fs[idx_s] for idx_s, sn in enumerate(step_snaps) if not sn["is_countersink"]]
         first_pilot_d_f: Optional[Fraction] = next(
@@ -555,6 +570,8 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
                     step_d2v += slab_inc * (unique_z[z_i + 1] - unique_z[z_i])
                     slab_d[z_i] = df
                     slab_d2[z_i] = d2f
+                if (not s["is_countersink"]) and unique_z[z_i + 1] <= depf and df > slab_non_cs_d[z_i]:
+                    slab_non_cs_d[z_i] = df
             ann_v = 0.0 if step_eff_d2 == 0 else _canon_float(step_eff_d2, f"{prefix}.annular[{k}]") * _PI_OVER_4
             if not math.isfinite(ann_v):
                 raise DrillSequenceQCStepError(f"{prefix}.annular[{k}]: non-finite area")
@@ -593,15 +610,25 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
             if rpmf > max_rpm_f:
                 rpm_ok = False
 
+        apical_non_cs_d_f = slab_non_cs_d[req_slab_idx]
+        depth_ceiling_ok = depth_ok
+        depth_reach_ok = apical_non_cs_d_f > 0
+        target_depth_ok = depth_ceiling_ok and depth_reach_ok
+
         has_non_cs_max_dep = any(
             (not sn["is_countersink"]) and dep_fs[idx_s] == max_dep_obs_f
             for idx_s, sn in enumerate(step_snaps)
         )
-        if (not has_non_cs_max_dep) or (coronal_limit_f is None) or (max_non_cs_d_f is None):
+        if (
+            (not depth_reach_ok)
+            or (not has_non_cs_max_dep)
+            or (coronal_limit_f is None)
+            or (max_non_cs_d_f is None)
+        ):
             final_d_f: Optional[Fraction] = None
             final_ok = False
         else:
-            apical_d_f = slab_d[-1]
+            apical_d_f = apical_non_cs_d_f
             apical_body_slabs = [
                 slab_d[z_i]
                 for z_i in range(len(slab_d))
@@ -622,7 +649,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
             r_list.append("DIAMETER_STEP_JUMP_EXCEEDED")
         if not final_ok:
             r_list.append("FINAL_DIAMETER_OUT_OF_RANGE")
-        if not depth_ok:
+        if not depth_ceiling_ok:
             r_list.append("TARGET_DEPTH_EXCEEDS_IMPLANT_BUDGET")
         if not slv_int_ok:
             r_list.append("SLEEVE_INTERFERENCE")
@@ -662,7 +689,9 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
             "monotonic_diameter_passed": mono_ok,
             "diameter_step_jump_passed": jump_ok,
             "final_diameter_passed": final_ok,
-            "target_depth_passed": depth_ok,
+            "target_depth_ceiling_passed": depth_ceiling_ok,
+            "target_depth_reach_passed": depth_reach_ok,
+            "target_depth_passed": target_depth_ok,
             "sleeve_interference_passed": slv_int_ok,
             "sleeve_play_passed": slv_play_ok,
             "irrigation_passed": irr_ok,
@@ -707,6 +736,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
 
     _assert_exact_float(raw["min_allowed_final_diameter_mm"], exp_min_allowed_final, f"{prefix}.min_allowed_final_diameter_mm")
     _assert_exact_float(raw["max_allowed_final_diameter_mm"], exp_max_allowed_final, f"{prefix}.max_allowed_final_diameter_mm")
+    _assert_exact_float(raw["min_required_depth_mm"], exp_min_req_depth, f"{prefix}.min_required_depth_mm")
     _assert_exact_float(raw["max_allowed_depth_mm"], exp_max_allowed_depth, f"{prefix}.max_allowed_depth_mm")
 
     for opt_name, exp_v in (
@@ -747,6 +777,7 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Tu
         "max_diameter_step_jump_mm_measured": exp_max_jump_m,
         "max_area_removal_ratio_measured": exp_max_ratio_m,
         "max_target_depth_mm_measured": exp_max_depth_m,
+        "min_required_depth_mm": exp_min_req_depth,
         "max_allowed_depth_mm": exp_max_allowed_depth,
         "min_sleeve_radial_clearance_mm_measured": exp_min_rc_m,
         "max_sleeve_radial_clearance_mm_measured": exp_max_rc_m,

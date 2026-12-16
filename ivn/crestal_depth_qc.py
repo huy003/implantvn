@@ -522,6 +522,7 @@ def _evaluate_clinical_reasons(
     exposure: float,
     slope_delta: float,
     overhang: float,
+    perimeter_coverage_fraction: float,
     mucosa_evaluated: bool,
     soft_tissue_height: Optional[float],
     thresholds: CrestalDepthThresholds,
@@ -547,6 +548,8 @@ def _evaluate_clinical_reasons(
             thresholds.min_supracrestal_soft_tissue_mm
         ):
             reasons.append("SUPRACRESTAL_TISSUE_INSUFFICIENT")
+    if perimeter_coverage_fraction <= 0.0 and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons:
+        reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
 
     reasons_t = tuple(reasons)
     if not reasons_t:
@@ -681,8 +684,18 @@ class CrestalPlatformDepthQC:
             return
 
         min_d = _strict_exact_float(self.min_subcrestal_depth_mm, "min_subcrestal_depth_mm")
-        mean_d = _strict_exact_float(self.mean_subcrestal_depth_mm, "mean_subcrestal_depth_mm")
         max_d = _strict_exact_float(self.max_subcrestal_depth_mm, "max_subcrestal_depth_mm")
+        if cov == 0.0:
+            if self.mean_subcrestal_depth_mm is not None:
+                raise CrestalDepthQCError(
+                    "mean_subcrestal_depth_mm must be None when perimeter_coverage_fraction == 0.0"
+                )
+            if min_d > max_d:
+                raise CrestalDepthQCError("subcrestal depth metrics violate strict min <= max")
+        else:
+            mean_d = _strict_exact_float(self.mean_subcrestal_depth_mm, "mean_subcrestal_depth_mm")
+            if min_d > mean_d or mean_d > max_d:
+                raise CrestalDepthQCError("subcrestal depth metrics violate strict min <= mean <= max")
         exp_m = _strict_exact_float(self.max_crestal_exposure_mm, "max_crestal_exposure_mm", allow_negative=False)
         slope_m = _strict_exact_float(
             self.circumferential_slope_delta_mm,
@@ -694,9 +707,6 @@ class CrestalPlatformDepthQC:
             "bone_profiler_overhang_mm",
             allow_negative=False,
         )
-
-        if min_d > mean_d or mean_d > max_d:
-            raise CrestalDepthQCError("subcrestal depth metrics violate strict min <= mean <= max")
 
         id_tol_min = 1e-12 * max(1.0, abs(min_d))
         id_tol_max = 1e-12 * max(1.0, abs(max_d))
@@ -730,6 +740,7 @@ class CrestalPlatformDepthQC:
             exposure=exp_m,
             slope_delta=slope_m,
             overhang=over_m,
+            perimeter_coverage_fraction=cov,
             mucosa_evaluated=self.mucosa_evaluated,
             soft_tissue_height=st_h,
             thresholds=self.thresholds,
@@ -1360,7 +1371,7 @@ def _resolve_crest_upper_envelope(
     pieces: List[_ArcPiece],
     vert_hits: List[_VertHit],
     radius: float,
-) -> Tuple[int, float, float, float, float]:
+) -> Tuple[int, float, float, Optional[float], float]:
     """Exact 1D upper-envelope ``h_crest(theta) = max_i h_i(theta)`` over ``S^1_R = [0, 2*pi)``.
 
     Resolves multi-layer occlusion (e.g., intact alveolar crest over lingual undercut / basal flare or
@@ -1517,7 +1528,6 @@ def _resolve_crest_upper_envelope(
                     best_h = hp
         return best_h
 
-    fallback_vert_hs: List[float] = []
     for ang, h_lo, h_hi, tid in vert_hits:
         occluded = False
         if n_p > 0:
@@ -1537,23 +1547,23 @@ def _resolve_crest_upper_envelope(
             global_h_min = h_lo
         if h_hi > global_h_max:
             global_h_max = h_hi
-        fallback_vert_hs.append(0.5 * (h_lo + h_hi))
 
     n_hit = len(hit_tri_ids)
     if n_hit == 0:
-        return 0, 0.0, 0.0, 0.0, 0.0
+        return 0, 0.0, 0.0, None, 0.0
 
     cov_frac = min(1.0, max(0.0, env_total_arc / _TWO_PI))
-    if env_total_arc > 0.0:
-        mean_h = env_total_h_int / env_total_arc
-    elif fallback_vert_hs:
-        mean_h = sum(fallback_vert_hs) / float(len(fallback_vert_hs))
+    mean_h: Optional[float]
+    if env_total_arc > 0.0 and cov_frac > 0.0:
+        mean_val = env_total_h_int / env_total_arc
+        if mean_val < global_h_min:
+            mean_val = global_h_min
+        elif mean_val > global_h_max:
+            mean_val = global_h_max
+        mean_h = mean_val
     else:
-        mean_h = global_h_min
-    if mean_h < global_h_min:
-        mean_h = global_h_min
-    elif mean_h > global_h_max:
-        mean_h = global_h_max
+        cov_frac = 0.0
+        mean_h = None
     return n_hit, cov_frac, global_h_min, mean_h, global_h_max
 
 
@@ -2026,7 +2036,7 @@ def evaluate_crestal_platform_depth_qc(
         )
 
     min_depth = 0.0 if global_h_min == 0.0 else float(global_h_min)
-    mean_depth = 0.0 if mean_h == 0.0 else float(mean_h)
+    mean_depth: Optional[float] = None if mean_h is None else (0.0 if mean_h == 0.0 else float(mean_h))
     max_depth = 0.0 if global_h_max == 0.0 else float(global_h_max)
     max_exposure = max(0.0, -min_depth)
     slope_delta = max(0.0, max_depth - min_depth)
@@ -2098,6 +2108,7 @@ def evaluate_crestal_platform_depth_qc(
         exposure=max_exposure,
         slope_delta=slope_delta,
         overhang=profiler_overhang,
+        perimeter_coverage_fraction=float(cov_frac),
         mucosa_evaluated=mucosa_provided,
         soft_tissue_height=soft_tissue_h,
         thresholds=thresholds,

@@ -14,6 +14,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 import unicodedata
 
 from ivn.drill_key_qc import (
+    ALLOWED_ADJACENT_MESH_SCOPES,
     ALLOWED_FAILURE_REASONS,
     GuidedHandpieceStackSpec,
     GuidedMouthOpeningAndKeyQC,
@@ -49,6 +50,7 @@ _ORIG_STACK_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(GuidedHand
 _ORIG_THR_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(MouthOpeningClearanceThresholds))
 _ORIG_QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in fields(GuidedMouthOpeningAndKeyQC))
 _ORIG_ALLOWED_REASONS: FrozenSet[str] = frozenset(ALLOWED_FAILURE_REASONS)
+_ORIG_ALLOWED_SCOPES: FrozenSet[str] = frozenset(ALLOWED_ADJACENT_MESH_SCOPES)
 
 _ORIG_VALIDATE_CLEAN_ID = validate_clean_identifier
 _ORIG_VALIDATE_NESTED = validate_clean_nested_payload
@@ -61,7 +63,7 @@ _MAX_GEOM_MAG_MM = 1_000_000.0
 _UNIT_NORM_TOL = 1e-9
 _BOUNDARY_TOL_REL = 1e-9
 _MAX_QC_ITEMS = 256
-_MAX_SUMMARY_NODES = 20_000
+_MAX_SUMMARY_NODES = 25_000
 
 
 def _boundary_tol(thr: float) -> float:
@@ -197,12 +199,18 @@ def _independently_verify_and_serialize_qc(item: object, idx: int) -> Dict[str, 
     for bfield in (
         "adjacent_mesh_evaluated",
         "mesh_topology_valid",
+        "drill_key_solid_overlap",
+        "handpiece_solid_overlap",
         "passed",
         "requires_doctor_confirmation",
         "phi_free",
     ):
         if type(qc_dict[bfield]) is not bool:
             raise DrillKeyStepError(f"{lbl}.{bfield}: INVALID_BOOL_TYPE")
+
+    mesh_scope = qc_dict["adjacent_mesh_scope"]
+    if type(mesh_scope) is not str or mesh_scope not in _ORIG_ALLOWED_SCOPES:
+        raise DrillKeyStepError(f"{lbl}: ADJACENT_MESH_SCOPE_TAMPERED")
 
     if qc_dict["requires_doctor_confirmation"] is not True:
         raise DrillKeyStepError(f"{lbl}: REQUIRES_DOCTOR_CONFIRMATION_TAMPERED")
@@ -262,18 +270,35 @@ def _independently_verify_and_serialize_qc(item: object, idx: int) -> Dict[str, 
 
     adj_eval = bool(qc_dict["adjacent_mesh_evaluated"])
     topo_ok = bool(qc_dict["mesh_topology_valid"])
+    key_ov = bool(qc_dict["drill_key_solid_overlap"])
+    hp_ov = bool(qc_dict["handpiece_solid_overlap"])
     raw_key_clr = qc_dict["drill_key_min_clearance_mm"]
     raw_hp_clr = qc_dict["handpiece_min_clearance_mm"]
 
     key_clr: Optional[float] = None
     hp_clr: Optional[float] = None
     if not adj_eval:
-        if not topo_ok or raw_key_clr is not None or raw_hp_clr is not None:
+        if (
+            not topo_ok
+            or raw_key_clr is not None
+            or raw_hp_clr is not None
+            or key_ov
+            or hp_ov
+            or mesh_scope != "not_evaluated"
+        ):
             raise DrillKeyStepError(f"{lbl}: UNEVALUATED_MESH_FIELDS_TAMPERED")
     elif not topo_ok:
-        if raw_key_clr is not None or raw_hp_clr is not None:
+        if (
+            raw_key_clr is not None
+            or raw_hp_clr is not None
+            or key_ov
+            or hp_ov
+            or mesh_scope != "invalid_topology"
+        ):
             raise DrillKeyStepError(f"{lbl}: INVALID_TOPOLOGY_CLEARANCES_TAMPERED")
     else:
+        if mesh_scope not in ("closed_solid", "open_surface_only", "mixed_closed_and_open"):
+            raise DrillKeyStepError(f"{lbl}: EVALUATED_MESH_SCOPE_TAMPERED")
         if raw_key_clr is None or raw_hp_clr is None:
             raise DrillKeyStepError(f"{lbl}: MISSING_ADJACENT_CLEARANCES")
         key_clr = _exact_plain_float(
@@ -295,6 +320,13 @@ def _independently_verify_and_serialize_qc(item: object, idx: int) -> Dict[str, 
         hp_lb = -min(hp_r, 0.5 * hp_span) - 1e-9 if hp_span > 0.0 else -1e-9
         if key_clr < key_lb or hp_clr < hp_lb:
             raise DrillKeyStepError(f"{lbl}: CLEARANCE_BELOW_PHYSICAL_CYLINDER_BOUND")
+        if (key_clr < -1e-9 and not key_ov) or (key_clr > 1e-9 and key_ov):
+            raise DrillKeyStepError(f"{lbl}: DRILL_KEY_SOLID_OVERLAP_WITNESS_TAMPERED")
+        if (hp_clr < -1e-9 and not hp_ov) or (hp_clr > 1e-9 and hp_ov):
+            raise DrillKeyStepError(f"{lbl}: HANDPIECE_SOLID_OVERLAP_WITNESS_TAMPERED")
+        if mesh_scope == "open_surface_only":
+            if (key_clr >= 0.0 and key_ov) or (hp_clr >= 0.0 and hp_ov):
+                raise DrillKeyStepError(f"{lbl}: OPEN_SURFACE_SOLID_OVERLAP_TAMPERED")
 
     raw_tilt = qc_dict["key_insertion_tilt_deg"]
     tilt_deg: Optional[float] = None
@@ -316,9 +348,9 @@ def _independently_verify_and_serialize_qc(item: object, idx: int) -> Dict[str, 
         exp_reasons.append("MOUTH_OPENING_INSUFFICIENT")
     if f_margin < f_min_margin:
         exp_reasons.append("OPENING_MARGIN_BELOW_MIN")
-    if adj_eval and topo_ok and key_clr is not None and key_clr < min_adj_mm - adj_tol:
+    if adj_eval and topo_ok and key_clr is not None and (key_ov or key_clr < min_adj_mm - adj_tol):
         exp_reasons.append("DRILL_KEY_ADJACENT_COLLISION")
-    if adj_eval and topo_ok and hp_clr is not None and hp_clr < min_adj_mm - adj_tol:
+    if adj_eval and topo_ok and hp_clr is not None and (hp_ov or hp_clr < min_adj_mm - adj_tol):
         exp_reasons.append("HANDPIECE_ADJACENT_COLLISION")
     if f_dl < f_stack_min:
         exp_reasons.append("DRILL_LENGTH_BELOW_STACK_MINIMUM")
@@ -346,6 +378,9 @@ def _independently_verify_and_serialize_qc(item: object, idx: int) -> Dict[str, 
         "opening_margin_mm": margin,
         "drill_key_min_clearance_mm": key_clr,
         "handpiece_min_clearance_mm": hp_clr,
+        "drill_key_solid_overlap": key_ov,
+        "handpiece_solid_overlap": hp_ov,
+        "adjacent_mesh_scope": mesh_scope,
         "key_insertion_tilt_deg": tilt_deg,
         "adjacent_mesh_evaluated": adj_eval,
         "mesh_topology_valid": topo_ok,
@@ -504,6 +539,11 @@ def guided_mouth_opening_and_key_diagnostics(
         "max_required_entry_height_mm": max(req_heights) if req_heights else None,
         "min_drill_key_clearance_mm": min(key_clrs) if key_clrs else None,
         "min_handpiece_clearance_mm": min(hp_clrs) if hp_clrs else None,
+        "any_drill_key_solid_overlap": any(it["drill_key_solid_overlap"] for it in serialized_items),
+        "any_handpiece_solid_overlap": any(it["handpiece_solid_overlap"] for it in serialized_items),
+        "open_surface_only_site_ids": [
+            it["site_id"] for it in serialized_items if it["adjacent_mesh_scope"] == "open_surface_only"
+        ],
         "max_key_insertion_tilt_deg": max(tilts) if tilts else None,
         "failure_reasons": combined_reasons,
         "blocking_reasons": blocking_reasons,

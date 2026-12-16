@@ -379,6 +379,7 @@ def _compute_sequence_metrics(
     planned_implant_length_mm: float,
     max_apical_overdrill_allowance_mm: float,
     thresholds: OsteotomySequenceThresholds,
+    min_required_depth_mm: Optional[float] = None,
 ) -> Dict[str, object]:
     """Compute all exact-rational geometric/kinematic QC metrics and closed failure reasons."""
     planned_d_f = _dec_frac(planned_implant_diameter_mm)
@@ -394,10 +395,16 @@ def _compute_sequence_metrics(
         )
     max_allowed_final_f = planned_d_f + overprep_f
     max_allowed_depth_f = planned_l_f + overdrill_f
+    min_req_depth_f = planned_l_f if min_required_depth_mm is None else _dec_frac(min_required_depth_mm)
+    if min_req_depth_f <= 0 or min_req_depth_f > max_allowed_depth_f:
+        raise DrillSequenceQCError(
+            "min_target_depth_mm must be > 0 and <= planned_implant_length_mm + max_apical_overdrill_allowance_mm"
+        )
 
     min_allowed_final_mm = _canonical_float(min_allowed_final_f, "min_allowed_final_diameter_mm")
     max_allowed_final_mm = _canonical_float(max_allowed_final_f, "max_allowed_final_diameter_mm")
     max_allowed_depth_mm = _canonical_float(max_allowed_depth_f, "max_allowed_depth_mm")
+    min_req_depth_out_mm = _canonical_float(min_req_depth_f, "min_required_depth_mm")
 
     n_steps = len(steps)
     if n_steps == 0:
@@ -418,6 +425,7 @@ def _compute_sequence_metrics(
             "max_diameter_step_jump_mm_measured": None,
             "max_area_removal_ratio_measured": None,
             "max_target_depth_mm_measured": None,
+            "min_required_depth_mm": min_req_depth_out_mm,
             "max_allowed_depth_mm": max_allowed_depth_mm,
             "min_sleeve_radial_clearance_mm_measured": None,
             "max_sleeve_radial_clearance_mm_measured": None,
@@ -430,6 +438,8 @@ def _compute_sequence_metrics(
             "monotonic_diameter_passed": False,
             "diameter_step_jump_passed": False,
             "final_diameter_passed": False,
+            "target_depth_ceiling_passed": False,
+            "target_depth_reach_passed": False,
             "target_depth_passed": False,
             "sleeve_interference_passed": False,
             "sleeve_play_passed": False,
@@ -463,10 +473,14 @@ def _compute_sequence_metrics(
     irrig_fracs = [_dec_frac(s.irrigation_clearance_radial_mm) for s in steps]
 
     # Exact piecewise-constant stepped-cylinder axial grid for incremental removed volume
-    # and effective apical/body cavity diameter verification.
-    unique_depths = sorted({Fraction(0), *depth_fracs})
+    # and effective apical/body cavity diameter verification (including required apical station).
+    unique_depths = sorted({Fraction(0), min_req_depth_f, *depth_fracs})
     slab_max_d: List[Fraction] = [Fraction(0)] * (len(unique_depths) - 1)
     slab_max_d_sq: List[Fraction] = [Fraction(0)] * (len(unique_depths) - 1)
+    slab_max_non_cs_d: List[Fraction] = [Fraction(0)] * (len(unique_depths) - 1)
+    req_slab_idx = next(
+        idx_z for idx_z in range(len(slab_max_d)) if unique_depths[idx_z + 1] == min_req_depth_f
+    )
 
     non_cs_depths = [depth_fracs[k] for k, st in enumerate(steps) if not st.is_countersink]
     first_pilot_d_f: Optional[Fraction] = next(
@@ -630,6 +644,8 @@ def _compute_sequence_metrics(
                 step_d_sq_vol_f += slab_inc_d_sq * (z_hi - z_lo)
                 slab_max_d[s_idx] = d_f
                 slab_max_d_sq[s_idx] = d_sq_f
+            if (not step.is_countersink) and z_hi <= dep_f and d_f > slab_max_non_cs_d[s_idx]:
+                slab_max_non_cs_d[s_idx] = d_f
         ann_area = (
             0.0
             if step_eff_inc_d_sq_f == 0
@@ -691,19 +707,29 @@ def _compute_sequence_metrics(
         if rpm_f > max_rpm_f:
             rpm_ok = False
 
-    # Effective full-depth / apical osteotomy body diameter check:
-    # Requires at least one non-countersink body drill reaching max_depth_f; checks both the
-    # deepest apical slab diameter and that no drill over-prepared the apical body zone (or
-    # any non-countersink body drill exceeded max_allowed_final_f).
+    # Effective full-depth / apical osteotomy body diameter & required apical reach check:
+    # Requires at least one non-countersink body drill reaching min_req_depth_f (the required
+    # apical station req_slab_idx) AND reaching max_depth_f; checks non-countersink diameter at
+    # the required apical station and ensures no drill over-prepared the apical body zone.
+    apical_non_cs_d_f = slab_max_non_cs_d[req_slab_idx]
+    depth_ceiling_ok = depth_ok
+    depth_reach_ok = apical_non_cs_d_f > 0
+    target_depth_ok = depth_ceiling_ok and depth_reach_ok
+
     has_non_cs_reaching_max_depth = any(
         (not st.is_countersink) and depth_fracs[k] == max_depth_f
         for k, st in enumerate(steps)
     )
-    if (not has_non_cs_reaching_max_depth) or (coronal_limit_f is None) or (max_non_cs_d_f is None):
+    if (
+        (not depth_reach_ok)
+        or (not has_non_cs_reaching_max_depth)
+        or (coronal_limit_f is None)
+        or (max_non_cs_d_f is None)
+    ):
         final_d_f: Optional[Fraction] = None
         final_diameter_ok = False
     else:
-        apical_d_f = slab_max_d[-1]
+        apical_d_f = apical_non_cs_d_f
         apical_body_slabs = [
             slab_max_d[s_idx]
             for s_idx in range(len(slab_max_d))
@@ -738,7 +764,7 @@ def _compute_sequence_metrics(
         reasons.append("DIAMETER_STEP_JUMP_EXCEEDED")
     if not final_diameter_ok:
         reasons.append("FINAL_DIAMETER_OUT_OF_RANGE")
-    if not depth_ok:
+    if not depth_ceiling_ok:
         reasons.append("TARGET_DEPTH_EXCEEDS_IMPLANT_BUDGET")
     if not sleeve_interference_ok:
         reasons.append("SLEEVE_INTERFERENCE")
@@ -780,6 +806,7 @@ def _compute_sequence_metrics(
         "max_target_depth_mm_measured": _canonical_float(
             max_depth_f, "max_target_depth_mm_measured"
         ),
+        "min_required_depth_mm": min_req_depth_out_mm,
         "max_allowed_depth_mm": max_allowed_depth_mm,
         "min_sleeve_radial_clearance_mm_measured": _canonical_float(
             min_rc_f, "min_sleeve_radial_clearance_mm_measured"
@@ -798,7 +825,9 @@ def _compute_sequence_metrics(
         "monotonic_diameter_passed": monotonic_ok,
         "diameter_step_jump_passed": jump_ok,
         "final_diameter_passed": final_diameter_ok,
-        "target_depth_passed": depth_ok,
+        "target_depth_ceiling_passed": depth_ceiling_ok,
+        "target_depth_reach_passed": depth_reach_ok,
+        "target_depth_passed": target_depth_ok,
         "sleeve_interference_passed": sleeve_interference_ok,
         "sleeve_play_passed": sleeve_play_ok,
         "irrigation_passed": irrigation_ok,
@@ -855,6 +884,9 @@ class OsteotomySequenceQC:
     review_mode: str = "draft_ai"
     requires_doctor_confirmation: bool = True
     phi_free: bool = True
+    min_required_depth_mm: float = 0.0
+    target_depth_ceiling_passed: bool = False
+    target_depth_reach_passed: bool = False
 
     def __post_init__(self) -> None:
         OsteotomySequenceQC.validate(self)
@@ -918,6 +950,11 @@ class OsteotomySequenceQC:
             allow_zero=True,
             require_float_type=True,
         )
+        min_req_d = _strict_real(
+            raw["min_required_depth_mm"],
+            "min_required_depth_mm",
+            require_float_type=True,
+        )
 
         expected = _compute_sequence_metrics(
             raw_steps,
@@ -925,7 +962,10 @@ class OsteotomySequenceQC:
             planned_implant_length_mm=planned_l,
             max_apical_overdrill_allowance_mm=overdrill,
             thresholds=raw_thresh,
+            min_required_depth_mm=min_req_d,
         )
+        if type(expected) is not dict or not _EXPECTED_METRIC_KEYS.issubset(expected.keys()):
+            raise DrillSequenceQCError("osteotomy_sequence_qc: incomplete recomputed metrics")
 
         # Exact integer & governance status/boolean verification.
         if type(raw["n_steps"]) is not int or raw["n_steps"] != expected["n_steps"]:
@@ -945,6 +985,8 @@ class OsteotomySequenceQC:
             "monotonic_diameter_passed",
             "diameter_step_jump_passed",
             "final_diameter_passed",
+            "target_depth_ceiling_passed",
+            "target_depth_reach_passed",
             "target_depth_passed",
             "sleeve_interference_passed",
             "sleeve_play_passed",
@@ -987,6 +1029,7 @@ class OsteotomySequenceQC:
         for scalar_name in (
             "min_allowed_final_diameter_mm",
             "max_allowed_final_diameter_mm",
+            "min_required_depth_mm",
             "max_allowed_depth_mm",
         ):
             _exact_float_equal(raw[scalar_name], expected[scalar_name], scalar_name)  # type: ignore[arg-type]
@@ -1022,6 +1065,18 @@ class OsteotomySequenceQC:
 
 
 _QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(OsteotomySequenceQC))
+_EXPECTED_METRIC_KEYS: FrozenSet[str] = _QC_FIELDS - {
+    "site_id",
+    "steps",
+    "planned_implant_diameter_mm",
+    "planned_implant_length_mm",
+    "max_apical_overdrill_allowance_mm",
+    "thresholds",
+    "evidence_tier",
+    "review_mode",
+    "requires_doctor_confirmation",
+    "phi_free",
+}
 
 
 def evaluate_guided_osteotomy_sequence_qc(
@@ -1032,6 +1087,7 @@ def evaluate_guided_osteotomy_sequence_qc(
     max_apical_overdrill_allowance_mm: float,
     thresholds: OsteotomySequenceThresholds,
     site_id: str = "IMP-46",
+    min_target_depth_mm: Optional[float] = None,
 ) -> OsteotomySequenceQC:
     """Evaluate guided osteotomy step-up diameter progression, sleeve clearance, irrigation & RPM QC.
 
@@ -1073,6 +1129,11 @@ def evaluate_guided_osteotomy_sequence_qc(
         "max_apical_overdrill_allowance_mm",
         allow_zero=True,
     )
+    min_req_d = (
+        planned_l
+        if min_target_depth_mm is None
+        else _strict_real(min_target_depth_mm, "min_target_depth_mm")
+    )
 
     step_tuple = tuple(validated_steps)
     metrics = _compute_sequence_metrics(
@@ -1081,6 +1142,7 @@ def evaluate_guided_osteotomy_sequence_qc(
         planned_implant_length_mm=planned_l,
         max_apical_overdrill_allowance_mm=overdrill,
         thresholds=thresholds,
+        min_required_depth_mm=min_req_d,
     )
 
     return OsteotomySequenceQC(
@@ -1128,4 +1190,7 @@ def evaluate_guided_osteotomy_sequence_qc(
         review_mode="draft_ai",
         requires_doctor_confirmation=True,
         phi_free=True,
+        min_required_depth_mm=metrics["min_required_depth_mm"],  # type: ignore[arg-type]
+        target_depth_ceiling_passed=metrics["target_depth_ceiling_passed"],  # type: ignore[arg-type]
+        target_depth_reach_passed=metrics["target_depth_reach_passed"],  # type: ignore[arg-type]
     )
