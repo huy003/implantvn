@@ -535,6 +535,19 @@ def test_p1_08_conflicting_root_size_or_coordinate_representation_rejected() -> 
         ("123SSN4567", ("123SSN4567",), ValueError),
         ("091SDT2345", ("091SDT2345",), ValueError),
         ("SITE-Pa:tientName-SYN", ("Pa:tientName", "SYN"), ValueError),
+        # R3 P1-1R: residual DICOM PHI tags & unseparated HU/GV metric tokens
+        ("RequestedProcedureID-Q7", ("RequestedProcedureID", "Q7"), ValueError),
+        ("AdmissionID-Q7", ("AdmissionID", "Q7"), ValueError),
+        ("PatientBirthTime-1200", ("PatientBirthTime", "1200"), ValueError),
+        ("ReferringPhysicianName-DrX", ("ReferringPhysicianName", "DrX"), ValueError),
+        ("InstitutionName-ClinicA", ("InstitutionName", "ClinicA"), ValueError),
+        ("HUvalue850", ("HUvalue850", "850"), BoneQualityError),
+        ("GVvalue850", ("GVvalue850", "850"), BoneQualityError),
+        ("HUcal850", ("HUcal850", "850"), BoneQualityError),
+        ("HUmean", ("HUmean",), BoneQualityError),
+        ("GVraw", ("GVraw",), BoneQualityError),
+        ("SITEHUmean", ("SITEHUmean",), BoneQualityError),
+        ("SITEGVraw", ("SITEGVraw",), BoneQualityError),
     ],
 )
 def test_p1_10_and_p2_09_phi_and_embedded_f06_blocked_zero_echo(

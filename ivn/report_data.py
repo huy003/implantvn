@@ -1863,28 +1863,40 @@ _KIN_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
 _KIN_PHI_PATIENT_MARKER_RE = re.compile(
     r"(?:^|[\W_])"
     r"(?:other[\s_.-]*patient[\s_.-]*(?:ids?|names?)|"
-    r"patient(?:[\s_.-]*(?:names?|ids?|birth[\s_.-]*date|dob|sex|age|phone|address|mrn|comments?))?|"
-    r"accession[\s_.-]*number|study[\s_.-]*id|"
-    r"study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|sop[\s_.-]*instance[\s_.-]*uid|"
+    r"patient(?:[\s_.-]*(?:names?|ids?|birth[\s_.-]*(?:date|time|name)|dob|sex|age|phone|telephone|address|mrn|comments?|mother[\s_.-]*birth[\s_.-]*name|ethnic[\s_.-]*group))?|"
+    r"requested[\s_.-]*procedure[\s_.-]*(?:id|description|comments?)|"
+    r"admission[\s_.-]*id|issuer[\s_.-]*of[\s_.-]*(?:patient|admission)[\s_.-]*id|"
+    r"accession[\s_.-]*number|study[\s_.-]*(?:id|date|time|description)|"
+    r"study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|sop[\s_.-]*instance[\s_.-]*uid|frame[\s_.-]*of[\s_.-]*reference[\s_.-]*uid|"
+    r"(?:referring|performing|requesting|attending|admitting|consulting|reading)[\s_.-]*physician(?:[\s_.-]*name)?|"
+    r"operators?[\s_.-]*name|person[\s_.-]*name|institution[\s_.-]*(?:name|address)|medical[\s_.-]*record[\s_.-]*(?:number|locator)|"
     r"benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|"
-    r"ngay[\s_.-]*sinh|date[\s_.-]*of[\s_.-]*birth|birth[\s_.-]*date|"
+    r"ngay[\s_.-]*sinh|date[\s_.-]*of[\s_.-]*birth|birth[\s_.-]*(?:date|time)|"
     r"dob|bn|mrn|cccd|cmnd|sdt)[\"']?\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 _KIN_PHI_DICOM_PATIENT_TOKEN_RE = re.compile(
     r"(?:other[\s_.-]*patient[\s_.-]*(?:ids?|names?)|"
-    r"patient[\s_.-]*(?:names?|ids?|birth[\s_.-]*date|dob|sex|age|phone|address|mrn|comments?)|"
-    r"accession[\s_.-]*number|study[\s_.-]*id|"
-    r"study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|sop[\s_.-]*instance[\s_.-]*uid)"
+    r"patient[\s_.-]*(?:names?|ids?|birth[\s_.-]*(?:date|time|name)|dob|sex|age|phone|telephone|address|mrn|comments?|mother[\s_.-]*birth[\s_.-]*name|ethnic[\s_.-]*group)|"
+    r"requested[\s_.-]*procedure[\s_.-]*(?:id|description|comments?)|"
+    r"admission[\s_.-]*id|issuer[\s_.-]*of[\s_.-]*(?:patient|admission)[\s_.-]*id|"
+    r"accession[\s_.-]*number|study[\s_.-]*(?:id|date|time|description)|"
+    r"study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|sop[\s_.-]*instance[\s_.-]*uid|frame[\s_.-]*of[\s_.-]*reference[\s_.-]*uid|"
+    r"(?:referring|performing|requesting|attending|admitting|consulting|reading)[\s_.-]*physician(?:[\s_.-]*name)?|"
+    r"operators?[\s_.-]*name|person[\s_.-]*name|institution[\s_.-]*(?:name|address)|medical[\s_.-]*record[\s_.-]*(?:number|locator))"
     r"(?=$|[\W_0-9])",
     re.IGNORECASE,
 )
 _KIN_PHI_COMPACT_TOKEN_RE = re.compile(
     r"(?:otherpatient(?:names?|ids?)|"
-    r"patient(?:names?|ids?|birthdate|dob|sex|age|phone|address|mrn|comments?)|"
-    r"accessionnumber|studyid|"
-    r"studyinstanceuid|seriesinstanceuid|sopinstanceuid|"
-    r"birthdate|dateofbirth|benhnhan|hovaten|ngaysinh)",
+    r"patient(?:names?|ids?|birthdate|birthtime|birthname|dob|sex|age|phone|telephone|address|mrn|comments?|motherbirthname|ethnicgroup)|"
+    r"requestedprocedure(?:id|description|comments?)|"
+    r"admissionid|issuerof(?:patient|admission)id|"
+    r"accessionnumber|study(?:id|date|time|description)|"
+    r"studyinstanceuid|seriesinstanceuid|sopinstanceuid|frameofreferenceuid|"
+    r"(?:referring|performing|requesting|attending|admitting|consulting|reading)physician(?:name)?|"
+    r"operators?name|personname|institution(?:name|address)|medicalrecord(?:number|locator)|"
+    r"birthdate|birthtime|dateofbirth|benhnhan|hovaten|ngaysinh)",
     re.IGNORECASE,
 )
 _KIN_PHI_DIGIT_FLANKED_TOKEN_RE = re.compile(
@@ -1902,11 +1914,14 @@ _KIN_F06_EMBEDDED_RE = re.compile(
     r"|(?<![^\W\d_])h[\s_.-]+u\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])g[\s_.-]+v\.?(?![^\W\d_])"
     r"|(?:hu|gv)[\s_.:-]+(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)"
+    r"|(?<![A-Za-z])(?:hu|gv)[\s_.:-]*(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)"
     r"|(?<![^\W\d_])(?:hu|gv)(?![^\W\d_])"
     r")",
     re.IGNORECASE,
 )
-_KIN_F06_UPPER_UNIT_RE = re.compile(r"(?:HU|GV)(?=[_.\-:=]|$|\d)")
+_KIN_F06_UPPER_UNIT_RE = re.compile(
+    r"(?:HU|GV)(?:(?=[_.\-:=]|$|\d)|(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score))",
+)
 _KIN_F06_COMPACT_RE = re.compile(r"matdoxuong", re.IGNORECASE)
 _KIN_F06_D_DELIMITED_RE = re.compile(r"(?:^|[\W_])d[\s_./-]*[1-5](?![A-Za-z0-9])", re.IGNORECASE)
 _KIN_F06_D_MIXED_CASE_RE = re.compile(r"(?<=[A-Z])d[\s_.-]*[1-5](?=$|[\W_])")
