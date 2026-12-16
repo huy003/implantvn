@@ -11,6 +11,8 @@ tự giao cho STL chặt, giữ nhãn ``ESTIMATED / RESEARCH ONLY`` và KHÔNG c
 """
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import warnings
@@ -66,8 +68,36 @@ _PATH_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _WINDOWS_RESERVED_STEMS = frozenset(
-    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+        "COM\u00b9",
+        "COM\u00b2",
+        "COM\u00b3",
+        "LPT\u00b9",
+        "LPT\u00b2",
+        "LPT\u00b3",
+    }
 )
+_WINDOWS_ILLEGAL_STEM_CHARS = frozenset('<>:"/\\|?*')
+
+
+def _has_bool_elements(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_elements(item) for item in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_elements(item) for item in obj)
+    return False
 
 
 class MeshIOStepError(RuntimeError):
@@ -134,23 +164,27 @@ def _safe_source_label(
 
 
 def validate_single_segment_stem(stem: Any) -> str:
-    """Chặn đường dẫn thoát thư mục (``../outside``, ``/``, ``\\``, ``:``, tên thiết bị Windows)."""
+    """Chặn đường dẫn thoát thư mục, ký tự cấm Windows (``* ? < > | " : / \\``), ký tự điều khiển, tên thiết bị."""
     if not isinstance(stem, str):
         raise MeshIOStepError("Tên gốc tệp (stem) phải là chuỗi hợp lệ.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in stem):
+        raise MeshIOStepError("Tên gốc tệp (stem) không được chứa ký tự điều khiển ASCII.")
+    if stem != stem.rstrip():
+        raise MeshIOStepError("Tên gốc tệp (stem) không được kết thúc bằng khoảng trắng.")
     clean = stem.strip()
+    base_before_dot = clean.split(".", 1)[0].rstrip(" .").upper() if clean else ""
     if (
         not clean
         or clean in (".", "..")
         or ".." in clean
-        or "/" in clean
-        or "\\" in clean
-        or ":" in clean
-        or "\x00" in clean
+        or clean.endswith(".")
+        or any(ch in _WINDOWS_ILLEGAL_STEM_CHARS for ch in clean)
         or Path(clean).name != clean
         or len(Path(clean).parts) != 1
         or clean.upper() in _WINDOWS_RESERVED_STEMS
+        or base_before_dot in _WINDOWS_RESERVED_STEMS
     ):
-        raise MeshIOStepError("Tên gốc tệp (stem) phải là một đoạn tên hợp lệ, không chứa đường dẫn hay '..'.")
+        raise MeshIOStepError("Tên gốc tệp (stem) phải là một đoạn tên hợp lệ, không chứa ký tự cấm hay '..'.")
     return clean
 
 
@@ -326,8 +360,8 @@ class FormatEquivalenceReport:
     volume_abs_diff_mm3: Optional[float]
     volume_rel_diff: Optional[float]
     volume_preserved: bool
-    encoding_diff_mm: float
-    max_vertex_diff_mm: float
+    encoding_diff_mm: Optional[float]
+    max_vertex_diff_mm: Optional[float]
     expected_vertices: int
     actual_vertices: int
     self_intersections_delta: Optional[int]
@@ -338,7 +372,7 @@ class FormatEquivalenceReport:
     notes: Tuple[str, ...] = ()
 
     def as_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "format_ext": self.format_ext,
             "encoding_preserved": self.encoding_preserved,
             "geometry_qc_preserved": self.geometry_qc_preserved,
@@ -374,6 +408,11 @@ class FormatEquivalenceReport:
             "reasons": list(self.reasons),
             "notes": list(self.notes),
         }
+        try:
+            json.dumps(out, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise MeshIOStepError("Báo cáo đối chiếu lưới chứa giá trị không tương thích JSON (NaN/Inf).") from exc
+        return out
 
 
 @dataclass(frozen=True)
@@ -428,6 +467,8 @@ def compare_roundtrip(
     ext = format_ext.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise MeshIOStepError(f"Định dạng không hỗ trợ khi đối chiếu: {format_ext!r}")
+    if not np.all(np.isfinite(source.vertices_lps)) or not np.all(np.isfinite(reloaded.vertices_lps)):
+        raise MeshIOStepError("Lưới nguồn hoặc đọc lại chứa tọa độ NaN/Inf.")
 
     sq, rq = source.qc, reloaded.qc
     reasons: List[str] = []
@@ -471,11 +512,15 @@ def compare_roundtrip(
         )
 
     # 1. Đối chiếu bảo toàn mã hóa chính xác (không chấp nhận dịch giả kể cả 1 ULP).
+    encoding_diff: Optional[float]
+    v_diff: Optional[float]
     if ext in _LOSSLESS_FORMATS:
         expected_v = int(sq["n_vertices"])
         actual_v = int(rq["n_vertices"])
         if faces_ok and actual_v == expected_v:
             encoding_diff = float(np.max(np.abs(reloaded.vertices_lps - source.vertices_lps)))
+            if not math.isfinite(encoding_diff):
+                raise MeshIOStepError("Sai lệch tọa độ không hữu hạn (NaN/Inf).")
             v_diff = encoding_diff
             exact_idx = bool(np.array_equal(reloaded.faces, source.faces))
             exact_coords = bool(np.array_equal(reloaded.vertices_lps, source.vertices_lps))
@@ -485,8 +530,8 @@ def compare_roundtrip(
             if not exact_idx:
                 reasons.append(f"Chỉ số mặt {ext} không khớp chính xác")
         else:
-            encoding_diff = float("inf")
-            v_diff = float("inf")
+            encoding_diff = None
+            v_diff = None
             verts_ok = False
             if actual_v != expected_v:
                 reasons.append(f"Số đỉnh {ext} lệch: nguồn={expected_v}, đọc lại={actual_v}")
@@ -503,18 +548,21 @@ def compare_roundtrip(
             encoding_diff = float(np.max(np.abs(rel_tri - expected_tri)))
             exact_f32 = bool(np.array_equal(rel_tri, expected_tri))
             v_diff = float(np.max(np.abs(rel_tri - source.vertices_lps[source.faces])))
+            if not math.isfinite(encoding_diff) or not math.isfinite(v_diff):
+                raise MeshIOStepError("Sai lệch tam giác STL không hữu hạn (NaN/Inf).")
         else:
-            encoding_diff = float("inf")
+            encoding_diff = None
             exact_f32 = False
-            v_diff = float("inf")
+            v_diff = None
         verts_ok = (actual_v == expected_v) and exact_f32
         if actual_v != expected_v:
             reasons.append(f"Số đỉnh tham chiếu STL lệch: kỳ vọng={expected_v}, đọc lại={actual_v}")
         if not exact_f32:
+            diff_label = "không so sánh được (khác số mặt)" if encoding_diff is None else f"{encoding_diff:.3e} mm"
             reasons.append(
-                f"Góc tam giác STL không khớp ảnh float32 của nguồn (encoding_diff={encoding_diff:.3e} mm)"
+                f"Góc tam giác STL không khớp ảnh float32 của nguồn (encoding_diff={diff_label})"
             )
-        if v_diff > 0.0 and exact_f32:
+        if v_diff is not None and v_diff > 0.0 and exact_f32:
             notes.append(f"STL làm tròn float64→float32 (lệch lượng tử hóa tối đa {v_diff:.3e} mm).")
         expected_area_ref = _triangles_surface_area(expected_tri)
         expected_vol_ref = (
@@ -528,6 +576,8 @@ def compare_roundtrip(
 
     src_area = float(sq["surface_area_mm2"])
     rel_area = float(rq["surface_area_mm2"])
+    if not math.isfinite(src_area) or not math.isfinite(rel_area) or not math.isfinite(expected_area_ref):
+        raise MeshIOStepError("Diện tích lưới chứa NaN/Inf.")
     area_abs = abs(rel_area - src_area)
     area_rel = area_abs / max(abs(src_area), 1.0)
     area_enc_rel = abs(rel_area - expected_area_ref) / max(abs(expected_area_ref), 1.0)
@@ -547,14 +597,17 @@ def compare_roundtrip(
         vol_ok = False
         reasons.append(f"Trạng thái thể tích lệch: nguồn={src_vol}, đọc lại={rel_vol}")
     else:
-        vol_abs = abs(float(rel_vol) - float(src_vol))
-        vol_rel = vol_abs / max(abs(float(src_vol)), 1.0)
-        vol_enc_rel = (
-            abs(float(rel_vol) - float(expected_vol_ref)) / max(abs(float(expected_vol_ref)), 1.0)
-            if expected_vol_ref is not None
-            else float("inf")
-        )
-        vol_ok = vol_enc_rel <= metric_rel_tol and (vol_rel <= (1e-9 if ext in _LOSSLESS_FORMATS else 1e-5))
+        src_vf = float(src_vol)
+        rel_vf = float(rel_vol)
+        if not math.isfinite(src_vf) or not math.isfinite(rel_vf):
+            raise MeshIOStepError("Thể tích lưới chứa NaN/Inf.")
+        vol_abs = abs(rel_vf - src_vf)
+        vol_rel = vol_abs / max(abs(src_vf), 1.0)
+        if expected_vol_ref is not None and math.isfinite(float(expected_vol_ref)):
+            vol_enc_rel = abs(rel_vf - float(expected_vol_ref)) / max(abs(float(expected_vol_ref)), 1.0)
+            vol_ok = vol_enc_rel <= metric_rel_tol and (vol_rel <= (1e-9 if ext in _LOSSLESS_FORMATS else 1e-5))
+        else:
+            vol_ok = False
         if not vol_ok:
             reasons.append(f"Thể tích lệch: nguồn={src_vol:.6f}, đọc lại={rel_vol:.6f} (rel={vol_rel:.3e})")
 
@@ -723,17 +776,36 @@ def mesh_to_mrml_model_node(
     save_with_scene: bool = False,
 ) -> Any:
     """Tạo ``vtkMRMLModelNode`` trong Slicer RAS từ ``CBCT_LPS`` giữ nguyên độ chính xác ``float64``."""
-    import slicer  # type: ignore
-    import vtk  # type: ignore
-    from vtk.util import numpy_support  # type: ignore
-
     safe_name = _safe_source_label(name, fallback="ImplantVN_Mesh_IO_ESTIMATED")
-    verts = np.ascontiguousarray(vertices_lps, dtype=np.float64)
-    tris = np.ascontiguousarray(faces, dtype=np.int64)
+    if _has_bool_elements(vertices_lps) or np.iscomplexobj(vertices_lps):
+        raise MeshIOStepError(f"{safe_name}: đỉnh CBCT_LPS không chấp nhận kiểu boolean hoặc số phức.")
+    if _has_bool_elements(faces) or np.iscomplexobj(faces):
+        raise MeshIOStepError(f"{safe_name}: mặt tam giác không chấp nhận kiểu boolean hoặc số phức.")
+    try:
+        verts = np.ascontiguousarray(vertices_lps, dtype=np.float64)
+        raw_faces = np.asarray(faces)
+    except (TypeError, ValueError) as exc:
+        raise MeshIOStepError(f"{safe_name}: không chuyển đổi được mảng đỉnh/mặt hợp lệ.") from exc
+    if raw_faces.dtype.kind not in "iu":
+        raise MeshIOStepError(f"{safe_name}: chỉ số mặt tam giác phải là số nguyên (không nhận float).")
+    tris = np.ascontiguousarray(raw_faces, dtype=np.int64)
     if verts.ndim != 2 or verts.shape[1] != 3 or len(verts) == 0 or not np.all(np.isfinite(verts)):
         raise MeshIOStepError(f"{safe_name}: đỉnh CBCT_LPS phải có dạng (N, 3) hữu hạn và khác rỗng.")
     if tris.ndim != 2 or tris.shape[1] != 3 or len(tris) == 0 or int(tris.min()) < 0 or int(tris.max()) >= len(verts):
         raise MeshIOStepError(f"{safe_name}: mặt tam giác không hợp lệ.")
+    if _has_bool_elements(color) or _has_bool_elements(opacity) or np.iscomplexobj(color) or np.iscomplexobj(opacity):
+        raise MeshIOStepError(f"{safe_name}: color/opacity không chấp nhận kiểu boolean hoặc số phức.")
+    try:
+        rgb = np.asarray(color, dtype=np.float64)
+        op_val = float(opacity)
+    except (TypeError, ValueError) as exc:
+        raise MeshIOStepError(f"{safe_name}: color/opacity phải là số thực hữu hạn.") from exc
+    if rgb.shape != (3,) or not np.all(np.isfinite(rgb)) or not math.isfinite(op_val):
+        raise MeshIOStepError(f"{safe_name}: color/opacity phải hữu hạn.")
+
+    import slicer  # type: ignore
+    import vtk  # type: ignore
+    from vtk.util import numpy_support  # type: ignore
 
     ras = np.ascontiguousarray(frames.lps_to_ras_points(verts), dtype=np.float64)
     points = vtk.vtkPoints()
