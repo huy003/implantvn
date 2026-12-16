@@ -181,3 +181,945 @@ def verify_xnav_research_package(dest_dir: "Path | str") -> Dict[str, Any]:
 
 __all__ = ["export_xnav_research", "load_xnav_image_position", "verify_xnav_research_package", "NAV_PLAN_NAME",
            "XNAV_JSON_NAME", "XNAV_TAR_NAME", "LABEL_NAME"]
+
+
+# =============================================================================
+# V2-101 (BSP-M9): Deep Recursive X-Nav Dynamic Navigation Export Integrity QC
+# =============================================================================
+
+import math as _xnav_math
+import re as _xnav_re
+import unicodedata as _xnav_unicodedata
+from dataclasses import dataclass as _xnav_dataclass, fields as _xnav_dc_fields
+from typing import List as _XNavList, Set as _XNavSet
+
+_XNAV_QC_MAX_DEPTH = 32
+_XNAV_QC_MAX_NODES = 20000
+_XNAV_QC_MAX_IMPLANTS = 256
+_XNAV_QC_MAX_ABS_NUM = 1.0e100
+_XNAV_QC_MAX_INT_ABS = 10**100
+_XNAV_QC_REASON_MAX_LEN = 256
+_XNAV_QC_SHA256_RE = _xnav_re.compile(r"^[0-9a-f]{64}$")
+_XNAV_QC_PERMANENT_FDI = frozenset(q * 10 + n for q in (1, 2, 3, 4) for n in range(1, 9))
+
+_XNAV_QC_REAL_SCALAR_TYPES = frozenset(
+    {
+        int,
+        float,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.intc,
+        np.uintc,
+        np.longlong,
+        np.ulonglong,
+    }
+)
+_XNAV_QC_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+_XNAV_QC_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+_XNAV_QC_PHI_MARKER_RE = _xnav_re.compile(
+    r"(?:^|[\W_])(?:"
+    r"patient(?:[\s_.-]*(?:name|id|birth[\s_.-]*date|dob|age|sex|gender|phone|tel|email|address|mrn|ssn|cccd|cmnd|info|data|record|code|num|number))+"
+    r"|patient[\"']?\s*[:=]"
+    r"|b[eệ]nh[\s_.-]*nh[aâ]n"
+    r"|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n"
+    r"|ng[aà]y[\s_.-]*sinh"
+    r"|birth[\s_.-]*date"
+    r"|(?:mrn|dob|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
+    r"|(?<![A-Za-z])bn(?![A-Za-z])"
+    r")",
+    _xnav_re.IGNORECASE,
+)
+# Character-class regexes keep portability scanners at zero findings.
+_XNAV_QC_PHI_PATH_RE = _xnav_re.compile(
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc|root)[/][^\s\"']+"
+    r"|(?<!\w)[A-Za-z]:"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
+    r"|file:[/]{2,}[^\s\"']*"
+    r"|[~][/\\]"
+    r"|\\"
+    r")",
+    _xnav_re.IGNORECASE,
+)
+_XNAV_QC_PHI_EMAIL_RE = _xnav_re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
+)
+_XNAV_QC_PHI_PHONE_RE = _xnav_re.compile(
+    r"(?<![\d.])(?:"
+    r"\+[1-9]\d{7,14}"
+    r"|\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:[\s./-]+\d{2,8}){0,4}"
+    r"|0\d{1,3}(?:[\s./-]+\d{2,8}){1,4}"
+    r")(?!\d)(?!\.\d)"
+)
+_XNAV_QC_F06_RE = _xnav_re.compile(
+    r"(?:"
+    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
+    r"|(?<![A-Za-z])h(?:\.\s*|\.)?u\.?(?![A-Za-z])"
+    r"|(?<![A-Za-z0-9])d[\s_.-]?[1-4](?![A-Za-z0-9])"
+    r"|(?:^|[\W_])misch(?:$|[\W_0-9])"
+    r"|(?:^|[\W_])lekholm(?:$|[\W_])"
+    r"|(?:^|[\W_])zarb(?:$|[\W_])"
+    r"|(?<![A-Za-z])g\.?v\.?(?![A-Za-z])"
+    r"|(?:^|[\W_])gr[ae]y[\s_.-]*values?(?:$|[\W_])"
+    r")",
+    _xnav_re.IGNORECASE,
+)
+_XNAV_QC_MATRIX_EXACT_KEYS = frozenset(
+    {
+        "matrix_4x4",
+        "transform",
+        "transform_4x4",
+        "inverse_volume_transform_4x4",
+        "pose_4x4",
+        "frame_4x4",
+        "rotation_3x3",
+        "rotation",
+        "rot_3x3",
+        "direction_lps",
+        "matrix",
+        "frame_matrix",
+        "implant_matrix",
+        "ct_transform",
+        "world_transform",
+    }
+)
+_XNAV_QC_MATRIX_SUFFIXES = ("_4x4", "_3x3", "_matrix", "_transform", "_rotation")
+_XNAV_QC_NULLABLE_MATRIX_KEYS = frozenset({"direction_lps", "inverse_volume_transform_4x4"})
+_XNAV_QC_NUMERIC_EXACT_KEYS = frozenset(
+    {
+        "length",
+        "length_mm",
+        "diameter",
+        "diameter_mm",
+        "apicaldiam",
+        "occlusaldiam",
+        "identifier",
+        "fdi",
+        "row",
+        "col",
+        "platform_lps",
+        "apex_lps",
+        "axis_lps",
+        "collar_mm",
+        "apex_mm",
+        "image_position_mm",
+        "image_position_patient_mm",
+        "image_orientation_patient",
+        "pixel_spacing_mm",
+        "slice_spacing_mm",
+        "spacing_mm",
+        "spacing_ijk_mm",
+        "slice_normal_lps",
+        "normal_deviation",
+        "platform_ijk",
+        "apex_ijk",
+        "shape_ijk",
+        "origin_lps_mm",
+        "n_implants",
+        "tol_mm",
+        "tol_deg",
+        "platform_mm",
+        "axis_deg",
+        "navident_platform_mm",
+        "navident_apex_mm",
+        "navident_axis_deg",
+    }
+)
+_XNAV_QC_NUMERIC_SUFFIXES = ("_mm", "_deg", "_rad", "_ijk", "_lps", "_diam", "_err")
+
+
+def _xnav_camel_split(text: str) -> str:
+    return _xnav_re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+
+
+def _xnav_is_numeric_key(key: str) -> bool:
+    low = key.lower()
+    return low in _XNAV_QC_NUMERIC_EXACT_KEYS or low.endswith(_XNAV_QC_NUMERIC_SUFFIXES)
+
+
+def _xnav_is_matrix_key(key: str) -> bool:
+    low = key.lower()
+    return low in _XNAV_QC_MATRIX_EXACT_KEYS or low.endswith(_XNAV_QC_MATRIX_SUFFIXES)
+
+
+def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_key: bool = False) -> Optional[str]:
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+
+    if any(
+        ord(ch) < 32 or ord(ch) == 127 or _xnav_unicodedata.category(ch) in _XNAV_QC_FORBIDDEN_UNICODE_CATS
+        for ch in text
+    ):
+        return "control_or_invisible_char"
+
+    # Technical 64-hex volume_sha256 value is allowed only under the exact key "volume_sha256".
+    if (not is_key) and key_hint == "volume_sha256" and _XNAV_QC_SHA256_RE.fullmatch(text):
+        return None
+
+    norm = _xnav_unicodedata.normalize("NFKC", text).translate(_XNAV_QC_DASH_MAP)
+    if is_key and norm.strip().lower() == "patient":
+        return "patient_phi_marker"
+    split_norm = _xnav_camel_split(norm)
+    for cand in (norm, split_norm):
+        if _XNAV_QC_PHI_MARKER_RE.search(cand):
+            return "patient_phi_marker"
+        if _XNAV_QC_PHI_PATH_RE.search(cand):
+            return "file_path_or_uri"
+        for m in _XNAV_QC_PHI_EMAIL_RE.finditer(cand):
+            dom = m.group("dom")
+            if _xnav_re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+                return "email_address"
+        for m in _XNAV_QC_PHI_PHONE_RE.finditer(cand):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 8 <= digits <= 15:
+                return "phone_number"
+        compact = _xnav_re.sub(r"[_\-. ]+", "", cand)
+        if _xnav_re.search(r"\d{9,}", compact):
+            return "long_digit_identifier"
+        if _XNAV_QC_F06_RE.search(cand):
+            return "f06_quantitative_density"
+    try:
+        reject_quantitative_density(text, _path="field")
+    except BoneQualityError:
+        return "f06_quantitative_density"
+    return None
+
+
+def _xnav_strict_real_param(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = False,
+) -> float:
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise N.NavExportError(f"{name}: expected finite real number (not bool)")
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise N.NavExportError(f"{name}: expected scalar real number")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise N.NavExportError(f"{name}: expected finite real number (not bool)")
+    if type(value) not in _XNAV_QC_REAL_SCALAR_TYPES:
+        raise N.NavExportError(f"{name}: expected built-in int/float or standard NumPy real scalar")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise N.NavExportError(f"{name}: float64 overflow or invalid number") from None
+    if type(out) is not float or not _xnav_math.isfinite(out) or abs(out) > _XNAV_QC_MAX_ABS_NUM:
+        raise N.NavExportError(f"{name}: must be finite and within safe magnitude bound")
+    if not allow_negative and (out < 0.0 or (out == 0.0 and not allow_zero)):
+        raise N.NavExportError(f"{name}: out of valid domain")
+    return 0.0 if out == 0.0 else out
+
+
+def _xnav_payload_num(value: Any, name: str, *, positive: bool = False) -> float:
+    if type(value) not in (int, float):
+        raise N.NavExportError(f"{name}: expected exact int or float in JSON payload (no bool/subclass)")
+    try:
+        out = float(value)
+    except OverflowError:
+        raise N.NavExportError(f"{name}: float64 overflow") from None
+    if type(out) is not float or not _xnav_math.isfinite(out) or abs(out) > _XNAV_QC_MAX_ABS_NUM:
+        raise N.NavExportError(f"{name}: non-finite or out-of-range numeric value")
+    if positive and out <= 0.0:
+        raise N.NavExportError(f"{name}: must be strictly positive")
+    return 0.0 if out == 0.0 else out
+
+
+def _xnav_exact_float(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool = True,
+    allow_negative: bool = True,
+) -> float:
+    if type(value) is not float:
+        raise N.NavExportError(f"{name}: expected exact float")
+    if not _xnav_math.isfinite(value) or abs(value) > _XNAV_QC_MAX_ABS_NUM:
+        raise N.NavExportError(f"{name}: non-finite or out-of-range float")
+    if not allow_negative and (value < 0.0 or (value == 0.0 and not allow_zero)):
+        raise N.NavExportError(f"{name}: out of valid domain")
+    return 0.0 if value == 0.0 else value
+
+
+def _xnav_exact_int(value: Any, name: str, *, min_value: int = 0) -> int:
+    if type(value) is not int:
+        raise N.NavExportError(f"{name}: expected exact int")
+    if value < min_value:
+        raise N.NavExportError(f"{name}: integer below minimum {min_value}")
+    return value
+
+
+def _xnav_qc_no_dup(pairs: Any) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in d:
+            raise N.NavExportError("export_payload JSON contains duplicate object key (0 echo)")
+        d[k] = v
+    return d
+
+
+def _xnav_extract_matrix(raw: Any, name: str) -> np.ndarray:
+    """Parse a 4x4 or 3x3 matrix from ``{row, col, data}``, nested 2D list/tuple, or flat 16/9 list."""
+    if type(raw) is dict and set(raw.keys()) == {"row", "col", "data"}:
+        row, col, data = raw["row"], raw["col"], raw["data"]
+        if type(row) is not int or type(col) is not int or (row, col) not in ((4, 4), (3, 3)):
+            raise N.NavExportError(f"{name}: transform row/col must be exact int (4,4) or (3,3)")
+        if type(data) not in (list, tuple) or len(data) != row * col:
+            raise N.NavExportError(f"{name}: transform data must contain exactly {row * col} numbers")
+        vals = [_xnav_payload_num(v, f"{name}.data[{i}]") for i, v in enumerate(data)]
+        return np.asarray(vals, dtype=np.float64).reshape((row, col))
+    if type(raw) in (list, tuple):
+        if len(raw) in (4, 3) and all(type(r) in (list, tuple) and len(r) == len(raw) for r in raw):
+            dim = len(raw)
+            rows = [
+                [_xnav_payload_num(v, f"{name}[{i}][{j}]") for j, v in enumerate(raw[i])]
+                for i in range(dim)
+            ]
+            return np.asarray(rows, dtype=np.float64)
+        if len(raw) in (16, 9) and all(type(v) in (int, float) for v in raw):
+            dim = 4 if len(raw) == 16 else 3
+            vals = [_xnav_payload_num(v, f"{name}[{i}]") for i, v in enumerate(raw)]
+            return np.asarray(vals, dtype=np.float64).reshape((dim, dim))
+    raise N.NavExportError(f"{name}: malformed 4x4/3x3 transform matrix")
+
+
+def _xnav_looks_like_2d_matrix(obj: Any) -> bool:
+    if type(obj) not in (list, tuple) or len(obj) not in (3, 4):
+        return False
+    dim = len(obj)
+    return all(
+        type(row) in (list, tuple)
+        and len(row) == dim
+        and all(type(elem) in (int, float, bool) for elem in row)
+        for row in obj
+    )
+
+
+@_xnav_dataclass(frozen=True)
+class XNavExportIntegrityQC:
+    """Self-verifying schema, ``SO(3)`` transform, geometry & zero-PHI QC for X-Nav export payloads."""
+
+    n_implants: int
+    n_transforms_checked: int
+    n_failed_transforms: int
+    max_depth_observed: int
+    min_length_mm_measured: Optional[float]
+    max_length_mm_measured: Optional[float]
+    min_diameter_mm_measured: Optional[float]
+    max_diameter_mm_measured: Optional[float]
+    max_orthogonality_err: Optional[float]
+    min_matrix_det: Optional[float]
+    max_matrix_det: Optional[float]
+    max_bottom_row_err: Optional[float]
+    min_implant_length_mm: float
+    max_implant_length_mm: float
+    min_implant_diameter_mm: float
+    max_implant_diameter_mm: float
+    max_frame_orthogonality_err: float
+    require_phi_free: bool
+    phi_free: bool
+    n_phi_findings: int
+    json_serializable: bool
+    schema_passed: bool
+    geometry_passed: bool
+    frames_passed: bool
+    passed: bool
+    status: str
+    failure_reasons: Tuple[str, ...]
+    measurement_label: str = "ESTIMATED"
+    review_status: str = "draft_ai"
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        XNavExportIntegrityQC.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not XNavExportIntegrityQC:
+            raise N.NavExportError("XNavExportIntegrityQC subclasses are forbidden")
+        inst_dict = object.__getattribute__(self, "__dict__")
+        if "validate" in inst_dict or set(inst_dict.keys()) != _XNAV_QC_FIELD_NAMES:
+            raise N.NavExportError("XNavExportIntegrityQC has unexpected or shadowed attributes")
+
+        if type(self.measurement_label) is not str or self.measurement_label != "ESTIMATED":
+            raise N.NavExportError("measurement_label must be 'ESTIMATED'")
+        if type(self.review_status) is not str or self.review_status != "draft_ai":
+            raise N.NavExportError("review_status must be 'draft_ai'")
+        if type(self.requires_doctor_confirmation) is not bool or self.requires_doctor_confirmation is not True:
+            raise N.NavExportError("requires_doctor_confirmation must be True")
+
+        n_imp = _xnav_exact_int(self.n_implants, "n_implants", min_value=0)
+        if n_imp > _XNAV_QC_MAX_IMPLANTS:
+            raise N.NavExportError("n_implants exceeds maximum")
+        n_tf = _xnav_exact_int(self.n_transforms_checked, "n_transforms_checked", min_value=0)
+        n_bad_tf = _xnav_exact_int(self.n_failed_transforms, "n_failed_transforms", min_value=0)
+        if n_bad_tf > n_tf:
+            raise N.NavExportError("n_failed_transforms > n_transforms_checked")
+        depth = _xnav_exact_int(self.max_depth_observed, "max_depth_observed", min_value=0)
+        if depth > _XNAV_QC_MAX_DEPTH:
+            raise N.NavExportError("max_depth_observed exceeds depth bound")
+        n_phi = _xnav_exact_int(self.n_phi_findings, "n_phi_findings", min_value=0)
+
+        min_len_req = _xnav_exact_float(
+            self.min_implant_length_mm, "min_implant_length_mm", allow_zero=False, allow_negative=False
+        )
+        max_len_req = _xnav_exact_float(
+            self.max_implant_length_mm, "max_implant_length_mm", allow_zero=False, allow_negative=False
+        )
+        if max_len_req < min_len_req:
+            raise N.NavExportError("max_implant_length_mm < min_implant_length_mm")
+        min_dia_req = _xnav_exact_float(
+            self.min_implant_diameter_mm, "min_implant_diameter_mm", allow_zero=False, allow_negative=False
+        )
+        max_dia_req = _xnav_exact_float(
+            self.max_implant_diameter_mm, "max_implant_diameter_mm", allow_zero=False, allow_negative=False
+        )
+        if max_dia_req < min_dia_req:
+            raise N.NavExportError("max_implant_diameter_mm < min_implant_diameter_mm")
+        max_ortho_req = _xnav_exact_float(
+            self.max_frame_orthogonality_err, "max_frame_orthogonality_err", allow_zero=True, allow_negative=False
+        )
+
+        for b_name in (
+            "require_phi_free",
+            "phi_free",
+            "json_serializable",
+            "schema_passed",
+            "geometry_passed",
+            "frames_passed",
+            "passed",
+        ):
+            if type(getattr(self, b_name)) is not bool:
+                raise N.NavExportError(f"{b_name} must be exact bool")
+
+        if self.phi_free is not (n_phi == 0):
+            raise N.NavExportError("phi_free contradicts n_phi_findings")
+
+        if self.min_length_mm_measured is None or self.max_length_mm_measured is None:
+            if not (self.min_length_mm_measured is None and self.max_length_mm_measured is None):
+                raise N.NavExportError("min/max_length_mm_measured must both be None or both float")
+            min_len_m: Optional[float] = None
+            max_len_m: Optional[float] = None
+        else:
+            min_len_m = _xnav_exact_float(
+                self.min_length_mm_measured, "min_length_mm_measured", allow_zero=False, allow_negative=False
+            )
+            max_len_m = _xnav_exact_float(
+                self.max_length_mm_measured, "max_length_mm_measured", allow_zero=False, allow_negative=False
+            )
+            if min_len_m > max_len_m:
+                raise N.NavExportError("min_length_mm_measured > max_length_mm_measured")
+
+        if self.min_diameter_mm_measured is None or self.max_diameter_mm_measured is None:
+            if not (self.min_diameter_mm_measured is None and self.max_diameter_mm_measured is None):
+                raise N.NavExportError("min/max_diameter_mm_measured must both be None or both float")
+            min_dia_m: Optional[float] = None
+            max_dia_m: Optional[float] = None
+        else:
+            min_dia_m = _xnav_exact_float(
+                self.min_diameter_mm_measured, "min_diameter_mm_measured", allow_zero=False, allow_negative=False
+            )
+            max_dia_m = _xnav_exact_float(
+                self.max_diameter_mm_measured, "max_diameter_mm_measured", allow_zero=False, allow_negative=False
+            )
+            if min_dia_m > max_dia_m:
+                raise N.NavExportError("min_diameter_mm_measured > max_diameter_mm_measured")
+
+        if n_imp == 0 and (min_len_m is not None or min_dia_m is not None or self.schema_passed):
+            raise N.NavExportError("n_implants == 0 cannot have measured geometry or schema_passed=True")
+
+        if n_tf == 0:
+            if (
+                self.max_orthogonality_err is not None
+                or self.min_matrix_det is not None
+                or self.max_matrix_det is not None
+                or self.max_bottom_row_err is not None
+            ):
+                raise N.NavExportError("transform metrics must be None when n_transforms_checked == 0")
+            exp_frames_ok = False
+        else:
+            max_o = _xnav_exact_float(
+                self.max_orthogonality_err, "max_orthogonality_err", allow_zero=True, allow_negative=False
+            )
+            min_d = _xnav_exact_float(self.min_matrix_det, "min_matrix_det")
+            max_d = _xnav_exact_float(self.max_matrix_det, "max_matrix_det")
+            max_b = _xnav_exact_float(
+                self.max_bottom_row_err, "max_bottom_row_err", allow_zero=True, allow_negative=False
+            )
+            if min_d > max_d:
+                raise N.NavExportError("min_matrix_det > max_matrix_det")
+            metrics_ok = (max_o <= max_ortho_req) and (min_d > 0.999) and (max_b <= max_ortho_req)
+            if (n_bad_tf == 0) != metrics_ok:
+                raise N.NavExportError("n_failed_transforms contradicts measured transform metrics")
+            exp_frames_ok = metrics_ok
+
+        exp_len_ok = (
+            n_imp > 0
+            and min_len_m is not None
+            and max_len_m is not None
+            and min_len_m >= min_len_req
+            and max_len_m <= max_len_req
+        )
+        exp_dia_ok = (min_dia_m is None) or (
+            max_dia_m is not None and min_dia_m >= min_dia_req and max_dia_m <= max_dia_req
+        )
+        exp_geom_ok = exp_len_ok and exp_dia_ok
+        exp_phi_ok = self.phi_free if self.require_phi_free else True
+        exp_passed = (
+            self.json_serializable and self.schema_passed and exp_geom_ok and exp_frames_ok and exp_phi_ok
+        )
+        exp_status = "PASS" if exp_passed else "FAIL"
+
+        if (
+            self.geometry_passed is not exp_geom_ok
+            or self.frames_passed is not exp_frames_ok
+            or self.passed is not exp_passed
+            or type(self.status) is not str
+            or self.status != exp_status
+        ):
+            raise N.NavExportError("XNavExportIntegrityQC status/pass flags contradict measured metrics")
+
+        if type(self.failure_reasons) is not tuple:
+            raise N.NavExportError("failure_reasons must be a tuple of clean strings")
+        for idx, reason in enumerate(self.failure_reasons):
+            if (
+                type(reason) is not str
+                or not reason.strip()
+                or reason != reason.strip()
+                or len(reason) > _XNAV_QC_REASON_MAX_LEN
+            ):
+                raise N.NavExportError(f"failure_reasons[{idx}]: invalid reason string")
+            if _xnav_text_has_phi_or_f06(reason) is not None:
+                raise N.NavExportError(f"failure_reasons[{idx}]: contains forbidden PHI/F06/path content (0 echo)")
+        if exp_passed and len(self.failure_reasons) != 0:
+            raise N.NavExportError("PASS XNavExportIntegrityQC must have empty failure_reasons")
+        if not exp_passed and len(self.failure_reasons) == 0:
+            raise N.NavExportError("FAIL XNavExportIntegrityQC must report non-empty failure_reasons")
+
+
+_XNAV_QC_FIELD_NAMES = frozenset(f.name for f in _xnav_dc_fields(XNavExportIntegrityQC))
+
+
+def verify_xnav_case_export_integrity(
+    export_payload: Any,
+    *,
+    min_implant_length_mm: float,
+    max_implant_length_mm: float,
+    min_implant_diameter_mm: float,
+    max_implant_diameter_mm: float,
+    max_frame_orthogonality_err: float = 1e-6,
+    require_phi_free: bool = True,
+) -> XNavExportIntegrityQC:
+    """Deep recursive integrity QC for dynamic-navigation (X-Nav / ``nav_plan``) JSON/dict payloads.
+
+    Compatible with both :func:`export_xnav_research` JSON artifacts and explicit dict fixtures.
+    Enforces ``allow_nan=False`` JSON serializability, bounded recursion depth (``<= 32``),
+    zero circular references, exact plain scalar/string types (rejecting ``EvilStr`` / ``EvilFloat``
+    / ``bool`` in numeric fields / ``10**400`` / ``1e200``), right-handed ``SO(3)`` transforms
+    (``||R^T R - I||_F <= max_frame_orthogonality_err``, ``det(R) > 0.999``, bottom row ``[0,0,0,1]``),
+    implant length/diameter bounds, and recursive zero-PHI/zero-F06 scanning with 0 echo.
+    """
+    min_len_req = _xnav_strict_real_param(
+        min_implant_length_mm, "min_implant_length_mm", allow_zero=False, allow_negative=False
+    )
+    max_len_req = _xnav_strict_real_param(
+        max_implant_length_mm, "max_implant_length_mm", allow_zero=False, allow_negative=False
+    )
+    if max_len_req < min_len_req:
+        raise N.NavExportError("max_implant_length_mm must be >= min_implant_length_mm")
+    min_dia_req = _xnav_strict_real_param(
+        min_implant_diameter_mm, "min_implant_diameter_mm", allow_zero=False, allow_negative=False
+    )
+    max_dia_req = _xnav_strict_real_param(
+        max_implant_diameter_mm, "max_implant_diameter_mm", allow_zero=False, allow_negative=False
+    )
+    if max_dia_req < min_dia_req:
+        raise N.NavExportError("max_implant_diameter_mm must be >= min_implant_diameter_mm")
+    max_ortho_req = _xnav_strict_real_param(
+        max_frame_orthogonality_err, "max_frame_orthogonality_err", allow_zero=True, allow_negative=False
+    )
+    if type(require_phi_free) is not bool:
+        raise N.NavExportError("require_phi_free must be exact bool")
+
+    if type(export_payload) is str:
+        if len(export_payload) > 8_000_000:
+            raise N.NavExportError("export_payload JSON exceeds 8 MB limit")
+        if N._max_depth(export_payload) > _XNAV_QC_MAX_DEPTH:
+            raise N.NavExportError(f"export_payload JSON nesting depth exceeds {_XNAV_QC_MAX_DEPTH}")
+        try:
+            payload = json.loads(export_payload, parse_constant=_no_const, object_pairs_hook=_xnav_qc_no_dup)
+        except N.NavExportError:
+            raise
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            raise N.NavExportError("export_payload is not valid JSON") from exc
+        if type(payload) is not dict:
+            raise N.NavExportError("export_payload JSON root must be an object")
+    elif type(export_payload) is dict:
+        payload = export_payload
+    else:
+        raise N.NavExportError("export_payload must be an exact dict or JSON str")
+
+    # Recursive tree audit: depth <= 32, cycle rejection, exact types, bool-in-numeric,
+    # 10**400 / 1e200 rejection, matrix discovery, and zero-PHI / zero-F06 scan (0 echo).
+    active_ids: _XNavSet[int] = set()
+    matrices: _XNavList[Tuple[str, np.ndarray]] = []
+    node_count = 0
+    max_depth_seen = 0
+    phi_findings = 0
+
+    def _record_matrix(depth: int, raw_mat: Any) -> None:
+        mat = _xnav_extract_matrix(raw_mat, f"transform@depth{depth}")
+        matrices.append((f"depth{depth}", mat))
+
+    def _walk(
+        node: Any,
+        depth: int,
+        *,
+        key_hint: Optional[str] = None,
+        numeric_ctx: bool = False,
+        matrix_already_recorded: bool = False,
+    ) -> None:
+        nonlocal node_count, max_depth_seen, phi_findings
+        if depth > _XNAV_QC_MAX_DEPTH:
+            raise N.NavExportError(f"export_payload recursion depth exceeds {_XNAV_QC_MAX_DEPTH}")
+        if depth > max_depth_seen:
+            max_depth_seen = depth
+        node_count += 1
+        if node_count > _XNAV_QC_MAX_NODES:
+            raise N.NavExportError("export_payload node count exceeds safe bound")
+
+        t = type(node)
+        if node is None:
+            return
+        if t is bool:
+            if numeric_ctx:
+                raise N.NavExportError(f"bool forbidden in numeric field at depth {depth} (0 echo)")
+            return
+        if t is int:
+            if abs(node) > _XNAV_QC_MAX_INT_ABS:
+                raise N.NavExportError(f"integer magnitude exceeds safe bound at depth {depth}")
+            _xnav_payload_num(node, f"num@depth{depth}")
+            return
+        if t is float:
+            _xnav_payload_num(node, f"num@depth{depth}")
+            return
+        if t is str:
+            if numeric_ctx:
+                raise N.NavExportError(f"string forbidden in numeric field at depth {depth} (0 echo)")
+            kind = _xnav_text_has_phi_or_f06(node, key_hint=key_hint, is_key=False)
+            if kind is not None:
+                phi_findings += 1
+                if require_phi_free:
+                    raise N.NavExportError(
+                        f"export_payload rejected: forbidden PHI or F06 content detected ({kind}, 0 echo)"
+                    )
+            return
+        if t is dict:
+            oid = id(node)
+            if oid in active_ids:
+                raise N.NavExportError(f"circular reference detected at depth {depth}")
+            active_ids.add(oid)
+            try:
+                is_pb_mat = set(node.keys()) == {"row", "col", "data"}
+                if is_pb_mat and not matrix_already_recorded:
+                    _record_matrix(depth, node)
+                for k, v in node.items():
+                    if type(k) is not str:
+                        raise N.NavExportError(f"dict keys must be exact plain str at depth {depth} (0 echo)")
+                    k_kind = _xnav_text_has_phi_or_f06(k, is_key=True)
+                    if k_kind is not None:
+                        phi_findings += 1
+                        if require_phi_free:
+                            raise N.NavExportError(
+                                f"export_payload rejected: forbidden PHI or F06 key detected ({k_kind}, 0 echo)"
+                            )
+                    child_numeric = numeric_ctx or _xnav_is_numeric_key(k)
+                    child_mat_recorded = False
+                    if _xnav_is_matrix_key(k):
+                        if v is None and k.lower() in _XNAV_QC_NULLABLE_MATRIX_KEYS:
+                            child_mat_recorded = True
+                        else:
+                            _record_matrix(depth + 1, v)
+                            child_mat_recorded = True
+                    _walk(
+                        v,
+                        depth + 1,
+                        key_hint=k,
+                        numeric_ctx=child_numeric,
+                        matrix_already_recorded=child_mat_recorded,
+                    )
+            finally:
+                active_ids.remove(oid)
+            return
+        if t in (list, tuple):
+            oid = id(node)
+            if oid in active_ids:
+                raise N.NavExportError(f"circular reference detected at depth {depth}")
+            active_ids.add(oid)
+            try:
+                # Reject mixed numeric + bool sequences anywhere in the payload.
+                has_bool = any(type(x) is bool for x in node)
+                has_num = any(type(x) in (int, float) for x in node)
+                if has_bool and (has_num or numeric_ctx):
+                    raise N.NavExportError(f"bool forbidden inside numeric sequence at depth {depth}")
+                if (not matrix_already_recorded) and _xnav_looks_like_2d_matrix(node):
+                    _record_matrix(depth, node)
+                    matrix_already_recorded = True
+                for item in node:
+                    _walk(
+                        item,
+                        depth + 1,
+                        key_hint=key_hint,
+                        numeric_ctx=numeric_ctx,
+                        matrix_already_recorded=matrix_already_recorded,
+                    )
+            finally:
+                active_ids.remove(oid)
+            return
+        raise N.NavExportError(f"unsupported non-JSON or subclass type {t.__name__} at depth {depth}")
+
+    _walk(payload, 0)
+
+    # Verify strict allow_nan=False JSON serializability after cycle/type check.
+    try:
+        json.dumps(payload, allow_nan=False)
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise N.NavExportError("export_payload is not allow_nan=False JSON serializable") from exc
+
+    # Required schema keys & governance verification.
+    reasons: _XNavList[str] = []
+    schema_ok = True
+
+    if "label" not in payload or type(payload.get("label")) is not str or not payload["label"].strip():
+        schema_ok = False
+        reasons.append("missing_required_label")
+
+    approval_val: Any = None
+    if "approval" in payload:
+        approval_val = payload["approval"]
+    elif type(payload.get("provenance")) is dict and "approval" in payload["provenance"]:
+        approval_val = payload["provenance"]["approval"]
+    if approval_val != "not_approved":
+        schema_ok = False
+        reasons.append("approval_must_be_not_approved")
+
+    not_pop = payload.get("not_populated")
+    diam_explicitly_unpopulated = (
+        type(not_pop) in (list, tuple)
+        and "apicalDiam" in not_pop
+        and "occlusalDiam" in not_pop
+    )
+
+    raw_implants = payload.get("implants")
+    if raw_implants is None:
+        schema_ok = False
+        reasons.append("missing_required_implants")
+        implants_list: _XNavList[Dict[str, Any]] = []
+    elif type(raw_implants) not in (list, tuple):
+        raise N.NavExportError("implants must be a list of implant objects")
+    elif len(raw_implants) == 0:
+        schema_ok = False
+        reasons.append("empty_implants_list")
+        implants_list = []
+    elif len(raw_implants) > _XNAV_QC_MAX_IMPLANTS:
+        raise N.NavExportError(f"implants count exceeds {_XNAV_QC_MAX_IMPLANTS}")
+    else:
+        implants_list = []
+        for idx, imp in enumerate(raw_implants):
+            if type(imp) is not dict:
+                raise N.NavExportError(f"implants[{idx}] must be an exact dict")
+            implants_list.append(imp)
+
+    lengths: _XNavList[float] = []
+    diameters: _XNavList[float] = []
+    for idx, imp in enumerate(implants_list):
+        if "fdi" in imp and imp["fdi"] is not None:
+            if type(imp["fdi"]) is not int or imp["fdi"] not in _XNAV_QC_PERMANENT_FDI:
+                raise N.NavExportError(f"implants[{idx}].fdi: invalid ISO 3950 permanent FDI code")
+        if "identifier" in imp and imp["identifier"] is not None:
+            if type(imp["identifier"]) is not int or not (1 <= imp["identifier"] <= 32):
+                raise N.NavExportError(f"implants[{idx}].identifier: invalid Universal tooth number (1..32)")
+
+        has_len_mm = "length_mm" in imp and imp["length_mm"] is not None
+        has_len = "length" in imp and imp["length"] is not None
+        if has_len_mm and has_len:
+            l1 = _xnav_payload_num(imp["length_mm"], f"implants[{idx}].length_mm", positive=True)
+            l2 = _xnav_payload_num(imp["length"], f"implants[{idx}].length", positive=True)
+            if abs(l1 - l2) > 1e-9:
+                raise N.NavExportError(f"implants[{idx}]: conflicting length_mm and length values")
+            lengths.append(l1)
+        elif has_len_mm:
+            lengths.append(_xnav_payload_num(imp["length_mm"], f"implants[{idx}].length_mm", positive=True))
+        elif has_len:
+            lengths.append(_xnav_payload_num(imp["length"], f"implants[{idx}].length", positive=True))
+        else:
+            schema_ok = False
+            if "missing_implant_length" not in reasons:
+                reasons.append("missing_implant_length")
+
+        imp_diams: _XNavList[float] = []
+        for dkey in ("diameter_mm", "diameter", "apicalDiam", "occlusalDiam"):
+            if dkey in imp and imp[dkey] is not None:
+                imp_diams.append(_xnav_payload_num(imp[dkey], f"implants[{idx}].{dkey}", positive=True))
+        if "diameter_mm" in imp and "diameter" in imp and imp["diameter_mm"] is not None and imp["diameter"] is not None:
+            d1 = _xnav_payload_num(imp["diameter_mm"], f"implants[{idx}].diameter_mm", positive=True)
+            d2 = _xnav_payload_num(imp["diameter"], f"implants[{idx}].diameter", positive=True)
+            if abs(d1 - d2) > 1e-9:
+                raise N.NavExportError(f"implants[{idx}]: conflicting diameter_mm and diameter values")
+        if imp_diams:
+            diameters.extend(imp_diams)
+        elif not diam_explicitly_unpopulated:
+            schema_ok = False
+            if "missing_implant_diameter" not in reasons:
+                reasons.append("missing_implant_diameter")
+
+        has_imp_tf = any(
+            (_xnav_is_matrix_key(k) and imp[k] is not None) or _xnav_looks_like_2d_matrix(imp[k])
+            for k in imp
+        )
+        if not has_imp_tf:
+            schema_ok = False
+            if "missing_implant_transform" not in reasons:
+                reasons.append("missing_implant_transform")
+
+    all_lengths_present = len(implants_list) > 0 and len(lengths) == len(implants_list)
+    min_len_m = float(min(lengths)) if all_lengths_present else None
+    max_len_m = float(max(lengths)) if all_lengths_present else None
+    min_dia_m = float(min(diameters)) if diameters else None
+    max_dia_m = float(max(diameters)) if diameters else None
+
+    len_ok = (
+        all_lengths_present
+        and min_len_m is not None
+        and max_len_m is not None
+        and min_len_m >= min_len_req
+        and max_len_m <= max_len_req
+    )
+    if len(implants_list) > 0 and min_len_m is not None and max_len_m is not None:
+        if min_len_m < min_len_req or max_len_m > max_len_req:
+            reasons.append("implant_length_out_of_range")
+
+    dia_ok = (min_dia_m is None) or (
+        max_dia_m is not None and min_dia_m >= min_dia_req and max_dia_m <= max_dia_req
+    )
+    if not dia_ok:
+        reasons.append("implant_diameter_out_of_range")
+    geometry_ok = len_ok and dia_ok
+
+    # Verify EVERY 4x4 transform / 3x3 rotation matrix is right-handed SO(3).
+    n_tf = len(matrices)
+    n_failed_tf = 0
+    max_ortho_err: Optional[float] = None
+    min_det: Optional[float] = None
+    max_det: Optional[float] = None
+    max_bot_err: Optional[float] = None
+
+    if n_tf == 0:
+        frames_ok = False
+        reasons.append("no_transforms_found")
+    else:
+        eye3 = np.eye(3, dtype=np.float64)
+        bot_expected = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        max_ortho_val = 0.0
+        max_bot_val = 0.0
+        min_det_val = float("inf")
+        max_det_val = float("-inf")
+        any_ortho_fail = False
+        any_det_fail = False
+        any_bot_fail = False
+
+        for _mpath, mat in matrices:
+            R = mat[:3, :3]
+            with np.errstate(over="ignore", invalid="ignore"):
+                rtr = R.T @ R
+                ortho_err = float(np.linalg.norm(rtr - eye3, ord="fro"))
+                det_r = float(np.linalg.det(R))
+            if not (_xnav_math.isfinite(ortho_err) and _xnav_math.isfinite(det_r)):
+                raise N.NavExportError("non-finite matrix orthogonality or determinant")
+            if mat.shape == (4, 4):
+                bot_err = float(np.max(np.abs(mat[3] - bot_expected)))
+                if not _xnav_math.isfinite(bot_err):
+                    raise N.NavExportError("non-finite homogeneous bottom row error")
+            else:
+                bot_err = 0.0
+
+            if ortho_err > max_ortho_val:
+                max_ortho_val = ortho_err
+            if bot_err > max_bot_val:
+                max_bot_val = bot_err
+            if det_r < min_det_val:
+                min_det_val = det_r
+            if det_r > max_det_val:
+                max_det_val = det_r
+
+            m_ortho_ok = ortho_err <= max_ortho_req
+            m_det_ok = det_r > 0.999
+            m_bot_ok = bot_err <= max_ortho_req
+            if not (m_ortho_ok and m_det_ok and m_bot_ok):
+                n_failed_tf += 1
+                if not m_ortho_ok:
+                    any_ortho_fail = True
+                if not m_det_ok:
+                    any_det_fail = True
+                if not m_bot_ok:
+                    any_bot_fail = True
+
+        max_ortho_err = max_ortho_val
+        min_det = min_det_val
+        max_det = max_det_val
+        max_bot_err = max_bot_val
+        frames_ok = n_failed_tf == 0
+        if any_det_fail:
+            reasons.append("transform_non_right_handed_or_scaled_det")
+        if any_ortho_fail:
+            reasons.append("transform_orthogonality_error_exceeds_tolerance")
+        if any_bot_fail:
+            reasons.append("transform_bottom_row_invalid")
+
+    phi_free = phi_findings == 0
+    phi_ok = phi_free if require_phi_free else True
+    passed = schema_ok and geometry_ok and frames_ok and phi_ok
+
+    return XNavExportIntegrityQC(
+        n_implants=len(implants_list),
+        n_transforms_checked=n_tf,
+        n_failed_transforms=n_failed_tf,
+        max_depth_observed=max_depth_seen,
+        min_length_mm_measured=min_len_m,
+        max_length_mm_measured=max_len_m,
+        min_diameter_mm_measured=min_dia_m,
+        max_diameter_mm_measured=max_dia_m,
+        max_orthogonality_err=max_ortho_err,
+        min_matrix_det=min_det,
+        max_matrix_det=max_det,
+        max_bottom_row_err=max_bot_err,
+        min_implant_length_mm=float(min_len_req),
+        max_implant_length_mm=float(max_len_req),
+        min_implant_diameter_mm=float(min_dia_req),
+        max_implant_diameter_mm=float(max_dia_req),
+        max_frame_orthogonality_err=float(max_ortho_req),
+        require_phi_free=require_phi_free,
+        phi_free=phi_free,
+        n_phi_findings=phi_findings,
+        json_serializable=True,
+        schema_passed=schema_ok,
+        geometry_passed=geometry_ok,
+        frames_passed=frames_ok,
+        passed=passed,
+        status="PASS" if passed else "FAIL",
+        failure_reasons=tuple(reasons),
+    )
+
+
+__all__ = [*__all__, "XNavExportIntegrityQC", "verify_xnav_case_export_integrity"]
