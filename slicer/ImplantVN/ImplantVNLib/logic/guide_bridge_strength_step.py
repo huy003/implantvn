@@ -1,0 +1,1275 @@
+"""V2-167 (BSP-M6-15): Chairside 3D Slicer logic wrapper for surgical guide
+inter-sleeve resin bridge wall strength & distal free-end cantilever wing
+flexural deflection QC.
+
+RESEARCH ONLY — NOT FOR CLINICAL USE.
+- Pure-Python, strictly read-only, tamper-proof, monkeypatch-proof, PHI-free,
+  ``allow_nan=False`` JSON diagnostics.
+- Explicitly sets ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``,
+  ``requires_doctor_confirmation=True``, ``phi_free=True``, and
+  ``mechanical_test_verified=False``.
+- NEVER mutates ``review_graph``.
+- Reuses canonical zero-echo PHI / DICOM / Vietnamese / F06 guards directly
+  from ``ivn.phi_f06_guard`` (bound at import time; zero duplicated regexes).
+- Independently recomputes every 3D cylinder-to-cylinder bridge wall clearance
+  and Euler-Bernoulli cantilever beam metric from validated raw dataclass
+  ``__dict__`` snapshots, defeating monkeypatched ``.validate()`` or core
+  helpers, and rejects NFC/NFD/NFKC duplicate case/site/wing identifiers.
+"""
+from __future__ import annotations
+
+from dataclasses import fields as _dc_fields
+import json as _json_mod
+import math as _math_mod
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+import unicodedata as _unicodedata_mod
+
+import numpy as _np_mod
+
+from ivn.guide_bridge_strength_qc import (
+    CantileverWingMeasurement as _WING_MEAS_CLS,
+    DistalCantileverWingSpec as _WING_CLS,
+    GUIDE_BRIDGE_STRENGTH_FAILURE_REASONS as _CANONICAL_REASONS,
+    GUIDE_BRIDGE_STRENGTH_FAILURE_REASON_SET as _ALLOWED_REASONS,
+    GuideBridgeStrengthError as _QC_ERROR_CLS,
+    GuideBridgeStrengthQC as _QC_CLS,
+    GuideBridgeStrengthThresholds as _THR_CLS,
+    GuideResinMechanicsSpec as _RESIN_CLS,
+    GuideSleeveHousingSpec as _HOUSING_CLS,
+    InterSleeveBridgePairMeasurement as _PAIR_MEAS_CLS,
+)
+from ivn.phi_f06_guard import (
+    PhiF06GuardError,
+    validate_clean_identifier,
+    validate_clean_nested_payload,
+    validate_closed_failure_reasons,
+    validate_strict_dataclass_dict,
+)
+from ivn.review import ReviewGraph as _REVIEW_GRAPH_CLS
+
+__all__ = [
+    "GuideBridgeStrengthStepError",
+    "guide_bridge_strength_diagnostics",
+]
+
+# Private module-load bindings immune to post-import monkeypatching.
+_JSON_DUMPS = _json_mod.dumps
+_ISFINITE = _math_mod.isfinite
+_HYPOT = _math_mod.hypot
+_SQRT = _math_mod.sqrt
+_SIN = _math_mod.sin
+_ATAN2 = _math_mod.atan2
+_DEGREES = _math_mod.degrees
+_HALF_PI = 0.5 * _math_mod.pi
+_UNICODEDATA_NORMALIZE = _unicodedata_mod.normalize
+_NP_ARRAY = _np_mod.array
+_NP_DOT = _np_mod.dot
+_NP_CROSS = _np_mod.cross
+_NP_FLOAT64 = _np_mod.float64
+
+_VALIDATE_CLEAN_ID = validate_clean_identifier
+_VALIDATE_CLEAN_PAYLOAD = validate_clean_nested_payload
+_VALIDATE_STRICT_DC = validate_strict_dataclass_dict
+_VALIDATE_CLOSED_REASONS = validate_closed_failure_reasons
+
+_REASON_ORDER: Tuple[str, ...] = tuple(_CANONICAL_REASONS)
+_REASON_SET: FrozenSet[str] = frozenset(_ALLOWED_REASONS)
+
+_RESIN_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_RESIN_CLS))
+_HOUSING_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_HOUSING_CLS))
+_WING_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_WING_CLS))
+_THR_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_THR_CLS))
+_PAIR_MEAS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_PAIR_MEAS_CLS))
+_WING_MEAS_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_WING_MEAS_CLS))
+_QC_FIELDS: FrozenSet[str] = frozenset(f.name for f in _dc_fields(_QC_CLS))
+
+_MAX_COORD_MM: float = 1e6
+_MAX_GEOM_SIZE_MM: float = 1e3
+_MAX_MODULUS_MPA: float = 1e7
+_MAX_STRENGTH_MPA: float = 1e6
+_MAX_LOAD_N: float = 1e5
+_MAX_STRESS_RATIO_THR: float = 1e3
+_MAX_SUPPORT_TEETH: int = 64
+_MIN_WING_SPAN_MM: float = 1e-9
+_MAX_HOUSINGS: int = 256
+_MAX_WINGS: int = 256
+_MAX_CASES: int = 256
+
+_BOUNDARY_REL_TOL: float = 1e-9
+_REVERIFY_REL_TOL: float = 1e-11
+_PARALLEL_SIN_TOL: float = 1e-12
+_CYL_OVERLAP_TOL_MM: float = 1e-13
+
+
+class GuideBridgeStrengthStepError(ValueError):
+    """Fail-closed zero-echo error raised by chairside bridge-strength diagnostics."""
+
+
+def _clean_zero(v: float) -> float:
+    return 0.0 if v == 0.0 else v
+
+
+def _canon_key(clean_id: str) -> str:
+    return _UNICODEDATA_NORMALIZE("NFKC", clean_id)
+
+
+def _guard_id(value: object, field_name: str) -> str:
+    try:
+        return _VALIDATE_CLEAN_ID(
+            value,
+            field_name=field_name,
+            ascii_only=False,
+            max_len=128,
+            allow_iso_utc=False,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideBridgeStrengthStepError(str(exc)) from None
+
+
+def _req_float(value: object, label: str) -> float:
+    if type(value) is not float or not _ISFINITE(value):
+        raise GuideBridgeStrengthStepError(f"{label}: INVALID_FLOAT")
+    return _clean_zero(value)
+
+
+def _req_int(value: object, label: str) -> int:
+    if type(value) is not int:
+        raise GuideBridgeStrengthStepError(f"{label}: INVALID_INT")
+    return value
+
+
+def _req_bool(value: object, label: str) -> bool:
+    if type(value) is not bool:
+        raise GuideBridgeStrengthStepError(f"{label}: INVALID_BOOL")
+    return value
+
+
+def _req_vec3(value: object, label: str, *, max_abs: Optional[float]) -> Tuple[float, float, float]:
+    if type(value) is not tuple or len(value) != 3:
+        raise GuideBridgeStrengthStepError(f"{label}: INVALID_VEC3")
+    out = (
+        _req_float(value[0], f"{label}[0]"),
+        _req_float(value[1], f"{label}[1]"),
+        _req_float(value[2], f"{label}[2]"),
+    )
+    if max_abs is not None and any(abs(c) > max_abs for c in out):
+        raise GuideBridgeStrengthStepError(f"{label}: COORD_OUT_OF_RANGE")
+    return out
+
+
+def _safe_unit3(vec: Tuple[float, float, float], label: str) -> Tuple[float, float, float]:
+    x, y, z = vec
+    scale = max(abs(x), abs(y), abs(z))
+    if not _ISFINITE(scale) or scale == 0.0:
+        raise GuideBridgeStrengthStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    sx, sy, sz = x / scale, y / scale, z / scale
+    norm = _HYPOT(sx, sy, sz)
+    if not _ISFINITE(norm) or norm == 0.0:
+        raise GuideBridgeStrengthStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    ux = _clean_zero(sx / norm)
+    uy = _clean_zero(sy / norm)
+    uz = _clean_zero(sz / norm)
+    if not (_ISFINITE(ux) and _ISFINITE(uy) and _ISFINITE(uz)):
+        raise GuideBridgeStrengthStepError(f"{label}: ZERO_OR_NONFINITE_DIRECTION")
+    return (ux, uy, uz)
+
+
+def _dot3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _cross3(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _btol(thr: float) -> float:
+    return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
+
+
+def _fmatch(actual: float, expected: float) -> bool:
+    return abs(actual - expected) <= _REVERIFY_REL_TOL * max(1.0, abs(expected))
+
+
+# =============================================================================
+# Independent Analytical Solver (Immune to Core Module Monkeypatching)
+# =============================================================================
+
+
+def _proj_a(qx: float, qy: float, qz: float, r_a: float, h_a: float) -> Tuple[float, float, float]:
+    px = -h_a if qx < -h_a else (h_a if qx > h_a else qx)
+    rho = _HYPOT(qy, qz)
+    if rho > r_a:
+        sc = r_a / rho
+        return (px, qy * sc, qz * sc)
+    return (px, qy, qz)
+
+
+def _proj_b(
+    px: float,
+    py: float,
+    pz: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    c: float,
+    s: float,
+    r_b: float,
+    h_b: float,
+) -> Tuple[float, float, float]:
+    rx, ry, rz = px - dx, py - dy, pz - dz
+    t_raw = rx * c + ry * s
+    t = -h_b if t_raw < -h_b else (h_b if t_raw > h_b else t_raw)
+    wx, wy, wz = rx - t_raw * c, ry - t_raw * s, rz
+    rho = _HYPOT(wx, wy, wz)
+    if rho > r_b:
+        sc = r_b / rho
+        wx *= sc
+        wy *= sc
+        wz *= sc
+    return (dx + t * c + wx, dy + t * s + wy, dz + wz)
+
+
+def _sup_a(nx: float, ny: float, nz: float, r_a: float, h_a: float) -> Tuple[float, float, float]:
+    ax = h_a if nx >= 0.0 else -h_a
+    rho = _HYPOT(ny, nz)
+    if rho > 0.0:
+        sc = r_a / rho
+        return (ax, ny * sc, nz * sc)
+    return (ax, 0.0, 0.0)
+
+
+def _sup_b(
+    nx: float,
+    ny: float,
+    nz: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    c: float,
+    s: float,
+    r_b: float,
+    h_b: float,
+) -> Tuple[float, float, float]:
+    dot = nx * c + ny * s
+    t = h_b if dot >= 0.0 else -h_b
+    wx, wy, wz = nx - dot * c, ny - dot * s, nz
+    rho = _HYPOT(wx, wy, wz)
+    if rho > 0.0:
+        sc = r_b / rho
+        return (dx + t * c + wx * sc, dy + t * s + wy * sc, dz + wz * sc)
+    return (dx + t * c, dy + t * s, dz)
+
+
+def _cp_seg(a: Any, b: Any) -> Tuple[Any, List[int], List[float]]:
+    ab = b - a
+    d = float(_NP_DOT(ab, ab))
+    if d <= 1e-30:
+        return a.copy(), [0], [1.0]
+    t = -float(_NP_DOT(a, ab)) / d
+    if t <= 0.0:
+        return a.copy(), [0], [1.0]
+    if t >= 1.0:
+        return b.copy(), [1], [1.0]
+    return a + t * ab, [0, 1], [1.0 - t, t]
+
+
+def _cp_tri(a: Any, b: Any, c: Any) -> Tuple[Any, List[int], List[float]]:
+    ab, ac, ao = b - a, c - a, -a
+    d1, d2 = float(_NP_DOT(ab, ao)), float(_NP_DOT(ac, ao))
+    if d1 <= 0.0 and d2 <= 0.0:
+        return a.copy(), [0], [1.0]
+    bo = -b
+    d3, d4 = float(_NP_DOT(ab, bo)), float(_NP_DOT(ac, bo))
+    if d3 >= 0.0 and d4 <= d3:
+        return b.copy(), [1], [1.0]
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        v = d1 / (d1 - d3)
+        return a + v * ab, [0, 1], [1.0 - v, v]
+    co = -c
+    d5, d6 = float(_NP_DOT(ab, co)), float(_NP_DOT(ac, co))
+    if d6 >= 0.0 and d5 <= d6:
+        return c.copy(), [2], [1.0]
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        w = d2 / (d2 - d6)
+        return a + w * ac, [0, 2], [1.0 - w, w]
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b + w * (c - b), [1, 2], [1.0 - w, w]
+    den = 1.0 / (va + vb + vc)
+    v, w = vb * den, vc * den
+    return a + v * ab + w * ac, [0, 1, 2], [1.0 - v - w, v, w]
+
+
+def _cp_tet(pts: List[Any]) -> Tuple[Optional[Any], List[int], List[float]]:
+    best_p: Optional[Any] = None
+    best_d2 = float("inf")
+    best_k: List[int] = [0, 1, 2, 3]
+    best_w: List[float] = [0.25, 0.25, 0.25, 0.25]
+    inside = True
+    for i, j, k, opp in ((0, 1, 2, 3), (0, 2, 3, 1), (0, 3, 1, 2), (1, 3, 2, 0)):
+        pi, pj, pk, po = pts[i], pts[j], pts[k], pts[opp]
+        n = _NP_CROSS(pj - pi, pk - pi)
+        s_opp = float(_NP_DOT(n, po - pi))
+        s_o = float(_NP_DOT(n, -pi))
+        if s_opp * s_o < 0.0 or (s_opp == 0.0 and s_o != 0.0):
+            inside = False
+            q, keep, w = _cp_tri(pi, pj, pk)
+            d2 = float(_NP_DOT(q, q))
+            if d2 < best_d2:
+                best_p, best_d2 = q, d2
+                best_k = [[i, j, k][m] for m in keep]
+                best_w = w
+    if inside:
+        return None, [0, 1, 2, 3], [0.25, 0.25, 0.25, 0.25]
+    return best_p, best_k, best_w
+
+
+def _spg_step(
+    q_init: Tuple[float, float, float],
+    r_a: float,
+    h_a: float,
+    r_b: float,
+    h_b: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    c: float,
+    s: float,
+    best_u: float,
+    best_l: float,
+    max_iter: int,
+) -> Tuple[float, float, Tuple[float, float, float], Tuple[float, float, float]]:
+    qx, qy, qz = q_init
+    px, py, pz = _proj_a(qx, qy, qz, r_a, h_a)
+    gx, gy, gz = qx - px, qy - py, qz - pz
+    best_q = (qx, qy, qz)
+    alpha = 1.0
+    for it in range(max_iter):
+        u = _HYPOT(gx, gy, gz)
+        if u < best_u:
+            best_u = u
+            best_q = (qx, qy, qz)
+        if best_u <= _CYL_OVERLAP_TOL_MM:
+            return 0.0, 0.0, best_q, (0.0, 0.0, 0.0)
+        nx, ny, nz = gx / u, gy / u, gz / u
+        sa = _sup_a(nx, ny, nz, r_a, h_a)
+        sb = _sup_b(-nx, -ny, -nz, dx, dy, dz, c, s, r_b, h_b)
+        lb = (sb[0] - sa[0]) * nx + (sb[1] - sa[1]) * ny + (sb[2] - sa[2]) * nz
+        if lb > best_l:
+            best_l = lb
+        if best_u - best_l <= 1e-13 * max(1.0, best_u):
+            return best_u, best_l, best_q, (gx, gy, gz)
+        f_cur = 0.5 * u * u
+        step = alpha
+        accepted = False
+        tx, ty, tz = qx, qy, qz
+        tpx, tpy, tpz = px, py, pz
+        tgx, tgy, tgz = gx, gy, gz
+        for _ in range(20):
+            tx, ty, tz = _proj_b(
+                qx - step * gx, qy - step * gy, qz - step * gz, dx, dy, dz, c, s, r_b, h_b
+            )
+            tpx, tpy, tpz = _proj_a(tx, ty, tz, r_a, h_a)
+            tgx, tgy, tgz = tx - tpx, ty - tpy, tz - tpz
+            if 0.5 * (tgx * tgx + tgy * tgy + tgz * tgz) < f_cur:
+                accepted = True
+                break
+            step *= 0.5
+        if not accepted:
+            tx, ty, tz = _proj_b(px, py, pz, dx, dy, dz, c, s, r_b, h_b)
+            tpx, tpy, tpz = _proj_a(tx, ty, tz, r_a, h_a)
+            tgx, tgy, tgz = tx - tpx, ty - tpy, tz - tpz
+        dqx, dqy, dqz = tx - qx, ty - qy, tz - qz
+        dgx, dgy, dgz = tgx - gx, tgy - gy, tgz - gz
+        s_dot_y = dqx * dgx + dqy * dgy + dqz * dgz
+        if s_dot_y > 1e-32:
+            if it % 2 == 0:
+                alpha = (dqx * dqx + dqy * dqy + dqz * dqz) / s_dot_y
+            else:
+                alpha = s_dot_y / max(1e-32, dgx * dgx + dgy * dgy + dgz * dgz)
+            alpha = max(1.0, min(alpha, 1e12))
+        else:
+            alpha = 1.0
+        qx, qy, qz = tx, ty, tz
+        px, py, pz = tpx, tpy, tpz
+        gx, gy, gz = tgx, tgy, tgz
+    return best_u, best_l, best_q, (gx, gy, gz)
+
+
+def _indep_cyl_dist_intrinsic(
+    r_a: float,
+    h_a: float,
+    r_b: float,
+    h_b: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    c: float,
+    s: float,
+) -> float:
+    best_u = float("inf")
+    best_l = 0.0
+    best_q: Tuple[float, float, float] = (dx, dy, dz)
+    for seed in (
+        (dx, dy, dz),
+        (dx + h_b * c, dy + h_b * s, dz),
+        (dx - h_b * c, dy - h_b * s, dz),
+        _proj_b(h_a, 0.0, 0.0, dx, dy, dz, c, s, r_b, h_b),
+        _proj_b(-h_a, 0.0, 0.0, dx, dy, dz, c, s, r_b, h_b),
+    ):
+        px, py, pz = _proj_a(seed[0], seed[1], seed[2], r_a, h_a)
+        qx, qy, qz = _proj_b(px, py, pz, dx, dy, dz, c, s, r_b, h_b)
+        px, py, pz = _proj_a(qx, qy, qz, r_a, h_a)
+        u = _HYPOT(qx - px, qy - py, qz - pz)
+        if u < best_u:
+            best_u = u
+            best_q = (qx, qy, qz)
+        if u <= _CYL_OVERLAP_TOL_MM:
+            return 0.0
+        nx, ny, nz = (qx - px) / u, (qy - py) / u, (qz - pz) / u
+        sa = _sup_a(nx, ny, nz, r_a, h_a)
+        sb = _sup_b(-nx, -ny, -nz, dx, dy, dz, c, s, r_b, h_b)
+        lb = (sb[0] - sa[0]) * nx + (sb[1] - sa[1]) * ny + (sb[2] - sa[2]) * nz
+        if lb > best_l:
+            best_l = lb
+        if best_u - best_l <= 1e-13 * max(1.0, best_u):
+            return _clean_zero(best_u)
+
+    best_u, best_l, best_q, g_vec = _spg_step(
+        best_q, r_a, h_a, r_b, h_b, dx, dy, dz, c, s, best_u, best_l, 60
+    )
+    if best_u <= _CYL_OVERLAP_TOL_MM:
+        return 0.0
+    if best_u - best_l <= 1e-13 * max(1.0, best_u):
+        return _clean_zero(best_u)
+
+    def _sup(vx: float, vy: float, vz: float) -> Tuple[Any, Tuple[float, float, float]]:
+        bx, by, bz = _sup_b(vx, vy, vz, dx, dy, dz, c, s, r_b, h_b)
+        ax, ay, az = _sup_a(-vx, -vy, -vz, r_a, h_a)
+        return _NP_ARRAY([bx - ax, by - ay, bz - az], dtype=_NP_FLOAT64), (bx, by, bz)
+
+    v = _NP_ARRAY(g_vec, dtype=_NP_FLOAT64)
+    w0, b0 = _sup(-float(v[0]), -float(v[1]), -float(v[2]))
+    simp_w: List[Any] = [v.copy(), w0]
+    simp_b: List[Tuple[float, float, float]] = [best_q, b0]
+    v, keep, weights = _cp_seg(simp_w[0], simp_w[1])
+    simp_w = [simp_w[i] for i in keep]
+    simp_b = [simp_b[i] for i in keep]
+
+    for _ in range(200):
+        vv = float(_NP_DOT(v, v))
+        if vv <= _CYL_OVERLAP_TOL_MM * _CYL_OVERLAP_TOL_MM:
+            return 0.0
+        nv = _SQRT(vv)
+        if nv < best_u:
+            best_u = nv
+            best_q = (
+                sum(weights[i] * simp_b[i][0] for i in range(len(keep))),
+                sum(weights[i] * simp_b[i][1] for i in range(len(keep))),
+                sum(weights[i] * simp_b[i][2] for i in range(len(keep))),
+            )
+        w, bw = _sup(-float(v[0]), -float(v[1]), -float(v[2]))
+        lb = float(_NP_DOT(w, v)) / nv
+        if lb > best_l:
+            best_l = lb
+        if best_u - best_l <= 1e-13 * max(1.0, best_u):
+            return _clean_zero(best_u)
+        if any(float(_NP_DOT(w - s_, w - s_)) <= 1e-30 for s_ in simp_w):
+            break
+        simp_w.append(w)
+        simp_b.append(bw)
+        n_s = len(simp_w)
+        if n_s == 2:
+            v, keep, weights = _cp_seg(simp_w[0], simp_w[1])
+        elif n_s == 3:
+            v, keep, weights = _cp_tri(simp_w[0], simp_w[1], simp_w[2])
+        else:
+            vq, keep, weights = _cp_tet(simp_w)
+            if vq is None:
+                return 0.0
+            v = vq
+        simp_w = [simp_w[i] for i in keep]
+        simp_b = [simp_b[i] for i in keep]
+
+    best_u, _, _, _ = _spg_step(
+        best_q, r_a, h_a, r_b, h_b, dx, dy, dz, c, s, best_u, best_l, 60
+    )
+    if best_u <= _CYL_OVERLAP_TOL_MM:
+        return 0.0
+    return _clean_zero(best_u)
+
+
+def _indep_pair_clearance(
+    c_a: Tuple[float, float, float],
+    u_a: Tuple[float, float, float],
+    r_a: float,
+    h_a_full: float,
+    c_b: Tuple[float, float, float],
+    u_b: Tuple[float, float, float],
+    r_b: float,
+    h_b_full: float,
+) -> Tuple[float, float, float, bool]:
+    delta = (c_b[0] - c_a[0], c_b[1] - c_a[1], c_b[2] - c_a[2])
+    center_dist = _clean_zero(_HYPOT(delta[0], delta[1], delta[2]))
+    h_a = 0.5 * h_a_full
+    h_b = 0.5 * h_b_full
+
+    cos_raw = _dot3(u_a, u_b)
+    if cos_raw < 0.0:
+        u_b_al = (-u_b[0], -u_b[1], -u_b[2])
+        cos_al = -cos_raw
+    else:
+        u_b_al = u_b
+        cos_al = cos_raw
+    if cos_al > 1.0:
+        cos_al = 1.0
+
+    cross = _cross3(u_a, u_b_al)
+    sin_al = _HYPOT(cross[0], cross[1], cross[2])
+    angle_deg = _clean_zero(_DEGREES(_ATAN2(sin_al, cos_al)))
+
+    if sin_al <= _PARALLEL_SIN_TOL:
+        d_par = _dot3(delta, u_a)
+        d_perp_vec = (
+            delta[0] - d_par * u_a[0],
+            delta[1] - d_par * u_a[1],
+            delta[2] - d_par * u_a[2],
+        )
+        d_perp = _HYPOT(d_perp_vec[0], d_perp_vec[1], d_perp_vec[2])
+        g_par = max(0.0, abs(d_par) - (h_a + h_b))
+        g_perp = max(0.0, d_perp - (r_a + r_b))
+        clearance = _clean_zero(_HYPOT(g_par, g_perp))
+        overlapping = clearance <= _CYL_OVERLAP_TOL_MM
+        if overlapping:
+            clearance = 0.0
+        return center_dist, angle_deg, clearance, overlapping
+
+    e1 = u_a
+    v_perp = (
+        u_b_al[0] - cos_al * e1[0],
+        u_b_al[1] - cos_al * e1[1],
+        u_b_al[2] - cos_al * e1[2],
+    )
+    v_norm = _HYPOT(v_perp[0], v_perp[1], v_perp[2])
+    e2 = (v_perp[0] / v_norm, v_perp[1] / v_norm, v_perp[2] / v_norm)
+    e3 = _cross3(e1, e2)
+    e3_norm = _HYPOT(e3[0], e3[1], e3[2])
+    e3 = (e3[0] / e3_norm, e3[1] / e3_norm, e3[2] / e3_norm)
+
+    dx = _dot3(delta, e1)
+    dy = _dot3(delta, e2)
+    dz = abs(_dot3(delta, e3))
+    c_int = max(0.0, min(1.0, cos_al))
+    s_int = _SQRT(max(0.0, 1.0 - c_int * c_int))
+    if s_int <= _PARALLEL_SIN_TOL:
+        g_par = max(0.0, abs(dx) - (h_a + h_b))
+        g_perp = max(0.0, _HYPOT(dy, dz) - (r_a + r_b))
+        clearance = _clean_zero(_HYPOT(g_par, g_perp))
+    else:
+        clearance = _indep_cyl_dist_intrinsic(r_a, h_a, r_b, h_b, dx, dy, dz, c_int, s_int)
+    overlapping = clearance <= _CYL_OVERLAP_TOL_MM
+    if overlapping:
+        clearance = 0.0
+    return center_dist, angle_deg, clearance, overlapping
+
+
+def _independent_recompute(
+    resin: Dict[str, Any],
+    housings: List[Dict[str, Any]],
+    wings: List[Dict[str, Any]],
+    thr: Dict[str, Any],
+) -> Dict[str, Any]:
+    e_mpa: float = resin["flexural_modulus_mpa"]
+    sig_f_mpa: float = resin["flexural_strength_mpa"]
+
+    min_wall_thr: float = thr["min_inter_sleeve_bridge_wall_mm"]
+    max_span_thr: float = thr["max_cantilever_wing_span_mm"]
+    max_defl_thr: float = thr["max_wing_deflection_mm"]
+    max_apex_thr: float = thr["max_induced_apical_error_mm"]
+    max_sr_thr: float = thr["max_wing_bending_stress_ratio"]
+    min_teeth_thr: int = thr["min_supporting_teeth_for_free_end"]
+
+    wall_tol = _btol(min_wall_thr)
+    span_tol = _btol(max_span_thr)
+    defl_tol = _btol(max_defl_thr)
+    apex_tol = _btol(max_apex_thr)
+    sr_tol = _btol(max_sr_thr)
+
+    s_housings = sorted(housings, key=lambda h: (_canon_key(h["site_id"]), h["site_id"]))
+    s_wings = sorted(wings, key=lambda w: (_canon_key(w["wing_id"]), w["wing_id"]))
+
+    max_reach = max(h["drill_reach_to_apex_mm"] for h in s_housings)
+    u_axes = [h["axis_unit_lps"] for h in s_housings]
+
+    pair_rows: List[Dict[str, Any]] = []
+    min_bridge_wall: Optional[float] = None
+    bridge_wall_failed = False
+
+    n_h = len(s_housings)
+    for i in range(n_h):
+        ha = s_housings[i]
+        ua = u_axes[i]
+        for j in range(i + 1, n_h):
+            hb = s_housings[j]
+            ub = u_axes[j]
+            cd, ang, clr, ov = _indep_pair_clearance(
+                ha["center_lps"],
+                ua,
+                ha["outer_housing_radius_mm"],
+                ha["sleeve_height_mm"],
+                hb["center_lps"],
+                ub,
+                hb["outer_housing_radius_mm"],
+                hb["sleeve_height_mm"],
+            )
+            ok_pair = (not ov) and (clr >= min_wall_thr - wall_tol)
+            if not ok_pair:
+                bridge_wall_failed = True
+            if min_bridge_wall is None or clr < min_bridge_wall:
+                min_bridge_wall = clr
+            pair_rows.append(
+                {
+                    "site_id_a": ha["site_id"],
+                    "site_id_b": hb["site_id"],
+                    "center_distance_mm": cd,
+                    "inter_axis_angle_deg": ang,
+                    "bridge_wall_clearance_mm": clr,
+                    "housings_overlapping": ov,
+                    "passed_bridge_wall": ok_pair,
+                }
+            )
+
+    wing_rows: List[Dict[str, Any]] = []
+    max_span: Optional[float] = None
+    max_defl: Optional[float] = None
+    max_apex: Optional[float] = None
+    max_sr: Optional[float] = None
+    min_teeth_obs: Optional[int] = None
+
+    span_failed = False
+    defl_failed = False
+    apex_failed = False
+    stress_failed = False
+    support_failed = False
+
+    for wd in s_wings:
+        anc = wd["anchor_fulcrum_lps"]
+        lod = wd["loaded_sleeve_lps"]
+        w_mm = wd["wing_width_mm"]
+        t_mm = wd["wing_thickness_mm"]
+        f_n = wd["axial_drill_load_n"]
+        teeth = wd["supporting_tooth_count"]
+        has_stop = wd["has_mucosa_stop_or_pin"]
+
+        span = _clean_zero(_HYPOT(lod[0] - anc[0], lod[1] - anc[1], lod[2] - anc[2]))
+        inertia = _clean_zero((w_mm * t_mm * t_mm * t_mm) / 12.0)
+        sec_mod = _clean_zero((w_mm * t_mm * t_mm) / 6.0)
+        if not (_ISFINITE(inertia) and inertia > 0.0 and _ISFINITE(sec_mod) and sec_mod > 0.0):
+            raise GuideBridgeStrengthStepError("wing_section: INVALID_SECTION_MODULUS")
+        ei = e_mpa * inertia
+        if not (_ISFINITE(ei) and ei > 0.0):
+            raise GuideBridgeStrengthStepError("wing_stiffness: INVALID_EI")
+
+        delta = _clean_zero((f_n * span * span * span) / (3.0 * ei))
+        theta_rad = _clean_zero((f_n * span * span) / (2.0 * ei))
+        theta_deg = _clean_zero(_DEGREES(theta_rad))
+        lat_apical = max_reach * _SIN(min(theta_rad, _HALF_PI))
+        err_apex = _clean_zero(_HYPOT(delta, lat_apical))
+        stress_mpa = _clean_zero((f_n * span) / sec_mod)
+        stress_ratio = _clean_zero(stress_mpa / sig_f_mpa)
+
+        for v in (delta, theta_rad, theta_deg, err_apex, stress_mpa, stress_ratio):
+            if not (_ISFINITE(v) and v > 0.0):
+                raise GuideBridgeStrengthStepError("wing_metrics: NON_FINITE_OR_NON_POSITIVE")
+
+        ok_span = span <= max_span_thr + span_tol
+        ok_defl = delta <= max_defl_thr + defl_tol
+        ok_apex = err_apex <= max_apex_thr + apex_tol
+        ok_stress = stress_ratio <= max_sr_thr + sr_tol
+        ok_support = (teeth >= min_teeth_thr) or has_stop
+
+        if not ok_span:
+            span_failed = True
+        if not ok_defl:
+            defl_failed = True
+        if not ok_apex:
+            apex_failed = True
+        if not ok_stress:
+            stress_failed = True
+        if not ok_support:
+            support_failed = True
+
+        if max_span is None or span > max_span:
+            max_span = span
+        if max_defl is None or delta > max_defl:
+            max_defl = delta
+        if max_apex is None or err_apex > max_apex:
+            max_apex = err_apex
+        if max_sr is None or stress_ratio > max_sr:
+            max_sr = stress_ratio
+        if min_teeth_obs is None or teeth < min_teeth_obs:
+            min_teeth_obs = teeth
+
+        wing_rows.append(
+            {
+                "wing_id": wd["wing_id"],
+                "cantilever_span_mm": span,
+                "moment_of_inertia_mm4": inertia,
+                "section_modulus_mm3": sec_mod,
+                "tip_deflection_mm": delta,
+                "bending_slope_rad": theta_rad,
+                "bending_slope_deg": theta_deg,
+                "max_drill_reach_mm": max_reach,
+                "induced_apical_error_mm": err_apex,
+                "bending_stress_mpa": stress_mpa,
+                "bending_stress_ratio": stress_ratio,
+                "supporting_tooth_count": teeth,
+                "has_mucosa_stop_or_pin": has_stop,
+                "support_adequate": ok_support,
+                "passed_wing": (ok_span and ok_defl and ok_apex and ok_stress and ok_support),
+            }
+        )
+
+    reasons: List[str] = []
+    if bridge_wall_failed:
+        reasons.append("INTER_SLEEVE_BRIDGE_TOO_THIN")
+    if span_failed:
+        reasons.append("CANTILEVER_WING_SPAN_EXCEEDED")
+    if defl_failed:
+        reasons.append("CANTILEVER_WING_DEFLECTION_EXCEEDED")
+    if apex_failed:
+        reasons.append("INDUCED_APICAL_DEVIATION_EXCEEDED")
+    if stress_failed:
+        reasons.append("WING_BENDING_STRESS_EXCEEDED")
+    if support_failed:
+        reasons.append("INSUFFICIENT_FREE_END_SUPPORT")
+
+    passed = len(reasons) == 0
+    return {
+        "n_housings": n_h,
+        "n_housing_pairs": len(pair_rows),
+        "n_wings": len(wing_rows),
+        "max_drill_reach_mm": max_reach,
+        "min_inter_sleeve_bridge_wall_mm": min_bridge_wall,
+        "max_cantilever_wing_span_mm": max_span,
+        "max_wing_deflection_mm": max_defl,
+        "max_induced_apical_error_mm": max_apex,
+        "max_wing_bending_stress_ratio": max_sr,
+        "min_wing_supporting_teeth": min_teeth_obs,
+        "per_pair": pair_rows,
+        "per_wing": wing_rows,
+        "failure_reasons": tuple(reasons),
+        "passed": passed,
+        "status": "PASS" if passed else "FAIL",
+    }
+
+
+def _inspect_review_graph_readonly(review_graph: Any) -> Dict[str, Any]:
+    """Read-only inspection of optional ``ReviewGraph`` (NEVER mutates state)."""
+    if review_graph is None:
+        return {"attached": False, "mutated": False}
+    if type(review_graph) is not _REVIEW_GRAPH_CLS:
+        raise GuideBridgeStrengthStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
+    try:
+        artifacts = object.__getattribute__(review_graph, "a")
+        log_entries = object.__getattribute__(review_graph, "log")
+    except AttributeError:
+        raise GuideBridgeStrengthStepError("review_graph: MALFORMED_STATE") from None
+    if type(artifacts) is not dict or type(log_entries) is not list:
+        raise GuideBridgeStrengthStepError("review_graph: MALFORMED_CONTAINERS")
+    return {
+        "attached": True,
+        "mutated": False,
+        "n_artifacts": int(len(artifacts)),
+        "n_log_entries": int(len(log_entries)),
+    }
+
+
+def _verify_and_serialize_case(qc_obj: Any, idx: int) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
+    prefix = f"qc_results[{idx}]"
+    try:
+        raw_qc = _VALIDATE_STRICT_DC(
+            qc_obj,
+            _QC_FIELDS,
+            label=prefix,
+            expected_type=_QC_CLS,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideBridgeStrengthStepError(str(exc)) from None
+
+    # Validate nested resin spec directly from __dict__
+    try:
+        raw_resin = _VALIDATE_STRICT_DC(
+            raw_qc["resin"],
+            _RESIN_FIELDS,
+            label=f"{prefix}.resin",
+            expected_type=_RESIN_CLS,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideBridgeStrengthStepError(str(exc)) from None
+    resin_code = _guard_id(raw_resin["resin_code"], f"{prefix}.resin.resin_code")
+    e_mpa = _req_float(raw_resin["flexural_modulus_mpa"], f"{prefix}.resin.flexural_modulus_mpa")
+    sig_mpa = _req_float(raw_resin["flexural_strength_mpa"], f"{prefix}.resin.flexural_strength_mpa")
+    if not (0.0 < e_mpa <= _MAX_MODULUS_MPA) or not (0.0 < sig_mpa <= _MAX_STRENGTH_MPA):
+        raise GuideBridgeStrengthStepError(f"{prefix}.resin: OUT_OF_RANGE")
+    resin_clean: Dict[str, Any] = {
+        "resin_code": resin_code,
+        "flexural_modulus_mpa": e_mpa,
+        "flexural_strength_mpa": sig_mpa,
+    }
+
+    # Validate nested thresholds directly from __dict__
+    try:
+        raw_thr = _VALIDATE_STRICT_DC(
+            raw_qc["thresholds"],
+            _THR_FIELDS,
+            label=f"{prefix}.thresholds",
+            expected_type=_THR_CLS,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideBridgeStrengthStepError(str(exc)) from None
+    min_wall_thr = _req_float(
+        raw_thr["min_inter_sleeve_bridge_wall_mm"], f"{prefix}.thresholds.min_inter_sleeve_bridge_wall_mm"
+    )
+    max_span_thr = _req_float(
+        raw_thr["max_cantilever_wing_span_mm"], f"{prefix}.thresholds.max_cantilever_wing_span_mm"
+    )
+    max_defl_thr = _req_float(
+        raw_thr["max_wing_deflection_mm"], f"{prefix}.thresholds.max_wing_deflection_mm"
+    )
+    max_apex_thr = _req_float(
+        raw_thr["max_induced_apical_error_mm"], f"{prefix}.thresholds.max_induced_apical_error_mm"
+    )
+    max_sr_thr = _req_float(
+        raw_thr["max_wing_bending_stress_ratio"], f"{prefix}.thresholds.max_wing_bending_stress_ratio"
+    )
+    min_teeth_thr = _req_int(
+        raw_thr["min_supporting_teeth_for_free_end"], f"{prefix}.thresholds.min_supporting_teeth_for_free_end"
+    )
+    if (
+        not (0.0 < min_wall_thr <= _MAX_GEOM_SIZE_MM)
+        or not (0.0 < max_span_thr <= _MAX_GEOM_SIZE_MM)
+        or not (0.0 < max_defl_thr <= _MAX_GEOM_SIZE_MM)
+        or not (0.0 < max_apex_thr <= _MAX_GEOM_SIZE_MM)
+        or not (0.0 < max_sr_thr <= _MAX_STRESS_RATIO_THR)
+        or not (0 <= min_teeth_thr <= _MAX_SUPPORT_TEETH)
+    ):
+        raise GuideBridgeStrengthStepError(f"{prefix}.thresholds: OUT_OF_RANGE")
+    thr_clean: Dict[str, Any] = {
+        "min_inter_sleeve_bridge_wall_mm": min_wall_thr,
+        "max_cantilever_wing_span_mm": max_span_thr,
+        "max_wing_deflection_mm": max_defl_thr,
+        "max_induced_apical_error_mm": max_apex_thr,
+        "max_wing_bending_stress_ratio": max_sr_thr,
+        "min_supporting_teeth_for_free_end": min_teeth_thr,
+    }
+
+    case_id = _guard_id(raw_qc["case_id"], f"{prefix}.case_id")
+
+    # Validate housings directly from __dict__ with NFC/NFD/NFKC dup rejection
+    raw_housings = raw_qc["housings"]
+    if type(raw_housings) is not tuple or len(raw_housings) < 1 or len(raw_housings) > _MAX_HOUSINGS:
+        raise GuideBridgeStrengthStepError(f"{prefix}.housings: INVALID_TUPLE_OR_COUNT")
+    housings_clean: List[Dict[str, Any]] = []
+    seen_site_keys: Set[str] = set()
+    for h_idx, h in enumerate(raw_housings):
+        try:
+            hd = _VALIDATE_STRICT_DC(
+                h,
+                _HOUSING_FIELDS,
+                label=f"{prefix}.housings[{h_idx}]",
+                expected_type=_HOUSING_CLS,
+            )
+        except PhiF06GuardError as exc:
+            raise GuideBridgeStrengthStepError(str(exc)) from None
+        sid = _guard_id(hd["site_id"], f"{prefix}.housings[{h_idx}].site_id")
+        skey = _canon_key(sid)
+        if skey in seen_site_keys:
+            raise GuideBridgeStrengthStepError(f"{prefix}.housings: DUPLICATE_SITE_ID")
+        seen_site_keys.add(skey)
+        ctr = _req_vec3(hd["center_lps"], f"{prefix}.housings[{h_idx}].center_lps", max_abs=_MAX_COORD_MM)
+        ax = _req_vec3(hd["axis_lps"], f"{prefix}.housings[{h_idx}].axis_lps", max_abs=None)
+        u_ax = _safe_unit3(ax, f"{prefix}.housings[{h_idx}].axis_lps")
+        rad = _req_float(hd["outer_housing_radius_mm"], f"{prefix}.housings[{h_idx}].outer_housing_radius_mm")
+        hgt = _req_float(hd["sleeve_height_mm"], f"{prefix}.housings[{h_idx}].sleeve_height_mm")
+        reach = _req_float(hd["drill_reach_to_apex_mm"], f"{prefix}.housings[{h_idx}].drill_reach_to_apex_mm")
+        if (
+            not (0.0 < rad <= _MAX_GEOM_SIZE_MM)
+            or not (0.0 < hgt <= _MAX_GEOM_SIZE_MM)
+            or not (0.0 < reach <= _MAX_GEOM_SIZE_MM)
+        ):
+            raise GuideBridgeStrengthStepError(f"{prefix}.housings[{h_idx}]: OUT_OF_RANGE")
+        housings_clean.append(
+            {
+                "site_id": sid,
+                "center_lps": ctr,
+                "axis_lps": ax,
+                "axis_unit_lps": u_ax,
+                "outer_housing_radius_mm": rad,
+                "sleeve_height_mm": hgt,
+                "drill_reach_to_apex_mm": reach,
+            }
+        )
+
+    # Validate wings directly from __dict__ with NFC/NFD/NFKC dup rejection
+    raw_wings = raw_qc["wings"]
+    if type(raw_wings) is not tuple or len(raw_wings) > _MAX_WINGS:
+        raise GuideBridgeStrengthStepError(f"{prefix}.wings: INVALID_TUPLE_OR_COUNT")
+    if len(housings_clean) < 2 and len(raw_wings) == 0:
+        raise GuideBridgeStrengthStepError(f"{prefix}: NO_BRIDGE_PAIRS_OR_WINGS_TO_EVALUATE")
+    wings_clean: List[Dict[str, Any]] = []
+    seen_wing_keys: Set[str] = set()
+    for w_idx, w in enumerate(raw_wings):
+        try:
+            wd = _VALIDATE_STRICT_DC(
+                w,
+                _WING_FIELDS,
+                label=f"{prefix}.wings[{w_idx}]",
+                expected_type=_WING_CLS,
+            )
+        except PhiF06GuardError as exc:
+            raise GuideBridgeStrengthStepError(str(exc)) from None
+        wid = _guard_id(wd["wing_id"], f"{prefix}.wings[{w_idx}].wing_id")
+        wkey = _canon_key(wid)
+        if wkey in seen_wing_keys:
+            raise GuideBridgeStrengthStepError(f"{prefix}.wings: DUPLICATE_WING_ID")
+        seen_wing_keys.add(wkey)
+        anc = _req_vec3(wd["anchor_fulcrum_lps"], f"{prefix}.wings[{w_idx}].anchor_fulcrum_lps", max_abs=_MAX_COORD_MM)
+        lod = _req_vec3(wd["loaded_sleeve_lps"], f"{prefix}.wings[{w_idx}].loaded_sleeve_lps", max_abs=_MAX_COORD_MM)
+        span_chk = _HYPOT(lod[0] - anc[0], lod[1] - anc[1], lod[2] - anc[2])
+        if not _ISFINITE(span_chk) or span_chk <= _MIN_WING_SPAN_MM:
+            raise GuideBridgeStrengthStepError(f"{prefix}.wings[{w_idx}]: DEGENERATE_SPAN")
+        width = _req_float(wd["wing_width_mm"], f"{prefix}.wings[{w_idx}].wing_width_mm")
+        thick = _req_float(wd["wing_thickness_mm"], f"{prefix}.wings[{w_idx}].wing_thickness_mm")
+        load = _req_float(wd["axial_drill_load_n"], f"{prefix}.wings[{w_idx}].axial_drill_load_n")
+        teeth = _req_int(wd["supporting_tooth_count"], f"{prefix}.wings[{w_idx}].supporting_tooth_count")
+        stop = _req_bool(wd["has_mucosa_stop_or_pin"], f"{prefix}.wings[{w_idx}].has_mucosa_stop_or_pin")
+        if (
+            not (0.0 < width <= _MAX_GEOM_SIZE_MM)
+            or not (0.0 < thick <= _MAX_GEOM_SIZE_MM)
+            or not (0.0 < load <= _MAX_LOAD_N)
+            or not (0 <= teeth <= _MAX_SUPPORT_TEETH)
+        ):
+            raise GuideBridgeStrengthStepError(f"{prefix}.wings[{w_idx}]: OUT_OF_RANGE")
+        wings_clean.append(
+            {
+                "wing_id": wid,
+                "anchor_fulcrum_lps": anc,
+                "loaded_sleeve_lps": lod,
+                "wing_width_mm": width,
+                "wing_thickness_mm": thick,
+                "axial_drill_load_n": load,
+                "supporting_tooth_count": teeth,
+                "has_mucosa_stop_or_pin": stop,
+            }
+        )
+
+    # Validate closed failure reasons & governance markers
+    try:
+        reasons = _VALIDATE_CLOSED_REASONS(
+            raw_qc["failure_reasons"],
+            _REASON_SET,
+            field_name=f"{prefix}.failure_reasons",
+        )
+    except PhiF06GuardError as exc:
+        raise GuideBridgeStrengthStepError(str(exc)) from None
+
+    status = raw_qc["status"]
+    if type(status) is not str or status not in ("PASS", "FAIL"):
+        raise GuideBridgeStrengthStepError(f"{prefix}.status: INVALID_STATUS")
+    passed = _req_bool(raw_qc["passed"], f"{prefix}.passed")
+
+    if type(raw_qc["frame"]) is not str or raw_qc["frame"] != "CBCT_LPS":
+        raise GuideBridgeStrengthStepError(f"{prefix}.frame: MUST_BE_CBCT_LPS")
+    if type(raw_qc["units"]) is not str or raw_qc["units"] != "mm":
+        raise GuideBridgeStrengthStepError(f"{prefix}.units: MUST_BE_MM")
+    if type(raw_qc["evidence_tier"]) is not str or raw_qc["evidence_tier"] != "ESTIMATED":
+        raise GuideBridgeStrengthStepError(f"{prefix}.evidence_tier: MUST_BE_ESTIMATED")
+    if type(raw_qc["review_mode"]) is not str or raw_qc["review_mode"] != "draft_ai":
+        raise GuideBridgeStrengthStepError(f"{prefix}.review_mode: MUST_BE_DRAFT_AI")
+    if raw_qc["requires_doctor_confirmation"] is not True:
+        raise GuideBridgeStrengthStepError(f"{prefix}.requires_doctor_confirmation: MUST_BE_TRUE")
+    if raw_qc["phi_free"] is not True:
+        raise GuideBridgeStrengthStepError(f"{prefix}.phi_free: MUST_BE_TRUE")
+    if raw_qc["mechanical_test_verified"] is not False:
+        raise GuideBridgeStrengthStepError(f"{prefix}.mechanical_test_verified: MUST_BE_FALSE")
+
+    # Defense-in-depth class-level validate call
+    try:
+        _QC_CLS.validate(qc_obj)
+    except (_QC_ERROR_CLS, PhiF06GuardError, ValueError, TypeError, OverflowError):
+        raise GuideBridgeStrengthStepError(f"{prefix}: CLASS_VALIDATE_FAILED") from None
+
+    # Full independent analytical recomputation (immune to validate/core monkeypatching!)
+    exp = _independent_recompute(resin_clean, housings_clean, wings_clean, thr_clean)
+
+    n_housings = _req_int(raw_qc["n_housings"], f"{prefix}.n_housings")
+    n_pairs = _req_int(raw_qc["n_housing_pairs"], f"{prefix}.n_housing_pairs")
+    n_wings = _req_int(raw_qc["n_wings"], f"{prefix}.n_wings")
+    max_reach = _req_float(raw_qc["max_drill_reach_mm"], f"{prefix}.max_drill_reach_mm")
+    if n_housings != exp["n_housings"] or n_pairs != exp["n_housing_pairs"] or n_wings != exp["n_wings"]:
+        raise GuideBridgeStrengthStepError(f"{prefix}: COUNTS_MISMATCH_RECOMPUTED")
+    if not _fmatch(max_reach, exp["max_drill_reach_mm"]):
+        raise GuideBridgeStrengthStepError(f"{prefix}.max_drill_reach_mm: MISMATCH_RECOMPUTED")
+
+    metrics_out: Dict[str, Any] = {"max_drill_reach_mm": max_reach}
+    for mkey in (
+        "min_inter_sleeve_bridge_wall_mm",
+        "max_cantilever_wing_span_mm",
+        "max_wing_deflection_mm",
+        "max_induced_apical_error_mm",
+        "max_wing_bending_stress_ratio",
+    ):
+        av = raw_qc[mkey]
+        ev = exp[mkey]
+        if ev is None:
+            if av is not None:
+                raise GuideBridgeStrengthStepError(f"{prefix}.{mkey}: MUST_BE_NONE")
+            metrics_out[mkey] = None
+        else:
+            af = _req_float(av, f"{prefix}.{mkey}")
+            if not _fmatch(af, ev):
+                raise GuideBridgeStrengthStepError(f"{prefix}.{mkey}: MISMATCH_RECOMPUTED")
+            metrics_out[mkey] = af
+
+    av_teeth = raw_qc["min_wing_supporting_teeth"]
+    ev_teeth = exp["min_wing_supporting_teeth"]
+    if ev_teeth is None:
+        if av_teeth is not None:
+            raise GuideBridgeStrengthStepError(f"{prefix}.min_wing_supporting_teeth: MUST_BE_NONE")
+        metrics_out["min_wing_supporting_teeth"] = None
+    else:
+        ai_teeth = _req_int(av_teeth, f"{prefix}.min_wing_supporting_teeth")
+        if ai_teeth != ev_teeth:
+            raise GuideBridgeStrengthStepError(f"{prefix}.min_wing_supporting_teeth: MISMATCH_RECOMPUTED")
+        metrics_out["min_wing_supporting_teeth"] = ai_teeth
+
+    # Verify per_pair rows strictly
+    raw_per_pair = raw_qc["per_pair"]
+    if type(raw_per_pair) is not tuple or len(raw_per_pair) != len(exp["per_pair"]):
+        raise GuideBridgeStrengthStepError(f"{prefix}.per_pair: LENGTH_MISMATCH")
+    per_pair_out: List[Dict[str, Any]] = []
+    for p_idx, (ap, ep) in enumerate(zip(raw_per_pair, exp["per_pair"])):
+        try:
+            ad = _VALIDATE_STRICT_DC(
+                ap,
+                _PAIR_MEAS_FIELDS,
+                label=f"{prefix}.per_pair[{p_idx}]",
+                expected_type=_PAIR_MEAS_CLS,
+            )
+        except PhiF06GuardError as exc:
+            raise GuideBridgeStrengthStepError(str(exc)) from None
+        sa = _guard_id(ad["site_id_a"], f"{prefix}.per_pair[{p_idx}].site_id_a")
+        sb = _guard_id(ad["site_id_b"], f"{prefix}.per_pair[{p_idx}].site_id_b")
+        ov = _req_bool(ad["housings_overlapping"], f"{prefix}.per_pair[{p_idx}].housings_overlapping")
+        ok_p = _req_bool(ad["passed_bridge_wall"], f"{prefix}.per_pair[{p_idx}].passed_bridge_wall")
+        if sa != ep["site_id_a"] or sb != ep["site_id_b"] or ov is not ep["housings_overlapping"] or ok_p is not ep["passed_bridge_wall"]:
+            raise GuideBridgeStrengthStepError(f"{prefix}.per_pair[{p_idx}]: MISMATCH_RECOMPUTED")
+        row_p: Dict[str, Any] = {
+            "site_id_a": sa,
+            "site_id_b": sb,
+            "housings_overlapping": ov,
+            "passed_bridge_wall": ok_p,
+        }
+        for fk in ("center_distance_mm", "inter_axis_angle_deg", "bridge_wall_clearance_mm"):
+            af = _req_float(ad[fk], f"{prefix}.per_pair[{p_idx}].{fk}")
+            if not _fmatch(af, ep[fk]):
+                raise GuideBridgeStrengthStepError(f"{prefix}.per_pair[{p_idx}].{fk}: MISMATCH_RECOMPUTED")
+            row_p[fk] = af
+        per_pair_out.append(row_p)
+
+    # Verify per_wing rows strictly
+    raw_per_wing = raw_qc["per_wing"]
+    if type(raw_per_wing) is not tuple or len(raw_per_wing) != len(exp["per_wing"]):
+        raise GuideBridgeStrengthStepError(f"{prefix}.per_wing: LENGTH_MISMATCH")
+    per_wing_out: List[Dict[str, Any]] = []
+    for w_idx, (aw, ew) in enumerate(zip(raw_per_wing, exp["per_wing"])):
+        try:
+            ad = _VALIDATE_STRICT_DC(
+                aw,
+                _WING_MEAS_FIELDS,
+                label=f"{prefix}.per_wing[{w_idx}]",
+                expected_type=_WING_MEAS_CLS,
+            )
+        except PhiF06GuardError as exc:
+            raise GuideBridgeStrengthStepError(str(exc)) from None
+        wid = _guard_id(ad["wing_id"], f"{prefix}.per_wing[{w_idx}].wing_id")
+        tc = _req_int(ad["supporting_tooth_count"], f"{prefix}.per_wing[{w_idx}].supporting_tooth_count")
+        hs = _req_bool(ad["has_mucosa_stop_or_pin"], f"{prefix}.per_wing[{w_idx}].has_mucosa_stop_or_pin")
+        sa_ok = _req_bool(ad["support_adequate"], f"{prefix}.per_wing[{w_idx}].support_adequate")
+        pw_ok = _req_bool(ad["passed_wing"], f"{prefix}.per_wing[{w_idx}].passed_wing")
+        if (
+            wid != ew["wing_id"]
+            or tc != ew["supporting_tooth_count"]
+            or hs is not ew["has_mucosa_stop_or_pin"]
+            or sa_ok is not ew["support_adequate"]
+            or pw_ok is not ew["passed_wing"]
+        ):
+            raise GuideBridgeStrengthStepError(f"{prefix}.per_wing[{w_idx}]: MISMATCH_RECOMPUTED")
+        row_w: Dict[str, Any] = {
+            "wing_id": wid,
+            "supporting_tooth_count": tc,
+            "has_mucosa_stop_or_pin": hs,
+            "support_adequate": sa_ok,
+            "passed_wing": pw_ok,
+        }
+        for fk in (
+            "cantilever_span_mm",
+            "moment_of_inertia_mm4",
+            "section_modulus_mm3",
+            "tip_deflection_mm",
+            "bending_slope_rad",
+            "bending_slope_deg",
+            "max_drill_reach_mm",
+            "induced_apical_error_mm",
+            "bending_stress_mpa",
+            "bending_stress_ratio",
+        ):
+            af = _req_float(ad[fk], f"{prefix}.per_wing[{w_idx}].{fk}")
+            if not _fmatch(af, ew[fk]):
+                raise GuideBridgeStrengthStepError(f"{prefix}.per_wing[{w_idx}].{fk}: MISMATCH_RECOMPUTED")
+            row_w[fk] = af
+        per_wing_out.append(row_w)
+
+    if reasons != exp["failure_reasons"] or passed is not exp["passed"] or status != exp["status"]:
+        raise GuideBridgeStrengthStepError(f"{prefix}: VERDICT_MISMATCH_RECOMPUTED")
+
+    case_row: Dict[str, Any] = {
+        "case_id": case_id,
+        "status": status,
+        "passed": passed,
+        "failure_reasons": list(reasons),
+        "n_housings": n_housings,
+        "n_housing_pairs": n_pairs,
+        "n_wings": n_wings,
+        "resin": resin_clean,
+        "thresholds": thr_clean,
+        "metrics": metrics_out,
+        "per_pair": per_pair_out,
+        "per_wing": per_wing_out,
+    }
+    return case_row, reasons
+
+
+def guide_bridge_strength_diagnostics(
+    qc_results: Sequence[Any],
+    *,
+    case_tag: str = "case",
+    review_graph: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build a strictly read-only, tamper-proof, monkeypatch-proof, PHI-free,
+    ``allow_nan=False`` JSON diagnostics summary for one or more
+    :class:`ivn.guide_bridge_strength_qc.GuideBridgeStrengthQC` results.
+
+    - Re-verifies every dataclass ``__dict__``, exact runtime type, closed failure
+      reason, NFC/NFD/NFKC unique identifiers, and full analytical cylinder +
+      Euler-Bernoulli beam mechanics independently.
+    - Always sets ``evidence_tier="ESTIMATED"``, ``review_mode="draft_ai"``,
+      ``requires_doctor_confirmation=True``, ``phi_free=True``, and
+      ``mechanical_test_verified=False``.
+    - NEVER mutates ``review_graph``.
+    """
+    clean_case_tag = _guard_id(case_tag, "case_tag")
+    rg_info = _inspect_review_graph_readonly(review_graph)
+
+    if type(qc_results) not in (list, tuple):
+        raise GuideBridgeStrengthStepError("qc_results: MUST_BE_EXACT_LIST_OR_TUPLE")
+    if len(qc_results) < 1 or len(qc_results) > _MAX_CASES:
+        raise GuideBridgeStrengthStepError("qc_results: INVALID_COUNT")
+
+    case_rows: List[Dict[str, Any]] = []
+    seen_case_keys: Set[str] = set()
+    union_reasons: Set[str] = set()
+    n_passed = 0
+    n_failed = 0
+
+    overall_min_wall: Optional[float] = None
+    overall_max_span: Optional[float] = None
+    overall_max_defl: Optional[float] = None
+    overall_max_apex: Optional[float] = None
+    overall_max_sr: Optional[float] = None
+
+    for idx, qc in enumerate(qc_results):
+        row, reasons = _verify_and_serialize_case(qc, idx)
+        ckey = _canon_key(row["case_id"])
+        if ckey in seen_case_keys:
+            raise GuideBridgeStrengthStepError(f"qc_results[{idx}]: DUPLICATE_CASE_ID")
+        seen_case_keys.add(ckey)
+        case_rows.append(row)
+
+        if row["passed"]:
+            n_passed += 1
+        else:
+            n_failed += 1
+        union_reasons.update(reasons)
+
+        m = row["metrics"]
+        mw = m["min_inter_sleeve_bridge_wall_mm"]
+        if mw is not None and (overall_min_wall is None or mw < overall_min_wall):
+            overall_min_wall = mw
+        ms = m["max_cantilever_wing_span_mm"]
+        if ms is not None and (overall_max_span is None or ms > overall_max_span):
+            overall_max_span = ms
+        md = m["max_wing_deflection_mm"]
+        if md is not None and (overall_max_defl is None or md > overall_max_defl):
+            overall_max_defl = md
+        ma = m["max_induced_apical_error_mm"]
+        if ma is not None and (overall_max_apex is None or ma > overall_max_apex):
+            overall_max_apex = ma
+        msr = m["max_wing_bending_stress_ratio"]
+        if msr is not None and (overall_max_sr is None or msr > overall_max_sr):
+            overall_max_sr = msr
+
+    overall_reasons = [r for r in _REASON_ORDER if r in union_reasons]
+    overall_passed = n_failed == 0
+    overall_status = "PASS" if overall_passed else "FAIL"
+
+    payload: Dict[str, Any] = {
+        "diagnostics_kind": "guide_bridge_strength_and_cantilever_wing_qc",
+        "case_tag": clean_case_tag,
+        "frame": "CBCT_LPS",
+        "units": "mm",
+        "status": overall_status,
+        "overall_status": overall_status,
+        "passed": overall_passed,
+        "failure_reasons": overall_reasons,
+        "n_cases": len(case_rows),
+        "n_passed": n_passed,
+        "n_failed": n_failed,
+        "min_inter_sleeve_bridge_wall_mm_overall": overall_min_wall,
+        "max_cantilever_wing_span_mm_overall": overall_max_span,
+        "max_wing_deflection_mm_overall": overall_max_defl,
+        "max_induced_apical_error_mm_overall": overall_max_apex,
+        "max_wing_bending_stress_ratio_overall": overall_max_sr,
+        "cases": case_rows,
+        "evidence_tier": "ESTIMATED",
+        "review_mode": "draft_ai",
+        "requires_doctor_confirmation": True,
+        "phi_free": True,
+        "mechanical_test_verified": False,
+        "not_for_clinical_use": True,
+        "review_graph": rg_info,
+    }
+
+    try:
+        _VALIDATE_CLEAN_PAYLOAD(
+            payload,
+            allow_dicom_geometry_keys=False,
+            allow_iso_utc=False,
+        )
+    except PhiF06GuardError as exc:
+        raise GuideBridgeStrengthStepError(str(exc)) from None
+
+    try:
+        _JSON_DUMPS(payload, allow_nan=False, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raise GuideBridgeStrengthStepError("payload: JSON_SERIALIZATION_FAILED") from None
+
+    return payload
