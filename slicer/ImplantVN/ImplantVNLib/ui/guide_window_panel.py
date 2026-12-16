@@ -13,7 +13,10 @@ from uuid import uuid4
 
 from ivn.guide import GuideError
 from ivn.guide_pipeline import GuidePipelineSettings, default_arch_site_params
+from ..logic import chairside_export
 from ..logic.guide_export_step import points_from_markups_node
+from ..logic.implant_edit import EditPose, PlacementEditError
+from ..logic.workflow_gate import WorkflowGateError
 
 try:
     import qt  # type: ignore
@@ -47,6 +50,7 @@ class GuideWindowPanel:
         self.guide_provider = guide_provider or (lambda: getattr(host, "guide_export_panel", None))
         self.output_dir_provider = None
         self._draft = self._preview_key = self._job = None
+        self._build_plan = self._target = self._temp = None
         self.last_directory = None
         self.step = step
         self.widget: Any = None
@@ -284,6 +288,86 @@ class GuideWindowPanel:
         self._changed()
         return self._report(f"Tự sinh {len(out)} cửa sổ theo FDI (ESTIMATED, cần bác sĩ kiểm tra)")
 
+    @staticmethod
+    def _actor(guide: Any) -> str:
+        fn = getattr(guide, "_export_actor", None)
+        if callable(fn):
+            return str(fn())
+        provider = getattr(guide, "actor_provider", None)
+        return str(provider()) if callable(provider) else ""
+
+    @staticmethod
+    def _current_plan(guide: Any) -> Any:
+        pose = guide.session.current_real_pose()
+        if pose is None or not callable(getattr(pose, "to_plan", None)):
+            raise WorkflowGateError("Thiếu vị trí implant hợp lệ ở Bước 7 trước khi dựng hoặc xuất STL")
+        return pose.to_plan()
+
+    @staticmethod
+    def _require_same_plan(plan_a: Any, plan_b: Any) -> None:
+        if plan_a is None or plan_b is None:
+            raise WorkflowGateError("Thiếu kế hoạch implant khi kiểm tra xuất STL")
+        try:
+            pose_a = EditPose.from_pose(plan_a)
+            pose_b = EditPose.from_pose(plan_b)
+        except (AttributeError, TypeError, ValueError, PlacementEditError) as exc:
+            raise WorkflowGateError("Kế hoạch implant không hợp lệ khi kiểm tra xuất STL") from exc
+        if not pose_a.same_as(pose_b):
+            raise WorkflowGateError("Vị trí hoặc kích thước implant đã thay đổi so với bản xem trước")
+        ka = getattr(plan_a, "implant_kind", None)
+        kb = getattr(plan_b, "implant_kind", None)
+        if ka is not None and kb is not None and ka != kb:
+            raise WorkflowGateError("Loại implant đã thay đổi so với bản xem trước")
+
+    def _require_window_gate(self, guide: Any, plan: Any) -> None:
+        session = getattr(guide, "session", None)
+        if session is None:
+            raise WorkflowGateError("Thiếu phiên làm việc để kiểm tra cổng duyệt xuất STL")
+        actor = self._actor(guide)
+        chairside_export.require_export(session, actor, plan=plan)
+        if chairside_export.approval_required(session):
+            chairside_export.require_plan_matches_approved(session, plan)
+
+    def _approval_block_reason(self) -> Optional[str]:
+        guide = self.guide_provider()
+        session = getattr(guide, "session", None)
+        if session is None:
+            return None
+        is_real = getattr(session, "is_real_case", None)
+        if not (callable(is_real) and is_real()):
+            return None
+        if not chairside_export.approval_required(session):
+            return None
+        layers = getattr(session, "layers", None)
+        gate = getattr(session, "gate", None)
+        if getattr(layers, "mode", None) != "clinician" or getattr(gate, "is_intake_blocked", True):
+            return "Cần chế độ bác sĩ và hồ sơ không bị khóa QC trước khi dựng/xuất máng."
+        clinic_approved = getattr(guide, "_clinic_preview_approved", None)
+        if callable(clinic_approved) and not clinic_approved():
+            return "Ca phòng khám chưa duyệt Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
+        can_export = getattr(gate, "can_export_report", None)
+        if not (callable(can_export) and can_export()):
+            return "Chưa duyệt đủ Bước 8/9: cần đo an toàn và duyệt đủ Bước 8/9 trước khi dựng hoặc xuất STL."
+        pose_fn = getattr(session, "current_real_pose", None)
+        pose = pose_fn() if callable(pose_fn) else None
+        if pose is None:
+            return "Chưa có vị trí implant ở Bước 7 và chốt Bước 8 trước khi dựng hoặc xuất STL."
+        try:
+            plan = pose.to_plan() if callable(getattr(pose, "to_plan", None)) else pose
+            chairside_export.require_plan_matches_approved(session, plan)
+        except WorkflowGateError as exc:
+            return str(exc)
+        return None
+
+    def _sync(self) -> Optional[str]:
+        reason = self._approval_block_reason()
+        busy = self._job is not None
+        if self.build_btn is not None:
+            self.build_btn.setEnabled(not busy and reason is None)
+        if self.export_btn is not None:
+            self.export_btn.setEnabled(not busy and reason is None and self._draft is not None)
+        return reason
+
     def on_build(self) -> str:
         st = self._ensure_step()
         if self._job is not None:
@@ -292,13 +376,14 @@ class GuideWindowPanel:
         try:
             guide = self._live()
             if guide:
+                plan = self._current_plan(guide)
+                self._require_window_gate(guide, plan)
                 if not st.windows:
                     raise GuideWindowStepError("Cần ít nhất một cửa sổ")
                 if not guide._auto_mode() or guide._using_suggestion():
                     raise GuideWindowStepError("Cần IOS đã ghép và viền tự động theo pose ở Bước 7")
                 if guide._insertion_error:
                     raise GuideWindowStepError(guide._insertion_error)
-                plan = guide.session.current_real_pose().to_plan()
                 teeth, jaw = guide._teeth_and_jaw(guide.session.demo_bundle, plan)
                 settings = GuidePipelineSettings(jaw, guide._opt("undercut", 0.5), guide._opt("eps", 0.05),
                                                  guide._opt("spacing", 0.23), 1e-6, 1., thin_opening=True)
@@ -309,13 +394,16 @@ class GuideWindowPanel:
                         raise GuideWindowStepError("Cần chọn kit cữ hợp lệ cho ca mẫu")
                     stop = simulated_window_stop(plan, mesh[0], teeth, settings.spacing_mm)
                 self._preview_key = self._key(guide)
+                self._build_plan = plan
                 self._watch_inputs(guide)
                 self._job = guide._executor.submit(st.prepare_inspection, mesh, plan, teeth, settings, guide._options(),
                                                    deepcopy(st.windows), self._implant(guide),
                                                    float(self.clearance_spin.value), float(self.wall_spin.value),
                                                    float(self.arch_margin_spin.value), stop)
-                self._timer.start()
-                self.build_btn.setEnabled(False)
+                if getattr(self, "_timer", None) is not None:
+                    self._timer.start()
+                if self.build_btn is not None:
+                    self.build_btn.setEnabled(False)
                 return self._report("Đang dựng máng có cửa sổ…")
             context = self.context_provider()
             if self.drill_stop_check is not None and self.drill_stop_check.checked and context.drill_stop is None:
@@ -391,9 +479,9 @@ class GuideWindowPanel:
             return
         try:
             guide = self._live()
-            if guide is not None and self._preview_key == self._key(guide):
+            if guide is not None and self._preview_key == self._key(guide) and self._approval_block_reason() is None:
                 return
-        except (GuideError, RuntimeError, ValueError, TypeError):
+        except (GuideError, WorkflowGateError, RuntimeError, ValueError, TypeError):
             pass
         self._preview_input_changed()
 
@@ -405,12 +493,15 @@ class GuideWindowPanel:
             self._show_summary("Thông số đã đổi. Cần xem trước lại.")
 
     def _discard_preview(self):
-        self._draft = self._preview_key = self.last_directory = None
+        self._draft = self._preview_key = self._build_plan = self._target = self.last_directory = None
+        if self._job is None and getattr(self, "_temp", None) is not None:
+            self._temp.cleanup()
+            self._temp = None
         self._unwatch()
-        if self.widget is not None:
+        if self.export_btn is not None:
             self.export_btn.setEnabled(False)
-            if self._job is None:
-                self._timer.stop()
+        if self.widget is not None and self._job is None and getattr(self, "_timer", None) is not None:
+            self._timer.stop()
 
     def _clear(self):
         self._discard_preview()
@@ -418,7 +509,8 @@ class GuideWindowPanel:
 
     def _fail(self, exc):
         self._clear()
-        self.step.last_error = str(exc)
+        self._ensure_step().last_error = str(exc)
+        self._sync()
         return self._report(f"Không thể tạo máng có cửa sổ: {exc}")
 
     def on_export(self) -> str:
@@ -426,19 +518,44 @@ class GuideWindowPanel:
             return "Đang xử lý"
         try:
             guide = self._live()
+            if guide and chairside_export.is_clinic_case(guide.session):
+                self._require_window_gate(guide, self._current_plan(guide))
             if self._draft is None or not guide or self._preview_key != self._key(guide):
                 raise GuideWindowStepError("Cần xem trước với các thông số hiện tại")
+            plan = self._current_plan(guide)
+            self._require_window_gate(guide, plan)
+            if self._build_plan is None:
+                if chairside_export.approval_required(guide.session):
+                    raise WorkflowGateError("Thiếu kế hoạch đã kiểm duyệt khi dựng xem trước. Cần xem trước lại.")
+            else:
+                self._require_window_gate(guide, self._build_plan)
+                self._require_same_plan(plan, self._build_plan)
             folder = (self.output_dir_provider() if self.output_dir_provider else
                       qt.QFileDialog.getExistingDirectory(self.widget, "Chọn thư mục lưu STL nghiên cứu"))
             if not folder:
                 return "Đã hủy"
-            if self._draft is None or self._preview_key != self._key(guide):
+            guide = self._live()
+            if self._draft is None or not guide or self._preview_key != self._key(guide):
                 raise GuideWindowStepError("Dữ liệu đã thay đổi")
+            live_plan = self._current_plan(guide)
+            self._require_window_gate(guide, live_plan)
+            self._require_same_plan(live_plan, plan)
+            if self._build_plan is None:
+                if chairside_export.approval_required(guide.session):
+                    raise WorkflowGateError("Thiếu kế hoạch đã kiểm duyệt khi dựng xem trước. Cần xem trước lại.")
+                self._build_plan = live_plan
+            else:
+                self._require_window_gate(guide, self._build_plan)
+                self._require_same_plan(live_plan, self._build_plan)
             self._temp = TemporaryDirectory(prefix=".ivn-windows-", dir=folder)
             self._target = Path(folder) / f"guide-windows-{uuid4().hex}"
             self._job = guide._executor.submit(self._draft.write, Path(self._temp.name) / "inspection")
-            self.export_btn.setEnabled(False)
-            self.build_btn.setEnabled(False)
+            if getattr(self, "_timer", None) is not None:
+                self._timer.start()
+            if self.export_btn is not None:
+                self.export_btn.setEnabled(False)
+            if self.build_btn is not None:
+                self.build_btn.setEnabled(False)
             return self._report("Đang đo lỗ, độ dày và kiểm tra STL…")
         except Exception as exc:
             return self._fail(exc)
@@ -447,34 +564,61 @@ class GuideWindowPanel:
         if self._job is not None and not self._job.done():
             return
         job, self._job = self._job, None
+        if job is None and self._preview_key is None and self._draft is None:
+            return
         try:
             guide = self._live()
             if guide is None or self._preview_key != self._key(guide):
                 raise GuideWindowStepError("Đã đổi ca, pose hoặc thông số. Cần xem trước lại.")
             if job is None:
                 return
+            live_plan = self._current_plan(guide)
+            self._require_window_gate(guide, live_plan)
+            if self._build_plan is None:
+                if chairside_export.approval_required(guide.session):
+                    raise WorkflowGateError("Thiếu kế hoạch đã kiểm duyệt khi dựng máng. Cần xem trước lại.")
+            else:
+                self._require_window_gate(guide, self._build_plan)
+                self._require_same_plan(live_plan, self._build_plan)
             result = job.result()
+            st = self._ensure_step()
             if self._draft is None:
                 self._draft = result
-                self.step.last_result = result.prepared.guide
-                self.step.show_in_scene()
+                st.last_result = result.prepared.guide
+                st.show_in_scene()
                 self._report("Đã xem trước máng nháp. Xuất và đo STL để kiểm tra lỗ xuyên.")
             else:
+                guide = self._live()
+                if guide is None or self._preview_key != self._key(guide):
+                    raise GuideWindowStepError("Đã đổi ca, pose hoặc thông số. Cần xem trước lại.")
+                live_plan = self._current_plan(guide)
+                self._require_window_gate(guide, live_plan)
+                if self._build_plan is None:
+                    if chairside_export.approval_required(guide.session):
+                        raise WorkflowGateError("Thiếu kế hoạch đã kiểm duyệt khi xuất STL.")
+                else:
+                    self._require_window_gate(guide, self._build_plan)
+                    self._require_same_plan(live_plan, self._build_plan)
+                if self._target is None or self._temp is None:
+                    raise GuideWindowStepError("Thiếu thư mục tạm hoặc đích xuất STL")
                 if self._target.exists() or self._target.is_symlink():
                     raise GuideWindowStepError("Thư mục xuất đã tồn tại")
-                (Path(self._temp.name) / "inspection").rename(self._target)
-                self.last_directory = self._target
-                self.step.last_export = result
-                self._report(f"Đã xuất bản nghiên cứu {self._target.name}")
-            self.export_btn.setEnabled(True)
+                target = self._target
+                (Path(self._temp.name) / "inspection").rename(target)
+                self._target = None
+                self.last_directory = target
+                st.last_export = result
+                self._report(f"Đã xuất bản nghiên cứu {target.name}")
+            self._sync()
         except Exception as exc:
             self._fail(exc)
         finally:
             if job is not None:
-                self.build_btn.setEnabled(True)
                 if getattr(self, "_temp", None) is not None:
                     self._temp.cleanup()
                     self._temp = None
+                self._target = None
+                self._sync()
 
     def _on_select(self) -> None:
         st = self._ensure_step()
@@ -490,6 +634,7 @@ class GuideWindowPanel:
 
     def refresh(self, extra: str = "") -> None:
         self._check_preview()
+        reason = self._sync()
         if self.widget is None:
             return
         st = self._ensure_step()
@@ -504,12 +649,16 @@ class GuideWindowPanel:
             for sp, v in zip(self.size_spins, st.default_size()):
                 sp.setValue(v)
         self._on_select()
-        self._show_summary(extra)
+        self._show_summary(extra, gate_reason=reason)
 
-    def _show_summary(self, extra: str) -> None:
+    def _show_summary(self, extra: str, *, gate_reason: Optional[str] = None) -> None:
         if self.info_text is None:
             return
-        lines = self.step.summary_lines()
+        lines = self._ensure_step().summary_lines()
+        if gate_reason is None:
+            gate_reason = self._approval_block_reason()
+        if gate_reason and gate_reason not in extra:
+            lines.append(gate_reason)
         if extra:
             lines.append(extra)
         self.info_text.setPlainText("\n".join(lines))
