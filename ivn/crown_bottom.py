@@ -2374,10 +2374,13 @@ def snap_margin_curve_geodesic(
 import re as _re_em
 from collections.abc import Iterable as _Iterable_em, Mapping as _Mapping_em
 
+from scipy.sparse.csgraph import connected_components as _connected_components_em
+
 from ivn.bone_quality import (
     BoneQualityError as _BoneQualityError_em,
     reject_quantitative_density as _reject_quantitative_density_em,
 )
+from ivn.mesh_selfint import self_intersections as _self_intersections_em
 
 _EM_MAX_FINITE_MAGNITUDE = 1e30
 _EM_MAX_CONTAINER_NODES = 2_000_000
@@ -2442,12 +2445,13 @@ _EM_CAMEL_SPLIT_RE = _re_em.compile(
     r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])"
 )
 _EM_PATH_OR_META_RE = _re_em.compile(
-    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`]"
+    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`:;|=]"
 )
-_EM_DIGIT_STRIP_RE = _re_em.compile(r"[_.\-\s()+,]+")
+_EM_DIGIT_STRIP_RE = _re_em.compile(r"[_.\-\s()+,:;|/]+")
 _EM_NINE_DIGITS_RE = _re_em.compile(r"\d{9,}")
 _EM_SUBSTR_PHI_F06_RE = _re_em.compile(
-    r"patientname|patientid|dateofbirth|birthdate|benhnhan|ngaysinh|sodienthoai|hounsfield|lekholm|gr[ae]yvalue",
+    r"patientname|patientid|dateofbirth|birthdate|benhnhan|ngaysinh|sodienthoai|cccd|cmnd|mrn|ssn"
+    r"|hounsfield|lekholm|misch|zarb|gr[ae]y|density|trabec|mineral|calibrat",
     _re_em.IGNORECASE,
 )
 _EM_FORBIDDEN_LITERALS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "true", "false", "null", "none"})
@@ -2455,7 +2459,7 @@ _EM_PHI_MARKER_RE = _re_em.compile(
     r"(?:^|[\W_])(?:"
     r"patient(?:[\s_-]*(?:name|id|ref|code|info|dob|mrn|ssn|phone|email|addr|address))?"
     r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|surname"
-    r"|dob|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|birthday"
+    r"|dob|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|birthday|birth"
     r"|mrn|ssn|cccd|cmnd|passport|national[\s_-]*id|insurance[\s_-]*id"
     r"|phone|mobile|tel|telephone|email|e[\s_-]*mail|address"
     r"|benh[\s_-]*nhan|ho[\s_-]*ten|ngay[\s_-]*sinh|so[\s_-]*dien[\s_-]*thoai|dia[\s_-]*chi|bn"
@@ -2463,18 +2467,24 @@ _EM_PHI_MARKER_RE = _re_em.compile(
     _re_em.IGNORECASE,
 )
 _EM_PHI_DELIM_RE = _re_em.compile(
-    r"(?:^|[\W_])(?:"
-    r"patientname|patientid|firstname|lastname|fullname|birthdate|dateofbirth"
+    r"(?:"
+    r"patient(?:name|id)?|firstname|lastname|fullname|birthdate|dateofbirth|birth"
     r"|benhnhan|hoten|ngaysinh|sodienthoai|diachi|mrn|ssn|cccd|cmnd|dob|bn|name|email|phone|tel"
     r")[\"']?\s*[:=]",
     _re_em.IGNORECASE,
 )
 _EM_F06_DENSITY_RE = _re_em.compile(
     r"(?:^|[\W_])(?:"
-    r"h\.?u\.?|hounsfield|misch|lekholm|zarb|gr[ae]y[\s_-]*values?|d[\s_-]?[1-4]"
-    r")(?:$|[\W_])|\d+[\s_-]*hu(?:$|[\W_])",
+    r"h[\s._-]*u\.?|gv|bmd|cort(?:ical)?|trabec(?:ular)?|mineral|calibrat(?:ed|ion)?"
+    r"|hounsfield|misch|lekholm|zarb|gr[ae]y(?:[\s._-]*values?)?|density|d[\s._-]*[1-4]"
+    r")(?:$|[\W_])"
+    r"|\d+[\s._-]*(?:hu|gv)(?:$|[\W_])"
+    r"|(?:^|[\W_])(?:hu|gv)[\s._-]*\d+"
+    r"|(?<![a-z])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
+    r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])",
     _re_em.IGNORECASE,
 )
+_EM_F06_UPPER_SUFFIX_RE = _re_em.compile(r"(?:^|[\W_])[A-Za-z]{2,}(?:hu|gv)(?:$|[\W_\d])", _re_em.IGNORECASE)
 
 
 def _em_safe_fsum(values: Any) -> float:
@@ -2505,8 +2515,6 @@ def _em_validate_crown_id(crown_id: Any) -> Optional[str]:
         raise CrownBottomError("crown_id chỉ chấp nhận ký tự ASCII in được")
     if crown_id.lower() in _EM_FORBIDDEN_LITERALS:
         raise CrownBottomError("crown_id không được là từ khóa đặc biệt")
-    if _EM_PATH_OR_META_RE.search(crown_id) is not None:
-        raise CrownBottomError("crown_id chứa ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
     digits_compact = _EM_DIGIT_STRIP_RE.sub("", crown_id)
     if _EM_NINE_DIGITS_RE.search(digits_compact) is not None:
         raise CrownBottomError("crown_id chứa chuỗi >= 9 chữ số nghi ngờ PII/PHI")
@@ -2518,8 +2526,14 @@ def _em_validate_crown_id(crown_id: Any) -> Optional[str]:
         or _EM_PHI_MARKER_RE.search(split_norm) is not None
     ):
         raise CrownBottomError("crown_id chứa dấu hiệu định danh bệnh nhân hoặc từ khóa bị cấm (PHI/F06)")
-    if _EM_F06_DENSITY_RE.search(crown_id) is not None or _EM_F06_DENSITY_RE.search(split_norm) is not None:
+    if (
+        _EM_F06_DENSITY_RE.search(crown_id) is not None
+        or _EM_F06_DENSITY_RE.search(split_norm) is not None
+        or _EM_F06_UPPER_SUFFIX_RE.search(crown_id) is not None
+    ):
         raise CrownBottomError("crown_id chứa từ khóa mật độ xương định lượng bị cấm (F06)")
+    if _EM_PATH_OR_META_RE.search(crown_id) is not None:
+        raise CrownBottomError("crown_id chứa ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
     try:
         _reject_quantitative_density_em(crown_id)
         _reject_quantitative_density_em(split_norm)
@@ -2557,14 +2571,14 @@ def _em_coerce_int_scalar(val: Any, name: str) -> int:
 
 
 def _em_materialize_real_nested(obj: Any, name: str, *, depth: int, counter: List[int]) -> Any:
+    counter[0] += 1
+    if counter[0] > _EM_MAX_CONTAINER_NODES:
+        raise CrownBottomError(f"{name}: số nút vùng chứa vượt giới hạn xử lý an toàn")
     if depth > _EM_MAX_CONTAINER_DEPTH:
         raise CrownBottomError(f"{name}: độ sâu lồng nhau vượt giới hạn")
     if isinstance(obj, (str, bytes, bytearray, _Mapping_em, set, frozenset)) or obj is None:
         raise CrownBottomError(f"{name}: kiểu vùng chứa không hợp lệ")
     if type(obj) in _EM_ALLOWED_REAL_TYPES:
-        counter[0] += 1
-        if counter[0] > _EM_MAX_CONTAINER_NODES:
-            raise CrownBottomError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
         return _em_coerce_real_scalar(obj, name)
     if isinstance(obj, np.ndarray):
         if type(obj) is not np.ndarray:
@@ -2587,14 +2601,14 @@ def _em_materialize_real_nested(obj: Any, name: str, *, depth: int, counter: Lis
 
 
 def _em_materialize_int_nested(obj: Any, name: str, *, depth: int, counter: List[int]) -> Any:
+    counter[0] += 1
+    if counter[0] > _EM_MAX_CONTAINER_NODES:
+        raise CrownBottomError(f"{name}: số nút vùng chứa vượt giới hạn xử lý an toàn")
     if depth > _EM_MAX_CONTAINER_DEPTH:
         raise CrownBottomError(f"{name}: độ sâu lồng nhau vượt giới hạn")
     if isinstance(obj, (str, bytes, bytearray, _Mapping_em, set, frozenset)) or obj is None:
         raise CrownBottomError(f"{name}: kiểu vùng chứa không hợp lệ")
     if type(obj) in _EM_ALLOWED_INT_TYPES:
-        counter[0] += 1
-        if counter[0] > _EM_MAX_CONTAINER_NODES:
-            raise CrownBottomError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
         return _em_coerce_int_scalar(obj, name)
     if isinstance(obj, np.ndarray):
         if type(obj) is not np.ndarray:
@@ -2697,9 +2711,16 @@ def _em_orthonormal_plane_basis(u_occ: np.ndarray) -> Tuple[np.ndarray, np.ndarr
     return e1, e2
 
 
-def _em_check_closed_manifold_winding(v_rel: np.ndarray, f: np.ndarray) -> None:
+def _em_check_mesh_topology_and_selfint(
+    v_rel: np.ndarray, f: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Kiểm định toàn diện tô-pô & tự cắt lưới mão (P1-3): đa tạp, định hướng nhất quán, thể tích từng thành phần kín, 0 tự cắt."""
+    m = int(f.shape[0])
     gu = np.concatenate((f[:, 0], f[:, 1], f[:, 2]))
     gw = np.concatenate((f[:, 1], f[:, 2], f[:, 0]))
+    fid = np.concatenate((np.arange(m, dtype=np.int64), np.arange(m, dtype=np.int64), np.arange(m, dtype=np.int64)))
+
+    # 1. Kiểm cạnh không đa tạp (count > 2)
     lo = np.minimum(gu, gw)
     hi = np.maximum(gu, gw)
     order = np.lexsort((hi, lo))
@@ -2707,113 +2728,175 @@ def _em_check_closed_manifold_winding(v_rel: np.ndarray, f: np.ndarray) -> None:
     diff_e = (slo[1:] != slo[:-1]) | (shi[1:] != shi[:-1]) if len(order) > 1 else np.empty(0, dtype=bool)
     starts = np.flatnonzero(np.r_[True, diff_e, True])
     counts = np.diff(starts)
-    if counts.size > 0 and bool(np.all(counts == 2)):
-        c = v_rel.mean(axis=0)
-        c = c + (v_rel - c).mean(axis=0)
-        v0 = v_rel[f[:, 0]] - c
-        v1 = v_rel[f[:, 1]] - c
-        v2 = v_rel[f[:, 2]] - c
+    if np.any(counts > 2):
+        raise CrownBottomError("Lưới mão chứa cạnh không đa tạp (> 2 mặt kề)")
+
+    # 2. Kiểm bán cạnh có hướng trùng lặp (phát hiện mặt bị lật cục bộ / không định hướng nhất quán)
+    d_ord = np.lexsort((gw, gu))
+    d_u, d_w = gu[d_ord], gw[d_ord]
+    if len(d_ord) > 1 and np.any((d_u[1:] == d_u[:-1]) & (d_w[1:] == d_w[:-1])):
+        raise CrownBottomError("Lưới mão có hai mặt kề bị ngược chiều pháp tuyến (duplicate directed half-edge)")
+
+    # 3. Phân tách thành phần liên thông theo cạnh chia sẻ (count == 2) và kiểm thể tích từng thành phần kín
+    g2 = starts[:-1][counts == 2]
+    f1 = fid[order[g2]] if g2.size else np.empty(0, dtype=np.int64)
+    f2 = fid[order[g2 + 1]] if g2.size else np.empty(0, dtype=np.int64)
+    if f1.size:
+        rows = np.concatenate((f1, f2))
+        cols = np.concatenate((f2, f1))
+        adj = coo_matrix((np.ones(rows.size, dtype=np.int8), (rows, cols)), shape=(m, m))
+    else:
+        adj = coo_matrix((m, m), dtype=np.int8)
+    n_comp, comp_labels = _connected_components_em(adj, directed=False)
+
+    g1 = starts[:-1][counts == 1]
+    has_bnd_face = np.zeros(m, dtype=bool)
+    if g1.size:
+        has_bnd_face[fid[order[g1]]] = True
+    comp_has_bnd = np.zeros(n_comp, dtype=bool)
+    np.logical_or.at(comp_has_bnd, comp_labels, has_bnd_face)
+
+    for cid in range(int(n_comp)):
+        if comp_has_bnd[cid]:
+            continue
+        f_c = f[comp_labels == cid]
+        verts_c = v_rel[np.unique(f_c.ravel())]
+        c = verts_c.mean(axis=0)
+        c = c + (verts_c - c).mean(axis=0)
+        v0 = v_rel[f_c[:, 0]] - c
+        v1 = v_rel[f_c[:, 1]] - c
+        v2 = v_rel[f_c[:, 2]] - c
         vol6 = np.einsum("ij,ij->i", v0, np.cross(v1, v2))
         if not np.all(np.isfinite(vol6)):
-            raise CrownBottomError("Thể tích có dấu lưới mão kín không hữu hạn")
+            raise CrownBottomError("Thể tích có dấu thành phần lưới mão kín không hữu hạn")
         signed_vol = _em_safe_fsum(vol6) / 6.0
         if signed_vol <= 1e-12:
-            raise CrownBottomError("Lưới mão kín bị đảo chiều pháp tuyến hoặc có thể tích có dấu <= 0")
+            raise CrownBottomError("Thành phần lưới mão kín bị đảo chiều pháp tuyến hoặc có thể tích có dấu <= 0")
+
+    # 4. Từ chối lưới mão tự cắt (self-intersection)
+    try:
+        n_si, _ = _self_intersections_em(v_rel, f, backend="numpy", check_patch=True)
+    except (ValueError, TypeError) as exc:
+        raise CrownBottomError(f"Không kiểm tra được tự cắt lưới mão: {exc}") from exc
+    if n_si > 0:
+        raise CrownBottomError("Lưới mão bị tự cắt (self-intersection)")
+
+    in_closed_comp = ~comp_has_bnd[comp_labels]
+    return f1, f2, comp_labels, in_closed_comp
 
 
-def _em_slice_mesh_horizontal(
-    v_rel: np.ndarray, f: np.ndarray, z_vals: np.ndarray, z_plane: float
-) -> Tuple[np.ndarray, np.ndarray]:
-    zf = z_vals[f]
-    above = zf >= z_plane
-    n_above = above.astype(np.int8).sum(axis=1)
-    mask = (n_above == 1) | (n_above == 2)
-    if not np.any(mask):
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
-    f_sub = f[mask]
-    ab_sub = above[mask]
-    n_ab_sub = n_above[mask]
-    # Đỉnh đơn lẻ nằm một phía (above nếu n_above==1, below nếu n_above==2)
-    lone_mask = np.where((n_ab_sub == 1)[:, None], ab_sub, ~ab_sub)
-    lone_col = np.argmax(lone_mask, axis=1)
-    c1 = (lone_col + 1) % 3
-    c2 = (lone_col + 2) % 3
-    rows = np.arange(f_sub.shape[0], dtype=np.int64)
-    i_lone = f_sub[rows, lone_col]
-    i_o1 = f_sub[rows, c1]
-    i_o2 = f_sub[rows, c2]
-    z_l = z_vals[i_lone]
-    z_1 = z_vals[i_o1]
-    z_2 = z_vals[i_o2]
-    d1 = z_1 - z_l
-    d2 = z_2 - z_l
-    valid = (np.abs(d1) > 1e-15) & (np.abs(d2) > 1e-15)
-    if not np.any(valid):
-        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
-    i_lone, i_o1, i_o2 = i_lone[valid], i_o1[valid], i_o2[valid]
-    t1 = np.clip((z_plane - z_l[valid]) / d1[valid], 0.0, 1.0)
-    t2 = np.clip((z_plane - z_l[valid]) / d2[valid], 0.0, 1.0)
-    vl = v_rel[i_lone]
-    p1 = vl + t1[:, None] * (v_rel[i_o1] - vl)
-    p2 = vl + t2[:, None] * (v_rel[i_o2] - vl)
-    return p1, p2
-
-
-def _em_ray_base_radius(
+def _em_ray_3d_segments_profile(
     dirs_h: np.ndarray,
-    base_a_h: np.ndarray,
-    base_b_h: np.ndarray,
+    seg_a_3d: np.ndarray,
+    seg_b_3d: np.ndarray,
     u_occ: np.ndarray,
-) -> np.ndarray:
-    """Bán kính đường bao đáy r_base(d_hat) dọc tia ngang d_hat bằng tích hỗn hợp bất biến SO(3)."""
+    *,
+    pick: str = "max_r",
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Giao tia phương vị d_hat trong u_occ^perp với các đoạn 3D (bất biến SO(3)), trả (r_hit, z_hit, hit_mask)."""
     k = dirs_h.shape[0]
-    if k == 0:
-        return np.empty(0, dtype=np.float64)
-    seg_e = base_b_h - base_a_h
-    # a x e · u_occ = hằng số theo mỗi đoạn đáy
-    ae_dot_u = np.cross(base_a_h, seg_e) @ u_occ  # (M,)
-    # Fallback theo đỉnh đáy gần góc nhất cho lưới hở không khép 360° quanh platform
-    base_pts = np.vstack((base_a_h, base_b_h))
-    base_r = np.linalg.norm(base_pts, axis=1)
-    valid_bp = base_r > 1e-9
-    if not np.any(valid_bp):
-        return np.zeros(k, dtype=np.float64)
-    base_pts_v = base_pts[valid_bp]
-    base_r_v = base_r[valid_bp]
-    base_dirs_v = base_pts_v / base_r_v[:, None]
+    if k == 0 or seg_a_3d.shape[0] == 0:
+        return (
+            np.zeros(k, dtype=np.float64),
+            np.zeros(k, dtype=np.float64),
+            np.zeros(k, dtype=bool),
+        )
+    za = seg_a_3d @ u_occ
+    zb = seg_b_3d @ u_occ
+    ha = seg_a_3d - za[:, None] * u_occ[None, :]
+    hb = seg_b_3d - zb[:, None] * u_occ[None, :]
+    seg_e = hb - ha
+    ae_dot_u = np.cross(ha, seg_e) @ u_occ  # (M,)
 
-    # Tối ưu hóa bằng cơ sở trực chuẩn phụ trợ: det(u, v) = (u x v) · u_occ hoàn toàn bất biến SO(3)
     e1, e2 = _em_orthonormal_plane_basis(u_occ)
-    a2 = np.column_stack((base_a_h @ e1, base_a_h @ e2))  # (M, 2)
-    e2_seg = np.column_stack((seg_e @ e1, seg_e @ e2))  # (M, 2)
-    d2 = np.column_stack((dirs_h @ e1, dirs_h @ e2))  # (K, 2)
+    a2 = np.column_stack((ha @ e1, ha @ e2))
+    e2_seg = np.column_stack((seg_e @ e1, seg_e @ e2))
+    d2 = np.column_stack((dirs_h @ e1, dirs_h @ e2))
 
-    out_r = np.empty(k, dtype=np.float64)
+    out_r = np.zeros(k, dtype=np.float64)
+    out_z = np.zeros(k, dtype=np.float64)
+    out_hit = np.zeros(k, dtype=bool)
+    dz_seg = zb - za
+
     chunk = 512
     for start in range(0, k, chunk):
         end = min(k, start + chunk)
         dc = d2[start:end]  # (B, 2)
-        # D x E = dc_x * e_y - dc_y * e_x
-        denom = dc[:, 0:1] * e2_seg[None, :, 1] - dc[:, 1:2] * e2_seg[None, :, 0]  # (B, M)
-        # A x D = a_x * dc_y - a_y * dc_x
-        num_s = a2[None, :, 0] * dc[:, 1:2] - a2[None, :, 1] * dc[:, 0:1]  # (B, M)
+        denom = dc[:, 0:1] * e2_seg[None, :, 1] - dc[:, 1:2] * e2_seg[None, :, 0]
+        num_s = a2[None, :, 0] * dc[:, 1:2] - a2[None, :, 1] * dc[:, 0:1]
         non_par = np.abs(denom) > 1e-13
         safe_denom = np.where(non_par, denom, 1.0)
         t_val = np.where(non_par, ae_dot_u[None, :] / safe_denom, -1.0)
         s_val = np.where(non_par, num_s / safe_denom, -1.0)
-        hit = non_par & (s_val >= -1e-7) & (s_val <= 1.0 + 1e-7) & (t_val > 0.0)
-        hit_t = np.where(hit, t_val, -1.0)
-        best_t = np.max(hit_t, axis=1)
-        miss = best_t <= 0.0
-        if np.any(miss):
-            # Khớp tia trên lưới hở bằng góc gần nhất bất biến SO(3) (phá hòa bằng bán kính ngoài lớn nhất)
-            miss_dirs = dirs_h[start:end][miss]
-            cos_sim = miss_dirs @ base_dirs_v.T
-            max_cos = np.max(cos_sim, axis=1, keepdims=True)
-            near_best = cos_sim >= (max_cos - 1e-12)
-            best_t[miss] = np.max(np.where(near_best, base_r_v[None, :], 0.0), axis=1)
-        out_r[start:end] = best_t
-    return out_r
+        hit = non_par & (s_val >= -1e-7) & (s_val <= 1.0 + 1e-7) & (t_val > 1e-9)
+        any_h = np.any(hit, axis=1)
+        if not np.any(any_h):
+            continue
+        s_clip = np.clip(s_val, 0.0, 1.0)
+        z_hit = za[None, :] + s_clip * dz_seg[None, :]
+        if pick == "min_z":
+            score = np.where(hit, z_hit, np.inf)
+            best_j = np.argmin(score, axis=1)
+        else:
+            score = np.where(hit, t_val, -np.inf)
+            best_j = np.argmax(score, axis=1)
+        rows = np.arange(end - start, dtype=np.int64)
+        out_r[start:end][any_h] = t_val[rows[any_h], best_j[any_h]]
+        out_z[start:end][any_h] = z_hit[rows[any_h], best_j[any_h]]
+        out_hit[start:end] = any_h
+    return out_r, out_z, out_hit
+
+
+def _em_ray_margin_profile_with_fallback(
+    dirs_h: np.ndarray,
+    m_rel: np.ndarray,
+    u_occ: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Lấy (r_m(d_hat), z_m(d_hat)) từ vòng margin 3D khép kín (kèm fallback bất biến SO(3) nếu lệch tâm)."""
+    m_a = m_rel
+    m_b = np.roll(m_rel, -1, axis=0)
+    r_h, z_h, hit = _em_ray_3d_segments_profile(dirs_h, m_a, m_b, u_occ, pick="max_r")
+    if np.all(hit):
+        return r_h, z_h
+    miss = ~hit
+    mz = m_rel @ u_occ
+    mh = m_rel - mz[:, None] * u_occ[None, :]
+    mr = np.linalg.norm(mh, axis=1)
+    valid_m = mr > 1e-9
+    if not np.any(valid_m):
+        return r_h, z_h
+    m_dirs = mh[valid_m] / mr[valid_m, None]
+    mr_v = mr[valid_m]
+    mz_v = mz[valid_m]
+    cos_sim = dirs_h[miss] @ m_dirs.T
+    max_cos = np.max(cos_sim, axis=1, keepdims=True)
+    near_best = cos_sim >= (max_cos - 1e-12)
+    # Phá hòa bất biến SO(3) bằng bán kính lớn nhất
+    score_r = np.where(near_best, mr_v[None, :], -1.0)
+    best_idx = np.argmax(score_r, axis=1)
+    r_h[miss] = mr_v[best_idx]
+    z_h[miss] = mz_v[best_idx]
+    return r_h, z_h
+
+
+def _em_extract_boundary_segments(v: np.ndarray, f_sub: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Trích xuất mọi cạnh biên (count == 1) của tập mặt con f_sub."""
+    if f_sub.shape[0] == 0:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    gu = np.concatenate((f_sub[:, 0], f_sub[:, 1], f_sub[:, 2]))
+    gw = np.concatenate((f_sub[:, 1], f_sub[:, 2], f_sub[:, 0]))
+    lo = np.minimum(gu, gw)
+    hi = np.maximum(gu, gw)
+    order = np.lexsort((hi, lo))
+    slo, shi = lo[order], hi[order]
+    diff_e = (slo[1:] != slo[:-1]) | (shi[1:] != shi[:-1]) if len(order) > 1 else np.empty(0, dtype=bool)
+    starts = np.flatnonzero(np.r_[True, diff_e, True])
+    counts = np.diff(starts)
+    g1 = starts[:-1][counts == 1]
+    if g1.size == 0:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    idx = order[g1]
+    return v[gu[idx]], v[gw[idx]]
 
 
 @dataclass(frozen=True)
@@ -2846,8 +2929,12 @@ class EmergenceProfileQC:
         if type(self) is not EmergenceProfileQC:
             raise CrownBottomError("EmergenceProfileQC không chấp nhận lớp con")
         inst_dict = object.__getattribute__(self, "__dict__")
-        if "validate" in inst_dict or set(inst_dict.keys()) != _EM_QC_FIELDS:
-            raise CrownBottomError("EmergenceProfileQC chứa thuộc tính lạ hoặc ghi đè validate")
+        if (
+            "validate" in inst_dict
+            or not all(type(k) is str for k in inst_dict.keys())
+            or set(inst_dict.keys()) != _EM_QC_FIELDS
+        ):
+            raise CrownBottomError("EmergenceProfileQC chứa thuộc tính lạ, khóa không phải str thuần hoặc ghi đè validate")
 
         _em_validate_crown_id(self.crown_id)
 
@@ -2963,14 +3050,21 @@ def evaluate_crown_emergence_profile_and_margin_fit(
     if not np.all(np.isfinite(v_rel)) or not np.all(np.isfinite(m_rel)):
         raise CrownBottomError("Tọa độ quy tâm về platform không hữu hạn")
 
-    # Kiểm tra tam giác không suy biến và hướng mặt lưới kín
-    e1_tri = v_rel[f[:, 1]] - v_rel[f[:, 0]]
-    e2_tri = v_rel[f[:, 2]] - v_rel[f[:, 0]]
-    fn = np.cross(e1_tri, e2_tri)
-    area2 = np.linalg.norm(fn, axis=1)
+    # Rút gọn về đúng các đỉnh được tham chiếu bởi crown_f (P2-2: loại bỏ đỉnh mồ côi sau khi đã kiểm tính hữu hạn)
+    used_v, inv_f = np.unique(f.ravel(), return_inverse=True)
+    v_u = v_rel[used_v]
+    f_u = inv_f.reshape(-1, 3).astype(np.int64)
+
+    # Kiểm tra tam giác không suy biến, đa tạp, định hướng nhất quán, thể tích từng thành phần kín & 0 tự cắt (P1-3)
+    e1_tri = v_u[f_u[:, 1]] - v_u[f_u[:, 0]]
+    e2_tri = v_u[f_u[:, 2]] - v_u[f_u[:, 0]]
+    fn_raw = np.cross(e1_tri, e2_tri)
+    area2 = np.linalg.norm(fn_raw, axis=1)
     if not np.all(np.isfinite(area2)) or np.any(area2 <= 1e-12):
         raise CrownBottomError("Lưới mão chứa mặt tam giác suy biến diện tích ~0")
-    _em_check_closed_manifold_winding(v_rel, f)
+    fn_unit = fn_raw / area2[:, None]
+    tri_area = 0.5 * area2
+    adj_f1, adj_f2, comp_labels, in_closed_comp = _em_check_mesh_topology_and_selfint(v_u, f_u)
 
     # Xác minh vòng margin 3D khép kín không tự cắt (cả hình chiếu trục nhai lẫn kiểm định 3D)
     validate_closed_margin_loop(m_rel, name="margin_loop_lps")
@@ -2996,7 +3090,7 @@ def evaluate_crown_emergence_profile_and_margin_fit(
     # 2. Khe hở thích nghi margin 3D chính xác (đỉnh + trung điểm cạnh) tới tam giác lưới mão
     mid_pts = 0.5 * (m_rel + np.roll(m_rel, -1, axis=0))
     dense_margin = np.vstack((m_rel, mid_pts))
-    dists, _, _ = closest_on_mesh(v_rel, f, dense_margin)
+    dists, _, _ = closest_on_mesh(v_u, f_u, dense_margin)
     if not np.all(np.isfinite(dists)) or np.any(dists < -1e-12):
         raise CrownBottomError("Khoảng cách margin tới mão không hữu hạn")
     dists = np.maximum(dists, 0.0)
@@ -3007,109 +3101,255 @@ def evaluate_crown_emergence_profile_and_margin_fit(
     if rms_gap > max_gap and rms_gap <= max_gap + 1e-12:
         rms_gap = max_gap
 
-    # 3. Góc emergence profile bất biến SE(3) theo tia phương vị liên tục trong [0, emergence_zone_height_mm]
-    crown_z = v_rel @ u_occ
+    # 3. Góc emergence profile ngoại biên bất biến SE(3) (P1-1 per-azimuth rim, P1-2 local slope + ledge, P2-1 cameo-only)
+    crown_z = v_u @ u_occ
     if not np.all(np.isfinite(crown_z)):
         raise CrownBottomError("Cao độ trục lưới mão không hữu hạn")
     z_min_crown = float(np.min(crown_z))
     z_max_crown = float(np.max(crown_z))
     dz_min = max(1e-3, 1e-3 * zone_h)
+    margin_z_max = float(np.max(margin_z))
     if z_max_crown <= dz_min:
         raise CrownBottomError("Lưới mão không có hình học phía trên mặt phẳng platform")
-    if z_min_crown >= zone_h - dz_min:
-        raise CrownBottomError("Lưới mão không đi qua vùng emergence [0, emergence_zone_height_mm]")
+    if z_min_crown >= max(zone_h, margin_z_max + zone_h) - dz_min:
+        raise CrownBottomError("Lưới mão không đi qua vùng emergence profile")
 
-    z_base = max(0.0, z_min_crown)
-    z_top = min(zone_h, z_max_crown)
-    span = z_top - z_base
-    if span <= dz_min:
-        raise CrownBottomError("Khoảng chiều cao hình học trong vùng emergence quá nhỏ")
+    h_v = v_u - crown_z[:, None] * u_occ[None, :]
+    r_v = np.linalg.norm(h_v, axis=1)
+    zf = crown_z[f_u]
+    rf = r_v[f_u]
+    z_lo_f = zf.min(axis=1)
+    z_hi_f = zf.max(axis=1)
+    r_min_f = rf.min(axis=1)
+    r_max_f = rf.max(axis=1)
+    pc_f = (v_u[f_u[:, 0]] + v_u[f_u[:, 1]] + v_u[f_u[:, 2]]) / 3.0
+    zc_f = pc_f @ u_occ
+    hc_f = pc_f - zc_f[:, None] * u_occ[None, :]
+    rc_f = np.linalg.norm(hc_f, axis=1)
+    valid_dc = rc_f > 1e-9
+    dc_f = np.zeros_like(hc_f)
+    dc_f[valid_dc] = hc_f[valid_dc] / rc_f[valid_dc, None]
 
-    z_ref_slice = z_base + 1e-6 * span
-    z_top_eff = z_top - 1e-6 * span
-    if z_top_eff <= z_ref_slice + 1e-9:
-        raise CrownBottomError("Khoảng lát cắt vùng emergence suy biến")
+    # Định hướng pháp tuyến nhất quán ra ngoài cho từng thành phần hở (thành phần kín đã đảm bảo hướng ngoài ở P1-3)
+    nr_raw = np.einsum("ij,ij->i", fn_unit, dc_f)
+    if not bool(np.all(in_closed_comp)):
+        for cid_c in np.unique(comp_labels[~in_closed_comp]):
+            cmask = comp_labels == cid_c
+            score_out = _em_safe_fsum(tri_area[cmask] * nr_raw[cmask])
+            if score_out < 0.0:
+                fn_unit[cmask] = -fn_unit[cmask]
 
-    base_p1, base_p2 = _em_slice_mesh_horizontal(v_rel, f, crown_z, z_ref_slice)
-    if base_p1.shape[0] < 1:
-        raise CrownBottomError("Không trích xuất được mặt cắt nền tại platform cho góc emergence")
-    base_a_h = base_p1 - (base_p1 @ u_occ)[:, None] * u_occ[None, :]
-    base_b_h = base_p2 - (base_p2 @ u_occ)[:, None] * u_occ[None, :]
+    nz_f = fn_unit @ u_occ
+    nh_norm_f = np.sqrt(np.maximum(0.0, 1.0 - nz_f * nz_f))
+    nr_f = np.einsum("ij,ij->i", fn_unit, dc_f)
 
-    eff_span = z_top_eff - z_ref_slice
-    slice_levels = [z_ref_slice + (float(k) / float(_EM_N_SLICES)) * eff_span for k in range(1, _EM_N_SLICES + 1)]
+    # Tham chiếu margin theo phương vị từng đỉnh và từng mặt (bất biến SO(3), tránh sai lệch Jensen trên đường cong scalloped)
+    m_h_all = m_rel - margin_z[:, None] * u_occ[None, :]
+    r_m_min_global = float(np.min(np.linalg.norm(m_h_all, axis=1)))
+    valid_dv = r_v > 1e-9
+    r_m_v = np.full(v_u.shape[0], r_m_min_global, dtype=np.float64)
+    z_m_v = np.full(v_u.shape[0], collar_min, dtype=np.float64)
+    if np.any(valid_dv):
+        dv_unit = h_v[valid_dv] / r_v[valid_dv, None]
+        rm_vv, zm_vv = _em_ray_margin_profile_with_fallback(dv_unit, m_rel, u_occ)
+        r_m_v[valid_dv] = rm_vv
+        z_m_v[valid_dv] = zm_vv
 
-    max_angle = 0.0
-    weighted_angle_terms: List[float] = []
-    weight_terms: List[float] = []
-    n_em_samples = 0
+    r_m_f = np.full(f_u.shape[0], r_m_min_global, dtype=np.float64)
+    z_m_f = np.full(f_u.shape[0], collar_min, dtype=np.float64)
+    if np.any(valid_dc):
+        rm_v, zm_v = _em_ray_margin_profile_with_fallback(dc_f[valid_dc], m_rel, u_occ)
+        r_m_f[valid_dc] = rm_v
+        z_m_f[valid_dc] = zm_v
 
-    for z_s in slice_levels:
-        dz_s = z_s - z_ref_slice
-        if dz_s < dz_min:
-            continue
-        sp1, sp2 = _em_slice_mesh_horizontal(v_rel, f, crown_z, z_s)
-        if sp1.shape[0] == 0:
-            continue
-        seg_len = np.linalg.norm(sp2 - sp1, axis=1)
-        keep = seg_len > 1e-12
-        if not np.any(keep):
-            continue
-        sp1, sp2, seg_len = sp1[keep], sp2[keep], seg_len[keep]
-        h1 = sp1 - z_s * u_occ[None, :]
-        h2 = sp2 - z_s * u_occ[None, :]
-        r1 = np.linalg.norm(h1, axis=1)
-        r2 = np.linalg.norm(h2, axis=1)
-        valid_r = (r1 > 1e-9) & (r2 > 1e-9)
-        if not np.any(valid_r):
-            continue
-        h1, h2 = h1[valid_r], h2[valid_r]
-        r1, r2 = r1[valid_r], r2[valid_r]
-        seg_len = seg_len[valid_r]
-        d1 = h1 / r1[:, None]
-        d2 = h2 / r2[:, None]
-        rb1 = _em_ray_base_radius(d1, base_a_h, base_b_h, u_occ)
-        rb2 = _em_ray_base_radius(d2, base_a_h, base_b_h, u_occ)
-        dr1 = np.maximum(r1 - rb1, 0.0)
-        dr2 = np.maximum(r2 - rb2, 0.0)
-        ang1 = np.degrees(np.arctan2(dr1, dz_s))
-        ang2 = np.degrees(np.arctan2(dr2, dz_s))
-        if not (np.all(np.isfinite(ang1)) and np.all(np.isfinite(ang2))):
-            raise CrownBottomError("Góc emergence trên lát cắt không hữu hạn")
-        slice_max = float(max(float(np.max(ang1)), float(np.max(ang2))))
-        if slice_max > max_angle:
-            max_angle = slice_max
-        weighted_angle_terms.extend((seg_len * (0.5 * (ang1 + ang2))).tolist())
-        weight_terms.extend(seg_len.tolist())
-        n_em_samples += int(2 * len(seg_len))
+    # Độ vượt cao độ đỉnh mặt so với đường margin tại đúng phương vị của từng đỉnh
+    max_dz_over_m_f = np.max(zf - z_m_v[f_u], axis=1)
+    max_dr_over_m_f = np.max(rf - r_m_v[f_u], axis=1)
 
-    # Kiểm tra bổ sung mọi đỉnh nằm bên trong vùng emergence để không bỏ lọt gờ lồi cục bộ nằm giữa 2 lát cắt
-    v_in_mask = (crown_z >= z_ref_slice + dz_min) & (crown_z <= z_top_eff)
-    if np.any(v_in_mask):
-        v_in = v_rel[v_in_mask]
-        zv_in = crown_z[v_in_mask]
-        hv_in = v_in - zv_in[:, None] * u_occ[None, :]
-        rv_in = np.linalg.norm(hv_in, axis=1)
-        valid_vr = rv_in > 1e-9
-        if np.any(valid_vr):
-            hv_v = hv_in[valid_vr]
-            rv_v = rv_in[valid_vr]
-            dz_v = zv_in[valid_vr] - z_ref_slice
-            dv_v = hv_v / rv_v[:, None]
-            rb_v = _em_ray_base_radius(dv_v, base_a_h, base_b_h, u_occ)
-            dr_v = np.maximum(rv_v - rb_v, 0.0)
-            ang_v = np.degrees(np.arctan2(dr_v, dz_v))
-            if not np.all(np.isfinite(ang_v)):
-                raise CrownBottomError("Góc emergence tại đỉnh vùng cổ không hữu hạn")
-            vmax = float(np.max(ang_v))
-            if vmax > max_angle:
-                max_angle = vmax
-            n_em_samples += int(len(ang_v))
+    # Tách mặt lòng trong (inner screw bore / intaglio + trần lòng intaglio) và nắp đáy / nắp bo tròn / viền đáy scalloped
+    inner_mask = valid_dc & (nr_f < -1e-3)
+    n_faces = int(f_u.shape[0])
+    adj_to_inner = np.zeros(n_faces, dtype=bool)
+    if adj_f1.size:
+        adj_to_inner[adj_f1[inner_mask[adj_f2]]] = True
+        adj_to_inner[adj_f2[inner_mask[adj_f1]]] = True
 
-    total_w = _em_safe_fsum(weight_terms)
-    if n_em_samples < 3 or total_w <= 1e-12:
+    # Lan truyền lòng trong qua các mặt ngang/chúc xuống (nr <= 1e-3, không vượt qua vách ngoài cameo nr > 1e-3) để loại trần hốc intaglio
+    intaglio_roof_mask = np.zeros(n_faces, dtype=bool)
+    if np.any(inner_mask) and adj_f1.size:
+        roof_cand = (~inner_mask) & (nr_f <= 1e-3) & (nz_f < -1e-3)
+        roof_seeds = roof_cand & adj_to_inner
+        if np.any(roof_seeds):
+            intaglio_roof_mask = roof_seeds.copy()
+            r_adj: List[List[int]] = [[] for _ in range(n_faces)]
+            for u_e, w_e in zip(adj_f1.tolist(), adj_f2.tolist()):
+                if roof_cand[u_e] and roof_cand[w_e]:
+                    r_adj[u_e].append(w_e)
+                    r_adj[w_e].append(u_e)
+            r_stack = np.flatnonzero(intaglio_roof_mask).tolist()
+            while r_stack:
+                cur = r_stack.pop()
+                for nb in r_adj[cur]:
+                    if not intaglio_roof_mask[nb]:
+                        intaglio_roof_mask[nb] = True
+                        r_stack.append(nb)
+
+    cand_bot = (
+        (nz_f < -1e-3)
+        & (~inner_mask)
+        & (~intaglio_roof_mask)
+        & ((z_hi_f <= z_min_crown + 1e-5) | (max_dz_over_m_f <= max_gap + 1e-4))
+    )
+    seed_bot = (
+        ((nz_f < -0.95) & (z_hi_f <= z_min_crown + 1e-5))
+        | (cand_bot & (r_min_f < 0.5 * r_m_f))
+        | (cand_bot & adj_to_inner & (max_dr_over_m_f <= max_gap + 1e-4))
+    )
+    bottom_cap_mask = seed_bot.copy()
+    if np.any(bottom_cap_mask) and adj_f1.size:
+        flood_allowed = cand_bot & (max_dr_over_m_f <= max_gap + 1e-4)
+        # Lan truyền theo cạnh kề trong miền nắp đáy dưới margin (xử lý nắp đáy bo tròn nhiều vòng)
+        adj_lists: List[List[int]] = [[] for _ in range(n_faces)]
+        for u_e, w_e in zip(adj_f1.tolist(), adj_f2.tolist()):
+            if flood_allowed[u_e] and flood_allowed[w_e]:
+                adj_lists[u_e].append(w_e)
+                adj_lists[w_e].append(u_e)
+        stack = np.flatnonzero(bottom_cap_mask).tolist()
+        while stack:
+            cur = stack.pop()
+            for nb in adj_lists[cur]:
+                if not bottom_cap_mask[nb]:
+                    bottom_cap_mask[nb] = True
+                    stack.append(nb)
+
+    top_cap_mask = (nz_f > 0.95) & (z_lo_f >= z_max_crown - 1e-5)
+    cameo_mask = (
+        (~inner_mask)
+        & (~intaglio_roof_mask)
+        & (~bottom_cap_mask)
+        & (~top_cap_mask)
+        & ((nr_f > 1e-3) | (nz_f < -1e-3))
+    )
+    if not np.any(cameo_mask):
+        raise CrownBottomError("Không tìm thấy mặt vách ngoài (cameo) hợp lệ trong lưới mão")
+
+    # Trích xuất đường viền cổ răng thực của vách ngoài cameo (per-azimuth base anchor, P1-1)
+    cameo_f_above0 = f_u[cameo_mask & (z_hi_f > 1e-6)]
+    rim_a, rim_b = _em_extract_boundary_segments(v_u, cameo_f_above0)
+    # Chỉ giữ đoạn biên ở phần cổ thấp hơn mặt phẳng cắt trên; nếu lưới đi xuống z < 0 thì kẹp nền về z = 0
+    def _lookup_cervical_base(dirs_q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        if rim_a.shape[0] > 0:
+            rb, zb, hit = _em_ray_3d_segments_profile(dirs_q, rim_a, rim_b, u_occ, pick="min_z")
+        else:
+            rb = np.zeros(dirs_q.shape[0], dtype=np.float64)
+            zb = np.zeros(dirs_q.shape[0], dtype=np.float64)
+            hit = np.zeros(dirs_q.shape[0], dtype=bool)
+        if not np.all(hit):
+            miss = ~hit
+            rm_fb, zm_fb = _em_ray_margin_profile_with_fallback(dirs_q[miss], m_rel, u_occ)
+            rb[miss] = rm_fb
+            zb[miss] = zm_fb
+        # Với lưới thực kéo xuống dưới mặt phẳng platform (z < 0), quy mốc cao độ về z = 0
+        zb = np.maximum(zb, 0.0)
+        return rb, zb
+
+    cameo_idx = np.flatnonzero(cameo_mask)
+    rb_c = np.zeros(cameo_idx.size, dtype=np.float64)
+    zb_c = np.zeros(cameo_idx.size, dtype=np.float64)
+    dc_c = dc_f[cameo_idx]
+    vdc_c = valid_dc[cameo_idx]
+    if np.any(vdc_c):
+        rb_v, zb_v = _lookup_cervical_base(dc_c[vdc_c])
+        rb_c[vdc_c] = rb_v
+        zb_c[vdc_c] = zb_v
+    if np.any(~vdc_c):
+        rb_c[~vdc_c] = r_m_f[cameo_idx[~vdc_c]]
+        zb_c[~vdc_c] = np.maximum(z_m_f[cameo_idx[~vdc_c]], 0.0)
+
+    zlo_c = z_lo_f[cameo_idx]
+    zhi_c = z_hi_f[cameo_idx]
+    zc_c = zc_f[cameo_idx]
+    ztop_c = zb_c + zone_h
+
+    # Kiểm định lưới cameo thực sự giao vùng emergence (chặn mão lơ lửng hoàn toàn trên margin + zone_h)
+    if float(np.min(zlo_c)) >= max(zone_h, margin_z_max + zone_h) - dz_min:
+        raise CrownBottomError("Vách ngoài mão không đi qua vùng emergence profile")
+
+    is_horiz_c = (zhi_c - zlo_c) <= 1e-6
+    in_zone_c = (
+        ((~is_horiz_c) & (zlo_c < ztop_c - 1e-6) & (zhi_c > zb_c + 1e-6))
+        | (is_horiz_c & (zc_c >= zb_c + 1e-6) & (zc_c <= ztop_c + 1e-6))
+    )
+    if not np.any(in_zone_c):
+        raise CrownBottomError("Không có mặt vách ngoài (cameo) trong vùng emergence profile")
+
+    act_faces = cameo_idx[in_zone_c]
+    act_zb = zb_c[in_zone_c]
+    act_ztop = ztop_c[in_zone_c]
+    act_zlo = zlo_c[in_zone_c]
+    act_zhi = zhi_c[in_zone_c]
+    act_is_h = is_horiz_c[in_zone_c]
+
+    # (A) Góc dốc / bậc thềm cục bộ trên từng mặt cameo hoạt động (P1-2: bắt gờ ngang 90°, bậc cổ 55° và vách lõm + 70°)
+    act_nz = nz_f[act_faces]
+    act_nh = nh_norm_f[act_faces]
+    theta_face = np.where(act_nz < 0.0, np.degrees(np.arctan2(-act_nz, act_nh)), 0.0)
+    if not np.all(np.isfinite(theta_face)):
+        raise CrownBottomError("Góc dốc vách ngoài cameo không hữu hạn")
+
+    span_z = np.where(act_is_h, 1.0, np.maximum(act_zhi - act_zlo, 1e-12))
+    ov_z = np.where(act_is_h, 1.0, np.maximum(0.0, np.minimum(act_zhi, act_ztop) - np.maximum(act_zlo, act_zb)) / span_z)
+    face_w = tri_area[act_faces] * ov_z
+    total_w = _em_safe_fsum(face_w)
+    if total_w <= 1e-12:
+        raise CrownBottomError("Diện tích vách ngoài cameo trong vùng emergence suy biến ~0")
+
+    mean_angle = _em_safe_fsum(face_w * theta_face) / total_w
+    max_angle = float(np.max(theta_face))
+    n_em_samples = int(act_faces.size)
+
+    # (B) Góc cát tuyến theo phương vị từ đường viền cổ thực (r_base(d_hat), z_base(d_hat)) trên đỉnh & giao điểm biên trên vùng emergence
+    act_f_sub = f_u[act_faces]
+    act_vids = np.unique(act_f_sub.ravel())
+    sample_pts_list: List[np.ndarray] = [v_u[act_vids]]
+
+    # Bổ sung giao điểm cạnh với trần vùng emergence z = z_top_local (đảm bảo chính xác cả lưới 2 vòng thô)
+    for c_a, c_b in ((0, 1), (1, 2), (2, 0)):
+        ia = act_f_sub[:, c_a]
+        ib = act_f_sub[:, c_b]
+        za_e = crown_z[ia]
+        zb_e = crown_z[ib]
+        cross = ((za_e < act_ztop) & (zb_e > act_ztop)) | ((zb_e < act_ztop) & (za_e > act_ztop))
+        if np.any(cross):
+            de = zb_e[cross] - za_e[cross]
+            te = np.clip((act_ztop[cross] - za_e[cross]) / de, 0.0, 1.0)
+            va_e = v_u[ia[cross]]
+            sample_pts_list.append(va_e + te[:, None] * (v_u[ib[cross]] - va_e))
+
+    sample_pts = np.vstack(sample_pts_list)
+    sp_z = sample_pts @ u_occ
+    sp_h = sample_pts - sp_z[:, None] * u_occ[None, :]
+    sp_r = np.linalg.norm(sp_h, axis=1)
+    valid_sp = sp_r > 1e-9
+    if np.any(valid_sp):
+        sp_z_v = sp_z[valid_sp]
+        sp_r_v = sp_r[valid_sp]
+        sp_d_v = sp_h[valid_sp] / sp_r_v[:, None]
+        rb_sp, zb_sp = _lookup_cervical_base(sp_d_v)
+        dz_sp = sp_z_v - zb_sp
+        keep_sp = (dz_sp >= dz_min) & (dz_sp <= zone_h + 1e-6)
+        if np.any(keep_sp):
+            dr_sp = np.maximum(sp_r_v[keep_sp] - rb_sp[keep_sp], 0.0)
+            ang_sp = np.degrees(np.arctan2(dr_sp, dz_sp[keep_sp]))
+            if not np.all(np.isfinite(ang_sp)):
+                raise CrownBottomError("Góc cát tuyến emergence không hữu hạn")
+            sec_max = float(np.max(ang_sp))
+            if sec_max > max_angle:
+                max_angle = sec_max
+            n_em_samples += int(ang_sp.size)
+
+    if n_em_samples < 3:
         raise CrownBottomError("Không đủ mẫu hình học trong vùng emergence để đo góc")
-    mean_angle = _em_safe_fsum(weighted_angle_terms) / total_w
     if not (math.isfinite(max_angle) and math.isfinite(mean_angle)):
         raise CrownBottomError("Kết quả góc emergence không hữu hạn")
     if mean_angle > max_angle and mean_angle <= max_angle + 1e-12:

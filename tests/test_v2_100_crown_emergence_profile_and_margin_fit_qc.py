@@ -1325,3 +1325,439 @@ def test_real_lower_and_real_upper_emergence_and_margin_qc(sample_name: str, upp
     assert abs(em_rot.max_emergence_angle_deg_measured - em_qc.max_emergence_angle_deg_measured) < 1e-10
     assert abs(em_rot.max_margin_gap_mm_measured - em_qc.max_margin_gap_mm_measured) < 1e-10
     assert abs(em_rot.cervical_collar_height_mm_measured - em_qc.cervical_collar_height_mm_measured) < 1e-10
+
+
+# --------------------------------------------------------------------------------------------------
+# 7. AUDIT-V2100 R2 Regression Tests (P1-1..P1-4, P2-1..P2-3, P3-1..P3-2)
+# --------------------------------------------------------------------------------------------------
+def _r_ellipse(th: float, a_x: float = 2.0, b_y: float = 4.0) -> float:
+    return 1.0 / math.hypot(math.cos(th) / a_x, math.sin(th) / b_y)
+
+
+def _make_scalloped_crown_mesh(
+    n_theta: int,
+    z_m_fn: Callable[[float], float],
+    r_m_fn: Callable[[float], float],
+    r_wall_fn: Callable[[float, float, float, float], float],
+    *,
+    z_top: float = 4.0,
+    mode: str = "open",
+    wall_t: float = 0.4,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ths = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    s_vals = np.linspace(0.0, 1.0, 5)
+    verts = []
+    for s in s_vals:
+        for th in ths:
+            zm = float(z_m_fn(float(th)))
+            z = zm + float(s) * (z_top - zm)
+            r = float(r_wall_fn(z, float(th), zm, float(r_m_fn(float(th)))))
+            verts.append([r * math.cos(float(th)), r * math.sin(float(th)), z])
+    faces = []
+    for k in range(4):
+        b0, b1 = k * n_theta, (k + 1) * n_theta
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([b0 + i, b0 + j, b1 + j])
+            faces.append([b0 + i, b1 + j, b1 + i])
+    if mode == "closed_flat_bot":
+        bc = len(verts)
+        verts.append([0.0, 0.0, min(float(z_m_fn(float(t))) for t in ths)])
+        tc = len(verts)
+        verts.append([0.0, 0.0, z_top])
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([bc, j, i])
+            faces.append([tc, 4 * n_theta + i, 4 * n_theta + j])
+    elif mode in ("watertight_intaglio", "watertight_cup"):
+        in_base = len(verts)
+        z_in_top = z_top - 0.8 if mode == "watertight_cup" else z_top
+        for s in s_vals:
+            for th in ths:
+                zm = float(z_m_fn(float(th)))
+                z = zm + float(s) * (z_in_top - zm)
+                r = max(0.3, float(r_wall_fn(z, float(th), zm, float(r_m_fn(float(th))))) - wall_t)
+                verts.append([r * math.cos(float(th)), r * math.sin(float(th)), z])
+        for k in range(4):
+            b0, b1 = in_base + k * n_theta, in_base + (k + 1) * n_theta
+            for i in range(n_theta):
+                j = (i + 1) % n_theta
+                faces.append([b0 + i, b1 + j, b0 + j])
+                faces.append([b0 + i, b1 + i, b1 + j])
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([i, in_base + j, j])
+            faces.append([i, in_base + i, in_base + j])
+        if mode == "watertight_intaglio":
+            o_top, i_top = 4 * n_theta, in_base + 4 * n_theta
+            for i in range(n_theta):
+                j = (i + 1) % n_theta
+                faces.append([o_top + i, o_top + j, i_top + j])
+                faces.append([o_top + i, i_top + j, i_top + i])
+        else:
+            tc_out = len(verts)
+            verts.append([0.0, 0.0, z_top])
+            tc_in = len(verts)
+            verts.append([0.0, 0.0, z_in_top])
+            o_top, i_top = 4 * n_theta, in_base + 4 * n_theta
+            for i in range(n_theta):
+                j = (i + 1) % n_theta
+                faces.append([tc_out, o_top + i, o_top + j])
+                faces.append([tc_in, i_top + j, i_top + i])
+    margin = np.asarray(
+        [[float(r_m_fn(float(t))) * math.cos(float(t)), float(r_m_fn(float(t))) * math.sin(float(t)), float(z_m_fn(float(t)))] for t in ths],
+        dtype=np.float64,
+    )
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64), margin
+
+
+def _make_profile_crown(zr_pairs: Tuple[Tuple[float, float], ...], n_theta: int = 48) -> Tuple[np.ndarray, np.ndarray]:
+    ths = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    verts = []
+    for z, r in zr_pairs:
+        for th in ths:
+            verts.append([r * math.cos(float(th)), r * math.sin(float(th)), z])
+    bc = len(verts)
+    verts.append([0.0, 0.0, zr_pairs[0][0]])
+    tc = len(verts)
+    verts.append([0.0, 0.0, zr_pairs[-1][0]])
+    faces = []
+    for k in range(len(zr_pairs) - 1):
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([k * n_theta + i, k * n_theta + j, (k + 1) * n_theta + j])
+            faces.append([k * n_theta + i, (k + 1) * n_theta + j, (k + 1) * n_theta + i])
+    for i in range(n_theta):
+        j = (i + 1) % n_theta
+        faces.append([bc, j, i])
+        faces.append([tc, (len(zr_pairs) - 1) * n_theta + i, (len(zr_pairs) - 1) * n_theta + j])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+@pytest.mark.parametrize("mode", ["open", "closed_flat_bot", "watertight_intaglio", "watertight_cup"])
+def test_r2_p1_1_scalloped_margins_and_rounded_bottom(mode: str):
+    """P1-1: Scalloped elliptical/circular crowns + flares & 0 deg vertical ellipse across all 4 shell topologies."""
+    def buccal_60(z: float, th: float, zm: float, rm: float) -> float:
+        ang = math.atan2(math.sin(th), math.cos(th))
+        slope = math.tan(math.radians(60.0)) * max(0.0, math.cos(2.0 * ang)) if abs(ang) < math.pi / 4.0 else 0.0
+        return rm + (z - zm) * slope
+
+    def mesial_55(z: float, th: float, zm: float, rm: float) -> float:
+        ang = math.atan2(math.sin(th - math.pi / 2.0), math.cos(th - math.pi / 2.0))
+        slope = math.tan(math.radians(55.0)) * max(0.0, math.cos(2.0 * ang)) if abs(ang) < math.pi / 4.0 else 0.0
+        return rm + (z - zm) * slope
+
+    # (a) Scalloped ellipse (a_x=2, b_y=4, z_m=0.5+0.5*cos^2) + 60 deg buccal flare -> FAIL (>= 55 deg)
+    va, fa, ma = _make_scalloped_crown_mesh(
+        64, lambda t: 0.5 + 0.5 * math.cos(t) ** 2, lambda t: _r_ellipse(t, 2.0, 4.0), buccal_60, mode=mode
+    )
+    qca = evaluate_crown_emergence_profile_and_margin_fit(
+        va, fa, ma, **_default_emergence_kwargs(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.2)
+    )
+    assert qca.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qca.failure_reasons
+    assert 55.0 <= qca.max_emergence_angle_deg_measured <= 61.0
+
+    # (b) Scalloped circular crown (r=2, z_m=0.5+sin^2) + 55 deg mesial flare -> FAIL (>= 50 deg)
+    vb, fb, mb = _make_scalloped_crown_mesh(
+        64, lambda t: 0.5 + math.sin(t) ** 2, lambda _t: 2.0, mesial_55, mode=mode
+    )
+    qcb = evaluate_crown_emergence_profile_and_margin_fit(
+        vb, fb, mb, **_default_emergence_kwargs(max_emergence_angle_deg=40.0, max_margin_gap_mm=0.2)
+    )
+    assert qcb.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qcb.failure_reasons
+    assert 50.0 <= qcb.max_emergence_angle_deg_measured <= 56.0
+
+    # (c) 0 deg vertical scalloped ellipse -> PASS (~0 deg)
+    vc, fc, mc = _make_scalloped_crown_mesh(
+        64, lambda t: 0.5 + 0.5 * math.cos(t) ** 2, lambda t: _r_ellipse(t, 2.0, 4.0), lambda _z, _th, _zm, rm: rm, mode=mode
+    )
+    qcc = evaluate_crown_emergence_profile_and_margin_fit(
+        vc, fc, mc, **_default_emergence_kwargs(max_emergence_angle_deg=35.0, max_margin_gap_mm=0.2)
+    )
+    assert qcc.status == "PASS"
+    assert qcc.max_emergence_angle_deg_measured < 1e-6
+
+
+def test_r2_p1_1d_rounded_bottom_20deg_cone_passes():
+    """P1-1(d): 20 deg cone (z >= 0.5) with 0.05 mm rounded bottom center (z = 0.45) must PASS at ~20 deg."""
+    n_th = 48
+    ths = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False)
+    tan20 = math.tan(math.radians(20.0))
+    verts = []
+    for z in (0.5, 2.0, 4.0):
+        r = 2.0 + (z - 0.5) * tan20
+        for th in ths:
+            verts.append([r * math.cos(float(th)), r * math.sin(float(th)), z])
+    bc = len(verts)
+    verts.append([0.0, 0.0, 0.45])
+    tc = len(verts)
+    verts.append([0.0, 0.0, 4.0])
+    faces = []
+    for k in range(2):
+        for i in range(n_th):
+            j = (i + 1) % n_th
+            faces.append([k * n_th + i, k * n_th + j, (k + 1) * n_th + j])
+            faces.append([k * n_th + i, (k + 1) * n_th + j, (k + 1) * n_th + i])
+    for i in range(n_th):
+        j = (i + 1) % n_th
+        faces.append([bc, j, i])
+        faces.append([tc, 2 * n_th + i, 2 * n_th + j])
+    margin = _make_circle_loop(2.0, z_mm=0.5, n_pts=n_th)
+    qc = evaluate_crown_emergence_profile_and_margin_fit(
+        np.asarray(verts), np.asarray(faces), margin, **_default_emergence_kwargs(max_emergence_angle_deg=35.0)
+    )
+    assert qc.status == "PASS"
+    assert abs(qc.max_emergence_angle_deg_measured - 20.0) < 1e-6
+
+
+def test_r2_p1_2_horizontal_ledges_collar_flares_and_concave_overhang_fail():
+    """P1-2: Catch 90 deg stepped horizontal ledges, 55 deg collar flares, and 70 deg overhang after concave waist."""
+    # (a1) 90 deg horizontal shelf r: 2.0 -> 3.0 at z = 2.0
+    v1, f1 = _make_profile_crown(((0.0, 2.0), (2.0, 2.0), (2.0, 3.0), (5.0, 3.0)))
+    m1 = _make_circle_loop(2.0, z_mm=0.5, n_pts=48)
+    qc1 = evaluate_crown_emergence_profile_and_margin_fit(
+        v1, f1, m1, **_default_emergence_kwargs(max_emergence_angle_deg=30.0)
+    )
+    assert qc1.status == "FAIL"
+    assert qc1.max_emergence_angle_deg_measured >= 89.9
+
+    # (a2) 90 deg horizontal shelf r: 2.0 -> 2.3 at z = 0.5 (for both zm=0.2 and zm=0.5)
+    v2, f2 = _make_profile_crown(((0.0, 2.0), (0.5, 2.0), (0.5, 2.3), (5.0, 2.3)))
+    for zm in (0.2, 0.5):
+        m2 = _make_circle_loop(2.0, z_mm=zm, n_pts=48)
+        qc2 = evaluate_crown_emergence_profile_and_margin_fit(
+            v2,
+            f2,
+            m2,
+            **_default_emergence_kwargs(max_emergence_angle_deg=35.0, min_cervical_collar_height_mm=0.1),
+        )
+        assert qc2.status == "FAIL"
+        assert qc2.max_emergence_angle_deg_measured >= 89.9
+
+    # (b) Vertical collar 0..0.5 + 55 deg collar flare 0.5..0.8
+    r_top_b = 2.0 + 0.3 * math.tan(math.radians(55.0))
+    vb, fb = _make_profile_crown(((0.0, 2.0), (0.5, 2.0), (0.8, r_top_b), (5.0, r_top_b)))
+    mb = _make_circle_loop(2.0, z_mm=0.3, n_pts=48)
+    qcb = evaluate_crown_emergence_profile_and_margin_fit(
+        vb, fb, mb, **_default_emergence_kwargs(max_emergence_angle_deg=35.0, min_cervical_collar_height_mm=0.1)
+    )
+    assert qcb.status == "FAIL"
+    assert qcb.max_emergence_angle_deg_measured >= 54.5
+
+    # (c) Concave waist r: 2.0 -> 1.5 (0..0.5) + 70 deg overhang flare 0.5..0.75
+    r_top_c = 1.5 + 0.25 * math.tan(math.radians(70.0))
+    vc, fc = _make_profile_crown(((0.0, 2.0), (0.5, 1.5), (0.75, r_top_c), (5.0, r_top_c)))
+    mc = _make_circle_loop(1.75, z_mm=0.25, n_pts=48)
+    qcc = evaluate_crown_emergence_profile_and_margin_fit(
+        vc, fc, mc, **_default_emergence_kwargs(max_emergence_angle_deg=30.0, min_cervical_collar_height_mm=0.1)
+    )
+    assert qcc.status == "FAIL"
+    assert qcc.max_emergence_angle_deg_measured >= 69.5
+
+
+def test_r2_p1_3_topology_multicomponent_flipped_nonmanifold_selfint_rejected():
+    """P1-3: Reject inverted closed component, inverted crown + stray open tri, flipped faces, non-manifold & self-int."""
+    v, f, margin = _smooth_20deg_case()
+
+    # (a) Outward 20 deg crown + inverted closed box
+    box_v = np.array(
+        [[10, 10, 0], [12, 10, 0], [12, 12, 0], [10, 12, 0], [10, 10, 2], [12, 10, 2], [12, 12, 2], [10, 12, 2]],
+        dtype=np.float64,
+    )
+    box_f = np.array(
+        [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]],
+        dtype=np.int64,
+    )
+    with pytest.raises(CrownBottomError):
+        evaluate_crown_emergence_profile_and_margin_fit(
+            np.vstack((v, box_v)), np.vstack((f, box_f[:, [0, 2, 1]] + len(v))), margin, **_default_emergence_kwargs()
+        )
+
+    # (b) 100% inverted closed crown + 1 stray open triangle
+    with pytest.raises(CrownBottomError):
+        evaluate_crown_emergence_profile_and_margin_fit(
+            np.vstack((v, [[10.0, 10.0, 0.0], [11.0, 10.0, 0.0], [10.0, 11.0, 0.0]])),
+            np.vstack((f[:, [0, 2, 1]], [[len(v), len(v) + 1, len(v) + 2]])),
+            margin,
+            **_default_emergence_kwargs(),
+        )
+
+    # (c) Closed crown with 10 locally flipped faces (duplicate directed half-edge)
+    with pytest.raises(CrownBottomError):
+        evaluate_crown_emergence_profile_and_margin_fit(
+            v, np.vstack((f[:10, [0, 2, 1]], f[10:])), margin, **_default_emergence_kwargs()
+        )
+
+    # (d1) Non-manifold edge shared by 3 triangles
+    with pytest.raises(CrownBottomError):
+        evaluate_crown_emergence_profile_and_margin_fit(
+            np.vstack((v, [[5.0, 0.0, 1.0]])), np.vstack((f, [[0, 1, len(v)]])), margin, **_default_emergence_kwargs()
+        )
+
+    # (d2) Self-intersecting folded closed crown (z: 0 -> 3 -> 2.5 -> 4)
+    v_si, f_si = _make_profile_crown(((0.0, 2.0), (3.0, 3.0), (2.5, 2.0 + 2.5 / 3.0), (4.0, 3.5)))
+    with pytest.raises(CrownBottomError):
+        evaluate_crown_emergence_profile_and_margin_fit(v_si, f_si, margin, **_default_emergence_kwargs())
+
+
+def test_r2_p1_4_all_audit_f06_and_phi_bypasses_blocked_zero_echo():
+    """P1-4: Block all 25 AUDIT-V2100 F06/PHI bypasses plus bone-density terms with 0 echo in both modules."""
+    bypasses = (
+        "H_U", "GV_850", "H-U", "H U", "GV-850", "GV850", "850GV", "850_GV", "GV_MEAN",
+        "D.2", "D.1", "CROWNHU", "GRAY_850", "GREY_850", "BONE_DENSITY_850", "DENSITY_850",
+        "XDOB=2000", "XMRN=123", "XSSN=123", "XCCCD=123", "XBN=123",
+        "123:456:7890", "0912:345:678", "123;456;7890", "123|456|7890",
+        "CRN_CORT_1", "CRN_TRABEC_1", "CRN_MINERAL", "CRN_BMD_1", "CRN_CALIBRATED",
+    )
+    v, f, margin = _smooth_20deg_case()
+    valid_qc = evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_default_emergence_kwargs())
+    for payload in bypasses:
+        with pytest.raises(CrownBottomError) as cb_exc:
+            evaluate_crown_emergence_profile_and_margin_fit(
+                v, f, margin, **_default_emergence_kwargs(crown_id=payload)
+            )
+        assert payload not in str(cb_exc.value)
+        tampered = copy.copy(valid_qc)
+        object.__setattr__(tampered, "crown_id", payload)
+        with pytest.raises(EmergenceMarginQCError) as ui_exc:
+            emergence_and_margin_qc_summary(emergence_qc=tampered)
+        assert payload not in str(ui_exc.value)
+
+
+@pytest.mark.parametrize("r_in", [1.0, 1.5])
+def test_r2_p2_1_hollow_screw_bore_does_not_dilute_mean_angle(r_in: float):
+    """P2-1: Hollow 20 deg cone mean angle measures outer cameo (~20 deg), undiluted by inner bore."""
+    tan20 = math.tan(math.radians(20.0))
+    n_theta = 48
+    thetas = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    verts = []
+    for z in (0.0, 3.0, 5.0):
+        r_out = 2.2 + z * tan20
+        for th in thetas:
+            verts.append([r_out * math.cos(float(th)), r_out * math.sin(float(th)), z])
+    for z in (0.0, 3.0, 5.0):
+        for th in thetas:
+            verts.append([r_in * math.cos(float(th)), r_in * math.sin(float(th)), z])
+    faces = []
+    for k in range(2):
+        b0, b1 = k * n_theta, (k + 1) * n_theta
+        ib0, ib1 = (3 + k) * n_theta, (4 + k) * n_theta
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces += [[b0 + i, b0 + j, b1 + j], [b0 + i, b1 + j, b1 + i]]
+            faces += [[ib0 + i, ib1 + j, ib0 + j], [ib0 + i, ib1 + i, ib1 + j]]
+    for i in range(n_theta):
+        j = (i + 1) % n_theta
+        faces += [[i, 3 * n_theta + j, j], [i, 3 * n_theta + i, 3 * n_theta + j]]
+        faces += [[2 * n_theta + i, 2 * n_theta + j, 5 * n_theta + j], [2 * n_theta + i, 5 * n_theta + j, 5 * n_theta + i]]
+    margin = _make_circle_loop(2.2 + 0.5 * tan20, z_mm=0.5, n_pts=n_theta)
+    qc = evaluate_crown_emergence_profile_and_margin_fit(
+        np.asarray(verts), np.asarray(faces), margin, **_default_emergence_kwargs()
+    )
+    assert qc.status == "PASS"
+    assert abs(qc.max_emergence_angle_deg_measured - 20.0) < 1e-6
+    assert abs(qc.mean_emergence_angle_deg_measured - 20.0) < 0.1
+
+
+def test_r2_p2_2_orphan_vertices_ignored_without_spike_or_crash():
+    """P2-2: Unreferenced orphan vertices ([50,0,0.5] and [0,0,0] below z>=1.0 crown) cause no spike and no crash."""
+    v, f, margin = _smooth_20deg_case()
+    qc1 = evaluate_crown_emergence_profile_and_margin_fit(
+        np.vstack((v, [[50.0, 0.0, 0.5]])), f, margin, **_default_emergence_kwargs()
+    )
+    assert qc1.status == "PASS"
+    assert abs(qc1.max_emergence_angle_deg_measured - 20.0) < 1e-9
+
+    tan20 = math.tan(math.radians(20.0))
+    v_hi, f_hi = _make_profile_crown(((1.0, 2.0), (3.0, 2.0 + 2.0 * tan20), (5.0, 2.0 + 4.0 * tan20)))
+    m_hi = _make_circle_loop(2.0 + 0.5 * tan20, z_mm=1.5, n_pts=48)
+    qc2 = evaluate_crown_emergence_profile_and_margin_fit(
+        np.vstack((v_hi, [[0.0, 0.0, 0.0]])), f_hi, m_hi, **_default_emergence_kwargs()
+    )
+    assert qc2.status == "PASS"
+    assert abs(qc2.max_emergence_angle_deg_measured - 20.0) < 1e-9
+
+
+def test_r2_p2_3_evil_str_dict_keys_rejected():
+    """P2-3: EvilStr keys in dataclass __dict__ rejected by both validate() and summary."""
+    v, f, margin = _smooth_20deg_case()
+    em = evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_default_emergence_kwargs())
+    ml = evaluate_margin_line_continuity_and_curvature(margin, **_default_margin_kwargs())
+
+    em_bad = copy.copy(em)
+    d_em = object.__getattribute__(em_bad, "__dict__")
+    st_val = d_em.pop("status")
+    d_em[_EvilStr("status")] = st_val
+    with pytest.raises(CrownBottomError):
+        EmergenceProfileQC.validate(em_bad)
+    with pytest.raises(EmergenceMarginQCError):
+        emergence_and_margin_qc_summary(emergence_qc=em_bad)
+
+    ml_bad = copy.copy(ml)
+    d_ml = object.__getattribute__(ml_bad, "__dict__")
+    st_ml = d_ml.pop("status")
+    d_ml[_EvilStr("status")] = st_ml
+    with pytest.raises(MarginLineError):
+        MarginLineContinuityQC.validate(ml_bad)
+    with pytest.raises(EmergenceMarginQCError):
+        emergence_and_margin_qc_summary(margin_qc=ml_bad)
+
+
+def test_r2_p3_1_closed_loop_triangle_inequality_enforced():
+    """P3-1: Closed loop with max_seg > 0.5 * perimeter (e.g., perimeter=10.0, max_seg=9.99) rejected."""
+    _, _, margin = _smooth_20deg_case()
+    ml = evaluate_margin_line_continuity_and_curvature(margin, **_default_margin_kwargs())
+    bad = copy.copy(ml)
+    object.__setattr__(bad, "perimeter_mm", 10.0)
+    object.__setattr__(bad, "max_segment_length_mm_measured", 9.99)
+    object.__setattr__(bad, "max_segment_length_mm_threshold", 20.0)
+    with pytest.raises(MarginLineError):
+        MarginLineContinuityQC.validate(bad)
+    with pytest.raises(EmergenceMarginQCError):
+        emergence_and_margin_qc_summary(margin_qc=bad)
+
+
+def test_r2_p3_2_nested_empty_containers_counted_against_node_cap(monkeypatch):
+    """P3-2: Every visited container node (including empty lists) counts toward _MAX_CONTAINER_NODES."""
+    import ivn.crown_bottom as cb_mod
+    import ivn.margin_line as ml_mod
+
+    monkeypatch.setattr(cb_mod, "_EM_MAX_CONTAINER_NODES", 50)
+    monkeypatch.setattr(ml_mod, "_ML_MAX_CONTAINER_NODES", 50)
+    empty_bomb = [[] for _ in range(100)]
+    v, f, margin = _smooth_20deg_case()
+    with pytest.raises(CrownBottomError):
+        evaluate_crown_emergence_profile_and_margin_fit(empty_bomb, f, margin, **_default_emergence_kwargs())
+    with pytest.raises(CrownBottomError):
+        evaluate_crown_emergence_profile_and_margin_fit(v, empty_bomb, margin, **_default_emergence_kwargs())
+    with pytest.raises(MarginLineError):
+        evaluate_margin_line_continuity_and_curvature(empty_bomb, **_default_margin_kwargs())
+
+
+def test_r2_narrow_10deg_buccal_flare_z_rotation_invariance():
+    """Narrow 10-deg-wide buccal flare stays < 1e-11 deg invariant across arbitrary Z rotations."""
+    def narrow_10_r(z: float, th: float) -> float:
+        ang = math.atan2(math.sin(th), math.cos(th))
+        slope = (
+            math.tan(math.radians(52.0)) * max(0.0, math.cos(18.0 * ang))
+            if abs(ang) < math.radians(5.0)
+            else math.tan(math.radians(15.0))
+        )
+        return 2.0 + (z - 0.5) * slope
+
+    v, f = _make_closed_crown_mesh((0.5, 1.5, 2.5, 3.5), narrow_10_r, n_theta=180)
+    margin = _make_circle_loop(2.0, z_mm=0.5, n_pts=180)
+    ref = evaluate_crown_emergence_profile_and_margin_fit(
+        v, f, margin, **_default_emergence_kwargs(max_emergence_angle_deg=35.0)
+    )
+    assert ref.status == "FAIL"
+    assert abs(ref.max_emergence_angle_deg_measured - 52.0) < 0.1
+    for deg in (3.7, 7.5, 23.1, 137.4):
+        Rz = _rodrigues_matrix((0.0, 0.0, 1.0), math.radians(deg))
+        qc = evaluate_crown_emergence_profile_and_margin_fit(
+            v @ Rz.T, f, margin @ Rz.T, **_default_emergence_kwargs(max_emergence_angle_deg=35.0)
+        )
+        assert abs(qc.max_emergence_angle_deg_measured - ref.max_emergence_angle_deg_measured) < 1e-11
+        assert abs(qc.mean_emergence_angle_deg_measured - ref.mean_emergence_angle_deg_measured) < 1e-11

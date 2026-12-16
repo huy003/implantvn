@@ -206,12 +206,13 @@ _UI_CAMEL_SPLIT_RE = _re_em_ui.compile(
     r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])"
 )
 _UI_PATH_OR_META_RE = _re_em_ui.compile(
-    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`]"
+    r"[/\\]|file:[/]{2,}|[~][/\\]|(?<!\w)[A-Za-z]:|\.\.|[@{}\[\]<>\"'`:;|=]"
 )
-_UI_DIGIT_STRIP_RE = _re_em_ui.compile(r"[_.\-\s()+,]+")
+_UI_DIGIT_STRIP_RE = _re_em_ui.compile(r"[_.\-\s()+,:;|/]+")
 _UI_NINE_DIGITS_RE = _re_em_ui.compile(r"\d{9,}")
 _UI_SUBSTR_PHI_F06_RE = _re_em_ui.compile(
-    r"patientname|patientid|dateofbirth|birthdate|benhnhan|ngaysinh|sodienthoai|hounsfield|lekholm|gr[ae]yvalue",
+    r"patientname|patientid|dateofbirth|birthdate|benhnhan|ngaysinh|sodienthoai|cccd|cmnd|mrn|ssn"
+    r"|hounsfield|lekholm|misch|zarb|gr[ae]y|density|trabec|mineral|calibrat",
     _re_em_ui.IGNORECASE,
 )
 _UI_FORBIDDEN_LITERALS = frozenset(
@@ -221,7 +222,7 @@ _UI_PHI_MARKER_RE = _re_em_ui.compile(
     r"(?:^|[\W_])(?:"
     r"patient(?:[\s_-]*(?:name|id|ref|code|info|dob|mrn|ssn|phone|email|addr|address))?"
     r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|surname"
-    r"|dob|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|birthday"
+    r"|dob|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|birthday|birth"
     r"|mrn|ssn|cccd|cmnd|passport|national[\s_-]*id|insurance[\s_-]*id"
     r"|phone|mobile|tel|telephone|email|e[\s_-]*mail|address"
     r"|benh[\s_-]*nhan|ho[\s_-]*ten|ngay[\s_-]*sinh|so[\s_-]*dien[\s_-]*thoai|dia[\s_-]*chi|bn"
@@ -229,18 +230,24 @@ _UI_PHI_MARKER_RE = _re_em_ui.compile(
     _re_em_ui.IGNORECASE,
 )
 _UI_PHI_DELIM_RE = _re_em_ui.compile(
-    r"(?:^|[\W_])(?:"
-    r"patientname|patientid|firstname|lastname|fullname|birthdate|dateofbirth"
+    r"(?:"
+    r"patient(?:name|id)?|firstname|lastname|fullname|birthdate|dateofbirth|birth"
     r"|benhnhan|hoten|ngaysinh|sodienthoai|diachi|mrn|ssn|cccd|cmnd|dob|bn|name|email|phone|tel"
     r")[\"']?\s*[:=]",
     _re_em_ui.IGNORECASE,
 )
 _UI_F06_DENSITY_RE = _re_em_ui.compile(
     r"(?:^|[\W_])(?:"
-    r"h\.?u\.?|hounsfield|misch|lekholm|zarb|gr[ae]y[\s_-]*values?|d[\s_-]?[1-4]"
-    r")(?:$|[\W_])|\d+[\s_-]*hu(?:$|[\W_])",
+    r"h[\s._-]*u\.?|gv|bmd|cort(?:ical)?|trabec(?:ular)?|mineral|calibrat(?:ed|ion)?"
+    r"|hounsfield|misch|lekholm|zarb|gr[ae]y(?:[\s._-]*values?)?|density|d[\s._-]*[1-4]"
+    r")(?:$|[\W_])"
+    r"|\d+[\s._-]*(?:hu|gv)(?:$|[\W_])"
+    r"|(?:^|[\W_])(?:hu|gv)[\s._-]*\d+"
+    r"|(?<![a-z])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
+    r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])",
     _re_em_ui.IGNORECASE,
 )
+_UI_F06_UPPER_SUFFIX_RE = _re_em_ui.compile(r"(?:^|[\W_])[A-Za-z]{2,}(?:hu|gv)(?:$|[\W_\d])", _re_em_ui.IGNORECASE)
 
 
 def _ui_validate_crown_id(crown_id: _Any_em) -> Optional[str]:
@@ -254,8 +261,6 @@ def _ui_validate_crown_id(crown_id: _Any_em) -> Optional[str]:
         raise EmergenceMarginQCError("crown_id chỉ chấp nhận ký tự ASCII in được")
     if crown_id.lower() in _UI_FORBIDDEN_LITERALS:
         raise EmergenceMarginQCError("crown_id không được là từ khóa đặc biệt")
-    if _UI_PATH_OR_META_RE.search(crown_id) is not None:
-        raise EmergenceMarginQCError("crown_id chứa ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
     if _UI_NINE_DIGITS_RE.search(_UI_DIGIT_STRIP_RE.sub("", crown_id)) is not None:
         raise EmergenceMarginQCError("crown_id chứa chuỗi >= 9 chữ số nghi ngờ PII/PHI")
     split_norm = _UI_CAMEL_SPLIT_RE.sub(" ", crown_id)
@@ -266,8 +271,14 @@ def _ui_validate_crown_id(crown_id: _Any_em) -> Optional[str]:
         or _UI_PHI_MARKER_RE.search(split_norm) is not None
     ):
         raise EmergenceMarginQCError("crown_id chứa dấu hiệu định danh bệnh nhân hoặc từ khóa bị cấm (PHI/F06)")
-    if _UI_F06_DENSITY_RE.search(crown_id) is not None or _UI_F06_DENSITY_RE.search(split_norm) is not None:
+    if (
+        _UI_F06_DENSITY_RE.search(crown_id) is not None
+        or _UI_F06_DENSITY_RE.search(split_norm) is not None
+        or _UI_F06_UPPER_SUFFIX_RE.search(crown_id) is not None
+    ):
         raise EmergenceMarginQCError("crown_id chứa từ khóa mật độ xương định lượng bị cấm (F06)")
+    if _UI_PATH_OR_META_RE.search(crown_id) is not None:
+        raise EmergenceMarginQCError("crown_id chứa ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
     try:
         _reject_quantitative_density_ui(crown_id)
         _reject_quantitative_density_ui(split_norm)
@@ -292,8 +303,12 @@ def _ui_verify_emergence_qc(obj: _Any_em) -> _Tuple_em[_Dict_em[str, _Any_em], b
     if type(obj) is not EmergenceProfileQC:
         raise EmergenceMarginQCError("emergence_qc phải có đúng kiểu EmergenceProfileQC")
     inst_dict = object.__getattribute__(obj, "__dict__")
-    if "validate" in inst_dict or set(inst_dict.keys()) != _UI_EMERGENCE_FIELDS:
-        raise EmergenceMarginQCError("emergence_qc bị giả mạo thuộc tính hoặc ghi đè validate")
+    if (
+        "validate" in inst_dict
+        or not all(type(k) is str for k in inst_dict.keys())
+        or set(inst_dict.keys()) != _UI_EMERGENCE_FIELDS
+    ):
+        raise EmergenceMarginQCError("emergence_qc bị giả mạo thuộc tính, khóa không phải str thuần hoặc ghi đè validate")
     try:
         EmergenceProfileQC.validate(obj)
     except CrownBottomError:
@@ -380,8 +395,12 @@ def _ui_verify_margin_qc(obj: _Any_em) -> _Tuple_em[_Dict_em[str, _Any_em], bool
     if type(obj) is not MarginLineContinuityQC:
         raise EmergenceMarginQCError("margin_qc phải có đúng kiểu MarginLineContinuityQC")
     inst_dict = object.__getattribute__(obj, "__dict__")
-    if "validate" in inst_dict or set(inst_dict.keys()) != _UI_MARGIN_FIELDS:
-        raise EmergenceMarginQCError("margin_qc bị giả mạo thuộc tính hoặc ghi đè validate")
+    if (
+        "validate" in inst_dict
+        or not all(type(k) is str for k in inst_dict.keys())
+        or set(inst_dict.keys()) != _UI_MARGIN_FIELDS
+    ):
+        raise EmergenceMarginQCError("margin_qc bị giả mạo thuộc tính, khóa không phải str thuần hoặc ghi đè validate")
     try:
         MarginLineContinuityQC.validate(obj)
     except MarginLineError:
@@ -400,8 +419,8 @@ def _ui_verify_margin_qc(obj: _Any_em) -> _Tuple_em[_Dict_em[str, _Any_em], bool
 
     if n_pts < 3 or perim <= 0.0 or max_seg <= 0.0:
         raise EmergenceMarginQCError("Số đo vòng margin trong margin_qc không hợp lệ")
-    if max_seg > perim + max(1e-9, 1e-9 * perim) or perim > float(n_pts) * max_seg + max(1e-9, 1e-9 * perim):
-        raise EmergenceMarginQCError("Quan hệ chu vi và độ dài đoạn trong margin_qc mâu thuẫn")
+    if max_seg > 0.5 * perim + max(1e-9, 1e-9 * perim) or perim > float(n_pts) * max_seg + max(1e-9, 1e-9 * perim):
+        raise EmergenceMarginQCError("Quan hệ chu vi và độ dài đoạn trong margin_qc vi phạm bất đẳng thức tam giác hoặc mâu thuẫn")
     if max_vstep < 0.0 or max_vstep > max_seg + max(1e-9, 1e-9 * max_seg):
         raise EmergenceMarginQCError("Bước nhảy trục nhai vượt quá độ dài đoạn trong margin_qc")
     if max_kap < 0.0 or mean_kap < 0.0 or mean_kap > max_kap + max(1e-9, 1e-9 * max_kap):

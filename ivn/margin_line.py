@@ -1932,14 +1932,14 @@ def _ml_coerce_real_scalar(val: Any, name: str, *, allow_zero: bool = True, allo
 
 
 def _ml_materialize_real_nested(obj: Any, name: str, *, depth: int, counter: List[int]) -> Any:
+    counter[0] += 1
+    if counter[0] > _ML_MAX_CONTAINER_NODES:
+        raise MarginLineError(f"{name}: số nút vùng chứa vượt giới hạn xử lý an toàn")
     if depth > _ML_MAX_CONTAINER_DEPTH:
         raise MarginLineError(f"{name}: độ sâu lồng nhau vượt giới hạn")
     if isinstance(obj, (str, bytes, bytearray, _Mapping_ml, set, frozenset)) or obj is None:
         raise MarginLineError(f"{name}: kiểu vùng chứa không hợp lệ")
     if type(obj) in _ML_ALLOWED_REAL_TYPES:
-        counter[0] += 1
-        if counter[0] > _ML_MAX_CONTAINER_NODES:
-            raise MarginLineError(f"{name}: số phần tử vượt giới hạn xử lý an toàn")
         return _ml_coerce_real_scalar(obj, name)
     if isinstance(obj, np.ndarray):
         if type(obj) is not np.ndarray:
@@ -2141,8 +2141,12 @@ class MarginLineContinuityQC:
         if type(self) is not MarginLineContinuityQC:
             raise MarginLineError("MarginLineContinuityQC không chấp nhận lớp con")
         inst_dict = object.__getattribute__(self, "__dict__")
-        if "validate" in inst_dict or set(inst_dict.keys()) != _ML_CONTINUITY_QC_FIELDS:
-            raise MarginLineError("MarginLineContinuityQC chứa thuộc tính lạ hoặc ghi đè validate")
+        if (
+            "validate" in inst_dict
+            or not all(type(k) is str for k in inst_dict.keys())
+            or set(inst_dict.keys()) != _ML_CONTINUITY_QC_FIELDS
+        ):
+            raise MarginLineError("MarginLineContinuityQC chứa thuộc tính lạ, khóa không phải str thuần hoặc ghi đè validate")
 
         def _req_float(val: Any, name: str) -> float:
             if type(val) is not float or not math.isfinite(val) or abs(val) > _ML_MAX_FINITE_MAGNITUDE:
@@ -2163,8 +2167,8 @@ class MarginLineContinuityQC:
 
         if perim <= 0.0 or max_seg <= 0.0:
             raise MarginLineError("perimeter_mm và max_segment_length_mm_measured phải > 0")
-        if max_seg > perim + max(1e-9, 1e-9 * perim):
-            raise MarginLineError("max_segment_length_mm_measured không được vượt quá perimeter_mm")
+        if max_seg > 0.5 * perim + max(1e-9, 1e-9 * perim):
+            raise MarginLineError("max_segment_length_mm_measured vi phạm bất đẳng thức tam giác vòng kín (> 0.5 * perimeter_mm)")
         if perim > float(self.n_points) * max_seg + max(1e-9, 1e-9 * perim):
             raise MarginLineError("perimeter_mm vượt quá n_points * max_segment_length_mm_measured")
         if max_vstep < 0.0 or max_vstep > max_seg + max(1e-9, 1e-9 * max_seg):
