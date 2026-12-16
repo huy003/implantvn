@@ -72,6 +72,7 @@ from .planner import (PlannerInput, ProstheticTarget, SearchGridConfig, _build_l
                       _build_unique_tilt_pairs, _require_vec3, _validate_volume, suggest_ridge_center)
 
 VNS_VERSION = "K15-1"
+GAP_SEED_GRID_SHAPE: Tuple[int, int, int] = (3, 3, 2)
 
 _EvalFn = Callable[[Tuple[float, ...]], Tuple[float, Any]]
 
@@ -547,11 +548,195 @@ def _search_bsr(evaluate, q0, lower, upper, vns, *, with_radius, max_evaluations
     )
 
 
-def preview_pose_vns(platform_lps, basis, measure, config: RefineConfig, vns: BsrVnsConfig) -> dict:
+def _validate_offset_axis(values: Sequence[float], name: str) -> Tuple[float, ...]:
+    if isinstance(values, (str, bytes)):
+        raise RefineError(f"{name}: phai la day so thuc huu han")
+    try:
+        seq = tuple(values)
+    except TypeError as exc:
+        raise RefineError(f"{name}: phai la day so thuc huu han") from exc
+    if not seq:
+        raise RefineError(f"{name}: khong duoc rong")
+    return tuple(_finite(v, f"{name}[{i}]") for i, v in enumerate(seq))
+
+
+def _validate_bound_pair(bounds: Optional[Tuple[float, float]], name: str) -> Optional[Tuple[float, float]]:
+    if bounds is None:
+        return None
+    if isinstance(bounds, (str, bytes)):
+        raise RefineError(f"{name}: phai la cap (lo, hi)")
+    try:
+        pair = tuple(bounds)
+    except TypeError as exc:
+        raise RefineError(f"{name}: phai la cap (lo, hi)") from exc
+    if len(pair) != 2:
+        raise RefineError(f"{name}: phai co dung 2 phan tu (lo, hi)")
+    lo = _finite(pair[0], f"{name}[0]")
+    hi = _finite(pair[1], f"{name}[1]")
+    if lo > hi:
+        raise RefineError(f"{name}: lo ({lo}) phai <= hi ({hi})")
+    return lo, hi
+
+
+def default_gap_seed_offsets(
+    config: RefineConfig,
+    vns: BsrVnsConfig,
+    *,
+    bl_bounds_mm: Optional[Tuple[float, float]] = None,
+    md_bounds_mm: Optional[Tuple[float, float]] = None,
+    axial_bounds_mm: Optional[Tuple[float, float]] = None,
+) -> Tuple[Tuple[float, ...], Tuple[float, ...], Tuple[float, ...]]:
+    """Deterministic 3x3x2 local gap seed grid ``(bl_3, md_3, axial_2)`` in the anatomical frame.
+
+    Buccolingual uses ``max(max_abs_offset_mm[1], vns.pos_large_mm)`` when translation is allowed,
+    mesiodistal stays within ``max_abs_offset_mm[2]`` (and any tooth-gap corridor ``md_bounds_mm``),
+    and axial probes ``(0.0, +max_abs_offset_mm[0])`` (crest level and one apical step into bone).
+    """
+    bl_lim = _validate_bound_pair(bl_bounds_mm, "bl_bounds_mm")
+    md_lim = _validate_bound_pair(md_bounds_mm, "md_bounds_mm")
+    ax_lim = _validate_bound_pair(axial_bounds_mm, "axial_bounds_mm")
+
+    bl_half = max(config.max_abs_offset_mm[1], vns.pos_large_mm) if config.max_abs_offset_mm[1] > 0.0 else 0.0
+    bl_lo, bl_hi = -bl_half, bl_half
+    if bl_lim is not None:
+        bl_lo = min(0.0, max(bl_lo, bl_lim[0]))
+        bl_hi = max(0.0, min(bl_hi, bl_lim[1]))
+
+    md_half = config.max_abs_offset_mm[2]
+    md_lo, md_hi = -md_half, md_half
+    if md_lim is not None:
+        md_lo = min(0.0, max(md_lo, md_lim[0]))
+        md_hi = max(0.0, min(md_hi, md_lim[1]))
+
+    ax_lo = 0.0
+    ax_hi = config.max_abs_offset_mm[0]
+    if ax_lim is not None:
+        ax_lo = min(max(0.0, ax_lim[0]), ax_lim[1])
+        ax_hi = max(ax_lo, min(ax_hi, ax_lim[1]))
+
+    return (bl_lo, 0.0, bl_hi), (md_lo, 0.0, md_hi), (ax_lo, ax_hi)
+
+
+def search_local_gap_seed(
+    platform_lps,
+    basis,
+    measure,
+    config: RefineConfig,
+    vns: BsrVnsConfig,
+    *,
+    seed_search_offsets: Optional[Tuple[Sequence[float], Sequence[float], Sequence[float]]] = None,
+    bl_bounds_mm: Optional[Tuple[float, float]] = None,
+    md_bounds_mm: Optional[Tuple[float, float]] = None,
+    axial_bounds_mm: Optional[Tuple[float, float]] = None,
+    initial_eval: Optional[Tuple[Dict[str, Any], float]] = None,
+) -> Dict[str, Any]:
+    """Deterministic SE(3)-invariant 3x3x2 local gap seed search in local ``(bl, md, axis)``.
+
+    Never uses RNG, never exceeds provided gap bounds, and fails closed (``found=False``) when
+    no grid point produces finite measurable geometry passing ``safety_guard_ok``.
+    """
+    bl, md, axis = (np.asarray(_require_vec3(v, "seed basis")) for v in basis)
+    origin = np.asarray(_require_vec3(platform_lps, "platform_lps"))
+    pose = np.eye(4)
+    pose[:3, :3] = np.column_stack((bl, md, axis))
+    pose[:3, 3] = origin
+    assert_rigid(pose, name="search_local_gap_seed")
+
+    bl_lim = _validate_bound_pair(bl_bounds_mm, "bl_bounds_mm")
+    md_lim = _validate_bound_pair(md_bounds_mm, "md_bounds_mm")
+    ax_lim = _validate_bound_pair(axial_bounds_mm, "axial_bounds_mm")
+
+    if seed_search_offsets is None:
+        bl_offs, md_offs, ax_offs = default_gap_seed_offsets(
+            config, vns, bl_bounds_mm=bl_lim, md_bounds_mm=md_lim, axial_bounds_mm=ax_lim,
+        )
+    else:
+        if isinstance(seed_search_offsets, (str, bytes)) or len(seed_search_offsets) != 3:
+            raise RefineError("seed_search_offsets: phai la bo 3 day (bl, md, axial)")
+        bl_offs = _validate_offset_axis(seed_search_offsets[0], "seed_search_offsets[bl]")
+        md_offs = _validate_offset_axis(seed_search_offsets[1], "seed_search_offsets[md]")
+        ax_offs = _validate_offset_axis(seed_search_offsets[2], "seed_search_offsets[axial]")
+
+    grid_shape = (len(bl_offs), len(md_offs), len(ax_offs))
+    tol_bound = 1e-9
+    seen: Dict[Tuple[float, float, float], Tuple[float, float, float]] = {}
+    for da in ax_offs:
+        if ax_lim is not None and not (ax_lim[0] - tol_bound <= da <= ax_lim[1] + tol_bound):
+            continue
+        for db in bl_offs:
+            if bl_lim is not None and not (bl_lim[0] - tol_bound <= db <= bl_lim[1] + tol_bound):
+                continue
+            for dm in md_offs:
+                if md_lim is not None and not (md_lim[0] - tol_bound <= dm <= md_lim[1] + tol_bound):
+                    continue
+                key = (round(float(da), 12), round(float(db), 12), round(float(dm), 12))
+                if key not in seen:
+                    seen[key] = (float(da), float(db), float(dm))
+
+    # Deterministic local-coordinate order (closest to origin first) => strict SE(3) invariance.
+    candidates = sorted(
+        seen.values(),
+        key=lambda off: (off[0] * off[0] + off[1] * off[1] + off[2] * off[2],
+                         abs(off[0]), off[0], abs(off[1]), off[1], abs(off[2]), off[2]),
+    )
+
+    tie_tol = max(1e-9, float(config.improvement_tol))
+    evals = 0
+    valid_count = 0
+    best_slack = -math.inf
+    best_offset: Optional[Tuple[float, float, float]] = None
+    best_loc: Optional[np.ndarray] = None
+    best_metrics: Optional[Dict[str, Any]] = None
+
+    for da, db, dm in candidates:
+        is_origin = (da == 0.0 and db == 0.0 and dm == 0.0)
+        loc = origin + da * axis + db * bl + dm * md
+        if is_origin and initial_eval is not None:
+            metrics, sl = initial_eval
+        else:
+            evals += 1
+            metrics = measure(loc, axis)
+            sl = slack_of_metrics(metrics, config)
+        if not math.isfinite(sl) or not safety_guard_ok(metrics, metrics, config):
+            continue
+        valid_count += 1
+        if best_offset is None or sl > best_slack + tie_tol:
+            best_slack = float(sl)
+            best_offset = (da, db, dm)
+            best_loc = loc
+            best_metrics = metrics
+
+    return {
+        "found": best_offset is not None,
+        "grid_shape": grid_shape,
+        "evaluations": evals,
+        "valid_candidates": valid_count,
+        "offset_local_mm": best_offset,
+        "platform_lps": best_loc,
+        "metrics": best_metrics,
+        "slack": best_slack,
+    }
+
+
+def preview_pose_vns(
+    platform_lps,
+    basis,
+    measure,
+    config: RefineConfig,
+    vns: BsrVnsConfig,
+    *,
+    seed_search_offsets: Optional[Tuple[Sequence[float], Sequence[float], Sequence[float]]] = None,
+    bl_bounds_mm: Optional[Tuple[float, float]] = None,
+    md_bounds_mm: Optional[Tuple[float, float]] = None,
+    axial_bounds_mm: Optional[Tuple[float, float]] = None,
+) -> dict:
     """Read-only, fixed-size K15 search for an unreviewed preview without a catalog.
 
-    The callback supplies only raw geometric measurements. No invented reviewer,
-    effective clearance, Candidate or decision is produced for a preview.
+    When the initial pose sits on the ridge margin and is unmeasurable, runs a deterministic
+    SE(3)-invariant 3x3x2 local gap seed search in the local ``(bl, md, axis)`` frame before
+    K15 VNS refinement. Still fails closed with ``NO_MEASURABLE_SEED`` when the entire 3x3x2
+    grid has no measurable bone pose. No invented reviewer, effective clearance, Candidate or
+    decision is produced for a preview.
     """
     bl, md, axis = (np.asarray(_require_vec3(v, "preview basis")) for v in basis)
     basis = (bl, md, axis)
@@ -560,36 +745,102 @@ def preview_pose_vns(platform_lps, basis, measure, config: RefineConfig, vns: Bs
     pose[:3, :3] = np.column_stack(basis)
     pose[:3, 3] = origin
     assert_rigid(pose, name="preview_pose_vns")
+
+    bl_lim = _validate_bound_pair(bl_bounds_mm, "bl_bounds_mm")
+    md_lim = _validate_bound_pair(md_bounds_mm, "md_bounds_mm")
+    ax_lim = _validate_bound_pair(axial_bounds_mm, "axial_bounds_mm")
+
     seed = measure(origin, axis)
     base = slack_of_metrics(seed, config)
     report = dict(label="ESTIMATED", review_status="draft_ai", requires_doctor_confirmation=True,
                   method=METHOD_BSR, rng_seed=vns.rng_seed, density_penalty_applied=False,
                   safety="UNKNOWN", evaluations=1, suggestion=None)
-    if not math.isfinite(base) or not safety_guard_ok(seed, seed, config):
-        return dict(report, status="NO_MEASURABLE_SEED")
+
+    origin_valid = math.isfinite(base) and safety_guard_ok(seed, seed, config)
+    if origin_valid:
+        seed_origin = origin
+        seed_offset = (0.0, 0.0, 0.0)
+        seed_metrics = seed
+        seed_base = base
+        seed_search_meta = {
+            "grid_shape": GAP_SEED_GRID_SHAPE,
+            "used": False,
+            "found": True,
+            "evaluations": 0,
+            "valid_candidates": 1,
+            "offset_local_mm": seed_offset,
+        }
+    else:
+        found = search_local_gap_seed(
+            origin, basis, measure, config, vns,
+            seed_search_offsets=seed_search_offsets,
+            bl_bounds_mm=bl_lim, md_bounds_mm=md_lim, axial_bounds_mm=ax_lim,
+            initial_eval=(seed, base),
+        )
+        report["evaluations"] += found["evaluations"]
+        seed_search_meta = {
+            "grid_shape": found["grid_shape"],
+            "used": True,
+            "found": found["found"],
+            "evaluations": found["evaluations"],
+            "valid_candidates": found["valid_candidates"],
+            "offset_local_mm": found["offset_local_mm"],
+        }
+        report["seed_search"] = seed_search_meta
+        if not found["found"]:
+            return dict(report, status="NO_MEASURABLE_SEED")
+        seed_origin = found["platform_lps"]
+        seed_offset = found["offset_local_mm"]
+        seed_metrics = found["metrics"]
+        seed_base = found["slack"]
+
+    report["seed_search"] = seed_search_meta
 
     def evaluate(q):
-        location = origin + q[0] * axis + q[1] * bl + q[2] * md
+        location = seed_origin + q[0] * axis + q[1] * bl + q[2] * md
         direction = pose_axis(basis, q[3], q[4])
         metrics = measure(location, direction)
-        if not safety_guard_ok(metrics, seed, config):
+        if not safety_guard_ok(metrics, seed_metrics, config):
             return -math.inf, None
         return slack_of_metrics(metrics, config), (location, direction, metrics)
 
+    def accept(q):
+        if tilt_to_theta_phi_deg(q[3], q[4])[0] > config.max_tilt_deg:
+            return False
+        if ax_lim is not None:
+            total_da = seed_offset[0] + q[0]
+            if total_da < ax_lim[0] - 1e-9 or total_da > ax_lim[1] + 1e-9:
+                return False
+        if bl_lim is not None:
+            total_db = seed_offset[1] + q[1]
+            if total_db < bl_lim[0] - 1e-9 or total_db > bl_lim[1] + 1e-9:
+                return False
+        if md_lim is not None:
+            total_dm = seed_offset[2] + q[2]
+            if total_dm < md_lim[0] - 1e-9 or total_dm > md_lim[1] + 1e-9:
+                return False
+        return True
+
     bounds = config.max_abs_offset_mm + (config.max_tilt_deg,) * 2 + (0.,)
+    vns_budget = min(config.max_evaluations - 1, max(0, config.max_total_evaluations - report["evaluations"]))
     result = _search_bsr(
         evaluate, (0.,) * 6, tuple(-x for x in bounds), bounds, vns, with_radius=False,
-        max_evaluations=min(config.max_evaluations, config.max_total_evaluations) - 1,
-        rng_seed=vns.rng_seed, start=(base, None),
-        accept=lambda q: tilt_to_theta_phi_deg(q[3], q[4])[0] <= config.max_tilt_deg,
+        max_evaluations=vns_budget,
+        rng_seed=vns.rng_seed, start=(seed_base, None),
+        accept=accept,
     )
     report["evaluations"] += result["evaluations"]
-    if result["payload"] is None:
-        return dict(report, status="NO_IMPROVEMENT")
-    location, direction, metrics = result["payload"]
-    if not improves_seed(metrics, seed, config):
-        return dict(report, status="NO_IMPROVEMENT")
-    return dict(report, status="ESTIMATED", suggestion=dict(platform_lps=tuple(location), axis_lps=tuple(direction)))
+    if result["payload"] is not None:
+        location, direction, metrics = result["payload"]
+        if improves_seed(metrics, seed_metrics, config):
+            return dict(report, status="ESTIMATED",
+                        suggestion=dict(platform_lps=tuple(float(x) for x in location),
+                                        axis_lps=tuple(float(x) for x in direction)))
+    if seed_search_meta["used"]:
+        return dict(report, status="ESTIMATED",
+                    suggestion=dict(platform_lps=tuple(float(x) for x in seed_origin),
+                                    axis_lps=tuple(float(x) for x in axis)))
+    return dict(report, status="NO_IMPROVEMENT")
 
 
 def _radius_levels(planner_input: PlannerInput, seed_ref: str, cfg: BsrVnsConfig) -> Tuple[Tuple[str, ...], int]:
@@ -742,6 +993,7 @@ def _refine_k6_vns(planner_input: PlannerInput, seeds: Sequence[Candidate], conf
     return RefineResult(refined=res.refined, reports=res.reports, provenance=prov)
 
 
-__all__ = ["inclination_profile", "compare_inclinations", "compare_r11", "preview_pose_vns",
+__all__ = ["inclination_profile", "compare_inclinations", "compare_r11",
+           "GAP_SEED_GRID_SHAPE", "default_gap_seed_offsets", "search_local_gap_seed", "preview_pose_vns",
            "VNS_VERSION", "VnsConfig", "BsrVnsConfig", "METHOD_BSR", "METHOD_IVN", "bsr_neighborhoods",
            "vns_maximize", "vns_bsr_maximize", "refine_candidates_vns"]

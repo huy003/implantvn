@@ -29,6 +29,14 @@ class BoneQualityError(Exception):
 
 # Display only. Keep voxel readings outside the signed F06 assessment.
 GRAY_VALUE_LABEL = "GV chưa hiệu chuẩn · UNVERIFIED / ESTIMATED · cần bác sĩ duyệt"
+UNCALIBRATED_GV_UNIT = "GV chưa hiệu chuẩn (uncalibrated GV)"
+CONCENTRIC_GV_LAYER_RATIOS: tuple[float, float, float] = (0.0, 0.6, 1.0)
+CONCENTRIC_GV_LAYER_LABELS_VI: tuple[str, str, str] = (
+    "Tâm trục (r = 0)",
+    "Vòng giữa (r = 0.6·R)",
+    "Vỏ ngoài (r = 1.0·R)",
+)
+_TRILINEAR_FOV_EPS = 1e-11
 
 
 @dataclass(frozen=True)
@@ -37,6 +45,227 @@ class GrayProfile:
     axis_gv: tuple[float, ...]
     ring_mean_gv: tuple[float, ...]
     ring_radius_mm: float
+
+
+@dataclass(frozen=True)
+class ConcentricGvProfile:
+    """Profile GV chưa hiệu chuẩn tại 11 mức độ sâu trên 3 lớp đồng tâm quanh trụ (F06).
+
+    Chỉ hiển thị tham khảo hình thái — KHÔNG hiệu chuẩn, KHÔNG suy diễn mật độ định lượng,
+    và KHÔNG đưa vào bản đánh giá hình thái đã ký.
+    """
+
+    depths_mm: tuple[float, ...]
+    axis_gv: tuple[float, ...]
+    mid_ring_gv: tuple[float, ...]
+    outer_ring_gv: tuple[float, ...]
+    mid_radius_mm: float
+    outer_radius_mm: float
+    ring_samples: int = 4
+    interpolation: str = "trilinear"
+    unit_label: str = UNCALIBRATED_GV_UNIT
+    disclaimer_label: str = GRAY_VALUE_LABEL
+    calibrated: bool = False
+    requires_doctor_confirmation: bool = True
+
+    @property
+    def layer_ratios(self) -> tuple[float, float, float]:
+        return CONCENTRIC_GV_LAYER_RATIOS
+
+    @property
+    def layer_labels_vi(self) -> tuple[str, str, str]:
+        return CONCENTRIC_GV_LAYER_LABELS_VI
+
+    @property
+    def gv_min(self) -> float:
+        return float(min(self.axis_gv + self.mid_ring_gv + self.outer_ring_gv))
+
+    @property
+    def gv_max(self) -> float:
+        return float(max(self.axis_gv + self.mid_ring_gv + self.outer_ring_gv))
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "depths_mm": list(self.depths_mm),
+            "axis_gv": list(self.axis_gv),
+            "mid_ring_gv": list(self.mid_ring_gv),
+            "outer_ring_gv": list(self.outer_ring_gv),
+            "mid_radius_mm": float(self.mid_radius_mm),
+            "outer_radius_mm": float(self.outer_radius_mm),
+            "layer_ratios": list(CONCENTRIC_GV_LAYER_RATIOS),
+            "layer_labels_vi": list(CONCENTRIC_GV_LAYER_LABELS_VI),
+            "ring_samples": int(self.ring_samples),
+            "interpolation": self.interpolation,
+            "unit_label": self.unit_label,
+            "disclaimer_label": self.disclaimer_label,
+            "calibrated": bool(self.calibrated),
+            "requires_doctor_confirmation": bool(self.requires_doctor_confirmation),
+        }
+        reject_quantitative_density(payload)
+        return payload
+
+
+def _validate_cbct_affine(affine_ijk_to_lps: object) -> np.ndarray:
+    try:
+        affine = np.asarray(affine_ijk_to_lps, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise BoneQualityError("Ma trận affine CBCT không hợp lệ") from exc
+    if affine.shape != (4, 4) or not np.isfinite(affine).all():
+        raise BoneQualityError("Ma trận affine CBCT phải là 4×4 hữu hạn")
+    if not np.allclose(affine[3], (0.0, 0.0, 0.0, 1.0), atol=1e-9, rtol=0.0):
+        raise BoneQualityError("Hàng cuối ma trận affine CBCT phải là [0, 0, 0, 1]")
+    spacing = np.linalg.norm(affine[:3, :3], axis=0)
+    if not np.isfinite(spacing).all() or np.any(spacing <= 0.0):
+        raise BoneQualityError("Spacing CBCT phải hữu hạn và dương")
+    orientation = affine.copy()
+    orientation[:3, :3] /= spacing
+    assert_rigid(orientation, name="cbct_affine_lps")
+    return affine
+
+
+def trilinear_sample_gv(
+    volume_kji: np.ndarray,
+    affine_ijk_to_lps: np.ndarray,
+    points_lps: np.ndarray,
+) -> np.ndarray:
+    """Nội suy trilinear chính xác theo ``affine_ijk_to_lps`` trên ``volume_kji[k, j, i]`` (bất biến SE(3)).
+
+    Fail closed: từ chối volume không hợp lệ, affine suy biến/phản chiếu, điểm ngoài FOV,
+    hoặc bất kỳ góc voxel nào chứa ``NaN``/``Inf`` (không bao giờ trả giá trị mặc định ngoài FOV).
+    """
+    data = np.asarray(volume_kji)
+    if data.ndim != 3 or data.size == 0 or data.dtype.kind not in "fiu":
+        raise BoneQualityError("Cần volume CBCT 3D dạng số [k, j, i]")
+    affine = _validate_cbct_affine(affine_ijk_to_lps)
+    raw_pts = np.asarray(points_lps)
+    if raw_pts.ndim < 1 or raw_pts.shape[-1] != 3 or raw_pts.size == 0 or raw_pts.dtype.kind not in "fiu":
+        raise BoneQualityError("Tọa độ lấy mẫu phải là mảng số hữu hạn dạng (..., 3)")
+    pts = np.asarray(raw_pts, dtype=np.float64)
+    if not np.isfinite(pts).all():
+        raise BoneQualityError("Tọa độ lấy mẫu chứa giá trị không hữu hạn")
+
+    orig_shape = pts.shape[:-1]
+    flat = pts.reshape(-1, 3)
+    ijk = np.linalg.solve(affine[:3, :3], (flat - affine[:3, 3]).T).T
+    if not np.isfinite(ijk).all():
+        raise BoneQualityError("Không đổi được tọa độ lấy mẫu sang chỉ số voxel")
+
+    nk, nj, ni = data.shape
+    hi_bound = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
+    if np.any(ijk < -_TRILINEAR_FOV_EPS) or np.any(ijk > hi_bound + _TRILINEAR_FOV_EPS):
+        raise BoneQualityError("Có điểm lấy mẫu GV chưa hiệu chuẩn nằm ngoài phạm vi ảnh CBCT")
+
+    ijk_c = np.clip(ijk, 0.0, hi_bound)
+    ic, jc, kc = ijk_c[:, 0], ijk_c[:, 1], ijk_c[:, 2]
+    i0 = np.floor(ic).astype(np.intp)
+    j0 = np.floor(jc).astype(np.intp)
+    k0 = np.floor(kc).astype(np.intp)
+    i1 = np.minimum(i0 + 1, ni - 1)
+    j1 = np.minimum(j0 + 1, nj - 1)
+    k1 = np.minimum(k0 + 1, nk - 1)
+
+    di = ic - i0
+    dj = jc - j0
+    dk = kc - k0
+    omi = 1.0 - di
+    omj = 1.0 - dj
+    omk = 1.0 - dk
+
+    corners = (
+        data[k0, j0, i0].astype(np.float64, copy=False),
+        data[k0, j0, i1].astype(np.float64, copy=False),
+        data[k0, j1, i0].astype(np.float64, copy=False),
+        data[k0, j1, i1].astype(np.float64, copy=False),
+        data[k1, j0, i0].astype(np.float64, copy=False),
+        data[k1, j0, i1].astype(np.float64, copy=False),
+        data[k1, j1, i0].astype(np.float64, copy=False),
+        data[k1, j1, i1].astype(np.float64, copy=False),
+    )
+    if any(not np.isfinite(corner).all() for corner in corners):
+        raise BoneQualityError("Volume CBCT chứa giá trị không hữu hạn tại vùng lấy mẫu GV chưa hiệu chuẩn")
+
+    c000, c001, c010, c011, c100, c101, c110, c111 = corners
+    c00 = c000 * omi + c001 * di
+    c01 = c010 * omi + c011 * di
+    c10 = c100 * omi + c101 * di
+    c11 = c110 * omi + c111 * di
+    c0 = c00 * omj + c01 * dj
+    c1 = c10 * omj + c11 * dj
+    values = c0 * omk + c1 * dk
+    if not np.isfinite(values).all():
+        raise BoneQualityError("Kết quả nội suy GV chưa hiệu chuẩn không hữu hạn")
+    return values.reshape(orig_shape)
+
+
+def implant_concentric_gv_profile(
+    volume_kji: np.ndarray,
+    affine_ijk_to_lps: np.ndarray,
+    implant_to_lps: np.ndarray,
+    length_mm: float,
+    diameter_mm: float,
+    *,
+    n_depths: int = 11,
+    ring_samples: int = 4,
+) -> ConcentricGvProfile:
+    """Lấy mẫu GV chưa hiệu chuẩn tại 11 mức độ sâu trên 3 lớp đồng tâm quanh trụ (F06).
+
+    3 lớp đồng tâm theo bán kính trụ ``R = diameter_mm / 2``:
+    (1) tâm trục ``r = 0``, (2) vòng giữa ``r = 0.6 · R``, (3) vỏ ngoài ``r = 1.0 · R``.
+    Dùng nội suy trilinear chính xác theo ``affine_ijk_to_lps`` (bất biến ``SE(3)``),
+    fail closed khi thiếu dữ liệu, ``NaN``/``Inf`` hoặc bất kỳ điểm nào ngoài FOV.
+    """
+    frame = np.asarray(implant_to_lps, dtype=np.float64)
+    if frame.shape != (4, 4) or not np.isfinite(frame).all():
+        raise BoneQualityError("Tọa độ implant phải là ma trận 4×4 hữu hạn")
+    assert_rigid(frame, name="implant_to_lps")
+    for value in (length_mm, diameter_mm):
+        if (isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating))
+                or not np.isfinite(value) or float(value) <= 0.0):
+            raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
+    if isinstance(n_depths, bool) or not isinstance(n_depths, (int, np.integer)) or int(n_depths) < 2:
+        raise BoneQualityError("Số mức độ sâu phải là số nguyên >= 2")
+    if isinstance(ring_samples, bool) or not isinstance(ring_samples, (int, np.integer)) or int(ring_samples) < 4:
+        raise BoneQualityError("Số điểm trên mỗi vòng đồng tâm phải là số nguyên >= 4")
+
+    n_dep = int(n_depths)
+    n_ang = int(ring_samples)
+    length = float(length_mm)
+    radius = float(diameter_mm) / 2.0
+    r_mid = 0.6 * radius
+    r_outer = 1.0 * radius
+
+    depths = np.linspace(0.0, length, n_dep, dtype=np.float64)
+    u, v, axis, origin = frame[:3].T
+    if n_ang == 4:
+        dirs = (u, v, -u, -v)
+    else:
+        angles = np.linspace(0.0, 2.0 * np.pi, n_ang, endpoint=False, dtype=np.float64)
+        dirs = tuple(np.cos(a) * u + np.sin(a) * v for a in angles)
+
+    starts = [origin]
+    starts.extend(origin + r_mid * d for d in dirs)
+    starts.extend(origin + r_outer * d for d in dirs)
+    starts_arr = np.asarray(starts, dtype=np.float64)  # (1 + 2 * n_ang, 3)
+    points = starts_arr[:, None, :] + depths[None, :, None] * axis[None, None, :]
+    sampled = trilinear_sample_gv(volume_kji, affine_ijk_to_lps, points)
+
+    axis_gv = tuple(float(x) for x in sampled[0])
+    mid_ring_gv = tuple(float(x) for x in sampled[1:1 + n_ang].mean(axis=0))
+    outer_ring_gv = tuple(float(x) for x in sampled[1 + n_ang:].mean(axis=0))
+    return ConcentricGvProfile(
+        depths_mm=tuple(float(d) for d in depths),
+        axis_gv=axis_gv,
+        mid_ring_gv=mid_ring_gv,
+        outer_ring_gv=outer_ring_gv,
+        mid_radius_mm=r_mid,
+        outer_radius_mm=r_outer,
+        ring_samples=n_ang,
+        interpolation="trilinear",
+        unit_label=UNCALIBRATED_GV_UNIT,
+        disclaimer_label=GRAY_VALUE_LABEL,
+        calibrated=False,
+        requires_doctor_confirmation=True,
+    )
 
 
 def implant_gray_profile(
