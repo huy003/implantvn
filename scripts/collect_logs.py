@@ -47,6 +47,9 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
 DICOM_MAGIC_OFFSET = 128
 DICOM_MAGIC = b"DICM"
 
+_UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
 _POSIX_HOME_ROOTS = ("Users", "home")
 _HOME_PATH_RE = re.compile(
     r"(?:[A-Za-z]:\\"
@@ -56,6 +59,92 @@ _HOME_PATH_RE = re.compile(
     + r")/[^/\s\"']+)",
     re.IGNORECASE,
 )
+_WIN_ABS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\r\n\"'<>|]+",
+)
+_POSIX_PATIENT_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:var|tmp|mnt|media|Volumes|data|clinic|patients|cases)/[^\s\"']+",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9.-])"
+)
+_PHI_KV_RE = re.compile(
+    r"(?i)(?<![A-Za-z])("
+    r"patient(?:[\s_.-]*(?:name|id|birth[\s_.-]*date|dob|phone|address|mrn|ssn|comment))?"
+    r"|benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh"
+    r"|full[\s_.-]*name|(?:first|last|given|family|sur)[\s_.-]*name"
+    r"|cccd|cmnd|mrn|ssn|dob|sdt|phone|tel"
+    r")(\s*[:=]\s*)([^\r\n,;}'\"]+)"
+)
+_PHONE_RE = re.compile(
+    r"(?<![\d.])(?:\+\d{8,15}|(?:84|0)[1-9]\d{8,9}|(?:\+\d{1,3}[\s.-]+)?(?:\(0\d{1,4}\)|0\d{1,3})[\s.-]+\d{2,4}(?:[\s.-]+\d{2,4}){1,3})(?!\d)(?!\.\d)"
+)
+_NATIONAL_ID_RE = re.compile(r"(?<![A-Za-z0-9._-])\d{9,15}(?![A-Za-z0-9._-])")
+_PHI_BASENAME_RE = re.compile(r"(?i)(?:patient|benh[_ -]?nhan|cccd|cmnd|mrn|ssn|dob)[_-][A-Za-z0-9_-]+")
+
+
+def _configure_utf8_streams() -> None:
+    """Reconfigure stdout/stderr to UTF-8 so Windows cp1252 consoles never crash."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _ensure_utf8_mode() -> int | None:
+    """Re-exec under ``-X utf8`` with ``PYTHONUTF8=1`` when launched directly without UTF-8 mode."""
+    if bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get(_UTF8_REEXEC_ENV) == "1":
+        return None
+    if not sys.executable or not sys.argv:
+        return None
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", *sys.argv],
+        env={**os.environ, _UTF8_REEXEC_ENV: "1", "PYTHONUTF8": "1"},
+        check=False,
+    )
+    return int(proc.returncode)
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        st = path.lstat()
+        attrs = getattr(st, "st_file_attributes", 0)
+        if isinstance(attrs, int) and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _has_symlink_in_chain(path: Path, *, stop_at: Path | None = None) -> bool:
+    """Return True if *path* or any parent inside *stop_at* is a symlink / NTFS reparse point."""
+    if _is_reparse_or_symlink(path):
+        return True
+    if stop_at is None:
+        return False
+    try:
+        rel = path.relative_to(stop_at)
+    except ValueError:
+        try:
+            rel = path.resolve().relative_to(stop_at.resolve())
+        except (ValueError, OSError):
+            return False
+    cur = stop_at
+    if _is_reparse_or_symlink(cur):
+        return True
+    for part in rel.parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            return True
+    return False
 
 
 def is_forbidden_path(path: Path, repo_root: Path | None = None) -> tuple[bool, str | None]:
@@ -111,8 +200,20 @@ def has_dicom_magic(path: Path) -> bool:
 def _check_candidate_file(
     path: Path,
     repo_root: Path | None = None,
+    *,
+    allowed_root: Path | None = None,
 ) -> tuple[bool, str | None]:
     """Return (True, reason) if candidate file must be skipped, else (False, None)."""
+    if _has_symlink_in_chain(path, stop_at=allowed_root or repo_root):
+        return True, "symlink_rejected"
+    if allowed_root is not None:
+        try:
+            root_res = allowed_root.resolve()
+            path_res = path.resolve()
+            if path_res != root_res and root_res not in path_res.parents:
+                return True, "outside_allowed_root"
+        except OSError:
+            return True, "outside_allowed_root"
     forbidden, reason = is_forbidden_path(path, repo_root=repo_root)
     if forbidden:
         return True, reason or "forbidden"
@@ -124,7 +225,7 @@ def _check_candidate_file(
 
 
 def sanitize_text(text: str) -> str:
-    """Redact home directory paths and OS usernames from diagnostic text."""
+    """Redact home directory paths, non-home paths, emails, phones, national IDs, and PHI markers."""
     result = text
     try:
         home = str(Path.home())
@@ -134,7 +235,23 @@ def sanitize_text(text: str) -> str:
             result = result.replace(home.replace("/", "\\"), "<USER_HOME>")
     except RuntimeError:
         pass
-    return _HOME_PATH_RE.sub("<USER_HOME>", result)
+    result = _HOME_PATH_RE.sub("<USER_HOME>", result)
+    result = _WIN_ABS_PATH_RE.sub("<REDACTED_PATH>", result)
+    result = _POSIX_PATIENT_PATH_RE.sub("<REDACTED_PATH>", result)
+    result = _PHI_KV_RE.sub(r"\1\2<REDACTED_PHI>", result)
+    result = _EMAIL_RE.sub("<REDACTED_EMAIL>", result)
+    result = _PHONE_RE.sub("<REDACTED_PHONE>", result)
+    result = _NATIONAL_ID_RE.sub("<REDACTED_ID>", result)
+    return result
+
+
+def _safe_skipped_display(raw_path: str) -> str:
+    """Format a skipped file for console output using only its sanitized basename (never directory paths)."""
+    p = Path(raw_path)
+    name = p.name or "<REDACTED>"
+    if _PHI_BASENAME_RE.search(name):
+        return f"<REDACTED_FILE>{''.join(p.suffixes)}"
+    return sanitize_text(name)
 
 
 def sanitize_json_value(value: Any) -> Any:
@@ -182,9 +299,13 @@ def collect_git_info(repo_root: Path) -> tuple[str, str]:
 
     status_proc = _run_command(["git", "status", "--short"], cwd=repo_root, timeout=15)
     safe_status_lines: list[str] = []
+    untracked_count = 0
     if status_proc and status_proc.returncode == 0:
         for raw_line in status_proc.stdout.splitlines():
             if not raw_line.strip():
+                continue
+            if raw_line.startswith("?? "):
+                untracked_count += 1
                 continue
             path_part = raw_line[3:].strip().strip('"')
             if " -> " in path_part:
@@ -194,6 +315,8 @@ def collect_git_info(repo_root: Path) -> tuple[str, str]:
             if any(is_forbidden_path(p, repo_root=repo_root)[0] for p in parts):
                 continue
             safe_status_lines.append(sanitize_text(raw_line))
+    if untracked_count:
+        safe_status_lines.append(f"?? <{untracked_count} untracked paths redacted>")
 
     status_block = "\n".join(safe_status_lines) if safe_status_lines else "(clean)"
     content = (
@@ -247,7 +370,7 @@ def _load_workstation_report(
         try:
             parsed = json.loads(raw)
             sanitized = sanitize_json_value(parsed)
-            formatted = json.dumps(sanitized, indent=2, ensure_ascii=False) + "\n"
+            formatted = json.dumps(sanitized, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
         except json.JSONDecodeError:
             formatted = sanitize_text(raw)
         return formatted.encode("utf-8")
@@ -298,7 +421,10 @@ def _collect_extra_files(
     collected: dict[str, bytes] = {}
     used_names: set[str] = set()
 
-    def _add_file(file_path: Path, archive_rel: str) -> None:
+    def _add_file(file_path: Path, archive_rel: str, *, allowed_root: Path | None = None) -> None:
+        if _is_reparse_or_symlink(file_path):
+            skipped.append((_safe_skipped_display(str(file_path)), "symlink_rejected"))
+            return
         try:
             resolved = file_path.resolve()
         except OSError:
@@ -306,9 +432,9 @@ def _collect_extra_files(
         if resolved in already_handled:
             return
 
-        skip, reason = _check_candidate_file(file_path, repo_root=repo_root)
+        skip, reason = _check_candidate_file(file_path, repo_root=repo_root, allowed_root=allowed_root)
         if skip:
-            skipped.append((str(file_path), reason or "forbidden"))
+            skipped.append((_safe_skipped_display(str(file_path)), reason or "forbidden"))
             return
 
         already_handled.add(resolved)
@@ -330,35 +456,47 @@ def _collect_extra_files(
         collected[arc_name] = sanitize_text(text).encode("utf-8")
 
     for item in extra_inputs:
+        if _is_reparse_or_symlink(item):
+            skipped.append((_safe_skipped_display(str(item)), "symlink_rejected"))
+            continue
         forbidden, reason = is_forbidden_path(item, repo_root=repo_root)
         if forbidden:
-            skipped.append((str(item), reason or "forbidden"))
+            skipped.append((_safe_skipped_display(str(item)), reason or "forbidden"))
             continue
         if item.is_dir():
             for child in sorted(item.rglob("*")):
+                if _is_reparse_or_symlink(child):
+                    skipped.append((_safe_skipped_display(str(child)), "symlink_rejected"))
+                    continue
                 if child.is_file():
                     try:
                         rel = child.relative_to(item).as_posix()
                     except ValueError:
                         rel = child.name
-                    _add_file(child, rel)
+                    _add_file(child, rel, allowed_root=item)
         elif item.is_file():
-            _add_file(item, item.name)
+            _add_file(item, item.name, allowed_root=item.parent)
 
     for log_dir in scanned_dirs:
+        if _is_reparse_or_symlink(log_dir):
+            skipped.append((_safe_skipped_display(str(log_dir)), "symlink_rejected"))
+            continue
         if not log_dir.is_dir():
             continue
         forbidden_dir, reason = is_forbidden_path(log_dir, repo_root=repo_root)
         if forbidden_dir:
-            skipped.append((str(log_dir), reason or "forbidden"))
+            skipped.append((_safe_skipped_display(str(log_dir)), reason or "forbidden"))
             continue
         for child in sorted(log_dir.rglob("*")):
+            if _is_reparse_or_symlink(child):
+                skipped.append((_safe_skipped_display(str(child)), "symlink_rejected"))
+                continue
             if child.is_file():
                 try:
                     rel = child.relative_to(log_dir).as_posix()
                 except ValueError:
                     rel = child.name
-                _add_file(child, f"logs/{rel}")
+                _add_file(child, f"logs/{rel}", allowed_root=repo_root)
 
     return collected
 
@@ -447,7 +585,7 @@ def build_bundle(
         "excluded_extensions": sorted([*FORBIDDEN_EXTENSIONS, ".nii.gz"]),
     }
     safe_entries["manifest.json"] = (
-        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+        json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     ).encode("utf-8")
 
     if not dry_run:
@@ -524,6 +662,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_streams()
     args = parse_args(argv)
     repo_root = args.repo_root.resolve()
     out_dir = args.out if args.out is not None else (repo_root / "logs")
@@ -540,9 +679,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.dry_run:
-        print(f"[DRY RUN] Target archive: {result['zip_path']}")
+        print(f"[DRY RUN] Target archive: {result['zip_path'].name}")
     else:
-        print(f"Created log archive: {result['zip_path']}")
+        print(f"Created log archive: {result['zip_path'].name}")
 
     print("Included files:")
     for name in result["included_files"]:
@@ -550,10 +689,13 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Skipped forbidden files ({len(result['skipped'])}):")
     for skipped_path, reason in result["skipped"]:
-        print(f"  - {skipped_path} ({reason})")
+        print(f"  - {_safe_skipped_display(str(skipped_path))} ({reason})")
 
     return 0
 
 
 if __name__ == "__main__":
+    _reexec = _ensure_utf8_mode()
+    if _reexec is not None:
+        raise SystemExit(_reexec)
     raise SystemExit(main())

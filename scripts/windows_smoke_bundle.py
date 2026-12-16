@@ -116,7 +116,7 @@ def check_environment(*, platform: Optional[str] = None) -> Dict[str, Any]:
     py_ok = sys.version_info >= (3, 9)
     fs_enc = _safe_fs_encoding()
     fs_utf8_ok = fs_enc == "utf-8"
-    utf8_mode = bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get("PYTHONUTF8") == "1"
+    utf8_mode = bool(getattr(sys.flags, "utf8_mode", 0))
     utf8_ok = fs_utf8_ok and utf8_mode
     try:
         exe = launcher.find_slicer(platform=platform)
@@ -204,7 +204,14 @@ def check_static_gates(root: Path = ROOT) -> Dict[str, Any]:
 
     try:
         p1 = subprocess.run(
-            [sys.executable, str(root / "scripts" / "check_portability.py"), "--json"],
+            [
+                sys.executable,
+                str(root / "scripts" / "check_portability.py"),
+                "--json",
+                str(root / "ivn"),
+                str(root / "slicer"),
+                str(root / "scripts"),
+            ],
             cwd=str(root),
             env={**os.environ, "PYTHONUTF8": "1"},
             capture_output=True,
@@ -226,6 +233,7 @@ def check_static_gates(root: Path = ROOT) -> Dict[str, Any]:
             [
                 sys.executable,
                 str(root / "scripts" / "check_windows_readiness.py"),
+                "--strict",
                 "--json",
                 str(root / "ivn"),
                 str(root / "slicer"),
@@ -285,8 +293,18 @@ def check_windows_pytest_smoke(
         return {"status": "SKIP", "pytest_available": False, "targets": 0}
 
     existing = [rel for rel in test_files if (root / rel).is_file()]
-    if not existing:
-        return {"status": "FAIL", "pytest_available": True, "targets": 0}
+    missing_count = len(test_files) - len(existing)
+    if not existing or missing_count > 0:
+        return {
+            "status": "FAIL",
+            "pytest_available": True,
+            "targets": len(existing),
+            "missing_targets": missing_count,
+            "passed": 0,
+            "failed": 0,
+            "skipped": 0,
+            "errors": 0,
+        }
 
     cmd = [sys.executable, "-m", "pytest", "-q", *existing]
     child_env = {**os.environ, **_THREAD_ENV, "PYTHONPATH": str(root)}
@@ -306,11 +324,18 @@ def check_windows_pytest_smoke(
         return {"status": "FAIL", "pytest_available": True, "targets": len(existing)}
 
     counts = _parse_pytest_counts(proc.stdout + "\n" + proc.stderr)
-    passed = proc.returncode == 0 and counts["failed"] == 0 and counts["errors"] == 0
+    passed = (
+        proc.returncode == 0
+        and counts["failed"] == 0
+        and counts["errors"] == 0
+        and counts["passed"] > 0
+        and counts["skipped"] == 0
+    )
     return {
         "status": "PASS" if passed else "FAIL",
         "pytest_available": True,
         "targets": len(existing),
+        "missing_targets": 0,
         **counts,
     }
 
@@ -501,7 +526,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         skip_pytest=args.skip_pytest,
     )
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     else:
         print(format_summary_table(report))
     return 0 if report["overall_ok"] else 1

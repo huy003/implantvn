@@ -28,6 +28,10 @@ if "%~1"=="--mode" goto arg_mode
 if "%~1"=="--mode=demo" goto arg_mode_demo
 if "%~1"=="--mode=audit" goto arg_mode_audit
 if "%~1"=="--bundle-dir" goto arg_bundle_dir
+set "SAFE_CHECK=%~1"
+call :validate_safe_token
+if errorlevel 1 goto invalid_args
+if /i "%SAFE_CHECK:~0,13%"=="--bundle-dir=" goto arg_bundle_dir_eq
 goto invalid_args
 
 :arg_skip
@@ -103,6 +107,15 @@ shift
 shift
 goto parse_args
 
+:arg_bundle_dir_eq
+set "SAFE_CHECK=%SAFE_CHECK:~13%"
+if not defined SAFE_CHECK goto invalid_args
+call :validate_safe_path
+if errorlevel 1 goto invalid_args
+set "ARG_BUNDLE_DIR=%SAFE_CHECK%"
+shift
+goto parse_args
+
 :args_done
 set "SAFE_ARGS="
 if defined ARG_CASE set "SAFE_ARGS=%SAFE_ARGS% --case %ARG_CASE%"
@@ -116,29 +129,67 @@ if not defined EXE if defined SLICER_EXE if exist "%SLICER_EXE%" set "EXE=%SLICE
 if defined EXE goto prepare_launch
 set "BEST_MINOR=-1"
 set "BEST_PATCH=-1"
-for /d %%D in ("%LOCALAPPDATA%\slicer.org\Slicer 5.*" "%ProgramFiles%\Slicer 5.*") do (
+set "BEST_STABLE=-1"
+for /d %%D in ("%LOCALAPPDATA%\slicer.org\Slicer 5.*" "%ProgramFiles%\slicer.org\Slicer 5.*" "%ProgramFiles%\Slicer 5.*" "%ProgramW6432%\slicer.org\Slicer 5.*" "%ProgramW6432%\Slicer 5.*") do (
     if exist "%%~fD\Slicer.exe" call :candidate "%%~fD"
 )
 if defined EXE goto prepare_launch
 echo [DIBIX Studio] Install 3D Slicer 5.8+ or set IMPLANTVN_SLICER_EXE to the full path of Slicer.exe.
-pause
+if not defined ARG_SMOKE pause
 exit /b 1
 
 :candidate
 set "MINOR="
 set "PATCH=0"
-for /f "tokens=2,3 delims=." %%M in ("%~nx1") do (
+set "IS_STABLE=1"
+set "VER_CORE=%~nx1"
+for /f "tokens=1,* delims=-" %%A in ("%~nx1") do (
+    set "VER_CORE=%%A"
+    if not "%%B"=="" set "IS_STABLE=0"
+)
+for /f "tokens=2,3 delims=." %%M in ("%VER_CORE%") do (
     set "MINOR=%%M"
     if not "%%N"=="" set "PATCH=%%N"
 )
 if not defined MINOR exit /b
 for /f "delims=0123456789" %%I in ("%MINOR%%PATCH%") do exit /b
 if %MINOR% LSS %BEST_MINOR% exit /b
-if %MINOR% EQU %BEST_MINOR% if %PATCH% LEQ %BEST_PATCH% exit /b
+if %MINOR% EQU %BEST_MINOR% if %PATCH% LSS %BEST_PATCH% exit /b
+if %MINOR% EQU %BEST_MINOR% if %PATCH% EQU %BEST_PATCH% if %IS_STABLE% LEQ %BEST_STABLE% exit /b
 set "BEST_MINOR=%MINOR%"
 set "BEST_PATCH=%PATCH%"
+set "BEST_STABLE=%IS_STABLE%"
 set "EXE=%~1\Slicer.exe"
 exit /b
+
+:validate_safe_token
+if not defined SAFE_CHECK exit /b 1
+setlocal EnableDelayedExpansion
+set "CLEAN=!SAFE_CHECK!"
+set "CLEAN=!CLEAN:&=!"
+set "CLEAN=!CLEAN:|=!"
+set "CLEAN=!CLEAN:^=!"
+set "CLEAN=!CLEAN:<=!"
+set "CLEAN=!CLEAN:>=!"
+set "CLEAN=!CLEAN:%%=!"
+set "CLEAN=!CLEAN:(=!"
+set "CLEAN=!CLEAN:)=!"
+set "CLEAN=!CLEAN:;=!"
+set "CLEAN=!CLEAN:'=!"
+if not "!CLEAN!"=="!SAFE_CHECK!" (
+    endlocal
+    exit /b 1
+)
+set "Q_TEST=!SAFE_CHECK!"
+if defined Q_TEST set Q_TEST=!Q_TEST:"=!
+if not "!Q_TEST!"=="!SAFE_CHECK!" (
+    endlocal
+    exit /b 1
+)
+endlocal
+set "NO_BANG=%SAFE_CHECK:!=%"
+if not "%NO_BANG%"=="%SAFE_CHECK%" exit /b 1
+exit /b 0
 
 :validate_safe_path
 if not defined SAFE_CHECK exit /b 1
@@ -197,5 +248,5 @@ echo [DIBIX Studio] Chairside launch failed (exit code %EXIT_CODE%).
 if "%EXIT_CODE%"=="2" echo [DIBIX Studio] Invalid launcher options. Use --help to view supported arguments.
 echo [DIBIX Studio] Summary (PHI-safe, no local paths printed): UTF-8=1, Slicer=detected.
 echo [DIBIX Studio] Run scripts\clinic_preflight.py or scripts\windows_smoke_bundle.py to diagnose workstation readiness.
-pause
+if not defined ARG_SMOKE pause
 exit /b %EXIT_CODE%

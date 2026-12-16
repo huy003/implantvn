@@ -2,16 +2,53 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
+import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ivn import real_setup as setup
 
+_UTF8_REEXEC_ENV = "_IVN_UTF8_REEXEC"
+_PATH_TOKEN_RE = re.compile(r"(?:[A-Za-z]:[\\/][^\s\"']+|/(?:Users|home|var|tmp|private|Applications|opt)/[^\s\"']+)")
+
+
+def _configure_utf8_streams() -> None:
+    """Reconfigure stdout/stderr to UTF-8 so Windows cp1252 consoles never crash."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _ensure_utf8_mode() -> Optional[int]:
+    """Re-exec under ``-X utf8`` with ``PYTHONUTF8=1`` when launched directly without UTF-8 mode."""
+    if bool(getattr(sys.flags, "utf8_mode", 0)) or os.environ.get(_UTF8_REEXEC_ENV) == "1":
+        return None
+    if not sys.executable or not sys.argv:
+        return None
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", *sys.argv],
+        env={**os.environ, _UTF8_REEXEC_ENV: "1", "PYTHONUTF8": "1"},
+        check=False,
+    )
+    return int(proc.returncode)
+
+
+def _sanitize_error_text(exc: BaseException) -> str:
+    return _PATH_TOKEN_RE.sub("<redacted_path>", str(exc))
+
 
 def main(argv=None) -> int:
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__, epilog=setup.WARNING)
     parser.add_argument("--write-templates", type=Path, metavar="DIR",
                         help="tạo hai mẫu chưa duyệt trong thư mục, không ghi đè")
@@ -26,7 +63,7 @@ def main(argv=None) -> int:
     try:
         if args.write_templates:
             for path in setup.write_templates(args.write_templates):
-                print(f"Đã tạo mẫu {path}")
+                print(f"Đã tạo mẫu {path.name}")
             print("Bác sĩ điền approved_value và approved_at ISO riêng cho từng mục. "
                   f"Sau khi duyệt, đặt preset_source = {setup.APPROVED_SOURCE} trên bản sao.")
         catalog = unlock = None
@@ -38,15 +75,18 @@ def main(argv=None) -> int:
             print("Mở khóa hợp lệ · 29/29 mục")
         if args.install:
             for path in setup.install(catalog=catalog, unlock=unlock):
-                print(f"Đã lưu {path}")
+                print(f"Đã lưu {path.name}")
             print("Mở lại ca để nạp cấu hình. Các bước vẫn cần bác sĩ rà soát.")
         elif catalog and unlock:
             setup.check_pair(catalog, unlock)
     except (ValueError, OSError) as exc:
-        print(f"Lỗi — {exc}", file=sys.stderr)
+        print(f"Lỗi — {_sanitize_error_text(exc)}", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
+    _reexec = _ensure_utf8_mode()
+    if _reexec is not None:
+        raise SystemExit(_reexec)
     raise SystemExit(main())

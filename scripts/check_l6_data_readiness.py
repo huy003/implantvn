@@ -424,7 +424,7 @@ def evaluate_group_b_sinus(sinus_case_path: Optional[Path]) -> Dict[str, Any]:
         vol_rel = manifest.get("volume_file", "volume.npz")
         if not isinstance(vol_rel, str) or not vol_rel.strip():
             raise ValueError("INVALID_VOLUME_FILE")
-        vol_path = (base_dir / vol_rel).resolve()
+        vol_path = _safe_child_path(base_dir, vol_rel, label="volume_file")
         if not vol_path.is_file():
             return {
                 "group": "B",
@@ -617,12 +617,60 @@ def evaluate_group_b_sinus(sinus_case_path: Optional[Path]) -> Dict[str, Any]:
         }
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        st = path.lstat()
+        attrs = getattr(st, "st_file_attributes", 0)
+        if isinstance(attrs, int) and (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
+            return True
+        if getattr(st, "st_reparse_tag", 0):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _safe_child_path(base_dir: Path, rel_name: str, *, label: str) -> Path:
+    """Resolve *rel_name* strictly inside *base_dir*, blocking traversal, absolute paths, and symlinks."""
+    if not isinstance(rel_name, str) or not rel_name.strip() or rel_name != rel_name.strip():
+        raise ValueError(f"UNSAFE_PATH:{label}")
+    if "\x00" in rel_name or rel_name.startswith(("/", "\\")):
+        raise ValueError(f"UNSAFE_PATH:{label}")
+    rel_path = Path(rel_name)
+    if rel_path.is_absolute() or rel_path.drive or rel_path.anchor or ".." in rel_path.parts:
+        raise ValueError(f"UNSAFE_PATH:{label}")
+    # Also reject Windows-style drive prefixes ("C:foo") or backslash traversal on POSIX hosts.
+    if len(rel_name) >= 2 and rel_name[1] == ":" and rel_name[0].isalpha():
+        raise ValueError(f"UNSAFE_PATH:{label}")
+    if ".." in rel_name.replace("\\", "/").split("/"):
+        raise ValueError(f"UNSAFE_PATH:{label}")
+    base_resolved = base_dir.resolve()
+    cur = base_resolved
+    for part in rel_path.parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise ValueError(f"UNSAFE_SYMLINK:{label}")
+    resolved = cur.resolve()
+    if resolved != base_resolved and base_resolved not in resolved.parents:
+        raise ValueError(f"PATH_TRAVERSAL:{label}")
+    return resolved
+
+
 def _find_mesh_in_dir(folder: Path, stem: str, explicit_name: Optional[str] = None) -> Optional[Path]:
-    if explicit_name:
-        cand = folder / explicit_name
+    if explicit_name is not None:
+        if not isinstance(explicit_name, str) or not explicit_name.strip():
+            raise ValueError("UNSAFE_PATH:explicit_mesh")
+        cand = _safe_child_path(folder, explicit_name, label="explicit_mesh")
         return cand if cand.is_file() else None
     for ext in (".stl", ".ply", ".obj", ".npz"):
         cand = folder / f"{stem}{ext}"
+        if _is_reparse_or_symlink(cand):
+            raise ValueError(f"UNSAFE_SYMLINK:{stem}{ext}")
         if cand.is_file():
             return cand
     return None
@@ -1167,7 +1215,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "reason_code": "TEMPLATE_GENERATION_FAILED",
             }
             if args.json:
-                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
             else:
                 print("FAIL: Cannot generate commercial catalog templates (target exists or invalid).")
             return 1
@@ -1178,7 +1226,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "clinic_unlock_allowed": False,
         }
         if args.json:
-            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            print(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
         else:
             print("OK: Generated non-clinical commercial catalog templates:", ", ".join(payload["files"]))
         return 0
@@ -1193,7 +1241,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         margin_points_path=args.margin_points,
     )
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     else:
         print(format_report_text(report))
 
