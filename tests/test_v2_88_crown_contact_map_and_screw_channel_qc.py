@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -50,7 +51,11 @@ from ivn.crown_eval import (  # noqa: E402
     ProstheticContactMap,
     compute_prosthetic_contact_map,
 )
-from ivn.crown_tibase import CrownTiBaseResult  # noqa: E402
+from ivn.crown_tibase import (  # noqa: E402
+    CrownTiBaseResult,
+    build_crown_on_tibase,
+    load_crown_tibase_params,
+)
 from ivn.review import ReviewGraph  # noqa: E402
 
 import ImplantVNLib  # noqa: E402
@@ -2028,3 +2033,243 @@ def test_43_r3_p2_1_contradictory_fail_structs_blocked_and_knife_edge_hollow_wal
     assert qc_knife.min_wall_thickness_mm < 1.50
     assert qc_knife.lateral_wall_perforation is False
     assert qc_knife.status == "PASS"
+
+
+# ===========================================================================
+# 6. R4 Regression Closures for AUDIT-V288R2 (P0-1, P1-1 A/B, P2-1, P3-2)
+# ===========================================================================
+
+
+def _make_stepped_overhang_crown() -> tuple[np.ndarray, np.ndarray]:
+    """Watertight stepped crown: stem [-1.5,1.5]x[-5,5]x[0,5] + coronal overhang [-7,7]x[-5,5]x[5,10] (vol=850)."""
+    # Bottom stem ring z=0 (0..3), stem top / overhang underside inner ring z=5 (4..7),
+    # overhang underside outer corners z=5 (8..11), top ring z=10 (12..15)
+    v = np.array(
+        [
+            [-1.5, -5.0, 0.0],   # 0
+            [1.5, -5.0, 0.0],    # 1
+            [1.5, 5.0, 0.0],     # 2
+            [-1.5, 5.0, 0.0],    # 3
+            [-1.5, -5.0, 5.0],   # 4
+            [1.5, -5.0, 5.0],    # 5
+            [1.5, 5.0, 5.0],     # 6
+            [-1.5, 5.0, 5.0],    # 7
+            [-7.0, -5.0, 5.0],   # 8
+            [7.0, -5.0, 5.0],    # 9
+            [7.0, 5.0, 5.0],     # 10
+            [-7.0, 5.0, 5.0],    # 11
+            [-7.0, -5.0, 10.0],  # 12
+            [7.0, -5.0, 10.0],   # 13
+            [7.0, 5.0, 10.0],    # 14
+            [-7.0, 5.0, 10.0],   # 15
+        ],
+        dtype=np.float64,
+    )
+    faces = [
+        # Stem bottom z=0 (-z)
+        [0, 2, 1],
+        [0, 3, 2],
+        # Stem +x/-x/+y/-y walls z=0..5
+        [0, 1, 5], [0, 5, 4],  # y=-5
+        [1, 2, 6], [1, 6, 5],  # x=+1.5
+        [2, 3, 7], [2, 7, 6],  # y=+5
+        [3, 0, 4], [3, 4, 7],  # x=-1.5
+        # Flat exterior underside overhangs at z=5 (-z): left [-7,-1.5] and right [1.5,7]
+        [8, 7, 4], [8, 11, 7],
+        [5, 10, 9], [5, 6, 10],
+        # Upper y=-5 wall z=5..10 split along x=-1.5 and x=+1.5 so edges match stem cleanly (watertight!)
+        [8, 4, 12], [4, 5, 12], [5, 13, 12], [5, 9, 13],
+        # Upper y=+5 wall z=5..10 split along x=-1.5 and x=+1.5
+        [10, 6, 14], [6, 7, 14], [7, 15, 14], [7, 11, 15],
+        # Upper x=+7 and x=-7 walls z=5..10
+        [9, 10, 14], [9, 14, 13],
+        [11, 8, 12], [11, 12, 15],
+        # Top cap z=10 (+z)
+        [12, 13, 14], [12, 14, 15],
+    ]
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+def _make_sloped_roof_hollow_box(roof_tilt_deg: float) -> tuple[np.ndarray, np.ndarray]:
+    """Watertight hollow box [-5,5]^2x[0,10], inner cavity [-2,2]^2x[0,6] with roof tilted ``roof_tilt_deg``."""
+    v, f = make_hollow_box(outer_half_xy=5.0, inner_half_xy=2.0, z0=0.0, z_cavity_top=6.0, z_outer_top=10.0)
+    v = v.copy()
+    dz = 2.0 * math.tan(math.radians(roof_tilt_deg))
+    # Inner roof vertices are indices 12..15: (-2,-2,6), (2,-2,6), (2,2,6), (-2,2,6)
+    v[12, 2] -= dz
+    v[15, 2] -= dz
+    v[13, 2] += dz
+    v[14, 2] += dz
+    return v, f
+
+
+def test_44_r4_p0_1_stepped_overhang_crown_fails() -> None:
+    # Exact AUDIT-V288R2 P0-1 repro: vertical ray outside stem pierces exterior flat underside at z=5
+    stepped = _make_stepped_overhang_crown()
+    for plat in ((4.0, 0.0, -2.0), (4.0, 0.0, 0.0)):
+        qc = evaluate_screw_channel_emergence(
+            stepped,
+            implant_platform_lps=plat,
+            implant_axis_lps=(0.0, 0.0, 1.0),
+            crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+            channel_radius_mm=1.2,
+            max_angulation_deg=20.0,
+            min_wall_thickness_mm=1.0,
+            buccal_dir_lps=(0.0, 1.0, 0.0),
+        )
+        assert qc.outer_radial_clearance_mm == pytest.approx(0.0, abs=1e-12)
+        assert qc.min_wall_thickness_mm == pytest.approx(-1.2, abs=1e-12)
+        assert qc.lateral_wall_perforation is True
+        assert qc.status == "FAIL"
+
+
+@pytest.mark.parametrize("tilt_deg", [5.0, 15.0, 25.0])
+def test_45a_r4_p1_1_sloped_intaglio_roof_hollow_box_passes(tilt_deg: float) -> None:
+    # Exact AUDIT-V288R2 P1-1 Repro A: 5/15/25 deg sloped intaglio ceiling -> outer_clr=5.0, min_wall=3.0, PASS
+    hollow = _make_sloped_roof_hollow_box(tilt_deg)
+    qc = evaluate_screw_channel_emergence(
+        hollow,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.0,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc.outer_radial_clearance_mm == pytest.approx(5.0, abs=1e-12)
+    assert qc.min_wall_thickness_mm == pytest.approx(3.0, abs=1e-12)
+    assert qc.lateral_wall_perforation is False
+    assert qc.emergence_zone == "occlusal_cingulum"
+    assert qc.status == "PASS"
+
+
+def test_45b_r4_p1_1_real_build_crown_on_tibase_passes() -> None:
+    # Exact AUDIT-V288R2 P1-1 Repro B: real SDF-filleted build_crown_on_tibase (chimney_reach="tibase_top")
+    crown_cyl = make_cylinder(radius=5.0, z0=0.0, z1=10.0, sides=48)
+    tibase_cyl = make_cylinder(radius=1.8, z0=0.0, z1=4.5, sides=32)
+    base_params = load_crown_tibase_params(
+        gap_mm=0.1,
+        min_thickness_mm=2.2,
+        chimney_reach="tibase_top",
+        screw_channel_enabled=False,
+    )
+    params_07 = replace(base_params, spacing_mm=0.7)
+    res_tb = build_crown_on_tibase(
+        *crown_cyl,
+        *tibase_cyl,
+        axis_lps=(0.0, 0.0, 1.0),
+        axis_origin_lps=(0.0, 0.0, 0.0),
+        params=params_07,
+    )
+    qc = evaluate_screw_channel_emergence(
+        res_tb,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.0,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    assert qc.lateral_wall_perforation is False
+    assert qc.outer_radial_clearance_mm > 3.5
+    assert qc.min_wall_thickness_mm > 1.0
+    assert qc.emergence_zone == "occlusal_cingulum"
+    assert qc.status == "PASS"
+
+
+def test_46_r4_p2_1_highres_tibase_spacing_04_fast_under_5s() -> None:
+    # Exact AUDIT-V288R2 P2-1 repro: build_crown_on_tibase at spacing=0.4 (~10k-26k faces) evaluates in < 5.0s
+    crown_cyl = make_cylinder(radius=5.0, z0=0.0, z1=10.0, sides=48)
+    tibase_cyl = make_cylinder(radius=1.8, z0=0.0, z1=4.5, sides=32)
+    base_params = load_crown_tibase_params(
+        gap_mm=0.1,
+        min_thickness_mm=1.25,
+        chimney_reach="tibase_top",
+        screw_channel_enabled=False,
+    )
+    params_04 = replace(base_params, spacing_mm=0.4)
+    res_tb = build_crown_on_tibase(
+        *crown_cyl,
+        *tibase_cyl,
+        axis_lps=(0.0, 0.0, 1.0),
+        axis_origin_lps=(0.0, 0.0, 0.0),
+        params=params_04,
+    )
+    t0 = time.perf_counter()
+    qc = evaluate_screw_channel_emergence(
+        res_tb,
+        implant_platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        crown_occlusal_axis_lps=(0.0, 0.0, 1.0),
+        channel_radius_mm=1.0,
+        max_angulation_deg=20.0,
+        min_wall_thickness_mm=1.0,
+        buccal_dir_lps=(1.0, 0.0, 0.0),
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 3.0, f"High-res Ti-base ({len(res_tb.faces)} faces) took {elapsed:.2f}s >= 3.0s"
+    assert qc.lateral_wall_perforation is False
+    assert qc.outer_radial_clearance_mm > 4.0
+    assert qc.min_wall_thickness_mm > 2.0
+    assert qc.status == "PASS"
+
+
+def test_47_r4_p3_2_forged_contact_area_outside_band_blocked_while_straddling_passes() -> None:
+    cm_pass = _sample_pass_contact_map()
+    far_pos = np.full(cm_pass.n_crown_vertices, 10.0, dtype=np.float64)
+    deep_neg = np.full(cm_pass.n_crown_vertices, -5.0, dtype=np.float64)
+    in_band_all = np.full(cm_pass.n_crown_vertices, 0.1, dtype=np.float64)
+
+    # Forged contact_area=999 on FAIL when all vertices are +10.0 > hi=0.25 -> rejected!
+    with pytest.raises(ProstheticStepError):
+        prosthetic_contact_and_channel_qc(
+            contact_map=replace(
+                cm_pass,
+                status="FAIL",
+                occlusal_status="FAIL",
+                min_occlusal_clearance_mm=10.0,
+                occlusal_penetration_area_mm2=0.0,
+                occlusal_contact_area_mm2=999.0,
+                occlusal_signed_distances_mm=far_pos,
+                occlusal_unsigned_distances_mm=np.abs(far_pos),
+            )
+        )
+
+    # Forged contact_area=999 when all vertices are -5.0 < lo=0.0 -> rejected!
+    with pytest.raises(ProstheticStepError):
+        prosthetic_contact_and_channel_qc(
+            contact_map=replace(
+                cm_pass,
+                status="FAIL",
+                occlusal_status="FAIL",
+                min_occlusal_clearance_mm=-5.0,
+                occlusal_penetration_area_mm2=10.0,
+                occlusal_contact_area_mm2=999.0,
+                occlusal_signed_distances_mm=deep_neg,
+                occlusal_unsigned_distances_mm=np.abs(deep_neg),
+            )
+        )
+
+    # Forged contact_area=0.0 when all vertices lie inside [0.0, 0.25] -> rejected!
+    with pytest.raises(ProstheticStepError):
+        prosthetic_contact_and_channel_qc(
+            contact_map=replace(
+                cm_pass,
+                occlusal_contact_area_mm2=0.0,
+                occlusal_signed_distances_mm=in_band_all,
+                occlusal_unsigned_distances_mm=np.abs(in_band_all),
+            )
+        )
+
+    # Legitimate straddling penetration (0 vertices in [0, 0.2], yet side faces straddle [0, 0.2] -> area=1.6) PASSES readout!
+    cm_straddle = compute_prosthetic_contact_map(
+        make_box((0.0, 0.0, 0.0), (2.0, 2.0, 2.0)),
+        antagonist_mesh=make_box((-1.0, -1.0, 1.8), (3.0, 3.0, 4.0)),
+        occlusal_contact_band_mm=(0.0, 0.2),
+        interproximal_contact_band_mm=(0.0, 0.2),
+    )
+    out = prosthetic_contact_and_channel_qc(contact_map=cm_straddle)
+    assert out["status"] == "FAIL"
+    assert out["contact_map"]["occlusal_contact_area_mm2"] == pytest.approx(1.6, abs=1e-12)

@@ -794,6 +794,10 @@ def _qc_verify_contact_context(
     if (min_clr < -pen_tol - 1e-9) and pen_area <= 0.0:
         raise ProstheticStepError(f"contact_map.{name}: có đỉnh xuyên sâu < -penetration_tol_mm nhưng pen_area == 0")
     lo, hi = band
+    if (bool(np.all(signed_arr > hi)) or bool(np.all(signed_arr < lo))) and contact_area > 0.0:
+        raise ProstheticStepError(f"contact_map.{name}: contact_area > 0 nhưng mọi đỉnh nằm ngoài dải [{lo}, {hi}]")
+    if bool(np.all((signed_arr >= lo) & (signed_arr <= hi))) and contact_area <= 0.0:
+        raise ProstheticStepError(f"contact_map.{name}: contact_area == 0 nhưng mọi đỉnh nằm trong dải [{lo}, {hi}]")
     expected_pass = (min_clr >= -pen_tol) and (pen_area == 0.0) and (lo <= min_clr <= hi)
     expected_status = "PASS" if expected_pass else "FAIL"
     if ctx_status != expected_status:
