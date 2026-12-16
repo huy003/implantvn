@@ -589,3 +589,74 @@ def test_p3r_cn_circle_near_c3_and_closed_octahedron_zero_index_bias():
         frp = _frame(vp, fp, None)
         assert _angle_deg(fr_oct[:3, 2], frp[:3, 2]) == pytest.approx(0.0, abs=1e-11)
         assert _angle_deg(fr_oct[:3, 0], frp[:3, 0]) == pytest.approx(0.0, abs=1e-11)
+
+
+def _make_bimodal_horseshoe(asym: bool):
+    """U-arch with two tied posterior molar pads straddling an empty tongue space (len(near) == 2)."""
+    nu, nt = 37, 9
+    us = np.linspace(-1.9, 1.9, nu)
+    ts = np.linspace(-1.0, 1.0, nt)
+    uu, tt = np.meshgrid(us, ts, indexing="ij")
+    hw = 3.2 + 2.3 * (np.sin(0.85 * uu) ** 4)
+    cx = 13.5 * np.sin(uu) + (1.4 * (np.cos(0.8 * uu) ** 3) if asym else 0.0)
+    cy = 15.0 * np.cos(uu)
+    xx = cx + tt * hw * np.sin(uu)
+    yy = cy + tt * hw * np.cos(uu)
+    zz = 3.0 * (1.0 - tt * tt) + (1.5 * np.sin(uu) * (1.0 - tt * tt) if asym else 0.0)
+    v = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+    faces = []
+    for i in range(nu - 1):
+        for j in range(nt - 1):
+            a = i * nt + j
+            faces.extend([[a, a + nt, a + nt + 1], [a, a + nt + 1, a + 1]])
+    return v, np.asarray(faces, dtype=np.int64)
+
+
+@pytest.mark.parametrize("asym", (False, True))
+def test_p3r2_bimodal_horseshoe_d1_and_asymmetric_se3_drain_stability(asym: bool):
+    vh, fh = _make_bimodal_horseshoe(asym)
+    v_dup = np.vstack([vh, vh[0:1]])
+    f_dup = fh.copy()
+    f_dup[0, 0] = len(vh)
+
+    m_ref = hollow_print_model(
+        v_dup,
+        f_dup,
+        wall_mm=1.5,
+        base_offset_mm=4.0,
+        smooth_iterations=1,
+        decimate_fraction=0.05,
+        prepare_open_ios=True,
+    )
+    assert m_ref.self_intersections == 0
+    c_ref = _area_centroid(m_ref.vertices_lps, m_ref.faces)
+
+    vp_dup, fp_dup = _permute_vf(v_dup, f_dup, 2531)
+    m_perm = hollow_print_model(
+        vp_dup,
+        fp_dup,
+        wall_mm=1.5,
+        base_offset_mm=4.0,
+        smooth_iterations=1,
+        decimate_fraction=0.05,
+        prepare_open_ios=True,
+    )
+    assert _surface_hausdorff_mm(m_ref.vertices_lps, m_ref.faces, m_perm.vertices_lps, m_perm.faces) < 1e-10
+
+    for seed in (263, 301, 419, 577, 811):
+        pose = _rigid(seed, (1000.0, -1000.0, 1000.0))
+        m_mov = hollow_print_model(
+            frames.apply(pose, v_dup),
+            f_dup,
+            wall_mm=1.5,
+            base_offset_mm=4.0,
+            smooth_iterations=1,
+            decimate_fraction=0.05,
+            prepare_open_ios=True,
+        )
+        assert m_mov.self_intersections == 0
+        ref_in_pose = frames.apply(pose, m_ref.vertices_lps)
+        surf_hd = _surface_hausdorff_mm(ref_in_pose, m_ref.faces, m_mov.vertices_lps, m_mov.faces)
+        assert surf_hd <= 0.05
+        c_mov = _area_centroid(m_mov.vertices_lps, m_mov.faces)
+        assert np.linalg.norm(c_mov - frames.apply(pose, c_ref)[0]) < 0.02

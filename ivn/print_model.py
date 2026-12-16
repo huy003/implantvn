@@ -179,7 +179,7 @@ _CANONICAL_LPS_BASIS = np.array([
 def _pick_canonical_direction(cands):
     """Select a deterministic direction from a geometric candidate set without array-index bias."""
     cands = np.asarray(cands, dtype=float)
-    cands = cands / np.linalg.norm(cands, axis=1, keepdims=True)
+    cands = cands / np.maximum(np.linalg.norm(cands, axis=1, keepdims=True), 1e-12)
     for ref in _CANONICAL_LPS_BASIS:
         scores = cands @ ref
         s_max = float(scores.max())
@@ -514,7 +514,7 @@ def _hollow(v, f, wall, base, iterations, fraction, up, removed):
             ic, jc = float(near[0, 0]), float(near[0, 1])
         else:
             near_local = origin + np.column_stack([near, np.full(len(near), level, dtype=float)]) * s
-            near_rel = frames.apply(frame, near_local) - frame[:3, 3]
+            near_rel = near_local - near_local.mean(axis=0)
             picked = _pick_canonical_direction(near_rel)
             norms = np.linalg.norm(near_rel, axis=1, keepdims=True)
             best = int(np.argmax((near_rel / np.maximum(norms, 1e-12)) @ picked))
