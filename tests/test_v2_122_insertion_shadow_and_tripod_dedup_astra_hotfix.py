@@ -613,3 +613,328 @@ def test_09_p1_11_curved_facet_chain_preserves_all_non_overlapping_facets() -> N
     assert rep.active_contact_area_mm2 == pytest.approx(expected_area, rel=1e-11)
     assert rep.n_active_contact_faces == len(f_cyl)
     assert rep.status == "PASS"
+
+
+# =============================================================================
+# 3. AUDIT-V2122 R2 Closure Tests (P1-1, P1-2, P2-1, P2-2, P3-1)
+# =============================================================================
+
+
+def test_10_p1_1_footprint_exact_clipping_convex_concave_vertical_and_se3() -> None:
+    """P1-1: FootprintSpec path clips triangles exactly (convex, concave, vertical, SE(3) 1000mm, search)."""
+    from ivn.guide_body import FootprintSpec
+    from ivn.insertion import search_insertion_direction
+
+    # 1. Exact AUDIT-V2122 P1-1 repro: a=4.0 overhang, FootprintSpec x in [-2, 5], y in [0, 5], w in [-0.5, 0.5].
+    # Exact closed-prism surface inside footprint: floor [-2,5]x[0,5] (35.0, shadow 5.0) +
+    # inner wall x=5, z in [0,0.5], y in [0,5] (2.5, 100% shadow) + end-cap y=5, x in [-2,5], z in [-0.5,0] (3.5, 0% shadow)
+    # -> exact area = 41.0, shadow = 7.5, fraction = 7.5/41.0 = 0.182927 FAIL across ALL triangulations (no diagB 0.01 PASS!).
+    fp_ref = FootprintSpec(
+        polygon_uv_mm=((-2.0, 0.0), (5.0, 0.0), (5.0, 5.0), (-2.0, 5.0)),
+        origin_lps=(0.0, 0.0, 0.0),
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        w_min_mm=-0.5,
+        w_max_mm=0.5,
+    )
+    r_fp = fp_ref.rotation()
+    world_rect = np.array([[-2.0, 0.0, 0.0], [5.0, 0.0, 0.0], [5.0, 5.0, 0.0], [-2.0, 5.0, 0.0]])
+    uv_rect = tuple((float(p[0]), float(p[1])) for p in (world_rect @ r_fp.T)[:, :2])
+    fp_rect = FootprintSpec(
+        polygon_uv_mm=uv_rect,
+        origin_lps=(0.0, 0.0, 0.0),
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        w_min_mm=-0.5,
+        w_max_mm=0.5,
+    )
+    for label, splits, flip in [
+        ("2tri_diagA", (), False),
+        ("2tri_diagB", (), True),
+        ("split_fine", (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0), False),
+    ]:
+        v, f, _, _ = _make_astra_overhang_mesh(4.0, floor_splits_x=splits, flip_floor_diag=flip)
+        chk = insertion_direction_check(
+            (v, f), (0.0, 0.0, -1.0), eps=0.05, max_undercut_fraction=0.10, jaw="lower", footprint=fp_rect
+        )
+        assert chk.region_area_mm2 == pytest.approx(41.0, abs=1e-11), label
+        assert chk.undercut_area_mm2 == pytest.approx(7.5, abs=1e-11), label
+        assert chk.fraction == pytest.approx(7.5 / 41.0, abs=1e-12), label
+        assert chk.status == "FAIL" and chk.passed is False, label
+
+    # 1b. Strictly interior floor-only FootprintSpec: a=3.8, x in [-2.0, 4.8], y in [0.0, 4.8], w in [-0.5, 0.5]
+    # (zero flush exterior/inner walls) -> exact area = 6.8*4.8 = 32.64, shadow [3.8,4.8]x[0,4.8] = 4.8 -> 4.8/32.64 FAIL.
+    world_int = np.array([[-2.0, 0.0, 0.0], [4.8, 0.0, 0.0], [4.8, 4.8, 0.0], [-2.0, 4.8, 0.0]])
+    uv_int = tuple((float(p[0]), float(p[1])) for p in (world_int @ r_fp.T)[:, :2])
+    fp_int = FootprintSpec(
+        polygon_uv_mm=uv_int,
+        origin_lps=(0.0, 0.0, 0.0),
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        w_min_mm=-0.5,
+        w_max_mm=0.5,
+    )
+    for label, splits, flip in [("int_diagA", (), False), ("int_diagB", (), True), ("int_split", (-1.0, 1.5, 3.8), False)]:
+        v, f, _, _ = _make_astra_overhang_mesh(3.8, floor_splits_x=splits, flip_floor_diag=flip)
+        chk_i = insertion_direction_check(
+            (v, f), (0.0, 0.0, -1.0), eps=0.05, max_undercut_fraction=0.10, jaw="lower", footprint=fp_int
+        )
+        assert chk_i.region_area_mm2 == pytest.approx(32.64, abs=1e-10), label
+        assert chk_i.undercut_area_mm2 == pytest.approx(4.8, abs=1e-10), label
+        assert chk_i.fraction == pytest.approx(4.8 / 32.64, abs=1e-12), label
+        assert chk_i.status == "FAIL", label
+
+    # 2. Strictly interior concave (U/L-shaped) FootprintSpec: [-4.8, 4.8]^2 minus [0, 3]x[-4.8, 0]
+    # -> area = 9.6*9.6 - 3*4.8 = 77.76; roof [3.8, 4.8]x[-4.8, 4.8] inside L-shape -> shadow = 1.0*9.6 = 9.6!
+    world_concave = np.array(
+        [
+            [-4.8, -4.8, 0.0], [0.0, -4.8, 0.0], [0.0, 0.0, 0.0], [3.0, 0.0, 0.0],
+            [3.0, -4.8, 0.0], [4.8, -4.8, 0.0], [4.8, 4.8, 0.0], [-4.8, 4.8, 0.0],
+        ]
+    )
+    uv_concave = tuple((float(p[0]), float(p[1])) for p in (world_concave @ r_fp.T)[:, :2])
+    fp_concave = FootprintSpec(
+        polygon_uv_mm=uv_concave,
+        origin_lps=(0.0, 0.0, 0.0),
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        w_min_mm=-0.5,
+        w_max_mm=0.5,
+    )
+    for label, splits, flip in [("concave_diagA", (), False), ("concave_diagB", (), True), ("concave_split", (0.0, 3.0, 3.8), False)]:
+        v, f, _, _ = _make_astra_overhang_mesh(3.8, floor_splits_x=splits, flip_floor_diag=flip)
+        chk_c = insertion_direction_check(
+            (v, f), (0.0, 0.0, -1.0), eps=0.05, max_undercut_fraction=0.10, jaw="lower", footprint=fp_concave
+        )
+        assert chk_c.region_area_mm2 == pytest.approx(77.76, abs=1e-10), label
+        assert chk_c.undercut_area_mm2 == pytest.approx(9.6, abs=1e-10), label
+        assert chk_c.fraction == pytest.approx(9.6 / 77.76, abs=1e-11), label
+        assert chk_c.status == "FAIL", label
+
+    # 3. Vertical inner wall clipped to w slab (w = -z in [-2.0, -0.5] => z in [0.5, 2.0], height 1.5, width 6 -> area 9.0, 100% undercut)
+    world_wall_rect = np.array([[4.5, -3.0, 0.0], [5.5, -3.0, 0.0], [5.5, 3.0, 0.0], [4.5, 3.0, 0.0]])
+    uv_wall = tuple((float(p[0]), float(p[1])) for p in (world_wall_rect @ r_fp.T)[:, :2])
+    fp_wall = FootprintSpec(
+        polygon_uv_mm=uv_wall,
+        origin_lps=(0.0, 0.0, 0.0),
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        w_min_mm=-2.0,
+        w_max_mm=-0.5,
+    )
+    vw, fw, _, _ = _make_astra_overhang_mesh(2.0)
+    chk_w = insertion_direction_check(
+        (vw, fw), (0.0, 0.0, -1.0), eps=0.05, max_undercut_fraction=0.10, jaw="lower", footprint=fp_wall
+    )
+    assert chk_w.region_area_mm2 == pytest.approx(9.0, abs=1e-10)
+    assert chk_w.undercut_area_mm2 == pytest.approx(9.0, abs=1e-10)
+    assert chk_w.fraction == pytest.approx(1.0, abs=1e-12)
+
+    # 4. SE(3) 1000 mm invariance + search_insertion_direction diagA == diagB invariance
+    v_a, f_a, _, _ = _make_astra_overhang_mesh(3.8, flip_floor_diag=False)
+    v_b, f_b, _, _ = _make_astra_overhang_mesh(3.8, flip_floor_diag=True)
+    for seed in range(4):
+        rot, trans = _se3_transform(1280 + seed, t_norm=1000.0)
+        d_se3 = rot @ np.array([0.0, 0.0, -1.0])
+        u_se3 = rot @ fp_int.u_axis_lps
+        fp_se3 = FootprintSpec(
+            polygon_uv_mm=uv_int,
+            origin_lps=trans,
+            insertion_axis_lps=d_se3,
+            w_min_mm=-0.5,
+            w_max_mm=0.5,
+            u_axis_lps=u_se3,
+        )
+        c_se3 = insertion_direction_check_ratio_only(
+            (v_b @ rot.T + trans, f_b), d_se3, eps=0.05, max_undercut_fraction=0.10, footprint=fp_se3
+        )
+        assert c_se3.region_area_mm2 == pytest.approx(32.64, abs=1e-8)
+        assert c_se3.fraction == pytest.approx(4.8 / 32.64, abs=1e-10)
+        assert c_se3.status == "FAIL"
+
+    sr_a = search_insertion_direction(
+        (v_a, f_a), (0.0, 0.0, -1.0), eps=0.05, max_tilt_deg=15.0, n_rings=1, n_azimuth=4, footprint=fp_int
+    )
+    sr_b = search_insertion_direction(
+        (v_b, f_b), (0.0, 0.0, -1.0), eps=0.05, max_tilt_deg=15.0, n_rings=1, n_azimuth=4, footprint=fp_int
+    )
+    assert sr_a.fraction == pytest.approx(sr_b.fraction, abs=1e-11)
+
+
+def test_11_p1_2_stl_float32_and_submicron_near_coplanar_tripod_dedup() -> None:
+    """P1-2: Binary-STL float32 quantization, sub-micron stacked sheets & tiny tilts do NOT flip FAIL -> PASS."""
+    v, f, kw = _astra_tripod_square()
+    f_opp = np.array([[4, 5, 7], [5, 6, 7]], dtype=np.int64)
+
+    # 1. Sub-micron stacked sheets (dz up to 5e-4 mm) -> exact 16.0 FAIL; distinct sheets (>= 0.05 mm) -> 32.0 PASS
+    for dz in (5e-7, 1e-6, 1e-5, 1e-4, 5e-4):
+        rep = evaluate_guide_seating_tripod_stability(
+            np.vstack([v, v + [0.0, 0.0, dz]]), np.vstack([f, f + 4]), **kw
+        )
+        assert rep.active_contact_area_mm2 == pytest.approx(16.0, abs=1e-11), dz
+        assert rep.n_active_contact_faces == 2, dz
+        assert rep.status == "FAIL" and rep.passed is False, dz
+    for dz_dist in (0.05, 0.5):
+        rep_d = evaluate_guide_seating_tripod_stability(
+            np.vstack([v, v + [0.0, 0.0, dz_dist]]), np.vstack([f, f + 4]), **kw
+        )
+        assert rep_d.active_contact_area_mm2 == pytest.approx(32.0, abs=1e-11), dz_dist
+        assert rep_d.status == "PASS" and rep_d.passed is True, dz_dist
+
+    # 2. Tiny tilts (5e-7 .. 1e-4 rad) & xyz micro-noise (1e-6, 1e-5 mm) -> FAIL (~16.0, never 32.0)
+    for tilt_rad in (5e-7, 2e-6, 1e-5, 1e-4):
+        rx = Rotation.from_euler("x", tilt_rad, degrees=False).as_matrix()
+        rep_t = evaluate_guide_seating_tripod_stability(np.vstack([v, v @ rx.T]), np.vstack([f, f + 4]), **kw)
+        assert rep_t.active_contact_area_mm2 == pytest.approx(16.0, abs=1e-6), tilt_rad
+        assert rep_t.status == "FAIL" and rep_t.passed is False, tilt_rad
+
+    rng = np.random.default_rng(1227)
+    for eps_n in (1e-6, 1e-5):
+        vn = np.vstack([v, v + rng.uniform(-eps_n, eps_n, size=v.shape)])
+        rep_n = evaluate_guide_seating_tripod_stability(vn, np.vstack([f, f + 4]), **kw)
+        assert rep_n.active_contact_area_mm2 == pytest.approx(16.0, abs=1e-3), eps_n
+        assert rep_n.status == "FAIL" and rep_n.passed is False, eps_n
+
+    # 3. Binary STL (float32) opposite-diagonal overlay & float64+float32 round-trip at 10..1000 mm SE(3)!
+    base_axis = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    base_sleeve = np.array([[0.0, 0.0, 2.0]], dtype=np.float64)
+    for offset_mm in (10.0, 50.0, 100.0, 1000.0):
+        rot, trans = _se3_transform(1290 + int(offset_mm), t_norm=offset_mm)
+        v_world = v @ rot.T + trans
+        v_stl = v_world.astype(np.float32).astype(np.float64)
+        kw_se3 = dict(
+            insertion_axis_lps=rot @ base_axis,
+            sleeve_centers_lps=base_sleeve @ rot.T + trans,
+            min_support_margin_mm=1.0,
+            min_support_polygon_area_mm2=10.0,
+            min_ap_spread_mm=2.0,
+            min_active_contact_area_mm2=24.0,
+        )
+        # Pure float32 STL opposite-diagonal overlay (exact Audit P1-2 repro at 100mm & 1000mm)
+        rep_stl = evaluate_guide_seating_tripod_stability(
+            np.vstack([v_stl, v_stl]), np.vstack([f, f_opp]), **kw_se3
+        )
+        assert rep_stl.active_contact_area_mm2 == pytest.approx(16.0, abs=1e-3), offset_mm
+        assert rep_stl.n_active_contact_faces == 2, offset_mm
+        assert rep_stl.status == "FAIL" and rep_stl.passed is False, offset_mm
+
+        # Float64 + float32 STL round-trip duplicate
+        rep_mix = evaluate_guide_seating_tripod_stability(
+            np.vstack([v_world, v_stl]), np.vstack([f, f + 4]), **kw_se3
+        )
+        assert rep_mix.active_contact_area_mm2 == pytest.approx(16.0, abs=1e-2), offset_mm
+        assert rep_mix.status == "FAIL" and rep_mix.passed is False, offset_mm
+
+
+def test_12_p2_1_exact_z_eq_eps_se3_1000mm_deadband_invariance() -> None:
+    """P2-1: Roof at exact z_top == eps stays 0.0 PASS across 16 random SE(3) 1000 mm poses (zero deadband flip)."""
+    v_eq, f_eq, fl_eq, _ = _make_astra_overhang_mesh(2.0, roof_z_low=0.02, roof_z_high=0.05)
+    d0 = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    for seed in range(16):
+        rot, trans = _se3_transform(1300 + seed, t_norm=1000.0)
+        chk = insertion_direction_check_ratio_only(
+            (v_eq @ rot.T + trans, f_eq), rot @ d0, eps=0.05, max_undercut_fraction=0.10, region_faces=fl_eq
+        )
+        assert chk.fraction == pytest.approx(0.0, abs=1e-12), seed
+        assert chk.status == "PASS" and chk.passed is True, seed
+
+    # Strictly above eps (z_top = 0.0501) stays exact 0.30 FAIL across SE(3) 1000 mm
+    v_hi, f_hi, fl_hi, _ = _make_astra_overhang_mesh(2.0, roof_z_low=0.02, roof_z_high=0.0501)
+    for seed in range(4):
+        rot, trans = _se3_transform(1350 + seed, t_norm=1000.0)
+        chk_hi = insertion_direction_check_ratio_only(
+            (v_hi @ rot.T + trans, f_hi), rot @ d0, eps=0.05, max_undercut_fraction=0.10, region_faces=fl_hi
+        )
+        assert chk_hi.fraction == pytest.approx(0.30, abs=1e-10), seed
+        assert chk_hi.status == "FAIL", seed
+
+
+def test_13_p2_2_tripod_dedup_performance_curved_ribbon_and_large_dup() -> None:
+    """P2-2: Gently curved 2000-face ribbon (axis-aligned & SE(3)) and 20k-face dup stay strictly sub-second/fast."""
+    import time
+
+    n_rib = 1000
+    theta_step = 2e-6
+    ang = np.arange(n_rib + 1, dtype=np.float64) * theta_step
+    r_c = 5000.0
+    v_l = np.column_stack([r_c * np.sin(ang), np.full(n_rib + 1, -2.0), r_c * (np.cos(ang) - 1.0)])
+    v_r = np.column_stack([r_c * np.sin(ang), np.full(n_rib + 1, 2.0), r_c * (np.cos(ang) - 1.0)])
+    v_rib = np.vstack([v_l, v_r])
+    f_rib = np.asarray(
+        [[k, k + 1, (n_rib + 1) + k + 1] for k in range(n_rib)]
+        + [[k, (n_rib + 1) + k + 1, (n_rib + 1) + k] for k in range(n_rib)],
+        dtype=np.int64,
+    )
+    exp_rib = float(
+        np.sum(0.5 * np.linalg.norm(np.cross(v_rib[f_rib[:, 1]] - v_rib[f_rib[:, 0]], v_rib[f_rib[:, 2]] - v_rib[f_rib[:, 0]]), axis=1))
+    )
+
+    for label, use_se3 in (("axis", False), ("se3_1000mm", True)):
+        if use_se3:
+            rot, trans = _se3_transform(1400, t_norm=1000.0)
+            vc = v_rib @ rot.T + trans
+            ax = rot @ np.array([0.0, 0.0, -1.0])
+            sl = np.array([[5.0, 0.0, 2.0]]) @ rot.T + trans
+        else:
+            vc, ax, sl = v_rib, (0.0, 0.0, -1.0), [[5.0, 0.0, 2.0]]
+        t0 = time.perf_counter()
+        rep = evaluate_guide_seating_tripod_stability(
+            vc, f_rib,
+            insertion_axis_lps=ax, sleeve_centers_lps=sl,
+            min_support_margin_mm=0.1, min_support_polygon_area_mm2=1.0,
+            min_ap_spread_mm=1.0, min_active_contact_area_mm2=1.0,
+        )
+        dt = time.perf_counter() - t0
+        assert rep.active_contact_area_mm2 == pytest.approx(exp_rib, rel=1e-10), label
+        assert rep.n_active_contact_faces == 2000, label
+        assert dt < 1.5, f"{label} curved ribbon regression: {dt:.3f}s"
+
+    # Large 10,000-face curved patch + 2x exact fresh-vertex dup AND 2x 1e-5 noisy dup
+    nx_g, ny_g = 100, 50
+    gx = np.linspace(-10.0, 10.0, nx_g + 1)
+    gy = np.linspace(-5.0, 5.0, ny_g + 1)
+    xx, yy = np.meshgrid(gx, gy, indexing="ij")
+    zz = 0.05 * (xx * xx - 0.5 * yy * yy)
+    vg = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+    fg_list: List[List[int]] = []
+    stride = ny_g + 1
+    for ix in range(nx_g):
+        for iy in range(ny_g):
+            p00 = ix * stride + iy
+            p10 = (ix + 1) * stride + iy
+            p11 = p10 + 1
+            p01 = p00 + 1
+            fg_list.append([p00, p10, p11])
+            fg_list.append([p00, p11, p01])
+    fg = np.asarray(fg_list, dtype=np.int64)
+    exp_g = float(np.sum(0.5 * np.linalg.norm(np.cross(vg[fg[:, 1]] - vg[fg[:, 0]], vg[fg[:, 2]] - vg[fg[:, 0]]), axis=1)))
+    kw_g = dict(
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        sleeve_centers_lps=[[0.0, 0.0, 5.0]],
+        min_support_margin_mm=1.0,
+        min_support_polygon_area_mm2=100.0,
+        min_ap_spread_mm=5.0,
+        min_active_contact_area_mm2=100.0,
+    )
+    t0 = time.perf_counter()
+    rep_g2 = evaluate_guide_seating_tripod_stability(np.vstack([vg, vg]), np.vstack([fg, fg + len(vg)]), **kw_g)
+    dt_g2 = time.perf_counter() - t0
+    assert rep_g2.active_contact_area_mm2 == pytest.approx(exp_g, rel=1e-11)
+    assert rep_g2.n_active_contact_faces == len(fg)
+    assert dt_g2 < 2.0, f"20k exact dup regression: {dt_g2:.3f}s"
+
+    rng_g = np.random.default_rng(1401)
+    vg_noisy = np.vstack([vg, vg + rng_g.uniform(-1e-5, 1e-5, size=vg.shape)])
+    t0 = time.perf_counter()
+    rep_gn = evaluate_guide_seating_tripod_stability(vg_noisy, np.vstack([fg, fg + len(vg)]), **kw_g)
+    dt_gn = time.perf_counter() - t0
+    assert rep_gn.active_contact_area_mm2 == pytest.approx(exp_g, rel=1e-3)
+    assert dt_gn < 4.0, f"20k noisy dup regression: {dt_gn:.3f}s"
+
+
+def test_14_p3_1_no_unused_vtk_locator_in_search_and_updated_docstrings() -> None:
+    """P3-1: search_insertion_direction does not build an unused _VtkLocator; docstrings match disk model."""
+    import inspect
+    import ivn.insertion as ins_mod
+
+    src_search = inspect.getsource(ins_mod.search_insertion_direction)
+    assert "_VtkLocator" not in src_search
+    sig_ua = inspect.signature(ins_mod._face_undercut_area)
+    assert "vloc" not in sig_ua.parameters
+    assert "5 tia" not in (ins_mod.__doc__ or "")
+    assert "5 tia" not in (ins_mod.undercut_map.__doc__ or "")
