@@ -6,7 +6,7 @@ No guide recess, clinical clearance or approval is inferred here.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from fractions import Fraction
 import math
 from typing import Any, Optional, Tuple
@@ -435,6 +435,11 @@ def _validate_vec3_tuple(vec: object, name: str) -> Tuple[float, float, float]:
 class GuidedStackKinematics:
     """Analytical guided drill-stack kinematics & worst-case sleeve-play deviation (CBCT_LPS, mm).
 
+    Convention: ``sleeve_offset_mm`` is the axial distance from the implant platform
+    to the sleeve **TOP** (coronal) face — contrasting :attr:`SleeveSpec.offset_mm`
+    in ``ivn.guide`` which measures platform-to-sleeve-**BOTTOM**
+    (``sleeve_offset_mm == SleeveSpec.offset_mm + SleeveSpec.height_mm``).
+
     Research-only kinematics verification: never auto-approves clinical plans and
     never embeds default clinical clearance thresholds or fabricated vendor specs.
     """
@@ -469,10 +474,15 @@ class GuidedStackKinematics:
     requires_doctor_confirmation: bool = True
 
     def __post_init__(self) -> None:
-        self.validate()
+        GuidedStackKinematics.validate(self)
 
     def validate(self) -> None:
         """Recheck all analytical kinematics invariants and draft-review flags (fail closed)."""
+        if type(self) is not GuidedStackKinematics:
+            raise DrillProtocolError("Không chấp nhận lớp con của GuidedStackKinematics")
+        inst_dict = object.__getattribute__(self, "__dict__")
+        if set(inst_dict.keys()) != _KINEMATICS_DC_FIELD_NAMES:
+            raise DrillProtocolError("Phát hiện thuộc tính lạ hoặc ghi đè phương thức trên GuidedStackKinematics")
         if self.requires_doctor_confirmation is not True:
             raise DrillProtocolError("requires_doctor_confirmation bắt buộc là True")
         if type(self.review_status) is not str or self.review_status != "draft_ai":
@@ -554,15 +564,25 @@ class GuidedStackKinematics:
             if not math.isclose(free_dist, self.free_drilling_distance_mm, rel_tol=1e-9, abs_tol=_KINEMATICS_VEC_TOL_MM):
                 raise DrillProtocolError("Khoảng cách apex_lps - sleeve_bottom_lps không khớp free_drilling_distance_mm")
             guide_len = float(np.linalg.norm(s_top - s_bot))
+            if not math.isfinite(guide_len) or guide_len <= 0.0:
+                raise DrillProtocolError("Khoảng cách sleeve_top_lps - sleeve_bottom_lps không hợp lệ")
             if not math.isclose(guide_len, self.sleeve_guide_length_mm, rel_tol=1e-9, abs_tol=_KINEMATICS_VEC_TOL_MM):
                 raise DrillProtocolError("Khoảng cách sleeve_top_lps - sleeve_bottom_lps không khớp sleeve_guide_length_mm")
             axis_unit = (s_bot - s_top) / guide_len
+            axis_unit_norm = float(np.linalg.norm(axis_unit))
+            if not math.isfinite(axis_unit_norm) or abs(axis_unit_norm - 1.0) > _KINEMATICS_VEC_TOL_MM:
+                raise DrillProtocolError("Vector trục đơn vị ống dẫn không chuẩn hóa hợp lệ")
             if abs(float(np.dot(dev_v, axis_unit))) > _KINEMATICS_VEC_TOL_MM * max(1.0, self.apical_lateral_deviation_mm):
                 raise DrillProtocolError("apex_deviation_vector_lps phải vuông góc trục implant")
-            if float(np.dot(apex - s_bot, axis_unit)) <= 0.0:
-                raise DrillProtocolError("Hướng apex_lps - sleeve_bottom_lps không cùng chiều trục implant")
+            collinear_err = float(np.linalg.norm((apex - s_bot) - self.free_drilling_distance_mm * axis_unit))
+            collinear_tol = max(_KINEMATICS_VEC_TOL_MM, 1e-9 * max(1.0, self.free_drilling_distance_mm))
+            if not math.isfinite(collinear_err) or collinear_err > collinear_tol:
+                raise DrillProtocolError("Vector apex_lps - sleeve_bottom_lps không thẳng hàng cùng chiều trục implant")
         elif any(v is not None for v in pose_fields):
             raise DrillProtocolError("Vector pose LPS chỉ hợp lệ khi pose_verified=True")
+
+
+_KINEMATICS_DC_FIELD_NAMES = frozenset(f.name for f in fields(GuidedStackKinematics))
 
 
 def _compute_guided_stack_kinematics_scalars(
@@ -651,7 +671,8 @@ def _compute_guided_stack_kinematics_scalars(
         raise DrillProtocolError("Tỉ số rơ đường kính trên chiều dài dẫn hướng không hữu hạn")
     max_play_rad = math.atan(ratio)
     max_play_deg = math.degrees(max_play_rad)
-    apical_dev = rad_clear + free_dist * math.tan(max_play_rad)
+    # Exact algebraic identity tan(atan(ratio)) == ratio avoids atan saturation at large ratios and trig drift.
+    apical_dev = rad_clear + free_dist * ratio
     if not (math.isfinite(max_play_rad) and math.isfinite(max_play_deg) and math.isfinite(apical_dev)):
         raise DrillProtocolError("Góc rơ hoặc độ lệch ngang đỉnh mũi khoan không hữu hạn")
 
@@ -703,6 +724,18 @@ def verify_guided_stack_kinematics(
     site_fdi: Optional[int] = None,
 ) -> GuidedStackKinematics:
     """Verify guided drill-stack depth kinematics, sleeve-play angular tilt, and worst-case apical deviation.
+
+    Geometry convention (CBCT_LPS, mm):
+    - ``sleeve_offset_mm`` is the axial distance from the implant platform to the
+      sleeve **TOP** (coronal) face — the opposite convention from
+      :attr:`ivn.guide.SleeveSpec.offset_mm`, which is platform-to-sleeve-**BOTTOM**
+      (so ``sleeve_offset_mm == sleeve.offset_mm + sleeve.height_mm``).
+    - ``sleeve_guide_length_mm`` is the sleeve cylinder guiding height (must satisfy
+      ``0 < sleeve_guide_length_mm <= sleeve_offset_mm`` so the sleeve bottom does not
+      penetrate past the implant platform).
+    - ``required_guided_depth_mm = implant_length_mm + sleeve_offset_mm + stop_collar_mm``.
+    - ``free_drilling_distance_mm = (sleeve_offset_mm - sleeve_guide_length_mm) + implant_length_mm``.
+    - ``apical_lateral_deviation_mm = radial_clearance_mm + free_drilling_distance_mm * ((2 * radial_clearance_mm) / sleeve_guide_length_mm)``.
 
     All mechanical and clinical margin dimensions are mandatory (zero hardcoded
     clinical thresholds or fabricated vendor catalog numbers). Fails closed with

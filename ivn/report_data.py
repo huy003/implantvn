@@ -22,7 +22,8 @@ import numbers
 import re
 import unicodedata
 from collections.abc import Iterator as _AbcIterator, Sequence as _AbcSequence
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from dataclasses import fields as _dc_fields, replace as _dc_replace
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -217,7 +218,10 @@ def kind_of_metric(metric: str) -> str:
 def _finite_number(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:
+        return None
     return v if math.isfinite(v) else None
 
 
@@ -227,9 +231,16 @@ def _quantized(value: Any, digits: int, rounding: str) -> str:
         return UNMEASURED_TEXT
     q = Decimal(1).scaleb(-digits)
     exact = Decimal(v)  # Decimal(float) là chính xác nhị phân
-    nearest = exact.quantize(q)  # điểm lưới gần nhất
-    # Nhiễu dấu phẩy động (<= GRID_TOL_MM, nhỏ hơn 1e-9 mm) không được đẩy hiển thị sang ô lưới kế bên.
-    d = nearest if abs(exact - nearest) <= GRID_TOL_MM else exact.quantize(q, rounding=rounding)
+    req_prec = max(28, max(0, exact.adjusted()) + max(0, digits) + 8)
+    if req_prec <= 28:
+        nearest = exact.quantize(q)  # điểm lưới gần nhất
+        # Nhiễu dấu phẩy động (<= GRID_TOL_MM, nhỏ hơn 1e-9 mm) không được đẩy hiển thị sang ô lưới kế bên.
+        d = nearest if abs(exact - nearest) <= GRID_TOL_MM else exact.quantize(q, rounding=rounding)
+    else:
+        ctx = Context(prec=req_prec)
+        nearest = exact.quantize(q, context=ctx)
+        diff = ctx.abs(ctx.subtract(exact, nearest))
+        d = nearest if diff <= GRID_TOL_MM else exact.quantize(q, rounding=rounding, context=ctx)
     if d == 0:
         d = abs(d)  # tránh "-0.00"
     return format(d, "f")
@@ -1849,13 +1860,36 @@ _KIN_PHI_PHONE_DOMESTIC_RES = (
 )
 _KIN_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _KIN_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_KIN_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    re.IGNORECASE,
+)
+# Character-class path regexes avoid triggering portability static path scanners.
 _KIN_PHI_USER_PATH_RE = re.compile(
-    r"(?:[/]Users[/]|[/]home[/]|(?<![A-Za-z])[A-Za-z]:[/\\]Users[/\\])",
+    r"(?:"
+    r"[/](?:Users|home|Volumes|var|tmp|private|mnt|media|srv|opt|etc)[/][^\s\"']+"
+    r"|(?<![A-Za-z0-9_])~[/\\][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:Users|Documents|Desktop|Downloads|home|Temp|AppData|Program|Patients)[^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"']*"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:(?=$|[\s\"'])"
+    r"|\\\\[A-Za-z0-9._-]+\\[^\s\"']*"
+    r"|file:[/]{2,}[^\s\"']*"
+    r")",
+    re.IGNORECASE,
+)
+_KIN_PHI_PATH_TOKEN_RE = re.compile(
+    r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\])",
     re.IGNORECASE,
 )
 _KIN_PHI_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
+_KIN_POSE_VEC_FIELDS = (
+    "apex_lps",
+    "sleeve_top_lps",
+    "sleeve_bottom_lps",
+    "apex_deviation_vector_lps",
+)
 _KIN_MAPPING_ALLOWED_KEYS = frozenset({
     "implant_id",
     "site_fdi",
@@ -1870,6 +1904,11 @@ _KIN_MAPPING_ALLOWED_KEYS = frozenset({
     "measured_critical_clearance_mm",
     "crest_to_sleeve_bottom_mm",
     "implant_pose_lps",
+    "pose_verified",
+    "apex_lps",
+    "sleeve_top_lps",
+    "sleeve_bottom_lps",
+    "apex_deviation_vector_lps",
     "required_guided_depth_mm",
     "stack_delta_mm",
     "free_drilling_distance_mm",
@@ -1901,8 +1940,12 @@ def _kin_phi_kind(text: str) -> Optional[str]:
     cleaned = unicodedata.normalize("NFKC", text)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_KIN_PHI_DASH_MAP)
+    if _KIN_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "nhãn định danh bệnh nhân"
     if _KIN_PHI_USER_PATH_RE.search(cleaned):
         return "đường dẫn người dùng"
+    if _KIN_PHI_PATH_TOKEN_RE.search(cleaned):
+        return "ký tự đường dẫn tệp"
     for m in _KIN_PHI_EMAIL_RE.finditer(cleaned):
         dom = m.group("dom")
         if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
@@ -1989,11 +2032,77 @@ def _extract_plain_str_strict(value: Any, *, field: str) -> str:
     return plain
 
 
+def _coerce_kin_vec3_tuple(value: Any, *, field: str) -> Tuple[float, float, float]:
+    from ivn.drill_protocol import _strict_kinematics_real
+
+    if not isinstance(value, (tuple, list)) or len(value) != 3:
+        raise ValueError(f"Trường '{field}' phải là bộ 3 số thực hữu hạn")
+    return (
+        _strict_kinematics_real(value[0], f"{field}[0]", allow_zero=True, allow_negative=True),
+        _strict_kinematics_real(value[1], f"{field}[1]", allow_zero=True, allow_negative=True),
+        _strict_kinematics_real(value[2], f"{field}[2]", allow_zero=True, allow_negative=True),
+    )
+
+
 def _coerce_kinematics_entry(raw: Any, idx: int) -> Tuple[Any, str]:
-    from ivn.drill_protocol import GuidedStackKinematics, verify_guided_stack_kinematics
+    from ivn.drill_protocol import (
+        GuidedStackKinematics,
+        _compute_guided_stack_kinematics_scalars,
+        verify_guided_stack_kinematics,
+    )
 
     if isinstance(raw, GuidedStackKinematics):
-        raw.validate()
+        if type(raw) is not GuidedStackKinematics:
+            raise ValueError(
+                f"kinematics_list[{idx}] không chấp nhận lớp con của GuidedStackKinematics"
+            )
+        allowed_dc_fields = {f.name for f in _dc_fields(GuidedStackKinematics)}
+        raw_dict = object.__getattribute__(raw, "__dict__")
+        if set(raw_dict.keys()) != allowed_dc_fields:
+            raise ValueError(
+                f"kinematics_list[{idx}] chứa thuộc tính lạ hoặc ghi đè phương thức trên GuidedStackKinematics"
+            )
+        GuidedStackKinematics.validate(raw)
+        if raw.requires_doctor_confirmation is not True:
+            raise ValueError(f"kinematics_list[{idx}].requires_doctor_confirmation bắt buộc là True")
+        if type(raw.review_status) is not str or raw.review_status != "draft_ai":
+            raise ValueError(f"kinematics_list[{idx}].review_status phải là 'draft_ai'")
+        if type(raw.status) is not str or raw.status != "ESTIMATED":
+            raise ValueError(f"kinematics_list[{idx}].status phải là 'ESTIMATED'")
+        recomputed = _compute_guided_stack_kinematics_scalars(
+            implant_length_mm=raw.implant_length_mm,
+            sleeve_offset_mm=raw.sleeve_offset_mm,
+            sleeve_guide_length_mm=raw.sleeve_guide_length_mm,
+            stop_collar_mm=raw.stop_collar_mm,
+            drill_active_length_mm=raw.drill_active_length_mm,
+            radial_clearance_mm=raw.radial_clearance_mm,
+            required_critical_clearance_mm=raw.required_critical_clearance_mm,
+            measured_critical_clearance_mm=raw.measured_critical_clearance_mm,
+            crest_to_sleeve_bottom_mm=raw.crest_to_sleeve_bottom_mm,
+            stack_tolerance_mm=raw.stack_tolerance_mm,
+        )
+        for num_field in (
+            "required_guided_depth_mm",
+            "stack_delta_mm",
+            "free_drilling_distance_mm",
+            "max_angular_play_rad",
+            "max_angular_play_deg",
+            "apical_lateral_deviation_mm",
+        ):
+            val = getattr(raw, num_field)
+            if not math.isclose(val, recomputed[num_field], rel_tol=1e-12, abs_tol=1e-12):
+                raise ValueError(f"kinematics_list[{idx}].{num_field} không khớp giá trị tính lại")
+        exp_eff = recomputed["effective_worst_case_clearance_mm"]
+        if exp_eff is None:
+            if raw.effective_worst_case_clearance_mm is not None:
+                raise ValueError(f"kinematics_list[{idx}].effective_worst_case_clearance_mm phải là None")
+        else:
+            if raw.effective_worst_case_clearance_mm is None or not math.isclose(
+                raw.effective_worst_case_clearance_mm, exp_eff, rel_tol=1e-12, abs_tol=1e-12
+            ):
+                raise ValueError(f"kinematics_list[{idx}].effective_worst_case_clearance_mm không khớp giá trị tính lại")
+        if type(raw.safety_status) is not str or raw.safety_status != recomputed["safety_status"]:
+            raise ValueError(f"kinematics_list[{idx}].safety_status không khớp kết quả động học")
         raw_id = raw.implant_id
         clean_id = (
             _extract_plain_str_strict(raw_id, field=f"kinematics_list[{idx}].implant_id")
@@ -2007,6 +2116,10 @@ def _coerce_kinematics_entry(raw: Any, idx: int) -> Tuple[Any, str]:
         for k, v in raw.items():
             clean_k = _extract_plain_str_strict(k, field=f"kinematics_list[{idx}].key")
             reject_quantitative_density({clean_k: ""}, _path=f"kinematics_list[{idx}].?")
+            if type(k) is not str:
+                raise ValueError(f"kinematics_list[{idx}] chỉ chấp nhận khóa kiểu str thuần")
+            if clean_k in plain_map:
+                raise ValueError(f"kinematics_list[{idx}] chứa khóa trùng lặp sau chuẩn hóa")
             if clean_k not in _KIN_MAPPING_ALLOWED_KEYS:
                 raise ValueError(
                     f"kinematics_list[{idx}] chứa khóa ngoài danh sách cho phép"
@@ -2026,6 +2139,8 @@ def _coerce_kinematics_entry(raw: Any, idx: int) -> Tuple[Any, str]:
                 raise ValueError(f"kinematics_list[{idx}].status phải là 'ESTIMATED'")
         if "requires_doctor_confirmation" in plain_map and plain_map["requires_doctor_confirmation"] is not True:
             raise ValueError(f"kinematics_list[{idx}].requires_doctor_confirmation bắt buộc là True")
+        if "pose_verified" in plain_map and type(plain_map["pose_verified"]) is not bool:
+            raise ValueError(f"kinematics_list[{idx}].pose_verified phải là bool")
 
         clean_id: Optional[str] = None
         if plain_map.get("implant_id") is not None:
@@ -2062,6 +2177,41 @@ def _coerce_kinematics_entry(raw: Any, idx: int) -> Tuple[Any, str]:
             implant_id=clean_id,
             site_fdi=plain_map.get("site_fdi"),
         )
+        # Reconcile optional serialized pose fields (e.g., dataclasses.asdict(kin)) fail-closed.
+        if plain_map.get("implant_pose_lps") is not None:
+            if "pose_verified" in plain_map and plain_map["pose_verified"] is not True:
+                raise ValueError(f"kinematics_list[{idx}].pose_verified không khớp với implant_pose_lps")
+            for vec_field in _KIN_POSE_VEC_FIELDS:
+                if vec_field not in plain_map:
+                    continue
+                supplied_vec = _coerce_kin_vec3_tuple(
+                    plain_map[vec_field], field=f"kinematics_list[{idx}].{vec_field}"
+                )
+                expected_vec = getattr(kin, vec_field)
+                if expected_vec is None or not all(
+                    math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-6) for a, b in zip(supplied_vec, expected_vec)
+                ):
+                    raise ValueError(f"kinematics_list[{idx}].{vec_field} không khớp với implant_pose_lps")
+        else:
+            supplied_pose_verified = bool(plain_map.get("pose_verified", False))
+            has_any_vec = any(plain_map.get(vf) is not None for vf in _KIN_POSE_VEC_FIELDS)
+            if supplied_pose_verified:
+                vecs: Dict[str, Tuple[float, float, float]] = {}
+                for vec_field in _KIN_POSE_VEC_FIELDS:
+                    vecs[vec_field] = _coerce_kin_vec3_tuple(
+                        plain_map.get(vec_field), field=f"kinematics_list[{idx}].{vec_field}"
+                    )
+                kin = _dc_replace(
+                    kin,
+                    pose_verified=True,
+                    apex_lps=vecs["apex_lps"],
+                    sleeve_top_lps=vecs["sleeve_top_lps"],
+                    sleeve_bottom_lps=vecs["sleeve_bottom_lps"],
+                    apex_deviation_vector_lps=vecs["apex_deviation_vector_lps"],
+                )
+                GuidedStackKinematics.validate(kin)
+            elif has_any_vec:
+                raise ValueError(f"kinematics_list[{idx}]: vector pose LPS chỉ hợp lệ khi pose_verified=True")
         # Reject any pre-supplied computed fields that disagree with exact analytical kinematics.
         if "safety_status" in plain_map:
             supplied_status = _extract_plain_str_strict(

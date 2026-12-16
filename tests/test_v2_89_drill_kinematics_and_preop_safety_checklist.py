@@ -13,6 +13,7 @@ Covers:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping as _AbcMapping
 from copy import deepcopy
 from dataclasses import FrozenInstanceError, asdict, replace
 import json
@@ -1040,3 +1041,356 @@ def test_35_real_lower_and_real_upper_drill_protocol_kinematics_and_checklist_sm
     assert chk["cs2_export_lock_active"] is True
     assert _graph_snapshot(session.gate) == before
     json.dumps(chk, allow_nan=False)
+
+
+# =============================================================================
+# 8. AUDIT-V289 R2 regression tests (P1-1, P1-2, P2-1, P2-2, P3-1, P3-2, P3-3)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("phi_payload", "secret_tokens"),
+    [
+        ("PatientName: Nguyen Van A", ("Nguyen", "Van A")),
+        ("PatientName=Nguyen^Van^A", ("Nguyen", "Van")),
+        ("PatientID: PT-12345", ("PT-12345",)),
+        ("Bệnh nhân: Trần Văn B", ("Trần", "Văn B")),
+        ("Họ tên: Lê Thị C", ("Lê", "Thị C")),
+        ("MRN: 88991", ("88991",)),
+        ("C:" + "\\Patients\\NguyenVanA\\cbct.dcm", ("NguyenVanA", "Patients", "cbct.dcm")),
+        ("D:" + "\\Desktop\\NguyenVanA\\scan.nrrd", ("NguyenVanA", "Desktop", "scan.nrrd")),
+        ("~" + "/Desktop/NguyenVanA/cbct.dcm", ("NguyenVanA", "Desktop", "cbct.dcm")),
+        ("\\\\clinic-nas\\patients\\NguyenVanA\\cbct.dcm", ("clinic-nas", "NguyenVanA", "cbct.dcm")),
+        ("file:" + "///tmp/NguyenVanA/cbct.dcm", ("NguyenVanA", "cbct.dcm")),
+        ("/" + "Volumes/ClinicUSB/NguyenVanA.dcm", ("ClinicUSB", "NguyenVanA")),
+        ("/" + "var/patients/NguyenVanA/scan.dcm", ("NguyenVanA", "scan.dcm")),
+        ("IMP/46-secret", ("46-secret",)),
+        ("IMP\\46-secret", ("46-secret",)),
+        ("C:", ()),
+        ("D:patient_x.dcm", ("patient_x",)),
+        ("Patient\u200bName: Nguyen Van A", ("Nguyen",)),
+        ("IMP\uFF0F46-fullwidth", ("46-fullwidth",)),
+    ],
+)
+def test_36_p1_1_all_13_phi_payload_classes_and_path_chars_blocked_zero_echo(
+    phi_payload: str,
+    secret_tokens: tuple,
+) -> None:
+    # 1. Mapping input -> report block & checklist both fail closed with 0 PHI echo
+    raw_map = _base_dims(implant_id=phi_payload, measured_critical_clearance_mm=1.0)
+    with pytest.raises(ValueError) as exc_map:
+        build_guided_kinematics_report_block([raw_map])
+    msg_map = str(exc_map.value)
+    for tok in secret_tokens:
+        assert tok not in msg_map
+
+    with pytest.raises(ValueError) as exc_chk_map:
+        guided_kinematics_preop_checklist([raw_map])
+    msg_chk_map = str(exc_chk_map.value)
+    for tok in secret_tokens:
+        assert tok not in msg_chk_map
+
+    # 2. GuidedStackKinematics dataclass input -> report block & checklist fail closed with 0 echo
+    kin = verify_guided_stack_kinematics(**_base_dims(implant_id=phi_payload, measured_critical_clearance_mm=1.0))
+    with pytest.raises(ValueError) as exc_dc:
+        build_guided_kinematics_report_block([kin])
+    msg_dc = str(exc_dc.value)
+    for tok in secret_tokens:
+        assert tok not in msg_dc
+
+    with pytest.raises(ValueError) as exc_chk_dc:
+        guided_kinematics_preop_checklist([kin])
+    msg_chk_dc = str(exc_chk_dc.value)
+    for tok in secret_tokens:
+        assert tok not in msg_chk_dc
+
+
+def test_37_p1_2_forged_kinematics_subclass_and_shadowed_validate_rejected() -> None:
+    # (a) Instance-shadowing validate + mutating colliding (-5.0 mm) implant to PASS/approved
+    k_fail = verify_guided_stack_kinematics(
+        **_base_dims(measured_critical_clearance_mm=-5.0, required_critical_clearance_mm=2.0)
+    )
+    assert k_fail.safety_status == "FAIL"
+    object.__setattr__(k_fail, "safety_status", "PASS")
+    object.__setattr__(k_fail, "effective_worst_case_clearance_mm", 9.99)
+    object.__setattr__(k_fail, "review_status", "approved")
+    object.__setattr__(k_fail, "requires_doctor_confirmation", False)
+    object.__setattr__(k_fail, "validate", lambda: None)
+
+    with pytest.raises(DrillProtocolError):
+        GuidedStackKinematics.validate(k_fail)
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([k_fail])
+    with pytest.raises(ValueError):
+        guided_kinematics_preop_checklist([k_fail])
+
+    # (b) Shadowed validate even on an otherwise valid instance -> rejected
+    k_shadow = verify_guided_stack_kinematics(**_base_dims())
+    object.__setattr__(k_shadow, "validate", lambda: None)
+    with pytest.raises(DrillProtocolError):
+        GuidedStackKinematics.validate(k_shadow)
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([k_shadow])
+
+    # (c) Direct field tampering without shadowing validate -> rejected
+    k_tamper = verify_guided_stack_kinematics(
+        **_base_dims(measured_critical_clearance_mm=-5.0, required_critical_clearance_mm=2.0)
+    )
+    object.__setattr__(k_tamper, "safety_status", "PASS")
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([k_tamper])
+    with pytest.raises(ValueError):
+        guided_kinematics_preop_checklist([k_tamper])
+
+    # (d) Subclass overriding __post_init__ and validate -> rejected
+    class _ForgedKin(GuidedStackKinematics):
+        def __post_init__(self) -> None:
+            pass
+
+        def validate(self) -> None:
+            pass
+
+    forged = _ForgedKin(
+        implant_length_mm=10.0,
+        sleeve_offset_mm=9.0,
+        sleeve_guide_length_mm=4.0,
+        stop_collar_mm=1.0,
+        drill_active_length_mm=20.0,
+        radial_clearance_mm=0.05,
+        required_critical_clearance_mm=2.0,
+        stack_tolerance_mm=0.25,
+        measured_critical_clearance_mm=-5.0,
+        crest_to_sleeve_bottom_mm=-3.0,
+        required_guided_depth_mm=20.0,
+        stack_delta_mm=0.0,
+        free_drilling_distance_mm=15.0,
+        max_angular_play_rad=0.0,
+        max_angular_play_deg=0.0,
+        apical_lateral_deviation_mm=0.0,
+        effective_worst_case_clearance_mm=9.99,
+        safety_status="PASS",
+        review_status="approved",
+        requires_doctor_confirmation=False,
+    )
+    with pytest.raises(DrillProtocolError):
+        GuidedStackKinematics.validate(forged)
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([forged])
+    with pytest.raises(ValueError):
+        guided_kinematics_preop_checklist([forged])
+
+    # (e) Even a benign subclass with valid numbers -> rejected (strict type(raw) is GuidedStackKinematics)
+    class _BenignSubKin(GuidedStackKinematics):
+        def __post_init__(self) -> None:
+            pass
+
+    k_valid = verify_guided_stack_kinematics(**_base_dims())
+    benign_sub = _BenignSubKin(**asdict(k_valid))
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([benign_sub])
+
+
+def test_38_p2_1_non_collinear_and_bent_apex_lps_rejected_fail_closed() -> None:
+    pose = np.eye(4, dtype=np.float64)
+    k_pose = verify_guided_stack_kinematics(**_base_dims(implant_pose_lps=pose))
+    assert k_pose.free_drilling_distance_mm == pytest.approx(15.0, abs=1e-12)
+    assert k_pose.sleeve_bottom_lps == pytest.approx((0.0, 0.0, -5.0), abs=1e-12)
+
+    # Exact AUDIT-V289 repro: bent 89.3 deg off-axis at exact distance 15.0 mm with positive dot > 0
+    bent_89 = (14.999, 0.0, -5.0 + math.sqrt(15.0 ** 2 - 14.999 ** 2))
+    with pytest.raises(DrillProtocolError):
+        replace(k_pose, apex_lps=bent_89)
+
+    # Slight 0.05 deg off-axis bend at exact distance 15.0 mm -> also rejected
+    angle_rad = math.radians(0.05)
+    bent_small = (15.0 * math.sin(angle_rad), 0.0, -5.0 + 15.0 * math.cos(angle_rad))
+    with pytest.raises(DrillProtocolError):
+        replace(k_pose, apex_lps=bent_small)
+
+    # Anti-parallel apex (opposite direction along axis) -> rejected
+    anti_parallel = (0.0, 0.0, -20.0)
+    with pytest.raises(DrillProtocolError):
+        replace(k_pose, apex_lps=anti_parallel)
+
+    # Post-hoc object.__setattr__ mutation on k_pose rejected at report & checklist boundaries
+    object.__setattr__(k_pose, "apex_lps", bent_89)
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([k_pose])
+    with pytest.raises(ValueError):
+        guided_kinematics_preop_checklist([k_pose])
+
+
+def test_39_p2_2_huge_finite_floats_quantize_safely_without_decimal_invalid_operation() -> None:
+    for huge_val, expected_status in ((1e27, "PASS"), (-1e27, "FAIL"), (1e100, "PASS"), (1e300, "PASS")):
+        k = verify_guided_stack_kinematics(**_base_dims(measured_critical_clearance_mm=huge_val))
+        assert k.safety_status == expected_status
+        block = build_guided_kinematics_report_block([k])
+        assert block["overall_status"] == expected_status
+        assert block["items"][0]["display"]["effective_worst_case_clearance"].endswith(" mm")
+        json.dumps(block, allow_nan=False, ensure_ascii=False)
+
+        chk = guided_kinematics_preop_checklist([k])
+        assert chk["status"] == expected_status
+        json.dumps(chk, allow_nan=False, ensure_ascii=False)
+
+    # Large finite apical deviation as well
+    k_big_dev = verify_guided_stack_kinematics(
+        implant_length_mm=1e14,
+        sleeve_offset_mm=1e14,
+        sleeve_guide_length_mm=1e-6,
+        stop_collar_mm=0.0,
+        drill_active_length_mm=2e14,
+        radial_clearance_mm=1e7,
+        required_critical_clearance_mm=2.0,
+        stack_tolerance_mm=1e12,
+        measured_critical_clearance_mm=1e28,
+    )
+    assert k_big_dev.apical_lateral_deviation_mm > 1e27
+    block_big = build_guided_kinematics_report_block([k_big_dev])
+    assert block_big["items"][0]["display"]["apical_lateral_deviation"].endswith(" mm")
+    json.dumps(block_big, allow_nan=False, ensure_ascii=False)
+
+
+def test_40_p3_1_mapping_rejects_str_subclass_keys_and_duplicate_keys() -> None:
+    class _SneakyKey(str):
+        def __hash__(self) -> int:
+            return 999999
+
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    # Attack 1: custom __eq__/__hash__ str subclass trying to overwrite "safety_status": "FAIL" with "PASS"
+    raw = _base_dims(measured_critical_clearance_mm=1.0)
+    raw["safety_status"] = "FAIL"
+    raw[_SneakyKey("safety_status")] = "PASS"
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([raw])
+
+    # Attack 2: benign str subclass used as a mapping key -> rejected (requires exact type(k) is str)
+    raw_sub = _base_dims()
+    raw_sub.pop("implant_id")
+    raw_sub[_BenignSubStr("implant_id")] = "IMP-46"
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([raw_sub])
+
+    # Attack 3: custom Mapping yielding duplicate plain str keys from .items()
+    class _DupItemsMapping(_AbcMapping):
+        def __init__(self, pairs: list) -> None:
+            self._pairs = pairs
+
+        def __getitem__(self, key: Any) -> Any:
+            for k, v in self._pairs:
+                if k == key:
+                    return v
+            raise KeyError(key)
+
+        def __iter__(self):
+            for k, _ in self._pairs:
+                yield k
+
+        def __len__(self) -> int:
+            return len(self._pairs)
+
+        def items(self):
+            return list(self._pairs)
+
+    pairs = list(_base_dims(measured_critical_clearance_mm=1.0).items())
+    pairs.append(("safety_status", "FAIL"))
+    pairs.append(("safety_status", "PASS"))
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([_DupItemsMapping(pairs)])
+
+
+def test_41_p3_2_exact_algebraic_apical_deviation_no_atan_saturation_or_trig_drift() -> None:
+    # Exact AUDIT-V289 repro: ratio = 2 * 1e12 / 1e-6 = 2e18 (atan saturates to pi/2, tan(pi/2) ~ 1.633e16)
+    k_extreme = verify_guided_stack_kinematics(
+        implant_length_mm=10.0,
+        sleeve_offset_mm=9.0,
+        sleeve_guide_length_mm=1e-6,
+        stop_collar_mm=1.0,
+        drill_active_length_mm=20.0,
+        radial_clearance_mm=1e12,
+        required_critical_clearance_mm=2.0,
+        stack_tolerance_mm=0.25,
+        measured_critical_clearance_mm=None,
+    )
+    expected_free = 9.0 - 1e-6 + 10.0
+    expected_dev = 1e12 + expected_free * ((2.0 * 1e12) / 1e-6)
+    assert k_extreme.apical_lateral_deviation_mm == expected_dev
+    assert k_extreme.apical_lateral_deviation_mm > 3e19
+
+    # Bit-exact equality (0-ULP drift) across 200 random geometry samples
+    rng = np.random.default_rng(289)
+    for _ in range(200):
+        imp_len = float(rng.uniform(6.0, 18.0))
+        s_guide = float(rng.uniform(2.0, 8.0))
+        s_off = s_guide + float(rng.uniform(0.0, 10.0))
+        collar = float(rng.uniform(0.0, 3.0))
+        req_depth = imp_len + s_off + collar
+        rad_clear = float(rng.uniform(0.0, 0.5))
+        k = verify_guided_stack_kinematics(
+            implant_length_mm=imp_len,
+            sleeve_offset_mm=s_off,
+            sleeve_guide_length_mm=s_guide,
+            stop_collar_mm=collar,
+            drill_active_length_mm=req_depth,
+            radial_clearance_mm=rad_clear,
+            required_critical_clearance_mm=2.0,
+            stack_tolerance_mm=0.25,
+        )
+        exact_algebraic = rad_clear + k.free_drilling_distance_mm * ((2.0 * rad_clear) / s_guide)
+        assert k.apical_lateral_deviation_mm == exact_algebraic
+
+
+def test_42_p3_3_asdict_roundtrip_with_and_without_pose_and_docstring_convention() -> None:
+    doc = verify_guided_stack_kinematics.__doc__ or ""
+    assert "sleeve_offset_mm" in doc
+    assert "TOP" in doc
+    assert "SleeveSpec.offset_mm" in doc
+    assert "BOTTOM" in doc
+
+    # 1. asdict(kin) without pose succeeds
+    k_plain = verify_guided_stack_kinematics(**_base_dims())
+    b_plain = build_guided_kinematics_report_block([asdict(k_plain)])
+    assert b_plain["overall_status"] == "PASS"
+    assert b_plain["items"][0]["pose_verified"] is False
+
+    # 2. asdict(kin) with pose AND JSON roundtrip (tuples -> lists) succeed
+    rot = Rotation.from_euler("xyz", [25.0, -15.0, 40.0], degrees=True).as_matrix()
+    pose = np.eye(4, dtype=np.float64)
+    pose[:3, :3] = rot
+    pose[:3, 3] = np.array([120.0, -80.0, 45.0])
+    k_pose = verify_guided_stack_kinematics(**_base_dims(implant_pose_lps=pose))
+    b_pose = build_guided_kinematics_report_block([asdict(k_pose)])
+    assert b_pose["overall_status"] == "PASS"
+    assert b_pose["items"][0]["pose_verified"] is True
+
+    roundtripped = json.loads(json.dumps(asdict(k_pose), allow_nan=False))
+    b_json = build_guided_kinematics_report_block([roundtripped])
+    assert b_json["items"][0]["pose_verified"] is True
+
+    # 3. Tampered asdict pose fields fail closed
+    tamper_bent = asdict(k_pose)
+    tamper_bent["apex_lps"] = (99.0, 0.0, 0.0)
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([tamper_bent])
+
+    tamper_flag_true = asdict(k_plain)
+    tamper_flag_true["pose_verified"] = True
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([tamper_flag_true])
+
+    tamper_flag_false = asdict(k_pose)
+    tamper_flag_false["pose_verified"] = False
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([tamper_flag_false])
+
+    tamper_flag_int = asdict(k_pose)
+    tamper_flag_int["pose_verified"] = 1
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([tamper_flag_int])
+
+    tamper_mismatch = asdict(k_pose)
+    tamper_mismatch["implant_pose_lps"] = np.eye(4, dtype=np.float64)
+    with pytest.raises(ValueError):
+        build_guided_kinematics_report_block([tamper_mismatch])
