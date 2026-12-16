@@ -521,11 +521,77 @@ def _dqc_prepare_mesh(raw_v: Any, raw_f: Any, label: str):
     }
 
 
-def _dqc_surface_samples(v_rel: np.ndarray, f_used: np.ndarray, ue: np.ndarray) -> np.ndarray:
-    """Vertices + face centroids + unique undirected edge midpoints (100% SE(3)-covariant)."""
+_DQC_MAX_EXTRA_SAMPLES: int = 12_000
+_DQC_MAX_SUBDIV_ORDER: int = 48
+
+
+def _dqc_surface_samples(
+    v_rel: np.ndarray,
+    f_used: np.ndarray,
+    ue: np.ndarray,
+    *,
+    target_step_mm: Optional[float] = None,
+) -> np.ndarray:
+    """Vertices + face centroids + unique undirected edge midpoints + adaptive coarse-triangle lattice.
+
+    100% SE(3)-covariant and corner-permutation symmetric. Triangles whose longest edge exceeds
+    ``target_step_mm`` receive a symmetric barycentric lattice (capped at ``_DQC_MAX_EXTRA_SAMPLES``)
+    so local notches/carvings on coarse faces cannot slip between vertices/midpoints.
+    """
     centroids = (v_rel[f_used[:, 0]] + v_rel[f_used[:, 1]] + v_rel[f_used[:, 2]]) / 3.0
     mids = 0.5 * (v_rel[ue[:, 0]] + v_rel[ue[:, 1]])
-    samples = np.vstack((v_rel, centroids, mids))
+    parts = [v_rel, centroids, mids]
+
+    if target_step_mm is not None and target_step_mm > 0.0:
+        p0, p1, p2 = v_rel[f_used[:, 0]], v_rel[f_used[:, 1]], v_rel[f_used[:, 2]]
+        l_max = np.maximum(
+            np.maximum(np.linalg.norm(p1 - p0, axis=1), np.linalg.norm(p2 - p1, axis=1)),
+            np.linalg.norm(p0 - p2, axis=1),
+        )
+        coarse_ids = np.flatnonzero(l_max > target_step_mm * (1.0 + 1e-9))
+        if 0 < len(coarse_ids) <= 15_000:
+            k_arr = np.ceil(l_max[coarse_ids] / target_step_mm - 1e-9).astype(np.int64)
+            k_arr = np.clip(k_arr, 3, _DQC_MAX_SUBDIV_ORDER)
+            pts_per = (k_arr + 1) * (k_arr + 2) // 2 - 3
+            tot_extra = int(pts_per.sum())
+            if tot_extra > _DQC_MAX_EXTRA_SAMPLES:
+                scale = math.sqrt(float(tot_extra) / float(_DQC_MAX_EXTRA_SAMPLES))
+                h_eff = target_step_mm * scale
+                k_arr = np.ceil(l_max[coarse_ids] / h_eff - 1e-9).astype(np.int64)
+                k_arr = np.clip(k_arr, 2, _DQC_MAX_SUBDIV_ORDER)
+                while True:
+                    pts_per = np.where(k_arr >= 3, (k_arr + 1) * (k_arr + 2) // 2 - 3, 0)
+                    if int(pts_per.sum()) <= _DQC_MAX_EXTRA_SAMPLES:
+                        break
+                    if not bool(np.any(k_arr > 2)):
+                        k_arr[:] = 2
+                        break
+                    k_arr = np.where(k_arr > 2, k_arr - 1, 2)
+            for k_val in np.unique(k_arr).tolist():
+                if k_val < 3:
+                    continue
+                g_ids = coarse_ids[k_arr == k_val]
+                ii = []
+                jj = []
+                for a_i in range(k_val + 1):
+                    for b_j in range(k_val + 1 - a_i):
+                        c_k = k_val - a_i - b_j
+                        if a_i == k_val or b_j == k_val or c_k == k_val:
+                            continue
+                        ii.append(a_i)
+                        jj.append(b_j)
+                w0 = np.asarray(ii, dtype=np.float64) / float(k_val)
+                w1 = np.asarray(jj, dtype=np.float64) / float(k_val)
+                w2 = 1.0 - w0 - w1
+                fc = f_used[g_ids]
+                pts_k = (
+                    v_rel[fc[:, 0]][:, None, :] * w0[None, :, None]
+                    + v_rel[fc[:, 1]][:, None, :] * w1[None, :, None]
+                    + v_rel[fc[:, 2]][:, None, :] * w2[None, :, None]
+                ).reshape(-1, 3)
+                parts.append(pts_k)
+
+    samples = np.vstack(parts)
     if not np.all(np.isfinite(samples)):
         raise MeshDecimateError("điểm lấy mẫu bề mặt không hữu hạn")
     return samples
@@ -594,6 +660,8 @@ def _dqc_exact_unsigned_distances(v: np.ndarray, f: np.ndarray, points: np.ndarr
         buckets.append((ids, b_cent, b_rad, b_lo, b_hi, b_rmax, b_tree))
 
     local_span = float(max(np.max(tri_hi - tri_lo), 1.0))
+    mesh_span = float(max(np.max(tri_hi.max(axis=0) - tri_lo.min(axis=0)), 1.0))
+    pad_eps = 1e-12 * max(1.0, mesh_span)
     zero_tol2 = (1e-14 * local_span) ** 2
 
     out = np.empty(n_pts, dtype=np.float64)
@@ -610,47 +678,50 @@ def _dqc_exact_unsigned_distances(v: np.ndarray, f: np.ndarray, points: np.ndarr
             t = nn[:, j]
             best2 = np.minimum(best2, _point_tri_dist2(p, a[t], b[t], c[t]))
 
-        # Pass 1b: tighten ub on coarse buckets ONLY for active points (best2 > zero_tol2)
+        # Pass 1b: tighten ub on coarse buckets FIRST (including <=128 big flat-cap buckets!)
         active = np.flatnonzero(best2 > zero_tol2)
         if len(active) > 0:
-            for ids, _b_cent, _b_rad, _b_lo, _b_hi, _b_rmax, b_tree in buckets:
-                if b_tree is None or len(ids) == nt:
+            for ids, b_cent, b_rad, b_lo, b_hi, _b_rmax, b_tree in buckets:
+                if b_tree is not None and len(ids) == nt:
                     continue
                 pa = p[active]
-                k_b = min(int(knn), len(ids))
-                _, b_nn = b_tree.query(pa, k=k_b)
-                b_nn = np.asarray(b_nn, dtype=np.int64).reshape(len(active), k_b)
-                b_best = best2[active]
-                for j in range(k_b):
-                    t = ids[b_nn[:, j]]
-                    b_best = np.minimum(b_best, _point_tri_dist2(pa, a[t], b[t], c[t]))
-                best2[active] = b_best
+                if b_tree is None:
+                    # Direct AABB-pruned check against <= 128 large triangles (e.g. flat caps!)
+                    ub_a = np.sqrt(best2[active])
+                    pad = ub_a[:, None, None] + pad_eps
+                    in_box = np.all(
+                        (pa[:, None, :] >= b_lo[None, :, :] - pad)
+                        & (pa[:, None, :] <= b_hi[None, :, :] + pad),
+                        axis=2,
+                    )
+                    if bool(np.any(in_box)):
+                        qi_loc, loc_j = np.nonzero(in_box)
+                        ti = ids[loc_j]
+                        d2 = _point_tri_dist2(pa[qi_loc], a[ti], b[ti], c[ti])
+                        np.minimum.at(best2, active[qi_loc], d2)
+                else:
+                    k_b = min(int(knn), len(ids))
+                    _, b_nn = b_tree.query(pa, k=k_b)
+                    b_nn = np.asarray(b_nn, dtype=np.int64).reshape(len(active), k_b)
+                    b_best = best2[active]
+                    for j in range(k_b):
+                        t = ids[b_nn[:, j]]
+                        b_best = np.minimum(b_best, _point_tri_dist2(pa, a[t], b[t], c[t]))
+                    best2[active] = b_best
                 active = np.flatnonzero(best2 > zero_tol2)
                 if len(active) == 0:
                     break
 
-        # Pass 2: exact ball-search / AABB verification ONLY for remaining active points
+        # Pass 2: exact ball-search verification ONLY for remaining active points on indexed buckets
         for ids, b_cent, b_rad, b_lo, b_hi, b_rmax, b_tree in buckets:
+            if b_tree is None:
+                continue  # Already exhaustively checked in Pass 1b!
             active = np.flatnonzero(best2 > zero_tol2)
             if len(active) == 0:
                 break
             pa = p[active]
             ub = np.sqrt(best2[active])
-            if b_tree is None:
-                # Direct vectorized AABB-pruned check against <= 128 triangles
-                pad = ub[:, None, None] + 1e-12
-                in_box = np.all(
-                    (pa[:, None, :] >= b_lo[None, :, :] - pad)
-                    & (pa[:, None, :] <= b_hi[None, :, :] + pad),
-                    axis=2,
-                )
-                if bool(np.any(in_box)):
-                    qi_loc, loc_j = np.nonzero(in_box)
-                    ti = ids[loc_j]
-                    d2 = _point_tri_dist2(pa[qi_loc], a[ti], b[ti], c[ti])
-                    np.minimum.at(best2, active[qi_loc], d2)
-                continue
-            cand = b_tree.query_ball_point(pa, r=ub + b_rmax + 1e-12, return_sorted=False)
+            cand = b_tree.query_ball_point(pa, r=ub + b_rmax + pad_eps, return_sorted=False)
             lens = np.fromiter((len(x) for x in cand), dtype=np.int64, count=len(active))
             tot = int(lens.sum())
             if tot == 0:
@@ -658,7 +729,7 @@ def _dqc_exact_unsigned_distances(v: np.ndarray, f: np.ndarray, points: np.ndarr
             qi_loc = np.repeat(np.arange(len(active), dtype=np.int64), lens)
             loc_j = np.concatenate([np.asarray(x, dtype=np.int64) for x in cand if len(x)])
             # Exact AABB + sphere prefilter before _point_tri_dist2
-            pad_q = ub[qi_loc, None] + 1e-12
+            pad_q = ub[qi_loc, None] + pad_eps
             keep = np.all(
                 (pa[qi_loc] >= b_lo[loc_j] - pad_q) & (pa[qi_loc] <= b_hi[loc_j] + pad_q),
                 axis=1,
@@ -697,18 +768,18 @@ def _dqc_expected_reasons(
         reasons.append("HAUSDORFF_EXCEEDED")
     if rms_mm > max_rms_mm:
         reasons.append("RMS_EXCEEDED")
+    has_bad_sign = (
+        orig_n_inverted_components > 0
+        or dec_n_inverted_components > 0
+        or (orig_volume_mm3 is not None and orig_volume_mm3 <= 0.0)
+        or (dec_volume_mm3 is not None and dec_volume_mm3 <= 0.0)
+    )
+    if has_bad_sign:
+        reasons.append("ORIENTATION_OR_VOLUME_SIGN_INVALID")
     if volume_drift_pct is None or orig_volume_mm3 is None or dec_volume_mm3 is None:
         reasons.append("VOLUME_DRIFT_UNVERIFIABLE")
-    else:
-        if (
-            orig_volume_mm3 <= 0.0
-            or dec_volume_mm3 <= 0.0
-            or orig_n_inverted_components > 0
-            or dec_n_inverted_components > 0
-        ):
-            reasons.append("ORIENTATION_OR_VOLUME_SIGN_INVALID")
-        if volume_drift_pct > max_volume_drift_pct:
-            reasons.append("VOLUME_DRIFT_EXCEEDED")
+    elif volume_drift_pct > max_volume_drift_pct:
+        reasons.append("VOLUME_DRIFT_EXCEEDED")
     if require_topology_preservation and not topology_preserved:
         reasons.append("TOPOLOGY_NOT_PRESERVED")
     return tuple(reasons)
@@ -764,7 +835,12 @@ class DecimationDeviationQC:
         if type(self) is not DecimationDeviationQC:
             raise MeshDecimateError("DecimationDeviationQC: không chấp nhận lớp con")
         inst_dict = object.__getattribute__(self, "__dict__")
-        if "validate" in inst_dict or set(inst_dict.keys()) != _DQC_DATACLASS_FIELDS:
+        if (
+            type(inst_dict) is not dict
+            or "validate" in inst_dict
+            or not all(type(k) is str for k in inst_dict.keys())
+            or set(inst_dict.keys()) != _DQC_DATACLASS_FIELDS
+        ):
             raise MeshDecimateError("DecimationDeviationQC: tập thuộc tính __dict__ không hợp lệ hoặc bị giả mạo")
 
         orig_nf = _dqc_int_scalar(self.orig_n_faces, "orig_n_faces", min_value=1, exact_int=True)
@@ -774,8 +850,20 @@ class DecimationDeviationQC:
         if not math.isclose(red_ratio, exp_red, rel_tol=1e-12, abs_tol=1e-12):
             raise MeshDecimateError("DecimationDeviationQC: face_reduction_ratio không khớp 1 - dec_n_faces/orig_n_faces")
 
-        _dqc_int_scalar(self.n_orig_samples, "n_orig_samples", min_value=orig_nf + 6, exact_int=True)
-        _dqc_int_scalar(self.n_dec_samples, "n_dec_samples", min_value=dec_nf + 6, exact_int=True)
+        _dqc_int_scalar(
+            self.n_orig_samples,
+            "n_orig_samples",
+            min_value=orig_nf + 6,
+            max_value=7 * orig_nf + _DQC_MAX_EXTRA_SAMPLES,
+            exact_int=True,
+        )
+        _dqc_int_scalar(
+            self.n_dec_samples,
+            "n_dec_samples",
+            min_value=dec_nf + 6,
+            max_value=7 * dec_nf + _DQC_MAX_EXTRA_SAMPLES,
+            exact_int=True,
+        )
 
         fwd_h = _dqc_real_scalar(self.forward_hausdorff_mm, "forward_hausdorff_mm", allow_zero=True, exact_float=True)
         bwd_h = _dqc_real_scalar(self.backward_hausdorff_mm, "backward_hausdorff_mm", allow_zero=True, exact_float=True)
@@ -792,18 +880,18 @@ class DecimationDeviationQC:
         if not math.isclose(rms, exp_rms, rel_tol=1e-9, abs_tol=1e-12):
             raise MeshDecimateError("DecimationDeviationQC: rms_mm không khớp sqrt((fwd_rms^2 + bwd_rms^2)/2)")
 
-        o_euler = _dqc_int_scalar(self.orig_euler, "orig_euler", min_value=-(1 << 60), max_value=(1 << 60), exact_int=True)
-        d_euler = _dqc_int_scalar(self.dec_euler, "dec_euler", min_value=-(1 << 60), max_value=(1 << 60), exact_int=True)
+        o_euler = _dqc_int_scalar(self.orig_euler, "orig_euler", min_value=-3 * orig_nf, max_value=4 * orig_nf, exact_int=True)
+        d_euler = _dqc_int_scalar(self.dec_euler, "dec_euler", min_value=-3 * dec_nf, max_value=4 * dec_nf, exact_int=True)
         o_comp = _dqc_int_scalar(self.orig_n_components, "orig_n_components", min_value=1, max_value=orig_nf, exact_int=True)
         d_comp = _dqc_int_scalar(self.dec_n_components, "dec_n_components", min_value=1, max_value=dec_nf, exact_int=True)
-        o_bnd = _dqc_int_scalar(self.orig_n_boundary_edges, "orig_n_boundary_edges", min_value=0, exact_int=True)
-        d_bnd = _dqc_int_scalar(self.dec_n_boundary_edges, "dec_n_boundary_edges", min_value=0, exact_int=True)
-        o_nme = _dqc_int_scalar(self.orig_n_non_manifold_edges, "orig_n_non_manifold_edges", min_value=0, exact_int=True)
-        d_nme = _dqc_int_scalar(self.dec_n_non_manifold_edges, "dec_n_non_manifold_edges", min_value=0, exact_int=True)
-        o_nmv = _dqc_int_scalar(self.orig_n_non_manifold_vertices, "orig_n_non_manifold_vertices", min_value=0, exact_int=True)
-        d_nmv = _dqc_int_scalar(self.dec_n_non_manifold_vertices, "dec_n_non_manifold_vertices", min_value=0, exact_int=True)
-        o_inc = _dqc_int_scalar(self.orig_n_inconsistent_edges, "orig_n_inconsistent_edges", min_value=0, exact_int=True)
-        d_inc = _dqc_int_scalar(self.dec_n_inconsistent_edges, "dec_n_inconsistent_edges", min_value=0, exact_int=True)
+        o_bnd = _dqc_int_scalar(self.orig_n_boundary_edges, "orig_n_boundary_edges", min_value=0, max_value=3 * orig_nf, exact_int=True)
+        d_bnd = _dqc_int_scalar(self.dec_n_boundary_edges, "dec_n_boundary_edges", min_value=0, max_value=3 * dec_nf, exact_int=True)
+        o_nme = _dqc_int_scalar(self.orig_n_non_manifold_edges, "orig_n_non_manifold_edges", min_value=0, max_value=3 * orig_nf, exact_int=True)
+        d_nme = _dqc_int_scalar(self.dec_n_non_manifold_edges, "dec_n_non_manifold_edges", min_value=0, max_value=3 * dec_nf, exact_int=True)
+        o_nmv = _dqc_int_scalar(self.orig_n_non_manifold_vertices, "orig_n_non_manifold_vertices", min_value=0, max_value=3 * orig_nf, exact_int=True)
+        d_nmv = _dqc_int_scalar(self.dec_n_non_manifold_vertices, "dec_n_non_manifold_vertices", min_value=0, max_value=3 * dec_nf, exact_int=True)
+        o_inc = _dqc_int_scalar(self.orig_n_inconsistent_edges, "orig_n_inconsistent_edges", min_value=0, max_value=3 * orig_nf, exact_int=True)
+        d_inc = _dqc_int_scalar(self.dec_n_inconsistent_edges, "dec_n_inconsistent_edges", min_value=0, max_value=3 * dec_nf, exact_int=True)
 
         o_closed = _dqc_bool_scalar(self.orig_is_closed_manifold, "orig_is_closed_manifold", exact_bool=True)
         d_closed = _dqc_bool_scalar(self.dec_is_closed_manifold, "dec_is_closed_manifold", exact_bool=True)
@@ -811,6 +899,10 @@ class DecimationDeviationQC:
         exp_d_closed = (d_bnd == 0) and (d_nme == 0) and (d_nmv == 0) and (d_inc == 0)
         if o_closed is not exp_o_closed or d_closed is not exp_d_closed:
             raise MeshDecimateError("DecimationDeviationQC: cờ is_closed_manifold mâu thuẫn với đếm topology")
+        if o_closed and orig_nf < 4 * o_comp:
+            raise MeshDecimateError("DecimationDeviationQC: orig kín đa tạp phải có orig_n_faces >= 4*orig_n_components")
+        if d_closed and dec_nf < 4 * d_comp:
+            raise MeshDecimateError("DecimationDeviationQC: dec kín đa tạp phải có dec_n_faces >= 4*dec_n_components")
 
         o_inv = _dqc_int_scalar(self.orig_n_inverted_components, "orig_n_inverted_components", min_value=0, max_value=o_comp, exact_int=True)
         d_inv = _dqc_int_scalar(self.dec_n_inverted_components, "dec_n_inverted_components", min_value=0, max_value=d_comp, exact_int=True)
@@ -823,6 +915,8 @@ class DecimationDeviationQC:
             o_vol: Optional[float] = _dqc_real_scalar(self.orig_volume_mm3, "orig_volume_mm3", allow_zero=True, allow_negative=True, exact_float=True)
             if o_vol <= 0.0 and o_inv == 0:
                 raise MeshDecimateError("DecimationDeviationQC: orig_volume_mm3 <= 0 nhưng orig_n_inverted_components == 0")
+            if o_inv == o_comp and o_vol > 0.0:
+                raise MeshDecimateError("DecimationDeviationQC: mọi thành phần orig đều âm nhưng orig_volume_mm3 > 0")
         else:
             if self.orig_volume_mm3 is not None:
                 raise MeshDecimateError("DecimationDeviationQC: orig không kín đa tạp phải có orig_volume_mm3=None")
@@ -832,6 +926,8 @@ class DecimationDeviationQC:
             d_vol: Optional[float] = _dqc_real_scalar(self.dec_volume_mm3, "dec_volume_mm3", allow_zero=True, allow_negative=True, exact_float=True)
             if d_vol <= 0.0 and d_inv == 0:
                 raise MeshDecimateError("DecimationDeviationQC: dec_volume_mm3 <= 0 nhưng dec_n_inverted_components == 0")
+            if d_inv == d_comp and d_vol > 0.0:
+                raise MeshDecimateError("DecimationDeviationQC: mọi thành phần dec đều âm nhưng dec_volume_mm3 > 0")
         else:
             if self.dec_volume_mm3 is not None:
                 raise MeshDecimateError("DecimationDeviationQC: dec không kín đa tạp phải có dec_volume_mm3=None")
@@ -910,9 +1006,10 @@ def evaluate_decimation_geometric_fidelity(
 ) -> DecimationDeviationQC:
     """Evaluate exact bidirectional surface-to-surface decimation fidelity & topology preservation.
 
-    Samples vertices + face centroids + unique edge midpoints on BOTH surfaces and evaluates exact
-    closest point-to-triangle distance via ivn.mesh_offset.unsigned_distance_to_mesh in a shared
-    two-pass centroid-shifted frame (SE(3) 1000 mm invariant < 1e-11). Zero hardcoded clinical defaults.
+    Samples vertices + face centroids + unique edge midpoints (+ adaptive barycentric lattice on
+    coarse triangles exceeding ``max_hausdorff_mm``) on BOTH surfaces and evaluates exact closest
+    point-to-triangle distance via radius-stratified cKDTree + ivn.mesh_offset._point_tri_dist2 in
+    a shared two-pass centroid-shifted frame (SE(3) 1000 mm invariant < 1e-11). Zero hardcoded defaults.
     """
     max_h_thr = _dqc_real_scalar(max_hausdorff_mm, "max_hausdorff_mm")
     max_r_thr = _dqc_real_scalar(max_rms_mm, "max_rms_mm")
@@ -931,8 +1028,8 @@ def evaluate_decimation_geometric_fidelity(
     if not (np.all(np.isfinite(ov_rel)) and np.all(np.isfinite(dv_rel))):
         raise MeshDecimateError("tọa độ sau dịch tâm chung không hữu hạn")
 
-    orig_samples = _dqc_surface_samples(ov_rel, orig["f_used"], orig["ue"])
-    dec_samples = _dqc_surface_samples(dv_rel, dec["f_used"], dec["ue"])
+    orig_samples = _dqc_surface_samples(ov_rel, orig["f_used"], orig["ue"], target_step_mm=max_h_thr)
+    dec_samples = _dqc_surface_samples(dv_rel, dec["f_used"], dec["ue"], target_step_mm=max_h_thr)
 
     try:
         d_fwd = _dqc_exact_unsigned_distances(dv_rel, dec["f_used"], orig_samples)

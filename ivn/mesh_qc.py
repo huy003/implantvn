@@ -543,15 +543,31 @@ _PQC_PHI_EMAIL_RE = _re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
 )
 _PQC_PHI_SUBSTR_RE = _re.compile(
-    r"(?:patientname|patientbirthdate|patientid|birthdate|benhnhan|ngaysinh|hovaten"
-    r"|hounsfield|misch|lekholm|zarb)",
+    r"(?:"
+    r"patient(?:[\s_.\-]*(?:name|birth[\s_.\-]*date|id|birth))?"
+    r"|other[\s_.\-]*patient"
+    r"|birth[\s_.\-]*date"
+    r"|benh[\s_.\-]*nhan"
+    r"|ngay[\s_.\-]*sinh"
+    r"|ho[\s_.\-]*va[\s_.\-]*ten"
+    r"|(?:^|[\W_])ho[\s_.\-]+ten"
+    r"|hovaten|hoten"
+    r"|hounsfield|misch|lekholm|zarb"
+    r")",
     _re.IGNORECASE,
+)
+_PQC_PHI_PREFIXED_CODE_RE = _re.compile(
+    r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s\"'\]\)]|$)"
+    r"|(?i:(?:dob|mrn|cccd|cmnd|sdt|ssn)(?=[:=]))"
+    r"|[A-Z]{2,}BN(?=[:=])"
 )
 _PQC_PHI_SEP_UNIT_RE = _re.compile(
-    r"(?:^|[\W_])(?:h[._\-\s]+u|g[._\-\s]+v|gr[ae]y[\s_.\-]*values?)(?:$|[\W_])",
-    _re.IGNORECASE,
+    r"(?i:(?:^|[\W_])(?:h[._\-\s]+u|g[._\-\s]+v|gr[ae]y[\s_.\-]*values?)(?:$|[\W_]))"
+    r"|(?i:h\.u\.|g\.v\.)"
+    r"|(?:H[._\-\s]+U|G[._\-\s]+V)(?:$|[\W_]|\d)"
+    r"|(?:HU|GV)(?=\d|[:=]|$)"
 )
-_PQC_F06_D_GRADE_RE = _re.compile(r"(?:^|[\W_])d[\s_.\-]?[1-4](?:$|[\W_])", _re.IGNORECASE)
+_PQC_F06_D_GRADE_RE = _re.compile(r"(?:^|[\W_])d[\s_.\-]*[1-4](?:$|[\W_])", _re.IGNORECASE)
 _PQC_FORBIDDEN_TOKENS = frozenset(
     {
         "patient",
@@ -602,9 +618,12 @@ def _pqc_validate_part_id(value: _Any, name: str = "part_id") -> _Optional[str]:
     alnum = _re.sub(r"(\d)([A-Za-z])", r"\1 \2", alnum)
     if (
         _PQC_PHI_SUBSTR_RE.search(value)
+        or _PQC_PHI_SUBSTR_RE.search(camel)
+        or _PQC_PHI_PREFIXED_CODE_RE.search(value)
         or _PQC_PHI_SEP_UNIT_RE.search(value)
         or _PQC_PHI_SEP_UNIT_RE.search(camel)
         or _PQC_PHI_SEP_UNIT_RE.search(alnum)
+        or _PQC_F06_D_GRADE_RE.search(value)
         or _PQC_F06_D_GRADE_RE.search(camel)
     ):
         raise MeshError(f"{name}: từ chối nhãn nghi là PHI hoặc mật độ xương F06; không lặp lại giá trị")
@@ -870,6 +889,70 @@ def _pqc_winding_number(point: np.ndarray, v: np.ndarray, f: np.ndarray) -> floa
     return _pqc_safe_fsum(omega, "solid_angle") / (4.0 * _math.pi)
 
 
+def _pqc_all_centroids_strictly_inside(
+    f_cents: np.ndarray,
+    v_used: np.ndarray,
+    f_outer: np.ndarray,
+    c_outer: np.ndarray,
+    r_outer: float,
+) -> bool:
+    """Strictly SE(3)- and face-order-invariant nesting test: True iff ALL face centroids lie inside f_outer.
+
+    Uses exact Euclidean circumsphere necessary condition (every interior point lies in conv(f_outer)
+    <= B(c_outer, r_outer)) followed by batched Van Oosterom-Strackee solid-angle winding over ALL
+    face centroids (short-circuiting only when a face centroid is provably outside: |W| <= 0.5).
+    """
+    if len(f_cents) == 0:
+        return False
+    # Exact SE(3)-invariant necessary condition: all centroids must lie inside outer's enclosing ball
+    max_d = float(np.max(np.linalg.norm(f_cents - c_outer, axis=1)))
+    if max_d > r_outer + 1e-9:
+        return False
+    v0 = v_used[f_outer[:, 0]]
+    v1 = v_used[f_outer[:, 1]]
+    v2 = v_used[f_outer[:, 2]]
+    n_pts = len(f_cents)
+    m_tri = len(f_outer)
+    # Test single centroid first for fast rejection on torus-hole / U-pocket / overlapping shells
+    if abs(_pqc_winding_number(f_cents[0], v_used, f_outer)) <= 0.5:
+        return False
+    if n_pts == 1:
+        return True
+    # Vectorized batched solid-angle evaluation over ALL remaining face centroids
+    batch = max(1, min(n_pts - 1, 65_536 // max(m_tri, 1)))
+    inv_4pi = 1.0 / (4.0 * _math.pi)
+    for s0 in range(1, n_pts, batch):
+        pts = f_cents[s0 : s0 + batch]
+        with np.errstate(over="ignore", invalid="ignore"):
+            a = v0[None, :, :] - pts[:, None, :]
+            b = v1[None, :, :] - pts[:, None, :]
+            c = v2[None, :, :] - pts[:, None, :]
+            la = np.linalg.norm(a, axis=2)
+            lb = np.linalg.norm(b, axis=2)
+            lc = np.linalg.norm(c, axis=2)
+            on_vert = np.any((la == 0.0) | (lb == 0.0) | (lc == 0.0), axis=1)
+            if bool(np.any(on_vert)):
+                return False
+            a_u = a / la[:, :, None]
+            b_u = b / lb[:, :, None]
+            c_u = c / lc[:, :, None]
+            num = np.einsum("bij,bij->bi", a_u, np.cross(b_u, c_u))
+            denom = (
+                1.0
+                + np.einsum("bij,bij->bi", a_u, b_u)
+                + np.einsum("bij,bij->bi", b_u, c_u)
+                + np.einsum("bij,bij->bi", c_u, a_u)
+            )
+            omega = 2.0 * np.arctan2(num, denom)
+        if not np.all(np.isfinite(omega)):
+            raise MeshError("số quấn góc khối không hữu hạn")
+        for row in omega:
+            w = _pqc_safe_fsum(row, "solid_angle") * inv_4pi
+            if abs(w) <= 0.5:
+                return False
+    return True
+
+
 def _pqc_count_nested_shell_pairs(
     v_used: np.ndarray,
     closed_comp_faces: _List[np.ndarray],
@@ -879,19 +962,14 @@ def _pqc_count_nested_shell_pairs(
         return 0
     centers: _List[np.ndarray] = []
     radii: _List[float] = []
-    sample_pts: _List[_List[np.ndarray]] = []
+    all_f_cents: _List[np.ndarray] = []
     for fc in closed_comp_faces:
         pts_c = v_used[np.unique(fc)]
         cent = _pqc_two_pass_centroid(pts_c)
         rad = float(np.max(np.linalg.norm(pts_c - cent, axis=1)))
         centers.append(cent)
         radii.append(rad)
-        f_cent = (v_used[fc[:, 0]] + v_used[fc[:, 1]] + v_used[fc[:, 2]]) / 3.0
-        # Deterministic SE(3)-invariant representative face centroids (min, mid, max distance from comp centroid)
-        d_c = np.linalg.norm(f_cent - cent, axis=1)
-        order = np.argsort(d_c, kind="stable")
-        idxs = sorted({int(order[0]), int(order[len(order) // 2]), int(order[-1])})
-        sample_pts.append([f_cent[idx] for idx in idxs])
+        all_f_cents.append((v_used[fc[:, 0]] + v_used[fc[:, 1]] + v_used[fc[:, 2]]) / 3.0)
 
     n_nested = 0
     for i in range(m):
@@ -899,16 +977,11 @@ def _pqc_count_nested_shell_pairs(
             dist_ij = float(np.linalg.norm(centers[i] - centers[j]))
             if dist_ij > radii[i] + radii[j] + 1e-9:
                 continue
-            nested = False
-            for pt in sample_pts[i]:
-                if abs(_pqc_winding_number(pt, v_used, closed_comp_faces[j])) > 0.5:
-                    nested = True
-                    break
-            if not nested:
-                for pt in sample_pts[j]:
-                    if abs(_pqc_winding_number(pt, v_used, closed_comp_faces[i])) > 0.5:
-                        nested = True
-                        break
+            nested = _pqc_all_centroids_strictly_inside(
+                all_f_cents[i], v_used, closed_comp_faces[j], centers[j], radii[j]
+            ) or _pqc_all_centroids_strictly_inside(
+                all_f_cents[j], v_used, closed_comp_faces[i], centers[i], radii[i]
+            )
             if nested:
                 n_nested += 1
     return n_nested
@@ -1003,14 +1076,19 @@ class GuidePrintabilityMeshQC:
         if type(self) is not GuidePrintabilityMeshQC:
             raise MeshError("GuidePrintabilityMeshQC: không chấp nhận lớp con")
         inst_dict = object.__getattribute__(self, "__dict__")
-        if "validate" in inst_dict or set(inst_dict.keys()) != _PQC_DATACLASS_FIELDS:
+        if (
+            type(inst_dict) is not dict
+            or "validate" in inst_dict
+            or not all(type(k) is str for k in inst_dict.keys())
+            or set(inst_dict.keys()) != _PQC_DATACLASS_FIELDS
+        ):
             raise MeshError("GuidePrintabilityMeshQC: tập thuộc tính __dict__ không hợp lệ hoặc bị giả mạo")
 
         _pqc_validate_part_id(self.part_id, "part_id")
         n_v = _pqc_int_scalar(self.n_vertices, "n_vertices", min_value=3, exact_int=True)
-        n_ref = _pqc_int_scalar(self.n_referenced_vertices, "n_referenced_vertices", min_value=3, max_value=n_v, exact_int=True)
         n_f = _pqc_int_scalar(self.n_faces, "n_faces", min_value=1, exact_int=True)
-        n_e = _pqc_int_scalar(self.n_edges, "n_edges", min_value=3, exact_int=True)
+        n_ref = _pqc_int_scalar(self.n_referenced_vertices, "n_referenced_vertices", min_value=3, max_value=min(n_v, 3 * n_f), exact_int=True)
+        n_e = _pqc_int_scalar(self.n_edges, "n_edges", min_value=3, max_value=3 * n_f, exact_int=True)
         n_bnd = _pqc_int_scalar(self.n_boundary_edges, "n_boundary_edges", min_value=0, max_value=n_e, exact_int=True)
         n_nm_e = _pqc_int_scalar(self.n_non_manifold_edges, "n_non_manifold_edges", min_value=0, max_value=n_e, exact_int=True)
         n_nm_v = _pqc_int_scalar(self.n_non_manifold_vertices, "n_non_manifold_vertices", min_value=0, max_value=n_ref, exact_int=True)
@@ -1026,6 +1104,9 @@ class GuidePrintabilityMeshQC:
         exp_cm = exp_wt and (n_inc == 0) and (n_nm_v == 0)
         if wt is not exp_wt or cm is not exp_cm:
             raise MeshError("GuidePrintabilityMeshQC: cờ is_watertight / is_closed_manifold mâu thuẫn với đếm cạnh/đỉnh")
+        if wt:
+            if n_f < 4 or n_ref < 4 or n_f < 4 * n_comp or 2 * n_e != 3 * n_f:
+                raise MeshError("GuidePrintabilityMeshQC: lưới kín tam giác vi phạm điều kiện 2*E == 3*F và F >= 4*n_components")
 
         chk_si = _pqc_bool_scalar(self.check_self_intersections, "check_self_intersections", exact_bool=True)
         max_pairs = n_f * (n_f - 1) // 2
@@ -1063,9 +1144,13 @@ class GuidePrintabilityMeshQC:
                 raise MeshError("GuidePrintabilityMeshQC: volume_mm3 không khớp tổng component_signed_volumes_mm3")
             if n_inv == 0 and vol <= 0.0:
                 raise MeshError("GuidePrintabilityMeshQC: không có thành phần âm nhưng volume_mm3 <= 0")
-            if vol != 0.0 and (n_si is None or n_si == 0):
-                # Isoperimetric inequality: 36 * pi * V^2 <= A^3 * (1 + 1e-6) (overflow-safe log form)
-                lhs = _math.log(36.0 * _math.pi) + 2.0 * _math.log(abs(vol))
+            if n_inv == n_comp and vol > 0.0:
+                raise MeshError("GuidePrintabilityMeshQC: mọi thành phần đều âm nhưng volume_mm3 > 0")
+            vol_abs_sum = _math.fsum(abs(v_c) for v_c in comp_vols)
+            vol_iso = max(abs(vol), vol_abs_sum)
+            if vol_iso > 0.0:
+                # Unconditional isoperimetric inequality for all closed oriented surfaces: 36*pi*V^2 <= A^3*(1+1e-6)
+                lhs = _math.log(36.0 * _math.pi) + 2.0 * _math.log(vol_iso)
                 rhs = 3.0 * _math.log(area) + _math.log(1.0 + 1e-6)
                 if lhs > rhs:
                     raise MeshError("GuidePrintabilityMeshQC: vi phạm bất đẳng thức đẳng chu 36*pi*V^2 <= A^3*(1+1e-6)")

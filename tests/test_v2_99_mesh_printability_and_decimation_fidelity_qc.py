@@ -716,7 +716,7 @@ def test_21_open_mesh_pair_in_decimation_qc_fails_closed_on_volume() -> None:
         v, f_open, v, f_open, max_hausdorff_mm=0.1, max_rms_mm=0.1, max_volume_drift_pct=1.0
     )
     assert qc.status == "FAIL"
-    assert qc.hausdorff_mm == 0.0 and qc.rms_mm == 0.0
+    assert qc.hausdorff_mm < 1e-13 and qc.rms_mm < 1e-13
     assert qc.topology_preserved is True
     assert qc.volume_drift_pct is None
     assert qc.failure_reasons == ("VOLUME_DRIFT_UNVERIFIABLE",)
@@ -1348,3 +1348,312 @@ def test_35_mixed_open_inverted_concentric_large_coords_and_independent_reverify
     finally:
         GuidePrintabilityMeshQC.validate = orig_pv  # type: ignore[assignment]
         DecimationDeviationQC.validate = orig_dv  # type: ignore[assignment]
+
+
+# =============================================================================
+# 9. R2 Audit-Closure Regressions (AUDIT-V299: P1-1, P1-2, P2-1, P2-2, P3-1, P3-2)
+# =============================================================================
+
+
+def _extrude_2d_polygon_prism(
+    poly_xy: list[Tuple[float, float]],
+    z0: float = 0.0,
+    z1: float = 0.2,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward watertight prism extruded from a simple CCW 2D polygon in [z0, z1]."""
+    from ivn.ios_close import triangulate_polygon
+
+    xy = np.asarray(poly_xy, dtype=np.float64)
+    n = len(xy)
+    tris_2d = triangulate_polygon(xy)
+    v_bot = np.column_stack([xy, np.full(n, z0, dtype=np.float64)])
+    v_top = np.column_stack([xy, np.full(n, z1, dtype=np.float64)])
+    v = np.vstack((v_bot, v_top))
+    faces = []
+    # Top cap (+z outward: CCW)
+    for a, b, c in tris_2d:
+        faces.append([int(a) + n, int(b) + n, int(c) + n])
+    # Bottom cap (-z outward: CW)
+    for a, b, c in tris_2d:
+        faces.append([int(a), int(c), int(b)])
+    # Side quads (outward normal to right of CCW edge a->b)
+    for i in range(n):
+        j = (i + 1) % n
+        faces.append([i, j, j + n])
+        faces.append([i, j + n, i + n])
+    f = np.asarray(faces, dtype=np.int64)
+    return v, f
+
+
+def test_36_r2_p1_1_overlapping_and_nested_shells_se3_invariant_20_seeds() -> None:
+    """AUDIT-V299 P1-1: overlapping cubes, poking cube, nested cubes & U-pocket stay 100% SE(3) invariant."""
+    # (a) Overlapping cubes [0,10]^3 & [7,17]x[0,10]^2 across 20 random SE(3) 1000 mm seeds
+    v1, f1 = _box_mesh(10.0, 10.0, 10.0, origin=(0.0, 0.0, 0.0))
+    v2, f2 = _box_mesh(10.0, 10.0, 10.0, origin=(7.0, 0.0, 0.0))
+    v_ov, f_ov = _merge_meshes(v1, f1, v2, f2)
+    for seed in range(1, 21):
+        rot, t = _se3_transform(seed, t_norm=1000.0)
+        vt = v_ov @ rot.T + t
+        qc_no_si = evaluate_guide_printability_mesh_qc(
+            vt, f_ov, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, check_self_intersections=False
+        )
+        assert qc_no_si.n_nested_shell_pairs == 0 and qc_no_si.status == "PASS"
+        qc_si = evaluate_guide_printability_mesh_qc(
+            vt, f_ov, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, check_self_intersections=True
+        )
+        assert qc_si.n_nested_shell_pairs == 0
+        assert qc_si.failure_reasons == ("SELF_INTERSECTIONS_EXCEEDED",)
+
+    # (b) Small cube inside outer circumsphere yet poking out x=10 face -> 0 nested across 10 seeds
+    vp, fp = _box_mesh(4.0, 2.0, 2.0, origin=(8.0, 4.0, 4.0))
+    v_pk, f_pk = _merge_meshes(v1, f1, vp, fp)
+    for seed in range(21, 31):
+        rot, t = _se3_transform(seed, t_norm=1000.0)
+        qc_pk = evaluate_guide_printability_mesh_qc(
+            v_pk @ rot.T + t, f_pk, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, check_self_intersections=False
+        )
+        assert qc_pk.n_nested_shell_pairs == 0
+
+    # (c) Strictly nested cube [3,7]^3 inside [0,10]^3 -> 1 nested across 20 seeds
+    vin, fin = _box_mesh(4.0, 4.0, 4.0, origin=(3.0, 3.0, 3.0))
+    v_ns, f_ns = _merge_meshes(v1, f1, vin, fin)
+    for seed in range(31, 51):
+        rot, t = _se3_transform(seed, t_norm=1000.0)
+        qc_ns = evaluate_guide_printability_mesh_qc(
+            v_ns @ rot.T + t, f_ns, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0
+        )
+        assert qc_ns.n_nested_shell_pairs == 1
+        assert qc_ns.failure_reasons == ("NESTED_CLOSED_SHELLS",)
+
+    # (d) Concave U-shell + pocket box placed inside U cavity (NOT inside solid) -> 0 nested, PASS!
+    u_poly = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (9.0, 10.0), (9.0, 3.0), (3.0, 3.0), (3.0, 10.0), (0.0, 10.0)]
+    vu, fu = _extrude_2d_polygon_prism(u_poly, z0=0.0, z1=6.0)
+    vbox, fbox = _box_mesh(4.0, 4.0, 4.0, origin=(4.0, 4.0, 1.0))
+    v_up, f_up = _merge_meshes(vu, fu, vbox, fbox)
+    qc_up = evaluate_guide_printability_mesh_qc(
+        v_up, f_up, min_edge_length_mm=0.5, max_aspect_ratio=20.0, min_wall_volume_mm3=100.0
+    )
+    assert qc_up.n_nested_shell_pairs == 0 and qc_up.status == "PASS"
+
+
+_R2_P1_2_AUDIT_PAYLOADS = [
+    ("Birth_Date=20000101", "20000101"),
+    ("Benh_Nhan_NguyenVanA", "NguyenVanA"),
+    ("Ho_Va_Ten_TranVanB", "TranVanB"),
+    ("Ngay_Sinh:1985-04-12", "1985-04-12"),
+    ("SITEDOB=20000101", "20000101"),
+    ("SITEMRN88991", "88991"),
+    ("SITECCCD079090", "079090"),
+    ("D__2", "D__2"),
+    ("D - 2", "D - 2"),
+    ("D. 2", "D. 2"),
+    ("SITEH.U.", "SITEH.U."),
+    ("Other_Patient_ID", "Other_Patient"),
+    ("Ho_Ten_LeVanC", "LeVanC"),
+    ("SITEHU850", "850"),
+    ("SITEGV500", "500"),
+    ("SITEG.V.", "SITEG.V."),
+]
+
+
+@pytest.mark.parametrize(("payload", "secret"), _R2_P1_2_AUDIT_PAYLOADS)
+def test_37_r2_p1_2_all_11_audit_phi_f06_bypasses_blocked_zero_echo(payload: str, secret: str) -> None:
+    """AUDIT-V299 P1-2: all 11 audit bypasses + sibling variants rejected with 0 echo in both layers."""
+    v, f = _box_mesh(10.0, 10.0, 10.0)
+    with pytest.raises(MeshError) as exc1:
+        evaluate_guide_printability_mesh_qc(
+            v, f, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, part_id=payload
+        )
+    assert payload not in str(exc1.value) and secret not in str(exc1.value)
+    with pytest.raises(MeshPrintQCError) as exc2:
+        print_and_decimation_qc_summary(part_id=payload)
+    assert payload not in str(exc2.value) and secret not in str(exc2.value)
+
+    # Confirm clean IDs stay accepted
+    for ok_id in ("guide_lower_36", "IMP-46", "tooth_16", "SITE_LOWER_36"):
+        qc_ok = evaluate_guide_printability_mesh_qc(
+            v, f, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=100.0, part_id=ok_id
+        )
+        assert qc_ok.status == "PASS" and qc_ok.part_id == ok_id
+
+
+def test_38_r2_p2_1_unconditional_isoperimetric_and_closed_triangulated_incidence() -> None:
+    """AUDIT-V299 P2-1: unconditional isoperimetric (even with n_si>0 & sum(|v_c|)) + 2*E==3*F & F>=4."""
+    v, f = _box_mesh(10.0, 10.0, 10.0)
+    good = evaluate_guide_printability_mesh_qc(
+        v, f, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=500.0
+    )
+    # (a) V=1e50, A=1.0 with n_self_intersections=1, max_self_intersections=1 MUST fail validate()!
+    bad_si_iso = dict(good.__dict__)
+    bad_si_iso["n_self_intersections"] = 1
+    bad_si_iso["max_self_intersections"] = 1
+    bad_si_iso["volume_mm3"] = 1e50
+    bad_si_iso["component_signed_volumes_mm3"] = (1e50,)
+    bad_si_iso["surface_area_mm2"] = 1.0
+    with pytest.raises(MeshError):
+        GuidePrintabilityMeshQC(**bad_si_iso)
+
+    # (b) Forged canceling components (+1e6, -1e6), vol=0, A=1.0 -> sum(|v_c|) violates isoperimetric!
+    bad_cancel = dict(good.__dict__)
+    bad_cancel["n_components"] = 2
+    bad_cancel["component_signed_volumes_mm3"] = (1e6, -1e6)
+    bad_cancel["n_inverted_components"] = 1
+    bad_cancel["volume_mm3"] = 0.0
+    bad_cancel["surface_area_mm2"] = 1.0
+    bad_cancel["status"] = "FAIL"
+    bad_cancel["passed"] = False
+    bad_cancel["failure_reasons"] = ("INVERTED_COMPONENT_VOLUME", "MIN_WALL_VOLUME_BELOW_THRESHOLD")
+    with pytest.raises(MeshError):
+        GuidePrintabilityMeshQC(**bad_cancel)
+
+    # (c) Forged 1-face watertight (F=1, E=3, V=3, euler=1) -> REJECTED!
+    bad_1f = dict(good.__dict__)
+    bad_1f["n_vertices"] = 3
+    bad_1f["n_referenced_vertices"] = 3
+    bad_1f["n_faces"] = 1
+    bad_1f["n_edges"] = 3
+    bad_1f["euler_characteristic"] = 1
+    with pytest.raises(MeshError):
+        GuidePrintabilityMeshQC(**bad_1f)
+
+    # (d) Forged F=12, E=100, V=90, euler=2 -> REJECTED!
+    bad_inc = dict(good.__dict__)
+    bad_inc["n_vertices"] = 90
+    bad_inc["n_referenced_vertices"] = 90
+    bad_inc["n_faces"] = 12
+    bad_inc["n_edges"] = 100
+    bad_inc["euler_characteristic"] = 2
+    with pytest.raises(MeshError):
+        GuidePrintabilityMeshQC(**bad_inc)
+
+    # (e) Independent check in ios_close_step even with monkeypatched validate
+    orig_v = GuidePrintabilityMeshQC.validate
+    try:
+        GuidePrintabilityMeshQC.validate = lambda self: None  # type: ignore[assignment]
+        tampered = GuidePrintabilityMeshQC(**bad_si_iso)
+        with pytest.raises(MeshPrintQCError):
+            print_and_decimation_qc_summary(printability_qc=tampered)
+        tampered2 = GuidePrintabilityMeshQC(**bad_inc)
+        with pytest.raises(MeshPrintQCError):
+            print_and_decimation_qc_summary(printability_qc=tampered2)
+    finally:
+        GuidePrintabilityMeshQC.validate = orig_v  # type: ignore[assignment]
+
+
+def test_39_r2_p2_2_evilstr_dict_keys_rejected() -> None:
+    """AUDIT-V299 P2-2: EvilStr keys in __dict__ rejected by validate() and summary."""
+    v, f = _box_mesh(10.0, 10.0, 10.0)
+    p_qc = evaluate_guide_printability_mesh_qc(
+        v, f, min_edge_length_mm=1.0, max_aspect_ratio=5.0, min_wall_volume_mm3=500.0
+    )
+    d_qc = evaluate_decimation_geometric_fidelity(
+        v, f, v, f, max_hausdorff_mm=0.5, max_rms_mm=0.2, max_volume_drift_pct=1.0
+    )
+    # Replace plain "status" key with EvilStr("status") inside __dict__
+    p_dict = object.__getattribute__(p_qc, "__dict__")
+    p_status = p_dict.pop("status")
+    p_dict[EvilStr("status")] = p_status
+    with pytest.raises(MeshError):
+        GuidePrintabilityMeshQC.validate(p_qc)
+    with pytest.raises(MeshPrintQCError):
+        print_and_decimation_qc_summary(printability_qc=p_qc)
+
+    d_dict = object.__getattribute__(d_qc, "__dict__")
+    d_status = d_dict.pop("status")
+    d_dict[EvilStr("status")] = d_status
+    with pytest.raises(MeshDecimateError):
+        DecimationDeviationQC.validate(d_qc)
+    with pytest.raises(MeshPrintQCError):
+        print_and_decimation_qc_summary(decimation_qc=d_qc)
+
+
+def test_40_r2_p3_1_coarse_thin_slab_6x4_side_notch_caught() -> None:
+    """AUDIT-V299 P3-1: 6x4 mm side notch carved into coarse 100x100x0.2 mm slab caught (haus >= 1.5 mm -> FAIL)."""
+    v_slab, f_slab = _box_mesh(100.0, 100.0, 0.2, origin=(0.0, 0.0, 0.0))
+    # Carve a 6x4 mm through-notch along y=0 edge: x in [47, 53], y in [0, 4]
+    notched_poly = [
+        (0.0, 0.0),
+        (47.0, 0.0),
+        (47.0, 4.0),
+        (53.0, 4.0),
+        (53.0, 0.0),
+        (100.0, 0.0),
+        (100.0, 100.0),
+        (0.0, 100.0),
+    ]
+    v_notch, f_notch = _extrude_2d_polygon_prism(notched_poly, z0=0.0, z1=0.2)
+
+    qc = evaluate_decimation_geometric_fidelity(
+        v_slab,
+        f_slab,
+        v_notch,
+        f_notch,
+        max_hausdorff_mm=0.5,
+        max_rms_mm=0.5,
+        max_volume_drift_pct=1.0,
+    )
+    assert qc.status == "FAIL"
+    assert 2.0 <= qc.hausdorff_mm <= 3.0001
+    assert "HAUSDORFF_EXCEEDED" in qc.failure_reasons
+    assert qc.rms_mm <= qc.hausdorff_mm + 1e-9
+
+    # SE(3) 1000 mm invariance on the notched coarse slab
+    rot, t = _se3_transform(4040, t_norm=1000.0)
+    qc_se3 = evaluate_decimation_geometric_fidelity(
+        v_slab @ rot.T + t,
+        f_slab,
+        v_notch @ rot.T + t,
+        f_notch,
+        max_hausdorff_mm=0.5,
+        max_rms_mm=0.5,
+        max_volume_drift_pct=1.0,
+    )
+    assert abs(qc_se3.hausdorff_mm - qc.hausdorff_mm) < 1e-11
+    assert abs(qc_se3.rms_mm - qc.rms_mm) < 1e-11
+
+
+def test_41_r2_p3_2_decimation_impossible_inv_vol_cancelling_zero_vol_and_bounds() -> None:
+    """AUDIT-V299 P3-2: reject o_comp==o_inv==1 with o_vol>0, bound samples/edges, flag (+V,-V) zero-vol."""
+    v, f = _box_mesh(10.0, 10.0, 10.0)
+    good = evaluate_decimation_geometric_fidelity(
+        v, f, v, f, max_hausdorff_mm=0.5, max_rms_mm=0.2, max_volume_drift_pct=1.0
+    )
+
+    # (a) Impossible o_comp==o_inv==1 with positive o_vol=+1000
+    bad_o_inv = dict(good.__dict__)
+    bad_o_inv["orig_n_inverted_components"] = 1
+    bad_o_inv["status"] = "FAIL"
+    bad_o_inv["passed"] = False
+    bad_o_inv["failure_reasons"] = ("ORIENTATION_OR_VOLUME_SIGN_INVALID",)
+    with pytest.raises(MeshDecimateError):
+        DecimationDeviationQC(**bad_o_inv)
+
+    # (b) Impossible d_comp==d_inv==1 with positive d_vol=+1000
+    bad_d_inv = dict(good.__dict__)
+    bad_d_inv["dec_n_inverted_components"] = 1
+    bad_d_inv["status"] = "FAIL"
+    bad_d_inv["passed"] = False
+    bad_d_inv["failure_reasons"] = ("ORIENTATION_OR_VOLUME_SIGN_INVALID",)
+    with pytest.raises(MeshDecimateError):
+        DecimationDeviationQC(**bad_d_inv)
+
+    # (c) Unbounded forged sample count & boundary edge count rejected
+    bad_samp = dict(good.__dict__)
+    bad_samp["n_orig_samples"] = 10**9
+    with pytest.raises(MeshDecimateError):
+        DecimationDeviationQC(**bad_samp)
+
+    # (d) Real cancelling (+1000, -1000) zero-net-volume closed pair emits BOTH sign & unverifiable reasons
+    v2, f2 = _box_mesh(10.0, 10.0, 10.0, origin=(20.0, 0.0, 0.0))
+    vc, fc = _merge_meshes(v, f, v2, f2[:, [0, 2, 1]])
+    qc_zero = evaluate_decimation_geometric_fidelity(
+        vc, fc, vc, fc, max_hausdorff_mm=0.5, max_rms_mm=0.2, max_volume_drift_pct=1.0
+    )
+    assert qc_zero.status == "FAIL"
+    assert qc_zero.orig_volume_mm3 == pytest.approx(0.0, abs=1e-12)
+    assert qc_zero.volume_drift_pct is None
+    assert "ORIENTATION_OR_VOLUME_SIGN_INVALID" in qc_zero.failure_reasons
+    assert "VOLUME_DRIFT_UNVERIFIABLE" in qc_zero.failure_reasons
+    s_zero = print_and_decimation_qc_summary(decimation_qc=qc_zero)
+    assert s_zero["overall_status"] == "FAIL"
+    assert "ORIENTATION_OR_VOLUME_SIGN_INVALID" in s_zero["blocking_reasons"]
