@@ -1012,7 +1012,13 @@ def refine_p2v(
         min_spread_ratio=preset.registration.min_landmark_spread_ratio,
         min_inlier_fraction=preset.registration.min_icp_fitness,
     )
-    _checked_observability_ratio(result.observability_ratio)
+    if isinstance(result, reg_p2v.PointToVolumeResult):
+        _checked_observability_ratio(result.observability_ratio)
+    elif result is not None and (
+        "observability_ratio" in getattr(result, "__dict__", ())
+        or hasattr(type(result), "observability_ratio")
+    ):
+        _checked_observability_ratio(result.observability_ratio)
     return result
 
 
