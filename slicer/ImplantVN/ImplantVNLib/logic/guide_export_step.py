@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import json
 import math
 from time import perf_counter
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import numpy as np
 
@@ -12,7 +13,16 @@ from ivn import frames, guide_pipeline as gp, insertion, ios_close, ios_crop
 from ivn.catalog import HandpiecePreset, review_catalog
 from ivn.decision.model import ImplantPlan
 from ivn.drill_protocol import DrillSpec, DrillStopSpec, ProtocolKitSpec
-from ivn.guide import GuideError, SleeveSpec, place_sleeve
+from ivn.guide import (
+    FixationPinClearanceItem,
+    FixationPinClearanceReport,
+    FixationPinSpec,
+    GuideError,
+    SleevePlacement,
+    SleeveSpec,
+    evaluate_fixation_pin_clearances,
+    place_sleeve,
+)
 from ivn.guide_body import DecimateSpec
 from ivn.guide_hug import Hugger, bsr_observed_hug_params
 from ivn.guide_pipeline import GuidePipelineError, GuidePipelineResult, run_guide_pipeline
@@ -855,3 +865,242 @@ def register_guide_export_step(session: Any) -> GuideExportStep:
     if step is None:
         step = session.guide_export_step = GuideExportStep()
     return step
+
+
+_PIN_TARGET_KINDS = ("implant", "pin", "sleeve", "canal", "bone_engagement")
+_PIN_ITEM_STATUSES = ("PASS", "BELOW_THRESHOLD", "COLLISION", "INSUFFICIENT_BONE", "UNKNOWN")
+_PIN_OVERALL_STATUSES = ("PASS", "FAIL", "COLLISION", "UNKNOWN")
+
+
+def _strict_diag_str(value: object, name: str, allowed: Optional[Sequence[str]] = None) -> str:
+    if type(value) is not str:
+        raise GuidePipelineError(f"{name}: phải là chuỗi str thuần")
+    if allowed is not None and value not in allowed:
+        raise GuidePipelineError(f"{name}: giá trị không nằm trong danh sách cho phép")
+    return value
+
+
+def _strict_diag_float(value: object, name: str, *, allow_none: bool = False, non_negative: bool = False) -> Optional[float]:
+    if value is None:
+        if allow_none:
+            return None
+        raise GuidePipelineError(f"{name}: không được None")
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise GuidePipelineError(f"{name}: phải là số hữu hạn (chặn bool/np.bool_)")
+    out = float(value)
+    if not math.isfinite(out):
+        raise GuidePipelineError(f"{name}: không hữu hạn")
+    if non_negative and out < 0.0:
+        raise GuidePipelineError(f"{name}: phải >= 0")
+    return out
+
+
+def _strict_diag_bool(value: object, name: str) -> bool:
+    if type(value) is not bool:
+        raise GuidePipelineError(f"{name}: phải là bool thuần (chặn np.bool_)")
+    return value
+
+
+def evaluate_guide_fixation_pins(
+    pins: Sequence[FixationPinSpec],
+    *,
+    implants: Sequence[ImplantPlan] = (),
+    sleeves: Sequence[Any] = (),
+    canal_polylines: Sequence[Any] = (),
+    min_pin_to_implant_mm: float,
+    min_pin_to_pin_mm: float,
+    min_pin_to_canal_mm: float,
+    min_pin_to_sleeve_mm: float,
+    min_bone_engagement_mm: Optional[float] = None,
+    bone_mask: Any = None,
+    bone_affine: Any = None,
+) -> FixationPinClearanceReport:
+    """Step 7 read-only fixation-pin clearance & bone-engagement evaluator (CBCT_LPS, mm).
+
+    Strictly diagnostic: never mutates ``ReviewGraph``, never bypasses ``CS-2`` export locks,
+    and never writes STL/PDF/sidecar files. Accepts either ``SleevePlacement`` or
+    ``ivn.guide_pipeline.SleeveInput`` in ``sleeves`` and fails closed with
+    :class:`GuidePipelineError` (subclass of :class:`GuideError`) on invalid inputs.
+    """
+    if sleeves is None or isinstance(sleeves, (str, bytes, bytearray, dict, bool, np.bool_)):
+        raise GuidePipelineError("sleeves: phải là dãy SleevePlacement hoặc SleeveInput")
+    try:
+        raw_sleeves = tuple(sleeves)
+    except TypeError as exc:
+        raise GuidePipelineError("sleeves: phải là dãy SleevePlacement hoặc SleeveInput") from exc
+
+    resolved_sleeves = []
+    for idx, item in enumerate(raw_sleeves):
+        if isinstance(item, SleevePlacement):
+            resolved_sleeves.append(item)
+        elif isinstance(item, gp.SleeveInput):
+            try:
+                resolved_sleeves.append(place_sleeve(item.plan, item.sleeve))
+            except GuideError as exc:
+                raise GuidePipelineError(f"sleeves[{idx}]: {exc}") from exc
+        else:
+            raise GuidePipelineError(f"sleeves[{idx}]: phải là SleevePlacement hoặc SleeveInput")
+
+    try:
+        return evaluate_fixation_pin_clearances(
+            pins,
+            implants=implants,
+            sleeves=tuple(resolved_sleeves),
+            canal_polylines=canal_polylines,
+            min_pin_to_implant_mm=min_pin_to_implant_mm,
+            min_pin_to_pin_mm=min_pin_to_pin_mm,
+            min_pin_to_canal_mm=min_pin_to_canal_mm,
+            min_pin_to_sleeve_mm=min_pin_to_sleeve_mm,
+            min_bone_engagement_mm=min_bone_engagement_mm,
+            bone_mask=bone_mask,
+            bone_affine=bone_affine,
+        )
+    except GuideError as exc:
+        raise GuidePipelineError(str(exc)) from exc
+
+
+def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, Any]:
+    """Return a strictly PHI-free, JSON-safe (``allow_nan=False``) Step 7 diagnostic dict.
+
+    Enforces ``ESTIMATED`` / ``draft_ai`` / ``requires_doctor_confirmation=True`` governance
+    invariants, blocks ``bool``/``np.bool_``/``NaN``/``Inf``/``EvilStr`` tampering, never
+    echoes raw ``pin_id``/``target_id``/``catalog_ref``/paths, and leaves ``ReviewGraph`` and
+    ``CS-2`` export locks 100% untouched.
+    """
+    if not isinstance(report, FixationPinClearanceReport):
+        raise GuidePipelineError("report phải là FixationPinClearanceReport")
+
+    frame = _strict_diag_str(report.frame, "report.frame", allowed=("CBCT_LPS",))
+    prov = _strict_diag_str(report.provenance_status, "report.provenance_status", allowed=("ESTIMATED",))
+    rev = _strict_diag_str(report.review_status, "report.review_status", allowed=("draft_ai",))
+    req_doc = _strict_diag_bool(report.requires_doctor_confirmation, "report.requires_doctor_confirmation")
+    if req_doc is not True:
+        raise GuidePipelineError("requires_doctor_confirmation phải luôn là True")
+
+    overall_status = _strict_diag_str(report.overall_status, "report.overall_status", allowed=_PIN_OVERALL_STATUSES)
+    passed = _strict_diag_bool(report.passed, "report.passed")
+    has_collision = _strict_diag_bool(report.has_collision, "report.has_collision")
+    has_unknown = _strict_diag_bool(report.has_unknown, "report.has_unknown")
+
+    if not isinstance(report.pins, tuple) or not report.pins:
+        raise GuidePipelineError("report.pins không hợp lệ")
+    pin_index_map: dict[str, int] = {}
+    for idx, pin in enumerate(report.pins):
+        if not isinstance(pin, FixationPinSpec):
+            raise GuidePipelineError(f"report.pins[{idx}] phải là FixationPinSpec")
+        pid = _strict_diag_str(pin.pin_id, f"report.pins[{idx}].pin_id")
+        if not pid or pid in pin_index_map:
+            raise GuidePipelineError("report.pins chứa pin_id rỗng hoặc trùng lặp")
+        if pin.catalog_ref is not None:
+            _strict_diag_str(pin.catalog_ref, f"report.pins[{idx}].catalog_ref")
+        pin_index_map[pid] = idx
+
+    if not isinstance(report.items, tuple):
+        raise GuidePipelineError("report.items phải là tuple")
+
+    counts_by_kind = {k: 0 for k in _PIN_TARGET_KINDS}
+    counts_by_status = {s: 0 for s in _PIN_ITEM_STATUSES}
+    diag_items = []
+    for idx, it in enumerate(report.items):
+        if not isinstance(it, FixationPinClearanceItem):
+            raise GuidePipelineError(f"report.items[{idx}] phải là FixationPinClearanceItem")
+        pid = _strict_diag_str(it.pin_id, f"report.items[{idx}].pin_id")
+        if pid not in pin_index_map:
+            raise GuidePipelineError(f"report.items[{idx}].pin_id không thuộc danh sách chốt")
+        kind = _strict_diag_str(it.target_kind, f"report.items[{idx}].target_kind", allowed=_PIN_TARGET_KINDS)
+        _strict_diag_str(it.target_id, f"report.items[{idx}].target_id")
+        _strict_diag_str(it.reason, f"report.items[{idx}].reason")
+        item_status = _strict_diag_str(it.status, f"report.items[{idx}].status", allowed=_PIN_ITEM_STATUSES)
+        item_passed = _strict_diag_bool(it.passed, f"report.items[{idx}].passed")
+        if item_passed != (item_status == "PASS"):
+            raise GuidePipelineError(f"report.items[{idx}]: trạng thái passed không nhất quán với status")
+        thr = _strict_diag_float(it.threshold_mm, f"report.items[{idx}].threshold_mm", non_negative=True)
+        clr = _strict_diag_float(
+            it.clearance_mm, f"report.items[{idx}].clearance_mm", allow_none=(item_status == "UNKNOWN"),
+        )
+        margin = _strict_diag_float(
+            it.margin_mm, f"report.items[{idx}].margin_mm", allow_none=(item_status == "UNKNOWN"),
+        )
+        if item_status == "UNKNOWN" and (clr is not None or margin is not None):
+            raise GuidePipelineError(f"report.items[{idx}]: trạng thái UNKNOWN phải có clearance_mm=None và margin_mm=None")
+        cdist = _strict_diag_float(
+            it.centerline_distance_mm,
+            f"report.items[{idx}].centerline_distance_mm",
+            allow_none=(kind == "bone_engagement"),
+            non_negative=True,
+        )
+        counts_by_kind[kind] += 1
+        counts_by_status[item_status] += 1
+        diag_items.append({
+            "pin_index": int(pin_index_map[pid]),
+            "target_kind": kind,
+            "clearance_mm": clr,
+            "threshold_mm": thr,
+            "margin_mm": margin,
+            "centerline_distance_mm": cdist,
+            "passed": item_passed,
+            "status": item_status,
+        })
+
+    thresholds_mm = {
+        "min_pin_to_implant_mm": _strict_diag_float(report.min_pin_to_implant_mm, "min_pin_to_implant_mm", non_negative=True),
+        "min_pin_to_pin_mm": _strict_diag_float(report.min_pin_to_pin_mm, "min_pin_to_pin_mm", non_negative=True),
+        "min_pin_to_canal_mm": _strict_diag_float(report.min_pin_to_canal_mm, "min_pin_to_canal_mm", non_negative=True),
+        "min_pin_to_sleeve_mm": _strict_diag_float(report.min_pin_to_sleeve_mm, "min_pin_to_sleeve_mm", non_negative=True),
+        "min_bone_engagement_mm": _strict_diag_float(
+            report.min_bone_engagement_mm, "min_bone_engagement_mm", allow_none=True, non_negative=True,
+        ),
+    }
+    min_clearances_mm = {
+        "implant": _strict_diag_float(report.min_implant_clearance_mm, "min_implant_clearance_mm", allow_none=True),
+        "pin": _strict_diag_float(report.min_pin_clearance_mm, "min_pin_clearance_mm", allow_none=True),
+        "sleeve": _strict_diag_float(report.min_sleeve_clearance_mm, "min_sleeve_clearance_mm", allow_none=True),
+        "canal": _strict_diag_float(report.min_canal_clearance_mm, "min_canal_clearance_mm", allow_none=True),
+        "bone_engagement": _strict_diag_float(
+            report.min_measured_bone_engagement_mm,
+            "min_measured_bone_engagement_mm",
+            allow_none=True,
+            non_negative=True,
+        ),
+    }
+
+    expected_collision = counts_by_status["COLLISION"] > 0
+    expected_unknown = counts_by_status["UNKNOWN"] > 0
+    expected_passed = (not expected_unknown) and (counts_by_status["PASS"] == len(diag_items))
+    expected_overall = (
+        "COLLISION" if expected_collision else ("UNKNOWN" if expected_unknown else ("PASS" if expected_passed else "FAIL"))
+    )
+    if (
+        has_collision != expected_collision
+        or has_unknown != expected_unknown
+        or passed != expected_passed
+        or overall_status != expected_overall
+    ):
+        raise GuidePipelineError("report: cờ tổng hợp không nhất quán với danh sách items")
+
+    payload: dict[str, Any] = {
+        "status": prov,
+        "review_status": rev,
+        "requires_doctor_confirmation": True,
+        "frame": frame,
+        "overall_status": overall_status,
+        "passed": passed,
+        "has_collision": has_collision,
+        "has_unknown": has_unknown,
+        "n_pins": int(len(report.pins)),
+        "n_items": int(len(diag_items)),
+        "n_passed": int(counts_by_status["PASS"]),
+        "n_failed": int(len(diag_items) - counts_by_status["PASS"]),
+        "n_collisions": int(counts_by_status["COLLISION"]),
+        "n_unknown": int(counts_by_status["UNKNOWN"]),
+        "thresholds_mm": thresholds_mm,
+        "min_clearances_mm": min_clearances_mm,
+        "counts_by_kind": counts_by_kind,
+        "counts_by_status": counts_by_status,
+        "items": diag_items,
+    }
+    try:
+        json.dumps(payload, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise GuidePipelineError(f"Chẩn đoán chốt cố định không tuần tự hóa JSON hợp lệ: {exc}") from exc
+    return payload

@@ -44,7 +44,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ivn.frames import FrameError, assert_rigid
-from ivn.guide import GuideError, SleevePlacement, _signed_distance
+from ivn.guide import FixationPinSpec, GuideError, SleevePlacement, _signed_distance
 from ivn.guide_hug import ORTHOGONAL_FOLD_DEG, TriIndex, surface_feature_locks
 from ivn.insertion import InsertionError, check_prepared_surface
 from ivn.mesh_decimate import decimate_quadric
@@ -58,7 +58,7 @@ from ivn.mesh_qc import MeshError
 __all__ = [
     "GuideBodyError", "FootprintSpec", "SmoothSpec", "DecimateSpec", "HuggingContext", "GuideBodyResult",
     "WindowSpec", "SleeveSeatSpec", "seat_spec_bsr", "WINDOW_LIMIT_MM", "SEAT_OPENING_SIDES",
-    "build_guide_body", "write_guide_body_stl", "bsr_observed_taubin", "min_wall_thickness",
+    "build_guide_body", "build_fixation_pin_boss_mesh", "write_guide_body_stl", "bsr_observed_taubin", "min_wall_thickness",
     "morphological_opening_field", "drop_thin_islands", "default_opening_radius",
 ]
 
@@ -1766,3 +1766,126 @@ def write_guide_body_stl(path: "str | Path", result: GuideBodyResult) -> int:
     if not isinstance(result, GuideBodyResult):
         raise GuideBodyError("result phải là GuideBodyResult")
     return write_stl_binary(path, result.vertices, result.faces, note="K18 guide body")
+
+
+def build_fixation_pin_boss_mesh(
+    pin: FixationPinSpec,
+    *,
+    boss_outer_radius_mm: float,
+    bore_radius_mm: float,
+    boss_length_mm: float,
+    n_segments: int = 36,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Dựng mesh trụ rỗng (boss + lỗ dẫn chốt cố định) kín, đa tạp, định hướng ra ngoài.
+
+    - Tô-pô hình xuyến (4 vòng x ``n_segments``): ``V = 4n``, ``F = 8n``, ``E = 12n``,
+      đặc trưng Euler ``V - E + F == 0`` (genus 1), ``0`` cạnh biên/non-manifold,
+      ``0`` tam giác suy biến, thể tích tứ diện có dấu dương, bất biến ``SE(3)`` ở ``1000 mm``.
+    - Định hướng chính xác dọc trục chốt (từ ``entry - sleeve_offset * axis`` đi dọc ``-axis``
+      một đoạn ``boss_length_mm``).
+    - Fail closed (:class:`GuideBodyError`, con của :class:`GuideError`) nếu
+      ``bore_radius_mm >= boss_outer_radius_mm``, có ``NaN``/``Inf``/``bool``/``np.bool_``,
+      ``n_segments < 8``, hoặc ``pin`` suy biến.
+    """
+    if not isinstance(pin, FixationPinSpec):
+        raise GuideBodyError("pin phải là FixationPinSpec")
+    r_out = _num(boss_outer_radius_mm, "boss_outer_radius_mm", positive=True)
+    r_in = _num(bore_radius_mm, "bore_radius_mm", positive=True)
+    length = _num(boss_length_mm, "boss_length_mm", positive=True)
+    if r_in >= r_out or (r_out - r_in) <= 1e-9:
+        raise GuideBodyError("bore_radius_mm phải nhỏ hơn boss_outer_radius_mm")
+    if isinstance(n_segments, (bool, np.bool_)) or not isinstance(n_segments, (int, np.integer)):
+        raise GuideBodyError("n_segments phải là số nguyên >= 8")
+    n = int(n_segments)
+    if n < 8:
+        raise GuideBodyError("n_segments phải >= 8")
+
+    # Kiểm tra lại dữ liệu của pin ở chế độ fail closed (chặn dữ liệu bị sửa hoặc bool/NaN).
+    vec_checks = [("pin.entry_lps", pin.entry_lps), ("pin.axis_lps", pin.axis_lps)]
+    if pin.u_axis_lps is not None:
+        vec_checks.append(("pin.u_axis_lps", pin.u_axis_lps))
+    for coord_name, raw_vec in vec_checks:
+        if isinstance(raw_vec, np.ndarray) and (raw_vec.dtype == object or raw_vec.dtype.kind not in "fiu"):
+            raise GuideBodyError(f"{coord_name}: phải là vector 3 số hữu hạn")
+        if not isinstance(raw_vec, np.ndarray):
+            try:
+                elems = tuple(raw_vec)
+            except TypeError as exc:
+                raise GuideBodyError(f"{coord_name}: phải là vector 3 số hữu hạn") from exc
+            if len(elems) != 3 or any(
+                isinstance(c, (bool, np.bool_)) or not isinstance(c, (int, float, np.integer, np.floating))
+                for c in elems
+            ):
+                raise GuideBodyError(f"{coord_name}: phải là vector 3 số hữu hạn")
+    entry = _vec3(pin.entry_lps, "pin.entry_lps")
+    axis_raw = _vec3(pin.axis_lps, "pin.axis_lps")
+    ax_norm = float(np.linalg.norm(axis_raw))
+    if not math.isfinite(ax_norm) or ax_norm <= 1e-9:
+        raise GuideBodyError("pin.axis_lps: vector hướng suy biến")
+    axis = axis_raw / ax_norm
+    offset = _num(pin.sleeve_offset_mm, "pin.sleeve_offset_mm", positive=False)
+
+    # Khung trực chuẩn thuận tay phải (e1, e2, e3) với e3 = -axis (phía thân máng / coronal).
+    e3 = -axis
+    if pin.u_axis_lps is not None:
+        u_raw = _vec3(pin.u_axis_lps, "pin.u_axis_lps")
+        u_proj = u_raw - float(u_raw @ e3) * e3
+        u_norm = float(np.linalg.norm(u_proj))
+        if not math.isfinite(u_norm) or u_norm <= 1e-9:
+            raise GuideBodyError("pin.u_axis_lps cộng tuyến với trục chốt")
+        e1 = u_proj / u_norm
+    else:
+        k_min = int(np.argmin(np.abs(e3)))
+        ref = np.zeros(3, dtype=np.float64)
+        ref[k_min] = 1.0
+        e1 = ref - float(ref @ e3) * e3
+        e1 = e1 / float(np.linalg.norm(e1))
+    e2 = np.cross(e3, e1)
+    e2 = e2 / float(np.linalg.norm(e2))
+
+    # Dựng đỉnh trong hệ cục bộ quanh gốc (0, 0, 0) trước khi tịnh tiến để tránh triệt tiêu số học ở 1000 mm.
+    origin = entry + offset * e3
+    if not np.all(np.isfinite(origin)) or not np.all(np.isfinite(origin + length * e3)):
+        raise GuideBodyError("Tọa độ boss chốt cố định không hữu hạn")
+
+    loop = ((r_in, 0.0), (r_out, 0.0), (r_out, length), (r_in, length))
+    ang = (2.0 * math.pi / float(n)) * np.arange(n, dtype=np.float64)
+    ca = np.cos(ang)[:, None]
+    sa = np.sin(ang)[:, None]
+    radial = ca * e1[None, :] + sa * e2[None, :]
+
+    local_verts = np.empty((4 * n, 3), dtype=np.float64)
+    for k, (rad, axial_t) in enumerate(loop):
+        local_verts[k * n:(k + 1) * n] = axial_t * e3[None, :] + rad * radial
+
+    idx = np.arange(n, dtype=np.int64)
+    idx_next = (idx + 1) % n
+    face_blocks = []
+    for k in range(4):
+        k2 = (k + 1) % 4
+        a = k * n + idx
+        b = k * n + idx_next
+        c = k2 * n + idx_next
+        d = k2 * n + idx
+        face_blocks.append(np.stack((a, b, c), axis=1))
+        face_blocks.append(np.stack((a, c, d), axis=1))
+    faces = np.ascontiguousarray(np.vstack(face_blocks), dtype=np.int64)
+
+    # Bảo đảm thể tích tứ diện có dấu dương tuyệt đối trong hệ cục bộ (không mất chính xác ở 1000 mm).
+    tris_local = local_verts[faces]
+    signed_vol = float(np.einsum("ij,ij->i", tris_local[:, 0], np.cross(tris_local[:, 1], tris_local[:, 2])).sum() / 6.0)
+    if not math.isfinite(signed_vol) or abs(signed_vol) <= 0.0:
+        raise GuideBodyError("Thể tích boss chốt cố định suy biến")
+    if signed_vol < 0.0:
+        faces = np.ascontiguousarray(faces[:, ::-1], dtype=np.int64)
+
+    verts = np.ascontiguousarray(origin[None, :] + local_verts, dtype=np.float64)
+    if not np.all(np.isfinite(verts)):
+        raise GuideBodyError("Đỉnh mesh boss chốt cố định chứa NaN/Inf")
+    areas = 0.5 * np.linalg.norm(
+        np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]]),
+        axis=1,
+    )
+    if not np.all(np.isfinite(areas)) or np.any(areas <= 0.0):
+        raise GuideBodyError("Mesh boss chốt cố định chứa tam giác diện tích bằng 0")
+    return verts, faces

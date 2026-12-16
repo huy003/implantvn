@@ -17,9 +17,9 @@ Quy ước (tọa độ CBCT_LPS, mm; không đổi frame ở đây):
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -595,3 +595,805 @@ def write_sleeve_stl(path: "str | Path", placement: SleevePlacement, segments: i
     """Ghi STL nhị phân của sleeve; header gắn nhãn RESEARCH ONLY - NOT FOR CLINICAL USE."""
     v, f = sleeve_mesh(placement, segments)
     return write_stl_binary(path, v, f, note="K3 sleeve")
+
+
+# ---------------------------------------------------------------- chốt cố định (BSP-M6 / V2-85)
+
+_MIN_SEG_LEN_MM = 1e-9
+_CLEARANCE_TOL_MM = 1e-12
+_FOV_TOL_VOX = 1e-9
+_EYE3 = np.eye(3, dtype=np.float64)
+
+
+def _strict_str(value: object, name: str, *, allow_empty: bool = False) -> str:
+    """Chỉ chấp nhận chuỗi ``str`` thuần (chặn lớp con EvilStr, ký tự điều khiển)."""
+    if type(value) is not str:
+        raise GuideError(f"{name}: phải là chuỗi str thuần, nhận {type(value).__name__}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise GuideError(f"{name}: chứa ký tự điều khiển không hợp lệ")
+    if not allow_empty and (not value or value != value.strip()):
+        raise GuideError(f"{name}: phải là chuỗi không rỗng và không có khoảng trắng đầu/cuối")
+    return value
+
+
+def _vec3_finite(value: object, name: str) -> Vec3:
+    """Chuyển sang bộ 3 số thực hữu hạn; chặn bool, np.bool_, NaN, Inf kể cả trong list/tuple."""
+    if value is None or isinstance(value, (bool, np.bool_, str, bytes, dict)):
+        raise GuideError(f"{name}: phải là vector 3 phần tử hữu hạn")
+    if isinstance(value, np.ndarray):
+        if value.dtype == object or value.dtype.kind not in "fiu" or value.shape != (3,):
+            raise GuideError(f"{name}: phải là mảng số thực/nguyên shape (3,)")
+        c0 = _finite(float(value[0]), f"{name}[0]")
+        c1 = _finite(float(value[1]), f"{name}[1]")
+        c2 = _finite(float(value[2]), f"{name}[2]")
+        return (c0, c1, c2)
+    try:
+        seq = tuple(value)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise GuideError(f"{name}: phải là vector 3 phần tử hữu hạn") from exc
+    if len(seq) != 3:
+        raise GuideError(f"{name}: phải có đúng 3 phần tử, nhận {len(seq)}")
+    return (
+        _finite(seq[0], f"{name}[0]"),
+        _finite(seq[1], f"{name}[1]"),
+        _finite(seq[2], f"{name}[2]"),
+    )
+
+
+def _unit_vec3(value: object, name: str) -> Vec3:
+    v = _vec3_finite(value, name)
+    n = math.hypot(v[0], v[1], v[2])
+    if not math.isfinite(n) or n <= _MIN_SEG_LEN_MM:
+        raise GuideError(f"{name}: vector hướng suy biến (độ dài 0)")
+    u = (v[0] / n, v[1] / n, v[2] / n)
+    if not all(math.isfinite(c) for c in u):
+        raise GuideError(f"{name}: vector hướng không hữu hạn sau chuẩn hóa")
+    return u
+
+
+def _strict_points_array(value: object, name: str, *, min_points: int = 2) -> np.ndarray:
+    """Mảng (N>=min_points, 3) float64 hữu hạn, chặn bool/np.bool_/object/NaN/Inf."""
+    if value is None or isinstance(value, (bool, np.bool_, str, bytes, dict)):
+        raise GuideError(f"{name}: phải là mảng tọa độ (N>={min_points}, 3)")
+    if isinstance(value, np.ndarray):
+        if value.dtype == object or value.dtype.kind not in "fiu" or value.ndim != 2 or value.shape[1] != 3:
+            raise GuideError(f"{name}: phải là mảng số (N>={min_points}, 3)")
+        arr = np.asarray(value, dtype=np.float64)
+    else:
+        try:
+            rows = list(value)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise GuideError(f"{name}: phải là dãy điểm 3D") from exc
+        parsed = [_vec3_finite(row, f"{name}[{i}]") for i, row in enumerate(rows)]
+        arr = np.asarray(parsed, dtype=np.float64).reshape(-1, 3)
+    if arr.shape[0] < min_points or arr.shape[1] != 3:
+        raise GuideError(f"{name}: cần ít nhất {min_points} điểm 3D, nhận {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise GuideError(f"{name}: chứa NaN/Inf")
+    return arr
+
+
+def _validate_bone_affine(affine: object) -> np.ndarray:
+    """Kiểm tra ma trận affine 4x4 voxel[i,j,k]->LPS trực chuẩn thuận tay phải (chặn bool/NaN/Inf)."""
+    if affine is None or isinstance(affine, (bool, np.bool_, str, bytes, dict)):
+        raise GuideError("bone_affine: phải là ma trận số 4x4 hữu hạn")
+    if isinstance(affine, np.ndarray):
+        if affine.dtype == object or affine.dtype.kind not in "fiu" or affine.shape != (4, 4):
+            raise GuideError("bone_affine: phải là mảng số thực/nguyên shape (4, 4)")
+        arr = np.array(affine, dtype=np.float64, copy=True)
+    else:
+        try:
+            obj = np.asarray(affine, dtype=object)
+        except (TypeError, ValueError) as exc:
+            raise GuideError("bone_affine: không đọc được ma trận 4x4") from exc
+        if obj.shape != (4, 4):
+            raise GuideError(f"bone_affine: phải có shape (4, 4), nhận {obj.shape}")
+        flat = [_finite(el, f"bone_affine[{idx}]") for idx, el in enumerate(obj.flat)]
+        arr = np.asarray(flat, dtype=np.float64).reshape(4, 4)
+    if not np.all(np.isfinite(arr)):
+        raise GuideError("bone_affine: chứa NaN hoặc Inf")
+    if (
+        abs(float(arr[3, 0])) > 1e-6
+        or abs(float(arr[3, 1])) > 1e-6
+        or abs(float(arr[3, 2])) > 1e-6
+        or abs(float(arr[3, 3]) - 1.0) > 1e-6
+    ):
+        raise GuideError("bone_affine: hàng cuối phải là [0, 0, 0, 1]")
+    a3 = arr[:3, :3]
+    norms = np.linalg.norm(a3, axis=0)
+    if not np.all(np.isfinite(norms)) or np.any(norms <= 1e-6):
+        raise GuideError("bone_affine: spacing từng trục phải > 1e-6 mm")
+    rot = a3 / norms
+    if float(np.max(np.abs(rot.T @ rot - _EYE3))) > 1e-3:
+        raise GuideError("bone_affine: các cột trục không trực chuẩn (cộng tuyến hoặc có shear)")
+    det = float(np.linalg.det(rot))
+    if not math.isfinite(det) or det <= 0.999:
+        raise GuideError("bone_affine: phải thuận tay phải (det(R) > 0.999)")
+    return arr
+
+
+def _validate_bone_mask(bone_mask: object, bone_affine: object) -> Tuple[np.ndarray, np.ndarray]:
+    """Xác thực cặp (bone_mask[k,j,i], bone_affine 4x4) với chế độ fail closed."""
+    aff = _validate_bone_affine(bone_affine)
+    from ivn.geom.grid import LabelMap
+
+    if isinstance(bone_mask, LabelMap):
+        lm_aff = _validate_bone_affine(bone_mask.affine)
+        if float(np.max(np.abs(lm_aff - aff))) > 1e-5:
+            raise GuideError("bone_mask.affine không khớp bone_affine")
+        mask = bone_mask.data
+    elif isinstance(bone_mask, np.ndarray):
+        mask = bone_mask
+    else:
+        raise GuideError("bone_mask: phải là numpy.ndarray 3D kiểu bool hoặc LabelMap")
+    if mask.ndim != 3 or any(dim <= 0 for dim in mask.shape):
+        raise GuideError(f"bone_mask: phải là mảng 3D [k, j, i] khác rỗng, nhận shape={mask.shape}")
+    if mask.dtype != np.bool_:
+        raise GuideError(f"bone_mask: phải có dtype bool, nhận {mask.dtype}")
+    if not bool(np.any(mask)):
+        raise GuideError("bone_mask: mask xương rỗng (0 voxel xương)")
+    return mask, aff
+
+
+def _pt_seg_dist_rel(p_rel: np.ndarray, d: np.ndarray) -> float:
+    """Khoảng cách Euclid từ điểm ``p_rel`` tới đoạn ``[0, d]`` trong hệ tọa độ tương đối."""
+    den = float(d @ d)
+    if den <= 0.0:
+        return float(np.linalg.norm(p_rel))
+    t = float(p_rel @ d) / den
+    if t <= 0.0:
+        return float(np.linalg.norm(p_rel))
+    if t >= 1.0:
+        return float(np.linalg.norm(p_rel - d))
+    return float(np.linalg.norm(p_rel - t * d))
+
+
+def _seg_seg_dist_rel(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
+    """Khoảng cách ngắn nhất giữa hai đoạn ``[r, r + d1]`` và ``[0, d2]`` trong R^3.
+
+    Nhận vector hiệu ``r = A1 - A2`` trực tiếp để triệt tiêu phép tịnh tiến lớn
+    (bất biến SE(3) ở ||t|| = 1000 mm) và ổn định cả nhánh song song / gần song song.
+    """
+    best = min(
+        _pt_seg_dist_rel(r, d2),
+        _pt_seg_dist_rel(r + d1, d2),
+        _pt_seg_dist_rel(-r, d1),
+        _pt_seg_dist_rel(d2 - r, d1),
+    )
+    l1 = float(np.linalg.norm(d1))
+    l2 = float(np.linalg.norm(d2))
+    if l1 > 0.0 and l2 > 0.0:
+        u1 = d1 / l1
+        u2 = d2 / l2
+        diff = u2 - u1 if float(u1 @ u2) >= 0.0 else u2 + u1
+        n = np.cross(u1, diff)
+        den = float(n @ n)
+        if den > 0.0:
+            den_l1 = den * l1
+            if den_l1 > 0.0:
+                s = float(np.cross(n, u2) @ r) / den_l1
+                if math.isfinite(s) and 0.0 < s < 1.0:
+                    p_s = r + s * d1
+                    t = min(max(float(p_s @ u2) / l2, 0.0), 1.0)
+                    best = min(best, float(np.linalg.norm(p_s - t * d2)))
+            den_l2 = den * l2
+            if den_l2 > 0.0:
+                t_raw = float(np.cross(n, u1) @ r) / den_l2
+                if math.isfinite(t_raw) and 0.0 < t_raw < 1.0:
+                    q_t = r - t_raw * d2
+                    s_opt = min(max(-float(q_t @ u1) / l1, 0.0), 1.0)
+                    best = min(best, float(np.linalg.norm(q_t + s_opt * d1)))
+    return float(best)
+
+
+def _measure_pin_bone_engagement_mm(
+    entry: np.ndarray,
+    axis: np.ndarray,
+    length_mm: float,
+    bone_mask: np.ndarray,
+    bone_affine: np.ndarray,
+) -> Optional[float]:
+    """Đo chiều dài đoạn trục chốt nằm trong ``bone_mask`` bằng tích phân cắt ô voxel chính xác.
+
+    Trả ``None`` (fail-closed ``UNKNOWN``) nếu bất kỳ đầu mút nào của trục chốt vượt ngoài
+    phạm vi FOV ``[0, ni-1] x [0, nj-1] x [0, nk-1]``.
+    """
+    a3 = bone_affine[:3, :3]
+    origin = bone_affine[:3, 3]
+    ijk_entry = np.linalg.solve(a3, entry - origin)
+    ijk_dir = np.linalg.solve(a3, axis)
+    ijk_tip = ijk_entry + length_mm * ijk_dir
+    if not (np.all(np.isfinite(ijk_entry)) and np.all(np.isfinite(ijk_tip))):
+        raise GuideError("Không đổi được tọa độ chốt cố định sang chỉ số voxel")
+
+    nk, nj, ni = bone_mask.shape
+    hi = np.array([float(ni - 1), float(nj - 1), float(nk - 1)], dtype=np.float64)
+    if (
+        np.any(ijk_entry < -_FOV_TOL_VOX)
+        or np.any(ijk_entry > hi + _FOV_TOL_VOX)
+        or np.any(ijk_tip < -_FOV_TOL_VOX)
+        or np.any(ijk_tip > hi + _FOV_TOL_VOX)
+    ):
+        return None
+
+    # Tìm chính xác mọi điểm cắt mặt biên nửa-nguyên (m + 0.5) dọc đoạn s trong [0, L].
+    splits: List[np.ndarray] = [np.array([0.0, float(length_mm)], dtype=np.float64)]
+    for dim in range(3):
+        v_c = float(ijk_dir[dim])
+        if abs(v_c) <= 1e-15:
+            continue
+        c0 = float(ijk_entry[dim])
+        c1 = float(ijk_tip[dim])
+        lo_c, hi_c = (c0, c1) if c0 <= c1 else (c1, c0)
+        m_min = int(math.ceil(lo_c - 0.5))
+        m_max = int(math.floor(hi_c - 0.5))
+        if m_max >= m_min:
+            planes = np.arange(m_min, m_max + 1, dtype=np.float64) + 0.5
+            s_vals = (planes - c0) / v_c
+            keep = s_vals[(s_vals > 0.0) & (s_vals < length_mm)]
+            if keep.size:
+                splits.append(keep)
+
+    knots = np.sort(np.concatenate(splits))
+    ds = np.diff(knots)
+    valid = ds > 1e-12
+    if not bool(np.any(valid)):
+        return 0.0
+    mids = 0.5 * (knots[:-1][valid] + knots[1:][valid])
+    seg_lens = ds[valid]
+    ijk_mid = ijk_entry[None, :] + mids[:, None] * ijk_dir[None, :]
+    ii = np.clip(np.floor(ijk_mid[:, 0] + 0.5).astype(np.intp), 0, ni - 1)
+    jj = np.clip(np.floor(ijk_mid[:, 1] + 0.5).astype(np.intp), 0, nj - 1)
+    kk = np.clip(np.floor(ijk_mid[:, 2] + 0.5).astype(np.intp), 0, nk - 1)
+    in_bone = bone_mask[kk, jj, ii]
+    return float(np.sum(seg_lens[in_bone]))
+
+
+@dataclass(frozen=True)
+class FixationPinSpec:
+    """Đặc tả hình học chốt cố định (anchor/fixation pin) trong tọa độ CBCT_LPS (mm).
+
+    Không có kích thước lâm sàng mặc định: ``diameter_mm`` và ``length_mm`` là bắt buộc.
+    ``axis_lps`` là vector đơn vị chiều từ điểm vào (``entry_lps``) về chóp chốt (``tip_lps``).
+    """
+
+    pin_id: str
+    entry_lps: Vec3
+    axis_lps: Vec3
+    diameter_mm: float
+    length_mm: float
+    sleeve_offset_mm: float = 0.0
+    u_axis_lps: Optional[Vec3] = None
+    catalog_ref: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        pid = _strict_str(self.pin_id, "pin_id")
+        entry = _vec3_finite(self.entry_lps, "entry_lps")
+        axis = _unit_vec3(self.axis_lps, "axis_lps")
+        diam = _num(self.diameter_mm, "diameter_mm", positive=True)
+        length = _num(self.length_mm, "length_mm", positive=True)
+        off = _num(self.sleeve_offset_mm, "sleeve_offset_mm", positive=False)
+
+        tip = (
+            entry[0] + axis[0] * length,
+            entry[1] + axis[1] * length,
+            entry[2] + axis[2] * length,
+        )
+        if not all(math.isfinite(c) for c in tip):
+            raise GuideError("tip_lps không hữu hạn")
+
+        u_norm: Optional[Vec3] = None
+        if self.u_axis_lps is not None:
+            u_raw = np.asarray(_vec3_finite(self.u_axis_lps, "u_axis_lps"), dtype=np.float64)
+            u_len = float(np.linalg.norm(u_raw))
+            if not math.isfinite(u_len) or u_len <= _MIN_SEG_LEN_MM:
+                raise GuideError("u_axis_lps: vector hướng suy biến (độ dài 0)")
+            a_arr = np.asarray(axis, dtype=np.float64)
+            u_perp = u_raw - float(u_raw @ a_arr) * a_arr
+            perp_len = float(np.linalg.norm(u_perp))
+            if not math.isfinite(perp_len) or perp_len <= _MIN_SEG_LEN_MM * max(1.0, u_len):
+                raise GuideError("u_axis_lps cộng tuyến với axis_lps")
+            u_perp = u_perp / perp_len
+            u_norm = (float(u_perp[0]), float(u_perp[1]), float(u_perp[2]))
+
+        cref: Optional[str] = None
+        if self.catalog_ref is not None:
+            cref = _strict_str(self.catalog_ref, "catalog_ref")
+
+        object.__setattr__(self, "pin_id", pid)
+        object.__setattr__(self, "entry_lps", entry)
+        object.__setattr__(self, "axis_lps", axis)
+        object.__setattr__(self, "diameter_mm", diam)
+        object.__setattr__(self, "length_mm", length)
+        object.__setattr__(self, "sleeve_offset_mm", off)
+        object.__setattr__(self, "u_axis_lps", u_norm)
+        object.__setattr__(self, "catalog_ref", cref)
+
+    @property
+    def radius_mm(self) -> float:
+        return self.diameter_mm / 2.0
+
+    @property
+    def tip_lps(self) -> Vec3:
+        return (
+            self.entry_lps[0] + self.axis_lps[0] * self.length_mm,
+            self.entry_lps[1] + self.axis_lps[1] * self.length_mm,
+            self.entry_lps[2] + self.axis_lps[2] * self.length_mm,
+        )
+
+    @classmethod
+    def from_endpoints(
+        cls,
+        pin_id: str,
+        entry_lps: Sequence[float],
+        tip_lps: Sequence[float],
+        *,
+        diameter_mm: float,
+        sleeve_offset_mm: float = 0.0,
+        u_axis_lps: Optional[Sequence[float]] = None,
+        catalog_ref: Optional[str] = None,
+    ) -> FixationPinSpec:
+        """Tạo ``FixationPinSpec`` từ điểm vào và chóp chốt trong CBCT_LPS (mm)."""
+        entry = _vec3_finite(entry_lps, "entry_lps")
+        tip = _vec3_finite(tip_lps, "tip_lps")
+        dx = tip[0] - entry[0]
+        dy = tip[1] - entry[1]
+        dz = tip[2] - entry[2]
+        length = math.hypot(dx, dy, dz)
+        if not math.isfinite(length) or length <= _MIN_SEG_LEN_MM:
+            raise GuideError("entry_lps và tip_lps trùng nhau (chốt suy biến)")
+        return cls(
+            pin_id=pin_id,
+            entry_lps=entry,
+            axis_lps=(dx / length, dy / length, dz / length),
+            diameter_mm=diameter_mm,
+            length_mm=length,
+            sleeve_offset_mm=sleeve_offset_mm,
+            u_axis_lps=None if u_axis_lps is None else _vec3_finite(u_axis_lps, "u_axis_lps"),
+            catalog_ref=catalog_ref,
+        )
+
+
+@dataclass(frozen=True)
+class FixationPinClearanceItem:
+    """Một phép đo khoảng cách (bề mặt tới bề mặt) hoặc độ neo xương cho chốt cố định."""
+
+    pin_id: str
+    target_kind: str  # "implant" | "pin" | "sleeve" | "canal" | "bone_engagement"
+    target_id: str
+    clearance_mm: Optional[float]
+    threshold_mm: float
+    margin_mm: Optional[float]
+    passed: bool
+    status: str  # "PASS" | "BELOW_THRESHOLD" | "COLLISION" | "INSUFFICIENT_BONE" | "UNKNOWN"
+    centerline_distance_mm: Optional[float] = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class FixationPinClearanceReport:
+    """Báo cáo tổng hợp kiểm tra khoảng cách chốt cố định và độ neo xương (CBCT_LPS, mm)."""
+
+    pins: Tuple[FixationPinSpec, ...]
+    items: Tuple[FixationPinClearanceItem, ...]
+    min_pin_to_implant_mm: float
+    min_pin_to_pin_mm: float
+    min_pin_to_canal_mm: float
+    min_pin_to_sleeve_mm: float
+    min_bone_engagement_mm: Optional[float]
+    min_implant_clearance_mm: Optional[float]
+    min_pin_clearance_mm: Optional[float]
+    min_sleeve_clearance_mm: Optional[float]
+    min_canal_clearance_mm: Optional[float]
+    min_measured_bone_engagement_mm: Optional[float]
+    has_collision: bool
+    has_unknown: bool
+    passed: bool
+    overall_status: str  # "PASS" | "FAIL" | "COLLISION" | "UNKNOWN"
+    violations: Tuple[str, ...] = ()
+    frame: str = field(default="CBCT_LPS", init=False)
+    provenance_status: str = field(default="ESTIMATED", init=False)
+    review_status: str = field(default="draft_ai", init=False)
+    requires_doctor_confirmation: bool = field(default=True, init=False)
+
+    def items_for_pin(self, pin_id: str) -> Tuple[FixationPinClearanceItem, ...]:
+        pid = _strict_str(pin_id, "pin_id")
+        return tuple(
+            it for it in self.items
+            if it.pin_id == pid or (it.target_kind == "pin" and it.target_id == pid)
+        )
+
+    def items_by_kind(self, target_kind: str) -> Tuple[FixationPinClearanceItem, ...]:
+        kind = _strict_str(target_kind, "target_kind")
+        return tuple(it for it in self.items if it.target_kind == kind)
+
+    def bone_engagement_for_pin(self, pin_id: str) -> Optional[float]:
+        pid = _strict_str(pin_id, "pin_id")
+        for it in self.items:
+            if it.target_kind == "bone_engagement" and it.pin_id == pid:
+                return it.clearance_mm
+        return None
+
+
+def _require_sequence(value: object, name: str) -> Sequence[Any]:
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping, bool, np.bool_)):
+        raise GuideError(f"{name}: phải là dãy phần tử hợp lệ")
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        raise GuideError(f"{name}: phải là dãy phần tử hợp lệ")
+    try:
+        return tuple(value)  # type: ignore[arg-type]
+    except TypeError as exc:
+        raise GuideError(f"{name}: phải là dãy phần tử hợp lệ") from exc
+
+
+def _validate_pin_runtime(pin: object, idx: int) -> Tuple[str, np.ndarray, np.ndarray, float, float]:
+    if not isinstance(pin, FixationPinSpec):
+        raise GuideError(f"pins[{idx}]: phải là FixationPinSpec")
+    pid = _strict_str(pin.pin_id, f"pins[{idx}].pin_id")
+    if pin.catalog_ref is not None:
+        _strict_str(pin.catalog_ref, f"pins[{idx}].catalog_ref")
+    entry = np.asarray(_vec3_finite(pin.entry_lps, f"pins[{idx}].entry_lps"), dtype=np.float64)
+    axis_raw = np.asarray(_vec3_finite(pin.axis_lps, f"pins[{idx}].axis_lps"), dtype=np.float64)
+    norm = float(np.linalg.norm(axis_raw))
+    if not math.isfinite(norm) or abs(norm - 1.0) > 1e-6:
+        raise GuideError(f"pins[{idx}].axis_lps: phải là vector đơn vị hữu hạn")
+    axis = axis_raw / norm
+    diam = _num(pin.diameter_mm, f"pins[{idx}].diameter_mm", positive=True)
+    length = _num(pin.length_mm, f"pins[{idx}].length_mm", positive=True)
+    _num(pin.sleeve_offset_mm, f"pins[{idx}].sleeve_offset_mm", positive=False)
+    if pin.u_axis_lps is not None:
+        u_raw = np.asarray(_vec3_finite(pin.u_axis_lps, f"pins[{idx}].u_axis_lps"), dtype=np.float64)
+        u_len = float(np.linalg.norm(u_raw))
+        u_perp = u_raw - float(u_raw @ axis) * axis
+        if not math.isfinite(u_len) or u_len <= _MIN_SEG_LEN_MM or float(np.linalg.norm(u_perp)) <= _MIN_SEG_LEN_MM * max(1.0, u_len):
+            raise GuideError(f"pins[{idx}].u_axis_lps: vector hướng suy biến hoặc cộng tuyến")
+    if not np.all(np.isfinite(entry + length * axis)):
+        raise GuideError(f"pins[{idx}]: tip_lps không hữu hạn")
+    return pid, entry, axis, diam / 2.0, length
+
+
+def _validate_implant_runtime(plan: object, idx: int) -> Tuple[str, np.ndarray, np.ndarray, float]:
+    if not isinstance(plan, ImplantPlan):
+        raise GuideError(f"implants[{idx}]: phải là ImplantPlan")
+    plat = np.asarray(_vec3_finite(plan.platform_lps, f"implants[{idx}].platform_lps"), dtype=np.float64)
+    axis_raw = np.asarray(_vec3_finite(plan.axis_lps, f"implants[{idx}].axis_lps"), dtype=np.float64)
+    norm = float(np.linalg.norm(axis_raw))
+    if not math.isfinite(norm) or abs(norm - 1.0) > 1e-6:
+        raise GuideError(f"implants[{idx}].axis_lps: phải là vector đơn vị hữu hạn")
+    axis = axis_raw / norm
+    diam = _num(plan.diameter_mm, f"implants[{idx}].diameter_mm", positive=True)
+    length = _num(plan.length_mm, f"implants[{idx}].length_mm", positive=True)
+    d_vec = length * axis
+    if not np.all(np.isfinite(plat + d_vec)):
+        raise GuideError(f"implants[{idx}]: apex_lps không hữu hạn")
+    return f"implant_{idx}", plat, d_vec, diam / 2.0
+
+
+def _validate_sleeve_runtime(
+    placement: object, idx: int
+) -> Tuple[str, Tuple[Tuple[np.ndarray, np.ndarray, float], ...]]:
+    if not isinstance(placement, SleevePlacement):
+        raise GuideError(f"sleeves[{idx}]: phải là SleevePlacement")
+    spec = placement.sleeve
+    if not isinstance(spec, SleeveSpec):
+        raise GuideError(f"sleeves[{idx}].sleeve: phải là SleeveSpec")
+    di = _num(spec.inner_diameter_mm, f"sleeves[{idx}].inner_diameter_mm", positive=True)
+    do = _num(spec.outer_diameter_mm, f"sleeves[{idx}].outer_diameter_mm", positive=True)
+    h = _num(spec.height_mm, f"sleeves[{idx}].height_mm", positive=True)
+    _num(spec.offset_mm, f"sleeves[{idx}].offset_mm", positive=False)
+    if do <= di:
+        raise GuideError(f"sleeves[{idx}]: outer_diameter_mm phải > inner_diameter_mm")
+    axis_raw = np.asarray(_vec3_finite(placement.axis_lps, f"sleeves[{idx}].axis_lps"), dtype=np.float64)
+    norm = float(np.linalg.norm(axis_raw))
+    if not math.isfinite(norm) or abs(norm - 1.0) > 1e-6:
+        raise GuideError(f"sleeves[{idx}].axis_lps: phải là vector đơn vị hữu hạn")
+    up = -(axis_raw / norm)
+    bottom = np.asarray(_vec3_finite(placement.bottom_center_lps, f"sleeves[{idx}].bottom_center_lps"), dtype=np.float64)
+    top = np.asarray(_vec3_finite(placement.top_center_lps, f"sleeves[{idx}].top_center_lps"), dtype=np.float64)
+    ref = np.asarray(_vec3_finite(placement.reference_point_lps, f"sleeves[{idx}].reference_point_lps"), dtype=np.float64)
+    body_vec = h * up
+    if float(np.linalg.norm((top - bottom) - body_vec)) > 1e-4 * max(1.0, h):
+        raise GuideError(f"sleeves[{idx}]: hình học bottom/top không nhất quán với axis_lps và height_mm")
+    pieces: List[Tuple[np.ndarray, np.ndarray, float]] = [(bottom, body_vec, do / 2.0)]
+    if spec.lip is not None:
+        if not isinstance(spec.lip, LipSpec):
+            raise GuideError(f"sleeves[{idx}].lip: phải là LipSpec")
+        lip_d = _num(spec.lip.diameter_mm, f"sleeves[{idx}].lip.diameter_mm", positive=True)
+        lip_h = _num(spec.lip.height_mm, f"sleeves[{idx}].lip.height_mm", positive=True)
+        if lip_d <= do:
+            raise GuideError(f"sleeves[{idx}]: lip.diameter_mm phải > outer_diameter_mm")
+        lip_vec = lip_h * up
+        if float(np.linalg.norm((ref - top) - lip_vec)) > 1e-4 * max(1.0, lip_h):
+            raise GuideError(f"sleeves[{idx}]: hình học lip không nhất quán")
+        pieces.append((top, lip_vec, lip_d / 2.0))
+    return f"sleeve_{idx}", tuple(pieces)
+
+
+def _validate_canal_runtime(item: object, idx: int) -> Tuple[str, np.ndarray, np.ndarray]:
+    """Trích ``(canal_id, points[N>=2, 3], seg_radii[N-1])`` fail-closed cho mỗi ống thần kinh."""
+    from ivn.canal import CanalPath
+
+    cid = f"canal_{idx}"
+    if isinstance(item, CanalPath):
+        pts = _strict_points_array(item.points, f"canal_polylines[{idx}].points", min_points=2)
+        cr = np.asarray(item.conservative_radii_mm, dtype=np.float64)
+        if cr.shape != (pts.shape[0],) or not np.all(np.isfinite(cr)) or np.any(cr <= 0.0):
+            raise GuideError(f"canal_polylines[{idx}]: bán kính ống thần kinh không hợp lệ")
+        seg_radii = np.maximum(cr[:-1], cr[1:])
+    elif isinstance(item, Mapping):
+        has_pts = "points" in item
+        has_pts_lps = "points_lps" in item
+        if has_pts == has_pts_lps:
+            raise GuideError(f"canal_polylines[{idx}]: cần đúng một khóa 'points' hoặc 'points_lps'")
+        raw_pts = item["points"] if has_pts else item["points_lps"]
+        if "radius_mm" not in item:
+            raise GuideError(f"canal_polylines[{idx}]: thiếu 'radius_mm'")
+        pts = _strict_points_array(raw_pts, f"canal_polylines[{idx}].points", min_points=2)
+        rad = _num(item["radius_mm"], f"canal_polylines[{idx}].radius_mm", positive=True)
+        seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
+        raw_id = item.get("canal_id", item.get("id"))
+        if raw_id is not None:
+            cid = _strict_str(raw_id, f"canal_polylines[{idx}].id")
+    elif isinstance(item, tuple) and len(item) == 2:
+        pts = _strict_points_array(item[0], f"canal_polylines[{idx}][0]", min_points=2)
+        rad = _num(item[1], f"canal_polylines[{idx}][1]", positive=True)
+        seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
+    elif (
+        not isinstance(item, (str, bytes, list, np.ndarray, bool, np.bool_, int, float))
+        and hasattr(item, "radius_mm")
+        and (hasattr(item, "points") or hasattr(item, "points_lps"))
+    ):
+        raw_pts = getattr(item, "points") if hasattr(item, "points") else getattr(item, "points_lps")
+        pts = _strict_points_array(raw_pts, f"canal_polylines[{idx}].points", min_points=2)
+        rad = _num(getattr(item, "radius_mm"), f"canal_polylines[{idx}].radius_mm", positive=True)
+        seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
+        raw_id = getattr(item, "canal_id", getattr(item, "id", None))
+        if raw_id is not None:
+            cid = _strict_str(raw_id, f"canal_polylines[{idx}].id")
+    else:
+        raise GuideError(f"canal_polylines[{idx}]: định dạng polyline ống thần kinh không hợp lệ")
+
+    seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    if not np.all(np.isfinite(seg_lens)) or np.any(seg_lens <= _MIN_SEG_LEN_MM):
+        raise GuideError(f"canal_polylines[{idx}]: chứa đoạn thẳng suy biến (hai điểm liên tiếp trùng nhau)")
+    return cid, pts, seg_radii
+
+
+def _classify_clearance(
+    pin_id: str,
+    target_kind: str,
+    target_id: str,
+    centerline_dist_mm: float,
+    clearance_mm: float,
+    threshold_mm: float,
+) -> FixationPinClearanceItem:
+    margin = clearance_mm - threshold_mm
+    if clearance_mm < -_CLEARANCE_TOL_MM:
+        status = "COLLISION"
+        passed = False
+        reason = (
+            f"Va chạm hình học {target_kind} ({clearance_mm:+.3f} mm < 0.000 mm, "
+            f"ngưỡng yêu cầu {threshold_mm:.3f} mm)"
+        )
+    elif clearance_mm < threshold_mm - _CLEARANCE_TOL_MM:
+        status = "BELOW_THRESHOLD"
+        passed = False
+        reason = (
+            f"Khe hở tới {target_kind} nhỏ hơn ngưỡng ({clearance_mm:.3f} mm < {threshold_mm:.3f} mm)"
+        )
+    else:
+        status = "PASS"
+        passed = True
+        reason = f"Đạt khe hở tối thiểu tới {target_kind} ({clearance_mm:.3f} mm >= {threshold_mm:.3f} mm)"
+    return FixationPinClearanceItem(
+        pin_id=pin_id,
+        target_kind=target_kind,
+        target_id=target_id,
+        clearance_mm=float(clearance_mm),
+        threshold_mm=float(threshold_mm),
+        margin_mm=float(margin),
+        passed=passed,
+        status=status,
+        centerline_distance_mm=float(centerline_dist_mm),
+        reason=reason,
+    )
+
+
+def evaluate_fixation_pin_clearances(
+    pins: Sequence[FixationPinSpec],
+    *,
+    implants: Sequence[ImplantPlan] = (),
+    sleeves: Sequence[SleevePlacement] = (),
+    canal_polylines: Sequence[Any] = (),
+    min_pin_to_implant_mm: float,
+    min_pin_to_pin_mm: float,
+    min_pin_to_canal_mm: float,
+    min_pin_to_sleeve_mm: float,
+    min_bone_engagement_mm: Optional[float] = None,
+    bone_mask: Any = None,
+    bone_affine: Any = None,
+) -> FixationPinClearanceReport:
+    """Đánh giá khoảng cách 3D chính xác (bất biến SE(3) ở 1000 mm) và độ neo xương cho chốt cố định.
+
+    Mọi ngưỡng khoảng cách lâm sàng đều bắt buộc truyền tường minh (0 ngưỡng cứng).
+    Fail closed (:class:`GuideError`) với NaN/Inf/bool/np.bool_, hình học suy biến/rỗng,
+    trùng ``pin_id`` hoặc ngưỡng âm. Nếu cấp ``bone_mask`` + ``bone_affine`` +
+    ``min_bone_engagement_mm`` mà chốt vượt ngoài FOV -> trả ``UNKNOWN`` (không suy đoán).
+    """
+    thr_imp = _num(min_pin_to_implant_mm, "min_pin_to_implant_mm", positive=False)
+    thr_pin = _num(min_pin_to_pin_mm, "min_pin_to_pin_mm", positive=False)
+    thr_canal = _num(min_pin_to_canal_mm, "min_pin_to_canal_mm", positive=False)
+    thr_sleeve = _num(min_pin_to_sleeve_mm, "min_pin_to_sleeve_mm", positive=False)
+
+    bone_args = (min_bone_engagement_mm is not None, bone_mask is not None, bone_affine is not None)
+    if any(bone_args) and not all(bone_args):
+        raise GuideError(
+            "Phải cung cấp đồng thời đủ bộ (bone_mask, bone_affine, min_bone_engagement_mm) hoặc bỏ trống cả ba"
+        )
+    thr_bone: Optional[float] = None
+    validated_mask: Optional[np.ndarray] = None
+    validated_affine: Optional[np.ndarray] = None
+    if all(bone_args):
+        thr_bone = _num(min_bone_engagement_mm, "min_bone_engagement_mm", positive=False)
+        validated_mask, validated_affine = _validate_bone_mask(bone_mask, bone_affine)
+
+    raw_pins = _require_sequence(pins, "pins")
+    if not raw_pins:
+        raise GuideError("pins: cần ít nhất 1 FixationPinSpec")
+    parsed_pins = [_validate_pin_runtime(p, idx) for idx, p in enumerate(raw_pins)]
+    seen_ids: set = set()
+    for pid, _, _, _, _ in parsed_pins:
+        if pid in seen_ids:
+            raise GuideError(f"Trùng mã chốt cố định pin_id={pid!r}")
+        seen_ids.add(pid)
+
+    raw_implants = _require_sequence(implants, "implants")
+    parsed_implants = [_validate_implant_runtime(imp, idx) for idx, imp in enumerate(raw_implants)]
+
+    raw_sleeves = _require_sequence(sleeves, "sleeves")
+    parsed_sleeves = [_validate_sleeve_runtime(sl, idx) for idx, sl in enumerate(raw_sleeves)]
+
+    raw_canals = _require_sequence(canal_polylines, "canal_polylines")
+    parsed_canals = [_validate_canal_runtime(cn, idx) for idx, cn in enumerate(raw_canals)]
+
+    items: List[FixationPinClearanceItem] = []
+
+    # 1. Pin ↔ Implant
+    for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
+        p_vec = p_len * p_axis
+        for imp_id, imp_plat, imp_vec, imp_rad in parsed_implants:
+            center_d = _seg_seg_dist_rel(p_entry - imp_plat, p_vec, imp_vec)
+            clr = center_d - p_rad - imp_rad
+            items.append(_classify_clearance(pid, "implant", imp_id, center_d, clr, thr_imp))
+
+    # 2. Pin ↔ Pin (mỗi cặp vô hướng i < j đúng một lần)
+    for i in range(len(parsed_pins)):
+        pid_a, a_entry, a_axis, a_rad, a_len = parsed_pins[i]
+        a_vec = a_len * a_axis
+        for j in range(i + 1, len(parsed_pins)):
+            pid_b, b_entry, b_axis, b_rad, b_len = parsed_pins[j]
+            b_vec = b_len * b_axis
+            center_d = _seg_seg_dist_rel(a_entry - b_entry, a_vec, b_vec)
+            clr = center_d - a_rad - b_rad
+            items.append(_classify_clearance(pid_a, "pin", pid_b, center_d, clr, thr_pin))
+
+    # 3. Pin ↔ Guide Sleeve (thân ống + vành lip nếu có)
+    for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
+        p_vec = p_len * p_axis
+        for sl_id, pieces in parsed_sleeves:
+            best_clr = math.inf
+            best_center = math.inf
+            for origin, seg_vec, seg_rad in pieces:
+                c_dist = _seg_seg_dist_rel(p_entry - origin, p_vec, seg_vec)
+                clr = c_dist - p_rad - seg_rad
+                if clr < best_clr:
+                    best_clr = clr
+                    best_center = c_dist
+            items.append(_classify_clearance(pid, "sleeve", sl_id, best_center, best_clr, thr_sleeve))
+
+    # 4. Pin ↔ IAN Canal Polyline Tube
+    for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
+        p_vec = p_len * p_axis
+        for cid, pts, seg_radii in parsed_canals:
+            best_clr = math.inf
+            best_center = math.inf
+            for k in range(len(seg_radii)):
+                seg_origin = pts[k]
+                seg_vec = pts[k + 1] - seg_origin
+                c_dist = _seg_seg_dist_rel(p_entry - seg_origin, p_vec, seg_vec)
+                clr = c_dist - p_rad - float(seg_radii[k])
+                if clr < best_clr:
+                    best_clr = clr
+                    best_center = c_dist
+            items.append(_classify_clearance(pid, "canal", cid, best_center, best_clr, thr_canal))
+
+    # 5. Độ neo xương dọc trục chốt (nếu có bone_mask + bone_affine + min_bone_engagement_mm)
+    if validated_mask is not None and validated_affine is not None and thr_bone is not None:
+        for pid, p_entry, p_axis, _, p_len in parsed_pins:
+            eng = _measure_pin_bone_engagement_mm(p_entry, p_axis, p_len, validated_mask, validated_affine)
+            if eng is None:
+                items.append(
+                    FixationPinClearanceItem(
+                        pin_id=pid,
+                        target_kind="bone_engagement",
+                        target_id="bone_mask",
+                        clearance_mm=None,
+                        threshold_mm=float(thr_bone),
+                        margin_mm=None,
+                        passed=False,
+                        status="UNKNOWN",
+                        centerline_distance_mm=None,
+                        reason="Chốt cố định vượt ngoài phạm vi FOV của mask xương — không kết luận được",
+                    )
+                )
+            elif eng < thr_bone - _CLEARANCE_TOL_MM:
+                items.append(
+                    FixationPinClearanceItem(
+                        pin_id=pid,
+                        target_kind="bone_engagement",
+                        target_id="bone_mask",
+                        clearance_mm=float(eng),
+                        threshold_mm=float(thr_bone),
+                        margin_mm=float(eng - thr_bone),
+                        passed=False,
+                        status="INSUFFICIENT_BONE",
+                        centerline_distance_mm=None,
+                        reason=f"Độ neo xương chưa đạt ngưỡng ({eng:.3f} mm < {thr_bone:.3f} mm)",
+                    )
+                )
+            else:
+                items.append(
+                    FixationPinClearanceItem(
+                        pin_id=pid,
+                        target_kind="bone_engagement",
+                        target_id="bone_mask",
+                        clearance_mm=float(eng),
+                        threshold_mm=float(thr_bone),
+                        margin_mm=float(eng - thr_bone),
+                        passed=True,
+                        status="PASS",
+                        centerline_distance_mm=None,
+                        reason=f"Độ neo xương đạt ngưỡng ({eng:.3f} mm >= {thr_bone:.3f} mm)",
+                    )
+                )
+
+    def _min_kind(kind: str) -> Optional[float]:
+        vals = [it.clearance_mm for it in items if it.target_kind == kind]
+        if not vals or any(v is None for v in vals):
+            return None
+        return float(min(v for v in vals if v is not None))
+
+    has_collision = any(it.status == "COLLISION" for it in items)
+    has_unknown = any(it.status == "UNKNOWN" for it in items)
+    passed = (not has_unknown) and all(it.passed for it in items)
+    if has_collision:
+        overall = "COLLISION"
+    elif has_unknown:
+        overall = "UNKNOWN"
+    elif not passed:
+        overall = "FAIL"
+    else:
+        overall = "PASS"
+
+    violations = tuple(
+        f"[{it.status}] {it.target_kind}: {it.reason}" for it in items if not it.passed
+    )
+    return FixationPinClearanceReport(
+        pins=tuple(raw_pins),
+        items=tuple(items),
+        min_pin_to_implant_mm=float(thr_imp),
+        min_pin_to_pin_mm=float(thr_pin),
+        min_pin_to_canal_mm=float(thr_canal),
+        min_pin_to_sleeve_mm=float(thr_sleeve),
+        min_bone_engagement_mm=None if thr_bone is None else float(thr_bone),
+        min_implant_clearance_mm=_min_kind("implant"),
+        min_pin_clearance_mm=_min_kind("pin"),
+        min_sleeve_clearance_mm=_min_kind("sleeve"),
+        min_canal_clearance_mm=_min_kind("canal"),
+        min_measured_bone_engagement_mm=_min_kind("bone_engagement"),
+        has_collision=has_collision,
+        has_unknown=has_unknown,
+        passed=passed,
+        overall_status=overall,
+        violations=violations,
+    )
