@@ -1,0 +1,1449 @@
+"""Wave 15 Work Package V2-132 tests:
+- BSP-M5-06 / BSP-M7-05: Angulated Screw-Channel (ASC) Emergence-Zone, Facial-Esthetic Exit &
+  Restorative Ceramic Wall-Thickness QC (`ivn/asc_emergence_qc.py`)
+- Chairside tamper-proof, monkeypatch-proof read-only Slicer logic wrapper
+  (`ImplantVNLib.logic.asc_emergence_step`)
+"""
+from __future__ import annotations
+
+import ast
+import collections
+import copy
+import dataclasses
+import importlib.util
+import json
+import math
+import os
+import sys
+import types
+import unicodedata
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SLICER_PKG_DIR = REPO_ROOT / "slicer" / "ImplantVN"
+if str(SLICER_PKG_DIR) not in sys.path:
+    sys.path.insert(0, str(SLICER_PKG_DIR))
+
+from ivn.asc_emergence_qc import (  # noqa: E402
+    ASC_FAILURE_REASONS,
+    ASC_FAILURE_REASONS_ORDER,
+    AscEmergenceQC,
+    AscEmergenceQCError,
+    AscEmergenceThresholds,
+    AscImplantSiteSpec,
+    AscPhiF06Error,
+    evaluate_asc_emergence_qc,
+)
+from ivn.phi_f06_guard import (  # noqa: E402
+    DICOM_FORBIDDEN_IDENTIFIER_TAGS,
+    PhiF06GuardError,
+)
+from ivn.review import Artifact, ReviewGraph  # noqa: E402
+
+try:
+    from ImplantVNLib.logic.asc_emergence_step import (  # noqa: E402
+        AscEmergenceStepError,
+        AscStepPhiF06Error,
+        asc_emergence_diagnostics,
+    )
+except ModuleNotFoundError as _imp_exc:
+    if _imp_exc.name != "pydicom":
+        raise
+    if "ImplantVNLib" not in sys.modules:
+        _pkg_root = types.ModuleType("ImplantVNLib")
+        _pkg_root.__path__ = [str(SLICER_PKG_DIR / "ImplantVNLib")]  # type: ignore[attr-defined]
+        sys.modules["ImplantVNLib"] = _pkg_root
+    if "ImplantVNLib.logic" not in sys.modules:
+        _pkg_logic = types.ModuleType("ImplantVNLib.logic")
+        _pkg_logic.__path__ = [str(SLICER_PKG_DIR / "ImplantVNLib" / "logic")]  # type: ignore[attr-defined]
+        sys.modules["ImplantVNLib.logic"] = _pkg_logic
+    _step_file = SLICER_PKG_DIR / "ImplantVNLib" / "logic" / "asc_emergence_step.py"
+    _step_spec = importlib.util.spec_from_file_location("ImplantVNLib.logic.asc_emergence_step", _step_file)
+    assert _step_spec is not None and _step_spec.loader is not None
+    _step_mod = importlib.util.module_from_spec(_step_spec)
+    sys.modules["ImplantVNLib.logic.asc_emergence_step"] = _step_mod
+    _step_spec.loader.exec_module(_step_mod)
+    AscEmergenceStepError = _step_mod.AscEmergenceStepError
+    AscStepPhiF06Error = _step_mod.AscStepPhiF06Error
+    asc_emergence_diagnostics = _step_mod.asc_emergence_diagnostics
+
+
+# ---------------------------------------------------------------------------
+# Helpers & exact analytical closed crown mesh generators
+# ---------------------------------------------------------------------------
+
+
+class _EvilInt(int):
+    pass
+
+
+class _EvilFloat(float):
+    pass
+
+
+class _EvilStr(str):
+    def __new__(cls, clean: str, secret: str = "PatientName=NguyenVanA") -> "_EvilStr":
+        obj = super().__new__(cls, clean)
+        obj._secret = secret
+        return obj
+
+    def __str__(self) -> str:
+        return self._secret
+
+
+class _EvilList(list):
+    pass
+
+
+class _SubArray(np.ndarray):
+    pass
+
+
+def _random_so3(seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    a = rng.normal(size=(3, 3))
+    q, r = np.linalg.qr(a)
+    d = np.sign(np.diag(r))
+    d[d == 0.0] = 1.0
+    q = q @ np.diag(d)
+    if np.linalg.det(q) < 0.0:
+        q[:, 0] *= -1.0
+    return q
+
+
+def _snapshot_review_graph(g: ReviewGraph) -> Tuple[Dict[str, Tuple[str, int, str]], List[Dict[str, Any]]]:
+    arts = {k: (v.state, v.version, v.kind) for k, v in g.a.items()}
+    return arts, copy.deepcopy(g.log)
+
+
+def _to_unwelded_stl_soup(verts: np.ndarray, faces: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Convert an indexed triangle mesh into an unwelded STL triangle soup ``(3*M, 3)``."""
+    soup_v = np.ascontiguousarray(verts[faces].reshape(-1, 3), dtype=np.float64)
+    soup_f = np.arange(len(soup_v), dtype=np.int64).reshape(-1, 3)
+    return soup_v, soup_f
+
+
+def _make_closed_box_mesh(
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    z0: float,
+    z1: float,
+    *,
+    invert: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed manifold axis-aligned box with exact outward normals (or inverted if ``invert=True``)."""
+    verts = np.array(
+        [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x0, y1, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [x1, y1, z1],
+            [x0, y1, z1],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.array(
+        [
+            [0, 2, 1],
+            [0, 3, 2],  # bottom (-Z)
+            [4, 5, 6],
+            [4, 6, 7],  # top (+Z)
+            [0, 1, 5],
+            [0, 5, 4],  # -Y (palatal)
+            [2, 3, 7],
+            [2, 7, 6],  # +Y (facial)
+            [0, 4, 7],
+            [0, 7, 3],  # -X
+            [1, 2, 6],
+            [1, 6, 5],  # +X
+        ],
+        dtype=np.int64,
+    )
+    if invert:
+        faces = faces[:, ::-1].copy()
+    return verts, faces
+
+
+def _make_closed_cylinder_mesh(
+    radius_mm: float,
+    z0: float,
+    z1: float,
+    *,
+    n_theta: int = 48,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed watertight cylinder centered on +Z with shared top/bottom fan apex vertices at (0, 0, z)."""
+    thetas = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    verts: List[List[float]] = []
+    for z in (z0, z1):
+        for th in thetas:
+            verts.append([radius_mm * math.cos(float(th)), radius_mm * math.sin(float(th)), float(z)])
+    bot_c = len(verts)
+    verts.append([0.0, 0.0, float(z0)])
+    top_c = len(verts)
+    verts.append([0.0, 0.0, float(z1)])
+
+    faces: List[List[int]] = []
+    for i in range(n_theta):
+        j = (i + 1) % n_theta
+        faces.append([i, j, n_theta + j])
+        faces.append([i, n_theta + j, n_theta + i])
+        faces.append([bot_c, j, i])
+        faces.append([top_c, n_theta + i, n_theta + j])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _make_anterior_incisor_crown_mesh(
+    *,
+    half_md_mm: float = 4.0,
+    y_palatal_cervical_mm: float = -3.2,
+    y_facial_cervical_mm: float = 3.2,
+    z_cingulum_mm: float = 3.0,
+    y_incisal_palatal_mm: float = 0.2,
+    y_incisal_facial_mm: float = 1.8,
+    height_mm: float = 10.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact closed watertight outward-oriented anterior maxillary central incisor prism (FDI 11).
+
+    Sagittal 5-vertex tooth profile in ``(y_facial, z_coronal)`` extruded across ``x in [-half_md, +half_md]``:
+      0: (y_palatal_cervical, 0)       -- palatal cervical margin
+      1: (y_facial_cervical,  0)       -- labial/facial cervical margin
+      2: (y_incisal_facial,   height)  -- facial-incisal line angle
+      3: (y_incisal_palatal,  height)  -- palatal-incisal edge
+      4: (y_palatal_cervical, z_cing)  -- palatal cingulum crest
+    """
+    profile_yz = [
+        (y_palatal_cervical_mm, 0.0),
+        (y_facial_cervical_mm, 0.0),
+        (y_incisal_facial_mm, height_mm),
+        (y_incisal_palatal_mm, height_mm),
+        (y_palatal_cervical_mm, z_cingulum_mm),
+    ]
+    # Left (-X, indices 0..4) and Right (+X, indices 5..9).
+    # In (y, z), profile_yz is counter-clockwise (area > 0), so e_y x e_z = +e_x:
+    # Right (+X) cap uses CCW winding (5..9), Left (-X) cap uses reversed winding.
+    verts: List[List[float]] = []
+    for x_val in (-half_md_mm, +half_md_mm):
+        for y_val, z_val in profile_yz:
+            verts.append([x_val, y_val, z_val])
+
+    faces: List[List[int]] = []
+    # 5 extruded perimeter quads (outward normals):
+    # For CCW loop in (y, z), edge p_k -> p_{k+1} has outward 2D normal (dz, -dy);
+    #(-X -> +X) crossed with (0, dy, dz) gives (0, -dz, dy), so quad (R_k, L_k, L_{k+1}, R_{k+1}) points outward!
+    for k in range(5):
+        kn = (k + 1) % 5
+        lk, lkn = k, kn
+        rk, rkn = 5 + k, 5 + kn
+        faces.append([rk, lk, lkn])
+        faces.append([rk, lkn, rkn])
+
+    # Left (-X) cap (convex pentagon fan 0-2-1, 0-3-2, 0-4-3)
+    faces.extend([[0, 2, 1], [0, 3, 2], [0, 4, 3]])
+    # Right (+X) cap (convex pentagon fan 5-6-7, 5-7-8, 5-8-9)
+    faces.extend([[5, 6, 7], [5, 7, 8], [5, 8, 9]])
+
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _make_box_with_narrow_facial_concavity(
+    *,
+    half_x: float = 3.5,
+    y_palatal: float = -3.5,
+    y_facial: float = 3.5,
+    z0: float = 0.0,
+    z1: float = 10.0,
+    pit_x: float = 0.07,
+    pit_z: float = 5.37,
+    pit_y_tip: float = 1.40,
+    pit_width_mm: float = 0.10,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed watertight box whose +Y facial wall has a narrow ``0.1 mm`` inward concavity poking to ``pit_y_tip``."""
+    hw = 0.5 * pit_width_mm
+    verts = np.array(
+        [
+            [-half_x, y_palatal, z0],  # 0
+            [+half_x, y_palatal, z0],  # 1
+            [+half_x, y_facial, z0],   # 2
+            [-half_x, y_facial, z0],   # 3
+            [-half_x, y_palatal, z1],  # 4
+            [+half_x, y_palatal, z1],  # 5
+            [+half_x, y_facial, z1],   # 6
+            [-half_x, y_facial, z1],   # 7
+            # Inner 0.1 mm rim on +Y facial wall (3->2->6->7 viewed from +Y has +X left, +Z up)
+            [pit_x - hw, y_facial, pit_z - hw],  # 8 (bottom-left in (-x, +z) -> Wait: use exact (x, z))
+            [pit_x + hw, y_facial, pit_z - hw],  # 9
+            [pit_x + hw, y_facial, pit_z + hw],  # 10
+            [pit_x - hw, y_facial, pit_z + hw],  # 11
+            [pit_x, pit_y_tip, pit_z],           # 12 inward concavity apex!
+        ],
+        dtype=np.float64,
+    )
+    # Verify +Y face normal: on original box, +Y face was [2, 3, 7], [2, 7, 6].
+    # Check (v3 - v2) x (v7 - v2) = (-2*hx, 0, 0) x (-2*hx, 0, dz) = (0, +2*hx*dz, 0) -> +Y outward!
+    # In (x, z) coordinates, e_z x e_x = +e_y, so clockwise in (x, z) gives +Y outward normal:
+    # Outer loop in (x, z): 3(-hx, z0) -> 7(-hx, z1) -> 6(+hx, z1) -> 2(+hx, z0) is clockwise in (x, z)!
+    # Inner loop matching clockwise in (x, z): 8(-hw, -hw) -> 11(-hw, +hw) -> 10(+hw, +hw) -> 9(+hw, -hw)!
+    faces = np.array(
+        [
+            [0, 2, 1],
+            [0, 3, 2],  # bottom (-Z)
+            [4, 5, 6],
+            [4, 6, 7],  # top (+Z)
+            [0, 1, 5],
+            [0, 5, 4],  # -Y
+            [0, 4, 7],
+            [0, 7, 3],  # -X
+            [1, 2, 6],
+            [1, 6, 5],  # +X
+            # Subdivided +Y facial wall around the 0.1 mm square opening:
+            [3, 7, 11],
+            [3, 11, 8],
+            [7, 6, 10],
+            [7, 10, 11],
+            [6, 2, 9],
+            [6, 9, 10],
+            [2, 3, 8],
+            [2, 8, 9],
+            # 4 inward pyramid faces of the 0.1 mm facial concavity (outward from solid points into the pit +Y!):
+            [8, 11, 12],
+            [11, 10, 12],
+            [10, 9, 12],
+            [9, 8, 12],
+        ],
+        dtype=np.int64,
+    )
+    return verts, faces
+
+
+def _make_c_shaped_overhang_crown_mesh() -> Tuple[np.ndarray, np.ndarray]:
+    """Closed single-component C-shaped overhanging crown where a vertical bore at (0, 0) exits at z=5 and re-enters overhang at z=7..9."""
+    # Extrude a 2D C-polygon in (y, z) across x in [-3, +3]:
+    # Counter-clockwise in (y, z):
+    # (-3, 0) -> (+3, 0) -> (+3, 4) -> (-1, 4) -> (-1, 7) -> (+2, 7) -> (+2, 10) -> (-3, 10)
+    # Wait: along y=0, z goes inside [0, 4], exits at z=4 into pocket (4, 7), and re-enters overhang [7, 10]!
+    prof = [
+        (-3.0, 0.0),   # 0
+        (3.0, 0.0),    # 1
+        (3.0, 4.0),    # 2
+        (-1.5, 4.0),   # 3
+        (-1.5, 7.0),   # 4
+        (2.5, 7.0),    # 5
+        (2.5, 10.0),   # 6
+        (-3.0, 10.0),  # 7
+    ]
+    n_p = len(prof)
+    verts: List[List[float]] = []
+    for xv in (-3.0, 3.0):
+        for yv, zv in prof:
+            verts.append([xv, yv, zv])
+
+    faces: List[List[int]] = []
+    for k in range(n_p):
+        kn = (k + 1) % n_p
+        rk, rkn = n_p + k, n_p + kn
+        faces.append([rk, k, kn])
+        faces.append([rk, kn, rkn])
+
+    # Decompose non-convex C-polygon into 3 convex rectangles in (y, z):
+    # Bottom bar [0, 1, 2, 3'] -> split using existing vertices:
+    # Triangulation of CCW C-polygon (0..7):
+    # Triangles in CCW order (verified non-overlapping inside C):
+    ccw_tris = [
+        (0, 1, 2),
+        (0, 2, 3),
+        (0, 3, 4),
+        (0, 4, 7),
+        (4, 5, 6),
+        (4, 6, 7),
+    ]
+    for a, b, c in ccw_tris:
+        faces.append([a, c, b])  # Left (-X) cap
+        faces.append([n_p + a, n_p + b, n_p + c])  # Right (+X) cap
+
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _default_thresholds(**overrides: Any) -> AscEmergenceThresholds:
+    kw: Dict[str, Any] = dict(
+        max_allowed_asc_angle_deg=25.0,
+        min_facial_margin_from_incisal_mm=1.5,
+        min_ceramic_wall_thickness_mm=0.8,
+        max_exit_facial_cos=0.15,
+        min_channel_length_mm=3.0,
+    )
+    kw.update(overrides)
+    return AscEmergenceThresholds(**kw)
+
+
+def _default_site_spec(**overrides: Any) -> AscImplantSiteSpec:
+    kw: Dict[str, Any] = dict(
+        site_id="IMP-11",
+        platform_lps=(0.0, 0.0, 0.0),
+        implant_axis_lps=(0.0, 0.0, 1.0),
+        facial_normal_lps=(0.0, 1.0, 0.0),
+        screw_channel_radius_mm=1.0,
+        pivot_offset_coronal_mm=1.5,
+        asc_angle_deg=0.0,
+        asc_tilt_direction_lps=None,
+        is_esthetic_zone=True,
+    )
+    kw.update(overrides)
+    return AscImplantSiteSpec(**kw)
+
+
+# ---------------------------------------------------------------------------
+# Section A: Analytical Anterior Tooth Straight FAIL -> 20° ASC Rescue PASS -> 30° Angle FAIL
+# ---------------------------------------------------------------------------
+
+
+def test_01_anterior_incisor_straight_labial_fail_rescued_by_20deg_palatal_asc_and_30deg_angle_fail() -> None:
+    v_inc, f_inc = _make_anterior_incisor_crown_mesh()
+    thr = _default_thresholds(
+        max_allowed_asc_angle_deg=25.0,
+        min_facial_margin_from_incisal_mm=1.5,
+        min_ceramic_wall_thickness_mm=0.8,
+        max_exit_facial_cos=0.15,
+        min_channel_length_mm=3.0,
+    )
+
+    # Anterior maxillary ridge implant tilted 12° labially (+Y) from platform (0, +0.3, 0):
+    imp_tilt_rad = math.radians(12.0)
+    imp_axis = (0.0, math.sin(imp_tilt_rad), math.cos(imp_tilt_rad))
+    piv_off = 1.5
+    piv_y = 0.3 + piv_off * math.sin(imp_tilt_rad)
+    piv_z = piv_off * math.cos(imp_tilt_rad)
+
+    # 1. Straight channel (0° ASC): perforates the labial enamel wall!
+    # Labial plane: y(z) = 3.2 - 0.14 * z  =>  piv_y + s*sin(12°) = 3.2 - 0.14*(piv_z + s*cos(12°))
+    exp_s_labial = (3.2 - 0.14 * piv_z - piv_y) / (math.sin(imp_tilt_rad) + 0.14 * math.cos(imp_tilt_rad))
+    exp_labial_cos = 10.0 / math.hypot(10.0, 1.4)
+
+    spec_0 = _default_site_spec(
+        site_id="FDI-11",
+        platform_lps=(0.0, 0.3, 0.0),
+        implant_axis_lps=imp_axis,
+        facial_normal_lps=(0.0, 1.0, 0.0),
+        screw_channel_radius_mm=0.9,
+        pivot_offset_coronal_mm=piv_off,
+        asc_angle_deg=0.0,
+    )
+    qc_0 = evaluate_asc_emergence_qc(spec_0, v_inc, f_inc, thresholds=thr, case_id="ASC-11")
+    assert qc_0.status == "FAIL" and qc_0.passed is False
+    assert qc_0.mesh_topology_valid is True and qc_0.channel_exits_crown is True
+    assert "FACIAL_ESTHETIC_EXIT_VIOLATION" in qc_0.failure_reasons
+    assert qc_0.exit_facial_cos == pytest.approx(exp_labial_cos, abs=1e-12)
+    assert qc_0.channel_length_mm == pytest.approx(exp_s_labial, abs=1e-12)
+    assert qc_0.evidence_tier == "ESTIMATED"
+    assert qc_0.review_mode == "draft_ai"
+    assert qc_0.requires_doctor_confirmation is True
+
+    # 2. 20° palatal ASC (default -facial_normal projection -> u_asc tilted -8° palatally from +Z!):
+    # Palatal fossa plane from (-3.2, 3.0) to (+0.2, 10.0):
+    # y(z) = -3.2 + (3.4 / 7.0) * (z - 3.0), outward normal = unit(0, -7.0, 3.4)!
+    asc_net_rad = math.radians(-8.0)  # 12° - 20° = -8°
+    slope_p = 3.4 / 7.0
+    exp_s_pal = (-3.2 + slope_p * (piv_z - 3.0) - piv_y) / (
+        math.sin(asc_net_rad) - slope_p * math.cos(asc_net_rad)
+    )
+    exp_pal_cos = -7.0 / math.hypot(7.0, 3.4)
+    exp_exit_y = piv_y + exp_s_pal * math.sin(asc_net_rad)
+    exp_exit_z = piv_z + exp_s_pal * math.cos(asc_net_rad)
+    # Facial-incisal edge is at (y=+1.8, z=10.0):
+    exp_fi_margin = math.hypot(1.8 - exp_exit_y, 10.0 - exp_exit_z) - 0.9
+
+    spec_20 = dataclasses.replace(spec_0, asc_angle_deg=20.0)
+    qc_20 = evaluate_asc_emergence_qc(spec_20, v_inc, f_inc, thresholds=thr, case_id="ASC-11")
+    assert qc_20.status == "PASS" and qc_20.passed is True
+    assert qc_20.failure_reasons == ()
+    assert qc_20.exit_facial_cos == pytest.approx(exp_pal_cos, abs=1e-12)
+    assert qc_20.channel_length_mm == pytest.approx(exp_s_pal, abs=1e-12)
+    assert qc_20.exit_point_lps == pytest.approx((0.0, exp_exit_y, exp_exit_z), abs=1e-12)
+    assert qc_20.facial_incisal_margin_mm == pytest.approx(exp_fi_margin, abs=1e-12)
+    assert qc_20.min_wall_thickness_mm is not None and qc_20.min_wall_thickness_mm > 0.8
+
+    # 3. 30° palatal ASC (> max_allowed_asc_angle_deg = 25.0°): fails ASC_ANGLE_EXCEEDED!
+    spec_30 = dataclasses.replace(spec_0, asc_angle_deg=30.0)
+    qc_30 = evaluate_asc_emergence_qc(spec_30, v_inc, f_inc, thresholds=thr, case_id="ASC-11")
+    assert qc_30.status == "FAIL" and qc_30.passed is False
+    assert "ASC_ANGLE_EXCEEDED" in qc_30.failure_reasons
+
+    # 4. Incisal-edge exit (exit_facial_cos == 0.0 <= 0.15, sufficient ceramic wall >= 0.30 mm,
+    # yet facial_incisal_margin_mm < 1.5 mm) -> isolates FACIAL_ESTHETIC_EXIT_VIOLATION!
+    # Tilt 9.0° palatally -> net +3.0° labial -> hits flat incisal table center y ~ 1.059 in [0.2, 1.8] at z=10.0!
+    spec_inc = dataclasses.replace(spec_0, asc_angle_deg=9.0, screw_channel_radius_mm=0.35)
+    qc_inc = evaluate_asc_emergence_qc(
+        spec_inc,
+        v_inc,
+        f_inc,
+        thresholds=dataclasses.replace(thr, min_ceramic_wall_thickness_mm=0.30),
+        case_id="ASC-11",
+    )
+    assert qc_inc.status == "FAIL" and qc_inc.passed is False
+    assert qc_inc.exit_facial_cos == pytest.approx(0.0, abs=1e-12)
+    assert qc_inc.facial_incisal_margin_mm < 1.5
+    assert qc_inc.failure_reasons == ("FACIAL_ESTHETIC_EXIT_VIOLATION",)
+
+    # 5. Posterior non-esthetic zone (is_esthetic_zone=False): facial exit cosine does NOT trigger esthetic violation.
+    spec_post = dataclasses.replace(spec_0, site_id="FDI-46", is_esthetic_zone=False)
+    qc_post = evaluate_asc_emergence_qc(
+        spec_post,
+        v_inc,
+        f_inc,
+        thresholds=_default_thresholds(min_ceramic_wall_thickness_mm=0.5),
+        case_id="ASC-46",
+    )
+    assert "FACIAL_ESTHETIC_EXIT_VIOLATION" not in qc_post.failure_reasons
+    assert qc_post.status == "PASS"
+
+
+# ---------------------------------------------------------------------------
+# Section B: Exact Continuous Wall Thickness, 0.4 mm Thin Wall & 0.1 mm Concavity
+# ---------------------------------------------------------------------------
+
+
+def test_02_exact_box_and_cylinder_wall_thickness_thin_0_4mm_wall_and_0_1mm_concavity() -> None:
+    thr = _default_thresholds(min_ceramic_wall_thickness_mm=0.8, min_channel_length_mm=3.0)
+
+    # 1. Coaxial box [-3, 3]^2 x [0, 10] (hits diagonal shared edge, wall=2.0) & 48-fan cylinder (hits apex, wall=3*cos(pi/48)-1):
+    for (v_sym, f_sym), exp_wall in (
+        (_make_closed_box_mesh(-3.0, 3.0, -3.0, 3.0, 0.0, 10.0), 2.0),
+        (_make_closed_cylinder_mesh(3.0, 0.0, 10.0, n_theta=48), 3.0 * math.cos(math.pi / 48.0) - 1.0),
+    ):
+        qc_sym = evaluate_asc_emergence_qc(
+            _default_site_spec(pivot_offset_coronal_mm=0.0, screw_channel_radius_mm=1.0),
+            v_sym,
+            f_sym,
+            thresholds=thr,
+        )
+        assert qc_sym.status == "PASS" and qc_sym.passed is True
+        assert qc_sym.min_wall_thickness_mm == pytest.approx(exp_wall, abs=1e-12)
+        assert qc_sym.channel_length_mm == pytest.approx(10.0, abs=1e-12)
+        assert qc_sym.facial_incisal_margin_mm == pytest.approx(2.0, abs=1e-12)
+        assert qc_sym.exit_normal_lps == pytest.approx((0.0, 0.0, 1.0), abs=1e-12)
+
+    # 2. Thin facial wall: y_facial = +1.4 mm with R_bore = 1.0 mm -> exact 0.400000000000 mm < 0.8 mm -> FAIL!
+    v_thin, f_thin = _make_closed_box_mesh(-3.0, 3.0, -3.0, 1.4, 0.0, 10.0)
+    qc_thin = evaluate_asc_emergence_qc(
+        _default_site_spec(
+            pivot_offset_coronal_mm=1.0,
+            screw_channel_radius_mm=1.0,
+            is_esthetic_zone=False,
+        ),
+        v_thin,
+        f_thin,
+        thresholds=thr,
+    )
+    assert qc_thin.status == "FAIL" and qc_thin.passed is False
+    assert qc_thin.min_wall_thickness_mm == pytest.approx(0.4, abs=1e-12)
+    assert qc_thin.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+
+    # 3. Narrow 0.1 mm wide facial concavity poking inward to y = 1.40 mm at irrational (x=0.07, z=5.37)
+    # on an otherwise thick [-3.5, 3.5]^2 crown: exact radial distance = hypot(0.07, 1.40) - 1.0!
+    v_pit, f_pit = _make_box_with_narrow_facial_concavity(
+        pit_x=0.07, pit_z=5.37, pit_y_tip=1.40, pit_width_mm=0.10
+    )
+    exp_pit_wall = math.hypot(0.07, 1.40) - 1.0
+    qc_pit = evaluate_asc_emergence_qc(
+        _default_site_spec(pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=1.0),
+        v_pit,
+        f_pit,
+        thresholds=thr,
+    )
+    assert qc_pit.status == "FAIL" and qc_pit.passed is False
+    assert qc_pit.min_wall_thickness_mm == pytest.approx(exp_pit_wall, abs=1e-12)
+    assert qc_pit.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+
+    # 4. Same 0.1 mm concavity at z = 9.0 mm when 24° palatal ASC ALREADY exited the palatal wall at z ~ 7.7 mm!
+    # Sutherland-Hodgman axial slab clipping restricts to [s_in, s_out] so coronal geometry above exit is ignored!
+    v_pit_hi, f_pit_hi = _make_box_with_narrow_facial_concavity(
+        pit_x=0.0, pit_z=9.2, pit_y_tip=1.40, pit_width_mm=0.10
+    )
+    qc_pit_above = evaluate_asc_emergence_qc(
+        _default_site_spec(
+            pivot_offset_coronal_mm=0.0,
+            screw_channel_radius_mm=0.8,
+            asc_angle_deg=24.0,  # exits palatal wall y = -3.5 at z = 3.5 / tan(24°) = 7.86 mm < 9.15 mm!
+        ),
+        v_pit_hi,
+        f_pit_hi,
+        thresholds=thr,
+    )
+    assert qc_pit_above.status == "PASS" and qc_pit_above.passed is True
+    assert qc_pit_above.min_wall_thickness_mm > 2.0
+
+    # 5. Short channel length (< min_channel_length_mm) -> CHANNEL_TOO_SHORT!
+    v_short, f_short = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 3.2)
+    qc_short = evaluate_asc_emergence_qc(
+        _default_site_spec(pivot_offset_coronal_mm=1.2, screw_channel_radius_mm=1.0),
+        v_short,
+        f_short,
+        thresholds=_default_thresholds(min_channel_length_mm=2.5),
+    )
+    assert qc_short.status == "FAIL" and qc_short.passed is False
+    assert qc_short.channel_length_mm == pytest.approx(2.0, abs=1e-12)
+    assert qc_short.failure_reasons == ("CHANNEL_TOO_SHORT",)
+
+
+# ---------------------------------------------------------------------------
+# Section C: Blind / Non-Exiting Channels (`CHANNEL_BLIND_OR_NO_EXIT`)
+# ---------------------------------------------------------------------------
+
+
+def test_03_blind_and_non_exiting_channels_fail_closed() -> None:
+    v_box, f_box = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 2.0, 10.0)
+    thr = _default_thresholds()
+
+    # 1. Bore tilted past crown so +u_asc misses crown completely
+    qc_miss = evaluate_asc_emergence_qc(
+        _default_site_spec(
+            platform_lps=(6.0, 0.0, 0.0),
+            pivot_offset_coronal_mm=0.5,
+            asc_angle_deg=15.0,
+        ),
+        v_box,
+        f_box,
+        thresholds=thr,
+    )
+    assert qc_miss.status == "FAIL" and qc_miss.passed is False
+    assert qc_miss.mesh_topology_valid is True and qc_miss.channel_exits_crown is False
+    assert qc_miss.failure_reasons == ("CHANNEL_BLIND_OR_NO_EXIT",)
+    assert qc_miss.exit_point_lps is None and qc_miss.min_wall_thickness_mm is None
+
+    # 2. Pivot placed coronal to crown so forward +u_asc never enters crown
+    qc_above = evaluate_asc_emergence_qc(
+        _default_site_spec(pivot_offset_coronal_mm=11.0),
+        v_box,
+        f_box,
+        thresholds=thr,
+    )
+    assert qc_above.status == "FAIL" and qc_above.channel_exits_crown is False
+    assert qc_above.failure_reasons == ("CHANNEL_BLIND_OR_NO_EXIT",)
+
+    # 3. C-shaped overhanging crown where bore exits into blind pocket at z=4 and collides with roof z=7..10!
+    v_c, f_c = _make_c_shaped_overhang_crown_mesh()
+    qc_blind_pocket = evaluate_asc_emergence_qc(
+        _default_site_spec(pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=0.8),
+        v_c,
+        f_c,
+        thresholds=thr,
+    )
+    assert qc_blind_pocket.status == "FAIL" and qc_blind_pocket.passed is False
+    assert qc_blind_pocket.mesh_topology_valid is True and qc_blind_pocket.channel_exits_crown is False
+    assert qc_blind_pocket.failure_reasons == ("CHANNEL_BLIND_OR_NO_EXIT",)
+    assert qc_blind_pocket.exit_normal_lps is None and qc_blind_pocket.channel_length_mm is None
+
+    # 4. Partial screwdriver-shaft overhang: 1D centerline at x = +2.8 slips past overhang y <= 2.5 (Wait:
+    # shift bore to y = +2.7 with R_bore = 0.6 so centerline y=+2.7 misses roof y in [-3, +2.5], while cylinder
+    # reaches y = 2.7 - 0.6 = +2.1 < 2.5 and collides with overhanging roof z=7..10!)
+    qc_shaft_blocked = evaluate_asc_emergence_qc(
+        _default_site_spec(
+            platform_lps=(0.0, 2.65, 0.0),
+            pivot_offset_coronal_mm=1.0,
+            screw_channel_radius_mm=0.5,
+            is_esthetic_zone=False,
+        ),
+        v_c,
+        f_c,
+        thresholds=thr,
+    )
+    assert qc_shaft_blocked.status == "FAIL" and qc_shaft_blocked.channel_exits_crown is False
+    assert qc_shaft_blocked.failure_reasons == ("CHANNEL_BLIND_OR_NO_EXIT",)
+
+
+# ---------------------------------------------------------------------------
+# Section D: Unwelded STL-Soup, Inverted, Folded Self-Intersecting & Malformed Meshes
+# ---------------------------------------------------------------------------
+
+
+def test_04_unwelded_stl_soup_inverted_self_intersecting_and_malformed_meshes() -> None:
+    spec = _default_site_spec(
+        platform_lps=(0.0, 0.3, 0.0),
+        implant_axis_lps=(0.0, math.sin(math.radians(12.0)), math.cos(math.radians(12.0))),
+        asc_angle_deg=20.0,
+        screw_channel_radius_mm=0.9,
+    )
+    thr = _default_thresholds()
+
+    # 1. Valid unwelded STL-soup anterior incisor -> welded cleanly -> identical PASS metrics!
+    v_inc, f_inc = _make_anterior_incisor_crown_mesh()
+    qc_indexed = evaluate_asc_emergence_qc(spec, v_inc, f_inc, thresholds=thr)
+    v_soup_ok, f_soup_ok = _to_unwelded_stl_soup(v_inc, f_inc)
+    assert len(v_soup_ok) == 3 * len(f_inc)
+    qc_soup_ok = evaluate_asc_emergence_qc(spec, v_soup_ok, f_soup_ok, thresholds=thr)
+    assert qc_soup_ok.status == "PASS" and qc_soup_ok.passed is True
+    assert qc_soup_ok.n_welded_vertices == len(v_inc)
+    assert qc_soup_ok.min_wall_thickness_mm == pytest.approx(qc_indexed.min_wall_thickness_mm, abs=1e-13)
+    assert qc_soup_ok.exit_facial_cos == pytest.approx(qc_indexed.exit_facial_cos, abs=1e-13)
+
+    # 2. Unwelded STL-soup INVERTED shell -> welded -> negative signed volume caught -> MESH_TOPOLOGY_INVALID!
+    v_inv, f_inv = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0, invert=True)
+    v_soup_inv, f_soup_inv = _to_unwelded_stl_soup(v_inv, f_inv)
+    qc_inv = evaluate_asc_emergence_qc(_default_site_spec(), v_soup_inv, f_soup_inv, thresholds=thr)
+    assert qc_inv.status == "FAIL" and qc_inv.passed is False
+    assert qc_inv.mesh_topology_valid is False and qc_inv.channel_exits_crown is False
+    assert qc_inv.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+    assert qc_inv.min_wall_thickness_mm is None and qc_inv.exit_point_lps is None
+
+    # 3. Folded self-intersecting closed funnel shell (positive volume, watertight edges, top apex pierces bottom!)
+    v_funnel = np.array(
+        [
+            [-4.0, -4.0, 2.0],
+            [4.0, -4.0, 2.0],
+            [4.0, 4.0, 2.0],
+            [-4.0, 4.0, 2.0],
+            [-4.0, -4.0, 10.0],
+            [4.0, -4.0, 10.0],
+            [4.0, 4.0, 10.0],
+            [-4.0, 4.0, 10.0],
+            [0.0, 0.0, -1.0],  # pierces right through bottom z=2.0 plane!
+        ],
+        dtype=np.float64,
+    )
+    f_funnel = np.array(
+        [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 8],
+            [5, 6, 8],
+            [6, 7, 8],
+            [7, 4, 8],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ],
+        dtype=np.int64,
+    )
+    qc_funnel = evaluate_asc_emergence_qc(_default_site_spec(), v_funnel, f_funnel, thresholds=thr)
+    assert qc_funnel.status == "FAIL" and qc_funnel.mesh_topology_valid is False
+    assert qc_funnel.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # 4. Open shell, flipped single face, two disconnected closed boxes, and pinch-vertex hourglass -> MESH_TOPOLOGY_INVALID
+    v_ok, f_ok = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0)
+    f_open = f_ok[:-1].copy()
+    f_flip1 = f_ok.copy()
+    f_flip1[0] = f_flip1[0, ::-1]
+    v_b2, f_b2 = _make_closed_box_mesh(10.0, 14.0, 10.0, 14.0, 0.0, 4.0)
+    v_two = np.vstack([v_ok, v_b2])
+    f_two = np.vstack([f_ok, f_b2 + len(v_ok)])
+
+    # Two closed tetrahedra sharing a single pinch vertex (0, 0, 5)
+    v_pinch = np.array(
+        [
+            [0.0, 0.0, 5.0],   # 0 shared pinch apex
+            [-2.0, -2.0, 0.0], # 1
+            [2.0, -2.0, 0.0],  # 2
+            [0.0, 2.0, 0.0],   # 3
+            [-2.0, -2.0, 9.0], # 4
+            [0.0, 2.0, 9.0],   # 5
+            [2.0, -2.0, 9.0],  # 6
+        ],
+        dtype=np.float64,
+    )
+    f_pinch = np.array(
+        [
+            [1, 3, 2],
+            [1, 2, 0],
+            [2, 3, 0],
+            [3, 1, 0],
+            [4, 5, 6],
+            [4, 0, 5],
+            [5, 0, 6],
+            [6, 0, 4],
+        ],
+        dtype=np.int64,
+    )
+
+    for tv, tf in ((v_ok, f_open), (v_ok, f_flip1), (v_two, f_two), (v_pinch, f_pinch)):
+        qc_bad_t = evaluate_asc_emergence_qc(_default_site_spec(), tv, tf, thresholds=thr)
+        assert qc_bad_t.status == "FAIL" and qc_bad_t.mesh_topology_valid is False
+        assert qc_bad_t.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # 5. Malformed / non-finite / overflowing / adversarial array types -> raise AscEmergenceQCError!
+    v_nan = v_ok.copy()
+    v_nan[0, 1] = float("nan")
+    v_inf = v_ok.copy()
+    v_inf[2, 2] = float("-inf")
+    v_1e200 = v_ok.copy()
+    v_1e200[0, 0] = 1.0e200
+
+    def _inf_gen():
+        while True:
+            yield (0.0, 0.0, 1.0)
+
+    f_obj_huge = np.empty((1, 3), dtype=object)
+    f_obj_huge[0, :] = [0, 1, 10**400]
+
+    for bad_v, bad_f in (
+        (v_nan, f_ok),
+        (v_inf, f_ok),
+        (v_1e200, f_ok),
+        (v_ok.astype(bool), f_ok),
+        (v_ok.view(_SubArray), f_ok),
+        (v_ok, f_ok.view(_SubArray)),
+        ([[True, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [[0, 1, 2]]),
+        ([[_EvilFloat(0.0), 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [[0, 1, 2]]),
+        ([[10**400, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [[0, 1, 2]]),
+        (_inf_gen(), [[0, 1, 2]]),
+        (v_ok, [[0, 1, True]]),
+        (v_ok, [[0, 1, _EvilInt(2)]]),
+        (v_ok, [[0, 1, 10**400]]),
+        (v_ok, f_obj_huge),
+        (v_ok, np.array([[0, 1, 2**63]], dtype=np.uint64)),
+        (v_ok, np.array([[0, 1, 99]], dtype=np.int64)),
+        (v_ok, np.array([[-1, 1, 2]], dtype=np.int64)),
+        (v_ok, np.array([[0.0, 1.0, 2.0]], dtype=np.float64)),
+        (np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.int64)),
+    ):
+        with pytest.raises(AscEmergenceQCError):
+            evaluate_asc_emergence_qc(_default_site_spec(), bad_v, bad_f, thresholds=thr)
+
+
+# ---------------------------------------------------------------------------
+# Section E: 16x SE(3) 1000 mm Invariance (< 1e-11), Exact ULP Boundary & 1e200 Axis Norm Safety
+# ---------------------------------------------------------------------------
+
+
+def test_05_16x_se3_1000mm_invariance_under_1e_11() -> None:
+    v_inc, f_inc = _make_anterior_incisor_crown_mesh()
+    v_pit, f_pit = _make_box_with_narrow_facial_concavity()
+    v_inv_s, f_inv_s = _to_unwelded_stl_soup(
+        *_make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0, invert=True)
+    )
+    thr = _default_thresholds()
+
+    imp_tilt = (0.0, math.sin(math.radians(18.0)), math.cos(math.radians(18.0)))
+    cases = [
+        (
+            "incisor_asc20_pass",
+            v_inc,
+            f_inc,
+            _default_site_spec(implant_axis_lps=imp_tilt, asc_angle_deg=20.0, screw_channel_radius_mm=0.9),
+        ),
+        (
+            "incisor_straight_fail",
+            v_inc,
+            f_inc,
+            _default_site_spec(implant_axis_lps=imp_tilt, asc_angle_deg=0.0, screw_channel_radius_mm=0.9),
+        ),
+        (
+            "concavity_0_1mm_fail",
+            v_pit,
+            f_pit,
+            _default_site_spec(pivot_offset_coronal_mm=1.0, screw_channel_radius_mm=1.0),
+        ),
+        (
+            "unwelded_inverted_fail",
+            v_inv_s,
+            f_inv_s,
+            _default_site_spec(),
+        ),
+    ]
+
+    for tag, v0, f0, spec0 in cases:
+        ref = evaluate_asc_emergence_qc(spec0, v0, f0, thresholds=thr, case_id="ASC-11")
+        plat0 = np.array(spec0.platform_lps, dtype=np.float64)
+        imp0 = np.array(spec0.implant_axis_lps, dtype=np.float64)
+        fac0 = np.array(spec0.facial_normal_lps, dtype=np.float64)
+        rng = np.random.default_rng(13200 + len(tag))
+
+        for trial in range(16):
+            R = _random_so3(1320 + trial * 17 + len(tag))
+            d = rng.normal(size=3)
+            t = (d / np.linalg.norm(d)) * 1000.0
+
+            vt = (R @ v0.T).T + t
+            spec_t = dataclasses.replace(
+                spec0,
+                platform_lps=tuple(float(x) for x in (R @ plat0 + t)),
+                implant_axis_lps=tuple(float(x) for x in (R @ imp0)),
+                facial_normal_lps=tuple(float(x) for x in (R @ fac0)),
+            )
+            qc_t = evaluate_asc_emergence_qc(spec_t, vt, f0, thresholds=thr, case_id="ASC-11")
+
+            assert qc_t.status == ref.status
+            assert qc_t.passed is ref.passed
+            assert qc_t.failure_reasons == ref.failure_reasons
+            assert qc_t.mesh_topology_valid is ref.mesh_topology_valid
+            assert qc_t.channel_exits_crown is ref.channel_exits_crown
+
+            if ref.channel_exits_crown:
+                assert qc_t.min_wall_thickness_mm is not None and ref.min_wall_thickness_mm is not None
+                assert abs(qc_t.min_wall_thickness_mm - ref.min_wall_thickness_mm) < 1e-11
+                assert abs(qc_t.channel_length_mm - ref.channel_length_mm) < 1e-11
+                assert abs(qc_t.facial_incisal_margin_mm - ref.facial_incisal_margin_mm) < 1e-11
+                assert abs(qc_t.exit_facial_cos - ref.exit_facial_cos) < 1e-11
+
+                exp_exit_pt = R @ np.array(ref.exit_point_lps, dtype=np.float64) + t
+                exp_exit_nrm = R @ np.array(ref.exit_normal_lps, dtype=np.float64)
+                assert np.linalg.norm(np.array(qc_t.exit_point_lps) - exp_exit_pt) < 1e-11
+                assert np.linalg.norm(np.array(qc_t.exit_normal_lps) - exp_exit_nrm) < 1e-11
+
+
+def test_06_scale_aware_ulp_boundary_consistency_and_1e200_axis_norm_safety() -> None:
+    # 1. Exact ULP boundary consistency: box [-1.8, 1.8]^2 x [0, 10], R_bore = 1.0 -> exact wall = 0.8,
+    # exact facial_incisal_margin = 0.8, exact exit_facial_cos = 0.0, exact channel_length = 10.0, asc_angle = 25.0?
+    # Use asc_angle = 0.0 with max_allowed_asc_angle_deg = 0.0 AND asc_angle = 25.0 on wide box!
+    v_b, f_b = _make_closed_box_mesh(-1.8, 1.8, -1.8, 1.8, 0.0, 10.0)
+    spec_bnd = _default_site_spec(pivot_offset_coronal_mm=0.0, screw_channel_radius_mm=1.0, asc_angle_deg=0.0)
+    thr_exact = AscEmergenceThresholds(
+        max_allowed_asc_angle_deg=0.0,
+        min_facial_margin_from_incisal_mm=0.8,
+        min_ceramic_wall_thickness_mm=0.8,
+        max_exit_facial_cos=0.0,
+        min_channel_length_mm=10.0,
+    )
+
+    # Exact boundary MUST PASS across all 16 SE(3) 1000 mm transforms!
+    rng = np.random.default_rng(2026132)
+    for trial in range(16):
+        R = _random_so3(5000 + trial)
+        d = rng.normal(size=3)
+        t = (d / np.linalg.norm(d)) * 1000.0
+        vt = (R @ v_b.T).T + t
+        st = dataclasses.replace(
+            spec_bnd,
+            platform_lps=tuple(float(x) for x in t),
+            implant_axis_lps=tuple(float(x) for x in (R @ np.array([0.0, 0.0, 1.0]))),
+            facial_normal_lps=tuple(float(x) for x in (R @ np.array([0.0, 1.0, 0.0]))),
+        )
+        qc_ok = evaluate_asc_emergence_qc(st, vt, f_b, thresholds=thr_exact)
+        assert qc_ok.status == "PASS" and qc_ok.failure_reasons == ()
+
+        # Tightening wall threshold by 10 * ulp_tol (1e-8) -> MUST FAIL across all 16 SE(3) 1000 mm poses!
+        qc_w_fail = evaluate_asc_emergence_qc(
+            st,
+            vt,
+            f_b,
+            thresholds=dataclasses.replace(thr_exact, min_ceramic_wall_thickness_mm=0.8 + 1.0e-8),
+        )
+        assert qc_w_fail.status == "FAIL" and qc_w_fail.failure_reasons == ("RESTORATIVE_WALL_TOO_THIN",)
+
+    # Also test ASC angle ULP boundary at 25.0 deg:
+    v_wide, f_wide = _make_closed_box_mesh(-8.0, 8.0, -8.0, 8.0, 0.0, 10.0)
+    tol_25 = 1.0e-9 * max(1.0, 25.0)
+    qc_ang_pass = evaluate_asc_emergence_qc(
+        _default_site_spec(asc_angle_deg=25.0 + 0.25 * tol_25),
+        v_wide,
+        f_wide,
+        thresholds=_default_thresholds(max_allowed_asc_angle_deg=25.0),
+    )
+    assert qc_ang_pass.status == "PASS"
+
+    qc_ang_fail = evaluate_asc_emergence_qc(
+        _default_site_spec(asc_angle_deg=25.0 + 10.0 * tol_25),
+        v_wide,
+        f_wide,
+        thresholds=_default_thresholds(max_allowed_asc_angle_deg=25.0),
+    )
+    assert qc_ang_fail.status == "FAIL" and qc_ang_fail.failure_reasons == ("ASC_ANGLE_EXCEEDED",)
+
+    # 2. 1e200 axis norm safety on implant_axis_lps, facial_normal_lps, AND asc_tilt_direction_lps!
+    v_inc, f_inc = _make_anterior_incisor_crown_mesh()
+    s_12 = math.sin(math.radians(12.0))
+    c_12 = math.cos(math.radians(12.0))
+    spec_unit = AscImplantSiteSpec(
+        site_id="IMP-11",
+        platform_lps=(0.0, 0.3, 0.0),
+        implant_axis_lps=(0.0, s_12, c_12),
+        facial_normal_lps=(0.0, 1.0, 0.0),
+        screw_channel_radius_mm=0.9,
+        pivot_offset_coronal_mm=1.5,
+        asc_angle_deg=20.0,
+        asc_tilt_direction_lps=(0.0, -1.0, 0.05),
+    )
+    spec_1e200 = AscImplantSiteSpec(
+        site_id="IMP-11",
+        platform_lps=(0.0, 0.3, 0.0),
+        implant_axis_lps=(0.0, s_12 * 1.0e200, c_12 * 1.0e200),
+        facial_normal_lps=(0.0, 1.0e200, 0.0),
+        screw_channel_radius_mm=0.9,
+        pivot_offset_coronal_mm=1.5,
+        asc_angle_deg=20.0,
+        asc_tilt_direction_lps=(0.0, -1.0e200, 0.05e200),
+    )
+    qc_u = evaluate_asc_emergence_qc(spec_unit, v_inc, f_inc, thresholds=_default_thresholds())
+    qc_big = evaluate_asc_emergence_qc(spec_1e200, v_inc, f_inc, thresholds=_default_thresholds())
+    assert qc_big.status == "PASS" and qc_u.status == "PASS"
+    assert qc_big.min_wall_thickness_mm == pytest.approx(qc_u.min_wall_thickness_mm, abs=1e-13)
+    assert qc_big.exit_facial_cos == pytest.approx(qc_u.exit_facial_cos, abs=1e-13)
+    assert qc_big.channel_length_mm == pytest.approx(qc_u.channel_length_mm, abs=1e-13)
+
+
+# ---------------------------------------------------------------------------
+# Section F: Zero Hardcoded Defaults, Forged PASS, EvilStr, @property & Monkeypatch Rejection
+# ---------------------------------------------------------------------------
+
+
+def test_07_zero_hardcoded_defaults_and_strict_domain_validation() -> None:
+    # Missing mandatory fields -> TypeError
+    with pytest.raises(TypeError):
+        AscImplantSiteSpec(site_id="IMP-11", platform_lps=(0.0, 0.0, 0.0))  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        AscEmergenceThresholds(max_allowed_asc_angle_deg=25.0)  # type: ignore[call-arg]
+
+    for bad_spec_kw in (
+        {"screw_channel_radius_mm": 0.0},
+        {"screw_channel_radius_mm": -0.5},
+        {"screw_channel_radius_mm": True},
+        {"pivot_offset_coronal_mm": -0.1},
+        {"asc_angle_deg": -1.0},
+        {"asc_angle_deg": 90.0},
+        {"implant_axis_lps": (0.0, 0.0, 0.0)},
+        {"facial_normal_lps": (0.0, 0.0, 1.0)},  # collinear with implant_axis_lps=(0,0,1)!
+        {"asc_tilt_direction_lps": (0.0, 0.0, -2.0)},  # collinear with implant_axis_lps=(0,0,1)!
+        {"platform_lps": (1.0e200, 0.0, 0.0)},
+        {"is_esthetic_zone": 1},
+        {"site_id": _EvilStr("IMP-11")},
+    ):
+        with pytest.raises(AscEmergenceQCError):
+            _default_site_spec(**bad_spec_kw)
+
+    for bad_thr_kw in (
+        {"max_allowed_asc_angle_deg": -0.1},
+        {"max_allowed_asc_angle_deg": 90.0},
+        {"min_facial_margin_from_incisal_mm": -0.1},
+        {"min_ceramic_wall_thickness_mm": 0.0},
+        {"min_ceramic_wall_thickness_mm": -1.0},
+        {"max_exit_facial_cos": 1.01},
+        {"max_exit_facial_cos": -1.01},
+        {"min_channel_length_mm": 0.0},
+        {"min_channel_length_mm": _EvilFloat(3.0)},
+    ):
+        with pytest.raises(AscEmergenceQCError):
+            _default_thresholds(**bad_thr_kw)
+
+
+def test_08_forged_pass_evil_str_property_shadowing_and_monkeypatch_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    v_pass, f_pass = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0)
+    v_fail, f_fail = _make_closed_box_mesh(-3.5, 3.5, -3.5, 1.4, 0.0, 10.0)
+    thr = _default_thresholds()
+
+    qc_pass = evaluate_asc_emergence_qc(_default_site_spec(), v_pass, f_pass, thresholds=thr)
+    qc_fail = evaluate_asc_emergence_qc(_default_site_spec(), v_fail, f_fail, thresholds=thr)
+    assert qc_pass.status == "PASS" and qc_fail.status == "FAIL"
+
+    # 1. Direct dataclass replacements forging governance, algebra, or enum codes -> rejected!
+    for bad_fields in (
+        {"status": "FAIL", "passed": False, "failure_reasons": ("RESTORATIVE_WALL_TOO_THIN",)},
+        {"evidence_tier": "CLINICAL"},
+        {"review_mode": "approved"},
+        {"requires_doctor_confirmation": False},
+        {"pivot_lps": (0.0, 0.0, 9.9)},
+        {"asc_angle_deg": 15.0},
+        {"exit_facial_cos": -0.9},
+        {"exit_point_lps": (2.0, 0.0, 10.0)},
+        {"failure_reasons": ("INVENTED_REASON",)},
+    ):
+        with pytest.raises(AscEmergenceQCError):
+            dataclasses.replace(qc_pass, **bad_fields)
+
+    with pytest.raises(AscEmergenceQCError):
+        dataclasses.replace(qc_fail, status="PASS", passed=True, failure_reasons=())
+
+    # 2. Subclass with @property descriptor shadowing via object.__new__ -> rejected by BOTH validate() & step!
+    class _ShadowPropertyQC(AscEmergenceQC):
+        @property
+        def status(self) -> str:  # type: ignore[override]
+            return "PASS"
+
+    sub_inst = object.__new__(_ShadowPropertyQC)
+    object.__getattribute__(sub_inst, "__dict__").update(object.__getattribute__(qc_fail, "__dict__"))
+    with pytest.raises((AscPhiF06Error, PhiF06GuardError)):
+        AscEmergenceQC.validate(sub_inst)
+    with pytest.raises((AscStepPhiF06Error, PhiF06GuardError)):
+        asc_emergence_diagnostics([sub_inst])
+
+    # 3. EvilStr key in __dict__ -> rejected!
+    qc_evil_key = copy.copy(qc_pass)
+    d_evil = object.__getattribute__(qc_evil_key, "__dict__")
+    st_val = d_evil.pop("status")
+    d_evil[_EvilStr("status", "PatientName=Alice")] = st_val
+    with pytest.raises((AscPhiF06Error, PhiF06GuardError)) as exc_ek:
+        AscEmergenceQC.validate(qc_evil_key)
+    assert "Alice" not in str(exc_ek.value)
+    with pytest.raises((AscStepPhiF06Error, PhiF06GuardError)) as exc_ek2:
+        asc_emergence_diagnostics([qc_evil_key])
+    assert "Alice" not in str(exc_ek2.value)
+
+    # 4. Instance-level shadowed validate callable -> rejected!
+    qc_shadow_val = copy.copy(qc_fail)
+    object.__setattr__(qc_shadow_val, "validate", lambda: None)
+    object.__setattr__(qc_shadow_val, "status", "PASS")
+    object.__setattr__(qc_shadow_val, "passed", True)
+    object.__setattr__(qc_shadow_val, "failure_reasons", ())
+    with pytest.raises((AscStepPhiF06Error, PhiF06GuardError)):
+        asc_emergence_diagnostics([qc_shadow_val])
+
+    # 5. Class-level monkeypatched AscEmergenceQC.validate -> step mirror STILL catches forged PASS & governance!
+    monkeypatch.setattr(AscEmergenceQC, "validate", lambda self: None)
+    forged_pass = copy.copy(qc_fail)
+    object.__setattr__(forged_pass, "status", "PASS")
+    object.__setattr__(forged_pass, "passed", True)
+    object.__setattr__(forged_pass, "failure_reasons", ())
+    with pytest.raises(AscEmergenceStepError):
+        asc_emergence_diagnostics([forged_pass])
+
+    forged_gov = copy.copy(qc_pass)
+    object.__setattr__(forged_gov, "review_mode", "approved")
+    with pytest.raises(AscEmergenceStepError):
+        asc_emergence_diagnostics([forged_gov])
+
+    forged_cos = copy.copy(qc_pass)
+    object.__setattr__(forged_cos, "exit_facial_cos", 0.5)
+    with pytest.raises(AscEmergenceStepError):
+        asc_emergence_diagnostics([forged_cos])
+
+
+# ---------------------------------------------------------------------------
+# Section G: Canonical PHI / 47-Tag DICOM PS3.15 / F06 Zero-Echo & Clean Vietnamese Allowlist
+# ---------------------------------------------------------------------------
+
+
+def test_09_all_47_dicom_ps315_phi_f06_zero_echo_clean_vietnamese_and_zero_regex_duplication() -> None:
+    v_box, f_box = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0)
+    thr = _default_thresholds()
+    qc_clean = evaluate_asc_emergence_qc(_default_site_spec(), v_box, f_box, thresholds=thr)
+
+    attacks = sorted(DICOM_FORBIDDEN_IDENTIFIER_TAGS) + [
+        "PatientName:NguyenVanA",
+        "PatientID=12345",
+        "PatientBirthDate=19850412",
+        "AccessionNumber-TEST",
+        "StudyID-SYN",
+        "StudyInstanceUID_1",
+        "SeriesInstanceUID_1",
+        "SITEMRN12345",
+        "SITEDOB19850412",
+        "SITECCCD012345",
+        "SITECMND012345",
+        "SITESDT0912345",
+        "SITESSN12345",
+        "D.O.B=20000101",
+        "M.R.N=88991",
+        "123-45-6789",
+        "123/45/6789",
+        "(415) 555-1234",
+        "+84 912 345 678",
+        "doctor@clinic.vn",
+        "1,2,3,4,5,6,7,8,9",
+        "Be\u0323nh nha\u0302n: Tran A",
+        "Số điện thoại",
+        unicodedata.normalize("NFD", "Địa chỉ"),
+        "\u0420atientName",
+        "H\u03bfu\u03b7sfield",
+        "HU:850",
+        "H_U",
+        "GV_850",
+        "D2",
+        "D/2",
+        "SITED2",
+        "Misch_D2",
+        "Lekholm-Zarb",
+        "mật độ xương 850",
+        "cort_850",
+        "trabec_1",
+        "bmd_1",
+        "calibrated_1",
+        "C:\\Patients\\Nguyen\\scan.dcm",
+        "IMP\u202e11",
+        "IMP\u200b11",
+        "NaN",
+        "-Infinity",
+        "true",
+    ]
+    assert len(attacks) >= 90
+
+    for atk in attacks:
+        with pytest.raises((AscPhiF06Error, PhiF06GuardError)) as exc_site:
+            _default_site_spec(site_id=atk)
+        assert atk not in str(exc_site.value) and exc_site.value.__cause__ is None
+
+        with pytest.raises((AscPhiF06Error, PhiF06GuardError)) as exc_case:
+            evaluate_asc_emergence_qc(_default_site_spec(), v_box, f_box, thresholds=thr, case_id=atk)
+        assert atk not in str(exc_case.value) and exc_case.value.__cause__ is None
+
+        with pytest.raises((AscStepPhiF06Error, PhiF06GuardError)) as exc_tag:
+            asc_emergence_diagnostics([qc_clean], case_tag=atk)
+        assert atk not in str(exc_tag.value) and exc_tag.value.__cause__ is None
+
+    # Clean technical & Vietnamese identifiers MUST ALL PASS across site_id, case_id, and case_tag!
+    clean_allowlist = [
+        "ASC-11",
+        "IMP-21",
+        "Site-11.A",
+        "QUAD-1",
+        "QUAD_1",
+        "CAD_2",
+        "MOD_1",
+        "END_4",
+        "ID_1",
+        "huấn_luyện_mô_hình",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "mão_răng_11",
+        "mô_hình_mão_11",
+        "adobe",
+    ]
+    for cid in clean_allowlist:
+        qc_ok = evaluate_asc_emergence_qc(
+            _default_site_spec(site_id=cid),
+            v_box,
+            f_box,
+            thresholds=thr,
+            case_id=cid,
+        )
+        assert qc_ok.status == "PASS" and qc_ok.site_id == cid and qc_ok.case_id == cid
+        diag = asc_emergence_diagnostics([qc_ok], case_tag=cid)
+        assert diag["overall_status"] == "PASS" and diag["case_tag"] == cid and diag["phi_free"] is True
+        encoded = json.dumps(diag, allow_nan=False, ensure_ascii=False)
+        assert json.loads(encoded)["case_tag"] == cid
+
+    # Verify ZERO regex duplication & Python 3.9 AST cleanliness & zero legacy ortho branding across new files!
+    banned_ortho = ("align" + "er", "brack" + "et", "orthod" + "ontic")
+    for rel in (
+        "ivn/asc_emergence_qc.py",
+        "slicer/ImplantVN/ImplantVNLib/logic/asc_emergence_step.py",
+        "tests/test_v2_132_asc_emergence_and_ceramic_wall_qc.py",
+    ):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel, feature_version=(3, 9))
+        low = src.lower()
+        for b_term in banned_ortho:
+            assert b_term not in low
+        if rel != "tests/test_v2_132_asc_emergence_and_ceramic_wall_qc.py":
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    assert all(alias.name != "re" for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    assert node.module != "re"
+
+
+# ---------------------------------------------------------------------------
+# Section H: Chairside Diagnostics Aggregation, Duplicate site_id & ReviewGraph Immutability
+# ---------------------------------------------------------------------------
+
+
+def test_10_diagnostics_wrapper_duplicate_site_id_and_review_graph_immutability() -> None:
+    assert ASC_FAILURE_REASONS == frozenset(ASC_FAILURE_REASONS_ORDER)
+    assert ASC_FAILURE_REASONS_ORDER == (
+        "ASC_ANGLE_EXCEEDED",
+        "FACIAL_ESTHETIC_EXIT_VIOLATION",
+        "RESTORATIVE_WALL_TOO_THIN",
+        "CHANNEL_BLIND_OR_NO_EXIT",
+        "CHANNEL_TOO_SHORT",
+        "MESH_TOPOLOGY_INVALID",
+    )
+
+    g = ReviewGraph()
+    g.add(Artifact(id="seg", kind="segmentation"))
+    g.add(Artifact(id="crown", kind="virtual_crown", depends_on=["seg"]))
+    snap_before = _snapshot_review_graph(g)
+
+    # 1. Empty site sequence -> UNKNOWN fail-closed
+    d_empty = asc_emergence_diagnostics([], case_tag="ASC-EMPTY", review_graph=g)
+    assert d_empty["overall_status"] == "UNKNOWN" and d_empty["passed"] is False
+    assert d_empty["evidence_tier"] == "ESTIMATED"
+    assert d_empty["review_mode"] == "draft_ai"
+    assert d_empty["requires_doctor_confirmation"] is True
+    assert d_empty["approval"] == "not_approved"
+    assert d_empty["phi_free"] is True
+    json.dumps(d_empty, allow_nan=False)
+
+    # 2. Multi-site PASS + PASS -> PASS; PASS + FAIL -> FAIL
+    v_ok, f_ok = _make_closed_box_mesh(-3.5, 3.5, -3.5, 3.5, 0.0, 10.0)
+    v_thin, f_thin = _make_closed_box_mesh(-3.5, 3.5, -3.5, 1.4, 0.0, 10.0)
+    thr = _default_thresholds()
+
+    q11 = evaluate_asc_emergence_qc(_default_site_spec(site_id="FDI-11", asc_angle_deg=6.0), v_ok, f_ok, thresholds=thr)
+    q21 = evaluate_asc_emergence_qc(_default_site_spec(site_id="FDI-21", asc_angle_deg=9.0), v_ok, f_ok, thresholds=thr)
+    q12_fail = evaluate_asc_emergence_qc(
+        _default_site_spec(site_id="FDI-12", is_esthetic_zone=False),
+        v_thin,
+        f_thin,
+        thresholds=thr,
+    )
+
+    d_pass = asc_emergence_diagnostics((q11, q21), case_tag="QUAD-1", review_graph=g)
+    assert d_pass["overall_status"] == "PASS" and d_pass["passed"] is True
+    assert d_pass["n_sites"] == 2 and d_pass["n_passed"] == 2 and d_pass["n_failed"] == 0
+    assert d_pass["max_asc_angle_deg_overall"] == pytest.approx(9.0, abs=1e-12)
+    json.dumps(d_pass, allow_nan=False)
+
+    d_fail = asc_emergence_diagnostics([q11, q21, q12_fail], case_tag="QUAD-1", review_graph=g)
+    assert d_fail["overall_status"] == "FAIL" and d_fail["passed"] is False
+    assert d_fail["n_failed"] == 1
+    assert d_fail["min_wall_thickness_mm_overall"] == pytest.approx(0.4, abs=1e-12)
+    assert d_fail["blocking_reasons"] == ["RESTORATIVE_WALL_TOO_THIN"]
+    json.dumps(d_fail, allow_nan=False)
+
+    # 3. Duplicate site_id, non-list/tuple containers, and non-ReviewGraph objects rejected!
+    with pytest.raises(AscEmergenceStepError):
+        asc_emergence_diagnostics([q11, q11], case_tag="QUAD-1")
+    with pytest.raises(AscEmergenceStepError):
+        asc_emergence_diagnostics(collections.UserList([q11]))  # type: ignore[arg-type]
+    with pytest.raises(AscEmergenceStepError):
+        asc_emergence_diagnostics(_EvilList([q11]))
+    with pytest.raises(AscEmergenceStepError):
+        asc_emergence_diagnostics([q11], review_graph={"not_a_review_graph": True})
+
+    # 4. ReviewGraph 100% immutable!
+    assert _snapshot_review_graph(g) == snap_before
+
+
+# ---------------------------------------------------------------------------
+# Section I: Real Anonymized Demo Bundles (`real_lower` & `real_upper`) Smoke Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def run_real_demo_bundles_asc_smoke() -> Dict[str, Dict[str, Any]]:
+    """Run ASC emergence & ceramic wall QC on closed virtual crowns anchored via ``get_real_bundle(case_key)``."""
+    from ImplantVNLib.logic.real_sample import get_real_bundle
+    from ivn.crown import VirtualCrownSpec, generate_virtual_crown
+
+    g = ReviewGraph()
+    g.add(Artifact(id="real_bundle_seg", kind="segmentation"))
+    snap_before = _snapshot_review_graph(g)
+
+    thr = AscEmergenceThresholds(
+        max_allowed_asc_angle_deg=25.0,
+        min_facial_margin_from_incisal_mm=1.2,
+        min_ceramic_wall_thickness_mm=0.8,
+        max_exit_facial_cos=0.20,
+        min_channel_length_mm=3.0,
+    )
+
+    out_summary: Dict[str, Dict[str, Any]] = {}
+    for case_key, jaw, fdi_num, site_label in (
+        ("real_lower", "lower", 41, "Site-41"),
+        ("real_upper", "upper", 11, "Site-11"),
+    ):
+        bundle = get_real_bundle(case_key)
+        assert bundle.case_key == case_key and len(bundle.meshes) >= 1
+        ios_v = np.asarray(bundle.meshes[0].vertices_lps, dtype=np.float64)
+
+        # Anchor at real anterior arch crest in CBCT_LPS:
+        # In CBCT_LPS (+L, +P, +S): anterior labial/facial points toward -Y (anterior),
+        # coronal occlusal axis points +Z for lower arch and -Z for upper arch!
+        coronal_hat = np.array([0.0, 0.0, 1.0 if jaw == "lower" else -1.0], dtype=np.float64)
+        facial_hat = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+
+        # Pick anterior-most IOS region (minimum Y in CBCT_LPS) to anchor the real-frame crown
+        y_p10 = float(np.percentile(ios_v[:, 1], 10.0))
+        ant_pts = ios_v[ios_v[:, 1] <= y_p10]
+        crest_lps = np.median(ant_pts, axis=0)
+
+        crown_h = 9.5
+        plat_lps = crest_lps - 2.0 * coronal_hat
+        crown_center_lps = plat_lps + (0.5 * crown_h) * coronal_hat
+
+        # VirtualCrownSpec.axis_lps points platform -> apex (-coronal_hat)
+        crown_v, crown_f = generate_virtual_crown(
+            VirtualCrownSpec(
+                site_fdi=fdi_num,
+                center_lps=tuple(float(x) for x in crown_center_lps),
+                axis_lps=tuple(float(x) for x in (-coronal_hat)),
+                buccolingual_mm=7.4,
+                mesiodistal_mm=8.0,
+                height_mm=crown_h,
+            )
+        )
+
+        # Labially tilted implant (16° toward facial_hat): 0° straight FAIL -> 18° lingual/palatal ASC rescues PASS!
+        tilt_rad = math.radians(16.0)
+        imp_axis = math.cos(tilt_rad) * coronal_hat + math.sin(tilt_rad) * facial_hat
+
+        spec_straight = AscImplantSiteSpec(
+            site_id=site_label,
+            platform_lps=tuple(float(x) for x in plat_lps),
+            implant_axis_lps=tuple(float(x) for x in imp_axis),
+            facial_normal_lps=tuple(float(x) for x in facial_hat),
+            screw_channel_radius_mm=0.95,
+            pivot_offset_coronal_mm=1.2,
+            asc_angle_deg=0.0,
+            is_esthetic_zone=True,
+        )
+        qc_straight = evaluate_asc_emergence_qc(
+            spec_straight, crown_v, crown_f, thresholds=thr, case_id=bundle.case_id
+        )
+        assert qc_straight.status == "FAIL" and "FACIAL_ESTHETIC_EXIT_VIOLATION" in qc_straight.failure_reasons
+
+        spec_asc = dataclasses.replace(spec_straight, asc_angle_deg=18.0)
+        qc = evaluate_asc_emergence_qc(spec_asc, crown_v, crown_f, thresholds=thr, case_id=bundle.case_id)
+        assert qc.mesh_topology_valid is True and qc.channel_exits_crown is True
+        assert qc.status == "PASS" and qc.passed is True
+        assert qc.min_wall_thickness_mm is not None and qc.min_wall_thickness_mm >= 0.8
+
+        # SE(3) 1000 mm invariance on real-frame crown
+        R = _random_so3(1321 if jaw == "lower" else 1322)
+        t_shift = np.array([600.0, -700.0, 387.2983346207417], dtype=np.float64)
+        qc_se3 = evaluate_asc_emergence_qc(
+            dataclasses.replace(
+                spec_asc,
+                platform_lps=tuple(float(x) for x in (R @ plat_lps + t_shift)),
+                implant_axis_lps=tuple(float(x) for x in (R @ imp_axis)),
+                facial_normal_lps=tuple(float(x) for x in (R @ facial_hat)),
+            ),
+            (R @ crown_v.T).T + t_shift,
+            crown_f,
+            thresholds=thr,
+            case_id=bundle.case_id,
+        )
+        assert qc_se3.status == qc.status
+        assert abs(qc_se3.min_wall_thickness_mm - qc.min_wall_thickness_mm) < 1e-11
+        assert abs(qc_se3.exit_facial_cos - qc.exit_facial_cos) < 1e-11
+
+        diag = asc_emergence_diagnostics([qc], case_tag=bundle.case_id, review_graph=g)
+        assert diag["overall_status"] == "PASS" and diag["phi_free"] is True
+        json.dumps(diag, allow_nan=False)
+        out_summary[case_key] = diag
+
+    assert _snapshot_review_graph(g) == snap_before
+    return out_summary
+
+
+def test_11_real_lower_and_real_upper_asc_emergence_smoke(monkeypatch: pytest.MonkeyPatch) -> None:
+    try:
+        from ImplantVNLib.logic import real_sample as _rs
+    except ModuleNotFoundError as exc:
+        if exc.name == "pydicom":
+            pytest.skip("pydicom not installed in minimal sandbox interpreter")
+        raise
+
+    env_dir = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR", "").strip()
+    if not env_dir:
+        default_dir = REPO_ROOT.parent.parent / "implantvn" / "outputs" / "demo_bundles"
+        try:
+            if (
+                (default_dir / "real_lower" / "manifest.json").is_file()
+                and (default_dir / "real_upper" / "manifest.json").is_file()
+            ):
+                monkeypatch.setenv("IMPLANTVN_DEMO_BUNDLE_DIR", str(default_dir))
+        except OSError:
+            pass
+
+    try:
+        available = _rs.real_samples_available()
+    except OSError:
+        available = False
+    if not available:
+        pytest.skip("real_lower/real_upper demo bundles not accessible in current sandbox")
+
+    summary = run_real_demo_bundles_asc_smoke()
+    assert summary["real_lower"]["overall_status"] == "PASS"
+    assert summary["real_upper"]["overall_status"] == "PASS"
