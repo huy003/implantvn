@@ -31,6 +31,7 @@ from ivn.canal import (  # noqa: E402
     CanalError,
     CanalPath,
     POLYLINE_TOL_MM,
+    _min_gap,
     canal_continuity_from_mask,
     canal_to_labelmap,
     centerline_from_mask,
@@ -586,3 +587,173 @@ def test_p0_1_real_demo_bundles_zero_missed_voxels(case_key: str, expected_voxel
 
     rast = canal_to_labelmap(cp, lm_sub, allow_clip=True)
     assert int(np.count_nonzero(sub_m & ~rast.data)) == 0
+
+
+# ===========================================================================
+# 5. AUDIT-V2120 R2 Regressions (P1-1, P1-2, P2-1)
+# ===========================================================================
+
+
+def test_r2_p1_1_repro_a_and_repro_b_noise_voxels_cannot_bridge_5mm_gap() -> None:
+    """AUDIT-V2120 P1-1: Repro A (1 noise voxel) & Repro B (6-voxel staircase) MUST preserve 5.0 mm gap."""
+    arch, m_gap = _astra_p12_arch_and_gap_mask()
+    cpath = CanalPath(np.array([[2.0, 3.0, 3.0], [18.0, 3.0, 3.0]], dtype=np.float64), radii_mm=1.0)
+    plan = ImplantPlan(
+        platform_lps=(10.0, 3.0, 14.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        length_mm=8.0,
+        diameter_mm=3.0,
+        implant_kind="standard",
+        graft_type="none",
+    )
+
+    # Repro A: 3.0 mm decoy (i=8..12, y=3, z=6) + 1 isolated noise voxel (19, 3, 6)
+    m_repro_a = m_gap.copy()
+    m_repro_a[6, 3, 8:13] = True
+    m_repro_a[6, 3, 19] = True
+
+    # Repro B: 17 mm Astra decoy (i=8..12, y=15, z=16) + 6 alternating hopping noise voxels at s=19/0
+    m_repro_b = m_gap.copy()
+    m_repro_b[16, 15, 8:13] = True
+    for i_n, y_n, z_n in (
+        (19, 5, 5),
+        (0, 7, 7),
+        (19, 9, 9),
+        (0, 11, 11),
+        (19, 13, 13),
+        (0, 15, 15),
+    ):
+        m_repro_b[z_n, y_n, i_n] = True
+
+    # Bonus Repro C: L-shaped vertical noise bar at s=19 and s=0 touching both z=3 and z=6
+    m_repro_c = m_gap.copy()
+    m_repro_c[6, 3, 8:13] = True
+    m_repro_c[3:7, 3, 19] = True
+    m_repro_c[3:7, 3, 0] = True
+
+    pose = _xy_se3_pose_1000mm(0.42, tx=-550.0, ty=720.0, tz=-310.0)
+    rot = pose[:3, :3]
+    arch_xf = ArchCurve(
+        control_points_lps=_apply_se3_pts(pose, arch.control_points_lps),
+        sample_s_mm=arch.sample_s_mm.copy(),
+        sample_points_lps=_apply_se3_pts(pose, arch.sample_points_lps),
+        sample_tangents_lps=(rot @ arch.sample_tangents_lps.T).T,
+        sample_buccal_normals_lps=(rot @ arch.sample_buccal_normals_lps.T).T,
+        arc_length_mm=arch.arc_length_mm,
+        midline_s_mm=arch.midline_s_mm,
+        arch_jaw=arch.arch_jaw,
+    )
+
+    for label, m_adv in (("ReproA", m_repro_a), ("ReproB", m_repro_b), ("ReproC", m_repro_c)):
+        lm = LabelMap(m_adv, np.eye(4, dtype=np.float64))
+        qc = canal_continuity_from_mask(lm, arch, site_s_mm=10.0, window_mm=3.0, max_gap_mm=1.0)
+        with pytest.raises(GeometryError, match="canal_gap: 5.0 mm exceeds 1.0 mm"):
+            qc.require_continuous()
+
+        cfg = SafetyLinkConfig(
+            canal=CanalSafetyConfig.from_mask(cpath, lm, arch, site_s_mm=10.0, window_mm=3.0, max_gap_mm=1.0)
+        )
+        ms = measure_safety(plan, cfg, error_budget_mm=0.0)
+        assert ms.metrics["clearance_canal_path_mm"] is None, label
+        assert ms.metrics["collision_canal_path"] is None, label
+        assert ms.metrics["clearance_canal_min_effective_mm"] is None, label
+        assert "canal_gap" in ms.reasons["clearance_canal_path_mm"], label
+
+        # SE(3) 1000 mm invariance
+        qc_xf = canal_continuity_from_mask(
+            LabelMap(m_adv, pose), arch_xf, site_s_mm=10.0, window_mm=3.0, max_gap_mm=1.0
+        )
+        assert qc_xf.sides == qc.sides, label
+        with pytest.raises(GeometryError, match="canal_gap: 5.0 mm exceeds 1.0 mm"):
+            qc_xf.require_continuous()
+
+    # Positive control: genuine small 1-voxel dropout on a single canal still merges & passes max_gap_mm=1.5
+    m_small = np.zeros((20, 20, 41), dtype=bool)
+    m_small[3, 3, 2:10] = True
+    m_small[3, 3, 11:19] = True
+    qc_ok = canal_continuity_from_mask(
+        LabelMap(m_small, np.eye(4, dtype=np.float64)), arch, site_s_mm=10.0, window_mm=3.0, max_gap_mm=1.5
+    )
+    assert qc_ok.require_continuous() == pytest.approx(1.0, abs=1e-12)
+
+
+def test_r2_p1_2_extreme_length_overflow_fails_closed_and_min_gap_rescaled_exact() -> None:
+    """AUDIT-V2120 P1-2: length_mm >= 1e155 MUST fail closed (never +5.0 CLEAR); _min_gap never overflows."""
+    path = CanalPath(np.array([[-10.0, 0.0, 8.0], [10.0, 0.0, 8.0]], dtype=np.float64), radii_mm=1.0)
+
+    # Non-physical extreme lengths (> 1e12) fail closed with GeometryError (NEVER +5.0 mm CLEAR!)
+    for bad_len in (1e13, 1e155, 1e200, 1e308):
+        with pytest.raises(GeometryError):
+            implant_canal_clearance_mm(
+                path, platform_lps=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0), length_mm=bad_len, radius_mm=2.0
+            )
+
+    # Large physically/numerically valid lengths up to 1e12 mm still return exact -3.0 mm COLLISION
+    for ok_len in (1e6, 1e9, 1e12):
+        got = implant_canal_clearance_mm(
+            path, platform_lps=(0.0, 0.0, 0.0), axis=(0.0, 0.0, 1.0), length_mm=ok_len, radius_mm=2.0
+        )
+        assert got.clearance_mm == pytest.approx(-3.0, abs=1e-9)
+        assert got.collides is True
+
+    # Direct _min_gap overflow defense: rescaled analytical candidate finds exact -3.0 mm even at 1e155/1e200
+    qa = np.array([[-10.0, 0.0, 8.0]], dtype=np.float64)
+    qb = np.array([[10.0, 0.0, 8.0]], dtype=np.float64)
+    rq = np.array([1.0], dtype=np.float64)
+    p0 = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    for huge_z in (1e155, 1e200):
+        gap, _, _, dist, _, _ = _min_gap(qa, qb, rq, p0, np.array([0.0, 0.0, huge_z], dtype=np.float64), 2.0, 2.0)
+        assert math.isfinite(gap) and gap == pytest.approx(-3.0, abs=1e-9)
+        assert dist == pytest.approx(0.0, abs=1e-9)
+
+    # Direct _min_gap fails closed on non-finite / overflowing intermediate values
+    with pytest.raises(GeometryError):
+        _min_gap(qa, qb, rq, p0, np.array([0.0, 0.0, math.inf], dtype=np.float64), 2.0, 2.0)
+    with pytest.raises(GeometryError):
+        _min_gap(qa, qb, rq, np.array([0.0, 0.0, -1e308]), np.array([0.0, 0.0, 1e308]), 2.0, 2.0)
+
+
+@pytest.mark.parametrize(
+    "bad_cert",
+    [False, 0, 1, None, "false", "true", np.bool_(True), np.bool_(False)],
+)
+def test_r2_p2_1_strict_bool_mask_coverage_certified_gate_everywhere(bad_cert: object) -> None:
+    """AUDIT-V2120 P2-1: any mask_coverage_certified != True fails closed across clearance, anterior-loop & labelmap."""
+    pts = np.array([[2.0, 3.0, 3.0], [18.0, 3.0, 3.0]], dtype=np.float64)
+    bad_path = CanalPath(pts, radii_mm=1.0, source="from_mask", provenance={"mask_coverage_certified": bad_cert})
+    ref_lm = LabelMap(np.zeros((10, 10, 24), dtype=bool), np.eye(4, dtype=np.float64))
+    imp = Implant(entry_lps=(10.0, 3.0, 12.0), apex_lps=(10.0, 3.0, 4.0), diameter_mm=3.0)
+    arch, m_gap = _astra_p12_arch_and_gap_mask()
+    lm_gap = LabelMap(m_gap, np.eye(4, dtype=np.float64))
+
+    with pytest.raises(GeometryError, match="mask_coverage_certified|chứng nhận"):
+        implant_canal_clearance_mm(
+            bad_path, platform_lps=(10.0, 3.0, 12.0), axis=(0.0, 0.0, -1.0), length_mm=8.0, radius_mm=1.5
+        )
+    with pytest.raises(GeometryError, match="mask_coverage_certified|chứng nhận"):
+        implant_canal_clearance_from_implant(bad_path, imp)
+    with pytest.raises(CanalError, match="mask_coverage_certified|chứng nhận"):
+        evaluate_anterior_loop_safety_zone(
+            (10.0, 3.0, 12.0),
+            (10.0, 3.0, 4.0),
+            1.5,
+            bad_path,
+            foramen_end="start",
+            anterior_loop_extension_mm=2.0,
+            foramen_radius_mm=1.5,
+            min_safety_margin_mm=2.0,
+        )
+    with pytest.raises(GeometryError, match="mask_coverage_certified|chứng nhận"):
+        canal_to_labelmap(bad_path, ref_lm, allow_clip=True)
+    with pytest.raises(GeometryError, match="mask_coverage_certified|chứng nhận"):
+        canal_continuity_from_mask(lm_gap, arch, site_s_mm=10.0, window_mm=3.0, max_gap_mm=1.0, path=bad_path)
+
+    # Positive control: exact Python True passes canal_to_labelmap & clearance
+    ok_path = CanalPath(pts, radii_mm=1.0, source="from_mask", provenance={"mask_coverage_certified": True})
+    assert canal_to_labelmap(ok_path, ref_lm, allow_clip=True).data.any()
+    assert math.isfinite(
+        implant_canal_clearance_mm(
+            ok_path, platform_lps=(10.0, 3.0, 12.0), axis=(0.0, 0.0, -1.0), length_mm=8.0, radius_mm=1.5
+        ).clearance_mm
+    )
+
