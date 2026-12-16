@@ -1260,6 +1260,413 @@ def test_real_cases_smoke_real_lower_and_real_upper(case_name: str) -> None:
         _real_bundle_smoke(case_name)
 
 
+# ---------------------------------------------------------------------------
+# 13. V2-107 R2 Adversarial Audit Regression Suite (P1-1..P3-1)
+# ---------------------------------------------------------------------------
+
+def _make_sloped_collar(
+    r_in0: float,
+    r_in1: float,
+    r_out: float,
+    z0: float,
+    z1: float,
+    *,
+    n_seg: int = 64,
+    bottom_slope_x: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed outward-oriented conical/sloped-base annular collar."""
+    th = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False, dtype=np.float64)
+    c, s = np.cos(th), np.sin(th)
+    verts = np.empty((4 * n_seg, 3), dtype=np.float64)
+    for i in range(n_seg):
+        verts[i] = (r_in0 * c[i], r_in0 * s[i], z0 + bottom_slope_x * r_in0 * c[i])
+        verts[n_seg + i] = (r_in1 * c[i], r_in1 * s[i], z1)
+        verts[2 * n_seg + i] = (r_out * c[i], r_out * s[i], z0 + bottom_slope_x * r_out * c[i])
+        verts[3 * n_seg + i] = (r_out * c[i], r_out * s[i], z1)
+    faces: list[tuple[int, int, int]] = []
+    for i in range(n_seg):
+        j = (i + 1) % n_seg
+        faces.append((i, n_seg + j, j))
+        faces.append((i, n_seg + i, n_seg + j))
+        faces.append((2 * n_seg + i, 2 * n_seg + j, 3 * n_seg + j))
+        faces.append((2 * n_seg + i, 3 * n_seg + j, 3 * n_seg + i))
+        faces.append((i, j, 2 * n_seg + j))
+        faces.append((i, 2 * n_seg + j, 2 * n_seg + i))
+        faces.append((n_seg + i, 3 * n_seg + j, n_seg + j))
+        faces.append((n_seg + i, 3 * n_seg + i, 3 * n_seg + j))
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def _make_bent_dogleg_c_ring(
+    r_vals: tuple[float, float, float, float] = (2.60, 4.30, 4.60, 6.50),
+    z0: float = 0.0,
+    z1: float = 5.0,
+    n_th: int = 72,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Watertight split-open C-ring collar with a bent L-shaped dog-leg exterior through-slot.
+
+    Inner radial entry at 0..5 deg (band 0), circumferential bend 0..25 deg (band 1),
+    outer exit at 20..25 deg (band 2). Every straight polar ray hits solid, yet the collar
+    is topologically a genus-0 open C-ring (zero CW hole loops).
+    """
+    removed = {(0, 0), (1, 0), (1, 1), (1, 2), (1, 3), (1, 4), (2, 4)}
+    verts: list[tuple[float, float, float]] = []
+    vid: dict[tuple[int, int, int], int] = {}
+    for iz, zv in enumerate((z0, z1)):
+        for ir, rv in enumerate(r_vals):
+            for it in range(n_th):
+                th = 2.0 * math.pi * it / n_th
+                vid[(iz, ir, it)] = len(verts)
+                verts.append((rv * math.cos(th), rv * math.sin(th), zv))
+    solid = {(b, k) for b in range(3) for k in range(n_th) if (b, k) not in removed}
+    faces: list[tuple[int, int, int]] = []
+    for (b, k) in sorted(solid):
+        kn = (k + 1) % n_th
+        p00, p01, p11, p10 = vid[(0, b, k)], vid[(0, b, kn)], vid[(0, b + 1, kn)], vid[(0, b + 1, k)]
+        q00, q01, q11, q10 = vid[(1, b, k)], vid[(1, b, kn)], vid[(1, b + 1, kn)], vid[(1, b + 1, k)]
+        # Bottom (-Z) and Top (+Z)
+        faces.append((p00, p01, p11))
+        faces.append((p00, p11, p10))
+        faces.append((q00, q11, q01))
+        faces.append((q00, q10, q11))
+        # Inner (-r) and Outer (+r)
+        if b == 0 or (b - 1, k) not in solid:
+            faces.append((p00, q01, p01))
+            faces.append((p00, q00, q01))
+        if b == 2 or (b + 1, k) not in solid:
+            faces.append((p10, p11, q11))
+            faces.append((p10, q11, q10))
+        # -theta cut wall (outward normal -e_theta) and +theta cut wall (outward normal +e_theta)
+        if (b, (k - 1) % n_th) not in solid:
+            faces.append((p00, p10, q10))
+            faces.append((p00, q10, q00))
+        if (b, kn) not in solid:
+            faces.append((p11, p01, q01))
+            faces.append((p11, q01, q11))
+    f_arr = np.asarray(faces, dtype=np.int64)
+    u, inv = np.unique(f_arr, return_inverse=True)
+    return np.asarray(verts, dtype=np.float64)[u], inv.reshape(-1, 3)
+
+
+def test_r2_p1_1_conical_bore_oversizing_and_se3_invariance() -> None:
+    spec = _default_spec(
+        height_mm=5.0,
+        min_radial_fit_clearance_mm=0.02,
+        max_radial_fit_clearance_mm=0.25,
+        min_surrounding_wall_mm=1.20,
+    )
+    # Smooth n=256 conical bore 2.56 -> 2.92 mm (true max_clr = 0.42 mm vs 0.25 mm limit)
+    v256, f256 = _make_sloped_collar(2.56, 2.92, 4.50, 0.0, 5.0, n_seg=256)
+    qc256 = evaluate_guide_sleeve_bore_fit_qc(v256, f256, spec)
+    assert qc256.status == "FAIL"
+    assert "BORE_OVERSIZED_CLEARANCE" in qc256.failure_reasons
+    assert qc256.measured_max_radial_clearance_mm == pytest.approx(0.42, abs=1e-4)
+
+    # n=64 & n=128 conical bore 2.56 -> 2.80 mm (true max_clr = 0.30 mm) across 6 SE(3) 1000 mm poses
+    for n_seg in (64, 128):
+        vc, fc = _make_sloped_collar(2.56, 2.80, 4.50, 0.0, 5.0, n_seg=n_seg)
+        qc0 = evaluate_guide_sleeve_bore_fit_qc(vc, fc, spec)
+        assert qc0.status == "FAIL"
+        assert "BORE_OVERSIZED_CLEARANCE" in qc0.failure_reasons
+        assert qc0.measured_max_radial_clearance_mm == pytest.approx(0.30, abs=1e-4)
+        for seed in range(6):
+            rng = np.random.default_rng(1070 + n_seg + seed)
+            rot = Rotation.random(random_state=rng).as_matrix()
+            t = rng.uniform(-1000.0, 1000.0, size=3)
+            vt = vc @ rot.T + t[None, :]
+            sp_t = replace(
+                spec,
+                center_lps=tuple(float(x) for x in t),
+                axis_lps=tuple(float(x) for x in (rot @ np.array(spec.axis_lps))),
+            )
+            qct = evaluate_guide_sleeve_bore_fit_qc(vt, fc, sp_t)
+            assert qct.status == "FAIL"
+            assert qct.failure_reasons == qc0.failure_reasons
+            assert abs(qct.measured_max_radial_clearance_mm - qc0.measured_max_radial_clearance_mm) < 1e-11
+
+
+def test_r2_p1_1_distant_arch_wall_through_slot_does_not_corrupt_collar_wall() -> None:
+    spec = _default_spec(height_mm=5.0, min_surrounding_wall_mm=1.20)
+    slot_w = 2.0 * 2.60 * math.sin(math.radians(5.0))
+    vs, fs = _make_slotted_c_ring(2.60, 4.20, 5.0, slot_w, n_seg=72, slot_center_rad=0.0)
+    vb, fb = _make_box_mesh((15.0, -5.0, 0.0), (15.40, 5.0, 5.0))
+    qc = evaluate_guide_sleeve_bore_fit_qc(np.vstack((vs, vb)), np.vstack((fs, fb + len(vs))), spec)
+    assert qc.topology_valid is True
+    assert qc.status == "FAIL"
+    assert "BORE_INCOMPLETE_ENCLOSURE" in qc.failure_reasons
+    assert "SURROUNDING_WALL_THIN" not in qc.failure_reasons
+    assert qc.measured_min_surrounding_wall_mm == pytest.approx(1.60 * math.cos(math.pi / 72), abs=0.02)
+
+
+def test_r2_p1_2_sloped_gingival_base_and_2deg_tilted_bore_no_false_axis_blocked() -> None:
+    spec = _default_spec(
+        height_mm=5.0,
+        min_radial_fit_clearance_mm=0.02,
+        max_radial_fit_clearance_mm=0.25,
+        min_surrounding_wall_mm=1.20,
+    )
+    # 8.5 deg sloped gingival base cutting z=0 (z_bot = 0.15*x): open centerline must NOT report min_r=0 or SLEEVE_UNVERIFIABLE
+    v_sl, f_sl = _make_sloped_collar(2.60, 2.60, 4.20, 0.0, 5.0, n_seg=64, bottom_slope_x=0.15)
+    qc_sl = evaluate_guide_sleeve_bore_fit_qc(v_sl, f_sl, spec)
+    assert qc_sl.topology_valid is True
+    assert "BORE_INTERFERENCE" not in qc_sl.failure_reasons
+    assert "SLEEVE_UNVERIFIABLE" not in qc_sl.failure_reasons
+    assert qc_sl.measured_min_bore_radius_mm == pytest.approx(2.60 * math.cos(math.pi / 64), abs=1e-4)
+    assert qc_sl.measured_min_surrounding_wall_mm is not None
+
+    # 8.5 deg sloped gingival base strictly below z=0 (z_bot = -0.65 + 0.15*x): full PASS
+    v_sl_ok, f_sl_ok = _make_sloped_collar(2.60, 2.60, 4.20, -0.65, 5.0, n_seg=64, bottom_slope_x=0.15)
+    qc_sl_ok = evaluate_guide_sleeve_bore_fit_qc(v_sl_ok, f_sl_ok, spec)
+    assert qc_sl_ok.status == "PASS"
+    assert qc_sl_ok.azimuthal_enclosure_deg == pytest.approx(360.0, abs=1e-9)
+
+    # Exact-height [0, 5] bore tilted 2.0 deg: open centerline (wn_axis==0) must NOT report min_r=0 or SLEEVE_UNVERIFIABLE
+    v_cyl, f_cyl = _make_sloped_collar(2.60, 2.60, 4.20, 0.0, 5.0, n_seg=64)
+    ang = math.radians(2.0)
+    rot_y = np.array([[math.cos(ang), 0.0, math.sin(ang)], [0.0, 1.0, 0.0], [-math.sin(ang), 0.0, math.cos(ang)]])
+    qc_tilt = evaluate_guide_sleeve_bore_fit_qc(v_cyl @ rot_y.T, f_cyl, spec)
+    assert qc_tilt.topology_valid is True
+    assert "SLEEVE_UNVERIFIABLE" not in qc_tilt.failure_reasons
+    assert qc_tilt.measured_min_bore_radius_mm is not None and qc_tilt.measured_min_bore_radius_mm > 2.40
+    assert qc_tilt.measured_min_surrounding_wall_mm is not None
+
+    # Extended-height [-0.3, 5.3] bore tilted 2.0 deg: full 360 deg enclosed PASS
+    v_ext, f_ext = _make_sloped_collar(2.70, 2.70, 4.50, -0.3, 5.3, n_seg=64)
+    spec_ext = replace(spec, max_radial_fit_clearance_mm=0.45)
+    qc_ext = evaluate_guide_sleeve_bore_fit_qc(v_ext @ rot_y.T, f_ext, spec_ext)
+    assert qc_ext.status == "PASS"
+    assert qc_ext.azimuthal_enclosure_deg == pytest.approx(360.0, abs=1e-9)
+
+
+def test_r2_p1_3_bent_l_shaped_dogleg_through_slot_and_adjacent_wall_fail_enclosure() -> None:
+    spec_wide = _default_spec(height_mm=5.0, max_radial_fit_clearance_mm=2.50, min_surrounding_wall_mm=1.20)
+    vd, fd = _make_bent_dogleg_c_ring((2.60, 4.30, 4.60, 6.50), 0.0, 5.0)
+    qc_dog = evaluate_guide_sleeve_bore_fit_qc(vd, fd, spec_wide)
+    assert qc_dog.topology_valid is True
+    assert qc_dog.status == "FAIL"
+    assert "BORE_INCOMPLETE_ENCLOSURE" in qc_dog.failure_reasons
+    assert qc_dog.azimuthal_enclosure_deg is not None and qc_dog.azimuthal_enclosure_deg < 360.0
+
+    # Verify SE(3) 1000 mm invariance on bent L-shaped dog-leg
+    rng = np.random.default_rng(1073)
+    rot = Rotation.random(random_state=rng).as_matrix()
+    t = np.array([750.0, -820.0, 640.0])
+    qc_dog_t = evaluate_guide_sleeve_bore_fit_qc(
+        vd @ rot.T + t[None, :],
+        fd,
+        replace(spec_wide, center_lps=tuple(float(x) for x in t), axis_lps=tuple(float(x) for x in (rot @ np.array([0.0, 0.0, 1.0])))),
+    )
+    assert qc_dog_t.status == "FAIL"
+    assert "BORE_INCOMPLETE_ENCLOSURE" in qc_dog_t.failure_reasons
+    assert abs(qc_dog_t.azimuthal_enclosure_deg - qc_dog.azimuthal_enclosure_deg) < 1e-10
+
+    # Narrow-step dog-leg (0.05 mm radial step inside normal clearance) STILL fails BORE_INCOMPLETE_ENCLOSURE
+    vd_narrow, fd_narrow = _make_bent_dogleg_c_ring((2.60, 2.65, 2.70, 4.50), 0.0, 5.0)
+    qc_narrow = evaluate_guide_sleeve_bore_fit_qc(vd_narrow, fd_narrow, _default_spec(height_mm=5.0))
+    assert qc_narrow.topology_valid is True
+    assert qc_narrow.status == "FAIL"
+    assert "BORE_INCOMPLETE_ENCLOSURE" in qc_narrow.failure_reasons
+
+    # 10 deg vertical slot (R_out=4.20) + disconnected adjacent wall at r=5.0 <= r_enclosure_cap=5.75
+    spec_std = _default_spec(height_mm=5.0, min_surrounding_wall_mm=1.20)
+    slot_w = 2.0 * 2.60 * math.sin(math.radians(5.0))
+    vs, fs = _make_slotted_c_ring(2.60, 4.20, 5.0, slot_w, n_seg=72, slot_center_rad=0.0)
+    vb, fb = _make_box_mesh((5.0, -3.0, 0.0), (6.5, 3.0, 5.0))
+    qc_adj = evaluate_guide_sleeve_bore_fit_qc(np.vstack((vs, vb)), np.vstack((fs, fb + len(vs))), spec_std)
+    assert qc_adj.topology_valid is True
+    assert qc_adj.status == "FAIL"
+    assert "BORE_INCOMPLETE_ENCLOSURE" in qc_adj.failure_reasons
+    assert qc_adj.azimuthal_enclosure_deg == pytest.approx(350.0, abs=0.5)
+
+
+def test_r2_p1_4_all_audit_phi_dicom_f06_payloads_blocked_zero_echo_and_clean_ids_pass() -> None:
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=48)
+    qc_ok = evaluate_guide_sleeve_bore_fit_qc(v, f, _default_spec())
+    bad_payloads = (
+        "RequestedProcedureID-Q7",
+        "AdmissionID-Q7",
+        "D.O.B",
+        "1,2,3,4,5,6,7,8,9",
+        "P\u20ddatient_1",
+        "D\u20ddOB_1990",
+        "H\u20ddU_850",
+        "D\u09032",
+        "\u0405\u0405N_1234",
+        "\u0501ob_1990",
+        "SITEDOB2000",
+        "SITEMRN88991",
+        "SITECCCD079090",
+        "SITEBN12345",
+        "HUvalue850",
+        "SITEhu_850",
+        "SITEd2",
+        "D__2",
+        "d.e.n.s.i.t.y",
+        "m\u1eadt \u0111\u1ed9 x\u01b0\u01a1ng",
+    )
+    for payload in bad_payloads:
+        with pytest.raises(SleeveFitQCError) as exc_spec:
+            _default_spec(sleeve_id=payload)
+        msg_s = str(exc_spec.value)
+        assert payload not in msg_s and payload[:4] not in msg_s
+
+        with pytest.raises(GuideSleeveQCError) as exc_diag:
+            sleeve_bore_fit_diagnostics(qc_ok, case_tag=payload)
+        msg_d = str(exc_diag.value)
+        assert payload not in msg_d and payload[:4] not in msg_d
+
+    clean_ids = (
+        "IMP-46",
+        "SLV-36",
+        "SLV_11",
+        "SITE-16",
+        "XNav_F1",
+        "GUIDED2",
+        "QUAD_1",
+        "ARCH-U1",
+        "ID_1",
+        "CAD_2",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh",
+        "thu_nghiem_1",
+        "adobe",
+        "H\u00e0m d\u01b0\u1edbi",
+        "H\u00e0m tr\u00ean",
+    )
+    for cid in clean_ids:
+        sp = _default_spec(sleeve_id=cid)
+        assert sp.sleeve_id == cid
+        diag = sleeve_bore_fit_diagnostics(qc_ok, case_tag=cid)
+        assert diag["case_tag"] == cid
+        assert diag["phi_free"] is True
+
+
+def test_r2_p2_1_nested_double_outward_shells_rejected() -> None:
+    v_col, f_col = _make_annular_ring(2.60, 4.50, 5.0, n_seg=48)
+    v_box, f_box = _make_box_mesh((3.2, -0.3, 1.5), (3.8, 0.3, 3.5))
+    qc_nest = evaluate_guide_sleeve_bore_fit_qc(
+        np.vstack((v_col, v_box)),
+        np.vstack((f_col, f_box + len(v_col))),
+        _default_spec(height_mm=5.0),
+    )
+    assert qc_nest.topology_valid is False
+    assert "NESTED_SHELL" in qc_nest.topology_issues
+    assert qc_nest.status == "FAIL"
+    assert qc_nest.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    # Disjoint side-by-side outward shell still passes topology gate
+    v_far, f_far = _make_box_mesh((20.0, -1.0, 0.0), (22.0, 1.0, 5.0))
+    qc_sep = evaluate_guide_sleeve_bore_fit_qc(
+        np.vstack((v_col, v_far)),
+        np.vstack((f_col, f_far + len(v_col))),
+        _default_spec(height_mm=5.0),
+    )
+    assert qc_sep.topology_valid is True
+    assert qc_sep.status == "PASS"
+
+
+def test_r2_p2_2_apical_inverted_sleeve_and_lateral_offset_bound() -> None:
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=48)
+    spec = _default_spec(max_axial_offset_mm=0.25)
+
+    # Inverted sleeve -9.0 mm apically inside bone shifted 50.0 mm laterally -> FAIL
+    qc_inv = evaluate_guide_sleeve_bore_fit_qc(
+        v,
+        f,
+        spec,
+        planned_implant_axis_lps=(0.0, 0.0, 1.0),
+        planned_platform_lps=(-50.0, 0.0, 9.0),
+        expected_offset_mm=9.0,
+    )
+    assert qc_inv.status == "FAIL"
+    assert "AXIAL_OFFSET_EXCEEDED" in qc_inv.failure_reasons
+    assert qc_inv.measured_axial_offset_mm == pytest.approx(-9.0, abs=1e-12)
+    assert qc_inv.measured_axial_offset_error_mm == pytest.approx(18.0, abs=1e-12)
+    assert qc_inv.measured_lateral_offset_mm == pytest.approx(50.0, abs=1e-12)
+
+    # Exact coronal offset +9.0 mm (axial err 0.0) but shifted 50.0 mm laterally -> FAIL
+    qc_lat = evaluate_guide_sleeve_bore_fit_qc(
+        v,
+        f,
+        spec,
+        planned_implant_axis_lps=(0.0, 0.0, 1.0),
+        planned_platform_lps=(-50.0, 0.0, -9.0),
+        expected_offset_mm=9.0,
+    )
+    assert qc_lat.status == "FAIL"
+    assert "AXIAL_OFFSET_EXCEEDED" in qc_lat.failure_reasons
+    assert qc_lat.measured_axial_offset_error_mm == 0.0
+    assert qc_lat.measured_lateral_offset_mm == pytest.approx(50.0, abs=1e-12)
+
+    # Forged SleeveBoreFitQC with measured_lateral_offset_mm=1e130 & status="PASS" rejected in both layers
+    qc_ok = evaluate_guide_sleeve_bore_fit_qc(v, f, spec)
+    with pytest.raises(SleeveFitQCError):
+        SleeveBoreFitQC(
+            sleeve_id=qc_ok.sleeve_id,
+            sleeve_spec=qc_ok.sleeve_spec,
+            status="PASS",
+            failure_reasons=(),
+            topology_valid=True,
+            topology_issues=(),
+            self_intersections_checked=True,
+            n_self_intersections=0,
+            measured_min_bore_radius_mm=qc_ok.measured_min_bore_radius_mm,
+            measured_max_bore_radius_mm=qc_ok.measured_max_bore_radius_mm,
+            measured_min_radial_clearance_mm=qc_ok.measured_min_radial_clearance_mm,
+            measured_max_radial_clearance_mm=qc_ok.measured_max_radial_clearance_mm,
+            azimuthal_enclosure_deg=360.0,
+            measured_min_surrounding_wall_mm=1.8,
+            measured_axis_tilt_deg=0.0,
+            measured_axial_offset_mm=5.0,
+            expected_axial_offset_mm=5.0,
+            measured_axial_offset_error_mm=0.0,
+            measured_lateral_offset_mm=1e130,
+        )
+
+    forged = object.__new__(SleeveBoreFitQC)
+    forged_dict = dict(object.__getattribute__(qc_ok, "__dict__"))
+    forged_dict.update(
+        {
+            "measured_axis_tilt_deg": 0.0,
+            "measured_axial_offset_mm": 5.0,
+            "expected_axial_offset_mm": 5.0,
+            "measured_axial_offset_error_mm": 0.0,
+            "measured_lateral_offset_mm": 1e130,
+            "status": "PASS",
+            "failure_reasons": (),
+        }
+    )
+    object.__getattribute__(forged, "__dict__").update(forged_dict)
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(forged)
+
+
+def test_r2_p3_1_strict_ndarray_and_review_graph_exact_class() -> None:
+    class EvilArray(np.ndarray):
+        pass
+
+    class EvilReviewGraph(ReviewGraph):
+        pass
+
+    v, f = _make_annular_ring(2.60, 4.50, 4.0, n_seg=32)
+    spec = _default_spec()
+    with pytest.raises(SleeveFitQCError):
+        evaluate_guide_sleeve_bore_fit_qc(v.view(EvilArray), f, spec)
+    with pytest.raises(SleeveFitQCError):
+        evaluate_guide_sleeve_bore_fit_qc(v, f.view(EvilArray), spec)
+    with pytest.raises(SleeveFitQCError):
+        evaluate_guide_sleeve_bore_fit_qc([row.view(EvilArray) for row in v], f, spec)
+    with pytest.raises(SleeveFitQCError):
+        _default_spec(center_lps=np.array([0.0, 0.0, 0.0]).view(EvilArray))
+    with pytest.raises(SleeveFitQCError):
+        evaluate_guide_sleeve_bore_fit_qc(
+            v, f, spec, planned_implant_axis_lps=np.array([0.0, 0.0, 1.0]).view(EvilArray)
+        )
+
+    qc_ok = evaluate_guide_sleeve_bore_fit_qc(v, f, spec)
+    with pytest.raises(GuideSleeveQCError):
+        sleeve_bore_fit_diagnostics(qc_ok, review_graph=EvilReviewGraph())
+
+
 def test_python39_ast_and_zero_legacy_branding() -> None:
     banned = "".join(["ce", "ph", "vn"])
     for rel in (

@@ -27,7 +27,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields as _dc_fields
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -73,6 +73,7 @@ _CANONICAL_TOPOLOGY_ISSUES: Tuple[str, ...] = (
     "DUPLICATE_DIRECTED_HALF_EDGE",
     "PINCH_VERTEX",
     "NON_POSITIVE_COMPONENT_VOLUME",
+    "NESTED_SHELL",
     "SELF_INTERSECTION",
 )
 ALLOWED_TOPOLOGY_ISSUES = frozenset(_CANONICAL_TOPOLOGY_ISSUES)
@@ -116,124 +117,247 @@ _REAL_SCALAR_TYPES = _INT_SCALAR_TYPES | frozenset(
 # Strict zero-echo PHI / DICOM PS3.15 + F06 identifier guard
 # ---------------------------------------------------------------------------
 
-_CONFUSABLE_MAP = str.maketrans(
+_DICOM_FORBIDDEN_IDENTIFIER_TAGS: FrozenSet[str] = frozenset(
     {
-        # Cyrillic & Greek uppercase/lowercase lookalikes
-        "\u0410": "A", "\u0430": "a",
-        "\u0412": "B", "\u0432": "b",
-        "\u0421": "C", "\u0441": "c",
-        "\u0415": "E", "\u0435": "e",
-        "\u041d": "H", "\u043d": "h",
-        "\u0406": "I", "\u0456": "i",
-        "\u041a": "K", "\u043a": "k",
-        "\u041c": "M", "\u043c": "m",
-        "\u041e": "O", "\u043e": "o",
-        "\u0420": "P", "\u0440": "p",
-        "\u0422": "T", "\u0442": "t",
-        "\u0425": "X", "\u0445": "x",
-        "\u0423": "Y", "\u0443": "y",
-        "\u0391": "A", "\u03b1": "a",
-        "\u0392": "B", "\u03b2": "b",
-        "\u0395": "E", "\u03b5": "e",
-        "\u0397": "H", "\u03b7": "h",
-        "\u0399": "I", "\u03b9": "i",
-        "\u039a": "K", "\u03ba": "k",
-        "\u039c": "M", "\u03bc": "m",
-        "\u039d": "N",
-        "\u039f": "O", "\u03bf": "o",
-        "\u03a1": "P", "\u03c1": "p",
-        "\u03a4": "T", "\u03c4": "t",
-        "\u03a7": "X", "\u03c7": "x",
-        # Unicode dashes -> ASCII hyphen
-        "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
-        "\u2014": "-", "\u2015": "-", "\u2212": "-", "\ufe58": "-",
-        "\ufe63": "-", "\uff0d": "-",
+        "PatientName",
+        "PatientID",
+        "OtherPatientIDs",
+        "OtherPatientIDsSequence",
+        "OtherPatientNames",
+        "IssuerOfPatientID",
+        "PatientBirthDate",
+        "PatientBirthTime",
+        "PatientBirthName",
+        "PatientMotherBirthName",
+        "PatientSex",
+        "PatientAge",
+        "PatientAddress",
+        "PatientTelephoneNumbers",
+        "PatientComments",
+        "EthnicGroup",
+        "Occupation",
+        "PatientReligiousPreference",
+        "MilitaryRank",
+        "BranchOfService",
+        "MedicalRecordLocator",
+        "CurrentPatientLocation",
+        "PatientInstitutionResidence",
+        "InstitutionName",
+        "InstitutionAddress",
+        "InstitutionalDepartmentName",
+        "ReferringPhysicianName",
+        "ReferringPhysicianAddress",
+        "ReferringPhysicianTelephoneNumbers",
+        "PhysiciansOfRecord",
+        "PerformingPhysicianName",
+        "NameOfPhysiciansReadingStudy",
+        "OperatorsName",
+        "RequestingPhysician",
+        "ReviewerName",
+        "StationName",
+        "DeviceSerialNumber",
+        "AccessionNumber",
+        "AdmissionID",
+        "IssuerOfAdmissionID",
+        "RequestedProcedureID",
+        "ScheduledProcedureStepID",
+        "StudyID",
+        "StudyDate",
+        "SeriesDate",
+        "AcquisitionDate",
+        "ContentDate",
+        "StudyTime",
+        "SeriesTime",
+        "AcquisitionTime",
+        "ContentTime",
     }
 )
 
-_PHI_DICOM_TAG_RE = re.compile(
-    r"(?:"
-    r"other[\s_.:;|-]*patient[\s_.:;|-]*(?:names?|ids?)|"
-    r"patient[\s_.:;|-]*(?:name|ids?|birth[\s_.:;|-]*date|dob|sex|age|"
-    r"address|phone|telephone[\s_.:;|-]*numbers?|comments?|mrn)|"
-    r"issuer[\s_.:;|-]*of[\s_.:;|-]*patient[\s_.:;|-]*id|"
-    r"accession[\s_.:;|-]*(?:number|no|num|id)|"
-    r"study[\s_.:;|-]*(?:id|date|time|instance[\s_.:;|-]*uid)|"
-    r"series[\s_.:;|-]*(?:date|time|instance[\s_.:;|-]*uid)|"
-    r"institution[\s_.:;|-]*(?:name|address)|"
-    r"referring[\s_.:;|-]*physician(?:[\s_.:;|-]*name)?|"
-    r"performing[\s_.:;|-]*physician(?:[\s_.:;|-]*name)?|"
-    r"requesting[\s_.:;|-]*physician|"
-    r"operators?[\s_.:;|-]*name|"
-    r"date[\s_.:;|-]*of[\s_.:;|-]*birth|"
-    r"birth[\s_.:;|-]*date|"
-    r"benh[\s_.:;|-]*nhan|"
-    r"ho[\s_.:;|-]*(?:va[\s_.:;|-]*)?ten|"
-    r"ngay[\s_.:;|-]*sinh|"
-    r"so[\s_.:;|-]*dien[\s_.:;|-]*thoai|"
-    r"dien[\s_.:;|-]*thoai|"
-    r"can[\s_.:;|-]*cuoc|"
-    r"chung[\s_.:;|-]*minh|"
-    r"dia[\s_.:;|-]*chi"
-    r")",
-    re.IGNORECASE,
+# Forbidden Unicode general categories (Vietnamese uses strictly Mn combining marks; block Me/Mc too).
+_FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
+
+_DASH_MAP: Dict[int, str] = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+_CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
+    {
+        # Cyrillic uppercase
+        "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
+        "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
+        "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
+        "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+        "\u0500": "D", "\u04c0": "I",
+        # Cyrillic lowercase
+        "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+        "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0439": "i",
+        "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
+        "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u0445": "x",
+        "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e",
+        # Greek uppercase
+        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+        "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+        "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+        "\u03a5": "Y", "\u03a7": "X",
+        # Greek lowercase
+        "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
+        "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+        "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+        # IPA / Latin-extended lookalikes
+        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
+        "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
+        "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+    }
 )
 
-_PHI_MARKER_TOKEN_RE = re.compile(
-    r"(?:^|[^A-Za-z])"
-    r"(?:patient|mrn|dob|ssn|cccd|cmnd|sdt|bn|email|phone|address)"
-    r"(?=$|[^A-Za-z])",
-    re.IGNORECASE,
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,]+")
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
+
+_DICOM_TAG_RAW_ALTS: Tuple[str, ...] = tuple(
+    r"[\s_.-]*".join(re.escape(part.lower()) for part in _CAMEL_SPLIT_RE.sub(" ", tag).split())
+    for tag in sorted(_DICOM_FORBIDDEN_IDENTIFIER_TAGS)
+)
+_DICOM_TAG_RAW_RE = re.compile(r"(?:" + "|".join(_DICOM_TAG_RAW_ALTS) + r")", re.IGNORECASE)
+_DICOM_TAG_STRIPPED_RE = re.compile(
+    r"(?:" + "|".join(re.escape(tag.lower()) for tag in sorted(_DICOM_FORBIDDEN_IDENTIFIER_TAGS)) + r")"
 )
 
-_PHI_CAMEL_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z]|(?<=[a-z]))(?:MRN|DOB|SSN|CCCD|CMND|SDT|BN(?=[0-9_.:;|-]|$))(?![a-z])"
+_PHI_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@"
+    r"(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{1,})(?![A-Za-z0-9._%+-])"
 )
-
-_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?:[\w-]+\.)+[A-Za-z]{2,}(?![\w-])")
-
+_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[\s./-]\d{2}[\s./-]\d{4}(?!\d)(?!\.\d)")
+_PHI_SEP_GROUP = r"(?:[\s./-]{1,3})"
+_PHI_SEP_NON_DOT = r"(?:[\s/-]{1,3})"
+_PHI_PHONE_US_RE = re.compile(
+    r"(?<![\d.])(?:\+?1[\s./-]?)?\(\d{3}\)[\s./-]*\d{3}[\s./-]*\d{4}(?!\d)(?!\.\d)"
+    r"|(?<![\d.])(?:\+?1[\s/-])?\d{3}[\s/-]\d{3}[\s/-]\d{4}(?!\d)(?!\.\d)"
+)
+_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
+)
+_PHI_PHONE_INTL_RE = re.compile(
+    r"(?<![\d.])"
+    r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+    r"(?:\(0\)\s*[-./]?\s*)?"
+    r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+    r"\d{1,12}"
+    r"(?:" + _PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+    r"(?:\s*\.\s*\d{2,9}){0,3}"
+    r"(?!\d)(?!\.\d)"
+)
+_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
 _PHI_DATE_RE = re.compile(
     r"(?<!\d)(?:(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])|"
     r"\d{4}-\d{2}-\d{2}|"
     r"(?:0?[1-9]|[12]\d|3[01])[-./](?:0?[1-9]|1[0-2])[-./](?:19|20)\d{2})(?!\d)"
 )
-
 # Character-class path regexes avoid triggering portability static path scanners.
 _PHI_PATH_RE = re.compile(
     r"(?:[/\\]|(?<![A-Za-z0-9_])[A-Za-z]:|file:[/]{2,}|~[/\\]|\.\.)",
     re.IGNORECASE,
 )
-
 _PHI_UID_UUID_RE = re.compile(
     r"(?:(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"
     r"|(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"
     r"|(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d))"
 )
 
-_PHI_STRIP_SEP_RE = re.compile(r"[\s_.:;|/()+-]+")
-
-_F06_KEYWORD_RE = re.compile(
-    r"(?:hounsfield|misch|lekholm|zarb|density|gr[ae]y[\s_.:;|-]*val|"
-    r"mat[\s_.:;|-]*do(?:[\s_.:;|-]*xuong|[\s_.:;|-]*dinh[\s_.:;|-]*luong)?|"
-    r"calibrated)",
+# Pass A: Normalized raw / CamelCase-split PHI markers (covers SITEDOB2000, SITEMRN88991, SITECCCD079090, SITEBN12345, D.O.B).
+_PHI_RAW_MARKER_RE = re.compile(
+    r"(?:"
+    r"patient"
+    r"|birth[\s_.-]*date|birth[\s_.-]*time|date[\s_.-]*of[\s_.-]*birth"
+    r"|full[\s_.-]*name|first[\s_.-]*name|last[\s_.-]*name|given[\s_.-]*name|family[\s_.-]*name|sur[\s_.-]*name"
+    r"|medical[\s_.-]*record|national[\s_.-]*id|accession[\s_.-]*num(?:ber)?"
+    r"|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|study[\s_.-]*id"
+    r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
+    r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
+    r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
+    r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
+    r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
+    r"|(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])b[._-]?n(?:$|[\W_0-9])"
+    r"|b[._-]?n(?:[\"']?\s*[:=|#?&]|\d)"
+    r")",
     re.IGNORECASE,
 )
 
-# Token-bounded case-insensitive HU / H_U / GV / G_V / D1..D5 (does NOT flag 'huan' or 'thu')
-_F06_TOKEN_CI_RE = re.compile(
-    r"(?:^|[^A-Za-z])"
-    r"(?:h[\s_.:;|-]*u|hu|g[\s_.:;|-]*v|gv)(?=$|[^A-Za-z])"
-    r"|(?:^|[^A-Za-z])(?:hu|gv)[\s_.:;|-]*\d+"
-    r"|\d+[\s_.:;|-]*(?:hu|gv)(?=$|[^A-Za-z])"
-    r"|(?:^|[^A-Za-z])d[\s_.:;|-]?[1-5](?=$|[^A-Za-z0-9])",
+# Pass B: Unambiguous multi-char PHI markers on NFD-folded separator-stripped lowercase text.
+_PHI_STRIPPED_MARKER_RE = re.compile(
+    r"(?:"
+    r"patient"
+    r"|birthdate|birthtime|dateofbirth"
+    r"|fullname|firstname|lastname|givenname|familyname|surname"
+    r"|medicalrecord|nationalid|accessionnumber|accessionnum"
+    r"|studyinstanceuid|seriesinstanceuid|studyid"
+    r"|passport|bhyt"
+    r"|benhnhan|hovaten|hoten|ngaysinh|diachi|dienthoai|cancuoc|chungminh"
+    r"|email|phone|address"
+    r")"
+)
+
+# Pass A: F06 quantitative bone density / uncalibrated CBCT HU claims (raw & NFD-folded tokens).
+# Preserves clean clinical/Vietnamese labels ("IMP-46", "SLV-36", "GUIDED2", "QUAD_1", "ID_1",
+# "CAD_2", "thu_nghiem_1", "chu_vi_1", "huấn_luyện_mô_hình", "adobe", "Hàm dưới", "Hàm trên").
+_F06_RAW_RE = re.compile(
+    r"(?:"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|gr[ae]y(?:[\s_.-]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|density"
+    r"|(?<![^\W\d_])mat[\s_.-]*do(?:[\s_.-]*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
+    r"|cort"
+    r"|trabec"
+    r"|mineral"
+    r"|bmd"
+    r"|calibrated"
+    r"|(?<![^\W\d_])h[\s_./-]{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])hu[\s_.-]*(?:val(?:ue)?|mean|min|max|avg|std|med|score|num|\d+)"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[\s_./-]{0,3}u\.?(?![^\W\d_])"
+    r"|h[._]u\.?(?![^\W_])"
+    r"|(?-i:(?<![A-Za-z])HU(?=[a-z_.-]|\d))"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
+    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_.-]*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_.-]*\d+|(?![a-z])))"
+    r"|(?<![^\W\d_])g[\s_./-]{0,3}v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[\s_./-]{0,3}v(?![^\W\d_])"
+    r"|g[._]v(?![^\W_])"
+    r"|gv[\s_.-]*(?:\d+|mean|min|max|avg|std|med|val)"
+    r"|(?<![^\W\d_])d[\s_./-]{0,4}[1-5](?![^\W_])"
+    r"|(?-i:(?<=[A-Z])d[1-5](?![A-Za-z0-9])|(?<=[a-z])D[1-5](?![A-Za-z0-9]))"
+    r")",
     re.IGNORECASE,
 )
 
-# Case-sensitive CamelCase boundary (catches boneHU, siteH_U, boneGV_850, boneD2; spares ID-1, thu_nghiem_1, huan)
-_F06_CAMEL_CS_RE = re.compile(
-    r"(?:^|[^A-Za-z]|(?<=[a-z]))"
-    r"(?:H[\s_.:;|-]*U|HU|G[\s_.:;|-]*V|GV)(?![a-z])"
-    r"|(?:^|[^A-Za-z]|(?<=[a-z]))D[\s_.:;|-]?[1-5](?=$|[^A-Za-z0-9])"
+# Pass B: Unambiguous multi-char F06 terms on NFD-folded separator-stripped lowercase text (catches d.e.n.s.i.t.y, mật độ xương).
+_F06_STRIPPED_RE = re.compile(
+    r"(?:"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|grayvalue|greyvalue"
+    r"|density"
+    r"|matdoxuong|matdodinhluong"
+    r"|cort"
+    r"|trabec"
+    r"|mineral"
+    r"|bmd"
+    r"|calibrated"
+    r")"
 )
 
 _FORBIDDEN_LITERAL_RE = re.compile(
@@ -242,52 +366,111 @@ _FORBIDDEN_LITERAL_RE = re.compile(
 )
 
 
+def _fold_diacritics_ascii(text: str) -> str:
+    mapped = text.translate(_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfd = unicodedata.normalize("NFD", nfkc)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
+    return no_marks.translate(_DASH_MAP)
+
+
+def _has_forbidden_unicode(text: str) -> bool:
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+        for ch in text
+    )
+
+
+def _has_non_latin_script_letter(text: str) -> bool:
+    for ch in text:
+        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
+
+
+def _has_phone_match(text: str) -> bool:
+    if _PHI_PHONE_US_RE.search(text):
+        return True
+    if any(rx.search(text) for rx in _PHI_PHONE_CONTIGUOUS_RES):
+        return True
+    for m in _PHI_PHONE_INTL_RE.finditer(text):
+        matched = m.group(0)
+        digits = sum(ch.isdigit() for ch in matched)
+        min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+        if min_digits <= digits <= 15:
+            return True
+    for rx in _PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(text):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return True
+    return False
+
+
 def _validate_clean_identifier(value: object, *, max_len: int = 128) -> str:
     """Validate a technical/Vietnamese identifier with zero-echo PHI/DICOM PS3.15 + F06 blocking."""
     if type(value) is not str:
         raise SleeveFitQCError("Identifier must be a plain str")
     if not value or not value.strip() or len(value) > max_len or value != value.strip():
         raise SleeveFitQCError("Identifier violates technical format constraints")
-    for ch in value:
-        code = ord(ch)
-        if code < 32 or code == 127:
-            raise SleeveFitQCError("Identifier contains forbidden control characters")
-        if unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"}:
-            raise SleeveFitQCError("Identifier contains forbidden Unicode control/format characters")
+    if _has_forbidden_unicode(value):
+        raise SleeveFitQCError("Identifier contains forbidden Unicode control/format characters")
+    nfkc = unicodedata.normalize("NFKC", value)
+    if _has_forbidden_unicode(nfkc):
+        raise SleeveFitQCError("Identifier contains forbidden Unicode control/format characters")
 
-    cleaned = unicodedata.normalize("NFKC", value).translate(_CONFUSABLE_MAP)
-    folded = unicodedata.normalize("NFD", cleaned).replace("\u0111", "d").replace("\u0110", "D")
-    folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn")
+    nfkc_dash = nfkc.translate(_DASH_MAP)
+    folded = _fold_diacritics_ascii(value)
+    camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped = _SEP_STRIP_RE.sub("", folded.lower())
 
     if _FORBIDDEN_LITERAL_RE.fullmatch(folded):
         raise SleeveFitQCError("Identifier contains forbidden literal token")
     if (
-        _PHI_PATH_RE.search(cleaned)
-        or _PHI_EMAIL_RE.search(cleaned)
-        or _PHI_DATE_RE.search(cleaned)
-        or _PHI_UID_UUID_RE.search(cleaned)
-        or _PHI_DICOM_TAG_RE.search(folded)
-        or _PHI_MARKER_TOKEN_RE.search(folded)
-        or _PHI_CAMEL_MARKER_RE.search(folded)
+        _PHI_PATH_RE.search(nfkc_dash)
+        or _PHI_PATH_RE.search(folded)
+        or _PHI_EMAIL_RE.search(nfkc_dash)
+        or _PHI_EMAIL_RE.search(folded)
+        or _PHI_SSN_RE.search(nfkc_dash)
+        or _PHI_SSN_RE.search(folded)
+        or _has_phone_match(nfkc_dash)
+        or _has_phone_match(folded)
+        or _PHI_DATE_RE.search(nfkc_dash)
+        or _PHI_DATE_RE.search(folded)
+        or _PHI_UID_UUID_RE.search(nfkc_dash)
+        or _PHI_UID_UUID_RE.search(folded)
+        or _PHI_RAW_MARKER_RE.search(folded)
+        or _PHI_RAW_MARKER_RE.search(camel_split)
+        or _DICOM_TAG_RAW_RE.search(folded)
+        or _DICOM_TAG_RAW_RE.search(camel_split)
+        or _PHI_STRIPPED_MARKER_RE.search(stripped)
+        or _DICOM_TAG_STRIPPED_RE.search(stripped)
     ):
         raise SleeveFitQCError("Identifier rejected by privacy safety policy")
 
-    stripped_digits = _PHI_STRIP_SEP_RE.sub("", folded)
-    if re.search(r"\d{9,}", folded) or re.search(r"\d{9,}", stripped_digits):
+    if _LONG_DIGIT_RUN_RE.search(_DIGIT_SEP_STRIP_RE.sub("", nfkc_dash)) or _LONG_DIGIT_RUN_RE.search(
+        _DIGIT_SEP_STRIP_RE.sub("", folded)
+    ):
         raise SleeveFitQCError("Identifier rejected by numeric privacy policy")
 
     if (
-        _F06_KEYWORD_RE.search(folded)
-        or _F06_TOKEN_CI_RE.search(folded)
-        or _F06_CAMEL_CS_RE.search(folded)
+        _F06_RAW_RE.search(nfkc_dash)
+        or _F06_RAW_RE.search(folded)
+        or _F06_RAW_RE.search(camel_split)
+        or _F06_STRIPPED_RE.search(stripped)
     ):
         raise SleeveFitQCError("Identifier rejected by F06 safety policy")
 
     try:
-        reject_quantitative_density(cleaned, _path="identifier")
+        reject_quantitative_density(value, _path="identifier")
+        reject_quantitative_density(nfkc_dash, _path="identifier")
         reject_quantitative_density(folded, _path="identifier")
     except BoneQualityError:
         raise SleeveFitQCError("Identifier rejected by F06 safety policy") from None
+
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
+        raise SleeveFitQCError("Identifier contains forbidden non-Latin script characters")
 
     return value
 
@@ -341,6 +524,8 @@ def _strict_int_index(value: object) -> int:
 def _coerce_vec3(value: object, name: str) -> Tuple[float, float, float]:
     if value is None or isinstance(value, (bool, np.bool_, str, bytes, bytearray, Mapping, set, np.ma.MaskedArray)):
         raise SleeveFitQCError(f"{name}: expected 3-vector of finite floats")
+    if isinstance(value, np.ndarray) and type(value) is not np.ndarray:
+        raise SleeveFitQCError(f"{name}: subclasses of np.ndarray are not permitted")
     if type(value) is np.ndarray:
         if value.ndim != 1 or value.shape[0] != 3 or value.dtype == bool or value.dtype.kind == "b":
             raise SleeveFitQCError(f"{name}: expected 1D non-bool 3-vector")
@@ -382,6 +567,8 @@ def _strict_mesh_table(values: object, *, indices: bool = False) -> np.ndarray:
     max_rows = _MAX_FACES if indices else _MAX_VERTICES
     min_rows = 1 if indices else 3
 
+    if isinstance(values, np.ndarray) and type(values) is not np.ndarray:
+        raise SleeveFitQCError("Subclasses of np.ndarray are not permitted")
     if type(values) is np.ndarray:
         raw = values
         if raw.ndim != 2 or raw.shape[1] != 3:
@@ -415,6 +602,8 @@ def _strict_mesh_table(values: object, *, indices: bool = False) -> np.ndarray:
                 row, (bool, np.bool_, str, bytes, bytearray, Mapping, set, np.ma.MaskedArray)
             ):
                 raise SleeveFitQCError("Expected numeric mesh row")
+            if isinstance(row, np.ndarray) and type(row) is not np.ndarray:
+                raise SleeveFitQCError("Subclasses of np.ndarray are not permitted")
             if type(row) is np.ndarray:
                 if row.ndim != 1 or row.shape[0] != 3 or row.dtype == bool or row.dtype.kind == "b":
                     raise SleeveFitQCError("Expected 1D non-bool 3-element row")
@@ -583,6 +772,7 @@ def _expected_reasons_and_status(
     measured_min_surrounding_wall_mm: Optional[float],
     measured_axis_tilt_deg: Optional[float],
     measured_axial_offset_error_mm: Optional[float],
+    measured_lateral_offset_mm: Optional[float] = None,
 ) -> Tuple[Tuple[str, ...], str]:
     if not topology_valid:
         return ("MESH_TOPOLOGY_INVALID",), "FAIL"
@@ -614,8 +804,14 @@ def _expected_reasons_and_status(
     ):
         reasons.append("AXIS_TILT_EXCEEDED")
     if (
-        measured_axial_offset_error_mm is not None
-        and measured_axial_offset_error_mm > spec.max_axial_offset_mm + _METRIC_TOL_MM
+        (
+            measured_axial_offset_error_mm is not None
+            and measured_axial_offset_error_mm > spec.max_axial_offset_mm + _METRIC_TOL_MM
+        )
+        or (
+            measured_lateral_offset_mm is not None
+            and measured_lateral_offset_mm > spec.max_axial_offset_mm + _METRIC_TOL_MM
+        )
     ):
         reasons.append("AXIAL_OFFSET_EXCEEDED")
     if any(
@@ -777,7 +973,11 @@ def _validate_sleeve_qc_struct(qc: object) -> None:
         "measured_min_surrounding_wall_mm",
     )
     tilt_deg = _check_opt_float(dict.__getitem__(inst_dict, "measured_axis_tilt_deg"), "measured_axis_tilt_deg")
-    ax_off = _check_opt_float(dict.__getitem__(inst_dict, "measured_axial_offset_mm"), "measured_axial_offset_mm")
+    ax_off = _check_opt_float(
+        dict.__getitem__(inst_dict, "measured_axial_offset_mm"),
+        "measured_axial_offset_mm",
+        allow_negative=True,
+    )
     exp_off = _check_opt_float(dict.__getitem__(inst_dict, "expected_axial_offset_mm"), "expected_axial_offset_mm")
     off_err = _check_opt_float(
         dict.__getitem__(inst_dict, "measured_axial_offset_error_mm"),
@@ -828,6 +1028,7 @@ def _validate_sleeve_qc_struct(qc: object) -> None:
         measured_min_surrounding_wall_mm=min_wall,
         measured_axis_tilt_deg=tilt_deg,
         measured_axial_offset_error_mm=off_err,
+        measured_lateral_offset_mm=lat_off,
     )
     if reasons != exp_reasons or status != exp_status:
         raise SleeveFitQCError("status or failure_reasons inconsistent with measured values and spec limits")
@@ -904,6 +1105,8 @@ def _check_mesh_topology_gate(
         comp_has_bad[edge_comp[bad_edge]] = True
 
     any_non_pos_vol = False
+    comp_faces_list: List[np.ndarray] = []
+    comp_bounds: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     for cid in range(ncomp):
         if comp_has_bad[cid]:
             continue
@@ -922,6 +1125,11 @@ def _check_mesh_topology_gate(
         if not math.isfinite(vol) or vol <= 0.0:
             any_non_pos_vol = True
             break
+        if ncomp > 1:
+            comp_faces_list.append(fc)
+            s0 = v_rel[fc[0]].mean(axis=0)
+            s1 = v_rel[fc[len(fc) // 2]].mean(axis=0)
+            comp_bounds.append((pts.min(axis=0), pts.max(axis=0), np.vstack((s0, s1))))
     if any_non_pos_vol:
         issues.append("NON_POSITIVE_COMPONENT_VOLUME")
 
@@ -943,6 +1151,27 @@ def _check_mesh_topology_gate(
             return False, ordered, None
         if n_si > 0:
             issues.append("SELF_INTERSECTION")
+
+    # 6. Reject physically impossible disjoint nested double-outward shells (winding >= 2)
+    if not issues and len(comp_faces_list) > 1:
+        nested_found = False
+        for i_c in range(len(comp_faces_list)):
+            _, _, sample_pts = comp_bounds[i_c]
+            for j_c in range(len(comp_faces_list)):
+                if i_c == j_c:
+                    continue
+                bmin_j, bmax_j, _ = comp_bounds[j_c]
+                in_aabb = np.all((sample_pts >= bmin_j[None, :] - 1e-9) & (sample_pts <= bmax_j[None, :] + 1e-9), axis=1)
+                if not bool(np.any(in_aabb)):
+                    continue
+                wn = _winding_numbers_points(sample_pts[in_aabb], v_rel, comp_faces_list[j_c])
+                if bool(np.any(np.abs(wn) > 0.5)):
+                    nested_found = True
+                    break
+            if nested_found:
+                break
+        if nested_found:
+            issues.append("NESTED_SHELL")
 
     ordered = tuple(code for code in _CANONICAL_TOPOLOGY_ISSUES if code in issues)
     return len(ordered) == 0, ordered, n_si
@@ -1245,25 +1474,25 @@ def _slice_plane_polar_analysis(
     active_ids: np.ndarray,
     z_slice: float,
 ) -> Dict[str, Any]:
-    """Exact 2D polar-event sweep on horizontal plane z = z_slice for active triangles."""
+    """Exact 2D manifold closed-loop topology & polar-event sweep on z = z_slice."""
     if active_ids.size == 0:
         return {
             "axis_blocked": False,
+            "loops": [],
             "sectors": [],
-            "bore_face_ids": set(),
         }
 
     fa = faces[active_ids]
     zf = z[fa]  # (m, 3)
-    # Half-open crossing test avoids double counting vertices if any vertex happens to lie near z_slice
+    # Half-open crossing test (Simulation-of-Simplicity z_slice + 0+) gives exact degree-2 loops
     above = zf > z_slice
     n_above = above.sum(axis=1)
     cross = (n_above == 1) | (n_above == 2)
     if not bool(np.any(cross)):
         return {
             "axis_blocked": False,
+            "loops": [],
             "sectors": [],
-            "bore_face_ids": set(),
         }
 
     c_ids = active_ids[cross]
@@ -1290,6 +1519,112 @@ def _slice_plane_polar_analysis(
     p_a = ql + t1[:, None] * (qc[row, other1] - ql)  # (k, 2)
     p_b = ql + t2[:, None] * (qc[row, other2] - ql)  # (k, 2)
 
+    # 1. Chain ALL crossing segments into exact closed directed 2D loops via integer mesh edge keys.
+    # On a Stage-1 watertight outward-oriented 2-manifold, solid lies to the LEFT of each directed segment:
+    # CCW outer collar loop -> winding=+1, area>0; CW inner bore hole loop -> winding=-1, area<0.
+    vl_arr = fc[row, lone_idx]
+    v1_arr = fc[row, other1]
+    v2_arr = fc[row, other2]
+    next_map: Dict[Tuple[int, int], Tuple[Tuple[int, int], int]] = {}
+    edge_pts: Dict[Tuple[int, int], Tuple[float, float]] = {}
+    for i in range(len(c_ids)):
+        vl_i = int(vl_arr[i])
+        v1_i = int(v1_arr[i])
+        v2_i = int(v2_arr[i])
+        ek1 = (vl_i, v1_i) if vl_i < v1_i else (v1_i, vl_i)
+        ek2 = (vl_i, v2_i) if vl_i < v2_i else (v2_i, vl_i)
+        if bool(lone_is_above[i]):
+            ek_s, ek_e = ek1, ek2
+            ps = (float(p_a[i, 0]), float(p_a[i, 1]))
+            pe = (float(p_b[i, 0]), float(p_b[i, 1]))
+        else:
+            ek_s, ek_e = ek2, ek1
+            ps = (float(p_b[i, 0]), float(p_b[i, 1]))
+            pe = (float(p_a[i, 0]), float(p_a[i, 1]))
+        next_map[ek_s] = (ek_e, i)
+        if ek_s not in edge_pts:
+            edge_pts[ek_s] = ps
+        if ek_e not in edge_pts:
+            edge_pts[ek_e] = pe
+
+    visited_edges: set[Tuple[int, int]] = set()
+    tri_loop_id = [-1] * len(c_ids)
+    loops: List[Dict[str, Any]] = []
+    axis_blocked = False
+    total_winding = 0
+
+    for start_ek in next_map:
+        if start_ek in visited_edges:
+            continue
+        lid = len(loops)
+        cur = start_ek
+        winding = 0
+        area2_terms: List[float] = []
+        r_min_l = math.inf
+        r_max_l = 0.0
+        n_segs = 0
+        closed = False
+        while cur not in visited_edges:
+            visited_edges.add(cur)
+            nxt_entry = next_map.get(cur)
+            if nxt_entry is None:
+                break
+            nxt_ek, ti = nxt_entry
+            tri_loop_id[ti] = lid
+            x0, y0 = edge_pts[cur]
+            x1, y1 = edge_pts[nxt_ek]
+            n_segs += 1
+            dx = x1 - x0
+            dy = y1 - y0
+            dd = dx * dx + dy * dy
+            if dd <= 0.0:
+                d_orig = math.hypot(x0, y0)
+            else:
+                lam = -(x0 * dx + y0 * dy) / dd
+                if lam < 0.0:
+                    lam = 0.0
+                elif lam > 1.0:
+                    lam = 1.0
+                d_orig = math.hypot(x0 + lam * dx, y0 + lam * dy)
+            if d_orig <= 1e-13:
+                axis_blocked = True
+            if d_orig < r_min_l:
+                r_min_l = d_orig
+            r0 = math.hypot(x0, y0)
+            r1 = math.hypot(x1, y1)
+            if r0 > r_max_l:
+                r_max_l = r0
+            if r1 > r_max_l:
+                r_max_l = r1
+            cross_01 = x0 * y1 - y0 * x1
+            area2_terms.append(cross_01)
+            # Exact Dan Sunday 2D winding number around origin (0, 0)
+            if y0 <= 0.0:
+                if y1 > 0.0 and cross_01 > 0.0:
+                    winding += 1
+            else:
+                if y1 <= 0.0 and cross_01 < 0.0:
+                    winding -= 1
+            cur = nxt_ek
+            if cur == start_ek:
+                closed = True
+                break
+        if closed and n_segs >= 3:
+            area = 0.5 * math.fsum(area2_terms)
+            loops.append(
+                {
+                    "loop_id": lid,
+                    "winding": winding,
+                    "area": area,
+                    "r_min": r_min_l,
+                    "r_max": r_max_l,
+                }
+            )
+            total_winding += winding
+
+    if total_winding != 0:
+        axis_blocked = True
+
     # Classify inward-facing vs outward-facing using exact constant signed normal projection m . a
     # Remember: m_k = (n_k . e1, n_k . e2) is strictly orthogonal to (p_b - p_a)!
     n2_norm = np.linalg.norm(n2c, axis=1)
@@ -1298,11 +1633,10 @@ def _slice_plane_polar_analysis(
     signed_dot = n2c[:, 0] * p_mid[:, 0] + n2c[:, 1] * p_mid[:, 1]
 
     # Build angular intervals in [-pi, pi] for all non-radial segments
-    seg_records: List[Tuple[float, float, int, int, float, float, float, float, float, float]] = []
-    # Tuple fields: (u, v, sign_dir, face_id, d_perp, phi_perp, ax, ay, bx, by)
+    seg_records: List[Tuple[float, float, int, int, float, float, float, float, float, float, int]] = []
+    # Tuple fields: (u, v, sign_dir, face_id, d_perp, phi_perp, ax, ay, bx, by, loop_id)
     # sign_dir = -1 (inward bore-facing), +1 (outward exterior-facing)
     ang_events: List[float] = [-math.pi, math.pi]
-    axis_blocked = False
 
     for i in range(len(c_ids)):
         ax, ay = float(p_a[i, 0]), float(p_a[i, 1])
@@ -1310,6 +1644,7 @@ def _slice_plane_polar_analysis(
         nm = float(n2_norm[i])
         rm = float(r_mid[i])
         sd = float(signed_dot[i])
+        lid_i = tri_loop_id[i]
         if nm <= 1e-12:
             continue
         # Check if segment hits origin
@@ -1341,38 +1676,37 @@ def _slice_plane_polar_analysis(
         if th_end <= math.pi + 1e-15:
             hi_c = min(th_end, math.pi)
             if hi_c - th_a > 1e-12:
-                seg_records.append((th_a, hi_c, sign_dir, fid, d_perp, phi_perp, ax, ay, bx, by))
+                seg_records.append((th_a, hi_c, sign_dir, fid, d_perp, phi_perp, ax, ay, bx, by, lid_i))
                 ang_events.append(th_a)
                 ang_events.append(hi_c)
         else:
             if math.pi - th_a > 1e-12:
-                seg_records.append((th_a, math.pi, sign_dir, fid, d_perp, phi_perp, ax, ay, bx, by))
+                seg_records.append((th_a, math.pi, sign_dir, fid, d_perp, phi_perp, ax, ay, bx, by, lid_i))
                 ang_events.append(th_a)
             wrap_hi = th_end - 2.0 * math.pi
             if wrap_hi - (-math.pi) > 1e-12:
-                seg_records.append((-math.pi, wrap_hi, sign_dir, fid, d_perp, phi_perp, ax, ay, bx, by))
+                seg_records.append((-math.pi, wrap_hi, sign_dir, fid, d_perp, phi_perp, ax, ay, bx, by, lid_i))
                 ang_events.append(wrap_hi)
 
     if not seg_records:
         return {
             "axis_blocked": axis_blocked,
+            "loops": loops,
             "sectors": [],
-            "bore_face_ids": set(),
         }
 
     angles = _cluster_sorted_values(np.asarray(ang_events, dtype=np.float64), tol=1e-11)
     if angles.size < 2:
         return {
             "axis_blocked": axis_blocked,
+            "loops": loops,
             "sectors": [],
-            "bore_face_ids": set(),
         }
 
     u_arr = np.asarray([rec[0] for rec in seg_records], dtype=np.float64)
     v_arr = np.asarray([rec[1] for rec in seg_records], dtype=np.float64)
 
     sectors: List[Dict[str, Any]] = []
-    bore_face_ids: set[int] = set()
 
     for q in range(len(angles) - 1):
         lo = float(angles[q])
@@ -1391,6 +1725,8 @@ def _slice_plane_polar_analysis(
                     "r_in_min": math.inf,
                     "r_in_max": math.inf,
                     "wall_min": None,
+                    "loop_id": -1,
+                    "face_id": -1,
                 }
             )
             continue
@@ -1418,6 +1754,8 @@ def _slice_plane_polar_analysis(
                     "r_in_min": math.inf,
                     "r_in_max": math.inf,
                     "wall_min": None,
+                    "loop_id": -1,
+                    "face_id": -1,
                 }
             )
             continue
@@ -1425,32 +1763,39 @@ def _slice_plane_polar_analysis(
         hits.sort(key=lambda pair: pair[0])
         first_rec = seg_records[hits[0][1]]
         if first_rec[2] > 0:
-            # Nearest hit is outward-facing -> origin (sleeve axis) is INSIDE solid material!
-            axis_blocked = True
+            # Never infer axis_blocked=True from an outward-facing grazing/sloped-cap hit;
+            # true centerline occupancy is determined exactly by closed-loop 2D winding above.
             sectors.append(
                 {
                     "width_rad": width,
                     "has_hit": True,
                     "first_inward": False,
-                    "r_in_min": 0.0,
-                    "r_in_max": 0.0,
+                    "r_in_min": math.inf,
+                    "r_in_max": math.inf,
                     "wall_min": None,
+                    "loop_id": first_rec[10],
+                    "face_id": first_rec[3],
                 }
             )
             continue
 
-        # Exact min & max radius of first inward segment on [lo, hi]
+        # Exact min & max radius of first inward segment on exact clamped overlap [lo_1, hi_1].
+        # Clamp by exact segment endpoint norms (ax, ay) / (bx, by) so tiny sliver triangles
+        # near z_end never amplify angle-clustering jitter into >1e-12 radial overshoot.
         d1, phi1 = first_rec[4], first_rec[5]
-        c_lo = math.cos(lo - phi1)
-        c_hi = math.cos(hi - phi1)
+        lo_1 = max(lo, first_rec[0])
+        hi_1 = min(hi, first_rec[1])
+        if hi_1 < lo_1:
+            lo_1 = hi_1 = mid
+        c_lo = math.cos(lo_1 - phi1)
+        c_hi = math.cos(hi_1 - phi1)
         r_lo = (d1 / c_lo) if c_lo > 1e-12 else hits[0][0]
         r_hi = (d1 / c_hi) if c_hi > 1e-12 else hits[0][0]
-        r_in_max = max(r_lo, r_hi, hits[0][0])
-        r_in_min = min(r_lo, r_hi, hits[0][0])
-        if _angle_in_sector(phi1, lo, hi):
+        seg_r_max = max(math.hypot(first_rec[6], first_rec[7]), math.hypot(first_rec[8], first_rec[9]))
+        r_in_max = min(max(r_lo, r_hi, hits[0][0]), seg_r_max)
+        r_in_min = min(r_lo, r_hi, hits[0][0], seg_r_max)
+        if _angle_in_sector(phi1, lo_1, hi_1):
             r_in_min = min(r_in_min, d1)
-
-        bore_face_ids.add(first_rec[3])
 
         # Find immediate outward exit segment after first inward hit
         wall_min: Optional[float] = None
@@ -1458,9 +1803,13 @@ def _slice_plane_polar_analysis(
             rec_next = seg_records[idx_next]
             if rec_next[2] > 0:
                 d2, phi2 = rec_next[4], rec_next[5]
-                w_val = _min_radial_wall_on_sector(d1, phi1, d2, phi2, lo, hi)
-                if math.isfinite(w_val) and w_val >= 0.0:
-                    wall_min = w_val
+                lo_c = max(lo, first_rec[0], rec_next[0])
+                hi_c = min(hi, first_rec[1], rec_next[1])
+                if hi_c < lo_c:
+                    lo_c = hi_c = mid
+                w_val = _min_radial_wall_on_sector(d1, phi1, d2, phi2, lo_c, hi_c)
+                if math.isfinite(w_val):
+                    wall_min = max(0.0, w_val)
                 break
 
         sectors.append(
@@ -1471,13 +1820,15 @@ def _slice_plane_polar_analysis(
                 "r_in_min": r_in_min,
                 "r_in_max": r_in_max,
                 "wall_min": wall_min,
+                "loop_id": first_rec[10],
+                "face_id": first_rec[3],
             }
         )
 
     return {
         "axis_blocked": axis_blocked,
+        "loops": loops,
         "sectors": sectors,
-        "bore_face_ids": bore_face_ids,
     }
 
 
@@ -1585,32 +1936,31 @@ def _evaluate_bore_and_wall_geometry(
         if dz <= z_min_slab:
             continue
         z_mid = 0.5 * (z0 + z1)
-        active_mask = (z_ov_min < z_mid) & (z_ov_max > z_mid)
+        active_mask = (z_ov_min <= z_mid) & (z_ov_max > z_mid)
         active_ids = overlap_ids[active_mask]
 
         res_mid = _slice_plane_polar_analysis(q2, z, faces, n2, active_ids, z_mid)
         if res_mid["axis_blocked"]:
             sweep_axis_blocked = True
-        bore_face_ids_all.update(res_mid["bore_face_ids"])
         for sec in res_mid["sectors"]:
             if sec["first_inward"] and sec["r_in_min"] < min_first_inward_r:
                 min_first_inward_r = sec["r_in_min"]
         slab_results.append(res_mid)
 
-        # Also check near the lower/upper boundaries of the slab to catch tapered/pyramidal notches right at z-events
+        # Also slice near lower/upper boundaries of the slab to catch conical/bell-mouth widening
+        # and tapered/pyramidal notches right at z-events, folding them into unified slab_results!
         if active_ids.size > 0 and not res_mid["axis_blocked"]:
-            delta = min(0.01 * dz, max(1e-6 * dz, 2e-9 * z_scale))
+            delta = min(0.1 * dz, max(1e-6 * dz, 2.5 * z_cluster_tol))
             for z_end in (z0 + delta, z1 - delta):
                 if z0 < z_end < z1:
-                    res_end = _slice_plane_polar_analysis(q2, z, faces, n2, active_ids, z_end)
+                    active_end = overlap_ids[(z_ov_min <= z_end) & (z_ov_max > z_end)]
+                    res_end = _slice_plane_polar_analysis(q2, z, faces, n2, active_end, z_end)
                     if res_end["axis_blocked"]:
                         sweep_axis_blocked = True
-                    bore_face_ids_all.update(res_end["bore_face_ids"])
                     for sec in res_end["sectors"]:
                         if sec["first_inward"] and sec["r_in_min"] < min_first_inward_r:
                             min_first_inward_r = sec["r_in_min"]
-                        if sec["first_inward"] and sec["wall_min"] is not None and sec["wall_min"] < sweep_wall_min:
-                            sweep_wall_min = sec["wall_min"]
+                    slab_results.append(res_end)
 
     if sweep_axis_blocked:
         return {
@@ -1647,20 +1997,89 @@ def _evaluate_bore_and_wall_geometry(
     any_enclosed_sector = False
     wall_unverifiable_in_bore = False
 
-    for res_mid in slab_results:
-        enclosed_rad = 0.0
-        for sec in res_mid["sectors"]:
-            if sec["first_inward"] and sec["r_in_max"] <= r_enclosure_cap:
+    for res_sl in slab_results:
+        loops = res_sl["loops"]
+        if not loops:
+            min_enclosure_rad = 0.0
+            continue
+
+        # Topological closed inner bore loop verification:
+        # Innermost CW hole loop (w_origin == -1, area < 0) nested inside an enclosing CCW outer
+        # solid loop (w_origin == +1, area > |inner_area|), closest to (0, 0), within r_enclosure_cap.
+        global_r_min = min(lp["r_min"] for lp in loops)
+        cw_holes = [lp for lp in loops if lp["winding"] == -1 and lp["area"] < 0.0]
+        ccw_outers = [lp for lp in loops if lp["winding"] == 1 and lp["area"] > 0.0]
+
+        closed_inner: Optional[Dict[str, Any]] = None
+        if cw_holes and ccw_outers:
+            cand = min(cw_holes, key=lambda lp: lp["r_min"])
+            max_outer_area = max(lp["area"] for lp in ccw_outers)
+            if (
+                cand["r_max"] <= r_enclosure_cap
+                and cand["r_min"] <= global_r_min + 1e-9
+                and max_outer_area > abs(cand["area"])
+            ):
+                closed_inner = cand
+
+        if closed_inner is not None:
+            any_enclosed_sector = True
+            if closed_inner["r_max"] > final_max_r:
+                final_max_r = closed_inner["r_max"]
+            primary_lid = closed_inner["loop_id"]
+            for sec in res_sl["sectors"]:
+                if sec["first_inward"] and sec["loop_id"] == primary_lid and sec["r_in_max"] <= r_enclosure_cap:
+                    if sec["face_id"] >= 0:
+                        bore_face_ids_all.add(sec["face_id"])
+                    if sec["r_in_max"] > final_max_r:
+                        final_max_r = sec["r_in_max"]
+                    if sec["wall_min"] is None:
+                        if sec["width_rad"] > 1e-8:
+                            wall_unverifiable_in_bore = True
+                    elif sec["wall_min"] < sweep_wall_min:
+                        sweep_wall_min = sec["wall_min"]
+        else:
+            # No continuous closed inner bore loop (open C-ring, straight/bent dog-leg exterior
+            # through-slot, disconnected adjacent wall, or sloped cap opening the bore on this slice).
+            near_loops = [lp for lp in loops if lp["r_min"] <= r_enclosure_cap]
+            if not near_loops:
+                min_enclosure_rad = 0.0
+                continue
+            primary_lp = min(near_loops, key=lambda lp: lp["r_min"])
+            primary_lid = primary_lp["loop_id"]
+            enclosed_rad = 0.0
+            primary_secs = [
+                sec
+                for sec in res_sl["sectors"]
+                if sec["first_inward"]
+                and sec["loop_id"] == primary_lid
+                and sec["r_in_max"] <= r_enclosure_cap
+            ]
+            for sec in primary_secs:
                 any_enclosed_sector = True
                 enclosed_rad += sec["width_rad"]
+                if sec["face_id"] >= 0:
+                    bore_face_ids_all.add(sec["face_id"])
                 if sec["r_in_max"] > final_max_r:
                     final_max_r = sec["r_in_max"]
                 if sec["wall_min"] is None:
-                    wall_unverifiable_in_bore = True
+                    if sec["width_rad"] > 1e-8:
+                        wall_unverifiable_in_bore = True
                 elif sec["wall_min"] < sweep_wall_min:
                     sweep_wall_min = sec["wall_min"]
-        if enclosed_rad < min_enclosure_rad:
-            min_enclosure_rad = enclosed_rad
+
+            # Topological guard against bent L-shaped / dog-leg exterior through-slots where
+            # a single split-open C-ring overlaps itself azimuthally so polar union reaches 2*pi:
+            if enclosed_rad >= 2.0 * math.pi - 1e-6:
+                r_lip = primary_lp["r_min"]
+                lip_tol = max(1e-3, 0.5 * (spec.max_radial_fit_clearance_mm - spec.min_radial_fit_clearance_mm))
+                lip_rad = sum(sec["width_rad"] for sec in primary_secs if sec["r_in_min"] <= r_lip + lip_tol)
+                if lip_rad < 2.0 * math.pi - 1e-5:
+                    enclosed_rad = lip_rad
+                else:
+                    enclosed_rad = min(enclosed_rad, 2.0 * math.pi - math.radians(1.0))
+
+            if enclosed_rad < min_enclosure_rad:
+                min_enclosure_rad = enclosed_rad
 
     if not any_enclosed_sector:
         return {
@@ -2058,11 +2477,14 @@ def evaluate_guide_sleeve_bore_fit_qc(
     measured_lat_off: Optional[float] = None
     if platform_arr is not None and exp_off_val is not None:
         delta = center_arr - platform_arr
-        ref_axis = implant_axis_u if implant_axis_u is not None else sleeve_axis_u
+        if implant_axis_u is not None:
+            # Orient ref_axis into the coronal hemisphere of sleeve_axis_u so antiparallel
+            # platform->apex implant axes stay coaxial while apical inverted sleeves stay negative.
+            ref_axis = implant_axis_u if float(np.dot(implant_axis_u, sleeve_axis_u)) >= 0.0 else -implant_axis_u
+        else:
+            ref_axis = sleeve_axis_u
         proj = float(np.dot(delta, ref_axis))
-        measured_ax_off = abs(proj)
-        if measured_ax_off <= 1e-14:
-            measured_ax_off = 0.0
+        measured_ax_off = 0.0 if abs(proj) <= 1e-14 else proj
         measured_off_err = abs(measured_ax_off - exp_off_val)
         if measured_off_err <= 1e-14:
             measured_off_err = 0.0
@@ -2080,6 +2502,7 @@ def evaluate_guide_sleeve_bore_fit_qc(
         measured_min_surrounding_wall_mm=geom["measured_min_surrounding_wall_mm"],
         measured_axis_tilt_deg=tilt_deg,
         measured_axial_offset_error_mm=measured_off_err,
+        measured_lateral_offset_mm=measured_lat_off,
     )
 
     qc = SleeveBoreFitQC(

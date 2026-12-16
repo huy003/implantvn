@@ -12,7 +12,7 @@ import json
 import math
 import re
 import unicodedata
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 from ivn.review import ReviewGraph
@@ -97,6 +97,7 @@ _ALLOWED_TOPO_ISSUES = frozenset(
         "DUPLICATE_DIRECTED_HALF_EDGE",
         "PINCH_VERTEX",
         "NON_POSITIVE_COMPONENT_VOLUME",
+        "NESTED_SHELL",
         "SELF_INTERSECTION",
     }
 )
@@ -109,79 +110,143 @@ _ENCLOSURE_TOL_DEG = 1e-9
 _AXIS_UNIT_TOL = 1e-6
 
 # Independent zero-echo PHI / DICOM PS3.15 + F06 identifier sanitizer (tamper-proof against ivn monkeypatching)
-_CONFUSABLE_MAP = str.maketrans(
+_DICOM_FORBIDDEN_IDENTIFIER_TAGS: FrozenSet[str] = frozenset(
     {
-        "\u0410": "A", "\u0430": "a",
-        "\u0412": "B", "\u0432": "b",
-        "\u0421": "C", "\u0441": "c",
-        "\u0415": "E", "\u0435": "e",
-        "\u041d": "H", "\u043d": "h",
-        "\u0406": "I", "\u0456": "i",
-        "\u041a": "K", "\u043a": "k",
-        "\u041c": "M", "\u043c": "m",
-        "\u041e": "O", "\u043e": "o",
-        "\u0420": "P", "\u0440": "p",
-        "\u0422": "T", "\u0442": "t",
-        "\u0425": "X", "\u0445": "x",
-        "\u0423": "Y", "\u0443": "y",
-        "\u0391": "A", "\u03b1": "a",
-        "\u0392": "B", "\u03b2": "b",
-        "\u0395": "E", "\u03b5": "e",
-        "\u0397": "H", "\u03b7": "h",
-        "\u0399": "I", "\u03b9": "i",
-        "\u039a": "K", "\u03ba": "k",
-        "\u039c": "M", "\u03bc": "m",
-        "\u039d": "N",
-        "\u039f": "O", "\u03bf": "o",
-        "\u03a1": "P", "\u03c1": "p",
-        "\u03a4": "T", "\u03c4": "t",
-        "\u03a7": "X", "\u03c7": "x",
-        "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
-        "\u2014": "-", "\u2015": "-", "\u2212": "-", "\ufe58": "-",
-        "\ufe63": "-", "\uff0d": "-",
+        "PatientName",
+        "PatientID",
+        "OtherPatientIDs",
+        "OtherPatientIDsSequence",
+        "OtherPatientNames",
+        "IssuerOfPatientID",
+        "PatientBirthDate",
+        "PatientBirthTime",
+        "PatientBirthName",
+        "PatientMotherBirthName",
+        "PatientSex",
+        "PatientAge",
+        "PatientAddress",
+        "PatientTelephoneNumbers",
+        "PatientComments",
+        "EthnicGroup",
+        "Occupation",
+        "PatientReligiousPreference",
+        "MilitaryRank",
+        "BranchOfService",
+        "MedicalRecordLocator",
+        "CurrentPatientLocation",
+        "PatientInstitutionResidence",
+        "InstitutionName",
+        "InstitutionAddress",
+        "InstitutionalDepartmentName",
+        "ReferringPhysicianName",
+        "ReferringPhysicianAddress",
+        "ReferringPhysicianTelephoneNumbers",
+        "PhysiciansOfRecord",
+        "PerformingPhysicianName",
+        "NameOfPhysiciansReadingStudy",
+        "OperatorsName",
+        "RequestingPhysician",
+        "ReviewerName",
+        "StationName",
+        "DeviceSerialNumber",
+        "AccessionNumber",
+        "AdmissionID",
+        "IssuerOfAdmissionID",
+        "RequestedProcedureID",
+        "ScheduledProcedureStepID",
+        "StudyID",
+        "StudyDate",
+        "SeriesDate",
+        "AcquisitionDate",
+        "ContentDate",
+        "StudyTime",
+        "SeriesTime",
+        "AcquisitionTime",
+        "ContentTime",
     }
 )
 
-_PHI_DICOM_TAG_RE = re.compile(
-    r"(?:"
-    r"other[\s_.:;|-]*patient[\s_.:;|-]*(?:names?|ids?)|"
-    r"patient[\s_.:;|-]*(?:name|ids?|birth[\s_.:;|-]*date|dob|sex|age|"
-    r"address|phone|telephone[\s_.:;|-]*numbers?|comments?|mrn)|"
-    r"issuer[\s_.:;|-]*of[\s_.:;|-]*patient[\s_.:;|-]*id|"
-    r"accession[\s_.:;|-]*(?:number|no|num|id)|"
-    r"study[\s_.:;|-]*(?:id|date|time|instance[\s_.:;|-]*uid)|"
-    r"series[\s_.:;|-]*(?:date|time|instance[\s_.:;|-]*uid)|"
-    r"institution[\s_.:;|-]*(?:name|address)|"
-    r"referring[\s_.:;|-]*physician(?:[\s_.:;|-]*name)?|"
-    r"performing[\s_.:;|-]*physician(?:[\s_.:;|-]*name)?|"
-    r"requesting[\s_.:;|-]*physician|"
-    r"operators?[\s_.:;|-]*name|"
-    r"date[\s_.:;|-]*of[\s_.:;|-]*birth|"
-    r"birth[\s_.:;|-]*date|"
-    r"benh[\s_.:;|-]*nhan|"
-    r"ho[\s_.:;|-]*(?:va[\s_.:;|-]*)?ten|"
-    r"ngay[\s_.:;|-]*sinh|"
-    r"so[\s_.:;|-]*dien[\s_.:;|-]*thoai|"
-    r"dien[\s_.:;|-]*thoai|"
-    r"can[\s_.:;|-]*cuoc|"
-    r"chung[\s_.:;|-]*minh|"
-    r"dia[\s_.:;|-]*chi"
-    r")",
-    re.IGNORECASE,
+_FORBIDDEN_UNICODE_CATS: FrozenSet[str] = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
+
+_DASH_MAP: Dict[int, str] = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+_CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
+    {
+        # Cyrillic uppercase
+        "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
+        "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
+        "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
+        "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+        "\u0500": "D", "\u04c0": "I",
+        # Cyrillic lowercase
+        "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+        "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0439": "i",
+        "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
+        "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u0445": "x",
+        "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e",
+        # Greek uppercase
+        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+        "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+        "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+        "\u03a5": "Y", "\u03a7": "X",
+        # Greek lowercase
+        "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
+        "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+        "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+        # IPA / Latin-extended lookalikes
+        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
+        "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
+        "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+    }
 )
 
-_PHI_MARKER_TOKEN_RE = re.compile(
-    r"(?:^|[^A-Za-z])"
-    r"(?:patient|mrn|dob|ssn|cccd|cmnd|sdt|bn|email|phone|address)"
-    r"(?=$|[^A-Za-z])",
-    re.IGNORECASE,
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,]+")
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
+
+_DICOM_TAG_RAW_ALTS: Tuple[str, ...] = tuple(
+    r"[\s_.-]*".join(re.escape(part.lower()) for part in _CAMEL_SPLIT_RE.sub(" ", tag).split())
+    for tag in sorted(_DICOM_FORBIDDEN_IDENTIFIER_TAGS)
+)
+_DICOM_TAG_RAW_RE = re.compile(r"(?:" + "|".join(_DICOM_TAG_RAW_ALTS) + r")", re.IGNORECASE)
+_DICOM_TAG_STRIPPED_RE = re.compile(
+    r"(?:" + "|".join(re.escape(tag.lower()) for tag in sorted(_DICOM_FORBIDDEN_IDENTIFIER_TAGS)) + r")"
 )
 
-_PHI_CAMEL_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z]|(?<=[a-z]))(?:MRN|DOB|SSN|CCCD|CMND|SDT|BN(?=[0-9_.:;|-]|$))(?![a-z])"
+_PHI_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@"
+    r"(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{1,})(?![A-Za-z0-9._%+-])"
 )
-
-_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?:[\w-]+\.)+[A-Za-z]{2,}(?![\w-])")
+_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[\s./-]\d{2}[\s./-]\d{4}(?!\d)(?!\.\d)")
+_PHI_SEP_GROUP = r"(?:[\s./-]{1,3})"
+_PHI_SEP_NON_DOT = r"(?:[\s/-]{1,3})"
+_PHI_PHONE_US_RE = re.compile(
+    r"(?<![\d.])(?:\+?1[\s./-]?)?\(\d{3}\)[\s./-]*\d{3}[\s./-]*\d{4}(?!\d)(?!\.\d)"
+    r"|(?<![\d.])(?:\+?1[\s/-])?\d{3}[\s/-]\d{3}[\s/-]\d{4}(?!\d)(?!\.\d)"
+)
+_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
+)
+_PHI_PHONE_INTL_RE = re.compile(
+    r"(?<![\d.])"
+    r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+    r"(?:\(0\)\s*[-./]?\s*)?"
+    r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+    r"\d{1,12}"
+    r"(?:" + _PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+    r"(?:\s*\.\s*\d{2,9}){0,3}"
+    r"(?!\d)(?!\.\d)"
+)
+_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
 _PHI_DATE_RE = re.compile(
     r"(?<!\d)(?:(?:19|20)\d{2}[-./](?:0[1-9]|1[0-2])[-./](?:0[1-9]|[12]\d|3[01])|"
     r"\d{4}-\d{2}-\d{2}|"
@@ -196,31 +261,136 @@ _PHI_UID_UUID_RE = re.compile(
     r"|(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"
     r"|(?<![\w.])2\.25\.[1-9]\d{8,45}(?!\d))"
 )
-_PHI_STRIP_SEP_RE = re.compile(r"[\s_.:;|/()+-]+")
 
-_F06_KEYWORD_RE = re.compile(
-    r"(?:hounsfield|misch|lekholm|zarb|density|gr[ae]y[\s_.:;|-]*val|"
-    r"mat[\s_.:;|-]*do(?:[\s_.:;|-]*xuong|[\s_.:;|-]*dinh[\s_.:;|-]*luong)?|"
-    r"calibrated)",
+_PHI_RAW_MARKER_RE = re.compile(
+    r"(?:"
+    r"patient"
+    r"|birth[\s_.-]*date|birth[\s_.-]*time|date[\s_.-]*of[\s_.-]*birth"
+    r"|full[\s_.-]*name|first[\s_.-]*name|last[\s_.-]*name|given[\s_.-]*name|family[\s_.-]*name|sur[\s_.-]*name"
+    r"|medical[\s_.-]*record|national[\s_.-]*id|accession[\s_.-]*num(?:ber)?"
+    r"|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|study[\s_.-]*id"
+    r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
+    r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
+    r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
+    r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
+    r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
+    r"|(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])b[._-]?n(?:$|[\W_0-9])"
+    r"|b[._-]?n(?:[\"']?\s*[:=|#?&]|\d)"
+    r")",
     re.IGNORECASE,
 )
-_F06_TOKEN_CI_RE = re.compile(
-    r"(?:^|[^A-Za-z])"
-    r"(?:h[\s_.:;|-]*u|hu|g[\s_.:;|-]*v|gv)(?=$|[^A-Za-z])"
-    r"|(?:^|[^A-Za-z])(?:hu|gv)[\s_.:;|-]*\d+"
-    r"|\d+[\s_.:;|-]*(?:hu|gv)(?=$|[^A-Za-z])"
-    r"|(?:^|[^A-Za-z])d[\s_.:;|-]?[1-5](?=$|[^A-Za-z0-9])",
+
+_PHI_STRIPPED_MARKER_RE = re.compile(
+    r"(?:"
+    r"patient"
+    r"|birthdate|birthtime|dateofbirth"
+    r"|fullname|firstname|lastname|givenname|familyname|surname"
+    r"|medicalrecord|nationalid|accessionnumber|accessionnum"
+    r"|studyinstanceuid|seriesinstanceuid|studyid"
+    r"|passport|bhyt"
+    r"|benhnhan|hovaten|hoten|ngaysinh|diachi|dienthoai|cancuoc|chungminh"
+    r"|email|phone|address"
+    r")"
+)
+
+_F06_RAW_RE = re.compile(
+    r"(?:"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|gr[ae]y(?:[\s_.-]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|density"
+    r"|(?<![^\W\d_])mat[\s_.-]*do(?:[\s_.-]*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
+    r"|cort"
+    r"|trabec"
+    r"|mineral"
+    r"|bmd"
+    r"|calibrated"
+    r"|(?<![^\W\d_])h[\s_./-]{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])hu[\s_.-]*(?:val(?:ue)?|mean|min|max|avg|std|med|score|num|\d+)"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[\s_./-]{0,3}u\.?(?![^\W\d_])"
+    r"|h[._]u\.?(?![^\W_])"
+    r"|(?-i:(?<![A-Za-z])HU(?=[a-z_.-]|\d))"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
+    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_.-]*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_.-]*\d+|(?![a-z])))"
+    r"|(?<![^\W\d_])g[\s_./-]{0,3}v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[\s_./-]{0,3}v(?![^\W\d_])"
+    r"|g[._]v(?![^\W_])"
+    r"|gv[\s_.-]*(?:\d+|mean|min|max|avg|std|med|val)"
+    r"|(?<![^\W\d_])d[\s_./-]{0,4}[1-5](?![^\W_])"
+    r"|(?-i:(?<=[A-Z])d[1-5](?![A-Za-z0-9])|(?<=[a-z])D[1-5](?![A-Za-z0-9]))"
+    r")",
     re.IGNORECASE,
 )
-_F06_CAMEL_CS_RE = re.compile(
-    r"(?:^|[^A-Za-z]|(?<=[a-z]))"
-    r"(?:H[\s_.:;|-]*U|HU|G[\s_.:;|-]*V|GV)(?![a-z])"
-    r"|(?:^|[^A-Za-z]|(?<=[a-z]))D[\s_.:;|-]?[1-5](?=$|[^A-Za-z0-9])"
+
+_F06_STRIPPED_RE = re.compile(
+    r"(?:"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|grayvalue|greyvalue"
+    r"|density"
+    r"|matdoxuong|matdodinhluong"
+    r"|cort"
+    r"|trabec"
+    r"|mineral"
+    r"|bmd"
+    r"|calibrated"
+    r")"
 )
+
 _FORBIDDEN_LITERAL_RE = re.compile(
     r"^(?:nan|inf|\+inf|-inf|infinity|\+infinity|-infinity|null|none|true|false)$",
     re.IGNORECASE,
 )
+
+
+def _fold_diacritics_ascii(text: str) -> str:
+    mapped = text.translate(_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfd = unicodedata.normalize("NFD", nfkc)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
+    return no_marks.translate(_DASH_MAP)
+
+
+def _has_forbidden_unicode(text: str) -> bool:
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+        for ch in text
+    )
+
+
+def _has_non_latin_script_letter(text: str) -> bool:
+    for ch in text:
+        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
+
+
+def _has_phone_match(text: str) -> bool:
+    if _PHI_PHONE_US_RE.search(text):
+        return True
+    if any(rx.search(text) for rx in _PHI_PHONE_CONTIGUOUS_RES):
+        return True
+    for m in _PHI_PHONE_INTL_RE.finditer(text):
+        matched = m.group(0)
+        digits = sum(ch.isdigit() for ch in matched)
+        min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+        if min_digits <= digits <= 15:
+            return True
+    for rx in _PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(text):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return True
+    return False
 
 
 def _check_clean_id_independent(value: object) -> str:
@@ -228,46 +398,63 @@ def _check_clean_id_independent(value: object) -> str:
         raise GuideSleeveQCError("Identifier must be a plain str")
     if not value or not value.strip() or len(value) > 128 or value != value.strip():
         raise GuideSleeveQCError("Identifier violates technical format constraints")
-    for ch in value:
-        code = ord(ch)
-        if code < 32 or code == 127:
-            raise GuideSleeveQCError("Identifier contains forbidden control characters")
-        if unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"}:
-            raise GuideSleeveQCError("Identifier contains forbidden Unicode control/format characters")
+    if _has_forbidden_unicode(value):
+        raise GuideSleeveQCError("Identifier contains forbidden Unicode control/format characters")
+    nfkc = unicodedata.normalize("NFKC", value)
+    if _has_forbidden_unicode(nfkc):
+        raise GuideSleeveQCError("Identifier contains forbidden Unicode control/format characters")
 
-    cleaned = unicodedata.normalize("NFKC", value).translate(_CONFUSABLE_MAP)
-    folded = unicodedata.normalize("NFD", cleaned).replace("\u0111", "d").replace("\u0110", "D")
-    folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn")
+    nfkc_dash = nfkc.translate(_DASH_MAP)
+    folded = _fold_diacritics_ascii(value)
+    camel_split = _CAMEL_SPLIT_RE.sub(" ", folded)
+    stripped = _SEP_STRIP_RE.sub("", folded.lower())
 
     if _FORBIDDEN_LITERAL_RE.fullmatch(folded):
         raise GuideSleeveQCError("Identifier contains forbidden literal token")
     if (
-        _PHI_PATH_RE.search(cleaned)
-        or _PHI_EMAIL_RE.search(cleaned)
-        or _PHI_DATE_RE.search(cleaned)
-        or _PHI_UID_UUID_RE.search(cleaned)
-        or _PHI_DICOM_TAG_RE.search(folded)
-        or _PHI_MARKER_TOKEN_RE.search(folded)
-        or _PHI_CAMEL_MARKER_RE.search(folded)
+        _PHI_PATH_RE.search(nfkc_dash)
+        or _PHI_PATH_RE.search(folded)
+        or _PHI_EMAIL_RE.search(nfkc_dash)
+        or _PHI_EMAIL_RE.search(folded)
+        or _PHI_SSN_RE.search(nfkc_dash)
+        or _PHI_SSN_RE.search(folded)
+        or _has_phone_match(nfkc_dash)
+        or _has_phone_match(folded)
+        or _PHI_DATE_RE.search(nfkc_dash)
+        or _PHI_DATE_RE.search(folded)
+        or _PHI_UID_UUID_RE.search(nfkc_dash)
+        or _PHI_UID_UUID_RE.search(folded)
+        or _PHI_RAW_MARKER_RE.search(folded)
+        or _PHI_RAW_MARKER_RE.search(camel_split)
+        or _DICOM_TAG_RAW_RE.search(folded)
+        or _DICOM_TAG_RAW_RE.search(camel_split)
+        or _PHI_STRIPPED_MARKER_RE.search(stripped)
+        or _DICOM_TAG_STRIPPED_RE.search(stripped)
     ):
         raise GuideSleeveQCError("Identifier rejected by privacy safety policy")
 
-    stripped_digits = _PHI_STRIP_SEP_RE.sub("", folded)
-    if re.search(r"\d{9,}", folded) or re.search(r"\d{9,}", stripped_digits):
+    if _LONG_DIGIT_RUN_RE.search(_DIGIT_SEP_STRIP_RE.sub("", nfkc_dash)) or _LONG_DIGIT_RUN_RE.search(
+        _DIGIT_SEP_STRIP_RE.sub("", folded)
+    ):
         raise GuideSleeveQCError("Identifier rejected by numeric privacy policy")
 
     if (
-        _F06_KEYWORD_RE.search(folded)
-        or _F06_TOKEN_CI_RE.search(folded)
-        or _F06_CAMEL_CS_RE.search(folded)
+        _F06_RAW_RE.search(nfkc_dash)
+        or _F06_RAW_RE.search(folded)
+        or _F06_RAW_RE.search(camel_split)
+        or _F06_STRIPPED_RE.search(stripped)
     ):
         raise GuideSleeveQCError("Identifier rejected by F06 safety policy")
 
     try:
-        reject_quantitative_density(cleaned, _path="identifier")
+        reject_quantitative_density(value, _path="identifier")
+        reject_quantitative_density(nfkc_dash, _path="identifier")
         reject_quantitative_density(folded, _path="identifier")
     except BoneQualityError:
         raise GuideSleeveQCError("Identifier rejected by F06 safety policy") from None
+
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
+        raise GuideSleeveQCError("Identifier contains forbidden non-Latin script characters")
 
     return value
 
@@ -413,7 +600,7 @@ def _independently_verify_qc(obj: object) -> Dict[str, Any]:
     enc_deg = _check_opt_float(dict.__getitem__(qc_dict, "azimuthal_enclosure_deg"))
     min_wall = _check_opt_float(dict.__getitem__(qc_dict, "measured_min_surrounding_wall_mm"))
     tilt_deg = _check_opt_float(dict.__getitem__(qc_dict, "measured_axis_tilt_deg"))
-    ax_off = _check_opt_float(dict.__getitem__(qc_dict, "measured_axial_offset_mm"))
+    ax_off = _check_opt_float(dict.__getitem__(qc_dict, "measured_axial_offset_mm"), allow_negative=True)
     exp_off = _check_opt_float(dict.__getitem__(qc_dict, "expected_axial_offset_mm"))
     off_err = _check_opt_float(dict.__getitem__(qc_dict, "measured_axial_offset_error_mm"))
     lat_off = _check_opt_float(dict.__getitem__(qc_dict, "measured_lateral_offset_mm"))
@@ -465,7 +652,9 @@ def _independently_verify_qc(obj: object) -> Dict[str, Any]:
             recomp.append("SURROUNDING_WALL_THIN")
         if tilt_deg is not None and tilt_deg > max_tilt_lim + _ANGLE_TOL_DEG:
             recomp.append("AXIS_TILT_EXCEEDED")
-        if off_err is not None and off_err > max_off_lim + _METRIC_TOL_MM:
+        if (off_err is not None and off_err > max_off_lim + _METRIC_TOL_MM) or (
+            lat_off is not None and lat_off > max_off_lim + _METRIC_TOL_MM
+        ):
             recomp.append("AXIAL_OFFSET_EXCEEDED")
         if any(v is None for v in (min_clr, max_clr, enc_deg, min_wall)):
             recomp.append("SLEEVE_UNVERIFIABLE")
@@ -526,8 +715,8 @@ def _independently_verify_qc(obj: object) -> Dict[str, Any]:
 def _inspect_review_graph_readonly(review_graph: object) -> Tuple[bool, Optional[int], Optional[bool]]:
     if review_graph is None:
         return False, None, None
-    if not isinstance(review_graph, ReviewGraph):
-        raise GuideSleeveQCError("review_graph must be a ReviewGraph instance or None")
+    if type(review_graph) is not ReviewGraph:
+        raise GuideSleeveQCError("review_graph must be an exact ReviewGraph instance or None")
     artifacts = review_graph.a
     n_arts = len(artifacts)
     all_approved = bool(n_arts > 0 and all(art.state == "approved" for art in artifacts.values()))
