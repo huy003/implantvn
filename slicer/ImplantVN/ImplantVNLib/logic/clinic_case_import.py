@@ -263,55 +263,56 @@ def dicom_geometry_qc_summary(
     PatientName, PatientID, UID hay đường dẫn tệp, không bao giờ thay đổi ``ReviewGraph``,
     luôn gắn ``review_status="draft_ai"`` và ``requires_doctor_confirmation=True``.
     """
-    if not isinstance(qc, dicom_io.DicomGeometryQC):
+    if type(qc) is not dicom_io.DicomGeometryQC:
         raise ClinicImportError("Cần đối tượng DicomGeometryQC hợp lệ để tạo tóm tắt QC.")
 
-    raw_n = qc.n_slices
-    if isinstance(raw_n, (bool, np.bool_)) or not isinstance(raw_n, (int, np.integer)):
-        raise ClinicImportError("Số lát cắt QC không hợp lệ.")
-    n_slices = int(raw_n)
-    if n_slices < 2:
-        raise ClinicImportError("Số lát cắt QC phải >= 2.")
+    try:
+        validated_qc = dicom_io.validate_dicom_geometry_qc(qc)
+    except dicom_io.DicomError:
+        raise ClinicImportError(
+            "Vi phạm F06 hoặc hình học trên DicomGeometryQC: dữ liệu QC không hợp lệ hoặc bị sửa đổi."
+        ) from None
 
-    spacing_mm = _summary_strict_vec3(qc.spacing_mm, "spacing_mm", strictly_positive=True)
-    origin_lps_mm = _summary_strict_vec3(qc.origin_lps_mm, "origin_lps_mm")
-    slice_normal_lps = _summary_strict_vec3(qc.slice_normal_lps, "slice_normal_lps")
+    n_slices = validated_qc["n_slices"]
+    spacing_mm = list(validated_qc["spacing_mm"])
+    origin_lps_mm = list(validated_qc["origin_lps_mm"])
+    slice_normal_lps = list(validated_qc["slice_normal_lps"])
     normal_len = math.sqrt(sum(c * c for c in slice_normal_lps))
     if not math.isfinite(normal_len) or abs(normal_len - 1.0) > 1e-3:
         raise ClinicImportError("Pháp tuyến lát cắt QC không phải vector đơn vị.")
 
     try:
-        aff = validate_voxel_affine(qc.affine, name="dicom_geometry_qc")
+        aff = validate_voxel_affine(validated_qc["affine"], name="dicom_geometry_qc")
     except Exception:
         raise ClinicImportError("Ma trận affine QC không hợp lệ hoặc không thuận tay phải.") from None
     aff_det_calc = float(np.linalg.det(aff[:3, :3]))
     if not math.isfinite(aff_det_calc) or aff_det_calc <= 0.0:
         raise ClinicImportError("Định thức affine QC phải dương (thuận tay phải LPS).")
 
-    affine_det = _summary_strict_float(qc.affine_det, "affine_det", strictly_positive=True)
+    affine_det = _summary_strict_float(validated_qc["affine_det"], "affine_det", strictly_positive=True)
     if not math.isclose(affine_det, aff_det_calc, rel_tol=1e-4, abs_tol=1e-9):
         raise ClinicImportError("Định thức affine QC không khớp ma trận affine.")
-    rotation_det = _summary_strict_float(qc.rotation_det, "rotation_det", strictly_positive=True)
+    rotation_det = _summary_strict_float(validated_qc["rotation_det"], "rotation_det", strictly_positive=True)
     if rotation_det <= 0.999:
         raise ClinicImportError("Ma trận hướng QC không thuận tay phải.")
 
-    ortho_err = _summary_strict_float(qc.orthonormality_error, "orthonormality_error", non_negative=True)
-    gantry_tilt_deg = _summary_strict_float(qc.gantry_tilt_deg, "gantry_tilt_deg")
+    ortho_err = _summary_strict_float(validated_qc["orthonormality_error"], "orthonormality_error", non_negative=True)
+    gantry_tilt_deg = _summary_strict_float(validated_qc["gantry_tilt_deg"], "gantry_tilt_deg")
     if abs(gantry_tilt_deg) >= 90.0:
         raise ClinicImportError("Góc gantry tilt QC ngoài miền hợp lệ.")
-    max_shear_cos = _summary_strict_float(qc.max_shear_cos, "max_shear_cos", non_negative=True)
+    max_shear_cos = _summary_strict_float(validated_qc["max_shear_cos"], "max_shear_cos", non_negative=True)
     max_lateral_drift_mm = _summary_strict_float(
-        qc.max_lateral_drift_mm, "max_lateral_drift_mm", non_negative=True
+        validated_qc["max_lateral_drift_mm"], "max_lateral_drift_mm", non_negative=True
     )
     spacing_rel_jitter = _summary_strict_float(
-        qc.spacing_rel_jitter, "spacing_rel_jitter", non_negative=True
+        validated_qc["spacing_rel_jitter"], "spacing_rel_jitter", non_negative=True
     )
-    slope_min = _summary_strict_float(qc.rescale_slope_min, "rescale_slope_min", strictly_positive=True)
-    slope_max = _summary_strict_float(qc.rescale_slope_max, "rescale_slope_max", strictly_positive=True)
+    slope_min = _summary_strict_float(validated_qc["rescale_slope_min"], "rescale_slope_min", strictly_positive=True)
+    slope_max = _summary_strict_float(validated_qc["rescale_slope_max"], "rescale_slope_max", strictly_positive=True)
     if slope_max < slope_min:
         raise ClinicImportError("Khoảng RescaleSlope QC không hợp lệ.")
-    icpt_min = _summary_strict_float(qc.rescale_intercept_min, "rescale_intercept_min")
-    icpt_max = _summary_strict_float(qc.rescale_intercept_max, "rescale_intercept_max")
+    icpt_min = _summary_strict_float(validated_qc["rescale_intercept_min"], "rescale_intercept_min")
+    icpt_max = _summary_strict_float(validated_qc["rescale_intercept_max"], "rescale_intercept_max")
     if icpt_max < icpt_min:
         raise ClinicImportError("Khoảng RescaleIntercept QC không hợp lệ.")
 
@@ -344,8 +345,15 @@ def dicom_geometry_qc_summary(
     qc_req_disc = _summary_strict_bool(qc.requires_cbct_gv_disclaimer, "requires_cbct_gv_disclaimer")
 
     if calibration is not None:
-        if not isinstance(calibration, bone_quality.CalibrationProvenance):
-            raise ClinicImportError("calibration phải là CalibrationProvenance hợp lệ.")
+        if type(calibration) is not bone_quality.CalibrationProvenance:
+            raise ClinicImportError("Vi phạm F06: calibration phải là CalibrationProvenance chính xác.")
+        try:
+            bone_quality._validate_calibration_provenance(calibration)
+        except bone_quality.BoneQualityError:
+            raise ClinicImportError(
+                "Vi phạm F06: CalibrationProvenance không hợp lệ hoặc vi phạm bất biến hiệu chuẩn."
+            ) from None
+
         cal_unit = _summary_strict_enum(
             calibration.intensity_unit, "calibration.intensity_unit", bone_quality.VALID_CALIBRATION_INTENSITY_UNITS
         )
@@ -363,8 +371,6 @@ def dicom_geometry_qc_summary(
             "calibration.reason_code",
             bone_quality.ALLOWED_CALIBRATION_REASON_CODES,
         )
-        if type(calibration.disclaimer_label) is not str:
-            raise ClinicImportError("Nhãn cảnh báo F06 của calibration phải là chuỗi str thuần.")
         cal_allows_misch = _summary_strict_bool(
             calibration.allows_misch_hu_classification, "calibration.allows_misch_hu_classification"
         )
@@ -376,10 +382,31 @@ def dicom_geometry_qc_summary(
         _summary_strict_float(calibration.rescale_slope, "calibration.rescale_slope", strictly_positive=True)
         _summary_strict_float(calibration.rescale_intercept, "calibration.rescale_intercept")
 
+        # Cross-validate calibration against DicomGeometryQC (reject modality/vendor/rescale_type conflict)
+        if cal_modality != qc_modality:
+            raise ClinicImportError(
+                "Vi phạm F06: modality của calibration xung đột với DicomGeometryQC."
+            )
+        if cal_vendor != qc_vendor:
+            raise ClinicImportError(
+                "Vi phạm F06: vendor_family của calibration xung đột với DicomGeometryQC."
+            )
+        if cal_rescale_type != qc_rescale_type:
+            raise ClinicImportError(
+                "Vi phạm F06: rescale_type của calibration xung đột với DicomGeometryQC."
+            )
+
         if cal_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT:
-            if qc_modality != "CT" or qc_vendor != "unknown" or cal_is_cbct:
+            if (
+                qc_modality != "CT"
+                or qc_vendor != "unknown"
+                or cal_vendor != "unknown"
+                or cal_is_cbct
+                or not rescale_present_all
+                or (not cal_phantom and qc_rescale_type != "HU")
+            ):
                 raise ClinicImportError(
-                    "Vi phạm F06: không được gắn HU_calibrated_CT cho dữ liệu CBCT hoặc không phải CT."
+                    "Vi phạm F06: không được gắn HU_calibrated_CT cho dữ liệu CBCT hoặc thiếu bằng chứng HU."
                 )
             try:
                 bone_quality.guard_hu_calibration_claim(calibration)
@@ -393,7 +420,7 @@ def dicom_geometry_qc_summary(
 
         modality_out = cal_modality
         rescale_type_out = cal_rescale_type
-        vendor_out = qc_vendor if qc_vendor != "unknown" else cal_vendor
+        vendor_out = qc_vendor
         intensity_unit_out = cal_unit
         allows_misch_out = cal_allows_misch
         req_disc_out = cal_req_disc
@@ -403,9 +430,15 @@ def dicom_geometry_qc_summary(
         if qc_unit == bone_quality.INTENSITY_UNIT_GV_UNCALIBRATED and (qc_allows_misch or not qc_req_disc):
             raise ClinicImportError("Cờ F06 trên DicomGeometryQC không nhất quán.")
         if qc_unit == bone_quality.INTENSITY_UNIT_HU_CALIBRATED_CT and (
-            qc_modality != "CT" or qc_vendor != "unknown" or not qc_allows_misch or qc_req_disc
+            qc_modality != "CT"
+            or qc_vendor != "unknown"
+            or qc_rescale_type != "HU"
+            or not rescale_present_all
+            or not qc_allows_misch
+            or qc_req_disc
+            or qc_reason != "CT_HU_TAG_CONFIRMED"
         ):
-            raise ClinicImportError("Cờ F06 trên DicomGeometryQC không nhất quán.")
+            raise ClinicImportError("Vi phạm F06: cờ HU_calibrated_CT trên DicomGeometryQC không nhất quán.")
         modality_out = qc_modality
         rescale_type_out = qc_rescale_type
         vendor_out = qc_vendor

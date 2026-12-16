@@ -32,6 +32,7 @@ from typing import Any
 import numpy as np
 import pydicom
 from pydicom.errors import InvalidDicomError
+from pydicom.multival import MultiValue
 
 
 class IngestError(Exception):
@@ -595,7 +596,23 @@ def _rescale_of(get, name: str):
         raise IngestError(f"{name}: RescaleSlope/Intercept không phải số ({e})") from e
     if not (math.isfinite(slope) and math.isfinite(icpt)) or slope <= 0.0:
         raise IngestError(f"{name}: RescaleSlope/Intercept không hợp lệ (slope={slope}, intercept={icpt})")
-    rtype = None if t is None else str(t).strip().upper() or None
+    if t is None:
+        rtype = None
+    elif isinstance(t, (MultiValue, list, tuple)):
+        rt_parts: list[str] = []
+        seen_rt: set[str] = set()
+        for item in t:
+            if type(item) is not str:
+                raise IngestError(f"{name}: RescaleType chứa phần tử không phải str thuần")
+            tok = item.strip().upper()
+            if tok and tok not in seen_rt:
+                seen_rt.add(tok)
+                rt_parts.append(tok)
+        rtype = " ".join(rt_parts) or None
+    elif type(t) is str:
+        rtype = t.strip().upper() or None
+    else:
+        rtype = str(t).strip().upper() or None
     return slope, icpt, rtype, (s is not None and b is not None)
 
 
@@ -934,19 +951,46 @@ def load_series(folder, *, rel_tol: float = 0.01, series_uid: str | None = None,
         for _, ds in dss
     )
 
-    from ivn.bone_quality import classify_intensity_calibration, detect_cbct_vendor_family
+    from ivn.bone_quality import (
+        _is_cbct_modality_text,
+        classify_intensity_calibration,
+        detect_cbct_vendor_family,
+    )
 
     mfr_parts: list[str] = []
+    seen_mfr: set[str] = set()
+    slice_cal_mods: list[str | None] = []
     for _, ds in dss:
         for tag in ("Manufacturer", "ManufacturerModelName"):
             if tag in ds:
                 raw_v = ds[tag].value
-                if type(raw_v) is str and raw_v.strip():
-                    mfr_parts.append(raw_v.strip())
+                parsed_v = _qc_strict_opt_str(raw_v, f"load_series.{tag}")
+                if parsed_v:
+                    for tok in parsed_v.split():
+                        if tok not in seen_mfr:
+                            seen_mfr.add(tok)
+                            mfr_parts.append(tok)
+        if "Modality" in ds:
+            mod_v = _qc_strict_opt_str(ds["Modality"].value, "load_series.Modality")
+            slice_cal_mods.append(mod_v.strip() if (mod_v is not None and mod_v.strip()) else None)
+        else:
+            slice_cal_mods.append(None)
+
     mfr_joined = " ".join(mfr_parts) if mfr_parts else None
+    present_cal_mods = [m for m in slice_cal_mods if m is not None]
+    if any(_is_cbct_modality_text(m) for m in present_cal_mods):
+        cal_modality = "CBCT"
+    elif (
+        present_cal_mods
+        and all(m is not None for m in slice_cal_mods)
+        and len({m.upper() for m in present_cal_mods}) == 1
+    ):
+        cal_modality = present_cal_mods[0]
+    else:
+        cal_modality = ""
     cal_rtype = rtypes[0] if (rescale_all and len(rtypes) == 1 and rtypes[0]) else None
     cal_prov = classify_intensity_calibration(
-        modality=modality,
+        modality=cal_modality,
         rescale_type=cal_rtype,
         phantom_calibrated=False,
         manufacturer=mfr_joined,
@@ -1084,14 +1128,101 @@ def _qc_strict_vec(value: Any, n: int, name: str, *, strictly_positive: bool = F
     return np.asarray(parsed, dtype=np.float64)
 
 
-def _qc_strict_opt_str(value: Any, name: str) -> str | None:
+_QC_STR_HEADER_KEYS: frozenset[str] = frozenset({
+    "Modality",
+    "RescaleType",
+    "Manufacturer",
+    "ManufacturerModelName",
+})
+
+
+def _qc_strict_opt_str(value: Any, name: str, *, allow_multi: bool = True) -> str | None:
     if value is None:
         return None
-    if type(value) is not str:
-        raise DicomError(
-            f"{name}: phải là chuỗi str thuần (từ chối lớp con str/bool/số), nhận {type(value).__name__}"
-        )
-    return value
+    if type(value) is str:
+        return value
+    if allow_multi and isinstance(value, (MultiValue, list, tuple)):
+        seen: set[str] = set()
+        uniq: list[str] = []
+        for idx, elem in enumerate(value):
+            if type(elem) is not str:
+                raise DicomError(
+                    f"{name}[{idx}]: phải là chuỗi str thuần (từ chối lớp con str/bool/số), nhận {type(elem).__name__}"
+                )
+            tok = elem.strip()
+            if tok and tok not in seen:
+                seen.add(tok)
+                uniq.append(tok)
+        return " ".join(uniq)
+    raise DicomError(
+        f"{name}: phải là chuỗi str thuần (từ chối lớp con str/bool/số), nhận {type(value).__name__}"
+    )
+
+
+def _qc_strict_affine4x4(
+    value: Any,
+    name: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+    """Xác thực chặt ma trận affine 4x4 float64 thuận tay phải (từ chối bool/np.bool_/Overflow/NaN/Inf)."""
+    from ivn.frames import FrameError, assert_rigid
+
+    if value is None or isinstance(value, (str, bytes, bytearray, Mapping, bool, np.bool_, complex, np.complexfloating)):
+        raise DicomError(f"{name}: phải là ma trận 4x4 float64 hợp lệ")
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind in ("b", "c", "U", "S", "V", "M", "m"):
+            raise DicomError(f"{name}: mảng numpy kiểu {value.dtype} không hợp lệ")
+        if value.shape != (4, 4):
+            raise DicomError(f"{name}: phải có kích thước (4, 4), nhận {value.shape}")
+        if value.dtype == object:
+            parsed = [
+                [_qc_strict_float(value[r, c], f"{name}[{r},{c}]") for c in range(4)]
+                for r in range(4)
+            ]
+            aff = np.asarray(parsed, dtype=np.float64)
+        else:
+            try:
+                aff = np.array(value, dtype=np.float64, copy=True)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise DicomError(f"{name}: không chuyển được sang ma trận 4x4 float64") from exc
+    elif isinstance(value, Iterable):
+        rows = list(value)
+        if len(rows) != 4:
+            raise DicomError(f"{name}: phải có đúng 4 hàng, nhận {len(rows)}")
+        parsed_rows: list[list[float]] = []
+        for r, row in enumerate(rows):
+            if row is None or isinstance(row, (str, bytes, bytearray, Mapping, bool, np.bool_)) or not isinstance(row, Iterable):
+                raise DicomError(f"{name}[{r}]: hàng affine không hợp lệ")
+            cols = list(row)
+            if len(cols) != 4:
+                raise DicomError(f"{name}[{r}]: phải có đúng 4 cột, nhận {len(cols)}")
+            parsed_rows.append([_qc_strict_float(cols[c], f"{name}[{r},{c}]") for c in range(4)])
+        aff = np.asarray(parsed_rows, dtype=np.float64)
+    else:
+        raise DicomError(f"{name}: phải là ma trận 4x4 float64 hợp lệ")
+
+    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
+        raise DicomError(f"{name}: phải là ma trận 4x4 hữu hạn")
+    if not np.allclose(aff[3], (0.0, 0.0, 0.0, 1.0), atol=1e-9, rtol=0.0):
+        raise DicomError(f"{name}: hàng cuối phải là [0, 0, 0, 1]")
+    col_norms = np.linalg.norm(aff[:3, :3], axis=0)
+    if not np.all(np.isfinite(col_norms)) or np.any(col_norms <= 1e-6):
+        raise DicomError(f"{name}: có spacing suy biến")
+    rot4 = np.eye(4, dtype=np.float64)
+    rot4[:3, :3] = aff[:3, :3] / col_norms
+    try:
+        assert_rigid(rot4, name=name)
+    except FrameError as exc:
+        raise DicomError(str(exc)) from exc
+    aff_det = float(np.linalg.det(aff[:3, :3]))
+    rot_det = float(np.linalg.det(rot4[:3, :3]))
+    if not math.isfinite(aff_det) or not math.isfinite(rot_det) or aff_det <= 0.0 or rot_det <= 0.999:
+        raise DicomError(f"{name}: không thuận tay phải (det <= 0)")
+    aff.setflags(write=False)
+    return aff, col_norms, rot4[:3, :3], aff_det, rot_det
+
+
+def _is_empty_optional_ds_value(val: Any) -> bool:
+    return val is None or (type(val) is str and val == "")
 
 
 def normalize_cbct_vendor(
@@ -1110,9 +1241,15 @@ def normalize_cbct_vendor(
 def _extract_multiframe_qc_headers(ds: pydicom.Dataset) -> list[dict[str, Any]]:
     if "NumberOfFrames" not in ds:
         raise DicomError("Dataset đơn khung (< 2 lát) — cần ít nhất 2 lát để kiểm hình học")
-    n_frames_raw = ds["NumberOfFrames"].value
+    try:
+        n_frames_raw = ds["NumberOfFrames"].value
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DicomError("NumberOfFrames không đọc được giá trị hợp lệ") from exc
     n_frames_f = _qc_strict_float(n_frames_raw, "NumberOfFrames", strictly_positive=True)
-    n_frames = int(n_frames_f)
+    try:
+        n_frames = int(n_frames_f)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DicomError(f"NumberOfFrames không hợp lệ: {n_frames_raw!r}") from exc
     if n_frames != n_frames_f or n_frames < 2:
         raise DicomError(f"Cần ít nhất 2 frame trong Enhanced CT, nhận {n_frames_raw!r}")
     if "PerFrameFunctionalGroupsSequence" not in ds:
@@ -1127,23 +1264,35 @@ def _extract_multiframe_qc_headers(ds: pydicom.Dataset) -> list[dict[str, Any]]:
         if "SharedFunctionalGroupsSequence" in ds and len(ds.SharedFunctionalGroupsSequence) > 0
         else None
     )
+    top_mod = _qc_strict_opt_str(ds["Modality"].value, "Modality") if "Modality" in ds else None
+    top_mfr = _qc_strict_opt_str(ds["Manufacturer"].value, "Manufacturer") if "Manufacturer" in ds else None
+    top_mdl = (
+        _qc_strict_opt_str(ds["ManufacturerModelName"].value, "ManufacturerModelName")
+        if "ManufacturerModelName" in ds
+        else None
+    )
     out: list[dict[str, Any]] = []
     for f in range(n_frames):
         pf = per[f]
         tilt_vals: list[Any] = []
         if "GantryDetectorTilt" in ds:
-            tilt_vals.append(ds["GantryDetectorTilt"].value)
+            top_tilt = ds["GantryDetectorTilt"].value
+            if not _is_empty_optional_ds_value(top_tilt):
+                tilt_vals.append(top_tilt)
         for grp in (pf, shared):
             if grp is not None and "CTAcquisitionDetailsSequence" in grp:
                 for item in grp.CTAcquisitionDetailsSequence:
                     if "GantryDetectorTilt" in item:
-                        tilt_vals.append(item["GantryDetectorTilt"].value)
+                        item_tilt = item["GantryDetectorTilt"].value
+                        if not _is_empty_optional_ds_value(item_tilt):
+                            tilt_vals.append(item_tilt)
         tilt_val: Any = None
         if tilt_vals:
             parsed_tilts = [_qc_strict_float(tv, f"frame[{f}].GantryDetectorTilt") for tv in tilt_vals]
             if max(parsed_tilts) - min(parsed_tilts) > 1e-6:
                 raise DicomError(f"frame[{f}]: GantryDetectorTilt xung đột giữa top-level và Functional Groups")
             tilt_val = parsed_tilts[0]
+        raw_rt = _fg_value("PixelValueTransformationSequence", "RescaleType", pf, shared, ds, True)
         hdr: dict[str, Any] = {
             "ImagePositionPatient": _fg_value("PlanePositionSequence", "ImagePositionPatient", pf, shared, ds, False),
             "ImageOrientationPatient": _fg_value("PlaneOrientationSequence", "ImageOrientationPatient", pf, shared, ds, True),
@@ -1151,10 +1300,10 @@ def _extract_multiframe_qc_headers(ds: pydicom.Dataset) -> list[dict[str, Any]]:
             "GantryDetectorTilt": tilt_val,
             "RescaleSlope": _fg_value("PixelValueTransformationSequence", "RescaleSlope", pf, shared, ds, True),
             "RescaleIntercept": _fg_value("PixelValueTransformationSequence", "RescaleIntercept", pf, shared, ds, True),
-            "RescaleType": _fg_value("PixelValueTransformationSequence", "RescaleType", pf, shared, ds, True),
-            "Modality": ds["Modality"].value if "Modality" in ds else None,
-            "Manufacturer": ds["Manufacturer"].value if "Manufacturer" in ds else None,
-            "ManufacturerModelName": ds["ManufacturerModelName"].value if "ManufacturerModelName" in ds else None,
+            "RescaleType": _qc_strict_opt_str(raw_rt, f"frame[{f}].RescaleType"),
+            "Modality": top_mod,
+            "Manufacturer": top_mfr,
+            "ManufacturerModelName": top_mdl,
         }
         out.append(hdr)
     return out
@@ -1177,8 +1326,24 @@ def extract_dicom_slice_headers(headers_or_slices: Any) -> list[dict[str, Any]]:
         raise DicomError("headers_or_slices phải là chuỗi các lát cắt DICOM (>= 2 lát) hoặc Enhanced CT đa khung")
     raw_items = list(headers_or_slices)
     if len(raw_items) == 1 and isinstance(raw_items[0], pydicom.Dataset):
-        if "PerFrameFunctionalGroupsSequence" in raw_items[0] or int(raw_items[0].get("NumberOfFrames", 1) or 1) > 1:
-            return _extract_multiframe_qc_headers(raw_items[0])
+        ds0 = raw_items[0]
+        if "PerFrameFunctionalGroupsSequence" in ds0:
+            return _extract_multiframe_qc_headers(ds0)
+        if "NumberOfFrames" in ds0:
+            try:
+                nf_raw = ds0["NumberOfFrames"].value
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise DicomError("NumberOfFrames không đọc được giá trị hợp lệ") from exc
+            if not _is_empty_optional_ds_value(nf_raw):
+                nf_f = _qc_strict_float(nf_raw, "NumberOfFrames", strictly_positive=True)
+                try:
+                    nf_int = int(nf_f)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise DicomError(f"NumberOfFrames không hợp lệ: {nf_raw!r}") from exc
+                if nf_int != nf_f:
+                    raise DicomError(f"NumberOfFrames phải là số nguyên dương, nhận {nf_raw!r}")
+                if nf_int > 1:
+                    return _extract_multiframe_qc_headers(ds0)
     if len(raw_items) < 2:
         raise DicomError(f"Cần ít nhất 2 lát cắt DICOM, nhận {len(raw_items)}")
 
@@ -1190,7 +1355,13 @@ def extract_dicom_slice_headers(headers_or_slices: Any) -> list[dict[str, Any]]:
                 raise DicomError(f"slice[{idx}]: không trộn lẫn file multi-frame trong chuỗi nhiều file")
             for kw in _QC_HEADER_KEYS:
                 if kw in item:
-                    hdr[kw] = item[kw].value
+                    raw_val = item[kw].value
+                    if kw in _QC_STR_HEADER_KEYS:
+                        hdr[kw] = _qc_strict_opt_str(raw_val, f"slice[{idx}].{kw}")
+                    elif kw == "GantryDetectorTilt" and _is_empty_optional_ds_value(raw_val):
+                        hdr[kw] = None
+                    else:
+                        hdr[kw] = raw_val
         elif isinstance(item, Mapping):
             for kw in _QC_HEADER_KEYS:
                 if kw in item:
@@ -1207,6 +1378,157 @@ def extract_dicom_slice_headers(headers_or_slices: Any) -> list[dict[str, Any]]:
             raise DicomError(f"slice[{idx}]: kiểu header không hợp lệ ({type(item).__name__})")
         extracted.append(hdr)
     return extracted
+
+
+def validate_dicom_geometry_qc(qc: DicomGeometryQC) -> dict[str, Any]:
+    """Xác thực toàn bộ bất biến hình học, affine và F06 trên DicomGeometryQC (chống giả mạo & object.__setattr__)."""
+    from ivn.bone_quality import (
+        ALLOWED_CALIBRATION_MODALITIES,
+        ALLOWED_CALIBRATION_REASON_CODES,
+        ALLOWED_RESCALE_TYPES,
+        ALLOWED_VENDOR_FAMILIES,
+        INTENSITY_UNIT_GV_UNCALIBRATED,
+        VALID_CALIBRATION_INTENSITY_UNITS,
+    )
+
+    if type(qc) is not DicomGeometryQC:
+        raise DicomError("Thiếu DicomGeometryQC chính xác (từ chối lớp con hoặc đối tượng giả mạo)")
+
+    if isinstance(qc.n_slices, (bool, np.bool_)) or not isinstance(qc.n_slices, (int, np.integer)):
+        raise DicomError("DicomGeometryQC.n_slices phải là số nguyên >= 2")
+    n_sl = int(qc.n_slices)
+    if n_sl < 2:
+        raise DicomError("DicomGeometryQC.n_slices phải >= 2")
+
+    sp = _qc_strict_vec(qc.spacing_mm, 3, "spacing_mm", strictly_positive=True)
+    org = _qc_strict_vec(qc.origin_lps_mm, 3, "origin_lps_mm")
+    rdir = _qc_strict_vec(qc.row_dir_lps, 3, "row_dir_lps")
+    cdir = _qc_strict_vec(qc.col_dir_lps, 3, "col_dir_lps")
+    ndir = _qc_strict_vec(qc.slice_normal_lps, 3, "slice_normal_lps")
+
+    aff, col_norms, rot3, aff_det, rot_det = _qc_strict_affine4x4(qc.affine, "DicomGeometryQC.affine")
+
+    if not np.allclose(sp, col_norms, rtol=1e-4, atol=1e-7):
+        raise DicomError("DicomGeometryQC.spacing_mm không khớp độ dài cột của affine")
+    if not np.allclose(org, aff[:3, 3], rtol=1e-4, atol=1e-6):
+        raise DicomError("DicomGeometryQC.origin_lps_mm không khớp cột tịnh tiến của affine")
+    if not np.allclose(rdir, rot3[:, 0], rtol=1e-4, atol=1e-4):
+        raise DicomError("DicomGeometryQC.row_dir_lps không khớp trục hàng của affine")
+    if not np.allclose(cdir, rot3[:, 1], rtol=1e-4, atol=1e-4):
+        raise DicomError("DicomGeometryQC.col_dir_lps không khớp trục cột của affine")
+    if not np.allclose(ndir, rot3[:, 2], rtol=1e-4, atol=1e-4):
+        raise DicomError("DicomGeometryQC.slice_normal_lps không khớp pháp tuyến lát của affine")
+
+    det_val = _qc_strict_float(qc.affine_det, "affine_det", strictly_positive=True)
+    if not math.isclose(det_val, aff_det, rel_tol=1e-4, abs_tol=1e-9):
+        raise DicomError("DicomGeometryQC.affine_det không khớp định thức ma trận affine")
+    rdet_val = _qc_strict_float(qc.rotation_det, "rotation_det", strictly_positive=True)
+    if rdet_val <= 0.999 or not math.isclose(rdet_val, rot_det, rel_tol=1e-4, abs_tol=1e-6):
+        raise DicomError("DicomGeometryQC.rotation_det không khớp định thức xoay của affine")
+    ortho_err = _qc_strict_float(qc.orthonormality_error, "orthonormality_error", non_negative=True)
+    tilt_deg = _qc_strict_float(qc.gantry_tilt_deg, "gantry_tilt_deg")
+    if abs(tilt_deg) >= 90.0:
+        raise DicomError("DicomGeometryQC.gantry_tilt_deg ngoài miền (-90, 90)")
+    shear_val = _qc_strict_float(qc.max_shear_cos, "max_shear_cos", non_negative=True)
+    lat_val = _qc_strict_float(qc.max_lateral_drift_mm, "max_lateral_drift_mm", non_negative=True)
+    jit_val = _qc_strict_float(qc.spacing_rel_jitter, "spacing_rel_jitter", non_negative=True)
+    smin = _qc_strict_float(qc.rescale_slope_min, "rescale_slope_min", strictly_positive=True)
+    smax = _qc_strict_float(qc.rescale_slope_max, "rescale_slope_max", strictly_positive=True)
+    if smax < smin:
+        raise DicomError("rescale_slope_max không được nhỏ hơn rescale_slope_min")
+    imin = _qc_strict_float(qc.rescale_intercept_min, "rescale_intercept_min")
+    imax = _qc_strict_float(qc.rescale_intercept_max, "rescale_intercept_max")
+    if imax < imin:
+        raise DicomError("rescale_intercept_max không được nhỏ hơn rescale_intercept_min")
+
+    if (
+        not isinstance(qc.slice_order, tuple)
+        or len(qc.slice_order) != n_sl
+        or any(isinstance(i, (bool, np.bool_)) or not isinstance(i, int) for i in qc.slice_order)
+        or sorted(qc.slice_order) != list(range(n_sl))
+    ):
+        raise DicomError("slice_order phải là hoán vị hợp lệ của 0..n_slices-1")
+
+    for bname in (
+        "was_reordered",
+        "was_reversed",
+        "rescale_present_all_slices",
+        "allows_misch_hu_classification",
+        "requires_cbct_gv_disclaimer",
+        "right_handed_lps",
+        "requires_doctor_confirmation",
+    ):
+        if type(getattr(qc, bname)) is not bool:
+            raise DicomError(f"{bname} phải là bool thuần")
+    if qc.right_handed_lps is not True:
+        raise DicomError("right_handed_lps bắt buộc phải True")
+    if qc.requires_doctor_confirmation is not True:
+        raise DicomError("requires_doctor_confirmation bắt buộc phải True")
+
+    mod = _qc_strict_opt_str(qc.modality, "modality", allow_multi=False)
+    if mod is None or mod not in ALLOWED_CALIBRATION_MODALITIES:
+        raise DicomError(f"modality không hợp lệ: {mod!r}")
+    rt = _qc_strict_opt_str(qc.rescale_type, "rescale_type", allow_multi=False)
+    if rt is not None and rt not in ALLOWED_RESCALE_TYPES:
+        raise DicomError(f"rescale_type không hợp lệ: {rt!r}")
+    vfam = _qc_strict_opt_str(qc.vendor_family, "vendor_family", allow_multi=False)
+    if vfam is None or vfam not in ALLOWED_VENDOR_FAMILIES:
+        raise DicomError(f"vendor_family không hợp lệ: {vfam!r}")
+    iunit = _qc_strict_opt_str(qc.intensity_unit, "intensity_unit", allow_multi=False)
+    if iunit is None or iunit not in VALID_CALIBRATION_INTENSITY_UNITS:
+        raise DicomError(f"intensity_unit không hợp lệ: {iunit!r}")
+    rcode = _qc_strict_opt_str(qc.calibration_reason_code, "calibration_reason_code", allow_multi=False)
+    if rcode is None or rcode not in ALLOWED_CALIBRATION_REASON_CODES:
+        raise DicomError(f"calibration_reason_code không hợp lệ: {rcode!r}")
+    rstat = _qc_strict_opt_str(qc.review_status, "review_status", allow_multi=False)
+    if rstat != "draft_ai":
+        raise DicomError("review_status bắt buộc phải là 'draft_ai'")
+
+    if iunit == INTENSITY_UNIT_GV_UNCALIBRATED:
+        if qc.allows_misch_hu_classification or not qc.requires_cbct_gv_disclaimer:
+            raise DicomError("Bất biến F06 bị vi phạm trên DicomGeometryQC (GV_uncalibrated)")
+        if rcode in ("CT_HU_TAG_CONFIRMED", "CT_PHANTOM_CALIBRATED"):
+            raise DicomError(f"Bất biến F06 bị vi phạm trên DicomGeometryQC: reason_code={rcode!r}")
+    else:
+        if (
+            mod != "CT"
+            or vfam != "unknown"
+            or rt != "HU"
+            or qc.rescale_present_all_slices is not True
+            or qc.allows_misch_hu_classification is not True
+            or qc.requires_cbct_gv_disclaimer is not False
+            or rcode != "CT_HU_TAG_CONFIRMED"
+        ):
+            raise DicomError(
+                "Bất biến F06 bị vi phạm trên DicomGeometryQC: HU_calibrated_CT chỉ hợp lệ cho "
+                "CT không phải CBCT có RescaleType=HU đầy đủ trên mọi lát"
+            )
+
+    return {
+        "n_slices": n_sl,
+        "spacing_mm": (float(sp[0]), float(sp[1]), float(sp[2])),
+        "origin_lps_mm": (float(org[0]), float(org[1]), float(org[2])),
+        "row_dir_lps": (float(rdir[0]), float(rdir[1]), float(rdir[2])),
+        "col_dir_lps": (float(cdir[0]), float(cdir[1]), float(cdir[2])),
+        "slice_normal_lps": (float(ndir[0]), float(ndir[1]), float(ndir[2])),
+        "affine": aff,
+        "affine_det": det_val,
+        "rotation_det": rdet_val,
+        "orthonormality_error": ortho_err,
+        "gantry_tilt_deg": tilt_deg,
+        "max_shear_cos": shear_val,
+        "max_lateral_drift_mm": lat_val,
+        "spacing_rel_jitter": jit_val,
+        "rescale_slope_min": smin,
+        "rescale_slope_max": smax,
+        "rescale_intercept_min": imin,
+        "rescale_intercept_max": imax,
+        "modality": mod,
+        "rescale_type": rt,
+        "vendor_family": vfam,
+        "intensity_unit": iunit,
+        "calibration_reason_code": rcode,
+    }
 
 
 @dataclass(frozen=True, eq=False)
@@ -1247,140 +1569,25 @@ class DicomGeometryQC:
     requires_doctor_confirmation: bool = True
 
     def __post_init__(self) -> None:
-        from ivn.bone_quality import (
-            ALLOWED_CALIBRATION_MODALITIES,
-            ALLOWED_CALIBRATION_REASON_CODES,
-            ALLOWED_RESCALE_TYPES,
-            ALLOWED_VENDOR_FAMILIES,
-            INTENSITY_UNIT_GV_UNCALIBRATED,
-            VALID_CALIBRATION_INTENSITY_UNITS,
-        )
-        from ivn.frames import FrameError, assert_rigid
-
-        if isinstance(self.n_slices, (bool, np.bool_)) or not isinstance(self.n_slices, (int, np.integer)):
-            raise DicomError("DicomGeometryQC.n_slices phải là số nguyên >= 2")
-        n_sl = int(self.n_slices)
-        if n_sl < 2:
-            raise DicomError("DicomGeometryQC.n_slices phải >= 2")
-
-        sp = _qc_strict_vec(self.spacing_mm, 3, "spacing_mm", strictly_positive=True)
-        org = _qc_strict_vec(self.origin_lps_mm, 3, "origin_lps_mm")
-        rdir = _qc_strict_vec(self.row_dir_lps, 3, "row_dir_lps")
-        cdir = _qc_strict_vec(self.col_dir_lps, 3, "col_dir_lps")
-        ndir = _qc_strict_vec(self.slice_normal_lps, 3, "slice_normal_lps")
-
-        if isinstance(self.affine, np.ndarray) and self.affine.dtype.kind in ("b", "c", "U", "S"):
-            raise DicomError("DicomGeometryQC.affine kiểu mảng không hợp lệ")
-        try:
-            aff = np.array(self.affine, dtype=np.float64, copy=True)
-        except (TypeError, ValueError) as exc:
-            raise DicomError("DicomGeometryQC.affine phải là ma trận 4x4 float64") from exc
-        if aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
-            raise DicomError("DicomGeometryQC.affine phải là 4x4 hữu hạn")
-        if not np.allclose(aff[3], (0.0, 0.0, 0.0, 1.0), atol=1e-9, rtol=0.0):
-            raise DicomError("DicomGeometryQC.affine hàng cuối phải là [0, 0, 0, 1]")
-        col_norms = np.linalg.norm(aff[:3, :3], axis=0)
-        if not np.all(np.isfinite(col_norms)) or np.any(col_norms <= 1e-6):
-            raise DicomError("DicomGeometryQC.affine có spacing suy biến")
-        rot4 = np.eye(4, dtype=np.float64)
-        rot4[:3, :3] = aff[:3, :3] / col_norms
-        try:
-            assert_rigid(rot4, name="dicom_geometry_qc")
-        except FrameError as exc:
-            raise DicomError(str(exc)) from exc
-        aff_det = float(np.linalg.det(aff[:3, :3]))
-        rot_det = float(np.linalg.det(rot4[:3, :3]))
-        if aff_det <= 0.0 or rot_det <= 0.999:
-            raise DicomError("DicomGeometryQC.affine không thuận tay phải (det <= 0)")
-        aff.setflags(write=False)
-
-        det_val = _qc_strict_float(self.affine_det, "affine_det", strictly_positive=True)
-        if not math.isclose(det_val, aff_det, rel_tol=1e-4, abs_tol=1e-9):
-            raise DicomError("DicomGeometryQC.affine_det không khớp định thức ma trận affine")
-        rdet_val = _qc_strict_float(self.rotation_det, "rotation_det", strictly_positive=True)
-        if rdet_val <= 0.999:
-            raise DicomError("DicomGeometryQC.rotation_det phải > 0.999")
-        ortho_err = _qc_strict_float(self.orthonormality_error, "orthonormality_error", non_negative=True)
-        tilt_deg = _qc_strict_float(self.gantry_tilt_deg, "gantry_tilt_deg")
-        if abs(tilt_deg) >= 90.0:
-            raise DicomError("DicomGeometryQC.gantry_tilt_deg ngoài miền (-90, 90)")
-        shear_val = _qc_strict_float(self.max_shear_cos, "max_shear_cos", non_negative=True)
-        lat_val = _qc_strict_float(self.max_lateral_drift_mm, "max_lateral_drift_mm", non_negative=True)
-        jit_val = _qc_strict_float(self.spacing_rel_jitter, "spacing_rel_jitter", non_negative=True)
-        smin = _qc_strict_float(self.rescale_slope_min, "rescale_slope_min", strictly_positive=True)
-        smax = _qc_strict_float(self.rescale_slope_max, "rescale_slope_max", strictly_positive=True)
-        if smax < smin:
-            raise DicomError("rescale_slope_max không được nhỏ hơn rescale_slope_min")
-        imin = _qc_strict_float(self.rescale_intercept_min, "rescale_intercept_min")
-        imax = _qc_strict_float(self.rescale_intercept_max, "rescale_intercept_max")
-        if imax < imin:
-            raise DicomError("rescale_intercept_max không được nhỏ hơn rescale_intercept_min")
-
-        if (
-            not isinstance(self.slice_order, tuple)
-            or len(self.slice_order) != n_sl
-            or any(isinstance(i, (bool, np.bool_)) or not isinstance(i, int) for i in self.slice_order)
-            or sorted(self.slice_order) != list(range(n_sl))
-        ):
-            raise DicomError("slice_order phải là hoán vị hợp lệ của 0..n_slices-1")
-
-        for bname in (
-            "was_reordered",
-            "was_reversed",
-            "rescale_present_all_slices",
-            "allows_misch_hu_classification",
-            "requires_cbct_gv_disclaimer",
-            "right_handed_lps",
-            "requires_doctor_confirmation",
-        ):
-            if type(getattr(self, bname)) is not bool:
-                raise DicomError(f"{bname} phải là bool thuần")
-        if self.right_handed_lps is not True:
-            raise DicomError("right_handed_lps bắt buộc phải True")
-        if self.requires_doctor_confirmation is not True:
-            raise DicomError("requires_doctor_confirmation bắt buộc phải True")
-
-        mod = _qc_strict_opt_str(self.modality, "modality")
-        if mod is None or mod not in ALLOWED_CALIBRATION_MODALITIES:
-            raise DicomError(f"modality không hợp lệ: {mod!r}")
-        rt = _qc_strict_opt_str(self.rescale_type, "rescale_type")
-        if rt is not None and rt not in ALLOWED_RESCALE_TYPES:
-            raise DicomError(f"rescale_type không hợp lệ: {rt!r}")
-        vfam = _qc_strict_opt_str(self.vendor_family, "vendor_family")
-        if vfam is None or vfam not in ALLOWED_VENDOR_FAMILIES:
-            raise DicomError(f"vendor_family không hợp lệ: {vfam!r}")
-        iunit = _qc_strict_opt_str(self.intensity_unit, "intensity_unit")
-        if iunit is None or iunit not in VALID_CALIBRATION_INTENSITY_UNITS:
-            raise DicomError(f"intensity_unit không hợp lệ: {iunit!r}")
-        rcode = _qc_strict_opt_str(self.calibration_reason_code, "calibration_reason_code")
-        if rcode is None or rcode not in ALLOWED_CALIBRATION_REASON_CODES:
-            raise DicomError(f"calibration_reason_code không hợp lệ: {rcode!r}")
-        rstat = _qc_strict_opt_str(self.review_status, "review_status")
-        if rstat != "draft_ai":
-            raise DicomError("review_status bắt buộc phải là 'draft_ai'")
-        if iunit == INTENSITY_UNIT_GV_UNCALIBRATED and (
-            self.allows_misch_hu_classification or not self.requires_cbct_gv_disclaimer
-        ):
-            raise DicomError("Bất biến F06 bị vi phạm trên DicomGeometryQC")
-
-        object.__setattr__(self, "n_slices", n_sl)
-        object.__setattr__(self, "spacing_mm", (float(sp[0]), float(sp[1]), float(sp[2])))
-        object.__setattr__(self, "origin_lps_mm", (float(org[0]), float(org[1]), float(org[2])))
-        object.__setattr__(self, "row_dir_lps", (float(rdir[0]), float(rdir[1]), float(rdir[2])))
-        object.__setattr__(self, "col_dir_lps", (float(cdir[0]), float(cdir[1]), float(cdir[2])))
-        object.__setattr__(self, "slice_normal_lps", (float(ndir[0]), float(ndir[1]), float(ndir[2])))
-        object.__setattr__(self, "affine", aff)
-        object.__setattr__(self, "affine_det", det_val)
-        object.__setattr__(self, "rotation_det", rdet_val)
-        object.__setattr__(self, "orthonormality_error", ortho_err)
-        object.__setattr__(self, "gantry_tilt_deg", tilt_deg)
-        object.__setattr__(self, "max_shear_cos", shear_val)
-        object.__setattr__(self, "max_lateral_drift_mm", lat_val)
-        object.__setattr__(self, "spacing_rel_jitter", jit_val)
-        object.__setattr__(self, "rescale_slope_min", smin)
-        object.__setattr__(self, "rescale_slope_max", smax)
-        object.__setattr__(self, "rescale_intercept_min", imin)
-        object.__setattr__(self, "rescale_intercept_max", imax)
+        norm = validate_dicom_geometry_qc(self)
+        object.__setattr__(self, "n_slices", norm["n_slices"])
+        object.__setattr__(self, "spacing_mm", norm["spacing_mm"])
+        object.__setattr__(self, "origin_lps_mm", norm["origin_lps_mm"])
+        object.__setattr__(self, "row_dir_lps", norm["row_dir_lps"])
+        object.__setattr__(self, "col_dir_lps", norm["col_dir_lps"])
+        object.__setattr__(self, "slice_normal_lps", norm["slice_normal_lps"])
+        object.__setattr__(self, "affine", norm["affine"])
+        object.__setattr__(self, "affine_det", norm["affine_det"])
+        object.__setattr__(self, "rotation_det", norm["rotation_det"])
+        object.__setattr__(self, "orthonormality_error", norm["orthonormality_error"])
+        object.__setattr__(self, "gantry_tilt_deg", norm["gantry_tilt_deg"])
+        object.__setattr__(self, "max_shear_cos", norm["max_shear_cos"])
+        object.__setattr__(self, "max_lateral_drift_mm", norm["max_lateral_drift_mm"])
+        object.__setattr__(self, "spacing_rel_jitter", norm["spacing_rel_jitter"])
+        object.__setattr__(self, "rescale_slope_min", norm["rescale_slope_min"])
+        object.__setattr__(self, "rescale_slope_max", norm["rescale_slope_max"])
+        object.__setattr__(self, "rescale_intercept_min", norm["rescale_intercept_min"])
+        object.__setattr__(self, "rescale_intercept_max", norm["rescale_intercept_max"])
 
     @property
     def affine_ijk_to_lps(self) -> np.ndarray:
@@ -1444,7 +1651,12 @@ def inspect_dicom_geometry_and_calibration(
     - lát trùng/bằng 0 hoặc độ dao động khoảng cách lát tương đối vượt ``max_spacing_rel_tol``;
     - ``PixelSpacing <= 0``, ``RescaleSlope <= 0``, ``NaN``/``Inf``/``bool``/``np.bool_`` hoặc lớp con ``str``.
     """
-    from ivn.bone_quality import BoneQualityError, classify_intensity_calibration, detect_cbct_vendor_family
+    from ivn.bone_quality import (
+        BoneQualityError,
+        _is_cbct_modality_text,
+        classify_intensity_calibration,
+        detect_cbct_vendor_family,
+    )
     from ivn.frames import FrameError, assert_rigid
 
     sp_tol = _qc_strict_float(max_spacing_rel_tol, "max_spacing_rel_tol", non_negative=True)
@@ -1469,9 +1681,8 @@ def inspect_dicom_geometry_and_calibration(
     intercepts: list[float] = []
     has_rescale_list: list[bool] = []
     rescale_types: list[str | None] = []
-    modalities: list[str] = []
-    vendor_hits: list[tuple[str, str]] = []
-    first_mfr_text: str | None = None
+    slice_modalities: list[str | None] = []
+    slice_mfr_pairs: list[tuple[str | None, str | None]] = []
 
     max_ortho_err = 0.0
     for idx, hdr in enumerate(headers):
@@ -1523,17 +1734,15 @@ def inspect_dicom_geometry_and_calibration(
         raw_mfr = _qc_strict_opt_str(hdr.get("Manufacturer"), f"{prefix}.Manufacturer")
         raw_mdl = _qc_strict_opt_str(hdr.get("ManufacturerModelName"), f"{prefix}.ManufacturerModelName")
 
-        if raw_mod is not None and raw_mod.strip():
-            modalities.append(raw_mod.strip())
-        if raw_mfr is not None and raw_mfr.strip() and first_mfr_text is None:
-            first_mfr_text = raw_mfr.strip()
+        slice_modalities.append(raw_mod.strip() if (raw_mod is not None and raw_mod.strip()) else None)
+        slice_mfr_pairs.append((
+            raw_mfr.strip() if (raw_mfr is not None and raw_mfr.strip()) else None,
+            raw_mdl.strip() if (raw_mdl is not None and raw_mdl.strip()) else None,
+        ))
         try:
-            vfam_i = detect_cbct_vendor_family(raw_mfr, raw_mdl)
+            detect_cbct_vendor_family(raw_mfr, raw_mdl)
         except BoneQualityError as exc:
             raise DicomError(str(exc)) from exc
-        if vfam_i != "unknown":
-            combined_mfr = " ".join(p.strip() for p in (raw_mfr, raw_mdl) if p and p.strip())
-            vendor_hits.append((vfam_i, combined_mfr))
 
         ipps.append(ipp)
         iops.append(iop)
@@ -1544,34 +1753,46 @@ def inspect_dicom_geometry_and_calibration(
         has_rescale_list.append(raw_slope is not None and raw_icpt is not None)
         rescale_types.append(raw_rt.strip() if (raw_rt is not None and raw_rt.strip()) else None)
 
-    iop0 = iops[0]
-    for idx, iop in enumerate(iops[1:], start=1):
-        diff = float(np.max(np.abs(iop - iop0)))
-        if diff > ortho_tol:
-            raise DicomError(
-                f"slice[{idx}]: ImageOrientationPatient không đồng nhất với lát đầu (lệch={diff:.4g} > {ortho_tol:.4g})"
-            )
+    # Permutation-invariant pairwise max spread checks for IOP and PixelSpacing
+    iop_arr = np.asarray(iops, dtype=np.float64)
+    iop_spread = float(np.max(np.max(iop_arr, axis=0) - np.min(iop_arr, axis=0)))
+    if not math.isfinite(iop_spread) or iop_spread > ortho_tol:
+        raise DicomError(
+            f"ImageOrientationPatient không đồng nhất giữa các lát (độ lệch tối đa={iop_spread:.4g} > {ortho_tol:.4g})"
+        )
 
-    ps0 = pss[0]
-    for idx, ps in enumerate(pss[1:], start=1):
-        if not np.allclose(ps, ps0, rtol=1e-5, atol=1e-8):
-            raise DicomError(f"slice[{idx}]: PixelSpacing không đồng nhất giữa các lát")
+    ps_arr = np.asarray(pss, dtype=np.float64)
+    ps_min = np.min(ps_arr, axis=0)
+    ps_max = np.max(ps_arr, axis=0)
+    if not np.all(ps_max - ps_min <= 1e-8 + 1e-5 * ps_min):
+        raise DicomError("PixelSpacing không đồng nhất giữa các lát")
 
     if max(tilts) - min(tilts) > 1e-3:
         raise DicomError("GantryDetectorTilt không đồng nhất giữa các lát")
-    gantry_tilt_deg = float(max(tilts, key=abs))
+    gantry_tilt_deg = float(max(tilts, key=lambda t: (abs(t), t)))
 
-    if modalities:
-        norm_mods = {m.upper() for m in modalities}
+    present_mods = [m for m in slice_modalities if m is not None]
+    if present_mods:
+        norm_mods = {m.upper() for m in present_mods}
         if len(norm_mods) > 1:
             raise DicomError("Modality không đồng nhất giữa các lát cắt trong cùng series")
-        effective_modality = modalities[0]
+        if all(m is not None for m in slice_modalities):
+            effective_modality = present_mods[0]
+        elif any(_is_cbct_modality_text(m) for m in present_mods):
+            effective_modality = "CBCT"
+        else:
+            # Fail closed: missing Modality on any slice cannot certify HU_calibrated_CT
+            effective_modality = ""
     else:
         effective_modality = ""
 
+    # Bit-exact permutation-invariant reference IOP & PixelSpacing via coordinate-wise median
+    iop_ref = np.median(iop_arr, axis=0)
+    ps_ref = np.median(ps_arr, axis=0)
+
     # Orthonormal right-handed basis (r_u, c_u, n_u = cross(r_u, c_u))
-    r_u = iop0[:3] / float(np.linalg.norm(iop0[:3]))
-    c_proj = iop0[3:] - float(np.dot(iop0[3:], r_u)) * r_u
+    r_u = iop_ref[:3] / float(np.linalg.norm(iop_ref[:3]))
+    c_proj = iop_ref[3:] - float(np.dot(iop_ref[3:], r_u)) * r_u
     c_norm = float(np.linalg.norm(c_proj))
     if not math.isfinite(c_norm) or c_norm <= 1e-6:
         raise DicomError("Hướng hàng/cột trong ImageOrientationPatient suy biến")
@@ -1594,9 +1815,10 @@ def inspect_dicom_geometry_and_calibration(
     if rot_det <= 0.999:
         raise DicomError(f"Cơ sở hướng lát không thuận tay phải (det={rot_det:.6f})")
 
-    # Project IPP along slice normal n_u using relative coordinates to avoid cancellation at large shifts
+    # Project IPP along slice normal n_u using permutation-invariant median origin to avoid cancellation
     pos = np.asarray(ipps, dtype=np.float64)
-    rel_proj = (pos - pos[0]) @ n_u
+    pos_ref = np.median(pos, axis=0)
+    rel_proj = (pos - pos_ref) @ n_u
     order_arr = np.argsort(rel_proj, kind="stable")
     slice_order = tuple(int(i) for i in order_arr)
     pos_sorted = pos[order_arr]
@@ -1634,7 +1856,7 @@ def inspect_dicom_geometry_and_calibration(
         raise DicomError("Độ lệch ngang giữa các lát không hữu hạn")
 
     # PixelSpacing in DICOM is [row_spacing (dy), col_spacing (dx)]
-    sy, sx = float(ps0[0]), float(ps0[1])
+    sy, sx = float(ps_ref[0]), float(ps_ref[1])
     sz = median_dz
     affine = np.eye(4, dtype=np.float64)
     affine[:3, 0] = r_u * sx
@@ -1652,7 +1874,16 @@ def inspect_dicom_geometry_and_calibration(
     else:
         effective_rt = None
 
-    effective_mfr = vendor_hits[0][1] if vendor_hits else first_mfr_text
+    # Deduplicated, canonically ordered Manufacturer + ManufacturerModelName across all slices
+    mfr_tokens: list[str] = []
+    seen_mfr_tokens: set[str] = set()
+    for orig_idx in slice_order:
+        mfr_i, mdl_i = slice_mfr_pairs[orig_idx]
+        for text_part in (mfr_i, mdl_i):
+            if text_part and text_part not in seen_mfr_tokens:
+                seen_mfr_tokens.add(text_part)
+                mfr_tokens.append(text_part)
+    effective_mfr = " ".join(mfr_tokens) if mfr_tokens else None
     try:
         cal = classify_intensity_calibration(
             modality=effective_modality,

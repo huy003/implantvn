@@ -1044,7 +1044,7 @@ def test_33_review_graph_untouched_by_qc_and_summary():
     before_states = {k: (v.state, v.version) for k, v in rg.a.items()}
     before_log = list(rg.log)
     qc = inspect_dicom_geometry_and_calibration(
-        _make_dict_stack(5, manufacturer="Morita"),
+        _make_dict_stack(5, manufacturer="Morita", modality="CBCT", rescale_type="HU"),
         max_spacing_rel_tol=0.01,
     )
     cal = classify_intensity_calibration("CBCT", rescale_type="HU", manufacturer="Morita")
@@ -1182,3 +1182,548 @@ def test_35_real_bluesky_bundles_affine_right_handed_and_f06_uncalibrated(
     assert decoded["review_status"] == "draft_ai"
     assert decoded["requires_doctor_confirmation"] is True
     assert decoded["right_handed_lps"] is True
+
+
+# ---------------------------------------------------------------------------
+# 8. R2 Adversarial Regression Suite (AUDIT-V286 P1-1, P1-2, P2-1..P2-3, P3-1, P3-2)
+# ---------------------------------------------------------------------------
+
+
+def test_36_r2_p1_1_tamper_proof_calibration_provenance_and_guard():
+    # Direct forgery: CBCT vendor claiming HU_calibrated_CT blocked at __post_init__
+    with pytest.raises(BoneQualityError, match="F06"):
+        CalibrationProvenance(
+            intensity_unit=INTENSITY_UNIT_HU_CALIBRATED_CT,
+            allows_misch_hu_classification=True,
+            requires_cbct_gv_disclaimer=False,
+            modality="CT",
+            rescale_type="HU",
+            phantom_calibrated=False,
+            vendor_family="planmeca",
+            is_cbct_device=False,
+            rescale_slope=1.0,
+            rescale_intercept=-1000.0,
+            reason_code="CT_HU_TAG_CONFIRMED",
+            disclaimer_label="",
+        )
+
+    # Direct forgery: is_cbct_device mismatch & bad reason_code / disclaimer_label
+    for bad_kwargs in (
+        {
+            "intensity_unit": INTENSITY_UNIT_GV_UNCALIBRATED,
+            "allows_misch_hu_classification": False,
+            "requires_cbct_gv_disclaimer": True,
+            "modality": "CBCT",
+            "rescale_type": "US",
+            "phantom_calibrated": False,
+            "vendor_family": "unknown",
+            "is_cbct_device": False,
+            "rescale_slope": 1.0,
+            "rescale_intercept": 0.0,
+            "reason_code": "NON_CT_MODALITY",
+            "disclaimer_label": GRAY_VALUE_LABEL,
+        },
+        {
+            "intensity_unit": INTENSITY_UNIT_GV_UNCALIBRATED,
+            "allows_misch_hu_classification": False,
+            "requires_cbct_gv_disclaimer": True,
+            "modality": "CT",
+            "rescale_type": None,
+            "phantom_calibrated": False,
+            "vendor_family": "unknown",
+            "is_cbct_device": True,
+            "rescale_slope": 1.0,
+            "rescale_intercept": 0.0,
+            "reason_code": "MISSING_OR_NON_HU_RESCALE_TYPE",
+            "disclaimer_label": GRAY_VALUE_LABEL,
+        },
+        {
+            "intensity_unit": INTENSITY_UNIT_HU_CALIBRATED_CT,
+            "allows_misch_hu_classification": True,
+            "requires_cbct_gv_disclaimer": False,
+            "modality": "CT",
+            "rescale_type": "HU",
+            "phantom_calibrated": False,
+            "vendor_family": "unknown",
+            "is_cbct_device": False,
+            "rescale_slope": 1.0,
+            "rescale_intercept": -1000.0,
+            "reason_code": "CT_PHANTOM_CALIBRATED",
+            "disclaimer_label": "",
+        },
+        {
+            "intensity_unit": INTENSITY_UNIT_HU_CALIBRATED_CT,
+            "allows_misch_hu_classification": True,
+            "requires_cbct_gv_disclaimer": False,
+            "modality": "CT",
+            "rescale_type": None,
+            "phantom_calibrated": True,
+            "vendor_family": "unknown",
+            "is_cbct_device": False,
+            "rescale_slope": 1.0,
+            "rescale_intercept": -1000.0,
+            "reason_code": "CT_HU_TAG_CONFIRMED",
+            "disclaimer_label": "",
+        },
+        {
+            "intensity_unit": INTENSITY_UNIT_GV_UNCALIBRATED,
+            "allows_misch_hu_classification": False,
+            "requires_cbct_gv_disclaimer": True,
+            "modality": "CT",
+            "rescale_type": None,
+            "phantom_calibrated": False,
+            "vendor_family": "unknown",
+            "is_cbct_device": False,
+            "rescale_slope": 1.0,
+            "rescale_intercept": 0.0,
+            "reason_code": "CT_HU_TAG_CONFIRMED",
+            "disclaimer_label": GRAY_VALUE_LABEL,
+        },
+        {
+            "intensity_unit": INTENSITY_UNIT_GV_UNCALIBRATED,
+            "allows_misch_hu_classification": False,
+            "requires_cbct_gv_disclaimer": True,
+            "modality": "CBCT",
+            "rescale_type": "US",
+            "phantom_calibrated": False,
+            "vendor_family": "planmeca",
+            "is_cbct_device": True,
+            "rescale_slope": 1.0,
+            "rescale_intercept": 0.0,
+            "reason_code": "NON_CT_MODALITY",
+            "disclaimer_label": "PATIENT_LEAK",
+        },
+    ):
+        with pytest.raises(BoneQualityError):
+            CalibrationProvenance(**bad_kwargs)  # type: ignore[arg-type]
+
+    # Exact-type enforcement rejects CalibrationProvenance subclass
+    class SubCalibrationProvenance(CalibrationProvenance):
+        pass
+
+    sub_prov = SubCalibrationProvenance.__new__(SubCalibrationProvenance)
+    valid_ct_prov = classify_intensity_calibration("CT", rescale_type="HU", manufacturer="Siemens")
+    for k, v in valid_ct_prov.__dict__.items():
+        object.__setattr__(sub_prov, k, v)
+    with pytest.raises(BoneQualityError, match="F06"):
+        guard_hu_calibration_claim(sub_prov)
+
+    ct_qc = inspect_dicom_geometry_and_calibration(
+        _make_dict_stack(5, manufacturer="Siemens", rescale_type="HU", modality="CT"),
+        max_spacing_rel_tol=0.01,
+    )
+    with pytest.raises(ClinicImportError, match="F06"):
+        dicom_geometry_qc_summary(ct_qc, calibration=sub_prov)
+
+    # All post-construction object.__setattr__ tampers defeated by guard, to_dict, and clinic summary
+    tampers: list[tuple[tuple[str, Any], ...]] = [
+        (("vendor_family", "planmeca"),),
+        (("vendor_family", "planmeca"), ("is_cbct_device", True)),
+        (("rescale_type", None),),
+        (("rescale_slope", -1.0),),
+        (("rescale_slope", 0.0),),
+        (("rescale_slope", float("nan")),),
+        (("rescale_slope", True),),
+        (("rescale_intercept", float("inf")),),
+        (("rescale_intercept", False),),
+        (("modality", EvilStr("CT", "CBCT")),),
+        (("disclaimer_label", "PATIENT_LEAK"),),
+        (("reason_code", "NON_CT_MODALITY"),),
+        (("intensity_unit", EvilStr(INTENSITY_UNIT_HU_CALIBRATED_CT, INTENSITY_UNIT_GV_UNCALIBRATED)),),
+    ]
+    for mutations in tampers:
+        p = classify_intensity_calibration("CT", rescale_type="HU", manufacturer="Siemens")
+        for attr, bad_val in mutations:
+            object.__setattr__(p, attr, bad_val)
+        with pytest.raises(BoneQualityError):
+            guard_hu_calibration_claim(p)
+        with pytest.raises(BoneQualityError):
+            p.to_dict()
+        with pytest.raises(ClinicImportError):
+            dicom_geometry_qc_summary(ct_qc, calibration=p)
+
+
+def test_37_r2_p1_1_dicom_geometry_qc_hu_invariants_and_summary_cross_validation():
+    base_ct = inspect_dicom_geometry_and_calibration(
+        _make_dict_stack(5, manufacturer="Siemens", rescale_type="HU", modality="CT"),
+        max_spacing_rel_tol=0.01,
+    )
+    base_fields = {f: getattr(base_ct, f) for f in base_ct.__dataclass_fields__}
+
+    # Direct DicomGeometryQC forgery of HU_calibrated_CT blocked in __post_init__
+    for overrides in (
+        {"modality": "CBCT", "vendor_family": "planmeca"},
+        {"modality": "CT", "vendor_family": "planmeca"},
+        {"modality": "CT", "vendor_family": "unknown", "rescale_type": None},
+        {"modality": "CT", "vendor_family": "unknown", "rescale_type": "US"},
+        {"modality": "CT", "vendor_family": "unknown", "rescale_type": "HU", "rescale_present_all_slices": False},
+        {"modality": "CT", "vendor_family": "unknown", "rescale_type": "HU", "calibration_reason_code": "CT_PHANTOM_CALIBRATED"},
+        {"modality": "CT", "vendor_family": "unknown", "rescale_type": "HU", "allows_misch_hu_classification": False},
+        {"modality": "CT", "vendor_family": "unknown", "rescale_type": "HU", "requires_cbct_gv_disclaimer": True},
+    ):
+        forged = dict(base_fields)
+        forged.update(overrides)
+        with pytest.raises(DicomError):
+            DicomGeometryQC(**forged)
+
+        # Also verify post-construction object.__setattr__ tamper is rejected by dicom_geometry_qc_summary
+        mutated = inspect_dicom_geometry_and_calibration(
+            _make_dict_stack(5, manufacturer="Siemens", rescale_type="HU", modality="CT"),
+            max_spacing_rel_tol=0.01,
+        )
+        for attr, val in overrides.items():
+            object.__setattr__(mutated, attr, val)
+        with pytest.raises(ClinicImportError):
+            dicom_geometry_qc_summary(mutated)
+
+    # Exact-type enforcement rejects DicomGeometryQC subclass
+    class SubQC(DicomGeometryQC):
+        pass
+
+    sub_qc = SubQC.__new__(SubQC)
+    for k, v in base_fields.items():
+        object.__setattr__(sub_qc, k, v)
+    with pytest.raises(ClinicImportError):
+        dicom_geometry_qc_summary(sub_qc)
+
+    # Cross-validation conflicts between qc and calibration rejected by dicom_geometry_qc_summary
+    ct_us_qc = inspect_dicom_geometry_and_calibration(
+        _make_dict_stack(5, manufacturer="Siemens", rescale_type="US", modality="CT"),
+        max_spacing_rel_tol=0.01,
+    )
+    cal_hu_non_phantom = classify_intensity_calibration("CT", rescale_type="HU", phantom_calibrated=False, manufacturer="Siemens")
+    with pytest.raises(ClinicImportError, match="F06"):
+        dicom_geometry_qc_summary(ct_us_qc, calibration=cal_hu_non_phantom)
+
+    cal_hu_phantom = classify_intensity_calibration("CT", rescale_type="HU", phantom_calibrated=True, manufacturer="Siemens")
+    with pytest.raises(ClinicImportError, match="F06"):
+        dicom_geometry_qc_summary(ct_us_qc, calibration=cal_hu_phantom)
+
+    # Valid phantom calibration matching qc rescale_type="US" succeeds
+    cal_us_phantom = classify_intensity_calibration("CT", rescale_type="US", phantom_calibrated=True, manufacturer="Siemens")
+    ok_sum = dicom_geometry_qc_summary(ct_us_qc, calibration=cal_us_phantom)
+    assert ok_sum["intensity_unit"] == INTENSITY_UNIT_HU_CALIBRATED_CT
+    assert ok_sum["phantom_calibrated"] is True
+
+    # Modality / vendor mismatch rejected
+    cal_cbct = classify_intensity_calibration("CBCT", rescale_type="HU", manufacturer="Siemens")
+    with pytest.raises(ClinicImportError, match="F06"):
+        dicom_geometry_qc_summary(base_ct, calibration=cal_cbct)
+
+    planmeca_qc = inspect_dicom_geometry_and_calibration(
+        _make_dict_stack(5, manufacturer="Planmeca", rescale_type="US", modality="CT"),
+        max_spacing_rel_tol=0.01,
+    )
+    cal_morita = classify_intensity_calibration("CT", rescale_type="US", manufacturer="Morita")
+    with pytest.raises(ClinicImportError, match="F06"):
+        dicom_geometry_qc_summary(planmeca_qc, calibration=cal_morita)
+    cal_unknown = classify_intensity_calibration("CT", rescale_type="US", manufacturer="Siemens")
+    with pytest.raises(ClinicImportError, match="F06"):
+        dicom_geometry_qc_summary(planmeca_qc, calibration=cal_unknown)
+
+
+@pytest.mark.parametrize(
+    "probe,expected_family",
+    [
+        ("New Tom VGi", "newtom"),
+        ("CS-9600", "carestream"),
+        ("CS-8100", "carestream"),
+        ("CS-9300", "carestream"),
+        ("i CAT FLX", "icat"),
+        ("Cone_Beam", "cbct_other"),
+        ("Cone  Beam", "cbct_other"),
+        ("C.B.C.T.", "cbct_other"),
+        ("Plan-meca", "planmeca"),
+        ("Pl\u0061\u0301nmeca", "planmeca"),
+        ("Plánmeca", "planmeca"),
+        ("C\u0061\u0301restream", "carestream"),
+        ("NewT\u006f\u0301m", "newtom"),
+        ("M\u006f\u0301rita", "morita"),
+        ("V\u0061\u0301tech", "vatech"),
+        ("i-C\u0041\u0301T", "icat"),
+        ("S\u0130RONA", "cbct_other"),
+        ("Mor\u0131ta", "morita"),
+        ("New\u03c4om", "newtom"),
+        ("P\u04cfanmeca", "planmeca"),
+        ("Pl\u200banmeca", "planmeca"),
+        ("\u0420lanmeca", "planmeca"),
+        ("C\u200bBCT Scanner", "cbct_other"),
+        ("Mor\u04cfta", "morita"),
+        ("\u03bd\u03b1tech", "vatech"),
+    ],
+)
+def test_38a_r2_p1_2_all_25_cbct_vendor_variants_and_homoglyphs_blocked(probe: str, expected_family: str):
+    assert detect_cbct_vendor_family(probe) == expected_family
+    prov = classify_intensity_calibration("CT", rescale_type="HU", manufacturer=probe)
+    assert prov.vendor_family == expected_family
+    assert prov.is_cbct_device is True
+    assert prov.intensity_unit == INTENSITY_UNIT_GV_UNCALIBRATED
+    assert prov.allows_misch_hu_classification is False
+    assert prov.requires_cbct_gv_disclaimer is True
+    assert prov.reason_code == "CBCT_VENDOR_UNCALIBRATED"
+    with pytest.raises(BoneQualityError, match="F06"):
+        guard_hu_calibration_claim(prov)
+
+
+def test_38b_r2_p1_2_non_ascii_fail_closed_and_multivalue_dicom_p3_2(tmp_path: Path):
+    # Unknown non-ASCII manufacturer fails closed to GV_uncalibrated
+    exotic = classify_intensity_calibration("CT", rescale_type="HU", manufacturer="Unkn\u13beCorp")
+    assert exotic.intensity_unit == INTENSITY_UNIT_GV_UNCALIBRATED
+    assert exotic.allows_misch_hu_classification is False
+    assert exotic.requires_cbct_gv_disclaimer is True
+    assert exotic.reason_code == "NON_ASCII_MANUFACTURER_UNVERIFIED"
+    with pytest.raises(BoneQualityError, match="F06"):
+        guard_hu_calibration_claim(exotic)
+
+    # Punctuated CBCT modality maps cleanly to CBCT + GV_uncalibrated
+    for mod_probe in ("C.B.C.T.", "Cone_Beam", "Cone  Beam", "C\u0042\u0301CT"):
+        p_mod = classify_intensity_calibration(mod_probe, rescale_type="HU", manufacturer="Siemens")
+        assert p_mod.modality == "CBCT"
+        assert p_mod.is_cbct_device is True
+        assert p_mod.intensity_unit == INTENSITY_UNIT_GV_UNCALIBRATED
+
+    # Medical CT ASCII manufacturers containing substrings like 'icat' ('Application', 'Certification') must NOT false-positive
+    for med_mfr in ("Siemens Healthineers", "GE Medical Application", "Philips Certification", "Canon Medical Systems"):
+        p_med = classify_intensity_calibration("CT", rescale_type="HU", manufacturer=med_mfr)
+        assert p_med.vendor_family == "unknown"
+        assert p_med.intensity_unit == INTENSITY_UNIT_HU_CALIBRATED_CT
+        guard_hu_calibration_claim(p_med)
+
+    # pydicom MultiValue Manufacturer=["Planmeca", "ProMax"] caught by BOTH load_series & inspect_dicom_geometry_and_calibration
+    stack = _make_dataset_stack(4, pixel_spacing=(0.3, 0.25), dz=0.5, manufacturer="Planmeca", rescale_type="HU", modality="CT")
+    arr = np.zeros((4, 6, 8), dtype=np.int16)
+    for k, ds in enumerate(stack):
+        ds.Manufacturer = ["Planmeca", "ProMax"]
+        meta = FileMetaDataset()
+        meta.MediaStorageSOPClassUID = CTImageStorage
+        meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        ds.file_meta = meta
+        ds.Rows, ds.Columns = 6, 8
+        ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+        ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
+        ds.PixelData = arr[k].tobytes()
+        write_dicom(tmp_path / f"mv_{k}.dcm", ds)
+
+    reloaded = [pydicom.dcmread(tmp_path / f"mv_{k}.dcm") for k in range(4)]
+    assert isinstance(reloaded[0]["Manufacturer"].value, pydicom.multival.MultiValue)
+
+    qc_mv = inspect_dicom_geometry_and_calibration(reloaded, max_spacing_rel_tol=0.01)
+    assert qc_mv.vendor_family == "planmeca"
+    assert qc_mv.intensity_unit == INTENSITY_UNIT_GV_UNCALIBRATED
+    assert qc_mv.allows_misch_hu_classification is False
+
+    vol_mv = load_series(tmp_path)
+    assert vol_mv.provenance["vendor_family"] == "planmeca"
+    assert vol_mv.provenance["calibration_provenance"]["intensity_unit"] == INTENSITY_UNIT_GV_UNCALIBRATED
+    assert vol_mv.provenance["calibration_provenance"]["allows_misch_hu_classification"] is False
+
+    # MultiValue/list containing EvilStr or bool must still be rejected
+    bad_mv = _make_dict_stack(3, manufacturer=None)
+    bad_mv[0]["Manufacturer"] = ["Siemens", EvilStr("Safe", "Planmeca")]
+    with pytest.raises(DicomError):
+        inspect_dicom_geometry_and_calibration(bad_mv, max_spacing_rel_tol=0.01)
+    bad_mv[0]["Manufacturer"] = ["Siemens", True]
+    with pytest.raises(DicomError):
+        inspect_dicom_geometry_and_calibration(bad_mv, max_spacing_rel_tol=0.01)
+
+
+def test_39_r2_p2_1_affine_bool_overflow_and_geometry_crosschecks():
+    base = inspect_dicom_geometry_and_calibration(
+        _make_dict_stack(4, manufacturer="Planmeca", rescale_type="US"),
+        max_spacing_rel_tol=0.01,
+    )
+    fields = {f: getattr(base, f) for f in base.__dataclass_fields__}
+
+    bool_list_aff = [
+        [True, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    overflow_aff = [
+        [10**400, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+    obj_bool_aff = np.eye(4, dtype=object)
+    obj_bool_aff[0, 0] = True
+
+    bad_overrides: list[dict[str, Any]] = [
+        {"affine": bool_list_aff, "spacing_mm": (1.0, 1.0, 1.0), "origin_lps_mm": (0.0, 0.0, 0.0), "affine_det": 1.0},
+        {"affine": np.eye(4, dtype=bool), "spacing_mm": (1.0, 1.0, 1.0), "origin_lps_mm": (0.0, 0.0, 0.0), "affine_det": 1.0},
+        {"affine": obj_bool_aff, "spacing_mm": (1.0, 1.0, 1.0), "origin_lps_mm": (0.0, 0.0, 0.0), "affine_det": 1.0},
+        {"affine": overflow_aff},
+        {"slice_normal_lps": (0.0, 0.0, -1.0)},
+        {"spacing_mm": (99.0, 99.0, 99.0)},
+        {"origin_lps_mm": (999.0, 0.0, 0.0)},
+        {"row_dir_lps": (-1.0, 0.0, 0.0)},
+        {"col_dir_lps": (0.0, -1.0, 0.0)},
+    ]
+    for ov in bad_overrides:
+        forged = dict(fields)
+        forged.update(ov)
+        with pytest.raises(DicomError):
+            DicomGeometryQC(**forged)
+
+        mutated = inspect_dicom_geometry_and_calibration(
+            _make_dict_stack(4, manufacturer="Planmeca", rescale_type="US"),
+            max_spacing_rel_tol=0.01,
+        )
+        for attr, val in ov.items():
+            object.__setattr__(mutated, attr, val)
+        with pytest.raises(ClinicImportError):
+            dicom_geometry_qc_summary(mutated)
+
+
+def test_40_r2_p2_2_multiframe_bad_number_of_frames_and_empty_top_tilt(tmp_path: Path):
+    # Bad NumberOfFrames in [ds] must raise DicomError (never uncaught ValueError/OverflowError)
+    for bad_nf in ("abc", float("nan"), float("inf"), 10**400, True, 1.5):
+        ds_bad = pydicom.Dataset()
+        elem = pydicom.DataElement((0x0028, 0x0008), "IS", 2)
+        elem._value = bad_nf
+        ds_bad[elem.tag] = elem
+        with pytest.raises(DicomError):
+            extract_dicom_slice_headers([ds_bad])
+        with pytest.raises(DicomError):
+            extract_dicom_slice_headers(ds_bad)
+
+    # Also test FD/LO VR variants that pydicom allows constructing directly
+    for vr, bad_val in (("LO", "abc"), ("FD", float("nan")), ("FD", float("inf"))):
+        ds_vr = pydicom.Dataset()
+        ds_vr.add_new((0x0028, 0x0008), vr, bad_val)
+        with pytest.raises(DicomError):
+            extract_dicom_slice_headers([ds_vr])
+
+    # Valid Enhanced CT with empty optional top-level GantryDetectorTilt (None after dcmread) + CTAcquisitionDetailsSequence tilt 0.0
+    iop = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    org = np.array([10.0, -20.0, 5.0])
+    dz = 0.4
+    ps = (0.3, 0.25)
+    positions = [org + k * dz * np.array([0.0, 0.0, 1.0]) for k in range(5)]
+    mf_path = tmp_path / "enh_empty_tilt.dcm"
+    write_multiframe_ct(
+        mf_path,
+        np.zeros((5, 8, 8), dtype=np.int16),
+        positions=positions,
+        orientation=iop,
+        pixel_spacing=ps,
+        slice_thickness=dz,
+        rescale_slope=1.0,
+        rescale_intercept=-1000.0,
+        rescale_type="US",
+    )
+    ds = pydicom.dcmread(mf_path)
+    ds.Manufacturer = "Planmeca"
+    ds.GantryDetectorTilt = ""
+    ct_acq = pydicom.Dataset()
+    ct_acq.GantryDetectorTilt = 0.0
+    ds.SharedFunctionalGroupsSequence[0].CTAcquisitionDetailsSequence = pydicom.Sequence([ct_acq])
+    mf_roundtrip = tmp_path / "enh_empty_tilt_rt.dcm"
+    write_dicom(mf_roundtrip, ds)
+
+    ds_rt = pydicom.dcmread(mf_roundtrip)
+    assert "GantryDetectorTilt" in ds_rt
+    assert ds_rt["GantryDetectorTilt"].value is None
+    qc_direct = inspect_dicom_geometry_and_calibration(ds_rt, max_spacing_rel_tol=0.01)
+    qc_wrapped = inspect_dicom_geometry_and_calibration([ds_rt], max_spacing_rel_tol=0.01)
+    assert qc_direct == qc_wrapped
+    assert qc_direct.gantry_tilt_deg == pytest.approx(0.0, abs=1e-12)
+    assert qc_direct.vendor_family == "planmeca"
+
+
+def test_41_r2_p2_3_permutation_invariant_iop_and_pixel_spacing_anchor():
+    # Drift [0, +8e-4, -8e-4] has pairwise spread 1.6e-3 > 1e-3 -> ALL permutations must fail
+    base_fail = _make_dict_stack(3, dz=0.5, manufacturer="Planmeca", rescale_type="US")
+    deltas_fail = (0.0, 8e-4, -8e-4)
+    for k, d in enumerate(deltas_fail):
+        r = np.array([1.0, d, 0.0], dtype=np.float64)
+        r = r / np.linalg.norm(r)
+        c = np.array([-d, 1.0, 0.0], dtype=np.float64)
+        c = c / np.linalg.norm(c)
+        base_fail[k]["ImageOrientationPatient"] = [*r.tolist(), *c.tolist()]
+
+    for perm in ((0, 1, 2), (1, 0, 2), (2, 1, 0), (1, 2, 0)):
+        with pytest.raises(DicomError, match="ImageOrientationPatient"):
+            inspect_dicom_geometry_and_calibration(
+                [base_fail[i] for i in perm],
+                max_spacing_rel_tol=0.01,
+                max_orthonormality_tol=1e-3,
+            )
+
+    # Sub-threshold drift [0, +4e-4, -4e-4] (pairwise spread 8e-4 <= 1e-3) -> ALL permutations pass with identical affine
+    base_ok = _make_dict_stack(3, dz=0.5, pixel_spacing=(0.3, 0.25), manufacturer="Planmeca", rescale_type="US")
+    deltas_ok = (0.0, 4e-4, -4e-4)
+    ps_deltas = (0.0, 1e-7, -1e-7)
+    for k, (d, dp) in enumerate(zip(deltas_ok, ps_deltas)):
+        r = np.array([1.0, d, 0.0], dtype=np.float64)
+        r = r / np.linalg.norm(r)
+        c = np.array([-d, 1.0, 0.0], dtype=np.float64)
+        c = c / np.linalg.norm(c)
+        base_ok[k]["ImageOrientationPatient"] = [*r.tolist(), *c.tolist()]
+        base_ok[k]["PixelSpacing"] = [0.3 + dp, 0.25 - dp]
+
+    ref_qc = inspect_dicom_geometry_and_calibration(
+        base_ok,
+        max_spacing_rel_tol=0.01,
+        max_orthonormality_tol=1e-3,
+    )
+    for perm in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        qc_p = inspect_dicom_geometry_and_calibration(
+            [base_ok[i] for i in perm],
+            max_spacing_rel_tol=0.01,
+            max_orthonormality_tol=1e-3,
+        )
+        assert np.array_equal(qc_p.affine, ref_qc.affine)
+        assert qc_p.spacing_mm == ref_qc.spacing_mm
+        assert qc_p.origin_lps_mm == ref_qc.origin_lps_mm
+        assert qc_p.row_dir_lps == ref_qc.row_dir_lps
+        assert qc_p.col_dir_lps == ref_qc.col_dir_lps
+        assert qc_p.slice_normal_lps == ref_qc.slice_normal_lps
+
+
+def test_42_r2_p3_1_partial_missing_modality_fails_closed(tmp_path: Path):
+    # Partial missing Modality (None / "" / omitted) on CT stack MUST fail closed to GV_uncalibrated
+    for missing_val in (None, "", "   "):
+        st = _make_dict_stack(4, manufacturer="Siemens", rescale_type="HU", modality="CT")
+        st[2]["Modality"] = missing_val
+        qc = inspect_dicom_geometry_and_calibration(st, max_spacing_rel_tol=0.01)
+        assert qc.intensity_unit == INTENSITY_UNIT_GV_UNCALIBRATED
+        assert qc.modality == "UNKNOWN"
+        assert qc.allows_misch_hu_classification is False
+        assert qc.requires_cbct_gv_disclaimer is True
+
+    st_del = _make_dict_stack(4, manufacturer="Siemens", rescale_type="HU", modality="CT")
+    del st_del[1]["Modality"]
+    qc_del = inspect_dicom_geometry_and_calibration(st_del, max_spacing_rel_tol=0.01)
+    assert qc_del.intensity_unit == INTENSITY_UNIT_GV_UNCALIBRATED
+    assert qc_del.modality == "UNKNOWN"
+    assert qc_del.allows_misch_hu_classification is False
+
+    # Partial missing Modality where another slice says CBCT stays CBCT + GV_uncalibrated
+    st_cbct = _make_dict_stack(4, manufacturer="Siemens", rescale_type="HU", modality="CBCT")
+    del st_cbct[1]["Modality"]
+    qc_cbct = inspect_dicom_geometry_and_calibration(st_cbct, max_spacing_rel_tol=0.01)
+    assert qc_cbct.modality == "CBCT"
+    assert qc_cbct.intensity_unit == INTENSITY_UNIT_GV_UNCALIBRATED
+
+    # Same fail-closed partial-missing Modality check in load_series
+    stack = _make_dataset_stack(4, pixel_spacing=(0.3, 0.25), dz=0.5, manufacturer="Siemens", rescale_type="HU", modality="CT")
+    arr = np.zeros((4, 6, 8), dtype=np.int16)
+    for k, ds in enumerate(stack):
+        if k == 2:
+            del ds["Modality"]
+        meta = FileMetaDataset()
+        meta.MediaStorageSOPClassUID = CTImageStorage
+        meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        ds.file_meta = meta
+        ds.Rows, ds.Columns = 6, 8
+        ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+        ds.BitsAllocated, ds.BitsStored, ds.HighBit, ds.PixelRepresentation = 16, 16, 15, 1
+        ds.PixelData = arr[k].tobytes()
+        write_dicom(tmp_path / f"pm_{k}.dcm", ds)
+    vol = load_series(tmp_path)
+    assert vol.provenance["calibration_provenance"]["intensity_unit"] == INTENSITY_UNIT_GV_UNCALIBRATED
+    assert vol.provenance["calibration_provenance"]["allows_misch_hu_classification"] is False
