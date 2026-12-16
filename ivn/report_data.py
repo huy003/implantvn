@@ -1887,21 +1887,60 @@ _KIN_PHI_COMPACT_TOKEN_RE = re.compile(
     r"birthdate|dateofbirth|benhnhan|hovaten|ngaysinh)",
     re.IGNORECASE,
 )
+_KIN_PHI_DIGIT_FLANKED_TOKEN_RE = re.compile(
+    r"(?:^|[\W_0-9])(?:dob|ssn|sdt|mrn|cccd|cmnd|bn)(?=$|[\W_0-9])",
+    re.IGNORECASE,
+)
 _KIN_PHI_DIGIT_RUN_SEP_RE = re.compile(r"(?<!\d)\d(?:[\s_.:;|-]?\d){8,}(?!\d)")
 _KIN_F06_EMBEDDED_RE = re.compile(
     r"(?:"
     r"hounsfield|misch|lekholm|zarb|bone[\s_.-]*density|gr[ae]y[\s_.-]*val(?:ue)?s?"
+    r"|mat[\s_.:-]*do(?:[\s_.:-]*xuong|[\s_.:-]*\d+)"
     r"|density[\s_.-]*\d+|\d+[\s_.-]*density|(?:^|[\W_])density(?=$|[\W_])"
     r"|h[\s_.-]*u[\s_.-]*\d+|\d+[\s_.-]*h[\s_.-]*u(?![^\W\d_])"
     r"|g[\s_.-]*v[\s_.-]*\d+|\d+[\s_.-]*g[\s_.-]*v(?![^\W\d_])"
     r"|(?<![^\W\d_])h[\s_.-]+u\.?(?![^\W\d_])"
     r"|(?<![^\W\d_])g[\s_.-]+v\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])(?:hu|gv)(?:[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score))?(?![^\W\d_])"
-    r"|(?:^|[\W_])d[\s_.-]*[1-5](?![A-Za-z0-9])"
-    r"|(?<![Ii])d[\s_.-]*[1-5](?=$|[\W_])"
+    r"|(?:hu|gv)[\s_.:-]+(?:cal(?:ibrated)?|val(?:ue)?s?|unit|mean|min|max|std|median|raw|density|bone|scale|map|score)"
+    r"|(?<![^\W\d_])(?:hu|gv)(?![^\W\d_])"
     r")",
     re.IGNORECASE,
 )
+_KIN_F06_UPPER_UNIT_RE = re.compile(r"(?:HU|GV)(?=[_.\-:=]|$|\d)")
+_KIN_F06_COMPACT_RE = re.compile(r"matdoxuong", re.IGNORECASE)
+_KIN_F06_D_DELIMITED_RE = re.compile(r"(?:^|[\W_])d[\s_./-]*[1-5](?![A-Za-z0-9])", re.IGNORECASE)
+_KIN_F06_D_MIXED_CASE_RE = re.compile(r"(?<=[A-Z])d[\s_.-]*[1-5](?=$|[\W_])")
+_KIN_F06_D_ATTACHED_RE = re.compile(r"([A-Za-z]+)([Dd][1-5])(?=$|[\W_])")
+_KIN_CLEAN_D_WORDS = frozenset({
+    "id", "uid", "fid", "cid", "mid", "pid", "rid", "sid", "tid", "bid", "oid", "vid", "wid",
+    "cad", "quad", "mand", "grid", "mod", "std", "med", "rad", "end", "bed", "rod", "pod",
+    "pad", "lid", "head", "band", "hand", "land", "load", "lead", "read", "seed", "feed",
+    "guided", "drilled", "planned", "verified", "aligned", "merged", "closed", "fixed",
+    "fitted", "loaded", "saved", "milled", "printed", "seated", "placed", "scanned",
+    "trimmed", "cropped", "clipped", "rotated", "shifted", "scaled", "indexed", "ordered",
+    "sorted", "paired", "linked", "mapped", "locked", "signed", "staged", "tested",
+    "checked", "audited", "blocked", "passed", "failed", "nested", "seeded", "marked",
+})
+
+
+def _kin_has_embedded_d_class(text: str) -> bool:
+    """Detect Misch D1-D5 class markers while avoiding false positives on clean dental IDs."""
+    if _KIN_F06_D_DELIMITED_RE.search(text) or _KIN_F06_D_MIXED_CASE_RE.search(text):
+        return True
+    for m in _KIN_F06_D_ATTACHED_RE.finditer(text):
+        word_with_d = (m.group(1) + "d").lower()
+        if word_with_d in _KIN_CLEAN_D_WORDS or any(
+            word_with_d.endswith(sfx)
+            for sfx in (
+                "guided", "drilled", "planned", "verified", "aligned", "merged",
+                "closed", "fixed", "fitted", "loaded", "milled", "printed", "seated",
+                "placed", "scanned", "indexed", "checked", "audited",
+                "_id", "quad", "mand", "grid", "cad",
+            )
+        ):
+            continue
+        return True
+    return False
 # Character-class path regexes avoid triggering portability static path scanners.
 _KIN_PHI_USER_PATH_RE = re.compile(
     r"(?:"
@@ -1980,11 +2019,12 @@ def _kin_phi_kind(text: str) -> Optional[str]:
     cleaned = cleaned.translate(_KIN_PHI_DASH_MAP)
     folded = unicodedata.normalize("NFD", cleaned).replace("đ", "d").replace("Đ", "D")
     folded = "".join(ch for ch in folded if unicodedata.category(ch) != "Mn")
-    compact_folded = re.sub(r"[\s_.-]+", "", folded)
+    compact_folded = re.sub(r"[\s_.:;|-]+", "", folded)
     if (
         _KIN_PHI_PATIENT_MARKER_RE.search(folded)
         or _KIN_PHI_DICOM_PATIENT_TOKEN_RE.search(folded)
         or _KIN_PHI_COMPACT_TOKEN_RE.search(compact_folded)
+        or _KIN_PHI_DIGIT_FLANKED_TOKEN_RE.search(folded)
     ):
         return "nhãn định danh bệnh nhân"
     if _KIN_PHI_USER_PATH_RE.search(cleaned):
@@ -2077,7 +2117,16 @@ def _extract_plain_str_strict(value: Any, *, field: str) -> str:
         norm_cand = unicodedata.normalize("NFKC", cand)
         norm_cand = "".join(ch for ch in norm_cand if unicodedata.category(ch) != "Cf")
         norm_cand_dashed = norm_cand.translate(_KIN_PHI_DASH_MAP)
-        if _KIN_F06_EMBEDDED_RE.search(norm_cand_dashed):
+        folded_f06 = unicodedata.normalize("NFD", norm_cand_dashed).replace("đ", "d").replace("Đ", "D")
+        folded_f06 = "".join(ch for ch in folded_f06 if unicodedata.category(ch) != "Mn")
+        compact_f06 = re.sub(r"[\s_.:;|-]+", "", folded_f06)
+        if (
+            _KIN_F06_EMBEDDED_RE.search(norm_cand_dashed)
+            or _KIN_F06_EMBEDDED_RE.search(folded_f06)
+            or _KIN_F06_UPPER_UNIT_RE.search(norm_cand_dashed)
+            or _KIN_F06_COMPACT_RE.search(compact_f06)
+            or _kin_has_embedded_d_class(norm_cand_dashed)
+        ):
             raise BoneQualityError(
                 f"Từ chối trường '{field}': phát hiện chỉ số mật độ định lượng bị cấm (F06); không lặp lại giá trị"
             ) from None

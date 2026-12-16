@@ -1277,7 +1277,7 @@ def _validate_pin_runtime(pin: object, idx: int) -> Tuple[str, np.ndarray, np.nd
     return pid, entry, axis, diam / 2.0, length
 
 
-def _validate_implant_runtime(plan: object, idx: int) -> Tuple[str, np.ndarray, np.ndarray, float]:
+def _validate_implant_runtime(plan: object, idx: int) -> Tuple[str, np.ndarray, np.ndarray, float, float]:
     if not isinstance(plan, ImplantPlan):
         raise GuideError(f"implants[{idx}]: phải là ImplantPlan")
     plat = np.asarray(_vec3_finite(plan.platform_lps, f"implants[{idx}].platform_lps"), dtype=np.float64)
@@ -1288,15 +1288,14 @@ def _validate_implant_runtime(plan: object, idx: int) -> Tuple[str, np.ndarray, 
     axis = axis_raw / norm
     diam = _num(plan.diameter_mm, f"implants[{idx}].diameter_mm", positive=True)
     length = _num(plan.length_mm, f"implants[{idx}].length_mm", positive=True)
-    d_vec = length * axis
-    if not np.all(np.isfinite(plat + d_vec)):
+    if not np.all(np.isfinite(plat + length * axis)):
         raise GuideError(f"implants[{idx}]: apex_lps không hữu hạn")
-    return f"implant_{idx}", plat, d_vec, diam / 2.0
+    return f"implant_{idx}", plat, axis, length, diam / 2.0
 
 
 def _validate_sleeve_runtime(
     placement: object, idx: int
-) -> Tuple[str, Tuple[Tuple[np.ndarray, np.ndarray, float], ...]]:
+) -> Tuple[str, Tuple[Tuple[np.ndarray, np.ndarray, float, float], ...]]:
     if not isinstance(placement, SleevePlacement):
         raise GuideError(f"sleeves[{idx}]: phải là SleevePlacement")
     spec = placement.sleeve
@@ -1319,7 +1318,7 @@ def _validate_sleeve_runtime(
     body_vec = h * up
     if float(np.linalg.norm((top - bottom) - body_vec)) > 1e-4 * max(1.0, h):
         raise GuideError(f"sleeves[{idx}]: hình học bottom/top không nhất quán với axis_lps và height_mm")
-    pieces: List[Tuple[np.ndarray, np.ndarray, float]] = [(bottom, body_vec, do / 2.0)]
+    pieces: List[Tuple[np.ndarray, np.ndarray, float, float]] = [(bottom, up, h, do / 2.0)]
     if spec.lip is not None:
         if not isinstance(spec.lip, LipSpec):
             raise GuideError(f"sleeves[{idx}].lip: phải là LipSpec")
@@ -1330,7 +1329,7 @@ def _validate_sleeve_runtime(
         lip_vec = lip_h * up
         if float(np.linalg.norm((ref - top) - lip_vec)) > 1e-4 * max(1.0, lip_h):
             raise GuideError(f"sleeves[{idx}]: hình học lip không nhất quán")
-        pieces.append((top, lip_vec, lip_d / 2.0))
+        pieces.append((top, up, lip_h, lip_d / 2.0))
     return f"sleeve_{idx}", tuple(pieces)
 
 
@@ -1683,10 +1682,10 @@ def evaluate_fixation_pin_clearances(
 
     items: List[FixationPinClearanceItem] = []
 
-    # 1. Pin ↔ Implant
+    # 1. Pin ↔ Implant (exact Fraction dispatch preserves displacement at extreme coordinates)
     for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
-        for imp_id, imp_plat, imp_vec, imp_rad in parsed_implants:
-            center_d = _seg_seg_dist_polyseg(p_entry, p_axis, p_len, imp_plat, imp_plat + imp_vec)
+        for imp_id, imp_plat, imp_axis, imp_len, imp_rad in parsed_implants:
+            center_d = _seg_seg_dist_endpoints(p_entry, p_axis, p_len, imp_plat, imp_axis, imp_len)
             clr = center_d - p_rad - imp_rad
             items.append(_classify_clearance(pid, "implant", imp_id, center_d, clr, thr_imp))
 
@@ -1704,8 +1703,8 @@ def evaluate_fixation_pin_clearances(
         for sl_id, pieces in parsed_sleeves:
             best_clr = math.inf
             best_center = math.inf
-            for origin, seg_vec, seg_rad in pieces:
-                c_dist = _seg_seg_dist_polyseg(p_entry, p_axis, p_len, origin, origin + seg_vec)
+            for origin, seg_axis, seg_len, seg_rad in pieces:
+                c_dist = _seg_seg_dist_endpoints(p_entry, p_axis, p_len, origin, seg_axis, seg_len)
                 clr = c_dist - p_rad - seg_rad
                 if clr < best_clr:
                     best_clr = clr
@@ -1843,7 +1842,7 @@ def evaluate_fixation_pin_clearances(
         passed=passed,
         overall_status=overall,
         violations=violations,
-        min_pin_to_root_clearance_mm=None if thr_root is None else float(thr_root),
+        min_pin_to_root_clearance_mm=None if (thr_root is None or not parsed_roots) else float(thr_root),
         min_root_clearance_mm=_min_kind("root"),
         root_target_manifest=root_manifest,
     )

@@ -69,6 +69,7 @@ from ivn.geom.dicom_io import (
 from ivn.guide import (
     FixationPinSpec,
     GuideError,
+    ImplantPlan,
     evaluate_fixation_pin_clearances,
 )
 from ivn.report_data import build_guided_kinematics_report_block
@@ -520,6 +521,20 @@ def test_p1_08_conflicting_root_size_or_coordinate_representation_rejected() -> 
         ("D__2", ("D__2",), BoneQualityError),
         ("D - 2", ("D - 2",), BoneQualityError),
         ("BONE_DENSITY_850", ("BONE_DENSITY_850", "850"), BoneQualityError),
+        # R2 P1-1: Vietnamese F06, non-numeric embedded HU/GV, digit-flanked PHI, colon-split PHI
+        ("mật độ xương", ("mật độ xương", "xương"), BoneQualityError),
+        ("mat_do_xuong", ("mat_do_xuong",), BoneQualityError),
+        ("SITEHU_CAL", ("SITEHU_CAL",), BoneQualityError),
+        ("SITEHU_MEAN", ("SITEHU_MEAN",), BoneQualityError),
+        ("SITEGV_RAW", ("SITEGV_RAW",), BoneQualityError),
+        ("SITEhu_cal", ("SITEhu_cal",), BoneQualityError),
+        ("D1", ("D1",), BoneQualityError),
+        ("D5", ("D5",), BoneQualityError),
+        ("D/2", ("D/2",), ValueError),
+        ("01DOB2000", ("01DOB2000", "2000"), ValueError),
+        ("123SSN4567", ("123SSN4567",), ValueError),
+        ("091SDT2345", ("091SDT2345",), ValueError),
+        ("SITE-Pa:tientName-SYN", ("Pa:tientName", "SYN"), ValueError),
     ],
 )
 def test_p1_10_and_p2_09_phi_and_embedded_f06_blocked_zero_echo(
@@ -547,7 +562,22 @@ def test_p1_10_bidi_control_rejected_and_clean_vietnamese_ids_preserved() -> Non
     assert "SECRET" not in str(exc_bidi.value)
 
     # Clean technical & Vietnamese IDs must still pass both report and checklist!
-    for clean_id in ("IMP-46", "REAL_LOWER-FDI46", "REAL_UPPER-FDI14", "Vị trí 46", "huấn_luyện"):
+    for clean_id in (
+        "IMP-46",
+        "REAL_LOWER-FDI46",
+        "REAL_UPPER-FDI14",
+        "Vị trí 46",
+        "huấn_luyện",
+        "huấn_luyện_mô_hình",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "mand_1",
+        "GUIDED2",
+        "QUAD_1",
+        "ID_1",
+        "CAD_2",
+        "SITE_ID_4",
+    ):
         kin = verify_guided_stack_kinematics(**_base_drill_kwargs(implant_id=clean_id))
         block = build_guided_kinematics_report_block([kin])
         chk = guided_kinematics_preop_checklist([kin])
@@ -898,6 +928,97 @@ def test_p3_03_summary_rejects_oversized_step_workload_matching_evaluator() -> N
     # Replacing only step_mm with 0.000375 in the original result MUST fail summary validation!
     with pytest.raises(PlacementEditError):
         implant_bone_envelope_summary(replace(env_ok, step_mm=0.000375))
+
+
+# =============================================================================
+# V2-104 R2 · AUDIT-V2104 Closure Tests (P2-1, P2-2, P3-1)
+# =============================================================================
+
+
+def test_r2_p2_1_pin_to_implant_exact_fraction_at_extreme_coordinates() -> None:
+    # Exact AUDIT-V2104 P2-1 repro: Implant at x = 2**57, length 10, Ø4 + Pin crossing at (2**57 + 7.5, 0, 0).
+    x0 = float(2**57)
+    imp = ImplantPlan(
+        implant_kind="standard",
+        diameter_mm=4.0,
+        length_mm=10.0,
+        platform_lps=(x0, 0.0, 0.0),
+        axis_lps=(1.0, 0.0, 0.0),
+        graft_type="none",
+    )
+    pin = FixationPinSpec("P1", (x0, -10.0, 0.0), (0.6, 0.8, 0.0), diameter_mm=2.0, length_mm=25.0)
+    rep = evaluate_fixation_pin_clearances(
+        [pin],
+        implants=[imp],
+        min_pin_to_implant_mm=2.0,
+        min_pin_to_pin_mm=3.0,
+        min_pin_to_canal_mm=2.0,
+        min_pin_to_sleeve_mm=1.5,
+    )
+    assert rep.overall_status == "COLLISION"
+    assert rep.min_implant_clearance_mm == pytest.approx(-3.0, abs=1e-9)
+    diag = fixation_pin_diagnostics(rep)
+    assert diag["overall_status"] == "COLLISION"
+    assert diag["min_clearances_mm"]["implant"] == pytest.approx(-3.0, abs=1e-9)
+
+
+def test_r2_p2_2_stripping_manifest_and_all_root_rows_while_keeping_threshold_rejected() -> None:
+    # Exact AUDIT-V2104 P2-2 repro: strip root_target_manifest=() AND all root rows while leaving
+    # min_pin_to_root_clearance_mm=1.0 -> MUST fail closed!
+    pin1 = FixationPinSpec("PIN-1", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), diameter_mm=2.0, length_mm=10.0)
+    pin2 = FixationPinSpec("PIN-2", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), diameter_mm=2.0, length_mm=10.0)
+    root = {"root_id": "ROOT-1", "points_lps": [[10.0, 0.0, 0.0], [10.0, 0.0, 10.0]], "radius_mm": 1.0}
+    rep = evaluate_fixation_pin_clearances(
+        [pin1, pin2],
+        root_targets=[root],
+        min_pin_to_implant_mm=2.0,
+        min_pin_to_pin_mm=1.0,
+        min_pin_to_canal_mm=2.0,
+        min_pin_to_sleeve_mm=1.5,
+        min_pin_to_root_clearance_mm=1.0,
+    )
+    non_root_items = tuple(it for it in rep.items if it.target_kind != "root")
+    forged_stripped = replace(
+        rep,
+        items=non_root_items,
+        root_target_manifest=(),
+        min_root_clearance_mm=None,
+        overall_status="PASS",
+        passed=True,
+        has_collision=False,
+        violations=(),
+    )
+    assert forged_stripped.min_pin_to_root_clearance_mm == pytest.approx(1.0)
+    with pytest.raises(GuidePipelineError):
+        fixation_pin_diagnostics(forged_stripped)
+
+
+def test_r2_p3_1_none_sector_saturation_cannot_bypass_partial_erasure() -> None:
+    # Exact AUDIT-V2104 P3-1 repro: P1-05 partial saturation (560/576) with sec.probe_saturated_rays=None
+    # and top-level probe_saturated_rays tampered to 432 -> MUST fail closed!
+    mask = np.ones((100, 65, 65), dtype=bool)
+    mask[:, 32, 49] = False
+    aff = np.diag([0.125, 0.125, 0.125, 1.0])
+    env = evaluate_peri_implant_bone_envelope(
+        _se3(np.eye(3), (4.03125, 4.05, 1.0)),
+        bone_mask=mask,
+        bone_affine=aff,
+        diameter_mm=4.0,
+        apical_diameter_mm=4.0,
+        length_mm=8.0,
+        min_wall_thickness_mm=1.0,
+        max_probe_mm=1.5,
+        n_angles=36,
+        n_depths=16,
+        step_mm=0.25,
+        mask_certified=True,
+    )
+    assert env.probe_saturated_rays == 560
+    none_sectors = tuple(replace(s, probe_saturated_rays=None) for s in env.sectors)
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(replace(env, probe_saturated_rays=432, sectors=none_sectors))
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(replace(env, sectors=none_sectors))
 
 
 # =============================================================================

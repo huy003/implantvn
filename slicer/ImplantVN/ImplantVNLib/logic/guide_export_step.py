@@ -1133,6 +1133,8 @@ def fixation_pin_diagnostics(report: FixationPinClearanceReport) -> dict[str, An
     diag_items = []
     if parsed_roots_diag and thresholds_mm["min_pin_to_root_clearance_mm"] is None:
         raise GuidePipelineError("report có root_target_manifest nhưng thiếu min_pin_to_root_clearance_mm")
+    if not parsed_roots_diag and thresholds_mm["min_pin_to_root_clearance_mm"] is not None:
+        raise GuidePipelineError("report có min_pin_to_root_clearance_mm nhưng root_target_manifest rỗng")
     for idx, it in enumerate(report.items):
         if type(it) is not FixationPinClearanceItem:
             raise GuidePipelineError(f"report.items[{idx}] phải là đúng kiểu FixationPinClearanceItem")
