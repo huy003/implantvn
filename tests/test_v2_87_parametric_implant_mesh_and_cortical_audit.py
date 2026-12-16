@@ -21,6 +21,7 @@ import json
 import math
 import os
 import sys
+from collections import UserList, deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1351,3 +1352,294 @@ def test_real_lower_and_real_upper_mesh_and_bone_envelope_smoke(case_key: str):
     raw = json.dumps(summary, allow_nan=False)
     assert ("/" + "Users/") not in raw
     assert case_key not in raw
+
+
+# ===========================================================================
+# Part 5: AUDIT-V287 R2 Regression Tests (P1-1, P2-1..3, P3-1..2)
+# ===========================================================================
+
+
+def test_r2_p1_1_summary_rejects_all_forged_contradictory_envelopes():
+    mask, affine = _make_slab_mask(x_bounds=(-4.0, 4.0), y_bounds=(-12.0, 12.0), z_bounds=(-3.0, 14.0))
+    env_pass = evaluate_peri_implant_bone_envelope(
+        np.eye(4),
+        diameter_mm=4.0,
+        apical_diameter_mm=4.0,
+        length_mm=10.0,
+        bone_mask=mask,
+        bone_affine=affine,
+        min_wall_thickness_mm=1.5,
+        max_probe_mm=6.0,
+        mask_certified=True,
+    )
+    assert env_pass.status == "PASS"
+
+    # (a) Subclass of PeriImplantBoneEnvelope rejected (exact type check)
+    class _ForgedEnvelope(PeriImplantBoneEnvelope):
+        pass
+
+    forged_sub = _ForgedEnvelope(**{f.name: getattr(env_pass, f.name) for f in dataclasses.fields(env_pass)})
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(forged_sub)
+
+    # (b) Forged sector FOV truncation while top-level claims PASS
+    trunc_sec = dataclasses.replace(
+        env_pass.sectors[0],
+        valid_ray_count=0,
+        fov_truncated_rays=env_pass.sectors[0].ray_count,
+        min_wall_mm=None,
+        mean_wall_mm=None,
+        dehiscence_fraction=None,
+        fenestration_fraction=None,
+        dehiscence_fenestration_fraction=None,
+        below_min_wall_fraction=None,
+    )
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(dataclasses.replace(env_pass, sectors=(trunc_sec,) + env_pass.sectors[1:]))
+
+    # (c) Forged sector dehiscence / below-threshold wall while top-level claims PASS
+    deh_sec = dataclasses.replace(
+        env_pass.sectors[0],
+        min_wall_mm=0.0,
+        dehiscence_fraction=1.0,
+        fenestration_fraction=0.0,
+        dehiscence_fenestration_fraction=1.0,
+        below_min_wall_fraction=1.0,
+    )
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(dataclasses.replace(env_pass, sectors=(deh_sec,) + env_pass.sectors[1:]))
+
+    thin_sec = dataclasses.replace(
+        env_pass.sectors[0],
+        min_wall_mm=0.5,
+        below_min_wall_fraction=0.5,
+    )
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(dataclasses.replace(env_pass, sectors=(thin_sec,) + env_pass.sectors[1:]))
+
+    # (d) Non-empty unknown_reasons with status="PASS"
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(
+            dataclasses.replace(env_pass, unknown_reasons=("mask_not_certified", "fov_truncated"))
+        )
+
+    # (e) Wall exceeding max_probe_mm
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(dataclasses.replace(env_pass, min_wall_mm=999.0, mean_wall_mm=999.0))
+
+    # (f) probe_saturated_rays + fov_truncated_rays > total_rays
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(
+            dataclasses.replace(
+                env_pass,
+                status="UNKNOWN",
+                fov_truncated=True,
+                fov_truncated_rays=10,
+                probe_saturated_rays=env_pass.total_rays,
+                unknown_reasons=("fov_truncated",),
+                min_wall_mm=None,
+                mean_wall_mm=None,
+                dehiscence_fraction=None,
+                fenestration_fraction=None,
+                dehiscence_fenestration_fraction=None,
+                below_min_wall_fraction=None,
+            )
+        )
+
+    # (g) dehiscence + fenestration != dehiscence_fenestration_fraction
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(
+            dataclasses.replace(
+                env_pass,
+                dehiscence_fraction=0.2,
+                fenestration_fraction=0.2,
+                dehiscence_fenestration_fraction=0.9,
+            )
+        )
+
+    # (h) status="FAIL" with passing measurements or None wall
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(dataclasses.replace(env_pass, status="FAIL"))
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(dataclasses.replace(env_pass, status="FAIL", min_wall_mm=None))
+
+    # (i) fov_truncated=True or bone_mask_empty=True with non-None top-level wall
+    with pytest.raises(PlacementEditError):
+        implant_bone_envelope_summary(
+            dataclasses.replace(
+                env_pass,
+                status="UNKNOWN",
+                bone_mask_empty=True,
+                unknown_reasons=("bone_mask_empty",),
+                min_wall_mm=5.0,
+            )
+        )
+
+    # (j) Valid non-divisible n_angles (5) still passes exact weighted sector cross-check
+    env_n5 = evaluate_peri_implant_bone_envelope(
+        np.eye(4),
+        diameter_mm=4.0,
+        apical_diameter_mm=4.0,
+        length_mm=10.0,
+        bone_mask=mask,
+        bone_affine=affine,
+        min_wall_thickness_mm=1.5,
+        max_probe_mm=6.0,
+        n_angles=5,
+        n_depths=3,
+        mask_certified=True,
+    )
+    summ_n5 = implant_bone_envelope_summary(env_n5)
+    assert summ_n5["status"] == "PASS" and summ_n5["total_rays"] == 15
+
+
+def test_r2_p2_1_recursive_bool_rejected_in_userlist_and_deque():
+    spec = ParametricImplantSpec(4.0, 3.2, 10.0, collar_height_mm=1.0, platform_diameter_mm=3.8)
+    mask, affine = _make_slab_mask()
+    base_kw: dict[str, Any] = dict(
+        diameter_mm=4.0,
+        apical_diameter_mm=3.5,
+        length_mm=10.0,
+        bone_mask=mask,
+        bone_affine=affine,
+        min_wall_thickness_mm=1.5,
+        max_probe_mm=6.0,
+    )
+
+    ul_bool = UserList([
+        UserList([True, 0.0, 0.0, 0.0]),
+        UserList([0.0, 1.0, 0.0, 0.0]),
+        UserList([0.0, 0.0, 1.0, 0.0]),
+        UserList([0.0, 0.0, 0.0, 1.0]),
+    ])
+    dq_npbool = deque([
+        deque([np.bool_(True), 0.0, 0.0, 0.0]),
+        deque([0.0, 1.0, 0.0, 0.0]),
+        deque([0.0, 0.0, 1.0, 0.0]),
+        deque([0.0, 0.0, 0.0, 1.0]),
+    ])
+    for bad_mat in (ul_bool, dq_npbool):
+        with pytest.raises(CatalogSelectError):
+            build_parametric_implant_mesh(spec, pose_lps=bad_mat, n_segments=24)
+        with pytest.raises(BoneAuditError):
+            evaluate_peri_implant_bone_envelope(bad_mat, **base_kw)
+        with pytest.raises(BoneAuditError):
+            evaluate_peri_implant_bone_envelope(np.eye(4), **{**base_kw, "bone_affine": bad_mat})
+
+    # Clean UserList / deque of pure floats still accepted
+    dq_clean = deque([
+        deque([1.0, 0.0, 0.0, 0.0]),
+        deque([0.0, 1.0, 0.0, 0.0]),
+        deque([0.0, 0.0, 1.0, 0.0]),
+        deque([0.0, 0.0, 0.0, 1.0]),
+    ])
+    mesh_ok = build_parametric_implant_mesh(spec, pose_lps=dq_clean, n_segments=24)
+    assert mesh_ok.euler_characteristic == 2
+
+
+def test_r2_p2_2_oom_caps_and_huge_int_overflow_fail_closed():
+    spec = ParametricImplantSpec(4.0, 3.2, 10.0)
+    for bad_seg in (513, 10**400):
+        with pytest.raises(CatalogSelectError):
+            build_parametric_implant_mesh(spec, n_segments=bad_seg)
+    with pytest.raises(CatalogSelectError):
+        ParametricImplantSpec(10**400, 3.0, 10.0)  # type: ignore[arg-type]
+
+    mask, affine = _make_slab_mask()
+    base_kw: dict[str, Any] = dict(
+        diameter_mm=4.0,
+        apical_diameter_mm=3.5,
+        length_mm=10.0,
+        bone_mask=mask,
+        bone_affine=affine,
+        min_wall_thickness_mm=1.5,
+        max_probe_mm=6.0,
+    )
+    for bad_ang in (721, 10**400):
+        with pytest.raises(BoneAuditError):
+            evaluate_peri_implant_bone_envelope(np.eye(4), **{**base_kw, "n_angles": bad_ang})
+    for bad_dep in (257, 10**400):
+        with pytest.raises(BoneAuditError):
+            evaluate_peri_implant_bone_envelope(np.eye(4), **{**base_kw, "n_depths": bad_dep})
+    with pytest.raises(BoneAuditError):
+        evaluate_peri_implant_bone_envelope(
+            np.eye(4), **{**base_kw, "max_probe_mm": 100.0, "step_mm": 0.001}
+        )
+    with pytest.raises(BoneAuditError):
+        evaluate_peri_implant_bone_envelope(
+            np.eye(4), **{**base_kw, "max_probe_mm": 1e300, "step_mm": 1e-300}
+        )
+
+
+def test_r2_p2_3_and_p3_2_sub_ulp_dome_and_infinite_analytical_volume_rejected():
+    # P2-3: sub-ULP dome where length - dome == length in float64
+    with pytest.raises(CatalogSelectError):
+        ParametricImplantSpec(
+            diameter_mm=4.0,
+            apical_diameter_mm=0.2,
+            length_mm=1.0,
+            collar_height_mm=1.0 - 2.0**-53,
+            platform_diameter_mm=4.0,
+            apical_dome_height_mm=0.4 * 2.0**-53,
+        )
+    with pytest.raises(CatalogSelectError):
+        ParametricImplantSpec(
+            diameter_mm=4.0,
+            apical_diameter_mm=3.0,
+            length_mm=1.0,
+            collar_height_mm=0.0,
+            apical_dome_height_mm=1e-18,
+        )
+    # P3-2: overflow in analytical_volume_mm3 rejected at spec construction
+    with pytest.raises(CatalogSelectError):
+        ParametricImplantSpec(1e150, 1e150, 1e150)
+
+
+def test_r2_p3_1_tiny_threshold_never_passes_with_nonzero_dehiscence():
+    # Construct a slab whose +X iso-0.5 boundary sits at x = 2.0 + 5e-10 mm (tiny positive wall < 1e-9).
+    mask, affine = _make_slab_mask(x_bounds=(-5.0, 2.0), y_bounds=(-12.0, 12.0), z_bounds=(-3.0, 14.0))
+    # Shift implant +X so surface x = 2.0 + 0.5 - 5e-10 = 2.5 - 5e-10 (exact wall = 5e-10 mm).
+    pose = np.eye(4, dtype=np.float64)
+    pose[0, 3] = 0.5 - 5e-10
+    env_tiny = evaluate_peri_implant_bone_envelope(
+        pose,
+        diameter_mm=4.0,
+        apical_diameter_mm=4.0,
+        length_mm=10.0,
+        bone_mask=mask,
+        bone_affine=affine,
+        min_wall_thickness_mm=1e-10,
+        max_probe_mm=6.0,
+        n_angles=24,
+        n_depths=5,
+        step_mm=0.25,
+        mask_certified=True,
+    )
+    # Wall is 5e-10 >= 1e-10 -> PASS MUST have dehiscence == 0.0 and below_min_wall == 0.0!
+    assert env_tiny.status == "PASS"
+    assert env_tiny.dehiscence_fraction == 0.0
+    assert env_tiny.fenestration_fraction == 0.0
+    assert env_tiny.below_min_wall_fraction == 0.0
+    assert implant_bone_envelope_summary(env_tiny)["status"] == "PASS"
+
+    # Now shift surface so wall = 5e-11 < min_wall_thickness_mm = 1e-10 -> MUST FAIL with dehiscence > 0!
+    pose_fail = np.eye(4, dtype=np.float64)
+    pose_fail[0, 3] = 0.5 - 5e-11
+    env_fail = evaluate_peri_implant_bone_envelope(
+        pose_fail,
+        diameter_mm=4.0,
+        apical_diameter_mm=4.0,
+        length_mm=10.0,
+        bone_mask=mask,
+        bone_affine=affine,
+        min_wall_thickness_mm=1e-10,
+        max_probe_mm=6.0,
+        n_angles=24,
+        n_depths=5,
+        step_mm=0.25,
+        mask_certified=True,
+    )
+    assert env_fail.status == "FAIL"
+    assert env_fail.dehiscence_fraction is not None and env_fail.dehiscence_fraction > 0.0
+    assert env_fail.below_min_wall_fraction is not None and env_fail.below_min_wall_fraction > 0.0
+    assert implant_bone_envelope_summary(env_fail)["status"] == "FAIL"

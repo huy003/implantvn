@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections.abc import Mapping
+from collections.abc import Iterable as AbcIterable, Mapping, Sequence as AbcSequence
 from dataclasses import dataclass, field
 from functools import cmp_to_key
 from typing import Any, Iterable, Optional, Tuple, Union
@@ -282,13 +282,16 @@ def catalog_subset_refs(matches: Iterable[SizeMatch], *, top_n: Optional[int] = 
 # V2-87 (BSP-M5): Parametric watertight implant surface mesh (CBCT_LPS, mm)
 # ---------------------------------------------------------------------------
 
+MIN_PARAMETRIC_SEGMENTS = 8
+MAX_PARAMETRIC_SEGMENTS = 512
+
 
 def _strict_real(value: Any, name: str, *, allow_zero: bool = False) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
         raise CatalogSelectError(f"{name}: phải là số thực hữu hạn, nhận {type(value).__name__}")
     try:
         v = float(value)
-    except OverflowError as exc:
+    except (OverflowError, ValueError) as exc:
         raise CatalogSelectError(f"{name}: số vượt phạm vi float") from exc
     if not math.isfinite(v):
         raise CatalogSelectError(f"{name}: phải là số hữu hạn, nhận {value!r}")
@@ -300,27 +303,44 @@ def _strict_real(value: Any, name: str, *, allow_zero: bool = False) -> float:
     return 0.0 if v == 0.0 else v
 
 
-def _strict_int_min(value: Any, name: str, *, minimum: int) -> int:
+def _strict_int_bounds(value: Any, name: str, *, minimum: int, maximum: int) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise CatalogSelectError(f"{name}: phải là số nguyên >= {minimum}, nhận {type(value).__name__}")
+        raise CatalogSelectError(
+            f"{name}: phải là số nguyên trong [{minimum}, {maximum}], nhận {type(value).__name__}"
+        )
     iv = int(value)
-    if iv < minimum:
-        raise CatalogSelectError(f"{name}: phải >= {minimum}, nhận {iv}")
+    if iv < minimum or iv > maximum:
+        raise CatalogSelectError(f"{name}: phải nằm trong [{minimum}, {maximum}], nhận {iv}")
     return iv
 
 
-def _reject_bool_elements(obj: Any, name: str) -> None:
-    if isinstance(obj, (bool, np.bool_, str, bytes)):
+def _sanitize_matrix_input(obj: Any, name: str, *, _depth: int = 0) -> Any:
+    if _depth > 4:
+        raise CatalogSelectError(f"{name}: độ sâu lồng nhau vượt giới hạn ma trận 4x4")
+    if isinstance(obj, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
         raise CatalogSelectError(f"{name}: không chấp nhận kiểu {type(obj).__name__}")
     if isinstance(obj, np.ndarray):
         if obj.dtype == np.dtype(bool) or np.iscomplexobj(obj) or obj.dtype.kind not in "fiu":
             raise CatalogSelectError(f"{name}: mảng phải có dtype số thực, nhận {obj.dtype}")
-        return
+        return obj
     if np.iscomplexobj(obj):
         raise CatalogSelectError(f"{name}: không chấp nhận số phức")
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            _reject_bool_elements(item, name)
+    if isinstance(obj, numbers.Real):
+        try:
+            fv = float(obj)
+        except (OverflowError, ValueError) as exc:
+            raise CatalogSelectError(f"{name}: phần tử vượt phạm vi float") from exc
+        if not math.isfinite(fv):
+            raise CatalogSelectError(f"{name}: phần tử phải hữu hạn")
+        return fv
+    if isinstance(obj, (AbcSequence, AbcIterable)):
+        items: list[Any] = []
+        for idx, item in enumerate(obj):
+            if idx >= 16:
+                raise CatalogSelectError(f"{name}: kích thước vượt quá ma trận 4x4")
+            items.append(_sanitize_matrix_input(item, name, _depth=_depth + 1))
+        return items
+    return obj
 
 
 def _validate_pose_lps(pose_lps: Any, name: str = "pose_lps") -> np.ndarray:
@@ -328,14 +348,17 @@ def _validate_pose_lps(pose_lps: Any, name: str = "pose_lps") -> np.ndarray:
         out = np.eye(4, dtype=np.float64)
         out.setflags(write=False)
         return out
-    _reject_bool_elements(pose_lps, name)
+    cleaned = _sanitize_matrix_input(pose_lps, name)
     try:
-        raw = np.asarray(pose_lps)
-    except (TypeError, ValueError) as exc:
+        raw = np.asarray(cleaned)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise CatalogSelectError(f"{name}: không chuyển được thành mảng 4x4") from exc
     if raw.dtype == np.dtype(bool) or np.iscomplexobj(raw) or raw.dtype.kind not in "fiu":
         raise CatalogSelectError(f"{name}: mảng phải có dtype số thực, nhận {raw.dtype}")
-    arr = np.array(raw, dtype=np.float64, copy=True)
+    try:
+        arr = np.array(raw, dtype=np.float64, copy=True)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CatalogSelectError(f"{name}: không chuyển được sang float64") from exc
     if arr.shape != (4, 4) or not np.all(np.isfinite(arr)):
         raise CatalogSelectError(f"{name}: phải là ma trận 4x4 hữu hạn")
     try:
@@ -344,6 +367,13 @@ def _validate_pose_lps(pose_lps: Any, name: str = "pose_lps") -> np.ndarray:
         raise CatalogSelectError(f"{name}: không phải biến đổi cứng thuận tay phải SE(3): {exc}") from exc
     arr.setflags(write=False)
     return arr
+
+
+def _analytical_volume(rp: float, rb: float, ra: float, hc: float, hb: float, hd: float) -> float:
+    v_collar = (math.pi * hc / 3.0) * (rp * rp + rp * rb + rb * rb) if hc > 0.0 else 0.0
+    v_body = (math.pi * hb / 3.0) * (rb * rb + rb * ra + ra * ra)
+    v_dome = (2.0 / 3.0) * math.pi * (ra * ra) * hd if hd > 0.0 else 0.0
+    return float(v_collar + v_body + v_dome)
 
 
 def _validate_optional_ref(value: Any, name: str = "catalog_ref") -> Optional[str]:
@@ -402,13 +432,24 @@ class ParametricImplantSpec:
             raise CatalogSelectError(
                 f"collar_height_mm ({collar}) phải nhỏ hơn length_mm ({length})"
             )
-        if collar + dome >= length:
+        z_dome = length - dome
+        body_h = z_dome - collar
+        if collar + dome >= length or not (math.isfinite(body_h) and body_h > 0.0):
             raise CatalogSelectError(
                 f"collar_height_mm + apical_dome_height_mm ({collar + dome}) phải < length_mm ({length})"
+            )
+        if dome > 0.0 and not (collar < z_dome < length):
+            raise CatalogSelectError(
+                "apical_dome_height_mm suy biến theo độ chính xác float64 (length_mm - dome không nằm trong (collar, length))"
             )
         if collar == 0.0 and plat != d:
             raise CatalogSelectError(
                 "collar_height_mm phải > 0 khi platform_diameter_mm khác diameter_mm"
+            )
+        vol = _analytical_volume(0.5 * plat, 0.5 * d, 0.5 * da, collar, body_h, dome)
+        if not math.isfinite(vol) or vol <= 0.0:
+            raise CatalogSelectError(
+                "Thể tích giải tích implant tràn phạm vi số thực hữu hạn hoặc không dương"
             )
 
         object.__setattr__(self, "diameter_mm", d)
@@ -422,7 +463,7 @@ class ParametricImplantSpec:
     @property
     def body_height_mm(self) -> float:
         dome = 0.0 if self.apical_dome_height_mm is None else float(self.apical_dome_height_mm)
-        return float(self.length_mm - self.collar_height_mm - dome)
+        return float((self.length_mm - dome) - self.collar_height_mm)
 
     @property
     def analytical_volume_mm3(self) -> float:
@@ -432,11 +473,7 @@ class ParametricImplantSpec:
         ra = 0.5 * float(self.apical_diameter_mm)
         hc = float(self.collar_height_mm)
         hd = 0.0 if self.apical_dome_height_mm is None else float(self.apical_dome_height_mm)
-        hb = self.body_height_mm
-        v_collar = (math.pi * hc / 3.0) * (rp * rp + rp * rb + rb * rb) if hc > 0.0 else 0.0
-        v_body = (math.pi * hb / 3.0) * (rb * rb + rb * ra + ra * ra)
-        v_dome = (2.0 / 3.0) * math.pi * (ra * ra) * hd if hd > 0.0 else 0.0
-        return float(v_collar + v_body + v_dome)
+        return _analytical_volume(rp, rb, ra, hc, self.body_height_mm, hd)
 
     def radius_at_depth(self, z_mm: float) -> float:
         """Bán kính ngoài giải tích (mm) tại độ sâu ``z_mm`` trong ``[0, length_mm]``."""
@@ -450,10 +487,10 @@ class ParametricImplantSpec:
         hd = 0.0 if self.apical_dome_height_mm is None else float(self.apical_dome_height_mm)
         z_dome = self.length_mm - hd
         if hc > 0.0 and z <= hc:
-            t = z / hc
+            t = min(1.0, max(0.0, z / hc))
             return float(rp + (rb - rp) * t)
         if z <= z_dome or hd == 0.0:
-            t = (z - hc) / self.body_height_mm
+            t = min(1.0, max(0.0, (z - hc) / self.body_height_mm))
             return float(rb + (ra - rb) * t)
         u = min(1.0, max(0.0, (z - z_dome) / hd))
         return float(ra * math.sqrt(max(0.0, 1.0 - u * u)))
@@ -587,7 +624,12 @@ def build_parametric_implant_mesh(
     """
     spec = ParametricImplantSpec.from_entry(spec_or_entry)
     pose = _validate_pose_lps(pose_lps, name="pose_lps")
-    n_seg = _strict_int_min(n_segments, "n_segments", minimum=8)
+    n_seg = _strict_int_bounds(
+        n_segments,
+        "n_segments",
+        minimum=MIN_PARAMETRIC_SEGMENTS,
+        maximum=MAX_PARAMETRIC_SEGMENTS,
+    )
 
     rp = 0.5 * float(spec.platform_diameter_mm if spec.platform_diameter_mm is not None else spec.diameter_mm)
     rb = 0.5 * float(spec.diameter_mm)
@@ -612,6 +654,11 @@ def build_parametric_implant_mesh(
             z_ring = z_dome_start + hd * math.sin(phi)
             r_ring = ra * math.cos(phi)
             profile.append((z_ring, r_ring))
+    for k_ring in range(len(profile) - 1):
+        if not (profile[k_ring][0] < profile[k_ring + 1][0]):
+            raise CatalogSelectError("Các vòng tiết diện trục bị trùng z do suy biến độ chính xác float64")
+    if hd > 0.0 and not (profile[-1][0] < length):
+        raise CatalogSelectError("Vòng vòm chóp trùng đỉnh length_mm do suy biến độ chính xác float64")
 
     angles = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False, dtype=np.float64)
     cos_a = np.cos(angles)

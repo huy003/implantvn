@@ -6,7 +6,7 @@ dentistry-implant-planner 4934dc0 (MIT, © 2026 Gustavo Formento),
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable as AbcIterable, Mapping, Sequence as AbcSequence
 from dataclasses import dataclass
 import math
 from numbers import Real
@@ -245,6 +245,11 @@ ENVELOPE_UNKNOWN_REASONS: frozenset[str] = frozenset({
     "fov_truncated",
     "bone_mask_empty",
 })
+MIN_ENVELOPE_ANGLES = 4
+MAX_ENVELOPE_ANGLES = 720
+MIN_ENVELOPE_DEPTHS = 1
+MAX_ENVELOPE_DEPTHS = 256
+MAX_ENVELOPE_PROBE_STEPS = 10_000
 _EXPOSED_WALL_EPS_MM = 1e-9
 
 
@@ -253,7 +258,7 @@ def _strict_audit_real(value: Any, name: str, *, allow_zero: bool = False) -> fl
         raise BoneAuditError(f"{name} must be a finite real number, got {type(value).__name__}")
     try:
         v = float(value)
-    except OverflowError as exc:
+    except (OverflowError, ValueError) as exc:
         raise BoneAuditError(f"{name} overflows float") from exc
     if not math.isfinite(v):
         raise BoneAuditError(f"{name} must be finite, got {value!r}")
@@ -265,40 +270,60 @@ def _strict_audit_real(value: Any, name: str, *, allow_zero: bool = False) -> fl
     return 0.0 if v == 0.0 else v
 
 
-def _strict_audit_int(value: Any, name: str, *, minimum: int) -> int:
+def _strict_audit_int(value: Any, name: str, *, minimum: int, maximum: int) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise BoneAuditError(f"{name} must be an integer >= {minimum}, got {type(value).__name__}")
+        raise BoneAuditError(
+            f"{name} must be an integer in [{minimum}, {maximum}], got {type(value).__name__}"
+        )
     iv = int(value)
-    if iv < minimum:
-        raise BoneAuditError(f"{name} must be >= {minimum}, got {iv}")
+    if iv < minimum or iv > maximum:
+        raise BoneAuditError(f"{name} must be in [{minimum}, {maximum}], got {iv}")
     return iv
 
 
-def _reject_bool_matrix_inputs(obj: Any, name: str) -> None:
-    if isinstance(obj, (bool, np.bool_, str, bytes)):
+def _sanitize_matrix_inputs(obj: Any, name: str, *, _depth: int = 0) -> Any:
+    if _depth > 4:
+        raise BoneAuditError(f"{name} exceeds maximum nesting depth for a 4x4 matrix")
+    if isinstance(obj, (bool, np.bool_, str, bytes, bytearray, Mapping, set, frozenset)):
         raise BoneAuditError(f"{name} cannot be {type(obj).__name__}")
     if isinstance(obj, np.ndarray):
         if obj.dtype == np.dtype(bool) or np.iscomplexobj(obj) or obj.dtype.kind not in "fiu":
             raise BoneAuditError(f"{name} must have a real numeric dtype, got {obj.dtype}")
-        return
+        return obj
     if np.iscomplexobj(obj):
         raise BoneAuditError(f"{name} cannot contain complex values")
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            _reject_bool_matrix_inputs(item, name)
+    if isinstance(obj, Real):
+        try:
+            fv = float(obj)
+        except (OverflowError, ValueError) as exc:
+            raise BoneAuditError(f"{name} element overflows float") from exc
+        if not math.isfinite(fv):
+            raise BoneAuditError(f"{name} element must be finite")
+        return fv
+    if isinstance(obj, (AbcSequence, AbcIterable)):
+        items: list[Any] = []
+        for idx, item in enumerate(obj):
+            if idx >= 16:
+                raise BoneAuditError(f"{name} length exceeds 4x4 matrix bounds")
+            items.append(_sanitize_matrix_inputs(item, name, _depth=_depth + 1))
+        return items
+    return obj
 
 
 def _validate_rigid_pose_lps(pose_lps: Any, name: str = "implant_pose_lps") -> np.ndarray:
     if pose_lps is None:
         raise BoneAuditError(f"{name} is required")
-    _reject_bool_matrix_inputs(pose_lps, name)
+    cleaned = _sanitize_matrix_inputs(pose_lps, name)
     try:
-        raw = np.asarray(pose_lps)
-    except (TypeError, ValueError) as exc:
+        raw = np.asarray(cleaned)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise BoneAuditError(f"{name} must be a 4x4 finite rigid matrix") from exc
     if raw.dtype == np.dtype(bool) or np.iscomplexobj(raw) or raw.dtype.kind not in "fiu":
         raise BoneAuditError(f"{name} must have a real numeric dtype, got {raw.dtype}")
-    arr = np.array(raw, dtype=np.float64, copy=True)
+    try:
+        arr = np.array(raw, dtype=np.float64, copy=True)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BoneAuditError(f"{name} must be convertible to finite float64") from exc
     if arr.shape != (4, 4) or not np.all(np.isfinite(arr)):
         raise BoneAuditError(f"{name} must be a 4x4 finite rigid matrix")
     try:
@@ -311,10 +336,10 @@ def _validate_rigid_pose_lps(pose_lps: Any, name: str = "implant_pose_lps") -> n
 def _validate_bone_mask_and_affine(bone_mask: Any, bone_affine: Any) -> tuple[np.ndarray, np.ndarray]:
     if bone_affine is None:
         raise BoneAuditError("bone_affine is required")
-    _reject_bool_matrix_inputs(bone_affine, "bone_affine")
+    cleaned_aff = _sanitize_matrix_inputs(bone_affine, "bone_affine")
     try:
-        raw_aff = np.asarray(bone_affine)
-    except (TypeError, ValueError) as exc:
+        raw_aff = np.asarray(cleaned_aff)
+    except (TypeError, ValueError, OverflowError) as exc:
         raise BoneAuditError("invalid bone_affine") from exc
     if raw_aff.dtype == np.dtype(bool) or np.iscomplexobj(raw_aff) or raw_aff.dtype.kind not in "fiu":
         raise BoneAuditError(f"bone_affine must have a real numeric dtype, got {raw_aff.dtype}")
@@ -449,11 +474,25 @@ def evaluate_peri_implant_bone_envelope(
         raise BoneAuditError(
             f"max_probe_mm ({max_probe}) must be >= min_wall_thickness_mm ({min_wall_req})"
         )
-    n_ang = _strict_audit_int(n_angles, "n_angles", minimum=4)
-    n_dep = _strict_audit_int(n_depths, "n_depths", minimum=1)
+    n_ang = _strict_audit_int(
+        n_angles, "n_angles", minimum=MIN_ENVELOPE_ANGLES, maximum=MAX_ENVELOPE_ANGLES
+    )
+    n_dep = _strict_audit_int(
+        n_depths, "n_depths", minimum=MIN_ENVELOPE_DEPTHS, maximum=MAX_ENVELOPE_DEPTHS
+    )
     step = _strict_audit_real(step_mm, "step_mm", allow_zero=False)
     if step > max_probe:
         raise BoneAuditError(f"step_mm ({step}) must be <= max_probe_mm ({max_probe})")
+    step_ratio = max_probe / step
+    if not math.isfinite(step_ratio) or step_ratio > float(MAX_ENVELOPE_PROBE_STEPS):
+        raise BoneAuditError(
+            f"max_probe_mm / step_mm ({step_ratio}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
+        )
+    n_full = int(math.floor(step_ratio + 1e-9))
+    if n_full > MAX_ENVELOPE_PROBE_STEPS:
+        raise BoneAuditError(
+            f"probe step count ({n_full}) exceeds cap {MAX_ENVELOPE_PROBE_STEPS}"
+        )
     if type(mask_certified) is not bool:
         raise BoneAuditError(f"mask_certified must be bool, got {type(mask_certified).__name__}")
 
@@ -513,7 +552,6 @@ def evaluate_peri_implant_bone_envelope(
     cos_a = np.cos(angles)
     sin_a = np.sin(angles)
 
-    n_full = int(math.floor(max_probe / step + 1e-9))
     s_list = [k * step for k in range(n_full + 1)]
     if max_probe - s_list[-1] > 1e-9:
         s_list.append(max_probe)
@@ -584,6 +622,8 @@ def evaluate_peri_implant_bone_envelope(
                 saturated[d_idx, a_idx] = True
 
     # Classify coronal dehiscence vs mid/apical fenestration per azimuth (when azimuth is not FOV-truncated).
+    # Sync exposure threshold with min_wall_req so any dehiscence/fenestration always violates min_wall_req.
+    exposed_eps = min(_EXPOSED_WALL_EPS_MM, min_wall_req)
     dehiscence = np.zeros((n_dep, n_ang), dtype=bool)
     fenestration = np.zeros((n_dep, n_ang), dtype=bool)
     for a_idx in range(n_ang):
@@ -592,7 +632,8 @@ def evaluate_peri_implant_bone_envelope(
             if truncated[d_idx, a_idx]:
                 coronal_open = False
                 continue
-            exposed = bool(walls[d_idx, a_idx] <= _EXPOSED_WALL_EPS_MM)
+            w_val = float(walls[d_idx, a_idx])
+            exposed = bool(w_val == 0.0 or w_val < exposed_eps)
             if exposed:
                 if coronal_open:
                     dehiscence[d_idx, a_idx] = True
@@ -630,7 +671,7 @@ def evaluate_peri_implant_bone_envelope(
             deh_f = float(np.count_nonzero(sec_deh) / ray_count)
             fen_f = float(np.count_nonzero(sec_fen) / ray_count)
             df_f = float(np.count_nonzero(sec_deh | sec_fen) / ray_count)
-            below_f = float(np.count_nonzero(sec_walls < min_wall_req) / ray_count)
+            below_f = float(np.count_nonzero((sec_walls < min_wall_req) | sec_deh | sec_fen) / ray_count)
             sector_audits.append(
                 PeriImplantSectorAudit(
                     sector=sec_name,
@@ -669,11 +710,16 @@ def evaluate_peri_implant_bone_envelope(
         overall_deh = float(np.count_nonzero(dehiscence) / total_rays)
         overall_fen = float(np.count_nonzero(fenestration) / total_rays)
         overall_df = float(np.count_nonzero(dehiscence | fenestration) / total_rays)
-        overall_below = float(np.count_nonzero(walls < min_wall_req) / total_rays)
+        overall_below = float(np.count_nonzero((walls < min_wall_req) | dehiscence | fenestration) / total_rays)
 
     if unknown_reasons_list:
         status = "UNKNOWN"
-    elif overall_min is not None and overall_min >= min_wall_req:
+    elif (
+        overall_min is not None
+        and overall_min >= min_wall_req
+        and overall_df == 0.0
+        and overall_below == 0.0
+    ):
         status = "PASS"
     else:
         status = "FAIL"

@@ -34,6 +34,11 @@ import numpy as np
 
 from ivn.bone_audit import (
     ENVELOPE_UNKNOWN_REASONS,
+    MAX_ENVELOPE_ANGLES,
+    MAX_ENVELOPE_DEPTHS,
+    MAX_ENVELOPE_PROBE_STEPS,
+    MIN_ENVELOPE_ANGLES,
+    MIN_ENVELOPE_DEPTHS,
     SECTOR_NAMES,
     PeriImplantBoneEnvelope,
     PeriImplantSectorAudit,
@@ -1764,12 +1769,14 @@ def _strict_exact_bool(value: Any, name: str) -> bool:
     return value
 
 
-def _strict_exact_int(value: Any, name: str, *, minimum: int = 0) -> int:
+def _strict_exact_int(value: Any, name: str, *, minimum: int = 0, maximum: Optional[int] = None) -> int:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
         raise PlacementEditError(f"{name}: phải là số nguyên, nhận {type(value).__name__}")
     iv = int(value)
     if iv < minimum:
         raise PlacementEditError(f"{name}: phải >= {minimum}")
+    if maximum is not None and iv > maximum:
+        raise PlacementEditError(f"{name}: phải <= {maximum}")
     return iv
 
 
@@ -1809,12 +1816,13 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
 
     - Chỉ đọc: không bao giờ sửa ``ReviewGraph`` hay tự phê duyệt (``approval_implied=False``,
       ``requires_doctor_confirmation=True``).
-    - Fail closed (``PlacementEditError``) nếu nhận ``bool``/``np.bool_``/``NaN``/``Inf``/lớp con
-      ``str`` (``EvilStr``), trường ngoài danh sách cho phép, hoặc trạng thái mâu thuẫn.
+    - Fail closed (``PlacementEditError``) nếu nhận lớp con/giả mạo ``envelope``, ``bool``/``np.bool_``/
+      ``NaN``/``Inf``/``EvilStr``, trường ngoài danh sách cho phép, hoặc bất kỳ mâu thuẫn nào giữa 4 vùng
+      và tổng thể (không bao giờ lọt trạng thái ``PASS`` khi có vùng cụt FOV, khuyết xương hay sai ngưỡng).
     - Bảo đảm tuần tự hóa JSON thuần với ``allow_nan=False``.
     """
-    if not isinstance(envelope, PeriImplantBoneEnvelope):
-        raise PlacementEditError("envelope phải là PeriImplantBoneEnvelope hợp lệ")
+    if type(envelope) is not PeriImplantBoneEnvelope:
+        raise PlacementEditError("envelope phải là đúng kiểu PeriImplantBoneEnvelope")
 
     status = _strict_exact_str(envelope.status, "status", _ALLOWED_ENVELOPE_STATUSES)
     frame = _strict_exact_str(envelope.frame, "frame", frozenset({"CBCT_LPS"}))
@@ -1828,16 +1836,23 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
     bone_mask_empty = _strict_exact_bool(envelope.bone_mask_empty, "bone_mask_empty")
     mask_certified = _strict_exact_bool(envelope.mask_certified, "mask_certified")
 
-    if (not mask_certified or fov_truncated or bone_mask_empty) and status != UNKNOWN:
-        raise PlacementEditError(
-            "status phải là UNKNOWN khi mask chưa chứng nhận, bị cắt FOV hoặc mask xương rỗng"
-        )
-
-    if not isinstance(envelope.unknown_reasons, tuple):
-        raise PlacementEditError("unknown_reasons phải là tuple")
+    if type(envelope.unknown_reasons) is not tuple:
+        raise PlacementEditError("unknown_reasons phải là tuple thuần")
     reasons: List[str] = []
     for idx, reason in enumerate(envelope.unknown_reasons):
         reasons.append(_strict_exact_str(reason, f"unknown_reasons[{idx}]", ENVELOPE_UNKNOWN_REASONS))
+    if len(set(reasons)) != len(reasons):
+        raise PlacementEditError("unknown_reasons chứa lý do trùng lặp")
+
+    expected_reasons = set()
+    if not mask_certified:
+        expected_reasons.add("mask_not_certified")
+    if fov_truncated:
+        expected_reasons.add("fov_truncated")
+    if bone_mask_empty:
+        expected_reasons.add("bone_mask_empty")
+    if set(reasons) != expected_reasons:
+        raise PlacementEditError("unknown_reasons không khớp với cờ mask_certified/fov_truncated/bone_mask_empty")
 
     min_wall_req = _strict_opt_finite_float(
         envelope.min_wall_thickness_mm, "min_wall_thickness_mm", allow_none=False, strictly_positive=True
@@ -1851,25 +1866,36 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
     assert min_wall_req is not None and max_probe is not None and step_mm is not None
     if max_probe < min_wall_req or step_mm > max_probe:
         raise PlacementEditError("Tham số dò max_probe_mm/min_wall_thickness_mm/step_mm không nhất quán")
+    step_ratio = max_probe / step_mm
+    if not math.isfinite(step_ratio) or step_ratio > float(MAX_ENVELOPE_PROBE_STEPS):
+        raise PlacementEditError("Số bước dò trên mỗi tia vượt trần cho phép")
 
-    n_angles = _strict_exact_int(envelope.n_angles, "n_angles", minimum=4)
-    n_depths = _strict_exact_int(envelope.n_depths, "n_depths", minimum=1)
+    n_angles = _strict_exact_int(
+        envelope.n_angles, "n_angles", minimum=MIN_ENVELOPE_ANGLES, maximum=MAX_ENVELOPE_ANGLES
+    )
+    n_depths = _strict_exact_int(
+        envelope.n_depths, "n_depths", minimum=MIN_ENVELOPE_DEPTHS, maximum=MAX_ENVELOPE_DEPTHS
+    )
     total_rays = _strict_exact_int(envelope.total_rays, "total_rays", minimum=1)
     if total_rays != n_angles * n_depths:
         raise PlacementEditError("total_rays phải bằng n_angles * n_depths")
     fov_truncated_rays = _strict_exact_int(envelope.fov_truncated_rays, "fov_truncated_rays", minimum=0)
     probe_saturated_rays = _strict_exact_int(envelope.probe_saturated_rays, "probe_saturated_rays", minimum=0)
-    if fov_truncated_rays > total_rays or probe_saturated_rays > total_rays:
-        raise PlacementEditError("Số tia bị cắt/bão hòa vượt quá total_rays")
+    if fov_truncated_rays + probe_saturated_rays > total_rays:
+        raise PlacementEditError("Tổng tia bị cắt FOV và bão hòa vượt quá total_rays")
     if (fov_truncated_rays > 0) != fov_truncated:
         raise PlacementEditError("fov_truncated không khớp fov_truncated_rays")
+    if bone_mask_empty and (fov_truncated or fov_truncated_rays != 0 or probe_saturated_rays != 0):
+        raise PlacementEditError("Mask rỗng không thể có tia cắt FOV hoặc bão hòa")
 
-    min_wall_mm = _strict_opt_finite_float(envelope.min_wall_mm, "min_wall_mm", allow_none=True, min_value=0.0)
-    mean_wall_mm = _strict_opt_finite_float(envelope.mean_wall_mm, "mean_wall_mm", allow_none=True, min_value=0.0)
+    min_wall_mm = _strict_opt_finite_float(
+        envelope.min_wall_mm, "min_wall_mm", allow_none=True, min_value=0.0, max_value=max_probe + 1e-9
+    )
+    mean_wall_mm = _strict_opt_finite_float(
+        envelope.mean_wall_mm, "mean_wall_mm", allow_none=True, min_value=0.0, max_value=max_probe + 1e-9
+    )
     if min_wall_mm is not None and mean_wall_mm is not None and min_wall_mm > mean_wall_mm + 1e-9:
         raise PlacementEditError("min_wall_mm không được lớn hơn mean_wall_mm")
-    if status == PASS and (min_wall_mm is None or min_wall_mm < min_wall_req):
-        raise PlacementEditError("status PASS mâu thuẫn với min_wall_mm < min_wall_thickness_mm")
     deh_frac = _strict_opt_finite_float(
         envelope.dehiscence_fraction, "dehiscence_fraction", allow_none=True, min_value=0.0, max_value=1.0
     )
@@ -1891,26 +1917,36 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
         max_value=1.0,
     )
 
-    if not isinstance(envelope.sectors, tuple) or len(envelope.sectors) != len(SECTOR_NAMES):
-        raise PlacementEditError("sectors phải gồm đủ 4 vùng trực giao (+X, -X, +Y, -Y)")
+    if type(envelope.sectors) is not tuple or len(envelope.sectors) != len(SECTOR_NAMES):
+        raise PlacementEditError("sectors phải là tuple thuần gồm đủ 4 vùng trực giao (+X, -X, +Y, -Y)")
 
     sectors_out: Dict[str, Dict[str, Any]] = {}
     ray_sum = 0
+    trunc_sum = 0
+    valid_sum = 0
+    any_sector_truncated_or_empty = False
+
     for idx, sec in enumerate(envelope.sectors):
-        if not isinstance(sec, PeriImplantSectorAudit):
-            raise PlacementEditError(f"sectors[{idx}] phải là PeriImplantSectorAudit")
+        if type(sec) is not PeriImplantSectorAudit:
+            raise PlacementEditError(f"sectors[{idx}] phải là đúng kiểu PeriImplantSectorAudit")
         sec_name = _strict_exact_str(sec.sector, f"sectors[{idx}].sector", frozenset(SECTOR_NAMES))
         if sec_name in sectors_out:
             raise PlacementEditError(f"Trùng vùng {sec_name!r} trong sectors")
         rc = _strict_exact_int(sec.ray_count, f"{sec_name}.ray_count", minimum=1)
         vc = _strict_exact_int(sec.valid_ray_count, f"{sec_name}.valid_ray_count", minimum=0)
         tc = _strict_exact_int(sec.fov_truncated_rays, f"{sec_name}.fov_truncated_rays", minimum=0)
-        if vc + tc > rc:
-            raise PlacementEditError(f"{sec_name}: tổng tia hợp lệ và bị cắt vượt quá ray_count")
-        s_min = _strict_opt_finite_float(sec.min_wall_mm, f"{sec_name}.min_wall_mm", allow_none=True, min_value=0.0)
-        s_mean = _strict_opt_finite_float(sec.mean_wall_mm, f"{sec_name}.mean_wall_mm", allow_none=True, min_value=0.0)
-        if s_min is not None and s_mean is not None and s_min > s_mean + 1e-9:
-            raise PlacementEditError(f"{sec_name}: min_wall_mm > mean_wall_mm")
+        if bone_mask_empty:
+            if vc != 0 or tc != 0:
+                raise PlacementEditError(f"{sec_name}: mask rỗng phải có valid_ray_count=0 và fov_truncated_rays=0")
+        elif vc + tc != rc:
+            raise PlacementEditError(f"{sec_name}: valid_ray_count + fov_truncated_rays phải bằng ray_count")
+
+        s_min = _strict_opt_finite_float(
+            sec.min_wall_mm, f"{sec_name}.min_wall_mm", allow_none=True, min_value=0.0, max_value=max_probe + 1e-9
+        )
+        s_mean = _strict_opt_finite_float(
+            sec.mean_wall_mm, f"{sec_name}.mean_wall_mm", allow_none=True, min_value=0.0, max_value=max_probe + 1e-9
+        )
         s_deh = _strict_opt_finite_float(
             sec.dehiscence_fraction, f"{sec_name}.dehiscence_fraction", allow_none=True, min_value=0.0, max_value=1.0
         )
@@ -1931,7 +1967,39 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
             min_value=0.0,
             max_value=1.0,
         )
+
+        sec_metrics = (s_min, s_mean, s_deh, s_fen, s_df, s_below)
+        if bone_mask_empty or tc > 0 or vc == 0:
+            any_sector_truncated_or_empty = True
+            if any(m is not None for m in sec_metrics):
+                raise PlacementEditError(f"{sec_name}: vùng bị cắt FOV hoặc rỗng phải có mọi chỉ số là None")
+        else:
+            if any(m is None for m in sec_metrics):
+                raise PlacementEditError(f"{sec_name}: vùng hợp lệ thiếu chỉ số đo")
+            assert (
+                s_min is not None
+                and s_mean is not None
+                and s_deh is not None
+                and s_fen is not None
+                and s_df is not None
+                and s_below is not None
+            )
+            if s_min > s_mean + 1e-9:
+                raise PlacementEditError(f"{sec_name}: min_wall_mm > mean_wall_mm")
+            if abs((s_deh + s_fen) - s_df) > 1e-9:
+                raise PlacementEditError(f"{sec_name}: dehiscence + fenestration không khớp tổng")
+            if s_df > s_below + 1e-9:
+                raise PlacementEditError(f"{sec_name}: tỷ lệ hở xương vượt quá tỷ lệ dưới ngưỡng")
+            if s_min < min_wall_req and s_below <= 0.0:
+                raise PlacementEditError(f"{sec_name}: min_wall_mm < ngưỡng nhưng below_min_wall_fraction == 0")
+            if s_min >= min_wall_req and s_df == 0.0 and s_below > 0.0:
+                raise PlacementEditError(f"{sec_name}: mọi tia đạt ngưỡng nhưng below_min_wall_fraction > 0")
+            if s_min == 0.0 and s_df <= 0.0:
+                raise PlacementEditError(f"{sec_name}: min_wall_mm == 0 nhưng dehiscence_fenestration_fraction == 0")
+
         ray_sum += rc
+        trunc_sum += tc
+        valid_sum += vc
         sectors_out[sec_name] = {
             "ray_count": rc,
             "valid_ray_count": vc,
@@ -1946,6 +2014,80 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
 
     if set(sectors_out.keys()) != set(SECTOR_NAMES) or ray_sum != total_rays:
         raise PlacementEditError("sectors không khớp 4 vùng chuẩn hoặc tổng số tia")
+    if trunc_sum != fov_truncated_rays:
+        raise PlacementEditError("Tổng fov_truncated_rays theo vùng không khớp tổng thể")
+    if bone_mask_empty:
+        if valid_sum != 0:
+            raise PlacementEditError("Mask rỗng phải có tổng valid_ray_count == 0")
+    elif valid_sum != total_rays - fov_truncated_rays:
+        raise PlacementEditError("Tổng valid_ray_count theo vùng không khớp total_rays - fov_truncated_rays")
+
+    top_metrics = (min_wall_mm, mean_wall_mm, deh_frac, fen_frac, df_frac, below_frac)
+    if fov_truncated or bone_mask_empty or any_sector_truncated_or_empty:
+        if any(m is not None for m in top_metrics):
+            raise PlacementEditError("Kết quả bị cắt FOV hoặc mask rỗng phải có mọi chỉ số tổng là None")
+        if status != UNKNOWN or not reasons:
+            raise PlacementEditError("Trạng thái phải là UNKNOWN kèm unknown_reasons khi bị cắt FOV hoặc rỗng")
+    else:
+        if any(m is None for m in top_metrics):
+            raise PlacementEditError("Kết quả không cắt FOV/không rỗng bị thiếu chỉ số tổng")
+        assert (
+            min_wall_mm is not None
+            and mean_wall_mm is not None
+            and deh_frac is not None
+            and fen_frac is not None
+            and df_frac is not None
+            and below_frac is not None
+        )
+        if abs((deh_frac + fen_frac) - df_frac) > 1e-9:
+            raise PlacementEditError("dehiscence_fraction + fenestration_fraction không khớp tổng")
+        if df_frac > below_frac + 1e-9:
+            raise PlacementEditError("dehiscence_fenestration_fraction vượt quá below_min_wall_fraction")
+
+        exp_min = min(float(sectors_out[n]["min_wall_mm"]) for n in SECTOR_NAMES)
+        exp_mean = sum(float(sectors_out[n]["mean_wall_mm"]) * int(sectors_out[n]["ray_count"]) for n in SECTOR_NAMES) / float(total_rays)
+        exp_deh = sum(float(sectors_out[n]["dehiscence_fraction"]) * int(sectors_out[n]["ray_count"]) for n in SECTOR_NAMES) / float(total_rays)
+        exp_fen = sum(float(sectors_out[n]["fenestration_fraction"]) * int(sectors_out[n]["ray_count"]) for n in SECTOR_NAMES) / float(total_rays)
+        exp_df = sum(float(sectors_out[n]["dehiscence_fenestration_fraction"]) * int(sectors_out[n]["ray_count"]) for n in SECTOR_NAMES) / float(total_rays)
+        exp_below = sum(float(sectors_out[n]["below_min_wall_fraction"]) * int(sectors_out[n]["ray_count"]) for n in SECTOR_NAMES) / float(total_rays)
+
+        if abs(min_wall_mm - exp_min) > 1e-9:
+            raise PlacementEditError("min_wall_mm tổng không khớp giá trị nhỏ nhất của 4 vùng")
+        if abs(mean_wall_mm - exp_mean) > 1e-6:
+            raise PlacementEditError("mean_wall_mm tổng không khớp trung bình có trọng số của 4 vùng")
+        if (
+            abs(deh_frac - exp_deh) > 1e-9
+            or abs(fen_frac - exp_fen) > 1e-9
+            or abs(df_frac - exp_df) > 1e-9
+            or abs(below_frac - exp_below) > 1e-9
+        ):
+            raise PlacementEditError("Tỷ lệ hở/dưới ngưỡng tổng không khớp tổng hợp từ 4 vùng")
+
+        if not mask_certified:
+            if status != UNKNOWN or not reasons:
+                raise PlacementEditError("Mask chưa chứng nhận bắt buộc có status == UNKNOWN")
+        elif status == UNKNOWN:
+            raise PlacementEditError("status UNKNOWN không hợp lệ khi mask đã chứng nhận, không rỗng và không cắt FOV")
+        elif status == PASS:
+            if (
+                reasons
+                or min_wall_mm < min_wall_req
+                or below_frac != 0.0
+                or deh_frac != 0.0
+                or fen_frac != 0.0
+                or df_frac != 0.0
+                or any(
+                    float(sectors_out[n]["min_wall_mm"]) < min_wall_req
+                    or float(sectors_out[n]["below_min_wall_fraction"]) != 0.0
+                    or float(sectors_out[n]["dehiscence_fraction"]) != 0.0
+                    or float(sectors_out[n]["fenestration_fraction"]) != 0.0
+                    for n in SECTOR_NAMES
+                )
+            ):
+                raise PlacementEditError("status PASS mâu thuẫn với số đo thành xương/hở xương")
+        elif status == FAIL:
+            if reasons or (min_wall_mm >= min_wall_req and df_frac == 0.0) or below_frac <= 0.0:
+                raise PlacementEditError("status FAIL mâu thuẫn với số đo thành xương đạt ngưỡng")
 
     summary: Dict[str, Any] = {
         "schema": ENVELOPE_SUMMARY_SCHEMA,
