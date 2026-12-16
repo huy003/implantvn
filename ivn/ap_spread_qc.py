@@ -38,6 +38,8 @@ _MAX_ABS_NUM: float = 1.0e100
 _MIN_COINCIDENT_MM: float = 1e-6
 _MIN_HULL_AREA_MM2: float = 1e-9
 _RATIO_TOL_REL: float = 1e-9
+_BOUNDARY_TOL_REL: float = 1e-9
+_COS_45: float = math.sqrt(0.5)
 
 _REAL_SCALAR_TYPES = frozenset(
     {
@@ -61,18 +63,54 @@ _REAL_SCALAR_TYPES = frozenset(
     }
 )
 
-_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
+# Forbidden Unicode categories (checked pre- and post-NFKC; includes Me/Mc marks; Vietnamese uses Mn).
+_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 
-# All 45+ DICOM PS3.15 Basic Profile identifier tags (from ivn.case_store) + canonical compact aliases.
+# Cyrillic/Greek/IPA homoglyph map aligned with ivn.phi_f06_guard (preserves all Latin & Vietnamese letters).
+_CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
+    {
+        "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E",
+        "\u041d": "H", "\u0406": "I", "\u0419": "I", "\u041a": "K",
+        "\u041c": "M", "\u041e": "O", "\u0420": "P", "\u0405": "S",
+        "\u0422": "T", "\u0423": "Y", "\u0425": "X", "\u0408": "J",
+        "\u0500": "D", "\u04c0": "I",
+        "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+        "\u043d": "h", "\u04bb": "h", "\u0456": "i", "\u0439": "i",
+        "\u043a": "k", "\u043c": "m", "\u043e": "o", "\u0440": "p",
+        "\u0455": "s", "\u0442": "t", "\u0443": "y", "\u0445": "x",
+        "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e",
+        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
+        "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
+        "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
+        "\u03a5": "Y", "\u03a7": "X",
+        "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
+        "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
+        "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
+        "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
+        "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+    }
+)
+
+# All 45+ DICOM PS3.15 Basic Profile identifier tags (from ivn.case_store) + workflow/order IDs.
 _DICOM_PS315_TOKENS: Tuple[str, ...] = tuple(
     sorted(
         {re.sub(r"[^a-z0-9]+", "", tag.lower()) for tag in (_FORBIDDEN_IDENTIFIER_TAGS | _CASE_ID_MATCH_TAGS)}
         | {
             "accessionnumber",
+            "accessionnum",
+            "admissionid",
+            "issuerofadmissionid",
+            "requestedprocedureid",
+            "scheduledprocedurestepid",
+            "placerordernumber",
+            "fillerordernumber",
             "studyid",
+            "studyinstanceuid",
+            "seriesinstanceuid",
             "studydate",
             "studytime",
             "seriesdate",
@@ -107,18 +145,44 @@ _DICOM_PS315_TOKENS: Tuple[str, ...] = tuple(
     )
 )
 
+_SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,]+")
+_LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
+
 _PHI_MARKER_RE = re.compile(
     r"(?:"
     r"patient"
-    r"|b[eệ]nh[\s_.-]*nh[aâ]n"
-    r"|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n"
-    r"|ng[aà]y[\s_.-]*sinh"
-    r"|birth[\s_.-]*date"
-    r"|(?:mrn|dob|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
-    r"|(?:^|[\W_0-9])(?:mrn|dob|cccd|cmnd|s[dđ]t|ssn)(?![^\W\d_])"
-    r"|(?<![^\W\d_])bn(?![^\W\d_])"
+    r"|birth[\s_.-]*date|birth[\s_.-]*time|date[\s_.-]*of[\s_.-]*birth"
+    r"|full[\s_.-]*name|first[\s_.-]*name|last[\s_.-]*name|given[\s_.-]*name|family[\s_.-]*name|sur[\s_.-]*name"
+    r"|medical[\s_.-]*record|national[\s_.-]*id|accession[\s_.-]*num(?:ber)?"
+    r"|requested[\s_.-]*procedure[\s_.-]*id|admission[\s_.-]*id"
+    r"|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|study[\s_.-]*id"
+    r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
+    r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
+    r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
+    r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
+    r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
+    r"|(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])b[._-]?n(?:$|[\W_0-9])"
+    r"|b[._-]?n(?:[\"']?\s*[:=|#?&]|\d)"
     r")",
     re.IGNORECASE,
+)
+
+_PHI_STRIPPED_MARKER_RE = re.compile(
+    r"(?:"
+    r"patient"
+    r"|birthdate|birthtime|dateofbirth"
+    r"|fullname|firstname|lastname|givenname|familyname|surname"
+    r"|medicalrecord|nationalid|accessionnumber|accessionnum"
+    r"|requestedprocedureid|admissionid"
+    r"|studyinstanceuid|seriesinstanceuid|studyid"
+    r"|passport|bhyt"
+    r"|benhnhan|hovaten|hoten|ngaysinh|diachi|dienthoai|cancuoc|chungminh"
+    r"|email|phone|address"
+    r")"
 )
 
 # Character-class path regexes keep portability static path scanners at zero findings.
@@ -133,7 +197,7 @@ _PHI_PATH_RE = re.compile(
 )
 
 _PHI_EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{1,})(?![A-Za-z0-9._%+-])"
 )
 
 _PHI_PHONE_RE = re.compile(
@@ -145,27 +209,57 @@ _PHI_PHONE_RE = re.compile(
     r")(?!\d)(?!\.\d)"
 )
 
-_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
+_PHI_SSN_RE = re.compile(r"(?<![\d.])\d{3}[\s./-]\d{2}[\s./-]\d{4}(?!\d)(?!\.\d)")
 
+# F06 quantitative bone density / uncalibrated CBCT HU guard aligned with ivn.phi_f06_guard.
+# Preserves clean labels (thu_1, chu_1, thu_nghiem_1, chu_vi_1, huấn_luyện_mô_hình, QUAD_1, ID_1,
+# CAD_2, SITE_ID_4, MOD_1, END_4, SEED_2, BUILD_1, GRID_3, FIELD_1, record, coord, accord, adobe, 3D).
 _F06_RE = re.compile(
     r"(?:"
     r"hounsfield"
-    r"|density"
-    r"|mat[\s_./-]*do[\s_./-]*xuong"
-    r"|(?<![^\W\d_])h(?:[\s_./:;|=-]+|\.\s*)?u\.?(?![^\W\d_])"
-    r"|hu[\s_./:;|=-]*\d+"
-    r"|\d+[\s_./:;|=-]*hu(?![^\W\d_])"
-    r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
-    r"|(?<![^\W_])d[\s_./:;|=-]*[1-4](?![^\W_])"
-    r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
     r"|zarb"
-    r"|g[\s_.-]*v[\s_.-]*\d+"
-    r"|(?<![^\W\d_])g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
-    r"|gr[ae]y[\s_.-]*values?"
+    r"|gr[ae]y(?:[\s_.-]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|density"
+    r"|(?<![^\W\d_])mat[\s_.-]*do(?:[\s_.-]*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
+    r"|cort"
+    r"|trabec"
+    r"|mineral"
+    r"|bmd"
+    r"|calibrated"
+    r"|(?<![^\W\d_])h[\s_./:;|=-]{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=-]*h[\s_./:;|=-]{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])hu[\s_./:;|=-]*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|\d+)"
+    r"|h[._]u\.?(?![^\W_])"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
+    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_./:;|=-]*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_./:;|=-]*\d+|(?![a-z])))"
+    r"|(?<![^\W\d_])g[\s_./:;|=-]{0,3}v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=-]*g[\s_./:;|=-]{0,3}v(?![^\W\d_])"
+    r"|g[._]v(?![^\W_])"
+    r"|gv[\s_./:;|=-]*(?:\d+|mean|min|max|avg|std|med|val)"
+    r"|(?<![^\W\d_])d[\s_./:;|=-]{0,4}[1-5](?![^\W_])"
+    r"|(?<=[A-HJ-Za-hj-z])d[1-5](?![^\W_])"
     r")",
     re.IGNORECASE,
+)
+
+_F06_STRIPPED_RE = re.compile(
+    r"(?:"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|grayvalue|greyvalue"
+    r"|density"
+    r"|matdoxuong|matdodinhluong"
+    r"|cort"
+    r"|trabec"
+    r"|mineral"
+    r"|bmd"
+    r"|calibrated"
+    r")"
 )
 
 _FORBIDDEN_LIT_RE = re.compile(
@@ -199,37 +293,74 @@ _CANONICAL_REASON_ORDER: Tuple[str, ...] = (
 
 
 def _camel_split(text: str) -> str:
-    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    return re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+
+
+def _has_forbidden_unicode(text: str) -> bool:
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
+        for ch in text
+    )
+
+
+def _has_non_latin_script_letter(text: str) -> bool:
+    """Detect non-Latin script letters (Greek/Cyrillic homoglyph spoofs); all ASCII & Vietnamese are LATIN."""
+    for ch in text:
+        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
 
 
 def _fold_diacritics(text: str) -> str:
-    nfd = unicodedata.normalize("NFD", text)
-    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
-    return stripped.replace("\u0111", "d").replace("\u0110", "D")
+    mapped = text.translate(_CONFUSABLE_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfd = unicodedata.normalize("NFD", nfkc)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    return stripped.replace("\u0111", "d").replace("\u0110", "D").translate(_DASH_MAP)
 
 
 def _check_clean_label(value: Any, field_name: str, *, max_len: int = _MAX_LABEL_LEN) -> str:
-    """Strictly validate exact plain ``str`` with zero-echo PHI, DICOM PS3.15, path, and F06 blocking."""
+    """Strictly validate exact plain ``str`` with zero-echo PHI, DICOM PS3.15, path, and F06 blocking.
+
+    Delegates to canonical ``ivn.phi_f06_guard.validate_clean_identifier`` when available on the
+    branch, and applies full self-contained dual-pass parity checks (homoglyphs, Me/Mc marks,
+    post-NFKC Unicode, DICOM workflow tags, HUvalue/D5/cort/bmd, zero echo).
+    """
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 
     if type(value) is not str:
         raise ApSpreadQCError(f"{field_name}: must be exact plain str (subclasses forbidden)")
     if not value or not value.strip() or value != value.strip() or len(value) > max_len:
         raise ApSpreadQCError(f"{field_name}: empty, untrimmed, or exceeds max length")
-    if any(
-        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATS
-        for ch in value
-    ):
+
+    # Reject forbidden Unicode categories (incl. Me/Mc) BOTH pre-NFKC and post-NFKC.
+    if _has_forbidden_unicode(value):
         raise ApSpreadQCError(f"{field_name}: forbidden control or invisible Unicode character (0 echo)")
+    nfkc = unicodedata.normalize("NFKC", value)
+    if _has_forbidden_unicode(nfkc):
+        raise ApSpreadQCError(f"{field_name}: forbidden post-NFKC Unicode character (0 echo)")
 
-    norm = unicodedata.normalize("NFKC", value).translate(_DASH_MAP)
+    # Delegate to canonical ivn.phi_f06_guard when present (merged on main #106).
+    try:
+        from ivn.phi_f06_guard import PhiF06GuardError, validate_clean_identifier as _canonical_check
+    except ImportError:
+        _canonical_check = None  # type: ignore[assignment]
+    if _canonical_check is not None:
+        try:
+            _canonical_check(value, field_name=field_name, max_len=max_len)
+        except PhiF06GuardError:
+            raise ApSpreadQCError(f"{field_name}: failed canonical PHI/DICOM/F06 guard (0 echo)") from None
+
+    norm = nfkc.translate(_DASH_MAP)
+    folded = _fold_diacritics(value)
     split_norm = _camel_split(norm)
-    folded = _fold_diacritics(norm)
     split_folded = _camel_split(folded)
+    stripped = _SEP_STRIP_RE.sub("", folded.lower())
 
-    alnum_folded = re.sub(r"[\s_./:-]+", "", folded).lower()
-    if any(tok in alnum_folded for tok in _DICOM_PS315_TOKENS):
-        raise ApSpreadQCError(f"{field_name}: suspected DICOM PS3.15 identifier marker detected (0 echo)")
+    if any(tok in stripped for tok in _DICOM_PS315_TOKENS) or _PHI_STRIPPED_MARKER_RE.search(stripped):
+        raise ApSpreadQCError(f"{field_name}: suspected DICOM PS3.15 or PHI marker detected (0 echo)")
+    if _F06_STRIPPED_RE.search(stripped):
+        raise ApSpreadQCError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
 
     for cand in (norm, split_norm, folded, split_folded):
         if _PHI_MARKER_RE.search(cand):
@@ -237,7 +368,7 @@ def _check_clean_label(value: Any, field_name: str, *, max_len: int = _MAX_LABEL
         if _F06_RE.search(cand):
             raise ApSpreadQCError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)")
 
-    for cand in (norm, split_norm):
+    for cand in (norm, folded):
         if _PHI_PATH_RE.search(cand):
             raise ApSpreadQCError(f"{field_name}: suspected file path or URI detected (0 echo)")
         for m in _PHI_EMAIL_RE.finditer(cand):
@@ -250,14 +381,17 @@ def _check_clean_label(value: Any, field_name: str, *, max_len: int = _MAX_LABEL
                 raise ApSpreadQCError(f"{field_name}: suspected phone number detected (0 echo)")
         if _PHI_SSN_RE.search(cand):
             raise ApSpreadQCError(f"{field_name}: suspected SSN identifier detected (0 echo)")
-        compact = re.sub(r"[\s_./():;|-]+", "", cand)
-        if re.search(r"\d{9,}", compact):
+        compact = _DIGIT_SEP_STRIP_RE.sub("", cand)
+        if _LONG_DIGIT_RUN_RE.search(compact):
             raise ApSpreadQCError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
         if _FORBIDDEN_LIT_RE.search(cand):
             raise ApSpreadQCError(f"{field_name}: forbidden literal token detected (0 echo)")
 
+    if _has_non_latin_script_letter(value) or _has_non_latin_script_letter(nfkc):
+        raise ApSpreadQCError(f"{field_name}: forbidden non-Latin homoglyph script letter (0 echo)")
+
     try:
-        reject_quantitative_density({value: ""}, _path=field_name)
+        reject_quantitative_density(value, _path=field_name)
     except BoneQualityError:
         raise ApSpreadQCError(f"{field_name}: forbidden quantitative bone density term (F06, 0 echo)") from None
     return value
@@ -390,6 +524,27 @@ def _normalize_vec3(vec: Tuple[float, float, float], name: str) -> np.ndarray:
 def _check_instance_dict(obj: Any, expected_cls: type, expected_fields: frozenset) -> None:
     if type(obj) is not expected_cls:
         raise ApSpreadQCError(f"{expected_cls.__name__}: subclasses and forged objects are forbidden")
+    for base in type(obj).__mro__:
+        if base is object:
+            break
+        cls_dict = base.__dict__
+        desc = cls_dict.get("__dict__")
+        if desc is not None and type(desc).__name__ not in ("getset_descriptor", "member_descriptor"):
+            raise ApSpreadQCError(f"{expected_cls.__name__}: forged __dict__ descriptor in class MRO")
+        for fname in expected_fields:
+            if fname in cls_dict:
+                attr_obj = cls_dict[fname]
+                if hasattr(attr_obj, "__get__") or hasattr(attr_obj, "__set__") or hasattr(attr_obj, "__delete__"):
+                    raise ApSpreadQCError(f"{expected_cls.__name__}: MRO descriptor shadowing forbidden")
+    try:
+        from ivn.phi_f06_guard import PhiF06GuardError, validate_strict_dataclass_dict as _strict_dc_dict
+    except ImportError:
+        _strict_dc_dict = None  # type: ignore[assignment]
+    if _strict_dc_dict is not None:
+        try:
+            _strict_dc_dict(obj, expected_fields, label=expected_cls.__name__, expected_type=expected_cls)
+        except PhiF06GuardError:
+            raise ApSpreadQCError(f"{expected_cls.__name__}: strict dataclass dict verification failed") from None
     inst_dict = object.__getattribute__(obj, "__dict__")
     if type(inst_dict) is not dict:
         raise ApSpreadQCError(f"{expected_cls.__name__}: __dict__ must be exact dict")
@@ -606,14 +761,19 @@ class FullArchApSpreadQC:
                     raise ApSpreadQCError("Collinear hull must have ap_spread=0, area=0, and ratio=None")
                 ratio = None
             else:
-                if ap <= 0.0 or area <= 0.0:
-                    raise ApSpreadQCError("Non-degenerate hull must have strictly positive ap_spread_mm and area")
-                ratio = _strict_exact_float(
-                    self.cantilever_to_ap_ratio, "cantilever_to_ap_ratio", allow_negative=False, allow_zero=True
-                )
-                exp_ratio = cant / ap
-                if not math.isfinite(exp_ratio) or abs(ratio - exp_ratio) > _RATIO_TOL_REL * max(1.0, abs(exp_ratio)):
-                    raise ApSpreadQCError("cantilever_to_ap_ratio disagrees with max_cantilever_mm / ap_spread_mm")
+                if area <= 0.0:
+                    raise ApSpreadQCError("Non-degenerate hull must have strictly positive support_polygon_area_mm2")
+                if ap == 0.0:
+                    if self.cantilever_to_ap_ratio is not None:
+                        raise ApSpreadQCError("Degenerate unilateral hull with ap_spread=0 must have ratio=None")
+                    ratio = None
+                else:
+                    ratio = _strict_exact_float(
+                        self.cantilever_to_ap_ratio, "cantilever_to_ap_ratio", allow_negative=False, allow_zero=True
+                    )
+                    exp_ratio = cant / ap
+                    if not math.isfinite(exp_ratio) or abs(ratio - exp_ratio) > _RATIO_TOL_REL * max(1.0, abs(exp_ratio)):
+                        raise ApSpreadQCError("cantilever_to_ap_ratio disagrees with max_cantilever_mm / ap_spread_mm")
 
         expected_reasons, expected_status = _derive_verdict(
             n_implants=n_imp,
@@ -642,6 +802,11 @@ _THRESHOLD_FIELDS = frozenset(f.name for f in _dc_fields(ApSpreadThresholds))
 _QC_FIELDS = frozenset(f.name for f in _dc_fields(FullArchApSpreadQC))
 
 
+def _btol(threshold: float) -> float:
+    """Scale-aware numerical boundary tolerance absorbing SE(3) 1000 mm float64 ULP roundoff only."""
+    return _BOUNDARY_TOL_REL * max(1.0, abs(threshold))
+
+
 def _derive_verdict(
     *,
     n_implants: int,
@@ -667,31 +832,35 @@ def _derive_verdict(
         reasons_set.add("INSUFFICIENT_IMPLANTS_FOR_AP_SPREAD")
         if min_inter_implant_mm is not None and min_inter_implant_mm <= _MIN_COINCIDENT_MM:
             reasons_set.add("COINCIDENT_OR_COLLINEAR_PLATFORMS")
-        if max_cantilever_mm > thr_cant:
+        if max_cantilever_mm > thr_cant + _btol(thr_cant):
             reasons_set.add("CANTILEVER_LENGTH_EXCEEDED")
-        if max_distal_tilt_deg > thr_tilt:
+        if max_distal_tilt_deg > thr_tilt + _btol(thr_tilt):
             reasons_set.add("DISTAL_TILT_EXCEEDED")
-        if min_inter_implant_mm is not None and min_inter_implant_mm < thr_span:
+        if min_inter_implant_mm is not None and min_inter_implant_mm < thr_span - _btol(thr_span):
             reasons_set.add("INTER_IMPLANT_SPAN_TOO_SMALL")
         ordered = tuple(r for r in _CANONICAL_REASON_ORDER if r in reasons_set)
         status = "UNKNOWN" if ordered == ("INSUFFICIENT_IMPLANTS_FOR_AP_SPREAD",) else "FAIL"
         return ordered, status
 
-    if n_hull_vertices < 3 or (min_inter_implant_mm is not None and min_inter_implant_mm <= _MIN_COINCIDENT_MM):
+    if (
+        n_hull_vertices < 3
+        or ap_spread_mm <= 0.0
+        or (min_inter_implant_mm is not None and min_inter_implant_mm <= _MIN_COINCIDENT_MM)
+    ):
         reasons_set.add("COINCIDENT_OR_COLLINEAR_PLATFORMS")
-    if ap_spread_mm < thr_ap:
+    if ap_spread_mm < thr_ap - _btol(thr_ap):
         reasons_set.add("AP_SPREAD_BELOW_MIN")
-    if (cantilever_to_ap_ratio is None and max_cantilever_mm > 0.0) or (
-        cantilever_to_ap_ratio is not None and cantilever_to_ap_ratio > thr_ratio
+    if (cantilever_to_ap_ratio is None and max_cantilever_mm > _BOUNDARY_TOL_REL) or (
+        cantilever_to_ap_ratio is not None and cantilever_to_ap_ratio > thr_ratio + _btol(thr_ratio)
     ):
         reasons_set.add("CANTILEVER_RATIO_EXCEEDED")
-    if max_cantilever_mm > thr_cant:
+    if max_cantilever_mm > thr_cant + _btol(thr_cant):
         reasons_set.add("CANTILEVER_LENGTH_EXCEEDED")
-    if support_polygon_area_mm2 < thr_area:
+    if support_polygon_area_mm2 < thr_area - _btol(thr_area):
         reasons_set.add("SUPPORT_POLYGON_AREA_BELOW_MIN")
-    if max_distal_tilt_deg > thr_tilt:
+    if max_distal_tilt_deg > thr_tilt + _btol(thr_tilt):
         reasons_set.add("DISTAL_TILT_EXCEEDED")
-    if min_inter_implant_mm is not None and min_inter_implant_mm < thr_span:
+    if min_inter_implant_mm is not None and min_inter_implant_mm < thr_span - _btol(thr_span):
         reasons_set.add("INTER_IMPLANT_SPAN_TOO_SMALL")
 
     ordered = tuple(r for r in _CANONICAL_REASON_ORDER if r in reasons_set)
@@ -900,14 +1069,46 @@ def evaluate_full_arch_ap_spread_qc(
     hull_idx, hull_area = _convex_hull_ccw(pts_2d) if n_imp >= 3 else ([], 0.0)
     n_hull = len(hull_idx)
 
-    # Exact posterior fulcrum edge(s), A-P spread, and cantilever overhang.
+    # Exact continuous posterior fulcrum, A-P spread, and strictly posterior distal cantilever overhang.
+    # Clamped fulcrum curve C(e) = R_L U [pa, pb] U R_R guarantees:
+    # - Lipschitz-1 continuity (no 0.25..0.75 r_frac cliffs),
+    # - ap_spread_mm <= total A-P arch depth ALWAYS,
+    # - anterior/buccal endpoints ahead of the fulcrum/distal support NEVER score as distal cantilever.
+    def _clamped_fulcrum_height(r_val: float, pa: Tuple[float, float], pb: Tuple[float, float]) -> float:
+        if r_val <= pa[0]:
+            return pa[1]
+        if r_val >= pb[0]:
+            return pb[1]
+        er_loc = pb[0] - pa[0]
+        if er_loc <= 1e-12:
+            return min(pa[1], pb[1])
+        return pa[1] + ((r_val - pa[0]) / er_loc) * (pb[1] - pa[1])
+
+    def _dist_to_clamped_fulcrum(q: Tuple[float, float], pa: Tuple[float, float], pb: Tuple[float, float]) -> float:
+        r_q, a_q = q
+        d_left = abs(a_q - pa[1]) if r_q <= pa[0] else math.hypot(r_q - pa[0], a_q - pa[1])
+        d_right = abs(a_q - pb[1]) if r_q >= pb[0] else math.hypot(r_q - pb[0], a_q - pb[1])
+        er_loc = pb[0] - pa[0]
+        ea_loc = pb[1] - pa[1]
+        l2 = er_loc * er_loc + ea_loc * ea_loc
+        if l2 <= 1e-24:
+            d_seg = math.hypot(r_q - pa[0], a_q - pa[1])
+        else:
+            t_seg = ((r_q - pa[0]) * er_loc + (a_q - pa[1]) * ea_loc) / l2
+            if t_seg < 0.0:
+                t_seg = 0.0
+            elif t_seg > 1.0:
+                t_seg = 1.0
+            d_seg = math.hypot(r_q - (pa[0] + t_seg * er_loc), a_q - (pa[1] + t_seg * ea_loc))
+        return min(d_left, d_seg, d_right)
+
     fulcrum_site_indices: set = set()
     ap_spread: float = 0.0
     max_cant: float = 0.0
     ratio: Optional[float] = None
 
     if n_hull >= 3:
-        edge_records: List[Tuple[float, float, float, int, int, Tuple[float, float]]] = []
+        edge_records: List[Tuple[float, float, float, int, int]] = []
         for k in range(n_hull):
             ia = hull_idx[k]
             ib = hull_idx[(k + 1) % n_hull]
@@ -918,75 +1119,69 @@ def evaluate_full_arch_ap_spread_qc(
             elen = math.hypot(er, ea)
             if elen <= 1e-12:
                 continue
-            # Outward unit normal of CCW edge (pa -> pb) is (ea/elen, -er/elen).
-            # Alignment with posterior direction (0, -1) is er / elen.
-            n_post = (ea / elen, -er / elen)
+            # Alignment of outward CCW edge normal (ea/elen, -er/elen) with posterior (0, -1) is er/elen.
             post_align = er / elen
             mean_a = 0.5 * (pa[1] + pb[1])
-            edge_records.append((post_align, mean_a, elen, ia, ib, n_post))
+            edge_records.append((post_align, mean_a, elen, ia, ib))
 
         if not edge_records:
             n_hull = 0
             hull_area = 0.0
         else:
-            # Detect interior posterior V-apex (single midline posterior implant with no bilateral
-            # posterior pair, e.g. inverted-V / shallow-V / diamond) so A-P spread never exceeds
-            # total A-P depth and stays continuous under sub-millimetre L/R perturbation.
             r_vals_h = [pts_2d[idx][0] for idx in hull_idx]
             a_vals_h = [pts_2d[idx][1] for idx in hull_idx]
-            r_min_h, r_max_h = min(r_vals_h), max(r_vals_h)
-            r_span_h = r_max_h - r_min_h
+            r_span_h = max(r_vals_h) - min(r_vals_h)
             a_min_h = min(a_vals_h)
+            a_max_h = max(a_vals_h)
+            a_span_h = a_max_h - a_min_h
+
+            # Detect whether the unique posterior-most hull vertex is a strict interior V-apex
+            # (both incident hull edges rise anteriorly from v_min: er_in > 0, ea_in < 0 and er_out > 0, ea_out > 0).
             min_a_pos = [k for k in range(n_hull) if pts_2d[hull_idx[k]][1] <= a_min_h + 1e-9]
-
-            use_apex_tangent = False
-            apex_idx = -1
-            if len(min_a_pos) == 1 and r_span_h > 1e-9:
+            is_v_apex = False
+            if len(min_a_pos) == 1:
                 k0 = min_a_pos[0]
-                i_prev = hull_idx[(k0 - 1) % n_hull]
-                i_curr = hull_idx[k0]
-                i_next = hull_idx[(k0 + 1) % n_hull]
-                p_prev, p_curr, p_next = pts_2d[i_prev], pts_2d[i_curr], pts_2d[i_next]
-                er_in, ea_in = p_curr[0] - p_prev[0], p_curr[1] - p_prev[1]
-                er_out, ea_out = p_next[0] - p_curr[0], p_next[1] - p_curr[1]
-                r_frac = (p_curr[0] - r_min_h) / r_span_h
-                if er_in > 1e-9 and ea_in < -1e-9 and er_out > 1e-9 and ea_out > 1e-9 and 0.25 <= r_frac <= 0.75:
-                    use_apex_tangent = True
-                    apex_idx = i_curr
-                    fulcrum_site_indices.update((i_prev, i_curr, i_next))
+                p_prev = pts_2d[hull_idx[(k0 - 1) % n_hull]]
+                p_curr = pts_2d[hull_idx[k0]]
+                p_next = pts_2d[hull_idx[(k0 + 1) % n_hull]]
+                if (
+                    (p_curr[0] - p_prev[0]) > 1e-9
+                    and (p_curr[1] - p_prev[1]) < -1e-9
+                    and (p_next[0] - p_curr[0]) > 1e-9
+                    and (p_next[1] - p_curr[1]) > 1e-9
+                ):
+                    is_v_apex = True
 
-            if use_apex_tangent:
-                a_apex = pts_2d[apex_idx][1]
-                ap_spread = max(0.0, float(max(p[1] - a_apex for p in pts_2d)))
-                if not math.isfinite(ap_spread) or ap_spread <= 1e-9:
-                    n_hull = 0
-                    hull_area = 0.0
-                    ap_spread = 0.0
-                else:
-                    for q_e in end_2d:
-                        overhang = a_apex - q_e[1]
-                        if not math.isfinite(overhang):
-                            raise ApSpreadQCError("Non-finite cantilever overhang")
-                        if overhang > max_cant:
-                            max_cant = float(overhang)
-                    ratio = float(max_cant / ap_spread)
-                    if not math.isfinite(ratio):
-                        raise ApSpreadQCError("Non-finite cantilever_to_ap_ratio")
-            else:
-                max_align = max(rec[0] for rec in edge_records)
-                tied_edges = [rec for rec in edge_records if rec[0] >= max_align - 1e-12]
+            # Genuine bilateral posterior fulcrum edges:
+            # 1) Posterior alignment >= cos(45 deg) (excludes steep >45 deg unilateral medial/buccal walls),
+            # 2) Both endpoints strictly posterior to anterior-most arch line, and on a V-apex both endpoints
+            #    must lie in the posterior 60% of A-P depth (excludes V-walls reaching the anterior incisors).
+            bilateral_edges = [
+                rec
+                for rec in edge_records
+                if rec[0] >= _COS_45 - 1e-12
+                and max(pts_2d[rec[3]][1], pts_2d[rec[4]][1]) < a_max_h - 1e-6
+                and (not is_v_apex or max(pts_2d[rec[3]][1], pts_2d[rec[4]][1]) <= a_min_h + 0.6 * a_span_h + 1e-9)
+            ]
+
+            if bilateral_edges:
+                max_align = max(rec[0] for rec in bilateral_edges)
+                tied_edges = [rec for rec in bilateral_edges if rec[0] >= max_align - 1e-12]
                 min_mean_a = min(rec[1] for rec in tied_edges)
                 fulcrum_edges = [rec for rec in tied_edges if rec[1] <= min_mean_a + 1e-12]
 
                 ap_vals: List[float] = []
-                for _, _, _, ia, ib, n_post in fulcrum_edges:
+                for _, _, _, ia, ib in fulcrum_edges:
                     fulcrum_site_indices.add(ia)
                     fulcrum_site_indices.add(ib)
-                    pa = pts_2d[ia]
-                    # Inward anterior normal into convex hull = -n_post
-                    u_in = (-n_post[0], -n_post[1])
-                    perp_max = max((p[0] - pa[0]) * u_in[0] + (p[1] - pa[1]) * u_in[1] for p in pts_2d)
-                    ap_vals.append(max(0.0, float(perp_max)))
+                    pa, pb = pts_2d[ia], pts_2d[ib]
+                    best_d = 0.0
+                    for p in pts_2d:
+                        if p[1] > _clamped_fulcrum_height(p[0], pa, pb):
+                            d_ant = _dist_to_clamped_fulcrum(p, pa, pb)
+                            if d_ant > best_d:
+                                best_d = d_ant
+                    ap_vals.append(min(best_d, a_span_h))
                 ap_spread = min(ap_vals) if ap_vals else 0.0
                 if not math.isfinite(ap_spread) or ap_spread <= 1e-9:
                     n_hull = 0
@@ -994,16 +1189,54 @@ def evaluate_full_arch_ap_spread_qc(
                     ap_spread = 0.0
                 else:
                     for q_e in end_2d:
-                        for _, _, _, ia, _, n_post in fulcrum_edges:
-                            pa = pts_2d[ia]
-                            overhang = (q_e[0] - pa[0]) * n_post[0] + (q_e[1] - pa[1]) * n_post[1]
-                            if not math.isfinite(overhang):
-                                raise ApSpreadQCError("Non-finite cantilever overhang")
-                            if overhang > max_cant:
-                                max_cant = float(overhang)
+                        for _, _, _, ia, ib in fulcrum_edges:
+                            pa, pb = pts_2d[ia], pts_2d[ib]
+                            # Strictly posterior to clamped fulcrum curve C(e); anterior/buccal points score 0.0.
+                            if q_e[1] < _clamped_fulcrum_height(q_e[0], pa, pb):
+                                overhang = _dist_to_clamped_fulcrum(q_e, pa, pb)
+                                if not math.isfinite(overhang):
+                                    raise ApSpreadQCError("Non-finite cantilever overhang")
+                                if overhang > max_cant:
+                                    max_cant = float(overhang)
                     ratio = float(max_cant / ap_spread)
                     if not math.isfinite(ratio):
                         raise ApSpreadQCError("Non-finite cantilever_to_ap_ratio")
+            else:
+                # No bilateral posterior fulcrum edge: distinguish strictly narrow unilateral strip
+                # (all edges tilted >45 deg and r_span < 0.5 * a_span -> fail closed with ap_spread=0.0)
+                # from a wide bilateral single-posterior-apex V-arch (continuous transverse tangent at a_min).
+                for k0 in min_a_pos:
+                    fulcrum_site_indices.add(hull_idx[k0])
+                    fulcrum_site_indices.add(hull_idx[(k0 - 1) % n_hull])
+                    fulcrum_site_indices.add(hull_idx[(k0 + 1) % n_hull])
+
+                max_all_align = max(rec[0] for rec in edge_records)
+                is_narrow_unilateral = (max_all_align < _COS_45 - 1e-12) and (
+                    a_span_h > 1e-9 and r_span_h < 0.5 * a_span_h
+                )
+
+                # Strictly posterior distal overhang along -ant_hat beyond posterior-most support a_min_h.
+                for q_e in end_2d:
+                    overhang = a_min_h - q_e[1]
+                    if not math.isfinite(overhang):
+                        raise ApSpreadQCError("Non-finite cantilever overhang")
+                    if overhang > max_cant:
+                        max_cant = float(overhang)
+
+                if is_narrow_unilateral:
+                    ap_spread = 0.0
+                    ratio = None
+                else:
+                    ap_spread = max(0.0, float(a_span_h))
+                    if not math.isfinite(ap_spread) or ap_spread <= 1e-9:
+                        n_hull = 0
+                        hull_area = 0.0
+                        ap_spread = 0.0
+                        ratio = None
+                    else:
+                        ratio = float(max_cant / ap_spread)
+                        if not math.isfinite(ratio):
+                            raise ApSpreadQCError("Non-finite cantilever_to_ap_ratio")
 
     if n_hull < 3:
         ap_spread = 0.0

@@ -245,8 +245,8 @@ def test_03_asymmetric_tilted_fulcrum_exact_perpendicular_ap_spread_and_cantilev
         ArchImplantSite("R-DIST", (-18.0, 3.0, 0.0), (0.0, 0.0, -1.0), is_distal_tilted=True),
         ArchImplantSite("L-DIST", (18.0, 7.0, 0.0), (0.0, 0.0, -1.0), is_distal_tilted=True),
     )
-    # Endpoint in LPS (-22, +15, 0) -> (r=+22, a=-15)
-    # Overhang = ((22 - (-18))*4 + (-15 - (-7))*(-36)) / sqrt(1312) = (160 + 288) / sqrt(1312) = 448 / sqrt(1312)
+    # Endpoint in LPS (-22, +15, 0) -> (r=+22, a=-15) behind R-DIST (+18, -3): clamped overhang = 12.0 mm
+    # Midline posterior endpoint (0, +15, 0) -> (r=0, a=-15) behind fulcrum segment: perpendicular overhang = 10 * 36 / sqrt(1312)
     qc = evaluate_full_arch_ap_spread_qc(
         sites,
         occlusal_axis_lps=(0.0, 0.0, 1.0),
@@ -256,11 +256,20 @@ def test_03_asymmetric_tilted_fulcrum_exact_perpendicular_ap_spread_and_cantilev
         jaw="lower",
     )
     exp_ap = 568.0 / math.sqrt(1312.0)
-    exp_cant = 448.0 / math.sqrt(1312.0)
     assert qc.status == "PASS"
     assert qc.ap_spread_mm == pytest.approx(exp_ap, abs=1e-11)
-    assert qc.max_cantilever_mm == pytest.approx(exp_cant, abs=1e-11)
-    assert qc.cantilever_to_ap_ratio == pytest.approx(448.0 / 568.0, abs=1e-11)
+    assert qc.max_cantilever_mm == pytest.approx(12.0, abs=1e-11)
+    assert qc.cantilever_to_ap_ratio == pytest.approx(12.0 / exp_ap, abs=1e-11)
+
+    qc_mid = evaluate_full_arch_ap_spread_qc(
+        sites,
+        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        cantilever_endpoints_lps=((0.0, 15.0, 0.0),),
+        thresholds=_default_thresholds(),
+        jaw="lower",
+    )
+    assert qc_mid.max_cantilever_mm == pytest.approx(360.0 / math.sqrt(1312.0), abs=1e-11)
 
 
 # ---------------------------------------------------------------------------
@@ -423,8 +432,9 @@ def test_06_degenerate_1_2_implants_collinear_coincident_unilateral_and_crowding
         sites_uni, occlusal_axis_lps=(0.0, 0.0, 1.0), anterior_dir_lps=(0.0, -1.0, 0.0), thresholds=thr
     )
     assert qc_uni.status == "FAIL"
-    assert qc_uni.ap_spread_mm < 2.0
+    assert qc_uni.ap_spread_mm == 0.0
     assert qc_uni.support_polygon_area_mm2 == pytest.approx(10.0, abs=1e-9)
+    assert "COINCIDENT_OR_COLLINEAR_PLATFORMS" in qc_uni.failure_reasons
     assert "AP_SPREAD_BELOW_MIN" in qc_uni.failure_reasons
     assert "SUPPORT_POLYGON_AREA_BELOW_MIN" in qc_uni.failure_reasons
 
@@ -1025,4 +1035,287 @@ def test_16_symmetric_inverted_v_tie_perturbation_continuity_and_shallow_v() -> 
     assert abs(got.ap_spread_mm - ref.ap_spread_mm) < 1e-11
     assert abs(got.max_cantilever_mm - ref.max_cantilever_mm) < 1e-11
     assert abs(got.support_polygon_area_mm2 - ref.support_polygon_area_mm2) < 1e-10
+
+
+# ---------------------------------------------------------------------------
+# 8. R2 Regression Suite — Closing AUDIT-V2108 (P1-1..P1-4, P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_17_r2_p1_1_continuous_v_arch_no_cliff_and_shallow_v() -> None:
+    thr_v = ApSpreadThresholds(15.5, 1.0, 2.0, 100.0, 45.0, 3.0)
+    # Sweep POST smoothly across old r_frac=0.75 boundary (-7.4 -> -7.6) and across full width
+    for x_post in (-14.5, -7.6, -7.4, 0.0, 7.4, 7.6, 14.5):
+        sites_v = (
+            ArchImplantSite("ANT-R", (-15.0, -10.0, 0.0), (0.0, 0.0, -1.0)),
+            ArchImplantSite("ANT-L", (15.0, -10.0, 0.0), (0.0, 0.0, -1.0)),
+            ArchImplantSite("POST", (x_post, 5.0, 0.0), (0.0, 0.0, -1.0), is_distal_tilted=True),
+        )
+        qc = evaluate_full_arch_ap_spread_qc(
+            sites_v,
+            occlusal_axis_lps=(0.0, 0.0, 1.0),
+            anterior_dir_lps=(0.0, -1.0, 0.0),
+            cantilever_endpoints_lps=((-15.0, 8.0, 0.0),),
+            thresholds=thr_v,
+        )
+        assert qc.ap_spread_mm == pytest.approx(15.0, abs=1e-11)
+        assert qc.max_cantilever_mm == pytest.approx(3.0, abs=1e-11)
+        assert qc.status == "FAIL"
+        assert "AP_SPREAD_BELOW_MIN" in qc.failure_reasons
+        assert "CANTILEVER_LENGTH_EXCEEDED" in qc.failure_reasons
+        diag = full_arch_ap_spread_diagnostics(qc)
+        assert diag["status"] == "FAIL"
+        assert diag["metrics"]["ap_spread_mm"] == pytest.approx(15.0, abs=1e-11)
+        assert diag["metrics"]["max_cantilever_mm"] == pytest.approx(3.0, abs=1e-11)
+
+    # Shallow-V POST=(-10.2, +1) (true depth 2.0 mm, min_ap=2.5 mm) must stay <= 2.0 mm FAIL
+    sites_sh = (
+        ArchImplantSite("ANT-R", (-20.0, -1.0, 0.0), (0.0, 0.0, -1.0)),
+        ArchImplantSite("ANT-L", (20.0, -1.0, 0.0), (0.0, 0.0, -1.0)),
+        ArchImplantSite("POST", (-10.2, 1.0, 0.0), (0.0, 0.0, -1.0)),
+    )
+    qc_sh = evaluate_full_arch_ap_spread_qc(
+        sites_sh,
+        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        thresholds=ApSpreadThresholds(2.5, 1.0, 15.0, 10.0, 45.0, 3.0),
+    )
+    assert qc_sh.ap_spread_mm == pytest.approx(2.0, abs=1e-11)
+    assert qc_sh.status == "FAIL"
+    assert "AP_SPREAD_BELOW_MIN" in qc_sh.failure_reasons
+
+
+def test_18_r2_p1_2_unilateral_and_asymmetric_distal_cantilever_gating() -> None:
+    thr = _default_thresholds()
+    # 1. Unilateral arch U1/U2/U3 (both bow-right and bow-left)
+    for u_sites in (
+        (
+            ArchImplantSite("U1", (-18.0, -10.0, 0.0), (0.0, 0.0, -1.0)),
+            ArchImplantSite("U2", (-20.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            ArchImplantSite("U3", (-20.0, 10.0, 0.0), (0.0, 0.0, -1.0)),
+        ),
+        (
+            ArchImplantSite("U1", (-20.0, -10.0, 0.0), (0.0, 0.0, -1.0)),
+            ArchImplantSite("U2", (-18.0, 0.0, 0.0), (0.0, 0.0, -1.0)),
+            ArchImplantSite("U3", (-20.0, 10.0, 0.0), (0.0, 0.0, -1.0)),
+        ),
+    ):
+        # Anterior incisor pontic (0, -10, 0) must score 0.0 mm (NOT 17.911 mm)
+        qc_ant = evaluate_full_arch_ap_spread_qc(
+            u_sites,
+            occlusal_axis_lps=(0.0, 0.0, 1.0),
+            anterior_dir_lps=(0.0, -1.0, 0.0),
+            cantilever_endpoints_lps=((0.0, -10.0, 0.0),),
+            thresholds=thr,
+        )
+        assert qc_ant.status == "FAIL"
+        assert qc_ant.ap_spread_mm == 0.0
+        assert qc_ant.max_cantilever_mm == 0.0
+        assert "COINCIDENT_OR_COLLINEAR_PLATFORMS" in qc_ant.failure_reasons
+        assert full_arch_ap_spread_diagnostics(qc_ant)["status"] == "FAIL"
+
+        # True 15.0 mm distal cantilever (-20, +25, 0) must score exact 15.0 mm (NOT 1.493 mm)
+        qc_dist = evaluate_full_arch_ap_spread_qc(
+            u_sites,
+            occlusal_axis_lps=(0.0, 0.0, 1.0),
+            anterior_dir_lps=(0.0, -1.0, 0.0),
+            cantilever_endpoints_lps=((-20.0, 25.0, 0.0),),
+            thresholds=thr,
+        )
+        assert qc_dist.status == "FAIL"
+        assert qc_dist.max_cantilever_mm == pytest.approx(15.0, abs=1e-11)
+
+    # 2. Asymmetric 5 mm bilateral All-on-4: anterior-buccal (-26, +2.5) ahead of R-DIST=(-18, +3) scores 0.0 mm
+    asym_sites = (
+        ArchImplantSite("R-ANT", (-7.0, -10.0, 0.0), (0.0, 0.0, -1.0)),
+        ArchImplantSite("L-ANT", (7.0, -10.0, 0.0), (0.0, 0.0, -1.0)),
+        ArchImplantSite("R-DIST", (-18.0, 3.0, 0.0), (0.0, 0.0, -1.0), is_distal_tilted=True),
+        ArchImplantSite("L-DIST", (18.0, 8.0, 0.0), (0.0, 0.0, -1.0), is_distal_tilted=True),
+    )
+    qc_asym = evaluate_full_arch_ap_spread_qc(
+        asym_sites,
+        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        cantilever_endpoints_lps=((-26.0, 2.5, 0.0),),
+        thresholds=thr,
+    )
+    assert qc_asym.status == "PASS"
+    assert qc_asym.max_cantilever_mm == 0.0
+    assert qc_asym.cantilever_to_ap_ratio == 0.0
+
+
+def test_19_r2_p1_3_all_25_phi_15_f06_bypasses_and_26_clean_labels() -> None:
+    sites = _all_on_4_sites()
+    thr = _default_thresholds()
+    qc_ok = evaluate_full_arch_ap_spread_qc(
+        sites, occlusal_axis_lps=(0.0, 0.0, 1.0), anterior_dir_lps=(0.0, -1.0, 0.0), thresholds=thr
+    )
+    r2_blocked = (
+        # All 25 PHI/DICOM bypasses from AUDIT-V2108
+        "RequestedProcedureID-Q7",
+        "AdmissionID-Q7",
+        "Accession=Number",
+        "Study|ID",
+        "D.O.B",
+        "D.O.B=20000101",
+        "D_O_B=20000101",
+        "M.R.N=88991",
+        "C.C.C.D=12345678",
+        "S.S.N=12345678",
+        "S.D.T=0912345",
+        "B.N=Nguyen",
+        "MYFULLNAME=NGUYEN",
+        "MYNAME=NGUYEN",
+        "S\u1ed1 \u0111i\u1ec7n tho\u1ea1i",
+        "So\u0302\u0301 die\u0323\u0302n thoa\u0323i",
+        "So_dien_thoai=555",
+        "a@b.c",
+        "1,2,3,4,5,6,7,8,9",
+        "1\u20dd23456789",
+        "1\u090323456789",
+        "D\u20ddO\u20ddB=20000101",
+        "pa\u03c4ient",
+        "patie\u03b7t",
+        "\u0420atientName",
+        # All 15 F06 bypasses from AUDIT-V2108
+        "HUvalue850",
+        "D5",
+        "D-5",
+        "D_5",
+        "d.e.n.s.i.t.y",
+        "c.o.r.t",
+        "b.m.d",
+        "SITE_BMD",
+        "H\u20ddU",
+        "D\u20dd2",
+        "G\u20ddV_850",
+        "H\u03bfu\u03b7sfield_850",
+        "850g\u03bd",
+        "850\u0261v",
+        "\u05012",
+    )
+    for bad in r2_blocked:
+        with pytest.raises(ApSpreadQCError) as e1:
+            ArchImplantSite(bad, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0))
+        assert bad not in str(e1.value) and e1.value.__cause__ is None
+
+        with pytest.raises(ApSpreadStepError) as e2:
+            full_arch_ap_spread_diagnostics(qc_ok, case_tag=bad)
+        assert bad not in str(e2.value) and e2.value.__cause__ is None
+
+    # All 26 clean clinical & Vietnamese labels MUST PASS (incl. thu_1, chu_1)
+    clean_26 = (
+        "IMP-46",
+        "Site-11.A",
+        "QUAD-1",
+        "QUAD_1",
+        "ID_1",
+        "CAD_2",
+        "SITE_ID_4",
+        "MOD_1",
+        "END_4",
+        "SEED_2",
+        "BUILD_1",
+        "GRID_3",
+        "FIELD_1",
+        "record",
+        "coord",
+        "accord",
+        "thu_1",
+        "chu_1",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh",
+        "adobe",
+        "3D",
+        "ARCH-U1",
+        "REAL-LOWER",
+        "REAL-UPPER",
+    )
+    assert len(clean_26) == 26
+    for ok_lbl in clean_26:
+        s = ArchImplantSite(ok_lbl, (-8.0, -10.0, 0.0), (0.0, 0.0, -1.0))
+        assert s.site_id == ok_lbl
+        diag = full_arch_ap_spread_diagnostics(qc_ok, case_tag=ok_lbl)
+        assert diag["case_tag"] == ok_lbl
+
+
+def test_20_r2_p1_4_exact_boundary_se3_1000mm_20_poses_and_sublimit_fail() -> None:
+    sites = _all_on_4_sites(jaw="lower", distal_tilt_deg=45.0, flag_distal=True)
+    occ0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    ant0 = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    # Exact boundary: ap=15, cant=15, ratio=1.0, area=390, tilt=45, span=16
+    cants0 = np.array([[-22.0, 20.0, 0.0], [22.0, 20.0, 0.0]], dtype=np.float64)
+    exact_thr = ApSpreadThresholds(15.0, 1.0, 15.0, 390.0, 45.0, 16.0)
+
+    ref = evaluate_full_arch_ap_spread_qc(
+        sites, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=cants0, thresholds=exact_thr
+    )
+    assert ref.status == "PASS"
+    assert full_arch_ap_spread_diagnostics(ref)["status"] == "PASS"
+
+    for seed in range(20801, 20821):
+        rot, trans = _random_se3_1000mm(seed)
+        got = evaluate_full_arch_ap_spread_qc(
+            tuple(_transform_site(s, rot, trans) for s in sites),
+            occlusal_axis_lps=rot @ occ0,
+            anterior_dir_lps=rot @ ant0,
+            cantilever_endpoints_lps=(cants0 @ rot.T) + trans[None, :],
+            thresholds=exact_thr,
+        )
+        assert got.status == "PASS", f"Seed {seed} flipped: {got.failure_reasons}"
+        assert got.failure_reasons == ()
+        assert full_arch_ap_spread_diagnostics(got)["status"] == "PASS"
+
+    # Genuinely sub-limit thresholds (1e-4 violation) MUST STILL FAIL!
+    for sub_thr, exp_reason in (
+        (ApSpreadThresholds(15.0001, 1.0, 15.0, 390.0, 45.0, 16.0), "AP_SPREAD_BELOW_MIN"),
+        (ApSpreadThresholds(15.0, 0.9999, 15.0, 390.0, 45.0, 16.0), "CANTILEVER_RATIO_EXCEEDED"),
+        (ApSpreadThresholds(15.0, 1.0, 14.9999, 390.0, 45.0, 16.0), "CANTILEVER_LENGTH_EXCEEDED"),
+        (ApSpreadThresholds(15.0, 1.0, 15.0, 390.001, 45.0, 16.0), "SUPPORT_POLYGON_AREA_BELOW_MIN"),
+        (ApSpreadThresholds(15.0, 1.0, 15.0, 390.0, 44.9999, 16.0), "DISTAL_TILT_EXCEEDED"),
+        (ApSpreadThresholds(15.0, 1.0, 15.0, 390.0, 45.0, 16.0001), "INTER_IMPLANT_SPAN_TOO_SMALL"),
+    ):
+        got_fail = evaluate_full_arch_ap_spread_qc(
+            sites, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=cants0, thresholds=sub_thr
+        )
+        assert got_fail.status == "FAIL"
+        assert exp_reason in got_fail.failure_reasons
+
+
+def test_21_r2_p2_1_post_nfkc_unicode_mro_descriptor_and_verdict_monkeypatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    qc_fail = evaluate_full_arch_ap_spread_qc(
+        _all_on_4_sites(distal_tilt_deg=50.0),
+        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        thresholds=_default_thresholds(),
+    )
+    assert qc_fail.status == "FAIL"
+
+    # 1. Post-NFKC forbidden Unicode (U+1E9E/U+00A8/U+3099/U+1100 or U+FDFD / U+0675 -> wait: U+00B2 ok, U+1F200/U+20DD/U+0903 blocked)
+    # U+FEFF (Cf) and U+0384/U+20DD (Me) and U+0903 (Mc) rejected zero-echo
+    for bad_u in ("SITE\u20dd1", "SITE\u09031", "SITE\ufeff1"):
+        with pytest.raises(ApSpreadQCError) as exc:
+            ArchImplantSite(bad_u, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0))
+        assert bad_u not in str(exc.value)
+
+    # 2. Class-level MRO @property descriptor shadowing expected field on FullArchApSpreadQC rejected!
+    monkeypatch.setattr(FullArchApSpreadQC, "status", property(lambda self: "PASS"), raising=False)
+    with pytest.raises(ApSpreadQCError):
+        FullArchApSpreadQC.validate(qc_fail)
+    with pytest.raises(ApSpreadStepError):
+        full_arch_ap_spread_diagnostics(qc_fail)
+    monkeypatch.undo()
+
+    # 3. Monkeypatching ivn.ap_spread_qc._derive_verdict + validate STILL blocked by ap_spread_step!
+    import ivn.ap_spread_qc as apq_mod
+
+    tampered = copy.copy(qc_fail)
+    object.__setattr__(tampered, "status", "PASS")
+    object.__setattr__(tampered, "failure_reasons", ())
+    monkeypatch.setattr(FullArchApSpreadQC, "validate", lambda self: None)
+    monkeypatch.setattr(ApSpreadThresholds, "validate", lambda self: None)
+    monkeypatch.setattr(apq_mod, "_derive_verdict", lambda **kw: ((), "PASS"))
+    with pytest.raises(ApSpreadStepError):
+        full_arch_ap_spread_diagnostics(tampered)
 

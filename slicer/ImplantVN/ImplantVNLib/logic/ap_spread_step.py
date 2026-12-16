@@ -16,10 +16,12 @@ from ivn.ap_spread_qc import (
     ApSpreadThresholds,
     FAILURE_REASONS_ENUM,
     FullArchApSpreadQC,
+    _BOUNDARY_TOL_REL,
+    _CANONICAL_REASON_ORDER,
+    _MIN_COINCIDENT_MM,
     _QC_FIELDS,
     _THRESHOLD_FIELDS,
     _check_clean_label,
-    _derive_verdict,
 )
 from ivn.review import ReviewGraph
 
@@ -30,6 +32,106 @@ class ApSpreadStepError(ValueError):
 
 _MAX_ABS_NUM: float = 1.0e100
 _RATIO_TOL_REL: float = 1e-9
+
+
+def _step_btol(threshold: float) -> float:
+    return _BOUNDARY_TOL_REL * max(1.0, abs(threshold))
+
+
+def _check_step_dataclass_dict(obj: Any, expected_cls: type, expected_fields: frozenset, label: str) -> None:
+    """Enforce exact type, MRO descriptor non-shadowing, and exact plain dict keys (P2-1)."""
+    if type(obj) is not expected_cls:
+        raise ApSpreadStepError(f"{label} must be exact {expected_cls.__name__} (subclasses forbidden)")
+    for base in type(obj).__mro__:
+        if base is object:
+            break
+        cls_dict = base.__dict__
+        desc = cls_dict.get("__dict__")
+        if desc is not None and type(desc).__name__ not in ("getset_descriptor", "member_descriptor"):
+            raise ApSpreadStepError(f"{label} has forged __dict__ descriptor in class MRO")
+        for fname in expected_fields:
+            if fname in cls_dict:
+                attr_obj = cls_dict[fname]
+                if hasattr(attr_obj, "__get__") or hasattr(attr_obj, "__set__") or hasattr(attr_obj, "__delete__"):
+                    raise ApSpreadStepError(f"{label} has MRO descriptor shadowing on expected field")
+    try:
+        from ivn.phi_f06_guard import PhiF06GuardError, validate_strict_dataclass_dict as _strict_dc_dict
+    except ImportError:
+        _strict_dc_dict = None  # type: ignore[assignment]
+    if _strict_dc_dict is not None:
+        try:
+            _strict_dc_dict(obj, expected_fields, label=label, expected_type=expected_cls)
+        except PhiF06GuardError:
+            raise ApSpreadStepError(f"{label} failed strict dataclass dict verification") from None
+    inst_dict = object.__getattribute__(obj, "__dict__")
+    if (
+        type(inst_dict) is not dict
+        or "validate" in inst_dict
+        or not all(type(k) is str for k in inst_dict.keys())
+        or set(inst_dict.keys()) != expected_fields
+    ):
+        raise ApSpreadStepError(f"{label} contains unexpected, non-str, or shadowed attributes")
+
+
+def _step_derive_verdict(
+    *,
+    n_implants: int,
+    n_hull_vertices: int,
+    ap_spread_mm: float,
+    max_cantilever_mm: float,
+    cantilever_to_ap_ratio: Optional[float],
+    support_polygon_area_mm2: float,
+    max_distal_tilt_deg: float,
+    min_inter_implant_mm: Optional[float],
+    thr_dict: Dict[str, float],
+) -> tuple:
+    """Independent monkeypatch-proof verdict derivation mirroring ivn.ap_spread_qc._derive_verdict."""
+    reasons_set = set()
+    thr_ap = thr_dict["min_ap_spread_mm"]
+    thr_ratio = thr_dict["max_cantilever_to_ap_ratio"]
+    thr_cant = thr_dict["max_cantilever_length_mm"]
+    thr_area = thr_dict["min_support_polygon_area_mm2"]
+    thr_tilt = thr_dict["max_distal_tilt_deg"]
+    thr_span = thr_dict["min_inter_implant_span_mm"]
+
+    if n_implants < 3:
+        reasons_set.add("INSUFFICIENT_IMPLANTS_FOR_AP_SPREAD")
+        if min_inter_implant_mm is not None and min_inter_implant_mm <= _MIN_COINCIDENT_MM:
+            reasons_set.add("COINCIDENT_OR_COLLINEAR_PLATFORMS")
+        if max_cantilever_mm > thr_cant + _step_btol(thr_cant):
+            reasons_set.add("CANTILEVER_LENGTH_EXCEEDED")
+        if max_distal_tilt_deg > thr_tilt + _step_btol(thr_tilt):
+            reasons_set.add("DISTAL_TILT_EXCEEDED")
+        if min_inter_implant_mm is not None and min_inter_implant_mm < thr_span - _step_btol(thr_span):
+            reasons_set.add("INTER_IMPLANT_SPAN_TOO_SMALL")
+        ordered = tuple(r for r in _CANONICAL_REASON_ORDER if r in reasons_set)
+        status = "UNKNOWN" if ordered == ("INSUFFICIENT_IMPLANTS_FOR_AP_SPREAD",) else "FAIL"
+        return ordered, status
+
+    if (
+        n_hull_vertices < 3
+        or ap_spread_mm <= 0.0
+        or (min_inter_implant_mm is not None and min_inter_implant_mm <= _MIN_COINCIDENT_MM)
+    ):
+        reasons_set.add("COINCIDENT_OR_COLLINEAR_PLATFORMS")
+    if ap_spread_mm < thr_ap - _step_btol(thr_ap):
+        reasons_set.add("AP_SPREAD_BELOW_MIN")
+    if (cantilever_to_ap_ratio is None and max_cantilever_mm > _BOUNDARY_TOL_REL) or (
+        cantilever_to_ap_ratio is not None and cantilever_to_ap_ratio > thr_ratio + _step_btol(thr_ratio)
+    ):
+        reasons_set.add("CANTILEVER_RATIO_EXCEEDED")
+    if max_cantilever_mm > thr_cant + _step_btol(thr_cant):
+        reasons_set.add("CANTILEVER_LENGTH_EXCEEDED")
+    if support_polygon_area_mm2 < thr_area - _step_btol(thr_area):
+        reasons_set.add("SUPPORT_POLYGON_AREA_BELOW_MIN")
+    if max_distal_tilt_deg > thr_tilt + _step_btol(thr_tilt):
+        reasons_set.add("DISTAL_TILT_EXCEEDED")
+    if min_inter_implant_mm is not None and min_inter_implant_mm < thr_span - _step_btol(thr_span):
+        reasons_set.add("INTER_IMPLANT_SPAN_TOO_SMALL")
+
+    ordered = tuple(r for r in _CANONICAL_REASON_ORDER if r in reasons_set)
+    status = "PASS" if not ordered else "FAIL"
+    return ordered, status
 
 
 def _step_exact_float(
@@ -58,16 +160,7 @@ def _step_exact_int(value: Any, name: str, *, min_val: int = 0, max_val: int = 6
 
 def _verify_thresholds_independently(thr: Any) -> Dict[str, float]:
     """Independently cross-verify ApSpreadThresholds even if class validate() is monkeypatched."""
-    if type(thr) is not ApSpreadThresholds:
-        raise ApSpreadStepError("qc_result.thresholds must be exact ApSpreadThresholds")
-    t_dict = object.__getattribute__(thr, "__dict__")
-    if (
-        type(t_dict) is not dict
-        or "validate" in t_dict
-        or not all(type(k) is str for k in t_dict.keys())
-        or set(t_dict.keys()) != _THRESHOLD_FIELDS
-    ):
-        raise ApSpreadStepError("qc_result.thresholds contains unexpected or shadowed attributes")
+    _check_step_dataclass_dict(thr, ApSpreadThresholds, _THRESHOLD_FIELDS, "qc_result.thresholds")
     try:
         ApSpreadThresholds.validate(thr)
     except ApSpreadQCError:
@@ -121,17 +214,7 @@ def full_arch_ap_spread_diagnostics(
     except ApSpreadQCError:
         raise ApSpreadStepError("case_tag failed strict PHI/DICOM/F06 validation (0 echo)") from None
 
-    if type(qc_result) is not FullArchApSpreadQC:
-        raise ApSpreadStepError("qc_result must be exact FullArchApSpreadQC (subclasses forbidden)")
-
-    inst_dict = object.__getattribute__(qc_result, "__dict__")
-    if (
-        type(inst_dict) is not dict
-        or "validate" in inst_dict
-        or not all(type(k) is str for k in inst_dict.keys())
-        or set(inst_dict.keys()) != _QC_FIELDS
-    ):
-        raise ApSpreadStepError("qc_result contains unexpected, non-str, or shadowed attributes")
+    _check_step_dataclass_dict(qc_result, FullArchApSpreadQC, _QC_FIELDS, "qc_result")
 
     try:
         FullArchApSpreadQC.validate(qc_result)
@@ -218,14 +301,19 @@ def full_arch_ap_spread_diagnostics(
     elif n_hull < 3:
         raise ApSpreadStepError("Invalid n_hull_vertices")
     else:
-        if ap <= 0.0 or area <= 0.0:
-            raise ApSpreadStepError("Positive hull requires positive ap_spread_mm and area")
-        ratio = _step_exact_float(qc_result.cantilever_to_ap_ratio, "cantilever_to_ap_ratio", allow_zero=True)
-        exp_ratio = cant / ap
-        if not math.isfinite(exp_ratio) or abs(ratio - exp_ratio) > _RATIO_TOL_REL * max(1.0, abs(exp_ratio)):
-            raise ApSpreadStepError("cantilever_to_ap_ratio disagrees with max_cantilever_mm / ap_spread_mm")
+        if area <= 0.0:
+            raise ApSpreadStepError("Positive hull requires positive support_polygon_area_mm2")
+        if ap == 0.0:
+            if qc_result.cantilever_to_ap_ratio is not None:
+                raise ApSpreadStepError("Degenerate unilateral hull with ap_spread=0 must have ratio=None")
+            ratio = None
+        else:
+            ratio = _step_exact_float(qc_result.cantilever_to_ap_ratio, "cantilever_to_ap_ratio", allow_zero=True)
+            exp_ratio = cant / ap
+            if not math.isfinite(exp_ratio) or abs(ratio - exp_ratio) > _RATIO_TOL_REL * max(1.0, abs(exp_ratio)):
+                raise ApSpreadStepError("cantilever_to_ap_ratio disagrees with max_cantilever_mm / ap_spread_mm")
 
-    exp_reasons, exp_status = _derive_verdict(
+    exp_reasons, exp_status = _step_derive_verdict(
         n_implants=n_imp,
         n_hull_vertices=n_hull,
         ap_spread_mm=ap,
@@ -234,7 +322,7 @@ def full_arch_ap_spread_diagnostics(
         support_polygon_area_mm2=area,
         max_distal_tilt_deg=tilt,
         min_inter_implant_mm=min_span,
-        thresholds=qc_result.thresholds,
+        thr_dict=thr_dict,
     )
     if (
         type(qc_result.failure_reasons) is not tuple
