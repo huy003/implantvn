@@ -772,7 +772,7 @@ def _looks_like_compact_timestamp(run: str) -> bool:
     return True
 
 
-_DICOM_HASH_MASK_RES = _PHI_MASK_RES[:3]
+_DICOM_HASH_MASK_RES = _PHI_MASK_RES[:5]
 
 
 def _has_dicom_identifier_tag(text: str) -> bool:
@@ -871,6 +871,8 @@ def _non_str_section_leaf_phi_kind(obj: Any, path: str, *, check_dicom_tags: boo
     if obj is None or _is_bool_like(obj):
         return None
     if isinstance(obj, numbers.Integral):
+        if path.endswith("_vnd"):
+            return None
         ival = int(obj)
         digits = str(abs(ival))
         if len(digits) < 9 or _looks_like_compact_timestamp(digits):
@@ -893,15 +895,17 @@ def _non_str_section_leaf_phi_kind(obj: Any, path: str, *, check_dicom_tags: boo
         return kind
     try:
         rendered_obj = str(obj)
+        repr_obj = repr(obj)
     except Exception:
         raise ReportPDFError(
             f"Từ chối xuất báo cáo: {path} chứa đối tượng không thể chuỗi hóa an toàn để quét PHI."
         ) from None
-    _plain, variants = _extract_str_variants(rendered_obj, path=path)
-    for candidate in variants:
-        kind = _phi_value_kind(candidate, check_dicom_tags=check_dicom_tags)
-        if kind is not None:
-            return kind
+    for raw_text in (rendered_obj, repr_obj):
+        _plain, variants = _extract_str_variants(raw_text, path=path)
+        for candidate in variants:
+            kind = _phi_value_kind(candidate, check_dicom_tags=check_dicom_tags)
+            if kind is not None:
+                return kind
     return None
 
 
@@ -1088,13 +1092,13 @@ def _scan_phi_obj(
 
 
 def _reject_phi_values(case_data: Any) -> None:
-    """Fail closed nếu BẤT KỲ chuỗi nào trong ``case_data`` (lồng nhau) chứa PHI/thẻ DICOM/đường dẫn hệ thống.
+    """Fail closed nếu BẤT KỲ giá trị (kể cả bytes/object phi-str) trong ``case_data`` chứa PHI/thẻ DICOM/đường dẫn.
 
     Chạy TRƯỚC ``validate_case`` để thông báo lỗi schema không echo PHI. Thông báo lỗi chỉ nêu
     đường dẫn trường (khóa an toàn) + loại PHI, KHÔNG lặp lại giá trị bị chặn.
     """
     if case_data is not None and not isinstance(case_data, (int, float, bool)):
-        _scan_phi_obj(case_data, "$", check_dicom_tags=True)
+        _scan_phi_obj(case_data, "$", scan_non_str_leaves=True, check_dicom_tags=True)
 
 
 def _normalize_sections_input(sections: Any) -> tuple[Mapping[str, Any], ...]:
@@ -1294,6 +1298,11 @@ def build_report_sections(
     try:
         validate_case(case_data)
     except SchemaValidationError as exc:
+        if _phi_value_kind(str(exc), check_dicom_tags=True) is not None:
+            raise ReportPDFError(
+                "Từ chối xuất báo cáo: hồ sơ ca không hợp lệ và thông báo lỗi chứa dữ liệu nghi là PHI "
+                "(giá trị đã bị chặn)."
+            ) from None
         raise ReportPDFError(f"Hồ sơ ca không hợp lệ: {exc}") from exc
 
     if require_approved and case_data.get("review_status") != "approved":
