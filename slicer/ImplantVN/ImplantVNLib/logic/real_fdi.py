@@ -117,9 +117,8 @@ _FDI_SUM_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 _FDI_SUM_PHI_MARKER_RE = _fdi_re.compile(
-    r"(?:^|[\W_])(?:"
-    r"patient(?:[\s_.-]*(?:name|id|birth[\s_.-]*date|dob|age|sex|gender|phone|tel|email|address|mrn|ssn|cccd|cmnd|info|data|record|code|num|number))+"
-    r"|patient[\"']?\s*[:=]"
+    r"(?:"
+    r"patient"
     r"|b[eệ]nh[\s_.-]*nh[aâ]n"
     r"|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n"
     r"|ng[aà]y[\s_.-]*sinh"
@@ -147,22 +146,53 @@ _FDI_SUM_PHI_EMAIL_RE = _fdi_re.compile(
 _FDI_SUM_PHI_PHONE_RE = _fdi_re.compile(
     r"(?<![\d.])(?:"
     r"\+[1-9]\d{7,14}"
-    r"|\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:[\s./-]+\d{2,8}){0,4}"
+    r"|\(\d{2,4}\)\s*[-./]?\s*\d{2,10}(?:[\s./-]+\d{2,8}){0,4}"
+    r"|\d{3}[\s./-]\d{3}[\s./-]\d{4}"
     r"|0\d{1,3}(?:[\s./-]+\d{2,8}){1,4}"
     r")(?!\d)(?!\.\d)"
 )
+_FDI_SUM_PHI_SSN_RE = _fdi_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
 _FDI_SUM_F06_RE = _fdi_re.compile(
     r"(?:"
-    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
-    r"|(?<![A-Za-z])h(?:\.\s*|\.)?u\.?(?![A-Za-z])"
+    r"hounsfield"
+    r"|(?<![A-Za-z])h(?:[\s_.-]+|\.\s*)?u\.?(?![A-Za-z])"
+    r"|hu[\s_.-]*\d+"
+    r"|\d+[\s_.-]*hu(?![A-Za-z])"
+    r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
     r"|(?<![A-Za-z0-9])d[\s_.-]?[1-4](?![A-Za-z0-9])"
-    r"|(?:^|[\W_])misch(?:$|[\W_0-9])"
-    r"|(?:^|[\W_])lekholm(?:$|[\W_])"
-    r"|(?:^|[\W_])zarb(?:$|[\W_])"
-    r"|(?<![A-Za-z])g\.?v\.?(?![A-Za-z])"
-    r"|(?:^|[\W_])gr[ae]y[\s_.-]*values?(?:$|[\W_])"
+    r"|(?<![Ii0-9])d[1-4](?![A-Za-z0-9])"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|g[\s_.-]*v[\s_.-]*\d+"
+    r"|(?<![A-Za-z])g(?:[\s_.-]+|\.\s*)?v\.?(?![A-Za-z])"
+    r"|gr[ae]y[\s_.-]*values?"
     r")",
     _fdi_re.IGNORECASE,
+)
+_FDI_SUM_XNAV_SCHEMA_REASONS = frozenset(
+    {
+        "missing_required_label",
+        "invalid_clinical_label",
+        "approval_must_be_not_approved",
+        "missing_required_implants",
+        "empty_implants_list",
+        "missing_implant_length",
+        "missing_implant_diameter",
+        "missing_implant_transform",
+    }
+)
+_FDI_SUM_XNAV_ALLOWED_REASONS = _FDI_SUM_XNAV_SCHEMA_REASONS | frozenset(
+    {
+        "implant_length_out_of_range",
+        "implant_diameter_out_of_range",
+        "no_transforms_found",
+        "transform_non_right_handed_or_scaled_det",
+        "transform_orthogonality_error_exceeds_tolerance",
+        "transform_bottom_row_invalid",
+        "phi_or_f06_detected",
+        "not_json_serializable",
+    }
 )
 _FDI_SUM_FORBIDDEN_LIT_RE = _fdi_re.compile(
     r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
@@ -207,7 +237,9 @@ def _fdi_sum_clean_str(value: Any, field_name: str, *, max_len: int) -> str:
             digits = sum(ch.isdigit() for ch in m.group(0))
             if 8 <= digits <= 15:
                 raise FdiNavIntegrityError(f"{field_name}: suspected phone number detected (0 echo)")
-        compact = _fdi_re.sub(r"[_\-. ]+", "", cand)
+        if _FDI_SUM_PHI_SSN_RE.search(cand):
+            raise FdiNavIntegrityError(f"{field_name}: suspected SSN identifier detected (0 echo)")
+        compact = _fdi_re.sub(r"[_\-./() ]+", "", cand)
         if _fdi_re.search(r"\d{9,}", compact):
             raise FdiNavIntegrityError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
         if _FDI_SUM_FORBIDDEN_LIT_RE.search(cand):
@@ -252,7 +284,11 @@ def _verify_and_serialize_arch_qc(arch_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
         raise FdiNavIntegrityError("arch_qc must be exact ArchFdiConsistencyQC (subclasses forbidden)")
     expected_fields = frozenset(f.name for f in _fdi_dc_fields(ArchFdiConsistencyQC))
     inst_dict = object.__getattribute__(arch_qc, "__dict__")
-    if "validate" in inst_dict or set(inst_dict.keys()) != expected_fields:
+    if (
+        "validate" in inst_dict
+        or not all(type(k) is str for k in inst_dict)
+        or set(inst_dict.keys()) != expected_fields
+    ):
         raise FdiNavIntegrityError("arch_qc has unexpected or shadowed attributes")
     try:
         ArchFdiConsistencyQC.validate(arch_qc)
@@ -305,12 +341,13 @@ def _verify_and_serialize_arch_qc(arch_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
             raise FdiNavIntegrityError(f"arch_qc.{nm} not unit length")
         frame_vecs.append(np.array(vals, dtype=np.float64))
     r_ax, a_ax, o_ax = frame_vecs
+    sup_ax = o_ax if arch_qc.jaw == "lower" else -o_ax
     if (
         abs(float(np.dot(r_ax, a_ax))) > _FDI_SUM_FRAME_TOL
         or abs(float(np.dot(r_ax, o_ax))) > _FDI_SUM_FRAME_TOL
         or abs(float(np.dot(a_ax, o_ax))) > _FDI_SUM_FRAME_TOL
-        or float(np.max(np.abs(r_ax - np.cross(a_ax, o_ax)))) > _FDI_SUM_FRAME_TOL
-        or float(np.linalg.det(np.column_stack((r_ax, a_ax, o_ax)))) <= 0.999
+        or float(np.max(np.abs(r_ax - np.cross(a_ax, sup_ax)))) > _FDI_SUM_FRAME_TOL
+        or float(np.linalg.det(np.column_stack((r_ax, a_ax, sup_ax)))) <= 0.999
     ):
         raise FdiNavIntegrityError("arch_qc frame failed independent right-handed SO(3) check")
 
@@ -365,7 +402,13 @@ def _verify_and_serialize_arch_qc(arch_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
             allow_zero=True,
         )
         adj_set = set(zip(ordered_list[:-1], ordered_list[1:]))
-        if type(arch_qc.min_adjacent_pair_fdi) is not tuple or arch_qc.min_adjacent_pair_fdi not in adj_set:
+        if (
+            type(arch_qc.min_adjacent_pair_fdi) is not tuple
+            or len(arch_qc.min_adjacent_pair_fdi) != 2
+            or type(arch_qc.min_adjacent_pair_fdi[0]) is not int
+            or type(arch_qc.min_adjacent_pair_fdi[1]) is not int
+            or arch_qc.min_adjacent_pair_fdi not in adj_set
+        ):
             raise FdiNavIntegrityError("arch_qc.min_adjacent_pair_fdi invalid")
         min_adj_pair = [arch_qc.min_adjacent_pair_fdi[0], arch_qc.min_adjacent_pair_fdi[1]]
 
@@ -381,7 +424,13 @@ def _verify_and_serialize_arch_qc(arch_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
             allow_negative=False,
             allow_zero=True,
         )
-        if type(arch_qc.max_bilateral_pair_fdi) is not tuple or arch_qc.max_bilateral_pair_fdi not in set(exp_bilat):
+        if (
+            type(arch_qc.max_bilateral_pair_fdi) is not tuple
+            or len(arch_qc.max_bilateral_pair_fdi) != 2
+            or type(arch_qc.max_bilateral_pair_fdi[0]) is not int
+            or type(arch_qc.max_bilateral_pair_fdi[1]) is not int
+            or arch_qc.max_bilateral_pair_fdi not in set(exp_bilat)
+        ):
             raise FdiNavIntegrityError("arch_qc.max_bilateral_pair_fdi invalid")
         max_bilat_pair = [arch_qc.max_bilateral_pair_fdi[0], arch_qc.max_bilateral_pair_fdi[1]]
 
@@ -403,16 +452,24 @@ def _verify_and_serialize_arch_qc(arch_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
     ):
         raise FdiNavIntegrityError("arch_qc status/booleans failed independent algebraic cross-check")
 
+    exp_arch_reasons: List[str] = []
+    if not exp_side_ok:
+        exp_arch_reasons.append("quadrant_left_right_side_violation")
+    if not exp_mono_ok:
+        exp_arch_reasons.append("quadrant_mesial_distal_order_violation")
+    if not exp_space_ok:
+        exp_arch_reasons.append("adjacent_site_spacing_below_minimum")
+    if not exp_sym_ok:
+        exp_arch_reasons.append("bilateral_mirror_asymmetry_exceeds_maximum")
+
     if type(arch_qc.failure_reasons) is not tuple:
         raise FdiNavIntegrityError("arch_qc.failure_reasons must be tuple")
     reasons = [
         _fdi_sum_clean_str(r, f"arch_qc.failure_reasons[{i}]", max_len=_FDI_SUM_MAX_REASON_LEN)
         for i, r in enumerate(arch_qc.failure_reasons)
     ]
-    if exp_passed and reasons:
-        raise FdiNavIntegrityError("arch_qc PASS must not have failure_reasons")
-    if not exp_passed and not reasons:
-        raise FdiNavIntegrityError("arch_qc FAIL must include failure_reasons")
+    if reasons != exp_arch_reasons:
+        raise FdiNavIntegrityError("arch_qc.failure_reasons does not match canonical failed checks")
 
     return (
         {
@@ -457,7 +514,11 @@ def _verify_and_serialize_xnav_qc(xnav_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
         raise FdiNavIntegrityError("xnav_qc must be exact XNavExportIntegrityQC (subclasses forbidden)")
     expected_fields = frozenset(f.name for f in _fdi_dc_fields(XNavExportIntegrityQC))
     inst_dict = object.__getattribute__(xnav_qc, "__dict__")
-    if "validate" in inst_dict or set(inst_dict.keys()) != expected_fields:
+    if (
+        "validate" in inst_dict
+        or not all(type(k) is str for k in inst_dict)
+        or set(inst_dict.keys()) != expected_fields
+    ):
         raise FdiNavIntegrityError("xnav_qc has unexpected or shadowed attributes")
     try:
         XNavExportIntegrityQC.validate(xnav_qc)
@@ -546,7 +607,17 @@ def _verify_and_serialize_xnav_qc(xnav_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
     if (min_dia_m is None) != (max_dia_m is None) or (min_dia_m is not None and min_dia_m > max_dia_m):
         raise FdiNavIntegrityError("xnav_qc measured diameter bounds inconsistent")
 
+    if n_imp == 0 and (min_len_m is not None or min_dia_m is not None or xnav_qc.schema_passed):
+        raise FdiNavIntegrityError("xnav_qc n_implants == 0 cannot have measured geometry or schema_passed=True")
+
     if n_tf == 0:
+        if (
+            xnav_qc.max_orthogonality_err is not None
+            or xnav_qc.min_matrix_det is not None
+            or xnav_qc.max_matrix_det is not None
+            or xnav_qc.max_bottom_row_err is not None
+        ):
+            raise FdiNavIntegrityError("xnav_qc transform metrics must be None when n_transforms_checked == 0")
         max_o = min_d = max_d = max_b = None
         exp_frames_ok = False
     else:
@@ -560,7 +631,22 @@ def _verify_and_serialize_xnav_qc(xnav_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
         )
         if min_d > max_d:
             raise FdiNavIntegrityError("xnav_qc determinant bounds inverted")
-        exp_frames_ok = (max_o <= max_ortho_req) and (min_d > 0.999) and (max_b <= max_ortho_req)
+        if n_tf == 1 and abs(min_d - max_d) > 1e-12:
+            raise FdiNavIntegrityError("xnav_qc min_matrix_det must equal max_matrix_det when n_transforms_checked == 1")
+        if max_o < 1e50:
+            det_hi = (1.0 + max_o) ** 1.5 + 1e-9
+            if abs(min_d) > det_hi or abs(max_d) > det_hi:
+                raise FdiNavIntegrityError("xnav_qc determinant inconsistent with max_orthogonality_err")
+            if max_o < 1.0:
+                det_lo = max(0.0, (1.0 - max_o) ** 1.5 - 1e-9)
+                if abs(min_d) < det_lo or abs(max_d) < det_lo:
+                    raise FdiNavIntegrityError("xnav_qc determinant inconsistent with max_orthogonality_err")
+        exp_frames_ok = (
+            (max_o <= max_ortho_req)
+            and (min_d > 0.999)
+            and (max_d < 1.001)
+            and (max_b <= max_ortho_req)
+        )
         if (n_bad_tf == 0) != exp_frames_ok:
             raise FdiNavIntegrityError("xnav_qc n_failed_transforms inconsistent with frame metrics")
 
@@ -586,14 +672,61 @@ def _verify_and_serialize_xnav_qc(xnav_qc: Any) -> _FdiTuple[Dict[str, Any], Lis
 
     if type(xnav_qc.failure_reasons) is not tuple:
         raise FdiNavIntegrityError("xnav_qc.failure_reasons must be tuple")
-    reasons = [
-        _fdi_sum_clean_str(r, f"xnav_qc.failure_reasons[{i}]", max_len=_FDI_SUM_MAX_REASON_LEN)
-        for i, r in enumerate(xnav_qc.failure_reasons)
-    ]
+    reasons: List[str] = []
+    seen_xreasons = set()
+    for i, r in enumerate(xnav_qc.failure_reasons):
+        if type(r) is not str or r not in _FDI_SUM_XNAV_ALLOWED_REASONS:
+            raise FdiNavIntegrityError(f"xnav_qc.failure_reasons[{i}]: non-allowlisted reason code (0 echo)")
+        if r in seen_xreasons:
+            raise FdiNavIntegrityError(f"xnav_qc.failure_reasons[{i}]: duplicate reason code")
+        seen_xreasons.add(r)
+        reasons.append(r)
     if exp_passed and reasons:
         raise FdiNavIntegrityError("xnav_qc PASS must not have failure_reasons")
     if not exp_passed and not reasons:
         raise FdiNavIntegrityError("xnav_qc FAIL must include failure_reasons")
+    if (not xnav_qc.schema_passed) != bool(seen_xreasons & _FDI_SUM_XNAV_SCHEMA_REASONS):
+        raise FdiNavIntegrityError("xnav_qc.failure_reasons schema codes contradict schema_passed")
+    exp_len_oor = (
+        n_imp > 0
+        and min_len_m is not None
+        and max_len_m is not None
+        and (min_len_m < min_len_req or max_len_m > max_len_req)
+    )
+    if ("implant_length_out_of_range" in seen_xreasons) != exp_len_oor:
+        raise FdiNavIntegrityError("xnav_qc.failure_reasons length code contradicts measured length")
+    exp_dia_oor = (
+        min_dia_m is not None
+        and max_dia_m is not None
+        and (min_dia_m < min_dia_req or max_dia_m > max_dia_req)
+    )
+    if ("implant_diameter_out_of_range" in seen_xreasons) != exp_dia_oor:
+        raise FdiNavIntegrityError("xnav_qc.failure_reasons diameter code contradicts measured diameter")
+    if n_tf == 0:
+        if "no_transforms_found" not in seen_xreasons or bool(
+            seen_xreasons
+            & {
+                "transform_non_right_handed_or_scaled_det",
+                "transform_orthogonality_error_exceeds_tolerance",
+                "transform_bottom_row_invalid",
+            }
+        ):
+            raise FdiNavIntegrityError("xnav_qc.failure_reasons transform codes contradict n_transforms_checked == 0")
+    else:
+        if "no_transforms_found" in seen_xreasons:
+            raise FdiNavIntegrityError("xnav_qc.failure_reasons forbids no_transforms_found when n_tf > 0")
+        if ("transform_non_right_handed_or_scaled_det" in seen_xreasons) != (
+            not (min_d > 0.999 and max_d < 1.001)
+        ):
+            raise FdiNavIntegrityError("xnav_qc.failure_reasons det code contradicts measured determinant")
+        if ("transform_orthogonality_error_exceeds_tolerance" in seen_xreasons) != (max_o > max_ortho_req):
+            raise FdiNavIntegrityError("xnav_qc.failure_reasons ortho code contradicts measured orthogonality")
+        if ("transform_bottom_row_invalid" in seen_xreasons) != (max_b > max_ortho_req):
+            raise FdiNavIntegrityError("xnav_qc.failure_reasons bottom_row code contradicts measured bottom row")
+    if "phi_or_f06_detected" in seen_xreasons:
+        raise FdiNavIntegrityError("xnav_qc.failure_reasons phi code contradicts phi_free == True")
+    if ("not_json_serializable" in seen_xreasons) != (not xnav_qc.json_serializable):
+        raise FdiNavIntegrityError("xnav_qc.failure_reasons json code contradicts json_serializable")
 
     return (
         {

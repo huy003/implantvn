@@ -550,9 +550,8 @@ _ARCH_DASH_MAP = {
     cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 _ARCH_PHI_MARKER_RE = _arch_re.compile(
-    r"(?:^|[\W_])(?:"
-    r"patient(?:[\s_.-]*(?:name|id|birth[\s_.-]*date|dob|age|sex|gender|phone|tel|email|address|mrn|ssn|cccd|cmnd|info|data|record|code|num|number))+"
-    r"|patient[\"']?\s*[:=]"
+    r"(?:"
+    r"patient"
     r"|b[eệ]nh[\s_.-]*nh[aâ]n"
     r"|h[oọ][\s_.-]*(?:v[aà][\s_.-]*)?t[eê]n"
     r"|ng[aà]y[\s_.-]*sinh"
@@ -576,16 +575,30 @@ _ARCH_PHI_PATH_RE = _arch_re.compile(
 _ARCH_PHI_EMAIL_RE = _arch_re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
 )
+_ARCH_PHI_PHONE_RE = _arch_re.compile(
+    r"(?<![\d.])(?:"
+    r"\+[1-9]\d{7,14}"
+    r"|\(\d{2,4}\)\s*[-./]?\s*\d{2,10}(?:[\s./-]+\d{2,8}){0,4}"
+    r"|\d{3}[\s./-]\d{3}[\s./-]\d{4}"
+    r"|0\d{1,3}(?:[\s./-]+\d{2,8}){1,4}"
+    r")(?!\d)(?!\.\d)"
+)
+_ARCH_PHI_SSN_RE = _arch_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d)")
 _ARCH_F06_RE = _arch_re.compile(
     r"(?:"
-    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
-    r"|(?<![A-Za-z])h(?:\.\s*|\.)?u\.?(?![A-Za-z])"
+    r"hounsfield"
+    r"|(?<![A-Za-z])h(?:[\s_.-]+|\.\s*)?u\.?(?![A-Za-z])"
+    r"|hu[\s_.-]*\d+"
+    r"|\d+[\s_.-]*hu(?![A-Za-z])"
+    r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
     r"|(?<![A-Za-z0-9])d[\s_.-]?[1-4](?![A-Za-z0-9])"
-    r"|(?:^|[\W_])misch(?:$|[\W_0-9])"
-    r"|(?:^|[\W_])lekholm(?:$|[\W_])"
-    r"|(?:^|[\W_])zarb(?:$|[\W_])"
-    r"|(?<![A-Za-z])g\.?v\.?(?![A-Za-z])"
-    r"|(?:^|[\W_])gr[ae]y[\s_.-]*values?(?:$|[\W_])"
+    r"|(?<![Ii0-9])d[1-4](?![A-Za-z0-9])"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|g[\s_.-]*v[\s_.-]*\d+"
+    r"|(?<![A-Za-z])g(?:[\s_.-]+|\.\s*)?v\.?(?![A-Za-z])"
+    r"|gr[ae]y[\s_.-]*values?"
     r")",
     _arch_re.IGNORECASE,
 )
@@ -618,7 +631,13 @@ def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
             dom = m.group("dom")
             if _arch_re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
                 raise FdiAssignError(f"{field_name}: suspected email address detected (0 echo)")
-        compact = _arch_re.sub(r"[_\-. ]+", "", cand)
+        for m in _ARCH_PHI_PHONE_RE.finditer(cand):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 8 <= digits <= 15:
+                raise FdiAssignError(f"{field_name}: suspected phone number detected (0 echo)")
+        if _ARCH_PHI_SSN_RE.search(cand):
+            raise FdiAssignError(f"{field_name}: suspected SSN identifier detected (0 echo)")
+        compact = _arch_re.sub(r"[_\-./() ]+", "", cand)
         if _arch_re.search(r"\d{9,}", compact):
             raise FdiAssignError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
         if _ARCH_F06_RE.search(cand):
@@ -741,13 +760,16 @@ def _arch_normalize3(vec: Tuple[float, float, float], name: str) -> np.ndarray:
 def _arch_build_frame(
     occlusal_axis_lps: _ArchAny,
     anterior_dir_lps: _ArchAny,
+    jaw: str,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build right-handed ``SO(3)`` arch frame ``(right_hat, ant_hat, occ_hat)`` in ``CBCT_LPS``.
+    """Build anatomical ``SO(3)`` arch frame ``(right_hat, ant_hat, occ_hat)`` in ``CBCT_LPS``.
 
-    ``occ_hat`` is the superior/cranial occlusal-plane normal (``+Z`` in canonical ``CBCT_LPS``),
-    ``ant_hat`` is orthogonalized patient-anterior (``-Y`` in canonical ``CBCT_LPS``), and
-    ``right_hat = ant_hat x occ_hat`` points toward anatomical patient-right (``-X`` in canonical
-    ``CBCT_LPS``) so ``det([right_hat | ant_hat | occ_hat]) = +1`` for both upper and lower arches.
+    Matches ``ivn.guide_pipeline.occlusal_axis(pts, jaw)`` convention: ``occ_hat`` points
+    root-to-occlusal (``+Z`` superior for ``lower``, ``-Z`` inferior for ``upper``).
+    Anatomical superior is ``superior_hat = occ_hat if jaw == "lower" else -occ_hat`` (``+Z``),
+    ``ant_hat`` is orthogonalized patient-anterior (``-Y``), and
+    ``right_hat = ant_hat x superior_hat`` points toward anatomical patient-right (``-X``)
+    so ``det([right_hat | ant_hat | superior_hat]) = +1`` for both jaws under any ``SE(3)`` pose.
     """
     occ_hat = _arch_normalize3(_arch_strict_vec3(occlusal_axis_lps, "occlusal_axis_lps"), "occlusal_axis_lps")
     ant_raw = _arch_normalize3(_arch_strict_vec3(anterior_dir_lps, "anterior_dir_lps"), "anterior_dir_lps")
@@ -759,7 +781,8 @@ def _arch_build_frame(
     if not math.isfinite(ant_norm) or ant_norm <= _ARCH_COLINEAR_TOL:
         raise FdiAssignError("anterior_dir_lps is collinear with occlusal_axis_lps")
     ant_hat = ant_perp / ant_norm
-    right_raw = np.cross(ant_hat, occ_hat)
+    superior_hat = occ_hat if jaw == "lower" else -occ_hat
+    right_raw = np.cross(ant_hat, superior_hat)
     r_norm = math.hypot(float(right_raw[0]), float(right_raw[1]), float(right_raw[2]))
     if not math.isfinite(r_norm) or r_norm <= _ARCH_COLINEAR_TOL:
         raise FdiAssignError("Degenerate anatomical arch frame")
@@ -817,7 +840,11 @@ class ArchFdiConsistencyQC:
         if type(self) is not ArchFdiConsistencyQC:
             raise FdiAssignError("ArchFdiConsistencyQC subclasses are forbidden")
         inst_dict = object.__getattribute__(self, "__dict__")
-        if "validate" in inst_dict or set(inst_dict.keys()) != _ARCH_QC_FIELD_NAMES:
+        if (
+            "validate" in inst_dict
+            or not all(type(k) is str for k in inst_dict)
+            or set(inst_dict.keys()) != _ARCH_QC_FIELD_NAMES
+        ):
             raise FdiAssignError("ArchFdiConsistencyQC has unexpected or shadowed attributes")
 
         if type(self.measurement_label) is not str or self.measurement_label != "ESTIMATED":
@@ -877,10 +904,11 @@ class ArchFdiConsistencyQC:
             or abs(float(np.dot(a_ax, o_ax))) > _ARCH_FRAME_TOL
         ):
             raise FdiAssignError("arch frame axes must be pairwise orthogonal")
-        cross_ao = np.cross(a_ax, o_ax)
-        if float(np.max(np.abs(r_ax - cross_ao))) > _ARCH_FRAME_TOL:
-            raise FdiAssignError("right_axis_lps must equal anterior_axis_lps x occlusal_axis_lps (right-handed)")
-        det_frame = float(np.linalg.det(np.column_stack((r_ax, a_ax, o_ax))))
+        sup_ax = o_ax if self.jaw == "lower" else -o_ax
+        cross_as = np.cross(a_ax, sup_ax)
+        if float(np.max(np.abs(r_ax - cross_as))) > _ARCH_FRAME_TOL:
+            raise FdiAssignError("right_axis_lps must equal anterior_axis_lps x superior_axis_lps (right-handed)")
+        det_frame = float(np.linalg.det(np.column_stack((r_ax, a_ax, sup_ax))))
         if not math.isfinite(det_frame) or det_frame <= 0.999:
             raise FdiAssignError("arch frame must be right-handed SO(3) (det > 0.999)")
 
@@ -980,14 +1008,23 @@ class ArchFdiConsistencyQC:
         ):
             raise FdiAssignError("ArchFdiConsistencyQC status/pass flags contradict measured values")
 
+        exp_reasons_list: _ArchList[str] = []
+        if not exp_side_ok:
+            exp_reasons_list.append("quadrant_left_right_side_violation")
+        if not exp_mono_ok:
+            exp_reasons_list.append("quadrant_mesial_distal_order_violation")
+        if not exp_space_ok:
+            exp_reasons_list.append("adjacent_site_spacing_below_minimum")
+        if not exp_sym_ok:
+            exp_reasons_list.append("bilateral_mirror_asymmetry_exceeds_maximum")
+        exp_reasons = tuple(exp_reasons_list)
+
         if type(self.failure_reasons) is not tuple:
-            raise FdiAssignError("failure_reasons must be a tuple of clean strings")
+            raise FdiAssignError("failure_reasons must be a tuple of canonical enum codes")
         for idx, reason in enumerate(self.failure_reasons):
             _arch_check_clean_str(reason, f"failure_reasons[{idx}]")
-        if exp_passed and len(self.failure_reasons) != 0:
-            raise FdiAssignError("PASS ArchFdiConsistencyQC must have empty failure_reasons")
-        if not exp_passed and len(self.failure_reasons) == 0:
-            raise FdiAssignError("FAIL ArchFdiConsistencyQC must report non-empty failure_reasons")
+        if self.failure_reasons != exp_reasons:
+            raise FdiAssignError("failure_reasons must match exact canonical codes for failed checks")
 
 
 _ARCH_QC_FIELD_NAMES = frozenset(f.name for f in _arch_dc_fields(ArchFdiConsistencyQC))
@@ -1005,11 +1042,12 @@ def evaluate_arch_fdi_anatomical_ordering(
 ) -> ArchFdiConsistencyQC:
     """Evaluate exact ``SE(3)``-invariant anatomical ordering & bilateral symmetry of FDI positions.
 
-    Builds the midline-centered right-handed ``SO(3)`` arch frame ``(right_hat, ant_hat, occ_hat)``
-    where ``occ_hat`` is the superior/cranial occlusal-plane normal (``+Z`` in canonical ``CBCT_LPS``),
-    ``ant_hat`` is orthogonalized patient-anterior (``-Y`` in canonical ``CBCT_LPS``), and
-    ``right_hat = ant_hat x occ_hat`` points toward anatomical patient-right (``-X`` in canonical
-    ``CBCT_LPS``) for both upper and lower arches.
+    Builds the midline-centered anatomical ``SO(3)`` arch frame ``(right_hat, ant_hat, occ_hat)``
+    matching ``ivn.guide_pipeline.occlusal_axis(pts, jaw)``: ``occ_hat`` points root-to-occlusal
+    (``+Z`` superior for ``lower``, ``-Z`` inferior for ``upper`` in canonical ``CBCT_LPS``),
+    ``superior_hat = occ_hat if jaw == "lower" else -occ_hat``, ``ant_hat`` is orthogonalized
+    patient-anterior (``-Y``), and ``right_hat = ant_hat x superior_hat`` points toward anatomical
+    patient-right (``-X``) for both upper and lower arches.
 
     Zero hardcoded clinical thresholds: ``jaw``, ``min_adjacent_spacing_mm > 0``, and
     ``max_bilateral_asymmetry_mm >= 0`` are mandatory keyword-only parameters.
@@ -1025,7 +1063,7 @@ def evaluate_arch_fdi_anatomical_ordering(
     )
     mid = _arch_strict_vec3(midline_lps, "midline_lps")
     mid_arr = np.array(mid, dtype=np.float64)
-    right_hat, ant_hat, occ_hat = _arch_build_frame(occlusal_axis_lps, anterior_dir_lps)
+    right_hat, ant_hat, occ_hat = _arch_build_frame(occlusal_axis_lps, anterior_dir_lps, jaw)
 
     if fdi_positions_lps is None or isinstance(fdi_positions_lps, (bool, np.bool_, str, bytes, bytearray, set, frozenset)):
         raise FdiAssignError("fdi_positions_lps must be a mapping or sequence of (fdi, pos_lps) pairs")
@@ -1084,32 +1122,26 @@ def evaluate_arch_fdi_anatomical_ordering(
         if expected_sign * local_coords[code][0] <= 0.0:
             side_violations.append(code)
 
-    # 2. Monotonic mesial-to-distal angular progression (slot 1 -> 8) within each quadrant.
-    # Anchor the polar pivot along the sagittal midline strictly posterior to a_min so
-    # flat anterior arcs, parallel posterior walls, and inward-curving 3rd molars all sweep
-    # strictly monotonically while staying invariant to translating midline_lps along ant_hat.
-    a_min = min(local_coords[c][1] for c in ordered_fdis)
-    r_max = max(abs(local_coords[c][0]) for c in ordered_fdis)
-    pivot_offset = 0.1 * max(r_max, 1.0)
-    a_pivot = a_min - pivot_offset
-    if not math.isfinite(a_pivot):
-        raise FdiAssignError("arch angular pivot overflow")
-
+    # 2. Exact decoupled per-quadrant mesial-to-distal progression (slot 1 -> 8).
+    # Within each quadrant independently (signed lateral r_s = expected_sign * r, anterior a = (p - mid) . ant_hat):
+    # each consecutive present pair (t_i, t_j) with slot_i < slot_j must progress strictly posteriorly
+    # (da = a_j - a_i < -1e-6) OR remain flat anteriorly while progressing strictly laterally
+    # (abs(da) <= 1e-6 and dr = r_sj - r_si > 1e-6).
     mono_violations: _ArchList[Tuple[int, int]] = []
     quad_pair = (1, 2) if jaw == "upper" else (4, 3)
     for quad in quad_pair:
         q_codes = [quad * 10 + slot for slot in range(1, 9) if (quad * 10 + slot) in pos_map]
         expected_sign = 1.0 if quad in _ARCH_RIGHT_QUADRANTS else -1.0
-        thetas: _ArchList[float] = []
-        for code in q_codes:
-            r_val, a_val, _ = local_coords[code]
-            da = a_val - a_pivot
-            if not math.isfinite(da):
-                raise FdiAssignError(f"arch angle delta overflow for FDI {code}")
-            thetas.append(math.atan2(expected_sign * r_val, da))
         for k in range(len(q_codes) - 1):
-            if not (thetas[k + 1] > thetas[k]):
-                mono_violations.append((q_codes[k], q_codes[k + 1]))
+            c_i, c_j = q_codes[k], q_codes[k + 1]
+            r_i, a_i, _ = local_coords[c_i]
+            r_j, a_j, _ = local_coords[c_j]
+            da = a_j - a_i
+            dr = expected_sign * (r_j - r_i)
+            if not (math.isfinite(da) and math.isfinite(dr)):
+                raise FdiAssignError(f"arch ordering delta overflow for FDI pair ({c_i}, {c_j})")
+            if not ((da < -1e-6) or (abs(da) <= 1e-6 and dr > 1e-6)):
+                mono_violations.append((c_i, c_j))
 
     # 3. Pairwise minimum spacing among adjacent sites in canonical arch order.
     n_adj = max(0, len(ordered_fdis) - 1)

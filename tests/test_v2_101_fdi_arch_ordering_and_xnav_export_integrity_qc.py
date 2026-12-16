@@ -164,10 +164,11 @@ def _snapshot_review_graph(g: ReviewGraph) -> Tuple[Dict[str, Tuple[str, int, st
 @pytest.mark.parametrize("jaw", ["upper", "lower"])
 def test_01_valid_full_arch_upper_and_lower_pass_with_analytic_metrics(jaw: str) -> None:
     pts = _make_symmetric_arch_lps(jaw, z_plane_mm=12.0 if jaw == "upper" else -8.0)
+    occ = (0.0, 0.0, 1.0 if jaw == "lower" else -1.0)
     qc = evaluate_arch_fdi_anatomical_ordering(
         pts,
         jaw=jaw,
-        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        occlusal_axis_lps=occ,
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -1.0, 0.0),
         min_adjacent_spacing_mm=5.0,
@@ -186,7 +187,7 @@ def test_01_valid_full_arch_upper_and_lower_pass_with_analytic_metrics(jaw: str)
     assert qc.requires_doctor_confirmation is True
     assert qc.right_axis_lps == pytest.approx((-1.0, 0.0, 0.0), abs=1e-12)
     assert qc.anterior_axis_lps == pytest.approx((0.0, -1.0, 0.0), abs=1e-12)
-    assert qc.occlusal_axis_lps == pytest.approx((0.0, 0.0, 1.0), abs=1e-12)
+    assert qc.occlusal_axis_lps == pytest.approx(occ, abs=1e-12)
     # Analytic bilateral symmetry = exact 0.0 mm
     assert qc.max_bilateral_asymmetry_mm_measured == pytest.approx(0.0, abs=1e-12)
     # Analytic minimum adjacent distance across consecutive arch-order teeth
@@ -217,7 +218,7 @@ def test_02_valid_partial_and_single_site_arches_pass(
     qc = evaluate_arch_fdi_anatomical_ordering(
         pts,
         jaw=jaw,
-        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        occlusal_axis_lps=(0.0, 0.0, 1.0 if jaw == "lower" else -1.0),
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -1.0, 0.0),
         min_adjacent_spacing_mm=4.0,
@@ -253,7 +254,7 @@ def test_03_flat_anterior_inward_molar_and_shifted_ap_midline_pass() -> None:
         qc = evaluate_arch_fdi_anatomical_ordering(
             pts,
             jaw="upper",
-            occlusal_axis_lps=(0.0, 0.0, 1.0),
+            occlusal_axis_lps=(0.0, 0.0, -1.0),
             midline_lps=(0.0, mid_y, 5.0),
             anterior_dir_lps=(0.0, -1.0, 0.0),
             min_adjacent_spacing_mm=5.0,
@@ -272,7 +273,7 @@ def test_04_swapped_left_right_quadrants_fail(jaw: str) -> None:
     qc = evaluate_arch_fdi_anatomical_ordering(
         swapped,
         jaw=jaw,
-        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        occlusal_axis_lps=(0.0, 0.0, 1.0 if jaw == "lower" else -1.0),
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -1.0, 0.0),
         min_adjacent_spacing_mm=4.0,
@@ -332,7 +333,7 @@ def test_06_transposed_tooth_numbering_fails_monotonic_order(jaw: str, fdi_a: in
     qc = evaluate_arch_fdi_anatomical_ordering(
         pts,
         jaw=jaw,
-        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        occlusal_axis_lps=(0.0, 0.0, 1.0 if jaw == "lower" else -1.0),
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -1.0, 0.0),
         min_adjacent_spacing_mm=1.0,
@@ -353,7 +354,7 @@ def test_07_contralateral_asymmetry_analytic_distance_and_fail() -> None:
     qc_fail = evaluate_arch_fdi_anatomical_ordering(
         pts,
         jaw="upper",
-        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        occlusal_axis_lps=(0.0, 0.0, -1.0),
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -1.0, 0.0),
         min_adjacent_spacing_mm=3.0,
@@ -369,7 +370,7 @@ def test_07_contralateral_asymmetry_analytic_distance_and_fail() -> None:
     qc_pass = evaluate_arch_fdi_anatomical_ordering(
         pts,
         jaw="upper",
-        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        occlusal_axis_lps=(0.0, 0.0, -1.0),
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -1.0, 0.0),
         min_adjacent_spacing_mm=3.0,
@@ -424,7 +425,7 @@ def test_09_se3_1000mm_and_permutation_invariance_arch_fdi(jaw: str) -> None:
     base_pts[t_key] = (x0 + 1.5, y0 - 1.0, z0 + 1.3228756555322954)
 
     mid0 = np.array([2.0, -3.5, 4.25], dtype=np.float64)
-    occ0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    occ0 = np.array([0.0, 0.0, 1.0 if jaw == "lower" else -1.0], dtype=np.float64)
     ant0 = np.array([0.0, -1.0, 0.0], dtype=np.float64)
     pts0 = {k: tuple(float(v) for v in (np.array(p) + mid0)) for k, p in base_pts.items()}
 
@@ -1247,10 +1248,18 @@ def test_22_real_lower_and_real_upper_end_to_end_qc_and_se3_invariance(tmp_path:
                 c = band.mean(axis=0) if len(band) else sp[int(np.argmin(np.abs(ang - q_val)))]
                 fdi_pts[side_q * 10 + slot] = (float(c[0]), float(c[1]), float(c[2]))
 
+        from ivn.guide_pipeline import occlusal_axis as _gp_occlusal_axis
+
+        occ_real = _gp_occlusal_axis(pts, jaw)
+        if jaw == "lower":
+            assert occ_real[2] > 0.9
+        else:
+            assert occ_real[2] < -0.9
+
         arch_qc = evaluate_arch_fdi_anatomical_ordering(
             fdi_pts,
             jaw=jaw,
-            occlusal_axis_lps=(0.0, 0.0, 1.0),
+            occlusal_axis_lps=occ_real,
             midline_lps=midline,
             anterior_dir_lps=(0.0, -1.0, 0.0),
             min_adjacent_spacing_mm=2.0,
@@ -1265,7 +1274,7 @@ def test_22_real_lower_and_real_upper_end_to_end_qc_and_se3_invariance(tmp_path:
         arch_qc_se3 = evaluate_arch_fdi_anatomical_ordering(
             fdi_pts_se3,
             jaw=jaw,
-            occlusal_axis_lps=R @ np.array([0.0, 0.0, 1.0]),
+            occlusal_axis_lps=R @ occ_real,
             midline_lps=R @ np.array(midline) + t_shift,
             anterior_dir_lps=R @ np.array([0.0, -1.0, 0.0]),
             min_adjacent_spacing_mm=2.0,
@@ -1282,7 +1291,7 @@ def test_22_real_lower_and_real_upper_end_to_end_qc_and_se3_invariance(tmp_path:
         arch_qc_swapped = evaluate_arch_fdi_anatomical_ordering(
             swapped_real,
             jaw=jaw,
-            occlusal_axis_lps=(0.0, 0.0, 1.0),
+            occlusal_axis_lps=occ_real,
             midline_lps=midline,
             anterior_dir_lps=(0.0, -1.0, 0.0),
             min_adjacent_spacing_mm=2.0,
@@ -1358,7 +1367,7 @@ def test_23_arch_fdi_non_orthogonal_anterior_dir_gram_schmidt_projected() -> Non
     qc = evaluate_arch_fdi_anatomical_ordering(
         pts,
         jaw="upper",
-        occlusal_axis_lps=(0.0, 0.0, 2.5),
+        occlusal_axis_lps=(0.0, 0.0, -2.5),
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -math.sqrt(3.0), 1.0),
         min_adjacent_spacing_mm=4.0,
@@ -1367,7 +1376,7 @@ def test_23_arch_fdi_non_orthogonal_anterior_dir_gram_schmidt_projected() -> Non
     assert qc.status == "PASS"
     assert qc.right_axis_lps == pytest.approx((-1.0, 0.0, 0.0), abs=1e-12)
     assert qc.anterior_axis_lps == pytest.approx((0.0, -1.0, 0.0), abs=1e-12)
-    assert qc.occlusal_axis_lps == pytest.approx((0.0, 0.0, 1.0), abs=1e-12)
+    assert qc.occlusal_axis_lps == pytest.approx((0.0, 0.0, -1.0), abs=1e-12)
 
 
 def test_24_arch_fdi_colocated_same_quadrant_teeth_fail_both_order_and_spacing() -> None:
@@ -1393,7 +1402,7 @@ def test_25_arch_fdi_sequence_of_pairs_input_order_independent() -> None:
     pairs_rev = list(reversed(pairs_fwd))
     kw = dict(
         jaw="upper",
-        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        occlusal_axis_lps=(0.0, 0.0, -1.0),
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -1.0, 0.0),
         min_adjacent_spacing_mm=4.0,
@@ -1502,7 +1511,7 @@ def test_31_summary_rejects_non_dataclass_subclasses_and_extra_attributes() -> N
     arch_ok = evaluate_arch_fdi_anatomical_ordering(
         _make_symmetric_arch_lps("upper"),
         jaw="upper",
-        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        occlusal_axis_lps=(0.0, 0.0, -1.0),
         midline_lps=(0.0, 0.0, 0.0),
         anterior_dir_lps=(0.0, -1.0, 0.0),
         min_adjacent_spacing_mm=4.0,
@@ -1559,3 +1568,442 @@ def test_32_summary_only_arch_or_only_xnav_and_vietnamese_clean_tag() -> None:
     # Vietnamese diacritic + letter + colon ("bên:") must NOT false-positive as Windows drive letter
     s_vn = fdi_and_xnav_integrity_summary(arch_ok, xnav_ok, case_tag="Kiểm đối xứng hai bên: đạt")
     assert s_vn["overall_status"] == "PASS" and s_vn["phi_free"] is True
+
+
+# ---------------------------------------------------------------------------
+# Section F: AUDIT-V2101 R2 Regression Suite (P1-1..P1-4, P2-1..P2-2, P3-1..P3-2)
+# ---------------------------------------------------------------------------
+
+def test_33_p1_1_upper_jaw_root_to_occlusal_handedness_and_lr_swap() -> None:
+    pts_upper = _make_symmetric_arch_lps("upper")
+    # Root-to-occlusal for upper jaw is -Z (matches ivn.guide_pipeline.occlusal_axis(pts, "upper")).
+    qc_ok = evaluate_arch_fdi_anatomical_ordering(
+        pts_upper,
+        jaw="upper",
+        occlusal_axis_lps=(0.0, 0.0, -1.0),
+        midline_lps=(0.0, 0.0, 0.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        min_adjacent_spacing_mm=4.0,
+        max_bilateral_asymmetry_mm=1e-9,
+    )
+    assert qc_ok.status == "PASS" and qc_ok.quadrant_side_violations == ()
+    assert qc_ok.right_axis_lps == pytest.approx((-1.0, 0.0, 0.0), abs=1e-12)
+
+    # L/R-swapped Q1 <-> Q2 upper arch MUST FAIL all teeth!
+    swapped = {(20 + (k % 10) if (k // 10) == 1 else 10 + (k % 10)): v for k, v in pts_upper.items()}
+    qc_swap = evaluate_arch_fdi_anatomical_ordering(
+        swapped,
+        jaw="upper",
+        occlusal_axis_lps=(0.0, 0.0, -1.0),
+        midline_lps=(0.0, 0.0, 0.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        min_adjacent_spacing_mm=4.0,
+        max_bilateral_asymmetry_mm=1e-9,
+    )
+    assert qc_swap.status == "FAIL" and set(qc_swap.quadrant_side_violations) == set(swapped.keys())
+
+    # Forged flipped right_axis_lps on upper ArchFdiConsistencyQC MUST fail validation & summary.
+    with pytest.raises(FdiAssignError):
+        dataclasses.replace(qc_ok, right_axis_lps=(1.0, 0.0, 0.0))
+
+
+def test_34_p1_2_decoupled_per_quadrant_mesial_distal_ordering_all_five_audit_repros() -> None:
+    lo_kw = dict(
+        jaw="lower",
+        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        midline_lps=(0.0, 0.0, 0.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        min_adjacent_spacing_mm=1.0,
+        max_bilateral_asymmetry_mm=100.0,
+    )
+    up_kw = dict(
+        jaw="upper",
+        occlusal_axis_lps=(0.0, 0.0, -1.0),
+        midline_lps=(0.0, 0.0, 0.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        min_adjacent_spacing_mm=1.0,
+        max_bilateral_asymmetry_mm=100.0,
+    )
+
+    # 1. Concave-forward M-arch: 41=(-3,-32)->44=(-24,-39) (+7 mm anterior) -> FAIL
+    qc_m = evaluate_arch_fdi_anatomical_ordering(
+        {41: (-3.0, -32.0, 0.0), 44: (-24.0, -39.0, 0.0), 46: (-28.0, -10.0, 0.0)},
+        **lo_kw,
+    )
+    assert qc_m.status == "FAIL" and qc_m.monotonic_order_passed is False
+    assert (41, 44) in qc_m.monotonic_order_violations
+
+    # 2. Buccal-anterior swap: 45=(-18,-14), 46=(-25,-18) (+4 mm anterior) -> FAIL
+    qc_ba = evaluate_arch_fdi_anatomical_ordering(
+        {41: (-3.0, -32.0, 0.0), 45: (-18.0, -14.0, 0.0), 46: (-25.0, -18.0, 0.0)},
+        **lo_kw,
+    )
+    assert qc_ba.status == "FAIL" and qc_ba.monotonic_order_passed is False
+    assert (45, 46) in qc_ba.monotonic_order_violations
+
+    # 3. Partial anterior inversion: {11:(-4,0), 12:(-12,-2)} (+2 mm anterior) -> FAIL
+    qc_part = evaluate_arch_fdi_anatomical_ordering(
+        {11: (-4.0, 0.0, 0.0), 12: (-12.0, -2.0, 0.0)},
+        **up_kw,
+    )
+    assert qc_part.status == "FAIL" and qc_part.monotonic_order_passed is False
+    assert (11, 12) in qc_part.monotonic_order_violations
+
+    # 4. Valid inward-tapering 17=(-29,0)->18=(-23,+3) passes regardless of contralateral 28=(+24,+12)
+    qc_inward_solo = evaluate_arch_fdi_anatomical_ordering(
+        {17: (-29.0, 0.0, 0.0), 18: (-23.0, 3.0, 0.0)},
+        **up_kw,
+    )
+    qc_inward_contra = evaluate_arch_fdi_anatomical_ordering(
+        {17: (-29.0, 0.0, 0.0), 18: (-23.0, 3.0, 0.0), 28: (24.0, 12.0, 0.0)},
+        **up_kw,
+    )
+    assert qc_inward_solo.status == "PASS" and qc_inward_solo.monotonic_order_passed is True
+    assert qc_inward_contra.status == "PASS" and qc_inward_contra.monotonic_order_passed is True
+
+    # 5. Single-quadrant strictly posterior 16=(-28,-8)->17=(-22,-5)->18=(-22,+5) -> PASS
+    qc_sq = evaluate_arch_fdi_anatomical_ordering(
+        {16: (-28.0, -8.0, 0.0), 17: (-22.0, -5.0, 0.0), 18: (-22.0, 5.0, 0.0)},
+        **up_kw,
+    )
+    assert qc_sq.status == "PASS" and qc_sq.monotonic_order_passed is True
+
+    # Reversed flat anterior pair (same y, 12 more medial than 11) -> FAIL
+    qc_flat_rev = evaluate_arch_fdi_anatomical_ordering(
+        {11: (-11.0, -30.0, 0.0), 12: (-4.0, -30.0, 0.0)},
+        **up_kw,
+    )
+    assert qc_flat_rev.status == "FAIL" and (11, 12) in qc_flat_rev.monotonic_order_violations
+
+
+@pytest.mark.parametrize(
+    "bypass_str",
+    [
+        "SITEPATIENTID",
+        "SITEPATIENTNAME",
+        "SITEPATIENTBIRTHDATE",
+        "SITEBIRTHDATE",
+        "SITEMRN12345",
+        "SITEDOB19850412",
+        "SITECCCD012345",
+        "SITECMND012345",
+        "SITESDT0912345",
+        "SITESSN12345",
+        "sitepatientname",
+        "Patient John Doe",
+        "(415) 555-1234",
+        "123/45/6789",
+        "H_U",
+        "H-U",
+        "SITE_H_U",
+        "SITE-H-U",
+        "SITEHU_CALIBRATED",
+        "SITEHU850",
+        "SITED2",
+        "SITEMISCH",
+        "SITELEKHOLM",
+        "SITEZARB",
+        "SITEGV850",
+        "SITE_G_V_850",
+        "SITE-G-V-850",
+        "SITEHOUNSFIELD",
+    ],
+)
+def test_35_p1_3_all_28_phi_f06_bypasses_blocked_with_zero_echo(bypass_str: str) -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+        require_phi_free=True,
+    )
+    for payload in (
+        _make_valid_xnav_dict(extra={"nested": {"val": bypass_str}}),
+        _make_valid_xnav_dict(extra={"nested": {bypass_str: "clean"}}),
+        _make_valid_xnav_dict(extra={"nested": {"items": [bypass_str]}}),
+    ):
+        with pytest.raises(NavExportError) as exc_info:
+            verify_xnav_case_export_integrity(payload, **kw)
+        assert bypass_str not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+
+    with pytest.raises(FdiNavIntegrityError) as exc_tag:
+        fdi_and_xnav_integrity_summary(case_tag=bypass_str)
+    assert bypass_str not in str(exc_tag.value)
+    assert exc_tag.value.__cause__ is None
+
+
+def test_35b_p1_3_malformed_phi_json_never_leaks_via_cause_doc() -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    malformed = '{"PatientName": "NguyenVanSecret_123456789", "broken": '
+    with pytest.raises(NavExportError) as exc_info:
+        verify_xnav_case_export_integrity(malformed, **kw)
+    assert exc_info.value.__cause__ is None
+    assert "NguyenVanSecret" not in str(exc_info.value)
+    assert "PatientName" not in str(exc_info.value)
+
+
+def test_36_p1_4_matrix_discovery_fiducials_notes_flat16_3x4_plural_and_governance() -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    # 1. Three 3D fiducial points MUST NOT be misidentified as a 3x3 rotation matrix!
+    p_fid = _make_valid_xnav_dict(
+        extra={"fiducials_lps": [[10.0, -20.0, 5.0], [-10.0, -20.0, 5.0], [0.0, -35.0, 5.0]]}
+    )
+    qc_fid = verify_xnav_case_export_integrity(p_fid, **kw)
+    assert qc_fid.status == "PASS" and qc_fid.n_transforms_checked == 1
+
+    # 2. Arbitrary 3x3 "notes_pts" MUST NOT spoof a missing implant transform!
+    p_spoof = {
+        "label": "RESEARCH ONLY - NOT FOR CLINICAL USE",
+        "approval": "not_approved",
+        "implants": [
+            {
+                "id": "IMP-46",
+                "fdi": 46,
+                "length_mm": 10.0,
+                "diameter_mm": 4.0,
+                "notes_pts": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            }
+        ],
+    }
+    qc_spoof = verify_xnav_case_export_integrity(p_spoof, **kw)
+    assert qc_spoof.status == "FAIL" and qc_spoof.schema_passed is False and qc_spoof.frames_passed is False
+    assert "missing_implant_transform" in qc_spoof.failure_reasons
+    assert "no_transforms_found" in qc_spoof.failure_reasons
+
+    # 3. Reflected flat-16 under custom_pose, plural implant_transforms, and reflected 3x4 affine MUST FAIL!
+    reflected_flat16 = [
+        -1.0, 0.0, 0.0, 5.0,
+        0.0, 1.0, 0.0, -3.0,
+        0.0, 0.0, 1.0, 2.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    valid_flat16 = [
+        1.0, 0.0, 0.0, 5.0,
+        0.0, 1.0, 0.0, -3.0,
+        0.0, 0.0, 1.0, 2.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    reflected_3x4 = [[-1.0, 0.0, 0.0, 5.0], [0.0, 1.0, 0.0, -3.0], [0.0, 0.0, 1.0, 2.0]]
+    valid_3x4 = [[1.0, 0.0, 0.0, 5.0], [0.0, 1.0, 0.0, -3.0], [0.0, 0.0, 1.0, 2.0]]
+
+    for extra_bad in (
+        {"custom_pose": reflected_flat16},
+        {"implant_transforms": [reflected_flat16]},
+        {"affine": reflected_3x4},
+    ):
+        qc_bad = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra=extra_bad), **kw)
+        assert qc_bad.status == "FAIL" and qc_bad.frames_passed is False
+        assert qc_bad.min_matrix_det == pytest.approx(-1.0, abs=1e-12)
+
+    for extra_ok in (
+        {"custom_pose": valid_flat16},
+        {"implant_transforms": [valid_flat16]},
+        {"affine": valid_3x4},
+    ):
+        qc_ok = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra=extra_ok), **kw)
+        assert qc_ok.status == "PASS" and qc_ok.n_transforms_checked == 2
+
+    # 4. Governance: dual nested approval & clinical-approval label MUST FAIL!
+    qc_dual_app = verify_xnav_case_export_integrity(
+        _make_valid_xnav_dict(extra={"provenance": {"approval": "approved"}}), **kw
+    )
+    assert qc_dual_app.status == "FAIL" and qc_dual_app.schema_passed is False
+    assert "approval_must_be_not_approved" in qc_dual_app.failure_reasons
+
+    for bad_lbl in (
+        "APPROVED FOR CLINICAL SURGERY",
+        "RESEARCH ONLY - APPROVED FOR CLINICAL SURGERY",
+        "CLINICAL USE READY",
+    ):
+        qc_lbl = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra={"label": bad_lbl}), **kw)
+        assert qc_lbl.status == "FAIL" and qc_lbl.schema_passed is False
+        assert "invalid_clinical_label" in qc_lbl.failure_reasons
+
+
+def test_37_p2_1_tight_det_bounds_n_tf_1_and_frobenius_consistency() -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    # Relaxed max_frame_orthogonality_err=0.05 MUST STILL reject scaled det=1.030301!
+    scaled_1_01 = [[1.01, 0.0, 0.0, 0.0], [0.0, 1.01, 0.0, 0.0], [0.0, 0.0, 1.01, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    qc_scaled = verify_xnav_case_export_integrity(
+        _make_valid_xnav_dict(matrix_4x4=scaled_1_01),
+        **kw,
+        max_frame_orthogonality_err=0.05,
+    )
+    assert qc_scaled.status == "FAIL" and qc_scaled.frames_passed is False
+    assert "transform_non_right_handed_or_scaled_det" in qc_scaled.failure_reasons
+
+    # Forged XNavExportIntegrityQC with max_det=1e50 or impossible det vs max_ortho=0.0 -> REJECTED!
+    xnav_ok = verify_xnav_case_export_integrity(_make_valid_xnav_dict(), **kw)
+    with pytest.raises(NavExportError):
+        dataclasses.replace(xnav_ok, max_matrix_det=1e50)
+    with pytest.raises(NavExportError):
+        dataclasses.replace(xnav_ok, n_transforms_checked=2, max_matrix_det=1e50)
+    with pytest.raises(NavExportError):
+        dataclasses.replace(xnav_ok, n_transforms_checked=2, max_matrix_det=1.0005)
+
+
+def test_38_p2_2_evil_str_dict_keys_and_monkeypatched_validate_summary_defenses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arch_ok = evaluate_arch_fdi_anatomical_ordering(
+        _make_symmetric_arch_lps("lower"),
+        jaw="lower",
+        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        midline_lps=(0.0, 0.0, 0.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        min_adjacent_spacing_mm=4.0,
+        max_bilateral_asymmetry_mm=1.0,
+    )
+    xnav_ok = verify_xnav_case_export_integrity(
+        _make_valid_xnav_dict(),
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+
+    # 1. EvilStr key inside __dict__ rejected by validate() AND summary!
+    arch_evil_k = copy.copy(arch_ok)
+    d_arch = object.__getattribute__(arch_evil_k, "__dict__")
+    val_s = d_arch.pop("status")
+    d_arch[_EvilStr("status", "status")] = val_s
+    with pytest.raises(FdiAssignError):
+        ArchFdiConsistencyQC.validate(arch_evil_k)
+    with pytest.raises(FdiNavIntegrityError):
+        fdi_and_xnav_integrity_summary(arch_qc=arch_evil_k)
+
+    xnav_evil_k = copy.copy(xnav_ok)
+    d_xnav = object.__getattribute__(xnav_evil_k, "__dict__")
+    val_xs = d_xnav.pop("status")
+    d_xnav[_EvilStr("status", "status")] = val_xs
+    with pytest.raises(NavExportError):
+        XNavExportIntegrityQC.validate(xnav_evil_k)
+    with pytest.raises(FdiNavIntegrityError):
+        fdi_and_xnav_integrity_summary(xnav_qc=xnav_evil_k)
+
+    # 2. Under monkeypatched validate(), real_fdi.py STILL enforces exact int pairs, n_imp==0, n_tf==0, and det!
+    monkeypatch.setattr(ArchFdiConsistencyQC, "validate", lambda self: None)
+    monkeypatch.setattr(XNavExportIntegrityQC, "validate", lambda self: None)
+
+    arch_evil_adj = copy.copy(arch_ok)
+    p0, p1 = arch_ok.min_adjacent_pair_fdi
+    object.__setattr__(arch_evil_adj, "min_adjacent_pair_fdi", (_EvilInt(p0), p1))
+    with pytest.raises(FdiNavIntegrityError):
+        fdi_and_xnav_integrity_summary(arch_qc=arch_evil_adj)
+
+    arch_evil_bilat = copy.copy(arch_ok)
+    b0, b1 = arch_ok.max_bilateral_pair_fdi
+    object.__setattr__(arch_evil_bilat, "max_bilateral_pair_fdi", (b0, _EvilInt(b1)))
+    with pytest.raises(FdiNavIntegrityError):
+        fdi_and_xnav_integrity_summary(arch_qc=arch_evil_bilat)
+
+    xnav_n0 = copy.copy(xnav_ok)
+    object.__setattr__(xnav_n0, "n_implants", 0)
+    object.__setattr__(xnav_n0, "geometry_passed", False)
+    object.__setattr__(xnav_n0, "passed", False)
+    object.__setattr__(xnav_n0, "status", "FAIL")
+    object.__setattr__(xnav_n0, "failure_reasons", ("empty_implants_list",))
+    with pytest.raises(FdiNavIntegrityError):
+        fdi_and_xnav_integrity_summary(xnav_qc=xnav_n0)
+
+    xnav_tf0 = copy.copy(xnav_ok)
+    object.__setattr__(xnav_tf0, "n_transforms_checked", 0)
+    object.__setattr__(xnav_tf0, "n_failed_transforms", 0)
+    object.__setattr__(xnav_tf0, "frames_passed", False)
+    object.__setattr__(xnav_tf0, "passed", False)
+    object.__setattr__(xnav_tf0, "status", "FAIL")
+    object.__setattr__(xnav_tf0, "failure_reasons", ("no_transforms_found",))
+    with pytest.raises(FdiNavIntegrityError):
+        fdi_and_xnav_integrity_summary(xnav_qc=xnav_tf0)
+
+    xnav_det_forge = copy.copy(xnav_ok)
+    object.__setattr__(xnav_det_forge, "max_matrix_det", 1e50)
+    with pytest.raises(FdiNavIntegrityError):
+        fdi_and_xnav_integrity_summary(xnav_qc=xnav_det_forge)
+
+
+def test_39_p3_1_canonical_failure_reasons_allowlist_blocks_fabricated_reasons() -> None:
+    pts_bad = _make_symmetric_arch_lps("lower")
+    pts_bad[45], pts_bad[46] = pts_bad[46], pts_bad[45]
+    arch_fail = evaluate_arch_fdi_anatomical_ordering(
+        pts_bad,
+        jaw="lower",
+        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        midline_lps=(0.0, 0.0, 0.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        min_adjacent_spacing_mm=1.0,
+        max_bilateral_asymmetry_mm=100.0,
+    )
+    assert arch_fail.failure_reasons == ("quadrant_mesial_distal_order_violation",)
+    with pytest.raises(FdiAssignError):
+        dataclasses.replace(arch_fail, failure_reasons=("all_looks_great_doctor_trust_me",))
+    with pytest.raises(FdiAssignError):
+        dataclasses.replace(arch_fail, failure_reasons=("quadrant_left_right_side_violation",))
+
+    xnav_fail = verify_xnav_case_export_integrity(
+        _make_valid_xnav_dict(
+            matrix_4x4=[[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+        ),
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    assert xnav_fail.failure_reasons == ("transform_non_right_handed_or_scaled_det",)
+    with pytest.raises(NavExportError):
+        dataclasses.replace(xnav_fail, failure_reasons=("all_looks_great_doctor_trust_me",))
+    with pytest.raises(NavExportError):
+        dataclasses.replace(xnav_fail, failure_reasons=("missing_required_label",))
+
+
+def test_40_p3_2_exact_depth_32_parity_between_dict_and_json_string() -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    # Depth 32 with empty dict leaf (root=0, extra key=1, ..., innermost {}=32)
+    d32_empty: Any = {}
+    for _ in range(31):
+        d32_empty = {"n": d32_empty}
+    p32_empty = _make_valid_xnav_dict(extra={"deep": d32_empty})
+    qc_dict_e = verify_xnav_case_export_integrity(p32_empty, **kw)
+    qc_str_e = verify_xnav_case_export_integrity(json.dumps(p32_empty), **kw)
+    assert qc_dict_e.status == "PASS" and qc_dict_e.max_depth_observed == 32
+    assert qc_str_e == qc_dict_e
+
+    # Depth 32 with scalar leaf (root=0, deep=1, ..., scalar leaf=32)
+    d32_leaf: Any = "leaf"
+    for _ in range(31):
+        d32_leaf = {"n": d32_leaf}
+    p32_leaf = _make_valid_xnav_dict(extra={"deep": d32_leaf})
+    qc_dict_l = verify_xnav_case_export_integrity(p32_leaf, **kw)
+    qc_str_l = verify_xnav_case_export_integrity(json.dumps(p32_leaf), **kw)
+    assert qc_dict_l.status == "PASS" and qc_dict_l.max_depth_observed == 32
+    assert qc_str_l == qc_dict_l
+
+    # Depth 33 (both empty dict leaf and scalar leaf) MUST raise identically for dict and JSON str!
+    p33_empty = _make_valid_xnav_dict(extra={"deep": {"n": d32_empty}})
+    p33_leaf = _make_valid_xnav_dict(extra={"deep": {"n": d32_leaf}})
+    for p33 in (p33_empty, p33_leaf):
+        with pytest.raises(NavExportError):
+            verify_xnav_case_export_integrity(p33, **kw)
+        with pytest.raises(NavExportError):
+            verify_xnav_case_export_integrity(json.dumps(p33), **kw)
