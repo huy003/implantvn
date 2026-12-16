@@ -400,7 +400,7 @@ def _strict_unit_vec3(value: object, name: str) -> np.ndarray:
     return arr / norm
 
 
-def _validate_channel_mesh(crown_mesh: object) -> tuple[np.ndarray, np.ndarray, bool]:
+def _validate_channel_mesh(crown_mesh: object) -> tuple[np.ndarray, np.ndarray, bool, bool]:
     is_tibase = isinstance(crown_mesh, CrownTiBaseResult)
     if is_tibase:
         if not crown_mesh.closed or crown_mesh.frame != "CBCT_LPS":
@@ -445,14 +445,114 @@ def _validate_channel_mesh(crown_mesh: object) -> tuple[np.ndarray, np.ndarray, 
     if report.is_watertight:
         if len(f) < 4:
             raise CrownAxisError("crown_mesh: closed mesh must have >= 4 faces")
-        origin = v[int(f[0, 0])]
-        a = v[f[:, 0]] - origin
-        b = v[f[:, 1]] - origin
-        c = v[f[:, 2]] - origin
-        vol = float(np.sum(np.einsum("ij,ij->i", a, np.cross(b, c))) / 6.0)
-        if not math.isfinite(vol) or vol <= 1e-15:
-            raise CrownAxisError("crown_mesh: closed mesh must have outward normals (positive volume)")
-    return v, f, bool(report.is_watertight)
+        if int(report.n_components) <= 1:
+            origin = v[int(f[0, 0])]
+            a = v[f[:, 0]] - origin
+            b = v[f[:, 1]] - origin
+            c = v[f[:, 2]] - origin
+            vol = float(np.sum(np.einsum("ij,ij->i", a, np.cross(b, c))) / 6.0)
+            if not math.isfinite(vol) or vol <= 1e-15:
+                raise CrownAxisError("crown_mesh: closed mesh must have outward normals (positive volume)")
+        else:
+            n_f = len(f)
+            he_f = np.repeat(np.arange(n_f, dtype=np.int64), 3)
+            he_a = f.ravel()
+            he_b = np.roll(f, -1, axis=1).ravel()
+            e_lo = np.minimum(he_a, he_b)
+            e_hi = np.maximum(he_a, he_b)
+            e_ord = np.lexsort((e_hi, e_lo))
+            s_lo = e_lo[e_ord]
+            s_hi = e_hi[e_ord]
+            s_f = he_f[e_ord]
+            pair_idx = np.flatnonzero((s_lo[:-1] == s_lo[1:]) & (s_hi[:-1] == s_hi[1:]))
+            adj_f: list[list[int]] = [[] for _ in range(n_f)]
+            for fa_i, fb_i in zip(s_f[pair_idx].tolist(), s_f[pair_idx + 1].tolist()):
+                adj_f[fa_i].append(fb_i)
+                adj_f[fb_i].append(fa_i)
+            comp_labels = np.full(n_f, -1, dtype=np.int64)
+            n_comp = 0
+            for seed_f in range(n_f):
+                if comp_labels[seed_f] >= 0:
+                    continue
+                comp_labels[seed_f] = n_comp
+                q_c = [seed_f]
+                h_c = 0
+                while h_c < len(q_c):
+                    cur_f = q_c[h_c]
+                    h_c += 1
+                    for nb_f in adj_f[cur_f]:
+                        if comp_labels[nb_f] < 0:
+                            comp_labels[nb_f] = n_comp
+                            q_c.append(nb_f)
+                n_comp += 1
+
+            comp_vols: list[float] = []
+            comp_faces_list: list[np.ndarray] = []
+            comp_verts_list: list[np.ndarray] = []
+            comp_boxes: list[tuple[np.ndarray, np.ndarray]] = []
+            for cid in range(n_comp):
+                cf = f[comp_labels == cid]
+                if len(cf) < 4:
+                    raise CrownAxisError("crown_mesh: closed mesh component must have >= 4 faces")
+                origin = v[int(cf[0, 0])]
+                a = v[cf[:, 0]] - origin
+                b = v[cf[:, 1]] - origin
+                c = v[cf[:, 2]] - origin
+                vol_c = float(np.sum(np.einsum("ij,ij->i", a, np.cross(b, c))) / 6.0)
+                if not math.isfinite(vol_c):
+                    raise CrownAxisError("crown_mesh: non-finite enclosed volume")
+                used_c = v[np.unique(cf)]
+                comp_vols.append(vol_c)
+                comp_faces_list.append(cf)
+                comp_verts_list.append(used_c)
+                comp_boxes.append((used_c.min(axis=0), used_c.max(axis=0)))
+
+            total_vol = float(sum(comp_vols))
+            if not math.isfinite(total_vol) or total_vol <= 1e-15:
+                raise CrownAxisError("crown_mesh: closed mesh must have outward normals (positive volume)")
+
+            if any(vc <= 1e-15 for vc in comp_vols):
+                pos_accels: dict[int, _MeshQueryAccel] = {}
+                ray_dirs_chk = (
+                    np.array([1.0, 0.3713906763541037, 0.24253562503633297], dtype=np.float64),
+                    np.array([-0.31622776601683794, 1.0, -0.19611613513818404], dtype=np.float64),
+                    np.array([0.2182178902359924, -0.4364357804719848, 1.0], dtype=np.float64),
+                )
+                ray_dirs_chk = tuple(d / float(np.linalg.norm(d)) for d in ray_dirs_chk)
+                for idx, vol_c in enumerate(comp_vols):
+                    if vol_c > 1e-15:
+                        continue
+                    lo_i, hi_i = comp_boxes[idx]
+                    used_i = comp_verts_list[idx]
+                    rep_pt = used_i[0]
+                    strictly_enclosed = False
+                    for j in range(n_comp):
+                        if j == idx or comp_vols[j] <= 1e-15:
+                            continue
+                        lo_j, hi_j = comp_boxes[j]
+                        if not (bool(np.all(lo_j < lo_i - 1e-6)) and bool(np.all(hi_i < hi_j - 1e-6))):
+                            continue
+                        acc_j = pos_accels.get(j)
+                        if acc_j is None:
+                            acc_j = _MeshQueryAccel(v, comp_faces_list[j])
+                            pos_accels[j] = acc_j
+                        d_ij, _ = acc_j.closest_points(used_i)
+                        if float(np.min(d_ij)) <= 1e-6:
+                            continue
+                        cf_j = comp_faces_list[j]
+                        q0_j = v[cf_j[:, 0]]
+                        q1_j = v[cf_j[:, 1]]
+                        q2_j = v[cf_j[:, 2]]
+                        odd_votes = sum(
+                            (_count_distinct_ray_hits(rep_pt, rd, q0_j, q1_j, q2_j, min_t=1e-7) % 2) == 1
+                            for rd in ray_dirs_chk
+                        )
+                        if odd_votes >= 2:
+                            strictly_enclosed = True
+                            break
+                    if not strictly_enclosed:
+                        raise CrownAxisError("crown_mesh: closed mesh component has inward normals")
+    return v, f, bool(report.is_watertight), bool(int(report.n_components) <= 1)
 
 
 def _cross3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -671,54 +771,253 @@ def _occlusal_cap_face_mask(
     return mask
 
 
-def _cervical_entry_cap_mask(
+_CERVICAL_SEED_COS = math.cos(math.radians(30.0))
+_CERVICAL_GROW_COS = math.cos(math.radians(20.0))
+_CERVICAL_COPLANAR_COS = math.cos(math.radians(3.0))
+
+
+def _max_azimuth_gap_deg(angles: np.ndarray) -> float:
+    if len(angles) < 3:
+        return 360.0
+    sa = np.sort(angles)
+    diffs = np.diff(sa)
+    wrap = (sa[0] + 2.0 * math.pi) - sa[-1]
+    return math.degrees(max(float(np.max(diffs)), float(wrap)))
+
+
+def _cervical_entry_cap_and_normal(
     p: np.ndarray,
     faces: np.ndarray,
     unit_normals: np.ndarray,
     u_occ: np.ndarray,
-) -> np.ndarray:
-    """Exclude ONLY the flat horizontal cervical bottom ring at ``z == z_min`` (and tiny
-    edge-connected marching-tets rim ripples with ``n . u_occ <= -0.99`` within 1% of height).
+    *,
+    areas: np.ndarray | None = None,
+    u_imp: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Detect the SO(3)-invariant cervical basal margin cap ring/disk and its outward unit normal.
 
-    Never excludes exterior horizontal overhangs at ``z > z_min`` or sloped cervical emergence walls.
-    All intaglio cavity roofs (flat, sloped, or filleted) are classified in ``_classify_inner_cavity_walls``.
+    Supports flat, angulated (``u_imp != u_occ`` or tilted cervical margin plane), marching-tets
+    rippled (``build_crown_on_tibase``), and mildly scalloped CEJ margins without absorbing
+    exterior coronal overhangs or conical/flared lateral emergence walls.
     """
+    n_faces = len(faces)
+    empty_mask = np.zeros(n_faces, dtype=bool)
+    if n_faces == 0:
+        return empty_mask, None
+
+    if areas is None:
+        n2_loc = np.cross(p[faces[:, 1]] - p[faces[:, 0]], p[faces[:, 2]] - p[faces[:, 0]])
+        areas = 0.5 * np.linalg.norm(n2_loc, axis=1)
+
     n_dot_occ = unit_normals @ u_occ
-    v_occ = p @ u_occ
-    used_occ = v_occ[np.unique(faces)]
-    z_min = float(np.min(used_occ))
-    z_span = max(float(np.max(used_occ)) - z_min, 1e-6)
-    face_v_occ = v_occ[faces]
-    seed_mask = (n_dot_occ <= -0.999) & np.all((face_v_occ - z_min) <= 1e-4, axis=1)
-    if not np.any(seed_mask):
-        return seed_mask
+    apical = n_dot_occ <= -_CERVICAL_SEED_COS
+    broad_ap = n_dot_occ <= -_OCCLUSAL_EXIT_COS
+    if u_imp is not None and float(np.dot(u_imp, u_occ)) > 0.0:
+        n_dot_imp = unit_normals @ u_imp
+        apical = apical | ((n_dot_imp <= -_CERVICAL_SEED_COS) & (n_dot_occ <= -_OCCLUSAL_EXIT_COS))
+        broad_ap = broad_ap | ((n_dot_imp <= -_OCCLUSAL_EXIT_COS) & (n_dot_occ <= -0.5))
+    if not np.any(apical):
+        return empty_mask, None
 
-    ripple_tol = max(1e-4, 0.01 * z_span)
-    cand_mask = (~seed_mask) & (n_dot_occ <= -0.99) & np.all((face_v_occ - z_min) <= ripple_tol, axis=1)
-    if not np.any(cand_mask):
-        return seed_mask
+    used_v = np.unique(faces)
+    p_used = p[used_v]
+    ap_ids = np.flatnonzero(apical)
 
-    mask = seed_mask.copy()
-    relevant = np.flatnonzero(seed_mask | cand_mask)
+    base_axes = [-u_occ]
+    if u_imp is not None and float(np.dot(u_imp, u_occ)) > 0.0:
+        base_axes.append(-u_imp)
+    cand_dirs: list[np.ndarray] = list(base_axes)
+
+    # Also include area-dominant apical normal cluster and support-extreme incident apical normals.
+    dom_fi = int(ap_ids[int(np.argmax(areas[ap_ids]))])
+    n_dom0 = unit_normals[dom_fi]
+    cand_dirs.append(n_dom0)
+    co_dom = ap_ids[(unit_normals[ap_ids] @ n_dom0) >= _CERVICAL_COPLANAR_COS]
+    nm_dom = np.sum(areas[co_dom, None] * unit_normals[co_dom], axis=0)
+    nn_dom = float(np.linalg.norm(nm_dom))
+    if nn_dom > 1e-12:
+        cand_dirs.append(nm_dom / nn_dom)
+
+    ap_f = faces[ap_ids]
+    for d_ax in base_axes:
+        s_v = p_used @ d_ax
+        s_hi = float(np.max(s_v))
+        ext_mask = np.zeros(len(p), dtype=bool)
+        ext_mask[used_v[s_v >= s_hi - 1e-4]] = True
+        inc_sub = ext_mask[ap_f[:, 0]] | ext_mask[ap_f[:, 1]] | ext_mask[ap_f[:, 2]]
+        if np.any(inc_sub):
+            inc_arr = ap_ids[inc_sub]
+            best_fi = int(inc_arr[int(np.argmax(areas[inc_arr]))])
+            n_b = unit_normals[best_fi]
+            cand_dirs.append(n_b)
+            co = inc_arr[(unit_normals[inc_arr] @ n_b) >= _CERVICAL_COPLANAR_COS]
+            nm = np.sum(areas[co, None] * unit_normals[co], axis=0)
+            nn = float(np.linalg.norm(nm))
+            if nn > 1e-12:
+                cand_dirs.append(nm / nn)
+
+    uniq_dirs: list[np.ndarray] = []
+    for d_cand in cand_dirs:
+        if not any(float(np.dot(d_cand, u_prev)) >= 1.0 - 1e-9 for u_prev in uniq_dirs):
+            uniq_dirs.append(d_cand)
+
+    broad_ids = np.flatnonzero(broad_ap)
     edge_to_faces: dict[tuple[int, int], list[int]] = {}
-    for fi in relevant.tolist():
+    for fi in broad_ids.tolist():
         i0, i1, i2 = int(faces[fi, 0]), int(faces[fi, 1]), int(faces[fi, 2])
         for a, b in ((i0, i1), (i1, i2), (i2, i0)):
             key = (a, b) if a < b else (b, a)
             edge_to_faces.setdefault(key, []).append(fi)
 
-    queue = np.flatnonzero(seed_mask).tolist()
-    head = 0
-    while head < len(queue):
-        cur = queue[head]
-        head += 1
-        i0, i1, i2 = int(faces[cur, 0]), int(faces[cur, 1]), int(faces[cur, 2])
-        for a, b in ((i0, i1), (i1, i2), (i2, i0)):
-            key = (a, b) if a < b else (b, a)
-            for nb in edge_to_faces.get(key, ()):
-                if not mask[nb] and cand_mask[nb]:
-                    mask[nb] = True
-                    queue.append(nb)
+    d_mat = np.asarray(uniq_dirs, dtype=np.float64)
+    proj_used = p_used @ d_mat.T
+    s_max_all = np.max(proj_used, axis=0)
+    s_min_all = np.min(proj_used, axis=0)
+
+    best_mask: np.ndarray | None = None
+    best_n: np.ndarray | None = None
+    best_score = -math.inf
+
+    for allow_partial_seed in (False, True):
+        if allow_partial_seed and best_mask is not None:
+            break
+        for k, n_s in enumerate(uniq_dirs):
+            s_max = float(s_max_all[k])
+            span_s = max(s_max - float(s_min_all[k]), 1e-6)
+            v_s = p @ n_s
+            fv_s = v_s[faces]
+            seed_tol = max(1e-4, 0.01 * span_s)
+            scallop_tol = max(1e-4, 0.12 * span_s)
+            if not allow_partial_seed:
+                seed_k = (
+                    apical
+                    & ((unit_normals @ n_s) >= _CERVICAL_COPLANAR_COS)
+                    & np.all((s_max - fv_s) <= 1e-4, axis=1)
+                )
+            else:
+                seed_k = (
+                    apical
+                    & ((unit_normals @ n_s) >= _CERVICAL_COPLANAR_COS)
+                    & np.any((s_max - fv_s) <= 1e-4, axis=1)
+                    & np.all((s_max - fv_s) <= seed_tol, axis=1)
+                )
+            if not np.any(seed_k):
+                continue
+
+            # Check whether the flat hull-extreme seed_k already wraps 360 deg around the basal band centroid;
+            # always compute the reference centroid over the full scallop_tol basal band (area-weighted when
+            # faces exist) so a partial 1-sided scalloped trough cannot appear to wrap 360 deg around itself.
+            band_faces_k = np.all((s_max - fv_s) <= scallop_tol, axis=1)
+            if np.any(band_faces_k) and float(np.sum(areas[band_faces_k])) > 1e-12:
+                bf_k = faces[band_faces_k]
+                bf_c = (p[bf_k[:, 0]] + p[bf_k[:, 1]] + p[bf_k[:, 2]]) / 3.0
+                c_bas_k = np.sum(areas[band_faces_k, None] * bf_c, axis=0) / float(np.sum(areas[band_faces_k]))
+            else:
+                basal_pts = p_used[(s_max - proj_used[:, k]) <= scallop_tol]
+                if len(basal_pts) < 3:
+                    continue
+                c_bas_k = np.mean(basal_pts, axis=0)
+
+            def _wraps_basal_360(face_mask_chk: np.ndarray, n_ref_chk: np.ndarray) -> bool:
+                mf_c = faces[face_mask_chk]
+                pa_c, pb_c, pc_c = p[mf_c[:, 0]], p[mf_c[:, 1]], p[mf_c[:, 2]]
+                if len(mf_c) >= 16:
+                    s_pts = (pa_c + pb_c + pc_c) / 3.0 - c_bas_k[None, :]
+                else:
+                    s_pts = (
+                        np.vstack(
+                            (
+                                pa_c,
+                                pb_c,
+                                pc_c,
+                                0.5 * (pa_c + pb_c),
+                                0.5 * (pb_c + pc_c),
+                                0.5 * (pc_c + pa_c),
+                                (pa_c + pb_c + pc_c) / 3.0,
+                            )
+                        )
+                        - c_bas_k[None, :]
+                    )
+                s_perp = s_pts - (s_pts @ n_ref_chk)[:, None] * n_ref_chk[None, :]
+                n_perp = np.linalg.norm(s_perp, axis=1)
+                ok_p = n_perp > 1e-7
+                if int(np.sum(ok_p)) < 4:
+                    return False
+                sp_ok = s_perp[ok_p]
+                e1_c = sp_ok[int(np.argmax(n_perp[ok_p]))]
+                e1_c = e1_c / float(np.linalg.norm(e1_c))
+                e2_c = np.cross(-n_ref_chk, e1_c)
+                return _max_azimuth_gap_deg(np.arctan2(sp_ok @ e2_c, sp_ok @ e1_c)) < 150.0
+
+            seed_n_raw = np.sum(areas[seed_k, None] * unit_normals[seed_k], axis=0)
+            seed_n_len = float(np.linalg.norm(seed_n_raw))
+            if seed_n_len <= 1e-12:
+                continue
+            seed_n = seed_n_raw / seed_n_len
+
+            seed_wraps = _wraps_basal_360(seed_k, seed_n)
+            ripple_tol = seed_tol if seed_wraps else scallop_tol
+            grow_cos = -0.99 if seed_wraps else _CERVICAL_GROW_COS
+            if seed_wraps:
+                cand_k = (~seed_k) & ((unit_normals @ seed_n) >= 0.99) & np.all((s_max - fv_s) <= ripple_tol, axis=1)
+            else:
+                cand_k = broad_ap & ((unit_normals @ n_s) >= grow_cos) & np.all((s_max - fv_s) <= ripple_tol, axis=1)
+
+            mask_k = seed_k.copy()
+            if np.any(cand_k & (~seed_k)):
+                queue = np.flatnonzero(seed_k).tolist()
+                head = 0
+                while head < len(queue):
+                    cur = queue[head]
+                    head += 1
+                    i0, i1, i2 = int(faces[cur, 0]), int(faces[cur, 1]), int(faces[cur, 2])
+                    for a, b in ((i0, i1), (i1, i2), (i2, i0)):
+                        key = (a, b) if a < b else (b, a)
+                        for nb in edge_to_faces.get(key, ()):
+                            if not mask_k[nb] and cand_k[nb]:
+                                if seed_wraps or float(np.dot(unit_normals[cur], unit_normals[nb])) >= _CERVICAL_GROW_COS:
+                                    mask_k[nb] = True
+                                    queue.append(nb)
+
+            if seed_wraps:
+                n_mean = seed_n
+            else:
+                n_mean_raw = np.sum(areas[mask_k, None] * unit_normals[mask_k], axis=0)
+                n_mean_len = float(np.linalg.norm(n_mean_raw))
+                if n_mean_len <= 1e-12:
+                    continue
+                n_mean = n_mean_raw / n_mean_len
+            if float(np.dot(n_mean, u_occ)) > -_OCCLUSAL_EXIT_COS:
+                continue
+
+            if (not seed_wraps) and (not _wraps_basal_360(mask_k, n_mean)):
+                continue
+
+            area_k = float(np.sum(areas[mask_k]))
+            align_occ = float(np.dot(n_mean, -u_occ))
+            align_imp = float(np.dot(n_mean, -u_imp)) if u_imp is not None else align_occ
+            score = (10000.0 if seed_wraps else 0.0) + max(align_occ, align_imp) * 1000.0 + align_occ * 100.0 + math.log1p(area_k)
+            if score > best_score:
+                best_score = score
+                best_mask = mask_k
+                best_n = n_mean
+
+    if best_mask is None or best_n is None:
+        return empty_mask, None
+    return best_mask, best_n
+
+
+def _cervical_entry_cap_mask(
+    p: np.ndarray,
+    faces: np.ndarray,
+    unit_normals: np.ndarray,
+    u_occ: np.ndarray,
+    *,
+    areas: np.ndarray | None = None,
+    u_imp: np.ndarray | None = None,
+) -> np.ndarray:
+    """Exclude ONLY the cervical bottom margin ring/disk (including angulated, rippled, or mildly scalloped margins)."""
+    mask, _ = _cervical_entry_cap_and_normal(p, faces, unit_normals, u_occ, areas=areas, u_imp=u_imp)
     return mask
 
 
@@ -1151,35 +1450,122 @@ def _classify_inner_cavity_walls(
     *,
     occ_cap_mask: np.ndarray | None = None,
     cerv_cap_mask: np.ndarray | None = None,
+    cerv_normal: np.ndarray | None = None,
+    u_imp: np.ndarray | None = None,
+    is_single_component: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Separate true bottom-opening cervical intaglio cavity faces from outer exterior crown walls.
 
     An open single-shell crown never drops faces into ``inner_wall_ids``. On a closed oriented
     2-manifold crown, combines:
       1. 3D non-basal manifold cavity topology: groups ``wall_ids`` across mesh edges above the
-         cervical base plane ``W <= w_base + basal_tol``. A component can only be an internal
-         intaglio socket if its 3D boundary ``dC`` is non-empty, disjoint from the occlusal exit
-         cap, and opens strictly through ``cerv_cap_mask`` / the cervical base ``W approx w_base``
-         (rejecting 3D Z-bent lateral recesses and floating voids).
-      2. Per-face local enclosure from ``q = c_f + eps * n_f``: ``occ_hits(+u_occ) >= 2``,
-         ``n_hits(+n_f) >= 2`` (when ``n_f . u_occ >= 0`` or above basal rim), and exact Simulation-
-         of-Simplicity 2D section-contour winding nesting across both the centroid and every critical
-         mesh W-event interval midpoint inside ``(w_min[fi], w_max[fi])`` (eliminating tall-triangle
-         window straddling), with 3D component propagation so any unenclosed face marks its entire
-         non-cervical connected component as exterior.
+         cervical margin cap ``cerv_cap_mask`` (or sharp hairpin knife-edge basal rim). A component
+         can only be an internal intaglio socket if it lies on the main crown shell component, its
+         3D boundary ``dC`` is non-empty, disjoint from the occlusal exit cap, and opens strictly
+         through ``cerv_cap_mask`` / cervical margin (rejecting 3D Z-bent lateral recesses and
+         sealed internal voids).
+      2. Per-face local enclosure along the cervical-base-aligned cavity axis ``u_slice``:
+         ``occ_hits(+u_slice) >= 2``, ``n_hits(+n_f) >= 2`` (above cervical rim), and exact
+         Simulation-of-Simplicity 2D section-contour winding nesting at heights strictly above
+         ``w_cerv_rim_max`` across both face test points and critical mesh W-event midpoints,
+         with 3D component propagation so any unenclosed face marks its entire component exterior.
     """
     if not is_closed or len(wall_ids) == 0:
         return wall_ids, np.empty((0,), dtype=np.int64)
 
-    # Orthonormal basis (e1_fb, e2_fb, u_occ) for exact conservative XY-AABB & W-slab prefiltering.
-    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(u_occ[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    e1_fb = ref - float(np.dot(ref, u_occ)) * u_occ
+    n_tris = len(faces)
+    if cerv_cap_mask is None:
+        cerv_mask, detected_cerv_n = _cervical_entry_cap_and_normal(
+            p, faces, unit_normals, u_occ, u_imp=u_imp
+        )
+        if cerv_normal is None:
+            cerv_normal = detected_cerv_n
+    else:
+        cerv_mask = cerv_cap_mask
+        if cerv_normal is None and bool(np.any(cerv_mask)):
+            n_sum_c = np.sum(unit_normals[cerv_mask], axis=0)
+            n_len_c = float(np.linalg.norm(n_sum_c))
+            if n_len_c > 1e-12:
+                cerv_normal = n_sum_c / n_len_c
+
+    has_cerv_cap = bool(np.any(cerv_mask))
+
+    # Build full-mesh undirected edge pairs once (used for main-shell check, knife-edge rim, and nc_adj).
+    he_f = np.repeat(np.arange(n_tris, dtype=np.int64), 3)
+    he_a = faces.ravel()
+    he_b = np.roll(faces, -1, axis=1).ravel()
+    e_lo = np.minimum(he_a, he_b)
+    e_hi = np.maximum(he_a, he_b)
+    e_ord = np.lexsort((e_hi, e_lo))
+    s_lo = e_lo[e_ord]
+    s_hi = e_hi[e_ord]
+    s_f = he_f[e_ord]
+    pair_idx = np.flatnonzero((s_lo[:-1] == s_lo[1:]) & (s_hi[:-1] == s_hi[1:]))
+    ea_f = s_f[pair_idx]
+    eb_f = s_f[pair_idx + 1]
+    e_va = s_lo[pair_idx]
+    e_vb = s_hi[pair_idx]
+
+    # Restrict candidate inner cavity walls strictly to the main crown shell component containing occ_cap_mask
+    # (prevents disconnected sealed internal void bubbles from ever entering inner_wall_ids).
+    in_main_shell = np.ones(n_tris, dtype=bool)
+    if (not is_single_component) and occ_cap_mask is not None and bool(np.any(occ_cap_mask)):
+        full_adj: list[list[int]] = [[] for _ in range(n_tris)]
+        for fa_i, fb_i in zip(ea_f.tolist(), eb_f.tolist()):
+            full_adj[fa_i].append(fb_i)
+            full_adj[fb_i].append(fa_i)
+        in_main_shell = np.zeros(n_tris, dtype=bool)
+        q_shell = np.flatnonzero(occ_cap_mask).tolist()
+        for sf_i in q_shell:
+            in_main_shell[sf_i] = True
+        h_sh = 0
+        while h_sh < len(q_shell):
+            cur_sh = q_shell[h_sh]
+            h_sh += 1
+            for nb_sh in full_adj[cur_sh]:
+                if not in_main_shell[nb_sh]:
+                    in_main_shell[nb_sh] = True
+                    q_shell.append(nb_sh)
+
+    used_v = np.unique(faces) if is_single_component else (np.unique(faces[in_main_shell]) if bool(np.any(in_main_shell)) else np.unique(faces))
+
+    # Choose cavity slicing axis u_slice perpendicular to the cervical margin plane (supports angulated u_imp != u_occ).
+    u_slice = u_occ
+    if has_cerv_cap and cerv_normal is not None:
+        n_c_len = float(np.linalg.norm(cerv_normal))
+        if n_c_len > 1e-12 and float(np.dot(-cerv_normal / n_c_len, u_occ)) > 0.0:
+            u_slice = -cerv_normal / n_c_len
+    elif (not has_cerv_cap) and u_imp is not None and float(np.dot(u_imp, u_occ)) > 0.0 and len(ea_f) > 0:
+        # 1D knife-edge hollow crown (zero flat bottom cap faces): prefer axis whose basal plane hosts a sharp hairpin rim.
+        hairpin_mask = np.einsum("ij,ij->i", unit_normals[ea_f], unit_normals[eb_f]) <= -0.5
+        if bool(np.any(hairpin_mask)):
+            hp_va = e_va[hairpin_mask]
+            hp_vb = e_vb[hairpin_mask]
+            best_hp_cnt = -1
+            for ax_cand in (u_occ, u_imp):
+                w_cand = p @ ax_cand
+                wb_c = float(np.min(w_cand[used_v]))
+                wt_c = max(float(np.max(w_cand[used_v])) - wb_c, 1e-6)
+                bt_c = max(1e-4, 1e-5 * wt_c)
+                cnt_c = int(np.sum(np.maximum(w_cand[hp_va], w_cand[hp_vb]) <= wb_c + bt_c))
+                if cnt_c > best_hp_cnt:
+                    best_hp_cnt = cnt_c
+                    if cnt_c >= 3:
+                        u_slice = ax_cand
+
+    # Orthonormal basis (e1_fb, e2_fb, u_slice) for exact conservative XY-AABB & W-slab prefiltering.
+    ref = (
+        np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(float(u_slice[0])) < 0.9
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    e1_fb = ref - float(np.dot(ref, u_slice)) * u_slice
     e1_fb /= float(np.linalg.norm(e1_fb))
-    e2_fb = np.cross(u_occ, e1_fb)
+    e2_fb = np.cross(u_slice, e1_fb)
 
     u_coords = p @ e1_fb
     v_coords = p @ e2_fb
-    w_coords = p @ u_occ
+    w_coords = p @ u_slice
     f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
     u0_a, u1_a, u2_a = u_coords[f0], u_coords[f1], u_coords[f2]
     v0_a, v1_a, v2_a = v_coords[f0], v_coords[f1], v_coords[f2]
@@ -1265,18 +1651,19 @@ def _classify_inner_cavity_walls(
             blk_w_min[bi] = float(np.min(w_min[seg]))
             blk_w_max[bi] = float(np.max(w_max[seg]))
 
-    # 3D non-basal manifold face-component topology & critical mesh W-events.
-    cerv_mask = (
-        _cervical_entry_cap_mask(p, faces, unit_normals, u_occ)
-        if cerv_cap_mask is None
-        else cerv_cap_mask
-    )
-    used_v = np.unique(faces)
+    # 3D non-basal manifold face-component topology & critical mesh W-events along u_slice.
     w_used = w_coords[used_v]
     w_base = float(np.min(w_used))
     w_top = float(np.max(w_used))
     w_true_span = max(w_top - w_base, 1e-6)
     basal_tol = max(1e-4, 1e-5 * w_true_span)
+    if has_cerv_cap:
+        cerv_shell_mask = cerv_mask & in_main_shell
+        cerv_use = cerv_shell_mask if bool(np.any(cerv_shell_mask)) else cerv_mask
+        w_cerv_rim_max = float(np.max(w_coords[np.unique(faces[cerv_use])]))
+    else:
+        w_cerv_rim_max = w_base
+    w_slice_floor = w_cerv_rim_max + basal_tol
 
     w_sorted = np.sort(w_used)
     if len(w_sorted) > 1:
@@ -1289,42 +1676,33 @@ def _classify_inner_cavity_walls(
 
     in_wall = np.zeros(n_tris, dtype=bool)
     in_wall[wall_ids] = True
+    in_wall &= in_main_shell
 
-    he_f = np.repeat(np.arange(n_tris, dtype=np.int64), 3)
-    he_a = faces.ravel()
-    he_b = np.roll(faces, -1, axis=1).ravel()
-    e_lo = np.minimum(he_a, he_b)
-    e_hi = np.maximum(he_a, he_b)
-    e_ord = np.lexsort((e_hi, e_lo))
-    s_lo = e_lo[e_ord]
-    s_hi = e_hi[e_ord]
-    s_f = he_f[e_ord]
-    pair_idx = np.flatnonzero((s_lo[:-1] == s_lo[1:]) & (s_hi[:-1] == s_hi[1:]))
-    ea_f = s_f[pair_idx]
-    eb_f = s_f[pair_idx + 1]
-    e_w_max = np.maximum(w_coords[s_lo[pair_idx]], w_coords[s_hi[pair_idx]])
+    e_w_max = np.maximum(w_coords[e_va], w_coords[e_vb])
+    e_n_dot = np.einsum("ij,ij->i", unit_normals[ea_f], unit_normals[eb_f]) if len(ea_f) > 0 else np.empty((0,), dtype=np.float64)
 
     nc_adj: dict[int, list[int]] = {}
     has_bnd_edge = np.zeros(n_tris, dtype=bool)
     has_non_cerv_bnd = np.zeros(n_tris, dtype=bool)
 
-    for fa_i, fb_i, ew in zip(ea_f.tolist(), eb_f.tolist(), e_w_max.tolist()):
+    for fa_i, fb_i, ew, ndot in zip(ea_f.tolist(), eb_f.tolist(), e_w_max.tolist(), e_n_dot.tolist()):
         wa = bool(in_wall[fa_i])
         wb = bool(in_wall[fb_i])
-        if wa and wb and ew > w_base + basal_tol:
+        is_knife_basal_rim = (ew <= w_base + basal_tol) and (ndot <= -0.5)
+        if wa and wb and (not is_knife_basal_rim):
             nc_adj.setdefault(fa_i, []).append(fb_i)
             nc_adj.setdefault(fb_i, []).append(fa_i)
         else:
             if wa:
                 has_bnd_edge[fa_i] = True
                 occ_nb = occ_cap_mask is not None and bool(occ_cap_mask[fb_i])
-                cerv_ok = (not occ_nb) and (bool(cerv_mask[fb_i]) or ew <= w_base + basal_tol)
+                cerv_ok = (not occ_nb) and (bool(cerv_mask[fb_i]) or is_knife_basal_rim)
                 if not cerv_ok:
                     has_non_cerv_bnd[fa_i] = True
             if wb:
                 has_bnd_edge[fb_i] = True
                 occ_nb = occ_cap_mask is not None and bool(occ_cap_mask[fa_i])
-                cerv_ok = (not occ_nb) and (bool(cerv_mask[fa_i]) or ew <= w_base + basal_tol)
+                cerv_ok = (not occ_nb) and (bool(cerv_mask[fa_i]) or is_knife_basal_rim)
                 if not cerv_ok:
                     has_non_cerv_bnd[fb_i] = True
 
@@ -1342,24 +1720,24 @@ def _classify_inner_cavity_walls(
     n_v_total = len(p)
     eps = 1e-4
 
-    def _is_face_locally_enclosed(fi: int, comp_len: int) -> bool:
+    def _is_face_locally_enclosed(fi: int, comp_len: int) -> tuple[bool, bool]:
         c_f = centroids[fi]
         n_f = unit_normals[fi]
-        n_dot_occ = float(np.dot(n_f, u_occ))
+        n_dot_slice = float(np.dot(n_f, u_slice))
         q = c_f + eps * n_f
         qu = float(np.dot(q, e1_fb))
         qv = float(np.dot(q, e2_fb))
-        qw = float(np.dot(q, u_occ))
+        qw = float(np.dot(q, u_slice))
 
-        # 1. Required for all inner cavity faces: +u_occ ray hits >= 2 distinct surfaces (XY-AABB prefiltered).
+        # 1. Required for all inner cavity faces: +u_slice ray hits >= 2 distinct surfaces (XY-AABB prefiltered).
         if qu < u_lo or qu > u_hi or qv < v_lo or qv > v_hi:
-            return False
+            return False, False
         if xy_bins is not None:
             ix = min(g_xy - 1, max(0, int((qu - u_lo) / u_span * g_xy)))
             iy = min(g_xy - 1, max(0, int((qv - v_lo) / v_span * g_xy)))
             cand = xy_bins[ix * g_xy + iy]
             if len(cand) == 0:
-                return False
+                return False, False
             occ_sub = (
                 (u_min[cand] <= qu + pad)
                 & (u_max[cand] >= qu - pad)
@@ -1377,7 +1755,7 @@ def _classify_inner_cavity_walls(
                 & (w_max >= qw + 1e-5 - pad)
             )
         if len(occ_idx) < 2:
-            return False
+            return False, False
         if (
             _count_vertical_occ_hits(
                 qu,
@@ -1398,19 +1776,19 @@ def _classify_inner_cavity_walls(
             )
             < 2
         ):
-            return False
+            return False, False
 
         slab_idx: np.ndarray | None = None
 
         # 2. Fast 1-ray filter for lateral/vertical faces (avoiding downward escape right at basal rim):
-        if n_dot_occ >= 0.0 or (n_dot_occ > -1e-2 and qw > w_base + 0.05 * w_true_span):
+        if n_dot_slice >= 0.0 or (n_dot_slice > -1e-2 and qw > w_slice_floor + 0.05 * w_true_span):
             du = float(np.dot(n_f, e1_fb))
             dv = float(np.dot(n_f, e2_fb))
-            dw = n_dot_occ
+            dw = n_dot_slice
             if abs(dw) <= 1e-9:
                 slab_idx = _slab_at_w(qw)
                 if len(slab_idx) == 0:
-                    return False
+                    return False, False
                 n_sub = _ray_aabb_mask(
                     (qu, qv, qw),
                     (du, dv, dw),
@@ -1476,17 +1854,20 @@ def _classify_inner_cavity_walls(
                 )
                 n_idx = np.flatnonzero(n_mask)
             if len(n_idx) < 2:
-                return False
+                return False, False
             if _count_distinct_ray_hits(q, n_f, p0[n_idx], p1[n_idx], p2[n_idx], min_t=1e-5) < 2:
-                return False
+                return False, False
 
-        # 3. Exact topological 2D section-contour enclosure at centroid height.
+        # 3. Exact topological 2D section-contour enclosure (direct at qw, or above non-planar scalloped rim).
+        tv = (p0[fi], p1[fi], p2[fi])
+        tw = (float(w0_a[fi]), float(w1_a[fi]), float(w2_a[fi]))
+        ord_v = sorted((0, 1, 2), key=lambda idx: tw[idx])
+        v_lo_pt, v_md_pt, v_hi_pt = tv[ord_v[0]], tv[ord_v[1]], tv[ord_v[2]]
+        w_a, w_b, w_c = tw[ord_v[0]], tw[ord_v[1]], tw[ord_v[2]]
+
         if slab_idx is None:
             slab_idx = _slab_at_w(qw)
-            if len(slab_idx) == 0:
-                return False
-
-        if not _is_enclosed_in_2d_section_contours(
+        direct_ok = len(slab_idx) > 0 and _is_enclosed_in_2d_section_contours(
             qu,
             qv,
             qw,
@@ -1498,31 +1879,68 @@ def _classify_inner_cavity_walls(
             v_coords,
             w_coords,
             n_v_total,
-        ):
-            return False
+        )
+        verified_2d = direct_ok
+        if not direct_ok:
+            if qw > w_slice_floor:
+                return False, False
+            if w_c > w_slice_floor + 1e-4 and (w_c - w_a) > 1e-6:
+                w_probe = 0.5 * (w_slice_floor + w_c)
+                t_ac_p = (w_probe - w_a) / (w_c - w_a)
+                pt_1_p = v_lo_pt + t_ac_p * (v_hi_pt - v_lo_pt)
+                if w_probe <= w_b:
+                    pt_2_p = (
+                        v_lo_pt + ((w_probe - w_a) / (w_b - w_a)) * (v_md_pt - v_lo_pt)
+                        if (w_b - w_a) > 1e-12
+                        else v_md_pt
+                    )
+                else:
+                    pt_2_p = (
+                        v_md_pt + ((w_probe - w_b) / (w_c - w_b)) * (v_hi_pt - v_md_pt)
+                        if (w_c - w_b) > 1e-12
+                        else v_md_pt
+                    )
+                q_p = 0.5 * (pt_1_p + pt_2_p) + min(eps, 0.25 * (w_c - w_slice_floor)) * n_f
+                qu_p = float(np.dot(q_p, e1_fb))
+                qv_p = float(np.dot(q_p, e2_fb))
+                qw_p = float(np.dot(q_p, u_slice))
+                s_p = _slab_at_w(qw_p)
+                if len(s_p) == 0 or not _is_enclosed_in_2d_section_contours(
+                    qu_p,
+                    qv_p,
+                    qw_p,
+                    s_p,
+                    f0,
+                    f1,
+                    f2,
+                    u_coords,
+                    v_coords,
+                    w_coords,
+                    n_v_total,
+                ):
+                    return False, False
+                verified_2d = True
 
-        # 4. Critical mesh W-event interval midpoints strictly inside (w_min[fi], w_max[fi])
-        #    so no lateral window of any height can ever be straddled by a tall candidate face.
-        f_w_span = float(w_max[fi] - w_min[fi])
-        if n_dot_occ > -1e-2 and ((comp_len <= 512 and f_w_span > 1e-5) or f_w_span > 0.45):
-            tv = (p0[fi], p1[fi], p2[fi])
-            tw = (float(w0_a[fi]), float(w1_a[fi]), float(w2_a[fi]))
-            ord_v = sorted((0, 1, 2), key=lambda idx: tw[idx])
-            v_lo_pt, v_md_pt, v_hi_pt = tv[ord_v[0]], tv[ord_v[1]], tv[ord_v[2]]
-            w_a, w_b, w_c = tw[ord_v[0]], tw[ord_v[1]], tw[ord_v[2]]
-            if w_c - w_a > 1e-6:
-                i_ev0 = int(np.searchsorted(w_events, w_a + 1e-6, side="right"))
+        # 4. Critical mesh W-event interval midpoints strictly inside (max(w_a, w_slice_floor), w_c)
+        #    so no lateral window of any height above the cervical rim can ever be straddled.
+        f_w_span = float(w_c - w_a)
+        if n_dot_slice > -1e-2 and ((comp_len <= 512 and f_w_span > 1e-5) or f_w_span > 0.45):
+            w_lo_eff = max(w_a, w_slice_floor)
+            if w_c - w_lo_eff > 1e-6:
+                i_ev0 = int(np.searchsorted(w_events, w_lo_eff + 1e-6, side="right"))
                 i_ev1 = int(np.searchsorted(w_events, w_c - 1e-6, side="left"))
                 int_evs = w_events[i_ev0:i_ev1]
                 if len(int_evs) > 31:
                     sel = np.linspace(0, len(int_evs) - 1, 15, dtype=np.int64)
                     int_evs = int_evs[np.unique(sel)]
-                cuts = [w_a, *int_evs.tolist(), w_c]
+                cuts = [w_lo_eff, *int_evs.tolist(), w_c]
                 for ev_lo, ev_hi in zip(cuts[:-1], cuts[1:]):
                     gap_ev = ev_hi - ev_lo
                     if gap_ev <= 1e-7:
                         continue
                     w_mid = 0.5 * (ev_lo + ev_hi)
+                    if w_mid <= w_slice_floor:
+                        continue
                     t_ac = (w_mid - w_a) / (w_c - w_a)
                     pt_1 = v_lo_pt + t_ac * (v_hi_pt - v_lo_pt)
                     if w_mid <= w_b:
@@ -1541,7 +1959,9 @@ def _classify_inner_cavity_walls(
                     q_alt = 0.5 * (pt_1 + pt_2) + eps_loc * n_f
                     au_q = float(np.dot(q_alt, e1_fb))
                     av_q = float(np.dot(q_alt, e2_fb))
-                    aw_q = float(np.dot(q_alt, u_occ))
+                    aw_q = float(np.dot(q_alt, u_slice))
+                    if aw_q <= w_slice_floor:
+                        continue
                     s_alt = _slab_at_w(aw_q)
                     if not _is_enclosed_in_2d_section_contours(
                         au_q,
@@ -1556,15 +1976,17 @@ def _classify_inner_cavity_walls(
                         w_coords,
                         n_v_total,
                     ):
-                        return False
+                        return False, False
                 if len(int_evs) == 0 and f_w_span > 0.45:
                     for q_alt in (
                         0.80 * v_lo_pt + 0.10 * v_md_pt + 0.10 * v_hi_pt + eps * n_f,
                         0.10 * v_lo_pt + 0.10 * v_md_pt + 0.80 * v_hi_pt + eps * n_f,
                     ):
+                        aw_q = float(np.dot(q_alt, u_slice))
+                        if aw_q <= w_slice_floor:
+                            continue
                         au_q = float(np.dot(q_alt, e1_fb))
                         av_q = float(np.dot(q_alt, e2_fb))
-                        aw_q = float(np.dot(q_alt, u_occ))
                         s_alt = _slab_at_w(aw_q)
                         if not _is_enclosed_in_2d_section_contours(
                             au_q,
@@ -1579,23 +2001,26 @@ def _classify_inner_cavity_walls(
                             w_coords,
                             n_v_total,
                         ):
-                            return False
-        return True
+                            return False, False
+        return True, verified_2d
 
     visited_wall = np.zeros(n_tris, dtype=bool)
     is_inner_face = np.zeros(n_tris, dtype=bool)
 
     for seed_fi in wall_ids.tolist():
-        if visited_wall[seed_fi]:
+        if not bool(in_wall[seed_fi]) or visited_wall[seed_fi]:
             continue
         comp: list[int] = [seed_fi]
         visited_wall[seed_fi] = True
         head = 0
         comp_has_bnd = False
         comp_has_non_cerv = False
+        comp_w_max = -math.inf
         while head < len(comp):
             cur = comp[head]
             head += 1
+            if float(w_max[cur]) > comp_w_max:
+                comp_w_max = float(w_max[cur])
             if has_bnd_edge[cur]:
                 comp_has_bnd = True
             if has_non_cerv_bnd[cur]:
@@ -1611,11 +2036,15 @@ def _classify_inner_cavity_walls(
 
         comp_len = len(comp)
         comp_ok = True
+        has_verified_2d = False
         for fi in comp:
-            if not _is_face_locally_enclosed(fi, comp_len):
+            f_ok, f_2d = _is_face_locally_enclosed(fi, comp_len)
+            if not f_ok:
                 comp_ok = False
                 break
-        if comp_ok:
+            if f_2d:
+                has_verified_2d = True
+        if comp_ok and has_verified_2d:
             for fi in comp:
                 is_inner_face[fi] = True
 
@@ -1683,7 +2112,7 @@ def evaluate_screw_channel_emergence(
             raise CrownAxisError("buccal_dir_lps: collinear with crown_occlusal_axis_lps")
         b_hat = b_perp / b_norm
 
-    crown_v, crown_f, is_closed = _validate_channel_mesh(crown_mesh)
+    crown_v, crown_f, is_closed, is_single_comp = _validate_channel_mesh(crown_mesh)
 
     # Shift mesh into platform-centered coordinates so ||t|| = 1000 mm cancels exactly.
     p = np.ascontiguousarray(crown_v - platform[None, :], dtype=np.float64)
@@ -1738,7 +2167,9 @@ def evaluate_screw_channel_emergence(
         # Exclude ONLY the smooth occlusal exit cap (dihedral < 25 deg from exit face)
         # and flat cervical entry bases / cavity roofs; retain all lateral & >= 45 deg sloped walls (P0-2).
         occ_cap_mask = _occlusal_cap_face_mask(crown_f, unit_normals, exit_seed_faces, u_occ)
-        cerv_cap_mask = _cervical_entry_cap_mask(p, crown_f, unit_normals, u_occ)
+        cerv_cap_mask, cerv_normal = _cervical_entry_cap_and_normal(
+            p, crown_f, unit_normals, u_occ, areas=areas, u_imp=u_imp
+        )
         wall_mask = ~(occ_cap_mask | cerv_cap_mask)
         if not np.any(wall_mask):
             wall_mask = ~occ_cap_mask
@@ -1759,6 +2190,9 @@ def evaluate_screw_channel_emergence(
             is_closed,
             occ_cap_mask=occ_cap_mask,
             cerv_cap_mask=cerv_cap_mask,
+            cerv_normal=cerv_normal,
+            u_imp=u_imp,
+            is_single_component=is_single_comp,
         )
         c0, c1, c2 = _clip_triangles_forward_halfspace(
             p0[outer_wall_ids], p1[outer_wall_ids], p2[outer_wall_ids], u_imp

@@ -289,7 +289,10 @@ def _validate_finite_float(value: object, name: str) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise SinusError(f"{name}: boolean value is not allowed")
     if isinstance(value, (int, float, np.integer, np.floating)):
-        out = float(value)
+        try:
+            out = float(value)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise SinusError(f"{name}: numeric value overflowed or is invalid") from exc
     else:
         raise SinusError(f"{name}: expected finite real number, got {type(value).__name__}")
     if not math.isfinite(out):
@@ -2739,8 +2742,6 @@ def sinus_readiness_metrics(
             )
         if bool(rbh_result.provenance.get("truncated_sinus")):
             trunc_sinus = True
-            rbh_stat = RBH_STATUS_UNKNOWN
-            rbh_lb = None
         raw_gap = rbh_result.provenance.get("sinus_gap_mm")
         if raw_gap is not None:
             s_gap = _validate_finite_float(raw_gap, "sinus_gap_mm")
@@ -2817,13 +2818,11 @@ def sinus_readiness_metrics(
             raise SinusError(
                 "dome_result: UNKNOWN rbh_status cannot carry a certified rbh_lower_bound_mm — fail closed"
             )
+        if bool(dome_result.provenance.get("truncated_sinus")):
+            trunc_sinus = True
         if rbh_result is None:
-            if trunc_sinus:
-                rbh_stat = RBH_STATUS_UNKNOWN
-                rbh_lb = None
-            else:
-                rbh_stat = raw_dome_stat
-                rbh_lb = dome_lb
+            rbh_stat = raw_dome_stat
+            rbh_lb = dome_lb
             rbh_disp = dome_disp
         else:
             # Both rbh_result and dome_result supplied: reject contradictory simultaneous measurements symmetrically.
@@ -2845,6 +2844,10 @@ def sinus_readiness_metrics(
                 raise SinusError(
                     "rbh_result and dome_result report contradictory certified RBH measurements — fail closed"
                 )
+
+    if trunc_sinus and rbh_stat == RBH_STATUS_CERTIFIED:
+        rbh_stat = RBH_STATUS_UNKNOWN
+        rbh_lb = None
 
     ridge_vol: float | None = None
     if ridge_graft_mesh_vf is not None:

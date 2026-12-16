@@ -1490,6 +1490,7 @@ def _measure_context_contact(
         crown_accel: _MeshQueryAccel | None = None
         rev_min_by_face: dict[int, float] = {}
         rev_pt_by_face: dict[int, np.ndarray] = {}
+        rev_witnesses: list[tuple[float, np.ndarray]] = []
 
         if bboxes_overlap_0:
             # Find ALL crown triangles whose exact sphere bound allows intersection with target (not only all-positive ones).
@@ -1608,6 +1609,7 @@ def _measure_context_contact(
                                 if prev_d is None or d_eff < prev_d:
                                     rev_min_by_face[f_id] = d_eff
                                     rev_pt_by_face[f_id] = cl_pts_in[local_j].copy()
+                                rev_witnesses.append((d_eff, cl_pts_in[local_j].copy()))
                                 _record_interior(d_eff)
 
             # Exact pose-invariant penetration area via 2D intersection-line polygon clipping (P2-5 & P1-8).
@@ -1788,25 +1790,68 @@ def _measure_context_contact(
                         bnb_best = bnb_d2
                 except CrownError as exc:
                     raise CrownEvalError(str(exc)) from exc
+                bnb_w_pt: np.ndarray | None = None
                 if bnb_best > cur_depth + _ZERO_DIST_EPS:
-                    w_pt = bnb_dst2 if (bnb_best > bnb_d and bnb_dst2 is not None) else bnb_src
-                    if w_pt is not None:
-                        _, _, w_tri_arr = bnb_src_accel.closest_points_with_tri(w_pt[None, :])
-                        local_fi = int(w_tri_arr[0])
-                        fi = local_fi if bnb_face_map is None else int(bnb_face_map[local_fi])
-                    else:
-                        fi = min(hit_face_set) if hit_face_set else int(buried_ids[0])
-                        w_pt = (cv0[fi] + cv1[fi] + cv2[fi]) / 3.0
-                    d_fi = -float(bnb_best)
-                    _record_interior(d_fi)
-                    tri_v = crown_faces[fi]
-                    if (
-                        d_fi < -penetration_tol_mm
-                        and abs(d_fi) > _ZERO_DIST_EPS
-                        and float(np.sum(face_pen)) <= 0.0
-                    ):
-                        face_pen[fi] = _star_split_pen_area(
-                            cv0[fi], cv1[fi], cv2[fi], signed_ro[tri_v], w_pt, d_fi, -penetration_tol_mm
+                    bnb_w_pt = bnb_dst2 if (bnb_best > bnb_d and bnb_dst2 is not None) else bnb_src
+                    _record_interior(-float(bnb_best))
+
+                best_int_d = arr_min if interior_min_clr is None else min(arr_min, interior_min_clr)
+                if (
+                    (not solid_containment)
+                    and best_int_d < -penetration_tol_mm
+                    and abs(best_int_d) > _ZERO_DIST_EPS
+                    and float(np.sum(face_pen)) <= 0.0
+                ):
+                    cand_star_ids = sorted(hit_face_set.union(buried_ids.tolist()))
+                    if not cand_star_ids:
+                        cand_star_ids = [int(np.argmin(np.min(signed_ro[crown_faces], axis=1)))]
+                    witness_pts: list[np.ndarray] = []
+                    if bnb_w_pt is not None and (-float(bnb_best) <= best_int_d + 1e-6):
+                        witness_pts.append(bnb_w_pt)
+                    if rev_witnesses:
+                        min_rw = min(rw[0] for rw in rev_witnesses)
+                        if min_rw <= best_int_d + 1e-6:
+                            for rw_d, rw_pt in rev_witnesses:
+                                if rw_d <= min_rw + 1e-6:
+                                    witness_pts.append(rw_pt)
+                    if not witness_pts:
+                        if bnb_w_pt is not None:
+                            witness_pts.append(bnb_w_pt)
+                        else:
+                            fi_fb = cand_star_ids[0]
+                            witness_pts.append((cv0[fi_fb] + cv1[fi_fb] + cv2[fi_fb]) / 3.0)
+
+                    # Evaluate star-split penetration area across every crown face incident to the deepest witness(es),
+                    # averaging tied projections per face so diagonal/edge/vertex ties remain SE(3)-invariant.
+                    face_proj_pts: dict[int, list[np.ndarray]] = {}
+                    for wp in witness_pts:
+                        best_f_dist = math.inf
+                        f_projs: list[tuple[int, float, np.ndarray]] = []
+                        for fi_c in cand_star_ids:
+                            sq_c, q_c = _point_to_tri_sq_dist(wp, cv0[fi_c], cv1[fi_c], cv2[fi_c])
+                            dist_c = math.sqrt(max(0.0, sq_c))
+                            if dist_c < best_f_dist:
+                                best_f_dist = dist_c
+                            f_projs.append((fi_c, dist_c, q_c))
+                        for fi_c, dist_c, q_c in f_projs:
+                            if dist_c <= best_f_dist + 1e-5:
+                                face_proj_pts.setdefault(fi_c, []).append(q_c)
+
+                    for fi_c, q_list in face_proj_pts.items():
+                        q_mean = np.mean(np.asarray(q_list, dtype=np.float64), axis=0)
+                        _, q_on_tri = _point_to_tri_sq_dist(q_mean, cv0[fi_c], cv1[fi_c], cv2[fi_c])
+                        tri_v = crown_faces[fi_c]
+                        face_pen[fi_c] = max(
+                            float(face_pen[fi_c]),
+                            _star_split_pen_area(
+                                cv0[fi_c],
+                                cv1[fi_c],
+                                cv2[fi_c],
+                                signed_ro[tri_v],
+                                q_on_tri,
+                                best_int_d,
+                                -penetration_tol_mm,
+                            ),
                         )
 
         # Positive face-interior gap detection & bounded in-band integration (P2-6).

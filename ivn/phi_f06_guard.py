@@ -258,9 +258,11 @@ _DICOM_TAG_RAW_RE = re.compile(r"(?:" + "|".join(_DICOM_TAG_RAW_ALTS) + r")", re
 _DICOM_TAG_STRIPPED_RE = re.compile(
     r"(?:" + "|".join(re.escape(tag.lower()) for tag in sorted(DICOM_FORBIDDEN_IDENTIFIER_TAGS)) + r")"
 )
-# Standalone 8-hex-digit (or spaced gggg, eeee) DICOM PS3.15 confidentiality tag numbers (boundary-safe vs 64-hex SHA256).
+# Standalone 8-hex-digit (or arbitrary padded / 0x-prefixed gggg, eeee) DICOM PS3.15 confidentiality tag numbers
+# (boundary-safe vs 64-hex SHA256 digests).
 _DICOM_HEX_TAG_RE = re.compile(
-    r"(?<![A-Fa-f0-9])\(?\s*(?:0008|0010|0012|0018|0020|0032|0038|0040)[\s,._:-]{0,3}[0-9A-Fa-f]{4}\s*\)?(?![A-Fa-f0-9])"
+    r"(?<![A-Fa-f0-9])[\(\[]?\s*(?:0[xX])?(?:0008|0010|0012|0018|0020|0032|0038|0040)"
+    r"[\s,._:;-]*(?:0[xX])?[0-9A-Fa-f]{4}\s*[\)\]]?(?![A-Fa-f0-9])"
 )
 
 # Email (including short 1-char TLDs like a@b.c).

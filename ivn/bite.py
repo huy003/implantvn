@@ -4145,18 +4145,22 @@ def evaluate_scanbody_mesh_geometry_qc(
 
     v_axis_proj = v_c @ axis
     lat_sub_id = np.full(len(f), -1, dtype=np.int64)
+    lat_sub_raw_area = np.empty((0,), dtype=np.float64)
     lat_sub_planar_area = np.empty((0,), dtype=np.float64)
     lat_sub_planar_rms = np.empty((0,), dtype=np.float64)
     lat_sub_planar_normal: list[np.ndarray | None] = []
+    lat_sub_adj: dict[int, dict[int, tuple[float, float, float]]] = {}
     if len(fa) > 0 and bool(np.any(is_crease_lat_face)):
         crease_lat_subs = _scanbody_connected_components(
             len(f), is_crease_lat_face, fa, fb, edge_dot >= _SCANBODY_FLAT_EDGE_COS
         )
+        lat_sub_raw_area = np.zeros(len(crease_lat_subs), dtype=np.float64)
         lat_sub_planar_area = np.zeros(len(crease_lat_subs), dtype=np.float64)
         lat_sub_planar_rms = np.full(len(crease_lat_subs), np.inf, dtype=np.float64)
         lat_sub_planar_normal = [None] * len(crease_lat_subs)
         for s_idx, sc in enumerate(crease_lat_subs):
             lat_sub_id[sc] = s_idx
+            lat_sub_raw_area[s_idx] = float(np.sum(face_areas[sc]))
             s_fit = _scanbody_fit_plane_cluster(sc, v_c, f, face_normals, face_areas)
             if s_fit is None:
                 continue
@@ -4170,6 +4174,40 @@ def evaluate_scanbody_mesh_geometry_qc(
                 lat_sub_planar_area[s_idx] = sa_u
                 lat_sub_planar_rms[s_idx] = s_rms_u
                 lat_sub_planar_normal[s_idx] = sn_u
+
+        # Build shared axial edge-span adjacency across crease_lat_subs so narrow chamfer/fillet strips
+        # along a stepped-collar V-bevel apex cannot hide the opposing planar V-flank (P2-1).
+        cross_sub_e = (lat_sub_id[fa] >= 0) & (lat_sub_id[fb] >= 0) & (lat_sub_id[fa] != lat_sub_id[fb])
+        for ei in np.flatnonzero(cross_sub_e):
+            fa_i = int(fa[ei])
+            fb_i = int(fb[ei])
+            sa_i = int(lat_sub_id[fa_i])
+            sb_i = int(lat_sub_id[fb_i])
+            fa_vs = f[fa_i]
+            fb_vs = f[fb_i]
+            shared_v = [
+                int(v_id)
+                for v_id in (int(fa_vs[0]), int(fa_vs[1]), int(fa_vs[2]))
+                if v_id == int(fb_vs[0]) or v_id == int(fb_vs[1]) or v_id == int(fb_vs[2])
+            ]
+            if len(shared_v) < 2:
+                continue
+            za = float(v_axis_proj[shared_v[0]])
+            zb = float(v_axis_proj[shared_v[1]])
+            zlo_e = za if za <= zb else zb
+            zhi_e = zb if za <= zb else za
+            zlen_e = abs(zb - za)
+            for s_u, s_v in ((sa_i, sb_i), (sb_i, sa_i)):
+                m_u = lat_sub_adj.setdefault(s_u, {})
+                prev_t = m_u.get(s_v)
+                if prev_t is None:
+                    m_u[s_v] = (zlo_e, zhi_e, zlen_e)
+                else:
+                    m_u[s_v] = (
+                        zlo_e if zlo_e < prev_t[0] else prev_t[0],
+                        zhi_e if zhi_e > prev_t[1] else prev_t[1],
+                        prev_t[2] + zlen_e,
+                    )
 
     def _is_vetoed_by_sharp_axial_lat_flank(
         cand_comp: np.ndarray, n_cand: np.ndarray, a_cand: float
@@ -4186,6 +4224,7 @@ def evaluate_scanbody_mesh_geometry_qc(
             return False
         cand_z = v_axis_proj[cand_verts]
         cand_z_s = float(np.max(cand_z) - np.min(cand_z))
+        cand_subs = {int(s_id) for s_id in lat_sub_id[cand_comp].tolist() if int(s_id) >= 0}
         nb_z_min: dict[int, float] = {}
         nb_z_max: dict[int, float] = {}
         nb_z_len: dict[int, float] = {}
@@ -4242,6 +4281,51 @@ def evaluate_scanbody_mesh_geometry_qc(
                     and c_len >= 0.30 * cand_z_s
                 ):
                     return True
+
+        # Multi-hop axial crease walk across narrow transition strips (e.g. 5-50 um chamfer/fillet at V-apex).
+        if cand_z_s > 1e-6 and lat_sub_adj:
+            strip_area_cap = max(sustained_area_floor, 0.05 * a_cand)
+            min_ax_span = 0.30 * cand_z_s
+            best_hop_span: dict[int, tuple[float, float, float]] = {}
+            bfs_q: list[tuple[int, int, float, float, float]] = []
+            for nb_s, c_len in nb_z_len.items():
+                c_lo = nb_z_min.get(nb_s)
+                c_hi = nb_z_max.get(nb_s)
+                if (
+                    c_lo is not None
+                    and c_hi is not None
+                    and (c_hi - c_lo) >= min_ax_span
+                    and c_len >= min_ax_span
+                    and float(lat_sub_raw_area[nb_s]) < strip_area_cap
+                ):
+                    best_hop_span[nb_s] = (c_lo, c_hi, c_len)
+                    bfs_q.append((nb_s, 1, c_lo, c_hi, c_len))
+
+            q_head = 0
+            while q_head < len(bfs_q):
+                cur_s, hop, z_lo, z_hi, z_len = bfs_q[q_head]
+                q_head += 1
+                for nxt_s, (p_lo, p_hi, p_len) in lat_sub_adj.get(cur_s, {}).items():
+                    if nxt_s in cand_subs:
+                        continue
+                    ov_lo = z_lo if z_lo >= p_lo else p_lo
+                    ov_hi = z_hi if z_hi <= p_hi else p_hi
+                    ov_len = z_len if z_len <= p_len else p_len
+                    if (ov_hi - ov_lo) < min_ax_span or ov_len < min_ax_span:
+                        continue
+                    nxt_n = lat_sub_planar_normal[nxt_s]
+                    if (
+                        nxt_n is not None
+                        and float(np.dot(n_cand, nxt_n)) < _SCANBODY_FLAT_EDGE_COS
+                        and float(lat_sub_planar_area[nxt_s]) >= sustained_area_floor
+                        and float(lat_sub_planar_rms[nxt_s]) <= max(p_tol, 0.02)
+                    ):
+                        return True
+                    if hop < 4 and float(lat_sub_raw_area[nxt_s]) < strip_area_cap:
+                        prev_b = best_hop_span.get(nxt_s)
+                        if prev_b is None or ov_len > prev_b[2] + 1e-9:
+                            best_hop_span[nxt_s] = (ov_lo, ov_hi, ov_len)
+                            bfs_q.append((nxt_s, hop + 1, ov_lo, ov_hi, ov_len))
         return False
 
     def _eval_bevel_comp(comp: np.ndarray) -> tuple[np.ndarray, float, float] | None:
