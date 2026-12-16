@@ -282,6 +282,11 @@ def guided_kinematics_preop_checklist(
     kin_overall = str(block["overall_status"])
 
     # 1. Drill-stack length & collision verification
+    missing_crest_ids = [
+        str(item["implant_id"])
+        for item in block["items"]
+        if item["crest_to_sleeve_bottom_mm"] is None
+    ]
     if implant_count == 0:
         blocking_reasons.append(
             "Chưa có dữ liệu động học bộ mũi khoan có hướng dẫn (kinematics_list rỗng)."
@@ -292,6 +297,22 @@ def guided_kinematics_preop_checklist(
             "status": "UNKNOWN",
             "required": True,
             "detail": "Chưa có vị trí implant nào được kiểm tra động học ngăn khoan.",
+        })
+    elif missing_crest_ids:
+        for mid in missing_crest_ids:
+            blocking_reasons.append(
+                f"Vị trí {mid}: chưa đo khoảng cách đáy ống dẫn tới mào xương "
+                f"(crest_to_sleeve_bottom_mm=None); không thể xác nhận không va chạm ống/mào xương."
+            )
+        checklist_items.append({
+            "id": "drill_stack_length",
+            "label": "Xác minh chiều dài ngăn khoan & va chạm ống/mào xương",
+            "status": "UNKNOWN",
+            "required": True,
+            "detail": (
+                f"Còn {len(missing_crest_ids)}/{implant_count} vị trí chưa đo khoảng cách đáy ống tới mào xương "
+                f"({UNMEASURED_TEXT}); cần bác sĩ xác nhận."
+            ),
         })
     else:
         checklist_items.append({
@@ -449,7 +470,7 @@ def guided_kinematics_preop_checklist(
         overall_checklist_status = "BLOCKED"
     elif kin_overall == "FAIL":
         overall_checklist_status = "FAIL"
-    elif kin_overall == "UNKNOWN":
+    elif kin_overall == "UNKNOWN" or bool(missing_crest_ids):
         overall_checklist_status = "UNKNOWN"
     else:
         overall_checklist_status = "PASS"

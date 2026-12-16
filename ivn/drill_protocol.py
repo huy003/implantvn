@@ -676,14 +676,32 @@ def _compute_guided_stack_kinematics_scalars(
     if not (math.isfinite(max_play_rad) and math.isfinite(max_play_deg) and math.isfinite(apical_dev)):
         raise DrillProtocolError("Góc rơ hoặc độ lệch ngang đỉnh mũi khoan không hữu hạn")
 
+    axial_overrun_f = stack_delta_f if stack_delta_f > 0 else Fraction(0)
+    axial_overrun = float(axial_overrun_f)
     if meas_clear is None:
         eff_clear: Optional[float] = None
         safety_status = "UNKNOWN"
     else:
-        eff_clear = meas_clear - apical_dev
-        if not math.isfinite(eff_clear):
-            raise DrillProtocolError("Khoảng cách an toàn hiệu dụng xấu nhất không hữu hạn")
-        safety_status = "PASS" if eff_clear >= req_clear else "FAIL"
+        if (
+            abs(meas_clear) <= 1e15
+            and abs(apical_dev) <= 1e15
+            and abs(axial_overrun) <= 1e15
+            and abs(rad_clear) <= 1e15
+            and abs(free_dist) <= 1e15
+            and s_guide >= 1e-12
+        ):
+            rad_clear_f = _dec_frac(rad_clear)
+            apical_dev_f = rad_clear_f + free_dist_f * (2 * rad_clear_f / s_guide_f)
+            eff_clear_f = _dec_frac(meas_clear) - apical_dev_f - axial_overrun_f
+            eff_clear = float(eff_clear_f)
+            if not math.isfinite(eff_clear):
+                raise DrillProtocolError("Khoảng cách an toàn hiệu dụng xấu nhất không hữu hạn")
+            safety_status = "PASS" if eff_clear_f >= _dec_frac(req_clear) else "FAIL"
+        else:
+            eff_clear = meas_clear - apical_dev - axial_overrun
+            if not math.isfinite(eff_clear):
+                raise DrillProtocolError("Khoảng cách an toàn hiệu dụng xấu nhất không hữu hạn")
+            safety_status = "PASS" if eff_clear >= req_clear else "FAIL"
 
     return {
         "implant_length_mm": imp_len,

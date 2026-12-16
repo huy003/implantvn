@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
@@ -744,6 +745,8 @@ def _pt_seg_dist_rel(p_rel: np.ndarray, d: np.ndarray) -> float:
         raise GuideError("Quy mô tọa độ khoảng cách không hữu hạn")
     if scale == 0.0:
         return 0.0
+    if scale > 1e6:
+        return _seg_seg_dist_rel_exact(p_rel, np.zeros(3, dtype=np.float64), d)
     ps = p_rel / scale
     ds = d / scale
     den = float(ds @ ds)
@@ -766,12 +769,91 @@ def _pt_seg_dist_rel(p_rel: np.ndarray, d: np.ndarray) -> float:
     return float(dist)
 
 
+def _seg_seg_dist_rel_exact(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
+    """Exact rational segment-to-segment distance in R^3 for huge scales (eliminates ULP blowup at 1e200)."""
+    rf = (Fraction(float(r[0])), Fraction(float(r[1])), Fraction(float(r[2])))
+    d1f = (Fraction(float(d1[0])), Fraction(float(d1[1])), Fraction(float(d1[2])))
+    d2f = (Fraction(float(d2[0])), Fraction(float(d2[1])), Fraction(float(d2[2])))
+
+    def _dot(u: Tuple[Fraction, Fraction, Fraction], v: Tuple[Fraction, Fraction, Fraction]) -> Fraction:
+        return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+    def _add(u: Tuple[Fraction, Fraction, Fraction], v: Tuple[Fraction, Fraction, Fraction]) -> Tuple[Fraction, Fraction, Fraction]:
+        return (u[0] + v[0], u[1] + v[1], u[2] + v[2])
+
+    def _sub(u: Tuple[Fraction, Fraction, Fraction], v: Tuple[Fraction, Fraction, Fraction]) -> Tuple[Fraction, Fraction, Fraction]:
+        return (u[0] - v[0], u[1] - v[1], u[2] - v[2])
+
+    def _scale(k: Fraction, u: Tuple[Fraction, Fraction, Fraction]) -> Tuple[Fraction, Fraction, Fraction]:
+        return (k * u[0], k * u[1], k * u[2])
+
+    def _pt_seg_dist2(p: Tuple[Fraction, Fraction, Fraction], d: Tuple[Fraction, Fraction, Fraction]) -> Fraction:
+        dd = _dot(d, d)
+        if dd == 0:
+            return _dot(p, p)
+        t = _dot(p, d) / dd
+        if t <= 0:
+            diff = p
+        elif t >= 1:
+            diff = _sub(p, d)
+        else:
+            diff = _sub(p, _scale(t, d))
+        return _dot(diff, diff)
+
+    zero = Fraction(0)
+    one = Fraction(1)
+    neg_r = (-rf[0], -rf[1], -rf[2])
+    best2 = min(
+        _pt_seg_dist2(rf, d2f),
+        _pt_seg_dist2(_add(rf, d1f), d2f),
+        _pt_seg_dist2(neg_r, d1f),
+        _pt_seg_dist2(_sub(d2f, rf), d1f),
+    )
+
+    a = _dot(d1f, d1f)
+    e = _dot(d2f, d2f)
+    b = _dot(d1f, d2f)
+    c = _dot(d1f, rf)
+    f = _dot(d2f, rf)
+    denom = a * e - b * b
+    if denom > 0:
+        s = (b * f - c * e) / denom
+        t = (a * f - b * c) / denom
+        if zero < s < one and zero < t < one:
+            v = _sub(_add(rf, _scale(s, d1f)), _scale(t, d2f))
+            cand2 = _dot(v, v)
+            if cand2 < best2:
+                best2 = cand2
+
+    if best2 == 0:
+        return 0.0
+    if best2 < 0:
+        raise GuideError("Khoảng cách đoạn-đoạn không hợp lệ (fail closed)")
+    num = best2.numerator
+    den = best2.denominator
+    bit_shift = (num.bit_length() - den.bit_length()) // 2
+    if bit_shift > 0:
+        scaled = best2 / (1 << (2 * bit_shift))
+    elif bit_shift < 0:
+        scaled = best2 * (1 << (-2 * bit_shift))
+    else:
+        scaled = best2
+    try:
+        dist = math.ldexp(math.sqrt(float(scaled)), bit_shift)
+    except (OverflowError, ValueError) as exc:
+        raise GuideError("Khoảng cách đoạn-đoạn tràn số thực hữu hạn (fail closed)") from exc
+    if not math.isfinite(dist) or dist < 0.0:
+        raise GuideError("Khoảng cách đoạn-đoạn không hữu hạn (fail closed)")
+    return float(dist)
+
+
 def _seg_seg_dist_rel(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
     """Khoảng cách ngắn nhất giữa hai đoạn ``[r, r + d1]`` và ``[0, d2]`` trong R^3.
 
     Nhận vector hiệu ``r = A1 - A2`` trực tiếp để triệt tiêu phép tịnh tiến lớn
-    (bất biến SE(3) ở ||t|| = 1000 mm), chuẩn hóa quy mô chống tràn ``1e200``/``1e308``,
-    và ổn định cả nhánh song song / gần song song.
+    (bất biến SE(3) ở ||t|| = 1000 mm), chuyển sang số học hữu tỷ chính xác cho quy mô
+    cực lớn (``> 1e6 mm``) để chống sai số ULP phóng đại ở ``1e200``, và ổn định cả
+    nhánh song song / gần song song.
     """
     if not (np.all(np.isfinite(r)) and np.all(np.isfinite(d1)) and np.all(np.isfinite(d2))):
         raise GuideError("Vector hiệu hoặc đoạn thẳng tràn số (không hữu hạn)")
@@ -784,6 +866,8 @@ def _seg_seg_dist_rel(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
         raise GuideError("Quy mô khoảng cách đoạn-đoạn không hữu hạn")
     if scale == 0.0:
         return 0.0
+    if scale > 1e6:
+        return _seg_seg_dist_rel_exact(r, d1, d2)
 
     rs = r / scale
     d1s = d1 / scale
@@ -804,23 +888,25 @@ def _seg_seg_dist_rel(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
         den = float(n @ n)
         if den > 0.0:
             den_l1 = den * l1
-            if den_l1 > 0.0:
-                s = float(np.cross(n, u2) @ rs) / den_l1
-                if math.isfinite(s) and 0.0 < s < 1.0:
-                    p_s = rs + s * d1s
-                    t = min(max(float(p_s @ u2) / l2, 0.0), 1.0)
-                    cand = float(np.linalg.norm(p_s - t * d2s))
-                    if math.isfinite(cand):
-                        best_s = min(best_s, cand)
             den_l2 = den * l2
-            if den_l2 > 0.0:
-                t_raw = float(np.cross(n, u1) @ rs) / den_l2
-                if math.isfinite(t_raw) and 0.0 < t_raw < 1.0:
-                    q_t = rs - t_raw * d2s
-                    s_opt = min(max(-float(q_t @ u1) / l1, 0.0), 1.0)
-                    cand = float(np.linalg.norm(q_t + s_opt * d1s))
-                    if math.isfinite(cand):
-                        best_s = min(best_s, cand)
+            s_in = float(np.cross(n, u2) @ rs) / den_l1 if den_l1 > 0.0 else float("nan")
+            t_in = float(np.cross(n, u1) @ rs) / den_l2 if den_l2 > 0.0 else float("nan")
+            if math.isfinite(s_in) and math.isfinite(t_in) and 0.0 < s_in < 1.0 and 0.0 < t_in < 1.0:
+                cand_perp = abs(float(n @ rs)) / math.sqrt(den)
+                if math.isfinite(cand_perp):
+                    best_s = min(best_s, cand_perp)
+            if math.isfinite(s_in) and 0.0 < s_in < 1.0:
+                p_s = rs + s_in * d1s
+                t = min(max(float(p_s @ u2) / l2, 0.0), 1.0)
+                cand = float(np.linalg.norm(p_s - t * d2s))
+                if math.isfinite(cand):
+                    best_s = min(best_s, cand)
+            if math.isfinite(t_in) and 0.0 < t_in < 1.0:
+                q_t = rs - t_in * d2s
+                s_opt = min(max(-float(q_t @ u1) / l1, 0.0), 1.0)
+                cand = float(np.linalg.norm(q_t + s_opt * d1s))
+                if math.isfinite(cand):
+                    best_s = min(best_s, cand)
     best = scale * best_s
     if not math.isfinite(best) or best < 0.0:
         raise GuideError("Khoảng cách đoạn-đoạn không hữu hạn (fail closed)")
@@ -883,10 +969,23 @@ def _measure_pin_bone_engagement_mm(
     mids = 0.5 * (knots[:-1][valid] + knots[1:][valid])
     seg_lens = ds[valid]
     ijk_mid = ijk_entry[None, :] + mids[:, None] * ijk_dir[None, :]
-    ii = np.clip(np.floor(ijk_mid[:, 0] + 0.5).astype(np.intp), 0, ni - 1)
-    jj = np.clip(np.floor(ijk_mid[:, 1] + 0.5).astype(np.intp), 0, nj - 1)
-    kk = np.clip(np.floor(ijk_mid[:, 2] + 0.5).astype(np.intp), 0, nk - 1)
-    in_bone = bone_mask[kk, jj, ii]
+
+    # Conservative SE(3)-invariant voxel-face boundary evaluation:
+    # A segment midpoint lying within _FACE_EPS of a half-integer voxel boundary (m + 0.5)
+    # grazes both adjacent voxels m and m+1; require ALL grazed adjacent voxels to be bone
+    # so 1e-14 floating-point drift from SE(3) rotation + 1000 mm shift can never flip 0 -> 8 PASS.
+    face_eps = 1e-9
+    in_bone = np.ones(len(mids), dtype=bool)
+    ii_lo = np.clip(np.floor(ijk_mid[:, 0] + 0.5 - face_eps).astype(np.intp), 0, ni - 1)
+    ii_hi = np.clip(np.floor(ijk_mid[:, 0] + 0.5 + face_eps).astype(np.intp), 0, ni - 1)
+    jj_lo = np.clip(np.floor(ijk_mid[:, 1] + 0.5 - face_eps).astype(np.intp), 0, nj - 1)
+    jj_hi = np.clip(np.floor(ijk_mid[:, 1] + 0.5 + face_eps).astype(np.intp), 0, nj - 1)
+    kk_lo = np.clip(np.floor(ijk_mid[:, 2] + 0.5 - face_eps).astype(np.intp), 0, nk - 1)
+    kk_hi = np.clip(np.floor(ijk_mid[:, 2] + 0.5 + face_eps).astype(np.intp), 0, nk - 1)
+    for ci in (ii_lo, ii_hi):
+        for cj in (jj_lo, jj_hi):
+            for ck in (kk_lo, kk_hi):
+                in_bone &= bone_mask[ck, cj, ci]
     return float(np.sum(seg_lens[in_bone]))
 
 
@@ -1032,6 +1131,8 @@ class FixationPinClearanceReport:
     passed: bool
     overall_status: str  # "PASS" | "FAIL" | "COLLISION" | "UNKNOWN"
     violations: Tuple[str, ...] = ()
+    min_pin_to_root_clearance_mm: Optional[float] = None
+    min_root_clearance_mm: Optional[float] = None
     frame: str = field(default="CBCT_LPS", init=False)
     provenance_status: str = field(default="ESTIMATED", init=False)
     review_status: str = field(default="draft_ai", init=False)
@@ -1298,16 +1399,89 @@ def _classify_clearance(
     )
 
 
+def _validate_root_runtime(item: object, idx: int) -> Tuple[str, np.ndarray, np.ndarray]:
+    """Trích ``(root_id, points[N>=2, 3], seg_radii[N-1])`` fail-closed cho mỗi chân răng đích."""
+    rid = f"root_{idx}"
+    if isinstance(item, Mapping):
+        if "crown_lps" in item or "coronal_lps" in item or "apex_lps" in item:
+            if "points" in item or "points_lps" in item:
+                raise GuideError(f"root_targets[{idx}]: không trộn lẫn endpoints và points")
+            p_top_key = "crown_lps" if "crown_lps" in item else "coronal_lps"
+            if p_top_key not in item or "apex_lps" not in item:
+                raise GuideError(f"root_targets[{idx}]: thiếu {p_top_key} hoặc apex_lps")
+            p_top = _vec3_finite(item[p_top_key], f"root_targets[{idx}].{p_top_key}")
+            p_apex = _vec3_finite(item["apex_lps"], f"root_targets[{idx}].apex_lps")
+            pts = np.asarray([p_top, p_apex], dtype=np.float64)
+            if "radius_mm" in item and "diameter_mm" in item:
+                raise GuideError(f"root_targets[{idx}]: chỉ cung cấp radius_mm hoặc diameter_mm")
+            if "radius_mm" in item:
+                rad = _num(item["radius_mm"], f"root_targets[{idx}].radius_mm", positive=True)
+            elif "diameter_mm" in item:
+                rad = _num(item["diameter_mm"], f"root_targets[{idx}].diameter_mm", positive=True) / 2.0
+            else:
+                raise GuideError(f"root_targets[{idx}]: thiếu radius_mm hoặc diameter_mm")
+            seg_radii = np.full(1, rad, dtype=np.float64)
+            raw_id = item.get("root_id", item.get("id"))
+            if raw_id is not None:
+                rid = _strict_str(raw_id, f"root_targets[{idx}].id")
+        else:
+            has_pts = "points" in item
+            has_pts_lps = "points_lps" in item
+            if has_pts == has_pts_lps:
+                raise GuideError(f"root_targets[{idx}]: cần đúng một khóa 'points' hoặc 'points_lps'")
+            raw_pts = item["points"] if has_pts else item["points_lps"]
+            if "radius_mm" not in item:
+                raise GuideError(f"root_targets[{idx}]: thiếu 'radius_mm'")
+            pts = _strict_points_array(raw_pts, f"root_targets[{idx}].points", min_points=2)
+            rad = _num(item["radius_mm"], f"root_targets[{idx}].radius_mm", positive=True)
+            seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
+            raw_id = item.get("root_id", item.get("id"))
+            if raw_id is not None:
+                rid = _strict_str(raw_id, f"root_targets[{idx}].id")
+    elif isinstance(item, tuple) and len(item) == 2:
+        pts = _strict_points_array(item[0], f"root_targets[{idx}][0]", min_points=2)
+        rad = _num(item[1], f"root_targets[{idx}][1]", positive=True)
+        seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
+    elif (
+        not isinstance(item, (str, bytes, list, np.ndarray, bool, np.bool_, int, float))
+        and hasattr(item, "radius_mm")
+        and (hasattr(item, "points") or hasattr(item, "points_lps"))
+    ):
+        raw_pts = getattr(item, "points") if hasattr(item, "points") else getattr(item, "points_lps")
+        pts = _strict_points_array(raw_pts, f"root_targets[{idx}].points", min_points=2)
+        rad = _num(getattr(item, "radius_mm"), f"root_targets[{idx}].radius_mm", positive=True)
+        seg_radii = np.full(pts.shape[0] - 1, rad, dtype=np.float64)
+        raw_id = getattr(item, "root_id", getattr(item, "id", None))
+        if raw_id is not None:
+            rid = _strict_str(raw_id, f"root_targets[{idx}].id")
+    else:
+        raise GuideError(f"root_targets[{idx}]: định dạng chân răng đích không hợp lệ")
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        seg_vecs = np.diff(pts, axis=0)
+    if not np.all(np.isfinite(seg_vecs)):
+        raise GuideError(f"root_targets[{idx}]: hiệu tọa độ đoạn thẳng tràn số (không hữu hạn)")
+    seg_scale = np.max(np.abs(seg_vecs), axis=1)
+    if np.any(seg_scale <= 0.0):
+        raise GuideError(f"root_targets[{idx}]: chứa đoạn thẳng suy biến (hai điểm liên tiếp trùng nhau)")
+    seg_lens = seg_scale * np.linalg.norm(seg_vecs / seg_scale[:, None], axis=1)
+    if not np.all(np.isfinite(seg_lens)) or np.any(seg_lens <= _MIN_SEG_LEN_MM):
+        raise GuideError(f"root_targets[{idx}]: chứa đoạn thẳng suy biến (hai điểm liên tiếp trùng nhau)")
+    return rid, pts, seg_radii
+
+
 def evaluate_fixation_pin_clearances(
     pins: Sequence[FixationPinSpec],
     *,
     implants: Sequence[ImplantPlan] = (),
     sleeves: Sequence[SleevePlacement] = (),
     canal_polylines: Sequence[Any] = (),
+    root_targets: Sequence[Any] = (),
     min_pin_to_implant_mm: float,
     min_pin_to_pin_mm: float,
     min_pin_to_canal_mm: float,
     min_pin_to_sleeve_mm: float,
+    min_pin_to_root_clearance_mm: Optional[float] = None,
     min_bone_engagement_mm: Optional[float] = None,
     bone_mask: Any = None,
     bone_affine: Any = None,
@@ -1316,13 +1490,18 @@ def evaluate_fixation_pin_clearances(
 
     Mọi ngưỡng khoảng cách lâm sàng đều bắt buộc truyền tường minh (0 ngưỡng cứng).
     Fail closed (:class:`GuideError`) với NaN/Inf/bool/np.bool_, hình học suy biến/rỗng,
-    trùng ``pin_id`` hoặc ngưỡng âm. Nếu cấp ``bone_mask`` + ``bone_affine`` +
-    ``min_bone_engagement_mm`` mà chốt vượt ngoài FOV -> trả ``UNKNOWN`` (không suy đoán).
+    trùng ``pin_id`` hoặc ngưỡng âm. Nếu không có bất kỳ mục tiêu kiểm tra nào (0 phép đo)
+    hoặc chốt vượt ngoài FOV -> trả ``UNKNOWN`` (``passed=False``, không bao giờ tự ``PASS``).
     """
     thr_imp = _num(min_pin_to_implant_mm, "min_pin_to_implant_mm", positive=False)
     thr_pin = _num(min_pin_to_pin_mm, "min_pin_to_pin_mm", positive=False)
     thr_canal = _num(min_pin_to_canal_mm, "min_pin_to_canal_mm", positive=False)
     thr_sleeve = _num(min_pin_to_sleeve_mm, "min_pin_to_sleeve_mm", positive=False)
+    thr_root: Optional[float] = (
+        None
+        if min_pin_to_root_clearance_mm is None
+        else _num(min_pin_to_root_clearance_mm, "min_pin_to_root_clearance_mm", positive=False)
+    )
 
     bone_args = (min_bone_engagement_mm is not None, bone_mask is not None, bone_affine is not None)
     if any(bone_args) and not all(bone_args):
@@ -1354,6 +1533,11 @@ def evaluate_fixation_pin_clearances(
 
     raw_canals = _require_sequence(canal_polylines, "canal_polylines")
     parsed_canals = [_validate_canal_runtime(cn, idx) for idx, cn in enumerate(raw_canals)]
+
+    raw_roots = _require_sequence(root_targets, "root_targets")
+    if raw_roots and thr_root is None:
+        raise GuideError("Phải truyền tường minh min_pin_to_root_clearance_mm khi cung cấp root_targets")
+    parsed_roots = [_validate_root_runtime(rt, idx) for idx, rt in enumerate(raw_roots)]
 
     items: List[FixationPinClearanceItem] = []
 
@@ -1414,6 +1598,26 @@ def evaluate_fixation_pin_clearances(
                     best_center = c_dist
             items.append(_classify_clearance(pid, "canal", cid, best_center, best_clr, thr_canal))
 
+    # 4b. Pin ↔ Root Targets (chân răng kế cận, nếu có)
+    if parsed_roots:
+        assert thr_root is not None
+        for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
+            p_vec = p_len * p_axis
+            for rid, pts, seg_radii in parsed_roots:
+                best_clr = math.inf
+                best_center = math.inf
+                for k in range(len(seg_radii)):
+                    seg_origin = pts[k]
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        seg_vec = pts[k + 1] - seg_origin
+                        r_vec = p_entry - seg_origin
+                    c_dist = _seg_seg_dist_rel(r_vec, p_vec, seg_vec)
+                    clr = c_dist - p_rad - float(seg_radii[k])
+                    if clr < best_clr:
+                        best_clr = clr
+                        best_center = c_dist
+                items.append(_classify_clearance(pid, "root", rid, best_center, best_clr, thr_root))
+
     # 5. Độ neo xương dọc trục chốt (nếu có bone_mask + bone_affine + min_bone_engagement_mm)
     if validated_mask is not None and validated_affine is not None and thr_bone is not None:
         for pid, p_entry, p_axis, _, p_len in parsed_pins:
@@ -1471,8 +1675,9 @@ def evaluate_fixation_pin_clearances(
         return float(min(v for v in vals if v is not None))
 
     has_collision = any(it.status == "COLLISION" for it in items)
-    has_unknown = any(it.status == "UNKNOWN" for it in items)
-    passed = (not has_unknown) and all(it.passed for it in items)
+    no_evaluated_targets = len(items) == 0
+    has_unknown = no_evaluated_targets or any(it.status == "UNKNOWN" for it in items)
+    passed = (not no_evaluated_targets) and (not has_unknown) and all(it.passed for it in items)
     if has_collision:
         overall = "COLLISION"
     elif has_unknown:
@@ -1482,9 +1687,14 @@ def evaluate_fixation_pin_clearances(
     else:
         overall = "PASS"
 
-    violations = tuple(
+    violations_list = [
         f"[{it.status}] {it.target_kind}: {it.reason}" for it in items if not it.passed
-    )
+    ]
+    if no_evaluated_targets:
+        violations_list.append(
+            "[UNKNOWN] no_targets: Chưa có mục tiêu kiểm tra khoảng cách hoặc độ neo xương nào được đánh giá"
+        )
+    violations = tuple(violations_list)
     return FixationPinClearanceReport(
         pins=tuple(raw_pins),
         items=tuple(items),
@@ -1503,4 +1713,6 @@ def evaluate_fixation_pin_clearances(
         passed=passed,
         overall_status=overall,
         violations=violations,
+        min_pin_to_root_clearance_mm=None if thr_root is None else float(thr_root),
+        min_root_clearance_mm=_min_kind("root"),
     )

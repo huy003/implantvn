@@ -1990,9 +1990,10 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
                 raise PlacementEditError(f"{sec_name}: dehiscence + fenestration không khớp tổng")
             if s_df > s_below + 1e-9:
                 raise PlacementEditError(f"{sec_name}: tỷ lệ hở xương vượt quá tỷ lệ dưới ngưỡng")
-            if s_min < min_wall_req and s_below <= 0.0:
+            wall_tol = 1e-11 * max(1.0, min_wall_req)
+            if s_min < min_wall_req - wall_tol and s_below <= 0.0:
                 raise PlacementEditError(f"{sec_name}: min_wall_mm < ngưỡng nhưng below_min_wall_fraction == 0")
-            if s_min >= min_wall_req and s_df == 0.0 and s_below > 0.0:
+            if s_min >= min_wall_req - wall_tol and s_df == 0.0 and s_below > 0.0:
                 raise PlacementEditError(f"{sec_name}: mọi tia đạt ngưỡng nhưng below_min_wall_fraction > 0")
             if s_min == 0.0 and s_df <= 0.0:
                 raise PlacementEditError(f"{sec_name}: min_wall_mm == 0 nhưng dehiscence_fenestration_fraction == 0")
@@ -2043,6 +2044,18 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
             raise PlacementEditError("dehiscence_fraction + fenestration_fraction không khớp tổng")
         if df_frac > below_frac + 1e-9:
             raise PlacementEditError("dehiscence_fenestration_fraction vượt quá below_min_wall_fraction")
+        if probe_saturated_rays == total_rays and (
+            min_wall_mm < max_probe - 1e-9 or mean_wall_mm < max_probe - 1e-9
+        ):
+            raise PlacementEditError(
+                "probe_saturated_rays == total_rays mâu thuẫn với min_wall_mm/mean_wall_mm < max_probe_mm"
+            )
+        if probe_saturated_rays > 0:
+            min_possible_mean = (
+                probe_saturated_rays * max_probe + (total_rays - probe_saturated_rays) * min_wall_mm
+            ) / float(total_rays)
+            if mean_wall_mm < min_possible_mean - 1e-6:
+                raise PlacementEditError("probe_saturated_rays mâu thuẫn với mean_wall_mm và min_wall_mm")
 
         exp_min = min(float(sectors_out[n]["min_wall_mm"]) for n in SECTOR_NAMES)
         exp_mean = sum(float(sectors_out[n]["mean_wall_mm"]) * int(sectors_out[n]["ray_count"]) for n in SECTOR_NAMES) / float(total_rays)
@@ -2063,6 +2076,7 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
         ):
             raise PlacementEditError("Tỷ lệ hở/dưới ngưỡng tổng không khớp tổng hợp từ 4 vùng")
 
+        wall_tol = 1e-11 * max(1.0, min_wall_req)
         if not mask_certified:
             if status != UNKNOWN or not reasons:
                 raise PlacementEditError("Mask chưa chứng nhận bắt buộc có status == UNKNOWN")
@@ -2071,13 +2085,13 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
         elif status == PASS:
             if (
                 reasons
-                or min_wall_mm < min_wall_req
+                or min_wall_mm < min_wall_req - wall_tol
                 or below_frac != 0.0
                 or deh_frac != 0.0
                 or fen_frac != 0.0
                 or df_frac != 0.0
                 or any(
-                    float(sectors_out[n]["min_wall_mm"]) < min_wall_req
+                    float(sectors_out[n]["min_wall_mm"]) < min_wall_req - wall_tol
                     or float(sectors_out[n]["below_min_wall_fraction"]) != 0.0
                     or float(sectors_out[n]["dehiscence_fraction"]) != 0.0
                     or float(sectors_out[n]["fenestration_fraction"]) != 0.0
@@ -2086,7 +2100,7 @@ def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
             ):
                 raise PlacementEditError("status PASS mâu thuẫn với số đo thành xương/hở xương")
         elif status == FAIL:
-            if reasons or (min_wall_mm >= min_wall_req and df_frac == 0.0) or below_frac <= 0.0:
+            if reasons or (min_wall_mm >= min_wall_req - wall_tol and df_frac == 0.0) or below_frac <= 0.0:
                 raise PlacementEditError("status FAIL mâu thuẫn với số đo thành xương đạt ngưỡng")
 
     summary: Dict[str, Any] = {

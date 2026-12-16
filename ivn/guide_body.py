@@ -1833,6 +1833,19 @@ def build_fixation_pin_boss_mesh(
         raise GuideBodyError("pin.axis_lps: vector hướng suy biến")
     axis = axis_raw / ax_norm
     offset = _num(pin.sleeve_offset_mm, "pin.sleeve_offset_mm", positive=False)
+    pin_diam = _num(pin.diameter_mm, "pin.diameter_mm", positive=True)
+    pin_rad = 0.5 * pin_diam
+    if r_in < pin_rad - 1e-12:
+        raise GuideBodyError("bore_radius_mm phải >= bán kính chốt cố định (va chạm lỗ dẫn chốt)")
+    cos_half = math.cos(math.pi / float(n))
+    if r_in * cos_half < pin_rad - 1e-12:
+        r_in_eff = r_in / cos_half
+        if not math.isfinite(r_in_eff) or r_in_eff >= r_out or (r_out - r_in_eff) <= 1e-9:
+            raise GuideBodyError(
+                "n_segments quá thô khiến lỗ đa giác nội tiếp nhỏ hơn bán kính chốt hoặc chạm thành ngoài boss"
+            )
+    else:
+        r_in_eff = r_in
 
     # Khung trực chuẩn thuận tay phải (e1, e2, e3) với e3 = -axis (phía thân máng / coronal).
     e3 = -axis
@@ -1857,7 +1870,7 @@ def build_fixation_pin_boss_mesh(
     if not np.all(np.isfinite(origin)) or not np.all(np.isfinite(origin + length * e3)):
         raise GuideBodyError("Tọa độ boss chốt cố định không hữu hạn")
 
-    loop = ((r_in, 0.0), (r_out, 0.0), (r_out, length), (r_in, length))
+    loop = ((r_in_eff, 0.0), (r_out, 0.0), (r_out, length), (r_in_eff, length))
     ang = (2.0 * math.pi / float(n)) * np.arange(n, dtype=np.float64)
     ca = np.cos(ang)[:, None]
     sa = np.sin(ang)[:, None]
