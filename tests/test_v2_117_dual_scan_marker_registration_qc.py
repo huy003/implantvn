@@ -842,7 +842,7 @@ def test_10_scale_aware_exact_1_ulp_threshold_boundary_consistency(scale_factor:
     )
     assert ref.passed is True
 
-    # Exact equality at all 6 measured values -> PASS
+    # Exact equality at all 6 measured values -> PASS (and stays PASS across 20/20 SE(3) 1000 mm frames)
     exact_thr = DualScanMarkerThresholds(
         min_marker_count=6,
         min_pairwise_marker_spacing_mm=float(ref.min_pairwise_marker_spacing_mm),  # type: ignore[arg-type]
@@ -857,46 +857,79 @@ def test_10_scale_aware_exact_1_ulp_threshold_boundary_consistency(scale_factor:
     )
     assert qc_exact.passed is True and qc_exact.failure_reasons == ()
 
-    # Tighten each threshold by 1 ULP independently -> exact single failure reason!
-    ulp_cases = [
+    rng = np.random.default_rng(11710 + int(round(scale_factor * 100)))
+    for _ in range(20):
+        ax_p = rng.normal(size=3)
+        ax_d = rng.normal(size=3)
+        r_p = _rodrigues_so3((float(ax_p[0]), float(ax_p[1]), float(ax_p[2])), float(rng.uniform(0.1, 3.0)))
+        r_d = _rodrigues_so3((float(ax_d[0]), float(ax_d[1]), float(ax_d[2])), float(rng.uniform(0.1, 3.0)))
+        t_p = rng.uniform(-1000.0, 1000.0, size=3)
+        t_d = rng.uniform(-1000.0, 1000.0, size=3)
+        qc_se3 = evaluate_dual_scan_marker_registration_qc(
+            _apply_se3(pat, r_p, t_p),
+            _apply_se3(den, r_d, t_d),
+            target_implant_points_lps=_apply_se3(targets, r_p, t_p),
+            thresholds=exact_thr,
+        )
+        assert qc_se3.passed is True and qc_se3.failure_reasons == ()
+        diag_se3 = dual_scan_marker_diagnostics(qc_se3)
+        assert diag_se3["status"] == "PASS"
+
+    # Violate each threshold beyond scale-aware boundary tolerance (2*tol & 1e-4) -> exact single failure reason!
+    def _tol(v: float) -> float:
+        return 1.0e-9 * max(1.0, abs(v))
+
+    boundary_cases = [
         (
             "min_pairwise_marker_spacing_mm",
-            math.nextafter(float(ref.min_pairwise_marker_spacing_mm), math.inf),  # type: ignore[arg-type]
+            float(ref.min_pairwise_marker_spacing_mm),  # type: ignore[arg-type]
+            +1.0,
             "COINCIDENT_OR_TOO_CLOSE_MARKERS",
         ),
         (
             "max_pairwise_length_mismatch_mm",
-            math.nextafter(float(ref.max_pairwise_length_mismatch_mm), 0.0),  # type: ignore[arg-type]
+            float(ref.max_pairwise_length_mismatch_mm),  # type: ignore[arg-type]
+            -1.0,
             "CORRESPONDENCE_LENGTH_MISMATCH",
         ),
         (
             "max_fre_rms_mm",
-            math.nextafter(float(ref.fre_rms_mm), 0.0),  # type: ignore[arg-type]
+            float(ref.fre_rms_mm),  # type: ignore[arg-type]
+            -1.0,
             "FRE_EXCEEDED",
         ),
         (
             "max_predicted_tre_mm",
-            math.nextafter(float(ref.max_predicted_tre_mm), 0.0),  # type: ignore[arg-type]
+            float(ref.max_predicted_tre_mm),  # type: ignore[arg-type]
+            -1.0,
             "PREDICTED_TRE_EXCEEDED",
         ),
         (
             "min_marker_convex_span_mm",
-            math.nextafter(float(ref.marker_convex_span_mm), math.inf),  # type: ignore[arg-type]
+            float(ref.marker_convex_span_mm),  # type: ignore[arg-type]
+            +1.0,
             "MARKER_SPAN_INSUFFICIENT",
         ),
         (
             "min_non_coplanar_thickness_mm",
-            math.nextafter(float(ref.non_coplanar_thickness_mm), math.inf),  # type: ignore[arg-type]
+            float(ref.non_coplanar_thickness_mm),  # type: ignore[arg-type]
+            +1.0,
             "COLLINEAR_OR_COPLANAR_MARKERS",
         ),
     ]
-    for field_name, ulp_val, expected_code in ulp_cases:
-        tight_thr = dataclasses.replace(loose, **{field_name: ulp_val})
-        qc_ulp = evaluate_dual_scan_marker_registration_qc(
-            pat, den, target_implant_points_lps=targets, thresholds=tight_thr
-        )
-        assert qc_ulp.passed is False
-        assert qc_ulp.failure_reasons == (expected_code,)
+    for field_name, ref_val, direction, expected_code in boundary_cases:
+        for delta in (2.0 * _tol(ref_val), 1.0e-4):
+            bad_val = ref_val + direction * delta
+            if bad_val <= 0.0:
+                continue
+            tight_thr = dataclasses.replace(loose, **{field_name: bad_val})
+            qc_fail_b = evaluate_dual_scan_marker_registration_qc(
+                pat, den, target_implant_points_lps=targets, thresholds=tight_thr
+            )
+            assert qc_fail_b.passed is False
+            assert qc_fail_b.failure_reasons == (expected_code,)
+            diag_b = dual_scan_marker_diagnostics(qc_fail_b)
+            assert diag_b["failure_reasons"] == [expected_code]
 
 
 # =============================================================================
@@ -1293,7 +1326,7 @@ def test_15_review_graph_100pct_immutable_and_summary_detached(
 @pytest.mark.parametrize("case_key", ["real_lower", "real_upper"])
 def test_16_real_demo_bundles_arch_derived_dual_scan_markers_and_se3_1000mm(case_key: str) -> None:
     try:
-        from ImplantVNLib.logic.real_sample import load_real_bundle, real_bundle_dir
+        from ImplantVNLib.logic.real_sample import get_real_bundle, real_bundle_dir
     except ImportError:
         pytest.skip("pydicom not installed in standalone python3; runs under .venv / PythonSlicer")
     try:
@@ -1303,7 +1336,7 @@ def test_16_real_demo_bundles_arch_derived_dual_scan_markers_and_se3_1000mm(case
     if not available:
         pytest.skip(f"{case_key} demo bundle not mounted in sandbox")
 
-    bundle = load_real_bundle(case_key)
+    bundle = get_real_bundle(case_key)
     assert len(bundle.meshes) >= 1
     verts = np.asarray(bundle.meshes[0].vertices_lps, dtype=np.float64)
     assert verts.ndim == 2 and verts.shape[1] == 3 and len(verts) >= 100
@@ -1368,3 +1401,156 @@ def test_16_real_demo_bundles_arch_derived_dual_scan_markers_and_se3_1000mm(case
     den_swap[[1, 2]] = den_swap[[2, 1]]
     qc_swp = evaluate_dual_scan_marker_registration_qc(pat_markers, den_swap, thresholds=thr, case_id=f"DS-{case_key}")
     assert qc_swp.passed is False and "CORRESPONDENCE_LENGTH_MISMATCH" in qc_swp.failure_reasons
+
+
+# =============================================================================
+# 9. V2-117 R2 · AUDIT-V2117 Closure Tests (P2-1, P2-2, P3-1)
+# =============================================================================
+
+
+def test_17_r2_p2_1_forged_self_consistent_residuals_and_tre_factors_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pat = _asymmetric_6_marker_denture_lps()
+    den_noisy = pat.copy()
+    den_noisy[:, 2] += np.array([0.45, -0.45, 0.45, -0.45, 0.45, -0.45])
+    thr_tre = _default_thresholds(max_pairwise_length_mismatch_mm=2.0, max_fre_rms_mm=1.0, max_predicted_tre_mm=0.35)
+    qc_tre_fail = evaluate_dual_scan_marker_registration_qc(
+        pat, den_noisy, target_implant_points_lps=[(60.0, -70.0, 25.0)], thresholds=thr_tre
+    )
+    assert qc_tre_fail.failure_reasons == ("PREDICTED_TRE_EXCEEDED",)
+
+    # Forgery #1 (Opus P2-1): lower target_lever_arm_factors to centroid bound 1/sqrt(N-2) & recompute TRE -> PASS
+    g_min = 1.0 / math.sqrt(float(qc_tre_fail.n_cbct_markers - 2))
+    tre_forged = float(qc_tre_fail.fre_rms_mm) * g_min  # type: ignore[arg-type]
+    with pytest.raises(DualScanMarkerQCError):
+        dataclasses.replace(
+            qc_tre_fail,
+            target_lever_arm_factors=(g_min,),
+            predicted_target_tre_mm=(tre_forged,),
+            max_predicted_tre_mm=tre_forged,
+            failure_reasons=(),
+            passed=True,
+            status="PASS",
+        )
+
+    # Bypass __post_init__ via copy.copy + object.__setattr__ -> BOTH validate() & diagnostics MUST reject
+    forged_tre_obj = copy.copy(qc_tre_fail)
+    for k, v in (
+        ("target_lever_arm_factors", (g_min,)),
+        ("predicted_target_tre_mm", (tre_forged,)),
+        ("max_predicted_tre_mm", tre_forged),
+        ("failure_reasons", ()),
+        ("passed", True),
+        ("status", "PASS"),
+    ):
+        object.__setattr__(forged_tre_obj, k, v)
+
+    # Forgery #2 (Opus P2-1): scale residuals*0.7 & recompute FRE/FLE/TRE -> PASS on FRE_EXCEEDED
+    thr_fre = _default_thresholds(max_pairwise_length_mismatch_mm=2.0, max_fre_rms_mm=0.35, max_predicted_tre_mm=5.0)
+    qc_fre_fail = evaluate_dual_scan_marker_registration_qc(
+        pat, den_noisy, target_implant_points_lps=[(5.0, -10.0, 4.0)], thresholds=thr_fre
+    )
+    assert qc_fre_fail.failure_reasons == ("FRE_EXCEEDED",)
+    scaled_res = tuple(r * 0.7 for r in qc_fre_fail.marker_residuals_mm)  # type: ignore[union-attr]
+    scaled_fre = math.sqrt(sum(r * r for r in scaled_res) / len(scaled_res))
+    scaled_fle = scaled_fre * math.sqrt(len(scaled_res) / (len(scaled_res) - 2))
+    scaled_tre = tuple(scaled_fre * g for g in qc_fre_fail.target_lever_arm_factors)  # type: ignore[union-attr]
+    with pytest.raises(DualScanMarkerQCError):
+        dataclasses.replace(
+            qc_fre_fail,
+            marker_residuals_mm=scaled_res,
+            fre_rms_mm=scaled_fre,
+            max_marker_residual_mm=max(scaled_res),
+            estimated_fle_rms_mm=scaled_fle,
+            effective_fle_rms_mm=scaled_fle,
+            predicted_target_tre_mm=scaled_tre,
+            max_predicted_tre_mm=max(scaled_tre),
+            failure_reasons=(),
+            passed=True,
+            status="PASS",
+        )
+
+    forged_fre_obj = copy.copy(qc_fre_fail)
+    for k, v in (
+        ("marker_residuals_mm", scaled_res),
+        ("fre_rms_mm", scaled_fre),
+        ("max_marker_residual_mm", max(scaled_res)),
+        ("estimated_fle_rms_mm", scaled_fle),
+        ("effective_fle_rms_mm", scaled_fle),
+        ("predicted_target_tre_mm", scaled_tre),
+        ("max_predicted_tre_mm", max(scaled_tre)),
+        ("failure_reasons", ()),
+        ("passed", True),
+        ("status", "PASS"),
+    ):
+        object.__setattr__(forged_fre_obj, k, v)
+
+    for bad_obj in (forged_tre_obj, forged_fre_obj):
+        with pytest.raises(DualScanMarkerQCError):
+            DualScanMarkerRegistrationQC.validate(bad_obj)
+        with pytest.raises(DualScanMarkerStepError):
+            dual_scan_marker_diagnostics(bad_obj)
+
+    # Even under quadruple monkeypatch of validate() + _verify_qc_instance(), step MUST STILL REJECT!
+    monkeypatch.setattr(DualScanMarkerRegistrationQC, "validate", lambda self: None)
+    monkeypatch.setattr(DualScanMarkerThresholds, "validate", lambda self: None)
+    monkeypatch.setattr(qc_mod, "_verify_qc_instance", lambda inst: None)
+    monkeypatch.setattr(frames_mod, "assert_rigid", lambda *a, **kw: None)
+    for bad_obj in (forged_tre_obj, forged_fre_obj):
+        with pytest.raises(DualScanMarkerStepError):
+            dual_scan_marker_diagnostics(bad_obj)
+
+
+def test_18_r2_p2_2_caller_supplied_min_fle_rms_floor_and_validation() -> None:
+    pat = _asymmetric_6_marker_denture_lps()
+    rot = _rodrigues_so3((0.2, -0.7, 0.6), 0.9)
+    den = _apply_se3(pat, rot, np.array([1000.0, -500.0, 750.0]))
+    centroid = np.mean(pat, axis=0)
+    far_target = centroid + np.array([700.0, 0.0, 0.0])
+    thr = _default_thresholds(max_predicted_tre_mm=0.50)
+
+    # Default min_fle_rms_mm=0.0 (no hardcoded clinical default): near-zero FRE yields tiny TRE -> PASS
+    qc_no_floor = evaluate_dual_scan_marker_registration_qc(
+        pat, den, target_implant_points_lps=[far_target], thresholds=thr
+    )
+    assert qc_no_floor.passed is True
+    assert qc_no_floor.min_fle_rms_mm == 0.0
+    assert qc_no_floor.effective_fle_rms_mm is not None and qc_no_floor.effective_fle_rms_mm < 1e-10
+    assert qc_no_floor.max_predicted_tre_mm is not None and qc_no_floor.max_predicted_tre_mm < 1e-9
+
+    # Caller-supplied min_fle_rms_mm=0.20 floor prevents optimistic 1.5e-12 mm TRE at 700 mm lever arm!
+    qc_floored = evaluate_dual_scan_marker_registration_qc(
+        pat,
+        den,
+        target_implant_points_lps=[centroid, far_target],
+        thresholds=thr,
+        min_fle_rms_mm=0.20,
+    )
+    assert qc_floored.passed is False
+    assert qc_floored.failure_reasons == ("PREDICTED_TRE_EXCEEDED",)
+    assert qc_floored.min_fle_rms_mm == pytest.approx(0.20, abs=1e-15)
+    assert qc_floored.effective_fle_rms_mm == pytest.approx(0.20, abs=1e-15)
+    # Centroid TRE equals exact Fitzpatrick (1998) Eq. 46: FLE_eff / sqrt(N)
+    assert qc_floored.predicted_target_tre_mm is not None
+    assert qc_floored.predicted_target_tre_mm[0] == pytest.approx(0.20 / math.sqrt(6.0), rel=1e-12)
+    assert qc_floored.predicted_target_tre_mm[1] > 1.0
+    diag = dual_scan_marker_diagnostics(qc_floored)
+    assert diag["status"] == "FAIL"
+    assert diag["min_fle_rms_mm"] == pytest.approx(0.20, abs=1e-15)
+    assert diag["effective_fle_rms_mm"] == pytest.approx(0.20, abs=1e-15)
+
+    # Tampering effective_fle_rms_mm below min_fle_rms_mm is rejected
+    bad_eff = copy.copy(qc_floored)
+    object.__setattr__(bad_eff, "effective_fle_rms_mm", qc_floored.estimated_fle_rms_mm)
+    with pytest.raises(DualScanMarkerQCError):
+        DualScanMarkerRegistrationQC.validate(bad_eff)
+    with pytest.raises(DualScanMarkerStepError):
+        dual_scan_marker_diagnostics(bad_eff)
+
+    # Invalid min_fle_rms_mm inputs fail closed
+    for bad_floor in (-0.01, float("nan"), float("inf"), True, np.bool_(False), 1e200, 10**400, _EvilFloat(0.2)):
+        with pytest.raises(DualScanMarkerQCError):
+            evaluate_dual_scan_marker_registration_qc(
+                pat, den, target_implant_points_lps=[far_target], thresholds=thr, min_fle_rms_mm=bad_floor  # type: ignore[arg-type]
+            )

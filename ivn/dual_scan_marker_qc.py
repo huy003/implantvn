@@ -11,7 +11,11 @@ Core invariants:
   detection, exact FRE RMS, and exact Fitzpatrick, West & Maurer (IEEE TMI 1998) predicted
   TRE at every supplied target implant point.
 - Full ``SE(3) 1000 mm`` invariance independently on patient and denture frames, with
-  exact 1-ULP scale-aware threshold boundary consistency.
+  consistent scale-aware threshold boundary tolerance (``1e-9 * max(1.0, abs(threshold))``).
+- Optional caller-supplied ``min_fle_rms_mm`` imaging/localization floor (default ``0.0``,
+  no hardcoded clinical default) so near-zero FRE does not under-predict long-lever-arm TRE.
+- Note: clinicians/UI should place markers asymmetrically (avoiding rotation-symmetric D2/C2
+  layouts where swapped correspondences have identical pairwise distances and near-zero FRE).
 """
 from __future__ import annotations
 
@@ -64,7 +68,12 @@ _MAX_COORD_MM: float = 1.0e9
 _MAX_MARKERS: int = 4096
 _COLLINEAR_RADIUS_EPS: float = 1.0e-12
 _REFLECTION_SV_REL_EPS: float = 1.0e-12
+_BOUNDARY_REL_TOL: float = 1.0e-9
 _SQRT_3: float = math.sqrt(3.0)
+
+
+def _boundary_tol(thr: float) -> float:
+    return _BOUNDARY_REL_TOL * max(1.0, abs(thr))
 
 # Exact scalar allowlists (accept standard Python & NumPy scalars; reject bool, np.bool_, EvilFloat, EvilInt).
 _EXACT_INT_TYPES: FrozenSet[type] = frozenset(
@@ -172,6 +181,12 @@ def _strict_vec3_tuple(value: object, label: str) -> Vec3:
         _strict_plain_float(value[1], f"{label}[1]"),
         _strict_plain_float(value[2], f"{label}[2]"),
     )
+
+
+def _strict_points_tuple(value: object, label: str, expected_len: int) -> Tuple[Vec3, ...]:
+    if type(value) is not tuple or len(value) != expected_len:
+        raise DualScanMarkerQCError(f"{label}: INVALID_POINTS_TUPLE")
+    return tuple(_strict_vec3_tuple(pt, f"{label}[{idx}]") for idx, pt in enumerate(value))
 
 
 def _strict_mat3_tuple(value: object, label: str) -> Mat3x3:
@@ -389,6 +404,9 @@ class DualScanMarkerRegistrationQC:
     n_denture_markers: int
     n_target_points: int
     thresholds: DualScanMarkerThresholds
+    cbct_markers_lps: Tuple[Vec3, ...]
+    denture_markers_lps: Tuple[Vec3, ...]
+    target_implant_points_lps: Tuple[Vec3, ...]
     min_pairwise_marker_spacing_mm: Optional[float]
     max_pairwise_length_mismatch_mm: Optional[float]
     marker_convex_span_mm: Optional[float]
@@ -414,6 +432,8 @@ class DualScanMarkerRegistrationQC:
     passed: bool
     status: str
     failure_reasons: Tuple[str, ...]
+    min_fle_rms_mm: float = 0.0
+    effective_fle_rms_mm: Optional[float] = None
     frame: str = "CBCT_LPS"
     evidence_tier: str = "ESTIMATED"
     review_mode: str = "draft_ai"
@@ -517,6 +537,11 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
     if type(n_t) is not int or n_t < 0 or n_t > _MAX_MARKERS:
         raise DualScanMarkerQCError("qc.n_target_points: INVALID_COUNT")
 
+    min_fle_floor = _strict_plain_float(raw["min_fle_rms_mm"], "qc.min_fle_rms_mm", non_negative=True)
+    cbct_pts = _strict_points_tuple(raw["cbct_markers_lps"], "qc.cbct_markers_lps", n_p)
+    den_pts = _strict_points_tuple(raw["denture_markers_lps"], "qc.denture_markers_lps", n_d)
+    tgt_pts = _strict_points_tuple(raw["target_implant_points_lps"], "qc.target_implant_points_lps", n_t)
+
     expected_reasons: List[str] = []
 
     if n_p != n_d or n_p < 3:
@@ -544,6 +569,7 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
             "fre_rms_mm",
             "max_marker_residual_mm",
             "estimated_fle_rms_mm",
+            "effective_fle_rms_mm",
             "max_predicted_tre_mm",
         ):
             if raw[none_field] is not None:
@@ -575,12 +601,53 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
         fre_out: Optional[float] = None
         max_res_out: Optional[float] = None
         fle_out: Optional[float] = None
+        eff_fle_out: Optional[float] = None
         levers_out: Optional[List[float]] = [] if n_t == 0 else None
         tres_out: Optional[List[float]] = [] if n_t == 0 else None
         max_tre_out: Optional[float] = None
     else:
         n_m = n_p
         inv_sqrt_n = 1.0 / math.sqrt(float(n_m))
+
+        # Recompute canonical geometry directly from stored marker coordinates (defeats forged PASS).
+        exp_pat_c, exp_pat_c0, exp_pat_dc, xc_pat = _two_pass_centered(list(cbct_pts), "qc.cbct_markers_lps")
+        exp_den_c, _, _, xc_den = _two_pass_centered(list(den_pts), "qc.denture_markers_lps")
+
+        exp_min_d_pat = math.inf
+        exp_min_d_den = math.inf
+        exp_max_d_pat = 0.0
+        exp_max_d_den = 0.0
+        exp_max_mm = 0.0
+        for i in range(n_m - 1):
+            px_i, py_i, pz_i = float(xc_pat[i, 0]), float(xc_pat[i, 1]), float(xc_pat[i, 2])
+            dx_i, dy_i, dz_i = float(xc_den[i, 0]), float(xc_den[i, 1]), float(xc_den[i, 2])
+            for j in range(i + 1, n_m):
+                dp = math.hypot(
+                    px_i - float(xc_pat[j, 0]),
+                    py_i - float(xc_pat[j, 1]),
+                    pz_i - float(xc_pat[j, 2]),
+                )
+                dd = math.hypot(
+                    dx_i - float(xc_den[j, 0]),
+                    dy_i - float(xc_den[j, 1]),
+                    dz_i - float(xc_den[j, 2]),
+                )
+                if dp < exp_min_d_pat:
+                    exp_min_d_pat = dp
+                if dd < exp_min_d_den:
+                    exp_min_d_den = dd
+                if dp > exp_max_d_pat:
+                    exp_max_d_pat = dp
+                if dd > exp_max_d_den:
+                    exp_max_d_den = dd
+                d_diff = abs(dp - dd)
+                if d_diff > exp_max_mm:
+                    exp_max_mm = d_diff
+        exp_min_sp = min(exp_min_d_pat, exp_min_d_den)
+        exp_span = min(exp_max_d_pat, exp_max_d_den)
+
+        exp_sv_pat, _, xc_pat_scaled, _ = _pca_svd_pow2(xc_pat, "qc.cbct_markers_lps")
+        exp_sv_den, _, xc_den_scaled, _ = _pca_svd_pow2(xc_den, "qc.denture_markers_lps")
 
         min_sp = _strict_plain_float(
             raw["min_pairwise_marker_spacing_mm"],
@@ -602,19 +669,38 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
             "qc.non_coplanar_thickness_mm",
             non_negative=True,
         )
+        if not math.isclose(min_sp, exp_min_sp, rel_tol=1.0e-9, abs_tol=1.0e-11 * max(1.0, exp_span)):
+            raise DualScanMarkerQCError("qc.min_pairwise_marker_spacing_mm: RECOMPUTATION_MISMATCH")
+        if not math.isclose(max_mm, exp_max_mm, rel_tol=1.0e-9, abs_tol=1.0e-11 * max(1.0, exp_span)):
+            raise DualScanMarkerQCError("qc.max_pairwise_length_mismatch_mm: RECOMPUTATION_MISMATCH")
+        if not math.isclose(span, exp_span, rel_tol=1.0e-9, abs_tol=1.0e-11 * max(1.0, exp_span)):
+            raise DualScanMarkerQCError("qc.marker_convex_span_mm: RECOMPUTATION_MISMATCH")
         if min_sp > span + 1.0e-9 * max(1.0, span):
             raise DualScanMarkerQCError("qc.min_pairwise_marker_spacing_mm: EXCEEDS_CONVEX_SPAN")
 
         cbct_c = _strict_vec3_tuple(raw["cbct_centroid_lps"], "qc.cbct_centroid_lps")
         den_c = _strict_vec3_tuple(raw["denture_centroid_lps"], "qc.denture_centroid_lps")
+        for a, b in zip(cbct_c, exp_pat_c):
+            if not math.isclose(a, b, rel_tol=1.0e-9, abs_tol=1.0e-11 * max(1.0, abs(b))):
+                raise DualScanMarkerQCError("qc.cbct_centroid_lps: RECOMPUTATION_MISMATCH")
+        for a, b in zip(den_c, exp_den_c):
+            if not math.isclose(a, b, rel_tol=1.0e-9, abs_tol=1.0e-11 * max(1.0, abs(b))):
+                raise DualScanMarkerQCError("qc.denture_centroid_lps: RECOMPUTATION_MISMATCH")
+
         pca_p = _strict_vec3_tuple(raw["pca_singular_values_mm"], "qc.pca_singular_values_mm")
         pca_d = _strict_vec3_tuple(raw["denture_pca_singular_values_mm"], "qc.denture_pca_singular_values_mm")
 
-        for lbl_sv, sv in (("pca_singular_values_mm", pca_p), ("denture_pca_singular_values_mm", pca_d)):
+        for lbl_sv, sv, exp_sv in (
+            ("pca_singular_values_mm", pca_p, exp_sv_pat),
+            ("denture_pca_singular_values_mm", pca_d, exp_sv_den),
+        ):
             if sv[0] < 0.0 or sv[1] < 0.0 or sv[2] < 0.0:
                 raise DualScanMarkerQCError(f"qc.{lbl_sv}: NEGATIVE_SINGULAR_VALUE")
             if sv[1] > sv[0] * (1.0 + 1.0e-9) + 1.0e-12 or sv[2] > sv[1] * (1.0 + 1.0e-9) + 1.0e-12:
                 raise DualScanMarkerQCError(f"qc.{lbl_sv}: UNSORTED_SINGULAR_VALUES")
+            for a, b in zip(sv, exp_sv):
+                if not math.isclose(a, b, rel_tol=1.0e-8, abs_tol=1.0e-10 * max(1.0, exp_sv[0])):
+                    raise DualScanMarkerQCError(f"qc.{lbl_sv}: RECOMPUTATION_MISMATCH")
 
         # Convex hull diameter bounds relative to PCA singular values:
         # 2 * min(s1_p, s1_d) / sqrt(N) <= convex_span <= 2 * min(||X||_F, ||Y||_F).
@@ -629,8 +715,6 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
         if span > upper_span + 1.0e-9 * max(1.0, upper_span):
             raise DualScanMarkerQCError("qc.marker_convex_span_mm: ABOVE_PCA_UPPER_BOUND")
 
-        # Pairwise distance triangle bound: |diam(P) - diam(D)| <= max_pairwise_length_mismatch,
-        # and |s1_p - s1_d| <= sqrt(N*(N-1)/2) * max_mismatch (loose Frobenius perturbation sanity).
         if abs(frob_p - frob_d) > float(n_m) * max_mm + 1.0e-7 * max(1.0, frob_p, frob_d):
             raise DualScanMarkerQCError("qc.max_pairwise_length_mismatch_mm: INCONSISTENT_WITH_PCA_FROBENIUS")
 
@@ -644,6 +728,14 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
         det_axes = _det3x3_exact(axes)
         if not (0.999 < det_axes < 1.001):
             raise DualScanMarkerQCError("qc.principal_axes_lps: NOT_RIGHT_HANDED")
+
+        # Verify principal_axes_lps diagonalizes X_c^T X_c with singular values pca_p.
+        cov_p = xc_pat.T @ xc_pat
+        axes_np = np.asarray(axes, dtype=np.float64)
+        recon_cov_p = (axes_np.T * np.array([pca_p[0] ** 2, pca_p[1] ** 2, pca_p[2] ** 2], dtype=np.float64)) @ axes_np
+        cov_scale = max(1.0, frob_p * frob_p)
+        if float(np.max(np.abs(cov_p - recon_cov_p))) > 1.0e-7 * cov_scale:
+            raise DualScanMarkerQCError("qc.principal_axes_lps: COVARIANCE_MISMATCH")
 
         radii = _strict_vec3_tuple(raw["principal_radii_mm"], "qc.principal_radii_mm")
         exp_f1 = math.hypot(pca_p[1], pca_p[2]) * inv_sqrt_n
@@ -684,6 +776,7 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
                 "fre_rms_mm",
                 "max_marker_residual_mm",
                 "estimated_fle_rms_mm",
+                "effective_fle_rms_mm",
                 "max_predicted_tre_mm",
             ):
                 if raw[none_field] is not None:
@@ -703,6 +796,7 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
             fre_out = None
             max_res_out = None
             fle_out = None
+            eff_fle_out = None
             levers_out = [] if n_t == 0 else None
             tres_out = [] if n_t == 0 else None
             max_tre_out = None
@@ -716,14 +810,26 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
                 raise DualScanMarkerQCError("qc.kabsch_unconstrained_det: INVALID_ORTHOGONAL_DET")
             if raw["reflection_detected"] and kabsch_det >= 0.0:
                 raise DualScanMarkerQCError("qc.reflection_detected: CONTRADICTS_POSITIVE_KABSCH_DET")
-            # If both clouds are strictly 3D non-coplanar and unconstrained det < 0, reflection MUST be True.
-            if (
-                kabsch_det < 0.0
-                and min(pca_p[2], pca_d[2]) > 1.0e-6 * max(1.0, pca_p[0], pca_d[0])
-                and max_mm <= 1.0e-6 * max(1.0, span)
-                and not raw["reflection_detected"]
-            ):
-                raise DualScanMarkerQCError("qc.reflection_detected: CONTRADICTS_NEGATIVE_3D_KABSCH_DET")
+
+            # Recompute Kabsch SVD from stored centered marker clouds to verify reflection & optimality.
+            cross_cov = xc_pat_scaled.T @ xc_den_scaled
+            u_v, sv_v, vt_v = np.linalg.svd(cross_cov, full_matrices=False)
+            uv_v = u_v @ vt_v
+            exp_det_uv = _det3x3_exact(
+                (
+                    (float(uv_v[0, 0]), float(uv_v[0, 1]), float(uv_v[0, 2])),
+                    (float(uv_v[1, 0]), float(uv_v[1, 1]), float(uv_v[1, 2])),
+                    (float(uv_v[2, 0]), float(uv_v[2, 1]), float(uv_v[2, 2])),
+                )
+            )
+            exp_refl = bool(
+                exp_det_uv < 0.0 and float(sv_v[2]) > _REFLECTION_SV_REL_EPS * max(float(sv_v[0]), 1.0e-30)
+            )
+            if raw["reflection_detected"] is not exp_refl:
+                raise DualScanMarkerQCError("qc.reflection_detected: RECOMPUTATION_MISMATCH")
+            if float(sv_v[2]) > _REFLECTION_SV_REL_EPS * max(float(sv_v[0]), 1.0e-30):
+                if (kabsch_det < 0.0) != (exp_det_uv < 0.0):
+                    raise DualScanMarkerQCError("qc.kabsch_unconstrained_det: RECOMPUTATION_MISMATCH")
 
             rot = _strict_mat3_tuple(raw["rotation_denture_to_cbct_lps"], "qc.rotation_denture_to_cbct_lps")
             if _ortho3x3_max_err(rot) > 1.0e-6:
@@ -731,6 +837,12 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
             det_rot = _det3x3_exact(rot)
             if not (0.9999 < det_rot < 1.0001):
                 raise DualScanMarkerQCError("qc.rotation_denture_to_cbct_lps: NOT_PROPER_SO3")
+
+            rot_np_chk = np.asarray(rot, dtype=np.float64)
+            opt_trace = float(sv_v[0]) + float(sv_v[1]) + (float(sv_v[2]) if exp_det_uv >= 0.0 else -float(sv_v[2]))
+            meas_trace = float(np.trace(rot_np_chk.T @ cross_cov))
+            if not math.isclose(meas_trace, opt_trace, rel_tol=1.0e-7, abs_tol=1.0e-9 * max(1.0, float(np.sum(sv_v)))):
+                raise DualScanMarkerQCError("qc.rotation_denture_to_cbct_lps: NON_OPTIMAL_KABSCH_ROTATION")
 
             trans = _strict_vec3_tuple(raw["translation_denture_to_cbct_mm"], "qc.translation_denture_to_cbct_mm")
             tf = _strict_mat4_tuple(raw["transform_denture_to_cbct_lps"], "qc.transform_denture_to_cbct_lps")
@@ -745,7 +857,6 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
             except FrameError:
                 raise DualScanMarkerQCError("qc.transform_denture_to_cbct_lps: ASSERT_RIGID_FAILED") from None
 
-            # Cross-verify translation maps denture centroid onto CBCT centroid: R * den_c + trans == cbct_c.
             mapped_cx = rot[0][0] * den_c[0] + rot[0][1] * den_c[1] + rot[0][2] * den_c[2] + trans[0]
             mapped_cy = rot[1][0] * den_c[0] + rot[1][1] * den_c[1] + rot[1][2] * den_c[2] + trans[1]
             mapped_cz = rot[2][0] * den_c[0] + rot[2][1] * den_c[1] + rot[2][2] * den_c[2] + trans[2]
@@ -761,23 +872,35 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
                 _strict_plain_float(rv, f"qc.marker_residuals_mm[{idx}]", non_negative=True)
                 for idx, rv in enumerate(raw_resids)
             )
+            # Recompute exact per-marker residuals directly from stored marker clouds & rotation.
+            err_chk = xc_den @ rot_np_chk.T - xc_pat
+            res_abs_tol = 1.0e-10 * max(1.0, span)
+            for idx in range(n_m):
+                exp_ri = math.hypot(float(err_chk[idx, 0]), float(err_chk[idx, 1]), float(err_chk[idx, 2]))
+                if not math.isclose(resids[idx], exp_ri, rel_tol=1.0e-8, abs_tol=res_abs_tol):
+                    raise DualScanMarkerQCError("qc.marker_residuals_mm: RECOMPUTATION_MISMATCH")
+
             fre = _strict_plain_float(raw["fre_rms_mm"], "qc.fre_rms_mm", non_negative=True)
             max_res = _strict_plain_float(raw["max_marker_residual_mm"], "qc.max_marker_residual_mm", non_negative=True)
             est_fle = _strict_plain_float(raw["estimated_fle_rms_mm"], "qc.estimated_fle_rms_mm", non_negative=True)
+            eff_fle = _strict_plain_float(raw["effective_fle_rms_mm"], "qc.effective_fle_rms_mm", non_negative=True)
 
             exp_fre = math.sqrt(math.fsum(r * r for r in resids) / float(n_m))
             exp_max_res = max(resids)
             exp_fle = exp_fre * math.sqrt(float(n_m) / float(n_m - 2))
+            exp_eff_fle = max(exp_fle, min_fle_floor)
+            fre_tol = _boundary_tol(max_fre_thr)
             if not math.isclose(fre, exp_fre, rel_tol=1.0e-9, abs_tol=1.0e-12):
                 raise DualScanMarkerQCError("qc.fre_rms_mm: RESIDUAL_RMS_MISMATCH")
-            if (fre > max_fre_thr) != (exp_fre > max_fre_thr):
+            if (fre > max_fre_thr + fre_tol) != (exp_fre > max_fre_thr + fre_tol):
                 raise DualScanMarkerQCError("qc.fre_rms_mm: THRESHOLD_BOUNDARY_SPOOF")
             if not math.isclose(max_res, exp_max_res, rel_tol=1.0e-12, abs_tol=1.0e-15):
                 raise DualScanMarkerQCError("qc.max_marker_residual_mm: MAX_RESIDUAL_MISMATCH")
             if not math.isclose(est_fle, exp_fle, rel_tol=1.0e-9, abs_tol=1.0e-12):
                 raise DualScanMarkerQCError("qc.estimated_fle_rms_mm: FITZPATRICK_FLE_IDENTITY_MISMATCH")
+            if not math.isclose(eff_fle, exp_eff_fle, rel_tol=1.0e-9, abs_tol=1.0e-12):
+                raise DualScanMarkerQCError("qc.effective_fle_rms_mm: FLE_FLOOR_MISMATCH")
 
-            # Pairwise distance mismatch lower-bounds worst marker residual pair: max_mismatch <= 2 * max_res.
             if max_mm > 2.0 * max_res + 1.0e-7 * max(1.0, span, max_res):
                 raise DualScanMarkerQCError("qc.marker_residuals_mm: CONTRADICTS_PAIRWISE_LENGTH_MISMATCH")
 
@@ -801,7 +924,8 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
                     or len(raw_tres) != n_t
                 ):
                     raise DualScanMarkerQCError("qc.predicted_target_tre_mm: INVALID_TARGET_TUPLE_LENGTH")
-                min_gamma = (1.0 / math.sqrt(float(n_m - 2))) * (1.0 - 1.0e-9)
+                inv_sqrt_nm2 = 1.0 / math.sqrt(float(n_m - 2))
+                min_gamma = inv_sqrt_nm2 * (1.0 - 1.0e-9)
                 levers_list = []
                 tres_list = []
                 for t_idx in range(n_t):
@@ -813,13 +937,34 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
                     )
                     if gm < min_gamma:
                         raise DualScanMarkerQCError("qc.target_lever_arm_factors: BELOW_FITZPATRICK_CENTROID_BOUND")
+                    # Recompute exact Fitzpatrick lever-arm factor from stored target point & marker PCA.
+                    t_pt = tgt_pts[t_idx]
+                    qx = (t_pt[0] - exp_pat_c0[0]) - exp_pat_dc[0]
+                    qy = (t_pt[1] - exp_pat_c0[1]) - exp_pat_dc[1]
+                    qz = (t_pt[2] - exp_pat_c0[2]) - exp_pat_dc[2]
+                    c0 = axes[0][0] * qx + axes[0][1] * qy + axes[0][2] * qz
+                    c1 = axes[1][0] * qx + axes[1][1] * qy + axes[1][2] * qz
+                    c2 = axes[2][0] * qx + axes[2][1] * qy + axes[2][2] * qz
+                    rho_chk = math.hypot(
+                        math.hypot(c1, c2) / radii[0],
+                        math.hypot(c0, c2) / radii[1],
+                        math.hypot(c0, c1) / radii[2],
+                    )
+                    exp_gm = math.hypot(1.0, rho_chk / _SQRT_3) * inv_sqrt_nm2
+                    if not math.isclose(gm, exp_gm, rel_tol=1.0e-8, abs_tol=1.0e-10):
+                        raise DualScanMarkerQCError("qc.target_lever_arm_factors: RECOMPUTATION_MISMATCH")
+
                     tm = _strict_plain_float(
                         raw_tres[t_idx],
                         f"qc.predicted_target_tre_mm[{t_idx}]",
                         non_negative=True,
                     )
-                    exp_tm = fre * gm
-                    if not math.isclose(tm, exp_tm, rel_tol=1.0e-9, abs_tol=1.0e-12):
+                    exp_tm = (
+                        fre * exp_gm
+                        if eff_fle <= est_fle
+                        else eff_fle * math.hypot(1.0, rho_chk / _SQRT_3) * inv_sqrt_n
+                    )
+                    if not math.isclose(tm, exp_tm, rel_tol=1.0e-8, abs_tol=1.0e-10):
                         raise DualScanMarkerQCError("qc.predicted_target_tre_mm: LEVER_ARM_IDENTITY_MISMATCH")
                     levers_list.append(gm)
                     tres_list.append(tm)
@@ -829,9 +974,10 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
                     non_negative=True,
                 )
                 exp_max_tre = max(tres_list)
+                tre_tol = _boundary_tol(max_tre_thr)
                 if not math.isclose(max_tre_val, exp_max_tre, rel_tol=1.0e-12, abs_tol=1.0e-15):
                     raise DualScanMarkerQCError("qc.max_predicted_tre_mm: MAX_TRE_MISMATCH")
-                if (max_tre_val > max_tre_thr) != any(t > max_tre_thr for t in tres_list):
+                if (max_tre_val > max_tre_thr + tre_tol) != any(t > max_tre_thr + tre_tol for t in tres_list):
                     raise DualScanMarkerQCError("qc.max_predicted_tre_mm: THRESHOLD_BOUNDARY_SPOOF")
 
             kabsch_det_out = kabsch_det
@@ -842,26 +988,32 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
             fre_out = fre
             max_res_out = max_res
             fle_out = est_fle
+            eff_fle_out = eff_fle
             levers_out = levers_list
             tres_out = tres_list
             max_tre_out = max_tre_val
 
-        # Reconstruct exact canonical failure_reasons from verified measurements & thresholds.
+        # Reconstruct exact canonical failure_reasons with scale-aware boundary tolerance.
         if n_m < min_cnt_thr:
             expected_reasons.append("INSUFFICIENT_MARKERS")
-        if min_sp < min_sp_thr:
+        if min_sp < min_sp_thr - _boundary_tol(min_sp_thr):
             expected_reasons.append("COINCIDENT_OR_TOO_CLOSE_MARKERS")
-        if rank_underdetermined or thick < min_thick_thr:
+        if rank_underdetermined or thick < min_thick_thr - _boundary_tol(min_thick_thr):
             expected_reasons.append("COLLINEAR_OR_COPLANAR_MARKERS")
-        if max_mm > max_mm_thr:
+        if max_mm > max_mm_thr + _boundary_tol(max_mm_thr):
             expected_reasons.append("CORRESPONDENCE_LENGTH_MISMATCH")
         if (not rank_underdetermined) and raw["reflection_detected"]:
             expected_reasons.append("REFLECTION_DETECTED")
-        if (not rank_underdetermined) and (fre_out is not None) and (fre_out > max_fre_thr):
+        if (not rank_underdetermined) and (fre_out is not None) and (fre_out > max_fre_thr + _boundary_tol(max_fre_thr)):
             expected_reasons.append("FRE_EXCEEDED")
-        if (not rank_underdetermined) and (n_t >= 1) and (max_tre_out is not None) and (max_tre_out > max_tre_thr):
+        if (
+            (not rank_underdetermined)
+            and (n_t >= 1)
+            and (max_tre_out is not None)
+            and (max_tre_out > max_tre_thr + _boundary_tol(max_tre_thr))
+        ):
             expected_reasons.append("PREDICTED_TRE_EXCEEDED")
-        if span < min_span_thr:
+        if span < min_span_thr - _boundary_tol(min_span_thr):
             expected_reasons.append("MARKER_SPAN_INSUFFICIENT")
 
     exp_reasons_tuple = tuple(expected_reasons)
@@ -883,6 +1035,9 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
         "n_cbct_markers": n_p,
         "n_denture_markers": n_d,
         "n_target_points": n_t,
+        "cbct_markers_lps": [list(pt) for pt in cbct_pts],
+        "denture_markers_lps": [list(pt) for pt in den_pts],
+        "target_implant_points_lps": [list(pt) for pt in tgt_pts],
         "min_pairwise_marker_spacing_mm": min_sp_out,
         "max_pairwise_length_mismatch_mm": max_mm_out,
         "marker_convex_span_mm": span_out,
@@ -902,6 +1057,8 @@ def _verify_and_serialize_qc_instance(inst: object) -> Dict[str, object]:
         "fre_rms_mm": fre_out,
         "max_marker_residual_mm": max_res_out,
         "estimated_fle_rms_mm": fle_out,
+        "min_fle_rms_mm": min_fle_floor,
+        "effective_fle_rms_mm": eff_fle_out,
         "target_lever_arm_factors": levers_out,
         "predicted_target_tre_mm": tres_out,
         "max_predicted_tre_mm": max_tre_out,
@@ -1018,6 +1175,7 @@ def evaluate_dual_scan_marker_registration_qc(
     target_implant_points_lps: object = (),
     thresholds: DualScanMarkerThresholds,
     case_id: str = "DS-46",
+    min_fle_rms_mm: float = 0.0,
 ) -> DualScanMarkerRegistrationQC:
     """Evaluate edentulous Dual-Scan radiographic denture marker registration QC in ``CBCT_LPS``.
 
@@ -1057,6 +1215,7 @@ def evaluate_dual_scan_marker_registration_qc(
     max_tre_thr = float(thr_raw["max_predicted_tre_mm"])  # type: ignore[arg-type]
     min_span_thr = float(thr_raw["min_marker_convex_span_mm"])  # type: ignore[arg-type]
     min_thick_thr = float(thr_raw["min_non_coplanar_thickness_mm"])  # type: ignore[arg-type]
+    min_fle_floor = _strict_exact_real(min_fle_rms_mm, "min_fle_rms_mm", non_negative=True)
 
     pat_pts = _coerce_points_n3(patient_markers_lps, "patient_markers_lps")
     den_pts = _coerce_points_n3(denture_markers_lps, "denture_markers_lps")
@@ -1078,6 +1237,9 @@ def evaluate_dual_scan_marker_registration_qc(
             n_denture_markers=n_d,
             n_target_points=n_t,
             thresholds=thresholds,
+            cbct_markers_lps=tuple(pat_pts),
+            denture_markers_lps=tuple(den_pts),
+            target_implant_points_lps=tuple(tgt_pts),
             min_pairwise_marker_spacing_mm=None,
             max_pairwise_length_mismatch_mm=None,
             marker_convex_span_mm=None,
@@ -1103,6 +1265,8 @@ def evaluate_dual_scan_marker_registration_qc(
             passed=False,
             status="FAIL",
             failure_reasons=tuple(early_reasons),
+            min_fle_rms_mm=min_fle_floor,
+            effective_fle_rms_mm=None,
         )
 
     n_m = n_p
@@ -1176,6 +1340,7 @@ def evaluate_dual_scan_marker_registration_qc(
     fre_opt: Optional[float] = None
     max_res_opt: Optional[float] = None
     fle_opt: Optional[float] = None
+    eff_fle_opt: Optional[float] = None
     levers_opt: Optional[Tuple[float, ...]] = () if n_t == 0 else None
     tres_opt: Optional[Tuple[float, ...]] = () if n_t == 0 else None
     max_tre_opt: Optional[float] = None
@@ -1261,17 +1426,21 @@ def evaluate_dual_scan_marker_registration_qc(
         fre_rms = math.sqrt(math.fsum(r * r for r in res_list) / float(n_m))
         max_res = max(res_list)
         est_fle = fre_rms * math.sqrt(float(n_m) / float(n_m - 2))
+        eff_fle = max(est_fle, min_fle_floor)
         if not (
             math.isfinite(fre_rms)
             and math.isfinite(max_res)
             and math.isfinite(est_fle)
+            and math.isfinite(eff_fle)
             and fre_rms <= _MAX_COORD_MM
             and est_fle <= _MAX_COORD_MM
+            and eff_fle <= _MAX_COORD_MM
         ):
             raise DualScanMarkerQCError("kabsch: FRE_OR_FLE_OVERFLOW")
         fre_opt = float(fre_rms)
         max_res_opt = float(max_res)
         fle_opt = float(est_fle)
+        eff_fle_opt = float(eff_fle)
 
         # 6. Exact Fitzpatrick, West & Maurer (IEEE TMI 1998) predicted TRE at target implant points.
         if n_t >= 1:
@@ -1302,8 +1471,9 @@ def evaluate_dual_scan_marker_registration_qc(
                     raise DualScanMarkerQCError("target_implant_points_lps: LEVER_RATIO_OVERFLOW")
 
                 rho = math.hypot(r0_ratio, r1_ratio, r2_ratio)
-                gamma = math.hypot(1.0, rho / _SQRT_3) * inv_sqrt_nm2
-                tre_val = fre_rms * gamma
+                factor_1_rho = math.hypot(1.0, rho / _SQRT_3)
+                gamma = factor_1_rho * inv_sqrt_nm2
+                tre_val = fre_rms * gamma if eff_fle <= est_fle else eff_fle * factor_1_rho * inv_sqrt_n
                 if not (math.isfinite(gamma) and math.isfinite(tre_val)) or tre_val > _MAX_COORD_MM:
                     raise DualScanMarkerQCError("target_implant_points_lps: PREDICTED_TRE_OVERFLOW")
                 levers_calc.append(float(gamma))
@@ -1313,23 +1483,28 @@ def evaluate_dual_scan_marker_registration_qc(
             tres_opt = tuple(tres_calc)
             max_tre_opt = max(tres_calc)
 
-    # 7. Assemble exact closed failure_reasons in canonical order.
+    # 7. Assemble exact closed failure_reasons in canonical order with scale-aware boundary tolerance.
     reasons_out: List[str] = []
     if n_m < min_cnt_thr:
         reasons_out.append("INSUFFICIENT_MARKERS")
-    if min_spacing < min_sp_thr:
+    if min_spacing < min_sp_thr - _boundary_tol(min_sp_thr):
         reasons_out.append("COINCIDENT_OR_TOO_CLOSE_MARKERS")
-    if rank_underdetermined or non_coplanar_thickness < min_thick_thr:
+    if rank_underdetermined or non_coplanar_thickness < min_thick_thr - _boundary_tol(min_thick_thr):
         reasons_out.append("COLLINEAR_OR_COPLANAR_MARKERS")
-    if max_mismatch > max_mm_thr:
+    if max_mismatch > max_mm_thr + _boundary_tol(max_mm_thr):
         reasons_out.append("CORRESPONDENCE_LENGTH_MISMATCH")
     if (not rank_underdetermined) and reflection_detected:
         reasons_out.append("REFLECTION_DETECTED")
-    if (not rank_underdetermined) and (fre_opt is not None) and (fre_opt > max_fre_thr):
+    if (not rank_underdetermined) and (fre_opt is not None) and (fre_opt > max_fre_thr + _boundary_tol(max_fre_thr)):
         reasons_out.append("FRE_EXCEEDED")
-    if (not rank_underdetermined) and (n_t >= 1) and (max_tre_opt is not None) and (max_tre_opt > max_tre_thr):
+    if (
+        (not rank_underdetermined)
+        and (n_t >= 1)
+        and (max_tre_opt is not None)
+        and (max_tre_opt > max_tre_thr + _boundary_tol(max_tre_thr))
+    ):
         reasons_out.append("PREDICTED_TRE_EXCEEDED")
-    if convex_span < min_span_thr:
+    if convex_span < min_span_thr - _boundary_tol(min_span_thr):
         reasons_out.append("MARKER_SPAN_INSUFFICIENT")
 
     passed_flag = len(reasons_out) == 0
@@ -1341,6 +1516,9 @@ def evaluate_dual_scan_marker_registration_qc(
         n_denture_markers=n_d,
         n_target_points=n_t,
         thresholds=thresholds,
+        cbct_markers_lps=tuple(pat_pts),
+        denture_markers_lps=tuple(den_pts),
+        target_implant_points_lps=tuple(tgt_pts),
         min_pairwise_marker_spacing_mm=float(min_spacing),
         max_pairwise_length_mismatch_mm=float(max_mismatch),
         marker_convex_span_mm=float(convex_span),
@@ -1366,4 +1544,6 @@ def evaluate_dual_scan_marker_registration_qc(
         passed=passed_flag,
         status=status_str,
         failure_reasons=tuple(reasons_out),
+        min_fle_rms_mm=min_fle_floor,
+        effective_fle_rms_mm=eff_fle_opt,
     )
