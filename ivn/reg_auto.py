@@ -524,7 +524,7 @@ def _pts_nrm(pts: Any, nrm: Any, name: str) -> Tuple[np.ndarray, np.ndarray, np.
     try:
         p = np.asarray(pts, dtype=np.float64)
         n = np.asarray(nrm, dtype=np.float64)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise AutoRegError(f"{name}: cần điểm/pháp tuyến số thực (N>=100, 3) cùng shape") from exc
     if p.ndim != 2 or p.shape[1] != 3 or n.shape != p.shape or len(p) < 100:
         raise AutoRegError(f"{name}: cần điểm/pháp tuyến (N>=100, 3) cùng shape")
@@ -543,26 +543,34 @@ def _orient_axis_invariant_status(q: np.ndarray, axis: np.ndarray, r2: np.ndarra
     """Khử dấu trục đơn vị theo tiêu chí bất biến SE(3)/tỉ lệ/hoán vị; trả ``(axis, uniquely_oriented)``."""
     ax = np.asarray(axis, dtype=np.float64)
     an = float(np.linalg.norm(ax))
-    if an > 0.0:
-        ax = ax / an
+    if an <= 0.0 or len(q) == 0:
+        return ax, False
+    ax = ax / an
+    r_scale = math.sqrt(max(float(np.max(r2)), 0.0))
+    if r_scale <= 0.0:
+        return ax, False
     proj = q @ ax
-    abs_cube = float(np.sum(np.abs(proj) ** 3))
+    abs_proj = np.abs(proj)
+    p_scale = float(np.max(abs_proj))
+    if p_scale <= 1e-5 * r_scale:
+        return ax, False
+    n_q = float(len(proj))
+    r_ref = 1e-3 * r_scale
+    cube_floor = max(float(np.sum(abs_proj ** 3)), n_q * (r_ref ** 3))
     m3 = float(np.sum(proj ** 3))
-    if abs_cube > 0.0 and abs(m3) > 1e-10 * abs_cube:
+    if abs(m3) > 1e-5 * cube_floor:
         return (-ax if m3 < 0.0 else ax), True
-    r2_abs = float(np.sum(r2 * np.abs(proj)))
+    r2_floor = max(float(np.sum(r2 * abs_proj)), n_q * (r_ref ** 3))
     r2_proj = float(np.sum(r2 * proj))
-    if r2_abs > 0.0 and abs(r2_proj) > 1e-10 * r2_abs:
+    if abs(r2_proj) > 1e-5 * r2_floor:
         return (-ax if r2_proj < 0.0 else ax), True
-    if len(proj):
-        p_max = float(np.max(proj))
-        p_min = float(np.min(proj))
-        p_scale = max(abs(p_max), abs(p_min))
-        if p_scale > 0.0 and abs(p_max + p_min) > 1e-10 * p_scale:
-            return (-ax if (p_max + p_min) < 0.0 else ax), True
-    abs5 = float(np.sum(np.abs(proj) ** 5))
+    p_max = float(np.max(proj))
+    p_min = float(np.min(proj))
+    if abs(p_max + p_min) > 1e-5 * max(p_scale, r_scale):
+        return (-ax if (p_max + p_min) < 0.0 else ax), True
+    p5_floor = max(float(np.sum(abs_proj ** 5)), n_q * (r_ref ** 5))
     m5 = float(np.sum(proj ** 5))
-    if abs5 > 0.0 and abs(m5) > 1e-10 * abs5:
+    if abs(m5) > 1e-5 * p5_floor:
         return (-ax if m5 < 0.0 else ax), True
     return ax, False
 
@@ -584,29 +592,41 @@ def _resolve_2d_subspace_axis(
     Dùng các mô-men hài góc phức đồng biến SO(2) bậc ``m=1`` (không mơ hồ nhánh góc) và bậc ``m=2``.
     Không dùng ``argmax`` trên đỉnh đồng bán kính; trả ``resolved=False`` khi mặt phẳng đối xứng quay ``C_m/SO(2)``.
     """
+    if len(q) == 0:
+        return basis_2[0].copy(), False
+    r_scale = math.sqrt(max(float(np.max(r2)), 0.0))
+    if r_scale <= 0.0:
+        return basis_2[0].copy(), False
     q2 = q @ basis_2.T
     u = q2[:, 0]
     v = q2[:, 1]
     w = u + 1j * v
     w_abs = np.hypot(u, v)
+    if float(np.max(w_abs)) <= 1e-5 * r_scale:
+        return basis_2[0].copy(), False
 
+    n_q = float(len(q))
+    r_ref = 1e-3 * r_scale
+    z_has_span = float(np.max(np.abs(z_coord))) > 1e-5 * r_scale
     z2 = z_coord * z_coord
-    weights_m1: List[np.ndarray] = [r2, z2, r2 * r2, z2 * r2]
-    if z_oriented:
-        weights_m1.extend([z_coord, z_coord * r2, z_coord * z2])
-    for wt in weights_m1:
-        scale_w = float(np.sum(np.abs(wt) * w_abs))
-        if scale_w <= 0.0:
-            continue
+    weights_m1: List[Tuple[np.ndarray, int]] = [(r2, 3), (r2 * r2, 5)]
+    if z_has_span:
+        weights_m1.extend([(z2, 3), (z2 * r2, 5)])
+        if z_oriented:
+            weights_m1.extend([(z_coord, 2), (z_coord * r2, 4), (z_coord * z2, 4)])
+    for wt, deg_p in weights_m1:
+        scale_w = max(float(np.sum(np.abs(wt) * w_abs)), n_q * (r_ref ** deg_p))
         mom = complex(np.sum(wt * w))
-        if abs(mom) > 1e-7 * scale_w:
+        if abs(mom) > 1e-5 * scale_w:
             ang = math.atan2(mom.imag, mom.real)
             return math.cos(ang) * basis_2[0] + math.sin(ang) * basis_2[1], True
 
-    for wt in (r2, z2):
+    wt_m4 = (r2, z2) if z_has_span else (r2,)
+    m4_floor = n_q * ((1e-4 * r_scale) ** 4)
+    for wt in wt_m4:
         m4_2 = (q2 * wt[:, None]).T @ q2
         w4, v4 = np.linalg.eigh(0.5 * (m4_2 + m4_2.T))
-        if w4[1] > 0.0 and (w4[1] - w4[0]) > 1e-6 * w4[1]:
+        if w4[1] > m4_floor and (w4[1] - w4[0]) > 1e-5 * w4[1]:
             u2 = v4[:, 1]
             ax = u2[0] * basis_2[0] + u2[1] * basis_2[1]
             ax_or, ok_sign = _orient_axis_invariant_status(q, ax, r2)
@@ -621,7 +641,7 @@ def _frame_from_tensor(
     """Dựng khung trực chuẩn thuận tay phải bất biến SE(3)/tỉ lệ/hoán vị từ tensor đối xứng 3x3.
 
     Trả ``(frame, resolved, sym_axis_info)`` trong đó ``sym_axis_info = (unique_axis, axis_oriented)`` khi
-    mặt phẳng trực giao có đối xứng quay ``C_m/SO(2)`` (không có hướng duy nhất trong mặt phẳng 2D).
+    đám điểm còn đối xứng quay ``C_m/SO(2)`` trong ``SO(3)`` (không có khung 3 trục định hướng duy nhất).
     """
     w, vecs = np.linalg.eigh(0.5 * (tensor + tensor.T))
     eig = w[::-1]
@@ -631,13 +651,29 @@ def _frame_from_tensor(
     deg01 = (float(eig[0]) - float(eig[1])) <= rel_tol * scale
     deg12 = (float(eig[1]) - float(eig[2])) <= rel_tol * scale
     if not deg01 and not deg12:
-        e0 = _orient_axis_invariant(q, vt[0], r2)
-        e1 = _orient_axis_invariant(q, vt[1], r2)
+        e0, ok0 = _orient_axis_invariant_status(q, vt[0], r2)
+        e1, ok1 = _orient_axis_invariant_status(q, vt[1], r2)
+        if ok0 and ok1:
+            e2 = np.cross(e0, e1)
+            e2 /= max(float(np.linalg.norm(e2)), 1e-30)
+            return np.stack((e0, e1, e2)), True, None
+        e2_raw, ok2 = _orient_axis_invariant_status(q, vt[2], r2)
+        if ok1 and ok2:
+            e0 = np.cross(e1, e2_raw)
+            e0 /= max(float(np.linalg.norm(e0)), 1e-30)
+            return np.stack((e0, e1, e2_raw)), True, None
+        if ok0 and ok2:
+            e1 = np.cross(e2_raw, e0)
+            e1 /= max(float(np.linalg.norm(e1)), 1e-30)
+            return np.stack((e0, e1, e2_raw)), True, None
+        if ok2:
+            e1 = np.cross(e2_raw, e0)
+            e1 /= max(float(np.linalg.norm(e1)), 1e-30)
+            return np.stack((e0, e1, e2_raw)), True, (e2_raw, True)
         e2 = np.cross(e0, e1)
-        n2 = float(np.linalg.norm(e2))
-        if n2 > 0.0:
-            e2 /= n2
-        return np.stack((e0, e1, e2)), True, None
+        e2 /= max(float(np.linalg.norm(e2)), 1e-30)
+        sym_nondeg = (e0, True) if ok0 else ((e1, True) if ok1 else (e0, False))
+        return np.stack((e0, e1, e2)), True, sym_nondeg
     if deg01 and not deg12:
         e2, e2_or = _orient_axis_invariant_status(q, vt[2], r2)
         z_c = q @ e2
@@ -646,7 +682,17 @@ def _frame_from_tensor(
         e0 /= max(float(np.linalg.norm(e0)), 1e-30)
         e1 = np.cross(e2, e0)
         e1 /= max(float(np.linalg.norm(e1)), 1e-30)
-        return np.stack((e0, e1, e2)), True, (None if ok_2d else (e2, e2_or))
+        if not ok_2d:
+            return np.stack((e0, e1, e2)), True, (e2, e2_or)
+        if not e2_or:
+            e1, e1_or = _orient_axis_invariant_status(q, e1, r2)
+            if not e1_or:
+                e2 = np.cross(e0, e1)
+                e2 /= max(float(np.linalg.norm(e2)), 1e-30)
+                return np.stack((e0, e1, e2)), True, (e0, True)
+            e2 = np.cross(e0, e1)
+            e2 /= max(float(np.linalg.norm(e2)), 1e-30)
+        return np.stack((e0, e1, e2)), True, None
     if deg12 and not deg01:
         e0, e0_or = _orient_axis_invariant_status(q, vt[0], r2)
         z_c = q @ e0
@@ -655,7 +701,17 @@ def _frame_from_tensor(
         e1 /= max(float(np.linalg.norm(e1)), 1e-30)
         e2 = np.cross(e0, e1)
         e2 /= max(float(np.linalg.norm(e2)), 1e-30)
-        return np.stack((e0, e1, e2)), True, (None if ok_2d else (e0, e0_or))
+        if not ok_2d:
+            return np.stack((e0, e1, e2)), True, (e0, e0_or)
+        if not e0_or:
+            e2, e2_or = _orient_axis_invariant_status(q, e2, r2)
+            if not e2_or:
+                e0 = np.cross(e1, e2)
+                e0 /= max(float(np.linalg.norm(e0)), 1e-30)
+                return np.stack((e0, e1, e2)), True, (e1, True)
+            e0 = np.cross(e1, e2)
+            e0 /= max(float(np.linalg.norm(e0)), 1e-30)
+        return np.stack((e0, e1, e2)), True, None
     return vt, False, None
 
 
@@ -677,7 +733,7 @@ def _canonical_pca_frame_info(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Op
     # Dự phòng toàn cục: lưỡng cực bán kính 3D -> mặt phẳng trực giao -> 2D stabilizer
     dip = (r2[:, None] * q).sum(axis=0)
     dn = float(np.linalg.norm(dip))
-    if dn > 1e-12 * max(float(np.sum(r2 * np.sqrt(np.maximum(r2, 0.0)))), 1e-30):
+    if dn > 1e-6 * max(float(np.sum(r2 * np.sqrt(np.maximum(r2, 0.0)))), 1e-30):
         e0 = dip / dn
         e0_or = True
     else:
@@ -692,7 +748,17 @@ def _canonical_pca_frame_info(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Op
     e1 /= max(float(np.linalg.norm(e1)), 1e-30)
     e2 = np.cross(e0, e1)
     e2 /= max(float(np.linalg.norm(e2)), 1e-30)
-    return c, np.stack((e0, e1, e2)), (None if ok_2d else (e0, e0_or))
+    if not ok_2d:
+        return c, np.stack((e0, e1, e2)), (e0, e0_or)
+    if not e0_or:
+        e2, e2_or = _orient_axis_invariant_status(q, e2, r2)
+        if not e2_or:
+            e0 = np.cross(e1, e2)
+            e0 /= max(float(np.linalg.norm(e0)), 1e-30)
+            return c, np.stack((e0, e1, e2)), (e1, True)
+        e0 = np.cross(e1, e2)
+        e0 /= max(float(np.linalg.norm(e0)), 1e-30)
+    return c, np.stack((e0, e1, e2)), None
 
 
 def _canonical_pca_frame(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -960,13 +1026,412 @@ class ScanbodyFeatures:
     """Worker-style input. Each row holds 352 SHOT bins and 9 frame entries.
 
     Rows MUST correspond to original mesh vertices, before any filtering.
+    When ``source_shot`` and ``target_shot`` are omitted (``None``), intrinsic
+    ``SE(3)``-invariant ``SHOT352`` descriptors are computed directly from the
+    source and target meshes via :func:`compute_shot352`.
     Descriptor distances are dimensionless, separate from mm consensus errors.
     """
 
     target_faces: np.ndarray
-    source_shot: np.ndarray
-    target_shot: np.ndarray
-    descriptor_radius: float
+    source_shot: Optional[np.ndarray] = None
+    target_shot: Optional[np.ndarray] = None
+    descriptor_radius: float = 0.65
+    support_radius_mm: Optional[float] = None
+
+
+def _shot_disambiguate_axis(
+    q: np.ndarray,
+    axis: np.ndarray,
+    d2: np.ndarray,
+    rad: float,
+) -> Tuple[np.ndarray, bool]:
+    """Khử dấu trục LRF theo Tombari-Salti-Di Stefano (2010) làm trơn quanh 0 để bất biến SE(3) ở ||t||=1000 mm."""
+    ax = np.asarray(axis, dtype=np.float64)
+    an = float(np.linalg.norm(ax))
+    if an <= 0.0 or len(q) == 0 or rad <= 0.0:
+        return ax, False
+    ax = ax / an
+    proj = q @ ax
+    if float(np.max(np.abs(proj))) <= 1e-5 * rad:
+        return ax, False
+    s_tombari = float(np.sum(np.tanh(proj / max(1e-3 * rad, 1e-12))))
+    if abs(s_tombari) > 1e-3 * max(len(proj), 1):
+        return (-ax if s_tombari < 0.0 else ax), True
+    w_rad = np.maximum(rad - np.sqrt(np.maximum(d2, 0.0)), 0.0)
+    w_total = float(np.sum(w_rad))
+    w_abs = float(np.sum(w_rad * np.abs(proj)))
+    w_sum = float(np.sum(w_rad * proj))
+    if w_total > 0.0 and w_abs > 1e-5 * rad * w_total and abs(w_sum) > 1e-5 * max(w_abs, rad * w_total):
+        return (-ax if w_sum < 0.0 else ax), True
+    return _orient_axis_invariant_status(q, ax, d2)
+
+
+def _estimate_intrinsic_normals(
+    v: np.ndarray,
+    tree: cKDTree,
+    rad: float,
+) -> np.ndarray:
+    """Pháp tuyến đám mây điểm nội tại bất biến tuyệt đối SE(3) và hoán vị đỉnh khi caller không truyền normals_lps."""
+    n_pts = len(v)
+    k_fb = min(max(5, 12), n_pts)
+    _, idx_knn = tree.query(v, k=k_fb)
+    raw_balls = tree.query_ball_point(v, rad * (1.0 + 1e-9))
+    normals = np.zeros((n_pts, 3), dtype=np.float64)
+    min_nbrs = 3 if n_pts == 4 else 4
+    for i in range(n_pts):
+        cand = np.asarray(raw_balls[i], dtype=np.int64)
+        q = v[cand] - v[i]
+        d = np.linalg.norm(q, axis=1)
+        keep = (d > 1e-12) & (d < rad)
+        r_loc = rad
+        if int(keep.sum()) < min_nbrs:
+            cand = np.asarray(idx_knn[i], dtype=np.int64)
+            q = v[cand] - v[i]
+            d = np.linalg.norm(q, axis=1)
+            keep = d > 1e-12
+            if int(keep.sum()) < min(3, n_pts - 1):
+                continue
+            r_loc = float(d[keep].max()) * 1.05
+        q = q[keep]
+        d = d[keep]
+        ord_d = np.argsort(d, kind="mergesort")
+        q = q[ord_d]
+        d = d[ord_d]
+        w = np.maximum(r_loc - d, 1e-12)
+        cov = (q * w[:, None]).T @ q / float(np.sum(w))
+        eigvals, eigvecs = np.linalg.eigh(0.5 * (cov + cov.T))
+        if float(eigvals[0]) <= 1e-7 * max(float(eigvals[2]), 1e-30):
+            continue
+        if (float(eigvals[1]) - float(eigvals[0])) <= 1e-4 * max(float(eigvals[2]), 1e-30):
+            frame, resolved, sym_n = _frame_from_tensor(q, d * d, cov)
+            if not resolved or sym_n is not None:
+                continue
+            vz_or = frame[2]
+        else:
+            vz_or, ok_nz = _shot_disambiguate_axis(q, eigvecs[:, 0], d * d, r_loc)
+            if not ok_nz:
+                continue
+        vn = float(np.linalg.norm(vz_or))
+        if vn > 1e-12:
+            normals[i] = vz_or / vn
+    return normals
+
+
+def compute_shot352(
+    vertices_lps: Any,
+    normals_lps: Any = None,
+    *,
+    faces: Any = None,
+    support_radius_mm: Optional[float] = None,
+    keypoint_indices: Any = None,
+) -> np.ndarray:
+    """Tính đặc trưng SHOT352 nội tại + khung LRF 3x3 ``det = +1`` (Tombari-Salti-Di Stefano 2010, ``(K, 361)``).
+
+    * ``out[:, :352]``: 32 thể tích không gian (2 radial x 2 elevation x 8 azimuth) x 11 bin cosine pháp tuyến,
+      nội suy bốn chiều (quadrilinear) kèm vuốt biên ngoài ``d -> R`` và khử suy biến cực ``r_xy -> 0``, chuẩn hóa L2.
+    * ``out[:, 352:]``: 9 phần tử khung trực chuẩn thuận tay phải ``R_lrf = [x+, y+, z+]`` (``det = +1``).
+    * Bất biến tuyệt đối dưới ``SE(3)`` (kể cả ``||t|| = 1000 mm``) và hoán vị thứ tự đỉnh; fail-closed (``AutoRegError``)
+      trên dữ liệu suy biến (``NaN/Inf``, ``bool``, ``< 4`` điểm, đồng phẳng/thẳng hàng, bán kính không hợp lệ).
+    """
+    if isinstance(vertices_lps, (str, bytes, bytearray, Mapping, set, frozenset)):
+        raise AutoRegError("SHOT352: vertices_lps phải là mảng số thực (N>=4, 3)")
+    v_obj = _materialize_iterators(vertices_lps)
+    if _contains_bool(v_obj):
+        raise AutoRegError("SHOT352: vertices_lps không được chứa bool")
+    try:
+        v = np.asarray(v_obj, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AutoRegError("SHOT352: vertices_lps phải là mảng số thực (N>=4, 3)") from exc
+    if v.ndim != 2 or v.shape[1] != 3 or len(v) < 4:
+        raise AutoRegError("SHOT352: cần ít nhất 4 điểm 3D (N>=4, 3)")
+    if not np.all(np.isfinite(v)):
+        raise AutoRegError("SHOT352: vertices_lps chứa NaN hoặc Inf")
+
+    v_centered = v - v.mean(axis=0)
+    sv_global = np.linalg.svd(v_centered, compute_uv=False)
+    if len(sv_global) < 3 or float(sv_global[0]) <= 1e-9 or float(sv_global[2]) <= 1e-6 * float(sv_global[0]):
+        raise AutoRegError("SHOT352: đám mây điểm suy biến, thẳng hàng hoặc đồng phẳng")
+
+    tree = cKDTree(v)
+    if support_radius_mm is None:
+        d_nn, _ = tree.query(v, k=2)
+        pos_nn = np.sort(d_nn[:, 1][d_nn[:, 1] > 1e-9])
+        if len(pos_nn) < 4:
+            raise AutoRegError("SHOT352: không đủ điểm phân biệt")
+        rad = 5.0 * float(np.median(pos_nn))
+    else:
+        if isinstance(support_radius_mm, (bool, np.bool_)) or not isinstance(
+            support_radius_mm, (int, float, np.integer, np.floating)
+        ):
+            raise AutoRegError("SHOT352: support_radius_mm phải là số thực hữu hạn > 0")
+        try:
+            rad = float(support_radius_mm)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AutoRegError("SHOT352: support_radius_mm phải là số thực hữu hạn > 0") from exc
+        if not math.isfinite(rad) or rad <= 0.0:
+            raise AutoRegError("SHOT352: support_radius_mm phải > 0 và hữu hạn")
+
+    if keypoint_indices is None:
+        kp_idx = np.arange(len(v), dtype=np.int64)
+    else:
+        if isinstance(keypoint_indices, (str, bytes, bytearray, Mapping, set, frozenset)):
+            raise AutoRegError("SHOT352: keypoint_indices không hợp lệ")
+        kp_obj = _materialize_iterators(keypoint_indices)
+        if _contains_bool(kp_obj):
+            raise AutoRegError("SHOT352: keypoint_indices không được chứa bool")
+        try:
+            kp_arr = np.asarray(kp_obj)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AutoRegError("SHOT352: keypoint_indices phải là mảng chỉ số nguyên 1D khác rỗng") from exc
+        if kp_arr.ndim != 1 or kp_arr.size == 0 or kp_arr.dtype.kind not in "iu":
+            raise AutoRegError("SHOT352: keypoint_indices phải là mảng chỉ số nguyên 1D khác rỗng")
+        try:
+            if int(kp_arr.min()) < 0 or int(kp_arr.max()) >= len(v):
+                raise AutoRegError("SHOT352: keypoint_indices vượt phạm vi đỉnh")
+            kp_idx = np.ascontiguousarray(kp_arr, dtype=np.int64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AutoRegError("SHOT352: keypoint_indices vượt phạm vi đỉnh") from exc
+
+    if normals_lps is not None:
+        if isinstance(normals_lps, (str, bytes, bytearray, Mapping, set, frozenset)):
+            raise AutoRegError("SHOT352: normals_lps phải là mảng số thực cùng shape với vertices_lps")
+        n_obj = _materialize_iterators(normals_lps)
+        if _contains_bool(n_obj):
+            raise AutoRegError("SHOT352: normals_lps không được chứa bool")
+        try:
+            n_raw = np.asarray(n_obj, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AutoRegError("SHOT352: normals_lps không hợp lệ") from exc
+        if n_raw.shape != v.shape or not np.all(np.isfinite(n_raw)):
+            raise AutoRegError("SHOT352: normals_lps phải hữu hạn và cùng shape với vertices_lps")
+        n_len = np.linalg.norm(n_raw, axis=1)
+        valid_n = n_len > 1e-9
+        if int(valid_n.sum()) < 4:
+            raise AutoRegError("SHOT352: không đủ pháp tuyến khác không")
+        n_unit = np.zeros_like(n_raw, dtype=np.float64)
+        n_unit[valid_n] = n_raw[valid_n] / n_len[valid_n, None]
+    elif faces is not None:
+        try:
+            _, f_arr = reg._validate_mesh(v, faces, "shot352")
+        except (RegistrationError, TypeError, ValueError, OverflowError) as exc:
+            raise AutoRegError(f"SHOT352: faces không hợp lệ ({exc})") from exc
+        n_raw = reg._compute_vertex_normals(v, f_arr)
+        n_len = np.linalg.norm(n_raw, axis=1)
+        valid_n = n_len > 1e-9
+        if int(valid_n.sum()) < 4:
+            raise AutoRegError("SHOT352: lưới suy biến, thiếu pháp tuyến hợp lệ")
+        n_unit = np.zeros_like(n_raw, dtype=np.float64)
+        n_unit[valid_n] = n_raw[valid_n] / n_len[valid_n, None]
+    else:
+        n_unit = _estimate_intrinsic_normals(v, tree, rad)
+        valid_n = np.linalg.norm(n_unit, axis=1) > 1e-9
+        if int(valid_n.sum()) < 4:
+            raise AutoRegError("SHOT352: không ước lượng được pháp tuyến nội tại")
+
+    n_kp = len(kp_idx)
+    out = np.full((n_kp, 361), np.nan, dtype=np.float64)
+    min_nbrs = 3 if len(v) == 4 else 4
+    batch_size = 2048
+    any_valid = False
+
+    for b_start in range(0, n_kp, batch_size):
+        b_end = min(n_kp, b_start + batch_size)
+        kp_batch = kp_idx[b_start:b_end]
+        k_b = len(kp_batch)
+        balls = tree.query_ball_point(v[kp_batch], rad * (1.0 + 1e-9))
+        lengths = np.array([len(nb) for nb in balls], dtype=np.int64)
+        if int(lengths.sum()) == 0:
+            continue
+        slots = np.repeat(np.arange(k_b, dtype=np.int64), lengths)
+        nbrs = np.concatenate([np.asarray(nb, dtype=np.int64) for nb in balls if len(nb)])
+        q_all = v[nbrs] - v[kp_batch[slots]]
+        d_all = np.linalg.norm(q_all, axis=1)
+        keep = (d_all > 1e-12) & (d_all < rad) & valid_n[nbrs]
+        if not keep.any():
+            continue
+        slots = slots[keep]
+        nbrs = nbrs[keep]
+        q_all = q_all[keep]
+        d_all = d_all[keep]
+
+        # Sắp xếp láng giềng theo khoảng cách Euclid nội tại -> khử sai số thứ tự cộng dấu phẩy động dưới hoán vị.
+        ord_pairs = np.lexsort((d_all, slots))
+        slots = slots[ord_pairs]
+        nbrs = nbrs[ord_pairs]
+        q_all = q_all[ord_pairs]
+        d_all = d_all[ord_pairs]
+
+        counts = np.bincount(slots, minlength=k_b)
+        w_all = rad - d_all
+        w_sum = np.bincount(slots, weights=w_all, minlength=k_b)
+        inv_w = 1.0 / np.maximum(w_sum, 1e-30)
+
+        m_cov = np.zeros((k_b, 3, 3), dtype=np.float64)
+        for a_i in range(3):
+            for b_i in range(a_i, 3):
+                val = np.bincount(slots, weights=w_all * q_all[:, a_i] * q_all[:, b_i], minlength=k_b) * inv_w
+                m_cov[:, a_i, b_i] = val
+                m_cov[:, b_i, a_i] = val
+
+        eigvals, eigvecs = np.linalg.eigh(m_cov)
+        valid_kp = (
+            (counts >= min_nbrs)
+            & (eigvals[:, 2] > 1e-12)
+            & (eigvals[:, 1] > 1e-9 * eigvals[:, 2])
+            & (eigvals[:, 0] > 1e-7 * eigvals[:, 2])
+        )
+        if not valid_kp.any():
+            continue
+
+        vx = eigvecs[:, :, 2].copy()
+        vz = eigvecs[:, :, 0].copy()
+
+        px = np.einsum("ij,ij->i", q_all, vx[slots])
+        pz = np.einsum("ij,ij->i", q_all, vz[slots])
+        t_scale = max(1e-3 * rad, 1e-12)
+        sx = np.bincount(slots, weights=np.tanh(px / t_scale), minlength=k_b)
+        sz = np.bincount(slots, weights=np.tanh(pz / t_scale), minlength=k_b)
+        vx[sx < 0.0] *= -1.0
+        vz[sz < 0.0] *= -1.0
+
+        # Xử lý riêng các keypoint có trị riêng gần suy biến hoặc hòa dấu Tombari để bảo toàn bất biến SO(3).
+        deg_mask = valid_kp & (
+            ((eigvals[:, 2] - eigvals[:, 1]) <= 1e-4 * eigvals[:, 2])
+            | ((eigvals[:, 1] - eigvals[:, 0]) <= 1e-4 * eigvals[:, 2])
+            | (np.abs(sx) <= 1e-3 * np.maximum(counts, 1))
+            | (np.abs(sz) <= 1e-3 * np.maximum(counts, 1))
+        )
+        if deg_mask.any():
+            starts = np.searchsorted(slots, np.arange(k_b))
+            ends = np.searchsorted(slots, np.arange(k_b), side="right")
+            for ki in np.flatnonzero(deg_mask):
+                q_k = q_all[starts[ki]:ends[ki]]
+                d2_k = d_all[starts[ki]:ends[ki]] ** 2
+                if ((eigvals[ki, 2] - eigvals[ki, 1]) <= 1e-4 * eigvals[ki, 2]) or (
+                    (eigvals[ki, 1] - eigvals[ki, 0]) <= 1e-4 * eigvals[ki, 2]
+                ):
+                    fr_k, resolved_k, sym_k = _frame_from_tensor(q_k, d2_k, m_cov[ki])
+                    if not resolved_k or sym_k is not None:
+                        valid_kp[ki] = False
+                        continue
+                    vx[ki], vz[ki] = fr_k[0], fr_k[2]
+                else:
+                    vx_k, ok_x = _shot_disambiguate_axis(q_k, eigvecs[ki, :, 2], d2_k, rad)
+                    vz_k, ok_z = _shot_disambiguate_axis(q_k, eigvecs[ki, :, 0], d2_k, rad)
+                    if ok_x and ok_z:
+                        vx[ki], vz[ki] = vx_k, vz_k
+                    elif ok_x or ok_z:
+                        vy_k, ok_y = _shot_disambiguate_axis(q_k, eigvecs[ki, :, 1], d2_k, rad)
+                        if not ok_y:
+                            valid_kp[ki] = False
+                            continue
+                        if ok_x:
+                            vx[ki] = vx_k
+                            vz[ki] = np.cross(vx_k, vy_k)
+                        else:
+                            vz[ki] = vz_k
+                            vx[ki] = np.cross(vy_k, vz_k)
+                    else:
+                        valid_kp[ki] = False
+                        continue
+
+        if not valid_kp.any():
+            continue
+
+        vz_norm = np.linalg.norm(vz, axis=1)
+        valid_kp &= vz_norm > 1e-12
+        vz[valid_kp] /= vz_norm[valid_kp, None]
+        vx -= np.einsum("ij,ij->i", vx, vz)[:, None] * vz
+        vx_norm = np.linalg.norm(vx, axis=1)
+        valid_kp &= vx_norm > 1e-12
+        if not valid_kp.any():
+            continue
+        vx[valid_kp] /= vx_norm[valid_kp, None]
+        vy = np.cross(vz, vx)
+        vy_norm = np.linalg.norm(vy, axis=1)
+        valid_kp &= vy_norm > 1e-12
+        if not valid_kp.any():
+            continue
+        vy[valid_kp] /= vy_norm[valid_kp, None]
+        lrf = np.stack((vx, vy, vz), axis=1)  # (k_b, 3, 3), det == +1
+
+        use_e = valid_kp[slots]
+        if not use_e.any():
+            continue
+        s_v = slots[use_e]
+        nb_v = nbrs[use_e]
+        q_v = q_all[use_e]
+        d_v = d_all[use_e]
+
+        q_loc = np.einsum("eab,eb->ea", lrf[s_v], q_v)
+        # Sắp xếp lại trong hệ trục LRF nội tại -> cộng histogram bất biến từng bit dưới hoán vị đỉnh.
+        ord_lrf = np.lexsort((q_loc[:, 2], q_loc[:, 1], q_loc[:, 0], d_v, s_v))
+        s_v = s_v[ord_lrf]
+        nb_v = nb_v[ord_lrf]
+        q_loc = q_loc[ord_lrf]
+        d_v = d_v[ord_lrf]
+
+        u_r = d_v / (0.5 * rad) - 0.5
+        w_r1 = np.clip(u_r, 0.0, 1.0)
+        w_r0 = 1.0 - w_r1
+        taper_outer = np.clip((rad - d_v) / (0.25 * rad), 0.0, 1.0)
+
+        psi = np.arcsin(np.clip(q_loc[:, 2] / d_v, -1.0, 1.0))
+        u_e = psi / (0.5 * math.pi) + 0.5
+        w_e1 = np.clip(u_e, 0.0, 1.0)
+        w_e0 = 1.0 - w_e1
+
+        r_xy = np.hypot(q_loc[:, 0], q_loc[:, 1])
+        phi = np.arctan2(q_loc[:, 1], q_loc[:, 0])
+        u_a = ((phi + math.pi) / (2.0 * math.pi)) * 8.0 - 0.5
+        a_fl = np.floor(u_a)
+        f_a = u_a - a_fl
+        a0 = np.mod(a_fl.astype(np.int64), 8)
+        a1 = (a0 + 1) % 8
+        alpha_pole = np.clip(r_xy / max(1e-4 * rad, 1e-12), 0.0, 1.0)
+        w_az = np.broadcast_to(((1.0 - alpha_pole) * 0.125)[:, None], (len(d_v), 8)).copy()
+        row_e = np.arange(len(d_v))
+        w_az[row_e, a0] += alpha_pole * (1.0 - f_a)
+        w_az[row_e, a1] += alpha_pole * f_a
+
+        cos_t = np.clip(np.einsum("ij,ij->i", n_unit[nb_v], lrf[s_v, 2]), -1.0, 1.0)
+        u_c = 0.5 * (cos_t + 1.0) * 11.0 - 0.5
+        c_fl = np.floor(u_c)
+        f_c = u_c - c_fl
+        c_int = c_fl.astype(np.int64)
+        c0 = np.clip(c_int, 0, 10)
+        c1 = np.clip(c_int + 1, 0, 10)
+        wc0 = 1.0 - f_c
+        wc1 = f_c
+
+        w_re = (
+            taper_outer[:, None, None]
+            * np.stack((w_r0, w_r1), axis=1)[:, :, None]
+            * np.stack((w_e0, w_e1), axis=1)[:, None, :]
+        )
+        w_sp32 = (w_re[:, :, :, None] * w_az[:, None, None, :]).reshape(-1, 32)
+        sp_offsets = np.arange(32, dtype=np.int64)[None, :] * 11
+        base_slot = (s_v * 352)[:, None]
+
+        idx0 = (base_slot + sp_offsets + c0[:, None]).ravel()
+        idx1 = (base_slot + sp_offsets + c1[:, None]).ravel()
+        hist = (
+            np.bincount(idx0, weights=(w_sp32 * wc0[:, None]).ravel(), minlength=k_b * 352)
+            + np.bincount(idx1, weights=(w_sp32 * wc1[:, None]).ravel(), minlength=k_b * 352)
+        ).reshape(k_b, 352)
+
+        h_norm = np.linalg.norm(hist, axis=1)
+        good_h = valid_kp & (h_norm > 1e-12)
+        if not good_h.any():
+            continue
+        any_valid = True
+        out_slice = out[b_start:b_end]
+        out_slice[good_h, :352] = hist[good_h] / h_norm[good_h, None]
+        out_slice[good_h, 352:] = lrf[good_h].reshape(-1, 9)
+
+    if not any_valid:
+        raise AutoRegError("SHOT352: không có lân cận hợp lệ (>= 5 đỉnh, không suy biến) trong support_radius_mm")
+    return out
 
 
 def _shot_rows(xyz: np.ndarray, shot: np.ndarray) -> np.ndarray:
@@ -1074,23 +1539,136 @@ def _consensus_masks(src, dst, triples, gates, tolerance):
             yield from np.linalg.norm(err, axis=2) <= tolerance
 
 
+def _intrinsic_voxel_reps(pts_all: np.ndarray, ids: np.ndarray, step_mm: float) -> np.ndarray:
+    """Lọc tối đa 1 keypoint gốc mỗi ô ``step_mm`` trong hệ trục chính tắc nội tại (bất biến SE(3) và hoán vị)."""
+    if len(ids) <= 1 or step_mm <= 1e-9:
+        return ids
+    c, vt = _canonical_pca_frame(pts_all)
+    q_all = (pts_all - c) @ vt.T
+    q = q_all[ids]
+    lo = q_all.min(axis=0)
+    key = np.floor((q - lo) / float(step_mm) + 0.137921).astype(np.int64)
+    _, inv = np.unique(key, axis=0, return_inverse=True)
+    cell_center = lo + (key.astype(np.float64) + 0.5 - 0.137921) * float(step_mm)
+    d2 = np.sum((q - cell_center) ** 2, axis=1)
+    order = np.lexsort((q[:, 2], q[:, 1], q[:, 0], d2, inv))
+    inv_s = inv[order]
+    first_mask = np.empty(len(inv_s), dtype=bool)
+    first_mask[0] = True
+    first_mask[1:] = inv_s[1:] != inv_s[:-1]
+    return np.sort(ids[order[first_mask]])
+
+
+def _require_scanbody_positive_float(val: Any, name: str) -> float:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise AutoRegError(f"Scanbody {name}: expected positive finite real number")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AutoRegError(f"Scanbody {name}: expected positive finite real number") from exc
+    if not math.isfinite(out) or out <= 0.0:
+        raise AutoRegError(f"Scanbody {name}: expected positive finite real number")
+    return out
+
+
+def _coerce_shot_matrix(raw: Any, name: str) -> np.ndarray:
+    if isinstance(raw, (str, bytes, bytearray, Mapping, set, frozenset)):
+        raise AutoRegError(f"Scanbody {name}: expected numeric (N, 361) array")
+    obj = _materialize_iterators(raw)
+    if _contains_bool(obj):
+        raise AutoRegError(f"Scanbody {name}: boolean values are not allowed")
+    try:
+        arr = np.asarray(obj, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AutoRegError(f"Scanbody {name}: expected numeric (N, 361) array") from exc
+    if arr.ndim != 2 or arr.shape[1] != 361:
+        raise AutoRegError("SHOT352 requires 352 bins and a 3x3 frame per vertex")
+    return arr
+
+
 def _scanbody_seed(v, f, dst, features, cfg, gates):
     """A is the target surface, B the moving scanbody. Preserve original IDs."""
-    _, faces = reg._validate_mesh(dst, features.target_faces, "scanbody_target")
-    b, step = reg._scanbody_source_edges(v, f)
-    scores = reg._scanbody_target_scores(dst, faces)
-    a = np.flatnonzero(reg._scanbody_score_mask(scores))
-    bs, ts = np.asarray(features.source_shot, float), np.asarray(features.target_shot, float)
-    b = b[_shot_rows(v, bs)[b]]
-    a = a[_shot_rows(dst, ts)[a]]
+    try:
+        _, faces = reg._validate_mesh(dst, features.target_faces, "scanbody_target")
+        b_edges, step = reg._scanbody_source_edges(v, f)
+        scores = reg._scanbody_target_scores(dst, faces)
+    except (RegistrationError, TypeError, ValueError, OverflowError) as exc:
+        raise AutoRegError(str(exc)) from exc
+    desc_radius = _require_scanbody_positive_float(features.descriptor_radius, "descriptor_radius")
+    a_curv = np.flatnonzero(reg._scanbody_score_mask(scores))
+    box = _box_translation(v, dst)
+    if features.source_shot is None and features.target_shot is None:
+        dst_edges, _ = reg._scanbody_source_edges(dst, faces)
+        a_all = _intrinsic_voxel_reps(dst, np.unique(np.concatenate((a_curv, dst_edges))), step)
+        if len(a_all) < 3:
+            raise AutoRegError("Insufficient scanbody keypoints")
+        rad_mm = (
+            _require_scanbody_positive_float(features.support_radius_mm, "support_radius_mm")
+            if features.support_radius_mm is not None
+            else max(1.0, 6.0 * float(step))
+        )
+        dst_n = reg._compute_vertex_normals(dst, faces)
+        ts_kp = compute_shot352(dst, dst_n, support_radius_mm=rad_mm, keypoint_indices=a_all)
+        ok_a = np.isfinite(dst[a_all]).all(1) & np.isfinite(ts_kp).all(1)
+        a, ts_sub = a_all[ok_a], ts_kp[ok_a, :352]
+        if len(a) < 3:
+            raise AutoRegError("Insufficient scanbody keypoints")
+
+        # Hỗ trợ lưới nguồn đảo chiều tam giác (dual-winding giống _run_dual_winding_icp), không nuốt lỗi đối xứng.
+        first_err: Optional[AutoRegError] = None
+        for f_try in (f, f[:, ::-1]):
+            try:
+                src_curv = np.flatnonzero(reg._scanbody_score_mask(reg._scanbody_target_scores(v, f_try)))
+                b_all = _intrinsic_voxel_reps(v, np.unique(np.concatenate((b_edges, src_curv))), step)
+                if len(b_all) < 3:
+                    raise AutoRegError("Insufficient scanbody keypoints")
+                src_n = reg._compute_vertex_normals(v, f_try)
+                bs_kp = compute_shot352(v, src_n, support_radius_mm=rad_mm, keypoint_indices=b_all)
+                ok_b = np.isfinite(v[b_all]).all(1) & np.isfinite(bs_kp).all(1)
+                b, bs_sub = b_all[ok_b], bs_kp[ok_b, :352]
+                if len(b) < 3:
+                    raise AutoRegError("Insufficient scanbody keypoints")
+                pairs = _neighbors(bs_sub, ts_sub, desc_radius, 1, reciprocal=True)
+                n, sac = _scanbody_consensus(_apply(box, v[b[pairs[:, 0]]]), dst[a[pairs[:, 1]]], cfg, gates)
+                info = dict(
+                    source_keypoints=len(b),
+                    target_keypoints=len(a),
+                    voxel_mm=step,
+                    shot_support_radius_mm=rad_mm,
+                    intrinsic_shot352=True,
+                    reciprocal_pairs=len(pairs),
+                    sac_inliers=n,
+                )
+                return _compose_delta(sac, box), info
+            except AutoRegError as exc:
+                if "Ambiguous" in str(exc):
+                    raise
+                if first_err is None:
+                    first_err = exc
+            except RegistrationError as exc:
+                if first_err is None:
+                    first_err = AutoRegError(str(exc))
+        assert first_err is not None
+        raise first_err
+
+    if features.source_shot is None or features.target_shot is None:
+        raise AutoRegError("Supply both source_shot and target_shot or omit both for intrinsic SHOT352")
+    if features.support_radius_mm is not None:
+        _require_scanbody_positive_float(features.support_radius_mm, "support_radius_mm")
+    bs = _coerce_shot_matrix(features.source_shot, "source_shot")
+    ts = _coerce_shot_matrix(features.target_shot, "target_shot")
+    b = b_edges[_shot_rows(v, bs)[b_edges]]
+    a = a_curv[_shot_rows(dst, ts)[a_curv]]
     # Precomputed descriptors cannot be averaged. Keep one original ID per cell.
     _, unique = np.unique(np.floor(dst[a] / step), axis=0, return_index=True)
     a = a[unique]
     info = dict(source_keypoints=len(b), target_keypoints=len(a), voxel_mm=step)
     if min(len(a), len(b)) < 3:
         raise AutoRegError("Insufficient scanbody keypoints")
-    pairs = _neighbors(bs[b, :352], ts[a, :352], features.descriptor_radius, 1, reciprocal=True)
-    box = _box_translation(v, dst)
+    try:
+        pairs = _neighbors(bs[b, :352], ts[a, :352], desc_radius, 1, reciprocal=True)
+    except RegistrationError as exc:
+        raise AutoRegError(str(exc)) from exc
     n, sac = _scanbody_consensus(_apply(box, v[b[pairs[:, 0]]]), dst[a[pairs[:, 1]]], cfg, gates)
     info.update(reciprocal_pairs=len(pairs), sac_inliers=n)
     return _compose_delta(sac, box), info

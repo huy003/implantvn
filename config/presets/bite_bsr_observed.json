@@ -1,0 +1,55 @@
+{
+  "preset_source": "bsr_observed",
+  "requires_doctor_confirmation": true,
+  "bsr_observations": {
+    "buccal_bite": {
+      "source": "R-09 / R-12 / R-13 / R-19: BlueSkyPlan.exe!0x140a135b0, 0x140a14b80, 0x140a1d9e0, 0x140a12e30; BlueSkyLauncher.exe!0x1403c00a0, 0x1402e6090; Splint.exe!0x140819980, 0x14081cda0",
+      "icp_class": "CPlanePlaneICP",
+      "single_bite_required_meshes": 3,
+      "dual_bite_required_meshes": 4,
+      "arch_decimate_max_elements": 500000,
+      "dual_scan_decimate_max_elements": 250000,
+      "initial_correspondence_field_mm": 0.2,
+      "max_icp_iterations": 200
+    },
+    "scanbody": {
+      "source": "R-12 / R-17 / R_B_verification: BSPWorker.exe!0x140047b00, 0x140048c30, 0x140049100, 0x140049700, 0x14004a140, 0x14004e690, 0x14004aa40; BlueSkyPlan.exe!0x1409399e0",
+      "source_dihedral_min_deg": 40.0,
+      "target_curvature_score_min": 0.6,
+      "target_curvature_score_max": 0.95,
+      "voxel_grid_edge_factor": 0.6,
+      "shot_support_radius_mm": 1.0,
+      "shot_min_neighbors": 5,
+      "sac_max_iterations": 125000,
+      "sac_samples": 3,
+      "sac_k_correspondences": 15,
+      "sac_edge_similarity": 0.85,
+      "sac_inlier_threshold_mm": 0.6,
+      "sac_min_inlier_fraction": 0.6,
+      "icp_max_iterations": 150,
+      "icp_max_correspondence_mm": 0.2,
+      "perturbation_starts": 13
+    }
+  },
+  "ivn_parameters": {
+    "source": "K13 / V2-06 / V2-36 / V2-70 synthetic benchmarks and ESTIMATED draft preview gates. Unvalidated for clinical use; requires clinician confirmation.",
+    "bite_config": {
+      "max_upper_residual_mm": 0.35,
+      "max_lower_residual_mm": 0.35,
+      "max_upper_p95_residual_mm": 0.65,
+      "max_lower_p95_residual_mm": 0.65,
+      "min_overlap_ratio_upper": 0.12,
+      "min_overlap_ratio_lower": 0.12,
+      "inlier_distance_mm": 0.8,
+      "max_scale_deviation": 0.03,
+      "max_interpenetration_mm": 0.5,
+      "min_unit_extent_mm": 15.0,
+      "max_unit_extent_mm": 200.0
+    },
+    "scanbody": {
+      "descriptor_radius": 0.65,
+      "support_radius_min_mm": 1.0,
+      "support_radius_edge_factor": 3.6
+    }
+  }
+}

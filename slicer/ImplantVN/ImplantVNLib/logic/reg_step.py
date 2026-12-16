@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,6 +101,160 @@ def load_registration_preset(path: Optional[Path] = None, approved: Any = None) 
     )
 
 
+@dataclass(frozen=True)
+class BitePreset:
+    """Preset quan sát BSR cho khớp cắn (BuccalBite) và Scanbody (SHOT352) ở Bước 4."""
+
+    bite_config: bite.BiteConfig
+    bsr_observations: dict
+    scanbody_descriptor_radius: float
+    scanbody_support_radius_min_mm: float
+    scanbody_support_radius_edge_factor: float
+    preset_source: str
+    requires_doctor_confirmation: bool = True
+
+
+_REQUIRED_BSR_BUCCAL_KEYS = {
+    "source": str,
+    "icp_class": str,
+    "single_bite_required_meshes": int,
+    "dual_bite_required_meshes": int,
+    "arch_decimate_max_elements": int,
+    "dual_scan_decimate_max_elements": int,
+    "initial_correspondence_field_mm": float,
+    "max_icp_iterations": int,
+}
+_REQUIRED_BSR_SCANBODY_KEYS = {
+    "source": str,
+    "source_dihedral_min_deg": float,
+    "target_curvature_score_min": float,
+    "target_curvature_score_max": float,
+    "voxel_grid_edge_factor": float,
+    "shot_support_radius_mm": float,
+    "shot_min_neighbors": int,
+    "sac_max_iterations": int,
+    "sac_samples": int,
+    "sac_k_correspondences": int,
+    "sac_edge_similarity": float,
+    "sac_inlier_threshold_mm": float,
+    "sac_min_inlier_fraction": float,
+    "icp_max_iterations": int,
+    "icp_max_correspondence_mm": float,
+    "perturbation_starts": int,
+}
+
+
+def _strict_json_dict(text: str, label: str) -> dict:
+    def _no_dup(pairs: list[tuple[str, Any]]) -> dict:
+        out: dict = {}
+        for k, val in pairs:
+            if k in out:
+                raise reg.RegistrationError(f"{label}: khóa JSON bị trùng ({k!r})")
+            out[k] = val
+        return out
+
+    def _no_const(tok: str) -> Any:
+        raise reg.RegistrationError(f"{label}: hằng số JSON không hữu hạn ({tok})")
+
+    try:
+        data = json.loads(text, object_pairs_hook=_no_dup, parse_constant=_no_const)
+    except json.JSONDecodeError as exc:
+        raise reg.RegistrationError(f"{label}: JSON không hợp lệ ({exc})") from exc
+    if not isinstance(data, dict):
+        raise reg.RegistrationError(f"{label}: gốc JSON phải là object")
+    return data
+
+
+def _positive_finite_float(val: Any, label: str) -> float:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise reg.RegistrationError(f"{label}: cần số thực dương hữu hạn")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise reg.RegistrationError(f"{label}: cần số thực dương hữu hạn") from exc
+    if not math.isfinite(out) or out <= 0.0:
+        raise reg.RegistrationError(f"{label}: cần số thực dương hữu hạn")
+    return out
+
+
+def _validate_observed_block(block: Any, spec: dict[str, type], label: str) -> dict:
+    if not isinstance(block, dict) or set(block.keys()) != set(spec.keys()):
+        raise reg.RegistrationError(f"{label}: thiếu hoặc thừa trường quan sát BSR")
+    checked: dict = {}
+    for key, expected in spec.items():
+        val = block[key]
+        if isinstance(val, (bool, np.bool_)):
+            raise reg.RegistrationError(f"{label}.{key}: không chấp nhận bool")
+        if expected is str:
+            if not isinstance(val, str) or not val.strip():
+                raise reg.RegistrationError(f"{label}.{key}: cần chuỗi nguồn BSR khác rỗng")
+            checked[key] = val.strip()
+        elif expected is int:
+            if not isinstance(val, int) or val <= 0:
+                raise reg.RegistrationError(f"{label}.{key}: cần số nguyên dương")
+            checked[key] = int(val)
+        else:
+            checked[key] = _positive_finite_float(val, f"{label}.{key}")
+    return checked
+
+
+def load_bite_preset(path: Optional[Path] = None) -> BitePreset:
+    """Nạp và kiểm tra fail-closed ``config/presets/bite_bsr_observed.json``."""
+    if path is None:
+        path = _find_repo_root() / "config" / "presets" / "bite_bsr_observed.json"
+    if not path.is_file():
+        raise reg.RegistrationError(f"Không tìm thấy preset bite_bsr_observed: {path}")
+    data = _strict_json_dict(path.read_text(encoding="utf-8"), "bite_bsr_observed")
+    if set(data.keys()) != {"preset_source", "requires_doctor_confirmation", "bsr_observations", "ivn_parameters"}:
+        raise reg.RegistrationError("Preset khớp cắn thiếu hoặc thừa trường cấp gốc")
+    if data.get("preset_source") != "bsr_observed" or data.get("requires_doctor_confirmation") is not True:
+        raise reg.RegistrationError("Preset khớp cắn thiếu nhãn bsr_observed hoặc requires_doctor_confirmation=true")
+
+    obs = data.get("bsr_observations")
+    if not isinstance(obs, dict) or set(obs.keys()) != {"buccal_bite", "scanbody"}:
+        raise reg.RegistrationError("Preset khớp cắn thiếu mục bsr_observations.{buccal_bite, scanbody}")
+    obs_checked = {
+        "buccal_bite": _validate_observed_block(obs["buccal_bite"], _REQUIRED_BSR_BUCCAL_KEYS, "buccal_bite"),
+        "scanbody": _validate_observed_block(obs["scanbody"], _REQUIRED_BSR_SCANBODY_KEYS, "scanbody"),
+    }
+
+    ivn = data.get("ivn_parameters")
+    if not isinstance(ivn, dict) or set(ivn.keys()) != {"source", "bite_config", "scanbody"}:
+        raise reg.RegistrationError("Preset khớp cắn thiếu mục ivn_parameters.{source, bite_config, scanbody}")
+    if not isinstance(ivn["source"], str) or not ivn["source"].strip():
+        raise reg.RegistrationError("Preset khớp cắn thiếu nguồn ivn_parameters.source")
+
+    raw_bite = ivn["bite_config"]
+    expected_bite_fields = set(bite.BiteConfig.__dataclass_fields__.keys())
+    if not isinstance(raw_bite, dict) or set(raw_bite.keys()) != expected_bite_fields:
+        raise reg.RegistrationError("Preset khớp cắn thiếu hoặc thừa trường BiteConfig")
+    try:
+        bite_cfg = bite.BiteConfig(**raw_bite)
+        bite._validate_config(bite_cfg)
+    except (bite.BiteError, TypeError, ValueError, OverflowError) as exc:
+        raise reg.RegistrationError(f"BiteConfig không hợp lệ: {exc}") from exc
+
+    raw_sb = ivn["scanbody"]
+    req_sb = {"descriptor_radius", "support_radius_min_mm", "support_radius_edge_factor"}
+    if not isinstance(raw_sb, dict) or set(raw_sb.keys()) != req_sb:
+        raise reg.RegistrationError("Preset scanbody thiếu hoặc thừa trường")
+    sb_vals: dict[str, float] = {}
+    for k in req_sb:
+        sb_vals[k] = _positive_finite_float(raw_sb[k], f"ivn_parameters.scanbody.{k}")
+    if sb_vals["descriptor_radius"] > math.sqrt(2.0):
+        raise reg.RegistrationError("descriptor_radius vượt giới hạn chuẩn hóa L2 sqrt(2)")
+
+    return BitePreset(
+        bite_config=bite_cfg,
+        bsr_observations=obs_checked,
+        scanbody_descriptor_radius=sb_vals["descriptor_radius"],
+        scanbody_support_radius_min_mm=sb_vals["support_radius_min_mm"],
+        scanbody_support_radius_edge_factor=sb_vals["support_radius_edge_factor"],
+        preset_source="bsr_observed",
+        requires_doctor_confirmation=True,
+    )
+
+
 def _pairs(ios: Any, cbct: Any, *, minimum: int, name: str) -> Mesh:
     source = reg._validate_points(ios, f"{name} IOS", min_count=minimum)
     target = reg._validate_points(cbct, f"{name} CBCT", min_count=minimum)
@@ -174,6 +329,11 @@ class BiteScanQC:
     lower_rms_mm: Optional[float] = None
     scanbody_rms_mm: Optional[float] = None
     requires_doctor_confirmation: bool = True
+    antagonist_transform_lps: Optional[np.ndarray] = None
+    bite_transform_lps: Optional[np.ndarray] = None
+    scanbody_transform_lps: Optional[np.ndarray] = None
+    preset_source: str = "bsr_observed"
+    review_status: str = reg_auto.REVIEW_STATUS
 
     @property
     def status(self) -> str:
@@ -182,6 +342,193 @@ class BiteScanQC:
         if self.reason or any(v is None or not np.isfinite(v) or v < 0 for v in measurements):
             return "BLOCKED"
         return reg_auto.STATUS_ESTIMATED
+
+
+def _polydata_to_ras_mesh(poly: Any, role: str) -> Mesh:
+    """Trích mảng ``(vertices_ras_f64, faces_i64)`` từ ``vtkPolyData`` qua ``vtkTriangleFilter``."""
+    if poly is None or not hasattr(poly, "GetNumberOfPoints") or int(poly.GetNumberOfPoints()) == 0:
+        raise reg.RegistrationError(f"{role}: lưới MRML rỗng (không có đỉnh)")
+    try:
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+        from vtkmodules.vtkFiltersCore import vtkTriangleFilter
+    except Exception as exc:  # noqa: BLE001
+        raise reg.RegistrationError(f"{role}: cần runtime VTK/Slicer để đọc vtkPolyData ({exc})") from exc
+
+    tri_filter = vtkTriangleFilter()
+    tri_filter.SetInputData(poly)
+    tri_filter.PassLinesOff()
+    tri_filter.PassVertsOff()
+    tri_filter.Update()
+    mesh = tri_filter.GetOutput()
+    if mesh is None or int(mesh.GetNumberOfPolys()) == 0:
+        raise reg.RegistrationError(f"{role}: lưới MRML không có mặt tam giác")
+    pts_obj = mesh.GetPoints()
+    if pts_obj is None or pts_obj.GetData() is None:
+        raise reg.RegistrationError(f"{role}: thiếu mảng tọa độ đỉnh")
+    v_ras = np.ascontiguousarray(vtk_to_numpy(pts_obj.GetData()), dtype=np.float64)
+    if v_ras.ndim != 2 or v_ras.shape[1] != 3 or not np.all(np.isfinite(v_ras)):
+        raise reg.RegistrationError(f"{role}: đỉnh MRML sai kích thước hoặc chứa NaN/Inf")
+    n_polys = int(mesh.GetNumberOfPolys())
+    conn = vtk_to_numpy(mesh.GetPolys().GetConnectivityArray())
+    if conn is None or conn.size != n_polys * 3:
+        raise reg.RegistrationError(f"{role}: kết nối tam giác MRML không hợp lệ")
+    faces = np.ascontiguousarray(conn, dtype=np.int64).reshape(n_polys, 3)
+    return v_ras, faces
+
+
+def extract_mrml_mesh_lps(model_node: Any, *, role: str = "Lưới MRML") -> Mesh:
+    """Đọc ``vtkMRMLModelNode`` ngoài bundle (Slicer RAS -> ``CBCT_LPS`` qua ``ivn.frames``), fail-closed."""
+    if model_node is None:
+        raise reg.RegistrationError(f"{role}: chưa chọn node lưới MRML")
+    if hasattr(model_node, "GetAttribute") and model_node.GetAttribute("ImplantVN.BitePreview") == "1":
+        raise reg.RegistrationError(f"{role}: không được chọn lại node xem trước nháp")
+    if hasattr(model_node, "GetParentTransformNode") and model_node.GetParentTransformNode() is not None:
+        raise reg.RegistrationError(f"{role}: node MRML đang có transform cha; hãy Harden hoặc dùng lưới gốc")
+    poly = model_node.GetPolyData() if hasattr(model_node, "GetPolyData") else None
+    v_ras, faces = _polydata_to_ras_mesh(poly, role)
+    v_lps = np.ascontiguousarray(frames.ras_to_lps_points(v_ras), dtype=np.float64)
+    return reg._validate_mesh(v_lps, faces, role)
+
+
+def external_bite_scan_qc(
+    bundle: Any,
+    primary: int,
+    *,
+    reference_mesh: Optional[Mesh],
+    bite_mesh: Optional[Mesh] = None,
+    scanbody: bool,
+    pose: Optional[np.ndarray],
+    preset: RegistrationPreset,
+    bite_preset: Optional[BitePreset] = None,
+    reference_name: str = "external_reference",
+    bite_name: str = "external_bite",
+) -> BiteScanQC:
+    """Khớp nháp ``ESTIMATED / draft_ai`` với lưới MRML ngoài ca (Bite 2 hàm hoặc Scanbody SHOT352 nội tại).
+
+    Không bao giờ sửa ``ReviewGraph`` hay tự duyệt. Mọi ma trận đầu ra đều ở ``CBCT_LPS`` và qua ``assert_rigid``.
+    """
+    meshes_list = getattr(bundle, "meshes", None)
+    if meshes_list is None or primary < 0 or primary >= len(meshes_list):
+        return BiteScanQC("thiếu lưới IOS hàm chính")
+    if preset is None:
+        return BiteScanQC("thiếu preset đăng ký")
+    if pose is None:
+        return BiteScanQC("thiếu tư thế IOS → CBCT")
+    if reference_mesh is None:
+        return BiteScanQC("thiếu bite/SHOT · chưa chọn node MRML đối kháng / Scanbody")
+    if not scanbody and bite_mesh is None:
+        return BiteScanQC("thiếu bite/SHOT · chưa chọn node MRML lưới cắn")
+
+    try:
+        bp = load_bite_preset() if bite_preset is None else bite_preset
+        if (
+            not isinstance(bp, BitePreset)
+            or bp.preset_source != "bsr_observed"
+            or bp.requires_doctor_confirmation is not True
+        ):
+            raise reg.RegistrationError("Preset khớp cắn không hợp lệ")
+        bite._validate_config(bp.bite_config)
+
+        t_primary = _checked_pose(pose)
+        prim_obj = meshes_list[primary]
+        prim_name = str(getattr(prim_obj, "name", "primary"))
+        prim_v, prim_f = reg._validate_mesh(prim_obj.vertices_lps, prim_obj.faces, "primary_ios")
+        ref_v, ref_f = reg._validate_mesh(*reference_mesh, "external_reference")
+        if reference_name == prim_name:
+            return BiteScanQC("thiếu bite/SHOT · trùng tên lưới đối chứng", preset_source=bp.preset_source)
+
+        if scanbody:
+            _, step_b = reg._scanbody_source_edges(ref_v, ref_f)
+            mean_edge = float(step_b) / float(np.float32(0.6))
+            support_rad = max(
+                float(bp.scanbody_support_radius_min_mm),
+                float(bp.scanbody_support_radius_edge_factor) * mean_edge,
+            )
+            features = reg_auto.ScanbodyFeatures(
+                target_faces=prim_f,
+                source_shot=None,
+                target_shot=None,
+                descriptor_radius=float(bp.scanbody_descriptor_radius),
+                support_radius_mm=support_rad,
+            )
+            target_pts = frames.apply(t_primary, prim_v)
+            target_nrm = reg._compute_vertex_normals(target_pts, prim_f)
+            proposal = reg_auto.propose_ios_to_cbct(
+                ref_v,
+                ref_f,
+                target_pts,
+                target_nrm,
+                scanbody=features,
+                config=reg_auto.AutoRegConfig(**preset.auto["config"]),
+                gates=preset.registration,
+                stability=preset.stability,
+            )
+            if (
+                proposal.status != reg_auto.STATUS_ESTIMATED
+                or proposal.method != "scanbody"
+                or proposal.transform_ios_to_cbct is None
+            ):
+                return BiteScanQC(
+                    ", ".join(proposal.reasons) or "không khớp được scanbody",
+                    preset_source=bp.preset_source,
+                )
+            t_sb = _checked_pose(proposal.transform_ios_to_cbct)
+            return BiteScanQC(
+                scanbody_rms_mm=proposal.metrics.get("surface_rms_mm"),
+                scanbody_transform_lps=t_sb,
+                preset_source=bp.preset_source,
+            )
+
+        assert bite_mesh is not None
+        bt_v, bt_f = reg._validate_mesh(*bite_mesh, "external_bite")
+        if len({prim_name, reference_name, bite_name}) != 3:
+            return BiteScanQC("thiếu bite/SHOT · chọn các lưới riêng biệt", preset_source=bp.preset_source)
+
+        pathway = getattr(bundle, "pathway", None)
+        if pathway == "maxilla":
+            res = bite.align_bite(
+                prim_v, prim_f, ref_v, ref_f, bt_v, bt_f,
+                T_upper_to_cbct=t_primary,
+                config=bp.bite_config,
+            )
+            if not res.passed:
+                return BiteScanQC(
+                    ", ".join(res.reasons) or "QC khớp cắn không đạt",
+                    preset_source=bp.preset_source,
+                )
+            t_ant = _checked_pose(res.T_lower_to_cbct)
+            t_bite = _checked_pose(res.T_bite_to_cbct)
+        elif pathway == "mandible":
+            # Khớp tương đối trong hệ IOS_UPPER (T_upper = I_4), sau đó chuyển cứng sang CBCT_LPS qua T_lower_to_cbct.
+            res = bite.align_bite(
+                ref_v, ref_f, prim_v, prim_f, bt_v, bt_f,
+                T_upper_to_cbct=None,
+                config=bp.bite_config,
+            )
+            if not res.passed:
+                return BiteScanQC(
+                    ", ".join(res.reasons) or "QC khớp cắn không đạt",
+                    preset_source=bp.preset_source,
+                )
+            t_lower_in_upper = _checked_pose(res.T_lower_to_cbct)
+            t_bite_in_upper = _checked_pose(res.T_bite_to_cbct)
+            t_ant = _checked_pose(t_primary @ frames.inverse_rigid(t_lower_in_upper))
+            t_bite = _checked_pose(t_ant @ t_bite_in_upper)
+        else:
+            return BiteScanQC("không xác định được hàm", preset_source=bp.preset_source)
+
+        return BiteScanQC(
+            upper_rms_mm=res.upper_residual_mm,
+            lower_rms_mm=res.lower_residual_mm,
+            antagonist_transform_lps=t_ant,
+            bite_transform_lps=t_bite,
+            preset_source=bp.preset_source,
+        )
+    except (
+        bite.BiteError, reg.RegistrationError, frames.FrameError, ValueError, TypeError,
+        KeyError, OverflowError, np.linalg.LinAlgError,
+    ) as exc:
+        return BiteScanQC(f"Dữ liệu bite/SHOT không hợp lệ · {exc}")
 
 
 def bite_scan_qc(bundle: Any, primary: int, reference: int, bite_index: int, *,

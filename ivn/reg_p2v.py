@@ -29,13 +29,21 @@ _MAX_SEED_SCALE_DEVIATION = 0.025
 _MAX_SEED_EDGE_DEVIATION = 0.03
 # A square six-equation fit can interpolate every sample even at a wrong pose.
 MIN_IOS_POINTS = 7
-# V2-66 P1-1: observability is judged on a Gaussian-smoothed copy of the CBCT
-# so voxel staircase noise on a sphere or cylinder cannot fake rotation
-# constraints. The rotation block of J is scaled by the RMS lever arm so the
-# singular-value ratio is dimensionless. Calibrated on voxelized Gaussian
-# (sigma=1 voxel) probes: asymmetric solids >= 0.2, discretized cylinder
-# <= 0.03, discretized sphere <= 0.01. A numerical screen, not a clinical limit.
+# V2-66 P1-1, V2-70 & AUDIT-V270 P1-1/P2-2: observability is judged on a physically isotropic,
+# spacing-adaptive Gaussian-smoothed copy of the CBCT. The coarsest grid axis s_max receives
+# sigma_vox(s_max) = clip(2.0 / s_max, 2.3, 3.0) voxels (keeping >= 2.3 voxels at 1.0..1.2 mm to
+# suppress capped-cylinder rim staircase aliasing well below _OBS_MIN_SV_RATIO, and 3.0 voxels up
+# to 0.67 mm while preserving narrow 3-tooth interproximal grooves at 1.0 mm). Setting every axis
+# to the same physical width sigma_phys_mm = sigma_vox(s_max) * s_max eliminates artificial triaxial
+# gradient tilt on 3-axis anisotropic spheres (0.2 x 0.6 x 1.2 mm), and truncate = 8.5 puts the
+# outer kernel tap exp(-0.5 * 8.5^2) = 2.05e-16 below float64 epsilon (zero tap-jump drift under SE(3)).
+# The rotation block of J is scaled by the RMS lever arm so the singular-value ratio is
+# dimensionless. A numerical screen, not a clinical limit.
+_OBS_SMOOTH_SIGMA_MM = 2.0
+_OBS_SMOOTH_SIGMA_VOX_MIN = 2.3
 _OBS_SMOOTH_SIGMA_VOX = 3.0
+_OBS_SMOOTH_SIGMA_VOX_MAX = 16.0
+_OBS_SMOOTH_TRUNCATE = 8.5
 _OBS_MIN_SV_RATIO = 0.08
 
 
@@ -239,8 +247,22 @@ class _DistanceField:
         valid = ((ijk >= 1) & (ijk <= self.shape - 2)).all(axis=1)
         q = ijk[valid]
 
-        smooth = gaussian_filter(np.asarray(self.data, dtype=np.float64),
-                                 _OBS_SMOOTH_SIGMA_VOX, mode="nearest")
+        axis_spacing_mm = np.linalg.norm(self.linear, axis=0)
+        s_max = float(np.max(axis_spacing_mm))
+        vox_at_smax = float(np.clip(
+            _OBS_SMOOTH_SIGMA_MM / s_max,
+            _OBS_SMOOTH_SIGMA_VOX_MIN,
+            _OBS_SMOOTH_SIGMA_VOX,
+        ))
+        sigma_phys_mm = vox_at_smax * s_max
+        sigma_ijk = np.minimum(sigma_phys_mm / axis_spacing_mm, _OBS_SMOOTH_SIGMA_VOX_MAX)
+        sigma_kji = tuple(float(s) for s in sigma_ijk[::-1])
+        smooth = gaussian_filter(
+            np.asarray(self.data, dtype=np.float64),
+            sigma_kji,
+            mode="nearest",
+            truncate=_OBS_SMOOTH_TRUNCATE,
+        )
 
         def sample(x):
             return map_coordinates(smooth, x.T[::-1], order=1, output=np.float64)
