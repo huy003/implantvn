@@ -363,8 +363,23 @@ def test_p1_02_connector_neck_between_stations_and_twisted_hyperboloid_fail() ->
         n_stations=2,  # nominal stations at x=4, x=8 miss exact waist x=6!
     )
     assert res_tw.min_area_mm2 < 10.0
-    assert res_tw.bottleneck_station_fraction == pytest.approx(0.5, abs=1e-3)
+    assert res_tw.min_section_modulus_mm3 < 0.5051  # R2 golden-section catches tighter true Z min at x~6.085!
+    assert 0.49 <= res_tw.bottleneck_station_fraction <= 0.52
     assert res_tw.overall_status == "FAIL"
+    # When area is the binding ratio (req_z=0.5), exact waist lands at x=6.0 (frac=0.5).
+    res_tw_a = evaluate_bridge_connector_and_pontic_qc(
+        bv_tw,
+        bf_tw,
+        span_start_lps=(0.0, 0.0, 0.0),
+        span_end_lps=(12.0, 0.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=10.0,
+        min_section_modulus_mm3=0.5,
+        min_occluso_gingival_height_mm=2.0,
+        n_stations=2,
+    )
+    assert res_tw_a.bottleneck_station_fraction == pytest.approx(0.5, abs=1e-3)
+    assert res_tw_a.overall_status == "FAIL"
 
 
 def test_p1_03_disconnected_solids_rejected_even_when_all_stations_hit() -> None:
@@ -963,3 +978,365 @@ def test_v2_103_real_cases_and_review_graph_immutability(case_key: str, occlusal
     json.dumps(s_summ, allow_nan=False)
 
     assert _graph_snapshot(gate) == before
+
+
+# ===========================================================================
+# 5. AUDIT-V2103 R2 Closures (P1-1, P1-2, P1-3, P2-1, P2-2)
+# ===========================================================================
+
+
+def test_r2_p1_1_dense_4000_ring_mesh_sharp_neck_and_concave_pinch_caught() -> None:
+    """AUDIT-V2103 P1-1: 4000 dense rings on x in [6,12] + sharp neck at x=3.0 (A=4, Z=4/3, h=2) -> FAIL (<2s)."""
+    import time
+
+    sq_full = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)]
+    sq_half = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    secs: List[Tuple[float, List[Tuple[float, float]]]] = [
+        (0.0, sq_full),
+        (2.8, sq_full),
+        (3.0, sq_half),
+        (3.2, sq_full),
+    ]
+    for xv in np.linspace(6.0, 12.0, 4000):
+        secs.append((float(xv), sq_full))
+    bv, bf = _loft_sections_x(secs)
+
+    t0 = time.perf_counter()
+    res = evaluate_bridge_connector_and_pontic_qc(
+        bv,
+        bf,
+        span_start_lps=(0.0, 0.0, 0.0),
+        span_end_lps=(12.0, 0.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=10.0,
+        min_section_modulus_mm3=8.0,
+        min_occluso_gingival_height_mm=3.0,
+        n_stations=21,
+    )
+    elapsed = time.perf_counter() - t0
+    assert res.min_area_mm2 == pytest.approx(4.0, abs=1e-9)
+    assert res.min_section_modulus_mm3 == pytest.approx(4.0 / 3.0, abs=1e-9)
+    assert res.min_occluso_gingival_height_mm == pytest.approx(2.0, abs=1e-9)
+    assert res.bottleneck_station_fraction == pytest.approx(0.25, abs=1e-9)
+    assert res.overall_status == "FAIL"
+    assert elapsed < 5.0
+
+    # Adversarial variant: constant-bbox mid-edge concave star pinch at x=3.0 on 1000-ring dense mesh!
+    # Outer corners stay at (+-2, +-2) (bbox h=4, w=4 constant!), while mid-edges pinch to +-0.2 -> exact A = 1.6!
+    oct_full = [
+        (-2.0, -2.0), (0.0, -2.0), (2.0, -2.0), (2.0, 0.0),
+        (2.0, 2.0), (0.0, 2.0), (-2.0, 2.0), (-2.0, 0.0),
+    ]
+    oct_pinch = [
+        (-2.0, -2.0), (0.0, -0.2), (2.0, -2.0), (0.2, 0.0),
+        (2.0, 2.0), (0.0, 0.2), (-2.0, 2.0), (-0.2, 0.0),
+    ]
+    secs_p: List[Tuple[float, List[Tuple[float, float]]]] = [
+        (0.0, oct_full),
+        (2.9, oct_full),
+        (3.0, oct_pinch),
+        (3.1, oct_full),
+    ]
+    for xv in np.linspace(6.0, 12.0, 1000):
+        secs_p.append((float(xv), oct_full))
+    bv_p, bf_p = _loft_sections_x(secs_p)
+    res_p = evaluate_bridge_connector_and_pontic_qc(
+        bv_p,
+        bf_p,
+        span_start_lps=(0.0, 0.0, 0.0),
+        span_end_lps=(12.0, 0.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=10.0,
+        min_section_modulus_mm3=4.0,
+        min_occluso_gingival_height_mm=3.0,
+        n_stations=21,
+    )
+    assert res_p.min_area_mm2 == pytest.approx(1.6, abs=1e-9)
+    assert res_p.overall_status == "FAIL"
+
+    # Smooth curved 600-ring passing bridge MUST NOT falsely fail or raise BridgeError!
+    secs_sm: List[Tuple[float, List[Tuple[float, float]]]] = []
+    for xv in np.linspace(0.0, 12.0, 600):
+        r = 2.0 + 0.15 * math.sin(math.pi * float(xv) / 12.0)
+        secs_sm.append((float(xv), [(-r, -r), (r, -r), (r, r), (-r, r)]))
+    bv_sm, bf_sm = _loft_sections_x(secs_sm)
+    res_sm = evaluate_bridge_connector_and_pontic_qc(
+        bv_sm,
+        bf_sm,
+        span_start_lps=(0.0, 0.0, 0.0),
+        span_end_lps=(12.0, 0.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=14.0,
+        min_section_modulus_mm3=9.0,
+        min_occluso_gingival_height_mm=3.8,
+        n_stations=21,
+    )
+    assert res_sm.overall_status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("hy", "hz", "th0", "th1", "req_h", "expected_h"),
+    [
+        (1.0, 3.0, -0.30, 0.40, 1.9011, 1.881096),
+        (0.8, 4.0, -0.30, 0.38, 1.5297, 1.509615),
+    ],
+)
+def test_r2_p1_2_convex_twisted_beam_height_kinks_exact_fail_and_se3_invariant(
+    hy: float,
+    hz: float,
+    th0: float,
+    th1: float,
+    req_h: float,
+    expected_h: float,
+) -> None:
+    """AUDIT-V2103 P1-2: Convex twisted beams with interior piecewise-linear h(x) kinks y_i(x)=y_j(x)."""
+    rect = [(-hy, -hz), (hy, -hz), (hy, hz), (-hy, hz)]
+    p0 = [(y * math.cos(th0) - z * math.sin(th0), y * math.sin(th0) + z * math.cos(th0)) for y, z in rect]
+    p1 = [(y * math.cos(th1) - z * math.sin(th1), y * math.sin(th1) + z * math.cos(th1)) for y, z in rect]
+    bv, bf = _loft_sections_x([(0.0, p0), (12.0, p1)])
+
+    res = evaluate_bridge_connector_and_pontic_qc(
+        bv,
+        bf,
+        span_start_lps=(0.0, 0.0, 0.0),
+        span_end_lps=(12.0, 0.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=0.1,
+        min_section_modulus_mm3=0.01,
+        min_occluso_gingival_height_mm=req_h,
+        n_stations=21,
+    )
+    assert res.min_occluso_gingival_height_mm == pytest.approx(expected_h, abs=1e-4)
+    assert res.occluso_gingival_height_ok is False
+    assert res.overall_status == "FAIL"
+    assert "occluso_gingival_height_below_min" in res.violations
+
+    # Verify exact SE(3) 1000 mm invariance on the height kink!
+    rot = np.array([[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    trans = np.array([700.0, -800.0, 500.0], dtype=np.float64)
+    res_se3 = evaluate_bridge_connector_and_pontic_qc(
+        bv @ rot.T + trans,
+        bf,
+        span_start_lps=trans,
+        span_end_lps=rot @ np.array([12.0, 0.0, 0.0]) + trans,
+        occlusal_axis_lps=rot @ np.array([0.0, 1.0, 0.0]),
+        min_connector_area_mm2=0.1,
+        min_section_modulus_mm3=0.01,
+        min_occluso_gingival_height_mm=req_h,
+        n_stations=21,
+    )
+    assert res_se3.min_occluso_gingival_height_mm == pytest.approx(res.min_occluso_gingival_height_mm, abs=1e-9)
+    assert res_se3.overall_status == "FAIL"
+
+
+@pytest.mark.parametrize(
+    ("bad_id", "secret_tokens"),
+    [
+        ("123:456:7890", ("7890", "123:456:7890")),
+        ("123 456 7890", ("7890", "123 456 7890")),
+        ("123:456:789", ("789", "123:456:789")),
+        ("1,2,3,4,5,6,7,8,9", ("1,2,3,4,5,6,7,8,9",)),
+        ("mật độ xương", ("mật", "xương")),
+        ("Mật_Độ_Xương_850", ("850", "Xương")),
+        ("matdoxuong", ("matdoxuong",)),
+        ("ty_trong_xuong", ("ty_trong_xuong",)),
+        ("tên_BN", ("tên_BN",)),
+        ("SoBenhAn_99", ("SoBenhAn_99", "99")),
+        ("so_ho_so_12", ("so_ho_so_12",)),
+        ("Số điện thoại", ("Số", "thoại")),
+        ("BHYT_12345", ("BHYT_12345", "12345")),
+        ("SITE-1980-05-12", ("1980-05-12", "1980")),
+        ("12.05.1980", ("12.05.1980", "1980")),
+        ("RequestedProcedureID-Q7", ("RequestedProcedureID", "Q7")),
+        ("AdmissionID-Q7", ("AdmissionID", "Q7")),
+        ("HUvalue850", ("HUvalue850", "850")),
+    ],
+)
+def test_r2_p1_3_residual_phi_vietnamese_f06_and_dates_rejected_zero_echo(
+    bad_id: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    """AUDIT-V2103 P1-3: Grouped 9+ digit IDs, VN F06/PHI, ISO/DMY dates, DICOM IDs rejected with 0 echo across all 7 entry points."""
+    bv, bf = _box_mesh((0.0, -2.0, -2.0), (12.0, 2.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    b_clean = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf, span_start_lps=(0, 0, 0), span_end_lps=(12, 0, 0), occlusal_axis_lps=(0, 1, 0),
+        min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+        bridge_id="IMP-46",
+    )
+    c_clean = verify_tibase_axial_seating_and_chimney_clearance(
+        cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+        chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=1.0, min_occlusal_cap_mm=1.5,
+        crown_id="IMP-46",
+    )
+    g_clean = estimate_particulate_graft_volume_and_mass(
+        cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id="IMP-46",
+    )
+
+    with pytest.raises(BridgeError) as eb:
+        evaluate_bridge_connector_and_pontic_qc(
+            bv, bf, span_start_lps=(0, 0, 0), span_end_lps=(12, 0, 0), occlusal_axis_lps=(0, 1, 0),
+            min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+            bridge_id=bad_id,
+        )
+    with pytest.raises(CrownTiBaseError) as ec:
+        verify_tibase_axial_seating_and_chimney_clearance(
+            cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+            chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=1.0, min_occlusal_cap_mm=1.5,
+            crown_id=bad_id,
+        )
+    b_mut = replace(b_clean)
+    object.__setattr__(b_mut, "bridge_id", bad_id)
+    with pytest.raises((ValueError, BridgeError)) as esb:
+        bridge_and_tibase_biomechanics_summary(bridge_qc=b_mut)
+
+    c_mut = replace(c_clean)
+    object.__setattr__(c_mut, "crown_id", bad_id)
+    with pytest.raises((ValueError, CrownTiBaseError)) as esc:
+        bridge_and_tibase_biomechanics_summary(tibase_qc=c_mut)
+
+    with pytest.raises(GraftRegionError) as eg:
+        estimate_particulate_graft_volume_and_mass(
+            cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id=bad_id,
+        )
+    with pytest.raises(SinusAugmentationQCError) as ess:
+        sinus_augmentation_qc_summary(g_clean, site_id=bad_id)
+    g_mut = replace(g_clean)
+    object.__setattr__(g_mut, "defect_id", bad_id)
+    with pytest.raises(SinusAugmentationQCError) as esg:
+        sinus_augmentation_qc_summary(g_mut, site_id="IMP-46")
+
+    for exc_info in (eb, ec, esb, esc, eg, ess, esg):
+        msg = str(exc_info.value)
+        rep = repr(exc_info.value)
+        for tok in secret_tokens:
+            assert tok not in msg and tok not in rep
+
+
+def test_r2_p2_2_clean_dental_ids_pass_all_entry_points() -> None:
+    """AUDIT-V2103 P2-2: QUAD_1, QUAD_2, PAD_3, GRID_5, ID_1, CAD_2, thu_nghiem_1, chu_vi_1 PASS all 7 entry points."""
+    bv, bf = _box_mesh((0.0, -2.0, -2.0), (12.0, 2.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+
+    clean_ascii = (
+        "QUAD_1", "QUAD_2", "PAD_3", "GRID_5", "ID_1", "CAD_2",
+        "IMP-46", "thu_nghiem_1", "chu_vi_1", "MOD_1", "STD_4", "LOAD_2",
+    )
+    for ok_id in clean_ascii:
+        b = evaluate_bridge_connector_and_pontic_qc(
+            bv, bf, span_start_lps=(0, 0, 0), span_end_lps=(12, 0, 0), occlusal_axis_lps=(0, 1, 0),
+            min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+            bridge_id=ok_id,
+        )
+        c = verify_tibase_axial_seating_and_chimney_clearance(
+            cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+            chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=1.0, min_occlusal_cap_mm=1.5,
+            crown_id=ok_id,
+        )
+        summ = bridge_and_tibase_biomechanics_summary(bridge_qc=b, tibase_qc=c)
+        assert summ["overall_status"] == "PASS"
+        assert summ["bridge"]["bridge_id"] == ok_id
+        assert summ["tibase"]["crown_id"] == ok_id
+
+        g = estimate_particulate_graft_volume_and_mass(
+            cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id=ok_id,
+        )
+        s = sinus_augmentation_qc_summary(g, site_id=ok_id)
+        assert s["site_id"] == ok_id
+        assert s["overall_status"] == "PASS"
+
+    # Embedded F06 D-class suffixes MUST STILL BE REJECTED across all entry points!
+    for f06_d in ("SITEd2", "SITED2", "D__2", "SITE-D_2"):
+        with pytest.raises(BridgeError):
+            evaluate_bridge_connector_and_pontic_qc(
+                bv, bf, span_start_lps=(0, 0, 0), span_end_lps=(12, 0, 0), occlusal_axis_lps=(0, 1, 0),
+                min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+                bridge_id=f06_d,
+            )
+        with pytest.raises(GraftRegionError):
+            estimate_particulate_graft_volume_and_mass(
+                cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id=f06_d,
+            )
+
+
+def test_r2_p2_1_sinus_discrete_lipschitz_cone_rejects_slope_rewrites() -> None:
+    """AUDIT-V2103 P2-1: Discrete Lipschitz-cone lower bound closes BOTH 5x5 needle & 3x3 spike slope rewrites."""
+    # Repro (a): 5x5 needle spike (n=15, area=12, vol=5.11, peak=5.0, real slope 81.93 deg FAIL)
+    needle = np.full((5, 5), 0.01, dtype=np.float64)
+    needle[0, :] = 0.0
+    needle[-1, :] = 0.0
+    needle[2, 2] = 5.0
+    qc_needle = evaluate_sinus_membrane_tenting_qc(
+        needle,
+        grid_spacing_u_mm=1.0,
+        grid_spacing_v_mm=1.0,
+        max_lift_height_mm=6.0,
+        max_membrane_slope_deg=50.0,
+        max_tenting_aspect_ratio=4.0,
+        rbh_status="CERTIFIED",
+    )
+    assert qc_needle.status == "FAIL"
+    assert qc_needle.n_lifted_cells == 15
+    assert qc_needle.lifted_footprint_area_mm2 == pytest.approx(12.0, abs=1e-9)
+    assert qc_needle.peak_lift_mm == pytest.approx(5.0, abs=1e-9)
+
+    with pytest.raises(SinusLiftError):
+        replace(qc_needle, max_slope_deg=45.0, status="PASS", failure_reasons=())
+
+    mut_a = replace(qc_needle)
+    for k, v in {"max_slope_deg": 45.0, "status": "PASS", "failure_reasons": ()}.items():
+        object.__setattr__(mut_a, k, v)
+    with pytest.raises(SinusLiftError):
+        SinusMembraneTentingQC.validate(mut_a)
+    with pytest.raises(SinusAugmentationQCError):
+        sinus_augmentation_qc_summary(tenting_qc=mut_a)
+
+    # Repro (b): Astra 3x3 Spike (peak=3, vol=3) rewritten to n=6, area=2.0, slope=45.0 PASS
+    spike = _spike_grid(3.0)
+    qc_spike = evaluate_sinus_membrane_tenting_qc(
+        spike,
+        grid_spacing_u_mm=1.0,
+        grid_spacing_v_mm=1.0,
+        max_lift_height_mm=4.0,
+        max_membrane_slope_deg=50.0,
+        max_tenting_aspect_ratio=4.0,
+        rbh_status="CERTIFIED",
+    )
+    assert qc_spike.status == "FAIL"
+    diam2 = 2.0 * math.sqrt(2.0 / math.pi)
+    mut_b_fields = {
+        "n_lifted_cells": 6,
+        "lifted_footprint_area_mm2": 2.0,
+        "effective_footprint_diameter_mm": diam2,
+        "tenting_aspect_ratio": 3.0 / diam2,
+        "max_slope_deg": 45.0,
+        "status": "PASS",
+        "failure_reasons": (),
+    }
+    with pytest.raises(SinusLiftError):
+        replace(qc_spike, **mut_b_fields)
+    mut_b = replace(qc_spike)
+    for k, v in mut_b_fields.items():
+        object.__setattr__(mut_b, k, v)
+    with pytest.raises(SinusLiftError):
+        SinusMembraneTentingQC.validate(mut_b)
+    with pytest.raises(SinusAugmentationQCError):
+        sinus_augmentation_qc_summary(tenting_qc=mut_b)
+
+    # Positive controls: valid gentle smooth dome & flat plateau still PASS both validators!
+    u, v = np.meshgrid(np.linspace(-2.0, 2.0, 9), np.linspace(-2.0, 2.0, 9), indexing="ij")
+    dome = np.maximum(0.0, 2.5 - 0.8 * np.hypot(u, v))
+    qc_dome = evaluate_sinus_membrane_tenting_qc(
+        dome,
+        grid_spacing_u_mm=0.5,
+        grid_spacing_v_mm=0.5,
+        max_lift_height_mm=4.0,
+        max_membrane_slope_deg=50.0,
+        max_tenting_aspect_ratio=4.0,
+        rbh_status="CERTIFIED",
+    )
+    assert qc_dome.status == "PASS"
+    SinusMembraneTentingQC.validate(qc_dome)
+    s_dome = sinus_augmentation_qc_summary(tenting_qc=qc_dome, site_id="QUAD_1")
+    assert s_dome["overall_status"] == "PASS"
+

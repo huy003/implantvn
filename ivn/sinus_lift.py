@@ -1562,6 +1562,97 @@ def _check_tenting_limits(du: float, dv: float, height: float, slope: float, asp
         raise SinusLiftError("Invalid grid spacing or tenting limits")
 
 
+def _discrete_lipschitz_cone_min_bounds(
+    du: float,
+    dv: float,
+    peak: float,
+    slope: float,
+    n_lifted: int,
+    area: float,
+) -> Tuple[int, float, float]:
+    """Universal discrete Lipschitz-cone lower bounds (n_min, area_min, vol_min) over ALL M x N grids (M, N >= 3).
+
+    Places the peak H at corner (0, 0) where trapezoidal weights are pointwise minimized across every
+    grid placement (corner/edge/interior), using octilinear grid step distance d_oct(a, b) bounded
+    by max_slope_deg (G = tan(radians(slope))) across axis and diagonal differences.
+    """
+    cell_area = du * dv
+    lift_thr = max(_TENTING_ABS_FLOOR_MM, _TENTING_REL_FLOOR_FRAC * peak)
+    if slope >= 90.0:
+        return 1, 0.25 * cell_area, peak * 0.25 * cell_area
+    g = math.tan(math.radians(slope))
+    if not math.isfinite(g):
+        return 1, 0.25 * cell_area, peak * 0.25 * cell_area
+    if g <= 0.0:
+        return 9, 4.0 * cell_area, peak * area
+
+    drop = peak - lift_thr
+    if drop <= 0.0:
+        return 1, 0.25 * cell_area, peak * 0.25 * cell_area
+
+    diag = math.hypot(du, dv)
+    a_cells = area / cell_area
+    step_u = g * du
+    step_v = g * dv
+    cap_dim = 32
+
+    def _reach(m_lim: int, step_d: float) -> int:
+        if step_d <= 0.0 or drop >= float(m_lim) * step_d:
+            return m_lim
+        return min(m_lim, int(math.floor(drop / step_d)) + 1)
+
+    def _eval_mn(m: int, n_cols: int) -> Tuple[int, float, float]:
+        ru = _reach(m, step_u)
+        rv = _reach(n_cols, step_v)
+        ru_c = min(ru, cap_dim)
+        rv_c = min(rv, cap_dim)
+        clipped_u = ru_c < m
+        clipped_v = rv_c < n_cols
+        n_c = 0
+        a_c = 0.0
+        v_c = 0.0
+        for a in range(ru_c):
+            wu = 0.5 if (a == 0 or a == m - 1 or (clipped_u and a == ru_c - 1)) else 1.0
+            for b in range(rv_c):
+                wv = 0.5 if (b == 0 or b == n_cols - 1 or (clipped_v and b == rv_c - 1)) else 1.0
+                k_d = a if a < b else b
+                d_oct = k_d * diag + (a - k_d) * du + (b - k_d) * dv
+                hl = peak - g * d_oct
+                if hl > lift_thr:
+                    w_ca = wu * wv * cell_area
+                    n_c += 1
+                    a_c += w_ca
+                    v_c += hl * w_ca
+        return n_c, a_c, v_c
+
+    max_m = max(3, min(cap_dim, _reach(cap_dim + 1, step_u) + 1))
+    max_n = max(3, min(cap_dim, _reach(cap_dim + 1, step_v) + 1))
+    cand_mn: set = set()
+    for m in range(3, max_m + 1):
+        n_from_a = int(math.ceil(max(0.0, a_cells - 1e-9) / float(m - 1))) + 1
+        n_from_n = (n_lifted + m - 1) // m
+        cand_mn.add((m, max(3, n_from_a, n_from_n)))
+    for nc in range(3, max_n + 1):
+        m_from_a = int(math.ceil(max(0.0, a_cells - 1e-9) / float(nc - 1))) + 1
+        m_from_n = (n_lifted + nc - 1) // nc
+        cand_mn.add((max(3, m_from_a, m_from_n), nc))
+    if a_cells > float((cap_dim - 1) * (cap_dim - 1)):
+        cand_mn.add((cap_dim, cap_dim))
+
+    best_n = 10**9
+    best_a = math.inf
+    best_v = math.inf
+    for m, nc in cand_mn:
+        n_c, a_c, v_c = _eval_mn(m, nc)
+        if n_c < best_n:
+            best_n = n_c
+        if a_c < best_a:
+            best_a = a_c
+        if v_c < best_v:
+            best_v = v_c
+    return best_n, best_a, best_v
+
+
 def _check_tenting_geometry_bounds(
     du: float,
     dv: float,
@@ -1603,6 +1694,18 @@ def _check_tenting_geometry_bounds(
     if not math.isfinite(min_vol) or volume < min_vol * (1.0 - 1e-9) - 1e-15:
         raise SinusLiftError("Tenting volume below geometric lower bound for peak and lifted footprint")
 
+    # P2-1: Exact universal discrete Lipschitz-cone lower bound (n_min, area_min, vol_min)
+    # for all n_lifted >= 2 across every possible M x N grid (M, N >= 3).
+    cone_n, cone_area, cone_vol = _discrete_lipschitz_cone_min_bounds(du, dv, peak, slope, n_lifted, area)
+    if (
+        n_lifted < cone_n
+        or not math.isfinite(cone_area)
+        or area < cone_area * (1.0 - 1e-9) - 1e-12
+        or not math.isfinite(cone_vol)
+        or volume < cone_vol * (1.0 - 1e-9) - 1e-12
+    ):
+        raise SinusLiftError("Tenting footprint or volume violates discrete Lipschitz-cone lower bound")
+
     max_step = max(du, dv)
     diag_step = math.hypot(du, dv)
     if n_lifted < 9:
@@ -1620,8 +1723,6 @@ def _check_tenting_geometry_bounds(
         if not math.isfinite(min_slope) or slope < min_slope - 1e-9:
             raise SinusLiftError("Tenting slope violates small-footprint geometric gradient lower bound")
     else:
-        # For n >= 9 on an M x N grid (M, N >= 3), if slope is too shallow to drop from peak to
-        # lift_thr within (n // 3 + 1) grid steps, the entire grid must be lifted and bounded below.
         grad_cap = math.tan(math.radians(slope)) if slope < 90.0 else math.inf
         max_drop_span = grad_cap * float((n_lifted // 3) + 1) * max_step
         if math.isfinite(max_drop_span) and max_drop_span < drop * (1.0 - 1e-9):

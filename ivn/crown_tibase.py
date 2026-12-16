@@ -1333,17 +1333,26 @@ _TB_PHI_COMPACT_RE = re.compile(
     r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
     r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
     r"referringphysician|performingphysician|institutionname|medicalrecord|"
-    r"ngaysinh|hovaten|hoten|benhnhan|"
+    r"requestedprocedureid|admissionid|"
+    r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
+    r"sodienthoai|dienthoai|diachi|bhyt|"
     r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
     re.ASCII,
 )
+_TB_PHI_DATE_RE = re.compile(
+    r"(?<!\d)(?:(?:19|20)\d{2}[-_./\s](?:0?[1-9]|1[0-2])[-_./\s](?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])[-_./\s](?:0?[1-9]|1[0-2])[-_./\s](?:19|20)\d{2})(?!\d)",
+    re.ASCII,
+)
 _TB_F06_COMPACT_RE = re.compile(
-    r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|"
-    r"density\d+|grayval|greyval|(?:hu|gv)\d+|\d+(?:hu|gv)(?![a-z]))",
+    r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
+    r"density\d+|grayval|greyval|huvalue|gvvalue|huval|gvval|"
+    r"(?:hu|gv)\d+|\d+(?:hu|gv)(?![a-z]))",
     re.ASCII,
 )
 _TB_F06_FOLDED_RE = re.compile(
-    r"(?:^|[^A-Za-z])(?:hu|gv)(?![A-Za-z])|h[-_.]+u(?![A-Za-z])|d[-_.]*[1-5](?![A-Za-z0-9])",
+    r"(?:^|[^A-Za-z])(?:hu|gv)(?![A-Za-z])|h[-_.]+u(?![A-Za-z])"
+    r"|(?:^|[^A-Za-z0-9])d[-_.\s]*[1-5](?![A-Za-z0-9])|(?<![0-9])d[1-5](?![A-Za-z0-9])",
     re.IGNORECASE | re.ASCII,
 )
 
@@ -1366,6 +1375,10 @@ def _tb_phi_kind(text: str) -> Optional[str]:
     compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
     if _TB_PHI_COMPACT_RE.search(compact):
         return "patient_marker"
+    if _TB_PHI_DATE_RE.search(ascii_folded):
+        return "birth_date"
+    if re.search(r"\d{9,}", compact):
+        return "national_id"
     if _TB_PHI_USER_PATH_RE.search(cleaned):
         return "user_path"
     if _TB_PHI_PATH_TOKEN_RE.search(cleaned):

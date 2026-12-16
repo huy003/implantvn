@@ -750,6 +750,17 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
                         min_vol = qc.peak_lift_mm * (w_peak_min * cell_area) + lift_thr * max(0.0, area - w_peak_min * cell_area)
                         if not math.isfinite(min_vol) or qc.lifted_volume_mm3 < min_vol * (1.0 - 1e-9) - 1e-15:
                             raise SinusAugmentationQCError("Tenting volume below geometric lower bound")
+                        cone_n, cone_area, cone_vol = sinus_lift._discrete_lipschitz_cone_min_bounds(
+                            du_qc, dv_qc, qc.peak_lift_mm, qc.max_slope_deg, qc.n_lifted_cells, area
+                        )
+                        if (
+                            qc.n_lifted_cells < cone_n
+                            or not math.isfinite(cone_area)
+                            or area < cone_area * (1.0 - 1e-9) - 1e-12
+                            or not math.isfinite(cone_vol)
+                            or qc.lifted_volume_mm3 < cone_vol * (1.0 - 1e-9) - 1e-12
+                        ):
+                            raise SinusAugmentationQCError("Tenting footprint or volume violates Lipschitz-cone bound")
                         max_step = max(du_qc, dv_qc)
                         diag_step = math.hypot(du_qc, dv_qc)
                         if qc.n_lifted_cells < 9:

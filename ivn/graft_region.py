@@ -1176,14 +1176,22 @@ def _check_augmentation_id(value: object) -> None:
         re.search(r"\d{9,}", value)
         or re.search(r"\d{9,}", compact)
         or re.search(
+            r"(?<!\d)(?:(?:19|20)\d{2}[-_./](?:0?[1-9]|1[0-2])[-_./](?:0?[1-9]|[12]\d|3[01])"
+            r"|(?:0?[1-9]|[12]\d|3[01])[-_./](?:0?[1-9]|1[0-2])[-_./](?:19|20)\d{2})(?!\d)",
+            value,
+            re.ASCII,
+        )
+        or re.search(
             r"(?:patient|mrn|dob|birthdate|dateofbirth|"
             r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
             r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
             r"referringphysician|performingphysician|institutionname|medicalrecord|"
-            r"ngaysinh|hovaten|hoten|benhnhan|"
+            r"requestedprocedureid|admissionid|"
+            r"ngaysinh|hovaten|hoten|benhnhan|tenbn|sobenhan|benhan|sohoso|"
+            r"sodienthoai|dienthoai|diachi|bhyt|"
             r"cccd|cmnd|sdt|ssn|phone|email|address|"
-            r"hounsfield|misch|lekholm|zarb|calibrated|bonedensity|"
-            r"density\d+|grayval|greyval)",
+            r"hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
+            r"density\d+|grayval|greyval|huvalue|gvvalue|huval|gvval)",
             compact,
             re.ASCII,
         )
@@ -1203,7 +1211,7 @@ def _check_augmentation_id(value: object) -> None:
             re.ASCII,
         )
         or re.search(
-            r"d[-_.]*[1-5](?![A-Za-z0-9])",
+            r"(?:^|[^A-Za-z0-9])d[-_.\s]*[1-5](?![A-Za-z0-9])|(?<![0-9])d[1-5](?![A-Za-z0-9])",
             value,
             re.IGNORECASE | re.ASCII,
         )
