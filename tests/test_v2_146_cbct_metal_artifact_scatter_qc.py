@@ -1335,3 +1335,74 @@ def test_16_real_lower_and_real_upper_metal_artifact_qc_and_se3_smoke(
     assert diag["phi_free"] is True
     assert (rg.a, rg.log) == snap
     json.dumps(diag, allow_nan=False)
+
+
+# =============================================================================
+# 14. R2 Regression Tests — Close AUDIT-V2146 (P1-1 & P3-1)
+# =============================================================================
+
+
+def test_17_r2_p1_1_small_slope_horizontal_corridor_s_max_and_se3_invariance() -> None:
+    """AUDIT-V2146 P1-1: k=1e-8 horizontal corridor T_SMAX must return exact ov=0.336675 FAIL at identity & 16x SE(3) 1000 mm."""
+    k = 1e-8
+    src = MetalSourceSpec("SM1", (0.0, 0.0, 0.0), 1.0, 1.0)
+    tgt = ArtifactTargetCorridorSpec("T_SMAX", "guide_seating_zone", (-10.0, 10.0, 1.0 + 11.0 * k), (10.0, 10.0, 1.0 + 11.0 * k), 0.0)
+    ax = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), math.degrees(math.atan(k)))
+    thr = MetalArtifactThresholds(0.0, 0.0, 0.25, 0, 50.0)
+
+    # Exact analytical roots: rho(s) = 12 => x^2 + 100 = 144 => x = +-sqrt(44), overlap = 2*sqrt(44)/20? Wait:
+    # M(s) = (1 + 11k) - 1 + k*1 = 12k, rho(s) = sqrt(x^2 + 100) => contaminated where rho(s) > 12 => |x| > sqrt(44) =>
+    # overlap fraction = 2 * (10 - sqrt(44)) / 20 = 1 - sqrt(44)/10 = 0.33667504192892004!
+    expected_ov = 1.0 - math.sqrt(44.0) / 10.0
+
+    qc_id = evaluate_metal_artifact_qc([src], scan_axis=ax, targets=[tgt], thresholds=thr, case_id="MAR_R2_SMAX")
+    assert qc_id.status == "FAIL"
+    assert qc_id.passed is False
+    assert qc_id.failure_reasons == ("CORRIDOR_SCATTER_OVERLAP_EXCEEDED",)
+    assert qc_id.max_corridor_scatter_overlap_fraction == pytest.approx(expected_ov, abs=1e-9)
+
+    diag_id = metal_artifact_diagnostics([qc_id], case_tag="r2_smax")
+    assert diag_id["status"] == "FAIL"
+    assert diag_id["blocking_reasons"] == ["CORRIDOR_SCATTER_OVERLAP_EXCEEDED"]
+    assert diag_id["cases"][0]["failure_reasons"] == ["CORRIDOR_SCATTER_OVERLAP_EXCEEDED"]
+    assert diag_id["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(expected_ov, abs=1e-9)
+
+    for seed in range(1, 17):
+        rot, trans = _random_se3(146000 + seed, t_norm=1000.0)
+        ax_r = CbctScanAxisSpec(_se3_pt(rot, trans, ax.scan_origin_lps), _se3_vec(rot, ax.superior_axis_lps), ax.cone_beam_half_angle_deg)
+        src_r = MetalSourceSpec(src.source_id, _se3_pt(rot, trans, src.center_lps), src.radius_mm, src.axial_half_height_mm, src.material_kind)
+        tgt_r = ArtifactTargetCorridorSpec(tgt.target_id, tgt.target_kind, _se3_pt(rot, trans, tgt.start_lps), _se3_pt(rot, trans, tgt.end_lps), tgt.radius_mm)
+        qc_r = evaluate_metal_artifact_qc([src_r], scan_axis=ax_r, targets=[tgt_r], thresholds=thr, case_id="MAR_R2_SMAX")
+        assert qc_r.status == "FAIL"
+        assert qc_r.failure_reasons == ("CORRIDOR_SCATTER_OVERLAP_EXCEEDED",)
+        # Under 1000 mm SE(3) translation, dz rounding ~2e-13 / (k=1e-8) -> O(1e-6) condition-limited drift (never 0.168337 drop!)
+        assert qc_r.max_corridor_scatter_overlap_fraction == pytest.approx(expected_ov, abs=1e-5)
+        diag_r = metal_artifact_diagnostics([qc_r], case_tag="r2_smax")
+        assert diag_r["status"] == "FAIL"
+        assert diag_r["blocking_reasons"] == ["CORRIDOR_SCATTER_OVERLAP_EXCEEDED"]
+        assert diag_r["max_corridor_scatter_overlap_fraction_overall"] == pytest.approx(expected_ov, abs=1e-5)
+
+
+def test_18_r2_p3_1_review_graph_subclass_rejected_and_tie_chain_clean() -> None:
+    """AUDIT-V2146 P3-1: ReviewGraph subclass rejected via exact type check; <1e-11 tie chain compares vs winning source."""
+    class SubReviewGraph(ReviewGraph):
+        pass
+
+    qc = evaluate_metal_artifact_qc([], scan_axis=_base_axis(), targets=[_base_target()], thresholds=_base_thresholds())
+    with pytest.raises(MetalArtifactStepError):
+        metal_artifact_diagnostics([qc], case_tag="r2_sub_rg", review_graph=SubReviewGraph())
+
+    # Tie chain: best_slab=5.0 => tol=5e-11. A at clr=5.0, B at clr=5.0-3.5e-11 (within 5e-11 of A),
+    # C at clr=5.0-6.5e-11 (> 5e-11 below A, yet only 3.0e-11 < 5e-11 below drifted B -> C must win!).
+    ax = CbctScanAxisSpec((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.0)
+    srcs = [
+        MetalSourceSpec("S_A", (0.0, 0.0, 0.0), 1.0, 1.0),
+        MetalSourceSpec("S_B", (0.0, 0.0, 3.5e-11), 1.0, 1.0),
+        MetalSourceSpec("S_C", (0.0, 0.0, 6.5e-11), 1.0, 1.0),
+    ]
+    tgt = ArtifactTargetCorridorSpec("T_TIE", "planned_implant", (0.0, 0.0, 7.0), (0.0, 0.0, 8.0), 1.0)
+    qc_tie = evaluate_metal_artifact_qc(srcs, scan_axis=ax, targets=[tgt], thresholds=_base_thresholds())
+    assert qc_tie.per_target[0].nearest_scatter_source_id == "S_C"
+    diag_tie = metal_artifact_diagnostics([qc_tie], case_tag="r2_tie")
+    assert diag_tie["cases"][0]["per_target"][0]["nearest_scatter_source_id"] == "S_C"
+

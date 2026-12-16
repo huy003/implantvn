@@ -313,20 +313,21 @@ def _slab_clearance_and_intervals(
         gv_y = gamma * vp[1] - alpha * p0[1]
         gv_z = gamma * vp[2] - alpha * p0[2]
         disc4 = k2 * (gv_x * gv_x + gv_y * gv_y + gv_z * gv_z - k2 * d_perp_sq)
-        scale_q = max(abs(c2), abs(c1), abs(c0), 1.0)
+        scale_q = max(abs(c2), abs(c1), abs(c0))
 
         cand: List[float] = []
-        if abs(c2) <= 1e-13 * scale_q:
-            if abs(c1) > 0.0:
-                cand.append(-c0 / (2.0 * c1))
-        elif disc4 >= -1e-14 * (scale_q * scale_q):
-            sq = math.sqrt(max(0.0, disc4))
-            u_q = -(c1 + math.copysign(sq, c1))
-            if u_q != 0.0:
-                cand.append(u_q / c2)
-                cand.append(c0 / u_q)
-            else:
-                cand.append(0.0)
+        if scale_q > 0.0:
+            if abs(c2) <= 1e-13 * scale_q:
+                if abs(c1) > 0.0:
+                    cand.append(-c0 / (2.0 * c1))
+            elif disc4 >= -1e-14 * (scale_q * scale_q):
+                sq = math.sqrt(max(0.0, disc4))
+                u_q = -(c1 + math.copysign(sq, c1))
+                if u_q != 0.0:
+                    cand.append(u_q / c2)
+                    cand.append(c0 / u_q)
+                else:
+                    cand.append(0.0)
 
         m_scale = max(1.0, abs(alpha), abs(gamma))
         vroots: List[float] = []
@@ -359,7 +360,7 @@ def _slab_clearance_and_intervals(
                 -b_coef
                 + math.copysign(abs(alpha) * math.sqrt(max(0.0, d_perp_sq)) / math.sqrt(-c2), alpha)
                 if alpha != 0.0
-                else -b_coef / a_coef
+                else -b_coef
             ) / a_coef
             if t0 < s_max < t1:
                 g_max = eval_g(s_max)
@@ -519,6 +520,7 @@ def _independent_recompute_case(
 
         best_slab: Optional[float] = None
         best_src: Optional[str] = None
+        best_src_val: Optional[float] = None
         ivs_all: List[Tuple[float, float]] = []
         for si in src_list:
             c_s, ivs = _slab_clearance_and_intervals(
@@ -528,9 +530,12 @@ def _independent_recompute_case(
             if best_slab is None:
                 best_slab = c_s
                 best_src = si["source_id"]
+                best_src_val = c_s
             else:
-                if c_s < best_slab - _NEAREST_TIE_REL_TOL * max(1.0, abs(best_slab)):
+                assert best_src_val is not None
+                if c_s < best_src_val - _NEAREST_TIE_REL_TOL * max(1.0, abs(best_src_val)):
                     best_src = si["source_id"]
+                    best_src_val = c_s
                 if c_s < best_slab:
                     best_slab = c_s
 
@@ -538,14 +543,18 @@ def _independent_recompute_case(
 
         best_br: Optional[float] = None
         best_pair: Optional[Tuple[str, str]] = None
+        best_pair_val: Optional[float] = None
         for ci, cj, br_rad, pair_ids in bridge_geom:
             c_br = _clean_zero(_seg_seg_dist(ci, cj, start, end) - (br_rad + t_rad))
             if best_br is None:
                 best_br = c_br
                 best_pair = pair_ids
+                best_pair_val = c_br
             else:
-                if c_br < best_br - _NEAREST_TIE_REL_TOL * max(1.0, abs(best_br)):
+                assert best_pair_val is not None
+                if c_br < best_pair_val - _NEAREST_TIE_REL_TOL * max(1.0, abs(best_pair_val)):
                     best_pair = pair_ids
+                    best_pair_val = c_br
                 if c_br < best_br:
                     best_br = c_br
 
@@ -1000,7 +1009,7 @@ def metal_artifact_diagnostics(
     """
     clean_case_tag = _guard_id(case_tag, "case_tag")
 
-    if review_graph is not None and not isinstance(review_graph, _REVIEW_GRAPH_CLS):
+    if review_graph is not None and type(review_graph) is not _REVIEW_GRAPH_CLS:
         raise MetalArtifactStepError("review_graph: INVALID_REVIEW_GRAPH_TYPE")
 
     if type(qc_results) not in (list, tuple):

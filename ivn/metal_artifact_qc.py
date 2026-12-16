@@ -1057,20 +1057,21 @@ def _target_scatter_slab_analysis(
         gv_z = gamma * vp[2] - alpha * p0[2]
         gv_sq = gv_x * gv_x + gv_y * gv_y + gv_z * gv_z
         disc4 = k2 * (gv_sq - k2 * d_perp_sq)
-        scale_q = max(abs(c2), abs(c1), abs(c0), 1.0)
+        scale_q = max(abs(c2), abs(c1), abs(c0))
 
         cand_roots: List[float] = []
-        if abs(c2) <= 1e-13 * scale_q:
-            if abs(c1) > 0.0:
-                cand_roots.append(-c0 / (2.0 * c1))
-        elif disc4 >= -1e-14 * (scale_q * scale_q):
-            sq = math.sqrt(max(0.0, disc4))
-            u_q = -(c1 + math.copysign(sq, c1))
-            if u_q != 0.0:
-                cand_roots.append(u_q / c2)
-                cand_roots.append(c0 / u_q)
-            else:
-                cand_roots.append(0.0)
+        if scale_q > 0.0:
+            if abs(c2) <= 1e-13 * scale_q:
+                if abs(c1) > 0.0:
+                    cand_roots.append(-c0 / (2.0 * c1))
+            elif disc4 >= -1e-14 * (scale_q * scale_q):
+                sq = math.sqrt(max(0.0, disc4))
+                u_q = -(c1 + math.copysign(sq, c1))
+                if u_q != 0.0:
+                    cand_roots.append(u_q / c2)
+                    cand_roots.append(c0 / u_q)
+                else:
+                    cand_roots.append(0.0)
 
         m_scale = max(1.0, abs(alpha), abs(gamma))
         valid_roots: List[float] = []
@@ -1114,7 +1115,7 @@ def _target_scatter_slab_analysis(
                     alpha,
                 )
                 if alpha != 0.0
-                else -b_coef / a_coef
+                else -b_coef
             ) / a_coef
             if t0 < s_max < t1:
                 g_max = eval_g(s_max)
@@ -1333,6 +1334,7 @@ def _compute_metal_artifact_core(
         # Scatter slab evaluation across all metal sources
         best_slab: Optional[float] = None
         best_slab_src: Optional[str] = None
+        best_slab_src_val: Optional[float] = None
         overlap_intervals: List[Tuple[float, float]] = []
 
         for si in src_dicts:
@@ -1350,9 +1352,12 @@ def _compute_metal_artifact_core(
             if best_slab is None:
                 best_slab = c_slab
                 best_slab_src = si["source_id"]
+                best_slab_src_val = c_slab
             else:
-                if c_slab < best_slab - _NEAREST_TIE_REL_TOL * max(1.0, abs(best_slab)):
+                assert best_slab_src_val is not None
+                if c_slab < best_slab_src_val - _NEAREST_TIE_REL_TOL * max(1.0, abs(best_slab_src_val)):
                     best_slab_src = si["source_id"]
+                    best_slab_src_val = c_slab
                 if c_slab < best_slab:
                     best_slab = c_slab
 
@@ -1361,6 +1366,7 @@ def _compute_metal_artifact_core(
         # Streak bridge evaluation across all active inter-metal bridges
         best_bridge: Optional[float] = None
         best_bridge_pair: Optional[Tuple[str, str]] = None
+        best_bridge_pair_val: Optional[float] = None
 
         for ci, cj, br_rad, pair_ids in bridge_geom:
             seg_d = _segment_segment_distance(ci, cj, start, end)
@@ -1368,9 +1374,12 @@ def _compute_metal_artifact_core(
             if best_bridge is None:
                 best_bridge = c_br
                 best_bridge_pair = pair_ids
+                best_bridge_pair_val = c_br
             else:
-                if c_br < best_bridge - _NEAREST_TIE_REL_TOL * max(1.0, abs(best_bridge)):
+                assert best_bridge_pair_val is not None
+                if c_br < best_bridge_pair_val - _NEAREST_TIE_REL_TOL * max(1.0, abs(best_bridge_pair_val)):
                     best_bridge_pair = pair_ids
+                    best_bridge_pair_val = c_br
                 if c_br < best_bridge:
                     best_bridge = c_br
 
