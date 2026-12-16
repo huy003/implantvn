@@ -4,8 +4,8 @@ Covers all 4 deliverables (100% synthetic unit/analytic probes + local demo bund
 1. AUDIT-V221 P2-2 (`ivn/multi_implant.py`, `ivn/bridge.py`): arbitrary N >= 0 `adjacent_meshes`
    (3-6 implant/tooth supports), permutation invariance, SE(3) ||t|| = 1000 mm invariance,
    closed-mesh containment, and fail-closed rejection of None/empty/NaN/Inf/bool/degenerate meshes.
-2. AUDIT-V242 P2-1 (`ivn/guide_window.py`): `_clip_aperture_z`, `apply_guide_windows`, and
-   `check_drill_stop` stability across +-1e-14..+-1e-9 mm boundary offsets under SE(3) ||t|| = 1000 mm,
+2. AUDIT-V242 P2-1 (`ivn/guide_window.py`): `_clip_aperture_z`, `_opening_profile`,
+   `build_guide_with_windows`, and `check_drill_stop` stability across +-1e-14..+-1e-9 mm boundary offsets under SE(3) ||t|| = 1000 mm,
    0 RuntimeWarning, Euler & SI = 0 preservation.
 3. AUDIT-V237 P2-2 & performance (`ivn/print_model.py`): `_frame` and `hollow_print_model` /
    `build_hollow_model` SO(3)/SE(3) ||t|| = 1000 mm invariance (Euler = 2, SI = 0, tight volume
@@ -759,9 +759,22 @@ def test_item4_sinus_se3_1000mm_dome_ridge_graft_and_zero_phi_readiness() -> Non
             bone_lm0, air_lm0, vol0, site_lps=site0, axis_lps=axis0, error_budget_mm=0.5
         )
         # Under K11h (Owner A), discretized crestal entry crosses a mixed lattice cell so
-        # rbh0.rbh_lower_bound_mm is None ("UNKNOWN") and require_certified_rbh=True MUST fail closed:
+        # rbh0.rbh_lower_bound_mm is None ("UNKNOWN") and DEFAULT sinus_lift_dome (require_certified_rbh=True)
+        # MUST fail closed without passing require_certified_rbh:
         assert rbh0.rbh_lower_bound_mm is None
         assert rbh0.provenance["rbh_status"] == "UNKNOWN"
+        with pytest.raises(sinus.SinusError, match="require_certified_rbh=True"):
+            sinus.sinus_lift_dome(
+                bone_lm0,
+                seg0,
+                vol0,
+                site_lps=site0,
+                axis_lps=axis0,
+                elevation_height_mm=4.0,
+                lift_radius_mm=3.5,
+                error_budget_mm=0.5,
+                approach="lateral",
+            )
         with pytest.raises(sinus.SinusError, match="require_certified_rbh=True"):
             sinus.sinus_lift_dome(
                 bone_lm0,
@@ -1115,3 +1128,242 @@ def test_real_lower_and_real_upper_local_bundles_smoke(monkeypatch: pytest.Monke
                 assert ready_u.l6_quant_ready is False
                 assert ready_u.blocker_code == "SINUS_FOV_TRUNCATED"
                 assert np.allclose(seg_u.affine, aff)
+
+
+# ===========================================================================
+# 5. AUDIT-V280 R2 Regressions (P1-1, P2-1, P2-2, P3-1)
+# ===========================================================================
+
+
+def test_r2_p1_1_sinus_lift_dome_default_requires_certified_rbh() -> None:
+    """P1-1: sinus_lift_dome defaults to require_certified_rbh=True and rejects RBH=UNKNOWN."""
+    # 1. Exact AUDIT-V280 repro: flat slab z in [4, 10] at site=(0.25, 0.25, 4.0) (mixed crest cell -> UNKNOWN)
+    aff = np.diag([0.5, 0.5, 0.5, 1.0])
+    aff[:3, 3] = [-10.0, -10.0, 0.0]
+    kk, jj, ii = np.meshgrid(np.arange(48), np.arange(40), np.arange(40), indexing="ij")
+    xm = -10.0 + ii * 0.5
+    ym = -10.0 + jj * 0.5
+    zm = kk * 0.5
+    in_arch = (np.abs(xm) <= 8.0) & (np.abs(ym) <= 8.0)
+    bone_unk = in_arch & (zm >= 4.0) & (zm <= 10.0)
+    mucosa = in_arch & (zm > 10.0) & (zm <= 11.0)
+    air = (np.abs(xm) <= 7.0) & (np.abs(ym) <= 7.0) & (zm > 11.0) & (zm <= 20.0)
+    roof = in_arch & (zm > 20.0) & (zm <= 22.0)
+    data = np.full((48, 40, 40), 40.0, dtype=np.float32)
+    data[mucosa] = 80.0
+    data[bone_unk | roof] = 900.0
+    data[air] = -950.0
+    vol = Volume(data=data, affine=aff, spacing=(0.5, 0.5, 0.5), series_uid="P1-1-SLAB")
+    bone_lm_unk = LabelMap(bone_unk, aff)
+    air_lm = LabelMap(air, aff)
+
+    rbh_unk = sinus.residual_bone_height(
+        bone_lm_unk, air_lm, vol, site_lps=(0.25, 0.25, 4.0), axis_lps=(0.0, 0.0, 1.0), error_budget_mm=0.5
+    )
+    assert rbh_unk.rbh_lower_bound_mm is None
+    assert rbh_unk.provenance["rbh_status"] == "UNKNOWN"
+
+    # Calling sinus_lift_dome with DEFAULT parameters (omitting require_certified_rbh) MUST raise SinusError:
+    with pytest.raises(sinus.SinusError, match="require_certified_rbh=True"):
+        sinus.sinus_lift_dome(
+            bone_lm_unk,
+            air_lm,
+            vol,
+            site_lps=(0.25, 0.25, 4.0),
+            axis_lps=(0.0, 0.0, 1.0),
+            elevation_height_mm=4.0,
+            lift_radius_mm=3.5,
+            error_budget_mm=0.5,
+        )
+
+    # Explicit require_certified_rbh=False permits research envelope while keeping UNKNOWN status:
+    dome_unk = sinus.sinus_lift_dome(
+        bone_lm_unk,
+        air_lm,
+        vol,
+        site_lps=(0.25, 0.25, 4.0),
+        axis_lps=(0.0, 0.0, 1.0),
+        elevation_height_mm=4.0,
+        lift_radius_mm=3.5,
+        error_budget_mm=0.5,
+        require_certified_rbh=False,
+    )
+    assert dome_unk.rbh_status == "UNKNOWN"
+    assert dome_unk.rbh_lower_bound_mm is None
+
+    # 2. Signature default MUST be True, non-bool require_certified_rbh rejected, and certified dome ready:
+    import inspect
+
+    assert inspect.signature(sinus.sinus_lift_dome).parameters["require_certified_rbh"].default is True
+    for bad_flag in (1, 0, None, "False", np.bool_(False)):
+        with pytest.raises(sinus.SinusError, match="require_certified_rbh"):
+            sinus.sinus_lift_dome(
+                bone_lm_unk,
+                air_lm,
+                vol,
+                site_lps=(0.25, 0.25, 4.0),
+                axis_lps=(0.0, 0.0, 1.0),
+                elevation_height_mm=4.0,
+                lift_radius_mm=3.5,
+                error_budget_mm=0.5,
+                require_certified_rbh=bad_flag,  # type: ignore[arg-type]
+            )
+
+    dome_cert = replace(
+        dome_unk,
+        rbh_status="CERTIFIED",
+        rbh_lower_bound_mm=5.5,
+        rbh_after_budget_mm=5.0,
+    )
+    ready_cert = sinus.sinus_readiness_metrics(
+        vol,
+        bone_mask=bone_lm_unk,
+        sinus_floor_or_cavity_mask=air_lm,
+        dome_result=dome_cert,
+    )
+    assert ready_cert.l6_quant_ready is True
+    assert ready_cert.blocker_code == "NONE"
+    assert ready_cert.rbh_status == "CERTIFIED"
+    assert ready_cert.rbh_lower_bound_mm == pytest.approx(5.5, abs=1e-12)
+
+
+def test_r2_p2_1_sinus_readiness_metrics_dome_only_rejects_phi_and_nonfinite() -> None:
+    """P2-1: sinus_readiness_metrics(..., rbh_result=None, dome_result=...) validates enum & finite non-bool floats."""
+    vol0, roi0 = _make_synthetic_sinus_case()
+    seg0 = sinus.segment_sinus_roi(vol0, roi0, bone_threshold=500.0, air_threshold=-500.0)
+    bone_lm0 = LabelMap(seg0.bone_mask, seg0.affine)
+    dome0 = sinus.sinus_lift_dome(
+        bone_lm0,
+        seg0,
+        vol0,
+        site_lps=(0.0, 0.0, 4.0),
+        axis_lps=(0.0, 0.0, 1.0),
+        elevation_height_mm=4.0,
+        lift_radius_mm=3.5,
+        error_budget_mm=0.5,
+        require_certified_rbh=False,
+    )
+
+    # Valid dome-only call (rbh_result=None) succeeds cleanly with 0 PHI:
+    ready_ok = sinus.sinus_readiness_metrics(vol0, segmentation=seg0, dome_result=dome0)
+    assert ready_ok.rbh_status == "UNKNOWN"
+    assert ready_ok.rbh_lower_bound_mm is None
+    assert ready_ok.l6_quant_ready is False
+    assert ready_ok.blocker_code == "RBH_UNCERTIFIED"
+
+    # Free-text / PHI / wrong-enum rbh_status MUST fail closed with 0 PHI echoed in SinusError:
+    phi_str = "PATIENT_NguyenVanA_0912345678"
+    for bad_status in (phi_str, "", "UNMEASURED", "certified", "NONE", None, True, False, 123):
+        bad_dome = replace(dome0, rbh_status=bad_status)  # type: ignore[arg-type]
+        with pytest.raises(sinus.SinusError) as exc_info:
+            sinus.sinus_readiness_metrics(vol0, segmentation=seg0, dome_result=bad_dome)
+        assert "PATIENT_NguyenVanA" not in str(exc_info.value)
+
+    # Non-finite, negative, or boolean rbh_lower_bound_mm / rbh_display_mm MUST fail closed:
+    for bad_lb in (
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        -0.01,
+        True,
+        False,
+        np.bool_(False),
+        np.bool_(True),
+        "5.0",
+    ):
+        bad_dome_lb = replace(dome0, rbh_status="CERTIFIED", rbh_lower_bound_mm=bad_lb)  # type: ignore[arg-type]
+        with pytest.raises(sinus.SinusError):
+            sinus.sinus_readiness_metrics(vol0, segmentation=seg0, dome_result=bad_dome_lb)
+
+    for bad_disp in (
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        -0.01,
+        True,
+        False,
+        np.bool_(False),
+        np.bool_(True),
+        None,
+        "6.0",
+    ):
+        bad_dome_disp = replace(dome0, rbh_display_mm=bad_disp)  # type: ignore[arg-type]
+        with pytest.raises(sinus.SinusError):
+            sinus.sinus_readiness_metrics(vol0, segmentation=seg0, dome_result=bad_dome_disp)
+
+    # Inconsistent status vs lower bound also fails closed:
+    with pytest.raises(sinus.SinusError):
+        sinus.sinus_readiness_metrics(
+            vol0,
+            segmentation=seg0,
+            dome_result=replace(dome0, rbh_status="CERTIFIED", rbh_lower_bound_mm=None),
+        )
+    with pytest.raises(sinus.SinusError):
+        sinus.sinus_readiness_metrics(
+            vol0,
+            segmentation=seg0,
+            dome_result=replace(dome0, rbh_status="UNKNOWN", rbh_lower_bound_mm=5.5),
+        )
+
+
+def test_r2_p2_2_and_p3_1_guide_window_bool_tolerance_and_zero_area_clip() -> None:
+    """P2-2 & P3-1: _opening_profile rejects bool/np.bool_ tolerance; _clip_aperture_z drops zero-area grazing pieces."""
+    corners = np.array([[-2.0, -1.5], [2.0, -1.5], [2.0, 1.5], [-2.0, 1.5]], dtype=np.float64)
+    rim = np.vstack([np.column_stack((corners, np.full(4, z))) for z in (-2.0, 2.0)])
+    faces: list[tuple[int, int, int]] = []
+    for i in range(4):
+        j = (i + 1) % 4
+        faces.extend(((i, j, i + 4), (i + 4, j, j + 4)))
+    faces_arr = np.asarray(faces, dtype=np.int64)
+    win = WindowSpec(np.eye(4, dtype=np.float64), (4.0, 3.0, 4.0))
+
+    # P2-2: bool and np.bool_ (including False and np.bool_(False)) MUST raise GuideWindowError:
+    for bad_tol in (
+        False,
+        True,
+        np.bool_(False),
+        np.bool_(True),
+        None,
+        "0",
+        -1e-9,
+        float("nan"),
+        float("inf"),
+        np.array([0.0, 0.0]),
+    ):
+        with pytest.raises(gw.GuideWindowError):
+            gw._opening_profile(rim, faces_arr, win, bad_tol)
+
+    # Genuine numeric zero and positive float tolerances remain valid:
+    for ok_tol in (0, 0.0, np.float64(0.0), 0.1):
+        prof = gw._opening_profile(rim, faces_arr, win, ok_tol)
+        assert (prof["width_mm"], prof["height_mm"]) == pytest.approx((4.0, 3.0), abs=1e-12)
+
+    # P3-1: Triangles touching z = +-(depth + _APERTURE_Z_EPS_MM) from the outside must NOT emit (V0, V0, V0) or line slivers:
+    depth = 3.0
+    slack = depth + gw._APERTURE_Z_EPS_MM
+    for sgn in (-1.0, 1.0):
+        # 1 vertex on +-slack, 2 vertices outside -> 0 triangles (no (V0, V0, V0) point degenerate)
+        tri_touch1 = np.array(
+            [[[0.0, 0.0, sgn * slack], [1.0, 0.0, sgn * (slack + 0.5)], [0.0, 1.0, sgn * (slack + 0.5)]]],
+            dtype=np.float64,
+        )
+        out1 = gw._clip_aperture_z(tri_touch1, depth)
+        assert out1.shape == (0, 3, 3)
+
+        # 2 vertices on +-slack, 1 vertex outside -> 0 triangles (no (V0, V0, V1) line degenerate)
+        tri_touch2 = np.array(
+            [[[0.0, 0.0, sgn * slack], [1.0, 0.0, sgn * slack], [0.0, 1.0, sgn * (slack + 0.5)]]],
+            dtype=np.float64,
+        )
+        out2 = gw._clip_aperture_z(tri_touch2, depth)
+        assert out2.shape == (0, 3, 3)
+
+        # 1 vertex on +-slack, 1 vertex inside (z=0), 1 vertex outside -> 1 non-degenerate triangle with area > 0
+        tri_cross = np.array(
+            [[[0.0, 0.0, sgn * slack], [1.0, 0.0, 0.0], [0.0, 1.0, sgn * (slack + 0.5)]]],
+            dtype=np.float64,
+        )
+        out_cross = gw._clip_aperture_z(tri_cross, depth)
+        assert out_cross.shape == (1, 3, 3)
+        area_vec = np.cross(out_cross[0, 1] - out_cross[0, 0], out_cross[0, 2] - out_cross[0, 0])
+        assert float(np.linalg.norm(area_vec)) > 0.1

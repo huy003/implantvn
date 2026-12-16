@@ -104,7 +104,7 @@ def load_guide_preset(path: Optional[Path] = None) -> GuidePreset:
 
 
 def _pos(x: Any, name: str) -> float:
-    if isinstance(x, (bool, str, bytes)) or not isinstance(x, (int, float, np.integer, np.floating)):
+    if isinstance(x, (bool, np.bool_, str, bytes)) or not isinstance(x, (int, float, np.integer, np.floating)):
         raise GuideWindowError(f"{name}: {x!r} phải là số")
     v = float(x)
     if not math.isfinite(v) or v <= 0.0:
@@ -516,7 +516,7 @@ def _clip_aperture_z(tri, depth):
                     start = polygon[i - 1]
                     a = sign * float(start[2]) - slack
                     b = sign * float(end[2]) - slack
-                    if (a > 0.0) != (b > 0.0):
+                    if (a < 0.0 and b > 0.0) or (a > 0.0 and b < 0.0):
                         denom = a - b
                         t_clip = min(max(a / denom, 0.0), 1.0) if denom != 0.0 else 0.5
                         clipped.append(start + t_clip * (end - start))
@@ -524,7 +524,10 @@ def _clip_aperture_z(tri, depth):
                         clipped.append(end)
                 polygon = clipped
             for i in range(2, len(polygon)):
-                pieces.append((polygon[0], polygon[i - 1], polygon[i]))
+                p0, p1, p2 = polygon[0], polygon[i - 1], polygon[i]
+                area2 = np.cross(p1 - p0, p2 - p0)
+                if float(np.dot(area2, area2)) > 0.0:
+                    pieces.append((p0, p1, p2))
         return np.concatenate((tri_f[inside], np.asarray(pieces, dtype=np.float64).reshape(-1, 3, 3)))
 
 
@@ -537,7 +540,14 @@ def _opening_profile(vertices, faces, window, tolerance):
     """
     if not isinstance(window, WindowSpec):
         raise GuideWindowError("_opening_profile: cần WindowSpec")
-    tol = _pos(tolerance, "tolerance") if tolerance != 0 else 0.0
+    if isinstance(tolerance, (bool, np.bool_, str, bytes)) or not isinstance(
+        tolerance, (int, float, np.integer, np.floating)
+    ):
+        raise GuideWindowError(f"tolerance: {tolerance!r} phải là số")
+    tol_f = float(tolerance)
+    if not math.isfinite(tol_f) or tol_f < 0.0:
+        raise GuideWindowError(f"tolerance: {tol_f} phải hữu hạn >= 0")
+    tol = 0.0 if tol_f == 0.0 else _pos(tolerance, "tolerance")
     v_arr = np.asarray(vertices)
     f_arr = np.asarray(faces)
     if (

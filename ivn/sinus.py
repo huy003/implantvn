@@ -77,6 +77,13 @@ _MIN_CBCT_BONE_MEDIAN_HU = 50.0
 
 RBH_STATUS_CERTIFIED = "CERTIFIED"
 RBH_STATUS_UNKNOWN = "UNKNOWN"
+RBH_STATUS_UNMEASURED = "UNMEASURED"
+_ALLOWED_DOME_RBH_STATUSES = (RBH_STATUS_CERTIFIED, RBH_STATUS_UNKNOWN)
+_ALLOWED_READINESS_RBH_STATUSES = (
+    RBH_STATUS_CERTIFIED,
+    RBH_STATUS_UNKNOWN,
+    RBH_STATUS_UNMEASURED,
+)
 RBH_UNKNOWN_REASON = "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận"
 
 
@@ -382,6 +389,38 @@ def _compose_readiness_metrics(
     ridge_graft_volume_mm3: float | None = None,
     sinus_absent: bool = False,
 ) -> SinusReadinessMetrics:
+    if (
+        isinstance(rbh_status, bool)
+        or not isinstance(rbh_status, str)
+        or rbh_status not in _ALLOWED_READINESS_RBH_STATUSES
+    ):
+        raise SinusError("rbh_status: invalid readiness enum value — fail closed")
+    if rbh_lower_bound_mm is not None:
+        rbh_lower_bound_mm = _validate_finite_float(rbh_lower_bound_mm, "rbh_lower_bound_mm")
+    if rbh_display_mm is not None:
+        rbh_display_mm = _validate_finite_float(rbh_display_mm, "rbh_display_mm")
+    if rbh_discretization_mm is not None:
+        rbh_discretization_mm = _validate_finite_float(
+            rbh_discretization_mm, "rbh_discretization_mm"
+        )
+    if sinus_gap_mm is not None:
+        sinus_gap_mm = _validate_finite_float(sinus_gap_mm, "sinus_gap_mm")
+    if dome_analytic_volume_mm3 is not None:
+        dome_analytic_volume_mm3 = _validate_finite_float(
+            dome_analytic_volume_mm3, "dome_analytic_volume_mm3"
+        )
+    if dome_planned_volume_mm3 is not None:
+        dome_planned_volume_mm3 = _validate_finite_float(
+            dome_planned_volume_mm3, "dome_planned_volume_mm3"
+        )
+    if dome_discretization_uncertainty_mm3 is not None:
+        dome_discretization_uncertainty_mm3 = _validate_finite_float(
+            dome_discretization_uncertainty_mm3, "dome_discretization_uncertainty_mm3"
+        )
+    if ridge_graft_volume_mm3 is not None:
+        ridge_graft_volume_mm3 = _validate_finite_float(
+            ridge_graft_volume_mm3, "ridge_graft_volume_mm3"
+        )
     col_norms = tuple(float(np.linalg.norm(aff[:3, k])) for k in range(3))
     vox_vol = abs(float(np.linalg.det(aff[:3, :3])))
     min_sp = min(col_norms)
@@ -2309,13 +2348,14 @@ def sinus_lift_dome(
     supersample: int = 5,
     bone_affine: np.ndarray | None = None,
     sinus_affine: np.ndarray | None = None,
-    require_certified_rbh: bool = False,
+    require_certified_rbh: bool = True,
 ) -> SinusLiftDomeResult:
     """Simulate an SE(3)-invariant paraboloid sinus floor elevation dome above certified bone.
 
     All clinical parameters (``elevation_height_mm``, ``lift_radius_mm``, ``error_budget_mm``)
     are mandatory with zero hardcoded clinical thresholds. Fails closed with ``SinusError`` on
-    any malformed/NaN/Inf/bool input, mismatched affine, out-of-FOV dome, or FOV-truncated sinus.
+    any malformed/NaN/Inf/bool input, mismatched affine, out-of-FOV dome, FOV-truncated sinus,
+    or uncertified ``RBH = UNKNOWN`` (K11h, ``require_certified_rbh=True`` by default).
     """
     from ivn.geom.geometry import CroppedMask
     from ivn.sinus_lift import SinusLiftError, SinusLiftPlanSpec, simulate_sinus_lift
@@ -2462,7 +2502,9 @@ def sinus_lift_dome(
     except (SinusLiftError, GeometryError) as exc:
         raise SinusError(str(exc)) from exc
 
-    if require_certified_rbh and lift_res.residual_bone_height_mm is None:
+    if require_certified_rbh and (
+        lift_res.residual_bone_height_mm is None or lift_res.rbh_status != RBH_STATUS_CERTIFIED
+    ):
         raise SinusError(
             "sinus_lift_dome: RBH lower bound is uncertified (UNKNOWN) under require_certified_rbh=True — fail closed"
         )
@@ -2640,9 +2682,17 @@ def sinus_readiness_metrics(
                 rbh_result.rbh_lower_bound_mm, "rbh_result.rbh_lower_bound_mm"
             )
         raw_stat = rbh_result.provenance.get("rbh_status")
+        if raw_stat is not None and (
+            isinstance(raw_stat, bool)
+            or not isinstance(raw_stat, str)
+            or raw_stat not in _ALLOWED_DOME_RBH_STATUSES
+        ):
+            raise SinusError(
+                "rbh_result.provenance['rbh_status']: invalid enum value — fail closed"
+            )
         rbh_stat = (
-            str(raw_stat)
-            if raw_stat in (RBH_STATUS_CERTIFIED, RBH_STATUS_UNKNOWN)
+            raw_stat
+            if raw_stat in _ALLOWED_DOME_RBH_STATUSES
             else (RBH_STATUS_CERTIFIED if rbh_lb is not None else RBH_STATUS_UNKNOWN)
         )
         if bool(rbh_result.provenance.get("truncated_sinus")):
@@ -2664,17 +2714,56 @@ def sinus_readiness_metrics(
         dome_ana = _validate_finite_float(
             dome_result.analytic_volume_mm3, "dome_result.analytic_volume_mm3"
         )
+        if dome_ana <= 0.0:
+            raise SinusError("dome_result.analytic_volume_mm3 must be > 0")
         dome_plan = _validate_finite_float(
             dome_result.planned_volume_mm3, "dome_result.planned_volume_mm3"
         )
+        if dome_plan < 0.0:
+            raise SinusError("dome_result.planned_volume_mm3 must be >= 0")
         dome_unc = _validate_finite_float(
             dome_result.discretization_uncertainty_mm3,
             "dome_result.discretization_uncertainty_mm3",
         )
+        if dome_unc < 0.0:
+            raise SinusError("dome_result.discretization_uncertainty_mm3 must be >= 0")
+        raw_dome_stat = dome_result.rbh_status
+        if (
+            isinstance(raw_dome_stat, bool)
+            or not isinstance(raw_dome_stat, str)
+            or raw_dome_stat not in _ALLOWED_DOME_RBH_STATUSES
+        ):
+            raise SinusError(
+                "dome_result.rbh_status: invalid enum value (expected 'CERTIFIED' or 'UNKNOWN') — fail closed"
+            )
+        dome_disp = _validate_finite_float(
+            dome_result.rbh_display_mm, "dome_result.rbh_display_mm"
+        )
+        if dome_disp < 0.0:
+            raise SinusError("dome_result.rbh_display_mm must be >= 0")
+        dome_lb: float | None = None
+        if dome_result.rbh_lower_bound_mm is not None:
+            dome_lb = _validate_finite_float(
+                dome_result.rbh_lower_bound_mm, "dome_result.rbh_lower_bound_mm"
+            )
+            if dome_lb < 0.0:
+                raise SinusError("dome_result.rbh_lower_bound_mm must be >= 0")
+        if raw_dome_stat == RBH_STATUS_CERTIFIED and dome_lb is None:
+            raise SinusError(
+                "dome_result: CERTIFIED rbh_status requires finite rbh_lower_bound_mm — fail closed"
+            )
+        if raw_dome_stat == RBH_STATUS_UNKNOWN and dome_lb is not None:
+            raise SinusError(
+                "dome_result: UNKNOWN rbh_status cannot carry a certified rbh_lower_bound_mm — fail closed"
+            )
         if rbh_result is None:
-            rbh_stat = str(dome_result.rbh_status)
-            rbh_lb = dome_result.rbh_lower_bound_mm
-            rbh_disp = float(dome_result.rbh_display_mm)
+            if trunc_sinus:
+                rbh_stat = RBH_STATUS_UNKNOWN
+                rbh_lb = None
+            else:
+                rbh_stat = raw_dome_stat
+                rbh_lb = dome_lb
+            rbh_disp = dome_disp
 
     ridge_vol: float | None = None
     if ridge_graft_mesh_vf is not None:
