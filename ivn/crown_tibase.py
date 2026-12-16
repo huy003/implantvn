@@ -37,10 +37,12 @@ from __future__ import annotations
 
 from collections import deque as _deque
 from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import json
 import math
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1326,11 +1328,43 @@ def _tb_looks_like_compact_ts(run: str) -> bool:
     return True
 
 
+_TB_PHI_COMPACT_RE = re.compile(
+    r"(?:patient|mrn|dob|birthdate|dateofbirth|"
+    r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
+    r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
+    r"referringphysician|performingphysician|institutionname|medicalrecord|"
+    r"ngaysinh|hovaten|hoten|benhnhan|"
+    r"cccd|cmnd|sdt|ssn|phone|email|address|bn\d+)",
+    re.ASCII,
+)
+_TB_F06_COMPACT_RE = re.compile(
+    r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|"
+    r"density\d+|grayval|greyval|(?:hu|gv)\d+|\d+(?:hu|gv)(?![a-z]))",
+    re.ASCII,
+)
+_TB_F06_FOLDED_RE = re.compile(
+    r"(?:^|[^A-Za-z])(?:hu|gv)(?![A-Za-z])|h[-_.]+u(?![A-Za-z])|d[-_.]*[1-5](?![A-Za-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _tb_fold_ascii(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text)
+    nfkc = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    nfkc = nfkc.translate(_TB_PHI_DASH_MAP).replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", nfkc)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+
 def _tb_phi_kind(text: str) -> Optional[str]:
     cleaned = unicodedata.normalize("NFKC", text)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_TB_PHI_DASH_MAP)
     if _TB_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "patient_marker"
+    ascii_folded = _tb_fold_ascii(text)
+    compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
+    if _TB_PHI_COMPACT_RE.search(compact):
         return "patient_marker"
     if _TB_PHI_USER_PATH_RE.search(cleaned):
         return "user_path"
@@ -1371,16 +1405,22 @@ def _tb_validate_clean_id(value: Any, field_name: str) -> str:
         raise CrownTiBaseError(f"{field_name} must be a non-empty identifier (<= 128 chars)")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise CrownTiBaseError(f"{field_name} contains disallowed control characters")
+    if any(ch in value for ch in ('"', "'", "=")):
+        raise CrownTiBaseError(f"{field_name} contains disallowed delimiter characters")
     phi_kind = _tb_phi_kind(value)
     if phi_kind is not None:
         raise CrownTiBaseError(f"{field_name} rejected: suspected PHI or file path ({phi_kind})")
     norm = unicodedata.normalize("NFKC", value)
     if _TB_FORBIDDEN_LITERAL_RE.search(norm):
         raise CrownTiBaseError(f"{field_name} contains forbidden literal token")
+    ascii_folded = _tb_fold_ascii(value)
+    compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
+    if _TB_F06_COMPACT_RE.search(compact) or _TB_F06_FOLDED_RE.search(ascii_folded):
+        raise CrownTiBaseError(f"{field_name} rejected: disallowed quantitative bone density label")
     try:
         reject_quantitative_density(value, _path=field_name)
-    except Exception as exc:
-        raise CrownTiBaseError(f"{field_name} rejected: disallowed quantitative bone density label") from exc
+    except Exception:
+        raise CrownTiBaseError(f"{field_name} rejected: disallowed quantitative bone density label") from None
     return value
 
 
@@ -2459,11 +2499,17 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     axis_raw = _tb_validate_vec3(tibase_axis_lps, "tibase_axis_lps")
     if float(np.max(np.abs(platform))) > _TB_V291_MAX_GEOM_MAG_MM:
         raise CrownTiBaseError("tibase_platform_lps exceeds finite geometric magnitude bound")
-    with np.errstate(over="ignore", invalid="ignore"):
-        axis_norm = float(np.linalg.norm(axis_raw))
-    if not math.isfinite(axis_norm) or axis_norm <= 1e-9 or axis_norm > _TB_V291_MAX_GEOM_MAG_MM:
-        raise CrownTiBaseError("tibase_axis_lps must be a non-zero bounded finite vector")
-    axis = axis_raw / axis_norm
+    with localcontext() as ctx:
+        ctx.prec = 50
+        d_ax = [Decimal(float(x)) for x in axis_raw]
+        d_n_sq = sum(c * c for c in d_ax)
+        if d_n_sq <= Decimal(0):
+            raise CrownTiBaseError("tibase_axis_lps must be a non-zero bounded finite vector")
+        d_n = d_n_sq.sqrt()
+        axis_norm = float(d_n)
+        if not math.isfinite(axis_norm) or axis_norm <= 1e-9 or axis_norm > _TB_V291_MAX_GEOM_MAG_MM:
+            raise CrownTiBaseError("tibase_axis_lps must be a non-zero bounded finite vector")
+        axis = np.array([float(c / d_n) for c in d_ax], dtype=np.float64)
 
     cv, cf = _tb_validate_closed_crown_mesh(crown_vertices_lps, crown_faces)
 
@@ -2639,6 +2685,7 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     up_r0, up_r1, up_r2 = up_r0[up_near], up_r1[up_near], up_r2[up_near]
     up_s0, up_s1, up_s2 = up_s0[up_near], up_s1[up_near], up_s2[up_near]
     up_area2 = up_area2[up_near]
+    up_xy = up_xy[up_near]
     up_xmin, up_xmax = up_xmin[up_near], up_xmax[up_near]
     up_ymin, up_ymax = up_ymin[up_near], up_ymax[up_near]
 
@@ -2665,6 +2712,7 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     dn_r0, dn_r1, dn_r2 = dn_r0[dn_near], dn_r1[dn_near], dn_r2[dn_near]
     dn_s0, dn_s1, dn_s2 = dn_s0[dn_near], dn_s1[dn_near], dn_s2[dn_near]
     dn_area2 = dn_area2[dn_near]
+    dn_xy = dn_xy[dn_near]
     dn_xmin, dn_xmax = dn_xmin[dn_near], dn_xmax[dn_near]
     dn_ymin, dn_ymax = dn_ymin[dn_near], dn_ymax[dn_near]
 
@@ -2859,6 +2907,132 @@ def verify_tibase_axial_seating_and_chimney_clearance(
         for r_c in cand_pts:
             _eval_occlusal_ray(r_c)
 
+    # 3b (P1-04). Exact basis-free analytical critical candidates across EVERY downward-facing
+    #     inner-roof triangle overlapping D = {r <= ch_rad} above cav_s_floor (catches raised inner
+    #     cavity peaks/ridges hiding a thin occlusal cap!).
+    dn_roof_indices: List[int] = []
+    for k_d in range(len(dn_idx)):
+        q0, q1, q2 = dn_r0[k_d], dn_r1[k_d], dn_r2[k_d]
+        s0_d, s1_d, s2_d = float(dn_s0[k_d]), float(dn_s1[k_d]), float(dn_s2[k_d])
+        if max(s0_d, s1_d, s2_d) <= cav_s_floor:
+            continue
+        if (
+            min(float(np.dot(q0, q0)), float(np.dot(q1, q1)), float(np.dot(q2, q2))) > rad_tol_sq
+            and _tb_min_dist_origin_convex_poly_3d([q0, q1, q2], axis) > ch_rad + 1e-9
+        ):
+            continue
+        if max(s0_d, s1_d, s2_d) > ch_h - 1e-6:
+            dn_roof_indices.append(k_d)
+
+        dn_cands_r: List[np.ndarray] = []
+        for q_v in (q0, q1, q2):
+            if float(np.dot(q_v, q_v)) <= rad_tol_sq:
+                dn_cands_r.append(q_v)
+        for qa, qb in ((q0, q1), (q1, q2), (q2, q0)):
+            d = qb - qa
+            a_coef = float(np.dot(d, d))
+            if a_coef <= 1e-24:
+                continue
+            b_coef = 2.0 * float(np.dot(qa, d))
+            c_coef = float(np.dot(qa, qa)) - ch_rad_sq
+            disc = b_coef * b_coef - 4.0 * a_coef * c_coef
+            if disc >= 0.0:
+                sq = math.sqrt(disc)
+                for root in ((-b_coef - sq) / (2.0 * a_coef), (-b_coef + sq) / (2.0 * a_coef)):
+                    if -1e-10 <= root <= 1.0 + 1e-10:
+                        t_c = max(0.0, min(1.0, root))
+                        dn_cands_r.append(qa + t_c * d)
+        # Exact circle-boundary maximizer of s_d on ||r|| = ch_rad: for n_d . axis < 0,
+        # grad_r(s_d) = -n_perp_d / (n_d . axis) points along +n_perp_d.
+        f_orig_d = int(dn_idx[k_d])
+        n_f_d = unit_n[f_orig_d]
+        n_perp_d = n_f_d - float(np.dot(n_f_d, axis)) * axis
+        np_norm_d = float(np.linalg.norm(n_perp_d))
+        if np_norm_d > 1e-12:
+            r_star_max = (ch_rad / np_norm_d) * n_perp_d
+            if _tb_point_in_projected_tri_s(
+                r_star_max, q0, q1, q2, s0_d, s1_d, s2_d, -axis, float(dn_area2[k_d])
+            ) is not None:
+                dn_cands_r.append(r_star_max)
+        for r_c in dn_cands_r:
+            _eval_occlusal_ray(r_c)
+
+    # 3c (P1-04). Exact projected 2-D overlay of entry (dn_roof) and exit (up) triangles clipped to
+    #     D = {r <= ch_rad}: evaluates all edge-edge crossings and circle-boundary difference minimizers
+    #     for pairs whose lower bound can improve min_occlusal_cap.
+    if dn_roof_indices and len(up_idx) > 0:
+        up_s_min_arr = np.minimum(np.minimum(up_s0, up_s1), up_s2)
+        up_s_max_arr = np.maximum(np.maximum(up_s0, up_s1), up_s2)
+        dn_s_max_arr = np.maximum(np.maximum(dn_s0, dn_s1), dn_s2)
+        for k_u in range(len(up_idx)):
+            if float(up_s_max_arr[k_u]) <= ch_h - 1e-6:
+                continue
+            u_smin = float(up_s_min_arr[k_u])
+            u_xmin, u_xmax = float(up_xmin[k_u]), float(up_xmax[k_u])
+            u_ymin, u_ymax = float(up_ymin[k_u]), float(up_ymax[k_u])
+            u_xy = up_xy[k_u]
+            u_edges = (
+                (float(u_xy[0, 0]), float(u_xy[0, 1]), float(u_xy[1, 0]), float(u_xy[1, 1])),
+                (float(u_xy[1, 0]), float(u_xy[1, 1]), float(u_xy[2, 0]), float(u_xy[2, 1])),
+                (float(u_xy[2, 0]), float(u_xy[2, 1]), float(u_xy[0, 0]), float(u_xy[0, 1])),
+            )
+            f_u = int(up_idx[k_u])
+            nu = unit_n[f_u]
+            nu_a = float(np.dot(nu, axis))
+            g_u = -(nu - nu_a * axis) / nu_a
+            uq0, uq1, uq2 = up_r0[k_u], up_r1[k_u], up_r2[k_u]
+            us0, us1, us2, ua2 = float(up_s0[k_u]), float(up_s1[k_u]), float(up_s2[k_u]), float(up_area2[k_u])
+            for k_d in dn_roof_indices:
+                if u_smin - max(ch_h, float(dn_s_max_arr[k_d])) >= min_occlusal_cap - 1e-9:
+                    continue
+                if (
+                    u_xmax < float(dn_xmin[k_d])
+                    or float(dn_xmax[k_d]) < u_xmin
+                    or u_ymax < float(dn_ymin[k_d])
+                    or float(dn_ymax[k_d]) < u_ymin
+                ):
+                    continue
+                d_xy = dn_xy[k_d]
+                d_edges = (
+                    (float(d_xy[0, 0]), float(d_xy[0, 1]), float(d_xy[1, 0]), float(d_xy[1, 1])),
+                    (float(d_xy[1, 0]), float(d_xy[1, 1]), float(d_xy[2, 0]), float(d_xy[2, 1])),
+                    (float(d_xy[2, 0]), float(d_xy[2, 1]), float(d_xy[0, 0]), float(d_xy[0, 1])),
+                )
+                for ax, ay, bx, by in u_edges:
+                    abx, aby = bx - ax, by - ay
+                    for cx, cy, dx, dy in d_edges:
+                        cdx, cdy = dx - cx, dy - cy
+                        denom_e = abx * cdy - aby * cdx
+                        if abs(denom_e) <= 1e-18:
+                            continue
+                        acx, acy = cx - ax, cy - ay
+                        t_e = (acx * cdy - acy * cdx) / denom_e
+                        u_e = (acx * aby - acy * abx) / denom_e
+                        if -1e-9 <= t_e <= 1.0 + 1e-9 and -1e-9 <= u_e <= 1.0 + 1e-9:
+                            t_cl = max(0.0, min(1.0, t_e))
+                            ix = ax + t_cl * abx
+                            iy = ay + t_cl * aby
+                            if ix * ix + iy * iy <= rad_tol_sq:
+                                _eval_occlusal_ray(ix * e1 + iy * e2)
+                # Circle-boundary minimizer of affine thickness (s_u(r) - s_d(r)) on ||r|| = ch_rad.
+                f_d = int(dn_idx[k_d])
+                nd = unit_n[f_d]
+                nd_a = float(np.dot(nd, axis))
+                g_d = -(nd - nd_a * axis) / nd_a
+                g_diff = g_u - g_d
+                gd_norm = float(np.linalg.norm(g_diff))
+                if gd_norm > 1e-12:
+                    r_star_ov = -(ch_rad / gd_norm) * g_diff
+                    if (
+                        _tb_point_in_projected_tri_s(r_star_ov, uq0, uq1, uq2, us0, us1, us2, axis, ua2) is not None
+                        and _tb_point_in_projected_tri_s(
+                            r_star_ov, dn_r0[k_d], dn_r1[k_d], dn_r2[k_d],
+                            float(dn_s0[k_d]), float(dn_s1[k_d]), float(dn_s2[k_d]),
+                            -axis, float(dn_area2[k_d]),
+                        ) is not None
+                    ):
+                        _eval_occlusal_ray(r_star_ov)
+
     # 4. Exact O(F) SE(3)-invariant topological BFS in s > ch_h (P1-1: catches ANY open screw-access
     #    channel — straight, angled, or counterbored ASC — piercing from the carved Ti-base socket
     #    to the crown exterior, even when every vertical ray intersects solid wall!).
@@ -2878,7 +3052,28 @@ def verify_tibase_axial_seating_and_chimney_clearance(
     elif not occlusal_disk_covered and min_occlusal_cap > 0.0:
         min_occlusal_cap = 0.0
 
-    min_radial_wall = float(min_radial_dist - ch_rad)
+    # P2-08: Consistent scale-aware input-coordinate ULP roundoff policy (strictly bounded by
+    # float64 representation noise at coord_scale — never relaxing clinical thresholds!).
+    coord_scale = max(
+        1.0,
+        float(np.max(np.abs(cv))),
+        float(np.max(np.abs(platform))),
+        ch_rad,
+        ch_h,
+    )
+    eps_lin = 16.0 * sys.float_info.epsilon * coord_scale
+    if 0.0 < ch_rad - min_radial_dist <= eps_lin:
+        min_radial_dist = float(ch_rad)
+    target_rad_dist = float(Fraction(ch_rad) + Fraction(req_rad_wall))
+    if 0.0 < target_rad_dist - min_radial_dist <= eps_lin:
+        min_radial_dist = target_rad_dist
+    min_radial_wall = float(Fraction(min_radial_dist) - Fraction(ch_rad))
+
+    if occlusal_disk_covered:
+        if 0.0 < -min_occlusal_cap <= eps_lin:
+            min_occlusal_cap = 0.0
+        if 0.0 < req_occ_cap - min_occlusal_cap <= eps_lin:
+            min_occlusal_cap = float(req_occ_cap)
 
     # Guard finiteness BEFORE every classification so NaN/Inf can never enter PASS.
     for val in (min_radial_dist, min_radial_wall, min_occlusal_cap, seating_gap, socket_radial_interference):

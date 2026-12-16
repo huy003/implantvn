@@ -57,6 +57,7 @@ Core geometric and clinical-safety invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 from typing import Optional, Tuple, Union
 
@@ -1561,6 +1562,74 @@ def _check_tenting_limits(du: float, dv: float, height: float, slope: float, asp
         raise SinusLiftError("Invalid grid spacing or tenting limits")
 
 
+def _check_tenting_geometry_bounds(
+    du: float,
+    dv: float,
+    peak: float,
+    slope: float,
+    n_lifted: int,
+    area: float,
+    volume: float,
+) -> None:
+    """Enforce exact discrete-geometry slope & volume lower bounds on SinusMembraneTentingQC."""
+    if n_lifted <= 0:
+        return
+    cell_area = du * dv
+    lift_thr = max(_TENTING_ABS_FLOOR_MM, _TENTING_REL_FLOOR_FRAC * peak)
+    drop = peak - lift_thr
+    if drop <= 0.0:
+        return
+    if n_lifted == 1:
+        # Single lifted vertex: area must be an exact single-vertex trapezoidal dual weight
+        # (0.25 corner, 0.5 edge, or 1.0 interior) and volume == peak * area exactly.
+        if not any(
+            math.isclose(area, w * cell_area, rel_tol=1e-12, abs_tol=1e-15)
+            for w in (0.25, 0.5, 1.0)
+        ):
+            raise SinusLiftError("Inconsistent single-cell tenting footprint area")
+        if not math.isclose(volume, peak * area, rel_tol=1e-12, abs_tol=1e-15):
+            raise SinusLiftError("Inconsistent single-cell tenting volume")
+        # Both u- and v-neighbors in a >=3x3 grid are unlifted (<= lift_thr), so the 2x2
+        # cell-corner 2-D gradient is at least (peak - lift_thr) * hypot(1/du, 1/dv).
+        min_grad = drop * math.hypot(1.0 / du, 1.0 / dv)
+        min_slope = math.degrees(math.atan(min_grad))
+        if not math.isfinite(min_slope) or slope < min_slope - 1e-9:
+            raise SinusLiftError("Tenting slope violates single-point geometric gradient lower bound")
+        return
+
+    # General n_lifted >= 2 volume lower bound: at least one vertex attains peak, all others > lift_thr.
+    w_peak_min = max(0.25, area / cell_area - float(n_lifted - 1))
+    min_vol = peak * (w_peak_min * cell_area) + lift_thr * max(0.0, area - w_peak_min * cell_area)
+    if not math.isfinite(min_vol) or volume < min_vol * (1.0 - 1e-9) - 1e-15:
+        raise SinusLiftError("Tenting volume below geometric lower bound for peak and lifted footprint")
+
+    max_step = max(du, dv)
+    diag_step = math.hypot(du, dv)
+    if n_lifted < 9:
+        if n_lifted == 2:
+            denom = max_step
+        elif n_lifted == 3:
+            denom = diag_step
+        elif n_lifted <= 5:
+            denom = 2.0 * max_step
+        elif n_lifted <= 7:
+            denom = 3.0 * max_step
+        else:
+            denom = 2.0 * diag_step
+        min_slope = math.degrees(math.atan(drop / denom))
+        if not math.isfinite(min_slope) or slope < min_slope - 1e-9:
+            raise SinusLiftError("Tenting slope violates small-footprint geometric gradient lower bound")
+    else:
+        # For n >= 9 on an M x N grid (M, N >= 3), if slope is too shallow to drop from peak to
+        # lift_thr within (n // 3 + 1) grid steps, the entire grid must be lifted and bounded below.
+        grad_cap = math.tan(math.radians(slope)) if slope < 90.0 else math.inf
+        max_drop_span = grad_cap * float((n_lifted // 3) + 1) * max_step
+        if math.isfinite(max_drop_span) and max_drop_span < drop * (1.0 - 1e-9):
+            min_full_vol = area * (peak - max_drop_span)
+            if math.isfinite(min_full_vol) and volume < min_full_vol * (1.0 - 1e-6) - 1e-15:
+                raise SinusLiftError("Tenting slope and volume violate geometric continuity lower bound")
+
+
 def _tenting_failures(
     peak: float,
     slope: float,
@@ -1662,6 +1731,7 @@ class SinusMembraneTentingQC:
             or cc != expected_cc
         ):
             raise SinusLiftError("Inconsistent tenting geometry")
+        _check_tenting_geometry_bounds(du, dv, peak, slope, self.n_lifted_cells, area, volume)
         reasons = _tenting_failures(peak, slope, self.tenting_aspect_ratio, *limits)
         if (
             type(self.failure_reasons) is not tuple
@@ -1679,6 +1749,7 @@ _SINUS_TENTING_FIELD_NAMES = frozenset(SinusMembraneTentingQC.__dataclass_fields
 def _tenting_grid(source: object, rbh_status: str) -> np.ndarray:
     from ivn.graft_region import _augmentation_table
 
+    lift_result: Optional[SinusLiftResult] = None
     if isinstance(source, SinusLiftResult):
         # Legacy results carry only a 3-D graft mask. Its voxel K direction
         # need not coincide with the implant axis. Never project it implicitly.
@@ -1690,31 +1761,69 @@ def _tenting_grid(source: object, rbh_status: str) -> np.ndarray:
             raise SinusLiftError("SinusLiftResult must carry not_a_biological_prediction=True")
         if type(source.rbh_status) is not str or source.rbh_status != rbh_status:
             raise SinusLiftError("Lift result and requested RBH status disagree")
+        budget = source.error_budget_mm
+        elev_h = source.elevation_height_mm
+        p_vol_mm3 = source.planned_volume_mm3
+        p_vol_cm3 = source.planned_volume_cm3
+        unc_mm3 = source.discretization_uncertainty_mm3
+        if (
+            any(type(x) is not float or not math.isfinite(x) or x < 0.0 for x in (budget, elev_h, p_vol_mm3, p_vol_cm3, unc_mm3))
+            or not math.isclose(p_vol_cm3, p_vol_mm3 / 1000.0, rel_tol=1e-9, abs_tol=1e-12)
+        ):
+            raise SinusLiftError("SinusLiftResult carries invalid budget, elevation, or planned volume fields")
         if rbh_status == "CERTIFIED":
             rbh_val = source.residual_bone_height_mm
             lb_val = source.rbh_lower_bound_mm
+            rbh_after = source.rbh_after_budget_mm
+            lb_after = source.rbh_lower_bound_after_budget_mm
             if (
                 type(rbh_val) is not float
                 or type(lb_val) is not float
-                or not math.isfinite(rbh_val)
-                or not math.isfinite(lb_val)
+                or type(rbh_after) is not float
+                or type(lb_after) is not float
+                or not all(math.isfinite(x) for x in (rbh_val, lb_val, rbh_after, lb_after))
                 or rbh_val < 0.0
                 or lb_val < 0.0
                 or not math.isclose(lb_val, rbh_val, rel_tol=1e-12, abs_tol=1e-12)
             ):
                 raise SinusLiftError(
-                    "Certified SinusLiftResult requires matching finite non-negative RBH lower bound"
+                    "Certified SinusLiftResult requires finite non-negative RBH lower bound and finite post-budget RBH"
                 )
-        for name in ("lift_heights_mm", "lift_height_grid_mm", "height_grid_mm"):
-            grid = getattr(source, name, None)
-            if grid is not None:
-                source = grid
-                break
+            f_rbh, f_lb, f_bud = Fraction(rbh_val), Fraction(lb_val), Fraction(budget)
+            f_tol = max(Fraction(1, 10**12) * max(abs(f_rbh), abs(f_bud), Fraction(1)), Fraction(1, 10**12))
+            if (
+                abs(Fraction(rbh_after) - (f_rbh - f_bud)) > f_tol
+                or abs(Fraction(lb_after) - (f_lb - f_bud)) > f_tol
+            ):
+                raise SinusLiftError(
+                    "Certified SinusLiftResult post-budget RBH fields violate rbh - error_budget_mm"
+                )
         else:
+            for opt_after in (source.rbh_after_budget_mm, source.rbh_lower_bound_after_budget_mm):
+                if opt_after is not None and (type(opt_after) is not float or not math.isfinite(opt_after)):
+                    raise SinusLiftError("SinusLiftResult post-budget RBH field must be None or finite float")
+
+        attached_grids = [
+            (name, getattr(source, name, None))
+            for name in ("lift_heights_mm", "lift_height_grid_mm", "height_grid_mm")
+            if getattr(source, name, None) is not None
+        ]
+        if not attached_grids:
             raise SinusLiftError("An explicit 2-D lift height grid is required")
+        if len(attached_grids) > 1:
+            raise SinusLiftError("Multiple conflicting lift height grid attributes are attached to SinusLiftResult")
+        lift_result = source
+        source = attached_grids[0][1]
     h = _augmentation_table(source, grid=True)
     if np.any(h < 0.0):
         raise SinusLiftError("Lift heights must be nonnegative")
+    if lift_result is not None:
+        if (
+            float(h.max()) <= _TENTING_ABS_FLOOR_MM
+            and lift_result.elevation_height_mm > _TENTING_ABS_FLOOR_MM
+            and lift_result.planned_volume_mm3 > lift_result.discretization_uncertainty_mm3 + 1e-12
+        ):
+            raise SinusLiftError("All-zero lift height grid conflicts with positive planned elevation volume")
     return h
 
 

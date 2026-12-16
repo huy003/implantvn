@@ -1171,35 +1171,43 @@ def _check_augmentation_id(value: object) -> None:
         or value.endswith(".")
     ):
         raise GraftRegionError("Invalid technical identifier")
-    compact = re.sub(r"[-._]", "", value)
+    compact = re.sub(r"[^A-Za-z0-9]+", "", value).lower()
     if (
         re.search(r"\d{9,}", value)
         or re.search(r"\d{9,}", compact)
         or re.search(
-            r"(?:patient|mrn|dob|birth[-_.]*date|date[-_.]*of[-_.]*birth|"
-            r"ngay[-_.]*sinh|ho[-_.]*va[-_.]*ten|ho[-_.]*ten|benh[-_.]*nhan|"
+            r"(?:patient|mrn|dob|birthdate|dateofbirth|"
+            r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
+            r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
+            r"referringphysician|performingphysician|institutionname|medicalrecord|"
+            r"ngaysinh|hovaten|hoten|benhnhan|"
             r"cccd|cmnd|sdt|ssn|phone|email|address|"
-            r"hounsfield|misch|lekholm|zarb|calibrated|bone[-_.]*density|"
-            r"density[-_.]*\d+|gray[-_.]*val|grey[-_.]*val)",
-            value,
-            re.IGNORECASE | re.ASCII,
-        )
-        or re.search(
-            r"(?:^|[^A-Za-z0-9]|_)(?:bn|(?:nan|inf|infinity|true|false)(?![A-Za-z0-9])|"
-            r"d[-_.]?[1-5](?![A-Za-z0-9]))",
-            value,
-            re.IGNORECASE | re.ASCII,
-        )
-        or re.search(
-            r"(?:^|[^A-Za-z])(?:h[-_.]u|hu|gv)(?![A-Za-z])|(?:hu|gv)\d+",
-            value,
-            re.IGNORECASE | re.ASCII,
-        )
-        or re.search(
-            r"(?:H[-_.]U(?![a-z])|HU(?![a-z])|GV(?![a-z])|BN\d+|D[-_.]?[1-5](?![A-Za-z0-9]))",
-            value,
+            r"hounsfield|misch|lekholm|zarb|calibrated|bonedensity|"
+            r"density\d+|grayval|greyval)",
+            compact,
             re.ASCII,
         )
+        or re.search(
+            r"(?:^|[^A-Za-z0-9]|_)(?:bn|(?:nan|inf|infinity|true|false|none|null)(?![A-Za-z0-9]))",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
+            r"(?:^|[^A-Za-z])(?:hu|gv)(?![A-Za-z])|h[-_.]+u(?![A-Za-z])",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
+            r"(?:hu|gv)\d+|\d+(?:hu|gv)(?![a-z])",
+            compact,
+            re.ASCII,
+        )
+        or re.search(
+            r"d[-_.]*[1-5](?![A-Za-z0-9])",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(r"bn\d+", compact, re.ASCII)
     ):
         raise GraftRegionError("Invalid technical identifier")
     try:

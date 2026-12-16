@@ -731,6 +731,45 @@ def sinus_and_graft_augmentation_summary(graft_estimate=None, tenting_qc=None, *
                 or qc.lifted_volume_cc != vol_cc
             ):
                 raise SinusAugmentationQCError("Inconsistent tenting geometry")
+            if qc.n_lifted_cells > 0:
+                lift_thr = max(1e-6, 1e-3 * qc.peak_lift_mm)
+                drop = qc.peak_lift_mm - lift_thr
+                du_qc, dv_qc = qc.grid_spacing_u_mm, qc.grid_spacing_v_mm
+                if drop > 0.0:
+                    if qc.n_lifted_cells == 1:
+                        if not any(
+                            math.isclose(area, w * cell_area, rel_tol=1e-12, abs_tol=1e-15)
+                            for w in (0.25, 0.5, 1.0)
+                        ) or not math.isclose(qc.lifted_volume_mm3, qc.peak_lift_mm * area, rel_tol=1e-12, abs_tol=1e-15):
+                            raise SinusAugmentationQCError("Inconsistent single-cell tenting geometry")
+                        min_slope_1 = math.degrees(math.atan(drop * math.hypot(1.0 / du_qc, 1.0 / dv_qc)))
+                        if not math.isfinite(min_slope_1) or qc.max_slope_deg < min_slope_1 - 1e-9:
+                            raise SinusAugmentationQCError("Tenting slope violates single-cell geometric bound")
+                    else:
+                        w_peak_min = max(0.25, area / cell_area - float(qc.n_lifted_cells - 1))
+                        min_vol = qc.peak_lift_mm * (w_peak_min * cell_area) + lift_thr * max(0.0, area - w_peak_min * cell_area)
+                        if not math.isfinite(min_vol) or qc.lifted_volume_mm3 < min_vol * (1.0 - 1e-9) - 1e-15:
+                            raise SinusAugmentationQCError("Tenting volume below geometric lower bound")
+                        max_step = max(du_qc, dv_qc)
+                        diag_step = math.hypot(du_qc, dv_qc)
+                        if qc.n_lifted_cells < 9:
+                            denom_s = (
+                                max_step if qc.n_lifted_cells == 2
+                                else diag_step if qc.n_lifted_cells == 3
+                                else 2.0 * max_step if qc.n_lifted_cells <= 5
+                                else 3.0 * max_step if qc.n_lifted_cells <= 7
+                                else 2.0 * diag_step
+                            )
+                            min_slope_n = math.degrees(math.atan(drop / denom_s))
+                            if not math.isfinite(min_slope_n) or qc.max_slope_deg < min_slope_n - 1e-9:
+                                raise SinusAugmentationQCError("Tenting slope violates small-footprint geometric bound")
+                        else:
+                            grad_cap = math.tan(math.radians(qc.max_slope_deg)) if qc.max_slope_deg < 90.0 else math.inf
+                            max_drop_span = grad_cap * float((qc.n_lifted_cells // 3) + 1) * max_step
+                            if math.isfinite(max_drop_span) and max_drop_span < drop * (1.0 - 1e-9):
+                                min_full_vol = area * (qc.peak_lift_mm - max_drop_span)
+                                if math.isfinite(min_full_vol) and qc.lifted_volume_mm3 < min_full_vol * (1.0 - 1e-6) - 1e-15:
+                                    raise SinusAugmentationQCError("Tenting slope and volume violate geometric bound")
             if qc.peak_lift_mm > qc.max_lift_height_mm:
                 reasons.append("excessive_lift_height")
             if qc.max_slope_deg > qc.max_membrane_slope_deg:
