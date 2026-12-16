@@ -603,15 +603,23 @@ _DIAG_PHI_PHONE_DOMESTIC_RES = (
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _DIAG_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
 _DIAG_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
-_DIAG_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_DIAG_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
+_DIAG_PHI_CAMEL_RE = re.compile(
+    r"(?<=[a-z])(?:Patient|BirthDate|BirthTime|DateOfBirth|FirstName|LastName|FullName|GivenName|FamilyName|MedicalRecord|NationalID)"
+)
 _DIAG_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\W_])"
-    r"(?:patient(?:[\s_-]*(?:name|id))?"
-    r"|b[eệ]nh[\s_-]*nh[aâ]n"
-    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n"
-    r"|ng[aà]y[\s_-]*sinh"
-    r"|dob|bn|mrn|cccd|cmnd|s[dđ]t)"
-    r"[\"']?\s*[:=](?:\s*\S|\s*$)",
+    r"(?:"
+    r"(?:^|[^A-Za-z])patient"
+    r"|(?:^|[\W_])(?:birth[\s_-]*date|birth[\s_-]*time|date[\s_-]*of[\s_-]*birth"
+    r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|sur[\s_-]*name"
+    r"|medical[\s_-]*record|national[\s_-]*id|accession[\s_-]*num(?:ber)?"
+    r"|study[\s_-]*instance[\s_-]*uid|series[\s_-]*instance[\s_-]*uid"
+    r"|passport|bhyt"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n|t[eê]n[\s_-]*b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n|ng[aà]y[\s_-]*sinh|[dđ][iị]a[\s_-]*ch[iỉ])(?:$|[\W_])"
+    r"|(?:^|[\W_])(?:dob|bn|mrn|cccd|cmnd|s[dđ]t|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
+    r"|(?:^|[\W_])(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)(?:[\s_-]+[A-Za-z0-9]|$)"
+    r")",
     re.IGNORECASE,
 )
 # Character-class path regexes avoid triggering portability static path scanners.
@@ -631,6 +639,7 @@ _DIAG_FORBIDDEN_LITERAL_RE = re.compile(
 _DIAG_F06_DENSITY_RE = re.compile(
     r"(?:"
     r"(?:^|[\W_])hounsfield(?:$|[\W_])"
+    r"|(?:^|[\W_])hu(?:$|[\W_])"
     r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
     r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
     r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
@@ -645,25 +654,12 @@ _DIAG_DASH_MAP = {
 }
 
 
-def _diag_looks_like_compact_ts(run: str) -> bool:
-    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
-        return False
-    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
-    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
-        return False
-    if len(run) >= 12 and int(run[10:12]) > 59:
-        return False
-    if len(run) == 14 and int(run[12:14]) > 59:
-        return False
-    return True
-
-
 def _diag_phi_kind(text: str, *, check_path_tokens: bool = True) -> Optional[str]:
     stripped_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     cleaned = unicodedata.normalize("NFKC", stripped_cf)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_DIAG_DASH_MAP)
-    if _DIAG_PHI_PATIENT_MARKER_RE.search(cleaned):
+    if _DIAG_PHI_CAMEL_RE.search(cleaned) or _DIAG_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "nhãn định danh bệnh nhân"
     if check_path_tokens and _DIAG_PHI_PATH_RE.search(cleaned):
         return "đường dẫn hoặc ký tự tệp"
@@ -688,18 +684,27 @@ def _diag_phi_kind(text: str, *, check_path_tokens: bool = True) -> Optional[str
             if 9 <= digits <= 15:
                 return "số điện thoại"
     if _DIAG_PHI_ID_GROUPED_RE.search(cleaned):
-        return "số định danh 9–12 chữ số"
-    for m in _DIAG_PHI_ID_RUN_RE.finditer(cleaned):
-        if not _diag_looks_like_compact_ts(m.group(0)):
-            return "số định danh 9–12 chữ số"
+        return "số định danh >= 9 chữ số"
+    if _DIAG_PHI_ID_RUN_RE.search(cleaned):
+        return "số định danh >= 9 chữ số"
     return None
 
 
-def _diag_plain_str(value: Any, field_name: str, *, check_path_tokens: bool = True) -> str:
+def _diag_is_allowed_id_char(ch: str) -> bool:
+    return ch.isalpha() or (ch.isascii() and ch.isdigit()) or ch in ("_", "-", ".", ":", " ")
+
+
+def _diag_plain_str(
+    value: Any,
+    field_name: str,
+    *,
+    check_path_tokens: bool = True,
+    enforce_id_chars: bool = True,
+) -> str:
     if type(value) is not str:
         raise GuideWindowStepError(f"{field_name}: chỉ chấp nhận chuỗi str thuần")
-    if not value or not value.strip() or len(value) > _DIAG_MAX_STR_LEN:
-        raise GuideWindowStepError(f"{field_name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+    if not value or not value.strip() or value != value.strip() or len(value) > _DIAG_MAX_STR_LEN:
+        raise GuideWindowStepError(f"{field_name}: chuỗi rỗng, có khoảng trắng đầu/cuối hoặc vượt độ dài cho phép")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise GuideWindowStepError(f"{field_name}: chứa ký tự điều khiển không hợp lệ")
     phi_kind = _diag_phi_kind(value, check_path_tokens=check_path_tokens)
@@ -715,6 +720,10 @@ def _diag_plain_str(value: Any, field_name: str, *, check_path_tokens: bool = Tr
         reject_quantitative_density(value, _path=field_name)
     except BoneQualityError:
         raise GuideWindowStepError(f"{field_name}: chứa chỉ số mật độ xương bị cấm (F06)") from None
+    if any(unicodedata.category(ch) == "Cf" for ch in value):
+        raise GuideWindowStepError(f"{field_name}: chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
+    if enforce_id_chars and not all(_diag_is_allowed_id_char(ch) for ch in value):
+        raise GuideWindowStepError(f"{field_name}: chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
     return value
 
 
@@ -915,13 +924,31 @@ def _verify_and_serialize_tripod(report: Any) -> Tuple[Dict[str, Any], List[str]
     if type(report.failure_reasons) is not tuple:
         raise GuideWindowStepError("tripod_report.failure_reasons phải là tuple")
     reasons = [
-        _diag_plain_str(r, f"tripod_report.failure_reasons[{i}]", check_path_tokens=True)
+        _diag_plain_str(r, f"tripod_report.failure_reasons[{i}]", check_path_tokens=True, enforce_id_chars=False)
         for i, r in enumerate(report.failure_reasons)
     ]
-    if exp_passed and reasons:
-        raise GuideWindowStepError("tripod_report PASS không được có failure_reasons")
-    if not exp_passed and not reasons:
-        raise GuideWindowStepError("tripod_report FAIL thiếu failure_reasons")
+    from ivn.guide_hug import (
+        TRIPOD_FAIL_REASON_ACTIVE_CONTACT_AREA_BELOW_MIN,
+        TRIPOD_FAIL_REASON_AP_SPREAD_BELOW_MIN,
+        TRIPOD_FAIL_REASON_SUPPORT_POLYGON_AREA_BELOW_MIN,
+    )
+    exp_reasons: List[str] = []
+    if not exp_poly_ok:
+        exp_reasons.append(TRIPOD_FAIL_REASON_SUPPORT_POLYGON_AREA_BELOW_MIN)
+    if not exp_ap_ok:
+        exp_reasons.append(TRIPOD_FAIL_REASON_AP_SPREAD_BELOW_MIN)
+    if not exp_contact_ok:
+        exp_reasons.append(TRIPOD_FAIL_REASON_ACTIVE_CONTACT_AREA_BELOW_MIN)
+    for item in report.sleeve_margins:
+        if not item.passed:
+            if item.cantilever_risk:
+                exp_reasons.append(f"CANTILEVER_SLEEVE[{item.sleeve_id}]")
+            else:
+                exp_reasons.append(f"SLEEVE_MARGIN_BELOW_MIN[{item.sleeve_id}]")
+    if reasons != exp_reasons:
+        raise GuideWindowStepError(
+            "tripod_report.failure_reasons không khớp danh mục mã lý do kỹ thuật cho phép; không lặp lại giá trị"
+        )
 
     return (
         {
@@ -1139,13 +1166,30 @@ def _verify_and_serialize_retention(qc: Any) -> Tuple[Dict[str, Any], List[str]]
     if type(qc.failure_reasons) is not tuple:
         raise GuideWindowStepError("retention_qc.failure_reasons phải là tuple")
     reasons = [
-        _diag_plain_str(r, f"retention_qc.failure_reasons[{i}]", check_path_tokens=True)
+        _diag_plain_str(r, f"retention_qc.failure_reasons[{i}]", check_path_tokens=True, enforce_id_chars=False)
         for i, r in enumerate(qc.failure_reasons)
     ]
-    if exp_passed and reasons:
-        raise GuideWindowStepError("retention_qc PASS không được có failure_reasons")
-    if not exp_passed and not reasons:
-        raise GuideWindowStepError("retention_qc FAIL thiếu failure_reasons")
+    from ivn.insertion import (
+        RETENTION_FAIL_REASON_BILATERAL_ASYMMETRY_EXCEEDS_MAX,
+        RETENTION_FAIL_REASON_RETENTION_BELOW_MIN,
+        RETENTION_FAIL_REASON_UNDERCUT_EXCEEDS_MAX,
+        _RETENTION_ALLOWED_FAILURE_REASONS,
+    )
+    if any(r not in _RETENTION_ALLOWED_FAILURE_REASONS for r in reasons):
+        raise GuideWindowStepError(
+            "retention_qc.failure_reasons chứa mã lý do ngoài danh mục kỹ thuật cho phép; không lặp lại giá trị"
+        )
+    exp_reasons: List[str] = []
+    if not exp_ret_ok:
+        exp_reasons.append(RETENTION_FAIL_REASON_RETENTION_BELOW_MIN)
+    if not exp_und_ok:
+        exp_reasons.append(RETENTION_FAIL_REASON_UNDERCUT_EXCEEDS_MAX)
+    if not exp_sym_ok:
+        exp_reasons.append(RETENTION_FAIL_REASON_BILATERAL_ASYMMETRY_EXCEEDS_MAX)
+    if reasons != exp_reasons:
+        raise GuideWindowStepError(
+            "retention_qc.failure_reasons không khớp danh mục mã lý do kỹ thuật từ kết quả kiểm định; không lặp lại giá trị"
+        )
 
     return (
         {

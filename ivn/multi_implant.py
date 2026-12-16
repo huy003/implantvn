@@ -1281,13 +1281,36 @@ _PAR_PHI_PHONE_DOMESTIC_RES = (
     re.compile(r"(?<![\d.])0\d{1,3}(?:" + _PAR_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
 )
 _PAR_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
-_PAR_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_PAR_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
+_PAR_PHI_CAMEL_RE = re.compile(
+    r"(?<=[a-z])(?:Patient|BirthDate|BirthTime|DateOfBirth|FirstName|LastName|FullName|GivenName|FamilyName|MedicalRecord|NationalID)"
+)
 _PAR_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9]|_)"
-    r"(?:patient(?:[\s_-]*(?:name|id))?|(?:full[\s_-]*)?name|b[eệ]nh\s*nh[aâ]n|t[eê]n\s*b[eệ]nh\s*nh[aâ]n"
-    r"|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t|dob|ng[aà]y\s*sinh"
-    r"|address|[dđ][iị]a\s*ch[iỉ]|phone|tel|email|ssn)"
-    r"\s*[:=](?:\s*\S|\s*$)",
+    r"(?:"
+    r"(?:^|[^A-Za-z])patient"
+    r"|(?:^|[\W_])(?:birth[\s_-]*date|birth[\s_-]*time|date[\s_-]*of[\s_-]*birth"
+    r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|sur[\s_-]*name"
+    r"|medical[\s_-]*record|national[\s_-]*id|accession[\s_-]*num(?:ber)?"
+    r"|study[\s_-]*instance[\s_-]*uid|series[\s_-]*instance[\s_-]*uid"
+    r"|passport|bhyt"
+    r"|b[eệ]nh[\s_-]*nh[aâ]n|t[eê]n[\s_-]*b[eệ]nh[\s_-]*nh[aâ]n"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n|ng[aà]y[\s_-]*sinh|[dđ][iị]a[\s_-]*ch[iỉ])(?:$|[\W_])"
+    r"|(?:^|[\W_])(?:dob|bn|mrn|cccd|cmnd|s[dđ]t|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
+    r"|(?:^|[\W_])(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)(?:[\s_-]+[A-Za-z0-9]|$)"
+    r")",
+    re.IGNORECASE,
+)
+_PAR_F06_DENSITY_RE = re.compile(
+    r"(?:"
+    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
+    r"|(?:^|[\W_])hu(?:$|[\W_])"
+    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
+    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
+    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
+    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
+    r"|(?:^|[\W_])zarb(?:$|[\W_])"
+    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
+    r")",
     re.IGNORECASE,
 )
 _PAR_PHI_USER_PATH_RE = re.compile(
@@ -1311,24 +1334,12 @@ _PAR_PHI_DASH_MAP = {
 }
 
 
-def _par_looks_like_compact_ts(run: str) -> bool:
-    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
-        return False
-    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
-    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
-        return False
-    if len(run) >= 12 and int(run[10:12]) > 59:
-        return False
-    if len(run) == 14 and int(run[12:14]) > 59:
-        return False
-    return True
-
-
 def _par_phi_or_path_kind(text: str) -> Optional[str]:
-    cleaned = unicodedata.normalize("NFKC", text)
+    stripped_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    cleaned = unicodedata.normalize("NFKC", stripped_cf)
     cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = cleaned.translate(_PAR_PHI_DASH_MAP)
-    if _PAR_PHI_PATIENT_MARKER_RE.search(cleaned):
+    if _PAR_PHI_CAMEL_RE.search(cleaned) or _PAR_PHI_PATIENT_MARKER_RE.search(cleaned):
         return "nhãn định danh bệnh nhân"
     if _PAR_PHI_USER_PATH_RE.search(cleaned):
         return "đường dẫn người dùng"
@@ -1355,19 +1366,22 @@ def _par_phi_or_path_kind(text: str) -> Optional[str]:
             if 9 <= digits <= 15:
                 return "số điện thoại"
     if _PAR_PHI_ID_GROUPED_RE.search(cleaned):
-        return "số định danh 9–12 chữ số (CCCD/CMND)"
-    for m in _PAR_PHI_ID_RUN_RE.finditer(cleaned):
-        if not _par_looks_like_compact_ts(m.group(0)):
-            return "số định danh 9–12 chữ số (CCCD/CMND)"
+        return "số định danh >= 9 chữ số (CCCD/CMND)"
+    if _PAR_PHI_ID_RUN_RE.search(cleaned):
+        return "số định danh >= 9 chữ số (CCCD/CMND)"
     return None
 
 
-def _par_strict_clean_id(value: Any, name: str) -> str:
+def _par_is_allowed_id_char(ch: str) -> bool:
+    return ch.isalpha() or (ch.isascii() and ch.isdigit()) or ch in ("_", "-", ".", ":", " ")
+
+
+def _par_strict_clean_id(value: Any, name: str, *, enforce_id_chars: bool = True) -> str:
     """Enforce exact plain ``str`` (rejecting EvilStr/subclasses), non-empty, PHI/path/F06-free (0 PHI echo)."""
     if type(value) is not str:
         raise MultiImplantError(f"{name}: phải là chuỗi str thuần (từ chối lớp con/EvilStr)")
-    if not value.strip() or value != value.strip():
-        raise MultiImplantError(f"{name}: phải là mã định danh không rỗng và không có khoảng trắng đầu/cuối")
+    if not value.strip() or value != value.strip() or len(value) > 256:
+        raise MultiImplantError(f"{name}: phải là mã định danh không rỗng, không khoảng trắng đầu/cuối và hợp lệ")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise MultiImplantError(f"{name}: chứa ký tự điều khiển không hợp lệ")
     phi_kind = _par_phi_or_path_kind(value)
@@ -1375,12 +1389,21 @@ def _par_strict_clean_id(value: Any, name: str) -> str:
         raise MultiImplantError(
             f"{name}: phát hiện dấu hiệu PHI hoặc đường dẫn ({phi_kind}); từ chối và không lặp lại giá trị"
         )
+    norm_f06 = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    if _PAR_F06_DENSITY_RE.search(norm_f06):
+        raise MultiImplantError(
+            f"{name}: chứa thuật ngữ mật độ định lượng bị cấm theo F06; từ chối và không lặp lại giá trị"
+        )
     try:
         reject_quantitative_density(value, _path=name)
     except BoneQualityError:
         raise MultiImplantError(
             f"{name}: chứa thuật ngữ mật độ định lượng bị cấm theo F06; từ chối và không lặp lại giá trị"
         ) from None
+    if any(unicodedata.category(ch) == "Cf" for ch in value):
+        raise MultiImplantError(f"{name}: chứa ký tự định dạng ẩn không hợp lệ; không lặp lại giá trị")
+    if enforce_id_chars and not all(_par_is_allowed_id_char(ch) for ch in value):
+        raise MultiImplantError(f"{name}: chứa ký tự ngoài danh mục mã kỹ thuật cho phép; không lặp lại giá trị")
     return value
 
 
@@ -1790,11 +1813,12 @@ def _solve_spherical_minimax_cone(
                     continue
             # Ensure candidate support is genuinely active on the enclosing cap boundary & KKT-dual valid
             # (prevents interior concentric triplets or obtuse cocircular triplets from shadowing true supports).
-            if any(float(angles[local_k, s_idx]) < ang - 1e-9 for s_idx in sup):
+            cand_kkt_tol = min(1e-9, max(1e-15, 1e-6 * ang))
+            if any(float(angles[local_k, s_idx]) < ang - cand_kkt_tol for s_idx in sup):
                 continue
             cand_ax = c_batch[rel_i]
             if len(sup) == 2:
-                if 0.5 * _par_angle_rad(units[sup[0]], units[sup[1]]) < ang - 1e-9:
+                if 0.5 * _par_angle_rad(units[sup[0]], units[sup[1]]) < ang - cand_kkt_tol:
                     continue
             elif len(sup) == 3:
                 w_ok = True
@@ -1862,7 +1886,8 @@ def _verify_minimax_cone_kkt(
     all_angles = [_par_angle_rad(units[m], axis) for m in range(n_vec)]
     if any(not math.isfinite(a) or a >= 0.5 * math.pi for a in all_angles):
         raise MultiImplantError("Chứng chỉ KKT thất bại: tồn tại trục nằm ngoài bán cầu mở")
-    if max(all_angles) > alpha_rad + 1e-9:
+    kkt_tol = min(1e-9, max(1e-15, 1e-6 * alpha_rad))
+    if max(all_angles) > alpha_rad + kkt_tol:
         raise MultiImplantError("Chứng chỉ KKT thất bại: tồn tại trục vượt nửa góc nón minimax")
     if len(support) == 1:
         if alpha_rad > 1e-15:
@@ -1870,16 +1895,16 @@ def _verify_minimax_cone_kkt(
         return
     if len(support) == 2:
         i, j = support
-        if all_angles[i] < alpha_rad - 1e-9 or all_angles[j] < alpha_rad - 1e-9:
+        if all_angles[i] < alpha_rad - kkt_tol or all_angles[j] < alpha_rad - kkt_tol:
             raise MultiImplantError("Chứng chỉ KKT (2 điểm) thất bại: điểm hỗ trợ không nằm trên biên nón")
         half_pair = 0.5 * _par_angle_rad(units[i], units[j])
-        if not math.isfinite(half_pair) or half_pair < alpha_rad - 1e-9:
+        if not math.isfinite(half_pair) or half_pair < alpha_rad - kkt_tol:
             raise MultiImplantError("Chứng chỉ KKT (2 điểm) thất bại: không đạt cực tiểu toàn cục")
         return
     if len(support) == 3:
         i, j, k = support
         for idx in (i, j, k):
-            if all_angles[idx] < alpha_rad - 1e-9:
+            if all_angles[idx] < alpha_rad - kkt_tol:
                 raise MultiImplantError("Chứng chỉ KKT (3 điểm) thất bại: điểm hỗ trợ không nằm trên biên nón")
         # Project active vectors into tangent plane perpendicular to axis (cancellation-free).
         w_list: List[np.ndarray] = []
@@ -2170,7 +2195,7 @@ class MultiImplantParallelismReport:
         if type(self.failure_reasons) is not tuple:
             raise MultiImplantError("failure_reasons phải là tuple chuỗi")
         for r_idx, reason in enumerate(self.failure_reasons):
-            _par_strict_clean_id(reason, f"failure_reasons[{r_idx}]")
+            _par_strict_clean_id(reason, f"failure_reasons[{r_idx}]", enforce_id_chars=False)
 
         # Cross-verify exact geometry, KKT optimality, pair ordering/measurements & failure_reasons
         # directly against self.implants so forged reports fail closed inside validate() itself.

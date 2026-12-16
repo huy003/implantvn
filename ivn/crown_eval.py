@@ -25,6 +25,7 @@ from .crown import (
     _max_penetration_bnb,
     _overlaps,
     _surface_distance_mm,
+    _triangles_may_intersect_mesh,
     _validate_closed_outward_mesh,
     _validate_vec3,
     _unit_direction,
@@ -775,7 +776,10 @@ def _angle_weighted_pseudonormals(
 
 
 def _open_surface_signed_distances(
-    accel: _MeshQueryAccel, points: np.ndarray
+    accel: _MeshQueryAccel,
+    points: np.ndarray,
+    *,
+    pseudonormals: tuple[np.ndarray, dict[tuple[int, int], np.ndarray], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact unsigned point-to-triangle distance + Baerentzen-Aanaes pseudonormal sign."""
     dist, closest, tri_ids = accel.closest_points_with_tri(points)
@@ -783,7 +787,7 @@ def _open_surface_signed_distances(
     if n_pts == 0:
         return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.float64)
 
-    n_f, edge_norm, v_norm = _angle_weighted_pseudonormals(accel)
+    n_f, edge_norm, v_norm = _angle_weighted_pseudonormals(accel) if pseudonormals is None else pseudonormals
     faces = accel.faces[tri_ids]
     v0 = accel.v0[tri_ids]
     v1 = accel.v1[tri_ids]
@@ -832,8 +836,8 @@ def _open_surface_signed_distances(
     return signed_d, unsigned_d
 
 
-def _triangle_cdf_lt(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, threshold: float) -> float:
-    """Exact area of piecewise-linear scalar field on mesh strictly below ``threshold``."""
+def _triangle_cdf_lt_per_face(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, threshold: float) -> np.ndarray:
+    """Exact per-face area of piecewise-linear scalar field on mesh strictly below ``threshold``."""
     tri_vals = np.sort(values[faces], axis=1)
     a = tri_vals[:, 0]
     b = tri_vals[:, 1]
@@ -853,11 +857,16 @@ def _triangle_cdf_lt(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, t
         denom = (c[high] - a[high]) * (c[high] - b[high])
         frac[high] = 1.0 - ((c[high] - threshold) ** 2) / denom
 
-    return float(np.sum(areas * np.clip(frac, 0.0, 1.0)))
+    return areas * np.clip(frac, 0.0, 1.0)
 
 
-def _triangle_cdf_le(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, threshold: float) -> float:
-    """Exact area of piecewise-linear scalar field on mesh ``<= threshold``."""
+def _triangle_cdf_lt(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, threshold: float) -> float:
+    """Exact area of piecewise-linear scalar field on mesh strictly below ``threshold``."""
+    return float(np.sum(_triangle_cdf_lt_per_face(faces, areas, values, threshold)))
+
+
+def _triangle_cdf_le_per_face(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, threshold: float) -> np.ndarray:
+    """Exact per-face area of piecewise-linear scalar field on mesh ``<= threshold``."""
     tri_vals = np.sort(values[faces], axis=1)
     a = tri_vals[:, 0]
     b = tri_vals[:, 1]
@@ -877,13 +886,67 @@ def _triangle_cdf_le(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, t
         denom = (c[high] - a[high]) * (c[high] - b[high])
         frac[high] = 1.0 - ((c[high] - threshold) ** 2) / denom
 
-    return float(np.sum(areas * np.clip(frac, 0.0, 1.0)))
+    return areas * np.clip(frac, 0.0, 1.0)
+
+
+def _triangle_cdf_le(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, threshold: float) -> float:
+    """Exact area of piecewise-linear scalar field on mesh ``<= threshold``."""
+    return float(np.sum(_triangle_cdf_le_per_face(faces, areas, values, threshold)))
+
+
+def _bary_grid_template(k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Canonical SE(3)-invariant ``k x k`` barycentric triangle subdivision weights & sub-faces."""
+    idx_map: dict[tuple[int, int], int] = {}
+    w0_list: list[float] = []
+    w1_list: list[float] = []
+    w2_list: list[float] = []
+    inv_k = 1.0 / float(k)
+    for i in range(k + 1):
+        for j in range(k + 1 - i):
+            idx_map[(i, j)] = len(w0_list)
+            w1 = i * inv_k
+            w2 = j * inv_k
+            w0_list.append(1.0 - w1 - w2)
+            w1_list.append(w1)
+            w2_list.append(w2)
+    sub_faces: list[tuple[int, int, int]] = []
+    for i in range(k):
+        for j in range(k - i):
+            sub_faces.append((idx_map[(i, j)], idx_map[(i + 1, j)], idx_map[(i, j + 1)]))
+            if i + j < k - 1:
+                sub_faces.append((idx_map[(i + 1, j)], idx_map[(i + 1, j + 1)], idx_map[(i, j + 1)]))
+    return (
+        np.asarray(w0_list, dtype=np.float64),
+        np.asarray(w1_list, dtype=np.float64),
+        np.asarray(w2_list, dtype=np.float64),
+        np.asarray(sub_faces, dtype=np.int64),
+    )
+
+
+def _star_split_pen_area(
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    sd_tri: np.ndarray,
+    witness_pt: np.ndarray,
+    witness_sd: float,
+    threshold: float,
+) -> float:
+    """Exact piecewise-linear penetration area on 3-triangle star split of ``(v0, v1, v2)`` at ``witness_pt``."""
+    a0 = 0.5 * float(np.linalg.norm(np.cross(v1 - witness_pt, v2 - witness_pt)))
+    a1 = 0.5 * float(np.linalg.norm(np.cross(v2 - witness_pt, v0 - witness_pt)))
+    a2 = 0.5 * float(np.linalg.norm(np.cross(v0 - witness_pt, v1 - witness_pt)))
+    sub_f = np.array([[1, 2, 3], [2, 0, 3], [0, 1, 3]], dtype=np.int64)
+    sub_a = np.array([a0, a1, a2], dtype=np.float64)
+    vals = np.array([float(sd_tri[0]), float(sd_tri[1]), float(sd_tri[2]), float(witness_sd)], dtype=np.float64)
+    return _triangle_cdf_lt(sub_f, sub_a, vals, threshold)
 
 
 def _measure_context_contact(
     crown_local: np.ndarray,
     crown_faces: np.ndarray,
     crown_areas: np.ndarray,
+    crown_closed: bool,
     origin: np.ndarray,
     target_mesh,
     role: str,
@@ -893,12 +956,205 @@ def _measure_context_contact(
     target_v, target_f, target_closed = _validate_contact_map_mesh(target_mesh, role)
     target_local = np.ascontiguousarray(target_v - origin, dtype=np.float64)
     accel = _MeshQueryAccel(target_local, target_f)
-    if target_closed:
-        signed_d, _, _, _ = accel.signed_distances_with_tri(crown_local)
-        signed_d = np.where(np.abs(signed_d) <= _ZERO_DIST_EPS, 0.0, signed_d)
-        unsigned_d = np.abs(signed_d)
-    else:
-        signed_d, unsigned_d = _open_surface_signed_distances(accel, crown_local)
+    open_pseudo = None if target_closed else _angle_weighted_pseudonormals(accel)
+
+    def _eval_target_sd(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if target_closed:
+            sd_q, _, _, _ = accel.signed_distances_with_tri(pts)
+            sd_q = np.where(np.abs(sd_q) <= _ZERO_DIST_EPS, 0.0, sd_q)
+            return sd_q, np.abs(sd_q)
+        return _open_surface_signed_distances(accel, pts, pseudonormals=open_pseudo)
+
+    signed_d_orig, unsigned_d_orig = _eval_target_sd(crown_local)
+    if not (np.all(np.isfinite(signed_d_orig)) and np.all(np.isfinite(unsigned_d_orig))):
+        raise CrownEvalError(f"Non-finite surface distance computed for {role}")
+
+    lo, hi = band_mm
+    face_pen = _triangle_cdf_lt_per_face(crown_faces, crown_areas, signed_d_orig, -penetration_tol_mm)
+    face_band = np.maximum(
+        0.0,
+        _triangle_cdf_le_per_face(crown_faces, crown_areas, signed_d_orig, hi)
+        - _triangle_cdf_lt_per_face(crown_faces, crown_areas, signed_d_orig, lo),
+    )
+    signed_d = signed_d_orig.copy()
+
+    # Detect face-interior overlap when crown vertices sit outside (or shallower than) opposing mesh.
+    crown_min = crown_local.min(axis=0)
+    crown_max = crown_local.max(axis=0)
+    if bool(np.all((crown_min <= accel.bbox_max + 1e-9) & (crown_max >= accel.bbox_min - 1e-9))):
+        cv0 = crown_local[crown_faces[:, 0]]
+        cv1 = crown_local[crown_faces[:, 1]]
+        cv2 = crown_local[crown_faces[:, 2]]
+        max_edge = np.maximum(
+            np.maximum(np.linalg.norm(cv1 - cv0, axis=1), np.linalg.norm(cv2 - cv1, axis=1)),
+            np.linalg.norm(cv0 - cv2, axis=1),
+        )
+        # Exact SE(3)-invariant sphere bound: any face with an exterior vertex at dist > max_edge cannot hit target.
+        near_mask = np.any(signed_d_orig[crown_faces] >= -penetration_tol_mm, axis=1) & np.all(
+            unsigned_d_orig[crown_faces] <= max_edge[:, None] + 1e-9, axis=1
+        )
+        hit_face_set: set[int] = set()
+        if np.any(near_mask):
+            near_ids = np.flatnonzero(near_mask)
+            near_tris = np.stack((cv0[near_ids], cv1[near_ids], cv2[near_ids]), axis=1)
+            may_hit = _triangles_may_intersect_mesh(near_tris, accel)
+            if np.any(may_hit):
+                hit_face_set.update(near_ids[may_hit].tolist())
+
+        # Symmetric reverse check when crown is closed: opposing vertices/centroids inside closed crown.
+        crown_accel: _MeshQueryAccel | None = None
+        rev_min_by_face: dict[int, float] = {}
+        rev_pt_by_face: dict[int, np.ndarray] = {}
+        if crown_closed:
+            crown_accel = _MeshQueryAccel(crown_local, crown_faces)
+            cand_blocks: list[np.ndarray] = []
+            t_v_in = np.all(
+                (target_local > crown_accel.bbox_min - 1e-9) & (target_local < crown_accel.bbox_max + 1e-9),
+                axis=1,
+            )
+            if np.any(t_v_in):
+                cand_blocks.append(target_local[t_v_in])
+            if len(target_f) <= 4096:
+                t_c_in = np.all(
+                    (accel.centroids > crown_accel.bbox_min - 1e-9) & (accel.centroids < crown_accel.bbox_max + 1e-9),
+                    axis=1,
+                )
+                if np.any(t_c_in):
+                    cand_blocks.append(accel.centroids[t_c_in])
+            if cand_blocks:
+                t_cand_pts = cand_blocks[0] if len(cand_blocks) == 1 else np.vstack(cand_blocks)
+                sd_rev, cl_rev, inside_rev, rev_tri = crown_accel.signed_distances_with_tri(t_cand_pts)
+                if np.any(inside_rev):
+                    in_idx = np.flatnonzero(inside_rev)
+                    cl_pts_in = cl_rev[in_idx]
+                    cl_sd_in, _ = _eval_target_sd(cl_pts_in)
+                    for local_j, idx_in in enumerate(in_idx.tolist()):
+                        d_crown_pt = float(cl_sd_in[local_j])
+                        d_rev_val = float(sd_rev[idx_in])
+                        if d_crown_pt < -_ZERO_DIST_EPS:
+                            f_id = int(rev_tri[idx_in])
+                            hit_face_set.add(f_id)
+                            d_eff = d_crown_pt if d_crown_pt <= d_rev_val else d_rev_val
+                            prev_d = rev_min_by_face.get(f_id)
+                            if prev_d is None or d_eff < prev_d:
+                                rev_min_by_face[f_id] = d_eff
+                                rev_pt_by_face[f_id] = cl_pts_in[local_j].copy()
+
+        # Select faces needing interior refinement (SE(3)-invariant criteria).
+        refine_ids_list: list[int] = []
+        probe_ids_list: list[int] = []
+        for fi in sorted(hit_face_set):
+            tri_sd = signed_d_orig[crown_faces[fi]]
+            min_v_sd = float(np.min(tri_sd))
+            if bool(np.all(tri_sd >= -penetration_tol_mm)):
+                refine_ids_list.append(fi)
+            elif fi in rev_min_by_face and rev_min_by_face[fi] < min_v_sd - 1e-9:
+                refine_ids_list.append(fi)
+            else:
+                probe_ids_list.append(fi)
+
+        # Fast centroid + edge-midpoint probe on remaining intersecting faces to catch deeper interior pockets.
+        if probe_ids_list:
+            p_ids = np.asarray(probe_ids_list, dtype=np.int64)
+            p_v0, p_v1, p_v2 = cv0[p_ids], cv1[p_ids], cv2[p_ids]
+            probe_pts = np.concatenate(
+                (
+                    (p_v0 + p_v1 + p_v2) / 3.0,
+                    0.5 * (p_v0 + p_v1),
+                    0.5 * (p_v1 + p_v2),
+                    0.5 * (p_v2 + p_v0),
+                ),
+                axis=0,
+            )
+            probe_sd, _ = _eval_target_sd(probe_pts)
+            probe_min = probe_sd.reshape(4, len(p_ids)).min(axis=0)
+            vert_min_p = signed_d_orig[crown_faces[p_ids]].min(axis=1)
+            deeper = (probe_min < -_ZERO_DIST_EPS) & (probe_min < vert_min_p - 1e-9)
+            if np.any(deeper):
+                refine_ids_list.extend(p_ids[deeper].tolist())
+                refine_ids_list.sort()
+
+        any_interior_pen = False
+        if refine_ids_list:
+            n_ref = len(refine_ids_list)
+            k_sub = 20 if n_ref <= 64 else (8 if n_ref <= 256 else (4 if n_ref <= 1024 else 2))
+            w0, w1, w2, sub_faces = _bary_grid_template(k_sub)
+            n_grid = len(w0)
+            n_sub_tris = len(sub_faces)
+
+            ref_ids = np.asarray(refine_ids_list, dtype=np.int64)
+            rv0 = cv0[ref_ids][:, None, :]
+            rv1 = cv1[ref_ids][:, None, :]
+            rv2 = cv2[ref_ids][:, None, :]
+            grid_pts = (
+                w0[None, :, None] * rv0 + w1[None, :, None] * rv1 + w2[None, :, None] * rv2
+            ).reshape(n_ref * n_grid, 3)
+            grid_sd_all, _ = _eval_target_sd(grid_pts)
+            if not np.all(np.isfinite(grid_sd_all)):
+                raise CrownEvalError(f"Non-finite interior surface distance computed for {role}")
+            grid_sd = grid_sd_all.reshape(n_ref, n_grid)
+
+            for m_idx, fi in enumerate(refine_ids_list):
+                sd_m = grid_sd[m_idx]
+                d_grid_min = float(np.min(sd_m))
+                d_rev = rev_min_by_face.get(fi, math.inf)
+                d_fi = d_grid_min if d_grid_min <= d_rev else d_rev
+                tri_v = crown_faces[fi]
+                orig_min_v = float(np.min(signed_d_orig[tri_v]))
+                sub_areas = np.full(n_sub_tris, float(crown_areas[fi]) / float(n_sub_tris), dtype=np.float64)
+                ref_pen = _triangle_cdf_lt(sub_faces, sub_areas, sd_m, -penetration_tol_mm)
+                ref_band = max(
+                    0.0,
+                    _triangle_cdf_le(sub_faces, sub_areas, sd_m, hi)
+                    - _triangle_cdf_lt(sub_faces, sub_areas, sd_m, lo),
+                )
+
+                if d_fi < -_ZERO_DIST_EPS and (d_fi < orig_min_v - 1e-12 or ref_pen > float(face_pen[fi]) + 1e-12):
+                    any_interior_pen = True
+                    if d_fi < -penetration_tol_mm - 1e-9 and ref_pen <= 0.0:
+                        w_pt = rev_pt_by_face.get(fi, (cv0[fi] + cv1[fi] + cv2[fi]) / 3.0)
+                        ref_pen = max(
+                            ref_pen,
+                            _star_split_pen_area(
+                                cv0[fi], cv1[fi], cv2[fi], signed_d_orig[tri_v], w_pt, d_fi, -penetration_tol_mm
+                            ),
+                        )
+                    face_pen[fi] = max(float(face_pen[fi]), ref_pen)
+                    face_band[fi] = ref_band
+                    signed_d[tri_v] = np.minimum(signed_d[tri_v], d_fi)
+
+        # Fallback exact BnB penetration witness for ultra-narrow closed-solid crossings missed by vertex & grid samples.
+        if (
+            crown_closed
+            and target_closed
+            and hit_face_set
+            and not any_interior_pen
+            and float(np.min(signed_d)) >= -_ZERO_DIST_EPS
+        ):
+            assert crown_accel is not None
+            try:
+                bnb_d, bnb_src, _ = _max_penetration_bnb(crown_accel, accel)
+                bnb_d2, _, bnb_dst2 = _max_penetration_bnb(accel, crown_accel, initial_depth=bnb_d)
+            except CrownError as exc:
+                raise CrownEvalError(str(exc)) from exc
+            if bnb_d2 > _ZERO_DIST_EPS:
+                w_pt = bnb_dst2 if bnb_d2 > bnb_d and bnb_dst2 is not None else bnb_src
+                if w_pt is not None:
+                    _, _, w_tri_arr = crown_accel.closest_points_with_tri(w_pt[None, :])
+                    fi = int(w_tri_arr[0])
+                else:
+                    fi = min(hit_face_set)
+                    w_pt = (cv0[fi] + cv1[fi] + cv2[fi]) / 3.0
+                d_fi = -float(bnb_d2)
+                tri_v = crown_faces[fi]
+                signed_d[tri_v] = np.minimum(signed_d[tri_v], d_fi)
+                if d_fi < -penetration_tol_mm - 1e-9 and float(face_pen[fi]) <= 0.0:
+                    face_pen[fi] = _star_split_pen_area(
+                        cv0[fi], cv1[fi], cv2[fi], signed_d_orig[tri_v], w_pt, d_fi, -penetration_tol_mm
+                    )
+
+    signed_d = np.where(np.abs(signed_d) <= _ZERO_DIST_EPS, 0.0, signed_d)
+    unsigned_d = np.abs(signed_d)
     if not (np.all(np.isfinite(signed_d)) and np.all(np.isfinite(unsigned_d))):
         raise CrownEvalError(f"Non-finite surface distance computed for {role}")
 
@@ -908,15 +1164,12 @@ def _measure_context_contact(
     unsigned_ro.setflags(write=False)
 
     min_clearance = _clean_zero(float(np.min(signed_ro)))
-    pen_area = _clean_zero(max(0.0, _triangle_cdf_lt(crown_faces, crown_areas, signed_ro, -penetration_tol_mm)))
-    lo, hi = band_mm
-    band_area = _clean_zero(
-        max(
-            0.0,
-            _triangle_cdf_le(crown_faces, crown_areas, signed_ro, hi)
-            - _triangle_cdf_lt(crown_faces, crown_areas, signed_ro, lo),
-        )
-    )
+    pen_area = _clean_zero(max(0.0, float(np.sum(face_pen))))
+    band_area = _clean_zero(max(0.0, float(np.sum(face_band))))
+    if bool(np.all(signed_ro > hi)) or bool(np.all(signed_ro < lo)):
+        band_area = 0.0
+    elif bool(np.all((signed_ro >= lo) & (signed_ro <= hi))) and band_area <= 0.0:
+        band_area = _clean_zero(float(np.sum(crown_areas)))
     excess_pen = (min_clearance < -penetration_tol_mm) or (pen_area > 0.0)
     in_band = (lo <= min_clearance <= hi)
     ctx_status = "PASS" if (not excess_pen and in_band) else "FAIL"
@@ -979,7 +1232,7 @@ def compute_prosthetic_contact_map(
     if pen_tol < 0.0:
         raise CrownEvalError(f"penetration_tol_mm must be >= 0, got {pen_tol!r}")
 
-    crown_v_all, crown_f_all, _ = _validate_contact_map_mesh(crown_mesh, "crown")
+    crown_v_all, crown_f_all, crown_closed = _validate_contact_map_mesh(crown_mesh, "crown")
     # Measure strictly on vertices actually referenced by crown faces (ignore unreferenced orphan vertices).
     used_v, inv_f = np.unique(crown_f_all, return_inverse=True)
     crown_v = np.ascontiguousarray(crown_v_all[used_v], dtype=np.float64)
@@ -998,7 +1251,7 @@ def compute_prosthetic_contact_map(
     occ_status = "UNKNOWN"
     if antagonist_mesh is not None:
         occ_sd, occ_ud, min_occ, occ_pen_area, occ_contact_area, occ_status = _measure_context_contact(
-            crown_local, crown_f, crown_areas, origin, antagonist_mesh, "antagonist", occ_band, pen_tol
+            crown_local, crown_f, crown_areas, crown_closed, origin, antagonist_mesh, "antagonist", occ_band, pen_tol
         )
 
     mes_sd = mes_ud = None
@@ -1006,7 +1259,7 @@ def compute_prosthetic_contact_map(
     mes_status = "UNKNOWN"
     if mesial_mesh is not None:
         mes_sd, mes_ud, min_mes, mes_pen_area, mes_contact_area, mes_status = _measure_context_contact(
-            crown_local, crown_f, crown_areas, origin, mesial_mesh, "mesial", prox_band, pen_tol
+            crown_local, crown_f, crown_areas, crown_closed, origin, mesial_mesh, "mesial", prox_band, pen_tol
         )
 
     dis_sd = dis_ud = None
@@ -1014,7 +1267,7 @@ def compute_prosthetic_contact_map(
     dis_status = "UNKNOWN"
     if distal_mesh is not None:
         dis_sd, dis_ud, min_dis, dis_pen_area, dis_contact_area, dis_status = _measure_context_contact(
-            crown_local, crown_f, crown_areas, origin, distal_mesh, "distal", prox_band, pen_tol
+            crown_local, crown_f, crown_areas, crown_closed, origin, distal_mesh, "distal", prox_band, pen_tol
         )
 
     evaluated = [st for st in (occ_status, mes_status, dis_status) if st != "UNKNOWN"]

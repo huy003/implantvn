@@ -1857,27 +1857,33 @@ def test_39_r2_p1_4_and_p3_3_phi_prefix_dob_ngay_sinh_and_vietnamese_colon(
 
 
 def test_40_r2_p3_3_vietnamese_diacritic_colon_not_false_positive_drive_letter() -> None:
-    # P3-3: Vietnamese diacritic+letter+colon ("nhân:", "bên:") must NOT trigger drive-letter path filter.
+    # P3-3 / V2-102: Vietnamese diacritic+letter+colon ("vùng bên:1", "nguyên nhân:1") must NOT trigger
+    # drive-letter path filter on sleeve_id, while forged non-allowlisted free-text failure_reasons fail closed.
     v, f = _equilateral_tripod()
-    rep = evaluate_guide_seating_tripod_stability(
-        v,
-        f,
-        insertion_axis_lps=(0.0, 0.0, -1.0),
-        sleeve_centers_lps=[[15.0, 8.0, 0.0]],
-        min_support_margin_mm=1.0,
-        min_support_polygon_area_mm2=10.0,
-        min_ap_spread_mm=5.0,
-        min_active_contact_area_mm2=10.0,
-        sleeve_ids=("vùng bên:1",),
-    )
-    diag = guide_seating_stability_diagnostics(tripod_report=rep)
-    assert diag["overall_status"] == "PASS"
+    for clean_vn_id in ("vùng bên:1", "nguyên nhân:1"):
+        rep = evaluate_guide_seating_tripod_stability(
+            v,
+            f,
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+            min_support_margin_mm=1.0,
+            min_support_polygon_area_mm2=10.0,
+            min_ap_spread_mm=5.0,
+            min_active_contact_area_mm2=10.0,
+            sleeve_ids=(clean_vn_id,),
+        )
+        diag = guide_seating_stability_diagnostics(tripod_report=rep)
+        assert diag["overall_status"] == "PASS"
 
     qc_fail = _valid_fail_retention()
-    object.__setattr__(qc_fail, "failure_reasons", ("Ghi chú hai bên: mất cân đối.",))
-    RetentionUndercutBalanceQC.validate(qc_fail)
-    diag_r = guide_seating_stability_diagnostics(retention_qc=qc_fail)
-    assert diag_r["overall_status"] == "FAIL"
+    forged_reason = "Ghi chú hai bên: mất cân đối."
+    object.__setattr__(qc_fail, "failure_reasons", (forged_reason,))
+    with pytest.raises(InsertionError) as exc_ins:
+        RetentionUndercutBalanceQC.validate(qc_fail)
+    assert forged_reason not in str(exc_ins.value)
+    with pytest.raises(GuideWindowStepError) as exc_diag:
+        guide_seating_stability_diagnostics(retention_qc=qc_fail)
+    assert forged_reason not in str(exc_diag.value)
 
 
 def test_41_r2_p2_1_p2_2_p2_3_and_p3_1_p3_2_overflow_float_max_and_count_checks() -> None:
