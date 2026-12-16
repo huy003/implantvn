@@ -1206,3 +1206,77 @@ def test_20_r2_p2_1_hardware_unrounded_thresholds_evil_float_and_tier_reason_cod
         win_pkg.HardwareTierResult(
             "CPU_CHAIRSIDE", 32.0, 0.0, False, 100.0, True, False, ("GPU_CUDA_READY",)
         )
+
+
+# =============================================================================
+# 18. V2-106 R3 · AUDIT-V2106R Closure Tests (P1-1R, P2-1R)
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("bad_label", "secret_tokens"),
+    [
+        # 12 Greek / Cyrillic / IPA homoglyphs
+        ("pa\u03c4ient", ("pa\u03c4ient",)),
+        ("Pa\u03c4ientName", ("Pa\u03c4ientName",)),
+        ("patie\u03b7t", ("patie\u03b7t",)),
+        ("H\u03bfu\u03b7sfield_850", ("850",)),
+        ("850g\u03bd", ("850",)),
+        ("G\u03bd_850", ("850",)),
+        ("850\u0261v", ("850",)),
+        ("\u0261v_850", ("850",)),
+        ("\u05012", ("\u05012",)),
+        ("\u0501ob=123", ("123",)),
+        ("\u043dU_850", ("850",)),
+        ("\u043du_850", ("850",)),
+        # 4 '='-delimited & dotted short-code PHI markers
+        ("SITEMRN=88991", ("SITEMRN", "88991")),
+        ("C.C.C.D=12345678", ("12345678",)),
+        ("C_M_N_D=12345678", ("12345678",)),
+        ("B.N=Nguyen", ("Nguyen",)),
+        # 4 dot-spaced F06 bone-density terms
+        ("c.o.r.t", ("c.o.r.t",)),
+        ("b.m.d", ("b.m.d",)),
+        ("t.r.a.b.e.c", ("t.r.a.b.e.c",)),
+        ("m.i.n.e.r.a.l", ("m.i.n.e.r.a.l",)),
+    ],
+)
+def test_21_r3_p1_1r_all_20_homoglyph_dotted_phi_f06_bypasses_blocked_zero_echo(
+    bad_label: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    with pytest.raises(qcd.CaseQcDashboardError) as exc_lbl:
+        qcd.validate_qc_label(bad_label, field_name="case_label")
+    msg_lbl = str(exc_lbl.value)
+    for tok in secret_tokens:
+        assert tok not in msg_lbl
+
+    with pytest.raises(qcd.CaseQcDashboardError) as exc_state:
+        qcd.build_case_qc_dashboard_state(None, case_label=bad_label)
+    for tok in secret_tokens:
+        assert tok not in str(exc_state.value)
+
+    with pytest.raises(qcd.CaseQcDashboardError) as exc_actor:
+        qcd.build_case_qc_dashboard_state(None, actor=bad_label)
+    for tok in secret_tokens:
+        assert tok not in str(exc_actor.value)
+
+
+def test_22_r3_p2_1r_under_spec_requires_exact_deficiency_reason_set() -> None:
+    # Both RAM (8 < 15) and disk (2 < 10) deficient -> omitting INSUFFICIENT_FREE_DISK MUST fail!
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "UNDER_SPEC", 8.0, 0.0, False, 2.0, False, False, ("INSUFFICIENT_RAM",)
+        )
+    # Both RAM missing (None) and disk deficient (2 < 10) -> omitting DISK/RAM reason MUST fail!
+    with pytest.raises(win_pkg.PackageCheckError):
+        win_pkg.HardwareTierResult(
+            "UNDER_SPEC", None, 0.0, False, 2.0, False, False, ("RAM_UNAVAILABLE",)
+        )
+    # Exact matching deficiency set succeeds cleanly!
+    valid_both = win_pkg.HardwareTierResult(
+        "UNDER_SPEC", 8.0, 0.0, False, 2.0, False, False, ("INSUFFICIENT_RAM", "INSUFFICIENT_FREE_DISK")
+    )
+    assert valid_both.tier == "UNDER_SPEC"
+    assert set(valid_both.reason_codes) == {"INSUFFICIENT_RAM", "INSUFFICIENT_FREE_DISK"}
+

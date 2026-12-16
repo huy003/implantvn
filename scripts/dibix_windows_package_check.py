@@ -239,19 +239,20 @@ class HardwareTierResult:
             ):
                 raise PackageCheckError("Cờ CPU_CHAIRSIDE mâu thuẫn với thông số RAM/Disk/GPU hoặc mã lý do.")
         else:
-            ram_missing = self.ram_gb is None
-            ram_low = self.ram_gb is not None and self.ram_gb < MIN_CHAIRSIDE_RAM_GB
-            disk_missing = self.free_disk_gb is None
-            disk_low = self.free_disk_gb is not None and self.free_disk_gb < MIN_CHAIRSIDE_FREE_DISK_GB
+            expected_under = set()
+            if self.ram_gb is None:
+                expected_under.add("RAM_UNAVAILABLE")
+            elif self.ram_gb < MIN_CHAIRSIDE_RAM_GB:
+                expected_under.add("INSUFFICIENT_RAM")
+            if self.free_disk_gb is None:
+                expected_under.add("DISK_UNAVAILABLE")
+            elif self.free_disk_gb < MIN_CHAIRSIDE_FREE_DISK_GB:
+                expected_under.add("INSUFFICIENT_FREE_DISK")
             if (
                 self.meets_minimum_spec
                 or self.gpu_accelerated
-                or not rc_set.issubset(_UNDER_SPEC_REASON_CODES)
-                or not (ram_missing or ram_low or disk_missing or disk_low)
-                or ("RAM_UNAVAILABLE" in rc_set and not ram_missing)
-                or ("INSUFFICIENT_RAM" in rc_set and not ram_low)
-                or ("DISK_UNAVAILABLE" in rc_set and not disk_missing)
-                or ("INSUFFICIENT_FREE_DISK" in rc_set and not disk_low)
+                or not expected_under
+                or rc_set != expected_under
             ):
                 raise PackageCheckError("UNDER_SPEC mâu thuẫn với thông số phần cứng hoặc mã lý do.")
 

@@ -394,6 +394,7 @@ _CONFUSABLE_MAP = str.maketrans(
         "\u0432": "b",
         "\u0441": "c",
         "\u0435": "e",
+        "\u043d": "h",
         "\u04bb": "h",
         "\u0456": "i",
         "\u0439": "i",
@@ -406,8 +407,14 @@ _CONFUSABLE_MAP = str.maketrans(
         "\u0443": "y",
         "\u0445": "x",
         "\u0458": "j",
+        "\u0433": "r",
+        "\u04cf": "l",
+        "\u04c0": "I",
+        "\u0500": "D",
+        "\u0501": "d",
         "\u0391": "A",
         "\u0392": "B",
+        "\u0394": "D",
         "\u0395": "E",
         "\u0396": "Z",
         "\u0397": "H",
@@ -422,13 +429,27 @@ _CONFUSABLE_MAP = str.maketrans(
         "\u03a7": "X",
         "\u03b1": "a",
         "\u03b2": "b",
+        "\u03b4": "d",
         "\u03b5": "e",
+        "\u03b7": "n",
         "\u03b9": "i",
         "\u03ba": "k",
+        "\u03bd": "v",
         "\u03bf": "o",
         "\u03c1": "p",
+        "\u03c4": "t",
         "\u03c5": "u",
         "\u03c7": "x",
+        "\u0131": "i",
+        "\u0251": "a",
+        "\u0261": "g",
+        "\u026a": "I",
+        "\u1d04": "C",
+        "\u1d07": "E",
+        "\u1d0f": "O",
+        "\u1d18": "P",
+        "\u1d1b": "T",
+        "\u1d20": "V",
     }
 )
 
@@ -447,8 +468,11 @@ _PHI_ACRONYM_LOW_RE = re.compile(
     r"patients?|mrn|dob|ssn|cccd|cmnd|sdt|bn"
     r"|d[\s_.,:;|/-]*o[\s_.,:;|/-]*b"
     r"|m[\s_.,:;|/-]*r[\s_.,:;|/-]*n"
+    r"|c[\s_.,:;|/-]*c[\s_.,:;|/-]*c[\s_.,:;|/-]*d"
+    r"|c[\s_.,:;|/-]*m[\s_.,:;|/-]*n[\s_.,:;|/-]*d"
     r"|s[\s_.,:;|/-]*s[\s_.,:;|/-]*n"
     r"|s[\s_.,:;|/-]*d[\s_.,:;|/-]*t"
+    r"|b[\s_.,:;|/-]*n"
     r")(?![a-z])",
     re.IGNORECASE,
 )
@@ -456,7 +480,7 @@ _PHI_ACRONYM_CAMEL_RE = re.compile(
     r"(?<=[a-z0-9])(?:Patients?|MRN|Mrn|DOB|Dob|SSN|Ssn|CCCD|Cccd|CMND|Cmnd|SDT|Sdt)(?![a-z])"
 )
 _PHI_UPPER_EMBEDDED_RE = re.compile(
-    r"(?:MRN|DOB|SSN|CCCD|CMND|SDT)(?=[0-9_.,:;|/-]|$)"
+    r"(?:MRN|DOB|SSN|CCCD|CMND|SDT)(?=[0-9=_.,:;|/-]|$)"
 )
 _PHI_VI_PHRASE_LOW_RE = re.compile(
     r"(?<![a-z])(?:"
@@ -524,6 +548,19 @@ _F06_LOW_RES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![a-z0-9])d[\s_,.:;|/-]*[1-5](?![a-z0-9])", re.IGNORECASE),
     re.compile(r"hounsfield", re.IGNORECASE),
     re.compile(r"density", re.IGNORECASE),
+    re.compile(r"(?<![a-z])b[\s_.,:;|/-]*m[\s_.,:;|/-]*d(?![a-z])", re.IGNORECASE),
+    re.compile(
+        r"(?<![a-z])c[\s_.,:;|/-]*o[\s_.,:;|/-]*r[\s_.,:;|/-]*t(?:[\s_.,:;|/-]*i[\s_.,:;|/-]*c[\s_.,:;|/-]*a[\s_.,:;|/-]*l)?(?![a-z])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z])t[\s_.,:;|/-]*r[\s_.,:;|/-]*a[\s_.,:;|/-]*b[\s_.,:;|/-]*e[\s_.,:;|/-]*c(?:[\s_.,:;|/-]*u[\s_.,:;|/-]*l[\s_.,:;|/-]*a[\s_.,:;|/-]*r)?(?![a-z])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z])m[\s_.,:;|/-]*i[\s_.,:;|/-]*n[\s_.,:;|/-]*e[\s_.,:;|/-]*r[\s_.,:;|/-]*a[\s_.,:;|/-]*l(?![a-z])",
+        re.IGNORECASE,
+    ),
     re.compile(r"(?<![a-z])(?:misch|lekholm|zarb)(?![a-z])", re.IGNORECASE),
     re.compile(r"(?<![a-z])gr[ae]y[\s_.:;|/-]*val", re.IGNORECASE),
     re.compile(
@@ -590,6 +627,11 @@ _FORBIDDEN_SPECIAL_TOKEN_RE = re.compile(
 
 def _detect_phi_or_f06_violation(text: str, *, allow_prose_slash: bool = False) -> Optional[str]:
     """Return a fixed non-echoing violation category if *text* trips PHI/PS3.15/F06 rules."""
+    for ch in text:
+        if unicodedata.category(ch).startswith("L"):
+            uname = unicodedata.name(ch, "")
+            if "CYRILLIC" in uname or "GREEK" in uname:
+                return "homoglyph_script"
     mapped = text.translate(_CONFUSABLE_MAP).translate(_DASH_MAP)
     nfkc = unicodedata.normalize("NFKC", mapped).translate(_DASH_MAP)
     nfd = unicodedata.normalize("NFD", nfkc).replace("đ", "d").replace("Đ", "D")
