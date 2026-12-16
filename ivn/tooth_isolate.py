@@ -19,7 +19,7 @@ from .geom.grid import LabelMap, assert_affine_matches, validate_voxel_affine
 from .mesh_offset import iso_surface
 from .mesh_ops import mesh_topology_report
 from .mesh_selfint import self_intersections
-from .seg_post import fill_holes, nearest_seed_labels_2d
+from .seg_post import fill_holes
 from .seg_runner import check_cancelled
 
 
@@ -67,7 +67,29 @@ def validate_target(target_fdi: int, jaw: str) -> int:
     return int(target_fdi)
 
 
+def _contains_bool(value, _depth: int = 0) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "b":
+            return True
+        if value.dtype == object:
+            return any(_contains_bool(item, _depth + 1) for item in value.flat)
+        return False
+    if _depth >= 8 or isinstance(value, (str, bytes, bytearray, Mapping)):
+        return False
+    if hasattr(value, "__len__"):
+        try:
+            iterator = iter(value)
+        except TypeError:
+            return False
+        return any(_contains_bool(item, _depth + 1) for item in iterator)
+    return False
+
+
 def _clicks(seed_lps, affine, shape):
+    if _contains_bool(seed_lps):
+        raise ToothIsolationError("Expected finite seed_lps of shape (3,) or (N,3)")
     raw = np.asarray(seed_lps)
     if raw.ndim == 1:
         raw = raw[None, :]
@@ -97,55 +119,84 @@ def _component(mask, seed):
     return ndi.binary_propagation(source, mask=mask, structure=ndi.generate_binary_structure(3, 1))
 
 
-def _partition(component, clicks, spacing, cancel_requested):
+_PARTITION_TIE_RTOL = 128.0 * float(np.finfo(float).eps)
+_PARTITION_AMBIG_RTOL = 1e-11
+
+
+def _site_costs_sq(k, j, i, site, g_norm):
+    """Exact normalized squared physical distance (u - s)^T G_norm (u - s)."""
+    z, y, x = site
+    di = (i - x).astype(np.float64, copy=False)
+    dj = (j - y).astype(np.float64, copy=False)
+    dk = (k - z).astype(np.float64, copy=False)
+    cost = g_norm[0, 0] * (di * di) + g_norm[1, 1] * (dj * dj) + g_norm[2, 2] * (dk * dk)
+    g01, g02, g12 = g_norm[0, 1], g_norm[0, 2], g_norm[1, 2]
+    if g01 != 0.0 or g02 != 0.0 or g12 != 0.0:
+        cost = cost + 2.0 * (g01 * (di * dj) + g02 * (di * dk) + g12 * (dj * dk))
+    return cost
+
+
+def _partition(component, clicks, spacing, cancel_requested, *, metric=None):
     """3-D nearest seed on voxel centres, constrained to the selected component.
 
-    V2-11 exactly solves each isotropic seed plane. Adding the squared
-    through-plane separation gives physical distance in 3-D. For unequal
-    in-plane spacing, compare physical distances directly. Ties prefer
-    smaller i, then larger j, then smaller k, independent of click order.
+    Always evaluates the unified full physical metric G = A^T A in canonical
+    voxel-index coordinates (invariant to rigid SE(3) transforms up to
+    floating-point rounding, and exact for accepted nonorthogonal shear).
+    Ties within floating-point roundoff prefer smaller i, then larger j, then
+    smaller k, independent of click order. Near-ties in the narrow safety
+    buffer that would alter the target component fail closed.
     """
     sites = clicks[component[tuple(clicks.T)]]
     if len(sites) <= 1:
         return component
     sites = sites[np.lexsort((sites[:, 0], -sites[:, 1], sites[:, 2]))]
-    target = np.flatnonzero((sites == clicks[0]).all(axis=1))[0] + 1
+    target = int(np.flatnonzero((sites == clicks[0]).all(axis=1))[0]) + 1
     k, j, i = np.nonzero(component)
-    best = np.full(len(k), np.inf)
-    owner = np.zeros(len(k), dtype=np.intp)
-    sx, sy, sz = spacing
-    # Roundoff in squared spacing after SO(3) can reverse an exact bisector.
-    # Bound the relative error of each cost (3-term column norm, sqrt,
-    # squaring, scale and 3-term sum). Only overlapping arithmetic intervals
-    # use the deterministic rank. No physical margin or dilation is applied.
-    eps = np.finfo(float).eps
-    gamma = 8 * eps / (1 - 8 * eps)
 
-    def offer(cost, rank):
-        nearer = cost * (1 + gamma) < best * (1 - gamma)
-        tied_or_nearer = cost * (1 - gamma) <= best * (1 + gamma)
-        win = nearer | (tied_or_nearer & (rank < owner))
-        best[win] = cost[win]
-        owner[win] = rank[win] if isinstance(rank, np.ndarray) else rank
-
-    if np.isclose(sx, sy, atol=0, rtol=gamma):
-        isotropic = np.isclose(sx, sz, atol=0, rtol=gamma)
-        for z in np.unique(sites[:, 0]):
-            check_cancelled(cancel_requested)
-            ids = np.zeros(component.shape[1:], dtype=np.intp)
-            which = np.flatnonzero(sites[:, 0] == z)
-            ids[sites[which, 1], sites[which, 2]] = which + 1
-            nearest, d2 = nearest_seed_labels_2d(ids != 0, ids)
-            cost = (d2[j, i] + (k-z)**2 if isotropic
-                    else d2[j, i] * sx**2 + (k-z)**2 * sz**2)
-            offer(cost, nearest[j, i])
+    if metric is None:
+        sp = np.asarray(spacing, dtype=np.float64)
+        g = np.diag(sp * sp)
     else:
-        for rank, (z, y, x) in enumerate(sites, 1):
-            check_cancelled(cancel_requested)
-            cost = (i-x)**2 * sx**2 + (j-y)**2 * sy**2 + (k-z)**2 * sz**2
-            offer(cost, rank)
-    component[k, j, i] = owner == target
-    return _component(component, clicks[0])
+        g = np.asarray(metric, dtype=np.float64)
+        g = 0.5 * (g + g.T)
+    g_scale = float(np.max(np.diag(g)))
+    if not np.isfinite(g_scale) or g_scale <= 0.0:
+        raise ToothIsolationError("Invalid voxel metric")
+    g_norm = g / g_scale
+
+    # Pass 1: order-independent global minimum cost per foreground voxel.
+    min_cost = np.full(len(k), np.inf, dtype=np.float64)
+    for site in sites:
+        check_cancelled(cancel_requested)
+        cost = _site_costs_sq(k, j, i, site, g_norm)
+        np.minimum(min_cost, cost, out=min_cost)
+
+    # Pass 2: assign lowest canonical rank within tie tolerance and within
+    # the wider numerical-uncertainty buffer to prevent silent pose flips.
+    tie_limit = min_cost * (1.0 + _PARTITION_TIE_RTOL)
+    wide_limit = min_cost * (1.0 + _PARTITION_AMBIG_RTOL)
+    owner_tie = np.zeros(len(k), dtype=np.intp)
+    owner_wide = np.zeros(len(k), dtype=np.intp)
+    for rank, site in enumerate(sites, 1):
+        check_cancelled(cancel_requested)
+        cost = _site_costs_sq(k, j, i, site, g_norm)
+        tie_win = (owner_tie == 0) & (cost <= tie_limit)
+        owner_tie[tie_win] = rank
+        wide_win = (owner_wide == 0) & (cost <= wide_limit)
+        owner_wide[wide_win] = rank
+
+    target_tie = owner_tie == target
+    target_wide = owner_wide == target
+    mask_tie = np.zeros_like(component)
+    mask_tie[k, j, i] = target_tie
+    comp_tie = _component(mask_tie, clicks[0])
+    if not np.array_equal(target_tie, target_wide):
+        mask_wide = np.zeros_like(component)
+        mask_wide[k, j, i] = target_wide
+        comp_wide = _component(mask_wide, clicks[0])
+        if not np.array_equal(comp_tie, comp_wide):
+            raise ToothIsolationError("Ambiguous competing-seed partition near numerical tie")
+    return comp_tie
 
 
 def _contact_transition(exterior, jaw_labels, bone_id, center, axis, spacing, edges):
@@ -218,13 +269,18 @@ def _landmarks(points, vertices, direction, spacing, exterior, jaw_labels, bone_
 def _crown_direction(occlusal_direction_lps, pose, jaw):
     direction = np.array([0., 0., 1. if jaw == "lower" else -1.])
     if occlusal_direction_lps is not None:
+        if _contains_bool(occlusal_direction_lps):
+            raise ToothIsolationError("Invalid occlusal direction")
         vec = np.asarray(occlusal_direction_lps)
         if vec.shape != (3,) or vec.dtype.kind not in "iuf" or not np.isfinite(vec).all():
             raise ToothIsolationError("Invalid occlusal direction")
-        norm = np.linalg.norm(vec.astype(float))
+        vec_f = vec.astype(float)
+        if not np.isfinite(vec_f).all():
+            raise ToothIsolationError("Invalid occlusal direction")
+        norm = np.linalg.norm(vec_f)
         if not np.isfinite(norm) or not norm:
             raise ToothIsolationError("Invalid occlusal direction")
-        direction = pose[:3, :3].T @ (vec / norm)
+        direction = pose[:3, :3].T @ (vec_f / norm)
     return direction
 
 
@@ -254,12 +310,12 @@ def _source(labels, instances, instance_fdi, seed_lps, affine, fdi, jaw):
     return data, seeds, clicks, ids[0]
 
 
-def _select_roi(source, clicks, spacing, cancel_requested):
+def _select_roi(source, clicks, spacing, cancel_requested, *, metric=None):
     roi = ndi.find_objects(source, max_label=1)[0]
     local = clicks - np.array([s.start for s in roi])
     local = local[source[tuple(clicks.T)]]
     part = _component(source[roi], local[0])
-    part = _partition(part, local, spacing, cancel_requested)
+    part = _partition(part, local, spacing, cancel_requested, metric=metric)
     check_cancelled(cancel_requested)
     tight = ndi.find_objects(part, max_label=1)[0]
     box = tuple(slice(r.start+b.start, r.start+b.stop) for r, b in zip(roi, tight))
@@ -358,7 +414,8 @@ def isolate_tooth(labels=None, affine_lps_mm=None, seed_lps=None, target_fdi=Non
             raise ToothIsolationError("Runner lost the seed or exceeded the source mask")
         source = result.data
 
-    tooth, box = _select_roi(source, clicks, spacing, cancel_requested)
+    metric = affine[:3, :3].T @ affine[:3, :3]
+    tooth, box = _select_roi(source, clicks, spacing, cancel_requested, metric=metric)
     # Extract only the outer surface. Keep any sealed cavities in the raw
     # mask, PCA and voxel count. Match 6-connected exterior background to the
     # grid-edge surface extractor so 18/26-diagonal cavities cannot detach.
