@@ -232,7 +232,11 @@ def _safe_norm(v: np.ndarray, name: str) -> float:
     return n
 
 
-_NAV_RAW_DICOM_GROUP_TAG_RE = re.compile(r"\(\s*00(?:08|10)\s*,\s*[0-9a-fA-F]{4}\s*\)")
+_NAV_RAW_DICOM_GROUP_TAG_RE = re.compile(
+    r"(?:\(\s*00(?:08|10|20|32|38|40)\s*,\s*[0-9a-fA-F]{4}\s*\)"
+    r"|(?<![0-9a-fA-F])00(?:08|10|20|32|38|40)\s*,\s*[0-9a-fA-F]{4}(?![0-9a-fA-F])"
+    r"|(?<![0-9a-fA-F])00(?:08|10|20|32|38|40)[0-9a-fA-F]{4}(?![0-9a-fA-F]))"
+)
 _NAV_EXTRA_DICOM_WORKFLOW_RE = re.compile(
     r"(?:requested[\s_.-]*procedure[\s_.-]*(?:id|description|comments?)"
     r"|admission[\s_.-]*id|issuer[\s_.-]*of[\s_.-]*admission[\s_.-]*id"
@@ -241,12 +245,48 @@ _NAV_EXTRA_DICOM_WORKFLOW_RE = re.compile(
     r"|performed[\s_.-]*procedure[\s_.-]*step[\s_.-]*id)",
     re.IGNORECASE,
 )
+_NAV_F06_SEP = r"[\s_.,:;|\-+*/=^~!#?\u00b7\u22c5\u2022\u2027\u2010-\u2015\u2212]"
 _NAV_EXTRA_F06_RE = re.compile(
-    r"(?:(?<![A-Za-z])(?:hu|gv)(?:val(?:ue)?s?|mean|min|max|std|median|raw|cal(?:ibrated)?|unit|density|scale|score|map)\d*"
-    r"|(?:^|[^A-Za-z])(?:hu|gv)[\s_.-]*\d+)",
+    r"(?:"
+    r"(?<![A-Za-z])(?:hu|gv)(?:val(?:ue)?s?|mean|min|max|std|median|raw|cal(?:ibrated)?|unit|density|scale|score|map)\d*"
+    r"|(?:^|[^A-Za-z])(?:hu|gv)[\s_.-]*\d+"
+    r"|(?<![A-Za-z])h" + _NAV_F06_SEP + r"{0,3}u(?![A-Za-z])"
+    r"|(?<![A-Za-z])g" + _NAV_F06_SEP + r"{0,3}v(?![A-Za-z])"
+    r"|(?<![A-Za-z])d" + _NAV_F06_SEP + r"{1,3}[1-5](?![A-Za-z0-9])"
+    r")",
     re.IGNORECASE,
 )
-_NAV_WIN_DRIVE_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:")
+_NAV_EXTRA_VN_F06_COMPACT_RE = re.compile(
+    r"(?:giatrixam|damdoxuong|dodamxuong|matdoxuong|giatrimauxam|thangxam)"
+)
+_NAV_IPA_SMALLCAP_MAP = str.maketrans(
+    {
+        "\u029c": "h",
+        "\u1d1c": "u",
+        "\u0262": "g",
+        "\u1d20": "v",
+        "\u1d05": "d",
+        "\u1d00": "a",
+        "\u1d07": "e",
+        "\u1d0d": "m",
+        "\u1d0f": "o",
+        "\u1d18": "p",
+        "\u1d1b": "t",
+        "\u026a": "i",
+        "\u0280": "r",
+        "\u0299": "b",
+        "\u1d04": "c",
+        "\u1d0b": "k",
+        "\u1d0c": "l",
+        "\u0274": "n",
+        "\ua731": "s",
+        "\u1d22": "z",
+    }
+)
+# Match Windows drive references (C:\..., D:/..., C:file, C:) while preserving Unicode
+# Vietnamese/clinical colon labels ("Hàm dưới: răng 46", "Site A: tooth 46").
+_NAV_WIN_DRIVE_RE = re.compile(r"(?<!\w)[A-Za-z]:(?![ \t]+\S)")
+_NAV_PROSE_LETTER_COLON_RE = re.compile(r"(?<!\w)([A-Za-z]):([ \t]+)")
 _NAV_FORBIDDEN_LIT_RE = re.compile(r"(?<![A-Za-z0-9_])(?:nan|inf|infinity|true|false)(?![A-Za-z0-9_])", re.IGNORECASE)
 _NAV_CLEAN_D_WORDS = frozenset(
     {
@@ -276,6 +316,14 @@ def _rewrite_clean_d_words_for_guard(text: str) -> str:
     return _NAV_CLEAN_D_ATTACHED_RE.sub(_repl, text)
 
 
+def _fold_nav_text(text: str) -> str:
+    mapped = text.translate(_NAV_IPA_SMALLCAP_MAP)
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfd = unicodedata.normalize("NFD", nfkc)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    return no_marks.replace("\u0111", "d").replace("\u0110", "D")
+
+
 def _validate_clean_nav_str(
     value: Any,
     name: str,
@@ -289,25 +337,35 @@ def _validate_clean_nav_str(
         raise _fail(f"{name}: phải là chuỗi str thuần (từ chối lớp con)")
     if not value or value != value.strip() or len(value) > max_len:
         raise _fail(f"{name}: chuỗi rỗng, dư khoảng trắng hoặc vượt {max_len} ký tự")
+    if _NAV_WIN_DRIVE_RE.search(value) is not None:
+        raise _fail(f"{name} bị từ chối: vi phạm quy tắc bảo vệ PHI/DICOM/F06 (0 PHI echo)")
     scan_val = _rewrite_clean_d_words_for_guard(value)
+    if not allow_iso_utc:
+        scan_val = _NAV_PROSE_LETTER_COLON_RE.sub(r"\1 - ", scan_val)
     try:
         validate_clean_identifier(
             scan_val,
             field_name=name,
             ascii_only=ascii_only,
-            max_len=max_len + 16,
+            max_len=max_len + 32,
             allow_iso_utc=allow_iso_utc,
         )
     except PhiF06GuardError:
         raise _fail(f"{name} bị từ chối: vi phạm quy tắc bảo vệ PHI/DICOM/F06 (0 PHI echo)") from None
-    compact = re.sub(r"[\s_.,:;|/-]+", "", unicodedata.normalize("NFKC", value)).lower()
+    folded = _fold_nav_text(value)
+    compact = re.sub(r"[^a-z0-9]+", "", folded.lower())
     if (
         _NAV_RAW_DICOM_GROUP_TAG_RE.search(value) is not None
+        or _NAV_RAW_DICOM_GROUP_TAG_RE.search(folded) is not None
         or _NAV_EXTRA_DICOM_WORKFLOW_RE.search(value) is not None
+        or _NAV_EXTRA_DICOM_WORKFLOW_RE.search(folded) is not None
         or _NAV_EXTRA_DICOM_WORKFLOW_RE.search(compact) is not None
         or _NAV_EXTRA_F06_RE.search(value) is not None
-        or _NAV_WIN_DRIVE_RE.search(value) is not None
+        or _NAV_EXTRA_F06_RE.search(folded) is not None
+        or _NAV_EXTRA_VN_F06_COMPACT_RE.search(compact) is not None
+        or _NAV_WIN_DRIVE_RE.search(folded) is not None
         or _NAV_FORBIDDEN_LIT_RE.search(value) is not None
+        or _NAV_FORBIDDEN_LIT_RE.search(folded) is not None
     ):
         raise _fail(f"{name} bị từ chối: vi phạm quy tắc bảo vệ PHI/DICOM/F06 (0 PHI echo)")
     return value
@@ -415,8 +473,13 @@ def _check_implant(im: NavImplant, tol: NavTolerances) -> None:
         raise _fail(f"implant {im.id}: cột z != axis")
     if float(np.max(np.abs(m[:3, 3] - p))) > t_trans:
         raise _fail(f"implant {im.id}: tịnh tiến != platform")
-    if im.sleeve is not None and not im.sleeve["outer_diameter_mm"] > im.sleeve["inner_diameter_mm"]:
-        raise _fail(f"implant {im.id}: sleeve outer_diameter_mm phải > inner_diameter_mm")
+    if im.drill is not None:
+        _opt_dict(im.drill, _DRILL_KEYS, "drill", ("diameter_mm",))
+    if im.sleeve is not None:
+        slv = _opt_dict(im.sleeve, _SLEEVE_KEYS, "sleeve", ("inner_diameter_mm", "outer_diameter_mm", "height_mm"))
+        assert slv is not None
+        if not slv["outer_diameter_mm"] > slv["inner_diameter_mm"]:
+            raise _fail(f"implant {im.id}: sleeve outer_diameter_mm phải > inner_diameter_mm")
     try:
         frames.assert_rigid(m, name=f"implant {im.id}")
     except frames.FrameError as exc:
@@ -526,14 +589,16 @@ def _check_plan(plan: NavPlan, tol: NavTolerances) -> None:
             raise _fail(f"trùng FDI {im.fdi}")
         ids.add(im.id)
         fdis.add(im.fdi)
-    if plan.provenance.get("approval") != "not_approved":
+    if type(plan.provenance) is not dict or set(plan.provenance) != _PROV_KEYS:
+        raise _fail("provenance: phải là dict thuần đúng tập khóa hợp lệ")
+    if type(plan.provenance.get("approval")) is not str or plan.provenance.get("approval") != "not_approved":
         raise _fail("provenance.approval phải là 'not_approved' (AI không duyệt)")
+    _validate_clean_nav_str(plan.provenance.get("generator"), "generator")
     if plan.provenance.get("source") is not None:
         _validate_clean_nav_str(plan.provenance.get("source"), "source")
     if plan.provenance.get("created_utc") is not None:
         _validate_clean_nav_str(plan.provenance.get("created_utc"), "created_utc", allow_iso_utc=True)
-    if plan.provenance.get("generator_version") is not None:
-        _validate_clean_nav_str(plan.provenance.get("generator_version"), "generator_version")
+    _validate_clean_nav_str(plan.provenance.get("generator_version"), "generator_version")
 
 
 def _f(v: Any) -> Any:
@@ -728,8 +793,10 @@ def _gpi_frame(frame: Any) -> Tuple[np.ndarray, np.ndarray]:
     if frame["source"] != COORDINATE_SYSTEM or frame["target"] != "GPI_MARKER" or frame["unit"] != UNIT:
         raise _fail("GPI frame: cần CBCT_LPS → GPI_MARKER (mm)")
     ids = frame["marker_ids"]
-    if not isinstance(ids, list) or len(ids) < 3 or any(_str(i, "marker id").strip() != i for i in ids):
+    if not isinstance(ids, list) or len(ids) < 3:
         raise _fail("GPI frame: cần ít nhất 3 marker có ID")
+    for marker_id in ids:
+        _validate_clean_nav_str(marker_id, "marker_id")
     if len(set(ids)) != len(ids):
         raise _fail("GPI frame: trùng ID marker")
     m = np.asarray(_mat4(frame["matrix_4x4"], "GPI frame"))
@@ -749,7 +816,7 @@ def _gpi_markers(markers: Any, ids: List[str], m: np.ndarray, inverse: np.ndarra
     for row in markers:
         if not isinstance(row, dict) or set(row) != {"id", "lps_mm", "gpi_mm"}:
             raise _fail("GPI: thiếu hoặc sai trường marker")
-        key = _str(row["id"], "marker id")
+        key = _validate_clean_nav_str(row["id"], "marker_id")
         if key in pairs:
             raise _fail("GPI: trùng ID marker")
         pairs[key] = {"id": key, "lps_mm": _vec3(row["lps_mm"], "lps_mm"),
@@ -915,10 +982,16 @@ def _bsp_implant_matrix(im: NavImplant, image_position: Any, tol: float = 1e-9) 
     ip = validate_image_position(image_position)
     A = validate_se3(im.matrix_4x4, "matrix_4x4", tol=max(tol_f, 1e-9))
     ax = np.asarray(_vec3(im.axis_lps, "axis_lps"), dtype=float)
+    plat = np.asarray(_vec3(im.platform_lps, "platform_lps"), dtype=float)
+    chk_tol = max(tol_f, 1e-9)
+    if abs(abs(float(A[:3, 2] @ ax)) - 1.0) > chk_tol:
+        raise _fail("xnav_implant_matrix: cột z của matrix_4x4 không đồng trục với axis_lps")
+    if float(np.max(np.abs(A[:3, 3] - plat))) > chk_tol:
+        raise _fail("xnav_implant_matrix: tịnh tiến của matrix_4x4 không khớp platform_lps")
     y = -ax
     z = A[:3, 1]
     M = bsp_matrix(im.platform_lps, y, z, ip)
-    validate_se3(M, "xnav_implant_matrix", tol=max(tol_f, 1e-9))
+    validate_se3(M, "xnav_implant_matrix", tol=chk_tol)
     return M
 
 
@@ -1126,11 +1199,17 @@ def xnav_roundtrip_report(plan: NavPlan, xnav: Dict[str, Any], navident: Optiona
     worst = {"platform_mm": 0.0, "apex_mm": 0.0, "axis_deg": 0.0, "navident_platform_mm": 0.0,
              "navident_apex_mm": 0.0, "navident_axis_deg": 0.0}
 
+    def _update_worst(k: str, val: float) -> None:
+        if not math.isfinite(val):
+            raise _fail(f"roundtrip {k}: giá trị không hữu hạn ({val!r})")
+        if val > worst[k]:
+            worst[k] = val
+
     def compare(key: str, platform: np.ndarray, apex: np.ndarray, p0: np.ndarray, a0: np.ndarray, u0: np.ndarray) -> None:
         pre = "navident_" if key == "navident" else ""
-        worst[pre + "platform_mm"] = max(worst[pre + "platform_mm"], float(np.linalg.norm(platform - p0)))
-        worst[pre + "apex_mm"] = max(worst[pre + "apex_mm"], float(np.linalg.norm(apex - a0)))
-        worst[pre + "axis_deg"] = max(worst[pre + "axis_deg"], axis_angle_deg(_unit(apex - platform, "axis"), u0))
+        _update_worst(pre + "platform_mm", float(np.linalg.norm(platform - p0)))
+        _update_worst(pre + "apex_mm", float(np.linalg.norm(apex - a0)))
+        _update_worst(pre + "axis_deg", axis_angle_deg(_unit(apex - platform, "axis"), u0))
 
     for im in plan.implants:
         r = by_id.pop(im.id, None)
@@ -1144,8 +1223,7 @@ def xnav_roundtrip_report(plan: NavPlan, xnav: Dict[str, Any], navident: Optiona
         u0 = _unit(a0 - p0, "plan axis")
         dec = xnav_decode_matrix(t["data"], image_position=ip, length_mm=r.get("length"))
         compare("xnav", np.asarray(dec["platform_lps"]), np.asarray(dec["apex_lps"]), p0, a0, u0)
-        if axis_angle_deg(dec["axis_lps"], u0) > worst["axis_deg"]:
-            worst["axis_deg"] = axis_angle_deg(dec["axis_lps"], u0)
+        _update_worst("axis_deg", axis_angle_deg(dec["axis_lps"], u0))
         # Full SO(3) rotation comparison catches 180-deg axial roll flips around Z (anti-rotation hex).
         R_exp = xnav_implant_matrix(im, image_position=ip)[:3, :3]
         R_dec = np.asarray(t["data"], dtype=float).reshape(4, 4)[:3, :3]
@@ -1155,8 +1233,7 @@ def xnav_roundtrip_report(plan: NavPlan, xnav: Dict[str, Any], navident: Optiona
             dtype=float,
         )
         rot_deg = float(math.degrees(math.atan2(0.5 * float(np.linalg.norm(skew_vec)), 0.5 * (float(np.trace(R_rel)) - 1.0))))
-        if not math.isfinite(rot_deg) or rot_deg > worst["axis_deg"]:
-            worst["axis_deg"] = rot_deg
+        _update_worst("axis_deg", rot_deg)
         if nav_by_id is not None:
             nr = nav_by_id.pop(im.id, None)
             if nr is None or isinstance(nr.get("fdi"), bool) or nr.get("fdi") != im.fdi:
@@ -1165,7 +1242,9 @@ def xnav_roundtrip_report(plan: NavPlan, xnav: Dict[str, Any], navident: Optiona
             compare("navident", inv_a(collar), inv_a(apex), p0, a0, u0)
     if by_id or nav_by_id:
         raise _fail("xnav/navident: implant thừa ngoài kế hoạch")
-    if any(worst[k] > tmm for k in worst if k.endswith("_mm")) or any(worst[k] > tdeg for k in worst if k.endswith("_deg")):
+    if any((not math.isfinite(worst[k])) or worst[k] > tmm for k in worst if k.endswith("_mm")) or any(
+        (not math.isfinite(worst[k])) or worst[k] > tdeg for k in worst if k.endswith("_deg")
+    ):
         raise _fail(f"roundtrip vượt dung sai ({tmm:g} mm / {tdeg:g} deg): {worst}")
     return {"status": "ESTIMATED", "label": RESEARCH_LABEL, "n_implants": len(plan.implants),
             "navident_checked": navident is not None, "tol_mm": tmm, "tol_deg": tdeg, **worst, "passed": True}

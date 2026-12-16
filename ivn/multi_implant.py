@@ -563,6 +563,33 @@ class SurfaceDistanceResult:
     exactness: str = EXACT
     exactness_note: str = ""
 
+    def __post_init__(self) -> None:
+        if type(self) is not SurfaceDistanceResult:
+            raise MultiImplantError("Không chấp nhận lớp con của SurfaceDistanceResult")
+        dist = _num(self.distance_mm, "distance_mm")
+        if dist < 0.0:
+            raise MultiImplantError("SurfaceDistanceResult: distance_mm không được âm")
+        if type(self.overlap) is not bool:
+            raise MultiImplantError("SurfaceDistanceResult: overlap phải là bool thuần")
+        if self.penetration_depth_mm is not None:
+            pen = _num(self.penetration_depth_mm, "penetration_depth_mm")
+            if pen < 0.0:
+                raise MultiImplantError("SurfaceDistanceResult: penetration_depth_mm không được âm")
+        if type(self.penetration_note) is not str:
+            raise MultiImplantError("SurfaceDistanceResult: penetration_note phải là str")
+        if type(self.exactness) is not str or self.exactness not in (EXACT, LOWER_BOUND):
+            raise MultiImplantError("SurfaceDistanceResult: exactness không hợp lệ")
+        if type(self.exactness_note) is not str:
+            raise MultiImplantError("SurfaceDistanceResult: exactness_note phải là str")
+        if self.overlap:
+            if dist != 0.0:
+                raise MultiImplantError("SurfaceDistanceResult: overlap=True yêu cầu distance_mm=0.0")
+        else:
+            if dist <= 0.0 or self.penetration_depth_mm is not None:
+                raise MultiImplantError(
+                    "SurfaceDistanceResult: overlap=False yêu cầu distance_mm > 0 và penetration_depth_mm=None"
+                )
+
 
 def _require_solid(x: Any, name: str) -> ImplantSolid:
     if not isinstance(x, ImplantSolid):
@@ -764,8 +791,11 @@ class GuidePair:
             raise MultiImplantError("GuidePair: center_distance_mm không được âm")
         if type(self.sleeve) is not SurfaceDistanceResult:
             raise MultiImplantError("GuidePair: sleeve phải là SurfaceDistanceResult thuần")
-        if self.implant_sleeve is not None and type(self.implant_sleeve) is not SurfaceDistanceResult:
-            raise MultiImplantError("GuidePair: implant_sleeve phải là SurfaceDistanceResult thuần hoặc None")
+        SurfaceDistanceResult.__post_init__(self.sleeve)
+        if self.implant_sleeve is not None:
+            if type(self.implant_sleeve) is not SurfaceDistanceResult:
+                raise MultiImplantError("GuidePair: implant_sleeve phải là SurfaceDistanceResult thuần hoặc None")
+            SurfaceDistanceResult.__post_init__(self.implant_sleeve)
         if type(self.violations) is not tuple or any(type(v) is not str or not v.strip() for v in self.violations):
             raise MultiImplantError("GuidePair: violations phải là tuple chuỗi không rỗng")
         for r in self.implant.violations:
@@ -801,10 +831,21 @@ class CommonPathCheck:
         ax_n = float(np.linalg.norm(ax))
         if not math.isfinite(ax_n) or abs(ax_n - 1.0) > 1e-6:
             raise MultiImplantError("CommonPathCheck: insertion_axis_lps phải là vector đơn vị")
-        if type(self.deviations_deg) is not tuple or any(_num(d, "deviations_deg") < 0.0 for d in self.deviations_deg):
+        if (
+            type(self.deviations_deg) is not tuple
+            or len(self.deviations_deg) < 2
+            or any(_num(d, "deviations_deg") < 0.0 for d in self.deviations_deg)
+        ):
             raise MultiImplantError("CommonPathCheck: deviations_deg không hợp lệ")
-        if type(self.pairs) is not tuple or not self.pairs:
-            raise MultiImplantError("CommonPathCheck: pairs phải là tuple GuidePair không rỗng")
+        n_sites = len(self.deviations_deg)
+        if (
+            type(self.drill_depths) is not tuple
+            or len(self.drill_depths) != n_sites
+            or any(type(d) is not DrillDepth for d in self.drill_depths)
+        ):
+            raise MultiImplantError("CommonPathCheck: drill_depths phải là tuple DrillDepth khớp số implant")
+        if type(self.pairs) is not tuple or len(self.pairs) != n_sites * (n_sites - 1) // 2:
+            raise MultiImplantError("CommonPathCheck: pairs phải là tuple GuidePair đủ N*(N-1)/2 cặp")
         if type(self.violations) is not tuple or any(type(v) is not str or not v.strip() for v in self.violations):
             raise MultiImplantError("CommonPathCheck: violations phải là tuple chuỗi không rỗng")
         if type(self.adjacent_clearances_mm) is not tuple or any(
@@ -815,6 +856,10 @@ class CommonPathCheck:
             _num(d, "site_adjacent_clearances_mm") < 0.0 for d in self.site_adjacent_clearances_mm
         ):
             raise MultiImplantError("CommonPathCheck: site_adjacent_clearances_mm không hợp lệ")
+        if bool(self.adjacent_clearances_mm) != bool(self.site_adjacent_clearances_mm) or (
+            self.site_adjacent_clearances_mm and len(self.site_adjacent_clearances_mm) != n_sites
+        ):
+            raise MultiImplantError("CommonPathCheck: site_adjacent_clearances_mm không khớp số implant")
         vset = set(self.violations)
         for p in self.pairs:
             if type(p) is not GuidePair:
@@ -1332,7 +1377,7 @@ def check_common_insertion_path(
         deviations.append(angle)
         if dot <= 0:
             violations.append(f"R{site.site_fdi}:reversed_axis")
-        if angle > site.max_abutment_angle_deg:
+        if angle > site.max_abutment_angle_deg + _BOUNDARY_ULP_TOL_DEG:
             violations.append(f"R{site.site_fdi}:abutment_limit")
 
     checked = check_implant_pairs(solids, min_surface_distance_mm=min_surface_distance_mm,
@@ -1395,11 +1440,11 @@ def check_common_insertion_path(
             site_adj_clearances.append(min(imp_min, slv_min))
             if imp_overlap:
                 violations.append(f"R{site.site_fdi}:adjacent_collision")
-            elif adj_limit is not None and imp_min < adj_limit:
+            elif adj_limit is not None and imp_min < adj_limit - _BOUNDARY_ULP_TOL_MM:
                 violations.append(f"R{site.site_fdi}:adjacent_clearance")
             if slv_overlap:
                 violations.append(f"R{site.site_fdi}:adjacent_sleeve_collision")
-            elif slv_min < sleeve_gap:
+            elif slv_min < sleeve_gap - _BOUNDARY_ULP_TOL_MM:
                 violations.append(f"R{site.site_fdi}:adjacent_sleeve_clearance")
         adj_clearances = mesh_mins
 

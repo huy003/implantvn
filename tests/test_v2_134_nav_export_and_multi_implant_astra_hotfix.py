@@ -30,6 +30,7 @@ from ivn.multi_implant import (
     ImplantSolid,
     MultiImplantError,
     PairCheckResult,
+    SurfaceDistanceResult,
     check_common_insertion_path,
     check_implant_pairs,
     evaluate_multi_implant_parallelism_and_crestal_spacing,
@@ -42,6 +43,7 @@ from ivn.nav_export import (
     NavTolerances,
     axis_angle_deg,
     dumps,
+    gpi_dumps,
     implant_matrix,
     loads,
     make_image,
@@ -406,10 +408,12 @@ def test_p1_3_xnav_implant_matrix_rejects_reflection_and_keeps_valid_se3() -> No
     with pytest.raises(NavExportError):
         xnav_implant_matrix(im_refl, image_position=(0.0, 0.0, 0.0))
 
-    # Control: valid orthogonal det=+1 matrix_4x4 (np.eye(4)) remains accepted.
+    # Control: valid orthogonal det=+1 matrix_4x4 matching platform_lps remains accepted.
+    m_ok = np.eye(4, dtype=np.float64)
+    m_ok[:3, 3] = np.asarray(im.platform_lps, dtype=np.float64)
     im_eye = dataclasses.replace(
         im,
-        matrix_4x4=tuple(tuple(float(v) for v in row) for row in np.eye(4)),
+        matrix_4x4=tuple(tuple(float(v) for v in row) for row in m_ok),
     )
     c_mat = xnav_implant_matrix(im_eye, image_position=(0.0, 0.0, 0.0))
     assert c_mat.shape == (4, 4) and np.all(np.isfinite(c_mat))
@@ -813,3 +817,307 @@ def test_real_demo_bundle_nav_export_and_multi_implant_smoke(
         min_inter_implant_edge_mm=1.5,
     )
     assert par.status == PARALLELISM_STATUS_PASS_STRAIGHT and par.has_collision is False
+
+
+# ---------------------------------------------------------------------------
+# V2-134 R2 regressions closing AUDIT-V2134 (P1-1, P1-2, P2-1, P2-2, P2-3, P3-1)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_1_provenance_generator_extra_keys_drill_sleeve_and_gpi_blocked() -> None:
+    img = make_image(volume_sha256=_SHA64, modality="CBCT")
+    im = make_implant(
+        id="IMP-46",
+        fdi=46,
+        platform_lps=(10.0, 20.0, 30.0),
+        apex_lps=(10.0, 20.0, 20.0),
+        diameter_mm=4.0,
+        drill={"diameter_mm": 3.5},
+        sleeve={"inner_diameter_mm": 4.2, "outer_diameter_mm": 5.2, "height_mm": 5.0},
+    )
+    plan = make_plan(img, [im], source="SITE_LOWER_46")
+    ip = (100.0, -50.0, 25.0)
+
+    # 1. Post-construction provenance['generator'] mutation blocked across dumps/loads/xnav/navident.
+    pl_gen = copy.deepcopy(plan)
+    pl_gen.provenance["generator"] = "PatientID=DEMO"
+    for fn in (
+        lambda p: dumps(p),
+        lambda p: xnav_export_dict(p, image_position=ip),
+        lambda p: navident_research_dict(p),
+    ):
+        with pytest.raises(NavExportError) as exc:
+            fn(pl_gen)
+        assert "PatientID" not in str(exc.value) and "DEMO" not in str(exc.value)
+    tampered_json = dumps(plan).replace('"ivn.nav_export"', '"PatientID=DEMO"')
+    with pytest.raises(NavExportError) as exc_ld:
+        loads(tampered_json)
+    assert "PatientID" not in str(exc_ld.value) and "DEMO" not in str(exc_ld.value)
+
+    # 2. Post-construction extra provenance key blocked across dumps/xnav/navident.
+    pl_extra = copy.deepcopy(plan)
+    pl_extra.provenance["patient_name"] = "Nguyen Van A"
+    for fn in (
+        lambda p: dumps(p),
+        lambda p: xnav_export_dict(p, image_position=ip),
+        lambda p: navident_research_dict(p),
+    ):
+        with pytest.raises(NavExportError):
+            fn(pl_extra)
+
+    # 3. Post-construction drill/sleeve dict mutation (extra PHI key or NaN) blocked everywhere.
+    pl_drill_phi = copy.deepcopy(plan)
+    pl_drill_phi.implants[0].drill["PatientID"] = "DEMO"  # type: ignore[index]
+    pl_drill_nan = copy.deepcopy(plan)
+    pl_drill_nan.implants[0].drill["diameter_mm"] = float("nan")  # type: ignore[index]
+    pl_slv_extra = copy.deepcopy(plan)
+    pl_slv_extra.implants[0].sleeve["PatientName"] = "X"  # type: ignore[index]
+    for bad_pl in (pl_drill_phi, pl_drill_nan, pl_slv_extra):
+        for fn in (
+            lambda p: dumps(p),
+            lambda p: xnav_export_dict(p, image_position=ip),
+            lambda p: navident_research_dict(p),
+        ):
+            with pytest.raises(NavExportError):
+                fn(bad_pl)
+
+    # 4. GPI marker_ids PHI/DICOM/F06 blocked with 0 echo.
+    bad_ids = ["PatientID=DEMO", "(0010,0010)", "650 HU"]
+    gpi_frame = {
+        "source": "CBCT_LPS",
+        "target": "GPI_MARKER",
+        "unit": "mm",
+        "matrix_4x4": np.eye(4).tolist(),
+        "marker_ids": bad_ids,
+    }
+    gpi_markers = [
+        {"id": bad_ids[0], "lps_mm": [0.0, 0.0, 0.0], "gpi_mm": [0.0, 0.0, 0.0]},
+        {"id": bad_ids[1], "lps_mm": [10.0, 0.0, 0.0], "gpi_mm": [10.0, 0.0, 0.0]},
+        {"id": bad_ids[2], "lps_mm": [0.0, 10.0, 0.0], "gpi_mm": [0.0, 10.0, 0.0]},
+    ]
+    with pytest.raises(NavExportError) as exc_gpi:
+        gpi_dumps(plan, frame=gpi_frame, markers=gpi_markers)
+    for tok in ("PatientID", "DEMO", "0010", "650"):
+        assert tok not in str(exc_gpi.value)
+
+
+_R2_P1_2_ASCII_BYPASSES = (
+    "00100010",
+    "00100020",
+    "0010,0010",
+    "(0020,000D)",
+    "(0020,000E)",
+    "(0040,1001)",
+    "H=U",
+    "H+U",
+    "H*U",
+    "G=V",
+    "gia_tri_xam",
+    "C:\\Users\\pt\\scan.dcm",
+    "D:/scan.dcm",
+    "C:secret.dcm",
+    "C:",
+)
+
+_R2_P1_2_UNICODE_BYPASSES = (
+    "H\u22c5U",
+    "H\u00b7U",
+    "\u029c\u1d1c",
+    "gi\u00e1 tr\u1ecb x\u00e1m",
+    "\u0111\u1eadm \u0111\u1ed9 x\u01b0\u01a1ng",
+)
+
+
+@pytest.mark.parametrize("payload", _R2_P1_2_ASCII_BYPASSES)
+def test_r2_p1_2_ascii_dicom_f06_and_drive_bypasses_blocked_zero_echo(payload: str) -> None:
+    with pytest.raises(NavExportError) as exc_tre:
+        verify_nav_fiducial_lever_arm_tre(
+            _tre_fiducials(),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 10.0),
+            fle_rms_mm=0.3,
+            max_allowed_apex_tre_mm=1.5,
+            min_principal_radius_mm=5.0,
+            implant_id=payload,
+        )
+    assert payload not in str(exc_tre.value)
+    img, im, _ = _sample_nav_plan()
+    with pytest.raises(NavExportError) as exc_src:
+        make_plan(img, [im], source=payload)
+    assert payload not in str(exc_src.value)
+
+
+@pytest.mark.parametrize("payload", _R2_P1_2_UNICODE_BYPASSES)
+def test_r2_p1_2_unicode_f06_and_vn_gray_bypasses_blocked_zero_echo(payload: str) -> None:
+    img, im, _ = _sample_nav_plan()
+    with pytest.raises(NavExportError) as exc_src:
+        make_plan(img, [im], source=payload)
+    assert payload not in str(exc_src.value)
+
+
+@pytest.mark.parametrize(
+    "clean_label",
+    (
+        "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46",
+        "Site A: tooth 46",
+        "H\u00e0m tr\u00ean r\u0103ng 16",
+        "V\u00f9ng c\u1eafm gh\u00e9p 46",
+        "K\u1ebf ho\u1ea1ch 46",
+    ),
+)
+def test_r2_p1_2_clean_vietnamese_and_colon_labels_pass_roundtrip(clean_label: str) -> None:
+    img, im, _ = _sample_nav_plan()
+    pl = make_plan(img, [im], source=clean_label, created_utc="2026-04-12T10:00:00Z")
+    assert loads(dumps(pl)).provenance["source"] == clean_label
+
+
+def test_r2_p2_1_xnav_implant_matrix_rejects_contradictory_z_and_translation() -> None:
+    img, im, plan = _sample_nav_plan()
+
+    # Contradictory diag(-1, 1, -1, 1) (mismatched translation & inverted Z) rejected in xnav_implant_matrix & export.
+    im_flipz = dataclasses.replace(
+        im,
+        matrix_4x4=tuple(tuple(float(v) for v in r) for r in np.diag([-1.0, 1.0, -1.0, 1.0])),
+    )
+    with pytest.raises(NavExportError):
+        xnav_implant_matrix(im_flipz, image_position=(0.0, 0.0, 0.0))
+    with pytest.raises(NavExportError):
+        xnav_export_dict(dataclasses.replace(plan, implants=(im_flipz,)), image_position=(0.0, 0.0, 0.0))
+
+    # Tilted 45-deg around Y at matching platform: valid SE(3) & y_col perp axis, yet Z-col contradicts axis_lps.
+    th = math.radians(45.0)
+    m_tilt = np.array(
+        [
+            [math.cos(th), 0.0, math.sin(th), im.platform_lps[0]],
+            [0.0, 1.0, 0.0, im.platform_lps[1]],
+            [-math.sin(th), 0.0, math.cos(th), im.platform_lps[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    im_tilt = dataclasses.replace(im, matrix_4x4=tuple(tuple(float(v) for v in r) for r in m_tilt))
+    with pytest.raises(NavExportError):
+        xnav_implant_matrix(im_tilt, image_position=(0.0, 0.0, 0.0))
+
+    # Even at origin platform=(0,0,0), plan export rejects Z == -axis_lps.
+    im_orig = make_implant(id="IMP-46", fdi=46, platform_lps=(0.0, 0.0, 0.0), apex_lps=(0.0, 0.0, 10.0), diameter_mm=4.0)
+    im_orig_flip = dataclasses.replace(
+        im_orig,
+        matrix_4x4=tuple(tuple(float(v) for v in r) for r in np.diag([-1.0, 1.0, -1.0, 1.0])),
+    )
+    with pytest.raises(NavExportError):
+        xnav_export_dict(dataclasses.replace(plan, implants=(im_orig_flip,)), image_position=(0.0, 0.0, 0.0))
+
+
+def test_r2_p2_2_adjacent_clearance_exact_boundary_se3_1000mm_invariant() -> None:
+    from ivn import frames
+
+    slv = SleeveSpec(3.0, 6.0, 4.0, 3.0, None)
+    s1 = ImplantSite(45, ImplantPlan("standard", 4.0, 10.0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), "none", catalog_ref="I"), slv, 20.0)
+    s2 = ImplantSite(46, ImplantPlan("standard", 4.0, 10.0, (25.0, 0.0, 0.0), (0.0, 0.0, 1.0), "none", catalog_ref="I"), slv, 20.0)
+    rev = _make_bridge_review([s1, s2])
+    v_box, f_box = _closed_box((4.0, -5.0, -2.0), (10.0, 5.0, 12.0))  # exact gap to s1 (r=2) is 2.0 mm
+
+    ref = check_common_insertion_path(
+        [s1, s2],
+        insertion_pose_lps=np.eye(4),
+        catalog_review=rev,
+        kit=_KIT,
+        min_surface_distance_mm=1.0,
+        max_axis_angle_deg=20.0,
+        min_sleeve_gap_mm=0.5,
+        adjacent_meshes=[(v_box, f_box)],
+        min_adjacent_clearance_mm=2.0,
+    )
+    assert ref.compatible is True
+
+    rng = np.random.default_rng(134)
+    for _ in range(16):
+        p = np.eye(4, dtype=np.float64)
+        p[:3, :3] = Rotation.random(random_state=rng).as_matrix()
+        p[:3, 3] = rng.choice([-1000.0, 1000.0], size=3)
+        u_r = tuple(float(x) for x in (p[:3, :3] @ np.array([0.0, 0.0, 1.0])))
+        s1_r = ImplantSite(
+            45, ImplantPlan("standard", 4.0, 10.0, tuple(float(x) for x in frames.apply(p, [(0.0, 0.0, 0.0)])[0]), u_r, "none", catalog_ref="I"), slv, 20.0
+        )
+        s2_r = ImplantSite(
+            46, ImplantPlan("standard", 4.0, 10.0, tuple(float(x) for x in frames.apply(p, [(25.0, 0.0, 0.0)])[0]), u_r, "none", catalog_ref="I"), slv, 20.0
+        )
+        res_r = check_common_insertion_path(
+            [s1_r, s2_r],
+            insertion_pose_lps=p,
+            catalog_review=rev,
+            kit=_KIT,
+            min_surface_distance_mm=1.0,
+            max_axis_angle_deg=20.0,
+            min_sleeve_gap_mm=0.5,
+            adjacent_meshes=[(frames.apply(p, v_box), f_box)],
+            min_adjacent_clearance_mm=2.0,
+        )
+        assert res_r.compatible is True, res_r.violations
+
+    # Strictly below threshold (1.9999 mm) must still fail.
+    v_close, f_close = _closed_box((3.9999, -5.0, -2.0), (10.0, 5.0, 12.0))
+    res_fail = check_common_insertion_path(
+        [s1, s2],
+        insertion_pose_lps=np.eye(4),
+        catalog_review=rev,
+        kit=_KIT,
+        min_surface_distance_mm=1.0,
+        max_axis_angle_deg=20.0,
+        min_sleeve_gap_mm=0.5,
+        adjacent_meshes=[(v_close, f_close)],
+        min_adjacent_clearance_mm=2.0,
+    )
+    assert res_fail.compatible is False and "R45:adjacent_clearance" in res_fail.violations
+
+
+def test_r2_p2_3_surface_distance_result_and_common_path_lengths_validated() -> None:
+    # SurfaceDistanceResult rejects NaN, negative, inconsistent (0.0, False), (1.0, True), non-None pen on non-overlap.
+    for kwargs in (
+        dict(distance_mm=math.nan, overlap=False, penetration_depth_mm=None, penetration_note=""),
+        dict(distance_mm=-5.0, overlap=False, penetration_depth_mm=None, penetration_note=""),
+        dict(distance_mm=0.0, overlap=False, penetration_depth_mm=None, penetration_note=""),
+        dict(distance_mm=1.0, overlap=True, penetration_depth_mm=0.5, penetration_note=""),
+        dict(distance_mm=1.0, overlap=False, penetration_depth_mm=0.2, penetration_note=""),
+        dict(distance_mm=1.0, overlap=False, penetration_depth_mm=None, penetration_note="", exactness="bogus"),
+    ):
+        with pytest.raises(MultiImplantError):
+            SurfaceDistanceResult(**kwargs)  # type: ignore[arg-type]
+
+    # Bypassing __post_init__ via object.__new__ still caught inside GuidePair.__post_init__.
+    clean_pair = check_implant_pairs(
+        [ImplantSolid.cylinder("45", (0, 0, 0), (0, 0, 1), 10.0, 4.0), ImplantSolid.cylinder("46", (10, 0, 0), (0, 0, 1), 10.0, 4.0)],
+        min_surface_distance_mm=2.0,
+        max_axis_angle_deg=20.0,
+    )[0]
+    forged_sd = object.__new__(SurfaceDistanceResult)
+    object.__setattr__(forged_sd, "distance_mm", math.nan)
+    object.__setattr__(forged_sd, "overlap", False)
+    object.__setattr__(forged_sd, "penetration_depth_mm", None)
+    object.__setattr__(forged_sd, "penetration_note", "")
+    object.__setattr__(forged_sd, "exactness", EXACT)
+    object.__setattr__(forged_sd, "exactness_note", "")
+    with pytest.raises(MultiImplantError):
+        GuidePair(clean_pair, 10.0, 10.0, forged_sd, ())
+    ok_sd = SurfaceDistanceResult(4.0, False, None, "ok")
+    with pytest.raises(MultiImplantError):
+        GuidePair(clean_pair, 10.0, 10.0, ok_sd, (), implant_sleeve=forged_sd)
+
+    # CommonPathCheck rejects mismatched deviations_deg length and empty drill_depths.
+    gp_ok = GuidePair(clean_pair, 10.0, 10.0, ok_sd, (), implant_sleeve=ok_sd)
+    with pytest.raises(MultiImplantError):
+        CommonPathCheck("lower", (0.0, 0.0, 1.0), (0.0,), (), (gp_ok,), ())
+    with pytest.raises(MultiImplantError):
+        CommonPathCheck("lower", (0.0, 0.0, 1.0), (0.0, 0.0), (), (gp_ok,), ())
+
+
+def test_r2_p3_1_roundtrip_nan_worst_metric_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ivn.nav_export as ne_mod
+
+    _, _, plan = _sample_nav_plan()
+    xr = xnav_export_dict(plan, image_position=(0.0, 0.0, 0.0))
+    nr = navident_research_dict(plan)
+    monkeypatch.setattr(ne_mod, "axis_angle_deg", lambda a, b: float("nan"))
+    with pytest.raises(NavExportError):
+        xnav_roundtrip_report(plan, xr, nr, image_position=(0.0, 0.0, 0.0))
