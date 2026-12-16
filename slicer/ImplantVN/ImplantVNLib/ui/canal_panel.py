@@ -323,6 +323,9 @@ class CanalPanel:
         # Otherwise the adapter's next sync would treat the already displayed
         # points as a new command and invalidate downstream review via the stack.
         current = adapter.panel.current_cad
+        if (not inputs.get("canal_points_lps")
+                and not current.canal_points_lps and current.canal_radius_mm is None):
+            return  # AUDIT-V239 P2-1: empty 0-point scene must not push a no-op undo entry.
         target = replace(current, **inputs)
         if target != current:
             adapter.panel.record_edit(target, applied=True)
@@ -347,7 +350,6 @@ class CanalPanel:
         prev_inputs = getattr(self._scene, "_inputs", None)
         try:
             changed = self._scene.update(self._radius.value)
-            # Even the initial empty scene can contribute a radius to a session snapshot.
             if self._scene.draft is None:
                 if changed:
                     self._version_invalid_change()

@@ -109,8 +109,13 @@ def test_quick_tool_uses_guarded_step_and_back_returns_to_origin(chair, page, st
 
 
 @pytest.fixture
-def guide():
+def guide(monkeypatch):
+    from ImplantVNLib.ui import guide_export_panel
+
     panel = _bare_s7_panel()
+    ios = Mock()
+    panel.ios_provider = lambda: ios
+    monkeypatch.setattr(guide_export_panel, "registered_ios_key", lambda m: ("ios", 1) if m is not None else None)
     panel.insertion_mode = NS(currentIndex=2)
     panel.insertion_box, panel.insertion_status, panel.insertion_button = Mock(), Mock(), Mock()
     panel.direction.setEnabled = Mock()

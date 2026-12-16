@@ -64,6 +64,7 @@ class ProstheticPanel:
         self._inputs = self._input_key()
         self._ios_observers: list = []
         self._tibase_node: Any = None
+        self._tibase_auto: bool = False
         self._draft_nodes = {}
         self._print_future = None
         self._print_timer = None
@@ -421,9 +422,12 @@ class ProstheticPanel:
         if auto:
             node.SetSaveWithScene(False)
             self._watch_ios()
+        elif not self._draft_nodes and self._print_future is None:
+            self._unwatch_ios()
         if self._tibase_node is not None and self._tibase_node.GetScene() is not None:
             self._tibase_node.GetScene().RemoveNode(self._tibase_node)
         self._tibase_node = node
+        self._tibase_auto = bool(auto)
         self._show("Đã tạo mão trên Ti-base (nháp)." + (" CÓ CẢNH BÁO — xem bên dưới." if res.warnings else ""),
                    _WARN_STYLE if res.warnings else _OK_STYLE)
 
@@ -466,6 +470,7 @@ class ProstheticPanel:
                 node.GetScene().RemoveNode(node)
         self._nodes.clear()
         self._tibase_node = None
+        self._tibase_auto = False
         self.presenter = ProstheticStepPresenter()
         if self.status_label is not None:
             self.status_label.setText("")
@@ -473,14 +478,26 @@ class ProstheticPanel:
     def refresh(self) -> None:
         previous, self._inputs = self._inputs, self._input_key()
         changed = previous != self._inputs
+        keep_auto_tibase_watch = (
+            bool(getattr(self.session, "demo_mode", False))
+            and self._tibase_node is not None
+            and bool(getattr(self, "_tibase_auto", False))
+        )
+        leaving_step = getattr(self.session, "current_step", 6) != 6
         # Trong kiểm định, dữ liệu chọn tay chỉ gắn với ca và chế độ.
         if changed and (self.session.demo_mode or previous[:2] != self._inputs[:2]):
             self.dispose()
-        elif changed or (getattr(self.session, "current_step", 6) != 6
-                         and (self._draft_nodes or self._print_future is not None)):
+        elif changed or (
+            leaving_step
+            and (
+                self._draft_nodes
+                or self._print_future is not None
+                or (self._ios_observers and not keep_auto_tibase_watch)
+            )
+        ):
             self._drop_crown()
             self._drop_print()
-            if self._tibase_node is None:
+            if not keep_auto_tibase_watch:
                 self._unwatch_ios()
         if self.widget is not None:
             self._auto_note.setVisible(self.session.demo_mode and self.session.is_real_case())

@@ -1,0 +1,14 @@
+# V2-68 DONE — Slicer Panel Lifecycle & UI Gate P2 Cleanup
+- Branch: `team/V2-68` (base `main` `aa3e7be`); worktree: `/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/V2-68`.
+- Scope (10 files, 0 overlap V2-65/66/67/contracts): `canal_panel.py`, `session_adapter.py`, `prosthetic_panel.py`, `guide_export_panel.py`, `multi_implant_panel.py`, `ui/implant_edit.py`, `sinus_panel.py`, `test_v2_40_panel_regressions.py`, `test_v2_43_chairside_streamline.py`, `test_v2_68_slicer_panel_p2_cleanup.py`.
+- `AUDIT-V239 P2-1`: `session_adapter._canal_inputs()` returns `canal_radius_mm=None` at 0 points; `canal_panel._record_partial_history()` skips 0-point baseline so `can_undo` stays `False` and `ReviewGraph`/prior implant undo stay intact.
+- `AUDIT-V240 P2-2`: `prosthetic_panel` tracks `_tibase_auto` and clears `_ios_observers` on step exit, input change, and `dispose()` even with manual `_tibase_node` (preserving manual nodes/presenter).
+- `AUDIT-V243 P2-1`: `guide_export_panel` locks `insertion_button` when `context[3] is None` with explicit Step 4 IOS status + tooltip, without breaking manual `export_button` or `CS-2` gates.
+- `AUDIT-V260R P3`: `guide_export_panel` resets `_package_plan = None` in `finally`/`cancel_package`/submit-error and falls back to `_implant_plan()` under `approval_required()` in `_finish_package`.
+- `AUDIT-V245 P2-1/3/4`: `multi_implant_panel._catalog_ready` enforces `(list, tuple)` + `dict` items; `ui/implant_edit._drop_multi` guards redundant collapse & re-entrancy (`EditPose.same_as` untouched); `sinus_panel.get_bone` unifies `getattr(bundle, "masks", None)` + `Mapping` check.
+- BSR_READ: `/Users/dinhphuhuy/Desktop/blue/x/kb/findings/R_H_insertion_nav_L3.md` (`SP!14034d6f0`, `FUN_140138480`, `FUN_14054a1e0` insertion direction validity & UI gating).
+- OSS_READ: `opensource/SlicerAutomatedDentalTools/Visor/SADTCore/SADTCoreLib/base_widget.py:1060-1095` (`ctkCollapsibleButton` collapse idempotency) & `opensource/DentCraft/crates/dentcraft/src/workflow_panel.rs:665-685` (state-gated UI actions).
+- REAL_CASES: `PythonSlicer` 3.9.10 headless (`ivn` & `ImplantVNLib` in V2-68, `AST_39_OK` 10 files, `UI_IMPORTS_OK` 7) PASS on `real_lower` (`mandible`, bone `(450, 550, 550)`) & `real_upper` (`maxilla`, bone `(262, 394, 394)`); Slicer GUI not opened.
+- Tests (`.venv`, `resource_guard`, `-q -n 1`): 21 targeted suites -> 664 passed, 3 skipped (all V2-68/39/40/43/45/50/61 + session_adapter/state/v2_31/v2_35/v2_33/v2_28/v2_34/guide_export/implant_edit/prosthetic/canal/sinus PASS; 3 pre-existing `V2-57` `ivn/crown.py:2390` bridge self-int failures outside V2-68 scope).
+- Static gates: `check_portability.py` -> 0 violations; `check_windows_readiness.py ivn slicer scripts` -> 266 files, 0 findings; `check_wp_gate.py --wp V2-68 --base main` -> OK.
+- Verification scope: synthetic pytest + `PythonSlicer` 3.9 headless on `real_lower`/`real_upper` on macOS; no Windows workstation or clinical sign-off.
