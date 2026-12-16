@@ -1223,7 +1223,9 @@ def _validate_and_quantize_stl_float32(
 
         checked = _check_closed_component_volumes(v, v32, f)
         if int(np.count_nonzero(~checked)) >= 4:
-            _check_closed_component_volumes(v64_u, v32_u.astype(np.float64), f64_w)
+            # Keep float32 coordinates strictly index-aligned with float64-sorted v64_u / f64_w
+            # (v32_u from np.unique(v32_sub) can be permuted relative to v64_u when distinct float64 x-coords tie in float32).
+            _check_closed_component_volumes(v64_u, v64_u.astype(np.float32).astype(np.float64), f64_w)
 
     # Always compute stored STL facet normals from the quantized float32 vertices so normals match geometry.
     nrm32 = np.zeros_like(cross32)

@@ -1372,6 +1372,169 @@ def _point_strictly_inside_closed_component_3d(
     return math.isfinite(winding) and winding > 0.5
 
 
+def _point_near_component_boundary_3d(
+    p_w: np.ndarray,
+    v_w: np.ndarray,
+    comp_faces: np.ndarray,
+    tol: float,
+) -> bool:
+    """Return True iff point ``p_w`` lies within Euclidean distance ``tol`` of any triangle in ``comp_faces``."""
+    a = v_w[comp_faces[:, 0]]
+    b = v_w[comp_faces[:, 1]]
+    c = v_w[comp_faces[:, 2]]
+    bmin = np.minimum(np.minimum(a, b), c) - tol
+    bmax = np.maximum(np.maximum(a, b), c) + tol
+    cand = np.flatnonzero(np.all((p_w[None, :] >= bmin) & (p_w[None, :] <= bmax), axis=1))
+    tol2 = tol * tol
+    for fi in cand.tolist():
+        q = _closest_point_on_triangle_3d(p_w, a[fi], b[fi], c[fi])
+        d = q - p_w
+        if float(np.dot(d, d)) <= tol2:
+            return True
+    return False
+
+
+def _disk_interior_penetrates_closed_component_3d(
+    v_w: np.ndarray,
+    comp_faces: np.ndarray,
+    u_hat: np.ndarray,
+    s_0: float,
+    radius: float,
+) -> bool:
+    """Exact SO(3)-invariant test whether open disk ``{s = s_0, rho < radius}`` intersects closed solid interior.
+
+    Handles keyless disks (``drill_key_height_mm == 0.0``) and ultra-thin slabs (``<= 1e-9 mm``):
+    1. Broad-phase axial span cull (rejects solids wholly above/below or merely touching ``s = s_0``).
+    2. Exact solid-angle containment of disk center ``s_0 * u_hat`` (guarded against boundary coincidence).
+    3. Exact plane-slice intersection of strictly straddling faces against open disk ``rho < radius - eps_r``.
+    4. Certified interior probe fallback for horizontal creases/edges lying directly on ``s = s_0``.
+    """
+    c_vidx = np.unique(comp_faces)
+    cv = v_w[c_vidx]
+    s_cv = cv @ u_hat
+    eps_s = 1e-10 * max(1.0, radius)
+    eps_r = 1e-10 * max(1.0, radius)
+    if float(np.max(s_cv)) <= s_0 + eps_s or float(np.min(s_cv)) >= s_0 - eps_s:
+        return False
+
+    p_center = s_0 * u_hat
+    if not np.any(p_center < np.min(cv, axis=0) - 1e-9) and not np.any(
+        p_center > np.max(cv, axis=0) + 1e-9
+    ):
+        if not _point_near_component_boundary_3d(p_center, v_w, comp_faces, 1e-11):
+            if _point_strictly_inside_closed_component_3d(p_center, v_w, comp_faces):
+                return True
+
+    a = v_w[comp_faces[:, 0]]
+    b = v_w[comp_faces[:, 1]]
+    c = v_w[comp_faces[:, 2]]
+    sa = a @ u_hat
+    sb = b @ u_hat
+    sc = c @ u_hat
+    smin = np.minimum(np.minimum(sa, sb), sc)
+    smax = np.maximum(np.maximum(sa, sb), sc)
+
+    # Strictly straddling triangles bisect an open neighborhood in plane s = s_0 into solid interior & exterior.
+    straddle_idx = np.flatnonzero((smin < s_0 - eps_s) & (smax > s_0 + eps_s))
+    for fi in straddle_idx.tolist():
+        verts_f = (a[fi], b[fi], c[fi])
+        svals_f = (float(sa[fi]), float(sb[fi]), float(sc[fi]))
+        pts_r: List[np.ndarray] = []
+        for k in range(3):
+            vk, sk = verts_f[k], svals_f[k]
+            vn, sn = verts_f[(k + 1) % 3], svals_f[(k + 1) % 3]
+            if abs(sk - s_0) <= 1e-14:
+                pts_r.append(vk - s_0 * u_hat)
+            if (sk < s_0 < sn) or (sn < s_0 < sk):
+                t = (s_0 - sk) / (sn - sk)
+                pm = vk + t * (vn - vk)
+                pts_r.append(pm - s_0 * u_hat)
+        if not pts_r:
+            continue
+        if len(pts_r) == 1:
+            rho_min = float(np.linalg.norm(pts_r[0]))
+        else:
+            r0 = pts_r[0]
+            r_far = max(pts_r, key=lambda x: float(np.dot(x - r0, x - r0)))
+            r_other = max(pts_r, key=lambda x: float(np.dot(x - r_far, x - r_far)))
+            d = r_other - r_far
+            dd = float(np.dot(d, d))
+            if dd <= 1e-28:
+                rho_min = float(np.linalg.norm(r_far))
+            else:
+                t_m = max(0.0, min(1.0, -float(np.dot(r_far, d)) / dd))
+                rho_min = float(np.linalg.norm(r_far + t_m * d))
+        if rho_min < radius - eps_r:
+            return True
+
+    # Crease / horizontal-edge fallback (solid crosses s = s_0 via a horizontal ring of edges on s = s_0).
+    touch_idx = np.flatnonzero(
+        (smin <= s_0 + eps_s) & (smax >= s_0 - eps_s) & ~((smin < s_0 - eps_s) & (smax > s_0 + eps_s))
+    )
+    for fi in touch_idx.tolist():
+        va, vb, vc = a[fi], b[fi], c[fi]
+        verts_f = (va, vb, vc)
+        svals_f = (float(sa[fi]), float(sb[fi]), float(sc[fi]))
+        on_plane = [verts_f[k] for k in range(3) if abs(svals_f[k] - s_0) <= eps_s]
+        if not on_plane:
+            continue
+        if len(on_plane) == 1:
+            r_m = on_plane[0] - s_0 * u_hat
+            rho_m = float(np.linalg.norm(r_m))
+            if rho_m >= radius - eps_r:
+                continue
+            m_pt = p_center + r_m
+        else:
+            r_list = [pt - s_0 * u_hat for pt in on_plane]
+            # Find closest point to origin along each on-plane edge, and take midpoint clipped inside disk.
+            best_pt: Optional[np.ndarray] = None
+            best_rho = math.inf
+            for idx_e in range(len(r_list)):
+                ra = r_list[idx_e]
+                rb = r_list[(idx_e + 1) % len(r_list)]
+                d = rb - ra
+                dd = float(np.dot(d, d))
+                if dd <= 1e-28:
+                    cand_r = ra
+                else:
+                    t_m = max(0.0, min(1.0, -float(np.dot(ra, d)) / dd))
+                    cand_r = ra + t_m * d
+                crho = float(np.linalg.norm(cand_r))
+                if crho < best_rho:
+                    best_rho = crho
+                    best_pt = cand_r
+            if best_pt is None or best_rho >= radius - eps_r:
+                continue
+            r_m = best_pt
+            rho_m = best_rho
+            m_pt = p_center + r_m
+
+        gap = radius - rho_m
+        n_vec = np.cross(vb - va, vc - va)
+        n_norm = float(np.linalg.norm(n_vec))
+        n_par = n_vec - float(np.dot(n_vec, u_hat)) * u_hat
+        n_par_norm = float(np.linalg.norm(n_par))
+        dirs: List[np.ndarray] = []
+        if n_par_norm > 1e-14 * max(n_norm, 1e-30):
+            nh = n_par / n_par_norm
+            dirs.append(-nh)
+            dirs.append(nh)
+        if rho_m > 1e-12:
+            rh = r_m / rho_m
+            dirs.append(-rh)
+            dirs.append(rh)
+        for d_hat in dirs:
+            for frac in (1e-3, 1e-5, 1e-7):
+                q_probe = m_pt + (frac * gap) * d_hat
+                if float(np.linalg.norm(q_probe - p_center)) >= radius - 1e-12:
+                    continue
+                if _point_near_component_boundary_3d(q_probe, v_w, comp_faces, 1e-11):
+                    continue
+                if _point_strictly_inside_closed_component_3d(q_probe, v_w, comp_faces):
+                    return True
+    return False
+
+
 def _min_mesh_cylinder_signed_clearance(
     rel_verts: np.ndarray,
     faces: np.ndarray,
@@ -1429,13 +1592,27 @@ def _min_mesh_cylinder_signed_clearance(
             best = d_tri
 
     solid_overlap = best < -1e-12
-    # Test solid interior containment on every outward closed component whenever boundaries are disjoint
-    # (or whenever the cylinder center lies inside a closed tooth solid, yielding the exact solid minimum).
+    # Test solid interior containment on every outward closed component:
+    # - For keyless disks (s_hi <= s_lo) and ultra-thin slabs (s_hi - s_lo <= 1e-9 mm), test exact
+    #   disk-interior penetration (center containment + plane-slice intersection + crease probes) so
+    #   rim-tangent enclosed, bisecting, and piercing tooth solids ALWAYS flag solid_overlap=True.
+    # - For finite-height cylinders (s_hi - s_lo > 1e-9 mm), test center containment whenever
+    #   best > deepest_inside + 1e-12 (guarded against evaluating solid angle on the component boundary).
     if welded_rel_verts is not None and closed_components:
         cyl_half_h = max(0.0, 0.5 * (s_hi - s_lo))
         deepest_inside = -min(radius, cyl_half_h) if s_hi > s_lo else 0.0
-        if best > deepest_inside + 1e-12:
-            p_center_rel = (0.5 * (s_lo + s_hi)) * u_hat
+        s_mid = 0.5 * (s_lo + s_hi)
+        if (s_hi - s_lo) <= 1e-9:
+            for cf in closed_components:
+                if _disk_interior_penetrates_closed_component_3d(
+                    welded_rel_verts, cf, u_hat, s_mid, radius
+                ):
+                    solid_overlap = True
+                    if deepest_inside < best:
+                        best = deepest_inside
+                    break
+        elif best > deepest_inside + 1e-12:
+            p_center_rel = s_mid * u_hat
             for cf in closed_components:
                 # Broad-phase AABB containment check in platform-relative coordinates before exact solid angle.
                 cv = welded_rel_verts[np.unique(cf)]
@@ -1443,8 +1620,7 @@ def _min_mesh_cylinder_signed_clearance(
                     p_center_rel > np.max(cv, axis=0) + 1e-9
                 ):
                     continue
-                if s_hi <= s_lo and abs(best) <= 1e-12:
-                    # Guard against evaluating solid angle directly on a coplanar boundary face for keyless disk.
+                if _point_near_component_boundary_3d(p_center_rel, welded_rel_verts, cf, 1e-12):
                     continue
                 if _point_strictly_inside_closed_component_3d(p_center_rel, welded_rel_verts, cf):
                     solid_overlap = True

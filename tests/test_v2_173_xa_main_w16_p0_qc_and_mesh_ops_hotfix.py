@@ -52,6 +52,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 import types
 from typing import Iterator, List, Optional, Tuple
 
@@ -883,3 +884,491 @@ def test_09_real_lower_and_real_upper_hotfix_smoke(case_key: str, site_id: str) 
     diag_seq = guided_osteotomy_sequence_diagnostics([qc_seq_ok], case_tag=case_key)
     assert diag_seq["passed"] is True
     json.dumps(diag_seq, allow_nan=False)
+
+
+# =============================================================================
+# 8. AUDIT_V2173 R2 Mandatory Closures (P0-1, P0-2, P0-3, P1-1, P1-2, P2-1)
+# =============================================================================
+
+
+def _rect_box_verts(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float) -> np.ndarray:
+    return np.array(
+        [[a, b, z] for z in (z0, z1) for a, b in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))],
+        dtype=np.float64,
+    )
+
+
+def test_10_audit_v2173_p0_1_keyless_disk_solid_penetration_9_of_9_poses() -> None:
+    """AUDIT_V2173 P0-1: Keyless disk (k_h == 0.0 and ultra-thin <= 2e-12 mm) penetrating closed tooth
+    solids (enclosed, rim-tangent inside, bisecting, center-edge, piercing, horizontal-crease diamond)
+    MUST fail closed with drill_key_solid_overlap=True across 9/9 SE(3) 1000 mm poses, while outside
+    tangencies remain drill_key_solid_overlap=False."""
+    thr_zero = MouthOpeningClearanceThresholds(48.0, 2.0, 0.0, 15.0)
+    thr_half = MouthOpeningClearanceThresholds(48.0, 2.0, 0.5, 15.0)
+
+    pen_solids = {
+        "enclosed": (_rect_box_verts(-4.0, 4.0, -4.0, 4.0, 8.0, 12.0), _BOX_FACES),
+        "rim_tangent_inside": (_rect_box_verts(-3.0, 5.0, -4.0, 4.0, 8.0, 12.0), _BOX_FACES),
+        "bisecting": (_rect_box_verts(-2.0, 6.0, -4.0, 4.0, 8.0, 12.0), _BOX_FACES),
+        "center_boundary": (_rect_box_verts(0.0, 5.0, -4.0, 4.0, 8.0, 12.0), _BOX_FACES),
+        "piercing": (_rect_box_verts(1.0, 5.0, -4.0, 4.0, 8.0, 12.0), _BOX_FACES),
+    }
+
+    # Horizontal-crease diamond prism whose faces meet strictly along z = 9.0 (no face strictly straddles z = 9.0).
+    prof_dia = [(1.0, 9.0), (3.0, 8.0), (5.0, 9.0), (3.0, 10.0)]
+    v_dia = np.array(
+        [[x, -4.0, z] for x, z in prof_dia] + [[x, 4.0, z] for x, z in prof_dia],
+        dtype=np.float64,
+    )
+    f_dia = np.array(
+        [[0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]]
+        + [[k, 4 + (k + 1) % 4, (k + 1) % 4] for k in range(4)]
+        + [[k, 4 + k, 4 + (k + 1) % 4] for k in range(4)],
+        dtype=np.int64,
+    )
+    pen_solids["horizontal_crease_diamond"] = (v_dia, f_dia)
+
+    for key_h in (0.0, 1e-13, 2e-12):
+        for label, (v_solid, f_solid) in pen_solids.items():
+            for pose_idx, rot, trans in _w16_poses():
+                spec = GuidedHandpieceStackSpec(
+                    "R46",
+                    tuple(float(x) for x in trans),
+                    tuple(float(x) for x in (rot @ np.array([0.0, 0.0, -1.0]))),
+                    9.0,
+                    4.0,
+                    key_h,
+                    3.0,
+                    20.0,
+                    13.0,
+                    5.0,
+                    6.0,
+                )
+                v_pose = v_solid @ rot.T + trans
+                qc0 = evaluate_guided_mouth_opening_and_key_qc(
+                    spec,
+                    thresholds=thr_zero,
+                    adjacent_teeth_vertices_lps=v_pose,
+                    adjacent_teeth_faces=f_solid,
+                )
+                assert qc0.status == "FAIL" and qc0.passed is False, (key_h, label, pose_idx)
+                assert qc0.drill_key_solid_overlap is True, (key_h, label, pose_idx)
+                assert "DRILL_KEY_ADJACENT_COLLISION" in qc0.failure_reasons
+                diag0 = guided_mouth_opening_and_key_diagnostics([qc0])
+                assert diag0["passed"] is False and diag0["any_drill_key_solid_overlap"] is True
+
+                qc5 = evaluate_guided_mouth_opening_and_key_qc(
+                    spec,
+                    thresholds=thr_half,
+                    adjacent_teeth_vertices_lps=v_pose,
+                    adjacent_teeth_faces=f_solid,
+                )
+                assert qc5.drill_key_solid_overlap is True
+                assert guided_mouth_opening_and_key_diagnostics([qc5])["any_drill_key_solid_overlap"] is True
+
+    # Outside-touching controls (rim-tangent exterior & resting coplanar on top) must NOT claim solid overlap.
+    outside_controls = (
+        ("rim_tangent_outside", _rect_box_verts(3.0, 5.0, -4.0, 4.0, 8.0, 12.0)),
+        ("top_plane_touch", _rect_box_verts(-4.0, 4.0, -4.0, 4.0, 9.0, 12.0)),
+    )
+    for label, v_out in outside_controls:
+        for pose_idx, rot, trans in _w16_poses():
+            spec = GuidedHandpieceStackSpec(
+                "R46",
+                tuple(float(x) for x in trans),
+                tuple(float(x) for x in (rot @ np.array([0.0, 0.0, -1.0]))),
+                9.0,
+                4.0,
+                0.0,
+                3.0,
+                20.0,
+                13.0,
+                5.0,
+                6.0,
+            )
+            qc_out = evaluate_guided_mouth_opening_and_key_qc(
+                spec,
+                thresholds=thr_zero,
+                adjacent_teeth_vertices_lps=v_out @ rot.T + trans,
+                adjacent_teeth_faces=_BOX_FACES,
+            )
+            assert qc_out.drill_key_solid_overlap is False and qc_out.status == "PASS", (label, pose_idx)
+
+
+def test_11_audit_v2173_p0_2_hugging_guide_outer_cusp_swath_9_of_9_poses() -> None:
+    """AUDIT_V2173 P0-2: Support forward strip must be bounded by support mesh extent (never guide AABB),
+    catching 4.000 mm protruding outer cusp overhang across ALL 9/9 SE(3) 1000 mm poses including Pose 0."""
+    v_sup = np.array(
+        [
+            [8.0, -20.0, -5.0],
+            [8.0, 20.0, -5.0],
+            [8.0, 20.0, -1.0],
+            [8.0, -20.0, -1.0],
+            [10.0, -20.0, -1.0],
+            [10.0, 2.1, -1.0],
+            [10.0, 2.6, -1.0],
+            [10.0, 20.0, -1.0],
+            [12.0, 2.37, -0.5],
+            [10.0, -20.0, 0.0],
+            [10.0, 2.1, 0.0],
+            [10.0, 2.6, 0.0],
+            [10.0, 20.0, 0.0],
+            [-10.0, -20.0, 0.0],
+            [-10.0, 20.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    f_sup = np.array(
+        [
+            [0, 1, 2],
+            [0, 2, 3],
+            [3, 2, 7],
+            [3, 7, 6],
+            [3, 6, 5],
+            [3, 5, 4],
+            [4, 5, 10],
+            [4, 10, 9],
+            [6, 7, 12],
+            [6, 12, 11],
+            [5, 6, 8],
+            [6, 11, 8],
+            [11, 10, 8],
+            [10, 5, 8],
+            [13, 9, 10],
+            [13, 10, 11],
+            [13, 11, 12],
+            [13, 12, 14],
+        ],
+        dtype=np.int64,
+    )
+    v_guide = np.array(
+        [
+            [-9.5, -4.0, 0.2],
+            [9.5, -4.0, 0.2],
+            [9.5, 4.0, 0.2],
+            [-9.5, 4.0, 0.2],
+            [9.0, -4.0, -4.0],
+            [9.0, 4.0, -4.0],
+            [9.0, 4.0, -1.2],
+            [9.0, -4.0, -1.2],
+        ],
+        dtype=np.float64,
+    )
+    f_guide = np.array([[0, 2, 1], [0, 3, 2], [4, 6, 5], [4, 7, 6]], dtype=np.int64)
+    thr = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 50.0, 3.0, 5.0)
+
+    for pose_idx, rot, trans in _w16_poses():
+        qc = evaluate_mucosa_guide_seating_qc(
+            v_guide @ rot.T + trans,
+            f_guide,
+            v_sup @ rot.T + trans,
+            f_sup,
+            rot[:, 2],
+            thresholds=thr,
+            guide_id=f"GDE-P02-{pose_idx}",
+        )
+        assert qc.status == "FAIL" and qc.passed is False, (pose_idx, qc)
+        assert qc.max_flange_undercut_depth_mm == pytest.approx(4.0, abs=1e-6), (pose_idx, qc)
+        assert "FLANGE_UNDERCUT_EXCEEDED" in qc.failure_reasons
+        diag = mucosa_guide_seating_diagnostics(qc, case_tag=f"P02-{pose_idx}")
+        assert diag["passed"] is False and diag["status"] == "FAIL"
+
+
+def test_12_audit_v2173_p0_3_closed_hourglass_exostosis_ridge_9_of_9_poses() -> None:
+    """AUDIT_V2173 P0-3: Closed 2-manifold hourglass/exostosis ridge (horizontal undercut step meeting a
+    gently flared lower wall with n_z > 1e-6) MUST fail with exact ~2.0 mm overhang across 9/9 SE(3) poses,
+    while non-overhung flared ridges remain 0.0 mm PASS."""
+    prof = [
+        (-8.05, -5.0),
+        (8.05, -5.0),
+        (8.0, -1.0),
+        (10.0, -1.0),
+        (10.0, 0.0),
+        (-10.0, 0.0),
+        (-10.0, -1.0),
+        (-8.0, -1.0),
+    ]
+    n = len(prof)
+    v_hg = np.array([[x, -20.0, z] for x, z in prof] + [[x, 20.0, z] for x, z in prof], dtype=np.float64)
+    cap = [(0, 1, 2), (0, 2, 7), (7, 2, 4), (7, 4, 5), (7, 5, 6), (2, 3, 4)]
+    f_hg = np.array(
+        cap
+        + [[k, n + (k + 1) % n, (k + 1) % n] for k in range(n)]
+        + [[k, n + k, n + (k + 1) % n] for k in range(n)]
+        + [[n + a, n + c, n + b] for a, b, c in cap],
+        dtype=np.int64,
+    )
+    vg_s, fg_s = _saddle_guide_mesh(10.3, 11.0, 4.0, 0.2, 2.0, -4.0, -4.0)
+    thr = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 50.0, 0.5, 5.0)
+
+    for pose_idx, rot, trans in _w16_poses():
+        qc = evaluate_mucosa_guide_seating_qc(
+            vg_s @ rot.T + trans,
+            fg_s,
+            v_hg @ rot.T + trans,
+            f_hg,
+            rot[:, 2],
+            thresholds=thr,
+            guide_id=f"GDE-P03-{pose_idx}",
+        )
+        assert qc.status == "FAIL" and qc.passed is False, (pose_idx, qc)
+        assert qc.max_flange_undercut_depth_mm == pytest.approx(2.0, abs=1e-6), (pose_idx, qc)
+        assert "FLANGE_UNDERCUT_EXCEEDED" in qc.failure_reasons
+        diag = mucosa_guide_seating_diagnostics(qc, case_tag=f"P03-{pose_idx}")
+        assert diag["passed"] is False and diag["status"] == "FAIL"
+
+    # Non-overhung positively flared ridge control must stay 0.0 mm PASS.
+    v_flared, f_flared = _trapezoid_ridge_mesh(10.0, 10.5, 20.0, 0.0, -4.0)
+    vg_fl, fg_fl = _saddle_guide_mesh(10.8, 11.5, 4.0, 0.2, 2.0, -4.0, -4.0)
+    qc_ok = evaluate_mucosa_guide_seating_qc(
+        vg_fl,
+        fg_fl,
+        v_flared,
+        f_flared,
+        (0.0, 0.0, 1.0),
+        thresholds=MucosaGuideSeatingThresholds(0.05, 5.0, 0.05, 50.0, 0.01, 5.0),
+    )
+    assert qc_ok.status == "PASS" and qc_ok.max_flange_undercut_depth_mm == pytest.approx(0.0, abs=1e-12)
+
+
+def test_13_audit_v2173_p1_1_stl_float32_vertex_permutation_alignment(tmp_path: Path) -> None:
+    """AUDIT_V2173 P1-1: Welded closed-component volume check must use index-aligned v64_u.astype(float32),
+    accepting 20/20 clean small-angle rotated STL-soup cubes, split-normal-seam cubes, and indexed-cube +
+    open-patch meshes at (600, 0, 800) while still rejecting two 0.00002 mm-apart colliding cubes."""
+    bv = _box_verts(1.0, 1.0, 0.0, 2.0)
+    far_shift = np.array([600.0, 0.0, 800.0], dtype=np.float64)
+
+    # 1. All 20/20 clean small-angle (5e-5..1e-3 deg) rotated 2 mm STL-soup cubes at (600, 0, 800) PASS.
+    for k in range(20):
+        ang_deg = 5e-5 + (1e-3 - 5e-5) * (float(k) / 19.0)
+        rot = Rotation.from_euler("z", ang_deg, degrees=True).as_matrix()
+        vc = bv @ rot.T + far_shift
+        v_soup = vc[_BOX_FACES.ravel()]
+        f_soup = np.arange(len(v_soup), dtype=np.int64).reshape(-1, 3)
+        _validate_and_quantize_stl_float32(v_soup, f_soup, strict=True)
+        if k in (0, 5, 19):
+            out_stl = tmp_path / f"clean_rot_{k}.stl"
+            assert write_mesh(out_stl, v_soup, f_soup, strict=True) == 12
+            lv, lf = load_mesh(out_stl, strict=True)
+            assert len(lv) == 8 and mesh_topology_report(lv, lf).is_closed_manifold is True
+
+    # 2. Clean closed cube with a single split-normal/UV-seam edge at (600, 0, 800) PASSES.
+    vc1 = bv @ Rotation.from_euler("z", 1e-4, degrees=True).as_matrix().T + far_shift
+    v_seam = np.vstack([vc1, vc1[0:1], vc1[4:5]])
+    f_seam = _BOX_FACES.copy()
+    f_seam[8, 0] = 8
+    f_seam[8, 1] = 9
+    f_seam[9, 0] = 8
+    _validate_and_quantize_stl_float32(v_seam, f_seam, strict=True)
+    seam_stl = tmp_path / "seam_cube.stl"
+    assert write_stl_binary(seam_stl, v_seam, f_seam, strict=True) == 12
+
+    # 3. Clean indexed closed cube paired with a separate 4-face open patch at (600, 0, 800) PASSES.
+    v_patch = np.array(
+        [[10.0, 0.0, 0.0], [12.0, 0.0, 0.0], [12.0, 2.0, 0.0], [10.0, 2.0, 0.0], [11.0, 1.0, 0.5]],
+        dtype=np.float64,
+    ) + far_shift
+    f_patch = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.int64)
+    v_mix = np.vstack([vc1, v_patch])
+    f_mix = np.vstack([_BOX_FACES, f_patch + len(vc1)])
+    _validate_and_quantize_stl_float32(v_mix, f_mix, strict=True)
+
+    # 4. Two 0.00002 mm-apart colliding cubes at (600, 0, 800) MUST still fail closed!
+    v_pair = np.vstack([bv + np.array([-1.0, 0.0, 0.0]), bv + np.array([1.00002, 0.0, 0.0])]) + far_shift
+    f_pair = np.vstack([_BOX_FACES, _BOX_FACES + 8])
+    with pytest.raises(MeshIOError):
+        _validate_and_quantize_stl_float32(v_pair, f_pair, strict=True)
+
+
+def test_14_audit_v2173_p1_2_crestal_near_vertical_coverage_floor_9_of_9_poses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUDIT_V2173 P1-2: Near-vertical walls (dy = 1e-9, 1e-8, 1e-6, 1e-5 mm) must never falsely PASS
+    or flip PASS/UNKNOWN across 9/9 SE(3) 1000 mm poses, and tampered sub-floor coverage is rejected."""
+    thr = CrestalDepthThresholds(0.0, 2.5, 0.0, 1.5, 2.5, 1.8)
+
+    for dy in (0.0, 1e-9, 1e-8, 1e-6, 1e-5):
+        v_wall = np.array(
+            [[-10.0, 0.0, 0.5], [10.0, 0.0, 0.5], [10.0, dy, 1.5], [-10.0, dy, 1.5]],
+            dtype=np.float64,
+        )
+        for pose_idx, rot, trans in _w16_poses():
+            spec = CrestalPlatformSpec(
+                "R46",
+                tuple(float(x) for x in trans),
+                tuple(float(x) for x in (-rot[:, 2])),
+                2.0,
+            )
+            qc = evaluate_crestal_platform_depth_qc(
+                spec,
+                v_wall @ rot.T + trans,
+                _QUAD_FACES,
+                thresholds=thr,
+                case_id="CASE-P12",
+            )
+            assert qc.status == "UNKNOWN" and qc.passed is False, (dy, pose_idx, qc)
+            assert qc.perimeter_coverage_fraction == 0.0, (dy, pose_idx, qc)
+            assert qc.mean_subcrestal_depth_mm is None, (dy, pose_idx, qc)
+            assert qc.failure_reasons == ("NO_CRESTAL_SURFACE_COVERAGE",), (dy, pose_idx, qc)
+            diag = crestal_platform_depth_diagnostics([qc], case_tag="P12")
+            assert diag["overall_status"] == "UNKNOWN" and diag["passed"] is False
+
+    # Witnessed violation on near-vertical wall (dy=1e-8, z in [-0.5, 1.5]) still returns FAIL + None mean.
+    v_viol = np.array(
+        [[-10.0, 0.0, -0.5], [10.0, 0.0, -0.5], [10.0, 1e-8, 1.5], [-10.0, 1e-8, 1.5]],
+        dtype=np.float64,
+    )
+    qc_viol = evaluate_crestal_platform_depth_qc(
+        CrestalPlatformSpec("R46", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), 2.0),
+        v_viol,
+        _QUAD_FACES,
+        thresholds=thr,
+        case_id="CASE-P12",
+    )
+    assert qc_viol.status == "FAIL" and qc_viol.mean_subcrestal_depth_mm is None
+    assert "CRESTAL_EXPOSURE_EXCEEDED" in qc_viol.failure_reasons
+    assert "NO_CRESTAL_SURFACE_COVERAGE" in qc_viol.failure_reasons
+
+    # Positive control: genuine narrow 1-deg horizontal crestal bone strip passes cleanly across 9/9 poses.
+    half_w = 2.0 * math.sin(math.radians(0.5))
+    v_strip = np.array(
+        [[0.0, -half_w, 1.0], [4.0, -half_w, 1.0], [4.0, half_w, 1.0], [0.0, half_w, 1.0]],
+        dtype=np.float64,
+    )
+    for pose_idx, rot, trans in _w16_poses():
+        spec = CrestalPlatformSpec(
+            "R46",
+            tuple(float(x) for x in trans),
+            tuple(float(x) for x in (-rot[:, 2])),
+            2.0,
+        )
+        qc_ok = evaluate_crestal_platform_depth_qc(
+            spec,
+            v_strip @ rot.T + trans,
+            _QUAD_FACES,
+            thresholds=thr,
+            case_id="CASE-P12",
+        )
+        assert qc_ok.status == "PASS" and qc_ok.passed is True, (pose_idx, qc_ok)
+        assert qc_ok.perimeter_coverage_fraction > 1e-3
+
+    # Tampered sub-floor coverage (1e-7) claiming PASS or non-None mean MUST be rejected by core & step mirror.
+    forged = copy.copy(qc_ok)
+    object.__setattr__(forged, "perimeter_coverage_fraction", 1e-7)
+    with pytest.raises(CrestalDepthQCError):
+        CrestalPlatformDepthQC.validate(forged)
+    monkeypatch.setattr(CrestalPlatformDepthQC, "validate", lambda self: None)
+    with pytest.raises(CrestalDepthStepError):
+        crestal_platform_depth_diagnostics([forged], case_tag="P12-TAMPER")
+
+
+def test_15_audit_v2173_p2_1_mucosa_guide_lateral_wall_perf_and_real_lower() -> None:
+    """AUDIT_V2173 P2-1: O(K) spatial-hash dedup + forward-strip + branch-and-bound keeps dense lateral
+    tooth-wall undercut evaluation fast (< 5s on real_lower lateral patches and < 2s on dense synthetic wall)."""
+    # 1. Dense synthetic tessellated undercut ridge (400+ lateral faces, 1.50 mm true undercut) < 2.0s.
+    ny, nz = 24, 10
+    ys = np.linspace(-10.0, 10.0, ny + 1)
+    zs = np.linspace(-4.0, 0.0, nz + 1)
+    xs_right = 8.5 + 1.5 * ((zs + 4.0) / 4.0)
+    verts_list: List[List[float]] = []
+    faces_list: List[List[int]] = []
+    # Right undercut wall grid
+    for j in range(nz + 1):
+        for i in range(ny + 1):
+            verts_list.append([float(xs_right[j]), float(ys[i]), float(zs[j])])
+    stride = ny + 1
+    for j in range(nz):
+        for i in range(ny):
+            a = j * stride + i
+            b = a + 1
+            c = a + stride + 1
+            d = a + stride
+            faces_list.append([a, b, c])
+            faces_list.append([a, c, d])
+    # Top occlusal roof at z = 0 connecting to x = -10
+    top_left_0 = len(verts_list)
+    for i in range(ny + 1):
+        verts_list.append([-10.0, float(ys[i]), 0.0])
+    top_right_row = nz * stride
+    for i in range(ny):
+        a = top_right_row + i
+        b = a + 1
+        c = top_left_0 + i + 1
+        d = top_left_0 + i
+        faces_list.append([a, b, c])
+        faces_list.append([a, c, d])
+    v_dense = np.asarray(verts_list, dtype=np.float64)
+    f_dense = np.asarray(faces_list, dtype=np.int64)
+    vg_d, fg_d = _saddle_guide_mesh(10.2, 11.2, 8.0, 0.2, 2.0, -4.0, -4.0)
+    thr_d = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 50.0, 0.5, 5.0)
+    t0 = time.perf_counter()
+    qc_d = evaluate_mucosa_guide_seating_qc(vg_d, fg_d, v_dense, f_dense, (0.0, 0.0, 1.0), thresholds=thr_d)
+    dt_synth = time.perf_counter() - t0
+    assert qc_d.status == "FAIL" and qc_d.max_flange_undercut_depth_mm == pytest.approx(1.5, abs=1e-6)
+    assert dt_synth < 2.0, f"dense synthetic lateral wall took {dt_synth:.3f}s (>= 2.0s)"
+
+    # 2. Real clinical IOS (`real_lower`) unfiltered lateral tooth-wall patches (1.5 mm & 2.0 mm) < 5.0s each.
+    bundles_dir = _find_demo_bundles_dir()
+    if bundles_dir is None:
+        return
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+    from ImplantVNLib.logic.real_sample import load_real_bundle
+
+    bundle = load_real_bundle(bundles_dir / "real_lower")
+    ios_mesh = max(bundle.meshes, key=lambda m: len(m.faces))
+    v_raw = np.asarray(ios_mesh.vertices_lps, dtype=np.float64)
+    f_raw = np.asarray(ios_mesh.faces, dtype=np.int64)
+    z_top = float(np.percentile(v_raw[:, 2], 85))
+    cand_v = v_raw[v_raw[:, 2] >= z_top]
+    patch_ctr = cand_v[len(cand_v) // 2]
+    fc_raw = v_raw[f_raw].mean(axis=1)
+    dists = np.linalg.norm(fc_raw - patch_ctr, axis=1)
+    thr_real = MucosaGuideSeatingThresholds(0.05, 0.35, 0.05, 1.0, 2.0, 1.0)
+
+    for rad in (1.5, 2.0):
+        f_sub = f_raw[dists <= rad]
+        used, inv = np.unique(f_sub, return_inverse=True)
+        vs = v_raw[used]
+        fs = inv.reshape(-1, 3)
+        edges = np.vstack([fs[:, [0, 1]], fs[:, [1, 2]], fs[:, [2, 0]]])
+        ekey = np.minimum(edges[:, 0], edges[:, 1]) * len(vs) + np.maximum(edges[:, 0], edges[:, 1])
+        u_e, cnts = np.unique(ekey, return_counts=True)
+        bad_e = set(u_e[cnts > 2].tolist())
+        if bad_e:
+            keep = np.array(
+                [all(int(ekey[k * len(fs) + i]) not in bad_e for k in range(3)) for i in range(len(fs))],
+                dtype=bool,
+            )
+            fs = fs[keep]
+            edges = np.vstack([fs[:, [0, 1]], fs[:, [1, 2]], fs[:, [2, 0]]])
+            ekey = np.minimum(edges[:, 0], edges[:, 1]) * len(vs) + np.maximum(edges[:, 0], edges[:, 1])
+        fids = np.tile(np.arange(len(fs)), 3)
+        order = np.argsort(ekey, kind="mergesort")
+        ks = ekey[order]
+        fs_o = fids[order]
+        new = np.ones(len(ks), dtype=bool)
+        new[1:] = ks[1:] != ks[:-1]
+        starts = np.flatnonzero(new)
+        counts = np.diff(np.append(starts, len(ks)))
+        two = starts[counts == 2]
+        fa = fs_o[two]
+        fb = fs_o[two + 1]
+        adj = csr_matrix(
+            (np.ones(2 * len(fa)), (np.concatenate([fa, fb]), np.concatenate([fb, fa]))),
+            shape=(len(fs), len(fs)),
+        )
+        _, labels = connected_components(adj, directed=False)
+        vals, lcnt = np.unique(labels, return_counts=True)
+        fs = fs[labels == vals[int(np.argmax(lcnt))]]
+        used2, inv2 = np.unique(fs, return_inverse=True)
+        vp = vs[used2]
+        fp = inv2.reshape(-1, 3)
+        vg_p = vp + np.array([[0.0, 0.0, 0.2]], dtype=np.float64)
+        fg_p = fp[:, [0, 2, 1]]
+
+        t_r0 = time.perf_counter()
+        qc_r = evaluate_mucosa_guide_seating_qc(vg_p, fg_p, vp, fp, (0.0, 0.0, 1.0), thresholds=thr_real)
+        dt_real = time.perf_counter() - t_r0
+        assert qc_r.mesh_topology_valid is True
+        assert dt_real < 5.0, f"real_lower rad={rad}mm took {dt_real:.3f}s (>= 5.0s)"

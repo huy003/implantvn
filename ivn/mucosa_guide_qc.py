@@ -1238,6 +1238,167 @@ class _Grid2D:
     def query_point(self, u: float, v: float) -> List[int]:
         return self.query_aabb(u, v, u, v)
 
+    def query_forward_strip(
+        self,
+        u_out: _Pt2,
+        u_perp: _Pt2,
+        proj_min: float,
+        perp_lo: float,
+        perp_hi: float,
+    ) -> List[int]:
+        """Exact lossless query of all triangles intersecting the forward half-strip
+        ``{p : p · u_out >= proj_min, perp_lo <= p · u_perp <= perp_hi}`` in O(nx + ny + hits)."""
+        if self.n == 0:
+            return []
+        pad = self.pad
+        p_min = proj_min - pad
+        s_lo = perp_lo - pad
+        s_hi = perp_hi + pad
+        ox, oy = u_out
+        px, py = u_perp
+        gx0 = self.gx0
+        gy0 = self.gy0
+        dx = self.dx
+        dy = self.dy
+        nx = self.nx
+        ny = self.ny
+        gx1 = gx0 + nx * dx
+        gy1 = gy0 + ny * dy
+
+        umin = self.umin
+        vmin = self.vmin
+        umax = self.umax
+        vmax = self.vmax
+        seen: set = set()
+        out: List[int] = []
+
+        for idx in self.oversized:
+            a0 = float(umin[idx])
+            a1 = float(umax[idx])
+            b0 = float(vmin[idx])
+            b1 = float(vmax[idx])
+            if (a1 if ox >= 0.0 else a0) * ox + (b1 if oy >= 0.0 else b0) * oy < p_min:
+                continue
+            if (a1 if px >= 0.0 else a0) * px + (b1 if py >= 0.0 else b0) * py < s_lo:
+                continue
+            if (a0 if px >= 0.0 else a1) * px + (b0 if py >= 0.0 else b1) * py > s_hi:
+                continue
+            seen.add(idx)
+            out.append(idx)
+
+        cells = self.cells
+        if abs(px) >= abs(py):
+            inv_px = 1.0 / px
+            inv_dx = 1.0 / dx
+            gx_ox_max = max(gx0 * ox, gx1 * ox)
+            for iy in range(ny):
+                v0 = gy0 + iy * dy
+                v1 = v0 + dy
+                vp0 = v0 * py
+                vp1 = v1 * py
+                if vp0 <= vp1:
+                    vp_min, vp_max = vp0, vp1
+                else:
+                    vp_min, vp_max = vp1, vp0
+                if px > 0.0:
+                    u_lo = (s_lo - vp_max) * inv_px
+                    u_hi = (s_hi - vp_min) * inv_px
+                else:
+                    u_lo = (s_hi - vp_min) * inv_px
+                    u_hi = (s_lo - vp_max) * inv_px
+                vo_max = v1 * oy if oy >= 0.0 else v0 * oy
+                if ox > 1e-12:
+                    u_fwd = (p_min - vo_max) / ox
+                    if u_fwd > u_lo:
+                        u_lo = u_fwd
+                elif ox < -1e-12:
+                    u_fwd = (p_min - vo_max) / ox
+                    if u_fwd < u_hi:
+                        u_hi = u_fwd
+                elif gx_ox_max + vo_max < p_min:
+                    continue
+                if u_lo > u_hi:
+                    continue
+                ix0 = max(0, int(math.floor((u_lo - pad - gx0) * inv_dx)))
+                ix1 = min(nx - 1, int(math.floor((u_hi + pad - gx0) * inv_dx)))
+                if ix0 > ix1:
+                    continue
+                for ix in range(ix0, ix1 + 1):
+                    bucket = cells.get((ix, iy))
+                    if not bucket:
+                        continue
+                    for idx in bucket:
+                        if idx in seen:
+                            continue
+                        a0 = float(umin[idx])
+                        a1 = float(umax[idx])
+                        b0 = float(vmin[idx])
+                        b1 = float(vmax[idx])
+                        if (a1 if ox >= 0.0 else a0) * ox + (b1 if oy >= 0.0 else b0) * oy < p_min:
+                            continue
+                        if (a1 if px >= 0.0 else a0) * px + (b1 if py >= 0.0 else b0) * py < s_lo:
+                            continue
+                        if (a0 if px >= 0.0 else a1) * px + (b0 if py >= 0.0 else b1) * py > s_hi:
+                            continue
+                        seen.add(idx)
+                        out.append(idx)
+        else:
+            inv_py = 1.0 / py
+            inv_dy = 1.0 / dy
+            gy_oy_max = max(gy0 * oy, gy1 * oy)
+            for ix in range(nx):
+                u0 = gx0 + ix * dx
+                u1 = u0 + dx
+                up0 = u0 * px
+                up1 = u1 * px
+                if up0 <= up1:
+                    up_min, up_max = up0, up1
+                else:
+                    up_min, up_max = up1, up0
+                if py > 0.0:
+                    v_lo = (s_lo - up_max) * inv_py
+                    v_hi = (s_hi - up_min) * inv_py
+                else:
+                    v_lo = (s_hi - up_min) * inv_py
+                    v_hi = (s_lo - up_max) * inv_py
+                uo_max = u1 * ox if ox >= 0.0 else u0 * ox
+                if oy > 1e-12:
+                    v_fwd = (p_min - uo_max) / oy
+                    if v_fwd > v_lo:
+                        v_lo = v_fwd
+                elif oy < -1e-12:
+                    v_fwd = (p_min - uo_max) / oy
+                    if v_fwd < v_hi:
+                        v_hi = v_fwd
+                elif gy_oy_max + uo_max < p_min:
+                    continue
+                if v_lo > v_hi:
+                    continue
+                iy0 = max(0, int(math.floor((v_lo - pad - gy0) * inv_dy)))
+                iy1 = min(ny - 1, int(math.floor((v_hi + pad - gy0) * inv_dy)))
+                if iy0 > iy1:
+                    continue
+                for iy in range(iy0, iy1 + 1):
+                    bucket = cells.get((ix, iy))
+                    if not bucket:
+                        continue
+                    for idx in bucket:
+                        if idx in seen:
+                            continue
+                        a0 = float(umin[idx])
+                        a1 = float(umax[idx])
+                        b0 = float(vmin[idx])
+                        b1 = float(vmax[idx])
+                        if (a1 if ox >= 0.0 else a0) * ox + (b1 if oy >= 0.0 else b0) * oy < p_min:
+                            continue
+                        if (a1 if px >= 0.0 else a0) * px + (b1 if py >= 0.0 else b0) * py < s_lo:
+                            continue
+                        if (a0 if px >= 0.0 else a1) * px + (b0 if py >= 0.0 else b1) * py > s_hi:
+                            continue
+                        seen.add(idx)
+                        out.append(idx)
+        return out
+
     def query_ray(self, q0: _Pt2, u_out: _Pt2, max_t: float) -> List[int]:
         """Exact 2D DDA traversal collecting all candidate indices along ray ``q0 + t * u_out``."""
         if self.n == 0:
@@ -1653,6 +1814,103 @@ def _slice_tri_at_height(
     return uniq
 
 
+def _ray_tri_sw_interval(
+    q_s: float,
+    q_w: float,
+    s0: float,
+    w0: float,
+    s1: float,
+    w1: float,
+    s2: float,
+    w2: float,
+    eps_edge: float,
+    eps_t: float,
+) -> Optional[Tuple[float, float]]:
+    """Exact zero-allocation intersection of ray ``s = q_s, w >= q_w`` with 2D triangle in orthonormal ``(s, w)``."""
+    w_lo = math.inf
+    w_hi = -math.inf
+    if (s0 - eps_edge <= q_s <= s1 + eps_edge) or (s1 - eps_edge <= q_s <= s0 + eps_edge):
+        ds = s1 - s0
+        if abs(ds) <= 1e-15:
+            if abs(q_s - 0.5 * (s0 + s1)) <= eps_edge:
+                if w0 < w_lo:
+                    w_lo = w0
+                if w1 < w_lo:
+                    w_lo = w1
+                if w0 > w_hi:
+                    w_hi = w0
+                if w1 > w_hi:
+                    w_hi = w1
+        else:
+            t = (q_s - s0) / ds
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            wv = w0 + t * (w1 - w0)
+            if wv < w_lo:
+                w_lo = wv
+            if wv > w_hi:
+                w_hi = wv
+    if (s1 - eps_edge <= q_s <= s2 + eps_edge) or (s2 - eps_edge <= q_s <= s1 + eps_edge):
+        ds = s2 - s1
+        if abs(ds) <= 1e-15:
+            if abs(q_s - 0.5 * (s1 + s2)) <= eps_edge:
+                if w1 < w_lo:
+                    w_lo = w1
+                if w2 < w_lo:
+                    w_lo = w2
+                if w1 > w_hi:
+                    w_hi = w1
+                if w2 > w_hi:
+                    w_hi = w2
+        else:
+            t = (q_s - s1) / ds
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            wv = w1 + t * (w2 - w1)
+            if wv < w_lo:
+                w_lo = wv
+            if wv > w_hi:
+                w_hi = wv
+    if (s2 - eps_edge <= q_s <= s0 + eps_edge) or (s0 - eps_edge <= q_s <= s2 + eps_edge):
+        ds = s0 - s2
+        if abs(ds) <= 1e-15:
+            if abs(q_s - 0.5 * (s2 + s0)) <= eps_edge:
+                if w2 < w_lo:
+                    w_lo = w2
+                if w0 < w_lo:
+                    w_lo = w0
+                if w2 > w_hi:
+                    w_hi = w2
+                if w0 > w_hi:
+                    w_hi = w0
+        else:
+            t = (q_s - s2) / ds
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            wv = w2 + t * (w0 - w2)
+            if wv < w_lo:
+                w_lo = wv
+            if wv > w_hi:
+                w_hi = wv
+    if w_lo > w_hi:
+        return None
+    t0 = w_lo - q_w
+    t1 = w_hi - q_w
+    if t1 < -eps_t:
+        return None
+    if t0 < 0.0:
+        t0 = 0.0
+    if t1 < 0.0:
+        t1 = 0.0
+    return (t0, t1)
+
+
 def _merge_intervals_from_zero(intervals: List[Tuple[float, float]], merge_tol: float) -> float:
     """Return the end of the first connected interval union starting at ``t = 0`` (or 0.0)."""
     if not intervals:
@@ -1754,42 +2012,55 @@ def _compute_max_flange_undercut_depth_mm(
     )
     guide_grid = _Grid2D(g_umin, g_vmin, g_umax, g_vmax, scale)
 
-    sup_span_2d = math.hypot(
-        float(s_umax[active_sup_idx].max() - s_umin[active_sup_idx].min()),
-        float(s_vmax[active_sup_idx].max() - s_vmin[active_sup_idx].min()),
-    )
-    guide_span_2d = math.hypot(float(g_umax.max() - g_umin.min()), float(g_vmax.max() - g_vmin.min()))
-    max_ray_t = max(sup_span_2d, guide_span_2d, 1.0) * 1.5
-
     # Guide triangles with positive 2D projection for continuous 2D footprint coverage verification.
-    guide_poly_2d: List[Optional[_Poly2]] = [None] * len(f_guide)
-    for gi in range(len(f_guide)):
-        p2 = _ensure_ccw_poly2(
-            [
-                (float(g_v0[gi, 0]), float(g_v0[gi, 1])),
-                (float(g_v1[gi, 0]), float(g_v1[gi, 1])),
-                (float(g_v2[gi, 0]), float(g_v2[gi, 1])),
-            ]
-        )
-        if _poly_area_2d(p2) > area_eps:
-            guide_poly_2d[gi] = p2
-
-    # Candidate lateral undercut walls: strictly reentrant or vertical faces
-    # (ns_local[:, 2] <= _NORMAL_AXIS_EPS with nonzero horizontal normal).
-    # Excludes upward-facing positive-draft occlusal slopes (eliminating phantom undercuts on
-    # single-valued surfaces) AND excludes flat bottom closing caps (nh_horiz <= eps).
-    nh_horiz = np.hypot(ns_local[active_sup_idx, 0], ns_local[active_sup_idx, 1])
-    lat_local = np.flatnonzero(
-        (nh_horiz > _NORMAL_AXIS_EPS)
-        & (ns_local[active_sup_idx, 2] <= _NORMAL_AXIS_EPS)
-        & (s_hmin[active_sup_idx] < h_sup_max - eps_h)
+    g_area2 = np.abs(
+        (g_v1[:, 0] - g_v0[:, 0]) * (g_v2[:, 1] - g_v0[:, 1])
+        - (g_v1[:, 1] - g_v0[:, 1]) * (g_v2[:, 0] - g_v0[:, 0])
     )
-    if len(lat_local) == 0:
-        return 0.0
+    guide_has_area = (0.5 * g_area2) > area_eps
 
-    # Collect distinct flange-bottom heights from guide triangles whose h_min lies below h_sup_max
-    # so we can clip coarse lateral support walls at exact flange bottom edges.
-    flange_guide_idx = np.flatnonzero(g_hmin < h_sup_max - eps_h)
+    # Support triangles with positive 2D projection (for fast unclipped ray slicing when sk_hmin > h_above_cut).
+    s_area2 = np.abs(
+        (s_v1[:, 0] - s_v0[:, 0]) * (s_v2[:, 1] - s_v0[:, 1])
+        - (s_v1[:, 1] - s_v0[:, 1]) * (s_v2[:, 0] - s_v0[:, 0])
+    )
+    sup_has_area = (0.5 * s_area2) > area_eps
+
+    # Candidate lateral undercut walls:
+    # 1. Strictly reentrant or vertical faces (ns_local[:, 2] <= _NORMAL_AXIS_EPS with nonzero horizontal normal).
+    # 2. Upward-facing lateral walls (ns_local[:, 2] > _NORMAL_AXIS_EPS with nonzero horizontal normal) that are
+    #    genuinely overhung from strictly above by another support face (e.g. a closed 2-manifold hourglass /
+    #    exostosis ridge whose horizontal undercut step meets a slightly outward-flared lower wall). Single-valued
+    #    positive-draft occlusal surfaces have zero upper-layer 2D overlap and are filtered out in O(N) cell time.
+    nh_horiz = np.hypot(ns_local[active_sup_idx, 0], ns_local[active_sup_idx, 1])
+    a_nz = ns_local[active_sup_idx, 2]
+    a_hmin = s_hmin[active_sup_idx]
+    a_hmax = s_hmax[active_sup_idx]
+    a_umin = s_umin[active_sup_idx]
+    a_umax = s_umax[active_sup_idx]
+    a_vmin = s_vmin[active_sup_idx]
+    a_vmax = s_vmax[active_sup_idx]
+
+    g_all_umin = float(g_umin.min())
+    g_all_umax = float(g_umax.max())
+    g_all_vmin = float(g_vmin.min())
+    g_all_vmax = float(g_vmax.max())
+    s_all_umin = float(a_umin.min())
+    s_all_umax = float(a_umax.max())
+    s_all_vmin = float(a_vmin.min())
+    s_all_vmax = float(a_vmax.max())
+
+    lat_reent_mask = (
+        (nh_horiz > _NORMAL_AXIS_EPS)
+        & (a_nz <= _NORMAL_AXIS_EPS)
+        & (a_hmin < h_sup_max - eps_h)
+    )
+    up_cand_mask = (
+        (nh_horiz > _NORMAL_AXIS_EPS)
+        & (a_nz > _NORMAL_AXIS_EPS)
+        & (a_hmin < h_sup_max - eps_h)
+    )
+    overhung_up = np.zeros(len(active_sup_idx), dtype=bool)
 
     def _tri_plane_height_at_2d(
         a: Tuple[float, float, float],
@@ -1812,101 +2083,476 @@ def _compute_max_flange_undercut_depth_mm(
         w0 = 1.0 - w1 - w2
         return w0 * a[2] + w1 * b[2] + w2 * c[2]
 
+    if np.any(up_cand_mask):
+        a_f0_l = f_sup[active_sup_idx, 0].tolist()
+        a_f1_l = f_sup[active_sup_idx, 1].tolist()
+        a_f2_l = f_sup[active_sup_idx, 2].tolist()
+        a_nz_l = a_nz.tolist()
+        a_hmin_l = a_hmin.tolist()
+        a_hmax_l = a_hmax.tolist()
+        a_umin_l = a_umin.tolist()
+        a_umax_l = a_umax.tolist()
+        a_vmin_l = a_vmin.tolist()
+        a_vmax_l = a_vmax.tolist()
+        a_sup_l = active_sup_idx.tolist()
+        a_has_area_l = sup_has_area[active_sup_idx].tolist()
+        s_v0_l = s_v0.tolist()
+        s_v1_l = s_v1.tolist()
+        s_v2_l = s_v2.tolist()
+        sup_poly_cache: Dict[int, Optional[_Poly2]] = {}
+
+        def _get_sup_poly2(loc_m: int) -> Optional[_Poly2]:
+            cached = sup_poly_cache.get(loc_m)
+            if cached is not None or loc_m in sup_poly_cache:
+                return cached
+            sm = a_sup_l[loc_m]
+            v0m = s_v0_l[sm]
+            v1m = s_v1_l[sm]
+            v2m = s_v2_l[sm]
+            pm = _ensure_ccw_poly2([(v0m[0], v0m[1]), (v1m[0], v1m[1]), (v2m[0], v2m[1])])
+            res = pm if len(pm) == 3 else None
+            sup_poly_cache[loc_m] = res
+            return res
+
+        def _tri2_strictly_separated(pa: _Poly2, pb: _Poly2, sep_tol: float) -> bool:
+            p0, p1, p2 = pa
+            q0, q1, q2 = pb
+            for a0, a1, r0, r1, r2 in (
+                (p0, p1, q0, q1, q2),
+                (p1, p2, q0, q1, q2),
+                (p2, p0, q0, q1, q2),
+                (q0, q1, p0, p1, p2),
+                (q1, q2, p0, p1, p2),
+                (q2, q0, p0, p1, p2),
+            ):
+                ex = a1[0] - a0[0]
+                ey = a1[1] - a0[1]
+                elen = math.hypot(ex, ey)
+                if elen <= 1e-15:
+                    continue
+                thresh = sep_tol * elen
+                if (
+                    (ex * (r0[1] - a0[1]) - ey * (r0[0] - a0[0])) <= thresh
+                    and (ex * (r1[1] - a0[1]) - ey * (r1[0] - a0[0])) <= thresh
+                    and (ex * (r2[1] - a0[1]) - ey * (r2[0] - a0[0])) <= thresh
+                ):
+                    return True
+            return False
+
+        def _pair_overhangs_upward(loc_i: int, loc_k: int) -> bool:
+            if not a_has_area_l[loc_k]:
+                return False
+            # On a consistently oriented manifold, two upward faces sharing an edge cannot overlap in 2D interior.
+            if a_nz_l[loc_k] > _NORMAL_AXIS_EPS:
+                i0, i1, i2 = a_f0_l[loc_i], a_f1_l[loc_i], a_f2_l[loc_i]
+                k0, k1, k2 = a_f0_l[loc_k], a_f1_l[loc_k], a_f2_l[loc_k]
+                shared = (i0 == k0 or i0 == k1 or i0 == k2) + (i1 == k0 or i1 == k1 or i1 == k2) + (
+                    i2 == k0 or i2 == k1 or i2 == k2
+                )
+                if shared >= 2:
+                    return False
+
+            pk = _get_sup_poly2(loc_k)
+            if pk is None:
+                return False
+            pi = _get_sup_poly2(loc_i)
+            if pi is None:
+                return False
+            si_f = a_sup_l[loc_i]
+            sk_f = a_sup_l[loc_k]
+            vi0 = s_v0_l[si_f]
+            vi1 = s_v1_l[si_f]
+            vi2 = s_v2_l[si_f]
+            vk0 = s_v0_l[sk_f]
+            vk1 = s_v1_l[sk_f]
+            vk2 = s_v2_l[sk_f]
+            svi0 = (vi0[0], vi0[1], vi0[2])
+            svi1 = (vi1[0], vi1[1], vi1[2])
+            svi2 = (vi2[0], vi2[1], vi2[2])
+            svk0 = (vk0[0], vk0[1], vk0[2])
+            svk1 = (vk1[0], vk1[1], vk1[2])
+            svk2 = (vk2[0], vk2[1], vk2[2])
+
+            if not a_has_area_l[loc_i]:
+                # Near-vertical flared wall (sliver 2D projection): test centroid against pk.
+                cq = ((vi0[0] + vi1[0] + vi2[0]) / 3.0, (vi0[1] + vi1[1] + vi2[1]) / 3.0)
+                ch = (vi0[2] + vi1[2] + vi2[2]) / 3.0
+                for k_e in range(3):
+                    e0 = pk[k_e]
+                    e1 = pk[(k_e + 1) % 3]
+                    ex = e1[0] - e0[0]
+                    ey = e1[1] - e0[1]
+                    elen = math.hypot(ex, ey)
+                    if elen > 1e-15 and (ex * (cq[1] - e0[1]) - ey * (cq[0] - e0[0])) < -eps_edge * elen:
+                        return False
+                hk = _tri_plane_height_at_2d(svk0, svk1, svk2, cq)
+                return hk is not None and hk > ch + eps_h
+
+            if _tri2_strictly_separated(pi, pk, eps_edge):
+                return False
+            inter = _intersect_convex_with_ccw_poly(pi, pk, eps_edge)
+            if len(inter) < 3 or _poly_area_2d(inter) <= area_eps:
+                return False
+            for q_pt in inter:
+                hi = _tri_plane_height_at_2d(svi0, svi1, svi2, q_pt)
+                hk = _tri_plane_height_at_2d(svk0, svk1, svk2, q_pt)
+                if hi is not None and hk is not None and hk > hi + eps_h:
+                    return True
+            return False
+
+        # Pre-filter upward candidates that pass O(1) guide-AABB separating-axis visibility.
+        up_vis_mask = up_cand_mask.copy()
+        up_idxs_all = np.flatnonzero(up_cand_mask)
+        if len(up_idxs_all) > 0:
+            s_up = active_sup_idx[up_idxs_all]
+            u_ox = ns_local[s_up, 0] / nh_horiz[up_idxs_all]
+            u_oy = ns_local[s_up, 1] / nh_horiz[up_idxs_all]
+            u_px = -u_oy
+            u_py = u_ox
+            gp_max = np.where(u_ox >= 0.0, g_all_umax, g_all_umin) * u_ox + np.where(
+                u_oy >= 0.0, g_all_vmax, g_all_vmin
+            ) * u_oy
+            cp_min = np.where(u_ox >= 0.0, a_umin[up_idxs_all], a_umax[up_idxs_all]) * u_ox + np.where(
+                u_oy >= 0.0, a_vmin[up_idxs_all], a_vmax[up_idxs_all]
+            ) * u_oy
+            g_plo = np.where(u_px >= 0.0, g_all_umin, g_all_umax) * u_px + np.where(
+                u_py >= 0.0, g_all_vmin, g_all_vmax
+            ) * u_py
+            g_phi = np.where(u_px >= 0.0, g_all_umax, g_all_umin) * u_px + np.where(
+                u_py >= 0.0, g_all_vmax, g_all_vmin
+            ) * u_py
+            c_plo = np.where(u_px >= 0.0, a_umin[up_idxs_all], a_umax[up_idxs_all]) * u_px + np.where(
+                u_py >= 0.0, a_vmin[up_idxs_all], a_vmax[up_idxs_all]
+            ) * u_py
+            c_phi = np.where(u_px >= 0.0, a_umax[up_idxs_all], a_umin[up_idxs_all]) * u_px + np.where(
+                u_py >= 0.0, a_vmax[up_idxs_all], a_vmin[up_idxs_all]
+            ) * u_py
+            culled = (gp_max < cp_min - eps_t) | (g_phi < c_plo - eps_t) | (g_plo > c_phi + eps_t)
+            up_vis_mask[up_idxs_all[culled]] = False
+
+        overhung_up_l = overhung_up.tolist()
+        up_vis_l = up_vis_mask.tolist()
+
+        # 1. Check oversized upper covering faces (e.g. wide occlusal cap above flared lower wall in hourglass ridge).
+        up_vis_idx = np.flatnonzero(up_vis_mask)
+        if len(up_vis_idx) > 0 and sup_grid.oversized:
+            for loc_k in sup_grid.oversized:
+                if abs(a_nz_l[loc_k]) <= _NORMAL_AXIS_EPS or not a_has_area_l[loc_k]:
+                    continue
+                k_hmax = a_hmax_l[loc_k]
+                k_u0 = a_umin_l[loc_k] - eps_edge
+                k_u1 = a_umax_l[loc_k] + eps_edge
+                k_v0 = a_vmin_l[loc_k] - eps_edge
+                k_v1 = a_vmax_l[loc_k] + eps_edge
+                ov_m = (
+                    (a_hmin[up_vis_idx] < k_hmax - eps_h)
+                    & (a_umax[up_vis_idx] >= k_u0)
+                    & (a_umin[up_vis_idx] <= k_u1)
+                    & (a_vmax[up_vis_idx] >= k_v0)
+                    & (a_vmin[up_vis_idx] <= k_v1)
+                )
+                for loc_i in up_vis_idx[ov_m].tolist():
+                    if not overhung_up_l[loc_i] and loc_i != loc_k and _pair_overhangs_upward(loc_i, loc_k):
+                        overhung_up_l[loc_i] = True
+
+        # 2. Check cell-local pairs in sup_grid using pure Python lists (descending a_hmax early break).
+        if any(up_vis_l[m] and not overhung_up_l[m] for m in up_vis_idx.tolist()):
+            for bucket in sup_grid.cells.values():
+                nb = len(bucket)
+                if nb < 2:
+                    continue
+                has_unmarked = False
+                for m in bucket:
+                    if up_vis_l[m] and not overhung_up_l[m]:
+                        has_unmarked = True
+                        break
+                if not has_unmarked:
+                    continue
+                b_sorted = sorted(bucket, key=a_hmax_l.__getitem__, reverse=True)
+                for a_pos in range(nb):
+                    loc_i = b_sorted[a_pos]
+                    if not up_vis_l[loc_i] or overhung_up_l[loc_i]:
+                        continue
+                    i_hmin_cut = a_hmin_l[loc_i] + eps_h
+                    i_u0 = a_umin_l[loc_i] - eps_edge
+                    i_u1 = a_umax_l[loc_i] + eps_edge
+                    i_v0 = a_vmin_l[loc_i] - eps_edge
+                    i_v1 = a_vmax_l[loc_i] + eps_edge
+                    for b_pos in range(nb):
+                        if a_pos == b_pos:
+                            continue
+                        loc_k = b_sorted[b_pos]
+                        if a_hmax_l[loc_k] <= i_hmin_cut:
+                            break
+                        if abs(a_nz_l[loc_k]) <= _NORMAL_AXIS_EPS:
+                            continue
+                        if (
+                            a_umax_l[loc_k] < i_u0
+                            or a_umin_l[loc_k] > i_u1
+                            or a_vmax_l[loc_k] < i_v0
+                            or a_vmin_l[loc_k] > i_v1
+                        ):
+                            continue
+                        if _pair_overhangs_upward(loc_i, loc_k):
+                            overhung_up_l[loc_i] = True
+                            break
+
+        overhung_up = np.asarray(overhung_up_l, dtype=bool)
+
+    lat_local = np.flatnonzero(lat_reent_mask | overhung_up)
+    if len(lat_local) == 0:
+        return 0.0
+
+    # Exact lossless branch-and-bound upper bound on each lateral face's maximum possible overhang:
+    # ub(si) = max_{p in support AABB}(p · u_out) - min_{v in tri(si)}(v · u_out).
+    # Sorting lat_local by ub descending raises max_undercut immediately and lets the loop break
+    # once ub <= max_undercut (skipping thousands of outer/mid faces on large real IOS patches!).
+    lat_si_arr = active_sup_idx[lat_local]
+    lat_nh = nh_horiz[lat_local]
+    lat_ox = ns_local[lat_si_arr, 0] / lat_nh
+    lat_oy = ns_local[lat_si_arr, 1] / lat_nh
+    lat_s_proj_max = np.where(lat_ox >= 0.0, s_all_umax, s_all_umin) * lat_ox + np.where(
+        lat_oy >= 0.0, s_all_vmax, s_all_vmin
+    ) * lat_oy
+    lat_t_proj_min = np.minimum(
+        np.minimum(
+            s_v0[lat_si_arr, 0] * lat_ox + s_v0[lat_si_arr, 1] * lat_oy,
+            s_v1[lat_si_arr, 0] * lat_ox + s_v1[lat_si_arr, 1] * lat_oy,
+        ),
+        s_v2[lat_si_arr, 0] * lat_ox + s_v2[lat_si_arr, 1] * lat_oy,
+    )
+    lat_ub = lat_s_proj_max - lat_t_proj_min
+    if len(lat_local) > 1:
+        ord_lat = np.argsort(-lat_ub, kind="mergesort")
+        lat_local = lat_local[ord_lat]
+        lat_ub = lat_ub[ord_lat]
+
+    cover_tol = max(eps_edge, 1e-9 * scale)
+
     def _evaluate_undercut_at_point(
         q_p: _Pt2,
         h_p: float,
         u_out: _Pt2,
+        u_perp: _Pt2,
         src_si: int,
         src_is_reentrant: bool,
+        strip_sup: List[
+            Tuple[
+                int,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                bool,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                Tuple[float, float, float],
+                Tuple[float, float, float],
+                Tuple[float, float, float],
+            ]
+        ],
+        strip_guide: List[
+            Tuple[
+                int,
+                float,
+                float,
+                float,
+                float,
+                float,
+                bool,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                Tuple[float, float, float],
+                Tuple[float, float, float],
+                Tuple[float, float, float],
+            ]
+        ],
+        cur_max: float,
     ) -> float:
         if h_p < h_guide_min - 4.0 * eps_h or h_p >= h_sup_max - eps_h:
             return 0.0
         h_above_cut = h_p + eps_h
+        q_s = q_p[0] * u_perp[0] + q_p[1] * u_perp[1]
+        q_w = q_p[0] * u_out[0] + q_p[1] * u_out[1]
 
-        # Fast O(1) cell-level occlusion verification:
-        # q_p must be strictly covered from above by an overhanging non-incident support face
-        # (h_sup(q_p) > h_p + eps_h) OR lie on a genuinely reentrant downward-facing face
-        # (n_z < -eps) whose own overhang extends strictly along +u_out above h_p.
-        local_cands = sup_grid.query_point(q_p[0], q_p[1])
+        # strip_sup is sorted by sk_w_lo ascending:
+        # 1. Verify local cover FIRST on only the few triangles with sk_w_lo <= q_w + cover_tol.
+        # 2. Use zero-allocation (s, w) triangle slicing whenever sk_hmin > h_above_cut (~95% of faces).
         has_local_cover = False
-        for loc_i in local_cands:
-            si = int(active_sup_idx[loc_i])
-            if float(s_hmax[si]) <= h_above_cut:
-                continue
-            sv0 = (float(s_v0[si, 0]), float(s_v0[si, 1]), float(s_v0[si, 2]))
-            sv1 = (float(s_v1[si, 0]), float(s_v1[si, 1]), float(s_v1[si, 2]))
-            sv2 = (float(s_v2[si, 0]), float(s_v2[si, 1]), float(s_v2[si, 2]))
-            if si == src_si:
-                if not src_is_reentrant:
-                    continue
-            else:
-                h_over = _tri_plane_height_at_2d(sv0, sv1, sv2, q_p)
-                if h_over is None or h_over <= h_above_cut:
-                    continue
-            clipped = _clip_tri3_above_h(sv0, sv1, sv2, h_above_cut)
-            if len(clipped) < 3:
-                continue
-            p2 = _ensure_ccw_poly2([(c[0], c[1]) for c in clipped])
-            if _poly_area_2d(p2) <= area_eps:
-                continue
-            iv = _ray_intersect_ccw_poly2(q_p, u_out, p2, eps_edge, eps_t)
-            if iv is not None and iv[0] <= eps_t and iv[1] > eps_t:
-                has_local_cover = True
+        sup_intervals: List[Tuple[float, float]] = []
+        cur_reach = 0.0
+        n_ss = len(strip_sup)
+        idx_ss = 0
+
+        while idx_ss < n_ss:
+            (
+                sk,
+                sk_s_lo,
+                sk_s_hi,
+                sk_w_lo,
+                sk_w_hi,
+                sk_hmin,
+                sk_hmax,
+                sk_area_ok,
+                s0k,
+                w0k,
+                s1k,
+                w1k,
+                s2k,
+                w2k,
+                sv0,
+                sv1,
+                sv2,
+            ) = strip_sup[idx_ss]
+            if sk_w_lo > q_w + cover_tol:
                 break
+            idx_ss += 1
+            if sk_hmax <= h_above_cut or sk_w_hi <= q_w + eps_t:
+                continue
+            if q_s < sk_s_lo - eps_t or q_s > sk_s_hi + eps_t:
+                continue
+            iv: Optional[Tuple[float, float]]
+            if sk_hmin > h_above_cut:
+                if not sk_area_ok:
+                    continue
+                iv = _ray_tri_sw_interval(q_s, q_w, s0k, w0k, s1k, w1k, s2k, w2k, eps_edge, eps_t)
+            else:
+                clipped = _clip_tri3_above_h(sv0, sv1, sv2, h_above_cut)
+                if len(clipped) < 3:
+                    continue
+                p2 = _ensure_ccw_poly2([(c[0], c[1]) for c in clipped])
+                if _poly_area_2d(p2) <= area_eps:
+                    continue
+                iv = _ray_intersect_ccw_poly2(q_p, u_out, p2, eps_edge, eps_t)
+            if iv is None:
+                continue
+            sup_intervals.append(iv)
+            if iv[1] > cur_reach:
+                cur_reach = iv[1]
+            if not has_local_cover and iv[0] <= cover_tol and iv[1] > eps_t:
+                if sk == src_si:
+                    if src_is_reentrant:
+                        has_local_cover = True
+                elif sk_hmin > h_above_cut:
+                    has_local_cover = True
+                else:
+                    t_ent = iv[0] if iv[0] > 0.0 else 0.0
+                    q_ent = (q_p[0] + t_ent * u_out[0], q_p[1] + t_ent * u_out[1])
+                    h_over = _tri_plane_height_at_2d(sv0, sv1, sv2, q_ent)
+                    if h_over is not None and h_over > h_above_cut:
+                        has_local_cover = True
+
         if not has_local_cover:
             return 0.0
 
-        # Exact 1D connected interval union of support overhang strictly above h_p along +u_out.
-        ray_sup_cands = sup_grid.query_ray(q_p, u_out, max_ray_t)
-        sup_intervals: List[Tuple[float, float]] = []
-        for loc_i in ray_sup_cands:
-            si = int(active_sup_idx[loc_i])
-            if float(s_hmax[si]) <= h_above_cut:
+        # Fast lossless upper bound on remaining connected sweep before slicing distant triangles.
+        rem_reach = cur_reach
+        scan_j = idx_ss
+        while scan_j < n_ss:
+            item_s = strip_sup[scan_j]
+            if item_s[3] - q_w > rem_reach + eps_t:
+                break
+            scan_j += 1
+            if item_s[6] <= h_above_cut or item_s[4] <= q_w + eps_t:
                 continue
-            clipped = _clip_tri3_above_h(
-                (float(s_v0[si, 0]), float(s_v0[si, 1]), float(s_v0[si, 2])),
-                (float(s_v1[si, 0]), float(s_v1[si, 1]), float(s_v1[si, 2])),
-                (float(s_v2[si, 0]), float(s_v2[si, 1]), float(s_v2[si, 2])),
-                h_above_cut,
-            )
-            if len(clipped) < 3:
+            if q_s < item_s[1] - eps_t or q_s > item_s[2] + eps_t:
                 continue
-            p2 = _ensure_ccw_poly2([(c[0], c[1]) for c in clipped])
-            if _poly_area_2d(p2) <= area_eps:
+            w_end = item_s[4] - q_w
+            if w_end > rem_reach:
+                rem_reach = w_end
+
+        if rem_reach <= eps_t or rem_reach <= cur_max:
+            return 0.0
+
+        for j_ss in range(idx_ss, scan_j):
+            (
+                _sk,
+                sk_s_lo,
+                sk_s_hi,
+                sk_w_lo,
+                sk_w_hi,
+                sk_hmin,
+                sk_hmax,
+                sk_area_ok,
+                s0k,
+                w0k,
+                s1k,
+                w1k,
+                s2k,
+                w2k,
+                sv0,
+                sv1,
+                sv2,
+            ) = strip_sup[j_ss]
+            if sk_w_lo - q_w > cur_reach + eps_t:
+                break
+            if sk_hmax <= h_above_cut or sk_w_hi <= q_w + eps_t:
                 continue
-            iv = _ray_intersect_ccw_poly2(q_p, u_out, p2, eps_edge, eps_t)
+            if q_s < sk_s_lo - eps_t or q_s > sk_s_hi + eps_t:
+                continue
+            if sk_hmin > h_above_cut:
+                if not sk_area_ok:
+                    continue
+                iv = _ray_tri_sw_interval(q_s, q_w, s0k, w0k, s1k, w1k, s2k, w2k, eps_edge, eps_t)
+            else:
+                clipped = _clip_tri3_above_h(sv0, sv1, sv2, h_above_cut)
+                if len(clipped) < 3:
+                    continue
+                p2 = _ensure_ccw_poly2([(c[0], c[1]) for c in clipped])
+                if _poly_area_2d(p2) <= area_eps:
+                    continue
+                iv = _ray_intersect_ccw_poly2(q_p, u_out, p2, eps_edge, eps_t)
             if iv is not None:
                 sup_intervals.append(iv)
+                if iv[1] > cur_reach:
+                    cur_reach = iv[1]
 
         t_overhang = _merge_intervals_from_zero(sup_intervals, merge_tol=eps_t)
-        if t_overhang <= eps_t:
+        if t_overhang <= eps_t or t_overhang <= cur_max:
             return 0.0
 
         # Verify guide's lateral flange actually flanks this undercut at height h_p along +u_out
         # AND guide 2D footprint continuously bridges the crest exit [t_overhang, t_guide]
         # (never jumping across empty tongue/palate space to an unrelated arch side).
-        ray_guide_cands = guide_grid.query_ray(q_p, u_out, max_ray_t)
-        if not ray_guide_cands:
-            return 0.0
-
         min_t_guide: Optional[float] = None
         guide_2d_intervals: List[Tuple[float, float]] = []
-        for gi in ray_guide_cands:
-            gp2 = guide_poly_2d[gi]
-            if gp2 is not None:
-                giv = _ray_intersect_ccw_poly2(q_p, u_out, gp2, eps_edge, eps_t)
+        for (
+            _gi,
+            gi_s_lo,
+            gi_s_hi,
+            gi_w_hi,
+            gh_min_i,
+            gh_max_i,
+            g_area_ok,
+            gs0,
+            gw0,
+            gs1,
+            gw1,
+            gs2,
+            gw2,
+            gv0,
+            gv1,
+            gv2,
+        ) in strip_guide:
+            if q_s < gi_s_lo - eps_t or q_s > gi_s_hi + eps_t or gi_w_hi < q_w - eps_t:
+                continue
+            if g_area_ok:
+                giv = _ray_tri_sw_interval(q_s, q_w, gs0, gw0, gs1, gw1, gs2, gw2, eps_edge, eps_t)
                 if giv is not None:
                     guide_2d_intervals.append(giv)
-            if float(g_hmin[gi]) - 4.0 * eps_h <= h_p <= float(g_hmax[gi]) + 4.0 * eps_h:
-                h_slice = min(max(h_p, float(g_hmin[gi])), float(g_hmax[gi]))
-                spts = _slice_tri_at_height(
-                    (float(g_v0[gi, 0]), float(g_v0[gi, 1]), float(g_v0[gi, 2])),
-                    (float(g_v1[gi, 0]), float(g_v1[gi, 1]), float(g_v1[gi, 2])),
-                    (float(g_v2[gi, 0]), float(g_v2[gi, 1]), float(g_v2[gi, 2])),
-                    h_slice,
-                    4.0 * eps_h,
-                    dup_tol,
-                )
+            if gh_min_i - 4.0 * eps_h <= h_p <= gh_max_i + 4.0 * eps_h:
+                h_slice = min(max(h_p, gh_min_i), gh_max_i)
+                spts = _slice_tri_at_height(gv0, gv1, gv2, h_slice, 4.0 * eps_h, dup_tol)
                 hit_t: Optional[float] = None
                 if len(spts) == 1:
                     hit_t = _ray_intersect_segment2(q_p, u_out, spts[0], spts[0], eps_t)
@@ -1934,14 +2580,16 @@ def _compute_max_flange_undercut_depth_mm(
         return 0.0
 
     max_undercut = 0.0
-    g_all_umin = float(g_umin.min())
-    g_all_umax = float(g_umax.max())
-    g_all_vmin = float(g_vmin.min())
-    g_all_vmax = float(g_vmax.max())
+    lat_local_l = lat_local.tolist()
+    lat_ub_l = lat_ub.tolist()
 
-    for loc_idx in lat_local:
-        si = int(active_sup_idx[int(loc_idx)])
-        nh_len = float(nh_horiz[int(loc_idx)])
+    for idx_lat in range(len(lat_local_l)):
+        # Lossless branch-and-bound termination: lat_ub is sorted descending.
+        if lat_ub_l[idx_lat] <= max(eps_t, max_undercut):
+            break
+        loc_idx = lat_local_l[idx_lat]
+        si = int(active_sup_idx[loc_idx])
+        nh_len = float(nh_horiz[loc_idx])
         u_out = (float(ns_local[si, 0]) / nh_len, float(ns_local[si, 1]) / nh_len)
         u_perp = (-u_out[1], u_out[0])
         src_is_reentrant = float(ns_local[si, 2]) < -_NORMAL_AXIS_EPS
@@ -1964,7 +2612,9 @@ def _compute_max_flange_undercut_depth_mm(
         g_proj_max = (g_all_umax if u_out[0] >= 0.0 else g_all_umin) * u_out[0] + (
             g_all_vmax if u_out[1] >= 0.0 else g_all_vmin
         ) * u_out[1]
-        c_proj_min = min(c[0] * u_out[0] + c[1] * u_out[1] for c in clipped)
+        c_projs = [c[0] * u_out[0] + c[1] * u_out[1] for c in clipped]
+        c_proj_min = min(c_projs)
+        c_proj_max = max(c_projs)
         if g_proj_max < c_proj_min - eps_t:
             continue
         g_perp_lo = (g_all_umin if u_perp[0] >= 0.0 else g_all_umax) * u_perp[0] + (
@@ -1973,8 +2623,9 @@ def _compute_max_flange_undercut_depth_mm(
         g_perp_hi = (g_all_umax if u_perp[0] >= 0.0 else g_all_umin) * u_perp[0] + (
             g_all_vmax if u_perp[1] >= 0.0 else g_all_vmin
         ) * u_perp[1]
-        c_perp_lo = min(c[0] * u_perp[0] + c[1] * u_perp[1] for c in clipped)
-        c_perp_hi = max(c[0] * u_perp[0] + c[1] * u_perp[1] for c in clipped)
+        c_perps = [c[0] * u_perp[0] + c[1] * u_perp[1] for c in clipped]
+        c_perp_lo = min(c_perps)
+        c_perp_hi = max(c_perps)
         if g_perp_hi < c_perp_lo - eps_t or g_perp_lo > c_perp_hi + eps_t:
             continue
 
@@ -2016,90 +2667,274 @@ def _compute_max_flange_undercut_depth_mm(
             )
 
         p0_sh = _ensure_ccw_poly2([(c[0] * u_perp[0] + c[1] * u_perp[1], c[2]) for c in clipped])
-
-        cand_pts: List[Tuple[_Pt2, float]] = [((c[0], c[1]), c[2]) for c in clipped]
         tri_hmin = min(c[2] for c in clipped)
         tri_hmax = max(c[2] for c in clipped)
+        bound_sh_tol = 4.0 * eps_h
 
-        c_umin = min(c[0] for c in clipped)
-        c_umax = max(c[0] for c in clipped)
-        c_vmin = min(c[1] for c in clipped)
-        c_vmax = max(c[1] for c in clipped)
-        swath_umin = min(c_umin, g_all_umin) if u_out[0] < 0.0 else c_umin
-        swath_umax = max(c_umax, g_all_umax) if u_out[0] > 0.0 else c_umax
-        swath_vmin = min(c_vmin, g_all_vmin) if u_out[1] < 0.0 else c_vmin
-        swath_vmax = max(c_vmax, g_all_vmax) if u_out[1] > 0.0 else c_vmax
+        # Exact support forward-strip query bounded strictly by the support mesh extent (never g_all_*):
+        # guarantees SE(3)-invariant overhanging cusp detection even when the guide hugs inside the undercut.
+        ov_sup = sup_grid.query_forward_strip(
+            u_out,
+            u_perp,
+            c_proj_min - eps_t,
+            c_perp_lo - eps_t,
+            c_perp_hi + eps_t,
+        )
+        strip_sup: List[
+            Tuple[
+                int,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                bool,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                Tuple[float, float, float],
+                Tuple[float, float, float],
+                Tuple[float, float, float],
+            ]
+        ] = []
+        sup_ov_max_w = -math.inf
+        has_any_local_sup = src_is_reentrant
+        ox, oy = u_out
+        px, py = u_perp
+        for loc_k in ov_sup:
+            sk = int(active_sup_idx[loc_k])
+            sk_hmax = float(s_hmax[sk])
+            if sk_hmax <= tri_hmin + eps_h:
+                continue
+            sv0 = (float(s_v0[sk, 0]), float(s_v0[sk, 1]), float(s_v0[sk, 2]))
+            sv1 = (float(s_v1[sk, 0]), float(s_v1[sk, 1]), float(s_v1[sk, 2]))
+            sv2 = (float(s_v2[sk, 0]), float(s_v2[sk, 1]), float(s_v2[sk, 2]))
+            w0_k = sv0[0] * ox + sv0[1] * oy
+            w1_k = sv1[0] * ox + sv1[1] * oy
+            w2_k = sv2[0] * ox + sv2[1] * oy
+            sk_w_hi = max(w0_k, w1_k, w2_k)
+            if sk_w_hi <= c_proj_min + eps_t:
+                continue
+            s0_k = sv0[0] * px + sv0[1] * py
+            s1_k = sv1[0] * px + sv1[1] * py
+            s2_k = sv2[0] * px + sv2[1] * py
+            sk_s_lo = min(s0_k, s1_k, s2_k)
+            sk_s_hi = max(s0_k, s1_k, s2_k)
+            if sk_s_hi < c_perp_lo - eps_t or sk_s_lo > c_perp_hi + eps_t:
+                continue
+            sk_w_lo = min(w0_k, w1_k, w2_k)
+            if sk_w_hi > sup_ov_max_w:
+                sup_ov_max_w = sk_w_hi
+            if not has_any_local_sup and sk != si and sk_w_lo <= c_proj_max + cover_tol:
+                has_any_local_sup = True
+            strip_sup.append(
+                (
+                    sk,
+                    sk_s_lo,
+                    sk_s_hi,
+                    sk_w_lo,
+                    sk_w_hi,
+                    float(s_hmin[sk]),
+                    sk_hmax,
+                    bool(sup_has_area[sk]),
+                    s0_k,
+                    w0_k,
+                    s1_k,
+                    w1_k,
+                    s2_k,
+                    w2_k,
+                    sv0,
+                    sv1,
+                    sv2,
+                )
+            )
 
-        # Collect overhanging support vertices in forward swath for exact back-projection onto both
+        if not strip_sup or not has_any_local_sup or (sup_ov_max_w - c_proj_min) <= max(eps_t, max_undercut):
+            continue
+
+        # Sort strip_sup by sk_w_lo ascending and compute exact lossless connected-envelope reach_w:
+        # any triangle past a gap > eps_t from [c_proj_min, reach_w] can never connect to clipped!
+        strip_sup.sort(key=lambda item: item[3])
+        reach_w = c_proj_max
+        cut_ss = 0
+        for item_ss in strip_sup:
+            if item_ss[3] > reach_w + eps_t:
+                break
+            if item_ss[4] > reach_w:
+                reach_w = item_ss[4]
+            cut_ss += 1
+        if cut_ss == 0 or (reach_w - c_proj_min) <= max(eps_t, max_undercut):
+            continue
+        if cut_ss < len(strip_sup):
+            strip_sup = strip_sup[:cut_ss]
+
+        # Exact guide forward-strip query (independent of support swath; O(nx + ny + hits)).
+        near_g = guide_grid.query_forward_strip(
+            u_out,
+            u_perp,
+            c_proj_min - eps_t,
+            c_perp_lo - eps_t,
+            c_perp_hi + eps_t,
+        )
+        if not near_g:
+            continue
+        strip_guide: List[
+            Tuple[
+                int,
+                float,
+                float,
+                float,
+                float,
+                float,
+                bool,
+                float,
+                float,
+                float,
+                float,
+                float,
+                float,
+                Tuple[float, float, float],
+                Tuple[float, float, float],
+                Tuple[float, float, float],
+            ]
+        ] = []
+        has_flanking_guide = False
+        for gi in near_g:
+            gu0, gv0_c, gh0 = float(g_v0[gi, 0]), float(g_v0[gi, 1]), float(g_v0[gi, 2])
+            gu1, gv1_c, gh1 = float(g_v1[gi, 0]), float(g_v1[gi, 1]), float(g_v1[gi, 2])
+            gu2, gv2_c, gh2 = float(g_v2[gi, 0]), float(g_v2[gi, 1]), float(g_v2[gi, 2])
+            gw0 = gu0 * ox + gv0_c * oy
+            gw1 = gu1 * ox + gv1_c * oy
+            gw2 = gu2 * ox + gv2_c * oy
+            gw_max = max(gw0, gw1, gw2)
+            if gw_max < c_proj_min - eps_t:
+                continue
+            gs0 = gu0 * px + gv0_c * py
+            gs1 = gu1 * px + gv1_c * py
+            gs2 = gu2 * px + gv2_c * py
+            gi_s_lo = min(gs0, gs1, gs2)
+            gi_s_hi = max(gs0, gs1, gs2)
+            if gi_s_hi < c_perp_lo - eps_t or gi_s_lo > c_perp_hi + eps_t:
+                continue
+            gh_min_i = float(g_hmin[gi])
+            gh_max_i = float(g_hmax[gi])
+            if not has_flanking_guide and gh_max_i >= tri_hmin - bound_sh_tol and gh_min_i <= tri_hmax + bound_sh_tol:
+                has_flanking_guide = True
+            strip_guide.append(
+                (
+                    gi,
+                    gi_s_lo,
+                    gi_s_hi,
+                    gw_max,
+                    gh_min_i,
+                    gh_max_i,
+                    bool(guide_has_area[gi]),
+                    gs0,
+                    gw0,
+                    gs1,
+                    gw1,
+                    gs2,
+                    gw2,
+                    (gu0, gv0_c, gh0),
+                    (gu1, gv1_c, gh1),
+                    (gu2, gv2_c, gh2),
+                )
+            )
+        if not strip_guide or not has_flanking_guide:
+            continue
+
+        # Evaluate clipped triangle corners first: raises max_undercut immediately and skips all
+        # p_ig / spike generation if max_undercut already reaches the lossless upper bound for si!
+        for c_pt in clipped:
+            depth = _evaluate_undercut_at_point(
+                (c_pt[0], c_pt[1]),
+                c_pt[2],
+                u_out,
+                u_perp,
+                si,
+                src_is_reentrant,
+                strip_sup,
+                strip_guide,
+                max_undercut,
+            )
+            if depth > max_undercut:
+                max_undercut = depth
+        if (reach_w - c_proj_min) <= max(eps_t, max_undercut):
+            continue
+
+        cand_pts: List[Tuple[_Pt2, float]] = []
+
+        # Collect overhanging support vertices in the forward strip for exact back-projection onto both
         # clipped triangle edges AND guide-clipped (s, h) footprint polygons (zero between-vertex spike miss).
         ov_spike_sh: List[Tuple[float, float]] = []
-        ov_sup = sup_grid.query_aabb(
-            swath_umin - eps_t,
-            swath_vmin - eps_t,
-            swath_umax + eps_t,
-            swath_vmax + eps_t,
-        )
-        if ov_sup:
-            m_c = len(clipped)
-            neg_u = (-u_out[0], -u_out[1])
-            seen_vidx: set = set()
-            for loc_k in ov_sup:
-                sk = int(active_sup_idx[loc_k])
-                if sk == si or float(s_hmax[sk]) <= tri_hmin + eps_h:
+        m_c = len(clipped)
+        neg_u = (-ox, -oy)
+        seen_vidx: set = set()
+        for item_ss in strip_sup:
+            sk = item_ss[0]
+            if sk == si:
+                continue
+            for vi_k in (int(f_sup[sk, 0]), int(f_sup[sk, 1]), int(f_sup[sk, 2])):
+                if vi_k in seen_vidx:
                     continue
-                for vi_k in (int(f_sup[sk, 0]), int(f_sup[sk, 1]), int(f_sup[sk, 2])):
-                    if vi_k in seen_vidx:
+                seen_vidx.add(vi_k)
+                vh = float(vs_uvh[vi_k, 2])
+                if vh <= tri_hmin + eps_h:
+                    continue
+                qkx = float(vs_uvh[vi_k, 0])
+                qky = float(vs_uvh[vi_k, 1])
+                if qkx * ox + qky * oy <= c_proj_min + eps_t:
+                    continue
+                qk_perp = qkx * px + qky * py
+                if qk_perp < c_perp_lo - eps_t or qk_perp > c_perp_hi + eps_t:
+                    continue
+                ov_spike_sh.append((qk_perp, vh))
+                for ek in range(m_c):
+                    ca = clipped[ek]
+                    cb = clipped[(ek + 1) % m_c]
+                    sx = cb[0] - ca[0]
+                    sy = cb[1] - ca[1]
+                    denom = neg_u[0] * sy - neg_u[1] * sx
+                    slen = math.hypot(sx, sy)
+                    if slen <= 1e-15 or abs(denom) <= 1e-14 * slen:
                         continue
-                    seen_vidx.add(vi_k)
-                    vh = float(vs_uvh[vi_k, 2])
-                    if vh <= tri_hmin + eps_h:
-                        continue
-                    qkx = float(vs_uvh[vi_k, 0])
-                    qky = float(vs_uvh[vi_k, 1])
-                    if qkx * u_out[0] + qky * u_out[1] <= c_proj_min + eps_t:
-                        continue
-                    qk_perp = qkx * u_perp[0] + qky * u_perp[1]
-                    if qk_perp < c_perp_lo - eps_t or qk_perp > c_perp_hi + eps_t:
-                        continue
-                    ov_spike_sh.append((qk_perp, vh))
-                    for ek in range(m_c):
-                        ca = clipped[ek]
-                        cb = clipped[(ek + 1) % m_c]
-                        sx = cb[0] - ca[0]
-                        sy = cb[1] - ca[1]
-                        denom = neg_u[0] * sy - neg_u[1] * sx
-                        slen = math.hypot(sx, sy)
-                        if slen <= 1e-15 or abs(denom) <= 1e-14 * slen:
-                            continue
-                        rx = ca[0] - qkx
-                        ry = ca[1] - qky
-                        s_ray = (rx * sy - ry * sx) / denom
-                        u_seg = (rx * neg_u[1] - ry * neg_u[0]) / denom
-                        if s_ray > eps_t and 0.0 <= u_seg <= 1.0:
-                            hx = ca[0] + u_seg * sx
-                            hy = ca[1] + u_seg * sy
-                            hh = ca[2] + u_seg * (cb[2] - ca[2])
-                            if hh < vh - eps_h:
-                                cand_pts.append(((hx, hy), hh))
+                    rx = ca[0] - qkx
+                    ry = ca[1] - qky
+                    s_ray = (rx * sy - ry * sx) / denom
+                    u_seg = (rx * neg_u[1] - ry * neg_u[0]) / denom
+                    if s_ray > eps_t and 0.0 <= u_seg <= 1.0:
+                        hx = ca[0] + u_seg * sx
+                        hy = ca[1] + u_seg * sy
+                        hh = ca[2] + u_seg * (cb[2] - ca[2])
+                        if hh < vh - eps_h:
+                            cand_pts.append(((hx, hy), hh))
 
-        # Exact 2D (s, h) lateral footprint & height-range clipping against ALL guide triangles in
-        # the forward +u_out swath (zero 16-height truncation, zero single-ray midpoint miss,
-        # exact intersection when a shorter saddle guide ends strictly inside support edges).
+        # Exact 2D (s, h) lateral footprint & height-range clipping against ALL flanking guide triangles
+        # in the forward strip (zero 16-height truncation, zero between-vertex spike miss).
         if len(p0_sh) >= 3:
-            near_g = guide_grid.query_aabb(
-                swath_umin - eps_t,
-                swath_vmin - eps_t,
-                swath_umax + eps_t,
-                swath_vmax + eps_t,
-            )
             clip_sh_tol = 1e-12 * scale
-            bound_sh_tol = 4.0 * eps_h
-            for gi in near_g:
-                gh0 = float(g_v0[gi, 2])
-                gh1 = float(g_v1[gi, 2])
-                gh2 = float(g_v2[gi, 2])
-                gh_min_i = float(g_hmin[gi])
-                gh_max_i = float(g_hmax[gi])
+            for (
+                _gi,
+                _gsl,
+                _gsh,
+                _gwh,
+                gh_min_i,
+                gh_max_i,
+                _gaok,
+                gs0,
+                _gw0,
+                gs1,
+                _gw1,
+                gs2,
+                _gw2,
+                gv0,
+                gv1,
+                gv2,
+            ) in strip_guide:
                 if gh_max_i < tri_hmin - bound_sh_tol or gh_min_i > tri_hmax + bound_sh_tol:
                     continue
 
@@ -2113,24 +2948,7 @@ def _compute_max_flange_undercut_depth_mm(
                 def _emit_sh(sv_q: float, hv_q: float) -> Tuple[_Pt2, float]:
                     return _sh_to_uvh(sv_q, min(max(hv_q, h_band_lo), h_band_hi))
 
-                gu0, gv0_c = float(g_v0[gi, 0]), float(g_v0[gi, 1])
-                gu1, gv1_c = float(g_v1[gi, 0]), float(g_v1[gi, 1])
-                gu2, gv2_c = float(g_v2[gi, 0]), float(g_v2[gi, 1])
-                gw_max = max(
-                    gu0 * u_out[0] + gv0_c * u_out[1],
-                    gu1 * u_out[0] + gv1_c * u_out[1],
-                    gu2 * u_out[0] + gv2_c * u_out[1],
-                )
-                if gw_max < c_proj_min - eps_t:
-                    continue
-
-                gs0 = gu0 * u_perp[0] + gv0_c * u_perp[1]
-                gs1 = gu1 * u_perp[0] + gv1_c * u_perp[1]
-                gs2 = gu2 * u_perp[0] + gv2_c * u_perp[1]
-                if max(gs0, gs1, gs2) < c_perp_lo - eps_t or min(gs0, gs1, gs2) > c_perp_hi + eps_t:
-                    continue
-
-                tg_raw: _Poly2 = [(gs0, gh0), (gs1, gh1), (gs2, gh2)]
+                tg_raw: _Poly2 = [(gs0, gv0[2]), (gs1, gv1[2]), (gs2, gv2[2])]
                 tg_ccw = _ensure_ccw_poly2(tg_raw)
                 if len(tg_ccw) >= 3 and _poly_area_2d(tg_ccw) > area_eps:
                     p_ig = _intersect_convex_with_ccw_poly(p0_sh, tg_ccw, clip_sh_tol)
@@ -2141,15 +2959,22 @@ def _compute_max_flange_undercut_depth_mm(
                         sc = sum(pt[0] for pt in p_ig) / float(m_ig)
                         hc = sum(pt[1] for pt in p_ig) / float(m_ig)
                         cand_pts.append(_emit_sh(sc, hc))
-                        for k_ig in range(m_ig):
-                            sv, hv = p_ig[k_ig]
-                            sn, hn = p_ig[(k_ig + 1) % m_ig]
-                            sm = 0.5 * (sv + sn)
-                            hm = 0.5 * (hv + hn)
+                        lo_h_pt = p_ig[0]
+                        hi_h_pt = p_ig[0]
+                        for sv, hv in p_ig:
                             cand_pts.append(_emit_sh(sv, hv))
-                            cand_pts.append(_emit_sh(sm, hm))
-                            cand_pts.append(_emit_sh(sv + 1e-6 * (sc - sv), hv + 1e-6 * (hc - hv)))
-                            cand_pts.append(_emit_sh(sm + 1e-6 * (sc - sm), hm + 1e-6 * (hc - hm)))
+                            if hv < lo_h_pt[1]:
+                                lo_h_pt = (sv, hv)
+                            if hv > hi_h_pt[1]:
+                                hi_h_pt = (sv, hv)
+                        # Slight interior inset at lowest and highest corners handles exact boundary tangencies.
+                        cand_pts.append(
+                            _emit_sh(lo_h_pt[0] + 1e-6 * (sc - lo_h_pt[0]), lo_h_pt[1] + 1e-6 * (hc - lo_h_pt[1]))
+                        )
+                        if hi_h_pt != lo_h_pt:
+                            cand_pts.append(
+                                _emit_sh(hi_h_pt[0] + 1e-6 * (sc - hi_h_pt[0]), hi_h_pt[1] + 1e-6 * (hc - hi_h_pt[1]))
+                            )
                         if ov_spike_sh:
                             p_slo = min(pt[0] for pt in p_ig)
                             p_shi = max(pt[0] for pt in p_ig)
@@ -2170,10 +2995,9 @@ def _compute_max_flange_undercut_depth_mm(
                         if seg_clipped is None:
                             continue
                         pa, pb = seg_clipped
-                        pm = (0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]))
                         cand_pts.append(_emit_sh(pa[0], pa[1]))
                         cand_pts.append(_emit_sh(pb[0], pb[1]))
-                        cand_pts.append(_emit_sh(pm[0], pm[1]))
+                        cand_pts.append(_emit_sh(0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])))
                         if ov_spike_sh:
                             seg_slo = min(pa[0], pb[0])
                             seg_shi = max(pa[0], pb[0])
@@ -2188,18 +3012,70 @@ def _compute_max_flange_undercut_depth_mm(
                                     if h_seg < vh_k - eps_h:
                                         cand_pts.append(_emit_sh(min(max(sk_perp, seg_slo), seg_shi), h_seg))
 
+        # O(K) 3D spatial-grid deduplication (eliminates O(K^2) blow-up on dense dental IOS tooth walls).
         dedup_cands: List[Tuple[_Pt2, float]] = []
-        for q_p, h_p in cand_pts:
-            if all(
-                abs(q_p[0] - dq[0]) > dup_tol or abs(q_p[1] - dq[1]) > dup_tol or abs(h_p - dh) > eps_h
-                for dq, dh in dedup_cands
-            ):
-                dedup_cands.append((q_p, h_p))
+        if cand_pts:
+            cell_u = max(dup_tol, 1e-12)
+            cell_h = max(eps_h, 1e-12)
+            inv_cu = 1.0 / cell_u
+            inv_ch = 1.0 / cell_h
+            cand_buckets: Dict[Tuple[int, int, int], List[Tuple[_Pt2, float]]] = {}
+            for c_pt in clipped:
+                bx0 = int(math.floor(c_pt[0] * inv_cu))
+                by0 = int(math.floor(c_pt[1] * inv_cu))
+                bz0 = int(math.floor(c_pt[2] * inv_ch))
+                cand_buckets.setdefault((bx0, by0, bz0), []).append(((c_pt[0], c_pt[1]), c_pt[2]))
+            for q_p, h_p in cand_pts:
+                bx = int(math.floor(q_p[0] * inv_cu))
+                by = int(math.floor(q_p[1] * inv_cu))
+                bz = int(math.floor(h_p * inv_ch))
+                is_dup = False
+                for dx_b in (-1, 0, 1):
+                    for dy_b in (-1, 0, 1):
+                        for dz_b in (-1, 0, 1):
+                            b_pts = cand_buckets.get((bx + dx_b, by + dy_b, bz + dz_b))
+                            if b_pts is not None:
+                                for dq, dh in b_pts:
+                                    if (
+                                        abs(q_p[0] - dq[0]) <= dup_tol
+                                        and abs(q_p[1] - dq[1]) <= dup_tol
+                                        and abs(h_p - dh) <= eps_h
+                                    ):
+                                        is_dup = True
+                                        break
+                            if is_dup:
+                                break
+                        if is_dup:
+                            break
+                    if is_dup:
+                        break
+                if not is_dup:
+                    dedup_cands.append((q_p, h_p))
+                    key_b = (bx, by, bz)
+                    b_list = cand_buckets.get(key_b)
+                    if b_list is None:
+                        cand_buckets[key_b] = [(q_p, h_p)]
+                    else:
+                        b_list.append((q_p, h_p))
 
         for q_p, h_p in dedup_cands:
-            depth = _evaluate_undercut_at_point(q_p, h_p, u_out, si, src_is_reentrant)
+            if (reach_w - (q_p[0] * ox + q_p[1] * oy)) <= max(eps_t, max_undercut):
+                continue
+            depth = _evaluate_undercut_at_point(
+                q_p,
+                h_p,
+                u_out,
+                u_perp,
+                si,
+                src_is_reentrant,
+                strip_sup,
+                strip_guide,
+                max_undercut,
+            )
             if depth > max_undercut:
                 max_undercut = depth
+                if (reach_w - c_proj_min) <= max_undercut:
+                    break
 
     return 0.0 if max_undercut <= eps_t else float(max_undercut)
 

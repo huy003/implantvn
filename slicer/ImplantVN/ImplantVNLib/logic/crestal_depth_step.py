@@ -36,6 +36,7 @@ _MAX_SITES = 64
 _MAX_COORD_MM = 1.0e100
 _MAX_RADIUS_MM = 1.0e6
 _UNIT_TOL = 1e-6
+_MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC = 1e-4
 
 _ALLOWED_REASONS: FrozenSet[str] = frozenset(
     {
@@ -142,7 +143,10 @@ def _mirror_evaluate_reasons(
             reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
         elif soft_tissue_height < min_st_thr - _mirror_ulp_tol(min_st_thr):
             reasons.append("SUPRACRESTAL_TISSUE_INSUFFICIENT")
-    if perimeter_coverage_fraction <= 0.0 and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons:
+    if (
+        perimeter_coverage_fraction < _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC
+        and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons
+    ):
         reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
 
     if not reasons:
@@ -347,9 +351,11 @@ def _verify_and_serialize_site_qc(qc: Any, idx: int) -> Tuple[Dict[str, Any], Li
     else:
         min_d = _exact_float(raw_qc["min_subcrestal_depth_mm"], f"{prefix}.min_subcrestal_depth_mm")
         max_d = _exact_float(raw_qc["max_subcrestal_depth_mm"], f"{prefix}.max_subcrestal_depth_mm")
-        if cov == 0.0:
+        if cov < _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC:
             if raw_qc["mean_subcrestal_depth_mm"] is not None:
-                raise CrestalDepthStepError(f"{prefix}: mean_subcrestal_depth_mm must be None with zero arc coverage")
+                raise CrestalDepthStepError(
+                    f"{prefix}: mean_subcrestal_depth_mm must be None when arc coverage is below non-degenerate floor"
+                )
             mean_d = None
             if min_d > max_d:
                 raise CrestalDepthStepError(f"{prefix}: subcrestal depth order violation")

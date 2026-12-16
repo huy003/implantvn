@@ -75,6 +75,11 @@ _DEGEN_AREA_TOL = 1e-12
 _WELD_TOL = 1e-12
 _EPS_GEOM = 1e-12
 _TWO_PI = 2.0 * math.pi
+# Geometric non-degeneracy floor for circumferential arc coverage (1e-4 = 0.036 deg of 360 deg):
+# strictly above float64/float32 near-vertical wall roundoff (dy = 1e-9..1e-5 mm) so near-vertical
+# sheets never falsely PASS or flip PASS/UNKNOWN across SE(3) 1000 mm poses, while preserving any
+# genuine crestal bone facet (>= 0.1 deg).
+_MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC = 1e-4
 
 _INT_SCALAR_TYPES = frozenset(
     {
@@ -548,7 +553,10 @@ def _evaluate_clinical_reasons(
             thresholds.min_supracrestal_soft_tissue_mm
         ):
             reasons.append("SUPRACRESTAL_TISSUE_INSUFFICIENT")
-    if perimeter_coverage_fraction <= 0.0 and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons:
+    if (
+        perimeter_coverage_fraction < _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC
+        and "NO_CRESTAL_SURFACE_COVERAGE" not in reasons
+    ):
         reasons.append("NO_CRESTAL_SURFACE_COVERAGE")
 
     reasons_t = tuple(reasons)
@@ -685,10 +693,10 @@ class CrestalPlatformDepthQC:
 
         min_d = _strict_exact_float(self.min_subcrestal_depth_mm, "min_subcrestal_depth_mm")
         max_d = _strict_exact_float(self.max_subcrestal_depth_mm, "max_subcrestal_depth_mm")
-        if cov == 0.0:
+        if cov < _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC:
             if self.mean_subcrestal_depth_mm is not None:
                 raise CrestalDepthQCError(
-                    "mean_subcrestal_depth_mm must be None when perimeter_coverage_fraction == 0.0"
+                    "mean_subcrestal_depth_mm must be None when perimeter_coverage_fraction is below non-degenerate floor"
                 )
             if min_d > max_d:
                 raise CrestalDepthQCError("subcrestal depth metrics violate strict min <= max")
@@ -1554,7 +1562,7 @@ def _resolve_crest_upper_envelope(
 
     cov_frac = min(1.0, max(0.0, env_total_arc / _TWO_PI))
     mean_h: Optional[float]
-    if env_total_arc > 0.0 and cov_frac > 0.0:
+    if env_total_arc > 0.0 and cov_frac >= _MIN_NONDEGEN_PERIMETER_COVERAGE_FRAC:
         mean_val = env_total_h_int / env_total_arc
         if mean_val < global_h_min:
             mean_val = global_h_min
