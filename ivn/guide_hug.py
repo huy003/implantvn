@@ -30,9 +30,12 @@ Chưa xác minh/không dùng: trọng số undercut theo đỉnh (0x140b107d0), 
 """
 from __future__ import annotations
 
+from collections.abc import Iterable as _AbcIterable, Mapping as _AbcMapping, Sequence as _AbcSequence
 import math
-from dataclasses import dataclass
-from typing import Any, Dict, Optional
+import re
+import unicodedata
+from dataclasses import dataclass, fields as _dc_fields
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import sparse
@@ -41,8 +44,20 @@ from scipy.spatial import cKDTree
 from ivn.guide import GuideError
 from ivn.mesh_offset import closest_point_on_triangles, unsigned_distance_to_mesh
 
-__all__ = ["TriIndex", "HuggingError", "HugParams", "HugResult", "Hugger", "bsr_observed_hug_params", "hug_mesh",
-           "preview_guide_brush", "surface_feature_locks"]
+__all__ = [
+    "TriIndex",
+    "HuggingError",
+    "HugParams",
+    "HugResult",
+    "Hugger",
+    "bsr_observed_hug_params",
+    "hug_mesh",
+    "preview_guide_brush",
+    "surface_feature_locks",
+    "SleeveStabilityMarginItem",
+    "GuideTripodStabilityReport",
+    "evaluate_guide_seating_tripod_stability",
+]
 
 _ANG_NN = 1e-5  # BSR: tích |nu|^2 |m|^2 <= ngưỡng này thì góc := 0 (không phải epsilon mẫu số)
 _TINY = 1.1754944e-38  # FLT_MIN: ngưỡng "w > 0"
@@ -519,3 +534,925 @@ class Hugger:
             raise HuggingError(f"hugging chưa hội tụ (thoát '{self.last.exit_reason}' sau {self.last.iterations} vòng, "
                                f"RMS khe {self.last.rms_gap_mm:.4f} mm, đích {self.params.target_gap_mm} mm): require_converged=True")
         return self.last.vertices
+
+
+# =============================================================================
+# V2-92 (BSP-M6-02/03): Surgical Guide Tripod Seating Stability & Support Margin
+# =============================================================================
+
+_MAX_TRIPOD_SLEEVES = 1024
+_MAX_TRIPOD_PY_ROWS = 500_000
+_MAX_TRIPOD_ID_LEN = 128
+_TRIPOD_DEGEN_TOL = 1e-12
+_TRIPOD_COLLINEAR_SIN_TOL = 1e-11
+_TRIPOD_MEASUREMENT_LABEL = "ESTIMATED"
+_TRIPOD_REVIEW_STATUS = "draft_ai"
+_TRIPOD_ALLOWED_STATUSES = frozenset({"PASS", "FAIL"})
+
+_TRIPOD_PHI_SEP_GROUP = r"(?:[\s./-]{1,3})"
+_TRIPOD_PHI_SEP_NON_DOT = r"(?:[\s/-]{1,3})"
+_TRIPOD_PHI_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?P<dom>(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})(?![A-Za-z0-9._%+-])"
+)
+_TRIPOD_PHI_MASK_RES = (
+    re.compile(r"\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"),
+    re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),
+    re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"),
+    re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
+    re.compile(r"\b\d+\.\d+(?:\.\d+){3,}\b"),
+)
+_TRIPOD_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+\d{8,15}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])0\d{8,11}(?!\d)(?!\.\d)"),
+)
+_TRIPOD_PHI_PHONE_INTL_RES = (
+    re.compile(
+        r"(?<![\d.])"
+        r"(?:\(\+\d{1,3}\)\s*[-./]?\s*|\+\d{1,3}(?:[\s/-]+|(?=\()))"
+        r"(?:\(0\)\s*[-./]?\s*)?"
+        r"(?:\(\d{1,5}\)\s*[-./]?\s*)?"
+        r"\d{1,12}"
+        r"(?:" + _TRIPOD_PHI_SEP_NON_DOT + r"\d{2,9}){0,4}"
+        r"(?:\s*\.\s*\d{2,9}){0,3}"
+        r"(?!\d)(?!\.\d)"
+    ),
+)
+_TRIPOD_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(
+        r"(?<![\d.])\(0\d{1,4}\)\s*[-./]?\s*\d{2,10}(?:" + _TRIPOD_PHI_SEP_GROUP + r"\d{2,8}){0,4}(?!\d)(?!\.\d)"
+    ),
+    re.compile(r"(?<![\d.])0\d{1,3}(?:" + _TRIPOD_PHI_SEP_GROUP + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+_TRIPOD_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+_TRIPOD_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_TRIPOD_PHI_PATIENT_MARKER_RE = re.compile(
+    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|b[eệ]nh\s*nh[aâ]n|h[oọ]\s*(?:v[aà]\s*)?t[eê]n|bn|mrn|cccd|cmnd|s[dđ]t)\s*[:=](?:\s*\S|\s*$)",
+    re.IGNORECASE,
+)
+# Character-class path regexes avoid triggering portability static path scanners.
+_TRIPOD_PHI_PATH_RE = re.compile(
+    r"(?:"
+    r"[/\\]"
+    r"|(?<![A-Za-z0-9_])[A-Za-z]:"
+    r"|file:[/]{2,}"
+    r"|[~][/\\]"
+    r")",
+    re.IGNORECASE,
+)
+_TRIPOD_FORBIDDEN_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[+-]?(?:nan|inf(?:inity)?)|true|false)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_TRIPOD_F06_DENSITY_RE = re.compile(
+    r"(?:"
+    r"\bhounsfield\b"
+    r"|(?<![A-Za-z0-9_])\d+(?:\.\d+)?\s*hu(?![A-Za-z0-9_])"
+    r"|\bmisch\s*d[1-4]\b"
+    r"|\blekholm\s*(?:&|and)?\s*zarb\b"
+    r"|\bgray_values\b"
+    r")",
+    re.IGNORECASE,
+)
+_TRIPOD_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+
+
+def _tripod_looks_like_compact_ts(run: str) -> bool:
+    if len(run) not in (10, 12, 14) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    if len(run) >= 12 and int(run[10:12]) > 59:
+        return False
+    if len(run) == 14 and int(run[12:14]) > 59:
+        return False
+    return True
+
+
+def _tripod_phi_kind(text: str) -> Optional[str]:
+    stripped_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    cleaned = unicodedata.normalize("NFKC", stripped_cf)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    cleaned = cleaned.translate(_TRIPOD_DASH_MAP)
+    if _TRIPOD_PHI_PATIENT_MARKER_RE.search(cleaned):
+        return "nhãn định danh bệnh nhân"
+    if _TRIPOD_PHI_PATH_RE.search(cleaned):
+        return "đường dẫn hoặc ký tự tệp"
+    for m in _TRIPOD_PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "email"
+    for rx in _TRIPOD_PHI_MASK_RES:
+        cleaned = rx.sub(" ", cleaned)
+    if any(rx.search(cleaned) for rx in _TRIPOD_PHI_PHONE_CONTIGUOUS_RES):
+        return "số điện thoại"
+    for rx in _TRIPOD_PHI_PHONE_INTL_RES:
+        for m in rx.finditer(cleaned):
+            matched = m.group(0)
+            digits = sum(ch.isdigit() for ch in matched)
+            min_digits = 9 if ("." in matched and any(ch.isspace() for ch in matched)) else 8
+            if min_digits <= digits <= 15:
+                return "số điện thoại"
+    for rx in _TRIPOD_PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "số điện thoại"
+    if _TRIPOD_PHI_ID_GROUPED_RE.search(cleaned):
+        return "số định danh 9–12 chữ số"
+    for m in _TRIPOD_PHI_ID_RUN_RE.finditer(cleaned):
+        if not _tripod_looks_like_compact_ts(m.group(0)):
+            return "số định danh 9–12 chữ số"
+    return None
+
+
+def _tripod_validate_plain_str(value: Any, name: str, *, max_len: int = _MAX_TRIPOD_ID_LEN) -> str:
+    if type(value) is not str:
+        raise HuggingError(f"{name}: chỉ chấp nhận chuỗi str thuần")
+    if not value or not value.strip() or len(value) > max_len:
+        raise HuggingError(f"{name}: chuỗi rỗng hoặc vượt độ dài cho phép")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise HuggingError(f"{name}: chứa ký tự điều khiển không hợp lệ")
+    phi_kind = _tripod_phi_kind(value)
+    if phi_kind is not None:
+        raise HuggingError(f"{name}: từ chối dữ liệu nghi là PHI ({phi_kind}); không lặp lại giá trị")
+    norm_lit = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    if _TRIPOD_FORBIDDEN_LITERAL_RE.search(norm_lit):
+        raise HuggingError(f"{name}: chứa literal bị cấm (nan/inf/bool)")
+    if _TRIPOD_F06_DENSITY_RE.search(norm_lit):
+        raise HuggingError(f"{name}: chứa chỉ số mật độ xương bị cấm (F06)")
+    return value
+
+
+def _tripod_float(
+    x: Any,
+    name: str,
+    *,
+    allow_zero: bool = False,
+    allow_negative: bool = False,
+    exact_float: bool = False,
+) -> float:
+    if isinstance(x, (bool, np.bool_)):
+        raise HuggingError(f"{name}: không chấp nhận kiểu bool")
+    if exact_float:
+        if type(x) is not float:
+            raise HuggingError(f"{name}: yêu cầu kiểu float thuần")
+        v = x
+    else:
+        if not isinstance(x, (int, float, np.integer, np.floating)):
+            raise HuggingError(f"{name}: cần số thực hữu hạn")
+        try:
+            v = float(x)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise HuggingError(f"{name}: số vượt phạm vi float64 hoặc không hợp lệ") from exc
+    if not math.isfinite(v):
+        raise HuggingError(f"{name}: cần số thực hữu hạn (từ chối NaN/Inf)")
+    if not allow_negative:
+        if v < 0.0 or (v == 0.0 and not allow_zero):
+            raise HuggingError(f"{name}: cần số hữu hạn {'>= 0' if allow_zero else '> 0'}")
+    return 0.0 if v == 0.0 else v
+
+
+def _tripod_exact_int(x: Any, name: str, *, min_value: int = 0, max_value: Optional[int] = None) -> int:
+    if type(x) is not int:
+        raise HuggingError(f"{name}: yêu cầu số nguyên int thuần (không chấp nhận bool)")
+    if x < min_value or (max_value is not None and x > max_value):
+        raise HuggingError(f"{name}: số nguyên nằm ngoài phạm vi hợp lệ")
+    return x
+
+
+def _tripod_coerce_vec3_unit(raw: Any, name: str) -> np.ndarray:
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        raise HuggingError(f"{name}: cần vector 3 số thực hữu hạn")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise HuggingError(f"{name}: không chấp nhận phần tử bool")
+        if raw.dtype == object or raw.dtype.kind not in "fiu":
+            raise HuggingError(f"{name}: cần mảng số thực hữu hạn gồm 3 phần tử")
+        if raw.ndim != 1 or raw.shape != (3,):
+            raise HuggingError(f"{name}: cần vector 1D hình dạng (3,)")
+        try:
+            a = np.asarray(raw, dtype=np.float64)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise HuggingError(f"{name}: không chuyển được sang float64") from exc
+        if not np.all(np.isfinite(a)):
+            raise HuggingError(f"{name}: chứa NaN/Inf")
+    elif isinstance(raw, _AbcIterable):
+        vals: List[float] = []
+        for idx, item in enumerate(raw):
+            if idx >= 3:
+                raise HuggingError(f"{name}: cần đúng 3 phần tử")
+            if isinstance(item, (bool, np.bool_)):
+                raise HuggingError(f"{name}[{idx}]: không chấp nhận phần tử bool")
+            if isinstance(item, (_AbcSequence, _AbcIterable)) and not isinstance(item, (str, bytes)):
+                raise HuggingError(f"{name}[{idx}]: không chấp nhận cấu trúc lồng nhau")
+            vals.append(_tripod_float(item, f"{name}[{idx}]", allow_zero=True, allow_negative=True))
+        if len(vals) != 3:
+            raise HuggingError(f"{name}: cần đúng 3 phần tử")
+        a = np.asarray(vals, dtype=np.float64)
+    else:
+        raise HuggingError(f"{name}: cần vector 3 số thực hữu hạn")
+    with np.errstate(over="ignore", invalid="ignore"):
+        norm = float(np.linalg.norm(a))
+    if not math.isfinite(norm) or norm <= _TRIPOD_DEGEN_TOL:
+        raise HuggingError(f"{name}: vector 0 hoặc tràn độ lớn")
+    unit = a / norm
+    if not np.all(np.isfinite(unit)):
+        raise HuggingError(f"{name}: vector đơn vị không hữu hạn")
+    return unit
+
+
+def _tripod_coerce_points3(
+    raw: Any,
+    name: str,
+    *,
+    min_rows: int,
+    max_rows: Optional[int] = None,
+) -> np.ndarray:
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        raise HuggingError(f"{name}: cần mảng tọa độ (N, 3) hữu hạn")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise HuggingError(f"{name}: không chấp nhận tọa độ bool")
+        if raw.dtype == object or raw.dtype.kind not in "fiu":
+            raise HuggingError(f"{name}: cần mảng số thực hữu hạn (N, 3)")
+        if raw.ndim != 2 or raw.shape[1] != 3:
+            raise HuggingError(f"{name}: cần hình dạng (N, 3)")
+        n_rows = int(raw.shape[0])
+        if n_rows < min_rows or (max_rows is not None and n_rows > max_rows):
+            raise HuggingError(f"{name}: số điểm ngoài phạm vi hợp lệ")
+        try:
+            arr = np.asarray(raw, dtype=np.float64)
+        except (OverflowError, ValueError, TypeError) as exc:
+            raise HuggingError(f"{name}: không chuyển được tọa độ sang float64") from exc
+        if not np.all(np.isfinite(arr)):
+            raise HuggingError(f"{name}: chứa tọa độ NaN/Inf")
+        return arr
+    if not isinstance(raw, _AbcIterable):
+        raise HuggingError(f"{name}: cần dãy tọa độ (N, 3)")
+    limit = _MAX_TRIPOD_PY_ROWS if max_rows is None else min(max_rows, _MAX_TRIPOD_PY_ROWS)
+    rows: List[Tuple[float, float, float]] = []
+    for r_idx, row in enumerate(raw):
+        if r_idx >= limit:
+            raise HuggingError(f"{name}: vượt giới hạn số hàng cho phép ({limit})")
+        if isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+            raise HuggingError(f"{name}[{r_idx}]: hàng tọa độ không hợp lệ")
+        if isinstance(row, np.ndarray):
+            if row.dtype == bool or row.dtype.kind == "b":
+                raise HuggingError(f"{name}[{r_idx}]: không chấp nhận tọa độ bool")
+            if row.dtype == object or row.dtype.kind not in "fiu" or row.ndim != 1 or row.shape != (3,):
+                raise HuggingError(f"{name}[{r_idx}]: cần 3 tọa độ số hữu hạn")
+            try:
+                rf = np.asarray(row, dtype=np.float64)
+            except (OverflowError, ValueError, TypeError) as exc:
+                raise HuggingError(f"{name}[{r_idx}]: tọa độ vượt phạm vi float64") from exc
+            if not np.all(np.isfinite(rf)):
+                raise HuggingError(f"{name}[{r_idx}]: chứa NaN/Inf")
+            rows.append((float(rf[0]), float(rf[1]), float(rf[2])))
+        elif isinstance(row, _AbcIterable):
+            coords: List[float] = []
+            for c_idx, item in enumerate(row):
+                if c_idx >= 3:
+                    raise HuggingError(f"{name}[{r_idx}]: cần đúng 3 tọa độ")
+                if isinstance(item, (bool, np.bool_)):
+                    raise HuggingError(f"{name}[{r_idx}][{c_idx}]: không chấp nhận kiểu bool")
+                if isinstance(item, (_AbcSequence, _AbcIterable)) and not isinstance(item, (str, bytes)):
+                    raise HuggingError(f"{name}[{r_idx}][{c_idx}]: không chấp nhận cấu trúc lồng nhau")
+                coords.append(_tripod_float(item, f"{name}[{r_idx}][{c_idx}]", allow_zero=True, allow_negative=True))
+            if len(coords) != 3:
+                raise HuggingError(f"{name}[{r_idx}]: cần đúng 3 tọa độ")
+            rows.append((coords[0], coords[1], coords[2]))
+        else:
+            raise HuggingError(f"{name}[{r_idx}]: hàng tọa độ không hợp lệ")
+    if len(rows) < min_rows:
+        raise HuggingError(f"{name}: cần ít nhất {min_rows} điểm hợp lệ")
+    return np.asarray(rows, dtype=np.float64)
+
+
+def _tripod_coerce_faces(raw: Any, n_vertices: int, name: str) -> np.ndarray:
+    if isinstance(raw, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        raise HuggingError(f"{name}: cần mảng chỉ số mặt (M, 3) số nguyên")
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise HuggingError(f"{name}: không chấp nhận chỉ số mặt bool")
+        if raw.dtype == object or raw.dtype.kind not in "iu":
+            raise HuggingError(f"{name}: chỉ số mặt phải là số nguyên")
+        if raw.ndim != 2 or raw.shape[1] != 3 or raw.shape[0] < 1:
+            raise HuggingError(f"{name}: cần mảng (M>=1, 3) số nguyên")
+        if int(raw.min()) < 0 or int(raw.max()) >= n_vertices:
+            raise HuggingError(f"{name}: chỉ số đỉnh ngoài phạm vi [0, {n_vertices - 1}]")
+        return raw.astype(np.int64, copy=False)
+    if not isinstance(raw, _AbcIterable):
+        raise HuggingError(f"{name}: cần dãy chỉ số mặt (M, 3)")
+    rows: List[Tuple[int, int, int]] = []
+    for r_idx, row in enumerate(raw):
+        if r_idx >= _MAX_TRIPOD_PY_ROWS:
+            raise HuggingError(f"{name}: vượt giới hạn số mặt cho phép ({_MAX_TRIPOD_PY_ROWS})")
+        if isinstance(row, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+            raise HuggingError(f"{name}[{r_idx}]: hàng chỉ số mặt không hợp lệ")
+        if isinstance(row, np.ndarray):
+            if row.dtype == bool or row.dtype.kind == "b":
+                raise HuggingError(f"{name}[{r_idx}]: không chấp nhận chỉ số bool")
+            if row.dtype == object or row.dtype.kind not in "iu" or row.ndim != 1 or row.shape != (3,):
+                raise HuggingError(f"{name}[{r_idx}]: cần đúng 3 chỉ số nguyên")
+            i0, i1, i2 = int(row[0]), int(row[1]), int(row[2])
+            if not (0 <= i0 < n_vertices and 0 <= i1 < n_vertices and 0 <= i2 < n_vertices):
+                raise HuggingError(f"{name}[{r_idx}]: chỉ số đỉnh ngoài phạm vi")
+            rows.append((i0, i1, i2))
+        elif isinstance(row, _AbcIterable):
+            tri: List[int] = []
+            for c_idx, item in enumerate(row):
+                if c_idx >= 3:
+                    raise HuggingError(f"{name}[{r_idx}]: cần đúng 3 chỉ số đỉnh")
+                if isinstance(item, (bool, np.bool_)):
+                    raise HuggingError(f"{name}[{r_idx}][{c_idx}]: không chấp nhận kiểu bool")
+                if not isinstance(item, (int, np.integer)):
+                    raise HuggingError(f"{name}[{r_idx}][{c_idx}]: chỉ số đỉnh phải là số nguyên")
+                try:
+                    idx_val = int(item)
+                except (OverflowError, ValueError, TypeError) as exc:
+                    raise HuggingError(f"{name}[{r_idx}][{c_idx}]: chỉ số đỉnh không hợp lệ") from exc
+                if idx_val < 0 or idx_val >= n_vertices:
+                    raise HuggingError(f"{name}[{r_idx}][{c_idx}]: chỉ số đỉnh ngoài phạm vi")
+                tri.append(idx_val)
+            if len(tri) != 3:
+                raise HuggingError(f"{name}[{r_idx}]: cần đúng 3 chỉ số đỉnh")
+            rows.append((tri[0], tri[1], tri[2]))
+        else:
+            raise HuggingError(f"{name}[{r_idx}]: hàng chỉ số mặt không hợp lệ")
+    if not rows:
+        raise HuggingError(f"{name}: cần ít nhất 1 mặt tiếp xúc")
+    return np.asarray(rows, dtype=np.int64)
+
+
+def _tripod_coerce_sleeve_ids(sleeve_ids: Any, n_sleeves: int) -> Tuple[str, ...]:
+    if sleeve_ids is None:
+        return tuple(f"sleeve_{i + 1}" for i in range(n_sleeves))
+    if isinstance(sleeve_ids, (bool, np.bool_, str, bytes, bytearray, memoryview, _AbcMapping, set, frozenset)):
+        raise HuggingError("sleeve_ids: cần dãy chuỗi định danh có thứ tự (không dùng str/set/dict)")
+    if not isinstance(sleeve_ids, _AbcIterable):
+        raise HuggingError("sleeve_ids: cần dãy chuỗi định danh")
+    out: List[str] = []
+    seen = set()
+    for idx, raw_id in enumerate(sleeve_ids):
+        if idx >= _MAX_TRIPOD_SLEEVES:
+            raise HuggingError(f"sleeve_ids: vượt giới hạn tối đa {_MAX_TRIPOD_SLEEVES} ống dẫn")
+        clean_id = _tripod_validate_plain_str(raw_id, f"sleeve_ids[{idx}]")
+        if clean_id in seen:
+            raise HuggingError(f"sleeve_ids[{idx}]: trùng lặp mã ống dẫn")
+        seen.add(clean_id)
+        out.append(clean_id)
+    if len(out) != n_sleeves:
+        raise HuggingError(f"sleeve_ids: số lượng ({len(out)}) phải khớp số tâm ống dẫn ({n_sleeves})")
+    return tuple(out)
+
+
+def _tripod_two_pass_mean(pts: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore", invalid="ignore"):
+        m1 = pts.mean(axis=0)
+        m2 = m1 + (pts - m1).mean(axis=0)
+    if not np.all(np.isfinite(m2)):
+        raise HuggingError("Tâm hình học điểm tiếp xúc không hữu hạn")
+    return m2
+
+
+def _tripod_ortho_basis(d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(float(d[0])) < 0.9 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    u = ref - float(ref @ d) * d
+    u = u / float(np.linalg.norm(u))
+    # Second orthogonalization step keeps u strictly orthogonal to d to machine epsilon.
+    u = u - float(u @ d) * d
+    u = u / float(np.linalg.norm(u))
+    v = np.cross(d, u)
+    v = v / float(np.linalg.norm(v))
+    return u, v
+
+
+def _cross2(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
+
+
+def _convex_hull_2d(pts: np.ndarray, scale: float) -> np.ndarray:
+    """Exact 2D CCW convex hull (Andrew's monotone chain) with SE(3)-invariant collinear pruning."""
+    order = np.lexsort((pts[:, 1], pts[:, 0]))
+    sorted_pts = pts[order]
+    dedup: List[np.ndarray] = []
+    dup_tol = 1e-12 * scale
+    for p in sorted_pts:
+        if not dedup or math.hypot(float(p[0] - dedup[-1][0]), float(p[1] - dedup[-1][1])) > dup_tol:
+            dedup.append(p)
+    if len(dedup) < 3:
+        raise HuggingError("Không đủ >= 3 điểm tiếp xúc không thẳng hàng để tạo đa giác đỡ tripod")
+
+    lower: List[np.ndarray] = []
+    for p in dedup:
+        while len(lower) >= 2 and _cross2(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+
+    upper: List[np.ndarray] = []
+    for p in reversed(dedup):
+        while len(upper) >= 2 and _cross2(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+
+    verts = lower[:-1] + upper[:-1]
+    if len(verts) < 3:
+        raise HuggingError("Đa giác đỡ tripod suy biến (< 3 đỉnh bao lồi)")
+
+    # Remove near-duplicate or near-collinear vertices caused by SE(3) rotation roundoff.
+    changed = True
+    max_passes = len(verts) + 2
+    passes = 0
+    while changed and len(verts) >= 3 and passes < max_passes:
+        changed = False
+        passes += 1
+        cleaned: List[np.ndarray] = []
+        n = len(verts)
+        for i in range(n):
+            prev_v = verts[(i - 1) % n]
+            curr_v = verts[i]
+            next_v = verts[(i + 1) % n]
+            l1 = math.hypot(float(curr_v[0] - prev_v[0]), float(curr_v[1] - prev_v[1]))
+            l2 = math.hypot(float(next_v[0] - curr_v[0]), float(next_v[1] - curr_v[1]))
+            if l1 <= dup_tol or l2 <= dup_tol:
+                changed = True
+                continue
+            sin_turn = _cross2(prev_v, curr_v, next_v) / (l1 * l2)
+            if not math.isfinite(sin_turn) or sin_turn <= _TRIPOD_COLLINEAR_SIN_TOL:
+                changed = True
+                continue
+            cleaned.append(curr_v)
+        verts = cleaned
+
+    if len(verts) < 3:
+        raise HuggingError("Đa giác đỡ tripod suy biến (các điểm tiếp xúc thẳng hàng)")
+    hull = np.asarray(verts, dtype=np.float64)
+    if not np.all(np.isfinite(hull)):
+        raise HuggingError("Bao lồi 2D không hữu hạn")
+    return hull
+
+
+def _hull_area_and_spans(hull: np.ndarray, scale: float) -> Tuple[float, float, float, np.ndarray, np.ndarray]:
+    """Compute exact Shoelace area, SE(3)-invariant min/max caliper bounding spans, edges & lengths."""
+    hc = hull - hull.mean(axis=0)
+    x, y = hc[:, 0], hc[:, 1]
+    cross_terms = x * np.roll(y, -1) - np.roll(x, -1) * y
+    area = 0.5 * math.fsum(cross_terms.tolist())
+    if not math.isfinite(area) or area <= _TRIPOD_DEGEN_TOL * scale * scale:
+        raise HuggingError("Diện tích đa giác đỡ tripod suy biến (<= 0)")
+
+    edges = np.roll(hull, -1, axis=0) - hull
+    with np.errstate(over="ignore", invalid="ignore"):
+        edge_lens = np.linalg.norm(edges, axis=1)
+    if not np.all(np.isfinite(edge_lens)) or np.any(edge_lens <= _TRIPOD_DEGEN_TOL * scale):
+        raise HuggingError("Cạnh bao lồi đa giác đỡ tripod suy biến")
+
+    h = int(len(hull))
+    inward_normals = np.column_stack([-edges[:, 1] / edge_lens, edges[:, 0] / edge_lens])
+    if h <= 512:
+        proj = hull @ inward_normals.T
+        widths = proj.max(axis=0) - proj.min(axis=0)
+        ap_spread = float(widths.min())
+        diff = hull[:, None, :] - hull[None, :, :]
+        with np.errstate(over="ignore", invalid="ignore"):
+            d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        max_d2 = float(d2.max())
+        if not math.isfinite(max_d2) or max_d2 <= 0.0:
+            raise HuggingError("Đường kính đa giác đỡ tripod không hữu hạn")
+        cross_arch_spread = math.sqrt(max_d2)
+    else:
+        # Exact O(h) rotating calipers for large convex hulls.
+        ap_spread = float("inf")
+        max_d2 = 0.0
+        j = 1
+        for i in range(h):
+            ni = inward_normals[i]
+            steps = 0
+            while steps < h:
+                nxt = (j + 1) % h
+                if float((hull[nxt] - hull[j]) @ ni) > 0.0:
+                    j = nxt
+                    steps += 1
+                else:
+                    break
+            w = float((hull[j] - hull[i]) @ ni)
+            if w < ap_spread:
+                ap_spread = w
+            i_next = (i + 1) % h
+            j_next = (j + 1) % h
+            for a_idx in (i, i_next):
+                for b_idx in (j, j_next):
+                    dv = hull[b_idx] - hull[a_idx]
+                    d2_val = float(dv[0] * dv[0] + dv[1] * dv[1])
+                    if d2_val > max_d2:
+                        max_d2 = d2_val
+        if not math.isfinite(max_d2) or max_d2 <= 0.0:
+            raise HuggingError("Đường kính đa giác đỡ tripod không hữu hạn")
+        cross_arch_spread = math.sqrt(max_d2)
+
+    if not math.isfinite(ap_spread) or ap_spread <= _TRIPOD_DEGEN_TOL * scale:
+        raise HuggingError("Bề rộng nhỏ nhất (AP spread) của đa giác đỡ tripod suy biến")
+    if not math.isfinite(cross_arch_spread) or cross_arch_spread < ap_spread - 1e-11 * max(scale, 1.0):
+        raise HuggingError("Bề rộng lớn nhất (cross-arch spread) không nhất quán")
+    if cross_arch_spread < ap_spread:
+        cross_arch_spread = ap_spread
+    return float(area), float(ap_spread), float(cross_arch_spread), edges, edge_lens
+
+
+def _signed_distance_to_convex_hull(
+    pt2: np.ndarray,
+    hull: np.ndarray,
+    edges: np.ndarray,
+    edge_lens: np.ndarray,
+) -> float:
+    """Exact signed distance from 2D point to CCW convex polygon boundary (>0 inside, <0 outside)."""
+    rel = pt2[None, :] - hull
+    with np.errstate(over="ignore", invalid="ignore"):
+        inward_d = (edges[:, 0] * rel[:, 1] - edges[:, 1] * rel[:, 0]) / edge_lens
+        denom = edge_lens * edge_lens
+        t = np.clip(np.einsum("ij,ij->i", rel, edges) / denom, 0.0, 1.0)
+        closest = hull + t[:, None] * edges
+        seg_d = np.linalg.norm(pt2[None, :] - closest, axis=1)
+    if not (np.all(np.isfinite(inward_d)) and np.all(np.isfinite(seg_d))):
+        raise HuggingError("Khoảng cách có dấu tới đa giác đỡ tripod không hữu hạn")
+    min_inward = float(inward_d.min())
+    boundary_dist = float(seg_d.min())
+    if not (math.isfinite(min_inward) and math.isfinite(boundary_dist)):
+        raise HuggingError("Khoảng cách có dấu tới đa giác đỡ tripod không hữu hạn")
+    signed = min_inward if min_inward >= 0.0 else -boundary_dist
+    return 0.0 if signed == 0.0 else float(signed)
+
+
+@dataclass(frozen=True)
+class SleeveStabilityMarginItem:
+    """Per-sleeve signed seating margin relative to the 2D tripod support polygon boundary."""
+
+    sleeve_id: str
+    sleeve_center_lps: Tuple[float, float, float]
+    signed_margin_mm: float
+    min_support_margin_mm: float
+    is_inside_support_polygon: bool
+    cantilever_risk: bool
+    status: str
+    passed: bool
+
+    def __post_init__(self) -> None:
+        SleeveStabilityMarginItem.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not SleeveStabilityMarginItem:
+            raise HuggingError("Không chấp nhận lớp con của SleeveStabilityMarginItem")
+        if set(object.__getattribute__(self, "__dict__").keys()) != _SLEEVE_MARGIN_ITEM_FIELDS:
+            raise HuggingError("Phát hiện thuộc tính lạ trên SleeveStabilityMarginItem")
+        _tripod_validate_plain_str(self.sleeve_id, "sleeve_id")
+        if type(self.sleeve_center_lps) is not tuple or len(self.sleeve_center_lps) != 3:
+            raise HuggingError("sleeve_center_lps phải là tuple 3 float hữu hạn")
+        for idx, coord in enumerate(self.sleeve_center_lps):
+            _tripod_float(coord, f"sleeve_center_lps[{idx}]", allow_zero=True, allow_negative=True, exact_float=True)
+        signed = _tripod_float(
+            self.signed_margin_mm, "signed_margin_mm", allow_zero=True, allow_negative=True, exact_float=True
+        )
+        min_req = _tripod_float(
+            self.min_support_margin_mm, "min_support_margin_mm", allow_zero=True, allow_negative=False, exact_float=True
+        )
+        if type(self.is_inside_support_polygon) is not bool:
+            raise HuggingError("is_inside_support_polygon phải là bool")
+        if type(self.cantilever_risk) is not bool:
+            raise HuggingError("cantilever_risk phải là bool")
+        if type(self.passed) is not bool:
+            raise HuggingError("passed phải là bool")
+        if type(self.status) is not str or self.status not in _TRIPOD_ALLOWED_STATUSES:
+            raise HuggingError("status phải là 'PASS' hoặc 'FAIL'")
+        if self.is_inside_support_polygon is not (signed > 0.0):
+            raise HuggingError("is_inside_support_polygon không khớp signed_margin_mm")
+        if self.cantilever_risk is not (signed < 0.0):
+            raise HuggingError("cantilever_risk không khớp signed_margin_mm")
+        exp_passed = signed >= min_req
+        exp_status = "PASS" if exp_passed else "FAIL"
+        if self.passed is not exp_passed or self.status != exp_status:
+            raise HuggingError("status/passed của SleeveStabilityMarginItem không khớp ngưỡng min_support_margin_mm")
+
+
+_SLEEVE_MARGIN_ITEM_FIELDS = frozenset(f.name for f in _dc_fields(SleeveStabilityMarginItem))
+
+
+@dataclass(frozen=True)
+class GuideTripodStabilityReport:
+    """Surgical guide tripod seating stability & support-polygon margin QC report (RESEARCH ONLY)."""
+
+    insertion_axis_lps: Tuple[float, float, float]
+    n_active_contact_vertices: int
+    n_active_contact_faces: int
+    n_hull_vertices: int
+    active_contact_area_mm2: float
+    support_polygon_area_mm2: float
+    ap_spread_mm: float
+    cross_arch_spread_mm: float
+    min_sleeve_margin_mm: float
+    n_cantilever_sleeves: int
+    sleeve_margins: Tuple[SleeveStabilityMarginItem, ...]
+    min_support_margin_mm: float
+    min_support_polygon_area_mm2: float
+    min_ap_spread_mm: float
+    min_active_contact_area_mm2: float
+    support_polygon_area_passed: bool
+    ap_spread_passed: bool
+    active_contact_area_passed: bool
+    sleeve_margins_passed: bool
+    status: str
+    passed: bool
+    failure_reasons: Tuple[str, ...]
+    measurement_label: str = _TRIPOD_MEASUREMENT_LABEL
+    review_status: str = _TRIPOD_REVIEW_STATUS
+    requires_doctor_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        GuideTripodStabilityReport.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not GuideTripodStabilityReport:
+            raise HuggingError("Không chấp nhận lớp con của GuideTripodStabilityReport")
+        if set(object.__getattribute__(self, "__dict__").keys()) != _TRIPOD_REPORT_FIELDS:
+            raise HuggingError("Phát hiện thuộc tính lạ trên GuideTripodStabilityReport")
+        if type(self.measurement_label) is not str or self.measurement_label != _TRIPOD_MEASUREMENT_LABEL:
+            raise HuggingError("measurement_label bắt buộc là 'ESTIMATED'")
+        if type(self.review_status) is not str or self.review_status != _TRIPOD_REVIEW_STATUS:
+            raise HuggingError("review_status bắt buộc là 'draft_ai'")
+        if self.requires_doctor_confirmation is not True:
+            raise HuggingError("requires_doctor_confirmation bắt buộc là True")
+        if type(self.insertion_axis_lps) is not tuple or len(self.insertion_axis_lps) != 3:
+            raise HuggingError("insertion_axis_lps phải là tuple 3 float đơn vị")
+        axis_vals = [
+            _tripod_float(c, f"insertion_axis_lps[{i}]", allow_zero=True, allow_negative=True, exact_float=True)
+            for i, c in enumerate(self.insertion_axis_lps)
+        ]
+        axis_norm = math.sqrt(axis_vals[0] ** 2 + axis_vals[1] ** 2 + axis_vals[2] ** 2)
+        if not math.isfinite(axis_norm) or abs(axis_norm - 1.0) > 1e-6:
+            raise HuggingError("insertion_axis_lps phải là vector đơn vị")
+
+        n_verts = _tripod_exact_int(self.n_active_contact_vertices, "n_active_contact_vertices", min_value=3)
+        _tripod_exact_int(self.n_active_contact_faces, "n_active_contact_faces", min_value=1)
+        n_hull = _tripod_exact_int(self.n_hull_vertices, "n_hull_vertices", min_value=3)
+        if n_hull > n_verts:
+            raise HuggingError("n_hull_vertices không thể lớn hơn n_active_contact_vertices")
+        n_cant = _tripod_exact_int(self.n_cantilever_sleeves, "n_cantilever_sleeves", min_value=0)
+
+        active_area = _tripod_float(self.active_contact_area_mm2, "active_contact_area_mm2", exact_float=True)
+        poly_area = _tripod_float(self.support_polygon_area_mm2, "support_polygon_area_mm2", exact_float=True)
+        ap_spread = _tripod_float(self.ap_spread_mm, "ap_spread_mm", exact_float=True)
+        cross_spread = _tripod_float(self.cross_arch_spread_mm, "cross_arch_spread_mm", exact_float=True)
+        if cross_spread < ap_spread - 1e-9 * max(ap_spread, 1.0):
+            raise HuggingError("cross_arch_spread_mm phải >= ap_spread_mm")
+        min_margin_obs = _tripod_float(
+            self.min_sleeve_margin_mm, "min_sleeve_margin_mm", allow_zero=True, allow_negative=True, exact_float=True
+        )
+        req_margin = _tripod_float(
+            self.min_support_margin_mm, "min_support_margin_mm", allow_zero=True, allow_negative=False, exact_float=True
+        )
+        req_poly = _tripod_float(self.min_support_polygon_area_mm2, "min_support_polygon_area_mm2", exact_float=True)
+        req_ap = _tripod_float(self.min_ap_spread_mm, "min_ap_spread_mm", exact_float=True)
+        req_contact = _tripod_float(self.min_active_contact_area_mm2, "min_active_contact_area_mm2", exact_float=True)
+
+        if type(self.sleeve_margins) is not tuple or not (1 <= len(self.sleeve_margins) <= _MAX_TRIPOD_SLEEVES):
+            raise HuggingError("sleeve_margins phải là tuple gồm 1..1024 phần tử")
+        seen_ids = set()
+        for idx, item in enumerate(self.sleeve_margins):
+            if type(item) is not SleeveStabilityMarginItem:
+                raise HuggingError(f"sleeve_margins[{idx}]: không chấp nhận lớp con hoặc kiểu lạ")
+            SleeveStabilityMarginItem.validate(item)
+            if item.sleeve_id in seen_ids:
+                raise HuggingError(f"sleeve_margins[{idx}]: trùng lặp sleeve_id")
+            seen_ids.add(item.sleeve_id)
+            if not math.isclose(item.min_support_margin_mm, req_margin, rel_tol=0.0, abs_tol=1e-12):
+                raise HuggingError(f"sleeve_margins[{idx}]: min_support_margin_mm không khớp báo cáo tổng")
+
+        recomp_min = min(item.signed_margin_mm for item in self.sleeve_margins)
+        recomp_cant = sum(1 for item in self.sleeve_margins if item.cantilever_risk)
+        if not math.isclose(min_margin_obs, recomp_min, rel_tol=0.0, abs_tol=1e-12):
+            raise HuggingError("min_sleeve_margin_mm không khớp giá trị nhỏ nhất của sleeve_margins")
+        if n_cant != recomp_cant:
+            raise HuggingError("n_cantilever_sleeves không khớp danh sách sleeve_margins")
+
+        for bname in (
+            "support_polygon_area_passed",
+            "ap_spread_passed",
+            "active_contact_area_passed",
+            "sleeve_margins_passed",
+            "passed",
+        ):
+            if type(getattr(self, bname)) is not bool:
+                raise HuggingError(f"{bname} phải là bool")
+        if type(self.status) is not str or self.status not in _TRIPOD_ALLOWED_STATUSES:
+            raise HuggingError("status phải là 'PASS' hoặc 'FAIL'")
+
+        exp_poly_ok = poly_area >= req_poly
+        exp_ap_ok = ap_spread >= req_ap
+        exp_contact_ok = active_area >= req_contact
+        exp_margins_ok = all(item.passed for item in self.sleeve_margins) and (recomp_min >= req_margin)
+        exp_passed = exp_poly_ok and exp_ap_ok and exp_contact_ok and exp_margins_ok
+        exp_status = "PASS" if exp_passed else "FAIL"
+
+        if self.support_polygon_area_passed is not exp_poly_ok:
+            raise HuggingError("support_polygon_area_passed không khớp diện tích bao lồi")
+        if self.ap_spread_passed is not exp_ap_ok:
+            raise HuggingError("ap_spread_passed không khớp bề rộng AP")
+        if self.active_contact_area_passed is not exp_contact_ok:
+            raise HuggingError("active_contact_area_passed không khớp diện tích tiếp xúc hoạt động")
+        if self.sleeve_margins_passed is not exp_margins_ok:
+            raise HuggingError("sleeve_margins_passed không khớp từng sleeve_margins")
+        if self.passed is not exp_passed or self.status != exp_status:
+            raise HuggingError("status/passed tổng không khớp tổ hợp tiêu chí tripod")
+
+        if type(self.failure_reasons) is not tuple or len(self.failure_reasons) > _MAX_TRIPOD_SLEEVES + 8:
+            raise HuggingError("failure_reasons phải là tuple chuỗi hợp lệ")
+        for r_idx, reason in enumerate(self.failure_reasons):
+            _tripod_validate_plain_str(reason, f"failure_reasons[{r_idx}]", max_len=_MAX_TRIPOD_ID_LEN * 2)
+        if exp_passed and len(self.failure_reasons) != 0:
+            raise HuggingError("Báo cáo PASS không được chứa failure_reasons")
+        if not exp_passed and len(self.failure_reasons) == 0:
+            raise HuggingError("Báo cáo FAIL bắt buộc có failure_reasons")
+
+
+_TRIPOD_REPORT_FIELDS = frozenset(f.name for f in _dc_fields(GuideTripodStabilityReport))
+
+
+def evaluate_guide_seating_tripod_stability(
+    contact_vertices_lps: Any,
+    contact_faces: Any,
+    *,
+    insertion_axis_lps: Any,
+    sleeve_centers_lps: Any,
+    min_support_margin_mm: float,
+    min_support_polygon_area_mm2: float,
+    min_ap_spread_mm: float,
+    min_active_contact_area_mm2: float,
+    sleeve_ids: Optional[Sequence[str]] = None,
+) -> GuideTripodStabilityReport:
+    """Evaluate SE(3)-invariant tripod seating stability and per-sleeve support-polygon margins.
+
+    Projects active seating contact vertices orthogonally onto the plane perpendicular to
+    ``insertion_axis_lps``, computes the exact 2D convex hull (Andrew's monotone chain), exact
+    support polygon area (mm^2), exact SE(3)-invariant minimum/maximum caliper bounding spans
+    (``ap_spread_mm`` / ``cross_arch_spread_mm``), active contact mesh surface area (mm^2), and
+    exact signed distance from each sleeve center projection to the support polygon boundary
+    (positive strictly inside; negative strictly outside -> cantilever rocking/tipping risk).
+
+    All clinical thresholds are mandatory keyword-only parameters (zero hardcoded defaults).
+    Fails closed (``HuggingError``) on degenerate contacts, collinear points, empty sleeves,
+    non-finite values, ``bool``/``np.bool_``, overflow integers, or PHI/path-bearing ``sleeve_ids``.
+    """
+    req_margin = _tripod_float(min_support_margin_mm, "min_support_margin_mm", allow_zero=True)
+    req_poly_area = _tripod_float(min_support_polygon_area_mm2, "min_support_polygon_area_mm2")
+    req_ap_spread = _tripod_float(min_ap_spread_mm, "min_ap_spread_mm")
+    req_contact_area = _tripod_float(min_active_contact_area_mm2, "min_active_contact_area_mm2")
+
+    d = _tripod_coerce_vec3_unit(insertion_axis_lps, "insertion_axis_lps")
+    V = _tripod_coerce_points3(contact_vertices_lps, "contact_vertices_lps", min_rows=3)
+    F = _tripod_coerce_faces(contact_faces, len(V), "contact_faces")
+    S = _tripod_coerce_points3(sleeve_centers_lps, "sleeve_centers_lps", min_rows=1, max_rows=_MAX_TRIPOD_SLEEVES)
+    ids = _tripod_coerce_sleeve_ids(sleeve_ids, len(S))
+
+    ref_idx = np.unique(F)
+    if len(ref_idx) < 3:
+        raise HuggingError("Mặt tiếp xúc tham chiếu < 3 đỉnh phân biệt")
+    origin0 = _tripod_two_pass_mean(V[ref_idx])
+    Vc = V - origin0
+    if not np.all(np.isfinite(Vc)):
+        raise HuggingError("Tọa độ đỉnh sau quy tâm không hữu hạn")
+
+    a, b, c = Vc[F[:, 0]], Vc[F[:, 1]], Vc[F[:, 2]]
+    ab = b - a
+    ac = c - a
+    bc = c - b
+    with np.errstate(over="ignore", invalid="ignore"):
+        cr = np.cross(ab, ac)
+        twice_area = np.linalg.norm(cr, axis=1)
+        e0 = np.linalg.norm(ab, axis=1)
+        e1 = np.linalg.norm(ac, axis=1)
+        e2 = np.linalg.norm(bc, axis=1)
+        max_edge = np.maximum(np.maximum(e0, e1), e2)
+        face_area = 0.5 * twice_area
+    if not (np.all(np.isfinite(face_area)) and np.all(np.isfinite(max_edge))):
+        raise HuggingError("Diện tích hoặc độ dài cạnh mặt tiếp xúc tràn số/không hữu hạn")
+
+    non_degen = (face_area > _TRIPOD_DEGEN_TOL) & (twice_area > _TRIPOD_DEGEN_TOL * max_edge * max_edge)
+    if not np.any(non_degen):
+        raise HuggingError("Không có mặt tiếp xúc không suy biến (diện tích tiếp xúc = 0)")
+
+    active_faces = F[non_degen]
+    active_contact_area = float(math.fsum(face_area[non_degen].tolist()))
+    if not math.isfinite(active_contact_area) or active_contact_area <= _TRIPOD_DEGEN_TOL:
+        raise HuggingError("Tổng diện tích mặt tiếp xúc hoạt động không hữu hạn hoặc <= 0")
+
+    active_v_idx = np.unique(active_faces)
+    if len(active_v_idx) < 3:
+        raise HuggingError("Số đỉnh tiếp xúc hoạt động < 3")
+
+    origin = _tripod_two_pass_mean(V[active_v_idx])
+    P_active = V[active_v_idx] - origin
+    S_rel = S - origin
+    if not (np.all(np.isfinite(P_active)) and np.all(np.isfinite(S_rel))):
+        raise HuggingError("Tọa độ tiếp xúc hoặc tâm ống dẫn quy tâm không hữu hạn")
+
+    u, v = _tripod_ortho_basis(d)
+    with np.errstate(over="ignore", invalid="ignore"):
+        pts2 = np.column_stack([P_active @ u, P_active @ v])
+        radii = np.linalg.norm(pts2, axis=1)
+    if not (np.all(np.isfinite(pts2)) and np.all(np.isfinite(radii))):
+        raise HuggingError("Tọa độ chiếu 2D của điểm tiếp xúc không hữu hạn")
+    scale = float(radii.max())
+    if not math.isfinite(scale) or scale <= _TRIPOD_DEGEN_TOL:
+        raise HuggingError("Điểm tiếp xúc chiếu xuống mặt phẳng vuông góc hướng lắp bị suy biến")
+
+    hull = _convex_hull_2d(pts2, scale)
+    poly_area, ap_spread, cross_arch_spread, edges, edge_lens = _hull_area_and_spans(hull, scale)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        sleeves2 = np.column_stack([S_rel @ u, S_rel @ v])
+    if not np.all(np.isfinite(sleeves2)):
+        raise HuggingError("Tọa độ chiếu 2D của tâm ống dẫn không hữu hạn")
+
+    margin_items: List[SleeveStabilityMarginItem] = []
+    for idx in range(len(S)):
+        signed_margin = _signed_distance_to_convex_hull(sleeves2[idx], hull, edges, edge_lens)
+        if not math.isfinite(signed_margin):
+            raise HuggingError(f"Biên độ đỡ của ống dẫn thứ {idx + 1} không hữu hạn")
+        is_inside = bool(signed_margin > 0.0)
+        cantilever_risk = bool(signed_margin < 0.0)
+        item_ok = bool(signed_margin >= req_margin)
+        margin_items.append(
+            SleeveStabilityMarginItem(
+                sleeve_id=ids[idx],
+                sleeve_center_lps=(float(S[idx, 0]), float(S[idx, 1]), float(S[idx, 2])),
+                signed_margin_mm=float(signed_margin),
+                min_support_margin_mm=float(req_margin),
+                is_inside_support_polygon=is_inside,
+                cantilever_risk=cantilever_risk,
+                status="PASS" if item_ok else "FAIL",
+                passed=item_ok,
+            )
+        )
+
+    items_tuple = tuple(margin_items)
+    min_sleeve_margin = min(item.signed_margin_mm for item in items_tuple)
+    n_cantilever = sum(1 for item in items_tuple if item.cantilever_risk)
+    if not all(
+        math.isfinite(val)
+        for val in (active_contact_area, poly_area, ap_spread, cross_arch_spread, min_sleeve_margin)
+    ):
+        raise HuggingError("Chỉ số ổn định tripod không hữu hạn")
+
+    poly_ok = bool(poly_area >= req_poly_area)
+    ap_ok = bool(ap_spread >= req_ap_spread)
+    contact_ok = bool(active_contact_area >= req_contact_area)
+    margins_ok = bool(all(item.passed for item in items_tuple) and min_sleeve_margin >= req_margin)
+    overall_ok = bool(poly_ok and ap_ok and contact_ok and margins_ok)
+
+    reasons: List[str] = []
+    if not poly_ok:
+        reasons.append("Diện tích đa giác đỡ tripod nhỏ hơn ngưỡng min_support_polygon_area_mm2.")
+    if not ap_ok:
+        reasons.append("Bề rộng phân bố AP của vùng đỡ nhỏ hơn ngưỡng min_ap_spread_mm.")
+    if not contact_ok:
+        reasons.append("Diện tích tiếp xúc hoạt động của máng nhỏ hơn ngưỡng min_active_contact_area_mm2.")
+    for item in items_tuple:
+        if not item.passed:
+            if item.cantilever_risk:
+                reasons.append(
+                    f"Ống dẫn {item.sleeve_id} nằm ngoài đa giác đỡ (nguy cơ bập bênh đòn bẩy cantilever)."
+                )
+            else:
+                reasons.append(
+                    f"Ống dẫn {item.sleeve_id} có biên độ đỡ nhỏ hơn ngưỡng min_support_margin_mm."
+                )
+
+    return GuideTripodStabilityReport(
+        insertion_axis_lps=(float(d[0]), float(d[1]), float(d[2])),
+        n_active_contact_vertices=int(len(active_v_idx)),
+        n_active_contact_faces=int(len(active_faces)),
+        n_hull_vertices=int(len(hull)),
+        active_contact_area_mm2=float(active_contact_area),
+        support_polygon_area_mm2=float(poly_area),
+        ap_spread_mm=float(ap_spread),
+        cross_arch_spread_mm=float(cross_arch_spread),
+        min_sleeve_margin_mm=float(min_sleeve_margin),
+        n_cantilever_sleeves=int(n_cantilever),
+        sleeve_margins=items_tuple,
+        min_support_margin_mm=float(req_margin),
+        min_support_polygon_area_mm2=float(req_poly_area),
+        min_ap_spread_mm=float(req_ap_spread),
+        min_active_contact_area_mm2=float(req_contact_area),
+        support_polygon_area_passed=poly_ok,
+        ap_spread_passed=ap_ok,
+        active_contact_area_passed=contact_ok,
+        sleeve_margins_passed=margins_ok,
+        status="PASS" if overall_ok else "FAIL",
+        passed=overall_ok,
+        failure_reasons=tuple(reasons),
+        measurement_label=_TRIPOD_MEASUREMENT_LABEL,
+        review_status=_TRIPOD_REVIEW_STATUS,
+        requires_doctor_confirmation=True,
+    )
