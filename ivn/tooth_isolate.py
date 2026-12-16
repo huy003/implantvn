@@ -271,15 +271,34 @@ def _select_roi(source, clicks, spacing, cancel_requested):
     return tooth, box
 
 
+_MAX_SURFACE_SUBVOXELS = 4_000_000
+
+
 def _surface(padded, spacing, pose, cancel_requested):
     # The collar is known background of the selected component, inside FOV.
-    # Preserve signed distance (negative inside), independent of seed ranks.
+    # Subdivide anisotropic axes into physical sub-boxes so lateral EDT never
+    # truncates thin roots along a coarse slice axis while keeping isotropic
+    # grids at 1x resolution.
     check_cancelled(cancel_requested)
-    phi = ndi.distance_transform_edt(~padded, sampling=spacing)
-    phi -= ndi.distance_transform_edt(padded, sampling=spacing)
-    surface = iso_surface(phi, 1., np.full(3, -1.))
+    s_min = float(spacing.min())
+    if float(spacing.max()) <= s_min * (1.01 + 1e-12):
+        sub = np.ones(3, dtype=np.int64)
+    else:
+        sub = np.maximum(2, np.ceil(2.0 * spacing / s_min - 1e-12).astype(np.int64))
+        total = float(np.prod(np.asarray(padded.shape, dtype=np.float64) * sub))
+        if total > _MAX_SURFACE_SUBVOXELS:
+            h_cap = 0.5 * s_min * (total / _MAX_SURFACE_SUBVOXELS) ** (1.0 / 3.0)
+            sub = np.maximum(1, np.ceil(spacing / h_cap - 1e-9).astype(np.int64))
+    grid = padded
+    for ax, n in enumerate(sub):
+        if n > 1:
+            grid = np.repeat(grid, int(n), axis=ax)
+    sub_spacing = spacing / sub
+    phi = ndi.distance_transform_edt(~grid, sampling=sub_spacing)
+    phi -= ndi.distance_transform_edt(grid, sampling=sub_spacing)
+    surface = iso_surface(phi, 1., 0.5 - 1.5 * sub)
     check_cancelled(cancel_requested)
-    vertices = surface.vertices * spacing
+    vertices = surface.vertices * sub_spacing
     faces = surface.faces
     vertices_lps = frames.apply(pose, vertices)
     qc = mesh_topology_report(vertices_lps, faces)
@@ -341,11 +360,12 @@ def isolate_tooth(labels=None, affine_lps_mm=None, seed_lps=None, target_fdi=Non
 
     tooth, box = _select_roi(source, clicks, spacing, cancel_requested)
     # Extract only the outer surface. Keep any sealed cavities in the raw
-    # mask, PCA and voxel count. Even a diagonal opening remains exterior.
+    # mask, PCA and voxel count. Match 6-connected exterior background to the
+    # grid-edge surface extractor so 18/26-diagonal cavities cannot detach.
     roi_affine = affine.copy()
     roi_affine[:3, 3] = frames.apply(affine, [s.start for s in box[::-1]])[0]
     exterior, voids = fill_holes(LabelMap(tooth, roi_affine), "tooth", structure_role="support",
-                                 background_connectivity=26)
+                                 background_connectivity=6)
     if np.any(exterior.data & ~tooth & (data[box] != 0)):
         raise ToothIsolationError("Tooth envelope encloses another label")
     pose[:3, 3] = roi_affine[:3, 3]
