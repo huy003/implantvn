@@ -18,7 +18,9 @@ Lõi (headless-testable, KHÔNG có công thức lâm sàng mới):
 from __future__ import annotations
 
 import dataclasses
+import json
 import math
+import numbers
 import time
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
@@ -30,6 +32,12 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from ivn.bone_audit import (
+    ENVELOPE_UNKNOWN_REASONS,
+    SECTOR_NAMES,
+    PeriImplantBoneEnvelope,
+    PeriImplantSectorAudit,
+)
 from ivn.decision.adapter import AdapterError, AdapterMeasurementConfig, build_candidate
 from ivn.decision.constraints import check as check_constraint
 from ivn.decision.model import Candidate, DecisionError, ImplantPlan
@@ -1738,10 +1746,247 @@ def build_editor_for_session(
     )
 
 
+ENVELOPE_SUMMARY_SCHEMA = "implantvn.peri_implant_bone_envelope/1"
+_ALLOWED_ENVELOPE_STATUSES = frozenset({PASS, FAIL, UNKNOWN})
+
+
+def _strict_exact_str(value: Any, name: str, allowed: Any) -> str:
+    if type(value) is not str:
+        raise PlacementEditError(f"{name}: phải là str thuần (từ chối lớp con/kiểu khác)")
+    if value not in allowed:
+        raise PlacementEditError(f"{name}: giá trị không nằm trong danh sách cho phép")
+    return value
+
+
+def _strict_exact_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        raise PlacementEditError(f"{name}: phải là bool thuần, nhận {type(value).__name__}")
+    return value
+
+
+def _strict_exact_int(value: Any, name: str, *, minimum: int = 0) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise PlacementEditError(f"{name}: phải là số nguyên, nhận {type(value).__name__}")
+    iv = int(value)
+    if iv < minimum:
+        raise PlacementEditError(f"{name}: phải >= {minimum}")
+    return iv
+
+
+def _strict_opt_finite_float(
+    value: Any,
+    name: str,
+    *,
+    allow_none: bool = True,
+    min_value: float = 0.0,
+    max_value: Optional[float] = None,
+    strictly_positive: bool = False,
+) -> Optional[float]:
+    if value is None:
+        if allow_none:
+            return None
+        raise PlacementEditError(f"{name}: không được là None")
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
+        raise PlacementEditError(f"{name}: phải là số thực hữu hạn, nhận {type(value).__name__}")
+    try:
+        fv = float(value)
+    except OverflowError as exc:
+        raise PlacementEditError(f"{name}: vượt phạm vi float") from exc
+    if not math.isfinite(fv):
+        raise PlacementEditError(f"{name}: không chấp nhận NaN/Inf")
+    if strictly_positive:
+        if fv <= min_value:
+            raise PlacementEditError(f"{name}: phải > {min_value}")
+    elif fv < min_value:
+        raise PlacementEditError(f"{name}: phải >= {min_value}")
+    if max_value is not None and fv > max_value:
+        raise PlacementEditError(f"{name}: phải <= {max_value}")
+    return 0.0 if fv == 0.0 else fv
+
+
+def implant_bone_envelope_summary(envelope: Any) -> Dict[str, Any]:
+    """Tóm tắt không chứa PHI cho kết quả kiểm định vỏ xương quanh implant (``ESTIMATED``/``draft_ai``).
+
+    - Chỉ đọc: không bao giờ sửa ``ReviewGraph`` hay tự phê duyệt (``approval_implied=False``,
+      ``requires_doctor_confirmation=True``).
+    - Fail closed (``PlacementEditError``) nếu nhận ``bool``/``np.bool_``/``NaN``/``Inf``/lớp con
+      ``str`` (``EvilStr``), trường ngoài danh sách cho phép, hoặc trạng thái mâu thuẫn.
+    - Bảo đảm tuần tự hóa JSON thuần với ``allow_nan=False``.
+    """
+    if not isinstance(envelope, PeriImplantBoneEnvelope):
+        raise PlacementEditError("envelope phải là PeriImplantBoneEnvelope hợp lệ")
+
+    status = _strict_exact_str(envelope.status, "status", _ALLOWED_ENVELOPE_STATUSES)
+    frame = _strict_exact_str(envelope.frame, "frame", frozenset({"CBCT_LPS"}))
+    label = _strict_exact_str(envelope.label, "label", frozenset({"ESTIMATED"}))
+    review_status = _strict_exact_str(envelope.review_status, "review_status", frozenset({"draft_ai"}))
+    req_confirm = _strict_exact_bool(envelope.requires_doctor_confirmation, "requires_doctor_confirmation")
+    if req_confirm is not True:
+        raise PlacementEditError("requires_doctor_confirmation bắt buộc là True")
+
+    fov_truncated = _strict_exact_bool(envelope.fov_truncated, "fov_truncated")
+    bone_mask_empty = _strict_exact_bool(envelope.bone_mask_empty, "bone_mask_empty")
+    mask_certified = _strict_exact_bool(envelope.mask_certified, "mask_certified")
+
+    if (not mask_certified or fov_truncated or bone_mask_empty) and status != UNKNOWN:
+        raise PlacementEditError(
+            "status phải là UNKNOWN khi mask chưa chứng nhận, bị cắt FOV hoặc mask xương rỗng"
+        )
+
+    if not isinstance(envelope.unknown_reasons, tuple):
+        raise PlacementEditError("unknown_reasons phải là tuple")
+    reasons: List[str] = []
+    for idx, reason in enumerate(envelope.unknown_reasons):
+        reasons.append(_strict_exact_str(reason, f"unknown_reasons[{idx}]", ENVELOPE_UNKNOWN_REASONS))
+
+    min_wall_req = _strict_opt_finite_float(
+        envelope.min_wall_thickness_mm, "min_wall_thickness_mm", allow_none=False, strictly_positive=True
+    )
+    max_probe = _strict_opt_finite_float(
+        envelope.max_probe_mm, "max_probe_mm", allow_none=False, strictly_positive=True
+    )
+    step_mm = _strict_opt_finite_float(
+        envelope.step_mm, "step_mm", allow_none=False, strictly_positive=True
+    )
+    assert min_wall_req is not None and max_probe is not None and step_mm is not None
+    if max_probe < min_wall_req or step_mm > max_probe:
+        raise PlacementEditError("Tham số dò max_probe_mm/min_wall_thickness_mm/step_mm không nhất quán")
+
+    n_angles = _strict_exact_int(envelope.n_angles, "n_angles", minimum=4)
+    n_depths = _strict_exact_int(envelope.n_depths, "n_depths", minimum=1)
+    total_rays = _strict_exact_int(envelope.total_rays, "total_rays", minimum=1)
+    if total_rays != n_angles * n_depths:
+        raise PlacementEditError("total_rays phải bằng n_angles * n_depths")
+    fov_truncated_rays = _strict_exact_int(envelope.fov_truncated_rays, "fov_truncated_rays", minimum=0)
+    probe_saturated_rays = _strict_exact_int(envelope.probe_saturated_rays, "probe_saturated_rays", minimum=0)
+    if fov_truncated_rays > total_rays or probe_saturated_rays > total_rays:
+        raise PlacementEditError("Số tia bị cắt/bão hòa vượt quá total_rays")
+    if (fov_truncated_rays > 0) != fov_truncated:
+        raise PlacementEditError("fov_truncated không khớp fov_truncated_rays")
+
+    min_wall_mm = _strict_opt_finite_float(envelope.min_wall_mm, "min_wall_mm", allow_none=True, min_value=0.0)
+    mean_wall_mm = _strict_opt_finite_float(envelope.mean_wall_mm, "mean_wall_mm", allow_none=True, min_value=0.0)
+    if min_wall_mm is not None and mean_wall_mm is not None and min_wall_mm > mean_wall_mm + 1e-9:
+        raise PlacementEditError("min_wall_mm không được lớn hơn mean_wall_mm")
+    if status == PASS and (min_wall_mm is None or min_wall_mm < min_wall_req):
+        raise PlacementEditError("status PASS mâu thuẫn với min_wall_mm < min_wall_thickness_mm")
+    deh_frac = _strict_opt_finite_float(
+        envelope.dehiscence_fraction, "dehiscence_fraction", allow_none=True, min_value=0.0, max_value=1.0
+    )
+    fen_frac = _strict_opt_finite_float(
+        envelope.fenestration_fraction, "fenestration_fraction", allow_none=True, min_value=0.0, max_value=1.0
+    )
+    df_frac = _strict_opt_finite_float(
+        envelope.dehiscence_fenestration_fraction,
+        "dehiscence_fenestration_fraction",
+        allow_none=True,
+        min_value=0.0,
+        max_value=1.0,
+    )
+    below_frac = _strict_opt_finite_float(
+        envelope.below_min_wall_fraction,
+        "below_min_wall_fraction",
+        allow_none=True,
+        min_value=0.0,
+        max_value=1.0,
+    )
+
+    if not isinstance(envelope.sectors, tuple) or len(envelope.sectors) != len(SECTOR_NAMES):
+        raise PlacementEditError("sectors phải gồm đủ 4 vùng trực giao (+X, -X, +Y, -Y)")
+
+    sectors_out: Dict[str, Dict[str, Any]] = {}
+    ray_sum = 0
+    for idx, sec in enumerate(envelope.sectors):
+        if not isinstance(sec, PeriImplantSectorAudit):
+            raise PlacementEditError(f"sectors[{idx}] phải là PeriImplantSectorAudit")
+        sec_name = _strict_exact_str(sec.sector, f"sectors[{idx}].sector", frozenset(SECTOR_NAMES))
+        if sec_name in sectors_out:
+            raise PlacementEditError(f"Trùng vùng {sec_name!r} trong sectors")
+        rc = _strict_exact_int(sec.ray_count, f"{sec_name}.ray_count", minimum=1)
+        vc = _strict_exact_int(sec.valid_ray_count, f"{sec_name}.valid_ray_count", minimum=0)
+        tc = _strict_exact_int(sec.fov_truncated_rays, f"{sec_name}.fov_truncated_rays", minimum=0)
+        if vc + tc > rc:
+            raise PlacementEditError(f"{sec_name}: tổng tia hợp lệ và bị cắt vượt quá ray_count")
+        s_min = _strict_opt_finite_float(sec.min_wall_mm, f"{sec_name}.min_wall_mm", allow_none=True, min_value=0.0)
+        s_mean = _strict_opt_finite_float(sec.mean_wall_mm, f"{sec_name}.mean_wall_mm", allow_none=True, min_value=0.0)
+        if s_min is not None and s_mean is not None and s_min > s_mean + 1e-9:
+            raise PlacementEditError(f"{sec_name}: min_wall_mm > mean_wall_mm")
+        s_deh = _strict_opt_finite_float(
+            sec.dehiscence_fraction, f"{sec_name}.dehiscence_fraction", allow_none=True, min_value=0.0, max_value=1.0
+        )
+        s_fen = _strict_opt_finite_float(
+            sec.fenestration_fraction, f"{sec_name}.fenestration_fraction", allow_none=True, min_value=0.0, max_value=1.0
+        )
+        s_df = _strict_opt_finite_float(
+            sec.dehiscence_fenestration_fraction,
+            f"{sec_name}.dehiscence_fenestration_fraction",
+            allow_none=True,
+            min_value=0.0,
+            max_value=1.0,
+        )
+        s_below = _strict_opt_finite_float(
+            sec.below_min_wall_fraction,
+            f"{sec_name}.below_min_wall_fraction",
+            allow_none=True,
+            min_value=0.0,
+            max_value=1.0,
+        )
+        ray_sum += rc
+        sectors_out[sec_name] = {
+            "ray_count": rc,
+            "valid_ray_count": vc,
+            "fov_truncated_rays": tc,
+            "min_wall_mm": s_min,
+            "mean_wall_mm": s_mean,
+            "dehiscence_fraction": s_deh,
+            "fenestration_fraction": s_fen,
+            "dehiscence_fenestration_fraction": s_df,
+            "below_min_wall_fraction": s_below,
+        }
+
+    if set(sectors_out.keys()) != set(SECTOR_NAMES) or ray_sum != total_rays:
+        raise PlacementEditError("sectors không khớp 4 vùng chuẩn hoặc tổng số tia")
+
+    summary: Dict[str, Any] = {
+        "schema": ENVELOPE_SUMMARY_SCHEMA,
+        "frame": frame,
+        "label": label,
+        "review_status": review_status,
+        "requires_doctor_confirmation": True,
+        "approval_implied": False,
+        "status": status,
+        "min_wall_mm": min_wall_mm,
+        "mean_wall_mm": mean_wall_mm,
+        "dehiscence_fraction": deh_frac,
+        "fenestration_fraction": fen_frac,
+        "dehiscence_fenestration_fraction": df_frac,
+        "below_min_wall_fraction": below_frac,
+        "min_wall_thickness_mm": min_wall_req,
+        "max_probe_mm": max_probe,
+        "n_angles": n_angles,
+        "n_depths": n_depths,
+        "step_mm": step_mm,
+        "total_rays": total_rays,
+        "fov_truncated_rays": fov_truncated_rays,
+        "probe_saturated_rays": probe_saturated_rays,
+        "fov_truncated": fov_truncated,
+        "bone_mask_empty": bone_mask_empty,
+        "mask_certified": mask_certified,
+        "unknown_reasons": reasons,
+        "sectors": {name: sectors_out[name] for name in SECTOR_NAMES},
+    }
+    try:
+        json.dumps(summary, allow_nan=False, sort_keys=True)
+    except (TypeError, ValueError) as exc:
+        raise PlacementEditError(f"Tóm tắt vỏ xương không tuần tự hóa được với allow_nan=False: {exc}") from exc
+    return summary
+
+
 __all__ = [
     "ARTIFACT_ID",
     "CheckRow",
     "Debouncer",
+    "ENVELOPE_SUMMARY_SCHEMA",
     "EditContext",
     "EditLedgerEntry",
     "EditPose",
@@ -1760,6 +2005,7 @@ __all__ = [
     "build_editor_for_session",
     "clinician_canal_for",
     "edit_context_for_session",
+    "implant_bone_envelope_summary",
     "safety_report_blocker",
     "sync_clinician_canal",
     "sync_clinician_canal_checked",
