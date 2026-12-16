@@ -666,11 +666,20 @@ def _checked_observability_ratio(value: Optional[float]) -> Optional[float]:
 
 
 def p2v_diagnostics(result: reg_p2v.PointToVolumeResult) -> dict[str, Any]:
-    """Chẩn đoán P2V thuần số hữu hạn (0 PHI, 0 NaN/Inf), ghi nhận khoảng cách trên ngưỡng observability."""
+    """Chẩn đoán P2V thuần số hữu hạn (0 PHI, 0 NaN/Inf), ghi nhận khoảng cách trên ngưỡng observability & nhiễu kim loại."""
     obs_ratio = _checked_observability_ratio(getattr(result, "observability_ratio", None))
     threshold = float(reg_p2v._OBS_MIN_SV_RATIO)
     margin = None if obs_ratio is None else float(obs_ratio - threshold)
     headroom_ratio = None if obs_ratio is None else float(obs_ratio / threshold)
+    raw_metal = getattr(result, "metal_artifact_fraction", 0.0)
+    if isinstance(raw_metal, (bool, np.bool_)) or not isinstance(raw_metal, (int, float, np.integer, np.floating)):
+        raise reg.RegistrationError("metal_artifact_fraction: cần số thực hữu hạn trong [0, 1]")
+    metal_frac = float(raw_metal)
+    if not math.isfinite(metal_frac) or not (0.0 <= metal_frac <= 1.0):
+        raise reg.RegistrationError("metal_artifact_fraction: cần số thực hữu hạn trong [0, 1]")
+    weight_mode = getattr(result, "robust_weight_mode", "huber")
+    if type(weight_mode) is not str or weight_mode not in reg_p2v._VALID_ROBUST_WEIGHT_MODES:
+        raise reg.RegistrationError("robust_weight_mode không hợp lệ")
     rms_mm = float(result.rms_mm)
     inlier_fraction = float(result.inlier_fraction)
     spread_ratio = float(result.spread_ratio)
@@ -692,6 +701,8 @@ def p2v_diagnostics(result: reg_p2v.PointToVolumeResult) -> dict[str, Any]:
         "observability_threshold": threshold,
         "observability_margin": margin,
         "observability_headroom_ratio": headroom_ratio,
+        "metal_artifact_fraction": metal_frac,
+        "robust_weight_mode": weight_mode,
         "rms_mm": rms_mm,
         "inlier_fraction": inlier_fraction,
         "spread_ratio": spread_ratio,
@@ -981,6 +992,7 @@ def refine_p2v(
     vertices: np.ndarray, volume: RegistrationVolume, seed: np.ndarray, base_pose: np.ndarray,
     preset: RegistrationPreset, *, landmark_iso: Optional[float] = None,
     eval_ios: Optional[np.ndarray] = None, eval_cbct: Optional[np.ndarray] = None,
+    robust_metal_clip_percentile: Optional[float] = None, robust_weight_mode: str = "huber",
 ) -> reg_p2v.PointToVolumeResult:
     """Select crowns at the original pose and solve from the current, unrounded preview."""
     seed, base_pose = _checked_pose(seed), _checked_pose(base_pose)
@@ -1011,6 +1023,8 @@ def refine_p2v(
         heldout_ios_mm=eval_ios, heldout_lps_mm=eval_cbct,
         min_spread_ratio=preset.registration.min_landmark_spread_ratio,
         min_inlier_fraction=preset.registration.min_icp_fitness,
+        robust_metal_clip_percentile=robust_metal_clip_percentile,
+        robust_weight_mode=robust_weight_mode,
     )
     _checked_observability_ratio(result.observability_ratio)
     return result
@@ -1116,3 +1130,128 @@ def auto_mesh_index(bundle: Any) -> int:
     hits = [i for i, m in enumerate(bundle.meshes)
             if any(w in m.name.lower() for w in words) or m.name.lower().endswith(suffix)]
     return hits[0] if len(hits) == 1 else -1
+
+
+# --- V2-83: đề xuất đăng ký Dual-Scan bằng hạt cản quang (hàm mất răng toàn bộ) ------------------------
+
+def dual_scan_diagnostics(proposal: reg_auto.DualScanMarkerProposal) -> dict[str, Any]:
+    """Chẩn đoán Dual-Scan thuần số hữu hạn (0 PHI, 0 NaN/Inf, an toàn JSON allow_nan=False)."""
+    if not isinstance(proposal, reg_auto.DualScanMarkerProposal):
+        raise reg.RegistrationError("proposal: cần DualScanMarkerProposal")
+    if proposal.status not in (reg_auto.STATUS_ESTIMATED, reg_auto.STATUS_UNKNOWN):
+        raise reg.RegistrationError(f"Trạng thái Dual-Scan không hợp lệ: {proposal.status!r}")
+    if proposal.review_status != reg_auto.REVIEW_STATUS or proposal.requires_doctor_confirmation is not True:
+        raise reg.RegistrationError("Đề xuất Dual-Scan phải giữ nhãn draft_ai và requires_doctor_confirmation=True")
+    if proposal.frame != "CBCT_LPS":
+        raise reg.RegistrationError(f"Hệ tọa độ Dual-Scan phải là CBCT_LPS, nhận {proposal.frame!r}")
+
+    rms_val = None if proposal.rms_mm is None else float(proposal.rms_mm)
+    max_val = None if proposal.max_error_mm is None else float(proposal.max_error_mm)
+    if rms_val is not None and (not math.isfinite(rms_val) or rms_val < 0.0):
+        raise reg.RegistrationError("rms_mm không hữu hạn hoặc âm")
+    if max_val is not None and (not math.isfinite(max_val) or max_val < 0.0):
+        raise reg.RegistrationError("max_error_mm không hữu hạn hoặc âm")
+
+    clean_metrics: dict[str, Any] = {}
+    for key, val in proposal.metrics.items():
+        if val is None or isinstance(val, bool):
+            clean_metrics[str(key)] = val
+        elif isinstance(val, (int, np.integer)):
+            clean_metrics[str(key)] = int(val)
+        elif isinstance(val, (float, np.floating)):
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise reg.RegistrationError(f"Chỉ số Dual-Scan {key!r} không hữu hạn")
+            clean_metrics[str(key)] = fval
+
+    return {
+        "status": str(proposal.status),
+        "review_status": str(proposal.review_status),
+        "frame": str(proposal.frame),
+        "method": str(proposal.method),
+        "requires_doctor_confirmation": True,
+        "n_matched": int(len(proposal.matched_cbct_indices)),
+        "matched_cbct_indices": [int(i) for i in proposal.matched_cbct_indices],
+        "matched_denture_indices": [int(i) for i in proposal.matched_denture_indices],
+        "rms_mm": rms_val,
+        "max_error_mm": max_val,
+        "reasons": [str(r) for r in proposal.reasons],
+        "metrics": clean_metrics,
+    }
+
+
+def propose_dual_scan_registration(
+    cbct_markers_lps: Any,
+    denture_markers_lps: Any,
+    *,
+    preset: Optional[RegistrationPreset] = None,
+    session: Any = None,
+    max_rms_mm: Optional[float] = None,
+    max_marker_error_mm: Optional[float] = None,
+    pair_distance_tol_mm: Optional[float] = None,
+    min_matched_markers: int = 4,
+    max_markers: int = 12,
+    min_marker_separation_mm: float = 1.0,
+    min_spread_ratio: Optional[float] = None,
+    min_planarity_sv_ratio: float = 0.05,
+    max_scale_deviation: Optional[float] = None,
+    ambiguity_rms_ratio: float = 0.75,
+    ambiguity_rms_margin_mm: float = 0.25,
+    distinct_angle_deg: float = 5.0,
+    distinct_shift_mm: float = 1.0,
+) -> reg_auto.DualScanMarkerProposal:
+    """API mỏng Bước 4 cho đăng ký Dual-Scan hạt cản quang (hàm mất răng toàn bộ).
+
+    Trả về ``DualScanMarkerProposal`` nhãn ``ESTIMATED / draft_ai`` (hoặc ``UNKNOWN`` fail-closed).
+    Tuyệt đối bất biến ``ReviewGraph`` (không bao giờ tự duyệt Bước 4/8/9 hay ghi vào trạng thái đã duyệt).
+    """
+    if preset is not None:
+        if not isinstance(preset, RegistrationPreset) or preset.preset_source != "bsr_observed":
+            raise reg.RegistrationError("Preset đăng ký Dual-Scan không hợp lệ")
+    # session (nếu truyền vào) chỉ kiểm tra tính tồn tại hợp lệ, TUYỆT ĐỐI không ghi/duyệt ReviewGraph.
+    _ = session
+
+    eff_rms = (
+        (float(preset.registration.max_heldout_tre_mm) if preset is not None else 0.5)
+        if max_rms_mm is None
+        else max_rms_mm
+    )
+    eff_spread = (
+        (float(preset.registration.min_landmark_spread_ratio) if preset is not None else 0.10)
+        if min_spread_ratio is None
+        else min_spread_ratio
+    )
+    eff_scale = (
+        (min(float(preset.registration.max_scale_deviation), 0.025) if preset is not None else 0.025)
+        if max_scale_deviation is None
+        else max_scale_deviation
+    )
+
+    proposal = reg_auto.register_dual_scan_markers(
+        cbct_markers_lps,
+        denture_markers_lps,
+        max_rms_mm=eff_rms,
+        max_marker_error_mm=max_marker_error_mm,
+        pair_distance_tol_mm=pair_distance_tol_mm,
+        min_matched_markers=min_matched_markers,
+        max_markers=max_markers,
+        min_marker_separation_mm=min_marker_separation_mm,
+        min_spread_ratio=eff_spread,
+        min_planarity_sv_ratio=min_planarity_sv_ratio,
+        max_scale_deviation=eff_scale,
+        ambiguity_rms_ratio=ambiguity_rms_ratio,
+        ambiguity_rms_margin_mm=ambiguity_rms_margin_mm,
+        distinct_angle_deg=distinct_angle_deg,
+        distinct_shift_mm=distinct_shift_mm,
+    )
+
+    if proposal.status == reg_auto.STATUS_ESTIMATED:
+        if proposal.transform_denture_to_cbct is None:
+            raise reg.RegistrationError("Đề xuất Dual-Scan ESTIMATED thiếu ma trận biến đổi")
+        _checked_pose(proposal.transform_denture_to_cbct)
+    elif proposal.transform_denture_to_cbct is not None:
+        raise reg.RegistrationError("Đề xuất Dual-Scan UNKNOWN không được xuất ma trận biến đổi")
+
+    # Kiểm chứng chẩn đoán thuần số hữu hạn (0 NaN/Inf, 0 PHI)
+    dual_scan_diagnostics(proposal)
+    return proposal
