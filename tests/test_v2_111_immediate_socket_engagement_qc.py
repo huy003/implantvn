@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 from typing import Any, Tuple
+import unicodedata
 
 import numpy as np
 import pytest
@@ -1201,3 +1202,397 @@ def test_failure_reason_enum_is_closed_and_ascii_technical() -> None:
     }
     assert set(SOCKET_ENGAGEMENT_FAILURE_REASONS) == expected
     assert len(SOCKET_ENGAGEMENT_FAILURE_REASONS) == 6
+
+
+# --------------------------------------------------------------------------- 9. AUDIT-V2111 R2 Regression Tests (P1-1..P2-2)
+
+
+def test_r2_p1_1_subvoxel_shift_and_leading_air_sliver_preserve_gap_and_apical() -> None:
+    # Voxel-aligned phantom: void_y=[2.0, 5.0], void_z=[0.0, 6.0], bone_y=[-6.0, 7.0] -> gap>=3.0, plate=2.0, apical=4.0
+    bone, void, origin, spacing, direction = _make_analytical_socket_phantom(
+        spacing_mm=0.25,
+        bone_y=(-6.0, 7.0),
+        void_y=(2.0, 5.0),
+        void_z=(0.0, 6.0),
+    )
+    thr = _make_standard_thresholds(min_apical=4.0, max_gap=2.0, min_plate=1.5)
+
+    ref = evaluate_immediate_socket_engagement_qc(
+        bone, void, origin, spacing, direction, _make_standard_spec(),
+        thresholds=thr, bone_geometry_certified=True, probe_max_mm=7.0,
+    )
+    assert ref.status == "FAIL"
+    assert ref.graft_recommended_for_jumping_gap is True
+    assert ref.buccal_jumping_gap_mm >= 3.0 - 1e-9
+    assert abs(ref.min_buccal_plate_mm - 2.0) < 1e-9
+    assert abs(ref.apical_engagement_mm - 4.0) < 1e-9
+
+    # 1. Sub-voxel implant shift dy = -0.010 mm (0.01 mm native sliver before void): MUST NOT erase gap or inflate apical!
+    spec_shift = SocketImplantSpec(
+        site_id="IMP-46",
+        platform_lps=(0.0, -0.010, 0.0),
+        axis_lps=(0.0, 0.0, 1.0),
+        buccal_dir_lps=(0.0, 1.0, 0.0),
+        implant_diameter_mm=4.0,
+        implant_length_mm=10.0,
+    )
+    res_shift = evaluate_immediate_socket_engagement_qc(
+        bone, void, origin, spacing, direction, spec_shift,
+        thresholds=thr, bone_geometry_certified=True, probe_max_mm=7.0,
+    )
+    assert res_shift.status == "FAIL"
+    assert res_shift.graft_recommended_for_jumping_gap is True
+    assert "JUMPING_GAP_REQUIRES_GRAFT" in res_shift.failure_reasons
+    assert res_shift.buccal_jumping_gap_mm >= 3.0
+    assert abs(res_shift.min_buccal_plate_mm - 2.0) < 1e-9
+    assert abs(res_shift.apical_engagement_mm - 4.0) < 1e-9
+
+    # 2. Sub-voxel grid shift +0.10 mm (< 0.5 voxel = 0.125 mm) in Y: MUST preserve gap & apical engagement!
+    origin_shifted = origin + np.array([0.0, 0.10, 0.0], dtype=np.float64)
+    res_gshift = evaluate_immediate_socket_engagement_qc(
+        bone, void, origin_shifted, spacing, direction, _make_standard_spec(),
+        thresholds=thr, bone_geometry_certified=True, probe_max_mm=7.0,
+    )
+    assert res_gshift.status == "FAIL"
+    assert res_gshift.graft_recommended_for_jumping_gap is True
+    assert "JUMPING_GAP_REQUIRES_GRAFT" in res_gshift.failure_reasons
+    assert res_gshift.buccal_jumping_gap_mm >= 3.09
+    assert abs(res_gshift.min_buccal_plate_mm - 2.0) < 1e-9
+    assert abs(res_gshift.apical_engagement_mm - 4.0) < 1e-9
+
+    # 3. Leading air sliver (b0=False, v0=False for y in [2.0, 2.25) before void_y=[2.25, 5.0]): MUST NOT return gap=0!
+    bone_air, void_air, origin_a, sp_a, dir_a = _make_analytical_socket_phantom(
+        spacing_mm=0.25,
+        bone_y=(-6.0, 7.0),
+        void_y=(2.25, 5.0),
+        void_z=(0.0, 6.0),
+    )
+    s = 0.25
+    xs = origin_a[0] + np.arange(bone_air.shape[2]) * s
+    ys = origin_a[1] + np.arange(bone_air.shape[1]) * s
+    zs = origin_a[2] + np.arange(bone_air.shape[0]) * s
+    zz, yy, xx = np.meshgrid(zs, ys, xs, indexing="ij")
+    # Punch leading air sliver at y in [2.0, 2.25), z in [0.0, 6.0)
+    bone_air = bone_air & ~((yy >= 2.0) & (yy < 2.25) & (zz >= 0.0) & (zz < 6.0) & (np.abs(xx) <= 4.5))
+    res_air = evaluate_immediate_socket_engagement_qc(
+        bone_air, void_air, origin_a, sp_a, dir_a, _make_standard_spec(),
+        thresholds=thr, bone_geometry_certified=True, probe_max_mm=7.0,
+    )
+    assert res_air.status == "FAIL"
+    assert res_air.graft_recommended_for_jumping_gap is True
+    assert "JUMPING_GAP_REQUIRES_GRAFT" in res_air.failure_reasons
+    assert res_air.buccal_jumping_gap_mm >= 3.0 - 1e-9
+    assert abs(res_air.min_buccal_plate_mm - 2.0) < 1e-9
+    assert abs(res_air.apical_engagement_mm - 4.0) < 1e-9
+
+
+def test_r2_p1_2_se3_1000mm_exact_boundary_verdict_invariant_oblique_and_irrational() -> None:
+    se3_cases = [
+        ((1.0, 2.0, 3.0), 37.5, (1000.0, -850.0, 1125.0)),
+        ((-2.0, 1.0, 0.5), 118.2, (-1050.0, 1200.0, -980.0)),
+        ((0.3, -0.7, 0.9), 213.7, (1333.3, 1001.7, -1444.9)),
+        ((0.0, 1.0, 0.0), 90.0, (1000.0, 1000.0, 1000.0)),
+        ((1.0, -1.0, 1.0), 179.4, (-999.5, -1000.5, 1000.25)),
+        ((-0.6, 0.5, 0.7), 131.5, (-1120.0, 1045.0, -990.0)),
+    ]
+
+    # (a) Axis-aligned irrational gap (3/cos(30 deg) - 2): thresholds set EXACTLY equal to ref metrics
+    bone, void, origin, spacing, direction = _make_analytical_socket_phantom()
+    spec = _make_standard_spec()
+    ref0 = evaluate_immediate_socket_engagement_qc(
+        bone, void, origin, spacing, direction, spec,
+        thresholds=_make_standard_thresholds(), bone_geometry_certified=True,
+    )
+    thr_exact = SocketEngagementThresholds(
+        min_apical_engagement_mm=ref0.apical_engagement_mm,
+        min_circumferential_contact_deg=270.0,
+        max_ungrafted_jumping_gap_mm=ref0.buccal_jumping_gap_mm,
+        min_buccal_plate_mm=ref0.min_buccal_plate_mm,
+        min_palatal_engagement_fraction=ref0.palatal_engagement_fraction,
+    )
+    ref_b = evaluate_immediate_socket_engagement_qc(
+        bone, void, origin, spacing, direction, spec, thresholds=thr_exact, bone_geometry_certified=True,
+    )
+    assert ref_b.status == "PASS" and ref_b.graft_recommended_for_jumping_gap is False
+    for axis, ang, shift in se3_cases:
+        R = _rotation_matrix(axis, ang)
+        t = np.asarray(shift, dtype=np.float64)
+        spec_t = SocketImplantSpec(
+            site_id=spec.site_id,
+            platform_lps=tuple((R @ np.asarray(spec.platform_lps) + t).tolist()),
+            axis_lps=tuple((R @ np.asarray(spec.axis_lps)).tolist()),
+            buccal_dir_lps=tuple((R @ np.asarray(spec.buccal_dir_lps)).tolist()),
+            implant_diameter_mm=spec.implant_diameter_mm,
+            implant_length_mm=spec.implant_length_mm,
+        )
+        got = evaluate_immediate_socket_engagement_qc(
+            bone, void, R @ origin + t, spacing, R @ direction, spec_t,
+            thresholds=thr_exact, bone_geometry_certified=True,
+        )
+        assert got.status == "PASS" and got.passed is True and got.graft_recommended_for_jumping_gap is False
+        diag = immediate_socket_engagement_diagnostics(got, case_tag="IMP-46")
+        assert diag["overall_status"] == "PASS"
+
+    # (b) Oblique anisotropic (0.15, 0.25, 0.50) tilted implant with exact-boundary thresholds
+    nx, ny, nz = 120, 88, 52
+    sp_aniso = np.array([0.15, 0.25, 0.50], dtype=np.float64)
+    orig_a = np.array([-9.0, -11.0, -4.0], dtype=np.float64)
+    dir_a = _rotation_matrix((0.2, 0.9, -0.3), 14.0)
+    iz, iy, ix = np.indices((nz, ny, nx), dtype=np.float64)
+    px = ix * sp_aniso[0] - 9.0
+    py = iy * sp_aniso[1] - 11.0
+    pz = iz * sp_aniso[2] - 4.0
+    bone_a = (np.abs(px) <= 8.0) & (py >= -7.0) & (py <= 6.0) & (pz >= -3.0) & (pz <= 16.0)
+    void_a = (np.abs(px) <= 5.5) & (py >= 0.5) & (py <= 3.0) & (pz >= -3.0) & (pz <= 5.0)
+    plat_lps = orig_a + dir_a @ np.array([9.0, 11.0, 4.0], dtype=np.float64)
+    ax_lps = dir_a @ np.array([math.sin(math.radians(18.0)), 0.0, math.cos(math.radians(18.0))], dtype=np.float64)
+    buc_lps = dir_a @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    spec_a = SocketImplantSpec("IMP-12", tuple(plat_lps.tolist()), tuple(ax_lps.tolist()), tuple(buc_lps.tolist()), 3.5, 10.0)
+    ref_a0 = evaluate_immediate_socket_engagement_qc(
+        bone_a, void_a, orig_a, sp_aniso, dir_a, spec_a,
+        thresholds=_make_standard_thresholds(min_apical=2.0, max_gap=4.0, min_plate=0.5),
+        bone_geometry_certified=True,
+    )
+    thr_a_exact = SocketEngagementThresholds(
+        min_apical_engagement_mm=ref_a0.apical_engagement_mm,
+        min_circumferential_contact_deg=240.0,
+        max_ungrafted_jumping_gap_mm=ref_a0.buccal_jumping_gap_mm,
+        min_buccal_plate_mm=ref_a0.min_buccal_plate_mm,
+        min_palatal_engagement_fraction=ref_a0.palatal_engagement_fraction,
+    )
+    ref_a = evaluate_immediate_socket_engagement_qc(
+        bone_a, void_a, orig_a, sp_aniso, dir_a, spec_a, thresholds=thr_a_exact, bone_geometry_certified=True,
+    )
+    assert ref_a.status == "PASS"
+    for axis, ang, shift in se3_cases:
+        R = _rotation_matrix(axis, ang)
+        t = np.asarray(shift, dtype=np.float64)
+        spec_at = SocketImplantSpec(
+            "IMP-12",
+            tuple((R @ plat_lps + t).tolist()),
+            tuple((R @ ax_lps).tolist()),
+            tuple((R @ buc_lps).tolist()),
+            3.5,
+            10.0,
+        )
+        got_a = evaluate_immediate_socket_engagement_qc(
+            bone_a, void_a, R @ orig_a + t, sp_aniso, R @ dir_a, spec_at,
+            thresholds=thr_a_exact, bone_geometry_certified=True,
+        )
+        assert got_a.status == "PASS" and got_a.passed is True and got_a.graft_recommended_for_jumping_gap is False
+        assert immediate_socket_engagement_diagnostics(got_a, case_tag="IMP-12")["overall_status"] == "PASS"
+
+
+def test_r2_p1_3_focal_labial_dehiscence_azimuthal_and_axial_nyquist() -> None:
+    thr = _make_standard_thresholds(min_plate=1.5)
+    spec = _make_standard_spec()
+
+    # 1. 0.25 mm (1-voxel) x 5 mm labial dehiscence at x in [0.25, 0.50) caught at default n_angles=36!
+    bone1, void1, orig1, sp1, dir1 = _make_analytical_socket_phantom()
+    s = 0.25
+    xs = orig1[0] + np.arange(bone1.shape[2]) * s
+    ys = orig1[1] + np.arange(bone1.shape[1]) * s
+    zs = orig1[2] + np.arange(bone1.shape[0]) * s
+    zz, yy, xx = np.meshgrid(zs, ys, xs, indexing="ij")
+    bone1 = bone1 & ~((xx >= 0.25) & (xx < 0.50) & (yy >= 3.0) & (zz >= 0.5) & (zz < 5.5))
+    res1 = evaluate_immediate_socket_engagement_qc(
+        bone1, void1, orig1, sp1, dir1, spec, thresholds=thr, bone_geometry_certified=True, n_angles=36,
+    )
+    assert res1.status == "FAIL"
+    assert "BUCCAL_PLATE_THIN_OR_DEHISCENCE" in res1.failure_reasons
+    assert abs(res1.min_buccal_plate_mm - 0.0) < 1e-12
+
+    # 2. 2.0 x 6.0 mm off-center labial dehiscence inside +/-30 deg caught even at coarse n_angles=8!
+    bone2, void2, orig2, sp2, dir2 = _make_analytical_socket_phantom()
+    bone2 = bone2 & ~((xx >= 0.50) & (xx < 2.50) & (yy >= 3.0) & (zz >= 0.0) & (zz < 6.0))
+    res2 = evaluate_immediate_socket_engagement_qc(
+        bone2, void2, orig2, sp2, dir2, spec, thresholds=thr, bone_geometry_certified=True, n_angles=8,
+    )
+    assert res2.status == "FAIL"
+    assert "BUCCAL_PLATE_THIN_OR_DEHISCENCE" in res2.failure_reasons
+    assert abs(res2.min_buccal_plate_mm - 0.0) < 1e-12
+
+    # 3. Long implant L=30.0 with sz=0.10 (> 256 slices): 1-voxel z-hole at [11.9, 12.0) MUST be caught!
+    nx3, ny3, nz3 = 64, 64, 340
+    sp3 = np.array([0.25, 0.25, 0.10], dtype=np.float64)
+    orig3 = np.array([-8.0 + 0.125, -8.0 + 0.125, -1.0 + 0.05], dtype=np.float64)
+    dir3 = np.eye(3, dtype=np.float64)
+    x3 = orig3[0] + np.arange(nx3, dtype=np.float64) * sp3[0]
+    y3 = orig3[1] + np.arange(ny3, dtype=np.float64) * sp3[1]
+    z3 = orig3[2] + np.arange(nz3, dtype=np.float64) * sp3[2]
+    zz3, yy3, xx3 = np.meshgrid(z3, y3, x3, indexing="ij")
+    bone3 = (np.abs(xx3) < 6.0) & (yy3 >= -6.0) & (yy3 < 5.0) & (zz3 >= 0.0) & (zz3 < 32.0)
+    void3 = (np.abs(xx3) < 4.5) & (yy3 >= 0.5) & (yy3 < 3.0) & (zz3 >= 0.0) & (zz3 < 15.0)
+    # Punch single 0.10 mm z-slice dehiscence at [11.9, 12.0) across buccal plate y >= 3.0
+    bone3 = bone3 & ~((zz3 >= 11.9) & (zz3 < 12.0) & (yy3 >= 3.0))
+    spec3 = _make_standard_spec(length_mm=30.0)
+    res3 = evaluate_immediate_socket_engagement_qc(
+        bone3, void3, orig3, sp3, dir3, spec3, thresholds=thr, bone_geometry_certified=True, n_depths=32,
+    )
+    assert res3.status == "FAIL"
+    assert "BUCCAL_PLATE_THIN_OR_DEHISCENCE" in res3.failure_reasons
+    assert abs(res3.min_buccal_plate_mm - 0.0) < 1e-12
+
+
+def test_r2_p1_4_all_36_phi_dicom_unicode_homoglyph_f06_bypasses_and_19_clean_labels() -> None:
+    bypasses_36 = [
+        "RequestedProcedureID-Q7",
+        "AdmissionID-Q7",
+        "D.O.B",
+        "D.O.B=20000101",
+        "D_O_B=20000101",
+        "S.D.T=0912345",
+        "B.N=Nguyen",
+        "Điện thoại",
+        unicodedata.normalize("NFD", "Điện thoại"),
+        "Căn cước",
+        "Chứng minh",
+        "1\u20dd23456789",
+        "1\u090323456789",
+        "D\u20ddO\u20ddB=20000101",
+        "M\u20ddR\u20ddN=8899",
+        "H\u20ddU",
+        "D\u20dd2",
+        "G\u20ddV_850",
+        "SITE\u20dd46",
+        "SITE\u090346",
+        "SITE\u202846",
+        "SITE\u202946",
+        "pa\u03c4ient",
+        "patie\u03b7t",
+        "H\u03bfu\u03b7sfield_850",
+        "850g\u03bd",
+        "850\u0261v",
+        "\u05012",
+        "\u043dU_850",
+        "SITE_\u03b146",
+        "HUvalue850",
+        "GVvalue850",
+        "CRNd2",
+        "c.o.r.t",
+        "b.m.d",
+        "t.r.a.b.e.c",
+        "m.i.n.e.r.a.l",
+    ]
+    for payload in bypasses_36:
+        with pytest.raises(SocketEngagementError) as e1:
+            _make_standard_spec(site_id=payload)
+        assert payload not in str(e1.value) and e1.value.__cause__ is None
+
+        with pytest.raises(SocketEngagementStepError) as e2:
+            immediate_socket_engagement_diagnostics(None, case_tag=payload)
+        assert payload not in str(e2.value) and e2.value.__cause__ is None
+
+    clean_19 = (
+        "IMP-46",
+        "QUAD_1",
+        "QUAD1",
+        "QUAD-1",
+        "ID_1",
+        "CAD2",
+        "MOD1",
+        "END4",
+        "GUIDED2",
+        "mand_1",
+        "huấn_luyện_mô_hình",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "adobe",
+        "Site-11.A",
+        "BUILD_1",
+        "GRID_3",
+        "FIELD_1",
+        "SEED_2",
+    )
+    for label in clean_19:
+        assert _make_standard_spec(site_id=label).site_id == label
+        diag = immediate_socket_engagement_diagnostics(None, case_tag=label)
+        assert diag["case_tag"] == label and diag["phi_free"] is True
+
+
+def test_r2_p2_1_overlapping_and_disjoint_masks_agree_identically_including_apex_fenestration() -> None:
+    thr = _make_standard_thresholds(min_apical=2.0)
+    spec = _make_standard_spec(length_mm=10.0)
+
+    # Deep extraction socket void_z=[0, 10.5] reaching past apex z=10.0: overlapping & disjoint MUST agree!
+    bone_ov, void_ov, origin, spacing, direction = _make_analytical_socket_phantom(
+        bone_z=(0.0, 14.0), void_y=(-4.5, 4.5), void_z=(0.0, 10.5),
+    )
+    bone_disj = bone_ov & (~void_ov)
+    res_ov = evaluate_immediate_socket_engagement_qc(
+        bone_ov, void_ov, origin, spacing, direction, spec, thresholds=thr, bone_geometry_certified=True,
+    )
+    res_disj = evaluate_immediate_socket_engagement_qc(
+        bone_disj, void_ov, origin, spacing, direction, spec, thresholds=thr, bone_geometry_certified=True,
+    )
+    assert res_ov.apex_fenestration_detected is True
+    assert res_disj.apex_fenestration_detected is True
+    assert "APEX_FENESTRATION_DETECTED" in res_ov.failure_reasons
+    assert res_ov == res_disj
+
+    # Standard socket void_z=[0, 6.0]: overlapping & disjoint also match bit-for-bit
+    bone_n, void_n, orig_n, sp_n, dir_n = _make_analytical_socket_phantom()
+    r1 = evaluate_immediate_socket_engagement_qc(
+        bone_n, void_n, orig_n, sp_n, dir_n, spec, thresholds=_make_standard_thresholds(), bone_geometry_certified=True,
+    )
+    r2 = evaluate_immediate_socket_engagement_qc(
+        bone_n & (~void_n), void_n, orig_n, sp_n, dir_n, spec, thresholds=_make_standard_thresholds(), bone_geometry_certified=True,
+    )
+    assert r1 == r2 and r1.status == "PASS"
+
+
+def test_r2_p2_2_mro_property_descriptor_and_evaluate_spec_validate_monkeypatch_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bone, void, origin, spacing, direction = _make_analytical_socket_phantom()
+    spec = _make_standard_spec()
+    thr = _make_standard_thresholds()
+    valid_qc = evaluate_immediate_socket_engagement_qc(
+        bone, void, origin, spacing, direction, spec, thresholds=thr, bone_geometry_certified=True,
+    )
+
+    # 1. Class-level @property descriptor on ImmediateSocketEngagementQC.site_id MUST be rejected by BOTH layers!
+    monkeypatch.setattr(ImmediateSocketEngagementQC, "site_id", property(lambda self: "PatientName=Nguyen"), raising=False)
+    with pytest.raises(SocketEngagementError):
+        ImmediateSocketEngagementQC.validate(valid_qc)
+    with pytest.raises(SocketEngagementStepError):
+        immediate_socket_engagement_diagnostics(valid_qc, case_tag="IMP-46")
+    monkeypatch.undo()
+
+    # 2. Monkeypatching SocketImplantSpec.validate MUST NOT allow invalid collar_height > length or PHI into evaluate()!
+    monkeypatch.setattr(SocketImplantSpec, "validate", lambda self: None)
+    forged_spec = SocketImplantSpec(
+        site_id="IMP-46",
+        platform_lps=(0.0, 0.0, 0.0),
+        axis_lps=(0.0, 0.0, 1.0),
+        buccal_dir_lps=(0.0, 1.0, 0.0),
+        implant_diameter_mm=4.0,
+        implant_length_mm=10.0,
+        collar_diameter_mm=4.5,
+        collar_height_mm=25.0,
+    )
+    with pytest.raises(SocketEngagementError):
+        evaluate_immediate_socket_engagement_qc(
+            bone, void, origin, spacing, direction, forged_spec, thresholds=thr, bone_geometry_certified=True,
+        )
+
+    forged_phi_spec = SocketImplantSpec(
+        site_id="PatientName=Nguyen",
+        platform_lps=(0.0, 0.0, 0.0),
+        axis_lps=(0.0, 0.0, 1.0),
+        buccal_dir_lps=(0.0, 1.0, 0.0),
+        implant_diameter_mm=4.0,
+        implant_length_mm=10.0,
+    )
+    with pytest.raises(SocketEngagementError):
+        evaluate_immediate_socket_engagement_qc(
+            bone, void, origin, spacing, direction, forged_phi_spec, thresholds=thr, bone_geometry_certified=True,
+        )
+
+    # 3. Monkeypatching SocketEngagementThresholds.validate MUST NOT allow negative threshold into evaluate()!
+    monkeypatch.setattr(SocketEngagementThresholds, "validate", lambda self: None)
+    forged_thr = SocketEngagementThresholds(-5.0, 270.0, 2.0, 1.5, 0.6)
+    with pytest.raises(SocketEngagementError):
+        evaluate_immediate_socket_engagement_qc(
+            bone, void, origin, spacing, direction, spec, thresholds=forged_thr, bone_geometry_certified=True,
+        )

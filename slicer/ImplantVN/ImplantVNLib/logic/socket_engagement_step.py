@@ -37,6 +37,11 @@ _UI_MAX_LABEL_LEN = 64
 _UI_MAX_SITES = 64
 _UI_MAX_ANGLES = 1024
 _UI_MAX_DEPTHS = 1024
+_UI_BOUNDARY_EPS = 1e-9
+_UI_FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
+_UI_DASH_MAP = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
 _UI_FAILURE_REASON_SET = frozenset(SOCKET_ENGAGEMENT_FAILURE_REASONS)
 _UI_VALID_STATUSES = frozenset({"PASS", "FAIL", "UNKNOWN"})
 _UI_ALLOWED_REAL_TYPES: Tuple[type, ...] = (int, float) + tuple(
@@ -135,6 +140,8 @@ _UI_DICOM_PS315_TAGS: Tuple[str, ...] = (
     "stationname",
     "deviceserialnumber",
     "accessionnumber",
+    "requestedprocedureid",
+    "admissionid",
     "studyid",
     "studydate",
     "seriesdate",
@@ -151,14 +158,20 @@ _UI_CONFUSABLE_MAP = str.maketrans(
         "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H",
         "\u0406": "I", "\u0419": "I", "\u041a": "K", "\u041c": "M", "\u041e": "O",
         "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
-        "\u0408": "J", "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e",
+        "\u0408": "J", "\u0500": "D", "\u04c0": "I",
+        "\u0430": "a", "\u0432": "b", "\u0441": "c", "\u0435": "e", "\u043d": "h",
         "\u04bb": "h", "\u0456": "i", "\u0439": "i", "\u043a": "k", "\u043c": "m",
         "\u043e": "o", "\u0440": "p", "\u0455": "s", "\u0442": "t", "\u0443": "y",
-        "\u0445": "x", "\u0458": "j", "\u0391": "A", "\u0392": "B", "\u0395": "E",
-        "\u0396": "Z", "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
-        "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y",
-        "\u03a7": "X", "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b9": "i",
-        "\u03ba": "k", "\u03bf": "o", "\u03c1": "p", "\u03c5": "u", "\u03c7": "x",
+        "\u0445": "x", "\u0458": "j", "\u0501": "d", "\u04cf": "l", "\u0454": "e",
+        "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+        "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+        "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+        "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n", "\u03b9": "i",
+        "\u03ba": "k", "\u03bd": "v", "\u03bf": "o", "\u03c1": "p", "\u03c4": "t",
+        "\u03c5": "u", "\u03c7": "x",
+        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
+        "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
+        "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
         "\u0110": "D", "\u0111": "d",
     }
 )
@@ -172,48 +185,75 @@ _UI_NINE_DIGITS_RE = re.compile(r"\d{9,}")
 _UI_CAMEL_SPLIT_RE = re.compile(
     r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])"
 )
+_UI_SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
 _UI_FORBIDDEN_LITERALS = frozenset(
     {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "true", "false", "null", "none"}
 )
 _UI_PHI_SUBSTR_RE = re.compile(
     r"patient(?:name|id|birth|address|phone|sex|age|comments)?"
-    r"|dateofbirth|birthdate|benhnhan|ngaysinh|hovaten|sodienthoai|diachi"
-    r"|hounsfield|misch|lekholm|zarb|matdoxuong|grayvalue|greyvalue|bonedensity|density"
-    r"|cccd|cmnd|mrn|ssn",
+    r"|dateofbirth|birthdate|birthtime|fullname|firstname|lastname|givenname|familyname|surname|myname"
+    r"|medicalrecord|nationalid|accessionnumber|accessionnum|requestedprocedureid|admissionid"
+    r"|benhnhan|ngaysinh|hovaten|hoten|dienthoai|diachi|cancuoc|chungminh"
+    r"|passport|bhyt|cccd|cmnd|mrn|ssn",
     re.IGNORECASE,
 )
 _UI_PHI_WORD_RE = re.compile(
     r"(?:^|[\W_])(?:"
     r"patient|dob|mrn|ssn|cccd|cmnd|sdt|bn"
-    r"|first[\s_.\-]*name|last[\s_.\-]*name|full[\s_.\-]*name"
+    r"|d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t|b[._-]?n"
+    r"|first[\s_.\-]*name|last[\s_.\-]*name|full[\s_.\-]*name|my[\s_.\-]*name"
     r"|birth[\s_.\-]*date|date[\s_.\-]*of[\s_.\-]*birth"
     r"|benh[\s_.\-]*nhan|ngay[\s_.\-]*sinh|ho[\s_.\-]*va[\s_.\-]*ten|ho[\s_.\-]+ten"
-    r"|so[\s_.\-]*dien[\s_.\-]*thoai|dia[\s_.\-]*chi"
-    r"|email|e[\s_.\-]*mail|phone|telephone|mobile"
-    r")(?:$|[\W_])",
+    r"|(?:so[\s_.\-]*)?dien[\s_.\-]*thoai|dia[\s_.\-]*chi|can[\s_.\-]*cuoc|chung[\s_.\-]*minh"
+    r"|email|e[\s_.\-]*mail|phone|telephone|mobile|address"
+    r")(?:$|[\W_0-9])",
     re.IGNORECASE,
 )
 _UI_PHI_DELIM_RE = re.compile(
-    r"(?:patient(?:name|id)?|dob|mrn|ssn|cccd|cmnd|sdt|bn|birth|name|email|phone|tel|benhnhan|ngaysinh|hoten)[\"']?\s*[:=]",
+    r"(?:patient(?:name|id)?|dob|d[._-]?o[._-]?b|mrn|m[._-]?r[._-]?n|ssn|s[._-]?s[._-]?n"
+    r"|cccd|c[._-]?c[._-]?c[._-]?d|cmnd|c[._-]?m[._-]?n[._-]?d|sdt|s[._-]?d[._-]?t|bn|b[._-]?n"
+    r"|birth|name|email|phone|tel|address|benhnhan|ngaysinh|hoten)[\"']?\s*[:=|#?&]",
     re.IGNORECASE,
 )
 _UI_PHI_UPPER_CODE_RE = re.compile(r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s]|$)")
 _UI_F06_UNIT_RE = re.compile(
     r"(?i:(?:^|[\W_])(?:h[\s_.\-/:]*u\.?|g[\s_.\-/:]*v\.?|bmd|gr[ae]y(?:[\s_.\-]*values?)?|cort(?:ical)?|trabec(?:ular)?|mineral|calibrated|mat[\s_.\-]*do(?:[\s_.\-]*xuong)?|xuong[\s_.\-]*loai[\s_.\-]*[1-5])(?:$|[\W_]))"
-    r"|(?i:(?:^|[\W_]|[A-Z]{2,})(?:hu|gv)[\s_.\-:=]*\d+)"
+    r"|(?i:(?:^|[\W_]|[A-Z]{2,})(?:hu|gv)[\s_.\-:=]*(?:\d+|val(?:ue)?|unit|mean|min|max|avg|std|med|cal(?:ibrated)?|score|density|bone))"
     r"|(?i:[0-9]+[\s_.\-]*(?:hu|gv)(?:$|[\W_]))"
     r"|(?:^|[\W_])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
     r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])"
     r"|(?i:(?:^|[\W_])d[\s_.\-/:]*[1-5](?:$|[\W_]))"
     r"|(?<=[a-z])D[\s_.\-/:]*[1-5](?:$|[\W_])"
-    r"|(?i:(?:^|[\W_])(?:site|bone|cbct|crown|tooth|imp|slv|arch|misch|lekholm|zarb|dens|density)d[\s_.\-/:]*[1-5](?:$|[\W_]))"
+    r"|(?<=[A-Z])d[\s_.\-/:]*[1-5](?:$|[\W_])"
+    r"|(?i:(?:^|[\W_])(?:site|bone|cbct|crown|crn|tooth|imp|slv|arch|misch|lekholm|zarb|dens|density|type|class|qual|grade|score|level|zone|region)[\s_.\-]*d[\s_.\-/:]*[1-5](?:$|[\W_]))"
 )
+_UI_F06_STRIPPED_RE = re.compile(
+    r"(?:hounsfield|misch|lekholm|zarb|matdoxuong|matdodinhluong|grayvalue|greyvalue|bonedensity|density"
+    r"|huvalue|gvvalue|cort|trabec|mineral|bmd|calibrated)"
+)
+
+
+def _ui_has_forbidden_unicode(text: str) -> bool:
+    return any(
+        ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in _UI_FORBIDDEN_UNICODE_CATS
+        for ch in text
+    )
+
+
+def _ui_has_non_latin_script_letter(text: str) -> bool:
+    for ch in text:
+        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
 
 
 def _ui_fold_for_scan(text: str) -> str:
     mapped = text.translate(_UI_CONFUSABLE_MAP)
-    nfkd = unicodedata.normalize("NFKD", mapped)
-    return "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
+    nfkc = unicodedata.normalize("NFKC", mapped)
+    nfd = unicodedata.normalize("NFD", nfkc)
+    no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))
+    no_marks = no_marks.replace("\u0111", "d").replace("\u0110", "D")
+    return no_marks.translate(_UI_DASH_MAP)
 
 
 def _ui_validate_label(value: Any, name: str) -> str:
@@ -222,17 +262,23 @@ def _ui_validate_label(value: Any, name: str) -> str:
         raise SocketEngagementStepError(f"{name}: phải là chuỗi str thuần")
     if not value or value != value.strip() or len(value) > _UI_MAX_LABEL_LEN:
         raise SocketEngagementStepError(f"{name}: chuỗi rỗng, có khoảng trắng biên hoặc vượt {_UI_MAX_LABEL_LEN} ký tự")
-    for ch in value:
-        cat = unicodedata.category(ch)
-        if ord(ch) < 32 or ord(ch) == 127 or cat in ("Cc", "Cf", "Cs", "Co", "Cn"):
-            raise SocketEngagementStepError(f"{name}: chứa ký tự điều khiển hoặc ký tự ẩn bị cấm")
+    if _ui_has_forbidden_unicode(value):
+        raise SocketEngagementStepError(f"{name}: chứa ký tự điều khiển hoặc ký tự ẩn bị cấm")
+    nfkc = unicodedata.normalize("NFKC", value)
+    if _ui_has_forbidden_unicode(nfkc):
+        raise SocketEngagementStepError(f"{name}: chứa ký tự điều khiển hoặc ký tự ẩn bị cấm")
+
+    nfkc_dash = nfkc.translate(_UI_DASH_MAP)
     folded = _ui_fold_for_scan(value)
     if folded.lower() in _UI_FORBIDDEN_LITERALS:
         raise SocketEngagementStepError(f"{name}: không được là literal đặc biệt bị cấm")
-    if _UI_NINE_DIGITS_RE.search(_UI_DIGIT_STRIP_RE.sub("", folded)) is not None:
+    if (
+        _UI_NINE_DIGITS_RE.search(_UI_DIGIT_STRIP_RE.sub("", nfkc_dash)) is not None
+        or _UI_NINE_DIGITS_RE.search(_UI_DIGIT_STRIP_RE.sub("", folded)) is not None
+    ):
         raise SocketEngagementStepError(f"{name}: từ chối chuỗi chứa >= 9 chữ số nghi ngờ PII/PHI")
     camel = _UI_CAMEL_SPLIT_RE.sub(" ", folded)
-    stripped_sep = re.sub(r"[\s_.\-/:=+,;]+", "", folded)
+    stripped_sep = _UI_SEP_STRIP_RE.sub("", folded.lower())
     if (
         _UI_DICOM_TAG_RE.search(folded) is not None
         or _UI_DICOM_TAG_RE.search(stripped_sep) is not None
@@ -243,22 +289,37 @@ def _ui_validate_label(value: Any, name: str) -> str:
         or _UI_PHI_DELIM_RE.search(folded) is not None
         or _UI_PHI_UPPER_CODE_RE.search(folded) is not None
     ):
-        raise SocketEngagementStepError(f"{name}: từ chối dấu hiệu PHI hoặc thẻ DICOM PS3.15")
-    if _UI_F06_UNIT_RE.search(folded) is not None or _UI_F06_UNIT_RE.search(camel) is not None:
-        raise SocketEngagementStepError(f"{name}: từ chối từ khóa mật độ xương định lượng bị cấm (F06)")
+        raise SocketEngagementStepError(f"{name}: từ chối nhãn vi phạm quy tắc PHI / DICOM PS3.15 (0 echo)")
+    if (
+        _UI_F06_UNIT_RE.search(nfkc_dash) is not None
+        or _UI_F06_UNIT_RE.search(folded) is not None
+        or _UI_F06_UNIT_RE.search(camel) is not None
+        or _UI_F06_STRIPPED_RE.search(stripped_sep) is not None
+    ):
+        raise SocketEngagementStepError(f"{name}: từ chối nhãn vi phạm quy tắc F06 (0 echo)")
     if _UI_PATH_OR_META_RE.search(value) is not None or _UI_PATH_OR_META_RE.search(folded) is not None:
-        raise SocketEngagementStepError(f"{name}: từ chối ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
+        raise SocketEngagementStepError(f"{name}: từ chối ký tự đường dẫn hoặc siêu ký tự bị cấm (0 echo)")
+    if _ui_has_non_latin_script_letter(value) or _ui_has_non_latin_script_letter(nfkc):
+        raise SocketEngagementStepError(f"{name}: từ chối ký tự chữ cái ngoài hệ Latin (0 echo)")
     try:
         reject_quantitative_density(value, _path=name)
         reject_quantitative_density(folded, _path=name)
+        reject_quantitative_density({value: ""}, _path=name)
     except BoneQualityError:
-        raise SocketEngagementStepError(f"{name}: từ chối chỉ số mật độ xương định lượng bị cấm (F06)") from None
+        raise SocketEngagementStepError(f"{name}: từ chối nhãn vi phạm quy tắc F06 (0 echo)") from None
     return value
 
 
 def _ui_check_dict(obj: Any, expected_cls: type, expected_fields: frozenset, name: str) -> Dict[str, Any]:
     if type(obj) is not expected_cls:
         raise SocketEngagementStepError(f"{name}: phải là đúng kiểu {expected_cls.__name__}")
+    for base in expected_cls.__mro__:
+        base_dict = base.__dict__
+        for field_name in expected_fields:
+            if field_name in base_dict:
+                attr = base_dict[field_name]
+                if hasattr(attr, "__get__") or hasattr(attr, "__set__") or hasattr(attr, "__delete__"):
+                    raise SocketEngagementStepError(f"{name}: phát hiện descriptor giả mạo trên thuộc tính {field_name}")
     inst_dict = object.__getattribute__(obj, "__dict__")
     if type(inst_dict) is not dict:
         raise SocketEngagementStepError(f"{name}: __dict__ phải là dict thuần")
@@ -357,7 +418,7 @@ def _ui_verify_site_qc(item: Any) -> Tuple[Dict[str, Any], str, List[str], bool,
     passed = _ui_req_bool(d, "passed")
     req_doc = _ui_req_bool(d, "requires_doctor_confirmation")
 
-    expected_graft = gap > thr["max_ungrafted_jumping_gap_mm"]
+    expected_graft = gap > thr["max_ungrafted_jumping_gap_mm"] + _UI_BOUNDARY_EPS
     if graft_rec is not expected_graft:
         raise SocketEngagementStepError("graft_recommended_for_jumping_gap mâu thuẫn với ngưỡng khoảng hở nhảy")
 
@@ -374,15 +435,15 @@ def _ui_verify_site_qc(item: Any) -> Tuple[Dict[str, Any], str, List[str], bool,
         exp_status, exp_passed, exp_reasons = "UNKNOWN", False, ["BONE_GEOMETRY_UNCERTIFIED"]
     else:
         exp_reasons = []
-        if apical < thr["min_apical_engagement_mm"]:
+        if apical < thr["min_apical_engagement_mm"] - _UI_BOUNDARY_EPS:
             exp_reasons.append("APICAL_ENGAGEMENT_INSUFFICIENT")
-        if plate < thr["min_buccal_plate_mm"]:
+        if plate < thr["min_buccal_plate_mm"] - _UI_BOUNDARY_EPS:
             exp_reasons.append("BUCCAL_PLATE_THIN_OR_DEHISCENCE")
-        if palatal < thr["min_palatal_engagement_fraction"]:
+        if palatal < thr["min_palatal_engagement_fraction"] - _UI_BOUNDARY_EPS:
             exp_reasons.append("PALATAL_ENGAGEMENT_INSUFFICIENT")
         if apex_fen:
             exp_reasons.append("APEX_FENESTRATION_DETECTED")
-        if gap > thr["max_ungrafted_jumping_gap_mm"]:
+        if gap > thr["max_ungrafted_jumping_gap_mm"] + _UI_BOUNDARY_EPS:
             exp_reasons.append("JUMPING_GAP_REQUIRES_GRAFT")
         if exp_reasons:
             exp_status, exp_passed = "FAIL", False
