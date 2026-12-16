@@ -1,0 +1,26 @@
+VERDICT: PASS
+
+# AUDIT-V256R3 · Independent Adversarial Re-Audit Round 3 (`6fc8d11..dbf0a60`)
+
+**Approve merge of `dbf0a60` (`0 P0 · 0 P1 · 0 P2`).** Diff `6fc8d11..dbf0a60` (`ivn/sinus.py`, `ivn/pano.py`, `tests/test_v2_56_sinus_and_pano_p0_p1.py`, `V2-56_DONE.md`) closes all three remaining findings from `AUDIT_V256R2.md` (**S-2b**, **PN-4**, **PN-6**) with zero regressions across all previously closed V2-56 / `AUDIT_V256` / `AUDIT_V256R` invariants, verified identically on `.venv` Python 3.14.6 (`NumPy 2.5.5`) and `PythonSlicer` 3.9.10 (`NumPy 1.26.4`) with `ivn.__file__=/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/AUDIT-V256R3/ivn/__init__.py`.
+
+## Round-3 Closure Verification (`0 P0 · 0 P1 · 0 P2`)
+- **P0 S-2b — CLOSED (`ivn/sinus.py:591–805`):** Inferior-cap stripping (3D component + columnar, `bz_min <= z0 + 0.25*span`, `bz_max <= z0 + 0.40*span`, no air below cap, `Bone_1 >= 1.0 mm` at `<= z0 + 0.68*span`) plus `first_tier_pool` anchor floor (`mean_z >= z0 + 0.32*span`) and `>= 1.8×` upper-cavity protection close every synthetic & real failure:
+  - **Verbatim `AUDIT_V256R2` repro:** atrophic `2.0 mm` floor vs `4.0 mm` mandible → **`mean_z = 18.00 mm, truncated_sinus = True, rbh = 2.00 mm`** (was `7.25, False`); offset mandible (`bz_min = 2.0 mm` above `z0 = 0`) → **`mean_z = 18.75 mm, truncated_sinus = True, rbh = 3.50 mm`** (was `6.75, False`).
+  - **Stress variants:** atrophic + 3D occlusal bridge (`n_b_comp == 1`) → `(18.00, True)`; offset + 3D bridge → `(18.75, True)`; 5-tier no-mandible (sinus + roof + ethmoid) → `(16.25, True)`; 6-tier (mandible + oral + atrophic 2 mm floor + sinus + roof + ethmoid) → `(14.75, True)`.
+  - **Real `real_upper` (`PythonSlicer` 3.9.10):** `oral(-18..+14)` → `38,747 vox, dz = +11.454 mm, trunc = True`; `z_lo = -18 / -25 / -35` → **`74,719 vox, dz = +13.709 mm, trunc = True`** at all three depths (was `16,100 vox, dz = -9.091 mm` oral cavity at `-25 / -35`!); `tall(-12..+28)` → `181,706 vox, dz = +19.272 mm, trunc = True`.
+- **P1 PN-4 — CLOSED (`ivn/pano.py:2093–2145`):** Tightening `is_dedicated_world_window` (`world_in_fov_frac > rel_in_fov_frac + 0.05` & `|z_min + z_max| > 1e-3`) and unifying `arch_relative` (`center_in_fov >= 0.50`) restores full `+1000 Z` invariance while preserving contract windows:
+  - Symmetric `vol Z ∈ [-15, 25], arch_z = 5, cfg = [-10, 20]` → `arch_relative → arch_relative`, **`max_diff = 0.000000 GV`** (was `5.0 GV`).
+  - Tighter-Z `vol Z ∈ [-15, 22], arch_z = 13, cfg = [-10, 20]` → `arch_relative → arch_relative`, **`max_diff = 0.000000 GV`** (was `PanoError`).
+  - Boundary & contract windows: `[0, 20]` `z=5` (`0.000000 GV`), `[-20, 0]` `z=10` (`0.000000 GV`), dedicated `z_shift = -15` `[-41, 11]` (`world_lps`, `z = [-41.0, 11.0]`), `z_shift = +35` `[11, 59]` + `+1000 Z` (`0.000000 GV`), and `cfg_z_oof = [-100, 100]` → raises `PanoError`.
+- **P2 PN-6 — CLOSED (`ivn/pano.py:891–942`):** Unified arbitrary-precision Python integer scanline (with Liang-Barsky `[-1, w] × [-1, h]` O(1) off-image fast reject) matches near and far `±2e9` / `±2^31` endpoints pixel-for-pixel with zero `int64` overflow:
+  - Steep negative `-1/5` (`(60, 10) → (38, 120)` vs `(60 - 2e8, 10 + 1e9)`) → **`(49.0, 65.0) == (49.0, 65.0)`** (was `None`, 109/110 px off); steep `+1/5` → `(51.0, 65.0)`; reversed `-1/5` → `(50.0, 64.0)`; slope `3/7` → `(62.5, 14.5)`; slope `1/5` → `(52.5, 30.5)`; horizontal `-2^31` → `(50.0, 60.0)`; vertical `2^31 - 1` → `(60.0, 60.0)`; off-image far miss & extreme diagonal `(-2^31, -2^31+100) → (2^31-1, 2^31-101)` → `None` (zero overflow).
+
+## Non-Regression, Real BlueSky Bundles & Gates
+- **Previously closed items intact:** **S-2a** stateless (0 caches in `sinus.py`, `-950/-450 SE(3)+100Z` & `real_upper SE(3)+100Z`: `rbh = 4.900, trunc = True, prot(L=2.0) = None`); **PN-1** (`R=12` & `real_lower` slab `16 mm`: `caustic_clamped = False, masked = 0`; horseshoe `r_min = 9.247` `(1,20,0)` → 1 band `[153..155]`); **PN-2** (asymmetric `q ∈ [-1.8, 2.0]` `yaw = +90°` `mid = 41.8014`; note extreme unilateral `q ∈ [-0.8, 2.0]` tilt `24.3°` remains bounded by `_MAX_POSTERIOR_CHORD_TILT_SIN = 0.35` to preserve `inv_y` rejection).
+- **Real BlueSky (`PythonSlicer` 3.9.10, `resource_guard.py`, no GUI):**
+  - `real_lower`: `hw=(61, 166), mid=46.073697, tz+1000 max_diff=0.000000 GV, 7-pose max_mid_err=2.84e-14, all_fdi_ok=True, slab16=(False, 0)`.
+  - `real_upper`: `hw=(61, 176), mid=46.451649, tz+1000 max_diff=0.000000 GV, 7-pose max_mid_err=2.40e-07, all_fdi_ok=True`; sinus `z_lo = -18/-25/-35` all `+13.709 mm`, stateless `LM SE(3)+100Z` `trunc=True, prot=None`.
+- **Tests & Gates (`resource_guard.py`, no GUI):**
+  - `pytest -q -n 1 tests/test_v2_56_sinus_and_pano_p0_p1.py tests/test_sinus_extra.py tests/test_pano_extra.py tests/contracts/test_wp02_pano.py tests/contracts/test_wp04b_sinus.py slicer/ImplantVN/tests/test_pano_step.py` → **`99 passed in 57.93s`**.
+  - `AST_39_OK 3`; `scripts/check_portability.py` → `0 violations`; `scripts/check_windows_readiness.py ivn slicer scripts` → `257 files, 0 findings`; `scripts/check_wp_gate.py --repo "$PWD" --wp V2-56 --base main` → `OK`; `git merge-tree --write-tree main HEAD` → clean tree `3818caa8db2b0902010dac28f01b1ecd241e02a0`.
