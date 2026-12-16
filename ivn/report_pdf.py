@@ -13,10 +13,14 @@
      không bao giờ thay bằng ``0`` hay ``0.0``.
   4. Mọi văn bản tường thuật (``narrative_text``) bắt buộc đi qua ``ivn.report_guard.guard``
      và kiểm tra chống tuyên bố HU/D1–D4 trước khi vào PDF.
-  5. Quét giá trị PHI (email, SĐT, dãy 9–12 chữ số kiểu CCCD/CMND) trong văn bản tự do
-     (``approved_by``, ``clinician_approval.note``, ``notes``, ...) — raise ``ReportPDFError``
-     TRƯỚC khi ghi PDF; thông báo lỗi không lặp lại giá trị bị chặn. Đây là quét theo mẫu
-     (best-effort), không thay thế việc bác sĩ rà soát và không phải khử định danh đầy đủ.
+  5. Quét giá trị PHI (email, SĐT VN/quốc tế, dãy 9–12 chữ số kiểu CCCD/CMND) đệ quy trên MỌI
+     chuỗi của ``case_data`` (kể cả dict/list lồng nhau) + ``narrative_text``, TRƯỚC
+     ``validate_case`` (để lỗi schema không echo PHI); ``render_sections_pdf`` (đường sản xuất
+     Slicer) và bản pure-python quét lại ``sections`` + ``case_id`` trước khi ghi bất kỳ byte nào.
+     Sau NFKC + bỏ ký tự Cf + chuẩn hóa gạch, token SHA-256/hex dài, UUID, OID, ngày ISO được mask
+     (không bị chặn nhầm). Raise ``ReportPDFError`` (thông báo không lặp lại giá trị bị chặn).
+     Đây là quét theo mẫu (best-effort), không thay thế việc bác sĩ rà soát và không phải khử
+     định danh đầy đủ.
 
 Biên tin cậy (trung thực):
 - ``generate_report_pdf`` / ``generate_report_pdf_from_file`` là đường tài liệu/dev: tin vào
@@ -32,6 +36,7 @@ Biên tin cậy (trung thực):
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -612,66 +617,151 @@ def _guard_narrative(narrative_text: str, case_data: dict[str, Any]) -> tuple[st
     return safe_text, False, []
 
 
-_PHI_EMAIL_RE = re.compile(r"\S+@\S+\.\S+")
-_PHI_PHONE_RES = (
-    re.compile(r"(?<![\d+])(?:\+84|0)[3-9]\d{8}(?!\d)"),
-    re.compile(r"(?<!\d)0\d{2,3}[-.\s]\d{3}[-.\s]\d{3,4}(?!\d)"),
+# --- Quét PHI theo giá trị (P2-1, AUDIT-V264) -----------------------------------------
+# Email: local@domain.TLD; TLD chữ cái >= 2 và phần domain trước dấu chấm cuối phải có chữ cái
+# (không chặn nhầm ``width@4.0mm`` / ``node@1.0.2``).
+_PHI_EMAIL_RE = re.compile(r"[\w.+-]+@(?P<dom>(?:[\w-]+\.)+[A-Za-z]{2,})(?![\w-])")
+# Token định danh kỹ thuật được MASK trước khi áp regex SĐT/CCCD (không phải PHI):
+_PHI_MASK_RES = (
+    # UUID RFC 4122
+    re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"),
+    # SHA-256 (64 hex), SHA-1/MD5/dài hơn: chuỗi hex >= 32 ký tự
+    re.compile(r"(?<![0-9a-zA-Z])(?:0[xX])?[0-9a-fA-F]{32,}(?![0-9a-zA-Z])"),
+    # SHA-256[:16] (real_plan.py:517) / short hash: 16..31 hex chứa chữ a-f (trừ nhãn CCCD ghép số)
+    re.compile(
+        r"(?<![0-9a-zA-Z])(?:0[xX])?"
+        r"(?![Cc]{3}[Dd]\d{9,12}(?![0-9a-zA-Z]))"
+        r"(?!\d{9,12}[Cc]{3}[Dd](?![0-9a-zA-Z]))"
+        r"(?=[0-9a-fA-F]{16,31}(?![0-9a-zA-Z]))[0-9a-fA-F]*[a-fA-F][0-9a-fA-F]*"
+    ),
+    # OID/DICOM UID dạng 1.2.826.0.1.3680043...
+    re.compile(r"(?<![\w.])[0-2](?:\.\d+){4,}(?!\d)"),
+    # Ngày ISO yyyy-mm-dd và dd-mm-yyyy / dd.mm.yyyy
+    re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"),
+    re.compile(r"(?<![\d])\d{1,2}[-./]\d{1,2}[-./]\d{4}(?!\d)"),
 )
-# Chuỗi 9–12 chữ số liên tiếp (CCCD/CMND); lookaround hex loại SHA-256/UUID và
-# chuỗi số dài hơn 12 (timestamp nén) khỏi kết quả khớp.
-_PHI_ID_NUMBER_RE = re.compile(r"(?<![0-9a-fA-F])\d{9,12}(?![0-9a-fA-F])")
+_PHI_SEP_SPACE_DASH = r"(?:\s*-\s*|\s+)"
+# SĐT liền khối: E.164 quốc tế (+CC..., 8..15 chữ số) hoặc VN (0xxxxxxxxx / 84xxxxxxxxx).
+_PHI_PHONE_CONTIGUOUS_RES = (
+    re.compile(r"(?<![\d.])\+[1-9]\d{7,14}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])(?:84|0)[1-9]\d{8,9}(?!\d)(?!\.\d)"),
+)
+# SĐT quốc tế có tách nhóm/ngoặc (+84 912 345 678, +84 912 345678, +1 (415) 555-2671, +84.912.345.678...);
+# tách nhánh chấm thuần với nhánh khoảng trắng/gạch để không chặn nhầm số thực có dấu (+12.345 67.890).
+_PHI_PHONE_INTL_RES = (
+    re.compile(r"(?<![\d.])\+\d{1,3}(?:\.\d{2,9}){2,4}(?!\d)(?!\.\d)"),
+    re.compile(
+        r"(?<![\d.])(?:\(\+\d{1,3}\)|\+\d{1,3})(?:[\s-]+|(?=\())(?:\(0\)\s*)?"
+        r"(?:\(\d{1,5}\)|\d{1,12})(?:" + _PHI_SEP_SPACE_DASH + r"\d{2,9}){0,4}(?!\d)(?!\.\d)"
+    ),
+)
+# SĐT nội địa có tách nhóm: 0912 345 678, 0912.345.678, 090 1234 567, (028) 3822-1234, 0912-345678...
+_PHI_PHONE_DOMESTIC_RES = (
+    re.compile(r"(?<![\d.])\(?0\d{1,3}\)?(?:\s*\.\s*\d{2,8}){2,4}(?!\d)(?!\.\d)"),
+    re.compile(r"(?<![\d.])\(?0\d{1,3}\)?(?:" + _PHI_SEP_SPACE_DASH + r"\d{2,8}){1,4}(?!\d)(?!\.\d)"),
+)
+# CMND 9 / CCCD 12 chữ số viết tách nhóm 3-3-3(-3).
+_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
+# Dãy 9–12 chữ số liên tiếp (CCCD/CMND); cho phép tiền/hậu tố chữ (CCCD0790..., 0790...a),
+# loại số thập phân (``123456789.5``) và timestamp hợp lệ yyyymmddHH[MM].
+_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
+_PHI_DASH_TRANSLATION = {
+    cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
+}
+_PHI_MAX_DEPTH = 40
 
 
-def _phi_value_kind(text: str, *, allow_id_number: bool = True) -> str | None:
-    """Trả nhãn loại PHI (không bao giờ trả lại chính giá trị) hoặc ``None``."""
+def _normalize_for_phi(text: str) -> str:
     cleaned = unicodedata.normalize("NFKC", text)
-    if _PHI_EMAIL_RE.search(cleaned):
-        return "email"
-    if any(rx.search(cleaned) for rx in _PHI_PHONE_RES):
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+    return cleaned.translate(_PHI_DASH_TRANSLATION)
+
+
+def _looks_like_compact_timestamp(run: str) -> bool:
+    """yyyymmddHH (10) hoặc yyyymmddHHMM (12) hợp lệ; CCCD bắt đầu bằng mã tỉnh 0xx nên không trùng."""
+    if len(run) not in (10, 12) or run[:2] not in ("19", "20"):
+        return False
+    month, day, hour = int(run[4:6]), int(run[6:8]), int(run[8:10])
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23):
+        return False
+    return len(run) == 10 or int(run[10:12]) <= 59
+
+
+def _phi_value_kind(text: str) -> str | None:
+    """Trả nhãn loại PHI (không bao giờ trả lại chính giá trị) hoặc ``None``."""
+    cleaned = _normalize_for_phi(text)
+    # Email trước khi mask (local-part có thể là chuỗi hex).
+    for m in _PHI_EMAIL_RE.finditer(cleaned):
+        dom = m.group("dom")
+        if re.search(r"[A-Za-z]", dom.rsplit(".", 1)[0]):
+            return "email"
+    for rx in _PHI_MASK_RES:
+        cleaned = rx.sub(" ", cleaned)
+    if any(rx.search(cleaned) for rx in _PHI_PHONE_CONTIGUOUS_RES):
         return "số điện thoại"
-    if allow_id_number and _PHI_ID_NUMBER_RE.search(cleaned):
+    for rx in _PHI_PHONE_INTL_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 8 <= digits <= 15:
+                return "số điện thoại"
+    for rx in _PHI_PHONE_DOMESTIC_RES:
+        for m in rx.finditer(cleaned):
+            digits = sum(ch.isdigit() for ch in m.group(0))
+            if 9 <= digits <= 15:
+                return "số điện thoại"
+    if _PHI_ID_GROUPED_RE.search(cleaned):
         return "số định danh 9–12 chữ số (CCCD/CMND)"
+    for m in _PHI_ID_RUN_RE.finditer(cleaned):
+        if not _looks_like_compact_timestamp(m.group(0)):
+            return "số định danh 9–12 chữ số (CCCD/CMND)"
     return None
 
 
-def _iter_free_text(value: Any):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _iter_free_text(item)
+def _safe_phi_path_key(key: Any) -> str:
+    """Khóa an toàn để đưa vào đường dẫn lỗi (khóa lạ/PHI -> ``?``)."""
+    if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", key) and _phi_value_kind(key) is None:
+        return key
+    return "?"
 
 
-def _reject_phi_values(case_data: dict[str, Any]) -> None:
-    """Fail closed nếu văn bản tự do in ra PDF chứa email/SĐT/CCCD (P2-1).
-
-    Chỉ quét các trường chuỗi được in ra PDF; thông báo lỗi chỉ nêu đường dẫn
-    trường + loại PHI, KHÔNG lặp lại giá trị bị chặn.
-    """
-    approval = case_data.get("clinician_approval")
-    decision = case_data.get("decision")
-    bone = case_data.get("bone_quality")
-    fields: list[tuple[str, Any, bool]] = [
-        # case_id: mã kỹ thuật IVN-..., chỉ chặn email/SĐT (dãy số dài trong mã ca là hợp lệ).
-        ("$.case_id", case_data.get("case_id"), False),
-        ("$.notes", case_data.get("notes"), True),
-    ]
-    if isinstance(approval, dict):
-        fields.append(("$.clinician_approval.approved_by", approval.get("approved_by"), True))
-        fields.append(("$.clinician_approval.note", approval.get("note"), True))
-    if isinstance(decision, dict):
-        fields.append(("$.decision.config_approved_by", decision.get("config_approved_by"), True))
-    if isinstance(bone, dict):
-        for key in ("cortical", "trabecular", "defect", "note"):
-            fields.append((f"$.bone_quality.{key}", bone.get(key), True))
-    for path, raw, allow_id in fields:
-        for text in _iter_free_text(raw):
-            kind = _phi_value_kind(text, allow_id_number=allow_id)
-            if kind is not None:
+def _scan_phi_obj(obj: Any, path: str, depth: int = 0) -> None:
+    """Quét đệ quy mọi chuỗi (giá trị và khóa) trong dict/list/tuple; raise ``ReportPDFError`` không echo."""
+    if depth > _PHI_MAX_DEPTH:
+        raise ReportPDFError(f"Từ chối xuất báo cáo: {path} lồng quá sâu để quét PHI an toàn.")
+    if isinstance(obj, str):
+        kind = _phi_value_kind(obj)
+        if kind is not None:
+            raise ReportPDFError(
+                f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                "giá trị đã bị chặn và không được in ra PDF."
+            )
+    elif isinstance(obj, Mapping):
+        for key, val in obj.items():
+            if isinstance(key, str) and _phi_value_kind(key) is not None:
                 raise ReportPDFError(
-                    f"Từ chối xuất báo cáo: {path} chứa dữ liệu nghi là PHI ({kind}); "
+                    f"Từ chối xuất báo cáo: khóa dưới {path} chứa dữ liệu nghi là PHI; "
                     "giá trị đã bị chặn và không được in ra PDF."
                 )
+            _scan_phi_obj(val, f"{path}.{_safe_phi_path_key(key)}", depth + 1)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for idx, val in enumerate(obj):
+            _scan_phi_obj(val, f"{path}[{idx}]", depth + 1)
+
+
+def _reject_phi_values(case_data: Any) -> None:
+    """Fail closed nếu BẤT KỲ chuỗi nào trong ``case_data`` (lồng nhau) chứa email/SĐT/CCCD.
+
+    Chạy TRƯỚC ``validate_case`` để thông báo lỗi schema không echo PHI. Thông báo lỗi chỉ nêu
+    đường dẫn trường (khóa an toàn) + loại PHI, KHÔNG lặp lại giá trị bị chặn.
+    """
+    if case_data is not None and not isinstance(case_data, (int, float, bool)):
+        _scan_phi_obj(case_data, "$")
+
+
+def _reject_phi_in_sections(sections: Any, case_id: Any) -> None:
+    """Cổng xuất PDF (kể cả Slicer ``render_sections_pdf``): quét ``sections`` + ``case_id``."""
+    _scan_phi_obj(str(case_id), "case_id")
+    _scan_phi_obj(sections, "sections")
 
 
 def build_report_sections(
@@ -690,12 +780,19 @@ def build_report_sections(
     Fail closed: ném ``ReportPDFError`` nếu ``case_data`` không hợp lệ hoặc
     ``require_approved=True`` khi ``review_status != "approved"``.
     """
+    # Quét PHI TRƯỚC validate_case: lỗi schema có thể lặp nguyên văn giá trị (vd. case_id).
+    _reject_phi_values(case_data)
+    if isinstance(narrative_text, str):
+        _scan_phi_obj(narrative_text, "narrative_text")
+    if isinstance(drill_protocol_blocked_reason, str):
+        _scan_phi_obj(drill_protocol_blocked_reason, "drill_protocol_blocked_reason")
+    if isinstance(drill_protocol_status_code, str):
+        _scan_phi_obj(drill_protocol_status_code, "drill_protocol_status_code")
+
     try:
         validate_case(case_data)
     except SchemaValidationError as exc:
         raise ReportPDFError(f"Hồ sơ ca không hợp lệ: {exc}") from exc
-
-    _reject_phi_values(case_data)
 
     if require_approved and case_data.get("review_status") != "approved":
         raise ReportPDFError(
@@ -753,6 +850,7 @@ def build_report_sections(
             "flagged_count": len(flagged),
         })
 
+    _reject_phi_in_sections(sections, case_data.get("case_id", ""))
     return sections
 
 
@@ -1432,11 +1530,14 @@ def _render_sections_pdf_pure_python(
 ) -> Path:
     """Pure-Python PDF 1.4 fallback for draft reports when matplotlib & Qt are unavailable.
 
+    Quét PHI ``sections`` + ``case_id`` trước khi dựng bất kỳ byte PDF nào (fail closed).
+
     Uses Standard-14 Courier (native WinAnsiEncoding for ASCII, ``Ø``, ``–``, ``×``, ``·``,
     and Latin-1 accents), Standard-14 Symbol (true ``≤``, ``≥``, ``≠`` glyphs), and crisp
     vector diacritic overlays for non-WinAnsi Vietnamese characters so visual rendering and
     ``/ToUnicode`` text extraction match strictly within A4 page bounds.
     """
+    _reject_phi_in_sections(sections, case_id)
     page_w = 595.28
     page_h = 841.89
     margin_x = 34.0
@@ -2001,6 +2102,8 @@ def render_sections_pdf(
         raise ReportPDFError("Đường dẫn đích là thư mục, không phải tệp PDF.")
 
     case_id = str(case_id)
+    # Cổng xuất sản xuất của Slicer: quét PHI trên sections + case_id trước khi tạo tệp tạm.
+    _reject_phi_in_sections(sections, case_id)
     try:
         matplotlib_mod, _fm, PdfPages, Figure, Rectangle = _import_matplotlib()
     except ReportPDFError:
@@ -2104,6 +2207,11 @@ def generate_report_pdf_from_file(
     knowledge_base_path: str | Path | None = None,
 ) -> Path:
     """Đọc ``case.json`` UTF-8 qua ``validate_case_file`` và xuất báo cáo PDF."""
+    try:
+        raw_obj = json.loads(Path(case_json_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw_obj = None  # để validate_case_file báo lỗi đọc/parse chuẩn
+    _reject_phi_values(raw_obj)  # trước validate: lỗi schema không được echo PHI
     try:
         case_data = validate_case_file(case_json_path)
     except SchemaValidationError as exc:
