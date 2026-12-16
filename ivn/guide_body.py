@@ -91,7 +91,10 @@ class GuideBodyError(GuideError):
 def _num(x: Any, name: str, *, positive: bool = True) -> float:
     if isinstance(x, (bool, np.bool_, str, bytes)) or not isinstance(x, (int, float, np.integer, np.floating)):
         raise GuideBodyError(f"{name}: {x!r} phải là số hữu hạn")
-    v = float(x)
+    try:
+        v = float(x)
+    except (OverflowError, ValueError) as exc:
+        raise GuideBodyError(f"{name}: số vượt phạm vi float") from exc
     if not math.isfinite(v):
         raise GuideBodyError(f"{name}: {x!r} không hữu hạn")
     if positive and v <= 0.0:
@@ -104,7 +107,7 @@ def _num(x: Any, name: str, *, positive: bool = True) -> float:
 def _vec3(x: Any, name: str) -> np.ndarray:
     try:
         a = np.asarray(x, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise GuideBodyError(f"{name}: cần 3 số") from exc
     if a.shape != (3,) or not np.all(np.isfinite(a)):
         raise GuideBodyError(f"{name}: cần 3 số hữu hạn")
@@ -1768,6 +1771,9 @@ def write_guide_body_stl(path: "str | Path", result: GuideBodyResult) -> int:
     return write_stl_binary(path, result.vertices, result.faces, note="K18 guide body")
 
 
+_MAX_BOSS_SEGMENTS = 512  # giới hạn số phân đoạn lưới CAD chống cạn bộ nhớ / tràn số (không phải ngưỡng lâm sàng)
+
+
 def build_fixation_pin_boss_mesh(
     pin: FixationPinSpec,
     *,
@@ -1785,7 +1791,7 @@ def build_fixation_pin_boss_mesh(
       một đoạn ``boss_length_mm``).
     - Fail closed (:class:`GuideBodyError`, con của :class:`GuideError`) nếu
       ``bore_radius_mm >= boss_outer_radius_mm``, có ``NaN``/``Inf``/``bool``/``np.bool_``,
-      ``n_segments < 8``, hoặc ``pin`` suy biến.
+      ``n_segments`` ngoài ``[8, 512]``, hoặc ``pin`` suy biến.
     """
     if not isinstance(pin, FixationPinSpec):
         raise GuideBodyError("pin phải là FixationPinSpec")
@@ -1795,10 +1801,13 @@ def build_fixation_pin_boss_mesh(
     if r_in >= r_out or (r_out - r_in) <= 1e-9:
         raise GuideBodyError("bore_radius_mm phải nhỏ hơn boss_outer_radius_mm")
     if isinstance(n_segments, (bool, np.bool_)) or not isinstance(n_segments, (int, np.integer)):
-        raise GuideBodyError("n_segments phải là số nguyên >= 8")
-    n = int(n_segments)
-    if n < 8:
-        raise GuideBodyError("n_segments phải >= 8")
+        raise GuideBodyError(f"n_segments phải là số nguyên trong [8, {_MAX_BOSS_SEGMENTS}]")
+    try:
+        n = int(n_segments)
+    except (OverflowError, ValueError) as exc:
+        raise GuideBodyError("n_segments vượt phạm vi số nguyên hợp lệ") from exc
+    if n < 8 or n > _MAX_BOSS_SEGMENTS:
+        raise GuideBodyError(f"n_segments phải nằm trong [8, {_MAX_BOSS_SEGMENTS}]")
 
     # Kiểm tra lại dữ liệu của pin ở chế độ fail closed (chặn dữ liệu bị sửa hoặc bool/NaN).
     vec_checks = [("pin.entry_lps", pin.entry_lps), ("pin.axis_lps", pin.axis_lps)]

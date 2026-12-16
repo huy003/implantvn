@@ -42,7 +42,7 @@ def _finite(x: object, name: str) -> float:
         raise GuideError(f"{name}: {x!r} phải là số hữu hạn")
     try:
         v = float(x)
-    except OverflowError as exc:
+    except (OverflowError, ValueError) as exc:
         raise GuideError(f"{name}: số vượt phạm vi float") from exc
     if not math.isfinite(v):
         raise GuideError(f"{name}: {x!r} không hữu hạn")
@@ -736,53 +736,94 @@ def _validate_bone_mask(bone_mask: object, bone_affine: object) -> Tuple[np.ndar
 
 
 def _pt_seg_dist_rel(p_rel: np.ndarray, d: np.ndarray) -> float:
-    """Khoảng cách Euclid từ điểm ``p_rel`` tới đoạn ``[0, d]`` trong hệ tọa độ tương đối."""
-    den = float(d @ d)
+    """Khoảng cách Euclid từ điểm ``p_rel`` tới đoạn ``[0, d]`` chuẩn hóa quy mô (chống tràn 1e200)."""
+    if not (np.all(np.isfinite(p_rel)) and np.all(np.isfinite(d))):
+        raise GuideError("Vector tọa độ khoảng cách không hữu hạn")
+    scale = max(float(np.max(np.abs(p_rel))), float(np.max(np.abs(d))))
+    if not math.isfinite(scale):
+        raise GuideError("Quy mô tọa độ khoảng cách không hữu hạn")
+    if scale == 0.0:
+        return 0.0
+    ps = p_rel / scale
+    ds = d / scale
+    den = float(ds @ ds)
     if den <= 0.0:
-        return float(np.linalg.norm(p_rel))
-    t = float(p_rel @ d) / den
-    if t <= 0.0:
-        return float(np.linalg.norm(p_rel))
-    if t >= 1.0:
-        return float(np.linalg.norm(p_rel - d))
-    return float(np.linalg.norm(p_rel - t * d))
+        dist_s = math.sqrt(float(ps @ ps))
+    else:
+        t = float(ps @ ds) / den
+        if not math.isfinite(t):
+            raise GuideError("Tham số chiếu đoạn thẳng không hữu hạn")
+        if t <= 0.0:
+            diff = ps
+        elif t >= 1.0:
+            diff = ps - ds
+        else:
+            diff = ps - t * ds
+        dist_s = math.sqrt(float(diff @ diff))
+    dist = scale * dist_s
+    if not math.isfinite(dist):
+        raise GuideError("Khoảng cách điểm-đoạn tràn số thực hữu hạn")
+    return float(dist)
 
 
 def _seg_seg_dist_rel(r: np.ndarray, d1: np.ndarray, d2: np.ndarray) -> float:
     """Khoảng cách ngắn nhất giữa hai đoạn ``[r, r + d1]`` và ``[0, d2]`` trong R^3.
 
     Nhận vector hiệu ``r = A1 - A2`` trực tiếp để triệt tiêu phép tịnh tiến lớn
-    (bất biến SE(3) ở ||t|| = 1000 mm) và ổn định cả nhánh song song / gần song song.
+    (bất biến SE(3) ở ||t|| = 1000 mm), chuẩn hóa quy mô chống tràn ``1e200``/``1e308``,
+    và ổn định cả nhánh song song / gần song song.
     """
-    best = min(
-        _pt_seg_dist_rel(r, d2),
-        _pt_seg_dist_rel(r + d1, d2),
-        _pt_seg_dist_rel(-r, d1),
-        _pt_seg_dist_rel(d2 - r, d1),
+    if not (np.all(np.isfinite(r)) and np.all(np.isfinite(d1)) and np.all(np.isfinite(d2))):
+        raise GuideError("Vector hiệu hoặc đoạn thẳng tràn số (không hữu hạn)")
+    scale = max(
+        float(np.max(np.abs(r))),
+        float(np.max(np.abs(d1))),
+        float(np.max(np.abs(d2))),
     )
-    l1 = float(np.linalg.norm(d1))
-    l2 = float(np.linalg.norm(d2))
+    if not math.isfinite(scale):
+        raise GuideError("Quy mô khoảng cách đoạn-đoạn không hữu hạn")
+    if scale == 0.0:
+        return 0.0
+
+    rs = r / scale
+    d1s = d1 / scale
+    d2s = d2 / scale
+    best_s = min(
+        _pt_seg_dist_rel(rs, d2s),
+        _pt_seg_dist_rel(rs + d1s, d2s),
+        _pt_seg_dist_rel(-rs, d1s),
+        _pt_seg_dist_rel(d2s - rs, d1s),
+    )
+    l1 = float(np.linalg.norm(d1s))
+    l2 = float(np.linalg.norm(d2s))
     if l1 > 0.0 and l2 > 0.0:
-        u1 = d1 / l1
-        u2 = d2 / l2
+        u1 = d1s / l1
+        u2 = d2s / l2
         diff = u2 - u1 if float(u1 @ u2) >= 0.0 else u2 + u1
         n = np.cross(u1, diff)
         den = float(n @ n)
         if den > 0.0:
             den_l1 = den * l1
             if den_l1 > 0.0:
-                s = float(np.cross(n, u2) @ r) / den_l1
+                s = float(np.cross(n, u2) @ rs) / den_l1
                 if math.isfinite(s) and 0.0 < s < 1.0:
-                    p_s = r + s * d1
+                    p_s = rs + s * d1s
                     t = min(max(float(p_s @ u2) / l2, 0.0), 1.0)
-                    best = min(best, float(np.linalg.norm(p_s - t * d2)))
+                    cand = float(np.linalg.norm(p_s - t * d2s))
+                    if math.isfinite(cand):
+                        best_s = min(best_s, cand)
             den_l2 = den * l2
             if den_l2 > 0.0:
-                t_raw = float(np.cross(n, u1) @ r) / den_l2
+                t_raw = float(np.cross(n, u1) @ rs) / den_l2
                 if math.isfinite(t_raw) and 0.0 < t_raw < 1.0:
-                    q_t = r - t_raw * d2
+                    q_t = rs - t_raw * d2s
                     s_opt = min(max(-float(q_t @ u1) / l1, 0.0), 1.0)
-                    best = min(best, float(np.linalg.norm(q_t + s_opt * d1)))
+                    cand = float(np.linalg.norm(q_t + s_opt * d1s))
+                    if math.isfinite(cand):
+                        best_s = min(best_s, cand)
+    best = scale * best_s
+    if not math.isfinite(best) or best < 0.0:
+        raise GuideError("Khoảng cách đoạn-đoạn không hữu hạn (fail closed)")
     return float(best)
 
 
@@ -836,7 +877,7 @@ def _measure_pin_bone_engagement_mm(
 
     knots = np.sort(np.concatenate(splits))
     ds = np.diff(knots)
-    valid = ds > 1e-12
+    valid = ds > max(1e-15, 1e-12 * float(length_mm))
     if not bool(np.any(valid)):
         return 0.0
     mids = 0.5 * (knots[:-1][valid] + knots[1:][valid])
@@ -1109,17 +1150,56 @@ def _validate_sleeve_runtime(
     return f"sleeve_{idx}", tuple(pieces)
 
 
+def _strict_radii_array(value: object, expected_len: int, name: str) -> np.ndarray:
+    """Xác thực mảng bán kính 1D hữu hạn > 0; chặn bool/np.bool_/object/str trước khi ép float64."""
+    if value is None or isinstance(value, (bool, np.bool_, str, bytes, dict)):
+        raise GuideError(f"{name}: phải là mảng số hữu hạn > 0")
+    if isinstance(value, np.ndarray):
+        if value.dtype == object or value.dtype.kind not in "fiu" or value.ndim != 1:
+            raise GuideError(f"{name}: phải là mảng số 1D (chặn bool/object/str)")
+        arr = np.asarray(value, dtype=np.float64)
+    else:
+        try:
+            items = list(value)  # type: ignore[arg-type]
+        except TypeError as exc:
+            raise GuideError(f"{name}: phải là dãy số hữu hạn > 0") from exc
+        arr = np.asarray([_num(el, f"{name}[{k}]", positive=True) for k, el in enumerate(items)], dtype=np.float64)
+    if arr.shape != (expected_len,) or not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
+        raise GuideError(f"{name}: bán kính phải có shape ({expected_len},), hữu hạn và > 0")
+    return arr
+
+
 def _validate_canal_runtime(item: object, idx: int) -> Tuple[str, np.ndarray, np.ndarray]:
-    """Trích ``(canal_id, points[N>=2, 3], seg_radii[N-1])`` fail-closed cho mỗi ống thần kinh."""
+    """Trích ``(canal_id, points[N>=2, 3], seg_radii[N-1])`` fail-closed cho mỗi ống thần kinh.
+
+    Với :class:`ivn.canal.CanalPath`, LUÔN dùng ``bounded_polyline(conservative=True)`` với
+    ``seg_radii = piece_r + bound`` (khớp ``ivn/canal.py:implant_canal_clearance_mm``) để không
+    bao giờ bỏ sót độ cong spline Catmull-Rom giữa các điểm điều khiển.
+    """
     from ivn.canal import CanalPath
+    from ivn.geom.grid import GeometryError
 
     cid = f"canal_{idx}"
     if isinstance(item, CanalPath):
-        pts = _strict_points_array(item.points, f"canal_polylines[{idx}].points", min_points=2)
-        cr = np.asarray(item.conservative_radii_mm, dtype=np.float64)
-        if cr.shape != (pts.shape[0],) or not np.all(np.isfinite(cr)) or np.any(cr <= 0.0):
-            raise GuideError(f"canal_polylines[{idx}]: bán kính ống thần kinh không hợp lệ")
-        seg_radii = np.maximum(cr[:-1], cr[1:])
+        ctrl_pts = _strict_points_array(item.points, f"canal_polylines[{idx}].points", min_points=2)
+        n_ctrl = ctrl_pts.shape[0]
+        _strict_radii_array(item.radii_mm, n_ctrl, f"canal_polylines[{idx}].radii_mm")
+        if item.radii_upper_mm is not None:
+            _strict_radii_array(item.radii_upper_mm, n_ctrl, f"canal_polylines[{idx}].radii_upper_mm")
+        _num(item.axis_error_mm, f"canal_polylines[{idx}].axis_error_mm", positive=False)
+        al = _finite(item.alpha, f"canal_polylines[{idx}].alpha")
+        if al < 0.0 or al > 1.0:
+            raise GuideError(f"canal_polylines[{idx}].alpha phải nằm trong [0, 1]")
+        try:
+            poly, piece_r, bound, _ = item.bounded_polyline(conservative=True)
+        except (GeometryError, ValueError, TypeError, OverflowError) as exc:
+            raise GuideError(f"canal_polylines[{idx}]: không lấy được polyline bảo thủ: {exc}") from exc
+        pts = _strict_points_array(poly, f"canal_polylines[{idx}].bounded_polyline", min_points=2)
+        pr = _strict_radii_array(piece_r, pts.shape[0] - 1, f"canal_polylines[{idx}].piece_r")
+        bnd = _num(bound, f"canal_polylines[{idx}].bound", positive=False)
+        seg_radii = pr + bnd
+        if not np.all(np.isfinite(seg_radii)) or np.any(seg_radii <= 0.0):
+            raise GuideError(f"canal_polylines[{idx}]: bán kính bảo thủ không hữu hạn")
     elif isinstance(item, Mapping):
         has_pts = "points" in item
         has_pts_lps = "points_lps" in item
@@ -1153,7 +1233,14 @@ def _validate_canal_runtime(item: object, idx: int) -> Tuple[str, np.ndarray, np
     else:
         raise GuideError(f"canal_polylines[{idx}]: định dạng polyline ống thần kinh không hợp lệ")
 
-    seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    with np.errstate(over="ignore", invalid="ignore"):
+        seg_vecs = np.diff(pts, axis=0)
+    if not np.all(np.isfinite(seg_vecs)):
+        raise GuideError(f"canal_polylines[{idx}]: hiệu tọa độ đoạn thẳng tràn số (không hữu hạn)")
+    seg_scale = np.max(np.abs(seg_vecs), axis=1)
+    if np.any(seg_scale <= 0.0):
+        raise GuideError(f"canal_polylines[{idx}]: chứa đoạn thẳng suy biến (hai điểm liên tiếp trùng nhau)")
+    seg_lens = seg_scale * np.linalg.norm(seg_vecs / seg_scale[:, None], axis=1)
     if not np.all(np.isfinite(seg_lens)) or np.any(seg_lens <= _MIN_SEG_LEN_MM):
         raise GuideError(f"canal_polylines[{idx}]: chứa đoạn thẳng suy biến (hai điểm liên tiếp trùng nhau)")
     return cid, pts, seg_radii
@@ -1167,8 +1254,20 @@ def _classify_clearance(
     clearance_mm: float,
     threshold_mm: float,
 ) -> FixationPinClearanceItem:
+    if not (
+        math.isfinite(centerline_dist_mm)
+        and math.isfinite(clearance_mm)
+        and math.isfinite(threshold_mm)
+    ):
+        raise GuideError(f"Khoảng cách {target_kind} không hữu hạn (fail closed)")
+    if centerline_dist_mm < 0.0 or threshold_mm < 0.0:
+        raise GuideError(f"Khoảng cách trục hoặc ngưỡng {target_kind} không hợp lệ")
+    if -_CLEARANCE_TOL_MM <= clearance_mm < 0.0:
+        clearance_mm = 0.0
     margin = clearance_mm - threshold_mm
-    if clearance_mm < -_CLEARANCE_TOL_MM:
+    if not math.isfinite(margin):
+        raise GuideError(f"Độ dư khoảng cách {target_kind} không hữu hạn (fail closed)")
+    if clearance_mm < 0.0:
         status = "COLLISION"
         passed = False
         reason = (
@@ -1262,7 +1361,9 @@ def evaluate_fixation_pin_clearances(
     for pid, p_entry, p_axis, p_rad, p_len in parsed_pins:
         p_vec = p_len * p_axis
         for imp_id, imp_plat, imp_vec, imp_rad in parsed_implants:
-            center_d = _seg_seg_dist_rel(p_entry - imp_plat, p_vec, imp_vec)
+            with np.errstate(over="ignore", invalid="ignore"):
+                r_vec = p_entry - imp_plat
+            center_d = _seg_seg_dist_rel(r_vec, p_vec, imp_vec)
             clr = center_d - p_rad - imp_rad
             items.append(_classify_clearance(pid, "implant", imp_id, center_d, clr, thr_imp))
 
@@ -1273,7 +1374,9 @@ def evaluate_fixation_pin_clearances(
         for j in range(i + 1, len(parsed_pins)):
             pid_b, b_entry, b_axis, b_rad, b_len = parsed_pins[j]
             b_vec = b_len * b_axis
-            center_d = _seg_seg_dist_rel(a_entry - b_entry, a_vec, b_vec)
+            with np.errstate(over="ignore", invalid="ignore"):
+                r_vec = a_entry - b_entry
+            center_d = _seg_seg_dist_rel(r_vec, a_vec, b_vec)
             clr = center_d - a_rad - b_rad
             items.append(_classify_clearance(pid_a, "pin", pid_b, center_d, clr, thr_pin))
 
@@ -1284,7 +1387,9 @@ def evaluate_fixation_pin_clearances(
             best_clr = math.inf
             best_center = math.inf
             for origin, seg_vec, seg_rad in pieces:
-                c_dist = _seg_seg_dist_rel(p_entry - origin, p_vec, seg_vec)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    r_vec = p_entry - origin
+                c_dist = _seg_seg_dist_rel(r_vec, p_vec, seg_vec)
                 clr = c_dist - p_rad - seg_rad
                 if clr < best_clr:
                     best_clr = clr
@@ -1299,8 +1404,10 @@ def evaluate_fixation_pin_clearances(
             best_center = math.inf
             for k in range(len(seg_radii)):
                 seg_origin = pts[k]
-                seg_vec = pts[k + 1] - seg_origin
-                c_dist = _seg_seg_dist_rel(p_entry - seg_origin, p_vec, seg_vec)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    seg_vec = pts[k + 1] - seg_origin
+                    r_vec = p_entry - seg_origin
+                c_dist = _seg_seg_dist_rel(r_vec, p_vec, seg_vec)
                 clr = c_dist - p_rad - float(seg_radii[k])
                 if clr < best_clr:
                     best_clr = clr

@@ -413,19 +413,22 @@ def test_11_pin_to_canal_polyline_tube_all_input_forms() -> None:
     pts = np.array([[0.0, 0.0, 20.0], [10.0, 0.0, 20.0], [10.0, 10.0, 20.0]], dtype=np.float64)
     pin = _pin("PIN-CANAL", entry=(5.0, 0.0, 5.0), axis=(0.0, 0.0, 1.0), diameter_mm=2.0, length_mm=10.0)
     # Tip at (5,0,15); nearest canal point is (5,0,20) -> center_dist=5.0, r_pin=1.0, r_canal=1.5 -> clearance = 2.5 mm
+    straight_canal = np.array([[0.0, 0.0, 24.0], [10.0, 0.0, 24.0]], dtype=np.float64)
     canals = [
         {"points": pts, "radius_mm": 1.5, "canal_id": "IAN-L"},
         {"points_lps": pts + np.array([0.0, 0.0, 1.0]), "radius_mm": 1.5, "id": "IAN-L2"},
         (pts + np.array([0.0, 0.0, 2.0]), 1.5),
         SimpleNamespace(points=pts + np.array([0.0, 0.0, 3.0]), radius_mm=1.5, canal_id="IAN-NS"),
-        CanalPath(pts + np.array([0.0, 0.0, 4.0]), radii_mm=1.5),
+        CanalPath(straight_canal, radii_mm=1.5),
     ]
     rep = evaluate_fixation_pin_clearances([pin], canal_polylines=canals, **_std_thresholds(canal=2.0))
     c_items = rep.items_by_kind("canal")
     assert len(c_items) == 5
-    for k, expected in enumerate((2.5, 3.5, 4.5, 5.5, 6.5)):
+    for k, expected in enumerate((2.5, 3.5, 4.5, 5.5)):
         assert c_items[k].clearance_mm == pytest.approx(expected, abs=1e-12)
         assert c_items[k].status == "PASS"
+    assert c_items[4].clearance_mm == pytest.approx(6.5, abs=1e-9)
+    assert c_items[4].status == "PASS"
     assert rep.min_canal_clearance_mm == pytest.approx(2.5, abs=1e-12)
     assert rep.passed is True
 
@@ -1208,3 +1211,252 @@ def test_34_deterministic_repeatability_and_zero_input_mutation() -> None:
     assert np.array_equal(pts, pts_copy)
     assert np.array_equal(mask, mask_copy)
     assert np.array_equal(aff, aff_copy)
+
+
+# ===========================================================================
+# 7. AUDIT-V285 R2 Regressions (P0-1, P1-1, P1-2, P2-1, P3-1)
+# ===========================================================================
+
+
+def test_35_p0_1_curved_canal_path_uses_bounded_polyline_and_catches_collision() -> None:
+    """AUDIT-V285 P0-1 repro: curved Catmull-Rom CanalPath bows +2.0096 mm past x=20 and MUST collide."""
+    from ivn.canal import implant_canal_clearance_mm
+
+    canal = CanalPath(
+        np.array([[0.0, 0.0, 20.0], [20.0, 0.0, 20.0], [20.0, 15.0, 20.0], [0.0, 15.0, 20.0]], dtype=np.float64),
+        radii_mm=1.5,
+    )
+    pin = FixationPinSpec("P-LOOP", (24.3096, 7.5, 15.0), (0.0, 0.0, 1.0), 2.0, 10.0)
+    ref = implant_canal_clearance_mm(
+        canal,
+        platform_lps=pin.entry_lps,
+        axis=pin.axis_lps,
+        length_mm=pin.length_mm,
+        radius_mm=pin.radius_mm,
+    )
+    assert ref.collides is True and ref.clearance_mm < 0.0
+
+    rep = evaluate_fixation_pin_clearances([pin], canal_polylines=[canal], **_std_thresholds(canal=1.5))
+    assert len(rep.items) == 1
+    it = rep.items[0]
+    assert it.clearance_mm is not None and it.clearance_mm < 0.0
+    assert it.clearance_mm == pytest.approx(ref.clearance_mm, abs=1e-4)
+    assert it.status == "COLLISION"
+    assert it.passed is False
+    assert rep.has_collision is True
+    assert rep.passed is False
+    assert rep.overall_status == "COLLISION"
+
+    # Tampered bool/object radii on CanalPath must fail closed (never coerce True -> 1.0)
+    for bad_radii in (np.array([True, True, True, True]), np.array(["1.5", "1.5", "1.5", "1.5"], dtype=object)):
+        bad_canal = CanalPath(canal.points.copy(), radii_mm=1.5)
+        object.__setattr__(bad_canal, "radii_mm", bad_radii)
+        with pytest.raises(GuideError):
+            evaluate_fixation_pin_clearances([pin], canal_polylines=[bad_canal], **_std_thresholds(canal=1.5))
+
+    bad_upper = CanalPath(canal.points.copy(), radii_mm=1.5)
+    object.__setattr__(bad_upper, "radii_upper_mm", np.array([True, True, True, True]))
+    with pytest.raises(GuideError):
+        evaluate_fixation_pin_clearances([pin], canal_polylines=[bad_upper], **_std_thresholds(canal=1.5))
+
+    bad_err = CanalPath(canal.points.copy(), radii_mm=1.5)
+    object.__setattr__(bad_err, "axis_error_mm", True)
+    with pytest.raises(GuideError):
+        evaluate_fixation_pin_clearances([pin], canal_polylines=[bad_err], **_std_thresholds(canal=1.5))
+
+
+def test_36_p1_1_fixation_pin_diagnostics_blocks_all_forged_reports() -> None:
+    """AUDIT-V285 P1-1: all 9+ forged-report attacks MUST raise GuidePipelineError."""
+    p1 = _pin("P1", entry=(10.0, 0.0, 0.0))
+    p2 = _pin("P2", entry=(20.0, 0.0, 0.0))
+
+    def _forged_report(
+        items: Tuple[FixationPinClearanceItem, ...],
+        *,
+        pins: Tuple[FixationPinSpec, ...] = (p1,),
+        min_imp_thr: float = 2.0,
+        min_pin_thr: float = 2.0,
+        min_canal_thr: float = 2.0,
+        min_sl_thr: float = 1.0,
+        min_bone_thr: Any = None,
+        min_imp_clr: Any = None,
+        min_pin_clr: Any = None,
+        min_sl_clr: Any = None,
+        min_canal_clr: Any = None,
+        min_bone_eng: Any = None,
+        has_collision: bool = False,
+        has_unknown: bool = False,
+        passed: bool = True,
+        overall_status: str = "PASS",
+    ) -> FixationPinClearanceReport:
+        return FixationPinClearanceReport(
+            pins=pins,
+            items=items,
+            min_pin_to_implant_mm=min_imp_thr,
+            min_pin_to_pin_mm=min_pin_thr,
+            min_pin_to_canal_mm=min_canal_thr,
+            min_pin_to_sleeve_mm=min_sl_thr,
+            min_bone_engagement_mm=min_bone_thr,
+            min_implant_clearance_mm=min_imp_clr,
+            min_pin_clearance_mm=min_pin_clr,
+            min_sleeve_clearance_mm=min_sl_clr,
+            min_canal_clearance_mm=min_canal_clr,
+            min_measured_bone_engagement_mm=min_bone_eng,
+            has_collision=has_collision,
+            has_unknown=has_unknown,
+            passed=passed,
+            overall_status=overall_status,
+        )
+
+    # 1. Forged -4.0 mm collision marked PASS
+    r1 = _forged_report(
+        (FixationPinClearanceItem("P1", "implant", "implant_0", -4.0, 2.0, -6.0, True, "PASS", 1.0, "forged"),),
+        min_imp_clr=-4.0,
+    )
+    # 2. Below-threshold (0.5 < 2.0) marked PASS
+    r2 = _forged_report(
+        (FixationPinClearanceItem("P1", "implant", "implant_0", 0.5, 2.0, -1.5, True, "PASS", 3.5, "forged"),),
+        min_imp_clr=0.5,
+    )
+    # 3. Collision (-4.0) downgraded to BELOW_THRESHOLD (hiding has_collision)
+    r3 = _forged_report(
+        (FixationPinClearanceItem("P1", "implant", "implant_0", -4.0, 2.0, -6.0, False, "BELOW_THRESHOLD", 1.0, "forged"),),
+        min_imp_clr=-4.0,
+        has_collision=False,
+        passed=False,
+        overall_status="FAIL",
+    )
+    # 4. Forged min_implant_clearance_mm (+99.0 vs real -4.0 item)
+    r4 = _forged_report(
+        (FixationPinClearanceItem("P1", "implant", "implant_0", -4.0, 2.0, -6.0, False, "COLLISION", 1.0, "hit"),),
+        min_imp_clr=99.0,
+        has_collision=True,
+        passed=False,
+        overall_status="COLLISION",
+    )
+    # 5. Negative bone engagement (-3.0) marked PASS
+    r5 = _forged_report(
+        (FixationPinClearanceItem("P1", "bone_engagement", "bone_mask", -3.0, 4.0, -7.0, True, "PASS", None, "forged"),),
+        min_bone_thr=4.0,
+        min_bone_eng=10.0,
+    )
+    # 6. Mismatched item.threshold_mm (0.0 vs report min_pin_to_implant_mm=2.0)
+    r6 = _forged_report(
+        (FixationPinClearanceItem("P1", "implant", "implant_0", 1.0, 0.0, 1.0, True, "PASS", 4.0, "forged"),),
+        min_imp_thr=2.0,
+        min_imp_clr=1.0,
+    )
+    # 7. Forged margin_mm (999.0 != 5.0 - 2.0)
+    r7 = _forged_report(
+        (FixationPinClearanceItem("P1", "implant", "implant_0", 5.0, 2.0, 999.0, True, "PASS", 8.0, "forged"),),
+        min_imp_clr=5.0,
+    )
+    # 8. Invalid pin_id: whitespace, control char, slash, backslash
+    bad_pin_reports = []
+    for bad_pid in ("   ", "P\x001", "P\n1", "P/1", "P\\1"):
+        p_tamper = _pin("P1")
+        object.__setattr__(p_tamper, "pin_id", bad_pid)
+        bad_pin_reports.append(_forged_report((), pins=(p_tamper,)))
+    # 9. Subclass of FixationPinClearanceReport / FixationPinClearanceItem / list instead of tuple
+    class _FakeReport(FixationPinClearanceReport):
+        pass
+
+    class _FakeItem(FixationPinClearanceItem):
+        pass
+
+    base_ok = evaluate_guide_fixation_pins([p1, p2], **_std_thresholds())
+    r_sub = _FakeReport(**{f.name: getattr(base_ok, f.name) for f in dataclasses.fields(FixationPinClearanceReport) if f.init})
+    r_sub_item = dataclasses.replace(
+        base_ok,
+        items=(_FakeItem(**dataclasses.asdict(base_ok.items[0])),),
+    )
+    r_list_items = dataclasses.replace(base_ok, items=list(base_ok.items))  # type: ignore[arg-type]
+    # 10. Self pin-to-pin pair or unknown target_id
+    r_self_pin = _forged_report(
+        (FixationPinClearanceItem("P1", "pin", "P1", 5.0, 2.0, 3.0, True, "PASS", 7.0, "self"),),
+        pins=(p1, p2),
+        min_pin_clr=5.0,
+    )
+    # 11. bone_engagement with non-None centerline_distance_mm
+    r_bone_cdist = _forged_report(
+        (FixationPinClearanceItem("P1", "bone_engagement", "bone_mask", 6.0, 4.0, 2.0, True, "PASS", 1.0, "ok"),),
+        min_bone_thr=4.0,
+        min_bone_eng=6.0,
+    )
+
+    for forged in (r1, r2, r3, r4, r5, r6, r7, *bad_pin_reports, r_sub, r_sub_item, r_list_items, r_self_pin, r_bone_cdist):
+        with pytest.raises(GuidePipelineError):
+            fixation_pin_diagnostics(forged)
+
+
+def test_37_p1_2_overflow_1e200_and_1e308_never_yield_nan_pass() -> None:
+    """AUDIT-V285 P1-2: 1e200 touching segments MUST detect exact -3.0 COLLISION; ±1e308 MUST fail closed."""
+    pin_big = FixationPinSpec("P-BIG", (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 2.0, 1e200)
+    imp_big = ImplantPlan("standard", 4.0, 1e200, (-1e200, 0.0, 0.0), (1.0, 0.0, 0.0), "none")
+    rep = evaluate_fixation_pin_clearances([pin_big], implants=[imp_big], **_std_thresholds(imp=1.5))
+    assert rep.has_collision is True
+    assert rep.passed is False
+    assert rep.overall_status == "COLLISION"
+    assert rep.items[0].status == "COLLISION"
+    assert rep.items[0].clearance_mm == pytest.approx(-3.0, abs=1e-9)
+
+    # ±1e308 subtraction overflows to inf -> MUST raise GuideError (NEVER PASS!)
+    pin_huge = FixationPinSpec("P-HUGE", (-1e308, 0.0, 0.0), (1.0, 0.0, 0.0), 2.0, 10.0)
+    imp_huge = ImplantPlan("standard", 4.0, 10.0, (1e308, 0.0, 0.0), (1.0, 0.0, 0.0), "none")
+    with pytest.raises(GuideError):
+        evaluate_fixation_pin_clearances([pin_huge], implants=[imp_huge], **_std_thresholds(imp=1.5))
+
+    # Direct _classify_clearance NaN/Inf guard
+    from ivn.guide import _classify_clearance
+
+    for bad_c in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(GuideError):
+            _classify_clearance("P1", "implant", "implant_0", 5.0, bad_c, 1.5)
+        with pytest.raises(GuideError):
+            _classify_clearance("P1", "implant", "implant_0", bad_c, 1.0, 1.5)
+
+
+def test_38_p2_1_huge_int_10_pow_400_and_segment_cap_fail_closed() -> None:
+    """AUDIT-V285 P2-1: 10**400 & n_segments > 512 raise GuideBodyError/GuideError/GuidePipelineError (not OverflowError)."""
+    huge = 10 ** 400
+    pin = _pin()
+
+    with pytest.raises(GuideBodyError):
+        build_fixation_pin_boss_mesh(pin, boss_outer_radius_mm=huge, bore_radius_mm=1.0, boss_length_mm=5.0)
+    with pytest.raises(GuideBodyError):
+        build_fixation_pin_boss_mesh(pin, boss_outer_radius_mm=3.5, bore_radius_mm=huge, boss_length_mm=5.0)
+    with pytest.raises(GuideBodyError):
+        build_fixation_pin_boss_mesh(pin, boss_outer_radius_mm=3.5, bore_radius_mm=1.0, boss_length_mm=huge)
+    with pytest.raises(GuideBodyError):
+        build_fixation_pin_boss_mesh(pin, boss_outer_radius_mm=3.5, bore_radius_mm=1.0, boss_length_mm=5.0, n_segments=huge)
+    with pytest.raises(GuideBodyError):
+        build_fixation_pin_boss_mesh(pin, boss_outer_radius_mm=3.5, bore_radius_mm=1.0, boss_length_mm=5.0, n_segments=513)
+
+    # Boundary n_segments == 512 succeeds and remains watertight Euler == 0
+    v512, f512 = build_fixation_pin_boss_mesh(
+        pin, boss_outer_radius_mm=3.5, bore_radius_mm=1.0, boss_length_mm=5.0, n_segments=512
+    )
+    assert v512.shape == (4 * 512, 3) and f512.shape == (8 * 512, 3)
+    assert mesh_topology_report(v512, f512).euler_characteristic == 0
+
+    # 10**400 into FixationPinSpec & fixation_pin_diagnostics
+    with pytest.raises(GuideError):
+        _pin(diameter_mm=huge)
+    with pytest.raises(GuideError):
+        _pin(entry=(huge, 0.0, 0.0))  # type: ignore[arg-type]
+
+    base_rep = evaluate_guide_fixation_pins([pin], implants=[_plan()], **_std_thresholds())
+    rep_huge = copy.copy(base_rep)
+    object.__setattr__(rep_huge, "min_pin_to_implant_mm", huge)
+    with pytest.raises(GuidePipelineError):
+        fixation_pin_diagnostics(rep_huge)
+
+
+def test_39_p3_1_ultrashort_pin_inside_solid_bone_measures_exact_length() -> None:
+    mask = np.ones((10, 10, 10), dtype=bool)
+    aff = np.eye(4, dtype=np.float64)
+    pin = FixationPinSpec("P-TINY", (5.0, 5.0, 5.0), (0.0, 0.0, 1.0), 1.0, 1e-13)
+    rep = evaluate_fixation_pin_clearances(
+        [pin], **_std_thresholds(), min_bone_engagement_mm=0.0, bone_mask=mask, bone_affine=aff
+    )
+    assert rep.bone_engagement_for_pin("P-TINY") == pytest.approx(1e-13, rel=1e-9)
