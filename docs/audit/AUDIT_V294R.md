@@ -1,0 +1,22 @@
+VERDICT: PASS
+# AUDIT-V294R — Independent Adversarial Re-Audit of `V2-94 R2` (`17645b7`) · Carbon High
+Counts: **0 P0 · 0 P1 · 0 P2 · 0 P3** (all `3 P1 · 3 P2 · 2 P3` findings from `AUDIT_V294.md` verified closed; 0 regressions).
+Branch `team/AUDIT-V294 @ 17645b7`; 0 source/test edits; no Slicer GUI; no merge/push; all Python wrapped via `resource_guard.py`.
+Verification level: independent adversarial re-attack + headless `.venv 3.14.6` & `PythonSlicer 3.9.10` on `real_lower`/`real_upper` (no live GUI, Windows, or clinical validation).
+
+## 1. Scope, Imports, Merge-Tree, Pytest & 4 Static Gates
+- **Scope (`git diff 97bb6dc..17645b7 --stat`):** exact 5 V2-94 files (`ivn/pano.py`, `ivn/canal.py`, `slicer/ImplantVN/ImplantVNLib/logic/reslice_measure_step.py`, `tests/test_v2_94_ridge_cross_section_profiler_and_anterior_loop_qc.py`, `outputs/agent_mailbox/to_claude/V2-94_DONE.md`); `0` edits in `tests/contracts/`; `0 legacy ortho branding`; `git merge-tree --write-tree main HEAD` clean (`3d9637f6ca`, `0` conflicts).
+- **Imports:** `ivn.__file__` & `ImplantVNLib.__file__` resolve strictly inside `/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/AUDIT-V294` on both `.venv` (`3.14.6`) & `PythonSlicer` (`3.9.10`).
+- **4 Static Gates:** `AST_39_OK 4 3.9.10` · `check_portability.py` (`0` violations) · `check_windows_readiness.py ivn slicer scripts` (`267 files, 0 findings`) · `check_wp_gate.py --repo "$PWD" --wp V2-94 --base main` (`OK`).
+- **Pytest (`-q -n 1 --tb=short`):** `tests/test_v2_94*.py`, `tests/test_v2_84*.py`, `tests/test_v2_75*.py`, `tests/test_a1132*.py` → **`77 passed, 0 failed in 5.30s`**.
+
+## 2. Direct Adversarial Verification of All `AUDIT-V294` Closures (`.venv 3.14.6` & `PythonSlicer 3.9.10`)
+- **P1-1 CLOSED (`ivn/pano.py`, `_select_centerline_bone_run`):** Re-attacked insufficient mandible (`h=4, w=3`) + opposing maxilla (`h=10, w=8`) across 5 arch placements (inside mandible `z=-1`, coronal interocclusal air `z=+2`, apical `z=-6`, plus maxilla target `occ=(0,0,-1)` inside & in occlusal air) → **5/5** select target jaw (`INSUFFICIENT_BONE` on mandible, `PASS` on maxilla). Combined `mandible|maxilla_skull` on real CBCTs (`half_height=25`): **`0/7`** hijacked on `real_lower` & **`0/7`** on `real_upper`.
+- **P1-2 CLOSED (`ivn/pano.py`, window-edge & `_endpoint_touches_cbct_face`):** Re-attacked all 4 sampling-window edges (`r0==0` tapered knife-edge ridge, `r1==n_v-1`, `c_b==n_u-1`, `c_l==0`) + near-face CBCT `k=0.54` (`mask[0]=True`) + oblique rotated `k=0` touch → **100% `fov_truncated=True, status="UNKNOWN"`**; 1-voxel-padded clean bone (axis-aligned & `SO(3)+1000 mm` rotated) passes cleanly (`fov_truncated=False, status="PASS"`).
+- **P1-3 CLOSED (`reslice_measure_step.py`, `_DIAG_PHI_PATIENT_MARKER_RE` & reason allowlist):** Re-attacked **35** PHI/delimiter/Unicode/bidi/F06/literal payloads (`SITE-PatientName:`, `SITE_PatientName=`, `{PatientName:}`, `FDI46-MRN:`, `46BN:`, `DOB:`, `Ngay sinh:`, `Date_of_Birth=`, NFD Vietnamese, ZWSP, RLO, fullwidth, `site_NaN_46`, `site_Infinity`, paths, email, phone, CCCD, F06) + **5** forged/contradictory `ridge_profile.reason` strings → **40/40 blocked fail-closed (`0` PHI echo)**; 5 clean technical IDs (`FDI46`, `CASE-REAL_LOWER`, `IMP-46`, `FDI46-INFO`, `AUDIT_SITE_36`) pass.
+- **P2-1 CLOSED (`ivn/pano.py`, `_bisect_iso_1d`):** `depth_below_crest_mm=0.0` achieves **`0/30`** false `has_bone=False`/zero-width failures on oblique anisotropic `(0.2,0.4,0.8)` & **`0/30`** on oblique isotropic `0.5 mm` grids (`SE(3) 1000 mm` drift `<=2.2e-11 mm` Py 3.14 / `2.5e-12 mm` Py 3.9).
+- **P2-2 / P2-3 / P3-1 / P3-2 CLOSED:** Extreme window overflows (`1e200/1e-200`, `10/1e-308`, `1e308/0.5`) raise `PanoError`; curved `1e40`/`1e15`/`1e13` canals raise `GeometryError`/`CanalError` with **`0`** cast warnings on both Py 3.14 & Py 3.9; forged `depth > ridge_height + 1e-6` claiming bone rejected by `validate()` & diagnostics; duplicate depths (`(2.0,2.0)`, `(0.0,-0.0)`) rejected & `-0.0` canonicalized; `EvilFloat`/`SelfReturnFloat`/`EvilInt`/`IntEnum` rejected across `pano`, `canal`, & `reslice_measure_step`.
+- **Real Cases (`PythonSlicer 3.9.10` & `.venv 3.14.6`):** `real_lower` (`h=4.836`, `fov_trunc=False`, `se3=2.27e-13`, `diag=FAIL`) & `real_upper` (`h=10.754`, `fov_trunc=False`, `se3=2.27e-13`, `diag=UNKNOWN`) pass with `allow_nan=False` JSON and `ReviewGraph` 100% immutable.
+
+## 3. Verdict
+**`VERDICT: PASS`** (`0 P0 · 0 P1 · 0 P2 · 0 P3`). `V2-94 R2` (`17645b7`) clears all adversarial & static gates and is ready for merge by Lead.
