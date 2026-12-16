@@ -1281,8 +1281,9 @@ def _v291_vertical_ray_mesh_y(
     inv_dx = float(grid_n) / max(span_x, 1e-9)
     inv_dz = float(grid_n) / max(span_z, 1e-9)
 
-    q_ix = np.clip(((query_xz[:, 0] - q_min[0]) * inv_dx).astype(np.int64), 0, grid_n - 1)
-    q_iz = np.clip(((query_xz[:, 1] - q_min[1]) * inv_dz).astype(np.int64), 0, grid_n - 1)
+    max_cell = float(grid_n - 1)
+    q_ix = np.clip(np.floor((query_xz[:, 0] - q_min[0]) * inv_dx), 0.0, max_cell).astype(np.int64)
+    q_iz = np.clip(np.floor((query_xz[:, 1] - q_min[1]) * inv_dz), 0.0, max_cell).astype(np.int64)
     q_cell = q_ix * grid_n + q_iz
 
     order_q = np.argsort(q_cell, kind="mergesort")
@@ -1290,10 +1291,10 @@ def _v291_vertical_ray_mesh_y(
     unique_cells, start_idx = np.unique(sorted_cells, return_index=True)
     end_idx = np.append(start_idx[1:], n_q)
 
-    t_ix0 = np.clip(((tri_x_min - eps_bb - q_min[0]) * inv_dx).astype(np.int64), 0, grid_n - 1)
-    t_ix1 = np.clip(((tri_x_max + eps_bb - q_min[0]) * inv_dx).astype(np.int64), 0, grid_n - 1)
-    t_iz0 = np.clip(((tri_z_min - eps_bb - q_min[1]) * inv_dz).astype(np.int64), 0, grid_n - 1)
-    t_iz1 = np.clip(((tri_z_max + eps_bb - q_min[1]) * inv_dz).astype(np.int64), 0, grid_n - 1)
+    t_ix0 = np.clip(np.floor((tri_x_min - eps_bb - q_min[0]) * inv_dx), 0.0, max_cell).astype(np.int64)
+    t_ix1 = np.clip(np.floor((tri_x_max + eps_bb - q_min[0]) * inv_dx), 0.0, max_cell).astype(np.int64)
+    t_iz0 = np.clip(np.floor((tri_z_min - eps_bb - q_min[1]) * inv_dz), 0.0, max_cell).astype(np.int64)
+    t_iz1 = np.clip(np.floor((tri_z_max + eps_bb - q_min[1]) * inv_dz), 0.0, max_cell).astype(np.int64)
 
     for c_idx, cell_id in enumerate(unique_cells.tolist()):
         cx = cell_id // grid_n

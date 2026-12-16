@@ -2322,3 +2322,566 @@ def test_44_p3_2_uniform_prism_se3_1000mm_bottleneck_station_stable() -> None:
         assert np.linalg.norm(np.asarray(got.bottleneck_centroid_lps) - expected_c) < 1e-9
 
 
+# ===========================================================================
+# 9. AUDIT-V291R R3 Regression Suite (P1-1, P1-2, P2-1, P3-1)
+# ===========================================================================
+
+
+def _carved_crown_with_asc_mesh(
+    r_out: float,
+    r_in: float,
+    r_ch: float,
+    z_bot: float,
+    z_cav_top: float,
+    z_knee: float,
+    z_top: float,
+    x_exit: float,
+    *,
+    sides: int = 64,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward manifold carved Ti-base crown pierced by a straight or counterbored ASC."""
+    angles = np.linspace(0.0, 2.0 * math.pi, sides, endpoint=False)
+    ca, sa = np.cos(angles), np.sin(angles)
+    rings: List[np.ndarray] = [
+        np.column_stack((r_out * ca, r_out * sa, np.full(sides, z_bot))),       # 0: outer_bot
+        np.column_stack((r_out * ca, r_out * sa, np.full(sides, z_top))),       # 1: outer_top
+        np.column_stack((r_in * ca, r_in * sa, np.full(sides, z_bot))),         # 2: sock_bot
+        np.column_stack((r_in * ca, r_in * sa, np.full(sides, z_cav_top))),     # 3: sock_top
+        np.column_stack((r_ch * ca, r_ch * sa, np.full(sides, z_cav_top))),     # 4: asc_base
+    ]
+    has_knee = z_knee > z_cav_top + 1e-9
+    if has_knee:
+        rings.append(np.column_stack((r_ch * ca, r_ch * sa, np.full(sides, z_knee))))  # 5: asc_knee
+    idx_exit = len(rings)
+    rings.append(np.column_stack((x_exit + r_ch * ca, r_ch * sa, np.full(sides, z_top))))
+    verts = np.vstack(rings)
+
+    faces: List[List[int]] = []
+    for k in range(sides):
+        kn = (k + 1) % sides
+        # Outer wall (+r)
+        faces.append([k, kn, sides + kn])
+        faces.append([k, sides + kn, sides + k])
+        # Bottom cervical annulus (-z)
+        faces.append([k, 2 * sides + k, 2 * sides + kn])
+        faces.append([k, 2 * sides + kn, kn])
+        # Inner socket wall (-r)
+        faces.append([2 * sides + k, 3 * sides + kn, 2 * sides + kn])
+        faces.append([2 * sides + k, 3 * sides + k, 3 * sides + kn])
+        # Socket roof annulus (-z)
+        faces.append([3 * sides + k, 4 * sides + k, 4 * sides + kn])
+        faces.append([3 * sides + k, 4 * sides + kn, 3 * sides + kn])
+        # ASC bore wall(s) (inward into bore)
+        if has_knee:
+            faces.append([4 * sides + k, 5 * sides + kn, 4 * sides + kn])
+            faces.append([4 * sides + k, 5 * sides + k, 5 * sides + kn])
+            r_prev = 5
+        else:
+            r_prev = 4
+        faces.append([r_prev * sides + k, idx_exit * sides + kn, r_prev * sides + kn])
+        faces.append([r_prev * sides + k, idx_exit * sides + k, idx_exit * sides + kn])
+        # Top occlusal annulus (+z)
+        faces.append([sides + k, sides + kn, idx_exit * sides + kn])
+        faces.append([sides + k, idx_exit * sides + kn, idx_exit * sides + k])
+    return verts, np.asarray(faces, dtype=np.int64)
+
+
+def _carved_crown_with_open_side_cap_slot(
+    r_out: float,
+    r_in: float,
+    z_bot: float,
+    z_cav_top: float,
+    z_top: float,
+    slot_r_inner: float,
+    slot_half_w: float,
+    *,
+    sides: int = 64,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Watertight outward manifold carved crown with an open-side vertical cap slot
+    cutting from outer wall straight into the chimney socket on r in [slot_r_inner, r_out],
+    |y| <= slot_half_w, z in [z_cav_top, z_top]."""
+    th_out = math.asin(slot_half_w / r_out)
+    th_in = math.asin(slot_half_w / r_in)
+    ang_out = np.linspace(th_out, 2.0 * math.pi - th_out, sides)
+    ang_in = np.linspace(th_in, 2.0 * math.pi - th_in, sides)
+    out_xy = [(r_out * math.cos(a), r_out * math.sin(a)) for a in ang_out]
+    in_xy = [(r_in * math.cos(a), r_in * math.sin(a)) for a in ang_in]
+    # Exact endpoints on y = +-slot_half_w
+    x_out = math.sqrt(r_out * r_out - slot_half_w * slot_half_w)
+    x_in = math.sqrt(r_in * r_in - slot_half_w * slot_half_w)
+    out_xy[0] = (x_out, slot_half_w)
+    out_xy[-1] = (x_out, -slot_half_w)
+    in_xy[0] = (x_in, slot_half_w)
+    in_xy[-1] = (x_in, -slot_half_w)
+
+    s_neg = (slot_r_inner, -slot_half_w)
+    s_pos = (slot_r_inner, slot_half_w)
+
+    verts_list: List[List[float]] = []
+
+    def _add_v(x: float, y: float, z: float) -> int:
+        idx = len(verts_list)
+        verts_list.append([x, y, z])
+        return idx
+
+    # Lower band vertices (z_bot and z_cav_top)
+    ob = [_add_v(x, y, z_bot) for x, y in out_xy]
+    om = [_add_v(x, y, z_cav_top) for x, y in out_xy]
+    ib = [_add_v(x, y, z_bot) for x, y in in_xy]
+    im = [_add_v(x, y, z_cav_top) for x, y in in_xy]
+    # Slot inner back-wall vertices at z_cav_top
+    sm_neg = _add_v(s_neg[0], s_neg[1], z_cav_top)
+    sm_pos = _add_v(s_pos[0], s_pos[1], z_cav_top)
+
+    # Upper polygon (CCW): out_xy[0..sides-1], in_xy[-1], s_neg, s_pos, in_xy[0]
+    up_xy = list(out_xy) + [in_xy[-1], s_neg, s_pos, in_xy[0]]
+    up_m_ids = list(om) + [im[-1], sm_neg, sm_pos, im[0]]
+    up_t_ids = [_add_v(x, y, z_top) for x, y in up_xy]
+
+    faces: List[List[int]] = []
+    # Lower outer wall (+r) & inner socket wall (-r) & bottom annulus (-z)
+    for k in range(sides):
+        kn = (k + 1) % sides
+        faces.append([ob[k], ob[kn], om[kn]])
+        faces.append([ob[k], om[kn], om[k]])
+        faces.append([ib[k], im[kn], ib[kn]])
+        faces.append([ib[k], im[k], im[kn]])
+        faces.append([ob[k], ib[k], ib[kn]])
+        faces.append([ob[k], ib[kn], ob[kn]])
+
+    # Upward step ledge at z_cav_top spanning the mouth of the slot (+z)
+    faces.append([im[-1], om[-1], om[0]])
+    faces.append([im[-1], om[0], im[0]])
+
+    # Downward cavity roof at z_cav_top (-z): CCW loop in_xy[0..sides-1] -> s_neg -> s_pos
+    cav_xy = list(in_xy) + [s_neg, s_pos]
+    cav_ids = list(im) + [sm_neg, sm_pos]
+    for a, b, c in _ear_clip_2d(cav_xy):
+        faces.append([cav_ids[a], cav_ids[c], cav_ids[b]])
+
+    # Upper vertical exterior + slot wall (z_cav_top -> z_top)
+    n_up = len(up_xy)
+    for k in range(n_up):
+        kn = (k + 1) % n_up
+        faces.append([up_m_ids[k], up_m_ids[kn], up_t_ids[kn]])
+        faces.append([up_m_ids[k], up_t_ids[kn], up_t_ids[k]])
+
+    # Top occlusal cap at z_top (+z)
+    for a, b, c in _ear_clip_2d(up_xy):
+        faces.append([up_t_ids[a], up_t_ids[b], up_t_ids[c]])
+
+    return np.asarray(verts_list, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _domed_crown_mesh(
+    r_out: float,
+    z_bot: float,
+    z_shoulder: float,
+    z_top: float,
+    *,
+    r_in: Optional[float] = None,
+    z_cav_top: Optional[float] = None,
+    sides: int = 48,
+    dome_rings: int = 8,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward manifold smooth domed crown (solid or carved hollow Ti-base socket)."""
+    angles = np.linspace(0.0, 2.0 * math.pi, sides, endpoint=False)
+    ca, sa = np.cos(angles), np.sin(angles)
+    rings: List[np.ndarray] = [
+        np.column_stack((r_out * ca, r_out * sa, np.full(sides, z_bot))),
+        np.column_stack((r_out * ca, r_out * sa, np.full(sides, z_shoulder))),
+    ]
+    h_dome = z_top - z_shoulder
+    for j in range(1, dome_rings):
+        phi = (0.5 * math.pi) * (float(j) / float(dome_rings))
+        rj = r_out * math.cos(phi)
+        zj = z_shoulder + h_dome * math.sin(phi)
+        rings.append(np.column_stack((rj * ca, rj * sa, np.full(sides, zj))))
+    n_outer_rings = len(rings)
+    verts_list = list(rings)
+    apex_idx = n_outer_rings * sides
+    verts_list.append(np.array([[0.0, 0.0, z_top]], dtype=np.float64))
+
+    faces: List[List[int]] = []
+    # Outer vertical + dome strips
+    for r_idx in range(n_outer_rings - 1):
+        b0 = r_idx * sides
+        b1 = (r_idx + 1) * sides
+        for k in range(sides):
+            kn = (k + 1) % sides
+            faces.append([b0 + k, b0 + kn, b1 + kn])
+            faces.append([b0 + k, b1 + kn, b1 + k])
+    # Apex cap
+    top_ring_base = (n_outer_rings - 1) * sides
+    for k in range(sides):
+        kn = (k + 1) % sides
+        faces.append([top_ring_base + k, top_ring_base + kn, apex_idx])
+
+    if r_in is None:
+        bot_c_idx = apex_idx + 1
+        verts_list.append(np.array([[0.0, 0.0, z_bot]], dtype=np.float64))
+        for k in range(sides):
+            kn = (k + 1) % sides
+            faces.append([bot_c_idx, kn, k])
+    else:
+        assert z_cav_top is not None
+        sock_bot_base = apex_idx + 1
+        sock_top_base = sock_bot_base + sides
+        cav_c_idx = sock_top_base + sides
+        verts_list.append(np.column_stack((r_in * ca, r_in * sa, np.full(sides, z_bot))))
+        verts_list.append(np.column_stack((r_in * ca, r_in * sa, np.full(sides, z_cav_top))))
+        verts_list.append(np.array([[0.0, 0.0, z_cav_top]], dtype=np.float64))
+        for k in range(sides):
+            kn = (k + 1) % sides
+            # Bottom annulus (-z)
+            faces.append([k, sock_bot_base + k, sock_bot_base + kn])
+            faces.append([k, sock_bot_base + kn, kn])
+            # Inner socket wall (-r)
+            faces.append([sock_bot_base + k, sock_top_base + kn, sock_bot_base + kn])
+            faces.append([sock_bot_base + k, sock_top_base + k, sock_top_base + kn])
+            # Cavity ceiling (-z)
+            faces.append([cav_c_idx, sock_top_base + kn, sock_top_base + k])
+
+    return np.vstack(verts_list), np.asarray(faces, dtype=np.int64)
+
+
+def test_45_r3_p1_1_carved_crown_counterbored_and_straight_asc_fail() -> None:
+    # Repro (a): 0.6 mm (r=0.3) counterbored ASC on carved crown (z_knee=6.60, z_top=8.8, x_exit=1.6)
+    cv_06, cf_06 = _carved_crown_with_asc_mesh(
+        r_out=4.0, r_in=2.05, r_ch=0.3, z_bot=0.0, z_cav_top=5.05, z_knee=6.60, z_top=8.8, x_exit=1.6, sides=64,
+    )
+    r_06 = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_06, cf_06,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_06.occlusal_disk_covered is False
+    assert r_06.chimney_perforated is True
+    assert r_06.min_occlusal_cap_mm_measured <= 0.0
+    assert r_06.overall_status == "FAIL"
+    assert "chimney_occlusal_perforation" in r_06.violations
+
+    # Repro (b): 1.4 mm (r=0.7) counterbored ASC on carved crown (z_knee=6.65, z_top=11.2, x_exit=1.8)
+    cv_14, cf_14 = _carved_crown_with_asc_mesh(
+        r_out=4.0, r_in=2.05, r_ch=0.7, z_bot=0.0, z_cav_top=5.05, z_knee=6.65, z_top=11.2, x_exit=1.8, sides=64,
+    )
+    r_14 = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_14, cf_14,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_14.occlusal_disk_covered is False
+    assert r_14.chimney_perforated is True
+    assert r_14.min_occlusal_cap_mm_measured <= 0.0
+    assert r_14.overall_status == "FAIL"
+
+    # Repro (c): Straight carved ASC ((0,0,5.05)->(1.6,0,8.0)) MUST still FAIL even with min_occlusal_cap_mm=0.0!
+    cv_st, cf_st = _carved_crown_with_asc_mesh(
+        r_out=4.0, r_in=2.05, r_ch=0.7, z_bot=0.0, z_cav_top=5.05, z_knee=5.05, z_top=8.0, x_exit=1.6, sides=64,
+    )
+    r_st = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_st, cf_st,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=0.0,
+    )
+    assert r_st.occlusal_disk_covered is False
+    assert r_st.chimney_perforated is True
+    assert r_st.overall_status == "FAIL"
+
+    # SE(3) 1000 mm invariance on counterbored carved ASC -> always FAIL
+    for seed in (101, 202, 303):
+        rot, trans = _se3_transform(seed, translation_mm=1000.0)
+        r_se3 = verify_tibase_axial_seating_and_chimney_clearance(
+            _apply_rt(cv_06, rot, trans), cf_06,
+            tibase_platform_lps=trans,
+            tibase_axis_lps=rot @ np.array([0.0, 0.0, 1.0]),
+            chimney_radius_mm=2.0,
+            chimney_height_mm=5.0,
+            min_radial_wall_mm=1.0,
+            min_occlusal_cap_mm=1.5,
+        )
+        assert r_se3.occlusal_disk_covered is False
+        assert r_se3.chimney_perforated is True
+        assert r_se3.overall_status == "FAIL"
+
+    # Negative control 1: Sealed carved crown with a deep BLIND occlusal fossa (z_top=8.0, fossa floor=6.8 -> cap=1.75 >= 1.5) -> PASS!
+    cv_fossa, cf_fossa = _hollow_tibase_crown_z(4.0, 2.05, 0.0, 5.05, 8.0, sides=64, through_hole=False)
+    cv_fossa = cv_fossa.copy()
+    # Top center vertex is at index 4*sides (from _hollow_tibase_crown_z) -> indent to z=6.8
+    top_center_mask = (np.abs(cv_fossa[:, 0]) < 1e-9) & (np.abs(cv_fossa[:, 1]) < 1e-9) & (np.abs(cv_fossa[:, 2] - 8.0) < 1e-9)
+    assert int(np.sum(top_center_mask)) == 1
+    cv_fossa[top_center_mask, 2] = 6.8
+    r_fossa = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_fossa, cf_fossa,
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_fossa.occlusal_disk_covered is True
+    assert r_fossa.chimney_perforated is False
+    assert r_fossa.min_occlusal_cap_mm_measured == pytest.approx(6.8 - 5.05, abs=1e-6)
+    assert r_fossa.overall_status == "PASS"
+
+    # Negative control 2: Sealed solid crown with an exterior emergence-profile flare (r=2.15 on z=0..5 -> r=4.5 at z=5.2..8) -> PASS!
+    sides_f = 48
+    ang_f = np.linspace(0.0, 2.0 * math.pi, sides_f, endpoint=False)
+    cf_c, sf_c = np.cos(ang_f), np.sin(ang_f)
+    rf0 = np.column_stack((3.1 * cf_c, 3.1 * sf_c, np.full(sides_f, 0.0)))
+    rf1 = np.column_stack((3.1 * cf_c, 3.1 * sf_c, np.full(sides_f, 5.0)))
+    rf2 = np.column_stack((4.5 * cf_c, 4.5 * sf_c, np.full(sides_f, 5.2)))
+    rf3 = np.column_stack((4.5 * cf_c, 4.5 * sf_c, np.full(sides_f, 8.0)))
+    cv_fl = np.vstack((rf0, rf1, rf2, rf3, [[0.0, 0.0, 0.0]], [[0.0, 0.0, 8.0]]))
+    i_bc, i_tc = 4 * sides_f, 4 * sides_f + 1
+    ff_list: List[List[int]] = []
+    for r_i in range(3):
+        b0, b1 = r_i * sides_f, (r_i + 1) * sides_f
+        for k in range(sides_f):
+            kn = (k + 1) % sides_f
+            ff_list.append([b0 + k, b0 + kn, b1 + kn])
+            ff_list.append([b0 + k, b1 + kn, b1 + k])
+    for k in range(sides_f):
+        kn = (k + 1) % sides_f
+        ff_list.append([i_bc, kn, k])
+        ff_list.append([i_tc, 3 * sides_f + k, 3 * sides_f + kn])
+    r_fl = verify_tibase_axial_seating_and_chimney_clearance(
+        cv_fl, np.asarray(ff_list, dtype=np.int64),
+        tibase_platform_lps=(0.0, 0.0, 0.0),
+        tibase_axis_lps=(0.0, 0.0, 1.0),
+        chimney_radius_mm=2.0,
+        chimney_height_mm=5.0,
+        min_radial_wall_mm=1.0,
+        min_occlusal_cap_mm=1.5,
+    )
+    assert r_fl.occlusal_disk_covered is True
+    assert r_fl.chimney_perforated is False
+    assert r_fl.overall_status == "PASS"
+
+
+def test_46_r3_p1_2_open_side_vertical_cap_notch_se3_invariant_and_domed_crown_pass() -> None:
+    # Exact AUDIT-V291R P1-2 repro: 0.30 mm-wide open-side vertical cap slot cutting 0.35 mm into r<=2.0
+    # (r in [1.65, 2.00], z in [5.05, 8.0]) opening into carved chimney socket.
+    cv_slot, cf_slot = _carved_crown_with_open_side_cap_slot(
+        r_out=4.0, r_in=2.05, z_bot=0.0, z_cav_top=5.05, z_top=8.0,
+        slot_r_inner=1.65, slot_half_w=0.15, sides=64,
+    )
+    # Must FAIL identically across ALL azimuth rotations including 0, 7.5, 15, 22.5 deg (zero 15-deg grid flip!)
+    for deg in (0.0, 3.7, 7.5, 11.25, 15.0, 22.5, 37.3, 90.0):
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+        rot_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        res = verify_tibase_axial_seating_and_chimney_clearance(
+            cv_slot @ rot_z.T, cf_slot,
+            tibase_platform_lps=(0.0, 0.0, 0.0),
+            tibase_axis_lps=(0.0, 0.0, 1.0),
+            chimney_radius_mm=2.0,
+            chimney_height_mm=5.0,
+            min_radial_wall_mm=1.0,
+            min_occlusal_cap_mm=1.5,
+        )
+        assert res.occlusal_disk_covered is False, f"Bypass at azimuth {deg} deg"
+        assert res.chimney_perforated is True, f"Missed perforation at azimuth {deg} deg"
+        assert res.overall_status == "FAIL", f"False PASS at azimuth {deg} deg"
+
+    # Also test 8 random full SE(3) 1000 mm poses -> 100% FAIL
+    for seed in range(501, 509):
+        rot, trans = _se3_transform(seed, translation_mm=1000.0)
+        res_se3 = verify_tibase_axial_seating_and_chimney_clearance(
+            _apply_rt(cv_slot, rot, trans), cf_slot,
+            tibase_platform_lps=trans,
+            tibase_axis_lps=rot @ np.array([0.0, 0.0, 1.0]),
+            chimney_radius_mm=2.0,
+            chimney_height_mm=5.0,
+            min_radial_wall_mm=1.0,
+            min_occlusal_cap_mm=1.5,
+        )
+        assert res_se3.occlusal_disk_covered is False
+        assert res_se3.chimney_perforated is True
+        assert res_se3.overall_status == "FAIL"
+
+    # Also verify a non-socket-piercing 0.30 mm open-side vertical cap notch on a SOLID crown
+    # (z_notch_floor=5.2 -> 0.20 mm cap under the slot; BFS inactive -> exercises up_outer exterior probe directly!)
+    # Must report exact cap=0.20 mm & FAIL identically at 0, 7.5, 15, 22.5 deg!
+    th_s = math.asin(0.15 / 4.0)
+    ang_s = np.linspace(th_s, 2.0 * math.pi - th_s, 64)
+    out_s = [(4.0 * math.cos(a), 4.0 * math.sin(a)) for a in ang_s]
+    x_s_out = math.sqrt(16.0 - 0.15 * 0.15)
+    out_s[0] = (x_s_out, 0.15)
+    out_s[-1] = (x_s_out, -0.15)
+    slot_poly = list(out_s) + [(1.65, -0.15), (1.65, 0.15)]
+    sv_l: List[List[float]] = []
+    # Lower full disk [0.0, 5.2] + upper notched disk [5.2, 8.0] sharing outer arc and ledge
+    s_ob = [len(sv_l) + i for i in range(len(out_s))]
+    sv_l.extend([[x, y, 0.0] for x, y in out_s])
+    s_om = [len(sv_l) + i for i in range(len(out_s))]
+    sv_l.extend([[x, y, 5.2] for x, y in out_s])
+    s_sm_neg = len(sv_l)
+    sv_l.append([1.65, -0.15, 5.2])
+    s_sm_pos = len(sv_l)
+    sv_l.append([1.65, 0.15, 5.2])
+    s_up_m = list(s_om) + [s_sm_neg, s_sm_pos]
+    s_up_t = [len(sv_l) + i for i in range(len(slot_poly))]
+    sv_l.extend([[x, y, 8.0] for x, y in slot_poly])
+    sf_l: List[List[int]] = []
+    for k in range(len(out_s)):
+        kn = (k + 1) % len(out_s)
+        sf_l.append([s_ob[k], s_ob[kn], s_om[kn]])
+        sf_l.append([s_ob[k], s_om[kn], s_om[k]])
+    for a, b, c in _ear_clip_2d(out_s):
+        sf_l.append([s_ob[a], s_ob[c], s_ob[b]])
+    # Upward notch floor ledge at z=5.2 (+z): [s_sm_neg, s_om[-1], s_om[0], s_sm_pos]
+    sf_l.append([s_sm_neg, s_om[-1], s_om[0]])
+    sf_l.append([s_sm_neg, s_om[0], s_sm_pos])
+    for k in range(len(slot_poly)):
+        kn = (k + 1) % len(slot_poly)
+        sf_l.append([s_up_m[k], s_up_m[kn], s_up_t[kn]])
+        sf_l.append([s_up_m[k], s_up_t[kn], s_up_t[k]])
+    for a, b, c in _ear_clip_2d(slot_poly):
+        sf_l.append([s_up_t[a], s_up_t[b], s_up_t[c]])
+    cv_sol_slot = np.asarray(sv_l, dtype=np.float64)
+    cf_sol_slot = np.asarray(sf_l, dtype=np.int64)
+    for deg in (0.0, 7.5, 15.0, 22.5):
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+        rot_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        r_ss = verify_tibase_axial_seating_and_chimney_clearance(
+            cv_sol_slot @ rot_z.T, cf_sol_slot,
+            tibase_platform_lps=(0.0, 0.0, 0.0),
+            tibase_axis_lps=(0.0, 0.0, 1.0),
+            chimney_radius_mm=2.0,
+            chimney_height_mm=5.0,
+            min_radial_wall_mm=1.0,
+            min_occlusal_cap_mm=1.5,
+        )
+        assert r_ss.min_occlusal_cap_mm_measured == pytest.approx(0.20, abs=1e-6), f"Missed solid slot at {deg} deg"
+        assert r_ss.occlusal_cap_ok is False
+        assert r_ss.overall_status == "FAIL"
+
+    # Healthy smooth domed crowns (both solid and carved, where upper slices shrink inside r < 2.0 near apex)
+    # MUST still PASS and remain SE(3)-1000mm invariant!
+    for r_in_val, z_cav_val in ((None, None), (2.05, 5.05)):
+        cv_dom, cf_dom = _domed_crown_mesh(
+            r_out=4.0, z_bot=0.0, z_shoulder=6.5, z_top=8.5,
+            r_in=r_in_val, z_cav_top=z_cav_val, sides=48, dome_rings=8,
+        )
+        r_dom = verify_tibase_axial_seating_and_chimney_clearance(
+            cv_dom, cf_dom,
+            tibase_platform_lps=(0.0, 0.0, 0.0),
+            tibase_axis_lps=(0.0, 0.0, 1.0),
+            chimney_radius_mm=2.0,
+            chimney_height_mm=5.0,
+            min_radial_wall_mm=1.0,
+            min_occlusal_cap_mm=1.5,
+        )
+        assert r_dom.occlusal_disk_covered is True
+        assert r_dom.chimney_perforated is False
+        assert r_dom.min_occlusal_cap_mm_measured > 2.5
+        assert r_dom.overall_status == "PASS"
+
+        rot, trans = _se3_transform(777, translation_mm=1000.0)
+        r_dom_se3 = verify_tibase_axial_seating_and_chimney_clearance(
+            _apply_rt(cv_dom, rot, trans), cf_dom,
+            tibase_platform_lps=trans,
+            tibase_axis_lps=rot @ np.array([0.0, 0.0, 1.0]),
+            chimney_radius_mm=2.0,
+            chimney_height_mm=5.0,
+            min_radial_wall_mm=1.0,
+            min_occlusal_cap_mm=1.5,
+        )
+        assert r_dom_se3.overall_status == "PASS"
+        assert r_dom_se3.min_occlusal_cap_mm_measured == pytest.approx(r_dom.min_occlusal_cap_mm_measured, abs=1e-6)
+
+
+def test_47_r3_p2_1_pure_fraction_no_overflow_error_at_1e308() -> None:
+    _, t_pass = _valid_bridge_and_tibase_pair()
+
+    # Direct TiBaseSeatingQC construction with min_r=-1e308, ch_rad=1e308 must raise CrownTiBaseError (NEVER OverflowError!)
+    with pytest.raises(CrownTiBaseError):
+        replace(
+            t_pass,
+            min_radial_distance_mm=-1e308,
+            chimney_radius_mm=1e308,
+            min_radial_wall_mm_measured=-1e308,
+            chimney_perforated=True,
+            radial_wall_ok=False,
+            overall_status="FAIL",
+            violations=("chimney_radial_perforation",),
+        )
+
+    # Mutated object bypassing __post_init__ reaching summary must raise ValueError/CrownTiBaseError (NEVER OverflowError!)
+    t_mut = replace(t_pass)
+    object.__setattr__(t_mut, "min_radial_distance_mm", -1e308)
+    object.__setattr__(t_mut, "chimney_radius_mm", 1e308)
+    object.__setattr__(t_mut, "min_radial_wall_mm_measured", -1e308)
+    with pytest.raises((ValueError, CrownTiBaseError)):
+        bridge_and_tibase_biomechanics_summary(tibase_qc=t_mut)
+
+
+def test_48_r3_p3_1_bridge_grid_clip_before_int64_cast_extreme_coords() -> None:
+    import warnings
+    from ivn.bridge import _v291_vertical_ray_mesh_y
+
+    # Create >64 triangles and >16 queries so spatial grid acceleration triggers,
+    # with tiny query span_z ~ 1e-9 and huge overlapping triangles spanning z in [-1e9, +1e9]
+    # (pre-fix .astype(np.int64) before np.clip risked INT64_MIN wrap on x86_64 Windows,
+    # dropping hits for cz > 0!).
+    n_q = 20
+    q_x = np.linspace(0.1, 0.9, n_q, dtype=np.float64)
+    q_z = np.linspace(0.0, 1e-9, n_q, dtype=np.float64)
+    query_xz = np.column_stack((q_x, q_z))
+
+    verts_list: List[List[float]] = []
+    faces_list: List[List[int]] = []
+    # 70 local horizontal triangles at y = -1.0 covering q_x in [0, 1], q_z in [-1, 1]
+    for i in range(35):
+        x0 = float(i) / 35.0
+        x1 = float(i + 1) / 35.0
+        b = len(verts_list)
+        verts_list.extend([
+            [x0, -1.0, -1.0],
+            [x1, -1.0, -1.0],
+            [x1, -1.0, 1.0],
+            [x0, -1.0, 1.0],
+        ])
+        faces_list.append([b, b + 1, b + 2])
+        faces_list.append([b, b + 2, b + 3])
+    # Giant overlapping triangle at y = +2.5 spanning z in [-1e9, +1e9] ->
+    # (tri_z_max - q_min[1]) * inv_dz = 1e9 * 3.2e10 = 3.2e19 >> INT64_MAX!
+    b_big = len(verts_list)
+    verts_list.extend([
+        [-1.0, 2.5, -1e9],
+        [3.0, 2.5, -1e9],
+        [1.0, 2.5, 1e9],
+        [-1.0, 2.5, 1e9],
+    ])
+    faces_list.append([b_big, b_big + 1, b_big + 2])
+    faces_list.append([b_big, b_big + 2, b_big + 3])
+
+    mesh_v = np.asarray(verts_list, dtype=np.float64)
+    mesh_f = np.asarray(faces_list, dtype=np.int64)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        y_hits, hit_mask = _v291_vertical_ray_mesh_y(query_xz, mesh_v, mesh_f, mode="max")
+
+    assert y_hits.shape == (n_q,)
+    assert np.all(hit_mask)
+    assert np.all(np.isfinite(y_hits))
+    assert np.allclose(y_hits, 2.5, atol=1e-9)
+
+
+

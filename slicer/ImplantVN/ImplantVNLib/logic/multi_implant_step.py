@@ -873,13 +873,15 @@ def _sum_verify_and_serialize_tibase(item: Any, idx: int) -> Dict[str, Any]:
     req_rad = _sum_require_finite_float(get(item, "required_radial_wall_mm"), "required_radial_wall_mm", allow_zero=True, allow_negative=False)
     req_occ = _sum_require_finite_float(get(item, "required_occlusal_cap_mm"), "required_occlusal_cap_mm", allow_zero=True, allow_negative=False)
 
-    exact_diff_f = Fraction(min_r) - Fraction(ch_rad)
-    exact_diff = float(exact_diff_f)
-    if not math.isfinite(exact_diff) or not math.isclose(min_rad_wall, exact_diff, rel_tol=1e-12, abs_tol=1e-12):
+    f_diff = Fraction(min_r) - Fraction(ch_rad)
+    f_wall = Fraction(min_rad_wall)
+    f_req = Fraction(req_rad)
+    f_tol = max(Fraction(1, 10**12) * max(abs(f_wall), abs(f_diff)), Fraction(1, 10**12))
+    if abs(f_wall - f_diff) > f_tol:
         raise ValueError(f"tibase_qc[{idx}] radial wall arithmetic tampered")
-    if (exact_diff_f < 0) != (min_rad_wall < 0.0):
+    if (f_diff < 0) != (min_rad_wall < 0.0):
         raise ValueError(f"tibase_qc[{idx}] radial wall sign tampered")
-    if (exact_diff >= req_rad) != (min_rad_wall >= req_rad):
+    if (f_diff >= f_req) != (f_wall >= f_req):
         raise ValueError(f"tibase_qc[{idx}] radial wall threshold verdict tampered")
 
     occ_cov = get(item, "occlusal_disk_covered")
