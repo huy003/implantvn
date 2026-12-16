@@ -1283,33 +1283,45 @@ _PAR_PHI_PHONE_DOMESTIC_RES = (
 _PAR_PHI_ID_GROUPED_RE = re.compile(r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)")
 _PAR_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,}(?!\d)(?!\.\d)")
 _PAR_PHI_CAMEL_RE = re.compile(
-    r"(?<=[a-z])(?:Patient|BirthDate|BirthTime|DateOfBirth|FirstName|LastName|FullName|GivenName|FamilyName|MedicalRecord|NationalID)"
+    r"(?<=[a-z])(?:"
+    r"Patient|BirthDate|BirthTime|DateOfBirth|FirstName|LastName|FullName|GivenName|FamilyName|MedicalRecord|NationalID"
+    r"|MRN|DOB|CCCD|CMND|SDT|SĐT|SSN|Mrn|Dob|Ssn"
+    r")"
+    r"|(?<=[A-Za-z])(?:Patient(?:Name|Names|ID|IDs|BirthDate|BirthTime|Dob|Age|Sex|Address|Phone|Tel|Uid)?|BirthDate|BirthTime|DateOfBirth)"
 )
 _PAR_PHI_PATIENT_MARKER_RE = re.compile(
     r"(?:"
-    r"(?:^|[^A-Za-z])patient"
-    r"|(?:^|[\W_])(?:birth[\s_-]*date|birth[\s_-]*time|date[\s_-]*of[\s_-]*birth"
+    r"patient"
+    r"|birth[\s_-]*date|birth[\s_-]*time|date[\s_-]*of[\s_-]*birth"
     r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|sur[\s_-]*name"
     r"|medical[\s_-]*record|national[\s_-]*id|accession[\s_-]*num(?:ber)?"
     r"|study[\s_-]*instance[\s_-]*uid|series[\s_-]*instance[\s_-]*uid"
-    r"|passport|bhyt"
     r"|b[eệ]nh[\s_-]*nh[aâ]n|t[eê]n[\s_-]*b[eệ]nh[\s_-]*nh[aâ]n"
-    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n|ng[aà]y[\s_-]*sinh|[dđ][iị]a[\s_-]*ch[iỉ])(?:$|[\W_])"
-    r"|(?:^|[\W_])(?:dob|bn|mrn|cccd|cmnd|s[dđ]t|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
-    r"|(?:^|[\W_])(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)(?:[\s_-]+[A-Za-z0-9]|$)"
+    r"|h[oọ][\s_-]*(?:v[aà][\s_-]*)?t[eê]n|ng[aà]y[\s_-]*sinh|[dđ][iị]a[\s_-]*ch[iỉ]"
+    r"|(?<![^\W\d_])(?:passport|bhyt)(?:$|[\W_0-9])"
+    r"|(?<![^\W\d_])(?:dob|bn|mrn|cccd|cmnd|s[dđ]t|ssn|phone|tel|email|address|name)[\"']?\s*[:=|#?&]"
+    r"|(?<![^\W\d_])(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
+    r"|(?:dob|mrn|cccd|cmnd|s[dđ]t|ssn)\d"
     r")",
     re.IGNORECASE,
 )
 _PAR_F06_DENSITY_RE = re.compile(
     r"(?:"
-    r"(?:^|[\W_])hounsfield(?:$|[\W_])"
-    r"|(?:^|[\W_])hu(?:$|[\W_])"
-    r"|(?:^|[\W_])\d+(?:\.\d+)?[\s_-]*h\.?u\.?(?:$|[\W_])"
-    r"|(?:^|[\W_])h\.u\.(?:$|[\W_])"
-    r"|(?:^|[\W_])misch(?:[\s_-]*d[\s_-]?[1-4])?(?:$|[\W_])"
-    r"|(?:^|[\W_])lekholm(?:[\s_-]*(?:&|and)[\s_-]*zarb)?(?:$|[\W_])"
-    r"|(?:^|[\W_])zarb(?:$|[\W_])"
-    r"|(?:^|[\W_])gr[ae]y[\s_-]*values?(?:$|[\W_])"
+    r"hounsfield"
+    r"|misch"
+    r"|lekholm"
+    r"|zarb"
+    r"|gr[ae]y[\s_-]*values?"
+    r"|(?<![^\W\d_])h[-_./]?u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*h[-_./]?u\.?(?![^\W\d_])"
+    r"|hu(?:[\s_.-]*calibrated|\d+)"
+    r"|(?<![^\W\d_])g[-_./]?v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_-]*g[-_./]?v(?![^\W\d_])"
+    r"|gv[\s_.-]*\d+"
+    r"|(?<![^\W\d_])d[\s_-]?[1-4](?![^\W_])"
+    r"|d_?[1-4](?![^\W_])"
+    r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
+    r"|(?-i:(?<=[A-Za-z])(?:H[._]U|G[._]V)(?![A-Za-z0-9]))"
     r")",
     re.IGNORECASE,
 )
@@ -1390,6 +1402,7 @@ def _par_strict_clean_id(value: Any, name: str, *, enforce_id_chars: bool = True
             f"{name}: phát hiện dấu hiệu PHI hoặc đường dẫn ({phi_kind}); từ chối và không lặp lại giá trị"
         )
     norm_f06 = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    norm_f06 = "".join(ch for ch in norm_f06 if unicodedata.category(ch) != "Cf").translate(_PAR_PHI_DASH_MAP)
     if _PAR_F06_DENSITY_RE.search(norm_f06):
         raise MultiImplantError(
             f"{name}: chứa thuật ngữ mật độ định lượng bị cấm theo F06; từ chối và không lặp lại giá trị"

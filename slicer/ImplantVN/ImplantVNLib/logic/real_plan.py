@@ -624,6 +624,7 @@ def _summary_strict_clean_str(value: Any, name: str, *, enforce_id_chars: bool =
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
     from ivn.multi_implant import (
         _PAR_F06_DENSITY_RE,
+        _PAR_PHI_DASH_MAP,
         _par_is_allowed_id_char,
         _par_phi_or_path_kind,
     )
@@ -640,6 +641,7 @@ def _summary_strict_clean_str(value: Any, name: str, *, enforce_id_chars: bool =
             f"Từ chối trường '{name}': phát hiện dữ liệu nghi là PHI hoặc đường dẫn ({phi_kind}); không lặp lại giá trị"
         )
     norm_f06 = unicodedata.normalize("NFKC", "".join(ch for ch in value if unicodedata.category(ch) != "Cf"))
+    norm_f06 = "".join(ch for ch in norm_f06 if unicodedata.category(ch) != "Cf").translate(_PAR_PHI_DASH_MAP)
     if _PAR_F06_DENSITY_RE.search(norm_f06):
         raise ValueError(
             f"Từ chối trường '{name}': chứa thuật ngữ mật độ định lượng bị cấm theo F06; không lặp lại giá trị"

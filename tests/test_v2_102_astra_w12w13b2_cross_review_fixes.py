@@ -716,3 +716,307 @@ def test_10_p2_95_forged_two_point_support_on_equilateral_triple_rejected_in_val
             MultiImplantParallelismReport.validate(rep_mut)
         with pytest.raises(ValueError):
             multi_implant_parallelism_summary(rep_mut)
+
+
+# =============================================================================
+# 7. AUDIT-V2102 R2 Regression Tests: P1-1 (open crown + tol>0 BnB) & P1-2 (22/22 PHI/F06)
+# =============================================================================
+
+
+def test_11_r2_p1_1a_open_crown_closed_tetrahedron_offgrid_penetration_caught() -> None:
+    # Open-bottom crown [-5, 5]^2 x [-1, 0] (crown_closed=False) vs closed convex tetrahedron
+    # antagonist poking 0.20 mm through z=0 between 20x20 grid lines.
+    cv, cf = make_box((-5.0, -5.0, -1.0), (5.0, 5.0, 0.0))
+    cf_open = cf[2:]  # remove bottom cap faces [0,2,1], [0,3,2]
+    tv = np.array(
+        [
+            [5.0, 5.0, 0.05],
+            [0.14, 0.24, -0.20],
+            [0.14, 0.26, 1.0],
+            [0.16, 0.24, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    tf = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]], dtype=np.int64)
+    if sum(float(np.linalg.det(tv[tri])) for tri in tf) < 0.0:
+        tf = tf[:, ::-1]
+
+    c_open = compute_prosthetic_contact_map(
+        (cv, cf_open),
+        antagonist_mesh=(tv, tf),
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+    )
+    assert c_open.min_occlusal_clearance_mm is not None and c_open.min_occlusal_clearance_mm < -1e-3
+    assert c_open.occlusal_penetration_area_mm2 is not None and c_open.occlusal_penetration_area_mm2 > 0.0
+    assert c_open.occlusal_status == "FAIL"
+    assert c_open.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(c_open)["status"] == "FAIL"
+
+    # SE(3) 1000 mm invariance on the open-crown off-grid penetration.
+    rot, trans = random_se3_1000mm(1021)
+    c_moved = compute_prosthetic_contact_map(
+        transform_mesh((cv, cf_open), rot, trans),
+        antagonist_mesh=transform_mesh((tv, tf), rot, trans),
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+    )
+    assert c_moved.min_occlusal_clearance_mm == pytest.approx(c_open.min_occlusal_clearance_mm, abs=1e-4)
+    assert c_moved.occlusal_penetration_area_mm2 is not None and c_moved.occlusal_penetration_area_mm2 > 0.0
+    assert c_moved.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(c_moved)["status"] == "FAIL"
+
+    # Non-penetrating flush-touching closed boxes on the same open crown must have 0 penetration (and PASS when in band).
+    flush_inner = make_box((-1.0, -1.0, 0.0), (1.0, 1.0, 1.0))
+    c_flush_inner = compute_prosthetic_contact_map(
+        (cv, cf_open),
+        antagonist_mesh=flush_inner,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+    )
+    assert c_flush_inner.min_occlusal_clearance_mm is not None and c_flush_inner.min_occlusal_clearance_mm >= 0.0
+    assert c_flush_inner.occlusal_penetration_area_mm2 == pytest.approx(0.0, abs=1e-12)
+
+    flush_full = make_box((-5.0, -5.0, 0.0), (5.0, 5.0, 1.0))
+    c_flush = compute_prosthetic_contact_map(
+        (cv, cf_open),
+        antagonist_mesh=flush_full,
+        occlusal_contact_band_mm=(0.0, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+    )
+    assert c_flush.min_occlusal_clearance_mm == pytest.approx(0.0, abs=1e-9)
+    assert c_flush.occlusal_penetration_area_mm2 == pytest.approx(0.0, abs=1e-12)
+    assert c_flush.status == "PASS"
+    assert prosthetic_contact_and_channel_qc(c_flush)["status"] == "PASS"
+
+
+def test_12_r2_p1_1b_closed_crown_permitted_pad_cannot_mask_offgrid_crossed_bar() -> None:
+    # Closed crown bar [-5, 5] x [-0.10, 0.10] x [-1, 0], permitted -0.01 mm contact pad
+    # (within penetration_tol_mm=0.05), PLUS off-grid 0.20 mm-wide crossed bar poking -0.100 mm.
+    crown = make_box((-5.0, -0.10, -1.0), (5.0, 0.10, 0.0))
+    pad = make_box((-5.1, -0.20, -0.01), (-4.0, 0.20, 1.0))
+    bar = make_box((0.14, -5.0, -0.10), (0.34, 5.0, 1.0))
+    antag = (np.vstack([bar[0], pad[0]]), np.vstack([bar[1], pad[1] + len(bar[0])]))
+
+    # Permitted pad alone passes with penetration_tol_mm=0.05.
+    c_pad = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=pad,
+        occlusal_contact_band_mm=(-0.05, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.05,
+    )
+    assert c_pad.min_occlusal_clearance_mm == pytest.approx(-0.01, abs=1e-6)
+    assert c_pad.occlusal_penetration_area_mm2 == pytest.approx(0.0, abs=1e-12)
+    assert c_pad.status == "PASS"
+    assert prosthetic_contact_and_channel_qc(c_pad)["status"] == "PASS"
+
+    # Adding the off-grid crossed bar (true sd=-0.100 mm < -0.05 tol) MUST FAIL in both map & summary.
+    c_both = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=antag,
+        occlusal_contact_band_mm=(-0.05, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.05,
+    )
+    assert c_both.min_occlusal_clearance_mm == pytest.approx(-0.10, abs=1e-4)
+    assert c_both.occlusal_penetration_area_mm2 is not None and c_both.occlusal_penetration_area_mm2 > 0.0
+    assert c_both.occlusal_status == "FAIL"
+    assert c_both.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(c_both)["status"] == "FAIL"
+
+    # SE(3) 1000 mm invariance on the pad + off-grid crossed bar repro.
+    rot, trans = random_se3_1000mm(1022)
+    c_moved = compute_prosthetic_contact_map(
+        transform_mesh(crown, rot, trans),
+        antagonist_mesh=transform_mesh(antag, rot, trans),
+        occlusal_contact_band_mm=(-0.05, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.05,
+    )
+    assert c_moved.min_occlusal_clearance_mm == pytest.approx(-0.10, abs=1e-4)
+    assert c_moved.occlusal_penetration_area_mm2 is not None and c_moved.occlusal_penetration_area_mm2 > 0.0
+    assert c_moved.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(c_moved)["status"] == "FAIL"
+
+    # Ultra-narrow 0.02 mm-wide crossed bar where only target->crown depth reaches -0.10 mm alongside pad.
+    thin_bar = make_box((0.14, -5.0, -0.10), (0.16, 5.0, 1.0))
+    antag_thin = (np.vstack([thin_bar[0], pad[0]]), np.vstack([thin_bar[1], pad[1] + len(thin_bar[0])]))
+    c_thin = compute_prosthetic_contact_map(
+        crown,
+        antagonist_mesh=antag_thin,
+        occlusal_contact_band_mm=(-0.05, 0.15),
+        interproximal_contact_band_mm=(0.0, 0.15),
+        penetration_tol_mm=0.05,
+    )
+    assert c_thin.min_occlusal_clearance_mm == pytest.approx(-0.10, abs=1e-4)
+    assert c_thin.occlusal_penetration_area_mm2 is not None and c_thin.occlusal_penetration_area_mm2 > 0.0
+    assert c_thin.status == "FAIL"
+    assert prosthetic_contact_and_channel_qc(c_thin)["status"] == "FAIL"
+
+
+@pytest.mark.parametrize(
+    ("bad_payload", "secret_tokens"),
+    [
+        # All 22 AUDIT-V2102 P1-2 bypass payloads
+        ("MRN12345", ("MRN12345", "12345")),
+        ("DOB19850412", ("DOB19850412", "19850412")),
+        ("CCCD012345", ("CCCD012345", "012345")),
+        ("SSN12345", ("SSN12345", "12345")),
+        ("R16MRN12345", ("R16MRN12345", "12345")),
+        ("R16DOB19850412", ("R16DOB19850412", "19850412")),
+        ("SITEPatientName", ("SITEPatientName", "PatientName")),
+        ("SITEPatientID", ("SITEPatientID", "PatientID")),
+        ("SITEPATIENTNAME", ("SITEPATIENTNAME", "PATIENTNAME")),
+        ("SITEPATIENTID", ("SITEPATIENTID", "PATIENTID")),
+        ("SITEPATIENTBIRTHDATE", ("SITEPATIENTBIRTHDATE", "BIRTHDATE")),
+        ("H_U", ("H_U",)),
+        ("H-U", ("H-U",)),
+        ("SITE_H_U", ("SITE_H_U",)),
+        ("SITEHU_CALIBRATED", ("SITEHU_CALIBRATED", "CALIBRATED")),
+        ("SITEHU850", ("SITEHU850", "850")),
+        ("SITED2", ("SITED2",)),
+        ("SITEMISCH", ("SITEMISCH", "MISCH")),
+        ("SITELEKHOLM", ("SITELEKHOLM", "LEKHOLM")),
+        ("SITEZARB", ("SITEZARB", "ZARB")),
+        ("GV_850", ("GV_850", "850")),
+        ("SITEGV850", ("SITEGV850", "850")),
+        # Additional required variants (OtherPatientNames, PatientBirthDate, CMND/SDT, Unicode dash, CamelCase)
+        ("OtherPatientNames", ("OtherPatientNames",)),
+        ("PatientBirthDate", ("PatientBirthDate",)),
+        ("CMND012345", ("CMND012345", "012345")),
+        ("SDT09123", ("SDT09123", "09123")),
+        ("SITEMRN12345", ("SITEMRN12345", "12345")),
+        ("SITEBIRTHDATE", ("SITEBIRTHDATE",)),
+        ("SITEHOUNSFIELD", ("SITEHOUNSFIELD",)),
+        ("SITED_2", ("SITED_2",)),
+        ("SiteD2", ("SiteD2",)),
+        ("G_V", ("G_V",)),
+        ("G-V", ("G-V",)),
+        ("SITE_G_V", ("SITE_G_V",)),
+        ("H\u2013U", ("H\u2013U",)),
+    ],
+)
+def test_13_r2_p1_2_all_22_phi_and_f06_bypasses_blocked_zero_echo_across_all_5_modules(
+    bad_payload: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    # 1. ivn/multi_implant.py
+    with pytest.raises(MultiImplantError) as exc_mi:
+        ImplantParallelismInput(bad_payload, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0)
+    for tok in secret_tokens:
+        assert tok not in str(exc_mi.value)
+
+    # 2. slicer/.../real_plan.py
+    rep_clean = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        [
+            ImplantParallelismInput("IMP-45", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+            ImplantParallelismInput("IMP-46", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+        ],
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    object.__setattr__(rep_clean.implants[0], "implant_id", bad_payload)
+    with pytest.raises(ValueError) as exc_rp:
+        multi_implant_parallelism_summary(rep_clean)
+    for tok in secret_tokens:
+        assert tok not in str(exc_rp.value)
+
+    # 3. ivn/guide_hug.py
+    v_tri, f_tri = _equilateral_tripod()
+    with pytest.raises(HuggingError) as exc_gh:
+        evaluate_guide_seating_tripod_stability(
+            v_tri,
+            f_tri,
+            insertion_axis_lps=(0.0, 0.0, -1.0),
+            sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+            min_support_margin_mm=1.0,
+            min_support_polygon_area_mm2=10.0,
+            min_ap_spread_mm=5.0,
+            min_active_contact_area_mm2=10.0,
+            sleeve_ids=(bad_payload,),
+        )
+    for tok in secret_tokens:
+        assert tok not in str(exc_gh.value)
+
+    # 4. ivn/insertion.py
+    qc_fail = _valid_fail_retention()
+    object.__setattr__(qc_fail, "failure_reasons", (bad_payload,))
+    with pytest.raises(InsertionError) as exc_ins:
+        RetentionUndercutBalanceQC.validate(qc_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc_ins.value)
+
+    # 5. slicer/.../guide_window_step.py (sleeve_id, tripod failure_reasons, retention failure_reasons)
+    t_mut = _valid_pass_tripod()
+    object.__setattr__(t_mut.sleeve_margins[0], "sleeve_id", bad_payload)
+    with pytest.raises(GuideWindowStepError) as exc_gws1:
+        guide_seating_stability_diagnostics(tripod_report=t_mut)
+    for tok in secret_tokens:
+        assert tok not in str(exc_gws1.value)
+
+    with pytest.raises(GuideWindowStepError) as exc_gws2:
+        guide_seating_stability_diagnostics(retention_qc=qc_fail)
+    for tok in secret_tokens:
+        assert tok not in str(exc_gws2.value)
+
+    tf_mut = _valid_fail_tripod()
+    object.__setattr__(tf_mut, "failure_reasons", (bad_payload,))
+    with pytest.raises(HuggingError) as exc_gh2:
+        GuideTripodStabilityReport.validate(tf_mut)
+    for tok in secret_tokens:
+        assert tok not in str(exc_gh2.value)
+    with pytest.raises(GuideWindowStepError) as exc_gws3:
+        guide_seating_stability_diagnostics(tripod_report=tf_mut)
+    for tok in secret_tokens:
+        assert tok not in str(exc_gws3.value)
+
+
+@pytest.mark.parametrize(
+    "clean_label",
+    [
+        "vùng bên:1",
+        "nguyên nhân:1",
+        "tên:46",
+        "đơn:46",
+        "IMP-46",
+        "Guide-16",
+        "ARCH-U1",
+        "QUAD-1",
+        "FDI-16",
+        "Site-11.A",
+        "3D",
+    ],
+)
+def test_14_r2_p1_2_legitimate_vietnamese_and_clinical_labels_stay_clean(clean_label: str) -> None:
+    # Multi-implant + real_plan summary accept clean label
+    rep = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        [
+            ImplantParallelismInput(clean_label, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+            ImplantParallelismInput("IMP-47", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+        ],
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    summ = multi_implant_parallelism_summary(rep)
+    assert summ["phi_free"] is True
+    assert clean_label in summ["implant_ids"]
+
+    # Guide tripod + guide_window_step diagnostics accept clean label
+    v_tri, f_tri = _equilateral_tripod()
+    t_rep = evaluate_guide_seating_tripod_stability(
+        v_tri,
+        f_tri,
+        insertion_axis_lps=(0.0, 0.0, -1.0),
+        sleeve_centers_lps=[[15.0, 8.0, 0.0]],
+        min_support_margin_mm=1.0,
+        min_support_polygon_area_mm2=10.0,
+        min_ap_spread_mm=5.0,
+        min_active_contact_area_mm2=10.0,
+        sleeve_ids=(clean_label,),
+    )
+    diag = guide_seating_stability_diagnostics(tripod_report=t_rep)
+    assert diag["phi_free"] is True
+    assert diag["overall_status"] == "PASS"

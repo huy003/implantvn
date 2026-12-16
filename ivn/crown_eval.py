@@ -1074,7 +1074,6 @@ def _measure_context_contact(
                 refine_ids_list.extend(p_ids[deeper].tolist())
                 refine_ids_list.sort()
 
-        any_interior_pen = False
         if refine_ids_list:
             n_ref = len(refine_ids_list)
             k_sub = 20 if n_ref <= 64 else (8 if n_ref <= 256 else (4 if n_ref <= 1024 else 2))
@@ -1110,8 +1109,7 @@ def _measure_context_contact(
                 )
 
                 if d_fi < -_ZERO_DIST_EPS and (d_fi < orig_min_v - 1e-12 or ref_pen > float(face_pen[fi]) + 1e-12):
-                    any_interior_pen = True
-                    if d_fi < -penetration_tol_mm - 1e-9 and ref_pen <= 0.0:
+                    if d_fi < -penetration_tol_mm and abs(d_fi) > _ZERO_DIST_EPS and ref_pen <= 0.0:
                         w_pt = rev_pt_by_face.get(fi, (cv0[fi] + cv1[fi] + cv2[fi]) / 3.0)
                         ref_pen = max(
                             ref_pen,
@@ -1123,32 +1121,63 @@ def _measure_context_contact(
                     face_band[fi] = ref_band
                     signed_d[tri_v] = np.minimum(signed_d[tri_v], d_fi)
 
-        # Fallback exact BnB penetration witness for ultra-narrow closed-solid crossings missed by vertex & grid samples.
+        # Exact BnB penetration witness whenever target is closed and current min clearance
+        # has not already exceeded -penetration_tol_mm (covers open single-shell crowns
+        # penetrating closed targets and off-grid crossings alongside permitted contact pads).
+        cur_min_sd = float(np.min(signed_d))
+        buried_ids = (
+            np.flatnonzero(np.all(signed_d_orig[crown_faces] < -_ZERO_DIST_EPS, axis=1))
+            if target_closed
+            else np.empty((0,), dtype=np.int64)
+        )
         if (
-            crown_closed
-            and target_closed
-            and hit_face_set
-            and not any_interior_pen
-            and float(np.min(signed_d)) >= -_ZERO_DIST_EPS
+            target_closed
+            and (hit_face_set or len(buried_ids) > 0)
+            and cur_min_sd >= -penetration_tol_mm - 1e-6
         ):
-            assert crown_accel is not None
+            cur_depth = max(0.0, -cur_min_sd)
+            if crown_closed:
+                assert crown_accel is not None
+                bnb_src_accel = crown_accel
+                bnb_face_map = None
+            else:
+                bnb_face_map = np.asarray(
+                    sorted(hit_face_set.union(buried_ids.tolist())),
+                    dtype=np.int64,
+                )
+                sub_faces_raw = crown_faces[bnb_face_map]
+                sub_u, sub_inv = np.unique(sub_faces_raw, return_inverse=True)
+                bnb_src_accel = _MeshQueryAccel(
+                    np.ascontiguousarray(crown_local[sub_u], dtype=np.float64),
+                    np.ascontiguousarray(sub_inv.reshape(-1, 3), dtype=np.int64),
+                )
             try:
-                bnb_d, bnb_src, _ = _max_penetration_bnb(crown_accel, accel)
-                bnb_d2, _, bnb_dst2 = _max_penetration_bnb(accel, crown_accel, initial_depth=bnb_d)
+                bnb_d, bnb_src, _ = _max_penetration_bnb(
+                    bnb_src_accel, accel, initial_depth=cur_depth
+                )
+                bnb_best = bnb_d
+                bnb_dst2 = None
+                if crown_closed:
+                    assert crown_accel is not None
+                    bnb_d2, _, bnb_dst2 = _max_penetration_bnb(
+                        accel, crown_accel, initial_depth=bnb_d
+                    )
+                    bnb_best = bnb_d2
             except CrownError as exc:
                 raise CrownEvalError(str(exc)) from exc
-            if bnb_d2 > _ZERO_DIST_EPS:
-                w_pt = bnb_dst2 if bnb_d2 > bnb_d and bnb_dst2 is not None else bnb_src
+            if bnb_best > cur_depth + _ZERO_DIST_EPS:
+                w_pt = bnb_dst2 if (bnb_best > bnb_d and bnb_dst2 is not None) else bnb_src
                 if w_pt is not None:
-                    _, _, w_tri_arr = crown_accel.closest_points_with_tri(w_pt[None, :])
-                    fi = int(w_tri_arr[0])
+                    _, _, w_tri_arr = bnb_src_accel.closest_points_with_tri(w_pt[None, :])
+                    local_fi = int(w_tri_arr[0])
+                    fi = local_fi if bnb_face_map is None else int(bnb_face_map[local_fi])
                 else:
-                    fi = min(hit_face_set)
+                    fi = min(hit_face_set) if hit_face_set else int(buried_ids[0])
                     w_pt = (cv0[fi] + cv1[fi] + cv2[fi]) / 3.0
-                d_fi = -float(bnb_d2)
+                d_fi = -float(bnb_best)
                 tri_v = crown_faces[fi]
                 signed_d[tri_v] = np.minimum(signed_d[tri_v], d_fi)
-                if d_fi < -penetration_tol_mm - 1e-9 and float(face_pen[fi]) <= 0.0:
+                if d_fi < -penetration_tol_mm and abs(d_fi) > _ZERO_DIST_EPS and float(face_pen[fi]) <= 0.0:
                     face_pen[fi] = _star_split_pen_area(
                         cv0[fi], cv1[fi], cv2[fi], signed_d_orig[tri_v], w_pt, d_fi, -penetration_tol_mm
                     )
