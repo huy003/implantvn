@@ -20,19 +20,29 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ivn.crown_bottom import CrownBottomError, CrownBottomResult, crown_bottom_from_margin
+from ivn.crown_bottom import (
+    DEFAULT_STEEP_DIHEDRAL_WARNING_DEG,
+    CrownBottomError,
+    CrownBottomResult,
+    _edge_graph,
+    assess_steep_surface,
+    closest_on_mesh,
+    crown_bottom_from_margin,
+    geodesic_from_margin,
+)
 from ivn.crown_tibase import (
     BACKENDS,
     CHIMNEY_REACHES,
     DEFAULT_TIBASE_PRESET,
     CrownTiBaseError,
     CrownTiBaseResult,
+    EmergenceProfileSpec,
     ScrewChannelSpec,
     build_crown_on_tibase,
     cylinder_mesh,
     load_crown_tibase_params,
 )
-from ivn.frames import ras_to_lps_points
+from ivn.frames import lps_to_ras_points, ras_to_lps_points
 from ivn.margin_line import MarginLineResult, trace_margin_line
 from ivn.mesh_qc import MeshError
 from ivn.prosthetic import DEFAULT_PRESET, ProstheticError, _load_params
@@ -40,6 +50,7 @@ from ivn.prosthetic import DEFAULT_PRESET, ProstheticError, _load_params
 __all__ = [
     "PROSTHETIC_LABELS_VI",
     "ProstheticStepError",
+    "MarginPreviewResult",
     "ProstheticStepPresenter",
     "axis_from_points",
     "default_screw_channel",
@@ -47,6 +58,8 @@ __all__ = [
     "extract_points_from_markups",
     "mesh_arrays_to_lps",
     "publish_mesh",
+    "publish_closed_curve",
+    "snap_margin_curve_geodesic",
     "morphology_mesh",
     "solve_draft_crown",
     "draft_print_model",
@@ -146,6 +159,207 @@ def default_screw_channel(tibase_vertices_lps: Any, crown_vertices_lps: Any, axi
     return ScrewChannelSpec(d, top - h, (float(c[0]), float(c[1]), float(c[2])), (float(a[0]), float(a[1]), float(a[2])))
 
 
+@dataclass(frozen=True)
+class MarginPreviewResult:
+    """Kết quả xem trước vòng margin bám trắc địa K21/V2-49 trên bề mặt IOS/trụ mài (NHÁP, không duyệt ReviewGraph)."""
+
+    control_points_lps: np.ndarray
+    curve_points_lps: np.ndarray
+    vertex_ids: np.ndarray
+    control_vertex_ids: np.ndarray
+    leg_geodesic_lengths_mm: Tuple[float, ...]
+    total_length_mm: float
+    geodesic_method: str
+    steep_surface_warning: bool
+    max_dihedral_deg: float
+    closed: bool = True
+    status: str = field(init=False, default="ESTIMATED")
+    label: str = field(init=False, default="RESEARCH ONLY")
+    requires_doctor_confirmation: bool = field(init=False, default=True)
+    review_status: str = field(init=False, default="draft")
+    frame: str = field(init=False, default="CBCT_LPS")
+
+
+def _extract_geodesic_leg(graph: Any, w: np.ndarray, src: int, dst: int) -> List[int]:
+    """Lần ngược đường trắc địa dốc nhất từ ``dst`` về ``src`` trên đồ thị cạnh theo trường V2-49 ``w``."""
+    indptr = graph.indptr
+    indices = graph.indices
+    data = graph.data
+    n = len(w)
+    cur = int(dst)
+    path_rev = [cur]
+    visited = {cur}
+    while cur != src:
+        s0, s1 = int(indptr[cur]), int(indptr[cur + 1])
+        nbs = indices[s0:s1]
+        lens = data[s0:s1]
+        w_cur = float(w[cur])
+        best_nb = -1
+        best_score = -math.inf
+        best_w = math.inf
+        for k in range(len(nbs)):
+            nb = int(nbs[k])
+            elen = float(lens[k])
+            if nb == src and w_cur <= elen + 1e-9:
+                best_nb = src
+                break
+            if nb in visited:
+                continue
+            w_nb = float(w[nb])
+            if not math.isfinite(w_nb) or w_nb >= w_cur - 1e-12:
+                continue
+            slope = (w_cur - w_nb) / max(elen, 1e-15)
+            if (slope > best_score + 1e-12
+                    or (abs(slope - best_score) <= 1e-12 and (w_nb < best_w - 1e-12 or (abs(w_nb - best_w) <= 1e-12 and nb < best_nb)))):
+                best_score = slope
+                best_w = w_nb
+                best_nb = nb
+        if best_nb < 0 or len(path_rev) >= n:
+            raise ProstheticStepError("Không lần ngược được đường trắc địa K21 liên tục giữa hai mốc")
+        path_rev.append(best_nb)
+        visited.add(best_nb)
+        cur = best_nb
+    path_rev.reverse()
+    return path_rev
+
+
+def snap_margin_curve_geodesic(
+    vertices: Any,
+    faces: Any,
+    control_points: Any,
+    *,
+    frame: str = "CBCT_LPS",
+    max_control_distance_mm: float = 5.0,
+    roi_padding_mm: Optional[float] = None,
+    steep_dihedral_deg: float = DEFAULT_STEEP_DIHEDRAL_WARNING_DEG,
+) -> MarginPreviewResult:
+    """Bám vòng điểm điều khiển margin (>= 3 mốc) lên mặt lưới IOS/trụ mài bằng trắc địa nội tại V2-49 ``geodesic_from_margin``.
+
+    Trích ROI cục bộ quanh vòng mốc (nhanh trên IOS thật > 300k mặt mà không hàn/sửa đỉnh gốc),
+    loại bỏ tam giác diện tích 0 cục bộ, bám từng mốc lên đỉnh gần nhất của mặt gần nhất, nối các
+    đoạn liên tiếp theo trường trắc địa ``dijkstra_ks`` và kiểm cảnh báo mặt gấp gắt ``AUDIT-V207R``.
+    Fail-closed cho mọi đầu vào lỗi; kết quả mang nhãn ``ESTIMATED / RESEARCH ONLY / draft``.
+    """
+    v_all, f_all = mesh_arrays_to_lps(vertices, faces, frame=frame, name="bề mặt margin")
+    max_dist = _positive("Khoảng cách bám tối đa", max_control_distance_mm)
+    if roi_padding_mm is not None:
+        pad_override: Optional[float] = _positive("Biên ROI bám margin", roi_padding_mm)
+    else:
+        pad_override = None
+    if (isinstance(steep_dihedral_deg, (bool, np.bool_, str, bytes))
+            or not isinstance(steep_dihedral_deg, (int, float, np.integer, np.floating))
+            or not (math.isfinite(float(steep_dihedral_deg)) and 0.0 < float(steep_dihedral_deg) < 180.0)):
+        raise ProstheticStepError("Ngưỡng góc nhị diện cảnh báo phải nằm trong (0, 180)")
+    try:
+        raw_ctrl = np.asarray(control_points, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ProstheticStepError("Điểm điều khiển margin không hợp lệ") from exc
+    if raw_ctrl.ndim != 2 or raw_ctrl.shape[1] != 3 or raw_ctrl.shape[0] < 3 or not np.all(np.isfinite(raw_ctrl)):
+        raise ProstheticStepError("Vòng xem trước margin cần >= 3 điểm điều khiển 3D hữu hạn")
+    ctrl = ras_to_lps_points(raw_ctrl) if frame == "SLICER_RAS" else raw_ctrl
+
+    chords = np.linalg.norm(np.roll(ctrl, -1, axis=0) - ctrl, axis=1)
+    if np.any(chords <= 1e-9):
+        raise ProstheticStepError("Các điểm điều khiển margin liên tiếp bị trùng nhau")
+
+    pad = pad_override if pad_override is not None else max(3.0, 1.5 * float(chords.max()) + max_dist)
+    lo = ctrl.min(axis=0) - pad
+    hi = ctrl.max(axis=0) + pad
+    v_in = (
+        (v_all[:, 0] >= lo[0]) & (v_all[:, 0] <= hi[0])
+        & (v_all[:, 1] >= lo[1]) & (v_all[:, 1] <= hi[1])
+        & (v_all[:, 2] >= lo[2]) & (v_all[:, 2] <= hi[2])
+    )
+    f_mask = v_in[f_all[:, 0]] | v_in[f_all[:, 1]] | v_in[f_all[:, 2]]
+    f_cand = f_all[f_mask]
+    if f_cand.shape[0] < 4:
+        raise ProstheticStepError("Không có bề mặt lưới trong vùng lân cận điểm điều khiển margin")
+
+    a, b, c = v_all[f_cand[:, 0]], v_all[f_cand[:, 1]], v_all[f_cand[:, 2]]
+    area2 = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    f_cand = f_cand[np.isfinite(area2) & (area2 > 0.0)]
+    if f_cand.shape[0] < 4:
+        raise ProstheticStepError("Vùng lân cận điểm điều khiển margin không có tam giác hợp lệ")
+
+    orig_vids = np.unique(f_cand)
+    roi_v = v_all[orig_vids]
+    roi_f = np.searchsorted(orig_vids, f_cand)
+
+    try:
+        surf_dist, tri_ids, _ = closest_on_mesh(roi_v, roi_f, ctrl)
+    except CrownBottomError as exc:
+        raise ProstheticStepError(f"Không chiếu được điểm margin lên bề mặt: {exc}") from exc
+    if float(surf_dist.max()) > max_dist:
+        raise ProstheticStepError(
+            f"Điểm điều khiển margin cách mặt lưới {float(surf_dist.max()):.2f} mm > giới hạn {max_dist:.2f} mm"
+        )
+
+    ctrl_roi_vids: List[int] = []
+    for i in range(len(ctrl)):
+        tri_verts = roi_f[int(tri_ids[i])]
+        dists = np.linalg.norm(roi_v[tri_verts] - ctrl[i], axis=1)
+        ctrl_roi_vids.append(int(tri_verts[int(np.argmin(dists))]))
+    if len(set(ctrl_roi_vids)) != len(ctrl_roi_vids):
+        raise ProstheticStepError("Hai điểm điều khiển margin bám vào cùng một đỉnh trên lưới")
+
+    graph, _ = _edge_graph(roi_v, roi_f)
+    loop_roi: List[int] = []
+    leg_lengths: List[float] = []
+    n_ctrl = len(ctrl_roi_vids)
+    for k in range(n_ctrl):
+        u = ctrl_roi_vids[k]
+        dst = ctrl_roi_vids[(k + 1) % n_ctrl]
+        chord = float(np.linalg.norm(roi_v[dst] - roi_v[u]))
+        w: Optional[np.ndarray] = None
+        for cut in (max(2.0 * chord + 1.0, 3.0), max(4.0 * chord + 2.0, 12.0)):
+            try:
+                w_cand = geodesic_from_margin(roi_v, roi_f, [u], cutoff_mm=cut, method="dijkstra_ks")
+            except CrownBottomError as exc:
+                raise ProstheticStepError(f"Trắc địa K21 trên bề mặt thất bại: {exc}") from exc
+            if math.isfinite(float(w_cand[dst])):
+                w = w_cand
+                break
+        if w is None:
+            raise ProstheticStepError("Không tìm được đường trắc địa K21 khép kín giữa các mốc trên mặt lưới")
+        leg = _extract_geodesic_leg(graph, w, u, dst)
+        loop_roi.extend(leg[:-1])
+        leg_lengths.append(float(w[dst]))
+
+    if len(loop_roi) < 3:
+        raise ProstheticStepError("Vòng margin sau bám trắc địa có ít hơn 3 đỉnh")
+    roi_loop_arr = np.asarray(loop_roi, dtype=np.int64)
+    orig_loop_vids = orig_vids[roi_loop_arr]
+    orig_ctrl_vids = orig_vids[np.asarray(ctrl_roi_vids, dtype=np.int64)]
+    curve_pts = v_all[orig_loop_vids]
+    ctrl_snapped = v_all[orig_ctrl_vids]
+    total_len = float(np.linalg.norm(np.roll(curve_pts, -1, axis=0) - curve_pts, axis=1).sum())
+    if not math.isfinite(total_len) or total_len <= 0.0:
+        raise ProstheticStepError("Vòng margin có chiều dài không hợp lệ")
+
+    try:
+        steep = assess_steep_surface(
+            roi_v,
+            roi_f,
+            np.unique(roi_loop_arr),
+            cutoff_mm=min(1.5, max(0.5, total_len / 6.0)),
+            steep_dihedral_deg=float(steep_dihedral_deg),
+        )
+    except CrownBottomError as exc:
+        raise ProstheticStepError(f"Kiểm độ gập bề mặt margin thất bại: {exc}") from exc
+
+    return MarginPreviewResult(
+        control_points_lps=ctrl_snapped,
+        curve_points_lps=curve_pts,
+        vertex_ids=orig_loop_vids,
+        control_vertex_ids=orig_ctrl_vids,
+        leg_geodesic_lengths_mm=tuple(leg_lengths),
+        total_length_mm=total_len,
+        geodesic_method="dijkstra_ks",
+        steep_surface_warning=bool(steep["steep_surface_warning"]),
+        max_dihedral_deg=float(steep["max_dihedral_deg"]),
+    )
+
+
 @dataclass
 class ProstheticStepState:
     prep_vertices_lps: Optional[np.ndarray] = None
@@ -154,6 +368,7 @@ class ProstheticStepState:
     axis_lps: Optional[np.ndarray] = None
     axis_origin_lps: Optional[np.ndarray] = None
     margin: Optional[MarginLineResult] = None
+    margin_preview: Optional[MarginPreviewResult] = None
     crown_bottom: Optional[CrownBottomResult] = None
     crown_tibase: Optional[CrownTiBaseResult] = None
     messages: List[str] = field(default_factory=list)
@@ -172,14 +387,14 @@ class ProstheticStepPresenter:
     def set_prep_mesh(self, vertices: Any, faces: Any, *, frame: str = "CBCT_LPS") -> None:
         v, f = mesh_arrays_to_lps(vertices, faces, frame=frame, name="mesh trụ mài")
         self.state.prep_vertices_lps, self.state.prep_faces = v, f
-        self.state.margin = self.state.crown_bottom = self.state.crown_tibase = None
+        self.state.margin = self.state.margin_preview = self.state.crown_bottom = self.state.crown_tibase = None
 
     def set_control_points(self, points: Any, *, frame: str = "CBCT_LPS") -> None:
         p = np.asarray(points, dtype=np.float64)
         if p.ndim != 2 or p.shape[1] != 3 or p.shape[0] < 1 or not np.all(np.isfinite(p)):
             raise ProstheticStepError("điểm điều khiển margin: cần (n>=1, 3) hữu hạn")
         self.state.control_points_lps = ras_to_lps_points(p) if frame == "SLICER_RAS" else p
-        self.state.margin = self.state.crown_bottom = None
+        self.state.margin = self.state.margin_preview = self.state.crown_bottom = None
 
     def set_axis(self, axis: Any, origin: Any, *, frame: str = "CBCT_LPS") -> None:
         a = np.asarray(axis, dtype=np.float64).reshape(-1)
@@ -212,6 +427,46 @@ class ProstheticStepPresenter:
         st.messages = [f"Margin: {len(st.margin.vertex_ids)} đỉnh, chu vi {st.margin.length_mm:.2f} mm — " + PROSTHETIC_LABELS_VI]
         return st.margin
 
+    def preview_margin_curve(
+        self,
+        control_points: Any,
+        *,
+        vertices: Optional[Any] = None,
+        faces: Optional[Any] = None,
+        frame: str = "CBCT_LPS",
+        max_control_distance_mm: float = 5.0,
+        steep_dihedral_deg: float = DEFAULT_STEEP_DIHEDRAL_WARNING_DEG,
+    ) -> MarginPreviewResult:
+        """Xem trước vòng margin bám trắc địa K21/V2-49 khi kéo mốc trên IOS hoặc trụ mài (NHÁP, không chạm ReviewGraph)."""
+        st = self.state
+        if vertices is None or faces is None:
+            if st.prep_vertices_lps is None or st.prep_faces is None:
+                raise ProstheticStepError("Chưa có bề mặt IOS/trụ mài để bám vòng margin")
+            surf_v, surf_f, surf_frame = st.prep_vertices_lps, st.prep_faces, "CBCT_LPS"
+            ctrl_pts = ras_to_lps_points(control_points) if frame == "SLICER_RAS" else control_points
+        else:
+            surf_v, surf_f, surf_frame = vertices, faces, frame
+            ctrl_pts = control_points
+        res = snap_margin_curve_geodesic(
+            surf_v,
+            surf_f,
+            ctrl_pts,
+            frame=surf_frame,
+            max_control_distance_mm=max_control_distance_mm,
+            steep_dihedral_deg=steep_dihedral_deg,
+        )
+        st.margin_preview = res
+        st.messages = [
+            f"Xem trước margin K21: {len(res.vertex_ids)} đỉnh ({len(res.control_vertex_ids)} mốc), "
+            f"chu vi {res.total_length_mm:.2f} mm — " + PROSTHETIC_LABELS_VI
+        ]
+        if res.steep_surface_warning:
+            st.messages.append(
+                f"CẢNH BÁO: Bề mặt quanh margin có vùng gấp gắt (góc nhị diện {res.max_dihedral_deg:.1f}°); "
+                "cần kiểm tra bước nội suy KS."
+            )
+        return res
+
     # --- nút 2: K23 ---
     def build_crown_bottom(self, *, cement_spacer_mm: Any) -> CrownBottomResult:
         st = self.state
@@ -228,13 +483,21 @@ class ProstheticStepPresenter:
         st.messages = [f"Đáy mão: {st.crown_bottom.faces.shape[0]} mặt — " + PROSTHETIC_LABELS_VI]
         if isinstance(vf, dict) and vf:
             st.messages.append("Kiểm tra: " + ", ".join(f"{k}={v}" for k, v in list(vf.items())[:6]))
+            if vf.get("steep_surface_warning"):
+                steep_info = vf.get("steep_surface") or {}
+                st.messages.append(
+                    f"CẢNH BÁO: Bề mặt đáy mão gấp gắt (góc nhị diện {steep_info.get('max_dihedral_deg', 0.0):.1f}°); "
+                    "cần bác sĩ kiểm tra bước nội suy KS (AUDIT-V207R)."
+                )
         return st.crown_bottom
 
     # --- nút 3: WP-B ---
     def build_crown_tibase(self, crown_vertices: Any, crown_faces: Any, tibase_vertices: Any, tibase_faces: Any, *,
                            cement_spacer_mm: Any, screw_channel_enabled: bool, screw_channel_diameter_mm: Any = None,
                            min_thickness_mm: Optional[float] = None, chimney_reach: Optional[str] = None,
-                           backend: Optional[str] = None, frame: str = "CBCT_LPS") -> CrownTiBaseResult:
+                           backend: Optional[str] = None, frame: str = "CBCT_LPS",
+                           tibase_diameter_mm: Optional[float] = None,
+                           emergence_profile: Optional[EmergenceProfileSpec] = None) -> CrownTiBaseResult:
         st = self.state
         gap = _positive("Khe xi măng", cement_spacer_mm)
         if st.axis_lps is None:
@@ -246,8 +509,16 @@ class ProstheticStepPresenter:
         cv, cf = mesh_arrays_to_lps(crown_vertices, crown_faces, frame=frame, name="mão ngoài")
         tv, tf = mesh_arrays_to_lps(tibase_vertices, tibase_faces, frame=frame, name="Ti-base")
         try:
-            params = load_crown_tibase_params(self.tibase_preset_path, gap_mm=gap, backend=backend, chimney_reach=chimney_reach,
-                                              min_thickness_mm=min_thickness_mm, screw_channel_enabled=bool(screw_channel_enabled))
+            params = load_crown_tibase_params(
+                self.tibase_preset_path,
+                gap_mm=gap,
+                backend=backend,
+                chimney_reach=chimney_reach,
+                min_thickness_mm=min_thickness_mm,
+                screw_channel_enabled=bool(screw_channel_enabled),
+                tibase_diameter_mm=tibase_diameter_mm,
+                emergence_profile=emergence_profile,
+            )
             spec = None
             if params.screw_channel_enabled:
                 spec = default_screw_channel(tv, cv, st.axis_lps, st.axis_origin_lps, diameter_mm=screw_channel_diameter_mm,
@@ -322,6 +593,58 @@ def publish_mesh(vertices_lps: Any, faces: Any, *, name: str, color_rgb: Sequenc
     from .mrml_bridge import model_node_from_mesh_lps
 
     return model_node_from_mesh_lps(vertices_lps, faces, name=name, color_rgb=color_rgb, opacity=opacity)
+
+
+def publish_closed_curve(
+    points_lps: Any,
+    *,
+    name: str,
+    color_rgb: Sequence[float] = (1.0, 0.2, 0.2),
+    node: Any = None,
+    save_with_scene: bool = False,
+) -> Any:
+    """Tạo hoặc cập nhật ``vtkMRMLMarkupsClosedCurveNode`` xem trước vòng margin (CBCT_LPS -> SLICER_RAS qua ``ivn.frames``)."""
+    try:
+        pts = np.asarray(points_lps, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ProstheticStepError("Đỉnh vòng margin không hợp lệ") from exc
+    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] < 3 or not np.all(np.isfinite(pts)):
+        raise ProstheticStepError("Vòng margin cần mảng (N>=3, 3) hữu hạn")
+    pts_ras = lps_to_ras_points(pts)
+    try:
+        import slicer  # type: ignore
+        import vtk  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        raise ProstheticStepError(f"Cần runtime Slicer/VTK để hiển thị vtkMRMLMarkupsClosedCurveNode: {exc}") from exc
+
+    curve = node
+    if curve is None or (getattr(curve, "GetScene", None) is not None and curve.GetScene() is None):
+        curve = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsClosedCurveNode", name)
+    if getattr(curve, "SetSaveWithScene", None) is not None:
+        curve.SetSaveWithScene(bool(save_with_scene))
+    if getattr(curve, "SetAttribute", None) is not None:
+        curve.SetAttribute("ImplantVN.Provenance", PROSTHETIC_LABELS_VI)
+    if getattr(curve, "SetCurveTypeToLinear", None) is not None:
+        curve.SetCurveTypeToLinear()
+    mod = curve.StartModify() if getattr(curve, "StartModify", None) is not None else None
+    try:
+        if getattr(curve, "RemoveAllControlPoints", None) is not None:
+            curve.RemoveAllControlPoints()
+        for pt in pts_ras:
+            curve.AddControlPointWorld(vtk.vtkVector3d(float(pt[0]), float(pt[1]), float(pt[2])))
+    finally:
+        if mod is not None and getattr(curve, "EndModify", None) is not None:
+            curve.EndModify(mod)
+    display = curve.GetDisplayNode() if getattr(curve, "GetDisplayNode", None) is not None else None
+    if display is not None:
+        r, g, b = (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]))
+        if getattr(display, "SetSelectedColor", None) is not None:
+            display.SetSelectedColor(r, g, b)
+        if getattr(display, "SetColor", None) is not None:
+            display.SetColor(r, g, b)
+        if getattr(display, "SetSaveWithScene", None) is not None:
+            display.SetSaveWithScene(bool(save_with_scene))
+    return curve
 
 
 def morphology_mesh(spec, shape: str):

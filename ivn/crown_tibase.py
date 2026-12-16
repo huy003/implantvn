@@ -44,6 +44,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ivn.frames import FrameError, assert_rigid
 from ivn.mesh_offset import (
     MAX_PAIR_EVALS_DEFAULT,
     MAX_VOXELS_DEFAULT,
@@ -64,6 +65,7 @@ from ivn.crown import (
 __all__ = [
     "CrownTiBaseError",
     "ScrewChannelSpec",
+    "EmergenceProfileSpec",
     "CrownTiBaseParams",
     "CrownTiBaseResult",
     "CarveResult",
@@ -74,7 +76,14 @@ __all__ = [
     "BACKENDS",
     "UNRESOLVED_L2",
     "DEFAULT_TIBASE_PRESET",
+    "BSR_EMERGENCE_BEVEL_H_MM",
+    "BSR_EMERGENCE_MARGIN_Z_MM",
+    "BSR_EMERGENCE_BEVEL_FACTOR",
+    "BSR_EMERGENCE_OUTER_SCALE",
+    "BSR_EMERGENCE_SIDES",
     "load_crown_tibase_params",
+    "emergence_profile_rz",
+    "emergence_profile_cutter_mesh",
     "carve_meshes",
     "build_crown_on_tibase",
     "cylinder_mesh",
@@ -86,13 +95,20 @@ PRESET_SOURCE = "bsr_observed"
 BACKENDS = ("sdf", "vtk_boolean", "vtk_loop")
 CHIMNEY_REACHES = ("crown_top", "tibase_top")
 
+# Hằng số quan sát BSR (R-08 §4.3, CAD!0x1802582e0) cho dụng cụ cắt thoát cổ vát 45°; không phải ngưỡng lâm sàng.
+BSR_EMERGENCE_BEVEL_H_MM = 0.3
+BSR_EMERGENCE_MARGIN_Z_MM = 0.01
+BSR_EMERGENCE_BEVEL_FACTOR = 1.5
+BSR_EMERGENCE_OUTER_SCALE = 4.0
+BSR_EMERGENCE_SIDES = 200
+
 # Mã op carve BSR (CAD!0x1800577a0): 0 Union, 1 Intersection, 2 A-B, 3 B-A (4, 5 chưa hỗ trợ).
 CARVE_UNION, CARVE_INTERSECTION, CARVE_DIFFERENCE, CARVE_REVERSE_DIFFERENCE = 0, 1, 2, 3
 
 UNRESOLVED_L2: Tuple[str, ...] = (
-    "offset_M_gap_M_thk_formula(CAD!0x18027fca0): dùng offset Euclid khe và khe+t (dossier §7), chưa đối chiếu byte",
-    "aux_shape(CAD!0x1802582e0, 'Merge crown' M_thk A-B): thay bằng min_thickness_shell_clip theo [đáy, đỉnh] mão (ImplantVN, [S])",
-    "tibase_margin_mm('Titanium base margin'=1.0): ghi nhận, chưa rõ chỗ dùng -> chưa tác động hình học",
+    "RESOLVED_L3(R-07 §4.1, CAD!0x18027fca0/0x18027f1e0/0x18027f6f0): offset Euclid g và g+t_min khớp SDF",
+    "RESOLVED_L3(R-08 §4.3, CAD!0x1802582e0): dụng cụ cắt vát 45° khả dụng qua EmergenceProfileSpec (opt-in); mặc định giữ min_thickness_shell_clip tương thích ngược",
+    "tibase_margin_mm('Titanium base margin'): ghi nhận, chưa rõ chỗ dùng -> chưa tác động hình học",
     "simplify_0.5(0x180e23030): không áp dụng (iso-surface trực tiếp từ trường SDF)",
     "chimney_reach: dossier §4.1 'quá đỉnh Ti-base 1.0 mm' khác brief/§7 'tới đỉnh mão + 1.0': cả hai được hỗ trợ, bác sĩ/Lead chọn",
 )
@@ -124,11 +140,89 @@ class ScrewChannelSpec:
 
 
 @dataclass(frozen=True)
+class EmergenceProfileSpec:
+    """Biên dạng dụng cụ cắt thoát cổ Ti-base/abutment vát 45° BSR (``CAD!0x1802582e0``, R-08 §4.3).
+
+    Profile kín ``(r, z)`` quay 360° quanh trục Z cục bộ (``r0 = 0.5 * tibase_diameter_mm``, ``R = r0 + bevel_factor * h``):
+    ``(0, z0) -> (r0, z0) -> (R, z0 - 1.5*h) -> (4*R, z0 - 1.5*h) -> (4*R, 4*R + z0) -> (r0, 4*R + z0) -> (0, 4*R + z0)``.
+    Với hằng quan sát BSR (``h = 0.3 mm``, ``z0 = 0.01 mm``, ``bevel_factor = 1.5``, ``outer_scale = 4.0``, ``sides = 200``):
+    vát 45° từ ``(r0, 0.01)`` tới ``(r0 + 0.45, -0.44)``.
+    """
+
+    tibase_diameter_mm: float
+    bevel_height_h_mm: float = BSR_EMERGENCE_BEVEL_H_MM
+    margin_z_offset_mm: float = BSR_EMERGENCE_MARGIN_Z_MM
+    bevel_factor: float = BSR_EMERGENCE_BEVEL_FACTOR
+    outer_scale: float = BSR_EMERGENCE_OUTER_SCALE
+    sides: int = BSR_EMERGENCE_SIDES
+
+    def validate(self) -> None:
+        def num(name: str, v: Any) -> float:
+            if isinstance(v, (bool, np.bool_, str, bytes)) or not isinstance(v, (int, float, np.integer, np.floating)):
+                raise CrownTiBaseError(f"emergence_profile.{name}: cần số thực, nhận {v!r}")
+            x = float(v)
+            if not math.isfinite(x):
+                raise CrownTiBaseError(f"emergence_profile.{name}: phải hữu hạn, nhận {v!r}")
+            return x
+
+        d = num("tibase_diameter_mm", self.tibase_diameter_mm)
+        if d <= 0.0:
+            raise CrownTiBaseError(f"emergence_profile.tibase_diameter_mm phải > 0, nhận {d}")
+        h = num("bevel_height_h_mm", self.bevel_height_h_mm)
+        if h <= 0.0:
+            raise CrownTiBaseError(f"emergence_profile.bevel_height_h_mm phải > 0, nhận {h}")
+        z0 = num("margin_z_offset_mm", self.margin_z_offset_mm)
+        if z0 < 0.0:
+            raise CrownTiBaseError(f"emergence_profile.margin_z_offset_mm phải >= 0, nhận {z0}")
+        bf = num("bevel_factor", self.bevel_factor)
+        if bf <= 0.0:
+            raise CrownTiBaseError(f"emergence_profile.bevel_factor phải > 0, nhận {bf}")
+        os_ = num("outer_scale", self.outer_scale)
+        if os_ <= 1.0:
+            raise CrownTiBaseError(f"emergence_profile.outer_scale phải > 1, nhận {os_}")
+        if isinstance(self.sides, (bool, np.bool_)) or not isinstance(self.sides, (int, np.integer)) or int(self.sides) < 3:
+            raise CrownTiBaseError(f"emergence_profile.sides phải là số nguyên >= 3, nhận {self.sides!r}")
+        r0 = 0.5 * d
+        bevel = bf * h
+        r_bev = r0 + bevel
+        r_out = os_ * r_bev
+        z_bev = z0 - bevel
+        z_top = os_ * r_bev + z0
+        if not (math.isfinite(r_out) and math.isfinite(z_bev) and math.isfinite(z_top)
+                and 0.0 < r0 < r_bev < r_out and z_bev < z0 < z_top):
+            raise CrownTiBaseError("emergence_profile: kích thước không hợp lệ hoặc tràn số")
+
+    @property
+    def r0_mm(self) -> float:
+        return 0.5 * float(self.tibase_diameter_mm)
+
+    @property
+    def bevel_mm(self) -> float:
+        return float(self.bevel_factor) * float(self.bevel_height_h_mm)
+
+    @property
+    def bevel_outer_radius_mm(self) -> float:
+        return self.r0_mm + self.bevel_mm
+
+    @property
+    def bevel_bottom_z_mm(self) -> float:
+        return float(self.margin_z_offset_mm) - self.bevel_mm
+
+    @property
+    def outer_radius_mm(self) -> float:
+        return float(self.outer_scale) * self.bevel_outer_radius_mm
+
+    @property
+    def top_z_mm(self) -> float:
+        return float(self.outer_scale) * self.bevel_outer_radius_mm + float(self.margin_z_offset_mm)
+
+
+@dataclass(frozen=True)
 class CrownTiBaseParams:
     """Tham số BẮT BUỘC (không có mặc định lâm sàng). Giá trị quan sát BSR nằm ở preset, không ở đây."""
 
-    gap_mm: float                       # khe xi măng (BSR +0x3f0 = cùng nguồn cement_spacer); > 0
-    min_thickness_mm: float             # BSR 0.5, miền [0.05, 2.5]
+    gap_mm: float                       # khe xi măng của ca (> 0; R-08 §4.3 đính chính +0x3f0 là Minimal thickness)
+    min_thickness_mm: float             # BSR quan sát (+0x3f0 Minimal thickness; miền [0.05, 2.5])
     tibase_margin_mm: float             # BSR 1.0, miền [-3, 3]; L2: chưa tác động hình học
     chimney_cut_below_top_mm: float     # BSR 0.05: cắt ở h - delta
     chimney_extension_mm: float         # BSR 1.0: đùn quá đích
@@ -142,6 +236,7 @@ class CrownTiBaseParams:
     max_voxels: int = MAX_VOXELS_DEFAULT
     max_pair_evals: int = MAX_PAIR_EVALS_DEFAULT
     sdf_backend: Optional[str] = None   # A11-08: None = tự động (vtk_band khi có VTK, ngược lại numpy); xem mesh_offset.SDF_BACKENDS
+    emergence_profile: Optional[EmergenceProfileSpec] = None  # V2-72 opt-in: dụng cụ cắt vát 45° BSR CAD!0x1802582e0
 
     def validate(self) -> None:
         def num(name: str, v: Any) -> float:
@@ -180,6 +275,10 @@ class CrownTiBaseParams:
             )
         if self.backend not in BACKENDS:
             raise CrownTiBaseError(f"backend phải thuộc {BACKENDS}, nhận {self.backend!r}")
+        if self.emergence_profile is not None:
+            if not isinstance(self.emergence_profile, EmergenceProfileSpec):
+                raise CrownTiBaseError("emergence_profile phải là EmergenceProfileSpec hoặc None")
+            self.emergence_profile.validate()
 
 
 @dataclass(frozen=True)
@@ -227,14 +326,30 @@ class CrownTiBaseResult:
 
 def load_crown_tibase_params(preset_path: Path = DEFAULT_TIBASE_PRESET, *, gap_mm: float, backend: Optional[str] = None,
                              chimney_reach: Optional[str] = None, min_thickness_mm: Optional[float] = None,
-                             screw_channel_enabled: Optional[bool] = None) -> CrownTiBaseParams:
+                             screw_channel_enabled: Optional[bool] = None,
+                             emergence_profile: Optional[EmergenceProfileSpec] = None,
+                             tibase_diameter_mm: Optional[float] = None) -> CrownTiBaseParams:
     """Nạp preset ``bsr_observed``; ``gap_mm`` (khe xi măng của ca) bắt buộc. Tham số ghi đè chỉ để UI/A-B (có ghi nhận)."""
+    if emergence_profile is not None and tibase_diameter_mm is not None:
+        raise CrownTiBaseError("chỉ chọn một trong emergence_profile hoặc tibase_diameter_mm")
     try:
         preset = json.loads(Path(preset_path).read_text(encoding="utf-8"))
         if preset["preset_source"] != PRESET_SOURCE or preset["requires_doctor_confirmation"] is not True:
             raise ValueError("preset_source='bsr_observed' và requires_doctor_confirmation=true là bắt buộc")
-        obs = {k: v["value"] for k, v in preset["bsr_observations"]["crown_tibase"]["parameters"].items()}
+        tb_obs = preset["bsr_observations"]["crown_tibase"]
+        obs = {k: v["value"] for k, v in tb_obs["parameters"].items()}
         ivn = preset["ivn_parameters"]["crown_tibase"]["parameters"]
+        ep_spec = emergence_profile
+        if ep_spec is None and tibase_diameter_mm is not None:
+            ep_raw = tb_obs.get("emergence_profile", {}).get("parameters", {})
+            ep_spec = EmergenceProfileSpec(
+                tibase_diameter_mm=tibase_diameter_mm,
+                bevel_height_h_mm=ep_raw.get("bevel_height_h_mm", {}).get("value", BSR_EMERGENCE_BEVEL_H_MM),
+                margin_z_offset_mm=ep_raw.get("margin_z_offset_mm", {}).get("value", BSR_EMERGENCE_MARGIN_Z_MM),
+                bevel_factor=ep_raw.get("bevel_factor", {}).get("value", BSR_EMERGENCE_BEVEL_FACTOR),
+                outer_scale=ep_raw.get("outer_scale", {}).get("value", BSR_EMERGENCE_OUTER_SCALE),
+                sides=ep_raw.get("sides", {}).get("value", BSR_EMERGENCE_SIDES),
+            )
         params = CrownTiBaseParams(
             gap_mm=gap_mm,
             min_thickness_mm=obs["min_thickness_mm"] if min_thickness_mm is None else min_thickness_mm,
@@ -248,6 +363,7 @@ def load_crown_tibase_params(preset_path: Path = DEFAULT_TIBASE_PRESET, *, gap_m
             backend=ivn["backend"] if backend is None else backend,
             min_thickness_shell_clip=ivn["min_thickness_shell_clip"],
             iso_method=ivn.get("iso_method"),
+            emergence_profile=ep_spec,
         )
         params.validate()
     except (OSError, KeyError, TypeError, ValueError, MeshError) as exc:
@@ -318,6 +434,141 @@ def cylinder_mesh(radius: float, length: float, center: Any, direction: Any, sid
         faces.append([2 * sides + 1, sides + i, sides + j])
     verts = verts @ R.T + np.asarray(center, dtype=np.float64)
     return verts, np.asarray(faces, dtype=np.int64)
+
+
+def emergence_profile_rz(spec: EmergenceProfileSpec) -> np.ndarray:
+    """Trả 7 đỉnh ``(r, z)`` của biên dạng dụng cụ cắt vát 45° BSR ``CAD!0x1802582e0`` (mm)."""
+    if not isinstance(spec, EmergenceProfileSpec):
+        raise CrownTiBaseError("spec phải là EmergenceProfileSpec")
+    spec.validate()
+    r0 = spec.r0_mm
+    r_bev = spec.bevel_outer_radius_mm
+    r_out = spec.outer_radius_mm
+    z0 = float(spec.margin_z_offset_mm)
+    z_bev = spec.bevel_bottom_z_mm
+    z_top = spec.top_z_mm
+    return np.array(
+        [
+            [0.0, z0],
+            [r0, z0],
+            [r_bev, z_bev],
+            [r_out, z_bev],
+            [r_out, z_top],
+            [r0, z_top],
+            [0.0, z_top],
+        ],
+        dtype=np.float64,
+    )
+
+
+def emergence_profile_cutter_mesh(
+    spec: EmergenceProfileSpec,
+    *,
+    origin_lps: Any = (0.0, 0.0, 0.0),
+    axis_lps: Any = (0.0, 0.0, 1.0),
+    transform_lps: Optional[Any] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Lưới kín đa tạp (``Euler = 2``, ``0`` tự cắt, pháp tuyến hướng ngoài, bất biến ``SE(3)``)
+    cho dụng cụ cắt thoát cổ Ti-base vát 45° BSR ``CAD!0x1802582e0`` (R-08 §4.3).
+
+    Trong khung cục bộ ``(r, z)``, tại ``z = 0.01 mm`` bán kính đúng ``r0 = 0.5 * tibase_diameter_mm``
+    và tại ``z = 0.01 - 1.5*h`` (``-0.44 mm`` với ``h = 0.3 mm``) bán kính đúng ``r0 + 1.5*h``.
+    """
+    profile = emergence_profile_rz(spec)
+    sides = int(spec.sides)
+    if transform_lps is not None:
+        try:
+            mat = np.asarray(transform_lps, dtype=np.float64)
+            assert_rigid(mat, name="transform_lps")
+        except (FrameError, TypeError, ValueError) as exc:
+            raise CrownTiBaseError(f"transform_lps không phải ma trận cứng SE(3): {exc}") from exc
+        rot = mat[:3, :3]
+        origin = mat[:3, 3]
+    else:
+        origin = np.asarray(origin_lps, dtype=np.float64).reshape(-1)
+        if origin.shape != (3,) or not np.all(np.isfinite(origin)):
+            raise CrownTiBaseError("origin_lps: cần 3 số hữu hạn")
+        ax = _unit(axis_lps, "axis_lps")
+        rot = np.eye(3, dtype=np.float64) if float(ax[2]) >= 1.0 - 1e-12 else _rotation(ax)
+
+    ang = np.arange(sides, dtype=np.float64) * (2.0 * math.pi / sides)
+    ca = np.cos(ang)
+    sa = np.sin(ang)
+
+    # 2 cực trục + 5 vòng bán kính > 0 (profile[1..5]) => V = 2 + 5*sides, F = 10*sides, chi = 2.
+    rings = [
+        np.column_stack((profile[k, 0] * ca, profile[k, 0] * sa, np.full(sides, profile[k, 1], dtype=np.float64)))
+        for k in range(1, 6)
+    ]
+    bot_pole = np.array([[0.0, 0.0, profile[0, 1]]], dtype=np.float64)
+    top_pole = np.array([[0.0, 0.0, profile[6, 1]]], dtype=np.float64)
+    verts_local = np.vstack([bot_pole, *rings, top_pole])
+
+    idx = np.arange(sides, dtype=np.int64)
+    nxt = (idx + 1) % sides
+    face_blocks: List[np.ndarray] = [
+        # Đáy tại z = z0: pháp tuyến hướng -Z (ra ngoài)
+        np.column_stack((np.zeros(sides, dtype=np.int64), 1 + nxt, 1 + idx)),
+    ]
+    for k in range(4):
+        base0 = 1 + k * sides
+        base1 = 1 + (k + 1) * sides
+        a, b = base0 + idx, base0 + nxt
+        c, d = base1 + nxt, base1 + idx
+        face_blocks.append(np.column_stack((a, b, c)))
+        face_blocks.append(np.column_stack((a, c, d)))
+    top_idx = 1 + 5 * sides
+    top_ring = 1 + 4 * sides
+    face_blocks.append(np.column_stack((np.full(sides, top_idx, dtype=np.int64), top_ring + idx, top_ring + nxt)))
+    faces = np.vstack(face_blocks).astype(np.int64, copy=False)
+    verts_lps = verts_local @ rot.T + origin
+    return verts_lps, faces
+
+
+def _emergence_cutter_field(origin: np.ndarray, s: float, shape, spec: EmergenceProfileSpec,
+                            z_seat: float, w: float) -> np.ndarray:
+    """SDF float32 chính xác của dụng cụ cắt thoát cổ vát 45° BSR đặt tại ``z_seat`` (hướng cắt về phía chóp -Z).
+
+    Trong tọa độ ``z_bsr = -(z_local - z_seat)``, mặt bờ nằm ở ``z_local = z_seat - z0`` (bán kính ``r0``)
+    và đáy vát 45° nằm ở ``z_local = z_seat + (bevel - z0)`` (bán kính ``r0 + bevel``).
+    """
+    prof = emergence_profile_rz(spec)
+    r0 = spec.r0_mm
+    r_out = spec.outer_radius_mm
+    z0 = float(spec.margin_z_offset_mm)
+    z_bev = spec.bevel_bottom_z_mm
+    z_top = spec.top_z_mm
+    segs = [(prof[k], prof[k + 1]) for k in range(6)]
+
+    xs, ys, zs = _axes(origin, s, shape)
+    r2d = np.hypot(xs[:, None], ys[None, :]).astype(np.float64)
+    z_bsr = -(zs - float(z_seat))
+    out = np.empty(shape, dtype=np.float32)
+
+    for k in range(len(zs)):
+        zb = float(z_bsr[k])
+        d2 = np.full_like(r2d, np.inf)
+        for p0, p1 in segs:
+            dr = float(p1[0] - p0[0])
+            dz = float(p1[1] - p0[1])
+            l2 = dr * dr + dz * dz
+            pr = r2d - float(p0[0])
+            pz = zb - float(p0[1])
+            t = np.clip((pr * dr + pz * dz) / l2, 0.0, 1.0)
+            er = pr - t * dr
+            ez = pz - t * dz
+            np.minimum(d2, er * er + ez * ez, out=d2)
+        dist = np.sqrt(d2)
+        if zb > z_top or zb < z_bev:
+            inside = np.zeros(r2d.shape, dtype=bool)
+        elif zb >= z0:
+            inside = r2d <= r_out
+        else:
+            r_cut = r0 + (z0 - zb)
+            inside = (r2d >= r_cut) & (r2d <= r_out)
+        signed = np.where(inside, -dist, dist)
+        out[:, :, k] = np.clip(signed, -w, w).astype(np.float32)
+    return out
 
 
 def _grid(lo: np.ndarray, hi: np.ndarray, s: float, max_voxels: int):
@@ -766,6 +1017,21 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
     xs, ys, zs = _axes(origin, s, shape)
     phi_gap = phi_ch - np.float32(gap)
     phi_thk = np.float32(1.0) * (phi_ch - np.float32(gap + t_min))
+    tb_bot = float(tv_l[:, 2].min())
+    if params.emergence_profile is not None:
+        t = time.perf_counter()
+        phi_em = _emergence_cutter_field(origin, s, shape, params.emergence_profile, tb_bot, w)
+        np.maximum(phi_thk, -phi_em, out=phi_thk)  # BSR "Merge crown": M_thk <- M_thk A - B cutter
+        del phi_em
+        timings["emergence_profile"] = time.perf_counter() - t
+        ops.append({
+            "step": "merge_crown_emergence_profile",
+            "op": CARVE_DIFFERENCE,
+            "r0_mm": params.emergence_profile.r0_mm,
+            "bevel_outer_radius_mm": params.emergence_profile.bevel_outer_radius_mm,
+            "bevel_bottom_z_mm": params.emergence_profile.bevel_bottom_z_mm,
+            "z_seat_local_mm": tb_bot,
+        })
     if params.min_thickness_shell_clip:
         zc = zs[None, None, :]
         np.maximum(phi_thk, (zc - crown_top).astype(np.float32), out=phi_thk)
@@ -773,6 +1039,19 @@ def build_crown_on_tibase(crown_vertices: Any, crown_faces: Any, tibase_vertices
     del phi_ch
 
     verification: Dict[str, Any] = {}
+    if params.emergence_profile is not None:
+        ep = params.emergence_profile
+        verification["emergence_profile"] = {
+            "source": "CAD!0x1802582e0 (R-08 §4.3)",
+            "tibase_diameter_mm": float(ep.tibase_diameter_mm),
+            "r0_mm": ep.r0_mm,
+            "bevel_height_h_mm": float(ep.bevel_height_h_mm),
+            "bevel_mm": ep.bevel_mm,
+            "margin_z_offset_mm": float(ep.margin_z_offset_mm),
+            "bevel_bottom_z_mm": ep.bevel_bottom_z_mm,
+            "bevel_outer_radius_mm": ep.bevel_outer_radius_mm,
+            "z_seat_local_mm": tb_bot,
+        }
     crown_vol_out = crown_vol
     removed_channel = 0.0
 
