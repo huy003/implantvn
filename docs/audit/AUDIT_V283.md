@@ -1,0 +1,29 @@
+VERDICT: FAIL
+
+# AUDIT-V283 — Kiểm định đối kháng độc lập `V2-83` (`4d68d63..d009c3b`) · Gemini 4 Neon Extra
+
+**`0 P0 · 2 P1 · 1 P2 · 2 P3`.** Chạy độc lập trên `team/AUDIT-V283 @ d009c3b`; không sửa code/test, không mở Slicer GUI, không merge/push; mọi lệnh Python/pytest/`PythonSlicer` chạy qua `resource_guard.py --kind python --wait` (`-q -n 1`).
+
+## 1. Phạm vi & tích hợp
+- `git diff 4d68d63..d009c3b --stat`: đúng **5 tệp** (`ivn/reg_auto.py`, `ivn/reg_p2v.py`, `slicer/ImplantVN/ImplantVNLib/logic/reg_step.py`, `tests/test_v2_83_dual_scan_markers_and_metal_artifact_resilience.py`, `outputs/agent_mailbox/to_claude/V2-83_DONE.md`; `+1775/-18`), **`0` chạm `tests/contracts/`**, `0` `CephVN` trong code/test.
+- `git merge-tree --write-tree main HEAD` (`main @ 9db8ba1` đã gộp `V2-84` chạm `reg_step.py:1015`): sạch **`0` xung đột** (`cfb3c4dd`); trên cây gộp tạm, `test_v2_44` + `test_v2_27` + `test_v2_84` đạt **`198 passed, 2 skipped`**.
+- `ivn.__file__` và `ImplantVNLib.__file__` trỏ đúng `AUDIT-V283` trên cả `.venv` (`3.14.6`) và `PythonSlicer` (`3.9.10`).
+
+## 2. Phát hiện chặn merge (`2 P1`, tái lập trên cả `.venv 3.14.6` & `PythonSlicer 3.9.10`)
+- **P1-1 (`ivn/reg_auto.py:2814,2865` — Dual-Scan lọt `ESTIMATED` sai tư thế trên dữ liệu giãn tỷ lệ `1.03x`/`0.97x`/`1.05x`):** `scale_ok` lọc bỏ ứng viên `is_bad_scale` *trước* khi xác định lực lượng cực đại `k_max` (và chỉ kiểm bất biến tỷ lệ khi `total_hits == 0`), nên ứng viên thật `k=6..9` bị loại rồi một tập con giả `k=4` ghép sai hạt lại vượt qua thành `ESTIMATED`; đồng thời `aniso_cap` (`L2814`) bị phình tới `0.07–0.084` trên chùm nhỏ.
+  - *Repro:* Quét 50 cung mất răng ngẫu nhiên `40–50 mm` (`seed=4242`, `SE(3) 1000 mm`): đồng đều `1.03x` lọt **`4/50` (`8%`)** (`ROT_ERR=5.86°–13.01°`, `SHIFT_ERR=2.40–4.10 mm`); **`1.05x`** lọt **`2/50` (`4%`)**, vd. Trial 43 (`n=6`, `diam=43.2 mm`) gọi `reg_step.propose_dual_scan_registration(..., preset=preset)` trả `ESTIMATED` với `k=4`, `dent=(0,3,4,5)->cbct=(1,3,4,5)` (sai 1/4 hạt), `rms=0.2538 mm`, **`ROT_ERR=5.94°`, `SHIFT_ERR=2.70 mm`**. Chùm `0.4*CATALOG[:6]` giãn `0.97x` trả `ESTIMATED` lật ngược `k=4` `(0,1,3,5)->(5,4,2,0)`, **`ROT_ERR=179.28°`, `SHIFT_ERR=15.22 mm`**, `aniso=0.0839`; `aniso 1.03x`/`1.05x` trên `0.35x..0.4x` cũng lọt `ESTIMATED`.
+  - *Hướng sửa:* Kiểm đối sánh bất biến tỷ lệ cho mọi `total_hits` (từ chối `sai_ty_le_scale` nếu có `k_sim >= k_so3` có tỷ lệ lệch `> max_scale_deviation`), không loại `is_bad_scale`/`is_coplanar` trước khi xét `k_max`, và khóa chặt `aniso_cap` theo `scale_max`.
+- **P1-2 (`ivn/reg_p2v.py:450,696-702` — Mặt suy biến lọt `check_observability` dưới `"metal_tukey"` khi kim loại `+10000..+15000 GV` nằm cách mặt `2.2–3.2 mm`):** `_detect_metal_tree` chỉ dò đỉnh trong `_ENAMEL_PROBE_RADIUS_MM = 1.5 mm` và trả `None` tại `L450` nếu không có điểm IOS nào chạm `>= metal_thr` (`mf=0.0`), bỏ qua `capped_vol`; trong khi `check_observability` làm mượt Gaussian (`sigma=2.0..2.76 mm`, `truncate=8.5`) lên `roi` thô, khiến đuôi kim loại làm nghiêng gradient mặt cầu/trụ vượt `_OBS_MIN_SV_RATIO = 0.08`.
+  - *Repro:* Mặt cầu thuần `r=9 mm` (`sp=1.0 mm`, `1000 GV`, `iso=500`) + 2 khối kim loại `+15000 GV` tách rời ở `r+2.2 mm` (`r_blob=1.2 mm`), `init=euler(35°,-25°,40°)` dưới `robust_weight_mode="metal_tukey"` trả **`ESTIMATED`** (`obs=0.1519 > 0.08`, `mf=0.0000`, `rms=0.1545 mm`, **`rot_err=59.72°`**); tái lập tương tự trên cầu `0.5 mm` (`obs=0.0830..0.1056`), cầu dị hướng `(0.2,0.6,1.2)` (`obs=0.0981..0.1159`) và trụ có nắp `1.0/1.2 mm` (`obs=0.0852..0.0937`). (Trên `"huber"` kế thừa `V2-70`, khối kim loại `+5000..+15000 GV` chạm mặt/cận mặt cũng lọt `obs=0.0804..0.2540`.)
+  - *Hướng sửa:* Trong `metal_tukey`, dò/cắt trần kim loại trong dải ảnh hưởng của nhân làm mượt `check_observability` (vd. `roi` cắt trần tại `metal_thr` bất cứ khi nào `roi >= metal_thr` tồn tại trong bán kính `~3*sigma_phys_mm`), không thoát sớm ở `1.5 mm`.
+
+## 3. Hạng mục đạt & P2/P3
+- **Đạt tốt:** Đối xứng quay 3D `C2`/`C3`/`D2` (0/350 ca sạch & nhiễu lọt `ESTIMATED`), gần đồng phẳng `Z=0.5..1.8 mm` trên cung `40 mm` (`UNKNOWN dong_phang`), gương `det=-1` sạch/nhiễu (0 lọt), bẫy đối xứng + outlier, hoán vị + `SE(3) 1000 mm` (`max_perm_diff=0`), đầu vào xấu (`NaN`/`Inf`/`bool`/`10**400`/ragged/`Decimal`/complex), 10 giá trị `robust_weight_mode` sai fail-closed, 15% kim loại `+5000..+15000 GV` ở `SE(3) 1000 mm` (`TRE 0.0209 < huber 0.045 mm`, `0 RuntimeWarning`), `ReviewGraph` bất biến và JSON `allow_nan=False` không rò PHI.
+- **P2-1 (`ivn/reg_p2v.py:574`):** `metal_tree` chỉ tính một lần ở `init_pose`, không cập nhật lại sau các mức thô hay ở tư thế hội tụ cuối (khác `"huber"` `L682`).
+- **P3-1 (`reg_step.py:1148-1149`):** `dual_scan_diagnostics` dùng `float(proposal.rms_mm)` / `float(proposal.max_error_mm)` chưa chặn `bool`/`np.bool_`. **P3-2 (`ivn/reg_p2v.py:682,697` & `V2-83_DONE.md:2`):** Dựng thừa `_DistanceField`/`cKDTree` trong `_estimate_metal_artifact_fraction` & `capped_vol`; chuỗi `"0 CephVN"` xuất hiện trong `V2-83_DONE.md`.
+
+## 4. Pytest, `PythonSlicer 3.9.10` & cổng tĩnh
+- `pytest -q -n 1` (`test_v2_83*`, `v2_77*`, `v2_70*`, `v2_66*`, `v2_62*`, `v2_57*`, `test_reg_step.py`): **`250 passed, 1 skipped, 0 failed`** (`329.76s`).
+- `PythonSlicer 3.9.10`: Dual-Scan danh định `rms=6.56e-14`, `T_err=5.68e-14`; `real_lower` (`huber_obs=0.4822`, `metal_obs=0.4828`, `mf=0.0`), `real_upper` (`huber_obs=0.4864`, `metal_obs=0.4300`, `mf=0.2125`) đều `ESTIMATED`, đồng thời tái lập nguyên vẹn cả **P1-1** và **P1-2**.
+- 4 cổng tĩnh: `AST_39_OK 4`, `check_portability.py` (`0` vi phạm), `check_windows_readiness.py ivn slicer scripts` (`266` tệp, `0` phát hiện), `check_wp_gate.py --wp V2-83 --base main` -> **`OK`**.
+- **Kết luận:** **VERDICT: FAIL (`2 P1`) — CHƯA đủ điều kiện merge `V2-83`; cần vá P1-1 & P1-2 (và P2-1) rồi kiểm định lại.**
