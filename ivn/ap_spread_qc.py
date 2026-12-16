@@ -41,7 +41,9 @@ _RATIO_TOL_REL: float = 1e-9
 _BOUNDARY_TOL_REL: float = 1e-9
 _FULCRUM_SLOPE_CAP: float = 2.0
 _V_ARCH_BLEND_ALPHA: float = 0.25
-_UNILATERAL_WIDTH_RATIO: float = 0.25
+_UNILATERAL_WIDTH_RATIO_LO: float = 0.12
+_UNILATERAL_WIDTH_RATIO_HI: float = 0.25
+_UNILATERAL_WIDTH_RATIO: float = _UNILATERAL_WIDTH_RATIO_HI
 
 _REAL_SCALAR_TYPES = frozenset(
     {
@@ -91,9 +93,14 @@ _CONFUSABLE_MAP: Dict[int, int] = str.maketrans(
         "\u03b1": "a", "\u03b2": "b", "\u03b5": "e", "\u03b7": "n",
         "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03bf": "o",
         "\u03c1": "p", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
-        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u026a": "I",
-        "\u0280": "R", "\u0299": "B", "\u029c": "H", "\u0251": "a",
-        "\u025b": "e", "\u027e": "r", "\u028b": "v", "\u028c": "v",
+        "\u0261": "g", "\u0260": "g", "\u0131": "i", "\u0237": "j", "\u017f": "s",
+        "\u0251": "a", "\u025b": "e", "\u027e": "r", "\u028a": "u", "\u028b": "v", "\u028c": "v",
+        # IPA / Phonetic Extensions / Latin Extended-D small capitals (all 26 letters).
+        "\u1d00": "A", "\u0299": "B", "\u1d04": "C", "\u1d05": "D", "\u1d07": "E",
+        "\ua730": "F", "\u0262": "G", "\u029c": "H", "\u026a": "I", "\u1d0a": "J",
+        "\u1d0b": "K", "\u029f": "L", "\u1d0d": "M", "\u0274": "N", "\u1d0f": "O",
+        "\u1d18": "P", "\ua7af": "Q", "\u0280": "R", "\ua731": "S", "\u1d1b": "T",
+        "\u1d1c": "U", "\u1d20": "V", "\u1d21": "W", "\u028f": "Y", "\u1d22": "Z",
     }
 )
 
@@ -147,8 +154,12 @@ _DICOM_PS315_TOKENS: Tuple[str, ...] = tuple(
     )
 )
 
+_DOT_BULLET_SEPS = r"\u00b7\u2027\u30fb\u2219\u2022\u22c5\u2024\u25e6\u25aa\u25ab\u2981\uff65"
+_F06_SEP_CLS = r"[\s_./:;|=" + _DOT_BULLET_SEPS + r"-]"
+_F06_COMPACT_SEP_CLS = r"[._=" + _DOT_BULLET_SEPS + r"]"
+
 _SEP_STRIP_RE = re.compile(r"[^a-z0-9]+")
-_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|,\u00b7\u2027\u30fb\u2219\u2022]+")
+_DIGIT_SEP_STRIP_RE = re.compile(r"[\s._\-/():;|," + _DOT_BULLET_SEPS + r"]+")
 _LONG_DIGIT_RUN_RE = re.compile(r"\d{9,}")
 
 _PHI_MARKER_RE = re.compile(
@@ -159,16 +170,28 @@ _PHI_MARKER_RE = re.compile(
     r"|medical[\s_.-]*record|national[\s_.-]*id|accession[\s_.-]*num(?:ber)?"
     r"|requested[\s_.-]*procedure[\s_.-]*id|admission[\s_.-]*id"
     r"|study[\s_.-]*instance[\s_.-]*uid|series[\s_.-]*instance[\s_.-]*uid|study[\s_.-]*id"
-    r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
+    r"|benh[\s_.-]*nhan|ten[\s_.-]*benh[\s_.-]*nhan|ma[\s_.-]*benh[\s_.-]*nhan"
+    r"|(?:so[\s_.-]*)?benh[\s_.-]*an|(?:so|ma)[\s_.-]*ho[\s_.-]*so"
+    r"|ho[\s_.-]*(?:va[\s_.-]*)?ten|ngay[\s_.-]*sinh|dia[\s_.-]*chi"
     r"|(?:so[\s_.-]*)?dien[\s_.-]*thoai|can[\s_.-]*cuoc|chung[\s_.-]*minh"
     r"|(?<![^\W\d_])(?:passport|bhyt|email|phone|address)(?:$|[\W_0-9])"
     r"|(?:email|phone|address|name|tel)[\"']?\s*[:=|#?&]"
     r"|(?<![^\W\d_])tel(?:[\s_.-]*\+?\d|$)"
     r"|(?:dob|mrn|cccd|cmnd|sdt|ssn)(?:$|[\W_0-9])"
-    r"|(?<![^\W\d_])(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:$|[\W_0-9])"
-    r"|(?:d[._-]?o[._-]?b|m[._-]?r[._-]?n|c[._-]?c[._-]?c[._-]?d|c[._-]?m[._-]?n[._-]?d|s[._-]?s[._-]?n|s[._-]?d[._-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
-    r"|(?<![^\W\d_])b[._-]?n(?:$|[\W_0-9])"
-    r"|b[._-]?n(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])(?:d[._" + _DOT_BULLET_SEPS + r"=-]?o[._" + _DOT_BULLET_SEPS + r"=-]?b"
+    r"|m[._" + _DOT_BULLET_SEPS + r"=-]?r[._" + _DOT_BULLET_SEPS + r"=-]?n"
+    r"|c[._" + _DOT_BULLET_SEPS + r"=-]?c[._" + _DOT_BULLET_SEPS + r"=-]?c[._" + _DOT_BULLET_SEPS + r"=-]?d"
+    r"|c[._" + _DOT_BULLET_SEPS + r"=-]?m[._" + _DOT_BULLET_SEPS + r"=-]?n[._" + _DOT_BULLET_SEPS + r"=-]?d"
+    r"|s[._" + _DOT_BULLET_SEPS + r"=-]?s[._" + _DOT_BULLET_SEPS + r"=-]?n"
+    r"|s[._" + _DOT_BULLET_SEPS + r"=-]?d[._" + _DOT_BULLET_SEPS + r"=-]?t)(?:$|[\W_0-9])"
+    r"|(?:d[._" + _DOT_BULLET_SEPS + r"=-]?o[._" + _DOT_BULLET_SEPS + r"=-]?b"
+    r"|m[._" + _DOT_BULLET_SEPS + r"=-]?r[._" + _DOT_BULLET_SEPS + r"=-]?n"
+    r"|c[._" + _DOT_BULLET_SEPS + r"=-]?c[._" + _DOT_BULLET_SEPS + r"=-]?c[._" + _DOT_BULLET_SEPS + r"=-]?d"
+    r"|c[._" + _DOT_BULLET_SEPS + r"=-]?m[._" + _DOT_BULLET_SEPS + r"=-]?n[._" + _DOT_BULLET_SEPS + r"=-]?d"
+    r"|s[._" + _DOT_BULLET_SEPS + r"=-]?s[._" + _DOT_BULLET_SEPS + r"=-]?n"
+    r"|s[._" + _DOT_BULLET_SEPS + r"=-]?d[._" + _DOT_BULLET_SEPS + r"=-]?t)(?:[\"']?\s*[:=|#?&]|\d)"
+    r"|(?<![^\W\d_])b[._" + _DOT_BULLET_SEPS + r"=-]?n(?:$|[\W_0-9])"
+    r"|b[._" + _DOT_BULLET_SEPS + r"=-]?n(?:[\"']?\s*[:=|#?&]|\d)"
     r")",
     re.IGNORECASE,
 )
@@ -182,9 +205,23 @@ _PHI_STRIPPED_MARKER_RE = re.compile(
     r"|requestedprocedureid|admissionid"
     r"|studyinstanceuid|seriesinstanceuid|studyid"
     r"|passport|bhyt"
-    r"|benhnhan|hovaten|hoten|ngaysinh|diachi|dienthoai|cancuoc|chungminh"
+    r"|benhnhan|mabenhnhan|sobenhan|benhan|sohoso|mahoso"
+    r"|hovaten|hoten|ngaysinh|diachi|dienthoai|cancuoc|chungminh"
     r"|email|phone|address"
     r")"
+)
+
+_PHI_DATE_RE = re.compile(
+    r"(?<!\d)(?:"
+    r"(?:19|20)\d{2}[\s._/-](?:0?[1-9]|1[0-2])[\s._/-](?:0?[1-9]|[12]\d|3[01])"
+    r"|(?:0?[1-9]|[12]\d|3[01])[\s._/-](?:0?[1-9]|1[0-2])[\s._/-](?:19|20)\d{2}"
+    r"|(?:0?[1-9]|1[0-2])[\s._/-](?:0?[1-9]|[12]\d|3[01])[\s._/-](?:19|20)\d{2}"
+    r")(?!\d)"
+)
+
+_DICOM_HEX_TAG_RE = re.compile(
+    r"(?<!\d)\(?\s*(?:0008|0010|0012|0018|0020|0032|0038|0040)"
+    r"[\s,.:;_-]{0,2}[0-9A-Fa-f]{4}\s*\)?(?![0-9A-Fa-f])"
 )
 
 # Character-class path regexes keep portability static path scanners at zero findings.
@@ -222,30 +259,32 @@ _F06_RE = re.compile(
     r"|misch"
     r"|lekholm"
     r"|zarb"
-    r"|gr[ae]y(?:[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
+    r"|gr[ae]y(?:" + _F06_SEP_CLS + r"*(?:values?|\d+)|\s*[:=~]\s*[-+]?\d)"
     r"|density"
-    r"|(?<![^\W\d_])mat[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*do(?:[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
-    r"|(?<![^\W\d_])do[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*xam(?![^\W\d_])"
-    r"|(?<![^\W\d_])gia[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*tri[\s_.\u00b7\u2027\u30fb\u2219\u2022-]*xam(?![^\W\d_])"
-    r"|(?<![^\W\d_])xam[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*\d+"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*xam(?![^\W\d_])"
+    r"|(?<![^\W\d_])mat" + _F06_SEP_CLS + r"*do(?:" + _F06_SEP_CLS + r"*(?:xuong|dinh[\s_.-]*luong)|(?:$|[\W_0-9]))"
+    r"|(?<![^\W\d_])t[yi]" + _F06_SEP_CLS + r"*trong(?:" + _F06_SEP_CLS + r"*xuong|(?:$|[\W_0-9]))"
+    r"|(?<![^\W\d_])do" + _F06_SEP_CLS + r"*xam(?![^\W\d_])"
+    r"|(?<![^\W\d_])muc" + _F06_SEP_CLS + r"*xam(?![^\W\d_])"
+    r"|(?<![^\W\d_])gia" + _F06_SEP_CLS + r"*tri" + _F06_SEP_CLS + r"*xam(?![^\W\d_])"
+    r"|(?<![^\W\d_])xam" + _F06_SEP_CLS + r"*\d+"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?" + _F06_SEP_CLS + r"*xam(?![^\W\d_])"
     r"|cort"
     r"|trabec"
     r"|mineral"
     r"|bmd"
     r"|calibrated"
-    r"|(?<![^\W\d_])h[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,3}u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*h[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,3}u\.?(?![^\W\d_])"
-    r"|(?<![^\W\d_])hu[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|\d+)"
-    r"|h[._\u00b7\u2027\u30fb\u2219\u2022]u\.?(?![^\W_])"
+    r"|(?<![^\W\d_])h" + _F06_SEP_CLS + r"{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?" + _F06_SEP_CLS + r"*h" + _F06_SEP_CLS + r"{0,3}u\.?(?![^\W\d_])"
+    r"|(?<![^\W\d_])hu" + _F06_SEP_CLS + r"*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|\d+)"
+    r"|h" + _F06_COMPACT_SEP_CLS + r"u\.?(?![^\W_])"
     r"|(?-i:(?<=[A-Za-z])(?:HU|GV)(?![A-Za-z]))"
-    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*\d+|(?![A-Za-z])))"
-    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*\d+|(?![a-z])))"
-    r"|(?<![^\W\d_])g[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,3}v(?![^\W\d_])"
-    r"|(?<![^\W\d_])\d+(?:\.\d+)?[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*g[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,3}v(?![^\W\d_])"
-    r"|g[._\u00b7\u2027\u30fb\u2219\u2022]v(?![^\W_])"
-    r"|gv[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]*(?:\d+|mean|min|max|avg|std|med|val)"
-    r"|(?<![^\W\d_])d[\s_./:;|=\u00b7\u2027\u30fb\u2219\u2022-]{0,4}[1-5](?![^\W_])"
+    r"|(?-i:(?<=[A-Z])(?:hu|Hu|gv|Gv)(?:" + _F06_SEP_CLS + r"*\d+|(?![A-Za-z])))"
+    r"|(?-i:(?<=[a-z])(?:Hu|Gv)(?:" + _F06_SEP_CLS + r"*\d+|(?![a-z])))"
+    r"|(?<![^\W\d_])g" + _F06_SEP_CLS + r"{0,3}v(?![^\W\d_])"
+    r"|(?<![^\W\d_])\d+(?:\.\d+)?" + _F06_SEP_CLS + r"*g" + _F06_SEP_CLS + r"{0,3}v(?![^\W\d_])"
+    r"|g" + _F06_COMPACT_SEP_CLS + r"v(?![^\W_])"
+    r"|gv" + _F06_SEP_CLS + r"*(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|avg|std|med(?:ian)?|density|bone|scale|map|score|\d+)"
+    r"|(?<![^\W\d_])d" + _F06_SEP_CLS + r"{0,4}[1-5](?![^\W_])"
     r"|(?<=[A-HJ-Za-hj-z])d[1-5](?![^\W_])"
     r")",
     re.IGNORECASE,
@@ -259,7 +298,7 @@ _F06_STRIPPED_RE = re.compile(
     r"|zarb"
     r"|grayvalue|greyvalue"
     r"|density"
-    r"|matdoxuong|matdodinhluong|doxam|giatrixam"
+    r"|matdoxuong|matdodinhluong|tytrongxuong|titrongxuong|doxam|mucxam|giatrixam"
     r"|cort"
     r"|trabec"
     r"|mineral"
@@ -387,6 +426,10 @@ def _check_clean_label(value: Any, field_name: str, *, max_len: int = _MAX_LABEL
                 raise ApSpreadQCError(f"{field_name}: suspected phone number detected (0 echo)")
         if _PHI_SSN_RE.search(cand):
             raise ApSpreadQCError(f"{field_name}: suspected SSN identifier detected (0 echo)")
+        if _PHI_DATE_RE.search(cand):
+            raise ApSpreadQCError(f"{field_name}: suspected calendar date PHI detected (0 echo)")
+        if _DICOM_HEX_TAG_RE.search(cand):
+            raise ApSpreadQCError(f"{field_name}: suspected DICOM hex tag identifier detected (0 echo)")
         compact = _DIGIT_SEP_STRIP_RE.sub("", cand)
         if _LONG_DIGIT_RUN_RE.search(compact):
             raise ApSpreadQCError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
@@ -1083,21 +1126,20 @@ def evaluate_full_arch_ap_spread_qc(
     # - Smooth C^1 blend (via alpha = h_above(L_K) / a_span) to horizontal a_min on 3-implant V-arches,
     # - ap_spread_mm <= total A-P arch depth ALWAYS,
     # - Anterior/buccal endpoints ahead of C_post(r) NEVER score as distal cantilever,
-    # - Narrow unilateral strips (r_span < 0.25 * a_span) fail closed with ap_spread=0.0 & ratio=None.
+    # - Smooth C^1 bilateral width ramp over r_span/a_span in [0.12, 0.25] (zero step cliff; narrow
+    #   unilateral strips <= 0.12 fail closed with ap_spread=0.0 & ratio=None while preserving hull_area).
     def _lower_hull_indices(points: Sequence[Tuple[float, float]]) -> List[int]:
+        # Exact Andrew's lower hull without r-bucketing so parallel-wall posterior molars are NEVER
+        # dropped under SE(3) float64 jitter. Pivot at a in (a - o) x (b - a) avoids subtractive
+        # cancellation at any local minimum; K-Lipschitz clamping handles near-vertical walls smoothly.
         order_r = sorted(range(len(points)), key=lambda i: (points[i][0], points[i][1]))
-        uniq_r: List[int] = []
-        for idx in order_r:
-            if uniq_r and abs(points[idx][0] - points[uniq_r[-1]][0]) <= 1e-12:
-                continue
-            uniq_r.append(idx)
         lh: List[int] = []
-        for idx in uniq_r:
+        for idx in order_r:
             while len(lh) >= 2:
                 o = points[lh[-2]]
                 a = points[lh[-1]]
                 b = points[idx]
-                if (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]) <= 1e-12:
+                if (a[0] - o[0]) * (b[1] - a[1]) - (a[1] - o[1]) * (b[0] - a[0]) <= 0.0:
                     lh.pop()
                 else:
                     break
@@ -1114,7 +1156,7 @@ def evaluate_full_arch_ap_spread_qc(
             r1, a1 = curve[j + 1]
             if r0 <= r_val <= r1:
                 dr = r1 - r0
-                return a0 if dr <= 1e-12 else a0 + ((r_val - r0) / dr) * (a1 - a0)
+                return min(a0, a1) if dr == 0.0 else a0 + ((r_val - r0) / dr) * (a1 - a0)
         return curve[-1][1]
 
     def _dist_to_clamped_curve(q: Tuple[float, float], curve: Sequence[Tuple[float, float]]) -> float:
@@ -1159,19 +1201,19 @@ def evaluate_full_arch_ap_spread_qc(
         if a_span_h <= 1e-9:
             n_hull = 0
             hull_area = 0.0
-        elif r_span_h < _UNILATERAL_WIDTH_RATIO * a_span_h:
-            # Strictly narrow unilateral strip (no bilateral posterior fulcrum): fail closed.
-            for idx in min_a_site_indices:
-                fulcrum_site_indices.add(idx)
-            for q_e in end_2d:
-                overhang = a_min_h - q_e[1]
-                if not math.isfinite(overhang):
-                    raise ApSpreadQCError("Non-finite cantilever overhang")
-                if overhang > max_cant:
-                    max_cant = float(overhang)
-            ap_spread = 0.0
-            ratio = None
         else:
+            # Smooth C^1 bilateral width ramp over [0.12, 0.25] (zero step cliff at 0.25).
+            width_ratio = r_span_h / a_span_h
+            if width_ratio <= _UNILATERAL_WIDTH_RATIO_LO:
+                w_bilat = 0.0
+            elif width_ratio >= _UNILATERAL_WIDTH_RATIO_HI:
+                w_bilat = 1.0
+            else:
+                u_w = (width_ratio - _UNILATERAL_WIDTH_RATIO_LO) / (
+                    _UNILATERAL_WIDTH_RATIO_HI - _UNILATERAL_WIDTH_RATIO_LO
+                )
+                w_bilat = u_w * u_w * (3.0 - 2.0 * u_w)
+
             lh_idx = _lower_hull_indices(pts_2d)
             if len(lh_idx) < 2:
                 n_hull = 0
@@ -1190,7 +1232,7 @@ def evaluate_full_arch_ap_spread_qc(
                         a_k[j] = cap_a
                 curve_k = list(zip(rs_lh, a_k))
 
-                # 2. Smooth C^1 blend toward horizontal a_min ONLY when all sites collapse onto L_K (3-implant V-arch).
+                # 2. Smooth C^1 blend toward horizontal a_min for 3-implant V-arches & narrow unilateral strips.
                 h_above = 0.0
                 for p in pts_2d:
                     dh_p = p[1] - _eval_clamped_curve(p[0], curve_k)
@@ -1199,13 +1241,14 @@ def evaluate_full_arch_ap_spread_qc(
                 alpha = h_above / a_span_h
                 u_blend = 1.0 if alpha >= _V_ARCH_BLEND_ALPHA else (0.0 if alpha <= 0.0 else alpha / _V_ARCH_BLEND_ALPHA)
                 beta = u_blend * u_blend * (3.0 - 2.0 * u_blend)
-                curve = [(rs_lh[j], a_min_h + beta * (a_k[j] - a_min_h)) for j in range(len(rs_lh))]
+                beta_eff = beta * w_bilat
+                curve = [(rs_lh[j], a_min_h + beta_eff * (a_k[j] - a_min_h)) for j in range(len(rs_lh))]
 
                 for idx in min_a_site_indices:
                     fulcrum_site_indices.add(idx)
-                if beta > 0.0:
+                if beta_eff > 0.0:
                     for j, idx in enumerate(lh_idx):
-                        if a_k[j] < a_max_h - 1e-6:
+                        if a_k[j] < a_max_h - 1e-6 and pts_2d[idx][1] <= a_k[j] + 1e-6:
                             fulcrum_site_indices.add(idx)
 
                 best_ap = 0.0
@@ -1214,13 +1257,16 @@ def evaluate_full_arch_ap_spread_qc(
                         d_ant = _dist_to_clamped_curve(p, curve)
                         if d_ant > best_ap:
                             best_ap = d_ant
-                ap_spread = min(best_ap, a_span_h)
+                raw_ap = min(best_ap, a_span_h)
 
-                if not math.isfinite(ap_spread) or ap_spread <= 1e-9:
+                if not math.isfinite(raw_ap) or raw_ap <= 1e-9:
                     n_hull = 0
                     hull_area = 0.0
                     ap_spread = 0.0
                 else:
+                    ap_spread = float(w_bilat * raw_ap)
+                    if not math.isfinite(ap_spread):
+                        raise ApSpreadQCError("Non-finite ap_spread_mm")
                     for q_e in end_2d:
                         if q_e[1] < _eval_clamped_curve(q_e[0], curve):
                             overhang = _dist_to_clamped_curve(q_e, curve)
@@ -1228,9 +1274,13 @@ def evaluate_full_arch_ap_spread_qc(
                                 raise ApSpreadQCError("Non-finite cantilever overhang")
                             if overhang > max_cant:
                                 max_cant = float(overhang)
-                    ratio = float(max_cant / ap_spread)
-                    if not math.isfinite(ratio):
-                        raise ApSpreadQCError("Non-finite cantilever_to_ap_ratio")
+                    if ap_spread <= 1e-9:
+                        ap_spread = 0.0
+                        ratio = None
+                    else:
+                        ratio = float(max_cant / ap_spread)
+                        if not math.isfinite(ratio):
+                            raise ApSpreadQCError("Non-finite cantilever_to_ap_ratio")
 
     if n_hull < 3:
         ap_spread = 0.0

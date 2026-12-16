@@ -813,13 +813,13 @@ def test_14_review_graph_immutable_and_real_lower_real_upper_smoke() -> None:
         pytest.skip("real_lower/real_upper demo bundles not available")
 
     from ivn.guide_pipeline import occlusal_axis
+    from ImplantVNLib.logic.real_sample import get_real_bundle
 
     for case_name, jaw in (("real_lower", "lower"), ("real_upper", "upper")):
-        cdir = bundle_dir / case_name
-        with np.load(cdir / "arrays.npz", allow_pickle=False) as az:
-            aff = np.asarray(az["volume_affine_lps"], dtype=np.float64)
-        with np.load(cdir / "seg.npz", allow_pickle=False) as sz:
-            teeth = np.asarray(sz[f"mask__{jaw}_teeth"], dtype=bool)
+        bundle = get_real_bundle(case_name)
+        aff = np.asarray(bundle.volume_affine_lps, dtype=np.float64)
+        teeth_layer = bundle.masks[f"{jaw}_teeth"]
+        teeth = np.asarray(teeth_layer.data, dtype=bool)
         tk, tj, ti = np.nonzero(teeth)
         step = max(1, len(tk) // 5000)
         ijk = np.column_stack((ti[::step], tj[::step], tk[::step])).astype(np.float64)
@@ -1484,4 +1484,338 @@ def test_23_r3_p1_3_middle_dot_hu_vietnamese_gray_value_blocked_and_34_clean_lab
         assert s.site_id == ok_lbl
         diag = full_arch_ap_spread_diagnostics(qc_ok, case_tag=ok_lbl)
         assert diag["case_tag"] == ok_lbl
+
+
+# ---------------------------------------------------------------------------
+# 10. R4 Regression Suite — Closing AUDIT-V2108R2 (P1-1R2, P1-2R2, P2-1R2)
+# ---------------------------------------------------------------------------
+
+
+def test_24_r4_p1_1r2_parallel_wall_se3_invariance_and_fulcrum_tilt() -> None:
+    def _ra_site(
+        sid: str, r: float, a: float, *, tilt_deg: float = 0.0, flagged: bool = False
+    ) -> ArchImplantSite:
+        rad = math.radians(tilt_deg)
+        axis = (0.0, math.sin(rad), -math.cos(rad))
+        return ArchImplantSite(sid, (-r, -a, 0.0), axis, is_distal_tilted=flagged)
+
+    def _ra_end(r: float, a: float) -> Tuple[float, float, float]:
+        return (-r, -a, 0.0)
+
+    occ0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    ant0 = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+
+    # (a) Standard All-on-6 U-arch with parallel r=±18 walls: 50/50 SE(3) 1000 mm PASS (<1e-11 drift)
+    u_arch_6 = (
+        _ra_site("M-R", -18.0, 0.0),
+        _ra_site("PM-R", -18.0, 10.0),
+        _ra_site("ANT-R", -8.0, 20.0),
+        _ra_site("ANT-L", 8.0, 20.0),
+        _ra_site("PM-L", 18.0, 10.0),
+        _ra_site("M-L", 18.0, 0.0),
+    )
+    ends_a = (_ra_end(-20.0, -4.0), _ra_end(20.0, -4.0))
+    thr_a = _default_thresholds()
+    ref_a = evaluate_full_arch_ap_spread_qc(
+        u_arch_6, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=ends_a, thresholds=thr_a
+    )
+    assert ref_a.status == "PASS"
+    assert ref_a.ap_spread_mm == pytest.approx(20.0, abs=1e-11)
+    assert ref_a.max_cantilever_mm == pytest.approx(4.0, abs=1e-11)
+    for seed in range(24001, 24051):
+        rot, trans = _random_se3_1000mm(seed)
+        got = evaluate_full_arch_ap_spread_qc(
+            tuple(_transform_site(s, rot, trans) for s in u_arch_6),
+            occlusal_axis_lps=rot @ occ0,
+            anterior_dir_lps=rot @ ant0,
+            cantilever_endpoints_lps=tuple(tuple(float(c) for c in (rot @ np.array(e) + trans)) for e in ends_a),
+            thresholds=thr_a,
+        )
+        assert got.status == "PASS", f"All-on-6 U-arch flipped on seed={seed}: {got}"
+        assert abs(got.ap_spread_mm - ref_a.ap_spread_mm) < 1e-11
+        assert abs(got.max_cantilever_mm - ref_a.max_cantilever_mm) < 1e-11
+        assert full_arch_ap_spread_diagnostics(got)["status"] == "PASS"
+
+    # (b) Asymmetric 4-implant (-18,0),(-18,15),(0,15.1),(18,15), ep=(20,10): MUST stay FAIL under
+    #     ±5e-13 mm shift AND 50/50 SE(3) 1000 mm poses (never false-PASS!)
+    thr_b = ApSpreadThresholds(14.5, 1.0, 2.0, 100.0, 45.0, 3.0)
+    ends_b = (_ra_end(20.0, 10.0),)
+    asym_4 = (
+        _ra_site("M-R", -18.0, 0.0),
+        _ra_site("PM-R", -18.0, 15.0),
+        _ra_site("ANT", 0.0, 15.1),
+        _ra_site("M-L", 18.0, 15.0),
+    )
+    ref_b = evaluate_full_arch_ap_spread_qc(
+        asym_4, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=ends_b, thresholds=thr_b
+    )
+    assert ref_b.status == "FAIL"
+    assert ref_b.ap_spread_mm == pytest.approx(13.846153846153847, abs=1e-9)
+    assert ref_b.max_cantilever_mm == pytest.approx(5.0, abs=1e-11)
+    assert "AP_SPREAD_BELOW_MIN" in ref_b.failure_reasons
+    assert "CANTILEVER_LENGTH_EXCEEDED" in ref_b.failure_reasons
+
+    for dr_shift in (-5e-13, 5e-13):
+        shifted_b = (
+            _ra_site("M-R", -18.0, 0.0),
+            _ra_site("PM-R", -18.0 + dr_shift, 15.0),
+            _ra_site("ANT", 0.0, 15.1),
+            _ra_site("M-L", 18.0, 15.0),
+        )
+        got_sh = evaluate_full_arch_ap_spread_qc(
+            shifted_b, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=ends_b, thresholds=thr_b
+        )
+        assert got_sh.status == "FAIL"
+        assert abs(got_sh.ap_spread_mm - ref_b.ap_spread_mm) < 1e-11
+        assert abs(got_sh.max_cantilever_mm - ref_b.max_cantilever_mm) < 1e-11
+        assert full_arch_ap_spread_diagnostics(got_sh)["status"] == "FAIL"
+
+    for seed in range(24101, 24151):
+        rot, trans = _random_se3_1000mm(seed)
+        got = evaluate_full_arch_ap_spread_qc(
+            tuple(_transform_site(s, rot, trans) for s in asym_4),
+            occlusal_axis_lps=rot @ occ0,
+            anterior_dir_lps=rot @ ant0,
+            cantilever_endpoints_lps=tuple(tuple(float(c) for c in (rot @ np.array(e) + trans)) for e in ends_b),
+            thresholds=thr_b,
+        )
+        assert got.status == "FAIL", f"Asym 4-imp false-PASSED on seed={seed}: {got}"
+        assert abs(got.ap_spread_mm - ref_b.ap_spread_mm) < 1e-11
+        assert abs(got.max_cantilever_mm - ref_b.max_cantilever_mm) < 1e-11
+        assert full_arch_ap_spread_diagnostics(got)["status"] == "FAIL"
+
+    # (c) Unflagged 60 deg distal tilt on posterior (-18,2) vs vertical (-18,10): MUST stay 60 deg FAIL 50/50 SE(3)
+    tilt_sites = (
+        _ra_site("M-R", -18.0, 2.0, tilt_deg=60.0, flagged=False),
+        _ra_site("PM-R", -18.0, 10.0, tilt_deg=0.0, flagged=False),
+        _ra_site("ANT-R", -8.0, 20.0),
+        _ra_site("ANT-L", 8.0, 20.0),
+        _ra_site("PM-L", 18.0, 10.0),
+        _ra_site("M-L", 18.0, 0.0),
+    )
+    ref_c = evaluate_full_arch_ap_spread_qc(
+        tilt_sites, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, thresholds=thr_a
+    )
+    assert ref_c.status == "FAIL" and "DISTAL_TILT_EXCEEDED" in ref_c.failure_reasons
+    assert ref_c.max_distal_tilt_deg == pytest.approx(60.0, abs=1e-11)
+    for seed in range(24201, 24251):
+        rot, trans = _random_se3_1000mm(seed)
+        got = evaluate_full_arch_ap_spread_qc(
+            tuple(_transform_site(s, rot, trans) for s in tilt_sites),
+            occlusal_axis_lps=rot @ occ0,
+            anterior_dir_lps=rot @ ant0,
+            thresholds=thr_a,
+        )
+        assert got.status == "FAIL" and "DISTAL_TILT_EXCEEDED" in got.failure_reasons
+        assert abs(got.max_distal_tilt_deg - 60.0) < 1e-11
+
+    # Inversely: unflagged 60 deg tilt on NON-fulcrum premolar (-18,10) with vertical posterior (-18,0)
+    # must NOT be falsely pulled into fulcrum_site_indices when jittered by -1e-13!
+    non_fulcrum_tilt = (
+        _ra_site("M-R", -18.0 + 1e-13, 0.0, tilt_deg=0.0, flagged=False),
+        _ra_site("PM-R", -18.0 - 1e-13, 10.0, tilt_deg=60.0, flagged=False),
+        _ra_site("ANT-R", -8.0, 20.0),
+        _ra_site("ANT-L", 8.0, 20.0),
+        _ra_site("M-L", 18.0, 0.0),
+    )
+    qc_nf = evaluate_full_arch_ap_spread_qc(
+        non_fulcrum_tilt, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, thresholds=thr_a
+    )
+    assert qc_nf.status == "PASS" and qc_nf.max_distal_tilt_deg == pytest.approx(0.0, abs=1e-11)
+
+    # (d) Triple-collinear left wall with 1e-14 jitter must NEVER pop posterior molar (-18, 0)
+    triple_wall = (
+        _ra_site("PM-R", -18.0, 10.0),
+        _ra_site("M-R", -18.0 + 1e-14, 0.0),
+        _ra_site("ANT-R", -18.0 + 2e-14, 20.0),
+        _ra_site("ANT-L", 18.0, 20.0),
+        _ra_site("M-L", 18.0, 0.0),
+    )
+    qc_tw = evaluate_full_arch_ap_spread_qc(
+        triple_wall, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, thresholds=thr_a
+    )
+    assert qc_tw.status == "PASS" and qc_tw.ap_spread_mm == pytest.approx(20.0, abs=1e-11)
+
+
+def test_25_r4_p1_2r2_smooth_c1_unilateral_ramp_zero_cliff_and_se3_stability() -> None:
+    def _ra_site(sid: str, r: float, a: float) -> ArchImplantSite:
+        return ArchImplantSite(sid, (-r, -a, 0.0), (0.0, 0.0, -1.0))
+
+    def _ra_end(r: float, a: float) -> Tuple[float, float, float]:
+        return (-r, -a, 0.0)
+
+    occ0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    ant0 = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    thr_t = ApSpreadThresholds(10.0, 1.0, 10.0, 10.0, 45.0, 1.0)
+
+    # (a) Exact AUDIT-V2108R2 trapezoid [(-half_w,0),(half_w,0),(-2,20),(2,20)], ep=(0,-5):
+    #     shifting half_w from 2.49 -> 2.51 must be C^1 smooth (NOT 0.0 -> 20.0 cliff!)
+    aps_trap = []
+    for hw in (2.49, 2.50, 2.51):
+        sites = (_ra_site("R", -hw, 0.0), _ra_site("L", hw, 0.0), _ra_site("AR", -2.0, 20.0), _ra_site("AL", 2.0, 20.0))
+        qc = evaluate_full_arch_ap_spread_qc(
+            sites, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=(_ra_end(0.0, -5.0),), thresholds=thr_t
+        )
+        aps_trap.append(qc.ap_spread_mm)
+        assert qc.max_cantilever_mm == pytest.approx(5.0, abs=1e-11)
+        assert full_arch_ap_spread_diagnostics(qc)["metrics"]["ap_spread_mm"] == pytest.approx(qc.ap_spread_mm, abs=1e-11)
+    assert aps_trap[0] <= aps_trap[1] <= aps_trap[2]
+    assert aps_trap[1] == pytest.approx(20.0, abs=1e-11)
+    assert abs(aps_trap[2] - aps_trap[0]) < 0.02
+
+    # (b) SE(3) 1000 mm at exact half_w=2.50 (30/30 identical, zero status flip) AND mid-ramp half_w=1.80
+    for hw, seed_base in ((2.50, 25001), (1.80, 25101)):
+        sites = (_ra_site("R", -hw, 0.0), _ra_site("L", hw, 0.0), _ra_site("AR", -hw, 20.0), _ra_site("AL", hw, 20.0))
+        ends = (_ra_end(0.0, -5.0),)
+        ref = evaluate_full_arch_ap_spread_qc(
+            sites, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=ends, thresholds=thr_t
+        )
+        for seed in range(seed_base, seed_base + 30):
+            rot, trans = _random_se3_1000mm(seed)
+            got = evaluate_full_arch_ap_spread_qc(
+                tuple(_transform_site(s, rot, trans) for s in sites),
+                occlusal_axis_lps=rot @ occ0,
+                anterior_dir_lps=rot @ ant0,
+                cantilever_endpoints_lps=tuple(tuple(float(c) for c in (rot @ np.array(e) + trans)) for e in ends),
+                thresholds=thr_t,
+            )
+            assert got.status == ref.status
+            assert abs(got.ap_spread_mm - ref.ap_spread_mm) < 1e-11
+            assert abs(got.max_cantilever_mm - ref.max_cantilever_mm) < 1e-11
+
+    # (c) Dense monotonic C^1 sweep across width_ratio in [0.10, 0.28] (half_w in [1.0, 2.8] for a_span=20)
+    prev_ap = -1.0
+    for step_i in range(181):
+        hw = 1.0 + 0.01 * step_i  # width_ratio = hw / 10.0 in [0.10, 0.28]
+        sites = (_ra_site("R", -hw, 0.0), _ra_site("L", hw, 0.0), _ra_site("AR", -hw, 20.0), _ra_site("AL", hw, 20.0))
+        qc = evaluate_full_arch_ap_spread_qc(
+            sites, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=(_ra_end(0.0, -5.0),), thresholds=thr_t
+        )
+        if hw <= 1.20 + 1e-12:
+            assert qc.ap_spread_mm == 0.0
+            assert qc.cantilever_to_ap_ratio is None
+            assert qc.support_polygon_area_mm2 == pytest.approx(40.0 * hw, abs=1e-9)
+        if hw >= 2.50 - 1e-12:
+            assert qc.ap_spread_mm == pytest.approx(20.0, abs=1e-11)
+        if prev_ap >= 0.0:
+            assert qc.ap_spread_mm >= prev_ap - 1e-12
+            assert qc.ap_spread_mm - prev_ap < 0.25
+        prev_ap = qc.ap_spread_mm
+
+    # (d) 2000 random 0.05 mm perturbations including narrow arches crossing r/a = 0.25: ZERO jumps > 1.0 mm!
+    rng = np.random.default_rng(21084)
+    thr_rand = _default_thresholds()
+    for trial in range(2000):
+        n = int(rng.choice([4, 5, 6]))
+        half_span = float(rng.uniform(1.5, 22.0))
+        rs = rng.uniform(-half_span, half_span, size=n)
+        as_ = rng.uniform(0.0, 30.0, size=n)
+        s1 = tuple(_ra_site(f"S{k}", float(rs[k]), float(as_[k])) for k in range(n))
+        ends = (
+            _ra_end(float(np.min(rs)) - 5.0, float(as_[int(np.argmin(rs))]) - 5.0),
+            _ra_end(float(np.max(rs)) + 5.0, float(as_[int(np.argmax(rs))]) - 5.0),
+        )
+        q1 = evaluate_full_arch_ap_spread_qc(
+            s1, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=ends, thresholds=thr_rand
+        )
+        delta = rng.normal(size=(n, 2))
+        delta = delta / np.linalg.norm(delta) * 0.05
+        s2 = tuple(_ra_site(f"S{k}", float(rs[k] + delta[k, 0]), float(as_[k] + delta[k, 1])) for k in range(n))
+        q2 = evaluate_full_arch_ap_spread_qc(
+            s2, occlusal_axis_lps=occ0, anterior_dir_lps=ant0, cantilever_endpoints_lps=ends, thresholds=thr_rand
+        )
+        assert abs(q2.ap_spread_mm - q1.ap_spread_mm) < 1.0, (
+            f"trial={trial} ap jump {q1.ap_spread_mm}->{q2.ap_spread_mm}"
+        )
+        assert abs(q2.max_cantilever_mm - q1.max_cantilever_mm) < 1.0, (
+            f"trial={trial} cant jump {q1.max_cantilever_mm}->{q2.max_cantilever_mm}"
+        )
+
+
+def test_26_r4_p2_1r2_standalone_guard_dicom_hex_dates_ipa_smallcaps_vn_and_clean_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sites = _all_on_4_sites()
+    thr = _default_thresholds()
+    qc_ok = evaluate_full_arch_ap_spread_qc(
+        sites, occlusal_axis_lps=(0.0, 0.0, 1.0), anterior_dir_lps=(0.0, -1.0, 0.0), thresholds=thr
+    )
+    # Force standalone guard path (verify parity even when ivn.phi_f06_guard is absent).
+    monkeypatch.setitem(sys.modules, "ivn.phi_f06_guard", None)
+
+    r4_blocked = (
+        # 8-hex DICOM tags
+        "00100010",
+        "(0010,0010)",
+        "00401001",
+        "00380010",
+        "TAG_0008_0050",
+        "(0020,000D)",
+        # ISO / DMY / MDY calendar dates
+        "SITE-1980-05-12",
+        "12.05.1980",
+        "05/28/1980",
+        "1980_05_12",
+        # Vietnamese PHI & F06
+        "SoBenhAn_99",
+        "so_ho_so_12",
+        "S\u1ed5 b\u1ec7nh \u00e1n 99",
+        "ty_trong_xuong",
+        "t\u1ef7 tr\u1ecdng x\u01b0\u01a1ng",
+        "t\u1ec9 tr\u1ecdng x\u01b0\u01a1ng",
+        "m\u1ee9c x\u00e1m 850",
+        # Interpunct / math dot / bullet / equals F06 & PHI
+        "850 H\u22c5U",
+        "850 H\u2022U",
+        "850 H=U",
+        "850 G\u22c5V",
+        "G=V",
+        "D\u22c52",
+        "D=2",
+        "D\u20222",
+        "D\u22c5O\u22c5B",
+        # GV score/value parity
+        "GVscore4",
+        "GV_score_4",
+        "GVvalue850",
+        # IPA / Phonetic small-caps spoofs
+        "\u029c\u1d1c 850",
+        "\u0262\u1d20 850",
+        "\u1d052",
+        "\u1d18\u1d00\u1d1b\u026a\u1d07\u0274\u1d1b",
+        "\u1d05.\u1d0f.\u0299",
+    )
+    for bad in r4_blocked:
+        with pytest.raises(ApSpreadQCError) as e1:
+            ArchImplantSite(bad, (0.0, 0.0, 0.0), (0.0, 0.0, -1.0))
+        assert bad not in str(e1.value) and e1.value.__cause__ is None
+
+        with pytest.raises(ApSpreadStepError) as e2:
+            full_arch_ap_spread_diagnostics(qc_ok, case_tag=bad)
+        assert bad not in str(e2.value) and e2.value.__cause__ is None
+
+    # Clean Vietnamese & technical allowlist MUST STILL PASS (incl. "Hàm dưới: răng 46")
+    clean_r4 = (
+        "H\u00e0m d\u01b0\u1edbi: r\u0103ng 46",
+        "H\u00e0m tr\u00ean: r\u0103ng 16",
+        "IMP-46",
+        "Site-11.A",
+        "QUAD-1",
+        "thu_1",
+        "chu_1",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh",
+        "\u0111\u1ed9_nghi\u00eang_30",
+        "v\u1ecb_tr\u00ed_36",
+        "m\u00e1ng_h\u01b0\u1edbng_d\u1eabn",
+        "ca_m\u1eabu_1",
+        "exam_1",
+        "3D",
+        "adobe",
+    )
+    for ok_lbl in clean_r4:
+        s = ArchImplantSite(ok_lbl, (-8.0, -10.0, 0.0), (0.0, 0.0, -1.0))
+        assert s.site_id == ok_lbl
+        diag = full_arch_ap_spread_diagnostics(qc_ok, case_tag=ok_lbl)
+        assert diag["case_tag"] == ok_lbl
+
 
