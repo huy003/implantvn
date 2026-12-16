@@ -716,15 +716,19 @@ class GuideExportPanel:
                        options: Any = None) -> Any:
         # Only detached inputs cross the thread boundary.
         teeth, jaw = GuideExportPanel._teeth_and_jaw(bundle, plan)
+        ref_up = (0.0, 0.0, 1.0 if jaw == "lower" else -1.0)
         options = options or getattr(bundle, "guide_options", None)
         if options and options.active:
             settings = GuidePipelineSettings(jaw, undercut, eps, spacing, 1e-6, 1., thin_opening=True)
-            return run_pose_with_options(mesh, plan, teeth, settings, output_dir, preset_path, publish, options)
+            return run_pose_with_options(
+                mesh, plan, teeth, settings, output_dir, preset_path, publish, options, reference_up_lps=ref_up,
+            )
         return run_guide_from_pose(
             *mesh, platform_lps=plan.platform_lps, axis_lps=plan.axis_lps, diameter_mm=plan.diameter_mm,
             length_mm=plan.length_mm, teeth_points_lps=teeth, jaw=jaw, output_dir=output_dir,
             max_undercut_fraction=undercut, insertion_eps_mm=eps, spacing_mm=spacing,
-            site_params=default_arch_site_params(), guide_preset_path=preset_path, prepare_only=not publish,
+            site_params=default_arch_site_params(), guide_preset_path=preset_path,
+            reference_up_lps=ref_up, prepare_only=not publish,
         )
 
     def _run_preview(self, bundle: Any, plan: ImplantPlan, mesh: tuple, output_dir: Path,

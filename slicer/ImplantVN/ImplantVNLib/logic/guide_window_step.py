@@ -395,7 +395,10 @@ class GuideWindowStep:
             raise GuideWindowStepError("Thành máng quá mỏng so với độ dày tối thiểu yêu cầu")
         if plan.catalog_ref is not None:
             raise GuideWindowStepError("Cần đối chiếu catalog, sleeve và kit đã lưu.")
-        check = gp.check_jaw_orientation(settings.jaw, [plan.axis_lps], teeth_points_lps=teeth)
+        ref_up = {"lower": (0.0, 0.0, 1.0), "upper": (0.0, 0.0, -1.0)}.get(settings.jaw)
+        check = gp.check_jaw_orientation(
+            settings.jaw, [plan.axis_lps], teeth_points_lps=teeth, reference_up_lps=ref_up,
+        )
         if check.status != "CONSISTENT" or check.occlusal_up_lps is None:
             raise GuideWindowStepError(check.warning or "UNKNOWN — Thiếu hướng hàm")
         up = check.occlusal_up_lps
@@ -438,7 +441,8 @@ class GuideWindowStep:
             vertices, faces, footprint_points_lps=closed.footprint_points_lps, windows=specs, sleeves=(sleeve,),
             settings=settings, output_dir=Path("inspection-draft"), prepare_only=True,
             insertion_direction=-closed.site.up_lps, footprint_extension_mm=closed.extension_mm,
-            prepared_scan=(closed.vertices, closed.faces, closed.report), teeth_points_lps=teeth, **inputs)
+            prepared_scan=(closed.vertices, closed.faces, closed.report), teeth_points_lps=teeth,
+            reference_up_lps=ref_up, **inputs)
         body = prepared.guide.body
         if not body.checks["min_thickness_mm"] >= wall:
             raise GuideWindowStepError("Thành máng mỏng hơn yêu cầu")
