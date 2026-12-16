@@ -1182,6 +1182,11 @@ def _check_augmentation_id(value: object) -> None:
             re.ASCII,
         )
         or re.search(
+            r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
             r"(?:patient|mrn|dob|birthdate|dateofbirth|"
             r"accessionnumber|accessionnum|accession|studyid|studyinstanceuid|"
             r"seriesinstanceuid|sopinstanceuid|issuerofpatientid|"
@@ -1191,7 +1196,10 @@ def _check_augmentation_id(value: object) -> None:
             r"sodienthoai|dienthoai|diachi|bhyt|"
             r"cccd|cmnd|sdt|ssn|phone|email|address|"
             r"hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
-            r"density\d+|grayval|greyval|huvalue|gvvalue|huval|gvval)",
+            r"density[0-9]+|"
+            r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+            r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+            r"(?:value|val|mean|min|max|std|median|avg|score|raw)(?:hu|gv)[0-9]*)",
             compact,
             re.ASCII,
         )

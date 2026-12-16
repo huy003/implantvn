@@ -1340,3 +1340,202 @@ def test_r2_p2_1_sinus_discrete_lipschitz_cone_rejects_slope_rewrites() -> None:
     s_dome = sinus_augmentation_qc_summary(tenting_qc=qc_dome, site_id="QUAD_1")
     assert s_dome["overall_status"] == "PASS"
 
+
+# ---------------------------------------------------------------------------
+# R3 Regression Tests — Close AUDIT-V2103R (P1-1R & P2-1R)
+# ---------------------------------------------------------------------------
+
+
+def _se3_rot_matrix(seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    a = rng.normal(size=(3, 3))
+    q, r = np.linalg.qr(a)
+    q = q * np.sign(np.diag(r))[None, :]
+    if np.linalg.det(q) < 0.0:
+        q[:, 0] = -q[:, 0]
+    return q
+
+
+def test_r3_p1_1r_constant_bbox_constant_r2_concave_hourglass_pinch_se3_fail() -> None:
+    """AUDIT-V2103R P1-1R: 600-ring tapered 8-vertex bridge with constant-(h,w,a,r2) concave hourglass pinch at ring 122."""
+    n_rings = 600
+    xs = np.linspace(0.0, 12.0, n_rings, dtype=np.float64)
+    secs: List[Tuple[float, List[Tuple[float, float]]]] = []
+    for k, xv in enumerate(xs.tolist()):
+        hw = 2.0 + 0.01 * xv
+        if k == 122:
+            ym = 0.05 * hw
+            ys = math.sqrt(hw * hw - ym * ym)
+            poly = [
+                (-hw, -hw),
+                (-ys, -hw),
+                (hw, -hw),
+                (ym, 0.0),
+                (hw, hw),
+                (ys, hw),
+                (-hw, hw),
+                (-ym, 0.0),
+            ]
+        else:
+            poly = [
+                (-hw, -hw),
+                (0.0, -hw),
+                (hw, -hw),
+                (hw, 0.0),
+                (hw, hw),
+                (0.0, hw),
+                (-hw, hw),
+                (-hw, 0.0),
+            ]
+        secs.append((xv, poly))
+
+    bv, bf = _loft_sections_x(secs)
+    poses: List[Tuple[np.ndarray, np.ndarray]] = [
+        (np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)),
+    ]
+    for seed in (101, 202, 303, 404, 505):
+        rng = np.random.default_rng(seed + 1000)
+        poses.append((_se3_rot_matrix(seed), rng.uniform(-1000.0, 1000.0, size=3)))
+
+    for rot, trans in poses:
+        bv_t = bv @ rot.T + trans[None, :]
+        p0_t = trans
+        p1_t = rot @ np.array([12.0, 0.0, 0.0], dtype=np.float64) + trans
+        occ_t = rot @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        res = evaluate_bridge_connector_and_pontic_qc(
+            bv_t,
+            bf,
+            span_start_lps=p0_t,
+            span_end_lps=p1_t,
+            occlusal_axis_lps=occ_t,
+            min_connector_area_mm2=12.0,
+            min_section_modulus_mm3=8.0,
+            min_occluso_gingival_height_mm=3.5,
+            n_stations=21,
+            bridge_id="IMP-46",
+        )
+        assert res.min_area_mm2 == pytest.approx(8.6066, abs=1e-3)
+        assert res.min_section_modulus_mm3 == pytest.approx(2.9112, abs=1e-3)
+        assert res.connector_area_ok is False
+        assert res.section_modulus_ok is False
+        assert res.overall_status == "FAIL"
+
+        summ = bridge_and_tibase_biomechanics_summary(bridge_qc=res)
+        assert summ["overall_status"] == "FAIL"
+        assert summ["bridge"]["min_area_mm2"] == pytest.approx(8.6066, abs=1e-3)
+        assert summ["bridge"]["min_section_modulus_mm3"] == pytest.approx(2.9112, abs=1e-3)
+
+
+def test_r3_p1_1r_dense_600_ring_between_ring_twisted_bay_and_smooth_arch() -> None:
+    """Exact Green's-theorem sweep also catches a single between-ring twisted bay on a 600-ring bridge."""
+    n_rings = 600
+    xs = np.linspace(0.0, 12.0, n_rings, dtype=np.float64)
+    base_sq = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)]
+    secs: List[Tuple[float, List[Tuple[float, float]]]] = []
+    for k, xv in enumerate(xs.tolist()):
+        th = math.radians(75.0) if k >= 211 else 0.0
+        c, s = math.cos(th), math.sin(th)
+        poly = [(y * c - z * s, y * s + z * c) for y, z in base_sq]
+        secs.append((xv, poly))
+    bv, bf = _loft_sections_x(secs)
+    res = evaluate_bridge_connector_and_pontic_qc(
+        bv,
+        bf,
+        span_start_lps=(0.0, 0.0, 0.0),
+        span_end_lps=(12.0, 0.0, 0.0),
+        occlusal_axis_lps=(0.0, 1.0, 0.0),
+        min_connector_area_mm2=14.0,
+        min_section_modulus_mm3=9.0,
+        min_occluso_gingival_height_mm=3.5,
+        n_stations=21,
+    )
+    assert res.min_area_mm2 < 12.0
+    assert res.overall_status == "FAIL"
+
+
+@pytest.mark.parametrize(
+    ("bad_id", "secret_tokens"),
+    [
+        ("HUmean500", ("HUmean500", "500")),
+        ("HUmin100", ("HUmin100", "100")),
+        ("HUmax900", ("HUmax900", "900")),
+        ("HUscore4", ("HUscore4",)),
+        ("GVmean400", ("GVmean400", "400")),
+        ("HUraw", ("HUraw",)),
+        ("GVraw", ("GVraw",)),
+        ("HUstd50", ("HUstd50",)),
+        ("HUmedian500", ("HUmedian500",)),
+        ("HUavg450", ("HUavg450",)),
+        ("meanHU", ("meanHU",)),
+        ("maxGV", ("maxGV",)),
+        ("00100010", ("00100010",)),
+        ("00401001", ("00401001",)),
+        ("00380010", ("00380010",)),
+        ("00080050", ("00080050",)),
+        ("SITE_00100010", ("00100010",)),
+        ("TAG-00401001", ("00401001",)),
+        ("0010_0020", ("0010_0020",)),
+    ],
+)
+def test_r3_p2_1r_sibling_f06_and_8hex_dicom_tags_rejected_zero_echo_all_7_entries(
+    bad_id: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    """AUDIT-V2103R P2-1R: Compact HU/GV stats & 8-hex DICOM PS3.15 tags rejected with 0 echo across all 7 entry points."""
+    bv, bf = _box_mesh((0.0, -2.0, -2.0), (12.0, 2.0, 2.0))
+    cv, cf = _box_mesh((-4.0, -4.0, 0.0), (4.0, 4.0, 8.0))
+    b_clean = evaluate_bridge_connector_and_pontic_qc(
+        bv, bf, span_start_lps=(0, 0, 0), span_end_lps=(12, 0, 0), occlusal_axis_lps=(0, 1, 0),
+        min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+        bridge_id="IMP-46",
+    )
+    c_clean = verify_tibase_axial_seating_and_chimney_clearance(
+        cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+        chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=1.0, min_occlusal_cap_mm=1.5,
+        crown_id="IMP-46",
+    )
+    g_clean = estimate_particulate_graft_volume_and_mass(
+        cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id="IMP-46",
+    )
+
+    with pytest.raises(BridgeError) as eb:
+        evaluate_bridge_connector_and_pontic_qc(
+            bv, bf, span_start_lps=(0, 0, 0), span_end_lps=(12, 0, 0), occlusal_axis_lps=(0, 1, 0),
+            min_connector_area_mm2=10.0, min_section_modulus_mm3=8.0, min_occluso_gingival_height_mm=3.0,
+            bridge_id=bad_id,
+        )
+    with pytest.raises(CrownTiBaseError) as ec:
+        verify_tibase_axial_seating_and_chimney_clearance(
+            cv, cf, tibase_platform_lps=(0, 0, 0), tibase_axis_lps=(0, 0, 1),
+            chimney_radius_mm=2.0, chimney_height_mm=5.0, min_radial_wall_mm=1.0, min_occlusal_cap_mm=1.5,
+            crown_id=bad_id,
+        )
+    b_mut = replace(b_clean)
+    object.__setattr__(b_mut, "bridge_id", bad_id)
+    with pytest.raises((ValueError, BridgeError)) as esb:
+        bridge_and_tibase_biomechanics_summary(bridge_qc=b_mut)
+
+    c_mut = replace(c_clean)
+    object.__setattr__(c_mut, "crown_id", bad_id)
+    with pytest.raises((ValueError, CrownTiBaseError)) as esc:
+        bridge_and_tibase_biomechanics_summary(tibase_qc=c_mut)
+
+    with pytest.raises(GraftRegionError) as eg:
+        estimate_particulate_graft_volume_and_mass(
+            cv, cf, bulk_packing_fraction=0.65, overfill_factor=1.15, vial_unit_cc=0.5, defect_id=bad_id,
+        )
+    with pytest.raises(SinusAugmentationQCError) as ess:
+        sinus_augmentation_qc_summary(g_clean, site_id=bad_id)
+
+    g_mut = replace(g_clean)
+    object.__setattr__(g_mut, "defect_id", bad_id)
+    with pytest.raises(SinusAugmentationQCError) as esg:
+        sinus_augmentation_qc_summary(g_mut, site_id="IMP-46")
+
+    for exc_info in (eb, ec, esb, esc, eg, ess, esg):
+        msg = str(exc_info.value)
+        rep = repr(exc_info.value)
+        for tok in secret_tokens:
+            assert tok not in msg and tok not in rep
+
+

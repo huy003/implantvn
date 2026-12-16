@@ -567,10 +567,17 @@ _V291_PHI_DATE_RE = re.compile(
     r"|(?:0?[1-9]|[12]\d|3[01])[-_./\s](?:0?[1-9]|1[0-2])[-_./\s](?:19|20)\d{2})(?!\d)",
     re.ASCII,
 )
+_V291_DICOM_TAG_RE = re.compile(
+    r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
+    re.IGNORECASE | re.ASCII,
+)
 _V291_F06_COMPACT_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
-    r"density\d+|grayval|greyval|huvalue|gvvalue|huval|gvval|"
-    r"(?:hu|gv)\d+|\d+(?:hu|gv)(?![a-z]))",
+    r"density[0-9]+|"
+    r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+    r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+    r"(?:value|val|mean|min|max|std|median|avg|score|raw)(?:hu|gv)[0-9]*|"
+    r"(?:hu|gv)[0-9]+|[0-9]+(?:hu|gv)(?![a-z]))",
     re.ASCII,
 )
 _V291_F06_FOLDED_RE = re.compile(
@@ -597,6 +604,8 @@ def _v291_phi_kind(text: str) -> Optional[str]:
     ascii_folded = _v291_fold_ascii(text)
     compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
     if _V291_PHI_COMPACT_RE.search(compact):
+        return "patient_marker"
+    if _V291_DICOM_TAG_RE.search(ascii_folded):
         return "patient_marker"
     if _V291_PHI_DATE_RE.search(ascii_folded):
         return "birth_date"
@@ -1211,131 +1220,324 @@ def _v291_extract_x_edges(
     return x0, x1, y0, sy, z0, sz
 
 
+def _v291_extract_x_slabs(
+    local_b: np.ndarray,
+    bf_conn: np.ndarray,
+    span_len: float,
+) -> Tuple[
+    np.ndarray, np.ndarray,
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+]:
+    """Decompose triangles of bf_conn into affine cross-section slabs (P(x)->Q(x)) on (x_lo, x_hi].
+
+    Each slab stores pre-centered (u=z-u_ref, v=y-v_ref) edge parameterizations matching the exact
+    right-handed orientation of _v291_slice_bridge_plane, enabling O(F log F) additive Green's-theorem
+    cross-section Area A(x), second moment I_occ(x), section modulus Z_occ(x), and bounding-box sweep.
+    """
+    conn_verts = np.unique(bf_conn.ravel())
+    u_ref = float(np.mean(local_b[conn_verts, 2]))
+    v_ref = float(np.mean(local_b[conn_verts, 1]))
+    xs = local_b[:, 0]
+    us = local_b[:, 2] - u_ref
+    vs = local_b[:, 1] - v_ref
+
+    x_tri = xs[bf_conn]
+    order = np.argsort(x_tri, axis=1, kind="mergesort")
+    rows = np.arange(bf_conn.shape[0], dtype=np.int64)
+    ia = order[:, 0]
+    ib = order[:, 1]
+    ic = order[:, 2]
+    is_even = ib == ((ia + 1) % 3)
+
+    va = bf_conn[rows, ia]
+    vb = bf_conn[rows, ib]
+    vc = bf_conn[rows, ic]
+    xa = xs[va]
+    xb = xs[vb]
+    xc = xs[vc]
+
+    tol_x = 1e-12 * span_len
+    m1 = (xb - xa > tol_x) & (xb > 0.0) & (xa < span_len)
+    m2 = (xc - xb > tol_x) & (xc > 0.0) & (xb < span_len)
+
+    p0_1 = va[m1]
+    p1_1 = np.where(is_even[m1], vb[m1], vc[m1])
+    q0_1 = va[m1]
+    q1_1 = np.where(is_even[m1], vc[m1], vb[m1])
+
+    p0_2 = np.where(is_even[m2], vb[m2], va[m2])
+    p1_2 = vc[m2]
+    q0_2 = np.where(is_even[m2], va[m2], vb[m2])
+    q1_2 = vc[m2]
+
+    s_xlo = np.concatenate((xa[m1], xb[m2]))
+    s_xhi = np.concatenate((xb[m1], xc[m2]))
+    p0 = np.concatenate((p0_1, p0_2))
+    p1 = np.concatenate((p1_1, p1_2))
+    q0 = np.concatenate((q0_1, q0_2))
+    q1 = np.concatenate((q1_1, q1_2))
+
+    xp0 = xs[p0]
+    dxp = xs[p1] - xp0
+    up0 = us[p0]
+    vp0 = vs[p0]
+    sup = (us[p1] - up0) / dxp
+    svp = (vs[p1] - vp0) / dxp
+
+    xq0 = xs[q0]
+    dxq = xs[q1] - xq0
+    uq0 = us[q0]
+    vq0 = vs[q0]
+    suq = (us[q1] - uq0) / dxq
+    svq = (vs[q1] - vq0) / dxq
+
+    return s_xlo, s_xhi, xp0, up0, vp0, sup, svp, xq0, uq0, vq0, suq, svq
+
+
 def _v291_select_critical_vertex_planes(
     uniq_vx: List[float],
-    edge_data: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    cluster_hi: List[float],
+    local_b: np.ndarray,
+    bf_conn: np.ndarray,
     span_len: float,
     req_area: float,
+    req_modulus: float,
     req_height: float,
 ) -> Tuple[List[float], bool]:
-    """Exact O(E log E) active-edge Y/Z envelope sweep across ALL unique interior vertex planes.
+    """Exact O(F log F) additive Green's-theorem cross-section sweep across ALL interior vertex planes.
 
-    Never blindly index-subsamples: retains every local envelope minimum, slope/gradient kink,
-    global top-64 narrowest planes, and 64 spatial x-anchors. Rejects any empty air-gap interval
-    immediately and reports budget_exceeded=True if >512 distinct critical planes exist.
+    Evaluates exact cross-section Area A(x), centroidal second moment I_occ(x), elastic section
+    modulus Z_occ(x), height h(x), width w(x), and variance r2(x) at left/right one-sided limits
+    of every vertex-plane cluster and at every inter-ring bay midpoint (catching constant-bbox &
+    constant-r2 concave pinches, step discontinuities, and mid-bay twisted hyperboloid waists).
+    Rejects empty air-gap intervals immediately and fails closed if >512 critical planes exist.
     """
     m_pts = len(uniq_vx)
     if m_pts <= 256:
         return list(uniq_vx), False
 
-    x0, x1, y0, sy, z0, sz = edge_data
-    n_e = int(x0.shape[0])
-    if n_e < 3:
-        raise BridgeError("Insufficient span-crossing edges along bridge connector")
+    (
+        s_xlo, s_xhi,
+        xp0, up0, vp0, sup, svp,
+        xq0, uq0, vq0, suq, svq,
+    ) = _v291_extract_x_slabs(local_b, bf_conn, span_len)
+    n_s = int(s_xlo.shape[0])
+    if n_s < 3:
+        raise BridgeError("Insufficient span-crossing triangles along bridge connector")
 
-    enter_order = np.argsort(x0, kind="mergesort").tolist()
-    exit_order = np.argsort(x1, kind="mergesort").tolist()
-    x0_l = x0.tolist()
-    x1_l = x1.tolist()
-    y0_l = y0.tolist()
-    sy_l = sy.tolist()
-    z0_l = z0.tolist()
-    sz_l = sz.tolist()
+    enter_order = np.argsort(s_xlo, kind="mergesort").tolist()
+    exit_order = np.argsort(s_xhi, kind="mergesort").tolist()
+    xlo_l = s_xlo.tolist()
+    xhi_l = s_xhi.tolist()
+    slabs_l = list(
+        zip(
+            xp0.tolist(), up0.tolist(), vp0.tolist(), sup.tolist(), svp.tolist(),
+            xq0.tolist(), uq0.tolist(), vq0.tolist(), suq.tolist(), svq.tolist(),
+        )
+    )
 
-    eps_e = 1e-11 * span_len
-    active: Dict[int, Tuple[float, float, float, float, float]] = {}
+    active: Dict[int, Tuple[float, float, float, float, float, float, float, float, float, float]] = {}
     p_en = 0
     p_ex = 0
     work_ops = 0
-    work_limit = 4_000_000
+    work_limit = 8_000_000
 
-    h_env = np.empty(m_pts, dtype=np.float64)
-    w_env = np.empty(m_pts, dtype=np.float64)
-    a_env = np.empty(m_pts, dtype=np.float64)
-    r2_env = np.empty(m_pts, dtype=np.float64)
-
-    prev_x = 0.0
-    for k, xk in enumerate(uniq_vx):
-        # Verify mid-interval connectivity before advancing past prev_x -> xk.
-        x_mid = 0.5 * (prev_x + xk)
-        while p_en < n_e and x0_l[enter_order[p_en]] <= x_mid - eps_e:
-            eid = enter_order[p_en]
-            active[eid] = (x0_l[eid], y0_l[eid], sy_l[eid], z0_l[eid], sz_l[eid])
+    def _eval_at(x_eval: float) -> Tuple[float, float, float, float, float, float]:
+        nonlocal p_en, p_ex, work_ops
+        while p_en < n_s and xlo_l[enter_order[p_en]] < x_eval:
+            sid = enter_order[p_en]
+            if xhi_l[sid] > x_eval:
+                active[sid] = slabs_l[sid]
             p_en += 1
-        while p_ex < n_e and x1_l[exit_order[p_ex]] <= x_mid + eps_e:
-            active.pop(exit_order[p_ex], None)
-            p_ex += 1
-        if len(active) < 3:
-            raise BridgeError("Empty cross-section gap detected during bridge envelope sweep")
-
-        # Advance active set to xk (include edges touching xk).
-        while p_en < n_e and x0_l[enter_order[p_en]] <= xk + eps_e:
-            eid = enter_order[p_en]
-            active[eid] = (x0_l[eid], y0_l[eid], sy_l[eid], z0_l[eid], sz_l[eid])
-            p_en += 1
-        while p_ex < n_e and x1_l[exit_order[p_ex]] < xk - eps_e:
+        while p_ex < n_s and xhi_l[exit_order[p_ex]] <= x_eval:
             active.pop(exit_order[p_ex], None)
             p_ex += 1
         n_act = len(active)
         if n_act < 3:
-            raise BridgeError("Empty cross-section at bridge vertex plane")
-
+            raise BridgeError("Empty cross-section gap detected during bridge exact area sweep")
         work_ops += n_act
         if work_ops > work_limit:
-            raise BridgeError("Bridge mesh exceeds exact active-edge envelope sweep budget")
+            raise BridgeError("Bridge mesh exceeds exact cross-section sweep budget")
 
-        y_min = math.inf
-        y_max = -math.inf
-        z_min = math.inf
-        z_max = -math.inf
-        sum_y = 0.0
-        sum_z = 0.0
-        sum_y2 = 0.0
-        sum_z2 = 0.0
-        for ex0, ey0, esy, ez0, esz in active.values():
-            dx_v = xk - ex0
-            yv = ey0 + esy * dx_v
-            zv = ez0 + esz * dx_v
-            if yv < y_min:
-                y_min = yv
-            if yv > y_max:
-                y_max = yv
-            if zv < z_min:
-                z_min = zv
-            if zv > z_max:
-                z_max = zv
-            sum_y += yv
-            sum_z += zv
-            sum_y2 += yv * yv
-            sum_z2 += zv * zv
-        hk = max(0.0, y_max - y_min)
-        wk = max(0.0, z_max - z_min)
+        u_min = math.inf
+        u_max = -math.inf
+        v_min = math.inf
+        v_max = -math.inf
+        sum_2a = 0.0
+        sum_6mv = 0.0
+        sum_12iv0 = 0.0
+        sum_u = 0.0
+        sum_v = 0.0
+        sum_u2 = 0.0
+        sum_v2 = 0.0
+
+        for sxp0, sup0, svp0, ssup, ssvp, sxq0, suq0, svq0, ssuq, ssvq in active.values():
+            dxp_v = x_eval - sxp0
+            up_v = sup0 + ssup * dxp_v
+            vp_v = svp0 + ssvp * dxp_v
+            dxq_v = x_eval - sxq0
+            uq_v = suq0 + ssuq * dxq_v
+            vq_v = svq0 + ssvq * dxq_v
+
+            if up_v < u_min:
+                u_min = up_v
+            if up_v > u_max:
+                u_max = up_v
+            if uq_v < u_min:
+                u_min = uq_v
+            if uq_v > u_max:
+                u_max = uq_v
+            if vp_v < v_min:
+                v_min = vp_v
+            if vp_v > v_max:
+                v_max = vp_v
+            if vq_v < v_min:
+                v_min = vq_v
+            if vq_v > v_max:
+                v_max = vq_v
+
+            cross_v = up_v * vq_v - uq_v * vp_v
+            sum_2a += cross_v
+            sum_6mv += (vp_v + vq_v) * cross_v
+            sum_12iv0 += (vp_v * vp_v + vp_v * vq_v + vq_v * vq_v) * cross_v
+            sum_u += up_v
+            sum_v += vp_v
+            sum_u2 += up_v * up_v
+            sum_v2 += vp_v * vp_v
+
+        if not (math.isfinite(sum_2a) and math.isfinite(sum_6mv) and math.isfinite(sum_12iv0)):
+            raise BridgeError("Non-finite cross-section moment during bridge sweep")
+
+        area_v = 0.5 * sum_2a
+        h_v = max(0.0, v_max - v_min)
+        w_v = max(0.0, u_max - u_min)
+        if area_v > 1e-12:
+            vc = (sum_6mv / 6.0) / area_v
+            i_v = max(0.0, (sum_12iv0 / 12.0) - area_v * vc * vc)
+            y_ext = max(abs(v_max - vc), abs(v_min - vc))
+            z_v = (i_v / y_ext) if y_ext > 1e-12 else 0.0
+        else:
+            area_v = max(0.0, area_v)
+            i_v = 0.0
+            z_v = 0.0
+
         inv_n = 1.0 / float(n_act)
-        mean_y = sum_y * inv_n
-        mean_z = sum_z * inv_n
-        var_yz = max(0.0, (sum_y2 * inv_n - mean_y * mean_y) + (sum_z2 * inv_n - mean_z * mean_z))
-        h_env[k] = hk
-        w_env[k] = wk
-        a_env[k] = hk * wk
-        r2_env[k] = var_yz
-        prev_x = xk
+        mean_u = sum_u * inv_n
+        mean_v = sum_v * inv_n
+        r2_v = max(0.0, (sum_u2 * inv_n - mean_u * mean_u) + (sum_v2 * inv_n - mean_v * mean_v))
+        return area_v, i_v, z_v, h_v, w_v, r2_v
 
-    # Check final trailing interval (uniq_vx[-1], span_len).
-    x_mid_end = 0.5 * (prev_x + span_len)
-    while p_en < n_e and x0_l[enter_order[p_en]] <= x_mid_end - eps_e:
-        eid = enter_order[p_en]
-        active[eid] = (x0_l[eid], y0_l[eid], sy_l[eid], z0_l[eid], sz_l[eid])
-        p_en += 1
-    while p_ex < n_e and x1_l[exit_order[p_ex]] <= x_mid_end + eps_e:
-        active.pop(exit_order[p_ex], None)
-        p_ex += 1
-    if len(active) < 3:
-        raise BridgeError("Empty cross-section gap near distal bridge endpoint")
-
+    a_exact = np.empty(m_pts, dtype=np.float64)
+    i_exact = np.empty(m_pts, dtype=np.float64)
+    z_exact = np.empty(m_pts, dtype=np.float64)
+    h_env = np.empty(m_pts, dtype=np.float64)
+    w_env = np.empty(m_pts, dtype=np.float64)
+    r2_env = np.empty(m_pts, dtype=np.float64)
     crit: set = {0, m_pts - 1}
-    # 1. All local minima AND genuine sharp slope kinks of h_env, w_env, a_env, and variance r2_env
-    #    (r2_env catches concave/I-beam mid-edge pinches even when outer bbox stays constant!).
-    for arr in (h_env, w_env, a_env, r2_env):
+
+    def _bay_has_dip(
+        m_a: Tuple[float, float, float, float, float, float],
+        m_m: Tuple[float, float, float, float, float, float],
+        m_b: Tuple[float, float, float, float, float, float],
+    ) -> bool:
+        aa, _, za, ha, _, _ = m_a
+        am, _, zm, hm, _, _ = m_m
+        ab, _, zb, hb, _, _ = m_b
+        a_end = min(aa, ab)
+        a_qmin = min(a_end, am)
+        a2 = 2.0 * (aa + ab - 2.0 * am)
+        if a2 > 1e-12 * max(1.0, aa, ab):
+            t_s = (3.0 * aa + ab - 4.0 * am) / (2.0 * a2)
+            if 0.0 < t_s < 1.0:
+                a_cand = aa + t_s * (4.0 * am - 3.0 * aa - ab) + t_s * t_s * a2
+                if a_cand < a_qmin:
+                    a_qmin = a_cand
+        if a_qmin < a_end - 1e-7 * max(1.0, aa, ab):
+            return True
+        if zm < min(za, zb) - 1e-7 * max(1.0, za, zb):
+            return True
+        if hm < min(ha, hb) - 1e-7 * max(1.0, ha, hb):
+            return True
+        return False
+
+    gap0 = uniq_vx[0]
+    if gap0 > 4e-12 * span_len:
+        m_prev_r = _eval_at(min(1e-7 * span_len, 0.25 * gap0))
+    else:
+        m_prev_r = _eval_at(0.5 * gap0)
+
+    for k in range(m_pts):
+        prev_hi = 0.0 if k == 0 else cluster_hi[k - 1]
+        lo_k = uniq_vx[k]
+        hi_k = cluster_hi[k]
+        next_lo = span_len if k == m_pts - 1 else uniq_vx[k + 1]
+        gap_l = lo_k - prev_hi
+        gap_r = next_lo - hi_k
+
+        if gap_l > 4e-12 * span_len:
+            d_l = min(1e-7 * span_len, 0.25 * gap_l)
+            m_mid = _eval_at(0.5 * (prev_hi + lo_k))
+            m_l = _eval_at(lo_k - d_l)
+        else:
+            m_mid = _eval_at(0.5 * (prev_hi + lo_k))
+            m_l = m_mid
+
+        if _bay_has_dip(m_prev_r, m_mid, m_l):
+            crit.add(k)
+            if k > 0:
+                crit.add(k - 1)
+
+        if gap_r > 4e-12 * span_len:
+            d_r = min(1e-7 * span_len, 0.25 * gap_r)
+            m_r = _eval_at(hi_k + d_r)
+        else:
+            m_r = _eval_at(0.5 * (hi_k + next_lo))
+
+        al, il, zl, hl, wl, r2l = m_l
+        ar, ir, zr, hr, wr, r2r = m_r
+        a_k = min(al, ar)
+        i_k = min(il, ir)
+        z_k = min(zl, zr)
+        h_k = min(hl, hr)
+        w_k = min(wl, wr)
+        r2_k = min(r2l, r2r)
+
+        a_exact[k] = a_k
+        i_exact[k] = i_k
+        z_exact[k] = z_k
+        h_env[k] = h_k
+        w_env[k] = w_k
+        r2_env[k] = r2_k
+
+        # Retain any step discontinuity across cluster k or degenerate/threshold-violating cross-section.
+        if (
+            abs(ar - al) > 1e-6 * max(1.0, al, ar)
+            or abs(zr - zl) > 1e-6 * max(1.0, zl, zr)
+            or abs(hr - hl) > 1e-6 * max(1.0, hl, hr)
+            or abs(wr - wl) > 1e-6 * max(1.0, wl, wr)
+            or a_k <= 1e-12
+            or a_k < req_area
+            or z_k < req_modulus
+            or h_k < req_height
+        ):
+            crit.add(k)
+
+        m_prev_r = m_r
+
+    # Check final trailing interval (cluster_hi[-1], span_len).
+    gap_end = span_len - cluster_hi[-1]
+    if gap_end > 4e-12 * span_len:
+        d_end = min(1e-7 * span_len, 0.25 * gap_end)
+        m_mid_end = _eval_at(0.5 * (cluster_hi[-1] + span_len))
+        m_l_end = _eval_at(span_len - d_end)
+        if _bay_has_dip(m_prev_r, m_mid_end, m_l_end):
+            crit.add(m_pts - 1)
+    else:
+        _eval_at(0.5 * (cluster_hi[-1] + span_len))
+
+    # 1. All local minima AND genuine sharp slope kinks of exact A, I, Z, h, w, and variance r2.
+    for arr in (a_exact, i_exact, z_exact, h_env, w_env, r2_env):
         for k in range(1, m_pts - 1):
             v_l = float(arr[k - 1])
             v_c = float(arr[k])
@@ -1352,10 +1554,14 @@ def _v291_select_critical_vertex_planes(
                 if abs(sl_r - sl_l) > 0.05 * max(1.0, abs(sl_l), abs(sl_r)):
                     crit.add(k)
 
-    # 2. Global narrowest 64 planes by h_env, w_env, a_env, and r2_env.
-    k_top = min(64, m_pts)
-    for arr in (h_env, w_env, a_env, r2_env):
-        top_idx = np.argpartition(arr, k_top - 1)[:k_top]
+    # 2. Global narrowest planes by exact A, Z, h, w (top-48) and I, r2 (top-32).
+    k_top_primary = min(48, m_pts)
+    for arr in (a_exact, z_exact, h_env, w_env):
+        top_idx = np.argpartition(arr, k_top_primary - 1)[:k_top_primary]
+        crit.update(int(i) for i in top_idx.tolist())
+    k_top_aux = min(32, m_pts)
+    for arr in (i_exact, r2_env):
+        top_idx = np.argpartition(arr, k_top_aux - 1)[:k_top_aux]
         crit.update(int(i) for i in top_idx.tolist())
 
     # 3. 64 spatially uniform x-coordinate anchors (NOT index-uniform!).
@@ -1369,11 +1575,19 @@ def _v291_select_critical_vertex_planes(
     if len(crit) <= 512:
         return [uniq_vx[i] for i in sorted(crit)], False
 
-    # Prioritize the 512 most threatening critical planes; caller fails closed if PASS!
+    # Prioritize the 512 most threatening critical planes by exact structural margin; caller fails closed if PASS!
     r2_med = max(1e-12, float(np.median(r2_env)))
     ranked = sorted(
         crit,
-        key=lambda i: (min(float(h_env[i]) / req_height, float(a_env[i]) / req_area, float(r2_env[i]) / r2_med), i),
+        key=lambda i: (
+            min(
+                float(a_exact[i]) / req_area,
+                float(z_exact[i]) / req_modulus,
+                float(h_env[i]) / req_height,
+                float(r2_env[i]) / r2_med,
+            ),
+            i,
+        ),
     )[:512]
     return [uniq_vx[i] for i in sorted(ranked)], True
 
@@ -2387,13 +2601,17 @@ def evaluate_bridge_connector_and_pontic_qc(
     vx_in = np.sort(local_b[conn_verts, 0])
     vx_in = vx_in[(vx_in > eps_x) & (vx_in < span_len - eps_x)]
     all_uniq_vx: List[float] = []
+    all_cluster_hi: List[float] = []
     for xv in vx_in.tolist():
         if not all_uniq_vx or xv - all_uniq_vx[-1] > 1e-9 * span_len:
             all_uniq_vx.append(float(xv))
+            all_cluster_hi.append(float(xv))
+        else:
+            all_cluster_hi[-1] = float(xv)
 
     edge_data = _v291_extract_x_edges(local_b, bf_conn, span_len)
     uniq_vx, vx_budget_exceeded = _v291_select_critical_vertex_planes(
-        all_uniq_vx, edge_data, span_len, req_area, req_height,
+        all_uniq_vx, all_cluster_hi, local_b, bf_conn, span_len, req_area, req_modulus, req_height,
     )
 
     breakpoints = [0.0, *uniq_vx, span_len]

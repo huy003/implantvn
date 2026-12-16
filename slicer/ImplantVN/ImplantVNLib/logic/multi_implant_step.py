@@ -582,10 +582,17 @@ _SUM_PHI_DATE_RE = re.compile(
     r"|(?:0?[1-9]|[12]\d|3[01])[-_./\s](?:0?[1-9]|1[0-2])[-_./\s](?:19|20)\d{2})(?!\d)",
     re.ASCII,
 )
+_SUM_DICOM_TAG_RE = re.compile(
+    r"(?<![0-9])(?:0008|0010|0012|0018|0020|0028|0032|0038|0040)[,:._\-/\s]{0,2}[0-9a-f]{4}(?![0-9a-f])",
+    re.IGNORECASE | re.ASCII,
+)
 _SUM_F06_COMPACT_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|calibrated|bonedensity|matdoxuong|tytrongxuong|"
-    r"density\d+|grayval|greyval|huvalue|gvvalue|huval|gvval|"
-    r"(?:hu|gv)\d+|\d+(?:hu|gv)(?![a-z]))",
+    r"density[0-9]+|"
+    r"(?:gray|grey)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+    r"(?:hu|gv)(?:value|val|mean|min|max|std|median|avg|score|raw)[0-9]*|"
+    r"(?:value|val|mean|min|max|std|median|avg|score|raw)(?:hu|gv)[0-9]*|"
+    r"(?:hu|gv)[0-9]+|[0-9]+(?:hu|gv)(?![a-z]))",
     re.ASCII,
 )
 _SUM_F06_FOLDED_RE = re.compile(
@@ -612,6 +619,8 @@ def _sum_phi_kind(text: str) -> Optional[str]:
     ascii_folded = _sum_fold_ascii(text)
     compact = re.sub(r"[^A-Za-z0-9]+", "", ascii_folded).lower()
     if _SUM_PHI_COMPACT_RE.search(compact):
+        return "patient_marker"
+    if _SUM_DICOM_TAG_RE.search(ascii_folded):
         return "patient_marker"
     if _SUM_PHI_DATE_RE.search(ascii_folded):
         return "birth_date"
