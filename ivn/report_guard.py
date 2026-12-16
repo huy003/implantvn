@@ -43,6 +43,10 @@ _NUMERIC_CONFUSABLE_MAP: dict[int, int] = {
 }
 
 
+class ReportGuardError(ValueError):
+    """Ngoại lệ miền khi dữ liệu hồ sơ ca chứa số vượt giới hạn biểu diễn số thực hữu hạn (float64)."""
+
+
 def _strip_lm(text: str) -> str:
     return "".join(ch for ch in text if unicodedata.category(ch) != "Lm")
 
@@ -255,7 +259,7 @@ def check_narrative_phi(text: str, case: dict[str, Any] | None = None) -> list[s
                 try:
                     if round(float(raw_digits), 2) in vnd_vals:
                         return " "
-                except ValueError:
+                except (ValueError, OverflowError):
                     pass
                 return m.group(0)
             digit_scan = _VND_AMOUNT_RE.sub(_mask_valid_vnd, digit_scan)
@@ -915,8 +919,37 @@ def _norm(token: str) -> float:
     return sign * float(t.replace(",", "."))
 
 
+def _coerce_case_float(x: object) -> float | None:
+    """Đổi số nguyên/thực trong ``case`` sang ``float`` hữu hạn; ném ``ReportGuardError`` khi tràn float64."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    try:
+        fval = float(x)
+    except OverflowError as exc:
+        raise ReportGuardError(
+            "Dữ liệu hồ sơ ca chứa giá trị số vượt giới hạn biểu diễn số thực hữu hạn (float64)."
+        ) from exc
+    if not math.isfinite(fval):
+        return None
+    return fval
+
+
+def _reject_overflow_case_ints(obj: Any, _depth: int = 0) -> None:
+    if _depth > 64 or obj is None or isinstance(obj, bool):
+        return
+    if isinstance(obj, int):
+        _coerce_case_float(obj)
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _reject_overflow_case_ints(v, _depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _reject_overflow_case_ints(v, _depth + 1)
+
+
 def _is_finite_real(x: object) -> bool:
-    return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x))
+    return _coerce_case_float(x) is not None
 
 
 def _r2(x: float) -> float:
@@ -932,8 +965,9 @@ def allowed_values(case: dict) -> set[float]:
         if isinstance(x, bool) or x is None:
             return
         if isinstance(x, (int, float)):
-            if math.isfinite(float(x)):
-                vals.add(_r2(float(x)))
+            fval = _coerce_case_float(x)
+            if fval is not None:
+                vals.add(_r2(fval))
         elif isinstance(x, dict):
             for v in x.values():
                 walk(v)
@@ -1033,13 +1067,18 @@ def _extract_case_buckets(case: dict[str, Any]) -> dict[str, set[float]]:
     if not isinstance(case, dict):
         return b
 
+    _reject_overflow_case_ints(case)
+
     def _add(bucket: str, value: object) -> None:
-        if _is_finite_real(value):
-            b[bucket].add(_r2(float(value)))  # type: ignore[arg-type]
+        fval = _coerce_case_float(value)
+        if fval is not None:
+            b[bucket].add(_r2(fval))
 
     site_fdi = case.get("site_fdi")
     if not isinstance(site_fdi, bool) and isinstance(site_fdi, int):
-        b["site_fdi"].add(float(site_fdi))
+        f_fdi = _coerce_case_float(site_fdi)
+        if f_fdi is not None:
+            b["site_fdi"].add(f_fdi)
 
     qc = case.get("qc")
     if isinstance(qc, dict):
@@ -1827,6 +1866,83 @@ def _expected_mm_bucket(
     return buckets["all_clinical_mm"]
 
 
+_TRAILING_IMPLANT_DIM_RE = re.compile(
+    r"^(?:"
+    r"[ \t]+in[ \t]+(?P<in_dim>diameter|length)(?![A-Za-zÀ-ỹ0-9_-])"
+    r"|[ \t]*\([ \t]*(?:in[ \t]+)?(?P<paren_dim>diameter|length|đường[ \t]+kính|chiều[ \t]+dài)[ \t]*\)"
+    r"|[ \t]+(?P<bare_dim>diameter|length|đường[ \t]+kính|chiều[ \t]+dài)(?![A-Za-zÀ-ỹ0-9_-])"
+    r"(?![ \t]*(?:[:=]|[+-]?[.,]?\d|\b(?:is|are|was|were|of|to|from|là|của|bằng)\b))"
+    r"|[ \t]+(?P<long_dim>long)(?![A-Za-zÀ-ỹ0-9_-])"
+    r"(?=$|[.,;)\]}>]|[ \t]+(?:and|or|by|x|×|with|but|while|whereas|for|at|in|to)\b)"
+    r")",
+    re.IGNORECASE,
+)
+_TRAILING_DIM_COORD_BRIDGE_RE = re.compile(
+    r"^\s*(?:[,;/x×]|\b(?:and|or|by|with|is|và|với|hoặc|là)\b)"
+    r"(?:\s+(?:and|or|by|with|is|và|với|hoặc|là)\b)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _match_trailing_implant_dim(tail_after_num: str) -> tuple[str, int] | None:
+    """Nhận diện nhãn kích thước implant hậu vị tường minh gắn trực tiếp sau giá trị mm
+    (vd ``'4 mm in diameter'``, ``'10 mm in length'``, ``'4 mm đường kính'``).
+    """
+    tm = _TRAILING_IMPLANT_DIM_RE.match(tail_after_num)
+    if tm is None:
+        return None
+    raw_label = (
+        tm.group("in_dim")
+        or tm.group("paren_dim")
+        or tm.group("bare_dim")
+        or tm.group("long_dim")
+        or ""
+    ).lower()
+    if "diam" in raw_label or "kính" in raw_label:
+        return "implant_diameter_mm", tm.end()
+    return "implant_length_mm", tm.end()
+
+
+def _resolve_mm_bucket_with_trailing(
+    immediate: str,
+    clause_prefix: str,
+    between_prev_and_cur: str,
+    trailing_dim_key: str | None,
+    prev_was_trailing_dim: bool,
+    buckets: dict[str, set[float]],
+) -> tuple[set[float], bool]:
+    """Trả về ``(allowed_mm_bucket, trailing_applied)`` cho số đo mm.
+
+    Khi có nhãn kích thước implant hậu vị tường minh, gắn chặt nhãn đó cho chính giá trị hiện tại
+    nếu ngữ cảnh tiền vị không mâu thuẫn (rỗng, ``implant`` chung, cùng chiều kích thước, nối tiếp trực tiếp
+    sau một kích thước hậu vị hợp lệ, hoặc chiều implant trước đó đã tiêu thụ); ngược lại fail closed.
+    """
+    prefix_bucket = _expected_mm_bucket_or_none(immediate, clause_prefix, buckets)
+    if trailing_dim_key is None:
+        return (prefix_bucket if prefix_bucket is not None else buckets["all_clinical_mm"]), False
+
+    trailing_bucket = buckets[trailing_dim_key]
+    if (
+        prefix_bucket is None
+        or prefix_bucket is buckets["implant_any_mm"]
+        or prefix_bucket is trailing_bucket
+    ):
+        return trailing_bucket, True
+
+    if prev_was_trailing_dim and _TRAILING_DIM_COORD_BRIDGE_RE.fullmatch(between_prev_and_cur) is not None:
+        return trailing_bucket, True
+
+    if prefix_bucket is buckets["implant_diameter_mm"] or prefix_bucket is buckets["implant_length_mm"]:
+        open_scopes, _ = _parse_paren_scope_stack(clause_prefix)
+        tail_sub = _CONSUMED_DEPTH_QUALIFIER_RE.sub(" ", re.split(r"[;:\n]", open_scopes[0])[-1])
+        effective_immediate = tail_sub if not any(ch.isdigit() for ch in tail_sub) else immediate
+        imm_mod, imm_hit = _match_mm_bucket_or_modifier(effective_immediate, buckets)
+        if imm_mod is None and imm_hit is None:
+            return trailing_bucket, True
+
+    return set(), False
+
+
 def _mask_exact_ids_for_numeric_scan(text: str, case: dict[str, Any]) -> str:
     """Che các mã định danh chính xác có trong case để tránh báo nhầm số trong mã."""
     out = unicodedata.normalize("NFC", text)
@@ -1908,8 +2024,12 @@ def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 
             bad.append(full)
             continue
         try:
-            val = _r2(_norm(raw_num))
-        except ValueError:
+            raw_val = _norm(raw_num)
+            if not math.isfinite(raw_val):
+                bad.append(full)
+                continue
+            val = _r2(raw_val)
+        except (ValueError, OverflowError):
             bad.append(full)
             continue
         pl = prefix.lower()
@@ -1937,15 +2057,20 @@ def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 
             bad.append(full)
 
     # B. Kiểm tra mọi token số độc lập (bao gồm dấu +/-, thập phân không có số 0 đầu '.85', và đơn vị)
+    ctx_scan_text = scan_text
     prev_num_end = 0
+    prev_was_trailing_dim = False
     for m in _NUM.finditer(scan_text):
         sign = m.group("sign") or ""
         raw_num = m.group("num")
         raw_unit = m.group("unit")
         full = m.group(0).strip()
         start = m.start()
-        immediate, clause_prefix = _local_prefix(scan_text, start, prev_num_end)
+        immediate, clause_prefix = _local_prefix(ctx_scan_text, start, prev_num_end)
+        between_prev_and_cur = scan_text[prev_num_end:start]
+        had_prev_trailing_dim = prev_was_trailing_dim
         prev_num_end = m.end()
+        prev_was_trailing_dim = False
 
         # Chặn số thập phân >= 3 chữ số sau dấu chấm thập phân (vd '0.0724 cm³' dễ nhầm phân tách hàng nghìn)
         if re.fullmatch(r"0\.\d{3,}", raw_num):
@@ -1994,13 +2119,39 @@ def _check_numbers(text: str, case: dict[str, Any], *, ignore_small_ints: int = 
             continue
 
         try:
-            val = _r2(_norm(sign + raw_num))
-        except ValueError:
+            raw_val = _norm(sign + raw_num)
+            if not math.isfinite(raw_val):
+                bad.append(full)
+                continue
+            val = _r2(raw_val)
+        except (ValueError, OverflowError):
             bad.append(full)
             continue
 
         if unit_kind == "mm":
-            allowed_mm = _expected_mm_bucket(immediate, clause_prefix, buckets)
+            trailing_dim = (
+                _match_trailing_implant_dim(tail_after_num)
+                if m.group("unit") is not None
+                else None
+            )
+            trailing_dim_key = trailing_dim[0] if trailing_dim is not None else None
+            allowed_mm, trailing_applied = _resolve_mm_bucket_with_trailing(
+                immediate,
+                clause_prefix,
+                between_prev_and_cur,
+                trailing_dim_key,
+                had_prev_trailing_dim,
+                buckets,
+            )
+            if trailing_applied and trailing_dim is not None:
+                consumed_end = m.end() + trailing_dim[1]
+                ctx_scan_text = (
+                    ctx_scan_text[: m.end()]
+                    + (" " * trailing_dim[1])
+                    + ctx_scan_text[consumed_end:]
+                )
+                prev_num_end = consumed_end
+                prev_was_trailing_dim = True
             if val not in allowed_mm:
                 bad.append(full)
             continue

@@ -23,6 +23,7 @@ from typing import Any
 
 from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 from ivn.report_guard import (
+    ReportGuardError,
     allowed_values,
     check_narrative_approval_claims,
     check_narrative_phi,
@@ -178,16 +179,23 @@ def _validate_case_or_raise(case_data: object) -> dict[str, Any]:
         validate_case(case_data)
     except SchemaValidationError as exc:
         raise ExplainError(f"case_data không hợp lệ theo schema ImplantVN: {exc}") from exc
+    try:
+        allowed_values(case_data)
+    except (ReportGuardError, OverflowError) as exc:
+        raise ExplainError(
+            "case_data chứa giá trị số vượt giới hạn biểu diễn số thực hữu hạn (float64)"
+        ) from exc
     return case_data
 
 
 def _is_finite_number(value: object) -> bool:
     if isinstance(value, bool):
         return False
-    if isinstance(value, int):
-        return True
-    if isinstance(value, float):
-        return math.isfinite(value)
+    if isinstance(value, (int, float)):
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
     return False
 
 
@@ -222,7 +230,11 @@ def _fmt_vnd(value: object, allowed: set[float]) -> str | None:
     """Định dạng số tiền VND nguyên dương với dấu chấm hàng nghìn (khớp ``report_guard._norm``)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
-    if round(float(value), 2) not in allowed:
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(fval) or round(fval, 2) not in allowed:
         return None
     return f"{value:,}".replace(",", ".") + " VND"
 
@@ -365,7 +377,7 @@ def _extra_numeric_violations(text: str, case_data: dict[str, Any]) -> list[str]
         raw_num = m.group(1).replace(",", ".")
         try:
             val = round(float(raw_num), 2)
-        except ValueError:
+        except (ValueError, OverflowError):
             bad.append(m.group(0).strip())
             continue
         if val not in allowed:
@@ -409,7 +421,7 @@ def _extra_numeric_violations(text: str, case_data: dict[str, Any]) -> list[str]
         raw_neg = m.group(1).replace(",", ".")
         try:
             neg_val = round(float(raw_neg), 2)
-        except ValueError:
+        except (ValueError, OverflowError):
             bad.append(m.group(0).strip())
             continue
         if neg_val < 0.0 and neg_val not in allowed:

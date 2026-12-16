@@ -128,7 +128,7 @@ def _scaled_mean(values: np.ndarray, *, axis: int = 0) -> np.ndarray:
 def _validate_cbct_affine(affine_ijk_to_lps: object) -> np.ndarray:
     try:
         affine = np.asarray(affine_ijk_to_lps, dtype=np.float64)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise BoneQualityError("Ma trận affine CBCT không hợp lệ") from exc
     if affine.shape != (4, 4) or not np.isfinite(affine).all():
         raise BoneQualityError("Ma trận affine CBCT phải là 4×4 hữu hạn")
@@ -227,6 +227,18 @@ def trilinear_sample_gv(
     return values.reshape(orig_shape)
 
 
+def _require_positive_implant_dimension(value: object) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BoneQualityError("Kích thước implant phải hữu hạn và dương") from exc
+    if not math.isfinite(out) or out <= 0.0:
+        raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
+    return out
+
+
 def implant_concentric_gv_profile(
     volume_kji: np.ndarray,
     affine_ijk_to_lps: np.ndarray,
@@ -244,14 +256,15 @@ def implant_concentric_gv_profile(
     Dùng nội suy trilinear chính xác theo ``affine_ijk_to_lps`` (bất biến ``SE(3)``),
     fail closed khi thiếu dữ liệu, ``NaN``/``Inf`` hoặc bất kỳ điểm nào ngoài FOV.
     """
-    frame = np.asarray(implant_to_lps, dtype=np.float64)
+    try:
+        frame = np.asarray(implant_to_lps, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BoneQualityError("Tọa độ implant phải là ma trận 4×4 hữu hạn") from exc
     if frame.shape != (4, 4) or not np.isfinite(frame).all():
         raise BoneQualityError("Tọa độ implant phải là ma trận 4×4 hữu hạn")
     assert_rigid(frame, name="implant_to_lps")
-    for value in (length_mm, diameter_mm):
-        if (isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating))
-                or not np.isfinite(value) or float(value) <= 0.0):
-            raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
+    length = _require_positive_implant_dimension(length_mm)
+    diameter = _require_positive_implant_dimension(diameter_mm)
     if isinstance(n_depths, bool) or not isinstance(n_depths, (int, np.integer)) or int(n_depths) < 2:
         raise BoneQualityError("Số mức độ sâu phải là số nguyên >= 2")
     if isinstance(ring_samples, bool) or not isinstance(ring_samples, (int, np.integer)) or int(ring_samples) < 4:
@@ -259,8 +272,7 @@ def implant_concentric_gv_profile(
 
     n_dep = int(n_depths)
     n_ang = int(ring_samples)
-    length = float(length_mm)
-    radius = float(diameter_mm) / 2.0
+    radius = diameter / 2.0
     r_mid = 0.6 * radius
     r_outer = 1.0 * radius
 
@@ -312,17 +324,18 @@ def implant_gray_profile(
     Four perpendicular offsets at 60% of the radius (DenCT boneQuality.ts).
     Use the same voxel sampler on every ray. Never average a partial ring.
     """
-    frame = np.asarray(implant_to_lps, dtype=float)
+    try:
+        frame = np.asarray(implant_to_lps, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BoneQualityError("Tọa độ implant phải hữu hạn") from exc
     if not np.isfinite(frame).all():
         raise BoneQualityError("Tọa độ implant phải hữu hạn")
     assert_rigid(frame, name="implant_to_lps")
-    for value in (length_mm, diameter_mm):
-        if (isinstance(value, bool) or not isinstance(value, (int, float))
-                or not np.isfinite(value) or value <= 0):
-            raise BoneQualityError("Kích thước implant phải hữu hạn và dương")
-    depths = np.linspace(0.0, length_mm, 11)
+    length = _require_positive_implant_dimension(length_mm)
+    diameter = _require_positive_implant_dimension(diameter_mm)
+    depths = np.linspace(0.0, length, 11)
     u, v, axis, origin = frame[:3].T
-    radius = 0.6 * diameter_mm / 2
+    radius = 0.6 * diameter / 2.0
     starts = (origin, origin + radius * u, origin - radius * u, origin + radius * v, origin - radius * v)
     values = np.asarray([sample_column(p, axis, depths) for p in starts], dtype=float)
     if values.shape != (5, len(depths)) or not np.isfinite(values).all():

@@ -41,7 +41,12 @@ from ivn.bone_quality import (
     implant_gray_profile,
     reject_quantitative_density,
 )
-from ivn.explain import explain_case, render_template_explanation
+from ivn.explain import (
+    ExplainError,
+    build_explanation_prompt,
+    explain_case,
+    render_template_explanation,
+)
 from ivn.geom.dicom_io import inspect_dicom_geometry_and_calibration
 from ivn.report_pdf import (
     SAFE_NARRATIVE_FALLBACK,
@@ -53,6 +58,7 @@ from ivn.report_pdf import (
     generate_report_pdf_from_file,
     render_sections_pdf,
 )
+from ivn.schema_validate import loads_case
 from scripts.check_portability import scan_file
 from tests.test_schema import make_unstarted_case, make_valid_approved_case
 
@@ -1732,6 +1738,143 @@ def test_r5_p2_1r4_technical_name_keys_and_20k_sha256_uuid_zero_fp(tmp_path: Pat
         assert rg.check_narrative_phi(uuid_tok) == []
         assert _phi_value_kind(sha_tok, check_dicom_tags=True) is None
         assert _phi_value_kind(uuid_tok, check_dicom_tags=True) is None
+
+
+# ---------------------------------------------------------------------------
+# AUDIT-V2128R4 (R6) — Trailing implant dimensions (P2-1) & huge-int domain errors (P2-2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The implant is 4 mm in diameter and 10 mm in length.",
+        "Implant diameter is 4 mm and length is 10 mm.",
+        "The implant is 4.0 mm in diameter, 10 mm in length.",
+        "The implant is 10 mm in length and 4 mm in diameter.",
+        "The implant is 4 mm diameter and 10 mm length.",
+        "The implant is 4 mm diameter x 10 mm length.",
+        "The implant is 4 mm (diameter) and 10 mm (length).",
+        "The implant is 10 mm long and 4 mm in diameter.",
+        "4 mm in diameter and 10 mm in length.",
+        "Implant diameter is 4 mm and 10 mm in length.",
+        "Canal clearance is 4.65 mm; the implant is 4 mm in diameter and 10 mm in length.",
+        "Canal clearance is 4.65 mm and the implant is 4 mm in diameter and 10 mm in length.",
+        "Trụ implant 4 mm đường kính và 10 mm chiều dài.",
+    ],
+)
+def test_r6_p2_1_trailing_implant_dimension_labels_accepted_across_all_three_paths(text: str) -> None:
+    case_a = make_valid_approved_case()
+    assert rg.check_text(text, case_a) == []
+    assert _accepted(case_a, text) == (True, True, True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The implant is 10 mm in diameter and 4 mm in length.",
+        "The implant is 4 mm in length and 10 mm in diameter.",
+        "The implant is 4.65 mm in diameter and 10 mm in length.",
+        "The implant is 4 mm in diameter and 4.65 mm in length.",
+        "The implant is 4 mm in diameter and 4 mm in length.",
+        "The implant is 4 mm in diameter and 10 mm in diameter.",
+        "Canal clearance is 4 mm in diameter.",
+        "Canal clearance is 4.65 mm in diameter.",
+        "Canal clearance is 10 mm in length.",
+        "Khoảng cách tới ống thần kinh là 10 mm in length.",
+        "Khoảng cách tới đáy xoang là 10 mm in length.",
+        "Khoảng cách tới ống thần kinh là 4 mm đường kính.",
+        "Implant diameter is 10 mm in length.",
+        "Implant diameter is 4 mm in length.",
+        "Implant length is 4 mm in diameter.",
+        "Ridge width is 4 mm in diameter.",
+        "TRE is 4 mm in diameter.",
+        "Khoảng cách tới ống thần kinh (trụ 4 mm in diameter) là 10 mm.",
+        "Khoảng cách tới ống thần kinh (trụ 4 mm in diameter) là 10 mm in length.",
+        "Implant 4 mm diameter is 10 mm.",
+        "Trụ 4 mm đường kính là 10 mm.",
+    ],
+)
+def test_r6_p2_1_swapped_and_conflicting_trailing_dimensions_remain_blocked(text: str) -> None:
+    case_a = make_valid_approved_case()
+    assert rg.check_text(text, case_a) != []
+    assert _accepted(case_a, text) == (False, False, False)
+
+
+@pytest.mark.parametrize("huge_val", [10**400, 10**309], ids=["10**400", "10**309"])
+def test_r6_p2_2_huge_int_overflow_converted_to_domain_errors(huge_val: int) -> None:
+    raw = make_valid_approved_case()
+    raw["qc"]["registration_tre_mm"] = huge_val
+    case_huge = loads_case(json.dumps(raw, ensure_ascii=False))
+
+    with pytest.raises(rg.ReportGuardError) as exc_rg:
+        rg.guard("TRE 1 mm", case_huge, "fallback")
+    assert isinstance(exc_rg.value, ValueError)
+    assert "1000000000" not in str(exc_rg.value)
+
+    with pytest.raises(rg.ReportGuardError):
+        rg.check_text("TRE 1 mm", case_huge)
+    with pytest.raises(rg.ReportGuardError):
+        rg.allowed_values(case_huge)
+
+    llm_called = False
+
+    def _should_not_run(_prompt: str) -> str:
+        nonlocal llm_called
+        llm_called = True
+        return "TRE 1 mm"
+
+    with pytest.raises(ExplainError) as exc_exp:
+        explain_case(case_huge)
+    assert "1000000000" not in str(exc_exp.value)
+    with pytest.raises(ExplainError):
+        explain_case(case_huge, llm_fn=_should_not_run)
+    assert not llm_called
+    with pytest.raises(ExplainError):
+        render_template_explanation(case_huge)
+    with pytest.raises(ExplainError):
+        build_explanation_prompt(case_huge)
+
+    with pytest.raises(ReportPDFError) as exc_pdf:
+        build_report_sections(case_huge)
+    assert "1000000000" not in str(exc_pdf.value)
+
+    # Also verify non-bucketed LPS field containing huge int raises domain errors cleanly
+    raw_lps = make_valid_approved_case()
+    raw_lps["measurements"][0]["closest_implant_point_lps"] = [huge_val, 0.0, -31.0]
+    case_lps = loads_case(json.dumps(raw_lps, ensure_ascii=False))
+    with pytest.raises(rg.ReportGuardError):
+        rg.guard("Implant diameter is 4 mm.", case_lps, "fallback")
+    with pytest.raises(ExplainError):
+        explain_case(case_lps)
+    with pytest.raises(ReportPDFError):
+        build_report_sections(case_lps)
+
+
+@pytest.mark.parametrize(
+    "bad_length,bad_diameter",
+    [
+        (10**400, 4.0),
+        (10.0, 10**400),
+        (10**309, 4.0),
+        (-(10**400), 4.0),
+        (True, 4.0),
+        (float("inf"), 4.0),
+        (float("nan"), 4.0),
+    ],
+)
+def test_r6_p2_2_bone_quality_huge_and_invalid_dimensions_raise_domain_error(
+    bad_length: Any,
+    bad_diameter: Any,
+) -> None:
+    vol = np.full((12, 12, 12), 100.0, dtype=np.float64)
+    affine = np.eye(4, dtype=np.float64)
+    pose = np.eye(4, dtype=np.float64)
+    pose[:3, 3] = [4.0, 4.0, 4.0]
+    with pytest.raises(BoneQualityError):
+        implant_concentric_gv_profile(vol, affine, pose, bad_length, bad_diameter)
+    with pytest.raises(BoneQualityError):
+        implant_gray_profile(pose, bad_length, bad_diameter, lambda *a: [100.0] * 11)
 
 
 # ---------------------------------------------------------------------------
