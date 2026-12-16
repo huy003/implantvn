@@ -14,6 +14,8 @@ from numbers import Integral, Real
 from pathlib import Path
 
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from .crown import (
@@ -583,3 +585,456 @@ def audit_cervical_join(mesh, rim, strip_faces, contexts, settings):
         raise CrownEvalError("Non-manifold joined crown")
     return JoinAudit(strip_faces, forward, reverse, wall.min_sampled_wall_mm, max(depths),
                      report.euler_characteristic, report.signed_volume)
+
+
+# ---------------------------------------------------------------------------
+# V2-88 (BSP-M7): Deterministic SE(3)-invariant prosthetic contact map
+# ---------------------------------------------------------------------------
+
+_CONTACT_MAP_EPS = 1e-12
+
+
+def _has_bool_nested(obj) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, np.ndarray):
+        if obj.dtype == np.dtype(bool):
+            return True
+        if obj.ndim == 0 and isinstance(obj.item(), (bool, np.bool_)):
+            return True
+        if obj.dtype == object:
+            return any(_has_bool_nested(x) for x in obj.flat)
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_has_bool_nested(x) for x in obj)
+    return False
+
+
+def _clean_zero(value: float) -> float:
+    val = float(value)
+    return 0.0 if val == 0.0 else val
+
+
+def _validate_contact_band(band, name: str) -> tuple[float, float]:
+    if (
+        band is None
+        or isinstance(band, (str, bytes, Mapping, bool, np.bool_))
+        or not isinstance(band, (tuple, list))
+        or len(band) != 2
+        or _has_bool_nested(band)
+    ):
+        raise CrownEvalError(f"{name} must be a (low, high) pair of finite real numbers")
+    low = _clean_zero(_number(band[0], f"{name}[0]"))
+    high = _clean_zero(_number(band[1], f"{name}[1]"))
+    if low > high:
+        raise CrownEvalError(f"{name} must be ordered (low <= high), got ({low!r}, {high!r})")
+    return (low, high)
+
+
+def _signed_volume_shifted(vertices: np.ndarray, faces: np.ndarray) -> float:
+    origin = vertices[int(faces[0, 0])]
+    v0 = vertices[faces[:, 0]] - origin
+    v1 = vertices[faces[:, 1]] - origin
+    v2 = vertices[faces[:, 2]] - origin
+    return float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+
+
+def _validate_contact_map_mesh(mesh, role: str) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Validate a closed outward or open consistently-oriented triangle mesh."""
+    is_tibase = isinstance(mesh, CrownTiBaseResult)
+    if is_tibase:
+        if not mesh.closed or mesh.frame != "CBCT_LPS":
+            raise CrownEvalError(f"{role} Ti-base crown must be closed and in CBCT_LPS")
+        raw_v, raw_f = mesh.vertices_lps, mesh.faces
+    else:
+        if (
+            mesh is None
+            or isinstance(mesh, (str, bytes, Mapping, bool, np.bool_))
+            or not isinstance(mesh, (tuple, list))
+            or len(mesh) != 2
+        ):
+            raise CrownEvalError(f"{role} must be a (vertices, faces) pair")
+        raw_v, raw_f = mesh
+    if _has_bool_nested(raw_v) or _has_bool_nested(raw_f):
+        raise CrownEvalError(f"{role} vertices/faces must not contain boolean values")
+    try:
+        v_arr = np.asarray(raw_v)
+        f_arr = np.asarray(raw_f)
+    except (TypeError, ValueError) as exc:
+        raise CrownEvalError(f"Invalid {role} mesh arrays") from exc
+    if v_arr.dtype == object or v_arr.dtype.kind not in "fiu" or v_arr.ndim != 2 or v_arr.shape[1] != 3 or v_arr.shape[0] < 3:
+        raise CrownEvalError(f"{role} vertices must have finite numeric shape (N>=3, 3)")
+    if f_arr.dtype == object or f_arr.dtype.kind not in "iu" or f_arr.ndim != 2 or f_arr.shape[1] != 3 or f_arr.shape[0] < 1:
+        raise CrownEvalError(f"{role} faces must have integer shape (M>=1, 3)")
+    v = np.ascontiguousarray(v_arr, dtype=np.float64)
+    f = np.ascontiguousarray(f_arr, dtype=np.int64)
+    if not np.all(np.isfinite(v)):
+        raise CrownEvalError(f"{role} vertices must be finite")
+    if int(f.min()) < 0 or int(f.max()) >= len(v):
+        raise CrownEvalError(f"{role} face indices out of range")
+    try:
+        qc = check_mesh(v, f)
+        report = mesh_topology_report(v, f)
+    except (MeshError, TypeError, ValueError) as exc:
+        raise CrownEvalError(f"Invalid {role} surface: {exc}") from exc
+    if not qc["ok"] or report.n_nonmanifold_vertices > 0 or not report.is_oriented:
+        raise CrownEvalError(f"Invalid {role} surface topology or orientation")
+    if report.is_watertight and not is_tibase:
+        if len(f) < 4:
+            raise CrownEvalError(f"{role} closed mesh has fewer than 4 faces")
+        e01 = f[:, [0, 1]]
+        e12 = f[:, [1, 2]]
+        e20 = f[:, [2, 0]]
+        undir = np.sort(np.concatenate((e01, e12, e20), axis=0), axis=1)
+        face_ids = np.tile(np.arange(len(f), dtype=np.int64), 3)
+        if len(v) < (1 << 32):
+            u_keys = (undir[:, 0].astype(np.uint64) << np.uint64(32)) | undir[:, 1].astype(np.uint64)
+            order = np.argsort(u_keys, kind="mergesort")
+        else:
+            order = np.lexsort((undir[:, 1], undir[:, 0]))
+        paired = face_ids[order].reshape(-1, 2)
+        rows = np.concatenate((paired[:, 0], paired[:, 1]))
+        cols = np.concatenate((paired[:, 1], paired[:, 0]))
+        adj = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(len(f), len(f)))
+        n_comp, comp_labels = connected_components(adj, directed=False)
+        comp_vols = []
+        comp_boxes = []
+        for cid in range(n_comp):
+            cf = f[comp_labels == cid]
+            vol = _signed_volume_shifted(v, cf)
+            if not math.isfinite(vol):
+                raise CrownEvalError(f"{role} mesh has non-finite enclosed volume")
+            used = v[np.unique(cf)]
+            comp_vols.append(vol)
+            comp_boxes.append((used.min(axis=0), used.max(axis=0)))
+        if sum(comp_vols) <= 1e-15:
+            raise CrownEvalError(f"{role} closed mesh must have outward normals (positive volume)")
+        for idx, vol in enumerate(comp_vols):
+            if vol <= 1e-15:
+                lo_i, hi_i = comp_boxes[idx]
+                enclosed_in_pos = any(
+                    comp_vols[j] > 1e-15
+                    and np.all(comp_boxes[j][0] <= lo_i + 1e-9)
+                    and np.all(hi_i <= comp_boxes[j][1] + 1e-9)
+                    for j in range(n_comp)
+                    if j != idx
+                )
+                if not enclosed_in_pos:
+                    raise CrownEvalError(f"{role} closed mesh component has inward normals")
+    return v, f, bool(report.is_watertight)
+
+
+def _angle_weighted_pseudonormals(
+    accel: _MeshQueryAccel,
+) -> tuple[np.ndarray, dict[tuple[int, int], np.ndarray], np.ndarray]:
+    """Compute Baerentzen-Aanaes (2005) angle-weighted vertex/edge/face pseudonormals."""
+    n_verts = len(accel.vertices)
+    faces = accel.faces
+    n_f = accel.unit_normals
+
+    v_norm = np.zeros((n_verts, 3), dtype=np.float64)
+    v0, v1, v2 = accel.v0, accel.v1, accel.v2
+    for corner, (pa, pb, pc) in enumerate(((v0, v1, v2), (v1, v2, v0), (v2, v0, v1))):
+        e1 = pb - pa
+        e2 = pc - pa
+        cross_norm = np.linalg.norm(np.cross(e1, e2), axis=1)
+        dot_val = np.einsum("ij,ij->i", e1, e2)
+        angles = np.arctan2(cross_norm, dot_val)
+        np.add.at(v_norm, faces[:, corner], angles[:, None] * n_f)
+    v_len = np.linalg.norm(v_norm, axis=1)
+    safe_v = np.where(v_len > 1e-15, v_len, 1.0)
+    v_norm = v_norm / safe_v[:, None]
+
+    edge_accum: dict[tuple[int, int], np.ndarray] = {}
+    for col_a, col_b in ((0, 1), (1, 2), (2, 0)):
+        ia_arr = faces[:, col_a]
+        ib_arr = faces[:, col_b]
+        for fi in range(len(faces)):
+            a = int(ia_arr[fi])
+            b = int(ib_arr[fi])
+            key = (a, b) if a < b else (b, a)
+            prev = edge_accum.get(key)
+            if prev is None:
+                edge_accum[key] = n_f[fi].copy()
+            else:
+                prev += n_f[fi]
+    edge_norm: dict[tuple[int, int], np.ndarray] = {}
+    for key, vec in edge_accum.items():
+        ln = float(np.linalg.norm(vec))
+        edge_norm[key] = (vec / ln) if ln > 1e-15 else vec
+    return n_f, edge_norm, v_norm
+
+
+def _open_surface_signed_distances(
+    accel: _MeshQueryAccel, points: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact unsigned point-to-triangle distance + Baerentzen-Aanaes pseudonormal sign."""
+    dist, closest, tri_ids = accel.closest_points_with_tri(points)
+    n_pts = len(points)
+    if n_pts == 0:
+        return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.float64)
+
+    n_f, edge_norm, v_norm = _angle_weighted_pseudonormals(accel)
+    faces = accel.faces[tri_ids]
+    v0 = accel.v0[tri_ids]
+    v1 = accel.v1[tri_ids]
+    v2 = accel.v2[tri_ids]
+    n2 = accel.n2[tri_ids]
+    area2 = np.einsum("ij,ij->i", n2, n2)
+    safe_a2 = np.where(area2 > 1e-30, area2, 1.0)
+
+    w0 = np.einsum("ij,ij->i", np.cross(v1 - closest, v2 - closest), n2) / safe_a2
+    w1 = np.einsum("ij,ij->i", np.cross(closest - v0, v2 - v0), n2) / safe_a2
+    w2 = np.einsum("ij,ij->i", np.cross(v1 - v0, closest - v0), n2) / safe_a2
+
+    eps = 1e-7
+    pseudo = np.empty((n_pts, 3), dtype=np.float64)
+    for k in range(n_pts):
+        z0 = w0[k] <= eps
+        z1 = w1[k] <= eps
+        z2 = w2[k] <= eps
+        i0, i1, i2 = int(faces[k, 0]), int(faces[k, 1]), int(faces[k, 2])
+        if z1 and z2:
+            vec = v_norm[i0]
+        elif z0 and z2:
+            vec = v_norm[i1]
+        elif z0 and z1:
+            vec = v_norm[i2]
+        elif z2:
+            key = (i0, i1) if i0 < i1 else (i1, i0)
+            vec = edge_norm.get(key, n_f[tri_ids[k]])
+        elif z0:
+            key = (i1, i2) if i1 < i2 else (i2, i1)
+            vec = edge_norm.get(key, n_f[tri_ids[k]])
+        elif z1:
+            key = (i2, i0) if i2 < i0 else (i0, i2)
+            vec = edge_norm.get(key, n_f[tri_ids[k]])
+        else:
+            vec = n_f[tri_ids[k]]
+        if float(np.linalg.norm(vec)) <= 1e-15:
+            vec = n_f[tri_ids[k]]
+        pseudo[k] = vec
+
+    delta = points - closest
+    dot_val = np.einsum("ij,ij->i", delta, pseudo)
+    unsigned_d = np.where(dist <= _ZERO_DIST_EPS, 0.0, dist)
+    inside = (unsigned_d > 0.0) & (dot_val < -_CONTACT_MAP_EPS * unsigned_d)
+    signed_d = np.where(inside, -unsigned_d, unsigned_d)
+    return signed_d, unsigned_d
+
+
+def _triangle_cdf_lt(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, threshold: float) -> float:
+    """Exact area of piecewise-linear scalar field on mesh strictly below ``threshold``."""
+    tri_vals = np.sort(values[faces], axis=1)
+    a = tri_vals[:, 0]
+    b = tri_vals[:, 1]
+    c = tri_vals[:, 2]
+    frac = np.zeros(len(faces), dtype=np.float64)
+
+    full = (threshold >= c) & (threshold > a)
+    frac[full] = 1.0
+
+    low = (threshold > a) & (threshold <= b) & (~full)
+    if np.any(low):
+        denom = (b[low] - a[low]) * (c[low] - a[low])
+        frac[low] = ((threshold - a[low]) ** 2) / denom
+
+    high = (threshold > b) & (threshold < c)
+    if np.any(high):
+        denom = (c[high] - a[high]) * (c[high] - b[high])
+        frac[high] = 1.0 - ((c[high] - threshold) ** 2) / denom
+
+    return float(np.sum(areas * np.clip(frac, 0.0, 1.0)))
+
+
+def _triangle_cdf_le(faces: np.ndarray, areas: np.ndarray, values: np.ndarray, threshold: float) -> float:
+    """Exact area of piecewise-linear scalar field on mesh ``<= threshold``."""
+    tri_vals = np.sort(values[faces], axis=1)
+    a = tri_vals[:, 0]
+    b = tri_vals[:, 1]
+    c = tri_vals[:, 2]
+    frac = np.zeros(len(faces), dtype=np.float64)
+
+    full = threshold >= c
+    frac[full] = 1.0
+
+    low = (threshold >= a) & (threshold < b)
+    if np.any(low):
+        denom = (b[low] - a[low]) * (c[low] - a[low])
+        frac[low] = ((threshold - a[low]) ** 2) / denom
+
+    high = (threshold >= b) & (threshold < c)
+    if np.any(high):
+        denom = (c[high] - a[high]) * (c[high] - b[high])
+        frac[high] = 1.0 - ((c[high] - threshold) ** 2) / denom
+
+    return float(np.sum(areas * np.clip(frac, 0.0, 1.0)))
+
+
+def _measure_context_contact(
+    crown_local: np.ndarray,
+    crown_faces: np.ndarray,
+    crown_areas: np.ndarray,
+    origin: np.ndarray,
+    target_mesh,
+    role: str,
+    band_mm: tuple[float, float],
+    penetration_tol_mm: float,
+) -> tuple[np.ndarray, np.ndarray, float, float, float, str]:
+    target_v, target_f, target_closed = _validate_contact_map_mesh(target_mesh, role)
+    target_local = np.ascontiguousarray(target_v - origin, dtype=np.float64)
+    accel = _MeshQueryAccel(target_local, target_f)
+    if target_closed:
+        signed_d, _, _, _ = accel.signed_distances_with_tri(crown_local)
+        signed_d = np.where(np.abs(signed_d) <= _ZERO_DIST_EPS, 0.0, signed_d)
+        unsigned_d = np.abs(signed_d)
+    else:
+        signed_d, unsigned_d = _open_surface_signed_distances(accel, crown_local)
+    if not (np.all(np.isfinite(signed_d)) and np.all(np.isfinite(unsigned_d))):
+        raise CrownEvalError(f"Non-finite surface distance computed for {role}")
+
+    signed_ro = np.ascontiguousarray(signed_d, dtype=np.float64)
+    unsigned_ro = np.ascontiguousarray(unsigned_d, dtype=np.float64)
+    signed_ro.setflags(write=False)
+    unsigned_ro.setflags(write=False)
+
+    min_clearance = _clean_zero(float(np.min(signed_ro)))
+    pen_area = _clean_zero(max(0.0, _triangle_cdf_lt(crown_faces, crown_areas, signed_ro, -penetration_tol_mm)))
+    lo, hi = band_mm
+    band_area = _clean_zero(
+        max(
+            0.0,
+            _triangle_cdf_le(crown_faces, crown_areas, signed_ro, hi)
+            - _triangle_cdf_lt(crown_faces, crown_areas, signed_ro, lo),
+        )
+    )
+    excess_pen = (min_clearance < -penetration_tol_mm) or (pen_area > 0.0)
+    in_band = (lo <= min_clearance <= hi)
+    ctx_status = "PASS" if (not excess_pen and in_band) else "FAIL"
+    return signed_ro, unsigned_ro, min_clearance, pen_area, band_area, ctx_status
+
+
+@dataclass(frozen=True)
+class ProstheticContactMap:
+    """Deterministic SE(3)-invariant per-vertex occlusal & interproximal contact map in CBCT_LPS (mm)."""
+
+    min_occlusal_clearance_mm: float | None
+    occlusal_penetration_area_mm2: float | None
+    occlusal_contact_area_mm2: float | None
+    min_mesial_clearance_mm: float | None
+    min_distal_clearance_mm: float | None
+    occlusal_signed_distances_mm: np.ndarray | None
+    occlusal_unsigned_distances_mm: np.ndarray | None
+    mesial_signed_distances_mm: np.ndarray | None
+    mesial_unsigned_distances_mm: np.ndarray | None
+    distal_signed_distances_mm: np.ndarray | None
+    distal_unsigned_distances_mm: np.ndarray | None
+    mesial_penetration_area_mm2: float | None
+    mesial_contact_area_mm2: float | None
+    distal_penetration_area_mm2: float | None
+    distal_contact_area_mm2: float | None
+    status: str
+    occlusal_status: str
+    mesial_status: str
+    distal_status: str
+    occlusal_contact_band_mm: tuple[float, float]
+    interproximal_contact_band_mm: tuple[float, float]
+    penetration_tol_mm: float
+    n_crown_vertices: int
+    n_crown_faces: int
+    frame: str = "CBCT_LPS"
+
+
+def compute_prosthetic_contact_map(
+    crown_mesh,
+    *,
+    antagonist_mesh=None,
+    mesial_mesh=None,
+    distal_mesh=None,
+    occlusal_contact_band_mm: tuple[float, float],
+    interproximal_contact_band_mm: tuple[float, float],
+    penetration_tol_mm: float = 0.0,
+) -> ProstheticContactMap:
+    """Compute exact SE(3)-invariant per-vertex point-to-triangle occlusal & proximal contact map.
+
+    Caller must provide ``occlusal_contact_band_mm`` and ``interproximal_contact_band_mm``
+    explicitly (zero hardcoded clinical defaults). Signed distance uses exact generalized
+    winding numbers for closed outward meshes and Baerentzen-Aanaes angle-weighted
+    pseudonormals for open consistently-oriented surfaces (negative = interpenetration,
+    positive = open gap). Penetration and contact areas are integrated analytically over
+    each crown triangle.
+    """
+    occ_band = _validate_contact_band(occlusal_contact_band_mm, "occlusal_contact_band_mm")
+    prox_band = _validate_contact_band(interproximal_contact_band_mm, "interproximal_contact_band_mm")
+    pen_tol = _clean_zero(_number(penetration_tol_mm, "penetration_tol_mm"))
+    if pen_tol < 0.0:
+        raise CrownEvalError(f"penetration_tol_mm must be >= 0, got {pen_tol!r}")
+
+    crown_v, crown_f, _ = _validate_contact_map_mesh(crown_mesh, "crown")
+    # Shift all meshes by the crown vertex mean (SE(3)-equivariant) to eliminate
+    # catastrophic cancellation at large world translations (e.g. ||t|| = 1000 mm).
+    origin = crown_v.mean(axis=0)
+    crown_local = np.ascontiguousarray(crown_v - origin, dtype=np.float64)
+    v0 = crown_local[crown_f[:, 0]]
+    v1 = crown_local[crown_f[:, 1]]
+    v2 = crown_local[crown_f[:, 2]]
+    crown_areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+
+    occ_sd = occ_ud = None
+    min_occ = occ_pen_area = occ_contact_area = None
+    occ_status = "UNKNOWN"
+    if antagonist_mesh is not None:
+        occ_sd, occ_ud, min_occ, occ_pen_area, occ_contact_area, occ_status = _measure_context_contact(
+            crown_local, crown_f, crown_areas, origin, antagonist_mesh, "antagonist", occ_band, pen_tol
+        )
+
+    mes_sd = mes_ud = None
+    min_mes = mes_pen_area = mes_contact_area = None
+    mes_status = "UNKNOWN"
+    if mesial_mesh is not None:
+        mes_sd, mes_ud, min_mes, mes_pen_area, mes_contact_area, mes_status = _measure_context_contact(
+            crown_local, crown_f, crown_areas, origin, mesial_mesh, "mesial", prox_band, pen_tol
+        )
+
+    dis_sd = dis_ud = None
+    min_dis = dis_pen_area = dis_contact_area = None
+    dis_status = "UNKNOWN"
+    if distal_mesh is not None:
+        dis_sd, dis_ud, min_dis, dis_pen_area, dis_contact_area, dis_status = _measure_context_contact(
+            crown_local, crown_f, crown_areas, origin, distal_mesh, "distal", prox_band, pen_tol
+        )
+
+    evaluated = [st for st in (occ_status, mes_status, dis_status) if st != "UNKNOWN"]
+    if not evaluated:
+        overall_status = "UNKNOWN"
+    elif "FAIL" in evaluated:
+        overall_status = "FAIL"
+    else:
+        overall_status = "PASS"
+
+    return ProstheticContactMap(
+        min_occlusal_clearance_mm=min_occ,
+        occlusal_penetration_area_mm2=occ_pen_area,
+        occlusal_contact_area_mm2=occ_contact_area,
+        min_mesial_clearance_mm=min_mes,
+        min_distal_clearance_mm=min_dis,
+        occlusal_signed_distances_mm=occ_sd,
+        occlusal_unsigned_distances_mm=occ_ud,
+        mesial_signed_distances_mm=mes_sd,
+        mesial_unsigned_distances_mm=mes_ud,
+        distal_signed_distances_mm=dis_sd,
+        distal_unsigned_distances_mm=dis_ud,
+        mesial_penetration_area_mm2=mes_pen_area,
+        mesial_contact_area_mm2=mes_contact_area,
+        distal_penetration_area_mm2=dis_pen_area,
+        distal_contact_area_mm2=dis_contact_area,
+        status=overall_status,
+        occlusal_status=occ_status,
+        mesial_status=mes_status,
+        distal_status=dis_status,
+        occlusal_contact_band_mm=occ_band,
+        interproximal_contact_band_mm=prox_band,
+        penetration_tol_mm=pen_tol,
+        n_crown_vertices=int(len(crown_v)),
+        n_crown_faces=int(len(crown_f)),
+    )
