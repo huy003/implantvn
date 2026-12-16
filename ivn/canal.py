@@ -57,15 +57,37 @@ class CanalError(GeometryError, ValueError):
 # ---------------------------------------------------------------------------
 # Kiểm tra đầu vào
 # ---------------------------------------------------------------------------
+def _contains_bool(value: object) -> bool:
+    """Phát hiện bool/np.bool_ kể cả khi lồng trong tuple/list/iterable hỗn hợp số thực."""
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_:
+            return True
+        if value.dtype == object:
+            return any(_contains_bool(x) for x in value.flat)
+        return False
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        return False
+    if isinstance(value, Iterable) and hasattr(value, "__len__"):
+        return any(_contains_bool(x) for x in value)
+    return False
+
+
 def _num_array(value: object, name: str) -> np.ndarray:
     """Mảng float64 từ đầu vào SỐ THỰC/NGUYÊN; từ chối bool, chuỗi, object, số phức."""
+    if _contains_bool(value):
+        raise GeometryError(f"{name}: không nhận giá trị bool/np.bool_")
     try:
         raw = np.asarray(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise GeometryError(f"{name}: không chuyển được thành mảng số: {exc}") from exc
     if raw.dtype.kind not in "iuf":
         raise GeometryError(f"{name}: chỉ nhận số thực/nguyên (không bool, chuỗi, phức), nhận dtype {raw.dtype}")
-    return np.array(raw, dtype=np.float64, copy=True)
+    try:
+        return np.array(raw, dtype=np.float64, copy=True)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise GeometryError(f"{name}: tràn số hoặc không chuyển được thành float64: {exc}") from exc
 
 
 def _finite_vec3(value: object, name: str) -> np.ndarray:
@@ -73,6 +95,126 @@ def _finite_vec3(value: object, name: str) -> np.ndarray:
     if arr.shape != (3,) or not np.all(np.isfinite(arr)):
         raise GeometryError(f"{name}: cần 3 số hữu hạn, nhận {value!r}")
     return arr
+
+
+def _safe_unit_vec3(vec: np.ndarray, name: str) -> Tuple[np.ndarray, float]:
+    """Chuẩn hóa vector 3D an toàn không tràn số bằng chia trước theo max(|v|)."""
+    if vec.shape != (3,) or not np.all(np.isfinite(vec)):
+        raise GeometryError(f"{name}: cần 3 số hữu hạn")
+    scale = float(np.max(np.abs(vec)))
+    if not math.isfinite(scale) or scale <= 1e-12:
+        raise GeometryError(f"{name}: vector không (không có hướng)")
+    scaled = vec / scale
+    sn = float(math.hypot(float(scaled[0]), float(scaled[1]), float(scaled[2])))
+    if not math.isfinite(sn) or sn <= 0.0:
+        raise GeometryError(f"{name}: chuẩn vector không hữu hạn")
+    unit = scaled / sn
+    if not np.all(np.isfinite(unit)):
+        raise GeometryError(f"{name}: vector đơn vị không hữu hạn")
+    unorm = float(math.hypot(float(unit[0]), float(unit[1]), float(unit[2])))
+    if not math.isfinite(unorm) or abs(unorm - 1.0) > 1e-9:
+        raise GeometryError(f"{name}: không chuẩn hóa được về vector đơn vị")
+    with np.errstate(over="ignore", invalid="ignore"):
+        raw_norm = float(scale * sn)
+    return unit, raw_norm
+
+
+def _voxel_half_diagonal_mm(linear_3x3: np.ndarray) -> float:
+    """Nửa đường chéo vật lý lớn nhất của một ô voxel theo ma trận tuyến tính 3×3 (SE(3)-bất biến)."""
+    lin = np.asarray(linear_3x3, dtype=np.float64)
+    v0, v1, v2 = lin[:, 0], lin[:, 1], lin[:, 2]
+    diags = (
+        v0 + v1 + v2,
+        v0 + v1 - v2,
+        v0 - v1 + v2,
+        v0 - v1 - v2,
+    )
+    max_d = max(float(math.hypot(float(d[0]), float(d[1]), float(d[2]))) for d in diags)
+    if not math.isfinite(max_d) or max_d <= 0.0:
+        raise GeometryError("nửa đường chéo voxel không hữu hạn hoặc <= 0")
+    return 0.5 * max_d
+
+
+def _point_to_segments_nearest(
+    pts: np.ndarray, qa: np.ndarray, qb: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Khoảng cách Euclid chính xác từ từng điểm ``pts`` (N,3) tới tập đoạn [qa[q], qb[q]] (Q,3).
+
+    Trả ``(min_dist, nearest_seg_idx)`` chính xác 100% (dùng cắt nhánh tam giác bảo thủ với
+    ``cKDTree`` khi số đoạn lớn).
+    """
+    pts_arr = np.asarray(pts, dtype=np.float64)
+    qa_arr = np.asarray(qa, dtype=np.float64)
+    qb_arr = np.asarray(qb, dtype=np.float64)
+    n_pts = int(pts_arr.shape[0])
+    n_seg = int(qa_arr.shape[0])
+    if n_pts == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+    if n_seg == 0:
+        raise GeometryError("tập đoạn rỗng — không đo được khoảng cách")
+    ab = qb_arr - qa_arr
+    ab_len2 = np.sum(ab * ab, axis=1)
+
+    def _chunk_exact(p_sub: np.ndarray, seg_ids: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+        a_s = qa_arr if seg_ids is None else qa_arr[seg_ids]
+        d_s = ab if seg_ids is None else ab[seg_ids]
+        l2_s = ab_len2 if seg_ids is None else ab_len2[seg_ids]
+        m_p = int(p_sub.shape[0])
+        m_s = int(a_s.shape[0])
+        out_d = np.empty(m_p, dtype=np.float64)
+        out_q = np.empty(m_p, dtype=np.int64)
+        # Giữ bộ nhớ tạm <= ~8 MB mỗi khối
+        step_p = max(1, min(m_p, max(1, 250_000 // max(1, m_s))))
+        safe_l2 = np.where(l2_s > 0.0, l2_s, 1.0)
+        for s0 in range(0, m_p, step_p):
+            s1 = min(m_p, s0 + step_p)
+            w = p_sub[s0:s1, None, :] - a_s[None, :, :]
+            proj = np.sum(w * d_s[None, :, :], axis=2)
+            t = np.where(l2_s[None, :] > 0.0, np.clip(proj / safe_l2[None, :], 0.0, 1.0), 0.0)
+            diff = w - t[:, :, None] * d_s[None, :, :]
+            d2 = np.sum(diff * diff, axis=2)
+            q_loc = np.argmin(d2, axis=1)
+            row_idx = np.arange(s1 - s0)
+            out_d[s0:s1] = np.sqrt(np.maximum(d2[row_idx, q_loc], 0.0))
+            out_q[s0:s1] = q_loc if seg_ids is None else seg_ids[q_loc]
+        return out_d, out_q
+
+    if n_seg <= 192:
+        return _chunk_exact(pts_arr)
+
+    mids = 0.5 * (qa_arr + qb_arr)
+    half_lens = 0.5 * np.sqrt(np.maximum(ab_len2, 0.0))
+    max_half = float(np.max(half_lens))
+    tree = cKDTree(mids)
+    k_init = min(n_seg, 16)
+    d_mid, q_cand = tree.query(pts_arr, k=k_init)
+    if k_init == 1:
+        d_mid = d_mid[:, None]
+        q_cand = q_cand[:, None]
+    # Đánh giá chính xác trên k_init đoạn gần nhất
+    safe_l2 = np.where(ab_len2 > 0.0, ab_len2, 1.0)
+    a_c = qa_arr[q_cand]
+    d_c = ab[q_cand]
+    l2_c = ab_len2[q_cand]
+    sl2_c = safe_l2[q_cand]
+    w_c = pts_arr[:, None, :] - a_c
+    proj_c = np.sum(w_c * d_c, axis=2)
+    t_c = np.where(l2_c > 0.0, np.clip(proj_c / sl2_c, 0.0, 1.0), 0.0)
+    diff_c = w_c - t_c[:, :, None] * d_c
+    d2_c = np.sum(diff_c * diff_c, axis=2)
+    best_loc = np.argmin(d2_c, axis=1)
+    rows = np.arange(n_pts)
+    best_d = np.sqrt(np.maximum(d2_c[rows, best_loc], 0.0))
+    best_q = q_cand[rows, best_loc].astype(np.int64)
+
+    # Cắt nhánh tam giác chính xác: đoạn q ngoài top-k chỉ có thể gần hơn nếu
+    # ||p - mid_q|| <= best_d + half_len_q <= best_d + max_half.
+    need_refine = np.flatnonzero(d_mid[:, -1] <= best_d + max_half + 1e-9)
+    if need_refine.size > 0:
+        r_ref, q_ref = _chunk_exact(pts_arr[need_refine])
+        best_d[need_refine] = r_ref
+        best_q[need_refine] = q_ref
+    return best_d, best_q
 
 
 def _positive(value: object, name: str) -> float:
@@ -365,22 +507,9 @@ class CanalPath:
             )
         return CanalSamples(points=pts, tangents=tan, radii=rad, arc_mm=s, total_length_mm=total)
 
-    def bounded_polyline(self, tol_mm: float = POLYLINE_TOL_MM, *, conservative: bool = True):
-        """Polyline nội tiếp của spline kèm CẬN SAI SỐ CHỨNG MINH ĐƯỢC.
-
-        Mỗi đoạn Catmull-Rom là đa thức bậc 3 theo u ∈ [0,1] ⇒ C''(u) tuyến tính ⇒
-        max‖C''‖ đạt tại u=0 hoặc u=1 (chuẩn là hàm lồi). Hai giá trị này tính chính xác từ 4
-        giá trị C(0), C(1/3), C(2/3), C(1) bằng sai phân bậc 3 (chính xác cho đa thức bậc 3).
-        Với lưới u đều bước Δu, độ lệch của cung so với dây cung ≤ max‖C''‖·Δu²/8
-        (sai số nội suy tuyến tính). Chọn số mẫu m mỗi đoạn để cận ≤ ``tol_mm``.
-
-        Trả ``(points, piece_radius, bound_mm, arc_mm)``: ``points`` (K,3); ``piece_radius``
-        (K-1,) = max bán kính hai đầu mẫu (bán kính tuyến tính theo u nên lớn nhất ở đầu mút) —
-        bán kính bảo thủ (``conservative_radii_mm``) nếu ``conservative`` else ``radii_mm``;
-        ``bound_mm`` = cận lớn nhất thực tế (≤ tol); ``arc_mm`` = arc theo polyline (≤ arc thật).
-        Mọi điểm trên cung cách polyline ≤ bound_mm, nên ống thật ⊆ hợp các capsule
-        (đoạn mẫu, bán kính piece_radius + bound_mm).
-        """
+    def _bounded_polyline_with_segs(
+        self, tol_mm: float = POLYLINE_TOL_MM, *, conservative: bool = True
+    ):
         tol = _positive(tol_mm, "tol_mm")
         pts = np.asarray(self.points)
         n = pts.shape[0]
@@ -426,6 +555,27 @@ class CanalPath:
         rad[first[-1]] = rr[-1]
         piece_r = np.maximum(rad[:-1], rad[1:])
         arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(poly, axis=0), axis=1))])
+        return poly, piece_r, bound, arc, seg_all[:-1]
+
+    def bounded_polyline(self, tol_mm: float = POLYLINE_TOL_MM, *, conservative: bool = True):
+        """Polyline nội tiếp của spline kèm CẬN SAI SỐ CHỨNG MINH ĐƯỢC.
+
+        Mỗi đoạn Catmull-Rom là đa thức bậc 3 theo u ∈ [0,1] ⇒ C''(u) tuyến tính ⇒
+        max‖C''‖ đạt tại u=0 hoặc u=1 (chuẩn là hàm lồi). Hai giá trị này tính chính xác từ 4
+        giá trị C(0), C(1/3), C(2/3), C(1) bằng sai phân bậc 3 (chính xác cho đa thức bậc 3).
+        Với lưới u đều bước Δu, độ lệch của cung so với dây cung ≤ max‖C''‖·Δu²/8
+        (sai số nội suy tuyến tính). Chọn số mẫu m mỗi đoạn để cận ≤ ``tol_mm``.
+
+        Trả ``(points, piece_radius, bound_mm, arc_mm)``: ``points`` (K,3); ``piece_radius``
+        (K-1,) = max bán kính hai đầu mẫu (bán kính tuyến tính theo u nên lớn nhất ở đầu mút) —
+        bán kính bảo thủ (``conservative_radii_mm``) nếu ``conservative`` else ``radii_mm``;
+        ``bound_mm`` = cận lớn nhất thực tế (≤ tol); ``arc_mm`` = arc theo polyline (≤ arc thật).
+        Mọi điểm trên cung cách polyline ≤ bound_mm, nên ống thật ⊆ hợp các capsule
+        (đoạn mẫu, bán kính piece_radius + bound_mm).
+        """
+        poly, piece_r, bound, arc, _ = self._bounded_polyline_with_segs(
+            tol_mm, conservative=conservative
+        )
         return poly, piece_r, bound, arc
 
     def transport_frames(
@@ -640,14 +790,17 @@ def implant_canal_clearance_from_implant(
     """
     entry = _finite_vec3(imp.entry_lps, "imp.entry_lps")
     apex = _finite_vec3(imp.apex_lps, "imp.apex_lps")
-    axis = apex - entry
-    length = float(np.linalg.norm(axis))
+    with np.errstate(over="ignore", invalid="ignore"):
+        axis = apex - entry
+    if not np.all(np.isfinite(axis)):
+        raise GeometryError("implant: hiệu apex - entry không hữu hạn")
+    unit_axis, length = _safe_unit_vec3(axis, "implant.axis")
     if not math.isfinite(length) or length <= 1e-9:
         raise GeometryError("implant: chiều dài phải > 0 và hữu hạn")
     return implant_canal_clearance_mm(
         path,
         platform_lps=entry,
-        axis=axis / length,
+        axis=unit_axis,
         length_mm=length,
         radius_mm=_positive(imp.diameter_mm, "imp.diameter_mm") / 2.0,
         apex_radius_mm=None
@@ -684,17 +837,27 @@ def implant_canal_clearance_mm(
     Không có ngưỡng lâm sàng nào ở đây.
     """
     p0 = _finite_vec3(platform_lps, "platform_lps")
-    ax = _finite_vec3(axis, "axis")
-    an = float(np.linalg.norm(ax))
-    if an <= 1e-12:
-        raise GeometryError("axis: vector không (không có hướng)")
-    ax = ax / an
+    ax_raw = _finite_vec3(axis, "axis")
+    ax, _ = _safe_unit_vec3(ax_raw, "axis")
     length = _positive(length_mm, "length_mm")
     r0i = _positive(radius_mm, "radius_mm")
     r1i = r0i if apex_radius_mm is None else _positive(apex_radius_mm, "apex_radius_mm")
     if not isinstance(path, CanalPath):
         raise GeometryError("path: cần CanalPath")
-    p1 = p0 + ax * length
+    if path.provenance.get("mask_coverage_certified") is False:
+        raise GeometryError("path: đường ống từ mask chưa được chứng nhận phủ kín nguồn (fail closed)")
+    with np.errstate(over="ignore", invalid="ignore"):
+        p1 = p0 + ax * length
+        seg_vec = p1 - p0
+    if not np.all(np.isfinite(p1)) or not np.all(np.isfinite(seg_vec)):
+        raise GeometryError("implant: tọa độ đoạn trục không hữu hạn (overflow)")
+    seg_len = float(math.hypot(float(seg_vec[0]), float(seg_vec[1]), float(seg_vec[2])))
+    if not math.isfinite(seg_len) or seg_len <= 0.0:
+        raise GeometryError("implant: đoạn trục bị suy biến (chiều dài thực bằng 0)")
+    if abs(seg_len - length) > max(1e-6 * length, 1e-9):
+        raise GeometryError(
+            "implant: đoạn trục mất chính xác số học (chiều dài thực lệch so với length_mm)"
+        )
 
     poly, piece_r, bound, arc = path.bounded_polyline(polyline_tol_mm, conservative=True)
     qa, qb = poly[:-1], poly[1:]
@@ -751,6 +914,17 @@ def _slice_pair(n: int, d: int) -> Tuple[slice, slice]:
     return slice(-d, n), slice(0, n + d)
 
 
+def _min_transverse_dist_2d(pts_a: np.ndarray, pts_b: np.ndarray) -> float:
+    """Khoảng cách Euclid 2D nhỏ nhất giữa hai tập điểm mặt cắt ngang (buccal, vertical)."""
+    if pts_a.shape[0] == 0 or pts_b.shape[0] == 0:
+        return math.inf
+    if pts_a.shape[0] * pts_b.shape[0] <= 4096:
+        diff = pts_a[:, None, :] - pts_b[None, :, :]
+        return float(np.sqrt(np.min(np.sum(diff * diff, axis=2))))
+    d, _ = cKDTree(pts_b).query(pts_a, k=1)
+    return float(np.min(d))
+
+
 def canal_continuity_from_mask(
     mask: LabelMap,
     arch: ArchCurve,
@@ -758,15 +932,20 @@ def canal_continuity_from_mask(
     site_s_mm: float,
     window_mm: float,
     max_gap_mm: float,
+    path: Optional[CanalPath] = None,
+    corridor_mm: Optional[float] = None,
 ) -> CanalContinuity:
-    """Chiếu tâm voxel ống gốc lên các trạm cách đều của cung pano (phải → trái).
+    """Chiếu tâm voxel ống gốc lên các trạm cách đều của cung pano (phải → trái) theo chuỗi 3D.
 
-    Dùng XY trong LPS như pano, gom toàn chiều cao của mặt cắt. Không nội suy
-    mask, nối các mảnh hay suy bên từ gốc tọa độ máy. Độ phân giải phép kiểm
-    là bước cung do caller chọn. Lấy mẫu lại khi đổi mask, cung hoặc vị trí.
+    Gắn bằng chứng trạm theo thành phần liên thông 26-lân cận và hành lang mặt cắt 3D
+    (hoặc quanh ``path`` nếu caller truyền vào). Không gom mảnh rời rạc xa khỏi chuỗi 3D để che
+    đoạn đứt cục bộ; fail closed khi nhiều chuỗi 3D không tương thích cạnh tranh tại cửa sổ kiểm.
     """
     if not isinstance(mask, LabelMap):
         raise GeometryError("mask: cần LabelMap")
+    if path is not None and not isinstance(path, CanalPath):
+        raise GeometryError("path: cần CanalPath hoặc None")
+    corr_opt = None if corridor_mm is None else _positive(corridor_mm, "corridor_mm")
     try:
         _validate_arch_curve(arch, allow_collinear=True, require_uniform_s=True)
     except PanoError as exc:
@@ -781,16 +960,226 @@ def canal_continuity_from_mask(
     if site == arch.midline_s_mm or site > arch.arc_length_mm:
         raise GeometryError("canal_terminal: vị trí nằm trên đường giữa hoặc ngoài cung")
 
-    # Tìm trạm gần nhất cho từng voxel dương. Trạm không có voxel giữ giá trị 0.
-    ijk = np.argwhere(mask.data)[:, ::-1]
-    xy = ijk @ mask.affine[:2, :3].T + mask.affine[:2, 3]
-    _, indices = cKDTree(arch.sample_points_lps[:, :2]).query(xy)
+    site_side = -1 if site < arch.midline_s_mm else 1
     sides = np.zeros(len(s), dtype=np.int8)
-    sides[indices] = np.sign(s[indices] - arch.midline_s_mm)
+    data = mask.data
+    if not bool(data.any()):
+        return CanalContinuity(
+            sides=tuple(map(int, sides)), step_mm=step, site_index=site / step,
+            site_side=site_side, window_mm=window_mm, max_gap_mm=max_gap_mm,
+        )
+
+    # Cắt bbox sát mask để gán nhãn 26-liên thông nhanh và chính xác 100%
+    kk_any = np.where(data.any(axis=(1, 2)))[0]
+    jj_any = np.where(data.any(axis=(0, 2)))[0]
+    ii_any = np.where(data.any(axis=(0, 1)))[0]
+    k0, k1 = int(kk_any[0]), int(kk_any[-1]) + 1
+    j0, j1 = int(jj_any[0]), int(jj_any[-1]) + 1
+    i0, i1 = int(ii_any[0]), int(ii_any[-1]) + 1
+    sub = data[k0:k1, j0:j1, i0:i1]
+    comp_sub, _ = ndimage.label(sub, structure=np.ones((3, 3, 3), dtype=np.int8))
+    kk, jj, ii = np.nonzero(sub)
+    cids = comp_sub[kk, jj, ii]
+    ijk = np.column_stack([ii + i0, jj + j0, kk + k0]).astype(np.float64)
+    affine = np.asarray(mask.affine, dtype=np.float64)
+    xyz = ijk @ affine[:3, :3].T + affine[:3, 3]
+    sp_max = max(mask.spacing)
+    half_diag = _voxel_half_diagonal_mm(affine[:3, :3])
+
+    # Nếu caller cung cấp path đã chọn, chỉ giữ voxel trong hành lang 3D quanh path
+    if path is not None:
+        poly, piece_r, bound, _ = path.bounded_polyline(POLYLINE_TOL_MM, conservative=True)
+        d_path, q_path = _point_to_segments_nearest(xyz, poly[:-1], poly[1:])
+        extra = corr_opt if corr_opt is not None else max(half_diag, 2.0 * sp_max)
+        keep = d_path <= (piece_r[q_path] + bound + extra)
+        if not bool(keep.any()):
+            return CanalContinuity(
+                sides=tuple(map(int, sides)), step_mm=step, site_index=site / step,
+                site_side=site_side, window_mm=window_mm, max_gap_mm=max_gap_mm,
+            )
+        xyz = xyz[keep]
+        cids = cids[keep]
+
+    d_xy, indices = cKDTree(arch.sample_points_lps[:, :2]).query(xyz[:, :2])
+    vox_side = np.sign(s[indices] - arch.midline_s_mm).astype(np.int8)
+
+    # Tọa độ mặt cắt ngang SE(3)-bất biến (buccal, vertical) tại trạm gần nhất trên cung
+    t_hat = arch.sample_tangents_lps[indices]
+    b_hat = arch.sample_buccal_normals_lps[indices]
+    u_hat = np.cross(t_hat, b_hat)
+    u_norm = np.linalg.norm(u_hat, axis=1, keepdims=True)
+    u_hat = np.where(u_norm > 1e-12, u_hat / np.maximum(u_norm, 1e-12), np.array([[0.0, 0.0, 1.0]]))
+    rel = xyz - arch.sample_points_lps[indices]
+    trans_2d = np.column_stack([np.sum(rel * b_hat, axis=1), np.sum(rel * u_hat, axis=1)])
+
+    tol_trans = corr_opt if corr_opt is not None else max(2.5 * sp_max, 3.0)
+    try:
+        w_val = float(window_mm)
+        w_eff = (w_val if math.isfinite(w_val) and w_val >= 0.0 else 0.0) + 0.5 * step
+    except (TypeError, ValueError):
+        w_eff = 0.5 * step
+
+    for side_val in (-1, 1):
+        side_mask = vox_side == side_val
+        if not bool(side_mask.any()):
+            continue
+        u_cids = np.unique(cids[side_mask])
+        if u_cids.size == 1:
+            sides[indices[side_mask]] = side_val
+            continue
+
+        # Tóm tắt từng thành phần 26-liên thông trên cùng bên
+        comps = []
+        for cid in u_cids:
+            m_c = side_mask & (cids == cid)
+            idx_c = indices[m_c]
+            st_c = np.unique(idx_c)
+            s_lo, s_hi = int(st_c[0]), int(st_c[-1])
+            t_c = trans_2d[m_c]
+            comps.append({
+                "st": st_c,
+                "s_lo": s_lo,
+                "s_hi": s_hi,
+                "lo_pts": t_c[idx_c == s_lo],
+                "hi_pts": t_c[idx_c == s_hi],
+                "t_all": t_c,
+                "idx_all": idx_c,
+                "n_vox": int(np.count_nonzero(m_c)),
+                "med_dxy": float(np.median(d_xy[m_c])),
+            })
+        comps.sort(key=lambda c: (c["s_lo"], c["s_hi"], -c["n_vox"]))
+        n_c = len(comps)
+        parent = list(range(n_c))
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(x: int, y: int) -> None:
+            rx, ry = _find(x), _find(y)
+            if rx != ry:
+                parent[ry] = rx
+
+        overlap_tol = min(tol_trans, 1.5 * sp_max)
+        for a in range(n_c):
+            ca = comps[a]
+            for b in range(a + 1, n_c):
+                cb = comps[b]
+                if ca["s_hi"] >= cb["s_lo"]:
+                    shared = np.intersect1d(ca["st"], cb["st"])
+                    if shared.size > 0:
+                        # Hai mảnh trùng trạm chỉ thuộc cùng chuỗi nếu rất sát nhau về mặt cắt
+                        ma = np.isin(ca["idx_all"], shared)
+                        mb = np.isin(cb["idx_all"], shared)
+                        if _min_transverse_dist_2d(ca["t_all"][ma], cb["t_all"][mb]) <= overlap_tol:
+                            _union(a, b)
+                        continue
+                    # Đan xen nhưng không chung trạm: tìm cặp trạm gần nhất kế tiếp
+                    # Xét nhảy mặt cắt nhỏ nhất giữa hai thành phần
+                    d_tr = _min_transverse_dist_2d(ca["t_all"], cb["t_all"])
+                    if d_tr <= overlap_tol:
+                        _union(a, b)
+                    continue
+                gap_s = max(0.0, float(s[cb["s_lo"]] - s[ca["s_hi"]]))
+                step_limit = (
+                    tol_trans
+                    if corr_opt is not None
+                    else min(tol_trans, max(1.5 * sp_max, 0.35 * gap_s))
+                )
+                d_tr = _min_transverse_dist_2d(ca["hi_pts"], cb["lo_pts"])
+                if d_tr <= step_limit:
+                    _union(a, b)
+
+        groups: dict = {}
+        for i_c in range(n_c):
+            groups.setdefault(_find(i_c), []).append(comps[i_c])
+
+        chains = []
+        for grp in groups.values():
+            st_h = np.unique(np.concatenate([c["st"] for c in grp]))
+            span_h = float(s[int(st_h[-1])] - s[int(st_h[0])])
+            n_vox_h = sum(c["n_vox"] for c in grp)
+            med_dxy_h = float(np.median([c["med_dxy"] for c in grp]))
+            chains.append({
+                "st": st_h,
+                "n_st": int(st_h.size),
+                "span": span_h,
+                "n_vox": n_vox_h,
+                "med_dxy": med_dxy_h,
+                "s_start": float(s[int(st_h[0])]),
+                "s_end": float(s[int(st_h[-1])]),
+            })
+
+        if len(chains) == 1:
+            sides[chains[0]["st"]] = side_val
+            continue
+
+        if side_val != site_side:
+            best = max(chains, key=lambda h: (h["n_st"], h["span"], h["n_vox"], -h["med_dxy"]))
+            sides[best["st"]] = side_val
+            continue
+
+        # Bên mục tiêu (site_side) có >= 2 chuỗi 3D không tương thích
+        win_lo = site - w_eff
+        win_hi = site + w_eff
+        competing = [
+            h for h in chains if h["s_start"] <= win_hi and h["s_end"] >= win_lo
+        ]
+        # Mở rộng phát hiện chuỗi cạnh tranh sát biên chuỗi phủ site (vd window_mm=0
+        # khi kênh thật cụt ở s=7 còn mảnh nhiễu xa phủ s=8..15).
+        if len(competing) == 1:
+            c0 = competing[0]
+            adj_lo = min(win_lo, c0["s_start"] - 1.5 * step)
+            adj_hi = max(win_hi, c0["s_end"] + 1.5 * step)
+            competing = [
+                h for h in chains if h["s_start"] <= adj_hi and h["s_end"] >= adj_lo
+            ]
+        if len(competing) == 0:
+            best = max(chains, key=lambda h: (h["n_st"], h["span"], h["n_vox"], -h["med_dxy"]))
+            sides[best["st"]] = side_val
+            continue
+        if len(competing) == 1:
+            sides[competing[0]["st"]] = side_val
+            continue
+
+        # >= 2 chuỗi 3D không tương thích cạnh tranh trong cửa sổ kiểm (mập mờ / mảnh nhiễu xa)
+        def _chain_fails(chain_dict: dict) -> bool:
+            trial_sides = np.zeros(len(s), dtype=np.int8)
+            trial_sides[chain_dict["st"]] = side_val
+            trial = CanalContinuity(
+                sides=tuple(map(int, trial_sides)),
+                step_mm=step,
+                site_index=site / step,
+                site_side=site_side,
+                window_mm=window_mm,
+                max_gap_mm=max_gap_mm,
+            )
+            try:
+                trial.require_continuous()
+                return False
+            except GeometryError:
+                return True
+
+        primary = max(
+            competing, key=lambda h: (h["n_st"], h["span"], -h["med_dxy"], h["n_vox"])
+        )
+        if _chain_fails(primary):
+            # Giữ đúng chuỗi chính bị đứt để bảo toàn chẩn đoán canal_gap / canal_terminal thật
+            sides[primary["st"]] = side_val
+        else:
+            failing = [h for h in competing if _chain_fails(h)]
+            if failing:
+                # Một chuỗi cạnh tranh (thường gần cung hơn) bị đứt — giữ chuỗi bị đứt (fail closed)
+                chosen = min(failing, key=lambda h: (h["med_dxy"], -h["n_st"], -h["span"]))
+                sides[chosen["st"]] = side_val
+            # Nếu tất cả chuỗi cạnh tranh đều đạt riêng lẻ -> mập mờ (ambiguous association),
+            # để trống sides[site_side] = 0 để require_continuous() fail closed.
+
     return CanalContinuity(
         sides=tuple(map(int, sides)), step_mm=step, site_index=site / step,
-        site_side=-1 if site < arch.midline_s_mm else 1,
-        window_mm=window_mm, max_gap_mm=max_gap_mm,
+        site_side=site_side, window_mm=window_mm, max_gap_mm=max_gap_mm,
     )
 
 
@@ -928,6 +1317,13 @@ def centerline_from_mask(
     chain.reverse()
     chain_arr = np.array(chain, dtype=np.int64)
     kk, jj, ii = np.nonzero(sub)  # thứ tự trùng với ids (C-order)
+    # Toàn bộ thành phần 26-liên thông nguồn chứa start & end (chính là tập đỉnh có dist hữu hạn)
+    comp_ids = np.flatnonzero(np.isfinite(dist))
+    ck, cj, ci = kk[comp_ids], jj[comp_ids], ii[comp_ids]
+    comp_ijk = np.column_stack([ci + off[2], cj + off[1], ck + off[0]]).astype(np.float64)
+    comp_lps = (affine[:3, :3] @ comp_ijk.T).T + affine[:3, 3]
+    half_diag = _voxel_half_diagonal_mm(affine[:3, :3])
+
     vk, vj, vi = kk[chain_arr], jj[chain_arr], ii[chain_arr]
     ijk_full = np.column_stack([vi + off[2], vj + off[1], vk + off[0]]).astype(np.float64)
     path_lps = (affine[:3, :3] @ ijk_full.T).T + affine[:3, 3]
@@ -979,14 +1375,95 @@ def centerline_from_mask(
     axis_err = smooth_disp + sp_max
 
     sarc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(sm, axis=0), axis=1))])
-    m_ctrl = max(2, int(round(float(sarc[-1]) / cspace)) + 1)
-    s_c = np.linspace(0.0, float(sarc[-1]), m_ctrl)
-    ctrl = np.column_stack([np.interp(s_c, sarc, sm[:, c]) for c in range(3)])
-    rad_c = np.interp(s_c, sarc, rad_u)
-    up_c = np.maximum(np.interp(s_c, sarc, up_u), rad_c)
-    # cận trên của đoạn giữa hai điểm điều khiển: lấy max hai đầu cho an toàn
-    up_c = np.maximum(up_c, np.maximum(np.r_[up_c[1:], up_c[-1]], np.r_[up_c[0], up_c[:-1]]))
-    return CanalPath(
+    total_sarc = float(sarc[-1])
+    if not math.isfinite(total_sarc) or total_sarc <= _MIN_SEGMENT_MM:
+        raise GeometryError("đường đi làm trơn suy biến")
+    m_ctrl = max(2, int(round(total_sarc / cspace)) + 1)
+    s_c = np.linspace(0.0, total_sarc, m_ctrl)
+    n_initial_ctrl = int(s_c.size)
+
+    def _interp_controls(s_knots: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        c_pts = np.column_stack([np.interp(s_knots, sarc, sm[:, c]) for c in range(3)])
+        c_rad = np.interp(s_knots, sarc, rad_u)
+        c_up = np.maximum(np.interp(s_knots, sarc, up_u), c_rad)
+        c_up = np.maximum(c_up, np.maximum(np.r_[c_up[1:], c_up[-1]], np.r_[c_up[0], c_up[:-1]]))
+        return c_pts, c_rad, c_up
+
+    # Bước 1: Chèn điểm điều khiển thích nghi nếu spline lệch khỏi trục đã làm trơn (vd control_spacing lớn)
+    dev_tol = max(0.5 * sp_max, 0.25 * float(np.min(rad_u)))
+    min_ctrl_sep = max(2.0 * sp_min, 1e-3)
+    max_ctrl_count = min(max(m_ctrl * 8, 256), 512)
+    ctrl, rad_c, up_c = _interp_controls(s_c)
+    for _ in range(12):
+        trial = CanalPath(
+            points=ctrl,
+            radii_mm=rad_c,
+            radii_upper_mm=up_c,
+            axis_error_mm=axis_err,
+            alpha=0.5,
+            source="from_mask",
+        )
+        poly_t, _, _, _, _ = trial._bounded_polyline_with_segs(POLYLINE_TOL_MM, conservative=True)
+        d_sm, _ = _point_to_segments_nearest(sm, poly_t[:-1], poly_t[1:])
+        if float(np.max(d_sm)) <= dev_tol or int(s_c.size) >= max_ctrl_count:
+            break
+        to_add = []
+        for idx_int in range(int(s_c.size) - 1):
+            a_s = float(s_c[idx_int])
+            b_s = float(s_c[idx_int + 1])
+            if b_s - a_s < 2.0 * min_ctrl_sep:
+                continue
+            in_int = np.flatnonzero((sarc > a_s + 1e-9) & (sarc < b_s - 1e-9))
+            if in_int.size == 0:
+                continue
+            d_sub = d_sm[in_int]
+            worst_loc = int(np.argmax(d_sub))
+            if float(d_sub[worst_loc]) <= dev_tol:
+                continue
+            s_cand = float(sarc[in_int[worst_loc]])
+            s_cand = min(max(s_cand, a_s + min_ctrl_sep), b_s - min_ctrl_sep)
+            p_cand = np.array([float(np.interp(s_cand, sarc, sm[:, c])) for c in range(3)])
+            if (
+                float(np.linalg.norm(p_cand - ctrl[idx_int])) > max(1e-3, 10.0 * _MIN_SEGMENT_MM)
+                and float(np.linalg.norm(p_cand - ctrl[idx_int + 1])) > max(1e-3, 10.0 * _MIN_SEGMENT_MM)
+            ):
+                to_add.append(s_cand)
+        if not to_add:
+            break
+        remaining = max_ctrl_count - int(s_c.size)
+        if len(to_add) > remaining:
+            to_add = to_add[:remaining]
+        s_c = np.sort(np.concatenate([s_c, np.asarray(to_add, dtype=np.float64)]))
+        ctrl, rad_c, up_c = _interp_controls(s_c)
+
+    # Bước 2: Chứng nhận phủ kín 100% thành phần nguồn trên spline cuối cùng
+    # Gán từng tâm voxel thuộc thành phần nguồn về đoạn polyline gần nhất và nâng cận trên
+    # hai đầu đoạn điều khiển tương ứng sao cho hợp các capsule phủ trọn ô voxel vật lý
+    # (kể cả nửa đường chéo voxel và sai số dây cung bound cho mọi polyline_tol_mm > 0).
+    base_path = CanalPath(
+        points=ctrl,
+        radii_mm=rad_c,
+        radii_upper_mm=up_c,
+        axis_error_mm=axis_err,
+        alpha=0.5,
+        source="from_mask",
+    )
+    poly_b, _, bound_b, _, poly_ctrl_seg = base_path._bounded_polyline_with_segs(
+        POLYLINE_TOL_MM, conservative=True
+    )
+    d_vox, q_vox = _point_to_segments_nearest(comp_lps, poly_b[:-1], poly_b[1:])
+    req_vox = d_vox + half_diag + bound_b + 1e-9
+    c_seg = poly_ctrl_seg[q_vox]
+    req_seg = np.zeros(int(ctrl.shape[0]) - 1, dtype=np.float64)
+    np.maximum.at(req_seg, c_seg, req_vox)
+    needed_up = np.maximum(req_seg - axis_err, 0.0)
+    up_c = up_c.copy()
+    up_c[:-1] = np.maximum(up_c[:-1], needed_up)
+    up_c[1:] = np.maximum(up_c[1:], needed_up)
+    up_c = np.maximum(up_c, rad_c)
+
+    # Bước 3: Kiểm chứng độc lập phủ kín sau khi khớp (fail closed nếu còn bất kỳ voxel nào sót)
+    final_path = CanalPath(
         points=ctrl,
         radii_mm=rad_c,
         radii_upper_mm=up_c,
@@ -999,13 +1476,40 @@ def centerline_from_mask(
             "smooth_sigma_mm": sigma,
             "control_spacing_mm": cspace,
             "mask_voxels_in_graph": n,
+            "source_component_voxels": int(comp_lps.shape[0]),
+            "adaptive_controls_added": int(s_c.size) - n_initial_ctrl,
+            "voxel_half_diagonal_mm": half_diag,
             "radius_floor_applied_samples": n_floor,
             "confirmed": False,
-            "radius_upper_rule": "max EDT 5^3 window + max(spacing)",
+            "radius_upper_rule": "max(EDT 5^3 + max(spacing), certified_source_component_coverage)",
             "axis_error_mm": axis_err,
             "radius_estimate_note": "radii_mm thấp hơn thật tới ~1 voxel; dùng conservative_radii_mm",
+            "mask_coverage_certified": True,
+            "missed_source_voxels": 0,
+            "max_voxel_coverage_residual_mm": 0.0,
         },
     )
+    v_poly, v_piece_r, v_bound, _ = final_path.bounded_polyline(POLYLINE_TOL_MM, conservative=True)
+    v_dist, v_q = _point_to_segments_nearest(comp_lps, v_poly[:-1], v_poly[1:])
+    cell_residuals = (v_dist + half_diag) - (v_piece_r[v_q] + v_bound)
+    center_residuals = v_dist - (v_piece_r[v_q] + v_bound)
+    n_missed_cells = int(np.count_nonzero(cell_residuals > 1e-9))
+    n_missed_centers = int(np.count_nonzero(center_residuals > 1e-9))
+    max_cell_res = float(np.max(cell_residuals))
+    max_center_res = float(np.max(center_residuals))
+    if (
+        not math.isfinite(max_cell_res)
+        or not math.isfinite(max_center_res)
+        or n_missed_cells > 0
+        or n_missed_centers > 0
+    ):
+        raise GeometryError(
+            f"centerline_from_mask: không chứng nhận được phủ kín nguồn "
+            f"(sót {n_missed_cells} ô voxel / {n_missed_centers} tâm voxel)"
+        )
+    final_path.provenance["max_voxel_coverage_residual_mm"] = max_cell_res
+    final_path.provenance["max_center_coverage_residual_mm"] = max_center_res
+    return final_path
 
 
 # ---------------------------------------------------------------------------
@@ -1414,6 +1918,8 @@ def evaluate_anterior_loop_safety_zone(
 
     r_imp = _strict_canal_positive_float(implant_radius_mm, "implant_radius_mm")
     valid_path = _validate_exact_canal_path(canal_path)
+    if valid_path.provenance.get("mask_coverage_certified") is False:
+        raise CanalError("canal_path: mask coverage certification is False (fail closed)")
 
     if type(foramen_end) is not str or foramen_end not in _ANTERIOR_LOOP_ALLOWED_ENDS:
         raise CanalError("foramen_end: must be plain str 'start' or 'end'")
