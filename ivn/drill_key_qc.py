@@ -785,7 +785,7 @@ def _check_adjacent_mesh_topology(v: np.ndarray, f: np.ndarray) -> bool:
     f_w = np.ascontiguousarray(f_inv.reshape(-1, 3), dtype=np.int64)
     n_u = int(len(v_w))
 
-    scale = max(1.0, float(np.max(np.abs(v_w)))) if v_w.size > 0 else 1.0
+    scale = max(1.0, float(np.max(np.linalg.norm(v_w, axis=1)))) if len(v_w) > 0 else 1.0
     weld_tol = 1e-9 * scale
     if n_u > 1:
         tree = cKDTree(v_w)
@@ -1024,13 +1024,28 @@ def _min_dist_origin_convex_poly_3d(poly_r: List[np.ndarray], u_hat: np.ndarray)
     m = len(poly_r)
     if m == 0:
         return math.inf
+    clean: List[np.ndarray] = []
+    for p in poly_r:
+        if not clean:
+            clean.append(p)
+        else:
+            diff = p - clean[-1]
+            if float(np.dot(diff, diff)) > 1e-28:
+                clean.append(p)
+    while len(clean) > 1:
+        diff_w = clean[-1] - clean[0]
+        if float(np.dot(diff_w, diff_w)) <= 1e-28:
+            clean.pop()
+        else:
+            break
+    mc = len(clean)
+    if mc == 1:
+        return min(float(np.linalg.norm(p)) for p in poly_r)
     min_d = math.inf
-    area2 = 0.0
-    czs: List[float] = []
-    scales: List[float] = []
-    for i in range(m):
-        ra = poly_r[i]
-        rb = poly_r[(i + 1) % m]
+    edges: List[Tuple[np.ndarray, np.ndarray]] = []
+    for i in range(mc):
+        ra = clean[i]
+        rb = clean[(i + 1) % mc]
         d = rb - ra
         dd = float(np.dot(d, d))
         if dd <= 1e-28:
@@ -1040,14 +1055,16 @@ def _min_dist_origin_convex_poly_3d(poly_r: List[np.ndarray], u_hat: np.ndarray)
             dist = float(np.linalg.norm(ra + t * d))
         if dist < min_d:
             min_d = dist
-        cz = float(np.dot(np.cross(ra, rb), u_hat))
-        area2 += cz
-        czs.append(cz)
-        scales.append(float(np.linalg.norm(ra)) * float(np.linalg.norm(rb)))
-    if m >= 3 and abs(area2) > 1e-22:
-        sgn = 1.0 if area2 > 0.0 else -1.0
-        if all(cz * sgn >= -1e-13 * sc for cz, sc in zip(czs, scales)):
-            return 0.0
+        edges.append((ra, d))
+    if mc >= 3:
+        r0 = clean[0]
+        area2 = 0.0
+        for i in range(1, mc - 1):
+            area2 += float(np.dot(np.cross(clean[i] - r0, clean[i + 1] - r0), u_hat))
+        if abs(area2) > 0.0:
+            sgn = 1.0 if area2 > 0.0 else -1.0
+            if all(float(np.dot(np.cross(ra, d), u_hat)) * sgn > 0.0 for ra, d in edges):
+                return 0.0
     return min_d
 
 

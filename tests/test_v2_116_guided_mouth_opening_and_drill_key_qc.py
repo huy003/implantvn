@@ -1610,6 +1610,341 @@ def test_16_r2_p2_1_half_step_se3_stability_p2_2_monkeypatch_and_p2_3_tight_cyli
         forged_qc.to_clean_dict()
 
 
+# =============================================================================
+# 12. AUDIT-V2116R R3 Mandatory Regression Proof (P1-1, P1-2, P2-1, P2-2, P3-1)
+# =============================================================================
+
+
+def test_17_r3_p1_1_plane_touching_boxes_64x_se3_and_recentered_convex_poly_distance() -> None:
+    """P1-1: Closed 2x2x2 mm boxes touching s_lo, s_hi, hp_s_hi, and keyless hp_s_lo yield 0/64 flips across SE(3) 1000 mm."""
+    thr = _make_thresholds(
+        available_inter_arch_opening_mm=50.0,
+        min_opening_margin_mm=2.0,
+        min_adjacent_tooth_clearance_mm=0.5,
+        max_insertion_tilt_for_key_deg=15.0,
+    )
+    spec_std = _make_stack(
+        site_id="R46",
+        platform_lps=(0.0, 0.0, 0.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        sleeve_offset_mm=9.0,
+        sleeve_height_mm=4.0,
+        drill_key_height_mm=2.0,
+        drill_key_outer_radius_mm=3.0,
+        drill_total_length_mm=20.0,
+        handpiece_head_height_mm=13.0,
+        handpiece_head_radius_mm=5.0,
+        drill_stop_thickness_mm=0.0,
+    )
+    spec_keyless = _make_stack(
+        site_id="R46",
+        platform_lps=(0.0, 0.0, 0.0),
+        axis_lps=(0.0, 0.0, -1.0),
+        sleeve_offset_mm=10.0,
+        sleeve_height_mm=4.0,
+        drill_key_height_mm=0.0,
+        drill_key_outer_radius_mm=3.0,
+        drill_total_length_mm=20.0,
+        handpiece_head_height_mm=13.0,
+        handpiece_head_radius_mm=5.0,
+        drill_stop_thickness_mm=0.0,
+    )
+
+    plane_touching_cases = (
+        ("touch_s_lo", spec_std, _closed_box_mesh(8.0, 10.0, -1.0, 1.0, 7.0, 9.0), 5.0, None),
+        ("touch_s_hi", spec_std, _closed_box_mesh(8.0, 10.0, -1.0, 1.0, 11.0, 13.0), 5.0, 3.0),
+        ("touch_hp_s_hi", spec_std, _closed_box_mesh(8.0, 10.0, -1.0, 1.0, 44.0, 46.0), None, 3.0),
+        ("touch_keyless_hp_s_lo", spec_keyless, _closed_box_mesh(8.0, 10.0, -1.0, 1.0, 8.0, 10.0), 5.0, 3.0),
+    )
+
+    for label, spec0, (v0, f0), exp_key_mm, exp_hp_mm in plane_touching_cases:
+        ref = evaluate_guided_mouth_opening_and_key_qc(
+            spec0,
+            thresholds=thr,
+            adjacent_teeth_vertices_lps=v0,
+            adjacent_teeth_faces=f0,
+        )
+        assert ref.mesh_topology_valid is True, label
+        assert ref.passed is True and ref.status == "PASS" and ref.failure_reasons == (), label
+        if exp_key_mm is not None:
+            assert ref.drill_key_min_clearance_mm == pytest.approx(exp_key_mm, abs=1e-13), label
+        if exp_hp_mm is not None:
+            assert ref.handpiece_min_clearance_mm == pytest.approx(exp_hp_mm, abs=1e-13), label
+
+        p0 = np.asarray(spec0.platform_lps, dtype=np.float64)
+        a0 = np.asarray(spec0.axis_lps, dtype=np.float64)
+        max_se3_err = 0.0
+        for seed in range(4000, 4064):
+            rot, t_vec = _se3_1000mm(seed)
+            sp_t = replace(
+                spec0,
+                platform_lps=tuple((rot @ p0 + t_vec).tolist()),  # type: ignore[arg-type]
+                axis_lps=tuple((rot @ a0).tolist()),  # type: ignore[arg-type]
+            )
+            qt = evaluate_guided_mouth_opening_and_key_qc(
+                sp_t,
+                thresholds=thr,
+                adjacent_teeth_vertices_lps=v0 @ rot.T + t_vec,
+                adjacent_teeth_faces=f0,
+            )
+            assert qt.passed is True and qt.status == "PASS" and qt.failure_reasons == (), f"{label}@seed={seed}"
+            err = max(
+                abs(float(qt.drill_key_min_clearance_mm) - float(ref.drill_key_min_clearance_mm)),
+                abs(float(qt.handpiece_min_clearance_mm) - float(ref.handpiece_min_clearance_mm)),
+            )
+            if err > max_se3_err:
+                max_se3_err = err
+        assert max_se3_err <= 1e-12, f"{label} max_SE3_err={max_se3_err}"
+
+    # Identity sub-ULP slab-grazing tetrahedron at y=20 mm, z_top=9.0+5e-14 (expected key_clr == +17.0 mm)
+    v_tet = np.array(
+        [
+            [0.0, 20.0, 9.0 + 5e-14],
+            [-2.5, 24.0, 5.0],
+            [2.5, 24.0, 5.0],
+            [0.0, 21.0, 4.0],
+        ],
+        dtype=np.float64,
+    )
+    f_tet = np.array([[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]], dtype=np.int64)
+    c_tet = v_tet.mean(axis=0)
+    vol6 = float(
+        np.sum(np.einsum("ij,ij->i", v_tet[f_tet[:, 0]] - c_tet, np.cross(v_tet[f_tet[:, 1]] - c_tet, v_tet[f_tet[:, 2]] - c_tet)))
+    )
+    if vol6 < 0.0:
+        f_tet = f_tet[:, [0, 2, 1]]
+    qc_tet = evaluate_guided_mouth_opening_and_key_qc(
+        spec_std,
+        thresholds=thr,
+        adjacent_teeth_vertices_lps=v_tet,
+        adjacent_teeth_faces=f_tet,
+    )
+    assert qc_tet.passed is True and qc_tet.drill_key_min_clearance_mm == pytest.approx(17.0, abs=1e-12)
+
+    # Far tiny valid horizontal triangle at y=50,000 mm (expected +49,997.0 mm in both normal & keyless modes)
+    v_far = np.array([[-2e-9, 50000.0, 10.0], [2e-9, 50000.0, 10.0], [0.0, 50005.0, 10.0]], dtype=np.float64)
+    f_far = np.array([[0, 1, 2]], dtype=np.int64)
+    for sp_far in (spec_std, spec_keyless):
+        qc_far = evaluate_guided_mouth_opening_and_key_qc(
+            sp_far,
+            thresholds=thr,
+            adjacent_teeth_vertices_lps=v_far,
+            adjacent_teeth_faces=f_far,
+        )
+        assert qc_far.passed is True
+        assert qc_far.drill_key_min_clearance_mm == pytest.approx(49997.0, abs=1e-9)
+
+    # Direct unit checks on _min_dist_origin_convex_poly_3d (inside, on-edge, just-outside, duplicate verts)
+    u_z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    assert dk_mod._min_dist_origin_convex_poly_3d(
+        [np.array([-1.0, -1.0, 0.0]), np.array([2.0, -1.0, 0.0]), np.array([-1.0, 2.0, 0.0])],
+        u_z,
+    ) == 0.0
+    assert dk_mod._min_dist_origin_convex_poly_3d(
+        [np.array([0.0, -1.0, 0.0]), np.array([0.0, 1.0, 0.0]), np.array([2.0, 0.0, 0.0])],
+        u_z,
+    ) == pytest.approx(0.0, abs=1e-15)
+    assert dk_mod._min_dist_origin_convex_poly_3d(
+        [
+            np.array([1e-12, -1.0, 0.0]),
+            np.array([1e-12, -1.0 + 1e-15, 0.0]),
+            np.array([1e-12, 1.0, 0.0]),
+            np.array([2.0, 0.0, 0.0]),
+            np.array([1e-12, -1.0, 0.0]),
+        ],
+        u_z,
+    ) == pytest.approx(1e-12, abs=1e-15)
+
+
+@pytest.mark.parametrize(
+    ("sid_a", "sid_b"),
+    [
+        ("R46", "\uff32\uff14\uff16"),
+        ("fi_46", "\ufb01_46"),
+        ("R46_2", "R46_\u00b2"),
+        ("IV_46", "\u2163_46"),
+    ],
+)
+def test_18_r3_p1_2_nfkc_compatibility_duplicate_site_ids_rejected(
+    sid_a: str,
+    sid_b: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: NFKC compatibility-equivalent duplicate site_ids (fullwidth, ligature, superscript, Roman numeral) are blocked."""
+    import unicodedata as _ud
+
+    assert _ud.normalize("NFC", sid_a) != _ud.normalize("NFC", sid_b)
+    assert _ud.normalize("NFKC", sid_a) == _ud.normalize("NFKC", sid_b)
+
+    thr = _make_thresholds(available_inter_arch_opening_mm=50.0)
+    qa = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id=sid_a), thresholds=thr)
+    qb = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id=sid_b), thresholds=thr)
+
+    with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID"):
+        guided_mouth_opening_and_key_diagnostics([qa, qb])
+    with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID"):
+        guided_mouth_opening_and_key_diagnostics([qb, qa])
+
+    # Monkeypatching unicodedata.normalize after import cannot bypass NFKC duplicate detection.
+    monkeypatch.setattr(_ud, "normalize", lambda form, s: s)
+    with pytest.raises(DrillKeyStepError, match="DUPLICATE_SITE_ID"):
+        guided_mouth_opening_and_key_diagnostics([qa, qb])
+
+
+def test_19_r3_p2_1_max_batch_6reason_failing_sites_and_p2_2_uninitialized_review_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1: Full 256-site failing batch (6 reasons each) succeeds without MAX_NODES_EXCEEDED; P2-2: object.__new__(ReviewGraph) fails closed."""
+    v_both, f_both = _closed_box_mesh(2.5, 4.0, -1.0, 1.0, 9.0, 15.0)
+    thr_fail = _make_thresholds(
+        available_inter_arch_opening_mm=30.0,
+        min_opening_margin_mm=2.0,
+        min_adjacent_tooth_clearance_mm=0.5,
+        max_insertion_tilt_for_key_deg=15.0,
+    )
+    rad30 = math.radians(30.0)
+    app_tilt = (math.sin(rad30), 0.0, -math.cos(rad30))
+
+    qc_proto = evaluate_guided_mouth_opening_and_key_qc(
+        _make_stack(
+            site_id="S000",
+            sleeve_offset_mm=9.0,
+            sleeve_height_mm=4.0,
+            drill_key_height_mm=2.0,
+            drill_total_length_mm=12.0,
+            handpiece_head_height_mm=13.0,
+            drill_stop_thickness_mm=2.0,
+        ),
+        thresholds=thr_fail,
+        adjacent_teeth_vertices_lps=v_both,
+        adjacent_teeth_faces=f_both,
+        key_approach_dir_lps=app_tilt,
+    )
+    assert len(qc_proto.failure_reasons) == 6
+
+    max_items = step_mod._MAX_QC_ITEMS
+    assert max_items == 256
+    failing_batch: List[GuidedMouthOpeningAndKeyQC] = []
+    for idx in range(max_items):
+        sid = f"S{idx:03d}"
+        sp_i = replace(qc_proto.stack_spec, site_id=sid)
+        failing_batch.append(replace(qc_proto, site_id=sid, stack_spec=sp_i))
+
+    diag_256 = guided_mouth_opening_and_key_diagnostics(failing_batch, case_tag="max_fail_batch")
+    assert diag_256["overall_status"] == "FAIL" and diag_256["passed"] is False
+    assert diag_256["site_count"] == 256 and diag_256["n_failed"] == 256 and diag_256["n_passed"] == 0
+    assert len(diag_256["blocking_reasons"]) == 256 * 6
+    json.dumps(diag_256, allow_nan=False, ensure_ascii=False)
+
+    # 257 items still strictly rejected with MAX_ITEMS_EXCEEDED
+    sp_extra = replace(qc_proto.stack_spec, site_id="S256")
+    failing_257 = failing_batch + [replace(qc_proto, site_id="S256", stack_spec=sp_extra)]
+    with pytest.raises(DrillKeyStepError, match="MAX_ITEMS_EXCEEDED"):
+        guided_mouth_opening_and_key_diagnostics(failing_257)
+
+    # P2-2: Uninitialized object.__new__(ReviewGraph) and missing attributes raise DrillKeyStepError (never AttributeError)
+    qc_ok = evaluate_guided_mouth_opening_and_key_qc(_make_stack(site_id="R46"), thresholds=_make_thresholds())
+    uninit_rg = object.__new__(ReviewGraph)
+    with pytest.raises(DrillKeyStepError, match="INVALID_INTERNAL_CONTAINERS") as exc_uninit:
+        guided_mouth_opening_and_key_diagnostics([qc_ok], review_graph=uninit_rg)
+    assert exc_uninit.value.__cause__ is None
+
+    rg_no_a = ReviewGraph()
+    del rg_no_a.a
+    with pytest.raises(DrillKeyStepError, match="INVALID_INTERNAL_CONTAINERS"):
+        guided_mouth_opening_and_key_diagnostics([qc_ok], review_graph=rg_no_a)
+
+    rg_no_log = ReviewGraph()
+    del rg_no_log.log
+    with pytest.raises(DrillKeyStepError, match="INVALID_INTERNAL_CONTAINERS"):
+        guided_mouth_opening_and_key_diagnostics([qc_ok], review_graph=rg_no_log)
+
+    # Even if ReviewGraph.a and ReviewGraph.log are monkeypatched on the class, object.__new__(ReviewGraph) fails closed!
+    monkeypatch.setattr(ReviewGraph, "a", {}, raising=False)
+    monkeypatch.setattr(ReviewGraph, "log", [], raising=False)
+    with pytest.raises(DrillKeyStepError, match="INVALID_INTERNAL_CONTAINERS"):
+        guided_mouth_opening_and_key_diagnostics([qc_ok], review_graph=object.__new__(ReviewGraph))
+
+
+def test_20_r3_p3_1_so3_invariant_l2_vertex_welding_scale() -> None:
+    """P3-1: Vertex-welding scale uses SO(3)-invariant L_2 norm (zero topology flips across 16x SE(3) 1000 mm)."""
+    spec0 = _make_stack(site_id="R46")
+    thr = _make_thresholds(available_inter_arch_opening_mm=50.0, min_adjacent_tooth_clearance_mm=0.5)
+    p0 = np.asarray(spec0.platform_lps, dtype=np.float64)
+    a0 = np.asarray(spec0.axis_lps, dtype=np.float64)
+
+    # 1. Two disjoint open triangles inside L_2 radius <= 1.0 (around (8, 0, 10)) separated by a 1.3e-9 mm gap
+    # at a shared corner: L_2 scale = 1.0 -> weld_tol = 1.0e-9 mm < 1.3e-9 mm invariant under all SO(3) rotations
+    # (whereas L_inf rotated up to sqrt(3) or changed weld_tol across orientations, causing pinch-vertex flips).
+    s = 1.0 / math.sqrt(3.0)
+    cx, cy, cz = 8.0, 0.0, 10.0
+    gap = 1.3e-9
+    v_gap = np.array(
+        [
+            [cx, cy, cz],
+            [cx + s, cy + s, cz + s],
+            [cx + s, cy - s, cz + s],
+            [cx + gap, cy, cz],
+            [cx - s, cy - s, cz - s],
+            [cx - s, cy + s, cz - s],
+        ],
+        dtype=np.float64,
+    )
+    f_gap = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+
+    ref_gap = evaluate_guided_mouth_opening_and_key_qc(
+        spec0,
+        thresholds=thr,
+        adjacent_teeth_vertices_lps=v_gap,
+        adjacent_teeth_faces=f_gap,
+    )
+    assert ref_gap.mesh_topology_valid is True and ref_gap.passed is True
+
+    # 2. Unwelded inverted box [7,9]x[-1,1]x[9,11] (corners at L_2 radius sqrt(3) -> L_2 weld_tol = 1.732e-9 mm)
+    # with 1.3e-9 mm corner jitter: L_2 welds & rejects inverted box at identity AND across all 16 rotations!
+    v_box, f_box = _closed_box_mesh(7.0, 9.0, -1.0, 1.0, 9.0, 11.0)
+    f_inv = f_box[:, [0, 2, 1]]
+    v_soup_inv = v_box[f_inv].reshape(-1, 3).copy()
+    rng_j = np.random.default_rng(6600)
+    dirs = rng_j.normal(size=(len(v_soup_inv), 3))
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    v_soup_inv += (0.62e-9) * dirs  # pairwise distance <= 1.24e-9 < sqrt(3)*1e-9 (missed by L_inf=1e-9 at identity!)
+    f_soup_inv = np.arange(len(v_soup_inv), dtype=np.int64).reshape(-1, 3)
+
+    ref_inv = evaluate_guided_mouth_opening_and_key_qc(
+        spec0,
+        thresholds=thr,
+        adjacent_teeth_vertices_lps=v_soup_inv,
+        adjacent_teeth_faces=f_soup_inv,
+    )
+    assert ref_inv.mesh_topology_valid is False and ref_inv.failure_reasons == ("MESH_TOPOLOGY_INVALID",)
+
+    for seed in range(6600, 6616):
+        rot, t_vec = _se3_1000mm(seed)
+        sp_t = replace(
+            spec0,
+            platform_lps=tuple((rot @ p0 + t_vec).tolist()),  # type: ignore[arg-type]
+            axis_lps=tuple((rot @ a0).tolist()),  # type: ignore[arg-type]
+        )
+        q_gap_t = evaluate_guided_mouth_opening_and_key_qc(
+            sp_t,
+            thresholds=thr,
+            adjacent_teeth_vertices_lps=v_gap @ rot.T + t_vec,
+            adjacent_teeth_faces=f_gap,
+        )
+        assert q_gap_t.mesh_topology_valid is True and q_gap_t.passed is True, f"gap flipped at seed={seed}"
+
+        q_inv_t = evaluate_guided_mouth_opening_and_key_qc(
+            sp_t,
+            thresholds=thr,
+            adjacent_teeth_vertices_lps=v_soup_inv @ rot.T + t_vec,
+            adjacent_teeth_faces=f_soup_inv,
+        )
+        assert q_inv_t.mesh_topology_valid is False and q_inv_t.failure_reasons == (
+            "MESH_TOPOLOGY_INVALID",
+        ), f"inv box flipped at seed={seed}"
+
+
 def run_real_cases_smoke_cli() -> int:
     """Standalone smoke entrypoint for headless PythonSlicer 3.9.10 verification on real_lower & real_upper."""
     bundle_root = _find_demo_bundles_dir()

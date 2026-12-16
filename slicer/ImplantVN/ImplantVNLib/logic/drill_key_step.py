@@ -10,7 +10,7 @@ from dataclasses import fields
 from fractions import Fraction
 import json
 import math
-from typing import Any, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 import unicodedata
 
 from ivn.drill_key_qc import (
@@ -54,12 +54,14 @@ _ORIG_VALIDATE_CLEAN_ID = validate_clean_identifier
 _ORIG_VALIDATE_NESTED = validate_clean_nested_payload
 _ORIG_VALIDATE_DC_DICT = validate_strict_dataclass_dict
 _ORIG_VALIDATE_REASONS = validate_closed_failure_reasons
+_ORIG_UNICODE_NORMALIZE = unicodedata.normalize
 _ORIG_JSON_ENCODER = json.encoder.JSONEncoder(allow_nan=False, ensure_ascii=False)
 
 _MAX_GEOM_MAG_MM = 1_000_000.0
 _UNIT_NORM_TOL = 1e-9
 _BOUNDARY_TOL_REL = 1e-9
 _MAX_QC_ITEMS = 256
+_MAX_SUMMARY_NODES = 20_000
 
 
 def _boundary_tol(thr: float) -> float:
@@ -371,14 +373,27 @@ def _verify_review_graph_read_only(review_graph: object) -> int:
         if base is object:
             break
         cls_dict = base.__dict__
+        dict_desc = cls_dict.get("__dict__")
+        if dict_desc is not None and type(dict_desc).__name__ not in ("getset_descriptor", "member_descriptor"):
+            raise DrillKeyStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
         for attr_name in ("a", "log"):
             if attr_name in cls_dict:
                 desc = cls_dict[attr_name]
                 if hasattr(desc, "__get__") or hasattr(desc, "__set__") or hasattr(desc, "__delete__"):
                     raise DrillKeyStepError("review_graph: DESCRIPTOR_SHADOWING_DETECTED")
-    raw_a = object.__getattribute__(review_graph, "a")
-    raw_log = object.__getattribute__(review_graph, "log")
-    if type(raw_a) is not dict or type(raw_log) is not list:
+    try:
+        raw_rg_dict = object.__getattribute__(review_graph, "__dict__")
+        raw_a = object.__getattribute__(review_graph, "a")
+        raw_log = object.__getattribute__(review_graph, "log")
+    except AttributeError:
+        raise DrillKeyStepError("review_graph: INVALID_INTERNAL_CONTAINERS") from None
+    if (
+        type(raw_rg_dict) is not dict
+        or "a" not in raw_rg_dict
+        or "log" not in raw_rg_dict
+        or type(raw_a) is not dict
+        or type(raw_log) is not list
+    ):
         raise DrillKeyStepError("review_graph: INVALID_INTERNAL_CONTAINERS")
     return len(raw_a)
 
@@ -416,13 +431,13 @@ def guided_mouth_opening_and_key_diagnostics(
         raise DrillKeyStepError("qc_results: INVALID_SEQUENCE_CONTAINER")
 
     serialized_items: List[Dict[str, Any]] = []
-    seen_site_ids_nfc: set[str] = set()
+    seen_site_ids_nfkc: Set[str] = set()
     for idx, item in enumerate(seq):
         ser = _independently_verify_and_serialize_qc(item, idx)
-        norm_sid = unicodedata.normalize("NFC", ser["site_id"])
-        if norm_sid in seen_site_ids_nfc:
+        norm_sid = _ORIG_UNICODE_NORMALIZE("NFKC", ser["site_id"])
+        if norm_sid in seen_site_ids_nfkc:
             raise DrillKeyStepError("qc_results: DUPLICATE_SITE_ID")
-        seen_site_ids_nfc.add(norm_sid)
+        seen_site_ids_nfkc.add(norm_sid)
         serialized_items.append(ser)
 
     n_sites = len(serialized_items)
@@ -430,7 +445,7 @@ def guided_mouth_opening_and_key_diagnostics(
     n_failed = n_sites - n_passed
 
     combined_reasons: List[str] = []
-    seen_reasons: set[str] = set()
+    seen_reasons: Set[str] = set()
     blocking_reasons: List[str] = []
     failed_site_ids: List[str] = []
 
@@ -503,6 +518,6 @@ def guided_mouth_opening_and_key_diagnostics(
         "review_graph_mutated": False,
     }
 
-    _ORIG_VALIDATE_NESTED(summary)
+    _ORIG_VALIDATE_NESTED(summary, max_nodes=_MAX_SUMMARY_NODES)
     _ORIG_JSON_ENCODER.encode(summary)
     return summary
