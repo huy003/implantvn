@@ -28,6 +28,7 @@ Quy ước bắt buộc (AGENTS.md, ENVIRONMENT.md & I008):
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 
@@ -39,7 +40,7 @@ from scipy.spatial.transform import Rotation
 from ivn.frames import apply as apply_transform
 from ivn.frames import assert_rigid
 from ivn.geom.dicom_io import Volume
-from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches
+from ivn.geom.grid import GeometryError, LabelMap, assert_affine_matches, validate_voxel_affine
 
 
 class RegistrationError(Exception):
@@ -153,6 +154,9 @@ class RegistrationResult:
 # Hằng số số học nội bộ (không phải ngưỡng lâm sàng, không phải ngưỡng HU)
 # ---------------------------------------------------------------------------
 _DET_TOL = 1e-4
+_COINCIDENT_LANDMARK_MM = 1e-6
+_VOLUME_SPACING_TOL_MM = 1e-4
+_VALID_VOLUME_FRAMES = frozenset({"CBCT_LPS", "DICOM LPS (mm)"})
 _MIN_NORMAL_AGREEMENT = 0.5  # cos(60 deg): chống khóa nhầm hàm đối diện
 _ICP_STAGES_MM: tuple[tuple[float, int], ...] = (
     (4.0, 40),
@@ -324,35 +328,77 @@ def _validate_volume(vol: Volume) -> tuple[np.ndarray, tuple[float, float, float
     if not isinstance(vol, Volume):
         raise RegistrationError("cbct_volume không phải Volume hợp lệ")
     data = vol.data
-    if not isinstance(data, np.ndarray) or data.ndim != 3:
+    if not isinstance(data, np.ndarray) or np.ma.isMaskedArray(data) or data.ndim != 3:
         raise RegistrationError("Volume.data phải là mảng numpy 3D [k, j, i]")
     if data.dtype == bool or not np.issubdtype(data.dtype, np.number):
         raise RegistrationError(f"Volume.data phải có kiểu số, nhận dtype={data.dtype}")
     if min(data.shape) < 2:
         raise RegistrationError(f"Volume.data quá nhỏ: shape={data.shape}")
 
+    if not isinstance(vol.affine, np.ndarray):
+        raw_obj = np.asarray(vol.affine, dtype=object)
+        if any(_is_bool(x) for x in raw_obj.flat):
+            raise RegistrationError("Volume.affine không được có kiểu bool")
     raw_aff = np.asarray(vol.affine)
-    if raw_aff.dtype == bool:
-        raise RegistrationError("Volume.affine không được có kiểu bool")
+    if raw_aff.dtype == bool or np.ma.isMaskedArray(vol.affine):
+        raise RegistrationError("Volume.affine không được có kiểu bool hoặc masked")
     try:
-        aff = np.asarray(raw_aff, dtype=np.float64)
-    except (TypeError, ValueError) as exc:
-        raise RegistrationError(f"Volume.affine không hợp lệ: {exc}") from exc
-    if aff.shape != (4, 4) or not np.all(np.isfinite(aff)):
-        raise RegistrationError("Volume.affine phải là ma trận 4x4 hữu hạn")
-    if not np.allclose(aff[3], [0.0, 0.0, 0.0, 1.0], atol=1e-6):
-        raise RegistrationError("Hàng cuối Volume.affine phải là [0, 0, 0, 1]")
-    if abs(float(np.linalg.det(aff[:3, :3]))) <= 1e-12:
-        raise RegistrationError("Volume.affine suy biến (không khả nghịch)")
+        aff = validate_voxel_affine(vol.affine, name="Volume.affine")
+    except GeometryError as exc:
+        raise RegistrationError(str(exc)) from exc
 
-    if len(vol.spacing) != 3:
+    if not isinstance(vol.spacing, (tuple, list, np.ndarray)) or len(vol.spacing) != 3:
         raise RegistrationError("Volume.spacing phải gồm 3 thành phần (sx, sy, sz)")
     sx = _require_finite_float(vol.spacing[0], "Volume.spacing[0]")
     sy = _require_finite_float(vol.spacing[1], "Volume.spacing[1]")
     sz = _require_finite_float(vol.spacing[2], "Volume.spacing[2]")
     if sx <= 0.0 or sy <= 0.0 or sz <= 0.0:
         raise RegistrationError(f"Volume.spacing phải > 0, nhận {(sx, sy, sz)}")
-    return aff, (sx, sy, sz)
+
+    sp = (sx, sy, sz)
+    sp_col = tuple(float(x) for x in np.linalg.norm(aff[:3, :3], axis=0))
+    if any(abs(sp[i] - sp_col[i]) > _VOLUME_SPACING_TOL_MM for i in range(3)):
+        raise RegistrationError(
+            f"Volume.spacing {sp} không khớp độ dài cột của Volume.affine {sp_col}"
+        )
+
+    if vol.provenance is not None and not isinstance(vol.provenance, Mapping):
+        raise RegistrationError("Volume.provenance phải là mapping hoặc None")
+    if isinstance(vol.provenance, Mapping) and "frame" in vol.provenance:
+        vframe = vol.provenance["frame"]
+        if not isinstance(vframe, str) or vframe not in _VALID_VOLUME_FRAMES:
+            raise RegistrationError(
+                f"Volume.provenance['frame']: hệ tọa độ không phải CBCT_LPS/DICOM LPS, nhận {vframe!r}"
+            )
+    return aff, sp
+
+
+def _distinct_point_mask(points: np.ndarray, *, tol_mm: float = _COINCIDENT_LANDMARK_MM) -> np.ndarray:
+    """Keep the first of coincident 3D samples within ``tol_mm`` (deterministic)."""
+    n = len(points)
+    if n <= 1:
+        return np.ones(n, dtype=bool)
+    tree = cKDTree(points)
+    keep = np.ones(n, dtype=bool)
+    counts = tree.query_ball_point(points, tol_mm, return_length=True)
+    for i in np.flatnonzero(counts > 1):
+        if keep[i]:
+            keep[tree.query_ball_point(points[i], tol_mm)] = False
+            keep[i] = True
+    return keep
+
+
+def _has_point_overlap(
+    a: np.ndarray,
+    b: np.ndarray,
+    *,
+    tol_mm: float = _COINCIDENT_LANDMARK_MM,
+) -> bool:
+    """Return True if any point in ``a`` lies within ``tol_mm`` of any point in ``b``."""
+    if len(a) == 0 or len(b) == 0:
+        return False
+    dists, _ = cKDTree(b).query(a, k=1)
+    return bool(np.any(dists <= tol_mm))
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +568,7 @@ def tooth_initial_pose(
         quadrants = (1, 2) if jaw == "upper" else (3, 4)
         if any(i // 10 not in quadrants or not 1 <= i % 10 <= 8 for i in ids):
             raise RegistrationError(f"{name}: invalid FDI or wrong jaw")
-        if len(np.unique(points, axis=0)) != len(points):
+        if not _distinct_point_mask(points).all():
             raise RegistrationError(f"{name}: duplicate centers")
         return ids, points
 
@@ -2372,6 +2418,8 @@ def register_ios_to_cbct(
             raise RegistrationError(
                 f"eval_landmarks_ios {eval_ios.shape} và eval_landmarks_cbct {eval_cbct.shape} phải cùng shape"
             )
+        if not _distinct_point_mask(eval_ios).all() or not _distinct_point_mask(eval_cbct).all():
+            raise RegistrationError("eval_landmarks chứa điểm trùng lặp trên phía IOS hoặc CBCT")
 
     # Kiểm tra đầu vào CBCT (Volume hoặc surface tuple)
     is_volume = isinstance(cbct_volume_or_surface, Volume)
@@ -2396,13 +2444,29 @@ def register_ios_to_cbct(
     )
     if all(s.reason == "outside_fov" for s in support):
         raise RegistrationError("Tất cả landmark ngoài FOV CBCT: " + ", ".join(s.landmark_id for s in support))
+    raw_fit_has_duplicates = not (
+        bool(_distinct_point_mask(fit_ios).all()) and bool(_distinct_point_mask(fit_cbct).all())
+    )
     # Mesh-only callers still receive geometric QC, explicitly without an enamel verdict.
     if landmark_volume is not None:
         keep = np.array([s.supported is True for s in support])
         fit_ios, fit_cbct = fit_ios[keep], fit_cbct[keep]
+    if eval_ios is not None and eval_cbct is not None:
+        if _has_point_overlap(fit_ios, eval_ios) or _has_point_overlap(fit_cbct, eval_cbct):
+            raise RegistrationError("eval_landmarks trùng với fit_landmarks (rò rỉ mốc kiểm định)")
+    fit_ios_distinct = _distinct_point_mask(fit_ios)
+    fit_cbct_distinct = _distinct_point_mask(fit_cbct)
+    fit_has_duplicates = raw_fit_has_duplicates or not (
+        bool(fit_ios_distinct.all()) and bool(fit_cbct_distinct.all())
+    )
+    fit_indep_mask = fit_ios_distinct & fit_cbct_distinct
+    fit_ios_indep = fit_ios[fit_indep_mask]
+    fit_cbct_indep = fit_cbct[fit_indep_mask]
     support_metrics = {
         "landmark_enamel_evaluated": landmark_volume is not None and all(s.supported is not None for s in support),
         "landmark_enamel_rejected": len(support) - len(fit_cbct) if landmark_volume is not None else None,
+        "duplicate_fit_landmarks": fit_has_duplicates,
+        "independent_fit_pairs": int(len(fit_ios_indep)),
     }
     ios_normals = _compute_vertex_normals(ios_v, ios_f)
     valid_ios_mask = np.linalg.norm(ios_normals, axis=1) > 1e-9
@@ -2410,20 +2474,21 @@ def register_ios_to_cbct(
         raise RegistrationError("Lưới IOS suy biến: không có đủ đỉnh có pháp tuyến hợp lệ")
 
     # Bước 1: Chẩn đoán chirality, scale landmark, độ trải và tiền căn chỉnh cứng Kabsch
-    n_pairs = int(len(fit_ios))
-    det_rotation, lm_scale, intrinsic_spread_ratio = _analyze_landmarks(fit_ios, fit_cbct)
-    lm_chirality_degenerate = _landmarks_chirality_degenerate(fit_ios, fit_cbct)
+    # Chỉ đếm và phân tích các cặp tương ứng độc lập (không trùng tọa độ ở bất kỳ phía nào).
+    n_pairs = int(len(fit_ios_indep))
+    det_rotation, lm_scale, intrinsic_spread_ratio = _analyze_landmarks(fit_ios_indep, fit_cbct_indep)
+    lm_chirality_degenerate = _landmarks_chirality_degenerate(fit_ios_indep, fit_cbct_indep)
     spread_ratio = intrinsic_spread_ratio
 
     if n_pairs >= 3:
-        t_init = _kabsch_se3(fit_ios, fit_cbct)
+        t_init = _kabsch_se3(fit_ios_indep, fit_cbct_indep)
     else:
         t_init = np.eye(4, dtype=np.float64)
         assert_rigid(t_init, name="T_init_fallback")
 
     # Bước 2: Chặn sớm CHỈ với các lỗi tiền ICP bất khả hồi (phản chiếu, sai đơn vị nghiêm trọng,
-    # thẳng hàng, thiếu mốc/răng). Các sai số lấy mẫu scale nhỏ do nhiễu landmark (~2–6%) và lệch
-    # tỷ lệ vừa (vd 1.15x/0.87x) sẽ đi qua ICP rồi được thẩm định lại trên bề mặt dày đặc.
+    # thẳng hàng, thiếu mốc/răng, hoặc trùng mốc fit). Các sai số lấy mẫu scale nhỏ do nhiễu landmark
+    # (~2–6%) và lệch tỷ lệ vừa (vd 1.15x/0.87x) sẽ đi qua ICP rồi được thẩm định lại trên bề mặt dày đặc.
     gross_scale_limit = max(_PRE_ICP_GROSS_SCALE_DEV, float(config.max_scale_deviation))
     pre_scale_bad = (
         lm_scale is None
@@ -2434,18 +2499,19 @@ def register_ios_to_cbct(
     pre_pairs_bad = n_pairs < int(config.min_landmark_pairs)
     pre_spread_bad = spread_ratio < float(config.min_landmark_spread_ratio)
     pre_teeth_bad = (ref_teeth is not None) and (ref_teeth < int(config.min_reference_teeth))
+    pre_dup_bad = fit_has_duplicates
 
-    if pre_det_bad or pre_scale_bad or pre_pairs_bad or pre_spread_bad or pre_teeth_bad:
+    if pre_det_bad or pre_scale_bad or pre_pairs_bad or pre_spread_bad or pre_teeth_bad or pre_dup_bad:
         t_final = (supplied_pose.copy() if fixed_transform_ios_to_cbct is not None
                    else _orthonormalize_se3(t_init, name="transform_ios_to_cbct"))
         heldout_tre: float | None = None
         if eval_ios is not None and eval_cbct is not None:
             heldout_tre = _rms_distance(apply_transform(t_final, eval_ios), eval_cbct)
-        # Report the returned pose on the supported pairs only. No ICP delta
+        # Report the returned pose on the supported independent pairs only. No ICP delta
         # exists on this path, and a fallback identity is not a landmark fit.
-        if not pre_pairs_bad:
+        if not pre_pairs_bad and not pre_dup_bad:
             support_metrics["landmark_rms_at_pose_mm"] = _rms_distance(
-                apply_transform(t_final, fit_ios), fit_cbct
+                apply_transform(t_final, fit_ios_indep), fit_cbct_indep
             )
             support_metrics["landmark_rms_pairs"] = n_pairs
         gate = evaluate_registration_gates(
@@ -2463,6 +2529,8 @@ def register_ios_to_cbct(
             icp_converged=None,
             extra_metrics=support_metrics,
         )
+        if pre_dup_bad:
+            gate = GateReport(False, (*gate.failed_gates, "duplicate_fit_landmarks"), gate.metrics)
         return RegistrationResult(
             transform_ios_to_cbct=t_final,
             heldout_tre_mm=heldout_tre,
