@@ -1,0 +1,1413 @@
+"""V2-137 (BSP-M7-07 / BSP-M8-04): Comprehensive analytical, SE(3) 1000 mm, mesh-welding,
+adversarial tamper/monkeypatch, zero-echo PHI/DICOM/F06, ReviewGraph, and real-bundle test suite
+for Custom Ti-Base / Hybrid Abutment Emergence-Profile & Cement-Margin QC.
+"""
+from __future__ import annotations
+
+import collections
+from copy import deepcopy
+import dataclasses
+import json
+import math
+import os
+from pathlib import Path
+import sys
+from typing import Callable, List, Optional, Sequence, Tuple
+import unicodedata
+
+import numpy as np
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SLICER_LIB_PARENT = _REPO_ROOT / "slicer" / "ImplantVN"
+for _p in (str(_REPO_ROOT), str(_SLICER_LIB_PARENT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import ivn.custom_abutment_qc as abt_mod  # noqa: E402
+from ivn.custom_abutment_qc import (  # noqa: E402
+    CUSTOM_ABUTMENT_FAILURE_REASONS,
+    CustomAbutmentError,
+    CustomAbutmentQC,
+    CustomAbutmentSpec,
+    CustomAbutmentThresholds,
+    INDEXING_GEOMETRIES,
+    evaluate_custom_abutment_qc,
+)
+import ivn.phi_f06_guard as guard_mod  # noqa: E402
+from ivn.review import Artifact, ReviewError, ReviewGraph  # noqa: E402
+
+try:
+    from ImplantVNLib.logic.custom_abutment_step import (  # noqa: E402
+        CustomAbutmentStepError,
+        custom_abutment_diagnostics,
+    )
+except ModuleNotFoundError as _exc:
+    if _exc.name != "pydicom":
+        raise
+    import importlib.util as _ilu
+
+    _step_path = _SLICER_LIB_PARENT / "ImplantVNLib" / "logic" / "custom_abutment_step.py"
+    _step_spec = _ilu.spec_from_file_location("custom_abutment_step_standalone", _step_path)
+    assert _step_spec is not None and _step_spec.loader is not None
+    _step_mod = _ilu.module_from_spec(_step_spec)
+    _step_spec.loader.exec_module(_step_mod)
+    CustomAbutmentStepError = _step_mod.CustomAbutmentStepError
+    custom_abutment_diagnostics = _step_mod.custom_abutment_diagnostics
+
+
+# =============================================================================
+# Analytical Mesh & Rigid-Transform Helpers
+# =============================================================================
+
+
+def _default_thresholds(**overrides: float) -> CustomAbutmentThresholds:
+    base = dict(
+        max_subgingival_cement_depth_mm=1.50,
+        max_supragingival_margin_exposure_mm=0.0,
+        min_chimney_retention_height_mm=4.0,
+        max_emergence_flare_angle_deg=45.0,
+        min_indexing_clearance_mm=0.01,
+        max_indexing_clearance_mm=0.04,
+        max_soft_tissue_blanching_mm=0.50,
+    )
+    base.update(overrides)
+    return CustomAbutmentThresholds(**base)
+
+
+def _default_spec(**overrides: object) -> CustomAbutmentSpec:
+    base = dict(
+        site_id="Site-11",
+        platform_center_lps=(0.0, 0.0, 0.0),
+        axis_apical_to_coronal_lps=(0.0, 0.0, 1.0),
+        platform_radius_mm=2.0,
+        gingival_cuff_height_mm=2.2,
+        chimney_height_mm=4.5,
+        chimney_radius_mm=1.8,
+        indexing_geometry="internal_hex",
+        indexing_radial_clearance_mm=0.02,
+        margin_curve_lps=(),
+    )
+    base.update(overrides)
+    return CustomAbutmentSpec(**base)  # type: ignore[arg-type]
+
+
+def _make_grid_surface(
+    z_fn: Callable[[float, float], float],
+    *,
+    u_range: Tuple[float, float] = (-8.0, 8.0),
+    v_range: Tuple[float, float] = (-8.0, 8.0),
+    nu: int = 16,
+    nv: int = 16,
+) -> Tuple[np.ndarray, np.ndarray]:
+    us = np.linspace(u_range[0], u_range[1], nu + 1, dtype=np.float64)
+    vs = np.linspace(v_range[0], v_range[1], nv + 1, dtype=np.float64)
+    verts: List[Tuple[float, float, float]] = []
+    for j in range(nv + 1):
+        for i in range(nu + 1):
+            u, v = float(us[i]), float(vs[j])
+            verts.append((u, v, float(z_fn(u, v))))
+    faces: List[Tuple[int, int, int]] = []
+    stride = nu + 1
+    for j in range(nv):
+        for i in range(nu):
+            a = j * stride + i
+            b = a + 1
+            c = a + stride + 1
+            d = a + stride
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _make_flat_plane(z_level: float, half_size: float = 10.0) -> Tuple[np.ndarray, np.ndarray]:
+    v = np.array(
+        [
+            [-half_size, -half_size, z_level],
+            [half_size, -half_size, z_level],
+            [half_size, half_size, z_level],
+            [-half_size, half_size, z_level],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+    return v, f
+
+
+def _make_closed_gingival_slab(
+    z_bot: float = -1.5,
+    z_top: float = 3.0,
+    half_size: float = 8.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed outward-oriented rectangular gingival slab (positive signed volume)."""
+    s = half_size
+    v = np.array(
+        [
+            [-s, -s, z_bot],
+            [s, -s, z_bot],
+            [s, s, z_bot],
+            [-s, s, z_bot],
+            [-s, -s, z_top],
+            [s, -s, z_top],
+            [s, s, z_top],
+            [-s, s, z_top],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 2, 1], [0, 3, 2],  # bottom (-z)
+            [4, 5, 6], [4, 6, 7],  # top (+z)
+            [0, 1, 5], [0, 5, 4],  # front (-y)
+            [1, 2, 6], [1, 6, 5],  # right (+x)
+            [2, 3, 7], [2, 7, 6],  # back (+y)
+            [3, 0, 4], [3, 4, 7],  # left (-x)
+        ],
+        dtype=np.int64,
+    )
+    return v, f
+
+
+def _make_sulcus_funnel_with_crest(
+    *,
+    r_sulcus_bot: float = 2.3,
+    r_sulcus_top: float = 2.3,
+    r_outer: float = 10.0,
+    z_bot: float = 0.0,
+    z_crest: float = 3.5,
+    n_seg: int = 48,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Clean open manifold gingival sulcus wall + horizontal top crest flange.
+
+    Inner wall runs from ``(r_sulcus_bot, z_bot)`` to ``(r_sulcus_top, z_crest)``;
+    coronal crest flange runs from ``r_sulcus_top`` to ``r_outer`` at ``z = z_crest``.
+    Outward normals point into the oral cavity (``+z`` on top crest, inward ``-r`` on sulcus wall).
+    """
+    thetas = np.linspace(0.0, 2.0 * math.pi, n_seg, endpoint=False)
+    verts: List[Tuple[float, float, float]] = []
+    # Ring 0: sulcus bottom; Ring 1: sulcus crest rim; Ring 2: outer crest boundary
+    for th in thetas:
+        c, s = math.cos(float(th)), math.sin(float(th))
+        verts.append((r_sulcus_bot * c, r_sulcus_bot * s, z_bot))
+    for th in thetas:
+        c, s = math.cos(float(th)), math.sin(float(th))
+        verts.append((r_sulcus_top * c, r_sulcus_top * s, z_crest))
+    for th in thetas:
+        c, s = math.cos(float(th)), math.sin(float(th))
+        verts.append((r_outer * c, r_outer * s, z_crest))
+
+    faces: List[Tuple[int, int, int]] = []
+    for k in range(n_seg):
+        kn = (k + 1) % n_seg
+        # Sulcus inner wall (outward normal points inward toward axis)
+        b0, b1 = k, kn
+        t0, t1 = n_seg + k, n_seg + kn
+        faces.append((b0, t1, b1))
+        faces.append((b0, t0, t1))
+        # Top crest annulus (outward normal points +z)
+        o0, o1 = 2 * n_seg + k, 2 * n_seg + kn
+        faces.append((t0, o0, o1))
+        faces.append((t0, o1, t1))
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def _make_scalloped_curve(
+    *,
+    radius_mm: float = 2.8,
+    z_fn: Callable[[float], float],
+    n_pts: int = 36,
+) -> Tuple[Tuple[float, float, float], ...]:
+    thetas = np.linspace(0.0, 2.0 * math.pi, n_pts, endpoint=False)
+    return tuple(
+        (radius_mm * math.cos(float(th)), radius_mm * math.sin(float(th)), float(z_fn(float(th))))
+        for th in thetas
+    )
+
+
+def _random_se3_1000mm(seed: int) -> Tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    a = rng.standard_normal((3, 3))
+    q, r = np.linalg.qr(a)
+    d = np.sign(np.diag(r))
+    d[d == 0] = 1.0
+    rot = q * d[None, :]
+    if np.linalg.det(rot) < 0:
+        rot[:, 0] *= -1.0
+    t_dir = rng.standard_normal(3)
+    t_vec = (t_dir / np.linalg.norm(t_dir)) * 1000.0
+    return rot, t_vec
+
+
+def _apply_se3_pts(pts: np.ndarray, rot: np.ndarray, t_vec: np.ndarray) -> np.ndarray:
+    return (rot @ pts.T).T + t_vec[None, :]
+
+
+def _apply_se3_spec(spec: CustomAbutmentSpec, rot: np.ndarray, t_vec: np.ndarray) -> CustomAbutmentSpec:
+    p_new = tuple(float(x) for x in (rot @ np.array(spec.platform_center_lps) + t_vec))
+    a_new = tuple(float(x) for x in (rot @ np.array(spec.axis_apical_to_coronal_lps)))
+    if spec.margin_curve_lps:
+        c_arr = _apply_se3_pts(np.asarray(spec.margin_curve_lps, dtype=np.float64), rot, t_vec)
+        c_new = tuple((float(r[0]), float(r[1]), float(r[2])) for r in c_arr)
+    else:
+        c_new = ()
+    return dataclasses.replace(
+        spec,
+        platform_center_lps=p_new,
+        axis_apical_to_coronal_lps=a_new,
+        margin_curve_lps=c_new,
+    )
+
+
+def _unweld_triangle_soup(verts: np.ndarray, faces: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Convert an indexed triangle mesh into an STL-style unwelded triangle soup."""
+    soup_v = verts[faces.ravel()].copy()
+    soup_f = np.arange(len(soup_v), dtype=np.int64).reshape(-1, 3)
+    return soup_v, soup_f
+
+
+# =============================================================================
+# 1. Analytical Anterior Scalloped Margin PASS & Circular Cuff Analytical Checks
+# =============================================================================
+
+
+def test_01_analytical_anterior_scalloped_margin_pass_and_closed_slab() -> None:
+    # Anterior scalloped gingival crest: linear-in-y^2 (or exact planar-compatible scallop)
+    # Build exact flat-crest + papillae-aligned scalloped curve where z_g = z_m + 0.70 mm identically!
+    def z_gingiva(u: float, v: float) -> float:
+        return 3.0 + 0.12 * v  # tilted anterior crest rising 0.12 mm/mm toward mesial papilla
+
+    v_g, f_g = _make_grid_surface(z_gingiva, nu=8, nv=8)
+    # Margin curve sits exactly 0.70 mm subgingival at every point on the 360-deg curve,
+    # radius = 2.8 mm from R_p = 2.0 mm -> min z_m = 2.3 - 0.12*2.8 = 1.964 mm -> max flare = atan2(0.8, 1.964).
+    curve = _make_scalloped_curve(
+        radius_mm=2.8,
+        z_fn=lambda th: (3.0 + 0.12 * 2.8 * math.sin(th)) - 0.70,
+        n_pts=48,
+    )
+    spec = _default_spec(
+        site_id="Anterior-11",
+        platform_radius_mm=2.0,
+        gingival_cuff_height_mm=2.3,
+        chimney_height_mm=4.5,
+        indexing_geometry="internal_hex",
+        indexing_radial_clearance_mm=0.025,
+        margin_curve_lps=curve,
+    )
+    th = _default_thresholds()
+    qc = evaluate_custom_abutment_qc(spec, v_g, f_g, thresholds=th, is_esthetic_zone=True, case_id="ABT-11")
+
+    expected_min_z = min(pt[2] for pt in curve)
+    expected_flare = math.degrees(math.atan2(2.8 - 2.0, expected_min_z))
+
+    assert qc.status == "PASS" and qc.passed is True
+    assert qc.failure_reasons == ()
+    assert qc.used_explicit_margin_curve is True
+    assert qc.margin_coverage_fraction == pytest.approx(1.0, abs=1e-12)
+    assert qc.max_subgingival_cement_depth_mm == pytest.approx(0.70, abs=1e-12)
+    assert qc.max_supragingival_margin_exposure_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc.mean_cement_margin_depth_mm == pytest.approx(0.70, abs=1e-12)
+    assert qc.max_emergence_flare_angle_deg == pytest.approx(expected_flare, abs=1e-12)
+    assert qc.max_soft_tissue_blanching_mm == pytest.approx(0.0, abs=1e-12)
+    assert qc.evidence_tier == "ESTIMATED"
+    assert qc.review_mode == "draft_ai"
+    assert qc.requires_doctor_confirmation is True
+
+    # Analytical circular cuff (margin_curve_lps omitted) on tilted plane z(u,v) = 3.0 + 0.5*u:
+    # For R=2.0, h_cuff=2.5: z_g(phi) = 3.0 + 1.0 cos(phi), depth = 0.5 + 1.0 cos(phi)
+    # -> max_sub = 1.5, max_sup = 0.5, mean_depth = 0.5!
+    v_tilt, f_tilt = _make_grid_surface(lambda u, v: 3.0 + 0.5 * u, nu=2, nv=2)
+    spec_circ = _default_spec(
+        site_id="Circ-12",
+        platform_radius_mm=2.0,
+        gingival_cuff_height_mm=2.5,
+        margin_curve_lps=(),
+    )
+    qc_circ = evaluate_custom_abutment_qc(
+        spec_circ,
+        v_tilt,
+        f_tilt,
+        thresholds=_default_thresholds(max_subgingival_cement_depth_mm=1.6, max_supragingival_margin_exposure_mm=0.6),
+        is_esthetic_zone=True,
+    )
+    assert qc_circ.status == "PASS" and qc_circ.used_explicit_margin_curve is False
+    assert qc_circ.margin_perimeter_mm == pytest.approx(2.0 * math.pi * 2.0, abs=1e-12)
+    assert qc_circ.margin_coverage_fraction == pytest.approx(1.0, abs=1e-12)
+    assert qc_circ.max_subgingival_cement_depth_mm == pytest.approx(1.5, abs=1e-12)
+    assert qc_circ.max_supragingival_margin_exposure_mm == pytest.approx(0.5, abs=1e-12)
+    assert qc_circ.mean_cement_margin_depth_mm == pytest.approx(0.5, abs=1e-12)
+    assert qc_circ.max_emergence_flare_angle_deg == pytest.approx(0.0, abs=1e-12)
+
+    # Closed outward gingival slab (z in [-1.5, 3.0]): apical back-face at z=-1.5 MUST be culled!
+    v_slab, f_slab = _make_closed_gingival_slab(z_bot=-1.5, z_top=3.0)
+    qc_slab = evaluate_custom_abutment_qc(
+        _default_spec(gingival_cuff_height_mm=2.1, margin_curve_lps=()),
+        v_slab,
+        f_slab,
+        thresholds=th,
+    )
+    assert qc_slab.status == "PASS"
+    assert qc_slab.max_subgingival_cement_depth_mm == pytest.approx(0.90, abs=1e-12)
+    assert qc_slab.max_supragingival_margin_exposure_mm == pytest.approx(0.0, abs=1e-12)
+
+
+# =============================================================================
+# 2. Localized Interproximal Deep Subgingival Cement Line FAIL (No Blind Spots!)
+# =============================================================================
+
+
+def test_02_localized_interproximal_deep_subgingival_pocket_and_segment_interior_catch() -> None:
+    # (a) Explicit scalloped curve with localized interproximal deep pocket (2.35 mm > 1.50 mm).
+    v_g, f_g = _make_flat_plane(z_level=3.5)
+    curve = _make_scalloped_curve(
+        radius_mm=2.6,
+        z_fn=lambda th: 2.8 - 1.65 * math.exp(-((th - 0.5 * math.pi) / 0.12) ** 2),
+        n_pts=64,
+    )
+    qc_deep = evaluate_custom_abutment_qc(
+        _default_spec(margin_curve_lps=curve),
+        v_g,
+        f_g,
+        thresholds=_default_thresholds(max_subgingival_cement_depth_mm=1.50),
+    )
+    expected_depth = max(3.5 - pt[2] for pt in curve)
+    assert expected_depth > 2.30
+    assert qc_deep.status == "FAIL" and qc_deep.passed is False
+    assert qc_deep.failure_reasons == ("CEMENT_MARGIN_TOO_DEEP_SUBGINGIVAL",)
+    assert qc_deep.max_subgingival_cement_depth_mm == pytest.approx(expected_depth, abs=1e-12)
+
+    # (b) ZERO vertex-only blind spots!
+    # Coarse 4-vertex square margin at (u, v) = (±3, ±3), z = 2.0.
+    # Every vertex of the margin sits under flat gingiva z = 2.5 (safe 0.50 mm depth!),
+    # while a narrow 0.4 mm triangular gingival papilla peak rises to z = 4.40 (depth = 2.40 mm!)
+    # strictly in the MIDDLE of the top edge (u = 0.0, v = 3.0), far from all 4 margin vertices!
+    sq_curve = (
+        (-3.0, -3.0, 2.0),
+        (3.0, -3.0, 2.0),
+        (3.0, 3.0, 2.0),
+        (-3.0, 3.0, 2.0),
+    )
+    # Build clean manifold flat sheet z = 2.5 with a sharp localized pyramid peak at (0.0, 3.0, 4.40)
+    # spanning u in [-0.2, 0.2], v in [2.8, 3.2] inside the surrounding [-6, 6]^2 plane.
+    us = [-6.0, -0.2, 0.0, 0.2, 6.0]
+    vs = [-6.0, 2.8, 3.0, 3.2, 6.0]
+    verts_list: List[Tuple[float, float, float]] = []
+    for y in vs:
+        for x in us:
+            z = 4.40 if (x == 0.0 and y == 3.0) else 2.50
+            verts_list.append((x, y, z))
+    faces_list: List[Tuple[int, int, int]] = []
+    for j in range(len(vs) - 1):
+        for i in range(len(us) - 1):
+            a = j * len(us) + i
+            b = a + 1
+            c = a + len(us) + 1
+            d = a + len(us)
+            faces_list.append((a, b, c))
+            faces_list.append((a, c, d))
+
+    qc_mid = evaluate_custom_abutment_qc(
+        _default_spec(
+            platform_radius_mm=2.0,
+            margin_curve_lps=sq_curve,
+        ),
+        np.asarray(verts_list, dtype=np.float64),
+        np.asarray(faces_list, dtype=np.int64),
+        thresholds=_default_thresholds(max_subgingival_cement_depth_mm=1.50, max_emergence_flare_angle_deg=60.0),
+    )
+    assert qc_mid.status == "FAIL"
+    assert qc_mid.failure_reasons == ("CEMENT_MARGIN_TOO_DEEP_SUBGINGIVAL",)
+    assert qc_mid.max_subgingival_cement_depth_mm == pytest.approx(2.40, abs=1e-12)
+
+
+# =============================================================================
+# 3. Exposed Labial Metal Margin in Esthetic Zone FAIL vs Posterior Zone PASS
+# =============================================================================
+
+
+def test_03_exposed_labial_margin_esthetic_fail_and_posterior_pass() -> None:
+    v_g, f_g = _make_flat_plane(z_level=2.0)
+    # Labial edge rises to z = 2.65 -> 0.65 mm supragingival exposure!
+    curve = _make_scalloped_curve(
+        radius_mm=2.5,
+        z_fn=lambda th: 1.5 + 1.15 * max(0.0, math.cos(th)),
+        n_pts=36,
+    )
+    spec = _default_spec(margin_curve_lps=curve)
+    th = _default_thresholds(max_supragingival_margin_exposure_mm=0.10)
+
+    qc_est = evaluate_custom_abutment_qc(spec, v_g, f_g, thresholds=th, is_esthetic_zone=True)
+    assert qc_est.status == "FAIL" and qc_est.passed is False
+    assert qc_est.failure_reasons == ("MARGIN_EXPOSED_SUPRAGINGIVAL",)
+    assert qc_est.max_supragingival_margin_exposure_mm == pytest.approx(0.65, abs=1e-12)
+    assert qc_est.max_soft_tissue_blanching_mm == pytest.approx(0.0, abs=1e-12)
+
+    # Same abutment in posterior non-esthetic zone -> supragingival exposure is permitted (PASS!)
+    qc_post = evaluate_custom_abutment_qc(spec, v_g, f_g, thresholds=th, is_esthetic_zone=False)
+    assert qc_post.status == "PASS" and qc_post.passed is True
+    assert qc_post.failure_reasons == ()
+    assert qc_post.max_supragingival_margin_exposure_mm == pytest.approx(0.65, abs=1e-12)
+
+
+# =============================================================================
+# 4. Short Chimney, Excessive Flare Angle, Tight/Loose Indexing & Soft-Tissue Blanching
+# =============================================================================
+
+
+def test_04_short_chimney_excessive_flare_indexing_clearance_and_blanching_failures() -> None:
+    v_g, f_g = _make_flat_plane(z_level=3.0)
+    th = _default_thresholds()
+
+    # (a) Short Ti-base chimney FAIL
+    qc_chim = evaluate_custom_abutment_qc(
+        _default_spec(chimney_height_mm=3.2, gingival_cuff_height_mm=2.2),
+        v_g,
+        f_g,
+        thresholds=th,
+    )
+    assert qc_chim.status == "FAIL"
+    assert qc_chim.failure_reasons == ("CHIMNEY_RETENTION_TOO_SHORT",)
+
+    # (b) Excessive emergence flare angle FAIL (R_p=2.0, r_m=4.0, z_m=1.5 -> atan2(2.0, 1.5)=53.1301 deg > 45 deg)
+    shelf_curve = _make_scalloped_curve(radius_mm=4.0, z_fn=lambda _th: 1.5, n_pts=32)
+    qc_flare = evaluate_custom_abutment_qc(
+        _default_spec(platform_radius_mm=2.0, margin_curve_lps=shelf_curve),
+        v_g,
+        f_g,
+        thresholds=_default_thresholds(max_subgingival_cement_depth_mm=2.0, max_emergence_flare_angle_deg=45.0),
+    )
+    assert qc_flare.status == "FAIL"
+    assert qc_flare.failure_reasons == ("EMERGENCE_FLARE_ANGLE_EXCEEDED",)
+    assert qc_flare.max_emergence_flare_angle_deg == pytest.approx(math.degrees(math.atan2(2.0, 1.5)), abs=1e-12)
+
+    # Platform-switched inward taper (r_m=1.7 < R_p=2.0) -> 0.0 deg flare PASS
+    inward_curve = _make_scalloped_curve(radius_mm=1.7, z_fn=lambda _th: 2.2, n_pts=24)
+    qc_inward = evaluate_custom_abutment_qc(
+        _default_spec(platform_radius_mm=2.0, margin_curve_lps=inward_curve),
+        v_g,
+        f_g,
+        thresholds=th,
+    )
+    assert qc_inward.status == "PASS" and qc_inward.max_emergence_flare_angle_deg == pytest.approx(0.0, abs=1e-12)
+
+    # (c) Tight & loose indexing clearance FAIL across all engaging geometries; PASS on non_engaging
+    for geom in ("internal_hex", "conical_hex", "trilobe"):
+        qc_tight = evaluate_custom_abutment_qc(
+            _default_spec(indexing_geometry=geom, indexing_radial_clearance_mm=0.004),
+            v_g,
+            f_g,
+            thresholds=th,
+        )
+        assert qc_tight.status == "FAIL"
+        assert qc_tight.failure_reasons == ("INDEXING_CLEARANCE_OUT_OF_RANGE",)
+
+        qc_loose = evaluate_custom_abutment_qc(
+            _default_spec(indexing_geometry=geom, indexing_radial_clearance_mm=0.065),
+            v_g,
+            f_g,
+            thresholds=th,
+        )
+        assert qc_loose.status == "FAIL"
+        assert qc_loose.failure_reasons == ("INDEXING_CLEARANCE_OUT_OF_RANGE",)
+
+    qc_non_eng = evaluate_custom_abutment_qc(
+        _default_spec(indexing_geometry="non_engaging", indexing_radial_clearance_mm=0.0),
+        v_g,
+        f_g,
+        thresholds=th,
+    )
+    assert qc_non_eng.status == "PASS" and qc_non_eng.failure_reasons == ()
+
+    # (d) Soft-tissue overcompression / radial blanching against gingival sulcus funnel!
+    v_sulcus, f_sulcus = _make_sulcus_funnel_with_crest(
+        r_sulcus_bot=2.3, r_sulcus_top=2.3, z_bot=0.0, z_crest=3.5, n_seg=64
+    )
+    # Gentle flare: R_p=2.0 -> r_m=2.7 at z_m=2.5 -> blanching = 2.7 - 2.3 = 0.40 mm <= 0.50 -> PASS
+    gentle_curve = _make_scalloped_curve(radius_mm=2.7, z_fn=lambda _th: 2.5, n_pts=64)
+    qc_bl_pass = evaluate_custom_abutment_qc(
+        _default_spec(platform_radius_mm=2.0, margin_curve_lps=gentle_curve),
+        v_sulcus,
+        f_sulcus,
+        thresholds=th,
+    )
+    assert qc_bl_pass.status == "PASS"
+    assert qc_bl_pass.max_soft_tissue_blanching_mm == pytest.approx(0.40, abs=1e-3)
+
+    # Bulbous over-compression: R_p=2.0 -> r_m=3.3 at z_m=2.5 (flare=27.47 deg <= 45 deg!),
+    # radial blanching = 3.3 - 2.3 = 1.00 mm > 0.50 mm -> SOFT_TISSUE_OVERCOMPRESSION FAIL!
+    bulb_curve = _make_scalloped_curve(radius_mm=3.3, z_fn=lambda _th: 2.5, n_pts=64)
+    qc_bl_fail = evaluate_custom_abutment_qc(
+        _default_spec(platform_radius_mm=2.0, margin_curve_lps=bulb_curve),
+        v_sulcus,
+        f_sulcus,
+        thresholds=th,
+    )
+    assert qc_bl_fail.status == "FAIL"
+    assert qc_bl_fail.failure_reasons == ("SOFT_TISSUE_OVERCOMPRESSION",)
+    assert qc_bl_fail.max_soft_tissue_blanching_mm == pytest.approx(1.00, abs=1e-3)
+
+    # (e) Continuous interior-of-triangle blanching check (NO vertex-only blind spot!):
+    # Single tall vertical wall triangle at u = 2.3 mm with vertices ONLY at z = 0.0 and z = 3.49
+    # plus disjoint top crest sheet at z = 3.5 -> exact radial compression at z = 2.5!
+    v_crest, f_crest = _make_flat_plane(z_level=3.5, half_size=10.0)
+    v_wall_one = np.array(
+        [[2.3, -5.0, 0.0], [2.3, 5.0, 0.0], [2.3, 0.0, 3.49]],
+        dtype=np.float64,
+    )
+    v_comb = np.vstack([v_crest, v_wall_one])
+    f_comb = np.vstack([f_crest, np.array([[4, 5, 6]], dtype=np.int64)])
+    sq_bulb = (
+        (3.3, -3.3, 2.5),
+        (3.3, 3.3, 2.5),
+        (-3.3, 3.3, 2.5),
+        (-3.3, -3.3, 2.5),
+    )
+    qc_wall_cont = evaluate_custom_abutment_qc(
+        _default_spec(platform_radius_mm=2.0, margin_curve_lps=sq_bulb),
+        v_comb,
+        f_comb,
+        thresholds=_default_thresholds(max_emergence_flare_angle_deg=60.0, max_soft_tissue_blanching_mm=0.50),
+    )
+    v_top_clip = 5.0 * (3.49 - 2.5) / 3.49
+    expected_sq_radial = (3.3 - 2.3) * math.hypot(2.3, v_top_clip) / 2.3
+    assert qc_wall_cont.status == "FAIL"
+    assert qc_wall_cont.failure_reasons == ("SOFT_TISSUE_OVERCOMPRESSION",)
+    assert qc_wall_cont.max_soft_tissue_blanching_mm == pytest.approx(expected_sq_radial, abs=1e-12)
+
+    # Analytical circular cuff (R_p = 3.3, h_cuff = 2.5): exact interior peak at (2.3, 0.0, 2.5) = 1.000000 mm!
+    qc_circ_wall = evaluate_custom_abutment_qc(
+        _default_spec(platform_radius_mm=3.3, gingival_cuff_height_mm=2.5, margin_curve_lps=()),
+        v_comb,
+        f_comb,
+        thresholds=_default_thresholds(max_soft_tissue_blanching_mm=0.50),
+    )
+    assert qc_circ_wall.status == "FAIL"
+    assert qc_circ_wall.failure_reasons == ("SOFT_TISSUE_OVERCOMPRESSION",)
+    assert qc_circ_wall.max_soft_tissue_blanching_mm == pytest.approx(1.00, abs=1e-12)
+
+    # (f) Zero gingival cuff height (gingival_cuff_height_mm == 0.0) & duplicate closing margin point
+    qc_zero_cuff = evaluate_custom_abutment_qc(
+        _default_spec(gingival_cuff_height_mm=0.0, margin_curve_lps=()),
+        _make_flat_plane(z_level=1.2)[0],
+        _make_flat_plane(z_level=1.2)[1],
+        thresholds=th,
+    )
+    assert qc_zero_cuff.status == "PASS"
+    assert qc_zero_cuff.max_subgingival_cement_depth_mm == pytest.approx(1.2, abs=1e-12)
+    assert qc_zero_cuff.max_emergence_flare_angle_deg == pytest.approx(0.0, abs=1e-12)
+
+    closed_dup_curve = bulb_curve + (bulb_curve[0],)
+    qc_dup_close = evaluate_custom_abutment_qc(
+        _default_spec(platform_radius_mm=2.0, margin_curve_lps=closed_dup_curve),
+        v_sulcus,
+        f_sulcus,
+        thresholds=th,
+    )
+    assert qc_dup_close.status == qc_bl_fail.status
+    assert qc_dup_close.margin_perimeter_mm == pytest.approx(qc_bl_fail.margin_perimeter_mm, abs=1e-12)
+    assert qc_dup_close.max_soft_tissue_blanching_mm == pytest.approx(
+        qc_bl_fail.max_soft_tissue_blanching_mm, abs=1e-12
+    )
+
+
+# =============================================================================
+# 5. Non-Overlapping & Partially-Overlapping Gingiva -> UNKNOWN (Fail Closed)
+# =============================================================================
+
+
+def test_05_non_overlapping_and_partial_gingiva_unknown_fail_closed() -> None:
+    th = _default_thresholds()
+    # Completely disjoint gingival mesh shifted +25 mm in X
+    v_far, f_far = _make_flat_plane(z_level=3.0, half_size=4.0)
+    v_far = v_far + np.array([25.0, 0.0, 0.0])
+
+    for curve in ((), _make_scalloped_curve(radius_mm=2.5, z_fn=lambda _th: 2.2, n_pts=24)):
+        qc_far = evaluate_custom_abutment_qc(_default_spec(margin_curve_lps=curve), v_far, f_far, thresholds=th)
+        assert qc_far.status == "UNKNOWN" and qc_far.passed is False
+        assert qc_far.failure_reasons == ("NO_GINGIVAL_SURFACE_OVERLAP",)
+        assert qc_far.margin_coverage_fraction == pytest.approx(0.0, abs=1e-12)
+        assert qc_far.max_subgingival_cement_depth_mm is None
+        assert qc_far.max_supragingival_margin_exposure_mm is None
+        assert qc_far.mean_cement_margin_depth_mm is None
+        assert qc_far.max_soft_tissue_blanching_mm is None
+
+    # Half-plane gingival mesh covering ONLY u >= 0 (50% coverage -> fail closed UNKNOWN!)
+    v_half, f_half = _make_grid_surface(lambda _u, _v: 3.0, u_range=(0.0, 10.0), v_range=(-10.0, 10.0), nu=4, nv=4)
+    for curve in ((), _make_scalloped_curve(radius_mm=2.5, z_fn=lambda _th: 2.2, n_pts=24)):
+        qc_half = evaluate_custom_abutment_qc(_default_spec(margin_curve_lps=curve), v_half, f_half, thresholds=th)
+        assert qc_half.status == "UNKNOWN" and qc_half.passed is False
+        assert qc_half.failure_reasons == ("NO_GINGIVAL_SURFACE_OVERLAP",)
+        assert 0.45 <= qc_half.margin_coverage_fraction <= 0.55
+
+
+# =============================================================================
+# 6. 16x SE(3) 1000 mm Invariance (< 1e-11) + Scale-Aware ULP Boundary Consistency
+# =============================================================================
+
+
+def test_06_se3_1000mm_16x_invariance_and_ulp_boundary_consistency() -> None:
+    # (a) Explicit scalloped curve + tilted gingiva + sulcus wall across 16x SE(3) 1000 mm transforms
+    v_sulcus, f_sulcus = _make_sulcus_funnel_with_crest(
+        r_sulcus_bot=2.2, r_sulcus_top=2.2, z_bot=0.0, z_crest=3.5, n_seg=32
+    )
+    curve = _make_scalloped_curve(
+        radius_mm=2.9,
+        z_fn=lambda th: 2.4 + 0.35 * math.sin(th),
+        n_pts=32,
+    )
+    spec = _default_spec(platform_radius_mm=2.0, margin_curve_lps=curve)
+    th = _default_thresholds(max_soft_tissue_blanching_mm=0.60)
+    ref = evaluate_custom_abutment_qc(spec, v_sulcus, f_sulcus, thresholds=th)
+    assert ref.status == "FAIL" and "SOFT_TISSUE_OVERCOMPRESSION" in ref.failure_reasons
+
+    # (b) Analytical circular cuff + tilted gingival plane across 16x SE(3) 1000 mm transforms
+    v_tilt, f_tilt = _make_grid_surface(lambda u, v: 3.0 + 0.3 * u - 0.2 * v, nu=4, nv=4)
+    spec_c = _default_spec(platform_radius_mm=2.0, gingival_cuff_height_mm=2.2, margin_curve_lps=())
+    ref_c = evaluate_custom_abutment_qc(spec_c, v_tilt, f_tilt, thresholds=_default_thresholds())
+
+    for seed in range(16):
+        rot, t_vec = _random_se3_1000mm(13700 + seed)
+        qc_s = evaluate_custom_abutment_qc(
+            _apply_se3_spec(spec, rot, t_vec),
+            _apply_se3_pts(v_sulcus, rot, t_vec),
+            f_sulcus,
+            thresholds=th,
+        )
+        assert qc_s.status == ref.status and qc_s.failure_reasons == ref.failure_reasons
+        assert abs(qc_s.margin_perimeter_mm - ref.margin_perimeter_mm) < 1e-11
+        assert abs(qc_s.margin_coverage_fraction - ref.margin_coverage_fraction) < 1e-11
+        assert abs(qc_s.max_subgingival_cement_depth_mm - ref.max_subgingival_cement_depth_mm) < 1e-11
+        assert abs(qc_s.max_supragingival_margin_exposure_mm - ref.max_supragingival_margin_exposure_mm) < 1e-11
+        assert abs(qc_s.mean_cement_margin_depth_mm - ref.mean_cement_margin_depth_mm) < 1e-11
+        assert abs(qc_s.max_emergence_flare_angle_deg - ref.max_emergence_flare_angle_deg) < 1e-11
+        assert abs(qc_s.max_soft_tissue_blanching_mm - ref.max_soft_tissue_blanching_mm) < 1e-11
+
+        qc_c = evaluate_custom_abutment_qc(
+            _apply_se3_spec(spec_c, rot, t_vec),
+            _apply_se3_pts(v_tilt, rot, t_vec),
+            f_tilt,
+            thresholds=_default_thresholds(),
+        )
+        assert qc_c.status == ref_c.status and qc_c.failure_reasons == ref_c.failure_reasons
+        assert abs(qc_c.max_subgingival_cement_depth_mm - ref_c.max_subgingival_cement_depth_mm) < 1e-11
+        assert abs(qc_c.max_supragingival_margin_exposure_mm - ref_c.max_supragingival_margin_exposure_mm) < 1e-11
+        assert abs(qc_c.mean_cement_margin_depth_mm - ref_c.mean_cement_margin_depth_mm) < 1e-11
+
+    # (c) Scale-aware ULP boundary consistency (1e-9 * max(1, abs(thr))) across 16x SE(3) 1000 mm!
+    # Exact boundary: depth = 1.50 mm == thr, flare = 45.0 deg == thr, chimney = 4.0 == thr, clr = 0.04 == thr
+    v_bnd, f_bnd = _make_flat_plane(z_level=3.5)
+    bnd_curve = _make_scalloped_curve(radius_mm=4.0, z_fn=lambda _th: 2.0, n_pts=24)  # dr=2.0, z=2.0 -> 45.0 deg, depth=1.50
+    spec_bnd = _default_spec(
+        platform_radius_mm=2.0,
+        chimney_height_mm=4.0,
+        indexing_radial_clearance_mm=0.04,
+        margin_curve_lps=bnd_curve,
+    )
+    th_exact = _default_thresholds(
+        max_subgingival_cement_depth_mm=1.50,
+        min_chimney_retention_height_mm=4.0,
+        max_emergence_flare_angle_deg=45.0,
+        max_indexing_clearance_mm=0.04,
+    )
+    th_just_tight = _default_thresholds(
+        max_subgingival_cement_depth_mm=1.50 - 1e-5,
+        min_chimney_retention_height_mm=4.0,
+        max_emergence_flare_angle_deg=45.0,
+        max_indexing_clearance_mm=0.04,
+    )
+    for seed in range(16):
+        rot, t_vec = _random_se3_1000mm(13800 + seed)
+        sp_r = _apply_se3_spec(spec_bnd, rot, t_vec)
+        v_r = _apply_se3_pts(v_bnd, rot, t_vec)
+        assert evaluate_custom_abutment_qc(sp_r, v_r, f_bnd, thresholds=th_exact).status == "PASS"
+        q_fail = evaluate_custom_abutment_qc(sp_r, v_r, f_bnd, thresholds=th_just_tight)
+        assert q_fail.status == "FAIL" and q_fail.failure_reasons == ("CEMENT_MARGIN_TOO_DEEP_SUBGINGIVAL",)
+
+
+# =============================================================================
+# 7. Scaled-Norm 1e200 / 1e-300 Axis Safety & Coincident-Vertex Welding + Topology Gate
+# =============================================================================
+
+
+def test_07_scaled_norm_1e200_axis_and_mesh_welding_topology_gate() -> None:
+    v_g, f_g = _make_flat_plane(z_level=3.0)
+    th = _default_thresholds()
+
+    # (a) 1e200 and 1e-300 axis vectors normalize safely without overflow/underflow!
+    sp_huge = _default_spec(axis_apical_to_coronal_lps=(0.0, 0.0, 1e200))
+    assert sp_huge.axis_apical_to_coronal_lps == (0.0, 0.0, 1.0)
+    sp_diag = _default_spec(axis_apical_to_coronal_lps=(3e200, 4e200, 0.0))
+    assert sp_diag.axis_apical_to_coronal_lps == pytest.approx((0.6, 0.8, 0.0), abs=1e-15)
+    sp_tiny = _default_spec(axis_apical_to_coronal_lps=(0.0, 0.0, 1e-300))
+    assert sp_tiny.axis_apical_to_coronal_lps == (0.0, 0.0, 1.0)
+    qc_huge = evaluate_custom_abutment_qc(sp_huge, v_g, f_g, thresholds=th)
+    assert qc_huge.status == "PASS" and qc_huge.max_subgingival_cement_depth_mm == pytest.approx(0.80, abs=1e-12)
+
+    # Zero, NaN, Inf, bool, 10**400 axis -> rejected!
+    for bad_ax in ((0.0, 0.0, 0.0), (float("nan"), 0.0, 1.0), (float("inf"), 0.0, 0.0), (True, 0, 1), (0, 0, 10**400)):
+        with pytest.raises(CustomAbutmentError):
+            _default_spec(axis_apical_to_coronal_lps=bad_ax)
+
+    # (b) Valid unwelded STL-style triangle soup welds cleanly and matches indexed mesh!
+    v_slab, f_slab = _make_closed_gingival_slab(z_bot=-1.5, z_top=3.0)
+    v_soup, f_soup = _unweld_triangle_soup(v_slab, f_slab)
+    qc_idx = evaluate_custom_abutment_qc(_default_spec(), v_slab, f_slab, thresholds=th)
+    qc_soup = evaluate_custom_abutment_qc(_default_spec(), v_soup, f_soup, thresholds=th)
+    assert qc_soup.status == qc_idx.status
+    assert qc_soup.max_subgingival_cement_depth_mm == pytest.approx(qc_idx.max_subgingival_cement_depth_mm, abs=1e-12)
+
+    # (c) Unwelded STL-style INVERTED closed box (negative volume hidden by unshared vertices) -> REJECTED!
+    v_inv_soup, f_inv_soup = _unweld_triangle_soup(v_slab, f_slab[:, ::-1])
+    with pytest.raises(CustomAbutmentError):
+        evaluate_custom_abutment_qc(_default_spec(), v_inv_soup, f_inv_soup, thresholds=th)
+
+    # (d) Unwelded STL-style NON-MANIFOLD edge (3 triangles sharing a geometric edge via 9 separate vertices) -> REJECTED!
+    nm_v = np.array(
+        [
+            [0.0, 0.0, 3.0], [5.0, 0.0, 3.0], [2.5, 4.0, 3.0],
+            [0.0, 0.0, 3.0], [5.0, 0.0, 3.0], [2.5, -4.0, 3.0],
+            [0.0, 0.0, 3.0], [5.0, 0.0, 3.0], [2.5, 0.0, 6.0],
+        ],
+        dtype=np.float64,
+    )
+    nm_f = np.array([[0, 1, 2], [4, 3, 5], [6, 7, 8]], dtype=np.int64)
+    with pytest.raises(CustomAbutmentError):
+        evaluate_custom_abutment_qc(_default_spec(), nm_v, nm_f, thresholds=th)
+
+    # (e) Unwelded DUPLICATE DIRECTED HALF-EDGE (inconsistent winding hidden by unshared vertices) -> REJECTED!
+    flip_v = np.array(
+        [
+            [-5.0, -5.0, 3.0], [5.0, -5.0, 3.0], [5.0, 5.0, 3.0],
+            [-5.0, -5.0, 3.0], [5.0, 5.0, 3.0], [-5.0, 5.0, 3.0],
+        ],
+        dtype=np.float64,
+    )
+    # Both triangles traverse (-5,-5)->(5,5) in the SAME direction after welding!
+    flip_f = np.array([[0, 2, 1], [3, 4, 5]], dtype=np.int64)
+    with pytest.raises(CustomAbutmentError):
+        evaluate_custom_abutment_qc(_default_spec(), flip_v, flip_f, thresholds=th)
+
+    # (f) Pinched / non-manifold vertex (2 triangles meeting only at a single welded vertex) -> REJECTED!
+    pinch_v = np.array(
+        [
+            [0.0, 0.0, 3.0], [4.0, 0.0, 3.0], [2.0, 4.0, 3.0],
+            [0.0, 0.0, 3.0], [-4.0, 0.0, 3.0], [-2.0, -4.0, 3.0],
+        ],
+        dtype=np.float64,
+    )
+    pinch_f = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    with pytest.raises(CustomAbutmentError):
+        evaluate_custom_abutment_qc(_default_spec(), pinch_v, pinch_f, thresholds=th)
+
+    # (g) Self-intersecting gingival surface (crossing open planes) -> REJECTED!
+    si_v = np.array(
+        [
+            [-5.0, -5.0, 3.0], [5.0, -5.0, 3.0], [5.0, 5.0, 3.0], [-5.0, 5.0, 3.0],
+            [0.0, -5.0, 1.0], [0.0, 5.0, 1.0], [0.0, 5.0, 5.0], [0.0, -5.0, 5.0],
+        ],
+        dtype=np.float64,
+    )
+    si_f = np.array([[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]], dtype=np.int64)
+    with pytest.raises(CustomAbutmentError):
+        evaluate_custom_abutment_qc(_default_spec(), si_v, si_f, thresholds=th)
+
+    # (h) NaN / Inf / bool / 1e200 / 10**400 / uint64 overflow in mesh -> CustomAbutmentError (never OverflowError)
+    bad_meshes = [
+        (np.array([[float("nan"), 0, 3], [1, 0, 3], [0, 1, 3]]), np.array([[0, 1, 2]])),
+        (np.array([[float("inf"), 0, 3], [1, 0, 3], [0, 1, 3]]), np.array([[0, 1, 2]])),
+        (np.array([[1e200, 0, 3], [1, 0, 3], [0, 1, 3]]), np.array([[0, 1, 2]])),
+        (np.array([[True, False, True], [False, True, True], [True, True, False]], dtype=bool), np.array([[0, 1, 2]])),
+        ([[10**400, 0.0, 3.0], [1.0, 0.0, 3.0], [0.0, 1.0, 3.0]], [[0, 1, 2]]),
+        (v_g, [[0, 1, 10**400]]),
+        (v_g, np.array([[0, 1, 2**63]], dtype=np.uint64)),
+        (v_g, np.array([[True, False, True]], dtype=bool)),
+    ]
+    for bv, bf in bad_meshes:
+        with pytest.raises(CustomAbutmentError):
+            evaluate_custom_abutment_qc(_default_spec(), bv, bf, thresholds=th)
+
+    # Invalid spec/threshold parameters -> CustomAbutmentError
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(indexing_geometry="external_octagon")
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(platform_radius_mm=0.0)
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(gingival_cuff_height_mm=-0.1)
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(chimney_height_mm=0.0)
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(chimney_radius_mm=-1.0)
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(indexing_radial_clearance_mm=-0.01)
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(margin_curve_lps=((1.0, 0.0, 2.0), (0.0, 1.0, 2.0)))
+    with pytest.raises(CustomAbutmentError):
+        _default_thresholds(min_indexing_clearance_mm=0.05, max_indexing_clearance_mm=0.02)
+    with pytest.raises(CustomAbutmentError):
+        _default_thresholds(max_emergence_flare_angle_deg=95.0)
+
+
+# =============================================================================
+# 8. Forged PASS, EvilStr, Subclass/@property Shadowing & Monkeypatch Resistance
+# =============================================================================
+
+
+class _EvilStr(str):
+    pass
+
+
+class _EvilFloat(float):
+    pass
+
+
+class _EvilInt(int):
+    pass
+
+
+def test_08_forged_pass_evilstr_property_shadowing_and_monkeypatch_resistance() -> None:
+    v_g, f_g = _make_flat_plane(z_level=3.0)
+    th = _default_thresholds()
+    qc_ok = evaluate_custom_abutment_qc(_default_spec(), v_g, f_g, thresholds=th)
+    qc_fail = evaluate_custom_abutment_qc(_default_spec(chimney_height_mm=2.5), v_g, f_g, thresholds=th)
+    assert qc_ok.status == "PASS" and qc_fail.status == "FAIL"
+
+    # (a) Forged PASS from failing metrics -> rejected by CustomAbutmentQC.__post_init__
+    forged_pass_kw = dict(object.__getattribute__(qc_fail, "__dict__"))
+    forged_pass_kw.update({"status": "PASS", "passed": True, "failure_reasons": ()})
+    with pytest.raises(CustomAbutmentError):
+        CustomAbutmentQC(**forged_pass_kw)
+
+    # (b) Forged governance flags -> rejected
+    for bad_gov in (
+        {"evidence_tier": "CLINICAL"},
+        {"review_mode": "approved"},
+        {"requires_doctor_confirmation": False},
+        {"frame": "RAS"},
+        {"units": "cm"},
+    ):
+        kw = dict(object.__getattribute__(qc_ok, "__dict__"))
+        kw.update(bad_gov)
+        with pytest.raises(CustomAbutmentError):
+            CustomAbutmentQC(**kw)
+
+    # (c) EvilStr values, EvilFloat/EvilInt, and EvilStr __dict__ keys -> rejected
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(site_id=_EvilStr("Site-11"))
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(indexing_geometry=_EvilStr("internal_hex"))
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(platform_radius_mm=_EvilFloat(2.0))
+    with pytest.raises(CustomAbutmentError):
+        _default_spec(chimney_height_mm=_EvilInt(5))
+
+    evil_key_qc = object.__new__(CustomAbutmentQC)
+    base_d = dict(object.__getattribute__(qc_ok, "__dict__"))
+    evil_d = {_EvilStr(k) if k == "status" else k: v for k, v in base_d.items()}
+    object.__getattribute__(evil_key_qc, "__dict__").update(evil_d)
+    with pytest.raises(CustomAbutmentError):
+        evil_key_qc.validate()
+    with pytest.raises(CustomAbutmentStepError):
+        custom_abutment_diagnostics([evil_key_qc])
+
+    # (d) Subclass & @property shadowing -> rejected
+    class _ShadowQC(CustomAbutmentQC):
+        @property
+        def status(self) -> str:  # type: ignore[override]
+            return "PASS"
+
+    sub_qc = object.__new__(_ShadowQC)
+    object.__getattribute__(sub_qc, "__dict__").update(object.__getattribute__(qc_fail, "__dict__"))
+    with pytest.raises(CustomAbutmentError):
+        CustomAbutmentQC.validate(sub_qc)
+    with pytest.raises(CustomAbutmentStepError):
+        custom_abutment_diagnostics([sub_qc])
+
+    # Class-level @property descriptor injection directly onto CustomAbutmentQC -> blocked!
+    CustomAbutmentQC.status = property(lambda self: "PASS")  # type: ignore[assignment]
+    try:
+        with pytest.raises(CustomAbutmentError):
+            CustomAbutmentQC.validate(qc_fail)
+        with pytest.raises(CustomAbutmentStepError):
+            custom_abutment_diagnostics([qc_fail])
+    finally:
+        delattr(CustomAbutmentQC, "status")
+
+    # (e) NFC vs NFD duplicate site_id rejected cleanly with zero echo!
+    sid_nfc = "Vị_trí_11"
+    sid_nfd = unicodedata.normalize("NFD", sid_nfc)
+    assert sid_nfc != sid_nfd
+    qc_nfc = evaluate_custom_abutment_qc(_default_spec(site_id=sid_nfc), v_g, f_g, thresholds=th)
+    qc_nfd = evaluate_custom_abutment_qc(_default_spec(site_id=sid_nfd), v_g, f_g, thresholds=th)
+    with pytest.raises(CustomAbutmentStepError) as exc_dup:
+        custom_abutment_diagnostics([qc_nfc, qc_nfd])
+    assert sid_nfc not in str(exc_dup.value) and sid_nfd not in str(exc_dup.value)
+
+    # (f) FULL MONKEYPATCH ATTACK: patch ALL .validate methods + ivn.phi_f06_guard module attrs to no-ops!
+    orig_qc_v = CustomAbutmentQC.validate
+    orig_sp_v = CustomAbutmentSpec.validate
+    orig_th_v = CustomAbutmentThresholds.validate
+    orig_g_id = guard_mod.validate_clean_identifier
+    orig_g_dd = guard_mod.validate_strict_dataclass_dict
+    orig_g_fr = guard_mod.validate_closed_failure_reasons
+    orig_g_np = guard_mod.validate_clean_nested_payload
+    try:
+        CustomAbutmentQC.validate = lambda self: None  # type: ignore[assignment]
+        CustomAbutmentSpec.validate = lambda self: None  # type: ignore[assignment]
+        CustomAbutmentThresholds.validate = lambda self: None  # type: ignore[assignment]
+        guard_mod.validate_clean_identifier = lambda v, **kw: v  # type: ignore[assignment]
+        guard_mod.validate_strict_dataclass_dict = lambda inst, ef, **kw: dict(object.__getattribute__(inst, "__dict__"))  # type: ignore[assignment]
+        guard_mod.validate_closed_failure_reasons = lambda r, ac, **kw: r  # type: ignore[assignment]
+        guard_mod.validate_clean_nested_payload = lambda o, **kw: None  # type: ignore[assignment]
+
+        # Forged PASS MUST still be blocked by custom_abutment_diagnostics!
+        tampered_pass = CustomAbutmentQC(**forged_pass_kw)
+        with pytest.raises(CustomAbutmentStepError):
+            custom_abutment_diagnostics([tampered_pass])
+
+        # Forged emergence flare angle lowered from 53 deg to 10 deg MUST still be blocked!
+        shelf_curve = _make_scalloped_curve(radius_mm=4.0, z_fn=lambda _th: 1.5, n_pts=24)
+        sp_shelf = _default_spec(margin_curve_lps=shelf_curve)
+        bad_flare_kw = dict(object.__getattribute__(qc_ok, "__dict__"))
+        bad_flare_kw.update(
+            {
+                "abutment_spec": sp_shelf,
+                "used_explicit_margin_curve": True,
+                "max_emergence_flare_angle_deg": 10.0,
+            }
+        )
+        tampered_flare = CustomAbutmentQC(**bad_flare_kw)
+        with pytest.raises(CustomAbutmentStepError):
+            custom_abutment_diagnostics([tampered_flare])
+
+        # PHI leak under monkeypatched ivn.phi_f06_guard MUST still be blocked with 0 echo!
+        with pytest.raises(CustomAbutmentStepError) as exc_phi:
+            custom_abutment_diagnostics([qc_ok], case_tag="PatientName=SecretNguyen")
+        assert "SecretNguyen" not in str(exc_phi.value)
+    finally:
+        CustomAbutmentQC.validate = orig_qc_v  # type: ignore[assignment]
+        CustomAbutmentSpec.validate = orig_sp_v  # type: ignore[assignment]
+        CustomAbutmentThresholds.validate = orig_th_v  # type: ignore[assignment]
+        guard_mod.validate_clean_identifier = orig_g_id  # type: ignore[assignment]
+        guard_mod.validate_strict_dataclass_dict = orig_g_dd  # type: ignore[assignment]
+        guard_mod.validate_closed_failure_reasons = orig_g_fr  # type: ignore[assignment]
+        guard_mod.validate_clean_nested_payload = orig_g_np  # type: ignore[assignment]
+
+
+# =============================================================================
+# 9. Zero-Echo PHI / DICOM PS3.15 / F06 Rejection & Clean Vietnamese Allowlist
+# =============================================================================
+
+_PHI_DICOM_F06_PAYLOADS = [
+    ("PatientName=NguyenVanA", "NguyenVanA"),
+    ("PatientID=PT00123", "PT00123"),
+    ("OtherPatientNames=SYN", "OtherPatientNames"),
+    ("AccessionNumber=991122", "991122"),
+    ("StudyID=ST8844", "ST8844"),
+    ("Benh_Nhan_TranVanB", "TranVanB"),
+    ("Ho_Va_Ten_LeVanC", "LeVanC"),
+    ("Ngay_Sinh:1985-04-12", "1985-04-12"),
+    ("So_Dien_Thoai_0912345678", "0912345678"),
+    ("Can_Cuoc_079090", "079090"),
+    ("SITEDOB=20000101", "20000101"),
+    ("SITEMRN88991", "88991"),
+    ("doctor@clinic.vn", "clinic.vn"),
+    ("123-45-6789", "45-6789"),
+    ("1,2,3,4,5,6,7,8,9", "1,2,3"),
+    ("/" + "Users/secret/abt.stl", "secret"),
+    ("C:" + "\\clinic\\abt.dcm", "clinic"),
+    ("Hounsfield_850", "850"),
+    ("Misch_D2", "Misch"),
+    ("Lekholm_Zarb_2", "Lekholm"),
+    ("SITEHU850", "850"),
+    ("SITEd2", "SITEd2"),
+    ("D-5", "D-5"),
+    ("GV_700", "700"),
+    ("Mat_Do_Xuong", "Mat_Do"),
+    ("pa\u03c4ient_01", "pa\u03c4ient"),
+    ("H\u03bfu\u03b7sfield_850", "850"),
+    ("\u202eABT_11", "ABT_11"),
+]
+
+
+@pytest.mark.parametrize(("bad_id", "secret"), _PHI_DICOM_F06_PAYLOADS)
+def test_09_phi_dicom_f06_zero_echo_across_identifiers(bad_id: str, secret: str) -> None:
+    v_g, f_g = _make_flat_plane(z_level=3.0)
+    th = _default_thresholds()
+
+    with pytest.raises(CustomAbutmentError) as e1:
+        _default_spec(site_id=bad_id)
+    assert bad_id not in str(e1.value) and secret not in str(e1.value)
+
+    with pytest.raises(CustomAbutmentError) as e2:
+        evaluate_custom_abutment_qc(_default_spec(), v_g, f_g, thresholds=th, case_id=bad_id)
+    assert bad_id not in str(e2.value) and secret not in str(e2.value)
+
+    qc_clean = evaluate_custom_abutment_qc(_default_spec(), v_g, f_g, thresholds=th)
+    with pytest.raises(CustomAbutmentStepError) as e3:
+        custom_abutment_diagnostics([qc_clean], case_tag=bad_id)
+    assert bad_id not in str(e3.value) and secret not in str(e3.value)
+
+
+@pytest.mark.parametrize(
+    "clean_id",
+    [
+        "ABT-11",
+        "Site-21",
+        "QUAD_1",
+        "SITE_ID_4",
+        "BUILD_1",
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "huấn_luyện_mô_hình",
+        "Vị_trí_11",
+        "trụ_phục_hình_r21",
+    ],
+)
+def test_10_clean_ascii_and_vietnamese_allowlist_pass_end_to_end(clean_id: str) -> None:
+    v_g, f_g = _make_flat_plane(z_level=3.0)
+    th = _default_thresholds()
+    qc = evaluate_custom_abutment_qc(_default_spec(site_id=clean_id), v_g, f_g, thresholds=th, case_id=clean_id)
+    assert qc.status == "PASS" and qc.site_id == clean_id and qc.case_id == clean_id
+    diag = custom_abutment_diagnostics([qc], case_tag=clean_id)
+    assert diag["overall_status"] == "PASS" and diag["passed"] is True
+    assert diag["case_tag"] == clean_id and diag["phi_free"] is True
+    json.dumps(diag, allow_nan=False, ensure_ascii=False)
+
+
+# =============================================================================
+# 10. ReviewGraph Immutability, Multi-Site Aggregation & Zero Duplicated Regexes
+# =============================================================================
+
+
+def test_11_review_graph_immutability_diagnostics_contract_and_no_dup_regexes() -> None:
+    rg = ReviewGraph()
+    rg.add(Artifact("ios_gingiva", "mesh"))
+    rg.add(Artifact("custom_abutment_11", "mesh", depends_on=["ios_gingiva"]))
+    snap_before = deepcopy((rg.a, rg.log))
+
+    v_g, f_g = _make_flat_plane(z_level=3.0)
+    v_far = v_g + np.array([30.0, 0.0, 0.0])
+    th = _default_thresholds()
+
+    qc_pass = evaluate_custom_abutment_qc(_default_spec(site_id="Site-11"), v_g, f_g, thresholds=th)
+    qc_unk = evaluate_custom_abutment_qc(_default_spec(site_id="Site-21"), v_far, f_g, thresholds=th)
+    qc_fail = evaluate_custom_abutment_qc(_default_spec(site_id="Site-12", chimney_height_mm=2.5), v_g, f_g, thresholds=th)
+
+    d_pass = custom_abutment_diagnostics([qc_pass], case_tag="case_rg_check", review_graph=rg)
+    assert d_pass["overall_status"] == "PASS" and d_pass["passed"] is True
+    assert d_pass["evidence_tier"] == "ESTIMATED"
+    assert d_pass["review_mode"] == "draft_ai"
+    assert d_pass["requires_doctor_confirmation"] is True
+    assert d_pass["phi_free"] is True
+    assert d_pass["review_graph_attached"] is True
+    assert d_pass["review_graph_mutated"] is False
+    json.dumps(d_pass, allow_nan=False)
+
+    d_unk = custom_abutment_diagnostics((qc_pass, qc_unk), case_tag="case_rg_check", review_graph=rg)
+    assert d_unk["overall_status"] == "UNKNOWN" and d_unk["passed"] is False and d_unk["n_unknown"] == 1
+
+    d_fail = custom_abutment_diagnostics([qc_pass, qc_unk, qc_fail], case_tag="case_rg_check", review_graph=rg)
+    assert d_fail["overall_status"] == "FAIL" and d_fail["passed"] is False and d_fail["n_failed"] == 1
+    assert "CHIMNEY_RETENTION_TOO_SHORT" in d_fail["blocking_reasons"]
+
+    d_empty = custom_abutment_diagnostics([], case_tag="case_rg_check", review_graph=rg)
+    assert d_empty["overall_status"] == "UNKNOWN" and d_empty["passed"] is False
+
+    # Reject UserList / bad review_graph
+    with pytest.raises(CustomAbutmentStepError):
+        custom_abutment_diagnostics(collections.UserList([qc_pass]))  # type: ignore[arg-type]
+    with pytest.raises(CustomAbutmentStepError):
+        custom_abutment_diagnostics([qc_pass], review_graph={"fake": True})
+
+    # ReviewGraph 100% untouched
+    assert (rg.a, rg.log) == snap_before
+    assert rg.can_render("custom_abutment_11") is False
+    with pytest.raises(ReviewError):
+        rg.transition("custom_abutment_11", "under_review", by="ai_agent")
+
+    # Exact closed failure reasons & zero duplicated regexes in BOTH new modules
+    assert CUSTOM_ABUTMENT_FAILURE_REASONS == (
+        "CEMENT_MARGIN_TOO_DEEP_SUBGINGIVAL",
+        "MARGIN_EXPOSED_SUPRAGINGIVAL",
+        "CHIMNEY_RETENTION_TOO_SHORT",
+        "EMERGENCE_FLARE_ANGLE_EXCEEDED",
+        "INDEXING_CLEARANCE_OUT_OF_RANGE",
+        "SOFT_TISSUE_OVERCOMPRESSION",
+        "MESH_TOPOLOGY_INVALID",
+        "NO_GINGIVAL_SURFACE_OVERLAP",
+    )
+    assert INDEXING_GEOMETRIES == frozenset({"internal_hex", "conical_hex", "trilobe", "non_engaging"})
+    assert "re" not in abt_mod.__dict__
+    core_src = (_REPO_ROOT / "ivn" / "custom_abutment_qc.py").read_text(encoding="utf-8")
+    step_src = (_SLICER_LIB_PARENT / "ImplantVNLib" / "logic" / "custom_abutment_step.py").read_text(encoding="utf-8")
+    assert "import re" not in core_src and "import re" not in step_src
+    assert "from ivn.phi_f06_guard import" in core_src and "from ivn.phi_f06_guard import" in step_src
+
+
+# =============================================================================
+# 11. Real Anonymized BlueSky Demo Bundles Smoke via get_real_bundle (real_lower & real_upper)
+# =============================================================================
+
+
+def _extract_clean_real_gingival_roi(
+    verts_lps: np.ndarray,
+    faces: np.ndarray,
+    *,
+    is_upper: bool,
+) -> Tuple[np.ndarray, np.ndarray, Tuple[float, float, float], Tuple[float, float, float]]:
+    """Extract a clean manifold open mucosal/crest ROI patch from a real IOS arch mesh."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    axis = np.array([0.0, 0.0, -1.0 if is_upper else 1.0], dtype=np.float64)
+    z_all = verts_lps @ axis
+    # Pick a dense coronal ridge/occlusal anchor point
+    z_hi = float(np.percentile(z_all, 85.0))
+    hi_pts = verts_lps[z_all >= z_hi]
+    anchor = hi_pts[int(np.argmax(np.abs(hi_pts[:, 0])))]
+
+    rel = verts_lps - anchor[None, :]
+    rel_z = rel @ axis
+    rel_h = rel - rel_z[:, None] * axis[None, :]
+    r_h = np.linalg.norm(rel_h, axis=1)
+    v_keep = (r_h <= 6.5) & (rel_z >= -6.0) & (rel_z <= 3.0)
+    f_mask = v_keep[faces[:, 0]] & v_keep[faces[:, 1]] & v_keep[faces[:, 2]]
+    sub_f = faces[f_mask]
+
+    # Drop degenerate faces and compact
+    e1 = verts_lps[sub_f[:, 1]] - verts_lps[sub_f[:, 0]]
+    e2 = verts_lps[sub_f[:, 2]] - verts_lps[sub_f[:, 0]]
+    sub_f = sub_f[np.linalg.norm(np.cross(e1, e2), axis=1) > 1e-10]
+    used_v, inv = np.unique(sub_f.ravel(), return_inverse=True)
+    roi_v = np.asarray(verts_lps[used_v], dtype=np.float64)
+    roi_f = inv.reshape(-1, 3).astype(np.int64)
+
+    # Keep largest edge-connected manifold component and prune any boundary-pinch ear triangles.
+    for _ in range(8):
+        n_f = len(roi_f)
+        if n_f == 0:
+            break
+        n_v = len(roi_v)
+        dir_e = np.concatenate([roi_f[:, [0, 1]], roi_f[:, [1, 2]], roi_f[:, [2, 0]]], axis=0)
+        undir_e = np.sort(dir_e, axis=1)
+        keys = undir_e[:, 0] * n_v + undir_e[:, 1]
+        order = np.argsort(keys, kind="mergesort")
+        s_keys = keys[order]
+        fids = np.tile(np.arange(n_f, dtype=np.int64), 3)[order]
+        diff = np.empty(len(s_keys), dtype=bool)
+        diff[0] = True
+        diff[1:] = s_keys[1:] != s_keys[:-1]
+        starts = np.flatnonzero(diff)
+        counts = np.diff(np.append(starts, len(s_keys)))
+        cnt2 = starts[counts == 2]
+        if len(cnt2) > 0:
+            fa = fids[cnt2]
+            fb = fids[cnt2 + 1]
+            adj = csr_matrix(
+                (np.ones(2 * len(fa), dtype=np.int8), (np.concatenate([fa, fb]), np.concatenate([fb, fa]))),
+                shape=(n_f, n_f),
+            )
+            _nc, labels = connected_components(adj, directed=False)
+            largest = int(np.argmax(np.bincount(labels)))
+            keep_comp = labels == largest
+            if not np.all(keep_comp):
+                roi_f = roi_f[keep_comp]
+                uv2, inv2 = np.unique(roi_f.ravel(), return_inverse=True)
+                roi_v = roi_v[uv2]
+                roi_f = inv2.reshape(-1, 3).astype(np.int64)
+                continue
+
+        # Check pinched vertices and remove minority fan faces if any exist at crop border.
+        edge_map: dict = {}
+        v_map: List[List[int]] = [[] for _ in range(len(roi_v))]
+        for fi in range(len(roi_f)):
+            a, b, c = int(roi_f[fi, 0]), int(roi_f[fi, 1]), int(roi_f[fi, 2])
+            v_map[a].append(fi)
+            v_map[b].append(fi)
+            v_map[c].append(fi)
+            for u, w in ((a, b), (b, c), (c, a)):
+                ek = (u, w) if u < w else (w, u)
+                edge_map.setdefault(ek, []).append(fi)
+        drop_faces: set = set()
+        for vi, inc in enumerate(v_map):
+            if len(inc) <= 1:
+                continue
+            inc_set = set(inc)
+            fans: List[List[int]] = []
+            seen: set = set()
+            for start_f in inc:
+                if start_f in seen:
+                    continue
+                comp: List[int] = [start_f]
+                seen.add(start_f)
+                stk = [start_f]
+                while stk:
+                    cf = stk.pop()
+                    for other in (int(roi_f[cf, 0]), int(roi_f[cf, 1]), int(roi_f[cf, 2])):
+                        if other == vi:
+                            continue
+                        ek = (vi, other) if vi < other else (other, vi)
+                        for nb in edge_map[ek]:
+                            if nb in inc_set and nb not in seen:
+                                seen.add(nb)
+                                comp.append(nb)
+                                stk.append(nb)
+                fans.append(comp)
+            if len(fans) > 1:
+                fans.sort(key=len, reverse=True)
+                for small_fan in fans[1:]:
+                    drop_faces.update(small_fan)
+        if not drop_faces:
+            break
+        keep_mask = np.ones(len(roi_f), dtype=bool)
+        for df in drop_faces:
+            keep_mask[df] = False
+        roi_f = roi_f[keep_mask]
+        uv2, inv2 = np.unique(roi_f.ravel(), return_inverse=True)
+        roi_v = roi_v[uv2]
+        roi_f = inv2.reshape(-1, 3).astype(np.int64)
+
+    # Strip any raw IOS scan self-intersecting triangles & re-compact manifold patch
+    from ivn.mesh_selfint import self_intersections
+    for _ in range(4):
+        n_hits, _, si_pairs = self_intersections(roi_v, roi_f, backend="numpy", check_patch=True, return_pairs=True)
+        if int(n_hits) == 0 or len(si_pairs) == 0:
+            break
+        bad_f = set()
+        for pair in si_pairs:
+            bad_f.add(int(pair[0]))
+            bad_f.add(int(pair[1]))
+        keep_si = np.ones(len(roi_f), dtype=bool)
+        for bf in bad_f:
+            if 0 <= bf < len(roi_f):
+                keep_si[bf] = False
+        roi_f = roi_f[keep_si]
+        uv3, inv3 = np.unique(roi_f.ravel(), return_inverse=True)
+        roi_v = roi_v[uv3]
+        roi_f = inv3.reshape(-1, 3).astype(np.int64)
+        # Re-prune any pinch vertex exposed by dropping raw scan SI triangles
+        for _ in range(4):
+            em: dict = {}
+            vm: List[List[int]] = [[] for _ in range(len(roi_v))]
+            for fi in range(len(roi_f)):
+                a, b, c = int(roi_f[fi, 0]), int(roi_f[fi, 1]), int(roi_f[fi, 2])
+                vm[a].append(fi); vm[b].append(fi); vm[c].append(fi)
+                for u, w in ((a, b), (b, c), (c, a)):
+                    em.setdefault((u, w) if u < w else (w, u), []).append(fi)
+            df_set: set = set()
+            for vi, inc in enumerate(vm):
+                if len(inc) <= 1:
+                    continue
+                inc_s = set(inc); fans2: List[List[int]] = []; sn: set = set()
+                for sf in inc:
+                    if sf in sn:
+                        continue
+                    cp = [sf]; sn.add(sf); sk = [sf]
+                    while sk:
+                        cf = sk.pop()
+                        for ot in (int(roi_f[cf, 0]), int(roi_f[cf, 1]), int(roi_f[cf, 2])):
+                            if ot == vi:
+                                continue
+                            for nb in em[(vi, ot) if vi < ot else (ot, vi)]:
+                                if nb in inc_s and nb not in sn:
+                                    sn.add(nb); cp.append(nb); sk.append(nb)
+                    fans2.append(cp)
+                if len(fans2) > 1:
+                    fans2.sort(key=len, reverse=True)
+                    for sm in fans2[1:]:
+                        df_set.update(sm)
+            if not df_set:
+                break
+            km = np.ones(len(roi_f), dtype=bool)
+            for dfi in df_set:
+                km[dfi] = False
+            roi_f = roi_f[km]
+            uv4, inv4 = np.unique(roi_f.ravel(), return_inverse=True)
+            roi_v = roi_v[uv4]
+            roi_f = inv4.reshape(-1, 3).astype(np.int64)
+
+    # Seat implant platform 3.0 mm apical to crest anchor along -axis
+    platform = anchor - 3.0 * axis
+    return (
+        roi_v,
+        roi_f,
+        (float(platform[0]), float(platform[1]), float(platform[2])),
+        (float(axis[0]), float(axis[1]), float(axis[2])),
+    )
+
+
+def _find_demo_bundle_dir(case_key: str) -> Optional[Path]:
+    env = os.environ.get("IMPLANTVN_DEMO_BUNDLE_DIR", "").strip()
+    candidates: List[Path] = []
+    if env:
+        candidates.append(Path(env).expanduser() / case_key)
+    candidates.append(_REPO_ROOT / "outputs" / "demo_bundles" / case_key)
+    candidates.append(_REPO_ROOT.parent.parent / "implantvn" / "outputs" / "demo_bundles" / case_key)
+    for cand in candidates:
+        try:
+            if (cand / "manifest.json").is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+@pytest.mark.parametrize("case_key", ["real_lower", "real_upper"])
+def test_12_real_lower_and_real_upper_smoke_via_get_real_bundle(case_key: str) -> None:
+    if _find_demo_bundle_dir(case_key) is None:
+        pytest.skip(f"Demo bundle {case_key} not available in sandbox environment")
+
+    from ImplantVNLib.logic.real_sample import get_real_bundle
+
+    bundle = get_real_bundle(case_key)
+    assert bundle.meshes, f"{case_key}: expected at least one IOS mesh"
+    ios_mesh = bundle.meshes[0] if case_key == "real_lower" else max(bundle.meshes, key=lambda m: len(m.faces))
+    roi_v, roi_f, plat_lps, axis_lps = _extract_clean_real_gingival_roi(
+        np.asarray(ios_mesh.vertices_lps, dtype=np.float64),
+        np.asarray(ios_mesh.faces, dtype=np.int64),
+        is_upper=(case_key == "real_upper"),
+    )
+    assert len(roi_f) >= 50
+
+    spec = CustomAbutmentSpec(
+        site_id=f"ABT-{case_key}",
+        platform_center_lps=plat_lps,
+        axis_apical_to_coronal_lps=axis_lps,
+        platform_radius_mm=1.8,
+        gingival_cuff_height_mm=2.0,
+        chimney_height_mm=4.5,
+        chimney_radius_mm=1.6,
+        indexing_geometry="internal_hex",
+        indexing_radial_clearance_mm=0.02,
+    )
+    th = _default_thresholds(max_subgingival_cement_depth_mm=3.0, max_soft_tissue_blanching_mm=2.0)
+
+    qc = evaluate_custom_abutment_qc(spec, roi_v, roi_f, thresholds=th, is_esthetic_zone=True, case_id=f"CASE-{case_key}")
+    assert qc.status in ("PASS", "FAIL", "UNKNOWN")
+    assert math.isfinite(qc.margin_perimeter_mm) and math.isfinite(qc.margin_coverage_fraction)
+
+    # SE(3) 1000 mm invariance directly on real clinical IOS surface!
+    rot, t_vec = _random_se3_1000mm(13791 if case_key == "real_lower" else 13792)
+    qc_se3 = evaluate_custom_abutment_qc(
+        _apply_se3_spec(spec, rot, t_vec),
+        _apply_se3_pts(roi_v, rot, t_vec),
+        roi_f,
+        thresholds=th,
+        is_esthetic_zone=True,
+        case_id=f"CASE-{case_key}",
+    )
+    assert qc_se3.status == qc.status and qc_se3.failure_reasons == qc.failure_reasons
+    assert abs(qc_se3.margin_coverage_fraction - qc.margin_coverage_fraction) < 1e-11
+    if qc.max_subgingival_cement_depth_mm is not None and qc_se3.max_subgingival_cement_depth_mm is not None:
+        assert abs(qc_se3.max_subgingival_cement_depth_mm - qc.max_subgingival_cement_depth_mm) < 1e-11
+        assert abs(qc_se3.max_supragingival_margin_exposure_mm - qc.max_supragingival_margin_exposure_mm) < 1e-11
+        assert abs(qc_se3.max_soft_tissue_blanching_mm - qc.max_soft_tissue_blanching_mm) < 1e-11
+
+    rg = ReviewGraph()
+    rg.add(Artifact(id=f"ios_{case_key}", kind="mesh"))
+    snap = deepcopy((rg.a, rg.log))
+    diag = custom_abutment_diagnostics([qc], case_tag=f"real_case_{case_key}", review_graph=rg)
+    assert diag["overall_status"] == qc.status
+    assert diag["evidence_tier"] == "ESTIMATED" and diag["review_mode"] == "draft_ai"
+    assert diag["requires_doctor_confirmation"] is True and diag["phi_free"] is True
+    assert (rg.a, rg.log) == snap
+    json.dumps(diag, allow_nan=False, ensure_ascii=False)
