@@ -71,7 +71,7 @@ _BOUNDARY_EPS = 1e-9
 _FORBIDDEN_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn", "Mc", "Me"})
 _DASH_MAP = {
     **{cp: "-" for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)},
-    **{cp: "." for cp in (0x00B7, 0x2022, 0x2219, 0x2027, 0x30FB, 0xFF65)},
+    **{cp: "." for cp in (0x00B7, 0x0387, 0x2022, 0x2027, 0x2219, 0x22C5, 0x2981, 0x2E31, 0x30FB, 0xFE52, 0xFF65)},
 }
 
 _ALLOWED_NUMPY_REAL_TYPES: Tuple[type, ...] = tuple(
@@ -221,15 +221,15 @@ _PHI_DELIM_RE = re.compile(
 )
 _PHI_UPPER_CODE_RE = re.compile(r"(?:DOB|MRN|CCCD|CMND|SDT|SSN)(?=\d|[:=_\-.\s]|$)")
 _F06_UNIT_RE = re.compile(
-    r"(?i:(?:^|[\W_])(?:h[\s_.\-/:]*u\.?|g[\s_.\-/:]*v\.?|bmd|gr[ae]y(?:[\s_.\-]*values?)?|cort(?:ical)?|trabec(?:ular)?|mineral|calibrated|mat[\s_.\-]*do(?:[\s_.\-]*xuong)?|xuong[\s_.\-]*loai[\s_.\-]*[1-5]|do[\s_.\-]*xam|gia[\s_.\-]*tri[\s_.\-]*xam|xam[\s_.\-:=]*\d+|\d+[\s_.\-:=]*xam)(?:$|[\W_]))"
+    r"(?i:(?:^|[\W_])(?:h[\s_.\-/:=]*u\.?|g[\s_.\-/:=]*v\.?|bmd|gr[ae]y(?:[\s_.\-]*values?)?|cort(?:ical)?|trabec(?:ular)?|mineral|calibrated|mat[\s_.\-]*do(?:[\s_.\-]*xuong)?|xuong[\s_.\-]*loai[\s_.\-]*[1-5]|do[\s_.\-:=]*xam|gia[\s_.\-:=]*tri[\s_.\-:=]*xam|xam[\s_.\-:=]*\d+|\d+[\s_.\-:=]*xam)(?:$|[\W_]))"
     r"|(?i:(?:^|[\W_]|[A-Z]{2,})(?:hu|gv)[\s_.\-:=]*(?:\d+|val(?:ue)?|unit|mean|min|max|avg|std|med|cal(?:ibrated)?|score|density|bone))"
     r"|(?i:[0-9]+[\s_.\-]*(?:hu|gv)(?:$|[\W_]))"
     r"|(?:^|[\W_])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
     r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])"
-    r"|(?i:(?:^|[\W_])d[\s_.\-/:]*[1-5](?:$|[\W_]))"
-    r"|(?<=[a-z])D[\s_.\-/:]*[1-5](?:$|[\W_])"
-    r"|(?<=[A-Z])d[\s_.\-/:]*[1-5](?:$|[\W_])"
-    r"|(?i:(?:^|[\W_])(?:site|bone|cbct|crown|crn|tooth|imp|slv|arch|misch|lekholm|zarb|dens|density|type|class|qual|grade|score|level|zone|region)[\s_.\-]*d[\s_.\-/:]*[1-5](?:$|[\W_]))"
+    r"|(?i:(?:^|[\W_])d[\s_.\-/:=]*[1-5](?:$|[\W_]))"
+    r"|(?<=[a-z])D[\s_.\-/:=]*[1-5](?:$|[\W_])"
+    r"|(?<=[A-Z])d[\s_.\-/:=]*[1-5](?:$|[\W_])"
+    r"|(?i:(?:^|[\W_])(?:site|bone|cbct|crown|crn|tooth|imp|slv|arch|misch|lekholm|zarb|dens|density|type|class|qual|grade|score|level|zone|region)[\s_.\-]*d[\s_.\-/:=]*[1-5](?:$|[\W_]))"
 )
 _F06_STRIPPED_RE = re.compile(
     r"(?:hounsfield|misch|lekholm|zarb|matdoxuong|matdodinhluong|doxam|giatrixam|grayvalue|greyvalue|bonedensity|density"
@@ -292,14 +292,33 @@ def _has_forbidden_unicode(text: str) -> bool:
 
 def _has_non_latin_script_letter(text: str) -> bool:
     for ch in text:
-        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+        cp = ord(ch)
+        if 0x0250 <= cp <= 0x02AF or 0x1D00 <= cp <= 0x1DBF:
+            return True
+        uname = unicodedata.name(ch, "")
+        if "SMALL CAPITAL" in uname:
+            return True
+        if unicodedata.category(ch).startswith("L") and "LATIN" not in uname:
             return True
     return False
 
 
+def _fold_small_capitals(text: str) -> str:
+    out = []
+    for ch in text:
+        uname = unicodedata.name(ch, "")
+        if uname.startswith("LATIN LETTER SMALL CAPITAL "):
+            suffix = uname[len("LATIN LETTER SMALL CAPITAL "):]
+            if len(suffix) == 1 and "A" <= suffix <= "Z":
+                out.append(suffix)
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
 def _strip_diacritics_for_scan(text: str) -> str:
-    """Ánh xạ homoglyph + khử dấu tiếng Việt chỉ dùng nội bộ để quét PHI/F06 (không làm biến dạng nhãn gốc)."""
-    mapped = text.translate(_CONFUSABLE_MAP)
+    """Ánh xạ homoglyph + small-cap + khử dấu tiếng Việt chỉ dùng nội bộ để quét PHI/F06 (không làm biến dạng nhãn gốc)."""
+    mapped = _fold_small_capitals(text.translate(_CONFUSABLE_MAP))
     nfkc = unicodedata.normalize("NFKC", mapped)
     nfd = unicodedata.normalize("NFD", nfkc)
     no_marks = "".join(ch for ch in nfd if unicodedata.category(ch) not in ("Mn", "Mc", "Me"))

@@ -1633,3 +1633,46 @@ def test_r3_p1_1r_interpunct_bullet_and_vietnamese_gray_value_f06_blocked() -> N
         assert _make_standard_spec(site_id=label).site_id == label
         diag = immediate_socket_engagement_diagnostics(None, case_tag=label)
         assert diag["case_tag"] == label and diag["phi_free"] is True
+
+
+def test_r4_p1_1r_prime_opus55_dot_eq_ipa_phonetic_small_capital_f06_blocked() -> None:
+    """Close AUDIT-V2111R2 P1-1R': all 7 Opus 5.5 F06 payloads + siblings blocked 0-echo; 19/19 clean pass."""
+    r4_blocked = (
+        "850 H\u22c5U",
+        "H=U_850",
+        "\u1d052",
+        "\u029c\u1d1c_850",
+        "D\u22c52",
+        "H\u2981U",
+        "\u1d05-2",
+        # Sibling dot, equals-separator, IPA/Phonetic, and Unicode SMALL CAPITAL evasions:
+        "H\u2e31U",
+        "H\ufe52U",
+        "H\u0387U",
+        "G=V_850",
+        "D=2",
+        "do=xam",
+        "gia=tri=xam",
+        "SITE_\u1d05",
+        "SITE_\u0259",
+        "SITE_\ua730",
+    )
+    for payload in r4_blocked:
+        with pytest.raises(SocketEngagementError) as e1:
+            _make_standard_spec(site_id=payload)
+        assert payload not in str(e1.value) and e1.value.__cause__ is None
+
+        with pytest.raises(SocketEngagementStepError) as e2:
+            immediate_socket_engagement_diagnostics(None, case_tag=payload)
+        assert payload not in str(e2.value) and e2.value.__cause__ is None
+
+    clean_audit_19 = (
+        "IMP-46", "QUAD_1", "H\u00e0m d\u01b0\u1edbi", "H\u00e0m tr\u00ean",
+        "hu\u1ea5n_luy\u1ec7n_m\u00f4_h\u00ecnh", "thu_nghiem_1", "chu_vi_1", "adobe",
+        "IMP-36", "site_46", "case_A", "real_lower", "real_upper", "R\u0103ng_46",
+        "socket_11", "implant-21", "Q2-site", "thu_nghiem_2", "Lower-36",
+    )
+    for label in clean_audit_19:
+        assert _make_standard_spec(site_id=label).site_id == label
+        diag = immediate_socket_engagement_diagnostics(None, case_tag=label)
+        assert diag["case_tag"] == label and diag["phi_free"] is True
