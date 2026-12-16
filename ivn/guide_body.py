@@ -1525,9 +1525,49 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     tm["tubes_bores"] = time.perf_counter() - t0
     # --- cửa sổ: hộp có hướng trừ ở trường (BSR bước 2), chỉ tính trên hộp con bao cửa sổ + 3 ô (ngoài đó -sd < -3s
     # nên max(F, -sd) không đổi dấu tại bất kỳ cạnh lưới nào cắt mức 0)
+    def _local_patch_euler(sub_fld: np.ndarray, *, ignore_closed_micro: bool = False) -> int:
+        from ivn.mesh_offset import _TIE_EPS, _extract_isosurface
+
+        phi = sub_fld.astype(np.float32) + np.float32(_ISO_SHIFT * s)
+        tie = phi == 0
+        if np.any(tie):
+            phi[tie] = np.float32(_TIE_EPS * s)
+        pv, pf = _extract_isosurface(phi, s, np.zeros(3, dtype=np.float64))
+        if pf.shape[0] == 0:
+            return 0
+        nv = int(pv.shape[0])
+        ed = np.concatenate([pf[:, [0, 1]], pf[:, [1, 2]], pf[:, [2, 0]]], axis=0)
+        elo = np.minimum(ed[:, 0], ed[:, 1]).astype(np.int64)
+        ehi = np.maximum(ed[:, 0], ed[:, 1]).astype(np.int64)
+        ekey = elo * max(1, nv) + ehi
+        u_ekey, e_cnt = np.unique(ekey, return_counts=True)
+        if not ignore_closed_micro:
+            return int(int(np.unique(pf).shape[0]) - int(u_ekey.shape[0]) + int(pf.shape[0]))
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+
+        g = coo_matrix((np.ones(ed.shape[0], dtype=np.int8), (ed[:, 0], ed[:, 1])), shape=(nv, nv))
+        ncomp, lab = connected_components(g, directed=False)
+        v_cnt = np.bincount(lab[np.unique(pf)], minlength=ncomp)
+        f_cnt = np.bincount(lab[pf[:, 0]], minlength=ncomp)
+        u_e0 = u_ekey // max(1, nv)
+        e_comp = np.bincount(lab[u_e0], minlength=ncomp)
+        bnd_e0 = u_e0[e_cnt == 1]
+        bnd_comp = np.bincount(lab[bnd_e0], minlength=ncomp) if bnd_e0.size else np.zeros(ncomp, dtype=np.int64)
+        chi_comp = v_cnt - e_comp + f_cnt
+        keep = (f_cnt > 0) & ~((bnd_comp == 0) & (chi_comp == 2) & (f_cnt < 32))
+        return int(chi_comp[keep].sum())
+
     t0 = time.perf_counter()
     win_checks: List[Dict[str, Any]] = []
     window_cuts = []
+    window_hits_housing: List[bool] = []
+    win_expected_delta_genus: List[int] = []
+    pre_win_patches: List[np.ndarray] = []
+    if win_list:
+        pre_housings_mask = np.zeros(shape, dtype=bool)
+        for sl_t, ft_t, _ in tubes:
+            pre_housings_mask[sl_t] |= ft_t < 0
     for k, wsp in enumerate(win_list):
         cf = (wsp.corners_lps() - org) @ R.T
         i0 = np.maximum(np.floor((cf.min(axis=0) - 3.0 * s - lo) / s).astype(int), 0)
@@ -1540,13 +1580,49 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         sl = tuple(slice(int(a), int(b)) for a, b in zip(i0, i1))
         cut = (-sd).astype(np.float32)
         window_cuts.append((sl, cut))
+        window_hits_housing.append(bool(np.any(pre_housings_mask[sl] & (cut > 0))))
+        pre_win_patches.append(Fld[sl].copy())
+    if win_list:
+        del pre_housings_mask
+    ignore_micro_patch = opening_radius_mm is not None
+    for k, (wsp, (sl, cut), hits_h, base_patch) in enumerate(
+        zip(win_list, window_cuts, window_hits_housing, pre_win_patches)
+    ):
         sub = Fld[sl]
         before = int(np.count_nonzero(sub < 0))
+        if int(np.count_nonzero(np.maximum(base_patch, cut) < 0)) == int(np.count_nonzero(base_patch < 0)):
+            raise GuideBodyError(f"cửa sổ {k} không cắt vật liệu máng nào (đặt sai chỗ?): từ chối thay vì bỏ qua âm thầm")
+        chi_base = _local_patch_euler(base_patch, ignore_closed_micro=ignore_micro_patch)
+        chi_ind = _local_patch_euler(np.maximum(base_patch, cut), ignore_closed_micro=ignore_micro_patch)
+        d_chi_ind = chi_ind - chi_base
+        chi_prev = _local_patch_euler(sub, ignore_closed_micro=ignore_micro_patch)
         np.maximum(sub, cut, out=sub)
         if before == int(np.count_nonzero(sub < 0)):
             raise GuideBodyError(f"cửa sổ {k} không cắt vật liệu máng nào (đặt sai chỗ?): từ chối thay vì bỏ qua âm thầm")
-        win_checks.append({"size_mm": list(wsp.size_mm), "center_lps": [float(x) for x in wsp.matrix_lps[:3, 3]],
-                           "nodes_removed": before - int(np.count_nonzero(sub < 0))})
+        chi_seq = _local_patch_euler(sub, ignore_closed_micro=ignore_micro_patch)
+        d_chi_seq = chi_seq - chi_prev
+        if not hits_h:
+            if d_chi_ind != -2 or d_chi_seq != -2:
+                raise GuideBodyError(
+                    f"cửa sổ {k} không tạo đủ lỗ xuyên kín hoặc cắt khuyết mép ngoài "
+                    f"(delta_euler={d_chi_ind}/{d_chi_seq}, kỳ vọng -2)"
+                )
+        else:
+            if d_chi_ind > -2 or d_chi_seq > -2 or (d_chi_seq % 2) != 0:
+                raise GuideBodyError(
+                    f"cửa sổ {k} chạm ống nhưng không tạo đủ lỗ xuyên kín "
+                    f"(delta_euler={d_chi_ind}/{d_chi_seq})"
+                )
+        d_gen = (-d_chi_seq) // 2
+        win_expected_delta_genus.append(int(d_gen))
+        win_checks.append({
+            "size_mm": list(wsp.size_mm),
+            "center_lps": [float(x) for x in wsp.matrix_lps[:3, 3]],
+            "nodes_removed": before - int(np.count_nonzero(sub < 0)),
+            "hits_housing": hits_h,
+            "delta_genus": int(d_gen),
+        })
+    del pre_win_patches
     tm["windows"] = time.perf_counter() - t0
 
     if opening_radius_mm is not None:
@@ -1580,10 +1656,6 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
     all_housings_mask = np.zeros(shape, dtype=bool)
     for sl, ft, _ in tubes:
         all_housings_mask[sl] |= ft < 0
-    any_window_hits_housing = any(
-        bool(np.any(all_housings_mask[sl_w] & (cut_w > 0)))
-        for sl_w, cut_w in window_cuts
-    )
     surviving_shell = final_solid_mask & shell_support_mask
     surviving_shell_non_housing = surviving_shell & ~all_housings_mask
     shell_support_voxels = int(np.count_nonzero(surviving_shell_non_housing))
@@ -1785,34 +1857,44 @@ def _build(vertices, faces, footprint, sleeves, thickness_mm, offset_mm, spacing
         win_checks[k]["min_signed_distance_mm"] = sdv
         if sdv < -tol:
             raise GuideBodyError(f"cửa sổ {k}: còn mặt máng sâu {-sdv:.4f} mm trong hộp (> cận {tol:.4f})")
-    # P2-2: direct build_guide_body(..., windows=[...]) must also reject exterior rim notches
-    # that fail to form closed through-holes (genus < len(sleeves) + len(windows)).
+    # P2-2: direct build_guide_body(..., windows=[...]) enforces per-window perforation delta,
+    # unconditional float32 STL manifold/genus preservation, and 4-edge closed rim checks on
+    # every non-housing window so multi-window genus cancellation or housing-slot co-Windows
+    # can never smuggle exterior rim notches.
     if win_list:
-        expected_genus = len(sleeves) + len(win_list)
-        if any_window_hits_housing:
-            if rep.genus < expected_genus:
-                raise GuideBodyError(
-                    f"cửa sổ không tạo đủ lỗ xuyên kín (genus={rep.genus}, tối thiểu {expected_genus})"
-                )
-        else:
-            if rep.genus != expected_genus:
-                raise GuideBodyError(
-                    f"cửa sổ không tạo đủ lỗ xuyên kín hoặc cắt khuyết mép ngoài "
-                    f"(genus={rep.genus}, kỳ vọng {expected_genus})"
-                )
-            topo_f32 = mesh_topology_report(vw.astype(np.float32).astype(np.float64), fi)
-            if (
-                not topo_f32.is_closed_manifold
-                or topo_f32.n_components != 1
-                or topo_f32.n_zero_area_faces
-                or topo_f32.signed_volume is None
-                or topo_f32.signed_volume <= 0.0
-                or topo_f32.genus != expected_genus
-            ):
-                raise GuideBodyError(
-                    f"lưới STL làm tròn mất lỗ xuyên cửa sổ hoặc hỏng đa tạp "
-                    f"(genus={topo_f32.genus}, kỳ vọng {expected_genus})"
-                )
+        expected_final_genus = len(sleeves) + sum(win_expected_delta_genus)
+        if rep.genus != expected_final_genus:
+            raise GuideBodyError(
+                f"cửa sổ không tạo đủ lỗ xuyên kín hoặc cắt khuyết mép ngoài "
+                f"(genus={rep.genus}, kỳ vọng {expected_final_genus})"
+            )
+        v_f32 = vw.astype(np.float32).astype(np.float64)
+        topo_f32 = mesh_topology_report(v_f32, fi)
+        if (
+            not topo_f32.is_closed_manifold
+            or topo_f32.n_components != 1
+            or topo_f32.n_zero_area_faces
+            or topo_f32.signed_volume is None
+            or topo_f32.signed_volume <= 0.0
+            or topo_f32.genus != expected_final_genus
+        ):
+            raise GuideBodyError(
+                f"lưới STL làm tròn mất lỗ xuyên cửa sổ hoặc hỏng đa tạp "
+                f"(genus={topo_f32.genus}, kỳ vọng {expected_final_genus})"
+            )
+        if any(not h for h in window_hits_housing):
+            from ivn.guide_window import GuideWindowError, _verify_window_opening
+
+            for k_w, (wsp_w, hits_h) in enumerate(zip(win_list, window_hits_housing)):
+                if hits_h:
+                    continue
+                try:
+                    _verify_window_opening(vw, fi, wsp_w, tol)
+                    _verify_window_opening(v_f32, fi, wsp_w, tol)
+                except GuideWindowError as exc:
+                    raise GuideBodyError(
+                        f"cửa sổ {k_w} không tạo đủ lỗ xuyên kín hoặc cắt khuyết mép ngoài — {exc}"
+                    ) from exc
     # hốc seat: đo LIÊN TỤC trên tam giác trong khoảng sâu đã xác minh (không chấp nhận +inf/NaN,
     # bắt buộc có thành ngồi bao quanh trục và vai bậc thang đo được — Finding #6).
     seat_checks: List[Optional[Dict[str, Any]]] = []

@@ -941,3 +941,469 @@ def test_r2_p2_2_direct_build_guide_body_rejects_exterior_rim_notch() -> None:
     )
     assert body_ok.checks["genus"] == 2
 
+
+# =============================================================================
+# V2-121 R3 Regression Suite (AUDIT_V2121R.md: P1-1, P2-1, P2-2, P3-1, P3-2)
+# =============================================================================
+
+
+def test_r3_p1_1_polar_zbuffer_blocks_multilayer_overhangs_asymmetric_wing_and_preserves_se3_1000mm() -> None:
+    """AUDIT-V2121R P1-1:
+    (a) 12 narrow (0.042 mm) 3-layer stacked overhangs (31.7% true XY < 50%) -> REJECTED (zero bin-cap amplification).
+    (b) 15 narrow (0.020 mm) 8-layer stacked overhangs (18.4% true XY < 50%) -> REJECTED (<= 100% union XY guaranteed).
+    (c) Asymmetric 99.1%-dropped right wing at 0.50 mm gap with 0.02 mm wire -> REJECTED by per-wing & per-bin floors.
+    (d) Steep 59° sawtooth roof (nz=0.517 < 0.707) occluding lower flat shelf -> REJECTED by max-Z surface normal.
+    (e) Coarse-triangulated flat shoulder ((4.58, 2.995)->(1.60, 2.995)) -> exact 21.079 mm² & SE(3) ||t||=1000 mm invariant.
+    """
+    from scipy.spatial.transform import Rotation
+
+    from ivn import frames
+
+    plan = ImplantPlan("standard", 4.0, 10.0, (4.0, 0.0, 10.0), (0.0, 0.0, 1.0), "none")
+    request = simulated_window_stop(
+        plan,
+        np.array([[4.0, 0.0, 0.0]]),
+        np.array([[0.0, 0.0, 0.0]]),
+        0.3,
+    )
+    tube, seat, _ = drill_stop_pocket(request, 0.2, 0.3)
+
+    def _fake_body(v_arr: np.ndarray, f_arr: np.ndarray, seat_obj: SleeveSeatSpec = seat) -> SimpleNamespace:
+        return SimpleNamespace(
+            vertices=v_arr,
+            faces=f_arr,
+            params={
+                "bore_gap_mm": 0.2,
+                "spacing_mm": 0.3,
+                "n_windows": 0,
+                "seats": [asdict(seat_obj)],
+            },
+            checks={
+                "genus": 1,
+                "tolerance_mm": 0.2602,
+                "min_thickness_mm": 2.5,
+            },
+        )
+
+    r_edges_15 = np.linspace(1.60, 3.75, 16)
+
+    # (a) 12 radial strips (0.042 mm wide), 3-layer flat stack inside [2.805, 2.995] (true XY = 5.073 mm² = 31.7% < 50%)
+    prof_3layer: List[Tuple[float, float]] = [
+        (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8), (4.58, 2.50),
+    ]
+    for ir in range(13, 1, -1):
+        rc = 0.5 * float(r_edges_15[ir] + r_edges_15[ir + 1])
+        r_hi, r_lo, r_stem = rc + 0.021, rc - 0.021, rc - 0.016
+        prof_3layer.extend([
+            (r_hi, 2.50), (r_hi, 2.825), (r_stem, 2.825), (r_stem, 2.890),
+            (r_hi, 2.890), (r_hi, 2.910), (r_stem, 2.910), (r_stem, 2.975),
+            (r_hi, 2.975), (r_hi, 2.995), (r_lo, 2.995), (r_lo, 2.50),
+        ])
+    prof_3layer.append((1.60, 2.50))
+    v_3l, f_3l = _build_revolved_profile_tube(prof_3layer, origin=tube.bottom_center_lps)
+    with pytest.raises(GuideWindowError, match="(?i)diện tích"):
+        check_drill_stop(request, _fake_body(v_3l, f_3l), (tube,), v_3l, f_3l)
+
+    # (b) 15 radial strips (0.020 mm wide), 8-layer flat stack inside [2.775, 2.995] (true XY = 2.934 mm² = 18.4% < 50%)
+    prof_8layer: List[Tuple[float, float]] = [
+        (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8), (4.58, 2.50),
+    ]
+    for ir in range(14, -1, -1):
+        rc = 0.5 * float(r_edges_15[ir] + r_edges_15[ir + 1])
+        r_hi, r_lo, r_stem = rc + 0.010, rc - 0.010, rc - 0.006
+        prof_8layer.append((r_hi, 2.50))
+        for layer_idx in range(8):
+            z_hi = 2.785 + layer_idx * 0.030
+            z_lo = z_hi - 0.012
+            if layer_idx > 0:
+                prof_8layer.extend([(r_stem, z_lo), (r_hi, z_lo)])
+            prof_8layer.append((r_hi, z_hi))
+            if layer_idx < 7:
+                prof_8layer.append((r_stem, z_hi))
+        prof_8layer.extend([(r_lo, 2.995), (r_lo, 2.50)])
+    prof_8layer.append((1.60, 2.50))
+    v_8l, f_8l = _build_revolved_profile_tube(prof_8layer, origin=tube.bottom_center_lps)
+    with pytest.raises(GuideWindowError, match="(?i)diện tích"):
+        check_drill_stop(request, _fake_body(v_8l, f_8l), (tube,), v_8l, f_8l)
+
+    # (c) Asymmetric one-wing collapse: full left wing (+72°..+180° at h=2.995), right wing (-180°..-72° at h=2.50)
+    #     except a 0.02 mm vertical-walled wire at r in [2.60, 2.62], h=2.995 (0.9% of right wing).
+    ex = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    ey = np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    ez = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    org = np.asarray(tube.bottom_center_lps, dtype=np.float64)
+    n_sec, n_rg = 128, 9
+    verts_asym = np.zeros((n_sec, n_rg, 3), dtype=np.float64)
+    for s in range(n_sec):
+        th = (math.tau * s) / float(n_sec)
+        # In collar frame (+X, -Y, -Z), collar_pose y_c aligns with ey=(-Y), so signed collar angle is th in (-pi, pi]
+        ang = ((th + math.pi) % math.tau) - math.pi
+        if ang >= math.radians(72.0):
+            pr = [
+                (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8),
+                (4.58, 2.995), (2.62, 2.995), (2.62, 2.9951), (2.60, 2.9951), (1.60, 2.995),
+            ]
+        else:
+            pr = [
+                (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8),
+                (4.58, 2.50), (2.62, 2.50), (2.62, 2.995), (2.60, 2.995), (1.60, 2.50),
+            ]
+        rad_v = math.cos(th) * ex + math.sin(th) * ey
+        for ri, (rr, zz) in enumerate(pr):
+            verts_asym[s, ri] = org + rr * rad_v + zz * ez
+    v_asym = verts_asym.reshape(-1, 3)
+    f_asym_list: List[Tuple[int, int, int]] = []
+    for s in range(n_sec):
+        sn = (s + 1) % n_sec
+        for j in range(n_rg):
+            jn = (j + 1) % n_rg
+            a, b, c, d = s * n_rg + j, sn * n_rg + j, sn * n_rg + jn, s * n_rg + jn
+            f_asym_list.extend([(a, b, c), (a, c, d)])
+    f_asym = np.asarray(f_asym_list, dtype=np.int64)
+    tp_asym = mesh_topology_report(v_asym, f_asym)
+    if tp_asym.signed_volume is not None and tp_asym.signed_volume < 0.0:
+        f_asym = f_asym[:, [0, 2, 1]]
+        tp_asym = mesh_topology_report(v_asym, f_asym)
+    assert tp_asym.is_closed_manifold and tp_asym.n_components == 1 and tp_asym.genus == 1
+    assert self_intersections(v_asym, f_asym)[0] == 0
+    with pytest.raises(GuideWindowError, match="(?i)không đối xứng|phân bố góc|diện tích"):
+        check_drill_stop(request, _fake_body(v_asym, f_asym), (tube,), v_asym, f_asym)
+
+    # (d) Steep 59° overhanging sawtooth roof (nz=0.514 < 0.707) sheltering a wide flat shelf at z=2.770:
+    #     Without max-Z occlusion, the z=2.770 flat shelf (r in [1.80, 3.60], |2.770 - 3.0| = 0.230 <= tol_z)
+    #     would contribute ~11.2 mm² (> 50%); with 2D polar Z-buffer max-Z occlusion, the 59° roof wins and rejects!
+    prof_tent_over_flat: List[Tuple[float, float]] = [
+        (1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8), (4.58, 2.50),
+        (3.65, 2.50),
+    ]
+    r_c = 3.65
+    for _ in range(15):
+        prof_tent_over_flat.append((r_c, 2.820))
+        prof_tent_over_flat.append((r_c - 0.105, 2.995))  # dz=0.175, dr=0.105 -> nz=0.514 < 0.707
+        r_c -= 0.115
+    prof_tent_over_flat.extend([
+        (r_c, 2.820),
+        (r_c, 2.800),
+        (3.60, 2.800),
+        (3.60, 2.770),
+        (1.80, 2.770),
+        (1.80, 2.50),
+        (1.60, 2.50),
+    ])
+    v_tent, f_tent = _build_revolved_profile_tube(prof_tent_over_flat, origin=tube.bottom_center_lps)
+    with pytest.raises(GuideWindowError, match="(?i)vai tựa|diện tích"):
+        check_drill_stop(request, _fake_body(v_tent, f_tent), (tube,), v_tent, f_tent)
+
+    # (e) Coarse-triangulated flat shoulder without intermediate radial vertex + SE(3) ||t||=1000 mm invariance
+    coarse_flat = [(1.60, 0.0), (7.30, 0.0), (7.30, 8.8), (4.58, 8.8), (4.58, 2.995), (1.60, 2.995)]
+    v_cf, f_cf = _build_revolved_profile_tube(coarse_flat, n_sectors=64, origin=tube.bottom_center_lps)
+    res_cf = check_drill_stop(request, _fake_body(v_cf, f_cf), (tube,), v_cf, f_cf)
+    exact_solid_area = 0.5 * (3.75 ** 2 - 1.60 ** 2) * math.radians(210.0)
+    assert res_cf["solid_bearing_area_mm2"] <= exact_solid_area + 1e-9
+    assert res_cf["solid_bearing_area_mm2"] == pytest.approx(exact_solid_area, abs=0.05)
+    assert res_cf["solid_angular_coverage"] == pytest.approx(1.0, abs=1e-9)
+
+    for seed in range(6):
+        rng = np.random.default_rng(2121 + seed)
+        rot = Rotation.random(random_state=2121 + seed).as_matrix()
+        t_vec = rng.normal(size=3)
+        t_vec = (t_vec / np.linalg.norm(t_vec)) * 1000.0
+        mat = np.eye(4, dtype=np.float64)
+        mat[:3, :3] = rot
+        mat[:3, 3] = t_vec
+        frames.assert_rigid(mat)
+        plan_m = ImplantPlan(
+            "standard",
+            4.0,
+            10.0,
+            tuple(frames.apply(mat, (4.0, 0.0, 10.0))[0]),
+            tuple(rot @ np.array([0.0, 0.0, 1.0])),
+            "none",
+        )
+        req_m = simulated_window_stop(
+            plan_m,
+            frames.apply(mat, np.array([[4.0, 0.0, 0.0]])),
+            frames.apply(mat, np.array([[0.0, 0.0, 0.0]])),
+            0.3,
+        )
+        tube_m, seat_m, _ = drill_stop_pocket(req_m, 0.2, 0.3)
+        v_mov = frames.apply(mat, v_cf)
+        res_m = check_drill_stop(req_m, _fake_body(v_mov, f_cf, seat_m), (tube_m,), v_mov, f_cf)
+        assert res_m["solid_bearing_area_mm2"] == pytest.approx(res_cf["solid_bearing_area_mm2"], abs=1e-9)
+        assert res_m["shoulder_measured_mm"] == pytest.approx(res_cf["shoulder_measured_mm"], abs=1e-9)
+        assert res_m["radial_clearance_mm"] == pytest.approx(res_cf["radial_clearance_mm"], abs=1e-9)
+
+
+def test_r3_p2_1_and_p3_2_recheck_allowlist_recursive_approval_denylist_and_guide_governance_binding(
+    tmp_path: Path,
+) -> None:
+    """AUDIT-V2121R P2-1 & P3-2:
+    (a) Unbounded recheck_out keys, nested approval claims in recheck_out, and side-effect mutations inside recheck()
+        MUST fail closed with 0 files written.
+    (b) Forging GuideWindowResult / GuideBodyResult governance fields (body.label, review_status,
+        requires_doctor_confirmation, labels, provenance) MUST fail closed.
+    (c) Top-level and nested approval/clinical-ready keys in extra_metadata or metadata MUST fail closed recursively.
+    (d) P3-2: PreparedGuide._verify_submitted 2-arg typing, strict dict check on body.checks, and GuidePipelineError on NaN label.
+    """
+    import typing
+
+    from ivn.guide_pipeline import _validate_draft_governance_metadata
+
+    v, f = _outward_box(height_mm=6.0)
+    rim = _rect_rim(8.0, 5.0, 0.0)
+    plan = ImplantPlan("standard", 4.0, 10.0, (3.0, 0.0, 1.0), (0.0, 0.0, 1.0), "none")
+    sleeve_spec = SleeveSpec(3.0, 12.0, 7.0, 1.3)
+    good_seat = SleeveSeatSpec(5.0, 3.2, "coronal", 3.5)
+
+    # (c1) Fast fail-closed recursive check on extra_metadata before CAD export
+    for idx_em, bad_extra in enumerate([
+        {"is_approved": True},
+        {"clinical_ready": True},
+        {"nested": {"approved": True}},
+        {"deep": [{"clinical_clearance": "APPROVED FOR CLINICAL SURGERY"}]},
+        {"nested_flag": {"requires_doctor_confirmation": False}},
+        {"nested_flag": {"approval_implied": True}},
+        {"preview_only": False},
+        ["not_a_dict"],  # type: ignore[list-item]
+    ]):
+        bad_em_dir = tmp_path / f"r3_bad_em_{idx_em}"
+        with pytest.raises(GuidePipelineError):
+            run_guide_pipeline(
+                v,
+                f,
+                footprint_points_lps=rim,
+                sleeves=(SleeveInput(plan, sleeve_spec, good_seat),),
+                settings=_astra_settings(spacing_mm=0.23),
+                insertion_direction=(0.0, 0.0, 1.0),
+                output_dir=bad_em_dir,
+                extra_metadata=bad_extra,  # type: ignore[arg-type]
+                prepare_only=True,
+            )
+        assert not bad_em_dir.exists()
+
+    prepared = run_guide_pipeline(
+        v,
+        f,
+        footprint_points_lps=rim,
+        sleeves=(SleeveInput(plan, sleeve_spec, good_seat),),
+        settings=_astra_settings(spacing_mm=0.23),
+        insertion_direction=(0.0, 0.0, 1.0),
+        output_dir=tmp_path / "r3_prep",
+        prepare_only=True,
+    )
+
+    # (a1) Exact AUDIT-V2121R P2-1(a) unbounded recheck_out overwrite payload
+    evil_recheck_out = {
+        "preview_only": False,
+        "prepared_digest": "0" * 64,
+        "sleeves": [{"platform_lps": [999.0, 999.0, 999.0]}],
+        "min_thickness_mm": 999.0,
+        "is_approved": True,
+        "clinical_clearance": "APPROVED FOR CLINICAL SURGERY",
+    }
+    bad_ra1 = tmp_path / "r3_bad_ra1"
+    with pytest.raises(GuidePipelineError, match="recheck"):
+        export_guide_preview(
+            bad_ra1,
+            replace(prepared, recheck=lambda: evil_recheck_out),
+            label="draft",
+            offset_source="test",
+            started=0.0,
+        )
+    assert not bad_ra1.exists()
+
+    # (a2) Nested approval claim hidden inside an allowed recheck_out key
+    bad_ra2 = tmp_path / "r3_bad_ra2"
+    with pytest.raises(GuidePipelineError, match="phê duyệt"):
+        export_guide_preview(
+            bad_ra2,
+            replace(prepared, recheck=lambda: {"jaw_orientation": {"is_approved": True}}),
+            label="draft",
+            offset_source="test",
+            started=0.0,
+        )
+    assert not bad_ra2.exists()
+
+    # (a3) recheck() mutating body.checks["min_thickness_mm"] = 999.0 as an in-place side effect
+    orig_checks = copy.deepcopy(prepared.guide.body.checks)
+    try:
+        def _mutating_recheck() -> dict:
+            prepared.guide.body.checks["min_thickness_mm"] = 999.0
+            return {}
+
+        bad_ra3 = tmp_path / "r3_bad_ra3"
+        with pytest.raises(GuidePipelineError, match="body.checks|thay đổi"):
+            export_guide_preview(
+                bad_ra3,
+                replace(prepared, recheck=_mutating_recheck),
+                label="draft",
+                offset_source="test",
+                started=0.0,
+            )
+        assert not bad_ra3.exists()
+    finally:
+        prepared.guide.body.checks.clear()
+        prepared.guide.body.checks.update(orig_checks)
+
+    # (b) Exact AUDIT-V2121R P2-1(b) forged GuideWindowResult / GuideBodyResult governance fields
+    forged_variants = [
+        replace(
+            prepared.guide,
+            body=replace(prepared.guide.body, label="APPROVED FOR CLINICAL SURGERY"),
+            review_status="approved",
+            requires_doctor_confirmation=False,
+            labels=("APPROVED FOR SURGERY",),
+            provenance={**prepared.guide.provenance, "approved": True},
+        ),
+        replace(prepared.guide, body=replace(prepared.guide.body, label="APPROVED FOR CLINICAL SURGERY")),
+        replace(prepared.guide, review_status="approved"),
+        replace(prepared.guide, requires_doctor_confirmation=False),
+        replace(prepared.guide, labels=("APPROVED FOR SURGERY",)),
+        replace(prepared.guide, provenance={**prepared.guide.provenance, "approved": True}),
+        replace(prepared.guide, provenance={**prepared.guide.provenance, "preset_source": "tampered"}),
+    ]
+    for idx_g, fg in enumerate(forged_variants):
+        bad_gb = tmp_path / f"r3_bad_gb_{idx_g}"
+        with pytest.raises(GuidePipelineError):
+            export_guide_preview(
+                bad_gb,
+                replace(prepared, guide=fg),
+                label="draft",
+                offset_source="test",
+                started=0.0,
+            )
+        assert not bad_gb.exists()
+
+    # (c2) Nested approval key in direct _export / _validate_draft_governance_metadata
+    nested_meta = copy.deepcopy(prepared.metadata)
+    nested_meta["nested"] = {"approved": True}
+    bad_exp = tmp_path / "r3_bad_nested_exp"
+    with pytest.raises(GuidePipelineError, match="phê duyệt"):
+        _export(bad_exp, prepared.guide, nested_meta, 0.0)
+    assert not bad_exp.exists()
+
+    # (d) P3-2: 2-arg _verify_submitted annotation, strict dict check on body.checks, and NaN label -> GuidePipelineError
+    hints = typing.get_type_hints(PreparedGuide)
+    verify_args = typing.get_args(hints["_verify_submitted"])[0]
+    assert len(typing.get_args(verify_args)[0]) == 2
+
+    class _ChecksSubDict(dict):
+        pass
+
+    sub_checks_guide = replace(
+        prepared.guide,
+        body=replace(prepared.guide.body, checks=_ChecksSubDict(prepared.guide.body.checks)),
+    )
+    with pytest.raises(GuidePipelineError, match="dict"):
+        _validate_draft_governance_metadata(copy.deepcopy(prepared.metadata), sub_checks_guide)
+
+    for idx_nan, bad_preview_kw in enumerate([
+        {"label": float("nan"), "offset_source": "test", "started": 0.0},  # type: ignore[dict-item]
+        {"label": "  ", "offset_source": "test", "started": 0.0},
+        {"label": "draft", "offset_source": float("nan"), "started": 0.0},  # type: ignore[dict-item]
+        {"label": "draft", "offset_source": "test", "started": float("nan")},
+    ]):
+        bad_p32 = tmp_path / f"r3_bad_p32_{idx_nan}"
+        with pytest.raises(GuidePipelineError):
+            export_guide_preview(bad_p32, prepared, **bad_preview_kw)  # type: ignore[arg-type]
+        assert not bad_p32.exists()
+
+    # Clean idempotent preview export still succeeds with intact governance
+    clean_out = tmp_path / "r3_clean_preview"
+    res_clean = export_guide_preview(clean_out, prepared, label="draft", offset_source="test", started=0.0)
+    assert b"DRAFT PREVIEW 0.23 mm - DO NOT PRINT" in res_clean.stl_path.read_bytes()[:80]
+    disk_meta = json.loads(res_clean.metadata_path.read_text(encoding="utf-8"))
+    assert disk_meta["preview_only"] is True
+    assert disk_meta["review_status"] == "draft"
+    assert disk_meta["requires_doctor_confirmation"] is True
+    assert res_clean.guide.review_status == "draft"
+    assert res_clean.guide.requires_doctor_confirmation is True
+    assert res_clean.guide.body.label == STL_RESEARCH_LABEL
+
+
+def test_r3_p2_2_direct_build_guide_body_blocks_multi_window_genus_cancellation_and_enforces_f32_topology() -> None:
+    """AUDIT-V2121R P2-2:
+    (a) [w_two_walls (+2 genus), notch_rim2 (+0 genus)] global-genus cancellation -> REJECTED directly by build_guide_body.
+    (b) [SLOT_WIN (hits housing), notch_edge] and [SLOT_WIN, notch_rim2] -> REJECTED directly by build_guide_body,
+        while valid [SLOT_WIN] passes with float32 STL topology verified.
+    """
+    from tests.test_guide_body import _fp as _tb_fp, _sleeve as _tb_sleeve, _tooth as _tb_tooth
+    from tests.test_guide_window import SLOT_WIN, _rotz
+
+    vt, ft = _tb_tooth()
+    common_kw = dict(
+        footprint=_tb_fp(),
+        sleeves=[_tb_sleeve()],
+        thickness_mm=2.0,
+        offset_mm=0.4,
+        spacing_mm=0.3,
+        bore_gap_mm=0.4,
+        undercut="none",
+        axis_unit_tol=1e-6,
+        max_grid_bound_fraction=1.0,
+    )
+
+    w_two_walls = WindowSpec(_rotz(0.0, (-2.0, 0.0, 2.5)), (2.0, 18.0, 2.0))
+    notch_rim2 = WindowSpec(_rotz(0.0, (-6.5, 0.0, 5.5)), (4.0, 3.0, 3.0))
+    notch_edge = WindowSpec(_rotz(0.0, (-6.5, 0.0, -1.4)), (4.0, 3.0, 10.0))
+
+    with pytest.raises(GuideBodyError, match="lỗ xuyên|mép ngoài"):
+        build_guide_body(vt, ft, windows=[w_two_walls, notch_rim2], **common_kw)
+
+    with pytest.raises(GuideBodyError, match="lỗ xuyên|mép ngoài"):
+        build_guide_body(vt, ft, windows=[SLOT_WIN, notch_rim2], **common_kw)
+
+    with pytest.raises(GuideBodyError, match="lỗ xuyên|mép ngoài"):
+        build_guide_body(vt, ft, windows=[SLOT_WIN, notch_edge], **common_kw)
+
+    body_slot = build_guide_body(vt, ft, windows=[SLOT_WIN], **common_kw)
+    topo32 = mesh_topology_report(body_slot.vertices.astype(np.float32).astype(np.float64), body_slot.faces)
+    assert topo32.is_closed_manifold and topo32.n_components == 1 and topo32.genus == body_slot.checks["genus"] == 3
+
+
+def test_r3_p3_1_obb_sat_exact_touching_at_900mm_and_nan_tol_rejected() -> None:
+    """AUDIT-V2121R P3-1:
+    1. 100 exact-touching (true gap == 0.0) rotated 3D OBB pairs at ||t|| = 900 mm -> 0/100 false separations at tol=0.0,
+       and 100/100 separated when shifted apart by +1e-5 mm along the contact normal.
+    2. Non-finite (NaN, ±Inf), negative, and non-numeric tol values fail closed with GuideWindowError.
+    """
+    from scipy.spatial.transform import Rotation
+
+    from ivn.guide_window import _obb_sat_separated
+
+    for seed in range(100):
+        rng = np.random.default_rng(9000 + seed)
+        r1 = Rotation.random(random_state=9000 + 2 * seed).as_matrix()
+        r2 = Rotation.random(random_state=9000 + 2 * seed + 1).as_matrix()
+        s1 = tuple(float(x) for x in rng.uniform(1.0, 6.0, size=3))
+        s2 = tuple(float(x) for x in rng.uniform(1.0, 6.0, size=3))
+        n_vec = r1[:, 0]
+        p_loc1 = np.array(
+            [0.5 * s1[0], rng.uniform(-0.8, 0.8) * 0.5 * s1[1], rng.uniform(-0.8, 0.8) * 0.5 * s1[2]],
+            dtype=np.float64,
+        )
+        signs = -np.sign(r2.T @ n_vec)
+        signs[signs == 0.0] = -1.0
+        v2_loc = 0.5 * np.asarray(s2, dtype=np.float64) * signs
+        base_t = rng.normal(size=3)
+        base_t = (base_t / np.linalg.norm(base_t)) * 900.0
+        p_contact = base_t + r1 @ p_loc1
+        c2 = p_contact - r2 @ v2_loc
+
+        m1 = np.eye(4, dtype=np.float64)
+        m1[:3, :3] = r1
+        m1[:3, 3] = base_t
+        m2 = np.eye(4, dtype=np.float64)
+        m2[:3, :3] = r2
+        m2[:3, 3] = c2
+
+        w1, w2 = WindowSpec(m1, s1), WindowSpec(m2, s2)
+        assert _obb_sat_separated(w1, w2, 0.0) is False
+
+        m2_sep = m2.copy()
+        m2_sep[:3, 3] = c2 + 1e-5 * n_vec
+        assert _obb_sat_separated(w1, WindowSpec(m2_sep, s2), 0.0) is True
+
+    for bad_tol in (float("nan"), float("inf"), -float("inf"), -0.01, True, "0.0", None):
+        with pytest.raises(GuideWindowError):
+            _obb_sat_separated(w1, w2, bad_tol)  # type: ignore[arg-type]
