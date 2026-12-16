@@ -129,6 +129,7 @@ class ToothSegStep:
 import json as _json_em
 import math as _math_em
 import re as _re_em_ui
+import unicodedata as _unicodedata_ui
 from typing import Any as _Any_em, Dict as _Dict_em, List as _List_em, Tuple as _Tuple_em
 
 from ivn.bone_quality import (
@@ -210,8 +211,25 @@ _UI_PATH_OR_META_RE = _re_em_ui.compile(
 )
 _UI_DIGIT_STRIP_RE = _re_em_ui.compile(r"[_.\-\s()+,:;|/]+")
 _UI_NINE_DIGITS_RE = _re_em_ui.compile(r"\d{9,}")
+_UI_LATIN_FOLD_MAP = str.maketrans(
+    {
+        "\u0110": "D",
+        "\u0111": "d",
+        "\u0130": "I",
+        "\u0131": "i",
+        "\u0141": "L",
+        "\u0142": "l",
+        "\u00d8": "O",
+        "\u00f8": "o",
+        "\u00df": "ss",
+        "\u017f": "s",
+    }
+)
 _UI_SUBSTR_PHI_F06_RE = _re_em_ui.compile(
-    r"patientname|patientid|dateofbirth|birthdate|benhnhan|ngaysinh|sodienthoai|cccd|cmnd|mrn|ssn"
+    r"patientname|patientid|otherpatientnames|dateofbirth|birthdate|patientsex|patientage"
+    r"|accessionnumber|accession|studyid|studyinstanceuid|seriesinstanceuid|sopinstanceuid"
+    r"|referringphysician|institutionname"
+    r"|benhnhan|ngaysinh|sodienthoai|diachi|hoten|cccd|cmnd|mrn|ssn"
     r"|hounsfield|lekholm|misch|zarb|gr[ae]y|density|trabec|mineral|calibrat",
     _re_em_ui.IGNORECASE,
 )
@@ -222,32 +240,70 @@ _UI_PHI_MARKER_RE = _re_em_ui.compile(
     r"(?:^|[\W_])(?:"
     r"patient(?:[\s_-]*(?:name|id|ref|code|info|dob|mrn|ssn|phone|email|addr|address))?"
     r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|surname"
+    r"|accession(?:[\s_-]*number)?|study[\s_-]*id|study[\s_-]*instance[\s_-]*uid|series[\s_-]*instance[\s_-]*uid"
     r"|dob|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|birthday|birth"
     r"|mrn|ssn|cccd|cmnd|passport|national[\s_-]*id|insurance[\s_-]*id"
     r"|phone|mobile|tel|telephone|email|e[\s_-]*mail|address"
     r"|benh[\s_-]*nhan|ho[\s_-]*ten|ngay[\s_-]*sinh|so[\s_-]*dien[\s_-]*thoai|dia[\s_-]*chi|bn"
-    r")(?:$|[\W_])",
+    r")(?:$|[\W_])"
+    r"|(?:^|[\W_0-9]|[a-z])dob(?=\d|[\W_]|$)",
     _re_em_ui.IGNORECASE,
 )
 _UI_PHI_DELIM_RE = _re_em_ui.compile(
     r"(?:"
     r"patient(?:name|id)?|firstname|lastname|fullname|birthdate|dateofbirth|birth"
+    r"|accession(?:number)?|study(?:instanceuid|id)?|series(?:instanceuid)?"
     r"|benhnhan|hoten|ngaysinh|sodienthoai|diachi|mrn|ssn|cccd|cmnd|dob|bn|name|email|phone|tel"
     r")[\"']?\s*[:=]",
     _re_em_ui.IGNORECASE,
 )
-_UI_F06_DENSITY_RE = _re_em_ui.compile(
+_UI_F06_DENSITY_CI_RE = _re_em_ui.compile(
     r"(?:^|[\W_])(?:"
-    r"h[\s._-]*u\.?|gv|bmd|cort(?:ical)?|trabec(?:ular)?|mineral|calibrat(?:ed|ion)?"
+    r"h[\s._-]*u\.?|g[\s._-]*v\.?|bmd|cort(?:ical)?|trabec(?:ular)?|mineral|calibrat(?:ed|ion)?"
     r"|hounsfield|misch|lekholm|zarb|gr[ae]y(?:[\s._-]*values?)?|density|d[\s._-]*[1-4]"
     r")(?:$|[\W_])"
     r"|\d+[\s._-]*(?:hu|gv)(?:$|[\W_])"
     r"|(?:^|[\W_])(?:hu|gv)[\s._-]*\d+"
-    r"|(?<![a-z])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
-    r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])",
+    r"|(?:hu|gv)\d{2,}(?:$|[\W_])"
+    r"|[A-Za-z]+d[1-4](?:$|[\W_])",
     _re_em_ui.IGNORECASE,
 )
-_UI_F06_UPPER_SUFFIX_RE = _re_em_ui.compile(r"(?:^|[\W_])[A-Za-z]{2,}(?:hu|gv)(?:$|[\W_\d])", _re_em_ui.IGNORECASE)
+_UI_F06_DENSITY_CS_RE = _re_em_ui.compile(
+    r"(?<=[a-z])(?:HU|GV|Hu|Gv)(?:$|[\W_\d])"
+    r"|(?<=[A-Z]{2})(?:HU|GV|hu|gv|Hu|Gv)(?:$|[\W_\d])"
+    r"|(?<=[A-Z]{2})d[\s._-]*[1-4](?:$|[\W_])"
+)
+_UI_PHI_CS_RE = _re_em_ui.compile(r"(?<=[A-Z])BN(?=\d|[\W_]|$)")
+
+
+def _ui_fold_crown_id_unicode(raw: str) -> str:
+    """Xác thực ký tự Latin/tiếng Việt in được (chặn Cc/Cf/bidi/homoglyph ngoài Latin) và gấp về ASCII để quét PHI/F06."""
+    for ch in raw:
+        cat = _unicodedata_ui.category(ch)
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or ord(ch) < 32 or ord(ch) == 127:
+            raise EmergenceMarginQCError("crown_id chứa ký tự điều khiển, ẩn hoặc định dạng bị cấm")
+        if ch.isspace() and ch != " ":
+            raise EmergenceMarginQCError("crown_id chứa ký tự khoảng trắng không hợp lệ")
+        if ord(ch) > 126:
+            if cat == "Mn":
+                if not (0x0300 <= ord(ch) <= 0x036F):
+                    raise EmergenceMarginQCError("crown_id chứa dấu tổ hợp ngoài phạm vi Latin")
+                continue
+            cname = _unicodedata_ui.name(ch, "")
+            if (
+                not cat.startswith("L")
+                or "LATIN" not in cname
+                or "FULLWIDTH" in cname
+                or "HALFWIDTH" in cname
+                or _unicodedata_ui.normalize("NFKC", ch) != _unicodedata_ui.normalize("NFC", ch)
+            ):
+                raise EmergenceMarginQCError("crown_id chứa ký tự ngoài bảng chữ cái Latin/ASCII bị cấm")
+    nfkd = _unicodedata_ui.normalize("NFKD", raw)
+    stripped = "".join(ch for ch in nfkd if _unicodedata_ui.category(ch) != "Mn")
+    folded = stripped.translate(_UI_LATIN_FOLD_MAP)
+    if not folded.isascii():
+        raise EmergenceMarginQCError("crown_id chứa ký tự không chuyển chuẩn hóa được sang Latin/ASCII")
+    return folded
 
 
 def _ui_validate_crown_id(crown_id: _Any_em) -> Optional[str]:
@@ -257,30 +313,33 @@ def _ui_validate_crown_id(crown_id: _Any_em) -> Optional[str]:
         raise EmergenceMarginQCError("crown_id phải là chuỗi str thuần")
     if not crown_id or crown_id != crown_id.strip() or len(crown_id) > 64:
         raise EmergenceMarginQCError("crown_id rỗng, có khoảng trắng đầu/cuối hoặc vượt 64 ký tự")
-    if not all(32 <= ord(ch) <= 126 for ch in crown_id):
-        raise EmergenceMarginQCError("crown_id chỉ chấp nhận ký tự ASCII in được")
-    if crown_id.lower() in _UI_FORBIDDEN_LITERALS:
+    folded = _ui_fold_crown_id_unicode(crown_id)
+    if folded.lower() in _UI_FORBIDDEN_LITERALS:
         raise EmergenceMarginQCError("crown_id không được là từ khóa đặc biệt")
-    if _UI_NINE_DIGITS_RE.search(_UI_DIGIT_STRIP_RE.sub("", crown_id)) is not None:
+    compact = _UI_DIGIT_STRIP_RE.sub("", folded)
+    if _UI_NINE_DIGITS_RE.search(compact) is not None:
         raise EmergenceMarginQCError("crown_id chứa chuỗi >= 9 chữ số nghi ngờ PII/PHI")
-    split_norm = _UI_CAMEL_SPLIT_RE.sub(" ", crown_id)
+    split_norm = _UI_CAMEL_SPLIT_RE.sub(" ", folded)
     if (
-        _UI_SUBSTR_PHI_F06_RE.search(crown_id) is not None
-        or _UI_PHI_DELIM_RE.search(crown_id) is not None
-        or _UI_PHI_MARKER_RE.search(crown_id) is not None
+        _UI_SUBSTR_PHI_F06_RE.search(folded) is not None
+        or _UI_SUBSTR_PHI_F06_RE.search(compact) is not None
+        or _UI_PHI_DELIM_RE.search(folded) is not None
+        or _UI_PHI_MARKER_RE.search(folded) is not None
         or _UI_PHI_MARKER_RE.search(split_norm) is not None
+        or _UI_PHI_CS_RE.search(folded) is not None
     ):
         raise EmergenceMarginQCError("crown_id chứa dấu hiệu định danh bệnh nhân hoặc từ khóa bị cấm (PHI/F06)")
     if (
-        _UI_F06_DENSITY_RE.search(crown_id) is not None
-        or _UI_F06_DENSITY_RE.search(split_norm) is not None
-        or _UI_F06_UPPER_SUFFIX_RE.search(crown_id) is not None
+        _UI_F06_DENSITY_CI_RE.search(folded) is not None
+        or _UI_F06_DENSITY_CI_RE.search(split_norm) is not None
+        or _UI_F06_DENSITY_CS_RE.search(folded) is not None
     ):
         raise EmergenceMarginQCError("crown_id chứa từ khóa mật độ xương định lượng bị cấm (F06)")
-    if _UI_PATH_OR_META_RE.search(crown_id) is not None:
+    if _UI_PATH_OR_META_RE.search(folded) is not None:
         raise EmergenceMarginQCError("crown_id chứa ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
     try:
         _reject_quantitative_density_ui(crown_id)
+        _reject_quantitative_density_ui(folded)
         _reject_quantitative_density_ui(split_norm)
     except _BoneQualityError_ui:
         raise EmergenceMarginQCError("crown_id chứa từ khóa mật độ xương định lượng bị cấm (F06)") from None

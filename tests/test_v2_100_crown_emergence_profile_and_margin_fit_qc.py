@@ -1761,3 +1761,178 @@ def test_r2_narrow_10deg_buccal_flare_z_rotation_invariance():
         )
         assert abs(qc.max_emergence_angle_deg_measured - ref.max_emergence_angle_deg_measured) < 1e-11
         assert abs(qc.mean_emergence_angle_deg_measured - ref.mean_emergence_angle_deg_measured) < 1e-11
+
+
+# --------------------------------------------------------------------------------------------------
+# 8. AUDIT-V2100R R3 Regression Tests (P1-1R, P1-2R, P1-3R, P2-1R)
+# --------------------------------------------------------------------------------------------------
+def _make_hollow_profile_crown(
+    zr_pairs: Tuple[Tuple[float, float], ...],
+    *,
+    r_in: float = 1.0,
+    n_theta: int = 48,
+) -> Tuple[np.ndarray, np.ndarray]:
+    ths = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
+    verts = [[r * math.cos(float(th)), r * math.sin(float(th)), z] for z, r in zr_pairs for th in ths]
+    in_base = len(verts)
+    for z, _ in zr_pairs:
+        for th in ths:
+            verts.append([r_in * math.cos(float(th)), r_in * math.sin(float(th)), z])
+    faces = []
+    n_rings = len(zr_pairs)
+    for k in range(n_rings - 1):
+        b0, b1 = k * n_theta, (k + 1) * n_theta
+        ib0, ib1 = in_base + k * n_theta, in_base + (k + 1) * n_theta
+        for i in range(n_theta):
+            j = (i + 1) % n_theta
+            faces.append([b0 + i, b0 + j, b1 + j])
+            faces.append([b0 + i, b1 + j, b1 + i])
+            faces.append([ib0 + i, ib1 + j, ib0 + j])
+            faces.append([ib0 + i, ib1 + i, ib1 + j])
+    for i in range(n_theta):
+        j = (i + 1) % n_theta
+        faces.append([i, in_base + j, j])
+        faces.append([i, in_base + i, in_base + j])
+        o_t, i_t = (n_rings - 1) * n_theta, in_base + (n_rings - 1) * n_theta
+        faces.append([o_t + i, o_t + j, i_t + j])
+        faces.append([o_t + i, i_t + j, i_t + i])
+    return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64)
+
+
+def test_r3_p1_1r_subgingival_mushrooms_collar_shelf_and_gaping_margin_fail():
+    """P1-1R: Bottom-cap exclusion never swallows subgingival emergence walls or 90-deg shelves."""
+    # (a) Subgingival 55 deg mushroom (z=0..1.5, r: 2.0->4.142), vertical 1.5..5.0, margin z=1.5 (closed & hollow)
+    r55 = 2.0 + 1.5 * math.tan(math.radians(55.0))
+    prof_a = ((0.0, 2.0), (1.5, r55), (5.0, r55))
+    margin_a = _make_circle_loop(r55, z_mm=1.5, n_pts=48)
+    for v_a, f_a in (_make_profile_crown(prof_a), _make_hollow_profile_crown(prof_a, r_in=1.0)):
+        qc_a = evaluate_crown_emergence_profile_and_margin_fit(
+            v_a, f_a, margin_a, **_default_emergence_kwargs(max_emergence_angle_deg=35.0)
+        )
+        assert qc_a.status == "FAIL"
+        assert "emergence_angle_exceeds_max" in qc_a.failure_reasons
+        assert abs(qc_a.max_emergence_angle_deg_measured - 55.0) < 0.25
+
+    # (b) Subgingival 55 deg collar (z=0..0.5) + supragingival 20 deg cone (z=0.5..5.0, margin z=0.5)
+    r_c = 2.0 + 0.5 * math.tan(math.radians(55.0))
+    r_top = r_c + 4.5 * math.tan(math.radians(20.0))
+    v_b, f_b = _make_profile_crown(((0.0, 2.0), (0.5, r_c), (5.0, r_top)))
+    qc_b = evaluate_crown_emergence_profile_and_margin_fit(
+        v_b, f_b, _make_circle_loop(r_c, z_mm=0.5, n_pts=48), **_default_emergence_kwargs(max_emergence_angle_deg=35.0)
+    )
+    assert qc_b.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qc_b.failure_reasons
+    assert abs(qc_b.max_emergence_angle_deg_measured - 55.0) < 0.25
+
+    # (c) 0.2 deg collar (0..0.5) + exact 90 deg shelf (r: 2->3 at z=0.5, margin z=0.5)
+    r_02 = 2.0 + 0.5 * math.tan(math.radians(0.2))
+    v_c, f_c = _make_profile_crown(((0.0, 2.0), (0.5, r_02), (0.5, 3.0), (5.0, 3.0)))
+    qc_c = evaluate_crown_emergence_profile_and_margin_fit(
+        v_c, f_c, _make_circle_loop(3.0, z_mm=0.5, n_pts=48), **_default_emergence_kwargs(max_emergence_angle_deg=35.0)
+    )
+    assert qc_c.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qc_c.failure_reasons
+    assert qc_c.max_emergence_angle_deg_measured >= 89.9
+
+    # (d) 55 deg mushroom (0..3.0) + gaping margin (z=1.2, thr_gap=3.0)
+    r55_3 = 2.0 + 3.0 * math.tan(math.radians(55.0))
+    v_d, f_d = _make_profile_crown(((0.0, 2.0), (3.0, r55_3), (5.0, r55_3)))
+    qc_d = evaluate_crown_emergence_profile_and_margin_fit(
+        v_d,
+        f_d,
+        _make_circle_loop(1.0, z_mm=1.2, n_pts=48),
+        **_default_emergence_kwargs(max_emergence_angle_deg=35.0, max_margin_gap_mm=3.0),
+    )
+    assert qc_d.status == "FAIL"
+    assert "emergence_angle_exceeds_max" in qc_d.failure_reasons
+    assert abs(qc_d.max_emergence_angle_deg_measured - 55.0) < 0.25
+
+
+@pytest.mark.parametrize("z_rings", [(-1.5, 0.7, 3.0, 5.0), (-1.0, 1.5, 3.0, 5.0)])
+def test_r3_p1_3r_subgingival_crown_straddling_z0_linear_clip_exact(z_rings: Tuple[float, ...]):
+    """P1-3R: Subgingival 20-deg cones straddling z=0 clip linearly onto z=0 -> exact 20.000 deg PASS (+ SE(3))."""
+    tan20 = math.tan(math.radians(20.0))
+    v, f = _make_profile_crown(tuple((z, 2.0 + z * tan20) for z in z_rings))
+    margin = _make_circle_loop(2.0 + 0.5 * tan20, z_mm=0.5, n_pts=48)
+    qc = evaluate_crown_emergence_profile_and_margin_fit(
+        v, f, margin, **_default_emergence_kwargs(max_emergence_angle_deg=35.0)
+    )
+    assert qc.status == "PASS"
+    assert abs(qc.max_emergence_angle_deg_measured - 20.0) < 1e-6
+
+    # Verify SE(3) 1000 mm invariance on z=0 linear clipping
+    R = _rodrigues_matrix((0.3, -0.7, 0.6), 1.05)
+    t = np.array([1000.0, -1000.0, 1000.0])
+    qc_se3 = evaluate_crown_emergence_profile_and_margin_fit(
+        _se3_transform(v, R, t),
+        f,
+        _se3_transform(margin, R, t),
+        **_default_emergence_kwargs(
+            implant_platform_lps=t,
+            occlusal_axis_lps=R @ np.array([0.0, 0.0, 1.0]),
+            max_emergence_angle_deg=35.0,
+        ),
+    )
+    assert qc_se3.status == "PASS"
+    assert abs(qc_se3.max_emergence_angle_deg_measured - qc.max_emergence_angle_deg_measured) < 1e-10
+
+
+def test_r3_p1_2r_dicom_phi_and_prefixed_f06_blocked_zero_echo():
+    """P1-2R: All 9 AUDIT-V2100R DICOM PHI & prefixed F06 payloads plus Unicode PHI/homoglyphs blocked with 0 echo."""
+    payloads = (
+        "AccessionNumber-TEST",
+        "StudyID-SYN",
+        "Accession_12345",
+        "Study_ID_99",
+        "StudyInstanceUID_1",
+        "SeriesInstanceUID_1",
+        "XDOB_2000",
+        "SITEd2",
+        "CRNd2",
+        "SITEhu_850",
+        "XBN_123",
+        "SOPInstanceUID_1",
+        "Be\u0323nh nha\u0302n",
+        "Địa_chỉ_1",
+        "\u202eCRN-36",
+        "\u041dU",
+    )
+    v, f, margin = _smooth_20deg_case()
+    valid_qc = evaluate_crown_emergence_profile_and_margin_fit(v, f, margin, **_default_emergence_kwargs())
+    for payload in payloads:
+        with pytest.raises(CrownBottomError) as cb_exc:
+            evaluate_crown_emergence_profile_and_margin_fit(
+                v, f, margin, **_default_emergence_kwargs(crown_id=payload)
+            )
+        assert payload not in str(cb_exc.value)
+        tampered = copy.copy(valid_qc)
+        object.__setattr__(tampered, "crown_id", payload)
+        with pytest.raises(EmergenceMarginQCError) as ui_exc:
+            emergence_and_margin_qc_summary(emergence_qc=tampered)
+        assert payload not in str(ui_exc.value)
+
+
+@pytest.mark.parametrize(
+    "clean_vi_id",
+    [
+        "thu_nghiem_1",
+        "chu_vi_1",
+        "huấn_luyện_mô_hình",
+        "Thử_nghiệm_1",
+        "mão_răng_46",
+        "IMP-46",
+        "tooth_16",
+    ],
+)
+def test_r3_p2_1r_clean_vietnamese_and_ascii_crown_ids_pass(clean_vi_id: str):
+    """P2-1R: Clean ASCII/UTF-8 Vietnamese crown IDs pass both crown_bottom & tooth_seg_step with phi_free=True."""
+    v, f, margin = _smooth_20deg_case()
+    qc = evaluate_crown_emergence_profile_and_margin_fit(
+        v, f, margin, **_default_emergence_kwargs(crown_id=clean_vi_id)
+    )
+    assert qc.crown_id == clean_vi_id
+    summary = emergence_and_margin_qc_summary(emergence_qc=qc)
+    assert summary["crown_id"] == clean_vi_id
+    assert summary["phi_free"] is True
+    encoded = json.dumps(summary, allow_nan=False, ensure_ascii=False)
+    assert json.loads(encoded)["crown_id"] == clean_vi_id

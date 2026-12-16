@@ -2372,6 +2372,7 @@ def snap_margin_curve_geodesic(
 # V2-100 (BSP-M7): Crown Emergence Profile Angle & Cervical Margin Adaptation QC
 # ==================================================================================================
 import re as _re_em
+import unicodedata as _unicodedata_em
 from collections.abc import Iterable as _Iterable_em, Mapping as _Mapping_em
 
 from scipy.sparse.csgraph import connected_components as _connected_components_em
@@ -2449,8 +2450,25 @@ _EM_PATH_OR_META_RE = _re_em.compile(
 )
 _EM_DIGIT_STRIP_RE = _re_em.compile(r"[_.\-\s()+,:;|/]+")
 _EM_NINE_DIGITS_RE = _re_em.compile(r"\d{9,}")
+_EM_LATIN_FOLD_MAP = str.maketrans(
+    {
+        "\u0110": "D",
+        "\u0111": "d",
+        "\u0130": "I",
+        "\u0131": "i",
+        "\u0141": "L",
+        "\u0142": "l",
+        "\u00d8": "O",
+        "\u00f8": "o",
+        "\u00df": "ss",
+        "\u017f": "s",
+    }
+)
 _EM_SUBSTR_PHI_F06_RE = _re_em.compile(
-    r"patientname|patientid|dateofbirth|birthdate|benhnhan|ngaysinh|sodienthoai|cccd|cmnd|mrn|ssn"
+    r"patientname|patientid|otherpatientnames|dateofbirth|birthdate|patientsex|patientage"
+    r"|accessionnumber|accession|studyid|studyinstanceuid|seriesinstanceuid|sopinstanceuid"
+    r"|referringphysician|institutionname"
+    r"|benhnhan|ngaysinh|sodienthoai|diachi|hoten|cccd|cmnd|mrn|ssn"
     r"|hounsfield|lekholm|misch|zarb|gr[ae]y|density|trabec|mineral|calibrat",
     _re_em.IGNORECASE,
 )
@@ -2459,32 +2477,70 @@ _EM_PHI_MARKER_RE = _re_em.compile(
     r"(?:^|[\W_])(?:"
     r"patient(?:[\s_-]*(?:name|id|ref|code|info|dob|mrn|ssn|phone|email|addr|address))?"
     r"|first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|given[\s_-]*name|family[\s_-]*name|surname"
+    r"|accession(?:[\s_-]*number)?|study[\s_-]*id|study[\s_-]*instance[\s_-]*uid|series[\s_-]*instance[\s_-]*uid"
     r"|dob|date[\s_-]*of[\s_-]*birth|birth[\s_-]*date|birthday|birth"
     r"|mrn|ssn|cccd|cmnd|passport|national[\s_-]*id|insurance[\s_-]*id"
     r"|phone|mobile|tel|telephone|email|e[\s_-]*mail|address"
     r"|benh[\s_-]*nhan|ho[\s_-]*ten|ngay[\s_-]*sinh|so[\s_-]*dien[\s_-]*thoai|dia[\s_-]*chi|bn"
-    r")(?:$|[\W_])",
+    r")(?:$|[\W_])"
+    r"|(?:^|[\W_0-9]|[a-z])dob(?=\d|[\W_]|$)",
     _re_em.IGNORECASE,
 )
 _EM_PHI_DELIM_RE = _re_em.compile(
     r"(?:"
     r"patient(?:name|id)?|firstname|lastname|fullname|birthdate|dateofbirth|birth"
+    r"|accession(?:number)?|study(?:instanceuid|id)?|series(?:instanceuid)?"
     r"|benhnhan|hoten|ngaysinh|sodienthoai|diachi|mrn|ssn|cccd|cmnd|dob|bn|name|email|phone|tel"
     r")[\"']?\s*[:=]",
     _re_em.IGNORECASE,
 )
-_EM_F06_DENSITY_RE = _re_em.compile(
+_EM_F06_DENSITY_CI_RE = _re_em.compile(
     r"(?:^|[\W_])(?:"
-    r"h[\s._-]*u\.?|gv|bmd|cort(?:ical)?|trabec(?:ular)?|mineral|calibrat(?:ed|ion)?"
+    r"h[\s._-]*u\.?|g[\s._-]*v\.?|bmd|cort(?:ical)?|trabec(?:ular)?|mineral|calibrat(?:ed|ion)?"
     r"|hounsfield|misch|lekholm|zarb|gr[ae]y(?:[\s._-]*values?)?|density|d[\s._-]*[1-4]"
     r")(?:$|[\W_])"
     r"|\d+[\s._-]*(?:hu|gv)(?:$|[\W_])"
     r"|(?:^|[\W_])(?:hu|gv)[\s._-]*\d+"
-    r"|(?<![a-z])[A-Z]{2,}(?:HU|GV)(?:$|[\W_\d])"
-    r"|(?<=[a-z])(?:HU|GV)(?:$|[\W_\d])",
+    r"|(?:hu|gv)\d{2,}(?:$|[\W_])"
+    r"|[A-Za-z]+d[1-4](?:$|[\W_])",
     _re_em.IGNORECASE,
 )
-_EM_F06_UPPER_SUFFIX_RE = _re_em.compile(r"(?:^|[\W_])[A-Za-z]{2,}(?:hu|gv)(?:$|[\W_\d])", _re_em.IGNORECASE)
+_EM_F06_DENSITY_CS_RE = _re_em.compile(
+    r"(?<=[a-z])(?:HU|GV|Hu|Gv)(?:$|[\W_\d])"
+    r"|(?<=[A-Z]{2})(?:HU|GV|hu|gv|Hu|Gv)(?:$|[\W_\d])"
+    r"|(?<=[A-Z]{2})d[\s._-]*[1-4](?:$|[\W_])"
+)
+_EM_PHI_CS_RE = _re_em.compile(r"(?<=[A-Z])BN(?=\d|[\W_]|$)")
+
+
+def _em_fold_crown_id_unicode(raw: str) -> str:
+    """Xác thực ký tự Latin/tiếng Việt in được (chặn Cc/Cf/bidi/homoglyph ngoài Latin) và gấp về ASCII để quét PHI/F06."""
+    for ch in raw:
+        cat = _unicodedata_em.category(ch)
+        if cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or ord(ch) < 32 or ord(ch) == 127:
+            raise CrownBottomError("crown_id chứa ký tự điều khiển, ẩn hoặc định dạng bị cấm")
+        if ch.isspace() and ch != " ":
+            raise CrownBottomError("crown_id chứa ký tự khoảng trắng không hợp lệ")
+        if ord(ch) > 126:
+            if cat == "Mn":
+                if not (0x0300 <= ord(ch) <= 0x036F):
+                    raise CrownBottomError("crown_id chứa dấu tổ hợp ngoài phạm vi Latin")
+                continue
+            cname = _unicodedata_em.name(ch, "")
+            if (
+                not cat.startswith("L")
+                or "LATIN" not in cname
+                or "FULLWIDTH" in cname
+                or "HALFWIDTH" in cname
+                or _unicodedata_em.normalize("NFKC", ch) != _unicodedata_em.normalize("NFC", ch)
+            ):
+                raise CrownBottomError("crown_id chứa ký tự ngoài bảng chữ cái Latin/ASCII bị cấm")
+    nfkd = _unicodedata_em.normalize("NFKD", raw)
+    stripped = "".join(ch for ch in nfkd if _unicodedata_em.category(ch) != "Mn")
+    folded = stripped.translate(_EM_LATIN_FOLD_MAP)
+    if not folded.isascii():
+        raise CrownBottomError("crown_id chứa ký tự không chuyển chuẩn hóa được sang Latin/ASCII")
+    return folded
 
 
 def _em_safe_fsum(values: Any) -> float:
@@ -2511,31 +2567,33 @@ def _em_validate_crown_id(crown_id: Any) -> Optional[str]:
         raise CrownBottomError("crown_id phải là chuỗi str thuần")
     if not crown_id or crown_id != crown_id.strip() or len(crown_id) > 64:
         raise CrownBottomError("crown_id rỗng, có khoảng trắng đầu/cuối hoặc vượt 64 ký tự")
-    if not all(32 <= ord(ch) <= 126 for ch in crown_id):
-        raise CrownBottomError("crown_id chỉ chấp nhận ký tự ASCII in được")
-    if crown_id.lower() in _EM_FORBIDDEN_LITERALS:
+    folded = _em_fold_crown_id_unicode(crown_id)
+    if folded.lower() in _EM_FORBIDDEN_LITERALS:
         raise CrownBottomError("crown_id không được là từ khóa đặc biệt")
-    digits_compact = _EM_DIGIT_STRIP_RE.sub("", crown_id)
-    if _EM_NINE_DIGITS_RE.search(digits_compact) is not None:
+    compact = _EM_DIGIT_STRIP_RE.sub("", folded)
+    if _EM_NINE_DIGITS_RE.search(compact) is not None:
         raise CrownBottomError("crown_id chứa chuỗi >= 9 chữ số nghi ngờ PII/PHI")
-    split_norm = _EM_CAMEL_SPLIT_RE.sub(" ", crown_id)
+    split_norm = _EM_CAMEL_SPLIT_RE.sub(" ", folded)
     if (
-        _EM_SUBSTR_PHI_F06_RE.search(crown_id) is not None
-        or _EM_PHI_DELIM_RE.search(crown_id) is not None
-        or _EM_PHI_MARKER_RE.search(crown_id) is not None
+        _EM_SUBSTR_PHI_F06_RE.search(folded) is not None
+        or _EM_SUBSTR_PHI_F06_RE.search(compact) is not None
+        or _EM_PHI_DELIM_RE.search(folded) is not None
+        or _EM_PHI_MARKER_RE.search(folded) is not None
         or _EM_PHI_MARKER_RE.search(split_norm) is not None
+        or _EM_PHI_CS_RE.search(folded) is not None
     ):
         raise CrownBottomError("crown_id chứa dấu hiệu định danh bệnh nhân hoặc từ khóa bị cấm (PHI/F06)")
     if (
-        _EM_F06_DENSITY_RE.search(crown_id) is not None
-        or _EM_F06_DENSITY_RE.search(split_norm) is not None
-        or _EM_F06_UPPER_SUFFIX_RE.search(crown_id) is not None
+        _EM_F06_DENSITY_CI_RE.search(folded) is not None
+        or _EM_F06_DENSITY_CI_RE.search(split_norm) is not None
+        or _EM_F06_DENSITY_CS_RE.search(folded) is not None
     ):
         raise CrownBottomError("crown_id chứa từ khóa mật độ xương định lượng bị cấm (F06)")
-    if _EM_PATH_OR_META_RE.search(crown_id) is not None:
+    if _EM_PATH_OR_META_RE.search(folded) is not None:
         raise CrownBottomError("crown_id chứa ký tự đường dẫn, email hoặc siêu ký tự bị cấm")
     try:
         _reject_quantitative_density_em(crown_id)
+        _reject_quantitative_density_em(folded)
         _reject_quantitative_density_em(split_norm)
     except _BoneQualityError_em:
         raise CrownBottomError("crown_id chứa từ khóa mật độ xương định lượng bị cấm (F06)") from None
@@ -2899,6 +2957,102 @@ def _em_extract_boundary_segments(v: np.ndarray, f_sub: np.ndarray) -> Tuple[np.
     return v[gu[idx]], v[gw[idx]]
 
 
+def _em_extract_cervical_rim_above_z0(
+    v: np.ndarray,
+    f_sub: np.ndarray,
+    u_occ: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Trích xuất đường viền cổ răng cameo đã cắt tuyến tính chính xác trên mặt phẳng platform z = 0 (P1-3R)."""
+    if f_sub.shape[0] == 0:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    seg_a_parts: List[np.ndarray] = []
+    seg_b_parts: List[np.ndarray] = []
+
+    # 1. Các cạnh biên gốc nằm trong nửa không gian z >= 0 (cắt tuyến tính tại z = 0 nếu cạnh vắt qua z = 0)
+    ea, eb = _em_extract_boundary_segments(v, f_sub)
+    if ea.shape[0] > 0:
+        za = ea @ u_occ
+        zb = eb @ u_occ
+        both_ge = (za >= -1e-9) & (zb >= -1e-9)
+        if np.any(both_ge):
+            seg_a_parts.append(ea[both_ge])
+            seg_b_parts.append(eb[both_ge])
+        a_neg_b_pos = (za < -1e-9) & (zb > 1e-9)
+        if np.any(a_neg_b_pos):
+            ta = np.clip(-za[a_neg_b_pos] / (zb[a_neg_b_pos] - za[a_neg_b_pos]), 0.0, 1.0)
+            p0 = ea[a_neg_b_pos] + ta[:, None] * (eb[a_neg_b_pos] - ea[a_neg_b_pos])
+            seg_a_parts.append(p0)
+            seg_b_parts.append(eb[a_neg_b_pos])
+        b_neg_a_pos = (zb < -1e-9) & (za > 1e-9)
+        if np.any(b_neg_a_pos):
+            tb = np.clip(-zb[b_neg_a_pos] / (za[b_neg_a_pos] - zb[b_neg_a_pos]), 0.0, 1.0)
+            p0 = eb[b_neg_a_pos] + tb[:, None] * (ea[b_neg_a_pos] - eb[b_neg_a_pos])
+            seg_a_parts.append(ea[b_neg_a_pos])
+            seg_b_parts.append(p0)
+
+    # 2. Các đoạn giao tuyến chính xác trên mặt phẳng z = 0 của mọi tam giác cameo vắt qua z = 0
+    zv = v @ u_occ
+    zf = zv[f_sub]
+    neg_mask = zf < -1e-9
+    pos_mask = zf > 1e-9
+    straddle = np.any(neg_mask, axis=1) & np.any(pos_mask, axis=1)
+    if np.any(straddle):
+        fs = f_sub[straddle]
+        zs = zf[straddle]
+        ns = neg_mask[straddle]
+        n_neg = ns.sum(axis=1)
+
+        one_neg = n_neg == 1
+        if np.any(one_neg):
+            f1 = fs[one_neg]
+            z1 = zs[one_neg]
+            n1 = ns[one_neg]
+            # Sắp xếp để cột 0 là đỉnh âm duy nhất, cột 1 và 2 là 2 đỉnh >= 0
+            ord1 = np.argsort(~n1, axis=1, kind="stable")
+            rows1 = np.arange(f1.shape[0], dtype=np.int64)[:, None]
+            f1s = f1[rows1, ord1]
+            z1s = z1[rows1, ord1]
+            va = v[f1s[:, 0]]
+            vb = v[f1s[:, 1]]
+            vc = v[f1s[:, 2]]
+            za_1, zb_1, zc_1 = z1s[:, 0], z1s[:, 1], z1s[:, 2]
+            dab = np.where((zb_1 - za_1) > 1e-15, zb_1 - za_1, 1.0)
+            dac = np.where((zc_1 - za_1) > 1e-15, zc_1 - za_1, 1.0)
+            p_ab = va + np.clip(-za_1 / dab, 0.0, 1.0)[:, None] * (vb - va)
+            p_ac = va + np.clip(-za_1 / dac, 0.0, 1.0)[:, None] * (vc - va)
+            keep1 = np.linalg.norm(p_ac - p_ab, axis=1) > 1e-12
+            if np.any(keep1):
+                seg_a_parts.append(p_ab[keep1])
+                seg_b_parts.append(p_ac[keep1])
+
+        two_neg = n_neg == 2
+        if np.any(two_neg):
+            f2 = fs[two_neg]
+            z2 = zs[two_neg]
+            n2 = ns[two_neg]
+            # Sắp xếp để cột 0 và 1 là 2 đỉnh âm, cột 2 là đỉnh dương duy nhất
+            ord2 = np.argsort(~n2, axis=1, kind="stable")
+            rows2 = np.arange(f2.shape[0], dtype=np.int64)[:, None]
+            f2s = f2[rows2, ord2]
+            z2s = z2[rows2, ord2]
+            va = v[f2s[:, 0]]
+            vb = v[f2s[:, 1]]
+            vc = v[f2s[:, 2]]
+            za_2, zb_2, zc_2 = z2s[:, 0], z2s[:, 1], z2s[:, 2]
+            dac = np.where((zc_2 - za_2) > 1e-15, zc_2 - za_2, 1.0)
+            dbc = np.where((zc_2 - zb_2) > 1e-15, zc_2 - zb_2, 1.0)
+            p_ac = va + np.clip(-za_2 / dac, 0.0, 1.0)[:, None] * (vc - va)
+            p_bc = vb + np.clip(-zb_2 / dbc, 0.0, 1.0)[:, None] * (vc - vb)
+            keep2 = np.linalg.norm(p_bc - p_ac, axis=1) > 1e-12
+            if np.any(keep2):
+                seg_a_parts.append(p_ac[keep2])
+                seg_b_parts.append(p_bc[keep2])
+
+    if not seg_a_parts:
+        return np.empty((0, 3), dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+    return np.vstack(seg_a_parts), np.vstack(seg_b_parts)
+
+
 @dataclass(frozen=True)
 class EmergenceProfileQC:
     """Báo cáo QC góc emergence cổ răng và độ khít đường hoàn tất margin 3D (BSP-M7 / V2-100)."""
@@ -3194,33 +3348,33 @@ def evaluate_crown_emergence_profile_and_margin_fit(
                         intaglio_roof_mask[nb] = True
                         r_stack.append(nb)
 
-    cand_bot = (
-        (nz_f < -1e-3)
-        & (~inner_mask)
+    # Phân loại CHỈ mặt nắp đáy / quạt đáy tâm trục / vành đáy intaglio thực sự (P1-1R):
+    # KHÔNG lan truyền vào vách cameo hướng ngoài (nr > 0 hoặc |nz| <= 0.85) và KHÔNG dùng trần z_margin + max_gap.
+    inner_v_mask = np.zeros(v_u.shape[0], dtype=bool)
+    if np.any(inner_mask):
+        inner_v_mask[f_u[inner_mask]] = True
+    touches_inner_v = np.any(inner_v_mask[f_u], axis=1)
+
+    flat_bottom_cap = (
+        (~inner_mask)
         & (~intaglio_roof_mask)
-        & ((z_hi_f <= z_min_crown + 1e-5) | (max_dz_over_m_f <= max_gap + 1e-4))
+        & (nz_f < -0.95)
+        & (z_hi_f <= z_min_crown + 1e-5)
     )
-    seed_bot = (
-        ((nz_f < -0.95) & (z_hi_f <= z_min_crown + 1e-5))
-        | (cand_bot & (r_min_f < 0.5 * r_m_f))
-        | (cand_bot & adj_to_inner & (max_dr_over_m_f <= max_gap + 1e-4))
+    axis_bottom_fan = (
+        (~inner_mask)
+        & (~intaglio_roof_mask)
+        & (nz_f < -0.5)
+        & (r_min_f <= 1e-4)
     )
-    bottom_cap_mask = seed_bot.copy()
-    if np.any(bottom_cap_mask) and adj_f1.size:
-        flood_allowed = cand_bot & (max_dr_over_m_f <= max_gap + 1e-4)
-        # Lan truyền theo cạnh kề trong miền nắp đáy dưới margin (xử lý nắp đáy bo tròn nhiều vòng)
-        adj_lists: List[List[int]] = [[] for _ in range(n_faces)]
-        for u_e, w_e in zip(adj_f1.tolist(), adj_f2.tolist()):
-            if flood_allowed[u_e] and flood_allowed[w_e]:
-                adj_lists[u_e].append(w_e)
-                adj_lists[w_e].append(u_e)
-        stack = np.flatnonzero(bottom_cap_mask).tolist()
-        while stack:
-            cur = stack.pop()
-            for nb in adj_lists[cur]:
-                if not bottom_cap_mask[nb]:
-                    bottom_cap_mask[nb] = True
-                    stack.append(nb)
+    intaglio_bottom_annulus = (
+        (~inner_mask)
+        & (~intaglio_roof_mask)
+        & touches_inner_v
+        & (nz_f < -0.5)
+        & (nr_f <= 0.15)
+    )
+    bottom_cap_mask = flat_bottom_cap | axis_bottom_fan | intaglio_bottom_annulus
 
     top_cap_mask = (nz_f > 0.95) & (z_lo_f >= z_max_crown - 1e-5)
     cameo_mask = (
@@ -3233,9 +3387,9 @@ def evaluate_crown_emergence_profile_and_margin_fit(
     if not np.any(cameo_mask):
         raise CrownBottomError("Không tìm thấy mặt vách ngoài (cameo) hợp lệ trong lưới mão")
 
-    # Trích xuất đường viền cổ răng thực của vách ngoài cameo (per-azimuth base anchor, P1-1)
+    # Trích xuất đường viền cổ răng thực của vách ngoài cameo đã cắt tuyến tính chính xác trên z = 0 (P1-1 / P1-3R)
     cameo_f_above0 = f_u[cameo_mask & (z_hi_f > 1e-6)]
-    rim_a, rim_b = _em_extract_boundary_segments(v_u, cameo_f_above0)
+    rim_a, rim_b = _em_extract_cervical_rim_above_z0(v_u, cameo_f_above0, u_occ)
     # Chỉ giữ đoạn biên ở phần cổ thấp hơn mặt phẳng cắt trên; nếu lưới đi xuống z < 0 thì kẹp nền về z = 0
     def _lookup_cervical_base(dirs_q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         if rim_a.shape[0] > 0:
