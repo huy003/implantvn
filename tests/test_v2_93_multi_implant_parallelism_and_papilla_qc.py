@@ -70,6 +70,8 @@ from ivn.multi_implant import (  # noqa: E402
     PARALLELISM_STATUS_FAIL,
     PARALLELISM_STATUS_PASS_ANGLED_TIBASE,
     PARALLELISM_STATUS_PASS_STRAIGHT,
+    _par_phi_or_path_kind,
+    _par_unit3_tuple,
     evaluate_multi_implant_parallelism_and_crestal_spacing,
 )
 from ivn.plan_default import build_bsr_vns_config, build_refine_config, load_planning_presets  # noqa: E402
@@ -1447,3 +1449,369 @@ def test_31_real_lower_and_real_upper_bundles_parallelism_and_summary_smoke(
     assert rep_se3.max_vertical_step_mm_measured == pytest.approx(rep.max_vertical_step_mm_measured, abs=1e-10)
     assert rep_se3.status == rep.status
     assert _graph_snapshot(gate) == before
+
+
+# =============================================================================
+# 8. R2 Audit Closure Regression Tests (AUDIT-V293: P1-1, P1-2, P2-1, P2-2, P3-1, P3-2)
+# =============================================================================
+
+
+def _cone_axis_rad(ref: np.ndarray, theta_rad: float, az_deg: float) -> np.ndarray:
+    r = np.asarray(ref, dtype=np.float64)
+    r = r / np.linalg.norm(r)
+    trial = np.array([1.0, 0.0, 0.0]) if abs(r[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+    e1 = trial - float(np.dot(trial, r)) * r
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(r, e1)
+    az = math.radians(az_deg)
+    u = math.cos(theta_rad) * r + math.sin(theta_rad) * (math.cos(az) * e1 + math.sin(az) * e2)
+    return u / np.linalg.norm(u)
+
+
+@pytest.mark.parametrize(
+    ("phi_payload", "secret_tokens"),
+    [
+        ("IMP-PatientName:NguyenVanA", ("NguyenVanA",)),
+        ("IMP_PatientID:PT-12345", ("PT-12345",)),
+        ("IMP_PatientID=PT-12345", ("PT-12345",)),
+        ("R46-MRN:88991", ("88991",)),
+        ("R46-BN:NguyenVanA", ("NguyenVanA",)),
+        ("IMP.PatientName=NguyenVanA", ("NguyenVanA",)),
+        ("IMP:PatientName:NguyenVanA", ("NguyenVanA",)),
+        ("R46-dob:1990", ("1990",)),
+        ("R46-ssn:1234", ("1234",)),
+        ("R46-phone:91234", ("91234",)),
+        ("R46-address:LeLoi", ("LeLoi",)),
+        ("IMP-CCCD:079090", ("079090",)),
+        ("IMP-SDT:0912", ("0912",)),
+        ("IMP\u2013Pat\u200bientName\uff1aSecretX", ("SecretX",)),
+        ("IMP_Họ tên:LeThiC", ("LeThiC",)),
+    ],
+)
+def test_32_p1_1_delimited_phi_patient_markers_rejected_zero_echo_and_clean_ids_pass(
+    phi_payload: str,
+    secret_tokens: Tuple[str, ...],
+) -> None:
+    with pytest.raises(MultiImplantError) as exc_inp:
+        ImplantParallelismInput(phi_payload, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0)
+    msg_inp = str(exc_inp.value)
+    assert phi_payload not in msg_inp
+    for tok in secret_tokens:
+        assert tok not in msg_inp
+
+    rep = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        [
+            ImplantParallelismInput("CLEAN-1", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+            ImplantParallelismInput("CLEAN-2", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+        ],
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    object.__setattr__(rep.implants[0], "implant_id", phi_payload)
+    with pytest.raises(ValueError) as exc_sum:
+        multi_implant_parallelism_summary(rep)
+    msg_sum = str(exc_sum.value)
+    assert phi_payload not in msg_sum
+    for tok in secret_tokens:
+        assert tok not in msg_sum
+
+    # Clean technical IDs continue to pass end-to-end.
+    clean_rep = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        [
+            ImplantParallelismInput("IMP-46", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+            ImplantParallelismInput("R46", (10.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+            ImplantParallelismInput("IMP:46", (20.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+            ImplantParallelismInput("REAL_LOWER-R45", (30.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+        ],
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    summ = multi_implant_parallelism_summary(clean_rep)
+    assert summ["implant_ids"] == ["IMP-46", "R46", "IMP:46", "REAL_LOWER-R45"]
+    assert summ["phi_free"] is True
+
+
+def test_33_p1_2_stereographic_circumcenter_small_angles_and_float32_parallel_zero_crashes() -> None:
+    rng = np.random.default_rng(20261216)
+
+    # Exact AUDIT-V293 reproducer at theta=3e-9 rad
+    ref_repro = np.array([0.3, -0.5, 0.8124038404635961], dtype=np.float64)
+    ref_repro /= np.linalg.norm(ref_repro)
+    rep_repro = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        [
+            ImplantParallelismInput(f"RP-{i}", (10.0 * i, 0.0, 0.0), _cone_axis_rad(ref_repro, 3e-9, 120.0 * i), 4.0)
+            for i in range(3)
+        ],
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    assert math.radians(rep_repro.max_half_angle_deg) == pytest.approx(3e-9, abs=1e-13)
+    multi_implant_parallelism_summary(rep_repro)
+
+    # 30/30 at theta=3e-9 rad & 30/30 at theta=1e-8 rad
+    for theta_rad in (3e-9, 1e-8):
+        for _ in range(30):
+            ref = rng.normal(size=3)
+            ref /= np.linalg.norm(ref)
+            az0 = float(rng.uniform(0.0, 360.0))
+            imps = [
+                ImplantParallelismInput(
+                    f"SA-{i}", (10.0 * i, 0.0, 0.0), _cone_axis_rad(ref, theta_rad, az0 + 120.0 * i), 4.0
+                )
+                for i in range(3)
+            ]
+            rep = evaluate_multi_implant_parallelism_and_crestal_spacing(
+                imps,
+                max_straight_half_angle_deg=8.0,
+                max_angled_half_angle_deg=17.0,
+                min_inter_implant_edge_mm=3.0,
+            )
+            assert math.radians(rep.max_half_angle_deg) == pytest.approx(theta_rad, abs=1e-13)
+            summ = multi_implant_parallelism_summary(rep)
+            assert summ["status"] == PARALLELISM_STATUS_PASS_STRAIGHT
+
+    # 120/120 untampered summary round-trips across 3e-8..1e-6 rad
+    for _ in range(120):
+        th = 10.0 ** float(rng.uniform(math.log10(3e-8), math.log10(1e-6)))
+        ref = rng.normal(size=3)
+        ref /= np.linalg.norm(ref)
+        az0 = float(rng.uniform(0.0, 360.0))
+        imps = [
+            ImplantParallelismInput(f"MD-{i}", (10.0 * i, 0.0, 0.0), _cone_axis_rad(ref, th, az0 + 120.0 * i), 4.0)
+            for i in range(3)
+        ]
+        rep = evaluate_multi_implant_parallelism_and_crestal_spacing(
+            imps,
+            max_straight_half_angle_deg=8.0,
+            max_angled_half_angle_deg=17.0,
+            min_inter_implant_edge_mm=3.0,
+        )
+        assert math.radians(rep.max_half_angle_deg) == pytest.approx(th, abs=1e-12)
+        multi_implant_parallelism_summary(rep)
+
+    # 100/100 float32-jittered parallel implants (N=3, N=6)
+    for k in range(100):
+        n_imp = 3 if k < 50 else 6
+        ref = rng.normal(size=3)
+        ref /= np.linalg.norm(ref)
+        imps = [
+            ImplantParallelismInput(
+                f"F32-{i}",
+                (10.0 * i, 0.0, 0.0),
+                np.asarray(ref + rng.normal(scale=1e-7, size=3), dtype=np.float32).astype(np.float64),
+                4.0,
+            )
+            for i in range(n_imp)
+        ]
+        rep = evaluate_multi_implant_parallelism_and_crestal_spacing(
+            imps,
+            max_straight_half_angle_deg=8.0,
+            max_angled_half_angle_deg=17.0,
+            min_inter_implant_edge_mm=3.0,
+        )
+        multi_implant_parallelism_summary(rep)
+
+    # Asymmetric acute large cones (20..85 deg): exact spherical circumcenter (mean != center)
+    ref_lg = np.array([0.2, -0.6, 0.7745966692414834], dtype=np.float64)
+    ref_lg /= np.linalg.norm(ref_lg)
+    for alpha_deg in (20.0, 50.0, 75.0, 85.0):
+        imps_lg = [
+            ImplantParallelismInput(
+                f"LG-{i}", (10.0 * i, 0.0, 0.0), _cone_axis_rad(ref_lg, math.radians(alpha_deg), az), 4.0
+            )
+            for i, az in enumerate((0.0, 110.0, 235.0))
+        ]
+        rep_lg = evaluate_multi_implant_parallelism_and_crestal_spacing(
+            imps_lg,
+            max_straight_half_angle_deg=8.0,
+            max_angled_half_angle_deg=88.0,
+            min_inter_implant_edge_mm=3.0,
+        )
+        assert rep_lg.max_half_angle_deg == pytest.approx(alpha_deg, abs=1e-11)
+        np.testing.assert_allclose(rep_lg.common_draw_axis_lps, ref_lg, atol=1e-12, rtol=0.0)
+        multi_implant_parallelism_summary(rep_lg)
+
+
+def test_34_p2_1_unit3_idempotency_and_300_exact_boundary_summary_roundtrips() -> None:
+    rng = np.random.default_rng(20261217)
+    # Exact example from AUDIT-V293 + 1000 random unit vectors must be bit-for-bit idempotent
+    u_ex = _par_unit3_tuple((4.29, -0.37, 0.73), "ex")
+    assert _par_unit3_tuple(u_ex, "ex") == u_ex
+    assert _par_unit3_tuple(_par_unit3_tuple(u_ex, "ex"), "ex") == u_ex
+    for _ in range(1000):
+        v = tuple(float(x) for x in rng.normal(size=3))
+        u1 = _par_unit3_tuple(v, "v")
+        u2 = _par_unit3_tuple(u1, "v")
+        assert u1 == u2
+
+    # 300/300 untampered reports at exact threshold boundaries pass multi_implant_parallelism_summary
+    for k in range(300):
+        n_imp = 2 + (k % 4)
+        ref = rng.normal(size=3)
+        ref /= np.linalg.norm(ref)
+        imps = [
+            ImplantParallelismInput(
+                f"BND-{i}",
+                (float(10.0 * i + rng.uniform(-0.5, 0.5)), float(rng.uniform(-2.0, 2.0)), float(rng.uniform(-1.0, 1.0))),
+                _cone_axis_rad(ref, math.radians(float(rng.uniform(0.5, 18.0))), float(rng.uniform(0.0, 360.0))),
+                4.0,
+            )
+            for i in range(n_imp)
+        ]
+        probe = evaluate_multi_implant_parallelism_and_crestal_spacing(
+            imps,
+            max_straight_half_angle_deg=25.0,
+            max_angled_half_angle_deg=40.0,
+            min_inter_implant_edge_mm=0.0,
+            max_vertical_step_mm=50.0,
+        )
+        rep_exact = evaluate_multi_implant_parallelism_and_crestal_spacing(
+            imps,
+            max_straight_half_angle_deg=probe.max_half_angle_deg,
+            max_angled_half_angle_deg=min(89.0, probe.max_half_angle_deg + 5.0),
+            min_inter_implant_edge_mm=max(0.0, probe.min_platform_edge_clearance_mm),
+            max_vertical_step_mm=probe.max_vertical_step_mm_measured,
+        )
+        summ = multi_implant_parallelism_summary(rep_exact)
+        assert summ["status"] == rep_exact.status
+        assert summ["vertical_step_passed"] is rep_exact.vertical_step_passed
+
+
+def test_35_p2_2_report_validate_rejects_forged_pairs_kkt_and_colliding_pass_straight() -> None:
+    colliding_imps = (
+        ImplantParallelismInput("C-1", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0),
+        ImplantParallelismInput("C-2", (1.0, 0.0, 0.0), _cone_axis(np.array([0.0, 0.0, 1.0]), 60.0, 0.0), 4.0),
+    )
+
+    # 1. Forged unrelated pair IDs ("FAKE-A", "FAKE-B") & PASS_STRAIGHT on colliding 60-deg implants
+    for bad_pair in (
+        ImplantPairParallelismItem("FAKE-A", "FAKE-B", 0.0, 10.0, 6.0, 0.0, False, PAIR_SPACING_STATUS_PASS, True, True),
+        ImplantPairParallelismItem("C-1", "C-2", 0.0, 10.0, 6.0, 0.0, False, PAIR_SPACING_STATUS_PASS, True, True),
+        ImplantPairParallelismItem("C-2", "C-1", 60.0, 1.0, -3.0, 0.0, True, PAIR_SPACING_STATUS_COLLISION, True, False),
+    ):
+        with pytest.raises(MultiImplantError):
+            MultiImplantParallelismReport(
+                implants=colliding_imps,
+                implant_ids=("C-1", "C-2"),
+                common_draw_axis_lps=(0.0, 0.0, 1.0),
+                per_implant_divergence_deg=(0.0, 0.0),
+                max_half_angle_deg=0.0,
+                max_pairwise_divergence_deg=0.0,
+                min_platform_edge_clearance_mm=6.0,
+                max_vertical_step_mm_measured=0.0,
+                pairs=(bad_pair,),
+                support_indices=(0,),
+                max_straight_half_angle_deg=8.0,
+                max_angled_half_angle_deg=17.0,
+                min_inter_implant_edge_mm=3.0,
+                max_vertical_step_mm=None,
+                status=PARALLELISM_STATUS_PASS_STRAIGHT,
+                angle_status=PARALLELISM_STATUS_PASS_STRAIGHT,
+                spacing_status=PAIR_SPACING_STATUS_PASS,
+                vertical_step_passed=True,
+                has_collision=False,
+                failure_reasons=(),
+            )
+
+    # 2. Mutating a valid FAIL report's failure_reasons or draw axis fails directly in .validate()
+    real_fail = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        list(colliding_imps),
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    object.__setattr__(real_fail, "failure_reasons", ("COLLISION[C-1,C-2]",))
+    with pytest.raises(MultiImplantError):
+        real_fail.validate()
+
+    # 3. Non-minimax draw axis inside a 3-implant triangle fails KKT complementary slackness in validate()
+    tri_imps = [
+        ImplantParallelismInput(f"T-{k}", (10.0 * k, 0.0, 0.0), _cone_axis(np.array([0, 0, 1]), 20.0, 120.0 * k), 4.0)
+        for k in range(3)
+    ]
+    tri_rep = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        tri_imps,
+        max_straight_half_angle_deg=25.0,
+        max_angled_half_angle_deg=40.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    off_axis = tuple(float(c) for c in _cone_axis(np.array([0, 0, 1]), 5.0, 0.0))
+    off_divs = tuple(
+        math.degrees(2.0 * math.asin(min(1.0, 0.5 * float(np.linalg.norm(np.array(i.axis_lps) - np.array(off_axis))))))
+        for i in tri_rep.implants
+    )
+    object.__setattr__(tri_rep, "common_draw_axis_lps", off_axis)
+    object.__setattr__(tri_rep, "per_implant_divergence_deg", off_divs)
+    object.__setattr__(tri_rep, "max_half_angle_deg", max(off_divs))
+    with pytest.raises(MultiImplantError):
+        tri_rep.validate()
+
+
+def test_36_p3_1_vns_penalty_accepts_oneshot_generator_elements_and_rejects_bool_generators() -> None:
+    pen = score_axis_parallelism_penalty(
+        (1.0, 0.0, 0.0),
+        [(c for c in (0, 0, 1))],
+        max_allowed_divergence_deg=10.0,
+        weight=1.0,
+    )
+    assert pen == pytest.approx(80.0 * 80.0, abs=1e-10)
+
+    # Generator of generators also succeeds cleanly.
+    pen_nested_gen = score_axis_parallelism_penalty(
+        (1.0, 0.0, 0.0),
+        ((c for c in (0, 0, 1)) for _ in range(2)),
+        max_allowed_divergence_deg=10.0,
+        weight=0.5,
+    )
+    assert pen_nested_gen == pytest.approx(0.5 * 2.0 * 80.0 * 80.0, abs=1e-10)
+
+    # Nested bool / np.bool_ inside one-shot generators is still strictly rejected.
+    with pytest.raises(RefineError):
+        score_axis_parallelism_penalty(
+            (1.0, 0.0, 0.0),
+            [(c for c in (0, True, 1))],
+            max_allowed_divergence_deg=10.0,
+            weight=1.0,
+        )
+    with pytest.raises(RefineError):
+        score_axis_parallelism_penalty(
+            (1.0, 0.0, 0.0),
+            [(c for c in (0, np.bool_(False), 1))],
+            max_allowed_divergence_deg=10.0,
+            weight=1.0,
+        )
+
+
+def test_37_p3_2_accented_colon_not_drive_letter_and_uneven_duplicate_cluster_minimax() -> None:
+    # Accented letter + ASCII + ':' must NOT be misclassified as a Windows drive-letter path.
+    assert _par_phi_or_path_kind("tên:") is None
+    assert _par_phi_or_path_kind("tên:123") is None
+    assert _par_phi_or_path_kind("đơn:46") is None
+    inp_acc = ImplantParallelismInput("tên:46", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 4.0)
+    assert inp_acc.implant_id == "tên:46"
+
+    # True drive-letter tokens remain rejected.
+    assert _par_phi_or_path_kind("C:patient_secret.dcm") is not None
+    assert _par_phi_or_path_kind("IMP-C:secret") is not None
+
+    # Uneven duplicate cluster (9 identical + 1 tilted by 5e-12 rad) must solve exact minimax (2.5e-12 rad),
+    # NOT return the non-minimax mean axis (4.5e-12 rad).
+    u0 = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    theta_tiny = 5e-12
+    u1 = np.array([math.sin(theta_tiny), 0.0, math.cos(theta_tiny)], dtype=np.float64)
+    cluster_imps = [ImplantParallelismInput(f"CL-{i}", (10.0 * i, 0.0, 0.0), u0, 4.0) for i in range(9)]
+    cluster_imps.append(ImplantParallelismInput("CL-9", (90.0, 0.0, 0.0), u1, 4.0))
+    rep_cl = evaluate_multi_implant_parallelism_and_crestal_spacing(
+        cluster_imps,
+        max_straight_half_angle_deg=8.0,
+        max_angled_half_angle_deg=17.0,
+        min_inter_implant_edge_mm=3.0,
+    )
+    assert math.radians(rep_cl.max_half_angle_deg) == pytest.approx(0.5 * theta_tiny, abs=1e-15)
+    assert len(rep_cl.support_indices) == 2
+    summ_cl = multi_implant_parallelism_summary(rep_cl)
+    assert summ_cl["status"] == PARALLELISM_STATUS_PASS_STRAIGHT
+

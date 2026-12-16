@@ -1143,7 +1143,6 @@ def score_axis_parallelism_penalty(
             ref_raw.append(elem)
     else:
         raise RefineError("reference_axes_lps: phải là dãy các vector trục 3D")
-    _vns_reject_nested_bools(ref_raw, "reference_axes_lps")
 
     if not ref_raw:
         return 0.0

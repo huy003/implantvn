@@ -697,7 +697,7 @@ def multi_implant_parallelism_summary(report: Any) -> Dict[str, Any]:
         raise ValueError("report.implants phải là tuple gồm 2..64 ImplantParallelismInput")
     n = len(report.implants)
     imp_fields = {f.name for f in _dc_fields(ImplantParallelismInput)}
-    rebuilt_inputs: List[ImplantParallelismInput] = []
+    validated_inputs: List[ImplantParallelismInput] = []
     seen_ids: set = set()
     for idx, imp in enumerate(report.implants):
         if type(imp) is not ImplantParallelismInput:
@@ -721,18 +721,7 @@ def multi_implant_parallelism_summary(report: Any) -> Dict[str, Any]:
         fdi_val = imp.site_fdi
         if fdi_val is not None and type(fdi_val) is not int:
             raise ValueError(f"report.implants[{idx}].site_fdi phải là int thuần hoặc None")
-        try:
-            rebuilt_inputs.append(
-                ImplantParallelismInput(
-                    implant_id=cid,
-                    platform_lps=plat,
-                    axis_lps=ax,
-                    platform_diameter_mm=diam,
-                    site_fdi=fdi_val,
-                )
-            )
-        except MultiImplantError:
-            raise ValueError(f"report.implants[{idx}] không hợp lệ sau kiểm tra độc lập") from None
+        validated_inputs.append(imp)
 
     # 3. Validate thresholds & top-level scalar/tuple types.
     t_straight = _summary_strict_real(report.max_straight_half_angle_deg, "max_straight_half_angle_deg")
@@ -813,7 +802,7 @@ def multi_implant_parallelism_summary(report: Any) -> Dict[str, Any]:
     try:
         MultiImplantParallelismReport.validate(report)
         expected = evaluate_multi_implant_parallelism_and_crestal_spacing(
-            rebuilt_inputs,
+            validated_inputs,
             max_straight_half_angle_deg=t_straight,
             max_angled_half_angle_deg=t_angled,
             min_inter_implant_edge_mm=t_edge,
