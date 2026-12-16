@@ -2007,3 +2007,207 @@ def test_40_p3_2_exact_depth_32_parity_between_dict_and_json_string() -> None:
             verify_xnav_case_export_integrity(p33, **kw)
         with pytest.raises(NavExportError):
             verify_xnav_case_export_integrity(json.dumps(p33), **kw)
+
+
+# ---------------------------------------------------------------------------
+# Section G: AUDIT-V2101R R3 Regression Suite (P1-1, P1-2, P2-1, P2-2, P3-1)
+# ---------------------------------------------------------------------------
+
+def test_41_r3_p1_1_anterior_sextant_lateral_monotonicity_all_four_quadrants() -> None:
+    up_kw = dict(
+        jaw="upper",
+        occlusal_axis_lps=(0.0, 0.0, -1.0),
+        midline_lps=(0.0, 0.0, 0.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        min_adjacent_spacing_mm=1.0,
+        max_bilateral_asymmetry_mm=100.0,
+    )
+    lo_kw = dict(
+        jaw="lower",
+        occlusal_axis_lps=(0.0, 0.0, 1.0),
+        midline_lps=(0.0, 0.0, 0.0),
+        anterior_dir_lps=(0.0, -1.0, 0.0),
+        min_adjacent_spacing_mm=1.0,
+        max_bilateral_asymmetry_mm=100.0,
+    )
+
+    # 1. Reversed anterior sextant moving 12 mm medially while slightly posterior -> MUST FAIL!
+    qc_rev_q1 = evaluate_arch_fdi_anatomical_ordering(
+        {11: (-15.0, -20.0, 0.0), 12: (-9.0, -19.8, 0.0), 13: (-3.0, -19.5, 0.0)},
+        **up_kw,
+    )
+    assert qc_rev_q1.status == "FAIL" and qc_rev_q1.monotonic_order_passed is False
+    assert qc_rev_q1.monotonic_order_violations == ((11, 12), (12, 13))
+
+    # 2. Swapped incisors {11, 12} with tiny posterior drift (-20.01 -> -20.00) -> MUST FAIL!
+    qc_swap_inc = evaluate_arch_fdi_anatomical_ordering(
+        {11: (-10.0, -20.01, 0.0), 12: (-4.0, -20.00, 0.0)},
+        **up_kw,
+    )
+    assert qc_swap_inc.status == "FAIL" and qc_swap_inc.monotonic_order_violations == ((11, 12),)
+
+    # 3. Same anterior medial-reversal in Q2, Q3, Q4 MUST ALSO FAIL!
+    qc_rev_q2 = evaluate_arch_fdi_anatomical_ordering(
+        {21: (15.0, -20.0, 0.0), 22: (9.0, -19.8, 0.0), 23: (3.0, -19.5, 0.0)},
+        **up_kw,
+    )
+    qc_rev_q3 = evaluate_arch_fdi_anatomical_ordering(
+        {31: (15.0, -20.0, 0.0), 32: (9.0, -19.8, 0.0), 33: (3.0, -19.5, 0.0)},
+        **lo_kw,
+    )
+    qc_rev_q4 = evaluate_arch_fdi_anatomical_ordering(
+        {41: (-15.0, -20.0, 0.0), 42: (-9.0, -19.8, 0.0), 43: (-3.0, -19.5, 0.0)},
+        **lo_kw,
+    )
+    assert qc_rev_q2.status == "FAIL" and qc_rev_q2.monotonic_order_violations == ((21, 22), (22, 23))
+    assert qc_rev_q3.status == "FAIL" and qc_rev_q3.monotonic_order_violations == ((31, 32), (32, 33))
+    assert qc_rev_q4.status == "FAIL" and qc_rev_q4.monotonic_order_violations == ((41, 42), (42, 43))
+
+    # 4. Partial anterior inversion {11:(-4,0), 12:(-12,-2)} (dr > 0 but da = +2 > 0) MUST STILL FAIL!
+    qc_ant_inv = evaluate_arch_fdi_anatomical_ordering(
+        {11: (-4.0, 0.0, 0.0), 12: (-12.0, -2.0, 0.0)},
+        **up_kw,
+    )
+    assert qc_ant_inv.status == "FAIL" and qc_ant_inv.monotonic_order_violations == ((11, 12),)
+
+    # 5. Valid lateral-and-posterior anterior sextant + inward-tapering posterior molars MUST PASS!
+    qc_ok = evaluate_arch_fdi_anatomical_ordering(
+        {
+            11: (-3.5, -20.0, 0.0),
+            12: (-9.5, -19.5, 0.0),
+            13: (-15.0, -17.5, 0.0),
+            16: (-28.0, -8.0, 0.0),
+            17: (-29.0, 0.0, 0.0),
+            18: (-23.0, 3.0, 0.0),
+        },
+        **up_kw,
+    )
+    assert qc_ok.status == "PASS" and qc_ok.monotonic_order_passed is True
+
+
+@pytest.mark.parametrize(
+    "leak_str",
+    [
+        "123:456:7890",
+        "123;456;7890",
+        "123|456|7890",
+        "D__2",
+        "D - 2",
+        "BONE_DENSITY_850",
+        "site_density_850",
+        "bone_density",
+        "Be\u0323nh nha\u0302n: Tran A",
+    ],
+)
+def test_42_r3_p1_2_all_9_live_phi_f06_leaks_closed_with_zero_echo(leak_str: str) -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+        require_phi_free=True,
+    )
+    for payload in (
+        _make_valid_xnav_dict(extra={"nested": {"val": leak_str}}),
+        _make_valid_xnav_dict(extra={"nested": {leak_str: "clean"}}),
+        _make_valid_xnav_dict(extra={"nested": {"items": [leak_str]}}),
+    ):
+        with pytest.raises(NavExportError) as exc_info:
+            verify_xnav_case_export_integrity(payload, **kw)
+        assert leak_str not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+
+    with pytest.raises(FdiNavIntegrityError) as exc_tag:
+        fdi_and_xnav_integrity_summary(case_tag=leak_str)
+    assert leak_str not in str(exc_tag.value)
+    assert exc_tag.value.__cause__ is None
+
+    # Direct clean-str check in fdi_assign also rejects all 9 with 0 echo.
+    from ivn.fdi_assign import _arch_check_clean_str
+
+    with pytest.raises(FdiAssignError) as exc_arch:
+        _arch_check_clean_str(leak_str, "probe")
+    assert leak_str not in str(exc_arch.value)
+    assert exc_arch.value.__cause__ is None
+
+
+def test_43_r3_p2_1_nested_label_approved_flags_and_unnamed_3x4_affine() -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    # 1. Nested provenance label claiming clinical use -> FAIL
+    qc_nested_lbl = verify_xnav_case_export_integrity(
+        _make_valid_xnav_dict(extra={"provenance": {"label": "CLINICAL USE ONLY"}}), **kw
+    )
+    assert qc_nested_lbl.status == "FAIL" and qc_nested_lbl.schema_passed is False
+    assert "invalid_clinical_label" in qc_nested_lbl.failure_reasons
+
+    # 2. Contradictory clinical clearance phrase alongside RESEARCH ONLY -> FAIL
+    qc_cleared = verify_xnav_case_export_integrity(
+        _make_valid_xnav_dict(extra={"label": "RESEARCH ONLY - CLEARED CLINICAL USE"}), **kw
+    )
+    assert qc_cleared.status == "FAIL" and qc_cleared.schema_passed is False
+    assert "invalid_clinical_label" in qc_cleared.failure_reasons
+
+    # 3. approved=True and approval_status="approved" -> FAIL
+    for bad_gov in (
+        {"approved": True},
+        {"provenance": {"approved": True}},
+        {"approval_status": "approved"},
+        {"provenance": {"approval_status": "approved"}},
+    ):
+        qc_gov = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra=bad_gov), **kw)
+        assert qc_gov.status == "FAIL" and qc_gov.schema_passed is False
+        assert "approval_must_be_not_approved" in qc_gov.failure_reasons
+
+    # 4. Unnamed 3x4 reflected affine matrix caught -> FAIL (while 3-pt fiducials_lps still PASS!)
+    p_unnamed_3x4 = _make_valid_xnav_dict(
+        extra={"xform_data": [[-1.0, 0.0, 0.0, 10.0], [0.0, 1.0, 0.0, 20.0], [0.0, 0.0, 1.0, 30.0]]}
+    )
+    qc_3x4 = verify_xnav_case_export_integrity(p_unnamed_3x4, **kw)
+    assert qc_3x4.status == "FAIL" and qc_3x4.frames_passed is False
+    assert qc_3x4.min_matrix_det == pytest.approx(-1.0, abs=1e-12)
+
+    p_fid = _make_valid_xnav_dict(
+        extra={"fiducials_lps": [[10.0, -20.0, 5.0], [-10.0, -20.0, 5.0], [0.0, -35.0, 5.0]]}
+    )
+    qc_fid = verify_xnav_case_export_integrity(p_fid, **kw)
+    assert qc_fid.status == "PASS" and qc_fid.n_transforms_checked == 1
+
+
+def test_44_r3_p2_2_unicode_vietnamese_huan_luyen_no_f06_false_positive() -> None:
+    clean_vn = "huấn_luyện_mô_hình"
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    qc_x = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra={"note": clean_vn}), **kw)
+    assert qc_x.status == "PASS" and qc_x.phi_free is True
+
+    s_vn = fdi_and_xnav_integrity_summary(xnav_qc=qc_x, case_tag=clean_vn)
+    assert s_vn["overall_status"] == "PASS" and s_vn["phi_free"] is True
+
+    from ivn.fdi_assign import _arch_check_clean_str
+
+    assert _arch_check_clean_str(clean_vn, "probe") == clean_vn
+
+
+def test_45_r3_p3_1_label_whitespace_collapsed_not_double_space_clinical_use_passes() -> None:
+    kw = dict(
+        min_implant_length_mm=6.0,
+        max_implant_length_mm=18.0,
+        min_implant_diameter_mm=3.0,
+        max_implant_diameter_mm=6.0,
+    )
+    for ok_lbl in (
+        "NOT  FOR CLINICAL USE",
+        "NOT   FOR   CLINICAL   USE",
+        "RESEARCH   ONLY",
+    ):
+        qc = verify_xnav_case_export_integrity(_make_valid_xnav_dict(extra={"label": ok_lbl}), **kw)
+        assert qc.status == "PASS" and qc.schema_passed is True, ok_lbl

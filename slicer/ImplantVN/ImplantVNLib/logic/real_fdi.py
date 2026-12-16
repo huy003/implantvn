@@ -124,7 +124,7 @@ _FDI_SUM_PHI_MARKER_RE = _fdi_re.compile(
     r"|ng[aà]y[\s_.-]*sinh"
     r"|birth[\s_.-]*date"
     r"|(?:mrn|dob|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
-    r"|(?<![A-Za-z])bn(?![A-Za-z])"
+    r"|(?<![^\W\d_])bn(?![^\W\d_])"
     r")",
     _fdi_re.IGNORECASE,
 )
@@ -155,17 +155,18 @@ _FDI_SUM_PHI_SSN_RE = _fdi_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!
 _FDI_SUM_F06_RE = _fdi_re.compile(
     r"(?:"
     r"hounsfield"
-    r"|(?<![A-Za-z])h(?:[\s_.-]+|\.\s*)?u\.?(?![A-Za-z])"
+    r"|density"
+    r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
-    r"|\d+[\s_.-]*hu(?![A-Za-z])"
+    r"|\d+[\s_.-]*hu(?![^\W\d_])"
     r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
-    r"|(?<![A-Za-z0-9])d[\s_.-]?[1-4](?![A-Za-z0-9])"
-    r"|(?<![Ii0-9])d[1-4](?![A-Za-z0-9])"
+    r"|(?<![^\W_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
     r"|zarb"
     r"|g[\s_.-]*v[\s_.-]*\d+"
-    r"|(?<![A-Za-z])g(?:[\s_.-]+|\.\s*)?v\.?(?![A-Za-z])"
+    r"|(?<![^\W\d_])g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|gr[ae]y[\s_.-]*values?"
     r")",
     _fdi_re.IGNORECASE,
@@ -208,6 +209,12 @@ def _fdi_sum_camel_split(text: str) -> str:
     return _fdi_re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
 
 
+def _fdi_sum_fold_diacritics(text: str) -> str:
+    nfd = _fdi_unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in nfd if _fdi_unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d").replace("Đ", "D")
+
+
 def _fdi_sum_clean_str(value: Any, field_name: str, *, max_len: int) -> str:
     """Strictly validate exact plain ``str`` with 0-echo PHI, PII, path, and F06 blocking."""
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
@@ -224,9 +231,12 @@ def _fdi_sum_clean_str(value: Any, field_name: str, *, max_len: int) -> str:
 
     norm = _fdi_unicodedata.normalize("NFKC", value).translate(_FDI_SUM_DASH_MAP)
     split_norm = _fdi_sum_camel_split(norm)
-    for cand in (norm, split_norm):
+    folded = _fdi_sum_fold_diacritics(norm)
+    split_folded = _fdi_sum_camel_split(folded)
+    for cand in (norm, split_norm, folded, split_folded):
         if _FDI_SUM_PHI_MARKER_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: suspected patient PHI/PII marker detected (0 echo)")
+    for cand in (norm, split_norm):
         if _FDI_SUM_PHI_PATH_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: suspected file path or URI detected (0 echo)")
         for m in _FDI_SUM_PHI_EMAIL_RE.finditer(cand):
@@ -239,7 +249,7 @@ def _fdi_sum_clean_str(value: Any, field_name: str, *, max_len: int) -> str:
                 raise FdiNavIntegrityError(f"{field_name}: suspected phone number detected (0 echo)")
         if _FDI_SUM_PHI_SSN_RE.search(cand):
             raise FdiNavIntegrityError(f"{field_name}: suspected SSN identifier detected (0 echo)")
-        compact = _fdi_re.sub(r"[_\-./() ]+", "", cand)
+        compact = _fdi_re.sub(r"[_\-./():;| ]+", "", cand)
         if _fdi_re.search(r"\d{9,}", compact):
             raise FdiNavIntegrityError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
         if _FDI_SUM_FORBIDDEN_LIT_RE.search(cand):

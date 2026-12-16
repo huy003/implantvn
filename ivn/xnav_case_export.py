@@ -233,6 +233,9 @@ _XNAV_QC_ALLOWED_DICOM_KEYS = frozenset(
         "image_orientation_patient",
     }
 )
+_XNAV_QC_ISO_UTC_RE = _xnav_re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
 _XNAV_QC_PHI_MARKER_RE = _xnav_re.compile(
     r"(?:"
     r"patient"
@@ -241,7 +244,7 @@ _XNAV_QC_PHI_MARKER_RE = _xnav_re.compile(
     r"|ng[aà]y[\s_.-]*sinh"
     r"|birth[\s_.-]*date"
     r"|(?:mrn|dob|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
-    r"|(?<![A-Za-z])bn(?![A-Za-z])"
+    r"|(?<![^\W\d_])bn(?![^\W\d_])"
     r")",
     _xnav_re.IGNORECASE,
 )
@@ -272,17 +275,18 @@ _XNAV_QC_PHI_SSN_RE = _xnav_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?
 _XNAV_QC_F06_RE = _xnav_re.compile(
     r"(?:"
     r"hounsfield"
-    r"|(?<![A-Za-z])h(?:[\s_.-]+|\.\s*)?u\.?(?![A-Za-z])"
+    r"|density"
+    r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
-    r"|\d+[\s_.-]*hu(?![A-Za-z])"
+    r"|\d+[\s_.-]*hu(?![^\W\d_])"
     r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
-    r"|(?<![A-Za-z0-9])d[\s_.-]?[1-4](?![A-Za-z0-9])"
-    r"|(?<![Ii0-9])d[1-4](?![A-Za-z0-9])"
+    r"|(?<![^\W_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
     r"|zarb"
     r"|g[\s_.-]*v[\s_.-]*\d+"
-    r"|(?<![A-Za-z])g(?:[\s_.-]+|\.\s*)?v\.?(?![A-Za-z])"
+    r"|(?<![^\W\d_])g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|gr[ae]y[\s_.-]*values?"
     r")",
     _xnav_re.IGNORECASE,
@@ -291,12 +295,24 @@ _XNAV_QC_CLINICAL_LABEL_REQUIRED_RE = _xnav_re.compile(
     r"research[\s_.-]+only|not[\s_.-]+for[\s_.-]+clinical[\s_.-]+use",
     _xnav_re.IGNORECASE,
 )
-_XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE = _xnav_re.compile(
-    r"(?:approved|cleared|certified|validated)[\s_.-]+for[\s_.-]+clinical"
-    r"|clinical[\s_.-]+surgery"
-    r"|(?<!not[\s_.-])(?<!not\s)for[\s_.-]+clinical[\s_.-]+use",
+_XNAV_QC_NESTED_LABEL_SAFE_RE = _xnav_re.compile(
+    r"research[\s_.-]+only|not[\s_.-]+for[\s_.-]+clinical[\s_.-]+use|\bestimated\b",
     _xnav_re.IGNORECASE,
 )
+_XNAV_QC_NEGATED_CLINICAL_RE = _xnav_re.compile(
+    r"\bnot[\s_.-]+(?:for[\s_.-]+)?clinical[\s_.-]+use\b",
+    _xnav_re.IGNORECASE,
+)
+_XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE = _xnav_re.compile(
+    r"(?:approved|cleared|certified|validated)[\s_.-]+(?:for[\s_.-]+)?clinical"
+    r"|clinical[\s_.-]+(?:surgery|use|cleared|approved|ready)"
+    r"|for[\s_.-]+clinical[\s_.-]+use",
+    _xnav_re.IGNORECASE,
+)
+_XNAV_QC_APPROVAL_BOOL_KEYS = frozenset(
+    {"approved", "is_approved", "clinical_approved", "clinically_approved"}
+)
+_XNAV_QC_APPROVAL_STR_KEYS = frozenset({"approval", "approval_status"})
 _XNAV_QC_SCHEMA_REASONS = frozenset(
     {
         "missing_required_label",
@@ -443,6 +459,22 @@ def _xnav_is_plural_matrix_key(key: str) -> bool:
     return low in _XNAV_QC_PLURAL_MATRIX_EXACT_KEYS or low.endswith(_XNAV_QC_PLURAL_MATRIX_SUFFIXES)
 
 
+def _xnav_fold_diacritics(text: str) -> str:
+    nfd = _xnav_unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in nfd if _xnav_unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d").replace("Đ", "D")
+
+
+def _xnav_norm_label_text(text: str) -> str:
+    nfkc = _xnav_unicodedata.normalize("NFKC", text).translate(_XNAV_QC_DASH_MAP)
+    return " ".join(nfkc.split())
+
+
+def _xnav_label_has_forbidden_clinical(norm_lbl: str) -> bool:
+    cleaned = _XNAV_QC_NEGATED_CLINICAL_RE.sub(" ", norm_lbl)
+    return _XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE.search(cleaned) is not None
+
+
 def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_key: bool = False) -> Optional[str]:
     from ivn.bone_quality import BoneQualityError, reject_quantitative_density
 
@@ -460,11 +492,18 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
     if (not is_key) and key_hint == "volume_sha256" and _XNAV_QC_SHA256_RE.fullmatch(text):
         return None
 
+    # Technical ISO-8601 UTC timestamp allowed only under the exact key "created_utc".
+    if (not is_key) and key_hint == "created_utc" and _XNAV_QC_ISO_UTC_RE.fullmatch(text):
+        return None
+
     norm = _xnav_unicodedata.normalize("NFKC", text).translate(_XNAV_QC_DASH_MAP)
     split_norm = _xnav_camel_split(norm)
-    for cand in (norm, split_norm):
+    folded = _xnav_fold_diacritics(norm)
+    split_folded = _xnav_camel_split(folded)
+    for cand in (norm, split_norm, folded, split_folded):
         if _XNAV_QC_PHI_MARKER_RE.search(cand):
             return "patient_phi_marker"
+    for cand in (norm, split_norm):
         if _XNAV_QC_PHI_PATH_RE.search(cand):
             return "file_path_or_uri"
         for m in _XNAV_QC_PHI_EMAIL_RE.finditer(cand):
@@ -477,13 +516,16 @@ def _xnav_text_has_phi_or_f06(text: str, *, key_hint: Optional[str] = None, is_k
                 return "phone_number"
         if _XNAV_QC_PHI_SSN_RE.search(cand):
             return "ssn_identifier"
-        compact = _xnav_re.sub(r"[_\-./() ]+", "", cand)
+        compact = _xnav_re.sub(r"[_\-./():;| ]+", "", cand)
         if _xnav_re.search(r"\d{9,}", compact):
             return "long_digit_identifier"
         if _XNAV_QC_F06_RE.search(cand):
             return "f06_quantitative_density"
     try:
-        reject_quantitative_density(text, _path="field")
+        if is_key:
+            reject_quantitative_density({text: ""}, _path="field")
+        else:
+            reject_quantitative_density(text, _path="field")
     except BoneQualityError:
         return "f06_quantitative_density"
     return None
@@ -618,9 +660,9 @@ def _xnav_extract_matrices(raw: Any, name: str, *, allow_list: bool = False) -> 
     return [_xnav_extract_matrix(raw, name)]
 
 
-def _xnav_looks_like_4x4_matrix(obj: Any) -> bool:
-    """Detect unnamed 4x4 numeric matrices only (never 3-point Nx3 coordinate lists)."""
-    if type(obj) not in (list, tuple) or len(obj) != 4:
+def _xnav_looks_like_rigid_2d_matrix(obj: Any) -> bool:
+    """Detect unnamed 4x4 or 3x4 numeric transform matrices (never Nx3 3D point lists)."""
+    if type(obj) not in (list, tuple) or len(obj) not in (3, 4):
         return False
     return all(
         type(row) in (list, tuple)
@@ -958,6 +1000,7 @@ def verify_xnav_case_export_integrity(
     active_ids: _XNavSet[int] = set()
     matrices: _XNavList[Tuple[str, np.ndarray]] = []
     approval_values: _XNavList[Any] = []
+    approval_governance_bad = False
     nested_clinical_label_bad = False
     node_count = 0
     max_depth_seen = 0
@@ -975,7 +1018,7 @@ def verify_xnav_case_export_integrity(
         numeric_ctx: bool = False,
         matrix_already_recorded: bool = False,
     ) -> None:
-        nonlocal node_count, max_depth_seen, phi_findings, nested_clinical_label_bad
+        nonlocal node_count, max_depth_seen, phi_findings, approval_governance_bad, nested_clinical_label_bad
         if depth > _XNAV_QC_MAX_DEPTH:
             raise N.NavExportError(f"export_payload recursion depth exceeds {_XNAV_QC_MAX_DEPTH}")
         if depth > max_depth_seen:
@@ -1029,16 +1072,28 @@ def verify_xnav_case_export_integrity(
                             raise N.NavExportError(
                                 f"export_payload rejected: forbidden PHI or F06 key detected ({k_kind}, 0 echo)"
                             )
-                    if k.lower() == "approval":
-                        approval_values.append(v)
-                    if k.lower() == "label" and type(v) is str:
-                        lbl_norm = _xnav_unicodedata.normalize("NFKC", v).translate(_XNAV_QC_DASH_MAP)
-                        if _XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE.search(lbl_norm):
+                    kl = k.lower()
+                    if kl in _XNAV_QC_APPROVAL_STR_KEYS or kl.endswith(("_approval", "_approval_status")):
+                        if kl == "approval":
+                            approval_values.append(v)
+                        if not (type(v) is str and v == "not_approved"):
+                            approval_governance_bad = True
+                    elif kl in _XNAV_QC_APPROVAL_BOOL_KEYS:
+                        if v is not False and v is not None and not (type(v) is str and v == "not_approved"):
+                            approval_governance_bad = True
+                    if kl == "label":
+                        if type(v) is not str or not v.strip():
                             nested_clinical_label_bad = True
+                        else:
+                            lbl_norm = _xnav_norm_label_text(v)
+                            if _xnav_label_has_forbidden_clinical(lbl_norm) or (
+                                depth > 0 and not _XNAV_QC_NESTED_LABEL_SAFE_RE.search(lbl_norm)
+                            ):
+                                nested_clinical_label_bad = True
                     child_numeric = numeric_ctx or _xnav_is_numeric_key(k)
                     child_mat_recorded = False
                     if _xnav_is_matrix_key(k):
-                        if v is None and k.lower() in _XNAV_QC_NULLABLE_MATRIX_KEYS:
+                        if v is None and kl in _XNAV_QC_NULLABLE_MATRIX_KEYS:
                             child_mat_recorded = True
                         else:
                             _record_matrices(depth + 1, v, allow_list=_xnav_is_plural_matrix_key(k))
@@ -1064,7 +1119,7 @@ def verify_xnav_case_export_integrity(
                 has_num = any(type(x) in (int, float) for x in node)
                 if has_bool and (has_num or numeric_ctx):
                     raise N.NavExportError(f"bool forbidden inside numeric sequence at depth {depth}")
-                if (not matrix_already_recorded) and _xnav_looks_like_4x4_matrix(node):
+                if (not matrix_already_recorded) and _xnav_looks_like_rigid_2d_matrix(node):
                     _record_matrices(depth, node, allow_list=False)
                     matrix_already_recorded = True
                 for item in node:
@@ -1097,10 +1152,10 @@ def verify_xnav_case_export_integrity(
         schema_ok = False
         reasons.append("missing_required_label")
     else:
-        lbl_norm = _xnav_unicodedata.normalize("NFKC", top_label).translate(_XNAV_QC_DASH_MAP)
+        lbl_norm = _xnav_norm_label_text(top_label)
         if (
             not _XNAV_QC_CLINICAL_LABEL_REQUIRED_RE.search(lbl_norm)
-            or _XNAV_QC_CLINICAL_LABEL_FORBIDDEN_RE.search(lbl_norm)
+            or _xnav_label_has_forbidden_clinical(lbl_norm)
             or nested_clinical_label_bad
         ):
             schema_ok = False
@@ -1109,8 +1164,10 @@ def verify_xnav_case_export_integrity(
     has_primary_approval = ("approval" in payload) or (
         type(payload.get("provenance")) is dict and "approval" in payload["provenance"]
     )
-    all_approvals_safe = bool(approval_values) and all(
-        type(av) is str and av == "not_approved" for av in approval_values
+    all_approvals_safe = (
+        bool(approval_values)
+        and (not approval_governance_bad)
+        and all(type(av) is str and av == "not_approved" for av in approval_values)
     )
     if (not has_primary_approval) or (not all_approvals_safe):
         schema_ok = False
@@ -1201,7 +1258,7 @@ def verify_xnav_case_export_integrity(
             elif type(v) is dict and set(v.keys()) == {"row", "col", "data"}:
                 has_imp_tf = True
                 break
-            elif _xnav_looks_like_4x4_matrix(v):
+            elif _xnav_looks_like_rigid_2d_matrix(v):
                 has_imp_tf = True
                 break
         if not has_imp_tf:

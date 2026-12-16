@@ -557,7 +557,7 @@ _ARCH_PHI_MARKER_RE = _arch_re.compile(
     r"|ng[aà]y[\s_.-]*sinh"
     r"|birth[\s_.-]*date"
     r"|(?:mrn|dob|cccd|cmnd|s[dđ]t|ssn)(?:$|[\W_0-9])"
-    r"|(?<![A-Za-z])bn(?![A-Za-z])"
+    r"|(?<![^\W\d_])bn(?![^\W\d_])"
     r")",
     _arch_re.IGNORECASE,
 )
@@ -587,17 +587,18 @@ _ARCH_PHI_SSN_RE = _arch_re.compile(r"(?<![\d.])\d{3}[/\s-]\d{2}[/\s-]\d{4}(?!\d
 _ARCH_F06_RE = _arch_re.compile(
     r"(?:"
     r"hounsfield"
-    r"|(?<![A-Za-z])h(?:[\s_.-]+|\.\s*)?u\.?(?![A-Za-z])"
+    r"|density"
+    r"|(?<![^\W\d_])h(?:[\s_.-]+|\.\s*)?u\.?(?![^\W\d_])"
     r"|hu[\s_.-]*\d+"
-    r"|\d+[\s_.-]*hu(?![A-Za-z])"
+    r"|\d+[\s_.-]*hu(?![^\W\d_])"
     r"|hu[\s_.-]+(?:calibrated|cal|val(?:ue)?|unit|mean|min|max|std|median|density|bone|scale|map|score)"
-    r"|(?<![A-Za-z0-9])d[\s_.-]?[1-4](?![A-Za-z0-9])"
-    r"|(?<![Ii0-9])d[1-4](?![A-Za-z0-9])"
+    r"|(?<![^\W_])d[\s_.-]*[1-4](?![^\W_])"
+    r"|(?<![Ii0-9])d[1-4](?![^\W_])"
     r"|misch"
     r"|lekholm"
     r"|zarb"
     r"|g[\s_.-]*v[\s_.-]*\d+"
-    r"|(?<![A-Za-z])g(?:[\s_.-]+|\.\s*)?v\.?(?![A-Za-z])"
+    r"|(?<![^\W\d_])g(?:[\s_.-]+|\.\s*)?v\.?(?![^\W\d_])"
     r"|gr[ae]y[\s_.-]*values?"
     r")",
     _arch_re.IGNORECASE,
@@ -606,6 +607,12 @@ _ARCH_F06_RE = _arch_re.compile(
 
 def _arch_camel_split(text: str) -> str:
     return _arch_re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+
+
+def _arch_fold_diacritics(text: str) -> str:
+    nfd = _arch_unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in nfd if _arch_unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d").replace("Đ", "D")
 
 
 def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
@@ -622,9 +629,12 @@ def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
         raise FdiAssignError(f"{field_name}: forbidden control or invisible Unicode character (0 echo)")
     norm = _arch_unicodedata.normalize("NFKC", value).translate(_ARCH_DASH_MAP)
     split_norm = _arch_camel_split(norm)
-    for cand in (norm, split_norm):
+    folded = _arch_fold_diacritics(norm)
+    split_folded = _arch_camel_split(folded)
+    for cand in (norm, split_norm, folded, split_folded):
         if _ARCH_PHI_MARKER_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected patient PHI marker detected (0 echo)")
+    for cand in (norm, split_norm):
         if _ARCH_PHI_PATH_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected file path or URI detected (0 echo)")
         for m in _ARCH_PHI_EMAIL_RE.finditer(cand):
@@ -637,7 +647,7 @@ def _arch_check_clean_str(value: _ArchAny, field_name: str) -> str:
                 raise FdiAssignError(f"{field_name}: suspected phone number detected (0 echo)")
         if _ARCH_PHI_SSN_RE.search(cand):
             raise FdiAssignError(f"{field_name}: suspected SSN identifier detected (0 echo)")
-        compact = _arch_re.sub(r"[_\-./() ]+", "", cand)
+        compact = _arch_re.sub(r"[_\-./():;| ]+", "", cand)
         if _arch_re.search(r"\d{9,}", compact):
             raise FdiAssignError(f"{field_name}: suspected >=9 digit identifier detected (0 echo)")
         if _ARCH_F06_RE.search(cand):
@@ -1124,9 +1134,11 @@ def evaluate_arch_fdi_anatomical_ordering(
 
     # 2. Exact decoupled per-quadrant mesial-to-distal progression (slot 1 -> 8).
     # Within each quadrant independently (signed lateral r_s = expected_sign * r, anterior a = (p - mid) . ant_hat):
-    # each consecutive present pair (t_i, t_j) with slot_i < slot_j must progress strictly posteriorly
-    # (da = a_j - a_i < -1e-6) OR remain flat anteriorly while progressing strictly laterally
-    # (abs(da) <= 1e-6 and dr = r_sj - r_si > 1e-6).
+    # - Anterior sextant pairs (slot_j <= 3: central -> lateral -> canine) must progress strictly laterally
+    #   and non-anteriorly (da <= 1e-6 and dr > 1e-6), blocking reversed/swapped incisors & canines.
+    # - Posterior pairs (slot_j >= 4: premolars & molars) must progress strictly posteriorly
+    #   (da < -1e-6) OR remain flat while progressing laterally (abs(da) <= 1e-6 and dr > 1e-6),
+    #   allowing anatomically valid inward-tapering 3rd molars.
     mono_violations: _ArchList[Tuple[int, int]] = []
     quad_pair = (1, 2) if jaw == "upper" else (4, 3)
     for quad in quad_pair:
@@ -1140,7 +1152,12 @@ def evaluate_arch_fdi_anatomical_ordering(
             dr = expected_sign * (r_j - r_i)
             if not (math.isfinite(da) and math.isfinite(dr)):
                 raise FdiAssignError(f"arch ordering delta overflow for FDI pair ({c_i}, {c_j})")
-            if not ((da < -1e-6) or (abs(da) <= 1e-6 and dr > 1e-6)):
+            slot_j = c_j % 10
+            if slot_j <= 3:
+                pair_ok = (da <= 1e-6) and (dr > 1e-6)
+            else:
+                pair_ok = (da < -1e-6) or (abs(da) <= 1e-6 and dr > 1e-6)
+            if not pair_ok:
                 mono_violations.append((c_i, c_j))
 
     # 3. Pairwise minimum spacing among adjacent sites in canonical arch order.
