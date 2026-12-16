@@ -209,7 +209,10 @@ def _require_finite_float(
 ) -> float:
     if isinstance(value, _BOOL_TYPES) or not isinstance(value, _REAL_NUM_TYPES):
         raise AdapterError(f"{name}: expected finite real number (non-bool), got {value!r}")
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise AdapterError(f"{name}: value overflows float range") from exc
     if not math.isfinite(out):
         raise AdapterError(f"{name}: value must be finite (no NaN/Inf), got {value!r}")
     if min_value is not None and out < min_value:
@@ -563,6 +566,7 @@ def build_candidate(
     safety: SafetyLinkConfig | None = None,
     apex_diameter_mm: float | None = None,
     platform_diameter_mm: float | None = None,
+    collar_height_mm: float | None = None,
 ) -> Candidate:
     """Measure canonical anatomical, prosthetic, and cost metrics for one ``ImplantPlan``.
 
@@ -640,19 +644,37 @@ def build_candidate(
         if platform_diameter_mm is not None
         else None
     )
+    explicit_collar_mm: float | None = (
+        _require_finite_float(collar_height_mm, "collar_height_mm", min_value=0.0)
+        if collar_height_mm is not None
+        else None
+    )
+    if explicit_collar_mm is not None and (
+        explicit_collar_mm >= float(plan.length_mm) or not (float(plan.length_mm) - explicit_collar_mm > 0.0)
+    ):
+        raise AdapterError(
+            f"collar_height_mm ({explicit_collar_mm}) must be < plan.length_mm ({plan.length_mm})"
+        )
     if (
         explicit_apex_mm is not None
         or explicit_plat_mm is not None
+        or explicit_collar_mm is not None
         or (safety is not None and safety.catalog_review is not None)
     ):
-        env_diameter_mm, resolved_apex_mm, resolved_plat_mm = _resolve_envelope_dims(
+        env_diameter_mm, resolved_apex_mm, resolved_plat_mm, resolved_collar_mm = _resolve_envelope_dims(
             plan,
             safety,
             apex_diameter_mm=explicit_apex_mm,
             platform_diameter_mm=explicit_plat_mm,
+            collar_height_mm=explicit_collar_mm,
         )
     else:
-        env_diameter_mm, resolved_apex_mm, resolved_plat_mm = float(plan.diameter_mm), None, None
+        env_diameter_mm, resolved_apex_mm, resolved_plat_mm, resolved_collar_mm = (
+            float(plan.diameter_mm),
+            None,
+            None,
+            None,
+        )
 
     # 2. Construct canonical Implant once using conservative envelope diameter (P0-02 wider-apex parity).
     inv_affine = np.linalg.inv(volume.affine)
@@ -911,7 +933,7 @@ def build_candidate(
                         else:
                             dm_val = _clean_float(float(d_clr["value_mm"]))
                             dm_eff = _clean_float(float(d_clr["value_after_budget_mm"]))
-                            dm_col = bool(d_clr["collision"] or (dm_val is not None and dm_val <= 0.0))
+                            dm_col = bool(d_clr["collision"])
                             d_disc = _clean_float(float(d_clr["discretization_mm"]))
                             if d_disc is not None:
                                 disc_candidates.append(d_disc)
@@ -928,6 +950,7 @@ def build_candidate(
             drill_mask_canal_supplied=drill_mask_enabled,
             apex_diameter_mm=resolved_apex_mm,
             platform_diameter_mm=resolved_plat_mm,
+            collar_height_mm=resolved_collar_mm,
         )
         computed.update(sm.metrics)
 
