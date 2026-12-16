@@ -388,17 +388,28 @@ class CanalPath:
         ns = n - 1
         seg = np.arange(ns)
         h = 1.0 / 3.0
-        f = [
-            _catmull_rom_segments(padded, self.alpha, seg, np.full(ns, uu))
-            for uu in (0.0, h, 2.0 * h, 1.0)
-        ]
-        d2_0 = (2.0 * f[0] - 5.0 * f[1] + 4.0 * f[2] - f[3]) / (h * h)
-        d2_1 = (-f[0] + 4.0 * f[1] - 5.0 * f[2] + 2.0 * f[3]) / (h * h)
-        m2 = np.maximum(np.linalg.norm(d2_0, axis=1), np.linalg.norm(d2_1, axis=1)) * (1.0 + 1e-9)
-        m = np.maximum(1, np.ceil(np.sqrt(m2 / (8.0 * tol)) * (1.0 + 1e-9)).astype(np.int64))
-        if int(m.sum()) + 1 > _MAX_POLYLINE_POINTS:
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            f = [
+                _catmull_rom_segments(padded, self.alpha, seg, np.full(ns, uu))
+                for uu in (0.0, h, 2.0 * h, 1.0)
+            ]
+            d2_0 = (2.0 * f[0] - 5.0 * f[1] + 4.0 * f[2] - f[3]) / (h * h)
+            d2_1 = (-f[0] + 4.0 * f[1] - 5.0 * f[2] + 2.0 * f[3]) / (h * h)
+            m2 = np.maximum(np.linalg.norm(d2_0, axis=1), np.linalg.norm(d2_1, axis=1)) * (1.0 + 1e-9)
+            m_float = np.ceil(np.sqrt(m2 / (8.0 * tol)) * (1.0 + 1e-9))
+        if (
+            not np.all(np.isfinite(m2))
+            or not np.all(np.isfinite(m_float))
+            or bool(np.any(m_float > float(_MAX_POLYLINE_POINTS)))
+        ):
+            raise GeometryError("tol_mm quá nhỏ hoặc tọa độ vượt phạm vi — quá nhiều mẫu; tăng tol_mm")
+        m_list = [max(1, int(v)) for v in m_float]
+        if sum(m_list) + 1 > _MAX_POLYLINE_POINTS:
             raise GeometryError("tol_mm quá nhỏ — quá nhiều mẫu; tăng tol_mm")
+        m = np.asarray(m_list, dtype=np.int64)
         bound = float(np.max(m2 / (8.0 * m.astype(np.float64) ** 2))) + 1e-12
+        if not math.isfinite(bound):
+            raise GeometryError("cận sai số polyline không hữu hạn")
         rr = np.asarray(self.conservative_radii_mm if conservative else self.radii_mm)
         seg_ids, us = [], []
         for i in range(ns):
@@ -1004,19 +1015,42 @@ def centerline_from_mask(
 _ANTERIOR_LOOP_ALLOWED_ENDS = frozenset({"start", "end"})
 _ANTERIOR_LOOP_ALLOWED_STATUSES = frozenset({"PASS", "BELOW_MARGIN", "COLLISION"})
 _ANTERIOR_LOOP_VEC_TOL = 1e-6
+_ANTERIOR_LOOP_MAX_COORD_ABS = 1e12
+_CANAL_ALLOWED_SCALAR_TYPES = frozenset(
+    {
+        int,
+        float,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.intc,
+        np.intp,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.uintc,
+        np.uintp,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.longdouble,
+    }
+)
 
 
 def _strict_canal_float(value: object, name: str) -> float:
-    """Validate a finite non-boolean real scalar, catching overflow (e.g. ``10**400``)."""
+    """Validate a finite non-boolean plain real scalar (rejecting numeric subclasses)."""
     if isinstance(value, (bool, np.bool_)):
         raise CanalError(f"{name}: boolean value is not allowed")
-    if not isinstance(value, (int, float, np.integer, np.floating)):
-        raise CanalError(f"{name}: expected finite real number, got {type(value).__name__}")
+    if type(value) not in _CANAL_ALLOWED_SCALAR_TYPES:
+        raise CanalError(f"{name}: expected plain finite real number, got {type(value).__name__}")
     try:
         out = float(value)
     except (OverflowError, ValueError, TypeError) as exc:
         raise CanalError(f"{name}: numeric value cannot be converted to finite float") from exc
-    if not math.isfinite(out):
+    if type(out) is not float or not math.isfinite(out):
         raise CanalError(f"{name}: value must be finite")
     return out
 
@@ -1100,6 +1134,8 @@ def _validate_exact_canal_path(canal_path: object) -> CanalPath:
         seg = np.linalg.norm(np.diff(pts.astype(np.float64, copy=False), axis=0), axis=1)
     if not np.all(np.isfinite(seg)) or np.any(seg <= _MIN_SEGMENT_MM):
         raise CanalError("canal_path.points: degenerate or overflow segment")
+    if float(np.max(np.abs(pts))) > _ANTERIOR_LOOP_MAX_COORD_ABS:
+        raise CanalError("canal_path.points: coordinate magnitude exceeds safe bound")
     if (
         not isinstance(rad, np.ndarray)
         or rad.shape != (pts.shape[0],)
@@ -1386,10 +1422,16 @@ def evaluate_anterior_loop_safety_zone(
     )
     for_r = _strict_canal_non_negative_float(foramen_radius_mm, "foramen_radius_mm")
     margin_mm = _strict_canal_non_negative_float(min_safety_margin_mm, "min_safety_margin_mm")
+    if (
+        float(np.max(np.abs(p0))) > _ANTERIOR_LOOP_MAX_COORD_ABS
+        or float(np.max(np.abs(p1))) > _ANTERIOR_LOOP_MAX_COORD_ABS
+        or max(r_imp, ext_mm, for_r, margin_mm) > _ANTERIOR_LOOP_MAX_COORD_ABS
+    ):
+        raise CanalError("anterior-loop safety zone coordinates/dimensions exceed safe bound")
 
     try:
         poly, piece_r, bound, _ = valid_path.bounded_polyline(POLYLINE_TOL_MM, conservative=True)
-    except GeometryError as exc:
+    except (GeometryError, OverflowError, ValueError) as exc:
         raise CanalError(str(exc)) from exc
 
     if not (np.all(np.isfinite(poly)) and np.all(np.isfinite(piece_r)) and math.isfinite(bound)):

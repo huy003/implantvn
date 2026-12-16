@@ -1530,3 +1530,475 @@ def test_32_anterior_loop_parallel_and_nearly_parallel_segments_exactness() -> N
     )
     assert qc_near.anterior_loop_clearance_mm == pytest.approx(2.5, abs=1e-7)
     assert qc_near.status == "PASS"
+
+
+# ---------------------------------------------------------------------------
+# 5. AUDIT-V294 R2 Regression Tests (P1-1..P1-3, P2-1..P2-3, P3-1..P3-2)
+# ---------------------------------------------------------------------------
+
+class _EvilFloat(float):
+    pass
+
+
+class _SelfReturnFloat(float):
+    def __float__(self) -> float:  # type: ignore[override]
+        return self
+
+
+class _EvilInt(int):
+    pass
+
+
+def test_33_p1_1_opposing_jaw_never_hijacks_centerline_synthetic_and_real_cases() -> None:
+    # 1. Exact AUDIT-V294 repro: insufficient mandible z in [-4, 0] (h=4, w=3) + opposing maxilla
+    #    z in [+5, +15] (h=10, w=8), arch at z=-1, half_height=18 -> MUST pick mandible FAIL, NOT maxilla PASS!
+    spacing = 0.5
+    ox, oy, oz = -10.0 - 0.5 * spacing, -12.0 - 0.5 * spacing, -14.0 - 0.5 * spacing
+    ni, nj, nk = 44, 52, 76
+    aff = np.diag([spacing, spacing, spacing, 1.0]).astype(np.float64)
+    aff[:3, 3] = [ox, oy, oz]
+    kk, jj, ii = np.meshgrid(np.arange(nk), np.arange(nj), np.arange(ni), indexing="ij")
+    xw = ox + ii * spacing
+    yw = oy + jj * spacing
+    zw = oz + kk * spacing
+    eps = 1e-9
+    mandible = (
+        (xw >= -6.0 - eps) & (xw <= 6.0 + eps)
+        & (yw >= -1.5 - eps) & (yw <= 1.5 + eps)
+        & (zw >= -4.0 - eps) & (zw <= 0.0 + eps)
+    )
+    maxilla = (
+        (xw >= -6.0 - eps) & (xw <= 6.0 + eps)
+        & (yw >= -4.0 - eps) & (yw <= 4.0 + eps)
+        & (zw >= 5.0 - eps) & (zw <= 15.0 + eps)
+    )
+    comb = (mandible | maxilla).astype(bool)
+
+    arch_in_bone = _straight_arch(x0=-10.0, x1=10.0, y0=0.0, z0=-1.0, jaw="lower")
+    prof_in = measure_arch_cross_section_ridge_profile(
+        arch_in_bone, 10.0, bone_mask=comb, bone_affine=aff, occlusal_axis_lps=(0.0, 0.0, 1.0),
+        depths_below_crest_mm=(1.0, 2.0), min_required_width_mm=6.0, min_required_height_mm=8.0,
+        half_width_mm=10.0, half_height_mm=18.0, step_mm=0.25, mask_certified=True,
+    )
+    assert prof_in.fov_truncated is False
+    assert prof_in.status == "INSUFFICIENT_BONE"
+    assert prof_in.reason == "insufficient_height_and_width"
+    assert prof_in.ridge_height_mm == pytest.approx(4.0, abs=1e-6)
+    assert prof_in.crest_lps[2] == pytest.approx(0.0, abs=1e-6)
+    assert prof_in.min_width_mm == pytest.approx(3.0, abs=1e-6)
+
+    # 2. Arch in occlusal air at z=+3.0 (closer to opposing maxilla +5 than mandible 0):
+    #    MUST search apically first and still pick mandible, never jumping across interocclusal air!
+    arch_air = _straight_arch(x0=-10.0, x1=10.0, y0=0.0, z0=3.0, jaw="lower")
+    prof_air = measure_arch_cross_section_ridge_profile(
+        arch_air, 10.0, bone_mask=comb, bone_affine=aff, occlusal_axis_lps=(0.0, 0.0, 1.0),
+        depths_below_crest_mm=(1.0, 2.0), min_required_width_mm=6.0, min_required_height_mm=8.0,
+        half_width_mm=10.0, half_height_mm=18.0, step_mm=0.25, mask_certified=True,
+    )
+    assert prof_air.status == "INSUFFICIENT_BONE"
+    assert prof_air.ridge_height_mm == pytest.approx(4.0, abs=1e-6)
+    assert prof_air.crest_lps[2] == pytest.approx(0.0, abs=1e-6)
+
+    # 3. Single-jaw arch sitting slightly apical to ridge (no apical bone) falls back to nearest coronal run:
+    arch_below = _straight_arch(x0=-10.0, x1=10.0, y0=0.0, z0=-6.0, jaw="lower")
+    prof_below = measure_arch_cross_section_ridge_profile(
+        arch_below, 10.0, bone_mask=mandible.astype(bool), bone_affine=aff,
+        occlusal_axis_lps=(0.0, 0.0, 1.0), depths_below_crest_mm=(1.0, 2.0),
+        min_required_width_mm=2.5, min_required_height_mm=3.5,
+        half_width_mm=10.0, half_height_mm=12.0, step_mm=0.25, mask_certified=True,
+    )
+    assert prof_below.status == "PASS"
+    assert prof_below.ridge_height_mm == pytest.approx(4.0, abs=1e-6)
+
+    # 4. Real CBCT combined mandible|maxilla_skull across 7 stations on real_lower & real_upper:
+    bundles_dir = _find_demo_bundles_dir()
+    if bundles_dir is not None:
+        cfg = PanoConfig(
+            min_control_points=3, curve_samples=65, pixel_spacing_s_mm=0.5, pixel_spacing_z_mm=0.5,
+            slab_thickness_mm=8.0, slab_step_mm=1.0, z_min_mm=-20.0, z_max_mm=40.0,
+            projection_mode="mip", min_tooth_voxels=20, min_confidence_threshold=0.5,
+            missing_gap_ratio_threshold=1.5, midline_tolerance_mm=2.0, max_arch_offset_mm=10.0,
+        )
+        for case_key, tgt_key, opp_key, teeth_key, jaw, occ_axis in (
+            ("real_lower", "mandible", "maxilla_skull", "lower_teeth", "lower", (0.0, 0.0, 1.0)),
+            ("real_upper", "maxilla_skull", "mandible", "upper_teeth", "upper", (0.0, 0.0, -1.0)),
+        ):
+            cdir = bundles_dir / case_key
+            with np.load(cdir / "arrays.npz") as arr_z:
+                c_aff = np.asarray(arr_z["volume_affine_lps"], dtype=np.float64)
+            with np.load(cdir / "seg.npz") as seg_z:
+                tgt_m = np.asarray(seg_z[f"mask__{tgt_key}"], dtype=bool)
+                opp_m = np.asarray(seg_z[f"mask__{opp_key}"], dtype=bool)
+                comb_m = tgt_m | opp_m
+                teeth_m = np.asarray(seg_z[f"mask__{teeth_key}"], dtype=bool)
+            tk, tj, ti = np.nonzero(teeth_m)
+            step = max(1, len(tk) // 4000)
+            ijk_sub = np.column_stack((ti[::step], tj[::step], tk[::step])).astype(np.float64)
+            pts_lps = (c_aff[:3, :3] @ ijk_sub.T).T + c_aff[:3, 3]
+            x_qs = np.quantile(pts_lps[:, 0], [0.12, 0.30, 0.50, 0.70, 0.88])
+            z_med = float(np.median(pts_lps[:, 2]))
+            ctrl = []
+            for xq in x_qs:
+                band = pts_lps[np.abs(pts_lps[:, 0] - xq) <= 6.0]
+                ym = float(np.median(band[:, 1])) if len(band) else float(np.median(pts_lps[:, 1]))
+                ctrl.append([float(xq), ym, z_med])
+            ctrl_arr = np.asarray(ctrl, dtype=np.float64)
+            mid_y = 0.5 * (ctrl_arr[0, 1] + ctrl_arr[-1, 1])
+            if ctrl_arr[2, 1] >= mid_y - 2.0:
+                ctrl_arr[2, 1] = mid_y - 12.0
+                ctrl_arr[1, 1] = min(ctrl_arr[1, 1], mid_y - 6.0)
+                ctrl_arr[3, 1] = min(ctrl_arr[3, 1], mid_y - 6.0)
+            arch_real = fit_arch_curve(ctrl_arr, config=cfg, arch_jaw=jaw)
+            for frac in (0.15, 0.25, 0.35, 0.50, 0.65, 0.75, 0.85):
+                s_st = frac * arch_real.arc_length_mm
+                p_tgt = measure_arch_cross_section_ridge_profile(
+                    arch_real, s_st, bone_mask=tgt_m, bone_affine=c_aff,
+                    occlusal_axis_lps=occ_axis, depths_below_crest_mm=(1.0, 3.0),
+                    min_required_width_mm=5.0, min_required_height_mm=8.0,
+                    half_width_mm=14.0, half_height_mm=25.0, step_mm=0.25, mask_certified=False,
+                )
+                p_comb = measure_arch_cross_section_ridge_profile(
+                    arch_real, s_st, bone_mask=comb_m, bone_affine=c_aff,
+                    occlusal_axis_lps=occ_axis, depths_below_crest_mm=(1.0, 3.0),
+                    min_required_width_mm=5.0, min_required_height_mm=8.0,
+                    half_width_mm=14.0, half_height_mm=25.0, step_mm=0.25, mask_certified=False,
+                )
+                assert p_comb.crest_lps == pytest.approx(p_tgt.crest_lps, abs=1e-6)
+                assert p_comb.ridge_height_mm == pytest.approx(p_tgt.ridge_height_mm, abs=1e-6)
+
+
+def test_34_p1_2_window_clipping_and_near_face_cbct_fov_truncation_unknown() -> None:
+    # 1. Exact AUDIT-V294 knife-edge repro: z in [-10, +10], w(d)=2+0.8*d profiled with half_height_mm=5.0
+    spacing = 0.25
+    ox, oy, oz = -6.0 - 0.5 * spacing, -14.0 - 0.5 * spacing, -14.0 - 0.5 * spacing
+    ni, nj, nk = 52, 116, 116
+    aff = np.diag([spacing, spacing, spacing, 1.0]).astype(np.float64)
+    aff[:3, 3] = [ox, oy, oz]
+    kk, jj, ii = np.meshgrid(np.arange(nk), np.arange(nj), np.arange(ni), indexing="ij")
+    xw = ox + ii * spacing
+    yw = oy + jj * spacing
+    zw = oz + kk * spacing
+    half_w = 0.5 * (2.0 + 0.8 * (10.0 - zw))
+    knife_mask = (
+        (xw >= -4.0) & (xw <= 4.0) & (zw >= -10.0) & (zw <= 10.0) & (np.abs(yw) <= half_w)
+    ).astype(bool)
+    arch = _straight_arch(x0=-6.0, x1=6.0, y0=0.0, z0=0.0, jaw="lower")
+    prof_clip = measure_arch_cross_section_ridge_profile(
+        arch, 6.0, bone_mask=knife_mask, bone_affine=aff, occlusal_axis_lps=(0.0, 0.0, 1.0),
+        depths_below_crest_mm=(1.0, 2.0), min_required_width_mm=5.0, min_required_height_mm=8.0,
+        half_width_mm=12.0, half_height_mm=5.0, step_mm=0.25, mask_certified=True,
+    )
+    assert prof_clip.fov_truncated is True
+    assert prof_clip.status == "UNKNOWN"
+    assert prof_clip.reason == "fov_truncated"
+
+    # 2. Individual window-edge clips: crest-only, apex-only, buccal-only, lingual-only -> ALL UNKNOWN!
+    box_mask, box_aff = _box_bone_phantom(spacing=0.5, x_range=(-6.0, 6.0), y_range=(-4.0, 4.0), z_range=(-6.0, 6.0))
+    # Crest-only clipped (arch z=+4, hh=4 -> window z in [0, 8], clips? Wait: box top is z=6, window top is +8 -> shift arch to z=-2, hh=5 -> window [-7, +3] clips crest at +3, apex at -6 unclipped!)
+    p_crest = measure_arch_cross_section_ridge_profile(
+        _straight_arch(z0=-2.0), 10.0, bone_mask=box_mask, bone_affine=box_aff,
+        occlusal_axis_lps=(0, 0, 1), depths_below_crest_mm=(1.0,), min_required_width_mm=4.0,
+        min_required_height_mm=4.0, half_width_mm=8.0, half_height_mm=5.0, step_mm=0.25, mask_certified=True,
+    )
+    assert p_crest.fov_truncated is True and p_crest.status == "UNKNOWN"
+
+    # Apex-only clipped (arch z=+2, hh=5 -> window [-3, +7] clips apex at -3, crest at +6 unclipped!)
+    p_apex = measure_arch_cross_section_ridge_profile(
+        _straight_arch(z0=2.0), 10.0, bone_mask=box_mask, bone_affine=box_aff,
+        occlusal_axis_lps=(0, 0, 1), depths_below_crest_mm=(1.0,), min_required_width_mm=4.0,
+        min_required_height_mm=4.0, half_width_mm=8.0, half_height_mm=5.0, step_mm=0.25, mask_certified=True,
+    )
+    assert p_apex.fov_truncated is True and p_apex.status == "UNKNOWN"
+
+    # Buccal/lingual clipped (y in [-4, 4], half_width_mm=3.0 -> c_l==0 and c_b==n_u-1!)
+    p_width = measure_arch_cross_section_ridge_profile(
+        _straight_arch(z0=0.0), 10.0, bone_mask=box_mask, bone_affine=box_aff,
+        occlusal_axis_lps=(0, 0, 1), depths_below_crest_mm=(2.0,), min_required_width_mm=4.0,
+        min_required_height_mm=8.0, half_width_mm=3.0, half_height_mm=10.0, step_mm=0.25, mask_certified=True,
+    )
+    assert p_width.fov_truncated is True and p_width.status == "UNKNOWN"
+
+    # 3. Near-face CBCT FOV truncation repro: mask[0]=True with window bottom stopping at k=0.54!
+    sp = 0.5
+    nf_ni, nf_nj, nf_nk = 30, 30, 30
+    nf_aff = np.diag([sp, sp, sp, 1.0]).astype(np.float64)
+    nf_aff[:3, 3] = [-7.5, -7.5, 0.0]  # k=0 is z=0.0, k=0.54 is z=0.27
+    kk2, jj2, ii2 = np.meshgrid(np.arange(nf_nk), np.arange(nf_nj), np.arange(nf_ni), indexing="ij")
+    xw2 = nf_aff[0, 3] + ii2 * sp
+    yw2 = nf_aff[1, 3] + jj2 * sp
+    zw2 = nf_aff[2, 3] + kk2 * sp
+    nf_mask = ((np.abs(xw2) <= 5.0) & (np.abs(yw2) <= 4.0) & (zw2 <= 10.0)).astype(bool)
+    assert bool(nf_mask[0, 15, 15]) is True  # bone touches k=0 CBCT face!
+    # Arch at z=5.27, half_height=5.0 -> bottom sample at z=0.27 => k=0.54 (>= _RIDGE_FOV_FACE_MARGIN)!
+    p_nf = measure_arch_cross_section_ridge_profile(
+        _straight_arch(x0=-5.0, x1=5.0, z0=5.27), 5.0, bone_mask=nf_mask, bone_affine=nf_aff,
+        occlusal_axis_lps=(0, 0, 1), depths_below_crest_mm=(2.0,), min_required_width_mm=4.0,
+        min_required_height_mm=6.0, half_width_mm=6.0, half_height_mm=5.0, step_mm=0.25, mask_certified=True,
+    )
+    assert p_nf.fov_truncated is True and p_nf.status == "UNKNOWN"
+
+    # 4. Clean interior bone 1 voxel inside k=0 (mask[0]=False, mask[1]=True -> apex at k=0.5 <= 1.0, mask[0]=False):
+    #    MUST NOT false-positive as fov_truncated!
+    clean_mask = nf_mask.copy()
+    clean_mask[0, :, :] = False
+    p_clean = measure_arch_cross_section_ridge_profile(
+        _straight_arch(x0=-5.0, x1=5.0, z0=5.0), 5.0, bone_mask=clean_mask, bone_affine=nf_aff,
+        occlusal_axis_lps=(0, 0, 1), depths_below_crest_mm=(2.0,), min_required_width_mm=6.0,
+        min_required_height_mm=8.0, half_width_mm=6.0, half_height_mm=8.0, step_mm=0.25, mask_certified=True,
+    )
+    assert p_clean.fov_truncated is False
+    assert p_clean.status == "PASS"
+
+
+def test_35_p1_3_phi_delimiter_prefixes_dob_forbidden_literals_and_reason_allowlist() -> None:
+    ridge_pass, loop_pass = _sample_pass_ridge_and_loop()
+    # All 10 site_id PHI bypass payloads from AUDIT-V294 + Vietnamese diacritic/DOB/digit-letter variants:
+    audit_phi_site_ids = [
+        ("SITE-PatientName:NguyenVanA", "NguyenVanA"),
+        ("SITE_PatientName=NguyenVanA", "NguyenVanA"),
+        ("FDI46-PatientID:PT999", "PT999"),
+        ("FDI46-MRN:88991", "88991"),
+        ("FDI46:MRN=88991", "88991"),
+        ("FDI46-BN:TranVanB", "TranVanB"),
+        ("{PatientName: Nguyen Van A}", "Nguyen"),
+        ('"PatientName: Nguyen Van A"', "Nguyen"),
+        ("DOB: 1985-04-12", "1985"),
+        ("Ngay sinh: 12-04-1985", "1985"),
+        ("Ngày sinh: 12-04-1985", "1985"),
+        ("Date of birth: 1985-04-12", "1985"),
+        ("FDI46MRN:88991", "88991"),
+    ]
+    for payload, secret in audit_phi_site_ids:
+        with pytest.raises(ResliceMeasureError) as exc_info:
+            ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id=payload)
+        assert secret not in str(exc_info.value)
+
+    # 11th payload from AUDIT-V294: PHI injected into ridge_profile.reason on an INSUFFICIENT_BONE profile:
+    mask, aff = _box_bone_phantom(spacing=0.5)
+    ridge_insuff = measure_arch_cross_section_ridge_profile(
+        _straight_arch(), 10.0, bone_mask=mask, bone_affine=aff, occlusal_axis_lps=(0, 0, 1),
+        depths_below_crest_mm=(2.0,), min_required_width_mm=6.0, min_required_height_mm=20.0,
+        half_width_mm=10.0, half_height_mm=12.0, mask_certified=True,
+    )
+    assert ridge_insuff.status == "INSUFFICIENT_BONE" and ridge_insuff.reason == "insufficient_height"
+
+    for bad_reason, secret in (
+        ("insufficient_height-PatientName:NguyenVanA", "NguyenVanA"),
+        ("arbitrary_free_text_secret", "arbitrary_free_text_secret"),
+        ("insufficient_width", "insufficient_width"),  # wrong enum for height failure
+    ):
+        r_forged = replace(ridge_insuff)
+        object.__setattr__(r_forged, "reason", bad_reason)
+        with pytest.raises(PanoError) as exc_p:
+            RidgeCrossSectionProfile.validate(r_forged)
+        assert secret not in str(exc_p.value)
+        with pytest.raises(ResliceMeasureError) as exc_d:
+            ridge_and_anterior_loop_diagnostics(r_forged, loop_pass)
+        assert secret not in str(exc_d.value)
+
+    # Forbidden literal regex catches underscore-delimited NaN/Infinity without false-positiving INFO:
+    for bad_lit in ("site_NaN_46", "site_Infinity", "FDI_inf_36"):
+        with pytest.raises(ResliceMeasureError):
+            ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id=bad_lit)
+    ok_info = ridge_and_anterior_loop_diagnostics(ridge_pass, loop_pass, site_id="SITE_INFO_46")
+    assert ok_info["site_id"] == "SITE_INFO_46" and ok_info["phi_free"] is True
+
+
+def test_36_p2_1_depth_zero_exact_crest_bisection_30_oblique_aniso_and_iso_grids() -> None:
+    arch = _straight_arch(x0=-8.0, x1=8.0, y0=0.0, z0=0.0, jaw="lower")
+    for label, spacings in (("aniso_02_04_08", (0.2, 0.4, 0.8)), ("iso_05", (0.5, 0.5, 0.5))):
+        for seed in range(30):
+            rng = np.random.default_rng(7000 + seed if label.startswith("aniso") else 8000 + seed)
+            rot = Rotation.random(random_state=rng).as_matrix()
+            shift = rng.uniform(-0.4, 0.4, size=3)
+            # Build voxel grid whose axes are rotated obliquely by `rot` around the ridge box [-6,6]x[-4,4]x[-6,6]:
+            sx, sy, sz = spacings
+            half_extent = 13.0
+            ni = int(math.ceil(2.0 * half_extent / sx)) + 1
+            nj = int(math.ceil(2.0 * half_extent / sy)) + 1
+            nk = int(math.ceil(2.0 * half_extent / sz)) + 1
+            aff = np.eye(4, dtype=np.float64)
+            aff[:3, :3] = rot @ np.diag([sx, sy, sz])
+            origin_local = np.array([-half_extent, -half_extent, -half_extent], dtype=np.float64) + shift
+            aff[:3, 3] = rot @ origin_local
+
+            kk, jj, ii = np.meshgrid(np.arange(nk), np.arange(nj), np.arange(ni), indexing="ij")
+            world = (
+                aff[:3, 3][None, None, None, :]
+                + ii[:, :, :, None] * aff[:3, 0][None, None, None, :]
+                + jj[:, :, :, None] * aff[:3, 1][None, None, None, :]
+                + kk[:, :, :, None] * aff[:3, 2][None, None, None, :]
+            )
+            mask = (
+                (np.abs(world[:, :, :, 0]) <= 6.0)
+                & (np.abs(world[:, :, :, 1]) <= 4.0)
+                & (np.abs(world[:, :, :, 2]) <= 6.0)
+            ).astype(bool)
+
+            prof = measure_arch_cross_section_ridge_profile(
+                arch, 8.0, bone_mask=mask, bone_affine=aff, occlusal_axis_lps=(0.0, 0.0, 1.0),
+                depths_below_crest_mm=(0.0, 2.0, 5.0), min_required_width_mm=5.0,
+                min_required_height_mm=10.0, half_width_mm=10.0, half_height_mm=10.0,
+                step_mm=0.25, mask_certified=True,
+            )
+            d0, d2, d5 = prof.depth_widths
+            assert d0.depth_below_crest_mm == 0.0
+            assert d0.has_bone is True, f"{label} seed={seed} failed has_bone at depth=0.0"
+            assert d0.width_mm > 0.0, f"{label} seed={seed} got zero width at depth=0.0"
+            assert d2.has_bone is True and d2.width_mm == pytest.approx(8.0, abs=0.6)
+            assert d5.has_bone is True and d5.width_mm == pytest.approx(8.0, abs=0.6)
+            assert prof.ridge_height_mm == pytest.approx(12.0, abs=0.8)
+            if seed == 0 and label == "aniso_02_04_08":
+                pose = _se3_pose(9494, shift_mm=1000.0)
+                prof_t = measure_arch_cross_section_ridge_profile(
+                    _transform_arch_se3(arch, pose), 8.0, bone_mask=mask, bone_affine=pose @ aff,
+                    occlusal_axis_lps=pose[:3, :3] @ np.array([0.0, 0.0, 1.0]),
+                    depths_below_crest_mm=(0.0, 2.0, 5.0), min_required_width_mm=5.0,
+                    min_required_height_mm=10.0, half_width_mm=10.0, half_height_mm=10.0,
+                    step_mm=0.25, mask_certified=True,
+                )
+                assert prof_t.depth_widths[0].has_bone is True
+                assert prof_t.depth_widths[0].width_mm == pytest.approx(d0.width_mm, abs=1e-9)
+                assert prof_t.ridge_height_mm == pytest.approx(prof.ridge_height_mm, abs=1e-9)
+
+
+def test_37_p2_2_pano_grid_overflow_and_canal_1e40_bounded_polyline_overflow() -> None:
+    mask, aff = _box_bone_phantom(spacing=0.5)
+    arch = _straight_arch()
+    base = dict(
+        bone_mask=mask, bone_affine=aff, occlusal_axis_lps=(0.0, 0.0, 1.0),
+        depths_below_crest_mm=(2.0,), min_required_width_mm=5.0, min_required_height_mm=8.0,
+        mask_certified=True,
+    )
+    for hw, hh, sp in (
+        (1e200, 10.0, 1e-200),
+        (10.0, 10.0, 1e-308),
+        (10.0, 1e308, 0.5),
+        (1e50, 10.0, 1.0),
+    ):
+        with pytest.raises(PanoError):
+            measure_arch_cross_section_ridge_profile(
+                arch, 10.0, half_width_mm=hw, half_height_mm=hh, step_mm=sp, **base
+            )
+
+    # Curved 1e40 canal path overflows int64 in bounded_polyline -> GeometryError / CanalError!
+    curved_1e40 = CanalPath(
+        points=np.array(
+            [[0.0, 0.0, 0.0], [1e40, 0.0, 0.0], [1e40, 1e40, 0.0], [0.0, 1e40, 0.0]],
+            dtype=np.float64,
+        ),
+        radii_mm=1.5,
+    )
+    with pytest.raises(GeometryError):
+        curved_1e40.bounded_polyline()
+    with pytest.raises(CanalError):
+        evaluate_anterior_loop_safety_zone(
+            (0.0, 0.0, 15.0), (0.0, 0.0, 5.0), 2.0, curved_1e40,
+            foramen_end="end", anterior_loop_extension_mm=4.0, foramen_radius_mm=2.0, min_safety_margin_mm=2.0,
+        )
+
+    straight_1e40 = CanalPath(
+        points=np.array([[0.0, 0.0, 0.0], [1e40, 0.0, 0.0]], dtype=np.float64),
+        radii_mm=1.5,
+    )
+    with pytest.raises(CanalError):
+        evaluate_anterior_loop_safety_zone(
+            (0.0, 0.0, 15.0), (0.0, 0.0, 5.0), 2.0, straight_1e40,
+            foramen_end="end", anterior_loop_extension_mm=4.0, foramen_radius_mm=2.0, min_safety_margin_mm=2.0,
+        )
+
+
+def test_38_p2_3_p3_1_p3_2_forged_depth_gt_height_duplicate_depths_and_numeric_subclasses() -> None:
+    # P2-3: Forged depth_below_crest_mm=12.0 > ridge_height_mm=5.0 claiming has_bone=True, status=PASS:
+    ridge_pass, loop_pass = _sample_pass_ridge_and_loop()
+    forged_child = RidgeDepthWidthMeasurement(
+        depth_below_crest_mm=12.0,
+        width_mm=8.0,
+        buccal_extent_mm=4.0,
+        lingual_extent_mm=4.0,
+        has_bone=True,
+        meets_min_width=True,
+    )
+    with pytest.raises(PanoError):
+        RidgeCrossSectionProfile(
+            s_mm=10.0,
+            center_lps=(0.0, 0.0, 0.0),
+            tangent_lps=(1.0, 0.0, 0.0),
+            e_buccal_lps=(0.0, -1.0, 0.0),
+            e_occlusal_lps=(0.0, 0.0, 1.0),
+            crest_lps=(0.0, 0.0, 2.5),
+            apical_lps=(0.0, 0.0, -2.5),
+            ridge_height_mm=5.0,
+            depth_widths=(forged_child,),
+            min_width_mm=8.0,
+            min_required_width_mm=6.0,
+            min_required_height_mm=4.0,
+            half_width_mm=10.0,
+            half_height_mm=12.0,
+            step_mm=0.25,
+            mask_certified=True,
+            fov_truncated=False,
+            bone_empty_at_station=False,
+            status="PASS",
+            reason=None,
+        )
+    # Also test object.__setattr__ bypass into diagnostics:
+    r_bypass = replace(ridge_pass)
+    object.__setattr__(r_bypass, "crest_lps", (0.0, 0.0, 2.5))
+    object.__setattr__(r_bypass, "apical_lps", (0.0, 0.0, -2.5))
+    object.__setattr__(r_bypass, "ridge_height_mm", 5.0)
+    object.__setattr__(r_bypass, "min_required_height_mm", 4.0)
+    object.__setattr__(r_bypass, "depth_widths", (forged_child,))
+    with pytest.raises(ResliceMeasureError):
+        ridge_and_anterior_loop_diagnostics(r_bypass, loop_pass)
+
+    # P3-1: Duplicate depths & -0.0 canonicalization:
+    mask, aff = _box_bone_phantom(spacing=0.5)
+    arch = _straight_arch()
+    for dup_depths in ((2.0, 2.0), (0.0, -0.0), (-0.0, 0.0), (1.0, 3.0, 1.0)):
+        with pytest.raises(PanoError):
+            measure_arch_cross_section_ridge_profile(
+                arch, 10.0, bone_mask=mask, bone_affine=aff, occlusal_axis_lps=(0, 0, 1),
+                depths_below_crest_mm=dup_depths, min_required_width_mm=5.0, min_required_height_mm=8.0,
+                half_width_mm=10.0, half_height_mm=12.0,
+            )
+    prof_neg0 = measure_arch_cross_section_ridge_profile(
+        arch, 10.0, bone_mask=mask, bone_affine=aff, occlusal_axis_lps=(0, 0, 1),
+        depths_below_crest_mm=(-0.0, 2.0), min_required_width_mm=5.0, min_required_height_mm=8.0,
+        half_width_mm=10.0, half_height_mm=12.0,
+    )
+    assert prof_neg0.depth_widths[0].depth_below_crest_mm == 0.0
+    assert math.copysign(1.0, prof_neg0.depth_widths[0].depth_below_crest_mm) == 1.0
+    # Forged -0.0 or duplicate depth_widths rejected by diagnostics:
+    r_dup = replace(ridge_pass)
+    object.__setattr__(r_dup, "depth_widths", (ridge_pass.depth_widths[0], ridge_pass.depth_widths[0]))
+    with pytest.raises(ResliceMeasureError):
+        ridge_and_anterior_loop_diagnostics(r_dup, loop_pass)
+
+    # P3-2: float/int subclasses (EvilFloat, SelfReturnFloat, EvilInt) rejected everywhere:
+    path = CanalPath(points=np.array([[20.0, 0.0, 0.0], [0.0, 0.0, 0.0]]), radii_mm=1.5)
+    for bad_sub in (_EvilFloat(2.0), _SelfReturnFloat(2.0), _EvilInt(2)):
+        with pytest.raises(PanoError):
+            measure_arch_cross_section_ridge_profile(
+                arch, bad_sub, bone_mask=mask, bone_affine=aff, occlusal_axis_lps=(0, 0, 1),
+                depths_below_crest_mm=(2.0,), min_required_width_mm=5.0, min_required_height_mm=8.0,
+                half_width_mm=10.0, half_height_mm=12.0,
+            )
+        with pytest.raises(PanoError):
+            RidgeDepthWidthMeasurement(
+                depth_below_crest_mm=bad_sub, width_mm=6.0, buccal_extent_mm=3.0,
+                lingual_extent_mm=3.0, has_bone=True, meets_min_width=True,
+            )
+        with pytest.raises(CanalError):
+            evaluate_anterior_loop_safety_zone(
+                (0.0, 0.0, 15.0), (0.0, 0.0, 5.0), bad_sub, path,
+                foramen_end="end", anterior_loop_extension_mm=4.0, foramen_radius_mm=2.0, min_safety_margin_mm=2.0,
+            )
+        r_evil = replace(ridge_pass)
+        object.__setattr__(r_evil, "s_mm", bad_sub)
+        with pytest.raises(ResliceMeasureError):
+            ridge_and_anterior_loop_diagnostics(r_evil, loop_pass)
+        l_evil = replace(loop_pass)
+        object.__setattr__(l_evil, "implant_radius_mm", bad_sub)
+        with pytest.raises(ResliceMeasureError):
+            ridge_and_anterior_loop_diagnostics(ridge_pass, l_evil)

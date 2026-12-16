@@ -344,15 +344,54 @@ def register_reslice_measure_step(
 _DIAG_MAX_DEPTH_ITEMS = 1024
 _DIAG_VEC_TOL = 1e-6
 _DIAG_RIDGE_STATUSES = frozenset({"PASS", "INSUFFICIENT_BONE", "UNKNOWN"})
+_DIAG_RIDGE_ALLOWED_REASONS = frozenset(
+    {
+        "insufficient_height",
+        "insufficient_width",
+        "insufficient_height_and_width",
+        "mask_not_certified",
+        "fov_truncated",
+        "bone_empty_at_station",
+        "mask_not_certified;fov_truncated",
+        "mask_not_certified;bone_empty_at_station",
+        "fov_truncated;bone_empty_at_station",
+        "mask_not_certified;fov_truncated;bone_empty_at_station",
+    }
+)
 _DIAG_LOOP_STATUSES = frozenset({"PASS", "BELOW_MARGIN", "COLLISION"})
 _DIAG_LOOP_ENDS = frozenset({"start", "end"})
+_DIAG_ALLOWED_SCALAR_TYPES = frozenset(
+    {
+        int,
+        float,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.intc,
+        np.intp,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.uintc,
+        np.uintp,
+        np.float16,
+        np.float32,
+        np.float64,
+        np.longdouble,
+    }
+)
 
 _DIAG_DASH_MAP = {
     cp: "-"
     for cp in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0xFF0D)
 }
 _DIAG_PHI_PATIENT_MARKER_RE = re.compile(
-    r"(?:^|[\s;,|(\[])(?:patient(?:[\s_-]*(?:name|id))?|benh\s*nhan|ho\s*(?:va\s*)?ten|bn|mrn|cccd|cmnd|sdt)\s*[:=](?:\s*\S|\s*$)",
+    r"(?:^|[^A-Za-z])"
+    r"(?:patient(?:[\s_-]*(?:name|id|dob))?|benh[\s_-]*nhan|ho[\s_-]*(?:va[\s_-]*)?ten"
+    r"|bn|mrn|cccd|cmnd|sdt|dob|ngay[\s_-]*sinh|date[\s_-]*of[\s_-]*birth)"
+    r"\s*[:=](?:\s*\S|\s*$)",
     re.IGNORECASE,
 )
 # Character-class regexes keep portability & Windows static path scanners at 0 findings.
@@ -388,7 +427,9 @@ _DIAG_PHI_ID_GROUPED_RE = re.compile(
     r"(?<![\d.])\d{3}[\s-]\d{3}[\s-]\d{3}(?:[\s-]\d{3})?(?!\d)(?!\.\d)"
 )
 _DIAG_PHI_ID_RUN_RE = re.compile(r"(?<!\d)(?<!\d\.)\d{9,12}(?!\d)(?!\.\d)")
-_DIAG_FORBIDDEN_LITERAL_RE = re.compile(r"(?i)\b(?:nan|inf|infinity)\b")
+_DIAG_FORBIDDEN_LITERAL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:nan|inf|infinity)(?![A-Za-z0-9])"
+)
 
 
 def _diag_phi_kind(text: str) -> str | None:
@@ -443,6 +484,7 @@ def _validate_diag_plain_str(value: object, *, field_name: str, allow_empty: boo
             f"Từ chối trường '{field_name}': chứa thuật ngữ mật độ định lượng bị cấm (F06)"
         ) from None
     norm = unicodedata.normalize("NFKC", value)
+    norm = "".join(ch for ch in norm if unicodedata.category(ch) != "Cf")
     if _DIAG_FORBIDDEN_LITERAL_RE.search(norm):
         raise ResliceMeasureError(f"Từ chối trường '{field_name}': chứa literal không hợp lệ")
     return value
@@ -451,13 +493,13 @@ def _validate_diag_plain_str(value: object, *, field_name: str, allow_empty: boo
 def _diag_strict_float(value: object, *, field_name: str) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise ResliceMeasureError(f"Trường '{field_name}' không chấp nhận giá trị bool")
-    if not isinstance(value, (int, float, np.integer, np.floating)):
-        raise ResliceMeasureError(f"Trường '{field_name}' phải là số thực hữu hạn")
+    if type(value) not in _DIAG_ALLOWED_SCALAR_TYPES:
+        raise ResliceMeasureError(f"Trường '{field_name}' phải là số thực hữu hạn thuần")
     try:
         out = float(value)
     except (OverflowError, ValueError, TypeError):
         raise ResliceMeasureError(f"Trường '{field_name}' vượt phạm vi số thực hữu hạn") from None
-    if not math.isfinite(out):
+    if type(out) is not float or not math.isfinite(out):
         raise ResliceMeasureError(f"Trường '{field_name}' phải hữu hạn (không NaN/Inf)")
     return out
 
@@ -483,6 +525,10 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
     clean_reason: str | None = None
     if profile.reason is not None:
         clean_reason = _validate_diag_plain_str(profile.reason, field_name="ridge_profile.reason")
+        if clean_reason not in _DIAG_RIDGE_ALLOWED_REASONS:
+            raise ResliceMeasureError(
+                "ridge_profile.reason không thuộc danh sách mã lý do kỹ thuật được phép"
+            )
 
     try:
         RidgeCrossSectionProfile.validate(profile)
@@ -540,6 +586,7 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
     uncertain = (not profile.mask_certified) or profile.fov_truncated or profile.bone_empty_at_station
     depth_rows: list[dict[str, Any]] = []
     recomputed_widths: list[float] = []
+    seen_depths: set[float] = set()
     all_widths_ok = True
 
     for idx, child in enumerate(profile.depth_widths):
@@ -557,6 +604,12 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
         l_ext = _diag_strict_float(child.lingual_extent_mm, field_name=f"depth_widths[{idx}].lingual_extent_mm")
         if min(d_val, w_val, b_ext, l_ext) < 0.0:
             raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] có giá trị âm")
+        if d_val == 0.0 and math.copysign(1.0, d_val) < 0.0:
+            raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] chứa -0.0 chưa chuẩn hóa")
+        d_key = 0.0 if d_val == 0.0 else d_val
+        if d_key in seen_depths:
+            raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] bị trùng độ sâu")
+        seen_depths.add(d_key)
         if b_ext > hw + _DIAG_VEC_TOL or l_ext > hw + _DIAG_VEC_TOL:
             raise ResliceMeasureError(f"ridge_profile.depth_widths[{idx}] vượt quá half_width_mm")
         if not math.isclose(w_val, b_ext + l_ext, rel_tol=1e-9, abs_tol=1e-9):
@@ -598,8 +651,14 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
             raise ResliceMeasureError("ridge_profile mâu thuẫn các trường None khi trống xương tại trạm")
         if profile.status != "UNKNOWN":
             raise ResliceMeasureError("ridge_profile.status bắt buộc là 'UNKNOWN' khi trống xương tại trạm")
-        if clean_reason is None:
-            raise ResliceMeasureError("ridge_profile.reason bắt buộc có lý do khi UNKNOWN")
+        exp_empty_tokens: list[str] = []
+        if not profile.mask_certified:
+            exp_empty_tokens.append("mask_not_certified")
+        if profile.fov_truncated:
+            exp_empty_tokens.append("fov_truncated")
+        exp_empty_tokens.append("bone_empty_at_station")
+        if clean_reason != ";".join(exp_empty_tokens):
+            raise ResliceMeasureError("ridge_profile.reason không khớp cờ UNKNOWN trống xương")
         crest_out: list[float] | None = None
         apical_out: list[float] | None = None
         height_out: float | None = None
@@ -613,6 +672,16 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
         min_w_val = _diag_strict_float(profile.min_width_mm, field_name="ridge_profile.min_width_mm")
         if height_val < 0.0 or min_w_val < 0.0:
             raise ResliceMeasureError("ridge_profile chiều cao/bề rộng không được âm")
+        for idx, row in enumerate(depth_rows):
+            if row["depth_below_crest_mm"] > height_val + _DIAG_VEC_TOL and (
+                row["has_bone"]
+                or row["width_mm"] != 0.0
+                or row["buccal_extent_mm"] != 0.0
+                or row["lingual_extent_mm"] != 0.0
+            ):
+                raise ResliceMeasureError(
+                    f"ridge_profile.depth_widths[{idx}] vượt quá ridge_height_mm nhưng vẫn báo có xương"
+                )
         err_vec = (
             (crest_v[0] - apical_v[0]) - height_val * o_vec[0],
             (crest_v[1] - apical_v[1]) - height_val * o_vec[1],
@@ -638,14 +707,29 @@ def _verify_and_serialize_ridge_profile(profile: object) -> dict[str, Any]:
             raise ResliceMeasureError("ridge_profile.min_width_mm không khớp giá trị nhỏ nhất của depth_widths")
         if uncertain:
             exp_status = "UNKNOWN"
+            exp_unk_tokens: list[str] = []
+            if not profile.mask_certified:
+                exp_unk_tokens.append("mask_not_certified")
+            if profile.fov_truncated:
+                exp_unk_tokens.append("fov_truncated")
+            exp_reason: str | None = ";".join(exp_unk_tokens)
         else:
-            exp_status = "PASS" if (height_val >= req_h and all_widths_ok) else "INSUFFICIENT_BONE"
+            height_ok = bool(height_val >= req_h)
+            if height_ok and all_widths_ok:
+                exp_status = "PASS"
+                exp_reason = None
+            else:
+                exp_status = "INSUFFICIENT_BONE"
+                if (not height_ok) and (not all_widths_ok):
+                    exp_reason = "insufficient_height_and_width"
+                elif not height_ok:
+                    exp_reason = "insufficient_height"
+                else:
+                    exp_reason = "insufficient_width"
         if profile.status != exp_status:
             raise ResliceMeasureError("ridge_profile.status mâu thuẫn với kết quả kiểm tra độc lập")
-        if exp_status == "PASS" and clean_reason is not None:
-            raise ResliceMeasureError("ridge_profile.reason phải là None khi PASS")
-        if exp_status != "PASS" and clean_reason is None:
-            raise ResliceMeasureError("ridge_profile.reason không được để None khi không PASS")
+        if clean_reason != exp_reason:
+            raise ResliceMeasureError("ridge_profile.reason không khớp với kết quả kiểm tra độc lập")
         crest_out = list(crest_v)
         apical_out = list(apical_v)
         height_out = height_val
