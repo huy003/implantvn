@@ -1078,3 +1078,462 @@ def plan_graft_from_mesh(
         info.update(ridge_audit=asdict(audit), cortical_ratio=ridge.cortical_ratio,
                     status="ESTIMATED", review_required=True, review_note=ridge_review_note(audit))
     return mask, info
+
+
+_AUG_INT_SCALAR_TYPES = frozenset(
+    {
+        int,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.intc,
+        np.uintc,
+        np.longlong,
+        np.ulonglong,
+    }
+)
+_AUG_REAL_SCALAR_TYPES = _AUG_INT_SCALAR_TYPES | frozenset(
+    {
+        float,
+        np.float16,
+        np.float32,
+        np.float64,
+    }
+)
+_AUG_MAX_VERTICES = 2_000_000
+_AUG_MAX_FACES = 4_000_000
+_AUG_MAX_VIALS = 1_000_000
+_AUG_MAX_GRID_DIM = 2048
+_AUG_MAX_COORD = math.sqrt(np.finfo(float).max)
+_AUG_LOG_36_PI = math.log(36.0 * math.pi)
+_AUG_ISOPERIMETRIC_TOL_LOG = math.log(1.0 + 1e-6)
+
+
+def _aug_strict_float(value: object) -> float:
+    """Coerce plain int/float or standard NumPy real scalar to finite float; reject bool/subclasses."""
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise ValueError("Expected finite real scalar (not bool)")
+    if type(value) is np.ndarray:
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise ValueError("Expected scalar numeric value")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError("Expected finite real scalar (not bool)")
+    if type(value) not in _AUG_REAL_SCALAR_TYPES:
+        raise ValueError("Expected plain int/float or standard NumPy numeric scalar")
+    out = float(value)
+    if type(out) is not float or not math.isfinite(out):
+        raise ValueError("Expected finite float64 scalar")
+    return out
+
+
+def _aug_strict_int(value: object) -> int:
+    """Coerce plain int or standard NumPy integer scalar to int; reject bool/subclasses/overflow."""
+    if isinstance(value, (bool, np.bool_)) or value is None:
+        raise ValueError("Expected integer scalar (not bool)")
+    if type(value) is np.ndarray:
+        if value.ndim != 0 or value.dtype == bool or value.dtype.kind == "b":
+            raise ValueError("Expected scalar integer value")
+        value = value.item()
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError("Expected integer scalar (not bool)")
+    if type(value) not in _AUG_INT_SCALAR_TYPES:
+        raise ValueError("Expected plain int or standard NumPy integer scalar")
+    out = int(value)
+    if out < 0 or out > np.iinfo(np.int64).max:
+        raise ValueError("Integer index out of int64 range")
+    return out
+
+
+def _check_augmentation_id(value: object) -> None:
+    """Only short ASCII technical tokens may enter a draft summary (0 PHI/F06 echo)."""
+    import re
+    import unicodedata
+    from ivn.bone_quality import BoneQualityError, reject_quantitative_density
+
+    if value is None:
+        return
+    if (
+        type(value) is not str
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value)
+        or any(
+            ord(ch) < 32
+            or ord(ch) >= 127
+            or unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"}
+            for ch in value
+        )
+        or ".." in value
+        or value.endswith(".")
+    ):
+        raise GraftRegionError("Invalid technical identifier")
+    compact = re.sub(r"[-._]", "", value)
+    if (
+        re.search(r"\d{9,}", value)
+        or re.search(r"\d{9,}", compact)
+        or re.search(
+            r"(?:patient|mrn|dob|birth[-_.]*date|date[-_.]*of[-_.]*birth|"
+            r"ngay[-_.]*sinh|ho[-_.]*va[-_.]*ten|ho[-_.]*ten|benh[-_.]*nhan|"
+            r"cccd|cmnd|sdt|ssn|phone|email|address|"
+            r"hounsfield|misch|lekholm|zarb|calibrated|bone[-_.]*density|"
+            r"density[-_.]*\d+|gray[-_.]*val|grey[-_.]*val)",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
+            r"(?:^|[^A-Za-z0-9]|_)(?:bn|(?:nan|inf|infinity|true|false)(?![A-Za-z0-9])|"
+            r"d[-_.]?[1-5](?![A-Za-z0-9]))",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
+            r"(?:^|[^A-Za-z])(?:h[-_.]u|hu|gv)(?![A-Za-z])|(?:hu|gv)\d+",
+            value,
+            re.IGNORECASE | re.ASCII,
+        )
+        or re.search(
+            r"(?:H[-_.]U(?![a-z])|HU(?![a-z])|GV(?![a-z])|BN\d+|D[-_.]?[1-5](?![A-Za-z0-9]))",
+            value,
+            re.ASCII,
+        )
+    ):
+        raise GraftRegionError("Invalid technical identifier")
+    try:
+        reject_quantitative_density(value)
+    except BoneQualityError:
+        raise GraftRegionError("Invalid technical identifier") from None
+
+
+def _augmentation_table(values: object, *, indices: bool = False, grid: bool = False) -> np.ndarray:
+    """Validate original 2-D numeric container elements before NumPy can coerce bools or overflow."""
+    from collections.abc import Iterable, Mapping
+
+    if values is None or isinstance(values, (bool, np.bool_, str, bytes, bytearray, Mapping, set, np.ma.MaskedArray)):
+        raise ValueError("Expected 2-D numeric container")
+    max_rows = _AUG_MAX_GRID_DIM if grid else (_AUG_MAX_FACES if indices else _AUG_MAX_VERTICES)
+    min_rows = 3 if grid else 4
+
+    if type(values) is np.ndarray:
+        raw = values
+        if raw.ndim != 2:
+            raise ValueError("Expected 2-D array")
+        n_rows, n_cols = int(raw.shape[0]), int(raw.shape[1])
+        if grid:
+            if not (3 <= n_rows <= _AUG_MAX_GRID_DIM and 3 <= n_cols <= _AUG_MAX_GRID_DIM):
+                raise ValueError("Invalid grid dimensions")
+        else:
+            if not (min_rows <= n_rows <= max_rows and n_cols == 3):
+                raise ValueError("Invalid triangle mesh dimensions")
+        if raw.dtype == bool or raw.dtype.kind == "b":
+            raise ValueError("Boolean arrays are unsupported")
+        if raw.dtype == object:
+            conv = _aug_strict_int if indices else _aug_strict_float
+            rows = [[conv(c) for c in row] for row in raw]
+            data = np.asarray(rows, dtype=np.int64 if indices else np.float64)
+        else:
+            if raw.dtype.kind not in ("iu" if indices else "iuf"):
+                raise ValueError("Expected numeric array")
+            if indices and raw.dtype.kind == "u" and int(raw.max()) > np.iinfo(np.int64).max:
+                raise ValueError("Unsigned index exceeds int64 range")
+            data = raw.astype(np.int64 if indices else np.float64, copy=False)
+    else:
+        if not isinstance(values, Iterable):
+            raise ValueError("Expected 2-D iterable")
+        conv = _aug_strict_int if indices else _aug_strict_float
+        rows_list: list = []
+        expected_cols: int | None = None if grid else 3
+        for r_idx, row in enumerate(values):
+            if r_idx >= max_rows:
+                raise ValueError("Container row count exceeds limit")
+            if row is None or isinstance(row, (bool, np.bool_, str, bytes, bytearray, Mapping, set, np.ma.MaskedArray)):
+                raise ValueError("Expected numeric row")
+            if type(row) is np.ndarray:
+                if row.ndim != 1 or row.dtype == bool or row.dtype.kind == "b":
+                    raise ValueError("Expected 1-D non-bool row")
+                if row.dtype == object:
+                    parsed = [conv(c) for c in row]
+                elif row.dtype.kind in ("iu" if indices else "iuf"):
+                    if indices and row.dtype.kind == "u" and len(row) > 0 and int(row.max()) > np.iinfo(np.int64).max:
+                        raise ValueError("Unsigned index exceeds int64 range")
+                    parsed = [conv(c) for c in row.tolist()]
+                else:
+                    raise ValueError("Expected numeric row dtype")
+            elif isinstance(row, Iterable):
+                parsed = []
+                col_cap = _AUG_MAX_GRID_DIM if grid else 3
+                for c_idx, c in enumerate(row):
+                    if c_idx >= col_cap:
+                        raise ValueError("Row length exceeds limit")
+                    parsed.append(conv(c))
+            else:
+                raise ValueError("Expected iterable row")
+            if expected_cols is None:
+                if not (3 <= len(parsed) <= _AUG_MAX_GRID_DIM):
+                    raise ValueError("Invalid grid column count")
+                expected_cols = len(parsed)
+            elif len(parsed) != expected_cols:
+                raise ValueError("Ragged or invalid row width")
+            rows_list.append(parsed)
+        if len(rows_list) < min_rows:
+            raise ValueError("Insufficient rows")
+        data = np.asarray(rows_list, dtype=np.int64 if indices else np.float64)
+
+    if not indices and (not np.isfinite(data).all() or float(np.max(np.abs(data))) > _AUG_MAX_COORD):
+        raise ValueError("Invalid measurement range")
+    return np.ascontiguousarray(data, dtype=np.int64 if indices else np.float64)
+
+
+def _check_packing(fraction: object, overfill: object, unit: object, *, strict_float: bool = False) -> tuple[float, float, float]:
+    if strict_float:
+        if any(type(x) is not float or not math.isfinite(x) for x in (fraction, overfill, unit)):
+            raise GraftRegionError("Invalid particulate packing parameters")
+        f_val, o_val, u_val = float(fraction), float(overfill), float(unit)
+    else:
+        try:
+            f_val = _aug_strict_float(fraction)
+            o_val = _aug_strict_float(overfill)
+            u_val = _aug_strict_float(unit)
+        except (TypeError, ValueError, OverflowError):
+            raise GraftRegionError("Invalid particulate packing parameters") from None
+    if not (0.0 < f_val <= 1.0) or not (1.0 <= o_val <= 5.0) or u_val <= 0.0:
+        raise GraftRegionError("Invalid particulate packing parameters")
+    return f_val, o_val, u_val
+
+
+def _vial_count(amount: float, unit: float) -> int:
+    ratio = amount / unit
+    if not math.isfinite(ratio) or ratio <= 0.0 or not math.isfinite(ratio - 1e-12):
+        raise GraftRegionError("Vial count outside numeric range")
+    if ratio - 1e-12 > float(_AUG_MAX_VIALS):
+        raise GraftRegionError("Vial count exceeds safe numeric cap")
+    count = max(1, int(math.ceil(ratio - 1e-12)))
+    if count > _AUG_MAX_VIALS:
+        raise GraftRegionError("Vial count exceeds safe numeric cap")
+    return count
+
+
+@dataclass(frozen=True)
+class ParticulateGraftEstimate:
+    """Geometric bulk and solid volumes. Mass would additionally require density."""
+
+    volume_mm3: float
+    surface_area_mm2: float
+    volume_cc: float
+    bulk_packing_fraction: float
+    overfill_factor: float
+    vial_unit_cc: float
+    dispensed_graft_cc: float
+    particulate_solid_cc: float
+    void_space_cc: float
+    min_vials_required: int
+    n_components: int
+    euler_characteristic: int
+    defect_id: str | None = None
+
+    def __post_init__(self) -> None:
+        ParticulateGraftEstimate.validate(self)
+
+    def validate(self) -> None:
+        if type(self) is not ParticulateGraftEstimate:
+            raise GraftRegionError("Invalid graft estimate fields")
+        inst_dict = object.__getattribute__(self, "__dict__")
+        if (
+            type(inst_dict) is not dict
+            or any(type(k) is not str for k in inst_dict)
+            or set(inst_dict.keys()) != _PARTICULATE_GRAFT_FIELD_NAMES
+        ):
+            raise GraftRegionError("Invalid graft estimate fields")
+        _check_augmentation_id(self.defect_id)
+        _check_packing(self.bulk_packing_fraction, self.overfill_factor, self.vial_unit_cc, strict_float=True)
+        positive = (
+            self.volume_mm3,
+            self.surface_area_mm2,
+            self.volume_cc,
+            self.dispensed_graft_cc,
+            self.particulate_solid_cc,
+        )
+        if (
+            any(type(x) is not float or not math.isfinite(x) or x <= 0.0 for x in positive)
+            or type(self.void_space_cc) is not float
+            or not math.isfinite(self.void_space_cc)
+            or self.void_space_cc < 0.0
+        ):
+            raise GraftRegionError("Invalid graft volumes or area")
+        # 3D isoperimetric bound: 36 * pi * V^2 <= A^3 * (1 + 1e-6), evaluated in log space (overflow-safe).
+        if (
+            _AUG_LOG_36_PI + 2.0 * math.log(self.volume_mm3)
+            > 3.0 * math.log(self.surface_area_mm2) + _AUG_ISOPERIMETRIC_TOL_LOG
+        ):
+            raise GraftRegionError("Graft volume violates 3D isoperimetric surface-area bound")
+        if (
+            type(self.n_components) is not int
+            or not (1 <= self.n_components <= _AUG_MAX_FACES)
+            or type(self.euler_characteristic) is not int
+            or self.euler_characteristic % 2 != 0
+            or self.euler_characteristic > 2 * self.n_components
+            or abs(self.euler_characteristic) > 4 * _AUG_MAX_FACES
+            or type(self.min_vials_required) is not int
+            or not (1 <= self.min_vials_required <= _AUG_MAX_VIALS)
+        ):
+            raise GraftRegionError("Invalid graft counts or topology")
+        cc = self.volume_mm3 / 1000.0
+        dispensed = cc * self.overfill_factor
+        solid = dispensed * self.bulk_packing_fraction
+        void = dispensed - solid
+        if (
+            not (math.isfinite(cc) and math.isfinite(dispensed) and math.isfinite(solid) and math.isfinite(void))
+            or self.volume_cc != cc
+            or self.dispensed_graft_cc != dispensed
+            or self.particulate_solid_cc != solid
+            or self.void_space_cc != void
+            or self.min_vials_required != _vial_count(dispensed, self.vial_unit_cc)
+        ):
+            raise GraftRegionError("Inconsistent particulate graft estimate")
+
+
+_PARTICULATE_GRAFT_FIELD_NAMES = frozenset(ParticulateGraftEstimate.__dataclass_fields__.keys())
+
+
+def _particulate_geometry(vertices: np.ndarray, faces: np.ndarray) -> tuple[float, float, int, int]:
+    from ivn.mesh_ops import mesh_topology_report
+    from ivn.mesh_selfint import self_intersections
+
+    topology = mesh_topology_report(vertices, faces)
+    if (
+        not topology.is_closed_manifold
+        or topology.n_index_degenerate_faces
+        or topology.n_zero_area_faces
+        or topology.n_unreferenced_vertices
+        or topology.n_duplicate_vertices
+    ):
+        raise GraftRegionError("Expected a closed, consistently oriented triangle manifold")
+
+    # With pinched vertices excluded by the topology report, vertex and face
+    # connectivity give the same shells. Group once even for many small shells.
+    components = topology.n_components
+    if components == 1:
+        groups = (faces,)
+    else:
+        edges = faces.reshape(-1), np.roll(faces, -1, axis=1).reshape(-1)
+        graph = sparse.csr_matrix(
+            (np.ones(faces.size, dtype=np.int8), edges),
+            shape=(len(vertices), len(vertices)),
+        )
+        count, labels = connected_components(graph, directed=False)
+        if count != components:
+            raise GraftRegionError("Inconsistent graft connectivity")
+        face_labels = labels[faces[:, 0]]
+        cuts = np.cumsum(np.bincount(face_labels))[:-1]
+        groups = np.split(faces[np.argsort(face_labels, kind="stable")], cuts)
+
+    volumes = []
+    areas = []
+    comp_meta = []
+    for group in groups:
+        u_idx, inv_idx = np.unique(group, return_inverse=True)
+        u_pts = vertices[u_idx]
+        center = u_pts.mean(axis=0)
+        resid = (u_pts - center).mean(axis=0)
+        if np.all(np.isfinite(resid)):
+            center = center + resid
+        v_rel = np.ascontiguousarray(u_pts - center, dtype=np.float64)
+        f_loc = np.ascontiguousarray(inv_idx.reshape(-1, 3), dtype=np.int64)
+        a, b, c = v_rel[f_loc[:, 0]], v_rel[f_loc[:, 1]], v_rel[f_loc[:, 2]]
+        volume = math.fsum(np.einsum("ij,ij->i", a, np.cross(b, c))) / 6.0
+        area = 0.5 * math.fsum(np.linalg.norm(np.cross(b - a, c - a), axis=1))
+        if not math.isfinite(volume) or volume <= 0.0 or not math.isfinite(area) or area <= 0.0:
+            raise GraftRegionError("Each graft shell must enclose positive signed volume")
+        # Reject intra-component geometric self-intersections on centroid-shifted coords (SE(3)-accurate).
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            n_si, _ = self_intersections(v_rel, f_loc, check_patch=True)
+        if int(n_si) > 0:
+            raise GraftRegionError("Self-intersecting graft shell is not permitted")
+        volumes.append(volume)
+        areas.append(area)
+        comp_meta.append((center, v_rel, f_loc, u_pts.min(axis=0), u_pts.max(axis=0), u_pts[0]))
+
+    # Reject cross-component geometric overlap or nested containment while preserving disjoint shells.
+    if len(comp_meta) >= 2:
+        testers: dict[int, _ClosedMeshPointTester] = {}
+        for i in range(len(comp_meta)):
+            ci, vi_rel, fi_loc, loi, hii, pti = comp_meta[i]
+            for j in range(i + 1, len(comp_meta)):
+                cj, vj_rel, fj_loc, loj, hij, ptj = comp_meta[j]
+                if not (bool(np.all(loi <= hij)) and bool(np.all(loj <= hii))):
+                    continue
+                pair_center = 0.5 * (ci + cj)
+                vi_pair = vi_rel + (ci - pair_center)
+                vj_pair = vj_rel + (cj - pair_center)
+                v_pair = np.ascontiguousarray(np.vstack((vi_pair, vj_pair)), dtype=np.float64)
+                f_pair = np.ascontiguousarray(np.vstack((fi_loc, fj_loc + len(vi_pair))), dtype=np.int64)
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    n_pair_si, _ = self_intersections(v_pair, f_pair, check_patch=True)
+                if int(n_pair_si) > 0:
+                    raise GraftRegionError("Overlapping graft shells are not permitted")
+                if i not in testers:
+                    testers[i] = _ClosedMeshPointTester(vi_rel, fi_loc)
+                if j not in testers:
+                    testers[j] = _ClosedMeshPointTester(vj_rel, fj_loc)
+                q_i_in_j = pti - cj
+                q_j_in_i = ptj - ci
+                if (
+                    float(testers[j](q_i_in_j[0], q_i_in_j[1], q_i_in_j[2])) > 0.0
+                    or float(testers[i](q_j_in_i[0], q_j_in_i[1], q_j_in_i[2])) > 0.0
+                ):
+                    raise GraftRegionError("Nested graft shells are not permitted")
+
+    total_vol = math.fsum(volumes)
+    total_area = math.fsum(areas)
+    if not (math.isfinite(total_vol) and total_vol > 0.0 and math.isfinite(total_area) and total_area > 0.0):
+        raise GraftRegionError("Graft mesh volume or surface area non-finite")
+    return (total_vol, total_area, components, topology.euler_characteristic)
+
+
+def estimate_particulate_graft_volume_and_mass(
+    vertices_lps,
+    faces,
+    *,
+    bulk_packing_fraction: float,
+    overfill_factor: float,
+    vial_unit_cc: float,
+    defect_id: str | None = None,
+) -> ParticulateGraftEstimate:
+    """Measure disjoint outward-wound graft shells in CBCT_LPS mm and estimate vial usage."""
+    _check_augmentation_id(defect_id)
+    packing, overfill, unit_cc = _check_packing(bulk_packing_fraction, overfill_factor, vial_unit_cc)
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            vertices = _augmentation_table(vertices_lps)
+            triangles = _augmentation_table(faces, indices=True)
+            volume, area, count, chi = _particulate_geometry(vertices, triangles)
+    except GraftRegionError:
+        raise
+    except (MeshError, ArithmeticError, TypeError, ValueError, IndexError):
+        raise GraftRegionError("Invalid graft mesh or numeric range") from None
+    cc = volume / 1000.0
+    dispensed = cc * overfill
+    solid = dispensed * packing
+    void = dispensed - solid
+    if not all(math.isfinite(x) for x in (cc, dispensed, solid, void)) or cc <= 0.0 or dispensed <= 0.0 or solid <= 0.0 or void < 0.0:
+        raise GraftRegionError("Graft volume computation overflowed or underflowed")
+    estimate = ParticulateGraftEstimate(
+        volume_mm3=volume,
+        surface_area_mm2=area,
+        volume_cc=cc,
+        bulk_packing_fraction=packing,
+        overfill_factor=overfill,
+        vial_unit_cc=unit_cc,
+        dispensed_graft_cc=dispensed,
+        particulate_solid_cc=solid,
+        void_space_cc=void,
+        min_vials_required=_vial_count(dispensed, unit_cc),
+        n_components=count,
+        euler_characteristic=chi,
+        defect_id=defect_id,
+    )
+    ParticulateGraftEstimate.validate(estimate)
+    return estimate

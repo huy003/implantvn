@@ -1534,3 +1534,303 @@ def simulate_sinus_lift(
             None if lb_mm is not None else str(reason or "chưa chứng nhận (ô hỗn hợp), cần bác sĩ đo tay xác nhận")
         ),
     )
+
+
+_TENTING_RBH_STATUSES = ("CERTIFIED", "ESTIMATED", "UNCERTIFIED", "UNAVAILABLE", "UNKNOWN")
+_TENTING_ABS_FLOOR_MM = 1e-6
+_TENTING_REL_FLOOR_FRAC = 1e-3
+
+
+def _check_tenting_rbh(required: object, status: object) -> None:
+    if (
+        type(required) is not bool
+        or type(status) is not str
+        or status not in _TENTING_RBH_STATUSES
+        or (required and status != "CERTIFIED")
+    ):
+        raise SinusLiftError("Missing or inconsistent RBH certification")
+
+
+def _check_tenting_limits(du: float, dv: float, height: float, slope: float, aspect: float) -> None:
+    if (
+        any(type(x) is not float or not math.isfinite(x) or x <= 0.0 for x in (du, dv, height, slope, aspect))
+        or slope >= 90.0
+        or not math.isfinite(du * dv)
+        or du * dv <= 0.0
+    ):
+        raise SinusLiftError("Invalid grid spacing or tenting limits")
+
+
+def _tenting_failures(
+    peak: float,
+    slope: float,
+    ratio: float,
+    height_limit: float,
+    slope_limit: float,
+    ratio_limit: float,
+) -> tuple[str, ...]:
+    if not all(math.isfinite(x) for x in (peak, slope, ratio, height_limit, slope_limit, ratio_limit)):
+        raise SinusLiftError("Non-finite tenting metric or limit")
+    return tuple(
+        code
+        for value, limit, code in (
+            (peak, height_limit, "excessive_lift_height"),
+            (slope, slope_limit, "excessive_membrane_slope"),
+            (ratio, ratio_limit, "excessive_tenting_aspect_ratio"),
+        )
+        if value > limit
+    )
+
+
+@dataclass(frozen=True)
+class SinusMembraneTentingQC:
+    """Geometry checks on a sampled lift field, without a biological risk prediction."""
+
+    grid_spacing_u_mm: float
+    grid_spacing_v_mm: float
+    max_lift_height_mm: float
+    max_membrane_slope_deg: float
+    max_tenting_aspect_ratio: float
+    require_certified_rbh: bool
+    rbh_status: str
+    peak_lift_mm: float
+    max_slope_deg: float
+    n_lifted_cells: int
+    lifted_footprint_area_mm2: float
+    effective_footprint_diameter_mm: float
+    tenting_aspect_ratio: float
+    lifted_volume_mm3: float
+    lifted_volume_cc: float
+    status: str
+    failure_reasons: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        SinusMembraneTentingQC.validate(self)
+
+    @property
+    def overall_status(self) -> str:
+        return self.status
+
+    def validate(self) -> None:
+        if type(self) is not SinusMembraneTentingQC:
+            raise SinusLiftError("Invalid tenting QC fields")
+        inst_dict = object.__getattribute__(self, "__dict__")
+        if (
+            type(inst_dict) is not dict
+            or any(type(k) is not str for k in inst_dict)
+            or set(inst_dict.keys()) != _SINUS_TENTING_FIELD_NAMES
+        ):
+            raise SinusLiftError("Invalid tenting QC fields")
+        _check_tenting_rbh(self.require_certified_rbh, self.rbh_status)
+        du, dv = self.grid_spacing_u_mm, self.grid_spacing_v_mm
+        limits = self.max_lift_height_mm, self.max_membrane_slope_deg, self.max_tenting_aspect_ratio
+        _check_tenting_limits(du, dv, *limits)
+        peak, slope = self.peak_lift_mm, self.max_slope_deg
+        area, diameter = self.lifted_footprint_area_mm2, self.effective_footprint_diameter_mm
+        volume, cc = self.lifted_volume_mm3, self.lifted_volume_cc
+        if (
+            any(
+                type(x) is not float or not math.isfinite(x) or x < 0.0
+                for x in (peak, slope, area, diameter, self.tenting_aspect_ratio, volume, cc)
+            )
+            or slope > 90.0
+            or type(self.n_lifted_cells) is not int
+            or not 0 <= self.n_lifted_cells <= 2048 ** 2
+        ):
+            raise SinusLiftError("Invalid tenting measurements")
+        cell_area = du * dv
+        min_area = 0.25 * self.n_lifted_cells * cell_area
+        max_area = self.n_lifted_cells * cell_area
+        expected_diam = 2.0 * math.sqrt(area / math.pi)
+        expected_ratio = (peak / expected_diam) if expected_diam > 0.0 else 0.0
+        expected_cc = volume / 1000.0
+        max_vol = peak * area * (1.0 + 1e-6)
+        if (
+            not all(math.isfinite(x) for x in (min_area, max_area, expected_diam, expected_ratio, expected_cc, max_vol))
+            or (peak > _TENTING_ABS_FLOOR_MM) != (self.n_lifted_cells > 0)
+            or (self.n_lifted_cells > 0) != (area > 0.0)
+            or (self.n_lifted_cells > 0) != (volume > 0.0)
+            or area < min_area * (1.0 - 1e-12)
+            or area > max_area * (1.0 + 1e-12)
+            or diameter != expected_diam
+            or (area > 0.0 and diameter == 0.0)
+            or self.tenting_aspect_ratio != expected_ratio
+            or (peak == 0.0 and slope != 0.0)
+            or (1 <= self.n_lifted_cells < 9 and slope <= 0.0)
+            or volume > max_vol
+            or (volume > 0.0 and cc == 0.0)
+            or cc != expected_cc
+        ):
+            raise SinusLiftError("Inconsistent tenting geometry")
+        reasons = _tenting_failures(peak, slope, self.tenting_aspect_ratio, *limits)
+        if (
+            type(self.failure_reasons) is not tuple
+            or any(type(code) is not str for code in self.failure_reasons)
+            or self.failure_reasons != reasons
+            or type(self.status) is not str
+            or self.status != ("FAIL" if reasons else "PASS")
+        ):
+            raise SinusLiftError("Inconsistent tenting outcome")
+
+
+_SINUS_TENTING_FIELD_NAMES = frozenset(SinusMembraneTentingQC.__dataclass_fields__.keys())
+
+
+def _tenting_grid(source: object, rbh_status: str) -> np.ndarray:
+    from ivn.graft_region import _augmentation_table
+
+    if isinstance(source, SinusLiftResult):
+        # Legacy results carry only a 3-D graft mask. Its voxel K direction
+        # need not coincide with the implant axis. Never project it implicitly.
+        if type(source) is not SinusLiftResult:
+            raise SinusLiftError("Subclasses of SinusLiftResult are not permitted")
+        if type(source.frame) is not str or source.frame != "CBCT_LPS":
+            raise SinusLiftError("SinusLiftResult must be in CBCT_LPS frame")
+        if type(source.not_a_biological_prediction) is not bool or source.not_a_biological_prediction is not True:
+            raise SinusLiftError("SinusLiftResult must carry not_a_biological_prediction=True")
+        if type(source.rbh_status) is not str or source.rbh_status != rbh_status:
+            raise SinusLiftError("Lift result and requested RBH status disagree")
+        if rbh_status == "CERTIFIED":
+            rbh_val = source.residual_bone_height_mm
+            lb_val = source.rbh_lower_bound_mm
+            if (
+                type(rbh_val) is not float
+                or type(lb_val) is not float
+                or not math.isfinite(rbh_val)
+                or not math.isfinite(lb_val)
+                or rbh_val < 0.0
+                or lb_val < 0.0
+                or not math.isclose(lb_val, rbh_val, rel_tol=1e-12, abs_tol=1e-12)
+            ):
+                raise SinusLiftError(
+                    "Certified SinusLiftResult requires matching finite non-negative RBH lower bound"
+                )
+        for name in ("lift_heights_mm", "lift_height_grid_mm", "height_grid_mm"):
+            grid = getattr(source, name, None)
+            if grid is not None:
+                source = grid
+                break
+        else:
+            raise SinusLiftError("An explicit 2-D lift height grid is required")
+    h = _augmentation_table(source, grid=True)
+    if np.any(h < 0.0):
+        raise SinusLiftError("Lift heights must be nonnegative")
+    return h
+
+
+def _max_tenting_slope(h: np.ndarray, du: float, dv: float) -> float:
+    # Central gradient magnitude catches smooth oblique ramps; all 4 D4-symmetric
+    # one-sided 2x2 cell-corner 2D gradients capture 45-deg steps, 1-cell ridges,
+    # checkerboards, and spikes without sqrt(2) underestimation; 1D edges/diagonals
+    # remain included as a conservative floor.
+    gu = (h[2:, 1:-1] - h[:-2, 1:-1]) / (2.0 * du)
+    gv = (h[1:-1, 2:] - h[1:-1, :-2]) / (2.0 * dv)
+    grad = float(np.hypot(gu, gv).max())
+    del gu, gv
+
+    du_bot = (h[1:, :-1] - h[:-1, :-1]) / du
+    du_top = (h[1:, 1:] - h[:-1, 1:]) / du
+    dv_left = (h[:-1, 1:] - h[:-1, :-1]) / dv
+    dv_right = (h[1:, 1:] - h[1:, :-1]) / dv
+    for du_side, dv_side in (
+        (du_bot, dv_left),
+        (du_bot, dv_right),
+        (du_top, dv_left),
+        (du_top, dv_right),
+    ):
+        grad = max(grad, float(np.hypot(du_side, dv_side).max()))
+    del du_bot, du_top, dv_left, dv_right
+
+    diagonal = math.hypot(du, dv)
+    for left, right, step in (
+        (h[1:], h[:-1], du),
+        (h[:, 1:], h[:, :-1], dv),
+        (h[1:, 1:], h[:-1, :-1], diagonal),
+        (h[1:, :-1], h[:-1, 1:], diagonal),
+    ):
+        grad = max(grad, float(np.max(np.abs(left - right))) / step)
+    if not math.isfinite(grad):
+        raise SinusLiftError("Membrane gradient outside numeric range")
+    return math.degrees(math.atan(grad))
+
+
+def evaluate_sinus_membrane_tenting_qc(
+    lift_heights_mm,
+    *,
+    grid_spacing_u_mm: float,
+    grid_spacing_v_mm: float,
+    max_lift_height_mm: float,
+    max_membrane_slope_deg: float,
+    max_tenting_aspect_ratio: float,
+    require_certified_rbh: bool = True,
+    rbh_status: str | None = None,
+) -> SinusMembraneTentingQC:
+    """Check a (u, v) height array or a lift result carrying an explicit height grid."""
+    from ivn.graft_region import _aug_strict_float
+
+    if isinstance(lift_heights_mm, SinusLiftResult):
+        if type(lift_heights_mm) is not SinusLiftResult:
+            raise SinusLiftError("Subclasses of SinusLiftResult are not permitted")
+        if rbh_status is None:
+            if type(lift_heights_mm.rbh_status) is not str:
+                raise SinusLiftError("Missing or inconsistent RBH certification")
+            rbh_status = lift_heights_mm.rbh_status
+    if require_certified_rbh is False and rbh_status is None:
+        rbh_status = "UNAVAILABLE"
+    _check_tenting_rbh(require_certified_rbh, rbh_status)
+    params = (
+        grid_spacing_u_mm,
+        grid_spacing_v_mm,
+        max_lift_height_mm,
+        max_membrane_slope_deg,
+        max_tenting_aspect_ratio,
+    )
+    try:
+        du, dv, height_limit, slope_limit, aspect_limit = (_aug_strict_float(x) for x in params)
+        _check_tenting_limits(du, dv, height_limit, slope_limit, aspect_limit)
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            h = _tenting_grid(lift_heights_mm, rbh_status)
+            peak = float(h.max())
+            slope = _max_tenting_slope(h, du, dv)
+            # Relative noise-floor cutoff + trapezoidal dual-cell vertex weights
+            # (0.25 corners, 0.5 edges, 1.0 interior) matching exact domain area.
+            lift_thr = max(_TENTING_ABS_FLOOR_MM, _TENTING_REL_FLOOR_FRAC * peak)
+            lifted = h > lift_thr
+            n = int(np.count_nonzero(lifted))
+            w_trap = np.ones(h.shape, dtype=np.float64)
+            w_trap[[0, -1], :] *= 0.5
+            w_trap[:, [0, -1]] *= 0.5
+            cell_area = du * dv
+            area = math.fsum(w_trap[lifted].ravel()) * cell_area if n > 0 else 0.0
+            diameter = 2.0 * math.sqrt(area / math.pi)
+            aspect = peak / diameter if diameter > 0.0 else 0.0
+            volume = math.fsum((h[lifted] * w_trap[lifted]).ravel()) * cell_area if n > 0 else 0.0
+            volume_cc = volume / 1000.0
+            if not all(math.isfinite(x) for x in (peak, slope, area, diameter, aspect, volume, volume_cc)):
+                raise SinusLiftError("Tenting metrics overflowed float64")
+    except SinusLiftError:
+        raise
+    except (ArithmeticError, TypeError, ValueError, AttributeError, IndexError):
+        raise SinusLiftError("Invalid lift grid or numeric range") from None
+    reasons = _tenting_failures(peak, slope, aspect, height_limit, slope_limit, aspect_limit)
+    result = SinusMembraneTentingQC(
+        grid_spacing_u_mm=du,
+        grid_spacing_v_mm=dv,
+        max_lift_height_mm=height_limit,
+        max_membrane_slope_deg=slope_limit,
+        max_tenting_aspect_ratio=aspect_limit,
+        require_certified_rbh=require_certified_rbh,
+        rbh_status=rbh_status,
+        peak_lift_mm=peak,
+        max_slope_deg=slope,
+        n_lifted_cells=n,
+        lifted_footprint_area_mm2=area,
+        effective_footprint_diameter_mm=diameter,
+        tenting_aspect_ratio=aspect,
+        lifted_volume_mm3=volume,
+        lifted_volume_cc=volume_cc,
+        status="FAIL" if reasons else "PASS",
+        failure_reasons=reasons,
+    )
+    SinusMembraneTentingQC.validate(result)
+    return result

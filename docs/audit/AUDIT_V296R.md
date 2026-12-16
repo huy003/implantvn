@@ -1,0 +1,26 @@
+VERDICT: PASS
+
+# AUDIT-V296R — Surgical Cross-Model Re-Audit of `V2-96 R2` (`1b97316`)
+
+**`0 P0 · 0 P1 · 0 P2 · 1 P3`** (Gemini 4 Neon Extra re-auditing Carbon High `V2-96 R2 @ 1b97316` on `team/AUDIT-V296`; `0` source/test edits, `0` Slicer GUI, `0` merge/push; all Python/`pytest`/`PythonSlicer` runs wrapped via `resource_guard.py --kind python --wait`).
+
+## 1. Closure of All 8 `AUDIT-V296` Findings (`.venv 3.14.6` & `PythonSlicer 3.9.10`)
+- **P1-1 (CLOSED, `ivn/graft_region.py:1436-1488`):** Hourglass (`closed=True, si=8`), poked shaft (`si=8`), overlapping cubes (`si=36`), coplanar touching cubes, `1e-5 mm` penetration, nested cubes (both orders, `5e-7 mm` gap, `1e9` shift, 3-comp), and extreme scales (`1e-9..1e+76`) ALL raise `GraftRegionError`; disjoint cubes `1e9` apart (`2000.0 mm3`) and torus + hole cube (overlapping AABBs, `832.671441 mm3`) PASS cleanly.
+- **P1-2 (CLOSED, `ivn/sinus_lift.py:1682-1715`):** All 11 tampered `SinusLiftResult(..., rbh_status="CERTIFIED")` payloads (negative, `NaN`, `Inf`, `True`, `"3.0"`, `EvilFloat`, mismatch, `frame="RAS"`, `not_a_biological_prediction=False`, subclass) plus 7 extra probes (`int`, `np.float64`, `EvilStr` frame/status, `bio_pred=1`, `1e-9` mismatch, tampered `CERTIFIED` under `require_certified_rbh=False`) ALL blocked (`SinusLiftError`); clean certified SLR passes.
+- **P1-3 (CLOSED, `ivn/sinus_lift.py:1721-1755`):** Monotone 45° step, 1-cell diagonal ridge, checkerboard, and corner spike (`h=1.1, du=dv=1.0`) ALL measure exact `57.266103 deg > 50.0 -> FAIL`; `D4` invariance drift = `0.0` across all 8 symmetries and anisotropic grids (`du=0.4, dv=1.3`); anisotropic linear ramp exact `45.0 deg` & `36.0 mm3`.
+- **P1-4 (CLOSED, `ivn/graft_region.py:1153-1209`):** `44/44` `AUDIT-V296` PHI/F06 payloads (`SITEPatientName`, `SITEPatientBirthDate`, `R16MRN12345`, `R16DOB19850412`, `R16CCCD012345`, `1234567890123`, `0084912345678`, `SITEHU_CALIBRATED`, `SITEHU850`, `SITEhu850`, `SITE_H_U`, `SITE-H-U`, `SITEH_U`, `SITED2`, `SITEMISCH`, `SITELEKHOLM`, `SITEZARB`, `SITE_GV_850`, `SITEGV850`, `SITEBN123`, etc.) blocked with `0` echo in estimate & summary; clean IDs (`SITE-16`, `SINUS_R26`, `GRAFT-01`, `MAX_L26`, `DEFECT_14`, `SITE-R16.2`, `REAL_LOWER`) PASS.
+- **P2-1 (CLOSED, `ivn/sinus_lift.py:1797-1808`):** `2e-9`, `1e-7`, `1e-4`, and `2.9e-3 mm` noise floors on `101x101` around `3.0 mm` spike -> `n=1, area=0.25 mm2, aspect=5.317 -> FAIL`; unpadded `3x3` uniform lift `h=2.0` -> exact `area=4.0 mm2, vol=8.0 mm3 -> PASS`; zero & flat `1e-7` grids PASS.
+- **P2-2 (CLOSED, `ivn/graft_region.py:1307-1316`, `sinus_step.py:648,663`):** `vial_unit_cc=1e-200/1e-308/5e-324` & `1_000_001` vials raise `GraftRegionError`; exact `1_000_000` vials PASS.
+- **P3-1 (CLOSED, `graft_region.py:1346,1368`, `sinus_lift.py:1620,1647-1660`, `sinus_step.py:609-733`):** `EvilStr` `__dict__` keys, tight 3D isoperimetric forgery (`V=1000, A=480`), `slope=0.0` on single-cell spike, and `vol=1e9` ALL rejected by direct `.validate()` AND `summary()` (even with class `.validate` monkeypatched).
+- **P3-2 (CLOSED, `ivn/sinus_lift.py:1539-1551`, `sinus_step.py:677`):** `rbh_status="UNKNOWN"` (raw grid & `SinusLiftResult`) PASSES with `require_certified_rbh=False` and FAILS CLOSED with `require_certified_rbh=True`.
+
+## 2. Scope, Imports, Merge-Tree, Pytest, Real Cases & 4 Static Gates
+- **Scope & Merge:** `git diff ba532d0..1b97316 --stat` = exact 5 allowed files (`+425/-70`); `git diff main...HEAD` = `+1904/-0` (`0` deletions vs `main`, `0` `tests/contracts/` edits, `0 legacy ortho branding`); `git merge-tree --write-tree main HEAD` = `d235cb5bb1` (`0` conflicts).
+- **Imports:** `ivn.__file__` & `ImplantVNLib.__file__` resolve strictly inside `/Users/dinhphuhuy/Desktop/implant/implantvn-team-wt/AUDIT-V296` on both `.venv` (`3.14.6`) and `PythonSlicer` (`3.9.10`).
+- **Pytest:** `tests/test_v2_96_graft_volume_and_sinus_augmentation_qc.py tests/test_graft_region.py` -> **`228 passed, 0 failed`** (`33.74s`); including `tests/contracts/test_wp11b_sinus_lift.py` -> **`246 passed, 0 failed`** (`36.80s`).
+- **Real Cases & Immutability (Headless `PythonSlicer 3.9.10` & `.venv 3.14.6`, `UTF-8`):** `real_lower` (`V=4788, F=9572, mesh=18.8453 mm3, chi=2, voxel=18.9360 mm3, RBH blocked, summary OK`) & `real_upper` (`V=1666, F=3328, mesh=19.8190 mm3, chi=2, voxel=20.1084 mm3, RBH blocked, summary OK`); `ReviewGraph` `100%` immutable.
+- **4 Static Gates:** `AST_39_OK 4` (`3.14.6` & `3.9.10`), `check_portability.py` (`0` violations), `check_windows_readiness.py ivn slicer scripts` (`267 files, 0 findings`), `check_wp_gate.py --repo "$PWD" --wp V2-96 --base main` (`OK`).
+
+## 3. Non-Blocking Residual Note (`1 P3`) & Verdict
+- **P3-1 (Optional hardening, `ivn/graft_region.py:1194-1202`):** `_check_augmentation_id` still permits non-numeric lowercase-suffix or multi-separator corner tokens (`SITE_HUvalue`, `SITE_GVmean`, `SITE_H__U`, `SITEd2`); all numeric HU/GV/D1-5 and `44/44` `AUDIT-V296` PHI/F06 payloads are blocked with `0` echo.
+- **Verification Level & Verdict:** Synthetic adversarial suite + headless `PythonSlicer 3.9.10` & `.venv 3.14.6` on `real_lower`/`real_upper` (macOS ARM64; no live Slicer GUI, Windows workstation, or clinical validation). **VERDICT: PASS — all 8 `AUDIT-V296` findings closed with `0` regressions; ready for Lead merge.**
